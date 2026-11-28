@@ -107,6 +107,36 @@ describe('post-quantum room keys (E7)', () => {
     await expect(alice.encrypt('r', { type: 'text', body: 'x' })).rejects.toThrow();
   });
 
+  it('vouches for a bot device with its X-Wing key, which its code covers, and seals room keys to it', async () => {
+    const server = new FakeKeyServer();
+    const { e: alice } = await person(server, 'u_alice');
+    const botStore = `bot-${n++}`;
+    const bot = await CryptoEngine.open('bot_helper', server.as('bot_helper'), await openCryptoStore(botStore));
+    opened.push(bot);
+    server.botOwners.set('bot_helper', 'u_alice');
+    const rec = server.devices.get('bot_helper')!.get(bot.deviceId)!;
+    rec.xwing_key = bot.xwing; // as kybot.py uploads it
+    const [up] = (await alice.botDevices('bot_helper')).uploaded;
+    expect(up.xwing_key).toBe(bot.xwing);
+    // A key the server swaps in changes the code, so the owner, comparing codes, never signs it.
+    rec.xwing_key = pqc.xwingGenerate().public;
+    const [swapped] = (await alice.botDevices('bot_helper')).uploaded;
+    expect(swapped.code).not.toBe(up.code);
+    await expect(alice.vouchForBot('bot_helper', 0, { add: { ...swapped, code: up.code } })).rejects.toThrow();
+    rec.xwing_key = bot.xwing;
+    await alice.vouchForBot('bot_helper', 0, { add: up });
+    expect(server.botLists.get('bot_helper')!.devices[0].xwing_key).toBe(bot.xwing);
+
+    server.join('r', 'u_alice', 'bot_helper');
+    expect(await read(bot, post('r', alice, await alice.encrypt('r', { type: 'text', body: 'one' })))).toBe('one');
+    server.join('r2', 'u_alice', 'bot_helper');
+    const m2 = post('r2', alice, await alice.encrypt('r2', { type: 'text', body: 'two' }));
+    const store = await openCryptoStore(botStore);
+    await store.write([], ['xwing']);
+    store.close();
+    expect(await read(bot, m2)).toBe('waiting');
+  });
+
   it('never downgrades a device once seen with its X-Wing key, even to its valid older signature', async () => {
     const server = new FakeKeyServer();
     const { e: alice } = await person(server, 'u_alice');

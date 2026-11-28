@@ -168,11 +168,13 @@ export interface BotDevice {
   device_id: string;
   curve25519: string;
   ed25519: string;
+  /** Its X-Wing key (E7): a list with any is signed as kymessages.bot-devices.v2. */
+  xwing_key?: string;
 }
 
 // Exactly these fields in this order, so the Go side reads the list the signature is over.
 const botDevicesJSON = (devices: BotDevice[]) =>
-  JSON.stringify(devices.map((d) => ({ device_id: d.device_id, curve25519: d.curve25519, ed25519: d.ed25519 })));
+  JSON.stringify(devices.map((d) => ({ device_id: d.device_id, curve25519: d.curve25519, ed25519: d.ed25519, ...(d.xwing_key ? { xwing_key: d.xwing_key } : {}) })));
 
 export interface MasterKeyPair {
   seed: string;

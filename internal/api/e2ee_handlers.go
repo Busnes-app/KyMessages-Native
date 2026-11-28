@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/xwing"
 	"github.com/Busnes-app/ky_server_base/internal/chat"
 	"github.com/Busnes-app/ky_server_base/internal/e2eeid"
 	"github.com/Busnes-app/ky_server_base/internal/store"
@@ -109,6 +110,8 @@ func (s *Server) handleE2EEUpload(w http.ResponseWriter, r *http.Request) {
 			Curve25519 string `json:"curve25519"`
 			Ed25519    string `json:"ed25519"`
 			Signature  string `json:"signature"`
+			// A bot device's X-Wing key (E7), which its owner's list then vouches for.
+			XWingKey string `json:"xwing_key"`
 		} `json:"device_keys"`
 		OneTimeKeys []e2eeKeyJSON `json:"one_time_keys"`
 		FallbackKey *e2eeKeyJSON  `json:"fallback_key"`
@@ -128,7 +131,15 @@ func (s *Server) handleE2EEUpload(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, http.StatusBadRequest, "Device keys are not validly self-signed")
 			return
 		}
-		dev = &store.E2EEDevice{TenantID: tenantID, UserID: user.ID, DeviceID: req.DeviceID, Curve25519: k.Curve25519, Ed25519: k.Ed25519, Signature: k.Signature}
+		// A person's device gets its X-Wing key with its master cross-signature (v3) instead.
+		if k.XWingKey != "" {
+			b, err := base64.RawStdEncoding.DecodeString(k.XWingKey)
+			if _, perr := xwing.ParsePublicKey(b); err != nil || perr != nil || !strings.HasPrefix(user.ID, "bot_") {
+				s.writeError(w, http.StatusBadRequest, "Invalid X-Wing key")
+				return
+			}
+		}
+		dev = &store.E2EEDevice{TenantID: tenantID, UserID: user.ID, DeviceID: req.DeviceID, Curve25519: k.Curve25519, Ed25519: k.Ed25519, Signature: k.Signature, XWingKey: k.XWingKey}
 		switch err := s.store.E2EE().UpsertDevice(ctx, dev); {
 		case errors.Is(err, store.ErrE2EEKeyMismatch):
 			s.writeError(w, http.StatusConflict, "This device ID already has other keys")
@@ -241,6 +252,10 @@ func (s *Server) handleE2EEQuery(w http.ResponseWriter, r *http.Request) {
 		// Only a signature by the current master key counts; a reset leaves none.
 		if v, ok := version[d.UserID]; ok && d.MasterVersion == v {
 			j.MasterSignature = d.MasterSignature
+			j.XWingKey = d.XWingKey
+		}
+		// A bot device's key, as it uploaded it: only its owner's signed list vouches for it.
+		if strings.HasPrefix(d.UserID, "bot_") {
 			j.XWingKey = d.XWingKey
 		}
 		out[d.UserID] = append(out[d.UserID], j)
@@ -366,7 +381,9 @@ func (s *Server) handleE2EESendToDevice(w http.ResponseWriter, r *http.Request) 
 func (s *Server) deviceListed(r *http.Request, tenantID, userID string, d *store.E2EEDevice) (bool, error) {
 	if strings.HasPrefix(userID, "bot_") {
 		bots, _, err := s.botLists(r, tenantID, []string{userID})
-		return err == nil && slices.Contains(bots[userID].Devices, e2eeid.BotDevice{DeviceID: d.DeviceID, Curve25519: d.Curve25519, Ed25519: d.Ed25519}), err
+		return err == nil && slices.ContainsFunc(bots[userID].Devices, func(b e2eeid.BotDevice) bool {
+			return b.DeviceID == d.DeviceID && b.Curve25519 == d.Curve25519 && b.Ed25519 == d.Ed25519
+		}), err
 	}
 	ms, err := s.store.E2EE().ListMasterKeys(r.Context(), tenantID, []string{userID})
 	if err != nil || len(ms) != 1 {

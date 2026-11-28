@@ -233,6 +233,13 @@ func botDevicesMsg(_ *hybridsig.PublicKey, a []string) ([]byte, error) {
 	return BotDevicesMessage(a[0], a[1], v, a[3], e, devs)
 }
 
+// botDomain is the domain for a devices JSON argument; one that does not parse fails later.
+func botDomain(devicesJSON string) string {
+	var devs []BotDevice
+	_ = json.Unmarshal([]byte(devicesJSON), &devs)
+	return BotDevicesDomain(devs)
+}
+
 func xwPub(v string) (xwing.PublicKey, error) {
 	b, err := dec(v)
 	if err != nil {
@@ -387,10 +394,11 @@ var calls = map[string]call{
 	// verifyDeviceList(public_key, tenant, user, version, epoch, device_ids_json, signature)
 	"verifyDeviceList": {7, verifyWith(DomainDeviceList, deviceListMsg)},
 	// signBotDevices(seed, tenant, owner, version, bot, epoch, devices JSON
-	// [{device_id, curve25519, ed25519}] sorted by device_id)
-	"signBotDevices": {7, signWith(DomainBotDevices, botDevicesMsg)},
+	// [{device_id, curve25519, ed25519[, xwing_key]}] sorted by device_id), under
+	// BotDevicesDomain: v2 once any device has an X-Wing key (E7).
+	"signBotDevices": {7, func(a []string) (any, error) { return signWith(botDomain(a[6]), botDevicesMsg)(a) }},
 	// verifyBotDevices(public_key, tenant, owner, version, bot, epoch, devices JSON, signature)
-	"verifyBotDevices": {8, verifyWith(DomainBotDevices, botDevicesMsg)},
+	"verifyBotDevices": {8, func(a []string) (any, error) { return verifyWith(botDomain(a[6]), botDevicesMsg)(a) }},
 	// signDeviceListReserve(seed, tenant, user, version, expected_epoch, digest) and
 	// verifyDeviceListReserve(public_key, tenant, user, version, expected_epoch, digest, signature).
 	"signDeviceListReserve":   {6, signWith(DomainDeviceListReserve, deviceListReserveMsg)},

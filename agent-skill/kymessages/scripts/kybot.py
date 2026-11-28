@@ -36,7 +36,8 @@ import uuid
 
 import vodozemac as vz
 from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric import ed25519, mldsa
+from cryptography.hazmat.primitives import hpke
+from cryptography.hazmat.primitives.asymmetric import ed25519, mldsa, mlkem, x25519
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 # --- Formats (internal/e2eeid, web/src/crypto): never change one here alone ---
@@ -50,7 +51,10 @@ DOMAIN_DEVICE_V3 = "kymessages.device.v3"  # a device with its X-Wing key (E7)
 XWING_PUB = 1216
 DOMAIN_DEVICE_LIST = "kymessages.device-list.v1"
 DOMAIN_BOT_DEVICES = "kymessages.bot-devices.v1"
+DOMAIN_BOT_DEVICES_V2 = "kymessages.bot-devices.v2"  # over each device's X-Wing key too (E7)
 ROOM_KEY_TYPE = "kymessages.room_key.v1"
+ROOM_KEY_TYPE_V2 = "kymessages.room_key.v2"  # the session key sealed to the recipient's X-Wing key
+INFO_ROOM_KEY = b"kymessages.room-key.v1"
 ROTATE_AFTER_MESSAGES = 100
 ROTATE_AFTER_S = 7 * 24 * 3600
 OTK_TARGET = 50
@@ -135,18 +139,73 @@ def device_list_msg(tenant: str, user: str, version: int, epoch: int, ids: list[
     return fields(*(v.encode() for v in (ALG, tenant, user, str(version), str(epoch), *ids)))
 
 
+def bot_devices_domain(devices: list[dict]) -> str:
+    return DOMAIN_BOT_DEVICES_V2 if any("xwing_key" in d for d in devices) else DOMAIN_BOT_DEVICES
+
+
 def bot_devices_msg(tenant: str, owner: str, version: int, bot: str, epoch: int, devices: list[dict]) -> bytes:
+    """Under DOMAIN_BOT_DEVICES_V2 each device also carries its raw X-Wing key (empty if none)."""
     ids = [d["device_id"] for d in devices]
     if ids != sorted(set(ids)):
         raise ValueError("bot devices must be sorted and distinct")
-    flat = [v for d in devices for v in (d["device_id"], d["curve25519"], d["ed25519"])]
-    return fields(*(v.encode() for v in (ALG, tenant, owner, str(version), bot, str(epoch), *flat)))
+    v2 = bot_devices_domain(devices) == DOMAIN_BOT_DEVICES_V2
+    fs = [v.encode() for v in (ALG, tenant, owner, str(version), bot, str(epoch))]
+    for d in devices:
+        fs += [d["device_id"].encode(), d["curve25519"].encode(), d["ed25519"].encode()]
+        if v2:
+            fs.append(unb64(d["xwing_key"], XWING_PUB) if "xwing_key" in d else b"")
+    return fields(*fs)
 
 
-def device_code(bot: str, device: str, curve: str, ed: str) -> str:
-    """What the owner compares before vouching (web/src/crypto/engine.ts botDeviceCode)."""
-    h = phash("kymessages.bot-device-code.v1", bot, device, curve, ed)[:20]
+def device_code(bot: str, device: str, curve: str, ed: str, xwing: str | None = None) -> str:
+    """What the owner compares before vouching (web/src/crypto/engine.ts botDeviceCode); v2
+    covers the X-Wing key too."""
+    h = (phash("kymessages.bot-device-code.v2", bot, device, curve, ed, xwing) if xwing
+         else phash("kymessages.bot-device-code.v1", bot, device, curve, ed))[:20]
     return "-".join(h[i:i + 4] for i in range(0, 20, 4))
+
+
+# X-Wing HPKE (KEM 0x647A, HKDF-SHA256, AES-256-GCM) by pyca cryptography, as ky-primitives
+# xwing.Seal: a version byte, then the HPKE encapsulation and ciphertext. Spec §3.2 (E7).
+XWING_SUITE = hpke.Suite(hpke.KEM.MLKEM768_X25519, hpke.KDF.HKDF_SHA256, hpke.AEAD.AES_256_GCM)
+XWING_VERSION = b"\x01"
+
+
+def shared_tag(t: dict) -> str:
+    """What a room key went to: the curve25519 key, marked when sealed (engine.ts sharedTag), so a
+    device that gains an X-Wing key gets a new session."""
+    return t["curve25519"] + "+pq" if t.get("xwing") else t["curve25519"]
+
+
+def xwing_parts(seed: bytes) -> tuple[mlkem.MLKEM768PrivateKey, x25519.X25519PrivateKey]:
+    """The X-Wing seed expands as the X-Wing draft does: SHAKE256 to 96 bytes, the ML-KEM-768
+    seed then the X25519 key."""
+    if len(seed) != 32:
+        raise ValueError("an X-Wing seed is 32 bytes")
+    e = hashlib.shake_256(seed).digest(96)
+    return mlkem.MLKEM768PrivateKey.from_seed_bytes(e[:64]), x25519.X25519PrivateKey.from_private_bytes(e[64:])
+
+
+def xwing_public(seed: bytes) -> str:
+    m, x = xwing_parts(seed)
+    return b64(m.public_key().public_bytes_raw() + x.public_key().public_bytes_raw())
+
+
+def room_key_info(sender_user: str, sender_device: str, sender_key: str, recipient_user: str, recipient_device: str, room: str, session: str) -> bytes:
+    return INFO_ROOM_KEY + b"\0" + fields(*(v.encode() for v in (sender_user, sender_device, sender_key, recipient_user, recipient_device, room, session)))
+
+
+def xwing_seal(pub_b64: str, info: bytes, msg: bytes) -> str:
+    raw = unb64(pub_b64, XWING_PUB)
+    pub = hpke.MLKEM768X25519PublicKey(mlkem.MLKEM768PublicKey.from_public_bytes(raw[:-32]), x25519.X25519PublicKey.from_public_bytes(raw[-32:]))
+    return b64(XWING_VERSION + XWING_SUITE.encrypt(msg, pub, info=info))
+
+
+def xwing_open(seed: bytes, info: bytes, sealed_b64: str) -> bytes:
+    sealed = unb64(sealed_b64)
+    if sealed[:1] != XWING_VERSION:
+        raise ValueError("unknown X-Wing seal version")
+    return XWING_SUITE.decrypt(sealed[1:], hpke.MLKEM768X25519PrivateKey(*xwing_parts(seed)), info=info)
 
 
 def device_signed(user: str, device: str, curve: str, ed: str) -> bytes:
@@ -293,11 +352,21 @@ class Bot:
                              device_id="BOT" + secrets.token_hex(8).upper())
             self.keep(acct)
             self.st.save()
+        if "xwing_seed" not in self.st.d:  # E7; a bot from before E7 gets its key now
+            self.st.d["xwing_seed"] = b64(secrets.token_bytes(32))
+            self.st.save()
         acct = self.account()
         curve, ed = acct.curve25519_key.to_base64(), acct.ed25519_key.to_base64()
+        xw = xwing_public(self.xwing_seed)
         keys = {"curve25519": curve, "ed25519": ed, "signature": acct.sign(device_signed(self.user_id, self.device_id, curve, ed)).to_base64()}
+        if self.user_id.startswith("bot_"):  # a person's device publishes its key under v3 instead
+            keys["xwing_key"] = xw
         self.upload(acct, keys)
-        return {"user_id": self.user_id, "device_id": self.device_id, "code": device_code(self.user_id, self.device_id, curve, ed)}
+        return {"user_id": self.user_id, "device_id": self.device_id, "code": device_code(self.user_id, self.device_id, curve, ed, xw)}
+
+    @property
+    def xwing_seed(self) -> bytes:
+        return unb64(self.st.d["xwing_seed"], 32)
 
     def publish(self, acct: vz.Account, device_keys: dict | None = None) -> dict:
         """Uploads the account's unpublished keys, saved first: after a lost response or a crash
@@ -388,14 +457,15 @@ class Bot:
         if not isinstance(rec.get("version"), int) or not isinstance(rec.get("epoch"), int):
             return None
         devs = rec["devices"]
-        if not all(isinstance(d, dict) and valid_key(d.get("curve25519")) and valid_key(d.get("ed25519")) and isinstance(d.get("device_id"), str) for d in devs):
+        if not all(isinstance(d, dict) and valid_key(d.get("curve25519")) and valid_key(d.get("ed25519")) and isinstance(d.get("device_id"), str)
+                   and isinstance(d.get("xwing_key", ""), str) for d in devs):
             return None
         try:
             msg = bot_devices_msg(tenant, rec["owner_id"], rec["version"], bot, rec["epoch"], devs)
         except ValueError:
             return None
-        valid = hybrid_verify(owner_key, DOMAIN_BOT_DEVICES, msg, rec.get("signature", ""))
-        flat = [v for d in devs for v in (d["device_id"], d["curve25519"], d["ed25519"])]
+        valid = hybrid_verify(owner_key, bot_devices_domain(devs), msg, rec.get("signature", ""))
+        flat = [v for d in devs for v in (d["device_id"], d["curve25519"], d["ed25519"], *([d["xwing_key"]] if "xwing_key" in d else []))]
         if not valid or not self.observe(f"blh:{tenant}:{bot}:{rec['owner_id']}:{fingerprint(owner_key)}", rec["epoch"], phash("kymessages.bot-devices", *flat)):
             return None
         return {d["device_id"]: d for d in devs}
@@ -496,14 +566,14 @@ class Bot:
                 t = self.check_device(u, d, staged)
                 if not t or not trust(d):
                     continue
-                # E7: a device once seen vouched for with an X-Wing key is no recipient without
-                # exactly that key (no downgrade). Bots' devices have none yet.
-                x = d.get("xwing_key") if not u.startswith("bot_") else None
+                # E7: the X-Wing key its cross-signature or its owner's list vouched for. A device
+                # once seen with a key is no recipient without exactly that key (no downgrade).
+                x = vouched[d["device_id"]].get("xwing_key") if u.startswith("bot_") else d.get("xwing_key")
                 k = f"{u}\n{d['device_id']}"
                 if self.st["pq_keys"].get(k, x) != x:
                     continue
                 if x is not None:
-                    pq_marks[k] = x
+                    pq_marks[k] = t["xwing"] = x
                 out.append(t)
                 device_pins.update(staged)
 
@@ -598,13 +668,25 @@ class Bot:
             raise ValueError("room key from a device nobody vouches for")
         acct = self.account()
         me = (self.user_id, self.device_id, acct.ed25519_key.to_base64())
-        if p.get("type") != ROOM_KEY_TYPE or (p.get("sender_user_id"), p.get("sender_device_id"), p.get("sender_ed25519")) != (sender["user_id"], sender["device_id"], sender["ed25519"]) \
+        if p.get("type") not in (ROOM_KEY_TYPE, ROOM_KEY_TYPE_V2) or (p.get("sender_user_id"), p.get("sender_device_id"), p.get("sender_ed25519")) != (sender["user_id"], sender["device_id"], sender["ed25519"]) \
                 or (p.get("recipient_user_id"), p.get("recipient_device_id"), p.get("recipient_ed25519")) != me:
             raise ValueError("room key addressed elsewhere")
         k = p["content"]
-        if k.get("device_id") != sender["device_id"] or not isinstance(k.get("room_id"), str):
+        if k.get("device_id") != sender["device_id"] or not isinstance(k.get("room_id"), str) or not isinstance(k.get("session_id"), str):
             raise ValueError("malformed room key")
-        ig = vz.InboundGroupSession(vz.SessionKey(k["session_key"]))
+        if p["type"] == ROOM_KEY_TYPE_V2:
+            if not isinstance(k.get("sealed_session_key"), str):
+                raise ValueError("malformed room key")
+            info = room_key_info(sender["user_id"], sender["device_id"], sender["curve25519"], self.user_id, self.device_id, k["room_id"], k["session_id"])
+            try:
+                session_key = xwing_open(self.xwing_seed, info, k["sealed_session_key"]).decode()
+            except Exception:
+                raise ValueError("room key does not open") from None
+        elif isinstance(k.get("session_key"), str):
+            session_key = k["session_key"]
+        else:
+            raise ValueError("malformed room key")
+        ig = vz.InboundGroupSession(vz.SessionKey(session_key))
         if ig.session_id != k["session_id"]:
             raise ValueError("room key does not match its session")
         slot = f"{sender['curve25519']}\n{k['session_id']}"
@@ -685,7 +767,7 @@ class Bot:
         out = self.st["outbound"].get(room)
         if out:
             g = vz.GroupSession.from_pickle(out["pickle"], self.st.key)
-            current = {f"{t['user_id']}\n{t['device_id']}": t["curve25519"] for t in targets}
+            current = {f"{t['user_id']}\n{t['device_id']}": shared_tag(t) for t in targets}
             gone = any(k.split("\n")[0] not in members or current.get(k) != v for k, v in out["shared"].items())
             if not gone and g.message_index < ROTATE_AFTER_MESSAGES and time.time() - out["created"] < ROTATE_AFTER_S:
                 return g
@@ -699,7 +781,7 @@ class Bot:
 
     def share(self, room: str, g: vz.GroupSession, targets: list[dict]) -> None:
         out = self.st["outbound"][room]
-        todo = [t for t in targets if out["shared"].get(f"{t['user_id']}\n{t['device_id']}") != t["curve25519"]]
+        todo = [t for t in targets if out["shared"].get(f"{t['user_id']}\n{t['device_id']}") != shared_tag(t)]
         missing = [t for t in todo if not self.st["olm"].get(t["curve25519"])]
         acct = self.account()
         for i in range(0, len(missing), 100):  # the server's claim limit, as the browser batches
@@ -716,6 +798,7 @@ class Bot:
                 self.st["olm"].setdefault(t["curve25519"], []).append(s.pickle(self.st.key))
         acct = self.account()
         content = {"room_id": room, "session_id": g.session_id, "session_key": g.session_key.to_base64(), "device_id": self.device_id}
+        me = acct.curve25519_key.to_base64()
         msgs = []
         for t in todo:
             pickles = self.st["olm"].get(t["curve25519"])
@@ -724,6 +807,10 @@ class Bot:
             s = vz.Session.from_pickle(pickles[-1], self.st.key)
             payload = {"type": ROOM_KEY_TYPE, "sender_user_id": self.user_id, "sender_device_id": self.device_id, "sender_ed25519": acct.ed25519_key.to_base64(),
                        "recipient_user_id": t["user_id"], "recipient_device_id": t["device_id"], "recipient_ed25519": t["ed25519"], "content": content}
+            if t.get("xwing"):  # E7: only the sealed form travels to a device with an X-Wing key
+                info = room_key_info(self.user_id, self.device_id, me, t["user_id"], t["device_id"], room, g.session_id)
+                payload |= {"type": ROOM_KEY_TYPE_V2, "content": {"room_id": room, "session_id": g.session_id, "device_id": self.device_id,
+                                                                  "sealed_session_key": xwing_seal(t["xwing"], info, content["session_key"].encode())}}
             typ, ct = s.encrypt(json.dumps(payload).encode()).to_parts()
             pickles[-1] = s.pickle(self.st.key)
             msgs.append(({"user_id": t["user_id"], "device_id": t["device_id"], "type": ROOM_KEY_TYPE,
@@ -734,7 +821,7 @@ class Bot:
             self.s.call("PUT", "/api/v1/to-device", {"device_id": self.device_id, "messages": [m for m, _ in batch]})
             # Shared only once delivered: a failed send is sent again next time.
             for _, t in batch:
-                out["shared"][f"{t['user_id']}\n{t['device_id']}"] = t["curve25519"]
+                out["shared"][f"{t['user_id']}\n{t['device_id']}"] = shared_tag(t)
             self.st.save()
 
     def send(self, room: str, text: str, file: str | None = None) -> dict:

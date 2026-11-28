@@ -1,5 +1,5 @@
 {
-  "about": "Trust scenarios (E2EE spec §8) run through both clients: test_kybot.py Scenarios (kybot.py) and web/src/crypto/trustScenarios.test.ts (engine.ts). Each side builds the scenario by name and must report exactly expect. Members a_dana (devices d1, d2; in the pq_ scenarios both have X-Wing keys, E7, unless d1 is legacy), the sender, a bot of Dana's in a later lookup batch behind 99 filler members.",
+  "about": "Trust scenarios (E2EE spec §8) run through both clients: test_kybot.py Scenarios (kybot.py) and web/src/crypto/trustScenarios.test.ts (engine.ts). Each side builds the scenario by name and must report exactly expect. Members a_dana (devices d1, d2; in the pq_ scenarios both have X-Wing keys, E7, unless d1 is legacy; in the pq_bot_ scenarios the recipient is a bot of Dana's whose devices her list vouches for with their X-Wing keys, kymessages.bot-devices.v2), the sender, a bot of Dana's in a later lookup batch behind 99 filler members.",
   "scenarios": [
     {
       "name": "removal_seen_late",
@@ -71,6 +71,27 @@
       "expect": {
         "d1_gets_key": true,
         "d2_gets_key": true
+      }
+    },
+    {
+      "name": "pq_bot_key_stripped",
+      "says": "Dana vouched for her bot's device with its X-Wing key (kymessages.bot-devices.v2). The server lists her signed bot list with the key removed. The bot gets no room key.",
+      "expect": {
+        "bot_gets_key": false
+      }
+    },
+    {
+      "name": "pq_bot_downgrade_after_seen",
+      "says": "The sender saw the bot's device with its X-Wing key. Dana then signs a newer bot list without the key (a client from before E7). The bot gets no room key (no downgrade).",
+      "expect": {
+        "bot_gets_key": false
+      }
+    },
+    {
+      "name": "pq_bot_legacy",
+      "says": "Dana's bot list is from before E7: kymessages.bot-devices.v1, no X-Wing keys, never seen with one. The bot still gets the room key, over Olm only (the transition).",
+      "expect": {
+        "bot_gets_key": true
       }
     }
   ]

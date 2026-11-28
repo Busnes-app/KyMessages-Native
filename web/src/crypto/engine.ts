@@ -76,8 +76,12 @@ export interface QueryResult {
  * of four hex digits. Its owner vouches for a device only once the codes match, so a device the
  * server made up is never signed.
  */
-export function botDeviceCode(d: { user_id?: string; device_id: string; curve25519: string; ed25519: string }, botId = d.user_id ?? ''): string {
-  return pqc.hash('kymessages.bot-device-code.v1', botId, d.device_id, d.curve25519, d.ed25519).slice(0, 20).match(/.{4}/g)!.join('-');
+export function botDeviceCode(d: { user_id?: string; device_id: string; curve25519: string; ed25519: string; xwing_key?: string }, botId = d.user_id ?? ''): string {
+  // v2 covers the device's X-Wing key too (E7), so the server cannot swap it in before the owner signs.
+  const h = d.xwing_key
+    ? pqc.hash('kymessages.bot-device-code.v2', botId, d.device_id, d.curve25519, d.ed25519, d.xwing_key)
+    : pqc.hash('kymessages.bot-device-code.v1', botId, d.device_id, d.curve25519, d.ed25519);
+  return h.slice(0, 20).match(/.{4}/g)!.join('-');
 }
 
 /** Native bot accounts have bot_ user IDs (internal/api agent_handlers.go). */
@@ -657,9 +661,9 @@ export class CryptoEngine {
         }
         const checked = await this.checkDevice(userId, d);
         if (!checked || !trusted(d as DeviceKeys)) continue;
-        // E7: a key listed with a cross-signature that verified over it (bots have none yet). A
-        // device once seen with a key gets no room key without exactly that key (no downgrade).
-        const xwing = !vouched && isStr((d as DeviceKeys).xwing_key, 4096) ? (d as DeviceKeys).xwing_key : undefined;
+        // E7: a key listed with a cross-signature that verified over it, or a bot's on its owner's
+        // signed list. A device once seen with a key gets no room key without exactly that key.
+        const xwing = vouched ? vouched.get(d.device_id)?.xwing_key : isStr((d as DeviceKeys).xwing_key, 4096) ? (d as DeviceKeys).xwing_key : undefined;
         const pqKey = `pqk:${devKey(checked.target)}`;
         const pq = await this.store.get<PQRecord>(pqKey);
         if (pq && pq.xwing !== xwing) continue;
@@ -822,7 +826,10 @@ export class CryptoEngine {
       const uploaded: (BotDevice & { code: string })[] = [];
       for (const d of listed.devices?.[botId] ?? []) {
         const c = await this.checkDevice(botId, d);
-        if (c) uploaded.push({ device_id: c.target.device_id, curve25519: c.target.curve25519, ed25519: c.target.ed25519, code: botDeviceCode(c.target) });
+        if (!c) continue;
+        const x = isStr((d as DeviceKeys).xwing_key, 4096) ? { xwing_key: (d as DeviceKeys).xwing_key } : {};
+        const dev = { device_id: c.target.device_id, curve25519: c.target.curve25519, ed25519: c.target.ed25519, ...x };
+        uploaded.push({ ...dev, code: botDeviceCode(dev, botId) });
       }
       const rec = listed.bot_devices?.[botId];
       const mine = validBotList(rec) && rec.owner_id === this.userId ? rec : undefined;
@@ -852,8 +859,8 @@ export class CryptoEngine {
       const master = mine && (await this.identity.trustedMaster(this.userId, listed.master_keys?.[this.userId], listed.tenant_id, [], new Map()));
       const kept = master ? await this.identity.trustedBot(botId, this.userId, master, listed.tenant_id, mine) : new Map<string, BotDevice>();
       if (remove !== undefined) kept.delete(remove);
-      if (add) kept.set(add.device_id, { device_id: add.device_id, curve25519: add.curve25519, ed25519: add.ed25519 });
-      const list = [...kept.values()].map(({ device_id, curve25519, ed25519 }) => ({ device_id, curve25519, ed25519 }))
+      if (add) kept.set(add.device_id, { device_id: add.device_id, curve25519: add.curve25519, ed25519: add.ed25519, ...(add.xwing_key ? { xwing_key: add.xwing_key } : {}) });
+      const list = [...kept.values()].map(({ device_id, curve25519, ed25519, xwing_key }) => ({ device_id, curve25519, ed25519, ...(xwing_key ? { xwing_key } : {}) }))
         .sort((a, b) => (a.device_id < b.device_id ? -1 : a.device_id > b.device_id ? 1 : 0));
       const epoch = expectedEpoch + 1;
       const { version, signature } = await this.identity.signBotDevices(botId, epoch, list);

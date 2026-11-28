@@ -81,14 +81,15 @@ func (s *Server) handleE2EEPutBotDevices(w http.ResponseWriter, r *http.Request)
 			continue
 		}
 		dev, err := s.store.E2EE().GetDevice(r.Context(), botID, d.DeviceID)
-		if err != nil || dev.TenantID != tenantID || dev.Curve25519 != d.Curve25519 || dev.Ed25519 != d.Ed25519 {
+		// An entry without an X-Wing key is a client from before E7 vouching: the device stays v1.
+		if err != nil || dev.TenantID != tenantID || dev.Curve25519 != d.Curve25519 || dev.Ed25519 != d.Ed25519 || (d.XWingKey != "" && d.XWingKey != dev.XWingKey) {
 			s.writeError(w, http.StatusBadRequest, "The bot has no such device")
 			return
 		}
 	}
 	devices, _ := json.Marshal(req.Devices)
 	b := &store.E2EEBotDevices{TenantID: tenantID, BotUserID: botID, OwnerUserID: user.ID, OwnerVersion: req.Version, Epoch: req.Epoch, Devices: string(devices), Signature: req.Signature}
-	switch err := s.store.E2EE().PutBotDevices(r.Context(), b, req.ExpectedEpoch, proofOf(e2eeid.DomainBotDevices, msg, req.Signature)); {
+	switch err := s.store.E2EE().PutBotDevices(r.Context(), b, req.ExpectedEpoch, proofOf(e2eeid.BotDevicesDomain(req.Devices), msg, req.Signature)); {
 	case errors.Is(err, errProof):
 		s.writeError(w, http.StatusBadRequest, "The bot device list is not validly signed")
 	case errors.Is(err, store.ErrE2EEVersion):
