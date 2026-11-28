@@ -84,21 +84,36 @@ describe('CallKeys', () => {
     await a.keys.onSignal('p_carol', { v: 1, t: 'key', sealed: JSON.stringify({ from: 'DEV_CAROL1', key: { room_id: 'r1', call_id: 'call_1', generation: 1, key: btoa('c'.repeat(32)) } }) });
     expect(a.sealedFor).toEqual(['u_bob/DEV_BOB_01#1', 'u_carol/DEV_CAROL1#1']);
 
-    let sendAtDelivery: number[] = [];
-    vi.mocked(a.crypto.seal).mockImplementationOnce(async (to, key) => {
-      sendAtDelivery = [...a.frames.send];
-      return JSON.stringify({ from: 'DEV_ALICE_1', key, to });
-    });
-    await a.keys.setMembers(new Map([['p_bob', 'u_bob']]));
+    let sealed: (s: string) => void = () => undefined;
+    vi.mocked(a.crypto.seal).mockImplementationOnce(() => new Promise((resolve) => { sealed = resolve; }));
+    a.wire.length = 0;
+    const left = a.keys.setMembers(new Map([['p_bob', 'u_bob']]));
     // Carol left: her key is dropped, and only bob gets generation 2, before it is used.
+    await new Promise((r) => setTimeout(r, 0));
     expect(a.frames.peers.has('p_carol')).toBe(false);
     expect(vi.mocked(a.crypto.seal).mock.calls.at(-1)![0]).toEqual({ user_id: 'u_bob', device_id: 'DEV_BOB_01' });
     expect(vi.mocked(a.crypto.seal).mock.calls.at(-1)![1].generation).toBe(2);
-    expect(sendAtDelivery).toEqual([1]);
+    expect(a.frames.send).toEqual([1]);
+    sealed('sealed_2');
+    await left;
+    expect(a.wire).toEqual([{ peer: 'p_bob', data: { v: 1, t: 'key', sealed: 'sealed_2' } }]);
     expect(a.frames.send).toEqual([1, 2]);
     // Carol's later messages are ignored: she is not in the call.
     await a.keys.onSignal('p_carol', { v: 1, t: 'device', device_id: 'DEV_CAROL1' });
     expect(vi.mocked(a.crypto.seal).mock.calls).toHaveLength(3);
+  });
+
+  it('drops a key that opens after its peer left', async () => {
+    const a = participant('DEV_ALICE_1');
+    await a.keys.start();
+    await a.keys.setMembers(new Map([['p_bob', 'u_bob']]));
+    let opened: (k: CallKey) => void = () => undefined;
+    vi.mocked(a.crypto.open).mockImplementationOnce(() => new Promise((resolve) => { opened = resolve; }));
+    const arriving = a.keys.onSignal('p_bob', { v: 1, t: 'key', sealed: 'from bob' });
+    await a.keys.setMembers(new Map());
+    opened({ room_id: 'r1', call_id: 'call_1', generation: 1, key: btoa('b'.repeat(32)) });
+    await arriving;
+    expect(a.frames.peers.has('p_bob')).toBe(false);
   });
 
   it('answers a device named before the roster names its peer', async () => {
