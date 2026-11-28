@@ -29,9 +29,11 @@ device `scripts/kybot.py` with `scripts/requirements.txt`), `skill.go` (`go:embe
   code follows `engine.ts` `botDeviceCode` (one vector pinned on both sides). Its trust rules are
   the browser's, decided in one stage-then-commit step per lookup (`trusted_devices`, spec §8
   invariants): TOFU-pinned self-bound master keys, only cross-signed devices on the newest
-  signed list (a bot only through its owner's `kymessages.bot-devices.v1` list; a person's
+  signed list (a bot only through its owner's `kymessages.bot-devices.v1`/`.v2` list, v2 over
+  each device's X-Wing key; a person's
   device cross-signed `kymessages.device.v3` over its listed X-Wing key when it lists one, and,
-  once seen with a key, never trusted without exactly it, `pq_keys`, E7), lists only move
+  once seen with a key, never trusted without exactly it, `pq_keys`, E7; room keys to a device
+  with a key go only sealed, `room_key.v2`, by pyca HPKE `MLKEM768_X25519`), lists only move
   forward, a changed identity waits for `accept` (even if the server goes back to the old key),
   two keys for a first-seen user in one lookup refuse it. Room keys come only from such devices,
   or from mail a device sent while listed (its send-time cross-signature under the final key,

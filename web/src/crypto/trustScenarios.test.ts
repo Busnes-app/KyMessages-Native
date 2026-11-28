@@ -1,7 +1,7 @@
 import 'fake-indexeddb/auto';
 import { readFileSync } from 'node:fs';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { CryptoEngine, type KeyServer, type SealedMessage } from './engine';
+import { botDeviceCode, CryptoEngine, type KeyServer, type SealedMessage } from './engine';
 import { FakeKeyServer, TENANT } from './fakeKeyServer';
 import { loadCryptoSync } from './index';
 import { loadPQCFrom, pqc } from '../pqc/index';
@@ -35,8 +35,9 @@ async function engine(userId: string, api: KeyServer, store: string): Promise<Cr
 
 type Hook = (ids: string[], r: Awaited<ReturnType<KeyServer['query']>>) => void;
 
-/** Dana's two devices and vouched bot, and Erin, whose key queries pass through hook. */
-async function world() {
+/** Dana's two devices and vouched bot, and Erin, whose key queries pass through hook. The bot
+ * uploads its X-Wing key, as kybot.py does (E7); legacyBot: Dana vouches from before E7, without it. */
+async function world(legacyBot = false) {
   const server = new FakeKeyServer();
   const d1 = await engine('a_dana', server.as('a_dana'), 'dana-d1');
   const gen = vi.spyOn(pqc, 'masterGenerate');
@@ -48,7 +49,13 @@ async function world() {
   await d2.restoreIdentity(p.recoveryKey);
   const bot = await engine(BOT, server.as(BOT), BOT);
   server.botOwners.set(BOT, 'a_dana');
-  await d1.vouchForBot(BOT, 0, { add: (await d1.botDevices(BOT)).uploaded[0] });
+  server.devices.get(BOT)!.get(bot.deviceId)!.xwing_key = bot.xwing;
+  const up = (await d1.botDevices(BOT)).uploaded[0];
+  if (legacyBot) {
+    delete up.xwing_key;
+    up.code = botDeviceCode(up, BOT);
+  }
+  await d1.vouchForBot(BOT, 0, { add: up });
   let hook: Hook | undefined;
   const base = server.as('a_erin');
   const erin = await engine('a_erin', { ...base, query: async (ids, signal) => {
@@ -64,7 +71,7 @@ async function world() {
     delete rec.xwing_key;
     rec.master_signature = pqc.signDevice(danaSeed, TENANT, d.userId, d.deviceId, d.curve25519, d.ed25519);
   };
-  return { server, d1, d2, bot, erin, mailTo, legacy, setHook: (h: Hook) => (hook = h) };
+  return { server, d1, d2, bot, erin, mailTo, legacy, danaSeed, setHook: (h: Hook) => (hook = h) };
 }
 
 const masterView = (server: FakeKeyServer, user: string) => {
@@ -102,11 +109,33 @@ async function pq(edit: (w: Awaited<ReturnType<typeof world>>) => Promise<void> 
 }
 const d1Record = (w: Awaited<ReturnType<typeof world>>) => w.server.devices.get('a_dana')!.get(w.d1.deviceId)!;
 
+// E7 PR 2: Erin sends to Dana's bot, vouched for with its X-Wing key unless legacyBot.
+async function pqBot(edit: (w: Awaited<ReturnType<typeof world>>) => Promise<void> | void, seenFirst = false, legacyBot = false) {
+  const w = await world(legacyBot);
+  w.server.join('r', 'a_dana', BOT, 'a_erin');
+  if (seenFirst) {
+    await w.erin.encrypt('r', { type: 'text', body: 'sees the keys' });
+    w.server.mail.clear();
+    await w.erin.memberLeft('r');
+  }
+  await edit(w);
+  await w.erin.encrypt('r', { type: 'text', body: 'counts' });
+  return { bot_gets_key: w.mailTo(w.bot) > 0 };
+}
+
 const scenarios: Record<string, () => Promise<Record<string, boolean>>> = {
   pq_key_stripped: () => pq((w) => { delete d1Record(w).xwing_key; }),
   pq_key_swapped: () => pq((w) => { d1Record(w).xwing_key = pqc.xwingGenerate().public; }),
   pq_downgrade_after_seen: () => pq((w) => w.legacy(w.d1), true),
   pq_legacy_device: () => pq((w) => w.legacy(w.d1)),
+  pq_bot_key_stripped: () => pqBot((w) => { w.setHook((_, r) => { for (const d of r.bot_devices?.[BOT]?.devices ?? []) delete d.xwing_key; }); }),
+  // Dana signs a newer list without the key, as a client from before E7 would.
+  pq_bot_downgrade_after_seen: () => pqBot((w) => {
+    const l = w.server.botLists.get(BOT)!;
+    const devices = l.devices.map(({ device_id, curve25519, ed25519 }) => ({ device_id, curve25519, ed25519 }));
+    w.server.botLists.set(BOT, { ...l, epoch: l.epoch + 1, devices, signature: pqc.signBotDevices(w.danaSeed, TENANT, 'a_dana', l.version, BOT, l.epoch + 1, devices) });
+  }, true),
+  pq_bot_legacy: () => pqBot(() => undefined, false, true),
   async removal_seen_late() {
     const { server, d1, d2, erin, mailTo, setHook } = await world();
     server.join('r', 'a_dana', ...FILLERS, BOT, 'a_erin');

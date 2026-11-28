@@ -21,9 +21,9 @@ const claimBudget = 2 * time.Second
 func (s *e2eeStore) UpsertDevice(ctx context.Context, d *E2EEDevice) error {
 	now := time.Now().Unix()
 	res, err := s.store.db.ExecContext(ctx, s.store.rebind(`
-		INSERT INTO e2ee_devices (user_id, device_id, tenant_id, curve25519, ed25519, signature, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (user_id, device_id) DO NOTHING`),
-		d.UserID, d.DeviceID, d.TenantID, d.Curve25519, d.Ed25519, d.Signature, now)
+		INSERT INTO e2ee_devices (user_id, device_id, tenant_id, curve25519, ed25519, signature, xwing_key, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (user_id, device_id) DO NOTHING`),
+		d.UserID, d.DeviceID, d.TenantID, d.Curve25519, d.Ed25519, d.Signature, d.XWingKey, now)
 	if err != nil {
 		return err
 	}
@@ -38,6 +38,16 @@ func (s *e2eeStore) UpsertDevice(ctx context.Context, d *E2EEDevice) error {
 	}
 	if cur.TenantID != d.TenantID || cur.Curve25519 != d.Curve25519 || cur.Ed25519 != d.Ed25519 || cur.Signature != d.Signature {
 		return ErrE2EEKeyMismatch
+	}
+	// An X-Wing key (E7) is set once: a device from before E7 may add one, nobody may change it
+	// (the UPDATE matches only an empty key, so two racing uploads cannot both win).
+	if d.XWingKey != "" && d.XWingKey != cur.XWingKey {
+		if err := oneRow(s.store.db.ExecContext(ctx, s.store.rebind(`UPDATE e2ee_devices SET xwing_key = ? WHERE user_id = ? AND device_id = ? AND xwing_key = ''`), d.XWingKey, d.UserID, d.DeviceID)); err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return ErrE2EEKeyMismatch
+			}
+			return err
+		}
 	}
 	d.CreatedAt = cur.CreatedAt
 	return nil

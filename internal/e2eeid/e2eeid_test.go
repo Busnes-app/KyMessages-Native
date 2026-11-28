@@ -399,6 +399,10 @@ func botVectors(t *testing.T, ms, pub string) []vector {
 	const evil = `[{"device_id":"BOTDEVICE1","curve25519":"QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU","ed25519":"ZXZpbGV2aWxldmlsZXZpbGV2aWxldmlsZXZpbGV2aWw"}]`
 	sig := must(t, "signBotDevices", ms, tenant, owner, "1", bot, "2", devs).(string)
 	devList := must(t, "signDeviceList", ms, tenant, owner, "1", "2", `["BOTDEVICE1"]`).(string)
+	xp := must(t, "xwingPublic", seed("bot-xwing", xwing.SeedBytes)).(string)
+	withX := func(x string) string { return strings.TrimSuffix(devs, `}]`) + `,"xwing_key":"` + x + `"}]` }
+	devsPQ, swappedPQ := withX(xp), withX(must(t, "xwingPublic", seed("other-xwing", xwing.SeedBytes)).(string))
+	sigPQ := must(t, "signBotDevices", ms, tenant, owner, "1", bot, "2", devsPQ).(string)
 	return []vector{
 		{Name: "bot devices verify", Call: "verifyBotDevices", Args: []string{pub, tenant, owner, "1", bot, "2", devs, sig}, Want: true},
 		{Name: "bot devices at another epoch", Call: "verifyBotDevices", Args: []string{pub, tenant, owner, "1", bot, "3", devs, sig}, Want: false},
@@ -407,6 +411,12 @@ func botVectors(t *testing.T, ms, pub string) []vector {
 		{Name: "bot devices with a device's key swapped", Call: "verifyBotDevices", Args: []string{pub, tenant, owner, "1", bot, "2", evil, sig}, Want: false},
 		{Name: "bot devices emptied", Call: "verifyBotDevices", Args: []string{pub, tenant, owner, "1", bot, "2", `[]`, sig}, Want: false},
 		{Name: "a device list is no bot device list", Call: "verifyBotDevices", Args: []string{pub, tenant, owner, "1", bot, "2", devs, devList}, Want: false},
+		// E7 PR 2: with a device's X-Wing key the list is kymessages.bot-devices.v2 over it.
+		{Name: "bot devices v2 verify", Call: "verifyBotDevices", Args: []string{pub, tenant, owner, "1", bot, "2", devsPQ, sigPQ}, Want: true},
+		{Name: "bot devices v2 with the X-Wing key stripped", Call: "verifyBotDevices", Args: []string{pub, tenant, owner, "1", bot, "2", devs, sigPQ}, Want: false},
+		{Name: "bot devices v2 with another X-Wing key", Call: "verifyBotDevices", Args: []string{pub, tenant, owner, "1", bot, "2", swappedPQ, sigPQ}, Want: false},
+		{Name: "a v1 bot list is no v2 list", Call: "verifyBotDevices", Args: []string{pub, tenant, owner, "1", bot, "2", devsPQ, sig}, Want: false},
+		{Name: "bot device code v2", Call: "hash", Args: []string{"kymessages.bot-device-code.v2", bot, "BOTDEVICE1", "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU", "MDEyMzQ1Njc4OWFiY2RlZmdoaWprbG1ub3BxcnN0dXY", xp}, Want: must(t, "hash", "kymessages.bot-device-code.v2", bot, "BOTDEVICE1", "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU", "MDEyMzQ1Njc4OWFiY2RlZmdoaWprbG1ub3BxcnN0dXY", xp)},
 	}
 }
 
