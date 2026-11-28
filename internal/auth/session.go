@@ -32,9 +32,31 @@ func CookieName(base string, cfg config.SecurityConfig) string {
 
 var ErrPasswordChangeRequired = errors.New("password change required")
 
+// ErrOrgInactive refuses a credential whose org is suspended or otherwise not serving.
+var ErrOrgInactive = errors.New("organization is suspended or inactive")
+
 type SessionManager struct {
 	store  store.Store
 	config config.SecurityConfig
+	// orgActive, set in multi mode only, refuses every credential of an org that stopped serving.
+	orgActive func(ctx context.Context, orgID string) (bool, error)
+}
+
+// SetOrgCheck makes authentication refuse a user or bot whose org is not active (multi mode).
+func (sm *SessionManager) SetOrgCheck(fn func(ctx context.Context, orgID string) (bool, error)) {
+	sm.orgActive = fn
+}
+
+// orgRefusal is ErrOrgInactive when u's org stopped serving, or the lookup's error.
+func (sm *SessionManager) orgRefusal(ctx context.Context, u *store.User) error {
+	if sm.orgActive == nil || u.OrgID == "" {
+		return nil
+	}
+	ok, err := sm.orgActive(ctx, u.OrgID)
+	if err == nil && !ok {
+		err = ErrOrgInactive
+	}
+	return err
 }
 
 func NewSessionManager(st store.Store, cfg config.SecurityConfig) *SessionManager {
@@ -161,6 +183,11 @@ func (sm *SessionManager) AuthenticateRequest(r *http.Request) (*store.User, *st
 		return nil, nil, err
 	}
 
+	// The session is kept: tenancy sync revokes it, and a lookup error must not sign anyone out.
+	if err := sm.orgRefusal(r.Context(), user); err != nil {
+		return nil, nil, err
+	}
+
 	// A restricted session never authorizes product operations or private settings.
 	if user.MustChangePassword && !((r.Method == http.MethodGet && r.URL.Path == "/api/auth/me") || (r.Method == http.MethodPost && (r.URL.Path == "/api/auth/change-password" || r.URL.Path == "/api/auth/logout"))) {
 		return nil, nil, ErrPasswordChangeRequired
@@ -185,6 +212,9 @@ func (sm *SessionManager) authenticateAgent(ctx context.Context, rawToken string
 	allowed, ownershipErr := sm.store.InstallerUserAllowed(ctx, owner)
 	if ownershipErr != nil || !allowed {
 		return nil, nil, store.ErrNotFound
+	}
+	if err := errors.Join(sm.orgRefusal(ctx, botUser), sm.orgRefusal(ctx, owner)); err != nil {
+		return nil, nil, err
 	}
 	now := time.Now().UTC()
 	if agent.LastUsedAt == nil || now.Sub(*agent.LastUsedAt) >= 5*time.Minute {

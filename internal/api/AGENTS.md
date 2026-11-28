@@ -86,8 +86,14 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
 - `PurgeDeletedOrgs` is the leased `org_purge` job: per deleted org, attachment blobs then rows in
   batches of 200, re-checking the lease before each batch, then `store.PurgeTenantRows`, then
   `DeletePrefix` (which takes any blob an in-flight upload wrote), then `MarkTenantPurged`
-  (`TestTenancySyncDeletedOrgIsPurged`). `SyncTenancy` is the leased
-  `tenancy_sync` job (incremental, full once a day); `StartupTenancySync` runs before serving.
+  (`TestTenancySyncDeletedOrgIsPurged`). `SyncTenancy(full)` is the leased
+  `tenancy_sync` job (incremental every 10 s, full once a day when `TenancyFullSyncDue`);
+  `StartupTenancySync` runs before serving.
+- Suspension (multi mode): `writeAuthError` answers `auth.ErrOrgInactive` with 403
+  "Organization is suspended or inactive"; `chatSessionCheck` (each socket ping, call admission)
+  requires the user's org active; push already skips it (`ListPushRecipients` joins
+  `tenants.status = 'active'`) (`TestSuspendedOrgRefusesEveryCredentialBeforeRevocation`,
+  `TestSuspendThroughSyncClosesSocketAndResumeRestores`).
 - The org storage pool (`pool.go`, multi mode, customer orgs only; the staff org and org-less
   operators are exempt). Uploads check KyIdentity's grant (`AttachmentQuotaLimits.Pool`), and
   `KY_ATTACHMENTS_MAX_TOTAL_BYTES` does not apply (startup warns when it is set). An upload with

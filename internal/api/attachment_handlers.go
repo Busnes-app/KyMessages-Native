@@ -753,12 +753,17 @@ func (s *Server) PurgeDeletedOrgs(ctx context.Context, held func() bool) error {
 	return nil
 }
 
-// SyncTenancy is the leased tenancy-sync job's tick: incremental, or full once a day.
-func (s *Server) SyncTenancy(ctx context.Context, _ time.Time) error {
+// SyncTenancy is the leased tenancy-sync job's tick: incremental, or the daily full read.
+func (s *Server) SyncTenancy(ctx context.Context, full bool) error {
 	if !s.config.Tenancy.IsMultiTenant() {
 		return nil
 	}
-	return s.kyidentity.SyncTenancy(ctx, s.kyidentity.FullSyncDue(ctx), false)
+	return s.kyidentity.SyncTenancy(ctx, full, false)
+}
+
+// TenancyFullSyncDue reports whether the daily full read is due.
+func (s *Server) TenancyFullSyncDue(ctx context.Context) bool {
+	return s.config.Tenancy.IsMultiTenant() && s.kyidentity.FullSyncDue(ctx)
 }
 
 // StartupTenancySync is the full read every multi-mode replica makes before it serves.
