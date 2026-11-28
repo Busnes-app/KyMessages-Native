@@ -53,13 +53,46 @@ async function person(browserType, browserName, username) {
 const remoteVideoDecodes = (page) => page.evaluate(() =>
   [...document.querySelectorAll('.ky-call-tile:not(.is-screen) video.ky-call-video:not(.is-mirrored)')].some((v) => v.videoWidth > 0 && v.currentTime > 0));
 
+// The camera as one solid colour, so a receiver can tell decrypted video from ciphertext
+// decoded as noise (VP8's clear header lets a decoder show frames from either).
+const PAINT = [230, 40, 200];
+const paintCamera = (context) => context.addInitScript((rgb) => {
+  const real = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+  navigator.mediaDevices.getUserMedia = async (c) => {
+    const audio = c?.audio ? await real({ audio: c.audio }) : new MediaStream();
+    if (!c?.video) return audio;
+    const canvas = Object.assign(document.createElement('canvas'), { width: 320, height: 240 });
+    const g = canvas.getContext('2d');
+    let n = 0;
+    setInterval(() => {
+      g.fillStyle = `rgb(${rgb})`;
+      g.fillRect(0, 0, 320, 240);
+      g.fillStyle = '#000';
+      g.fillRect((n += 4) % 300, 0, 8, 8); // keeps frames coming
+    }, 50);
+    return new MediaStream([...audio.getTracks(), ...canvas.captureStream(15).getVideoTracks()]);
+  };
+}, PAINT.join(','));
+
+// Whether a remote camera tile shows the painted colour at its centre.
+const remoteVideoPainted = (page) => page.evaluate((rgb) =>
+  [...document.querySelectorAll('.ky-call-tile:not(.is-screen) video.ky-call-video:not(.is-mirrored)')].some((v) => {
+    if (!v.videoWidth) return false;
+    const c = Object.assign(document.createElement('canvas'), { width: v.videoWidth, height: v.videoHeight });
+    const g = c.getContext('2d');
+    g.drawImage(v, 0, 0);
+    const px = g.getImageData(c.width >> 1, c.height >> 1, 1, 1).data;
+    return rgb.every((x, i) => Math.abs(px[i] - x) < 40);
+  }), PAINT);
+
 const screenDecodes = (page) => page.evaluate(() =>
   [...document.querySelectorAll('.ky-call-tile.is-screen video')].some((v) => v.videoWidth > 0 && v.currentTime > 0));
 
-async function call(browserType, browserName, dropKeys) {
+async function call(browserType, browserName, dropKeys, join = 'video', paint = false) {
   const a = await person(browserType, browserName, 'admin');
   const b = await person(browserType, browserName, 'callee');
   try {
+    if (paint) await paintCamera(a.context);
     if (dropKeys) {
       // A server that withholds call keys: the callee's socket loses every e2ee_key frame, both ways.
       await b.context.addInitScript(() => {
@@ -76,7 +109,7 @@ async function call(browserType, browserName, dropKeys) {
     const users = await (await a.page.request.get('/api/v1/users')).json();
     const callee = (users.users ?? users).find((u) => u.username === 'callee');
     const csrf = (await a.context.cookies()).find((c) => c.name === 'ky_csrf')?.value;
-    const name = `E6 call ${test.info().project.name} ${dropKeys ? 'withheld' : 'keyed'}`;
+    const name = `E6 call ${test.info().project.name} ${dropKeys ? 'withheld' : 'keyed'} ${join}`;
     const created = await a.page.request.post('/api/v1/rooms', { headers: { 'X-CSRF-Token': csrf }, data: { kind: 'channel', name, member_ids: [callee.id] } });
     expect(created.ok(), await created.text()).toBe(true);
 
@@ -86,7 +119,7 @@ async function call(browserType, browserName, dropKeys) {
     }
     await a.page.getByRole('button', { name: 'Video call', exact: true }).click();
     await expect(a.page.locator('.ky-call-encryption')).toHaveText('End-to-end encrypted', { timeout: 15_000 });
-    await b.page.getByRole('button', { name: /^Join video call/ }).click();
+    await b.page.getByRole('button', { name: join === 'video' ? /^Join video call/ : /^Join audio call/ }).click();
     await expect(b.page.locator('.ky-call-encryption')).toHaveText('End-to-end encrypted', { timeout: 15_000 });
     return { a, b };
   } catch (e) {
@@ -111,6 +144,20 @@ test.describe('end-to-end encrypted calls', () => {
       // A shared screen adds a transceiver the callee only meets in a renegotiation offer.
       await a.page.getByRole('button', { name: 'Share', exact: true }).click();
       await expect.poll(() => screenDecodes(b.page), { timeout: 30_000 }).toBe(true);
+    } finally {
+      await a.browser.close();
+      await b.browser.close();
+    }
+  });
+
+  // Peer IDs are time-ordered, so the callee, who joins second, answers: the caller's video
+  // arrives on a transceiver the callee only gets from the offer.
+  test('an audio-only answerer sees the caller\'s video', async ({ playwright, browserName }) => {
+    const { a, b } = await call(playwright[browserName], browserName, false, 'audio', true);
+    try {
+      await expect.poll(() => remoteVideoPainted(b.page), { timeout: 30_000 }).toBe(true);
+      // The callee really sends no video.
+      expect(await remoteVideoDecodes(a.page)).toBe(false);
     } finally {
       await a.browser.close();
       await b.browser.close();

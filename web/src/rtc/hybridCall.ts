@@ -377,6 +377,8 @@ export class HybridCallController {
           await pc.setLocalDescription({ type: 'rollback' }).catch(() => undefined);
         }
         await pc.setRemoteDescription(new RTCSessionDescription(desc));
+        // Before the answer: the offer may have made transceivers (an audio-only answerer's video),
+        // and Chromium never runs a transform set once the answer is applied.
         this.guardLink(sig.from, entry);
         await this.flushCandidates(entry);
         const answer = await pc.createAnswer();
@@ -937,8 +939,8 @@ export class HybridCallController {
         entry.screenSender = pc.addTrack(track, this.screenStream);
       }
     }
-    // Before any remote description: Chromium never runs a transform set on an answerer's
-    // transceiver after setRemoteDescription, and its media would then flow around the cipher.
+    // Before any description: a transform must be on each transceiver before its answer is
+    // applied (Chromium never runs one set later), or its media flows around the cipher.
     // A link that cannot be guarded is still made: every offer and answer guards again and
     // stops there, so it is never negotiated.
     try { this.guardLink(peerId, entry); } catch { /* never negotiated, as above */ }
