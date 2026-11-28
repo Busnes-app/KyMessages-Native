@@ -4,6 +4,7 @@
 import { adminFetch, errorMessage } from '../api';
 import { arr, bool, obj, str } from '../dto';
 import { keepStorage } from '../persist';
+import type { CallCrypto } from '../rtc/callE2EE';
 import { Conflict, CryptoEngine, DeviceChanged, EARLY, type ClaimedKey, type DeviceKeys, type KeyServer, type Mail, type QueryResult, type RoomInner } from '../crypto/engine';
 import type { BackupEntry, DeviceList, IdentityChange, IdentityStatus, MasterKeyRecord, OwnMaster, PairingJoin, PairingOffer } from '../crypto/identity';
 import { loadCrypto } from '../crypto/index';
@@ -550,6 +551,16 @@ async function withEngine<T>(fn: (e: CryptoEngine) => Promise<T>): Promise<T> {
     if (current === entry) invalidateEntry(entry);
     return fn(await engine());
   }
+}
+
+/** This device's Olm side of a call (rtc/callE2EE.ts); rejects when encryption is not running. */
+export async function callCrypto(): Promise<CallCrypto> {
+  const { deviceId } = await engine();
+  return {
+    deviceId,
+    seal: (to, key) => withEngine((e) => e.sealCallKey(to, key)),
+    open: (from, sealed) => withEngine((e) => e.openCallKey(from, sealed)),
+  };
 }
 
 /** Whether userId's device is running here now (started, or restarted by a retry or a

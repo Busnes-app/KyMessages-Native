@@ -41,6 +41,8 @@ class FakeWebSocket {
 beforeEach(() => {
   FakeWebSocket.instances = [];
   vi.stubGlobal('WebSocket', FakeWebSocket);
+  // Calls need encoded-frame transforms (E6); jsdom has none.
+  vi.stubGlobal('RTCRtpScriptTransform', class {});
 });
 
 afterEach(() => {
@@ -1001,6 +1003,36 @@ describe('Native Chat page', () => {
     await screen.findByRole('heading', { name: 'Welcome to #general' });
     // The hash is written by an effect after the room renders.
     await waitFor(() => expect(window.location.hash).toBe('#room=rm_gen'));
+  });
+
+  it('refuses a call before taking a seat in a browser without frame transforms (E6)', async () => {
+    vi.stubGlobal('RTCRtpScriptTransform', undefined);
+    const start = vi.spyOn(HybridCallController.prototype, 'start');
+    const calls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      calls.push(url);
+      if (url === '/api/v1/bootstrap') {
+        return Promise.resolve(json({
+          user: { id: 'u_alice', username: 'alice', display_name: 'Alice', role: 'user' },
+          tenant: { id: 'default', slug: 'default', display_name: 'Busnes HQ', plan: 'self_hosted' },
+          rooms: [{
+            id: 'rm_gen', tenant_id: 'default', kind: 'channel', name: 'general', topic: '',
+            is_private: false, last_seq: 0, created_by: 'u_alice', created_at: Date.now(),
+            role: 'owner', last_read_seq: 0, unread_count: 0, notify_mode: 'all',
+          }],
+        }));
+      }
+      if (url.startsWith('/api/v1/rooms/rm_gen/messages')) return Promise.resolve(json({ messages: [], has_more: false }));
+      return Promise.resolve(json({ error: 'not found' }, 404));
+    }));
+
+    render(<Chat />);
+    await screen.findByRole('heading', { name: 'Welcome to #general' });
+    fireEvent.click(screen.getByRole('button', { name: 'Audio call' }));
+    expect(await screen.findByText(/cannot encrypt calls end to end/)).toBeTruthy();
+    expect(calls.some((u) => u.includes('/calls/join'))).toBe(false);
+    expect(start).not.toHaveBeenCalled();
   });
 
   it('keeps a call roster received while joining instead of the older join response', async () => {

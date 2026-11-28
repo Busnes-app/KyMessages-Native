@@ -214,3 +214,6 @@ export const vouchForBot = async (_bot: string, expected: number, { add, remove 
   fakeBots.vouched = add ? [...keep, { device_id: add.device_id, curve25519: add.curve25519, ed25519: add.ed25519 }] : keep;
   fakeBots.epoch++;
 };
+
+/** A device that seals nothing: page tests never exchange call keys. */
+export const callCrypto = async () => ({ deviceId: 'DEVICE0001', seal: async () => undefined, open: async (): Promise<never> => { throw new Error('no call keys in page tests'); } });

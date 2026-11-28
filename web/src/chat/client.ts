@@ -743,7 +743,7 @@ export class ChatSocket {
     roomId: string,
     callId: string,
     toPeerId: string,
-    kind: 'offer' | 'answer' | 'ice',
+    kind: 'offer' | 'answer' | 'ice' | 'e2ee_key',
     data: unknown,
   ): void {
     this.sendRaw({

@@ -22,6 +22,9 @@ import type { CryptoStore } from './store';
 export { Conflict } from './records';
 
 export const ROOM_KEY_TYPE = 'kymessages.room_key.v1';
+/** A participant's call key over Olm (§7); never mailed, never a room key. */
+export const CALL_KEY_TYPE = 'kymessages.call_key.v1';
+const CALL_KEY = /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]$/;
 /** The Olm payload for a device with an X-Wing key (E7): the session key sealed to that key. */
 export const ROOM_KEY_TYPE_V2 = 'kymessages.room_key.v2';
 export const ROTATE_AFTER_MESSAGES = 100;
@@ -223,6 +226,25 @@ interface RoomKeyPayload {
   recipient_device_id: string;
   recipient_ed25519: string;
   content: { room_id: string; session_id: string; session_key: string; device_id: string };
+}
+
+/**
+ * A call key (rtc/callE2EE.ts): the sender's 32 random bytes, unpadded base64. `gone` names
+ * peers that hold no copy of it (the sender's most recent 64 departures, or the non-members a
+ * receiver asked about), so receivers know it is not a key those peers hold.
+ */
+export interface CallKey { room_id: string; call_id: string; generation: number; key: string; gone: string[] }
+
+/** The Olm plaintext that carries a call key. */
+interface CallKeyPayload {
+  type: typeof CALL_KEY_TYPE;
+  sender_user_id: string;
+  sender_device_id: string;
+  sender_ed25519: string;
+  recipient_user_id: string;
+  recipient_device_id: string;
+  recipient_ed25519: string;
+  content: CallKey;
 }
 
 /** The same for a device with an X-Wing key: only the sealed session key travels (E7). */
@@ -741,6 +763,85 @@ export class CryptoEngine {
    */
   async memberLeft(roomId: string): Promise<void> {
     await this.locked(() => this.store.write([], [`out:${roomId}`]));
+  }
+
+  // --- Calls (§7) ---
+
+  /**
+   * Seals this participant's call key over Olm to one device, or answers undefined when that
+   * device is not a recipient under the same stage-then-commit trust decision as room keys
+   * (`verifiedDevices`: on its user's final signed list, cross-signed by the final key). Refused
+   * (NotVerified) unless this device is itself verified by the same query.
+   */
+  sealCallKey(to: { user_id: string; device_id: string }, ck: CallKey): Promise<string | undefined> {
+    return this.locked(async () => {
+      try {
+        if (!(await this.identity.isVerified())) throw new NotVerified();
+        const ids = to.user_id === this.userId ? [to.user_id] : [to.user_id, this.userId];
+        const t = (await this.verifiedDevices(ids, { trusted: false })).find((d) => d.user_id === to.user_id && d.device_id === to.device_id);
+        if (!t) return undefined;
+        await this.openOlmSessions([t]);
+        const found = await this.olmSessionFor(t.curve25519);
+        if (!found) return undefined;
+        const [k, s] = found;
+        try {
+          const payload: CallKeyPayload = {
+            type: CALL_KEY_TYPE,
+            sender_user_id: this.userId, sender_device_id: this.deviceId, sender_ed25519: this.ed25519,
+            recipient_user_id: t.user_id, recipient_device_id: t.device_id, recipient_ed25519: t.ed25519,
+            content: { room_id: ck.room_id, call_id: ck.call_id, generation: ck.generation, key: ck.key, gone: ck.gone },
+          };
+          const enc = s.encrypt(JSON.stringify(payload));
+          try {
+            // The ratchet is saved before the message leaves, so a message key is never reused.
+            await this.store.write([[k, { pickle: s.pickle(this.key), used: Date.now() } satisfies OlmRecord]]);
+            return JSON.stringify({ algorithm: 'olm.v1', sender_key: this.curve25519, sender_device_id: this.deviceId, type: enc.type, body: enc.ciphertext });
+          } finally {
+            enc.free();
+          }
+        } finally {
+          s.free();
+        }
+      } catch (e) {
+        this.reportVerdict(e);
+        throw e;
+      }
+    });
+  }
+
+  /**
+   * Opens a call key sealed by sealCallKey. The sender must be a current device of fromUserId
+   * under `verifiedDevices` (no send-time fallback: a call is live), the Olm message must decrypt
+   * under that device's key, and the payload must name both ends exactly.
+   */
+  async openCallKey(fromUserId: string, sealed: string): Promise<CallKey> {
+    const r = await this.locked(async () => {
+      const c = parseJSON(sealed);
+      if (!isObj(c) || c.algorithm !== 'olm.v1' || !isStr(c.sender_key, 64) || !isStr(c.sender_device_id, 64) || (c.type !== 0 && c.type !== 1) || !isStr(c.body, 8192)) {
+        throw new Error('Malformed call key');
+      }
+      const sender = (await this.verifiedDevices([fromUserId])).find((d) => d.user_id === fromUserId && d.device_id === c.sender_device_id && d.curve25519 === c.sender_key);
+      if (!sender) throw new Error('Call key from an unverified device');
+      const { plaintext, preKey, writes } = await this.olmDecrypt(sender.curve25519, c.type, c.body);
+      await this.store.write(writes);
+      const p = parseJSON(plaintext);
+      if (
+        !isObj(p) || p.type !== CALL_KEY_TYPE ||
+        p.sender_user_id !== sender.user_id || p.sender_device_id !== sender.device_id || p.sender_ed25519 !== sender.ed25519 ||
+        p.recipient_user_id !== this.userId || p.recipient_device_id !== this.deviceId || p.recipient_ed25519 !== this.ed25519 ||
+        !isObj(p.content)
+      ) {
+        throw new Error('Call key addressed elsewhere');
+      }
+      const k = p.content;
+      if (!isStr(k.room_id, 128) || !isStr(k.call_id, 128) || !Number.isInteger(k.generation) || (k.generation as number) < 0 || !isStr(k.key, 43) || !CALL_KEY.test(k.key) ||
+        !Array.isArray(k.gone) || k.gone.length > 64 || !k.gone.every((g) => isStr(g, 64))) {
+        throw new Error('Malformed call key');
+      }
+      return { preKey, key: { room_id: k.room_id, call_id: k.call_id, generation: k.generation as number, key: k.key, gone: k.gone as string[] } };
+    });
+    if (r.preKey) await this.publishKeys().catch(() => undefined);
+    return r.key;
   }
 
   // --- Identity (identity.ts) ---

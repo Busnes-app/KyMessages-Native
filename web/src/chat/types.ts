@@ -224,7 +224,7 @@ export interface CallSignalData {
   to: string;
   from_peer_id?: string;
   to_peer_id?: string;
-  kind: 'offer' | 'answer' | 'ice';
+  kind: 'offer' | 'answer' | 'ice' | 'e2ee_key';
   payload: unknown;
 }
 
@@ -781,7 +781,7 @@ export function parseWsEvent(raw: unknown): WsServerEvent | null {
       case 'call.signal': {
         if (data === undefined || data === null) return null;
         const d = obj(data);
-        const sigKind = oneOf(d.kind, ['offer', 'answer', 'ice'] as const);
+        const sigKind = oneOf(d.kind, ['offer', 'answer', 'ice', 'e2ee_key'] as const);
         const fromPeer = str(d.from_peer_id ?? d.from, 128);
         const toPeer = str(d.to_peer_id ?? d.to, 128);
         return {

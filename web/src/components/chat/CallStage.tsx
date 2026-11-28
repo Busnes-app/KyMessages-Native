@@ -1,5 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Lock,
+  LockOpen,
   Maximize2,
   Mic,
   MicOff,
@@ -14,7 +16,15 @@ import {
   VideoOff,
   Wifi,
 } from 'lucide-react';
-import type { CallParticipantTile, HybridCallSnapshot } from '../../rtc/hybridCall';
+import type { CallEncryption, CallParticipantTile, HybridCallSnapshot } from '../../rtc/hybridCall';
+
+/** What the call screen says about media protection (spec §7, §11): [label, detail]. */
+const CALL_ENCRYPTION: Record<CallEncryption, [string, string]> = {
+  e2ee: ['End-to-end encrypted', 'Audio and video are encrypted on each device; the server cannot read them (not independently audited).'],
+  guests: ['Guests: in transit only', 'Members are end-to-end encrypted; guests\' audio and video are encrypted in transit only, so the server could read them.'],
+  relay: ['Relay: in transit only', 'Relayed calls are encrypted in transit only, so the relay server could read them.'],
+  transit: ['Encrypted in transit', 'Audio and video are encrypted in transit only, so the server could read them.'],
+};
 
 const RemoteAudioTrack: React.FC<{ stream: MediaStream | null }> = ({ stream }) => {
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -264,6 +274,10 @@ export const CallStage: React.FC<CallStageProps> = ({
           >
             {isP2P ? <Wifi size={12} aria-hidden="true" /> : <Radio size={12} aria-hidden="true" />}
             <span>{isP2P ? 'Direct' : 'Relayed · IP hidden'}</span>
+          </span>
+          <span className="ky-call-encryption" role="note" title={CALL_ENCRYPTION[snapshot.encryption][1]}>
+            {snapshot.encryption === 'e2ee' ? <Lock size={12} aria-hidden="true" /> : <LockOpen size={12} aria-hidden="true" />}
+            <span>{CALL_ENCRYPTION[snapshot.encryption][0]}</span>
           </span>
           <span className="ky-call-timer" title="Time in call">
             <span className="sr-only">Time in call </span>

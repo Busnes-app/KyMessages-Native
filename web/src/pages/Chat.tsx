@@ -101,9 +101,10 @@ import { CreateChannelModal, SearchModal, StartDMModal } from '../components/cha
 import { EncryptionIdentityGate, IdentityChangedBanner, useIdentityStatus, VerifyAnotherDevice } from '../components/chat/EncryptionIdentity';
 import { BotDevices } from '../components/chat/BotDevices';
 import { searchIndexFor } from '../chat/searchIndex';
-import { checkRoomIdentities, encryptionReadyFor, keyGeneration, keysArrivedFor, onEncryptionPending, onRoomKeys, openMessages, receiveRoomKeys, retryable, roomMemberLeft, startE2EE } from '../chat/e2ee';
+import { callCrypto, checkRoomIdentities, encryptionReadyFor, keyGeneration, keysArrivedFor, onEncryptionPending, onRoomKeys, openMessages, receiveRoomKeys, retryable, roomMemberLeft, startE2EE } from '../chat/e2ee';
 import { CallAudioLayer, CallStage } from '../components/chat/CallStage';
 import { HybridCallController, type HybridCallSnapshot } from '../rtc/hybridCall';
+import { framesSupported, UNSUPPORTED_BROWSER } from '../rtc/callE2EE';
 
 export interface ActiveCallSummary {
   roomId: string;
@@ -1780,6 +1781,9 @@ export const Chat: React.FC<ChatProps> = ({
       if (callSnap && callSnap.roomId !== roomId) {
         await handleLeaveCall();
       }
+      // Calls are frame-encrypted (E6): nothing weaker is offered, so check before taking a seat.
+      if (!framesSupported()) throw new Error(UNSUPPORTED_BROWSER);
+      const e2ee = await callCrypto();
       const revision = callRevisionsRef.current[roomId] ?? 0;
       const joinResp = await joinRoomCall(roomId, { audio: true, video: withVideo });
       callCtrlRef.current?.dispose();
@@ -1787,6 +1791,7 @@ export const Chat: React.FC<ChatProps> = ({
         localUserId: me.id,
         localDisplayName: me.display_name || me.username,
         isGuest: false,
+        e2ee,
         socket: () => socketRef.current,
         rejoin: (media) => joinRoomCall(roomId,media),
         onEnded: () => { callCtrlRef.current = null; setCallSnap(null); setCallExpanded(false); },

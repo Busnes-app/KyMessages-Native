@@ -2116,6 +2116,14 @@
   color: #4deeea;
 }
 
+.ky-call-encryption {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  font-size: 0.74rem;
+  color: #cbd5e1;
+}
+
 .ky-call-timer {
   font-size: 0.75rem;
   font-weight: 600;
