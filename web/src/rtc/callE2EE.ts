@@ -152,6 +152,8 @@ const GONE = 64;
  * replacement key is in use, and a remaining peer's frames open only under a key that names
  * the departed peers in `gone`, so never under a key they hold.
  */
+const RETRY_MS = 1000;
+
 export class CallKeys {
   private generation = 0;
   private raw = new Uint8Array(32);
@@ -233,8 +235,10 @@ export class CallKeys {
     const k = await this.crypto.open(user, w.sealed);
     if (k.call_id !== this.callId || k.room_id !== this.roomId || !Number.isInteger(k.generation) || unb64(k.key).byteLength !== 32) return;
     if (this.closed || this.members.get(peer) !== user) return;
+    // Only a newer key: an older one may be held by a peer that has since left.
     const newest = this.latest.get(peer);
-    if (!newest || k.generation > newest.generation) this.latest.set(peer, k);
+    if (newest && k.generation <= newest.generation) return;
+    this.latest.set(peer, k);
     if (this.covers(peer, k)) await this.install(peer, k);
   }
 
@@ -278,15 +282,22 @@ export class CallKeys {
     if (generation === this.generation && !this.closed) await this.frames.setSendKey(generation, raw);
   }
 
-  private async deliver(peer: string): Promise<void> {
+  private async deliver(peer: string, tries = 3): Promise<void> {
     const to = this.devices.get(peer);
     if (!to) return;
     const key: CallKey = { room_id: this.roomId, call_id: this.callId, generation: this.generation, key: b64(this.raw), gone: this.gone };
+    // A newer key, or the peer gone, meanwhile: the newer delivery covers it.
+    const current = () => !this.closed && this.devices.get(peer) === to && key.generation === this.generation;
     try {
       const sealed = await this.crypto.seal(to, key);
-      // A newer key, or the peer gone, while sealing: the newer delivery covers it.
-      if (sealed && !this.closed && this.devices.get(peer) === to && key.generation === this.generation) this.signal(peer, { v: 1, t: 'key', sealed });
+      if (sealed && current()) this.signal(peer, { v: 1, t: 'key', sealed });
     } catch (e) {
+      // Nothing else resends while the roster stands still, so a failed seal is retried.
+      if (tries > 1 && current()) {
+        await new Promise((r) => setTimeout(r, RETRY_MS));
+        if (current()) return this.deliver(peer, tries - 1);
+        return;
+      }
       this.onError(e);
     }
   }

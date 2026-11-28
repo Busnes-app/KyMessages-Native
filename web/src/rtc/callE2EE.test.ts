@@ -165,6 +165,35 @@ describe('CallKeys', () => {
     expect(await a.frames.cipher.transform({ side: 'send', peer: 'p_bob', kind: 'audio' }, { data: new Uint8Array([1, 2, 3]).buffer })).toBeUndefined();
   });
 
+  it('never takes back an older key once a departure-safe one is in use', async () => {
+    const a = participant('DEV_ALICE_1');
+    await a.keys.start();
+    await a.keys.setMembers(new Map([['p_bob', 'u_bob'], ['p_carol', 'u_carol']]));
+    const bobKey = (generation: number, gone: string[]) => ({ v: 1, t: 'key', sealed: JSON.stringify({ from: 'DEV_BOB_01', key: { room_id: 'r1', call_id: 'call_1', generation, key: btoa('b'.repeat(32)), gone } }) });
+    await a.keys.setMembers(new Map([['p_bob', 'u_bob']]));
+    await a.keys.onSignal('p_bob', bobKey(2, ['p_carol']));
+    // Bob's key 1, which carol holds, delivered late: never installed.
+    await a.keys.onSignal('p_bob', bobKey(1, []));
+    expect(a.frames.peers.get('p_bob')).toEqual([2]);
+  });
+
+  it('retries a failed seal while the peer and key are current', async () => {
+    vi.useFakeTimers();
+    try {
+      const a = participant('DEV_ALICE_1');
+      await a.keys.start();
+      await a.keys.setMembers(new Map([['p_bob', 'u_bob']]));
+      vi.mocked(a.crypto.seal).mockRejectedValueOnce(new Error('offline'));
+      const hello = a.keys.onSignal('p_bob', { v: 1, t: 'device', device_id: 'DEV_BOB_01' });
+      await vi.advanceTimersByTimeAsync(1000);
+      await hello;
+      expect(a.wire.filter((w) => w.data.t === 'key')).toHaveLength(1);
+      expect(a.errors).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('a rotation pending at close installs nothing, so a later call keeps its own key', async () => {
     const a = participant('DEV_ALICE_1');
     await a.keys.start();
