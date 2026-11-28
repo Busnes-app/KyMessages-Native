@@ -38,6 +38,7 @@ function fakeFrames() {
 }
 
 const TRUSTED = new Set(['u_alice/DEV_ALICE_1', 'u_bob/DEV_BOB_01', 'u_carol/DEV_CAROL1']);
+const BOB_TRUSTED = new Set(['u_alice/DEV_ALICE_1']);
 
 function participant(deviceId: string) {
   const { crypto, sealedFor } = fakeCrypto(deviceId, TRUSTED);
@@ -194,9 +195,19 @@ describe('CallKeys', () => {
     return { a, others, bobKey };
   }
 
-  it('takes a peer back after more than 64 departures under a key naming its newest 64', async () => {
+  it('takes a peer back after more than 64 departures once its key has named them all', async () => {
     const { a, others, bobKey } = await seventyGone();
+    a.wire.length = 0;
     await a.keys.onSignal('p_bob', bobKey(71, others.slice(-64)));
+    // Its key names its newest 64: we ask for the other six by name, and it names them.
+    expect(a.frames.peers.has('p_bob')).toBe(false);
+    expect(a.wire).toEqual([{ peer: 'p_bob', data: { v: 1, t: 'ask', gone: others.slice(0, 6) } }]);
+    // Names sent with another key are not this key's.
+    const other = JSON.parse(bobKey(71, others.slice(0, 6)).sealed);
+    other.key.key = btoa('o'.repeat(32));
+    await a.keys.onSignal('p_bob', { v: 1, t: 'key', sealed: JSON.stringify(other) });
+    expect(a.frames.peers.has('p_bob')).toBe(false);
+    await a.keys.onSignal('p_bob', bobKey(71, others.slice(0, 6)));
     expect(a.frames.peers.get('p_bob')).toEqual([71]);
   });
 
@@ -204,9 +215,73 @@ describe('CallKeys', () => {
     const { a, others, bobKey } = await seventyGone();
     // Minted before the last departure: names the 64 before it.
     await a.keys.onSignal('p_bob', bobKey(70, others.slice(-65, -1)));
+    await a.keys.onSignal('p_bob', bobKey(70, others.slice(0, 5)));
     expect(a.frames.peers.has('p_bob')).toBe(false);
     await a.keys.onSignal('p_bob', bobKey(71, others.slice(-64)));
+    await a.keys.onSignal('p_bob', bobKey(71, others.slice(0, 6)));
     expect(a.frames.peers.get('p_bob')).toEqual([71]);
+  });
+
+  // Alice and bob, both real, joined by the signal; bob saw the 70 others in the reverse order.
+  async function pair() {
+    const a = participant('DEV_ALICE_1');
+    const { crypto } = fakeCrypto('DEV_BOB_01', BOB_TRUSTED);
+    const bWire: { peer: string; data: Record<string, unknown> }[] = [];
+    const b = new CallKeys('call_1', 'r1', crypto, fakeFrames(), (peer, data) => bWire.push({ peer, data }), () => undefined);
+    const pump = async () => {
+      while (a.wire.length + bWire.length > 0) {
+        for (const w of a.wire.splice(0)) if (w.peer === 'p_bob') await b.onSignal('p_alice', w.data);
+        for (const w of bWire.splice(0)) if (w.peer === 'p_alice') await a.keys.onSignal('p_bob', w.data);
+      }
+    };
+    const others = Array.from({ length: 70 }, (_, i) => `p_x${i}`);
+    const roster = (self: [string, string], ps: string[]) => new Map([self, ...ps.map((p) => [p, 'u_carol'] as [string, string])]);
+    await Promise.all([a.keys.start(), b.start()]);
+    await a.keys.setMembers(roster(['p_bob', 'u_bob'], others));
+    await b.setMembers(roster(['p_alice', 'u_alice'], [...others].reverse()));
+    await pump();
+    expect(a.frames.peers.get('p_bob')).toEqual([1]);
+    // Bob sees 64 of them leave first: his key 2 names them, and x0..x5 still hold it.
+    await b.setMembers(roster(['p_alice', 'u_alice'], others.slice(0, 6).reverse()));
+    await pump();
+    expect(a.frames.peers.get('p_bob')).toEqual([1, 2]);
+    // Alice sees all 70 leave in one roster update, in her own order.
+    await a.keys.setMembers(new Map([['p_bob', 'u_bob']]));
+    await pump();
+    return { a, b, pump, others };
+  }
+
+  it('refuses a key a departed peer holds whatever order 65+ departures arrive in', async () => {
+    const { a } = await pair();
+    // Bob's key 2 names alice's newest 64 but not x0..x5, who hold it; bob cannot name them yet.
+    expect(a.frames.peers.has('p_bob')).toBe(false);
+  });
+
+  it('takes the peer back after 65+ departures once its current key names them all', async () => {
+    const { a, b, pump } = await pair();
+    await b.setMembers(new Map([['p_alice', 'u_alice']]));
+    await pump();
+    expect(a.frames.peers.get('p_bob')).toEqual([3]);
+  });
+
+  it('answers an ask only while none of the peers it names is a member', async () => {
+    const a = participant('DEV_ALICE_1');
+    await a.keys.start();
+    await a.keys.setMembers(new Map([['p_bob', 'u_bob'], ['p_carol', 'u_carol']]));
+    await a.keys.onSignal('p_bob', { v: 1, t: 'device', device_id: 'DEV_BOB_01' });
+    const answers = () => a.wire.filter((w) => w.data.t === 'key').map((w) => JSON.parse(w.data.sealed as string).key.gone);
+    await a.keys.onSignal('p_bob', { v: 1, t: 'ask', gone: ['p_carol'] });
+    expect(answers()).toEqual([[]]);
+    // Dave names no key of ours yet; he joins while the answer naming him is sealed.
+    let sealed: (s: string) => void = () => undefined;
+    vi.mocked(a.crypto.seal).mockImplementationOnce(() => new Promise((resolve) => { sealed = resolve; }));
+    const asked = a.keys.onSignal('p_bob', { v: 1, t: 'ask', gone: ['p_dave'] });
+    await a.keys.setMembers(new Map([['p_bob', 'u_bob'], ['p_carol', 'u_carol'], ['p_dave', 'u_carol']]));
+    sealed('sealed');
+    await asked;
+    expect(answers()).toEqual([[]]);
+    await a.keys.onSignal('p_bob', { v: 1, t: 'ask', gone: ['p_erin'] });
+    expect(answers()).toEqual([[], ['p_erin']]);
   });
 
   it('retries a failed seal while the peer and key are current', async () => {
@@ -268,7 +343,8 @@ describe('CallKeys', () => {
   it('refuses malformed wire data', async () => {
     const a = participant('DEV_ALICE_1');
     await a.keys.setMembers(new Map([['p_bob', 'u_bob']]));
-    for (const bad of [null, 'x', { v: 2, t: 'device', device_id: 'DEV_BOB_01' }, { v: 1, t: 'device', device_id: 'bad id!' }, { v: 1, t: 'key', sealed: 'x'.repeat(8193) }]) {
+    for (const bad of [null, 'x', { v: 2, t: 'device', device_id: 'DEV_BOB_01' }, { v: 1, t: 'device', device_id: 'bad id!' }, { v: 1, t: 'key', sealed: 'x'.repeat(8193) },
+      { v: 1, t: 'ask', gone: [] }, { v: 1, t: 'ask', gone: Array(65).fill('p_x') }, { v: 1, t: 'ask', gone: [7] }]) {
       await a.keys.onSignal('p_bob', bad);
     }
     expect(a.crypto.seal).not.toHaveBeenCalled();

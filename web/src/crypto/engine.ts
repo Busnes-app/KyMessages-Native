@@ -229,9 +229,9 @@ interface RoomKeyPayload {
 }
 
 /**
- * A call key (rtc/callE2EE.ts): the sender's 32 random bytes, unpadded base64. `gone` names the
- * peers that left before it was minted (the sender's most recent 64), so receivers know it is
- * not a key those peers hold.
+ * A call key (rtc/callE2EE.ts): the sender's 32 random bytes, unpadded base64. `gone` names
+ * peers that hold no copy of it (the sender's most recent 64 departures, or the non-members a
+ * receiver asked about), so receivers know it is not a key those peers hold.
  */
 export interface CallKey { room_id: string; call_id: string; generation: number; key: string; gone: string[] }
 
