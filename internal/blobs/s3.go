@@ -24,12 +24,14 @@ var (
 const s3OpTimeout = 2 * time.Minute
 
 // S3Store is the multi-mode Backend: each blob is one AES-256-GCM sealed object at
-// cells/<cell>/orgs/<tenant_id>/att/<key> in a versioned bucket, where cell is the org's
-// fixed KyIdentity home region (C1, C4), so cells can share a bucket and a deployment can
-// split later without moving objects. Delete leaves the bucket's retained version; Erase and
+// <app>/cells/<cell>/orgs/<tenant_id>/att/<key> in a versioned bucket, where app is the
+// per-app prefix (KY_ATTACHMENTS_S3_PREFIX) and cell is the org's fixed KyIdentity home region
+// (C1, C4), so apps and cells can share a bucket and a deployment can split later without
+// moving objects. Delete leaves the bucket's retained version; Erase and
 // DeletePrefix remove every version.
 type S3Store struct {
 	client   *s3.Client
+	app      string
 	sealer   *Sealer
 	cellOf   func(tenantID string) (string, error)
 	scratch  string
@@ -38,10 +40,11 @@ type S3Store struct {
 
 var _ Backend = (*S3Store)(nil)
 
-// NewS3Store needs a 32-byte seal key that never goes in the bucket, the org's cell
-// (cellOf), and a private local scratch directory for staging uploads and verified downloads.
-func NewS3Store(client *s3.Client, sealKey []byte, cellOf func(string) (string, error), scratch string, maxBytes int64) (*S3Store, error) {
-	if client == nil || cellOf == nil || maxBytes <= 0 || maxBytes > config.MaxAllowedUploadBytes {
+// NewS3Store needs the app's key prefix, a 32-byte seal key that never goes in the bucket,
+// the org's cell (cellOf), and a private local scratch directory for staging uploads and
+// verified downloads.
+func NewS3Store(client *s3.Client, app string, sealKey []byte, cellOf func(string) (string, error), scratch string, maxBytes int64) (*S3Store, error) {
+	if client == nil || !config.ValidAppPrefix(app) || cellOf == nil || maxBytes <= 0 || maxBytes > config.MaxAllowedUploadBytes {
 		return nil, errors.New("blobs: invalid object store configuration")
 	}
 	sealer, err := NewSealer(sealKey)
@@ -51,7 +54,7 @@ func NewS3Store(client *s3.Client, sealKey []byte, cellOf func(string) (string, 
 	if _, err := NewStore(scratch); err != nil {
 		return nil, err
 	}
-	return &S3Store{client: client, sealer: sealer, cellOf: cellOf, scratch: scratch, maxBytes: maxBytes}, nil
+	return &S3Store{client: client, app: app, sealer: sealer, cellOf: cellOf, scratch: scratch, maxBytes: maxBytes}, nil
 }
 
 func (o *S3Store) objectPath(tenantID, key string) (string, error) {
@@ -77,7 +80,7 @@ func (o *S3Store) orgPrefix(tenantID string) (string, error) {
 	if !config.ValidCell(cell) {
 		return "", ErrInvalidKey
 	}
-	return "cells/" + cell + "/orgs/" + tenantID + "/", nil
+	return o.app + "/cells/" + cell + "/orgs/" + tenantID + "/", nil
 }
 
 // Put stages and sniffs the upload exactly as the disk store does, seals it and writes it
