@@ -43,7 +43,14 @@ Owns user interface components, service worker caching, PWA installation manifes
   key is validly self-bound for the query's org, has no pending change (`mchg:`, checked first),
   matches the pin (`mpin:` `{fingerprint, n, accepted, prev}`; the pin sync `beforeTrust` runs
   ahead of every trust check and a failed sync fails the check) and both cross-signed the device
-  and lists it on its newest signed device list. First sights are only proposed
+  and lists it on its newest signed device list. E7 (spec §3.2): every device has an X-Wing key
+  (`xwing`, seed wrapped under the pickle key, deleted with the device's own keys) and signs
+  itself `kymessages.device.v3` over it (`signOwnDevice` re-signs a device signed without it). A
+  listed `xwing_key` counts only under a v3 signature over it; a device once seen with a key
+  (`pqk:`, staged with the device pins) is no recipient without exactly it. `shareRoomKey` sends
+  such devices only `kymessages.room_key.v2` (`sealed_session_key`, `pqc.roomKeySeal`, inside
+  Olm); others get v1. `out:` records a sealed share as `<curve>+pq`, so gaining a key rotates.
+  First sights are only proposed
   (`trustedMaster`'s `sights`) and get keys only after `commitFirstSights` stored all of a
   check's in one pin-set compare-and-swap; a conflict evaluates the winner, and a different key
   pinned first becomes a pending change. A pending change follows a newer verified key, still

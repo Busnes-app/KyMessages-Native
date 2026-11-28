@@ -193,19 +193,27 @@ class Env:
         b.init()
         return b
 
-    def person(self, user):
-        """A person's verified device: their master key signs and lists it."""
+    def person(self, user, pq=False):
+        """A person's verified device: their master key signs and lists it. pq: a device with an
+        X-Wing key, cross-signed with it (kymessages.device.v3, E7), as every browser device is."""
         d = self.device(user)
         m = self.identities.get(user) or Master()
         self.identities[user] = m
         dev = self.server.devices[user][d.device_id]
         dev["master_signature"] = m.sign(kybot.DOMAIN_DEVICE, kybot.device_msg(TENANT, user, d.device_id, dev["curve25519"], dev["ed25519"]))
+        if pq:
+            dev["xwing_key"] = kybot.b64(secrets.token_bytes(kybot.XWING_PUB))
+            dev["master_signature"] = self.sign_v3(user, dev)
         ids = sorted(self.server.devices[user])
         rec = self.server.masters.get(user, {"version": 1, "master_key": m.public, "self_signature": m.sign(kybot.DOMAIN_MASTER, kybot.master_self_msg(TENANT, user, m.public))})
         epoch = rec.get("device_list", {}).get("epoch", 0) + 1
         rec["device_list"] = {"epoch": epoch, "device_ids": ids, "signature": m.sign(kybot.DOMAIN_DEVICE_LIST, kybot.device_list_msg(TENANT, user, 1, epoch, ids))}
         self.server.masters[user] = rec
         return d
+
+    def sign_v3(self, user, dev):
+        msg = kybot.fields(*(v.encode() for v in (kybot.ALG, TENANT, user, dev["device_id"], dev["curve25519"], dev["ed25519"])), kybot.unb64(dev["xwing_key"]))
+        return self.identities[user].sign(kybot.DOMAIN_DEVICE_V3, msg)
 
     def vouch(self, owner, bot, *devices, epoch=None):
         """What the owner's browser signs (engine.vouchForBot)."""
@@ -742,6 +750,70 @@ class Scenarios(unittest.TestCase):
                 pass
         bot.sync()
         return {"sent": sent is not None, "readable": sent is not None and bot.open(sent).get("body") == "from d2"}
+
+    # E7: a device's X-Wing key is vouched for with it, and never downgraded once seen.
+
+    def pq_dana(self, env, d1_pq=True):
+        d1, d2 = env.person("a_dana", pq=d1_pq), env.person("a_dana", pq=True)
+        bot = env.device("bot_helper")
+        env.vouch("a_dana", "bot_helper", bot)
+        env.server.rooms["r"] = ["a_dana", "bot_helper"]
+        return d1, d2, bot
+
+    def edit_d1(self, env, d1, fn):
+        def hook(ids, out):
+            for d in out["devices"].get("a_dana", []):
+                if d["device_id"] == d1.device_id:
+                    fn(d)
+        env.server.query_hook = hook
+
+    def sc_pq_key_stripped(self, env):
+        d1, d2, bot = self.pq_dana(env)
+        self.edit_d1(env, d1, lambda d: d.pop("xwing_key"))
+        bot.send("r", "hello")
+        return {"d1_gets_key": env.mail_to(d1) > 0, "d2_gets_key": env.mail_to(d2) > 0}
+
+    def sc_pq_key_swapped(self, env):
+        d1, d2, bot = self.pq_dana(env)
+        self.edit_d1(env, d1, lambda d: d.__setitem__("xwing_key", kybot.b64(secrets.token_bytes(kybot.XWING_PUB))))
+        bot.send("r", "hello")
+        return {"d1_gets_key": env.mail_to(d1) > 0, "d2_gets_key": env.mail_to(d2) > 0}
+
+    def sc_pq_downgrade_after_seen(self, env):
+        d1, d2, bot = self.pq_dana(env)
+        bot.send("r", "sees d1's key")
+        env.server.mail.clear()
+        del bot.st["outbound"]["r"]
+        dev = env.server.devices["a_dana"][d1.device_id]
+        dev.pop("xwing_key")
+        dev["master_signature"] = env.identities["a_dana"].sign(kybot.DOMAIN_DEVICE, kybot.device_msg(TENANT, "a_dana", d1.device_id, dev["curve25519"], dev["ed25519"]))
+        bot.send("r", "after the downgrade")
+        return {"d1_gets_key": env.mail_to(d1) > 0, "d2_gets_key": env.mail_to(d2) > 0}
+
+    def sc_pq_legacy_device(self, env):
+        d1, d2, bot = self.pq_dana(env, d1_pq=False)
+        bot.send("r", "hello")
+        return {"d1_gets_key": env.mail_to(d1) > 0, "d2_gets_key": env.mail_to(d2) > 0}
+
+    def test_a_state_file_from_before_e7_keeps_working(self):
+        """No pq_keys in an older state file: State starts it empty (setdefault), nothing fails."""
+        env = Env()
+        self.addCleanup(env.close)
+        d1, d2, bot = self.pq_dana(env)
+        bot.st.d.pop("pq_keys", None)
+        bot.st.save()
+        bot.send("r", "after the upgrade")
+        self.assertEqual((env.mail_to(d1), env.mail_to(d2)), (1, 1))
+        self.assertIn(f"a_dana\n{d1.device_id}", bot.st.d["pq_keys"])
+
+    def test_delayed_mail_from_a_pq_device_verifies_its_send_time_signature(self):
+        env = Env()
+        self.addCleanup(env.close)
+        d1, d2, bot = self.pq_dana(env)
+        sent = d2.send("r", "from d2")
+        relist(env, "a_dana", [d1.device_id])
+        bot.sync()
+        self.assertEqual(bot.open(sent).get("body"), "from d2")
 
     def sc_delisted_fresh_mail(self, env):
         return self.delisted(env, delayed=False)

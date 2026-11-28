@@ -135,6 +135,8 @@ type (
 	e2eeDeviceSignature struct {
 		Version   int64  `json:"version"`
 		Signature string `json:"signature"`
+		// The device's X-Wing public key (E7): the signature is then kymessages.device.v3.
+		XWingKey string `json:"xwing_key,omitempty"`
 	}
 	e2eeBackupEntry struct {
 		RoomID     string `json:"room_id"`
@@ -323,6 +325,14 @@ func (s *Server) handleE2EEPutPins(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// xwingText is the canonical encoding of an X-Wing key, "" for none.
+func xwingText(b []byte) string {
+	if b == nil {
+		return ""
+	}
+	return base64.RawStdEncoding.EncodeToString(b)
+}
+
 // POST /api/v1/keys/devices/{id}/signature stores the master key's signature over one of the
 // caller's devices, after checking it against the current master key.
 func (s *Server) handleE2EESignDevice(w http.ResponseWriter, r *http.Request) {
@@ -336,12 +346,27 @@ func (s *Server) handleE2EESignDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	deviceID := r.PathValue("id")
+	var xwingKey []byte
+	if req.XWingKey != "" {
+		b, err := base64.RawStdEncoding.DecodeString(req.XWingKey)
+		if _, perr := xwing.ParsePublicKey(b); err != nil || perr != nil {
+			s.writeError(w, http.StatusBadRequest, "Invalid X-Wing key")
+			return
+		}
+		xwingKey = b
+	}
 	// Verified against the master key and device row read in the write's own transaction, so
 	// a reset committing meanwhile cannot let a signature by the old key land.
 	proof := func(masterKey string, d *store.E2EEDevice) error {
+		if xwingKey != nil {
+			return proofOf(e2eeid.DomainDeviceV3, e2eeid.DeviceMessageV3(tenantID, user.ID, d.DeviceID, d.Curve25519, d.Ed25519, xwingKey), req.Signature)(masterKey)
+		}
 		return proofOf(e2eeid.DomainDevice, e2eeid.DeviceMessage(tenantID, user.ID, d.DeviceID, d.Curve25519, d.Ed25519), req.Signature)(masterKey)
 	}
-	switch err := s.store.E2EE().SignDevice(r.Context(), tenantID, user.ID, deviceID, req.Version, req.Signature, proof); {
+	switch err := s.store.E2EE().SignDevice(r.Context(), tenantID, user.ID, deviceID, req.Version, req.Signature, xwingText(xwingKey), proof); {
+	case errors.Is(err, store.ErrE2EEKeyMismatch):
+		s.writeError(w, http.StatusConflict, "This device's X-Wing key is already set")
+		return
 	case errors.Is(err, store.ErrNotFound):
 		s.writeError(w, http.StatusNotFound, "Unknown device")
 		return

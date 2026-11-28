@@ -309,6 +309,7 @@ ALTER TABLE mfa_challenges ADD COLUMN password_hash TEXT NOT NULL DEFAULT '';`,
 	// E2EE E4: the device list each bot's owner signed.
 	{Version: 71, Name: "e2ee_bot_devices", SQLite: e2eeBotsSchema, Postgres: e2eeBotsSchema},
 	{Version: 72, Name: "e2ee_mail_sender_master_signature", SQLite: e2eeMailSenderMasterSchema, Postgres: e2eeMailSenderMasterSchema},
+	{Version: 73, Name: "e2ee_device_xwing_key", SQLite: e2eeDeviceXWingSchema, Postgres: e2eeDeviceXWingSchema},
 }
 
 const tenantDirectorySchema = `
@@ -553,6 +554,13 @@ ALTER TABLE e2ee_to_device ADD COLUMN sender_signature VARCHAR(128) NOT NULL DEF
 // from a device that signed out (and left the device list) before the bot read it.
 const e2eeMailSenderMasterSchema = `
 ALTER TABLE e2ee_to_device ADD COLUMN sender_master_signature TEXT NOT NULL DEFAULT '';
+`
+
+// E7: a device's X-Wing key, vouched for by its kymessages.device.v3 cross-signature, and the
+// sender's key with each mail, as with its cross-signature (migration 72).
+const e2eeDeviceXWingSchema = `
+ALTER TABLE e2ee_devices ADD COLUMN xwing_key TEXT NOT NULL DEFAULT '';
+ALTER TABLE e2ee_to_device ADD COLUMN sender_xwing_key TEXT NOT NULL DEFAULT '';
 `
 
 const e2eeToDevicePostgres = `

@@ -124,8 +124,10 @@ type E2EEStore interface {
 	// SignDevice stores a device's cross-signature by master key version once proof accepts it
 	// against that version's master key and the device row, both read in the write's
 	// transaction; ErrE2EEVersion when version is not current in tenantID, ErrNotFound when
-	// there is no such device there.
-	SignDevice(ctx context.Context, tenantID, userID, deviceID string, version int64, signature string, proof func(masterKey string, d *E2EEDevice) error) error
+	// there is no such device there. xwingKey is the device's X-Wing key the signature covers
+	// ("" for a v2 signature): once set it never changes and a v2 signature is refused
+	// (ErrE2EEKeyMismatch), so a device signed with its key is never signed without it again.
+	SignDevice(ctx context.Context, tenantID, userID, deviceID string, version int64, signature, xwingKey string, proof func(masterKey string, d *E2EEDevice) error) error
 	// PutPins stores the user's sealed pin set as counter expected+1 under master key version,
 	// once proof accepts the write against that version's master key (all in one transaction).
 	PutPins(ctx context.Context, tenantID, userID string, version, expected int64, pins string, proof Proof) error
@@ -257,7 +259,10 @@ type E2EEDevice struct {
 	Signature                  string
 	MasterSignature            string
 	MasterVersion              int64
-	CreatedAt                  time.Time
+	// XWingKey is the device's X-Wing public key (E7), set once with a kymessages.device.v3
+	// cross-signature and never changed.
+	XWingKey  string
+	CreatedAt time.Time
 }
 
 // E2EEOneTimeKey is one public Curve25519 key the device signed.
@@ -276,6 +281,7 @@ type E2EEToDevice struct {
 	SenderCurve25519, SenderEd25519 string
 	SenderSignature                 string
 	SenderMasterSignature           string // its master cross-signature then, if verified
+	SenderXWingKey                  string // the X-Wing key that cross-signature covers (E7)
 	Type, Content                   string
 	CreatedAt                       time.Time
 }

@@ -180,6 +180,19 @@ export interface MasterKeyPair {
   fingerprint: string;
 }
 
+/** What a sealed room key binds: both ends of its Olm channel, its room and its session. */
+export interface RoomKeyRef {
+  sender_user: string;
+  sender_device: string;
+  sender_key: string;
+  recipient_user: string;
+  recipient_device: string;
+  room_id: string;
+  session_id: string;
+}
+
+const roomKeyArgs = (r: RoomKeyRef) => [r.sender_user, r.sender_device, r.sender_key, r.recipient_user, r.recipient_device, r.room_id, r.session_id];
+
 export const pqc = {
   masterGenerate: () => pqcCall<MasterKeyPair>('masterGenerate'),
   masterPublic: (seed: string) => {
@@ -193,6 +206,16 @@ export const pqc = {
     pqcCall<Hybrid>('signDevice', seed, tenant, user, device, curve, ed),
   verifyDevice: (k: Hybrid, tenant: string, user: string, device: string, curve: string, ed: string, s: Hybrid) =>
     pqcCall<boolean>('verifyDevice', k, tenant, user, device, curve, ed, s),
+  /** kymessages.device.v3: a device with its X-Wing key (E7). */
+  signDeviceV3: (seed: string, tenant: string, user: string, device: string, curve: string, ed: string, xwing: string) =>
+    pqcCall<Hybrid>('signDeviceV3', seed, tenant, user, device, curve, ed, xwing),
+  verifyDeviceV3: (k: Hybrid, tenant: string, user: string, device: string, curve: string, ed: string, xwing: string, s: Hybrid) =>
+    pqcCall<boolean>('verifyDeviceV3', k, tenant, user, device, curve, ed, xwing, s),
+  /** A Megolm session key sealed to a recipient device's X-Wing key, for inside Olm (E7). */
+  roomKeySeal: (xwing: string, r: RoomKeyRef, sessionKey: string) =>
+    pqcCall<string>('roomKeySeal', xwing, ...roomKeyArgs(r), sessionKey),
+  roomKeyOpen: (xwingSeed: string, r: RoomKeyRef, sealed: string) =>
+    pqcCall<string>('roomKeyOpen', xwingSeed, ...roomKeyArgs(r), sealed),
   signBackupKey: (seed: string, tenant: string, user: string, version: number, backupKey: string) =>
     pqcCall<Hybrid>('signBackupKey', seed, tenant, user, String(version), backupKey),
   verifyBackupKey: (k: Hybrid, tenant: string, user: string, version: number, backupKey: string, s: Hybrid) =>

@@ -191,6 +191,8 @@ type e2eeDeviceJSON struct {
 	Signature  string `json:"signature"`
 	// The current master key's cross-signature; absent until the device is verified.
 	MasterSignature string `json:"master_signature,omitempty"`
+	// The X-Wing key that cross-signature covers (kymessages.device.v3, E7), with it only.
+	XWingKey string `json:"xwing_key,omitempty"`
 }
 
 // POST /api/v1/keys/query lists the devices and master keys of users in the caller's
@@ -239,6 +241,7 @@ func (s *Server) handleE2EEQuery(w http.ResponseWriter, r *http.Request) {
 		// Only a signature by the current master key counts; a reset leaves none.
 		if v, ok := version[d.UserID]; ok && d.MasterVersion == v {
 			j.MasterSignature = d.MasterSignature
+			j.XWingKey = d.XWingKey
 		}
 		out[d.UserID] = append(out[d.UserID], j)
 	}
@@ -344,7 +347,7 @@ func (s *Server) handleE2EESendToDevice(w http.ResponseWriter, r *http.Request) 
 		}
 		msgs = append(msgs, store.E2EEToDevice{TenantID: tenantID, RecipientUserID: m.UserID, RecipientDeviceID: m.DeviceID,
 			SenderUserID: user.ID, SenderDeviceID: sender.DeviceID,
-			SenderCurve25519: sender.Curve25519, SenderEd25519: sender.Ed25519, SenderSignature: sender.Signature, SenderMasterSignature: sender.MasterSignature,
+			SenderCurve25519: sender.Curve25519, SenderEd25519: sender.Ed25519, SenderSignature: sender.Signature, SenderMasterSignature: sender.MasterSignature, SenderXWingKey: sender.XWingKey,
 			Type: m.Type, Content: m.Content})
 		recipients[m.UserID] = struct{}{}
 	}
@@ -411,7 +414,7 @@ func (s *Server) handleE2EEToDevice(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]mail, len(msgs))
 	for i, m := range msgs {
-		out[i] = mail{m.ID, m.SenderUserID, m.SenderDeviceID, e2eeDeviceJSON{DeviceID: m.SenderDeviceID, Curve25519: m.SenderCurve25519, Ed25519: m.SenderEd25519, Signature: m.SenderSignature, MasterSignature: m.SenderMasterSignature}, m.Type, m.Content, m.CreatedAt.UnixMilli()}
+		out[i] = mail{m.ID, m.SenderUserID, m.SenderDeviceID, e2eeDeviceJSON{DeviceID: m.SenderDeviceID, Curve25519: m.SenderCurve25519, Ed25519: m.SenderEd25519, Signature: m.SenderSignature, MasterSignature: m.SenderMasterSignature, XWingKey: m.SenderXWingKey}, m.Type, m.Content, m.CreatedAt.UnixMilli()}
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	s.writeJSON(w, http.StatusOK, map[string]any{"messages": out})

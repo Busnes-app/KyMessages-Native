@@ -27,8 +27,11 @@ import (
 
 // Labels. Each is a domain (signatures), an HKDF info or an HPKE info, never two of these.
 const (
-	DomainMaster     = "kymessages.master.v1"
-	DomainDevice     = "kymessages.device.v2"
+	DomainMaster = "kymessages.master.v1"
+	DomainDevice = "kymessages.device.v2"
+	// DomainDeviceV3 vouches for a device together with its X-Wing key (E7): a device signed this
+	// way was never vouched for without it, so a server cannot strip the key.
+	DomainDeviceV3   = "kymessages.device.v3"
 	DomainBackupKey  = "kymessages.backup-key.v1"
 	DomainDeviceList = "kymessages.device-list.v1"
 	// DomainDeviceListReserve signs a reservation of the next list epoch: its own domain, so a
@@ -45,10 +48,12 @@ const (
 	labelRecoveryCode = "kymessages.recovery-key.v1"
 	InfoBackup        = "kymessages.backup.v1"
 	InfoQRTransfer    = "kymessages.qr-transfer.v1"
-	infoQRInner       = "kymessages.qr-transfer.v1/inner"
-	labelQRCode       = "kymessages.qr-transfer.v1/code"
-	labelPins         = "kymessages.pins.v1"
-	labelBackupMAC    = "kymessages.backup.v1/mac"
+	// InfoRoomKey seals a Megolm session key to a recipient device's X-Wing key, inside Olm (E7).
+	InfoRoomKey    = "kymessages.room-key.v1"
+	infoQRInner    = "kymessages.qr-transfer.v1/inner"
+	labelQRCode    = "kymessages.qr-transfer.v1/code"
+	labelPins      = "kymessages.pins.v1"
+	labelBackupMAC = "kymessages.backup.v1/mac"
 )
 
 const (
@@ -119,6 +124,12 @@ func MasterSelfMessage(tenantID, userID string, pub *hybridsig.PublicKey) []byte
 // device's vodozemac identity keys (unpadded base64, as vodozemac writes them).
 func DeviceMessage(tenantID, userID, deviceID, curve25519, ed25519 string) []byte {
 	return Fields(s(hybridsig.Alg), s(tenantID), s(userID), s(deviceID), s(curve25519), s(ed25519))
+}
+
+// DeviceMessageV3 is DeviceMessage with the device's X-Wing public key (E7), the key room keys
+// are sealed to.
+func DeviceMessageV3(tenantID, userID, deviceID, curve25519, ed25519 string, xwingKey []byte) []byte {
+	return Fields(s(hybridsig.Alg), s(tenantID), s(userID), s(deviceID), s(curve25519), s(ed25519), xwingKey)
 }
 
 // BackupKeyMessage is what a master key signs to publish the user's X-Wing backup key.
@@ -458,6 +469,36 @@ func OpenBackup(priv xwing.PrivateKey, masterSeed []byte, b BackupEntry, sealed 
 		return nil, ErrOpen
 	}
 	return session, nil
+}
+
+// --- Room keys (E7) ---
+
+// RoomKeyRef is what a sealed room key binds: both ends of the Olm channel it travels in, the
+// room and the session.
+type RoomKeyRef struct {
+	SenderUser, SenderDevice, SenderKey, RecipientUser, RecipientDevice, RoomID, SessionID string
+}
+
+// info is kymessages.room-key.v1 ‖ 0x00 ‖ Fields(ref), with no AAD: the binding rides in the
+// HPKE key schedule, so a client whose vetted HPKE library takes no AAD (the bot's) interoperates.
+func (r RoomKeyRef) info() []byte {
+	return append([]byte(InfoRoomKey+"\x00"), Fields(s(r.SenderUser), s(r.SenderDevice), s(r.SenderKey), s(r.RecipientUser), s(r.RecipientDevice), s(r.RoomID), s(r.SessionID))...)
+}
+
+// SealRoomKey seals a Megolm session key to the recipient device's X-Wing key (HPKE base mode,
+// KEM 0x647A). The sender puts the result inside its Olm message, so Olm still authenticates it
+// and a later break of X25519 alone does not reveal the key.
+func SealRoomKey(pub xwing.PublicKey, r RoomKeyRef, sessionKey []byte) ([]byte, error) {
+	return xwing.Seal(pub, r.info(), nil, sessionKey)
+}
+
+// OpenRoomKey reverses SealRoomKey with the recipient device's X-Wing private key.
+func OpenRoomKey(priv xwing.PrivateKey, r RoomKeyRef, sealed []byte) ([]byte, error) {
+	out, err := xwing.Open(priv, r.info(), nil, sealed)
+	if err != nil {
+		return nil, ErrOpen
+	}
+	return out, nil
 }
 
 // --- QR verification and secret transfer ---
