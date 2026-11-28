@@ -158,6 +158,13 @@ describe('CallKeys', () => {
     expect(JSON.parse(a.wire.filter((w) => w.data.t === 'key').at(-1)!.data.sealed as string).key.gone).toEqual(['p_carol']);
   });
 
+  it('sends nothing under a closed call\'s key', async () => {
+    const a = participant('DEV_ALICE_1');
+    await a.keys.start();
+    a.keys.close();
+    expect(await a.frames.cipher.transform({ side: 'send', peer: 'p_bob', kind: 'audio' }, { data: new Uint8Array([1, 2, 3]).buffer })).toBeUndefined();
+  });
+
   it('drops a key that opens after its peer left', async () => {
     const a = participant('DEV_ALICE_1');
     await a.keys.start();

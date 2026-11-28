@@ -238,8 +238,10 @@ export class CallKeys {
     if (this.covers(peer, k)) await this.install(peer, k);
   }
 
+  /** The worker outlives the call: its key, held by this call's peers, is not used again. */
   close(): void {
     this.closed = true;
+    this.frames.suspendSend();
     for (const peer of this.members.keys()) this.frames.dropPeer(peer);
   }
 
