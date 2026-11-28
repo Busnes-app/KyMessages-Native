@@ -100,6 +100,7 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   first locks the device row (`FOR UPDATE`) so concurrent uploads cannot both pass the cap. Mail has no
   cursor: `ToDevice` returns the oldest unacknowledged rows and `AckToDevice` deletes exactly the
   IDs named, because PostgreSQL IDs commit out of order. Migration 54 adds each mail row's sender device keys (`sender_curve25519`, `sender_ed25519`, `sender_signature`, copied at send time), so mail from a device deleted since stays verifiable; older rows carry empty keys, which clients refuse. Only public keys and ciphertext are stored.
+- Migration 73 (E7): `e2ee_devices.xwing_key`, set by `SignDevice` with a v3 cross-signature and never changed or dropped (`ErrE2EEKeyMismatch`; a reset keeps it), and `e2ee_to_device.sender_xwing_key`, copied at send time like `sender_master_signature`.
 - Migration 68 (E3, `e2ee_identity.go`): `e2ee_master_keys` (one row per user: hybrid master
   key, self-binding, X-Wing backup key and its signature, recovery-key wraps, sealed pin set and
   counter, `version`), `e2ee_devices.master_signature`/`master_version`, `e2ee_key_backup`

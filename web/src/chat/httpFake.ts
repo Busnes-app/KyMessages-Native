@@ -78,7 +78,7 @@ function route(server: FakeKeyServer, api: ReturnType<FakeKeyServer['as']>, user
         }
       }
       if (m && method === 'POST' && m[2]) {
-        await api.signDevice(decodeURIComponent(m[1]), body.version, body.signature);
+        await api.signDevice(decodeURIComponent(m[1]), body.version, body.signature, body.xwing_key);
         return new Response(null, { status: 204 });
       }
       if (m && method === 'DELETE' && !m[2]) {

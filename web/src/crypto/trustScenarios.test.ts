@@ -1,6 +1,6 @@
 import 'fake-indexeddb/auto';
 import { readFileSync } from 'node:fs';
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { CryptoEngine, type KeyServer, type SealedMessage } from './engine';
 import { FakeKeyServer, TENANT } from './fakeKeyServer';
 import { loadCryptoSync } from './index';
@@ -39,7 +39,10 @@ type Hook = (ids: string[], r: Awaited<ReturnType<KeyServer['query']>>) => void;
 async function world() {
   const server = new FakeKeyServer();
   const d1 = await engine('a_dana', server.as('a_dana'), 'dana-d1');
+  const gen = vi.spyOn(pqc, 'masterGenerate');
   const p = await d1.prepareIdentity();
+  const danaSeed = gen.mock.results[0].value.seed as string;
+  gen.mockRestore();
   await p.commit();
   const d2 = await engine('a_dana', server.as('a_dana'), 'dana-d2');
   await d2.restoreIdentity(p.recoveryKey);
@@ -55,7 +58,13 @@ async function world() {
   } }, 'a_erin');
   await (await erin.prepareIdentity()).commit();
   const mailTo = (d: CryptoEngine) => (server.mail.get(`${d.userId}\n${d.deviceId}`) ?? []).length;
-  return { server, d1, d2, bot, erin, mailTo, setHook: (h: Hook) => (hook = h) };
+  // E7: what a device of Dana's carried before it had an X-Wing key (a v2 cross-signature).
+  const legacy = (d: CryptoEngine) => {
+    const rec = server.devices.get(d.userId)!.get(d.deviceId)!;
+    delete rec.xwing_key;
+    rec.master_signature = pqc.signDevice(danaSeed, TENANT, d.userId, d.deviceId, d.curve25519, d.ed25519);
+  };
+  return { server, d1, d2, bot, erin, mailTo, legacy, setHook: (h: Hook) => (hook = h) };
 }
 
 const masterView = (server: FakeKeyServer, user: string) => {
@@ -78,7 +87,26 @@ async function delisted(delayed: boolean) {
   return { sent: sent !== undefined, readable: r?.state === 'decrypted' && r.inner.body === 'from d2' };
 }
 
+// Erin sends to Dana; edit plays the server (or Dana's past) before the send that counts.
+async function pq(edit: (w: Awaited<ReturnType<typeof world>>) => Promise<void> | void, seenFirst = false) {
+  const w = await world();
+  w.server.join('r', 'a_dana', 'a_erin');
+  if (seenFirst) {
+    await w.erin.encrypt('r', { type: 'text', body: 'sees the keys' });
+    w.server.mail.clear();
+    await w.erin.memberLeft('r');
+  }
+  await edit(w);
+  await w.erin.encrypt('r', { type: 'text', body: 'counts' });
+  return { d1_gets_key: w.mailTo(w.d1) > 0, d2_gets_key: w.mailTo(w.d2) > 0 };
+}
+const d1Record = (w: Awaited<ReturnType<typeof world>>) => w.server.devices.get('a_dana')!.get(w.d1.deviceId)!;
+
 const scenarios: Record<string, () => Promise<Record<string, boolean>>> = {
+  pq_key_stripped: () => pq((w) => { delete d1Record(w).xwing_key; }),
+  pq_key_swapped: () => pq((w) => { d1Record(w).xwing_key = pqc.xwingGenerate().public; }),
+  pq_downgrade_after_seen: () => pq((w) => w.legacy(w.d1), true),
+  pq_legacy_device: () => pq((w) => w.legacy(w.d1)),
   async removal_seen_late() {
     const { server, d1, d2, erin, mailTo, setHook } = await world();
     server.join('r', 'a_dana', ...FILLERS, BOT, 'a_erin');

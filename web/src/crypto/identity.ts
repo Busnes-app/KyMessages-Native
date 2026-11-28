@@ -77,7 +77,8 @@ export interface IdentityServer {
   /** signature: the master key's kymessages.device-list-reserve.v1 signature over the reservation. */
   reserveDeviceList(version: number, expectedEpoch: number, digest: string, signature: Hybrid): Promise<{ epoch: number; expires_in_ms: number }>;
   putDeviceList(version: number, expectedEpoch: number, epoch: number, deviceIds: string[], signature: Hybrid): Promise<void>;
-  signDevice(deviceId: string, version: number, signature: Hybrid): Promise<void>;
+  /** xwingKey: the device's X-Wing key, which the signature then covers (kymessages.device.v3). */
+  signDevice(deviceId: string, version: number, signature: Hybrid, xwingKey?: string): Promise<void>;
   getBackup(version: number, after: BackupCursor): Promise<{ sessions: BackupEntry[]; more: boolean }>;
   /** signature: the master key's kymessages.backup-write.v1 signature over the batch, for one
    * backup generation. refused: indexes of entries that did not fit the server's caps. */
@@ -300,6 +301,8 @@ export interface IdentityContext {
   deviceId: string;
   curve25519: string;
   ed25519: string;
+  /** This device's X-Wing public key (E7), which its cross-signature covers. */
+  xwing?: string;
   server: IdentityServer;
   store: CryptoStore;
   pickleKey: Uint8Array;
@@ -510,10 +513,19 @@ export class Identity {
     if (await this.local()) await this.syncPins();
   }
 
-  /** Whether device d of userId is on master's device list and carries its cross-signature. */
-  deviceTrusted(master: TrustedMaster, tenantId: string, userId: string, d: { device_id: string; curve25519: string; ed25519: string; master_signature?: unknown }): boolean {
+  /**
+   * Whether device d of userId is on master's device list and carries its cross-signature: over
+   * its X-Wing key too (kymessages.device.v3) when the server lists one, so a listed key is
+   * always the one the master key vouched for.
+   */
+  deviceTrusted(master: TrustedMaster, tenantId: string, userId: string, d: { device_id: string; curve25519: string; ed25519: string; master_signature?: unknown; xwing_key?: unknown }): boolean {
     const s = d.master_signature;
     if (!master.devices.has(d.device_id) || !isHybrid(s)) return false;
+    const x = d.xwing_key;
+    if (x !== undefined) {
+      return isStr(x, 4096) && memo(['device.v3', tenantId, userId, d.device_id, d.curve25519, d.ed25519, x, master.key, s],
+        () => pqc.verifyDeviceV3(master.key, tenantId, userId, d.device_id, d.curve25519, d.ed25519, x, s));
+    }
     return memo(['device', tenantId, userId, d.device_id, d.curve25519, d.ed25519, master.key, s],
       () => pqc.verifyDevice(master.key, tenantId, userId, d.device_id, d.curve25519, d.ed25519, s));
   }
@@ -745,12 +757,17 @@ export class Identity {
 
   private async signOwnDevice(l: LocalIdentity): Promise<void> {
     // A device reset keeps the identity but makes a new device ID, which needs its own signature.
-    const signed = await this.ctx.store.get<{ version: number; device_id: string }>(SIGNED);
-    if (signed?.version === l.version && signed.device_id === this.ctx.deviceId) return;
+    // A device signed before it had an X-Wing key (E7) is signed again, with it.
+    const signed = await this.ctx.store.get<{ version: number; device_id: string; xwing?: string }>(SIGNED);
+    const { xwing } = this.ctx;
+    if (signed?.version === l.version && signed.device_id === this.ctx.deviceId && signed.xwing === xwing) return;
     const seeds = await this.seeds(l);
-    const sig = pqc.signDevice(seeds.master, l.tenant_id, this.ctx.userId, this.ctx.deviceId, this.ctx.curve25519, this.ctx.ed25519);
-    await this.ctx.server.signDevice(this.ctx.deviceId, l.version, sig);
-    await this.ctx.store.write([[SIGNED, { version: l.version, device_id: this.ctx.deviceId }]]);
+    const { userId, deviceId, curve25519, ed25519 } = this.ctx;
+    const sig = xwing
+      ? pqc.signDeviceV3(seeds.master, l.tenant_id, userId, deviceId, curve25519, ed25519, xwing)
+      : pqc.signDevice(seeds.master, l.tenant_id, userId, deviceId, curve25519, ed25519);
+    await this.ctx.server.signDevice(deviceId, l.version, sig, xwing);
+    await this.ctx.store.write([[SIGNED, { version: l.version, device_id: deviceId, ...(xwing ? { xwing } : {}) }]]);
   }
 
   /**

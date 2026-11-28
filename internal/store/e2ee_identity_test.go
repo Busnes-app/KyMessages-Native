@@ -35,7 +35,7 @@ func signedInitiator(t *testing.T, st store.Store, user, tenant, deviceID string
 	if err := st.E2EE().UpsertDevice(ctx, device(user, deviceID, tenant)); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.E2EE().SignDevice(ctx, tenant, user, deviceID, 1, "sig", okDev); err != nil {
+	if err := st.E2EE().SignDevice(ctx, tenant, user, deviceID, 1, "sig", "", okDev); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -67,13 +67,13 @@ func TestE2EEMasterKeyVersions(t *testing.T) {
 	if err := k.UpsertDevice(ctx, device("u-a", "D1", "t1")); err != nil {
 		t.Fatal(err)
 	}
-	if err := k.SignDevice(ctx, "t1", "u-a", "D1", 2, "sig", okDev); !errors.Is(err, store.ErrE2EEVersion) {
+	if err := k.SignDevice(ctx, "t1", "u-a", "D1", 2, "sig", "", okDev); !errors.Is(err, store.ErrE2EEVersion) {
 		t.Fatalf("signature by a version that is not current: %v", err)
 	}
-	if err := k.SignDevice(ctx, "t1", "u-a", "D9", 1, "sig", okDev); !errors.Is(err, store.ErrNotFound) {
+	if err := k.SignDevice(ctx, "t1", "u-a", "D9", 1, "sig", "", okDev); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("signature for no device: %v", err)
 	}
-	if err := k.SignDevice(ctx, "t1", "u-a", "D1", 1, "sig-1", okDev); err != nil {
+	if err := k.SignDevice(ctx, "t1", "u-a", "D1", 1, "sig-1", "", okDev); err != nil {
 		t.Fatal(err)
 	}
 	if err := k.PutPins(ctx, "t1", "u-a", 1, 0, "pins-1", okProof); err != nil {
@@ -562,5 +562,37 @@ func TestE2EEDeviceListLeaseCheckedUnderTheLock(t *testing.T) {
 	}
 	if err := k.PutDeviceList(ctx, "t1", "u-a", 1, 0, 1, `["A"]`, "dg-a", "sig", at(now.Add(30*time.Second)), okProof); err != nil {
 		t.Fatalf("a write within the lease: %v", err)
+	}
+}
+
+// A device's X-Wing key (E7) is set once with a v3 cross-signature: a different key, or a v2
+// signature without one, is refused, and an identity reset keeps it for the new signature.
+func TestE2EEDeviceXWingKeyIsSetOnce(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	e2eeUser(t, st, "u-a")
+	k := st.E2EE()
+	signedInitiator(t, st, "u-a", "t1", "D1")
+	if err := k.SignDevice(ctx, "t1", "u-a", "D1", 1, "sig-v3", "XK", okDev); err != nil {
+		t.Fatalf("upgrade to v3: %v", err)
+	}
+	if err := k.SignDevice(ctx, "t1", "u-a", "D1", 1, "sig-v2", "", okDev); !errors.Is(err, store.ErrE2EEKeyMismatch) {
+		t.Fatalf("v2 signature after v3: %v", err)
+	}
+	if err := k.SignDevice(ctx, "t1", "u-a", "D1", 1, "sig-other", "XK2", okDev); !errors.Is(err, store.ErrE2EEKeyMismatch) {
+		t.Fatalf("another X-Wing key: %v", err)
+	}
+	d, err := k.GetDevice(ctx, "u-a", "D1")
+	if err != nil || d.XWingKey != "XK" || d.MasterSignature != "sig-v3" {
+		t.Fatalf("device after refusals: %+v %v", d, err)
+	}
+	if err := k.PutMasterKey(ctx, master("u-a", "t1", "2"), 1); err != nil {
+		t.Fatal(err)
+	}
+	if d, err := k.GetDevice(ctx, "u-a", "D1"); err != nil || d.XWingKey != "XK" || d.MasterSignature != "" {
+		t.Fatalf("device after a reset: %+v %v", d, err)
+	}
+	if err := k.SignDevice(ctx, "t1", "u-a", "D1", 2, "sig-v2", "", okDev); !errors.Is(err, store.ErrE2EEKeyMismatch) {
+		t.Fatalf("v2 signature after a reset: %v", err)
 	}
 }

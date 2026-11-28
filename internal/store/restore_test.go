@@ -81,7 +81,7 @@ func TestRestoreInvalidatesGrants(t *testing.T) {
 	if _, err := st.E2EE().PutBackupSessions(ctx, store.DefaultTenantID, "u", 1, 0, []store.E2EEBackupSession{{RoomID: "r", SenderKey: "k", SessionID: "s", Sealed: "x"}}, 10, 1<<20, func(string) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.E2EE().SignDevice(ctx, store.DefaultTenantID, "u", "D1", 1, "sig", func(string, *store.E2EEDevice) error { return nil }); err != nil {
+	if err := st.E2EE().SignDevice(ctx, store.DefaultTenantID, "u", "D1", 1, "sig", "", func(string, *store.E2EEDevice) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.E2EE().CreatePairing(ctx, &store.E2EEPairing{ID: "qr", TenantID: store.DefaultTenantID, UserID: "u", InitiatorDevice: "D1", MasterVersion: 1, ExpiresAt: time.Now().Add(time.Minute)}); err != nil {

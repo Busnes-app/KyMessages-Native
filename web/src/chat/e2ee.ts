@@ -61,6 +61,8 @@ const device = (v: unknown): DeviceKeys => {
   const o = obj(v);
   const d: DeviceKeys = { device_id: str(o.device_id, 64), curve25519: str(o.curve25519, 64), ed25519: str(o.ed25519, 64), signature: str(o.signature, 128) };
   if (o.master_signature !== undefined) d.master_signature = hybrid(o.master_signature);
+  // An X-Wing public key is 1216 bytes: 1622 unpadded base64 characters (E7).
+  if (o.xwing_key !== undefined) d.xwing_key = str(o.xwing_key, 1622);
   return d;
 };
 
@@ -181,8 +183,8 @@ const keyServer = (signal: AbortSignal): KeyServer => ({
   async putPins(version, expected, sealed, signature) {
     await call('/api/v1/keys/pins', 'PUT', { version, expected_counter: expected, sealed, signature }, signal);
   },
-  async signDevice(deviceId, version, signature) {
-    await call(`/api/v1/keys/devices/${encodeURIComponent(deviceId)}/signature`, 'POST', { version, signature }, signal);
+  async signDevice(deviceId, version, signature, xwingKey) {
+    await call(`/api/v1/keys/devices/${encodeURIComponent(deviceId)}/signature`, 'POST', { version, signature, ...(xwingKey ? { xwing_key: xwingKey } : {}) }, signal);
   },
   async reserveDeviceList(version, expectedEpoch, digest, signature) {
     const o = obj(await call('/api/v1/keys/devices/list/reserve', 'POST', { version, expected_epoch: expectedEpoch, digest, signature }, signal));

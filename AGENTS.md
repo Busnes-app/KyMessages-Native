@@ -182,6 +182,10 @@ When the user requests a durable behavior change, record it here or in the relev
   CI's web job builds the complete dist artifact for server tests; tracked JS/types/dist still
   pass sync checks. Clients share room keys only with devices their member's pinned master key signed. Migration 68 holds master
   keys, cross-signatures, the X-Wing key backup and QR pairings; no private key reaches the server.
+- E7 post-quantum room keys (spec §3.2): each device's X-Wing key, vouched for by
+  `kymessages.device.v3` (migration 73), and room keys sealed to it inside Olm
+  (`kymessages.room_key.v2`); a device once seen with a key is never sent one without it. The
+  bot verifies v3 and never downgrades; its own X-Wing key is E7 PR 2.
 - Only the staff org (`KY_STAFF_ORG_ID`) holds administrators (`config.TenancyConfig.MayAdminister`,
   enforced in directory sync and the `admin` middleware). Org-less local operators keep the
   install-wide console; per-org admin pages need a staff-org account.

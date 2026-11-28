@@ -128,6 +128,18 @@ func deviceMsg(_ *hybridsig.PublicKey, a []string) ([]byte, error) {
 	return DeviceMessage(a[0], a[1], a[2], a[3], a[4]), nil
 }
 
+func deviceV3Msg(_ *hybridsig.PublicKey, a []string) ([]byte, error) {
+	pub, err := xwPub(a[5])
+	if err != nil {
+		return nil, err
+	}
+	return DeviceMessageV3(a[0], a[1], a[2], a[3], a[4], pub.Bytes()), nil
+}
+
+func roomKeyRef(a []string) RoomKeyRef {
+	return RoomKeyRef{SenderUser: a[0], SenderDevice: a[1], SenderKey: a[2], RecipientUser: a[3], RecipientDevice: a[4], RoomID: a[5], SessionID: a[6]}
+}
+
 func backupKeyMsg(_ *hybridsig.PublicKey, a []string) ([]byte, error) {
 	v, err := strconv.ParseInt(a[2], 10, 64)
 	if err != nil || v < 1 {
@@ -277,6 +289,36 @@ var calls = map[string]call{
 	"signDevice": {6, signWith(DomainDevice, deviceMsg)},
 	// verifyDevice(public_key, tenant, user, device, curve25519, ed25519, signature)
 	"verifyDevice": {7, verifyWith(DomainDevice, deviceMsg)},
+	// signDeviceV3(seed, tenant, user, device, curve25519, ed25519, xwing_public_key)
+	"signDeviceV3": {7, signWith(DomainDeviceV3, deviceV3Msg)},
+	// verifyDeviceV3(public_key, tenant, user, device, curve25519, ed25519, xwing_public_key, signature)
+	"verifyDeviceV3": {8, verifyWith(DomainDeviceV3, deviceV3Msg)},
+	// roomKeySeal(xwing_public_key, sender_user, sender_device, sender_key, recipient_user,
+	// recipient_device, room_id, session_id, session_key): the session key is a plain string.
+	"roomKeySeal": {9, func(a []string) (any, error) {
+		pub, err := xwPub(a[0])
+		if err != nil {
+			return nil, err
+		}
+		out, err := SealRoomKey(pub, roomKeyRef(a[1:8]), []byte(a[8]))
+		return b64.EncodeToString(out), err
+	}},
+	// roomKeyOpen(xwing_seed, sender_user, ..., session_id, sealed) answers the session key.
+	"roomKeyOpen": {9, func(a []string) (any, error) {
+		k, err := xwPriv(a[0])
+		if err != nil {
+			return nil, err
+		}
+		sealed, err := dec(a[8])
+		if err != nil {
+			return nil, err
+		}
+		out, err := OpenRoomKey(k, roomKeyRef(a[1:8]), sealed)
+		if err != nil {
+			return nil, err
+		}
+		return string(out), nil
+	}},
 	// signBackupKey(seed, tenant, user, version, backup_public_key)
 	"signBackupKey": {5, signWith(DomainBackupKey, backupKeyMsg)},
 	// verifyBackupKey(public_key, tenant, user, version, backup_public_key, signature)

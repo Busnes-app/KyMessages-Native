@@ -9,6 +9,7 @@ import (
 	"flag"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -380,6 +381,7 @@ func writeVectors(t *testing.T) {
 	sealedPins := must(t, "pinsSeal", ms, tenant, user, "3", pins).(string)
 	pinsWrite := str(must(t, "signPinsWrite", ms, tenant, user, "1", "3", sealedPins))
 	vs := append(baseVectors(t, tenant, user, device, curve, ed, ms, mp, xs, xp, es, ep, rk, rtext, selfSig, devSig, bkSig, plain, sender, sealedBackup, forgedBackup, devList, digest, reserve, batch, batchW, wrapM, wrapB, pairing, qr, transfer, code, pins, sealedPins, pinsWrite), botVectors(t, ms, mp["public_key"])...)
+	vs = append(vs, pqVectors(t, tenant, user, device, curve, ed, ms, mp["public_key"], devSig)...)
 	out, err := json.MarshalIndent(vs, "", "  ")
 	if err != nil {
 		t.Fatal(err)
@@ -405,6 +407,35 @@ func botVectors(t *testing.T, ms, pub string) []vector {
 		{Name: "bot devices with a device's key swapped", Call: "verifyBotDevices", Args: []string{pub, tenant, owner, "1", bot, "2", evil, sig}, Want: false},
 		{Name: "bot devices emptied", Call: "verifyBotDevices", Args: []string{pub, tenant, owner, "1", bot, "2", `[]`, sig}, Want: false},
 		{Name: "a device list is no bot device list", Call: "verifyBotDevices", Args: []string{pub, tenant, owner, "1", bot, "2", devs, devList}, Want: false},
+	}
+}
+
+// pqVectors are the E7 vectors: a device's X-Wing key vouched for by the master key, and a room
+// key sealed to it inside Olm.
+func pqVectors(t *testing.T, tenant, user, device, curve, ed, ms, pub, devSig string) []vector {
+	ds := seed("device-xwing", xwing.SeedBytes)
+	dp := must(t, "xwingPublic", ds).(string)
+	other := must(t, "xwingPublic", seed("other-xwing", xwing.SeedBytes)).(string)
+	v3 := must(t, "signDeviceV3", ms, tenant, user, device, curve, ed, dp).(string)
+	ref := []string{user, device, curve, "usr_bob", "DEVICE_BOB_1", "room-1", "session-1"}
+	sealed := must(t, "roomKeySeal", append(append([]string{dp}, ref...), "megolm session key")...).(string)
+	open := func(seed string, r []string, sealed string) []string {
+		return append(append([]string{seed}, r...), sealed)
+	}
+	moved := slices.Clone(ref)
+	moved[5] = "room-2"
+	toOther := slices.Clone(ref)
+	toOther[4] = "DEVICE_BOB_2"
+	return []vector{
+		{Name: "device v3 cross-signature verifies", Call: "verifyDeviceV3", Args: []string{pub, tenant, user, device, curve, ed, dp, v3}, Want: true},
+		{Name: "device v3 with another X-Wing key", Call: "verifyDeviceV3", Args: []string{pub, tenant, user, device, curve, ed, other, v3}, Want: false},
+		{Name: "device v3 is no v2 signature", Call: "verifyDevice", Args: []string{pub, tenant, user, device, curve, ed, v3}, Want: false},
+		{Name: "device v2 is no v3 signature", Call: "verifyDeviceV3", Args: []string{pub, tenant, user, device, curve, ed, dp, devSig}, Want: false},
+		{Name: "device X-Wing public key from seed", Call: "xwingPublic", Args: []string{ds}, Want: dp},
+		{Name: "room key opens", Call: "roomKeyOpen", Args: open(ds, ref, sealed), Want: "megolm session key"},
+		{Name: "room key moved to another room", Call: "roomKeyOpen", Args: open(ds, moved, sealed), Error: true},
+		{Name: "room key for another recipient device", Call: "roomKeyOpen", Args: open(ds, toOther, sealed), Error: true},
+		{Name: "room key under another X-Wing key", Call: "roomKeyOpen", Args: open(seed("other-xwing", xwing.SeedBytes), ref, sealed), Error: true},
 	}
 }
 
