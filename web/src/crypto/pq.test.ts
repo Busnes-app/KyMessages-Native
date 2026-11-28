@@ -94,6 +94,19 @@ describe('post-quantum room keys (E7)', () => {
     expect(mailTo(server, bob)).toBe(0);
   });
 
+  it('does not send while the server lists this device with an X-Wing key that is not its own', async () => {
+    const server = new FakeKeyServer();
+    const { e: alice, seed } = await person(server, 'u_alice');
+    await person(server, 'u_bob');
+    server.join('r', 'u_alice', 'u_bob');
+    // Even one the master key signed: others would seal this device's room keys to it.
+    const other = pqc.xwingGenerate().public;
+    const d = record(server, alice);
+    d.xwing_key = other;
+    d.master_signature = pqc.signDeviceV3(seed, TENANT, alice.userId, alice.deviceId, alice.curve25519, alice.ed25519, other);
+    await expect(alice.encrypt('r', { type: 'text', body: 'x' })).rejects.toThrow();
+  });
+
   it('never downgrades a device once seen with its X-Wing key, even to its valid older signature', async () => {
     const server = new FakeKeyServer();
     const { e: alice } = await person(server, 'u_alice');
