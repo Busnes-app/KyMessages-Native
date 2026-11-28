@@ -7,6 +7,7 @@ import type {
   CallState,
 } from '../chat/types';
 import { ChatSocket } from '../chat/client';
+import { CallFrames, CallKeys, framesSupported, UNSUPPORTED_BROWSER, type CallCrypto } from './callE2EE';
 
 export interface CallParticipantTile {
   id: string;
@@ -19,6 +20,13 @@ export interface CallParticipantTile {
   stream: MediaStream | null;
   screenStream: MediaStream | null;
 }
+
+/**
+ * What protects this call's media now: `e2ee` frame encryption with every peer; `guests` the
+ * same, except guests' links (encrypted in transit only); `relay` the SFU, which can read it
+ * (until its frame encryption lands); `transit` no frame encryption (a guest's own browser).
+ */
+export type CallEncryption = 'e2ee' | 'guests' | 'relay' | 'transit';
 
 export interface HybridCallSnapshot {
   callId: string;
@@ -34,6 +42,7 @@ export interface HybridCallSnapshot {
   protectIpPending?: boolean;
   startedAt?: number;
   notice: string;
+  encryption: CallEncryption;
   tiles: CallParticipantTile[];
 }
 
@@ -58,6 +67,8 @@ export interface HybridCallControllerOptions {
   localDisplayName: string;
   isGuest: boolean;
   socket: () => ChatSocket | null;
+  /** A member's Olm side: its calls are frame-encrypted. Guests (no Olm identity) pass none. */
+  e2ee?: CallCrypto;
   rejoin?: (media: { audio: boolean; video: boolean; screenShare: boolean; protectIp: boolean }) => Promise<CallJoinResponse>;
   onChange: (snapshot: HybridCallSnapshot) => void;
  onEnded?: () => void;
@@ -102,6 +113,9 @@ export class HybridCallController {
   private livekitRoom: LiveKitRoom | null = null;
   private livekitStreams = new Map<string, { cam: MediaStream; screen: MediaStream }>();
 
+  private frames: CallFrames | null = null;
+  private keys: CallKeys | null = null;
+
   private disposed = false;
   private roomSocket: ChatSocket | null = null;
   private recovering = false;
@@ -109,6 +123,8 @@ export class HybridCallController {
   private epoch = 0;
   private mediaTransition: Promise<void> = Promise.resolve();
   private pendingSignals = 0;
+  // Peer links wait for local media: a link made during capture would carry none of ours.
+  private mediaReady = false;
   private pendingCallState: CallState | null = null;
 
   isRoomRouted(): boolean {
@@ -244,6 +260,15 @@ export class HybridCallController {
     initialMedia: { audio: boolean; video: boolean; protectIp: boolean },
   ): Promise<void> {
     this.roomId = joinResp.room_id;
+    if (this.opts.e2ee && !this.frames) {
+      try {
+        if (!framesSupported()) throw new Error(UNSUPPORTED_BROWSER);
+        this.frames = new CallFrames();
+      } catch (error) {
+        this.dispose();
+        throw error;
+      }
+    }
     if (joinResp.call_ws_path) {
       if (!this.opts.rejoin) throw new Error('Call reconnect is unavailable');
       try {
@@ -273,6 +298,7 @@ export class HybridCallController {
     this.syncPeersMeta(joinResp.peers);
     await this.acquireLocalMedia(initialMedia.audio, initialMedia.video);
     if (this.disposed) return;
+    this.mediaReady = true;
     this.emit();
 
     if (joinResp.mode === 'sfu_livekit' && joinResp.livekit_url && joinResp.livekit_token) {
@@ -312,7 +338,7 @@ export class HybridCallController {
     this.sfuSticky = state.sfu_sticky;
     this.syncPeersMeta(state.peers);
 
-    if (this.mode === 'p2p_mesh') {
+    if (this.mode === 'p2p_mesh' && this.mediaReady) {
       this.reconcileP2PPeers();
     }
     this.emit();
@@ -320,8 +346,8 @@ export class HybridCallController {
 
   /** Called when the server relays a P2P WebRTC offer/answer/ICE candidate. */
   async handleSignal(sig: CallSignalData): Promise<void> {
-    if (!this.roomSocket) return this.applySignal(sig);
-    // Bound signals waiting for authenticated startup/recovery and local media capture.
+    // Bound signals waiting for authenticated startup/recovery and local media capture: an offer
+    // applied before capture would answer with no media of ours (single mode too).
     if (this.pendingSignals >= 128) return;
     this.pendingSignals++;
     try { await this.runMediaTransition(() => this.applySignal(sig)); }
@@ -329,9 +355,13 @@ export class HybridCallController {
   }
 
   private async applySignal(sig: CallSignalData): Promise<void> {
-    if (this.disposed || this.mode !== 'p2p_mesh') return;
-    if (sig.call_id !== this.callId) return;
+    if (this.disposed || sig.call_id !== this.callId) return;
     if (sig.from === this.myPeerId || sig.from === this.opts.localUserId) return;
+    if (sig.kind === 'e2ee_key') {
+      if (this.keys?.callId === sig.call_id) await this.keys.onSignal(sig.from, sig.payload).catch((e: unknown) => this.keyFailure(e));
+      return;
+    }
+    if (this.mode !== 'p2p_mesh') return;
 
     const entry = this.ensurePeerConnection(sig.from);
     const { pc } = entry;
@@ -343,6 +373,7 @@ export class HybridCallController {
           await pc.setLocalDescription({ type: 'rollback' }).catch(() => undefined);
         }
         await pc.setRemoteDescription(new RTCSessionDescription(desc));
+        this.guardLink(sig.from, entry);
         await this.flushCandidates(entry);
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
@@ -682,6 +713,10 @@ export class HybridCallController {
     this.stopScreenShare();
     this.closeAllPeerConnections();
     void this.disconnectLiveKit();
+    this.keys?.close();
+    this.keys = null;
+    this.frames?.close();
+    this.frames = null;
     if (this.localStream) {
       for (const t of this.localStream.getTracks()) {
         t.stop();
@@ -861,7 +896,8 @@ export class HybridCallController {
 
     const pc = new RTCPeerConnection({
       iceServers: this.iceServers.length > 0 ? this.iceServers : [{ urls: 'stun:stun.l.google.com:19302' }],
-    });
+      ...this.frames?.rtcConfig(),
+    } as RTCConfiguration);
     const remoteStream = new MediaStream();
     const remoteScreenStream = new MediaStream();
     const entry: PeerConnEntry = {
@@ -890,11 +926,21 @@ export class HybridCallController {
         entry.screenSender = pc.addTrack(track, this.screenStream);
       }
     }
+    // Before any remote description: Chromium never runs a transform set on an answerer's
+    // transceiver after setRemoteDescription, and its media would then flow around the cipher.
+    // A link that cannot be guarded is still made: every offer and answer guards again and
+    // stops there, so it is never negotiated.
+    try { this.guardLink(peerId, entry); } catch { /* never negotiated, as above */ }
 
     pc.ontrack = (ev) => {
       const incomingStream = ev.streams && ev.streams[0] ? ev.streams[0] : null;
       const track = ev.track;
       if (!track) return;
+      try {
+        this.guardLink(peerId, entry);
+      } catch {
+        return; // never shown unless it is decrypted
+      }
 
       const peerMeta = this.peersMeta.get(peerId);
       const isSecondStream =
@@ -985,6 +1031,7 @@ export class HybridCallController {
       if (this.disposed || this.mode !== 'p2p_mesh' || this.peerConns.get(peerId) !== entry) return;
       if (resendUnanswered && entry.pc.remoteDescription) return;
       try {
+        this.guardLink(peerId, entry);
         if (!resendUnanswered || entry.pc.localDescription?.type !== 'offer') {
           const offer = await entry.pc.createOffer();
           await entry.pc.setLocalDescription(offer);
@@ -996,6 +1043,12 @@ export class HybridCallController {
     });
     entry.negotiation = next.catch(() => undefined);
     return entry.negotiation;
+  }
+
+  /** A member's link carries only frame-encrypted media; throws (so nothing is negotiated) if it cannot. */
+  private guardLink(peerId: string, entry: PeerConnEntry): void {
+    if (!this.frames || this.peersMeta.get(peerId)?.is_guest) return;
+    this.frames.guard(entry.pc, peerId);
   }
 
   private async flushCandidates(entry: PeerConnEntry): Promise<void> {
@@ -1157,6 +1210,40 @@ export class HybridCallController {
     for (const p of peers) {
       this.peersMeta.set(peerKey(p), p);
     }
+    this.syncKeys();
+  }
+
+  // One CallKeys per call: a new call ID starts a new key, and peers that left take theirs along.
+  private syncKeys(): void {
+    const crypto = this.opts.e2ee;
+    if (!crypto || !this.frames || this.disposed || !this.callId) return;
+    if (this.keys?.callId !== this.callId) {
+      this.keys?.close();
+      const callId = this.callId;
+      const keys = new CallKeys(callId, this.roomId, crypto, this.frames,
+        (peer, data) => this.signalSocket()?.sendCallSignal(this.roomId, callId, peer, 'e2ee_key', data),
+        (e) => this.keyFailure(e));
+      this.keys = keys;
+      void keys.start().catch((e: unknown) => this.keyFailure(e));
+    }
+    const members = new Map<string, string>();
+    for (const p of this.peersMeta.values()) {
+      if (!this.isSelfPeer(p) && !p.is_guest) members.set(peerKey(p), p.user_id);
+    }
+    void this.keys.setMembers(members).catch((e: unknown) => this.keyFailure(e));
+  }
+
+  private keyFailure(e: unknown): void {
+    if (this.disposed) return;
+    this.notice = `Encrypted call media is not flowing: ${e instanceof Error ? e.message : 'the call keys could not be exchanged'}`;
+    this.emit();
+  }
+
+  private encryption(): CallEncryption {
+    if (!this.frames) return 'transit';
+    if (this.mode === 'sfu_livekit') return 'relay';
+    for (const p of this.peersMeta.values()) if (p.is_guest && !this.isSelfPeer(p)) return 'guests';
+    return 'e2ee';
   }
 
   private sendMediaUpdate(): void {
@@ -1229,6 +1316,7 @@ export class HybridCallController {
       protectIpPending: this.protectIpPending,
       startedAt: this.startedAt,
       notice: this.notice,
+      encryption: this.encryption(),
       tiles,
     });
   }

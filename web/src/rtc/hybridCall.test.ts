@@ -544,6 +544,77 @@ describe('HybridCallController SFU/P2P handoff', () => {
     controller.dispose();
   });
 
+  it('answers an offer that arrives during capture with its media, in single mode too', async () => {
+    class PeerConnection {
+      static instances: PeerConnection[] = [];
+      signalingState = 'stable';
+      remoteDescription: RTCSessionDescriptionInit | null = null;
+      localDescription: RTCSessionDescriptionInit | null = null;
+      tracks: MediaStreamTrack[] = [];
+      addTrack(track: MediaStreamTrack) { this.tracks.push(track); return { track }; }
+      setRemoteDescription = vi.fn(async (d: RTCSessionDescriptionInit) => { this.remoteDescription = d; });
+      setLocalDescription = vi.fn(async (d: RTCSessionDescriptionInit) => { this.localDescription = d; });
+      createAnswer = vi.fn(async () => ({ type: 'answer' as const, sdp: 'answer' }));
+      close = vi.fn();
+      constructor() { PeerConnection.instances.push(this); }
+    }
+    vi.stubGlobal('RTCPeerConnection', PeerConnection);
+    vi.stubGlobal('MediaStream', class { getTracks() { return []; } getVideoTracks() { return []; } getAudioTracks() { return []; } });
+    vi.stubGlobal('RTCSessionDescription', class { constructor(public value: RTCSessionDescriptionInit) {} });
+    let release: (stream: MediaStream) => void = () => undefined;
+    const microphone = new Promise<MediaStream>((resolve) => { release = resolve; });
+    Object.defineProperty(navigator, 'mediaDevices', { value: { getUserMedia: vi.fn(() => microphone) }, configurable: true });
+    const sendCallSignal = vi.fn();
+    const self = { peer_id: 'z-answerer', user_id: 'local', display_name: 'Local', is_guest: false,
+      audio: true, video: false, screen_share: false, protect_ip: false, joined_at: 1 };
+    const remote = { ...self, peer_id: 'a-offerer', user_id: 'remote' };
+    const controller = new HybridCallController({ localUserId: 'local', localDisplayName: 'Local', isGuest: false,
+      socket: () => ({ sendCallSignal } as unknown as ChatSocket), onChange: () => undefined });
+    const started = controller.start({ call_id: 'c', room_id: 'r', peer_id: self.peer_id, mode: 'p2p_mesh',
+      epoch: 1, sfu_sticky: false, ice_servers: [], peers: [self, remote] }, { audio: true, video: false, protectIp: false });
+    const offer = controller.handleSignal({ call_id: 'c', from: remote.peer_id, to: self.peer_id, kind: 'offer', payload: { type: 'offer', sdp: 'early' } });
+    await Promise.resolve();
+    expect(PeerConnection.instances).toHaveLength(0);
+    const audio = makeFakeTrack('audio'); release(makeFakeStream([audio]));
+    await started; await offer;
+    expect(PeerConnection.instances).toHaveLength(1);
+    expect(PeerConnection.instances[0].tracks).toEqual([audio]);
+    expect(sendCallSignal).toHaveBeenCalledWith('r', 'c', remote.peer_id, 'answer', expect.anything());
+    controller.dispose();
+  });
+
+  it('makes no link from a roster that arrives during capture, so the link carries its media', async () => {
+    class PeerConnection {
+      static instances: PeerConnection[] = [];
+      tracks: MediaStreamTrack[] = [];
+      addTrack(track: MediaStreamTrack) { this.tracks.push(track); return { track }; }
+      createOffer = vi.fn(async () => ({ type: 'offer' as const, sdp: 'offer' }));
+      setLocalDescription = vi.fn(async () => undefined);
+      close = vi.fn();
+      constructor() { PeerConnection.instances.push(this); }
+    }
+    vi.stubGlobal('RTCPeerConnection', PeerConnection);
+    vi.stubGlobal('MediaStream', class { getTracks() { return []; } getVideoTracks() { return []; } getAudioTracks() { return []; } });
+    let release: (stream: MediaStream) => void = () => undefined;
+    const microphone = new Promise<MediaStream>((resolve) => { release = resolve; });
+    Object.defineProperty(navigator, 'mediaDevices', { value: { getUserMedia: vi.fn(() => microphone) }, configurable: true });
+    const self = { peer_id: 'z-local', user_id: 'local', display_name: 'Local', is_guest: false,
+      audio: true, video: false, screen_share: false, protect_ip: false, joined_at: 1 };
+    const remote = { ...self, peer_id: 'a-remote', user_id: 'remote' };
+    const controller = new HybridCallController({ localUserId: 'local', localDisplayName: 'Local', isGuest: false,
+      socket: () => null, onChange: () => undefined });
+    const started = controller.start({ call_id: 'c', room_id: 'r', peer_id: self.peer_id, mode: 'p2p_mesh',
+      epoch: 1, sfu_sticky: false, ice_servers: [], peers: [self] }, { audio: true, video: false, protectIp: false });
+    await Promise.resolve();
+    controller.handleCallState({ call_id: 'c', room_id: 'r', mode: 'p2p_mesh', epoch: 1, sfu_sticky: false, active: true, peers: [self, remote] });
+    expect(PeerConnection.instances).toHaveLength(0);
+    const audio = makeFakeTrack('audio'); release(makeFakeStream([audio]));
+    await started;
+    expect(PeerConnection.instances).toHaveLength(1);
+    expect(PeerConnection.instances[0].tracks).toEqual([audio]);
+    controller.dispose();
+  });
+
   it('closes an existing P2P connection when the authoritative roster removes that peer', async () => {
     class PeerConnection {
       static instances: PeerConnection[] = [];
@@ -579,4 +650,98 @@ describe('HybridCallController SFU/P2P handoff', () => {
     expect(parseCallJoinResponse({ ...reply, call_ws_path: '/api/v1/rooms/one/calls/ws' }).call_ws_path).toBe('/api/v1/rooms/one/calls/ws');
   });
 
+});
+
+describe('HybridCallController call encryption (E6)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  function setup(transformThrows = false, answerer = false) {
+    const transforms: Array<{ options: unknown }> = [];
+    class ScriptTransform {
+      constructor(_worker: unknown, public options: unknown) {
+        if (transformThrows) throw new Error('no transform');
+        transforms.push(this);
+      }
+    }
+    class FakeWorker { postMessage = vi.fn(); terminate = vi.fn(); }
+    class PeerConnection {
+      static instances: PeerConnection[] = [];
+      localDescription: RTCSessionDescriptionInit | null = null;
+      remoteDescription = null;
+      transceiver = { sender: {} as { transform?: unknown }, receiver: { track: { kind: 'audio' } } as { transform?: unknown; track: { kind: string } }, setCodecPreferences: vi.fn() };
+      getTransceivers() { return [this.transceiver]; }
+      createOffer = vi.fn(async () => ({ type: 'offer' as const, sdp: 'offer' }));
+      setLocalDescription = vi.fn(async (d: RTCSessionDescriptionInit) => { this.localDescription = d; });
+      signalingState = 'stable';
+      /** Whether the cipher was on this link when the remote description was applied. */
+      guardedAtRemote: boolean[] = [];
+      setRemoteDescription = vi.fn(async () => { this.guardedAtRemote.push(!!this.transceiver.sender.transform && !!this.transceiver.receiver.transform); });
+      createAnswer = vi.fn(async () => ({ type: 'answer' as const, sdp: 'answer' }));
+      close = vi.fn();
+      constructor(public config: Record<string, unknown>) { PeerConnection.instances.push(this); }
+    }
+    vi.stubGlobal('RTCRtpScriptTransform', ScriptTransform);
+    vi.stubGlobal('Worker', FakeWorker);
+    vi.stubGlobal('RTCPeerConnection', PeerConnection);
+    vi.stubGlobal('RTCSessionDescription', class { constructor(d: RTCSessionDescriptionInit) { Object.assign(this, d); } });
+    vi.stubGlobal('MediaStream', class { getTracks() { return []; } getAudioTracks() { return []; } getVideoTracks() { return []; } });
+    const sendCallSignal = vi.fn();
+    const socket = { sendCallSignal } as unknown as ChatSocket;
+    const peer = { user_id: 'local', display_name: 'Local', is_guest: false, audio: false, video: false, screen_share: false, protect_ip: false, joined_at: 1 };
+    const self = { ...peer, peer_id: 'a-self' };
+    const bob = { ...peer, peer_id: 'z-bob', user_id: 'u_bob' };
+    const guest = { ...peer, peer_id: 'z-guest', user_id: 'guest_1', is_guest: true };
+    const e2ee = { deviceId: 'DEV_LOCAL_1', seal: vi.fn(async () => 'sealed'), open: vi.fn() };
+    const snapshots: Array<{ encryption: string }> = [];
+    const controller = new HybridCallController({ localUserId: 'local', localDisplayName: 'Local', isGuest: false, e2ee,
+      socket: () => socket, onChange: (s) => snapshots.push(s) });
+    const response: CallJoinResponse = { call_id: 'c', room_id: 'r', peer_id: 'a-self', mode: 'p2p_mesh',
+      epoch: 1, sfu_sticky: false, ice_servers: [], peers: answerer ? [self, { ...peer, peer_id: '0-carol', user_id: 'u_carol' }] : [self, bob, guest] };
+    return { controller, response, PeerConnection, transforms, sendCallSignal, snapshots };
+  }
+
+  it('puts every member link behind the frame cipher and asks only members for keys', async () => {
+    const t = setup();
+    await t.controller.start(t.response, { audio: false, video: false, protectIp: false });
+    await new Promise((r) => setTimeout(r, 0));
+    const [toBob, toGuest] = t.PeerConnection.instances;
+    expect(toBob.transceiver.sender.transform).toMatchObject({ options: { side: 'send', peer: 'z-bob', kind: 'audio' } });
+    expect(toBob.transceiver.receiver.transform).toMatchObject({ options: { side: 'recv', peer: 'z-bob', kind: 'audio' } });
+    // Guests have no Olm identity yet (E6 PR 2): their link is in transit only, and says so.
+    expect(toGuest.transceiver.sender.transform).toBeUndefined();
+    expect(t.snapshots.at(-1)?.encryption).toBe('guests');
+    const keySignals = t.sendCallSignal.mock.calls.filter((c) => c[3] === 'e2ee_key');
+    expect(keySignals).toEqual([['r', 'c', 'z-bob', 'e2ee_key', { v: 1, t: 'device', device_id: 'DEV_LOCAL_1' }]]);
+    expect(t.sendCallSignal.mock.calls.filter((c) => c[3] === 'offer').map((c) => c[2]).sort()).toEqual(['z-bob', 'z-guest']);
+    t.controller.dispose();
+  });
+
+  it('puts an answered member link behind the cipher before the remote offer is applied', async () => {
+    // Chromium runs no transform set on an answerer's transceiver after setRemoteDescription.
+    const t = setup(false, true);
+    await t.controller.start(t.response, { audio: false, video: false, protectIp: false });
+    await t.controller.handleSignal({ call_id: 'c', from: '0-carol', to: 'a-self', kind: 'offer', payload: { type: 'offer', sdp: 'offer' } });
+    const [toCarol] = t.PeerConnection.instances;
+    expect(toCarol.guardedAtRemote).toEqual([true]);
+    expect(t.sendCallSignal.mock.calls.filter((c) => c[3] === 'answer').map((c) => c[2])).toEqual(['0-carol']);
+    t.controller.dispose();
+  });
+
+  it('never offers a member link it cannot encrypt', async () => {
+    const t = setup(true);
+    await t.controller.start(t.response, { audio: false, video: false, protectIp: false });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(t.sendCallSignal.mock.calls.filter((c) => c[3] === 'offer').map((c) => c[2])).toEqual(['z-guest']);
+    t.controller.dispose();
+  });
+
+  it('refuses to start in a browser without encoded transforms', async () => {
+    const t = setup();
+    vi.stubGlobal('RTCRtpScriptTransform', undefined);
+    await expect(t.controller.start(t.response, { audio: false, video: false, protectIp: false })).rejects.toThrow(/cannot encrypt calls/);
+    expect(t.PeerConnection.instances).toHaveLength(0);
+  });
 });

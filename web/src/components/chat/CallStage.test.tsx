@@ -89,6 +89,19 @@ describe('Phase 3 WS event parsing', () => {
 });
 
 describe('CallStage', () => {
+  it('says what protects the media, and claims end-to-end only when it is', () => {
+    const labels = (['e2ee', 'guests', 'relay', 'transit'] as const).map((encryption) => {
+      const { container, unmount } = render(
+        <CallStage snapshot={{ ...baseSnapshot, encryption }} sfuAvailable={false} externalAudio
+          onToggleAudio={vi.fn()} onToggleVideo={vi.fn()} onToggleScreenShare={vi.fn()} onToggleProtectIp={vi.fn()} onLeave={vi.fn()} />,
+      );
+      const text = container.querySelector('.ky-call-encryption')?.textContent;
+      unmount();
+      return text;
+    });
+    expect(labels).toEqual(['End-to-end encrypted', 'Guests: in transit only', 'Relay: in transit only', 'Encrypted in transit']);
+  });
+
   const baseSnapshot: HybridCallSnapshot = {
     callId: 'call-1',
     roomId: 'room-1',
@@ -101,6 +114,7 @@ describe('CallStage', () => {
     screenShare: false,
     protectIp: false,
     notice: '',
+    encryption: 'guests',
     tiles: [
       {
         id: 'u1',
