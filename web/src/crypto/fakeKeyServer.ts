@@ -288,7 +288,8 @@ export class FakeKeyServer {
         for (const d of b.devices) {
           if (!stale && b.expected_epoch > 0 && cur?.devices.some((p) => same(p, d))) continue;
           const up = this.devices.get(botId)?.get(d.device_id);
-          if (!up || !same(up, d)) throw new Error('400 The bot has no such device');
+          // E7: an entry's X-Wing key is the one the bot uploaded; none is a client from before E7.
+          if (!up || !same(up, d) || (d.xwing_key !== undefined && d.xwing_key !== up.xwing_key)) throw new Error('400 The bot has no such device');
         }
         this.botLists.set(botId, { owner_id: userId, version: b.version, epoch: b.epoch, devices: structuredClone(b.devices), signature: b.signature });
       },

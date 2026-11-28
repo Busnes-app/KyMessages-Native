@@ -267,8 +267,12 @@ export function validBotList(v: unknown): v is BotDeviceList {
   if (!isObj(v) || !isStr(v.owner_id, 128) || !isHybrid(v.signature) || !Array.isArray(v.devices) || v.devices.length > 100) return false;
   if (!Number.isSafeInteger(v.version) || (v.version as number) < 1 || !Number.isSafeInteger(v.epoch) || (v.epoch as number) < 1) return false;
   return v.devices.every((d: unknown, i: number, all: unknown[]) => isObj(d) && isStr(d.device_id, 64) && DEVICE_RE.test(d.device_id)
-    && isKey(d.curve25519) && isKey(d.ed25519) && (i === 0 || (all[i - 1] as BotDevice).device_id < d.device_id));
+    && isKey(d.curve25519) && isKey(d.ed25519) && (d.xwing_key === undefined || isStr(d.xwing_key, 4096)) && (i === 0 || (all[i - 1] as BotDevice).device_id < d.device_id));
 }
+
+/** Names a bot list's content at its epoch, X-Wing keys (E7) included, to tell forks apart. */
+const botListDigest = (devices: BotDevice[]) =>
+  pqc.hash('kymessages.bot-devices', ...devices.flatMap((d) => [d.device_id, d.curve25519, d.ed25519, ...(d.xwing_key ? [d.xwing_key] : [])]));
 
 export function validMaster(v: unknown): v is MasterKeyRecord {
   return isObj(v) && typeof v.version === 'number' && v.version >= 1 && isHybrid(v.master_key) && isHybrid(v.self_signature);
@@ -547,7 +551,7 @@ export class Identity {
     if (valid && !memo(['bot', tenantId, ownerId, String(rec.version), botId, String(rec.epoch), JSON.stringify(rec.devices), owner.key, rec.signature],
       () => pqc.verifyBotDevices(owner.key, tenantId, ownerId, rec.version, botId, rec.epoch, rec.devices, rec.signature))) return none;
     // Marked per bot and owner identity: any version of that key, since the list names its version.
-    const seen = await this.observeMark(botKey(tenantId, botId, ownerId, fp), valid ? { epoch: rec.epoch, digest: pqc.hash('kymessages.bot-devices', ...rec.devices.flatMap((d) => [d.device_id, d.curve25519, d.ed25519])) } : undefined);
+    const seen = await this.observeMark(botKey(tenantId, botId, ownerId, fp), valid ? { epoch: rec.epoch, digest: botListDigest(rec.devices) } : undefined);
     if (seen !== 'ok' || !valid) return none;
     if (pinned === undefined) {
       if (writes) writes.push([botOwnerKey(tenantId, botId), ownerId]);
@@ -572,7 +576,7 @@ export class Identity {
   async publishedBotList(botId: string, tenantId: string, epoch: number, devices: BotDevice[]): Promise<void> {
     const l = await this.local();
     if (!l || l.tenant_id !== tenantId) return;
-    await this.observeMark(botKey(tenantId, botId, this.ctx.userId, l.fingerprint), { epoch, digest: pqc.hash('kymessages.bot-devices', ...devices.flatMap((d) => [d.device_id, d.curve25519, d.ed25519])) });
+    await this.observeMark(botKey(tenantId, botId, this.ctx.userId, l.fingerprint), { epoch, digest: botListDigest(devices) });
   }
 
   /** After trustedMaster's writes are stored: announce changes. */

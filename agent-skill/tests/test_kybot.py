@@ -70,8 +70,9 @@ class FakeServer:
         """d is on user's current signed list (a bot's: its owner's, with the same keys)."""
         if user.startswith("bot_"):
             lst = self.bot_lists.get(user)
-            keys = {k: d[k] for k in ("device_id", "curve25519", "ed25519")}
-            return bool(lst) and self.masters.get(lst["owner_id"], {}).get("version") == lst["version"] and keys in lst["devices"]
+            ks = ("device_id", "curve25519", "ed25519")  # identity keys only, as deviceListed
+            same = lambda e: all(e[k] == d[k] for k in ks)
+            return bool(lst) and self.masters.get(lst["owner_id"], {}).get("version") == lst["version"] and any(same(e) for e in lst["devices"])
         return d["device_id"] in self.masters.get(user, {}).get("device_list", {}).get("device_ids", [])
 
     def query(self, user_ids):
@@ -95,6 +96,7 @@ class FakeServer:
             if body.get("device_keys"):
                 k = body["device_keys"]
                 assert kybot.ed_verify(k["ed25519"], kybot.device_signed(user, body["device_id"], k["curve25519"], k["ed25519"]), k["signature"])
+                assert "xwing_key" not in k or user.startswith("bot_"), "Invalid X-Wing key"  # as internal/api
                 dev = self.devices[user][body["device_id"]] = {"device_id": body["device_id"], **k}
             d = (user, dev["device_id"])
             box = self.otks.setdefault(d, [])
@@ -202,7 +204,7 @@ class Env:
         dev = self.server.devices[user][d.device_id]
         dev["master_signature"] = m.sign(kybot.DOMAIN_DEVICE, kybot.device_msg(TENANT, user, d.device_id, dev["curve25519"], dev["ed25519"]))
         if pq:
-            dev["xwing_key"] = kybot.b64(secrets.token_bytes(kybot.XWING_PUB))
+            dev["xwing_key"] = kybot.xwing_public(d.xwing_seed)
             dev["master_signature"] = self.sign_v3(user, dev)
         ids = sorted(self.server.devices[user])
         rec = self.server.masters.get(user, {"version": 1, "master_key": m.public, "self_signature": m.sign(kybot.DOMAIN_MASTER, kybot.master_self_msg(TENANT, user, m.public))})
@@ -215,11 +217,13 @@ class Env:
         msg = kybot.fields(*(v.encode() for v in (kybot.ALG, TENANT, user, dev["device_id"], dev["curve25519"], dev["ed25519"])), kybot.unb64(dev["xwing_key"]))
         return self.identities[user].sign(kybot.DOMAIN_DEVICE_V3, msg)
 
-    def vouch(self, owner, bot, *devices, epoch=None):
-        """What the owner's browser signs (engine.vouchForBot)."""
-        devs = sorted(({k: self.server.devices[bot][d.device_id][k] for k in ("device_id", "curve25519", "ed25519")} for d in devices), key=lambda d: d["device_id"])
+    def vouch(self, owner, bot, *devices, epoch=None, legacy=False):
+        """What the owner's browser signs (engine.vouchForBot); legacy: one from before E7, which
+        leaves out the X-Wing keys."""
+        keys = ("device_id", "curve25519", "ed25519") + (() if legacy else ("xwing_key",))
+        devs = sorted(({k: v for k, v in self.server.devices[bot][d.device_id].items() if k in keys} for d in devices), key=lambda d: d["device_id"])
         epoch = epoch or self.server.bot_lists.get(bot, {}).get("epoch", 0) + 1
-        sig = self.identities[owner].sign(kybot.DOMAIN_BOT_DEVICES, kybot.bot_devices_msg(TENANT, owner, 1, bot, epoch, devs))
+        sig = self.identities[owner].sign(kybot.bot_devices_domain(devs), kybot.bot_devices_msg(TENANT, owner, 1, bot, epoch, devs))
         self.server.bot_lists[bot] = {"owner_id": owner, "version": 1, "epoch": epoch, "devices": devs, "signature": sig}
 
     def mail_to(self, d):
@@ -242,11 +246,23 @@ class Vectors(unittest.TestCase):
             elif v["call"] == "verifyDeviceList":
                 got = kybot.hybrid_verify(a[0], kybot.DOMAIN_DEVICE_LIST, kybot.device_list_msg(a[1], a[2], int(a[3]), int(a[4]), json.loads(a[5])), a[6])
             elif v["call"] == "verifyBotDevices":
+                devs = json.loads(a[6])
                 try:
-                    msg = kybot.bot_devices_msg(a[1], a[2], int(a[3]), a[4], int(a[5]), json.loads(a[6]))
+                    msg = kybot.bot_devices_msg(a[1], a[2], int(a[3]), a[4], int(a[5]), devs)
                 except ValueError:
                     msg = b""
-                got = kybot.hybrid_verify(a[0], kybot.DOMAIN_BOT_DEVICES, msg, a[7])
+                got = kybot.hybrid_verify(a[0], kybot.bot_devices_domain(devs), msg, a[7])
+            elif v["call"] == "xwingPublic":
+                got = kybot.xwing_public(kybot.unb64(a[0], 32))
+            elif v["call"] == "roomKeyOpen":
+                try:
+                    got = kybot.xwing_open(kybot.unb64(a[0], 32), kybot.room_key_info(*a[1:8]), a[8]).decode()
+                except Exception:
+                    got = None
+                if v.get("error"):
+                    self.assertIsNone(got, v["name"])
+                    checked += 1
+                    continue
             elif v["call"] == "fingerprint":
                 got = kybot.fingerprint(a[0])
             elif v["call"] == "hash":
@@ -275,6 +291,12 @@ class Vectors(unittest.TestCase):
         # The same inputs as web/src/crypto/bots.test.ts.
         self.assertEqual(kybot.device_code("bot_helper", "BOTDEVICE1", "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU", "MDEyMzQ1Njc4OWFiY2RlZmdoaWprbG1ub3BxcnN0dXY"),
                          BOT_CODE_VECTOR)
+
+    def test_device_code_v2_covers_the_x_wing_key(self):
+        # E7: the Go vector "bot device code v2", the hash the browser's botDeviceCode takes.
+        v = next(v for v in json.loads((ROOT / "internal/e2eeid/testdata/vectors.json").read_text()) if v["name"] == "bot device code v2")
+        want = "-".join(v["want"][i:i + 4] for i in range(0, 20, 4))
+        self.assertEqual(kybot.device_code(*v["args"][1:]), want)
 
 
 # web/src/crypto/bots.test.ts pins the same value.
@@ -795,6 +817,21 @@ class Scenarios(unittest.TestCase):
         bot.send("r", "hello")
         return {"d1_gets_key": env.mail_to(d1) > 0, "d2_gets_key": env.mail_to(d2) > 0}
 
+    def test_a_session_shared_before_a_device_gains_its_key_rotates(self):
+        """d1 got the room key over Olm only; once it is vouched for with an X-Wing key, the old
+        session is not reused (it would never be sent sealed) and d1 gets a new one."""
+        env = Env()
+        self.addCleanup(env.close)
+        d1, d2, bot = self.pq_dana(env, d1_pq=False)
+        bot.send("r", "before")
+        first = bot.st["outbound"]["r"]["pickle"]
+        dev = env.server.devices["a_dana"][d1.device_id]
+        dev["xwing_key"] = kybot.xwing_public(d1.xwing_seed)
+        dev["master_signature"] = env.sign_v3("a_dana", dev)
+        bot.send("r", "after")
+        self.assertNotEqual(bot.st["outbound"]["r"]["pickle"], first)
+        self.assertEqual(env.mail_to(d1), 2)
+
     def test_a_state_file_from_before_e7_keeps_working(self):
         """No pq_keys in an older state file: State starts it empty (setdefault), nothing fails."""
         env = Env()
@@ -805,6 +842,69 @@ class Scenarios(unittest.TestCase):
         bot.send("r", "after the upgrade")
         self.assertEqual((env.mail_to(d1), env.mail_to(d2)), (1, 1))
         self.assertIn(f"a_dana\n{d1.device_id}", bot.st.d["pq_keys"])
+
+    # E7 PR 2: a bot device's X-Wing key, vouched for on its owner's list (bot-devices.v2).
+
+    def pq_bot(self, env, legacy=False):
+        """bot_helper sends to bot_other, a bot of Dana's she vouched for (legacy: without keys)."""
+        env.person("a_dana", pq=True)
+        sender, other = env.device("bot_helper"), env.device("bot_other")
+        env.vouch("a_dana", "bot_helper", sender)
+        env.vouch("a_dana", "bot_other", other, legacy=legacy)
+        env.server.rooms["r"] = ["a_dana", "bot_helper", "bot_other"]
+        return sender, other
+
+    def sc_pq_bot_key_stripped(self, env):
+        sender, other = self.pq_bot(env)
+        def hook(ids, out):
+            for d in out.get("bot_devices", {}).get("bot_other", {}).get("devices", []):
+                d.pop("xwing_key", None)
+        env.server.query_hook = hook
+        sender.send("r", "hello")
+        return {"bot_gets_key": env.mail_to(other) > 0}
+
+    def sc_pq_bot_downgrade_after_seen(self, env):
+        sender, other = self.pq_bot(env)
+        sender.send("r", "sees the bot's key")
+        env.server.mail.clear()
+        del sender.st["outbound"]["r"]
+        env.vouch("a_dana", "bot_other", other, legacy=True)
+        sender.send("r", "after the downgrade")
+        return {"bot_gets_key": env.mail_to(other) > 0}
+
+    def sc_pq_bot_legacy(self, env):
+        sender, other = self.pq_bot(env, legacy=True)
+        sender.send("r", "hello")
+        return {"bot_gets_key": env.mail_to(other) > 0}
+
+    def test_room_keys_to_and_from_a_bot_travel_sealed(self):
+        """Both ways the room key goes as room_key.v2: without its X-Wing seed the recipient
+        holds all its Olm state and still cannot read the key."""
+        env = Env()
+        self.addCleanup(env.close)
+        d1, d2, bot = self.pq_dana(env)
+        env.server.rooms["r"] = ["a_dana", "bot_helper"]
+        self.assertEqual(bot.init()["code"], kybot.device_code("bot_helper", bot.device_id, *(env.server.devices["bot_helper"][bot.device_id][k] for k in ("curve25519", "ed25519", "xwing_key"))))
+        to_dana = bot.send("r", "to Dana")
+        from_dana = d1.send("r", "from Dana")
+        d2.sync()
+        self.assertEqual(d2.open(to_dana).get("body"), "to Dana")
+        seed = bot.st.d.pop("xwing_seed")
+        self.assertEqual(bot.sync(), [])  # the key stays sealed
+        self.assertNotEqual(bot.open(from_dana).get("body"), "from Dana")
+        bot.st.d["xwing_seed"] = seed
+
+    def test_a_bot_from_before_e7_gets_its_x_wing_key_at_init(self):
+        env = Env()
+        self.addCleanup(env.close)
+        bot = env.device("bot_helper")
+        del bot.st.d["xwing_seed"]  # as a state file from before E7
+        env.server.devices["bot_helper"][bot.device_id].pop("xwing_key")
+        bot.init()
+        dev = env.server.devices["bot_helper"][bot.device_id]
+        self.assertEqual(dev["xwing_key"], kybot.xwing_public(bot.xwing_seed))
+        person = env.person("a_dana")
+        self.assertNotIn("xwing_key", env.server.devices["a_dana"][person.device_id])  # people publish it under v3
 
     def test_delayed_mail_from_a_pq_device_verifies_its_send_time_signature(self):
         env = Env()

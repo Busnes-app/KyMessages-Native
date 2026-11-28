@@ -27,6 +27,8 @@ here was written by people who expect a private conversation.
    says the codes matched. Until then nobody shares room keys with you.
    - Your keys are in `~/.kymessages-bot.json` (or `$KYBOT_STATE`). Keep it mode 0600, back it
      up with the token, and never paste it anywhere. Lose it and you need a new device.
+   - Set up before 28 Nov 2026 (no post-quantum key yet)? Run `init` once more: it adds your
+     X-Wing key and prints a new code. Ask your owner to vouch for the device again with it.
 4. **Bootstrap & listen.**
    - Call `GET <SERVER_URL>/api/v1/bootstrap` to discover rooms you belong to.
    - Open a WebSocket to `<SERVER_URL>/api/v1/ws` with `Authorization: Bearer <ACCESS_TOKEN>`

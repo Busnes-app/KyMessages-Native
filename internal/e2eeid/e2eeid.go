@@ -39,15 +39,18 @@ const (
 	DomainDeviceListReserve = "kymessages.device-list-reserve.v1"
 	DomainPinsWrite         = "kymessages.pins-write.v1"
 	// DomainBotDevices signs the devices of a bot its owner vouches for (E4).
-	DomainBotDevices  = "kymessages.bot-devices.v1"
-	DomainBackupWrite = "kymessages.backup-write.v1"
-	labelFingerprint  = "kymessages.master-fingerprint.v1"
-	labelRecovery     = "kymessages.recovery.v1"
-	LabelRecoveryMKey = "kymessages.recovery.v1/master-key"
-	LabelRecoveryBKey = "kymessages.recovery.v1/backup-key"
-	labelRecoveryCode = "kymessages.recovery-key.v1"
-	InfoBackup        = "kymessages.backup.v1"
-	InfoQRTransfer    = "kymessages.qr-transfer.v1"
+	DomainBotDevices = "kymessages.bot-devices.v1"
+	// DomainBotDevicesV2 is the same over each device's X-Wing key too (E7): a list with any key
+	// is signed only this way, so a key cannot be stripped or swapped.
+	DomainBotDevicesV2 = "kymessages.bot-devices.v2"
+	DomainBackupWrite  = "kymessages.backup-write.v1"
+	labelFingerprint   = "kymessages.master-fingerprint.v1"
+	labelRecovery      = "kymessages.recovery.v1"
+	LabelRecoveryMKey  = "kymessages.recovery.v1/master-key"
+	LabelRecoveryBKey  = "kymessages.recovery.v1/backup-key"
+	labelRecoveryCode  = "kymessages.recovery-key.v1"
+	InfoBackup         = "kymessages.backup.v1"
+	InfoQRTransfer     = "kymessages.qr-transfer.v1"
 	// InfoRoomKey seals a Megolm session key to a recipient device's X-Wing key, inside Olm (E7).
 	InfoRoomKey    = "kymessages.room-key.v1"
 	infoQRInner    = "kymessages.qr-transfer.v1/inner"
@@ -157,18 +160,45 @@ type BotDevice struct {
 	DeviceID   string `json:"device_id"`
 	Curve25519 string `json:"curve25519"`
 	Ed25519    string `json:"ed25519"`
+	// The device's X-Wing public key, unpadded base64 (E7); "" for a device from before E7.
+	XWingKey string `json:"xwing_key,omitempty"`
+}
+
+// BotDevicesDomain is the domain a list of devices is signed under: v2 once any has an X-Wing key.
+func BotDevicesDomain(devices []BotDevice) string {
+	for _, d := range devices {
+		if d.XWingKey != "" {
+			return DomainBotDevicesV2
+		}
+	}
+	return DomainBotDevices
 }
 
 // BotDevicesMessage is what an owner's master key signs to vouch for its bot's devices at one
 // epoch (E4): the devices and their keys, sorted by distinct device ID. As with a device list,
 // clients trust only the newest list they have seen, so a device the owner removed stays removed.
+//
+// Under DomainBotDevicesV2 (BotDevicesDomain) each device also carries its raw X-Wing key, empty
+// for a device without one.
 func BotDevicesMessage(tenantID, ownerID string, version int64, botID string, epoch int64, devices []BotDevice) ([]byte, error) {
+	v2 := BotDevicesDomain(devices) == DomainBotDevicesV2
 	fields := [][]byte{s(hybridsig.Alg), s(tenantID), s(ownerID), s(strconv.FormatInt(version, 10)), s(botID), s(strconv.FormatInt(epoch, 10))}
 	for i, d := range devices {
 		if i > 0 && devices[i-1].DeviceID >= d.DeviceID {
 			return nil, ErrDeviceList
 		}
 		fields = append(fields, s(d.DeviceID), s(d.Curve25519), s(d.Ed25519))
+		if v2 {
+			var x []byte
+			if d.XWingKey != "" {
+				b, err := b64.DecodeString(d.XWingKey)
+				if _, perr := xwing.ParsePublicKey(b); err != nil || perr != nil {
+					return nil, ErrDeviceList
+				}
+				x = b
+			}
+			fields = append(fields, x)
+		}
 	}
 	return Fields(fields...), nil
 }
