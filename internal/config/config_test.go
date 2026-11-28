@@ -565,6 +565,8 @@ func TestTenancyModeFromEnv(t *testing.T) {
 			t.Setenv("KY_ATTACHMENTS_S3_SECRET", "") // each case starts from the same valid set
 			t.Setenv("KY_ATTACHMENTS_S3_ACCESS_KEY_FILE", "")
 			t.Setenv("KY_ATTACHMENTS_S3_SEAL_KEY_FILE", seal)
+			t.Setenv("KY_ATTACHMENTS_S3_PREFIX", "") // restored after the test
+			os.Unsetenv("KY_ATTACHMENTS_S3_PREFIX")
 		}
 		s3Env(t)
 		cfg, err := config.LoadForTenancy(config.TenancyMulti)
@@ -572,7 +574,7 @@ func TestTenancyModeFromEnv(t *testing.T) {
 			t.Fatal(err)
 		}
 		obj := cfg.Attachments.ObjectStore
-		if obj == nil || obj.S3.SecretKey != secret || obj.S3.Bucket != "kymessages" || len(obj.SealKey) != 32 {
+		if obj == nil || obj.S3.SecretKey != secret || obj.S3.Bucket != "kymessages" || len(obj.SealKey) != 32 || obj.Prefix != "kymessages" {
 			t.Fatalf("object store: %+v", obj)
 		}
 		if printed := fmt.Sprintf("%v %+v %#v", obj, *obj, cfg.Attachments); strings.Contains(printed, secret) || strings.Contains(printed, "efef") {
@@ -588,6 +590,14 @@ func TestTenancyModeFromEnv(t *testing.T) {
 			{"KY_ATTACHMENTS_S3_SECRET", secret}, // with the file too: ambiguous
 			{"KY_ATTACHMENTS_S3_SEAL_KEY_FILE", ""},
 			{"KY_ATTACHMENTS_S3_SEAL_KEY_FILE", os.Getenv("KY_ATTACHMENTS_S3_SECRET_FILE")},
+			// The per-app key prefix: one segment, so apps can share a bucket.
+			{"KY_ATTACHMENTS_S3_PREFIX", ""},
+			{"KY_ATTACHMENTS_S3_PREFIX", "/kymessages"},
+			{"KY_ATTACHMENTS_S3_PREFIX", "kymessages/"},
+			{"KY_ATTACHMENTS_S3_PREFIX", "ky/messages"},
+			{"KY_ATTACHMENTS_S3_PREFIX", ".."},
+			{"KY_ATTACHMENTS_S3_PREFIX", "ky..messages"},
+			{"KY_ATTACHMENTS_S3_PREFIX", "KyMessages"},
 		} {
 			s3Env(t)
 			t.Setenv(tc.name, tc.value)
@@ -595,6 +605,11 @@ func TestTenancyModeFromEnv(t *testing.T) {
 			if err == nil || strings.Contains(err.Error(), secret) {
 				t.Errorf("%s=%q: %v", tc.name, tc.value, err)
 			}
+		}
+		s3Env(t)
+		t.Setenv("KY_ATTACHMENTS_S3_PREFIX", "messages-eu")
+		if cfg, err := config.LoadForTenancy(config.TenancyMulti); err != nil || cfg.Attachments.ObjectStore.Prefix != "messages-eu" {
+			t.Fatalf("set prefix: %v", err)
 		}
 		// Single mode never takes object storage, even fully configured.
 		s3Env(t)

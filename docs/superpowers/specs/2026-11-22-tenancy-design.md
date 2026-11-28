@@ -493,7 +493,7 @@ region hint in sessions or guest tokens, and no cross-region forwarding.
    guests reach their org's cell through KyIdentity's launcher; KyPost and KyCalendar call
    `suitedir.Peer.URLFor(home_region)`. A request that reaches another cell is refused like an
    org this deployment does not serve.
-5. **Object storage.** Each object lives at `cells/<home_region>/orgs/<org>/att/<key>`, sealed to
+5. **Object storage.** Each object lives at `<app>/cells/<home_region>/orgs/<org>/att/<key>` (`<app>` is `KY_ATTACHMENTS_S3_PREFIX`, default `kymessages`), sealed to
    that full path, so cells can share a bucket and a deployment that splits later moves nothing.
 6. **Signed webhooks.** KyIdentity still sends `user.*` webhooks to one endpoint. A cell that
    receives one for another cell's org stages nothing it would serve; the org's own cell applies

@@ -174,7 +174,7 @@ Multi mode, `origin/main` plus PR #27. Every row has a cross-org test in
 | Admin agents | Owner's tenant (`internal/api/agent_handlers.go:107-113`) | Built |
 | Admin SCIM users | Empty list in multi mode (`internal/api/scim_admin.go:22-28`) | Built |
 | Admin audit | Install-wide, staff only | By design (open question 6) |
-| Attachments in S3 | Object key under `cells/<home_region>/orgs/<tenant_id>/`, sealed to that path (§9) | Built (PR 6), tested on a fake and a real versioned bucket; startup gated |
+| Attachments in S3 | Object key under `<app>/cells/<home_region>/orgs/<tenant_id>/`, sealed to that path (§9) | Built (PR 6), tested on a fake and a real versioned bucket; startup gated |
 | Pool usage report | Per org, signed (§10) | Not built |
 
 ## 7. Lifecycle gaps
@@ -326,7 +326,7 @@ KyIdentity's erased and org lists before serving (§7.4).
 `SweepStaleTemps`. PR 6 adds `Erase` for every version of one object; `DeletePrefix` removes
 every version under the org prefix. Keys stay random bare identifiers validated by `ValidKey`;
 the `disk` backend builds `orgs/<tenant_id>/att/<blob_key>` and `s3` builds
-`cells/<home_region>/orgs/<tenant_id>/att/<blob_key>` (K22 §6.2).
+`<app>/cells/<home_region>/orgs/<tenant_id>/att/<blob_key>` (K22 §6.2).
 
 - Single mode uses `disk`, with its existing flat layout and wire behavior unchanged.
 - Hosted multi mode requires `s3`. A disk backend or incomplete S3 configuration refuses startup.
@@ -348,7 +348,14 @@ single mode cannot change by accident.
 
 ### 9.3 Keys and content
 
-- Object key: `cells/<home_region>/orgs/<tenant_id>/att/<blob_key>`, the org's fixed cell first. `blob_key` stays the random attachment ID
+- App prefix (owner, 2026-11-28): every key starts with `<app>/`, `KY_ATTACHMENTS_S3_PREFIX`
+  (default `kymessages`): one segment of lowercase letters, digits, `.`, `_` or `-`, no slash,
+  no `..` (`config.ValidAppPrefix`); a set but invalid or empty value refuses startup. So the
+  suite's apps can share one bucket per cell: erasing an org here cannot reach another app's
+  keys for the same org and cell (`TestS3StorePurgeLeavesAnotherAppsObjectsInASharedBucket`, fake
+  and real versioned bucket). There were no live multi-tenant servers, so no object moved from
+  the unprefixed layout; single mode has no object store and is unchanged.
+- Object key: `<app>/cells/<home_region>/orgs/<tenant_id>/att/<blob_key>`, the org's fixed cell first. `blob_key` stays the random attachment ID
   (`att_<uuidv7>`, `internal/store/chat.go:1437-1444`), never a content hash, so no two orgs
   share an object and nobody can probe for a file's existence. The org prefix makes the purge one
   prefix delete.
