@@ -160,7 +160,7 @@ export class CallKeys {
   private gone: string[] = [];
   private readonly devices = new Map<string, { user_id: string; device_id: string }>();
   private readonly members = new Map<string, string>();
-  // Each peer's newest installed key, and the departures its next key must name.
+  // Each peer's newest installed key, and the departures (newest 64) its next key must name.
   private readonly latest = new Map<string, CallKey>();
   private readonly owed = new Map<string, Set<string>>();
   // A peer's device named before the roster names the peer (signals can overtake call state).
@@ -194,7 +194,9 @@ export class CallKeys {
     if (left.length > 0) {
       this.gone = [...this.gone, ...left].slice(-GONE);
       for (const peer of this.members.keys()) {
-        const owed = new Set([...(this.owed.get(peer) ?? []), ...left]);
+        // Its key names only its newest 64, so it owes only our newest 64: a key naming 64
+        // departures after an older one was minted after it (both evict oldest first).
+        const owed = new Set([...(this.owed.get(peer) ?? []), ...left].slice(-GONE));
         this.frames.dropPeer(peer);
         this.owed.set(peer, owed);
         // Its key may already name the departure (it saw it first).

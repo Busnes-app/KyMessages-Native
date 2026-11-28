@@ -177,6 +177,38 @@ describe('CallKeys', () => {
     expect(a.frames.peers.get('p_bob')).toEqual([2]);
   });
 
+  // Bob's keys miss 70 departures, one at a time; his own keys name only his newest 64.
+  async function seventyGone() {
+    const a = participant('DEV_ALICE_1');
+    await a.keys.start();
+    const others = Array.from({ length: 70 }, (_, i) => `p_x${i}`);
+    const now = new Map([['p_bob', 'u_bob'], ...others.map((p) => [p, 'u_carol'] as [string, string])]);
+    await a.keys.setMembers(new Map(now));
+    const bobKey = (generation: number, gone: string[]) => ({ v: 1, t: 'key', sealed: JSON.stringify({ from: 'DEV_BOB_01', key: { room_id: 'r1', call_id: 'call_1', generation, key: btoa('b'.repeat(32)), gone } }) });
+    await a.keys.onSignal('p_bob', bobKey(1, []));
+    for (const p of others) {
+      now.delete(p);
+      await a.keys.setMembers(new Map(now));
+    }
+    expect(a.frames.peers.has('p_bob')).toBe(false);
+    return { a, others, bobKey };
+  }
+
+  it('takes a peer back after more than 64 departures under a key naming its newest 64', async () => {
+    const { a, others, bobKey } = await seventyGone();
+    await a.keys.onSignal('p_bob', bobKey(71, others.slice(-64)));
+    expect(a.frames.peers.get('p_bob')).toEqual([71]);
+  });
+
+  it('after more than 64 departures still refuses a key minted before the latest one', async () => {
+    const { a, others, bobKey } = await seventyGone();
+    // Minted before the last departure: names the 64 before it.
+    await a.keys.onSignal('p_bob', bobKey(70, others.slice(-65, -1)));
+    expect(a.frames.peers.has('p_bob')).toBe(false);
+    await a.keys.onSignal('p_bob', bobKey(71, others.slice(-64)));
+    expect(a.frames.peers.get('p_bob')).toEqual([71]);
+  });
+
   it('retries a failed seal while the peer and key are current', async () => {
     vi.useFakeTimers();
     try {
