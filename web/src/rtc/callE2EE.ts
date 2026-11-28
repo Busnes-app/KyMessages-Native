@@ -148,8 +148,9 @@ function parseWire(data: unknown): Wire | undefined {
 
 /**
  * This participant's call key for one call: minted at join, sealed to each member peer's device
- * when that peer names it, and replaced when anyone leaves, so a departed participant cannot read
- * what is sent after. Peers' keys are accepted only through CallCrypto.open.
+ * when that peer names it, and replaced whenever anyone joins or leaves, before any await, so a
+ * key reaches only peers that were members all the time it was current, and never one its `gone`
+ * or an answer names. Peers' keys are accepted only through CallCrypto.open.
  *
  * A departure suspends both directions at once, before any await: nothing is sent until our
  * replacement key is in use, and a remaining peer's frames open only under a key that names
@@ -165,10 +166,13 @@ export class CallKeys {
   private gone: string[] = [];
   private readonly devices = new Map<string, { user_id: string; device_id: string }>();
   private readonly members = new Map<string, string>();
-  // Each peer's newest key, the departures its key must name, and the names its newest has had.
+  // Each peer's newest key, the names it has had, and the generation installed.
   private readonly latest = new Map<string, CallKey>();
-  private readonly owed = new Map<string, Set<string>>();
   private readonly named = new Map<string, Set<string>>();
+  private readonly taken = new Map<string, number>();
+  // Peers that left this call and are not back (-> user, '' once under two users). Every key
+  // taken from anyone must name them all: a peer that has not seen one go may still send it keys.
+  private readonly departed = new Map<string, string>();
   // A peer's device named before the roster names the peer (signals can overtake call state).
   private readonly early = new Map<string, string>();
   private closed = false;
@@ -190,26 +194,30 @@ export class CallKeys {
   /** The member peers in the call now (guests and self excluded), by peer ID -> user ID. */
   async setMembers(now: Map<string, string>): Promise<void> {
     if (this.closed) return;
-    const left: string[] = [];
+    const left = new Map<string, string>();
     for (const [peer, user] of this.members) {
       if (now.get(peer) === user) continue;
       this.forget(peer);
-      left.push(peer);
+      left.set(peer, user);
     }
+    const joined = [...now].filter(([peer]) => !this.members.has(peer));
+    for (const [p, u] of left) this.departed.set(p, this.departed.has(p) && this.departed.get(p) !== u ? '' : u);
+    for (const peer of left.size > 0 ? this.members.keys() : []) {
+      this.frames.dropPeer(peer);
+      this.taken.delete(peer);
+    }
+    // A peer back as the same user is entitled to any key again, so none need exclude it.
+    for (const [peer, user] of joined) if (this.departed.get(peer) === user) this.departed.delete(peer);
     let rotation: Promise<void> | undefined;
-    if (left.length > 0) {
-      this.gone = [...this.gone, ...left].slice(-GONE);
-      for (const peer of this.members.keys()) {
-        this.frames.dropPeer(peer);
-        this.owed.set(peer, new Set([...(this.owed.get(peer) ?? []), ...left]));
-        // Its key may already name the departure (it saw it first).
-        void this.check(peer);
-      }
-      rotation = this.rotate(true);
+    if (left.size > 0 || joined.length > 0) {
+      // Its key may already name the departure (it saw it first), or need not any more.
+      for (const peer of this.members.keys()) void this.check(peer);
+      // Our next key goes to the peers in `now`, so it never names one of them.
+      this.gone = [...this.gone, ...left.keys()].filter((p) => !now.has(p)).slice(-GONE);
+      rotation = this.rotate(left.size > 0);
     }
     const hellos: Promise<void>[] = [];
-    for (const [peer, user] of now) {
-      if (this.members.has(peer)) continue;
+    for (const [peer, user] of joined) {
       this.members.set(peer, user);
       // Ask for the peer's key, and say where ours can go.
       this.signal(peer, { v: 1, t: 'device', device_id: this.crypto.deviceId });
@@ -237,7 +245,7 @@ export class CallKeys {
       return;
     }
     if (w.t === 'ask') {
-      // Our current key was minted after we dropped each non-member, so it can name them.
+      // Our current key was minted after our last roster change and went only to members.
       if (w.gone.every((p) => !this.members.has(p))) await this.deliver(peer, 3, w.gone);
       return;
     }
@@ -249,7 +257,6 @@ export class CallKeys {
     const newest = this.latest.get(peer);
     if (newest && (k.generation < newest.generation || (k.generation === newest.generation && k.key !== newest.key))) return;
     if (newest?.generation === k.generation) {
-      if (!this.owed.has(peer)) return; // installed already
       for (const p of k.gone) this.named.get(peer)?.add(p);
     } else {
       this.latest.set(peer, k);
@@ -269,40 +276,37 @@ export class CallKeys {
     this.members.delete(peer);
     this.devices.delete(peer);
     this.latest.delete(peer);
-    this.owed.delete(peer);
     this.named.delete(peer);
+    this.taken.delete(peer);
     this.frames.dropPeer(peer);
   }
 
   /**
-   * Installs the peer's newest key once it has named every departure the peer owes, in any
-   * order; else asks for up to 64 of the rest. Nothing is ever dropped from what is owed.
+   * Installs the peer's newest key once it has named every departed peer, in any order; else
+   * asks for up to 64 of the rest.
    */
   private async check(peer: string): Promise<void> {
     const k = this.latest.get(peer);
-    const owed = this.owed.get(peer);
-    if (!k) return;
+    if (!k || this.taken.get(peer) === k.generation) return;
     const named = this.named.get(peer)!;
-    const missing = [...(owed ?? [])].filter((p) => !named.has(p));
+    const missing = [...this.departed.keys()].filter((p) => !named.has(p));
     if (missing.length > 0) {
       this.signal(peer, { v: 1, t: 'ask', gone: missing.slice(0, GONE) });
       return;
     }
-    this.owed.delete(peer);
+    this.taken.set(peer, k.generation);
     await this.frames.setPeerKey(peer, k.generation, unb64(k.key));
   }
 
-  private async rotate(share: boolean): Promise<void> {
+  private async rotate(suspend: boolean): Promise<void> {
     this.generation++;
     this.raw = crypto.getRandomValues(new Uint8Array(32));
     const generation = this.generation;
     const raw = this.raw;
-    if (share) {
-      // Nothing more goes out under the key a departed peer holds; the peers get the new key
-      // first, so its frames open on arrival; then it is used.
-      this.frames.suspendSend();
-      await Promise.all([...this.devices.keys()].map((p) => this.deliver(p)));
-    }
+    // After a departure nothing more goes out under the key the departed peer holds. The peers
+    // get the new key first, so its frames open on arrival; then it is used.
+    if (suspend) this.frames.suspendSend();
+    await Promise.all([...this.devices.keys()].map((p) => this.deliver(p)));
     if (generation === this.generation && !this.closed) await this.frames.setSendKey(generation, raw);
   }
 
@@ -311,9 +315,8 @@ export class CallKeys {
     const to = this.devices.get(peer);
     if (!to) return;
     const key: CallKey = { room_id: this.roomId, call_id: this.callId, generation: this.generation, key: b64(this.raw), gone: answer ?? this.gone };
-    // A newer key, the peer gone, or a named peer back, meanwhile: the newer delivery covers it.
-    const current = () => !this.closed && this.devices.get(peer) === to && key.generation === this.generation &&
-      (!answer || answer.every((p) => !this.members.has(p)));
+    // A newer key or the peer gone meanwhile (any roster change mints one): the newer delivery covers it.
+    const current = () => !this.closed && this.devices.get(peer) === to && key.generation === this.generation;
     try {
       const sealed = await this.crypto.seal(to, key);
       if (sealed && current()) this.signal(peer, { v: 1, t: 'key', sealed });

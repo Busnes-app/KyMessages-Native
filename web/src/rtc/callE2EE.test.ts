@@ -65,7 +65,8 @@ describe('CallKeys', () => {
     await a.keys.onSignal('p_mallory', { v: 1, t: 'device', device_id: 'DEV_MALLORY' });
     // A guest or stranger peer the server makes up gets nothing, nor a device it names.
     await a.keys.onSignal('p_guest', { v: 1, t: 'device', device_id: 'DEV_BOB_01' });
-    expect(a.sealedFor).toEqual(['u_bob/DEV_BOB_01#1']);
+    // Bob's joining minted key 2: no one but bob ever holds it.
+    expect(a.sealedFor).toEqual(['u_bob/DEV_BOB_01#2']);
     // Each member's first hello is answered once with ours (it may have missed ours); a hello
     // names a device and carries no key. The key goes only to bob's trusted device.
     expect(a.wire.map((w) => [w.peer, w.data.t])).toEqual([['p_bob', 'device'], ['p_bob', 'key'], ['p_mallory', 'device']]);
@@ -89,22 +90,22 @@ describe('CallKeys', () => {
     await a.keys.onSignal('p_bob', { v: 1, t: 'device', device_id: 'DEV_BOB_01' });
     await a.keys.onSignal('p_carol', { v: 1, t: 'device', device_id: 'DEV_CAROL1' });
     await a.keys.onSignal('p_carol', { v: 1, t: 'key', sealed: JSON.stringify({ from: 'DEV_CAROL1', key: { room_id: 'r1', call_id: 'call_1', generation: 1, key: btoa('c'.repeat(32)), gone: [] } }) });
-    expect(a.sealedFor).toEqual(['u_bob/DEV_BOB_01#1', 'u_carol/DEV_CAROL1#1']);
+    expect(a.sealedFor).toEqual(['u_bob/DEV_BOB_01#2', 'u_carol/DEV_CAROL1#2']);
 
     let sealed: (s: string) => void = () => undefined;
     vi.mocked(a.crypto.seal).mockImplementationOnce(() => new Promise((resolve) => { sealed = resolve; }));
     a.wire.length = 0;
     const left = a.keys.setMembers(new Map([['p_bob', 'u_bob']]));
-    // Carol left: her key is dropped, and only bob gets generation 2, before it is used.
+    // Carol left: her key is dropped, and only bob gets generation 3, before it is used.
     await new Promise((r) => setTimeout(r, 0));
     expect(a.frames.peers.has('p_carol')).toBe(false);
     expect(vi.mocked(a.crypto.seal).mock.calls.at(-1)![0]).toEqual({ user_id: 'u_bob', device_id: 'DEV_BOB_01' });
-    expect(vi.mocked(a.crypto.seal).mock.calls.at(-1)![1].generation).toBe(2);
-    expect(a.frames.send).toEqual([1]);
-    sealed('sealed_2');
-    await left;
-    expect(a.wire).toEqual([{ peer: 'p_bob', data: { v: 1, t: 'key', sealed: 'sealed_2' } }]);
+    expect(vi.mocked(a.crypto.seal).mock.calls.at(-1)![1].generation).toBe(3);
     expect(a.frames.send).toEqual([1, 2]);
+    sealed('sealed_3');
+    await left;
+    expect(a.wire).toEqual([{ peer: 'p_bob', data: { v: 1, t: 'key', sealed: 'sealed_3' } }]);
+    expect(a.frames.send).toEqual([1, 2, 3]);
     // Carol's later messages are ignored: she is not in the call.
     await a.keys.onSignal('p_carol', { v: 1, t: 'device', device_id: 'DEV_CAROL1' });
     expect(vi.mocked(a.crypto.seal).mock.calls).toHaveLength(3);
@@ -117,7 +118,7 @@ describe('CallKeys', () => {
     await a.keys.onSignal('p_bob', { v: 1, t: 'device', device_id: 'DEV_BOB_01' });
     const frame = async () => (await a.frames.cipher.transform({ side: 'send', peer: 'p_bob', kind: 'audio' }, { data: new Uint8Array([1, 2, 3]).buffer }))?.data;
     const index = (d: ArrayBuffer | undefined) => d && new Uint8Array(d).at(-1);
-    expect(index(await frame())).toBe(1);
+    expect(index(await frame())).toBe(2);
 
     let sealed: (s: string) => void = () => undefined;
     vi.mocked(a.crypto.seal).mockImplementationOnce(() => new Promise((resolve) => { sealed = resolve; }));
@@ -127,9 +128,9 @@ describe('CallKeys', () => {
     expect(await frame()).toBeUndefined();
     await new Promise((r) => setTimeout(r, 0));
     expect(await frame()).toBeUndefined();
-    sealed('sealed_2');
+    sealed('sealed_3');
     await left;
-    expect(index(await frame())).toBe(2);
+    expect(index(await frame())).toBe(3);
   });
 
   it('takes a remaining peer\'s frames after a departure only under a key that names it', async () => {
@@ -240,11 +241,11 @@ describe('CallKeys', () => {
     await a.keys.setMembers(roster(['p_bob', 'u_bob'], others));
     await b.setMembers(roster(['p_alice', 'u_alice'], [...others].reverse()));
     await pump();
-    expect(a.frames.peers.get('p_bob')).toEqual([1]);
-    // Bob sees 64 of them leave first: his key 2 names them, and x0..x5 still hold it.
+    expect(a.frames.peers.get('p_bob')).toEqual([2]);
+    // Bob sees 64 of them leave first: his key 3 names them, and x0..x5 still hold it.
     await b.setMembers(roster(['p_alice', 'u_alice'], others.slice(0, 6).reverse()));
     await pump();
-    expect(a.frames.peers.get('p_bob')).toEqual([1, 2]);
+    expect(a.frames.peers.get('p_bob')).toEqual([2, 3]);
     // Alice sees all 70 leave in one roster update, in her own order.
     await a.keys.setMembers(new Map([['p_bob', 'u_bob']]));
     await pump();
@@ -253,7 +254,7 @@ describe('CallKeys', () => {
 
   it('refuses a key a departed peer holds whatever order 65+ departures arrive in', async () => {
     const { a } = await pair();
-    // Bob's key 2 names alice's newest 64 but not x0..x5, who hold it; bob cannot name them yet.
+    // Bob's key 3 names alice's newest 64 but not x0..x5, who hold it; bob cannot name them yet.
     expect(a.frames.peers.has('p_bob')).toBe(false);
   });
 
@@ -261,7 +262,7 @@ describe('CallKeys', () => {
     const { a, b, pump } = await pair();
     await b.setMembers(new Map([['p_alice', 'u_alice']]));
     await pump();
-    expect(a.frames.peers.get('p_bob')).toEqual([3]);
+    expect(a.frames.peers.get('p_bob')).toEqual([4]);
   });
 
   it('answers an ask only while none of the peers it names is a member', async () => {
@@ -272,16 +273,142 @@ describe('CallKeys', () => {
     const answers = () => a.wire.filter((w) => w.data.t === 'key').map((w) => JSON.parse(w.data.sealed as string).key.gone);
     await a.keys.onSignal('p_bob', { v: 1, t: 'ask', gone: ['p_carol'] });
     expect(answers()).toEqual([[]]);
-    // Dave names no key of ours yet; he joins while the answer naming him is sealed.
+    // Dave names no key of ours yet; he joins while the answer naming him is sealed. His joining
+    // mints a new key, so the answer is never sent, and the new key does not name him.
     let sealed: (s: string) => void = () => undefined;
     vi.mocked(a.crypto.seal).mockImplementationOnce(() => new Promise((resolve) => { sealed = resolve; }));
     const asked = a.keys.onSignal('p_bob', { v: 1, t: 'ask', gone: ['p_dave'] });
     await a.keys.setMembers(new Map([['p_bob', 'u_bob'], ['p_carol', 'u_carol'], ['p_dave', 'u_carol']]));
     sealed('sealed');
     await asked;
-    expect(answers()).toEqual([[]]);
+    expect(answers()).toEqual([[], []]);
     await a.keys.onSignal('p_bob', { v: 1, t: 'ask', gone: ['p_erin'] });
-    expect(answers()).toEqual([[], ['p_erin']]);
+    expect(answers()).toEqual([[], [], ['p_erin']]);
+  });
+
+  // What each peer was sent, opened, in order.
+  const keysTo = (wire: { peer: string; data: Record<string, unknown> }[], peer: string) =>
+    wire.filter((w) => w.peer === peer && w.data.t === 'key').map((w) => (JSON.parse(w.data.sealed as string) as { key: CallKey }).key);
+
+  it('mints a new key before its key reaches a peer it has named absent', async () => {
+    const a = participant('DEV_ALICE_1');
+    await a.keys.start();
+    await a.keys.setMembers(new Map([['p_bob', 'u_bob']]));
+    await a.keys.onSignal('p_bob', { v: 1, t: 'device', device_id: 'DEV_BOB_01' });
+    await a.keys.onSignal('p_bob', { v: 1, t: 'ask', gone: ['p_carol'] });
+    const attested = keysTo(a.wire, 'p_bob').at(-1)!;
+    expect(attested.gone).toEqual(['p_carol']);
+    // Carol is admitted: the key bob holds as "carol is absent" never reaches her.
+    await a.keys.setMembers(new Map([['p_bob', 'u_bob'], ['p_carol', 'u_carol']]));
+    await a.keys.onSignal('p_carol', { v: 1, t: 'device', device_id: 'DEV_CAROL1' });
+    const carols = keysTo(a.wire, 'p_carol');
+    expect(carols).toHaveLength(1);
+    expect(carols[0].generation).toBeGreaterThan(attested.generation);
+    expect(carols[0].key).not.toBe(attested.key);
+    expect(carols[0].gone).not.toContain('p_carol');
+    // Bob gets that key too, and it is what we send under.
+    expect(keysTo(a.wire, 'p_bob').at(-1)).toEqual(carols[0]);
+    expect(a.frames.send.at(-1)).toBe(carols[0].generation);
+  });
+
+  it('a peer back under the same ID gets a new key that does not name it', async () => {
+    const a = participant('DEV_ALICE_1');
+    await a.keys.start();
+    const both = new Map([['p_bob', 'u_bob'], ['p_carol', 'u_carol']]);
+    await a.keys.setMembers(both);
+    await a.keys.onSignal('p_bob', { v: 1, t: 'device', device_id: 'DEV_BOB_01' });
+    await a.keys.setMembers(new Map([['p_bob', 'u_bob']]));
+    const naming = keysTo(a.wire, 'p_bob').filter((k) => k.gone.includes('p_carol'));
+    expect(naming).toHaveLength(1);
+    await a.keys.setMembers(both);
+    await a.keys.onSignal('p_carol', { v: 1, t: 'device', device_id: 'DEV_CAROL1' });
+    const carols = keysTo(a.wire, 'p_carol');
+    expect(carols).toHaveLength(1);
+    expect(carols[0].generation).toBeGreaterThan(naming[0].generation);
+    expect(carols[0].key).not.toBe(naming[0].key);
+    expect(carols[0].gone).toEqual([]);
+    // Carol's name is not handed back as absent while she is in.
+    await a.keys.onSignal('p_bob', { v: 1, t: 'ask', gone: ['p_carol'] });
+    expect(keysTo(a.wire, 'p_bob').at(-1)).toEqual(carols[0]);
+  });
+
+  it('never takes a key a departed peer was given, when the sender saw it join but not leave', async () => {
+    // Alice receives, bob sends; both real. Carol is only a name in the rosters.
+    const a = participant('DEV_ALICE_1');
+    const bob = fakeCrypto('DEV_BOB_01', TRUSTED);
+    const bWire: { peer: string; data: Record<string, unknown> }[] = [];
+    const b = new CallKeys('call_1', 'r1', bob.crypto, fakeFrames(), (peer, data) => bWire.push({ peer, data }), () => undefined);
+    const pump = async () => {
+      while (a.wire.length + bWire.length > 0) {
+        for (const w of a.wire.splice(0)) if (w.peer === 'p_bob') await b.onSignal('p_alice', w.data);
+        for (const w of bWire.splice(0)) if (w.peer === 'p_alice') await a.keys.onSignal('p_bob', w.data);
+      }
+    };
+    const carolHas = () => bob.sealedFor.filter((s) => s.startsWith('u_carol/')).map((s) => Number(s.split('#')[1]));
+    const withCarol = (self: [string, string]) => new Map([self, ['p_carol', 'u_carol']]);
+    await Promise.all([a.keys.start(), b.start()]);
+    // Carol was in and left: bob's key names her absent, and alice has taken it.
+    await a.keys.setMembers(withCarol(['p_bob', 'u_bob']));
+    await b.setMembers(withCarol(['p_alice', 'u_alice']));
+    await pump();
+    await a.keys.setMembers(new Map([['p_bob', 'u_bob']]));
+    await b.setMembers(new Map([['p_alice', 'u_alice']]));
+    await pump();
+    const named = a.frames.peers.get('p_bob')!.at(-1)!;
+    // Carol joins on both sides and bob gives her his key; alice then sees her leave first.
+    await b.setMembers(withCarol(['p_alice', 'u_alice']));
+    await b.onSignal('p_carol', { v: 1, t: 'device', device_id: 'DEV_CAROL1' });
+    await a.keys.setMembers(withCarol(['p_bob', 'u_bob']));
+    await a.keys.setMembers(new Map([['p_bob', 'u_bob']]));
+    // Before bob's new key reaches alice, and after.
+    expect(carolHas()).not.toContain(named);
+    for (const k of a.frames.peers.get('p_bob') ?? []) expect(carolHas()).not.toContain(k);
+    await pump();
+    for (const k of a.frames.peers.get('p_bob') ?? []) expect(carolHas()).not.toContain(k);
+    // Bob sees her go: his next key names her, and alice takes it.
+    await b.setMembers(new Map([['p_alice', 'u_alice']]));
+    await pump();
+    const now = a.frames.peers.get('p_bob')!.at(-1)!;
+    expect(now).toBeGreaterThan(Math.max(...carolHas()));
+  });
+
+  it('owes nothing for a departed peer back as the same user, and still owes it under another', async () => {
+    const a = participant('DEV_ALICE_1');
+    await a.keys.start();
+    const bobKey = (generation: number) => ({ v: 1, t: 'key', sealed: JSON.stringify({ from: 'DEV_BOB_01', key: { room_id: 'r1', call_id: 'call_1', generation, key: btoa('b'.repeat(32)), gone: [] } }) });
+    await a.keys.setMembers(new Map([['p_bob', 'u_bob'], ['p_carol', 'u_carol']]));
+    await a.keys.onSignal('p_bob', bobKey(1));
+    await a.keys.setMembers(new Map([['p_bob', 'u_bob']]));
+    expect(a.frames.peers.has('p_bob')).toBe(false);
+    // Back as carol: she may hold bob's key, as any member may.
+    await a.keys.setMembers(new Map([['p_bob', 'u_bob'], ['p_carol', 'u_carol']]));
+    expect(a.frames.peers.get('p_bob')).toEqual([1]);
+    // The server says carol is back under her ID as someone else: bob's key, which she holds, stays out.
+    await a.keys.setMembers(new Map([['p_bob', 'u_bob'], ['p_carol', 'u_mallory']]));
+    expect(a.frames.peers.has('p_bob')).toBe(false);
+    // Carol and mallory both left under that ID, so neither one's return is enough.
+    await a.keys.setMembers(new Map([['p_bob', 'u_bob']]));
+    await a.keys.setMembers(new Map([['p_bob', 'u_bob'], ['p_carol', 'u_mallory']]));
+    expect(a.frames.peers.has('p_bob')).toBe(false);
+    await a.keys.setMembers(new Map([['p_bob', 'u_bob'], ['p_carol', 'u_carol']]));
+    expect(a.frames.peers.has('p_bob')).toBe(false);
+  });
+
+  it('holds a peer back on the roster to departures seen while it was away', async () => {
+    const a = participant('DEV_ALICE_1');
+    await a.keys.start();
+    const bobKey = (gone: string[]) => ({ v: 1, t: 'key', sealed: JSON.stringify({ from: 'DEV_BOB_01', key: { room_id: 'r1', call_id: 'call_1', generation: 1, key: btoa('b'.repeat(32)), gone } }) });
+    await a.keys.setMembers(new Map([['p_bob', 'u_bob'], ['p_dave', 'u_carol']]));
+    await a.keys.setMembers(new Map([['p_dave', 'u_carol']]));
+    await a.keys.setMembers(new Map());
+    await a.keys.setMembers(new Map([['p_bob', 'u_bob']]));
+    a.wire.length = 0;
+    // Bob may not have seen dave go: his key, which dave may hold, waits for him to say so.
+    await a.keys.onSignal('p_bob', bobKey([]));
+    expect(a.frames.peers.has('p_bob')).toBe(false);
+    expect(a.wire).toEqual([{ peer: 'p_bob', data: { v: 1, t: 'ask', gone: ['p_dave'] } }]);
+    await a.keys.onSignal('p_bob', bobKey(['p_dave']));
+    expect(a.frames.peers.get('p_bob')).toEqual([1]);
   });
 
   it('retries a failed seal while the peer and key are current', async () => {
@@ -315,7 +442,7 @@ describe('CallKeys', () => {
     await next.start();
     sealed('sealed_2');
     await left;
-    expect(a.frames.send).toEqual([1, 1]);
+    expect(a.frames.send).toEqual([1, 2, 1]);
   });
 
   it('drops a key that opens after its peer left', async () => {
@@ -337,7 +464,7 @@ describe('CallKeys', () => {
     await a.keys.onSignal('p_bob', { v: 1, t: 'device', device_id: 'DEV_BOB_01' });
     expect(a.sealedFor).toEqual([]);
     await a.keys.setMembers(new Map([['p_bob', 'u_bob']]));
-    expect(a.sealedFor).toEqual(['u_bob/DEV_BOB_01#1']);
+    expect(a.sealedFor).toEqual(['u_bob/DEV_BOB_01#2']);
   });
 
   it('refuses malformed wire data', async () => {
