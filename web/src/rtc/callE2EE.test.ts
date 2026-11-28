@@ -165,6 +165,23 @@ describe('CallKeys', () => {
     expect(await a.frames.cipher.transform({ side: 'send', peer: 'p_bob', kind: 'audio' }, { data: new Uint8Array([1, 2, 3]).buffer })).toBeUndefined();
   });
 
+  it('a rotation pending at close installs nothing, so a later call keeps its own key', async () => {
+    const a = participant('DEV_ALICE_1');
+    await a.keys.start();
+    await a.keys.setMembers(new Map([['p_bob', 'u_bob'], ['p_carol', 'u_carol']]));
+    await a.keys.onSignal('p_bob', { v: 1, t: 'device', device_id: 'DEV_BOB_01' });
+    let sealed: (s: string) => void = () => undefined;
+    vi.mocked(a.crypto.seal).mockImplementationOnce(() => new Promise((resolve) => { sealed = resolve; }));
+    const left = a.keys.setMembers(new Map([['p_bob', 'u_bob']]));
+    a.keys.close();
+    // The next call shares the frame worker and installs its own key.
+    const next = new CallKeys('call_2', 'r1', a.crypto, a.frames, () => undefined, () => undefined);
+    await next.start();
+    sealed('sealed_2');
+    await left;
+    expect(a.frames.send).toEqual([1, 1]);
+  });
+
   it('drops a key that opens after its peer left', async () => {
     const a = participant('DEV_ALICE_1');
     await a.keys.start();

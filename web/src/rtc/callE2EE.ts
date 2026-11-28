@@ -275,7 +275,7 @@ export class CallKeys {
       this.frames.suspendSend();
       await Promise.all([...this.devices.keys()].map((p) => this.deliver(p)));
     }
-    if (generation === this.generation) await this.frames.setSendKey(generation, raw);
+    if (generation === this.generation && !this.closed) await this.frames.setSendKey(generation, raw);
   }
 
   private async deliver(peer: string): Promise<void> {

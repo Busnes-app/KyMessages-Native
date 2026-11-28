@@ -658,7 +658,7 @@ describe('HybridCallController call encryption (E6)', () => {
     vi.useRealTimers();
   });
 
-  function setup(transformThrows = false, answerer = false) {
+  function setup(transformThrows = false, answerer = false, legacy = false) {
     const transforms: Array<{ options: unknown }> = [];
     class ScriptTransform {
       constructor(_worker: unknown, public options: unknown) {
@@ -671,7 +671,7 @@ describe('HybridCallController call encryption (E6)', () => {
       static instances: PeerConnection[] = [];
       localDescription: RTCSessionDescriptionInit | null = null;
       remoteDescription = null;
-      transceiver = { sender: {} as { transform?: unknown }, receiver: { track: { kind: 'audio' } } as { transform?: unknown; track: { kind: string } }, setCodecPreferences: vi.fn() };
+      transceiver = { sender: { ...streams() } as { transform?: unknown }, receiver: { track: { kind: 'audio' }, ...streams() } as { transform?: unknown; track: { kind: string } }, setCodecPreferences: vi.fn() };
       getTransceivers() { return [this.transceiver]; }
       createOffer = vi.fn(async () => ({ type: 'offer' as const, sdp: 'offer' }));
       setLocalDescription = vi.fn(async (d: RTCSessionDescriptionInit) => { this.localDescription = d; });
@@ -683,7 +683,10 @@ describe('HybridCallController call encryption (E6)', () => {
       close = vi.fn();
       constructor(public config: Record<string, unknown>) { PeerConnection.instances.push(this); }
     }
-    vi.stubGlobal('RTCRtpScriptTransform', ScriptTransform);
+    // Chromium's older createEncodedStreams, when the browser has no RTCRtpScriptTransform.
+    const streams = () => legacy ? { createEncodedStreams: () => ({ readable: new ReadableStream(), writable: new WritableStream() }) } : {};
+    vi.stubGlobal('RTCRtpScriptTransform', legacy ? undefined : ScriptTransform);
+    if (legacy) vi.stubGlobal('RTCRtpSender', { prototype: { createEncodedStreams() {} } });
     vi.stubGlobal('Worker', FakeWorker);
     vi.stubGlobal('RTCPeerConnection', PeerConnection);
     vi.stubGlobal('RTCSessionDescription', class { constructor(d: RTCSessionDescriptionInit) { Object.assign(this, d); } });
@@ -757,6 +760,35 @@ describe('HybridCallController call encryption (E6)', () => {
     const peers = t.response.peers.map((p) => ({ ...p, is_guest: false }));
     t.controller.handleCallState({ call_id: 'c', room_id: 'r', mode: 'p2p_mesh', epoch: 1, sfu_sticky: false, active: true, peers });
     expect(t.snapshots.at(-1)?.encryption).toBe('guests');
+    t.controller.dispose();
+  });
+
+  it('asks for legacy encoded streams on member links only, so guest media flows', async () => {
+    const t = setup(false, false, true);
+    await t.controller.start(t.response, { audio: false, video: false, protectIp: false });
+    await new Promise((r) => setTimeout(r, 0));
+    const [toBob, toGuest] = t.PeerConnection.instances;
+    expect(toBob.config.encodedInsertableStreams).toBe(true);
+    expect(toGuest.config.encodedInsertableStreams).toBeUndefined();
+    expect(t.sendCallSignal.mock.calls.filter((c) => c[3] === 'offer').map((c) => c[2]).sort()).toEqual(['z-bob', 'z-guest']);
+    t.controller.dispose();
+  });
+
+  it('says relay before anything is published to LiveKit', async () => {
+    const t = setup();
+    const peers = t.response.peers.filter((p) => !p.is_guest);
+    await t.controller.start({ ...t.response, peers }, { audio: false, video: false, protectIp: false });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(t.snapshots.at(-1)?.encryption).toBe('e2ee');
+    let connected: () => void = () => undefined;
+    mockConnect.mockReset().mockImplementationOnce(() => new Promise<void>((r) => { connected = r; }));
+    const migrated = t.controller.handleMigrate({ call_id: 'c', room_id: 'r', epoch: 2, target_mode: 'sfu_livekit', livekit_url: 'wss://lk.example.test', livekit_token: 'tok' });
+    await new Promise((r) => setTimeout(r, 0));
+    // Publishing follows connect; the snapshot already says the relay can read the media.
+    expect(mockConnect).toHaveBeenCalled();
+    expect(t.snapshots.at(-1)?.encryption).toBe('relay');
+    connected();
+    await migrated;
     t.controller.dispose();
   });
 

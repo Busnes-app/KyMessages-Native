@@ -904,7 +904,8 @@ export class HybridCallController {
 
     const pc = new RTCPeerConnection({
       iceServers: this.iceServers.length > 0 ? this.iceServers : [{ urls: 'stun:stun.l.google.com:19302' }],
-      ...this.frames?.rtcConfig(),
+      // Legacy encoded streams stall unless drained: only links behind the cipher ask for them.
+      ...(framed ? this.frames?.rtcConfig() : {}),
     } as RTCConfiguration);
     const remoteStream = new MediaStream();
     const remoteScreenStream = new MediaStream();
@@ -1112,6 +1113,7 @@ export class HybridCallController {
       stopLocalTrackOnUnpublish: false,
     });
     this.livekitRoom = room;
+    this.emit(); // the relay can read what is published from here on
 
     const syncParticipantStreams = (participant: LiveKitRemoteParticipant) => {
       let bucket = this.livekitStreams.get(participant.identity);
@@ -1253,7 +1255,7 @@ export class HybridCallController {
 
   private encryption(): CallEncryption {
     if (!this.frames) return 'transit';
-    if (this.mode === 'sfu_livekit') return 'relay';
+    if (this.mode === 'sfu_livekit' || this.livekitRoom) return 'relay';
     // From the links themselves: any link not behind the cipher means not end to end.
     for (const p of this.peersMeta.values()) if (p.is_guest && !this.isSelfPeer(p)) return 'guests';
     for (const link of this.peerConns.values()) if (!link.guarded) return 'guests';
