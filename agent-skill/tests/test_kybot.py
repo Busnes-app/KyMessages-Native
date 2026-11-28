@@ -795,6 +795,17 @@ class Scenarios(unittest.TestCase):
         bot.send("r", "hello")
         return {"d1_gets_key": env.mail_to(d1) > 0, "d2_gets_key": env.mail_to(d2) > 0}
 
+    def test_a_state_file_from_before_e7_keeps_working(self):
+        """No pq_keys in an older state file: State starts it empty (setdefault), nothing fails."""
+        env = Env()
+        self.addCleanup(env.close)
+        d1, d2, bot = self.pq_dana(env)
+        bot.st.d.pop("pq_keys", None)
+        bot.st.save()
+        bot.send("r", "after the upgrade")
+        self.assertEqual((env.mail_to(d1), env.mail_to(d2)), (1, 1))
+        self.assertIn(f"a_dana\n{d1.device_id}", bot.st.d["pq_keys"])
+
     def test_delayed_mail_from_a_pq_device_verifies_its_send_time_signature(self):
         env = Env()
         self.addCleanup(env.close)
