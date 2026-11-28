@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"github.com/Busnes-app/ky_server_base/internal/blobs"
 	"time"
 
@@ -48,3 +49,13 @@ func DetailOutcomeForTest(details string) string { return detailOutcome(details)
 // BlobsForTest and SetBlobsForTest let a test wrap the attachment blob backend.
 func BlobsForTest(s *Server) blobs.Backend       { return s.blobs }
 func SetBlobsForTest(s *Server, b blobs.Backend) { s.blobs = b }
+
+// ChatSessionCheckForTest runs the live socket's per-ping session check. Test-only.
+func ChatSessionCheckForTest(s *Server, ctx context.Context, userID, sessionHash string) (bool, error) {
+	return s.chatSessionCheck(ctx, userID, sessionHash)
+}
+
+// DispatchMessagePushForTest fans out one message's Web Push synchronously. Test-only.
+func DispatchMessagePushForTest(s *Server, ctx context.Context, tenantID, roomID string, msg *store.Message) {
+	s.dispatchMessagePush(ctx, tenantID, roomID, msg)
+}

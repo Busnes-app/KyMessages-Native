@@ -148,8 +148,17 @@ func runServer() {
 		poolDone, syncDone, purgeDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
 		if cfg.Tenancy.IsMultiTenant() {
 			go poolLoop(ctx, srv.RefreshPool, gate, poolDone)
-			go leasedLoop(ctx, "tenancy_sync", 5*time.Minute, gate, func(ctx context.Context, _ func() bool) error {
-				return srv.SyncTenancy(ctx, time.Now())
+			var fullTried time.Time // ticks run one at a time
+			go leasedLoop(ctx, "tenancy_sync", tenancyPollEvery, gate, func(rctx context.Context, _ func() bool) error {
+				// The daily full read may outlast a tick: hold the lease and the deadline longer.
+				// A failed one is retried at most every tenancyFullSyncTimeout, not every tick.
+				if time.Since(fullTried) >= tenancyFullSyncTimeout && srv.TenancyFullSyncDue(rctx) && gate(rctx, "tenancy_sync", tenancyFullSyncTimeout) {
+					fullTried = time.Now()
+					fctx, cancel := context.WithTimeout(ctx, tenancyFullSyncTimeout)
+					defer cancel()
+					return srv.SyncTenancy(fctx, true)
+				}
+				return srv.SyncTenancy(rctx, false)
 			}, syncDone)
 			go leasedLoop(ctx, "org_purge", 5*time.Minute, gate, srv.PurgeDeletedOrgs, purgeDone)
 		} else {

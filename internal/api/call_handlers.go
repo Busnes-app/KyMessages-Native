@@ -120,7 +120,7 @@ func (s *Server) handleCallJoin(w http.ResponseWriter, r *http.Request) {
 		ECDHPubJWK:  body.ECDHPubJWK,
 	})
 	if err != nil && s.config.Tenancy.IsMultiTenant() {
-		valid, checkErr := chatSessionValid(r.Context(), s.store, user.ID, sess.TokenHash)
+		valid, checkErr := s.chatSessionCheck(r.Context(), user.ID, sess.TokenHash)
 		if checkErr == nil && !valid {
 			s.writeError(w, http.StatusUnauthorized, "Authentication required")
 			return

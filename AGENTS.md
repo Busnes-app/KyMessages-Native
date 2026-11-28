@@ -144,9 +144,15 @@ When the user requests a durable behavior change, record it here or in the relev
 
 - Permanent retained-version removal (owner, 2026-11-24) is an original-uploader operation requiring fresh KyIdentity sign-in. Existing attachment-delete permissions do not suffice. The selected contract is in [the tenancy plan §9.4](docs/superpowers/specs/2026-11-23-tenancy-design.md#94-backup-copy-and-deletion); keep its member-facing action inactive until enforced and verified. Required erasure/org purge still removes every affected version and replica copy.
 - Multi mode stores attachments in S3 when `KY_ATTACHMENTS_S3_*` is set (`blobs.S3Store`, sealed per org/key; single mode refuses the variables). A member's message delete keeps the bucket's version, charged to the org (migration 66, `retained_attachment_versions`); erasure, org purge, upload rollback and unsent-upload cleanup call `Erase`/`DeletePrefix`, which remove every version. Multi startup stays refused; lifting it must also refuse multi without S3. Not built: the verified download cache, the admin reachability answer and provider-replica erasure.
-- Cells (KyIdentity C1–C5, K22 §6.2): multi mode requires `KY_CELLS` (≤32 home-region slugs; `KY_REGION` is refused) and writes it to `served_cells` at every start. Directory readiness, which every way in requires, also requires the org snapshot's `home_region` to be a served cell; the listing never creates another cell's org and suspends one already present. The staff org is served by every cell. S3 object keys start `cells/<home_region>/`. No database or schema per org.
+- Cells (KyIdentity C1–C5, K22 §6.2): multi mode requires `KY_CELLS` (≤32 home-region slugs; `KY_REGION` is refused) and writes it to `served_cells` at every start. Directory readiness, which every way in requires, also requires the org snapshot's `home_region` to be a served cell; the listing never creates another cell's org and suspends one already present. The staff org is served by every cell. S3 object keys start `<KY_ATTACHMENTS_S3_PREFIX>/cells/<home_region>/` (prefix default `kymessages`, one segment, so apps can share a bucket). No database or schema per org.
 - Hosted multi mode requires S3-compatible object storage only; there is no disk-volume fallback.
   Org-layout disk constructors are internal migration/isolation fixtures while startup is gated.
+- Org suspension (fsn1 S6): KyIdentity sends apps no `org.*` webhook, so the leased
+  `tenancy_sync` job reads the org list every 10 s (`tenancyPollEvery`; the daily full read
+  gets its own 5-minute lease and deadline). In multi mode `AuthenticateRequest` refuses a
+  session or bot token of an org that is not active (`auth.ErrOrgInactive`, 403), a live
+  socket's per-ping check closes it, and push skips the org (`ListPushRecipients`); the sync then ends its sessions,
+  sockets, calls and bot tokens. Resume: members sign in again; owners reissue bot tokens.
 - Only `KY_TENANCY_MODE=single` (default) can start until the final tenancy build phase.
   Preserve the first-boot `tenancy.mode` database lock, including on refused startup.
   Exercise the multi-tenant contracts below through internal constructors. Product contract: [docs/PRODUCT.md](docs/PRODUCT.md).

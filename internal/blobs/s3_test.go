@@ -160,7 +160,7 @@ func fixtureCell(tenantID string) (string, error) {
 // cellPath is the bucket key of "<org>/att/<key>".
 func cellPath(orgKey string) string {
 	cell, _ := fixtureCell(orgKey[:36])
-	return "cells/" + cell + "/orgs/" + orgKey
+	return "kymessages/cells/" + cell + "/orgs/" + orgKey
 }
 
 func s3Fixture(t *testing.T) (*S3Store, *versionedBucket, string) {
@@ -173,7 +173,7 @@ func s3Fixture(t *testing.T) (*S3Store, *versionedBucket, string) {
 		t.Fatal(err)
 	}
 	scratch := t.TempDir()
-	st, err := NewS3Store(client, bytes.Repeat([]byte{1}, 32), fixtureCell, scratch, 1024)
+	st, err := NewS3Store(client, "kymessages", bytes.Repeat([]byte{1}, 32), fixtureCell, scratch, 1024)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -411,7 +411,7 @@ func TestS3StoreLowerUploadLimitKeepsExistingFiles(t *testing.T) {
 	if _, err := st.Put(objectOrgA, "att_bigger", bytes.NewReader(body), 1<<20, PutOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	lowered, err := NewS3Store(st.client, bytes.Repeat([]byte{1}, 32), fixtureCell, t.TempDir(), 16)
+	lowered, err := NewS3Store(st.client, "kymessages", bytes.Repeat([]byte{1}, 32), fixtureCell, t.TempDir(), 16)
 	if err != nil {
 		t.Fatal(err)
 	}
