@@ -84,6 +84,16 @@ var validCell = regexp.MustCompile(`^[a-z][a-z0-9-]{1,31}$`)
 // ValidCell reports whether s is a KyIdentity home-region slug.
 func ValidCell(s string) bool { return validCell.MatchString(s) }
 
+// DefaultAppPrefix is KyMessages' first object-key segment (KY_ATTACHMENTS_S3_PREFIX).
+const DefaultAppPrefix = "kymessages"
+
+// appPrefix is one key segment, so no app's prefix can sit inside another app's keys.
+var appPrefix = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
+
+// ValidAppPrefix reports whether s is a per-app key prefix: one nonempty segment, no slash
+// and no "..". Apps sharing a bucket keep every key, list and purge under "<s>/".
+func ValidAppPrefix(s string) bool { return appPrefix.MatchString(s) && !strings.Contains(s, "..") }
+
 // parseCells reads KY_CELLS: comma-separated home-region slugs, at most MaxCells, no repeats.
 func parseCells(raw string) ([]string, error) {
 	var cells []string
@@ -151,6 +161,7 @@ type AttachmentsConfig struct {
 type ObjectStoreConfig struct {
 	S3      s3.Config
 	SealKey []byte
+	Prefix  string // KY_ATTACHMENTS_S3_PREFIX: every object key is under it
 }
 
 func (ObjectStoreConfig) String() string   { return "config.ObjectStoreConfig" }
@@ -786,7 +797,7 @@ func PeerOrigin(raw string) (string, error) {
 // so a single-mode server can never move off its disk store by accident. Errors name the
 // variable, never its value.
 func objectStoreFromEnv(multi bool) (*ObjectStoreConfig, error) {
-	names := []string{"ENDPOINT", "REGION", "BUCKET", "ACCESS_KEY", "ACCESS_KEY_FILE", "SECRET", "SECRET_FILE", "SEAL_KEY_FILE"}
+	names := []string{"ENDPOINT", "REGION", "BUCKET", "ACCESS_KEY", "ACCESS_KEY_FILE", "SECRET", "SECRET_FILE", "SEAL_KEY_FILE", "PREFIX"}
 	set := false
 	for _, n := range names {
 		set = set || strings.TrimSpace(os.Getenv("KY_ATTACHMENTS_S3_"+n)) != ""
@@ -841,5 +852,13 @@ func objectStoreFromEnv(multi bool) (*ObjectStoreConfig, error) {
 	if _, err := s3.New(cfg); err != nil {
 		return nil, errors.New("KY_ATTACHMENTS_S3_ENDPOINT/BUCKET/ACCESS_KEY: invalid (HTTPS endpoint without credentials, plain bucket name)")
 	}
-	return &ObjectStoreConfig{S3: cfg, SealKey: sealKey}, nil
+	// Unset means "kymessages"; a set value, even empty, must be one valid segment.
+	prefix, set := os.LookupEnv("KY_ATTACHMENTS_S3_PREFIX")
+	if !set {
+		prefix = DefaultAppPrefix
+	}
+	if !ValidAppPrefix(prefix) {
+		return nil, errors.New("KY_ATTACHMENTS_S3_PREFIX must be one key segment: lowercase letters, digits, '.', '_' or '-', no slash and no '..'")
+	}
+	return &ObjectStoreConfig{S3: cfg, SealKey: sealKey, Prefix: prefix}, nil
 }

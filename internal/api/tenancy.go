@@ -124,11 +124,16 @@ func (s *Server) isTenantActive(ctx context.Context, tenantID string) (bool, err
 	if !s.config.Tenancy.IsMultiTenant() {
 		return true, nil
 	}
+	return tenantActive(ctx, s.store, tenantID)
+}
+
+// tenantActive is isTenantActive's multi-mode answer, for checks built before the Server.
+func tenantActive(ctx context.Context, st store.Store, tenantID string) (bool, error) {
 	tenantID = strings.TrimSpace(tenantID)
 	if tenantID == "" {
 		return false, nil
 	}
-	tenant, err := s.store.Chat().GetTenant(ctx, tenantID)
+	tenant, err := st.Chat().GetTenant(ctx, tenantID)
 	if errors.Is(err, store.ErrNotFound) {
 		return false, nil
 	}

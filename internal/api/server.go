@@ -197,10 +197,12 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		bus = pgBus
 	}
 	chatHub := chat.NewHub(bus)
+	// Multi mode: every credential of an org that stopped serving is refused from the moment
+	// tenancy sync records it (fsn1 S6). Single mode adds no lookup.
+	if cfg.Tenancy.IsMultiTenant() && st != nil {
+		sessions.SetOrgCheck(func(ctx context.Context, orgID string) (bool, error) { return tenantActive(ctx, st, orgID) })
+	}
 	if st != nil {
-		chatHub.SetSessionCheck(func(ctx context.Context, userID, sessionHash string) (bool, error) {
-			return chatSessionValid(ctx, st, userID, sessionHash)
-		})
 		chatHub.SetRoomSource(st.Chat().ListUserRoomIDs)
 	}
 	var chatStore store.ChatStore
@@ -240,7 +242,7 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 			err = errors.New("object storage needs the database")
 		}
 		if err == nil {
-			blobStore, err = blobs.NewS3Store(client, obj.SealKey, cellOf, filepath.Join(attDir, ".s3-scratch"), cfg.Attachments.MaxUploadBytes)
+			blobStore, err = blobs.NewS3Store(client, obj.Prefix, obj.SealKey, cellOf, filepath.Join(attDir, ".s3-scratch"), cfg.Attachments.MaxUploadBytes)
 		}
 		if err != nil {
 			blobsErr = err
@@ -287,6 +289,9 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 
 	if blobStore != nil && blobsErr == nil {
 		s.blobs = blobStore
+	}
+	if st != nil {
+		chatHub.SetSessionCheck(s.chatSessionCheck)
 	}
 	if cfg.Tenancy.IsMultiTenant() && st != nil {
 		// Several replicas: limits, spent challenges and lobby sessions live in the database.
@@ -667,11 +672,7 @@ func (s *Server) admin(h http.HandlerFunc, fresh bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		user, sess, err := s.sessions.AuthenticateRequest(r)
 		if err != nil {
-			if errors.Is(err, auth.ErrPasswordChangeRequired) {
-				s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "Change your password before continuing", "code": "password_change_required"})
-			} else {
-				s.writeError(w, http.StatusUnauthorized, "Authentication required")
-			}
+			s.writeAuthError(w, err)
 			return
 		}
 		// A customer org's account never administers the install, whatever its stored role.
@@ -703,14 +704,22 @@ func (s *Server) writeStepUp(w http.ResponseWriter, user *store.User) {
 	s.writeJSON(w, http.StatusForbidden, body)
 }
 
+// writeAuthError is the refusal for a failed AuthenticateRequest.
+func (s *Server) writeAuthError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, auth.ErrPasswordChangeRequired):
+		s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "Change your password before continuing", "code": "password_change_required"})
+	case errors.Is(err, auth.ErrOrgInactive):
+		s.writeError(w, http.StatusForbidden, "Organization is suspended or inactive")
+	default:
+		s.writeError(w, http.StatusUnauthorized, "Authentication required")
+	}
+}
+
 func (s *Server) requireAuthenticated(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if _, _, err := s.sessions.AuthenticateRequest(r); err != nil {
-			if errors.Is(err, auth.ErrPasswordChangeRequired) {
-				s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "Change your password before continuing", "code": "password_change_required"})
-			} else {
-				s.writeError(w, http.StatusUnauthorized, "Authentication required")
-			}
+			s.writeAuthError(w, err)
 			return
 		}
 		h(w, r)

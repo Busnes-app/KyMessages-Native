@@ -59,10 +59,36 @@ func (s *Server) CloseChat() {
 	}
 }
 
+// chatSessionCheck is the live socket's check: in multi mode it also closes the socket of an
+// org that stopped serving, within one ping.
+func (s *Server) chatSessionCheck(ctx context.Context, userID, sessionHash string) (bool, error) {
+	var orgActive func(context.Context, string) (bool, error)
+	if s.config.Tenancy.IsMultiTenant() {
+		orgActive = s.isTenantActive
+	}
+	return chatSessionValid(ctx, s.store, orgActive, userID, sessionHash)
+}
+
 // chatSessionValid repeats AuthenticateRequest's checks for a live socket: the session
 // still exists and is unexpired, and its user is active, allowed and not restricted.
-// A lookup failure is returned as an error, never as a revocation.
-func chatSessionValid(ctx context.Context, st store.Store, userID, sessionHash string) (bool, error) {
+// A lookup failure is returned as an error, never as a revocation. orgActive (multi mode,
+// else nil) also requires the user's org to be serving.
+func chatSessionValid(ctx context.Context, st store.Store, orgActive func(context.Context, string) (bool, error), userID, sessionHash string) (bool, error) {
+	ok, err := chatCredentialValid(ctx, st, userID, sessionHash)
+	if !ok || err != nil || orgActive == nil {
+		return ok, err
+	}
+	user, err := st.Users().GetUserByID(ctx, userID)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil || user.OrgID == "" {
+		return err == nil, err
+	}
+	return orgActive(ctx, user.OrgID)
+}
+
+func chatCredentialValid(ctx context.Context, st store.Store, userID, sessionHash string) (bool, error) {
 	if rest, ok := strings.CutPrefix(sessionHash, auth.AgentSessionPrefix); ok {
 		agentID, tokenHash, splitOK := strings.Cut(rest, ":")
 		if !splitOK || agentID == "" || tokenHash == "" {
