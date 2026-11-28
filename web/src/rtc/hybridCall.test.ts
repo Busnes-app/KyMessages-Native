@@ -730,11 +730,33 @@ describe('HybridCallController call encryption (E6)', () => {
     t.controller.dispose();
   });
 
+  it('replaces a guest link reclassified as a member, guarded, before it says end to end', async () => {
+    const t = setup();
+    await t.controller.start(t.response, { audio: false, video: false, protectIp: false });
+    await new Promise((r) => setTimeout(r, 0));
+    const toGuest = t.PeerConnection.instances[1];
+    expect(t.snapshots.at(-1)?.encryption).toBe('guests');
+    const peers = t.response.peers.map((p) => p.peer_id === 'z-guest' ? { ...p, is_guest: false, user_id: 'u_dan' } : p);
+    t.controller.handleCallState({ call_id: 'c', room_id: 'r', mode: 'p2p_mesh', epoch: 1, sfu_sticky: false, active: true, peers });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(toGuest.close).toHaveBeenCalled();
+    const replaced = t.PeerConnection.instances.at(-1)!;
+    expect(replaced).not.toBe(toGuest);
+    expect(replaced.transceiver.sender.transform).toMatchObject({ options: { side: 'send', peer: 'z-guest' } });
+    expect(t.sendCallSignal.mock.calls.filter((c) => c[3] === 'offer').map((c) => c[2]).sort()).toEqual(['z-bob', 'z-guest', 'z-guest']);
+    expect(t.snapshots.at(-1)?.encryption).toBe('e2ee');
+    t.controller.dispose();
+  });
+
   it('never offers a member link it cannot encrypt', async () => {
     const t = setup(true);
     await t.controller.start(t.response, { audio: false, video: false, protectIp: false });
     await new Promise((r) => setTimeout(r, 0));
     expect(t.sendCallSignal.mock.calls.filter((c) => c[3] === 'offer').map((c) => c[2])).toEqual(['z-guest']);
+    // Every peer a member now, but no link behind the cipher: never "end to end".
+    const peers = t.response.peers.map((p) => ({ ...p, is_guest: false }));
+    t.controller.handleCallState({ call_id: 'c', room_id: 'r', mode: 'p2p_mesh', epoch: 1, sfu_sticky: false, active: true, peers });
+    expect(t.snapshots.at(-1)?.encryption).toBe('guests');
     t.controller.dispose();
   });
 

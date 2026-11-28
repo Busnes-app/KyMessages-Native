@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { CallKey } from '../crypto/engine';
-import { CallKeys, type CallCrypto } from './callE2EE';
+import { CallFrames, CallKeys, type CallCrypto } from './callE2EE';
+import { FrameCipher, frameKey } from './frameCrypto';
 
 // A stand-in Olm side: "sealed" is the key's JSON naming its recipient; open checks the sender.
 function fakeCrypto(deviceId: string, trusted: Set<string>) {
@@ -21,11 +22,16 @@ function fakeCrypto(deviceId: string, trusted: Set<string>) {
   return { crypto, sealedFor };
 }
 
+// Records what CallKeys asks for, and runs a real send-side cipher.
 function fakeFrames() {
+  const cipher = new FrameCipher();
   return {
+    cipher,
     send: [] as number[],
+    suspends: 0,
     peers: new Map<string, number[]>(),
-    async setSendKey(index: number) { this.send.push(index); },
+    async setSendKey(index: number, raw: Uint8Array) { this.send.push(index); cipher.setSendKey(index, await frameKey(raw)); },
+    suspendSend() { this.suspends++; cipher.suspend(); },
     async setPeerKey(peer: string, index: number) { this.peers.set(peer, [...(this.peers.get(peer) ?? []), index]); },
     dropPeer(peer: string) { this.peers.delete(peer); },
   };
@@ -67,10 +73,10 @@ describe('CallKeys', () => {
 
     // Bob's key arrives: stored for bob's peer. One labelled as from another peer (not its
     // sender) or for another call is refused.
-    const bob = JSON.stringify({ from: 'DEV_BOB_01', key: { room_id: 'r1', call_id: 'call_1', generation: 7, key: 'x' } });
+    const bob = JSON.stringify({ from: 'DEV_BOB_01', key: { room_id: 'r1', call_id: 'call_1', generation: 7, key: 'x', gone: [] } });
     await expect(a.keys.onSignal('p_mallory', { v: 1, t: 'key', sealed: bob })).rejects.toThrow(/unverified/);
-    await a.keys.onSignal('p_bob', { v: 1, t: 'key', sealed: JSON.stringify({ from: 'DEV_BOB_01', key: { room_id: 'r1', call_id: 'call_0', generation: 6, key: btoa('k'.repeat(32)) } }) });
-    await a.keys.onSignal('p_bob', { v: 1, t: 'key', sealed: JSON.stringify({ from: 'DEV_BOB_01', key: { room_id: 'r1', call_id: 'call_1', generation: 7, key: btoa('k'.repeat(32)) } }) });
+    await a.keys.onSignal('p_bob', { v: 1, t: 'key', sealed: JSON.stringify({ from: 'DEV_BOB_01', key: { room_id: 'r1', call_id: 'call_0', generation: 6, key: btoa('k'.repeat(32)), gone: [] } }) });
+    await a.keys.onSignal('p_bob', { v: 1, t: 'key', sealed: JSON.stringify({ from: 'DEV_BOB_01', key: { room_id: 'r1', call_id: 'call_1', generation: 7, key: btoa('k'.repeat(32)), gone: [] } }) });
     expect(a.frames.peers.get('p_bob')).toEqual([7]);
     expect(a.frames.peers.has('p_mallory')).toBe(false);
   });
@@ -81,7 +87,7 @@ describe('CallKeys', () => {
     await a.keys.setMembers(new Map([['p_bob', 'u_bob'], ['p_carol', 'u_carol']]));
     await a.keys.onSignal('p_bob', { v: 1, t: 'device', device_id: 'DEV_BOB_01' });
     await a.keys.onSignal('p_carol', { v: 1, t: 'device', device_id: 'DEV_CAROL1' });
-    await a.keys.onSignal('p_carol', { v: 1, t: 'key', sealed: JSON.stringify({ from: 'DEV_CAROL1', key: { room_id: 'r1', call_id: 'call_1', generation: 1, key: btoa('c'.repeat(32)) } }) });
+    await a.keys.onSignal('p_carol', { v: 1, t: 'key', sealed: JSON.stringify({ from: 'DEV_CAROL1', key: { room_id: 'r1', call_id: 'call_1', generation: 1, key: btoa('c'.repeat(32)), gone: [] } }) });
     expect(a.sealedFor).toEqual(['u_bob/DEV_BOB_01#1', 'u_carol/DEV_CAROL1#1']);
 
     let sealed: (s: string) => void = () => undefined;
@@ -103,6 +109,55 @@ describe('CallKeys', () => {
     expect(vi.mocked(a.crypto.seal).mock.calls).toHaveLength(3);
   });
 
+  it('sends nothing while a departure rotation is pending, then only under the new key', async () => {
+    const a = participant('DEV_ALICE_1');
+    await a.keys.start();
+    await a.keys.setMembers(new Map([['p_bob', 'u_bob'], ['p_carol', 'u_carol']]));
+    await a.keys.onSignal('p_bob', { v: 1, t: 'device', device_id: 'DEV_BOB_01' });
+    const frame = async () => (await a.frames.cipher.transform({ side: 'send', peer: 'p_bob', kind: 'audio' }, { data: new Uint8Array([1, 2, 3]).buffer }))?.data;
+    const index = (d: ArrayBuffer | undefined) => d && new Uint8Array(d).at(-1);
+    expect(index(await frame())).toBe(1);
+
+    let sealed: (s: string) => void = () => undefined;
+    vi.mocked(a.crypto.seal).mockImplementationOnce(() => new Promise((resolve) => { sealed = resolve; }));
+    const left = a.keys.setMembers(new Map([['p_bob', 'u_bob']]));
+    // Suspended before anything is awaited: carol's key opens nothing sent from now on.
+    expect(a.frames.suspends).toBe(1);
+    expect(await frame()).toBeUndefined();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(await frame()).toBeUndefined();
+    sealed('sealed_2');
+    await left;
+    expect(index(await frame())).toBe(2);
+  });
+
+  it('takes a remaining peer\'s frames after a departure only under a key that names it', async () => {
+    const a = participant('DEV_ALICE_1');
+    await a.keys.start();
+    await a.keys.setMembers(new Map([['p_bob', 'u_bob'], ['p_carol', 'u_carol'], ['p_dave', 'u_carol']]));
+    const bobKey = (generation: number, gone: string[]) => ({ v: 1, t: 'key', sealed: JSON.stringify({ from: 'DEV_BOB_01', key: { room_id: 'r1', call_id: 'call_1', generation, key: btoa('b'.repeat(32)), gone } }) });
+    const daveKey = (generation: number, gone: string[]) => ({ v: 1, t: 'key', sealed: JSON.stringify({ from: 'DEV_CAROL1', key: { room_id: 'r1', call_id: 'call_1', generation, key: btoa('d'.repeat(32)), gone } }) });
+    await a.keys.onSignal('p_bob', bobKey(1, []));
+    // Dave saw carol leave before we did: his new key names her.
+    await a.keys.onSignal('p_dave', daveKey(1, []));
+    await a.keys.onSignal('p_dave', daveKey(2, ['p_carol']));
+    expect(a.frames.peers.get('p_bob')).toEqual([1]);
+
+    await a.keys.setMembers(new Map([['p_bob', 'u_bob'], ['p_dave', 'u_carol']]));
+    // Bob's key 1 is one carol holds: dropped at once. Dave's key 2 is kept.
+    expect(a.frames.peers.has('p_bob')).toBe(false);
+    expect(a.frames.peers.get('p_dave')).toEqual([2]);
+    // A key from bob that does not name carol (old, or minted before he saw her go) is not taken.
+    await a.keys.onSignal('p_bob', bobKey(1, []));
+    await a.keys.onSignal('p_bob', bobKey(2, ['p_someone']));
+    expect(a.frames.peers.has('p_bob')).toBe(false);
+    await a.keys.onSignal('p_bob', bobKey(3, ['p_someone', 'p_carol']));
+    expect(a.frames.peers.get('p_bob')).toEqual([3]);
+    // Our own next key names carol, for the peers to check.
+    await a.keys.onSignal('p_bob', { v: 1, t: 'device', device_id: 'DEV_BOB_01' });
+    expect(JSON.parse(a.wire.filter((w) => w.data.t === 'key').at(-1)!.data.sealed as string).key.gone).toEqual(['p_carol']);
+  });
+
   it('drops a key that opens after its peer left', async () => {
     const a = participant('DEV_ALICE_1');
     await a.keys.start();
@@ -111,7 +166,7 @@ describe('CallKeys', () => {
     vi.mocked(a.crypto.open).mockImplementationOnce(() => new Promise((resolve) => { opened = resolve; }));
     const arriving = a.keys.onSignal('p_bob', { v: 1, t: 'key', sealed: 'from bob' });
     await a.keys.setMembers(new Map());
-    opened({ room_id: 'r1', call_id: 'call_1', generation: 1, key: btoa('b'.repeat(32)) });
+    opened({ room_id: 'r1', call_id: 'call_1', generation: 1, key: btoa('b'.repeat(32)), gone: [] });
     await arriving;
     expect(a.frames.peers.has('p_bob')).toBe(false);
   });
@@ -133,5 +188,27 @@ describe('CallKeys', () => {
     }
     expect(a.crypto.seal).not.toHaveBeenCalled();
     expect(a.crypto.open).not.toHaveBeenCalled();
+  });
+});
+
+describe('CallFrames', () => {
+  it('never installs a key still being derived when sending is suspended or the peer dropped', async () => {
+    const posted: { op: string }[] = [];
+    vi.stubGlobal('RTCRtpScriptTransform', class {});
+    vi.stubGlobal('Worker', class { postMessage(m: { op: string }) { posted.push(m); } terminate() {} });
+    try {
+      const frames = new CallFrames();
+      const raw = new Uint8Array(32).fill(1);
+      const send = frames.setSendKey(1, raw);
+      const peer = frames.setPeerKey('p_bob', 1, raw);
+      frames.suspendSend();
+      frames.dropPeer('p_bob');
+      await Promise.all([send, peer]);
+      expect(posted.map((m) => m.op)).toEqual(['suspend', 'drop']);
+      await frames.setSendKey(2, raw);
+      expect(posted.map((m) => m.op)).toEqual(['suspend', 'drop', 'send']);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

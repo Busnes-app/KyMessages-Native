@@ -60,6 +60,10 @@ interface PeerConnEntry {
   pendingCandidates: RTCIceCandidateInit[];
   negotiation: Promise<void>;
   disconnectTimer: ReturnType<typeof setTimeout> | null;
+  /** A member link, made behind the frame cipher; fixed for the link's life. */
+  framed: boolean;
+  /** Every sender and receiver is behind the cipher now. */
+  guarded: boolean;
 }
 
 export interface HybridCallControllerOptions {
@@ -876,10 +880,10 @@ export class HybridCallController {
       if (this.isSelfPeer(peer)) continue;
       const pid = peerKey(peer);
       activeIds.add(pid);
-      const existed = this.peerConns.has(pid);
+      const before = this.peerConns.get(pid);
       const entry = this.ensurePeerConnection(pid);
       // Deterministic impolite peer initiates the WebRTC offer to avoid glare.
-      if (!existed && this.myPeerId < pid) {
+      if (entry !== before && this.myPeerId < pid) {
         void this.renegotiatePeer(pid, entry);
       }
     }
@@ -891,8 +895,12 @@ export class HybridCallController {
   }
 
   private ensurePeerConnection(peerId: string): PeerConnEntry {
+    const framed = !!this.frames && !this.peersMeta.get(peerId)?.is_guest;
     const existing = this.peerConns.get(peerId);
-    if (existing) return existing;
+    if (existing?.framed === framed) return existing;
+    // A guest made a member (or back): transforms go on only before negotiation, so the link
+    // is replaced, never reused.
+    if (existing) this.closePeerEntry(peerId, existing);
 
     const pc = new RTCPeerConnection({
       iceServers: this.iceServers.length > 0 ? this.iceServers : [{ urls: 'stun:stun.l.google.com:19302' }],
@@ -911,6 +919,8 @@ export class HybridCallController {
       pendingCandidates: [],
       negotiation: Promise.resolve(),
       disconnectTimer: null,
+      framed,
+      guarded: false,
     };
     this.peerConns.set(peerId, entry);
 
@@ -1047,8 +1057,10 @@ export class HybridCallController {
 
   /** A member's link carries only frame-encrypted media; throws (so nothing is negotiated) if it cannot. */
   private guardLink(peerId: string, entry: PeerConnEntry): void {
-    if (!this.frames || this.peersMeta.get(peerId)?.is_guest) return;
+    if (!this.frames || !entry.framed) return;
+    entry.guarded = false;
     this.frames.guard(entry.pc, peerId);
+    entry.guarded = true;
   }
 
   private async flushCandidates(entry: PeerConnEntry): Promise<void> {
@@ -1242,7 +1254,9 @@ export class HybridCallController {
   private encryption(): CallEncryption {
     if (!this.frames) return 'transit';
     if (this.mode === 'sfu_livekit') return 'relay';
+    // From the links themselves: any link not behind the cipher means not end to end.
     for (const p of this.peersMeta.values()) if (p.is_guest && !this.isSelfPeer(p)) return 'guests';
+    for (const link of this.peerConns.values()) if (!link.guarded) return 'guests';
     return 'e2ee';
   }
 

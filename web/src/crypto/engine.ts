@@ -206,8 +206,12 @@ interface RoomKeyPayload {
   content: { room_id: string; session_id: string; session_key: string; device_id: string };
 }
 
-/** A call key (rtc/callE2EE.ts): the sender's 32 random bytes, unpadded base64. */
-export interface CallKey { room_id: string; call_id: string; generation: number; key: string }
+/**
+ * A call key (rtc/callE2EE.ts): the sender's 32 random bytes, unpadded base64. `gone` names the
+ * peers that left before it was minted (the sender's most recent 64), so receivers know it is
+ * not a key those peers hold.
+ */
+export interface CallKey { room_id: string; call_id: string; generation: number; key: string; gone: string[] }
 
 /** The Olm plaintext that carries a call key. */
 interface CallKeyPayload {
@@ -729,7 +733,7 @@ export class CryptoEngine {
             type: CALL_KEY_TYPE,
             sender_user_id: this.userId, sender_device_id: this.deviceId, sender_ed25519: this.ed25519,
             recipient_user_id: t.user_id, recipient_device_id: t.device_id, recipient_ed25519: t.ed25519,
-            content: { room_id: ck.room_id, call_id: ck.call_id, generation: ck.generation, key: ck.key },
+            content: { room_id: ck.room_id, call_id: ck.call_id, generation: ck.generation, key: ck.key, gone: ck.gone },
           };
           const enc = s.encrypt(JSON.stringify(payload));
           try {
@@ -774,10 +778,11 @@ export class CryptoEngine {
         throw new Error('Call key addressed elsewhere');
       }
       const k = p.content;
-      if (!isStr(k.room_id, 128) || !isStr(k.call_id, 128) || !Number.isInteger(k.generation) || (k.generation as number) < 0 || !isStr(k.key, 43) || !CALL_KEY.test(k.key)) {
+      if (!isStr(k.room_id, 128) || !isStr(k.call_id, 128) || !Number.isInteger(k.generation) || (k.generation as number) < 0 || !isStr(k.key, 43) || !CALL_KEY.test(k.key) ||
+        !Array.isArray(k.gone) || k.gone.length > 64 || !k.gone.every((g) => isStr(g, 64))) {
         throw new Error('Malformed call key');
       }
-      return { preKey, key: { room_id: k.room_id, call_id: k.call_id, generation: k.generation as number, key: k.key } };
+      return { preKey, key: { room_id: k.room_id, call_id: k.call_id, generation: k.generation as number, key: k.key, gone: k.gone as string[] } };
     });
     if (r.preKey) await this.publishKeys().catch(() => undefined);
     return r.key;

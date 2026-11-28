@@ -88,6 +88,11 @@ export class FrameCipher {
     this.send = { index: index & 0xff, key };
   }
 
+  /** No frame is sent until the next send key. */
+  suspend(): void {
+    this.send = undefined;
+  }
+
   setPeerKey(peer: string, index: number, key: CryptoKey): void {
     const keys = this.peers.get(peer) ?? new Map<number, CryptoKey>();
     keys.delete(index & 0xff);
@@ -129,11 +134,13 @@ export class FrameCipher {
 /** Messages from the page to the frame worker. */
 export type WorkerMessage =
   | { op: 'send'; index: number; key: CryptoKey }
+  | { op: 'suspend' }
   | { op: 'peer'; peer: string; index: number; key: CryptoKey }
   | { op: 'drop'; peer: string };
 
 export function applyMessage(cipher: FrameCipher, m: WorkerMessage): void {
   if (m.op === 'send') cipher.setSendKey(m.index, m.key);
+  else if (m.op === 'suspend') cipher.suspend();
   else if (m.op === 'peer') cipher.setPeerKey(m.peer, m.index, m.key);
   else cipher.dropPeer(m.peer);
 }

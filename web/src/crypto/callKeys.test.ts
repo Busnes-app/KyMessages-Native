@@ -31,7 +31,7 @@ async function firstDevice(server: FakeKeyServer, userId: string, storeName = us
   return [e, p.recoveryKey];
 }
 
-const key = (generation = 1): CallKey => ({ room_id: 'r1', call_id: 'call_1', generation, key: btoa(String.fromCharCode(...new Uint8Array(32).fill(generation))).replace(/=+$/, '') });
+const key = (generation = 1): CallKey => ({ room_id: 'r1', call_id: 'call_1', generation, key: btoa(String.fromCharCode(...new Uint8Array(32).fill(generation))).replace(/=+$/, ''), gone: ['p_gone'] });
 const to = (e: CryptoEngine) => ({ user_id: e.userId, device_id: e.deviceId });
 
 // E6 (spec §7, §8): a call key goes over Olm only to a device on its user's final signed list,
@@ -74,6 +74,16 @@ describe('call keys over Olm', () => {
     expect(await alice.sealCallKey(to(laptop), key(2))).toBeUndefined();
     await expect(alice.openCallKey('u_bob', early!)).rejects.toThrow(/unverified device/);
     expect(await alice.sealCallKey(to(bob), key(2))).toBeDefined();
+  });
+
+  it('refuses a key whose departed-peer list is malformed', async () => {
+    const server = new FakeKeyServer();
+    const [alice] = await firstDevice(server, 'u_alice');
+    const [bob] = await firstDevice(server, 'u_bob');
+    for (const gone of [Array.from({ length: 65 }, (_, i) => `p_${i}`), ['x'.repeat(65)], [7], 'p_gone']) {
+      const sealed = await alice.sealCallKey(to(bob), { ...key(), gone } as unknown as CallKey);
+      await expect(bob.openCallKey('u_alice', sealed!)).rejects.toThrow(/Malformed/);
+    }
   });
 
   it('refuses a key sealed for another device of the same user', async () => {
