@@ -18,6 +18,8 @@ const scope = self as unknown as {
 };
 
 scope.onmessage = (e) => {
+  // Only the page that made this dedicated worker can post to it; refuse anything else anyway.
+  if (e.origin && e.origin !== self.location.origin) return;
   applyMessage(cipher, e.data);
   // A new send key starts with a key frame, so peers that just got it can decode at once.
   if (e.data.op === 'send') for (const t of videoSenders) void t.generateKeyFrame?.().catch(() => undefined);
