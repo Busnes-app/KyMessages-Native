@@ -15,13 +15,15 @@
 // of one user can share a device without overwriting each other's ratchets.
 import { Account, GroupSession, InboundGroupSession, Session, verifyEd25519 } from './index';
 import { Identity, Rollback, validBotList, type BotDeviceList, type TrustedMaster, type IdentityChange, type IdentityServer, type IdentityStatus, type MasterKeyRecord, type PairingJoin, type PairingOffer } from './identity';
-import { pqc, type BotDevice, type Hybrid } from '../pqc/index';
+import { pqc, type BotDevice, type Hybrid, type RoomKeyRef } from '../pqc/index';
 import { backupCoverKey, backupQueueKey, IdentityMoved, inboundKey, isObj, isStr, isTransient, parseJSON, seenKey, Transient, type InboundRecord } from './records';
 import type { CryptoStore } from './store';
 
 export { Conflict } from './records';
 
 export const ROOM_KEY_TYPE = 'kymessages.room_key.v1';
+/** The Olm payload for a device with an X-Wing key (E7): the session key sealed to that key. */
+export const ROOM_KEY_TYPE_V2 = 'kymessages.room_key.v2';
 export const ROTATE_AFTER_MESSAGES = 100;
 export const ROTATE_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
 const BATCH = 100;
@@ -55,6 +57,8 @@ export interface DeviceKeys {
   signature: string;
   /** The user's master key's cross-signature; absent until the device is verified. */
   master_signature?: Hybrid;
+  /** The device's X-Wing key, which master_signature then covers (kymessages.device.v3, E7). */
+  xwing_key?: string;
 }
 
 /** A key query: the org the keys belong to, each user's devices and master key, and each bot's
@@ -176,6 +180,18 @@ interface PinRecord {
   ed25519: string;
 }
 
+/** `pqk:` the X-Wing key a device was once seen vouched for with: it gets no room key without it. */
+interface PQRecord {
+  xwing: string;
+}
+
+/** This device's X-Wing key pair; the seed AES-GCM-wrapped under a key derived from the pickle key. */
+interface XWingRecord {
+  public: string;
+  iv: Uint8Array;
+  ct: ArrayBuffer;
+}
+
 interface OutboundRecord {
   pickle: string;
   created_at: number;
@@ -189,6 +205,8 @@ export interface Target {
   device_id: string;
   curve25519: string;
   ed25519: string;
+  /** Its X-Wing key, vouched for by its master key: its room keys are sealed to it (E7). */
+  xwing?: string;
 }
 
 /** The Olm plaintext that carries a room key. */
@@ -203,7 +221,24 @@ interface RoomKeyPayload {
   content: { room_id: string; session_id: string; session_key: string; device_id: string };
 }
 
+/** The same for a device with an X-Wing key: only the sealed session key travels (E7). */
+interface RoomKeyPayloadV2 extends Omit<RoomKeyPayload, 'type' | 'content'> {
+  type: typeof ROOM_KEY_TYPE_V2;
+  content: { room_id: string; session_id: string; sealed_session_key: string; device_id: string };
+}
+
 const devKey = (t: { user_id: string; device_id: string }) => `${t.user_id}\n${t.device_id}`;
+// What a room key was shared to: the curve25519 key, marked when it went sealed to an X-Wing
+// key, so a device that gains one gets a new session rather than more under the old share.
+const sharedTag = (t: Target) => (t.xwing ? `${t.curve25519}+pq` : t.curve25519);
+
+async function xwingWrapKey(pickleKey: Uint8Array): Promise<CryptoKey> {
+  const base = await crypto.subtle.importKey('raw', pickleKey as BufferSource, 'HKDF', false, ['deriveKey']);
+  return crypto.subtle.deriveKey(
+    { name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: new TextEncoder().encode('kymessages.local.v1/device-xwing') },
+    base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'],
+  );
+}
 
 function randomDeviceId(): string {
   const b = crypto.getRandomValues(new Uint8Array(16));
@@ -301,12 +336,14 @@ export class CryptoEngine {
     readonly deviceId: string,
     readonly curve25519: string,
     readonly ed25519: string,
+    /** This device's X-Wing public key (E7). */
+    readonly xwing: string,
     private readonly server: KeyServer,
     private readonly store: CryptoStore,
     private readonly key: Uint8Array,
   ) {
     this.identity = new Identity({
-      userId, deviceId, curve25519, ed25519, server, store, pickleKey: key, locked: (fn, signal) => this.locked(fn, signal),
+      userId, deviceId, curve25519, ed25519, xwing, server, store, pickleKey: key, locked: (fn, signal) => this.locked(fn, signal),
       onRestored: (ids) => { for (const fn of this.listeners) fn(ids); },
       onTransient: () => this.reportTransient(),
       onBackupState: (full) => { for (const fn of this.backupState) fn(full); },
@@ -330,14 +367,22 @@ export class CryptoEngine {
           fresh.free();
         }
       }
+      // Every device has an X-Wing key (E7); one made before E7 gets it now.
+      let xw = await store.get<XWingRecord>('xwing');
+      if (!xw) {
+        const k = pqc.xwingGenerate();
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        xw = { public: k.public, iv, ct: await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await xwingWrapKey(key), new TextEncoder().encode(k.seed)) };
+        await store.write([['xwing', xw]]);
+      }
       const account = Account.fromPickle(pickle, key);
       try {
-        return { deviceId: device.device_id, curve: account.curve25519, ed: account.ed25519 };
+        return { deviceId: device.device_id, curve: account.curve25519, ed: account.ed25519, xwing: xw.public };
       } finally {
         account.free();
       }
     });
-    const engine = new CryptoEngine(userId, ids.deviceId, ids.curve, ids.ed, server, store, key);
+    const engine = new CryptoEngine(userId, ids.deviceId, ids.curve, ids.ed, ids.xwing, server, store, key);
     onIdentity?.(engine.deviceId);
     await engine.publishKeys();
     // A device that holds the identity (one replaced by resetDevice too) makes sure it is signed.
@@ -350,7 +395,7 @@ export class CryptoEngine {
     return withLock(lockName(userId), async () => {
       if ((await store.get<DeviceRecord>('device'))?.device_id !== deviceId) return;
       const owned = [...(await store.list('olm:')), ...(await store.list('out:'))].map(([k]) => k);
-      await store.write([], ['device', 'account', 'fallback', ...owned]);
+      await store.write([], ['device', 'account', 'fallback', 'xwing', ...owned]);
     });
   }
 
@@ -606,14 +651,21 @@ export class CryptoEngine {
         if (userId === this.userId && isObj(d) && d.device_id === this.deviceId) {
           // This device itself, with exactly its own keys, checked like any other (self
           // reports it), never a target. Other keys under its ID are not this device.
-          if (self && d.curve25519 === this.curve25519 && d.ed25519 === this.ed25519 &&
+          if (self && d.curve25519 === this.curve25519 && d.ed25519 === this.ed25519 && (d.xwing_key === undefined || d.xwing_key === this.xwing) &&
             (await this.checkDevice(userId, d)) && this.identity.deviceTrusted(master, tenantId, userId, d)) self.trusted = true;
           continue;
         }
         const checked = await this.checkDevice(userId, d);
         if (!checked || !trusted(d as DeviceKeys)) continue;
+        // E7: a key listed with a cross-signature that verified over it (bots have none yet). A
+        // device once seen with a key gets no room key without exactly that key (no downgrade).
+        const xwing = !vouched && isStr((d as DeviceKeys).xwing_key, 4096) ? (d as DeviceKeys).xwing_key : undefined;
+        const pqKey = `pqk:${devKey(checked.target)}`;
+        const pq = await this.store.get<PQRecord>(pqKey);
+        if (pq && pq.xwing !== xwing) continue;
         if (checked.pin) staged.pins.push(checked.pin);
-        staged.targets.push(checked.target);
+        if (xwing && !pq) staged.pins.push([pqKey, { xwing } satisfies PQRecord]);
+        staged.targets.push(xwing ? { ...checked.target, xwing } : checked.target);
       }
       if (fp !== undefined) proposed.push(staged);
       else {
@@ -913,7 +965,7 @@ export class CryptoEngine {
   private mustRotate(out: OutboundRecord, session: GroupSession, members: string[], devices: Target[]): boolean {
     if (session.messageIndex >= ROTATE_AFTER_MESSAGES || Date.now() - out.created_at >= ROTATE_AFTER_MS) return true;
     const memberSet = new Set(members);
-    const current = new Map(devices.map((d) => [devKey(d), d.curve25519]));
+    const current = new Map(devices.map((d) => [devKey(d), sharedTag(d)]));
     // Someone who had the key left, or one of their devices was removed or changed.
     return Object.entries(out.shared).some(([k, curve]) => !memberSet.has(k.split('\n')[0]) || current.get(k) !== curve);
   }
@@ -921,7 +973,8 @@ export class CryptoEngine {
   /** Sends the session's key, from its current index, to targets over Olm. */
   private async shareRoomKey(roomId: string, session: GroupSession, targets: Target[]): Promise<Target[]> {
     await this.openOlmSessions(targets);
-    const content = { room_id: roomId, session_id: session.sessionId, session_key: session.sessionKey(), device_id: this.deviceId };
+    const sessionKey = session.sessionKey();
+    const content = { room_id: roomId, session_id: session.sessionId, session_key: sessionKey, device_id: this.deviceId };
     const messages: ToDeviceMessage[] = [];
     const sent: Target[] = [];
     const puts: [string, unknown][] = [];
@@ -930,16 +983,20 @@ export class CryptoEngine {
       if (!found) continue; // the device has no one-time keys left: it gets the key next time
       const [k, s] = found;
       try {
-        const payload: RoomKeyPayload = {
-          type: ROOM_KEY_TYPE,
+        const ends = {
           sender_user_id: this.userId,
           sender_device_id: this.deviceId,
           sender_ed25519: this.ed25519,
           recipient_user_id: t.user_id,
           recipient_device_id: t.device_id,
           recipient_ed25519: t.ed25519,
-          content,
         };
+        // A device with an X-Wing key gets only the sealed form: a later break of X25519 (Olm)
+        // alone does not reveal what was recorded today (E7).
+        const payload: RoomKeyPayload | RoomKeyPayloadV2 = t.xwing
+          ? { type: ROOM_KEY_TYPE_V2, ...ends, content: { room_id: roomId, session_id: session.sessionId, device_id: this.deviceId,
+            sealed_session_key: pqc.roomKeySeal(t.xwing, this.roomKeyRef(t, roomId, session.sessionId), sessionKey) } }
+          : { type: ROOM_KEY_TYPE, ...ends, content };
         const enc = s.encrypt(JSON.stringify(payload));
         try {
           messages.push({
@@ -1006,9 +1063,9 @@ export class CryptoEngine {
               own.free();
             }
           }
-          const need = devices.filter((d) => out!.shared[devKey(d)] !== d.curve25519);
+          const need = devices.filter((d) => out!.shared[devKey(d)] !== sharedTag(d));
           if (need.length > 0) {
-            for (const t of await this.shareRoomKey(roomId, session, need)) out.shared[devKey(t)] = t.curve25519;
+            for (const t of await this.shareRoomKey(roomId, session, need)) out.shared[devKey(t)] = sharedTag(t);
           }
           const full: RoomInner = { ...inner, room_id: roomId };
           const ciphertext = session.encrypt(JSON.stringify(full));
@@ -1029,6 +1086,24 @@ export class CryptoEngine {
         throw e;
       }
     });
+  }
+
+  private roomKeyRef(to: { user_id: string; device_id: string }, roomId: string, sessionId: string): RoomKeyRef {
+    return { sender_user: this.userId, sender_device: this.deviceId, sender_key: this.curve25519, recipient_user: to.user_id, recipient_device: to.device_id, room_id: roomId, session_id: sessionId };
+  }
+
+  /** Opens a session key sealed to this device's X-Wing key by sender (E7). */
+  private async openRoomKey(sender: { user_id: string; device_id: string; curve25519: string }, roomId: string, sessionId: string, sealed: string): Promise<string> {
+    const xw = await this.store.get<XWingRecord>('xwing');
+    if (!xw || xw.public !== this.xwing) throw new Error('This device has no X-Wing key');
+    const seed = new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: xw.iv as BufferSource }, await xwingWrapKey(this.key), xw.ct));
+    const ref: RoomKeyRef = { sender_user: sender.user_id, sender_device: sender.device_id, sender_key: sender.curve25519, recipient_user: this.userId, recipient_device: this.deviceId, room_id: roomId, session_id: sessionId };
+    try {
+      return pqc.roomKeyOpen(seed, ref, sealed);
+    } catch (e) {
+      if (isTransient(e)) throw e;
+      throw new Error('Room key does not open');
+    }
   }
 
   // --- Receiving ---
@@ -1204,7 +1279,7 @@ export class CryptoEngine {
   private async roomKey(plaintext: string, sender: Target, verified: boolean): Promise<{ sessionId: string; key: string; record?: InboundRecord; cover?: InboundRecord } | undefined> {
     const p = parseJSON(plaintext);
     if (
-      !isObj(p) || p.type !== ROOM_KEY_TYPE ||
+      !isObj(p) || (p.type !== ROOM_KEY_TYPE && p.type !== ROOM_KEY_TYPE_V2) ||
       p.sender_user_id !== sender.user_id || p.sender_device_id !== sender.device_id || p.sender_ed25519 !== sender.ed25519 ||
       p.recipient_user_id !== this.userId || p.recipient_device_id !== this.deviceId || p.recipient_ed25519 !== this.ed25519 ||
       !isObj(p.content)
@@ -1212,10 +1287,18 @@ export class CryptoEngine {
       throw new Error('Room key addressed elsewhere');
     }
     const k = p.content;
-    if (!isStr(k.room_id, 128) || !isStr(k.session_id, 128) || !isStr(k.session_key) || k.device_id !== sender.device_id) {
+    if (!isStr(k.room_id, 128) || !isStr(k.session_id, 128) || k.device_id !== sender.device_id) {
       throw new Error('Malformed room key');
     }
-    const session = new InboundGroupSession(k.session_key);
+    let sessionKey: string;
+    if (p.type === ROOM_KEY_TYPE_V2) {
+      if (!isStr(k.sealed_session_key, 8192)) throw new Error('Malformed room key');
+      sessionKey = await this.openRoomKey({ user_id: sender.user_id, device_id: sender.device_id, curve25519: sender.curve25519 }, k.room_id, k.session_id, k.sealed_session_key);
+    } else {
+      if (!isStr(k.session_key)) throw new Error('Malformed room key');
+      sessionKey = k.session_key;
+    }
+    const session = new InboundGroupSession(sessionKey);
     try {
       if (session.sessionId !== k.session_id) throw new Error('Room key does not match its session');
       const key = inboundKey(sender.curve25519, k.session_id);

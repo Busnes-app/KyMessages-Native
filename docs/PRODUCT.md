@@ -60,6 +60,10 @@ archived under `docs/superpowers/`.
   backups and two-layer QR device transfer. The server stores public keys and ciphertext only;
   private master and backup seeds stay on verified devices, wrapped under the recovery key.
   Native and browser crypto use ky-primitives v0.11.0; both browser cores build from source.
+- Unreleased E7 post-quantum room keys: each browser device's X-Wing (ML-KEM-768 + X25519) key
+  is vouched for by the master key, and room keys sent to it are sealed to that key inside Olm,
+  so recorded key mail stays closed to someone who later breaks X25519. Bots verify these
+  devices; a bot's own X-Wing key is still to come (spec §3.2).
 - Native WebSocket fan-out (`/api/v1/ws`) with presence and immediate revocation disconnects.
 - File and image attachments stored on local disk (`KY_ATTACHMENTS_DIR`) with SHA-256 content
   hashing, per-upload/per-user/per-tenant quotas, inline image thumbnails, and encrypted backup

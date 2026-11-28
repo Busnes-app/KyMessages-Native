@@ -1,5 +1,5 @@
 {
-  "about": "Trust scenarios (E2EE spec §8) run through both clients: test_kybot.py Scenarios (kybot.py) and web/src/crypto/trustScenarios.test.ts (engine.ts). Each side builds the scenario by name and must report exactly expect. Members a_dana (devices d1, d2), the sender, a bot of Dana's in a later lookup batch behind 99 filler members.",
+  "about": "Trust scenarios (E2EE spec §8) run through both clients: test_kybot.py Scenarios (kybot.py) and web/src/crypto/trustScenarios.test.ts (engine.ts). Each side builds the scenario by name and must report exactly expect. Members a_dana (devices d1, d2; in the pq_ scenarios both have X-Wing keys, E7, unless d1 is legacy), the sender, a bot of Dana's in a later lookup batch behind 99 filler members.",
   "scenarios": [
     {
       "name": "removal_seen_late",
@@ -39,6 +39,38 @@
       "expect": {
         "sent": true,
         "readable": true
+      }
+    },
+    {
+      "name": "pq_key_stripped",
+      "says": "Dana's d1 is cross-signed with its X-Wing key (kymessages.device.v3). The server lists d1 without the key. d1 gets no room key; d2 does.",
+      "expect": {
+        "d1_gets_key": false,
+        "d2_gets_key": true
+      }
+    },
+    {
+      "name": "pq_key_swapped",
+      "says": "The server lists another X-Wing key for d1 under its v3 cross-signature. d1 gets no room key; d2 does.",
+      "expect": {
+        "d1_gets_key": false,
+        "d2_gets_key": true
+      }
+    },
+    {
+      "name": "pq_downgrade_after_seen",
+      "says": "The sender saw d1 with its X-Wing key. The server then lists d1 with an older v2 cross-signature and no key. d1 gets no room key (no downgrade); d2 does.",
+      "expect": {
+        "d1_gets_key": false,
+        "d2_gets_key": true
+      }
+    },
+    {
+      "name": "pq_legacy_device",
+      "says": "d1 is from before E7: a v2 cross-signature and no X-Wing key, never seen with one. It still gets the room key, over Olm only (the transition).",
+      "expect": {
+        "d1_gets_key": true,
+        "d2_gets_key": true
       }
     }
   ]

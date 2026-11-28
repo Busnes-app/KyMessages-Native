@@ -988,3 +988,108 @@ func TestE2EEIdentityWritesNeedTheMasterKeyAndCleanJSON(t *testing.T) {
 		t.Fatalf("better copy = %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+func (i *testIdentity) deviceSigV3(t *testing.T, d *testDevice, version int64, xwingKey []byte) map[string]any {
+	t.Helper()
+	return map[string]any{"version": version, "xwing_key": base64.RawStdEncoding.EncodeToString(xwingKey),
+		"signature": i.sign(t, e2eeid.DomainDeviceV3, e2eeid.DeviceMessageV3(i.tenant, d.userID, d.id, d.curve, d.ed(), xwingKey))}
+}
+
+// E7: a device's X-Wing key is vouched for by a kymessages.device.v3 cross-signature over it,
+// set once, listed with that signature only, and carried with the mail like the signature.
+func TestE2EEDeviceXWingKey(t *testing.T) {
+	srv, st, _ := newMultiTenantTestServer(t)
+	alice, aliceTok := createOrgUser(t, st, "usr_e7_alice", "e7alice", "user", orgA)
+	bob, bobTok := createOrgUser(t, st, "usr_e7_bob", "e7bob", "user", orgA)
+	aliceID, bobID := newIdentity(t, orgA, alice.ID), newIdentity(t, orgA, bob.ID)
+	for _, c := range []struct {
+		tok string
+		id  *testIdentity
+	}{{aliceTok, aliceID}, {bobTok, bobID}} {
+		if rec := doBearerJSON(t, srv, http.MethodPut, "/api/v1/keys/master", c.tok, c.id.put(t, 0), nil); rec.Code != http.StatusOK {
+			t.Fatalf("identity = %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	a1, b1 := newTestDevice(t, alice.ID, "DEVICE_E7_A1"), newTestDevice(t, bob.ID, "DEVICE_E7_B1")
+	registerDevice(t, srv, aliceTok, a1)
+	registerDevice(t, srv, bobTok, b1)
+	xk := func() []byte {
+		k, err := xwing.Generate()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k.Public().Bytes()
+	}
+	key, other := xk(), xk()
+	sign := func(body map[string]any) int {
+		return doBearerJSON(t, srv, http.MethodPost, "/api/v1/keys/devices/"+a1.id+"/signature", aliceTok, body, nil).Code
+	}
+	swapped := aliceID.deviceSigV3(t, a1, 1, key)
+	swapped["xwing_key"] = base64.RawStdEncoding.EncodeToString(other)
+	for name, c := range map[string]struct {
+		body map[string]any
+		want int
+	}{
+		"a v3 signature over another X-Wing key": {swapped, http.StatusBadRequest},
+		"a v2 signature with an X-Wing key":      {map[string]any{"version": 1, "xwing_key": swapped["xwing_key"], "signature": aliceID.deviceSig(t, a1, 1)["signature"]}, http.StatusBadRequest},
+		"an X-Wing key that is not one":          {map[string]any{"version": 1, "xwing_key": "AAAA", "signature": "x"}, http.StatusBadRequest},
+	} {
+		if got := sign(c.body); got != c.want {
+			t.Errorf("%s = %d, want %d", name, got, c.want)
+		}
+	}
+	// A device signed before E7 (v2) signs again with its key; then neither v2 nor another key.
+	if c := sign(aliceID.deviceSig(t, a1, 1)); c != http.StatusNoContent {
+		t.Fatalf("v2 cross-sign = %d", c)
+	}
+	if c := sign(aliceID.deviceSigV3(t, a1, 1, key)); c != http.StatusNoContent {
+		t.Fatalf("v3 cross-sign = %d", c)
+	}
+	if c := sign(aliceID.deviceSig(t, a1, 1)); c != http.StatusConflict {
+		t.Fatalf("v2 after v3 = %d, want 409", c)
+	}
+	if c := sign(aliceID.deviceSigV3(t, a1, 1, other)); c != http.StatusConflict {
+		t.Fatalf("another X-Wing key = %d, want 409", c)
+	}
+	if c := sign(aliceID.deviceSigV3(t, a1, 1, key)); c != http.StatusNoContent {
+		t.Fatalf("the same key again = %d", c)
+	}
+
+	query := func() map[string]any {
+		var q struct {
+			Devices map[string][]map[string]any `json:"devices"`
+		}
+		decodeBody(t, doBearerJSON(t, srv, http.MethodPost, "/api/v1/keys/query", bobTok, map[string]any{"user_ids": []string{alice.ID}}, nil).Body.Bytes(), &q)
+		return q.Devices[alice.ID][0]
+	}
+	d := query()
+	sig, _ := base64.RawStdEncoding.DecodeString(d["master_signature"].(string))
+	pub := aliceID.master.Public()
+	listed, _ := base64.RawStdEncoding.DecodeString(d["xwing_key"].(string))
+	if pub.Verify(e2eeid.DomainDeviceV3, e2eeid.DeviceMessageV3(orgA, alice.ID, a1.id, a1.curve, a1.ed(), listed), sig) != nil || !bytes.Equal(listed, key) {
+		t.Fatalf("listed device %v does not verify as v3 over its key", d)
+	}
+	// Mail carries the key with the send-time cross-signature.
+	aliceID.listDevices(t, srv, aliceTok, 1, a1.id)
+	if c := doBearerJSON(t, srv, http.MethodPut, "/api/v1/to-device", aliceTok, map[string]any{"device_id": a1.id, "messages": []map[string]string{
+		{"user_id": bob.ID, "device_id": b1.id, "type": "olm.v1", "content": "x"},
+	}}, nil).Code; c != http.StatusOK {
+		t.Fatalf("send = %d", c)
+	}
+	var mail struct {
+		Messages []struct {
+			SenderKeys map[string]any `json:"sender_keys"`
+		}
+	}
+	decodeBody(t, doBearerJSON(t, srv, http.MethodGet, "/api/v1/to-device?device_id="+b1.id, bobTok, nil, nil).Body.Bytes(), &mail)
+	if len(mail.Messages) != 1 || mail.Messages[0].SenderKeys["xwing_key"] != d["xwing_key"] || mail.Messages[0].SenderKeys["master_signature"] != d["master_signature"] {
+		t.Fatalf("mail sender keys = %+v", mail.Messages)
+	}
+	// A reset withdraws the signature and with it the listed key, which stays set for the device.
+	if rec := doBearerJSON(t, srv, http.MethodPut, "/api/v1/keys/master", aliceTok, newIdentity(t, orgA, alice.ID).put(t, 1), nil); rec.Code != http.StatusOK {
+		t.Fatalf("reset = %d", rec.Code)
+	}
+	if d := query(); d["xwing_key"] != nil || d["master_signature"] != nil {
+		t.Fatalf("after a reset the device lists %v", d)
+	}
+}

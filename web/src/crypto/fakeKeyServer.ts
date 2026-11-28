@@ -169,13 +169,19 @@ export class FakeKeyServer {
         this.reservations.set(userId, { ...r, digest: '', until: 0 });
         m.device_list = { epoch, device_ids: [...deviceIds], signature };
       },
-      signDevice: async (deviceId, version, signature) => {
+      signDevice: async (deviceId, version, signature, xwingKey) => {
         const m = this.masters.get(userId);
         const d = this.devices.get(userId)?.get(deviceId);
         if (!d) throw new Error('Unknown device');
         if (!m || m.version !== version) throw new Conflict('409');
-        if (!pqc.verifyDevice(m.master_key, TENANT, userId, deviceId, d.curve25519, d.ed25519, signature)) throw new Error('The device signature does not verify');
+        // As the server: a device's X-Wing key is set once and never dropped (E7).
+        if (d.xwing_key !== undefined && d.xwing_key !== xwingKey) throw new Conflict('409');
+        const ok = xwingKey
+          ? pqc.verifyDeviceV3(m.master_key, TENANT, userId, deviceId, d.curve25519, d.ed25519, xwingKey, signature)
+          : pqc.verifyDevice(m.master_key, TENANT, userId, deviceId, d.curve25519, d.ed25519, signature);
+        if (!ok) throw new Error('The device signature does not verify');
         d.master_signature = signature;
+        if (xwingKey) d.xwing_key = xwingKey;
       },
       getBackup: async (version, after) => {
         if (this.masters.get(userId)?.version !== version) throw new Conflict('409');

@@ -151,7 +151,7 @@ func (s *e2eeStore) fenced(ctx context.Context, tenantID, userID string, version
 	return tx.Commit()
 }
 
-func (s *e2eeStore) SignDevice(ctx context.Context, tenantID, userID, deviceID string, version int64, signature string, proof func(masterKey string, d *E2EEDevice) error) error {
+func (s *e2eeStore) SignDevice(ctx context.Context, tenantID, userID, deviceID string, version int64, signature, xwingKey string, proof func(masterKey string, d *E2EEDevice) error) error {
 	tx, err := s.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -168,13 +168,17 @@ func (s *e2eeStore) SignDevice(ctx context.Context, tenantID, userID, deviceID s
 	if err != nil {
 		return err
 	}
+	// A device's X-Wing key, once set, is part of its identity: never replaced, never dropped.
+	if d.XWingKey != "" && xwingKey != d.XWingKey {
+		return ErrE2EEKeyMismatch
+	}
 	if err := proof(key, d); err != nil {
 		return err
 	}
 	// The reset that clears cross-signatures updates the master row this transaction holds, so
 	// a signature by an older key cannot land after it.
-	if err := oneRow(tx.ExecContext(ctx, s.store.rebind(`UPDATE e2ee_devices SET master_signature = ?, master_version = ? WHERE user_id = ? AND device_id = ? AND tenant_id = ?`),
-		signature, version, userID, deviceID, tenantID)); err != nil {
+	if err := oneRow(tx.ExecContext(ctx, s.store.rebind(`UPDATE e2ee_devices SET master_signature = ?, master_version = ?, xwing_key = ? WHERE user_id = ? AND device_id = ? AND tenant_id = ?`),
+		signature, version, xwingKey, userID, deviceID, tenantID)); err != nil {
 		return err
 	}
 	return tx.Commit()

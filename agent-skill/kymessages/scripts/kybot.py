@@ -46,6 +46,8 @@ TAG = ALG.encode() + b"\0"
 MLDSA65_PUB, MLDSA65_SIG = 1952, 3309
 DOMAIN_MASTER = "kymessages.master.v1"
 DOMAIN_DEVICE = "kymessages.device.v2"
+DOMAIN_DEVICE_V3 = "kymessages.device.v3"  # a device with its X-Wing key (E7)
+XWING_PUB = 1216
 DOMAIN_DEVICE_LIST = "kymessages.device-list.v1"
 DOMAIN_BOT_DEVICES = "kymessages.bot-devices.v1"
 ROOM_KEY_TYPE = "kymessages.room_key.v1"
@@ -110,6 +112,21 @@ def master_self_msg(tenant: str, user: str, pub_b64: str) -> bytes:
 
 def device_msg(tenant: str, user: str, device: str, curve: str, ed: str) -> bytes:
     return fields(*(v.encode() for v in (ALG, tenant, user, device, curve, ed)))
+
+
+def cross_signed(master_b64: str, tenant: str, user: str, d: dict) -> bool:
+    """d carries its master key's cross-signature: over its X-Wing key too (kymessages.device.v3)
+    when one is listed, so a listed key is always the one the master key vouched for."""
+    sig = d.get("master_signature", "")
+    x = d.get("xwing_key")
+    if x is None:
+        return hybrid_verify(master_b64, DOMAIN_DEVICE, device_msg(tenant, user, d["device_id"], d["curve25519"], d["ed25519"]), sig)
+    try:
+        raw = unb64(x, XWING_PUB) if isinstance(x, str) else None
+    except ValueError:
+        raw = None
+    msg = fields(*(v.encode() for v in (ALG, tenant, user, d["device_id"], d["curve25519"], d["ed25519"])), raw) if raw else None
+    return msg is not None and hybrid_verify(master_b64, DOMAIN_DEVICE_V3, msg, sig)
 
 
 def device_list_msg(tenant: str, user: str, version: int, epoch: int, ids: list[str]) -> bytes:
@@ -448,7 +465,7 @@ class Bot:
             return finals[u]
 
         # 4. Derive recipients from final state only.
-        out, device_pins, owner_pins = [], {}, {}
+        out, device_pins, owner_pins, pq_marks = [], {}, {}, {}
         for u in users:
             if u.startswith("bot_"):
                 rec = bot_lists.get(u)
@@ -471,21 +488,31 @@ class Bot:
                     continue
                 if masters is not None:
                     masters[u] = m[0]
-                trust = lambda d, m=m, u=u: d["device_id"] in m[1] and hybrid_verify(m[0], DOMAIN_DEVICE, device_msg(tenant, u, d["device_id"], d["curve25519"], d["ed25519"]), d.get("master_signature", ""))
+                trust = lambda d, m=m, u=u: d["device_id"] in m[1] and cross_signed(m[0], tenant, u, d)
             for d in devices[u]:
                 if u == self.user_id and isinstance(d, dict) and d.get("device_id") == self.device_id:
                     continue
                 staged: dict = {}
                 t = self.check_device(u, d, staged)
-                if t and trust(d):
-                    out.append(t)
-                    device_pins.update(staged)
+                if not t or not trust(d):
+                    continue
+                # E7: a device once seen vouched for with an X-Wing key is no recipient without
+                # exactly that key (no downgrade). Bots' devices have none yet.
+                x = d.get("xwing_key") if not u.startswith("bot_") else None
+                k = f"{u}\n{d['device_id']}"
+                if self.st["pq_keys"].get(k, x) != x:
+                    continue
+                if x is not None:
+                    pq_marks[k] = x
+                out.append(t)
+                device_pins.update(staged)
 
         # 5. Commit.
         for u, fp in sights.items():
             self.st["pins"][f"{tenant}:{u}"] = fp
         self.st["bot_owners"].update(owner_pins)
         self.st["device_pins"].update(device_pins)
+        self.st["pq_keys"].update(pq_marks)
         self.st.save()
         return out
 
@@ -567,7 +594,7 @@ class Bot:
         u = sender["user_id"]
         if (u, sender["device_id"], sender["curve25519"]) not in current and not (
                 u in masters and isinstance(sk.get("master_signature"), str)
-                and hybrid_verify(masters[u], DOMAIN_DEVICE, device_msg(self.st.d["tenant_id"], u, sender["device_id"], sender["curve25519"], sender["ed25519"]), sk["master_signature"])):
+                and cross_signed(masters[u], self.st.d["tenant_id"], u, sk)):
             raise ValueError("room key from a device nobody vouches for")
         acct = self.account()
         me = (self.user_id, self.device_id, acct.ed25519_key.to_base64())

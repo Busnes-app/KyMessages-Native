@@ -1,0 +1,133 @@
+import 'fake-indexeddb/auto';
+import { readFileSync } from 'node:fs';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { CryptoEngine, parseEnvelope, type SealedMessage } from './engine';
+import { FakeKeyServer, TENANT } from './fakeKeyServer';
+import { loadCryptoSync } from './index';
+import { loadPQCFrom, pqc } from '../pqc/index';
+import { deleteCryptoStores, openCryptoStore } from './store';
+
+// E7 (docs/superpowers/specs/2026-11-22-e2ee-design.md §3.2): room keys sealed to each device's
+// X-Wing key inside Olm, the key vouched for by the master key with the device, never downgraded.
+
+beforeAll(async () => {
+  loadCryptoSync(readFileSync('src/crypto/pkg/kycrypto_bg.wasm'));
+  await loadPQCFrom(readFileSync('src/pqc/pqc.wasm'));
+});
+
+const opened: CryptoEngine[] = [];
+afterEach(async () => {
+  vi.restoreAllMocks();
+  for (const e of opened.splice(0)) e.close();
+  await deleteCryptoStores();
+});
+
+let n = 0;
+/** A verified device of a new user, and that user's master seed (to play their older self). */
+async function person(server: FakeKeyServer, userId: string): Promise<{ e: CryptoEngine; seed: string; store: string }> {
+  const store = `${userId}-${n++}`;
+  const e = await CryptoEngine.open(userId, server.as(userId), await openCryptoStore(store));
+  opened.push(e);
+  const gen = vi.spyOn(pqc, 'masterGenerate');
+  const p = await e.prepareIdentity();
+  const seed = gen.mock.results[0].value.seed as string;
+  gen.mockRestore();
+  await p.commit();
+  return { e, seed, store };
+}
+
+const record = (server: FakeKeyServer, e: CryptoEngine) => server.devices.get(e.userId)!.get(e.deviceId)!;
+
+/** What e's device carried before E7: a v2 cross-signature and no X-Wing key. */
+function legacy(server: FakeKeyServer, e: CryptoEngine, seed: string): void {
+  const d = record(server, e);
+  delete d.xwing_key;
+  d.master_signature = pqc.signDevice(seed, TENANT, e.userId, e.deviceId, e.curve25519, e.ed25519);
+}
+
+const post = (roomId: string, sender: CryptoEngine, body: string): SealedMessage => ({ id: `m_${n++}`, room_id: roomId, sender_id: sender.userId, body });
+const mailTo = (server: FakeKeyServer, e: CryptoEngine) => (server.mail.get(`${e.userId}\n${e.deviceId}`) ?? []).length;
+
+async function read(reader: CryptoEngine, m: SealedMessage): Promise<string> {
+  await reader.receive();
+  const r = await reader.decrypt(m);
+  return r.state === 'decrypted' ? r.inner.body : r.state;
+}
+
+describe('post-quantum room keys (E7)', () => {
+  it('cross-signs every device with its X-Wing key', async () => {
+    const server = new FakeKeyServer();
+    const { e: alice } = await person(server, 'u_alice');
+    const d = record(server, alice);
+    expect(d.xwing_key).toBe(alice.xwing);
+    expect(pqc.verifyDeviceV3(server.masters.get('u_alice')!.master_key, TENANT, 'u_alice', alice.deviceId, alice.curve25519, alice.ed25519, alice.xwing, d.master_signature!)).toBe(true);
+  });
+
+  it('seals the room key to the recipient’s X-Wing key: its Olm keys alone do not open it', async () => {
+    const server = new FakeKeyServer();
+    const { e: alice } = await person(server, 'u_alice');
+    const { e: bob, store: bobStore } = await person(server, 'u_bob');
+    server.join('r', 'u_alice', 'u_bob');
+    const m1 = post('r', alice, await alice.encrypt('r', { type: 'text', body: 'one' }));
+    expect(await read(bob, m1)).toBe('one');
+
+    // A second room's key, read by someone holding all of Bob's Olm state but not his X-Wing
+    // key (as after a later break of X25519): it stays sealed.
+    server.join('r2', 'u_alice', 'u_bob');
+    const m2 = post('r2', alice, await alice.encrypt('r2', { type: 'text', body: 'two' }));
+    const store = await openCryptoStore(bobStore);
+    await store.write([], ['xwing']);
+    store.close();
+    expect(await read(bob, m2)).toBe('waiting');
+  });
+
+  it('gives a device listed without its X-Wing key, or with another, no room key', async () => {
+    const server = new FakeKeyServer();
+    const { e: alice } = await person(server, 'u_alice');
+    const { e: bob } = await person(server, 'u_bob');
+    server.join('r', 'u_alice', 'u_bob');
+    delete record(server, bob).xwing_key;
+    await alice.encrypt('r', { type: 'text', body: 'stripped' });
+    expect(mailTo(server, bob)).toBe(0);
+    record(server, bob).xwing_key = pqc.xwingGenerate().public;
+    await alice.encrypt('r', { type: 'text', body: 'swapped' });
+    expect(mailTo(server, bob)).toBe(0);
+  });
+
+  it('never downgrades a device once seen with its X-Wing key, even to its valid older signature', async () => {
+    const server = new FakeKeyServer();
+    const { e: alice } = await person(server, 'u_alice');
+    const { e: bob, seed } = await person(server, 'u_bob');
+    server.join('r', 'u_alice', 'u_bob');
+    await alice.encrypt('r', { type: 'text', body: 'sealed' });
+    expect(mailTo(server, bob)).toBe(1);
+    legacy(server, bob, seed);
+    server.mail.clear();
+    await alice.memberLeft('r');
+    await alice.encrypt('r', { type: 'text', body: 'downgraded' });
+    expect(mailTo(server, bob)).toBe(0);
+  });
+
+  it('still shares over Olm alone with a device from before E7, and rotates once it gains a key', async () => {
+    const server = new FakeKeyServer();
+    const { e: alice } = await person(server, 'u_alice');
+    const { e: bob, seed, store: bobStore } = await person(server, 'u_bob');
+    server.join('r', 'u_alice', 'u_bob');
+    legacy(server, bob, seed);
+    const m1 = post('r', alice, await alice.encrypt('r', { type: 'text', body: 'legacy' }));
+    // Its X-Wing key is not needed for a v1 room key.
+    const store = await openCryptoStore(bobStore);
+    const xw = await store.get('xwing');
+    await store.write([], ['xwing']);
+    expect(await read(bob, m1)).toBe('legacy');
+    // The device signs itself again, with its key, at its next status check (as a device
+    // signed before E7 does), and the next message goes out under a new, sealed session.
+    await store.write([['xwing', xw], ['identity:signed', { version: 1, device_id: bob.deviceId }]]);
+    store.close();
+    await bob.identityStatus();
+    expect(record(server, bob).xwing_key).toBe(bob.xwing);
+    const m2 = post('r', alice, await alice.encrypt('r', { type: 'text', body: 'sealed now' }));
+    expect(parseEnvelope(m2.body)!.session_id).not.toBe(parseEnvelope(m1.body)!.session_id);
+    expect(await read(bob, m2)).toBe('sealed now');
+  });
+});
