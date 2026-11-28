@@ -160,6 +160,13 @@ func poolLoop(ctx context.Context, refresh func(context.Context, time.Time) erro
 	}
 }
 
+// tenancyPollEvery is how often KyIdentity's org list is read: KyIdentity sends apps no org
+// lifecycle webhook, so this bounds how long a suspended org keeps its sessions (fsn1 S6).
+const tenancyPollEvery = 10 * time.Second
+
+// tenancyFullSyncTimeout bounds the daily full read, which holds the lease for 3x as long.
+const tenancyFullSyncTimeout = 5 * time.Minute
+
 // leasedLoop runs job every interval on the replica holding its lease (multi mode). run gets a
 // held func that renews the lease, for jobs that must stop between batches once it is lost.
 func leasedLoop(ctx context.Context, job string, every time.Duration, gate jobGate, run func(ctx context.Context, held func() bool) error, done chan<- struct{}) {

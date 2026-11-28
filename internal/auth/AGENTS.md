@@ -16,6 +16,9 @@ Owns session issuance and verification, TOTP token generation/validation, recove
 - `CookieName(base, cfg)` adds the `__Host-` prefix when `CookieSecure` is on and `CookieDomain` is empty (browsers accept it only on a Secure, host-only, `Path=/` cookie); the session manager sets, reads and clears the session and CSRF cookies only under that name (`SessionManager.HasSessionCookie`, `SessionManager.ValidateCSRF`).
 - `GenerateTOTPSecret`, `GenerateTOTPURL` and `GenerateRecoveryCodes` back the console's TOTP enrolment (`internal/api` `totp_handlers.go`).
 - Session authentication rejects inactive accounts and deletes their presented session.
+- With `SetOrgCheck` (multi mode only), a session or bot token whose user's org is not active
+  fails with `ErrOrgInactive`; the session is kept (tenancy sync revokes it). A lookup error
+  refuses with that error, never with `ErrOrgInactive`.
 - PoW solutions must carry unexpired server-signed challenge metadata, and `PoWSpender` accepts each challenge once: in memory, or, with `Shared` set (multi mode), in the database every replica reads; a `Shared` error refuses.
 - Password verification creates a five-minute opaque MFA transaction; MFA endpoints never accept a user ID and consume the transaction once.
 - Single-use recovery codes are invalidated immediately upon redemption.

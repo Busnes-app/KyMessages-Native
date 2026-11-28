@@ -147,6 +147,12 @@ When the user requests a durable behavior change, record it here or in the relev
 - Cells (KyIdentity C1–C5, K22 §6.2): multi mode requires `KY_CELLS` (≤32 home-region slugs; `KY_REGION` is refused) and writes it to `served_cells` at every start. Directory readiness, which every way in requires, also requires the org snapshot's `home_region` to be a served cell; the listing never creates another cell's org and suspends one already present. The staff org is served by every cell. S3 object keys start `cells/<home_region>/`. No database or schema per org.
 - Hosted multi mode requires S3-compatible object storage only; there is no disk-volume fallback.
   Org-layout disk constructors are internal migration/isolation fixtures while startup is gated.
+- Org suspension (fsn1 S6): KyIdentity sends apps no `org.*` webhook, so the leased
+  `tenancy_sync` job reads the org list every 10 s (`tenancyPollEvery`; the daily full read
+  gets its own 5-minute lease and deadline). In multi mode `AuthenticateRequest` refuses a
+  session or bot token of an org that is not active (`auth.ErrOrgInactive`, 403), a live
+  socket's per-ping check closes it, and push skips the org (`ListPushRecipients`); the sync then ends its sessions,
+  sockets, calls and bot tokens. Resume: members sign in again; owners reissue bot tokens.
 - Only `KY_TENANCY_MODE=single` (default) can start until the final tenancy build phase.
   Preserve the first-boot `tenancy.mode` database lock, including on refused startup.
   Exercise the multi-tenant contracts below through internal constructors. Product contract: [docs/PRODUCT.md](docs/PRODUCT.md).
