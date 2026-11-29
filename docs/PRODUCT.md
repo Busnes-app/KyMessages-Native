@@ -195,6 +195,14 @@ archived under `docs/superpowers/`.
 - Call recording or third-party hosted calling SaaS.
 
 
+## Planned hosted bots
+
+[D16](superpowers/specs/2026-11-29-member-owned-bots-design.md) requires member-owned
+bots paired as encrypted devices before hosted launch. The verified customer account
+holder manages their org's bots and raises its default caps (5 per member and 50 per org)
+through the customer portal, without administrator access. Self-hosted bot creation is
+unchanged.
+
 ## Planned guest-meeting qualification
 
 Owner-approved hosted suite priority 3 (2026-11-23), after critical tenancy, isolation,
