@@ -19,7 +19,8 @@ self.addEventListener('activate', (event) => {
     caches.keys().then((keys) => {
       return Promise.all(
         keys.map((key) => {
-          if (key !== CACHE_NAME) {
+          // kym-prefs holds the user's notification choice (D11), not a stale shell.
+          if (key !== CACHE_NAME && key !== 'kym-prefs') {
             return caches.delete(key);
           }
         })
@@ -86,7 +87,10 @@ self.addEventListener('push', (event) => {
   }
   const kind = payload.kind === 'call' ? 'call' : 'message';
   const roomId = typeof payload.room_id === 'string' ? payload.room_id : '';
-  const baseTitle = typeof payload.title === 'string' && payload.title.trim() ? payload.title.trim() : 'KyMessages';
+  // D11: the title is built here from the sender alone, never taken from payload.title (an older
+  // server put the room's name in it). The room's name is added only by the user's choice.
+  const sender = typeof payload.sender_name === 'string' ? payload.sender_name.trim().slice(0, 100) : '';
+  const baseTitle = kind === 'call' ? (sender ? `Incoming call from ${sender}` : 'Incoming call') : sender || 'New message';
   const roomName = typeof payload.room_name === 'string' ? payload.room_name.trim().slice(0, 100) : '';
   const body = typeof payload.body === 'string' && payload.body.trim() ? payload.body.trim() : 'New message';
   const targetUrl = sanitizeRelativeUrl(payload.url || (roomId ? `/#room=${encodeURIComponent(roomId)}` : '/'));
@@ -111,7 +115,7 @@ self.addEventListener('push', (event) => {
 
     // D11: the room's name only by the user's choice on this browser (src/chat/push.ts).
     let title = baseTitle;
-    if (roomName && (await roomTitlesChosen())) title = kind === 'call' ? `Incoming call in #${roomName}` : `${baseTitle} in #${roomName}`;
+    if (roomName && (await roomTitlesChosen())) title = `${baseTitle} in #${roomName}`;
     await self.registration.showNotification(title, {
       body,
       icon: '/app-icon-192.png',

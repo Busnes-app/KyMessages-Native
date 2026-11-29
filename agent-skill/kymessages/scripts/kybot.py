@@ -675,7 +675,13 @@ class Bot:
         if k.get("device_id") != sender["device_id"] or not isinstance(k.get("room_id"), str) or not isinstance(k.get("session_id"), str):
             raise ValueError("malformed room key")
         # As the browser (Daybreak DB-M1): both ends must be members of the key's room.
-        members = [x["user_id"] for x in self.s.call("GET", f"/api/v1/rooms/{urllib.parse.quote(k['room_id'])}").get("members", [])]
+        try:
+            room = self.s.call("GET", f"/api/v1/rooms/{urllib.parse.quote(k['room_id'])}")
+        except SystemExit as e:  # a room this bot is not in answers 404: refused, not retried
+            if ": HTTP 404 " in str(e) or ": HTTP 403 " in str(e):
+                raise ValueError("room key from outside its room") from None
+            raise
+        members = [x["user_id"] for x in room.get("members", [])]
         if sender["user_id"] not in members or self.user_id not in members:
             raise ValueError("room key from outside its room")
         if p["type"] == ROOM_KEY_TYPE_V2:
