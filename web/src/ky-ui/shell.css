@@ -176,7 +176,8 @@
   cursor: pointer;
 }
 .ky-auth-link:hover { color: var(--ink-strong, var(--ky-ink-strong)); }
-.ky-auth-help {
+.ky-auth-help,
+.ky-auth-legal {
   margin: var(--ky-space-3) 0 0;
   color: var(--ink, var(--ky-ink));
   font-size: var(--ky-type-meta);
@@ -184,6 +185,7 @@
   text-align: center;
   text-wrap: balance;
 }
+.ky-auth-legal { margin-top: var(--ky-space-4); }
 
 /* ---------- App frame: sidebar, brand, navigation, content ---------- */
 .ky-app {
