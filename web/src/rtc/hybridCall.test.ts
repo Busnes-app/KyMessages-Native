@@ -706,11 +706,12 @@ describe('HybridCallController call encryption (E6)', () => {
     const guest = { ...peer, peer_id: 'z-guest', user_id: 'guest_1', is_guest: true };
     const e2ee = { deviceId: 'DEV_LOCAL_1', seal: vi.fn(async () => 'sealed'), open: vi.fn() };
     const snapshots: Array<{ encryption: string; consent?: string }> = [];
+    const ended = vi.fn();
     const controller = new HybridCallController({ localUserId: 'local', localDisplayName: 'Local', isGuest: false, e2ee,
-      socket: () => socket, onChange: (s) => snapshots.push(s) });
+      socket: () => socket, onChange: (s) => snapshots.push(s), onEnded: ended });
     const response: CallJoinResponse = { call_id: 'c', room_id: 'r', peer_id: 'a-self', mode: 'p2p_mesh',
       epoch: 1, sfu_sticky: false, ice_servers: [], peers: answerer ? [self, { ...peer, peer_id: '0-carol', user_id: 'u_carol' }] : [self, bob, guest] };
-    return { controller, response, PeerConnection, transforms, sendCallSignal, snapshots };
+    return { controller, response, PeerConnection, transforms, sendCallSignal, snapshots, ended };
   }
 
   it('puts every member link behind the frame cipher and asks only members for keys', async () => {
@@ -827,6 +828,22 @@ describe('HybridCallController call encryption (E6)', () => {
     expect(mockConnect).toHaveBeenCalledTimes(1);
     expect(t.snapshots.at(-1)?.consent).toBeUndefined();
     t.controller.dispose();
+  });
+
+  it('ends a relayed call when the server replaces its call ID', async () => {
+    const t = setup();
+    const peers = t.response.peers.filter((p) => !p.is_guest);
+    const sfu = { ...t.response, peers, mode: 'sfu_livekit' as const, livekit_url: 'wss://lk.example.test', livekit_token: 'tok' };
+    await t.controller.start(sfu, { audio: false, video: false, protectIp: false });
+    await t.controller.allowWithoutE2EE();
+    expect(mockConnect).toHaveBeenCalledTimes(1);
+    t.controller.handleCallState({ call_id: 'c2', room_id: 'r', mode: 'sfu_livekit', epoch: 1, sfu_sticky: false, active: true, peers });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(mockDisconnect).toHaveBeenCalled();
+    // Ended: the new call's answer can never come from the old one.
+    await t.controller.allowWithoutE2EE();
+    expect(mockConnect).toHaveBeenCalledTimes(1);
+    expect(t.ended).toHaveBeenCalledTimes(1);
   });
 
   it('never carries a choice to another call', async () => {
