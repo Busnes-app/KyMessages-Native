@@ -337,3 +337,28 @@ func TestE2EEToDeviceCapHoldsUnderConcurrency(t *testing.T) {
 		t.Fatalf("a batch past the byte cap = %v", err)
 	}
 }
+
+// Reviewer P2 on #78: stored content counts in bytes, so multibyte text cannot pass the byte cap
+// in sequential batches.
+func TestE2EEToDeviceByteCapCountsBytes(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	e2eeUser(t, st, "u-a")
+	e2eeUser(t, st, "u-b")
+	k := st.E2EE()
+	for _, d := range []*store.E2EEDevice{device("u-a", "A1", "t1"), device("u-b", "B1", "t1")} {
+		if err := k.UpsertDevice(ctx, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	one := func(content string) error {
+		return k.SendToDeviceCapped(ctx, []store.E2EEToDevice{{TenantID: "t1", RecipientUserID: "u-b", RecipientDeviceID: "B1", SenderUserID: "u-a", SenderDeviceID: "A1", Type: "olm.v1", Content: content}}, 100, 100)
+	}
+	multi := strings.Repeat("é", 30) // 30 characters, 60 bytes
+	if err := one(multi); err != nil {
+		t.Fatal(err)
+	}
+	if err := one(multi); !errors.Is(err, store.ErrMailboxFull) {
+		t.Fatalf("120 stored-plus-new bytes against a cap of 100 = %v", err)
+	}
+}

@@ -266,10 +266,15 @@ func (s *e2eeStore) checkMailCapsTx(ctx context.Context, tx *sql.Tx, msgs []E2EE
 	} else if _, err := tx.ExecContext(ctx, `UPDATE tenants SET id = id WHERE id = ?`, msgs[0].TenantID); err != nil {
 		return err
 	}
+	// Bytes, as the batch counts them: LENGTH would count characters.
+	size := "LENGTH(CAST(content AS BLOB))"
+	if s.store.driver == "postgres" {
+		size = "OCTET_LENGTH(content)"
+	}
 	for _, k := range keys {
 		var n int
 		var b int64
-		if err := tx.QueryRowContext(ctx, s.store.rebind(`SELECT COUNT(*), COALESCE(SUM(LENGTH(content)), 0) FROM e2ee_to_device
+		if err := tx.QueryRowContext(ctx, s.store.rebind(`SELECT COUNT(*), COALESCE(SUM(`+size+`), 0) FROM e2ee_to_device
 			WHERE recipient_user = ? AND recipient_device = ? AND sender_user = ?`), k[1], k[2], k[0]).Scan(&n, &b); err != nil {
 			return err
 		}
