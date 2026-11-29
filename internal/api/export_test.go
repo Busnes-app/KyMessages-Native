@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"github.com/Busnes-app/ky_server_base/internal/blobs"
+	"github.com/Busnes-app/ky_server_base/internal/push"
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/store"
@@ -58,4 +59,9 @@ func ChatSessionCheckForTest(s *Server, ctx context.Context, userID, sessionHash
 // DispatchMessagePushForTest fans out one message's Web Push synchronously. Test-only.
 func DispatchMessagePushForTest(s *Server, ctx context.Context, tenantID, roomID string, msg *store.Message) {
 	s.dispatchMessagePush(ctx, tenantID, roomID, msg)
+}
+
+// PushPayloadsForTest returns the message and call notifications for room. Test-only.
+func PushPayloadsForTest(room *store.Room, sender string) (push.Payload, push.Payload) {
+	return messagePushPayload(room, sender), callPushPayload(room, sender)
 }

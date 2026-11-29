@@ -666,3 +666,21 @@ func TestPushEndpointTransferRequiresBothKeys(t *testing.T) {
 		})
 	}
 }
+
+// D11: a notification's title and body never name the room; only the payload carries it, for
+// the service worker to show by the user's choice.
+func TestPushTitlesNameNoRoom(t *testing.T) {
+	room := &store.Room{ID: "rm_d11", Kind: store.RoomKindChannel, Name: "Project Nightjar"}
+	msg, call := api.PushPayloadsForTest(room, "Alice")
+	for _, p := range []push.Payload{msg, call} {
+		if strings.Contains(p.Title+p.Body, "Nightjar") {
+			t.Fatalf("notification text names the room: %+v", p)
+		}
+		if p.RoomName != "Project Nightjar" || p.RoomID != "rm_d11" {
+			t.Fatalf("payload lost the room for an opted-in worker: %+v", p)
+		}
+	}
+	if msg.Title != "Alice" || call.Title != "Incoming call from Alice" {
+		t.Fatalf("titles = %q, %q", msg.Title, call.Title)
+	}
+}

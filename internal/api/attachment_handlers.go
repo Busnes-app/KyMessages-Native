@@ -628,14 +628,16 @@ func (s *Server) relocateFlatBlobs(ctx context.Context) error {
 // blobs (an upload that committed meanwhile) go too, and a last disconnect catches a call joined
 // in between. A failure part way leaves rows naming every blob still there, and the retried
 // delivery finishes the job.
-func (s *Server) eraseUser(ctx context.Context, user *store.User, revoke func(context.Context, string)) error {
+func (s *Server) eraseUser(ctx context.Context, user *store.User, revoke func(context.Context, string) error) error {
 	if err := s.store.Chat().DeactivateForErasure(ctx, user.OrgID, user.ID); err != nil {
 		return err
 	}
 	if err := s.store.Sessions().DeleteUserSessions(ctx, user.ID); err != nil {
 		return err
 	}
-	revoke(ctx, user.ID)
+	if err := revoke(ctx, user.ID); err != nil {
+		return err
+	}
 	refs, err := s.store.Chat().ErasureBlobs(ctx, user.OrgID, user.ID)
 	if err != nil {
 		return err
@@ -647,7 +649,9 @@ func (s *Server) eraseUser(ctx context.Context, user *store.User, revoke func(co
 	if err != nil {
 		return err
 	}
-	revoke(ctx, user.ID)
+	if err := revoke(ctx, user.ID); err != nil {
+		return err
+	}
 	// EraseUser queued these; a failure here leaves them for the attachment sweep.
 	if err := s.deleteBlobs(late); err != nil {
 		return err

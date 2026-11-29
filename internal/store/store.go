@@ -111,6 +111,9 @@ type E2EEStore interface {
 	// AckToDevice deletes exactly the named messages of a device, never one it was not shown.
 	AckToDevice(ctx context.Context, userID, deviceID string, ids []int64) error
 	PruneToDevice(ctx context.Context, before time.Time) error
+	// PendingMailFrom counts the unacknowledged mail, and its content bytes, that senderUserID
+	// has queued for one recipient device.
+	PendingMailFrom(ctx context.Context, senderUserID, recipientUserID, recipientDeviceID string) (count int, bytes int64, err error)
 
 	// GetMasterKey reads a user's master key record; ErrNotFound when there is none.
 	GetMasterKey(ctx context.Context, userID string) (*E2EEMasterKey, error)
@@ -519,6 +522,8 @@ type ChatStore interface {
 	GetRoom(ctx context.Context, tenantID, roomID string) (*Room, error)
 	ListUserRooms(ctx context.Context, tenantID, userID string) ([]*RoomSummary, error)
 	ListUserRoomIDs(ctx context.Context, tenantID, userID string) ([]string, error)
+	// SharesRoom reports whether users a and b are both members of some room of tenantID.
+	SharesRoom(ctx context.Context, tenantID, a, b string) (bool, error)
 	UpdateRoom(ctx context.Context, tenantID, roomID, name, topic string) (*Room, error)
 	CloseRoom(ctx context.Context, tenantID, roomID string) (*Room, error)
 

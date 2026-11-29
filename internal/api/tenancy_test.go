@@ -570,6 +570,10 @@ func TestMultiTenantDirectoryWebhookAndOrgLifecycle(t *testing.T) {
 		RoomID  string `json:"room_id"`
 	}
 	_ = json.Unmarshal(knockRec.Body.Bytes(), &knocked)
+	// D11: a guest never sees the channel's own name, only a generic title.
+	if strings.Contains(knockRec.Body.String(), "lifecycle-room") || !strings.Contains(knockRec.Body.String(), `"meeting_title":"Guest meeting"`) {
+		t.Fatalf("guest sees the channel's name: %s", knockRec.Body.String())
+	}
 	var guestSecret string
 	for _, c := range knockRec.Result().Cookies() {
 		if c.Name == "ky_guest_session" {
@@ -581,6 +585,21 @@ func TestMultiTenantDirectoryWebhookAndOrgLifecycle(t *testing.T) {
 	}
 	if rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+knocked.RoomID+"/lobby/"+knocked.GuestID+"/admit", evaTok, nil, nil); rec.Code != http.StatusOK {
 		t.Fatalf("admit guest = %d: %s", rec.Code, rec.Body.String())
+	}
+	// D6: hosted guest chat is off; even an admitted guest's text is refused and not stored.
+	guestPost := func(method, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "/api/meet/"+guestCreated.GuestToken+"/messages", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.AddCookie(&http.Cookie{Name: "ky_guest_session", Value: guestSecret})
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := guestPost(http.MethodPost, `{"body":"plaintext from a guest"}`); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), api.CodeE2EERequired) {
+		t.Fatalf("hosted guest post = %d %s, want 403 e2ee_required", rec.Code, rec.Body.String())
+	}
+	if rec := guestPost(http.MethodGet, ""); rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "plaintext from a guest") {
+		t.Fatalf("guest messages after a refused post = %d %s", rec.Code, rec.Body.String())
 	}
 	ts := httptest.NewServer(srv)
 	defer ts.Close()

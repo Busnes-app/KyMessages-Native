@@ -246,6 +246,10 @@ func (s *Server) dispatchMessagePush(ctx context.Context, tenantID, roomID strin
 	if s.push == nil || msg == nil || s.store == nil {
 		return
 	}
+	// M11: the same org-serving check as every other way in (pending revocation, directory).
+	if ok, err := s.isTenantActive(ctx, tenantID); err != nil || !ok {
+		return
+	}
 	room, err := s.store.Chat().GetRoom(ctx, tenantID, roomID)
 	if err != nil {
 		return
@@ -297,25 +301,7 @@ func (s *Server) dispatchMessagePush(ctx context.Context, tenantID, roomID strin
 		return
 	}
 
-	senderName := strings.TrimSpace(msg.SenderName)
-	if senderName == "" {
-		senderName = "Someone"
-	}
-	roomName := strings.TrimSpace(room.Name)
-	title := senderName
-	if room.Kind != store.RoomKindDM && roomName != "" {
-		title = senderName + " in #" + roomName
-	}
-
-	payload := push.Payload{
-		Kind:       "message",
-		RoomID:     roomID,
-		RoomName:   roomName,
-		SenderName: senderName,
-		Title:      title,
-		Body:       pushMessageBody,
-		URL:        "/#room=" + roomID,
-	}
+	payload := messagePushPayload(room, msg.SenderName)
 
 	dropped := 0
 	for _, sub := range subs {
@@ -339,9 +325,35 @@ func (s *Server) dispatchMessagePush(ctx context.Context, tenantID, roomID strin
 	}
 }
 
+// messagePushPayload is a message notification. D11: its title names no room; room_name rides
+// in the payload, which Web Push encrypts to the browser, and the service worker shows it only
+// if the user chose that.
+func messagePushPayload(room *store.Room, sender string) push.Payload {
+	sender = strings.TrimSpace(sender)
+	if sender == "" {
+		sender = "Someone"
+	}
+	return push.Payload{Kind: "message", RoomID: room.ID, RoomName: strings.TrimSpace(room.Name), SenderName: sender,
+		Title: sender, Body: pushMessageBody, URL: "/#room=" + room.ID}
+}
+
+// callPushPayload is an incoming-call notification; like a message's, its title names no room.
+func callPushPayload(room *store.Room, caller string) push.Payload {
+	caller = strings.TrimSpace(caller)
+	if caller == "" {
+		caller = "Someone"
+	}
+	return push.Payload{Kind: "call", RoomID: room.ID, RoomName: strings.TrimSpace(room.Name), SenderName: caller,
+		Title: "Incoming call from " + caller, Body: caller + " started a call", URL: "/#room=" + room.ID}
+}
+
 // dispatchCallPush sends high-urgency incoming call Web Push alerts to non-muted room members.
 func (s *Server) dispatchCallPush(ctx context.Context, tenantID, roomID, starterUserID, starterName string) {
 	if s.push == nil || s.store == nil {
+		return
+	}
+	// M11: the same org-serving check as every other way in (pending revocation, directory).
+	if ok, err := s.isTenantActive(ctx, tenantID); err != nil || !ok {
 		return
 	}
 	room, err := s.store.Chat().GetRoom(ctx, tenantID, roomID)
@@ -369,28 +381,7 @@ func (s *Server) dispatchCallPush(ctx context.Context, tenantID, roomID, starter
 		return
 	}
 
-	caller := strings.TrimSpace(starterName)
-	if caller == "" {
-		caller = "Someone"
-	}
-	roomName := strings.TrimSpace(room.Name)
-	title := "Incoming call"
-	body := caller + " started a call"
-	if room.Kind != store.RoomKindDM && roomName != "" {
-		title = "Incoming call in #" + roomName
-	} else {
-		title = "Incoming call from " + caller
-	}
-
-	payload := push.Payload{
-		Kind:       "call",
-		RoomID:     roomID,
-		RoomName:   roomName,
-		SenderName: caller,
-		Title:      title,
-		Body:       body,
-		URL:        "/#room=" + roomID,
-	}
+	payload := callPushPayload(room, starterName)
 
 	dropped := 0
 	for _, sub := range subs {

@@ -313,6 +313,7 @@ func TestE2EEDeviceCrossSignatureAndQuery(t *testing.T) {
 	srv, st, _ := newMultiTenantTestServer(t)
 	alice, aliceTok := createOrgUser(t, st, "usr_e3x_alice", "e3xalice", "user", orgA)
 	bob, bobTok := createOrgUser(t, st, "usr_e3x_bob", "e3xbob", "user", orgA)
+	shareRoom(t, st, orgA, alice.ID, bob.ID)
 	carol, carolTok := createOrgUser(t, st, "usr_e3x_carol", "e3xcarol", "user", orgB)
 	aliceID, bobID, carolID := newIdentity(t, orgA, alice.ID), newIdentity(t, orgA, bob.ID), newIdentity(t, orgB, carol.ID)
 	for _, c := range []struct {
@@ -1001,6 +1002,7 @@ func TestE2EEDeviceXWingKey(t *testing.T) {
 	srv, st, _ := newMultiTenantTestServer(t)
 	alice, aliceTok := createOrgUser(t, st, "usr_e7_alice", "e7alice", "user", orgA)
 	bob, bobTok := createOrgUser(t, st, "usr_e7_bob", "e7bob", "user", orgA)
+	shareRoom(t, st, orgA, alice.ID, bob.ID)
 	aliceID, bobID := newIdentity(t, orgA, alice.ID), newIdentity(t, orgA, bob.ID)
 	for _, c := range []struct {
 		tok string

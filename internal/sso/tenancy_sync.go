@@ -294,7 +294,9 @@ func (k *KyIdentityClient) revokeTenant(ctx context.Context, orgID string) error
 				failed = append(failed, err)
 			}
 			if k.onUserRevoked != nil {
-				k.onUserRevoked(ctx, u.ID)
+				if err := k.onUserRevoked(ctx, u.ID); err != nil {
+					failed = append(failed, err)
+				}
 			}
 		}
 		if len(users) == 0 || offset+len(users) >= total {

@@ -258,6 +258,14 @@ func (s *e2eeStore) AckToDevice(ctx context.Context, userID, deviceID string, id
 	return err
 }
 
+func (s *e2eeStore) PendingMailFrom(ctx context.Context, senderUserID, recipientUserID, recipientDeviceID string) (int, int64, error) {
+	var n int
+	var b int64
+	err := s.store.db.QueryRowContext(ctx, s.store.rebind(`SELECT COUNT(*), COALESCE(SUM(LENGTH(content)), 0) FROM e2ee_to_device
+		WHERE recipient_user = ? AND recipient_device = ? AND sender_user = ?`), recipientUserID, recipientDeviceID, senderUserID).Scan(&n, &b)
+	return n, b, err
+}
+
 func (s *e2eeStore) PruneToDevice(ctx context.Context, before time.Time) error {
 	_, err := s.store.db.ExecContext(ctx, s.store.rebind(`DELETE FROM e2ee_to_device WHERE created_at < ?`), before.Unix())
 	return err

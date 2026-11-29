@@ -250,8 +250,8 @@ func (l *LobbyManager) guestValidShared(isActive func(ctx context.Context, tenan
 		return false
 	}
 	if err != nil {
-		return true // an outage must not eject everyone, as for members
+		return false // fail closed: a guest is not a member (Daybreak DB-M6)
 	}
 	active, err := isActive(ctx, g.TenantID)
-	return err != nil || active
+	return err == nil && active
 }
