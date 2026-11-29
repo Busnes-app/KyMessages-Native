@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fails unless IMAGE holds a release build: its binary's build info names no kye2e tag, and a
+# Fails unless IMAGE holds a release build: its binary's build info names no kye2e or kyhosted tag, and a
 # complete multi-tenant configuration ends in the release refusal.
 # Usage: scripts/check-release-build.sh IMAGE
 set -euo pipefail
@@ -11,8 +11,8 @@ docker cp "$cid:/app/kymessages" "$work/kymessages"
 
 info=$(go version -m "$work/kymessages")
 grep -q $'^\tpath\t' <<<"$info" || { echo "no Go build info in $image" >&2; exit 1; }
-if grep -E $'^\tbuild\t-tags=' <<<"$info" | grep -qw kye2e; then
-  echo "$image was built with the kye2e tag:" >&2; grep -E $'^\tbuild\t-tags=' <<<"$info" >&2; exit 1
+if grep -E $'^\tbuild\t-tags=' <<<"$info" | grep -qwE 'kye2e|kyhosted'; then
+  echo "$image was built with the kye2e or kyhosted tag:" >&2; grep -E $'^\tbuild\t-tags=' <<<"$info" >&2; exit 1
 fi
 
 # Everything multi mode requires, with a .test issuer, so only the release gate can refuse it.

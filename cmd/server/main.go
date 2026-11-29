@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -30,7 +31,22 @@ import (
 // appVersion is what the capsule manifest records for this build.
 const appVersion = config.AppVersion
 
+// hostedCommands are the subcommands a hosted build runs besides the server. invalidate-grants
+// loads through config.LoadForMaintenance, which there refuses every mode but multi; the others
+// open, create or set up a single-tenant install.
+var hostedCommands = []string{"invalidate-grants", "version"}
+
+func checkHostedCommand(args []string) error {
+	if config.HostedBuild && len(args) > 0 && !slices.Contains(hostedCommands, args[0]) {
+		return fmt.Errorf("this is a hosted build: %q is not available", args[0])
+	}
+	return nil
+}
+
 func main() {
+	if err := checkHostedCommand(os.Args[1:]); err != nil {
+		log.Fatal(err)
+	}
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "apply-setup":

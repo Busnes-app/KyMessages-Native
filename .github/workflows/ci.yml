@@ -53,8 +53,9 @@ jobs:
       - name: Release gate names every CI job
         run: bash scripts/check-release-required.sh
 
-      # Only a -tags kye2e build may start in multi mode (internal/config/gate_kye2e.go).
-      - name: kye2e tag stays out of release builds
+      # Only a -tags kye2e or -tags kyhosted build may start in multi mode (internal/config/gate_*.go).
+      # The script also vets and tests the hosted gate and checks both tags together do not compile.
+      - name: kye2e and kyhosted tags stay out of release builds
         run: bash scripts/check-build-tags.sh
 
       - name: Post-quantum hybrid TLS guard
@@ -365,7 +366,7 @@ jobs:
           go-version-file: go.mod
           cache: false
 
-      - name: Image is a release build (no kye2e tag, refuses multi mode)
+      - name: Image is a release build (no kye2e or kyhosted tag, refuses multi mode)
         run: bash scripts/check-release-build.sh kymessages:ci
 
       - name: Container serves the app

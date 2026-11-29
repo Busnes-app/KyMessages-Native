@@ -231,7 +231,7 @@ When the user requests a durable behavior change, record it here or in the relev
 ## Verification
 
 CI (`.github/workflows/ci.yml`) runs on every push and pull request:
-- `make lint` equivalent: gofmt, `go vet`, `go mod tidy`/`verify`, and `scripts/check-compose-proxy.sh`, and `scripts/check-release-required.sh` (every CI job is in the release workflow's `REQUIRED` list), and `scripts/check-build-tags.sh` (the `kye2e` tag only in `internal/config/gate_*.go`; no build tags in release build inputs), and `scripts/check-pqc-tls.sh` (no `CurvePreferences` in non-test Go code, no `tlsmlkem` overrides outside tests/docs, and `TestOutboundPQTLS` passes normally and under `GODEBUG=fips140=on`)
+- `make lint` equivalent: gofmt, `go vet`, `go mod tidy`/`verify`, and `scripts/check-compose-proxy.sh`, and `scripts/check-release-required.sh` (every CI job is in the release workflow's `REQUIRED` list), and `scripts/check-build-tags.sh` (the `kye2e` and `kyhosted` tags only in the gate files and their tests; no build tags in release build inputs; the hosted gate vetted and tested; `-tags kye2e,kyhosted` does not compile), and `scripts/check-pqc-tls.sh` (no `CurvePreferences` in non-test Go code, no `tlsmlkem` overrides outside tests/docs, and `TestOutboundPQTLS` passes normally and under `GODEBUG=fips140=on`)
 - `go test -race` with coverage on SQLite, and the same suite against PostgreSQL 18 (30-minute package budgets for the full API integration suite)
 - Bounded fuzzing (`go test -fuzz=… -fuzztime=Nx`, one step per target) of `FuzzClientIP`,
   `FuzzParseTrustedProxies`, `FuzzValidateName` and `FuzzNormalizePNG`; a crasher kept under
@@ -246,7 +246,7 @@ CI (`.github/workflows/ci.yml`) runs on every push and pull request:
   shutdown. Time injection changes only its scratch database's last-attempt row.
   No live identity or recovery destination is contacted. CI's smoke job runs it.
 - `scripts/smoke-test.sh`: runs the built binary and asserts CLI, auth, session, and SPA behavior
-- Docker image build and container HTTP check; `scripts/check-release-build.sh` proves the image's binary has no `kye2e` tag and refuses a complete multi config (the release workflow runs it before pushing)
+- Docker image build and container HTTP check; `scripts/check-release-build.sh` proves the image's binary has no `kye2e` or `kyhosted` tag and refuses a complete multi config (the release workflow runs it before pushing)
 - Chromium and Firefox regressions against the built server: production CSP/worker, themes, responsive layout, sign-in landing in chat with Settings reached from its rail, the Create channel modal, the chat modals and their teammate and search pickers by keyboard, proof-of-work sign-in on a second server, and the Health, Audit (with Directory & SCIM reached from it by keyboard), Overview, Backup and Settings branding (rename by keyboard, logo upload and resets) pages; these checks remain release gates.
 - Container builds use `npm ci`. CI builds/runs `kymessages:ci` and publishes nothing.
   `.github/workflows/release-image.yml` is the only publisher: on a published release `vX.Y.Z`

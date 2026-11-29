@@ -1,0 +1,89 @@
+//go:build kyhosted
+
+package config_test
+
+import (
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/Busnes-app/ky_server_base/internal/config"
+)
+
+// wantMultiTenantBuild is set by build tag, not read from the gate, so editing a gate file fails.
+// Under kyhosted only TestHostedBuild* run (scripts/check-build-tags.sh).
+const wantMultiTenantBuild = true
+
+// The hosted build has no single-tenant mode: unset, empty, single or anything else stops it.
+func TestHostedBuildMode(t *testing.T) {
+	const want = "this is a hosted build: KY_TENANCY_MODE=multi is required"
+	for _, mode := range []string{"unset", "", "single", "Multi", "multi ", "bogus"} {
+		t.Run(mode, func(t *testing.T) {
+			completeMultiEnv(t)
+			t.Setenv("KY_KYIDENTITY_ISSUER", "https://id.zentri.me")
+			t.Setenv("KY_TENANCY_MODE", mode)
+			if mode == "unset" {
+				os.Unsetenv("KY_TENANCY_MODE")
+			}
+			if _, err := config.LoadFromEnv(); err == nil || err.Error() != want {
+				t.Errorf("LoadFromEnv: got %v, want %q", err, want)
+			}
+			if _, err := config.LoadForMaintenance(); err == nil || err.Error() != want {
+				t.Errorf("LoadForMaintenance: got %v, want %q", err, want)
+			}
+		})
+	}
+}
+
+// The hosted build serves exactly the compiled-in issuer hosts, nothing near them.
+func TestHostedBuildIssuer(t *testing.T) {
+	for issuer, ok := range map[string]bool{
+		"https://id.zentri.me":             true,
+		"https://id.zentri.me/":            true,
+		"https://ID.Zentri.ME":             true,
+		"https://id.staging.zentri.me":     true,
+		"":                                 false,
+		"https://id.e2e.test":              false,
+		"https://id.example.com":           false,
+		"https://zentri.me":                false,
+		"https://evil.id.zentri.me":        false,
+		"https://id.zentri.me.example.com": false,
+		"https://id.zentri.me:8443":        false,
+		"https://id.zentri.me:443":         false,
+		"http://id.zentri.me":              false,
+		"https://user@id.zentri.me":        false,
+		"https://id.zentri.me/realm":       false,
+		"https://id.zentri.me?x=1":         false,
+		"https://id.zentri.me#x":           false,
+		"://bad":                           false,
+	} {
+		t.Run(issuer, func(t *testing.T) {
+			completeMultiEnv(t)
+			t.Setenv("KY_KYIDENTITY_ISSUER", issuer)
+			cfg, err := config.LoadFromEnv()
+			if ok && (err != nil || !cfg.Tenancy.IsMultiTenant()) {
+				t.Fatalf("err = %v, want a multi-tenant config", err)
+			}
+			if !ok && (err == nil || !strings.Contains(err.Error(), "this is a hosted build: the issuer must be https://id.zentri.me or https://id.staging.zentri.me")) {
+				t.Fatalf("err = %v, want the hosted issuer refusal", err)
+			}
+		})
+	}
+}
+
+// kyhosted lifts only the release refusal: every other multi requirement still holds.
+func TestHostedBuildKeepsMultiChecks(t *testing.T) {
+	completeMultiEnv(t)
+	t.Setenv("KY_KYIDENTITY_ISSUER", "https://id.zentri.me")
+	t.Setenv("KY_CELLS", "")
+	if _, err := config.LoadFromEnv(); err == nil {
+		t.Fatal("hosted build started without KY_CELLS")
+	}
+	t.Setenv("KY_CELLS", "e2e-1")
+	for _, k := range []string{"ENDPOINT", "REGION", "BUCKET", "ACCESS_KEY", "SECRET", "SEAL_KEY_FILE"} {
+		t.Setenv("KY_ATTACHMENTS_S3_"+k, "")
+	}
+	if _, err := config.LoadFromEnv(); err == nil || err.Error() != "KY_TENANCY_MODE=multi requires object storage (KY_ATTACHMENTS_S3_*)" {
+		t.Fatalf("err = %v, want the object storage requirement", err)
+	}
+}

@@ -285,12 +285,18 @@ var ErrMultiTenantRelease = errors.New("KY_TENANCY_MODE=multi: multi-tenant mode
 
 // LoadFromEnv initializes a Config struct populated from environment variables with sensible defaults.
 func LoadFromEnv() (*Config, error) {
-	mode := strings.ToLower(getEnv("KY_TENANCY_MODE", TenancySingle))
+	mode, err := tenancyMode()
+	if err != nil {
+		return nil, err
+	}
 	if mode != TenancySingle && mode != TenancyMulti {
 		return nil, fmt.Errorf("KY_TENANCY_MODE: only single is available in this release, got %q", mode)
 	}
+	if HostedBuild && !hostedIssuer(getEnv("KY_KYIDENTITY_ISSUER", "")) {
+		return nil, errors.New("KY_KYIDENTITY_ISSUER: this is a hosted build: the issuer must be https://" + strings.Join(hostedIssuerHosts, " or https://"))
+	}
 	// A test build must never take tokens from a real issuer (RFC 2606 reserves .test).
-	if multiTenantBuild && !testIssuer(getEnv("KY_KYIDENTITY_ISSUER", "")) {
+	if multiTenantBuild && !HostedBuild && !testIssuer(getEnv("KY_KYIDENTITY_ISSUER", "")) {
 		return nil, errors.New("KY_KYIDENTITY_ISSUER: this test build accepts only an https issuer under .test")
 	}
 	if mode == TenancySingle {
@@ -311,6 +317,15 @@ func LoadFromEnv() (*Config, error) {
 	return cfg, nil
 }
 
+// tenancyMode reads KY_TENANCY_MODE. A hosted build has no single-tenant default to fall back
+// to (ky-kubernetes docs/HOSTED-BUILD.md), so it takes exactly multi.
+func tenancyMode() (string, error) {
+	if HostedBuild && os.Getenv("KY_TENANCY_MODE") != TenancyMulti {
+		return "", errors.New("this is a hosted build: KY_TENANCY_MODE=multi is required")
+	}
+	return strings.ToLower(getEnv("KY_TENANCY_MODE", TenancySingle)), nil
+}
+
 func testIssuer(raw string) bool {
 	u, err := url.Parse(raw)
 	return err == nil && u.Scheme == "https" && strings.HasSuffix(strings.ToLower(u.Hostname()), ".test")
@@ -319,7 +334,11 @@ func testIssuer(raw string) bool {
 // LoadForMaintenance reads deployment configuration for offline grant invalidation only.
 // Server startup must use LoadFromEnv, which retains the multi-tenant release gate.
 func LoadForMaintenance() (*Config, error) {
-	return loadFromEnv(strings.ToLower(getEnv("KY_TENANCY_MODE", TenancySingle)))
+	mode, err := tenancyMode()
+	if err != nil {
+		return nil, err
+	}
+	return loadFromEnv(mode)
 }
 
 func loadFromEnv(tenancyMode string) (*Config, error) {
