@@ -516,6 +516,9 @@ export async function updateAdminMediaPolicy(policy: MediaPolicyConfig): Promise
 // Confined External Guest API (/api/meet/{token}...)
 // ---------------------------------------------------------------------
 
+/** The server keeps guest chat off (owner D6, hosted): the composer goes. */
+export class GuestChatOff extends Error {}
+
 async function guestJSON(input: string, init: RequestInit = {}, fallback = 'Request failed'): Promise<unknown> {
   const headers = new Headers(init.headers);
   if (init.body && !headers.has('Content-Type')) {
@@ -523,7 +526,9 @@ async function guestJSON(input: string, init: RequestInit = {}, fallback = 'Requ
   }
   const res = await fetch(input, { credentials: 'same-origin', ...init, headers });
   if (!res.ok) {
-    throw new Error(await errorMessage(res, fallback));
+    const code = res.status === 403 ? ((await res.clone().json().catch(() => null)) as { code?: unknown } | null)?.code : undefined;
+    const message = await errorMessage(res, fallback);
+    throw code === 'e2ee_required' ? new GuestChatOff(message) : new Error(message);
   }
   return res.json();
 }

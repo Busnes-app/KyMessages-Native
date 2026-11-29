@@ -10,11 +10,26 @@ import {
 import { formatTime, initialsFor, isBotSender, isGuestSender, isWebhookSender } from '../../chat/state';
 import { sealedIds, type FileDescriptor, type Provenance, type SealedFile } from '../../crypto/attachments';
 import { SealedFiles } from './Attachments';
+import { cutover } from '../../chat/cutover';
 
 const WAITING_TEXT = "Waiting for this message's key";
 
+const INSERTED_TEXT = 'Unverified message inserted by the server';
+
+/**
+ * KM-2 H2: whether the server, not the named member, wrote this message: no encoding at all, or
+ * member plaintext after the room's pinned first encrypted message.
+ */
+export function insertedByServer(msg: ChatMessage): boolean {
+  if (msg.unlabelled) return true;
+  if (msg.encoding !== 'plain_v1' || isBotSender(msg.sender_id) || isGuestSender(msg.sender_id) || isWebhookSender(msg.sender_id)) return false;
+  const at = cutover(msg.room_id);
+  return at !== undefined && msg.seq > at;
+}
+
 /** Why a message is not end-to-end encrypted, or nothing when it is (or is a system event). */
 export function plaintextLabel(msg: ChatMessage): string | null {
+  if (insertedByServer(msg)) return INSERTED_TEXT;
   if (msg.encoding !== 'plain_v1') return null;
   if (isBotSender(msg.sender_id)) return 'Not encrypted (bot)';
   if (isGuestSender(msg.sender_id)) return 'Not encrypted (guest)';
@@ -219,7 +234,8 @@ export const MessageRow: React.FC<MessageRowProps> = ({
   const shownFiles = sealedFiles.length + files.missing.length + (files.unreadable ? 1 : 0) + plainFiles.length;
   const trustNote = trustLabel(message);
   const canDelete = isSynced && !isDeleted && (isOwn || canModerate);
-  const authorLabel = message.sender_name || 'Unknown';
+  // An inserted message is never shown under the member's name (KM-2 H2).
+  const authorLabel = insertedByServer(message) ? 'Unknown sender' : message.sender_name || 'Unknown';
 
   useEffect(() => {
     if (editTrigger > 0 && editTrigger !== lastHandledTriggerRef.current && canEdit) {

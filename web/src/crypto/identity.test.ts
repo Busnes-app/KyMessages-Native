@@ -119,6 +119,33 @@ describe('device trust (master-key cross-signing)', () => {
     expect(await read(bob, await send('r1', alice, 'flows again'))).toBe('flows again');
   });
 
+  it('shows a pinned colleague to compare, keeps a verified mark only for that exact key (KM-2 H3)', async () => {
+    const server = new FakeKeyServer();
+    const [alice] = await firstDevice(server, 'u_alice');
+    const [bob] = await firstDevice(server, 'u_bob');
+    server.join('r1', 'u_alice', 'u_bob');
+    expect(await alice.colleagueIdentity('u_bob')).toBeUndefined(); // not seen yet
+    await send('r1', alice, 'pins bob');
+    const c = (await alice.colleagueIdentity('u_bob'))!;
+    expect(c.theirs).toBe(pqc.fingerprint(server.masters.get('u_bob')!.master_key));
+    expect(c.own).toBe(pqc.fingerprint(server.masters.get('u_alice')!.master_key));
+    expect(c.verified).toBe(false);
+    await expect(alice.markColleagueVerified('u_bob', 'ab'.repeat(32), true)).rejects.toThrow(/changed/);
+    await alice.markColleagueVerified('u_bob', c.theirs, true);
+    expect((await alice.colleagueIdentity('u_bob'))!.verified).toBe(true);
+    // Bob's key changes: nothing to compare while the change is pending, and once accepted the
+    // new key is not verified.
+    await (await bob.prepareIdentity(true)).commit();
+    await bob.identityStatus();
+    await send('r1', alice, 'sees the change');
+    expect(await alice.colleagueIdentity('u_bob')).toBeUndefined();
+    const [change] = await alice.identityChanges();
+    await alice.acceptIdentity('u_bob', change.previous, change.fingerprint);
+    const after = (await alice.colleagueIdentity('u_bob'))!;
+    expect(after.theirs).toBe(change.fingerprint);
+    expect(after.verified).toBe(false);
+  });
+
   it('refuses a substituted master key even on a device that never saw it, through synced pins', async () => {
     const server = new FakeKeyServer();
     const [alice, rk] = await firstDevice(server, 'u_alice');

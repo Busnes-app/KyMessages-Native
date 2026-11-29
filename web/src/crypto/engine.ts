@@ -911,6 +911,15 @@ export class CryptoEngine {
     return this.identity.changes();
   }
 
+  /** KM-2 H3: the fingerprints to compare with userId, and whether they were verified. */
+  colleagueIdentity(userId: string): Promise<{ own: string; theirs: string; verified: boolean } | undefined> {
+    return this.identity.colleague(userId);
+  }
+
+  markColleagueVerified(userId: string, fingerprint: string, verified: boolean): Promise<void> {
+    return this.identity.markVerified(userId, fingerprint, verified);
+  }
+
   /** Accepts exactly the change shown (previous to fingerprint), or nothing. */
   acceptIdentity(userId: string, previous: string, fingerprint: string): Promise<void> {
     return this.identity.acceptChange(userId, previous, fingerprint);
@@ -973,6 +982,9 @@ export class CryptoEngine {
       if ((mine?.epoch ?? 0) !== expectedEpoch) throw new Error('The bot device list changed; reload it.');
       const master = mine && (await this.identity.trustedMaster(this.userId, listed.master_keys?.[this.userId], listed.tenant_id, [], new Map()));
       const kept = master ? await this.identity.trustedBot(botId, this.userId, master, listed.tenant_id, mine) : new Map<string, BotDevice>();
+      // M2: a list at epoch > 0 that does not verify is never treated as empty, which would sign
+      // away every device on it; nothing is signed.
+      if (expectedEpoch > 0 && kept.size !== (mine?.devices.length ?? 0)) throw new Error('The bot device list does not verify; nothing was signed.');
       if (remove !== undefined) kept.delete(remove);
       if (add) kept.set(add.device_id, { device_id: add.device_id, curve25519: add.curve25519, ed25519: add.ed25519, ...(add.xwing_key ? { xwing_key: add.xwing_key } : {}) });
       const list = [...kept.values()].map(({ device_id, curve25519, ed25519, xwing_key }) => ({ device_id, curve25519, ed25519, ...(xwing_key ? { xwing_key } : {}) }))
@@ -1422,6 +1434,16 @@ export class CryptoEngine {
     if (!isStr(k.room_id, 128) || !isStr(k.session_id, 128) || k.device_id !== sender.device_id) {
       throw new Error('Malformed room key');
     }
+    // Daybreak DB-M2: once this device's X-Wing key is published under its master signature, a
+    // classical wrap addressed to it is a downgrade. It is refused, never stored. (A device signed
+    // before E7 takes v1 only until it signs itself again with its key.)
+    if (p.type === ROOM_KEY_TYPE && (await this.store.get<{ xwing?: string }>('identity:signed'))?.xwing === this.xwing) {
+      throw new Error('Classical room key refused: this device takes only post-quantum wraps');
+    }
+    // Daybreak DB-M1: a valid device signature is not room authority. Both ends must be members
+    // of the room the key is for, or the key is not stored (nor queued for the key backup).
+    const members = await this.server.roomMembers(k.room_id);
+    if (!members.includes(sender.user_id) || !members.includes(this.userId)) throw new Error('Room key from outside its room');
     let sessionKey: string;
     if (p.type === ROOM_KEY_TYPE_V2) {
       if (!isStr(k.sealed_session_key, 8192)) throw new Error('Malformed room key');

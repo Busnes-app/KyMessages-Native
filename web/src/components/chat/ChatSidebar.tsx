@@ -34,6 +34,9 @@ interface ChatSidebarProps {
   pushState?: PushState;
   pushBusy?: boolean;
   onTogglePush?: () => void;
+  /** D11: whether notifications on this browser name the room; off unless the user chose it. */
+  roomTitles?: boolean;
+  onToggleRoomTitles?: () => void;
   onCloseMobile: () => void;
   onSelectRoom: (roomId: string) => void;
   onOpenNewChannel: () => void;
@@ -85,6 +88,8 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
   pushState,
   pushBusy = false,
   onTogglePush,
+  roomTitles = false,
+  onToggleRoomTitles,
   onCloseMobile,
   onSelectRoom,
   onOpenNewChannel,
@@ -433,6 +438,18 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
                     {pushState.kind === 'enabled' ? <Bell size={16} /> : <BellOff size={16} />}
                   </button>
                 )}
+              {onToggleRoomTitles && pushState?.kind === 'enabled' && (
+                <button
+                  type="button"
+                  className={`app-footer-icon${roomTitles ? ' active' : ''}`}
+                  onClick={onToggleRoomTitles}
+                  title={roomTitles ? 'Notifications name the room — click to hide it' : 'Notifications hide the room name — click to show it'}
+                  aria-label="Show room names in notifications"
+                  aria-pressed={roomTitles}
+                >
+                  <Hash size={16} />
+                </button>
+              )}
               {onOpenSettings && (
                 <button
                   type="button"

@@ -200,12 +200,13 @@ describe('bots as devices (E4)', () => {
     const second = await botDevice(server, BOT, 'second-store');
     const view = await alice.botDevices(BOT);
     await expect(alice.vouchForBot(BOT, 0, { add: view.uploaded.find((d) => d.device_id === second.deviceId)! })).rejects.toThrow(/changed/);
-    // A list the server forged (not Alice's signature) vouches for nothing, so nothing of it is kept.
+    // A list the server forged (not Alice's signature) vouches for nothing, and at epoch > 0 that
+    // is no empty list to sign over: nothing is signed (M2).
     const forged = pqc.masterGenerate();
     const evil = [{ device_id: 'EVILDEVICE', curve25519: bot.curve25519, ed25519: bot.ed25519 }];
     server.botLists.set(BOT, { owner_id: 'u_alice', version: 1, epoch: 2, devices: evil, signature: pqc.signBotDevices(forged.seed, TENANT, 'u_alice', 1, BOT, 2, evil) });
-    await alice.vouchForBot(BOT, 2, { add: view.uploaded.find((d) => d.device_id === second.deviceId)! });
-    expect(server.botLists.get(BOT)!.devices).toEqual([keysOf(second)]);
+    await expect(alice.vouchForBot(BOT, 2, { add: view.uploaded.find((d) => d.device_id === second.deviceId)! })).rejects.toThrow(/does not verify/);
+    expect(server.botLists.get(BOT)!.devices).toEqual(evil);
   });
   it('trusts no device a lookup checked against an owner key it did not pin', async () => {
     const { server, alice, bot } = await setup();

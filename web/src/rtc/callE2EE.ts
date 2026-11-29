@@ -65,12 +65,15 @@ export class CallFrames {
     else if (this.local) applyMessage(this.local, m);
   }
 
-  // Each cut (a suspend, or a peer dropped) outdates a key still being derived, so it is never
-  // installed after the cut. '' is the send side; peer IDs are never empty.
+  // Every install and every cut (a suspend, or a peer dropped) advances its side's generation,
+  // so a key still being derived is installed only if nothing came after it: never after a cut,
+  // and never over a later key whose derivation finished first (M10). '' is the send side; peer
+  // IDs are never empty.
   private readonly cuts = new Map<string, number>();
 
   private async install(side: string, raw: Uint8Array, m: (key: CryptoKey) => WorkerMessage): Promise<void> {
-    const cut = this.cuts.get(side);
+    const cut = (this.cuts.get(side) ?? 0) + 1;
+    this.cuts.set(side, cut);
     const key = await frameKey(raw);
     if (this.cuts.get(side) === cut) this.post(m(key));
   }
@@ -222,9 +225,10 @@ export class CallKeys {
       // Ask for the peer's key, and say where ours can go.
       this.signal(peer, { v: 1, t: 'device', device_id: this.crypto.deviceId });
       const device = this.early.get(peer);
+      // Only the hellos used here go: one from a peer the roster names later still counts (M10).
+      this.early.delete(peer);
       if (device) hellos.push(this.onSignal(peer, { v: 1, t: 'device', device_id: device }));
     }
-    this.early.clear();
     await Promise.all([...hellos, rotation]);
   }
 

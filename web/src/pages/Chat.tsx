@@ -74,6 +74,8 @@ import {
   disableBrowserPush,
   enableBrowserPush,
   syncExistingPushSubscription,
+  roomTitlesInNotifications,
+  setRoomTitlesInNotifications,
   type PushState,
 } from '../chat/push';
 import {
@@ -233,6 +235,10 @@ export const Chat: React.FC<ChatProps> = ({
   const [guestLinkBanner, setGuestLinkBanner] = useState<{ roomId: string; url: string; copied: boolean } | null>(null);
   const [pushConfig, setPushConfig] = useState<ChatPushConfig>({ available: false, vapid_public_key: '' });
   const [pushState, setPushState] = useState<PushState>({ kind: 'unavailable' });
+  const [roomTitles, setRoomTitles] = useState(false);
+  useEffect(() => {
+    void roomTitlesInNotifications().then(setRoomTitles, () => undefined);
+  }, []);
   const [pushBusy, setPushBusy] = useState(false);
 
   const activeCallsRef = useRef(activeCalls);
@@ -2043,6 +2049,11 @@ export const Chat: React.FC<ChatProps> = ({
         pushState={pushState}
         pushBusy={pushBusy}
         onTogglePush={() => void handleTogglePush()}
+        roomTitles={roomTitles}
+        onToggleRoomTitles={() => {
+          const next = !roomTitles;
+          void setRoomTitlesInNotifications(next).then(() => setRoomTitles(next), () => setBannerError('Could not save the notification setting'));
+        }}
         onCloseMobile={() => setMobileRailOpen(false)}
         onSelectRoom={(id) => setActiveRoomId(id)}
         onOpenNewChannel={() => setModal('new-channel')}

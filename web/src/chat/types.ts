@@ -1,5 +1,6 @@
 import type { MessageFiles } from '../crypto/attachments';
 import { arr, bool, count, obj, oneOf, opt, str } from '../dto';
+import { noteEncrypted } from './cutover';
 
 export type RoomKind = 'dm' | 'channel' | 'meeting';
 export type RoomRole = 'owner' | 'admin' | 'member' | 'bot';
@@ -162,6 +163,8 @@ export interface ChatMessage {
   provenance?: MessageFiles['provenance'];
   /** The sender's ID for this message, its idempotency key, sealed in the message. */
   ref?: string;
+  /** The relay sent no encoding at all: shown as inserted by the server (KM-2 H2). */
+  unlabelled?: true;
 }
 
 export type CallMode = 'p2p_mesh' | 'sfu_livekit';
@@ -442,11 +445,14 @@ export function parseMessage(v: unknown): ChatMessage {
   const body = opt(o.body, (s) => str(s, 65536)) ?? '';
   // Ciphertext never sits in body, so nothing that shows or indexes body can leak it.
   const sealed = encoding === 'e2ee_room_v1' && !opt(o.deleted_at, num);
+  const seq = opt(o.seq, count) ?? 0;
+  if (encoding === 'e2ee_room_v1') noteEncrypted(str(o.room_id, 128), seq);
   return {
+    ...(o.encoding === undefined || o.encoding === null ? { unlabelled: true as const } : {}),
     id: wireMessageId(o.id),
     tenant_id: opt(o.tenant_id, (s) => str(s, 128)) ?? 'default',
     room_id: str(o.room_id, 128),
-    seq: opt(o.seq, count) ?? 0,
+    seq,
     sender_id: str(o.sender_id, 128),
     sender_name: opt(o.sender_name, (s) => str(s, 255)) ?? '',
     reply_to_id: opt(o.reply_to_id, (s) => str(s, 128)),
