@@ -400,7 +400,10 @@ export class HybridCallController {
 
   private applyCallState(state: CallState): void {
     if (this.disposed || state.room_id !== this.roomId || (this.roomSocket && (state.call_id !== this.callId || (state.epoch !== undefined && state.epoch < this.epoch)))) return;
-    if (state.ended || state.active === false) {
+    // A relay step belongs to its call's answer: another call ID ends this one rather than keep
+    // publishing to, or later connect, a relay nobody agreed to for it (join again asks again).
+    const relayed = !!this.frames && this.callId !== '' && state.call_id !== this.callId && (!!this.livekitRoom || !!this.heldRelay);
+    if (state.ended || state.active === false || relayed) {
       this.dispose();
       this.opts.onEnded?.();
       return;
