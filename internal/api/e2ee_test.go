@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
@@ -12,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/Busnes-app/ky_server_base/internal/api"
+	"github.com/Busnes-app/ky_server_base/internal/store"
 )
 
 var b64 = base64.RawStdEncoding
@@ -177,6 +179,11 @@ func TestE2EEQueryClaimAndMailStayInTheOrg(t *testing.T) {
 		}
 		return out.Keys
 	}
+	// Daybreak DB-H3: until Alice and Bob share a room, Bob's device reads as no device.
+	if none := claim(); len(none) != 0 {
+		t.Fatalf("claim without a shared room = %v", none)
+	}
+	shareRoom(t, st, "00000000-0000-4000-8000-00000000000a", alice.ID, bob.ID)
 	first, second := claim(), claim()
 	if len(first) != 1 || first[0]["key_id"] != "AAAAAQ" || first[0]["fallback"] != false {
 		t.Fatalf("first claim = %v", first)
@@ -283,5 +290,72 @@ func TestE2EEUsesItsOwnRateLimit(t *testing.T) {
 		if c := doBearerJSON(t, srv, http.MethodPost, "/api/v1/keys/query", tok, map[string]any{"user_ids": []string{alice.ID}}, nil).Code; c != http.StatusOK {
 			t.Fatalf("query %d = %d", i+1, c)
 		}
+	}
+}
+
+// shareRoom puts users in one new channel, so they may claim keys of and mail each other.
+func shareRoom(t *testing.T, st store.Store, tenantID, owner string, members ...string) string {
+	t.Helper()
+	room := &store.Room{TenantID: tenantID, Kind: store.RoomKindChannel, CreatedBy: owner, Name: "shared " + owner}
+	if err := st.Chat().CreateRoom(context.Background(), room, members); err != nil {
+		t.Fatal(err)
+	}
+	return room.ID
+}
+
+// Daybreak DB-M1 and DB-H3: mail needs a shared room, and one sender's unread mail for one
+// device is capped.
+func TestE2EEMailNeedsASharedRoomAndIsCapped(t *testing.T) {
+	srv, st, _ := newMultiTenantTestServer(t)
+	alice, aliceTok := createOrgUser(t, st, "usr_e2m_alice", "e2malice", "user", orgA)
+	bob, bobTok := createOrgUser(t, st, "usr_e2m_bob", "e2mbob", "user", orgA)
+	ad, bd := newTestDevice(t, alice.ID, "DEV_M_ALICE"), newTestDevice(t, bob.ID, "DEV_M_BOB")
+	for _, u := range []struct {
+		tok string
+		d   *testDevice
+	}{{aliceTok, ad}, {bobTok, bd}} {
+		if rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/keys/upload", u.tok, map[string]any{"device_id": u.d.id, "device_keys": u.d.keys()}, nil); rec.Code != http.StatusOK {
+			t.Fatalf("upload = %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	id := newIdentity(t, orgA, alice.ID)
+	if rec := doBearerJSON(t, srv, http.MethodPut, "/api/v1/keys/master", aliceTok, id.put(t, 0), nil); rec.Code != http.StatusOK {
+		t.Fatalf("identity = %d %s", rec.Code, rec.Body.String())
+	}
+	id.listDevices(t, srv, aliceTok, 1, ad.id)
+	send := func(n int, content string) int {
+		msgs := make([]map[string]string, n)
+		for i := range msgs {
+			msgs[i] = map[string]string{"user_id": bob.ID, "device_id": bd.id, "type": "olm.v1", "content": content}
+		}
+		return doBearerJSON(t, srv, http.MethodPut, "/api/v1/to-device", aliceTok, map[string]any{"device_id": ad.id, "messages": msgs}, nil).Code
+	}
+	if c := send(1, "x"); c != http.StatusForbidden {
+		t.Fatalf("mail without a shared room = %d", c)
+	}
+	shareRoom(t, st, orgA, alice.ID, bob.ID)
+	for i := range 5 {
+		if c := send(100, "x"); c != http.StatusOK {
+			t.Fatalf("batch %d within the cap = %d", i, c)
+		}
+	}
+	if c := send(1, "x"); c != http.StatusTooManyRequests {
+		t.Fatalf("mail past the per-sender count cap = %d", c)
+	}
+	// Bob reading and acknowledging frees the box.
+	rec := doBearerJSON(t, srv, http.MethodGet, "/api/v1/to-device?device_id="+bd.id, bobTok, nil, nil)
+	var mail struct{ Messages []struct{ ID int64 } }
+	if json.Unmarshal(rec.Body.Bytes(), &mail) != nil || len(mail.Messages) == 0 {
+		t.Fatalf("bob's mail = %s", rec.Body.String())
+	}
+	ids := []int64{}
+	for _, m := range mail.Messages {
+		ids = append(ids, m.ID)
+	}
+	if c := doBearerJSON(t, srv, http.MethodPost, "/api/v1/to-device/ack", bobTok, map[string]any{"device_id": bd.id, "ids": ids}, nil).Code; c != http.StatusNoContent {
+		t.Fatalf("ack = %d", c)
+	}
+	if c := send(1, "x"); c != http.StatusOK {
+		t.Fatalf("mail after bob read his box = %d", c)
 	}
 }

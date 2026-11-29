@@ -451,14 +451,15 @@ func (s *Server) handleAgentSkill(w http.ResponseWriter, r *http.Request) {
 
 // revokeAgentsForOwner immediately revokes all active bots owned by ownerUserID and closes
 // their live WebSockets. Called whenever an owner is disabled or deleted via SSO/SCIM/directory.
-func (s *Server) revokeAgentsForOwner(ctx context.Context, ownerUserID string) {
+func (s *Server) revokeAgentsForOwner(ctx context.Context, ownerUserID string) error {
 	if s.store == nil || ownerUserID == "" {
-		return
+		return nil
 	}
 	agents, err := s.store.Agents().ListAgentsByOwner(ctx, ownerUserID)
 	if err != nil {
-		return
+		return err
 	}
+	var failed []error
 	for _, a := range agents {
 		if a.TokenState != store.AgentTokenActive {
 			continue
@@ -466,6 +467,7 @@ func (s *Server) revokeAgentsForOwner(ctx context.Context, ownerUserID string) {
 		outcome := "revoked"
 		if err := s.revokeAgent(ctx, a, store.AgentTokenRevoked); err != nil && !errors.Is(err, store.ErrNotFound) {
 			outcome = "error: " + err.Error()
+			failed = append(failed, err)
 		}
 		actx, acancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		_ = s.store.Audit().LogAudit(actx, &store.AuditRecord{
@@ -475,6 +477,7 @@ func (s *Server) revokeAgentsForOwner(ctx context.Context, ownerUserID string) {
 		})
 		acancel()
 	}
+	return errors.Join(failed...)
 }
 
 // ExpireIdleAgents revokes every active agent token unused for agentIdle (90 days), and

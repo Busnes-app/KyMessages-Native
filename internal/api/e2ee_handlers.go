@@ -26,7 +26,10 @@ const (
 	e2eeMaxStoredKeys    = 100
 	e2eeMaxBatch         = 100
 	e2eeMaxContent       = 64 << 10
-	e2eeMailboxPage      = 100
+	// Unacknowledged mail one sender may hold queued for one device (Daybreak DB-H3, H6).
+	e2eeMailPerSender      = 500
+	e2eeMailBytesPerSender = 4 << 20
+	e2eeMailboxPage        = 100
 	// E2EEMailboxTTL is how long undelivered to-device mail is kept.
 	E2EEMailboxTTL = 30 * 24 * time.Hour
 )
@@ -269,7 +272,7 @@ func (s *Server) handleE2EEQuery(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/v1/keys/claim takes one one-time key per named device, to start Olm sessions.
 func (s *Server) handleE2EEClaim(w http.ResponseWriter, r *http.Request) {
-	_, tenantID, ok := s.e2eeCaller(w, r)
+	user, tenantID, ok := s.e2eeCaller(w, r)
 	if !ok {
 		return
 	}
@@ -294,6 +297,12 @@ func (s *Server) handleE2EEClaim(w http.ResponseWriter, r *http.Request) {
 		d, err := s.store.E2EE().GetDevice(r.Context(), want.UserID, want.DeviceID)
 		if errors.Is(err, store.ErrNotFound) || (err == nil && d.TenantID != tenantID) {
 			continue // another org's device reads as no device
+		}
+		if err == nil {
+			var shared bool
+			if shared, err = s.mayMail(r, tenantID, user.ID, want.UserID); err == nil && !shared {
+				continue // a colleague who shares no room with the caller reads as no device
+			}
 		}
 		var k *store.E2EEOneTimeKey
 		if err == nil {
@@ -360,13 +369,28 @@ func (s *Server) handleE2EESendToDevice(w http.ResponseWriter, r *http.Request) 
 			s.writeError(w, http.StatusInternalServerError, "Failed to load device")
 			return
 		}
+		// Room keys go only to people the sender shares a room with (Daybreak DB-M1, DB-H3).
+		if _, seen := recipients[m.UserID]; !seen {
+			shared, err := s.mayMail(r, tenantID, user.ID, m.UserID)
+			if err != nil {
+				s.writeError(w, http.StatusInternalServerError, "Failed to check rooms")
+				return
+			}
+			if !shared {
+				s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "You share no room with this recipient", "code": "no_shared_room"})
+				return
+			}
+		}
 		msgs = append(msgs, store.E2EEToDevice{TenantID: tenantID, RecipientUserID: m.UserID, RecipientDeviceID: m.DeviceID,
 			SenderUserID: user.ID, SenderDeviceID: sender.DeviceID,
 			SenderCurve25519: sender.Curve25519, SenderEd25519: sender.Ed25519, SenderSignature: sender.Signature, SenderMasterSignature: sender.MasterSignature, SenderXWingKey: sender.XWingKey,
 			Type: m.Type, Content: m.Content})
 		recipients[m.UserID] = struct{}{}
 	}
-	if err := s.store.E2EE().SendToDevice(r.Context(), msgs); err != nil {
+	if err := s.store.E2EE().SendToDeviceCapped(r.Context(), msgs, e2eeMailPerSender, e2eeMailBytesPerSender); errors.Is(err, store.ErrMailboxFull) {
+		s.writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "Too much unread mail for this device", "code": "mailbox_full"})
+		return
+	} else if err != nil {
 		s.writeError(w, http.StatusInternalServerError, "Failed to send")
 		return
 	}
@@ -374,6 +398,15 @@ func (s *Server) handleE2EESendToDevice(w http.ResponseWriter, r *http.Request) 
 		_ = s.chatHub.PublishUser(r.Context(), id, chat.Event{Type: chat.EventToDevice, UserID: id})
 	}
 	s.writeJSON(w, http.StatusOK, map[string]int{"sent": len(msgs)})
+}
+
+// mayMail says whether sender may claim keys of, and send mail to, recipient: themselves, or a
+// colleague they share a room with.
+func (s *Server) mayMail(r *http.Request, tenantID, sender, recipient string) (bool, error) {
+	if sender == recipient {
+		return true, nil
+	}
+	return s.store.Chat().SharesRoom(r.Context(), tenantID, sender, recipient)
 }
 
 // deviceListed says whether d is on userID's current signed list: a person's device list, or

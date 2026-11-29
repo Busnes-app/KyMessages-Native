@@ -232,3 +232,25 @@ func TestSuspendThroughSyncClosesSocketAndResumeRestores(t *testing.T) {
 		t.Fatal("the session ended by the suspension came back")
 	}
 }
+
+// KM-3 M11: an org whose revocation is still pending pushes nothing, even if a resume wrote its
+// status back to active before the cleanup finished.
+func TestPushSkipsAnOrgWithPendingRevocation(t *testing.T) {
+	ctx := context.Background()
+	e := newSuspendEnv(t)
+	if !e.pushed(t) {
+		t.Fatal("setup: active org does not push")
+	}
+	if err := e.st.Chat().ApplyTenantDirectory(ctx, store.TenantDirectoryEntry{TenantID: suspendOrg, Status: store.TenantStatusSuspended, Enabled: true, Valid: true, Revision: 11}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.Chat().SetTenantStatus(ctx, suspendOrg, store.TenantStatusActive); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := e.st.Chat().PendingTenantRevocations(ctx); err != nil || len(pending) != 1 {
+		t.Fatalf("setup: pending = %v %v", pending, err)
+	}
+	if e.pushed(t) {
+		t.Fatal("an org with a pending revocation pushed a notification")
+	}
+}

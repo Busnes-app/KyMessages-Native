@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"sort"
 	"strings"
 	"time"
 )
@@ -210,11 +211,20 @@ func (s *e2eeStore) ClaimOneTimeKey(ctx context.Context, userID, deviceID string
 }
 
 func (s *e2eeStore) SendToDevice(ctx context.Context, msgs []E2EEToDevice) error {
+	return s.SendToDeviceCapped(ctx, msgs, 0, 0)
+}
+
+func (s *e2eeStore) SendToDeviceCapped(ctx context.Context, msgs []E2EEToDevice, maxCount int, maxBytes int64) error {
 	tx, err := s.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if maxCount > 0 && len(msgs) > 0 {
+		if err := s.checkMailCapsTx(ctx, tx, msgs, maxCount, maxBytes); err != nil {
+			return err
+		}
+	}
 	now := time.Now().Unix()
 	q := s.store.rebind(`INSERT INTO e2ee_to_device (tenant_id, recipient_user, recipient_device, sender_user, sender_device, sender_curve25519, sender_ed25519, sender_signature, sender_master_signature, sender_xwing_key, type, content, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	for _, m := range msgs {
@@ -223,6 +233,56 @@ func (s *e2eeStore) SendToDevice(ctx context.Context, msgs []E2EEToDevice) error
 		}
 	}
 	return tx.Commit()
+}
+
+// checkMailCapsTx locks each (sender, recipient device) the batch writes to, then counts what is
+// already queued plus the batch. PostgreSQL takes an advisory lock per pair, in a fixed order;
+// SQLite takes its single writer first, so a second sender cannot read the same headroom.
+func (s *e2eeStore) checkMailCapsTx(ctx context.Context, tx *sql.Tx, msgs []E2EEToDevice, maxCount int, maxBytes int64) error {
+	type box struct {
+		n int
+		b int64
+	}
+	adds := map[[3]string]*box{}
+	for _, m := range msgs {
+		k := [3]string{m.SenderUserID, m.RecipientUserID, m.RecipientDeviceID}
+		if adds[k] == nil {
+			adds[k] = &box{}
+		}
+		adds[k].n++
+		adds[k].b += int64(len(m.Content))
+	}
+	keys := make([][3]string, 0, len(adds))
+	for k := range adds {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return strings.Join(keys[i][:], "\n") < strings.Join(keys[j][:], "\n") })
+	if s.store.driver == "postgres" {
+		for _, k := range keys {
+			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext('kymessages:mail:' || current_schema()), hashtext($1))`, strings.Join(k[:], "\n")); err != nil {
+				return err
+			}
+		}
+	} else if _, err := tx.ExecContext(ctx, `UPDATE tenants SET id = id WHERE id = ?`, msgs[0].TenantID); err != nil {
+		return err
+	}
+	// Bytes, as the batch counts them: LENGTH would count characters.
+	size := "LENGTH(CAST(content AS BLOB))"
+	if s.store.driver == "postgres" {
+		size = "OCTET_LENGTH(content)"
+	}
+	for _, k := range keys {
+		var n int
+		var b int64
+		if err := tx.QueryRowContext(ctx, s.store.rebind(`SELECT COUNT(*), COALESCE(SUM(`+size+`), 0) FROM e2ee_to_device
+			WHERE recipient_user = ? AND recipient_device = ? AND sender_user = ?`), k[1], k[2], k[0]).Scan(&n, &b); err != nil {
+			return err
+		}
+		if n+adds[k].n > maxCount || b+adds[k].b > maxBytes {
+			return ErrMailboxFull
+		}
+	}
+	return nil
 }
 
 func (s *e2eeStore) ToDevice(ctx context.Context, userID, deviceID string, after int64, limit int) ([]E2EEToDevice, error) {

@@ -249,6 +249,7 @@ func TestE2EEBotSendsMailOnlyWhileVouched(t *testing.T) {
 	aliceTok := freshSession(t, st, alice)
 	const botID = "bot_e4m_helper"
 	botTok := createChatTestBot(t, st, botID, "agent-e4m", alice.ID)
+	shareRoom(t, st, store.DefaultTenantID, alice.ID, botID)
 	aliceID := newIdentity(t, store.DefaultTenantID, alice.ID)
 	if rec := doBearerJSON(t, srv, http.MethodPut, "/api/v1/keys/master", aliceTok, aliceID.put(t, 0), nil); rec.Code != http.StatusOK {
 		t.Fatalf("identity = %d", rec.Code)
@@ -302,6 +303,7 @@ func TestE2EEBotDeviceXWingKey(t *testing.T) {
 	aliceTok := freshSession(t, st, alice)
 	const botID = "bot_e7b_helper"
 	botTok := createChatTestBot(t, st, botID, "agent-e7b", alice.ID)
+	shareRoom(t, st, store.DefaultTenantID, alice.ID, botID)
 	aliceID := newIdentity(t, store.DefaultTenantID, alice.ID)
 	if rec := doBearerJSON(t, srv, http.MethodPut, "/api/v1/keys/master", aliceTok, aliceID.put(t, 0), nil); rec.Code != http.StatusOK {
 		t.Fatalf("identity = %d", rec.Code)

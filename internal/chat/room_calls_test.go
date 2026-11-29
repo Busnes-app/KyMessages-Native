@@ -815,3 +815,30 @@ func TestHostedCallCapsAtP2PBudget(t *testing.T) {
 	m.calls[room].stopStepDownLocked()
 	m.mu.Unlock()
 }
+
+// Daybreak DB-M5: a member removed from the room whose live leave never ran (a failed or lost
+// cleanup step) is taken out of the call by reconciliation, not kept until they hang up. The
+// removal queues the seat eviction in its own transaction (store RemoveRoomMember).
+func TestRoomCallReconciliationEvictsRemovedMember(t *testing.T) {
+	ctx := context.Background()
+	st, roomID, requests := seedRoutedCall(t)
+	m := NewCallManager(st.Chat(), NewHub(&captureBus{}), fakeLiveKitClient(t), nil)
+	m.EnableRoomRouting()
+	for _, req := range requests {
+		if _, err := m.Join(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bob := requests[1].UserID
+	if _, err := st.Chat().RemoveRoomMember(ctx, routedOrg, roomID, bob); err != nil {
+		t.Fatal(err)
+	}
+	if s := m.GetState(roomID); s == nil || len(s.Peers) != 2 {
+		t.Fatalf("setup: the removed member should still hold a live seat: %+v", s)
+	}
+	m.ReconcileTenants(ctx)
+	s := m.GetState(roomID)
+	if s == nil || len(s.Peers) != 1 || s.Peers[0].UserID != requests[0].UserID {
+		t.Fatalf("removed member kept a call seat: %+v", s)
+	}
+}

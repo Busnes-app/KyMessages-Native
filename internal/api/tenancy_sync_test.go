@@ -841,3 +841,41 @@ func TestTenancyRestoreFailsClosedOfflineAndRecovers(t *testing.T) {
 		t.Fatalf("ReserveAttachmentQuota after fresh pool grant: %v", err)
 	}
 }
+
+// Daybreak DB-M6: a failed live-state revocation step (hub, bots) keeps the org's pending
+// revocation, and the next sync retries it.
+func TestTenancySyncKeepsPendingWhenUserRevocationFails(t *testing.T) {
+	ctx := context.Background()
+	e := newSyncEnv(t)
+	org := syncOrgID(0)
+	createOrgUser(t, e.st, "usr_revoke_fail", "revokefail", "user", org)
+	for i := 1; i < 10; i++ {
+		if _, err := e.st.Chat().EnsureTenant(ctx, syncOrgID(i)); err != nil {
+			t.Fatal(err)
+		}
+		admitOrg(t, e.st, syncOrgID(i))
+	}
+	kyid := sso.NewKyIdentityClient(e.cfg.SSO, e.st)
+	kyid.SetTenancy(e.cfg.Tenancy)
+	fail := true
+	kyid.OnUserRevoked(func(context.Context, string) error {
+		if fail {
+			return errors.New("injected hub failure")
+		}
+		return nil
+	})
+	e.dir.list(listedAll(10, 0)...)
+	if err := kyid.SyncTenancy(ctx, true, false); err == nil {
+		t.Fatal("a failed live-state revocation reported success")
+	}
+	if pending, err := e.st.Chat().PendingTenantRevocations(ctx); err != nil || len(pending) != 1 || pending[0] != org {
+		t.Fatalf("revocation not kept pending: %v %v", pending, err)
+	}
+	fail = false
+	if err := kyid.SyncTenancy(ctx, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := e.st.Chat().PendingTenantRevocations(ctx); err != nil || len(pending) != 0 {
+		t.Fatalf("pending after retry: %v %v", pending, err)
+	}
+}

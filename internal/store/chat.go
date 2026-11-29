@@ -395,6 +395,17 @@ func (c *chatStore) ListUserRooms(ctx context.Context, tenantID, userID string) 
 	return out, rows.Err()
 }
 
+func (c *chatStore) SharesRoom(ctx context.Context, tenantID, a, b string) (bool, error) {
+	tenantID = normalizeTenant(tenantID)
+	var one int
+	err := c.store.db.QueryRowContext(ctx, c.store.rebind(`SELECT 1 FROM room_members x JOIN room_members y ON y.tenant_id = x.tenant_id AND y.room_id = x.room_id
+		WHERE x.tenant_id = ? AND x.user_id = ? AND y.user_id = ? LIMIT 1`), tenantID, a, b).Scan(&one)
+	if errorsIs(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 func (c *chatStore) ListUserRoomIDs(ctx context.Context, tenantID, userID string) ([]string, error) {
 	tenantID = normalizeTenant(tenantID)
 	q := c.store.rebind(`SELECT room_id FROM room_members WHERE tenant_id = ? AND user_id = ? ORDER BY room_id`)

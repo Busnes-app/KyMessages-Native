@@ -35,7 +35,7 @@ type KyIdentityClient struct {
 	// rejects counts refused deliveries since start, in memory only.
 	rejects rejectCounter
 	// onUserRevoked fires after a user's sessions are revoked (deactivation, role change, deletion).
-	onUserRevoked func(ctx context.Context, userID string)
+	onUserRevoked func(ctx context.Context, userID string) error
 	// onTenantRevoked fires when an org is suspended or deleted, before its members are revoked.
 	onTenantRevoked func(ctx context.Context, orgID string) error
 	// onUserErased deletes one person's data (user.erased, multi mode); its error fails the
@@ -68,7 +68,7 @@ func (k *KyIdentityClient) OnUserErased(fn func(ctx context.Context, user *store
 }
 
 // OnUserRevoked registers a callback invoked immediately when directory sync revokes or deletes a user.
-func (k *KyIdentityClient) OnUserRevoked(fn func(ctx context.Context, userID string)) {
+func (k *KyIdentityClient) OnUserRevoked(fn func(ctx context.Context, userID string) error) {
 	k.onUserRevoked = fn
 }
 
@@ -258,7 +258,7 @@ func (k *KyIdentityClient) applySyncWebhook(ctx context.Context, headers syncaut
 		}
 		applied, err := k.store.Users().ResetDirectoryMFA(ctx, existing, ev)
 		if err == nil && applied && k.onUserRevoked != nil {
-			k.onUserRevoked(ctx, existing.ID)
+			err = k.onUserRevoked(ctx, existing.ID)
 		}
 		return event.Type, err
 	case "user.deleted":
@@ -277,7 +277,7 @@ func (k *KyIdentityClient) applySyncWebhook(ctx context.Context, headers syncaut
 		}
 		applied, err := k.store.Users().DeleteDirectoryUser(ctx, existing, ev)
 		if err == nil && applied && existing.ID != "" && k.onUserRevoked != nil {
-			k.onUserRevoked(ctx, existing.ID)
+			err = k.onUserRevoked(ctx, existing.ID)
 		}
 		return event.Type, err
 	}
@@ -415,7 +415,9 @@ func (k *KyIdentityClient) applyOrgLifecycle(ctx context.Context, eventType stri
 					failed = append(failed, fmt.Errorf("revoke %s: %w", u.ID, err))
 				}
 				if k.onUserRevoked != nil {
-					k.onUserRevoked(ctx, u.ID)
+					if err := k.onUserRevoked(ctx, u.ID); err != nil {
+						failed = append(failed, fmt.Errorf("revoke %s live state: %w", u.ID, err))
+					}
 				}
 			}
 			if len(users) == 0 || offset+len(users) >= total {
@@ -511,7 +513,7 @@ func (k *KyIdentityClient) upsertDirectoryUser(ctx context.Context, in Directory
 			return err
 		}
 		if k.onUserRevoked != nil {
-			k.onUserRevoked(ctx, existing.ID)
+			return k.onUserRevoked(ctx, existing.ID)
 		}
 	}
 	return nil

@@ -260,7 +260,8 @@ func TestReconcileTenantsEmptiesInactiveOrgCalls(t *testing.T) {
 	}
 }
 
-// The guest check closes a guest whose org went inactive, and keeps one open through an outage.
+// The guest check closes a guest whose org went inactive, and fails closed on a lookup error
+// (Daybreak DB-M6): a guest is not a member.
 func TestGuestCheckFollowsOrgStatus(t *testing.T) {
 	ctx := context.Background()
 	lobby := NewLobbyManager(nil, nil)
@@ -284,8 +285,9 @@ func TestGuestCheckFollowsOrgStatus(t *testing.T) {
 	if check(s.GuestID) {
 		t.Fatal("guest of an inactive org accepted")
 	}
+	status["org-a"] = true
 	lookupErr = errors.New("database unavailable")
-	if !check(s.GuestID) {
-		t.Fatal("an outage closed the guest")
+	if check(s.GuestID) {
+		t.Fatal("a lookup error kept the guest open")
 	}
 }

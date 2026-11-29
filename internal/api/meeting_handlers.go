@@ -428,7 +428,7 @@ func (s *Server) handleCreateRoomGuestLink(w http.ResponseWriter, r *http.Reques
 			TenantID:      tenantID,
 			OrganizerID:   user.ID,
 			OrganizerSub:  user.ID,
-			Title:         room.Name + " (Guest Meeting)",
+			Title:         "Guest meeting", // D11: guests never see the channel's name
 			MemberUserIDs: []string{user.ID},
 			NewGuestTokens: map[string]store.MeetingGuest{
 				"guest-1": {MeetingID: meetingID, GuestKey: "guest-1", TokenHash: chat.HashMeetingToken(rawTok)},
@@ -814,10 +814,21 @@ func (s *Server) handleGuestListMessages(w http.ResponseWriter, r *http.Request)
 }
 
 // POST /api/meet/{token}/messages
+// Hosted (multi mode), guest chat is off (owner D6): rooms are end-to-end encrypted and guests
+// hold no room key until E6 PR 2, so a guest's text would sit on Zentri's servers as plaintext.
+// Admission is still checked first, so the refusal tells an unadmitted caller nothing.
+// Self-hosted (single mode) is unchanged.
 func (s *Server) handleGuestSendMessage(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	sess, meeting, ok := s.authenticateGuestRequest(w, r, true)
 	if !ok {
+		return
+	}
+	if s.config.Tenancy.IsMultiTenant() {
+		s.writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": "Meeting chat is end-to-end encrypted, so guests can't send messages yet",
+			"code":  CodeE2EERequired,
+		})
 		return
 	}
 	var req struct {

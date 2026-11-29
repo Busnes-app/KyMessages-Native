@@ -74,7 +74,7 @@ func TestDelayedMFAResetAfterDeletionIsAcknowledged(t *testing.T) {
 	d.must("user.created", scimUser("deleted-reset", "user", true, 1))
 	d.must("user.deleted", scimUser("deleted-reset", "user", false, 3))
 	callbacks := 0
-	d.client.OnUserRevoked(func(context.Context, string) { callbacks++ })
+	d.client.OnUserRevoked(func(context.Context, string) error { callbacks++; return nil })
 	for range 2 {
 		if err := d.sendID("delayed-reset", "user.mfa_reset", scimUser("deleted-reset", "user", true, 2)); err != nil {
 			t.Fatal("delayed reset refused", err)

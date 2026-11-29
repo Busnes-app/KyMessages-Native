@@ -307,10 +307,10 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		chatHub.EnableRoomCalls(callMgr.HandleRoomDisconnect)
 	}
 
-	revokeUser := func(ctx context.Context, userID string) {
+	// Every step runs; any failure is returned so a pending org revocation stays pending (DB-M6).
+	revokeUser := func(ctx context.Context, userID string) error {
 		callMgr.HandleDisconnect(userID, 0)
-		_ = chatHub.RevokeUser(ctx, userID)
-		s.revokeAgentsForOwner(ctx, userID)
+		return errors.Join(chatHub.RevokeUser(ctx, userID), s.revokeAgentsForOwner(ctx, userID))
 	}
 	kyidentity.OnUserRevoked(revokeUser)
 	kyidentity.OnUserErased(func(ctx context.Context, user *store.User) error {
@@ -318,7 +318,9 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 	})
 	chatHub.SetGuestCheck(lobbyMgr.GuestCheck(s.isTenantActive))
 	chatHub.SetTenantRevokeHandler(func(tenantID string) {
-		lobbyMgr.RevokeTenant(context.Background(), tenantID)
+		if err := lobbyMgr.RevokeTenant(context.Background(), tenantID); err != nil {
+			log.Printf("[TENANCY] guest revocation failed; the org's pending revocation retries it")
+		}
 		callMgr.RevokeTenant(context.Background(), tenantID)
 	})
 	kyidentity.OnTenantRevoked(func(ctx context.Context, tenantID string) error {
@@ -328,6 +330,10 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 			}
 		}
 		if err := chatHub.RevokeTenant(ctx, tenantID); err != nil {
+			return err
+		}
+		// The durable sweep of the org's guest rows, not only each pod's best effort.
+		if err := lobbyMgr.RevokeTenant(ctx, tenantID); err != nil {
 			return err
 		}
 		if cfg.Tenancy.IsMultiTenant() {
@@ -351,7 +357,11 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 			return err == nil && u.Status == "active", err
 		})
 	}
-	scimSrv.OnUserRevoked(revokeUser)
+	scimSrv.OnUserRevoked(func(ctx context.Context, userID string) {
+		if err := revokeUser(ctx, userID); err != nil {
+			log.Printf("[SCIM] live-state revocation incomplete; the user's sessions are already gone")
+		}
+	})
 
 	s.routes()
 	return s

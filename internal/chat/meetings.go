@@ -430,7 +430,8 @@ func (l *LobbyManager) RevokeMeeting(ctx context.Context, roomID string) {
 
 // GuestCheck returns the hub's guest check: a guest needs its lobby session on this pod and an
 // active org (isActive, read from the primary), so a missed tenant.revoked notification still
-// closes it on the next ping. A lookup error keeps it open: an outage must not eject everyone.
+// closes it on the next ping. A lookup error closes it too: a guest is not a member, and an
+// outage must not keep a revoked org's guest connected (Daybreak DB-M6).
 func (l *LobbyManager) GuestCheck(isActive func(ctx context.Context, tenantID string) (bool, error)) func(guestID string) bool {
 	return func(guestID string) bool {
 		if l.db != nil {
@@ -445,17 +446,17 @@ func (l *LobbyManager) GuestCheck(isActive func(ctx context.Context, tenantID st
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		active, err := isActive(ctx, s.TenantID)
-		return err != nil || active
+		return err == nil && active
 	}
 }
 
 // RevokeTenant evicts every guest of tenantID this pod holds, waiting or admitted, and takes
 // them out of their calls.
-func (l *LobbyManager) RevokeTenant(ctx context.Context, tenantID string) {
+func (l *LobbyManager) RevokeTenant(ctx context.Context, tenantID string) error {
 	if l.db != nil {
-		rows, _ := l.db.DeleteTenant(ctx, tenantID)
+		rows, err := l.db.DeleteTenant(ctx, tenantID)
 		l.evictShared(ctx, rows)
-		return
+		return err
 	}
 	type gone struct{ roomID, guestID string }
 	var evict []gone
@@ -470,6 +471,7 @@ func (l *LobbyManager) RevokeTenant(ctx context.Context, tenantID string) {
 	for _, g := range evict {
 		l.evictLiveGuest(ctx, g.roomID, g.guestID)
 	}
+	return nil
 }
 
 // RevokeGuestKey evicts the live session for one revoked guest_key in tenantID's meetingID.
