@@ -1,6 +1,6 @@
 # Member-owned bots, paired as devices (owner decision D16)
 
-Status: draft for the owner's approval, 29 Nov 2026. Hosted KyMessages offers no bots until this
+Status: approved by the owner on 29 Nov 2026. Hosted KyMessages offers no bots until this
 is built. It closes hostile-review M6 and L8, and the bot half of M2.
 
 ## Why
@@ -25,8 +25,8 @@ The E2EE model for bots does not change (e2ee-design §3, E4):
 
 1. **Who may create one.** Any active member of an org, for that org only, from Settings → Bots.
    The member is the owner. An org admin can list, revoke and delete every bot in the org.
-   Staff-only `/api/admin/agents` stays for single mode. In multi mode it accepts only staff-org
-   bots.
+   Self-hosted single mode keeps the existing admin-created bot flow at `/api/admin/agents`.
+   Pairing is required only in multi mode, for staff and customer orgs alike.
 2. **Names.** A bot's username is unique per org (`UNIQUE (org_id, username)`), shown as
    `name (bot of <owner>)`. The migration adds the per-org index and removes the install-wide
    one for bots. People's usernames follow T13 / D15 (keyed on issuer and subject) separately.
@@ -72,11 +72,14 @@ The E2EE model for bots does not change (e2ee-design §3, E4):
 - A bot reaches only rooms it is a member of.
 - The cross-org matrix with the bot device credential.
 
-## Open questions, with recommendations
+- Multi mode enforces both bot caps, and only an org admin can raise them for their own org.
+- Multi mode rejects bot sends that are not `e2ee_room_v1`. Single mode keeps admin-created bots
+  and their existing posting behavior unchanged.
 
-1. **Bots per member.** Recommendation: 5 per member and 50 per org. These are org settings, and
-   only an org admin can raise them.
-2. **Plaintext bots.** Bots may post `plain_v1` today, labelled "Not encrypted (bot)".
-   Recommendation: in multi mode a bot must send `e2ee_room_v1`, like a member.
-3. **Self-hosted.** Recommendation: single mode keeps admin-created bots for one release with a
-   deprecation notice. After that, pairing is the only way in both modes.
+## Owner decisions (29 Nov 2026)
+
+1. **Bot caps:** 5 per member and 50 per org by default. Both are org settings; only an org admin
+   can raise them.
+2. **Hosted message encoding:** In multi mode, bots must send `e2ee_room_v1`.
+3. **Self-hosted:** Single mode keeps admin-created bots indefinitely, with no deprecation.
+   Pairing is required only in multi mode.
