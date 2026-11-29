@@ -4,6 +4,9 @@ on:
   push:
     branches: [main, master]
   pull_request:
+  # The merge queue tests each PR on top of the queue before it merges.
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:
 
 permissions:
