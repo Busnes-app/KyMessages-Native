@@ -41,6 +41,8 @@ var (
 	// ErrPoolUnavailable: the org holds no unexpired storage-pool grant.
 	ErrPoolUnavailable = errors.New("org storage pool grant unknown or expired")
 	ErrForbidden       = errors.New("forbidden")
+	// ErrMailboxFull: a sender's unread to-device mail for one device is at its cap.
+	ErrMailboxFull = errors.New("mailbox full")
 )
 
 // Store defines the unified storage contract implemented across SQLite, PostgreSQL, and MySQL.
@@ -104,6 +106,11 @@ type E2EEStore interface {
 	// replicas; with none left it returns the fallback key without removing it, or ErrNotFound.
 	ClaimOneTimeKey(ctx context.Context, userID, deviceID string) (*E2EEOneTimeKey, error)
 	SendToDevice(ctx context.Context, msgs []E2EEToDevice) error
+	// SendToDeviceCapped is SendToDevice that refuses the whole batch with ErrMailboxFull when
+	// any sender would hold more than maxCount unread messages, or maxBytes of content, for one
+	// recipient device. The check and the insert are one transaction, serialized per sender and
+	// device across replicas.
+	SendToDeviceCapped(ctx context.Context, msgs []E2EEToDevice, maxCount int, maxBytes int64) error
 	// ToDevice reads a device's oldest unacknowledged mail with an ID above after. Keep after
 	// within one read: on PostgreSQL IDs are assigned at insert, not commit, so a row with a
 	// lower ID can appear later, and a stored cursor would skip it.
@@ -111,9 +118,6 @@ type E2EEStore interface {
 	// AckToDevice deletes exactly the named messages of a device, never one it was not shown.
 	AckToDevice(ctx context.Context, userID, deviceID string, ids []int64) error
 	PruneToDevice(ctx context.Context, before time.Time) error
-	// PendingMailFrom counts the unacknowledged mail, and its content bytes, that senderUserID
-	// has queued for one recipient device.
-	PendingMailFrom(ctx context.Context, senderUserID, recipientUserID, recipientDeviceID string) (count int, bytes int64, err error)
 
 	// GetMasterKey reads a user's master key record; ErrNotFound when there is none.
 	GetMasterKey(ctx context.Context, userID string) (*E2EEMasterKey, error)

@@ -355,11 +355,6 @@ func (s *Server) handleE2EESendToDevice(w http.ResponseWriter, r *http.Request) 
 	}
 	msgs := make([]store.E2EEToDevice, 0, len(req.Messages))
 	recipients := map[string]struct{}{}
-	type box struct {
-		n int
-		b int64
-	}
-	queued := map[[2]string]*box{}
 	for _, m := range req.Messages {
 		if !e2eeMsgType.MatchString(m.Type) || m.Content == "" || len(m.Content) > e2eeMaxContent {
 			s.writeError(w, http.StatusBadRequest, "Invalid message")
@@ -386,30 +381,16 @@ func (s *Server) handleE2EESendToDevice(w http.ResponseWriter, r *http.Request) 
 				return
 			}
 		}
-		key := [2]string{m.UserID, m.DeviceID}
-		q := queued[key]
-		if q == nil {
-			n, b, err := s.store.E2EE().PendingMailFrom(r.Context(), user.ID, m.UserID, m.DeviceID)
-			if err != nil {
-				s.writeError(w, http.StatusInternalServerError, "Failed to check the mailbox")
-				return
-			}
-			q = &box{n, b}
-			queued[key] = q
-		}
-		q.n++
-		q.b += int64(len(m.Content))
-		if q.n > e2eeMailPerSender || q.b > e2eeMailBytesPerSender {
-			s.writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "Too much unread mail for this device", "code": "mailbox_full"})
-			return
-		}
 		msgs = append(msgs, store.E2EEToDevice{TenantID: tenantID, RecipientUserID: m.UserID, RecipientDeviceID: m.DeviceID,
 			SenderUserID: user.ID, SenderDeviceID: sender.DeviceID,
 			SenderCurve25519: sender.Curve25519, SenderEd25519: sender.Ed25519, SenderSignature: sender.Signature, SenderMasterSignature: sender.MasterSignature, SenderXWingKey: sender.XWingKey,
 			Type: m.Type, Content: m.Content})
 		recipients[m.UserID] = struct{}{}
 	}
-	if err := s.store.E2EE().SendToDevice(r.Context(), msgs); err != nil {
+	if err := s.store.E2EE().SendToDeviceCapped(r.Context(), msgs, e2eeMailPerSender, e2eeMailBytesPerSender); errors.Is(err, store.ErrMailboxFull) {
+		s.writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "Too much unread mail for this device", "code": "mailbox_full"})
+		return
+	} else if err != nil {
 		s.writeError(w, http.StatusInternalServerError, "Failed to send")
 		return
 	}
