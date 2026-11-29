@@ -2388,6 +2388,7 @@ export const Chat: React.FC<ChatProps> = ({
                 onToggleScreenShare={() => void callCtrlRef.current?.toggleScreenShare()}
                 onToggleProtectIp={() => callCtrlRef.current?.setProtectIp(!callSnap.protectIp)}
                 onLeave={() => void handleLeaveCall()}
+                onAllowWithoutE2EE={() => void callCtrlRef.current?.allowWithoutE2EE()}
               />
             )}
 

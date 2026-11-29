@@ -28,6 +28,13 @@ export interface CallParticipantTile {
  */
 export type CallEncryption = 'e2ee' | 'guests' | 'relay' | 'transit';
 
+/**
+ * What a member's call is holding back until the user agrees, for this call, to go on without
+ * end-to-end encryption (KM-1): `relay` the SFU connection, `guests` links to peers marked as
+ * guests. Nothing of either flows before `allowWithoutE2EE`.
+ */
+export type CallConsent = 'relay' | 'guests';
+
 export interface HybridCallSnapshot {
   callId: string;
   roomId: string;
@@ -43,6 +50,8 @@ export interface HybridCallSnapshot {
   startedAt?: number;
   notice: string;
   encryption: CallEncryption;
+  /** Set while media is held back for the user's per-call choice (`allowWithoutE2EE`). */
+  consent?: CallConsent;
   tiles: CallParticipantTile[];
 }
 
@@ -119,6 +128,12 @@ export class HybridCallController {
 
   private frames: CallFrames | null = null;
   private keys: CallKeys | null = null;
+  // KM-1: the call ID the user let go without end-to-end encryption, the relay step held until
+  // then, and the guest-marked peers whose links were not made.
+  private withoutE2EE = '';
+  private heldRelay: (() => Promise<void>) | null = null;
+  private relayCall = ''; // the call a relay connection is being made for, or 
+  private heldGuests = new Set<string>();
 
   private disposed = false;
   private roomSocket: ChatSocket | null = null;
@@ -221,7 +236,8 @@ export class HybridCallController {
       this.sfuSticky = response.sfu_sticky;
       this.syncPeersMeta(response.peers);
       if (response.mode === 'sfu_livekit' && response.livekit_url && response.livekit_token) {
-        await this.connectLiveKit(response.livekit_url, response.livekit_token);
+        const { livekit_url: url, livekit_token: token } = response;
+        await this.relay(() => this.connectLiveKit(url, token));
       } else {
         this.reconcileP2PPeers();
         if (sameP2PSeat) await this.resendUnansweredOffers(response.peers);
@@ -306,12 +322,64 @@ export class HybridCallController {
     this.emit();
 
     if (joinResp.mode === 'sfu_livekit' && joinResp.livekit_url && joinResp.livekit_token) {
-      await this.connectLiveKit(joinResp.livekit_url, joinResp.livekit_token);
+      const { livekit_url: url, livekit_token: token } = joinResp;
+      await this.relay(() => this.connectLiveKit(url, token));
     } else {
       this.reconcileP2PPeers();
     }
     if (this.disposed) return;
     this.emit();
+  }
+
+  /** The relay can read what it carries: a member's call goes there only once its user agrees. */
+  private async relay(connect: () => Promise<void>): Promise<void> {
+    if (this.mayDropE2EE()) {
+      this.heldRelay = null;
+      await connect();
+      return;
+    }
+    this.heldRelay = connect;
+    this.emit();
+  }
+
+  private mayDropE2EE(): boolean {
+    return !this.frames || (this.callId !== '' && this.withoutE2EE === this.callId);
+  }
+
+  /**
+   * The user agreed to go on without end-to-end encryption for this call (never another one):
+   * the held relay step runs, and links to guest-marked peers are made.
+   */
+  allowWithoutE2EE(): Promise<void> {
+    if (this.disposed || !this.callId) return Promise.resolve();
+    const approved = this.callId;
+    this.withoutE2EE = approved;
+    return this.runMediaTransition(async () => {
+      // Recovery may have moved to another call meanwhile: this answer is not for that one.
+      if (this.callId !== approved) {
+        this.emit();
+        return;
+      }
+      const connect = this.heldRelay;
+      this.heldRelay = null;
+      if (connect) {
+        try { await connect(); } catch (err) {
+          await this.disconnectLiveKit();
+          this.notice = err instanceof Error ? `Relay handoff failed: ${err.message}` : 'Relay handoff failed';
+        }
+      }
+      if (this.mode === 'p2p_mesh' && this.mediaReady) {
+        const held = [...this.heldGuests];
+        this.heldGuests.clear();
+        this.reconcileP2PPeers();
+        // Their offers were dropped while held: offer to them whatever the glare order.
+        for (const id of held) {
+          const entry = this.peerConns.get(id);
+          if (entry && this.myPeerId > id) void this.renegotiatePeer(id, entry);
+        }
+      }
+      this.emit();
+    });
   }
 
   /** Called whenever the server broadcasts a `call.state` event for this room. */
@@ -333,7 +401,10 @@ export class HybridCallController {
 
   private applyCallState(state: CallState): void {
     if (this.disposed || state.room_id !== this.roomId || (this.roomSocket && (state.call_id !== this.callId || (state.epoch !== undefined && state.epoch < this.epoch)))) return;
-    if (state.ended || state.active === false) {
+    // A relay step belongs to its call's answer: another call ID ends this one rather than keep
+    // publishing to, or later connect, a relay nobody agreed to for it (join again asks again).
+    const relayed = !!this.frames && this.callId !== '' && state.call_id !== this.callId && (!!this.livekitRoom || !!this.heldRelay || this.relayCall !== '');
+    if (state.ended || state.active === false || relayed) {
       this.dispose();
       this.opts.onEnded?.();
       return;
@@ -368,6 +439,7 @@ export class HybridCallController {
     if (this.mode !== 'p2p_mesh') return;
 
     const entry = this.ensurePeerConnection(sig.from);
+    if (!entry) return;
     const { pc } = entry;
 
     try {
@@ -422,6 +494,13 @@ export class HybridCallController {
         await this.disconnectLiveKit();
       }
       if (this.disposed) return;
+      if (!this.mayDropE2EE()) {
+        // Held, not taken: the user decides (allowWithoutE2EE) or leaves.
+        this.clearProtectIpTimer();
+        this.heldRelay = () => this.applyMigration(mig);
+        this.emit();
+        return;
+      }
       this.epoch = mig.epoch ?? this.epoch;
       this.clearProtectIpTimer();
       this.migrating = true;
@@ -456,6 +535,7 @@ export class HybridCallController {
     }
 
     if (mig.target_mode === 'p2p_mesh') {
+      this.heldRelay = null;
       this.epoch = mig.epoch ?? this.epoch;
       if (this.mode === 'p2p_mesh') {
         if (mig.reason === 'peer_signaling_ready') {
@@ -721,6 +801,7 @@ export class HybridCallController {
     void this.disconnectLiveKit();
     this.keys?.close();
     this.keys = null;
+    this.heldRelay = null;
     this.frames?.close();
     this.frames = null;
     if (this.localStream) {
@@ -885,7 +966,7 @@ export class HybridCallController {
       const before = this.peerConns.get(pid);
       const entry = this.ensurePeerConnection(pid);
       // Deterministic impolite peer initiates the WebRTC offer to avoid glare.
-      if (entry !== before && this.myPeerId < pid) {
+      if (entry && entry !== before && this.myPeerId < pid) {
         void this.renegotiatePeer(pid, entry);
       }
     }
@@ -894,15 +975,28 @@ export class HybridCallController {
         this.closePeerEntry(pid, entry);
       }
     }
+    for (const pid of this.heldGuests) {
+      if (!activeIds.has(pid) || !this.peersMeta.get(pid)?.is_guest) this.heldGuests.delete(pid);
+    }
   }
 
-  private ensurePeerConnection(peerId: string): PeerConnEntry {
+  private ensurePeerConnection(peerId: string): PeerConnEntry | null {
     const framed = !!this.frames && !this.peersMeta.get(peerId)?.is_guest;
     const existing = this.peerConns.get(peerId);
-    if (existing?.framed === framed) return existing;
+    // A link outside the cipher is kept only while this call's answer allows it.
+    if (existing?.framed === framed && (framed || this.mayDropE2EE())) return existing;
     // A guest made a member (or back): transforms go on only before negotiation, so the link
     // is replaced, never reused.
     if (existing) this.closePeerEntry(peerId, existing);
+    // A link outside the cipher in a member's call waits for the user's choice (KM-1): the
+    // server alone says who is a guest.
+    if (!framed && !this.mayDropE2EE()) {
+      if (!this.heldGuests.has(peerId)) {
+        this.heldGuests.add(peerId);
+        this.emit();
+      }
+      return null;
+    }
 
     const pc = new RTCPeerConnection({
       iceServers: this.iceServers.length > 0 ? this.iceServers : [{ urls: 'stun:stun.l.google.com:19302' }],
@@ -1033,9 +1127,8 @@ export class HybridCallController {
   private async resendUnansweredOffers(peers: CallPeer[]): Promise<void> {
     for (const peer of peers) {
       const id = peerKey(peer);
-      if (!this.isSelfPeer(peer) && this.myPeerId < id && this.peersMeta.has(id)) {
-        await this.renegotiatePeer(id, this.ensurePeerConnection(id), true);
-      }
+      const entry = !this.isSelfPeer(peer) && this.myPeerId < id && this.peersMeta.has(id) ? this.ensurePeerConnection(id) : null;
+      if (entry) await this.renegotiatePeer(id, entry, true);
     }
   }
 
@@ -1100,10 +1193,22 @@ export class HybridCallController {
   // -------------------------------------------------------------------
 
   private async connectLiveKit(url: string, token: string): Promise<void> {
+    const callId = this.callId;
+    this.relayCall = callId;
+    try {
+      await this.connectLiveKitFor(callId, url, token);
+    } finally {
+      if (this.relayCall === callId) this.relayCall = '';
+    }
+  }
+
+  private async connectLiveKitFor(callId: string, url: string, token: string): Promise<void> {
+    // Rechecked after every await: a relay is made only for the call it was agreed for.
+    const gone = () => this.disposed || this.callId !== callId;
     await this.disconnectLiveKit();
     // Dynamic import keeps livekit-client completely out of the cold chat bundle.
     const { Room, RoomEvent, Track } = await import('livekit-client');
-    if (this.disposed) return;
+    if (gone()) return;
 
     // adaptiveStream: false prevents LiveKit from pausing remote video tracks
     // when rendered via MediaStream srcObject instead of RemoteTrack.attach().
@@ -1165,7 +1270,8 @@ export class HybridCallController {
     });
 
     await room.connect(url, token);
-    if (this.disposed) {
+    if (gone()) {
+      if (this.livekitRoom === room) this.livekitRoom = null;
       await room.disconnect(false);
       return;
     }
@@ -1335,6 +1441,7 @@ export class HybridCallController {
       startedAt: this.startedAt,
       notice: this.notice,
       encryption: this.encryption(),
+      ...(this.mayDropE2EE() ? {} : this.heldRelay ? { consent: 'relay' as const } : this.heldGuests.size > 0 ? { consent: 'guests' as const } : {}),
       tiles,
     });
   }

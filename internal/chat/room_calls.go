@@ -235,9 +235,13 @@ func (m *CallManager) joinOwned(ctx context.Context, req JoinCallRequest) (respo
 		candidate[k] = v
 	}
 	candidate[peerID] = peer
-	mode, reason, strict := evaluateCallMode(*tenant, c.session.SFUSticky, candidate)
+	mode, reason, strict := m.callMode(*tenant, c.session.SFUSticky, candidate)
+	full := previous == nil && overP2PBudget(*tenant, candidate) != ""
 	session := c.session
 	m.mu.Unlock()
+	if full {
+		return nil, ErrCallFull
+	}
 	if !created && session.Mode == store.CallModeSFULiveKit && mode == store.CallModeP2PMesh {
 		// Only stepDownOwned may lower privacy after its delay and durable retirement.
 		mode = store.CallModeSFULiveKit
@@ -635,9 +639,7 @@ func (m *CallManager) handleOwnedFrame(ctx context.Context, user string, frame C
 		}
 		_ = m.hub.PublishUser(ctx, to.UserID, Event{Type: EventCallSignal, RoomID: frame.RoomID, UserID: to.UserID, SessionHash: to.sessionHash, Data: MustMarshalData(CallSignalPayload{CallID: c.session.ID, RoomID: frame.RoomID, FromPeerID: from.PeerID, ToPeerID: to.PeerID, Kind: frame.Kind, Data: frame.Data})})
 	case ClientFrameCallICEFailed:
-		unlock()
-		unlock = nil
-		_, _ = m.escalateOwned(ctx, frame.RoomID, user, "ice_failed")
+		// Hosted: one member's network never moves everyone's media to the relay (KM-1).
 	case ClientFrameCallMigrated:
 		m.mu.Lock()
 		if p := c.peers[from.PeerID]; p != nil && frame.Epoch == c.session.Epoch {
@@ -659,7 +661,7 @@ func (m *CallManager) handleOwnedFrame(ctx context.Context, user string, frame C
 		if frame.ProtectIP != nil && (!*frame.ProtectIP || m.livekit != nil) {
 			p.ProtectIP = *frame.ProtectIP
 		}
-		mode, reason, _ := evaluateCallMode(c.tenant, c.session.SFUSticky, c.peers)
+		mode, reason, _ := m.callMode(c.tenant, c.session.SFUSticky, c.peers)
 		escalate := c.session.Mode == store.CallModeP2PMesh && mode == store.CallModeSFULiveKit && m.livekit != nil
 		if !escalate {
 			m.maybeScheduleStepDownLocked(frame.RoomID, c)
@@ -692,7 +694,7 @@ func (m *CallManager) stepDownOwned(room, call string) {
 	}
 	m.mu.Lock()
 	c.stepDownTimer = nil
-	mode, reason, _ := evaluateCallMode(c.tenant, c.session.SFUSticky, c.peers)
+	mode, reason, _ := m.callMode(c.tenant, c.session.SFUSticky, c.peers)
 	session := c.session
 	empty := len(c.peers) == 0
 	m.mu.Unlock()

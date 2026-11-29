@@ -31,6 +31,11 @@ var (
 	ErrCallSeatLost = errors.New("call seat ended while joining")
 	// ErrCallNotActive is returned when operating on a room without an active call.
 	ErrCallNotActive = errors.New("no active call in this room")
+	// ErrCallFull is returned when a hosted call is already at its P2P limit (KM-1, until the
+	// SFU carries encrypted media).
+	ErrCallFull = errors.New("call is at its participant limit")
+	// ErrEscalationRefused is returned when a member asks to move a hosted call to the relay.
+	ErrEscalationRefused = errors.New("hosted calls are not moved to the relay on request")
 )
 
 // JoinCallRequest carries client capabilities and preferences when joining a room call.
@@ -546,7 +551,8 @@ func (m *CallManager) Leave(ctx context.Context, roomID, userID string) {
 // user-requested escalation). Sets SFUSticky=true when reason is "ice_failed".
 func (m *CallManager) ForceEscalate(ctx context.Context, roomID, userID, reason string) (*CallStatePayload, error) {
 	if m.routing != nil {
-		return m.escalateOwned(ctx, roomID, userID, reason)
+		// Hosted: a member's request never moves everyone's media to the relay (KM-1).
+		return nil, ErrEscalationRefused
 	}
 	if reason == "" {
 		reason = "manual"
@@ -792,7 +798,7 @@ func (m *CallManager) maybeScheduleStepDownLocked(roomID string, c *activeCall) 
 	if c.session.Mode != store.CallModeSFULiveKit || c.session.SFUSticky {
 		return
 	}
-	desiredMode, _, _ := evaluateCallMode(c.tenant, c.session.SFUSticky, c.peers)
+	desiredMode, _, _ := m.callMode(c.tenant, c.session.SFUSticky, c.peers)
 	if desiredMode != store.CallModeP2PMesh {
 		c.stopStepDownLocked()
 		return
@@ -927,12 +933,50 @@ func (m *CallManager) deliverToUser(ctx context.Context, userID string, ev Event
 // from Section 6.2 of the design spec.
 // strictSFU is true when privacy or tenant policy forbids falling back to P2P if LiveKit is unset.
 func evaluateCallMode(tenant store.Tenant, sfuSticky bool, peers map[string]*callPeer) (mode, reason string, strictSFU bool) {
+	mode, reason, strictSFU = policyCallMode(tenant, sfuSticky, peers)
+	if mode == "" {
+		if reason = overP2PBudget(tenant, peers); reason != "" {
+			return store.CallModeSFULiveKit, reason, false
+		}
+		return store.CallModeP2PMesh, "within_p2p_budget", false
+	}
+	return mode, reason, strictSFU
+}
+
+// callMode is evaluateCallMode, except for hosted (room-routed) calls: until E6 PR 2 puts frame
+// encryption through the SFU, the P2P budget is a cap enforced at join (joinOwned), never a reason
+// to move media to the relay, and an ICE failure never pins a call there.
+func (m *CallManager) callMode(tenant store.Tenant, sfuSticky bool, peers map[string]*callPeer) (mode, reason string, strictSFU bool) {
+	if m.routing == nil {
+		return evaluateCallMode(tenant, sfuSticky, peers)
+	}
+	if mode, reason, strictSFU = policyCallMode(tenant, false, peers); mode != "" {
+		return mode, reason, strictSFU
+	}
+	return store.CallModeP2PMesh, "within_p2p_budget", false
+}
+
+// policyCallMode is the SFU a policy, privacy choice or ICE failure requires, else mode "".
+func policyCallMode(tenant store.Tenant, sfuSticky bool, peers map[string]*callPeer) (mode, reason string, strictSFU bool) {
 	if tenant.P2PPolicy == store.P2PPolicySFUOnly {
 		return store.CallModeSFULiveKit, "tenant_policy", true
 	}
 	if sfuSticky {
 		return store.CallModeSFULiveKit, "ice_failed", false
 	}
+	for _, p := range peers {
+		if p.ProtectIP {
+			return store.CallModeSFULiveKit, "protect_ip", true
+		}
+		if p.IsGuest && tenant.GuestForceSFU {
+			return store.CallModeSFULiveKit, "guest_joined", true
+		}
+	}
+	return "", "", false
+}
+
+// overP2PBudget names the limit peers exceed for a P2P mesh, or "".
+func overP2PBudget(tenant store.Tenant, peers map[string]*callPeer) string {
 	maxVideo := tenant.P2PMaxVideo
 	if maxVideo <= 0 {
 		maxVideo = 2
@@ -941,32 +985,19 @@ func evaluateCallMode(tenant store.Tenant, sfuSticky bool, peers map[string]*cal
 	if maxAudio <= 0 {
 		maxAudio = 4
 	}
-
 	var anyVideo, anyScreen bool
 	for _, p := range peers {
-		if p.ProtectIP {
-			return store.CallModeSFULiveKit, "protect_ip", true
-		}
-		if p.IsGuest && tenant.GuestForceSFU {
-			return store.CallModeSFULiveKit, "guest_joined", true
-		}
-		if p.Video {
-			anyVideo = true
-		}
-		if p.ScreenShare {
-			anyScreen = true
-		}
+		anyVideo = anyVideo || p.Video
+		anyScreen = anyScreen || p.ScreenShare
 	}
-
 	n := len(peers)
-	if anyScreen && n > 2 {
-		return store.CallModeSFULiveKit, "screen_share", false
+	switch {
+	case anyScreen && n > 2:
+		return "screen_share"
+	case anyVideo && n > maxVideo:
+		return "video_limit"
+	case n > maxAudio:
+		return "audio_limit"
 	}
-	if anyVideo && n > maxVideo {
-		return store.CallModeSFULiveKit, "video_limit", false
-	}
-	if n > maxAudio {
-		return store.CallModeSFULiveKit, "audio_limit", false
-	}
-	return store.CallModeP2PMesh, "within_p2p_budget", false
+	return ""
 }

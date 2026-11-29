@@ -143,6 +143,10 @@ func (s *Server) handleCallJoin(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusForbidden, "Organization is suspended or inactive")
 		return
 	}
+	if errors.Is(err, chat.ErrCallFull) {
+		s.writeJSON(w, http.StatusConflict, map[string]string{"error": "This call is full", "code": "call_full"})
+		return
+	}
 	if errors.Is(err, chat.ErrSFUUnavailable) {
 		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{
 			"error": "LiveKit SFU is required for this call policy or IP privacy setting, but LiveKit is not configured on this server",
@@ -233,6 +237,8 @@ func (s *Server) handleCallEscalate(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusNotFound, "No active call in this room")
 	case errors.Is(err, store.ErrForbidden):
 		s.writeError(w, http.StatusForbidden, "Join the call before escalating")
+	case errors.Is(err, chat.ErrEscalationRefused):
+		s.writeJSON(w, http.StatusConflict, map[string]string{"error": "This call stays end-to-end encrypted", "code": "escalation_refused"})
 	case errors.Is(err, chat.ErrSFUUnavailable):
 		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{
 			"error": "LiveKit SFU is not configured on this server",
