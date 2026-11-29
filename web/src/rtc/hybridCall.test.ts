@@ -837,6 +837,24 @@ describe('HybridCallController call encryption (E6)', () => {
     t.controller.handleCallState({ call_id: 'c2', room_id: 'r', mode: 'p2p_mesh', epoch: 1, sfu_sticky: false, active: true, peers: [...t.response.peers, guest2] });
     expect(t.snapshots.at(-1)?.consent).toBe('guests');
     expect(t.sendCallSignal.mock.calls.filter((c) => c[3] === 'offer').map((c) => c[2])).not.toContain('z-guest2');
+    // The guest allowed in the earlier call keeps its peer ID: its link closes and stays unmade.
+    const toGuest = t.PeerConnection.instances[1];
+    expect(toGuest.close).toHaveBeenCalled();
+    expect(t.PeerConnection.instances).toHaveLength(2);
+    t.controller.dispose();
+  });
+
+  it('never runs an answer for a call that has since been replaced', async () => {
+    const t = setup();
+    const peers = t.response.peers.filter((p) => !p.is_guest);
+    const sfu = { ...t.response, peers, mode: 'sfu_livekit' as const, livekit_url: 'wss://lk.example.test', livekit_token: 'tok' };
+    await t.controller.start(sfu, { audio: false, video: false, protectIp: false });
+    const allowed = t.controller.allowWithoutE2EE();
+    // The server replaces the call before the queued answer runs.
+    t.controller.handleCallState({ call_id: 'c2', room_id: 'r', mode: 'sfu_livekit', epoch: 1, sfu_sticky: false, active: true, peers });
+    await allowed;
+    expect(mockConnect).not.toHaveBeenCalled();
+    expect(t.snapshots.at(-1)?.consent).toBe('relay');
     t.controller.dispose();
   });
 

@@ -351,8 +351,14 @@ export class HybridCallController {
    */
   allowWithoutE2EE(): Promise<void> {
     if (this.disposed || !this.callId) return Promise.resolve();
-    this.withoutE2EE = this.callId;
+    const approved = this.callId;
+    this.withoutE2EE = approved;
     return this.runMediaTransition(async () => {
+      // Recovery may have moved to another call meanwhile: this answer is not for that one.
+      if (this.callId !== approved) {
+        this.emit();
+        return;
+      }
       const connect = this.heldRelay;
       this.heldRelay = null;
       if (connect) {
@@ -973,7 +979,8 @@ export class HybridCallController {
   private ensurePeerConnection(peerId: string): PeerConnEntry | null {
     const framed = !!this.frames && !this.peersMeta.get(peerId)?.is_guest;
     const existing = this.peerConns.get(peerId);
-    if (existing?.framed === framed) return existing;
+    // A link outside the cipher is kept only while this call's answer allows it.
+    if (existing?.framed === framed && (framed || this.mayDropE2EE())) return existing;
     // A guest made a member (or back): transforms go on only before negotiation, so the link
     // is replaced, never reused.
     if (existing) this.closePeerEntry(peerId, existing);
