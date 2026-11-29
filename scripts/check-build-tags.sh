@@ -19,15 +19,13 @@ if hits=$(git grep -nE -e '(^|[^[:alnum:]_-])--?tags|kye2e|kyhosted|GOFLAGS' -- 
 fi
 
 # The three gate files say what they must.
-grep -qx '//go:build !kye2e && !kyhosted' internal/config/gate_release.go &&
-  grep -qx 'const multiTenantBuild = false' internal/config/gate_release.go && grep -qx 'const HostedBuild = false' internal/config/gate_release.go ||
-  { echo "internal/config/gate_release.go must be //go:build !kye2e && !kyhosted with both constants false" >&2; exit 1; }
-grep -qx '//go:build kye2e && !kyhosted' internal/config/gate_kye2e.go &&
-  grep -qx 'const multiTenantBuild = true' internal/config/gate_kye2e.go && grep -qx 'const HostedBuild = false' internal/config/gate_kye2e.go ||
-  { echo "internal/config/gate_kye2e.go must be //go:build kye2e && !kyhosted with multiTenantBuild true, HostedBuild false" >&2; exit 1; }
-grep -qx '//go:build kyhosted && !kye2e' internal/config/gate_hosted.go &&
-  grep -qx 'const multiTenantBuild = true' internal/config/gate_hosted.go && grep -qx 'const HostedBuild = true' internal/config/gate_hosted.go ||
-  { echo "internal/config/gate_hosted.go must be //go:build kyhosted && !kye2e with both constants true" >&2; exit 1; }
+gate() { # file build-line multiTenantBuild HostedBuild
+  { grep -qx "//go:build $2" "$1" && grep -qx "const multiTenantBuild = $3" "$1" && grep -qx "const HostedBuild = $4" "$1"; } ||
+    { echo "$1 must be //go:build $2 with multiTenantBuild = $3, HostedBuild = $4" >&2; exit 1; }
+}
+gate internal/config/gate_release.go '!kye2e && !kyhosted' false false
+gate internal/config/gate_kye2e.go 'kye2e && !kyhosted' true false
+gate internal/config/gate_hosted.go 'kyhosted && !kye2e' true true
 
 go vet -tags kyhosted ./...
 go test -count=1 -run '^TestHostedCommands$' ./cmd/server/
