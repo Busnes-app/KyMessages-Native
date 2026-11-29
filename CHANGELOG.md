@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Refresh the vendored browser assets to ky-ui `0.13.0`. The shipped browser bundle is unchanged.
 - Introduce the native KyMessages server with direct messages, channels, threaded
   replies, attachments, Web Push, voice and video calls, and guest meetings.
 - Add KyIdentity sign-in and directory sync, SCIM provisioning, and an operator
