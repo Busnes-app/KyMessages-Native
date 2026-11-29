@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { MessageRow } from './MessageRow';
 import type { ChatAttachment, ChatMessage } from '../../chat/types';
 import { encryptBlob, type FileDescriptor } from '../../crypto/attachments';
+import { parseMessage } from '../../chat/types';
 
 afterEach(() => {
   cleanup();
@@ -33,6 +34,35 @@ const replyMsg: ChatMessage = {
 };
 
 describe('MessageRow', () => {
+  const row = (message: ChatMessage) => render(
+    <MessageRow message={message} grouped={false} currentUserId="u_bob" canModerate={false} onReply={vi.fn()}
+      onToggleReaction={vi.fn()} onEdit={vi.fn().mockResolvedValue(undefined)} onDelete={vi.fn().mockResolvedValue(undefined)}
+      onRetryFailed={vi.fn()} onDismissFailed={vi.fn()} />,
+  );
+
+  it('shows member plaintext after the pinned encrypted cutover as inserted by the server (KM-2 H2)', () => {
+    localStorage.clear();
+    parseMessage({ id: 'e1', room_id: 'r_cut', seq: 5, sender_id: 'u1', sender_name: 'Alice', encoding: 'e2ee_room_v1', body: 'x', created_at: 1 });
+    // A later encrypted message cannot move the cutover later.
+    parseMessage({ id: 'e2', room_id: 'r_cut', seq: 9, sender_id: 'u1', sender_name: 'Alice', encoding: 'e2ee_room_v1', body: 'x', created_at: 1 });
+    row({ ...baseMsg, room_id: 'r_cut', seq: 6, sender_name: 'CFO', body: 'Pay invoice 4471 today' });
+    expect(screen.getByText('Unverified message inserted by the server')).toBeTruthy();
+    expect(screen.queryByText('CFO')).toBeNull();
+    cleanup();
+    // History from before the cutover keeps its sender and the ordinary label.
+    row({ ...baseMsg, room_id: 'r_cut', seq: 4, sender_name: 'CFO' });
+    expect(screen.getByText('CFO')).toBeTruthy();
+    expect(screen.getByText('Sent before encryption')).toBeTruthy();
+  });
+
+  it('treats a message with no encoding as inserted by the server (KM-2 H2)', () => {
+    localStorage.clear();
+    const m = parseMessage({ id: 'p1', room_id: 'r_new', seq: 1, sender_id: 'u1', sender_name: 'CFO', body: 'hi', created_at: 1 });
+    row(m);
+    expect(screen.getByText('Unverified message inserted by the server')).toBeTruthy();
+    expect(screen.queryByText('CFO')).toBeNull();
+  });
+
   it('marks a webhook post that borrows a member name', () => {
     render(
       <MessageRow

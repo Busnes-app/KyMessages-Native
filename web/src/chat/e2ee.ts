@@ -738,6 +738,12 @@ export const vouchForBot = (botId: string, expectedEpoch: number, change: { add?
 
 export const identityChanges = (): Promise<IdentityChange[]> => identityEngine().then(({ e }) => e.identityChanges());
 
+/** KM-2 H3: the fingerprints to compare with a colleague, and whether this user verified them. */
+export const colleagueIdentity = (userId: string) => identityEngine().then(({ e }) => e.colleagueIdentity(userId));
+
+export const markColleagueVerified = (userId: string, fingerprint: string, verified: boolean) =>
+  identityEngine().then(({ e }) => e.markColleagueVerified(userId, fingerprint, verified));
+
 /** Accepts exactly the change the viewer saw, from previous to fingerprint. */
 export async function acceptIdentity(userId: string, previous: string, fingerprint: string): Promise<void> {
   const { e } = await identityEngine();

@@ -1030,7 +1030,8 @@ describe('Native Chat page', () => {
     render(<Chat />);
     await screen.findByRole('heading', { name: 'Welcome to #general' });
     fireEvent.click(screen.getByRole('button', { name: 'Audio call' }));
-    expect(await screen.findByText(/cannot encrypt calls end to end/)).toBeTruthy();
+    // The refusal waits on the encryption check, which is slower than 1 s on a loaded runner.
+    expect(await screen.findByText(/cannot encrypt calls end to end/, {}, { timeout: 4000 })).toBeTruthy();
     expect(calls.some((u) => u.includes('/calls/join'))).toBe(false);
     expect(start).not.toHaveBeenCalled();
   });

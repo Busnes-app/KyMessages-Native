@@ -193,6 +193,8 @@ function abortable<T>(p: Promise<T>, signal?: AbortSignal, late?: () => Error | 
 const previousKey = (fp: string, version: number) => `identity:previous:${fp}:${version}`;
 const pinKey = (userId: string) => `mpin:${userId}`;
 const changeKey = (userId: string) => `mchg:${userId}`;
+/** KM-2 H3: the colleague fingerprint this device's user compared out of band and marked verified. */
+const verifiedKey = (userId: string) => `mvfy:${userId}`;
 /** The newest device list seen for one identity: scoped to org, user, fingerprint and version. */
 const listKey = (tenantId: string, userId: string, fingerprint: string, version: number) => `dlh:${tenantId}:${userId}:${fingerprint}:${version}`;
 /** The newest owner-signed list seen for one bot, per owner identity (E4). */
@@ -585,6 +587,31 @@ export class Identity {
       this.changed = false;
       this.notify();
     }
+  }
+
+  /**
+   * KM-2 H3: what the verification screen compares. Own and colleague fingerprints are the
+   * pinned ones; none is returned while a change is pending (the change prompt shows instead).
+   * verified says the user marked exactly this colleague fingerprint as compared; a later key
+   * reads as not verified again. Until D7's key-transparency log, this is the only check of a
+   * first-seen key that does not come from the server.
+   */
+  async colleague(userId: string): Promise<{ own: string; theirs: string; verified: boolean } | undefined> {
+    const l = await this.local();
+    if (!l) return undefined;
+    const pin = await this.ctx.store.get<PinRecord>(pinKey(userId));
+    if (!pin || !validPin(pin) || (await this.ctx.store.get(changeKey(userId)))) return undefined;
+    return { own: l.fingerprint, theirs: pin.fingerprint, verified: (await this.ctx.store.get<string>(verifiedKey(userId))) === pin.fingerprint };
+  }
+
+  /** Marks userId's pinned key verified, only if it is still exactly fingerprint. */
+  markVerified(userId: string, fingerprint: string, verified: boolean): Promise<void> {
+    return this.ctx.locked(async () => {
+      const c = await this.colleague(userId);
+      if (!c || c.theirs !== fingerprint) throw new Error('This key changed; compare it again.');
+      await this.ctx.store.write(verified ? [[verifiedKey(userId), fingerprint]] : [], verified ? [] : [verifiedKey(userId)]);
+      this.notify();
+    });
   }
 
   changes(): Promise<IdentityChange[]> {

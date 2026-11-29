@@ -19,6 +19,7 @@ import {
   knockGuestMeet,
   leaveGuestCall,
   sendGuestMessage,
+  GuestChatOff,
 } from '../chat/client';
 import { formatTime } from '../chat/state';
 import type { ChatMessage, GuestMeetInfo, WsServerEvent, WsStatus } from '../chat/types';
@@ -62,6 +63,7 @@ export const GuestMeeting: React.FC<GuestMeetingProps> = ({ token, appName }) =>
   const [draft, setDraft] = useState('');
   const [sendingMsg, setSendingMsg] = useState(false);
   const [chatError, setChatError] = useState('');
+  const [chatOff, setChatOff] = useState(false);
   const [chatOpen, setChatOpen] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth > 820 : true,
   );
@@ -349,6 +351,7 @@ export const GuestMeeting: React.FC<GuestMeetingProps> = ({ token, appName }) =>
       setDraft('');
       setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]));
     } catch (err) {
+      if (err instanceof GuestChatOff) setChatOff(true);
       setChatError(err instanceof Error ? err.message : 'Could not send message');
     } finally {
       setSendingMsg(false);
@@ -640,7 +643,7 @@ export const GuestMeeting: React.FC<GuestMeetingProps> = ({ token, appName }) =>
               )}
               <div ref={msgEndRef} />
             </div>
-            <form onSubmit={handleSendMessage} className="ky-guest-chat-form">
+            {chatOff ? null : <form onSubmit={handleSendMessage} className="ky-guest-chat-form">
               <input
                 type="text"
                 aria-label="Message meeting"
@@ -652,7 +655,7 @@ export const GuestMeeting: React.FC<GuestMeetingProps> = ({ token, appName }) =>
               <button type="submit" disabled={!draft.trim() || sendingMsg} aria-label="Send message">
                 <Send size={15} aria-hidden="true" />
               </button>
-            </form>
+            </form>}
           </aside>
         )}
       </div>

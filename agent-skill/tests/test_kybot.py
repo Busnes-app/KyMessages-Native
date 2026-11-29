@@ -155,6 +155,8 @@ class FakeServer:
             return {}
         parts = p.split("/")
         if p.startswith("/api/v1/rooms/") and len(parts) == 5 and method == "GET":
+            if user not in self.rooms.get(parts[4], ()):  # as the server: no room detail for a non-member
+                raise SystemExit(f"GET {p}: HTTP 404 Room not found")
             return {"members": [{"user_id": u} for u in self.rooms[parts[4]]]}
         if p.endswith("/attachments") and method == "POST":
             assert q == "encrypted=1"
@@ -326,6 +328,27 @@ class Trust(unittest.TestCase):
         reply = self.alice.send("r1", "thanks")
         self.bot.sync()
         self.assertEqual(self.bot.open(reply)["body"], "thanks")
+
+    def test_a_key_whose_sender_left_since_is_still_read(self):
+        self.env.vouch("u_alice", "bot_helper", self.bot)
+        sent = self.alice.send("r1", "sent before leaving")
+        self.env.server.rooms["r1"] = ["bot_helper"]
+        self.bot.sync()
+        self.assertEqual(self.bot.open(sent)["body"], "sent before leaving")
+
+    def test_a_room_key_from_outside_its_room_is_refused(self):
+        # Daybreak DB-M1: a vouched sender's key for a room the bot is not in is not stored.
+        self.env.vouch("u_alice", "bot_helper", self.bot)
+        self.env.server.rooms["r_other"] = ["u_alice", "bot_helper"]
+        sent = self.alice.send("r_other", "not your room")
+        self.env.server.rooms["r_other"] = ["u_alice"]
+        self.assertEqual(self.bot.sync(), [])
+        self.assertIn("error", self.bot.open(sent))
+        # The refused mail was acknowledged (the room lookup's 404 ended nothing), so later mail flows.
+        self.assertEqual(self.env.mail_to(self.bot), 0)
+        reply = self.alice.send("r1", "still reachable")
+        self.bot.sync()
+        self.assertEqual(self.bot.open(reply)["body"], "still reachable")
 
     def test_an_unvouched_bot_gets_no_keys_and_its_keys_are_refused(self):
         self.alice.send("r1", "secret")

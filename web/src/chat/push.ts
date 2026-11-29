@@ -172,3 +172,21 @@ export async function disableBrowserPush(): Promise<PushState> {
   }
   return Notification.permission === 'denied' ? { kind: 'denied' } : { kind: 'disabled' };
 }
+
+// D11: notifications show no room name unless the user chose that, on this browser. The choice
+// sits in the Cache API, which the service worker can read; sw.js uses the same names.
+const PREFS_CACHE = 'kym-prefs';
+const ROOM_TITLES = '/__prefs/notification-room-titles';
+
+export async function roomTitlesInNotifications(): Promise<boolean> {
+  if (typeof caches === 'undefined') return false;
+  const r = await (await caches.open(PREFS_CACHE)).match(ROOM_TITLES);
+  return (await r?.text()) === 'on';
+}
+
+export async function setRoomTitlesInNotifications(on: boolean): Promise<void> {
+  if (typeof caches === 'undefined') return;
+  const c = await caches.open(PREFS_CACHE);
+  if (on) await c.put(ROOM_TITLES, new Response('on'));
+  else await c.delete(ROOM_TITLES);
+}

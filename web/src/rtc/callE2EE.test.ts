@@ -467,6 +467,16 @@ describe('CallKeys', () => {
     expect(a.sealedFor).toEqual(['u_bob/DEV_BOB_01#2']);
   });
 
+  it('keeps an early hello for a peer the roster names only later (M10)', async () => {
+    const a = participant('DEV_ALICE_1');
+    await a.keys.start();
+    await a.keys.onSignal('p_bob', { v: 1, t: 'device', device_id: 'DEV_BOB_01' });
+    await a.keys.onSignal('p_carol', { v: 1, t: 'device', device_id: 'DEV_CAROL1' });
+    await a.keys.setMembers(new Map([['p_bob', 'u_bob']]));
+    await a.keys.setMembers(new Map([['p_bob', 'u_bob'], ['p_carol', 'u_carol']]));
+    expect(a.sealedFor.some((s) => s.startsWith('u_carol/DEV_CAROL1#'))).toBe(true);
+  });
+
   it('refuses malformed wire data', async () => {
     const a = participant('DEV_ALICE_1');
     await a.keys.setMembers(new Map([['p_bob', 'u_bob']]));
@@ -496,6 +506,36 @@ describe('CallFrames', () => {
       await frames.setSendKey(2, raw);
       expect(posted.map((m) => m.op)).toEqual(['suspend', 'drop', 'send']);
     } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  // M10 (Daybreak DB-L1): two join rotations whose derivations finish out of order install the
+  // later key, never the older one.
+  it('installs the later of two keys whose derivations finish out of order', async () => {
+    const posted: { op: string; index?: number }[] = [];
+    vi.stubGlobal('RTCRtpScriptTransform', class {});
+    vi.stubGlobal('Worker', class { postMessage(m: { op: string; index?: number }) { posted.push(m); } terminate() {} });
+    const real = crypto.subtle.importKey.bind(crypto.subtle);
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((r) => (release = r));
+    let first = true;
+    const spy = vi.spyOn(crypto.subtle, 'importKey').mockImplementation(async (...a: Parameters<SubtleCrypto['importKey']>) => {
+      if (first) {
+        first = false;
+        await held;
+      }
+      return real(...a);
+    });
+    try {
+      const frames = new CallFrames();
+      const older = frames.setSendKey(1, new Uint8Array(32).fill(1));
+      await frames.setSendKey(2, new Uint8Array(32).fill(2));
+      release();
+      await older;
+      expect(posted.filter((m) => m.op === 'send').map((m) => m.index)).toEqual([2]);
+    } finally {
+      spy.mockRestore();
       vi.unstubAllGlobals();
     }
   });

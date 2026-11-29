@@ -19,7 +19,9 @@ import {
   Users,
   Video,
   X,
+  ShieldCheck,
 } from 'lucide-react';
+import { VerifyIdentity } from './VerifyIdentity';
 import type {
   ChatDirectoryUser,
   ChatMessage,
@@ -129,6 +131,7 @@ export const RoomDetailsDrawer: React.FC<RoomDetailsDrawerProps> = ({
   const [notifyMode, setNotifyMode] = useState<NotifyMode>('all');
   const [savingNotify, setSavingNotify] = useState(false);
   const [memberFilter, setMemberFilter] = useState('');
+  const [verifyId, setVerifyId] = useState('');
   const [addUserId, setAddUserId] = useState('');
   const [busyAction, setBusyAction] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
@@ -759,7 +762,8 @@ export const RoomDetailsDrawer: React.FC<RoomDetailsDrawerProps> = ({
                         const canRemove = !isDM && (isSelf || (canModerate && m.role !== 'owner'));
                         const confirming = confirmRemoveId === m.user_id;
                         return (
-                          <div key={m.user_id} className="chat-member-row">
+                          <React.Fragment key={m.user_id}>
+                          <div className="chat-member-row">
                             <span className="chat-member-avatar" aria-hidden="true">
                               {initialsFor(label)}
                             </span>
@@ -775,6 +779,18 @@ export const RoomDetailsDrawer: React.FC<RoomDetailsDrawerProps> = ({
                               </div>
                             </div>
                             <div className="chat-member-actions">
+                              {!isSelf && !isBot && !confirming && (
+                                <button
+                                  type="button"
+                                  className="chat-icon-btn"
+                                  title={`Verify ${label}`}
+                                  aria-label={`Verify ${label}`}
+                                  aria-expanded={verifyId === m.user_id}
+                                  onClick={() => setVerifyId(verifyId === m.user_id ? '' : m.user_id)}
+                                >
+                                  <ShieldCheck size={14} />
+                                </button>
+                              )}
                               {!isSelf && !confirming && (
                                 <button
                                   type="button"
@@ -821,6 +837,8 @@ export const RoomDetailsDrawer: React.FC<RoomDetailsDrawerProps> = ({
                               )}
                             </div>
                           </div>
+                          {verifyId === m.user_id && <VerifyIdentity currentUserId={currentUserId} userId={m.user_id} label={label} />}
+                          </React.Fragment>
                         );
                       })
                     )}

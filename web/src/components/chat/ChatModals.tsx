@@ -358,8 +358,9 @@ export const SearchModal: React.FC<SearchModalProps> = ({ userId, rooms, activeR
     setErr('');
     const timer = setTimeout(() => {
       void searchIndexFor(userId)
-        // Show only what the server still vouches for (fails closed if it cannot be asked).
-        .then((index) => index.search(trimmed, scopeCurrent && activeRoomId ? activeRoomId : undefined, 50, abort.signal, (h) => freshHits(index, h, fetchMessageStates)))
+        // KM-2 H5: typing asks the server nothing, so it never learns which messages match. Hits
+        // from rooms this user has left are dropped here; the opened hit is checked on select.
+        .then((index) => index.search(trimmed, scopeCurrent && activeRoomId ? activeRoomId : undefined, 50, abort.signal, async (h) => h.filter((x) => roomById.has(x.room_id))))
         .then((res) => {
           if (!cancelled) setHits(res);
         })
@@ -376,11 +377,24 @@ export const SearchModal: React.FC<SearchModalProps> = ({ userId, rooms, activeR
       abort.abort();
       clearTimeout(timer);
     };
-  }, [query, scopeCurrent, activeRoomId, userId]);
+  }, [query, scopeCurrent, activeRoomId, userId, roomById]);
 
+  // Only the hit the user opens is checked with the server: still readable, not deleted, and
+  // not edited since it was indexed (fails closed if the server cannot be asked).
   const selectHit = (hit: SearchHit) => {
-    onSelectHit(hit.room_id, hit.seq);
-    onClose();
+    setErr('');
+    void searchIndexFor(userId)
+      .then((index) => freshHits(index, [hit], fetchMessageStates))
+      .then((fresh) => {
+        if (fresh.length === 0) {
+          setHits((prev) => prev.filter((h) => h.id !== hit.id));
+          setErr('That message was deleted or edited since this device indexed it.');
+          return;
+        }
+        onSelectHit(hit.room_id, hit.seq);
+        onClose();
+      })
+      .catch((e) => setErr(e instanceof Error ? e.message : 'Could not open that message'));
   };
 
   return (

@@ -158,10 +158,11 @@ describe('post-quantum room keys (E7)', () => {
     server.join('r', 'u_alice', 'u_bob');
     legacy(server, bob, seed);
     const m1 = post('r', alice, await alice.encrypt('r', { type: 'text', body: 'legacy' }));
-    // Its X-Wing key is not needed for a v1 room key.
+    // Its X-Wing key is not needed for a v1 room key. A device from before E7 signed itself
+    // without one, so it still takes v1 (Daybreak DB-M2 refuses v1 only after that).
     const store = await openCryptoStore(bobStore);
     const xw = await store.get('xwing');
-    await store.write([], ['xwing']);
+    await store.write([['identity:signed', { version: 1, device_id: bob.deviceId }]], ['xwing']);
     expect(await read(bob, m1)).toBe('legacy');
     // The device signs itself again, with its key, at its next status check (as a device
     // signed before E7 does), and the next message goes out under a new, sealed session.
@@ -172,5 +173,42 @@ describe('post-quantum room keys (E7)', () => {
     const m2 = post('r', alice, await alice.encrypt('r', { type: 'text', body: 'sealed now' }));
     expect(parseEnvelope(m2.body)!.session_id).not.toBe(parseEnvelope(m1.body)!.session_id);
     expect(await read(bob, m2)).toBe('sealed now');
+  });
+
+  it('refuses a classical room key once its own X-Wing key is published (Daybreak DB-M2)', async () => {
+    const server = new FakeKeyServer();
+    const { e: alice } = await person(server, 'u_alice');
+    const { e: bob, seed } = await person(server, 'u_bob');
+    server.join('r', 'u_alice', 'u_bob');
+    // A server replays Bob's valid pre-E7 record to a sender who never saw his key.
+    legacy(server, bob, seed);
+    const m = post('r', alice, await alice.encrypt('r', { type: 'text', body: 'downgraded' }));
+    expect(mailTo(server, bob)).toBe(1);
+    expect(await read(bob, m)).not.toBe('downgraded');
+  });
+
+  it('still reads a key whose sender left the room before it arrived (DB-M1, history kept)', async () => {
+    const server = new FakeKeyServer();
+    const { e: alice } = await person(server, 'u_alice');
+    const { e: bob } = await person(server, 'u_bob');
+    server.join('r', 'u_alice', 'u_bob');
+    const m = post('r', alice, await alice.encrypt('r', { type: 'text', body: 'sent before leaving' }));
+    server.leave('r', 'u_alice');
+    expect(await read(bob, m)).toBe('sent before leaving');
+  });
+
+  it('stores no room key, nor queues it for backup, from outside its room (Daybreak DB-M1)', async () => {
+    const server = new FakeKeyServer();
+    const { e: alice } = await person(server, 'u_alice');
+    const { e: bob, store: bobStore } = await person(server, 'u_bob');
+    server.join('r', 'u_alice', 'u_bob');
+    const m = post('r', alice, await alice.encrypt('r', { type: 'text', body: 'not your room' }));
+    expect(mailTo(server, bob)).toBe(1);
+    server.leave('r', 'u_bob');
+    expect(await read(bob, m)).not.toBe('not your room');
+    const store = await openCryptoStore(bobStore);
+    expect((await store.list('bq:')).length).toBe(0);
+    expect((await store.list('in:')).length).toBe(0);
+    store.close();
   });
 });

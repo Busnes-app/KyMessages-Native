@@ -7,8 +7,9 @@ const searchMessages = vi.fn();
 const searchIndexFor = vi.fn();
 vi.mock('../../chat/searchIndex', () => ({
   searchIndexFor: (userId: string) => searchIndexFor(userId),
-  freshHits: (_index: unknown, hits: unknown[]) => Promise.resolve(hits),
+  freshHits: (index: unknown, hits: unknown[]) => freshHits(index, hits),
 }));
+const freshHits = vi.fn((_index: unknown, hits: unknown[]) => Promise.resolve(hits));
 
 const { CreateChannelModal, SearchModal, StartDMModal } = await import('./ChatModals');
 
@@ -154,9 +155,32 @@ describe('SearchModal', () => {
     fireEvent.keyDown(box, { key: 'ArrowDown' });
     await waitFor(() => expect(activeOption(box)).toMatch(/Check the budget sheet/));
     fireEvent.keyDown(box, { key: 'Enter' });
-    expect(onSelectHit).toHaveBeenCalledWith('r1', 7);
+    await waitFor(() => expect(onSelectHit).toHaveBeenCalledWith('r1', 7));
     expect(onClose).toHaveBeenCalled();
     // Picking a result never rewrites the query with the result's text.
     expect((box as HTMLInputElement).value).toBe('budget');
+  });
+
+  // KM-2 H5: typing asks the server nothing; only the opened hit is checked, and a stale one is
+  // not opened.
+  it('checks only the opened hit with the server, never the typed results', async () => {
+    searchMessages.mockImplementation(async (_q: string, _r: unknown, _l: number, _s: AbortSignal, verify: (h: ChatMessage[]) => Promise<ChatMessage[]>) =>
+      verify([hit('m1', 4, 'Budget review'), { ...hit('m9', 9, 'Budget from a left room'), room_id: 'r_left' }]));
+    freshHits.mockClear();
+    freshHits.mockImplementation(() => Promise.resolve([]));
+    searchIndexFor.mockResolvedValue({ search: searchMessages });
+    const onSelectHit = vi.fn();
+    render(<SearchModal userId="me" rooms={rooms} activeRoomId="r1" onClose={vi.fn()} onSelectHit={onSelectHit} />);
+    const box = await screen.findByRole('combobox', { name: 'Search messages' });
+    fireEvent.change(box, { target: { value: 'budget' } });
+    await act(() => new Promise((r) => setTimeout(r, 300)));
+    expect(await screen.findAllByRole('option')).toHaveLength(1);
+    expect(freshHits).not.toHaveBeenCalled();
+    fireEvent.keyDown(box, { key: 'Enter' });
+    await screen.findByText('That message was deleted or edited since this device indexed it.');
+    expect(freshHits).toHaveBeenCalledTimes(1);
+    expect((freshHits.mock.calls[0][1] as ChatMessage[]).map((h) => h.id)).toEqual(['m1']);
+    expect(onSelectHit).not.toHaveBeenCalled();
+    freshHits.mockImplementation((_i: unknown, h: unknown[]) => Promise.resolve(h));
   });
 });
