@@ -193,6 +193,20 @@ export interface RoomKeyRef {
   session_id: string;
 }
 
+/** What a sealed call key binds (KM-1): both ends, the room, the call and the key's generation. */
+export interface CallKeyRef {
+  sender_user: string;
+  sender_device: string;
+  sender_key: string;
+  recipient_user: string;
+  recipient_device: string;
+  room_id: string;
+  call_id: string;
+  generation: number;
+}
+
+const callKeyArgs = (r: CallKeyRef) => [r.sender_user, r.sender_device, r.sender_key, r.recipient_user, r.recipient_device, r.room_id, r.call_id, String(r.generation)];
+
 const roomKeyArgs = (r: RoomKeyRef) => [r.sender_user, r.sender_device, r.sender_key, r.recipient_user, r.recipient_device, r.room_id, r.session_id];
 
 export const pqc = {
@@ -218,6 +232,11 @@ export const pqc = {
     pqcCall<string>('roomKeySeal', xwing, ...roomKeyArgs(r), sessionKey),
   roomKeyOpen: (xwingSeed: string, r: RoomKeyRef, sealed: string) =>
     pqcCall<string>('roomKeyOpen', xwingSeed, ...roomKeyArgs(r), sealed),
+  /** A call sender key sealed to a recipient device's X-Wing key, for inside Olm (KM-1). */
+  callKeySeal: (xwing: string, r: CallKeyRef, key: string) =>
+    pqcCall<string>('callKeySeal', xwing, ...callKeyArgs(r), key),
+  callKeyOpen: (xwingSeed: string, r: CallKeyRef, sealed: string) =>
+    pqcCall<string>('callKeyOpen', xwingSeed, ...callKeyArgs(r), sealed),
   signBackupKey: (seed: string, tenant: string, user: string, version: number, backupKey: string) =>
     pqcCall<Hybrid>('signBackupKey', seed, tenant, user, String(version), backupKey),
   verifyBackupKey: (k: Hybrid, tenant: string, user: string, version: number, backupKey: string, s: Hybrid) =>

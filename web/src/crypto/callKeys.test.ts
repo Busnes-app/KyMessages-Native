@@ -1,11 +1,11 @@
 import 'fake-indexeddb/auto';
 import { readFileSync } from 'node:fs';
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { CryptoEngine, NotVerified, type CallKey } from './engine';
 import { FakeKeyServer } from './fakeKeyServer';
 import { loadCryptoSync } from './index';
 import { deleteCryptoStores, openCryptoStore } from './store';
-import { loadPQCFrom } from '../pqc/index';
+import { loadPQCFrom, pqc, type CallKeyRef } from '../pqc/index';
 
 beforeAll(async () => {
   loadCryptoSync(readFileSync('src/crypto/pkg/kycrypto_bg.wasm'));
@@ -14,6 +14,7 @@ beforeAll(async () => {
 
 const opened: CryptoEngine[] = [];
 afterEach(async () => {
+  vi.restoreAllMocks();
   for (const e of opened.splice(0)) e.close();
   await deleteCryptoStores();
 });
@@ -94,5 +95,66 @@ describe('call keys over Olm', () => {
     await laptop.restoreIdentity(rk);
     const forLaptop = await alice.sealCallKey(to(laptop), key());
     await expect(bob.openCallKey('u_alice', forLaptop!)).rejects.toThrow();
+  });
+});
+
+// KM-1 (H1): a call key travels only as kymessages.call_key.v2, sealed to the recipient device's
+// X-Wing key inside Olm and bound to both ends, the room, the call and the generation.
+describe('post-quantum call keys (call_key.v2)', () => {
+  it('seals the key to the recipient’s X-Wing key: its Olm keys alone do not open it', async () => {
+    const server = new FakeKeyServer();
+    const [alice] = await firstDevice(server, 'u_alice');
+    const [bob] = await firstDevice(server, 'u_bob');
+    const seal = vi.spyOn(pqc, 'callKeySeal');
+    const sealed = await alice.sealCallKey(to(bob), key(3));
+    expect(seal).toHaveBeenCalledWith(bob.xwing, { sender_user: 'u_alice', sender_device: alice.deviceId, sender_key: alice.curve25519,
+      recipient_user: 'u_bob', recipient_device: bob.deviceId, room_id: 'r1', call_id: 'call_1', generation: 3 }, key(3).key);
+    // All of Bob's Olm state but not his X-Wing key, as after a later break of X25519.
+    const store = await openCryptoStore('u_bob');
+    await store.write([], ['xwing']);
+    store.close();
+    await expect(bob.openCallKey('u_alice', sealed!)).rejects.toThrow(/does not open/);
+  });
+
+  it('gives a device listed without its X-Wing key, or with another, no call key', async () => {
+    const server = new FakeKeyServer();
+    const [alice] = await firstDevice(server, 'u_alice');
+    const [bob] = await firstDevice(server, 'u_bob');
+    const rec = server.devices.get('u_bob')!.get(bob.deviceId)!;
+    delete rec.xwing_key;
+    expect(await alice.sealCallKey(to(bob), key())).toBeUndefined();
+    rec.xwing_key = pqc.xwingGenerate().public;
+    expect(await alice.sealCallKey(to(bob), key())).toBeUndefined();
+  });
+
+  it('refuses a classical call_key.v1', async () => {
+    const server = new FakeKeyServer();
+    const [alice] = await firstDevice(server, 'u_alice');
+    const [bob] = await firstDevice(server, 'u_bob');
+    const stringify = JSON.stringify;
+    vi.spyOn(JSON, 'stringify').mockImplementation((v: unknown, ...rest: unknown[]) => {
+      const p = v as { type?: string; content?: Record<string, unknown> };
+      if (p?.type === 'kymessages.call_key.v2' && p.content) {
+        const { sealed_key: _, ...content } = p.content;
+        v = { ...p, type: 'kymessages.call_key.v1', content: { ...content, key: key(3).key } };
+      }
+      return stringify(v, ...(rest as [undefined]));
+    });
+    const sealed = await alice.sealCallKey(to(bob), key(3));
+    vi.mocked(JSON.stringify).mockRestore();
+    await expect(bob.openCallKey('u_alice', sealed!)).rejects.toThrow(/addressed elsewhere/);
+  });
+
+  it('refuses a key sealed for another call, generation or room', async () => {
+    const server = new FakeKeyServer();
+    const [alice] = await firstDevice(server, 'u_alice');
+    const [bob] = await firstDevice(server, 'u_bob');
+    const real = pqc.callKeySeal;
+    for (const moved of [{ call_id: 'call_2' }, { generation: 4 }, { room_id: 'r2' }] as Partial<CallKeyRef>[]) {
+      const seal = vi.spyOn(pqc, 'callKeySeal').mockImplementation((x, r, k) => real(x, { ...r, ...moved }, k));
+      const sealed = await alice.sealCallKey(to(bob), key(3));
+      seal.mockRestore();
+      await expect(bob.openCallKey('u_alice', sealed!)).rejects.toThrow(/does not open/);
+    }
   });
 });

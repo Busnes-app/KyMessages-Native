@@ -140,6 +140,10 @@ func roomKeyRef(a []string) RoomKeyRef {
 	return RoomKeyRef{SenderUser: a[0], SenderDevice: a[1], SenderKey: a[2], RecipientUser: a[3], RecipientDevice: a[4], RoomID: a[5], SessionID: a[6]}
 }
 
+func callKeyRef(a []string) CallKeyRef {
+	return CallKeyRef{SenderUser: a[0], SenderDevice: a[1], SenderKey: a[2], RecipientUser: a[3], RecipientDevice: a[4], RoomID: a[5], CallID: a[6], Generation: a[7]}
+}
+
 func backupKeyMsg(_ *hybridsig.PublicKey, a []string) ([]byte, error) {
 	v, err := strconv.ParseInt(a[2], 10, 64)
 	if err != nil || v < 1 {
@@ -321,6 +325,32 @@ var calls = map[string]call{
 			return nil, err
 		}
 		out, err := OpenRoomKey(k, roomKeyRef(a[1:8]), sealed)
+		if err != nil {
+			return nil, err
+		}
+		return string(out), nil
+	}},
+	// callKeySeal(xwing_public_key, sender_user, sender_device, sender_key, recipient_user,
+	// recipient_device, room_id, call_id, generation, key): the key is a plain string (KM-1).
+	"callKeySeal": {10, func(a []string) (any, error) {
+		pub, err := xwPub(a[0])
+		if err != nil {
+			return nil, err
+		}
+		out, err := SealCallKey(pub, callKeyRef(a[1:9]), []byte(a[9]))
+		return b64.EncodeToString(out), err
+	}},
+	// callKeyOpen(xwing_seed, sender_user, ..., generation, sealed) answers the key.
+	"callKeyOpen": {10, func(a []string) (any, error) {
+		k, err := xwPriv(a[0])
+		if err != nil {
+			return nil, err
+		}
+		sealed, err := dec(a[9])
+		if err != nil {
+			return nil, err
+		}
+		out, err := OpenCallKey(k, callKeyRef(a[1:9]), sealed)
 		if err != nil {
 			return nil, err
 		}

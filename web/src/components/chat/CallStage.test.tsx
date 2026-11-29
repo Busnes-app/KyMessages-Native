@@ -141,6 +141,36 @@ describe('CallStage', () => {
     ],
   };
 
+  // KM-1: the user chooses, per call, to go on without end-to-end encryption, or leaves.
+  it('asks before a call goes on without end-to-end encryption, naming the guests', () => {
+    const onAllow = vi.fn();
+    const onLeave = vi.fn();
+    const { unmount } = render(
+      <CallStage snapshot={baseSnapshot} sfuAvailable={false} onToggleAudio={vi.fn()} onToggleVideo={vi.fn()}
+        onToggleScreenShare={vi.fn()} onLeave={onLeave} onAllowWithoutE2EE={onAllow} />,
+    );
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    unmount();
+    render(
+      <CallStage snapshot={{ ...baseSnapshot, consent: 'guests' }} sfuAvailable={false} onToggleAudio={vi.fn()} onToggleVideo={vi.fn()}
+        onToggleScreenShare={vi.fn()} onLeave={onLeave} onAllowWithoutE2EE={onAllow} />,
+    );
+    const dialog = screen.getByRole('alertdialog', { name: 'Continue without end-to-end encryption?' });
+    expect(dialog.textContent).toContain('Client Bob joined as a guest');
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Leave call' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Leave call' }));
+    expect(onLeave).toHaveBeenCalledTimes(1);
+    expect(onAllow).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Continue without end-to-end encryption' }));
+    expect(onAllow).toHaveBeenCalledTimes(1);
+    cleanup();
+    render(
+      <CallStage snapshot={{ ...baseSnapshot, consent: 'relay' }} sfuAvailable={false} onToggleAudio={vi.fn()} onToggleVideo={vi.fn()}
+        onToggleScreenShare={vi.fn()} onLeave={onLeave} onAllowWithoutE2EE={onAllow} />,
+    );
+    expect(screen.getByRole('alertdialog').textContent).toContain('The relay could read its audio and video');
+  });
+
   it('renders Direct badge, 1:1 PiP tiles, fixed dock labels, and Hide IP toggle when SFU is available', () => {
     const onToggleAudio = vi.fn();
     const onToggleProtectIp = vi.fn();

@@ -740,6 +740,10 @@ func (s *Server) handleGuestCallJoin(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusForbidden, "Meeting is not available")
 		return
 	}
+	if errors.Is(err, chat.ErrCallFull) {
+		s.writeJSON(w, http.StatusConflict, map[string]string{"error": "This call is full", "code": "call_full"})
+		return
+	}
 	if errors.Is(err, chat.ErrSFUUnavailable) {
 		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{
 			"error": "External guest calls require LiveKit SFU when Guest Force SFU policy is enabled",

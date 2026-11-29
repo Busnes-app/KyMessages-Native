@@ -52,7 +52,9 @@ const (
 	InfoBackup         = "kymessages.backup.v1"
 	InfoQRTransfer     = "kymessages.qr-transfer.v1"
 	// InfoRoomKey seals a Megolm session key to a recipient device's X-Wing key, inside Olm (E7).
-	InfoRoomKey    = "kymessages.room-key.v1"
+	InfoRoomKey = "kymessages.room-key.v1"
+	// InfoCallKey seals a call sender key to a recipient device's X-Wing key, inside Olm (KM-1).
+	InfoCallKey    = "kymessages.call-key.v1"
 	infoQRInner    = "kymessages.qr-transfer.v1/inner"
 	labelQRCode    = "kymessages.qr-transfer.v1/code"
 	labelPins      = "kymessages.pins.v1"
@@ -524,6 +526,34 @@ func SealRoomKey(pub xwing.PublicKey, r RoomKeyRef, sessionKey []byte) ([]byte, 
 
 // OpenRoomKey reverses SealRoomKey with the recipient device's X-Wing private key.
 func OpenRoomKey(priv xwing.PrivateKey, r RoomKeyRef, sealed []byte) ([]byte, error) {
+	out, err := xwing.Open(priv, r.info(), nil, sealed)
+	if err != nil {
+		return nil, ErrOpen
+	}
+	return out, nil
+}
+
+// --- Call keys (KM-1) ---
+
+// CallKeyRef is what a sealed call key binds: both ends of the Olm channel, the room, the call
+// and the sender's key generation.
+type CallKeyRef struct {
+	SenderUser, SenderDevice, SenderKey, RecipientUser, RecipientDevice, RoomID, CallID, Generation string
+}
+
+// info is kymessages.call-key.v1 ‖ 0x00 ‖ Fields(ref): its own label, so no room key opens as a
+// call key or the other way round.
+func (r CallKeyRef) info() []byte {
+	return append([]byte(InfoCallKey+"\x00"), Fields(s(r.SenderUser), s(r.SenderDevice), s(r.SenderKey), s(r.RecipientUser), s(r.RecipientDevice), s(r.RoomID), s(r.CallID), s(r.Generation))...)
+}
+
+// SealCallKey seals a call sender key to the recipient device's X-Wing key, as SealRoomKey does.
+func SealCallKey(pub xwing.PublicKey, r CallKeyRef, key []byte) ([]byte, error) {
+	return xwing.Seal(pub, r.info(), nil, key)
+}
+
+// OpenCallKey reverses SealCallKey with the recipient device's X-Wing private key.
+func OpenCallKey(priv xwing.PrivateKey, r CallKeyRef, sealed []byte) ([]byte, error) {
 	out, err := xwing.Open(priv, r.info(), nil, sealed)
 	if err != nil {
 		return nil, ErrOpen

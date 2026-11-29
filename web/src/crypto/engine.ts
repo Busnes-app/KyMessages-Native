@@ -15,15 +15,18 @@
 // of one user can share a device without overwriting each other's ratchets.
 import { Account, GroupSession, InboundGroupSession, Session, verifyEd25519 } from './index';
 import { Identity, Rollback, validBotList, type BotDeviceList, type TrustedMaster, type IdentityChange, type IdentityServer, type IdentityStatus, type MasterKeyRecord, type PairingJoin, type PairingOffer } from './identity';
-import { pqc, type BotDevice, type Hybrid, type RoomKeyRef } from '../pqc/index';
+import { pqc, type BotDevice, type CallKeyRef, type Hybrid, type RoomKeyRef } from '../pqc/index';
 import { backupCoverKey, backupQueueKey, IdentityMoved, inboundKey, isObj, isStr, isTransient, parseJSON, seenKey, Transient, type InboundRecord } from './records';
 import type { CryptoStore } from './store';
 
 export { Conflict } from './records';
 
 export const ROOM_KEY_TYPE = 'kymessages.room_key.v1';
-/** A participant's call key over Olm (§7); never mailed, never a room key. */
-export const CALL_KEY_TYPE = 'kymessages.call_key.v1';
+/**
+ * A participant's call key over Olm (§7); never mailed, never a room key. v2 only (KM-1): the key
+ * is sealed to the recipient device's X-Wing key inside Olm, and nothing else is sent or taken.
+ */
+export const CALL_KEY_TYPE = 'kymessages.call_key.v2';
 const CALL_KEY = /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]$/;
 /** The Olm payload for a device with an X-Wing key (E7): the session key sealed to that key. */
 export const ROOM_KEY_TYPE_V2 = 'kymessages.room_key.v2';
@@ -235,7 +238,7 @@ interface RoomKeyPayload {
  */
 export interface CallKey { room_id: string; call_id: string; generation: number; key: string; gone: string[] }
 
-/** The Olm plaintext that carries a call key. */
+/** The Olm plaintext that carries a call key: the key itself only sealed to X-Wing (`sealed_key`). */
 interface CallKeyPayload {
   type: typeof CALL_KEY_TYPE;
   sender_user_id: string;
@@ -244,7 +247,7 @@ interface CallKeyPayload {
   recipient_user_id: string;
   recipient_device_id: string;
   recipient_ed25519: string;
-  content: CallKey;
+  content: Omit<CallKey, 'key'> & { sealed_key: string };
 }
 
 /** The same for a device with an X-Wing key: only the sealed session key travels (E7). */
@@ -779,7 +782,8 @@ export class CryptoEngine {
         if (!(await this.identity.isVerified())) throw new NotVerified();
         const ids = to.user_id === this.userId ? [to.user_id] : [to.user_id, this.userId];
         const t = (await this.verifiedDevices(ids, { trusted: false })).find((d) => d.user_id === to.user_id && d.device_id === to.device_id);
-        if (!t) return undefined;
+        // No X-Wing key, no call key: a classical-only copy is what a later break of X25519 reads.
+        if (!t?.xwing) return undefined;
         await this.openOlmSessions([t]);
         const found = await this.olmSessionFor(t.curve25519);
         if (!found) return undefined;
@@ -789,7 +793,8 @@ export class CryptoEngine {
             type: CALL_KEY_TYPE,
             sender_user_id: this.userId, sender_device_id: this.deviceId, sender_ed25519: this.ed25519,
             recipient_user_id: t.user_id, recipient_device_id: t.device_id, recipient_ed25519: t.ed25519,
-            content: { room_id: ck.room_id, call_id: ck.call_id, generation: ck.generation, key: ck.key, gone: ck.gone },
+            content: { room_id: ck.room_id, call_id: ck.call_id, generation: ck.generation, gone: ck.gone,
+              sealed_key: pqc.callKeySeal(t.xwing, this.callKeyRef(this.userId, this.deviceId, this.curve25519, t, ck), ck.key) },
           };
           const enc = s.encrypt(JSON.stringify(payload));
           try {
@@ -834,11 +839,20 @@ export class CryptoEngine {
         throw new Error('Call key addressed elsewhere');
       }
       const k = p.content;
-      if (!isStr(k.room_id, 128) || !isStr(k.call_id, 128) || !Number.isInteger(k.generation) || (k.generation as number) < 0 || !isStr(k.key, 43) || !CALL_KEY.test(k.key) ||
+      if (!isStr(k.room_id, 128) || !isStr(k.call_id, 128) || !Number.isSafeInteger(k.generation) || (k.generation as number) < 0 || !isStr(k.sealed_key, 8192) ||
         !Array.isArray(k.gone) || k.gone.length > 64 || !k.gone.every((g) => isStr(g, 64))) {
         throw new Error('Malformed call key');
       }
-      return { preKey, key: { room_id: k.room_id, call_id: k.call_id, generation: k.generation as number, key: k.key, gone: k.gone as string[] } };
+      const ck = { room_id: k.room_id, call_id: k.call_id, generation: k.generation as number, gone: k.gone as string[] };
+      let key: string;
+      try {
+        key = pqc.callKeyOpen(await this.xwingSeed(), this.callKeyRef(sender.user_id, sender.device_id, sender.curve25519, { user_id: this.userId, device_id: this.deviceId }, ck), k.sealed_key);
+      } catch (e) {
+        if (isTransient(e)) throw e;
+        throw new Error('Call key does not open');
+      }
+      if (!isStr(key, 43) || !CALL_KEY.test(key)) throw new Error('Malformed call key');
+      return { preKey, key: { ...ck, key } };
     });
     if (r.preKey) await this.publishKeys().catch(() => undefined);
     return r.key;
@@ -1200,11 +1214,21 @@ export class CryptoEngine {
     return { sender_user: this.userId, sender_device: this.deviceId, sender_key: this.curve25519, recipient_user: to.user_id, recipient_device: to.device_id, room_id: roomId, session_id: sessionId };
   }
 
-  /** Opens a session key sealed to this device's X-Wing key by sender (E7). */
-  private async openRoomKey(sender: { user_id: string; device_id: string; curve25519: string }, roomId: string, sessionId: string, sealed: string): Promise<string> {
+  private callKeyRef(senderUser: string, senderDevice: string, senderKey: string, to: { user_id: string; device_id: string }, ck: Omit<CallKey, 'key' | 'gone'>): CallKeyRef {
+    return { sender_user: senderUser, sender_device: senderDevice, sender_key: senderKey, recipient_user: to.user_id, recipient_device: to.device_id,
+      room_id: ck.room_id, call_id: ck.call_id, generation: ck.generation };
+  }
+
+  /** This device's X-Wing seed, unwrapped from under the pickle key. */
+  private async xwingSeed(): Promise<string> {
     const xw = await this.store.get<XWingRecord>('xwing');
     if (!xw || xw.public !== this.xwing) throw new Error('This device has no X-Wing key');
-    const seed = new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: xw.iv as BufferSource }, await xwingWrapKey(this.key), xw.ct));
+    return new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: xw.iv as BufferSource }, await xwingWrapKey(this.key), xw.ct));
+  }
+
+  /** Opens a session key sealed to this device's X-Wing key by sender (E7). */
+  private async openRoomKey(sender: { user_id: string; device_id: string; curve25519: string }, roomId: string, sessionId: string, sealed: string): Promise<string> {
+    const seed = await this.xwingSeed();
     const ref: RoomKeyRef = { sender_user: sender.user_id, sender_device: sender.device_id, sender_key: sender.curve25519, recipient_user: this.userId, recipient_device: this.deviceId, room_id: roomId, session_id: sessionId };
     try {
       return pqc.roomKeyOpen(seed, ref, sealed);
