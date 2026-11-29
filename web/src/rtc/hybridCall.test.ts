@@ -653,6 +653,13 @@ describe('HybridCallController SFU/P2P handoff', () => {
 });
 
 describe('HybridCallController call encryption (E6)', () => {
+  beforeEach(() => {
+    mockRoomInstances.length = 0;
+    mockDisconnect.mockReset().mockResolvedValue(undefined);
+    mockPublishTrack.mockReset().mockResolvedValue(undefined);
+    mockConnect.mockReset().mockResolvedValue(undefined);
+  });
+
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.useRealTimers();
@@ -698,7 +705,7 @@ describe('HybridCallController call encryption (E6)', () => {
     const bob = { ...peer, peer_id: 'z-bob', user_id: 'u_bob' };
     const guest = { ...peer, peer_id: 'z-guest', user_id: 'guest_1', is_guest: true };
     const e2ee = { deviceId: 'DEV_LOCAL_1', seal: vi.fn(async () => 'sealed'), open: vi.fn() };
-    const snapshots: Array<{ encryption: string }> = [];
+    const snapshots: Array<{ encryption: string; consent?: string }> = [];
     const controller = new HybridCallController({ localUserId: 'local', localDisplayName: 'Local', isGuest: false, e2ee,
       socket: () => socket, onChange: (s) => snapshots.push(s) });
     const response: CallJoinResponse = { call_id: 'c', room_id: 'r', peer_id: 'a-self', mode: 'p2p_mesh',
@@ -710,6 +717,12 @@ describe('HybridCallController call encryption (E6)', () => {
     const t = setup();
     await t.controller.start(t.response, { audio: false, video: false, protectIp: false });
     await new Promise((r) => setTimeout(r, 0));
+    // KM-1: no link outside the cipher until the user agrees for this call.
+    expect(t.PeerConnection.instances).toHaveLength(1);
+    expect(t.snapshots.at(-1)).toMatchObject({ encryption: 'guests', consent: 'guests' });
+    expect(t.sendCallSignal.mock.calls.filter((c) => c[3] === 'offer').map((c) => c[2])).toEqual(['z-bob']);
+    await t.controller.allowWithoutE2EE();
+    expect(t.snapshots.at(-1)?.consent).toBeUndefined();
     const [toBob, toGuest] = t.PeerConnection.instances;
     expect(toBob.transceiver.sender.transform).toMatchObject({ options: { side: 'send', peer: 'z-bob', kind: 'audio' } });
     expect(toBob.transceiver.receiver.transform).toMatchObject({ options: { side: 'recv', peer: 'z-bob', kind: 'audio' } });
@@ -736,6 +749,7 @@ describe('HybridCallController call encryption (E6)', () => {
   it('replaces a guest link reclassified as a member, guarded, before it says end to end', async () => {
     const t = setup();
     await t.controller.start(t.response, { audio: false, video: false, protectIp: false });
+    await t.controller.allowWithoutE2EE();
     await new Promise((r) => setTimeout(r, 0));
     const toGuest = t.PeerConnection.instances[1];
     expect(t.snapshots.at(-1)?.encryption).toBe('guests');
@@ -754,6 +768,7 @@ describe('HybridCallController call encryption (E6)', () => {
   it('never offers a member link it cannot encrypt', async () => {
     const t = setup(true);
     await t.controller.start(t.response, { audio: false, video: false, protectIp: false });
+    await t.controller.allowWithoutE2EE();
     await new Promise((r) => setTimeout(r, 0));
     expect(t.sendCallSignal.mock.calls.filter((c) => c[3] === 'offer').map((c) => c[2])).toEqual(['z-guest']);
     // Every peer a member now, but no link behind the cipher: never "end to end".
@@ -766,6 +781,7 @@ describe('HybridCallController call encryption (E6)', () => {
   it('asks for legacy encoded streams on member links only, so guest media flows', async () => {
     const t = setup(false, false, true);
     await t.controller.start(t.response, { audio: false, video: false, protectIp: false });
+    await t.controller.allowWithoutE2EE();
     await new Promise((r) => setTimeout(r, 0));
     const [toBob, toGuest] = t.PeerConnection.instances;
     expect(toBob.config.encodedInsertableStreams).toBe(true);
@@ -774,21 +790,69 @@ describe('HybridCallController call encryption (E6)', () => {
     t.controller.dispose();
   });
 
-  it('says relay before anything is published to LiveKit', async () => {
+  // KM-1: a member's call never goes to the relay, which can read it, unless its user agrees.
+  it('holds a relay migration until the user agrees for this call', async () => {
     const t = setup();
     const peers = t.response.peers.filter((p) => !p.is_guest);
     await t.controller.start({ ...t.response, peers }, { audio: false, video: false, protectIp: false });
     await new Promise((r) => setTimeout(r, 0));
     expect(t.snapshots.at(-1)?.encryption).toBe('e2ee');
+    await t.controller.handleMigrate({ call_id: 'c', room_id: 'r', epoch: 2, target_mode: 'sfu_livekit', livekit_url: 'wss://lk.example.test', livekit_token: 'tok' });
+    expect(mockConnect).not.toHaveBeenCalled();
+    expect(mockRoomInstances).toHaveLength(0);
+    expect(t.PeerConnection.instances[0].close).not.toHaveBeenCalled();
+    expect(t.snapshots.at(-1)).toMatchObject({ mode: 'p2p_mesh', encryption: 'e2ee', consent: 'relay' });
     let connected: () => void = () => undefined;
-    mockConnect.mockReset().mockImplementationOnce(() => new Promise<void>((r) => { connected = r; }));
-    const migrated = t.controller.handleMigrate({ call_id: 'c', room_id: 'r', epoch: 2, target_mode: 'sfu_livekit', livekit_url: 'wss://lk.example.test', livekit_token: 'tok' });
+    mockConnect.mockImplementationOnce(() => new Promise<void>((r) => { connected = r; }));
+    const allowed = t.controller.allowWithoutE2EE();
     await new Promise((r) => setTimeout(r, 0));
     // Publishing follows connect; the snapshot already says the relay can read the media.
-    expect(mockConnect).toHaveBeenCalled();
+    expect(mockConnect).toHaveBeenCalledWith('wss://lk.example.test', 'tok');
     expect(t.snapshots.at(-1)?.encryption).toBe('relay');
     connected();
-    await migrated;
+    await allowed;
+    expect(t.snapshots.at(-1)).toMatchObject({ mode: 'sfu_livekit', encryption: 'relay' });
+    expect(t.snapshots.at(-1)?.consent).toBeUndefined();
+    t.controller.dispose();
+  });
+
+  it('holds a call that starts on the relay', async () => {
+    const t = setup();
+    const peers = t.response.peers.filter((p) => !p.is_guest);
+    const sfu = { ...t.response, peers, mode: 'sfu_livekit' as const, livekit_url: 'wss://lk.example.test', livekit_token: 'tok' };
+    await t.controller.start(sfu, { audio: false, video: false, protectIp: false });
+    expect(mockConnect).not.toHaveBeenCalled();
+    expect(t.snapshots.at(-1)?.consent).toBe('relay');
+    await t.controller.allowWithoutE2EE();
+    expect(mockConnect).toHaveBeenCalledTimes(1);
+    expect(t.snapshots.at(-1)?.consent).toBeUndefined();
+    t.controller.dispose();
+  });
+
+  it('never carries a choice to another call', async () => {
+    const t = setup();
+    await t.controller.start(t.response, { audio: false, video: false, protectIp: false });
+    await t.controller.allowWithoutE2EE();
+    const guest2 = { ...t.response.peers[2], peer_id: 'z-guest2', user_id: 'guest_2' };
+    t.controller.handleCallState({ call_id: 'c2', room_id: 'r', mode: 'p2p_mesh', epoch: 1, sfu_sticky: false, active: true, peers: [...t.response.peers, guest2] });
+    expect(t.snapshots.at(-1)?.consent).toBe('guests');
+    expect(t.sendCallSignal.mock.calls.filter((c) => c[3] === 'offer').map((c) => c[2])).not.toContain('z-guest2');
+    t.controller.dispose();
+  });
+
+  it('drops a guest-marked peer\'s offer until the user agrees, then offers to it', async () => {
+    const t = setup(false, true);
+    const guest = { ...t.response.peers[1], is_guest: true };
+    await t.controller.start({ ...t.response, peers: [t.response.peers[0], guest] }, { audio: false, video: false, protectIp: false });
+    await t.controller.handleSignal({ call_id: 'c', from: '0-carol', to: 'a-self', kind: 'offer', payload: { type: 'offer', sdp: 'offer' } });
+    expect(t.PeerConnection.instances).toHaveLength(0);
+    expect(t.sendCallSignal.mock.calls.filter((c) => c[3] === 'answer' || c[3] === 'offer')).toEqual([]);
+    expect(t.snapshots.at(-1)?.consent).toBe('guests');
+    await t.controller.allowWithoutE2EE();
+    await new Promise((r) => setTimeout(r, 0));
+    // Its offer was dropped, so this side offers although glare order says it answers.
+    expect(t.sendCallSignal.mock.calls.filter((c) => c[3] === 'offer').map((c) => c[2])).toEqual(['0-carol']);
+    expect(t.PeerConnection.instances[0].config.encodedInsertableStreams).toBeUndefined();
     t.controller.dispose();
   });
 

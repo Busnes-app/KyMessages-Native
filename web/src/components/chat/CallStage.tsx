@@ -78,6 +78,8 @@ interface CallStageProps {
   onToggleScreenShare: () => void;
   onToggleProtectIp?: () => void;
   onLeave: () => void;
+  /** The user's per-call choice to go on without end-to-end encryption (`snapshot.consent`). */
+  onAllowWithoutE2EE?: () => void;
   defaultExpanded?: boolean;
   expanded?: boolean;
   onExpandedChange?: (expanded: boolean) => void;
@@ -184,6 +186,7 @@ export const CallStage: React.FC<CallStageProps> = ({
   onToggleScreenShare,
   onToggleProtectIp,
   onLeave,
+  onAllowWithoutE2EE,
   defaultExpanded = false,
   expanded: controlledExpanded,
   onExpandedChange,
@@ -313,6 +316,21 @@ export const CallStage: React.FC<CallStageProps> = ({
           </button>
         </div>
       </div>
+
+      {snapshot.consent && onAllowWithoutE2EE && (
+        <div className="ky-call-consent" role="alertdialog" aria-labelledby="ky-call-consent-title" aria-describedby="ky-call-consent-detail">
+          <strong id="ky-call-consent-title">Continue without end-to-end encryption?</strong>
+          <p id="ky-call-consent-detail">
+            {snapshot.consent === 'relay'
+              ? 'This call is moving to the relay server. The relay could read its audio and video. Nothing is sent until you choose.'
+              : `${snapshot.tiles.filter((t) => t.isGuest && !t.isLocal).map((t) => t.displayName).join(', ') || 'Someone'} joined as a guest. Guests' audio and video are encrypted in transit only, so the server could read them. The server decides who counts as a guest: if this is a colleague, leave the call.`}
+          </p>
+          <div className="ky-call-consent-actions">
+            <button type="button" className="ky-call-ctrl" onClick={onAllowWithoutE2EE}>Continue without end-to-end encryption</button>
+            <button type="button" className="ky-call-ctrl is-leave" onClick={onLeave} autoFocus>Leave call</button>
+          </div>
+        </div>
+      )}
 
       {hasScreen && (
         <div className="ky-call-screens">
