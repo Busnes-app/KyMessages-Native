@@ -1,4 +1,4 @@
-//go:build kye2e
+//go:build kye2e && !kyhosted
 
 package config
 
@@ -6,3 +6,6 @@ package config
 // docs/superpowers/specs/2026-11-24-multi-tenant-e2e-design.md). Such a binary also refuses
 // any issuer outside the reserved .test domain.
 const multiTenantBuild = true
+
+// HostedBuild is false in the test build: it serves only .test issuers.
+const HostedBuild = false

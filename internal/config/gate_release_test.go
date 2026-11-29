@@ -1,4 +1,4 @@
-//go:build !kye2e
+//go:build !kye2e && !kyhosted
 
 package config_test
 
