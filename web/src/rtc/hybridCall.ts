@@ -132,6 +132,7 @@ export class HybridCallController {
   // then, and the guest-marked peers whose links were not made.
   private withoutE2EE = '';
   private heldRelay: (() => Promise<void>) | null = null;
+  private relayCall = ''; // the call a relay connection is being made for, or 
   private heldGuests = new Set<string>();
 
   private disposed = false;
@@ -402,7 +403,7 @@ export class HybridCallController {
     if (this.disposed || state.room_id !== this.roomId || (this.roomSocket && (state.call_id !== this.callId || (state.epoch !== undefined && state.epoch < this.epoch)))) return;
     // A relay step belongs to its call's answer: another call ID ends this one rather than keep
     // publishing to, or later connect, a relay nobody agreed to for it (join again asks again).
-    const relayed = !!this.frames && this.callId !== '' && state.call_id !== this.callId && (!!this.livekitRoom || !!this.heldRelay);
+    const relayed = !!this.frames && this.callId !== '' && state.call_id !== this.callId && (!!this.livekitRoom || !!this.heldRelay || this.relayCall !== '');
     if (state.ended || state.active === false || relayed) {
       this.dispose();
       this.opts.onEnded?.();
@@ -1192,10 +1193,22 @@ export class HybridCallController {
   // -------------------------------------------------------------------
 
   private async connectLiveKit(url: string, token: string): Promise<void> {
+    const callId = this.callId;
+    this.relayCall = callId;
+    try {
+      await this.connectLiveKitFor(callId, url, token);
+    } finally {
+      if (this.relayCall === callId) this.relayCall = '';
+    }
+  }
+
+  private async connectLiveKitFor(callId: string, url: string, token: string): Promise<void> {
+    // Rechecked after every await: a relay is made only for the call it was agreed for.
+    const gone = () => this.disposed || this.callId !== callId;
     await this.disconnectLiveKit();
     // Dynamic import keeps livekit-client completely out of the cold chat bundle.
     const { Room, RoomEvent, Track } = await import('livekit-client');
-    if (this.disposed) return;
+    if (gone()) return;
 
     // adaptiveStream: false prevents LiveKit from pausing remote video tracks
     // when rendered via MediaStream srcObject instead of RemoteTrack.attach().
@@ -1257,7 +1270,8 @@ export class HybridCallController {
     });
 
     await room.connect(url, token);
-    if (this.disposed) {
+    if (gone()) {
+      if (this.livekitRoom === room) this.livekitRoom = null;
       await room.disconnect(false);
       return;
     }

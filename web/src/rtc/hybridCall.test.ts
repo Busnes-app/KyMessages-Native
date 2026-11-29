@@ -846,6 +846,28 @@ describe('HybridCallController call encryption (E6)', () => {
     expect(t.ended).toHaveBeenCalledTimes(1);
   });
 
+  it('publishes nothing when the call ID changes while the relay connects', async () => {
+    const t = setup();
+    const peers = t.response.peers.filter((p) => !p.is_guest);
+    const sfu = { ...t.response, peers, mode: 'sfu_livekit' as const, livekit_url: 'wss://lk.example.test', livekit_token: 'tok' };
+    const stream = makeFakeStream([makeFakeTrack('audio')]);
+    const devices = navigator.mediaDevices;
+    Object.defineProperty(navigator, 'mediaDevices', { value: { getUserMedia: vi.fn(async () => stream) }, configurable: true });
+    await t.controller.start(sfu, { audio: true, video: false, protectIp: false });
+    // The server replaces the call once the connection has started: nothing held, no room yet.
+    const ctl = t.controller as unknown as { connectLiveKitFor: (...a: unknown[]) => Promise<void> };
+    const real = ctl.connectLiveKitFor.bind(ctl);
+    ctl.connectLiveKitFor = (...a: unknown[]) => {
+      t.controller.handleCallState({ call_id: 'c2', room_id: 'r', mode: 'sfu_livekit', epoch: 1, sfu_sticky: false, active: true, peers });
+      return real(...a);
+    };
+    await t.controller.allowWithoutE2EE();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(mockPublishTrack).not.toHaveBeenCalled();
+    expect(t.ended).toHaveBeenCalledTimes(1);
+    Object.defineProperty(navigator, 'mediaDevices', { value: devices, configurable: true });
+  });
+
   it('never carries a choice to another call', async () => {
     const t = setup();
     await t.controller.start(t.response, { audio: false, video: false, protectIp: false });
