@@ -329,6 +329,13 @@ class Trust(unittest.TestCase):
         self.bot.sync()
         self.assertEqual(self.bot.open(reply)["body"], "thanks")
 
+    def test_a_key_whose_sender_left_since_is_still_read(self):
+        self.env.vouch("u_alice", "bot_helper", self.bot)
+        sent = self.alice.send("r1", "sent before leaving")
+        self.env.server.rooms["r1"] = ["bot_helper"]
+        self.bot.sync()
+        self.assertEqual(self.bot.open(sent)["body"], "sent before leaving")
+
     def test_a_room_key_from_outside_its_room_is_refused(self):
         # Daybreak DB-M1: a vouched sender's key for a room the bot is not in is not stored.
         self.env.vouch("u_alice", "bot_helper", self.bot)

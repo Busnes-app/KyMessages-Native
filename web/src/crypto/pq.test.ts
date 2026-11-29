@@ -187,6 +187,16 @@ describe('post-quantum room keys (E7)', () => {
     expect(await read(bob, m)).not.toBe('downgraded');
   });
 
+  it('still reads a key whose sender left the room before it arrived (DB-M1, history kept)', async () => {
+    const server = new FakeKeyServer();
+    const { e: alice } = await person(server, 'u_alice');
+    const { e: bob } = await person(server, 'u_bob');
+    server.join('r', 'u_alice', 'u_bob');
+    const m = post('r', alice, await alice.encrypt('r', { type: 'text', body: 'sent before leaving' }));
+    server.leave('r', 'u_alice');
+    expect(await read(bob, m)).toBe('sent before leaving');
+  });
+
   it('stores no room key, nor queues it for backup, from outside its room (Daybreak DB-M1)', async () => {
     const server = new FakeKeyServer();
     const { e: alice } = await person(server, 'u_alice');

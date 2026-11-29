@@ -1440,10 +1440,12 @@ export class CryptoEngine {
     if (p.type === ROOM_KEY_TYPE && (await this.store.get<{ xwing?: string }>('identity:signed'))?.xwing === this.xwing) {
       throw new Error('Classical room key refused: this device takes only post-quantum wraps');
     }
-    // Daybreak DB-M1: a valid device signature is not room authority. Both ends must be members
-    // of the room the key is for, or the key is not stored (nor queued for the key backup).
+    // Daybreak DB-M1: a valid device signature is not room authority. This user must be a member
+    // of the room the key is for, or the key is not stored (nor queued for the key backup): no
+    // invented room, and none this user is not in. The sender may have left since sending; the
+    // server takes key mail only between people who share a room.
     const members = await this.server.roomMembers(k.room_id);
-    if (!members.includes(sender.user_id) || !members.includes(this.userId)) throw new Error('Room key from outside its room');
+    if (!members.includes(this.userId)) throw new Error('Room key for a room this user is not in');
     let sessionKey: string;
     if (p.type === ROOM_KEY_TYPE_V2) {
       if (!isStr(k.sealed_session_key, 8192)) throw new Error('Malformed room key');
