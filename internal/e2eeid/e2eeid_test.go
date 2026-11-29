@@ -432,6 +432,10 @@ func pqVectors(t *testing.T, tenant, user, device, curve, ed, ms, pub, devSig st
 	open := func(seed string, r []string, sealed string) []string {
 		return append(append([]string{seed}, r...), sealed)
 	}
+	cref := []string{user, device, curve, "usr_bob", "DEVICE_BOB_1", "room-1", "call-1", "3"}
+	sealedCall := must(t, "callKeySeal", append(append([]string{dp}, cref...), "call sender key")...).(string)
+	variant := func(i int, v string) []string { r := slices.Clone(cref); r[i] = v; return r }
+	otherCall, otherGen, callToOther, otherSender := variant(6, "call-2"), variant(7, "4"), variant(4, "DEVICE_BOB_2"), variant(2, "QUJD")
 	moved := slices.Clone(ref)
 	moved[5] = "room-2"
 	toOther := slices.Clone(ref)
@@ -446,6 +450,13 @@ func pqVectors(t *testing.T, tenant, user, device, curve, ed, ms, pub, devSig st
 		{Name: "room key moved to another room", Call: "roomKeyOpen", Args: open(ds, moved, sealed), Error: true},
 		{Name: "room key for another recipient device", Call: "roomKeyOpen", Args: open(ds, toOther, sealed), Error: true},
 		{Name: "room key under another X-Wing key", Call: "roomKeyOpen", Args: open(seed("other-xwing", xwing.SeedBytes), ref, sealed), Error: true},
+		// KM-1: a call key sealed the same way, bound to its call and generation as well.
+		{Name: "call key opens", Call: "callKeyOpen", Args: open(ds, cref, sealedCall), Want: "call sender key"},
+		{Name: "call key for another call", Call: "callKeyOpen", Args: open(ds, otherCall, sealedCall), Error: true},
+		{Name: "call key at another generation", Call: "callKeyOpen", Args: open(ds, otherGen, sealedCall), Error: true},
+		{Name: "call key for another recipient device", Call: "callKeyOpen", Args: open(ds, callToOther, sealedCall), Error: true},
+		{Name: "call key from another sender key", Call: "callKeyOpen", Args: open(ds, otherSender, sealedCall), Error: true},
+		{Name: "a room key is no call key", Call: "callKeyOpen", Args: open(ds, append(slices.Clone(ref), "0"), sealed), Error: true},
 	}
 }
 
