@@ -1,7 +1,8 @@
 # Member-owned bots, paired as devices (owner decision D16)
 
-Status: approved by the owner on 29 Nov 2026. Hosted KyMessages offers no bots until this
-is built. It closes hostile-review M6 and L8, and the bot half of M2.
+Status: approved by the owner on 29 Nov 2026; implementation pending. Hosted KyMessages
+must not offer bots until this is built. The implementation addresses hostile-review M6
+and L8, and the bot half of M2.
 
 ## Why
 
@@ -24,7 +25,9 @@ The E2EE model for bots does not change (e2ee-design §3, E4):
 ## The shape
 
 1. **Who may create one.** Any active member of an org, for that org only, from Settings → Bots.
-   The member is the owner. An org admin can list, revoke and delete every bot in the org.
+   The member is the bot's owner. The verified customer account holder can list, revoke and
+   delete bots for their own org through the customer portal. This does not let the holder
+   sign a device list on behalf of its owner.
    Self-hosted single mode keeps the existing admin-created bot flow at `/api/admin/agents`.
    Pairing is required only in multi mode, for staff and customer orgs alike.
 2. **Names.** A bot's username is unique per org (`UNIQUE (org_id, username)`), shown as
@@ -51,13 +54,26 @@ The E2EE model for bots does not change (e2ee-design §3, E4):
 6. **Expiry and revocation.**
    - A device credential expires: 90 days by default, renewed by the owner in one click.
    - Expiry is checked on every request.
-   - The owner, an org admin or a room moderator (for that room) can revoke.
+   - The bot owner or their org's verified account holder can revoke the credential. A room
+     moderator can remove the bot from that room, not revoke its org-wide credential.
    - The owner leaving the org, losing their account, or the org being suspended revokes every bot
      the owner has. That path runs through the fail-closed revocation of Daybreak DB-M6: a failed
      bot revocation keeps the org's revocation pending.
 7. **Hosted.** Multi mode admits bots only by device credential. The cell checks (`home_region`,
    tenant serving) apply to the bot's org as to any credential. The cross-org matrix
    (`TestMultiTenantCrossOrgUserPaths`) gains the bot device credential.
+
+## Customer portal boundary
+
+Org-wide bot actions require a verified KyIdentity sign-in to the portal and confirmation
+that the subject is the current account holder of that active customer org. A billing-only
+sign-in link or an ordinary KyMessages session does not confer that authority. Staff are
+not part of this flow, and no KyIdentity bot-admin grant is added.
+
+The portal-to-KyMessages authorization contract is not built. Before enabling hosted bots,
+prove that requests are bound to the current holder, the target org and the portal, and
+that missing or invalid proof is refused. KyIdentity's existing holder-token check for
+member writes does not itself authorize actions in KyMessages.
 
 ## Tests that gate it
 
@@ -67,19 +83,20 @@ The E2EE model for bots does not change (e2ee-design §3, E4):
   until the owner approves the matching code.
 - Vouching at epoch > 0 with a list that does not verify signs nothing (M2). A changed X-Wing key
   is shown as a change.
-- Expiry, revocation by owner, admin or moderator, owner removal and org suspension each end the
-  bot's access at once, on every replica.
-- A bot reaches only rooms it is a member of.
-- The cross-org matrix with the bot device credential.
-
-- Multi mode enforces both bot caps, and only an org admin can raise them for their own org.
+- Expiry, credential revocation by the owner or verified account holder, owner removal and org
+  suspension each end the bot's access at once, on every replica.
+- A bot reaches only rooms it is a member of. A moderator's removal ends access to that room.
+- The cross-org matrix includes the bot device credential.
+- Multi mode enforces both caps. The verified holder can manage bots and raise caps in their own
+  org only. Refuse a former holder, another org's holder, ordinary members, staff and billing-only
+  sessions on these org-wide operations.
 - Multi mode rejects bot sends that are not `e2ee_room_v1`. Single mode keeps admin-created bots
   and their existing posting behavior unchanged.
 
 ## Owner decisions (29 Nov 2026)
 
-1. **Bot caps:** 5 per member and 50 per org by default. Both are org settings; only an org admin
-   can raise them.
+1. **Bot caps:** 5 per member and 50 per org by default. Both are org settings; only the
+   verified customer account holder can raise them, for their own org through the customer portal.
 2. **Hosted message encoding:** In multi mode, bots must send `e2ee_room_v1`.
 3. **Self-hosted:** Single mode keeps admin-created bots indefinitely, with no deprecation.
    Pairing is required only in multi mode.
