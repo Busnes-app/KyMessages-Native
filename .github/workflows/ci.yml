@@ -24,8 +24,8 @@ env:
   APNS_RELAY_URL: ""
 
 jobs:
-  go:
-    name: Go build, vet & tests (SQLite)
+  sqlite:
+    name: SQLite build, vet & tests
     needs: web
     runs-on: ubuntu-latest
     steps:
@@ -383,3 +383,14 @@ jobs:
           curl -sf -X POST -H 'Content-Type: application/json' \
             -d '{"username":"admin","password":"CiSmokeAdminPass123!"}' \
             http://127.0.0.1:18080/api/auth/login | grep -q '"authenticated":true'
+
+  go:
+    name: Go build, vet & tests (SQLite)
+    needs: [sqlite, postgres, s3, web, crypto, pqc, browser, security, smoke, docker]
+    if: always()
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every CI job to succeed
+        run: test "${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') }}" = true
