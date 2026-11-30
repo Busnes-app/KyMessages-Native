@@ -59,7 +59,7 @@ archived under `docs/superpowers/`.
   device verification, colleague fingerprint pins, a recovery key, X-Wing sealed session-key
   backups and two-layer QR device transfer. The server stores public keys and ciphertext only;
   private master and backup seeds stay on verified devices, wrapped under the recovery key.
-  Native and browser crypto use ky-primitives v0.11.0; both browser cores build from source.
+  Native and browser crypto use the ky-primitives version pinned in `go.mod`; both browser cores build from source.
 - Unreleased E7 post-quantum room keys: each browser device's X-Wing (ML-KEM-768 + X25519) key
   is vouched for by the master key, and room keys sent to it are sealed to that key inside Olm,
   so recorded key mail stays closed to someone who later breaks X25519. Bots verify these

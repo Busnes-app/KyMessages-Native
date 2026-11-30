@@ -177,7 +177,7 @@ When the user requests a durable behavior change, record it here or in the relev
   through their owner's master-signed device list (`kymessages.bot-devices.v1`). No release is
   published before the hostile review of E1-E5 (spec §10, §11).
 - E3 identity and recovery is post-quantum (spec §3.1, §9.1; PQC Stack Plan ky-primitives#80):
-  `ky-primitives/{xwing,hybridsig}` v0.11.0 and `internal/e2eeid` run natively on the server.
+  `ky-primitives/{xwing,hybridsig}` (pinned in `go.mod`) and `internal/e2eeid` run natively on the server.
   `scripts/build-pqwasm.sh` builds the pinned shared `cmd/pqwasm` command with the product wire
   adapter `internal/e2eeid/pqwasm/identity.go` into ignored `web/src/pqc/pqc.wasm` (Go 1.27.4).
   npm test/build/dev generate both Go and Rust cores; no `.wasm` is tracked, including in dist.
