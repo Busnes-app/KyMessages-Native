@@ -124,6 +124,12 @@ Key environment variables (see `internal/config/config.go` and `docker-compose.y
 | `KY_BACKUP_DIR`, `KY_BACKUP_KEEP`, `KY_BACKUP_DEPOSIT_INTERVAL` | Local sealed capsule copies (keep newest 7, interval `24h` by default) |
 | `KY_BACKUP_ALLOW_PRIVATE_RECOVERY` | Opt-in for LAN KyRecovery destinations (`false` by default; HTTPS remains mandatory) |
 
+With KyIdentity configured, self-hosted web sign-in starts with email. Configure the suite email
+list in KyIdentity’s Administration › Suite settings and use a confidential OAuth client. The
+app checks the list using that client’s credentials; local usernames and passwords remain
+available for other domains and through the explicit password fallback. Hosted web sign-in
+redirects to KyIdentity and does not offer password authentication.
+
 ### Upgrading a preview
 
 Replace supplied signing secrets shorter than 32 bytes before upgrading. Generate a separate random value for each secret with `openssl rand -hex 32`. Keep `KY_SESSION_SECRET` identical across replicas. After rotation, refresh any sign-in or guest proof-of-work challenge already in progress. For LiveKit, update the matching secret on the SFU and in KyMessages, including the secret file if used.

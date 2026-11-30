@@ -34,8 +34,10 @@ Owns the application adapters around KyIdentity OAuth/OIDC login and the HMAC-SH
 - OAuth discovery, authorization URLs, PKCE parameters, code exchange, and token verification are delegated to `golang.org/x/oauth2` and `coreos/go-oidc`; application code only maps verified claims.
 - Login does not require `auth_time`, but a plausible signed one (positive, not after `iat`
   or now) becomes `IdentityClaims.AuthenticatedAt`, the session's credential time for
-  step-up; the callback time never stands in for it. `BuildAuthURL(..., fresh)` adds
-  `prompt=login` and `max_age=0`.
+  step-up; the callback time never stands in for it. `BuildAuthURL` with `fresh` adds
+  `prompt=login` and `max_age=0`. A `login_hint` goes only to the configured KyIdentity
+  issuer’s own authorization origin.
+- Browser email routing reads the authenticated `/api/suite/email-domains` list with the app’s suite credentials. Send neither the email nor its domain in that lookup; refuse redirects and malformed responses.
 - Every IdP call (discovery, keys, code exchange) uses a client with `idpTimeout` (10 s) unless the caller's context carries one (`oidc.ClientContext`, tests); discovery also runs under that deadline, so a hung IdP cannot queue sign-ins behind the flow's discovery mutex (`TestDiscoveryAgainstAHungIdPTimesOut`).
 - Profile and deletion events are ordered by KyIdentity's per-user revision (`meta.version` `W/"n"`), never by timestamp or arrival. Updates apply one at a time and only through `ApplyDirectoryProfile`/`CreateDirectoryUser`/`DeleteDirectoryUser`, which apply only a revision newer than the subject's persisted one; equal or older revisions (outbox retries, delayed deliveries) succeed without effect, across restarts and after deletion. Deletions of subjects with no local account still record their revision. `-1` is KyIdentity's post-restore resend and resets the order. Because a reset lowers the stored revision, every delivered event ID is also spent permanently in `directory_sync_events`, applied or refused, atomically with the write; a redelivered event is acknowledged without effect even across a reset. Status or role changes revoke the user's sessions.
 

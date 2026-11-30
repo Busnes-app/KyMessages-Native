@@ -20,8 +20,9 @@ Every `file:line` below was checked against `Busnes-app/KyMessages-Native` `orig
 
 ## 1. Owner decisions (fixed, not reopened)
 
-1. One binary. `KY_TENANCY_MODE=single` (self-hosted, and Enterprise) is unchanged, byte for
-   byte, on upgrade.
+1. `KY_TENANCY_MODE=single` (self-hosted and Enterprise) is unchanged by the tenancy build.
+   The 2026-11-30 SSO-first decision changes web sign-in only when KyIdentity is configured;
+   multi mode uses KyIdentity and does not expose local password or proof-of-work routes.
 2. Orgs live under one KyIdentity issuer, and each account belongs to one org.
 3. Only staff are administrators; customers are members, in every plan.
 4. Stripe lives only in a separate billing service. KyMessages never sees a plan.
@@ -280,8 +281,8 @@ Multi mode, `origin/main` plus PR #27. Every row has a cross-org test in
   one row per key and window, `INSERT … ON CONFLICT DO UPDATE SET count = count + 1 RETURNING
   count`, pruned by the sweep job. The keys stay as they are (no caller bytes, IPv6 per /64). The
   10 000-key cap (`internal/api/server.go:169`) becomes a sweep bound. Single mode keeps memory.
-- `PoWSpender` writes the challenge signature to a `pow_spent (sig PRIMARY KEY, expires_at)`
-  table. A key conflict means already spent. Multi mode only.
+- The retained `pow_spent` table has store-level replay coverage. Multi-mode web sign-in now
+  uses the replica-shared SSO start limit and does not issue password proof-of-work challenges.
 
 ### 8.3 Meetings, guests and calls
 
@@ -616,8 +617,8 @@ Tests each PR must add, beyond its own:
   org A, through either backend.
 - **Two replicas:** two servers on one PostgreSQL schema (`internal/testdb`). Two orgs holding the
   same meeting ID, each with a waiting guest, never share lobby state or admission. A migration race, a
-  lease handover, a sign-in budget shared across both, a PoW spent on one and refused on the
-  other, a guest admitted on one and recognised on the other.
+  lease handover, a hosted SSO start budget shared across both, and a guest admitted on one and
+  recognised on the other.
 - **Tenancy sync:** a fake KyIdentity returns an empty `/api/suite/orgs`, then a partial one, with
   no tombstones. Every tenant stays non-deleted, with its attachment rows and blobs. Missing orgs
   are not suspended on a start-up read or past the guard. An incremental read that lists only

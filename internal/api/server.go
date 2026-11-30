@@ -294,14 +294,9 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		chatHub.SetSessionCheck(s.chatSessionCheck)
 	}
 	if cfg.Tenancy.IsMultiTenant() && st != nil {
-		// Several replicas: limits, spent challenges and lobby sessions live in the database.
+		// Several replicas: limits and lobby sessions live in the database.
 		s.clientAttempts.shared = st
 		s.accountAttempts.shared = st
-		s.pow.Shared = func(sig string, expiresAt int64) (bool, error) {
-			ctx, cancel := context.WithTimeout(context.Background(), sharedLimitTimeout)
-			defer cancel()
-			return st.SpendPoW(ctx, sig, expiresAt)
-		}
 		lobbyMgr.UseShared(st.GuestSessions())
 		callMgr.EnableRoomRouting()
 		chatHub.EnableRoomCalls(callMgr.HandleRoomDisconnect)
@@ -489,20 +484,23 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/installer/network", s.handleInstallerNetwork)
 	s.mux.HandleFunc("POST /api/installer/directory", s.handleInstallerDirectory)
 	// Auth
-	s.mux.HandleFunc("/api/auth/pow-challenge", s.handlePoWChallenge)
-	s.mux.HandleFunc("/api/auth/login", s.handleLogin)
-	s.mux.HandleFunc("/api/auth/mfa/totp", s.handleMFATOTP)
-	s.mux.HandleFunc("/api/auth/mfa/recovery-code", s.handleMFARecovery)
+	if !s.config.Tenancy.IsMultiTenant() {
+		s.mux.HandleFunc("/api/auth/pow-challenge", s.handlePoWChallenge)
+		s.mux.HandleFunc("/api/auth/login", s.handleLogin)
+		s.mux.HandleFunc("/api/auth/mfa/totp", s.handleMFATOTP)
+		s.mux.HandleFunc("/api/auth/mfa/recovery-code", s.handleMFARecovery)
+		s.mux.HandleFunc("/api/auth/change-password", s.handleChangePassword)
+		s.mux.HandleFunc("POST /api/auth/totp/begin", s.requireFreshAdmin(s.handleTOTPBegin))
+		s.mux.HandleFunc("POST /api/auth/totp/confirm", s.requireFreshAdmin(s.handleTOTPConfirm))
+		s.mux.HandleFunc("POST /api/auth/totp/disable", s.requireFreshAdmin(s.handleTOTPDisable))
+	}
 	s.mux.HandleFunc("/api/auth/logout", s.handleLogout)
 	s.mux.HandleFunc("/api/auth/me", s.handleMe)
-	s.mux.HandleFunc("/api/auth/change-password", s.handleChangePassword)
-	// TOTP enrolment for the signed-in local admin; each step needs a recent sign-in.
-	s.mux.HandleFunc("POST /api/auth/totp/begin", s.requireFreshAdmin(s.handleTOTPBegin))
-	s.mux.HandleFunc("POST /api/auth/totp/confirm", s.requireFreshAdmin(s.handleTOTPConfirm))
-	s.mux.HandleFunc("POST /api/auth/totp/disable", s.requireFreshAdmin(s.handleTOTPDisable))
+	s.mux.HandleFunc("POST "+signInRoutePath, s.handleSignInRoute)
 
 	// SSO
-	s.mux.HandleFunc("/api/sso/kyidentity/login", s.handleKyIdentityLogin)
+	s.mux.HandleFunc("GET "+ssoLoginPath, s.handleKyIdentityLogin)
+	s.mux.HandleFunc("POST "+ssoLoginPath, s.handleKyIdentityLogin)
 	s.mux.HandleFunc("/api/sso/kyidentity/callback", s.handleKyIdentityCallback)
 	s.mux.HandleFunc("/api/sso/kyidentity/sync", s.handleKyIdentitySyncWebhook)
 	s.mux.HandleFunc("POST /api/sso/kyidentity/logout", s.handleKyIdentityLogout)
@@ -803,6 +801,7 @@ func isUnsafeMethod(method string) bool {
 
 func csrfExempt(path string) bool {
 	return path == "/api/auth/login" ||
+		path == signInRoutePath || path == ssoLoginPath ||
 		strings.HasPrefix(path, "/api/auth/mfa/") ||
 		path == "/api/sso/kyidentity/sync" ||
 		path == "/api/sso/kyidentity/logout" ||

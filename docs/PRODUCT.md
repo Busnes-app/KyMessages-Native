@@ -23,7 +23,7 @@ archived under `docs/superpowers/`.
   [the tenancy build](superpowers/specs/2026-11-23-tenancy-design.md).
   Built so far, for multi mode: migrations under a PostgreSQL lock, background jobs leased to one
   replica, secrets every replica shares, the capsule scheduler off in `multi` (PostgreSQL tooling
-  backs it up), sign-in limits and proof-of-work shared by every replica, a meeting ID space per
+  backs it up), browser SSO start limits shared by every replica, a meeting ID space per
   org, and meeting guest sessions in PostgreSQL, and attachments stored per org on one shared
   volume. Room-routed calls and owner recovery are implemented under the startup gate; hosted media qualification is pending. Each org's attachments count against its
   KyIdentity storage pool; a full pool refuses new attachments only ("Your plan's storage is
@@ -151,12 +151,15 @@ archived under `docs/superpowers/`.
 - In `KY_TENANCY_MODE=multi`, customer orgs have no administrators. An `admin` role from KyIdentity
   is honoured only for the staff org named by `KY_STAFF_ORG_ID` (unset: no directory
   administrators), and the console refuses any account bound to another org or to an inactive
-  staff org. Local operator accounts, which belong to no org, keep the install-wide console
-  (backups, audit, health, settings); per-org pages (Agents, Media policy) need a staff-org
-  administrator and answer 403 to an account with no org. The audit log is install-wide, so
+  staff org. Per-org pages (Agents, Media policy) need a staff-org administrator and answer 403
+  to an account with no org. Multi-mode sign-in redirects to Zentri Account and exposes no local
+  password routes. The audit log is install-wide, so
   staff can see the usernames of every org's members in it. The console shows no message content.
-- Local operator login remains available for single-tenant recovery/console access, with mandatory
-  initial password replacement and optional TOTP MFA with recovery codes.
+- Single-tenant web sign-in asks for email when KyIdentity is configured. Addresses on suite
+  domains can continue to KyIdentity with an email hint or explicitly use a local password.
+  Other domains go to the regular username/password form. Without KyIdentity configuration,
+  the original form stays in place. Local operator login retains mandatory initial password
+  replacement and optional TOTP MFA with recovery codes.
 
 **Agents (bots).**
 - Admins can provision native bot/agent accounts (`agent-<name>`) owned by an organization member,

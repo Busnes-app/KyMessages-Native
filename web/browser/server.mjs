@@ -1,11 +1,12 @@
+import { createServer } from 'node:http';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 
-// Usage: node browser/server.mjs [port] [captcha provider]. Defaults: 5391, none.
-const [port = '5391', captcha = 'none'] = process.argv.slice(2);
+// Usage: node browser/server.mjs [port] [captcha provider] [suite]. Defaults: 5391, none, no SSO.
+const [port = '5391', captcha = 'none', mode] = process.argv.slice(2);
 
 // Always own disposable data. Never reuse a running development/production server.
 const dir = await mkdtemp(join(tmpdir(), 'ky-browser-'));
@@ -21,6 +22,32 @@ const env = {
   // A throwaway server reaches no push relay, whatever the host shell sets.
   KY_PUSH_ENABLED: 'false', PUSH_RELAY_URL: '', APNS_RELAY_URL: '',
 };
+// A disposable IdP exposes the same discovery and authenticated domain endpoints as KyIdentity.
+const issuerPort = Number(port) + 1;
+const issuer = `http://127.0.0.1:${issuerPort}`;
+let idp;
+if (mode === 'suite') {
+  Object.assign(env, { KY_KYIDENTITY_ISSUER: issuer, KY_KYIDENTITY_CLIENT_ID: 'browser', KY_KYIDENTITY_SECRET: 'browser-fixture-secret' });
+  idp = createServer((req, res) => {
+    const url = new URL(req.url, issuer);
+    const json = (body) => {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify(body));
+    };
+    if (url.pathname === '/.well-known/openid-configuration') {
+      return json({ issuer, authorization_endpoint: `${issuer}/authorize`, token_endpoint: `${issuer}/token`, jwks_uri: `${issuer}/keys`, id_token_signing_alg_values_supported: ['RS256'] });
+    }
+    if (url.pathname === '/api/suite/email-domains' && !url.search && req.headers.authorization === `Basic ${Buffer.from('browser:browser-fixture-secret').toString('base64')}`) {
+      return json({ domains: ['suite.test'] });
+    }
+    if (url.pathname === '/authorize') {
+      res.setHeader('Content-Type', 'text/plain');
+      return res.end(`KyIdentity fixture: ${url.searchParams.get('login_hint')}`);
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise((resolve, reject) => idp.once('error', reject).listen(issuerPort, '127.0.0.1', resolve));
+}
 // Two local accounts (the same rows the empty-database bootstrap makes), so calls.spec.mjs
 // can call between two people. Disposable passwords, replaced by globalSetup.
 for (const [username, password] of [['admin', 'BrowserInitial123!'], ['callee', 'CalleeInitial123!']]) {
@@ -29,5 +56,5 @@ for (const [username, password] of [['admin', 'BrowserInitial123!'], ['callee', 
 }
 const server = spawn(binary, [], { cwd: dir, env, stdio: 'inherit' });
 for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => server.kill('SIGTERM'));
-server.on('error', async error => { console.error(error.message); await rm(dir, { recursive: true, force: true }); process.exit(1); });
-server.on('exit', async code => { await rm(dir, { recursive: true, force: true }); process.exit(code ?? 1); });
+server.on('error', async error => { idp?.close(); console.error(error.message); await rm(dir, { recursive: true, force: true }); process.exit(1); });
+server.on('exit', async code => { idp?.close(); await rm(dir, { recursive: true, force: true }); process.exit(code ?? 1); });

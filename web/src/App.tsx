@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Loader2, Mic, MicOff } from 'lucide-react';
 import { AppHeader } from './components/AppHeader';
 import { Dashboard } from './pages/Dashboard';
-import { Login } from './pages/Login';
+import { HostedSignIn, Login } from './pages/Login';
 import { ChangePassword } from './pages/ChangePassword';
 import { Backup } from './pages/Backup';
 import { SCIMAdmin } from './pages/SCIMAdmin';
@@ -35,6 +35,7 @@ export const App: React.FC = () => {
   const meetToken = extractMeetToken();
   const [user, setUser] = useState<SessionUser | null>(null);
   const [notice, setNotice] = useState('');
+  const [manualHostedSignIn, setManualHostedSignIn] = useState(false);
   const signedInRef = useRef(false);
   signedInRef.current = user !== null;
 
@@ -44,6 +45,7 @@ export const App: React.FC = () => {
   // after the next sign-in) when the session was revoked and can no longer delete it.
   const leave = useCallback(async (message: string, device: () => Promise<void>) => {
     setActiveCallSummary(null);
+    setManualHostedSignIn(true);
     setUser(null);
     // Both local stores go: the search index (readable history) and the device's keys.
     const results = await Promise.allSettled([forgetSearchIndex(), device()]);
@@ -181,19 +183,26 @@ export const App: React.FC = () => {
   }
 
   if (!user) {
+    if (!settings) {
+      return <main className="panel" style={{ margin: '2rem auto', maxWidth: 420 }}>
+        <h1>Sign-in is unavailable</h1>
+        <button type="button" onClick={() => window.location.reload()}>Try again</button>
+      </main>;
+    }
     return (
       <>
       {notice && <p role="status" style={{ padding: 16 }}>{notice}</p>}
       {errorAlert}
-      <Login
-        appName={settings?.app_name || 'KyMessages'}
+      {settings.sign_in_mode === 'hosted' ? <HostedSignIn manual={manualHostedSignIn} /> : <Login
+        appName={settings.app_name || 'KyMessages'}
+        emailFirst={settings.sign_in_mode === 'email'}
         onSuccess={(u) => {
           setNotice('');
           setError('');
           setUser(u);
           void loadSettings();
         }}
-      />
+      />}
       </>
     );
   }
