@@ -189,8 +189,9 @@ When the user requests a durable behavior change, record it here or in the relev
   (`kymessages.room_key.v2`); a device once seen with a key is never sent one without it. The
   bot verifies v3 and never downgrades; its own X-Wing key is E7 PR 2.
 - Only the staff org (`KY_STAFF_ORG_ID`) holds administrators (`config.TenancyConfig.MayAdminister`,
-  enforced in directory sync and the `admin` middleware). Org-less local operators keep the
-  install-wide console; per-org admin pages need a staff-org account.
+  enforced in directory sync and the `admin` middleware). Multi-mode browser sign-in uses
+  KyIdentity only; password and local MFA routes are not registered. See `internal/api/AGENTS.md`
+  for sign-in routing.
 - Org lifecycle webhooks apply in KyIdentity's per-org `revision` order
   (`ChatStore.ApplyTenantLifecycle`; deletion is terminal). Tenant status is read from the
   primary. Grant issuance (`withPassword`) locks an org-bound account's active tenant row, and

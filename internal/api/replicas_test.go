@@ -2,18 +2,15 @@ package api_test
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"net/http"
-	"strconv"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/api"
-	"github.com/Busnes-app/ky_server_base/internal/auth"
 	"github.com/Busnes-app/ky_server_base/internal/config"
-	"github.com/Busnes-app/ky_server_base/internal/crypto"
 	"github.com/Busnes-app/ky_server_base/internal/store"
 	"github.com/Busnes-app/ky_server_base/internal/testdb"
 )
@@ -63,64 +60,37 @@ func newReplicasWithStore(t *testing.T, decorate func(store.Store) store.Store, 
 	return a, b, st, cfg
 }
 
-// One sign-in budget across replicas: failures on either count toward the same limit.
+// Hosted web starts use one IP budget across server instances.
 func TestReplicasShareTheSignInBudget(t *testing.T) {
-	a, b, st, _ := newReplicas(t)
-	createLocalUser(t, st, "usr_rep", "replica", "user", "ReplicaPass123!")
-	wrong := map[string]string{"username": "replica", "password": "nope"}
-	for i := range 10 {
+	a, b, _, _ := newReplicas(t, func(cfg *config.Config) {
+		newFakeIdP(t, cfg)
+		cfg.SSO.Enabled = true
+	})
+	for i := range 20 {
 		srv := a
 		if i%2 == 1 {
 			srv = b
 		}
-		if w := postJSON(t, srv, "/api/auth/login", "192.0.2.50:1", wrong); w.Code != http.StatusUnauthorized {
-			t.Fatalf("failure %d = %d, want 401", i+1, w.Code)
+		if w := requestSSO(srv, "192.0.2.50:1"); w.Code != http.StatusFound {
+			t.Fatalf("start %d = %d: %s", i+1, w.Code, w.Body.String())
 		}
 	}
-	right := map[string]string{"username": "replica", "password": "ReplicaPass123!"}
 	for name, srv := range map[string]*api.Server{"a": a, "b": b} {
-		if w := postJSON(t, srv, "/api/auth/login", "192.0.2.50:1", right); w.Code != http.StatusTooManyRequests {
-			t.Fatalf("replica %s after ten failures across both = %d, want 429", name, w.Code)
+		if w := requestSSO(srv, "192.0.2.50:1"); w.Code != http.StatusTooManyRequests {
+			t.Fatalf("replica %s after 20 starts across both = %d, want 429", name, w.Code)
 		}
 	}
-	// Another client keeps its own budget.
-	if w := postJSON(t, b, "/api/auth/login", "192.0.2.51:1", right); w.Code != http.StatusOK {
-		t.Fatalf("other client = %d, want 200", w.Code)
+	if w := requestSSO(b, "192.0.2.51:1"); w.Code != http.StatusFound {
+		t.Fatalf("other client = %d, want 302", w.Code)
 	}
 }
 
-func solvePoW(t *testing.T, secret string) string {
-	t.Helper()
-	ch, err := auth.GeneratePoWChallenge(50, secret)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for n := 1; n <= ch.MaxNumber; n++ {
-		if crypto.SHA256Hex([]byte(ch.Salt+strconv.Itoa(n))) == ch.Challenge {
-			sol, _ := json.Marshal(auth.PoWSolution{Algorithm: ch.Algorithm, Salt: ch.Salt, Challenge: ch.Challenge,
-				Number: n, MaxNumber: ch.MaxNumber, ExpiresAt: ch.ExpiresAt, Signature: ch.Signature})
-			return base64.StdEncoding.EncodeToString(sol)
-		}
-	}
-	t.Fatal("no solution")
-	return ""
-}
-
-// A solved challenge is spent everywhere: replaying it on the other replica fails.
-func TestReplicasSpendProofOfWorkOnce(t *testing.T) {
-	a, b, st, cfg := newReplicas(t)
-	cfg.Captcha.Provider = "pow"
-	createLocalUser(t, st, "usr_powrep", "powrep", "user", "PowRepPass123!")
-	body := map[string]string{"username": "powrep", "password": "PowRepPass123!", "captcha_token": solvePoW(t, cfg.Security.SessionSecret)}
-	if w := postJSON(t, a, "/api/auth/login", "192.0.2.60:1", body); w.Code != http.StatusOK {
-		t.Fatalf("first use on a = %d: %s", w.Code, w.Body.String())
-	}
-	if w := postJSON(t, b, "/api/auth/login", "192.0.2.60:1", body); w.Code != http.StatusForbidden {
-		t.Fatalf("replay on b = %d, want 403", w.Code)
-	}
-	if w := postJSON(t, a, "/api/auth/login", "192.0.2.60:1", body); w.Code != http.StatusForbidden {
-		t.Fatalf("replay on a = %d, want 403", w.Code)
-	}
+func requestSSO(srv http.Handler, remoteAddr string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest("GET", "/api/sso/kyidentity/login?web=1", nil)
+	r.RemoteAddr = remoteAddr
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, r)
+	return w
 }
 
 type replicaMeeting struct {

@@ -28,7 +28,7 @@ func TestOAuthAuthorizationURLUsesDiscoveryAndPKCE(t *testing.T) {
 	issuer = idp.URL
 
 	client := sso.NewKyIdentityClient(config.SSOConfig{KyIdentityIssuer: issuer, KyIdentityClientID: "client"}, nil)
-	authURL, err := client.BuildAuthURL(context.Background(), "https://app.example/callback", "state", "verifier", "nonce", false)
+	authURL, err := client.BuildAuthURL(context.Background(), "https://app.example/callback", "state", "verifier", "nonce", false, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +43,7 @@ func TestOAuthAuthorizationURLUsesDiscoveryAndPKCE(t *testing.T) {
 	if query.Has("max_age") || query.Has("prompt") {
 		t.Fatal("ordinary login unexpectedly forces reauthentication")
 	}
-	fresh, err := client.BuildAuthURL(context.Background(), "https://app.example/callback", "state", "verifier", "nonce", true)
+	fresh, err := client.BuildAuthURL(context.Background(), "https://app.example/callback", "state", "verifier", "nonce", true, "")
 	if err != nil {
 		t.Fatal(err)
 	}

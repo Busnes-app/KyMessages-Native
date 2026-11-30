@@ -36,6 +36,11 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		"sso_enabled":      s.config.SSO.Enabled,
 	}
 
+	if mode := s.webSignInMode(); mode != "" {
+		out["sign_in_mode"] = mode
+		w.Header().Set("Cache-Control", "no-store")
+	}
+
 	user, _, err := s.sessions.AuthenticateRequest(r)
 	if err != nil {
 		s.writeJSON(w, http.StatusOK, out)

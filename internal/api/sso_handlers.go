@@ -1,12 +1,14 @@
 package api
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/ky_server_base/internal/auth"
@@ -32,73 +34,146 @@ func (s *Server) ssoCookie(w http.ResponseWriter, name, value string, maxAge int
 }
 
 func (s *Server) handleKyIdentityLogin(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	hosted := s.config.Tenancy.IsMultiTenant()
+	web := hosted && query.Get("web") == "1"
+	returnTo, loginHint := webReturnPath(query.Get("return_to")), ""
+	if r.Method == http.MethodPost {
+		w.Header().Set("Cache-Control", "no-store")
+		if s.webSignInMode() != "email" {
+			s.writeError(w, http.StatusNotFound, "Unknown API endpoint")
+			return
+		}
+		if origin := r.Header.Get("Origin"); origin != "" && !sameOrigin(origin, s.config.Server.AppURL) {
+			s.writeError(w, http.StatusForbidden, "Origin not allowed")
+			return
+		}
+		var req struct {
+			LoginHint string `json:"login_hint"`
+			ReturnTo  string `json:"return_to"`
+		}
+		if !jsonRequest(r) || !decodeStrict(w, r, &req) || emailDomain(req.LoginHint) == "" {
+			s.writeError(w, http.StatusBadRequest, "Enter a valid email address")
+			return
+		}
+		web = true
+		returnTo, loginHint = webReturnPath(req.ReturnTo), req.LoginHint
+	}
+	fail := func(status int, message string) {
+		if hosted && web {
+			s.writeSSOError(w, status, returnTo)
+		} else {
+			s.writeError(w, status, message)
+		}
+	}
 	if !s.config.SSO.Enabled {
-		s.writeError(w, http.StatusNotFound, "Unknown API endpoint")
+		fail(http.StatusNotFound, "Unknown API endpoint")
 		return
+	}
+	if web {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		if hosted && query.Get("retry") != "1" {
+			if _, err := r.Cookie(auth.CookieName(ssoRecentCookie, s.config.Security)); err == nil {
+				fail(http.StatusTooManyRequests, "Suite sign-in already started")
+				return
+			}
+		}
+		if !s.allowClientAttempt("sso-start", r, 20, time.Minute) {
+			fail(http.StatusTooManyRequests, "Too many login attempts")
+			return
+		}
 	}
 	state := crypto.RandomHex(16)
 	nonce := crypto.RandomHex(16)
 	verifier := oauth2.GenerateVerifier()
 
 	redirectURI := fmt.Sprintf("%s/api/sso/kyidentity/callback", s.config.Server.AppURL)
-	authURL, err := s.kyidentity.BuildAuthURL(r.Context(), redirectURI, state, verifier, nonce, r.URL.Query().Get("fresh") == "1")
+	authURL, err := s.kyidentity.BuildAuthURL(r.Context(), redirectURI, state, verifier, nonce, query.Get("fresh") == "1", loginHint)
 	if err != nil {
 		log.Printf("[SSO] KyIdentity sign-in unavailable: %v", err)
-		s.writeError(w, http.StatusBadGateway, "Suite sign-in is unavailable")
+		fail(http.StatusBadGateway, "Suite sign-in is unavailable")
 		return
 	}
 
 	s.ssoCookie(w, "ky_pkce_"+state, verifier, 300)
 	s.ssoCookie(w, "ky_nonce_"+state, nonce, 300)
+	if web {
+		s.ssoCookie(w, "ky_return_"+state, base64.RawURLEncoding.EncodeToString([]byte(returnTo)), 300)
+		if hosted {
+			s.ssoCookie(w, ssoRecentCookie, "1", 60)
+		}
+	}
+	if r.Method == http.MethodPost {
+		s.writeJSON(w, http.StatusOK, map[string]string{"authorization_url": authURL})
+		return
+	}
 	http.Redirect(w, r, authURL, http.StatusFound)
 }
 
 func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	query := r.URL.Query()
+	code, state := query.Get("code"), query.Get("state")
+	returnTo := s.webSSOReturn(w, r, state)
+	if returnTo == "" && s.config.Tenancy.IsMultiTenant() && strings.Contains(r.Header.Get("Accept"), "text/html") {
+		returnTo = "/"
+	}
+	fail := func(status int, message string) {
+		if returnTo != "" {
+			s.writeSSOError(w, status, returnTo)
+		} else {
+			s.writeError(w, status, message)
+		}
+	}
 	if !s.config.SSO.Enabled {
-		s.writeError(w, http.StatusNotFound, "Unknown API endpoint")
+		fail(http.StatusNotFound, "Unknown API endpoint")
 		return
 	}
-	code := r.URL.Query().Get("code")
-	state := r.URL.Query().Get("state")
 
 	cookie, err := r.Cookie(auth.CookieName("ky_pkce_"+state, s.config.Security))
 	if err != nil || cookie.Value == "" {
-		s.writeError(w, http.StatusBadRequest, "Invalid or expired SSO state")
+		fail(http.StatusBadRequest, "Invalid or expired SSO state")
 		return
 	}
 	verifier := cookie.Value
 	nonceCookie, err := r.Cookie(auth.CookieName("ky_nonce_"+state, s.config.Security))
 	if err != nil || nonceCookie.Value == "" {
-		s.writeError(w, http.StatusBadRequest, "Invalid or expired SSO nonce")
+		fail(http.StatusBadRequest, "Invalid or expired SSO nonce")
 		return
 	}
 	// One flow, one callback: the cookies go whatever the outcome.
 	s.ssoCookie(w, "ky_pkce_"+state, "", -1)
 	s.ssoCookie(w, "ky_nonce_"+state, "", -1)
 
+	if returnTo != "" && (query.Has("error") || code == "") {
+		fail(http.StatusBadRequest, "Suite sign-in did not finish")
+		return
+	}
+
 	generation, err := s.store.Sessions().SSOGeneration(r.Context())
 	if err != nil {
-		s.writeError(w, 503, "Suite sign-in is unavailable")
+		fail(503, "Suite sign-in is unavailable")
 		return
 	}
 	redirectURI := fmt.Sprintf("%s/api/sso/kyidentity/callback", s.config.Server.AppURL)
 	claims, err := s.kyidentity.ExchangeCode(r.Context(), code, verifier, redirectURI, nonceCookie.Value)
 	if err != nil {
 		log.Printf("[SSO] KyIdentity code exchange failed: %v", err)
-		s.writeError(w, http.StatusUnauthorized, "Suite sign-in failed; try again")
+		fail(http.StatusUnauthorized, "Suite sign-in failed; try again")
 		return
 	}
 
 	managed, allowed, err := s.store.InstallerIdentity(r.Context(), claims.Issuer, claims.Subject)
 	if err != nil || (managed && !allowed) {
-		s.writeError(w, http.StatusForbidden, "Identity is not assigned")
+		fail(http.StatusForbidden, "Identity is not assigned")
 		return
 	}
 	orgID := strings.TrimSpace(claims.OrgID)
 	if s.config.Tenancy.IsMultiTenant() {
 		if !config.IsCanonicalUUID(orgID) {
 			s.audit(r.Context(), "", r, "sso.missing_org_id", "session", fmt.Sprintf("subject=%q", claims.Subject))
-			s.writeError(w, http.StatusForbidden, "Valid organization claim (org_id) is required")
+			fail(http.StatusForbidden, "Valid organization claim (org_id) is required")
 			return
 		}
 		// An export-only token (the org is deletion_scheduled) gets no session: KyMessages has no
@@ -106,21 +181,21 @@ func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request
 		// a suspended org; the audit row names the org, never the person.
 		if claims.ExportOnly {
 			s.audit(r.Context(), "", r, "sso.export_only_refused", "tenant:"+orgID, "")
-			s.writeError(w, http.StatusForbidden, "Organization is suspended or inactive")
+			fail(http.StatusForbidden, "Organization is suspended or inactive")
 			return
 		}
 		tenant, err := s.store.Chat().GetTenant(r.Context(), orgID)
 		if errors.Is(err, store.ErrNotFound) {
-			s.writeError(w, http.StatusForbidden, "Organization is suspended or inactive")
+			fail(http.StatusForbidden, "Organization is suspended or inactive")
 			return
 		}
 		if err != nil {
-			s.writeError(w, http.StatusInternalServerError, "Failed to verify organization")
+			fail(http.StatusInternalServerError, "Failed to verify organization")
 			return
 		}
 		if tenant.Status != store.TenantStatusActive || !tenant.DirectoryReady {
 			s.audit(r.Context(), "", r, "sso.tenant_inactive", "tenant:"+orgID, fmt.Sprintf("status=%q", tenant.Status))
-			s.writeError(w, http.StatusForbidden, "Organization is suspended or inactive")
+			fail(http.StatusForbidden, "Organization is suspended or inactive")
 			return
 		}
 	}
@@ -128,7 +203,7 @@ func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request
 	user, err := s.store.Users().GetUserBySSO(r.Context(), "kyidentity", claims.Subject)
 	if errors.Is(err, store.ErrNotFound) {
 		if !s.config.SSO.AutoProvision {
-			s.writeError(w, http.StatusForbidden, "User account not provisioned")
+			fail(http.StatusForbidden, "User account not provisioned")
 			return
 		}
 		user = &store.User{
@@ -146,43 +221,48 @@ func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request
 		}
 		err = s.store.Users().CreateUser(r.Context(), user)
 		if errors.Is(err, store.ErrSubjectErased) {
-			s.writeError(w, http.StatusForbidden, "Identity is not assigned")
+			fail(http.StatusForbidden, "Identity is not assigned")
 			return
 		}
 		if errors.Is(err, store.ErrUsernameTaken) {
 			log.Printf("[SSO] sign-in by %q refused: username %q is held by another KyMessages account", claims.Subject, user.Username)
 			s.audit(r.Context(), "", r, "sso.login_conflict", user.Username, fmt.Sprintf("subject=%q", claims.Subject))
-			s.writeError(w, http.StatusConflict, fmt.Sprintf("KyIdentity username %q is held by another KyMessages account; ask an administrator", user.Username))
+			fail(http.StatusConflict, fmt.Sprintf("KyIdentity username %q is held by another KyMessages account; ask an administrator", user.Username))
 			return
 		}
 		if err != nil {
-			s.writeError(w, http.StatusInternalServerError, "Failed to provision SSO user")
+			fail(http.StatusInternalServerError, "Failed to provision SSO user")
 			return
 		}
 	} else if err != nil {
-		s.writeError(w, http.StatusInternalServerError, "Failed to look up SSO user")
+		fail(http.StatusInternalServerError, "Failed to look up SSO user")
 		return
 	}
 	if s.config.Tenancy.IsMultiTenant() && user.OrgID != orgID {
 		s.audit(r.Context(), user.ID, r, "sso.org_mismatch", "session", fmt.Sprintf("expected=%q got=%q", user.OrgID, orgID))
-		s.writeError(w, http.StatusForbidden, "Account belongs to a different organization")
+		fail(http.StatusForbidden, "Account belongs to a different organization")
 		return
 	}
 	if user.Status != "active" {
 		s.audit(r.Context(), user.ID, r, "sso.login_refused", "session", fmt.Sprintf("status=%q", user.Status))
-		s.writeError(w, http.StatusForbidden, "Account is disabled or inactive")
+		fail(http.StatusForbidden, "Account is disabled or inactive")
 		return
 	}
 
 	// The session is as fresh as the IdP's signed auth_time; a missing one never passes step-up.
 	_, _, err = s.sessions.IssueDerivedSession(r.Context(), w, r, user, claims.AuthenticatedAt, store.SSOSession{Issuer: claims.Issuer, SID: claims.SessionID, IssuedAt: claims.IssuedAt, Generation: generation})
 	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, "Session creation failed")
+		fail(http.StatusInternalServerError, "Session creation failed")
 		return
 	}
 	s.audit(r.Context(), user.ID, r, "sso.login", "session", "")
 
-	http.Redirect(w, r, "/", http.StatusFound)
+	if returnTo == "" {
+		http.Redirect(w, r, "/", http.StatusFound)
+		return
+	}
+	w.Header().Set("Location", returnTo)
+	w.WriteHeader(http.StatusFound)
 }
 
 func (s *Server) handleKyIdentitySyncWebhook(w http.ResponseWriter, r *http.Request) {

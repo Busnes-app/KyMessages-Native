@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -74,20 +75,27 @@ func (k *KyIdentityClient) OnUserRevoked(fn func(ctx context.Context, userID str
 
 // BuildAuthURL generates the authorization code URL with PKCE for KyIdentity.
 // fresh asks the IdP for a new credential interaction instead of reusing its own session.
-func (k *KyIdentityClient) BuildAuthURL(ctx context.Context, redirectURI, state, verifier, nonce string, fresh bool) (string, error) {
-	if fresh {
-		flow, err := k.currentFlow(ctx)
-		if err != nil {
-			return "", err
-		}
-		return flow.authCodeURL(ctx, redirectURI, state, verifier, nonce,
-			oauth2.SetAuthURLParam("prompt", "login"), oauth2.SetAuthURLParam("max_age", "0"))
-	}
+func (k *KyIdentityClient) BuildAuthURL(ctx context.Context, redirectURI, state, verifier, nonce string, fresh bool, loginHint string) (string, error) {
 	flow, err := k.currentFlow(ctx)
 	if err != nil {
 		return "", err
 	}
-	return flow.authCodeURL(ctx, redirectURI, state, verifier, nonce)
+	var opts []oauth2.AuthCodeOption
+	if fresh {
+		opts = append(opts, oauth2.SetAuthURLParam("prompt", "login"), oauth2.SetAuthURLParam("max_age", "0"))
+	}
+	if loginHint != "" {
+		opts = append(opts, oauth2.SetAuthURLParam("login_hint", loginHint))
+	}
+	location, err := flow.authCodeURL(ctx, redirectURI, state, verifier, nonce, opts...)
+	if err == nil && loginHint != "" {
+		issuer, issuerErr := suiteIssuer(k.EffectiveIssuer())
+		target, targetErr := url.Parse(location)
+		if issuerErr != nil || targetErr != nil || target.User != nil || target.Scheme != issuer.Scheme || target.Host != issuer.Host {
+			return "", errors.New("login hint requires the KyIdentity issuer's authorization endpoint")
+		}
+	}
+	return location, err
 }
 
 // ExchangeCode exchanges the authorization code and verifier for identity claims.

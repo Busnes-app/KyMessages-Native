@@ -106,6 +106,13 @@ func makeFakeIdP(t *testing.T, cfg *config.Config, tls bool) *fakeIdP {
 		switch r.URL.Path {
 		case "/.well-known/openid-configuration":
 			_ = json.NewEncoder(w).Encode(map[string]any{"issuer": f.issuer, "authorization_endpoint": f.issuer + "/authorize", "token_endpoint": f.issuer + "/token", "jwks_uri": f.issuer + "/keys", "id_token_signing_alg_values_supported": []string{"RS256"}})
+		case "/api/suite/email-domains":
+			client, secret, ok := r.BasicAuth()
+			if !ok || client != "client" || secret != "test-secret" || r.URL.RawQuery != "" {
+				http.Error(w, "unexpected suite request", http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write([]byte(`{"domains":["suite.test","xn--bcher-kva.test"]}`))
 		case "/keys":
 			_ = json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]string{{"kty": "RSA", "kid": "k", "alg": "RS256", "use": "sig", "n": base64.RawURLEncoding.EncodeToString(key.N.Bytes()), "e": "AQAB"}}})
 		case "/token":
@@ -145,6 +152,10 @@ func (f *fakeIdP) signIn(srv *api.Server, claims map[string]any) *httptest.Respo
 		loginRequest = loginRequest.WithContext(oidc.ClientContext(loginRequest.Context(), f.httpClient))
 	}
 	srv.ServeHTTP(login, loginRequest)
+	return f.completeSignIn(srv, login, claims)
+}
+
+func (f *fakeIdP) completeSignIn(srv *api.Server, login *httptest.ResponseRecorder, claims map[string]any) *httptest.ResponseRecorder {
 	authorize, _ := url.Parse(login.Header().Get("Location"))
 	full := map[string]any{"sid": crypto.RandomHex(16), "iss": f.issuer, "aud": "client", "exp": time.Now().Add(time.Hour).Unix(), "iat": time.Now().Unix(), "nonce": authorize.Query().Get("nonce")}
 	maps.Copy(full, claims)

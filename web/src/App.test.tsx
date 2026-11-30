@@ -1,3 +1,4 @@
+import { StrictMode } from 'react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { App } from './App';
@@ -18,12 +19,12 @@ vi.mock('./chat/push', async (importOriginal) => ({
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { 'Content-Type': 'application/json' } });
 const member = { username: 'bob', display_name: 'Bob', role: 'user', must_change_password: false };
 
-function stubServer(logout: () => Promise<Response>, me: unknown = { authenticated: true, user: member }) {
+function stubServer(logout: () => Promise<Response>, me: unknown = { authenticated: true, user: member }, mode?: 'hosted' | 'email') {
   vi.stubGlobal('WebSocket', class { close() {} send() {} });
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
     if (url === '/api/auth/me') return json(me);
-    if (url === '/api/settings') return json({ app_name: 'KyMessages', chat_url: '' });
+    if (url === '/api/settings') return json({ app_name: 'KyMessages', chat_url: '', sign_in_mode: mode });
     if (url === '/api/v1/bootstrap') {
       return json({
         user: { id: 'u_bob', username: 'bob', display_name: 'Bob', role: 'user' },
@@ -71,6 +72,47 @@ it('returns to sign-in only after the server confirms sign-out', async () => {
   fireEvent.click((await screen.findAllByRole('button', { name: 'Sign out' }))[0]);
   expect(await screen.findByLabelText('Username')).toBeTruthy();
   expect(screen.queryByRole('alert')).toBeNull();
+});
+
+
+it.each([
+  ['/login', '/'],
+  ['/login?return_to=%2Fconsole%23dm%3Dperson', '/console#dm=person'],
+  ['/console?view=chat#room=welcome', '/console?view=chat#room=welcome'],
+])('starts hosted SSO directly from %s without rendering a login form', async (path, returnTo) => {
+  stubServer(async () => json({}), { authenticated: false }, 'hosted');
+  window.history.replaceState(null, '', path);
+  const replace = vi.fn();
+  vi.stubGlobal('location', Object.assign(new URL(window.location.href), { replace }));
+  try {
+    const { container } = render(<StrictMode><App /></StrictMode>);
+    const prompts: Element[] = [];
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        for (const node of record.addedNodes) {
+          if (node instanceof Element && (node.matches('form') || node.querySelector('form'))) prompts.push(node);
+        }
+      }
+    });
+    observer.observe(container, { childList: true, subtree: true });
+    try {
+      await waitFor(() => expect(replace).toHaveBeenCalledOnce());
+      expect(replace).toHaveBeenCalledWith(`/api/sso/kyidentity/login?${new URLSearchParams({ web: '1', return_to: returnTo })}`);
+      expect(prompts).toEqual([]);
+      expect(container.querySelector('form')).toBeNull();
+    } finally { observer.disconnect(); }
+  } finally { window.history.replaceState(null, '', '/'); }
+});
+
+it('does not automatically start hosted SSO after deliberate sign-out', async () => {
+  stubServer(async () => json({ logged_out: true }), { authenticated: true, user: member }, 'hosted');
+  const replace = vi.fn();
+  vi.stubGlobal('location', Object.assign(new URL(window.location.href), { replace }));
+  render(<App />);
+  fireEvent.click((await screen.findAllByRole('button', { name: 'Sign out' }))[0]);
+  const next = await screen.findByRole('link', { name: 'Sign in again' });
+  expect(next.getAttribute('href')).toContain('&retry=1&fresh=1');
+  expect(replace).not.toHaveBeenCalled();
 });
 
 it('shows an error for a malformed session instead of a blank page', async () => {

@@ -1,19 +1,52 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Key, AlertCircle, LogIn } from 'lucide-react';
 import { CaptchaWidget } from '../components/CaptchaWidget';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
-import { parseUser, type SessionUser } from '../dto';
+import { obj, parseUser, str, type SessionUser } from '../dto';
+
+const ssoStart = '/api/sso/kyidentity/login';
+
+function returnPath() {
+  const { pathname, search, hash } = window.location;
+  if (pathname === '/login' || pathname === '/login/') {
+    return new URLSearchParams(search).get('return_to') || '/';
+  }
+  return pathname + search + hash;
+}
+
+export function HostedSignIn({ manual }: { manual: boolean }) {
+  const started = useRef(false);
+  const start = `${ssoStart}?${new URLSearchParams({ web: '1', return_to: returnPath() })}`;
+  useEffect(() => {
+    if (!manual && !started.current) {
+      started.current = true;
+      location.replace(start);
+    }
+  }, [manual, start]);
+
+  return (
+    <main className="panel" style={{ margin: '2rem auto', maxWidth: 420 }}>
+      {manual ? (
+        <a className="btn" href={`${start}&retry=1&fresh=1`}>Sign in again</a>
+      ) : <p role="status">Opening Zentri Account…</p>}
+    </main>
+  );
+}
 
 interface LoginProps {
   onSuccess: (user: SessionUser) => void;
   appName: string;
+  emailFirst?: boolean;
 }
 
 interface MFAChallenge {
   mfa_token: string;
 }
 
-export const Login: React.FC<LoginProps> = ({ onSuccess, appName }) => {
+export const Login: React.FC<LoginProps> = ({ onSuccess, appName, emailFirst }) => {
+  const [step, setStep] = useState<'email' | 'sso' | 'password'>(emailFirst ? 'email' : 'password');
+  const [email, setEmail] = useState('');
+  const [routeUnavailable, setRouteUnavailable] = useState(false);
   const [username, setUsername] = useState<string>('');
   const [password, setPassword] = useState<string>('');
   const [captchaToken, setCaptchaToken] = useState<string>('');
@@ -23,6 +56,62 @@ export const Login: React.FC<LoginProps> = ({ onSuccess, appName }) => {
   const [isRecoveryCode, setIsRecoveryCode] = useState<boolean>(false);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string>('');
+
+  const routeEmail = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setRouteUnavailable(false);
+    setLoading(true);
+    try {
+      const response = await fetch('/api/auth/sign-in-route', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: email.trim() }),
+      });
+      if (response.status === 429) {
+        setError('Too many sign-in attempts. Wait a minute and try again.');
+        return;
+      }
+      if (response.status === 400) {
+        setError('Enter a valid email address.');
+        return;
+      }
+      if (!response.ok) throw new Error();
+      const { method } = obj(await response.json());
+      if (method !== 'sso' && method !== 'password') throw new Error();
+      setStep(method);
+    } catch {
+      setRouteUnavailable(true);
+      setError('Could not check how to sign in. Try again, or use your local password.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const startSSO = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setLoading(true);
+    try {
+      const response = await fetch(ssoStart, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ login_hint: email.trim(), return_to: returnPath() }),
+      });
+      if (!response.ok) throw new Error();
+      const target = new URL(str(obj(await response.json()).authorization_url, 8192));
+      if ((target.protocol !== 'https:' && target.protocol !== 'http:') || target.username || target.password) throw new Error();
+      location.assign(target.href);
+    } catch {
+      setError('KyIdentity sign-in could not start. Try again or use a local password.');
+      setLoading(false);
+    }
+  };
+
+  const usePassword = () => {
+    setError('');
+    setStep('password');
+  };
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -150,7 +239,23 @@ export const Login: React.FC<LoginProps> = ({ onSuccess, appName }) => {
             </div>
           )}
 
-          {mfaChallenge ? (
+          {step === 'email' ? (
+            <form onSubmit={routeEmail} style={{ display: 'grid', gap: 12 }}>
+              <h2 style={{ fontSize: 18 }}>Sign in</h2>
+              <label htmlFor="login-email">Email address</label>
+              <input id="login-email" type="email" autoComplete="email" autoFocus required maxLength={254}
+                value={email} onChange={(e) => setEmail(e.target.value)} disabled={loading} />
+              <button type="submit" disabled={loading}>{loading ? 'Checking…' : 'Continue'}</button>
+              {routeUnavailable && <PasswordInstead onClick={usePassword} />}
+            </form>
+          ) : step === 'sso' ? (
+            <form onSubmit={startSSO} style={{ display: 'grid', gap: 12 }}>
+              <h2 style={{ fontSize: 18 }}>Continue with KyIdentity</h2>
+              <p>KyIdentity will ask you to sign in.</p>
+              <button type="submit" autoFocus disabled={loading}>{loading ? 'Opening KyIdentity…' : 'Continue to KyIdentity'}</button>
+              <PasswordInstead onClick={usePassword} disabled={loading} />
+            </form>
+          ) : mfaChallenge ? (
             <form onSubmit={handleMFASubmit}>
               <h2 style={{ fontSize: '18px', marginBottom: '8px' }}>Two-Factor Verification</h2>
               <p style={{ color: 'var(--ink)', fontSize: '13px', marginBottom: '16px' }}>
@@ -225,19 +330,19 @@ export const Login: React.FC<LoginProps> = ({ onSuccess, appName }) => {
                 <span>{loading ? 'Signing in...' : 'Sign In'}</span>
               </button>
 
-              <div style={{ marginTop: '20px', borderTop: '1px solid var(--line)', paddingTop: '16px' }}>
+              {!emailFirst && <div style={{ marginTop: '20px', borderTop: '1px solid var(--line)', paddingTop: '16px' }}>
                 <div style={{ fontSize: '12px', color: 'var(--ink)', textAlign: 'center', marginBottom: '12px' }}>
                   Or continue with Single Sign-On
                 </div>
                 <a
-                  href="/api/sso/kyidentity/login"
+                  href={ssoStart}
                   className="btn btn-secondary"
                   style={{ width: '100%', justifyContent: 'center', textDecoration: 'none' }}
                 >
                   <Key size={16} style={{ color: 'var(--accent)' }} />
                   <span>Sign in with KyIdentity</span>
                 </a>
-              </div>
+              </div>}
             </form>
           )}
         </div>
@@ -245,3 +350,12 @@ export const Login: React.FC<LoginProps> = ({ onSuccess, appName }) => {
     </div>
   );
 };
+
+function PasswordInstead({ onClick, disabled }: { onClick: () => void; disabled?: boolean }) {
+  return (
+    <button type="button" className="btn-secondary" onClick={onClick} disabled={disabled}
+      style={{ background: 'transparent', border: 0, color: 'var(--ink)', textDecoration: 'underline', fontSize: 13 }}>
+      Use a password instead
+    </button>
+  );
+}
