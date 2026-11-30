@@ -991,8 +991,17 @@ func TestBackupRoutesOverTheExpandedLimitAre413WithTheSize(t *testing.T) {
 
 // In multi mode the capsule scheduler is off; status says why instead of a config fault.
 func TestBackupStatusSaysWhyInMultiTenantMode(t *testing.T) {
-	srv, st, _ := newMultiTenantTestServer(t)
-	admin := loginAs(t, srv, st, "opsadmin", "admin")
+	var idp *fakeIdP
+	srv, st, _ := setupTestServer(t, func(cfg *config.Config) {
+		cfg.Tenancy = config.TenancyConfig{Mode: config.TenancyMulti, StaffOrgID: testStaffOrg}
+		idp = newFakeIdP(t, cfg)
+	})
+	user, _ := createOrgUser(t, st, "usr_opsadmin", "opsadmin", "admin", testStaffOrg)
+	w := idp.signIn(srv, map[string]any{"sub": user.SSOSubject, "org_id": testStaffOrg})
+	admin := sessionCookie(w)
+	if admin == nil {
+		t.Fatalf("staff sign-in = %d: %s", w.Code, w.Body.String())
+	}
 	status := statusOf(t, srv, admin)
 	if status["scheduler_error"] != backup.MultiTenantOff {
 		t.Fatalf("scheduler_error = %v", status["scheduler_error"])
