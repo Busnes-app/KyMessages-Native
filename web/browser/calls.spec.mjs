@@ -48,10 +48,14 @@ async function person(browserType, browserName, username) {
   return { browser, context, page };
 }
 
-// Whether a remote participant's camera video has decoded frames (it cannot without its key).
-// Screens are left out: one's own shared screen is shown unmirrored.
-const remoteVideoDecodes = (page) => page.evaluate(() =>
-  [...document.querySelectorAll('.ky-call-tile:not(.is-screen) video.ky-call-video:not(.is-mirrored)')].some((v) => v.videoWidth > 0 && v.currentTime > 0));
+const remoteCamera = '.ky-call-tile:not(.is-screen) video.ky-call-video:not(.is-mirrored)';
+const screenVideo = '.ky-call-tile.is-screen video';
+
+// Screens are left out of the camera check: one's own shared screen is shown unmirrored.
+const videoDecodes = (page, selector) => page.locator(selector).evaluateAll((videos) =>
+  videos.some((v) => v.videoWidth > 0 && v.currentTime > 0));
+const remoteVideoDecodes = (page) => videoDecodes(page, remoteCamera);
+const screenDecodes = (page) => videoDecodes(page, screenVideo);
 
 // The camera as one solid colour, so a receiver can tell decrypted video from ciphertext
 // decoded as noise (VP8's clear header lets a decoder show frames from either).
@@ -85,8 +89,20 @@ const remoteVideoPainted = (page) => page.evaluate((rgb) =>
     return rgb.every((x, i) => Math.abs(px[i] - x) < 40);
   }), PAINT);
 
-const screenDecodes = (page) => page.evaluate(() =>
-  [...document.querySelectorAll('.ky-call-tile.is-screen video')].some((v) => v.videoWidth > 0 && v.currentTime > 0));
+// RTP arrives before the frame transform, which intentionally drops every frame without keys.
+const videoPackets = (page, selector) => page.locator(selector).evaluateAll(async (videos) => {
+  const tracks = new Set(videos.flatMap((v) => v.srcObject?.getVideoTracks() ?? []));
+  let packets = 0;
+  for (const pc of window.callPeerConnections) {
+    for (const receiver of pc.getReceivers()) {
+      if (!tracks.has(receiver.track)) continue;
+      for (const stat of (await receiver.getStats()).values()) {
+        if (stat.type === 'inbound-rtp') packets += stat.packetsReceived;
+      }
+    }
+  }
+  return packets;
+});
 
 async function call(browserType, browserName, dropKeys, join = 'video', paint = false) {
   const a = await person(browserType, browserName, 'admin');
@@ -94,6 +110,17 @@ async function call(browserType, browserName, dropKeys, join = 'video', paint = 
   try {
     if (paint) await paintCamera(a.context);
     if (dropKeys) {
+      for (const context of [a.context, b.context]) {
+        await context.addInitScript(() => {
+          window.callPeerConnections = [];
+          window.RTCPeerConnection = class extends RTCPeerConnection {
+            constructor(...args) {
+              super(...args);
+              window.callPeerConnections.push(this);
+            }
+          };
+        });
+      }
       // A server that withholds call keys: the callee's socket loses every e2ee_key frame, both ways.
       await b.context.addInitScript(() => {
         const keep = (data) => typeof data !== 'string' || !data.includes('"e2ee_key"');
@@ -101,7 +128,15 @@ async function call(browserType, browserName, dropKeys, join = 'video', paint = 
         WebSocket.prototype.send = function (data) { if (keep(data)) send.call(this, data); };
         const desc = Object.getOwnPropertyDescriptor(WebSocket.prototype, 'onmessage');
         Object.defineProperty(WebSocket.prototype, 'onmessage', {
-          set(fn) { desc.set.call(this, fn && ((e) => { if (keep(e.data)) fn.call(this, e); })); },
+          set(fn) {
+            desc.set.call(this, fn && ((e) => {
+              if (!keep(e.data)) return;
+              fn.call(this, e);
+              if (typeof e.data !== 'string') return;
+              const frame = JSON.parse(e.data);
+              if (frame?.t === 'call.signal' && frame.d?.kind === 'offer') window.callOfferSeen = frame.d.call_id;
+            }));
+          },
           get() { return desc.get.call(this); },
         });
       });
@@ -109,16 +144,26 @@ async function call(browserType, browserName, dropKeys, join = 'video', paint = 
     const users = await (await a.page.request.get('/api/v1/users')).json();
     const callee = (users.users ?? users).find((u) => u.username === 'callee');
     const csrf = (await a.context.cookies()).find((c) => c.name === 'ky_csrf')?.value;
-    const name = `E6 call ${test.info().project.name} ${dropKeys ? 'withheld' : 'keyed'} ${join}`;
+    const name = `E6 call ${test.info().project.name} ${dropKeys ? 'withheld' : 'keyed'} ${join} ${test.info().repeatEachIndex}`;
     const created = await a.page.request.post('/api/v1/rooms', { headers: { 'X-CSRF-Token': csrf }, data: { kind: 'channel', name, member_ids: [callee.id] } });
     expect(created.ok(), await created.text()).toBe(true);
 
     for (const p of [a.page, b.page]) {
       await p.reload();
       await openRoom(p, name);
+      await expect(p.getByTitle('Connection: Live')).toBeVisible();
     }
     await a.page.getByRole('button', { name: 'Video call', exact: true }).click();
     await expect(a.page.locator('.ky-call-encryption')).toHaveText('End-to-end encrypted', { timeout: 15_000 });
+    if (dropKeys) {
+      // The server publishes the roster before returning the join. Deliver the real offer first.
+      await b.page.route('**/calls/join', async (route) => {
+        const response = await route.fetch();
+        const { call_id } = await response.json();
+        await b.page.waitForFunction((id) => window.callOfferSeen === id, call_id, { timeout: 15_000 });
+        await route.fulfill({ response });
+      }, { times: 1 });
+    }
     await b.page.getByRole('button', { name: join === 'video' ? /^Join video call/ : /^Join audio call/ }).click();
     await expect(b.page.locator('.ky-call-encryption')).toHaveText('End-to-end encrypted', { timeout: 15_000 });
     return { a, b };
@@ -167,11 +212,12 @@ test.describe('end-to-end encrypted calls', () => {
   test('without the Olm call keys no video decodes', async ({ playwright, browserName }) => {
     const { a, b } = await call(playwright[browserName], browserName, true);
     try {
-      // The media path is up (the remote track is live), but nothing opens on either side.
-      await expect(a.page.locator('.ky-call-tile:not(.is-screen) video.ky-call-video:not(.is-mirrored)')).toHaveCount(1, { timeout: 30_000 });
+      // A negotiated track alone proves nothing arrived. Wait for RTP on each receive track.
+      await expect(a.page.locator(remoteCamera)).toHaveCount(1, { timeout: 30_000 });
       await a.page.getByRole('button', { name: 'Share', exact: true }).click();
-      await expect(b.page.locator('.ky-call-tile.is-screen video')).toHaveCount(1, { timeout: 30_000 });
-      await a.page.waitForTimeout(8_000);
+      await expect(b.page.locator(screenVideo)).toHaveCount(1, { timeout: 30_000 });
+      await Promise.all([[a.page, remoteCamera], [b.page, remoteCamera], [b.page, screenVideo]].map(([page, selector]) =>
+        expect.poll(() => videoPackets(page, selector), { timeout: 30_000 }).toBeGreaterThan(30)));
       expect(await remoteVideoDecodes(a.page)).toBe(false);
       expect(await remoteVideoDecodes(b.page)).toBe(false);
       expect(await screenDecodes(b.page)).toBe(false);
