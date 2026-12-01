@@ -11,6 +11,7 @@ import {
   Users,
 } from 'lucide-react';
 import type { SessionUser } from '../dto';
+import { names } from '../brand';
 
 interface AppHeaderProps {
   appName: string;
@@ -53,7 +54,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({ appName, activeTab, onTabC
     <header className="app-header">
       <div className="app-brand">
         <img src="/app-icon.png" width={28} height={28} alt="" />
-        <span>{appName || 'KyMessages'}</span>
+        <span>{appName || names.chat}</span>
       </div>
 
       <button

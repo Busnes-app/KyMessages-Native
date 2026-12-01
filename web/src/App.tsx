@@ -24,6 +24,7 @@ import { announceSignOut, forgetSearchIndex, onSignOutElsewhere } from './chat/s
 import { abandonDevice, forgetCryptoStore, retireDevice } from './chat/e2ee';
 import { parseSettings, parseUser, type SessionUser, type SiteSettings } from './dto';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { names } from './brand';
 
 function extractMeetToken(): string | null {
   if (typeof window === 'undefined') return null;
@@ -50,7 +51,7 @@ export const App: React.FC = () => {
     // Both local stores go: the search index (readable history) and the device's keys.
     const results = await Promise.allSettled([forgetSearchIndex(), device()]);
     if (results.every((r) => r.status === 'fulfilled')) setNotice(message);
-    else setNotice(`${message} This browser could not delete all of its local message data: close every KyMessages tab, then sign in and out again.`.trim());
+    else setNotice(`${message} This browser could not delete all of its local message data: close every ${names.chat} tab, then sign in and out again.`.trim());
   }, []);
 
   // A sign-out in another tab signs this one out too, even if its WebSocket missed the revocation.
@@ -155,7 +156,7 @@ export const App: React.FC = () => {
   const errorAlert = error && <div className="dr-alert dr-alert-error" role="alert" style={{ margin: 16 }}><span>{error}</span></div>;
 
   if (meetToken) {
-    return <GuestMeeting token={meetToken} appName={settings?.app_name || 'KyMessages'} />;
+    return <GuestMeeting token={meetToken} appName={settings?.app_name || names.chat} />;
   }
 
   if (loading) {
@@ -176,7 +177,7 @@ export const App: React.FC = () => {
         <img src="/app-icon.png" width={40} height={40} alt="" />
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', fontSize: '14px' }}>
           <Loader2 size={16} className="animate-spin" aria-hidden="true" />
-          <span>Loading {settings?.app_name || 'KyMessages'}…</span>
+          <span>Loading {settings?.app_name || names.chat}…</span>
         </div>
       </div>
     );
@@ -194,7 +195,7 @@ export const App: React.FC = () => {
       {notice && <p role="status" style={{ padding: 16 }}>{notice}</p>}
       {errorAlert}
       {settings.sign_in_mode === 'hosted' ? <HostedSignIn manual={manualHostedSignIn} /> : <Login
-        appName={settings.app_name || 'KyMessages'}
+        appName={settings.app_name || names.chat}
         emailFirst={settings.sign_in_mode === 'email'}
         onSuccess={(u) => {
           setNotice('');
@@ -216,7 +217,7 @@ export const App: React.FC = () => {
 
   const isAdmin = user.role === 'admin';
   const currentTab = isAdmin ? activeTab : activeTab === 'settings' ? 'settings' : 'chat';
-  const appName = settings?.app_name || 'KyMessages';
+  const appName = settings?.app_name || names.chat;
   const isChatView = currentTab === 'chat';
 
   return (

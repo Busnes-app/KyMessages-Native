@@ -1,25 +1,25 @@
 {
   "schema": 1,
   "brand": "zentri",
-  "suite": "Zentri",
+  "suite": "Zentri.me",
   "operator": "busnes.app LLC",
   "technology": "Ky Technologies",
   "site": "https://zentri.me",
   "strings": {
     "operatorLine": "Operated by busnes.app LLC and built on Ky Technologies.",
     "technologyLine": "Built on Ky Technologies.",
-    "encryptedMailSubject": "[Encrypted] Email sent by Zentri Mail"
+    "encryptedMailSubject": "[Encrypted] Email sent by Zentri.me Mail"
   },
   "products": {
-    "kypost": { "name": "Zentri Mail", "short": "Mail", "legacy": ["KyPost"] },
-    "kydrive": { "name": "Zentri Drive", "short": "Drive", "legacy": ["KyDrive"] },
-    "kycalendar": { "name": "Zentri Calendar", "short": "Calendar", "legacy": ["KyCalendar"] },
-    "kynotes": { "name": "Zentri Notes", "short": "Notes", "legacy": ["KyNotes"] },
-    "kymessage": { "name": "Zentri Chat", "short": "Chat", "legacy": ["KyMessages", "KyMessage"] },
-    "kyvault": { "name": "Zentri Vault", "short": "Vault", "legacy": ["KyVault", "Vaultwarden", "Bitwarden"] },
-    "kyidentity": { "name": "Zentri Account", "short": "Account", "legacy": ["KyIdentity", "KySignOn"] },
-    "kyverify": { "name": "Zentri Verify", "short": "Verify", "legacy": ["KyVerify", "Zentri Guard"] },
-    "kyauth": { "name": "Zentri Auth", "short": "Auth", "legacy": ["KyAuth"] },
-    "kyvault-extension": { "name": "Zentri Vault extension", "short": "Zentri Vault", "legacy": ["KyVault"] }
+    "kypost": { "name": "Zentri.me Mail", "short": "Mail", "launcherLabel": "Mail", "legacy": ["KyPost"] },
+    "kydrive": { "name": "Zentri.me Drive", "short": "Drive", "launcherLabel": "Drive", "legacy": ["KyDrive"] },
+    "kycalendar": { "name": "Zentri.me Calendar", "short": "Calendar", "launcherLabel": "Calendar", "legacy": ["KyCalendar"] },
+    "kynotes": { "name": "Zentri.me Notes", "short": "Notes", "launcherLabel": "Notes", "legacy": ["KyNotes"] },
+    "kymessage": { "name": "Zentri.me Chat", "short": "Chat", "launcherLabel": "Chat", "legacy": ["KyMessages", "KyMessage"] },
+    "kyvault": { "name": "Zentri.me Vault", "short": "Vault", "launcherLabel": "Vault", "legacy": ["KyVault", "Vaultwarden", "Bitwarden"] },
+    "kyidentity": { "name": "Zentri.me Account", "short": "Account", "launcherLabel": "Account", "legacy": ["KyIdentity", "KySignOn"] },
+    "kyverify": { "name": "Zentri.me Verify", "short": "Verify", "launcherLabel": "Verify", "legacy": ["KyVerify", "Zentri Guard"] },
+    "kyauth": { "name": "Zentri.me Auth", "short": "Auth", "launcherLabel": "Auth", "legacy": ["KyAuth"] },
+    "kyvault-extension": { "name": "Zentri.me Vault extension", "short": "Zentri.me", "launcherLabel": "Vault", "legacy": ["KyVault"] }
   }
 }

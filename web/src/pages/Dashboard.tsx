@@ -3,6 +3,7 @@ import { Activity, Archive, ArrowRight, Users } from 'lucide-react';
 import { arr, obj } from '../dto';
 import { parseHealth } from './Health';
 import { backupAttempt } from './Backup';
+import { names } from '../brand';
 
 interface DashboardProps {
   settings: { app_name?: string } | null;
@@ -63,7 +64,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ settings, user, onNavigate
     <div className="operator-overview">
       <header className="operator-heading">
         <h1>Overview</h1>
-        <p>{settings?.app_name || 'KyMessages'} administration · {user?.display_name || user?.username || 'Administrator'}</p>
+        <p>{settings?.app_name || names.chat} administration · {user?.display_name || user?.username || 'Administrator'}</p>
       </header>
       <p className="operator-boundary">Monitor service health, directory provisioning, and backup snapshots for this workspace.</p>
       <div className="operator-summary">

@@ -2,6 +2,7 @@ package web
 
 import (
 	"embed"
+	"encoding/json"
 	"io/fs"
 	"net/http"
 	"strings"
@@ -9,6 +10,21 @@ import (
 
 //go:embed dist/*
 var distFS embed.FS
+
+//go:embed src/ky-ui/brand.json
+var brandJSON []byte
+
+// ProductName is the display name ky-ui's brand.json gives this product (Zentri.me Chat). It is
+// the default workspace name; KY_APP_NAME stays the capsule identity and is never shown.
+var ProductName = func() string {
+	var brand struct {
+		Products map[string]struct{ Name string } `json:"products"`
+	}
+	if err := json.Unmarshal(brandJSON, &brand); err != nil || brand.Products["kymessage"].Name == "" {
+		panic("web: brand.json names no kymessage product")
+	}
+	return brand.Products["kymessage"].Name
+}()
 
 // Handler returns an http.Handler that serves the embedded React PWA frontend with SPA fallback.
 func Handler() http.Handler {

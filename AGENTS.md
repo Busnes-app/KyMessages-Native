@@ -6,7 +6,7 @@ optional LiveKit SFU / WebRTC calls and KyCalendar guest meetings, KyIdentity SS
 SCIM 2.0, and encrypted KyRecovery backup capsules.
 
 - `kymessages` is the binary and local image name; `KY_APP_NAME` defaults to
-  `KyMessages`. `internal/config.AppVersion` is shared by CLI and capsule paths.
+  `KyMessages` and is the capsule identity only, never a display name. `internal/config.AppVersion` is shared by CLI and capsule paths.
   Preserve explicit legacy service names for existing pairing pins/capsules.
 - Compose binds to loopback by default. Build `kymessages:local` with the build overlay until
   the first native release. Base Compose and the release workflow use the owner-approved

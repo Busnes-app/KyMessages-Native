@@ -815,7 +815,7 @@ func (s *Server) handleGuestListMessages(w http.ResponseWriter, r *http.Request)
 
 // POST /api/meet/{token}/messages
 // Hosted (multi mode), guest chat is off (owner D6): rooms are end-to-end encrypted and guests
-// hold no room key until E6 PR 2, so a guest's text would sit on Zentri's servers as plaintext.
+// hold no room key until E6 PR 2, so a guest's text would sit on Zentri.me's servers as plaintext.
 // Admission is still checked first, so the refusal tells an unadmitted caller nothing.
 // Self-hosted (single mode) is unchanged.
 func (s *Server) handleGuestSendMessage(w http.ResponseWriter, r *http.Request) {

@@ -1,0 +1,2 @@
+# Old product names that stay, each with its reason (ky-ui check-brand.mjs).
+web/browser/server\.mjs:KyIdentity fixture  # browser-test stub server's own reply, never shown in the app

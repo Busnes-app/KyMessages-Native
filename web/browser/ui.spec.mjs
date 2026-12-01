@@ -235,7 +235,7 @@ test('production CSP, worker, themes, keyboard, dialog and responsive shell', as
   const resetName = branding.getByRole('button', { name: /^Use default/ });
   if (await resetName.isEnabled()) {
     await resetName.click();
-    await expect(branding.getByRole('status')).toContainText('Name reset to KyMessages');
+    await expect(branding.getByRole('status')).toContainText('Name reset to Zentri.me Chat');
   }
   const resetLogo = branding.getByRole('button', { name: 'Reset logo' });
   if (await resetLogo.isEnabled()) {
@@ -261,8 +261,8 @@ test('production CSP, worker, themes, keyboard, dialog and responsive shell', as
   await expect(branding.getByAltText('Current logo')).toHaveAttribute('src', '/app-icon.png?v=default');
   await branding.getByRole('button', { name: /^Use default/ }).focus();
   await page.keyboard.press('Enter');
-  await expect(branding.getByRole('status')).toContainText('Name reset to KyMessages');
-  await expect(page.locator('.app-brand')).toHaveText('KyMessages');
+  await expect(branding.getByRole('status')).toContainText('Name reset to Zentri.me Chat');
+  await expect(page.locator('.app-brand')).toHaveText('Zentri.me Chat');
   expect(violations).toEqual([]);
   const fixture = JSON.parse(await readFile(new URL('../../internal/backup/testdata/pairing-v050.json', import.meta.url), 'utf8'));
   const pinned = await page.evaluate(async publicKey => {

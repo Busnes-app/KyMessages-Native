@@ -3,6 +3,7 @@ import { Key, AlertCircle, LogIn } from 'lucide-react';
 import { CaptchaWidget } from '../components/CaptchaWidget';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { obj, parseUser, str, type SessionUser } from '../dto';
+import { names } from '../brand';
 
 const ssoStart = '/api/sso/kyidentity/login';
 
@@ -28,7 +29,7 @@ export function HostedSignIn({ manual }: { manual: boolean }) {
     <main className="panel" style={{ margin: '2rem auto', maxWidth: 420 }}>
       {manual ? (
         <a className="btn" href={`${start}&retry=1&fresh=1`}>Sign in again</a>
-      ) : <p role="status">Opening Zentri Account…</p>}
+      ) : <p role="status">Opening {names.account}…</p>}
     </main>
   );
 }
@@ -80,7 +81,7 @@ export const Login: React.FC<LoginProps> = ({ onSuccess, appName, emailFirst }) 
       setStep(method);
     } catch {
       setStep('password');
-      setError('Could not check how to sign in. Use KyIdentity or a local password.');
+      setError(`Could not check how to sign in. Use ${names.account} or a local password.`);
     } finally {
       setLoading(false);
     }
@@ -101,7 +102,7 @@ export const Login: React.FC<LoginProps> = ({ onSuccess, appName, emailFirst }) 
       if ((target.protocol !== 'https:' && target.protocol !== 'http:') || target.username || target.password) throw new Error();
       location.assign(target.href);
     } catch {
-      setError('KyIdentity sign-in could not start. Try again or use a local password.');
+      setError(`${names.account} sign-in could not start. Try again or use a local password.`);
       setLoading(false);
     }
   };
@@ -212,7 +213,7 @@ export const Login: React.FC<LoginProps> = ({ onSuccess, appName, emailFirst }) 
           >
             <img src="/app-icon.png" width={56} height={56} alt="" />
           </div>
-          <h1 style={{ fontSize: '24px', fontWeight: 'bold', overflowWrap: 'anywhere' }}>{appName || 'KyMessages'}</h1>
+          <h1 style={{ fontSize: '24px', fontWeight: 'bold', overflowWrap: 'anywhere' }}>{appName || names.chat}</h1>
         </div>
 
         <div className="panel">
@@ -247,9 +248,9 @@ export const Login: React.FC<LoginProps> = ({ onSuccess, appName, emailFirst }) 
             </form>
           ) : step === 'sso' ? (
             <form onSubmit={startSSO} style={{ display: 'grid', gap: 12 }}>
-              <h2 style={{ fontSize: 18 }}>Continue with KyIdentity</h2>
-              <p>KyIdentity will ask you to sign in.</p>
-              <button type="submit" autoFocus disabled={loading}>{loading ? 'Opening KyIdentity…' : 'Continue to KyIdentity'}</button>
+              <h2 style={{ fontSize: 18 }}>Continue with {names.account}</h2>
+              <p>{names.account} will ask you to sign in.</p>
+              <button type="submit" autoFocus disabled={loading}>{loading ? `Opening ${names.account}…` : `Continue to ${names.account}`}</button>
               <PasswordInstead onClick={usePassword} disabled={loading} />
             </form>
           ) : mfaChallenge ? (
@@ -337,7 +338,7 @@ export const Login: React.FC<LoginProps> = ({ onSuccess, appName, emailFirst }) 
                   style={{ width: '100%', justifyContent: 'center', textDecoration: 'none' }}
                 >
                   <Key size={16} style={{ color: 'var(--accent)' }} />
-                  <span>Sign in with KyIdentity</span>
+                  <span>Sign in with {names.account}</span>
                 </a>
               </div>
             </form>

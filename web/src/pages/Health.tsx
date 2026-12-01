@@ -3,6 +3,7 @@ import { ExternalLink, RefreshCw, XCircle } from 'lucide-react';
 import { errorMessage } from '../api';
 import { arr, bool, obj, oneOf, str } from '../dto';
 import { NetworkCheck } from '../components/NetworkCheck';
+import { names } from '../brand';
 
 export interface HealthComponent { name: string; status: 'up' | 'down'; version: string; pinned: string; mismatch: boolean; source: string; error: string }
 export interface HealthReport { components: HealthComponent[] }
@@ -25,7 +26,7 @@ export function parseHealth(v: unknown): HealthReport {
 }
 
 const LABEL: Record<string, string> = {
-  kymessages: 'KyMessages',
+  kymessages: names.chat,
   database: 'Database',
   postgres: 'PostgreSQL',
   livekit: 'LiveKit SFU',

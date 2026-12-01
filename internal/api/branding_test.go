@@ -23,6 +23,7 @@ import (
 	"github.com/Busnes-app/ky_server_base/internal/auth"
 	"github.com/Busnes-app/ky_server_base/internal/branding"
 	"github.com/Busnes-app/ky_server_base/internal/store"
+	"github.com/Busnes-app/ky_server_base/web"
 )
 
 func testPNG(t *testing.T, w, h int) []byte {
@@ -83,20 +84,23 @@ func TestBrandNameRenamesTheApp(t *testing.T) {
 	admin := loginAs(t, srv, st, "root", "admin")
 	path := "/api/admin/branding/name"
 	got := decode[brandingBody](t, adminDo(t, srv, admin, "PUT", path, map[string]string{"name": "  Acme Chat  "}))
-	if got.Name != "Acme Chat" || got.StoredName != "Acme Chat" || got.DefaultName != cfg.Server.AppName {
+	if got.Name != "Acme Chat" || got.StoredName != "Acme Chat" || got.DefaultName != web.ProductName {
 		t.Fatalf("%+v", got)
 	}
 	if s := decode[map[string]any](t, do(t, srv, "GET", "/api/settings", nil)); s["app_name"] != "Acme Chat" {
 		t.Fatalf("login page name: %v", s["app_name"])
 	}
 	rows := auditRows(t, st, "admin.brand_name")
-	if want := fmt.Sprintf(`outcome="saved" old=%q new="Acme Chat"`, cfg.Server.AppName); len(rows) != 1 || rows[0].Details != want || rows[0].UserID != "usr_root" {
+	if want := fmt.Sprintf(`outcome="saved" old=%q new="Acme Chat"`, web.ProductName); len(rows) != 1 || rows[0].Details != want || rows[0].UserID != "usr_root" {
 		t.Fatalf("audit %+v", rows)
 	}
-	// Blank resets to KY_APP_NAME.
+	// Blank resets to the brand's product name; KY_APP_NAME (the capsule identity) is never shown.
 	got = decode[brandingBody](t, adminDo(t, srv, admin, "PUT", path, map[string]string{"name": " "}))
-	if got.Name != cfg.Server.AppName || got.StoredName != "" {
+	if got.Name != "Zentri.me Chat" || got.Name == cfg.Server.AppName || got.StoredName != "" {
 		t.Fatalf("after reset: %+v", got)
+	}
+	if s := decode[map[string]any](t, do(t, srv, "GET", "/api/settings", nil)); s["app_name"] != "Zentri.me Chat" {
+		t.Fatalf("login page default name: %v", s["app_name"])
 	}
 	if _, err := st.Settings().GetSetting(ctx, "brand_name"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("reset left brand_name: %v", err)

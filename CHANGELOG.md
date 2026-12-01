@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The web app shows as **Zentri.me Chat** (ky-ui 0.14.0 brand config): the page title, install name ("Chat" under the phone icon), header, sign-in, Overview and the web copy. Single sign-on is named Zentri.me Account in place of KyIdentity. With no workspace name set, `/api/settings` `app_name` and the branding panel's default are now the brand name, not `KY_APP_NAME`: an install that set `KY_APP_NAME` for its display name should set the workspace name in Settings → Branding. `KY_APP_NAME` stays the backup capsule identity, so pairing and restores are unchanged. The page title and install names are set at build from ky-ui's generated `brand-build.json`. Server error text, env vars, the image, the TOTP issuer and storage keys stay Ky. CI runs ky-ui's `check-brand.mjs` on `web/`.
 - Refresh the vendored browser assets to ky-ui `0.13.0`. The shipped browser bundle is unchanged.
 - Introduce the native KyMessages server with direct messages, channels, threaded
   replies, attachments, Web Push, voice and video calls, and guest meetings.

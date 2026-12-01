@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ShieldCheck } from 'lucide-react';
 import { onReauthRequired, secureFetch, type Reauth } from '../api';
 import { CaptchaWidget } from './CaptchaWidget';
+import { names } from '../brand';
 
 /**
  * Signs a local account in again here, with its password (and TOTP or a recovery code when it
@@ -106,7 +107,7 @@ export function ConfirmItsYou({ username }: { username?: string } = {}) {
       <p style={{ color: 'var(--ink)', fontSize: '14px', marginBottom: '12px' }}>{pending.message}</p>
       {pending.url ? (
         <p style={{ fontSize: '14px', marginBottom: '16px' }}>
-          <a href={pending.url} target="_blank" rel="noopener noreferrer">Sign in to KyIdentity again</a>
+          <a href={pending.url} target="_blank" rel="noopener noreferrer">Sign in to {names.account} again</a>
           {' '}in the new tab, then come back here and retry.
         </p>
       ) : username ? (

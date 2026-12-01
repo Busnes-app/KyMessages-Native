@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { adminFetch, errorMessage } from '../api';
 import { arr, count, iso, obj, oneOf, opt, str } from '../dto';
+import { names } from '../brand';
 
 export type TokenState = 'active' | 'revoked' | 'expired';
 
@@ -360,7 +361,7 @@ export const Agents: React.FC = () => {
           </div>
           <div className="dr-alert dr-alert-warn" role="status">
             <AlertCircle size={16} aria-hidden="true" />
-            <span>Copy this token now. KyMessages stores only its hash and cannot display it again.</span>
+            <span>Copy this token now. {names.chat} stores only its hash and cannot display it again.</span>
           </div>
           <div className="dr-row" style={{ alignItems: 'center' }}>
             <code

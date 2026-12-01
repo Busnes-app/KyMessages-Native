@@ -108,6 +108,7 @@ import { callCrypto, checkRoomIdentities, encryptionReadyFor, keyGeneration, key
 import { CallAudioLayer, CallStage } from '../components/chat/CallStage';
 import { HybridCallController, type HybridCallSnapshot } from '../rtc/hybridCall';
 import { framesSupported, UNSUPPORTED_BROWSER } from '../rtc/callE2EE';
+import { names } from '../brand';
 
 export interface ActiveCallSummary {
   roomId: string;
@@ -194,7 +195,7 @@ export const Chat: React.FC<ChatProps> = ({
     const offRetry = onEncryptionPending(check);
     return () => { offKeys(); offRetry(); };
   }, [currentUser?.id]);
-  const [tenantName, setTenantName] = useState('KyMessages');
+  const [tenantName, setTenantName] = useState(names.chat);
   const [rooms, setRooms] = useState<ChatRoomSummary[]>([]);
   const [directory, setDirectory] = useState<ChatDirectoryUser[]>([]);
   const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
@@ -1057,7 +1058,7 @@ export const Chat: React.FC<ChatProps> = ({
           if (!cancelled && !encryptionReadyFor(boot.user.id)) setBannerError(E2EE_START_ERROR);
         });
         setCurrentUser(boot.user);
-        setTenantName(boot.tenant.display_name || 'KyMessages');
+        setTenantName(boot.tenant.display_name || names.chat);
         setRooms(boot.rooms);
         setDirectory(users);
         setSfuAvailable(boot.rtc.sfu_available);

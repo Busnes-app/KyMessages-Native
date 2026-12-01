@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/Busnes-app/ky_server_base/internal/sso"
+	"github.com/Busnes-app/ky_server_base/web"
 )
 
 type ThemeUpdateRequest struct {
@@ -24,7 +25,7 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	// The login screen must render: a read error shows the default name.
 	name, err := s.effectiveName(r.Context())
 	if err != nil {
-		name = s.config.Server.AppName
+		name = web.ProductName
 	}
 
 	// Public tier: what the login screen needs before a session exists.

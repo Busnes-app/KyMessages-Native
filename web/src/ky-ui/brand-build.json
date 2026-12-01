@@ -1,0 +1,150 @@
+{
+  "suite": "Zentri.me",
+  "strings": {
+    "operatorLine": "Operated by busnes.app LLC and built on Ky Technologies.",
+    "technologyLine": "Built on Ky Technologies.",
+    "encryptedMailSubject": "[Encrypted] Email sent by Zentri.me Mail"
+  },
+  "products": {
+    "kypost": {
+      "title": "Zentri.me Mail",
+      "manifest": {
+        "name": "Zentri.me Mail",
+        "short_name": "Mail"
+      },
+      "native": {
+        "name": "Zentri.me Mail",
+        "launcherLabel": "Mail"
+      },
+      "store": {
+        "title": "Zentri.me Mail"
+      }
+    },
+    "kydrive": {
+      "title": "Zentri.me Drive",
+      "manifest": {
+        "name": "Zentri.me Drive",
+        "short_name": "Drive"
+      },
+      "native": {
+        "name": "Zentri.me Drive",
+        "launcherLabel": "Drive"
+      },
+      "store": {
+        "title": "Zentri.me Drive"
+      }
+    },
+    "kycalendar": {
+      "title": "Zentri.me Calendar",
+      "manifest": {
+        "name": "Zentri.me Calendar",
+        "short_name": "Calendar"
+      },
+      "native": {
+        "name": "Zentri.me Calendar",
+        "launcherLabel": "Calendar"
+      },
+      "store": {
+        "title": "Zentri.me Calendar"
+      }
+    },
+    "kynotes": {
+      "title": "Zentri.me Notes",
+      "manifest": {
+        "name": "Zentri.me Notes",
+        "short_name": "Notes"
+      },
+      "native": {
+        "name": "Zentri.me Notes",
+        "launcherLabel": "Notes"
+      },
+      "store": {
+        "title": "Zentri.me Notes"
+      }
+    },
+    "kymessage": {
+      "title": "Zentri.me Chat",
+      "manifest": {
+        "name": "Zentri.me Chat",
+        "short_name": "Chat"
+      },
+      "native": {
+        "name": "Zentri.me Chat",
+        "launcherLabel": "Chat"
+      },
+      "store": {
+        "title": "Zentri.me Chat"
+      }
+    },
+    "kyvault": {
+      "title": "Zentri.me Vault",
+      "manifest": {
+        "name": "Zentri.me Vault",
+        "short_name": "Vault"
+      },
+      "native": {
+        "name": "Zentri.me Vault",
+        "launcherLabel": "Vault"
+      },
+      "store": {
+        "title": "Zentri.me Vault"
+      }
+    },
+    "kyidentity": {
+      "title": "Zentri.me Account",
+      "manifest": {
+        "name": "Zentri.me Account",
+        "short_name": "Account"
+      },
+      "native": {
+        "name": "Zentri.me Account",
+        "launcherLabel": "Account"
+      },
+      "store": {
+        "title": "Zentri.me Account"
+      }
+    },
+    "kyverify": {
+      "title": "Zentri.me Verify",
+      "manifest": {
+        "name": "Zentri.me Verify",
+        "short_name": "Verify"
+      },
+      "native": {
+        "name": "Zentri.me Verify",
+        "launcherLabel": "Verify"
+      },
+      "store": {
+        "title": "Zentri.me Verify"
+      }
+    },
+    "kyauth": {
+      "title": "Zentri.me Auth",
+      "manifest": {
+        "name": "Zentri.me Auth",
+        "short_name": "Auth"
+      },
+      "native": {
+        "name": "Zentri.me Auth",
+        "launcherLabel": "Auth"
+      },
+      "store": {
+        "title": "Zentri.me Auth"
+      }
+    },
+    "kyvault-extension": {
+      "title": "Zentri.me Vault extension",
+      "manifest": {
+        "name": "Zentri.me Vault extension",
+        "short_name": "Zentri.me"
+      },
+      "native": {
+        "name": "Zentri.me Vault extension",
+        "launcherLabel": "Vault"
+      },
+      "store": {
+        "title": "Zentri.me Vault extension"
+      }
+    }
+  }
+}
