@@ -65,7 +65,7 @@ Build the native server from this checkout until its first tagged release. The f
 
 Protect `.env` with mode `0600` and export `KY_ADMIN_PASSWORD` as above. The container never runs as root: create `./data` and `./backups` as your unprivileged user and set `KY_UID` and `KY_GID` in `.env` to your `id -u` and `id -g` (Compose refuses to start without them). The container drops all Linux capabilities, disables privilege escalation, and runs with a read-only root filesystem (only `./data`, `./backups`, and `/tmp` are writable).
 
-The image is distroless (`gcr.io/distroless/static-debian12`): the `kymessages` binary, CA certificates and time zone data, with no shell or package manager. Run subcommands as `docker compose exec app /app/kymessages <command>`. Its health check is `/app/kymessages healthcheck`, which asks `/api/settings` on loopback `KY_PORT`.
+The image is distroless (`gcr.io/distroless/static-debian12`): the `kymessages` binary, CA certificates and time zone data, with no shell or package manager. Run subcommands as `docker compose exec app /app/kymessages <command>`. Its health check is `/app/kymessages healthcheck`, which asks `/api/settings` at `KY_HOST:KY_PORT` (loopback when `KY_HOST` is a wildcard such as `0.0.0.0`).
 
 For a new `.env`, set `COMPOSE_FILE=docker-compose.yml:docker-compose.build.yml`. For an existing Compose chain, append `:docker-compose.build.yml` if it is absent. Then build and start the local image:
 

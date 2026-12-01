@@ -5,7 +5,7 @@
 - The container image is distroless (`gcr.io/distroless/static-debian12`) instead of Alpine:
   no shell, `apk` or `wget`, so `docker exec … sh` no longer works; run
   `/app/kymessages <command>` directly. The image has a `HEALTHCHECK`,
-  `/app/kymessages healthcheck`, which asks `/api/settings` on loopback. Use the same command in
+  `/app/kymessages healthcheck`, which asks `/api/settings` where the server listens. Use the same command in
   any Compose or orchestrator health check that called `wget` or `curl` inside the container,
   and change it together with the image, never before: an older image does not know the
   subcommand. The uid (10001), paths, volumes, ports and environment are unchanged, and existing
