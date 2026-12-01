@@ -12,7 +12,11 @@ SCIM 2.0, and encrypted KyRecovery backup capsules.
   the first native release. Base Compose and the release workflow use the owner-approved
   `ghcr.io/busnes-app/kymessages` package (`KY_IMAGE` pins a verified digest). The retired
   Matrix images use `kymessage-server`. The app never runs as root: the image's `USER` is 10001 (owning
-  its own `/app/data` and `/app/backups`); Compose runs it as `KY_UID:KY_GID` (required, the
+  its own `/app/data` and `/app/backups`, copied in with `--chown` from a builder stage). The runtime
+  image is distroless static (no shell, `apk` or `wget`) and runs no external program; a new one
+  needs a static build copied in, pinned by digest. Its `HEALTHCHECK` (and any Compose or probe check)
+  runs `/app/kymessages healthcheck`, a loopback GET of `/api/settings` on `KY_PORT`. Builder stages run on
+  `$BUILDPLATFORM` and cross-compile for `$TARGETARCH`. Compose runs it as `KY_UID:KY_GID` (required, the
   owner of `./data` and `./backups`) with `cap_drop: [ALL]`, `no-new-privileges`,
   `read_only: true` and a `/tmp` tmpfs; `scripts/check-compose-proxy.sh` fails if any of that is lost.
   Dockerfile base images are pinned by tag and digest (Dependabot's `docker` entry bumps them). Preserve existing overlay chains. The release target is SQLite, one instance.
