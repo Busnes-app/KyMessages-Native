@@ -83,6 +83,7 @@ import {
   LOCAL_SEND_PREFIX,
   attachmentUrl,
   formatBytes,
+  type CallSignalData,
   type CallState,
   type ChatAttachmentLimits,
   type ChatCurrentUser,
@@ -245,6 +246,7 @@ export const Chat: React.FC<ChatProps> = ({
   const callRevisionsRef = useRef<Record<string, number>>({});
   const socketRef = useRef<ChatSocket | null>(null);
   const callCtrlRef = useRef<HybridCallController | null>(null);
+  const callJoinRef = useRef<{ roomId: string; signals: CallSignalData[] } | null>(null);
   const callStageRef = useRef<HTMLElement | null>(null);
   const timelineRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
@@ -992,7 +994,12 @@ export const Chat: React.FC<ChatProps> = ({
           return;
         }
         case 'call.signal': {
-          if (!callCtrlRef.current?.isRoomRouted()) void callCtrlRef.current?.handleSignal(event.signal);
+          const join = callJoinRef.current;
+          if (join?.roomId === event.roomId) {
+            if (join.signals.length < 128) join.signals.push(event.signal);
+          } else if (!callCtrlRef.current?.isRoomRouted()) {
+            void callCtrlRef.current?.handleSignal(event.signal);
+          }
           return;
         }
         case 'call.migrate': {
@@ -1151,6 +1158,7 @@ export const Chat: React.FC<ChatProps> = ({
     return () => {
       cancelled = true;
       if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
+      callJoinRef.current = null;
       callCtrlRef.current?.dispose();
       callCtrlRef.current = null;
       sock.close();
@@ -1783,6 +1791,7 @@ export const Chat: React.FC<ChatProps> = ({
     if (!me || joiningCall) return;
     setJoiningCall(true);
     setBannerError('');
+    const join: { roomId: string; signals: CallSignalData[] } = { roomId, signals: [] };
     try {
       if (callSnap && callSnap.roomId !== roomId) {
         await handleLeaveCall();
@@ -1791,7 +1800,11 @@ export const Chat: React.FC<ChatProps> = ({
       if (!framesSupported()) throw new Error(UNSUPPORTED_BROWSER);
       const e2ee = await callCrypto();
       const revision = callRevisionsRef.current[roomId] ?? 0;
+      // The roster broadcast can prompt an offer before the join response reaches this tab.
+      callJoinRef.current = join;
       const joinResp = await joinRoomCall(roomId, { audio: true, video: withVideo });
+      if (callJoinRef.current !== join) return;
+      callJoinRef.current = null;
       callCtrlRef.current?.dispose();
       const ctrl = new HybridCallController({
         localUserId: me.id,
@@ -1804,7 +1817,13 @@ export const Chat: React.FC<ChatProps> = ({
         onChange: setCallSnap,
       });
       callCtrlRef.current = ctrl;
-      await ctrl.start(joinResp, { audio: true, video: withVideo, protectIp: false });
+      const started = ctrl.start(joinResp, { audio: true, video: withVideo, protectIp: false });
+      if (!joinResp.call_ws_path) {
+        for (const sig of join.signals) {
+          if (sig.call_id === joinResp.call_id && sig.to === (joinResp.peer_id || me.id)) void ctrl.handleSignal(sig);
+        }
+      }
+      await started;
       // A call.state received during startup is newer than this join response.
       if ((callRevisionsRef.current[roomId] ?? 0) === revision) updateCallState(roomId, {
         call_id: joinResp.call_id, room_id: roomId, mode: joinResp.mode,
@@ -1814,6 +1833,7 @@ export const Chat: React.FC<ChatProps> = ({
     } catch (e) {
       setBannerError(e instanceof Error ? e.message : 'Could not join call');
     } finally {
+      if (callJoinRef.current === join) callJoinRef.current = null;
       setJoiningCall(false);
     }
   };
