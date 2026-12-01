@@ -15,6 +15,7 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/applysetup"
 	"github.com/Busnes-app/ky-primitives/recoveryclient"
+	"github.com/Busnes-app/ky-primitives/ssoroute"
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/ky_server_base/internal/config"
@@ -84,18 +85,19 @@ func (k *KyIdentityClient) BuildAuthURL(ctx context.Context, redirectURI, state,
 	if fresh {
 		opts = append(opts, oauth2.SetAuthURLParam("prompt", "login"), oauth2.SetAuthURLParam("max_age", "0"))
 	}
-	if loginHint != "" {
-		opts = append(opts, oauth2.SetAuthURLParam("login_hint", loginHint))
-	}
 	location, err := flow.authCodeURL(ctx, redirectURI, state, verifier, nonce, opts...)
-	if err == nil && loginHint != "" {
-		issuer, issuerErr := suiteIssuer(k.EffectiveIssuer())
-		target, targetErr := url.Parse(location)
-		if issuerErr != nil || targetErr != nil || target.User != nil || target.Scheme != issuer.Scheme || target.Host != issuer.Host {
-			return "", errors.New("login hint requires the KyIdentity issuer's authorization endpoint")
-		}
+	if err != nil || loginHint == "" {
+		return location, err
 	}
-	return location, err
+	issuer, issuerErr := url.Parse(k.EffectiveIssuer())
+	target, targetErr := url.Parse(location)
+	if issuerErr != nil || targetErr != nil || target.Scheme != issuer.Scheme || target.Host != issuer.Host {
+		return "", errors.New("login hint requires the KyIdentity issuer's authorization endpoint")
+	}
+	if hinted, err := ssoroute.WithLoginHint(location, loginHint); err == nil {
+		return hinted, nil
+	}
+	return ssoroute.WithLoginHint(location, "")
 }
 
 // ExchangeCode exchanges the authorization code and verifier for identity claims.

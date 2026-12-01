@@ -23,7 +23,29 @@ test('non-suite email offers the existing password prompt', async ({ page }) => 
   await expect(page.getByLabel('Username')).toBeVisible();
   await expect(page.getByLabel('Password', { exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Continue to KyIdentity' })).toHaveCount(0);
+  await expect(page.getByRole('link', { name: 'Sign in with KyIdentity' })).toBeVisible();
 });
+
+for (const mode of ['empty', 'unavailable']) {
+  test(`an ${mode} suite domain list keeps both sign-in options`, async ({ page, request, baseURL }) => {
+    const idp = new URL(baseURL);
+    idp.port = String(Number(idp.port) + 1);
+    const setDomains = async (value) => {
+      const response = await request.post(new URL(`/fixture/domains?mode=${value}`, idp).href);
+      expect(response.status()).toBe(204);
+    };
+    await setDomains(mode);
+    try {
+      await page.goto('/');
+      await expect(page.getByLabel('Email address')).toHaveCount(0);
+      await expect(page.getByLabel('Password', { exact: true })).toBeVisible();
+      await page.getByRole('link', { name: 'Sign in with KyIdentity' }).click();
+      await expect(page.getByText('KyIdentity fixture: null')).toBeVisible();
+    } finally {
+      await setDomains('configured');
+    }
+  });
+}
 
 test('the explicit password fallback lets a local operator sign in', async ({ page }) => {
   await routeEmail(page, 'admin@suite.test');

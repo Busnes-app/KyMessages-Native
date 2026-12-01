@@ -28,8 +28,13 @@ const issuer = `http://127.0.0.1:${issuerPort}`;
 let idp;
 if (mode === 'suite') {
   Object.assign(env, { KY_KYIDENTITY_ISSUER: issuer, KY_KYIDENTITY_CLIENT_ID: 'browser', KY_KYIDENTITY_SECRET: 'browser-fixture-secret' });
+  let domainMode = 'configured';
   idp = createServer((req, res) => {
     const url = new URL(req.url, issuer);
+    if (req.method === 'POST' && url.pathname === '/fixture/domains') {
+      domainMode = url.searchParams.get('mode');
+      return res.writeHead(204).end();
+    }
     const json = (body) => {
       res.setHeader('Content-Type', 'application/json');
       res.end(JSON.stringify(body));
@@ -38,7 +43,8 @@ if (mode === 'suite') {
       return json({ issuer, authorization_endpoint: `${issuer}/authorize`, token_endpoint: `${issuer}/token`, jwks_uri: `${issuer}/keys`, id_token_signing_alg_values_supported: ['RS256'] });
     }
     if (url.pathname === '/api/suite/email-domains' && !url.search && req.headers.authorization === `Basic ${Buffer.from('browser:browser-fixture-secret').toString('base64')}`) {
-      return json({ domains: ['suite.test'] });
+      if (domainMode === 'unavailable') return res.writeHead(404).end();
+      return json({ domains: domainMode === 'empty' ? [] : ['suite.test'] });
     }
     if (url.pathname === '/authorize') {
       res.setHeader('Content-Type', 'text/plain');

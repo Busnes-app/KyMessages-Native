@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/ssoroute"
 	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/ky_server_base/internal/auth"
 	"github.com/Busnes-app/ky_server_base/internal/config"
@@ -37,10 +38,11 @@ func (s *Server) handleKyIdentityLogin(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
 	hosted := s.config.Tenancy.IsMultiTenant()
 	web := hosted && query.Get("web") == "1"
-	returnTo, loginHint := webReturnPath(query.Get("return_to")), ""
+	returnTo, _ := ssoroute.SafeReturnPath(query.Get("return_to"))
+	var loginHint string
 	if r.Method == http.MethodPost {
 		w.Header().Set("Cache-Control", "no-store")
-		if s.webSignInMode() != "email" {
+		if !s.selfHostedSSO() {
 			s.writeError(w, http.StatusNotFound, "Unknown API endpoint")
 			return
 		}
@@ -52,12 +54,13 @@ func (s *Server) handleKyIdentityLogin(w http.ResponseWriter, r *http.Request) {
 			LoginHint string `json:"login_hint"`
 			ReturnTo  string `json:"return_to"`
 		}
-		if !jsonRequest(r) || !decodeStrict(w, r, &req) || emailDomain(req.LoginHint) == "" {
-			s.writeError(w, http.StatusBadRequest, "Enter a valid email address")
+		if !jsonRequest(r) || !decodeStrict(w, r, &req) {
+			s.writeError(w, http.StatusBadRequest, "Invalid sign-in request")
 			return
 		}
 		web = true
-		returnTo, loginHint = webReturnPath(req.ReturnTo), req.LoginHint
+		loginHint = req.LoginHint
+		returnTo, _ = ssoroute.SafeReturnPath(req.ReturnTo)
 	}
 	fail := func(status int, message string) {
 		if hosted && web {
@@ -70,12 +73,24 @@ func (s *Server) handleKyIdentityLogin(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusNotFound, "Unknown API endpoint")
 		return
 	}
+	var marker string
 	if web {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Referrer-Policy", "no-referrer")
-		if hosted && query.Get("retry") != "1" {
-			if _, err := r.Cookie(auth.CookieName(ssoRecentCookie, s.config.Security)); err == nil {
+		if hosted {
+			key, now := s.ssoLoopKey(), time.Now()
+			var recent string
+			if c, err := r.Cookie(ssoRecentCookie); err == nil {
+				recent = c.Value
+			}
+			if query.Get("retry") != "1" && !ssoroute.ShouldAutoRedirect(key, recent, now, false) {
 				fail(http.StatusTooManyRequests, "Suite sign-in already started")
+				return
+			}
+			var err error
+			marker, err = ssoroute.NewLoopMarker(key, now)
+			if err != nil {
+				fail(http.StatusServiceUnavailable, "Suite sign-in is unavailable")
 				return
 			}
 		}
@@ -101,7 +116,7 @@ func (s *Server) handleKyIdentityLogin(w http.ResponseWriter, r *http.Request) {
 	if web {
 		s.ssoCookie(w, "ky_return_"+state, base64.RawURLEncoding.EncodeToString([]byte(returnTo)), 300)
 		if hosted {
-			s.ssoCookie(w, ssoRecentCookie, "1", 60)
+			writeSSOLoopCookie(w, marker, int(ssoroute.LoopWindow/time.Second))
 		}
 	}
 	if r.Method == http.MethodPost {
@@ -260,6 +275,9 @@ func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request
 	if returnTo == "" {
 		http.Redirect(w, r, "/", http.StatusFound)
 		return
+	}
+	if s.config.Tenancy.IsMultiTenant() {
+		writeSSOLoopCookie(w, "", -1)
 	}
 	w.Header().Set("Location", returnTo)
 	w.WriteHeader(http.StatusFound)

@@ -2,13 +2,17 @@ package api_test
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/Busnes-app/ky-primitives/ssoroute"
 	"github.com/Busnes-app/ky_server_base/internal/api"
 	"github.com/Busnes-app/ky_server_base/internal/auth"
 	"github.com/Busnes-app/ky_server_base/internal/config"
@@ -54,6 +58,7 @@ func TestHostedWebSSORoundTrip(t *testing.T) {
 	t.Run("return path", func(t *testing.T) {
 		for _, tc := range []struct{ in, want string }{
 			{deepLink, deepLink},
+			{"/console?view=%25", "/"},
 			{"https://unrelated.invalid/", "/"},
 			{"//unrelated.invalid/", "/"},
 			{"/%2Funrelated.invalid/", "/"},
@@ -63,14 +68,33 @@ func TestHostedWebSSORoundTrip(t *testing.T) {
 			if loc := w.Header().Get("Location"); w.Code != http.StatusFound || loc != tc.want || sessionCookie(w) == nil {
 				t.Errorf("return for %q: status %d, Location %q, want %q with a session", tc.in, w.Code, loc, tc.want)
 			}
+			if c := loopCookie(w); c == nil || c.MaxAge >= 0 {
+				t.Errorf("successful callback did not clear loop marker: %v", c)
+			}
 		}
 
 	})
 	t.Run("loop guard", func(t *testing.T) {
-		login := start(deepLink)
-		cookies := login.Result().Cookies()
-		w := webSignInRequest(srv, "GET", testSSOStart+"?web=1&return_to="+url.QueryEscape(deepLink), cookies...)
-		assertSSORetry(t, w, http.StatusTooManyRequests, deepLink)
+		c := loopCookie(start(deepLink))
+		if c == nil || !c.HttpOnly || !c.Secure || c.Domain != "" || c.Path != "/" ||
+			c.SameSite != http.SameSiteLaxMode || c.MaxAge != int(ssoroute.LoopWindow/time.Second) {
+			t.Fatalf("loop cookie must be short-lived and host-only: %v", c)
+		}
+		path := testSSOStart + "?web=1&return_to=" + url.QueryEscape(deepLink)
+		replica := api.NewServer(cfg, st)
+		assertSSORetry(t, webSignInRequest(replica, "GET", path, c), http.StatusTooManyRequests, deepLink)
+		c.Value = "invalid"
+		assertSSORetry(t, webSignInRequest(replica, "GET", path, c), http.StatusTooManyRequests, deepLink)
+		key := hmac.New(sha256.New, []byte(cfg.Security.SessionSecret))
+		_, _ = key.Write([]byte("kymessages:sso-loop:v1"))
+		var err error
+		c.Value, err = ssoroute.NewLoopMarker(key.Sum(nil), time.Now().Add(-2*ssoroute.LoopWindow))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if w := webSignInRequest(replica, "GET", path, c); w.Code != http.StatusFound {
+			t.Fatalf("an expired authentic marker still blocked sign-in: %d %s", w.Code, w.Body.String())
+		}
 	})
 	t.Run("callback error", func(t *testing.T) {
 		login := start(deepLink)
@@ -94,6 +118,15 @@ func TestHostedWebSSORoundTrip(t *testing.T) {
 			t.Fatalf("retry lost the return route or session: %d %s", w.Code, w.Body.String())
 		}
 	})
+}
+
+func loopCookie(w *httptest.ResponseRecorder) *http.Cookie {
+	for _, c := range w.Result().Cookies() {
+		if c.Name == "__Host-ky_sso_recent" {
+			return c
+		}
+	}
+	return nil
 }
 
 func assertSSORetry(t *testing.T, w *httptest.ResponseRecorder, status int, returnTo string) {
@@ -140,7 +173,7 @@ func TestSelfHostedEmailRoutesBySuiteDomain(t *testing.T) {
 	routeServer := api.NewServer(cfg, noAccountReads{st})
 	for email, want := range map[string]string{
 		"known@suite.test": "sso", "unknown@suite.test": "sso", "other@SUITE.test": "sso",
-		"reader@bücher.test": "sso", "person@other.test": "password", "person@sub.suite.test": "password",
+		"reader@bücher.test": "sso", "person@suite.test.": "sso", "person@other.test": "password", "person@sub.suite.test": "password",
 	} {
 		w := postJSON(t, routeServer, signInRoute, "192.0.2.31:1", map[string]string{"email": email})
 		if w.Code != http.StatusOK || w.Body.String() != `{"method":"`+want+`"}`+"\n" || len(w.Result().Cookies()) != 0 {
@@ -179,13 +212,43 @@ func TestSelfHostedEmailRoutesBySuiteDomain(t *testing.T) {
 	if w := idp.completeSignIn(srv, w, map[string]any{"sub": "known"}); w.Header().Get("Location") != "/console#dm=colleague" || sessionCookie(w) == nil {
 		t.Fatalf("hint changed callback auth or return path: %d %s", w.Code, w.Body.String())
 	}
-	for range 14 {
+	w = postWithOldCookie(testSSOStart, `{"login_hint":"`+strings.Repeat("a", 255)+`"}`, cfg.Server.AppURL)
+	if err := json.Unmarshal(w.Body.Bytes(), &start); err != nil || w.Code != http.StatusOK {
+		t.Fatalf("an overlong hint blocked SSO: %d %s (%v)", w.Code, w.Body.String(), err)
+	}
+	u, err = url.Parse(start.URL)
+	if err != nil || u.Query().Has("login_hint") || u.Query().Get("code_challenge_method") != "S256" {
+		t.Fatalf("SSO start should omit the hint but keep PKCE: %s (%v)", start.URL, err)
+	}
+	for range 13 {
 		if w := postJSON(t, routeServer, signInRoute, "192.0.2.31:1", map[string]string{"email": "unknown@suite.test"}); w.Code != http.StatusOK {
 			t.Fatalf("unexpected response inside budget: %d %s", w.Code, w.Body.String())
 		}
 	}
 	if w := postJSON(t, routeServer, signInRoute, "192.0.2.31:1", map[string]string{"email": "unknown@suite.test"}); w.Code != http.StatusTooManyRequests {
 		t.Fatalf("no sign-in route rate limit: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestExistingSelfHostedSSOWorksWithoutDomainList(t *testing.T) {
+	_, st, cfg := setupTestServer(t)
+	cfg.SSO.KyIdentitySecret = "existing-secret"
+	idp := newFakeIdP(t, cfg) // The IdP refuses the domain lookup but still serves OIDC.
+	user := &store.User{ID: "usr_existing_sso", Username: "existing", Email: "existing@suite.test", Status: "active", Role: "user", SSOProvider: "kyidentity", SSOSubject: "existing"}
+	if err := st.Users().CreateUser(t.Context(), user); err != nil {
+		t.Fatal(err)
+	}
+	srv := api.NewServer(cfg, st)
+	settings := webSignInRequest(srv, "GET", "/api/settings")
+	if settings.Code != http.StatusOK || strings.Contains(settings.Body.String(), `"sign_in_mode"`) ||
+		!strings.Contains(settings.Body.String(), `"sso_enabled":true`) || settings.Header().Get("Cache-Control") != "no-store" {
+		t.Errorf("wanted existing password and SSO options: %d %s", settings.Code, settings.Body.String())
+	}
+	if w := postJSON(t, srv, signInRoute, "192.0.2.32:1", map[string]string{"email": user.Email}); w.Code != http.StatusOK || w.Body.String() != "{\"method\":\"password\"}\n" {
+		t.Errorf("a stale email screen should still reach the password and SSO options: %d %s", w.Code, w.Body.String())
+	}
+	if w := idp.signIn(srv, map[string]any{"sub": user.SSOSubject}); w.Code != http.StatusFound || sessionCookie(w) == nil {
+		t.Fatalf("existing account could not sign in manually: %d %s", w.Code, w.Body.String())
 	}
 }
 

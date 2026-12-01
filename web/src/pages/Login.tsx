@@ -46,7 +46,6 @@ interface MFAChallenge {
 export const Login: React.FC<LoginProps> = ({ onSuccess, appName, emailFirst }) => {
   const [step, setStep] = useState<'email' | 'sso' | 'password'>(emailFirst ? 'email' : 'password');
   const [email, setEmail] = useState('');
-  const [routeUnavailable, setRouteUnavailable] = useState(false);
   const [username, setUsername] = useState<string>('');
   const [password, setPassword] = useState<string>('');
   const [captchaToken, setCaptchaToken] = useState<string>('');
@@ -60,7 +59,6 @@ export const Login: React.FC<LoginProps> = ({ onSuccess, appName, emailFirst }) 
   const routeEmail = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
-    setRouteUnavailable(false);
     setLoading(true);
     try {
       const response = await fetch('/api/auth/sign-in-route', {
@@ -81,8 +79,8 @@ export const Login: React.FC<LoginProps> = ({ onSuccess, appName, emailFirst }) 
       if (method !== 'sso' && method !== 'password') throw new Error();
       setStep(method);
     } catch {
-      setRouteUnavailable(true);
-      setError('Could not check how to sign in. Try again, or use your local password.');
+      setStep('password');
+      setError('Could not check how to sign in. Use KyIdentity or a local password.');
     } finally {
       setLoading(false);
     }
@@ -246,7 +244,6 @@ export const Login: React.FC<LoginProps> = ({ onSuccess, appName, emailFirst }) 
               <input id="login-email" type="email" autoComplete="email" autoFocus required maxLength={254}
                 value={email} onChange={(e) => setEmail(e.target.value)} disabled={loading} />
               <button type="submit" disabled={loading}>{loading ? 'Checking…' : 'Continue'}</button>
-              {routeUnavailable && <PasswordInstead onClick={usePassword} />}
             </form>
           ) : step === 'sso' ? (
             <form onSubmit={startSSO} style={{ display: 'grid', gap: 12 }}>
@@ -330,7 +327,7 @@ export const Login: React.FC<LoginProps> = ({ onSuccess, appName, emailFirst }) 
                 <span>{loading ? 'Signing in...' : 'Sign In'}</span>
               </button>
 
-              {!emailFirst && <div style={{ marginTop: '20px', borderTop: '1px solid var(--line)', paddingTop: '16px' }}>
+              <div style={{ marginTop: '20px', borderTop: '1px solid var(--line)', paddingTop: '16px' }}>
                 <div style={{ fontSize: '12px', color: 'var(--ink)', textAlign: 'center', marginBottom: '12px' }}>
                   Or continue with Single Sign-On
                 </div>
@@ -342,7 +339,7 @@ export const Login: React.FC<LoginProps> = ({ onSuccess, appName, emailFirst }) 
                   <Key size={16} style={{ color: 'var(--accent)' }} />
                   <span>Sign in with KyIdentity</span>
                 </a>
-              </div>}
+              </div>
             </form>
           )}
         </div>

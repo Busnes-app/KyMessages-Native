@@ -124,11 +124,11 @@ Key environment variables (see `internal/config/config.go` and `docker-compose.y
 | `KY_BACKUP_DIR`, `KY_BACKUP_KEEP`, `KY_BACKUP_DEPOSIT_INTERVAL` | Local sealed capsule copies (keep newest 7, interval `24h` by default) |
 | `KY_BACKUP_ALLOW_PRIVATE_RECOVERY` | Opt-in for LAN KyRecovery destinations (`false` by default; HTTPS remains mandatory) |
 
-With KyIdentity configured, self-hosted web sign-in starts with email. Configure the suite email
-list in KyIdentity’s Administration › Suite settings and use a confidential OAuth client. The
-app checks the list using that client’s credentials; local usernames and passwords remain
-available for other domains and through the explicit password fallback. Hosted web sign-in
-redirects to KyIdentity and does not offer password authentication.
+Self-hosted web sign-in starts with email when KyIdentity provides a suite domain list. Manage
+that list in KyIdentity’s Administration › Suite settings; KyMessages reads it using its
+confidential OAuth client. If the list is empty or unavailable, the existing password form and
+**Sign in with KyIdentity** link remain available. Existing installs need no new configuration.
+Hosted web sign-in still redirects to KyIdentity without offering a password.
 
 ### Upgrading a preview
 

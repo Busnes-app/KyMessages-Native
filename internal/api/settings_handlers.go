@@ -36,9 +36,14 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		"sso_enabled":      s.config.SSO.Enabled,
 	}
 
-	if mode := s.webSignInMode(); mode != "" {
-		out["sign_in_mode"] = mode
+	if s.config.Tenancy.IsMultiTenant() {
+		out["sign_in_mode"] = "hosted"
 		w.Header().Set("Cache-Control", "no-store")
+	} else if s.selfHostedSSO() {
+		w.Header().Set("Cache-Control", "no-store")
+		if len(s.kyidentity.SuiteEmailDomains(r.Context())) > 0 {
+			out["sign_in_mode"] = "email"
+		}
 	}
 
 	user, _, err := s.sessions.AuthenticateRequest(r)
