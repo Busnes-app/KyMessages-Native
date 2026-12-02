@@ -46,11 +46,11 @@ type KyIdentityClient struct {
 }
 
 func NewKyIdentityClient(cfg config.SSOConfig, st store.Store) *KyIdentityClient {
-	return &KyIdentityClient{
-		config: cfg,
-		store:  st,
-		flow:   newOAuthFlow(cfg.KyIdentityIssuer, cfg.KyIdentityClientID, cfg.KyIdentitySecret),
+	flow := newOAuthFlow(cfg.KyIdentityIssuer, cfg.KyIdentityClientID, cfg.KyIdentitySecret)
+	if managed := cfg.Installer; managed != nil {
+		flow = newOAuthFlow(managed.IssuerURL, managed.ClientID, "")
 	}
+	return &KyIdentityClient{config: cfg, store: st, flow: flow}
 }
 
 // SetTenancy enables strict org_id binding on directory webhooks in multi-tenant mode, and
@@ -77,15 +77,17 @@ func (k *KyIdentityClient) OnUserRevoked(fn func(ctx context.Context, userID str
 // BuildAuthURL generates the authorization code URL with PKCE for KyIdentity.
 // fresh asks the IdP for a new credential interaction instead of reusing its own session.
 func (k *KyIdentityClient) BuildAuthURL(ctx context.Context, redirectURI, state, verifier, nonce string, fresh bool, loginHint string) (string, error) {
-	flow, err := k.currentFlow(ctx)
-	if err != nil {
-		return "", err
+	// The redirect uses cached issuer metadata, but a missing or unsafe managed secret still closes sign-in.
+	if managed := k.config.Installer; managed != nil {
+		if _, err := applysetup.Secret(managed.ClientSecretFile); err != nil {
+			return "", err
+		}
 	}
 	var opts []oauth2.AuthCodeOption
 	if fresh {
 		opts = append(opts, oauth2.SetAuthURLParam("prompt", "login"), oauth2.SetAuthURLParam("max_age", "0"))
 	}
-	location, err := flow.authCodeURL(ctx, redirectURI, state, verifier, nonce, opts...)
+	location, err := k.flow.authCodeURL(ctx, redirectURI, state, verifier, nonce, opts...)
 	if err != nil || loginHint == "" {
 		return location, err
 	}
