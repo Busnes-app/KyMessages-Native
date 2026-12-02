@@ -15,7 +15,7 @@ SCIM 2.0, and encrypted KyRecovery backup capsules.
   its own `/app/data` and `/app/backups`, copied in with `--chown` from a builder stage). The runtime
   image is distroless static (no shell, `apk` or `wget`) and runs no external program; a new one
   needs a static build copied in, pinned by digest. Its `HEALTHCHECK` (and any Compose or probe check)
-  runs `/app/kymessages healthcheck`, a GET of `/api/settings` at `KY_HOST:KY_PORT` (loopback for a wildcard host). Builder stages run on
+  runs `/app/kymessages healthcheck`, a GET of `/api/settings` at `KY_HOST:KY_PORT` (loopback for a wildcard host: 127.0.0.1, then ::1 when it is `::` and 127.0.0.1 refuses). Builder stages run on
   `$BUILDPLATFORM` and cross-compile for `$TARGETARCH`. Compose runs it as `KY_UID:KY_GID` (required, the
   owner of `./data` and `./backups`) with `cap_drop: [ALL]`, `no-new-privileges`,
   `read_only: true` and a `/tmp` tmpfs; `scripts/check-compose-proxy.sh` fails if any of that is lost.

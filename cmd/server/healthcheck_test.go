@@ -56,14 +56,32 @@ func TestHealthcheckProbesTheBoundAddress(t *testing.T) {
 	status.Store(http.StatusOK)
 	_, port := settingsServer(t, "127.0.0.2:0", &status)
 	t.Setenv("KY_PORT", port)
-	for _, h := range []string{"", "0.0.0.0", "::", "[::]"} {
+	for _, h := range []string{"", "0.0.0.0"} {
 		t.Setenv("KY_HOST", h)
-		if got := probeHost(); got != "127.0.0.1" {
+		if got := probeHosts(); len(got) != 1 || got[0] != "127.0.0.1" {
 			t.Errorf("KY_HOST=%q: probe %q, want 127.0.0.1", h, got)
 		}
 	}
 	t.Setenv("KY_HOST", "127.0.0.2")
 	if err := healthcheck(); err != nil {
 		t.Fatalf("server on KY_HOST=127.0.0.2: %v", err)
+	}
+}
+
+// KY_HOST=:: on an IPv6-only listener: 127.0.0.1 is refused, so the probe falls back to ::1.
+func TestHealthcheckIPv6Wildcard(t *testing.T) {
+	var status atomic.Int32
+	status.Store(http.StatusOK)
+	_, port := settingsServer(t, "[::1]:0", &status) // skips without IPv6 loopback
+	t.Setenv("KY_PORT", port)
+	for _, h := range []string{"::", "[::]"} {
+		t.Setenv("KY_HOST", h)
+		if err := healthcheck(); err != nil {
+			t.Fatalf("IPv6-only server, KY_HOST=%q: %v", h, err)
+		}
+	}
+	status.Store(http.StatusServiceUnavailable)
+	if err := healthcheck(); err == nil {
+		t.Fatal("draining IPv6-only server (503) passed the health check")
 	}
 }

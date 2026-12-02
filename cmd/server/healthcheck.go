@@ -20,7 +20,13 @@ func healthcheck() error {
 		port = "8080"
 	}
 	client := http.Client{Timeout: 4 * time.Second, Transport: &http.Transport{}} // no proxy
-	resp, err := client.Get("http://" + net.JoinHostPort(probeHost(), port) + "/api/settings")
+	var resp *http.Response
+	var err error
+	for _, host := range probeHosts() { // the first address that answers decides
+		if resp, err = client.Get("http://" + net.JoinHostPort(host, port) + "/api/settings"); err == nil {
+			break
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -31,12 +37,17 @@ func healthcheck() error {
 	return nil
 }
 
-// probeHost is where the server listens (KY_HOST, as config.Load reads it), or loopback
-// when it listens on every address.
-func probeHost() string {
+// probeHosts is where the server listens (KY_HOST, as config.Load reads it), or loopback when
+// it listens on every address. An IPv6 wildcard also tries ::1: an IPv6-only listener refuses
+// 127.0.0.1, while Docker containers often have no ::1, so IPv4 goes first.
+func probeHosts() []string {
 	h := strings.Trim(strings.TrimSpace(os.Getenv("KY_HOST")), "[]")
-	if ip := net.ParseIP(h); h == "" || ip != nil && ip.IsUnspecified() {
-		return "127.0.0.1"
+	ip := net.ParseIP(h)
+	switch {
+	case h == "" || ip != nil && ip.IsUnspecified() && ip.To4() != nil:
+		return []string{"127.0.0.1"}
+	case ip != nil && ip.IsUnspecified():
+		return []string{"127.0.0.1", "::1"}
 	}
-	return h
+	return []string{h}
 }
