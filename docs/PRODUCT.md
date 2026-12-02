@@ -152,7 +152,7 @@ archived under `docs/superpowers/`.
   is honoured only for the staff org named by `KY_STAFF_ORG_ID` (unset: no directory
   administrators), and the console refuses any account bound to another org or to an inactive
   staff org. Per-org pages (Agents, Media policy) need a staff-org administrator and answer 403
-  to an account with no org. Multi-mode sign-in redirects to Zentri.me Account and exposes no local
+  to an account with no org. Multi-mode sign-in redirects to Krotri Account and exposes no local
   password routes. The audit log is install-wide, so
   staff can see the usernames of every org's members in it. The console shows no message content.
 - Single-tenant web sign-in asks for email when KyIdentity is configured. Addresses on suite

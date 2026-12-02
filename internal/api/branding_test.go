@@ -96,10 +96,10 @@ func TestBrandNameRenamesTheApp(t *testing.T) {
 	}
 	// Blank resets to the brand's product name; KY_APP_NAME (the capsule identity) is never shown.
 	got = decode[brandingBody](t, adminDo(t, srv, admin, "PUT", path, map[string]string{"name": " "}))
-	if got.Name != "Zentri.me Chat" || got.Name == cfg.Server.AppName || got.StoredName != "" {
+	if got.Name != "Krotri Chat" || got.Name == cfg.Server.AppName || got.StoredName != "" {
 		t.Fatalf("after reset: %+v", got)
 	}
-	if s := decode[map[string]any](t, do(t, srv, "GET", "/api/settings", nil)); s["app_name"] != "Zentri.me Chat" {
+	if s := decode[map[string]any](t, do(t, srv, "GET", "/api/settings", nil)); s["app_name"] != "Krotri Chat" {
 		t.Fatalf("login page default name: %v", s["app_name"])
 	}
 	if _, err := st.Settings().GetSetting(ctx, "brand_name"); !errors.Is(err, store.ErrNotFound) {

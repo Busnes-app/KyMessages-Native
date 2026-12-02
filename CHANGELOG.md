@@ -2,7 +2,15 @@
 
 ## Unreleased
 
-- The web app shows as **Zentri.me Chat** (ky-ui 0.14.0 brand config): the page title, install name ("Chat" under the phone icon), header, sign-in, Overview and the web copy. Single sign-on is named Zentri.me Account in place of KyIdentity. With no workspace name set, `/api/settings` `app_name` and the branding panel's default are now the brand name, not `KY_APP_NAME`: an install that set `KY_APP_NAME` for its display name should set the workspace name in Settings → Branding. `KY_APP_NAME` stays the backup capsule identity, so pairing and restores are unchanged. The page title and install names are set at build from ky-ui's generated `brand-build.json`. Server error text, env vars, the image, the TOTP issuer and storage keys stay Ky. CI runs ky-ui's `check-brand.mjs` on `web/`.
+- The web app shows as **Krotri Chat** (ky-ui 0.15.0 brand config): the page title, install name ("Chat" under the phone icon), header, sign-in, Overview and the web copy. Single sign-on is named Krotri Account in place of KyIdentity. With no workspace name set, `/api/settings` `app_name` and the branding panel's default are now the brand name, not `KY_APP_NAME`: an install that set `KY_APP_NAME` for its display name should set the workspace name in Settings → Branding. `KY_APP_NAME` stays the backup capsule identity, so pairing and restores are unchanged. The page title and install names are set at build from ky-ui's generated `brand-build.json`. Server error text, env vars, the image, the TOTP issuer and storage keys stay Ky. CI runs ky-ui's `check-brand.mjs` on `web/`.
+- The container image is distroless (`gcr.io/distroless/static-debian12`) instead of Alpine:
+  no shell, `apk` or `wget`, so `docker exec … sh` no longer works; run
+  `/app/kymessages <command>` directly. The image has a `HEALTHCHECK`,
+  `/app/kymessages healthcheck`, which asks `/api/settings` where the server listens. Use the same command in
+  any Compose or orchestrator health check that called `wget` or `curl` inside the container,
+  and change it together with the image, never before: an older image does not know the
+  subcommand. The uid (10001), paths, volumes, ports and environment are unchanged, and existing
+  data opens as before. arm64 images now cross-compile instead of building under emulation.
 - Refresh the vendored browser assets to ky-ui `0.13.0`. The shipped browser bundle is unchanged.
 - Introduce the native KyMessages server with direct messages, channels, threaded
   replies, attachments, Web Push, voice and video calls, and guest meetings.

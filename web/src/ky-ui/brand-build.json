@@ -1,149 +1,149 @@
 {
-  "suite": "Zentri.me",
+  "suite": "Krotri",
   "strings": {
-    "operatorLine": "Operated by busnes.app LLC and built on Ky Technologies.",
+    "operatorLine": "Krotri is operated by busnes.app LLC. Built on Ky Technologies.",
     "technologyLine": "Built on Ky Technologies.",
-    "encryptedMailSubject": "[Encrypted] Email sent by Zentri.me Mail"
+    "encryptedMailSubject": "[Encrypted] Email sent by Krotri Mail"
   },
   "products": {
     "kypost": {
-      "title": "Zentri.me Mail",
+      "title": "Krotri Mail",
       "manifest": {
-        "name": "Zentri.me Mail",
+        "name": "Krotri Mail",
         "short_name": "Mail"
       },
       "native": {
-        "name": "Zentri.me Mail",
+        "name": "Krotri Mail",
         "launcherLabel": "Mail"
       },
       "store": {
-        "title": "Zentri.me Mail"
+        "title": "Krotri Mail"
       }
     },
     "kydrive": {
-      "title": "Zentri.me Drive",
+      "title": "Krotri Drive",
       "manifest": {
-        "name": "Zentri.me Drive",
+        "name": "Krotri Drive",
         "short_name": "Drive"
       },
       "native": {
-        "name": "Zentri.me Drive",
+        "name": "Krotri Drive",
         "launcherLabel": "Drive"
       },
       "store": {
-        "title": "Zentri.me Drive"
+        "title": "Krotri Drive"
       }
     },
     "kycalendar": {
-      "title": "Zentri.me Calendar",
+      "title": "Krotri Calendar",
       "manifest": {
-        "name": "Zentri.me Calendar",
+        "name": "Krotri Calendar",
         "short_name": "Calendar"
       },
       "native": {
-        "name": "Zentri.me Calendar",
+        "name": "Krotri Calendar",
         "launcherLabel": "Calendar"
       },
       "store": {
-        "title": "Zentri.me Calendar"
+        "title": "Krotri Calendar"
       }
     },
     "kynotes": {
-      "title": "Zentri.me Notes",
+      "title": "Krotri Notes",
       "manifest": {
-        "name": "Zentri.me Notes",
+        "name": "Krotri Notes",
         "short_name": "Notes"
       },
       "native": {
-        "name": "Zentri.me Notes",
+        "name": "Krotri Notes",
         "launcherLabel": "Notes"
       },
       "store": {
-        "title": "Zentri.me Notes"
+        "title": "Krotri Notes"
       }
     },
     "kymessage": {
-      "title": "Zentri.me Chat",
+      "title": "Krotri Chat",
       "manifest": {
-        "name": "Zentri.me Chat",
+        "name": "Krotri Chat",
         "short_name": "Chat"
       },
       "native": {
-        "name": "Zentri.me Chat",
+        "name": "Krotri Chat",
         "launcherLabel": "Chat"
       },
       "store": {
-        "title": "Zentri.me Chat"
+        "title": "Krotri Chat"
       }
     },
     "kyvault": {
-      "title": "Zentri.me Vault",
+      "title": "Krotri Vault",
       "manifest": {
-        "name": "Zentri.me Vault",
+        "name": "Krotri Vault",
         "short_name": "Vault"
       },
       "native": {
-        "name": "Zentri.me Vault",
+        "name": "Krotri Vault",
         "launcherLabel": "Vault"
       },
       "store": {
-        "title": "Zentri.me Vault"
+        "title": "Krotri Vault"
       }
     },
     "kyidentity": {
-      "title": "Zentri.me Account",
+      "title": "Krotri Account",
       "manifest": {
-        "name": "Zentri.me Account",
+        "name": "Krotri Account",
         "short_name": "Account"
       },
       "native": {
-        "name": "Zentri.me Account",
+        "name": "Krotri Account",
         "launcherLabel": "Account"
       },
       "store": {
-        "title": "Zentri.me Account"
+        "title": "Krotri Account"
       }
     },
     "kyverify": {
-      "title": "Zentri.me Verify",
+      "title": "Krotri Verify",
       "manifest": {
-        "name": "Zentri.me Verify",
+        "name": "Krotri Verify",
         "short_name": "Verify"
       },
       "native": {
-        "name": "Zentri.me Verify",
+        "name": "Krotri Verify",
         "launcherLabel": "Verify"
       },
       "store": {
-        "title": "Zentri.me Verify"
+        "title": "Krotri Verify"
       }
     },
     "kyauth": {
-      "title": "Zentri.me Auth",
+      "title": "Krotri Auth",
       "manifest": {
-        "name": "Zentri.me Auth",
+        "name": "Krotri Auth",
         "short_name": "Auth"
       },
       "native": {
-        "name": "Zentri.me Auth",
+        "name": "Krotri Auth",
         "launcherLabel": "Auth"
       },
       "store": {
-        "title": "Zentri.me Auth"
+        "title": "Krotri Auth"
       }
     },
     "kyvault-extension": {
-      "title": "Zentri.me Vault extension",
+      "title": "Krotri Vault extension",
       "manifest": {
-        "name": "Zentri.me Vault extension",
-        "short_name": "Zentri.me"
+        "name": "Krotri Vault extension",
+        "short_name": "Krotri"
       },
       "native": {
-        "name": "Zentri.me Vault extension",
+        "name": "Krotri Vault extension",
         "launcherLabel": "Vault"
       },
       "store": {
-        "title": "Zentri.me Vault extension"
+        "title": "Krotri Vault extension"
       }
     }
   }

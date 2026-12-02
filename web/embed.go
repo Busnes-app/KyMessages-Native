@@ -14,7 +14,7 @@ var distFS embed.FS
 //go:embed src/ky-ui/brand.json
 var brandJSON []byte
 
-// ProductName is the display name ky-ui's brand.json gives this product (Zentri.me Chat). It is
+// ProductName is the display name ky-ui's brand.json gives this product (Krotri Chat). It is
 // the default workspace name; KY_APP_NAME stays the capsule identity and is never shown.
 var ProductName = func() string {
 	var brand struct {

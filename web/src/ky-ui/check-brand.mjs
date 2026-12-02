@@ -12,7 +12,10 @@ const dirs = process.argv.slice(2);
 if (!dirs.length || dirs.some(dir => dir.startsWith('-'))) throw new Error('Usage: check-brand.mjs <dir>...');
 const legacy = [...new Set(Object.values(brand.products).flatMap(product => product.legacy))];
 const old = legacy.length ? new RegExp(`\\b(?:${legacy.map(name => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})\\b`) : null;
-const oldSuite = /(?<![\w@.-])Zentri(?![\w@-]|\.[a-zA-Z\d])/;
+// Any capitalised Zentri, Zentri.me included (renamed Krotri, 2 Dec 2026). Lowercase IDs such as
+// `zentri`, slugs (`Zentri-Drive`, `Zentri_Drive`), addresses, URLs and other hostnames
+// (`Zentri.example`) pass.
+const oldSuite = /(?<![\w@.-])Zentri(?![\w@-]|\.(?!me\b)[a-zA-Z\d])/;
 const url = /\b(?:[a-z][\w+.-]*:\/\/|mailto:)[^\s"'`<>]+/gi;
 
 const allow = [];

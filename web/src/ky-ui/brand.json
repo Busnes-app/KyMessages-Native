@@ -1,25 +1,25 @@
 {
   "schema": 1,
   "brand": "zentri",
-  "suite": "Zentri.me",
+  "suite": "Krotri",
   "operator": "busnes.app LLC",
   "technology": "Ky Technologies",
-  "site": "https://zentri.me",
+  "site": "https://krotri.com",
   "strings": {
-    "operatorLine": "Operated by busnes.app LLC and built on Ky Technologies.",
+    "operatorLine": "Krotri is operated by busnes.app LLC. Built on Ky Technologies.",
     "technologyLine": "Built on Ky Technologies.",
-    "encryptedMailSubject": "[Encrypted] Email sent by Zentri.me Mail"
+    "encryptedMailSubject": "[Encrypted] Email sent by Krotri Mail"
   },
   "products": {
-    "kypost": { "name": "Zentri.me Mail", "short": "Mail", "launcherLabel": "Mail", "legacy": ["KyPost"] },
-    "kydrive": { "name": "Zentri.me Drive", "short": "Drive", "launcherLabel": "Drive", "legacy": ["KyDrive"] },
-    "kycalendar": { "name": "Zentri.me Calendar", "short": "Calendar", "launcherLabel": "Calendar", "legacy": ["KyCalendar"] },
-    "kynotes": { "name": "Zentri.me Notes", "short": "Notes", "launcherLabel": "Notes", "legacy": ["KyNotes"] },
-    "kymessage": { "name": "Zentri.me Chat", "short": "Chat", "launcherLabel": "Chat", "legacy": ["KyMessages", "KyMessage"] },
-    "kyvault": { "name": "Zentri.me Vault", "short": "Vault", "launcherLabel": "Vault", "legacy": ["KyVault", "Vaultwarden", "Bitwarden"] },
-    "kyidentity": { "name": "Zentri.me Account", "short": "Account", "launcherLabel": "Account", "legacy": ["KyIdentity", "KySignOn"] },
-    "kyverify": { "name": "Zentri.me Verify", "short": "Verify", "launcherLabel": "Verify", "legacy": ["KyVerify", "Zentri Guard"] },
-    "kyauth": { "name": "Zentri.me Auth", "short": "Auth", "launcherLabel": "Auth", "legacy": ["KyAuth"] },
-    "kyvault-extension": { "name": "Zentri.me Vault extension", "short": "Zentri.me", "launcherLabel": "Vault", "legacy": ["KyVault"] }
+    "kypost": { "name": "Krotri Mail", "short": "Mail", "launcherLabel": "Mail", "legacy": ["KyPost"] },
+    "kydrive": { "name": "Krotri Drive", "short": "Drive", "launcherLabel": "Drive", "legacy": ["KyDrive"] },
+    "kycalendar": { "name": "Krotri Calendar", "short": "Calendar", "launcherLabel": "Calendar", "legacy": ["KyCalendar"] },
+    "kynotes": { "name": "Krotri Notes", "short": "Notes", "launcherLabel": "Notes", "legacy": ["KyNotes"] },
+    "kymessage": { "name": "Krotri Chat", "short": "Chat", "launcherLabel": "Chat", "legacy": ["KyMessages", "KyMessage"] },
+    "kyvault": { "name": "Krotri Vault", "short": "Vault", "launcherLabel": "Vault", "legacy": ["KyVault", "Vaultwarden", "Bitwarden"] },
+    "kyidentity": { "name": "Krotri Account", "short": "Account", "launcherLabel": "Account", "legacy": ["KyIdentity", "KySignOn"] },
+    "kyverify": { "name": "Krotri Verify", "short": "Verify", "launcherLabel": "Verify", "legacy": ["KyVerify", "Zentri Guard"] },
+    "kyauth": { "name": "Krotri Auth", "short": "Auth", "launcherLabel": "Auth", "legacy": ["KyAuth"] },
+    "kyvault-extension": { "name": "Krotri Vault extension", "short": "Krotri", "launcherLabel": "Vault", "legacy": ["KyVault"] }
   }
 }
