@@ -4,17 +4,18 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 )
 
-func settingsServer(t *testing.T, addr string, status *int) (*httptest.Server, string) {
+func settingsServer(t *testing.T, addr string, status *atomic.Int32) (*httptest.Server, string) {
 	t.Helper()
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/settings" {
 			http.NotFound(w, r)
 			return
 		}
-		w.WriteHeader(*status)
+		w.WriteHeader(int(status.Load()))
 	}))
 	l, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -29,7 +30,8 @@ func settingsServer(t *testing.T, addr string, status *int) (*httptest.Server, s
 }
 
 func TestHealthcheck(t *testing.T) {
-	status := http.StatusOK
+	var status atomic.Int32
+	status.Store(http.StatusOK)
 	srv, port := settingsServer(t, "127.0.0.1:0", &status)
 	t.Setenv("PORT", "1") // KY_PORT wins, as in config.Load
 	t.Setenv("KY_PORT", port)
@@ -38,7 +40,7 @@ func TestHealthcheck(t *testing.T) {
 	if err := healthcheck(); err != nil {
 		t.Fatalf("serving: %v", err)
 	}
-	status = http.StatusServiceUnavailable
+	status.Store(http.StatusServiceUnavailable)
 	if err := healthcheck(); err == nil {
 		t.Fatal("a 503 passed the health check")
 	}
@@ -50,7 +52,8 @@ func TestHealthcheck(t *testing.T) {
 
 // A server bound to one address is probed there, not on 127.0.0.1.
 func TestHealthcheckProbesTheBoundAddress(t *testing.T) {
-	status := http.StatusOK
+	var status atomic.Int32
+	status.Store(http.StatusOK)
 	_, port := settingsServer(t, "127.0.0.2:0", &status)
 	t.Setenv("KY_PORT", port)
 	for _, h := range []string{"", "0.0.0.0", "::", "[::]"} {
