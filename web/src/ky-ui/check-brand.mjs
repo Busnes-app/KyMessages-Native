@@ -11,7 +11,12 @@ const brand = JSON.parse(await readFile(new URL('./brand.json', import.meta.url)
 const dirs = process.argv.slice(2);
 if (!dirs.length || dirs.some(dir => dir.startsWith('-'))) throw new Error('Usage: check-brand.mjs <dir>...');
 const legacy = [...new Set(Object.values(brand.products).flatMap(product => product.legacy))];
-const old = new RegExp(`\\b(?:${legacy.map(name => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})\\b`);
+const old = legacy.length ? new RegExp(`\\b(?:${legacy.map(name => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})\\b`) : null;
+// Any capitalised Zentri, Zentri.me included (renamed Krotri, 2 Dec 2026). Lowercase IDs such as
+// `zentri`, slugs (`Zentri-Drive`, `Zentri_Drive`), addresses, URLs and other hostnames
+// (`Zentri.example`) pass.
+const oldSuite = /(?<![\w@.-])Zentri(?![\w@-]|\.(?!me\b)[a-zA-Z\d])/;
+const url = /\b(?:[a-z][\w+.-]*:\/\/|mailto:)[^\s"'`<>]+/gi;
 
 const allow = [];
 let text = '';
@@ -69,7 +74,8 @@ for (const file of files) {
   const state = { close: null };
   for (const [index, raw] of (await readFile(file, 'utf8')).split('\n').entries()) {
     const line = code(raw, state);
-    if (!old.test(line) || lineComment.test(line)) continue;
+    if (lineComment.test(line)) continue;
+    if (!old?.test(line) && !oldSuite.test(line.replace(url, ' '))) continue;
     if (allow.some(([path, pattern]) => path.test(file) && pattern.test(line))) continue;
     found.push(`${file}:${index + 1}: ${raw.trim()}`);
   }

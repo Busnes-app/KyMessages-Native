@@ -1,7 +1,7 @@
 {
   "id": "/",
-  "short_name": "KyMessages",
-  "name": "KyMessages",
+  "short_name": "Chat",
+  "name": "Krotri Chat",
   "description": "Private team messaging, channels, and voice/video calls.",
   "icons": [
     {

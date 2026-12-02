@@ -19,6 +19,7 @@ import type { PushState } from '../../chat/push';
 import type { CallState, ChatRoomSummary, LobbyGuest, WsStatus } from '../../chat/types';
 import { initialsFor, sortRooms } from '../../chat/state';
 import type { SessionUser } from '../../dto';
+import { names } from '../../brand';
 
 interface ChatSidebarProps {
   appName?: string;
@@ -115,7 +116,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
   const brandTitle =
     normalizedTenant && normalizedTenant.toLowerCase() !== 'default'
       ? normalizedTenant
-      : appName || 'KyMessages';
+      : appName || names.chat;
 
   const userLabel = user ? user.display_name || user.username : '';
 

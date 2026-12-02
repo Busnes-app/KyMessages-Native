@@ -14,6 +14,7 @@ import { InboundGroupSession } from './index';
 import { b64, ensurePQC, pqc, PQCUnavailable, unb64, type BackupRef, type BotDevice, type Hybrid } from '../pqc/index';
 import type { CryptoStore } from './store';
 import { backupCoverKey, backupQueueKey, backupRefusedKey, Conflict, IdentityMoved, inboundKey, isObj, isStr, isTransient, parseJSON, sleep, Transient, type InboundRecord } from './records';
+import { names } from '../brand';
 
 // --- The key server, as the identity needs it (chat/e2ee.ts implements it over HTTP) ---
 
@@ -1449,7 +1450,7 @@ export class Identity {
     try {
       q = pqc.qrParse(text);
     } catch {
-      throw new Error('That is not a verification code from KyMessages.');
+      throw new Error(`That is not a verification code from ${names.chat}.`);
     }
     const { tenant_id, master } = await this.ctx.server.getMaster();
     if (!master || !validMaster(master) || !pqc.verifyMaster(master.master_key, tenant_id, this.ctx.userId, master.self_signature) ||

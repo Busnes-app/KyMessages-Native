@@ -16,6 +16,7 @@ const POLL_RETRIES = 5;
 import { formatFingerprint, type IdentityChange, type IdentityStatus, type PairingJoin, type PairingOffer } from '../../crypto/identity';
 import { sleep } from '../../crypto/records';
 import { ChatDialog } from './ChatModals';
+import { names } from '../../brand';
 
 const errText = (e: unknown, fallback: string) => (e instanceof Error && e.message ? e.message : fallback);
 
@@ -76,7 +77,7 @@ export function SetUpEncryption({ reset = false, onDone, onClose }: { reset?: bo
         <p>
           {reset
             ? 'A new identity replaces the old one. Everyone you share rooms with will see that your identity changed, and history you cannot restore stays unreadable.'
-            : 'Your messages are end-to-end encrypted. This recovery key is the only way to read them on a new device if you have no other signed-in device. KyMessages cannot recover it for you.'}
+            : `Your messages are end-to-end encrypted. This recovery key is the only way to read them on a new device if you have no other signed-in device. ${names.chat} cannot recover it for you.`}
         </p>
         {prepared ? (
           <>

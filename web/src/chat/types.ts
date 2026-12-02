@@ -1,6 +1,7 @@
 import type { MessageFiles } from '../crypto/attachments';
 import { arr, bool, count, obj, oneOf, opt, str } from '../dto';
 import { noteEncrypted } from './cutover';
+import { names } from '../brand';
 
 export type RoomKind = 'dm' | 'channel' | 'meeting';
 export type RoomRole = 'owner' | 'admin' | 'member' | 'bot';
@@ -356,7 +357,7 @@ export function parseTenant(v: unknown): ChatTenant {
   return {
     id: str(o.id, 128),
     slug: opt(o.slug, (s) => str(s, 128)) ?? 'default',
-    display_name: opt(o.display_name, (s) => str(s, 255)) ?? 'KyMessages',
+    display_name: opt(o.display_name, (s) => str(s, 255)) ?? names.chat,
     plan: opt(o.plan, (s) => str(s, 64)) ?? 'self_hosted',
     p2p_policy: opt(o.p2p_policy, (s) => str(s, 32)) ?? 'hybrid',
     p2p_max_video: opt(o.p2p_max_video, count) ?? 2,

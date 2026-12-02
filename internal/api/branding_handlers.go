@@ -17,6 +17,7 @@ import (
 
 	"github.com/Busnes-app/ky_server_base/internal/branding"
 	"github.com/Busnes-app/ky_server_base/internal/store"
+	"github.com/Busnes-app/ky_server_base/web"
 )
 
 // Settings behind the console's branding; brand_logo holds the normalised PNG in base64.
@@ -29,14 +30,15 @@ const (
 // so a dropped connection cannot save a change without its audit row.
 const brandTimeout = 10 * time.Second
 
-// effectiveName is the admin's brand_name, else KY_APP_NAME. Display only: capsules, pairing
-// and local copies keep KY_APP_NAME, which KyRecovery and restores match byte for byte.
+// effectiveName is the admin's brand_name, else the brand's product name. Display only:
+// capsules, pairing and local copies keep KY_APP_NAME, which KyRecovery and restores match
+// byte for byte, so KY_APP_NAME never names the product on screen.
 func (s *Server) effectiveName(ctx context.Context) (string, error) {
 	v, err := s.store.Settings().GetSetting(ctx, brandNameKey)
 	if errors.Is(err, store.ErrNotFound) {
-		return s.config.Server.AppName, nil
+		return web.ProductName, nil
 	}
-	return cmp.Or(v, s.config.Server.AppName), err
+	return cmp.Or(v, web.ProductName), err
 }
 
 // logo returns the stored PNG, or nil when none is set.
@@ -72,7 +74,7 @@ func (s *Server) brandingState(ctx context.Context) (brandingView, error) {
 	if err != nil {
 		return brandingView{}, err
 	}
-	v := brandingView{Name: cmp.Or(stored, s.config.Server.AppName), StoredName: stored, DefaultName: s.config.Server.AppName}
+	v := brandingView{Name: cmp.Or(stored, web.ProductName), StoredName: stored, DefaultName: web.ProductName}
 	png, err := s.logo(ctx)
 	if err != nil {
 		return brandingView{}, err
@@ -136,7 +138,7 @@ func (s *Server) handleBrandName(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, "Could not save the name")
 		return
 	}
-	record("saved", cmp.Or(name, s.config.Server.AppName))
+	record("saved", cmp.Or(name, web.ProductName))
 	s.writeBranding(ctx, w)
 }
 

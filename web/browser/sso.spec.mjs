@@ -9,9 +9,9 @@ async function routeEmail(page, email) {
 
 test('suite email reaches the real SSO start with a login hint', async ({ page }) => {
   await routeEmail(page, 'alex+test@suite.test');
-  await expect(page.getByRole('heading', { name: 'Continue with KyIdentity' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Continue with Krotri Account' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Use a password instead' })).toBeVisible();
-  await page.getByRole('button', { name: 'Continue to KyIdentity' }).click();
+  await page.getByRole('button', { name: 'Continue to Krotri Account' }).click();
   await expect(page.getByText('KyIdentity fixture: alex+test@suite.test')).toBeVisible();
   const url = new URL(page.url());
   expect(url.pathname).toBe('/authorize');
@@ -22,8 +22,8 @@ test('non-suite email offers the existing password prompt', async ({ page }) => 
   await routeEmail(page, 'alex@local.test');
   await expect(page.getByLabel('Username')).toBeVisible();
   await expect(page.getByLabel('Password', { exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Continue to KyIdentity' })).toHaveCount(0);
-  await expect(page.getByRole('link', { name: 'Sign in with KyIdentity' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Continue to Krotri Account' })).toHaveCount(0);
+  await expect(page.getByRole('link', { name: 'Sign in with Krotri Account' })).toBeVisible();
 });
 
 for (const mode of ['empty', 'unavailable']) {
@@ -39,7 +39,7 @@ for (const mode of ['empty', 'unavailable']) {
       await page.goto('/');
       await expect(page.getByLabel('Email address')).toHaveCount(0);
       await expect(page.getByLabel('Password', { exact: true })).toBeVisible();
-      await page.getByRole('link', { name: 'Sign in with KyIdentity' }).click();
+      await page.getByRole('link', { name: 'Sign in with Krotri Account' }).click();
       await expect(page.getByText('KyIdentity fixture: null')).toBeVisible();
     } finally {
       await setDomains('configured');

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Type } from 'lucide-react';
 import { adminFetch, errorMessage } from '../api';
 import { bool, count, obj, str } from '../dto';
+import { names } from '../brand';
 
 export interface Branding {
   name: string;
@@ -83,7 +84,7 @@ export const BrandingPanel: React.FC<{ onChanged: () => void }> = ({ onChanged }
         <h3><Type size={16} /> Branding</h3>
       </div>
       <p className="dr-hint">
-        The workspace name and logo shown in KyMessages and its sign-in page. Changes require a sign-in from the last 10 minutes.
+        The workspace name and logo shown in {names.chat} and its sign-in page. Changes require a sign-in from the last 10 minutes.
       </p>
       {state && (
         <>
@@ -107,7 +108,7 @@ export const BrandingPanel: React.FC<{ onChanged: () => void }> = ({ onChanged }
             </label>
             <button type="button" disabled={busy || !file} onClick={upload}>Upload logo</button>
             <button type="button" className="btn-secondary" disabled={busy || !state.logo.custom}
-              onClick={() => void change('/api/admin/branding/logo', { method: 'DELETE' }, 'Logo reset to the KyMessages stamp.')}>
+              onClick={() => void change('/api/admin/branding/logo', { method: 'DELETE' }, `Logo reset to the ${names.chat} stamp.`)}>
               Reset logo
             </button>
           </div>

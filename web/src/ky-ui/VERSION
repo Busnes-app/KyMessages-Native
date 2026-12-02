@@ -1,5 +1,5 @@
 {
-  "version": "0.13.0",
+  "version": "0.15.0",
   "source": "https://github.com/Busnes-app/ky-ui",
   "files": {
     "tokens.css": "9790d18239c1f4c9e48a32850f2a1480da038454251b5d93506b6b81849ee1ce",
@@ -18,8 +18,9 @@
     "update.js": "bf64de4e765cbee329a29455d69323899f065c01e25e8c10772cf690f57af4e4",
     "update.d.ts": "af047788c0c52979ead9e4d12edf01ecea63ce4ad3a8d715d298bd89d8632dc9",
     "check-vendor.mjs": "1fdca377e486e52d9e660893ebfc2f1a90ddb6578eca24d8f844bb5485f3e053",
-    "brand.json": "ca040d0655e1cd8feb666cdf08edff52b8bc6c58f004add9410fd15ba7000338",
-    "check-brand.mjs": "178c2d9428c3bf4c65e0eb838b2ffdac9360864e7d1dcf1237e1f4ffe26b3cf0",
+    "brand.json": "0a6a39ebbd06c84137c2dc1a396a513cdc65c238d5ce47bef75e88920bc5b5ee",
+    "check-brand.mjs": "e3adf2e3929e388e5e533a9e4bf31d2ec026eb5303d4d6391842c57458248671",
+    "brand-build.json": "52c1a219987b1e5b515da09ae3f4fd9d141073f800062f57b75c3cbf9dd49265",
     "palettes.ts": "334a6881a5c6cc051a9eae024dbbb75756493c483c98c72eddbeb84a5392b447",
     "palettes-browser.js": "1d0eefa32f87773162bcc21dd7419d077c99ac133d01afe637a4e3acc738c532",
     "themes-browser.js": "0dd28f4b36f547ab613c37387e031e49837bd39be7ba02be1fc6be330618a25e"
