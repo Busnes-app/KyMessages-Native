@@ -220,7 +220,10 @@ test.describe('end-to-end encrypted calls', () => {
     if (!sfu && process.env.CI) throw new Error('CI runs this with a LiveKit server (KY_BROWSER_LIVEKIT_URL)');
     test.skip(!sfu, 'set KY_BROWSER_LIVEKIT_URL to a livekit-server with the fixture key (server.mjs)');
     const { a, b, roomId, csrf } = await call(playwright[browserName], browserName, false, 'video', true);
-    const eve = await playwright[browserName].launch();
+    // Like the members' browsers, Eve offers real host addresses: LiveKit cannot resolve mDNS ones.
+    const eve = await playwright[browserName].launch(browserName === 'firefox'
+      ? { firefoxUserPrefs: { 'media.peerconnection.ice.obfuscate_host_addresses': false } }
+      : { args: ['--disable-features=WebRtcHideLocalIpsWithMdns'] });
     try {
       const moved = await a.page.request.post(`/api/v1/rooms/${roomId}/calls/escalate`, { headers: { 'X-CSRF-Token': csrf }, data: { reason: 'manual' } });
       expect(moved.ok(), await moved.text()).toBe(true);
