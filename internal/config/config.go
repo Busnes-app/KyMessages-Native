@@ -278,7 +278,7 @@ const MinDepositInterval = 15 * time.Minute
 const DefaultAppName = "KyMessages"
 
 // AppVersion is shared by the CLI and every capsule-producing path.
-const AppVersion = "0.4.2"
+const AppVersion = "0.4.3"
 
 // ErrMultiTenantRelease is the refusal every release build gives a complete multi-tenant config.
 var ErrMultiTenantRelease = errors.New("KY_TENANCY_MODE=multi: multi-tenant mode is unavailable in this release")
