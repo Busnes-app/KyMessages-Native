@@ -254,6 +254,8 @@ func TestRestoreInvalidatesTenancySyncAndPoolGrants(t *testing.T) {
 		"tenancy.full_sync_at":          nowSec,
 		"tenancy.orgs_revision":         "42",
 		"tenancy.erased_revision":       "7",
+		"tenancy.full_orgs_revision":    "35",
+		"tenancy.full_erased_revision":  "4",
 	} {
 		if err := st.Settings().SetSetting(ctx, k, v); err != nil {
 			t.Fatal(err)
@@ -295,6 +297,8 @@ func TestRestoreInvalidatesTenancySyncAndPoolGrants(t *testing.T) {
 		"tenancy.full_sync_at",
 		"tenancy.orgs_revision",
 		"tenancy.erased_revision",
+		"tenancy.full_orgs_revision",
+		"tenancy.full_erased_revision",
 	} {
 		if v, err := st.Settings().GetSetting(ctx, key); !errors.Is(err, store.ErrNotFound) {
 			t.Fatalf("setting %s survived restore: %q %v", key, v, err)

@@ -1,6 +1,7 @@
 package sso
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -23,8 +24,11 @@ import (
 // in full from zero once a day and at every start. Only an explicit deletion purges anything.
 
 const (
-	settingOrgsRevision   = "tenancy.orgs_revision"
-	settingErasedRevision = "tenancy.erased_revision"
+	settingOrgsRevision       = "tenancy.orgs_revision"
+	settingErasedRevision     = "tenancy.erased_revision"
+	settingFullOrgsRevision   = "tenancy.full_orgs_revision"
+	settingFullErasedRevision = "tenancy.full_erased_revision"
+	syncFreshnessEvery        = time.Minute
 	// SettingSyncedAt is the Unix second of the last complete sync, incremental or full.
 	SettingSyncedAt = "tenancy.kyidentity_synced_at"
 	// SettingFullSyncAt is the Unix second of the last full read that enforced missing orgs.
@@ -52,8 +56,11 @@ func (k *KyIdentityClient) SyncTenancy(ctx context.Context, full, startup bool) 
 	if !k.tenancy.IsMultiTenant() {
 		return nil
 	}
-	// Retry durable cleanup before reading any listing that could restore access.
-	if err := k.finishPendingRevocations(ctx); err != nil {
+	settings, pending, err := k.store.Chat().TenancySyncState(ctx)
+	if err != nil {
+		return err
+	}
+	if err := k.revokePendingTenants(ctx, pending); err != nil {
 		return err
 	}
 	dir, err := k.SuiteDirectory()
@@ -63,65 +70,119 @@ func (k *KyIdentityClient) SyncTenancy(ctx context.Context, full, startup bool) 
 	if dir == nil {
 		return ErrSuiteOff
 	}
+	orgKey, erasedKey := settingOrgsRevision, settingErasedRevision
+	if full {
+		orgKey, erasedKey = settingFullOrgsRevision, settingFullErasedRevision
+	}
+	if startup {
+		// A startup read can overlap the leased daily reconciliation; it cannot consume or change its progress.
+		orgKey, erasedKey = "", ""
+	}
+	orgSince, erasedSince := revision(settings[orgKey]), revision(settings[erasedKey])
+	if !full && !startup {
+		// A partial daily pass has already applied this prefix; a 10-second tick can build on it.
+		orgSince = max(orgSince, revision(settings[settingFullOrgsRevision]))
+		erasedSince = max(erasedSince, revision(settings[settingFullErasedRevision]))
+	}
 	// Erasure is authoritative before any listing can admit restored accounts or orgs.
-	if err := k.syncErased(ctx, full); err != nil {
+	erased, err := k.syncErased(ctx, erasedSince, erasedKey)
+	if err != nil {
 		return err
 	}
-	settings := k.store.Settings()
-	since := int64(0)
-	if !full {
-		since = k.storedRevision(ctx, settingOrgsRevision)
+	listSince := orgSince
+	if full {
+		listSince = 0 // A checkpoint skips writes, never membership checks against the current full list.
 	}
-	// suitedir.Orgs stops at its page bound with a revision below the last listed; continue from
-	// there until a call ends on its own, so a full read is complete before anything is decided.
-	var orgs []suitedir.Org
-	next := since
-	for {
-		page, n, err := dir.Orgs(ctx, next)
+	orgs, next, err := readListedOrgs(ctx, dir, listSince)
+	if err != nil {
+		return err
+	}
+	if full && next < orgSince {
+		orgSince = 0
+	}
+	var missing []string
+	if full && orgSince > 0 {
+		// A prior attempt may have held an absent org offline after checkpointing its revision.
+		missing, err = k.store.Chat().MissingTenantIDs(ctx)
 		if err != nil {
 			return err
 		}
-		orgs = append(orgs, page...)
-		done := len(page) == 0 || n >= page[len(page)-1].Revision
-		if !done && n <= next {
-			return errors.New("sso: org list did not advance")
-		}
-		next = n
-		if done {
-			break
-		}
 	}
-	for _, o := range orgs {
-		if err := k.applyListedOrg(ctx, o); err != nil {
-			return err // the revision stays, so the next run applies it again
+	// Normally each org is its own batch. Ties must checkpoint together so no org is skipped.
+	for rest := orgs; len(rest) > 0; {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
+		rev := rest[0].Revision
+		i := 1
+		for i < len(rest) && rest[i].Revision == rev {
+			i++
+		}
+		for _, o := range rest[:i] {
+			if rev > orgSince || slices.Contains(missing, o.ID) {
+				if err := k.applyListedOrg(ctx, o); err != nil {
+					return err
+				}
+			}
+		}
+		if rev > orgSince {
+			if err := k.checkpoint(ctx, orgKey, rev); err != nil {
+				return err
+			}
+		}
+		rest = rest[i:]
 	}
 	if full {
 		if err := k.checkMissing(ctx, orgs, startup); err != nil {
 			return err
 		}
-	}
-	if err := settings.SetSetting(ctx, settingOrgsRevision, strconv.FormatInt(next, 10)); err != nil {
-		return err
-	}
-	now := strconv.FormatInt(time.Now().Unix(), 10)
-	// Startup deliberately skips missing-org enforcement. Only an enforcing background read
-	// completes the daily reconciliation; frequent restarts must not postpone it forever.
-	if full && !startup {
-		if err := settings.SetSetting(ctx, SettingFullSyncAt, now); err != nil {
+		if err := k.checkpoint(ctx, settingOrgsRevision, next); err != nil {
+			return err
+		}
+		if err := k.checkpoint(ctx, settingErasedRevision, erased); err != nil {
 			return err
 		}
 	}
-	return settings.SetSetting(ctx, SettingSyncedAt, now)
+	now := time.Now()
+	if full && !startup {
+		return k.store.Chat().FinishTenancyFullSync(ctx, now)
+	}
+	if full || next != orgSince || erased != erasedSince || now.Sub(time.Unix(revision(settings[SettingSyncedAt]), 0)) >= syncFreshnessEvery {
+		return k.checkpoint(ctx, SettingSyncedAt, now.Unix())
+	}
+	return nil
 }
 
-func (k *KyIdentityClient) storedRevision(ctx context.Context, key string) int64 {
-	v, err := k.store.Settings().GetSetting(ctx, key)
-	if err != nil {
-		return 0
+func readListedOrgs(ctx context.Context, dir *suitedir.Client, since int64) ([]suitedir.Org, int64, error) {
+	var orgs []suitedir.Org
+	for {
+		page, next, err := dir.Orgs(ctx, since)
+		if err != nil {
+			return nil, 0, err
+		}
+		if len(page) == 0 || next >= page[len(page)-1].Revision {
+			return append(orgs, page...), next, nil
+		}
+		if next <= since {
+			return nil, 0, errors.New("sso: org list did not advance")
+		}
+		// At the library's page cap, the final revision may be split across calls.
+		i, _ := slices.BinarySearchFunc(page, next+1, func(o suitedir.Org, rev int64) int { return cmp.Compare(o.Revision, rev) })
+		orgs = append(orgs, page[:i]...)
+		since = next
 	}
+}
+
+func revision(v string) int64 {
 	n, _ := strconv.ParseInt(v, 10, 64)
 	return max(n, 0)
+}
+
+func (k *KyIdentityClient) checkpoint(ctx context.Context, key string, rev int64) error {
+	if key == "" {
+		return nil
+	}
+	return k.store.Settings().SetSetting(ctx, key, strconv.FormatInt(rev, 10))
 }
 
 // applyListedOrg applies one org as KyIdentity lists it.
@@ -234,15 +295,8 @@ func (k *KyIdentityClient) checkMissing(ctx context.Context, listed []suitedir.O
 	return nil
 }
 
-// syncErased erases every subject KyIdentity lists after the stored revision (all, when full).
-func (k *KyIdentityClient) syncErased(ctx context.Context, full bool) error {
-	since := int64(0)
-	if !full {
-		since = k.storedRevision(ctx, settingErasedRevision)
-	}
-	stored := since
-	// No page cap: each entry must advance the revision, so the walk ends; stopping early would
-	// record a sync that left erased subjects unerased.
+// syncErased checkpoints only after the corresponding subject's erasure has completed.
+func (k *KyIdentityClient) syncErased(ctx context.Context, since int64, key string) (int64, error) {
 	for {
 		var body struct {
 			Subjects []struct {
@@ -254,25 +308,29 @@ func (k *KyIdentityClient) syncErased(ctx context.Context, full bool) error {
 		}
 		q := url.Values{"since": {strconv.FormatInt(since, 10)}, "limit": {"500"}}
 		if err := k.SuiteRequest(ctx, http.MethodGet, "erased", q, nil, &body, 1<<20); err != nil {
-			return err
+			return 0, err
+		}
+		// Validate the whole page before writing any cursor: a malformed order must never hide an erasure.
+		last := since
+		for _, s := range body.Subjects {
+			if s.Sub == "" || s.Revision <= last {
+				return 0, errors.New("sso: erased list: malformed entry")
+			}
+			last = s.Revision
 		}
 		for _, s := range body.Subjects {
-			if s.Sub == "" || s.Revision <= since {
-				return errors.New("sso: erased list: malformed entry")
-			}
 			if err := k.eraseSubject(ctx, s.Sub, strings.TrimSpace(s.OrgID)); err != nil {
-				return err
+				return 0, err
+			}
+			if err := k.checkpoint(ctx, key, s.Revision); err != nil {
+				return 0, err
 			}
 			since = s.Revision
 		}
 		if body.Next == "" || len(body.Subjects) == 0 {
-			break
+			return since, nil
 		}
 	}
-	if since == stored && !full {
-		return nil
-	}
-	return k.store.Settings().SetSetting(ctx, settingErasedRevision, strconv.FormatInt(since, 10))
 }
 
 // revokeTenant ends every grant of an org that stopped serving.
@@ -337,7 +395,8 @@ func (k *KyIdentityClient) StartupSync(ctx context.Context) error {
 
 // FullSyncDue reports whether the daily full read is due.
 func (k *KyIdentityClient) FullSyncDue(ctx context.Context) bool {
-	return time.Since(time.Unix(k.storedRevision(ctx, SettingFullSyncAt), 0)) >= StartupSyncMaxAge
+	v, err := k.store.Settings().GetSetting(ctx, SettingFullSyncAt)
+	return err != nil || time.Since(time.Unix(revision(v), 0)) >= StartupSyncMaxAge
 }
 
 func (k *KyIdentityClient) finishPendingRevocations(ctx context.Context) error {
@@ -345,6 +404,10 @@ func (k *KyIdentityClient) finishPendingRevocations(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	return k.revokePendingTenants(ctx, ids)
+}
+
+func (k *KyIdentityClient) revokePendingTenants(ctx context.Context, ids []string) error {
 	for _, id := range ids {
 		if err := k.revokeTenant(ctx, id); err != nil {
 			return err

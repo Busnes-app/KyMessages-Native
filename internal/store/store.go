@@ -583,6 +583,9 @@ type ChatStore interface {
 	RecordStalePoolReport(ctx context.Context, tenantID string, sentSeq, heldSeq int64) error
 	RaisePoolSeq(ctx context.Context, tenantID string, seq int64) error
 	// Tenancy sync and the org purge (multi mode, tenancy_sync.go).
+	TenancySyncState(ctx context.Context) (settings map[string]string, pendingRevocations []string, err error)
+	FinishTenancyFullSync(ctx context.Context, now time.Time) error
+	MissingTenantIDs(ctx context.Context) ([]string, error)
 	ActiveTenantIDs(ctx context.Context) ([]string, error)
 	DeletedUnpurgedTenants(ctx context.Context) ([]string, error)
 	PendingTenantRevocations(ctx context.Context) ([]string, error)

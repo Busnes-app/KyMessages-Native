@@ -212,15 +212,18 @@ Multi mode, `origin/main` plus PR #27. Every row has a cross-org test in
    one happened. The re-read is therefore not triggered by a restore. It always runs:
    - **incrementally**, on every tick of the leased tenancy-sync job (§8.1, every 10 seconds),
      from the erased-list and org-list revisions stored in the database. KyIdentity sends apps
-     no org lifecycle webhook, so this tick bounds how long a suspended org keeps access (fsn1
-     S6). Each
-     successful tick also refreshes `tenancy.kyidentity_synced_at` (below). A restore rewinds that stored revision with everything else, so the next
-     successful tick replays every erasure the restore undid, without detecting the restore;
-   - **daily**, from `since=0`, in the same tenancy-sync job, as a backstop;
+     no org lifecycle webhook, so the poll is the normal path for propagating suspension (fsn1
+     S6). A checkpoint advances only after an erasure or all orgs sharing a revision finish.
+     A restore rewinds these checkpoints with the data, so the next tick replays changes the
+     restore undid. A successful unchanged tick refreshes `tenancy.kyidentity_synced_at` at
+     most once a minute;
+   - **daily**, from `since=0`, in the same tenancy-sync job, as a backstop. A deadline can
+     interrupt a revision batch; the next attempt resumes writes at the last completed one but
+     reads current org membership from zero before drawing any conclusions about missing orgs;
    - on **every start** of every replica, before it serves. If KyIdentity cannot be reached,
      the replica still serves, and keeps retrying, as long as the database records a successful
      sync, incremental or full (`server_settings`, `tenancy.kyidentity_synced_at`), less than 24
-     hours old. Ticks run every 10 seconds, so in normal operation the record is seconds old, and a
+     hours old. In normal operation the record is about a minute old or less, and a
      KyIdentity outage has about 24 hours before a restart is refused. A
      database with no such record or an older one (a fresh install, or a restore from a backup
      more than a day old) does not serve until the reads succeed. This bounds the coupling: an

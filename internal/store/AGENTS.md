@@ -65,8 +65,7 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
 - `InvalidateRestoredGrants` runs only on an offline restored database: atomically
   delete sessions, MFA challenges, device pairings, push subscriptions and meeting guest
   sessions (a restored admission would readmit a removed guest), revoke active agent
-  tokens, clear KyIdentity tenancy sync freshness/cursors (`tenancy.kyidentity_synced_at`,
-  `tenancy.full_sync_at`, `tenancy.orgs_revision`, `tenancy.erased_revision`), mark active
+  tokens, clear KyIdentity tenancy sync freshness and both incremental and daily checkpoints, mark active
   customer `tenants` `suspended` until a fresh KyIdentity sync re-admits them (leaving
   `default`, `tenancy.staff_org_id`, terminal `deleted` rows, and immutable `erased_subjects`
   tombstones intact), clear cached storage pool grants (`pool_ceiling_bytes`,
