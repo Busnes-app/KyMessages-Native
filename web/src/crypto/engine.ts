@@ -28,7 +28,7 @@ export const ROOM_KEY_TYPE = 'kymessages.room_key.v1';
  * format too (LiveKit's, E6 PR 2): a v2 key is for PR 1's format, which this client cannot read.
  */
 export const CALL_KEY_TYPE = 'kymessages.call_key.v3';
-export const OLD_CALL_CLIENT = 'Someone in this call has an older KyMessages, so you cannot hear or see each other. They need to update or reload it.';
+export const OLD_CALL_CLIENT = 'Someone in this call has an older version of the app, so you cannot hear or see each other. They need to update or reload it.';
 const CALL_KEY = /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]$/;
 /** The Olm payload for a device with an X-Wing key (E7): the session key sealed to that key. */
 export const ROOM_KEY_TYPE_V2 = 'kymessages.room_key.v2';
