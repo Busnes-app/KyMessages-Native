@@ -173,6 +173,91 @@ func listedAll(n int, skip ...int) []listedOrg {
 	return out
 }
 
+type syncBatchBudget struct {
+	store.ChatStore
+	left int
+}
+
+func (b *syncBatchBudget) ApplyTenantDirectory(ctx context.Context, org store.TenantDirectoryEntry) error {
+	if b.left == 0 {
+		expired, cancel := context.WithDeadline(ctx, time.Unix(0, 0))
+		defer cancel()
+		return b.ChatStore.ApplyTenantDirectory(expired, org)
+	}
+	b.left--
+	return b.ChatStore.ApplyTenantDirectory(ctx, org)
+}
+
+type syncBudgetStore struct {
+	store.Store
+	chat *syncBatchBudget
+}
+
+func (s syncBudgetStore) Chat() store.ChatStore { return s.chat }
+
+func (e *syncEnv) syncWithBudget(ctx context.Context, full bool, budget int) error {
+	st := syncBudgetStore{Store: e.st, chat: &syncBatchBudget{ChatStore: e.st.Chat(), left: budget}}
+	client := sso.NewKyIdentityClient(e.cfg.SSO, st)
+	client.SetTenancy(e.cfg.Tenancy)
+	return client.SyncTenancy(ctx, full, false)
+}
+
+func TestTenancySyncResumesAfterTimeout(t *testing.T) {
+	ctx := context.Background()
+	e := newSyncEnv(t)
+	orgs := listedAll(4)
+	orgs[2].Revision = orgs[1].Revision
+	e.dir.list(orgs...)
+	if err := e.syncWithBudget(ctx, false, 2); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected a timeout during the tied revision: %v", err)
+	}
+	if at, err := e.st.Settings().GetSetting(ctx, sso.SettingSyncedAt); at != "" || err != nil && !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("partial sync reported fresh: %q, %v", at, err)
+	}
+	// A new client has budget for both ties and the final org, but not for replaying the first.
+	if err := e.syncWithBudget(ctx, false, 3); err != nil {
+		t.Fatalf("second tick did not finish: %v", err)
+	}
+	for _, org := range orgs {
+		if got, err := e.st.Chat().GetTenant(ctx, org.ID); err != nil || !got.DirectoryReady || got.Status != store.TenantStatusActive {
+			t.Fatalf("org %s was not admitted: %+v, %v", org.ID, got, err)
+		}
+	}
+	if err := e.syncWithBudget(ctx, false, 0); err != nil {
+		t.Fatalf("unchanged tick reapplied orgs: %v", err)
+	}
+}
+
+func TestTenancyFullSyncRemovesOrgDuringPartialPass(t *testing.T) {
+	ctx := context.Background()
+	e := newSyncEnv(t)
+	e.dir.list(listedAll(7)...)
+	if err := e.syncWithBudget(ctx, true, 4); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected a timeout after four orgs: %v", err)
+	}
+	if !e.kyid.FullSyncDue(ctx) {
+		t.Fatal("a partial full read postponed reconciliation")
+	}
+	// One processed org disappears; two others change at new revisions behind the backlog.
+	orgs := listedAll(7, 0, 1, 2)
+	orgs = append(orgs,
+		listedOrg{ID: syncOrgID(1), Revision: 17, Status: "suspended", Enabled: true},
+		listedOrg{ID: syncOrgID(2), Revision: 18, Status: "deleted"},
+	)
+	e.dir.list(orgs...)
+	if err := e.syncWithBudget(ctx, true, 5); err != nil {
+		t.Fatalf("resumed full pass did not finish after removal: %v", err)
+	}
+	for i, want := range []string{store.TenantStatusSuspended, store.TenantStatusSuspended, store.TenantStatusDeleted, store.TenantStatusActive} {
+		if got := e.status(t, syncOrgID(i)); got != want {
+			t.Errorf("org %d status = %q, want %q", i, got, want)
+		}
+	}
+	if missing, err := e.st.Chat().TenantMissing(ctx, syncOrgID(0)); !missing || err != nil {
+		t.Fatalf("disappeared org must be held, not purged: missing=%t, err=%v", missing, err)
+	}
+}
+
 // A short or empty org list never takes orgs offline wholesale, never purges, and a start-up or
 // incremental read holds none offline. One missing org of ten is held offline, keeps its data,
 // and serves again (with its lifecycle revision untouched) once a full read lists it.

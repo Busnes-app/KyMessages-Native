@@ -50,14 +50,16 @@ func (s *SQLStore) InvalidateRestoredGrants(ctx context.Context) error {
 		// A QR pairing is a short-lived grant; master keys, cross-signatures and the key backup stay.
 		`DELETE FROM e2ee_pairings`,
 		`DELETE FROM meeting_guest_sessions`,
-		// Clear KyIdentity sync freshness and incremental cursors (never tenancy.mode,
+		// Clear KyIdentity sync freshness and all cursors (never tenancy.mode,
 		// tenancy.staff_org_id, or erased_subjects) so startup refuses a pre-restore <24h
 		// timestamp offline and replays orgs/erasures from zero once KyIdentity answers.
 		`DELETE FROM server_settings WHERE key IN (
 			'tenancy.kyidentity_synced_at',
 			'tenancy.full_sync_at',
 			'tenancy.orgs_revision',
-			'tenancy.erased_revision'
+			'tenancy.erased_revision',
+			'tenancy.full_orgs_revision',
+			'tenancy.full_erased_revision'
 		)`,
 	} {
 		if _, err := tx.ExecContext(ctx, query); err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strconv"
 	"time"
 )
 
@@ -11,6 +12,45 @@ import (
 // only remembers what it last applied. An org a complete full read did not list is held
 // offline (suspended, missing_since set, its lifecycle revision untouched) and never purged.
 // Only an explicit deletion purges.
+
+// TenancySyncState reads the cursors and durable cleanup queue in one primary query.
+func (c *chatStore) TenancySyncState(ctx context.Context) (map[string]string, []string, error) {
+	rows, err := c.store.db.QueryContext(ctx, `SELECT key, value FROM server_settings WHERE key IN (
+ 'tenancy.orgs_revision', 'tenancy.erased_revision', 'tenancy.full_orgs_revision', 'tenancy.full_erased_revision', 'tenancy.kyidentity_synced_at')
+ UNION ALL SELECT '', tenant_id FROM tenant_pending_revocations ORDER BY 1, 2`)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	settings := make(map[string]string)
+	var pending []string
+	for rows.Next() {
+		var key, value string
+		if err := rows.Scan(&key, &value); err != nil {
+			return nil, nil, err
+		}
+		if key == "" {
+			pending = append(pending, value)
+		} else {
+			settings[key] = value
+		}
+	}
+	return settings, pending, rows.Err()
+}
+
+// FinishTenancyFullSync clears daily progress atomically with the full-sync timestamp.
+func (c *chatStore) FinishTenancyFullSync(ctx context.Context, now time.Time) error {
+	stamp, now := strconv.FormatInt(now.Unix(), 10), now.UTC()
+	_, err := c.store.db.ExecContext(ctx, c.store.rebind(`INSERT INTO server_settings (key, value, updated_at) VALUES
+ ('tenancy.full_orgs_revision', '0', ?), ('tenancy.full_erased_revision', '0', ?),
+ ('tenancy.full_sync_at', ?, ?), ('tenancy.kyidentity_synced_at', ?, ?)
+ ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`), now, now, stamp, now, stamp, now)
+	return err
+}
+
+func (c *chatStore) MissingTenantIDs(ctx context.Context) ([]string, error) {
+	return c.ids(ctx, `SELECT id FROM tenants WHERE missing_since IS NOT NULL`)
+}
 
 // ActiveTenantIDs lists the active orgs (not the default tenant).
 func (c *chatStore) ActiveTenantIDs(ctx context.Context) ([]string, error) {

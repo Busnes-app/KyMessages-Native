@@ -170,15 +170,16 @@ func runServer() {
 		poolDone, syncDone, purgeDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
 		if cfg.Tenancy.IsMultiTenant() {
 			go poolLoop(ctx, srv.RefreshPool, gate, poolDone)
-			var fullTried time.Time // ticks run one at a time
+			var fullChecked time.Time // ticks run one at a time
 			go leasedLoop(ctx, "tenancy_sync", tenancyPollEvery, gate, func(rctx context.Context, _ func() bool) error {
-				// The daily full read may outlast a tick: hold the lease and the deadline longer.
-				// A failed one is retried at most every tenancyFullSyncTimeout, not every tick.
-				if time.Since(fullTried) >= tenancyFullSyncTimeout && srv.TenancyFullSyncDue(rctx) && gate(rctx, "tenancy_sync", tenancyFullSyncTimeout) {
-					fullTried = time.Now()
-					fctx, cancel := context.WithTimeout(ctx, tenancyFullSyncTimeout)
-					defer cancel()
-					return srv.SyncTenancy(fctx, true)
+				if time.Since(fullChecked) >= tenancyFullSyncTimeout {
+					fullChecked = time.Now()
+					// A full read may outlast a tick, so extend the lease and deadline together.
+					if srv.TenancyFullSyncDue(rctx) && gate(rctx, "tenancy_sync", tenancyFullSyncTimeout) {
+						fctx, cancel := context.WithTimeout(ctx, tenancyFullSyncTimeout)
+						defer cancel()
+						return srv.SyncTenancy(fctx, true)
+					}
 				}
 				return srv.SyncTenancy(rctx, false)
 			}, syncDone)
