@@ -168,7 +168,7 @@ describe('CallStage', () => {
       <CallStage snapshot={{ ...baseSnapshot, consent: 'relay' }} sfuAvailable={false} onToggleAudio={vi.fn()} onToggleVideo={vi.fn()}
         onToggleScreenShare={vi.fn()} onLeave={onLeave} onAllowWithoutE2EE={onAllow} />,
     );
-    expect(screen.getByRole('alertdialog').textContent).toContain('The relay could read its audio and video');
+    expect(screen.getByRole('alertdialog').textContent).toContain('Client Bob joined as a guest. Guests cannot be end-to-end encrypted yet, so on the relay server everyone');
   });
 
   it('renders Direct badge, 1:1 PiP tiles, fixed dock labels, and Hide IP toggle when SFU is available', () => {

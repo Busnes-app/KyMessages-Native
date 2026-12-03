@@ -373,7 +373,7 @@ When a 3rd participant joins an active 1:1 P2P call (or ICE fails / screen share
 | Mode | Media Transport Security | End-to-End Encryption |
 | :--- | :--- | :--- |
 | **`p2p_mesh`** | Direct **DTLS-SRTP** between peers | Inherently E2EE (neither `kymessages` nor LiveKit ever sees media packets). |
-| **`sfu_livekit`** | DTLS-SRTP to LiveKit SFU | **LiveKit `FrameCryptor` (SFrame-inspired AES-128-GCM)** via `RTCRtpScriptTransform` (Baseline in Chrome 141+, Safari 15.4+, Firefox 117+, plus native iOS/Android SDKs). |
+| **`sfu_livekit`** | DTLS-SRTP to LiveKit SFU | **LiveKit `FrameCryptor` (SFrame-inspired AES-GCM; 256-bit HKDF keys, see the E2EE design §7)** via `RTCRtpScriptTransform` (Baseline in Chrome 141+, Safari 15.4+, Firefox 117+, plus native iOS/Android SDKs). |
 
 **Zero-server-knowledge call key distribution:**
 - When a call starts (or escalates to SFU), the first active internal peer generates a 256-bit random `call_media_key` (with monotonic `key_index`).

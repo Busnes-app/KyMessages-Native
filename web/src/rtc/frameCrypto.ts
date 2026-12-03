@@ -1,73 +1,68 @@
-// Call frame encryption (E6, spec §7): every encoded audio/video frame to or from a member is
-// AES-256-GCM sealed under the sending participant's call key, inside the browser, before the
-// packetizer. Frame: clear codec header (authenticated) | ciphertext+tag | IV (12) | key index (1).
-// It fails closed: no send key means the frame is dropped, and a frame that does not open under
-// one of that peer's keys is dropped, never played.
+// Call frame encryption (E6, spec §7) in LiveKit's FrameCryptor format, so the web, Android's
+// built-in FrameCryptor and LiveKit SFU calls share one wire format. Every encoded frame to or from
+// a member is AES-256-GCM sealed under the sending participant's call key, before the packetizer:
+// clear codec header | ciphertext+tag | IV (12) | IV length (12) | key index. The clear header is
+// the AAD. It fails closed: no send key means the frame is dropped, and a frame that does not open
+// under one of that peer's keys is dropped, never played.
 
-/** HKDF info binding a raw 32-byte call key to frame encryption only. */
-export const FRAME_INFO = 'kymessages.call-frame.v1';
+/** LiveKit's ratchet salt, the HKDF salt of every frame key (`KeyProviderOptions.ratchetSalt`). */
+export const FRAME_SALT = 'LKFrameEncryptionKey';
+/** Key indexes are a sender's generation mod this (LiveKit's `keyringSize`). */
+export const KEY_RING = 16;
 const IV_BYTES = 12;
+const TAG_BYTES = 16;
 /** Keys kept per sender, so frames still in flight across a rotation open. */
 const KEPT = 4;
-const MAX_CLEAR = 10;
 
 export type Side = 'send' | 'recv';
 export type MediaKind = 'audio' | 'video';
 export interface FrameOptions { side: Side; peer: string; kind: MediaKind }
-interface EncodedFrame { data: ArrayBuffer; type?: string }
+interface EncodedFrame { data: ArrayBuffer; type?: string; getMetadata?: () => { mimeType?: string } }
 
-/** The AES-GCM key a raw call key derives (non-extractable; structured-clones into a worker). */
+/**
+ * The AES-GCM key a raw call key derives, as LiveKit does for key bytes: HKDF-SHA256 with salt
+ * FRAME_SALT and 128 zero bytes of info, 256 bits (non-extractable; structured-clones into a worker).
+ */
 export async function frameKey(raw: Uint8Array): Promise<CryptoKey> {
   if (raw.byteLength !== 32) throw new Error('A call key is 32 bytes');
   const base = await crypto.subtle.importKey('raw', raw as BufferSource, 'HKDF', false, ['deriveKey']);
   return crypto.subtle.deriveKey(
-    { name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(32), info: new TextEncoder().encode(FRAME_INFO) },
+    { name: 'HKDF', hash: 'SHA-256', salt: new TextEncoder().encode(FRAME_SALT), info: new Uint8Array(128) },
     base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'],
   );
 }
 
-// The codec bytes the packetizer and depacketizer read stay clear, as in LiveKit: a VP8 key
-// frame's 10-byte header, a delta frame's 3, and Opus's TOC byte. They are authenticated.
+// The codec bytes the packetizer and depacketizer read stay clear, as LiveKit's: a VP8 key frame's
+// 10-byte header, a delta frame's 3, an empty frame's none, and Opus's TOC byte.
 function clearBytes(kind: MediaKind, frame: EncodedFrame): number {
-  const n = kind === 'audio' ? 1 : frame.type === 'key' ? 10 : 3;
+  const n = kind === 'audio' ? 1 : frame.type === 'key' ? 10 : frame.type === 'empty' ? 0 : 3;
   return Math.min(n, frame.data.byteLength);
 }
 
-// The trailer names the clear length and key index; both are authenticated with the header.
-const aad = (header: Uint8Array, clear: number, index: number) => {
-  const a = new Uint8Array(header.byteLength + 2);
-  a.set(header, 0);
-  a[header.byteLength] = clear;
-  a[header.byteLength + 1] = index;
-  return a;
-};
-
-export async function sealFrame(key: CryptoKey, index: number, data: ArrayBuffer, clear: number): Promise<ArrayBuffer> {
+/** `iv` is for test vectors only: a frame's IV is otherwise random. */
+export async function sealFrame(key: CryptoKey, index: number, data: ArrayBuffer, clear: number, iv = crypto.getRandomValues(new Uint8Array(IV_BYTES))): Promise<ArrayBuffer> {
   const bytes = new Uint8Array(data);
-  const iv = crypto.getRandomValues(new Uint8Array(IV_BYTES));
   const header = bytes.slice(0, clear);
-  const sealed = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad(header, clear, index & 0xff) }, key, bytes.subarray(clear)));
+  const sealed = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv as BufferSource, additionalData: header }, key, bytes.subarray(clear)));
   const out = new Uint8Array(clear + sealed.byteLength + IV_BYTES + 2);
   out.set(header, 0);
   out.set(sealed, clear);
   out.set(iv, clear + sealed.byteLength);
-  out[out.byteLength - 2] = clear;
-  out[out.byteLength - 1] = index & 0xff;
+  out[out.byteLength - 2] = IV_BYTES;
+  out[out.byteLength - 1] = index % KEY_RING;
   return out.buffer;
 }
 
 /** The frame's plaintext, or undefined when it does not open under the key its index names. */
-export async function openFrame(keyFor: (index: number) => CryptoKey | undefined, data: ArrayBuffer): Promise<ArrayBuffer | undefined> {
+export async function openFrame(keyFor: (index: number) => CryptoKey | undefined, data: ArrayBuffer, clear: number): Promise<ArrayBuffer | undefined> {
   const bytes = new Uint8Array(data);
-  const index = bytes[bytes.byteLength - 1];
-  const clear = bytes[bytes.byteLength - 2];
-  if (bytes.byteLength < 16 + IV_BYTES + 2 || clear > MAX_CLEAR || bytes.byteLength < clear + 16 + IV_BYTES + 2) return undefined;
-  const key = keyFor(index);
+  if (bytes.byteLength < clear + TAG_BYTES + IV_BYTES + 2 || bytes[bytes.byteLength - 2] !== IV_BYTES) return undefined;
+  const key = keyFor(bytes[bytes.byteLength - 1]);
   if (!key) return undefined;
   const end = bytes.byteLength - 2 - IV_BYTES;
   try {
     const plain = new Uint8Array(await crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv: bytes.slice(end, end + IV_BYTES), additionalData: aad(bytes.slice(0, clear), clear, index) },
+      { name: 'AES-GCM', iv: bytes.slice(end, end + IV_BYTES), additionalData: bytes.slice(0, clear) },
       key, bytes.subarray(clear, end),
     ));
     const out = new Uint8Array(clear + plain.byteLength);
@@ -85,7 +80,7 @@ export class FrameCipher {
   private readonly peers = new Map<string, Map<number, CryptoKey>>();
 
   setSendKey(index: number, key: CryptoKey): void {
-    this.send = { index: index & 0xff, key };
+    this.send = { index: index % KEY_RING, key };
   }
 
   /** No frame is sent until the next send key. */
@@ -95,8 +90,8 @@ export class FrameCipher {
 
   setPeerKey(peer: string, index: number, key: CryptoKey): void {
     const keys = this.peers.get(peer) ?? new Map<number, CryptoKey>();
-    keys.delete(index & 0xff);
-    keys.set(index & 0xff, key);
+    keys.delete(index % KEY_RING);
+    keys.set(index % KEY_RING, key);
     while (keys.size > KEPT) keys.delete(keys.keys().next().value as number);
     this.peers.set(peer, keys);
   }
@@ -106,6 +101,11 @@ export class FrameCipher {
   }
 
   async transform(opts: FrameOptions, frame: EncodedFrame): Promise<EncodedFrame | undefined> {
+    // An empty frame (DTX) carries nothing and passes as it is, as in LiveKit.
+    if (frame.data.byteLength === 0) return frame;
+    // The clear header sizes are VP8's: other video codecs are refused, never sent or played.
+    const mime = frame.getMetadata?.().mimeType;
+    if (opts.kind === 'video' && mime && !/^video\/vp8$/i.test(mime)) return undefined;
     if (opts.side === 'send') {
       const s = this.send;
       if (!s) return undefined;
@@ -113,7 +113,7 @@ export class FrameCipher {
       return frame;
     }
     const keys = this.peers.get(opts.peer);
-    const plain = await openFrame((i) => keys?.get(i), frame.data);
+    const plain = await openFrame((i) => keys?.get(i), frame.data, clearBytes(opts.kind, frame));
     if (!plain) return undefined;
     frame.data = plain;
     return frame;

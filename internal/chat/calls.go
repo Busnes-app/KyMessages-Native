@@ -31,10 +31,11 @@ var (
 	ErrCallSeatLost = errors.New("call seat ended while joining")
 	// ErrCallNotActive is returned when operating on a room without an active call.
 	ErrCallNotActive = errors.New("no active call in this room")
-	// ErrCallFull is returned when a hosted call is already at its P2P limit (KM-1, until the
-	// SFU carries encrypted media).
+	// ErrCallFull is returned when a hosted call with a guest is already at its P2P limit (KM-1:
+	// with a guest, the SFU carries media it could read).
 	ErrCallFull = errors.New("call is at its participant limit")
-	// ErrEscalationRefused is returned when a member asks to move a hosted call to the relay.
+	// ErrEscalationRefused is returned when a member asks to move a hosted call with a guest to
+	// the relay.
 	ErrEscalationRefused = errors.New("hosted calls are not moved to the relay on request")
 )
 
@@ -550,12 +551,20 @@ func (m *CallManager) Leave(ctx context.Context, roomID, userID string) {
 // ForceEscalate escalates the active call in roomID to LiveKit SFU (e.g. ICE failure or
 // user-requested escalation). Sets SFUSticky=true when reason is "ice_failed".
 func (m *CallManager) ForceEscalate(ctx context.Context, roomID, userID, reason string) (*CallStatePayload, error) {
-	if m.routing != nil {
-		// Hosted: a member's request never moves everyone's media to the relay (KM-1).
-		return nil, ErrEscalationRefused
-	}
 	if reason == "" {
 		reason = "manual"
+	}
+	if m.routing != nil {
+		// Hosted: members' SFU calls are end-to-end encrypted (E6 PR 2), but with a guest the
+		// relay could read everyone's media, and a request never moves it there (KM-1).
+		m.mu.Lock()
+		c := m.calls[roomID]
+		guest := c != nil && hasGuest(c.peers)
+		m.mu.Unlock()
+		if guest {
+			return nil, ErrEscalationRefused
+		}
+		return m.escalateOwned(ctx, roomID, userID, reason)
 	}
 	m.mu.Lock()
 	c := m.calls[roomID]
@@ -943,17 +952,27 @@ func evaluateCallMode(tenant store.Tenant, sfuSticky bool, peers map[string]*cal
 	return mode, reason, strictSFU
 }
 
-// callMode is evaluateCallMode, except for hosted (room-routed) calls: until E6 PR 2 puts frame
-// encryption through the SFU, the P2P budget is a cap enforced at join (joinOwned), never a reason
-// to move media to the relay, and an ICE failure never pins a call there.
+// callMode is evaluateCallMode, except for hosted (room-routed) calls with a guest: members' SFU
+// calls are end-to-end encrypted (E6 PR 2), but a guest has no call key, so with one the relay
+// could read everyone's media. Then the P2P budget is a cap enforced at join (joinOwned), never a
+// reason to move media to the relay, and an ICE failure never pins a call there.
 func (m *CallManager) callMode(tenant store.Tenant, sfuSticky bool, peers map[string]*callPeer) (mode, reason string, strictSFU bool) {
-	if m.routing == nil {
+	if m.routing == nil || !hasGuest(peers) {
 		return evaluateCallMode(tenant, sfuSticky, peers)
 	}
 	if mode, reason, strictSFU = policyCallMode(tenant, false, peers); mode != "" {
 		return mode, reason, strictSFU
 	}
 	return store.CallModeP2PMesh, "within_p2p_budget", false
+}
+
+func hasGuest(peers map[string]*callPeer) bool {
+	for _, p := range peers {
+		if p.IsGuest {
+			return true
+		}
+	}
+	return false
 }
 
 // policyCallMode is the SFU a policy, privacy choice or ICE failure requires, else mode "".

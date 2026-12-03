@@ -238,7 +238,7 @@ func (s *Server) handleCallEscalate(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, store.ErrForbidden):
 		s.writeError(w, http.StatusForbidden, "Join the call before escalating")
 	case errors.Is(err, chat.ErrEscalationRefused):
-		s.writeJSON(w, http.StatusConflict, map[string]string{"error": "This call stays end-to-end encrypted", "code": "escalation_refused"})
+		s.writeJSON(w, http.StatusConflict, map[string]string{"error": "A guest is in this call, so it stays off the relay", "code": "escalation_refused"})
 	case errors.Is(err, chat.ErrSFUUnavailable):
 		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{
 			"error": "LiveKit SFU is not configured on this server",

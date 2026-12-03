@@ -1,7 +1,7 @@
 import 'fake-indexeddb/auto';
 import { readFileSync } from 'node:fs';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { CryptoEngine, NotVerified, type CallKey } from './engine';
+import { CALL_KEY_TYPE, CryptoEngine, NotVerified, OLD_CALL_CLIENT, type CallKey } from './engine';
 import { FakeKeyServer } from './fakeKeyServer';
 import { loadCryptoSync } from './index';
 import { deleteCryptoStores, openCryptoStore } from './store';
@@ -98,9 +98,9 @@ describe('call keys over Olm', () => {
   });
 });
 
-// KM-1 (H1): a call key travels only as kymessages.call_key.v2, sealed to the recipient device's
+// KM-1 (H1): a call key travels only as kymessages.call_key.v3 (v2 before E6 PR 2), sealed to the recipient device's
 // X-Wing key inside Olm and bound to both ends, the room, the call and the generation.
-describe('post-quantum call keys (call_key.v2)', () => {
+describe('post-quantum call keys (call_key.v3)', () => {
   it('seals the key to the recipient’s X-Wing key: its Olm keys alone do not open it', async () => {
     const server = new FakeKeyServer();
     const [alice] = await firstDevice(server, 'u_alice');
@@ -134,7 +134,7 @@ describe('post-quantum call keys (call_key.v2)', () => {
     const stringify = JSON.stringify;
     vi.spyOn(JSON, 'stringify').mockImplementation((v: unknown, ...rest: unknown[]) => {
       const p = v as { type?: string; content?: Record<string, unknown> };
-      if (p?.type === 'kymessages.call_key.v2' && p.content) {
+      if (p?.type === 'kymessages.call_key.v3' && p.content) {
         const { sealed_key: _, ...content } = p.content;
         v = { ...p, type: 'kymessages.call_key.v1', content: { ...content, key: key(3).key } };
       }
@@ -143,6 +143,22 @@ describe('post-quantum call keys (call_key.v2)', () => {
     const sealed = await alice.sealCallKey(to(bob), key(3));
     vi.mocked(JSON.stringify).mockRestore();
     await expect(bob.openCallKey('u_alice', sealed!)).rejects.toThrow(/addressed elsewhere/);
+  });
+
+  // E6 PR 2: v2 keys are for PR 1's frame format. Refused with a reason the call screen shows.
+  it('refuses a PR 1 client\'s call_key.v2, saying it needs updating', async () => {
+    const server = new FakeKeyServer();
+    const [alice] = await firstDevice(server, 'u_alice');
+    const [bob] = await firstDevice(server, 'u_bob');
+    const stringify = JSON.stringify;
+    vi.spyOn(JSON, 'stringify').mockImplementation((v: unknown, ...rest: unknown[]) => {
+      const p = v as { type?: string };
+      if (p?.type === CALL_KEY_TYPE) v = { ...p, type: 'kymessages.call_key.v2' };
+      return stringify(v, ...(rest as [undefined]));
+    });
+    const sealed = await alice.sealCallKey(to(bob), key(3));
+    vi.mocked(JSON.stringify).mockRestore();
+    await expect(bob.openCallKey('u_alice', sealed!)).rejects.toThrow(OLD_CALL_CLIENT);
   });
 
   it('refuses a key sealed for another call, generation or room', async () => {

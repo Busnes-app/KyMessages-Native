@@ -23,10 +23,12 @@ export { Conflict } from './records';
 
 export const ROOM_KEY_TYPE = 'kymessages.room_key.v1';
 /**
- * A participant's call key over Olm (§7); never mailed, never a room key. v2 only (KM-1): the key
- * is sealed to the recipient device's X-Wing key inside Olm, and nothing else is sent or taken.
+ * A participant's call key over Olm (§7); never mailed, never a room key. Sealed to the recipient
+ * device's X-Wing key inside Olm (KM-1), and nothing else is sent or taken. v3 names the frame
+ * format too (LiveKit's, E6 PR 2): a v2 key is for PR 1's format, which this client cannot read.
  */
-export const CALL_KEY_TYPE = 'kymessages.call_key.v2';
+export const CALL_KEY_TYPE = 'kymessages.call_key.v3';
+export const OLD_CALL_CLIENT = 'Someone in this call has an older KyMessages, so you cannot hear or see each other. They need to update or reload it.';
 const CALL_KEY = /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]$/;
 /** The Olm payload for a device with an X-Wing key (E7): the session key sealed to that key. */
 export const ROOM_KEY_TYPE_V2 = 'kymessages.room_key.v2';
@@ -830,6 +832,7 @@ export class CryptoEngine {
       const { plaintext, preKey, writes } = await this.olmDecrypt(sender.curve25519, c.type, c.body);
       await this.store.write(writes);
       const p = parseJSON(plaintext);
+      if (isObj(p) && p.type === 'kymessages.call_key.v2') throw new Error(OLD_CALL_CLIENT);
       if (
         !isObj(p) || p.type !== CALL_KEY_TYPE ||
         p.sender_user_id !== sender.user_id || p.sender_device_id !== sender.device_id || p.sender_ed25519 !== sender.ed25519 ||

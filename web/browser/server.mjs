@@ -22,6 +22,11 @@ const env = {
   // A throwaway server reaches no push relay, whatever the host shell sets.
   KY_PUSH_ENABLED: 'false', PUSH_RELAY_URL: '', APNS_RELAY_URL: '',
 };
+// calls.spec.mjs's SFU call: a LiveKit server with the fixture key below (`--keys 'browserkey: …'`), when
+// the run has one (CI starts it).
+if (process.env.KY_BROWSER_LIVEKIT_URL) {
+  Object.assign(env, { KY_LIVEKIT_URL: process.env.KY_BROWSER_LIVEKIT_URL, KY_LIVEKIT_API_KEY: 'browserkey', KY_LIVEKIT_API_SECRET: 'browser-livekit-fixture-secret-0123456789' });
+}
 // A disposable IdP exposes the same discovery and authenticated domain endpoints as KyIdentity.
 const issuerPort = Number(port) + 1;
 const issuer = `http://127.0.0.1:${issuerPort}`;

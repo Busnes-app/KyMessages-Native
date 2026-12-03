@@ -236,7 +236,7 @@ func (m *CallManager) joinOwned(ctx context.Context, req JoinCallRequest) (respo
 	}
 	candidate[peerID] = peer
 	mode, reason, strict := m.callMode(*tenant, c.session.SFUSticky, candidate)
-	full := previous == nil && overP2PBudget(*tenant, candidate) != ""
+	full := previous == nil && hasGuest(candidate) && overP2PBudget(*tenant, candidate) != ""
 	session := c.session
 	m.mu.Unlock()
 	if full {
@@ -639,7 +639,16 @@ func (m *CallManager) handleOwnedFrame(ctx context.Context, user string, frame C
 		}
 		_ = m.hub.PublishUser(ctx, to.UserID, Event{Type: EventCallSignal, RoomID: frame.RoomID, UserID: to.UserID, SessionHash: to.sessionHash, Data: MustMarshalData(CallSignalPayload{CallID: c.session.ID, RoomID: frame.RoomID, FromPeerID: from.PeerID, ToPeerID: to.PeerID, Kind: frame.Kind, Data: frame.Data})})
 	case ClientFrameCallICEFailed:
-		// Hosted: one member's network never moves everyone's media to the relay (KM-1).
+		// Hosted: with a guest, one member's network never moves everyone's media to the relay
+		// (KM-1); members alone go there end-to-end encrypted.
+		m.mu.Lock()
+		guest := hasGuest(c.peers)
+		m.mu.Unlock()
+		if !guest {
+			unlock()
+			unlock = nil
+			_, _ = m.escalateOwned(ctx, frame.RoomID, user, "ice_failed")
+		}
 	case ClientFrameCallMigrated:
 		m.mu.Lock()
 		if p := c.peers[from.PeerID]; p != nil && frame.Epoch == c.session.Epoch {

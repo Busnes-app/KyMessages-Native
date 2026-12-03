@@ -39,8 +39,63 @@ function onlyVP8(t: RTCRtpTransceiver): void {
   if (keep.some((c) => /vp8$/i.test(c.mimeType))) t.setCodecPreferences(keep);
 }
 
+/** Where a call's keys in force go: the P2P frame worker, and LiveKit's while on the SFU. */
+export interface KeySink {
+  setSendKey(index: number, raw: Uint8Array): Promise<void>;
+  /** Nothing readable is sent until the next setSendKey. */
+  suspendSend(): void;
+  setPeerKey(peer: string, index: number, raw: Uint8Array): Promise<void>;
+  dropPeer(peer: string): void;
+}
+
+/**
+ * Hands every key change to each sink, and keeps the keys in force (our send key, each peer's
+ * newest) so a sink added later (the SFU's, at connect) gets them first. Sinks take each change
+ * synchronously, so a later cut always wins over an earlier install.
+ */
+export class KeyFanout implements KeySink {
+  private send: [number, Uint8Array] | undefined;
+  private readonly peers = new Map<string, [number, Uint8Array]>();
+  private readonly sinks = new Set<KeySink>();
+
+  constructor(first: KeySink) {
+    this.sinks.add(first);
+  }
+
+  attach(sink: KeySink): Promise<void> {
+    this.sinks.add(sink);
+    const done = [...this.peers].map(([peer, [i, raw]]) => sink.setPeerKey(peer, i, raw));
+    if (this.send) done.push(sink.setSendKey(...this.send));
+    return Promise.all(done).then(() => undefined);
+  }
+
+  detach(sink: KeySink): void {
+    this.sinks.delete(sink);
+  }
+
+  setSendKey(index: number, raw: Uint8Array): Promise<void> {
+    this.send = [index, raw];
+    return Promise.all([...this.sinks].map((s) => s.setSendKey(index, raw))).then(() => undefined);
+  }
+
+  suspendSend(): void {
+    this.send = undefined;
+    for (const s of this.sinks) s.suspendSend();
+  }
+
+  setPeerKey(peer: string, index: number, raw: Uint8Array): Promise<void> {
+    this.peers.set(peer, [index, raw]);
+    return Promise.all([...this.sinks].map((s) => s.setPeerKey(peer, index, raw))).then(() => undefined);
+  }
+
+  dropPeer(peer: string): void {
+    this.peers.delete(peer);
+    for (const s of this.sinks) s.dropPeer(peer);
+  }
+}
+
 /** Frame transforms for one call's peer connections, in a worker where the browser allows. */
-export class CallFrames {
+export class CallFrames implements KeySink {
   private readonly worker: Worker | undefined;
   private readonly local: FrameCipher | undefined;
   private readonly attached = new WeakSet<object>();
@@ -184,7 +239,7 @@ export class CallKeys {
     readonly callId: string,
     private readonly roomId: string,
     private readonly crypto: CallCrypto,
-    private readonly frames: Pick<CallFrames, 'setSendKey' | 'suspendSend' | 'setPeerKey' | 'dropPeer'>,
+    private readonly frames: KeySink,
     private readonly signal: (peer: string, data: Wire) => void,
     private readonly onError: (e: unknown) => void,
   ) {}

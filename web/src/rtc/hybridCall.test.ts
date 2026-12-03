@@ -3,11 +3,12 @@ import type { ChatSocket } from '../chat/client';
 import { parseCallJoinResponse, parseWsEvent, type CallJoinResponse } from '../chat/types';
 import { HybridCallController } from './hybridCall';
 
-const { mockRoomInstances, mockDisconnect, mockPublishTrack, mockConnect } = vi.hoisted(() => ({
-  mockRoomInstances: [] as Array<{ opts: unknown }>,
+const { mockRoomInstances, mockDisconnect, mockPublishTrack, mockConnect, mockSetE2EE } = vi.hoisted(() => ({
+  mockRoomInstances: [] as Array<{ opts: { encryption?: { keyProvider: { set: Array<[unknown, string, number]> } } } }>,
   mockDisconnect: vi.fn(),
   mockPublishTrack: vi.fn(),
   mockConnect: vi.fn(),
+  mockSetE2EE: vi.fn(),
 }));
 
 vi.mock('livekit-client', () => {
@@ -18,14 +19,23 @@ vi.mock('livekit-client', () => {
       unpublishTrack: vi.fn().mockResolvedValue(undefined),
       trackPublications: new Map(),
     };
-    constructor(opts: unknown) {
+    constructor(opts: (typeof mockRoomInstances)[number]['opts']) {
       mockRoomInstances.push({ opts });
     }
     on = vi.fn();
     connect = mockConnect;
     disconnect = mockDisconnect;
+    setE2EEEnabled = mockSetE2EE;
+  }
+  // The keys our provider hands LiveKit, by identity and index.
+  class BaseKeyProvider {
+    set: Array<[unknown, string, number]> = [];
+    constructor(public options: unknown) {}
+    protected onSetEncryptionKey(key: unknown, id: string, index: number) { this.set.push([key, id, index]); }
+    getKeys(): unknown[] { return ['stored']; }
   }
   return {
+    BaseKeyProvider,
     Room: MockRoom,
     RoomEvent: {
       TrackSubscribed: 'trackSubscribed',
@@ -457,7 +467,7 @@ describe('HybridCallController SFU/P2P handoff', () => {
     vi.stubGlobal('RTCPeerConnection', PeerConnection);
     vi.stubGlobal('MediaStream', EmptyStream);
     const sendCallSignal = vi.fn();
-    const socket = { sendCallSignal } as unknown as ChatSocket;
+    const socket = { sendCallSignal, sendCallMigrated: vi.fn() } as unknown as ChatSocket;
     const self = { peer_id: 'a-offerer', user_id: 'local', display_name: 'Local', is_guest: false,
       audio: false, video: false, screen_share: false, protect_ip: false, joined_at: 1 };
     const remote = { ...self, peer_id: 'z-answerer', user_id: 'remote' };
@@ -658,6 +668,7 @@ describe('HybridCallController call encryption (E6)', () => {
     mockDisconnect.mockReset().mockResolvedValue(undefined);
     mockPublishTrack.mockReset().mockResolvedValue(undefined);
     mockConnect.mockReset().mockResolvedValue(undefined);
+    mockSetE2EE.mockReset().mockResolvedValue(undefined);
   });
 
   afterEach(() => {
@@ -699,7 +710,7 @@ describe('HybridCallController call encryption (E6)', () => {
     vi.stubGlobal('RTCSessionDescription', class { constructor(d: RTCSessionDescriptionInit) { Object.assign(this, d); } });
     vi.stubGlobal('MediaStream', class { getTracks() { return []; } getAudioTracks() { return []; } getVideoTracks() { return []; } });
     const sendCallSignal = vi.fn();
-    const socket = { sendCallSignal } as unknown as ChatSocket;
+    const socket = { sendCallSignal, sendCallMigrated: vi.fn() } as unknown as ChatSocket;
     const peer = { user_id: 'local', display_name: 'Local', is_guest: false, audio: false, video: false, screen_share: false, protect_ip: false, joined_at: 1 };
     const self = { ...peer, peer_id: 'a-self' };
     const bob = { ...peer, peer_id: 'z-bob', user_id: 'u_bob' };
@@ -791,53 +802,76 @@ describe('HybridCallController call encryption (E6)', () => {
     t.controller.dispose();
   });
 
-  // KM-1: a member's call never goes to the relay, which can read it, unless its user agrees.
-  it('holds a relay migration until the user agrees for this call', async () => {
+  // E6 PR 2: a member-only call goes to the SFU end to end encrypted, with our call keys, and asks nothing.
+  it('takes a member-only call to the relay frame-encrypted, without asking', async () => {
     const t = setup();
     const peers = t.response.peers.filter((p) => !p.is_guest);
     await t.controller.start({ ...t.response, peers }, { audio: false, video: false, protectIp: false });
     await new Promise((r) => setTimeout(r, 0));
     expect(t.snapshots.at(-1)?.encryption).toBe('e2ee');
     await t.controller.handleMigrate({ call_id: 'c', room_id: 'r', epoch: 2, target_mode: 'sfu_livekit', livekit_url: 'wss://lk.example.test', livekit_token: 'tok' });
-    expect(mockConnect).not.toHaveBeenCalled();
-    expect(mockRoomInstances).toHaveLength(0);
-    expect(t.PeerConnection.instances[0].close).not.toHaveBeenCalled();
-    expect(t.snapshots.at(-1)).toMatchObject({ mode: 'p2p_mesh', encryption: 'e2ee', consent: 'relay' });
-    let connected: () => void = () => undefined;
-    mockConnect.mockImplementationOnce(() => new Promise<void>((r) => { connected = r; }));
-    const allowed = t.controller.allowWithoutE2EE();
     await new Promise((r) => setTimeout(r, 0));
-    // Publishing follows connect; the snapshot already says the relay can read the media.
     expect(mockConnect).toHaveBeenCalledWith('wss://lk.example.test', 'tok');
-    expect(t.snapshots.at(-1)?.encryption).toBe('relay');
-    connected();
-    await allowed;
-    expect(t.snapshots.at(-1)).toMatchObject({ mode: 'sfu_livekit', encryption: 'relay' });
+    const provider = mockRoomInstances[0].opts.encryption!.keyProvider;
+    // Encryption is on before the connection (and so before anything is published).
+    expect(mockSetE2EE).toHaveBeenCalledWith(true);
+    expect(mockSetE2EE.mock.invocationCallOrder[0]).toBeLessThan(mockConnect.mock.invocationCallOrder[0]);
+    // Our own send key, under our peer ID, at generation mod 16; and no stored key is ever replayed.
+    expect(provider.set.some(([, id]) => id === 'a-self')).toBe(true);
+    expect((provider as unknown as { getKeys(): unknown[] }).getKeys()).toEqual([]);
+    expect(t.snapshots.at(-1)).toMatchObject({ mode: 'sfu_livekit', encryption: 'e2ee' });
     expect(t.snapshots.at(-1)?.consent).toBeUndefined();
     t.controller.dispose();
   });
 
-  it('holds a call that starts on the relay', async () => {
+  // KM-1: with a guest (no call keys yet), the relay carries everyone's media without frame
+  // encryption, so it is held until the user agrees for this call.
+  it('holds a call with a guest that starts on the relay, then connects without frame encryption', async () => {
     const t = setup();
-    const peers = t.response.peers.filter((p) => !p.is_guest);
-    const sfu = { ...t.response, peers, mode: 'sfu_livekit' as const, livekit_url: 'wss://lk.example.test', livekit_token: 'tok' };
+    const sfu = { ...t.response, mode: 'sfu_livekit' as const, livekit_url: 'wss://lk.example.test', livekit_token: 'tok' };
     await t.controller.start(sfu, { audio: false, video: false, protectIp: false });
     expect(mockConnect).not.toHaveBeenCalled();
     expect(t.snapshots.at(-1)?.consent).toBe('relay');
     await t.controller.allowWithoutE2EE();
     expect(mockConnect).toHaveBeenCalledTimes(1);
+    expect(mockRoomInstances[0].opts.encryption).toBeUndefined();
+    expect(t.snapshots.at(-1)).toMatchObject({ encryption: 'relay' });
     expect(t.snapshots.at(-1)?.consent).toBeUndefined();
     t.controller.dispose();
   });
 
-  it('ends a relayed call when the server replaces its call ID', async () => {
+  it('asks before dropping frame encryption when a guest joins, and takes it back when they leave', async () => {
     const t = setup();
-    const peers = t.response.peers.filter((p) => !p.is_guest);
-    const sfu = { ...t.response, peers, mode: 'sfu_livekit' as const, livekit_url: 'wss://lk.example.test', livekit_token: 'tok' };
+    const members = t.response.peers.filter((p) => !p.is_guest);
+    const sfu = { ...t.response, peers: members, mode: 'sfu_livekit' as const, livekit_url: 'wss://lk.example.test', livekit_token: 'tok' };
+    await t.controller.start(sfu, { audio: false, video: false, protectIp: false });
+    expect(mockRoomInstances).toHaveLength(1);
+    const state = (peers: typeof members) => ({ call_id: 'c', room_id: 'r', mode: 'sfu_livekit' as const, epoch: 1, sfu_sticky: false, active: true, peers });
+    t.controller.handleCallState(state(t.response.peers));
+    await new Promise((r) => setTimeout(r, 0));
+    // Still encrypted: the guest gets nothing it can read until the user agrees.
+    expect(mockRoomInstances).toHaveLength(1);
+    expect(t.snapshots.at(-1)).toMatchObject({ encryption: 'e2ee', consent: 'relay' });
+    await t.controller.allowWithoutE2EE();
+    expect(mockRoomInstances).toHaveLength(2);
+    expect(mockRoomInstances[1].opts.encryption).toBeUndefined();
+    expect(t.snapshots.at(-1)).toMatchObject({ encryption: 'relay' });
+    t.controller.handleCallState(state(members));
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(mockRoomInstances).toHaveLength(3);
+    expect(mockRoomInstances[2].opts.encryption).toBeDefined();
+    expect(t.snapshots.at(-1)?.encryption).toBe('e2ee');
+    t.controller.dispose();
+  });
+
+  it('ends a relayed call without frame encryption when the server replaces its call ID', async () => {
+    const t = setup();
+    const sfu = { ...t.response, mode: 'sfu_livekit' as const, livekit_url: 'wss://lk.example.test', livekit_token: 'tok' };
     await t.controller.start(sfu, { audio: false, video: false, protectIp: false });
     await t.controller.allowWithoutE2EE();
     expect(mockConnect).toHaveBeenCalledTimes(1);
-    t.controller.handleCallState({ call_id: 'c2', room_id: 'r', mode: 'sfu_livekit', epoch: 1, sfu_sticky: false, active: true, peers });
+    t.controller.handleCallState({ call_id: 'c2', room_id: 'r', mode: 'sfu_livekit', epoch: 1, sfu_sticky: false, active: true, peers: t.response.peers });
     await new Promise((r) => setTimeout(r, 0));
     expect(mockDisconnect).toHaveBeenCalled();
     // Ended: the new call's answer can never come from the old one.
@@ -846,10 +880,26 @@ describe('HybridCallController call encryption (E6)', () => {
     expect(t.ended).toHaveBeenCalledTimes(1);
   });
 
-  it('publishes nothing when the call ID changes while the relay connects', async () => {
+  it('keeps a frame-encrypted relay across a new call ID, under the new call\'s keys', async () => {
     const t = setup();
     const peers = t.response.peers.filter((p) => !p.is_guest);
     const sfu = { ...t.response, peers, mode: 'sfu_livekit' as const, livekit_url: 'wss://lk.example.test', livekit_token: 'tok' };
+    await t.controller.start(sfu, { audio: false, video: false, protectIp: false });
+    const provider = mockRoomInstances[0].opts.encryption!.keyProvider;
+    const before = provider.set.length;
+    t.controller.handleCallState({ call_id: 'c2', room_id: 'r', mode: 'sfu_livekit', epoch: 1, sfu_sticky: false, active: true, peers });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(t.ended).not.toHaveBeenCalled();
+    expect(mockDisconnect).not.toHaveBeenCalled();
+    // The old call's keys are cut (our sending and bob's slots) and the new call's go in.
+    expect(provider.set.length).toBeGreaterThan(before);
+    expect(t.sendCallSignal.mock.calls.filter((c) => c[3] === 'e2ee_key').map((c) => c[1])).toContain('c2');
+    t.controller.dispose();
+  });
+
+  it('publishes nothing when the call ID changes while the relay connects', async () => {
+    const t = setup();
+    const sfu = { ...t.response, mode: 'sfu_livekit' as const, livekit_url: 'wss://lk.example.test', livekit_token: 'tok' };
     const stream = makeFakeStream([makeFakeTrack('audio')]);
     const devices = navigator.mediaDevices;
     Object.defineProperty(navigator, 'mediaDevices', { value: { getUserMedia: vi.fn(async () => stream) }, configurable: true });
@@ -858,7 +908,7 @@ describe('HybridCallController call encryption (E6)', () => {
     const ctl = t.controller as unknown as { connectLiveKitFor: (...a: unknown[]) => Promise<void> };
     const real = ctl.connectLiveKitFor.bind(ctl);
     ctl.connectLiveKitFor = (...a: unknown[]) => {
-      t.controller.handleCallState({ call_id: 'c2', room_id: 'r', mode: 'sfu_livekit', epoch: 1, sfu_sticky: false, active: true, peers });
+      t.controller.handleCallState({ call_id: 'c2', room_id: 'r', mode: 'sfu_livekit', epoch: 1, sfu_sticky: false, active: true, peers: t.response.peers });
       return real(...a);
     };
     await t.controller.allowWithoutE2EE();
@@ -885,12 +935,11 @@ describe('HybridCallController call encryption (E6)', () => {
 
   it('never runs an answer for a call that has since been replaced', async () => {
     const t = setup();
-    const peers = t.response.peers.filter((p) => !p.is_guest);
-    const sfu = { ...t.response, peers, mode: 'sfu_livekit' as const, livekit_url: 'wss://lk.example.test', livekit_token: 'tok' };
+    const sfu = { ...t.response, mode: 'sfu_livekit' as const, livekit_url: 'wss://lk.example.test', livekit_token: 'tok' };
     await t.controller.start(sfu, { audio: false, video: false, protectIp: false });
     const allowed = t.controller.allowWithoutE2EE();
     // The server replaces the call before the queued answer runs.
-    t.controller.handleCallState({ call_id: 'c2', room_id: 'r', mode: 'sfu_livekit', epoch: 1, sfu_sticky: false, active: true, peers });
+    t.controller.handleCallState({ call_id: 'c2', room_id: 'r', mode: 'sfu_livekit', epoch: 1, sfu_sticky: false, active: true, peers: t.response.peers });
     await allowed;
     expect(mockConnect).not.toHaveBeenCalled();
     expect(t.snapshots.at(-1)?.consent).toBe('relay');
