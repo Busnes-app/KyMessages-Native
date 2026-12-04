@@ -865,6 +865,72 @@ describe('HybridCallController call encryption (E6)', () => {
     t.controller.dispose();
   });
 
+  it('never connects without frame encryption when a guest joins while the relay step is under way', async () => {
+    const t = setup();
+    const members = t.response.peers.filter((p) => !p.is_guest);
+    await t.controller.start({ ...t.response, peers: members }, { audio: false, video: false, protectIp: false });
+    await new Promise((r) => setTimeout(r, 0));
+    const [toBob] = t.PeerConnection.instances;
+    // The member-only step was allowed encrypted; a guest arrives before the connection is chosen.
+    const ctl = t.controller as unknown as { connectLiveKitFor: (...a: unknown[]) => Promise<void> };
+    const real = ctl.connectLiveKitFor.bind(ctl);
+    let raced = false;
+    ctl.connectLiveKitFor = (...a: unknown[]) => {
+      if (!raced) t.controller.handleCallState({ call_id: 'c', room_id: 'r', mode: 'p2p_mesh', epoch: 1, sfu_sticky: false, active: true, peers: t.response.peers });
+      raced = true;
+      return real(...a);
+    };
+    await t.controller.handleMigrate({ call_id: 'c', room_id: 'r', epoch: 2, target_mode: 'sfu_livekit', livekit_url: 'wss://lk.example.test', livekit_token: 'tok' });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(mockRoomInstances).toHaveLength(0);
+    expect(mockConnect).not.toHaveBeenCalled();
+    // The direct links stay up while the user decides.
+    expect(toBob.close).not.toHaveBeenCalled();
+    expect(t.snapshots.at(-1)).toMatchObject({ mode: 'p2p_mesh', consent: 'relay' });
+    await t.controller.allowWithoutE2EE();
+    expect(mockRoomInstances).toHaveLength(1);
+    expect(mockRoomInstances[0].opts.encryption).toBeUndefined();
+    expect(t.snapshots.at(-1)).toMatchObject({ mode: 'sfu_livekit', encryption: 'relay' });
+    t.controller.dispose();
+  });
+
+  it('stops asking when the guest leaves before the user answers, and keeps the encrypted relay', async () => {
+    const t = setup();
+    const members = t.response.peers.filter((p) => !p.is_guest);
+    const sfu = { ...t.response, peers: members, mode: 'sfu_livekit' as const, livekit_url: 'wss://lk.example.test', livekit_token: 'tok' };
+    await t.controller.start(sfu, { audio: false, video: false, protectIp: false });
+    const state = (peers: typeof members) => ({ call_id: 'c', room_id: 'r', mode: 'sfu_livekit' as const, epoch: 1, sfu_sticky: false, active: true, peers });
+    t.controller.handleCallState(state(t.response.peers));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(t.snapshots.at(-1)?.consent).toBe('relay');
+    t.controller.handleCallState(state(members));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(t.snapshots.at(-1)).toMatchObject({ encryption: 'e2ee' });
+    expect(t.snapshots.at(-1)?.consent).toBeUndefined();
+    expect(mockRoomInstances).toHaveLength(1);
+    // A late answer changes nothing either.
+    await t.controller.allowWithoutE2EE();
+    expect(mockRoomInstances).toHaveLength(1);
+    t.controller.dispose();
+  });
+
+  it('takes a relay step held for a guest frame-encrypted, without asking, once the guest leaves', async () => {
+    const t = setup();
+    await t.controller.start(t.response, { audio: false, video: false, protectIp: false });
+    await t.controller.handleMigrate({ call_id: 'c', room_id: 'r', epoch: 2, target_mode: 'sfu_livekit', livekit_url: 'wss://lk.example.test', livekit_token: 'tok' });
+    expect(mockConnect).not.toHaveBeenCalled();
+    expect(t.snapshots.at(-1)?.consent).toBeDefined();
+    const members = t.response.peers.filter((p) => !p.is_guest);
+    t.controller.handleCallState({ call_id: 'c', room_id: 'r', mode: 'p2p_mesh', epoch: 1, sfu_sticky: false, active: true, peers: members });
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(mockConnect).toHaveBeenCalledTimes(1);
+    expect(mockRoomInstances[0].opts.encryption).toBeDefined();
+    expect(t.snapshots.at(-1)).toMatchObject({ mode: 'sfu_livekit', encryption: 'e2ee' });
+    expect(t.snapshots.at(-1)?.consent).toBeUndefined();
+    t.controller.dispose();
+  });
+
   it('ends a relayed call without frame encryption when the server replaces its call ID', async () => {
     const t = setup();
     const sfu = { ...t.response, mode: 'sfu_livekit' as const, livekit_url: 'wss://lk.example.test', livekit_token: 'tok' };
