@@ -304,13 +304,35 @@ func TestRoomCallHybridEpochsPersistAcrossEscalationAndStepDown(t *testing.T) {
 	if err != nil || durable.Epoch != state.Epoch || durable.Mode != state.Mode {
 		t.Fatalf("durable epoch drift:%+v %v", durable, err)
 	}
-	// Hosted (KM-1): neither a member's escalate nor an ICE failure moves media to the relay.
+	// Hosted with a guest (KM-1): neither a member's escalate nor an ICE failure moves media to
+	// the relay, which could read everyone's.
+	markGuest := func(guest bool) {
+		m.mu.Lock()
+		for _, p := range m.calls[room].peers {
+			if p.UserID == requests[1].UserID {
+				p.IsGuest = guest
+			}
+		}
+		m.mu.Unlock()
+	}
+	markGuest(true)
 	if _, err := m.ForceEscalate(ctx, room, requests[0].UserID, "ice_failed"); !errors.Is(err, ErrEscalationRefused) {
 		t.Fatalf("escalate = %v, want refused", err)
 	}
 	m.HandleClientFrame(ctx, requests[0].UserID, false, ClientFrame{Type: ClientFrameCallICEFailed, RoomID: room, CallID: state.CallID, SessionHash: requests[0].SessionHash})
 	if after := m.GetState(room); after.Mode != store.CallModeP2PMesh || after.SFUSticky || after.Epoch != state.Epoch {
 		t.Fatalf("hosted call left P2P on request: %+v", after)
+	}
+	// Members alone (E6 PR 2: their SFU calls are end-to-end encrypted): an ICE failure moves the
+	// call to the relay and pins it there, and an escalate request is answered.
+	markGuest(false)
+	m.HandleClientFrame(ctx, requests[0].UserID, false, ClientFrame{Type: ClientFrameCallICEFailed, RoomID: room, CallID: state.CallID, SessionHash: requests[0].SessionHash})
+	after := m.GetState(room)
+	if after.Mode != store.CallModeSFULiveKit || !after.SFUSticky || after.Epoch <= state.Epoch {
+		t.Fatalf("members' ICE failure did not escalate: %+v", after)
+	}
+	if _, err := m.ForceEscalate(ctx, room, requests[0].UserID, "manual"); err != nil {
+		t.Fatalf("members' escalate = %v", err)
 	}
 	m.mu.Lock()
 	m.calls[room].stopStepDownLocked()
@@ -766,30 +788,61 @@ func TestRoomCallReadySocketRequestsExistingPeerNegotiation(t *testing.T) {
 	}
 }
 
-// KM-1: until E6 PR 2, a hosted call never goes to the relay for its size; the P2P budget is a cap.
-func TestHostedCallCapsAtP2PBudget(t *testing.T) {
+// Hosted calls past the P2P budget (E6 PR 2): members alone move to the relay, end-to-end
+// encrypted; with a guest, whose media the relay could read, the budget is a cap (KM-1).
+func TestHostedCallP2PBudget(t *testing.T) {
 	ctx := context.Background()
-	st, room, requests := seedRoutedCall(t)
-	for _, id := range []string{"routed-carol", "routed-dave", "routed-erin"} {
-		u := &store.User{ID: id, Username: id, SSOProvider: "kyidentity", SSOSubject: id, OrgID: routedOrg, Role: "user", Status: "active"}
-		if err := st.Users().CreateUser(ctx, u); err != nil {
-			t.Fatal(err)
+	seed := func() (*CallManager, string, []JoinCallRequest) {
+		st, room, requests := seedRoutedCall(t)
+		for _, id := range []string{"routed-carol", "routed-dave", "routed-erin"} {
+			u := &store.User{ID: id, Username: id, SSOProvider: "kyidentity", SSOSubject: id, OrgID: routedOrg, Role: "user", Status: "active"}
+			if err := st.Users().CreateUser(ctx, u); err != nil {
+				t.Fatal(err)
+			}
+			hash := "session-" + id
+			if err := st.Sessions().CreateSession(ctx, &store.Session{TokenHash: hash, UserID: id, CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Hour)}, u.PasswordHash); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Chat().AddRoomMember(ctx, &store.RoomMember{TenantID: routedOrg, RoomID: room, UserID: id, Role: "member", NotifyMode: "all", JoinedAt: time.Now().UnixMilli()}); err != nil {
+				t.Fatal(err)
+			}
+			requests = append(requests, JoinCallRequest{TenantID: routedOrg, RoomID: room, UserID: id, SessionHash: hash, DisplayName: id, Audio: true})
 		}
-		hash := "session-" + id
-		if err := st.Sessions().CreateSession(ctx, &store.Session{TokenHash: hash, UserID: id, CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Hour)}, u.PasswordHash); err != nil {
-			t.Fatal(err)
-		}
-		if err := st.Chat().AddRoomMember(ctx, &store.RoomMember{TenantID: routedOrg, RoomID: room, UserID: id, Role: "member", NotifyMode: "all", JoinedAt: time.Now().UnixMilli()}); err != nil {
-			t.Fatal(err)
-		}
-		requests = append(requests, JoinCallRequest{TenantID: routedOrg, RoomID: room, UserID: id, SessionHash: hash, DisplayName: id, Audio: true})
+		m := NewCallManager(st.Chat(), NewHub(&captureBus{}), fakeLiveKitClient(t), nil)
+		m.EnableRoomRouting()
+		m.SetStepDownDelay(time.Hour)
+		t.Cleanup(func() {
+			m.mu.Lock()
+			if c := m.calls[room]; c != nil {
+				c.stopStepDownLocked()
+			}
+			m.mu.Unlock()
+		})
+		return m, room, requests
 	}
-	m := NewCallManager(st.Chat(), NewHub(&captureBus{}), fakeLiveKitClient(t), nil)
-	m.EnableRoomRouting()
-	m.SetStepDownDelay(time.Hour)
-	// Audio budget 4: the fifth is refused, never escalated.
+
+	// Members alone: audio budget 4, and the fifth moves the call to the relay.
+	members, _, requests := seed()
+	for i, req := range requests {
+		want := store.CallModeP2PMesh
+		if i == 4 {
+			want = store.CallModeSFULiveKit
+		}
+		if resp, err := members.Join(ctx, req); err != nil || resp.Mode != want {
+			t.Fatalf("members join %d = %+v, %v; want %s", i, resp, err, want)
+		}
+	}
+
+	// With a guest (the first seat marked as one, as the server's guest path does): the fifth is
+	// refused, never escalated.
+	m, room, requests := seed()
 	for i, req := range requests {
 		resp, err := m.Join(ctx, req)
+		if i == 0 && err == nil {
+			m.mu.Lock()
+			m.calls[room].peers[resp.PeerID].IsGuest = true
+			m.mu.Unlock()
+		}
 		if i < 4 {
 			if err != nil || resp.Mode != store.CallModeP2PMesh {
 				t.Fatalf("join %d = %+v, %v; want P2P", i, resp, err)
@@ -803,7 +856,7 @@ func TestHostedCallCapsAtP2PBudget(t *testing.T) {
 	// A camera over the video budget keeps the call P2P.
 	state := m.GetState(room)
 	yes := true
-	m.HandleClientFrame(ctx, requests[0].UserID, false, ClientFrame{Type: ClientFrameCallMedia, RoomID: room, CallID: state.CallID, SessionHash: requests[0].SessionHash, Video: &yes})
+	m.HandleClientFrame(ctx, requests[1].UserID, false, ClientFrame{Type: ClientFrameCallMedia, RoomID: room, CallID: state.CallID, SessionHash: requests[1].SessionHash, Video: &yes})
 	if after := m.GetState(room); after.Mode != store.CallModeP2PMesh || after.Epoch != state.Epoch {
 		t.Fatalf("video escalated a hosted call: %+v", after)
 	}
@@ -811,9 +864,6 @@ func TestHostedCallCapsAtP2PBudget(t *testing.T) {
 	if resp, err := m.Join(ctx, requests[1]); err != nil || resp.Mode != store.CallModeP2PMesh {
 		t.Fatalf("rejoin = %+v, %v", resp, err)
 	}
-	m.mu.Lock()
-	m.calls[room].stopStepDownLocked()
-	m.mu.Unlock()
 }
 
 // Daybreak DB-M5: a member removed from the room whose live leave never ran (a failed or lost

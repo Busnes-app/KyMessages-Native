@@ -1,30 +1,48 @@
 import { describe, expect, it } from 'vitest';
+import vectors from './call-frame-vectors.json';
 import { FrameCipher, frameKey, openFrame, sealFrame } from './frameCrypto';
 
 const raw = (n: number) => new Uint8Array(32).fill(n);
 const frame = (bytes: number[], type?: string) => ({ data: new Uint8Array(bytes).buffer, type });
 const bytes = (b: ArrayBuffer) => [...new Uint8Array(b)];
+const unhex = (h: string) => Uint8Array.from(h.match(/../g)!, (x) => parseInt(x, 16));
 
-describe('call frame encryption', () => {
+describe('call frame encryption (LiveKit FrameCryptor format)', () => {
   it('seals a frame so only the same key opens it, with the codec header clear but bound', async () => {
     const k = await frameKey(raw(1));
     const plain = [9, 8, 7, 1, 2, 3, 4, 5, 6, 7, 8, 9];
-    const sealed = await sealFrame(k, 5, new Uint8Array(plain).buffer, 3);
+    const sealed = await sealFrame(k, 21, new Uint8Array(plain).buffer, 3);
     const s = new Uint8Array(sealed);
     expect(bytes(sealed).slice(0, 3)).toEqual([9, 8, 7]);
-    expect([...s.slice(-2)]).toEqual([3, 5]);
+    // Trailer: IV length, then the key index (generation mod 16).
+    expect([...s.slice(-2)]).toEqual([12, 5]);
+    expect(s.length).toBe(3 + 9 + 16 + 12 + 2);
     expect(bytes(sealed).join()).not.toContain(plain.slice(3).join());
-    expect(bytes((await openFrame(() => k, sealed))!)).toEqual(plain);
+    expect(bytes((await openFrame(() => k, sealed, 3))!)).toEqual(plain);
 
-    // Another key, a missing index, a changed header byte or ciphertext byte: refused.
+    // Another key, a missing index, a changed header, ciphertext, IV length or index: refused.
+    expect(await openFrame(() => undefined, sealed, 3)).toBeUndefined();
     const other = await frameKey(raw(2));
-    expect(await openFrame(() => other, sealed)).toBeUndefined();
-    expect(await openFrame((i) => (i === 4 ? k : undefined), sealed)).toBeUndefined();
-    // The header, the ciphertext, the clear length or the index changed: refused.
-    for (const at of [0, 4, s.length - 2]) {
+    expect(await openFrame(() => other, sealed, 3)).toBeUndefined();
+    expect(await openFrame((i) => (i === 4 ? k : undefined), sealed, 3)).toBeUndefined();
+    for (const at of [0, 4, s.length - 2, s.length - 1]) {
       const bad = s.slice();
       bad[at] ^= 1;
-      expect(await openFrame(() => k, bad.buffer)).toBeUndefined();
+      expect(await openFrame((i) => (i === 5 ? k : undefined), bad.buffer, 3)).toBeUndefined();
+    }
+    // The receiver reads the header length from the frame type, so a wrong one never opens.
+    expect(await openFrame(() => k, sealed, 10)).toBeUndefined();
+  });
+
+  it('reproduces the checked-in vectors native clients test against', async () => {
+    for (const v of vectors.vectors) {
+      const key = await frameKey(unhex(v.call_key));
+      const sealed = await sealFrame(key, v.generation, unhex(v.plaintext).buffer, v.clear_bytes, unhex(v.iv));
+      expect(bytes(sealed), v.name).toEqual([...unhex(v.frame)]);
+      const cipher = new FrameCipher();
+      cipher.setPeerKey('p', v.generation, key);
+      const out = await cipher.transform({ side: 'recv', peer: 'p', kind: v.kind as 'audio' | 'video' }, { data: unhex(v.frame).buffer, type: v.frame_type ?? undefined });
+      expect(bytes(out!.data), v.name).toEqual([...unhex(v.plaintext)]);
     }
   });
 
@@ -46,10 +64,23 @@ describe('call frame encryption', () => {
     bob.setPeerKey('p_alice', 1, await frameKey(raw(1)));
     expect(bytes((await bob.transform(recv, { data: wire.slice(0), type: 'key' }))!.data)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
     // A plaintext frame the server injects is never played.
-    expect(await bob.transform(recv, frame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 1], 'key'))).toBeUndefined();
+    expect(await bob.transform(recv, frame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 12, 1], 'key'))).toBeUndefined();
     // Once alice is gone, her key goes with her.
     bob.dropPeer('p_alice');
     expect(await bob.transform(recv, { data: wire.slice(0), type: 'key' })).toBeUndefined();
+  });
+
+  it('refuses video in any codec but VP8, and passes empty frames as LiveKit does', async () => {
+    const alice = new FrameCipher();
+    alice.setSendKey(1, await frameKey(raw(1)));
+    const send = { side: 'send', peer: 'p_bob', kind: 'video' } as const;
+    const h264 = { ...frame([0, 0, 0, 1, 0x65, 1, 2, 3], 'key'), getMetadata: () => ({ mimeType: 'video/H264' }) };
+    expect(await alice.transform(send, h264)).toBeUndefined();
+    const vp8 = { ...frame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], 'key'), getMetadata: () => ({ mimeType: 'video/VP8' }) };
+    expect(await alice.transform(send, vp8)).toBeDefined();
+    const empty = frame([]);
+    expect(await alice.transform(send, empty)).toBe(empty);
+    expect(empty.data.byteLength).toBe(0);
   });
 
   it('keeps a few recent keys per peer, so frames in flight across a rotation open', async () => {

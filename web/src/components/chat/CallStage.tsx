@@ -22,7 +22,7 @@ import type { CallEncryption, CallParticipantTile, HybridCallSnapshot } from '..
 const CALL_ENCRYPTION: Record<CallEncryption, [string, string]> = {
   e2ee: ['End-to-end encrypted', 'Audio and video are encrypted on each device; the server cannot read them (not independently audited).'],
   guests: ['Guests: in transit only', 'Members are end-to-end encrypted; guests\' audio and video are encrypted in transit only, so the server could read them.'],
-  relay: ['Relay: in transit only', 'Relayed calls are encrypted in transit only, so the relay server could read them.'],
+  relay: ['Relay: in transit only', 'With a guest in the call, the relay carries it encrypted in transit only, so the relay server could read it.'],
   transit: ['Encrypted in transit', 'Audio and video are encrypted in transit only, so the server could read them.'],
 };
 
@@ -321,9 +321,11 @@ export const CallStage: React.FC<CallStageProps> = ({
         <div className="ky-call-consent" role="alertdialog" aria-labelledby="ky-call-consent-title" aria-describedby="ky-call-consent-detail">
           <strong id="ky-call-consent-title">Continue without end-to-end encryption?</strong>
           <p id="ky-call-consent-detail">
+            {`${snapshot.tiles.filter((t) => t.isGuest && !t.isLocal).map((t) => t.displayName).join(', ') || 'Someone'} joined as a guest. `}
             {snapshot.consent === 'relay'
-              ? 'This call is moving to the relay server. The relay could read its audio and video. Nothing is sent until you choose.'
-              : `${snapshot.tiles.filter((t) => t.isGuest && !t.isLocal).map((t) => t.displayName).join(', ') || 'Someone'} joined as a guest. Guests' audio and video are encrypted in transit only, so the server could read them. The server decides who counts as a guest: if this is a colleague, leave the call.`}
+              ? 'Guests cannot be end-to-end encrypted yet, so on the relay server everyone\'s audio and video are encrypted in transit only, and the server could read them. Nothing goes to the relay until you choose. '
+              : 'Guests\' audio and video are encrypted in transit only, so the server could read them. '}
+            The server decides who counts as a guest: if this is a colleague, leave the call.
           </p>
           <div className="ky-call-consent-actions">
             <button type="button" className="ky-call-ctrl" onClick={onAllowWithoutE2EE}>Continue without end-to-end encryption</button>

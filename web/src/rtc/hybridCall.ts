@@ -7,7 +7,9 @@ import type {
   CallState,
 } from '../chat/types';
 import { ChatSocket } from '../chat/client';
-import { CallFrames, CallKeys, framesSupported, UNSUPPORTED_BROWSER, type CallCrypto } from './callE2EE';
+import { OLD_CALL_CLIENT } from '../crypto/engine';
+import { CallFrames, CallKeys, framesSupported, KeyFanout, UNSUPPORTED_BROWSER, type CallCrypto } from './callE2EE';
+import type { SfuKeys } from './sfuE2EE';
 
 export interface CallParticipantTile {
   id: string;
@@ -22,16 +24,18 @@ export interface CallParticipantTile {
 }
 
 /**
- * What protects this call's media now: `e2ee` frame encryption with every peer; `guests` the
- * same, except guests' links (encrypted in transit only); `relay` the SFU, which can read it
- * (until its frame encryption lands); `transit` no frame encryption (a guest's own browser).
+ * What protects this call's media now: `e2ee` frame encryption with every peer, direct or through
+ * the SFU; `guests` the same, except guests' links (encrypted in transit only); `relay` the SFU
+ * without frame encryption (guests are there), so it can read it; `transit` no frame encryption
+ * (a guest's own browser).
  */
 export type CallEncryption = 'e2ee' | 'guests' | 'relay' | 'transit';
 
 /**
  * What a member's call is holding back until the user agrees, for this call, to go on without
- * end-to-end encryption (KM-1): `relay` the SFU connection, `guests` links to peers marked as
- * guests. Nothing of either flows before `allowWithoutE2EE`.
+ * end-to-end encryption (KM-1): `relay` an SFU connection without frame encryption (guests are in
+ * the call), `guests` P2P links to peers marked as guests. Nothing of either flows before
+ * `allowWithoutE2EE`. A member-only SFU call is end-to-end encrypted and asks nothing.
  */
 export type CallConsent = 'relay' | 'guests';
 
@@ -127,6 +131,12 @@ export class HybridCallController {
   private livekitStreams = new Map<string, { cam: MediaStream; screen: MediaStream }>();
 
   private frames: CallFrames | null = null;
+  // Our keys in force go to the P2P frame worker and, while on the SFU, to LiveKit's.
+  private keySinks: KeyFanout | null = null;
+  private sfuKeys: SfuKeys | null = null;
+  // The SFU connection frame-encrypts (no guests when it was made), and how to make it again.
+  private relayE2EE = false;
+  private relayAccess: { url: string; token: string } | null = null;
   private keys: CallKeys | null = null;
   // KM-1: the call ID the user let go without end-to-end encryption, the relay step held until
   // then, and the guest-marked peers whose links were not made.
@@ -284,6 +294,7 @@ export class HybridCallController {
       try {
         if (!framesSupported()) throw new Error(UNSUPPORTED_BROWSER);
         this.frames = new CallFrames();
+        this.keySinks = new KeyFanout(this.frames);
       } catch (error) {
         this.dispose();
         throw error;
@@ -333,7 +344,7 @@ export class HybridCallController {
 
   /** The relay can read what it carries: a member's call goes there only once its user agrees. */
   private async relay(connect: () => Promise<void>): Promise<void> {
-    if (this.mayDropE2EE()) {
+    if (this.mayDropE2EE() || this.sfuE2EE()) {
       this.heldRelay = null;
       await connect();
       return;
@@ -344,6 +355,54 @@ export class HybridCallController {
 
   private mayDropE2EE(): boolean {
     return !this.frames || (this.callId !== '' && this.withoutE2EE === this.callId);
+  }
+
+  // Guests have no call keys yet, and must hear and be heard: with one in the call, the SFU
+  // carries everyone's media without frame encryption, so only after the user agrees.
+  private hasGuests(): boolean {
+    for (const p of this.peersMeta.values()) if (p.is_guest && !this.isSelfPeer(p)) return true;
+    return false;
+  }
+
+  /** An SFU connection made now would be end-to-end encrypted. */
+  private sfuE2EE(): boolean {
+    return !!this.frames && !this.hasGuests();
+  }
+
+  /**
+   * Moves the SFU connection to what the roster needs: frame-encrypted once no guest is in the
+   * call (at once), without it while one is (only once the user agrees; until then guests get
+   * nothing they can read).
+   */
+  private syncRelayE2EE(): void {
+    // A step held for the user's answer only because of a guest needs none once the guests have
+    // gone: it goes ahead, frame-encrypted (or does nothing if the relay already is).
+    const held = this.heldRelay;
+    if (held && this.sfuE2EE()) {
+      this.heldRelay = null;
+      void this.runMediaTransition(async () => {
+        try { await held(); } catch (err) {
+          await this.disconnectLiveKit();
+          this.notice = err instanceof Error ? `Relay handoff failed: ${err.message}` : 'Relay handoff failed';
+        }
+        this.emit();
+      });
+      return;
+    }
+    if (!this.livekitRoom || !this.relayAccess || this.relayE2EE === this.sfuE2EE()) return;
+    const { url, token } = this.relayAccess;
+    const reconnect = async () => {
+      if (this.livekitRoom && this.relayE2EE !== this.sfuE2EE()) await this.connectLiveKit(url, token);
+    };
+    if (!this.sfuE2EE() && !this.mayDropE2EE()) {
+      if (!this.heldRelay) this.heldRelay = reconnect;
+      return;
+    }
+    this.heldRelay = null;
+    void this.runMediaTransition(async () => {
+      await reconnect().catch(() => this.disconnectLiveKit());
+      this.emit();
+    });
   }
 
   /**
@@ -401,9 +460,10 @@ export class HybridCallController {
 
   private applyCallState(state: CallState): void {
     if (this.disposed || state.room_id !== this.roomId || (this.roomSocket && (state.call_id !== this.callId || (state.epoch !== undefined && state.epoch < this.epoch)))) return;
-    // A relay step belongs to its call's answer: another call ID ends this one rather than keep
-    // publishing to, or later connect, a relay nobody agreed to for it (join again asks again).
-    const relayed = !!this.frames && this.callId !== '' && state.call_id !== this.callId && (!!this.livekitRoom || !!this.heldRelay || this.relayCall !== '');
+    // A relay step without frame encryption belongs to its call's answer: another call ID ends
+    // this one rather than keep publishing to, or later connect, a relay nobody agreed to for it
+    // (join again asks again). An encrypted one takes the new call's keys, as P2P links do.
+    const relayed = !!this.frames && this.callId !== '' && state.call_id !== this.callId && ((!!this.livekitRoom && !this.relayE2EE) || !!this.heldRelay || this.relayCall !== '');
     if (state.ended || state.active === false || relayed) {
       this.dispose();
       this.opts.onEnded?.();
@@ -412,6 +472,7 @@ export class HybridCallController {
     this.callId = state.call_id;
     this.sfuSticky = state.sfu_sticky;
     this.syncPeersMeta(state.peers);
+    this.syncRelayE2EE();
 
     if (this.mode === 'p2p_mesh' && this.mediaReady) {
       this.reconcileP2PPeers();
@@ -494,7 +555,7 @@ export class HybridCallController {
         await this.disconnectLiveKit();
       }
       if (this.disposed) return;
-      if (!this.mayDropE2EE()) {
+      if (!this.mayDropE2EE() && !this.sfuE2EE()) {
         // Held, not taken: the user decides (allowWithoutE2EE) or leaves.
         this.clearProtectIpTimer();
         this.heldRelay = () => this.applyMigration(mig);
@@ -508,8 +569,14 @@ export class HybridCallController {
       this.emit();
       try {
         // Make-before-break: connect SFU first, then close P2P connections.
+        this.heldRelay = null;
         await this.connectLiveKit(mig.livekit_url, mig.livekit_token);
         if (this.disposed) return;
+        if (this.heldRelay) {
+          // A guest joined while it connected: the links stay up and the step waits for an answer.
+          this.heldRelay = () => this.applyMigration(mig);
+          return;
+        }
         this.mode = 'sfu_livekit';
         this.closeAllPeerConnections();
         if (this.protectIpPending) {
@@ -804,6 +871,7 @@ export class HybridCallController {
     this.heldRelay = null;
     this.frames?.close();
     this.frames = null;
+    this.keySinks = null;
     if (this.localStream) {
       for (const t of this.localStream.getTracks()) {
         t.stop();
@@ -1209,6 +1277,18 @@ export class HybridCallController {
     // Dynamic import keeps livekit-client completely out of the cold chat bundle.
     const { Room, RoomEvent, Track } = await import('livekit-client');
     if (gone()) return;
+    // A member-only call is frame-encrypted through the SFU with our call keys (LiveKit identity =
+    // peer ID); a guest's browser has none, and with a guest in the call it goes without.
+    const e2ee = this.sfuE2EE();
+    // The roster can change during any await above (a guest joining after the caller let this
+    // step go ahead encrypted): a connection without frame encryption waits for the user's answer.
+    if (!e2ee && !this.mayDropE2EE()) {
+      this.heldRelay = () => this.connectLiveKitFor(callId, url, token);
+      this.emit();
+      return;
+    }
+    const keys = e2ee ? await (await import('./sfuE2EE')).SfuKeys.create(this.myPeerId) : null;
+    if (gone()) return;
 
     // adaptiveStream: false prevents LiveKit from pausing remote video tracks
     // when rendered via MediaStream srcObject instead of RemoteTrack.attach().
@@ -1218,9 +1298,22 @@ export class HybridCallController {
       adaptiveStream: false,
       dynacast: true,
       stopLocalTrackOnUnpublish: false,
+      ...(keys ? { encryption: { keyProvider: keys, worker: new Worker(new URL('./sfuWorker.ts', import.meta.url), { type: 'module' }) } } : {}),
     });
     this.livekitRoom = room;
-    this.emit(); // the relay can read what is published from here on
+    this.relayE2EE = e2ee;
+    this.relayAccess = { url, token };
+    if (keys) {
+      this.sfuKeys = keys;
+      // Encrypting before anything is published: a frame with no key yet is dropped, never sent.
+      await room.setE2EEEnabled(true);
+      void this.keySinks?.attach(keys).catch((e: unknown) => this.keyFailure(e));
+    }
+    this.emit(); // without frame encryption, the relay can read what is published from here on
+    if (gone()) {
+      if (this.livekitRoom === room) await this.disconnectLiveKit();
+      return;
+    }
 
     const syncParticipantStreams = (participant: LiveKitRemoteParticipant) => {
       let bucket = this.livekitStreams.get(participant.identity);
@@ -1308,12 +1401,17 @@ export class HybridCallController {
         });
       }
     }
+    // A guest who came or went while this connected: the connection follows the roster now.
+    this.syncRelayE2EE();
   }
 
   private async disconnectLiveKit(): Promise<void> {
     if (!this.livekitRoom) return;
     const room = this.livekitRoom;
     this.livekitRoom = null;
+    this.relayE2EE = false;
+    if (this.sfuKeys) this.keySinks?.detach(this.sfuKeys);
+    this.sfuKeys = null;
     this.livekitStreams.clear();
     try {
       // Pass stopTracks = false so shared localStream / screenStream tracks survive SFU -> P2P step-down.
@@ -1342,7 +1440,7 @@ export class HybridCallController {
     if (this.keys?.callId !== this.callId) {
       this.keys?.close();
       const callId = this.callId;
-      const keys = new CallKeys(callId, this.roomId, crypto, this.frames,
+      const keys = new CallKeys(callId, this.roomId, crypto, this.keySinks ?? this.frames,
         (peer, data) => this.signalSocket()?.sendCallSignal(this.roomId, callId, peer, 'e2ee_key', data),
         (e) => this.keyFailure(e));
       this.keys = keys;
@@ -1357,13 +1455,15 @@ export class HybridCallController {
 
   private keyFailure(e: unknown): void {
     if (this.disposed) return;
-    this.notice = `Encrypted call media is not flowing: ${e instanceof Error ? e.message : 'the call keys could not be exchanged'}`;
+    const why = e instanceof Error ? e.message : 'the call keys could not be exchanged';
+    this.notice = why === OLD_CALL_CLIENT ? why : `Encrypted call media is not flowing: ${why}`;
     this.emit();
   }
 
   private encryption(): CallEncryption {
     if (!this.frames) return 'transit';
-    if (this.mode === 'sfu_livekit' || this.livekitRoom) return 'relay';
+    if (this.livekitRoom) return this.relayE2EE ? 'e2ee' : 'relay';
+    if (this.mode === 'sfu_livekit') return 'relay';
     // From the links themselves: any link not behind the cipher means not end to end.
     for (const p of this.peersMeta.values()) if (p.is_guest && !this.isSelfPeer(p)) return 'guests';
     for (const link of this.peerConns.values()) if (!link.guarded) return 'guests';

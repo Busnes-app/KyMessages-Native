@@ -309,8 +309,16 @@ jobs:
       - run: go build -o .browser/server ./cmd/server
       - run: npx playwright install --with-deps chromium firefox
         working-directory: web
+      # calls.spec.mjs's E2EE SFU call: a real LiveKit with browser/server.mjs's fixture key.
+      - name: LiveKit SFU
+        run: >-
+          docker run -d --name livekit --network host
+          livekit/livekit-server:v1.13.11@sha256:25cd902de7cacbd5f1f779f6a6ac1eae20ba8f56b0935934ce6b0ab80d1e3d20
+          --bind 127.0.0.1 --node-ip 127.0.0.1 --keys 'browserkey: browser-livekit-fixture-secret-0123456789'
       - run: npm run test:browser
         working-directory: web
+        env:
+          KY_BROWSER_LIVEKIT_URL: ws://127.0.0.1:7880
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

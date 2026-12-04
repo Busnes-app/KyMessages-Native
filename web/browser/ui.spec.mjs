@@ -283,7 +283,8 @@ test('production CSP, worker, themes, keyboard, dialog and responsive shell', as
   // from Settings), Audit lists the backup that just ran, then Directory by keyboard.
   await nav.getByRole('button', { name: 'Health', exact: true }).click();
   const components = page.getByRole('region', { name: 'Components' });
-  await expect(components.getByText('Up', { exact: true })).toHaveCount(2);
+  // The service and database, and LiveKit when the run has one (calls.spec.mjs's SFU call).
+  await expect(components.getByText('Up', { exact: true })).toHaveCount(process.env.KY_BROWSER_LIVEKIT_URL ? 3 : 2);
   await expect(page.getByRole('heading', { name: 'Network path' })).toBeVisible();
   await fits(page);
   await page.screenshot({ path: testInfo.outputPath('health.png'), fullPage: true });

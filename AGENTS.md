@@ -139,9 +139,11 @@ When the user requests a durable behavior change, record it here or in the relev
 - Voice and video calls use native WebRTC signalling (`internal/rtc`) with configurable STUN
   (`KY_STUN_URLS`) and an optional LiveKit SFU (`KY_LIVEKIT_URL`, `KY_LIVEKIT_API_KEY`,
   `KY_LIVEKIT_API_SECRET`). KyCalendar meeting rooms (signed with the KyCalendar pair secret) admit external
-  guests from a waiting room during the meeting. Hosted (room-routed) calls stay within the P2P
-  budget until E6 PR 2 (`CallManager.callMode`): a join past it is `ErrCallFull` (409
-  `call_full`), and escalate requests and ICE failures are refused (`ErrEscalationRefused`).
+  guests from a waiting room during the meeting. Hosted (room-routed) calls with only members
+  follow single mode's escalation rules, since their SFU calls are end-to-end encrypted (E6 PR 2).
+  With a guest (`hasGuest`), `CallManager.callMode` keeps them within the P2P budget: a join past
+  it is `ErrCallFull` (409 `call_full`), and escalate requests and ICE failures are refused
+  (`ErrEscalationRefused`).
 - `chat.Hub.Dispatch` sends an event that carries `user_id` only to that user's sockets, even when
   it also names a room (call signals, call migrations with their LiveKit token, lobby decisions);
   only events without `user_id` fan out to a room (`TestHubUserEventWithRoomReachesOnlyThatUser`).

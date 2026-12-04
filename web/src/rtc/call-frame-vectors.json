@@ -1,0 +1,49 @@
+{
+  "format": "LiveKit FrameCryptor (kymessages.call_key.v3)",
+  "salt": "LKFrameEncryptionKey",
+  "info": "128 zero bytes",
+  "key_bits": 256,
+  "iv_bytes": 12,
+  "key_ring": 16,
+  "vectors": [
+    {
+      "name": "opus audio, generation 1",
+      "kind": "audio",
+      "frame_type": null,
+      "clear_bytes": 1,
+      "generation": 1,
+      "key_index": 1,
+      "call_key": "00070e151c232a31383f464d545b626970777e858c939aa1a8afb6bdc4cbd2d9",
+      "frame_key": "2017cd57f05a9874fbb964d5ef07691925741ea0b23f45bdd2e099e80fc94015",
+      "iv": "646b727980878e959ca3aab1",
+      "plaintext": "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d14",
+      "frame": "03fa913d9d12d79ea14f5ea4eaa319682915caa27d06e170b5b8854cb19f4a0515fe12db3a51656e3728e4ad4519c61473a2ad0745cc1fcc646b727980878e959ca3aab10c01"
+    },
+    {
+      "name": "vp8 key frame, generation 17 (index 1)",
+      "kind": "video",
+      "frame_type": "key",
+      "clear_bytes": 10,
+      "generation": 17,
+      "key_index": 1,
+      "call_key": "323940474e555c636a71787f868d949ba2a9b0b7bec5ccd3dae1e8eff6fd040b",
+      "frame_key": "897f174f9d42ff54788d4f42bdb790bf083ccc5b55f1f1554b401489a6606701",
+      "iv": "c8cfd6dde4ebf2f900070e15",
+      "plaintext": "0910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e757c838a91989fa6adb4bbc2",
+      "frame": "0910171e252c333a414822512129ebcc063d4f48c77db95a3bba21fc1743d8510fc35ade4ff7e9a89b0391d2483a045d3e197585766eea6bff76846fa105819e11364b04b0122f3aa87fc56c22706ef5c8cfd6dde4ebf2f900070e150c01"
+    },
+    {
+      "name": "vp8 delta frame, generation 2",
+      "kind": "video",
+      "frame_type": "delta",
+      "clear_bytes": 3,
+      "generation": 2,
+      "key_index": 2,
+      "call_key": "969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f",
+      "frame_key": "b9673663bf80fdbef3750a7e9b946f8fdeecc5c8781548ddccd44484c550f726",
+      "iv": "1e252c333a41484f565d646b",
+      "plaintext": "4d545b626970777e858c939aa1a8afb6bdc4cbd2d9e0e7eef5fc030a11181f262d",
+      "frame": "4d545be3bd091755b3b2557b9fa5c652098a20cad22d09160a2b6e6c985b371ec6f818653db34d173b567fdf18d9502f1e1e252c333a41484f565d646b0c02"
+    }
+  ]
+}

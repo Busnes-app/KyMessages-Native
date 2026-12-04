@@ -2,6 +2,8 @@
 // Each browser makes or verifies its own E3 identity through the real screens; the call key goes
 // only over Olm on the `e2ee_key` signal. With those signals dropped on the wire, no video decodes:
 // what the server relays is ciphertext, and a receiver plays nothing it cannot open.
+import { createHmac } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import { test, expect } from '@playwright/test';
 import { ensureEncryption } from './identity.mjs';
 
@@ -43,6 +45,7 @@ async function person(browserType, browserName, username) {
     };
   });
   const page = await context.newPage();
+  if (process.env.KY_DEBUG_CALL) page.on('console', (m) => console.log(`[${username}] ${m.type()} ${m.text()}`.slice(0, 400)));
   await login(page, username);
   await ensureEncryption(page);
   return { browser, context, page };
@@ -78,7 +81,8 @@ const paintCamera = (context) => context.addInitScript((rgb) => {
   };
 }, PAINT.join(','));
 
-// Whether a remote camera tile shows the painted colour at its centre.
+// Whether a remote camera tile shows the painted colour at its centre (VP8 through the SFU can
+// shift a channel by 40).
 const remoteVideoPainted = (page) => page.evaluate((rgb) =>
   [...document.querySelectorAll('.ky-call-tile:not(.is-screen) video.ky-call-video:not(.is-mirrored)')].some((v) => {
     if (!v.videoWidth) return false;
@@ -86,7 +90,7 @@ const remoteVideoPainted = (page) => page.evaluate((rgb) =>
     const g = c.getContext('2d');
     g.drawImage(v, 0, 0);
     const px = g.getImageData(c.width >> 1, c.height >> 1, 1, 1).data;
-    return rgb.every((x, i) => Math.abs(px[i] - x) < 40);
+    return rgb.every((x, i) => Math.abs(px[i] - x) < 60);
   }), PAINT);
 
 // RTP arrives before the frame transform, which intentionally drops every frame without keys.
@@ -166,7 +170,7 @@ async function call(browserType, browserName, dropKeys, join = 'video', paint = 
     }
     await b.page.getByRole('button', { name: join === 'video' ? /^Join video call/ : /^Join audio call/ }).click();
     await expect(b.page.locator('.ky-call-encryption')).toHaveText('End-to-end encrypted', { timeout: 15_000 });
-    return { a, b };
+    return { a, b, roomId: (await created.json()).room.id, csrf };
   } catch (e) {
     await a.browser.close();
     await b.browser.close();
@@ -204,6 +208,77 @@ test.describe('end-to-end encrypted calls', () => {
       // The callee really sends no video.
       expect(await remoteVideoDecodes(a.page)).toBe(false);
     } finally {
+      await a.browser.close();
+      await b.browser.close();
+    }
+  });
+
+  // E6 PR 2: a member-only call on the SFU is frame-encrypted with the members' call keys. A
+  // participant the SFU lets in (a valid token, no keys) receives packets but never the picture.
+  test('through the SFU, members see each other and the SFU forwards only ciphertext', async ({ playwright, browserName }) => {
+    const sfu = process.env.KY_BROWSER_LIVEKIT_URL;
+    if (!sfu && process.env.CI) throw new Error('CI runs this with a LiveKit server (KY_BROWSER_LIVEKIT_URL)');
+    test.skip(!sfu, 'set KY_BROWSER_LIVEKIT_URL to a livekit-server with the fixture key (server.mjs)');
+    const { a, b, roomId, csrf } = await call(playwright[browserName], browserName, false, 'video', true);
+    // Like the members' browsers, Eve offers real host addresses: LiveKit cannot resolve mDNS ones.
+    const eve = await playwright[browserName].launch(browserName === 'firefox'
+      ? { firefoxUserPrefs: { 'media.peerconnection.ice.obfuscate_host_addresses': false } }
+      : { args: ['--disable-features=WebRtcHideLocalIpsWithMdns'] });
+    try {
+      const moved = await a.page.request.post(`/api/v1/rooms/${roomId}/calls/escalate`, { headers: { 'X-CSRF-Token': csrf }, data: { reason: 'manual' } });
+      expect(moved.ok(), await moved.text()).toBe(true);
+      const { call: { call_id: callId } } = await moved.json();
+      for (const p of [a.page, b.page]) {
+        await expect(p.locator('.ky-call-mode-badge')).toContainText('Relayed', { timeout: 20_000 });
+        // No question: members alone are end-to-end encrypted on the relay.
+        await expect(p.locator('.ky-call-encryption')).toHaveText('End-to-end encrypted');
+        await expect(p.getByRole('alertdialog')).toHaveCount(0);
+      }
+      await expect.poll(() => remoteVideoPainted(b.page), { timeout: 30_000 }).toBe(true);
+
+      // Eve joins the SFU room as the server could let anyone, with livekit-client and no keys.
+      const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+      const now = Math.floor(Date.now() / 1000);
+      const body = `${b64({ alg: 'HS256', typ: 'JWT' })}.${b64({ iss: 'browserkey', sub: 'eve', nbf: now - 10, exp: now + 600, video: { room: `ky_${callId}`, roomJoin: true, canSubscribe: true, canPublish: false } })}`;
+      const token = `${body}.${createHmac('sha256', 'browser-livekit-fixture-secret-0123456789').update(body).digest('base64url')}`;
+      const page = await (await eve.newContext()).newPage();
+      if (process.env.KY_DEBUG_CALL) page.on('console', (m) => console.log(`[eve] ${m.type()} ${m.text()}`.slice(0, 400)));
+      await page.setContent('<!doctype html><body></body>');
+      await page.addScriptTag({ path: fileURLToPath(new URL('../node_modules/livekit-client/dist/livekit-client.umd.js', import.meta.url)) });
+      await page.evaluate(async ({ url, token }) => {
+        const room = new window.LivekitClient.Room({ adaptiveStream: false });
+        window.eveTracks = [];
+        room.on('trackSubscribed', (track) => {
+          if (track.kind !== 'video') return;
+          window.eveTracks.push(track);
+          document.body.append(track.attach());
+        });
+        await room.connect(url, token);
+      }, { url: sfu, token });
+      const evePackets = () => page.evaluate(async () => {
+        let n = 0;
+        for (const t of window.eveTracks) for (const s of (await t.receiver?.getStats())?.values() ?? []) if (s.type === 'inbound-rtp') n += s.packetsReceived;
+        return n;
+      });
+      await expect.poll(evePackets, { timeout: 30_000 }).toBeGreaterThan(60);
+      // Both members' cameras: the caller's is the painted one.
+      await expect.poll(() => page.evaluate(() => window.eveTracks.length), { timeout: 30_000 }).toBe(2);
+      const evePainted = () => page.evaluate((rgb) => [...document.querySelectorAll('video')].some((v) => {
+        if (!v.videoWidth) return false;
+        const c = Object.assign(document.createElement('canvas'), { width: v.videoWidth, height: v.videoHeight });
+        const g = c.getContext('2d');
+        g.drawImage(v, 0, 0);
+        const px = g.getImageData(c.width >> 1, c.height >> 1, 1, 1).data;
+        return rgb.every((x, i) => Math.abs(px[i] - x) < 60);
+      }), PAINT);
+      for (let i = 0; i < 10; i++) {
+        expect(await evePainted()).toBe(false);
+        await page.waitForTimeout(300);
+      }
+      // The members still do.
+      expect(await remoteVideoPainted(b.page)).toBe(true);
+    } finally {
+      await eve.close();
       await a.browser.close();
       await b.browser.close();
     }
