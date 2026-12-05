@@ -5,9 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build",
+    "build": "tsc -b && KY_BRAND=ky vite build && KY_BRAND=krotri vite build",
     "preview": "vite preview",
-    "test": "vitest run",
+    "test": "vitest run && KY_BRAND=krotri vitest run src/brand.test.ts",
     "test:browser": "playwright test",
     "prebuild": "node src/ky-ui/check-vendor.mjs && npm run build:crypto",
     "pretest": "node src/ky-ui/check-vendor.mjs && npm run build:crypto",

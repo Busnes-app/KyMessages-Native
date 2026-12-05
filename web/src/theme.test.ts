@@ -1,9 +1,9 @@
 import { afterEach, expect, it } from 'vitest';
-import { THEME_OPTIONS, applyTheme } from './theme';
+import { DEFAULT_THEME, THEME_OPTIONS, applyTheme } from './theme';
 import { THEME_PALETTES } from './ky-ui/themes';
 
 const root = document.documentElement;
-afterEach(() => { applyTheme('system'); localStorage.clear(); });
+afterEach(() => { applyTheme(DEFAULT_THEME); localStorage.clear(); });
 
 it('offers Nord Dark and Nord Light under the suite IDs', () => {
   expect(THEME_OPTIONS).toContainEqual({ id: 'nord', label: 'Nord Dark' });

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/Busnes-app/ky_server_base/internal/config"
 	"hash/crc32"
 	"image"
 	"image/color"
@@ -80,7 +81,8 @@ type brandingBody struct {
 
 func TestBrandNameRenamesTheApp(t *testing.T) {
 	ctx := context.Background()
-	srv, st, cfg := setupTestServer(t)
+	// A capsule identity unlike any product name, so the reset below can tell them apart.
+	srv, st, cfg := setupTestServer(t, func(c *config.Config) { c.Server.AppName = "capsule-identity" })
 	admin := loginAs(t, srv, st, "root", "admin")
 	path := "/api/admin/branding/name"
 	got := decode[brandingBody](t, adminDo(t, srv, admin, "PUT", path, map[string]string{"name": "  Acme Chat  "}))
@@ -96,10 +98,10 @@ func TestBrandNameRenamesTheApp(t *testing.T) {
 	}
 	// Blank resets to the brand's product name; KY_APP_NAME (the capsule identity) is never shown.
 	got = decode[brandingBody](t, adminDo(t, srv, admin, "PUT", path, map[string]string{"name": " "}))
-	if got.Name != "Krotri Chat" || got.Name == cfg.Server.AppName || got.StoredName != "" {
+	if got.Name != web.ProductName || got.Name == cfg.Server.AppName || got.StoredName != "" {
 		t.Fatalf("after reset: %+v", got)
 	}
-	if s := decode[map[string]any](t, do(t, srv, "GET", "/api/settings", nil)); s["app_name"] != "Krotri Chat" {
+	if s := decode[map[string]any](t, do(t, srv, "GET", "/api/settings", nil)); s["app_name"] != web.ProductName {
 		t.Fatalf("login page default name: %v", s["app_name"])
 	}
 	if _, err := st.Settings().GetSetting(ctx, "brand_name"); !errors.Is(err, store.ErrNotFound) {

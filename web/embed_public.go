@@ -1,0 +1,16 @@
+//go:build !kyhosted
+
+package web
+
+import "embed"
+
+// The public build embeds the Ky web app and profile; a kyhosted build embeds Krotri
+// (embed_hosted.go).
+//
+//go:embed dist/*
+var distFS embed.FS
+
+//go:embed src/ky-ui/brand.json
+var brandJSON []byte
+
+const distDir = "dist"
