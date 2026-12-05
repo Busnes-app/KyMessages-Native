@@ -41,7 +41,7 @@ func TestPairingLifecycle(t *testing.T) {
 	}
 
 	// 3. Verify pairing by the QR secret
-	verified, _, err := svc.VerifyPairing(ctx, initRes.Secret, "Alice iPhone", "ios", "apns-token-12345")
+	verified, _, err := svc.VerifyPairing(ctx, initRes.Secret, "Alice iPhone", "ios", "apns-token-12345", nil)
 	if err != nil {
 		t.Fatalf("VerifyPairing failed: %v", err)
 	}
@@ -54,7 +54,7 @@ func TestPairingLifecycle(t *testing.T) {
 	if err != nil || p2.Status != "consumed" {
 		t.Fatalf("expected consumed status on second poll, got %v", p2)
 	}
-	if _, _, err := svc.VerifyPairing(ctx, initRes.Secret, "Attacker", "web", "other"); !errors.Is(err, devices.ErrPairingNotFound) {
+	if _, _, err := svc.VerifyPairing(ctx, initRes.Secret, "Attacker", "web", "other", nil); !errors.Is(err, devices.ErrPairingNotFound) {
 		t.Fatalf("consumed pairing was replayed: %v", err)
 	}
 }
@@ -77,7 +77,7 @@ func TestPairingRejectsAnythingButTheSecret(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, guess := range []string{"123456", "", initRes.Secret[:47], strings.ToUpper(initRes.Secret)} {
-		if _, _, err := svc.VerifyPairing(ctx, guess, "x", "pwa", ""); !errors.Is(err, devices.ErrPairingNotFound) {
+		if _, _, err := svc.VerifyPairing(ctx, guess, "x", "pwa", "", nil); !errors.Is(err, devices.ErrPairingNotFound) {
 			t.Errorf("guess %q: got %v, want ErrPairingNotFound", guess, err)
 		}
 	}
