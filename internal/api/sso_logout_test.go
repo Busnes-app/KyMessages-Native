@@ -109,6 +109,7 @@ func TestSSOLogoutContractAcrossReplicas(t *testing.T) {
 		}
 		r := httptest.NewRequest("POST", "/api/devices/pair/verify", strings.NewReader(`{"secret":"`+pending.Secret+`"}`))
 		r.Header.Set("Content-Type", "application/json")
+		r = r.WithContext(oidc.ClientContext(r.Context(), idp.httpClient)) // pair/verify asks KyIdentity
 		w = httptest.NewRecorder()
 		first.ServeHTTP(w, r)
 		derived = sessionCookie(w)

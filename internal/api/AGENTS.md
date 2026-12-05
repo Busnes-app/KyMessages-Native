@@ -28,6 +28,10 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   the first callback; they do not create an account. Register this URI on the KyIdentity OAuth client.
 - The SSO callback reads the database revocation generation before exchange and carries the
   verified IdP issuer/sid/iat into session issuance. Both device pairing steps inherit that binding.
+- `pair/verify` mints a new session without credentials, so for a KyIdentity account it first asks
+  KyIdentity `GET /api/suite/apps?sub=` (`identityAllowsPairing`, `sso.MayOpen`): an empty list (removed, disabled or
+  barred from the app) is 403, an unreachable KyIdentity 503, never a session (audit F-2-05).
+  Local accounts and installs without KyIdentity skip the call.
 - Installer directory events narrow canonical org_id in multi mode before calling the store;
   its transaction compares the subject/account binding before revision or authority changes.
 
