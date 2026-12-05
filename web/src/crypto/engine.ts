@@ -914,9 +914,16 @@ export class CryptoEngine {
     return this.identity.changes();
   }
 
-  /** KM-2 H3: the fingerprints to compare with userId, and whether they were verified. */
+  /**
+   * KM-2 H3: the fingerprints to compare with userId, and whether they were verified, after a
+   * pin sync so a mark made on another of the user's devices shows. A failed sync shows this
+   * device's view (the mark itself syncs, or fails, when changed).
+   */
   colleagueIdentity(userId: string): Promise<{ own: string; theirs: string; verified: boolean } | undefined> {
-    return this.identity.colleague(userId);
+    return this.locked(async () => {
+      await this.identity.beforeTrust().catch((e: unknown) => this.reportVerdict(e));
+      return this.identity.colleague(userId);
+    });
   }
 
   markColleagueVerified(userId: string, fingerprint: string, verified: boolean): Promise<void> {

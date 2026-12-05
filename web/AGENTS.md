@@ -44,7 +44,7 @@ Owns user interface components, service worker caching, PWA installation manifes
 - E3 identity (`crypto/identity.ts`, used by `CryptoEngine`; spec §3.1): an unverified device
   trusts and pins no one. `verifiedDevices` gives room keys only to devices whose member's master
   key is validly self-bound for the query's org, has no pending change (`mchg:`, checked first),
-  matches the pin (`mpin:` `{fingerprint, n, accepted, prev}`; the pin sync `beforeTrust` runs
+  matches the pin (`mpin:` `{fingerprint, n, accepted, prev, verified?, vn?}`; `verified`/`vn` is the KM-2 H3 mark, synced with the pin set: the higher `vn` wins, a tie that disagrees reads as not verified, a changed key starts unmarked, and an old device-local `mvfy:` mark is moved into its pin on the next sync; the pin sync `beforeTrust` runs
   ahead of every trust check and a failed sync fails the check) and both cross-signed the device
   and lists it on its newest signed device list. E7 (spec §3.2): every device has an X-Wing key
   (`xwing`, seed wrapped under the pickle key, deleted with the device's own keys) and signs

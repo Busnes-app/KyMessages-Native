@@ -152,12 +152,16 @@ interface LocalIdentity {
 /**
  * A pinned colleague. n counts the pin's changes; an accepted change records the fingerprint it
  * replaced (prev), so another device adopts it only as a change from exactly its own pin.
+ * verified (KM-2 H3) says the user compared this fingerprint out of band; vn counts its changes,
+ * so the newest mark wins across the user's devices. A changed key starts without it.
  */
 interface PinRecord {
   fingerprint: string;
   n: number;
   accepted: boolean;
   prev?: string;
+  verified?: boolean;
+  vn?: number;
 }
 
 interface RestoreCursor {
@@ -194,8 +198,6 @@ function abortable<T>(p: Promise<T>, signal?: AbortSignal, late?: () => Error | 
 const previousKey = (fp: string, version: number) => `identity:previous:${fp}:${version}`;
 const pinKey = (userId: string) => `mpin:${userId}`;
 const changeKey = (userId: string) => `mchg:${userId}`;
-/** KM-2 H3: the colleague fingerprint this device's user compared out of band and marked verified. */
-const verifiedKey = (userId: string) => `mvfy:${userId}`;
 /** The newest device list seen for one identity: scoped to org, user, fingerprint and version. */
 const listKey = (tenantId: string, userId: string, fingerprint: string, version: number) => `dlh:${tenantId}:${userId}:${fingerprint}:${version}`;
 /** The newest owner-signed list seen for one bot, per owner identity (E4). */
@@ -288,11 +290,12 @@ function validList(v: unknown): v is DeviceList {
 
 const validPin = (p: unknown): p is PinRecord =>
   isObj(p) && isStr(p.fingerprint, 64) && /^[0-9a-f]{64}$/.test(p.fingerprint) && typeof p.n === 'number' && typeof p.accepted === 'boolean' &&
-  (p.prev === undefined || isStr(p.prev, 64));
+  (p.prev === undefined || isStr(p.prev, 64)) && (p.verified === undefined || typeof p.verified === 'boolean') &&
+  (p.vn === undefined || (Number.isSafeInteger(p.vn) && (p.vn as number) >= 0));
 
 /** Pin sets compared by content, whatever order their keys arrived in. */
 function canon(pins: Record<string, PinRecord>): string {
-  return JSON.stringify(Object.keys(pins).sort().map((u) => [u, pins[u].fingerprint, pins[u].n, pins[u].accepted, pins[u].prev ?? '']));
+  return JSON.stringify(Object.keys(pins).sort().map((u) => [u, pins[u].fingerprint, pins[u].n, pins[u].accepted, pins[u].prev ?? '', pins[u].verified === true, pins[u].vn ?? 0]));
 }
 
 /** Groups a 64-hex-digit fingerprint for people to compare. */
@@ -602,16 +605,23 @@ export class Identity {
     if (!l) return undefined;
     const pin = await this.ctx.store.get<PinRecord>(pinKey(userId));
     if (!pin || !validPin(pin) || (await this.ctx.store.get(changeKey(userId)))) return undefined;
-    return { own: l.fingerprint, theirs: pin.fingerprint, verified: (await this.ctx.store.get<string>(verifiedKey(userId))) === pin.fingerprint };
+    return { own: l.fingerprint, theirs: pin.fingerprint, verified: pin.verified === true };
   }
 
-  /** Marks userId's pinned key verified, only if it is still exactly fingerprint. */
+  /**
+   * Marks userId's pinned key verified (or not), only if it is still exactly fingerprint. The
+   * mark is part of the synced pin set, so the user's other devices see it; it is stored here
+   * only once the signed shared write took it.
+   */
   markVerified(userId: string, fingerprint: string, verified: boolean): Promise<void> {
     return this.ctx.locked(async () => {
       const c = await this.colleague(userId);
       if (!c || c.theirs !== fingerprint) throw new Error('This key changed; compare it again.');
-      await this.ctx.store.write(verified ? [[verifiedKey(userId), fingerprint]] : [], verified ? [] : [verifiedKey(userId)]);
-      this.notify();
+      try {
+        await this.syncPins(new Map(), undefined, { user: userId, fingerprint, verified });
+      } finally {
+        this.notify();
+      }
     });
   }
 
@@ -1084,7 +1094,8 @@ export class Identity {
    * add: each is stored here only once the server took a set holding it, and one another device
    * pinned first wins (this device's key for that member becomes a pending change). Lock held.
    */
-  async syncPins(sights: ReadonlyMap<string, string> = new Map(), accept?: { user: string; previous: string; fingerprint: string }): Promise<void> {
+  async syncPins(sights: ReadonlyMap<string, string> = new Map(), accept?: { user: string; previous: string; fingerprint: string },
+    verify?: { user: string; fingerprint: string; verified: boolean }): Promise<void> {
     const l = await this.local();
     if (!l) {
       if (accept) throw new Error('Only a verified device can accept an identity change.');
@@ -1118,6 +1129,16 @@ export class Identity {
       const merged: Record<string, PinRecord> = {};
       const writes: [string, unknown][] = [];
       const deletes: string[] = [];
+      // KM-2 H3 marks were once device-local (mvfy:<user>): one joins its pin as a change, then goes.
+      for (const [k, fp] of await this.ctx.store.list<string>('mvfy:')) {
+        const a = local.get(k.slice(5));
+        if (a && a.fingerprint === fp && a.vn === undefined) {
+          const m: PinRecord = { ...a, verified: true, vn: 1 };
+          local.set(k.slice(5), m);
+          writes.push([k.replace('mvfy:', 'mpin:'), m]);
+        }
+        deletes.push(k);
+      }
       // First sights become pins only after the server took them (tentative until then).
       const tentative: [string, unknown][] = [];
       for (const [user, fp] of sights) {
@@ -1144,7 +1165,12 @@ export class Identity {
         }
         if (a.fingerprint === r.fingerprint) {
           const newer = r.n > a.n ? r : a;
-          const m: PinRecord = { fingerprint: a.fingerprint, n: Math.max(a.n, r.n), accepted: a.accepted || r.accepted, ...(newer.prev ? { prev: newer.prev } : {}) };
+          // The newer mark wins; two different marks at one count read as not verified.
+          const av = a.vn ?? 0;
+          const rv = r.vn ?? 0;
+          const v = av === rv ? a.verified === true && r.verified === true : (av > rv ? a : r).verified === true;
+          const m: PinRecord = { fingerprint: a.fingerprint, n: Math.max(a.n, r.n), accepted: a.accepted || r.accepted, ...(newer.prev ? { prev: newer.prev } : {}),
+            ...(av || rv ? { verified: v, vn: Math.max(av, rv) } : {}) };
           merged[user] = m;
           if (canon({ x: m }) !== canon({ x: a })) writes.push([pinKey(user), m]);
           // Agreeing again settles a pending change to this same key.
@@ -1212,6 +1238,14 @@ export class Identity {
           merged[accept.user] = accepted;
         }
       }
+      // A mark applies only to exactly the shared pin it was made on, with no change pending.
+      let marked: PinRecord | undefined;
+      if (verify) {
+        const m = merged[verify.user];
+        if (!m || m.fingerprint !== verify.fingerprint || (await this.ctx.store.get(changeKey(verify.user)))) throw new Error('This key changed; compare it again.');
+        marked = { ...m, verified: verify.verified, vn: (m.vn ?? 0) + 1 };
+        merged[verify.user] = marked;
+      }
       if (canon(merged) !== canon(remote)) {
         const sealed = pqc.pinsSeal(seeds.master, l.tenant_id, this.ctx.userId, counter + 1, b64(JSON.stringify(merged)));
         const signature = pqc.signPinsWrite(seeds.master, l.tenant_id, this.ctx.userId, l.version, counter + 1, sealed);
@@ -1225,6 +1259,7 @@ export class Identity {
       }
       // putIfAbsent: a pin another tab stored meanwhile is never overwritten.
       for (const [k, v] of tentative) await this.ctx.store.putIfAbsent(k, v);
+      if (verify && marked) await this.ctx.store.write([[pinKey(verify.user), marked]], []);
       const took = accepted ?? adopted;
       if (accept && took) {
         await this.ctx.store.write([[pinKey(accept.user), took], ...(rebased ? [[changeKey(accept.user), rebased] as [string, unknown]] : [])], rebased ? [] : [changeKey(accept.user)]);
