@@ -4,7 +4,6 @@ import { formatFingerprint } from '../../crypto/identity';
 import { safetyNumber } from '../../crypto/safetyNumber';
 
 interface Props {
-  currentUserId: string;
   userId: string;
   label: string;
 }
@@ -15,7 +14,7 @@ type View = { kind: 'loading' } | { kind: 'none' } | { kind: 'ready'; theirs: st
  * KM-2 H3: compares a colleague's master key out of band, by safety number or fingerprint, and
  * records the answer on this device. A key that changes later reads as not verified again.
  */
-export const VerifyIdentity: React.FC<Props> = ({ currentUserId, userId, label }) => {
+export const VerifyIdentity: React.FC<Props> = ({ userId, label }) => {
   const [view, setView] = useState<View>({ kind: 'loading' });
   const [err, setErr] = useState('');
   const [tick, setTick] = useState(0);
@@ -27,7 +26,7 @@ export const VerifyIdentity: React.FC<Props> = ({ currentUserId, userId, label }
       try {
         const c = await colleagueIdentity(userId);
         if (!c) return live && setView({ kind: 'none' });
-        const number = await safetyNumber({ userId: currentUserId, fingerprint: c.own }, { userId, fingerprint: c.theirs });
+        const number = await safetyNumber(c.own, c.theirs);
         if (live) setView({ kind: 'ready', theirs: c.theirs, own: c.own, number, verified: c.verified });
       } catch {
         if (live) setView({ kind: 'none' });
@@ -36,7 +35,7 @@ export const VerifyIdentity: React.FC<Props> = ({ currentUserId, userId, label }
     return () => {
       live = false;
     };
-  }, [currentUserId, userId, tick]);
+  }, [userId, tick]);
 
   if (view.kind === 'loading') return <p className="chat-drawer-muted">Checking keys…</p>;
   if (view.kind === 'none') {

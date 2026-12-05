@@ -12,6 +12,7 @@ import (
 	"strconv"
 
 	"github.com/Busnes-app/ky-primitives/hybridsig"
+	"github.com/Busnes-app/ky-primitives/kt"
 	"github.com/Busnes-app/ky-primitives/xwing"
 )
 
@@ -291,6 +292,20 @@ var calls = map[string]call{
 		}
 		fp := Fingerprint(pub)
 		return hex.EncodeToString(fp[:]), nil
+	}},
+	// safetyNumber(app, fingerprint_hex, fingerprint_hex): ky-primitives' shared v1 safety number
+	// (kt.SafetyNumber), sixty digits in groups of five, the same from either side.
+	"safetyNumber": {3, func(a []string) (any, error) {
+		x, errX := hex.DecodeString(a[1])
+		y, errY := hex.DecodeString(a[2])
+		if errX != nil || errY != nil {
+			return nil, errArg
+		}
+		s, err := kt.SafetyNumber(a[0], x, y)
+		if err != nil {
+			return nil, err
+		}
+		return s.Digits(), nil
 	}},
 	// signMaster(seed, tenant, user): the master key's self-binding.
 	"signMaster": {3, signWith(DomainMaster, masterMsg)},
