@@ -12,10 +12,30 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"golang.org/x/oauth2"
 )
 
 // ErrSuiteOff is a suite call on an install without KyIdentity configured.
 var ErrSuiteOff = errors.New("sso: KyIdentity suite directory not configured")
+
+// MayOpen reports whether KyIdentity still lets sub open this app: GET /api/suite/apps?sub= is
+// empty for a removed, disabled or barred user. ErrSuiteOff without KyIdentity. A client the
+// caller put in ctx (oidc.ClientContext, tests) makes the call, as for the other IdP calls.
+func (k *KyIdentityClient) MayOpen(ctx context.Context, sub string) (bool, error) {
+	dir, err := k.SuiteDirectory()
+	if err != nil {
+		return false, err
+	}
+	if dir == nil {
+		return false, ErrSuiteOff
+	}
+	if c, ok := ctx.Value(oauth2.HTTPClient).(*http.Client); ok {
+		dir.HTTP = c
+	}
+	apps, err := dir.Apps(ctx, sub)
+	return len(apps) > 0, err
+}
 
 // SuiteRequest calls KyIdentity's /api/suite/<path> with this app's client credentials
 // (client_secret_basic), for the routes ky-primitives/suitedir does not cover (the storage pool,

@@ -1,12 +1,14 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/devices"
+	"github.com/Busnes-app/ky_server_base/internal/sso"
 	"github.com/Busnes-app/ky_server_base/internal/store"
 )
 
@@ -75,6 +77,14 @@ func (s *Server) handlePairVerify(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, "Pairing failed")
 		return
 	}
+	switch ok, err := s.identityAllowsPairing(r.Context(), user); {
+	case err != nil:
+		s.writeError(w, http.StatusServiceUnavailable, "Could not confirm the account with KyIdentity; try again")
+		return
+	case !ok:
+		s.writeError(w, http.StatusForbidden, "This account no longer has access")
+		return
+	}
 	_ = s.store.Audit().LogAudit(r.Context(), &store.AuditRecord{
 		UserID:    user.ID,
 		Action:    "device.paired",
@@ -98,6 +108,21 @@ func (s *Server) handlePairVerify(w http.ResponseWriter, r *http.Request) {
 		"session_token": sessionToken,
 		"device_name":   pairing.DeviceName,
 	})
+}
+
+// identityAllowsPairing asks KyIdentity whether a KyIdentity account may still open this app.
+// Pairing mints a fresh session without credentials, so without this a removed or disabled
+// member could renew a session forever (audit F-2-05). Local accounts, and installs without
+// KyIdentity, have no one to ask.
+func (s *Server) identityAllowsPairing(ctx context.Context, user *store.User) (bool, error) {
+	if user.SSOProvider != "kyidentity" || user.SSOSubject == "" {
+		return true, nil
+	}
+	ok, err := s.kyidentity.MayOpen(ctx, user.SSOSubject)
+	if errors.Is(err, sso.ErrSuiteOff) {
+		return true, nil
+	}
+	return ok, err
 }
 
 // handlePairPoll takes the secret in a POST body: it is the credential pair/verify redeems for

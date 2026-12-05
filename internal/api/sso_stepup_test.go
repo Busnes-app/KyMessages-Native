@@ -113,6 +113,8 @@ func makeFakeIdP(t *testing.T, cfg *config.Config, tls bool) *fakeIdP {
 				return
 			}
 			_, _ = w.Write([]byte(`{"domains":["suite.test","xn--bcher-kva.test"]}`))
+		case "/api/suite/apps": // every member may still open the app
+			_, _ = w.Write([]byte(`{"apps":[{"id":"client","name":"Chat","url":"https://chat.example.test/"}]}`))
 		case "/keys":
 			_ = json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]string{{"kty": "RSA", "kid": "k", "alg": "RS256", "use": "sig", "n": base64.RawURLEncoding.EncodeToString(key.N.Bytes()), "e": "AQAB"}}})
 		case "/token":
