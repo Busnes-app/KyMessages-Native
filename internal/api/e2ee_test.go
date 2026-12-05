@@ -359,3 +359,35 @@ func TestE2EEMailNeedsASharedRoomAndIsCapped(t *testing.T) {
 		t.Fatalf("mail after bob read his box = %d", c)
 	}
 }
+
+// Audit U8-1: naming one device many times in a claim takes one key, not every one-time key.
+func TestE2EEClaimTakesOneKeyPerDevice(t *testing.T) {
+	srv, st, _ := newMultiTenantTestServer(t)
+	alice, aliceTok := createOrgUser(t, st, "usr_e2c_alice", "e2calice", "user", orgA)
+	bob, bobTok := createOrgUser(t, st, "usr_e2c_bob", "e2cbob", "user", orgA)
+	bd := newTestDevice(t, bob.ID, "DEV_C_BOB")
+	if rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/keys/upload", bobTok, map[string]any{
+		"device_id": bd.id, "device_keys": bd.keys(), "one_time_keys": []map[string]string{bd.otk("AAAAAQ"), bd.otk("AAAAAg")}, "fallback_key": bd.otk("AAAAFB"),
+	}, nil); rec.Code != http.StatusOK {
+		t.Fatalf("upload = %d %s", rec.Code, rec.Body.String())
+	}
+	shareRoom(t, st, orgA, alice.ID, bob.ID)
+	claim := func(n int) []map[string]any {
+		devs := make([]map[string]string, n)
+		for i := range devs {
+			devs[i] = map[string]string{"user_id": bob.ID, "device_id": bd.id}
+		}
+		rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/keys/claim", aliceTok, map[string]any{"devices": devs}, nil)
+		var out struct{ Keys []map[string]any }
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &out) != nil {
+			t.Fatalf("claim = %d %s", rec.Code, rec.Body.String())
+		}
+		return out.Keys
+	}
+	if got := claim(100); len(got) != 1 || got[0]["fallback"] != false {
+		t.Fatalf("claim naming the device 100 times = %d keys, want one one-time key", len(got))
+	}
+	if got := claim(1); len(got) != 1 || got[0]["fallback"] != false {
+		t.Fatalf("next claim = %d keys, want the second one-time key", len(got))
+	}
+}
