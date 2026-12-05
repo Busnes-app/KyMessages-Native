@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The private hosted build (`-tags kyhosted`) now accepts only the Krotri identity provider, `https://id.krotri.app` and the qualification cell `https://id.staging.krotri.app`, matching KyIdentity. The old Zentri issuers are refused. Public and end-to-end test builds are unchanged.
 - `POST /api/v1/keys/claim` hands out at most one key per device per request: naming a device many times no longer drains its one-time keys in one call (audit U8-1).
 - Calls between members are end-to-end encrypted through the relay (LiveKit SFU) too, so a member-only call no longer asks "Continue without end-to-end encryption?" when it moves there. Direct and relayed calls use one frame format, LiveKit's FrameCryptor (call keys `kymessages.call_key.v3`), which native clients can share. A browser tab from before this release cannot hear or see one from after it, and is told to update or reload. With a guest in the call, the relay still carries the media without end-to-end encryption, and only after the question. Hosted member-only calls may now move to the relay when they outgrow a direct call.
 - Refresh curve25519-dalek to 5.1.0 for RUSTSEC-2026-0620 and prepare application version 0.4.3. The browser crypto core remains WebAssembly; no key, ciphertext or database migration is required.
