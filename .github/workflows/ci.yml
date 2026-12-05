@@ -199,12 +199,35 @@ jobs:
         run: npm run build
         working-directory: web
 
-      # web/dist is embedded into the Go binary, so a stale commit ships a stale UI. Status, not
-      # diff: a new hashed bundle is an untracked file, which git diff never reports.
-      - name: Committed web/dist matches source
+      # web/dist (Ky, public binaries) and web/hosted/dist (Krotri, the hosted binary) are embedded
+      # into the Go binary, so a stale commit ships a stale UI. Status, not diff: a new hashed
+      # bundle is an untracked file, which git diff never reports.
+      - name: Committed web/dist and web/hosted/dist match source
         run: |
-          dirty="$(git status --porcelain -- web/dist)"
+          dirty="$(git status --porcelain -- web/dist web/hosted/dist)"
           if [ -n "$dirty" ]; then printf '%s\n' "$dirty"; exit 1; fi
+
+      - name: Ky and Krotri builds name their own brand (ky-ui check-brand --built)
+        run: |
+          node web/src/ky-ui/check-brand.mjs --built web/dist/index.html web/dist/manifest.json
+          KY_BRAND=krotri node web/src/ky-ui/check-brand.mjs --built web/hosted/dist/index.html web/hosted/dist/manifest.json
+
+      # The screen gallery (ky-launch#11): each build's sign-in page at light/dark x 390/1280,
+      # checked for its own title, heading and starting theme (web/browser/gallery.mjs).
+      - name: brand gallery, Ky and Krotri
+        working-directory: web
+        run: |
+          npx --no-install playwright install --with-deps chromium
+          node browser/gallery.mjs ky "$RUNNER_TEMP/brand-gallery"
+          node browser/gallery.mjs krotri "$RUNNER_TEMP/brand-gallery"
+
+      - name: upload the brand gallery
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: brand-gallery
+          path: ${{ runner.temp }}/brand-gallery
+          if-no-files-found: ignore
 
       # The bot device bundle (E4): shared vectors, trust, and Olm/Megolm with web/crypto's core.
       - name: Bot bundle (Python)

@@ -1,7 +1,11 @@
+export type ThemeBrand = 'ky' | 'krotri';
 export type ThemeId =
-  | 'busnes-light' | 'busnes-dark' | 'light-matter' | 'dark-matter' | 'white-cliffs' | 'ocean'
-  | 'forest-light' | 'forest' | 'polished-ky' | 'patina-ky' | 'paper' | 'nord';
-export type PairId = 'busnes-pair' | 'matter-pair' | 'ocean-pair' | 'forest-pair' | 'ky-pair' | 'nord-pair';
+  | 'busnes-light' | 'busnes-dark' | 'heather-light' | 'heather-dark'
+  | 'light-matter' | 'dark-matter' | 'keystone-light' | 'keystone-dark'
+  | 'forest-light' | 'forest' | 'damson-light' | 'damson-dark' | 'paper' | 'nord';
+export type PairId =
+  | 'busnes-pair' | 'heather-pair' | 'matter-pair' | 'keystone-pair'
+  | 'forest-pair' | 'damson-pair' | 'nord-pair';
 export type NamedThemeId = Exclude<ThemeId, 'busnes-light' | 'busnes-dark'>;
 export interface CatalogTheme {
   readonly id: ThemeId;
@@ -9,12 +13,14 @@ export interface CatalogTheme {
   readonly scheme: 'light' | 'dark';
   readonly pair: PairId;
   readonly aliases: readonly string[];
+  readonly brand: ThemeBrand | null;
 }
 export interface ThemePair {
   readonly id: PairId;
   readonly name: string;
   readonly light: ThemeId;
   readonly dark: ThemeId;
+  readonly brand: ThemeBrand | null;
 }
 export interface SystemTheme {
   readonly id: 'system';
@@ -47,6 +53,8 @@ export const THEME_CATALOG: readonly CatalogTheme[];
 export const THEME_PAIRS: readonly ThemePair[];
 export const THEME_PALETTES: Readonly<Record<NamedThemeId, ThemePalette>>;
 export const THEME_VARIABLES: Readonly<Record<keyof ThemePalette | 'warning', string>>;
+export function pairsForBrand(brand?: ThemeBrand): ThemePair[];
+export function catalogForBrand(brand?: ThemeBrand): CatalogTheme[];
 export function findPair(value: unknown): ThemePair | undefined;
 /** A pair ID resolves to its half for `dark`, by default the OS scheme. */
 export function findTheme(value: unknown, dark?: boolean): CatalogTheme | SystemTheme | undefined;

@@ -1,0 +1,155 @@
+{
+  "suite": "Krotri",
+  "legal": {
+    "eula": "https://krotri.com/eula.html",
+    "privacy": "https://krotri.com/privacy.html"
+  },
+  "defaultTheme": "heather-pair",
+  "strings": {
+    "operatorLine": "Krotri is operated by busnes.app LLC. Built on Ky Technologies.",
+    "technologyLine": "Built on Ky Technologies.",
+    "encryptedMailSubject": "[Encrypted] Email sent by Krotri Mail"
+  },
+  "products": {
+    "kypost": {
+      "title": "Krotri Mail",
+      "manifest": {
+        "name": "Krotri Mail",
+        "short_name": "Mail"
+      },
+      "native": {
+        "name": "Krotri Mail",
+        "launcherLabel": "Mail"
+      },
+      "store": {
+        "title": "Krotri Mail"
+      }
+    },
+    "kydrive": {
+      "title": "Krotri Drive",
+      "manifest": {
+        "name": "Krotri Drive",
+        "short_name": "Drive"
+      },
+      "native": {
+        "name": "Krotri Drive",
+        "launcherLabel": "Drive"
+      },
+      "store": {
+        "title": "Krotri Drive"
+      }
+    },
+    "kycalendar": {
+      "title": "Krotri Calendar",
+      "manifest": {
+        "name": "Krotri Calendar",
+        "short_name": "Calendar"
+      },
+      "native": {
+        "name": "Krotri Calendar",
+        "launcherLabel": "Calendar"
+      },
+      "store": {
+        "title": "Krotri Calendar"
+      }
+    },
+    "kynotes": {
+      "title": "Krotri Notes",
+      "manifest": {
+        "name": "Krotri Notes",
+        "short_name": "Notes"
+      },
+      "native": {
+        "name": "Krotri Notes",
+        "launcherLabel": "Notes"
+      },
+      "store": {
+        "title": "Krotri Notes"
+      }
+    },
+    "kymessage": {
+      "title": "Krotri Chat",
+      "manifest": {
+        "name": "Krotri Chat",
+        "short_name": "Chat"
+      },
+      "native": {
+        "name": "Krotri Chat",
+        "launcherLabel": "Chat"
+      },
+      "store": {
+        "title": "Krotri Chat"
+      }
+    },
+    "kyvault": {
+      "title": "Krotri Vault",
+      "manifest": {
+        "name": "Krotri Vault",
+        "short_name": "Vault"
+      },
+      "native": {
+        "name": "Krotri Vault",
+        "launcherLabel": "Vault"
+      },
+      "store": {
+        "title": "Krotri Vault"
+      }
+    },
+    "kyidentity": {
+      "title": "Krotri Account",
+      "manifest": {
+        "name": "Krotri Account",
+        "short_name": "Account"
+      },
+      "native": {
+        "name": "Krotri Account",
+        "launcherLabel": "Account"
+      },
+      "store": {
+        "title": "Krotri Account"
+      }
+    },
+    "kyverify": {
+      "title": "Krotri Verify",
+      "manifest": {
+        "name": "Krotri Verify",
+        "short_name": "Verify"
+      },
+      "native": {
+        "name": "Krotri Verify",
+        "launcherLabel": "Verify"
+      },
+      "store": {
+        "title": "Krotri Verify"
+      }
+    },
+    "kyauth": {
+      "title": "Krotri Auth",
+      "manifest": {
+        "name": "Krotri Auth",
+        "short_name": "Auth"
+      },
+      "native": {
+        "name": "Krotri Auth",
+        "launcherLabel": "Auth"
+      },
+      "store": {
+        "title": "Krotri Auth"
+      }
+    },
+    "kyvault-extension": {
+      "title": "Krotri Vault extension",
+      "manifest": {
+        "name": "Krotri Vault extension",
+        "short_name": "Krotri"
+      },
+      "native": {
+        "name": "Krotri Vault extension",
+        "launcherLabel": "Vault"
+      },
+      "store": {
+        "title": "Krotri Vault extension"
+      }
+    }
+  }
+}

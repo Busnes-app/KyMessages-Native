@@ -1,149 +1,150 @@
 {
-  "suite": "Krotri",
+  "suite": "Ky",
+  "defaultTheme": "system",
   "strings": {
-    "operatorLine": "Krotri is operated by busnes.app LLC. Built on Ky Technologies.",
+    "operatorLine": "Built on Ky Technologies.",
     "technologyLine": "Built on Ky Technologies.",
-    "encryptedMailSubject": "[Encrypted] Email sent by Krotri Mail"
+    "encryptedMailSubject": "[Encrypted] Email Sent by KyPost"
   },
   "products": {
     "kypost": {
-      "title": "Krotri Mail",
+      "title": "KyPost",
       "manifest": {
-        "name": "Krotri Mail",
-        "short_name": "Mail"
+        "name": "KyPost",
+        "short_name": "KyPost"
       },
       "native": {
-        "name": "Krotri Mail",
-        "launcherLabel": "Mail"
+        "name": "KyPost",
+        "launcherLabel": "KyPost"
       },
       "store": {
-        "title": "Krotri Mail"
+        "title": "KyPost"
       }
     },
     "kydrive": {
-      "title": "Krotri Drive",
+      "title": "KyDrive",
       "manifest": {
-        "name": "Krotri Drive",
-        "short_name": "Drive"
+        "name": "KyDrive",
+        "short_name": "KyDrive"
       },
       "native": {
-        "name": "Krotri Drive",
-        "launcherLabel": "Drive"
+        "name": "KyDrive",
+        "launcherLabel": "KyDrive"
       },
       "store": {
-        "title": "Krotri Drive"
+        "title": "KyDrive"
       }
     },
     "kycalendar": {
-      "title": "Krotri Calendar",
+      "title": "KyCalendar",
       "manifest": {
-        "name": "Krotri Calendar",
-        "short_name": "Calendar"
+        "name": "KyCalendar",
+        "short_name": "KyCalendar"
       },
       "native": {
-        "name": "Krotri Calendar",
-        "launcherLabel": "Calendar"
+        "name": "KyCalendar",
+        "launcherLabel": "KyCalendar"
       },
       "store": {
-        "title": "Krotri Calendar"
+        "title": "KyCalendar"
       }
     },
     "kynotes": {
-      "title": "Krotri Notes",
+      "title": "KyNotes",
       "manifest": {
-        "name": "Krotri Notes",
-        "short_name": "Notes"
+        "name": "KyNotes",
+        "short_name": "KyNotes"
       },
       "native": {
-        "name": "Krotri Notes",
-        "launcherLabel": "Notes"
+        "name": "KyNotes",
+        "launcherLabel": "KyNotes"
       },
       "store": {
-        "title": "Krotri Notes"
+        "title": "KyNotes"
       }
     },
     "kymessage": {
-      "title": "Krotri Chat",
+      "title": "KyMessages",
       "manifest": {
-        "name": "Krotri Chat",
-        "short_name": "Chat"
+        "name": "KyMessages",
+        "short_name": "KyMessages"
       },
       "native": {
-        "name": "Krotri Chat",
-        "launcherLabel": "Chat"
+        "name": "KyMessages",
+        "launcherLabel": "KyMessages"
       },
       "store": {
-        "title": "Krotri Chat"
+        "title": "KyMessages"
       }
     },
     "kyvault": {
-      "title": "Krotri Vault",
+      "title": "KyVault",
       "manifest": {
-        "name": "Krotri Vault",
-        "short_name": "Vault"
+        "name": "KyVault",
+        "short_name": "KyVault"
       },
       "native": {
-        "name": "Krotri Vault",
-        "launcherLabel": "Vault"
+        "name": "KyVault",
+        "launcherLabel": "KyVault"
       },
       "store": {
-        "title": "Krotri Vault"
+        "title": "KyVault"
       }
     },
     "kyidentity": {
-      "title": "Krotri Account",
+      "title": "KyIdentity",
       "manifest": {
-        "name": "Krotri Account",
-        "short_name": "Account"
+        "name": "KyIdentity",
+        "short_name": "KyIdentity"
       },
       "native": {
-        "name": "Krotri Account",
-        "launcherLabel": "Account"
+        "name": "KyIdentity",
+        "launcherLabel": "KyIdentity"
       },
       "store": {
-        "title": "Krotri Account"
+        "title": "KyIdentity"
       }
     },
     "kyverify": {
-      "title": "Krotri Verify",
+      "title": "KyVerify",
       "manifest": {
-        "name": "Krotri Verify",
-        "short_name": "Verify"
+        "name": "KyVerify",
+        "short_name": "KyVerify"
       },
       "native": {
-        "name": "Krotri Verify",
-        "launcherLabel": "Verify"
+        "name": "KyVerify",
+        "launcherLabel": "KyVerify"
       },
       "store": {
-        "title": "Krotri Verify"
+        "title": "KyVerify"
       }
     },
     "kyauth": {
-      "title": "Krotri Auth",
+      "title": "KyAuth",
       "manifest": {
-        "name": "Krotri Auth",
-        "short_name": "Auth"
+        "name": "KyAuth",
+        "short_name": "KyAuth"
       },
       "native": {
-        "name": "Krotri Auth",
-        "launcherLabel": "Auth"
+        "name": "KyAuth",
+        "launcherLabel": "KyAuth"
       },
       "store": {
-        "title": "Krotri Auth"
+        "title": "KyAuth"
       }
     },
     "kyvault-extension": {
-      "title": "Krotri Vault extension",
+      "title": "KyVault",
       "manifest": {
-        "name": "Krotri Vault extension",
-        "short_name": "Krotri"
+        "name": "KyVault",
+        "short_name": "KyVault"
       },
       "native": {
-        "name": "Krotri Vault extension",
-        "launcherLabel": "Vault"
+        "name": "KyVault",
+        "launcherLabel": "KyVault"
       },
       "store": {
-        "title": "Krotri Vault extension"
+        "title": "KyVault"
       }
     }
   }

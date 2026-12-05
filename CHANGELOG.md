@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Self-hosted builds are KyMessages again; the hosted build stays Krotri Chat (ky-launch#11).** ky-ui 0.19.0 is vendored and the web app is built twice: Ky (`web/dist`: KyMessages, KyIdentity, Busnes) for every public binary, and Krotri (`web/hosted/dist`: Krotri Chat, Krotri Account, Heather) embedded only by the `kyhosted` binary, which also takes its default workspace name from the Krotri profile. The Busnes "B" logo is replaced by the KyMessages icon from Busnes.app-site. Saved themes and storage keys are unchanged. Krotri web icons are not included yet.
 - Pairing a device (`POST /api/devices/pair/verify`) now asks KyIdentity whether the member may still open KyMessages and refuses a removed or disabled member (403), or answers 503 when KyIdentity cannot be reached, so an old session can no longer be renewed indefinitely by pairing (audit F-2-05). Local accounts are unchanged.
 - The private hosted build (`-tags kyhosted`) now accepts only the Krotri identity provider, `https://id.krotri.app` and the qualification cell `https://id.staging.krotri.app`, matching KyIdentity. The old Zentri issuers are refused. Public and end-to-end test builds are unchanged.
 - `POST /api/v1/keys/claim` hands out at most one key per device per request: naming a device many times no longer drains its one-time keys in one call (audit U8-1).
