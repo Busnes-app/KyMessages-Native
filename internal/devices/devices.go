@@ -76,7 +76,8 @@ func (s *PairingService) InitPairing(ctx context.Context, user *store.User, auth
 }
 
 // VerifyPairing redeems the QR secret from a client device.
-func (s *PairingService) VerifyPairing(ctx context.Context, secret, deviceName, platform, pushToken string) (*store.DevicePairing, *store.User, error) {
+// allow runs before the pairing is consumed, so its refusal or error leaves the pairing usable.
+func (s *PairingService) VerifyPairing(ctx context.Context, secret, deviceName, platform, pushToken string, allow func(context.Context, *store.User) error) (*store.DevicePairing, *store.User, error) {
 	pairing, err := s.store.Devices().GetPairingBySecret(ctx, secret)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrPairingExpired) {
@@ -91,6 +92,11 @@ func (s *PairingService) VerifyPairing(ctx context.Context, secret, deviceName, 
 	user, err := s.store.Users().GetUserByID(ctx, pairing.UserID)
 	if err != nil || user.Status != "active" || user.MustChangePassword {
 		return nil, nil, ErrPairingNotFound
+	}
+	if allow != nil {
+		if err := allow(ctx, user); err != nil {
+			return nil, nil, err
+		}
 	}
 	if err := s.store.Devices().ConsumePairing(ctx, pairing.Secret, deviceName, platform, pushToken); err != nil {
 		if errors.Is(err, store.ErrNotFound) {

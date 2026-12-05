@@ -68,21 +68,19 @@ func (s *Server) handlePairVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pairing, user, err := s.pairing.VerifyPairing(r.Context(), req.Secret, req.DeviceName, req.Platform, req.PushToken)
-	if errors.Is(err, devices.ErrPairingNotFound) {
+	pairing, user, err := s.pairing.VerifyPairing(r.Context(), req.Secret, req.DeviceName, req.Platform, req.PushToken, s.identityAllowsPairing)
+	switch {
+	case errors.Is(err, devices.ErrPairingNotFound):
 		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
-	}
-	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, "Pairing failed")
+	case errors.Is(err, errPairingDenied):
+		s.writeError(w, http.StatusForbidden, "This account no longer has access")
 		return
-	}
-	switch ok, err := s.identityAllowsPairing(r.Context(), user); {
-	case err != nil:
+	case errors.Is(err, errIdentityUnavailable):
 		s.writeError(w, http.StatusServiceUnavailable, "Could not confirm the account with KyIdentity; try again")
 		return
-	case !ok:
-		s.writeError(w, http.StatusForbidden, "This account no longer has access")
+	case err != nil:
+		s.writeError(w, http.StatusInternalServerError, "Pairing failed")
 		return
 	}
 	_ = s.store.Audit().LogAudit(r.Context(), &store.AuditRecord{
@@ -110,19 +108,29 @@ func (s *Server) handlePairVerify(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+var (
+	errPairingDenied       = errors.New("account no longer has access")
+	errIdentityUnavailable = errors.New("kyidentity unavailable")
+)
+
 // identityAllowsPairing asks KyIdentity whether a KyIdentity account may still open this app.
 // Pairing mints a fresh session without credentials, so without this a removed or disabled
 // member could renew a session forever (audit F-2-05). Local accounts, and installs without
-// KyIdentity, have no one to ask.
-func (s *Server) identityAllowsPairing(ctx context.Context, user *store.User) (bool, error) {
+// KyIdentity, have no one to ask. It runs before the pairing is consumed, so a retry works.
+func (s *Server) identityAllowsPairing(ctx context.Context, user *store.User) error {
 	if user.SSOProvider != "kyidentity" || user.SSOSubject == "" {
-		return true, nil
+		return nil
 	}
 	ok, err := s.kyidentity.MayOpen(ctx, user.SSOSubject)
-	if errors.Is(err, sso.ErrSuiteOff) {
-		return true, nil
+	switch {
+	case errors.Is(err, sso.ErrSuiteOff):
+		return nil
+	case err != nil:
+		return errIdentityUnavailable
+	case !ok:
+		return errPairingDenied
 	}
-	return ok, err
+	return nil
 }
 
 // handlePairPoll takes the secret in a POST body: it is the credential pair/verify redeems for

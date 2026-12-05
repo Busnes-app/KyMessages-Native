@@ -59,7 +59,7 @@ func TestPairVerifyRefusesAMemberKyIdentityRemoved(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	verify := func() (int, string) {
+	pairing := func() string {
 		t.Helper()
 		secret := crypto.RandomHex(24)
 		if err := st.Devices().CreatePairing(ctx, &store.DevicePairing{
@@ -68,9 +68,14 @@ func TestPairVerifyRefusesAMemberKyIdentityRemoved(t *testing.T) {
 		}, ""); err != nil {
 			t.Fatal(err)
 		}
+		return secret
+	}
+	verifyWith := func(secret string) (int, string) {
+		t.Helper()
 		w := postJSON(t, srv, "/api/devices/pair/verify", "192.0.2.30:1000", map[string]string{"secret": secret, "platform": "pwa"})
 		return w.Code, w.Body.String()
 	}
+	verify := func() (int, string) { t.Helper(); return verifyWith(pairing()) }
 
 	code, body := verify()
 	mu.Lock()
@@ -102,8 +107,16 @@ func TestPairVerifyRefusesAMemberKyIdentityRemoved(t *testing.T) {
 	mu.Lock()
 	down = true
 	mu.Unlock()
-	if code, body := verify(); code != http.StatusServiceUnavailable || strings.Contains(body, "session_token") {
+	retry := pairing()
+	if code, body := verifyWith(retry); code != http.StatusServiceUnavailable || strings.Contains(body, "session_token") {
 		t.Fatalf("KyIdentity unreachable: %d %s, want 503 and no session", code, body)
+	}
+	// The check runs before the pairing is consumed, so "try again" works with the same code.
+	mu.Lock()
+	down, apps = false, `{"apps":[{"id":"kymessages","name":"Chat","url":"https://chat.example.test/"}]}`
+	mu.Unlock()
+	if code, body := verifyWith(retry); code != http.StatusOK || !strings.Contains(body, `"session_token":"`) {
+		t.Fatalf("retry after KyIdentity returned: %d %s, want 200 and a session", code, body)
 	}
 	// With the directory secret set (render.py's half), KyIdentity's signed deactivation ends the
 	// sessions the member already holds.
