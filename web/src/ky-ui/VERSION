@@ -1,5 +1,5 @@
 {
-  "version": "0.19.0",
+  "version": "0.19.1",
   "source": "https://github.com/Busnes-app/ky-ui",
   "files": {
     "tokens.css": "818d5e00db49b4cfb9d991ffb6f32fdcbc8bbfed70b4fe3b632073372ec32c2a",
@@ -19,10 +19,10 @@
     "update.d.ts": "af047788c0c52979ead9e4d12edf01ecea63ce4ad3a8d715d298bd89d8632dc9",
     "check-vendor.mjs": "1fdca377e486e52d9e660893ebfc2f1a90ddb6578eca24d8f844bb5485f3e053",
     "brand.json": "4c48c9db47e9ecae3b1be31c56da629caa6d66edd906f0aae1bac9e6bc8f78a7",
-    "brand-krotri.json": "386e678f88380002f2f48783ab9fa89e71c4d433d73b89629637a16f0a8a3c90",
+    "brand-krotri.json": "a8371c12ad444aeffb67dde97fb8285e927d24e084fd62413b97f6203de2397e",
     "check-brand.mjs": "6854eece539c13eb09230a8aa46d6b04c97760f3ffe110052822a6ca06e0bd60",
     "brand-build.json": "628544a6d911c11db1d6c7f8142b7103a198380963ec1182539d022db04b5dde",
-    "brand-build-krotri.json": "412ea78d49f36668ef3bebee6ecc0d61622ca6e19e4b3f1fc9bdd0cb0d356174",
+    "brand-build-krotri.json": "07eebbb120143148fb74126dfb0bfa657f0a351135101d70e2cbb250c5fe87a5",
     "palettes.ts": "334a6881a5c6cc051a9eae024dbbb75756493c483c98c72eddbeb84a5392b447",
     "palettes-browser.js": "1d0eefa32f87773162bcc21dd7419d077c99ac133d01afe637a4e3acc738c532",
     "themes-browser.js": "970c41867c503af3c105891bac63969444ecc1410fd25f9c56852e9bd8708254"
