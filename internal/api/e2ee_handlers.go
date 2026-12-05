@@ -270,7 +270,8 @@ func (s *Server) handleE2EEQuery(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, resp)
 }
 
-// POST /api/v1/keys/claim takes one one-time key per named device, to start Olm sessions.
+// POST /api/v1/keys/claim takes one one-time key per named device, to start Olm sessions;
+// a device named twice yields one key.
 func (s *Server) handleE2EEClaim(w http.ResponseWriter, r *http.Request) {
 	user, tenantID, ok := s.e2eeCaller(w, r)
 	if !ok {
@@ -293,7 +294,14 @@ func (s *Server) handleE2EEClaim(w http.ResponseWriter, r *http.Request) {
 		Fallback bool `json:"fallback"`
 	}
 	out := []claimed{}
+	seen := map[[2]string]bool{}
 	for _, want := range req.Devices {
+		// One key per device per request: repeating a device must not drain its one-time keys.
+		key := [2]string{want.UserID, want.DeviceID}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
 		d, err := s.store.E2EE().GetDevice(r.Context(), want.UserID, want.DeviceID)
 		if errors.Is(err, store.ErrNotFound) || (err == nil && d.TenantID != tenantID) {
 			continue // another org's device reads as no device
