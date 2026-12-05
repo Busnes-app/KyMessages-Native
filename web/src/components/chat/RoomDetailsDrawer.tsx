@@ -837,7 +837,7 @@ export const RoomDetailsDrawer: React.FC<RoomDetailsDrawerProps> = ({
                               )}
                             </div>
                           </div>
-                          {verifyId === m.user_id && <VerifyIdentity currentUserId={currentUserId} userId={m.user_id} label={label} />}
+                          {verifyId === m.user_id && <VerifyIdentity userId={m.user_id} label={label} />}
                           </React.Fragment>
                         );
                       })
