@@ -2,12 +2,13 @@
 # The kye2e build tag opens multi-tenant startup for the cross-app e2e run
 # (internal/config/gate_kye2e.go), and kyhosted for the private hosted build (gate_hosted.go,
 # ky-kubernetes docs/HOSTED-BUILD.md). They may appear only in the gate files and their test
-# twins, e2e/ and these checks. Release build inputs carry no build tags at all: a TAGS or
+# twins, web/embed_*.go (which web app a binary embeds: Ky untagged, Krotri only with kyhosted),
+# e2e/ and these checks. Release build inputs carry no build tags at all: a TAGS or
 # GOFLAGS argument could pass either unnamed. The hosted build refuses every mode but multi,
 # every issuer but its own and every single-tenant command, and does not compile with kye2e.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-allowed='^(internal/config/gate_(release|kye2e|hosted)(_test)?\.go|cmd/server/gate_(release|hosted)_test\.go|e2e/.*|scripts/check-(build-tags|release-build)\.sh|\.github/workflows/ci\.yml|.*\.md)$'
+allowed='^(internal/config/gate_(release|kye2e|hosted)(_test)?\.go|web/embed_(public|hosted)(_test)?\.go|cmd/server/gate_(release|hosted)_test\.go|e2e/.*|scripts/check-(build-tags|release-build)\.sh|\.github/workflows/ci\.yml|.*\.md)$'
 bad=$(git grep -l -e kye2e -e kyhosted -- . | grep -Ev "$allowed" || true)
 if [ -n "$bad" ]; then
   echo "kye2e or kyhosted outside the gate files and checks:" >&2; echo "$bad" >&2; exit 1
@@ -30,6 +31,9 @@ gate internal/config/gate_hosted.go 'kyhosted && !kye2e' true true
 go vet -tags kyhosted ./...
 go test -count=1 -run '^TestHostedCommands$' ./cmd/server/
 go test -count=1 -tags kyhosted -run '^TestHostedBuild|^TestHostedCommands$' ./internal/config/ ./cmd/server/
+# An untagged binary serves the Ky web app; only a kyhosted one serves Krotri.
+go test -count=1 -run '^TestPublicBuildServesKy$' ./web/
+go test -count=1 -tags kyhosted -run '^TestHostedBuildServesKrotri$' ./web/
 if out=$(go build -tags kye2e,kyhosted ./internal/config/ 2>&1); then
   echo "kye2e and kyhosted together compiled; they must not" >&2; exit 1
 fi

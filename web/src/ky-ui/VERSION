@@ -1,14 +1,14 @@
 {
-  "version": "0.15.0",
+  "version": "0.19.0",
   "source": "https://github.com/Busnes-app/ky-ui",
   "files": {
-    "tokens.css": "9790d18239c1f4c9e48a32850f2a1480da038454251b5d93506b6b81849ee1ce",
+    "tokens.css": "818d5e00db49b4cfb9d991ffb6f32fdcbc8bbfed70b4fe3b632073372ec32c2a",
     "navigation.css": "6f3bdb994c0fde683cec39213e847108ae4594f401ab5fa82bbeaa68a2e311b1",
-    "shell.css": "b8d3a1ecec3af30a87c0e72f596debeb21607dfe3e5bee610bcfcecc40d38a9d",
+    "shell.css": "731d3ee724a8b9546ee47b55415463f8978a404e2cd95959f234a6bc6f18630a",
     "appearance.css": "891ca83ec13d8f9d1d83e2707b14d0e6652150f90be46852e246e9e2c275be1c",
-    "appearance-themes.css": "25440167f1897152f97de8ae58fc0da33c98fc6b660e145379cbdbd0c1927382",
-    "themes.js": "0ddd3c2ff88fdde76fe62e95f250f9b3ce220bd0472a858d3d2f57eccc320eb6",
-    "themes.d.ts": "bb67b56279b60798c585f9ca20680e40cdb47a930f39b4be3ff0fd6289f1e203",
+    "appearance-themes.css": "c328498d562c94dab05f1920fd90c6f44065d1d10f9a9b525d39fad426ce655c",
+    "themes.js": "8b6d1f0659c09f391693914124a8b97c89730eb21e42db5b8422cf68b89aa906",
+    "themes.d.ts": "2c68ae1f862d2c0825e738d2a259001b376de74d354d5860c3c30d9c51e4c5c1",
     "theme.js": "2c93313f5994e76651f49ad5ad6f0a3b85e5a70f82b78c14be0b961067ab3812",
     "theme.d.ts": "cb4531828970899ba232a3321403f08a1251813adbb8906b391789d5b0771fba",
     "appmarks.js": "3b2879d264666d6897ebc7fc050a73b24b25474a288daa1839f466f95f3c472b",
@@ -18,11 +18,13 @@
     "update.js": "bf64de4e765cbee329a29455d69323899f065c01e25e8c10772cf690f57af4e4",
     "update.d.ts": "af047788c0c52979ead9e4d12edf01ecea63ce4ad3a8d715d298bd89d8632dc9",
     "check-vendor.mjs": "1fdca377e486e52d9e660893ebfc2f1a90ddb6578eca24d8f844bb5485f3e053",
-    "brand.json": "0a6a39ebbd06c84137c2dc1a396a513cdc65c238d5ce47bef75e88920bc5b5ee",
-    "check-brand.mjs": "e3adf2e3929e388e5e533a9e4bf31d2ec026eb5303d4d6391842c57458248671",
-    "brand-build.json": "52c1a219987b1e5b515da09ae3f4fd9d141073f800062f57b75c3cbf9dd49265",
+    "brand.json": "4c48c9db47e9ecae3b1be31c56da629caa6d66edd906f0aae1bac9e6bc8f78a7",
+    "brand-krotri.json": "386e678f88380002f2f48783ab9fa89e71c4d433d73b89629637a16f0a8a3c90",
+    "check-brand.mjs": "6854eece539c13eb09230a8aa46d6b04c97760f3ffe110052822a6ca06e0bd60",
+    "brand-build.json": "628544a6d911c11db1d6c7f8142b7103a198380963ec1182539d022db04b5dde",
+    "brand-build-krotri.json": "412ea78d49f36668ef3bebee6ecc0d61622ca6e19e4b3f1fc9bdd0cb0d356174",
     "palettes.ts": "334a6881a5c6cc051a9eae024dbbb75756493c483c98c72eddbeb84a5392b447",
     "palettes-browser.js": "1d0eefa32f87773162bcc21dd7419d077c99ac133d01afe637a4e3acc738c532",
-    "themes-browser.js": "0dd28f4b36f547ab613c37387e031e49837bd39be7ba02be1fc6be330618a25e"
+    "themes-browser.js": "970c41867c503af3c105891bac63969444ecc1410fd25f9c56852e9bd8708254"
   }
 }

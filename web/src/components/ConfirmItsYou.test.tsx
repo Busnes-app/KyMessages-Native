@@ -1,3 +1,4 @@
+import { names } from '../brand';
 import { afterEach, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { ConfirmItsYou } from './ConfirmItsYou';
@@ -61,7 +62,7 @@ it('retries the request once the admin has signed in again', async () => {
   render(<ConfirmItsYou />);
   const pending = adminFetch('/x', { method: 'POST' });
   const dialog = await screen.findByRole('dialog', { name: "Confirm it's you" });
-  const link = within(dialog).getByRole('link', { name: 'Sign in to Krotri Account again' });
+  const link = within(dialog).getByRole('link', { name: `Sign in to ${names.account} again` });
   expect(link.getAttribute('href')).toBe('/api/sso/kyidentity/login?fresh=1');
   expect(link.getAttribute('target')).toBe('_blank');
   expect(link.getAttribute('rel')).toBe('noopener noreferrer');

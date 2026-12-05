@@ -1,15 +1,14 @@
-// Fails when an old product name from brand.json shows in a user-facing file.
-// Run from the repository root: node path/to/ky-ui/check-brand.mjs <dir>...
-// Exceptions live in brand-allow.txt at the root, one `path-regex:line-regex  # reason` per
-// line; both regexes match whole (path) or anywhere (line), and the reason is required.
-import { readFile } from 'node:fs/promises';
+import { lstat, readFile, readdir } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
-import { dirname, relative } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const brand = JSON.parse(await readFile(new URL('./brand.json', import.meta.url), 'utf8'));
-const dirs = process.argv.slice(2);
-if (!dirs.length || dirs.some(dir => dir.startsWith('-'))) throw new Error('Usage: check-brand.mjs <dir>...');
+const krotri = process.env.KY_BRAND === 'krotri';
+const brand = JSON.parse(await readFile(new URL(krotri ? './brand-krotri.json' : './brand.json', import.meta.url), 'utf8'));
+const paths = process.argv.slice(2);
+const built = paths[0] === '--built';
+if (built) paths.shift();
+if (!paths.length || paths.some(path => path.startsWith('-'))) throw new Error('Usage: check-brand.mjs [--built] <path>...');
 const legacy = [...new Set(Object.values(brand.products).flatMap(product => product.legacy))];
 const old = legacy.length ? new RegExp(`\\b(?:${legacy.map(name => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})\\b`) : null;
 // Any capitalised Zentri, Zentri.me included (renamed Krotri, 2 Dec 2026). Lowercase IDs such as
@@ -67,21 +66,38 @@ function code(line, state) {
     line = line.slice(at + token.length);
   }
 }
-const files = execFileSync('git', ['ls-files', '-z', '--', ...dirs], { encoding: 'utf8' }).split('\0')
-  .filter(file => file && userFacing.test(file) && !skipped.test(file) && !(self && file.startsWith(`${self}/`)));
+const builtText = /\.(?:appxmanifest|css|desktop|json|plist|strings|svg|txt|xml)$/i;
+async function artifactFiles(path) {
+  const stat = await lstat(path);
+  if (stat.isFile()) return [path];
+  if (!stat.isDirectory()) throw new Error(`Not a regular artifact file or directory: ${path}`);
+  return (await readdir(path, { recursive: true, withFileTypes: true }))
+    .filter(entry => entry.isFile() && (userFacing.test(entry.name) || builtText.test(entry.name)))
+    .map(entry => join(entry.parentPath, entry.name));
+}
+const files = built
+  ? [...new Set((await Promise.all(paths.map(artifactFiles))).flat().map(file => relative(process.cwd(), file)))].sort()
+  : execFileSync('git', ['ls-files', '-z', '--', ...paths], { encoding: 'utf8' }).split('\0')
+    .filter(file => file && userFacing.test(file) && !skipped.test(file) && !(self && file.startsWith(`${self}/`)));
+if (built && !files.length) throw new Error('check-brand: no built text artifacts to scan');
 const found = [];
+let sawKrotri = false;
 for (const file of files) {
   const state = { close: null };
   for (const [index, raw] of (await readFile(file, 'utf8')).split('\n').entries()) {
     const line = code(raw, state);
     if (lineComment.test(line)) continue;
-    if (!old?.test(line) && !oldSuite.test(line.replace(url, ' '))) continue;
+    const copy = line.replace(url, ' ');
     if (allow.some(([path, pattern]) => path.test(file) && pattern.test(line))) continue;
-    found.push(`${file}:${index + 1}: ${raw.trim()}`);
+    sawKrotri ||= /\bKrotri\b(?![.-]\w)/.test(copy);
+    if (old?.test(line) || oldSuite.test(copy) || (!krotri && /\bKrotri\b/i.test(line))) {
+      found.push(`${file}:${index + 1}: ${raw.trim()}`);
+    }
   }
 }
+if (built && krotri && !sawKrotri) found.push('Built artifacts are missing Krotri display branding');
 if (found.length) {
-  console.error(`Old product names in user-facing files (use brand.json, or allow with a reason in brand-allow.txt):\n${found.join('\n')}`);
+  console.error(`Wrong brand for the ${krotri ? 'Krotri' : 'Ky'} build (use the selected profile, or allow with a reason in brand-allow.txt):\n${found.join('\n')}`);
   process.exit(1);
 }
 console.log(`check-brand: ${files.length} files clean`);

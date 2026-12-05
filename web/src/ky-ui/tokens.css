@@ -107,12 +107,82 @@
   }
 }
 
+/* Krotri Heather Light/Dark tokens: active on Krotri builds via data-ky-brand="krotri" or explicit data-theme/data-ky-theme. */
+:root[data-theme="heather-light"],
+:root[data-ky-theme="heather-light"],
+:root[data-ky-brand="krotri"]:not([data-theme]):not([data-ky-theme]) {
+  color-scheme: light;
+  --ky-bg: #f3f4f7;
+  --ky-panel: #ffffff;
+  --ky-panel-hover: color-mix(in srgb, #ffffff 93%, #1b1e2b);
+  --ky-ink: #4c5061;
+  --ky-ink-strong: #1b1e2b;
+  --ky-ink-muted: color-mix(in srgb, #4c5061 90%, #ffffff);
+  --ky-accent: #5b4482;
+  --ky-accent-soft: #ece8f5;
+  --ky-line: #c8cbd6;
+  --ky-line-strong: color-mix(in srgb, #c8cbd6 60%, #1b1e2b);
+  --ky-danger: var(--ky-danger-light);
+  --ky-success: var(--ky-success-light);
+  --ky-warning: var(--ky-warning-light);
+  --ky-sidebar-start: #e9ebf0;
+  --ky-sidebar-end: #e9ebf0;
+  --ky-button-text: #ffffff;
+}
+
+:root[data-theme="heather-dark"],
+:root[data-ky-theme="heather-dark"] {
+  color-scheme: dark;
+  --ky-bg: #1e212b;
+  --ky-panel: #282c38;
+  --ky-panel-hover: color-mix(in srgb, #282c38 93%, #eff1f7);
+  --ky-ink: #bcc1d4;
+  --ky-ink-strong: #eff1f7;
+  --ky-ink-muted: color-mix(in srgb, #bcc1d4 90%, #282c38);
+  --ky-accent: #baa6e3;
+  --ky-accent-soft: #35314a;
+  --ky-line: #43485c;
+  --ky-line-strong: color-mix(in srgb, #43485c 60%, #eff1f7);
+  --ky-danger: var(--ky-danger-dark);
+  --ky-success: var(--ky-success-dark);
+  --ky-warning: var(--ky-warning-dark);
+  --ky-sidebar-start: #232632;
+  --ky-sidebar-end: #232632;
+  --ky-button-text: #1e212b;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root[data-ky-brand="krotri"]:not([data-theme]):not([data-ky-theme]) {
+    color-scheme: dark;
+    --ky-bg: #1e212b;
+    --ky-panel: #282c38;
+    --ky-panel-hover: color-mix(in srgb, #282c38 93%, #eff1f7);
+    --ky-ink: #bcc1d4;
+    --ky-ink-strong: #eff1f7;
+    --ky-ink-muted: color-mix(in srgb, #bcc1d4 90%, #282c38);
+    --ky-accent: #baa6e3;
+    --ky-accent-soft: #35314a;
+    --ky-line: #43485c;
+    --ky-line-strong: color-mix(in srgb, #43485c 60%, #eff1f7);
+    --ky-danger: var(--ky-danger-dark);
+    --ky-success: var(--ky-success-dark);
+    --ky-warning: var(--ky-warning-dark);
+    --ky-sidebar-start: #232632;
+    --ky-sidebar-end: #232632;
+    --ky-button-text: #1e212b;
+  }
+}
+
 /* Compatibility aliases keep product layouts local while their shared values migrate. */
 :root:not([data-theme]):not([data-ky-theme]),
 :root[data-theme="busnes-light"],
 :root[data-theme="busnes-dark"],
 :root[data-ky-theme="busnes-light"],
-:root[data-ky-theme="busnes-dark"] {
+:root[data-ky-theme="busnes-dark"],
+:root[data-theme="heather-light"],
+:root[data-theme="heather-dark"],
+:root[data-ky-theme="heather-light"],
+:root[data-ky-theme="heather-dark"] {
   --bg: var(--ky-bg);
   --panel: var(--ky-panel);
   --panel-hover: var(--ky-panel-hover);

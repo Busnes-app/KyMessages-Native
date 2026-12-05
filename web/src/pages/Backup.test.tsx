@@ -1,3 +1,4 @@
+import { names } from '../brand';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { createHash, randomBytes } from 'node:crypto';
@@ -108,7 +109,7 @@ describe('Backup', () => {
     fireEvent.change(screen.getByLabelText('Back up automatically'), { target: { value: '0' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     const dialog = await screen.findByRole('dialog', { name: "Confirm it's you" });
-    expect(within(dialog).getByRole('link', { name: 'Sign in to Krotri Account again' }).getAttribute('href')).toBe('/api/sso/kyidentity/login?fresh=1');
+    expect(within(dialog).getByRole('link', { name: `Sign in to ${names.account} again` }).getAttribute('href')).toBe('/api/sso/kyidentity/login?fresh=1');
     fireEvent.click(within(dialog).getByRole('button', { name: 'Retry' }));
     await waitFor(() => expect(saves).toBe(2));
     expect(await screen.findByText('Automatic backups are off.')).toBeTruthy();

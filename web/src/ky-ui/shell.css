@@ -187,6 +187,43 @@
 }
 .ky-auth-legal { margin-top: var(--ky-space-4); }
 
+/* ---------- Legal footer: normal flow keeps enlarged text clear of page content ---------- */
+.ky-auth:has(> .ky-legal-footer) { grid-template-rows: auto 1fr auto; }
+.ky-legal-page { display: flex; flex-direction: column; min-height: 100vh; min-height: 100dvh; }
+.ky-legal-footer {
+  box-sizing: border-box;
+  container-type: inline-size;
+  flex: none;
+  grid-column: 1 / -1;
+  align-self: end;
+  width: 100%;
+  margin-block-start: auto;
+  padding: var(--ky-space-2) var(--ky-space-3);
+  background: var(--bg, var(--ky-bg));
+  color: var(--ink, var(--ky-ink));
+  font-size: var(--ky-type-meta);
+  line-height: 1.5;
+  text-align: center;
+}
+.ky-legal-links { display: flex; align-items: center; justify-content: center; gap: var(--ky-space-2); }
+.ky-legal-links a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.75rem;
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.ky-legal-links a:hover { color: var(--ink-strong, var(--ky-ink-strong)); }
+.ky-legal-footer :focus-visible { outline: 2px solid var(--accent, var(--ky-accent)); outline-offset: 2px; }
+.ky-legal-line {
+  margin: 0;
+  font-size: clamp(0.625rem, 2.8cqi, var(--ky-type-body));
+  white-space: normal;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+
 /* ---------- App frame: sidebar, brand, navigation, content ---------- */
 .ky-app {
   display: grid;
