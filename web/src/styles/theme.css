@@ -138,7 +138,7 @@ body {
 .app-footer-icon.danger:hover { color: var(--danger); }
 .app-footer-icon:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .app-main { min-width: 0; }
-@media (max-width: 720px) { .app-shell { display: block; } .app-header { position: sticky; height: auto; padding: 0.75rem 1rem; border-right: 0; border-bottom: 1px solid var(--line); } .app-brand { padding: 0; } .app-nav { flex-direction: row; overflow-x: auto; } .app-nav button { width: auto; flex: 0 0 auto; white-space: nowrap; } .app-header-actions { flex-direction: row; margin-top: 0; align-items: center; } .app-user { border-top: 0; border-left: 1px solid var(--line); padding: 0 0 0 0.65rem; } .app-user-copy { display: none; } }
+@media (max-width: 720px) { .app-shell { display: flex; flex-direction: column; } .app-content-col { flex: 1; } .app-header { position: sticky; height: auto; padding: 0.75rem 1rem; border-right: 0; border-bottom: 1px solid var(--line); } .app-brand { padding: 0; } .app-nav { flex-direction: row; overflow-x: auto; } .app-nav button { width: auto; flex: 0 0 auto; white-space: nowrap; } .app-header-actions { flex-direction: row; margin-top: 0; align-items: center; } .app-user { border-top: 0; border-left: 1px solid var(--line); padding: 0 0 0 0.65rem; } .app-user-copy { display: none; } }
 
 code, pre, .font-mono {
   font-family: var(--font-mono);

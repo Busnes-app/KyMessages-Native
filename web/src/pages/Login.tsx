@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Key, AlertCircle, LogIn } from 'lucide-react';
 import { CaptchaWidget } from '../components/CaptchaWidget';
+import { LegalFooter } from '../components/LegalFooter';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { obj, parseUser, str, type SessionUser } from '../dto';
 import { names } from '../brand';
@@ -199,7 +200,8 @@ export const Login: React.FC<LoginProps> = ({ onSuccess, appName, emailFirst }) 
         <ThemeSwitcher />
       </div>
 
-      <div style={{ width: '100%', maxWidth: '420px' }}>
+      {/* Auto margins centre the form in the space the footer leaves, which sits at the bottom. */}
+      <div style={{ width: '100%', maxWidth: '420px', margin: 'auto 0' }}>
         <div style={{ textAlign: 'center', marginBottom: '24px' }}>
           <div
             style={{
@@ -345,6 +347,7 @@ export const Login: React.FC<LoginProps> = ({ onSuccess, appName, emailFirst }) 
           )}
         </div>
       </div>
+      <LegalFooter />
     </div>
   );
 };
