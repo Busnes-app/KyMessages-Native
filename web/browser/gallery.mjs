@@ -1,6 +1,8 @@
 // The brand gallery (ky-launch#11): serves one built web app as static files, then captures the
 // sign-in page at light and dark, 390 and 1280 wide, and checks the title, heading and starting
-// theme of that build. Only build-time branding shows: the public reads the page makes answer
+// theme of that build, and its legal footer (operator line from the brand profile on one line at
+// the bottom, EULA and Privacy links in Krotri only, no server address field). It also captures
+// a signed-in member's Preferences page (the "About" view) with the same footer checks. Only build-time branding shows: the public reads the page makes answer
 // "signed out", "no workspace name" and a one-step proof of work; every other /api call is a 503. The real-server
 // suite (*.spec.mjs) covers sign-in itself; a hosted binary cannot run outside multi-tenant mode.
 //
@@ -40,6 +42,35 @@ await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const origin = `http://127.0.0.1:${server.address().port}`;
 mkdirSync(shots, { recursive: true });
 
+// The footer as checkFooter finds it on the page; null when it passes.
+async function footerProblem(page) {
+  const f = await page.evaluate(() => {
+    const footer = document.querySelector('.ky-legal-footer');
+    const line = footer?.querySelector('.ky-legal-line');
+    if (!footer || !line) return { missing: true };
+    const range = document.createRange();
+    range.selectNodeContents(line);
+    const box = footer.getBoundingClientRect();
+    return {
+      text: line.textContent,
+      lines: range.getClientRects().length,
+      clipped: line.scrollWidth > line.clientWidth || line.scrollHeight > line.clientHeight,
+      links: [...footer.querySelectorAll('a')].map((a) => [a.textContent, a.getAttribute('href'), a.target, a.rel]),
+      gapBelow: document.documentElement.scrollHeight - (box.bottom + scrollY),
+      atBottom: box.bottom + scrollY >= innerHeight - 24,
+      serverField: [...document.querySelectorAll('input, label')].some((n) => /server|address/i.test(`${n.getAttribute('placeholder') ?? ''} ${n.textContent} ${n.getAttribute('name') ?? ''}`) && !/email/i.test(`${n.textContent} ${n.getAttribute('type') ?? ''}`)),
+    };
+  });
+  const links = build.legal ? [['EULA', build.legal.eula, '_blank', 'noopener noreferrer'], ['Privacy Policy', build.legal.privacy, '_blank', 'noopener noreferrer']] : [];
+  if (f.missing) return 'no footer';
+  if (f.text !== build.strings.operatorLine) return `line ${JSON.stringify(f.text)}`;
+  if (f.lines !== 1 || f.clipped) return `line wraps or clips (${f.lines} lines)`;
+  if (JSON.stringify(f.links) !== JSON.stringify(links)) return `links ${JSON.stringify(f.links)}`;
+  if (!f.atBottom || f.gapBelow > 24) return `not at the bottom (gap ${f.gapBelow})`;
+  if (f.serverField) return 'a server address field shows';
+  return null;
+}
+
 let failed = false;
 // CI installs Playwright's Chromium; $CHROME picks a local Chrome instead.
 const browser = await chromium.launch(process.env.CHROME ? { executablePath: process.env.CHROME } : {});
@@ -51,11 +82,30 @@ try {
       await page.locator('h1').first().waitFor();
       const seen = await page.evaluate(() => ({ title: document.title, h1: document.querySelector('h1')?.textContent, theme: document.documentElement.dataset.theme, text: document.body.innerText }));
       const want = { title: build.products.kymessage.title, h1: build.products.kymessage.title, theme: `${profile === 'krotri' ? 'heather' : 'busnes'}-${colorScheme}` };
-      const ok = seen.title === want.title && seen.h1 === want.h1 && seen.theme === want.theme && !seen.text.includes(other.products.kymessage.title);
+      const footer = await footerProblem(page);
+      const ok = seen.title === want.title && seen.h1 === want.h1 && seen.theme === want.theme && !seen.text.includes(other.products.kymessage.title) && !footer;
       failed ||= !ok;
-      console.log(`${ok ? 'ok  ' : 'FAIL'} ${profile} ${colorScheme}-${width}: ${JSON.stringify({ title: seen.title, h1: seen.h1, theme: seen.theme })}`);
+      console.log(`${ok ? 'ok  ' : 'FAIL'} ${profile} ${colorScheme}-${width}: ${JSON.stringify({ title: seen.title, h1: seen.h1, theme: seen.theme, footer: footer ?? 'ok' })}`);
       await page.screenshot({ path: join(shots, `brand-${profile}-signin-${colorScheme}-${width}.png`), fullPage: true });
       await page.close();
+
+      // Signed in as a member: Settings opens Preferences, the "About" view.
+      const about = await browser.newPage({ colorScheme, viewport: { width, height: 900 } });
+      const member = { id: 'u_gallery', username: 'gallery', display_name: 'Gallery Member', role: 'member', must_change_password: false };
+      await about.route('**/api/auth/me', (r) => r.fulfill({ json: { authenticated: true, user: member } }));
+      await about.route('**/api/v1/bootstrap', (r) => r.fulfill({ json: { user: member, tenant: { id: 't_gallery' }, rooms: [] } }));
+      await about.goto(origin + '/');
+      const settings = about.getByRole('button', { name: 'Settings', exact: true }).first();
+      const menu = about.getByRole('button', { name: 'Open room list' }).first();
+      await settings.or(menu).first().waitFor();
+      if (!(await settings.isVisible())) await menu.click();
+      await settings.click();
+      await about.getByRole('heading', { name: 'Preferences' }).waitFor();
+      const aboutFooter = await footerProblem(about);
+      failed ||= !!aboutFooter;
+      console.log(`${aboutFooter ? 'FAIL' : 'ok  '} ${profile} about ${colorScheme}-${width}: ${aboutFooter ?? 'footer ok'}`);
+      await about.screenshot({ path: join(shots, `brand-${profile}-about-${colorScheme}-${width}.png`), fullPage: true });
+      await about.close();
     }
   }
 } finally {

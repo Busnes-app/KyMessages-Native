@@ -212,8 +212,9 @@ jobs:
           node web/src/ky-ui/check-brand.mjs --built web/dist/index.html web/dist/manifest.json
           KY_BRAND=krotri node web/src/ky-ui/check-brand.mjs --built web/hosted/dist/index.html web/hosted/dist/manifest.json
 
-      # The screen gallery (ky-launch#11): each build's sign-in page at light/dark x 390/1280,
-      # checked for its own title, heading and starting theme (web/browser/gallery.mjs).
+      # The screen gallery (ky-launch#11): each build's sign-in and Preferences pages at light/dark
+      # x 390/1280, checked for its own title, heading, starting theme and legal footer
+      # (web/browser/gallery.mjs).
       - name: brand gallery, Ky and Krotri
         working-directory: web
         run: |

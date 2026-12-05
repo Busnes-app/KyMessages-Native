@@ -18,12 +18,14 @@ import { GuestMeeting } from './pages/GuestMeeting';
 import './styles/theme.css';
 import './ky-ui/tokens.css';
 import './ky-ui/navigation.css';
+import './ky-ui/shell.css';
 import { errorMessage, secureFetch } from './api';
 import { browserPushEndpoint, unsubscribeBrowserPush } from './chat/push';
 import { announceSignOut, forgetSearchIndex, onSignOutElsewhere } from './chat/searchIndex';
 import { abandonDevice, forgetCryptoStore, retireDevice } from './chat/e2ee';
 import { parseSettings, parseUser, type SessionUser, type SiteSettings } from './dto';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { LegalFooter } from './components/LegalFooter';
 import { names } from './brand';
 
 function extractMeetToken(): string | null {
@@ -194,7 +196,7 @@ export const App: React.FC = () => {
       <>
       {notice && <p role="status" style={{ padding: 16 }}>{notice}</p>}
       {errorAlert}
-      {settings.sign_in_mode === 'hosted' ? <HostedSignIn manual={manualHostedSignIn} /> : <Login
+      {settings.sign_in_mode === 'hosted' ? <div className="ky-legal-page"><HostedSignIn manual={manualHostedSignIn} /><LegalFooter /></div> : <Login
         appName={settings.app_name || names.chat}
         emailFirst={settings.sign_in_mode === 'email'}
         onSuccess={(u) => {
@@ -337,6 +339,7 @@ export const App: React.FC = () => {
                 {isAdmin && activeTab === 'settings' && <TwoFactorSetup />}
               </ErrorBoundary>
             </main>
+            <LegalFooter />
           </div>
         </div>
       )}
