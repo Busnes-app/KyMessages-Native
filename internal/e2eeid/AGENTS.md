@@ -16,6 +16,8 @@ and the two-layer QR transfer.
   `.device-list-reserve.v1`. `BotDevicesMessage` (`.bot-devices.v1`, E4) is an owner's signature over their bot's devices and keys at an epoch. `DeviceMessageV3` (`.device.v3`, E7, spec §3.2) is a device with its X-Wing key; `SealRoomKey`/`OpenRoomKey` seal a Megolm session key to that key (info `kymessages.room-key.v1` ‖ 0x00 ‖ Fields(both Olm ends, room, session), no AAD), for inside Olm. `ComparisonCode` binds the joining device's ID as well as its ephemeral key.
 - `call.go`: `Call(name, args)`, the string API (unpadded base64; base64url for pairing IDs and
   QR text) that the product adapter exposes to the browser as `kyPQCCall`.
+  `safetyNumber(app, a, b)` is ky-primitives' shared `kt.SafetyNumber` (v1); `safety_test.go` and
+  `web/src/crypto/safetyNumber.test.ts` run the pinned module's `kt/testdata/safety-number.json`.
 - `pqwasm/identity.go`: product wire adapter compiled with the pinned `ky-primitives/cmd/pqwasm`
   sources by `scripts/build-pqwasm.sh`. The script stages upstream sources only during the build;
   the shared command owns primitive exports and runtime entry, the adapter owns `kyPQCReady`.
