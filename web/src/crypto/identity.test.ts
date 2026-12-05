@@ -869,6 +869,57 @@ describe('Round 3: pins and prompts', () => {
   });
 });
 
+describe('KM-2 H3: verified marks sync across the user\'s devices', () => {
+  it('shows a mark made on one device on the other, syncs its removal, and drops it when the key changes', async () => {
+    const server = new FakeKeyServer();
+    const [alice, rk] = await firstDevice(server, 'u_alice');
+    const [bob] = await firstDevice(server, 'u_bob');
+    server.join('r1', 'u_alice', 'u_bob');
+    await send('r1', alice, 'pins bob');
+    const laptop = await open(server, 'u_alice', 'alice_laptop');
+    await laptop.restoreIdentity(rk);
+    const fp = pqc.fingerprint(server.masters.get('u_bob')!.master_key);
+    expect(await laptop.colleagueIdentity('u_bob')).toMatchObject({ theirs: fp, verified: false });
+
+    await alice.markColleagueVerified('u_bob', fp, true);
+    expect(await laptop.colleagueIdentity('u_bob')).toMatchObject({ theirs: fp, verified: true });
+    // The mark is in the sealed set, not in a plain field the server could set.
+    expect(JSON.stringify(server.masters.get('u_alice')!.pins)).not.toContain('verified');
+
+    await laptop.markColleagueVerified('u_bob', fp, false);
+    expect((await alice.colleagueIdentity('u_bob'))!.verified).toBe(false);
+    await alice.markColleagueVerified('u_bob', fp, true);
+    expect((await laptop.colleagueIdentity('u_bob'))!.verified).toBe(true);
+
+    // Bob's key changes; the laptop accepts it: neither device reads the new key as verified.
+    await (await bob.prepareIdentity(true)).commit();
+    await bob.identityStatus();
+    await send('r1', laptop, 'sees the change');
+    const [c] = await laptop.identityChanges();
+    await laptop.acceptIdentity('u_bob', c.previous, c.fingerprint);
+    expect(await laptop.colleagueIdentity('u_bob')).toMatchObject({ theirs: c.fingerprint, verified: false });
+    expect(await alice.colleagueIdentity('u_bob')).toMatchObject({ theirs: c.fingerprint, verified: false });
+  });
+
+  it('moves a device-local mark from before marks synced into the shared pin', async () => {
+    const server = new FakeKeyServer();
+    const [alice, rk] = await firstDevice(server, 'u_alice');
+    await firstDevice(server, 'u_bob');
+    server.join('r1', 'u_alice', 'u_bob');
+    await send('r1', alice, 'pins bob');
+    const fp = pqc.fingerprint(server.masters.get('u_bob')!.master_key);
+    alice.close();
+    const store = await openCryptoStore('u_alice');
+    await store.write([['mvfy:u_bob', fp]], []);
+    const again = await open(server, 'u_alice');
+    const laptop = await open(server, 'u_alice', 'alice_laptop');
+    await laptop.restoreIdentity(rk);
+    expect((await again.colleagueIdentity('u_bob'))!.verified).toBe(true);
+    expect((await laptop.colleagueIdentity('u_bob'))!.verified).toBe(true);
+    expect(await store.get('mvfy:u_bob')).toBeUndefined();
+  });
+});
+
 describe('Round 3: key backup caps and generations', () => {
   it('keeps refused sessions queued and shows the backup full until they fit', async () => {
     const server = new FakeKeyServer();
