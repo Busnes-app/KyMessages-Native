@@ -1,7 +1,7 @@
 name: publish main image
 
-# Every commit on main whose CI passed gets an immutable, attested
-# ghcr.io/busnes-app/kymessages:<commit sha>, the base the private hosted build
+# A main commit whose CI passed while it was still main's tip gets an immutable,
+# attested ghcr.io/busnes-app/kymessages:<commit sha>, the base the private hosted build
 # starts from (ky-kubernetes docs/HOSTED-BUILD.md). Operator tags (:X.Y.Z,
 # :stable) still come only from release-image.yml; nothing here moves them.
 #
@@ -75,7 +75,7 @@ jobs:
         run: |
           set -euo pipefail
           sha="$(git rev-parse HEAD)"
-          main_sha="$(git ls-remote --exit-code origin refs/heads/main | cut -f1)"
+          main_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/heads/main" --jq .sha)"
           # Not an error: main moving on while CI ran is ordinary, and the newer
           # commit's run publishes that one. Also stops a re-run of an old commit.
           if [ "$sha" != "$TESTED_SHA" ] || [ "$sha" != "$main_sha" ]; then
