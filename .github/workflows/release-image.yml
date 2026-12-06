@@ -1,7 +1,7 @@
 name: publish release image
 
 # A published release vX.Y.Z publishes the immutable :X.Y.Z image, attests and
-# verifies it, then moves :stable. The only workflow that publishes an image.
+# verifies it, then moves :stable. Only publish-main.yml also publishes (:<commit sha>).
 on:
   release:
     types: [published]

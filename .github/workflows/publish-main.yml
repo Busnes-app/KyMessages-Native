@@ -1,0 +1,174 @@
+name: publish main image
+
+# Every commit on main whose CI passed gets an immutable, attested
+# ghcr.io/busnes-app/kymessages:<commit sha>, the base the private hosted build
+# starts from (ky-kubernetes docs/HOSTED-BUILD.md). Operator tags (:X.Y.Z,
+# :stable) still come only from release-image.yml; nothing here moves them.
+#
+# Triggered by ci.yml finishing, never by the push itself, so an image never
+# exists before its commit's tests do.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+concurrency:
+  group: publish-main
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+      checks: read
+    # A green CI run for a push to main in this repository, and nothing else. The
+    # branches filter above is restated so editing it away cannot open the gate.
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    env:
+      IMAGE_NAME: ghcr.io/busnes-app/kymessages
+      TESTED_SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      # The default event commit (main's tip when this run started), never a ref
+      # taken from workflow_run input. The gate requires it to be the tested commit.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      # A successful run is weaker than it sounds: a skipped job still reads as
+      # success. Require every ci.yml job by name, as release-image.yml does
+      # (scripts/check-release-required.sh keeps both lists complete).
+      - name: Require CI to have passed for this commit, main's tip, not yet published
+        id: gate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # One ci.yml job name per line, as the check runs report them.
+          REQUIRED: |
+            Go build, vet & tests (SQLite)
+            SQLite build, vet & tests
+            Go tests (PostgreSQL)
+            Go tests (versioned S3)
+            Frontend typecheck & build
+            Browser regressions (production server)
+            Vulnerability scan
+            End-to-end smoke test
+            Docker image build & run
+            Crypto core (Rust/WASM)
+            PQC core (Go/WASM)
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          main_sha="$(git ls-remote --exit-code origin refs/heads/main | cut -f1)"
+          # Not an error: main moving on while CI ran is ordinary, and the newer
+          # commit's run publishes that one. Also stops a re-run of an old commit.
+          if [ "$sha" != "$TESTED_SHA" ] || [ "$sha" != "$main_sha" ]; then
+            echo "::notice::checkout $sha, tested $TESTED_SHA and remote main $main_sha differ; not publishing"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          runs="$(gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/commits/$sha/check-runs?filter=latest&per_page=100" \
+            --jq '.check_runs[] | select(.app.slug == "github-actions") | "\(.name)\t\(.status)\t\(.conclusion // "none")"')"
+          printf 'check runs for this commit:\n%s\n' "${runs:-<none>}"
+          missing=""
+          while IFS= read -r job; do
+            [ -n "$job" ] || continue
+            rows="$(printf '%s\n' "$runs" | awk -F'\t' -v j="$job" '$1 == j { print $2 "/" $3 }')"
+            if [ -z "$rows" ]; then
+              missing="$missing [$job](absent)"
+            elif bad="$(printf '%s\n' "$rows" | grep -v '^completed/success$')"; then
+              missing="$missing [$job]($(printf '%s' "$bad" | tr '\n' ','))"
+            fi
+          done <<< "$REQUIRED"
+          if [ -n "$missing" ]; then
+            echo "::error::refusing to publish $sha: CI did not pass for it:$missing" >&2
+            exit 1
+          fi
+
+          # :<sha> is immutable: never overwrite one, and fail on any lookup
+          # error other than "not found".
+          if out="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$IMAGE_NAME:$sha" 2>&1)"; then
+            echo "::notice::$IMAGE_NAME:$sha already exists ($out); not overwriting it"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          elif ! grep -q ': not found$' <<< "$out"; then
+            echo "::error::could not tell whether $IMAGE_NAME:$sha exists: $out" >&2
+            exit 1
+          fi
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+
+      # Same Dockerfile and build inputs as release-image.yml, checked before
+      # anything is pushed; the push below reuses this builder's cache. An e2e or
+      # hosted-build binary must never be published.
+      - name: Build the image locally
+        if: steps.gate.outputs.publish == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: kymessages:release-check
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: steps.gate.outputs.publish == 'true'
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Require a release build (no e2e or hosted build tag, refuses multi mode)
+        if: steps.gate.outputs.publish == 'true'
+        run: bash scripts/check-release-build.sh kymessages:release-check
+
+      - name: Build and publish the commit tag
+        if: steps.gate.outputs.publish == 'true'
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: true
+          tags: ${{ env.IMAGE_NAME }}:${{ env.TESTED_SHA }}
+          provenance: mode=max
+          sbom: true
+
+      - name: Publish GitHub image attestation
+        if: steps.gate.outputs.publish == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      # Verified the way the hosted pipeline does: this workflow, on main, for this commit.
+      - name: Verify the tag and its attestation
+        if: steps.gate.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          tagged="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$IMAGE_NAME:$TESTED_SHA")"
+          if [ "$tagged" != "$DIGEST" ]; then
+            echo "::error:::$TESTED_SHA resolves to $tagged, attested digest is $DIGEST" >&2
+            exit 1
+          fi
+          gh attestation verify "oci://$IMAGE_NAME@$DIGEST" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/publish-main.yml" \
+            --source-ref refs/heads/main --source-digest "$TESTED_SHA"
+          echo "Published \`$IMAGE_NAME@$DIGEST\` as \`:$TESTED_SHA\`" >> "$GITHUB_STEP_SUMMARY"
