@@ -34,6 +34,7 @@ func (s flakyStore) Sessions() store.SessionStore { return s.sessions }
 // A suspension whose member revocation fails is not acknowledged, so KyIdentity redelivers it,
 // and the retry sweeps the sessions the first attempt left.
 func TestOrgSuspensionRetriesFailedRevocation(t *testing.T) {
+	t.Parallel()
 	d := newDirectory(t)
 	ctx := context.Background()
 	sessions := &flakySessions{SessionStore: d.st.Sessions()}
@@ -65,6 +66,7 @@ func TestOrgSuspensionRetriesFailedRevocation(t *testing.T) {
 
 // A suspension whose cross-pod revocation could not be published is not acknowledged either.
 func TestOrgSuspensionRetriesFailedPublication(t *testing.T) {
+	t.Parallel()
 	d := newDirectory(t)
 	ctx := context.Background()
 	d.client.SetTenancy(config.TenancyConfig{Mode: config.TenancyMulti})

@@ -10,6 +10,7 @@ import (
 )
 
 func TestRetainedVersionUpgradePreservesLiveContentAndGrants(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testdb.Config(t)
 	driver := cfg.Driver

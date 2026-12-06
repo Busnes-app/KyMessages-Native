@@ -34,6 +34,7 @@ func setupSCIMServer(t *testing.T) (*scim.Server, *http.ServeMux, string) {
 }
 
 func TestSCIMUserLifecycle(t *testing.T) {
+	t.Parallel()
 	srv, mux, token := setupSCIMServer(t)
 	handler := srv.AuthMiddleware(mux)
 
@@ -124,6 +125,7 @@ func TestSCIMUserLifecycle(t *testing.T) {
 }
 
 func TestSCIMAuthEnforcement(t *testing.T) {
+	t.Parallel()
 	srv, mux, _ := setupSCIMServer(t)
 	handler := srv.AuthMiddleware(mux)
 

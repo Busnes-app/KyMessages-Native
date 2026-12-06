@@ -54,6 +54,7 @@ func refusalCode(t *testing.T, body []byte) string {
 }
 
 func TestMembersMustSendEncryptedMessages(t *testing.T) {
+	t.Parallel()
 	srv, alice, _, msgs := encryptedRoomFixture(t)
 
 	// plain_v1, named or by default, is refused to a member's session with a clear code.
@@ -97,6 +98,7 @@ func TestMembersMustSendEncryptedMessages(t *testing.T) {
 }
 
 func TestEnvelopeShapeIsChecked(t *testing.T) {
+	t.Parallel()
 	srv, alice, _, msgs := encryptedRoomFixture(t)
 	key := base64.RawStdEncoding.EncodeToString(make([]byte, 32))
 	envelope := func(edit func(map[string]any)) string {
@@ -128,6 +130,7 @@ func TestEnvelopeShapeIsChecked(t *testing.T) {
 // E4 ends the plaintext transition: a bot token is refused plain_v1 like everyone (spec §10),
 // and posts envelopes as a device.
 func TestBotTokensAreRefusedPlaintextSinceE4(t *testing.T) {
+	t.Parallel()
 	srv, _, botToken, msgs := encryptedRoomFixture(t)
 
 	for name, body := range map[string]map[string]any{
@@ -154,6 +157,7 @@ func TestBotTokensAreRefusedPlaintextSinceE4(t *testing.T) {
 }
 
 func TestCSPLetsTheBrowserCompileWebAssemblyOnly(t *testing.T) {
+	t.Parallel()
 	srv, _, _ := setupTestServer(t)
 	rec := doBearerJSON(t, srv, http.MethodGet, "/", "", nil, nil)
 	csp := rec.Header().Get("Content-Security-Policy")

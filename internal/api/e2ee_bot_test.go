@@ -55,6 +55,7 @@ type botQuery struct {
 // only for devices the bot uploaded with exactly those keys. A key query hands colleagues the
 // list and the owner's master key to check it; revoking the bot removes its devices.
 func TestE2EEBotDevicesAreVouchedByTheirOwner(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	alice, _ := createChatTestUser(t, st, "u_e4_alice", "e4alice", "user")
 	bob, _ := createChatTestUser(t, st, "u_e4_bob", "e4bob", "user")
@@ -152,6 +153,7 @@ func TestE2EEBotDevicesAreVouchedByTheirOwner(t *testing.T) {
 
 // A list signed by a master key the owner has since replaced vouches for nothing.
 func TestE2EEBotDevicesLapseWithTheOwnersIdentity(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	alice, _ := createChatTestUser(t, st, "u_e4r_alice", "e4ralice", "user")
 	aliceTok := freshSession(t, st, alice)
@@ -193,6 +195,7 @@ func TestE2EEBotDevicesLapseWithTheOwnersIdentity(t *testing.T) {
 // uploads, so a device the bot signed out of never blocks adding or removing another. New or
 // changed entries still must be.
 func TestE2EEBotDevicesKeepUnchangedEntriesOfGoneDevices(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	alice, _ := createChatTestUser(t, st, "u_e4k_alice", "e4kalice", "user")
 	aliceTok := freshSession(t, st, alice)
@@ -244,6 +247,7 @@ func TestE2EEBotDevicesKeepUnchangedEntriesOfGoneDevices(t *testing.T) {
 // A bot device sends new mail only while its owner's current list vouches for it with its keys
 // (spec §8): not before vouching, not after removal.
 func TestE2EEBotSendsMailOnlyWhileVouched(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	alice, _ := createChatTestUser(t, st, "u_e4m_alice", "e4malice", "user")
 	aliceTok := freshSession(t, st, alice)
@@ -298,6 +302,7 @@ func botListX(t *testing.T, signer *testIdentity, owner, bot string, expected, e
 // E7 PR 2: a bot device uploads its X-Wing key once; its owner's list vouches for exactly that
 // key under kymessages.bot-devices.v2, and only a bot uploads one.
 func TestE2EEBotDeviceXWingKey(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	alice, _ := createChatTestUser(t, st, "u_e7b_alice", "e7balice", "user")
 	aliceTok := freshSession(t, st, alice)

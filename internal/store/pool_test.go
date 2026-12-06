@@ -11,6 +11,7 @@ import (
 // Each report's sequence and usage come from one transaction, so concurrent reports for one
 // org get distinct, rising sequences, and a later report never carries an older total.
 func TestNextPoolReportOrdersSnapshots(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	const org = "00000000-0000-4000-8000-0000000000c1"

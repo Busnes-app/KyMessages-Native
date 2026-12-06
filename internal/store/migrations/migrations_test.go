@@ -18,6 +18,7 @@ import (
 
 // A v16 database with 1/7/30-day rooms holding events blanked by the old expiry.
 func TestThreadAutoPurgeMigratesV16(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testdb.Config(t)
 	driver := "sqlite"
@@ -118,6 +119,7 @@ func TestThreadAutoPurgeMigratesV16(t *testing.T) {
 
 // Devices suspended before migration 19 start their 30 days at upgrade instead of never.
 func TestSuspendedAtBackfill(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testdb.Config(t)
 	driver := "sqlite"
@@ -162,6 +164,7 @@ func TestSuspendedAtBackfill(t *testing.T) {
 
 // Migration 20 renames the stored KySignOn provider; rerunning its SQL changes nothing more.
 func TestKyIdentityProviderRename(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testdb.Config(t)
 	driver := "sqlite"
@@ -234,6 +237,7 @@ func TestKyIdentityProviderRename(t *testing.T) {
 
 // Migration 21 removes the retired messaging stack; rerunning it is harmless.
 func TestDropMessagingTables(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testdb.Config(t)
 	driver := "sqlite"
@@ -321,6 +325,7 @@ func TestDropMessagingTables(t *testing.T) {
 
 // A database migrated by a newer build is refused, both by Run and by store.Open.
 func TestNewerSchemaIsRefused(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testdb.Config(t)
 	st, err := store.Open(ctx, cfg)
@@ -354,6 +359,7 @@ func TestNewerSchemaIsRefused(t *testing.T) {
 }
 
 func TestRunRefusesAnUnknownDriver(t *testing.T) {
+	t.Parallel()
 	if err := migrations.Run(context.Background(), nil, "mysql"); err == nil {
 		t.Fatal("unknown driver accepted")
 	}
@@ -362,6 +368,7 @@ func TestRunRefusesAnUnknownDriver(t *testing.T) {
 // Migration 52 removes incoming webhooks for end-to-end encryption, leaving one audit row per
 // webhook that was still live.
 func TestRemoveRoomWebhooks(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testdb.Config(t)
 	driver := "sqlite"
@@ -402,6 +409,7 @@ func TestRemoveRoomWebhooks(t *testing.T) {
 // Replicas start together. On PostgreSQL the migration lock makes every runner wait for the
 // first, then find nothing left to apply; without it one of them fails on schema_migrations.
 func TestConcurrentRunsAllSucceed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testdb.Config(t)
 	driver := "sqlite"
@@ -433,6 +441,7 @@ func TestConcurrentRunsAllSucceed(t *testing.T) {
 // Migration 56 rekeys meetings by (tenant_id, id): existing meetings, windows and guests keep
 // their data and gain their meeting's tenant, and a second org may then reuse a meeting ID.
 func TestMeetingsPerTenantKeyKeepsData(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testdb.Config(t)
 	driver, dsn := "sqlite", cfg.DSN+"?_pragma=foreign_keys(1)"
@@ -498,6 +507,7 @@ func TestMeetingsPerTenantKeyKeepsData(t *testing.T) {
 }
 
 func TestErasedSubjectUpgradeRetainsPermanentFences(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testdb.Config(t)
 	driver := "sqlite"
@@ -549,6 +559,7 @@ func TestErasedSubjectUpgradeRetainsPermanentFences(t *testing.T) {
 }
 
 func TestCallRoutingUpgradePreservesSingleModeCallRecords(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testdb.Config(t)
 	driver := "sqlite"

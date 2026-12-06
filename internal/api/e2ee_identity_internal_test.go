@@ -10,6 +10,7 @@ import (
 // No E3 request body has a field that could carry a private key, a recovery key or a Megolm
 // session key (spec §9). Wrapped and sealed fields hold ciphertext only.
 func TestE2EEIdentityBodiesCarryNoSecrets(t *testing.T) {
+	t.Parallel()
 	secret := regexp.MustCompile(`private|secret|seed|recovery_key|session_key|plaintext`)
 	var walk func(reflect.Type, string)
 	walk = func(typ reflect.Type, path string) {

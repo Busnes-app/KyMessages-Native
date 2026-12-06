@@ -12,6 +12,7 @@ import (
 )
 
 func TestSSOLogoutFencesAcrossConnections(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testdb.Config(t)
 	first, err := store.Open(ctx, cfg)
@@ -99,6 +100,7 @@ func TestSSOLogoutFencesAcrossConnections(t *testing.T) {
 }
 
 func TestSSOSIDLogoutCoversUnboundSessionsOnlyForSubjectAndOrg(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	const orgA = "00000000-0000-4000-8000-000000000001"
@@ -177,6 +179,7 @@ func TestSSOSIDLogoutCoversUnboundSessionsOnlyForSubjectAndOrg(t *testing.T) {
 }
 
 func TestSSOSIDLogoutRemovesOnlyItsPushRecipients(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	u := &store.User{ID: "sid-push", Username: "sid-push", SSOProvider: "kyidentity", SSOSubject: "sid-push", Role: "user", Status: "active"}
@@ -206,6 +209,7 @@ func TestSSOSIDLogoutRemovesOnlyItsPushRecipients(t *testing.T) {
 }
 
 func TestSSOPushRegistrationSerializesWithSIDLogout(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testdb.Config(t)
 	first, err := store.Open(ctx, cfg)
@@ -256,6 +260,7 @@ func TestSSOPushRegistrationSerializesWithSIDLogout(t *testing.T) {
 }
 
 func TestUnprovisionedLogoutFenceRetainsIssuerScope(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	now := time.Now().UTC()
@@ -281,6 +286,7 @@ func TestUnprovisionedLogoutFenceRetainsIssuerScope(t *testing.T) {
 }
 
 func TestFirstSessionIssuanceSerializesWithLogoutAcrossConnections(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testdb.Config(t)
 	first, err := store.Open(ctx, cfg)

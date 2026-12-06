@@ -16,6 +16,7 @@ import (
 )
 
 func TestDeliveriesAreRecordedAndRejectionsCountedByReason(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	d := newDirectory(t)
 	if r := d.client.Rejections(); r.Count != 0 || r.LastAt != nil || r.LastReason != "" {
@@ -94,6 +95,7 @@ func (c countingStore) Settings() store.SettingsStore { return c.settings }
 
 // Refused deliveries are unauthenticated: they cost no database write.
 func TestRejectedDeliveriesWriteNoSetting(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	d := newDirectory(t)
 	cs := &countingSettings{SettingsStore: d.st.Settings()}

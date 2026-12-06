@@ -78,6 +78,7 @@ func (e *suiteEnv) meetingMembers(tenant, body string) map[string]bool {
 // KyCalendar's own bytes, signed with the kycalendar pair secret, create the room with the
 // organizer in it, and its close closes it.
 func TestKyCalendarMeetingBytesMakeTheOrganizerAMember(t *testing.T) {
+	t.Parallel()
 	e := newSuiteEnv(t, config.TenancySingle)
 	alice, bob := e.user("alice", "user", ""), e.user("bob", "user", "")
 	rec := e.do(e.srv, signed{method: http.MethodPut, path: calMeetPath, event: "kycalendar.meeting.put", key: suiteKyCalKey, raw: []byte(calPutSingle)})
@@ -104,6 +105,7 @@ func TestKyCalendarMeetingBytesMakeTheOrganizerAMember(t *testing.T) {
 // Only the kycalendar pair secret, under the route's own event type, is accepted: not
 // KyIdentity's HMAC secret (the old fallback), not KyPost's pair, not another route's event.
 func TestKyCalendarMeetingRefusesAnotherSecret(t *testing.T) {
+	t.Parallel()
 	e := newSuiteEnv(t, config.TenancySingle)
 	e.user("alice", "user", "")
 	for name, s := range map[string]signed{
@@ -125,6 +127,7 @@ func TestKyCalendarMeetingRefusesAnotherSecret(t *testing.T) {
 // The organizer must be an everyday account under this server's issuer, and the body must
 // name the path's meeting.
 func TestKyCalendarMeetingOrganizerRules(t *testing.T) {
+	t.Parallel()
 	e := newSuiteEnv(t, config.TenancySingle)
 	e.user("alice", "user", "")
 	e.user("root", "admin", "")
@@ -153,6 +156,7 @@ func TestKyCalendarMeetingOrganizerRules(t *testing.T) {
 // Multi mode: the organizer must belong to the body's org; members of another org are skipped,
 // never added.
 func TestKyCalendarMeetingKeepsToTheOrg(t *testing.T) {
+	t.Parallel()
 	e := newSuiteEnv(t, config.TenancyMulti)
 	alice, bob := e.user("alice", "user", suiteOrgA), e.user("bob", "user", suiteOrgA)
 	carol := e.user("carol", "user", suiteOrgB)

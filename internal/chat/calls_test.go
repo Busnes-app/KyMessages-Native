@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/rtc"
 	"github.com/Busnes-app/ky_server_base/internal/store"
 	"github.com/Busnes-app/ky_server_base/internal/testdb"
@@ -18,7 +19,15 @@ import (
 
 func openChatTestStore(t *testing.T) store.Store {
 	t.Helper()
-	st, err := store.Open(context.Background(), testdb.Config(t))
+	db := testdb.Config(t)
+	testdb.SeedSQLiteTemplate(t, db, func(dsn string) error {
+		s, err := store.Open(context.Background(), config.DatabaseConfig{Driver: "sqlite", DSN: dsn})
+		if err != nil {
+			return err
+		}
+		return s.Close()
+	})
+	st, err := store.Open(context.Background(), db)
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
@@ -68,6 +77,7 @@ func (b *captureBus) snapshot() []Event {
 }
 
 func TestCallManagerHybridEscalationAndStepDown(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := openChatTestStore(t)
 	room := &store.Room{Kind: store.RoomKindChannel, Name: "war-room", CreatedBy: "u1"}
@@ -160,6 +170,7 @@ func TestCallManagerHybridEscalationAndStepDown(t *testing.T) {
 }
 
 func TestCallManagerICEFailedStickyAndPrivacyRules(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := openChatTestStore(t)
 	room := &store.Room{Kind: store.RoomKindChannel, Name: "priv", CreatedBy: "u1"}
@@ -194,6 +205,7 @@ func TestCallManagerICEFailedStickyAndPrivacyRules(t *testing.T) {
 }
 
 func TestCallSignalRelayedOnlyToPeerInSameCall(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := openChatTestStore(t)
 	room := &store.Room{Kind: store.RoomKindChannel, Name: "sig", CreatedBy: "u1"}

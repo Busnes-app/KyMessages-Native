@@ -137,6 +137,7 @@ func wantPool(t *testing.T, rec *httptest.ResponseRecorder, status int, code, wh
 // A new org has no grant: its first upload reports once and is admitted; with KyIdentity down
 // it is refused (503), never admitted unchecked.
 func TestPoolFirstUploadFetchesAGrant(t *testing.T) {
+	t.Parallel()
 	e := newPoolEnv(t)
 	e.pool.set("down", 0)
 	wantPool(t, e.upload(t, e.a, 100), http.StatusServiceUnavailable, "pool_unavailable", "first upload with KyIdentity down")
@@ -152,6 +153,7 @@ func TestPoolFirstUploadFetchesAGrant(t *testing.T) {
 // The ceiling is exact: an upload that reaches it passes, one byte over is refused, and the
 // per-tenant install cap (1 KiB here) does not apply in multi mode.
 func TestPoolCeilingIsExact(t *testing.T) {
+	t.Parallel()
 	e := newPoolEnv(t)
 	e.pool.set("", 3000)
 	if rec := e.upload(t, e.a, 2000); rec.Code != http.StatusCreated {
@@ -169,6 +171,7 @@ func TestPoolCeilingIsExact(t *testing.T) {
 // A grant is trusted until it expires; after that, with KyIdentity unreachable, writes that add
 // bytes are refused and writes that free bytes still pass.
 func TestPoolStaleGrantFailsClosed(t *testing.T) {
+	t.Parallel()
 	e := newPoolEnv(t)
 	ctx := context.Background()
 	e.pool.set("", 1<<20)
@@ -204,6 +207,7 @@ func TestPoolStaleGrantFailsClosed(t *testing.T) {
 // Two replicas uploading at once cannot together pass the ceiling: the tenant lock serialises
 // their checks.
 func TestPoolConcurrentUploadsOnTwoReplicas(t *testing.T) {
+	t.Parallel()
 	e := newPoolEnv(t)
 	e.pool.set("", 1500)
 	if rec := e.upload(t, e.a, 1); rec.Code != http.StatusCreated { // takes the grant: ceiling 1501
@@ -234,6 +238,7 @@ func TestPoolConcurrentUploadsOnTwoReplicas(t *testing.T) {
 // The reporter sends absolute totals and fences stale sequences until explicit operator
 // reconciliation; an org KyIdentity does not know receives no growth grant.
 func TestPoolReporter(t *testing.T) {
+	t.Parallel()
 	e := newPoolEnv(t)
 	ctx := context.Background()
 	e.pool.set("", 4096)
@@ -298,6 +303,7 @@ func TestPoolReporter(t *testing.T) {
 
 // The staff org is in no pool: it is never reported and its uploads are not checked.
 func TestPoolSkipsTheStaffOrg(t *testing.T) {
+	t.Parallel()
 	e := newPoolEnv(t)
 	e.pool.set("down", 0)
 	_, staffTok := createOrgUser(t, e.st, "usr_pool_staff", "poolstaff", "user", testStaffOrg)
@@ -323,6 +329,7 @@ func TestPoolSkipsTheStaffOrg(t *testing.T) {
 // A grant with some room but less than the file needs is refreshed before the upload is
 // refused, so a file that fits the pool is not turned away by a small grant.
 func TestPoolShortGrantIsRefreshed(t *testing.T) {
+	t.Parallel()
 	e := newPoolEnv(t)
 	e.pool.set("", 1000) // first grant: 1000 bytes
 	if rec := e.upload(t, e.a, 500); rec.Code != http.StatusCreated {

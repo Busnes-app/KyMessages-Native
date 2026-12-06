@@ -10,6 +10,7 @@ import (
 )
 
 func TestCallSessionLifecycleAndMediaPolicy(t *testing.T) {
+	t.Parallel()
 	st := openTestStore(t)
 	ctx := context.Background()
 
@@ -70,6 +71,7 @@ func TestCallSessionLifecycleAndMediaPolicy(t *testing.T) {
 }
 
 func TestMeetingUpsertReconcileAndClose(t *testing.T) {
+	t.Parallel()
 	st := openTestStore(t)
 	ctx := context.Background()
 	now := time.Now().UTC().UnixMilli()

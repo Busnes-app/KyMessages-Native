@@ -187,8 +187,9 @@ When the user requests a durable behavior change, record it here or in the relev
   `scripts/build-pqwasm.sh` builds the pinned shared `cmd/pqwasm` command with the product wire
   adapter `internal/e2eeid/pqwasm/identity.go` into ignored `web/src/pqc/pqc.wasm` (Go 1.27.4).
   npm test/build/dev generate both Go and Rust cores; no `.wasm` is tracked, including in dist.
-  CI's web job builds the complete dist artifact for server tests; tracked JS/types/dist still
-  pass sync checks. Clients share room keys only with devices their member's pinned master key signed. Migration 68 holds master
+  CI's web job builds the complete dist artifact (with generated WASM cores) for the browser
+  regression job; tracked JS/types/dist still pass sync checks, so Go/Postgres/smoke/security jobs
+  run in parallel against the committed dist. Clients share room keys only with devices their member's pinned master key signed. Migration 68 holds master
   keys, cross-signatures, the X-Wing key backup and QR pairings; no private key reaches the server.
 - E7 post-quantum room keys (spec §3.2): each device's X-Wing key, vouched for by
   `kymessages.device.v3` (migration 73), and room keys sealed to it inside Olm
@@ -241,7 +242,7 @@ When the user requests a durable behavior change, record it here or in the relev
 
 CI (`.github/workflows/ci.yml`) runs on every push and pull request:
 - `make lint` equivalent: gofmt, `go vet`, `go mod tidy`/`verify`, and `scripts/check-compose-proxy.sh`, and `scripts/check-release-required.sh` (every CI job is in the release workflow's `REQUIRED` list), and `scripts/check-build-tags.sh` (the `kye2e` and `kyhosted` tags only in the gate files and their tests; no build tags in release build inputs; the hosted gate vetted and tested; `-tags kye2e,kyhosted` does not compile), and `scripts/check-pqc-tls.sh` (no `CurvePreferences` in non-test Go code, no `tlsmlkem` overrides outside tests/docs, and `TestOutboundPQTLS` passes normally and under `GODEBUG=fips140=on`)
-- `go test -race` with coverage on SQLite, and the same suite against PostgreSQL 18 (30-minute package budgets for the full API integration suite)
+- `go test -race` with coverage on SQLite across `./...`, and `go test -race` against PostgreSQL 18 dynamically scoped to packages importing `internal/testdb` or referencing `KY_TEST_POSTGRES_DSN` (30-minute package budgets for the full API integration suite)
 - Bounded fuzzing (`go test -fuzz=… -fuzztime=Nx`, one step per target) of `FuzzClientIP`,
   `FuzzParseTrustedProxies`, `FuzzValidateName` and `FuzzNormalizePNG`; a crasher kept under
   `testdata/fuzz/<Target>/` replays in the normal test run

@@ -10,6 +10,7 @@ import (
 )
 
 func TestJobLeaseHandover(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testdb.Config(t)
 	// Two replicas on one database.
@@ -45,6 +46,7 @@ func TestJobLeaseHandover(t *testing.T) {
 }
 
 func TestReleaseLeaseCannotReleaseSuccessor(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	acquire := func(holder string, ttl time.Duration, want bool) {

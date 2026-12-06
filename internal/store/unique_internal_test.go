@@ -13,6 +13,7 @@ import (
 // constraint after usernameTaken passed. Each engine's real error must become ErrUsernameTaken;
 // other unique violations must not.
 func TestUsernameUniqueViolationIsTyped(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	opened, err := Open(ctx, testdb.Config(t))
 	if err != nil {

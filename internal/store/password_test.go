@@ -10,6 +10,7 @@ import (
 )
 
 func TestPasswordReplacementIsAtomicAndSingleUse(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	u := &store.User{ID: "reset", Username: "reset", PasswordHash: "old", Role: "admin", Status: "active", SSOProvider: "local", MustChangePassword: true}
@@ -65,6 +66,7 @@ func TestPasswordReplacementIsAtomicAndSingleUse(t *testing.T) {
 }
 
 func TestAdminPasswordResetRevokesGrants(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	u := &store.User{ID: "reset", Username: "reset", PasswordHash: "old", Role: "admin", Status: "active", SSOProvider: "local", MustChangePassword: false}
@@ -121,6 +123,7 @@ func TestAdminPasswordResetRevokesGrants(t *testing.T) {
 // Provisioning reads a user, edits it and writes it back. That stale copy must not undo a
 // password change or a spent recovery code that landed in between.
 func TestProfileUpdateKeepsConcurrentCredentialChanges(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	if err := st.Users().CreateUser(ctx, &store.User{

@@ -26,14 +26,9 @@ env:
 jobs:
   sqlite:
     name: SQLite build, vet & tests
-    needs: web
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: web-dist
-          path: web/dist
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
@@ -86,6 +81,7 @@ jobs:
         with:
           name: coverage
           path: coverage.out
+          retention-days: 14
 
       # Bounded fuzzing, roughly 10-20 s per target. Minimising a new input may take the
       # default 60 s and stalls the exec count meanwhile, so it is capped at 5 s.
@@ -101,10 +97,10 @@ jobs:
           name: fuzz-crashers
           path: internal/*/testdata/fuzz/
           if-no-files-found: ignore
+          retention-days: 14
 
   postgres:
     name: Go tests (PostgreSQL)
-    needs: web
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -121,21 +117,32 @@ jobs:
           --health-retries 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: web-dist
-          path: web/dist
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
           check-latest: true
           cache: true
 
-      # Same suite, real Postgres: each test gets its own schema (internal/testdb).
+      # Run only packages that touch PostgreSQL (importing internal/testdb or reading KY_TEST_POSTGRES_DSN).
+      # Non-DB packages (including SQLite-only internal/backup) are covered by the SQLite job.
       - name: Tests against PostgreSQL
         env:
           KY_TEST_POSTGRES_DSN: postgres://ci:ci@127.0.0.1:5432/ci_test?sslmode=disable
-        run: go test -race -timeout=30m -count=1 ./...
+        run: |
+          pkgs="$(
+            {
+              go list -f '{{.ImportPath}} {{join .Imports " "}} {{join .TestImports " "}} {{join .XTestImports " "}}' ./... \
+                | awk '/internal\/testdb/ {print $1}'
+              git grep -l 'KY_TEST_POSTGRES_DSN' -- '*_test.go' \
+                | xargs -r -n1 dirname | sort -u \
+                | xargs -r -I{} go list "./{}"
+            } | sort -u
+          )"
+          printf 'PostgreSQL test packages:\n%s\n' "$pkgs"
+          # Bound package/test concurrency so parallel per-schema migrations and teardowns
+          # stay well within PostgreSQL's default max_connections and max_locks_per_transaction.
+          # shellcheck disable=SC2086
+          go test -race -p 2 -parallel 4 -timeout=30m -count=1 $pkgs
 
   s3:
     # The S3 attachment backend against a real signature-checking, versioned server.
@@ -182,9 +189,33 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          cache: true
+
+      - name: Cache wasm-bindgen-cli
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/wasm-bindgen*
+          key: wasm-bindgen-cli-${{ runner.os }}-1.99.0-0.2.130
+
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            web/crypto/target/
+          key: cargo-web-${{ runner.os }}-${{ hashFiles('web/crypto/rust-toolchain.toml', 'web/crypto/Cargo.lock') }}
+          restore-keys: |
+            cargo-web-${{ runner.os }}-
+
       - name: Install pinned wasm-bindgen
         working-directory: web/crypto
-        run: cargo +1.99.0 install --locked wasm-bindgen-cli --version 0.2.130
+        run: |
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          if [ "$(wasm-bindgen --version 2>/dev/null | awk '{print $2}')" != "0.2.130" ] || ! command -v wasm-bindgen-test-runner >/dev/null 2>&1; then
+            cargo +1.99.0 install --locked wasm-bindgen-cli --version 0.2.130
+          fi
       - name: No old product names in the web app (ky-ui check-brand)
         run: node web/src/ky-ui/check-brand.mjs web
 
@@ -195,8 +226,10 @@ jobs:
         run: npm test
         working-directory: web
 
+      # pretest already verified ky-ui vendor files and built both crypto WASM cores; skip
+      # prebuild so they are not recompiled a second time.
       - name: Typecheck and build
-        run: npm run build
+        run: npm run --ignore-scripts build
         working-directory: web
 
       # web/dist (Ky, public binaries) and web/hosted/dist (Krotri, the hosted binary) are embedded
@@ -211,6 +244,12 @@ jobs:
         run: |
           node web/src/ky-ui/check-brand.mjs --built web/dist/index.html web/dist/manifest.json
           KY_BRAND=krotri node web/src/ky-ui/check-brand.mjs --built web/hosted/dist/index.html web/hosted/dist/manifest.json
+
+      - name: Cache Playwright Chromium
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ hashFiles('web/package-lock.json') }}
 
       # The screen gallery (ky-launch#11): each build's sign-in and Preferences pages at light/dark
       # x 390/1280, checked for its own title, heading, starting theme and legal footer
@@ -229,6 +268,7 @@ jobs:
           name: brand-gallery
           path: ${{ runner.temp }}/brand-gallery
           if-no-files-found: ignore
+          retention-days: 7
 
       # The bot device bundle (E4): shared vectors, trust, and Olm/Megolm with web/crypto's core.
       - name: Bot bundle (Python)
@@ -243,6 +283,7 @@ jobs:
         with:
           name: web-dist
           path: web/dist/
+          retention-days: 1
 
       - name: npm audit
         run: npm audit --audit-level=high
@@ -261,9 +302,31 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
 
+      - name: Cache wasm-bindgen-cli
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/wasm-bindgen*
+          key: wasm-bindgen-cli-${{ runner.os }}-1.99.0-0.2.130
+
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            web/crypto/target/
+          key: cargo-crypto-${{ runner.os }}-${{ hashFiles('web/crypto/rust-toolchain.toml', 'web/crypto/Cargo.lock') }}
+          restore-keys: |
+            cargo-crypto-${{ runner.os }}-
+
       # rust-toolchain.toml pins the compiler and the wasm32 target; rustup installs them.
       - name: wasm-bindgen-cli
-        run: cargo +1.99.0 install --locked wasm-bindgen-cli --version 0.2.130
+        run: |
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          if [ "$(wasm-bindgen --version 2>/dev/null | awk '{print $2}')" != "0.2.130" ] || ! command -v wasm-bindgen-test-runner >/dev/null 2>&1; then
+            cargo +1.99.0 install --locked wasm-bindgen-cli --version 0.2.130
+          fi
 
       - name: Tests (wasm under Node)
         run: cargo test --locked
@@ -290,6 +353,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          cache: true
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: ${{ env.NODE_VERSION }}
@@ -331,6 +395,13 @@ jobs:
           name: web-dist
           path: web/dist
       - run: go build -o .browser/server ./cmd/server
+      - name: Cache Playwright browsers
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-all-${{ runner.os }}-${{ hashFiles('web/package-lock.json') }}
+          restore-keys: |
+            playwright-chromium-${{ runner.os }}-${{ hashFiles('web/package-lock.json') }}
       - run: npx playwright install --with-deps chromium firefox
         working-directory: web
       # calls.spec.mjs's E2EE SFU call: a real LiveKit with browser/server.mjs's fixture key.
@@ -352,14 +423,9 @@ jobs:
 
   security:
     name: Vulnerability scan
-    needs: web
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: web-dist
-          path: web/dist
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
@@ -370,14 +436,9 @@ jobs:
 
   smoke:
     name: End-to-end smoke test
-    needs: web
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: web-dist
-          path: web/dist
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
@@ -394,8 +455,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build image
-        run: docker build -t kymessages:ci .
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: kymessages:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod

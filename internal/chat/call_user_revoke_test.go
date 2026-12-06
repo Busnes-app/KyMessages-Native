@@ -17,6 +17,7 @@ import (
 // user's sockets: the bus's auth.revoked drops the seat there and removes the LiveKit participant.
 // Reconciliation removes a peer whose account stopped serving when the event was missed.
 func TestUserRevocationDropsRemoteCallSeats(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := openChatTestStore(t)
 	if _, err := st.Chat().EnsureTenant(ctx, "org-a"); err != nil {

@@ -13,6 +13,7 @@ import (
 // A managed console pairs through its installer's KyIdentity even when the environment names
 // no issuer.
 func TestSuiteDirectoryPrefersInstaller(t *testing.T) {
+	t.Parallel()
 	secret := filepath.Join(t.TempDir(), "client.secret")
 	if err := os.WriteFile(secret, []byte("installer-secret\n"), 0o600); err != nil {
 		t.Fatal(err)

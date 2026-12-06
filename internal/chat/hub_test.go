@@ -44,6 +44,7 @@ func readEvent(t *testing.T, conn *websocket.Conn) Event {
 }
 
 func TestHubFanoutMembershipAndRevocation(t *testing.T) {
+	t.Parallel()
 	hub := NewHub(NewMemoryBus())
 	defer hub.Close()
 
@@ -158,6 +159,7 @@ func TestHubFanoutMembershipAndRevocation(t *testing.T) {
 }
 
 func TestPostgresBusPayloadFallbackAndShards(t *testing.T) {
+	t.Parallel()
 	ch := ShardChannel("rm_test_123")
 	if !strings.HasPrefix(ch, "km_bus_") {
 		t.Fatalf("unexpected shard channel %q", ch)
@@ -363,6 +365,7 @@ func (b *podBus) publish(ev Event) error {
 }
 
 func TestHubRevokeSessionReachesOtherPods(t *testing.T) {
+	t.Parallel()
 	bus := &podBus{}
 	loggedOutOn, socketsOn := NewHub(bus), NewHub(bus)
 	bus.pods = []*Hub{loggedOutOn, socketsOn}
@@ -452,6 +455,7 @@ func TestHubResyncCorrectsRoomsTheBusMissed(t *testing.T) {
 }
 
 func TestHubResyncDiscardsListRacedByEvent(t *testing.T) {
+	t.Parallel()
 	hub := NewHub(NewMemoryBus())
 	c := &Client{userID: "alice", tenantID: "default", rooms: map[string]struct{}{}}
 	hub.register(c, []string{"r1"})
@@ -472,6 +476,7 @@ func TestHubResyncDiscardsListRacedByEvent(t *testing.T) {
 }
 
 func TestHubResyncLeavesAdmittedGuestsAlone(t *testing.T) {
+	t.Parallel()
 	hub := NewHub(NewMemoryBus())
 	hub.SetRoomSource(func(context.Context, string, string) ([]string, error) { return nil, nil })
 	guest := &Client{userID: "guest_1", tenantID: "default", isGuest: true, rooms: map[string]struct{}{}}
@@ -484,6 +489,7 @@ func TestHubResyncLeavesAdmittedGuestsAlone(t *testing.T) {
 }
 
 func TestHubResyncNeverRevivesAnUnregisteredClient(t *testing.T) {
+	t.Parallel()
 	hub := NewHub(NewMemoryBus())
 	c := &Client{userID: "alice", tenantID: "default", rooms: map[string]struct{}{}}
 	hub.register(c, nil)
@@ -499,6 +505,7 @@ func TestHubResyncNeverRevivesAnUnregisteredClient(t *testing.T) {
 
 // A promotion ("role") is broadcast to the room and keeps the promoted member subscribed.
 func TestHubRoleDeltaKeepsTheMemberSubscribed(t *testing.T) {
+	t.Parallel()
 	hub := NewHub(NewMemoryBus())
 	defer hub.Close()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -535,6 +542,7 @@ func TestHubRoleDeltaKeepsTheMemberSubscribed(t *testing.T) {
 // A user-targeted event that names its room, as a call signal, call migration (with its
 // LiveKit token) or lobby decision does, must reach only that user when it crosses the bus.
 func TestHubUserEventWithRoomReachesOnlyThatUser(t *testing.T) {
+	t.Parallel()
 	hub := NewHub(NewMemoryBus())
 	defer hub.Close()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

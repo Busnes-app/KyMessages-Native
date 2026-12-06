@@ -17,6 +17,7 @@ import (
 // An IdP asking whether userName X exists links to whatever comes back and then PATCHes it.
 // Only an exact match on the named attribute may answer.
 func TestSCIMFilterMatchesExactlyOneAttribute(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, testdb.Config(t))
 	if err != nil {

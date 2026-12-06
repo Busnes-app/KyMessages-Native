@@ -10,6 +10,7 @@ import (
 )
 
 func TestAgentStoreLifecycle(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t).Agents()
 	a := &store.Agent{
@@ -94,6 +95,7 @@ func TestAgentStoreLifecycle(t *testing.T) {
 
 // An active token needs its hash; an ended one must not keep one.
 func TestAgentTokenStateIsConsistent(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t).Agents()
 	bad := []struct{ hash, state string }{
@@ -122,6 +124,7 @@ func TestAgentTokenStateIsConsistent(t *testing.T) {
 // A prior directory offboarding can remove the human row before staff remove their bot.
 // The retained subject mapping is exact provenance; names and audit text are not used.
 func TestRemovedAgentRetainsOffboardedOwnerForErasure(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	const org = "00000000-0000-4000-8000-0000000000d8"

@@ -12,6 +12,7 @@ import (
 // contract that switch buys: RFC1918 and CGNAT are admitted only with it, loopback is never
 // admitted, and HTTPS stays mandatory either way.
 func TestClientOptionsAdmitOnlyPrivateAndCGNAT(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		url     string
 		private bool

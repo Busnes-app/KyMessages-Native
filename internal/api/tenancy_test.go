@@ -28,11 +28,7 @@ const testMultiTenantHMAC = "4f1c2a9e8b7d6c5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7
 
 func newMultiTenantTestServer(t *testing.T) (*api.Server, store.Store, *config.Config) {
 	t.Helper()
-	st, err := store.Open(context.Background(), testdb.Config(t))
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := openTestStore(t, testdb.Config(t))
 
 	cfg := &config.Config{
 		Server: config.ServerConfig{
@@ -105,6 +101,7 @@ func createOrgUser(t *testing.T, st store.Store, id, username, role, orgID strin
 }
 
 func TestEnsureTenancyModeLocksDatabase(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// Single-tenant DB refuses multi-tenant startup.
@@ -170,6 +167,7 @@ func TestEnsureTenancyModeLocksDatabase(t *testing.T) {
 }
 
 func TestMultiTenantSCIMDisabled(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := newMultiTenantTestServer(t)
 	_, adminTok := createOrgUser(t, st, "usr_mt_admin", "mtadmin", "admin", testStaffOrg)
 
@@ -203,6 +201,7 @@ func TestMultiTenantSCIMDisabled(t *testing.T) {
 }
 
 func TestMultiTenantCrossOrgIsolation(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := newMultiTenantTestServer(t)
 
 	alice, aliceTok := createOrgUser(t, st, "usr_a_alice", "alice", "admin", "00000000-0000-4000-8000-00000000000a")
@@ -344,6 +343,7 @@ func TestMultiTenantCrossOrgIsolation(t *testing.T) {
 // A customer org's administrator from KyIdentity is a member here; only the staff org operates
 // the install.
 func TestMultiTenantDirectoryAdminsOnlyFromStaffOrg(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := newMultiTenantTestServer(t)
 	ctx := context.Background()
 	sync := func(id, org string) *store.User {
@@ -395,6 +395,7 @@ func TestMultiTenantDirectoryAdminsOnlyFromStaffOrg(t *testing.T) {
 }
 
 func TestMultiTenantKyCalendarMeetingSync(t *testing.T) {
+	t.Parallel()
 	srv, _, st, _ := newReplicas(t, withKyCalendar)
 
 	alice, _ := createOrgUser(t, st, "usr_cal_alice", "calalice", "user", "00000000-0000-4000-8000-00000000000a")
@@ -473,6 +474,7 @@ func TestMultiTenantKyCalendarMeetingSync(t *testing.T) {
 }
 
 func TestMultiTenantDirectoryWebhookAndOrgLifecycle(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := newMultiTenantTestServer(t)
 
 	postSync := func(event string, body []byte) *httptest.ResponseRecorder {
@@ -688,6 +690,7 @@ func TestMultiTenantDirectoryWebhookAndOrgLifecycle(t *testing.T) {
 
 // Sign-out drops the named push subscription under the user's own org.
 func TestMultiTenantLogoutDropsPushSubscription(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := newMultiTenantTestServer(t)
 	ctx := context.Background()
 	u, tok := createOrgUser(t, st, "usr_lo_mt", "lomt", "user", "00000000-0000-4000-8000-00000000000a")
@@ -707,6 +710,7 @@ func TestMultiTenantLogoutDropsPushSubscription(t *testing.T) {
 // Every route that names a user or a room answers a caller from another org exactly as it
 // answers an unknown ID, and live events never reach a socket in another org.
 func TestMultiTenantCrossOrgUserPaths(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := newMultiTenantTestServer(t)
 	startChatBus(t, srv)
 	const orgA, orgB = "00000000-0000-4000-8000-00000000000a", "00000000-0000-4000-8000-00000000000b"
@@ -802,6 +806,7 @@ func TestMultiTenantCrossOrgUserPaths(t *testing.T) {
 
 // KyIdentity names the resume event org.resumed; org.unsuspended stays accepted until it confirms.
 func TestMultiTenantOrgResumed(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := newMultiTenantTestServer(t)
 	const org = "00000000-0000-4000-8000-00000000000d"
 	_, tok := createOrgUser(t, st, "usr_d_erin", "erin", "user", org)
@@ -857,6 +862,7 @@ func TestMultiTenantOrgResumed(t *testing.T) {
 
 // A delayed org.unsuspended older than the suspension never re-enables the org, across a restart.
 func TestMultiTenantStaleOrgLifecycleIsIgnored(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := newMultiTenantTestServer(t)
 	ctx := context.Background()
 	post := func(h http.Handler, event string, body string) int {
@@ -908,6 +914,7 @@ func TestMultiTenantStaleOrgLifecycleIsIgnored(t *testing.T) {
 
 // Upgrading a used single-tenant database with KY_TENANCY_MODE=multi is refused without locking it.
 func TestEnsureTenancyModeRefusesMultiOnAUsedDatabase(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, testdb.Config(t))
 	if err != nil {
@@ -934,6 +941,7 @@ func TestEnsureTenancyModeRefusesMultiOnAUsedDatabase(t *testing.T) {
 // Org-less directory accounts mark a database as single-tenant even before any room exists; a
 // local bootstrap admin alone does not.
 func TestEnsureTenancyModeCountsDirectoryAccounts(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	open := func() store.Store {
 		st, err := store.Open(ctx, testdb.Config(t))

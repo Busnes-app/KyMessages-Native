@@ -35,6 +35,7 @@ func (s *suspendsMidJoin) GetTenant(ctx context.Context, id string) (*store.Tena
 }
 
 func TestCallJoinFencedByTenantSuspension(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := openChatTestStore(t)
 	if _, err := st.Chat().EnsureTenant(ctx, "org-a"); err != nil {
@@ -89,6 +90,7 @@ func TestCallJoinFencedByTenantSuspension(t *testing.T) {
 // Suspension on one pod takes a member out of a call held on another pod, and out of the SFU,
 // even though that member has no chat socket anywhere.
 func TestRevokeTenantRemovesSocketlessCallMembersOnEveryPod(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := openChatTestStore(t)
 	if _, err := st.Chat().EnsureTenant(ctx, "org-a"); err != nil {
@@ -137,6 +139,7 @@ func TestRevokeTenantRemovesSocketlessCallMembersOnEveryPod(t *testing.T) {
 // A guest socket that registers after its lobby session was swept is closed at once, and an
 // admitted guest's socket closes on the next ping once its session is gone.
 func TestGuestSocketRevalidatedAgainstItsSession(t *testing.T) {
+	t.Parallel()
 	var live atomic.Bool
 	serve := func(ping time.Duration) string {
 		hub := NewHub(&captureBus{})
@@ -197,6 +200,7 @@ func (s *leavesMidJoin) GetTenant(ctx context.Context, id string) (*store.Tenant
 }
 
 func TestCallJoinSeatLostIsNotASuspension(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := openChatTestStore(t)
 	if _, err := st.Chat().EnsureTenant(ctx, "org-a"); err != nil {
@@ -229,6 +233,7 @@ func TestCallJoinSeatLostIsNotASuspension(t *testing.T) {
 // A call whose org went inactive without a tenant.revoked reaching this pod is emptied by the
 // reconcile sweep.
 func TestReconcileTenantsEmptiesInactiveOrgCalls(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := openChatTestStore(t)
 	for _, org := range []string{"org-a", "org-b"} {
@@ -263,6 +268,7 @@ func TestReconcileTenantsEmptiesInactiveOrgCalls(t *testing.T) {
 // The guest check closes a guest whose org went inactive, and fails closed on a lookup error
 // (Daybreak DB-M6): a guest is not a member.
 func TestGuestCheckFollowsOrgStatus(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	lobby := NewLobbyManager(nil, nil)
 	now := time.Now().UTC()

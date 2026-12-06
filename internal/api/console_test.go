@@ -52,6 +52,7 @@ type componentsBody struct {
 }
 
 func TestHealthReportsNativeComponentsAndLiveKit(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := setupTestServer(t)
 	admin := loginAs(t, srv, st, "root", "admin")
 
@@ -97,6 +98,7 @@ func TestHealthReportsNativeComponentsAndLiveKit(t *testing.T) {
 }
 
 func TestRetiredMatrixRoutesReturn404(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	admin := loginAs(t, srv, st, "root", "admin")
 	for _, rt := range []struct{ method, path string }{
@@ -113,6 +115,7 @@ func TestRetiredMatrixRoutesReturn404(t *testing.T) {
 }
 
 func TestAuditListsNewestFirstByKind(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	admin := loginAs(t, srv, st, "root", "admin") // writes auth.login
 	ctx := context.Background()
@@ -166,6 +169,7 @@ func TestAuditListsNewestFirstByKind(t *testing.T) {
 }
 
 func TestAuditOutcomeIgnoresSpoofs(t *testing.T) {
+	t.Parallel()
 	for details, want := range map[string]string{
 		`trigger="admin" outcome="success"`:                 "success",
 		`remote="boom outcome=ok" outcome="failed"`:         "failed",
@@ -184,6 +188,7 @@ func TestAuditOutcomeIgnoresSpoofs(t *testing.T) {
 }
 
 func TestAuditClipsLongActorAndTarget(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	admin := loginAs(t, srv, st, "root", "admin")
 	ctx := context.Background()
@@ -218,6 +223,7 @@ func TestAuditClipsLongActorAndTarget(t *testing.T) {
 }
 
 func TestAuditClipsLongDetailsOutcomeAndIP(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	admin := loginAs(t, srv, st, "root", "admin")
 	ip := strings.Repeat("\U0001F600", 64)

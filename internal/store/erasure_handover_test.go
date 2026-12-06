@@ -9,6 +9,7 @@ import (
 )
 
 func TestConcurrentErasuresLeaveOneSharedRoomOwner(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	const org = "00000000-0000-4000-8000-0000000000f1"

@@ -38,6 +38,7 @@ func admitInCell(t *testing.T, st store.Store, org, cell string, revision int64)
 // credential of that org is refused at once, with no new listing; an org of a served cell is
 // untouched.
 func TestCellsRefuseAnotherCellsOrgOnEveryWayIn(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srv, _, st, cfg := newReplicas(t, func(cfg *config.Config) {
 		cfg.SSO.Enabled = true
@@ -178,6 +179,7 @@ func TestCellsRefuseAnotherCellsOrgOnEveryWayIn(t *testing.T) {
 // webhook, or of a cell dropped from KY_CELLS) is suspended. The staff org is served by every
 // cell, whatever KyIdentity lists for it.
 func TestCellsSyncAdmitsOnlyServedCells(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	e := newSyncEnv(t)
 	e.cfg.Tenancy.Cells = []string{"us-east-2", "us-east-4"}

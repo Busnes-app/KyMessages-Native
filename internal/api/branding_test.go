@@ -80,6 +80,7 @@ type brandingBody struct {
 }
 
 func TestBrandNameRenamesTheApp(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	// A capsule identity unlike any product name, so the reset below can tell them apart.
 	srv, st, cfg := setupTestServer(t, func(c *config.Config) { c.Server.AppName = "capsule-identity" })
@@ -113,6 +114,7 @@ func TestBrandNameRenamesTheApp(t *testing.T) {
 }
 
 func TestBrandNameRefusals(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srv, st, _ := setupTestServer(t)
 	path := "/api/admin/branding/name"
@@ -146,6 +148,7 @@ func TestBrandNameRefusals(t *testing.T) {
 }
 
 func TestLogoUploadNormalisesServesAndResets(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	admin := loginAs(t, srv, st, "root", "admin")
 	saved := decode[brandingBody](t, rawDo(t, srv, admin, "PUT", "/api/admin/branding/logo", "image/png", withTextChunk(testPNG(t, 32, 32))))
@@ -199,6 +202,7 @@ func TestLogoUploadNormalisesServesAndResets(t *testing.T) {
 }
 
 func TestLogoUploadRefusals(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srv, st, _ := setupTestServer(t)
 	path := "/api/admin/branding/logo"

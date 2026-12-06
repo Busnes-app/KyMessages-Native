@@ -13,6 +13,7 @@ import (
 // A lagging read replica that still lists a removed member and a deactivated account never makes
 // them push recipients.
 func TestPushRecipientsReadThePrimary(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("KY_TEST_POSTGRES_DSN") == "" {
 		t.Skip("read replicas exist only on PostgreSQL")
 	}

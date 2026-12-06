@@ -30,6 +30,7 @@ func TestCollectForRunRecordsTheSizeEvenWhenRefused(t *testing.T) {
 }
 
 func TestLastSizeWarnsFrom75Percent(t *testing.T) {
+	t.Parallel()
 	_, st := sqliteInstance(t)
 	s := backup.Settings(context.Background(), st.Settings())
 	if _, ok, err := backup.LastSize(s); ok || err != nil {

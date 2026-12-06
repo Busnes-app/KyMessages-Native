@@ -23,6 +23,7 @@ import (
 )
 
 func TestRoomCallHTTPAndSocketChooseOneAuthorizedReplica(t *testing.T) {
+	t.Parallel()
 	a, b, st, _ := newReplicas(t)
 	alice, token := createOrgUser(t, st, "routed-api-alice", "routedapialice", "user", replicaOrgA)
 	bob, bobToken := createOrgUser(t, st, "routed-api-bob", "routedapibob", "user", replicaOrgA)
@@ -94,6 +95,7 @@ func TestRoomCallHTTPAndSocketChooseOneAuthorizedReplica(t *testing.T) {
 }
 
 func TestGuestRoomCallAliasRequiresExactMeetingAndAdmission(t *testing.T) {
+	t.Parallel()
 	lk := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(`{}`)) }))
 	defer lk.Close()
 	a, b, st, _ := newReplicas(t, withKyCalendar, func(c *config.Config) {
@@ -137,6 +139,7 @@ func TestGuestRoomCallAliasRequiresExactMeetingAndAdmission(t *testing.T) {
 }
 
 func TestHostedMeetingCloseRetainsMediaCleanupAndRevokesAdmissions(t *testing.T) {
+	t.Parallel()
 	var fail atomic.Bool
 	var mu sync.Mutex
 	var deleted []string
@@ -252,6 +255,7 @@ func (s failedGuestLookupStore) Chat() store.ChatStore {
 }
 
 func TestGuestLookupFailureReturnsErrorWithoutPanic(t *testing.T) {
+	t.Parallel()
 	_, st, cfg := setupTestServer(t)
 	srv := api.NewServer(cfg, failedGuestLookupStore{Store: st})
 	for _, entry := range []struct{ method, suffix, body string }{{http.MethodGet, "", ""}, {http.MethodPost, "/knock", `{"display_name":"Visitor"}`}, {http.MethodGet, "/messages", ""}} {
@@ -273,6 +277,7 @@ func TestGuestLookupFailureReturnsErrorWithoutPanic(t *testing.T) {
 }
 
 func TestP2PReconciliationPublishesRosterAfterRemoteMemberRemoval(t *testing.T) {
+	t.Parallel()
 	a, b, st, _ := newReplicas(t)
 	alice, token := createOrgUser(t, st, "roster-alice", "rosteralice", "user", replicaOrgA)
 	bob, bobToken := createOrgUser(t, st, "roster-bob", "rosterbob", "user", replicaOrgA)

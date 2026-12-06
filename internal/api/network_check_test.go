@@ -40,6 +40,7 @@ func networkCheck(t *testing.T, srv *api.Server, session *http.Cookie, remote, h
 }
 
 func TestNetworkCheckTrustsForwardedHeadersOnlyFromTrustedPeer(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := setupSQLiteServer(t)
 	cfg.Server.AppURL = "https://chat.example.com"
 	cfg.Security.TrustedProxies = []netip.Prefix{netip.MustParsePrefix("10.91.0.10/32")}
@@ -52,6 +53,7 @@ func TestNetworkCheckTrustsForwardedHeadersOnlyFromTrustedPeer(t *testing.T) {
 }
 
 func TestNetworkCheckIgnoresForwardedHeadersFromUntrustedPeer(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := setupSQLiteServer(t)
 	cfg.Server.AppURL = "http://localhost:8080"
 	cfg.Security.TrustedProxies = []netip.Prefix{netip.MustParsePrefix("10.91.0.10/32")}
@@ -64,6 +66,7 @@ func TestNetworkCheckIgnoresForwardedHeadersFromUntrustedPeer(t *testing.T) {
 }
 
 func TestNetworkCheckHostMatchUsesSchemeDefaultPort(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := setupSQLiteServer(t)
 	cfg.Server.AppURL = "https://chat.example.com"
 	session := loginAs(t, srv, st, "net-admin3", "admin")
@@ -76,6 +79,7 @@ func TestNetworkCheckHostMatchUsesSchemeDefaultPort(t *testing.T) {
 }
 
 func TestNetworkCheckFlagsTrustedProxySubnets(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := setupSQLiteServer(t)
 	session := loginAs(t, srv, st, "net-admin4", "admin")
 	for raw, want := range map[string]bool{

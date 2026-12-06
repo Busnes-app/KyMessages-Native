@@ -3,6 +3,7 @@ package api
 import "testing"
 
 func TestBodyHasMention(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		body string
 		want bool

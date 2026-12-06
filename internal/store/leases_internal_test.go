@@ -7,6 +7,7 @@ import (
 )
 
 func TestPruneSharedRemovesOnlyExpiredLeases(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, _ := callRoutingStore(t)
 	for name, ttl := range map[string]time.Duration{"expired": -time.Second, "live": time.Minute} {

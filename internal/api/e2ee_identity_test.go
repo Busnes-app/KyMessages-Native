@@ -164,6 +164,7 @@ func clone(m map[string]any) map[string]any {
 }
 
 func TestE2EEMasterKeyIsValidatedAndVersioned(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := newMultiTenantTestServer(t)
 	alice, tok := createOrgUser(t, st, "usr_e3_alice", "e3alice", "user", orgA)
 	id := newIdentity(t, orgA, alice.ID)
@@ -310,6 +311,7 @@ func TestE2EEMasterKeyIsValidatedAndVersioned(t *testing.T) {
 }
 
 func TestE2EEDeviceCrossSignatureAndQuery(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := newMultiTenantTestServer(t)
 	alice, aliceTok := createOrgUser(t, st, "usr_e3x_alice", "e3xalice", "user", orgA)
 	bob, bobTok := createOrgUser(t, st, "usr_e3x_bob", "e3xbob", "user", orgA)
@@ -450,6 +452,7 @@ func TestE2EEDeviceCrossSignatureAndQuery(t *testing.T) {
 }
 
 func TestE2EEKeyBackupRoutes(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := newMultiTenantTestServer(t)
 	alice, tok := createOrgUser(t, st, "usr_e3b_alice", "e3balice", "user", orgA)
 	_, bobTok := createOrgUser(t, st, "usr_e3b_bob", "e3bbob", "user", orgA)
@@ -553,6 +556,7 @@ func TestE2EEKeyBackupRoutes(t *testing.T) {
 }
 
 func TestE2EEPinSet(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := newMultiTenantTestServer(t)
 	alice, tok := createOrgUser(t, st, "usr_e3p_alice", "e3palice", "user", orgA)
 	id := newIdentity(t, orgA, alice.ID)
@@ -589,6 +593,7 @@ func TestE2EEPinSet(t *testing.T) {
 }
 
 func TestE2EEPairingRelaysTwoLayerTransferOnce(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := newMultiTenantTestServer(t)
 	alice, tok := createOrgUser(t, st, "usr_e3q_alice", "e3qalice", "user", orgA)
 	_, bobTok := createOrgUser(t, st, "usr_e3q_bob", "e3qbob", "user", orgA)
@@ -753,6 +758,7 @@ func TestE2EEPairingRelaysTwoLayerTransferOnce(t *testing.T) {
 
 // Every E3 route refuses a body that names a secret, whatever else it carries.
 func TestE2EEIdentityRoutesRefuseSecretFields(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := newMultiTenantTestServer(t)
 	alice, tok := createOrgUser(t, st, "usr_e3s_alice", "e3salice", "user", orgA)
 	id := newIdentity(t, orgA, alice.ID)
@@ -792,6 +798,7 @@ func TestE2EEIdentityRoutesRefuseSecretFields(t *testing.T) {
 }
 
 func TestE2EEDeviceListIsSignedAndVersioned(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := newMultiTenantTestServer(t)
 	alice, tok := createOrgUser(t, st, "usr_e3l_alice", "e3lalice", "user", orgA)
 	_, bobTok := createOrgUser(t, st, "usr_e3l_bob", "e3lbob", "user", orgA)
@@ -910,6 +917,7 @@ func TestE2EEDeviceListIsSignedAndVersioned(t *testing.T) {
 }
 
 func TestE2EEIdentityWritesNeedTheMasterKeyAndCleanJSON(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := newMultiTenantTestServer(t)
 	alice, tok := createOrgUser(t, st, "usr_e3w_alice", "e3walice", "user", orgA)
 	id := newIdentity(t, orgA, alice.ID)
@@ -999,6 +1007,7 @@ func (i *testIdentity) deviceSigV3(t *testing.T, d *testDevice, version int64, x
 // E7: a device's X-Wing key is vouched for by a kymessages.device.v3 cross-signature over it,
 // set once, listed with that signature only, and carried with the mail like the signature.
 func TestE2EEDeviceXWingKey(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := newMultiTenantTestServer(t)
 	alice, aliceTok := createOrgUser(t, st, "usr_e7_alice", "e7alice", "user", orgA)
 	bob, bobTok := createOrgUser(t, st, "usr_e7_bob", "e7bob", "user", orgA)

@@ -13,6 +13,7 @@ import (
 )
 
 func TestDirectoryResetAndDeleteOrgBinding(t *testing.T) {
+	t.Parallel()
 	d := newDirectory(t)
 	ctx := context.Background()
 	const org = "00000000-0000-4000-8000-000000000001"

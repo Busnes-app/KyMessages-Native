@@ -13,6 +13,7 @@ import (
 // unchanged revision, after which the region is fixed: a different one is refused at any
 // revision, and the org stays ready.
 func TestHomeRegionBackfillsOnceThenStaysFixed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := Open(ctx, testdb.Config(t))
 	if err != nil {
@@ -59,6 +60,7 @@ func TestHomeRegionBackfillsOnceThenStaysFixed(t *testing.T) {
 // Replicas starting together with the same KY_CELLS all succeed, from an empty table each
 // round, on separate database handles.
 func TestServedCellsConcurrentStarts(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testdb.Config(t)
 	var replicas []Store

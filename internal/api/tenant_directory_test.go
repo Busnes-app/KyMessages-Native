@@ -15,6 +15,7 @@ import (
 )
 
 func TestDirectoryAdmissionCannotBeCreatedBySignIn(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, _, st, cfg := newReplicas(t)
 	cfg.SSO.Enabled = true
@@ -65,6 +66,7 @@ func TestDirectoryAdmissionCannotBeCreatedBySignIn(t *testing.T) {
 }
 
 func TestDirectoryQuotasApplyAcrossReplicas(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	first, second, st, _ := newReplicas(t, withPool(t, &fakePool{headroom: 1 << 20}))
 	user, token := createOrgUser(t, st, "usr_dir_quota", "dirquota", "user", replicaOrgA)
@@ -113,6 +115,7 @@ func TestDirectoryQuotasApplyAcrossReplicas(t *testing.T) {
 }
 
 func TestDirectorySyncRejectsInvalidQuotasUntilNewRevision(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	e := newSyncEnv(t)
 	e.dir.list(listedOrg{ID: replicaOrgA, Revision: 1, Status: "active", Enabled: true, Quotas: map[string]any{"unknown": 1}})
@@ -152,6 +155,7 @@ func (s contendedPoolStore) AcquireLease(ctx context.Context, name, holder strin
 }
 
 func TestDirectoryQuotaColdGrantOverlap(t *testing.T) {
+	t.Parallel()
 	firstReport := make(chan struct{})
 	competing := make(chan struct{}, 1)
 	releaseFirst := make(chan struct{})
@@ -221,6 +225,7 @@ func TestDirectoryQuotaColdGrantOverlap(t *testing.T) {
 }
 
 func TestPoolReportForAnotherOrgDoesNotWaitOnHeldExchange(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	pool := &fakePool{headroom: 1 << 20}
 	first, second, st, _ := newReplicas(t, withPool(t, pool))
@@ -253,6 +258,7 @@ func (s observeHeldReportStore) AcquireLease(ctx context.Context, name, holder s
 }
 
 func TestPeriodicPoolReportSkipsContendedOrgAndRenewsOthers(t *testing.T) {
+	t.Parallel()
 	for _, held := range []string{replicaOrgA, replicaOrgB} {
 		t.Run(held, func(t *testing.T) {
 			pool := &fakePool{headroom: 1 << 20}

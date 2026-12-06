@@ -37,11 +37,7 @@ func newTestPushKeys(t *testing.T) (p256dh, auth string) {
 
 func newPushTestServer(t *testing.T, allowPrivate bool) (*api.Server, store.Store) {
 	t.Helper()
-	st, err := store.Open(context.Background(), testdb.Config(t))
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := openTestStore(t, testdb.Config(t))
 
 	cfg := &config.Config{
 		Server: config.ServerConfig{
@@ -64,6 +60,7 @@ func newPushTestServer(t *testing.T, allowPrivate bool) (*api.Server, store.Stor
 }
 
 func TestPushBootstrapAndSSRFRejection(t *testing.T) {
+	t.Parallel()
 	srv, st := newPushTestServer(t, false)
 	_, aliceTok := createChatTestUser(t, st, "usr_p_alice", "alice", "user")
 
@@ -129,6 +126,7 @@ func TestPushBootstrapAndSSRFRejection(t *testing.T) {
 }
 
 func TestPushMessageNotifyModesCallsAndGonePruning(t *testing.T) {
+	t.Parallel()
 	srv, st := newPushTestServer(t, true)
 	alice, aliceTok := createChatTestUser(t, st, "usr_pd_alice", "alice", "user")
 	bob, bobTok := createChatTestUser(t, st, "usr_pd_bob", "bob", "user")
@@ -324,6 +322,7 @@ func attachTestPushDispatcher(t *testing.T, srv *api.Server, st store.Store, pus
 // P1 verify: installer-managed deactivation deletes push_subscriptions AND ListPushRecipients
 // excludes non-active accounts so neither message nor call pushes reach revoked users.
 func TestPushExcludedForRevokedAndInstallerDeactivatedUsers(t *testing.T) {
+	t.Parallel()
 	srv, st := newPushTestServer(t, true)
 	ctx := context.Background()
 
@@ -473,6 +472,7 @@ func TestPushExcludedForRevokedAndInstallerDeactivatedUsers(t *testing.T) {
 // P2 verify: reusing a browser push endpoint under a new account transfers ownership atomically
 // and stops delivering the previous account's messages to the shared browser.
 func TestPushEndpointOwnershipTransfersOnAccountSwitch(t *testing.T) {
+	t.Parallel()
 	srv, st := newPushTestServer(t, true)
 	ctx := context.Background()
 
@@ -571,6 +571,7 @@ func TestPushEndpointOwnershipTransfersOnAccountSwitch(t *testing.T) {
 
 // Signing out removes the push subscription the browser names, in the same request, and no other.
 func TestLogoutDropsTheNamedPushSubscription(t *testing.T) {
+	t.Parallel()
 	srv, st := newPushTestServer(t, true)
 	ctx := context.Background()
 	alice, aliceTok := createChatTestUser(t, st, "usr_lo_alice", "alice-lo", "user")
@@ -596,6 +597,7 @@ func TestLogoutDropsTheNamedPushSubscription(t *testing.T) {
 }
 
 func TestPushEndpointTransferRequiresBothKeys(t *testing.T) {
+	t.Parallel()
 	for _, multi := range []bool{false, true} {
 		name := "single"
 		if multi {
@@ -670,6 +672,7 @@ func TestPushEndpointTransferRequiresBothKeys(t *testing.T) {
 // D11: a notification's title and body never name the room; only the payload carries it, for
 // the service worker to show by the user's choice.
 func TestPushTitlesNameNoRoom(t *testing.T) {
+	t.Parallel()
 	room := &store.Room{ID: "rm_d11", Kind: store.RoomKindChannel, Name: "Project Nightjar"}
 	msg, call := api.PushPayloadsForTest(room, "Alice")
 	for _, p := range []push.Payload{msg, call} {

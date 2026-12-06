@@ -11,6 +11,7 @@ import (
 
 // A lagging read replica never makes a suspended org look active.
 func TestTenantStatusReadsThePrimary(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("KY_TEST_POSTGRES_DSN") == "" {
 		t.Skip("read replicas exist only on PostgreSQL")
 	}

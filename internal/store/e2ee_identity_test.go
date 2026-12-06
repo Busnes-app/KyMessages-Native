@@ -41,6 +41,7 @@ func signedInitiator(t *testing.T, st store.Store, user, tenant, deviceID string
 }
 
 func TestE2EEMasterKeyVersions(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	e2eeUser(t, st, "u-a")
@@ -138,6 +139,7 @@ func TestE2EEMasterKeyVersions(t *testing.T) {
 }
 
 func TestE2EEKeyBackupKeepsTheBestCopy(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	e2eeUser(t, st, "u-a")
@@ -256,6 +258,7 @@ func TestE2EEKeyBackupKeepsTheBestCopy(t *testing.T) {
 // A user's row left in another org (only a restore or a manual move makes one) must not block
 // the first setup in their org.
 func TestE2EEFirstSetupReplacesAnotherOrgsRow(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	e2eeUser(t, st, "u-a")
@@ -275,6 +278,7 @@ func TestE2EEFirstSetupReplacesAnotherOrgsRow(t *testing.T) {
 }
 
 func TestE2EEPairingIsOneTimeShortLivedAndScoped(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	e2eeUser(t, st, "u-a")
@@ -354,6 +358,7 @@ func TestE2EEPairingIsOneTimeShortLivedAndScoped(t *testing.T) {
 
 // Erasure and org purge delete a user's row; everything E3 keeps for them goes with it.
 func TestE2EEIdentityGoesWithTheUser(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	e2eeUser(t, st, "u-a")
@@ -387,6 +392,7 @@ func TestE2EEIdentityGoesWithTheUser(t *testing.T) {
 // first, punctuation ignored); bytewise they sort rm-b, rm.c, rmZ, rm_a. Run on PostgreSQL with
 // a non-C default collation, this fails without COLLATE "C" on the key columns.
 func TestE2EEKeyBackupPagesBytewise(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	e2eeUser(t, st, "u-a")
@@ -430,6 +436,7 @@ func TestE2EEKeyBackupPagesBytewise(t *testing.T) {
 // retry keeps its epoch, and a different proposal replacing a lapsed one gets a higher epoch, so
 // the two are never signable at one epoch.
 func TestE2EEDeviceListReservation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	e2eeUser(t, st, "u-a")
@@ -504,6 +511,7 @@ func TestE2EEDeviceListReservation(t *testing.T) {
 
 // The verified device's cancel removes a pairing only while nothing was sealed to it.
 func TestE2EEPairingUnsealedCancel(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	e2eeUser(t, st, "u-a")
@@ -538,6 +546,7 @@ func TestE2EEPairingUnsealedCancel(t *testing.T) {
 // (after the proof ran in that transaction), not when the request arrived: one that waited on
 // the lock past the lease is refused.
 func TestE2EEDeviceListLeaseCheckedUnderTheLock(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	e2eeUser(t, st, "u-a")
@@ -568,6 +577,7 @@ func TestE2EEDeviceListLeaseCheckedUnderTheLock(t *testing.T) {
 // A device's X-Wing key (E7) is set once with a v3 cross-signature: a different key, or a v2
 // signature without one, is refused, and an identity reset keeps it for the new signature.
 func TestE2EEDeviceXWingKeyIsSetOnce(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	e2eeUser(t, st, "u-a")

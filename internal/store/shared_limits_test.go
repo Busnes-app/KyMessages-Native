@@ -13,6 +13,7 @@ import (
 )
 
 func TestSharedAttemptWindow(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	for want := int64(1); want <= 3; want++ {
@@ -46,6 +47,7 @@ func TestSharedAttemptWindow(t *testing.T) {
 }
 
 func TestSpendPoWOnce(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	exp := time.Now().Add(time.Minute).Unix()
@@ -67,6 +69,7 @@ func TestSpendPoWOnce(t *testing.T) {
 }
 
 func TestGuestSessionStore(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	chat := st.Chat()
@@ -135,6 +138,7 @@ func TestGuestSessionStore(t *testing.T) {
 }
 
 func TestGuestAdmissionCannotRacePastHostedMeetingClosure(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	if _, err := st.Chat().EnsureTenant(ctx, "closing-org"); err != nil {
@@ -193,6 +197,7 @@ func storeInviteFixture(t *testing.T, st store.Store, meeting *store.Meeting, ke
 }
 
 func TestSharedGuestRequiresCurrentInvitationAfterMissedRevocation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	if _, err := st.Chat().EnsureTenant(ctx, "bound-org"); err != nil {

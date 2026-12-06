@@ -15,6 +15,7 @@ import (
 )
 
 func TestRoomCallSocketConfinesRoomAndVerifiedSession(t *testing.T) {
+	t.Parallel()
 	hub := NewHub(NewMemoryBus())
 	defer hub.Close()
 	disconnected := make(chan string, 4)
@@ -153,6 +154,7 @@ func TestRoomCallSocketConfinesRoomAndVerifiedSession(t *testing.T) {
 }
 
 func TestRoomCallSocketCountIsBoundedPerUserAndRoom(t *testing.T) {
+	t.Parallel()
 	h := NewHub(NewMemoryBus())
 	h.EnableRoomCalls(nil)
 	for i := range 9 {

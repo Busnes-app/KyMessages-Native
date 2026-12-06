@@ -34,6 +34,7 @@ func webSignInRequest(srv http.Handler, method, path string, cookies ...*http.Co
 }
 
 func TestHostedWebSSORoundTrip(t *testing.T) {
+	t.Parallel()
 	_, st, cfg := setupTestServer(t)
 	cfg.Tenancy = config.TenancyConfig{Mode: config.TenancyMulti}
 	cfg.SSO.AutoProvision = true
@@ -139,6 +140,7 @@ func assertSSORetry(t *testing.T, w *httptest.ResponseRecorder, status int, retu
 }
 
 func TestHostedDoesNotOfferLocalPasswordRoutes(t *testing.T) {
+	t.Parallel()
 	srv, _, _ := newMultiTenantTestServer(t)
 	for _, path := range []string{"/api/auth/login", "/api/auth/mfa/totp", "/api/auth/mfa/recovery-code", "/api/auth/change-password", "/api/auth/totp/begin"} {
 		if w := postJSON(t, srv, path, "192.0.2.30:1", map[string]string{}); w.Code != http.StatusNotFound {
@@ -158,6 +160,7 @@ type noAccountReads struct{ store.Store }
 func (noAccountReads) Users() store.UserStore { panic("email routing must not look up accounts") }
 
 func TestSelfHostedEmailRoutesBySuiteDomain(t *testing.T) {
+	t.Parallel()
 	_, st, cfg := setupTestServer(t)
 	cfg.SSO.KyIdentitySecret = "test-secret"
 	idp := newFakeIdP(t, cfg)
@@ -231,6 +234,7 @@ func TestSelfHostedEmailRoutesBySuiteDomain(t *testing.T) {
 }
 
 func TestExistingSelfHostedSSOWorksWithoutDomainList(t *testing.T) {
+	t.Parallel()
 	_, st, cfg := setupTestServer(t)
 	cfg.SSO.KyIdentitySecret = "existing-secret"
 	idp := newFakeIdP(t, cfg) // The IdP refuses the domain lookup but still serves OIDC.
@@ -253,6 +257,7 @@ func TestExistingSelfHostedSSOWorksWithoutDomainList(t *testing.T) {
 }
 
 func TestUnconfiguredSSOLeavesPasswordSignInSettingsUnchanged(t *testing.T) {
+	t.Parallel()
 	srv, _, _ := setupTestServer(t)
 	if w := webSignInRequest(srv, "GET", "/api/settings"); w.Code != http.StatusOK || strings.Contains(w.Body.String(), "sign_in_mode") {
 		t.Fatalf("legacy settings: %d %s", w.Code, w.Body.String())

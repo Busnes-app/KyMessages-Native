@@ -10,6 +10,7 @@ import (
 // On-device search checks its hits against the server: only messages the caller can still read
 // come back, with their deleted flag and edit time, and never their text.
 func TestChatMessageStates(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := newMultiTenantTestServer(t)
 	const orgA, orgB = "00000000-0000-4000-8000-00000000000a", "00000000-0000-4000-8000-00000000000b"
 	_, aliceTok := createOrgUser(t, st, "usr_ms_alice", "msalice", "user", orgA)

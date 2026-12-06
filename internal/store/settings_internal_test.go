@@ -10,6 +10,7 @@ import (
 
 // A row that cannot be read is an error, never a silently missing setting.
 func TestGetAllSettingsReturnsScanErrors(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	opened, err := Open(ctx, testdb.Config(t))
 	if err != nil {
