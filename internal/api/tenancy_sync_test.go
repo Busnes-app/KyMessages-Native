@@ -203,6 +203,7 @@ func (e *syncEnv) syncWithBudget(ctx context.Context, full bool, budget int) err
 }
 
 func TestTenancySyncResumesAfterTimeout(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	e := newSyncEnv(t)
 	orgs := listedAll(4)
@@ -229,6 +230,7 @@ func TestTenancySyncResumesAfterTimeout(t *testing.T) {
 }
 
 func TestTenancyFullSyncRemovesOrgDuringPartialPass(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	e := newSyncEnv(t)
 	e.dir.list(listedAll(7)...)
@@ -262,6 +264,7 @@ func TestTenancyFullSyncRemovesOrgDuringPartialPass(t *testing.T) {
 // incremental read holds none offline. One missing org of ten is held offline, keeps its data,
 // and serves again (with its lifecycle revision untouched) once a full read lists it.
 func TestTenancySyncMissingOrgGuards(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	e := newSyncEnv(t)
 	for i := range 10 {
@@ -326,6 +329,7 @@ func TestTenancySyncMissingOrgGuards(t *testing.T) {
 // An explicit deleted status purges exactly that org: blobs and rows, its prefix, and nothing of
 // any other org. The tenants row stays as a tombstone. A lost lease stops the purge.
 func TestTenancySyncDeletedOrgIsPurged(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	e := newSyncEnv(t)
 	gone, keep := syncOrgID(0), syncOrgID(1)
@@ -393,6 +397,7 @@ func TestTenancySyncDeletedOrgIsPurged(t *testing.T) {
 // The erased list erases each listed person, incrementally from the stored revision; rewinding
 // that revision (a restore) replays the erasures.
 func TestTenancySyncErasedList(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	e := newSyncEnv(t)
 	e.kyid.OnUserErased(func(ctx context.Context, u *store.User) error {
@@ -438,6 +443,7 @@ func TestTenancySyncErasedList(t *testing.T) {
 // A replica starts when the start-up read succeeds, or when KyIdentity is down but the database
 // records a sync from the last 24 hours. Otherwise it refuses.
 func TestTenancyStartupSync(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	e := newSyncEnv(t)
 	e.dir.mu.Lock()
@@ -475,6 +481,7 @@ func TestTenancyStartupSync(t *testing.T) {
 
 // A newer lifecycle event wins over a missing org's stale "active" listing.
 func TestTenancySyncStaleListingCannotUndoANewerSuspension(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	e := newSyncEnv(t)
 	for i := range 10 {
@@ -528,6 +535,7 @@ func (f *failOnceStore) Sessions() store.SessionStore { return f.sessions }
 // A revocation that failed after the status committed is retried on the next read of the same
 // listing: revocation follows the resulting status, not whether this read changed it.
 func TestTenancySyncRetriesAFailedRevocation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	e := newSyncEnv(t)
 	org := syncOrgID(0)
@@ -555,6 +563,7 @@ func TestTenancySyncRetriesAFailedRevocation(t *testing.T) {
 // Both lists are read to their end, however many pages: a person on the 101st page of the erased
 // list is erased, and an org on a page past suitedir's bound is not taken for missing.
 func TestTenancySyncReadsEveryPage(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	e := newSyncEnv(t)
 	e.kyid.OnUserErased(func(ctx context.Context, u *store.User) error {
@@ -596,6 +605,7 @@ func TestTenancySyncReadsEveryPage(t *testing.T) {
 // On a small install (three customer orgs) an empty list, or one that names none of them, holds
 // no org offline.
 func TestTenancySyncSmallInstallGuard(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	e := newSyncEnv(t)
 	for i := range 3 {
@@ -627,6 +637,7 @@ func TestTenancySyncSmallInstallGuard(t *testing.T) {
 // A stale non-active listing of a missing org changes nothing; the current active listing
 // still brings it back.
 func TestTenancySyncStaleSuspendedListingKeepsRecovery(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	e := newSyncEnv(t)
 	for i := range 10 {
@@ -661,6 +672,7 @@ func TestTenancySyncStaleSuspendedListingKeepsRecovery(t *testing.T) {
 
 // A failed missing-org revocation remains work even though the org is no longer active.
 func TestTenancySyncRetriesMissingOrgRevocationBeforeRecovery(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	e := newSyncEnv(t)
 	org := syncOrgID(0)
@@ -705,6 +717,7 @@ func TestTenancySyncRetriesMissingOrgRevocationBeforeRecovery(t *testing.T) {
 }
 
 func TestTenancySyncStopsServingADisabledApp(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	e := newSyncEnv(t)
 	org := syncOrgID(0)
@@ -731,6 +744,7 @@ func TestTenancySyncStopsServingADisabledApp(t *testing.T) {
 // Startup alerts without enforcing missing orgs, so it cannot renew the background job's
 // reconciliation deadline. Repeated successful restarts must leave that work due.
 func TestTenancyStartupDoesNotDeferMissingReconciliation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	e := newSyncEnv(t)
 	for i := range 10 {
@@ -771,6 +785,7 @@ func TestTenancyStartupDoesNotDeferMissingReconciliation(t *testing.T) {
 }
 
 func TestErasedFeedFailureCannotAdmitAnOrgFirst(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	e := newSyncEnv(t)
 	e.dir.mu.Lock()
@@ -799,6 +814,7 @@ func TestErasedFeedFailureCannotAdmitAnOrgFirst(t *testing.T) {
 // tombstones), and recover cleanly once KyIdentity answers — even for orgs unchanged at the
 // same revision — while keeping deleted/omitted orgs unserved and applying post-backup erasures.
 func TestTenancyRestoreFailsClosedOfflineAndRecovers(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	e := newSyncEnv(t)
 	e.kyid.OnUserErased(func(ctx context.Context, u *store.User) error {
@@ -930,6 +946,7 @@ func TestTenancyRestoreFailsClosedOfflineAndRecovers(t *testing.T) {
 // Daybreak DB-M6: a failed live-state revocation step (hub, bots) keeps the org's pending
 // revocation, and the next sync retries it.
 func TestTenancySyncKeepsPendingWhenUserRevocationFails(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	e := newSyncEnv(t)
 	org := syncOrgID(0)

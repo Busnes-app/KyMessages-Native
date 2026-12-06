@@ -10,6 +10,7 @@ import (
 )
 
 func TestPresenceStore(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	base := newTestStore(t)
 	for _, id := range []string{"u-a", "u-b"} {

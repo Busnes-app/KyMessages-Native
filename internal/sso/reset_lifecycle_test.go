@@ -10,6 +10,7 @@ import (
 )
 
 func TestMFAResetRevisionReuseAfterDirectoryRestore(t *testing.T) {
+	t.Parallel()
 	d := newDirectory(t)
 	ctx := context.Background()
 	d.must("user.created", scimUser("restored-reset", "user", true, 1))
@@ -70,6 +71,7 @@ func TestMFAResetRevisionReuseAfterDirectoryRestore(t *testing.T) {
 }
 
 func TestDelayedMFAResetAfterDeletionIsAcknowledged(t *testing.T) {
+	t.Parallel()
 	d := newDirectory(t)
 	d.must("user.created", scimUser("deleted-reset", "user", true, 1))
 	d.must("user.deleted", scimUser("deleted-reset", "user", false, 3))

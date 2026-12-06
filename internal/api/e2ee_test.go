@@ -54,6 +54,7 @@ func (d *testDevice) otk(id string) map[string]string {
 }
 
 func TestE2EEKeyUpload(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := newMultiTenantTestServer(t)
 	alice, tok := createOrgUser(t, st, "usr_e2_alice", "e2alice", "user", "00000000-0000-4000-8000-00000000000a")
 	dev := newTestDevice(t, alice.ID, "DEVICE_ALICE_1")
@@ -138,6 +139,7 @@ func TestE2EEKeyUpload(t *testing.T) {
 }
 
 func TestE2EEQueryClaimAndMailStayInTheOrg(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := newMultiTenantTestServer(t)
 	alice, aliceTok := createOrgUser(t, st, "usr_e2q_alice", "e2qalice", "user", "00000000-0000-4000-8000-00000000000a")
 	bob, bobTok := createOrgUser(t, st, "usr_e2q_bob", "e2qbob", "user", "00000000-0000-4000-8000-00000000000a")
@@ -284,6 +286,7 @@ func TestE2EEQueryClaimAndMailStayInTheOrg(t *testing.T) {
 // Key and mailbox traffic has its own budget: it must not spend the chat-write budget (240 a
 // minute) that message sends use.
 func TestE2EEUsesItsOwnRateLimit(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := newMultiTenantTestServer(t)
 	alice, tok := createOrgUser(t, st, "usr_e2rl_alice", "e2rlalice", "user", "00000000-0000-4000-8000-00000000000a")
 	for i := range 241 {
@@ -306,6 +309,7 @@ func shareRoom(t *testing.T, st store.Store, tenantID, owner string, members ...
 // Daybreak DB-M1 and DB-H3: mail needs a shared room, and one sender's unread mail for one
 // device is capped.
 func TestE2EEMailNeedsASharedRoomAndIsCapped(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := newMultiTenantTestServer(t)
 	alice, aliceTok := createOrgUser(t, st, "usr_e2m_alice", "e2malice", "user", orgA)
 	bob, bobTok := createOrgUser(t, st, "usr_e2m_bob", "e2mbob", "user", orgA)
@@ -362,6 +366,7 @@ func TestE2EEMailNeedsASharedRoomAndIsCapped(t *testing.T) {
 
 // Audit U8-1: naming one device many times in a claim takes one key, not every one-time key.
 func TestE2EEClaimTakesOneKeyPerDevice(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := newMultiTenantTestServer(t)
 	alice, aliceTok := createOrgUser(t, st, "usr_e2c_alice", "e2calice", "user", orgA)
 	bob, bobTok := createOrgUser(t, st, "usr_e2c_bob", "e2cbob", "user", orgA)

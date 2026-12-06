@@ -11,6 +11,7 @@ import (
 // On PostgreSQL a message can commit after one with a higher ID. The recipient must still get
 // it: an ack names only what was read, and a fetch has no cursor that could skip it.
 func TestE2EEMailCommittedOutOfIDOrderIsDelivered(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testdb.Config(t)
 	if cfg.Driver != "postgres" {
@@ -65,6 +66,7 @@ func TestE2EEMailCommittedOutOfIDOrderIsDelivered(t *testing.T) {
 // A claim that finds every one-time key locked by another in-flight claim waits for it, rather
 // than handing out the fallback key while a one-time key may still be free.
 func TestE2EEClaimWaitsOutLockedKeysInsteadOfFallingBack(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testdb.Config(t)
 	if cfg.Driver != "postgres" {
@@ -108,6 +110,7 @@ func TestE2EEClaimWaitsOutLockedKeysInsteadOfFallingBack(t *testing.T) {
 // The key backup's key columns must compare bytewise on PostgreSQL whatever the database's
 // default collation: the browser checks the page cursor bytewise.
 func TestE2EEKeyBackupColumnsCollateC(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testdb.Config(t)
 	if cfg.Driver != "postgres" {

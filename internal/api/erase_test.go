@@ -59,6 +59,7 @@ func roomOf(t *testing.T, rec *httptest.ResponseRecorder) string {
 // attachments (blobs first), and a DM nobody else uses; their messages elsewhere become
 // tombstones. Others' data stays. A repeat, another org's person and single mode change nothing.
 func TestUserErasedDeletesThePersonsData(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srv, _, st, cfg := newReplicas(t, withPool(t, &fakePool{headroom: 1 << 20}))
 	alice, aliceTok := createOrgUser(t, st, "usr_er_alice", "eralice", "user", replicaOrgA)
@@ -175,6 +176,7 @@ func TestUserErasedDeletesThePersonsData(t *testing.T) {
 }
 
 func TestUserErasedIsIgnoredInSingleMode(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, st, cfg := setupTestServer(t)
 	cfg.SSO.KyIdentityHMACSecret = testMultiTenantHMAC
@@ -205,6 +207,7 @@ func (b *spyBlobs) Erase(tenantID, key string) error {
 // The person loses access before anything is disconnected or deleted: by the time blobs are
 // cleaned up, their session no longer signs in to anything, a call join included.
 func TestUserErasedRevokesAccessFirst(t *testing.T) {
+	t.Parallel()
 	srv, _, st, _ := newReplicas(t, withPool(t, &fakePool{headroom: 1 << 20}))
 	alice, aliceTok := createOrgUser(t, st, "usr_ef_alice", "efalice", "user", replicaOrgA)
 	room := roomOf(t, doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms", aliceTok, map[string]any{"kind": store.RoomKindChannel, "name": "c"}, nil))
@@ -226,6 +229,7 @@ func TestUserErasedRevokesAccessFirst(t *testing.T) {
 // user.deleted removes the account row first; a later user.erased still finds the person's
 // messages and files through the kept subject mapping.
 func TestUserErasedAfterUserDeleted(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srv, _, st, cfg := newReplicas(t, withPool(t, &fakePool{headroom: 1 << 20}))
 	alice, aliceTok := createOrgUser(t, st, "usr_ed_alice", "edalice", "user", replicaOrgA)
@@ -291,6 +295,7 @@ func (c erasingChat) GetRoom(ctx context.Context, tenantID, roomID string) (*sto
 // A call join already past authentication when the erasure completes gets no seat and no
 // credentials.
 func TestCallJoinOverlappingErasureIsRefused(t *testing.T) {
+	t.Parallel()
 	srv, _, st, _ := newReplicas(t, withPool(t, &fakePool{headroom: 1 << 20}))
 	alice, aliceTok := createOrgUser(t, st, "usr_cj_alice", "cjalice", "user", replicaOrgA)
 	bob, bobTok := createOrgUser(t, st, "usr_cj_bob", "cjbob", "user", replicaOrgA)
@@ -313,6 +318,7 @@ func TestCallJoinOverlappingErasureIsRefused(t *testing.T) {
 // Blobs of rows an erasure deleted are queued with the delete; if removing them fails then, the
 // attachment sweep finishes the job.
 func TestErasureQueuesStragglerBlobs(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srv, _, st, cfg := newReplicas(t, withPool(t, &fakePool{headroom: 1 << 20}))
 	alice, aliceTok := createOrgUser(t, st, "usr_q_alice", "qalice", "user", replicaOrgA)
@@ -348,6 +354,7 @@ func TestErasureQueuesStragglerBlobs(t *testing.T) {
 
 // A subject deleted and then recreated under a new local ID: user.erased erases both accounts.
 func TestUserErasedCoversARecreatedAccount(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srv, _, st, _ := newReplicas(t, withPool(t, &fakePool{headroom: 1 << 20}))
 	old, oldTok := createOrgUser(t, st, "usr_rc_old", "rcold", "user", replicaOrgA)
@@ -394,6 +401,7 @@ func (f *failKey) Erase(tenantID, key string) error {
 
 // One blob that keeps failing to delete does not hold back the rest of the queue.
 func TestQueuedBlobDeletesAreIndependent(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srv, _, st, _ := newReplicas(t, withPool(t, &fakePool{headroom: 1 << 20}))
 	alice, aliceTok := createOrgUser(t, st, "usr_qi_alice", "qialice", "user", replicaOrgA)
@@ -434,6 +442,7 @@ func (b *failSecondBlobDelete) Erase(tenant, key string) error {
 }
 
 func TestErasureCompletionAuditSurvivesReplayAndCleanupRetry(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srv, _, st, _ := newReplicas(t, withPool(t, &fakePool{headroom: 1 << 20}))
 	user, tok := createOrgUser(t, st, "usr_completion", "completion", "user", replicaOrgA)
@@ -477,6 +486,7 @@ func TestErasureCompletionAuditSurvivesReplayAndCleanupRetry(t *testing.T) {
 }
 
 func TestErasureIncludesOwnedBotContentAcrossCleanupRetry(t *testing.T) {
+	t.Parallel()
 
 	for _, removed := range []bool{false, true} {
 		name := "registered"
@@ -607,6 +617,7 @@ func TestErasureIncludesOwnedBotContentAcrossCleanupRetry(t *testing.T) {
 }
 
 func TestErasedUnknownSubjectCannotSignInLater(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srv, _, st, cfg := newReplicas(t)
 	const sub = "never-held-erased"
@@ -629,6 +640,7 @@ func TestErasedUnknownSubjectCannotSignInLater(t *testing.T) {
 }
 
 func TestWrongOrgErasureDoesNotRecordASubjectFence(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srv, _, st, _ := newReplicas(t)
 	u, tok := createOrgUser(t, st, "wrong-fence", "wrongfence", "user", replicaOrgA)
@@ -669,6 +681,7 @@ func (b *versioningBlobs) Erase(tenantID, key string) error {
 // A posted file the member deletes stays charged to the org as a retained version, and the
 // member's erasure later erases every version of it and ends the charge.
 func TestDeletedFileVersionIsRetainedThenErased(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srv, _, st, _ := newReplicas(t, withPool(t, &fakePool{headroom: 1 << 20}))
 	alice, tok := createOrgUser(t, st, "usr_rv_alice", "rvalice", "user", replicaOrgA)

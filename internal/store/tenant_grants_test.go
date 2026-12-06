@@ -14,6 +14,7 @@ import (
 // An org-bound account gets no new grant once its org is suspended, and a sign-in racing the
 // suspension never leaves a session behind.
 func TestGrantIssuanceFencedByOrgStatus(t *testing.T) {
+	t.Parallel()
 	st := openTestStore(t)
 	ctx := context.Background()
 	if _, err := st.Chat().EnsureTenant(ctx, "org-x"); err != nil {
@@ -71,6 +72,7 @@ func TestGrantIssuanceFencedByOrgStatus(t *testing.T) {
 
 // Overlapping deletion and unsuspension always leave the org deleted, whichever lands first.
 func TestTenantDeletionIsTerminalUnderOverlap(t *testing.T) {
+	t.Parallel()
 	st := openTestStore(t)
 	ctx := context.Background()
 	if _, err := st.Chat().EnsureTenant(ctx, "org-del"); err != nil {

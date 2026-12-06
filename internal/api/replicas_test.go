@@ -42,11 +42,7 @@ func newReplicasWithStore(t *testing.T, decorate func(store.Store) store.Store, 
 		o(cfg)
 	}
 	open := func() (*api.Server, store.Store) {
-		s, err := store.Open(context.Background(), db)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = s.Close() })
+		s := openTestStore(t, db)
 		if err := api.EnsureTenancyMode(context.Background(), s, cfg.Tenancy); err != nil {
 			t.Fatal(err)
 		}
@@ -62,6 +58,7 @@ func newReplicasWithStore(t *testing.T, decorate func(store.Store) store.Store, 
 
 // Hosted web starts use one IP budget across server instances.
 func TestReplicasShareTheSignInBudget(t *testing.T) {
+	t.Parallel()
 	a, b, _, _ := newReplicas(t, func(cfg *config.Config) {
 		newFakeIdP(t, cfg)
 		cfg.SSO.Enabled = true
@@ -139,6 +136,7 @@ func guestMessages(srv http.Handler, token, secret string) int {
 
 // A guest knocks on one replica, is listed and admitted on the other, and is recognised on both.
 func TestReplicasShareGuestSessions(t *testing.T) {
+	t.Parallel()
 	a, b, st, _ := newReplicas(t, withKyCalendar)
 	host, hostTok := createOrgUser(t, st, "usr_rep_host", "rephost", "user", replicaOrgA)
 	m := putMeeting(t, a, "shared-1", replicaOrgA, host.SSOSubject)
@@ -180,6 +178,7 @@ func TestReplicasShareGuestSessions(t *testing.T) {
 // Two orgs hold the same meeting ID: each gets its own meeting, room and lobby, and nothing
 // one org does reaches the other's guest.
 func TestTwoOrgsShareAMeetingIDButNothingElse(t *testing.T) {
+	t.Parallel()
 	a, b, st, _ := newReplicas(t, withKyCalendar)
 	hostA, tokA := createOrgUser(t, st, "usr_rep_ha", "repha", "user", replicaOrgA)
 	hostB, tokB := createOrgUser(t, st, "usr_rep_hb", "rephb", "user", replicaOrgB)

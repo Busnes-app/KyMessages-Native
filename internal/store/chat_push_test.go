@@ -28,6 +28,7 @@ func liveSession(t *testing.T, st store.Store, userID string) string {
 // A registration racing a grant revocation never leaves a subscription behind, and one made
 // with a session that is already revoked is refused.
 func TestPushRegistrationSerializesWithRevocation(t *testing.T) {
+	t.Parallel()
 	st := openTestStore(t)
 	ctx := context.Background()
 	u := &store.User{ID: "usr_push_race", Username: "pushrace", Role: "user", Status: "active", CreatedAt: time.Now()}
@@ -71,6 +72,7 @@ func TestPushRegistrationSerializesWithRevocation(t *testing.T) {
 }
 
 func TestPushSubscriptionsLifecycleAndRevocation(t *testing.T) {
+	t.Parallel()
 	st := openTestStore(t)
 	ctx := context.Background()
 
@@ -160,6 +162,7 @@ func TestPushSubscriptionsLifecycleAndRevocation(t *testing.T) {
 }
 
 func TestUpdateRoomNotifyMode(t *testing.T) {
+	t.Parallel()
 	st := openTestStore(t)
 	ctx := context.Background()
 
@@ -192,6 +195,7 @@ func TestUpdateRoomNotifyMode(t *testing.T) {
 
 // A browser that re-registers is the newest for the per-user cap, so an abandoned one goes first.
 func TestPushCapEvictsTheLeastRecentlyRegistered(t *testing.T) {
+	t.Parallel()
 	st := openTestStore(t)
 	ctx := context.Background()
 	u := &store.User{ID: "usr_push_cap", Username: "pushcap", Role: "user", Status: "active", CreatedAt: time.Now()}
@@ -227,6 +231,7 @@ func TestPushCapEvictsTheLeastRecentlyRegistered(t *testing.T) {
 
 // A long non-ASCII User-Agent is cut on a character boundary, so PostgreSQL accepts it.
 func TestPushUserAgentTruncatesOnARuneBoundary(t *testing.T) {
+	t.Parallel()
 	st := openTestStore(t)
 	ctx := context.Background()
 	u := &store.User{ID: "usr_push_ua", Username: "pushua", Role: "user", Status: "active", CreatedAt: time.Now()}

@@ -24,6 +24,7 @@ func (s *cancelContendedPoolStore) AcquireLease(ctx context.Context, name, holde
 }
 
 func TestPoolReportWaitHonorsCancellation(t *testing.T) {
+	t.Parallel()
 	st, err := store.Open(context.Background(), testdb.Config(t))
 	if err != nil {
 		t.Fatal(err)

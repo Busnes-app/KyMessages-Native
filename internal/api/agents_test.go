@@ -71,6 +71,7 @@ func botDo(t *testing.T, srv *api.Server, token, method, path string, body any) 
 }
 
 func TestNativeAgentLifecycleAuthGuardrailsAndWS(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srv, st, cfg := setupTestServer(t)
 	cfg.Server.AppURL = "https://chat.example.com"
@@ -318,6 +319,7 @@ func TestNativeAgentLifecycleAuthGuardrailsAndWS(t *testing.T) {
 }
 
 func TestNativeAgentOwnerOffboardingAndIdleExpiry(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srv, st, _ := setupTestServer(t)
 	admin := loginAs(t, srv, st, "root", "admin")
@@ -381,6 +383,7 @@ func TestNativeAgentOwnerOffboardingAndIdleExpiry(t *testing.T) {
 }
 
 func TestAgentSkillZipDownload(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	admin := loginAs(t, srv, st, "root", "admin")
 

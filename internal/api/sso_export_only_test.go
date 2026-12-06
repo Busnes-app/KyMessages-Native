@@ -14,6 +14,7 @@ import (
 // export route, so multi mode refuses them exactly as it refuses a suspended org, and creates
 // nothing. Single mode never acts on the claim.
 func TestExportOnlyTokenIsRefusedInMultiMode(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, st, cfg := setupTestServer(t)
 	cfg.Tenancy = config.TenancyConfig{Mode: config.TenancyMulti, StaffOrgID: testStaffOrg}
@@ -52,6 +53,7 @@ func TestExportOnlyTokenIsRefusedInMultiMode(t *testing.T) {
 }
 
 func TestExportOnlyClaimIsIgnoredInSingleMode(t *testing.T) {
+	t.Parallel()
 	_, st, cfg := setupTestServer(t)
 	cfg.SSO.AutoProvision = true
 	idp := newFakeIdP(t, cfg)

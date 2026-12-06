@@ -12,6 +12,7 @@ import (
 // An upload in flight when its person is erased cannot commit a row: ActiveUploader checks the
 // account inside the commit's transaction.
 func TestCommitRefusesAnInactiveUploader(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	const org = "00000000-0000-4000-8000-0000000000d1"
@@ -48,6 +49,7 @@ func TestCommitRefusesAnInactiveUploader(t *testing.T) {
 
 // An upload in flight when its org is deleted commits nothing either.
 func TestCommitRefusesADeletedOrg(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	const org = "00000000-0000-4000-8000-0000000000d2"

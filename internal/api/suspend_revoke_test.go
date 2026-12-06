@@ -131,6 +131,7 @@ func (e *suspendEnv) botHash() string {
 // before (or without) the revocation sweep: a member session, a bot token, a live socket's
 // per-ping check, and push. Resume restores all of them.
 func TestSuspendedOrgRefusesEveryCredentialBeforeRevocation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	e := newSuspendEnv(t)
 	sessHash := crypto.SHA256Hex([]byte(e.tok))
@@ -179,6 +180,7 @@ func TestSuspendedOrgRefusesEveryCredentialBeforeRevocation(t *testing.T) {
 // suspension closes the member's open socket, ends the session and the bot token. After resume
 // the member signs in again (a new session) and the org serves; the old session stays ended.
 func TestSuspendThroughSyncClosesSocketAndResumeRestores(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	e := newSuspendEnv(t)
 	ts := httptest.NewServer(e.srv)
@@ -236,6 +238,7 @@ func TestSuspendThroughSyncClosesSocketAndResumeRestores(t *testing.T) {
 // KM-3 M11: an org whose revocation is still pending pushes nothing, even if a resume wrote its
 // status back to active before the cleanup finished.
 func TestPushSkipsAnOrgWithPendingRevocation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	e := newSuspendEnv(t)
 	if !e.pushed(t) {

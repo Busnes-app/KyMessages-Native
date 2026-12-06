@@ -23,6 +23,7 @@ import (
 // Audit F-2-05: pairing mints a fresh 7-day session from an existing one, so a member removed
 // in KyIdentity could renew forever. pair/verify now asks KyIdentity first.
 func TestPairVerifyRefusesAMemberKyIdentityRemoved(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	apps, down, asked := `{"apps":[{"id":"kymessages","name":"Chat","url":"https://chat.example.test/"}]}`, false, ""
 	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

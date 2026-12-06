@@ -54,6 +54,7 @@ func seedRoutedCall(t *testing.T) (store.Store, string, []JoinCallRequest) {
 }
 
 func TestRoomOwnerRecoveryRetiresOldMediaBeforeFreshCredentials(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, room, requests := seedRoutedCall(t)
 	var fail atomic.Bool
@@ -143,6 +144,7 @@ func TestRoomOwnerRecoveryRetiresOldMediaBeforeFreshCredentials(t *testing.T) {
 }
 
 func TestRoomOwnerConcurrentJoinsAndSessionConfinement(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, room, requests := seedRoutedCall(t)
 	bus := &captureBus{}
@@ -212,6 +214,7 @@ func TestRoomOwnerConcurrentJoinsAndSessionConfinement(t *testing.T) {
 }
 
 func TestRoomCallDelayedDisconnectCannotEvictReconnectedSession(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, room, requests := seedRoutedCall(t)
 	hub := NewHub(&captureBus{})
@@ -245,6 +248,7 @@ func TestRoomCallDelayedDisconnectCannotEvictReconnectedSession(t *testing.T) {
 }
 
 func TestRoomCallHybridEpochsPersistAcrossEscalationAndStepDown(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, room, requests := seedRoutedCall(t)
 	bus := &captureBus{}
@@ -340,6 +344,7 @@ func TestRoomCallHybridEpochsPersistAcrossEscalationAndStepDown(t *testing.T) {
 }
 
 func TestRoomCallStaleJoinRollbackCannotRetireReplacementOwnerSeat(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, room, requests := seedRoutedCall(t)
 	requests[0].ProtectIP = true
@@ -394,6 +399,7 @@ func TestRoomCallStaleJoinRollbackCannotRetireReplacementOwnerSeat(t *testing.T)
 }
 
 func TestRoomCallMissedGuestInviteRevocationCannotRefreshMedia(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, _, requests := seedRoutedCall(t)
 	oldHash := strings.Repeat("a", 64)
@@ -478,6 +484,7 @@ func (s *failEmptyCallEnd) EndOwnedCallSession(ctx context.Context, cs *store.Ca
 }
 
 func TestRoomCallReconciliationEndsLastExpiredSeatAndRetriesFailure(t *testing.T) {
+	t.Parallel()
 	for _, failFirst := range []bool{false, true} {
 		t.Run(map[bool]string{false: "normal", true: "retry"}[failFirst], func(t *testing.T) {
 			ctx := context.Background()
@@ -547,6 +554,7 @@ func TestRoomCallReconciliationEndsLastExpiredSeatAndRetriesFailure(t *testing.T
 }
 
 func TestRoomCallInitialSeatFailureLeavesNoOrphan(t *testing.T) {
+	t.Parallel()
 	for _, failure := range []string{"missing_session", "nonmember"} {
 		t.Run(failure, func(t *testing.T) {
 			ctx := context.Background()
@@ -590,6 +598,7 @@ func TestRoomCallInitialSeatFailureLeavesNoOrphan(t *testing.T) {
 }
 
 func TestRoomCallFailedInitialMediaCreationEndsAndRetries(t *testing.T) {
+	t.Parallel()
 	for _, failure := range []string{"end", "retry_end", "retry_cleanup"} {
 		t.Run(failure, func(t *testing.T) {
 			endFailure := failure == "retry_end"
@@ -659,6 +668,7 @@ func (s *failCallDeparture) QueueOwnedCallSeatRemoval(ctx context.Context, cs *s
 }
 
 func TestRoomCallTransientDisconnectPreservesCallForRecovery(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, room, requests := seedRoutedCall(t)
 	hub := NewHub(&captureBus{})
@@ -722,6 +732,7 @@ func TestRoomCallTransientDisconnectPreservesCallForRecovery(t *testing.T) {
 }
 
 func TestRoomCallRevocationBypassesReconnectGrace(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, room, requests := seedRoutedCall(t)
 	m := NewCallManager(st.Chat(), NewHub(&captureBus{}), nil, nil)
@@ -745,6 +756,7 @@ func TestRoomCallRevocationBypassesReconnectGrace(t *testing.T) {
 }
 
 func TestRoomCallReadySocketRequestsExistingPeerNegotiation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, room, requests := seedRoutedCall(t)
 	bus := &captureBus{}
@@ -791,6 +803,7 @@ func TestRoomCallReadySocketRequestsExistingPeerNegotiation(t *testing.T) {
 // Hosted calls past the P2P budget (E6 PR 2): members alone move to the relay, end-to-end
 // encrypted; with a guest, whose media the relay could read, the budget is a cap (KM-1).
 func TestHostedCallP2PBudget(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	seed := func() (*CallManager, string, []JoinCallRequest) {
 		st, room, requests := seedRoutedCall(t)
@@ -870,6 +883,7 @@ func TestHostedCallP2PBudget(t *testing.T) {
 // cleanup step) is taken out of the call by reconciliation, not kept until they hang up. The
 // removal queues the seat eviction in its own transaction (store RemoveRoomMember).
 func TestRoomCallReconciliationEvictsRemovedMember(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, roomID, requests := seedRoutedCall(t)
 	m := NewCallManager(st.Chat(), NewHub(&captureBus{}), fakeLiveKitClient(t), nil)

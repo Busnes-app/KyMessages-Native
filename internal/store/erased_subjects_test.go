@@ -11,6 +11,7 @@ import (
 )
 
 func TestErasedSubjectBlocksProvisioningAndReactivation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	const org = "00000000-0000-4000-8000-0000000000e5"
@@ -67,6 +68,7 @@ func TestErasedSubjectBlocksProvisioningAndReactivation(t *testing.T) {
 }
 
 func TestErasureWrongOrgCannotFenceAnAccount(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	const org = "00000000-0000-4000-8000-0000000000e6"
@@ -86,6 +88,7 @@ func TestErasureWrongOrgCannotFenceAnAccount(t *testing.T) {
 }
 
 func TestErasureRacingFirstProvisionNeverLeavesAnActiveAccount(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	const org = "00000000-0000-4000-8000-0000000000e8"

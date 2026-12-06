@@ -689,6 +689,10 @@ var ErrNewerSchema = errors.New("database schema is newer than this build")
 
 // Run executes all pending migrations for the specified database driver.
 func Run(ctx context.Context, db *sql.DB, driver string) error {
+	return runMigrations(ctx, db, driver, registry)
+}
+
+func runMigrations(ctx context.Context, db *sql.DB, driver string, list []Migration) error {
 	switch strings.ToLower(driver) {
 	case "postgres", "postgresql":
 		driver = "postgres"
@@ -718,7 +722,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 	// one connection for the whole run, makes the others wait and then re-read the applied set.
 	var q interface {
 		ExecContext(context.Context, string, ...any) (sql.Result, error)
-		QueryRowContext(context.Context, string, ...any) *sql.Row
+		QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 		BeginTx(context.Context, *sql.TxOptions) (*sql.Tx, error)
 	} = db
 	if driver == "postgres" {
@@ -742,28 +746,36 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 
 	// A database migrated by a newer build (an image rollback, or a restored capsule from one)
 	// has a schema this binary does not know; running against it would corrupt it quietly.
+	appliedSet := make(map[int]bool, len(list))
 	var applied, known int
-	if err := q.QueryRowContext(ctx, "SELECT COALESCE(MAX(version), 0) FROM schema_migrations").Scan(&applied); err != nil {
-		return fmt.Errorf("failed to read schema version: %w", err)
+	rows, err := q.QueryContext(ctx, "SELECT version FROM schema_migrations")
+	if err != nil {
+		return fmt.Errorf("failed to read schema versions: %w", err)
 	}
-	for _, m := range registry {
+	for rows.Next() {
+		var v int
+		if err := rows.Scan(&v); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("failed to scan schema version: %w", err)
+		}
+		appliedSet[v] = true
+		applied = max(applied, v)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("failed to iterate schema versions: %w", err)
+	}
+	_ = rows.Close()
+
+	for _, m := range list {
 		known = max(known, m.Version)
 	}
 	if applied > known {
 		return fmt.Errorf("%w: database is at schema version %d, this build knows up to %d; run the newer build or restore an older backup", ErrNewerSchema, applied, known)
 	}
 
-	checkQuery := "SELECT COUNT(1) FROM schema_migrations WHERE version = ?"
-	if driver == "postgres" {
-		checkQuery = "SELECT COUNT(1) FROM schema_migrations WHERE version = $1"
-	}
-	for _, m := range registry {
-		var exists int
-		if err := q.QueryRowContext(ctx, checkQuery, m.Version).Scan(&exists); err != nil {
-			return fmt.Errorf("failed to check migration version %d: %w", m.Version, err)
-		}
-
-		if exists > 0 {
+	for _, m := range list {
+		if appliedSet[m.Version] {
 			continue
 		}
 

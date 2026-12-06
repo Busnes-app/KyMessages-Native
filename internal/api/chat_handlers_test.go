@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Busnes-app/ky-primitives/password"
 	"github.com/Busnes-app/ky_server_base/internal/api"
 	"github.com/Busnes-app/ky_server_base/internal/chat"
 	"github.com/Busnes-app/ky_server_base/internal/crypto"
@@ -20,10 +19,7 @@ import (
 
 func createChatTestUser(t *testing.T, st store.Store, id, username, role string) (*store.User, string) {
 	t.Helper()
-	hash, err := password.Hash("TestPass123!")
-	if err != nil {
-		t.Fatal(err)
-	}
+	hash := cachedTestPasswordHash(t, "TestPass123!")
 	u := &store.User{
 		ID:           id,
 		Username:     username,
@@ -108,6 +104,7 @@ func startChatBus(t *testing.T, srv *api.Server) {
 }
 
 func TestChatEndToEndRESTAndWebSocket(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := setupTestServer(t)
 	startChatBus(t, srv)
 	defer srv.CloseChat()
@@ -260,6 +257,7 @@ func TestChatEndToEndRESTAndWebSocket(t *testing.T) {
 }
 
 func TestChatSecurityCSWSHGoneWebhooksAndInstantRevocation(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := setupTestServer(t)
 	startChatBus(t, srv)
 	defer srv.CloseChat()
@@ -350,6 +348,7 @@ func TestChatSecurityCSWSHGoneWebhooksAndInstantRevocation(t *testing.T) {
 }
 
 func TestChatUsersDirectoryAndDMDisplayNames(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	defer srv.CloseChat()
 	alice, aliceTok := createChatTestUser(t, st, "usr_dir_alice", "alice_dir", "user")

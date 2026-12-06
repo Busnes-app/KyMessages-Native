@@ -98,6 +98,7 @@ func createChatTestBot(t *testing.T, st store.Store, id, username, ownerID strin
 // Uploads (a bot's too, since E4) are opaque ciphertext: staged for the uploader only, served to
 // members as attachments with strict headers, and removed with their message.
 func TestChatAttachmentsUploadLinkDownloadAndCleanup(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := setupTestServer(t)
 	startChatBus(t, srv)
 	defer srv.CloseChat()
@@ -278,6 +279,7 @@ func TestChatAttachmentsUploadLinkDownloadAndCleanup(t *testing.T) {
 }
 
 func TestChatAttachmentsXSSDowngradeAndMaxUploadCap(t *testing.T) {
+	t.Parallel()
 	_, st, cfg := setupTestServer(t)
 	cfg.Attachments.MaxUploadBytes = 2048
 	srv := api.NewServer(cfg, st)
@@ -355,6 +357,7 @@ func listStaged(t *testing.T, srv http.Handler, roomID, tok string) []store.Atta
 }
 
 func TestChatAttachmentQuotasDeleteAndOrphanSweep(t *testing.T) {
+	t.Parallel()
 	_, st, cfg := setupTestServer(t)
 	cfg.Attachments.MaxUploadBytes = 2048
 	cfg.Attachments.MaxPendingUserBytes = 2500
@@ -506,6 +509,7 @@ func TestChatAttachmentQuotasDeleteAndOrphanSweep(t *testing.T) {
 }
 
 func TestChatAttachmentConcurrentUploadsRespectPendingAndTenantQuotas(t *testing.T) {
+	t.Parallel()
 	t.Run("pending_user_quota", func(t *testing.T) {
 		_, st, cfg := setupTestServer(t)
 		cfg.Attachments.MaxUploadBytes = 2048
@@ -697,6 +701,7 @@ func TestChatAttachmentConcurrentUploadsRespectPendingAndTenantQuotas(t *testing
 }
 
 func TestChatAttachmentStorageInitErrorExposedAndReflectedInBootstrap(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbCfg := testdb.Config(t)
 	st, err := store.Open(ctx, dbCfg)
@@ -765,6 +770,7 @@ func multipartParts(t *testing.T, parts ...[3]string) (*bytes.Buffer, string) {
 }
 
 func TestChatAttachmentsEncryptedUploadsAreOpaque(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	startChatBus(t, srv)
 	defer srv.CloseChat()
@@ -893,6 +899,7 @@ func TestChatAttachmentsEncryptedUploadsAreOpaque(t *testing.T) {
 // An edit replaces only the text: the envelope a message with files was first sent in holds the
 // file keys, so the server keeps it and edits never carry them to later room members.
 func TestChatEncryptedEditKeepsTheFirstEnvelopeOfAMessageWithFiles(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	startChatBus(t, srv)
 	defer srv.CloseChat()
@@ -964,6 +971,7 @@ func TestChatEncryptedEditKeepsTheFirstEnvelopeOfAMessageWithFiles(t *testing.T)
 // A refused encrypted upload leaves no blob behind and gives its quota reservation back, and a
 // bot's plaintext message still takes at most ten attachments.
 func TestChatAttachmentsRefusedUploadsReleaseEverything(t *testing.T) {
+	t.Parallel()
 	_, st, cfg := setupTestServer(t)
 	cfg.Attachments.MaxUploadBytes = 2048
 	cfg.Attachments.MaxPendingUserBytes = 2048
@@ -1022,6 +1030,7 @@ func TestChatAttachmentsRefusedUploadsReleaseEverything(t *testing.T) {
 // is edited, even once it is edited into an encrypted envelope: only a genuine first encrypted
 // envelope is ever kept.
 func TestChatLegacyAttachmentEditsKeepNoOriginal(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	startChatBus(t, srv)
 	defer srv.CloseChat()
@@ -1060,6 +1069,7 @@ func TestChatLegacyAttachmentEditsKeepNoOriginal(t *testing.T) {
 
 // The exact row a slim bus frame names is served to members only.
 func TestChatGetMessageServesMembersOnly(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	startChatBus(t, srv)
 	defer srv.CloseChat()
@@ -1107,6 +1117,7 @@ func (b *flakyBlobs) Erase(tenantID, key string) error {
 // sweep (single mode too), and a request that died between writing a blob and committing its row
 // leaves an intent the sweep erases once the upload's deadline has passed.
 func TestChatAttachmentBlobRemovalsAreDurable(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := setupTestServer(t)
 	startChatBus(t, srv)
 	defer srv.CloseChat()
@@ -1192,6 +1203,7 @@ func (b *lateUploadBlobs) Put(tenantID, key string, r io.Reader, maxBytes int64,
 }
 
 func TestChatLatePublicationQueuesCleanupAfterIntentWasSwept(t *testing.T) {
+	t.Parallel()
 	t.Run("missing intent", func(t *testing.T) {
 		testLatePublicationCleanup(t, false, http.StatusRequestTimeout)
 	})
@@ -1264,6 +1276,7 @@ func (c *uncertainUploadCommitChat) CommitAttachmentWithQuota(ctx context.Contex
 }
 
 func TestChatUploadUncertainCommitPreservesCommittedBlob(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	startChatBus(t, srv)
 	defer srv.CloseChat()
@@ -1302,6 +1315,7 @@ func (b slowAttachmentBlobs) Open(tenantID, key string, sizeBytes int64) (io.Rea
 }
 
 func TestChatAttachmentTransfersExtendHTTPWriteDeadline(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	startChatBus(t, srv)
 	defer srv.CloseChat()
@@ -1366,6 +1380,7 @@ func TestChatAttachmentTransfersExtendHTTPWriteDeadline(t *testing.T) {
 // A body that overflows while the handler looks for another part is reported as too large, not
 // as an extra part.
 func TestChatEncryptedUploadOverflowIsTooLarge(t *testing.T) {
+	t.Parallel()
 	_, st, cfg := setupTestServer(t)
 	cfg.Attachments.MaxUploadBytes = 2048
 	srv := api.NewServer(cfg, st)

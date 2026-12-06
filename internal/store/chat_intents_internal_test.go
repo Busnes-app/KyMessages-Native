@@ -10,6 +10,7 @@ import (
 )
 
 func TestChatUploadCommitWaitsForSweepClaim(t *testing.T) {
+	t.Parallel()
 	cfg := testdb.Config(t)
 	if cfg.Driver != "postgres" {
 		t.Skip("requires PostgreSQL row locks")
@@ -86,6 +87,7 @@ func TestChatUploadCommitWaitsForSweepClaim(t *testing.T) {
 }
 
 func TestLateUploadCleanupSurvivesOldSweepCompletion(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := Open(ctx, testdb.Config(t))
 	if err != nil {

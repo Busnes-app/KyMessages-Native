@@ -10,6 +10,7 @@ import (
 )
 
 func TestLobbyKnockAdmitSingleSessionAndLeaveGrace(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	bus := &captureBus{}
 	hub := NewHub(bus)

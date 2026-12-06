@@ -17,6 +17,7 @@ import (
 )
 
 func TestManagedLoginStartReusesDiscoveryButRequiresCredential(t *testing.T) {
+	t.Parallel()
 	var requests atomic.Int32
 	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/.well-known/openid-configuration" {

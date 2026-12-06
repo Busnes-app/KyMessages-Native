@@ -17,6 +17,7 @@ func largeCallEvent() Event {
 }
 
 func TestCallNotifyReassemblesFullTargetedControl(t *testing.T) {
+	t.Parallel()
 	for _, typ := range []string{EventCallSignal, EventCallMigrate, EventCallState} {
 		t.Run(typ, func(t *testing.T) {
 			ev := largeCallEvent()
@@ -54,6 +55,7 @@ func TestCallNotifyReassemblesFullTargetedControl(t *testing.T) {
 }
 
 func TestCallNotifyBoundsCorruptionAndMissingParts(t *testing.T) {
+	t.Parallel()
 	ev := largeCallEvent()
 	parts, err := encodeBusNotifications(ev)
 	if err != nil {
@@ -123,6 +125,7 @@ func (n *notifyCapture) Notify(_ context.Context, _, payload string) error {
 }
 
 func TestSingleModeNotifyKeepsExistingRefetchBytes(t *testing.T) {
+	t.Parallel()
 	ev := largeCallEvent()
 	want, err := encodeNotifyPayload(ev)
 	if err != nil {
@@ -161,6 +164,7 @@ func TestSingleModeNotifyKeepsExistingRefetchBytes(t *testing.T) {
 
 // Keep the same room from another event from filling holes in a missing fragmented signal.
 func TestCallNotifyDoesNotMixInterleavedEvents(t *testing.T) {
+	t.Parallel()
 	ev := largeCallEvent()
 	a, err := encodeBusNotifications(ev)
 	if err != nil {

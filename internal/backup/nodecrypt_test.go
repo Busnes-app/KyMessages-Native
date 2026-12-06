@@ -11,6 +11,7 @@ import (
 // the key from a seed. The exemption is the restore command, with shares typed by an
 // operator; the drill opens only a capsule sealed to a key it made and discarded, inside the lib.
 func TestNothingInTheServerDecrypts(t *testing.T) {
+	t.Parallel()
 	root, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatal(err)

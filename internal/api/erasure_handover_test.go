@@ -16,6 +16,7 @@ import (
 )
 
 func TestErasureHandsSharedRoomsToTheLongestStandingSuccessor(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		admins bool
@@ -143,6 +144,7 @@ func TestErasureHandsSharedRoomsToTheLongestStandingSuccessor(t *testing.T) {
 }
 
 func TestErasureDeletesOnlyOwnedRoomsWithNoRemainingMember(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srv, _, st, cfg := newReplicas(t, withPool(t, &fakePool{headroom: 1 << 20}))
 	owner, tok := createOrgUser(t, st, "solo-owner", "soloowner", "user", replicaOrgA)
@@ -182,6 +184,7 @@ func TestErasureDeletesOnlyOwnedRoomsWithNoRemainingMember(t *testing.T) {
 // EraseUser is also used directly by restore/sweep integration fixtures. Room selection must
 // use the durable actor set even when no earlier deactivation marked its bot inactive.
 func TestErasureDeletesOwnedChannelWhoseOnlyOtherMemberIsItsBot(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srv, _, st, cfg := newReplicas(t, withPool(t, &fakePool{headroom: 1 << 20}))
 	owner, tok := createOrgUser(t, st, "actor-a-owner", "actorowner", "user", replicaOrgA)

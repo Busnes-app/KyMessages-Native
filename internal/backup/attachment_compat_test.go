@@ -10,6 +10,7 @@ import (
 )
 
 func TestRestoreLegacyAttachmentMirrorAfterCodecMove(t *testing.T) {
+	t.Parallel()
 	// Fixed independent v1 fixture: key bytes 0..31, nonce bytes 0..11.
 	const encrypted = "000102030405060708090a0b0c7b9b7eb696a37ce832b7e7d48e190efaf6e640841a3c1455028bf1c9c8345169d8aa4b8fe6e981cf606a82"
 	key := make([]byte, 32)

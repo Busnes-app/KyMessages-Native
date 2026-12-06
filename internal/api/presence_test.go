@@ -79,6 +79,7 @@ func wantOutcome(t *testing.T, rec *httptest.ResponseRecorder, outcome, what str
 }
 
 func TestSuitePresenceMultiTenant(t *testing.T) {
+	t.Parallel()
 	e := newSuiteEnv(t, config.TenancyMulti)
 	alice := e.user("alice", "user", suiteOrgA)
 	bob := e.user("bob", "user", suiteOrgA)
@@ -146,6 +147,7 @@ func TestSuitePresenceMultiTenant(t *testing.T) {
 }
 
 func TestSuitePresenceSingleTenantAndPrivacy(t *testing.T) {
+	t.Parallel()
 	e := newSuiteEnv(t, config.TenancySingle)
 	alice := e.user("alice", "user", "")
 	bob := e.user("bob", "user", "")

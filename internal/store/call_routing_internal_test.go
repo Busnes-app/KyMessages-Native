@@ -58,6 +58,7 @@ func seedCallRoom(t *testing.T, s *SQLStore, org, roomID, userID string) (*User,
 }
 
 func TestCallRoomLeaseFencesStaleOwnerAndWrongOrg(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, _ := callRoutingStore(t)
 	const org = "00000000-0000-4000-8000-000000000064"
@@ -109,6 +110,7 @@ func TestCallRoomLeaseFencesStaleOwnerAndWrongOrg(t *testing.T) {
 }
 
 func TestCallSeatErasureKeepsCleanupAndCompletionAtomic(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, _ := callRoutingStore(t)
 	const org = "00000000-0000-4000-8000-000000000066"
@@ -175,6 +177,7 @@ func TestCallSeatErasureKeepsCleanupAndCompletionAtomic(t *testing.T) {
 }
 
 func TestCallPurgeRetainsSFUCleanupUntilTerminalMark(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, _ := callRoutingStore(t)
 	const gone = "00000000-0000-4000-8000-000000000067"
@@ -233,6 +236,7 @@ func TestCallPurgeRetainsSFUCleanupUntilTerminalMark(t *testing.T) {
 }
 
 func TestCallRoomLeaseHasOneWinnerAcrossConnections(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, cfg := callRoutingStore(t)
 	const org = "00000000-0000-4000-8000-000000000069"
@@ -276,6 +280,7 @@ func TestCallRoomLeaseHasOneWinnerAcrossConnections(t *testing.T) {
 }
 
 func TestCallRestoreInvalidatesOwnerAndRetainsSFUWork(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, _ := callRoutingStore(t)
 	const org = "00000000-0000-4000-8000-00000000006a"
@@ -310,6 +315,7 @@ func TestCallRestoreInvalidatesOwnerAndRetainsSFUWork(t *testing.T) {
 }
 
 func TestCallLeaseCannotChangeAnotherRoomSession(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, _ := callRoutingStore(t)
 	const org = "00000000-0000-4000-8000-00000000006b"
@@ -334,6 +340,7 @@ func TestCallLeaseCannotChangeAnotherRoomSession(t *testing.T) {
 }
 
 func TestCallSeatSIDLogoutPreservesAnotherSessionAndRetiresOnlyItsEpoch(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, _ := callRoutingStore(t)
 	const org = "00000000-0000-4000-8000-00000000006c"
@@ -424,6 +431,7 @@ func TestCallSeatSIDLogoutPreservesAnotherSessionAndRetiresOnlyItsEpoch(t *testi
 }
 
 func TestCallSeatIssuanceRacingSessionDeletionCannotSurvive(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, cfg := callRoutingStore(t)
 	const org = "00000000-0000-4000-8000-00000000006d"
@@ -479,6 +487,7 @@ func TestCallSeatIssuanceRacingSessionDeletionCannotSurvive(t *testing.T) {
 }
 
 func TestCallSeatExpiredSessionAndDeadOwnerAreRetired(t *testing.T) {
+	t.Parallel()
 	for _, reason := range []string{"expired-session", "dead-owner"} {
 		t.Run(reason, func(t *testing.T) {
 			ctx := context.Background()
@@ -516,6 +525,7 @@ func TestCallSeatExpiredSessionAndDeadOwnerAreRetired(t *testing.T) {
 }
 
 func TestCallConcurrentErasureCausesRetainTheIssuedMediaTarget(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, _ := callRoutingStore(t)
 	const org = "00000000-0000-4000-8000-00000000006f"

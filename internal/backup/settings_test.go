@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/Busnes-app/ky-primitives/recoveryclient"
@@ -16,17 +17,50 @@ import (
 	"github.com/Busnes-app/ky_server_base/internal/store"
 )
 
+var (
+	backupSQLiteTplOnce  sync.Once
+	backupSQLiteTplBytes []byte
+	backupSQLiteTplErr   error
+)
+
 // sqliteInstance is a fresh SQLite store in a temp data dir, the way every backup adapter
 // test needs one.
 func sqliteInstance(t *testing.T) (*config.Config, store.Store) {
 	t.Helper()
+	backupSQLiteTplOnce.Do(func() {
+		tplDir, err := os.MkdirTemp("", "kymessages-backup-tpl-*")
+		if err != nil {
+			backupSQLiteTplErr = err
+			return
+		}
+		defer os.RemoveAll(tplDir)
+		tplPath := filepath.Join(tplDir, "ky_server.db")
+		s, err := store.Open(context.Background(), config.DatabaseConfig{Driver: "sqlite", DSN: tplPath})
+		if err != nil {
+			backupSQLiteTplErr = err
+			return
+		}
+		if err := s.Close(); err != nil {
+			backupSQLiteTplErr = err
+			return
+		}
+		backupSQLiteTplBytes, backupSQLiteTplErr = os.ReadFile(tplPath)
+	})
+	if backupSQLiteTplErr != nil {
+		t.Fatalf("backup sqlite template: %v", backupSQLiteTplErr)
+	}
+
 	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "ky_server.db")
+	if err := os.WriteFile(dbPath, backupSQLiteTplBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
 	cfg := &config.Config{}
 	cfg.Server.AppName = "busnes_app"
 	cfg.Server.Port = 8080
 	cfg.Database.Driver = "sqlite"
 	cfg.Database.DataDir = dir
-	cfg.Database.DSN = filepath.Join(dir, "ky_server.db") + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)"
+	cfg.Database.DSN = dbPath + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)"
 	cfg.Security.EncryptionKey = bytes.Repeat([]byte{1}, 32)
 	st, err := store.Open(context.Background(), cfg.Database)
 	if err != nil {
@@ -37,6 +71,7 @@ func sqliteInstance(t *testing.T) (*config.Config, store.Store) {
 }
 
 func TestSettingsAdapterMapsNotFound(t *testing.T) {
+	t.Parallel()
 	_, st := sqliteInstance(t)
 	s := backup.Settings(context.Background(), st.Settings())
 	if _, err := s.Get("nope"); !errors.Is(err, recoveryclient.ErrNotFound) {
@@ -55,6 +90,7 @@ func TestSettingsAdapterMapsNotFound(t *testing.T) {
 }
 
 func TestSealerRoundTripUnderDeploymentKey(t *testing.T) {
+	t.Parallel()
 	cfg := &config.Config{}
 	cfg.Security.EncryptionKey = bytes.Repeat([]byte{1}, 32)
 	s, err := backup.NewSealer(cfg)
@@ -71,6 +107,7 @@ func TestSealerRoundTripUnderDeploymentKey(t *testing.T) {
 // Fixture generated with v0.5.0 StoreRecoveryKey/StorePairing, a synthetic token,
 // and a deployment key of 32 bytes of 0x01. No recovery private key is retained.
 func TestV050PairingLoadsUnchanged(t *testing.T) {
+	t.Parallel()
 	cfg, st := sqliteInstance(t)
 	raw, err := os.ReadFile("testdata/pairing-v050.json")
 	if err != nil {

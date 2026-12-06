@@ -10,6 +10,7 @@ import (
 )
 
 func TestChatRoomKeepsAModerator(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	defer srv.CloseChat()
 	ctx := context.Background()

@@ -17,6 +17,7 @@ import (
 // SCIM owns only the rows it created: a KyIdentity row changed or deleted here would
 // unlock or deactivate that person's Matrix account behind KyIdentity's back.
 func TestSCIMWritesOnlyTouchSCIMRows(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, testdb.Config(t))
 	if err != nil {

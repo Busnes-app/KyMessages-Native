@@ -10,6 +10,7 @@ import (
 
 // A replica that has not yet seen a removal must not extend the removed member's access.
 func TestChatRoomListIgnoresLaggingReplica(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	primaryCfg := testdb.Config(t)
 	if primaryCfg.Driver != "postgres" {
@@ -54,6 +55,7 @@ func TestChatRoomListIgnoresLaggingReplica(t *testing.T) {
 
 // The exact-row read reads the primary: it sees an edit a lagging replica has not.
 func TestChatGetMessageIgnoresLaggingReplica(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	primaryCfg := testdb.Config(t)
 	if primaryCfg.Driver != "postgres" {

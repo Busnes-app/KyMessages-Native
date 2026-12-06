@@ -29,7 +29,15 @@ type directory struct {
 
 func newDirectory(t *testing.T) *directory {
 	t.Helper()
-	st, err := store.Open(context.Background(), testdb.Config(t))
+	db := testdb.Config(t)
+	testdb.SeedSQLiteTemplate(t, db, func(dsn string) error {
+		s, err := store.Open(context.Background(), config.DatabaseConfig{Driver: "sqlite", DSN: dsn})
+		if err != nil {
+			return err
+		}
+		return s.Close()
+	})
+	st, err := store.Open(context.Background(), db)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,6 +100,7 @@ func (d *directory) user(subject string) *store.User {
 }
 
 func TestDirectoryWebhookAppliesKyIdentityEvents(t *testing.T) {
+	t.Parallel()
 	d := newDirectory(t)
 	d.must("user.created", scimUser("kid-bob", "user", true, 1))
 	u := d.user("kid-bob")
@@ -120,6 +129,7 @@ func TestDirectoryWebhookAppliesKyIdentityEvents(t *testing.T) {
 }
 
 func TestDirectoryWebhookRejectsUnauthenticatedAndMalformed(t *testing.T) {
+	t.Parallel()
 	d := newDirectory(t)
 	body := scimUser("kid-eve", "admin", true, 1)
 	h, _ := syncauth.Sign([]byte(webhookSecret), time.Now(), "user.created", uuid.NewString(), body)
@@ -167,6 +177,7 @@ func signAt(t *testing.T, at time.Time, body []byte) syncauth.Headers {
 // and older revisions can arrive late. Neither may undo a newer state, including after a
 // restart; the order is the per-user revision, not arrival or timestamp.
 func TestDirectoryWebhookOrdersByRevision(t *testing.T) {
+	t.Parallel()
 	d := newDirectory(t)
 	d.must("user.created", scimUser("kid-carol", "admin", true, 1))
 	d.must("user.updated", scimUser("kid-carol", "user", true, 2))
@@ -190,6 +201,7 @@ func TestDirectoryWebhookOrdersByRevision(t *testing.T) {
 
 // The order record outlives the account, so a superseded creation cannot resurrect it.
 func TestDirectoryWebhookCannotResurrectDeletedSubject(t *testing.T) {
+	t.Parallel()
 	d := newDirectory(t)
 	d.must("user.created", scimUser("kid-erin", "admin", true, 1))
 	d.must("user.deleted", scimUser("kid-erin", "", false, 3))
@@ -215,6 +227,7 @@ func TestDirectoryWebhookCannotResurrectDeletedSubject(t *testing.T) {
 // A -1 resend resets the order, so a redelivered copy after a later demotion must not restore
 // the old role, including after a restart. A different restore event still applies.
 func TestDirectoryWebhookAppliesEachRestoreEventOnce(t *testing.T) {
+	t.Parallel()
 	d := newDirectory(t)
 	d.must("user.created", scimUser("kid-gail", "user", true, 5))
 	restore := uuid.NewString()
@@ -241,6 +254,7 @@ func TestDirectoryWebhookAppliesEachRestoreEventOnce(t *testing.T) {
 // apply again. Every delivered event ID stays spent: one applied before the reset, and one
 // refused as stale before it, both remain ineffective across the reset and a restart.
 func TestDirectoryWebhookEventsStaySpentAcrossRevisionReset(t *testing.T) {
+	t.Parallel()
 	d := newDirectory(t)
 	promote, stale := uuid.NewString(), uuid.NewString()
 	d.must("user.created", scimUser("kid-hana", "user", true, 1))
@@ -279,6 +293,7 @@ func named(subject, userName, role string, revision int64) []byte {
 // KyIdentity's own admin is called admin and cannot be renamed. A directory user named like a
 // local account must be refused, never merged into it, and the refusal must be visible.
 func TestDirectoryWebhookRefusesUsernameHeldByLocalAccount(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	d := newDirectory(t)
 	local := &store.User{ID: "usr_local_admin", Username: "admin", PasswordHash: "hash", Role: "admin", Status: "active", SSOProvider: "local"}
@@ -327,6 +342,7 @@ func TestDirectoryWebhookRefusesUsernameHeldByLocalAccount(t *testing.T) {
 // and applies everything else: a deactivation or downgrade carried with it must never be lost.
 // It is acknowledged, so KyIdentity does not retry it, and the refused rename is audited once.
 func TestDirectoryWebhookRenameOntoLocalAccountKeepsUsernameAppliesTheRest(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	d := newDirectory(t)
 	if err := d.st.Users().CreateUser(ctx, &store.User{ID: "usr_local_ops", Username: "ops", Role: "admin", Status: "active", SSOProvider: "local"}); err != nil {

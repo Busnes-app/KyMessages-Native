@@ -62,6 +62,7 @@ func (f *fakeIdP) logout(srv *api.Server, raw string) *httptest.ResponseRecorder
 }
 
 func TestSSOLogoutContractAcrossReplicas(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, st, cfg := setupTestServer(t)
 	cfg.SSO.Enabled = true
@@ -185,6 +186,7 @@ func TestSSOLogoutContractAcrossReplicas(t *testing.T) {
 }
 
 func TestSSOLogoutFencesInFlightCallback(t *testing.T) {
+	t.Parallel()
 	for _, fixture := range []struct {
 		name               string
 		provisioned, multi bool
@@ -252,6 +254,7 @@ func TestSSOLogoutFencesInFlightCallback(t *testing.T) {
 }
 
 func TestSSOSignInRequiresSessionBinding(t *testing.T) {
+	t.Parallel()
 	_, st, cfg := setupTestServer(t)
 	cfg.SSO.Enabled = true
 	idp := makeFakeIdP(t, cfg, true)

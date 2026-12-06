@@ -16,6 +16,7 @@ import (
 )
 
 func TestPostgresReplicasDeliverFullCallSignalOnlyToItsUser(t *testing.T) {
+	t.Parallel()
 	cfg := testdb.Config(t)
 	if cfg.Driver != "postgres" {
 		t.Skip("requires PostgreSQL LISTEN/NOTIFY")

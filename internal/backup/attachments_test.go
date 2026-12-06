@@ -17,6 +17,7 @@ import (
 )
 
 func TestMirrorAttachmentsIdempotentPrunesAndAuthenticates(t *testing.T) {
+	t.Parallel()
 	cfg, _ := payloadConfig(t)
 	attDir := filepath.Join(t.TempDir(), "att")
 	cfg.Attachments.Dir = attDir
@@ -193,6 +194,7 @@ func TestMirrorAttachmentsIdempotentPrunesAndAuthenticates(t *testing.T) {
 // An end-to-end encrypted upload is an ordinary blob to the mirror: it is sealed again under the
 // attachment key and restores byte for byte, still client ciphertext.
 func TestMirrorRestoresEncryptedAttachmentsByteForByte(t *testing.T) {
+	t.Parallel()
 	cfg, _ := payloadConfig(t)
 	cfg.Attachments.Dir = filepath.Join(t.TempDir(), "att")
 	cfg.Backup.Dir = filepath.Join(t.TempDir(), "bak")
@@ -233,6 +235,7 @@ func TestMirrorRestoresEncryptedAttachmentsByteForByte(t *testing.T) {
 }
 
 func TestMirrorAttachmentsRefusesWipeWhenSourceEmptyAndRetainsPruned(t *testing.T) {
+	t.Parallel()
 	cfg, _ := payloadConfig(t)
 	attDir := filepath.Join(t.TempDir(), "att")
 	cfg.Attachments.Dir = attDir
@@ -367,6 +370,7 @@ func TestMirrorAttachmentsRefusesWipeWhenSourceEmptyAndRetainsPruned(t *testing.
 }
 
 func TestLoadReferencedAttachmentKeysFromSQLite(t *testing.T) {
+	t.Parallel()
 	cfg, st := sqliteInstance(t)
 	ctx := context.Background()
 

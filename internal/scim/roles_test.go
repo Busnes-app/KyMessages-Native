@@ -27,6 +27,7 @@ func scimDo(t *testing.T, handler http.Handler, token, method, path string, body
 // Roles are "admin" or "user"; removing a role or active takes the grant away rather than
 // keeping it; groups only take SCIM's own users.
 func TestSCIMRolesRemovalAndGroupMembers(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, testdb.Config(t))
 	if err != nil {

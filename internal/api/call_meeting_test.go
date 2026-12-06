@@ -19,7 +19,15 @@ import (
 
 func setupCallTestServer(t *testing.T, withLiveKit bool) (*Server, store.Store) {
 	t.Helper()
-	st, err := store.Open(context.Background(), testdb.Config(t))
+	dbCfg := testdb.Config(t)
+	testdb.SeedSQLiteTemplate(t, dbCfg, func(dsn string) error {
+		s, err := store.Open(context.Background(), config.DatabaseConfig{Driver: "sqlite", DSN: dsn})
+		if err != nil {
+			return err
+		}
+		return s.Close()
+	})
+	st, err := store.Open(context.Background(), dbCfg)
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
@@ -117,6 +125,7 @@ func doAuthedJSON(t *testing.T, srv *Server, method, path, bearer string, payloa
 }
 
 func TestHybridCallEndpointsAndAdminMediaPolicy(t *testing.T) {
+	t.Parallel()
 	srv, st := setupCallTestServer(t, true)
 	t1 := makeUserAndToken(t, srv, st, "u1", "alice", "admin")
 	t2 := makeUserAndToken(t, srv, st, "u2", "bob", "user")
@@ -182,6 +191,7 @@ func TestHybridCallEndpointsAndAdminMediaPolicy(t *testing.T) {
 }
 
 func TestMeetingSyncAndConfinedGuestWaitingRoom(t *testing.T) {
+	t.Parallel()
 	srv, st := setupCallTestServer(t, true)
 	hostTok := makeUserAndToken(t, srv, st, "u_host", "host", "user")
 	host, _ := st.Users().GetUserByID(context.Background(), "u_host")

@@ -21,6 +21,7 @@ import (
 // Two replicas share lobby sessions. A guest who drops its socket on one and reconnects to the
 // other inside the grace keeps its session; one who never returns loses it.
 func TestSharedLobbyLeaveGraceAcrossReplicas(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, testdb.Config(t))
 	if err != nil {
@@ -68,6 +69,7 @@ func TestSharedLobbyLeaveGraceAcrossReplicas(t *testing.T) {
 // A guest with sockets on two replicas keeps its session when one of them closes: the other
 // replica's heartbeat refreshes it. When the last closes, the session ends after the grace.
 func TestSharedLobbyOverlappingSocketsAcrossReplicas(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, testdb.Config(t))
 	if err != nil {
@@ -108,6 +110,7 @@ func TestSharedLobbyOverlappingSocketsAcrossReplicas(t *testing.T) {
 // presence rule on the database clock, so a guest no replica refreshed for longer than the grace
 // must knock and be admitted again.
 func TestSharedLobbyAdmissionLapsesWithoutAnyReplica(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbCfg := testdb.Config(t)
 	st, err := store.Open(ctx, dbCfg)
@@ -156,6 +159,7 @@ func TestSharedLobbyAdmissionLapsesWithoutAnyReplica(t *testing.T) {
 // A waiting guest who polls over HTTP without a socket stays in the lobby: each authenticated
 // request refreshes its presence, as an open socket does.
 func TestSharedLobbyPollingGuestStaysWaiting(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, testdb.Config(t))
 	if err != nil {
@@ -190,6 +194,7 @@ func TestSharedLobbyPollingGuestStaysWaiting(t *testing.T) {
 // A guest whose socket closed but who keeps polling keeps the session past the leave timer:
 // the timer and reads apply the same inactivity window.
 func TestSharedLobbyPollingAfterDisconnect(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbCfg := testdb.Config(t)
 	st, err := store.Open(ctx, dbCfg)
@@ -227,6 +232,7 @@ func TestSharedLobbyPollingAfterDisconnect(t *testing.T) {
 // After an outage longer than the presence window (no heartbeat landed), a guest whose socket
 // is still open on this replica passes the socket check: the check itself is presence.
 func TestSharedLobbyConnectedGuestSurvivesAnOutage(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbCfg := testdb.Config(t)
 	st, err := store.Open(ctx, dbCfg)
@@ -267,6 +273,7 @@ func TestSharedLobbyConnectedGuestSurvivesAnOutage(t *testing.T) {
 
 // A revoked invite removes a remote SFU seat even when that replica has no chat socket.
 func TestSharedGuestRevocationRemovesRemoteCallWithoutSocket(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := openChatTestStore(t)
 	res, err := st.Chat().UpsertMeeting(ctx, store.UpsertMeetingParams{ID: "remote", TenantID: store.DefaultTenantID, OrganizerSub: "host", Title: "Remote"})
@@ -332,6 +339,7 @@ func ageSharedPresence(t *testing.T, cfg config.DatabaseConfig, id string) {
 }
 
 func TestSharedLobbyDepartureAfterPollingStops(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbCfg := testdb.Config(t)
 	st, err := store.Open(ctx, dbCfg)

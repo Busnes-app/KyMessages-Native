@@ -20,6 +20,7 @@ type scimUsersReply struct {
 }
 
 func TestSCIMUsersListsOnlySCIMRowsForAdmins(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := setupTestServer(t)
 	cfg.SCIM.BearerToken = "never-in-a-reply"
 	cfg.SCIM.TokenSet = true
@@ -62,6 +63,7 @@ func TestSCIMUsersListsOnlySCIMRowsForAdmins(t *testing.T) {
 }
 
 func TestSCIMUsersReportsAnUnsetToken(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := setupTestServer(t)
 	cfg.SCIM.TokenSet = false
 	w := do(t, srv, "GET", "/api/admin/scim/users", loginAs(t, srv, st, "alice", "admin"))

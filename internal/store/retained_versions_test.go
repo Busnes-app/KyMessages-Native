@@ -68,6 +68,7 @@ func deleteRetainedMessage(t *testing.T, st Store, a *Attachment) {
 }
 
 func TestMessageDeleteRetainsVersionQuotaAndProvenance(t *testing.T) {
+	t.Parallel()
 	s, replica, u, a := retainedFixture(t)
 	ctx := context.Background()
 	// A disk file (no version) in the same org retains nothing.
@@ -150,6 +151,7 @@ func TestMessageDeleteRetainsVersionQuotaAndProvenance(t *testing.T) {
 // A retained file stays findable by erasure after its message and the account are gone, and
 // erasure or purge (which erase every version first) clear its charge.
 func TestRetainedVersionIsErasedAndPurged(t *testing.T) {
+	t.Parallel()
 	s, _, u, a := retainedFixture(t)
 	ctx := context.Background()
 	other := &User{ID: "other-member", Username: "other-member", OrgID: retainedOrg, SSOProvider: "kyidentity", SSOSubject: "other-subject", Role: "user", Status: "active"}

@@ -19,6 +19,7 @@ import (
 )
 
 func TestInstallerDirectoryOrgBinding(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, st, cfg := setupTestServer(t)
 	cfg.Server.AppURL = "https://chat.example"

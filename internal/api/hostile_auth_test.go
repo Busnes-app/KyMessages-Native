@@ -16,6 +16,7 @@ import (
 
 // KY_SSO_ENABLED=false turns suite sign-in off, not just its button.
 func TestSSORoutesAre404WhenDisabled(t *testing.T) {
+	t.Parallel()
 	_, st, cfg := setupTestServer(t)
 	newFakeIdP(t, cfg)
 	cfg.SSO.Enabled = false
@@ -31,6 +32,7 @@ func TestSSORoutesAre404WhenDisabled(t *testing.T) {
 
 // A disabled account gets no session from suite sign-in; an accepted sign-in is audited.
 func TestSSOSignInRefusesInactiveAccountAndAudits(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, st, cfg := setupTestServer(t)
 	for _, u := range []*store.User{
@@ -65,6 +67,7 @@ func TestSSOSignInRefusesInactiveAccountAndAudits(t *testing.T) {
 
 // Upstream error text goes to the log, never to the browser.
 func TestSSOErrorsAreNotEchoed(t *testing.T) {
+	t.Parallel()
 	_, st, cfg := setupTestServer(t)
 	broken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "upstream-secret-detail", http.StatusInternalServerError)
@@ -99,6 +102,7 @@ func TestSSOErrorsAreNotEchoed(t *testing.T) {
 // sibling subdomain cannot plant one; the unprefixed name is ignored. The callback deletes the
 // one-flow PKCE and nonce cookies.
 func TestSecureCookiesUseHostPrefix(t *testing.T) {
+	t.Parallel()
 	_, st, cfg := setupTestServer(t)
 	cfg.Security.CookieSecure = true
 	idp := newFakeIdP(t, cfg)
@@ -185,6 +189,7 @@ func sessionFrom(t *testing.T, w *httptest.ResponseRecorder) *http.Cookie {
 // longer signs in, so step-up (a recent sign-in) repeats password plus TOTP. Grants issued on
 // the password alone are revoked; disabling needs a valid code.
 func TestTOTPEnrolment(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srv, st, _ := setupTestServer(t)
 	const pass = "SuperSecretPass123!"
@@ -265,6 +270,7 @@ func TestTOTPEnrolment(t *testing.T) {
 // Every TOTP route needs a recent sign-in, and suite accounts keep their second factor in
 // KyIdentity.
 func TestTOTPRoutesNeedFreshLocalAdmin(t *testing.T) {
+	t.Parallel()
 	_, st, cfg := setupTestServer(t)
 	if err := st.Users().CreateUser(context.Background(), &store.User{
 		ID: "usr_sso", Username: "sso", Role: "admin", Status: "active", SSOProvider: "kyidentity", SSOSubject: "sub-sso",

@@ -15,6 +15,7 @@ import (
 // Suspending an org on one pod evicts that org's admitted guests on another: their sessions,
 // sockets and call seats all go, and another org's guest stays.
 func TestRevokeTenantEvictsGuestsOnEveryPod(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := openChatTestStore(t)
 	bus := &podBus{}

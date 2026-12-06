@@ -34,6 +34,7 @@ func pendingPairing(t *testing.T, st store.Store) string {
 // The poll secret is the credential pair/verify redeems for a session, so it must never travel
 // in a URL, where proxy and access logs keep it.
 func TestPairPollRefusesTheSecretInTheURL(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	secret := pendingPairing(t, st)
 
@@ -59,6 +60,7 @@ func TestPairPollRefusesTheSecretInTheURL(t *testing.T) {
 }
 
 func TestPairPollBodyIsStrict(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	secret := pendingPairing(t, st)
 	for _, body := range []string{`{"secret":"` + secret + `","x":1}`, `{"secret":"` + secret + `"}{}`, `not json`} {
@@ -82,6 +84,7 @@ func TestPairPollBodyIsStrict(t *testing.T) {
 
 // The signed-in browser polls with its session cookie, so the CSRF check applies.
 func TestPairPollFromASessionNeedsCSRF(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	secret := pendingPairing(t, st)
 	cookie := loginAs(t, srv, st, "alice", "admin")

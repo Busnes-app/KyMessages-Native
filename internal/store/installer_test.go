@@ -12,6 +12,7 @@ func messageBundle() applysetup.Common {
 	return applysetup.Common{Schema: applysetup.Schema, Service: "kymessage", SetupID: "12345678-1234-1234-1234-123456789abc", SSO: &applysetup.SSO{IssuerURL: "https://identity.example", ClientID: "message", ClientSecretFile: "/data/installer/client.secret", DirectorySecretFile: "/data/installer/directory.secret", RedirectURI: "https://message.example/api/sso/kyidentity/callback"}, Admins: []applysetup.Identity{{Issuer: "https://identity.example", Subject: "owner", Username: "owner-admin"}}, Everyday: []applysetup.Identity{{Issuer: "https://identity.example", Subject: "daily", Username: "everyday"}}}
 }
 func TestInstallerAtomicOwnershipAndDirectoryFence(t *testing.T) {
+	t.Parallel()
 	st := newTestStore(t)
 	ctx := context.Background()
 	b := messageBundle()
@@ -68,6 +69,7 @@ func TestInstallerAtomicOwnershipAndDirectoryFence(t *testing.T) {
 	}
 }
 func TestInstallerForeignCollisionRollsBack(t *testing.T) {
+	t.Parallel()
 	st := newTestStore(t)
 	ctx := context.Background()
 	b := messageBundle()
@@ -90,6 +92,7 @@ func TestInstallerForeignCollisionRollsBack(t *testing.T) {
 }
 
 func TestInstallerNativeWritersCannotChangeOwnedAuthority(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	b := messageBundle()
@@ -123,6 +126,7 @@ func TestInstallerNativeWritersCannotChangeOwnedAuthority(t *testing.T) {
 }
 
 func TestInstallerDirectoryPreservesMatrixDelete(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	b := messageBundle()
@@ -142,6 +146,7 @@ func TestInstallerDirectoryPreservesMatrixDelete(t *testing.T) {
 }
 
 func TestInstallerMFAResetFencesInFlightPairing(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	b := messageBundle()

@@ -38,11 +38,7 @@ type suiteEnv struct {
 
 func newSuiteEnv(t *testing.T, mode string) *suiteEnv {
 	t.Helper()
-	st, err := store.Open(context.Background(), testdb.Config(t))
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := openTestStore(t, testdb.Config(t))
 	cfg := &config.Config{
 		Server:     config.ServerConfig{AppName: "KyMessages", AppURL: suiteAppURL},
 		Database:   config.DatabaseConfig{DataDir: t.TempDir()},
@@ -139,6 +135,7 @@ func wantCode(t *testing.T, rec *httptest.ResponseRecorder, status int, code, wh
 }
 
 func TestSuiteChatMultiTenant(t *testing.T) {
+	t.Parallel()
 	e := newSuiteEnv(t, config.TenancyMulti)
 	alice := e.user("alice", "user", suiteOrgA)
 	bob := e.user("bob", "user", suiteOrgA)
@@ -191,6 +188,7 @@ func TestSuiteChatMultiTenant(t *testing.T) {
 }
 
 func TestSuiteChatSingleTenantWire(t *testing.T) {
+	t.Parallel()
 	e := newSuiteEnv(t, config.TenancySingle)
 	alice := e.user("alice", "user", "")
 	bob := e.user("bob", "user", "")
@@ -213,6 +211,7 @@ func TestSuiteChatSingleTenantWire(t *testing.T) {
 }
 
 func TestSuiteChatReplayAndSignatures(t *testing.T) {
+	t.Parallel()
 	e := newSuiteEnv(t, config.TenancySingle)
 	alice := e.user("alice", "user", "")
 	bob := e.user("bob", "user", "")
@@ -271,6 +270,7 @@ func TestSuiteChatReplayAndSignatures(t *testing.T) {
 }
 
 func TestSuiteChatRateLimitReleasesEvent(t *testing.T) {
+	t.Parallel()
 	e := newSuiteEnv(t, config.TenancySingle)
 	alice := e.user("alice", "user", "")
 	bob := e.user("bob", "user", "")
@@ -292,6 +292,7 @@ func TestSuiteChatRateLimitReleasesEvent(t *testing.T) {
 }
 
 func TestSuiteChatUnpaired(t *testing.T) {
+	t.Parallel()
 	e := newSuiteEnv(t, config.TenancySingle)
 	cfg := *e.cfg
 	cfg.KyPost, cfg.SSO = config.PairConfig{}, config.SSOConfig{}
@@ -300,6 +301,7 @@ func TestSuiteChatUnpaired(t *testing.T) {
 }
 
 func TestMeetingSyncReplayAndOrgRules(t *testing.T) {
+	t.Parallel()
 	meeting := func(org string) []byte {
 		m := map[string]any{"id": "ext-replay", "sub": "sub-alice", "issuer": suiteIssuer, "title": "Standup"}
 		if org != "" {

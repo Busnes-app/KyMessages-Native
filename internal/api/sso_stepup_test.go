@@ -29,6 +29,7 @@ import (
 // An IdP may silently reuse an old login, so an SSO session is only as fresh as the signed
 // auth_time. Old or missing auth_time must not pass backup step-up; a fresh one must.
 func TestSSOStepUpUsesSignedAuthTime(t *testing.T) {
+	t.Parallel()
 	_, st, cfg := setupTestServer(t)
 	if err := st.Users().CreateUser(context.Background(), &store.User{
 		ID: "usr_sso_admin", Username: "sso-admin", Role: "admin", Status: "active", SSOProvider: "kyidentity", SSOSubject: "sub-admin",
@@ -184,6 +185,7 @@ func (f *fakeIdP) completeSignIn(srv *api.Server, login *httptest.ResponseRecord
 // A KyIdentity sign-in whose username a local account holds is refused with 409 and audited; it
 // never signs in as, links to or alters the local account.
 func TestSSOSignInRefusesUsernameHeldByLocalAccount(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, st, cfg := setupTestServer(t)
 	local := &store.User{ID: "usr_local_admin", Username: "admin", PasswordHash: "hash", Role: "admin", Status: "active", SSOProvider: "local"}

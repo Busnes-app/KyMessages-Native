@@ -71,6 +71,7 @@ func seedGrants(t *testing.T, st store.Store) (roomID, callID, agentID string) {
 }
 
 func TestRestoreInvalidatesGrants(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	roomID, _, agentID := seedGrants(t, st)
@@ -156,6 +157,7 @@ func TestRestoreInvalidatesGrants(t *testing.T) {
 }
 
 func TestRestoreGrantInvalidationRollsBackWhenAuditFails(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "restore.db")
 	st, err := store.Open(ctx, config.DatabaseConfig{Driver: "sqlite", DSN: path})
@@ -202,6 +204,7 @@ func TestRestoreGrantInvalidationRollsBackWhenAuditFails(t *testing.T) {
 
 // A restored admitted guest session would let a guest removed after the backup back in.
 func TestRestoreInvalidatesGuestSessions(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	res, err := st.Chat().UpsertMeeting(ctx, store.UpsertMeetingParams{ID: "m", TenantID: store.DefaultTenantID, OrganizerSub: "s", Title: "T"})
@@ -233,6 +236,7 @@ func TestRestoreInvalidatesGuestSessions(t *testing.T) {
 // tenancy.mode, tenancy.staff_org_id, the default/staff/deleted org states, pool_seq
 // fences, and permanent erased_subjects tombstones.
 func TestRestoreInvalidatesTenancySyncAndPoolGrants(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "restore-tenancy.db")
 	st, err := store.Open(ctx, config.DatabaseConfig{Driver: "sqlite", DSN: dbPath})

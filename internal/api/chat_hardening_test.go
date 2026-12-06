@@ -10,6 +10,7 @@ import (
 )
 
 func TestChatInputHardening(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	defer srv.CloseChat()
 
@@ -68,6 +69,7 @@ func TestChatInputHardening(t *testing.T) {
 }
 
 func TestChatRoomActionsAreRateLimited(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	defer srv.CloseChat()
 	_, tok := createChatTestUser(t, st, "usr_rl_alice", "rl_alice", "user")

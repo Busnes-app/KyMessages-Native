@@ -6,6 +6,7 @@ import (
 )
 
 func TestTenantQuotaBoundary(t *testing.T) {
+	t.Parallel()
 	for _, body := range []string{"", "null", "[]", `{"unknown":1}`, `{"max_upload_bytes":null}`, `{"max_upload_bytes":0}`, `{"max_upload_bytes":1023}`, `{"max_upload_bytes":104857601}`, `{"max_upload_bytes":"2048"}`, `{"max_upload_bytes":1.5}`, `{"max_pending_user_bytes":-1}`, `{} {}`} {
 		if _, err := parseTenantQuotas(json.RawMessage(body)); err == nil {
 			t.Errorf("accepted %q", body)

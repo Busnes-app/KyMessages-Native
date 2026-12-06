@@ -25,6 +25,7 @@ func device(user, id, tenant string) *store.E2EEDevice {
 }
 
 func TestE2EEDevices(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	e2eeUser(t, st, "u-a")
@@ -69,6 +70,7 @@ func TestE2EEDevices(t *testing.T) {
 // An upload retried after its response was lost must not publish a key claimed in between:
 // its device spends the private half on the first session, so a second claimant would fail.
 func TestE2EERetriedUploadCannotRepublishAClaimedKey(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	e2eeUser(t, st, "u-a")
@@ -97,6 +99,7 @@ func TestE2EERetriedUploadCannotRepublishAClaimedKey(t *testing.T) {
 // A device rotates its fallback key and then an older upload is retried: the retired key must
 // not come back, because the device may no longer hold its private half.
 func TestE2EEStaleFallbackRetryCannotRestoreARetiredKey(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	e2eeUser(t, st, "u-a")
@@ -117,6 +120,7 @@ func TestE2EEStaleFallbackRetryCannotRestoreARetiredKey(t *testing.T) {
 
 // One-time keys are claimed at most once, even when several replicas claim at the same time.
 func TestE2EEOneTimeKeysClaimOnceAcrossReplicas(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testdb.Config(t)
 	a, err := store.Open(ctx, cfg)
@@ -212,6 +216,7 @@ func TestE2EEOneTimeKeysClaimOnceAcrossReplicas(t *testing.T) {
 }
 
 func TestE2EEToDeviceMailbox(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	e2eeUser(t, st, "u-a")
@@ -258,6 +263,7 @@ func TestE2EEToDeviceMailbox(t *testing.T) {
 
 // Concurrent uploads for one device cannot together pass the one-time key cap.
 func TestE2EEOneTimeKeyCapHoldsUnderConcurrentUploads(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testdb.Config(t)
 	a, err := store.Open(ctx, cfg)
@@ -299,6 +305,7 @@ func TestE2EEOneTimeKeyCapHoldsUnderConcurrentUploads(t *testing.T) {
 // Reviewer P2 on #78 (DB-H3): concurrent sends near the cap never store more than the cap, in
 // count or bytes; the check and the insert are one serialized transaction.
 func TestE2EEToDeviceCapHoldsUnderConcurrency(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	e2eeUser(t, st, "u-a")
@@ -341,6 +348,7 @@ func TestE2EEToDeviceCapHoldsUnderConcurrency(t *testing.T) {
 // Reviewer P2 on #78: stored content counts in bytes, so multibyte text cannot pass the byte cap
 // in sequential batches.
 func TestE2EEToDeviceByteCapCountsBytes(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	e2eeUser(t, st, "u-a")

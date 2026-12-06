@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Busnes-app/ky-primitives/password"
 	"github.com/Busnes-app/ky_server_base/internal/api"
 	"github.com/Busnes-app/ky_server_base/internal/auth"
 	"github.com/Busnes-app/ky_server_base/internal/crypto"
@@ -33,10 +32,7 @@ func postJSON(t *testing.T, srv *api.Server, path, peer string, body any) *httpt
 
 func createLocalUser(t *testing.T, st store.Store, id, username, role, pass string) {
 	t.Helper()
-	hash, err := password.Hash(pass)
-	if err != nil {
-		t.Fatal(err)
-	}
+	hash := cachedTestPasswordHash(t, pass)
 	if err := st.Users().CreateUser(context.Background(), &store.User{
 		ID: id, Username: username, PasswordHash: hash, Role: role, Status: "active", SSOProvider: "local",
 	}); err != nil {
@@ -47,6 +43,7 @@ func createLocalUser(t *testing.T, st store.Store, id, username, role, pass stri
 // A cross-site form can POST text/plain without a preflight. Routes that set session cookies
 // without a CSRF token must refuse it, so a victim is never signed into the attacker's account.
 func TestSessionMintingRoutesRefuseFormPosts(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	createLocalUser(t, st, "usr_atk", "attacker", "user", "AttackerPass123!")
 
@@ -69,6 +66,7 @@ func TestSessionMintingRoutesRefuseFormPosts(t *testing.T) {
 // The anonymous verify route issues a full session, so it must accept only the 24-byte QR
 // secret. A six-digit code was guessable inside the 90-second window.
 func TestPairVerifyAcceptsOnlyTheSecret(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	createLocalUser(t, st, "usr_boss", "boss", "admin", "BossPassword123!")
 	boss, err := st.Users().GetUserByID(context.Background(), "usr_boss")
@@ -102,6 +100,7 @@ func TestPairVerifyAcceptsOnlyTheSecret(t *testing.T) {
 // One IPv6 /64 is one client. Keying each /128 separately let a single subscriber mint a fresh
 // window for every request.
 func TestIPv6AddressesInOne64ShareAWindow(t *testing.T) {
+	t.Parallel()
 	srv, _, _ := setupTestServer(t)
 	body := map[string]string{"username": "nobody", "password": "WrongPass123!"}
 	for i := 1; i <= 20; i++ {
@@ -122,6 +121,7 @@ func TestIPv6AddressesInOne64ShareAWindow(t *testing.T) {
 // lock out the attacker, not the owner signing in from elsewhere. Guesses spread across many
 // addresses still meet the account-wide ceiling.
 func TestLoginLockoutIsPerClientAndCountsOnlyFailures(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	createLocalUser(t, st, "usr_admin", "admin", "admin", "RealAdminPass123!")
 	good := map[string]string{"username": "admin", "password": "RealAdminPass123!"}
@@ -159,9 +159,10 @@ func TestLoginLockoutIsPerClientAndCountsOnlyFailures(t *testing.T) {
 // Per-account windows must survive a flood of anonymous keys. Sharing one randomly evicted
 // map let a flood reset a victim's exhausted MFA counter.
 func TestAccountWindowSurvivesClientFlood(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	ctx := context.Background()
-	passHash, _ := password.Hash("SuperSecretPass123!")
+	passHash := cachedTestPasswordHash(t, "SuperSecretPass123!")
 	if err := st.Users().CreateUser(ctx, &store.User{
 		ID: "usr_carol", Username: "carol", PasswordHash: passHash, Role: "user", Status: "active", SSOProvider: "local",
 	}); err != nil {
@@ -194,6 +195,7 @@ func TestAccountWindowSurvivesClientFlood(t *testing.T) {
 
 // A solved challenge buys one login, not every login until it expires.
 func TestPoWSolutionIsSingleUse(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := setupTestServer(t)
 	cfg.Captcha.Provider = "pow"
 	createLocalUser(t, st, "usr_pow", "pow", "user", "PowUserPass123!")
@@ -222,6 +224,7 @@ func TestPoWSolutionIsSingleUse(t *testing.T) {
 // Password login resolves only local accounts: an SSO row whose name differs only in case must
 // not shadow the local administrator.
 func TestLoginIgnoresSSOCaseVariant(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	ctx := context.Background()
 	createLocalUser(t, st, "usr_admin", "admin", "admin", "RealAdminPass123!")

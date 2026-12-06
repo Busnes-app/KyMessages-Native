@@ -18,6 +18,7 @@ import (
 // The route must accept exactly what KyIdentity's dispatcher sends: a SCIM User body with
 // application/scim+json and syncauth headers, answering 200 so its outbox marks it done.
 func TestDirectoryWebhookRouteSpeaksKyIdentity(t *testing.T) {
+	t.Parallel()
 	_, st, cfg := setupTestServer(t)
 	cfg.SSO.KyIdentityHMACSecret = "4f1c2a9e8b7d6c5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e"
 	srv := api.NewServer(cfg, st)
@@ -54,6 +55,7 @@ func TestDirectoryWebhookRouteSpeaksKyIdentity(t *testing.T) {
 }
 
 func TestDirectoryWebhookWakesOffboarding(t *testing.T) {
+	t.Parallel()
 	_, st, cfg := setupTestServer(t)
 	cfg.SSO.KyIdentityHMACSecret = "4f1c2a9e8b7d6c5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e"
 	srv := api.NewServer(cfg, st)
@@ -92,6 +94,7 @@ func TestDirectoryWebhookWakesOffboarding(t *testing.T) {
 // the SPA fallback answered 200 with HTML, so a signed deactivation was "delivered" while the
 // account and its sessions stayed live. Unknown /api/ paths now fail with a JSON 404.
 func TestUnknownAPIPathIsNotAcknowledged(t *testing.T) {
+	t.Parallel()
 	_, st, cfg := setupTestServer(t)
 	cfg.SSO.KyIdentityHMACSecret = "4f1c2a9e8b7d6c5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e"
 	srv := api.NewServer(cfg, st)
@@ -121,6 +124,7 @@ func TestUnknownAPIPathIsNotAcknowledged(t *testing.T) {
 // KyIdentity fences a 500 as an uncertain write and stops delivering to the system, so a
 // username held by a local account must be a received, explained 409 instead.
 func TestDirectoryWebhookUsernameConflictIs409(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, st, cfg := setupTestServer(t)
 	cfg.SSO.KyIdentityHMACSecret = "4f1c2a9e8b7d6c5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e"

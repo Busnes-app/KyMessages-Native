@@ -18,6 +18,7 @@ import (
 )
 
 func TestCallErasureRetainsSFUCleanupAcrossOwnerFailure(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	fail := true
 	var deleted []string
@@ -108,6 +109,7 @@ func TestCallErasureRetainsSFUCleanupAcrossOwnerFailure(t *testing.T) {
 }
 
 func TestCallPurgeRetriesSFURoomAfterRowsDisappear(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	fail := true
 	lk := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

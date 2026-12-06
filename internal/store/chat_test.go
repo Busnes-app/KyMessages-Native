@@ -16,7 +16,9 @@ import (
 
 func openTestStore(t *testing.T) store.Store {
 	t.Helper()
-	st, err := store.Open(context.Background(), testdb.Config(t))
+	db := testdb.Config(t)
+	seedSQLiteTestStore(t, db)
+	st, err := store.Open(context.Background(), db)
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
@@ -25,6 +27,7 @@ func openTestStore(t *testing.T) store.Store {
 }
 
 func TestChatStoreDefaultTenantAndIsolation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := openTestStore(t)
 	chat := st.Chat()
@@ -62,6 +65,7 @@ func TestChatStoreDefaultTenantAndIsolation(t *testing.T) {
 }
 
 func TestChatStoreDMDeduplication(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := openTestStore(t)
 	chat := st.Chat()
@@ -81,6 +85,7 @@ func TestChatStoreDMDeduplication(t *testing.T) {
 }
 
 func TestChatStoreMessagesSeqIdempotencyPaginationAndReadCursor(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := openTestStore(t)
 	chat := st.Chat()
@@ -220,6 +225,7 @@ func TestChatStoreMessagesSeqIdempotencyPaginationAndReadCursor(t *testing.T) {
 }
 
 func TestChatStoreSearch(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := openTestStore(t)
 	chat := st.Chat()
@@ -255,6 +261,7 @@ func TestChatStoreSearch(t *testing.T) {
 }
 
 func TestChatStoreAttachments(t *testing.T) {
+	t.Parallel()
 	st := openTestStore(t)
 	ctx := context.Background()
 	chat := st.Chat()
@@ -376,6 +383,7 @@ func TestChatStoreAttachments(t *testing.T) {
 }
 
 func TestAttachmentQuotaAtomicConcurrencyAndReservationRelease(t *testing.T) {
+	t.Parallel()
 	st := openTestStore(t)
 	ctx := context.Background()
 	chat := st.Chat()
@@ -546,6 +554,7 @@ func TestAttachmentQuotaAtomicConcurrencyAndReservationRelease(t *testing.T) {
 // An edit never writes into a deleted message: deleted before, or concurrently, the row stays a
 // tombstone with no body and no kept envelope.
 func TestChatStoreEditNeverRevivesATombstone(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := openTestStore(t)
 	chat := st.Chat()
@@ -596,6 +605,7 @@ func TestChatStoreEditNeverRevivesATombstone(t *testing.T) {
 
 // Every edit moves edited_at forward, even within one millisecond, so clients order versions.
 func TestChatStoreEditsAreStrictlyOrdered(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := openTestStore(t)
 	chat := st.Chat()
@@ -623,6 +633,7 @@ func TestChatStoreEditsAreStrictlyOrdered(t *testing.T) {
 // An upload's intent goes with its commit; a sweep that leased it first makes the late commit
 // refuse, so no row ever names a blob being erased. Staged removals are queued with the row.
 func TestChatStoreUploadIntentsAndQueuedRemovals(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := openTestStore(t)
 	chat := st.Chat()

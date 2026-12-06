@@ -9,14 +9,28 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/store"
 	"github.com/Busnes-app/ky_server_base/internal/testdb"
 	"github.com/google/uuid"
 )
 
+func seedSQLiteTestStore(t *testing.T, db config.DatabaseConfig) {
+	t.Helper()
+	testdb.SeedSQLiteTemplate(t, db, func(dsn string) error {
+		s, err := store.Open(context.Background(), config.DatabaseConfig{Driver: "sqlite", DSN: dsn})
+		if err != nil {
+			return err
+		}
+		return s.Close()
+	})
+}
+
 func newTestStore(t *testing.T) store.Store {
 	t.Helper()
-	st, err := store.Open(context.Background(), testdb.Config(t))
+	db := testdb.Config(t)
+	seedSQLiteTestStore(t, db)
+	st, err := store.Open(context.Background(), db)
 	if err != nil {
 		t.Fatalf("failed to open test store: %v", err)
 	}
@@ -29,6 +43,7 @@ func newTestStore(t *testing.T) store.Store {
 }
 
 func TestUserStoreLifecycle(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 
@@ -111,6 +126,7 @@ func TestUserStoreLifecycle(t *testing.T) {
 }
 
 func TestSessionStoreLifecycle(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 
@@ -154,6 +170,7 @@ func TestSessionStoreLifecycle(t *testing.T) {
 }
 
 func TestDevicePairingLifecycle(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 
@@ -193,6 +210,7 @@ func TestDevicePairingLifecycle(t *testing.T) {
 }
 
 func TestGroupStoreAndMembers(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 
@@ -232,6 +250,7 @@ func TestGroupStoreAndMembers(t *testing.T) {
 }
 
 func TestAuditAndSettings(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 
@@ -263,6 +282,7 @@ func TestAuditAndSettings(t *testing.T) {
 }
 
 func TestSpendTOTPCounterRefusesReplay(t *testing.T) {
+	t.Parallel()
 	st := newTestStore(t)
 	ctx := context.Background()
 	u := &store.User{ID: "usr_t", Username: "t", Role: "user", Status: "active", SSOProvider: "local"}
@@ -346,6 +366,7 @@ func assertNoGrants(t *testing.T, st store.Store, userID string) {
 // Revoking a user's sessions must also revoke what would mint the next one: a pending MFA
 // challenge or device pairing outlived a SCIM deactivation or role change.
 func TestDeleteUserSessionsRevokesEveryGrant(t *testing.T) {
+	t.Parallel()
 	st := newTestStore(t)
 	if err := st.Users().CreateUser(context.Background(), &store.User{ID: "usr_g", Username: "g", PasswordHash: "h", Role: "admin", Status: "active", SSOProvider: "scim"}); err != nil {
 		t.Fatal(err)
@@ -367,6 +388,7 @@ func TestDeleteUserSessionsRevokesEveryGrant(t *testing.T) {
 
 // Enrolment only moves forward from the expected state; enabling revokes every earlier grant.
 func TestTOTPEnrolmentStates(t *testing.T) {
+	t.Parallel()
 	st := newTestStore(t)
 	ctx := context.Background()
 	for _, u := range []*store.User{
@@ -411,6 +433,7 @@ func TestTOTPEnrolmentStates(t *testing.T) {
 // A taken username is a typed error on both engines, from every path that writes one, and the
 // directory write leaves its event unspent.
 func TestUsernameTakenIsTyped(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	if err := st.Users().CreateUser(ctx, &store.User{ID: "usr_admin", Username: "admin", Role: "admin", Status: "active", SSOProvider: "local"}); err != nil {
@@ -440,6 +463,7 @@ func TestUsernameTakenIsTyped(t *testing.T) {
 }
 
 func TestDeleteSettingIsIdempotent(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 
@@ -454,6 +478,7 @@ func TestDeleteSettingIsIdempotent(t *testing.T) {
 }
 
 func TestDirectoryStatuses(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	mk := func(sub, status string, rev int64) *store.User {
@@ -489,6 +514,7 @@ func TestDirectoryStatuses(t *testing.T) {
 // Nothing makes a subject unique, so two rows for one subject must fail closed whichever
 // order the database returns them in.
 func TestDirectoryStatusesDuplicateSubjectFailsClosed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, order := range [][2]string{{"active", "inactive"}, {"inactive", "active"}} {
 		st := newTestStore(t)
@@ -511,6 +537,7 @@ func TestDirectoryStatusesDuplicateSubjectFailsClosed(t *testing.T) {
 // Kinds filter by literal action prefix: "admin.backupXrun" would match LIKE 'admin.backup_%'
 // because '_' is a wildcard there. Order is insertion order even when the clock runs back.
 func TestAuditListingFiltersByKindNewestFirst(t *testing.T) {
+	t.Parallel()
 	st := newTestStore(t)
 	ctx := context.Background()
 	now := time.Now().UTC()
