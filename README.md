@@ -168,6 +168,8 @@ Additional checks run by `.github/workflows/ci.yml`:
 
 Publishing a GitHub release `vX.Y.Z` triggers `.github/workflows/release-image.yml`, which verifies version consistency across `internal/config/config.go`, `web/package.json`, and `web/package-lock.json`, requires every CI job to have passed on the tagged commit, publishes and attests `:X.Y.Z`, and advances `:stable` for non-prerelease latest versions.
 
+When CI passes for a push to `main` and that commit is still `main`'s tip, `.github/workflows/publish-main.yml` also publishes it as an attested `ghcr.io/busnes-app/kymessages:<commit sha>`, the base of the hosted build; a commit overtaken while its CI ran gets no image. Those are not releases: operators pin `:X.Y.Z` or `:stable`.
+
 ## Container-local installer integration
 
 KyQuickStart configures KyMessages through `kymessages apply-setup`; see [docs/INSTALLER_SETUP.md](docs/INSTALLER_SETUP.md) for the `ky.product-setup/1` contract, protected credential files, and deployment gates.

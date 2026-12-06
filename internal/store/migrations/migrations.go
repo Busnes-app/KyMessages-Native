@@ -731,11 +731,11 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 			return fmt.Errorf("migration connection: %w", err)
 		}
 		defer conn.Close()
-		if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock(hashtext('kymessages:migrate:' || current_schema()))`); err != nil {
+		if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock(hashtext('kymessages:migrate'))`); err != nil {
 			return fmt.Errorf("migration lock: %w", err)
 		}
 		defer func() {
-			_, _ = conn.ExecContext(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock(hashtext('kymessages:migrate:' || current_schema()))`)
+			_, _ = conn.ExecContext(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock(hashtext('kymessages:migrate'))`)
 		}()
 		q = conn
 	}

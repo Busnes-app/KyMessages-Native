@@ -944,12 +944,23 @@ class Scenarios(unittest.TestCase):
     def sc_delisted_delayed_mail(self, env):
         return self.delisted(env, delayed=True)
 
-    # Extra mailbox-empty check beyond trust_scenarios.json's identity_conflict_across_batches.
+    # The security review's regressions (round 9).
+
+    def test_a_removal_a_later_batch_shows_wins(self):
+        env = Env()
+        self.addCleanup(env.close)
+        self.assertEqual(self.sc_removal_seen_late(env), {"d1_gets_key": True, "d2_gets_key": False})
+
     def test_an_identity_blocked_by_a_later_batch_gets_no_room_key(self):
         env = Env()
         self.addCleanup(env.close)
         self.assertEqual(self.sc_identity_conflict_across_batches(env), {"d1_gets_key": False, "bot_gets_key": False})
         self.assertEqual({k: v for k, v in env.server.mail.items() if v}, {})  # no room key to anyone
+
+    def test_fresh_mail_from_a_cross_signed_delisted_device_is_refused(self):
+        env = Env()
+        self.addCleanup(env.close)
+        self.assertEqual(self.sc_delisted_fresh_mail(env), {"sent": False, "readable": False})
 
 
 class Locking(unittest.TestCase):

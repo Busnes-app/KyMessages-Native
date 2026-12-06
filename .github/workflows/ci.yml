@@ -129,18 +129,24 @@ jobs:
         env:
           KY_TEST_POSTGRES_DSN: postgres://ci:ci@127.0.0.1:5432/ci_test?sslmode=disable
         run: |
+          set -euo pipefail
+          all_pkgs="$(go list -f '{{.ImportPath}} {{join .Imports " "}} {{join .TestImports " "}} {{join .XTestImports " "}}' ./...)"
+          dsn_files="$(git grep -l 'KY_TEST_POSTGRES_DSN' -- '*_test.go' || true)"
+          dsn_pkgs=""
+          if [ -n "$dsn_files" ]; then
+            dsn_dirs="$(printf '%s\n' "$dsn_files" | xargs -n1 dirname | sort -u)"
+            dsn_pkgs="$(printf '%s\n' "$dsn_dirs" | xargs -I{} go list "./{}")"
+          fi
           pkgs="$(
             {
-              go list -f '{{.ImportPath}} {{join .Imports " "}} {{join .TestImports " "}} {{join .XTestImports " "}}' ./... \
-                | awk '/internal\/testdb/ {print $1}'
-              git grep -l 'KY_TEST_POSTGRES_DSN' -- '*_test.go' \
-                | xargs -r -n1 dirname | sort -u \
-                | xargs -r -I{} go list "./{}"
+              printf '%s\n' "$all_pkgs" | awk '/internal\/testdb/ {print $1}'
+              if [ -n "$dsn_pkgs" ]; then printf '%s\n' "$dsn_pkgs"; fi
             } | sort -u
           )"
+          [ -n "$pkgs" ] || { echo "::error::no PostgreSQL test packages found" >&2; exit 1; }
           printf 'PostgreSQL test packages:\n%s\n' "$pkgs"
-          # Bound package/test concurrency so parallel per-schema migrations and teardowns
-          # stay well within PostgreSQL's default max_connections and max_locks_per_transaction.
+          # Bound package/test concurrency so parallel per-database migrations and teardowns
+          # stay well within PostgreSQL's default max_connections.
           # shellcheck disable=SC2086
           go test -race -p 2 -parallel 4 -timeout=30m -count=1 $pkgs
 

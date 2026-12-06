@@ -9,6 +9,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,7 +24,6 @@ var (
 	sqliteTemplateOnce  sync.Once
 	sqliteTemplateBytes []byte
 	sqliteTemplateErr   error
-	pgDropMu            sync.Mutex
 )
 
 // SeedSQLiteTemplate copies a once-migrated SQLite database into cfg.DSN before store.Open so
@@ -101,6 +101,11 @@ func Config(t *testing.T) config.DatabaseConfig {
 func postgresConfig(t *testing.T, dsn string) config.DatabaseConfig {
 	t.Helper()
 
+	u, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatalf("testdb: parse postgres dsn: %v", err)
+	}
+
 	// The "pgx" driver is registered by the store package, which every caller imports.
 	admin, err := sql.Open("pgx", dsn)
 	if err != nil {
@@ -109,29 +114,39 @@ func postgresConfig(t *testing.T, dsn string) config.DatabaseConfig {
 	admin.SetMaxOpenConns(1)
 	admin.SetMaxIdleConns(0)
 
-	schema := "t_" + strings.ReplaceAll(uuid.NewString(), "-", "")
-	if _, err := admin.ExecContext(context.Background(), "CREATE SCHEMA "+schema); err != nil {
+	// Each test gets its own PostgreSQL database so production's global migration
+	// advisory lock (per-database in PostgreSQL) never serializes parallel tests.
+	// Serialize CREATE DATABASE across concurrent test packages/goroutines via a
+	// test-only advisory lock on the admin connection so template1 is not contended.
+	dbName := "t_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	ctx := context.Background()
+	conn, err := admin.Conn(ctx)
+	if err != nil {
 		_ = admin.Close()
-		t.Fatalf("testdb: create schema %s: %v", schema, err)
+		t.Fatalf("testdb: admin conn: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock(hashtext('kymessages:testdb:create'))`); err != nil {
+		_ = conn.Close()
+		_ = admin.Close()
+		t.Fatalf("testdb: create lock: %v", err)
+	}
+	_, createErr := conn.ExecContext(ctx, "CREATE DATABASE "+dbName)
+	_, _ = conn.ExecContext(ctx, `SELECT pg_advisory_unlock(hashtext('kymessages:testdb:create'))`)
+	_ = conn.Close()
+	if createErr != nil {
+		_ = admin.Close()
+		t.Fatalf("testdb: create database %s: %v", dbName, createErr)
 	}
 
 	t.Cleanup(func() {
-		// Serialize DROP SCHEMA CASCADE so parallel tests do not exhaust
-		// PostgreSQL's shared lock table (max_locks_per_transaction).
-		pgDropMu.Lock()
-		_, _ = admin.ExecContext(context.Background(), "DROP SCHEMA "+schema+" CASCADE")
-		pgDropMu.Unlock()
+		_, _ = admin.ExecContext(context.Background(), "DROP DATABASE IF EXISTS "+dbName+" WITH (FORCE)")
 		_ = admin.Close()
 	})
 
-	sep := "?"
-	if strings.Contains(dsn, "?") {
-		sep = "&"
-	}
-
+	u.Path = "/" + dbName
 	return config.DatabaseConfig{
 		Driver:       "postgres",
-		DSN:          dsn + sep + "search_path=" + schema,
+		DSN:          u.String(),
 		MaxOpenConns: 5,
 		MaxIdleConns: 1,
 	}

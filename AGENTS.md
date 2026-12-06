@@ -241,7 +241,7 @@ When the user requests a durable behavior change, record it here or in the relev
 - Merge gate `Go build, vet & tests (SQLite)` requires every application CI job in `.github/workflows/ci.yml` to succeed on pull requests and merge-queue candidates.
 
 CI (`.github/workflows/ci.yml`) runs on every push and pull request:
-- `make lint` equivalent: gofmt, `go vet`, `go mod tidy`/`verify`, and `scripts/check-compose-proxy.sh`, and `scripts/check-release-required.sh` (every CI job is in the release workflow's `REQUIRED` list), and `scripts/check-build-tags.sh` (the `kye2e` and `kyhosted` tags only in the gate files and their tests; no build tags in release build inputs; the hosted gate vetted and tested; `-tags kye2e,kyhosted` does not compile), and `scripts/check-pqc-tls.sh` (no `CurvePreferences` in non-test Go code, no `tlsmlkem` overrides outside tests/docs, and `TestOutboundPQTLS` passes normally and under `GODEBUG=fips140=on`)
+- `make lint` equivalent: gofmt, `go vet`, `go mod tidy`/`verify`, and `scripts/check-compose-proxy.sh`, and `scripts/check-release-required.sh` (every CI job is in both publishers' `REQUIRED` lists), and `scripts/check-build-tags.sh` (the `kye2e` and `kyhosted` tags only in the gate files and their tests; no build tags in release build inputs; the hosted gate vetted and tested; `-tags kye2e,kyhosted` does not compile), and `scripts/check-pqc-tls.sh` (no `CurvePreferences` in non-test Go code, no `tlsmlkem` overrides outside tests/docs, and `TestOutboundPQTLS` passes normally and under `GODEBUG=fips140=on`)
 - `go test -race` with coverage on SQLite across `./...`, and `go test -race` against PostgreSQL 18 dynamically scoped to packages importing `internal/testdb` or referencing `KY_TEST_POSTGRES_DSN` (30-minute package budgets for the full API integration suite)
 - Bounded fuzzing (`go test -fuzz=… -fuzztime=Nx`, one step per target) of `FuzzClientIP`,
   `FuzzParseTrustedProxies`, `FuzzValidateName` and `FuzzNormalizePNG`; a crasher kept under
@@ -259,12 +259,18 @@ CI (`.github/workflows/ci.yml`) runs on every push and pull request:
 - Docker image build and container HTTP check; `scripts/check-release-build.sh` proves the image's binary has no `kye2e` or `kyhosted` tag and refuses a complete multi config (the release workflow runs it before pushing)
 - Chromium and Firefox regressions against the built server: production CSP/worker, themes, responsive layout, sign-in landing in chat with Settings reached from its rail, the Create channel modal, the chat modals and their teammate and search pickers by keyboard, proof-of-work sign-in on a second server, and the Health, Audit (with Directory & SCIM reached from it by keyboard), Overview, Backup and Settings branding (rename by keyboard, logo upload and resets) pages; these checks remain release gates.
 - Container builds use `npm ci`. CI builds/runs `kymessages:ci` and publishes nothing.
-  `.github/workflows/release-image.yml` is the only publisher: on a published release `vX.Y.Z`
+  `.github/workflows/release-image.yml` publishes the operator tags: on a published release `vX.Y.Z`
   it requires every version source (`internal/config/config.go`, `web/package.json`, both
   `web/package-lock.json` entries) to equal X.Y.Z and every ci.yml job, by name, to have passed
   on the tagged commit, then pushes `:X.Y.Z` (SBOM, provenance), attests and verifies it, and
-  moves `:stable` only forward and never to a prerelease. A new ci.yml job joins its `REQUIRED`
-  list; its action pins match KyPulse's. Keep the deployed identity gates explicit.
+  moves `:stable` only forward and never to a prerelease. `.github/workflows/publish-main.yml`
+  runs when ci.yml completes for a push to `main` and publishes `:<40-char commit sha>` (the
+  hosted build's base, ky-kubernetes `docs/HOSTED-BUILD.md`) only if that commit is still main's tip,
+  every ci.yml job passed on it by name and the tag does not exist yet (never overwritten); it runs
+  `check-release-build.sh` before pushing, then attests and verifies with `--signer-workflow` that
+  workflow, `--source-ref refs/heads/main` and `--source-digest <sha>`. It moves no other tag.
+  A new ci.yml job joins both workflows' `REQUIRED` lists; their action pins match KyPulse's.
+  Keep the deployed identity gates explicit.
 
 `make lint` and `make ci` need docker compose v2.24 or later and jq for
 the compose checks. Run the same checks locally with `make ci` (`tidy-check lint test-race test-web smoke`); add `make test-postgres` when a Postgres instance is available.

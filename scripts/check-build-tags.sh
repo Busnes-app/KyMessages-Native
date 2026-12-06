@@ -13,7 +13,7 @@ bad=$(git grep -l -e kye2e -e kyhosted -- . | grep -Ev "$allowed" || true)
 if [ -n "$bad" ]; then
   echo "kye2e or kyhosted outside the gate files and checks:" >&2; echo "$bad" >&2; exit 1
 fi
-mapfile -t release < <(git ls-files 'Dockerfile*' '*/Dockerfile*' Makefile 'docker-compose*.yml' .github/workflows/release-image.yml)
+mapfile -t release < <(git ls-files 'Dockerfile*' '*/Dockerfile*' Makefile 'docker-compose*.yml' .github/workflows/release-image.yml .github/workflows/publish-main.yml)
 [ "${#release[@]}" -gt 0 ] || { echo "no release build inputs found" >&2; exit 1; }
 if hits=$(git grep -nE -e '(^|[^[:alnum:]_-])--?tags|kye2e|kyhosted|GOFLAGS' -- "${release[@]}"); then
   echo "build tags in a release build input:" >&2; echo "$hits" >&2; exit 1

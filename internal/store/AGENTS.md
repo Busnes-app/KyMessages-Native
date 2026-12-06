@@ -127,10 +127,9 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   the master row on PostgreSQL. `ConsumePairing` is one `DELETE … RETURNING`.
   All four cascade from `users`; restore deletes pairings and keeps the rest.
 - `store.Open(ctx, cfg)` initializes and auto-migrates the configured database backend. On
-  PostgreSQL `migrations.Run` holds `pg_advisory_lock(hashtext('kymessages:migrate:' || current_schema()))` on one
+  PostgreSQL `migrations.Run` holds `pg_advisory_lock(hashtext('kymessages:migrate'))` on one
   connection for the whole run and reads `schema_migrations` under it, so replicas starting
-  together apply each migration once (`TestConcurrentRunsAllSucceed`) while isolated per-schema
-  test databases migrate concurrently. SQLite takes no lock.
+  together apply each migration once (`TestConcurrentRunsAllSucceed`). SQLite takes no lock.
 - E2EE owns migrations 53–54 after merged webhook removal 52; tenancy starts at 55.
   Migration 55 adds `job_leases (name, holder, expires_at)`. `AcquireLease(name, holder, ttl)`
   is one conditional upsert that wins only when the lease is free, expired or already the
