@@ -48,12 +48,13 @@ export function parseUser(v: unknown): SessionUser {
   };
 }
 
-export interface SiteSettings { app_name: string; chat_url: string; db_driver?: string; sign_in_mode?: 'hosted' | 'email' }
+export interface SiteSettings { app_name: string; chat_url: string; db_driver?: string; version?: string; sign_in_mode?: 'hosted' | 'email' }
 /** The /api/settings fields the shell uses; the rest is tiered by role and not read here. */
 export function parseSettings(v: unknown): SiteSettings {
   const o = obj(v);
   return {
     app_name: str(o.app_name), chat_url: opt(o.chat_url, str) ?? '', db_driver: opt(o.db_driver, (d) => str(d, 32)),
+    version: opt(o.version, (d) => str(d, 64)),
     sign_in_mode: opt(o.sign_in_mode, (m) => oneOf(m, ['hosted', 'email'])),
   };
 }

@@ -98,7 +98,7 @@ func (c *chatStore) EnsureTenant(ctx context.Context, tenantID string) (*Tenant,
 	t := &Tenant{
 		ID:          tenantID,
 		Slug:        tenantID,
-		DisplayName: tenantID,
+		DisplayName: "",
 		Plan:        "business",
 		Status:      TenantStatusActive,
 		P2PPolicy:   P2PPolicyHybrid,
@@ -137,6 +137,12 @@ func (c *chatStore) GetTenant(ctx context.Context, tenantID string) (*Tenant, er
 	}
 	t.GuestForceSFU = guestForce != 0
 	return &t, nil
+}
+
+func (c *chatStore) SetTenantDisplayName(ctx context.Context, tenantID, displayName string) error {
+	tenantID = strings.TrimSpace(tenantID)
+	q := c.store.rebind(`UPDATE tenants SET display_name = ? WHERE id = ?`)
+	return oneRow(c.store.db.ExecContext(ctx, q, strings.TrimSpace(displayName), tenantID))
 }
 
 func (c *chatStore) SetTenantStatus(ctx context.Context, tenantID, status string) error {

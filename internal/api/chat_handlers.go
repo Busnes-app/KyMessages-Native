@@ -158,9 +158,13 @@ func (s *Server) handleChatBootstrap(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	tenantView := *tenant
+	if tenantView.ID != store.DefaultTenantID && humanOrgName(tenantView.DisplayName, tenantView.ID) == "" {
+		tenantView.DisplayName = ""
+	}
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"user":         user,
-		"tenant":       tenant,
+		"tenant":       &tenantView,
 		"rooms":        rooms,
 		"active_calls": activeCalls,
 		"rtc": map[string]any{

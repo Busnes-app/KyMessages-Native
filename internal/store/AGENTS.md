@@ -197,6 +197,7 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
 - `AttachmentQuotaLimits.ActiveUploader` (multi mode) makes `CommitAttachmentWithQuota` refuse
   (`ErrForbidden`) an uploader whose account no longer serves.
 - `PurgeOrphanAttachments` returns `BlobRef`s (tenant and key), and `AttachmentTenant` returns a blob key's org, because the multi-mode blob layout needs each blob's org.
+- `EnsureTenant` provisions a tenant row with an empty `display_name` (never copying the tenant UUID); `SetTenantDisplayName` records a human org name when supplied.
 - SQLite runs in WAL mode with foreign keys enabled.
 - PostgreSQL queries are rebound dynamically from standard positional parameters.
 - MFA challenges and device pairings are consumed with database state transitions that permit exactly one successful use.

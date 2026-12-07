@@ -18,6 +18,7 @@ type IdentityClaims struct {
 	Issuer            string `json:"-"`
 	Subject           string `json:"sub"`
 	OrgID             string `json:"org_id,omitempty"`
+	OrgName           string `json:"org_name,omitempty"`
 	Email             string `json:"email"`
 	Name              string `json:"name"`
 	PreferredUsername string `json:"preferred_username"`

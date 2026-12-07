@@ -213,6 +213,11 @@ func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request
 			fail(http.StatusForbidden, "Organization is suspended or inactive")
 			return
 		}
+		if orgName := humanOrgName(claims.OrgName, orgID); orgName != "" && orgName != tenant.DisplayName {
+			if err := s.store.Chat().SetTenantDisplayName(r.Context(), orgID, orgName); err != nil {
+				log.Printf("[SSO] failed to store org display name for %s: %v", orgID, err)
+			}
+		}
 	}
 	// Accounts are matched by subject only; a username never links to an existing account.
 	user, err := s.store.Users().GetUserBySSO(r.Context(), "kyidentity", claims.Subject)

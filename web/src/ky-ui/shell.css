@@ -472,7 +472,11 @@
   font-weight: 600;
   line-height: 1.5;
 }
-.ky-app-rail ul { display: flex; flex-wrap: wrap; gap: var(--ky-space-1); margin: 0; padding: 0 0 0 var(--ky-space-2); list-style: none; }
+/* Even rows: the fewest rows of at most five, spread evenly, so no row strands a lone tile
+   (6 is 3 + 3, 7 is 4 + 3, 11 is 4 + 4 + 3), for up to 20 links. Columns = ceil(n / ceil(n / 5)). */
+.ky-app-rail ul { --ky-rail-cols: 5; display: grid; grid-template-columns: repeat(var(--ky-rail-cols), max-content); gap: var(--ky-space-1); margin: 0; padding: 0 0 0 var(--ky-space-2); list-style: none; }
+.ky-app-rail ul:has(> li:nth-child(6):last-child) { --ky-rail-cols: 3; }
+.ky-app-rail ul:is(:has(> li:nth-child(7):last-child), :has(> li:nth-child(8):last-child), :has(> li:nth-child(11):last-child), :has(> li:nth-child(12):last-child), :has(> li:nth-child(16):last-child)) { --ky-rail-cols: 4; }
 .ky-app-rail a {
   box-sizing: border-box;
   display: grid;

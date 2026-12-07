@@ -179,6 +179,7 @@ func claimsFromIDToken(idToken *oidc.IDToken) (*IdentityClaims, error) {
 		Sub               string `json:"sub"`
 		SID               string `json:"sid"`
 		OrgID             string `json:"org_id"`
+		OrgName           string `json:"org_name"`
 		Email             string `json:"email"`
 		Name              string `json:"name"`
 		PreferredUsername string `json:"preferred_username"`
@@ -202,6 +203,7 @@ func claimsFromIDToken(idToken *oidc.IDToken) (*IdentityClaims, error) {
 		IssuedAt:          idToken.IssuedAt.Unix(),
 		Subject:           raw.Sub,
 		OrgID:             strings.TrimSpace(raw.OrgID),
+		OrgName:           strings.TrimSpace(raw.OrgName),
 		Email:             raw.Email,
 		Name:              raw.Name,
 		PreferredUsername: username,

@@ -25,7 +25,9 @@ import { announceSignOut, forgetSearchIndex, onSignOutElsewhere } from './chat/s
 import { abandonDevice, forgetCryptoStore, retireDevice } from './chat/e2ee';
 import { parseSettings, parseUser, type SessionUser, type SiteSettings } from './dto';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { AppRail, loadSuiteApps, type SuiteApp } from './components/AppRail';
 import { LegalFooter } from './components/LegalFooter';
+import { LicenseFooter } from './components/LicenseFooter';
 import { names } from './brand';
 
 function extractMeetToken(): string | null {
@@ -48,6 +50,7 @@ export const App: React.FC = () => {
   // after the next sign-in) when the session was revoked and can no longer delete it.
   const leave = useCallback(async (message: string, device: () => Promise<void>) => {
     setActiveCallSummary(null);
+    setSuiteApps([]);
     setManualHostedSignIn(true);
     setUser(null);
     // Both local stores go: the search index (readable history) and the device's keys.
@@ -64,6 +67,7 @@ export const App: React.FC = () => {
   const [loading, setLoading] = useState<boolean>(!meetToken);
   const [activeTab, setActiveTab] = useState<string>('chat');
   const [settings, setSettings] = useState<SiteSettings | null>(null);
+  const [suiteApps, setSuiteApps] = useState<SuiteApp[]>([]);
   const [activeCallSummary, setActiveCallSummary] = useState<ActiveCallSummary | null>(null);
 
   // A notification click names a room: show Chat on it from any page. A mounted Chat also
@@ -115,6 +119,18 @@ export const App: React.FC = () => {
 
     checkAuth();
   }, []);
+
+  useEffect(() => {
+    if (!user || user.must_change_password) {
+      setSuiteApps([]);
+      return;
+    }
+    let live = true;
+    void loadSuiteApps().then((apps) => {
+      if (live) setSuiteApps(apps);
+    });
+    return () => { live = false; };
+  }, [user]);
 
   // /api/settings returns more fields once authenticated, so re-read it after login.
   const loadSettings = async () => {
@@ -225,7 +241,7 @@ export const App: React.FC = () => {
   return (
     <>
       <div
-        className="app-shell app-shell-chat"
+        className="app-shell-chat"
         hidden={!isChatView}
         style={isChatView ? undefined : { display: 'none' }}
       >
@@ -236,81 +252,82 @@ export const App: React.FC = () => {
             <span>{error}</span>
           </div>
         )}
-        <main className="app-main">
-          <ErrorBoundary key="chat">
-            <Chat
-              appName={appName}
-              user={user}
-              isActive={isChatView}
-              onOpenSettings={() => setActiveTab('settings')}
-              onLogout={handleLogout}
-              onActiveCallChange={setActiveCallSummary}
-              onAuthRevoked={() => void leave('Your session ended. Sign in again to continue.', abandonDevice)}
-            />
-          </ErrorBoundary>
-        </main>
+        <ErrorBoundary key="chat">
+          <Chat
+            appName={appName}
+            appVersion={settings?.version}
+            user={user}
+            suiteApps={suiteApps}
+            isActive={isChatView}
+            onOpenSettings={() => setActiveTab('settings')}
+            onLogout={handleLogout}
+            onActiveCallChange={setActiveCallSummary}
+            onAuthRevoked={() => void leave('Your session ended. Sign in again to continue.', abandonDevice)}
+          />
+        </ErrorBoundary>
       </div>
 
       {!isChatView && (
-        <div className="app-shell">
-          <AppHeader
-            appName={appName}
-            activeTab={currentTab}
-            onTabChange={(t) => setActiveTab(t)}
-            user={user}
-            onLogout={handleLogout}
-          />
+        <div className="ky-legal-page">
+          <div className="ky-app">
+            <AppHeader
+              appName={appName}
+              appVersion={settings?.version}
+              activeTab={currentTab}
+              onTabChange={(t) => setActiveTab(t)}
+              user={user}
+              suiteApps={suiteApps}
+              onLogout={handleLogout}
+            />
 
-          <div className="app-content-col">
-            {activeCallSummary && (
-              <div className="ky-call-mini-bar" role="region" aria-label="Active call controls">
-                <span>
-                  In call in <strong>{activeCallSummary.roomName}</strong> ({activeCallSummary.participantCount})
-                </span>
-                <div className="ky-call-mini-actions">
-                  <button
-                    type="button"
-                    className={`ky-lobby-btn ${activeCallSummary.audio ? 'is-neutral' : 'is-deny'}`}
-                    aria-pressed={activeCallSummary.audio}
-                    aria-label="Microphone"
-                    title={activeCallSummary.audio ? 'Mute microphone' : 'Unmute microphone'}
-                    onClick={activeCallSummary.onToggleAudio}
-                  >
-                    {activeCallSummary.audio ? (
-                      <Mic size={12} aria-hidden="true" />
-                    ) : (
-                      <MicOff size={12} aria-hidden="true" />
-                    )}
-                    <span>{activeCallSummary.audio ? 'Mic' : 'Muted'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="ky-lobby-btn is-admit"
-                    onClick={() => {
-                      setActiveTab('chat');
-                      activeCallSummary.onReturn();
-                    }}
-                  >
-                    Return to call
-                  </button>
-                  <button
-                    type="button"
-                    className="ky-lobby-btn is-deny"
-                    onClick={activeCallSummary.onLeave}
-                  >
-                    Leave
-                  </button>
+            <main className="ky-content">
+              {activeCallSummary && (
+                <div className="ky-call-mini-bar" role="region" aria-label="Active call controls">
+                  <span>
+                    In call in <strong>{activeCallSummary.roomName}</strong> ({activeCallSummary.participantCount})
+                  </span>
+                  <div className="ky-call-mini-actions">
+                    <button
+                      type="button"
+                      className={`ky-lobby-btn ${activeCallSummary.audio ? 'is-neutral' : 'is-deny'}`}
+                      aria-pressed={activeCallSummary.audio}
+                      aria-label="Microphone"
+                      title={activeCallSummary.audio ? 'Mute microphone' : 'Unmute microphone'}
+                      onClick={activeCallSummary.onToggleAudio}
+                    >
+                      {activeCallSummary.audio ? (
+                        <Mic size={12} aria-hidden="true" />
+                      ) : (
+                        <MicOff size={12} aria-hidden="true" />
+                      )}
+                      <span>{activeCallSummary.audio ? 'Mic' : 'Muted'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="ky-lobby-btn is-admit"
+                      onClick={() => {
+                        setActiveTab('chat');
+                        activeCallSummary.onReturn();
+                      }}
+                    >
+                      Return to call
+                    </button>
+                    <button
+                      type="button"
+                      className="ky-lobby-btn is-deny"
+                      onClick={activeCallSummary.onLeave}
+                    >
+                      Leave
+                    </button>
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
 
-            {isAdmin && <ConfirmItsYou username={user.username} />}
-
-            <main className="app-main">
+              {isAdmin && <ConfirmItsYou username={user.username} />}
               {errorAlert}
               <ErrorBoundary key={currentTab}>
                 {!isAdmin && currentTab === 'settings' && (
-                  <div style={{ maxWidth: '720px', margin: '0 auto', padding: '32px 20px' }}>
+                  <div className="ky-settings-page">
                     <h1 style={{ fontSize: '22px', fontWeight: 700, marginBottom: '6px' }}>Preferences</h1>
                     <p style={{ color: 'var(--ink)', fontSize: '14px', marginBottom: '20px' }}>
                       Appearance and account details for {user.display_name || user.username}.
@@ -338,9 +355,12 @@ export const App: React.FC = () => {
                 {isAdmin && activeTab === 'settings' && <Settings settings={settings} onBrandingChanged={() => void loadSettings()} />}
                 {isAdmin && activeTab === 'settings' && <TwoFactorSetup />}
               </ErrorBoundary>
+              <LicenseFooter version={settings?.version} className="ky-content-foot">
+                <AppRail apps={suiteApps} />
+              </LicenseFooter>
             </main>
-            <LegalFooter />
           </div>
+          <LegalFooter />
         </div>
       )}
     </>

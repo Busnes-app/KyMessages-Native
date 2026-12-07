@@ -9,7 +9,6 @@ import {
   Hash,
   Loader2,
   Lock,
-  Menu,
   MessageSquarePlus,
   Mic,
   MicOff,
@@ -108,7 +107,10 @@ import { callCrypto, checkRoomIdentities, encryptionReadyFor, keyGeneration, key
 import { CallAudioLayer, CallStage } from '../components/chat/CallStage';
 import { HybridCallController, type HybridCallSnapshot } from '../rtc/hybridCall';
 import { framesSupported, UNSUPPORTED_BROWSER } from '../rtc/callE2EE';
-import { names } from '../brand';
+import { workspaceTitle } from '../brand';
+import { AppRail, type SuiteApp } from '../components/AppRail';
+import { LegalFooter } from '../components/LegalFooter';
+import { LicenseFooter } from '../components/LicenseFooter';
 
 export interface ActiveCallSummary {
   roomId: string;
@@ -122,7 +124,9 @@ export interface ActiveCallSummary {
 
 interface ChatProps {
   appName?: string;
+  appVersion?: string;
   user?: SessionUser | null;
+  suiteApps?: ReadonlyArray<SuiteApp>;
   isActive?: boolean;
   onOpenSettings?: () => void;
   onLogout?: () => void;
@@ -166,7 +170,9 @@ const E2EE_START_ERROR = 'Encryption could not start in this browser, so message
 
 export const Chat: React.FC<ChatProps> = ({
   appName,
+  appVersion,
   user,
+  suiteApps = [],
   isActive = true,
   onOpenSettings,
   onLogout,
@@ -195,7 +201,9 @@ export const Chat: React.FC<ChatProps> = ({
     const offRetry = onEncryptionPending(check);
     return () => { offKeys(); offRetry(); };
   }, [currentUser?.id]);
-  const [tenantName, setTenantName] = useState(names.chat);
+  const [tenantId, setTenantId] = useState('');
+  const [tenantName, setTenantName] = useState('');
+  const title = workspaceTitle(tenantName, tenantId, appName);
   const [rooms, setRooms] = useState<ChatRoomSummary[]>([]);
   const [directory, setDirectory] = useState<ChatDirectoryUser[]>([]);
   const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
@@ -1058,7 +1066,8 @@ export const Chat: React.FC<ChatProps> = ({
           if (!cancelled && !encryptionReadyFor(boot.user.id)) setBannerError(E2EE_START_ERROR);
         });
         setCurrentUser(boot.user);
-        setTenantName(boot.tenant.display_name || names.chat);
+        setTenantId(boot.tenant?.id || '');
+        setTenantName(boot.tenant?.display_name || '');
         setRooms(boot.rooms);
         setDirectory(users);
         setSfuAvailable(boot.rtc.sfu_available);
@@ -2016,7 +2025,7 @@ export const Chat: React.FC<ChatProps> = ({
         <img src="/app-icon.png" width={36} height={36} alt="" />
         <p style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem' }}>
           <Loader2 size={15} className="ky-spin" aria-hidden="true" />
-          <span>Connecting to {tenantName}…</span>
+          <span>Connecting to {title}…</span>
         </p>
       </div>
     );
@@ -2035,59 +2044,62 @@ export const Chat: React.FC<ChatProps> = ({
   }
 
   return (
-    <div className={drawerOpen && activeRoom ? 'chat-workspace has-drawer' : 'chat-workspace'}>
-      {/* Persistent remote audio layer so calls stay audible across room switches and Settings */}
-      {callSnap && <CallAudioLayer tiles={callSnap.tiles} />}
+    <div className="ky-legal-page ky-chat-page">
+      <div className={drawerOpen && activeRoom ? 'ky-app ky-app-chat has-drawer' : 'ky-app ky-app-chat'}>
+        {/* Persistent remote audio layer so calls stay audible across room switches and Settings */}
+        {callSnap && <CallAudioLayer tiles={callSnap.tiles} />}
 
-      {/* Single polite live region for incoming active-room messages */}
-      <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
-        {srAnnouncement}
-      </div>
+        {/* Single polite live region for incoming active-room messages */}
+        <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+          {srAnnouncement}
+        </div>
 
-      {/* Dismissible scrim for narrow-viewport rail and room drawer overlays */}
-      {(mobileRailOpen || (drawerOpen && activeRoom)) && (
-        <div
-          className={`chat-scrim${mobileRailOpen ? ' is-rail' : ''}${drawerOpen ? ' is-drawer' : ''}`}
-          aria-hidden="true"
-          onClick={() => {
-            setMobileRailOpen(false);
-            setDrawerOpen(false);
+        {/* Dismissible scrim for narrow-viewport room drawer overlay */}
+        {drawerOpen && activeRoom && (
+          <div
+            className="chat-scrim is-drawer"
+            aria-hidden="true"
+            onClick={() => setDrawerOpen(false)}
+          />
+        )}
+
+        <ChatSidebar
+          appName={appName}
+          appVersion={appVersion}
+          tenantId={tenantId}
+          tenantName={tenantName}
+          rooms={rooms}
+          activeRoomId={activeRoomId}
+          activeCalls={activeCalls}
+          lobbyByRoom={lobbyByRoom}
+          suiteApps={suiteApps}
+          wsStatus={wsStatus}
+          mobileOpen={mobileRailOpen}
+          user={user}
+          creatingMeeting={creatingMeeting}
+          pushState={pushState}
+          pushBusy={pushBusy}
+          onTogglePush={() => void handleTogglePush()}
+          roomTitles={roomTitles}
+          onToggleRoomTitles={() => {
+            const next = !roomTitles;
+            void setRoomTitlesInNotifications(next).then(() => setRoomTitles(next), () => setBannerError('Could not save the notification setting'));
           }}
+          onToggleMobile={() => setMobileRailOpen((o) => !o)}
+          onCloseMobile={() => setMobileRailOpen(false)}
+          onSelectRoom={(id) => setActiveRoomId(id)}
+          onOpenNewChannel={() => setModal('new-channel')}
+          onOpenNewDM={() => setModal('new-dm')}
+          onOpenSearch={() => setModal('search')}
+          onStartInstantMeeting={() => void handleStartInstantMeeting()}
+          onOpenSettings={onOpenSettings}
+          onLogout={onLogout}
         />
-      )}
 
-      <ChatSidebar
-        appName={appName}
-        tenantName={tenantName}
-        rooms={rooms}
-        activeRoomId={activeRoomId}
-        activeCalls={activeCalls}
-        lobbyByRoom={lobbyByRoom}
-        wsStatus={wsStatus}
-        mobileOpen={mobileRailOpen}
-        user={user}
-        creatingMeeting={creatingMeeting}
-        pushState={pushState}
-        pushBusy={pushBusy}
-        onTogglePush={() => void handleTogglePush()}
-        roomTitles={roomTitles}
-        onToggleRoomTitles={() => {
-          const next = !roomTitles;
-          void setRoomTitlesInNotifications(next).then(() => setRoomTitles(next), () => setBannerError('Could not save the notification setting'));
-        }}
-        onCloseMobile={() => setMobileRailOpen(false)}
-        onSelectRoom={(id) => setActiveRoomId(id)}
-        onOpenNewChannel={() => setModal('new-channel')}
-        onOpenNewDM={() => setModal('new-dm')}
-        onOpenSearch={() => setModal('search')}
-        onStartInstantMeeting={() => void handleStartInstantMeeting()}
-        onOpenSettings={onOpenSettings}
-        onLogout={onLogout}
-      />
-
-      <section
-        className={`chat-stage${dragActive ? ' is-drag-over' : ''}`}
-        aria-label="Conversation"
+        <main className="ky-content ky-chat-content">
+          <section
+            className={`chat-stage${dragActive ? ' is-drag-over' : ''}`}
+            aria-label="Conversation"
         onDragEnter={(e) => {
           if (!activeRoom || activeRoom.closed_at || !attachmentLimits.available) return;
           if (!Array.from(e.dataTransfer.types).includes('Files')) return;
@@ -2134,14 +2146,6 @@ export const Chat: React.FC<ChatProps> = ({
           <>
             <header className="chat-header">
               <div className="chat-header-main">
-                <button
-                  type="button"
-                  className="chat-icon-btn chat-mobile-menu"
-                  onClick={() => setMobileRailOpen(true)}
-                  aria-label="Open room list"
-                >
-                  <Menu size={18} />
-                </button>
                 <div className="chat-header-title-wrap">
                   <h1 className="chat-header-title">
                     {activeRoom.kind === 'dm' ? null : activeRoom.kind === 'meeting' ? (
@@ -2750,16 +2754,8 @@ export const Chat: React.FC<ChatProps> = ({
           <>
             <header className="chat-header">
               <div className="chat-header-main">
-                <button
-                  type="button"
-                  className="chat-icon-btn chat-mobile-menu"
-                  onClick={() => setMobileRailOpen(true)}
-                  aria-label="Open room list"
-                >
-                  <Menu size={18} />
-                </button>
                 <h1 className="chat-header-title">
-                  <span>{tenantName}</span>
+                  <span>{title}</span>
                 </h1>
               </div>
             </header>
@@ -2797,9 +2793,13 @@ export const Chat: React.FC<ChatProps> = ({
             </div>
           </>
         )}
-      </section>
+          </section>
+          <LicenseFooter version={appVersion} className="ky-content-foot">
+            <AppRail apps={suiteApps} />
+          </LicenseFooter>
+        </main>
 
-      {drawerOpen && activeRoom && (
+        {drawerOpen && activeRoom && (
         <RoomDetailsDrawer
           detail={roomDetail}
           loading={loadingDetail}
@@ -2889,6 +2889,8 @@ export const Chat: React.FC<ChatProps> = ({
           }
         />
       )}
+      </div>
+      {isActive && <LegalFooter />}
     </div>
   );
 };
