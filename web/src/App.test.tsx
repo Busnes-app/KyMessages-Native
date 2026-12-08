@@ -33,6 +33,7 @@ function stubServer(logout: () => Promise<Response>, me: unknown = { authenticat
       });
     }
     if (url === '/api/v1/users') return json({ users: [{ id: 'u_bob', username: 'bob', display_name: 'Bob' }] });
+    if (url === '/api/v1/suite/apps') return json({ apps: [] });
     if (url === '/api/auth/logout') return logout();
     return json({ error: 'not stubbed' }, 404);
   }));
@@ -133,12 +134,12 @@ it('catches a render failure in a page and keeps a message on screen', () => {
 it('opens preferences via the bottom settings gear and omits Pair Device', async () => {
   stubServer(async () => json({ logged_out: true }));
   render(<App />);
-  const gear = await screen.findByRole('button', { name: 'Settings' });
+  const gear = (await screen.findAllByRole('button', { name: 'Settings' }))[0];
   expect(screen.queryByRole('button', { name: /pair device/i })).toBeNull();
   fireEvent.click(gear);
   expect(await screen.findByRole('heading', { name: 'Preferences' })).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: /back to chat/i }));
-  expect(await screen.findByRole('button', { name: 'Settings' })).toBeTruthy();
+  expect((await screen.findAllByRole('button', { name: 'Settings' }))[0]).toBeTruthy();
 });
 
 it('drops the push subscription with the session when signing out from Settings', async () => {
@@ -150,7 +151,7 @@ it('drops the push subscription with the session when signing out from Settings'
     return stubbed(input, init);
   });
   render(<App />);
-  fireEvent.click(await screen.findByRole('button', { name: 'Settings' }));
+  fireEvent.click((await screen.findAllByRole('button', { name: 'Settings' }))[0]);
   await screen.findByRole('heading', { name: 'Preferences' });
   fireEvent.click(screen.getAllByRole('button', { name: 'Sign out' })[0]);
   expect(await screen.findByLabelText('Username')).toBeTruthy();
@@ -177,10 +178,10 @@ it('opens Chat on the room a notification click names, from another page', async
   }));
   stubServer(async () => json({ logged_out: true }));
   render(<App />);
-  fireEvent.click(await screen.findByRole('button', { name: 'Settings' }));
+  fireEvent.click((await screen.findAllByRole('button', { name: 'Settings' }))[0]);
   await screen.findByRole('heading', { name: 'Preferences' });
   for (const fn of listeners) fn(new MessageEvent('message', { data: { type: 'kymessages.navigate', roomId: 'rm 1' } }));
-  expect(await screen.findByRole('button', { name: 'Settings' })).toBeTruthy();
+  expect((await screen.findAllByRole('button', { name: 'Settings' }))[0]).toBeTruthy();
   expect(screen.queryByRole('heading', { name: 'Preferences' })).toBeNull();
   expect(window.location.hash).toBe('#room=rm%201');
 });
@@ -188,7 +189,7 @@ it('opens Chat on the room a notification click names, from another page', async
 it('clears the room hash when Chat gives way to Settings', async () => {
   stubServer(async () => json({ logged_out: true }));
   render(<App />);
-  const gear = await screen.findByRole('button', { name: 'Settings' });
+  const gear = (await screen.findAllByRole('button', { name: 'Settings' }))[0];
   window.history.replaceState(null, '', '/#room=rm_seen');
   fireEvent.click(gear);
   await screen.findByRole('heading', { name: 'Preferences' });

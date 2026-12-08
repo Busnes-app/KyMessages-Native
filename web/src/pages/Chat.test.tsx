@@ -1096,4 +1096,44 @@ describe('Native Chat page', () => {
       start.mockRestore();
     }
   });
+
+  it('never shows a raw tenant UUID in the sidebar or empty-state title bar and renders the ky-ui shell', async () => {
+    const uuid = '90c158cc-4789-4227-a4cf-3f87eda5c879';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === '/api/v1/bootstrap') {
+          return json({
+            user: { id: 'u_alice', username: 'alice', display_name: 'Alice Vance', role: 'user' },
+            tenant: { id: uuid, slug: uuid, display_name: uuid, plan: 'business' },
+            rooms: [],
+          });
+        }
+        if (url === '/api/v1/users') return json({ users: [] });
+        return json({ error: 'not stubbed' }, 404);
+      }),
+    );
+
+    const { container } = render(
+      <Chat
+        user={{ username: 'alice', display_name: 'Alice Vance', role: 'user', must_change_password: false }}
+        suiteApps={[
+          { id: 'kynotes', name: 'Notes', url: 'https://notes.example.test/' },
+          { id: 'kymessage', name: 'Chat', url: 'https://chat.example.test/' },
+        ]}
+        appVersion="0.4.3"
+      />,
+    );
+
+    await screen.findByRole('heading', { name: 'Start your workspace chat' });
+    expect(container.textContent).not.toContain(uuid);
+    expect(container.querySelector('.ky-app')).not.toBeNull();
+    expect(container.querySelector('.ky-sidebar .ky-brand')?.textContent).toBe('KyMessages');
+    expect(container.querySelector('h1.chat-header-title')?.textContent).toBe('KyMessages');
+    expect(container.querySelector('.ky-app-rail')).not.toBeNull();
+    expect(container.querySelector('.ky-user-name')?.textContent).toBe('Alice Vance');
+    expect(container.querySelector('.ky-license-link')).not.toBeNull();
+    expect(container.querySelector('.ky-legal-footer')).not.toBeNull();
+  });
 });

@@ -513,6 +513,7 @@ type ChatStore interface {
 	CreateTenant(ctx context.Context, t *Tenant) error
 	EnsureTenant(ctx context.Context, tenantID string) (*Tenant, error)
 	GetTenant(ctx context.Context, tenantID string) (*Tenant, error)
+	SetTenantDisplayName(ctx context.Context, tenantID, displayName string) error
 	SetTenantStatus(ctx context.Context, tenantID, status string) error
 	ApplyTenantLifecycle(ctx context.Context, tenantID, status string, revision int64) (bool, error)
 	HoldsSingleTenantData(ctx context.Context) (bool, error)

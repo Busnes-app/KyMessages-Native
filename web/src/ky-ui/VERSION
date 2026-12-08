@@ -1,10 +1,10 @@
 {
-  "version": "0.19.1",
+  "version": "0.19.2",
   "source": "https://github.com/Busnes-app/ky-ui",
   "files": {
     "tokens.css": "818d5e00db49b4cfb9d991ffb6f32fdcbc8bbfed70b4fe3b632073372ec32c2a",
     "navigation.css": "6f3bdb994c0fde683cec39213e847108ae4594f401ab5fa82bbeaa68a2e311b1",
-    "shell.css": "731d3ee724a8b9546ee47b55415463f8978a404e2cd95959f234a6bc6f18630a",
+    "shell.css": "3c4ad43408138eabaa9720365f49fd3199bf911963692bc0daed5d29c2385946",
     "appearance.css": "891ca83ec13d8f9d1d83e2707b14d0e6652150f90be46852e246e9e2c275be1c",
     "appearance-themes.css": "c328498d562c94dab05f1920fd90c6f44065d1d10f9a9b525d39fad426ce655c",
     "themes.js": "8b6d1f0659c09f391693914124a8b97c89730eb21e42db5b8422cf68b89aa906",

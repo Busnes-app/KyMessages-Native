@@ -57,6 +57,7 @@ type Server struct {
 	recovery         recoveryClient
 	kypost           *suitePair
 	kycal            *suitePair
+	suiteApps        suiteAppsCache
 	probeHTTP        *http.Client
 	mux              *http.ServeMux
 	cspHeader        string
@@ -558,6 +559,7 @@ func (s *Server) routes() {
 
 	// Native KyMessages v1 Chat & Real-Time API
 	s.mux.HandleFunc("GET /api/v1/bootstrap", s.requireAuthenticated(s.handleChatBootstrap))
+	s.mux.HandleFunc("GET /api/v1/suite/apps", s.requireAuthenticated(s.handleSuiteApps))
 	s.mux.HandleFunc("GET /api/v1/users", s.requireAuthenticated(s.handleChatListUsers))
 	s.mux.HandleFunc("GET /api/v1/rooms", s.requireAuthenticated(s.handleChatListRooms))
 	s.mux.HandleFunc("POST /api/v1/rooms", s.requireAuthenticated(s.handleChatCreateRoom))

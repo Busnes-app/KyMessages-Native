@@ -12,12 +12,16 @@ import {
 } from 'lucide-react';
 import type { SessionUser } from '../dto';
 import { names } from '../brand';
+import { AppRail, type SuiteApp } from './AppRail';
+import { LicenseFooter, UserBlock, userDisplayName, userRoleLabel } from './LicenseFooter';
 
 interface AppHeaderProps {
   appName: string;
+  appVersion?: string;
   activeTab: string;
   onTabChange: (tab: string) => void;
   user: SessionUser | null;
+  suiteApps?: ReadonlyArray<SuiteApp>;
   onLogout: () => void;
 }
 
@@ -40,33 +44,60 @@ export function navItemsFor(role: string) {
   return role === 'admin' ? adminSettingsItems : memberSettingsItems;
 }
 
-function userInitials(user: SessionUser): string {
-  const source = (user.display_name || user.username || '?').trim();
-  const parts = source.split(/\s+/).filter(Boolean);
-  if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
-  return source.slice(0, 2).toUpperCase();
-}
-
-export const AppHeader: React.FC<AppHeaderProps> = ({ appName, activeTab, onTabChange, user, onLogout }) => {
+export const AppHeader: React.FC<AppHeaderProps> = ({
+  appName,
+  appVersion,
+  activeTab,
+  onTabChange,
+  user,
+  suiteApps = [],
+  onLogout,
+}) => {
   const navItems = navItemsFor(user?.role ?? '');
+  const actions = (
+    <>
+      <button
+        type="button"
+        className="ky-icon-button"
+        onClick={() => onTabChange('chat')}
+        title="Close settings"
+        aria-label="Settings"
+        aria-current="page"
+      >
+        <SettingsIcon size={16} aria-hidden="true" />
+      </button>
+      <button
+        type="button"
+        className="ky-icon-button"
+        onClick={onLogout}
+        title="Sign out"
+        aria-label="Sign out"
+      >
+        <LogOut size={16} aria-hidden="true" />
+      </button>
+    </>
+  );
 
   return (
-    <header className="app-header">
-      <div className="app-brand">
-        <img src="/app-icon.png" width={28} height={28} alt="" />
-        <span>{appName || names.chat}</span>
+    <header className="ky-sidebar">
+      <div className="ky-mobile-head">
+        <div className="ky-brand app-brand">
+          <img src="/app-icon.png" width={28} height={28} alt="" />
+          <span>{appName || names.chat}</span>
+        </div>
+        {user && <div className="ky-mobile-actions">{actions}</div>}
       </div>
 
       <button
         type="button"
-        className="btn-secondary app-back-chat"
+        className="ky-nav-item app-back-chat"
         onClick={() => onTabChange('chat')}
       >
-        <ArrowLeft size={15} aria-hidden="true" />
+        <ArrowLeft size={16} aria-hidden="true" />
         <span>Back to Chat</span>
       </button>
 
-      <nav className="app-nav" aria-label="Settings and administration">
+      <nav className="ky-nav" aria-label="Settings and administration">
         {navItems.map((item) => {
           const Icon = item.icon;
           const active = activeTab === item.id;
@@ -75,7 +106,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({ appName, activeTab, onTabC
               key={item.id}
               type="button"
               onClick={() => onTabChange(item.id)}
-              className={active ? 'ky-nav-item active' : 'ky-nav-item'}
+              className="ky-nav-item"
               aria-current={active ? 'page' : undefined}
             >
               <Icon size={16} aria-hidden="true" />
@@ -85,37 +116,16 @@ export const AppHeader: React.FC<AppHeaderProps> = ({ appName, activeTab, onTabC
         })}
       </nav>
 
-      <div className="app-header-actions">
+      <div className="ky-sidebar-foot">
+        <AppRail apps={suiteApps} />
         {user && (
-          <div className="app-user">
-            <span className="app-user-avatar" aria-hidden="true">{userInitials(user)}</span>
-            <div className="app-user-copy">
-              <div className="app-user-name">{user.display_name || user.username}</div>
-              <div className="app-user-role">{user.role}</div>
-            </div>
-            <div className="app-user-buttons">
-              <button
-                type="button"
-                className="app-footer-icon active"
-                onClick={() => onTabChange('chat')}
-                title="Close settings"
-                aria-label="Settings"
-                aria-pressed="true"
-              >
-                <SettingsIcon size={16} />
-              </button>
-              <button
-                type="button"
-                className="app-footer-icon danger"
-                onClick={onLogout}
-                title="Sign out"
-                aria-label="Sign out"
-              >
-                <LogOut size={16} />
-              </button>
-            </div>
-          </div>
+          <UserBlock
+            name={userDisplayName(user)}
+            role={userRoleLabel(user.role)}
+            actions={actions}
+          />
         )}
+        <LicenseFooter version={appVersion} />
       </div>
     </header>
   );
