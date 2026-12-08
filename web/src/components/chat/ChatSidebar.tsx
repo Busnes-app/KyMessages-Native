@@ -224,19 +224,20 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
             <span title={brandTitle}>{brandTitle}</span>
           </div>
         </div>
-        {user && <div className="ky-mobile-actions">{accountActions}</div>}
-      </div>
-
-      {wsStatus === 'live' ? (
-        <span className="sr-only" aria-live="polite">{statusLabel(wsStatus)}</span>
-      ) : (
-        <div className="chat-conn-bar">
-          <span className={`chat-conn ${wsStatus}`} aria-live="polite" title={`Connection: ${statusLabel(wsStatus)}`}>
+        <div className="chat-rail-head-end">
+          <span
+            className={`chat-conn ${wsStatus}`}
+            aria-live="polite"
+            title={`Connection: ${statusLabel(wsStatus)}`}
+          >
             <span className="chat-conn-dot" aria-hidden="true" />
-            <span className="chat-conn-label">{statusLabel(wsStatus)}</span>
+            <span className={wsStatus === 'live' ? 'chat-conn-label sr-only' : 'chat-conn-label'}>
+              {statusLabel(wsStatus)}
+            </span>
           </span>
+          {user && <div className="ky-mobile-actions">{accountActions}</div>}
         </div>
-      )}
+      </div>
 
       <div className="chat-rail-body">
         <div className="chat-rail-actions">
@@ -447,9 +448,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
             )}
           </section>
         </nav>
-      </div>
 
-      <div className="ky-sidebar-foot">
         {showPush && pushState && (
           <div className="chat-push-row">
             <button
@@ -490,6 +489,9 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
             )}
           </div>
         )}
+      </div>
+
+      <div className="ky-sidebar-foot">
         <AppRail apps={suiteApps} />
         {user && (
           <UserBlock

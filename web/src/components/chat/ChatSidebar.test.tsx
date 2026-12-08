@@ -98,4 +98,29 @@ describe('ChatSidebar ky-ui shell and workspace title', () => {
     );
     expect(container.querySelector('.ky-brand')?.textContent).toBe('Acme Studio');
   });
+
+  it('keeps the Connection: Live indicator visible in the header and push controls inside the mobile drawer body', () => {
+    const { container } = render(
+      <ChatSidebar
+        {...baseProps}
+        tenantName="Acme Studio"
+        pushState={{ kind: 'enabled', endpoint: 'https://push.example.test/sub' }}
+        onTogglePush={vi.fn()}
+        roomTitles={true}
+        onToggleRoomTitles={vi.fn()}
+      />,
+    );
+
+    const conn = screen.getByTitle('Connection: Live');
+    expect(conn.classList.contains('chat-conn')).toBe(true);
+    expect(conn.classList.contains('sr-only')).toBe(false);
+    expect(conn.querySelector('.chat-conn-dot')).not.toBeNull();
+
+    const body = container.querySelector('.chat-rail-body');
+    const foot = container.querySelector('.ky-sidebar-foot');
+    expect(body?.querySelector('.chat-push-row')).not.toBeNull();
+    expect(foot?.querySelector('.chat-push-row')).toBeNull();
+    expect(body?.querySelector('button[aria-label="Disable desktop notifications"]')).not.toBeNull();
+    expect(body?.querySelector('button[aria-label="Show room names in notifications"]')).not.toBeNull();
+  });
 });
