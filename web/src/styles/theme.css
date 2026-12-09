@@ -301,7 +301,8 @@ dialog.modal-window::backdrop {
 }
 .animate-spin { animation: dr-spin 1s linear infinite; }
 
-.dr-page { max-width: 1080px; margin: 0 auto; padding: 32px 20px; }
+/* width: in the main column's flex layout, auto margins would size it to its content. */
+.dr-page { box-sizing: border-box; width: 100%; max-width: 1080px; margin: 0 auto; padding: 32px 20px; }
 .dr-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; }
 .dr-header h1 { font-size: 24px; font-weight: 700; }
 
