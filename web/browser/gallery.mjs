@@ -56,6 +56,12 @@ async function footerProblem(page) {
       lines: range.getClientRects().length,
       clipped: line.scrollWidth > line.clientWidth || line.scrollHeight > line.clientHeight,
       links: [...footer.querySelectorAll('a')].map((a) => [a.textContent, a.getAttribute('href'), a.target, a.rel]),
+      // In an app shell the footer is the last child of the main column, never under the sidebar.
+      shellOk: !document.querySelector('.ky-app') || (() => {
+        const side = document.querySelector('.ky-sidebar').getBoundingClientRect();
+        return footer.matches('.ky-content > .ky-legal-footer:last-child')
+          && (innerWidth > 720 ? box.left >= side.right - 1 : box.top >= side.bottom - 1);
+      })(),
       gapBelow: document.documentElement.scrollHeight - (box.bottom + scrollY),
       atBottom: box.bottom + scrollY >= innerHeight - 24,
       serverField: [...document.querySelectorAll('input, label')].some((n) => /server|address/i.test(`${n.getAttribute('placeholder') ?? ''} ${n.textContent} ${n.getAttribute('name') ?? ''}`) && !/email/i.test(`${n.textContent} ${n.getAttribute('type') ?? ''}`)),
@@ -67,6 +73,7 @@ async function footerProblem(page) {
   if (f.lines !== 1 || f.clipped) return `line wraps or clips (${f.lines} lines)`;
   if (JSON.stringify(f.links) !== JSON.stringify(links)) return `links ${JSON.stringify(f.links)}`;
   if (!f.atBottom || f.gapBelow > 24) return `not at the bottom (gap ${f.gapBelow})`;
+  if (!f.shellOk) return 'footer is not the last child of the main column';
   if (f.serverField) return 'a server address field shows';
   return null;
 }

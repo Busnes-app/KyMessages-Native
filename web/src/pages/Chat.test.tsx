@@ -1134,6 +1134,6 @@ describe('Native Chat page', () => {
     expect(container.querySelector('.ky-app-rail')).not.toBeNull();
     expect(container.querySelector('.ky-user-name')?.textContent).toBe('Alice Vance');
     expect(container.querySelector('.ky-license-link')).not.toBeNull();
-    expect(container.querySelector('.ky-legal-footer')).not.toBeNull();
+    expect(container.querySelector('.ky-app > .ky-content > .ky-legal-footer:last-child')).not.toBeNull();
   });
 });

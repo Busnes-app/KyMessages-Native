@@ -55,7 +55,7 @@ export const Settings: React.FC<SettingsProps> = ({ settings, onBrandingChanged 
   };
 
   return (
-    <div style={{ maxWidth: '1080px', margin: '0 auto', padding: '32px 20px' }}>
+    <div style={{ boxSizing: 'border-box', width: '100%', maxWidth: '1080px', margin: '0 auto', padding: '32px 20px' }}>
       <div style={{ marginBottom: '24px' }}>
         <h1 style={{ fontSize: '24px', fontWeight: 'bold', display: 'flex', alignItems: 'center', gap: '10px' }}>
           <SettingsIcon size={24} style={{ color: 'var(--accent)' }} />
