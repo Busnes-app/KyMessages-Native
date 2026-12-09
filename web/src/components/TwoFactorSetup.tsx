@@ -79,7 +79,7 @@ export const TwoFactorSetup: React.FC = () => {
     </label>
   );
   return (
-    <div style={{ maxWidth: '1080px', margin: '0 auto', padding: '0 20px 32px' }}>
+    <div style={{ boxSizing: 'border-box', width: '100%', maxWidth: '1080px', margin: '0 auto', padding: '0 20px 32px' }}>
       <section className="panel dr-section" aria-label="Account security">
         <div className="panel-header">
           <h3><KeyRound size={16} /> Account security</h3>

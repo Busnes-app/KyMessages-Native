@@ -505,7 +505,7 @@ dialog.modal-window::backdrop {
 .console-table td { padding: 10px 12px; border-bottom: 1px solid var(--line); color: var(--ink-strong); vertical-align: top; overflow-wrap: anywhere; }
 
 /* Operator evidence is a readable summary; everyday chat keeps its own entry. */
-.operator-overview { max-width: 1200px; margin: 0 auto; padding: 36px 32px; }
+.operator-overview { box-sizing: border-box; width: 100%; max-width: 1200px; margin: 0 auto; padding: 36px 32px; }
 .operator-heading { margin-bottom: 20px; }
 .operator-heading h1 { font-size: 28px; line-height: 1.2; letter-spacing: -.025em; margin-bottom: 10px; }
 .operator-heading p { color: var(--ink); font-size: 14px; overflow-wrap: anywhere; }
