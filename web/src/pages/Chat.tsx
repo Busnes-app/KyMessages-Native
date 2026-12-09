@@ -2797,6 +2797,7 @@ export const Chat: React.FC<ChatProps> = ({
           <LicenseFooter version={appVersion} className="ky-content-foot">
             <AppRail apps={suiteApps} />
           </LicenseFooter>
+          {isActive && <LegalFooter />}
         </main>
 
         {drawerOpen && activeRoom && (
@@ -2890,7 +2891,6 @@ export const Chat: React.FC<ChatProps> = ({
         />
       )}
       </div>
-      {isActive && <LegalFooter />}
     </div>
   );
 };

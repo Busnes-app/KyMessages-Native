@@ -529,3 +529,11 @@ dialog.modal-window::backdrop {
 .member-home-intro { color: var(--ink); max-width: 50ch; }
 @media (max-width: 1000px) { .operator-row { grid-template-columns: minmax(0, 1fr) auto; gap: 12px 20px; } .operator-row p { grid-column: 1; } .operator-row button { grid-column: 2; grid-row: 1 / 3; } }
 @media (max-width: 600px) { .operator-overview { padding: 24px 16px; } .operator-row { grid-template-columns: minmax(0, 1fr); padding-block: 22px; } .operator-row button { grid-column: 1; grid-row: auto; justify-self: start; } .member-home { width: calc(100% - 32px); margin-block: 24px; padding: 24px; } }
+
+/* Legal footer: last child of the main column, at its bottom when content is short (ky-ui 0.19.3 shell.css; drop on the next sync). */
+.ky-content:has(> .ky-legal-footer) { display: flex; flex-direction: column; padding-bottom: 0; }
+.ky-content > .ky-legal-footer { margin-block-start: auto; }
+@media (max-width: 720px) {
+  .ky-app:has(> .ky-content > .ky-legal-footer) { display: flex; flex-direction: column; min-height: 100dvh; }
+  .ky-app > .ky-content:has(> .ky-legal-footer) { flex: 1; }
+}

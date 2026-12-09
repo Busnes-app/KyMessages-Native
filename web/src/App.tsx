@@ -268,8 +268,7 @@ export const App: React.FC = () => {
       </div>
 
       {!isChatView && (
-        <div className="ky-legal-page">
-          <div className="ky-app">
+        <div className="ky-app">
             <AppHeader
               appName={appName}
               appVersion={settings?.version}
@@ -358,10 +357,9 @@ export const App: React.FC = () => {
               <LicenseFooter version={settings?.version} className="ky-content-foot">
                 <AppRail apps={suiteApps} />
               </LicenseFooter>
+              <LegalFooter />
             </main>
           </div>
-          <LegalFooter />
-        </div>
       )}
     </>
   );
