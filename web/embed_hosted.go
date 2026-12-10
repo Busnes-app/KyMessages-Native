@@ -20,4 +20,4 @@ const distDir = "hosted/dist"
 const integrityPolicy = "blocked-destinations=(script)"
 
 // WorkerSrc is added to the CSP: the inlined call workers (src/rtc/workers.inline.ts) start from blob: URLs.
-const WorkerSrc = "; worker-src blob:"
+const WorkerSrc = "; worker-src 'self' blob:"

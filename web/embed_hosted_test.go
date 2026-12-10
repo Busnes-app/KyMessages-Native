@@ -60,7 +60,8 @@ func TestHostedBuildHasNoUnhashedCode(t *testing.T) {
 			t.Errorf("unhashed script file %s", e.Name())
 		}
 	}
-	if !strings.Contains(WorkerSrc, "blob:") || strings.Contains(WorkerSrc, "'self'") {
+	// 'self' keeps /sw.js (the service worker) registrable; worker-src governs it too.
+	if WorkerSrc != "; worker-src 'self' blob:" {
 		t.Errorf("WorkerSrc = %q", WorkerSrc)
 	}
 }
