@@ -1,6 +1,7 @@
 /// <reference types="vitest/config" />
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
+import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -20,8 +21,26 @@ const staticBrand = (): Plugin => ({
   },
 });
 
+// The hosted build is served with `Integrity-Policy: blocked-destinations=(script)` (web/embed_hosted.go),
+// so every script the page loads needs SRI. The hash is of the file as written, after minifying;
+// dynamic imports are inlined below, so the one entry script is the only one fetched.
+const hostedSRI = (): Plugin => ({
+  name: 'ky-sri',
+  apply: 'build',
+  writeBundle({ dir = 'dist' }) {
+    const path = join(dir, 'index.html');
+    const html = readFileSync(path, 'utf8').replace(/<script\b[^>]*>/g, (tag) => {
+      const src = /\ssrc="\/([^"]+)"/.exec(tag)?.[1];
+      if (!src || tag.includes(' integrity=')) throw new Error(`SRI: unexpected ${tag}`);
+      return tag.replace(/>$/, ` integrity="sha384-${createHash('sha384').update(readFileSync(join(dir, src))).digest('base64')}">`);
+    });
+    if (/<link\b[^>]*modulepreload/.test(html) || !html.includes(' integrity="')) throw new Error('SRI: hosted index.html has a preload or no script hash');
+    writeFileSync(path, html);
+  },
+});
+
 export default defineConfig({
-  plugins: [react(), staticBrand()],
+  plugins: [react(), staticBrand(), ...(suffix ? [hostedSRI()] : [])],
   define: { __KY_BRAND__: JSON.stringify(profile) },
   resolve: { alias: suffix ? [{ find: /^(.*\/ky-ui\/brand(?:-build)?)\.json$/, replacement: `$1${suffix}.json` }] : [] },
   server: {
@@ -40,12 +59,15 @@ export default defineConfig({
     chunkSizeWarningLimit: 650,
     rollupOptions: {
       output: {
-        // Split stable UI dependencies out of the E3 application chunk.
-        manualChunks: {
-          react: ['react', 'react-dom/client'],
-          'chat-controls': ['@base-ui/react'],
-          qrcode: ['qrcode'],
-        },
+        // Split stable UI dependencies out of the E3 application chunk. The hosted build keeps one
+        // entry chunk instead: a dynamic import cannot carry SRI under its Integrity-Policy.
+        ...(suffix ? { inlineDynamicImports: true } : {
+          manualChunks: {
+            react: ['react', 'react-dom/client'],
+            'chat-controls': ['@base-ui/react'],
+            qrcode: ['qrcode'],
+          },
+        }),
       },
     },
   },

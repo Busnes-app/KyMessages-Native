@@ -2,8 +2,9 @@ import build from '../ky-ui/brand-build.json';
 
 // The operator line and legal links every Ky app shows, from the build's vendored ky-ui brand
 // profile (brand-build-krotri.json when vite.config.ts selects Krotri); never typed here. Styles
-// are ky-ui shell.css's .ky-legal-* rules.
-const brand: Pick<typeof build, 'strings'> & { legal?: { eula: string; privacy: string } } = build;
+// are ky-ui shell.css's .ky-legal-* rules. The hosted (Krotri) build, where the server also serves
+// the key pages' code, adds the "Code not verified" notice to every page that shows this footer.
+const brand: Pick<typeof build, 'strings' | 'suite'> & { legal?: { eula: string; privacy: string } } = build;
 
 export function LegalFooter() {
   return (
@@ -14,6 +15,7 @@ export function LegalFooter() {
         <a href={brand.legal.privacy} target="_blank" rel="noopener noreferrer">Privacy Policy</a>
       </div>}
       <p className="ky-legal-line">{brand.strings.operatorLine}</p>
+      {brand.legal && <p className="ky-legal-line" role="note">{`Code not verified: you're trusting ${brand.suite}'s server for this page.`}</p>}
     </footer>
   );
 }

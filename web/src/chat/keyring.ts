@@ -9,7 +9,7 @@ import {
   type HandoffBinding, type KeyringErrorCode, type KeyringStore, type RawFragment, type XWingAdapter,
 } from '../ky-ui/keyring';
 import { secureFetch } from '../api';
-import { ensurePQC } from '../pqc/index';
+import { loadPQC } from '../pqc/index';
 import { names } from '../brand';
 import type { KeyringWrapSecrets } from '../crypto/identity';
 
@@ -59,7 +59,8 @@ const toB64 = (bytes: Uint8Array): string => btoa(String.fromCharCode(...bytes))
 // A failed call returns {error} rather than throwing.
 type Shared = { xwingGenerate(): { seed: Uint8Array; publicKey: Uint8Array; error?: string }; xwingOpen(seed: Uint8Array, info: Uint8Array, aad: Uint8Array, packet: Uint8Array): Uint8Array & { error?: string } };
 async function shared(): Promise<Shared> {
-  await ensurePQC();
+  // Sign-in starts before anything else has loaded the module, so load it here (idempotent).
+  await loadPQC();
   const s: unknown = Reflect.get(globalThis, 'pqwasm');
   if (typeof s !== 'object' || s === null || !('xwingGenerate' in s) || !('xwingOpen' in s)) throw new KeyringUnavailable();
   return s as Shared;

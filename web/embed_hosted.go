@@ -14,3 +14,7 @@ var distFS embed.FS
 var brandJSON []byte
 
 const distDir = "hosted/dist"
+
+// integrityPolicy makes the browser refuse any script without SRI; the hosted build's entry
+// script carries it (vite.config.ts, ky-sri) and nothing else loads as a script.
+const integrityPolicy = "blocked-destinations=(script)"

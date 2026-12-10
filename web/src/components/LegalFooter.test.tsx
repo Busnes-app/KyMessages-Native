@@ -19,9 +19,11 @@ describe('LegalFooter', () => {
       if (profile === 'Krotri') {
         expect(html).toContain(`<a href="${krotri.legal.eula}" target="_blank" rel="noopener noreferrer">EULA</a>`);
         expect(html).toContain(`<a href="${krotri.legal.privacy}" target="_blank" rel="noopener noreferrer">Privacy Policy</a>`);
+        expect(html).toContain(`<p class="ky-legal-line" role="note">Code not verified: you&#x27;re trusting Krotri&#x27;s server for this page.</p>`);
         expect(html.indexOf('ky-legal-links')).toBeLessThan(html.indexOf('ky-legal-line'));
       } else {
         expect(html).not.toContain('<a ');
+        expect(html).not.toContain('Code not verified');
         expect(html).not.toContain('krotri.com');
       }
     });

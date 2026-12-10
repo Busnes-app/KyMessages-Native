@@ -2,7 +2,19 @@
 
 package web
 
-import "testing"
+import (
+	"net/http/httptest"
+	"testing"
+)
 
 // A public build serves only the Ky brand.
 func TestPublicBuildServesKy(t *testing.T) { servedBrand(t, "KyMessages", "Krotri") }
+
+// The public build keeps its chunked scripts, so it sends no Integrity-Policy.
+func TestPublicBuildSendsNoIntegrityPolicy(t *testing.T) {
+	rec := httptest.NewRecorder()
+	Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
+	if got := rec.Header().Get("Integrity-Policy"); got != "" {
+		t.Errorf("Integrity-Policy = %q", got)
+	}
+}
