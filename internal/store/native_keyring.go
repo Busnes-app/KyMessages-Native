@@ -1,0 +1,223 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"net/netip"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	// DefaultMaxNativeFlows caps unexpired pending rows in sso_native_flows before fair eviction.
+	DefaultMaxNativeFlows = 10000
+
+	// NativeFlowMinEvictAge protects fresh pending flows from eviction under load.
+	NativeFlowMinEvictAge = 60 * time.Second
+
+	// RevocationTombstoneTTL retains revoked session hashes so native clients distinguish
+	// explicit/back-channel revocation from expiry without exposing unknown-token oracles.
+	RevocationTombstoneTTL = 30 * 24 * time.Hour
+
+	nativeLeafQuota  = 100
+	nativeV6MidQuota = 400
+	nativeV6AggQuota = 1000
+	nativeV4AggQuota = 500
+	nativeLeafFair   = 2
+	nativeV6MidFair  = 8
+	nativeV6AggFair  = 20
+	nativeV4AggFair  = 10
+)
+
+var nativeFlowMaxRowsOverride atomic.Int64
+
+// SetNativeFlowMaxRowsForTest overrides DefaultMaxNativeFlows for unit tests. Pass <= 0 to reset.
+func SetNativeFlowMaxRowsForTest(n int) {
+	nativeFlowMaxRowsOverride.Store(int64(n))
+}
+
+func maxNativeFlows() int {
+	if v := nativeFlowMaxRowsOverride.Load(); v > 0 {
+		return int(v)
+	}
+	return DefaultMaxNativeFlows
+}
+
+// NativeFlow stores one pending Android OIDC + keyring_pk authorization flow.
+type NativeFlow struct {
+	State         string
+	Nonce         string
+	CodeChallenge string
+	KeyringPKHash string
+	RedirectURI   string
+	PrefixLeaf    string
+	PrefixMid     string
+	PrefixAgg     string
+	CreatedAt     int64
+	ExpiresAt     int64
+}
+
+// NativePrefixHierarchy maps a resolved client IP address to its leaf, mid, and aggregate
+// quota prefixes: IPv4 (/32, /24, /24) and IPv6 (/64, /56, /48).
+func NativePrefixHierarchy(rawIP string) (leaf, mid, agg string) {
+	addr, err := netip.ParseAddr(strings.TrimSpace(rawIP))
+	if err != nil {
+		return "unknown:/0", "unknown:/0", "unknown:/0"
+	}
+	addr = addr.Unmap()
+	if addr.Is4() {
+		p32, _ := addr.Prefix(32)
+		p24, _ := addr.Prefix(24)
+		return "v4:" + p32.String(), "v4:" + p24.String(), "v4:" + p24.String()
+	}
+	p64, _ := addr.Prefix(64)
+	p56, _ := addr.Prefix(56)
+	p48, _ := addr.Prefix(48)
+	return "v6:" + p64.String(), "v6:" + p56.String(), "v6:" + p48.String()
+}
+
+func nativeBlockQuotas(prefixAgg string) (midQuota, aggQuota, midFair, aggFair int) {
+	if strings.HasPrefix(prefixAgg, "v6:") {
+		return nativeV6MidQuota, nativeV6AggQuota, nativeV6MidFair, nativeV6AggFair
+	}
+	return nativeV4AggQuota, nativeV4AggQuota, nativeV4AggFair, nativeV4AggFair
+}
+
+func (s *sessionStore) CreateNativeFlow(ctx context.Context, flow *NativeFlow, now time.Time) error {
+	nowUnix := now.UTC().Unix()
+	tx, err := s.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM sso_native_flows WHERE expires_at <= ?`), nowUnix); err != nil {
+		return err
+	}
+
+	var leafCnt, midCnt, aggCnt, totalCnt int
+	if err := tx.QueryRowContext(ctx, s.store.rebind(`SELECT COUNT(*) FROM sso_native_flows WHERE prefix_leaf = ?`), flow.PrefixLeaf).Scan(&leafCnt); err != nil {
+		return err
+	}
+	if err := tx.QueryRowContext(ctx, s.store.rebind(`SELECT COUNT(*) FROM sso_native_flows WHERE prefix_mid = ?`), flow.PrefixMid).Scan(&midCnt); err != nil {
+		return err
+	}
+	if err := tx.QueryRowContext(ctx, s.store.rebind(`SELECT COUNT(*) FROM sso_native_flows WHERE prefix_agg = ?`), flow.PrefixAgg).Scan(&aggCnt); err != nil {
+		return err
+	}
+	midQuota, aggQuota, midFair, aggFair := nativeBlockQuotas(flow.PrefixAgg)
+	if leafCnt >= nativeLeafQuota || midCnt >= midQuota || aggCnt >= aggQuota {
+		return ErrNativeFlowQuota
+	}
+
+	if err := tx.QueryRowContext(ctx, s.store.rebind(`SELECT COUNT(*) FROM sso_native_flows`)).Scan(&totalCnt); err != nil {
+		return err
+	}
+	if totalCnt >= maxNativeFlows() {
+		evictCutoff := now.UTC().Add(-NativeFlowMinEvictAge).Unix()
+		var victimState string
+		err := tx.QueryRowContext(ctx, s.store.rebind(`
+SELECT f.state
+FROM sso_native_flows f
+JOIN (SELECT prefix_agg, COUNT(*) AS agg_cnt FROM sso_native_flows GROUP BY prefix_agg) a ON a.prefix_agg = f.prefix_agg
+JOIN (SELECT prefix_mid, COUNT(*) AS mid_cnt FROM sso_native_flows GROUP BY prefix_mid) m ON m.prefix_mid = f.prefix_mid
+JOIN (SELECT prefix_leaf, COUNT(*) AS leaf_cnt FROM sso_native_flows GROUP BY prefix_leaf) l ON l.prefix_leaf = f.prefix_leaf
+WHERE f.created_at <= ?
+  AND (
+    l.leaf_cnt > ?
+    OR (f.prefix_agg LIKE 'v6:%' AND (m.mid_cnt > ? OR a.agg_cnt > ?))
+    OR (f.prefix_agg NOT LIKE 'v6:%' AND a.agg_cnt > ?)
+  )
+ORDER BY a.agg_cnt DESC, m.mid_cnt DESC, l.leaf_cnt DESC, f.created_at ASC, f.state ASC
+LIMIT 1
+`), evictCutoff, nativeLeafFair, nativeV6MidFair, nativeV6AggFair, nativeV4AggFair).Scan(&victimState)
+		if err == nil && victimState != "" {
+			if _, delErr := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM sso_native_flows WHERE state = ?`), victimState); delErr != nil {
+				return delErr
+			}
+		} else if !errorsIs(err, sql.ErrNoRows) {
+			return err
+		} else {
+			// No over-share victim older than 60 s exists: refuse only callers already above fair share.
+			callerOverFair := leafCnt >= nativeLeafFair || midCnt >= midFair || aggCnt >= aggFair
+			if callerOverFair {
+				return ErrNativeFlowQuota
+			}
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, s.store.rebind(`
+INSERT INTO sso_native_flows (state, nonce, code_challenge, keyring_pk_hash, redirect_uri, prefix_leaf, prefix_mid, prefix_agg, created_at, expires_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`), flow.State, flow.Nonce, flow.CodeChallenge, flow.KeyringPKHash, flow.RedirectURI, flow.PrefixLeaf, flow.PrefixMid, flow.PrefixAgg, flow.CreatedAt, flow.ExpiresAt); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *sessionStore) ConsumeNativeFlow(ctx context.Context, state string, now time.Time) (*NativeFlow, error) {
+	var f NativeFlow
+	err := s.store.db.QueryRowContext(ctx, s.store.rebind(`
+DELETE FROM sso_native_flows
+WHERE state = ? AND expires_at > ?
+RETURNING state, nonce, code_challenge, keyring_pk_hash, redirect_uri, prefix_leaf, prefix_mid, prefix_agg, created_at, expires_at
+`), state, now.UTC().Unix()).Scan(
+		&f.State, &f.Nonce, &f.CodeChallenge, &f.KeyringPKHash, &f.RedirectURI,
+		&f.PrefixLeaf, &f.PrefixMid, &f.PrefixAgg, &f.CreatedAt, &f.ExpiresAt,
+	)
+	if errorsIs(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &f, nil
+}
+
+func recordSessionRevocationsTx(ctx context.Context, st *SQLStore, tx *sql.Tx, hashes []string, now time.Time) error {
+	nowUnix := now.UTC().Unix()
+	if _, err := tx.ExecContext(ctx, st.rebind(`DELETE FROM session_revocations WHERE expires_at <= ?`), nowUnix); err != nil {
+		return err
+	}
+	expUnix := now.UTC().Add(RevocationTombstoneTTL).Unix()
+	for _, h := range hashes {
+		if h == "" {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, st.rebind(`
+INSERT INTO session_revocations (token_hash, revoked_at, expires_at) VALUES (?, ?, ?)
+ON CONFLICT (token_hash) DO UPDATE SET revoked_at = excluded.revoked_at, expires_at = excluded.expires_at
+`), h, nowUnix, expUnix); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *sessionStore) RevokeSessionToken(ctx context.Context, tokenHash string) error {
+	tx, err := s.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM sessions WHERE token_hash = ?`), tokenHash)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM session_keyring_bindings WHERE token_hash = ?`), tokenHash); err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err == nil && n > 0 {
+		if err := recordSessionRevocationsTx(ctx, s.store, tx, []string{tokenHash}, time.Now().UTC()); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *sessionStore) isSessionRevoked(ctx context.Context, tokenHash string, now time.Time) bool {
+	var exists int
+	err := s.store.db.QueryRowContext(ctx, s.store.rebind(`SELECT 1 FROM session_revocations WHERE token_hash = ? AND expires_at > ?`), tokenHash, now.UTC().Unix()).Scan(&exists)
+	return err == nil && exists == 1
+}

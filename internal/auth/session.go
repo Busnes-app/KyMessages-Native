@@ -127,6 +127,34 @@ func (sm *SessionManager) IssueDerivedSession(ctx context.Context, w http.Respon
 	return sess, rawToken, nil
 }
 
+// IssueNativeSession creates a Bearer-only session without writing browser cookies, keeping
+// CreatedAt pinned to authenticatedAt (KyIdentity auth_time) for e2eeFresh checks.
+func (sm *SessionManager) IssueNativeSession(ctx context.Context, r *http.Request, user *store.User, authenticatedAt time.Time, binding ...store.SSOSession) (*store.Session, string, error) {
+	rawToken := crypto.RandomHex(32)
+	tokenHash := crypto.SHA256Hex([]byte(rawToken))
+
+	ttl := sm.config.SessionTTL
+	if ttl <= 0 {
+		ttl = 7 * 24 * time.Hour
+	}
+
+	sess := &store.Session{
+		TokenHash: tokenHash,
+		UserID:    user.ID,
+		UserAgent: r.UserAgent(),
+		IPAddress: ClientIP(r, sm.config.TrustedProxies),
+		CreatedAt: authenticatedAt,
+		ExpiresAt: time.Now().UTC().Add(ttl),
+	}
+	if len(binding) > 0 {
+		sess.SSOSession = binding[0]
+	}
+	if err := sm.store.Sessions().CreateSession(ctx, sess, user.PasswordHash); err != nil {
+		return nil, "", err
+	}
+	return sess, rawToken, nil
+}
+
 // AgentTokenPrefix identifies native KyMessages bot bearer tokens.
 const AgentTokenPrefix = "kybot_"
 
@@ -173,8 +201,8 @@ func (sm *SessionManager) AuthenticateRequest(r *http.Request) (*store.User, *st
 	}
 	allowed, ownershipErr := sm.store.InstallerUserAllowed(r.Context(), user)
 	if ownershipErr != nil || !allowed || user.Status != "active" {
-		_ = sm.store.Sessions().DeleteSession(r.Context(), tokenHash)
-		return nil, nil, store.ErrNotFound
+		_ = sm.store.Sessions().RevokeSessionToken(r.Context(), tokenHash)
+		return nil, nil, store.ErrSessionRevoked
 	}
 
 	// The password transaction may revoke the session between the two reads.
@@ -256,7 +284,7 @@ func (sm *SessionManager) RevokeSession(ctx context.Context, w http.ResponseWrit
 
 	if rawToken != "" {
 		tokenHash := crypto.SHA256Hex([]byte(rawToken))
-		_ = sm.store.Sessions().DeleteSession(ctx, tokenHash)
+		_ = sm.store.Sessions().RevokeSessionToken(ctx, tokenHash)
 	}
 
 	http.SetCookie(w, &http.Cookie{

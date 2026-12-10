@@ -313,6 +313,7 @@ ALTER TABLE mfa_challenges ADD COLUMN password_hash TEXT NOT NULL DEFAULT '';`,
 	// Hosted keyring handoff: whether the sign-in owes the browser a key, and the single-use
 	// binding it claims within 60 s (public coordinates, never a key).
 	{Version: 74, Name: "session_keyring_binding", SQLite: sessionKeyringSchema, Postgres: sessionKeyringSchema},
+	{Version: 75, Name: "native_keyring_flows_and_revocations", SQLite: nativeKeyringFlowsAndRevocationsSchema, Postgres: nativeKeyringFlowsAndRevocationsSchema},
 }
 
 const tenantDirectorySchema = `

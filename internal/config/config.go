@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"net/netip"
 	"net/url"
 	"os"
@@ -191,13 +192,30 @@ func (r RTCConfig) LiveKitEnabled() bool {
 
 // ServerConfig defines HTTP and network settings.
 type ServerConfig struct {
-	Host         string        `json:"host"`
-	Port         int           `json:"port"`
-	AppURL       string        `json:"app_url"`
-	AppName      string        `json:"app_name"`
-	ReadTimeout  time.Duration `json:"read_timeout"`
-	WriteTimeout time.Duration `json:"write_timeout"`
-	Environment  string        `json:"environment"`
+	Host                  string        `json:"host"`
+	Port                  int           `json:"port"`
+	AppURL                string        `json:"app_url"`
+	AppName               string        `json:"app_name"`
+	ReadTimeout           time.Duration `json:"read_timeout"`
+	WriteTimeout          time.Duration `json:"write_timeout"`
+	Environment           string        `json:"environment"`
+	AndroidAssetLinksJSON string        `json:"-"`
+}
+
+func loadAndroidAssetLinks(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if strings.HasPrefix(raw, "[") {
+		return raw
+	}
+	data, err := os.ReadFile(raw)
+	if err != nil {
+		log.Printf("WARNING: ignoring unreadable KY_ANDROID_ASSETLINKS_JSON file %q: %v", raw, err)
+		return ""
+	}
+	return strings.TrimSpace(string(data))
 }
 
 // DatabaseConfig holds connection settings for pluggable storage (SQLite, PostgreSQL, MySQL).
@@ -476,13 +494,14 @@ func loadFromEnv(tenancyMode string) (*Config, error) {
 			Cells:      cells,
 		},
 		Server: ServerConfig{
-			Host:         host,
-			Port:         port,
-			AppURL:       strings.TrimRight(appURL, "/"),
-			AppName:      appName,
-			ReadTimeout:  15 * time.Second,
-			WriteTimeout: 15 * time.Second,
-			Environment:  env,
+			Host:                  host,
+			Port:                  port,
+			AppURL:                strings.TrimRight(appURL, "/"),
+			AppName:               appName,
+			ReadTimeout:           15 * time.Second,
+			WriteTimeout:          15 * time.Second,
+			Environment:           env,
+			AndroidAssetLinksJSON: loadAndroidAssetLinks(getEnv("KY_ANDROID_ASSETLINKS_JSON", "")),
 		},
 		Database: DatabaseConfig{
 			Driver:          driver,

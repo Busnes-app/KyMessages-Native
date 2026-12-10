@@ -42,6 +42,7 @@ Owns environment variable parsing, configuration validation, default fallbacks, 
   Restart applies committed config through the existing graceful shutdown/drain path.
 
 - `LoadForMaintenance` is the offline `invalidate-grants` loader: it validates the full deployment configuration while accepting multi mode. Server startup exclusively uses the gated `LoadFromEnv`.
+- `KY_ANDROID_ASSETLINKS_JSON` (inline JSON array or file path read once at config load into `Server.AndroidAssetLinksJSON`, `json:"-"`) configures `GET /.well-known/assetlinks.json`.
 
 ## Verification
 - `go test -v ./internal/config/...`

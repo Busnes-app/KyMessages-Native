@@ -25,6 +25,8 @@ var (
 	// ErrUsernameTaken: another account holds the username (exact case, as the column is unique).
 	ErrUsernameTaken     = fmt.Errorf("username is taken: %w", ErrAlreadyExists)
 	ErrSessionExpired    = errors.New("session expired")
+	ErrSessionRevoked    = fmt.Errorf("session revoked: %w", ErrNotFound)
+	ErrNativeFlowQuota   = errors.New("native flow quota exceeded")
 	ErrPairingExpired    = errors.New("pairing session expired")
 	ErrRoomClosed        = errors.New("room is closed")
 	ErrReplyNotFound     = errors.New("reply target is not a message in this room")
@@ -427,6 +429,14 @@ type SessionStore interface {
 	SetKeyringBinding(ctx context.Context, tokenHash string, state int, binding string, expiresAt time.Time) error
 	// ClaimKeyringBinding returns the binding once; ErrNotFound on replay, expiry or none.
 	ClaimKeyringBinding(ctx context.Context, tokenHash string) (string, error)
+	// CreateNativeFlow stores a pending native OIDC+keyring flow with hierarchical prefix quotas
+	// and fair eviction (never evicting rows younger than 60 s or fair-share prefixes).
+	CreateNativeFlow(ctx context.Context, flow *NativeFlow, now time.Time) error
+	// ConsumeNativeFlow atomically deletes and returns an unexpired native flow by state.
+	ConsumeNativeFlow(ctx context.Context, state string, now time.Time) (*NativeFlow, error)
+	// RevokeSessionToken deletes a session and records a 30-day revocation tombstone so
+	// native clients distinguish revocation from expiry after presenting the revoked token.
+	RevokeSessionToken(ctx context.Context, tokenHash string) error
 	DeleteSession(ctx context.Context, tokenHash string) error
 	DeleteUserSessions(ctx context.Context, userID string) error
 	CleanExpiredSessions(ctx context.Context) error

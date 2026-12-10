@@ -785,6 +785,9 @@ FROM sessions WHERE token_hash = ?
 	)
 	if err != nil {
 		if errorsIs(err, sql.ErrNoRows) {
+			if s.isSessionRevoked(ctx, tokenHash, time.Now().UTC()) {
+				return nil, ErrSessionRevoked
+			}
 			return nil, ErrNotFound
 		}
 		return nil, err
@@ -857,6 +860,29 @@ func (s *sessionStore) DeleteUserSessions(ctx context.Context, userID string) er
 func deleteGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string) error {
 	if err := queueCallSeatsTx(ctx, st, tx, `call_seats.user_id=?`, userID); err != nil {
 		return err
+	}
+	var revokedHashes []string
+	rows, err := tx.QueryContext(ctx, st.rebind(`SELECT token_hash FROM sessions WHERE user_id = ?`), userID)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var h string
+		if err := rows.Scan(&h); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		revokedHashes = append(revokedHashes, h)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+	if len(revokedHashes) > 0 {
+		if err := recordSessionRevocationsTx(ctx, st, tx, revokedHashes, time.Now().UTC()); err != nil {
+			return err
+		}
 	}
 	// e2ee_pairings: a pending QR offer is a short-lived grant of the account's encryption keys.
 	for _, table := range []string{"sessions", "mfa_challenges", "device_pairings", "push_subscriptions", "e2ee_pairings"} {
