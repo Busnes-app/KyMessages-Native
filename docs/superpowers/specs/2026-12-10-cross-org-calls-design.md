@@ -62,10 +62,14 @@ export-only sessions refused as today).
   addresses take the normal DM path.
 - The answer is always `202 {"status":"sent"}`: for a match, no match, an org with external
   contact off, another cell, a blocked pair, a cooldown, or a pending request, and every one
-  spends the requester's daily limit. The UI says:
+  spends the requester's daily limit. **Every request stores a row**, with a `matched` flag the
+  requester never sees, and the pending cap (§3.3) counts all of them, so neither the cap nor
+  the requester's outgoing list ("Sent", one line per address, the same for every row) shows
+  which addresses matched. An unmatched row is never delivered and expires like any other. The UI says:
   "If this person uses Chat in your region and accepts requests from other organisations,
   they'll see your request." Timing: every request runs the same lookup and limit write and no
-  external call; a match adds one insert, the only difference left (§12 test 2).
+  external call and one insert; only a match also makes the row visible to the recipient
+  (§12 test 2).
 - There is no prefix search, no `q`, no listing, and no cross-org name or avatar before
   acceptance. KyIdentity's `/api/suite/people` stays org-scoped and is not used.
 
@@ -82,10 +86,10 @@ Stored in PostgreSQL like every multi-mode limit (tenancy M4):
 
 | Limit | Value |
 |---|---|
-| New requests per requester | 20 a day, 100 pending at once |
+| New requests per requester | 20 a day, 100 pending at once; both count matched and unmatched requests alike |
 | Pending requests per recipient | 50; the oldest is dropped silently |
 | Same pair after a decline | No new request for 30 days |
-| Block | Permanent until the blocker unblocks; also removes an accepted DM from both sides' lists and ends a call in it |
+| Block | Permanent until the blocker unblocks. It ends the contact: the membership rows stay (each side keeps the history it already has), the DM turns read-only for both, a call in it ends, and every path that needs a live contact (§5) is refused |
 | Request lifetime | 30 days, then dropped |
 | Report | Block sends `contact.reported` to the staff audit log (requester's user and org IDs, no content) |
 
@@ -119,17 +123,24 @@ Nothing gets weaker. The server still holds public keys and ciphertext only.
 - **Statements already name the org.** Master, device, backup-key and device-list statements
   sign `(alg, tenant, user, …)` (`2026-11-22-e2ee-design.md:86-99`). A peer's statements are
   verified against **the peer's** org, never the viewer's.
+- **A live contact, not shared membership, opens a cross-org path.** For two users in
+  different orgs, a new check `LiveCrossOrgContact(a, b)` must hold: their `contact_requests`
+  row is `accepted` and not blocked, `external_contact` is on for both orgs, both orgs are
+  active, and both people are active members. It gates key query, one-time-key claims,
+  to-device mail, room writes and call joins. Shared membership alone is not enough, because
+  a blocked, policy-off or suspended DM keeps its member rows (§3.3, §4, §6). Same-org pairs
+  keep today's `SharesRoom` check, so same-org behaviour and the single-tenant golden don't
+  change.
 - **Key query.** `/api/v1/keys/query` answers per user with that user's `org_id`. It answers
-  for another org's user only when the caller shares a room with them (cross-org membership
-  included); otherwise that user is absent, as today. The client checks that each external
+  for another org's user only under a live contact; otherwise that user is absent, as today. The client checks that each external
   user's `org_id` equals the org shown on the accepted request, and the rule at
   `e2ee-design.md:165-166` becomes: "the top-level tenant must be the device's own org; each
   user entry is verified under the org it names, and an external user's org must be the one
   the contact was accepted under." One account is in one org for life (tenancy §1), so a pinned
   user who shows up under another org is a key change: blocked until accepted.
 - **Claims and to-device mail.** The `d.TenantID != tenantID` refusals
-  (`e2ee_handlers.go:305`, `:371`) become "the device's user shares a room with the caller";
-  `SharesRoom` stops requiring both member rows to carry one `tenant_id`.
+  (`e2ee_handlers.go:305`, `:371`) become "same org and `mayMail`, or a live contact"; without
+  one, the answer is today's (no device; `404 Unknown recipient device`).
 - **Trust on first use, made visible.** First sight of an external contact's master key works
   as for a colleague (pin by compare-and-swap, `e2ee-design.md:167-188`). The room header shows
   **External · <org name>** and **Not verified** until the user compares the safety number;
@@ -160,7 +171,7 @@ per org, and that stays. Rule: **rows follow the person; the room follows its ow
 | `attachments`, `retained_attachment_versions`, S3 objects | The uploader's org: key prefix `cells/<home_region>/orgs/<uploader org>/`, charged to the uploader's pool | Room's org |
 | `call_sessions`, `call_room_owners` | The room's org | Room's org |
 | `call_seats`, `pending_call_evictions` | The member's own org | Room's org |
-| `contact_requests` (new) | Both orgs (`from_org`, `to_org`) | — |
+| `contact_requests` (new) | Both orgs (`from_org`, `to_org`). The address is kept only as a keyed hash (HMAC under a server secret), so an unmatched row stores no one's email; it has `from_org` only and is purged with it | — |
 
 For a same-org room every column holds the same org, so single-org rooms and single-tenant
 mode don't change (`TestSingleTenantGolden` must stay byte-identical). The work is the reads:
@@ -173,8 +184,11 @@ Lifecycle:
 
 - **Erasure of one person** (`user.erased`): as today. Their messages, attachments and seats
   go; ownership of a shared room passes to the remaining member (`handoverErasureRooms`), and
-  the room's `tenant_id` is re-homed to that member's org in the same transaction. Nothing of
-  the erased person's org remains in it, so no object moves.
+  the room's `tenant_id` is re-homed to that member's org in the same transaction. A call in
+  the room has already ended (erasure ends the person's calls before the purge), and the
+  re-home deletes the room's `call_room_owners` lease and moves its `call_sessions` rows to the
+  new org in that transaction, so the next join claims a fresh lease under the room's current
+  org. Nothing of the erased person's org remains in it, so no object moves.
 - **Org deletion and purge**: each of the org's members is handled as an erasure, then the
   org's rows go by `tenant_id` as today. Its people's messages and objects vanish from shared
   DMs, which re-home to the other org; the other side keeps its own messages.
@@ -249,13 +263,20 @@ Each fails with its guard reverted:
 
 1. Without an accepted request, every row of §1 answers as today (404 like unknown), for DMs,
    room routes, key query, claim and to-device mail.
+1a. `TestCrossOrgE2EEClosedAfterRevocation`: accept a contact, then in turn block, turn the
+   policy off, suspend either org and offboard either person. After each, key claim returns no
+   keys, key query leaves the peer out, and to-device mail gets the unknown-device refusal, for
+   both directions; each case fails with `LiveCrossOrgContact` reverted to `SharesRoom`.
 2. A request's answer is identical (status, body, headers, limit spent) for a match, a miss,
-   policy off, another cell, a block and a cooldown.
+   policy off, another cell, a block and a cooldown. One requester sending 100 matching
+   addresses and another sending 100 non-matching ones reach the pending cap at the same
+   request with the same answer, and see identical outgoing lists.
 3. After accept, the two can message and call; a third user in either org sees nothing.
 4. Key query lists the external user under their own org; a client given the same keys under
    another org refuses them.
 5. Policy off, block, suspension and erasure each end the call and the DM's writability for
    the affected side, and leave the other side's rows.
 6. Org purge removes the org's messages, seats and objects from shared DMs and re-homes the
-   room; the other org's objects stay under its own prefix.
+   room with its call rows (no lease or call session left under the purged org); the other
+   org's objects stay under its own prefix, and a call join afterwards works.
 7. `TestSingleTenantGolden` byte-identical; same-org rooms unchanged.
