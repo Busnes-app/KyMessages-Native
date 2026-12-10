@@ -6,6 +6,7 @@ import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { obj, parseUser, str, type SessionUser } from '../dto';
 import { names } from '../brand';
 import { startKeyringSignIn, type KeyringSettings } from '../chat/keyring';
+import { PQCUnavailable } from '../pqc/index';
 
 const ssoStart = '/api/sso/kyidentity/login';
 
@@ -28,7 +29,13 @@ export function HostedSignIn({ manual, keyring }: { manual: boolean; keyring?: K
       location.replace(retry ? `${start}&retry=1&fresh=1` : start);
       return;
     }
-    startKeyringSignIn(returnPath(), keyring, retry).catch(() => setErr(`${names.account} could not be reached. Try again in a moment.`));
+    startKeyringSignIn(returnPath(), keyring, retry).catch((e: unknown) => {
+      // A local module failure is not a network error: say so, and log only its message.
+      if (e instanceof PQCUnavailable) {
+        console.error('sign-in module failed:', e.message);
+        setErr('The sign-in code could not start in this browser. Reload the page and try again.');
+      } else setErr(`${names.account} could not be reached. Try again in a moment.`);
+    });
   };
   useEffect(() => {
     if (!manual && !started.current) {

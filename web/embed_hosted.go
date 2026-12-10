@@ -14,3 +14,10 @@ var distFS embed.FS
 var brandJSON []byte
 
 const distDir = "hosted/dist"
+
+// integrityPolicy makes the browser refuse any script without SRI; the hosted build's entry
+// script carries it (vite.config.ts, ky-sri) and nothing else loads as a script.
+const integrityPolicy = "blocked-destinations=(script)"
+
+// WorkerSrc is added to the CSP: the inlined call workers (src/rtc/workers.inline.ts) start from blob: URLs.
+const WorkerSrc = "; worker-src 'self' blob:"

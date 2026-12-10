@@ -36,7 +36,9 @@ const server = createServer(async (req, res) => {
   if (path.startsWith('/api/')) { res.writeHead(503).end(); return; }
   const file = normalize(join(root, path === '/' ? 'index.html' : path));
   const body = await readFile(file.startsWith(root) ? file : '').catch(() => readFile(join(root, 'index.html')));
-  res.writeHead(200, { 'Content-Type': types[extname(file)] ?? 'text/html' }).end(body);
+  // The hosted binary's header (web/embed.go): the page runs only if its script's SRI is right.
+  const headers = profile === 'krotri' ? { 'Integrity-Policy': 'blocked-destinations=(script)' } : {};
+  res.writeHead(200, { 'Content-Type': types[extname(file)] ?? 'text/html', ...headers }).end(body);
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const origin = `http://127.0.0.1:${server.address().port}`;
@@ -62,6 +64,7 @@ async function footerProblem(page) {
         return footer.matches('.ky-content > .ky-legal-footer:last-child')
           && (innerWidth > 720 ? box.left >= side.right - 1 : box.top >= side.bottom - 1);
       })(),
+      notice: footer.querySelector('[role="note"]')?.textContent ?? null,
       gapBelow: document.documentElement.scrollHeight - (box.bottom + scrollY),
       atBottom: box.bottom + scrollY >= innerHeight - 24,
       serverField: [...document.querySelectorAll('input, label')].some((n) => /server|address/i.test(`${n.getAttribute('placeholder') ?? ''} ${n.textContent} ${n.getAttribute('name') ?? ''}`) && !/email/i.test(`${n.textContent} ${n.getAttribute('type') ?? ''}`)),
@@ -74,6 +77,9 @@ async function footerProblem(page) {
   if (JSON.stringify(f.links) !== JSON.stringify(links)) return `links ${JSON.stringify(f.links)}`;
   if (!f.atBottom || f.gapBelow > 24) return `not at the bottom (gap ${f.gapBelow})`;
   if (!f.shellOk) return 'footer is not the last child of the main column';
+  // Krotri's pages that handle keys say the code is not verified; the Ky build says nothing.
+  const notice = build.legal ? `Code not verified: you're trusting ${build.suite}'s server for this page.` : null;
+  if (f.notice !== notice) return `notice ${JSON.stringify(f.notice)}`;
   if (f.serverField) return 'a server address field shows';
   return null;
 }

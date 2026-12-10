@@ -1,3 +1,4 @@
+import { sfuWorker } from './workers';
 import type {
   CallJoinResponse,
   CallMigratePayload,
@@ -1298,7 +1299,7 @@ export class HybridCallController {
       adaptiveStream: false,
       dynacast: true,
       stopLocalTrackOnUnpublish: false,
-      ...(keys ? { encryption: { keyProvider: keys, worker: new Worker(new URL('./sfuWorker.ts', import.meta.url), { type: 'module' }) } } : {}),
+      ...(keys ? { encryption: { keyProvider: keys, worker: sfuWorker() } } : {}),
     });
     this.livekitRoom = room;
     this.relayE2EE = e2ee;
