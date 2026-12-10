@@ -478,6 +478,9 @@ func (u *userStore) DeleteDirectoryUser(ctx context.Context, user *User, ev Dire
 		if err := rememberSubject(ctx, u.store, tx, user); err != nil {
 			return err
 		}
+		if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE session_revocations SET user_id = '', sso_sid = '' WHERE user_id = ?`), user.ID); err != nil {
+			return err
+		}
 		_, err := tx.ExecContext(ctx, u.store.rebind(`DELETE FROM users WHERE id = ?`), user.ID)
 		return err
 	})

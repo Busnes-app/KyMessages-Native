@@ -81,3 +81,29 @@ func TestRevocationUpgradesExpiredTombstone(t *testing.T) {
 		}
 	}
 }
+
+// Erasure keeps the tombstone's answer but no longer names the person.
+func TestErasureScrubsTombstoneOwner(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, _ := callRoutingStore(t)
+	const org = "00000000-0000-4000-8000-000000000064"
+	hash := tombstoneUser(t, s, "erase-tomb", "sid-erase", -time.Minute)
+	if _, err := s.Sessions().GetSession(ctx, hash); !errors.Is(err, ErrSessionExpired) {
+		t.Fatal(err)
+	}
+	u, err := s.Users().GetUserByID(ctx, "erase-tomb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Chat().EraseUser(ctx, org, u); err != nil {
+		t.Fatal(err)
+	}
+	var owner, sid string
+	if err := s.db.QueryRowContext(ctx, s.rebind(`SELECT user_id, sso_sid FROM session_revocations WHERE token_hash = ?`), hash).Scan(&owner, &sid); err != nil || owner != "" || sid != "" {
+		t.Fatalf("tombstone still names the person: %q %q %v", owner, sid, err)
+	}
+	if _, err := s.Sessions().GetSession(ctx, hash); !errors.Is(err, ErrSessionRevoked) {
+		t.Fatalf("after erasure: %v, want ErrSessionRevoked", err)
+	}
+}
