@@ -67,17 +67,23 @@ export-only sessions refused as today).
   the requester's outgoing list ("Sent", one line per address, the same for every row) shows
   which addresses matched. An unmatched row is never delivered and expires like any other. The UI says:
   "If this person uses Chat in your region and accepts requests from other organisations,
-  they'll see your request." Timing: every request runs the same lookup and limit write and no
-  external call and one insert; only a match also makes the row visible to the recipient
-  (§12 test 2).
+  they'll see your request." What is guaranteed is the answer, not the time: status, body,
+  headers, the limit spent, the pending cap and the outgoing list are the same (§12 test 2).
+  The request path does the same work for every outcome (one lookup, one limit write, one
+  insert, no external call, no recipient-side write), so the residual timing gap is one indexed
+  read; it is not claimed to be zero.
 - There is no prefix search, no `q`, no listing, and no cross-org name or avatar before
   acceptance. KyIdentity's `/api/suite/people` stays org-scoped and is not used.
 
 ### 3.2 What the other person sees
 
 A request shows the requester's display name, email and org display name (the org name is
-what tells a member this is someone **outside** their org). It carries **no free text** at
-launch, so it cannot carry spam or a link. Actions: Accept, Decline, Block. Decline and Block
+what tells a member this is someone **outside** their org). There is no message field. The
+display name and org name are still requester-controlled strings, so the request card shows
+them as plain text only (never markup, never turned into a link), cut to 64 characters, with
+control and bidirectional-override characters removed, and always beside the requester's email
+and an **Outside your organisation** label. A name can still carry unwanted words or a
+URL-looking string: that residual spam is what the limits below, Block and the report are for. Actions: Accept, Decline, Block. Decline and Block
 tell the requester nothing; their request just stays "sent".
 
 ### 3.3 Limits and abuse
@@ -87,7 +93,7 @@ Stored in PostgreSQL like every multi-mode limit (tenancy M4):
 | Limit | Value |
 |---|---|
 | New requests per requester | 20 a day, 100 pending at once; both count matched and unmatched requests alike |
-| Pending requests per recipient | 50; the oldest is dropped silently |
+| Pending requests per recipient | The list shows the newest 50; older ones stay hidden until they expire. Applied when the recipient reads the list, never on the request path |
 | Same pair after a decline | No new request for 30 days |
 | Block | Permanent until the blocker unblocks. It ends the contact: the membership rows stay (each side keeps the history it already has), the DM turns read-only for both, a call in it ends, and every path that needs a live contact (§5) is refused |
 | Request lifetime | 30 days, then dropped |
