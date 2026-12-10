@@ -99,8 +99,14 @@ Staff can see the counts per org in the audit log; nothing in the request is con
 
 Accept creates the DM in one transaction with the request's status change. The DM pair key is
 global for a cross-org pair (`x:<lower id>:<higher id>`, unique install-wide), so a second
-accept can't make a second DM. Either side can **Leave** the DM; leaving needs a new request to
-talk again.
+accept can't make a second DM. Either side can **Leave** the DM. In one transaction, Leave
+removes the leaver's membership and sets the request row to the terminal status `left`. If the
+leaver owned the room, ownership passes to the remaining member, and the room re-homes to that
+member's org with its call rows, exactly as for an erasure (§6). Talking again needs a new
+request. Its accept sets the row back to `accepted` and **reuses** the pair-key DM, re-adding
+the leaver as a new member: like any newcomer, they get only room keys minted after the
+re-join, and the history they had stays on their own devices only. When both have left, the
+DM has no members and is deleted, which frees the pair key.
 
 ## 4. Org policy
 
@@ -125,8 +131,9 @@ Nothing gets weaker. The server still holds public keys and ciphertext only.
   verified against **the peer's** org, never the viewer's.
 - **A live contact, not shared membership, opens a cross-org path.** For two users in
   different orgs, a new check `LiveCrossOrgContact(a, b)` must hold: their `contact_requests`
-  row is `accepted` and not blocked, `external_contact` is on for both orgs, both orgs are
-  active, and both people are active members. It gates key query, one-time-key claims,
+  row is `accepted` (not `left`) and not blocked, both are still members of their pair-key DM,
+  `external_contact` is on for both orgs, both orgs are active, and both people are active
+  members. It gates key query, one-time-key claims,
   to-device mail, room writes and call joins. Shared membership alone is not enough, because
   a blocked, policy-off or suspended DM keeps its member rows (§3.3, §4, §6). Same-org pairs
   keep today's `SharesRoom` check, so same-org behaviour and the single-tenant golden don't
@@ -189,7 +196,8 @@ Lifecycle:
   re-home deletes the room's `call_room_owners` lease and moves its `call_sessions` rows to the
   new org in that transaction, so the next join claims a fresh lease under the room's current
   org. Nothing of the erased person's org remains in it, so no object moves.
-- **Org deletion and purge**: each of the org's members is handled as an erasure, then the
+- **Org deletion and purge**: each account the org ever had in Chat (offboarded ones
+  included) is handled as an erasure, so every shared room it owns re-homes first, then the
   org's rows go by `tenant_id` as today. Its people's messages and objects vanish from shared
   DMs, which re-home to the other org; the other side keeps its own messages.
 - **Suspension**: cuts only the suspended org's people (sessions, sockets, their call seats,
@@ -266,7 +274,12 @@ Each fails with its guard reverted:
 1a. `TestCrossOrgE2EEClosedAfterRevocation`: accept a contact, then in turn block, turn the
    policy off, suspend either org and offboard either person. After each, key claim returns no
    keys, key query leaves the peer out, and to-device mail gets the unknown-device refusal, for
-   both directions; each case fails with `LiveCrossOrgContact` reverted to `SharesRoom`.
+   both directions; each case fails with `LiveCrossOrgContact` reverted to `SharesRoom`. The
+   same holds after **Leave** by either side (fails with the `left` status change reverted).
+1b. Leave by the owner re-homes the room and its call rows to the remaining member's org, and a
+   later org purge of the leaver's org keeps the room and the other member's rows. A new request
+   after Leave reuses the DM, and the re-joined member gets no room key minted before the
+   re-join. When both leave, the DM is deleted and a fresh accept makes a new one.
 2. A request's answer is identical (status, body, headers, limit spent) for a match, a miss,
    policy off, another cell, a block and a cooldown. One requester sending 100 matching
    addresses and another sending 100 non-matching ones reach the pending cap at the same
