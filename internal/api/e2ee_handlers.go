@@ -68,9 +68,8 @@ func e2eeSigned(edKey, message, signature string) bool {
 
 // e2eeCaller is the authenticated user and their tenant, or false after writing the refusal.
 func (s *Server) e2eeCaller(w http.ResponseWriter, r *http.Request) (*store.User, string, bool) {
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return nil, "", false
 	}
 	tenantID, ok := s.requireUserTenant(w, r, user)

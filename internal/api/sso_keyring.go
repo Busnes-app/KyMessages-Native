@@ -57,7 +57,7 @@ func (s *Server) handleKeyringBinding(w http.ResponseWriter, r *http.Request) {
 	}
 	_, sess, err := s.sessions.AuthenticateRequest(r)
 	if err != nil || sess == nil {
-		s.writeError(w, http.StatusUnauthorized, "Not signed in")
+		s.writeAuthError(w, err)
 		return
 	}
 	if !s.allowAccountAttempt("keyring-binding:"+sess.TokenHash, 10, time.Minute) {

@@ -20,7 +20,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	user, _, err := s.sessions.AuthenticateRequest(r)
 	if err != nil {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
+		s.writeAuthError(w, err)
 		return
 	}
 	if !user.MustChangePassword || user.SSOProvider != "local" {

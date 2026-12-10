@@ -225,6 +225,11 @@ func (c *chatStore) eraseActorTx(ctx context.Context, tx *sql.Tx, tenantID, user
 			return nil, err
 		}
 	}
+	// Revoke any expiry tombstone, then drop the person's ids from the tombstones (the token
+	// hash alone still answers session_revoked).
+	if err := upgradeExpiredTombstonesTx(ctx, c.store, tx, userID, "", time.Now().UTC()); err != nil {
+		return nil, err
+	}
 	now := time.Now().UnixMilli()
 	steps := []struct {
 		q    string
@@ -240,6 +245,7 @@ func (c *chatStore) eraseActorTx(ctx context.Context, tx *sql.Tx, tenantID, user
 		{`DELETE FROM room_members WHERE tenant_id = ? AND user_id = ?`, []any{tenantID, userID}},
 		{`DELETE FROM attachment_upload_reservations WHERE tenant_id = ? AND uploader_id = ?`, []any{tenantID, userID}},
 		{`DELETE FROM device_pairings WHERE user_id = ?`, []any{userID}},
+		{`UPDATE session_revocations SET user_id = '', sso_sid = '' WHERE user_id = ?`, []any{userID}},
 		// The account; sessions, MFA challenges, presence and push subscriptions cascade.
 		{`DELETE FROM users WHERE id = ? AND (org_id = ? OR (sso_provider = 'bot' AND org_id = ''))`, []any{userID, tenantID}},
 	}

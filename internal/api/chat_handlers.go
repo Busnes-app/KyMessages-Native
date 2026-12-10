@@ -23,9 +23,11 @@ const (
 	maxIdempotencyKeyLen = 128
 )
 
-func (s *Server) currentUser(r *http.Request) (*store.User, *store.Session, bool) {
+// currentUser authenticates the request, or writes the refusal (writeAuthError) and returns false.
+func (s *Server) currentUser(w http.ResponseWriter, r *http.Request) (*store.User, *store.Session, bool) {
 	user, sess, err := s.sessions.AuthenticateRequest(r)
 	if err != nil {
+		s.writeAuthError(w, err)
 		return nil, nil, false
 	}
 	return user, sess, true
@@ -130,9 +132,8 @@ func (s *Server) resolveDMRoomNames(r *http.Request, tenantID, selfID string, ro
 // GET /api/v1/bootstrap
 func (s *Server) handleChatBootstrap(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	tenantID, ok := s.requireUserTenant(w, r, user)
@@ -186,9 +187,8 @@ func (s *Server) handleChatBootstrap(w http.ResponseWriter, r *http.Request) {
 // GET /api/v1/users
 func (s *Server) handleChatListUsers(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	tenantID, ok := s.requireUserTenant(w, r, user)
@@ -222,9 +222,8 @@ func (s *Server) handleChatListUsers(w http.ResponseWriter, r *http.Request) {
 // GET /api/v1/rooms
 func (s *Server) handleChatListRooms(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	tenantID, ok := s.requireUserTenant(w, r, user)
@@ -251,9 +250,8 @@ type createRoomRequest struct {
 
 // POST /api/v1/rooms
 func (s *Server) handleChatCreateRoom(w http.ResponseWriter, r *http.Request) {
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	if user.Role == "bot" {
@@ -378,9 +376,8 @@ func (s *Server) handleChatCreateRoom(w http.ResponseWriter, r *http.Request) {
 // GET /api/v1/rooms/{id}
 func (s *Server) handleChatGetRoom(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	tenantID, ok := s.requireUserTenant(w, r, user)
@@ -417,9 +414,8 @@ type updateRoomRequest struct {
 
 // PATCH /api/v1/rooms/{id}
 func (s *Server) handleChatUpdateRoom(w http.ResponseWriter, r *http.Request) {
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	tenantID, ok := s.requireUserTenant(w, r, user)
@@ -475,9 +471,8 @@ type addMemberRequest struct {
 
 // POST /api/v1/rooms/{id}/members
 func (s *Server) handleChatAddMember(w http.ResponseWriter, r *http.Request) {
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	tenantID, ok := s.requireUserTenant(w, r, user)
@@ -559,9 +554,8 @@ func (s *Server) handleChatAddMember(w http.ResponseWriter, r *http.Request) {
 
 // DELETE /api/v1/rooms/{id}/members/{uid}
 func (s *Server) handleChatRemoveMember(w http.ResponseWriter, r *http.Request) {
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	tenantID, ok := s.requireUserTenant(w, r, user)
@@ -623,9 +617,8 @@ func (s *Server) handleChatRemoveMember(w http.ResponseWriter, r *http.Request) 
 // message deleted, edited or left behind while this browser was away is never shown.
 func (s *Server) handleChatMessageStates(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	tenantID, ok := s.requireUserTenant(w, r, user)
@@ -649,9 +642,8 @@ func (s *Server) handleChatMessageStates(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleChatListMessages(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	tenantID, ok := s.requireUserTenant(w, r, user)
@@ -715,9 +707,8 @@ type sendMessageRequest struct {
 
 // POST /api/v1/rooms/{id}/messages
 func (s *Server) handleChatSendMessage(w http.ResponseWriter, r *http.Request) {
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	tenantID, ok := s.requireUserTenant(w, r, user)
@@ -827,9 +818,8 @@ type editMessageRequest struct {
 // the exact row a slim bus frame names must see the edit that frame announced, never a lagging copy.
 func (s *Server) handleChatGetMessage(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	tenantID, ok := s.requireUserTenant(w, r, user)
@@ -854,9 +844,8 @@ func (s *Server) handleChatGetMessage(w http.ResponseWriter, r *http.Request) {
 
 // PATCH /api/v1/rooms/{id}/messages/{mid}
 func (s *Server) handleChatEditMessage(w http.ResponseWriter, r *http.Request) {
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	tenantID, ok := s.requireUserTenant(w, r, user)
@@ -912,9 +901,8 @@ func (s *Server) handleChatEditMessage(w http.ResponseWriter, r *http.Request) {
 
 // DELETE /api/v1/rooms/{id}/messages/{mid}
 func (s *Server) handleChatDeleteMessage(w http.ResponseWriter, r *http.Request) {
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	tenantID, ok := s.requireUserTenant(w, r, user)
@@ -977,9 +965,8 @@ func (s *Server) handleChatRemoveReaction(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleChatReaction(w http.ResponseWriter, r *http.Request, add bool) {
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	tenantID, ok := s.requireUserTenant(w, r, user)
@@ -1039,9 +1026,8 @@ type readCursorRequest struct {
 
 // POST /api/v1/rooms/{id}/read
 func (s *Server) handleChatMarkRead(w http.ResponseWriter, r *http.Request) {
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	tenantID, ok := s.requireUserTenant(w, r, user)

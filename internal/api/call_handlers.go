@@ -15,9 +15,8 @@ import (
 // GET /api/v1/rooms/{id}/calls/state
 func (s *Server) handleCallState(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	tenantID, ok := s.requireUserTenant(w, r, user)
@@ -53,9 +52,8 @@ func (s *Server) handleCallState(w http.ResponseWriter, r *http.Request) {
 // POST /api/v1/rooms/{id}/calls/join
 func (s *Server) handleCallJoin(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	user, sess, ok := s.currentUser(r)
+	user, sess, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	if user.Role == "bot" {
@@ -183,9 +181,8 @@ func (s *Server) handleCallJoin(w http.ResponseWriter, r *http.Request) {
 // POST /api/v1/rooms/{id}/calls/leave
 func (s *Server) handleCallLeave(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	tenantID, ok := s.requireUserTenant(w, r, user)
@@ -209,9 +206,8 @@ func (s *Server) handleCallLeave(w http.ResponseWriter, r *http.Request) {
 // POST /api/v1/rooms/{id}/calls/escalate
 func (s *Server) handleCallEscalate(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	tenantID, ok := s.requireUserTenant(w, r, user)
@@ -257,9 +253,8 @@ func (s *Server) handleCallEscalate(w http.ResponseWriter, r *http.Request) {
 // GET /api/v1/rooms/{id}/lobby
 func (s *Server) handleRoomLobbyList(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	tenantID, ok := s.requireUserTenant(w, r, user)
@@ -287,9 +282,8 @@ func (s *Server) handleRoomLobbyDeny(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRoomLobbyDecide(w http.ResponseWriter, r *http.Request, admit bool) {
 	w.Header().Set("Cache-Control", "no-store")
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	tenantID, ok := s.requireUserTenant(w, r, user)
@@ -316,9 +310,8 @@ func (s *Server) handleRoomLobbyDecide(w http.ResponseWriter, r *http.Request, a
 // GET /api/admin/media-policy
 func (s *Server) handleAdminGetMediaPolicy(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	tenantID, ok := s.requireUserTenant(w, r, user)
@@ -349,9 +342,8 @@ func (s *Server) handleAdminGetMediaPolicy(w http.ResponseWriter, r *http.Reques
 // PUT /api/admin/media-policy
 func (s *Server) handleAdminUpdateMediaPolicy(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	tenantID, ok := s.requireUserTenant(w, r, user)

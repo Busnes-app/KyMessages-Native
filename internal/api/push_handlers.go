@@ -57,9 +57,8 @@ func (s *Server) PushVAPIDPublicKey() string {
 // GET /api/v1/push/subscriptions
 func (s *Server) handleListPushSubscriptions(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	tenantID, ok := s.requireUserTenant(w, r, user)
@@ -83,9 +82,8 @@ func (s *Server) handleListPushSubscriptions(w http.ResponseWriter, r *http.Requ
 // POST /api/v1/push/subscriptions
 func (s *Server) handleRegisterPushSubscription(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	user, sess, ok := s.currentUser(r)
+	user, sess, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	if user.Role == "bot" {
@@ -148,9 +146,8 @@ func (s *Server) handleRegisterPushSubscription(w http.ResponseWriter, r *http.R
 // DELETE /api/v1/push/subscriptions
 func (s *Server) handleDeletePushSubscription(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	tenantID, ok := s.requireUserTenant(w, r, user)
@@ -184,9 +181,8 @@ func (s *Server) handleDeletePushSubscription(w http.ResponseWriter, r *http.Req
 // PUT /api/v1/rooms/{id}/notifications
 func (s *Server) handleUpdateRoomNotifications(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	tenantID, ok := s.requireUserTenant(w, r, user)

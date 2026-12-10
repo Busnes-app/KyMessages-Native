@@ -478,6 +478,9 @@ func (u *userStore) DeleteDirectoryUser(ctx context.Context, user *User, ev Dire
 		if err := rememberSubject(ctx, u.store, tx, user); err != nil {
 			return err
 		}
+		if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE session_revocations SET user_id = '', sso_sid = '' WHERE user_id = ?`), user.ID); err != nil {
+			return err
+		}
 		_, err := tx.ExecContext(ctx, u.store.rebind(`DELETE FROM users WHERE id = ?`), user.ID)
 		return err
 	})
@@ -785,12 +788,19 @@ FROM sessions WHERE token_hash = ?
 	)
 	if err != nil {
 		if errorsIs(err, sql.ErrNoRows) {
+			switch s.tombstone(ctx, tokenHash, time.Now().UTC()) {
+			case tombstoneRevoked:
+				return nil, ErrSessionRevoked
+			case tombstoneExpired:
+				return nil, ErrSessionExpired
+			}
 			return nil, ErrNotFound
 		}
 		return nil, err
 	}
 	if time.Now().UTC().After(sess.ExpiresAt) {
-		_ = s.DeleteSession(ctx, tokenHash)
+		// The row goes now (its triggers retire call seats); the tombstone keeps the answer stable.
+		_ = s.expireSession(ctx, tokenHash, sess.UserID, sess.SID)
 		return nil, ErrSessionExpired
 	}
 	return &sess, nil
@@ -858,6 +868,32 @@ func deleteGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string) 
 	if err := queueCallSeatsTx(ctx, st, tx, `call_seats.user_id=?`, userID); err != nil {
 		return err
 	}
+	var revokedHashes []string
+	rows, err := tx.QueryContext(ctx, st.rebind(`SELECT token_hash FROM sessions WHERE user_id = ?`), userID)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var h string
+		if err := rows.Scan(&h); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		revokedHashes = append(revokedHashes, h)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+	if len(revokedHashes) > 0 {
+		if err := recordSessionRevocationsTx(ctx, st, tx, revokedHashes, userID, "", time.Now().UTC(), false); err != nil {
+			return err
+		}
+	}
+	if err := upgradeExpiredTombstonesTx(ctx, st, tx, userID, "", time.Now().UTC()); err != nil {
+		return err
+	}
 	// e2ee_pairings: a pending QR offer is a short-lived grant of the account's encryption keys.
 	for _, table := range []string{"sessions", "mfa_challenges", "device_pairings", "push_subscriptions", "e2ee_pairings"} {
 		if _, err := tx.ExecContext(ctx, st.rebind("DELETE FROM "+table+" WHERE user_id = ?"), userID); err != nil {
@@ -867,10 +903,28 @@ func deleteGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string) 
 	return nil
 }
 
+// CleanExpiredSessions tombstones each expired session as expired before it goes, so a client
+// that was offline past the TTL still hears session_expired.
 func (s *sessionStore) CleanExpiredSessions(ctx context.Context) error {
-	q := s.store.rebind("DELETE FROM sessions WHERE expires_at < ?")
-	_, err := s.store.db.ExecContext(ctx, q, time.Now().UTC())
-	return err
+	tx, err := s.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := time.Now().UTC()
+	if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM session_revocations WHERE expires_at <= ?`), now.Unix()); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, s.store.rebind(`
+INSERT INTO session_revocations (token_hash, revoked_at, expires_at, expired, user_id, sso_sid)
+SELECT token_hash, ?, ?, 1, user_id, sso_sid FROM sessions WHERE expires_at < ?
+ON CONFLICT (token_hash) DO NOTHING`), now.Unix(), now.Add(RevocationTombstoneTTL).Unix(), now); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, s.store.rebind("DELETE FROM sessions WHERE expires_at < ?"), now); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *sessionStore) CreateMFAChallenge(ctx context.Context, challenge *MFAChallenge, expectedPasswordHash string) error {
