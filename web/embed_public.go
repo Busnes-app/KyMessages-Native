@@ -17,3 +17,6 @@ const distDir = "dist"
 
 // integrityPolicy is empty in the public build: it keeps chunked, un-hashed scripts.
 const integrityPolicy = ""
+
+// WorkerSrc adds nothing to the CSP: the public build's workers are files.
+const WorkerSrc = ""

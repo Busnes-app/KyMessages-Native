@@ -6,6 +6,11 @@ import build from '../ky-ui/brand-build.json';
 // the key pages' code, adds the "Code not verified" notice to every page that shows this footer.
 const brand: Pick<typeof build, 'strings' | 'suite'> & { legal?: { eula: string; privacy: string } } = build;
 
+/** The hosted (Krotri) build's notice; nothing in the others. */
+export function UnverifiedNotice({ className }: { className?: string }) {
+  return brand.legal ? <p className={className} role="note">{`Code not verified: you're trusting ${brand.suite}'s server for this page.`}</p> : null;
+}
+
 export function LegalFooter() {
   return (
     <footer className="ky-legal-footer">
@@ -15,7 +20,7 @@ export function LegalFooter() {
         <a href={brand.legal.privacy} target="_blank" rel="noopener noreferrer">Privacy Policy</a>
       </div>}
       <p className="ky-legal-line">{brand.strings.operatorLine}</p>
-      {brand.legal && <p className="ky-legal-line" role="note">{`Code not verified: you're trusting ${brand.suite}'s server for this page.`}</p>}
+      <UnverifiedNotice className="ky-legal-line" />
     </footer>
   );
 }

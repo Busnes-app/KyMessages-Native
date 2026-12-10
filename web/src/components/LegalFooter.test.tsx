@@ -29,3 +29,15 @@ describe('LegalFooter', () => {
     });
   }
 });
+
+describe('UnverifiedNotice', () => {
+  for (const [profile, build] of [['Ky', ky], ['Krotri', krotri]] as const) {
+    it(`is ${profile === 'Krotri' ? 'plain text' : 'absent'} in the ${profile} build`, async () => {
+      vi.resetModules();
+      vi.doMock('../ky-ui/brand-build.json', () => ({ default: build }));
+      const { UnverifiedNotice } = await import('./LegalFooter');
+      const html = renderToStaticMarkup(<UnverifiedNotice className="x" />);
+      expect(html).toBe(profile === 'Krotri' ? `<p class="x" role="note">Code not verified: you&#x27;re trusting Krotri&#x27;s server for this page.</p>` : '');
+    });
+  }
+});

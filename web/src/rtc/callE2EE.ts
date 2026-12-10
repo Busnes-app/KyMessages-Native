@@ -1,5 +1,6 @@
 // Call end-to-end encryption (E6, spec §7): each participant's own call key, sealed over Olm to
 // each other member's device on the `e2ee_key` signal, and the frame transforms that use it.
+import { frameWorker } from './workers';
 import { applyMessage, FrameCipher, frameKey, type FrameOptions, type MediaKind, type WorkerMessage } from './frameCrypto';
 
 import type { CallKey } from '../crypto/engine';
@@ -102,7 +103,7 @@ export class CallFrames implements KeySink {
 
   constructor() {
     if (scriptTransform()) {
-      this.worker = new Worker(new URL('./frameWorker.ts', import.meta.url), { type: 'module' });
+      this.worker = frameWorker();
     } else if (legacyStreams()) {
       this.local = new FrameCipher();
     } else {

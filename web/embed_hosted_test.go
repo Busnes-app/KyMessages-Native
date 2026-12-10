@@ -5,8 +5,10 @@ package web
 import (
 	"crypto/sha512"
 	"encoding/base64"
+	"io/fs"
 	"net/http/httptest"
 	"regexp"
+	"strings"
 	"testing"
 )
 
@@ -38,4 +40,36 @@ func TestHostedBuildBlocksScriptsWithoutIntegrity(t *testing.T) {
 			t.Errorf("%s: integrity %s does not match the served %s (%s)", path, sri[1], src[1], got)
 		}
 	}
+}
+
+// The stylesheet carries SRI, and the hosted build ships one script and no worker file: the call
+// workers and the Wasm pins live inside the hashed entry script.
+func TestHostedBuildHasNoUnhashedCode(t *testing.T) {
+	rec := httptest.NewRecorder()
+	Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
+	link := regexp.MustCompile(`<link\b[^>]*rel="stylesheet"[^>]*>`).FindString(rec.Body.String())
+	if !regexp.MustCompile(` integrity="sha384-[A-Za-z0-9+/=]+"`).MatchString(link) {
+		t.Errorf("stylesheet needs SHA-384 integrity: %q", link)
+	}
+	entries, err := fs.ReadDir(distFSSub(t), "assets")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".js") && !strings.HasPrefix(e.Name(), "index-") {
+			t.Errorf("unhashed script file %s", e.Name())
+		}
+	}
+	if !strings.Contains(WorkerSrc, "blob:") || strings.Contains(WorkerSrc, "'self'") {
+		t.Errorf("WorkerSrc = %q", WorkerSrc)
+	}
+}
+
+func distFSSub(t *testing.T) fs.FS {
+	t.Helper()
+	sub, err := fs.Sub(distFS, distDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sub
 }
