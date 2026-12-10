@@ -184,7 +184,7 @@ per org, and that stays. Rule: **rows follow the person; the room follows its ow
 | `attachments`, `retained_attachment_versions`, S3 objects | The uploader's org: key prefix `cells/<home_region>/orgs/<uploader org>/`, charged to the uploader's pool | Room's org |
 | `call_sessions`, `call_room_owners` | The room's org | Room's org |
 | `call_seats`, `pending_call_evictions` | The member's own org | Room's org |
-| `contact_requests` (new) | Both orgs (`from_org`, `to_org`). The address is kept only as a keyed hash (HMAC under a server secret), so an unmatched row stores no one's email; it has `from_org` only and is purged with it | — |
+| `contact_requests` (new) | Both orgs (`from_org`, `to_org`). The address is kept as a keyed hash (HMAC under a server secret) for the pending-pair and cooldown lookups, plus a copy sealed (AEAD under a separate server secret) for the requester's own "Sent" list; no plaintext address is stored, and an unmatched row has `from_org` only. The sealed copy is opened only for the requester's own list and is purged with the row | — |
 
 For a same-org room every column holds the same org, so single-org rooms and single-tenant
 mode don't change (`TestSingleTenantGolden` must stay byte-identical). The work is the reads:
