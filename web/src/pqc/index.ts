@@ -6,7 +6,7 @@
 // Keys, signatures and ciphertext are unpadded standard base64, pairing IDs and QR text are
 // unpadded base64url, and fingerprints are lowercase hex.
 import './wasm_exec.js';
-import { fetchChecked } from '../assetPin';
+import { builtPins, fetchChecked } from '../assetPin';
 
 interface GoRuntime {
   importObject: WebAssembly.Imports;
@@ -103,7 +103,9 @@ function load(source: Source, runtime: () => GoRuntime = () => new globalThis.Go
 // A failed load (offline start, a swapped asset, a crashed module) is retried by the next call.
 export function loadPQC(): Promise<void> {
   return load(async function (this: GoRuntime) {
-    return WebAssembly.instantiate(await fetchChecked(new URL('./pqc.wasm', import.meta.url), 'pqc'), this.importObject);
+    const url = new URL('./pqc.wasm', import.meta.url);
+    // Streaming compiles while it downloads; only a build with pins needs the bytes first.
+    return builtPins() ? WebAssembly.instantiate(await fetchChecked(url, 'pqc'), this.importObject) : WebAssembly.instantiateStreaming(fetch(url), this.importObject);
   });
 }
 
