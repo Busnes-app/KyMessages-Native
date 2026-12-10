@@ -10,6 +10,7 @@ import {
 } from '../ky-ui/keyring';
 import { secureFetch } from '../api';
 import { ensurePQC } from '../pqc/index';
+import { names } from '../brand';
 import type { KeyringWrapSecrets } from '../crypto/identity';
 
 const APP = 'messages';
@@ -26,7 +27,7 @@ export type KeyringLock = KeyringErrorCode | 'no_key' | 'unavailable';
 /** KyIdentity or this server could not be reached: a retry, never a passphrase or a plaintext write. */
 export class KeyringUnavailable extends Error {
   constructor() {
-    super('Krotri sign-in is unavailable');
+    super(`${names.account} is unavailable`);
   }
 }
 export type KeyringStatus =

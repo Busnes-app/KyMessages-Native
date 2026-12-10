@@ -978,7 +978,7 @@ export class Identity {
   /** Verifies this device with the keyring's derived secrets (hosted): the master wrap opens
    * under one, the backup wrap under the other, and both must match the published identity. */
   restoreKeyring(secrets: KeyringWrapSecrets): Promise<number> {
-    return this.restoreWith(secrets, 'Your Krotri Account key does not unlock this encryption identity.');
+    return this.restoreWith(secrets, `Your ${names.account} key does not unlock this encryption identity.`);
   }
 
   private async restoreWith(secrets: KeyringWrapSecrets, refusal: string): Promise<number> {
