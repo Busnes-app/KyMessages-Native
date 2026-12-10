@@ -18,3 +18,10 @@ func TestPublicBuildSendsNoIntegrityPolicy(t *testing.T) {
 		t.Errorf("Integrity-Policy = %q", got)
 	}
 }
+
+// The public build adds nothing to the CSP: its workers are files.
+func TestPublicBuildAddsNoWorkerSrc(t *testing.T) {
+	if WorkerSrc != "" {
+		t.Errorf("WorkerSrc = %q", WorkerSrc)
+	}
+}
