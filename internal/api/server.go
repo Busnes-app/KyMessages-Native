@@ -374,7 +374,7 @@ func buildCSP(cfg *config.Config) string {
 			}
 		}
 	}
-	return "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src " + connectSrc + "; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+	return "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src " + connectSrc + "; frame-ancestors 'none'; base-uri 'self'; form-action 'self'" + web.WorkerSrc
 }
 
 func (l *attemptLimiter) allow(key string, limit int, window time.Duration) bool {
@@ -502,6 +502,11 @@ func (s *Server) routes() {
 	// SSO
 	s.mux.HandleFunc("GET "+ssoLoginPath, s.handleKyIdentityLogin)
 	s.mux.HandleFunc("POST "+ssoLoginPath, s.handleKyIdentityLogin)
+	s.mux.HandleFunc("POST "+ssoNativeStartPath, s.handleNativeKeyringStart)
+	s.mux.HandleFunc("POST "+ssoNativeExchangePath, s.handleNativeKeyringExchange)
+	s.mux.HandleFunc("GET "+androidCallbackFallbackPath, s.handleAndroidCallbackFallback)
+	s.mux.HandleFunc("GET "+androidAssetLinksPath, s.handleAndroidAssetLinks)
+	s.mux.HandleFunc("POST "+keyringBindingPath, s.handleKeyringBinding)
 	s.mux.HandleFunc("/api/sso/kyidentity/callback", s.handleKyIdentityCallback)
 	s.mux.HandleFunc("/api/sso/kyidentity/sync", s.handleKyIdentitySyncWebhook)
 	s.mux.HandleFunc("POST /api/sso/kyidentity/logout", s.handleKyIdentityLogout)
@@ -721,6 +726,10 @@ func (s *Server) writeAuthError(w http.ResponseWriter, err error) {
 		s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "Change your password before continuing", "code": "password_change_required"})
 	case errors.Is(err, auth.ErrOrgInactive):
 		s.writeError(w, http.StatusForbidden, "Organization is suspended or inactive")
+	case errors.Is(err, store.ErrSessionRevoked):
+		s.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Session revoked", "code": "session_revoked"})
+	case errors.Is(err, store.ErrSessionExpired):
+		s.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Session expired", "code": "session_expired"})
 	default:
 		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 	}
@@ -804,6 +813,7 @@ func isUnsafeMethod(method string) bool {
 func csrfExempt(path string) bool {
 	return path == "/api/auth/login" ||
 		path == signInRoutePath || path == ssoLoginPath ||
+		path == ssoNativeStartPath || path == ssoNativeExchangePath ||
 		strings.HasPrefix(path, "/api/auth/mfa/") ||
 		path == "/api/sso/kyidentity/sync" ||
 		path == "/api/sso/kyidentity/logout" ||
@@ -814,7 +824,7 @@ func csrfExempt(path string) bool {
 }
 
 func mintsSession(path string) bool {
-	return path == "/api/auth/login" || strings.HasPrefix(path, "/api/auth/mfa/") || path == "/api/devices/pair/verify"
+	return path == "/api/auth/login" || strings.HasPrefix(path, "/api/auth/mfa/") || path == "/api/devices/pair/verify" || path == ssoNativeExchangePath
 }
 
 func jsonRequest(r *http.Request) bool {

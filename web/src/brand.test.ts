@@ -1,5 +1,8 @@
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { names, profile, workspaceTitle } from './brand';
+import { UserBlock, userDisplayName, userRoleLabel } from './components/LicenseFooter';
 import { DEFAULT_THEME, THEME_OPTIONS } from './theme';
 
 // Each flavour as ky-launch#11 tables it. `npm test` runs this file under both profiles.
@@ -29,5 +32,31 @@ describe(`the ${profile} build`, () => {
     expect(workspaceTitle('', uuid, '')).toBe(want.chat);
     expect(workspaceTitle(uuid, uuid, 'Custom Workspace')).toBe('Custom Workspace');
     expect(workspaceTitle('Acme Studio', uuid, '')).toBe('Acme Studio');
+  });
+  it('shows Everyday account only on Ky while keeping Administrator on every profile', () => {
+    const everyday = renderToStaticMarkup(
+      createElement(UserBlock, {
+        name: userDisplayName({ username: 'alice', display_name: 'Alice Vance', role: 'user' }),
+        role: userRoleLabel('user'),
+        actions: null,
+      }),
+    );
+    expect(everyday).toContain('<p class="ky-user-name">Alice Vance</p>');
+    if (profile === 'krotri') {
+      expect(everyday).not.toContain('Everyday account');
+      expect(everyday).not.toContain('ky-user-role');
+    } else {
+      expect(everyday).toContain('<p class="ky-user-role">Everyday account</p>');
+    }
+
+    const admin = renderToStaticMarkup(
+      createElement(UserBlock, {
+        name: userDisplayName({ username: 'root', display_name: 'Administrator', role: 'admin' }),
+        role: userRoleLabel('admin'),
+        actions: null,
+      }),
+    );
+    expect(admin).toContain('<p class="ky-user-name">root</p>');
+    expect(admin).toContain('<p class="ky-user-role">Administrator</p>');
   });
 });

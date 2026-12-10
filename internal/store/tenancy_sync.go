@@ -218,6 +218,7 @@ func (c *chatStore) PurgeTenantRows(ctx context.Context, tenantID string) error 
 		{`DELETE FROM attachment_upload_reservations WHERE tenant_id = ?`, []any{tenantID}},
 		{`DELETE FROM presence WHERE tenant_id = ?`, []any{tenantID}},
 		{`DELETE FROM device_pairings WHERE user_id IN (` + members + `)`, []any{tenantID}},
+		{`UPDATE session_revocations SET user_id = '', sso_sid = '' WHERE user_id IN (` + members + `)`, []any{tenantID}},
 		{`DELETE FROM users WHERE id IN (SELECT user_id FROM agents WHERE owner_user_id IN (` + members + `))`, []any{tenantID}},
 		{`DELETE FROM agents WHERE owner_user_id IN (` + members + `)`, []any{tenantID}},
 		// Sessions, MFA challenges, presence and push subscriptions cascade from users.

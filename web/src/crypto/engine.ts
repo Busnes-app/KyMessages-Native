@@ -14,7 +14,7 @@
 // State lives in a CryptoStore and is re-read inside a lock for every operation, so several tabs
 // of one user can share a device without overwriting each other's ratchets.
 import { Account, GroupSession, InboundGroupSession, Session, verifyEd25519 } from './index';
-import { Identity, Rollback, validBotList, type BotDeviceList, type TrustedMaster, type IdentityChange, type IdentityServer, type IdentityStatus, type MasterKeyRecord, type PairingJoin, type PairingOffer } from './identity';
+import { Identity, Rollback, validBotList, type BotDeviceList, type TrustedMaster, type IdentityChange, type IdentityServer, type IdentityStatus, type KeyringWrapSecrets, type MasterKeyRecord, type PairingJoin, type PairingOffer } from './identity';
 import { pqc, type BotDevice, type CallKeyRef, type Hybrid, type RoomKeyRef } from '../pqc/index';
 import { backupCoverKey, backupQueueKey, IdentityMoved, inboundKey, isObj, isStr, isTransient, parseJSON, seenKey, Transient, type InboundRecord } from './records';
 import type { CryptoStore } from './store';
@@ -876,8 +876,13 @@ export class CryptoEngine {
   }
 
   /** A new identity (the first device, or a reset); upload happens on commit. */
-  prepareIdentity(reset = false): Promise<{ recoveryKey: string; commit(): Promise<void> }> {
-    return this.identity.prepare(reset);
+  prepareIdentity(reset = false, keyring?: KeyringWrapSecrets): Promise<{ recoveryKey: string; commit(): Promise<void> }> {
+    return this.identity.prepare(reset, keyring);
+  }
+
+  /** Verifies this device with the keyring's derived secrets (hosted sign-in). */
+  restoreKeyring(secrets: KeyringWrapSecrets): Promise<number> {
+    return this.identity.restoreKeyring(secrets);
   }
 
   /** Verifies this device with the recovery key; answers the number of sessions restored. */

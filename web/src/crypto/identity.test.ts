@@ -2229,3 +2229,60 @@ describe('Round 9: transfer PQC retry, post-commit availability, atomic enrollme
     expect(waiting()).toBeGreaterThan(0);
   });
 });
+
+describe('keyring-wrapped recovery (hosted, §7 items 5 and 11)', () => {
+  // The two secrets the browser derives from the #kh= subkey; any 32 random bytes stand in here.
+  const secrets = () => ({ master: pqc.recoveryGenerate().key, backup: pqc.recoveryGenerate().key });
+
+  it('creates the identity with no recovery key, and a second browser restores everything with the same secrets', async () => {
+    const server = new FakeKeyServer();
+    const wrap = secrets();
+    const alice = await open(server, 'u_alice');
+    const p = await alice.prepareIdentity(false, wrap);
+    expect(p.recoveryKey).toBe('');
+    await p.commit();
+    server.join('r1', 'u_alice', 'u_bob');
+    const sent = await send('r1', alice, 'written before browser B existed');
+    await firstDevice(server, 'u_bob');
+    // Browser B: empty storage, same secrets (the same keyring key), no recovery key anywhere.
+    const b = await open(server, 'u_alice', 'alice_b');
+    expect(await b.identityStatus()).toMatchObject({ state: 'unverified' });
+    await b.restoreKeyring(wrap);
+    expect(await b.identityStatus()).toMatchObject({ state: 'verified' });
+    // The backup needs the master seed from the keyring-wrapped master field: B reads old history.
+    expect(await read(b, sent)).toBe('written before browser B existed');
+  }, 20_000);
+
+  it('opens the master wrap only with the master secret and the backup wrap only with the backup secret', async () => {
+    const server = new FakeKeyServer();
+    const wrap = secrets();
+    const alice = await open(server, 'u_alice');
+    await (await alice.prepareIdentity(false, wrap)).commit();
+    const other = secrets();
+    for (const [name, bad] of [
+      ['a different keyring key', other],
+      ['the purposes swapped', { master: wrap.backup, backup: wrap.master }],
+      ['only the backup secret wrong', { master: wrap.master, backup: other.backup }],
+      ['only the master secret wrong', { master: other.master, backup: wrap.backup }],
+    ] as const) {
+      const b = await open(server, 'u_alice', `alice_${name}`);
+      await expect(b.restoreKeyring(bad), name).rejects.toThrow(/does not unlock/);
+      expect(await b.identityStatus(), name).toMatchObject({ state: 'unverified' });
+    }
+    // A recovery key from the legacy flow never opens a keyring-wrapped identity either.
+    const legacy = await open(server, 'u_alice', 'alice_legacy');
+    await expect(legacy.restoreIdentity(pqc.recoveryGenerate().text)).rejects.toThrow(/does not unlock/);
+  }, 20_000);
+
+  it('uses distinct wrap labels: a swapped wrap does not verify under the other purpose', async () => {
+    const server = new FakeKeyServer();
+    const wrap = { master: pqc.recoveryGenerate().key, backup: '' };
+    wrap.backup = wrap.master; // even the same secret: the info labels differ per purpose
+    const alice = await open(server, 'u_alice');
+    await (await alice.prepareIdentity(false, wrap)).commit();
+    const stored = server.masters.get('u_alice')!;
+    const tenant = TENANT;
+    expect(() => pqc.recoveryUnwrap(wrap.master, 'backup-key', tenant, 'u_alice', stored.recovery.wrapped_master_key)).toThrow();
+    expect(() => pqc.recoveryUnwrap(wrap.master, 'master-key', tenant, 'u_alice', stored.recovery.wrapped_backup_key)).toThrow();
+  }, 20_000);
+});

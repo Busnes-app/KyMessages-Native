@@ -3,6 +3,7 @@ package sso
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -136,12 +137,28 @@ func (f *oauthFlow) config(ctx context.Context, redirectURI string) (*oauth2.Con
 	return &oauth2.Config{ClientID: f.clientID, ClientSecret: f.clientSecret, Endpoint: provider.Endpoint(), RedirectURL: redirectURI, Scopes: []string{oidc.ScopeOpenID, "profile", "email"}}, provider, nil
 }
 
+// ErrCodeExpired means the IdP refused the authorization code with invalid_grant.
+var ErrCodeExpired = errors.New("authorization code expired or invalid")
+
 func (f *oauthFlow) authCodeURL(ctx context.Context, redirectURI, state, verifier, nonce string, options ...oauth2.AuthCodeOption) (string, error) {
 	config, _, err := f.config(ctx, redirectURI)
 	if err != nil {
 		return "", err
 	}
 	options = append(options, oauth2.S256ChallengeOption(verifier), oauth2.SetAuthURLParam("nonce", nonce))
+	return config.AuthCodeURL(state, options...), nil
+}
+
+func (f *oauthFlow) authCodeURLWithChallenge(ctx context.Context, redirectURI, state, codeChallenge, nonce string, options ...oauth2.AuthCodeOption) (string, error) {
+	config, _, err := f.config(ctx, redirectURI)
+	if err != nil {
+		return "", err
+	}
+	options = append(options,
+		oauth2.SetAuthURLParam("code_challenge", codeChallenge),
+		oauth2.SetAuthURLParam("code_challenge_method", "S256"),
+		oauth2.SetAuthURLParam("nonce", nonce),
+	)
 	return config.AuthCodeURL(state, options...), nil
 }
 
@@ -161,6 +178,10 @@ func (f *oauthFlow) exchangeIDToken(ctx context.Context, code, verifier, redirec
 	}
 	token, err := config.Exchange(ctx, code, oauth2.VerifierOption(verifier))
 	if err != nil {
+		var rErr *oauth2.RetrieveError
+		if errors.As(err, &rErr) && rErr.ErrorCode == "invalid_grant" {
+			return nil, fmt.Errorf("%w: %v", ErrCodeExpired, err)
+		}
 		return nil, err
 	}
 	rawIDToken, ok := token.Extra("id_token").(string)
@@ -186,6 +207,9 @@ func claimsFromIDToken(idToken *oidc.IDToken) (*IdentityClaims, error) {
 		Role              string `json:"role"`
 		AuthTime          int64  `json:"auth_time"`
 		ExportOnly        bool   `json:"export_only"`
+		KeyringHandoff    *struct {
+			OrgID string `json:"org_id"`
+		} `json:"keyring_handoff"`
 	}
 	if err := idToken.Claims(&raw); err != nil || raw.Sub == "" || raw.SID == "" || len(raw.SID) > 256 || idToken.IssuedAt.IsZero() {
 		return nil, ErrInvalidIDToken
@@ -209,6 +233,9 @@ func claimsFromIDToken(idToken *oidc.IDToken) (*IdentityClaims, error) {
 		PreferredUsername: username,
 		Role:              raw.Role,
 		ExportOnly:        raw.ExportOnly,
+	}
+	if raw.KeyringHandoff != nil {
+		claims.KeyringHandoff, claims.KeyringOrgID = true, strings.TrimSpace(raw.KeyringHandoff.OrgID)
 	}
 	if raw.AuthTime > 0 && raw.AuthTime <= idToken.IssuedAt.Unix() && raw.AuthTime <= time.Now().Unix() {
 		claims.AuthenticatedAt = time.Unix(raw.AuthTime, 0).UTC()

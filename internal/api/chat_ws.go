@@ -171,7 +171,7 @@ func (s *Server) handleChatWS(w http.ResponseWriter, r *http.Request) {
 
 	user, sess, err := s.sessions.AuthenticateRequest(r)
 	if err != nil {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
+		s.writeAuthError(w, err)
 		return
 	}
 

@@ -5,6 +5,8 @@ import { LegalFooter } from '../components/LegalFooter';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { obj, parseUser, str, type SessionUser } from '../dto';
 import { names } from '../brand';
+import { startKeyringSignIn, type KeyringSettings } from '../chat/keyring';
+import { PQCUnavailable } from '../pqc/index';
 
 const ssoStart = '/api/sso/kyidentity/login';
 
@@ -16,20 +18,40 @@ function returnPath() {
   return pathname + search + hash;
 }
 
-export function HostedSignIn({ manual }: { manual: boolean }) {
+/** With `keyring` (hosted settings), sign-in starts by POST with a fresh keyring_pk; without, the plain GET start. */
+export function HostedSignIn({ manual, keyring }: { manual: boolean; keyring?: KeyringSettings }) {
   const started = useRef(false);
+  const [err, setErr] = useState('');
   const start = `${ssoStart}?${new URLSearchParams({ web: '1', return_to: returnPath() })}`;
+  const begin = (retry: boolean) => {
+    setErr('');
+    if (!keyring) {
+      location.replace(retry ? `${start}&retry=1&fresh=1` : start);
+      return;
+    }
+    startKeyringSignIn(returnPath(), keyring, retry).catch((e: unknown) => {
+      // A local module failure is not a network error: say so, and log only its message.
+      if (e instanceof PQCUnavailable) {
+        console.error('sign-in module failed:', e.message);
+        setErr('The sign-in code could not start in this browser. Reload the page and try again.');
+      } else setErr(`${names.account} could not be reached. Try again in a moment.`);
+    });
+  };
   useEffect(() => {
     if (!manual && !started.current) {
       started.current = true;
-      location.replace(start);
+      begin(false);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [manual, start]);
 
   return (
     <main className="panel" style={{ margin: '2rem auto', maxWidth: 420 }}>
-      {manual ? (
+      {err && <p role="alert">{err}</p>}
+      {manual && !keyring ? (
         <a className="btn" href={`${start}&retry=1&fresh=1`}>Sign in again</a>
+      ) : manual || err ? (
+        <button type="button" className="btn" onClick={() => begin(true)}>{manual ? 'Sign in again' : 'Try again'}</button>
       ) : <p role="status">Opening {names.account}…</p>}
     </main>
   );

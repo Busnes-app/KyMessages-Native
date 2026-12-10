@@ -100,6 +100,7 @@ import { ChatSidebar } from '../components/chat/ChatSidebar';
 import { MessageRow, attachmentSummary, attachmentView, editProvenance } from '../components/chat/MessageRow';
 import { RoomDetailsDrawer, type DrawerTab } from '../components/chat/RoomDetailsDrawer';
 import { CreateChannelModal, SearchModal, StartDMModal } from '../components/chat/ChatModals';
+import { encryptionOff } from '../chat/keyring';
 import { EncryptionIdentityGate, IdentityChangedBanner, useIdentityStatus, VerifyAnotherDevice } from '../components/chat/EncryptionIdentity';
 import { BotDevices } from '../components/chat/BotDevices';
 import { searchIndexFor } from '../chat/searchIndex';
@@ -109,7 +110,7 @@ import { HybridCallController, type HybridCallSnapshot } from '../rtc/hybridCall
 import { framesSupported, UNSUPPORTED_BROWSER } from '../rtc/callE2EE';
 import { workspaceTitle } from '../brand';
 import { AppRail, type SuiteApp } from '../components/AppRail';
-import { LegalFooter } from '../components/LegalFooter';
+import { LegalFooter, UnverifiedNotice } from '../components/LegalFooter';
 import { LicenseFooter } from '../components/LicenseFooter';
 
 export interface ActiveCallSummary {
@@ -1060,7 +1061,7 @@ export const Chat: React.FC<ChatProps> = ({
         ]);
         if (cancelled) return;
         // Start this browser's encryption device before any room's messages are opened.
-        void startE2EE(boot.user.id).then(() => {
+        if (!encryptionOff()) void startE2EE(boot.user.id).then(() => {
           if (!cancelled) setE2eeReady(true);
         }, () => {
           if (!cancelled && !encryptionReadyFor(boot.user.id)) setBannerError(E2EE_START_ERROR);
@@ -1131,7 +1132,7 @@ export const Chat: React.FC<ChatProps> = ({
             const boot = await fetchBootstrap(() => ({ calls: activeCallsRef.current, revisions: callRevisionsRef.current }));
             if (cancelled) return;
             // Mail may have arrived while offline, or the device may not have started.
-            void startE2EE(boot.user.id).then(receiveRoomKeys, () => undefined);
+            if (!encryptionOff()) void startE2EE(boot.user.id).then(receiveRoomKeys, () => undefined);
             setRooms(boot.rooms);
             const callMap: Record<string, CallState> = {};
             for (const [rid, c] of Object.entries(boot.active_calls)) {
@@ -2748,6 +2749,7 @@ export const Chat: React.FC<ChatProps> = ({
                 <span>Enter to send · Shift+Enter for new line</span>
                 {draft.length > 1000 && <span>{draft.length.toLocaleString()} / 16,384</span>}
               </div>
+              <UnverifiedNotice className="chat-composer-hint" />
             </div>
           </>
         ) : (

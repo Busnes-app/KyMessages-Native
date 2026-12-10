@@ -7,7 +7,7 @@ import QRCode from 'qrcode';
 import { ShieldAlert, ShieldCheck } from 'lucide-react';
 import {
   acceptIdentity, encryptionRetry, identityChanges, identityStatus, joinVerification, offerVerification, onBackupStateChanged, onEncryptionPending, onIdentityChanged,
-  ownDeviceVerified, prepareIdentity, restoreIdentity, retryEncryptionNow, StaleStatus,
+  createKeyringIdentity, ownDeviceVerified, prepareIdentity, restoreIdentity, restoreKeyringIdentity, retryEncryptionNow, StaleStatus,
 } from '../../chat/e2ee';
 
 const POLL_MS = 1500;
@@ -17,6 +17,7 @@ import { formatFingerprint, type IdentityChange, type IdentityStatus, type Pairi
 import { sleep } from '../../crypto/records';
 import { ChatDialog } from './ChatModals';
 import { names } from '../../brand';
+import { keyringActive, keyringStatus, onKeyringStatus, restartKeyringSignIn, takeRestart, wrapSecrets, type KeyringStatus } from '../../chat/keyring';
 
 const errText = (e: unknown, fallback: string) => (e instanceof Error && e.message ? e.message : fallback);
 
@@ -47,15 +48,18 @@ function CopyButton({ text, label = 'Copy' }: { text: string; label?: string }) 
 /** The first device: shows the recovery key once and uploads the identity only after "saved it". */
 export function SetUpEncryption({ reset = false, onDone, onClose }: { reset?: boolean; onDone: () => void; onClose: () => void }) {
   const [prepared, setPrepared] = useState<{ recoveryKey: string; commit(): Promise<void> }>();
-  const [saved, setSaved] = useState(false);
+  // Hosted: the keyring key wraps the seeds, so there is no recovery key to save.
+  const hosted = useRef(keyringActive()).current;
+  const [saved, setSaved] = useState(hosted);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   useEffect(() => {
     let live = true;
-    prepareIdentity(reset).then((p) => live && setPrepared(p), (e: unknown) => live && setErr(errText(e, 'Encryption could not start.')));
+    (hosted ? wrapSecrets() : Promise.resolve(undefined)).then((secrets) => prepareIdentity(reset, secrets))
+      .then((p) => live && setPrepared(p), (e: unknown) => live && setErr(errText(e, 'Encryption could not start.')));
     // The key leaves memory with the screen.
     return () => { live = false; setPrepared(undefined); };
-  }, [reset]);
+  }, [reset, hosted]);
   const submit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!prepared || !saved) return;
@@ -79,16 +83,18 @@ export function SetUpEncryption({ reset = false, onDone, onClose }: { reset?: bo
             ? 'A new identity replaces the old one. Everyone you share rooms with will see that your identity changed, and history you cannot restore stays unreadable.'
             : `Your messages are end-to-end encrypted. This recovery key is the only way to read them on a new device if you have no other signed-in device. ${names.chat} cannot recover it for you.`}
         </p>
-        {prepared ? (
+        {prepared && !hosted ? (
           <>
             <code className="e2ee-recovery-key" aria-label="Recovery key" data-testid="recovery-key">{prepared.recoveryKey}</code>
             <CopyButton text={prepared.recoveryKey} />
           </>
-        ) : !err && <p>Generating keys…</p>}
-        <label className="chat-checkbox-row">
-          <input type="checkbox" checked={saved} onChange={(e) => setSaved(e.target.checked)} disabled={!prepared || busy} />
-          I saved my recovery key somewhere safe
-        </label>
+        ) : !prepared && !err && <p>Generating keys…</p>}
+        {!hosted && (
+          <label className="chat-checkbox-row">
+            <input type="checkbox" checked={saved} onChange={(e) => setSaved(e.target.checked)} disabled={!prepared || busy} />
+            I saved my recovery key somewhere safe
+          </label>
+        )}
       </div>
       <div className="chat-modal-foot">
         <button type="button" className="btn-secondary" onClick={onClose} disabled={busy}>Not now</button>
@@ -360,6 +366,107 @@ export function useIdentityStatus(ready: boolean): [GateState, () => void] {
  * keys, so the banner stays until it is verified. A failed check says so, with Retry.
  */
 export function EncryptionIdentityGate({ gate, refresh }: { gate: GateState; refresh: () => void }) {
+  const kr = useKeyringStatus();
+  if (kr.kind !== 'off') return <KeyringGate keyring={kr} gate={gate} refresh={refresh} />;
+  return <RecoveryKeyGate gate={gate} refresh={refresh} />;
+}
+
+const LOCK_TEXT: Record<string, string> = {
+  no_key: `Encryption is locked in this browser. Unlock it with your ${names.account} to read and send messages.`,
+  continued_without_key: `Encryption is locked. Unlock it with your ${names.account} to read and send messages.`,
+  downgrade_refused: 'The sign-in could not be verified, so encryption stays locked. Restart sign-in.',
+  binding_expired: 'Unlocking took too long. Finish unlocking to continue.',
+  seed_missing: 'Unlocking was interrupted. Retry sign-in to continue.',
+  decrypt_failed: 'Encryption could not be unlocked with this sign-in. Sign in again; nothing on this device was changed.',
+  rate_limited: 'Too many attempts. Wait a moment, then retry sign-in.',
+  storage_unavailable: 'This browser is blocking site storage, which unlocking needs. Allow it for this site, then retry.',
+  unavailable: `${names.account} could not be reached. Nothing was changed; retry in a moment.`,
+};
+const LOCK_ACTION: Record<string, string> = {
+  no_key: `Unlock with ${names.account}`, continued_without_key: `Unlock with ${names.account}`, binding_expired: 'Finish unlocking',
+  seed_missing: 'Retry sign-in', rate_limited: 'Retry sign-in', storage_unavailable: 'Retry', unavailable: 'Retry',
+};
+
+/**
+ * Hosted: the keyring key opens the identity with no prompt and no recovery key. A first
+ * device creates it, a new browser verifies with it; nothing here writes without that key.
+ */
+// One unlock at a time: a remounted gate (or a second effect run) joins it, never writes twice.
+let unlocking: Promise<void> | undefined;
+function unlock(needs: 'none' | 'unverified'): Promise<void> {
+  unlocking ??= (async () => {
+    const secrets = await wrapSecrets();
+    if (needs === 'none') await createKeyringIdentity(secrets);
+    else await restoreKeyringIdentity(secrets);
+  })().finally(() => { unlocking = undefined; });
+  return unlocking;
+}
+
+function KeyringGate({ keyring, gate, refresh }: { keyring: Exclude<KeyringStatus, { kind: 'off' }>; gate: GateState; refresh: () => void }) {
+  const [failure, setFailure] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const [reset, setReset] = useState(false);
+  const needs = keyring.kind === 'ready' && (gate.state === 'none' || gate.state === 'unverified') ? gate.state : null;
+  useEffect(() => {
+    if (!needs) return;
+    let live = true;
+    setBusy(true);
+    setFailure('');
+    unlock(needs).then(() => live && refresh(), (e: unknown) => {
+      if (!live) return;
+      // A first write the server refused (an old session) restarts sign-in once; a key that
+      // does not open the identity never overwrites it.
+      if (needs === 'none' && takeRestart()) {
+        void restartKeyringSignIn().catch(() => setFailure(LOCK_TEXT.unavailable));
+        return;
+      }
+      setFailure(needs === 'none' ? errText(e, 'Encryption could not be set up.') : LOCK_TEXT.decrypt_failed);
+    }).finally(() => live && setBusy(false));
+    return () => { live = false; };
+  }, [needs, attempt, refresh]);
+
+  const restart = () => {
+    setBusy(true);
+    void restartKeyringSignIn().catch(() => { setFailure(LOCK_TEXT.unavailable); setBusy(false); });
+  };
+  if (keyring.kind === 'locked') {
+    return (
+      <div className="chat-banner chat-banner-info" role="status" data-testid="keyring-locked">
+        <ShieldAlert size={16} aria-hidden="true" />
+        <span>{failure || LOCK_TEXT[keyring.code] || LOCK_TEXT.decrypt_failed}</span>
+        <button type="button" className="btn-secondary" onClick={restart} disabled={busy}>{LOCK_ACTION[keyring.code] ?? 'Restart sign-in'}</button>
+      </div>
+    );
+  }
+  if (failure) {
+    return (
+      <>
+        <div className="chat-banner chat-banner-error" role="alert">
+          <ShieldAlert size={16} aria-hidden="true" />
+          <span>{failure}</span>
+          <button type="button" className="btn-secondary" onClick={() => { refresh(); setAttempt((n) => n + 1); }} disabled={busy}>Retry</button>
+          {gate.state === 'unverified' && <button type="button" className="btn-secondary" onClick={() => setReset(true)}>Reset identity</button>}
+        </div>
+        {reset && <SetUpEncryption reset onClose={() => setReset(false)} onDone={() => { setReset(false); refresh(); }} />}
+      </>
+    );
+  }
+  if (needs && busy) return <div className="chat-banner chat-banner-info" role="status"><ShieldAlert size={16} aria-hidden="true" /><span>Unlocking encryption…</span></div>;
+  // Verified, still loading, or a session that owes no key: the usual notices (backup, identity change).
+  return keyring.kind === 'ready' && gate.state === 'verified' ? <RecoveryKeyGate gate={gate} refresh={refresh} /> : null;
+}
+
+function useKeyringStatus(): KeyringStatus {
+  const [s, setS] = useState(keyringStatus);
+  useEffect(() => {
+    setS(keyringStatus());
+    return onKeyringStatus(() => setS(keyringStatus()));
+  }, []);
+  return s;
+}
+
+function RecoveryKeyGate({ gate, refresh }: { gate: GateState; refresh: () => void }) {
   const [open, setOpen] = useState(false);
   const [reset, setReset] = useState(false);
   const retry = useEncryptionRetry();

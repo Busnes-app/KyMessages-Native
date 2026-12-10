@@ -3,6 +3,11 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import { App } from './App';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { captureHandoffFragment } from './chat/keyring';
+
+// A hosted sign-in returns with the keyring subkey in the URL fragment: take and strip it
+// before anything can read or route on it.
+captureHandoffFragment();
 
 // Keep registration in the bundled script so script-src 'self' permits it.
 if (import.meta.env.PROD && 'serviceWorker' in navigator) {

@@ -1,10 +1,11 @@
 import { useRef, type ReactNode } from 'react';
 import mitLicenseText from '../mit.txt?raw';
-import { brandLine, names } from '../brand';
+import { brandLine, names, profile } from '../brand';
 
 /** Human role label matching the ky-ui account footer across the suite. */
 export function userRoleLabel(role?: string): string {
-  return role === 'admin' ? 'Administrator' : 'Everyday account';
+  if (role === 'admin') return 'Administrator';
+  return profile === 'krotri' ? '' : 'Everyday account';
 }
 
 /** Name over role, never the same word twice. */
@@ -20,7 +21,7 @@ export function UserBlock({ name, role, actions }: { name: string; role: string;
     <div className="ky-user">
       <div className="ky-user-copy">
         <p className="ky-user-name">{name}</p>
-        <p className="ky-user-role">{role}</p>
+        {role ? <p className="ky-user-role">{role}</p> : null}
       </div>
       <div className="ky-user-actions">{actions}</div>
     </div>

@@ -36,7 +36,7 @@ export function opt<T>(v: unknown, f: (v: unknown) => T): T | undefined {
   return v === undefined || v === null ? undefined : f(v);
 }
 
-export interface SessionUser { username: string; display_name: string; role: string; must_change_password: boolean }
+export interface SessionUser { username: string; display_name: string; role: string; must_change_password: boolean; org_id?: string; sso_subject?: string }
 /** The `user` of /api/auth/me and the sign-in replies. */
 export function parseUser(v: unknown): SessionUser {
   const o = obj(v);
@@ -45,10 +45,17 @@ export function parseUser(v: unknown): SessionUser {
     display_name: opt(o.display_name, str) ?? '',
     role: str(o.role, 32),
     must_change_password: bool(o.must_change_password),
+    org_id: opt(o.org_id, (v) => str(v, 64)),
+    sso_subject: opt(o.sso_subject, (v) => str(v, 255)),
   };
 }
 
-export interface SiteSettings { app_name: string; chat_url: string; db_driver?: string; version?: string; sign_in_mode?: 'hosted' | 'email' }
+/** How the session's sign-in handled the keyring handoff (hosted only): `declined` means it owes no key. */
+export function parseSessionKeyring(v: unknown): 'expected' | 'declined' | undefined {
+  return opt(v, (k) => oneOf(k, ['expected', 'declined'] as const));
+}
+
+export interface SiteSettings { app_name: string; chat_url: string; db_driver?: string; version?: string; sign_in_mode?: 'hosted' | 'email'; keyring?: { issuer: string; client_id: string; redirect_uri: string } }
 /** The /api/settings fields the shell uses; the rest is tiered by role and not read here. */
 export function parseSettings(v: unknown): SiteSettings {
   const o = obj(v);
@@ -56,5 +63,6 @@ export function parseSettings(v: unknown): SiteSettings {
     app_name: str(o.app_name), chat_url: opt(o.chat_url, str) ?? '', db_driver: opt(o.db_driver, (d) => str(d, 32)),
     version: opt(o.version, (d) => str(d, 64)),
     sign_in_mode: opt(o.sign_in_mode, (m) => oneOf(m, ['hosted', 'email'])),
+    keyring: opt(o.keyring, (k) => { const r = obj(k); return { issuer: str(r.issuer, 512), client_id: str(r.client_id, 256), redirect_uri: str(r.redirect_uri, 1024) }; }),
   };
 }

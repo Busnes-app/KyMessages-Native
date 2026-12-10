@@ -3,8 +3,10 @@ package config
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/netip"
 	"net/url"
 	"os"
@@ -191,13 +193,47 @@ func (r RTCConfig) LiveKitEnabled() bool {
 
 // ServerConfig defines HTTP and network settings.
 type ServerConfig struct {
-	Host         string        `json:"host"`
-	Port         int           `json:"port"`
-	AppURL       string        `json:"app_url"`
-	AppName      string        `json:"app_name"`
-	ReadTimeout  time.Duration `json:"read_timeout"`
-	WriteTimeout time.Duration `json:"write_timeout"`
-	Environment  string        `json:"environment"`
+	Host                  string        `json:"host"`
+	Port                  int           `json:"port"`
+	AppURL                string        `json:"app_url"`
+	AppName               string        `json:"app_name"`
+	ReadTimeout           time.Duration `json:"read_timeout"`
+	WriteTimeout          time.Duration `json:"write_timeout"`
+	Environment           string        `json:"environment"`
+	AndroidAssetLinksJSON string        `json:"-"`
+}
+
+// loadAndroidAssetLinks reads KY_ANDROID_ASSETLINKS_JSON (inline JSON or a file path) and checks
+// it is a JSON array once. A hosted or multi-tenant install refuses to start on a bad value;
+// a single-tenant one logs it and serves no assetlinks.
+func loadAndroidAssetLinks(raw string, strict bool) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	if !strings.HasPrefix(raw, "[") {
+		data, err := os.ReadFile(raw)
+		if err != nil {
+			return assetLinksFailure(strict, fmt.Errorf("unreadable file %q: %w", raw, err))
+		}
+		raw = strings.TrimSpace(string(data))
+	}
+	var arr []json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &arr); err != nil {
+		return assetLinksFailure(strict, fmt.Errorf("not a JSON array: %w", err))
+	}
+	if len(arr) == 0 {
+		return assetLinksFailure(strict, errors.New("empty array"))
+	}
+	return raw, nil
+}
+
+func assetLinksFailure(strict bool, err error) (string, error) {
+	if strict {
+		return "", fmt.Errorf("KY_ANDROID_ASSETLINKS_JSON: %w", err)
+	}
+	log.Printf("WARNING: ignoring KY_ANDROID_ASSETLINKS_JSON: %v", err)
+	return "", nil
 }
 
 // DatabaseConfig holds connection settings for pluggable storage (SQLite, PostgreSQL, MySQL).
@@ -351,6 +387,11 @@ func loadFromEnv(tenancyMode string) (*Config, error) {
 	appName := getEnv("KY_APP_NAME", DefaultAppName)
 	env := getEnv("KY_ENV", "development")
 
+	assetLinks, err := loadAndroidAssetLinks(getEnv("KY_ANDROID_ASSETLINKS_JSON", ""), HostedBuild || tenancyMode == TenancyMulti)
+	if err != nil {
+		return nil, err
+	}
+
 	driver := strings.ToLower(getEnv("KY_DB_DRIVER", "sqlite"))
 	dataDir := getEnv("KY_DATA_DIR", "./data")
 	dsn := getEnv("KY_DB_DSN", fmt.Sprintf("%s/ky_server.db?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)", dataDir))
@@ -476,13 +517,14 @@ func loadFromEnv(tenancyMode string) (*Config, error) {
 			Cells:      cells,
 		},
 		Server: ServerConfig{
-			Host:         host,
-			Port:         port,
-			AppURL:       strings.TrimRight(appURL, "/"),
-			AppName:      appName,
-			ReadTimeout:  15 * time.Second,
-			WriteTimeout: 15 * time.Second,
-			Environment:  env,
+			Host:                  host,
+			Port:                  port,
+			AppURL:                strings.TrimRight(appURL, "/"),
+			AppName:               appName,
+			ReadTimeout:           15 * time.Second,
+			WriteTimeout:          15 * time.Second,
+			Environment:           env,
+			AndroidAssetLinksJSON: assetLinks,
 		},
 		Database: DatabaseConfig{
 			Driver:          driver,

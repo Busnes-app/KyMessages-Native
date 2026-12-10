@@ -99,9 +99,8 @@ func toAgentView(a *store.Agent, users map[string]*store.User) agentView {
 
 // handleAgents lists native bot/agent accounts and active non-bot users eligible to own one.
 func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	tenantID, ok := s.requireUserTenant(w, r, user)
@@ -186,9 +185,8 @@ func (s *Server) agentAction(r *http.Request, action string) (ctx context.Contex
 }
 
 func (s *Server) handleAgentCreate(w http.ResponseWriter, r *http.Request) {
-	actorUser, _, ok := s.currentUser(r)
+	actorUser, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	tenantID, ok := s.requireUserTenant(w, r, actorUser)
@@ -282,9 +280,8 @@ func (s *Server) handleAgentCreate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) agentFor(w http.ResponseWriter, r *http.Request, ctx context.Context) (*store.Agent, bool) {
-	actorUser, _, ok := s.currentUser(r)
+	actorUser, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return nil, false
 	}
 	tenantID, ok := s.requireUserTenant(w, r, actorUser)

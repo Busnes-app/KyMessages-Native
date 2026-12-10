@@ -20,7 +20,7 @@ func (s *Server) totpAccount(w http.ResponseWriter, r *http.Request) (*store.Use
 	w.Header().Set("Cache-Control", "no-store")
 	user, sess, err := s.sessions.AuthenticateRequest(r)
 	if err != nil {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
+		s.writeAuthError(w, err)
 		return nil, nil, false
 	}
 	if user.SSOProvider != "local" {

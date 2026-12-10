@@ -29,6 +29,9 @@ func Handler() http.Handler {
 	fileServer := http.FileServer(http.FS(sub))
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if integrityPolicy != "" {
+			w.Header().Set("Integrity-Policy", integrityPolicy)
+		}
 		path := strings.TrimPrefix(r.URL.Path, "/")
 		if path == "" {
 			fileServer.ServeHTTP(w, r)

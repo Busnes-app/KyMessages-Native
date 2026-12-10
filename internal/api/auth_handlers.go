@@ -318,14 +318,26 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	user, _, err := s.sessions.AuthenticateRequest(r)
+	user, sess, err := s.sessions.AuthenticateRequest(r)
 	if err != nil {
+		// A native Bearer client must learn to drop its subkey; cookie answers stay unchanged.
+		if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer "+auth.NativeTokenPrefix) &&
+			(errors.Is(err, store.ErrSessionRevoked) || errors.Is(err, store.ErrSessionExpired)) {
+			s.writeAuthError(w, err)
+			return
+		}
 		s.writeJSON(w, http.StatusOK, map[string]bool{"authenticated": false})
 		return
 	}
 
-	s.writeJSON(w, http.StatusOK, map[string]any{
+	out := map[string]any{
 		"authenticated": true,
 		"user":          user,
-	})
+	}
+	// Hosted only, so a single-tenant answer is unchanged: what the sign-in said about the
+	// keyring handoff ("expected" or "declined"), absent when it carried no key.
+	if s.config.Tenancy.IsMultiTenant() && sess != nil && sess.KeyringState != keyringNone {
+		out["keyring"] = map[int]string{keyringExpected: "expected", keyringDeclined: "declined"}[sess.KeyringState]
+	}
+	s.writeJSON(w, http.StatusOK, out)
 }

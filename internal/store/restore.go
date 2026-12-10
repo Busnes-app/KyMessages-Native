@@ -37,6 +37,9 @@ func (s *SQLStore) InvalidateRestoredGrants(ctx context.Context) error {
 	}
 	for _, query := range []string{
 		`DELETE FROM sessions`,
+		`DELETE FROM session_keyring_bindings`,
+		`DELETE FROM sso_native_flows`,
+		`DELETE FROM session_revocations`,
 		`DELETE FROM mfa_challenges`,
 		`DELETE FROM device_pairings`,
 		`DELETE FROM push_subscriptions`,
