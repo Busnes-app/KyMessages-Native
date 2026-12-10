@@ -29,12 +29,12 @@ const hostedSRI = (): Plugin => ({
   apply: 'build',
   writeBundle({ dir = 'dist' }) {
     const path = join(dir, 'index.html');
-    const html = readFileSync(path, 'utf8').replace(/<script\b[^>]*>/g, (tag) => {
+    const html = readFileSync(path, 'utf8').replace(/<script\b[^>]*>/gi, (tag) => {
       const src = /\ssrc="\/([^"]+)"/.exec(tag)?.[1];
       if (!src || tag.includes(' integrity=')) throw new Error(`SRI: unexpected ${tag}`);
       return tag.replace(/>$/, ` integrity="sha384-${createHash('sha384').update(readFileSync(join(dir, src))).digest('base64')}">`);
     });
-    if (/<link\b[^>]*modulepreload/.test(html) || !html.includes(' integrity="')) throw new Error('SRI: hosted index.html has a preload or no script hash');
+    if (/<link\b[^>]*modulepreload/i.test(html) || !html.includes(' integrity="')) throw new Error('SRI: hosted index.html has a preload or no script hash');
     writeFileSync(path, html);
   },
 });
