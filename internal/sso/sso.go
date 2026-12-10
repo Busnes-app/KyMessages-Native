@@ -29,6 +29,12 @@ type IdentityClaims struct {
 	// AuthenticatedAt is the signed auth_time, or zero when absent or implausible. The IdP
 	// may reuse an old login, so only this, never the callback time, says how fresh it is.
 	AuthenticatedAt time.Time `json:"-"`
+	// KeyringHandoff is true when the ID token carries KyIdentity's keyring_handoff claim (an
+	// authorization that carried keyring_pk); KeyringOrgID is that claim's org_id.
+	KeyringHandoff bool   `json:"-"`
+	KeyringOrgID   string `json:"-"`
+	// ClientID is the OAuth client this sign-in used (the ID token's audience).
+	ClientID string `json:"-"`
 }
 
 // SSOState represents ephemeral state held during OAuth/OIDC authorization flow.

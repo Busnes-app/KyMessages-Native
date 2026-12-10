@@ -40,6 +40,9 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 
 	if s.config.Tenancy.IsMultiTenant() {
 		out["sign_in_mode"] = "hosted"
+		// Where the keyring handoff must come from: the browser checks the authorize URL's
+		// origin and the redirect it will see against these, never against the page URL.
+		out["keyring"] = map[string]string{"issuer": s.kyidentity.EffectiveIssuer(), "client_id": s.kyidentity.EffectiveClientID(), "redirect_uri": s.config.Server.AppURL + "/api/sso/kyidentity/callback"}
 		w.Header().Set("Cache-Control", "no-store")
 	} else if s.selfHostedSSO() {
 		w.Header().Set("Cache-Control", "no-store")

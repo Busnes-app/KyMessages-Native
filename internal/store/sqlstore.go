@@ -775,13 +775,13 @@ func (u *userStore) revokePasswordGrants(ctx context.Context, tx *sql.Tx, userID
 
 func (s *sessionStore) GetSession(ctx context.Context, tokenHash string) (*Session, error) {
 	q := s.store.rebind(`
-SELECT token_hash, user_id, user_agent, ip_address, created_at, expires_at, sso_sid, sso_issued_at, sso_generation, sso_issuer
+SELECT token_hash, user_id, user_agent, ip_address, created_at, expires_at, sso_sid, sso_issued_at, sso_generation, sso_issuer, keyring_expected
 FROM sessions WHERE token_hash = ?
 `)
 	var sess Session
 	err := s.store.db.QueryRowContext(ctx, q, tokenHash).Scan(
 		&sess.TokenHash, &sess.UserID, &sess.UserAgent, &sess.IPAddress,
-		&sess.CreatedAt, &sess.ExpiresAt, &sess.SID, &sess.IssuedAt, &sess.Generation, &sess.Issuer,
+		&sess.CreatedAt, &sess.ExpiresAt, &sess.SID, &sess.IssuedAt, &sess.Generation, &sess.Issuer, &sess.KeyringState,
 	)
 	if err != nil {
 		if errorsIs(err, sql.ErrNoRows) {
@@ -796,9 +796,46 @@ FROM sessions WHERE token_hash = ?
 	return &sess, nil
 }
 
+// SetKeyringBinding records the sign-in's keyring outcome on the session and, when there is
+// a binding, stores it for one claim. Expired rows go with it.
+func (s *sessionStore) SetKeyringBinding(ctx context.Context, tokenHash string, state int, binding string, expiresAt time.Time) error {
+	tx, err := s.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, s.store.rebind(`UPDATE sessions SET keyring_expected = ? WHERE token_hash = ?`), state, tokenHash)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return ErrNotFound
+	}
+	if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM session_keyring_bindings WHERE expires_at <= ? OR token_hash = ?`), time.Now().Unix(), tokenHash); err != nil {
+		return err
+	}
+	if binding != "" {
+		if _, err := tx.ExecContext(ctx, s.store.rebind(`INSERT INTO session_keyring_bindings (token_hash, binding, expires_at) VALUES (?, ?, ?)`), tokenHash, binding, expiresAt.Unix()); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// ClaimKeyringBinding deletes and returns the binding in one statement, so a replay finds none.
+func (s *sessionStore) ClaimKeyringBinding(ctx context.Context, tokenHash string) (string, error) {
+	var binding string
+	err := s.store.db.QueryRowContext(ctx, s.store.rebind(`DELETE FROM session_keyring_bindings WHERE token_hash = ? AND expires_at > ? RETURNING binding`), tokenHash, time.Now().Unix()).Scan(&binding)
+	if errorsIs(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return binding, err
+}
+
 func (s *sessionStore) DeleteSession(ctx context.Context, tokenHash string) error {
 	q := s.store.rebind("DELETE FROM sessions WHERE token_hash = ?")
 	_, err := s.store.db.ExecContext(ctx, q, tokenHash)
+	_, _ = s.store.db.ExecContext(ctx, s.store.rebind("DELETE FROM session_keyring_bindings WHERE token_hash = ?"), tokenHash)
 	return err
 }
 

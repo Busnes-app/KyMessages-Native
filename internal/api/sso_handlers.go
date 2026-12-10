@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/keyringhandoff"
 	"github.com/Busnes-app/ky-primitives/ssoroute"
 	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/ky_server_base/internal/auth"
@@ -19,6 +20,10 @@ import (
 	"github.com/Busnes-app/ky_server_base/internal/store"
 	"golang.org/x/oauth2"
 )
+
+// keyringFlowTTL is how long a keyring_pk flow's cookies live: the browser keeps its seed for
+// ten minutes (KyIdentity's handoff TTL), so the callback must still find them that long.
+const keyringFlowTTL = 600
 
 // ssoCookie sets (maxAge > 0) or deletes (maxAge < 0) one of the short-lived flow cookies.
 // Path=/ because the __Host- prefix requires it.
@@ -39,10 +44,17 @@ func (s *Server) handleKyIdentityLogin(w http.ResponseWriter, r *http.Request) {
 	hosted := s.config.Tenancy.IsMultiTenant()
 	web := hosted && query.Get("web") == "1"
 	returnTo, _ := ssoroute.SafeReturnPath(query.Get("return_to"))
-	var loginHint string
+	var loginHint, keyringPK string
+	retry := query.Get("retry") == "1"
+	if query.Has(keyringhandoff.Param) {
+		// The key would land in access logs and referrers: it travels in a POST body only.
+		w.Header().Set("Cache-Control", "no-store")
+		s.writeError(w, http.StatusBadRequest, "keyring_pk is accepted only in a POST body")
+		return
+	}
 	if r.Method == http.MethodPost {
 		w.Header().Set("Cache-Control", "no-store")
-		if !s.selfHostedSSO() {
+		if !hosted && !s.selfHostedSSO() {
 			s.writeError(w, http.StatusNotFound, "Unknown API endpoint")
 			return
 		}
@@ -53,17 +65,33 @@ func (s *Server) handleKyIdentityLogin(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			LoginHint string `json:"login_hint"`
 			ReturnTo  string `json:"return_to"`
+			KeyringPK string `json:"keyring_pk"`
+			Retry     bool   `json:"retry"`
 		}
 		if !jsonRequest(r) || !decodeStrict(w, r, &req) {
 			s.writeError(w, http.StatusBadRequest, "Invalid sign-in request")
 			return
 		}
-		web = true
+		if hosted {
+			// A hosted start always carries the browser's key, and its return path must stay
+			// on this origin: #kh= follows a fragment-free redirect wherever it points.
+			path, ok := ssoroute.SafeReturnPath(req.ReturnTo)
+			if !ok || strings.Contains(req.ReturnTo, "#") || keyringhandoff.ValidatePublicKey(req.KeyringPK) != nil {
+				s.writeError(w, http.StatusBadRequest, "Invalid sign-in request")
+				return
+			}
+			web, keyringPK, returnTo, retry = true, req.KeyringPK, path, req.Retry
+		} else if req.KeyringPK != "" {
+			s.writeError(w, http.StatusBadRequest, "Invalid sign-in request")
+			return
+		} else {
+			web = true
+			returnTo, _ = ssoroute.SafeReturnPath(req.ReturnTo)
+		}
 		loginHint = req.LoginHint
-		returnTo, _ = ssoroute.SafeReturnPath(req.ReturnTo)
 	}
 	fail := func(status int, message string) {
-		if hosted && web {
+		if hosted && web && r.Method != http.MethodPost {
 			s.writeSSOError(w, status, returnTo)
 		} else {
 			s.writeError(w, status, message)
@@ -83,7 +111,7 @@ func (s *Server) handleKyIdentityLogin(w http.ResponseWriter, r *http.Request) {
 			if c, err := r.Cookie(ssoRecentCookie); err == nil {
 				recent = c.Value
 			}
-			if query.Get("retry") != "1" && !ssoroute.ShouldAutoRedirect(key, recent, now, false) {
+			if !retry && !ssoroute.ShouldAutoRedirect(key, recent, now, false) {
 				fail(http.StatusTooManyRequests, "Suite sign-in already started")
 				return
 			}
@@ -104,17 +132,29 @@ func (s *Server) handleKyIdentityLogin(w http.ResponseWriter, r *http.Request) {
 	verifier := oauth2.GenerateVerifier()
 
 	redirectURI := fmt.Sprintf("%s/api/sso/kyidentity/callback", s.config.Server.AppURL)
-	authURL, err := s.kyidentity.BuildAuthURL(r.Context(), redirectURI, state, verifier, nonce, query.Get("fresh") == "1", loginHint)
+	var authURL string
+	var err error
+	if keyringPK != "" {
+		authURL, err = s.kyidentity.BuildKeyringAuthURL(r.Context(), redirectURI, state, verifier, nonce, keyringPK)
+	} else {
+		authURL, err = s.kyidentity.BuildAuthURL(r.Context(), redirectURI, state, verifier, nonce, query.Get("fresh") == "1", loginHint)
+	}
 	if err != nil {
 		log.Printf("[SSO] KyIdentity sign-in unavailable: %v", err)
 		fail(http.StatusBadGateway, "Suite sign-in is unavailable")
 		return
 	}
 
-	s.ssoCookie(w, "ky_pkce_"+state, verifier, 300)
-	s.ssoCookie(w, "ky_nonce_"+state, nonce, 300)
+	// A keyring flow outlives the handoff screen's ten minutes, not the usual five.
+	ttl := 300
+	if keyringPK != "" {
+		ttl = keyringFlowTTL
+		s.ssoCookie(w, "ky_kpk_"+state, keyringPK, ttl)
+	}
+	s.ssoCookie(w, "ky_pkce_"+state, verifier, ttl)
+	s.ssoCookie(w, "ky_nonce_"+state, nonce, ttl)
 	if web {
-		s.ssoCookie(w, "ky_return_"+state, base64.RawURLEncoding.EncodeToString([]byte(returnTo)), 300)
+		s.ssoCookie(w, "ky_return_"+state, base64.RawURLEncoding.EncodeToString([]byte(returnTo)), ttl)
 		if hosted {
 			writeSSOLoopCookie(w, marker, int(ssoroute.LoopWindow/time.Second))
 		}
@@ -157,9 +197,14 @@ func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request
 		fail(http.StatusBadRequest, "Invalid or expired SSO nonce")
 		return
 	}
+	var keyringPK string
+	if c, err := r.Cookie(auth.CookieName("ky_kpk_"+state, s.config.Security)); err == nil && keyringhandoff.ValidatePublicKey(c.Value) == nil {
+		keyringPK = c.Value
+	}
 	// One flow, one callback: the cookies go whatever the outcome.
 	s.ssoCookie(w, "ky_pkce_"+state, "", -1)
 	s.ssoCookie(w, "ky_nonce_"+state, "", -1)
+	s.ssoCookie(w, "ky_kpk_"+state, "", -1)
 
 	if returnTo != "" && (query.Has("error") || code == "") {
 		fail(http.StatusBadRequest, "Suite sign-in did not finish")
@@ -269,13 +314,26 @@ func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	// The handoff claim names this org; one that disagrees with the org_id claim is a forgery.
+	if keyringPK != "" && s.config.Tenancy.IsMultiTenant() && claims.KeyringHandoff && claims.KeyringOrgID != orgID {
+		s.audit(r.Context(), user.ID, r, "sso.keyring_org_mismatch", "session", "")
+		fail(http.StatusForbidden, "Suite sign-in failed; try again")
+		return
+	}
+
 	// The session is as fresh as the IdP's signed auth_time; a missing one never passes step-up.
-	_, _, err = s.sessions.IssueDerivedSession(r.Context(), w, r, user, claims.AuthenticatedAt, store.SSOSession{Issuer: claims.Issuer, SID: claims.SessionID, IssuedAt: claims.IssuedAt, Generation: generation})
+	sess, _, err := s.sessions.IssueDerivedSession(r.Context(), w, r, user, claims.AuthenticatedAt, store.SSOSession{Issuer: claims.Issuer, SID: claims.SessionID, IssuedAt: claims.IssuedAt, Generation: generation})
 	if err != nil {
 		fail(http.StatusInternalServerError, "Session creation failed")
 		return
 	}
 	s.audit(r.Context(), user.ID, r, "sso.login", "session", "")
+	if keyringPK != "" && s.config.Tenancy.IsMultiTenant() {
+		// Without a stored binding the browser stays locked and restarts sign-in; never a plaintext write.
+		if err := s.recordKeyringBinding(r.Context(), sess.TokenHash, claims, orgID, code, redirectURI, nonceCookie.Value, keyringPK); err != nil {
+			log.Printf("[SSO] keyring binding not recorded: %v", err)
+		}
+	}
 
 	if returnTo == "" {
 		http.Redirect(w, r, "/", http.StatusFound)

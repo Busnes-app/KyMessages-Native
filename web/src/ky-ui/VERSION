@@ -1,10 +1,10 @@
 {
-  "version": "0.19.2",
+  "version": "0.20.0",
   "source": "https://github.com/Busnes-app/ky-ui",
   "files": {
     "tokens.css": "818d5e00db49b4cfb9d991ffb6f32fdcbc8bbfed70b4fe3b632073372ec32c2a",
     "navigation.css": "6f3bdb994c0fde683cec39213e847108ae4594f401ab5fa82bbeaa68a2e311b1",
-    "shell.css": "3c4ad43408138eabaa9720365f49fd3199bf911963692bc0daed5d29c2385946",
+    "shell.css": "b25b23ae2a4273f3664c427512875d0dcf2660f4da54e05fe41d6aa4948f1f62",
     "appearance.css": "891ca83ec13d8f9d1d83e2707b14d0e6652150f90be46852e246e9e2c275be1c",
     "appearance-themes.css": "c328498d562c94dab05f1920fd90c6f44065d1d10f9a9b525d39fad426ce655c",
     "themes.js": "8b6d1f0659c09f391693914124a8b97c89730eb21e42db5b8422cf68b89aa906",
@@ -17,6 +17,8 @@
     "menu.d.ts": "04bf30e7cd94a29995efe1da4b699114f92976c70cfaf561ae9d21ae044ae309",
     "update.js": "bf64de4e765cbee329a29455d69323899f065c01e25e8c10772cf690f57af4e4",
     "update.d.ts": "af047788c0c52979ead9e4d12edf01ecea63ce4ad3a8d715d298bd89d8632dc9",
+    "keyring.js": "70d2dc5d9d8da3e8d693894aea7c3d1224876f606aa0bc20aa57e03d2572ce3f",
+    "keyring.d.ts": "f64d8561f2641e19e01264f73f0cfc742c9495b72a0c3163e9bd2b45e9d092c9",
     "check-vendor.mjs": "1fdca377e486e52d9e660893ebfc2f1a90ddb6578eca24d8f844bb5485f3e053",
     "brand.json": "4c48c9db47e9ecae3b1be31c56da629caa6d66edd906f0aae1bac9e6bc8f78a7",
     "brand-krotri.json": "a8371c12ad444aeffb67dde97fb8285e927d24e084fd62413b97f6203de2397e",

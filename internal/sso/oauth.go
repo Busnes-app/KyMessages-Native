@@ -186,6 +186,9 @@ func claimsFromIDToken(idToken *oidc.IDToken) (*IdentityClaims, error) {
 		Role              string `json:"role"`
 		AuthTime          int64  `json:"auth_time"`
 		ExportOnly        bool   `json:"export_only"`
+		KeyringHandoff    *struct {
+			OrgID string `json:"org_id"`
+		} `json:"keyring_handoff"`
 	}
 	if err := idToken.Claims(&raw); err != nil || raw.Sub == "" || raw.SID == "" || len(raw.SID) > 256 || idToken.IssuedAt.IsZero() {
 		return nil, ErrInvalidIDToken
@@ -209,6 +212,9 @@ func claimsFromIDToken(idToken *oidc.IDToken) (*IdentityClaims, error) {
 		PreferredUsername: username,
 		Role:              raw.Role,
 		ExportOnly:        raw.ExportOnly,
+	}
+	if raw.KeyringHandoff != nil {
+		claims.KeyringHandoff, claims.KeyringOrgID = true, strings.TrimSpace(raw.KeyringHandoff.OrgID)
 	}
 	if raw.AuthTime > 0 && raw.AuthTime <= idToken.IssuedAt.Unix() && raw.AuthTime <= time.Now().Unix() {
 		claims.AuthenticatedAt = time.Unix(raw.AuthTime, 0).UTC()

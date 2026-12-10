@@ -6,7 +6,7 @@ import { arr, bool, obj, str } from '../dto';
 import { keepStorage } from '../persist';
 import type { CallCrypto } from '../rtc/callE2EE';
 import { Conflict, CryptoEngine, DeviceChanged, EARLY, type ClaimedKey, type DeviceKeys, type KeyServer, type Mail, type QueryResult, type RoomInner } from '../crypto/engine';
-import type { BackupEntry, DeviceList, IdentityChange, IdentityStatus, MasterKeyRecord, OwnMaster, PairingJoin, PairingOffer } from '../crypto/identity';
+import type { BackupEntry, DeviceList, IdentityChange, IdentityStatus, KeyringWrapSecrets, MasterKeyRecord, OwnMaster, PairingJoin, PairingOffer } from '../crypto/identity';
 import { loadCrypto } from '../crypto/index';
 import { expectOriginal, messageFiles, needsOriginal, type OpenedEnvelope } from '../crypto/attachments';
 import { ensurePQC, loadPQC, type BotDevice, type Hybrid } from '../pqc/index';
@@ -677,15 +677,28 @@ export function identityStatus(): Promise<IdentityStatus> {
 }
 
 /** A new identity for this account: show recoveryKey, then commit once the user saved it. */
-export async function prepareIdentity(reset = false): Promise<{ recoveryKey: string; commit(): Promise<void> }> {
+export async function prepareIdentity(reset = false, keyring?: KeyringWrapSecrets): Promise<{ recoveryKey: string; commit(): Promise<void> }> {
   const { e, done } = await identityEngine();
-  const p = await e.prepareIdentity(reset);
+  const p = await e.prepareIdentity(reset, keyring);
   return { recoveryKey: p.recoveryKey, commit: async () => { await p.commit(); done(); } };
 }
 
 export async function restoreIdentity(recoveryKey: string): Promise<number> {
   const { e, done } = await identityEngine();
   const n = await e.restoreIdentity(recoveryKey);
+  done();
+  return n;
+}
+
+/** Hosted: a first identity wrapped under the keyring's derived secrets, committed at once. */
+export async function createKeyringIdentity(secrets: KeyringWrapSecrets): Promise<void> {
+  await (await prepareIdentity(false, secrets)).commit();
+}
+
+/** Hosted: verifies this device with the keyring's derived secrets. */
+export async function restoreKeyringIdentity(secrets: KeyringWrapSecrets): Promise<number> {
+  const { e, done } = await identityEngine();
+  const n = await e.restoreKeyring(secrets);
   done();
   return n;
 }

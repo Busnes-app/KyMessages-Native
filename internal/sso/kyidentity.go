@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/applysetup"
+	"github.com/Busnes-app/ky-primitives/keyringhandoff"
 	"github.com/Busnes-app/ky-primitives/recoveryclient"
 	"github.com/Busnes-app/ky-primitives/ssoroute"
 	"github.com/Busnes-app/ky-primitives/suitedir"
@@ -77,6 +78,19 @@ func (k *KyIdentityClient) OnUserRevoked(fn func(ctx context.Context, userID str
 // BuildAuthURL generates the authorization code URL with PKCE for KyIdentity.
 // fresh asks the IdP for a new credential interaction instead of reusing its own session.
 func (k *KyIdentityClient) BuildAuthURL(ctx context.Context, redirectURI, state, verifier, nonce string, fresh bool, loginHint string) (string, error) {
+	return k.buildAuthURL(ctx, redirectURI, state, verifier, nonce, fresh, loginHint, "")
+}
+
+// BuildKeyringAuthURL is BuildAuthURL for a hosted keyring handoff: keyringPK is the browser's
+// X-Wing public key, validated before it joins the URL.
+func (k *KyIdentityClient) BuildKeyringAuthURL(ctx context.Context, redirectURI, state, verifier, nonce, keyringPK string) (string, error) {
+	if keyringPK == "" {
+		return "", keyringhandoff.ErrPublicKey
+	}
+	return k.buildAuthURL(ctx, redirectURI, state, verifier, nonce, false, "", keyringPK)
+}
+
+func (k *KyIdentityClient) buildAuthURL(ctx context.Context, redirectURI, state, verifier, nonce string, fresh bool, loginHint, keyringPK string) (string, error) {
 	// The redirect uses cached issuer metadata, but a missing or unsafe managed secret still closes sign-in.
 	if managed := k.config.Installer; managed != nil {
 		if _, err := applysetup.Secret(managed.ClientSecretFile); err != nil {
@@ -88,6 +102,9 @@ func (k *KyIdentityClient) BuildAuthURL(ctx context.Context, redirectURI, state,
 		opts = append(opts, oauth2.SetAuthURLParam("prompt", "login"), oauth2.SetAuthURLParam("max_age", "0"))
 	}
 	location, err := k.flow.authCodeURL(ctx, redirectURI, state, verifier, nonce, opts...)
+	if err == nil && keyringPK != "" {
+		location, err = keyringhandoff.WithKeyringPK(location, keyringPK)
+	}
 	if err != nil || loginHint == "" {
 		return location, err
 	}
@@ -113,6 +130,7 @@ func (k *KyIdentityClient) ExchangeCode(ctx context.Context, code, verifier, red
 		return nil, err
 	}
 	claims.Provider = "kyidentity"
+	claims.ClientID = flow.clientID
 	return claims, nil
 }
 
@@ -561,6 +579,14 @@ func (k *KyIdentityClient) EffectiveIssuer() string {
 		return ""
 	}
 	return strings.TrimRight(strings.TrimSpace(k.config.KyIdentityIssuer), "/")
+}
+
+// EffectiveClientID is the OAuth client ID this server signs in with, by the same installer-first rule.
+func (k *KyIdentityClient) EffectiveClientID() string {
+	if m := k.config.Installer; m != nil && m.ClientID != "" {
+		return strings.TrimSpace(m.ClientID)
+	}
+	return strings.TrimSpace(k.config.KyIdentityClientID)
 }
 
 // Owned runtime credentials are private target references; missing files fail closed.
