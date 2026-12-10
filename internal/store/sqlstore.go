@@ -785,15 +785,19 @@ FROM sessions WHERE token_hash = ?
 	)
 	if err != nil {
 		if errorsIs(err, sql.ErrNoRows) {
-			if s.isSessionRevoked(ctx, tokenHash, time.Now().UTC()) {
+			switch s.tombstone(ctx, tokenHash, time.Now().UTC()) {
+			case tombstoneRevoked:
 				return nil, ErrSessionRevoked
+			case tombstoneExpired:
+				return nil, ErrSessionExpired
 			}
 			return nil, ErrNotFound
 		}
 		return nil, err
 	}
 	if time.Now().UTC().After(sess.ExpiresAt) {
-		// Kept until CleanExpiredSessions so every request sees session_expired, not just the first.
+		// The row goes now (its triggers retire call seats); the tombstone keeps the answer stable.
+		_ = s.expireSession(ctx, tokenHash)
 		return nil, ErrSessionExpired
 	}
 	return &sess, nil
@@ -880,7 +884,7 @@ func deleteGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string) 
 	}
 	_ = rows.Close()
 	if len(revokedHashes) > 0 {
-		if err := recordSessionRevocationsTx(ctx, st, tx, revokedHashes, time.Now().UTC()); err != nil {
+		if err := recordSessionRevocationsTx(ctx, st, tx, revokedHashes, time.Now().UTC(), false); err != nil {
 			return err
 		}
 	}
@@ -893,13 +897,9 @@ func deleteGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string) 
 	return nil
 }
 
-// ExpiredSessionRetention is how long an expired session row stays, so a client keeps
-// getting session_expired rather than a generic 401.
-const ExpiredSessionRetention = 7 * 24 * time.Hour
-
 func (s *sessionStore) CleanExpiredSessions(ctx context.Context) error {
 	q := s.store.rebind("DELETE FROM sessions WHERE expires_at < ?")
-	_, err := s.store.db.ExecContext(ctx, q, time.Now().UTC().Add(-ExpiredSessionRetention))
+	_, err := s.store.db.ExecContext(ctx, q, time.Now().UTC())
 	return err
 }
 

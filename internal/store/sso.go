@@ -178,7 +178,7 @@ func (s *sessionStore) ApplySSOLogout(ctx context.Context, issuer, subject, orgI
 		return "", nil, err
 	}
 	if len(hashes) > 0 {
-		if err := recordSessionRevocationsTx(ctx, s.store, tx, hashes, time.Now().UTC()); err != nil {
+		if err := recordSessionRevocationsTx(ctx, s.store, tx, hashes, time.Now().UTC(), false); err != nil {
 			return "", nil, err
 		}
 	}
