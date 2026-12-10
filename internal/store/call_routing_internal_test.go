@@ -501,6 +501,10 @@ func TestCallSeatExpiredSessionAndDeadOwnerAreRetired(t *testing.T) {
 				if err := s.Chat().PutCallSeat(ctx, cs, CallSeat{UserID: u.ID, PeerID: "peer-" + u.ID, SessionHash: "call-session-" + u.ID}); !errors.Is(err, ErrNotFound) {
 					t.Fatalf("expired grant issued a seat: %v", err)
 				}
+				// The sweep keeps an expired row for ExpiredSessionRetention.
+				if _, err := s.db.ExecContext(ctx, s.rebind(`UPDATE sessions SET expires_at=? WHERE token_hash=?`), time.Now().UTC().Add(-ExpiredSessionRetention-time.Minute), "call-session-"+u.ID); err != nil {
+					t.Fatal(err)
+				}
 				if err := s.Sessions().CleanExpiredSessions(ctx); err != nil {
 					t.Fatal(err)
 				}
