@@ -3,4 +3,5 @@ web/browser/server\.mjs:KyIdentity fixture  # browser-test stub server's own rep
 web/vite\.config\.ts:^const (profile|suffix) = .*'krotri'  # the build profile ID that KY_BRAND selects (ky-ui README "Brand"), not copy
 web/src/vite-env\.d\.ts:^declare const __KY_BRAND__: 'ky' \| 'krotri';$  # the build profile ID type, not copy
 web/src/theme\.ts:^const BRAND_OPTIONS = profile === 'krotri'$  # the build profile ID, not copy
+web/src/components/LicenseFooter\.tsx:^  return profile === 'krotri'  # the build profile ID, not copy
 web/browser/gallery\.mjs:krotri  # the CI brand gallery selects and checks each build by its profile ID; a test tool, not shipped
