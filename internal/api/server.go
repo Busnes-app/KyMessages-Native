@@ -502,6 +502,7 @@ func (s *Server) routes() {
 	// SSO
 	s.mux.HandleFunc("GET "+ssoLoginPath, s.handleKyIdentityLogin)
 	s.mux.HandleFunc("POST "+ssoLoginPath, s.handleKyIdentityLogin)
+	s.mux.HandleFunc("POST "+keyringBindingPath, s.handleKeyringBinding)
 	s.mux.HandleFunc("/api/sso/kyidentity/callback", s.handleKyIdentityCallback)
 	s.mux.HandleFunc("/api/sso/kyidentity/sync", s.handleKyIdentitySyncWebhook)
 	s.mux.HandleFunc("POST /api/sso/kyidentity/logout", s.handleKyIdentityLogout)

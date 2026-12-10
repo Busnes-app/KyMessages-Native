@@ -1,0 +1,122 @@
+import { act, cleanup, render, screen, waitFor, fireEvent } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as fake from '../../chat/e2eeFake';
+import { EncryptionIdentityGate, useIdentityStatus } from './EncryptionIdentity';
+
+vi.mock('../../chat/e2ee', () => import('../../chat/e2eeFake'));
+vi.mock('qrcode', () => ({ default: { toDataURL: async () => 'data:image/png;base64,AAAA' } }));
+
+// The keyring module's state is the only thing this gate reads; its crypto has its own tests.
+const kr = vi.hoisted(() => {
+  let status: { kind: string; code?: string } = { kind: 'ready' };
+  let restarts = 0;
+  const listeners = new Set<() => void>();
+  return {
+    set(s: { kind: string; code?: string }) { status = s; for (const fn of listeners) fn(); },
+    keyringStatus: () => status,
+    onKeyringStatus: (fn: () => void) => { listeners.add(fn); return () => listeners.delete(fn); },
+    keyringActive: () => status.kind === 'ready',
+    wrapSecrets: vi.fn(async () => ({ master: 'm', backup: 'b' })),
+    restartKeyringSignIn: vi.fn(async () => undefined),
+    resetRestarts() { restarts = 0; },
+    takeRestart: () => restarts++ === 0,
+  };
+});
+vi.mock('../../chat/keyring', () => ({ ...kr }));
+
+function Gate() {
+  const [gate, refresh] = useIdentityStatus(true);
+  return <EncryptionIdentityGate gate={gate} refresh={refresh} />;
+}
+
+beforeEach(() => {
+  kr.set({ kind: 'ready' });
+  kr.resetRestarts();
+  kr.restartKeyringSignIn.mockClear();
+  kr.wrapSecrets.mockClear();
+});
+afterEach(() => {
+  cleanup();
+  fake.resetFakeE2EE();
+  vi.restoreAllMocks();
+});
+
+const ASK = /recovery key|Set up encryption|Verify this device|Save your recovery key|I saved/;
+
+describe('hosted gate: the keyring key opens Chat with no prompt (§7 item 1)', () => {
+  it('creates the first identity silently: no banner, modal, checkbox or recovery key', async () => {
+    fake.setFakeIdentity({ state: 'none', quarantined: false });
+    const create = vi.spyOn(fake, 'createKeyringIdentity');
+    const prepare = vi.spyOn(fake, 'prepareIdentity');
+    const { container } = render(<Gate />);
+    await waitFor(() => expect(create).toHaveBeenCalledWith({ master: 'm', backup: 'b' }));
+    await waitFor(() => expect(container.textContent).toBe(''));
+    expect(screen.queryByText(ASK)).toBeNull();
+    expect(screen.queryByTestId('recovery-key')).toBeNull();
+    expect(prepare).not.toHaveBeenCalled(); // the 56-character key flow never starts
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it('verifies a new browser silently with the keyring secrets, never asking for a recovery key', async () => {
+    fake.setFakeIdentity({ state: 'unverified', fingerprint: 'ab'.repeat(32), quarantined: false });
+    const restore = vi.spyOn(fake, 'restoreKeyringIdentity');
+    const legacy = vi.spyOn(fake, 'restoreIdentity');
+    const { container } = render(<Gate />);
+    await waitFor(() => expect(restore).toHaveBeenCalledWith({ master: 'm', backup: 'b' }));
+    await waitFor(() => expect(container.textContent).toBe(''));
+    expect(screen.queryByText(ASK)).toBeNull();
+    expect(legacy).not.toHaveBeenCalled();
+  });
+
+  it('never overwrites an identity a wrong key could not open: it says so and offers a retry', async () => {
+    fake.setFakeIdentity({ state: 'unverified', fingerprint: 'ab'.repeat(32), quarantined: false });
+    vi.spyOn(fake, 'restoreKeyringIdentity').mockRejectedValue(new Error('does not unlock'));
+    const create = vi.spyOn(fake, 'createKeyringIdentity');
+    render(<Gate />);
+    expect(await screen.findByRole('alert')).toBeTruthy();
+    expect(screen.getByText(/nothing on this device was changed/i)).toBeTruthy();
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('restarts sign-in once when the first write fails, then stops on a retry screen', async () => {
+    fake.setFakeIdentity({ state: 'none', quarantined: false });
+    vi.spyOn(fake, 'createKeyringIdentity').mockRejectedValue(new Error('403'));
+    render(<Gate />);
+    await waitFor(() => expect(kr.restartKeyringSignIn).toHaveBeenCalledTimes(1));
+    cleanup();
+    render(<Gate />);
+    expect(await screen.findByRole('alert')).toBeTruthy();
+    expect(kr.restartKeyringSignIn).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
+  });
+
+  it.each([
+    ['no_key', 'Unlock with'],
+    ['continued_without_key', 'Unlock with'],
+    ['binding_expired', 'Finish unlocking'],
+    ['seed_missing', 'Retry sign-in'],
+    ['downgrade_refused', 'Restart sign-in'],
+    ['decrypt_failed', 'Restart sign-in'],
+  ])('locks every encryption surface on %s and offers one way forward', async (code, action) => {
+    fake.setFakeIdentity({ state: 'none', quarantined: false });
+    const create = vi.spyOn(fake, 'createKeyringIdentity');
+    kr.set({ kind: 'locked', code });
+    render(<Gate />);
+    const locked = await screen.findByTestId('keyring-locked');
+    expect(locked.textContent).toContain(action);
+    expect(screen.queryByText(ASK)).toBeNull();
+    fireEvent.click(screen.getByRole('button'));
+    await waitFor(() => expect(kr.restartKeyringSignIn).toHaveBeenCalled());
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('shows nothing, and writes nothing, for a session that owes no key', async () => {
+    fake.setFakeIdentity({ state: 'none', quarantined: false });
+    const create = vi.spyOn(fake, 'createKeyringIdentity');
+    kr.set({ kind: 'skipped' });
+    const { container } = render(<Gate />);
+    await act(async () => undefined);
+    expect(container.textContent).toBe('');
+    expect(create).not.toHaveBeenCalled();
+  });
+});

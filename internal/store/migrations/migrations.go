@@ -310,6 +310,9 @@ ALTER TABLE mfa_challenges ADD COLUMN password_hash TEXT NOT NULL DEFAULT '';`,
 	{Version: 71, Name: "e2ee_bot_devices", SQLite: e2eeBotsSchema, Postgres: e2eeBotsSchema},
 	{Version: 72, Name: "e2ee_mail_sender_master_signature", SQLite: e2eeMailSenderMasterSchema, Postgres: e2eeMailSenderMasterSchema},
 	{Version: 73, Name: "e2ee_device_xwing_key", SQLite: e2eeDeviceXWingSchema, Postgres: e2eeDeviceXWingSchema},
+	// Hosted keyring handoff: whether the sign-in owes the browser a key, and the single-use
+	// binding it claims within 60 s (public coordinates, never a key).
+	{Version: 74, Name: "session_keyring_binding", SQLite: sessionKeyringSchema, Postgres: sessionKeyringSchema},
 }
 
 const tenantDirectorySchema = `

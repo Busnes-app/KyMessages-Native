@@ -313,11 +313,16 @@
   max-width: calc(var(--ky-content-max) + 2 * var(--ky-content-inset));
   padding: var(--ky-content-inset) var(--ky-content-inset) 3rem;
 }
+/* Legal footer: last child of the main column; it sits at the column's bottom when content is short. */
+.ky-content:has(> .ky-legal-footer) { display: flex; flex-direction: column; padding-bottom: 0; }
+.ky-content > .ky-legal-footer { margin-block-start: auto; }
 /* Phones only: the licence line closes the page. */
 .ky-content-foot { display: none; }
 .ky-content-foot .ky-license-link { margin-left: 0; }
 @media (max-width: 720px) {
   .ky-app { display: block; }
+  .ky-app:has(> .ky-content > .ky-legal-footer) { display: flex; flex-direction: column; min-height: 100dvh; }
+  .ky-app > .ky-content:has(> .ky-legal-footer) { flex: 1; }
   .ky-sidebar {
     height: auto;
     overflow: visible;

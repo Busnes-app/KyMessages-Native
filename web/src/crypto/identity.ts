@@ -16,6 +16,10 @@ import type { CryptoStore } from './store';
 import { backupCoverKey, backupQueueKey, backupRefusedKey, Conflict, IdentityMoved, inboundKey, isObj, isStr, isTransient, parseJSON, sleep, Transient, type InboundRecord } from './records';
 import { names } from '../brand';
 
+/** The two 32-byte secrets (unpadded base64) derived from the keyring subkey that wrap the master
+ * and backup seeds in place of the recovery key (spec §3.2, owner option b). */
+export interface KeyringWrapSecrets { master: string; backup: string }
+
 // --- The key server, as the identity needs it (chat/e2ee.ts implements it over HTTP) ---
 
 export interface DeviceList {
@@ -915,7 +919,7 @@ export class Identity {
    * meanwhile. Nothing is uploaded until commit, which the UI calls only after the user confirms
    * they saved the recovery key; a commit retried after a lost answer is harmless.
    */
-  async prepare(reset: boolean): Promise<{ recoveryKey: string; commit(): Promise<void> }> {
+  async prepare(reset: boolean, keyring?: KeyringWrapSecrets): Promise<{ recoveryKey: string; commit(): Promise<void> }> {
     const { tenant_id, master: current } = await this.ctx.server.getMaster();
     if (current && !reset) throw new Conflict('This account already has an encryption identity');
     const expected = current?.version ?? 0;
@@ -923,7 +927,9 @@ export class Identity {
     const user = this.ctx.userId;
     const master = pqc.masterGenerate();
     const backup = pqc.xwingGenerate();
-    const recovery = pqc.recoveryGenerate();
+    // Hosted: the keyring's two derived secrets wrap the seeds, so there is no recovery key to show.
+    const recovery = keyring ? { key: keyring.master, text: '' } : pqc.recoveryGenerate();
+    const backupSecret = keyring?.backup ?? recovery.key;
     const own: OwnMaster = {
       version,
       master_key: master.public_key,
@@ -932,14 +938,14 @@ export class Identity {
       backup_generation: 0,
       recovery: {
         wrapped_master_key: pqc.recoveryWrap(recovery.key, 'master-key', tenant_id, user, master.seed),
-        wrapped_backup_key: pqc.recoveryWrap(recovery.key, 'backup-key', tenant_id, user, backup.seed),
+        wrapped_backup_key: pqc.recoveryWrap(backupSecret, 'backup-key', tenant_id, user, backup.seed),
       },
       pins: { counter: 0, sealed: '' },
     };
     // What is uploaded must restore with the key the user is about to save.
     this.checkOwn(tenant_id, own,
       pqc.recoveryUnwrap(recovery.key, 'master-key', tenant_id, user, own.recovery.wrapped_master_key),
-      pqc.recoveryUnwrap(recovery.key, 'backup-key', tenant_id, user, own.recovery.wrapped_backup_key),
+      pqc.recoveryUnwrap(backupSecret, 'backup-key', tenant_id, user, own.recovery.wrapped_backup_key),
       master.fingerprint);
     return {
       recoveryKey: recovery.text,
@@ -966,15 +972,25 @@ export class Identity {
     } catch {
       throw new Error('That is not a valid recovery key. Check it for typos.');
     }
+    return this.restoreWith({ master: key, backup: key }, 'That recovery key does not unlock this account.');
+  }
+
+  /** Verifies this device with the keyring's derived secrets (hosted): the master wrap opens
+   * under one, the backup wrap under the other, and both must match the published identity. */
+  restoreKeyring(secrets: KeyringWrapSecrets): Promise<number> {
+    return this.restoreWith(secrets, `Your ${names.account} key does not unlock this encryption identity.`);
+  }
+
+  private async restoreWith(secrets: KeyringWrapSecrets, refusal: string): Promise<number> {
     const { tenant_id, master } = await this.ctx.server.getMaster();
     if (!master) throw new Error('This account has no encryption identity to restore.');
     let masterSeed: string;
     let backupSeed: string;
     try {
-      masterSeed = pqc.recoveryUnwrap(key, 'master-key', tenant_id, this.ctx.userId, master.recovery.wrapped_master_key);
-      backupSeed = pqc.recoveryUnwrap(key, 'backup-key', tenant_id, this.ctx.userId, master.recovery.wrapped_backup_key);
+      masterSeed = pqc.recoveryUnwrap(secrets.master, 'master-key', tenant_id, this.ctx.userId, master.recovery.wrapped_master_key);
+      backupSeed = pqc.recoveryUnwrap(secrets.backup, 'backup-key', tenant_id, this.ctx.userId, master.recovery.wrapped_backup_key);
     } catch {
-      throw new Error('That recovery key does not unlock this account.');
+      throw new Error(refusal);
     }
     const fingerprint = pqc.fingerprint(master.master_key);
     this.checkOwn(tenant_id, master, masterSeed, backupSeed, fingerprint);

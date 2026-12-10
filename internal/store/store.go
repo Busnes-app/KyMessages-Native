@@ -422,6 +422,11 @@ type SessionStore interface {
 	ApplySSOLogout(ctx context.Context, issuer, subject, orgID, sid, jti string, issuedAt int64) (string, []string, error)
 	CreateSession(ctx context.Context, s *Session, expectedPasswordHash string) error
 	GetSession(ctx context.Context, tokenHash string) (*Session, error)
+	// SetKeyringBinding records the keyring state of a sign-in (sessions.keyring_expected) and
+	// the binding JSON claimable once until expiresAt (empty when none).
+	SetKeyringBinding(ctx context.Context, tokenHash string, state int, binding string, expiresAt time.Time) error
+	// ClaimKeyringBinding returns the binding once; ErrNotFound on replay, expiry or none.
+	ClaimKeyringBinding(ctx context.Context, tokenHash string) (string, error)
 	DeleteSession(ctx context.Context, tokenHash string) error
 	DeleteUserSessions(ctx context.Context, userID string) error
 	CleanExpiredSessions(ctx context.Context) error

@@ -39,10 +39,13 @@ type SSOSession struct {
 
 type Session struct {
 	SSOSession
-	TokenHash string `json:"token_hash"`
-	UserID    string `json:"user_id"`
-	UserAgent string `json:"user_agent"`
-	IPAddress string `json:"ip_address"`
+	// KeyringState is what the callback recorded about the keyring handoff: 0 none, 1 expected
+	// (the ID token carried keyring_handoff), 2 declined (a keyring flow whose token had none).
+	KeyringState int    `json:"-"`
+	TokenHash    string `json:"token_hash"`
+	UserID       string `json:"user_id"`
+	UserAgent    string `json:"user_agent"`
+	IPAddress    string `json:"ip_address"`
 	// CreatedAt is when the credentials behind this session were verified. Step-up reads it,
 	// so a session derived by pairing carries its parent's time, never a fresh one.
 	CreatedAt time.Time `json:"created_at"`

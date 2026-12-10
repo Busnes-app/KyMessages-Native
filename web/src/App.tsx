@@ -23,7 +23,8 @@ import { errorMessage, secureFetch } from './api';
 import { browserPushEndpoint, unsubscribeBrowserPush } from './chat/push';
 import { announceSignOut, forgetSearchIndex, onSignOutElsewhere } from './chat/searchIndex';
 import { abandonDevice, forgetCryptoStore, retireDevice } from './chat/e2ee';
-import { parseSettings, parseUser, type SessionUser, type SiteSettings } from './dto';
+import { parseSessionKeyring, parseSettings, parseUser, type SessionUser, type SiteSettings } from './dto';
+import { clearKeyring, initKeyring } from './chat/keyring';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AppRail, loadSuiteApps, type SuiteApp } from './components/AppRail';
 import { LegalFooter } from './components/LegalFooter';
@@ -53,6 +54,7 @@ export const App: React.FC = () => {
     setSuiteApps([]);
     setManualHostedSignIn(true);
     setUser(null);
+    void clearKeyring();
     // Both local stores go: the search index (readable history) and the device's keys.
     const results = await Promise.allSettled([forgetSearchIndex(), device()]);
     if (results.every((r) => r.status === 'fulfilled')) setNotice(message);
@@ -102,14 +104,24 @@ export const App: React.FC = () => {
           await fetch('/api/settings')
         );
 
-        if (setResp.ok) setSettings(parseSettings(await setResp.json()));
+        const loaded = setResp.ok ? parseSettings(await setResp.json()) : null;
+        if (loaded) setSettings(loaded);
 
+        let signedIn = false;
         if (authResp.ok) {
           const a: unknown = await authResp.json();
           if (typeof a === 'object' && a !== null && 'authenticated' in a && a.authenticated === true) {
-            setUser(parseUser('user' in a ? a.user : undefined));
+            const u = parseUser('user' in a ? a.user : undefined);
+            // Hosted: open or fetch the keyring key before Chat mounts, so no screen starts without it.
+            if (loaded?.keyring && u.org_id && u.sso_subject) {
+              await initKeyring(loaded.keyring, { orgId: u.org_id, userId: u.sso_subject }, parseSessionKeyring('keyring' in a ? a.keyring : undefined));
+            }
+            signedIn = true;
+            setUser(u);
           }
         }
+        // No session (signed out elsewhere, back-channel logout): the cached key goes too.
+        if (!signedIn && loaded?.keyring) await clearKeyring();
       } catch (err) {
         setError(`Could not load the console: ${err instanceof Error ? err.message : 'unknown error'}`);
       } finally {
@@ -212,7 +224,7 @@ export const App: React.FC = () => {
       <>
       {notice && <p role="status" style={{ padding: 16 }}>{notice}</p>}
       {errorAlert}
-      {settings.sign_in_mode === 'hosted' ? <div className="ky-legal-page"><HostedSignIn manual={manualHostedSignIn} /><LegalFooter /></div> : <Login
+      {settings.sign_in_mode === 'hosted' ? <div className="ky-legal-page"><HostedSignIn manual={manualHostedSignIn} keyring={settings.keyring} /><LegalFooter /></div> : <Login
         appName={settings.app_name || names.chat}
         emailFirst={settings.sign_in_mode === 'email'}
         onSuccess={(u) => {

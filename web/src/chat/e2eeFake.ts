@@ -169,6 +169,8 @@ export async function acceptIdentity(userId: string, previous: string, fingerpri
 }
 export const prepareIdentity = async () => ({ recoveryKey: 'ABCD '.repeat(14).trim(), commit: async () => setFakeIdentity({ state: 'verified', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false }) });
 export const restoreIdentity = async () => 0;
+export const createKeyringIdentity = async (_secrets?: unknown) => setFakeIdentity({ state: 'verified', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false });
+export const restoreKeyringIdentity = async (_secrets?: unknown) => 0;
 export const checkRoomIdentities = () => undefined;
 let fakePending = { pending: false, exhausted: false };
 const pendingListeners = new Set<() => void>();
