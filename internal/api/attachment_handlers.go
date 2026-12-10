@@ -95,9 +95,8 @@ func (s *Server) handleChatUploadAttachment(w http.ResponseWriter, r *http.Reque
 		s.writeError(w, http.StatusServiceUnavailable, "Attachment storage unavailable")
 		return
 	}
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	if !s.allowChatAction(w, user.ID, chatLimitUploads) {
@@ -396,9 +395,8 @@ func (s *Server) handleChatDownloadAttachment(w http.ResponseWriter, r *http.Req
 		s.writeError(w, http.StatusServiceUnavailable, "Attachment storage unavailable")
 		return
 	}
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 
@@ -485,9 +483,8 @@ func (s *Server) handleChatDownloadAttachment(w http.ResponseWriter, r *http.Req
 // Lists the caller's own staged uploads in a room they belong to, so a reloaded composer can
 // show, send or remove what still counts against their pending quota.
 func (s *Server) handleChatListStagedAttachments(w http.ResponseWriter, r *http.Request) {
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	tenantID, ok := s.requireUserTenant(w, r, user)
@@ -520,9 +517,8 @@ func (s *Server) handleChatDeleteAttachment(w http.ResponseWriter, r *http.Reque
 		s.writeError(w, http.StatusServiceUnavailable, "Attachment storage unavailable")
 		return
 	}
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 

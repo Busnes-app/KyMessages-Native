@@ -130,7 +130,7 @@ func (sm *SessionManager) IssueDerivedSession(ctx context.Context, w http.Respon
 // IssueNativeSession creates a Bearer-only session without writing browser cookies, keeping
 // CreatedAt pinned to authenticatedAt (KyIdentity auth_time) for e2eeFresh checks.
 func (sm *SessionManager) IssueNativeSession(ctx context.Context, r *http.Request, user *store.User, authenticatedAt time.Time, binding ...store.SSOSession) (*store.Session, string, error) {
-	rawToken := crypto.RandomHex(32)
+	rawToken := NativeTokenPrefix + crypto.RandomHex(32)
 	tokenHash := crypto.SHA256Hex([]byte(rawToken))
 
 	ttl := sm.config.SessionTTL
@@ -154,6 +154,9 @@ func (sm *SessionManager) IssueNativeSession(ctx context.Context, r *http.Reques
 	}
 	return sess, rawToken, nil
 }
+
+// NativeTokenPrefix marks a native app session token: Authorization: Bearer only, never a cookie.
+const NativeTokenPrefix = "kyn_"
 
 // AgentTokenPrefix identifies native KyMessages bot bearer tokens.
 const AgentTokenPrefix = "kybot_"
@@ -182,6 +185,9 @@ func (sm *SessionManager) AuthenticateRequest(r *http.Request) (*store.User, *st
 	if rawToken == "" {
 		if cookie, err := r.Cookie(CookieName(SessionCookieName, sm.config)); err == nil && cookie.Value != "" {
 			rawToken = cookie.Value
+			if strings.HasPrefix(rawToken, NativeTokenPrefix) {
+				return nil, nil, store.ErrNotFound
+			}
 		}
 	}
 

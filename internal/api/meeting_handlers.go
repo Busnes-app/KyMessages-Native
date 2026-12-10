@@ -279,9 +279,8 @@ func (s *Server) handleKyCalendarCloseMeeting(w http.ResponseWriter, r *http.Req
 // POST /api/v1/meetings — creates an instant meeting room + shareable external guest invite link.
 func (s *Server) handleCreateInstantMeeting(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	if user.Role == "bot" {
@@ -376,9 +375,8 @@ func (s *Server) handleCreateInstantMeeting(w http.ResponseWriter, r *http.Reque
 // POST /api/v1/rooms/{id}/meeting/guest-link — mints a fresh external guest invite link for a meeting room.
 func (s *Server) handleCreateRoomGuestLink(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	if user.Role == "bot" {

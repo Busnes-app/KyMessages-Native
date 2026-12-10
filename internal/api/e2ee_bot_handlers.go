@@ -104,9 +104,8 @@ func (s *Server) handleE2EEPutBotDevices(w http.ResponseWriter, r *http.Request)
 
 // GET /api/v1/bots lists the caller's active bots, whose devices the caller may vouch for.
 func (s *Server) handleOwnBots(w http.ResponseWriter, r *http.Request) {
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	type bot struct {

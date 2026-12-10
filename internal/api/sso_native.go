@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -359,12 +358,6 @@ func (s *Server) handleAndroidCallbackFallback(w http.ResponseWriter, r *http.Re
 func (s *Server) handleAndroidAssetLinks(w http.ResponseWriter, r *http.Request) {
 	raw := strings.TrimSpace(s.config.Server.AndroidAssetLinksJSON)
 	if raw == "" {
-		http.NotFound(w, r)
-		return
-	}
-	var arr []json.RawMessage
-	if err := json.Unmarshal([]byte(raw), &arr); err != nil {
-		log.Printf("[ASSETLINKS] invalid assetlinks JSON: %v", err)
 		http.NotFound(w, r)
 		return
 	}

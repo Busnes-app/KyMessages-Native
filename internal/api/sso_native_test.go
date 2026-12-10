@@ -10,10 +10,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"github.com/Busnes-app/ky_server_base/internal/auth"
 	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -617,7 +620,7 @@ func TestAndroidCallbackFallbackAndAssetLinks(t *testing.T) {
 	}
 
 	// Configured assetlinks -> 200 application/json with zero redirects.
-	const sampleLinks = `[{"relation":["delegate_permission/common.handle_all_urls"],"target":{"namespace":"android_app","package_name":"app.busnes.krotri.chat","sha256_cert_fingerprints":["AA:BB"]}}]`
+	const sampleLinks = `[{"relation":["delegate_permission/common.handle_all_urls"],"target":{"namespace":"android_app","package_name":"org.kysecurity.messages","sha256_cert_fingerprints":["AA:BB"]}}]`
 	e.cfg.Server.AndroidAssetLinksJSON = sampleLinks
 	alW2 := httptest.NewRecorder()
 	e.srv.ServeHTTP(alW2, alReq)
@@ -664,5 +667,222 @@ func TestAndroidCallbackFallbackAndAssetLinks(t *testing.T) {
 		if w.Code != http.StatusNotFound {
 			t.Fatalf("single-mode %s %s: expected 404, got %d", tc.method, tc.path, w.Code)
 		}
+	}
+}
+
+// seedFlow inserts one pending native flow for ip, created at the given time.
+func (e *keyringEnv) seedFlow(state, ip string, created time.Time) error {
+	leaf, mid, agg := store.NativePrefixHierarchy(ip)
+	now := time.Now().UTC()
+	return e.st.Sessions().CreateNativeFlow(context.Background(), &store.NativeFlow{
+		State: state, Nonce: "n", CodeChallenge: "c", KeyringPKHash: "h",
+		RedirectURI: e.cfg.Server.AppURL + "/auth/android/callback",
+		PrefixLeaf:  leaf, PrefixMid: mid, PrefixAgg: agg,
+		CreatedAt: created.Unix(), ExpiresAt: now.Add(15 * time.Minute).Unix(),
+	}, now)
+}
+
+func (e *keyringEnv) countFlows(t *testing.T, prefix string) int {
+	t.Helper()
+	// ConsumeNativeFlow is the only read path; probe by state and put nothing back.
+	n := 0
+	for i := 0; i < 12; i++ {
+		if f, err := e.st.Sessions().ConsumeNativeFlow(context.Background(), fmt.Sprintf("%s%02d", prefix, i), time.Now()); err == nil && f != nil {
+			n++
+		}
+	}
+	return n
+}
+
+// Not parallel: overrides store.SetNativeFlowMaxRowsForTest. Spec §10.2 row 10: every branch
+// of the at-cap path, so each council change (floor, fair-share eviction, no-victim refusal,
+// hard global 429) turns a case red.
+func TestNativeFlowAtCapBranches(t *testing.T) {
+	store.SetNativeFlowMaxRowsForTest(10)
+	t.Cleanup(func() { store.SetNativeFlowMaxRowsForTest(0) })
+	old, fresh := time.Now().Add(-2*time.Minute), time.Now()
+
+	t.Run("row under 60s survives", func(t *testing.T) {
+		e := newKeyringEnv(t)
+		for i := 0; i < 10; i++ {
+			if err := e.seedFlow(fmt.Sprintf("hog-%02d", i), "198.51.100.1", fresh); err != nil {
+				t.Fatalf("seed %d: %v", i, err)
+			}
+		}
+		if err := e.seedFlow("newcomer", "203.0.113.9", fresh); err != nil {
+			t.Fatalf("newcomer refused: %v", err)
+		}
+		if n := e.countFlows(t, "hog-"); n != 10 {
+			t.Fatalf("a flow under 60 s old was evicted: %d of 10 left", n)
+		}
+	})
+	t.Run("old over-share row is evicted", func(t *testing.T) {
+		e := newKeyringEnv(t)
+		for i := 0; i < 10; i++ {
+			if err := e.seedFlow(fmt.Sprintf("hog-%02d", i), "198.51.100.1", old); err != nil {
+				t.Fatalf("seed %d: %v", i, err)
+			}
+		}
+		if err := e.seedFlow("newcomer", "203.0.113.9", fresh); err != nil {
+			t.Fatalf("newcomer refused: %v", err)
+		}
+		if n := e.countFlows(t, "hog-"); n != 9 {
+			t.Fatalf("expected one over-share row evicted, %d of 10 left", n)
+		}
+	})
+	t.Run("single-row caller is admitted with no victim", func(t *testing.T) {
+		e := newKeyringEnv(t)
+		for i := 0; i < 10; i++ {
+			if err := e.seedFlow(fmt.Sprintf("one-%02d", i), fmt.Sprintf("10.0.%d.1", i), old); err != nil {
+				t.Fatalf("seed %d: %v", i, err)
+			}
+		}
+		if err := e.seedFlow("second", "10.0.0.1", fresh); err != nil {
+			t.Fatalf("caller holding one row refused at the cap: %v", err)
+		}
+		if n := e.countFlows(t, "one-"); n != 10 {
+			t.Fatalf("nobody should be evicted, %d of 10 left", n)
+		}
+	})
+	t.Run("over-share caller is refused", func(t *testing.T) {
+		e := newKeyringEnv(t)
+		for i := 0; i < 8; i++ {
+			if err := e.seedFlow(fmt.Sprintf("one-%02d", i), fmt.Sprintf("10.0.%d.1", i), old); err != nil {
+				t.Fatalf("seed %d: %v", i, err)
+			}
+		}
+		for i := 0; i < 2; i++ {
+			if err := e.seedFlow(fmt.Sprintf("two-%02d", i), "10.1.0.1", old); err != nil {
+				t.Fatalf("seed two %d: %v", i, err)
+			}
+		}
+		if err := e.seedFlow("third", "10.1.0.1", fresh); err != store.ErrNativeFlowQuota {
+			t.Fatalf("caller at fair share with no victim: expected ErrNativeFlowQuota, got %v", err)
+		}
+	})
+}
+
+// nativeToken signs a user in through start and exchange and returns the Bearer token.
+func (e *keyringEnv) nativeToken(t *testing.T, ip, sub, sid string, claims map[string]any) (*httptest.ResponseRecorder, string) {
+	t.Helper()
+	pk := xwingPK(t)
+	verifier, challenge := testPKCEPair()
+	w := e.postFromIP("/api/sso/kyidentity/native/start", ip, map[string]any{
+		"keyring_pk": pk, "code_challenge": challenge, "code_challenge_method": "S256",
+	})
+	var start struct {
+		AuthorizeURL string `json:"authorize_url"`
+		State        string `json:"state"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &start)
+	u, _ := url.Parse(start.AuthorizeURL)
+	if claims == nil {
+		claims = keyringClaims(sub, true)
+	}
+	claims["sid"] = sid
+	code := e.idp.issueNativeCode(u.Query().Get("nonce"), claims)
+	ex := e.postFromIP("/api/sso/kyidentity/native/exchange", ip, map[string]any{
+		"code": code, "state": start.State, "code_verifier": verifier, "keyring_pk": pk,
+	})
+	var out struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(ex.Body.Bytes(), &out)
+	return ex, out.Token
+}
+
+func (e *keyringEnv) bearer(method, path, token string) (int, map[string]any) {
+	req := httptest.NewRequest(method, path, strings.NewReader("{}"))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	e.srv.ServeHTTP(w, req)
+	var out map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	return w.Code, out
+}
+
+// Every native-reachable route (all /api/v1) answers a revoked session with session_revoked,
+// so a revoked phone drops its subkey whichever call it makes first.
+func TestSessionRevokedReachesEveryNativeRoute(t *testing.T) {
+	t.Parallel()
+	e := newKeyringEnv(t)
+	_, tok := e.nativeToken(t, "203.0.113.50:1", "rev-all", "sid-all", nil)
+	if tok == "" {
+		t.Fatal("no token")
+	}
+	if _, _, err := e.st.Sessions().ApplySSOLogout(context.Background(), e.idp.issuer, "rev-all", keyringOrg, "sid-all", "jti-all", time.Now().UTC().Unix()); err != nil {
+		t.Fatalf("ApplySSOLogout: %v", err)
+	}
+	src, err := os.ReadFile("server.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes := regexp.MustCompile(`HandleFunc\("([A-Z]+) (/api/v1/[^"]+)"`).FindAllStringSubmatch(string(src), -1)
+	if len(routes) < 60 {
+		t.Fatalf("route scan found only %d routes", len(routes))
+	}
+	checked := 0
+	for _, m := range routes {
+		path := regexp.MustCompile(`\{[^}]*\}`).ReplaceAllString(m[2], "x")
+		if strings.Contains(path, "/guest/") || strings.HasPrefix(path, "/api/v1/webhooks/in/") {
+			continue // token-authenticated, no session
+		}
+		checked++
+		if code, body := e.bearer(m[1], path, tok); code != http.StatusUnauthorized || body["code"] != "session_revoked" {
+			t.Errorf("%s %s: expected 401 session_revoked, got %d %v", m[1], path, code, body)
+		}
+	}
+	if checked < 55 {
+		t.Fatalf("only %d routes walked", checked)
+	}
+}
+
+func TestNativeExpiredAnswerIsStable(t *testing.T) {
+	t.Parallel()
+	e := newKeyringEnv(t)
+	ctx := context.Background()
+	u := &store.User{ID: "usr_exp_2", Username: "exp-user2", Role: "user", Status: "active", SSOProvider: "kyidentity", SSOSubject: "exp-sub2", OrgID: keyringOrg}
+	if err := e.st.Users().CreateUser(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+	raw := "expired-stable-token-value-1234567"
+	if err := e.st.Sessions().CreateSession(ctx, &store.Session{
+		TokenHash: crypto.SHA256Hex([]byte(raw)), UserID: u.ID,
+		CreatedAt: time.Now().Add(-2 * time.Hour), ExpiresAt: time.Now().Add(-time.Minute),
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 3; i++ {
+		if code, body := e.bearer(http.MethodGet, "/api/v1/rooms", raw); code != http.StatusUnauthorized || body["code"] != "session_expired" {
+			t.Fatalf("request %d: expected 401 session_expired, got %d %v", i, code, body)
+		}
+	}
+}
+
+func TestNativeKeyringOrgMismatchRefused(t *testing.T) {
+	t.Parallel()
+	e := newKeyringEnv(t)
+	claims := keyringClaims("kr-mismatch", true)
+	claims["keyring_handoff"].(map[string]any)["org_id"] = "00000000-0000-4000-8000-0000000000f2"
+	ex, tok := e.nativeToken(t, "203.0.113.51:1", "kr-mismatch", "sid-mm", claims)
+	if ex.Code != http.StatusForbidden || tok != "" {
+		t.Fatalf("keyring org mismatch: expected 403 and no token, got %d %s", ex.Code, ex.Body.String())
+	}
+}
+
+func TestNativeTokenRefusedAsCookie(t *testing.T) {
+	t.Parallel()
+	e := newKeyringEnv(t)
+	_, tok := e.nativeToken(t, "203.0.113.52:1", "cookie-sub", "sid-ck", nil)
+	if code, _ := e.bearer(http.MethodGet, "/api/v1/rooms", tok); code != http.StatusOK {
+		t.Fatalf("bearer must work, got %d", code)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/rooms", nil)
+	req.AddCookie(&http.Cookie{Name: auth.CookieName(auth.SessionCookieName, e.cfg.Security), Value: tok})
+	w := httptest.NewRecorder()
+	e.srv.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("native token as cookie: expected 401, got %d %s", w.Code, w.Body.String())
 	}
 }

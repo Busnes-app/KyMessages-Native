@@ -793,7 +793,7 @@ FROM sessions WHERE token_hash = ?
 		return nil, err
 	}
 	if time.Now().UTC().After(sess.ExpiresAt) {
-		_ = s.DeleteSession(ctx, tokenHash)
+		// Kept until CleanExpiredSessions so every request sees session_expired, not just the first.
 		return nil, ErrSessionExpired
 	}
 	return &sess, nil
@@ -893,9 +893,13 @@ func deleteGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string) 
 	return nil
 }
 
+// ExpiredSessionRetention is how long an expired session row stays, so a client keeps
+// getting session_expired rather than a generic 401.
+const ExpiredSessionRetention = 7 * 24 * time.Hour
+
 func (s *sessionStore) CleanExpiredSessions(ctx context.Context) error {
 	q := s.store.rebind("DELETE FROM sessions WHERE expires_at < ?")
-	_, err := s.store.db.ExecContext(ctx, q, time.Now().UTC())
+	_, err := s.store.db.ExecContext(ctx, q, time.Now().UTC().Add(-ExpiredSessionRetention))
 	return err
 }
 

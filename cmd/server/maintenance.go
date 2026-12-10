@@ -44,6 +44,7 @@ func maintenanceLoop(ctx context.Context, st store.Store, gate jobGate, shared b
 		case <-ticker.C:
 			if gate(ctx, "maintenance", time.Minute) {
 				sweepPairings(ctx, st)
+				sweepSessions(ctx, st)
 				sweepSuiteReplay(ctx, st)
 				sweepE2EEMailbox(ctx, st)
 				if shared {
@@ -59,6 +60,14 @@ func sweepPairings(ctx context.Context, st store.Store) {
 	defer cancel()
 	if err := st.Devices().CleanExpiredPairings(run); err != nil && ctx.Err() == nil {
 		log.Printf("[DEVICES] expired pairing sweep failed: %v", err)
+	}
+}
+
+func sweepSessions(ctx context.Context, st store.Store) {
+	run, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := st.Sessions().CleanExpiredSessions(run); err != nil && ctx.Err() == nil {
+		log.Printf("[SESSIONS] expired session sweep failed: %v", err)
 	}
 }
 

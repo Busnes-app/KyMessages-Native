@@ -103,9 +103,8 @@ func safeSuiteApps(in []suitedir.App) []suitedir.App {
 // Password sessions, bots, unconfigured KyIdentity and upstream failures answer an empty list.
 func (s *Server) handleSuiteApps(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	user, _, ok := s.currentUser(r)
+	user, _, ok := s.currentUser(w, r)
 	if !ok {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
 	apps := []suitedir.App{}
