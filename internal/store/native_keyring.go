@@ -16,9 +16,10 @@ const (
 	// NativeFlowMinEvictAge protects fresh pending flows from eviction under load.
 	NativeFlowMinEvictAge = 60 * time.Second
 
-	// RevocationTombstoneTTL retains revoked session hashes so native clients distinguish
-	// explicit/back-channel revocation from expiry without exposing unknown-token oracles.
-	RevocationTombstoneTTL = 30 * 24 * time.Hour
+	// RevocationTombstoneTTL retains session tombstones so native clients distinguish
+	// revocation from expiry without an unknown-token oracle. It must outlive the 90-day
+	// native credential cap (spec #422 §4).
+	RevocationTombstoneTTL = 100 * 24 * time.Hour
 
 	nativeLeafQuota  = 100
 	nativeV6MidQuota = 400
@@ -177,7 +178,7 @@ RETURNING state, nonce, code_challenge, keyring_pk_hash, redirect_uri, prefix_le
 
 // recordSessionRevocationsTx tombstones session hashes. A revocation replaces an expiry
 // tombstone; an expiry never replaces a revocation.
-func recordSessionRevocationsTx(ctx context.Context, st *SQLStore, tx *sql.Tx, hashes []string, now time.Time, expired bool) error {
+func recordSessionRevocationsTx(ctx context.Context, st *SQLStore, tx *sql.Tx, hashes []string, userID, sid string, now time.Time, expired bool) error {
 	nowUnix := now.UTC().Unix()
 	if _, err := tx.ExecContext(ctx, st.rebind(`DELETE FROM session_revocations WHERE expires_at <= ?`), nowUnix); err != nil {
 		return err
@@ -192,16 +193,30 @@ func recordSessionRevocationsTx(ctx context.Context, st *SQLStore, tx *sql.Tx, h
 			continue
 		}
 		if _, err := tx.ExecContext(ctx, st.rebind(`
-INSERT INTO session_revocations (token_hash, revoked_at, expires_at, expired) VALUES (?, ?, ?, ?)
-ON CONFLICT (token_hash) `+onConflict), h, nowUnix, expUnix, flag); err != nil {
+INSERT INTO session_revocations (token_hash, revoked_at, expires_at, expired, user_id, sso_sid) VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT (token_hash) `+onConflict), h, nowUnix, expUnix, flag, userID, sid); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// upgradeExpiredTombstonesTx turns the user's expiry tombstones (all of them, or one sid's plus
+// unbound ones, as ApplySSOLogout selects sessions) into revocations: the row is gone, so
+// the session sweep cannot reach them.
+func upgradeExpiredTombstonesTx(ctx context.Context, st *SQLStore, tx *sql.Tx, userID, sid string, now time.Time) error {
+	q := `UPDATE session_revocations SET expired = 0, revoked_at = ?, expires_at = ? WHERE expired = 1 AND user_id = ?`
+	args := []any{now.UTC().Unix(), now.UTC().Add(RevocationTombstoneTTL).Unix(), userID}
+	if sid != "" {
+		q += ` AND (sso_sid = ? OR sso_sid = '')`
+		args = append(args, sid)
+	}
+	_, err := tx.ExecContext(ctx, st.rebind(q), args...)
+	return err
+}
+
 // expireSession deletes an expired session and tombstones it as expired.
-func (s *sessionStore) expireSession(ctx context.Context, tokenHash string) error {
+func (s *sessionStore) expireSession(ctx context.Context, tokenHash, userID, sid string) error {
 	tx, err := s.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -213,7 +228,7 @@ func (s *sessionStore) expireSession(ctx context.Context, tokenHash string) erro
 	if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM session_keyring_bindings WHERE token_hash = ?`), tokenHash); err != nil {
 		return err
 	}
-	if err := recordSessionRevocationsTx(ctx, s.store, tx, []string{tokenHash}, time.Now().UTC(), true); err != nil {
+	if err := recordSessionRevocationsTx(ctx, s.store, tx, []string{tokenHash}, userID, sid, time.Now().UTC(), true); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -225,17 +240,25 @@ func (s *sessionStore) RevokeSessionToken(ctx context.Context, tokenHash string)
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	res, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM sessions WHERE token_hash = ?`), tokenHash)
-	if err != nil {
+	var userID, sid string
+	err = tx.QueryRowContext(ctx, s.store.rebind(`SELECT user_id, sso_sid FROM sessions WHERE token_hash = ?`), tokenHash).Scan(&userID, &sid)
+	found := err == nil
+	if err != nil && !errorsIs(err, sql.ErrNoRows) {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM sessions WHERE token_hash = ?`), tokenHash); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM session_keyring_bindings WHERE token_hash = ?`), tokenHash); err != nil {
 		return err
 	}
-	if n, err := res.RowsAffected(); err == nil && n > 0 {
-		if err := recordSessionRevocationsTx(ctx, s.store, tx, []string{tokenHash}, time.Now().UTC(), false); err != nil {
+	now := time.Now().UTC()
+	if found {
+		if err := recordSessionRevocationsTx(ctx, s.store, tx, []string{tokenHash}, userID, sid, now, false); err != nil {
 			return err
 		}
+	} else if _, err := tx.ExecContext(ctx, s.store.rebind(`UPDATE session_revocations SET expired = 0, revoked_at = ?, expires_at = ? WHERE token_hash = ? AND expired = 1`), now.Unix(), now.Add(RevocationTombstoneTTL).Unix(), tokenHash); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

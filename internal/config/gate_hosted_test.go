@@ -4,6 +4,7 @@ package config_test
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -98,5 +99,23 @@ func TestHostedBuildKeepsMultiChecks(t *testing.T) {
 	}
 	if _, err := config.LoadFromEnv(); err == nil || err.Error() != "KY_TENANCY_MODE=multi requires object storage (KY_ATTACHMENTS_S3_*)" {
 		t.Fatalf("err = %v, want the object storage requirement", err)
+	}
+}
+
+// A hosted start refuses a bad, missing or empty (`[]`) assetlinks value.
+func TestHostedBuildRefusesBadAssetLinks(t *testing.T) {
+	for name, raw := range map[string]string{
+		"bad":     `{"not":"an array"}`,
+		"missing": filepath.Join(t.TempDir(), "none.json"),
+		"empty":   `[]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			completeMultiEnv(t)
+			t.Setenv("KY_KYIDENTITY_ISSUER", "https://id.krotri.app")
+			t.Setenv("KY_ANDROID_ASSETLINKS_JSON", raw)
+			if _, err := config.LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "KY_ANDROID_ASSETLINKS_JSON") {
+				t.Fatalf("hosted start accepted %s assetlinks: %v", name, err)
+			}
+		})
 	}
 }

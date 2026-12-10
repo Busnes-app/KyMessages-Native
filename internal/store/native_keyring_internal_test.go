@@ -1,0 +1,83 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+)
+
+func tombstoneUser(t *testing.T, s *SQLStore, id, sid string, expiresIn time.Duration) string {
+	t.Helper()
+	ctx := context.Background()
+	const org = "00000000-0000-4000-8000-000000000064"
+	if _, err := s.Chat().EnsureTenant(ctx, org); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Chat().ApplyTenantDirectory(ctx, TenantDirectoryEntry{TenantID: org, Status: TenantStatusActive, Enabled: true, Valid: true, Revision: 1}); err != nil {
+		t.Fatal(err)
+	}
+	u := &User{ID: id, Username: id, SSOProvider: "kyidentity", SSOSubject: id, OrgID: "00000000-0000-4000-8000-000000000064", Role: "user", Status: "active"}
+	if err := s.Users().CreateUser(ctx, u); err != nil {
+		t.Fatalf("user: %v", err)
+	}
+	got, err := s.Users().GetUserByID(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := "hash-" + id
+	if err := s.Sessions().CreateSession(ctx, &Session{TokenHash: hash, UserID: id, CreatedAt: time.Now().Add(-2 * time.Hour), ExpiresAt: time.Now().Add(expiresIn), SSOSession: SSOSession{Issuer: "https://id.example", SID: sid, IssuedAt: time.Now().Unix()}}, got.PasswordHash); err != nil {
+		t.Fatalf("session: %v", err)
+	}
+	return hash
+}
+
+// A revoked token must keep answering session_revoked past the 90-day native credential cap.
+func TestRevocationTombstoneOutlivesNativeCredentialCap(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, _ := callRoutingStore(t)
+	for _, age := range []time.Duration{31 * 24 * time.Hour, 99 * 24 * time.Hour} {
+		hash := tombstoneUser(t, s, "ttl-user-"+age.String(), "sid", time.Hour)
+		if err := s.Sessions().RevokeSessionToken(ctx, hash); err != nil {
+			t.Fatal(err)
+		}
+		// Age the tombstone: it was written `age` ago.
+		if _, err := s.db.ExecContext(ctx, s.rebind(`UPDATE session_revocations SET expires_at = expires_at - ? WHERE token_hash = ?`), int64(age.Seconds()), hash); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Sessions().GetSession(ctx, hash); !errors.Is(err, ErrSessionRevoked) {
+			t.Fatalf("revoked %s ago: %v, want ErrSessionRevoked", age, err)
+		}
+	}
+}
+
+// Once an expired session is tombstoned its row is gone: revocation must still reach it.
+func TestRevocationUpgradesExpiredTombstone(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, _ := callRoutingStore(t)
+	revoke := map[string]func(user, hash string) error{
+		"delete-user": func(user, _ string) error { return s.Sessions().DeleteUserSessions(ctx, user) },
+		"token":       func(_, hash string) error { return s.Sessions().RevokeSessionToken(ctx, hash) },
+		"sid-logout": func(user, _ string) error {
+			_, _, err := s.Sessions().ApplySSOLogout(ctx, "https://id.example", user, "00000000-0000-4000-8000-000000000064", "sid-"+user, "jti-"+user, time.Now().Unix())
+			return err
+		},
+	}
+	for name, fn := range revoke {
+		user := "upg-" + name
+		hash := tombstoneUser(t, s, user, "sid-"+user, -time.Minute)
+		for i := 0; i < 2; i++ { // the first sight deletes the row; the second reads the tombstone
+			if _, err := s.Sessions().GetSession(ctx, hash); !errors.Is(err, ErrSessionExpired) {
+				t.Fatalf("%s: seen %d: %v, want ErrSessionExpired", name, i, err)
+			}
+		}
+		if err := fn(user, hash); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if _, err := s.Sessions().GetSession(ctx, hash); !errors.Is(err, ErrSessionRevoked) {
+			t.Fatalf("%s: after revocation: %v, want ErrSessionRevoked", name, err)
+		}
+	}
+}

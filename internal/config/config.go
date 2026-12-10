@@ -222,6 +222,9 @@ func loadAndroidAssetLinks(raw string, strict bool) (string, error) {
 	if err := json.Unmarshal([]byte(raw), &arr); err != nil {
 		return assetLinksFailure(strict, fmt.Errorf("not a JSON array: %w", err))
 	}
+	if len(arr) == 0 {
+		return assetLinksFailure(strict, errors.New("empty array"))
+	}
 	return raw, nil
 }
 

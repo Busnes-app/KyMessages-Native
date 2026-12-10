@@ -178,9 +178,12 @@ func (s *sessionStore) ApplySSOLogout(ctx context.Context, issuer, subject, orgI
 		return "", nil, err
 	}
 	if len(hashes) > 0 {
-		if err := recordSessionRevocationsTx(ctx, s.store, tx, hashes, time.Now().UTC(), false); err != nil {
+		if err := recordSessionRevocationsTx(ctx, s.store, tx, hashes, userID, sid, time.Now().UTC(), false); err != nil {
 			return "", nil, err
 		}
+	}
+	if err := upgradeExpiredTombstonesTx(ctx, s.store, tx, userID, sid, time.Now().UTC()); err != nil {
+		return "", nil, err
 	}
 	if sid != "" {
 		if _, err := tx.ExecContext(ctx, s.store.rebind("DELETE FROM device_pairings WHERE user_id = ? AND sso_sid = ?"), userID, sid); err != nil {

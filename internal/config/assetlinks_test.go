@@ -23,7 +23,7 @@ func TestLoadAndroidAssetLinks(t *testing.T) {
 			t.Fatalf("unset strict=%v: %q %v", strict, got, err)
 		}
 	}
-	bad := map[string]string{"missing file": filepath.Join(t.TempDir(), "none.json"), "not an array": `{"a":1}`, "truncated": `[{"a"`}
+	bad := map[string]string{"missing file": filepath.Join(t.TempDir(), "none.json"), "not an array": `{"a":1}`, "truncated": `[{"a"`, "empty array": `[]`}
 	for name, raw := range bad {
 		if got, err := loadAndroidAssetLinks(raw, true); err == nil || got != "" {
 			t.Errorf("%s: hosted/multi must refuse, got %q %v", name, got, err)

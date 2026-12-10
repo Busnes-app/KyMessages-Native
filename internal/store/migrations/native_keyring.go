@@ -22,7 +22,10 @@ CREATE TABLE session_revocations (
     token_hash VARCHAR(64) PRIMARY KEY,
     revoked_at BIGINT NOT NULL,
     expires_at BIGINT NOT NULL,
-    expired INTEGER NOT NULL DEFAULT 0
+    expired INTEGER NOT NULL DEFAULT 0,
+    user_id TEXT NOT NULL DEFAULT '',
+    sso_sid TEXT NOT NULL DEFAULT ''
 );
+CREATE INDEX idx_session_revocations_user ON session_revocations(user_id);
 CREATE INDEX idx_session_revocations_expires ON session_revocations(expires_at);
 `

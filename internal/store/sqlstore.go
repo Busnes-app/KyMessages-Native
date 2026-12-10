@@ -797,7 +797,7 @@ FROM sessions WHERE token_hash = ?
 	}
 	if time.Now().UTC().After(sess.ExpiresAt) {
 		// The row goes now (its triggers retire call seats); the tombstone keeps the answer stable.
-		_ = s.expireSession(ctx, tokenHash)
+		_ = s.expireSession(ctx, tokenHash, sess.UserID, sess.SID)
 		return nil, ErrSessionExpired
 	}
 	return &sess, nil
@@ -884,9 +884,12 @@ func deleteGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string) 
 	}
 	_ = rows.Close()
 	if len(revokedHashes) > 0 {
-		if err := recordSessionRevocationsTx(ctx, st, tx, revokedHashes, time.Now().UTC(), false); err != nil {
+		if err := recordSessionRevocationsTx(ctx, st, tx, revokedHashes, userID, "", time.Now().UTC(), false); err != nil {
 			return err
 		}
+	}
+	if err := upgradeExpiredTombstonesTx(ctx, st, tx, userID, "", time.Now().UTC()); err != nil {
+		return err
 	}
 	// e2ee_pairings: a pending QR offer is a short-lived grant of the account's encryption keys.
 	for _, table := range []string{"sessions", "mfa_challenges", "device_pairings", "push_subscriptions", "e2ee_pairings"} {

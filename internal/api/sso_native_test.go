@@ -886,3 +886,44 @@ func TestNativeTokenRefusedAsCookie(t *testing.T) {
 		t.Fatalf("native token as cookie: expected 401, got %d %s", w.Code, w.Body.String())
 	}
 }
+
+// The Android client also calls /api/auth/me: a revoked or expired native token must get the
+// same codes as /api/v1, while an unknown token and a cookie keep the old answer.
+func TestAuthMeAnswersNativeRevokedAndExpired(t *testing.T) {
+	t.Parallel()
+	e := newKeyringEnv(t)
+	ctx := context.Background()
+	_, tok := e.nativeToken(t, "203.0.113.53:1", "me-sub", "sid-me", nil)
+	if code, body := e.bearer(http.MethodGet, "/api/auth/me", tok); code != http.StatusOK || body["authenticated"] != true {
+		t.Fatalf("live token: %d %v", code, body)
+	}
+	if _, _, err := e.st.Sessions().ApplySSOLogout(ctx, e.idp.issuer, "me-sub", keyringOrg, "sid-me", "jti-me", time.Now().UTC().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := e.bearer(http.MethodGet, "/api/auth/me", tok); code != http.StatusUnauthorized || body["code"] != "session_revoked" {
+		t.Fatalf("revoked: %d %v", code, body)
+	}
+	if code, _ := e.bearer(http.MethodGet, "/api/settings", tok); code != http.StatusOK {
+		t.Fatalf("/api/settings is public, got %d", code)
+	}
+
+	u := &store.User{ID: "usr_me_exp", Username: "me-exp", Role: "user", Status: "active", SSOProvider: "kyidentity", SSOSubject: "me-exp", OrgID: keyringOrg}
+	if err := e.st.Users().CreateUser(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+	raw := auth.NativeTokenPrefix + "expired-me-token-0123456789"
+	if err := e.st.Sessions().CreateSession(ctx, &store.Session{
+		TokenHash: crypto.SHA256Hex([]byte(raw)), UserID: u.ID,
+		CreatedAt: time.Now().Add(-2 * time.Hour), ExpiresAt: time.Now().Add(-time.Minute),
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if code, body := e.bearer(http.MethodGet, "/api/auth/me", raw); code != http.StatusUnauthorized || body["code"] != "session_expired" {
+			t.Fatalf("expired %d: %d %v", i, code, body)
+		}
+	}
+	if code, body := e.bearer(http.MethodGet, "/api/auth/me", auth.NativeTokenPrefix+"never-issued-000000"); code != http.StatusOK || body["authenticated"] != false {
+		t.Fatalf("unknown token: %d %v", code, body)
+	}
+}

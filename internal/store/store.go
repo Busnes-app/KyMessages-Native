@@ -434,7 +434,7 @@ type SessionStore interface {
 	CreateNativeFlow(ctx context.Context, flow *NativeFlow, now time.Time) error
 	// ConsumeNativeFlow atomically deletes and returns an unexpired native flow by state.
 	ConsumeNativeFlow(ctx context.Context, state string, now time.Time) (*NativeFlow, error)
-	// RevokeSessionToken deletes a session and records a 30-day revocation tombstone so
+	// RevokeSessionToken deletes a session and records a 100-day revocation tombstone (upgrading an expiry tombstone) so
 	// native clients distinguish revocation from expiry after presenting the revoked token.
 	RevokeSessionToken(ctx context.Context, tokenHash string) error
 	DeleteSession(ctx context.Context, tokenHash string) error
