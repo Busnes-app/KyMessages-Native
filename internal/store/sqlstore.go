@@ -903,10 +903,28 @@ func deleteGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string) 
 	return nil
 }
 
+// CleanExpiredSessions tombstones each expired session as expired before it goes, so a client
+// that was offline past the TTL still hears session_expired.
 func (s *sessionStore) CleanExpiredSessions(ctx context.Context) error {
-	q := s.store.rebind("DELETE FROM sessions WHERE expires_at < ?")
-	_, err := s.store.db.ExecContext(ctx, q, time.Now().UTC())
-	return err
+	tx, err := s.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := time.Now().UTC()
+	if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM session_revocations WHERE expires_at <= ?`), now.Unix()); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, s.store.rebind(`
+INSERT INTO session_revocations (token_hash, revoked_at, expires_at, expired, user_id, sso_sid)
+SELECT token_hash, ?, ?, 1, user_id, sso_sid FROM sessions WHERE expires_at < ?
+ON CONFLICT (token_hash) DO NOTHING`), now.Unix(), now.Add(RevocationTombstoneTTL).Unix(), now); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, s.store.rebind("DELETE FROM sessions WHERE expires_at < ?"), now); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *sessionStore) CreateMFAChallenge(ctx context.Context, challenge *MFAChallenge, expectedPasswordHash string) error {

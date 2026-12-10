@@ -107,3 +107,23 @@ func TestErasureScrubsTombstoneOwner(t *testing.T) {
 		t.Fatalf("after erasure: %v, want ErrSessionRevoked", err)
 	}
 }
+
+// An expired session swept before its client returns still answers session_expired.
+func TestSweepTombstonesExpiredSessions(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, _ := callRoutingStore(t)
+	hash := tombstoneUser(t, s, "sweep-tomb", "sid-sweep", -time.Minute)
+	if err := s.Sessions().CleanExpiredSessions(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Sessions().GetSession(ctx, hash); !errors.Is(err, ErrSessionExpired) {
+		t.Fatalf("swept session: %v, want ErrSessionExpired", err)
+	}
+	if err := s.Sessions().DeleteUserSessions(ctx, "sweep-tomb"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Sessions().GetSession(ctx, hash); !errors.Is(err, ErrSessionRevoked) {
+		t.Fatalf("revoked after sweep: %v, want ErrSessionRevoked", err)
+	}
+}
