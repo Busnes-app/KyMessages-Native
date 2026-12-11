@@ -159,10 +159,30 @@ func (s *agentStore) SetAgentToken(ctx context.Context, id string, from AgentTok
 	if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM e2ee_devices WHERE user_id = ?`), botUserID); err != nil {
 		return err
 	}
-	// Clear the owner-vouched bot device list while retaining epoch as a monotonic floor so
-	// owner re-vouching advances the epoch cleanly without tripping clients' rollback guards.
-	if _, err := tx.ExecContext(ctx, s.store.rebind(`UPDATE e2ee_bot_devices SET devices = '[]', signature = '', updated_at = ? WHERE bot_user_id = ?`), now.Unix(), botUserID); err != nil {
+	// Clear the owner-vouched bot device list and advance its epoch atomically (seeding epoch 1
+	// when no row exists yet and the owner holds a master key) so any concurrent pre-renewal
+	// PutBotDevices compare-and-swap fails with ErrE2EEVersion while post-renewal owner
+	// re-vouching advances cleanly from the bumped floor.
+	upsertRes, err := tx.ExecContext(ctx, s.store.rebind(`
+		INSERT INTO e2ee_bot_devices (bot_user_id, tenant_id, owner_user_id, owner_version, epoch, devices, signature, updated_at)
+		SELECT a.user_id, COALESCE(NULLIF(u.org_id, ''), ?), a.owner_user_id, m.version, 1, '[]', '', ?
+		FROM agents a
+		JOIN users u ON u.id = a.owner_user_id
+		JOIN e2ee_master_keys m ON m.user_id = a.owner_user_id AND m.tenant_id = COALESCE(NULLIF(u.org_id, ''), ?)
+		WHERE a.id = ?
+		ON CONFLICT (bot_user_id) DO UPDATE SET
+			epoch = e2ee_bot_devices.epoch + 1,
+			devices = '[]',
+			signature = '',
+			updated_at = excluded.updated_at`),
+		DefaultTenantID, now.Unix(), DefaultTenantID, id)
+	if err != nil {
 		return err
+	}
+	if n, _ := upsertRes.RowsAffected(); n == 0 {
+		if _, err := tx.ExecContext(ctx, s.store.rebind(`UPDATE e2ee_bot_devices SET epoch = epoch + 1, devices = '[]', signature = '', updated_at = ? WHERE bot_user_id = ?`), now.Unix(), botUserID); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

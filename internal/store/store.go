@@ -515,8 +515,8 @@ type AgentStore interface {
 	// expiresAt) with AgentTokenRevoked or AgentTokenExpired. It returns ErrNotFound unless the
 	// agent still matches from (token_hash, token_state, and token_revision), so a concurrent
 	// revoke or change is never overwritten. When invalidateDevices is true, it also removes the
-	// bot's E2EE devices and clears its owner-signed bot device list (keeping the epoch floor)
-	// in the same transaction.
+	// bot's E2EE devices and clears its owner-signed bot device list while advancing its epoch
+	// in the same transaction so concurrent pre-renewal vouches cannot commit.
 	SetAgentToken(ctx context.Context, id string, from AgentTokenExpect, newTokenHash, state string, expiresAt *time.Time, invalidateDevices bool) error
 	// TouchAgentLastUsed records the most recent authenticated API/WS use of the agent.
 	TouchAgentLastUsed(ctx context.Context, id string, at time.Time) error

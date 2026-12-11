@@ -1310,26 +1310,170 @@ func TestHostedBotRenewalInvalidatesVouchedDevices(t *testing.T) {
 		t.Fatalf("bot sent mail after renewal without owner re-vouch = %d, want 403", c)
 	}
 
-	// Non-owner query does not receive bot_epochs; owner query sees epoch floor 1.
+	// Non-owner query does not receive bot_epochs; owner query sees epoch floor 2 (bumped from 1).
 	if q := queryAs(peerSC.Value); len(q.BotEpochs) != 0 {
 		t.Fatalf("peer received bot_epochs = %+v, want empty", q.BotEpochs)
 	}
-	if q := queryAs(ownerSC.Value); q.BotEpochs[botID] != 1 {
-		t.Fatalf("owner bot_epochs[%s] = %d, want 1", botID, q.BotEpochs[botID])
+	if q := queryAs(ownerSC.Value); q.BotEpochs[botID] != 2 {
+		t.Fatalf("owner bot_epochs[%s] = %d, want 2", botID, q.BotEpochs[botID])
 	}
 
-	// Rolling back to epoch 1 must be refused; vouching at epoch 2 succeeds and restores trust.
+	// Rolling back or using the pre-renewal epoch must be refused; vouching at epoch 3 succeeds.
 	if rec := doBearerJSON(t, srv, http.MethodPut, vouchPath, ownerSC.Value, botList(t, ownerID, owner.ID, botID, 0, 1, d1), nil); rec.Code != http.StatusConflict {
 		t.Fatalf("vouch rollback epoch 0->1 = %d %s, want 409", rec.Code, rec.Body.String())
 	}
-	if rec := doBearerJSON(t, srv, http.MethodPut, vouchPath, ownerSC.Value, botList(t, ownerID, owner.ID, botID, 1, 2, d1), nil); rec.Code != http.StatusOK {
-		t.Fatalf("owner re-vouch epoch 1->2 = %d %s", rec.Code, rec.Body.String())
+	if rec := doBearerJSON(t, srv, http.MethodPut, vouchPath, ownerSC.Value, botList(t, ownerID, owner.ID, botID, 1, 2, d1), nil); rec.Code != http.StatusConflict {
+		t.Fatalf("stale pre-renewal vouch epoch 1->2 = %d %s, want 409", rec.Code, rec.Body.String())
 	}
-	if q := queryAs(peerSC.Value); q.BotDevices[botID].Epoch != 2 || len(q.BotDevices[botID].Devices) != 1 {
+	if rec := doBearerJSON(t, srv, http.MethodPut, vouchPath, ownerSC.Value, botList(t, ownerID, owner.ID, botID, 2, 3, d1), nil); rec.Code != http.StatusOK {
+		t.Fatalf("owner re-vouch epoch 2->3 = %d %s", rec.Code, rec.Body.String())
+	}
+	if q := queryAs(peerSC.Value); q.BotDevices[botID].Epoch != 3 || len(q.BotDevices[botID].Devices) != 1 {
 		t.Fatalf("after owner re-vouch, peer query = %+v", q.BotDevices)
 	}
 	if c := sendMail(renewed.Token); c != http.StatusOK {
 		t.Fatalf("bot send after owner re-vouch = %d, want 200", c)
+	}
+}
+
+// TestHostedBotRenewalRejectsConcurrentVouch verifies that an owner-signed bot device update
+// prepared before hosted renewal (both from an existing epoch E and from unvouched epoch 0)
+// cannot commit after renewal even if the renewed bot re-uploads its old device keys.
+func TestHostedBotRenewalRejectsConcurrentVouch(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	_, st, cfg := setupTestServer(t)
+	cfg.Tenancy = config.TenancyConfig{Mode: config.TenancyMulti, StaffOrgID: testStaffOrg}
+	cfg.Security.SessionTTL = config.SingleTenantSessionTTL
+	cfg.Security.CookieSecure = true
+	cfg.SSO.AutoProvision = true
+	idp := newFakeIdP(t, cfg)
+	srv := api.NewServer(cfg, st)
+
+	t0 := time.Now().UTC().Truncate(time.Second)
+	clk := newTestClock(t0)
+	srv.SetClock(clk.Now)
+	admitOrg(t, st, testStaffOrg)
+
+	staffAdmin := &store.User{
+		ID: "usr_staff_cvouch", Username: "staffcvouch", Role: "admin", Status: "active",
+		SSOProvider: "kyidentity", SSOSubject: "staff-cvouch-1", OrgID: testStaffOrg,
+	}
+	if err := st.Users().CreateUser(ctx, staffAdmin); err != nil {
+		t.Fatal(err)
+	}
+	signIn := func(sub, uname string) (*http.Cookie, *http.Cookie) {
+		t.Helper()
+		w := idp.signIn(srv, map[string]any{
+			"sub": sub, "preferred_username": uname, "org_id": testStaffOrg, "auth_time": clk.Now().Unix(),
+		})
+		var sc, cc *http.Cookie
+		for _, ck := range w.Result().Cookies() {
+			if ck.Name == "__Host-ky_session" {
+				sc = ck
+			} else if ck.Name == "__Host-ky_csrf" {
+				cc = ck
+			}
+		}
+		if sc == nil || cc == nil {
+			t.Fatalf("signIn(%s): %d %s", uname, w.Code, w.Body.String())
+		}
+		return sc, cc
+	}
+	staffSC, staffCC := signIn("staff-cvouch-1", "staffcvouch")
+	ownerSC, _ := signIn("owner-cvouch-1", "ownercvouch")
+	owner, err := st.Users().GetUserBySSO(ctx, "kyidentity", "owner-cvouch-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerID := newIdentity(t, testStaffOrg, owner.ID)
+	if rec := doBearerJSON(t, srv, http.MethodPut, "/api/v1/keys/master", ownerSC.Value, ownerID.put(t, 0), nil); rec.Code != http.StatusOK {
+		t.Fatalf("master key = %d %s", rec.Code, rec.Body.String())
+	}
+
+	staffDo := func(method, path string, body any) *httptest.ResponseRecorder {
+		var rdr *strings.Reader
+		if body != nil {
+			raw, _ := json.Marshal(body)
+			rdr = strings.NewReader(string(raw))
+		} else {
+			rdr = strings.NewReader("")
+		}
+		req := httptest.NewRequest(method, path, rdr)
+		req.AddCookie(staffSC)
+		req.AddCookie(staffCC)
+		req.Header.Set("X-CSRF-Token", staffCC.Value)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Case A: bot already vouched at epoch 1; owner prepares update (1->2) before renewal.
+	var botA struct {
+		Agent struct {
+			ID     string `json:"id"`
+			UserID string `json:"user_id"`
+		} `json:"agent"`
+		Token string `json:"token"`
+	}
+	decodeBody(t, staffDo(http.MethodPost, "/api/admin/agents", map[string]string{"name": "agent-cvouch-a", "owner": owner.ID}).Body.Bytes(), &botA)
+	dA := newTestDevice(t, botA.Agent.UserID, "BOTCVOUCHA1")
+	registerDevice(t, srv, botA.Token, dA)
+	vouchPathA := "/api/v1/keys/bots/" + botA.Agent.UserID + "/devices"
+	if rec := doBearerJSON(t, srv, http.MethodPut, vouchPathA, ownerSC.Value, botList(t, ownerID, owner.ID, botA.Agent.UserID, 0, 1, dA), nil); rec.Code != http.StatusOK {
+		t.Fatalf("botA initial vouch = %d %s", rec.Code, rec.Body.String())
+	}
+	// Owner signs concurrent update reading epoch 1 before renewal.
+	preRenewalVouchA := botList(t, ownerID, owner.ID, botA.Agent.UserID, 1, 2, dA)
+	var renewedA struct {
+		Token string `json:"token"`
+	}
+	renewRecA := staffDo(http.MethodPost, "/api/admin/agents/"+botA.Agent.ID+"/rotate", nil)
+	if renewRecA.Code != http.StatusOK {
+		t.Fatalf("renew botA = %d %s", renewRecA.Code, renewRecA.Body.String())
+	}
+	decodeBody(t, renewRecA.Body.Bytes(), &renewedA)
+	// Bot re-uploads its old device keys with the renewed token; stale pre-renewal vouch must fail.
+	registerDevice(t, srv, renewedA.Token, dA)
+	if rec := doBearerJSON(t, srv, http.MethodPut, vouchPathA, ownerSC.Value, preRenewalVouchA, nil); rec.Code != http.StatusConflict {
+		t.Fatalf("botA pre-renewal concurrent vouch (1->2) = %d %s, want 409", rec.Code, rec.Body.String())
+	}
+	// Fresh post-renewal vouch at bumped epoch floor (2->3) succeeds.
+	if rec := doBearerJSON(t, srv, http.MethodPut, vouchPathA, ownerSC.Value, botList(t, ownerID, owner.ID, botA.Agent.UserID, 2, 3, dA), nil); rec.Code != http.StatusOK {
+		t.Fatalf("botA post-renewal vouch (2->3) = %d %s, want 200", rec.Code, rec.Body.String())
+	}
+
+	// Case B: bot never vouched (epoch 0); owner prepares initial vouch (0->1) before renewal.
+	var botB struct {
+		Agent struct {
+			ID     string `json:"id"`
+			UserID string `json:"user_id"`
+		} `json:"agent"`
+		Token string `json:"token"`
+	}
+	decodeBody(t, staffDo(http.MethodPost, "/api/admin/agents", map[string]string{"name": "agent-cvouch-b", "owner": owner.ID}).Body.Bytes(), &botB)
+	dB := newTestDevice(t, botB.Agent.UserID, "BOTCVOUCHB1")
+	registerDevice(t, srv, botB.Token, dB)
+	vouchPathB := "/api/v1/keys/bots/" + botB.Agent.UserID + "/devices"
+	preRenewalVouchB := botList(t, ownerID, owner.ID, botB.Agent.UserID, 0, 1, dB)
+	var renewedB struct {
+		Token string `json:"token"`
+	}
+	renewRecB := staffDo(http.MethodPost, "/api/admin/agents/"+botB.Agent.ID+"/rotate", nil)
+	if renewRecB.Code != http.StatusOK {
+		t.Fatalf("renew botB = %d %s", renewRecB.Code, renewRecB.Body.String())
+	}
+	decodeBody(t, renewRecB.Body.Bytes(), &renewedB)
+	registerDevice(t, srv, renewedB.Token, dB)
+	if rec := doBearerJSON(t, srv, http.MethodPut, vouchPathB, ownerSC.Value, preRenewalVouchB, nil); rec.Code != http.StatusConflict {
+		t.Fatalf("botB pre-renewal concurrent vouch (0->1) = %d %s, want 409", rec.Code, rec.Body.String())
+	}
+	// Fresh post-renewal vouch at bumped epoch floor (1->2) succeeds.
+	if rec := doBearerJSON(t, srv, http.MethodPut, vouchPathB, ownerSC.Value, botList(t, ownerID, owner.ID, botB.Agent.UserID, 1, 2, dB), nil); rec.Code != http.StatusOK {
+		t.Fatalf("botB post-renewal vouch (1->2) = %d %s, want 200", rec.Code, rec.Body.String())
 	}
 }
 

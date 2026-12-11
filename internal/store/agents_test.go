@@ -258,3 +258,94 @@ func TestAgentTokenRevokeBeatsStaleReissue(t *testing.T) {
 		t.Fatalf("ordering 2 reissued token still active: %v", err)
 	}
 }
+
+// TestAgentRenewalRejectsConcurrentVouch verifies that SetAgentToken with invalidateDevices=true
+// atomically advances e2ee_bot_devices.epoch (both from an existing epoch E and from unvouched
+// epoch 0) so a concurrent pre-renewal PutBotDevices compare-and-swap fails with ErrE2EEVersion.
+func TestAgentRenewalRejectsConcurrentVouch(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := newTestStore(t)
+	const org = "00000000-0000-4000-8000-0000000000e1"
+	if _, err := st.Chat().EnsureTenant(ctx, org); err != nil {
+		t.Fatal(err)
+	}
+	owner := &store.User{
+		ID: "usr_ren_cv", Username: "rencvowner", Role: "user", Status: "active",
+		SSOProvider: "kyidentity", SSOSubject: "sub-ren-cv", OrgID: org,
+	}
+	botA := &store.User{ID: "bot_ren_cv_a", Username: "agent-ren-cv-a", Role: "bot", Status: "active", SSOProvider: "bot", OrgID: org}
+	botB := &store.User{ID: "bot_ren_cv_b", Username: "agent-ren-cv-b", Role: "bot", Status: "active", SSOProvider: "bot", OrgID: org}
+	for _, u := range []*store.User{owner, botA, botB} {
+		if err := st.Users().CreateUser(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.E2EE().PutMasterKey(ctx, &store.E2EEMasterKey{
+		TenantID: org, UserID: owner.ID, Version: 1, MasterKey: "mk", SelfSignature: "ms",
+		BackupKey: "bk", BackupSignature: "bs", RecoveryMaster: "rm", RecoveryBackup: "rb",
+	}, 0); err != nil {
+		t.Fatalf("PutMasterKey: %v", err)
+	}
+	okProof := func(string) error { return nil }
+
+	// Case A: existing vouched list at epoch 1 -> renewal advances to epoch 2 -> stale (1->2) fails.
+	a := &store.Agent{
+		ID: "agt_ren_cv_a", UserID: botA.ID, Username: botA.Username, DisplayName: "Bot A",
+		OwnerUserID: owner.ID, TokenHash: "hash_a1", TokenState: store.AgentTokenActive, CreatedBy: "admin",
+	}
+	if err := st.Agents().CreateAgent(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.E2EE().PutBotDevices(ctx, &store.E2EEBotDevices{
+		TenantID: org, BotUserID: botA.ID, OwnerUserID: owner.ID, OwnerVersion: 1,
+		Epoch: 1, Devices: `[{"device_id":"DEV1"}]`, Signature: "sig1",
+	}, 0, okProof); err != nil {
+		t.Fatalf("PutBotDevices initial: %v", err)
+	}
+	if err := st.Agents().SetAgentToken(ctx, a.ID, store.AgentTokenExpect{
+		TokenHash: "hash_a1", State: store.AgentTokenActive, Revision: 0,
+	}, "hash_a2", store.AgentTokenActive, nil, true); err != nil {
+		t.Fatalf("SetAgentToken renew A: %v", err)
+	}
+	// Pre-renewal write expecting epoch 1 must fail with ErrE2EEVersion.
+	if err := st.E2EE().PutBotDevices(ctx, &store.E2EEBotDevices{
+		TenantID: org, BotUserID: botA.ID, OwnerUserID: owner.ID, OwnerVersion: 1,
+		Epoch: 2, Devices: `[{"device_id":"DEV1"}]`, Signature: "sig_stale",
+	}, 1, okProof); !errors.Is(err, store.ErrE2EEVersion) {
+		t.Fatalf("stale PutBotDevices(1->2) after renewal = %v, want ErrE2EEVersion", err)
+	}
+	// Post-renewal write expecting bumped epoch 2 succeeds.
+	if err := st.E2EE().PutBotDevices(ctx, &store.E2EEBotDevices{
+		TenantID: org, BotUserID: botA.ID, OwnerUserID: owner.ID, OwnerVersion: 1,
+		Epoch: 3, Devices: `[{"device_id":"DEV1"}]`, Signature: "sig_fresh",
+	}, 2, okProof); err != nil {
+		t.Fatalf("fresh PutBotDevices(2->3) after renewal = %v", err)
+	}
+
+	// Case B: unvouched bot (epoch 0) -> renewal seeds epoch 1 -> stale (0->1) fails.
+	b := &store.Agent{
+		ID: "agt_ren_cv_b", UserID: botB.ID, Username: botB.Username, DisplayName: "Bot B",
+		OwnerUserID: owner.ID, TokenHash: "hash_b1", TokenState: store.AgentTokenActive, CreatedBy: "admin",
+	}
+	if err := st.Agents().CreateAgent(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Agents().SetAgentToken(ctx, b.ID, store.AgentTokenExpect{
+		TokenHash: "hash_b1", State: store.AgentTokenActive, Revision: 0,
+	}, "hash_b2", store.AgentTokenActive, nil, true); err != nil {
+		t.Fatalf("SetAgentToken renew B: %v", err)
+	}
+	if err := st.E2EE().PutBotDevices(ctx, &store.E2EEBotDevices{
+		TenantID: org, BotUserID: botB.ID, OwnerUserID: owner.ID, OwnerVersion: 1,
+		Epoch: 1, Devices: `[{"device_id":"DEVB"}]`, Signature: "sig_stale_b",
+	}, 0, okProof); !errors.Is(err, store.ErrE2EEVersion) {
+		t.Fatalf("stale PutBotDevices(0->1) after renewal = %v, want ErrE2EEVersion", err)
+	}
+	if err := st.E2EE().PutBotDevices(ctx, &store.E2EEBotDevices{
+		TenantID: org, BotUserID: botB.ID, OwnerUserID: owner.ID, OwnerVersion: 1,
+		Epoch: 2, Devices: `[{"device_id":"DEVB"}]`, Signature: "sig_fresh_b",
+	}, 1, okProof); err != nil {
+		t.Fatalf("fresh PutBotDevices(1->2) after renewal = %v", err)
+	}
+}
