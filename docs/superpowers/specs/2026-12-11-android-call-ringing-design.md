@@ -510,16 +510,23 @@ starve message notifications, or the other way round.
 |---|---|---|
 | `KyFirebaseMessagingService` (Play) | **No** | The FCM library's own receiver, guarded by `com.google.android.c2dm.permission.SEND`, delivers to it. |
 | UnifiedPush `MessagingReceiver` (Fdroid, github, optional on Play) | Yes, as the protocol requires | Acts only on a message from the distributor it registered with, whose payload decrypts under this install's RFC 8291 keys. Anything else is dropped unread. Added to the `checkExportedComponents` allowlist by name. |
-| `RingActivity` (full-screen and ring UI) | **No** | `showWhenLocked`, `turnScreenOn`. Started only by its own PendingIntent. Content-free while the keyguard is locked (§5.5). |
-| `RingActionReceiver` (Answer, Decline) | **No** | |
+| `RingActivity` (full-screen, open and Answer UI) | **No** | `showWhenLocked`, `turnScreenOn`. Started directly by its own activity PendingIntent (full-screen, notification content tap and the `CallStyle` **Answer** action — no broadcast-receiver trampoline, which Android 12+ blocks). Content-free while the keyguard is locked (§5.5). |
+| `RingActionReceiver` (Decline only) | **No** | Handles the notification **Decline** action in the background without starting an activity or requiring unlock. |
 | Ring and call services | **No** | `foregroundServiceType="phoneCall\|microphone\|camera"`. |
 
 - **Every PendingIntent** is explicit, `FLAG_IMMUTABLE | FLAG_ONE_SHOT`, and carries only a
   random local ring handle. It never carries `ring_id`, the wake id, a token or a credential.
+  Answer, content tap and full-screen are activity PendingIntents targeting `RingActivity`
+  directly (never via `RingActionReceiver`, avoiding Android 12+ notification-trampoline
+  blocks); Decline is a broadcast PendingIntent targeting `RingActionReceiver`.
   `RingController` keeps an in-memory map
   `(handle, SessionIdentity, epoch) → {ring_id, room_id, video, guests}` for the lifetime of
   the active ring in this process; a handle that is stale for the current identity and epoch,
-  or whose ring has ended, does nothing.
+  or whose ring has ended, does nothing. Whenever a consumed `open` or `answer` action returns
+  to ringing without ending the call (for example when the user cancels unlock, §5.4),
+  `RingController` rotates the handle and request codes, updates any open `RingActivity` to the
+  new handle, and re-posts the notification by tag (`ring_id`, `setOnlyAlertOnce(true)`) with
+  fresh `FLAG_IMMUTABLE | FLAG_ONE_SHOT` PendingIntents, invalidating the consumed handle.
 - **Each ring and action has its own PendingIntent identity.** Android ignores extras when it
   matches PendingIntents, so the handle goes into identity fields:
   - `Intent.setIdentifier("<handle>/<answer|decline|open>")` (API 29+, within minSdk 31), which
@@ -686,14 +693,17 @@ that may be cold.
   - Epoch bumps include sign-out, a policy change, Tier 1, 2 or 3, adopting a session, an
     account switch and `signOut` always bumping.
 - **Answer:**
-  1. `RingController` verifies the local handle against the current `(SessionIdentity, epoch)`
-     and resolves it to `{ring_id, room_id, video, guests}`. If the handle is stale or the ring
-     already ended, Answer does nothing.
-  2. Open `RingActivity` over the lock screen, then `MainActivity`, keeping the pending answer
-     `(ring_id, room_id, SessionIdentity, epoch)` in memory on `RingController` (never in an
-     exported intent).
-  3. Ask the lifecycle to unlock. The subkey needs an unlocked device, so the system keyguard
-     prompt shows, plus BiometricPrompt when "require device lock" is on.
+  1. Tapping the notification's **Answer** action launches `RingActivity` directly via its
+     activity PendingIntent (no broadcast-receiver trampoline; tapping Answer inside
+     `RingActivity` or via Telecom calls `RingController` directly). `RingController` verifies
+     the local handle against the current `(SessionIdentity, epoch)` and resolves it to
+     `{ring_id, room_id, video, guests}`. If the handle is stale or the ring already ended,
+     `RingActivity` finishes immediately and Answer does nothing.
+  2. Keep the pending answer `(ring_id, room_id, SessionIdentity, epoch)` in memory on
+     `RingController` (never in an exported intent).
+  3. From `RingActivity`, ask the lifecycle to unlock. The subkey needs an unlocked device, so
+     the system keyguard prompt shows, plus BiometricPrompt when "require device lock" is on.
+     Once unlocked, hand off from `RingActivity` to `MainActivity`.
   4. At Ready — only if `(SessionIdentity, epoch)` still matches and the ring has not ended —
      call `POST /api/v1/rooms/{room_id}/calls/join` with `ring_id` (§4.6). On success, stop the
      ring notification, mark the slot `ended`, invalidate the handle and enter the call.
@@ -701,7 +711,12 @@ that may be cold.
     invalidate the handle and show "Call ended". Never retry `calls/join` without `ring_id`.
   - If an end wake or an epoch bump arrives while unlocking, cancel the pending answer
     synchronously so no `calls/join` is sent when Ready completes.
-  - If the user cancels the unlock, it keeps ringing until the timeout.
+  - If the user cancels the unlock while the ring is still active, it keeps ringing until the
+    timeout: `RingController` clears the pending answer, rotates the ring's local handle and
+    request codes in `ring_slots` (updating any open `RingActivity` and invalidating the
+    consumed handle), and re-posts the notification by tag (`ring_id`,
+    `setOnlyAlertOnce(true)`) with fresh `FLAG_IMMUTABLE | FLAG_ONE_SHOT` PendingIntents so a
+    second Answer tap (from the notification or `RingActivity`) works.
   - If the lifecycle is Locked for re-sign-in (Tier 2, subkey wiped), the ring shows "Sign in
     to answer". That opens sign-in, and the ring ends as missed.
 - **Decline** needs no unlock: `RingController` verifies the local handle against the current
@@ -959,11 +974,17 @@ that may be cold.
     ringing synchronously, invalidates the handle, and calls `port.decline(ringId)`
     (`POST /api/v1/rings/{ring_id}/decline`) without needing `w`; a stale handle (wrong
     identity or epoch, or an already-ended ring) is a no-op with no network call;
-  - **answer sends `ring_id` and fences unlock:** tapping Answer resolves the local handle to
+  - **answer sends `ring_id` and fences unlock:** notification Answer uses an activity
+    PendingIntent targeting `RingActivity` directly (no `RingActionReceiver` trampoline) while
+    Decline uses `RingActionReceiver`; tapping Answer resolves the local handle to
     `{ring_id, room_id}` and sends `ring_id` on `POST /api/v1/rooms/{room_id}/calls/join` at
     Ready; if `409 ring_ended` is returned, the app stops ringing, marks the slot `ended`,
     invalidates the handle and never retries without `ring_id`; if an end wake or epoch bump
     arrives during unlock, the pending answer is cancelled and no `calls/join` is sent;
+  - **cancelled unlock refreshes Answer:** cancelling unlock while a ring is still active
+    rotates the ring handle and request codes, invalidates the consumed handle, and re-posts
+    the notification by tag (`ring_id`, `setOnlyAlertOnce(true)`) with fresh
+    `FLAG_IMMUTABLE | FLAG_ONE_SHOT` PendingIntents so a second Answer tap unlocks and joins;
   - every ring PendingIntent is immutable and one-shot (a lint check);
   - `directBootAware=false`.
 - **Full-screen gate:** never before an authenticated ring, never when the phone is unlocked
