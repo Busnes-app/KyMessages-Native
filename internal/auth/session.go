@@ -383,7 +383,9 @@ func (sm *SessionManager) AuthenticateRequest(r *http.Request) (*store.User, *st
 			newExpires = sess.HardExpiresAt
 		}
 		if newExpires.After(sess.ExpiresAt) {
-			_ = sm.store.Sessions().TouchSession(r.Context(), tokenHash, newExpires, now)
+			if err := sm.store.Sessions().TouchSession(r.Context(), tokenHash, newExpires, now); err != nil {
+				return nil, nil, err
+			}
 			sess.ExpiresAt = newExpires
 			t := now
 			sess.LastActiveAt = &t
