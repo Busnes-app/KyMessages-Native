@@ -1567,3 +1567,92 @@ func TestSingleTenantBotRotationKeepsVouchedDevices(t *testing.T) {
 		t.Fatalf("single-tenant rotate altered bot devices: devices=%v bot_devices=%+v", q.Devices[botID], q.BotDevices)
 	}
 }
+
+type renewingOnListStore struct {
+	store.Store
+	agents store.AgentStore
+}
+
+func (r *renewingOnListStore) Agents() store.AgentStore { return r.agents }
+
+type renewingOnListAgents struct {
+	store.AgentStore
+	onList func()
+	once   sync.Once
+}
+
+func (r *renewingOnListAgents) ListAgents(ctx context.Context) ([]*store.Agent, error) {
+	list, err := r.AgentStore.ListAgents(ctx)
+	if err == nil && r.onList != nil {
+		r.once.Do(r.onList)
+	}
+	return list, err
+}
+
+// TestExpireIdleAgentsSkipsConcurrentlyRenewedToken verifies that when an admin renews an
+// expired hosted bot token after ExpireIdleAgents reads its expired snapshot, the sweep reloads
+// the renewed agent, rechecks its expiry, and leaves the fresh 90-day token active.
+func TestExpireIdleAgentsSkipsConcurrentlyRenewedToken(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	_, st, cfg := setupTestServer(t)
+	cfg.Tenancy = config.TenancyConfig{Mode: config.TenancyMulti, StaffOrgID: testStaffOrg}
+	cfg.Security.SessionTTL = config.SingleTenantSessionTTL
+	cfg.Security.CookieSecure = true
+	admitOrg(t, st, testStaffOrg)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	owner := &store.User{
+		ID: "usr_sweep_ren", Username: "sweeprenowner", Role: "user", Status: "active",
+		SSOProvider: "kyidentity", SSOSubject: "sub-sweep-ren", OrgID: testStaffOrg,
+	}
+	bot := &store.User{
+		ID: "bot_sweep_ren", Username: "agent-sweep-ren", Role: "bot", Status: "active",
+		SSOProvider: "bot", OrgID: testStaffOrg,
+	}
+	for _, u := range []*store.User{owner, bot} {
+		if err := st.Users().CreateUser(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expiredAt := now.Add(-time.Hour)
+	oldHash := crypto.SHA256Hex([]byte("kybot_expired_before_sweep"))
+	newHash := crypto.SHA256Hex([]byte("kybot_renewed_during_sweep"))
+	if err := st.Agents().CreateAgent(ctx, &store.Agent{
+		ID: "agt_sweep_ren", UserID: bot.ID, Username: bot.Username, DisplayName: "Sweep Renew Bot",
+		OwnerUserID: owner.ID, TokenHash: oldHash, TokenState: store.AgentTokenActive,
+		ExpiresAt: &expiredAt, CreatedBy: owner.ID, CreatedAt: now.Add(-91 * 24 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an admin renewing the bot immediately after ExpireIdleAgents calls ListAgents.
+	freshExp := now.Add(config.HostedAgentTokenMaxTTL)
+	wrapped := &renewingOnListStore{
+		Store: st,
+		agents: &renewingOnListAgents{
+			AgentStore: st.Agents(),
+			onList: func() {
+				_ = st.Agents().SetAgentToken(ctx, "agt_sweep_ren", store.AgentTokenExpect{
+					TokenHash: oldHash, State: store.AgentTokenActive, Revision: 0,
+				}, newHash, store.AgentTokenActive, &freshExp, true)
+			},
+		},
+	}
+	srv := api.NewServer(cfg, wrapped)
+	srv.SetClock(func() time.Time { return now })
+
+	if err := srv.ExpireIdleAgents(ctx, now); err != nil {
+		t.Fatalf("ExpireIdleAgents: %v", err)
+	}
+	got, err := st.Agents().GetAgent(ctx, "agt_sweep_ren")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.TokenState != store.AgentTokenActive || got.TokenHash != newHash {
+		t.Fatalf("sweep expired concurrently renewed token: %+v", got)
+	}
+	if _, err := st.Audit().LatestAuditRecord(ctx, "agent.expire"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("unexpected agent.expire audit for concurrently renewed token: %v", err)
+	}
+}

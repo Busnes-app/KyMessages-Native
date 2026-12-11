@@ -408,8 +408,19 @@ func (s *Server) handleAgentRotate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) revokeAgent(ctx context.Context, a *store.Agent, state string) error {
+	_, err := s.revokeAgentIf(ctx, a, state, nil)
+	return err
+}
+
+// revokeAgentIf transitions an agent to state (revoked or expired), retrying on compare-and-swap
+// conflicts. When shouldProceed is non-nil (expiry sweeps), it re-evaluates the condition after
+// each reload so a token renewed concurrently is not expired.
+func (s *Server) revokeAgentIf(ctx context.Context, a *store.Agent, state string, shouldProceed func(*store.Agent) bool) (bool, error) {
 	hosted := s.config.Tenancy.IsMultiTenant()
 	for range 3 {
+		if shouldProceed != nil && !shouldProceed(a) {
+			return false, nil
+		}
 		expect := store.AgentTokenExpect{
 			TokenHash: a.TokenHash,
 			State:     a.TokenState,
@@ -421,20 +432,20 @@ func (s *Server) revokeAgent(ctx context.Context, a *store.Agent, state string) 
 			a.TokenRevision++
 			s.disconnectBot(ctx, a.UserID)
 			if hosted {
-				return nil
+				return true, nil
 			}
 			// Its devices go too, so no colleague's client lists them for new room keys (E4).
-			return s.store.E2EE().DeleteUserDevices(ctx, a.UserID)
+			return true, s.store.E2EE().DeleteUserDevices(ctx, a.UserID)
 		}
 		if !errors.Is(err, store.ErrNotFound) {
-			return err
+			return false, err
 		}
 		a, err = s.store.Agents().GetAgent(ctx, a.ID)
 		if err != nil {
-			return err
+			return false, err
 		}
 	}
-	return errors.New("the agent's token kept changing; try again")
+	return false, errors.New("the agent's token kept changing; try again")
 }
 
 func (s *Server) handleAgentRevoke(w http.ResponseWriter, r *http.Request) {
@@ -579,8 +590,14 @@ func (s *Server) ExpireIdleAgents(ctx context.Context, now time.Time) error {
 		if s.config.Tenancy.IsMultiTenant() {
 			exp := auth.EffectiveAgentExpiry(a)
 			if !now.Before(exp) {
+				expired, err := s.revokeAgentIf(ctx, a, store.AgentTokenExpired, func(cur *store.Agent) bool {
+					return cur.TokenState == store.AgentTokenActive && !now.Before(auth.EffectiveAgentExpiry(cur))
+				})
+				if !expired && err == nil {
+					continue
+				}
 				outcome := "expired"
-				if err := s.revokeAgent(ctx, a, store.AgentTokenExpired); err != nil && !errors.Is(err, store.ErrNotFound) {
+				if err != nil && !errors.Is(err, store.ErrNotFound) {
 					errs = append(errs, err)
 					outcome = "error: " + err.Error()
 				}
@@ -597,15 +614,29 @@ func (s *Server) ExpireIdleAgents(ctx context.Context, now time.Time) error {
 			}
 		}
 
-		since := a.CreatedAt
-		if a.LastUsedAt != nil && !a.LastUsedAt.IsZero() && a.LastUsedAt.After(since) {
-			since = *a.LastUsedAt
+		agentIdleExpired := func(cur *store.Agent) (time.Time, bool) {
+			if cur.TokenState != store.AgentTokenActive {
+				return time.Time{}, false
+			}
+			since := cur.CreatedAt
+			if cur.LastUsedAt != nil && !cur.LastUsedAt.IsZero() && cur.LastUsedAt.After(since) {
+				since = *cur.LastUsedAt
+			}
+			return since, !since.IsZero() && now.Sub(since) >= agentIdle
 		}
-		if since.IsZero() || now.Sub(since) < agentIdle {
+		since, idleExpired := agentIdleExpired(a)
+		if !idleExpired {
+			continue
+		}
+		expired, err := s.revokeAgentIf(ctx, a, store.AgentTokenExpired, func(cur *store.Agent) bool {
+			_, due := agentIdleExpired(cur)
+			return due
+		})
+		if !expired && err == nil {
 			continue
 		}
 		outcome := "expired"
-		if err := s.revokeAgent(ctx, a, store.AgentTokenExpired); err != nil && !errors.Is(err, store.ErrNotFound) {
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			errs = append(errs, err)
 			outcome = "error: " + err.Error()
 		}
