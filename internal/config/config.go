@@ -245,6 +245,7 @@ type DatabaseConfig struct {
 	MaxOpenConns    int           `json:"max_open_conns"`
 	MaxIdleConns    int           `json:"max_idle_conns"`
 	ConnMaxLifetime time.Duration `json:"conn_max_lifetime"`
+	EncryptionKey   []byte        `json:"-"` // master key; seals push_subscriptions.auth_secret
 }
 
 // SecurityConfig holds encryption keys, cookie secrets, and session settings.
@@ -534,6 +535,7 @@ func loadFromEnv(tenancyMode string) (*Config, error) {
 			MaxOpenConns:    getEnvInt("KY_DB_MAX_OPEN_CONNS", 25),
 			MaxIdleConns:    getEnvInt("KY_DB_MAX_IDLE_CONNS", 5),
 			ConnMaxLifetime: 15 * time.Minute,
+			EncryptionKey:   encryptionKey,
 		},
 		Security: SecurityConfig{
 			SessionSecret:  sessionSecret,

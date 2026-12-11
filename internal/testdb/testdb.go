@@ -84,6 +84,9 @@ func SeedSQLiteTemplate(t *testing.T, cfg config.DatabaseConfig, initTemplate fu
 	}
 }
 
+// Key is the master encryption key every test store opens with.
+var Key = []byte("0123456789abcdef0123456789abcdef")
+
 // Config returns a database config pointing at an isolated, empty database.
 func Config(t *testing.T) config.DatabaseConfig {
 	t.Helper()
@@ -91,8 +94,9 @@ func Config(t *testing.T) config.DatabaseConfig {
 	dsn := os.Getenv("KY_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		return config.DatabaseConfig{
-			Driver: "sqlite",
-			DSN:    filepath.Join(t.TempDir(), "test.db"),
+			Driver:        "sqlite",
+			DSN:           filepath.Join(t.TempDir(), "test.db"),
+			EncryptionKey: Key,
 		}
 	}
 	return postgresConfig(t, dsn)
@@ -145,9 +149,10 @@ func postgresConfig(t *testing.T, dsn string) config.DatabaseConfig {
 
 	u.Path = "/" + dbName
 	return config.DatabaseConfig{
-		Driver:       "postgres",
-		DSN:          u.String(),
-		MaxOpenConns: 5,
-		MaxIdleConns: 1,
+		EncryptionKey: Key,
+		Driver:        "postgres",
+		DSN:           u.String(),
+		MaxOpenConns:  5,
+		MaxIdleConns:  1,
 	}
 }

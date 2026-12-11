@@ -20,15 +20,15 @@ func Open(ctx context.Context, cfg config.DatabaseConfig) (Store, error) {
 	driver := strings.ToLower(cfg.Driver)
 	switch driver {
 	case "sqlite", "sqlite3", "":
-		return openSQLite(ctx, cfg.DSN)
+		return openSQLite(ctx, cfg.DSN, cfg.EncryptionKey)
 	case "postgres", "postgresql", "pgx":
-		return openPostgres(ctx, cfg.DSN, cfg.ReadReplicaDSN, cfg.MaxOpenConns, cfg.MaxIdleConns, cfg.ConnMaxLifetime)
+		return openPostgres(ctx, cfg.DSN, cfg.ReadReplicaDSN, cfg.MaxOpenConns, cfg.MaxIdleConns, cfg.ConnMaxLifetime, cfg.EncryptionKey)
 	default:
 		return nil, fmt.Errorf("unsupported database driver: %q (supported: sqlite, postgres)", cfg.Driver)
 	}
 }
 
-func openSQLite(ctx context.Context, dsn string) (Store, error) {
+func openSQLite(ctx context.Context, dsn string, key []byte) (Store, error) {
 	filePath := dsn
 	if strings.HasPrefix(dsn, "file:") {
 		u, err := url.Parse(dsn)
@@ -71,10 +71,10 @@ func openSQLite(ctx context.Context, dsn string) (Store, error) {
 		return nil, fmt.Errorf("failed to ping sqlite database: %w", err)
 	}
 
-	return newSQLStore(ctx, db, nil, "sqlite")
+	return newSQLStore(ctx, db, nil, "sqlite", key)
 }
 
-func openPostgres(ctx context.Context, dsn, readReplicaDSN string, maxOpen, maxIdle int, maxLifetime time.Duration) (Store, error) {
+func openPostgres(ctx context.Context, dsn, readReplicaDSN string, maxOpen, maxIdle int, maxLifetime time.Duration, key []byte) (Store, error) {
 	db, err := sql.Open("pgx", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open postgres database: %w", err)
@@ -116,5 +116,5 @@ func openPostgres(ctx context.Context, dsn, readReplicaDSN string, maxOpen, maxI
 		}
 	}
 
-	return newSQLStore(ctx, db, readDB, "postgres")
+	return newSQLStore(ctx, db, readDB, "postgres", key)
 }
