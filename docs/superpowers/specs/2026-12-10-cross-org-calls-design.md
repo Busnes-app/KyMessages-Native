@@ -320,7 +320,7 @@ per org, and that stays. Rule: **rows follow the person; the room follows its ow
 | `messages` (**B** only; none in a call-only room) | The sender's org | Room's org |
 | `attachments`, `retained_attachment_versions`, S3 objects (**B** only) | The uploader's org: key prefix `cells/<home_region>/orgs/<uploader org>/`, charged to the uploader's pool | Room's org |
 | `call_sessions`, `call_room_owners` | The room's org | Room's org |
-| `call_seats`, `pending_call_evictions` | **Unchanged: the room's org** (`tenant_id`), plus a **new `principal_tenant_id`**: the participant's own org | Room's org |
+| `call_seats`, `pending_call_evictions` | **Unchanged: the room's org** (`tenant_id`), plus a **new `principal_tenant_id`** (the participant's own org); `pending_call_evictions` also persists `room_id` and `call_id` so call-time fencing is scoped to the affected call/room | Room's org |
 | `contact_request_receipts` (new) | **The requester's org** (`from_org`, `from_user`, `email_hmac`, `email_sealed`, `created_at`, `expires_at`; unique on `(from_user, email_hmac)`). Carries **no `to_user`, `to_org` or `delivered` column**; hard-capped at 100/requester and 1,000/source-org; 30-day expiry. `email_hmac` uses a derived HMAC key for dedupe; `email_sealed` uses AES-256-GCM under a separate derived key with AAD bound to `(table, column, id, from_org, from_user)` and is opened only for the requester's own "Sent" list | — |
 | `contact_request_deliveries` (new) | Target-linked pending inbox rows (`receipt_id` referencing `contact_request_receipts(id) ON DELETE CASCADE`, `from_org`, `from_user`, `to_org`, `to_user`, `consent_epoch`, `created_at`, `expires_at`; unique on `(from_user, to_user)`). Captures the pair's current `consent_epoch` (0 if none) under the Tier 5 pair lock; hard-capped at 50/recipient, 100/requester and 1,000/source-org; 30-day expiry; deleted immediately in both directions on Accept, Leave and Block, and deleted on Decline, cancel, policy-off, erasure or org purge without touching other orgs' receipts | — |
 | `contact_cooldowns` (new) | 30-day post-decline pair cooldown (`from_org`, `from_user`, `to_org`, `to_user`, `expires_at`); swept after 30 days and deleted on erasure/purge of either side | — |
@@ -357,11 +357,14 @@ Therefore, rules for `principal_tenant_id` and every principal revocation:
   **or** `principal_tenant_id = X` for org-wide events; `(principal_tenant_id, user_id)` and
   `session_hash` for per-user/session events). In one transaction (`queueCallSeatsTx`,
   `internal/store/call_routing.go:165-204`, plus the `sessions` delete trigger in
-  `migrations/call_routing.go:50-71` updated to copy `principal_tenant_id`), it deletes the
-  revoked seat(s), writes `pending_call_evictions` with both `tenant_id` and `principal_tenant_id`
-  plus the exact issued `livekit_room`, and advances `call_sessions.epoch` and `livekit_room` to a
-  new epoch (`ky_<call_id>_e<epoch+1>`) — or ends the call when no authorized peer remains (as in
-  a 1:1 cross-org call after block, policy-off, suspension, erasure or Leave).
+  `migrations/call_routing.go:37-71` updated to copy `principal_tenant_id`, `room_id` and
+  `call_id`; every other `pending_call_evictions` writer — `RecoverCallSession`,
+  `QueueCallRoomRemoval`, `CloseMeeting`, `PurgeTenantRows` and `InvalidateRestoredGrants` — also
+  persists `room_id` and `call_id` from `call_sessions`), it deletes the revoked seat(s), writes
+  `pending_call_evictions` with `tenant_id`, `principal_tenant_id`, `room_id`, `call_id` and the
+  exact issued `livekit_room`, and advances `call_sessions.epoch` and `livekit_room` to a new
+  epoch (`ky_<call_id>_e<epoch+1>`) — or ends the call when no authorized peer remains (as in a
+  1:1 cross-org call after block, policy-off, suspension, erasure or Leave).
 - **Proactive session-expiry retirement (never relying solely on a later request):** because
   expired sessions are otherwise deleted only when presented, the production reconciliation path
   (the leased `call_cleanup` / `maintenance` ticks, `internal/chat/calls.go:436`) schedules
@@ -370,14 +373,33 @@ Therefore, rules for `principal_tenant_id` and every principal revocation:
   row is missing or has `expires_at <= <db now>`, then drains `pending_call_evictions` via
   `DrainCleanup` (`livekit.DeleteRoom`) — retiring expired SFU seats and rooms even with zero
   subsequent application traffic.
-- While any `pending_call_evictions` row exists for either `tenant_id` **or**
-  `principal_tenant_id`, `PutCallSeat` (`call_routing.go:128-136`) refuses new SFU credentials
-  with `ErrCallCleanupPending`.
-- **Before acknowledging the revocation** (HTTP/webhook completion, erasure completion audit, or
-  `MarkTenantPurged`), `DrainCleanup` (`internal/chat/call_cleanup.go:13-43`) drains
-  `pending_call_evictions` by calling **`livekit.DeleteRoom(ctx, oldLiveKitRoom)`** — retiring the
+- **Per-call / per-room media-epoch fencing (never org-wide call blocking):** `PutCallSeat`
+  (`call_routing.go:128-136`) fences SFU credential issuance **only for the affected call/room**
+  — checking `pending_call_evictions` where `(call_id <> '' AND call_id = cs.ID) OR (room_id <> ''
+  AND room_id = cs.RoomID) OR livekit_room = cs.LiveKitRoom` (independent of `tenant_id`, so the
+  fence survives room re-homing) and refusing with `ErrCallCleanupPending` until that call/room's
+  retired SFU room drains. Room-scoped call paths (`ownedRoom`, `endOwnedRoom`, `leaveOwned`,
+  `stepDownOwned` at `internal/chat/room_calls.go:65,134,160,526,717`) likewise drain
+  `pending_call_evictions` **scoped to that `room_id`**, not org-wide. Thus a failed `DeleteRoom`
+  on one cross-org room blocks new SFU seats/epochs only in that room and never becomes an
+  org-wide denial of service on calls in other rooms of either org. (Any revoked account, session
+  or suspended org is independently refused in every room by `PutCallSeat`'s active-org,
+  active-user and live-session checks; a pair-revoked user's old JWT is scoped solely to the old
+  `livekit_room` and cannot join any other room.)
+- **Org-wide and user-wide draining stay lifecycle-completion gates only:** before acknowledging
+  the revocation (HTTP/webhook completion, erasure completion audit, or `MarkTenantPurged`),
+  `DrainCleanup` (`internal/chat/call_cleanup.go:13-43`) drains its targeted `pending_call_evictions`
+  scope (the affected `room_id`/`call_id` for room/pair revocations; `(tenant_id = X OR
+  principal_tenant_id = X)` for org-wide revocations and org purge; `(tenant_id = U_org OR principal_tenant_id = U_org)`
+  with `user_id` / `user_erasure_actors` for user erasure; bounded global batches for the leased
+  `call_cleanup` sweep) by calling **`livekit.DeleteRoom(ctx, oldLiveKitRoom)`** — retiring the
   entire old media room and epoch, **never** relying on `RemoveParticipant`. If `DeleteRoom` fails,
-  the revocation returns a retryable error (`503`) and leaves the eviction row durable.
+  the revocation returns a retryable error (`503`) and leaves the eviction row durable for
+  background retry. `MarkTenantPurged` (`internal/store/tenancy_sync.go:252-258`) still refuses
+  with `ErrCallCleanupPending` while any `pending_call_evictions` row names the org on either
+  `tenant_id` or `principal_tenant_id`, and user erasure completion (`ClearPendingBlobDeletes`,
+  `internal/store/erase.go:393-394`) still waits until every eviction naming that user (on either
+  `tenant_id` or `principal_tenant_id`) clears — never gating unrelated calls in other rooms.
 - Only **after** `DeleteRoom` succeeds and clears the eviction row: if any surviving authorized
   seat remains (for example, a session replacement or single-session eviction), the owner creates
   the new-epoch room (`CreateRoom`) and remints surviving seats and tokens on the new epoch via
@@ -387,8 +409,9 @@ Therefore, rules for `principal_tenant_id` and every principal revocation:
 - The cleanup sweep (`PruneCallSeats`) checks the principal's org active, user active, session
   present and unexpired (`expires_at > <db now>`), membership under `principal_tenant_id` and
   `LiveCrossOrgContact` when the orgs differ, and the room's org and lease under `tenant_id`.
-- `pending_call_evictions` keeps both `tenant_id` and `principal_tenant_id`, so SFU cleanup
-  survives the deletion of either org's rows.
+- `pending_call_evictions` keeps `tenant_id`, `principal_tenant_id`, `room_id` and `call_id`, so
+  SFU cleanup survives the deletion of either org's rows and scopes call-time fencing to the
+  affected call/room while org purge and user erasure still drain by org/user.
 - A same-org seat has `principal_tenant_id = tenant_id`, so single-org behaviour and
   `TestSingleTenantGolden` don't change. The migration backfills it from `tenant_id`.
 
@@ -477,7 +500,7 @@ Matrix federation was, retired in 2026-10) and is out of scope. Staging has one 
 | # | PR | Size |
 |---|---|---|
 | 1 | **KyIdentity-server**: org setting, plan default, portal toggle, `external_contact` in the org snapshot and `/api/suite/orgs` | S, ~1 day |
-| 2 | **KyMessages-Native server**: migration (`contact_request_receipts`, `contact_request_deliveries`, `contact_cooldowns`, `cross_org_contacts`, `contact_blocks`, `tenant_directory.external_contact`, global cross-org room key, `call_seats` and `pending_call_evictions` `principal_tenant_id` backfilled from `tenant_id` plus session-delete trigger update, the `LOWER(email)` expression index, no other column changes to existing rows); contact routes and bounded limits; membership-based room reads; the `call` room kind (A); E2EE query, claim and mail across orgs; SFU `DeleteRoom`/epoch retirement on every principal revocation; lifecycle (erasure re-home, purge, suspension, policy off); push. Tests: the cross-org matrix rewritten so every refusal in §1 still holds **without** an accepted contact and opens **only** with one, each with a revert proof; policy off, block, cooldown, recipient and source-org bounded limits, outgoing-list neutrality, 30-day expiry regression, and neutral-answer timing; the §12 revocation, SFU replay, erasure and purge tests; SQLite and PostgreSQL; golden unchanged | L, ~3-4 days (A); about a day more for B |
+| 2 | **KyMessages-Native server**: migration (`contact_request_receipts`, `contact_request_deliveries`, `contact_cooldowns`, `cross_org_contacts`, `contact_blocks`, `tenant_directory.external_contact`, global cross-org room key, `call_seats` and `pending_call_evictions` `principal_tenant_id` backfilled from `tenant_id`, plus `pending_call_evictions` `room_id`/`call_id` (backfilled from `call_sessions`) and session-delete trigger update, the `LOWER(email)` expression index, no other column changes to existing rows); contact routes and bounded limits; membership-based room reads; the `call` room kind (A); E2EE query, claim and mail across orgs; SFU `DeleteRoom`/epoch retirement on every principal revocation; lifecycle (erasure re-home, purge, suspension, policy off); push. Tests: the cross-org matrix rewritten so every refusal in §1 still holds **without** an accepted contact and opens **only** with one, each with a revert proof; policy off, block, cooldown, recipient and source-org bounded limits, outgoing-list neutrality, 30-day expiry regression, and neutral-answer timing; the §12 revocation, SFU replay, erasure and purge tests; SQLite and PostgreSQL; golden unchanged | L, ~3-4 days (A); about a day more for B |
 | 3 | **KyMessages-Native web**: add contact by email, requests list, External badge and org name, per-user org verification in the crypto client, read-only state; web/dist rebuilt | M, ~2 days |
 | — | Staging: two one-person `.test` orgs in `eu-central-1`, request, accept, verify message/attachment routes answer `403 call_only_room` (A) — or send a message if B is chosen — and call in Chrome and Safari; verify LiveKit runs with `room.auto_create: false` | 0.5 day |
 
@@ -600,13 +623,16 @@ Each fails with its guard reverted:
    an external member A (org X) in a room owned by org Y: A joins (seat has `tenant_id` Y,
    `principal_tenant_id` X); then, in turn, A's logout, A's session expiry, suspension of X,
    suspension of Y, offboarding or erasure of A, block, policy off, Leave, and eviction by the
-   owner. After each, A's seat is gone, `pending_call_evictions` holds the cleanup with both
-   `tenant_id` and `principal_tenant_id`, `PutCallSeat` refuses new SFU credentials with
-   `ErrCallCleanupPending` for both orgs until cleanup drains, a new seat for A is refused, and
-   where `LiveCrossOrgContact` still holds (A's single-session logout/expiry or owner eviction)
-   the other party's seat survives by reminting on the new epoch after `DeleteRoom` (while cases
-   that end `LiveCrossOrgContact` — block, policy off, Leave, suspension, offboarding/erasure —
-   end the 1:1 cross-org call and keep the unaffected party's room rows).
+   owner. After each, A's seat is gone, `pending_call_evictions` holds the cleanup with
+   `tenant_id`, `principal_tenant_id`, `room_id` and `call_id`, `PutCallSeat` refuses new SFU
+   credentials with `ErrCallCleanupPending` for that affected call/room until cleanup drains
+   (while a new SFU call in a **different room** of either active org succeeds unblocked),
+   `MarkTenantPurged` still refuses with `ErrCallCleanupPending` for either org (and user erasure
+   stays incomplete) until its pending evictions drain, a new seat for A is refused, and where
+   `LiveCrossOrgContact` still holds (A's single-session logout/expiry or owner eviction) the
+   other party's seat survives by reminting on the new epoch after `DeleteRoom` (while cases that
+   end `LiveCrossOrgContact` — block, policy off, Leave, suspension, offboarding/erasure — end
+   the 1:1 cross-org call and keep the unaffected party's room rows).
 5b. **SFU room/epoch retirement and JWT replay (implementable against a fake SFU)**: run against
    an `httptest` fake LiveKit SFU enforcing `room.auto_create: false` (tracks live rooms created
    by `CreateRoom`, removes them on `DeleteRoom`, verifies HS256 JWT signature, `exp`, `sub` and
@@ -614,16 +640,20 @@ Each fails with its guard reverted:
    revocation case in 5a: (i) the server calls `DeleteRoom` (not merely `RemoveParticipant`) on
    A's issued `livekit_room` (`ky_<call_id>_e<old>`) and advances `call_sessions.epoch` and
    `livekit_room` (or ends the call) before acknowledging; if `DeleteRoom` returns 503, the
-   revocation does not acknowledge and `PutCallSeat` refuses new SFU seats for both `tenant_id`
-   and `principal_tenant_id`; (ii) replaying A's previously minted JWT against the fake SFU after
-   `DeleteRoom` fails because the old room no longer exists (`auto_create: false`), and replaying
-   it against the new-epoch room fails because `video.room` names the old epoch; (iii) where a
-   surviving authorized seat remains (e.g. session replacement), it is reminted only on the new
-   epoch after `DeleteRoom` succeeds; (iv) on the KyMessages server, presenting A's peer ID or
-   call signals from a different session (`session_hash` mismatch) or copying a seat/token to
-   another session or peer ID is refused (`joinOwned`, `PutCallSeat`, `handleOwnedFrame`). Fails
-   if `DeleteRoom` is replaced by `RemoveParticipant`, epoch advance is reverted, or
-   `principal_tenant_id` cleanup gating is reverted.
+   revocation does not acknowledge, `PutCallSeat` refuses new SFU seats on the affected
+   call/room's media epoch with `ErrCallCleanupPending` (and `MarkTenantPurged` refuses org purge
+   for either org until cleanup drains), **while a failed cleanup of that cross-org room does not
+   block starting or joining a new SFU call in a different room of either org X or org Y**; (ii)
+   replaying A's previously minted JWT against the fake SFU after `DeleteRoom` fails because the
+   old room no longer exists (`auto_create: false`), and replaying it against the new-epoch room
+   fails because `video.room` names the old epoch; (iii) where a surviving authorized seat remains
+   (e.g. session replacement), it is reminted only on the new epoch after `DeleteRoom` succeeds;
+   (iv) on the KyMessages server, presenting A's peer ID or call signals from a different session
+   (`session_hash` mismatch) or copying a seat/token to another session or peer ID is refused
+   (`joinOwned`, `PutCallSeat`, `handleOwnedFrame`). Fails if `DeleteRoom` is replaced by
+   `RemoveParticipant`, epoch advance is reverted, call/room cleanup fencing is reverted,
+   `PutCallSeat` or room-call draining gates org-wide instead of by call/room, or `MarkTenantPurged`
+   omits `principal_tenant_id` cleanup gating.
 5c. **Stale-owner, epoch and passive session-expiry fences**: a seat cannot be issued under an
    expired lease or an old epoch, and the cleanup sweep neither drops a live cross-org seat nor
    keeps a revoked one. For session expiry specifically: join through a near-expiry session
