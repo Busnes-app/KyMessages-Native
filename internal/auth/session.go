@@ -310,9 +310,17 @@ func (sm *SessionManager) AuthenticateRequest(r *http.Request) (*store.User, *st
 
 	now := sm.now()
 	isNative := fromBearer && strings.HasPrefix(rawToken, NativeTokenPrefix)
-	if sm.hosted && !isNative && sess.HardExpiresAt.IsZero() && !sess.CreatedAt.IsZero() && !now.Before(sess.CreatedAt.UTC().Add(config.HostedWebSessionMaxTTL)) {
-		_ = sm.store.Sessions().DeleteSession(r.Context(), tokenHash)
-		return nil, nil, store.ErrSessionExpired
+	if sm.hosted && !isNative && sess.HardExpiresAt.IsZero() {
+		legacyExpired := !sess.CreatedAt.IsZero() && !now.Before(sess.CreatedAt.UTC().Add(config.HostedWebSessionMaxTTL))
+		if !legacyExpired && sess.ExpiresAt.UTC().Sub(now) > config.HostedWebSessionMaxTTL {
+			// Pre-migration 7-day web session without auth_time: derive original issuance from ExpiresAt - 7d.
+			legacyCap := sess.ExpiresAt.UTC().Add(config.HostedWebSessionMaxTTL - config.SingleTenantSessionTTL)
+			legacyExpired = !now.Before(legacyCap)
+		}
+		if legacyExpired {
+			_ = sm.store.Sessions().DeleteSession(r.Context(), tokenHash)
+			return nil, nil, store.ErrSessionExpired
+		}
 	}
 	if sess.IdleTTL > 0 {
 		newExpires := now.Add(sess.IdleTTL)

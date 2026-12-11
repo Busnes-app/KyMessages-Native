@@ -572,7 +572,7 @@ export const Agents: React.FC = () => {
                             <div className="dr-mono">{formatWhen(a.expires_at)}</div>
                             {daysLeft !== null && daysLeft <= EXPIRING_SOON_DAYS && (
                               <span className="badge badge-warn">
-                                {daysLeft <= 1 ? 'Expires in <1 day' : `Expires in ${daysLeft} days`}
+                                {daysLeft <= 0 ? 'Expired' : daysLeft <= 1 ? 'Expires in <1 day' : `Expires in ${daysLeft} days`}
                               </span>
                             )}
                           </>
