@@ -108,11 +108,6 @@ func (c *chatStore) UpsertPushSubscription(ctx context.Context, sessionHash stri
 	err = tx.QueryRowContext(ctx, c.store.rebind(lookup), sub.Endpoint).Scan(
 		&existingID, &existingTenant, &existingUser, &existingP256DH, &existingAuth, &existingUsed)
 
-	if err == nil {
-		if existingAuth, err = c.store.openPushAuth(existingID, existingAuth); err != nil {
-			return nil, err
-		}
-	}
 	out := &PushSubscription{
 		TenantID:   tenantID,
 		UserID:     sub.UserID,
@@ -145,7 +140,9 @@ func (c *chatStore) UpsertPushSubscription(ctx context.Context, sessionHash stri
 		// delete the prior owner's row and insert a fresh ID so in-flight delivery handles
 		// for the previous owner cannot touch the new owner's subscription.
 		if err == nil {
-			if !samePushKey(existingAuth, sub.AuthSecret) || !samePushKey(existingP256DH, sub.P256DH) {
+			// Only a transfer needs the old secret; a same-owner refresh must heal a damaged row.
+			opened, oerr := c.store.openPushAuth(existingID, existingAuth)
+			if oerr != nil || !samePushKey(opened, sub.AuthSecret) || !samePushKey(existingP256DH, sub.P256DH) {
 				return nil, ErrInvalidInput
 			}
 			if _, err := tx.ExecContext(ctx, c.store.rebind(`

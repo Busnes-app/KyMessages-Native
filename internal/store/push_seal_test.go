@@ -198,3 +198,22 @@ func TestPushWithoutKeyRefusesToStorePlaintext(t *testing.T) {
 		t.Fatal("stored a push secret without a sealing key")
 	}
 }
+
+func TestPushReRegistrationHealsAnUnreadableSecret(t *testing.T) {
+	t.Parallel()
+	st, cfg := sealedStore(t)
+	sub := seedPush(t, st, "usr_heal", "https://push.example/heal")
+	db, rb := rawDB(t, cfg)
+	if _, err := db.Exec(rb(`UPDATE push_subscriptions SET auth_secret = 'v1:garbage' WHERE id = ?`), sub.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Chat().UpsertPushSubscription(context.Background(), liveSession(t, st, "usr_heal"), &store.PushSubscription{
+		TenantID: store.DefaultTenantID, UserID: "usr_heal", Endpoint: "https://push.example/heal", P256DH: "p256dh-key", AuthSecret: sealPlain,
+	}, 5); err != nil {
+		t.Fatalf("same owner must be able to replace a damaged secret: %v", err)
+	}
+	l, err := st.Chat().ListPushSubscriptions(context.Background(), store.DefaultTenantID, "usr_heal")
+	if err != nil || len(l) != 1 || l[0].AuthSecret != sealPlain {
+		t.Fatalf("after heal: %v %+v", err, l)
+	}
+}
