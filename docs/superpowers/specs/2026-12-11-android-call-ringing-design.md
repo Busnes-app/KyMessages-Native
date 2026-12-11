@@ -196,6 +196,8 @@ Calls, as kypost-android does.
   - the call generation is still the room's active call;
   - the caller still holds a seat in it;
   - the target has not joined;
+  - **the target is still an active member of the room**, read under its own
+    `principal_tenant_id`, and has **not muted** it (`notify_mode != mute`);
   - the target session would still authenticate (§4.2);
   - `LiveCrossOrgContact` still holds for a cross-org ring;
   - `now < expires_at`.
@@ -342,20 +344,28 @@ starve message notifications, or the other way round.
 **Android contract.**
 
 - `POST /api/v1/wakes/{w}/claim` with the bearer session token.
-- **Every claim re-checks**, in one transaction, the same conditions as the send guard (§4.3):
+- The session must be the wake's target session, and must still authenticate (§4.2), on every
+  claim.
+- **A ring that is already final** (`answered|declined|cancelled|expired`) is returned
+  **unchanged**: the claim never rewrites a final state. So an end wake claimed after an answer
+  elsewhere returns `answered`, and the device stops silently, with no missed-call notice.
+- **A ring that is not final** gets the active checks again, in one transaction, the same as the
+  `ring` send guard (§4.3):
   - the call generation is still active;
   - the caller still holds a seat;
   - the target has not joined;
-  - the session would still authenticate;
+  - the target is still an active member of the room under `principal_tenant_id`, and has not
+    muted it;
   - `LiveCrossOrgContact` still holds for a cross-org ring;
   - `now < expires_at`.
   - If any fails, the claim **finalizes the ring** (`cancelled` or `expired`), queues its end
     wakes, and returns the final state. So a delayed wake can never ring after a contact is
-    withdrawn or the call is over.
-- **200**, for the session the wake targets only, while the ring's state is current. The body
-  is `{kind: "ring"|"ring_end", ring_id, state, room_id, caller: {user_id, display_name}, video,
-  expires_at, guests}`.
-  - The caller fields are present only for `kind=ring` and `state=ringing`.
+    withdrawn, the target was removed or muted the room, or the call is over.
+- **200**, for the wake's target session only. The body always has `{kind, ring_id, state}`.
+  - **Metadata only for a live ring:** `room_id`, `caller: {user_id, display_name}`, `video`,
+    `expires_at` and `guests` are added **only** when `kind=ring`, `state=ringing` and every
+    active check above has just passed.
+  - A final or failed ring returns no room or caller metadata at all.
 - **404** for any other session, an unknown wake, or 60 s after the wake's ring ended.
 - **Idempotent, not single-use.** The same session may claim again (a retry after a network
   error) and gets the current state. The wake is bound to one session, lasts 45 s for a ring
@@ -412,7 +422,7 @@ starve message notifications, or the other way round.
 |---|---|---|
 | `KyFirebaseMessagingService` (Play) | **No** | The FCM library's own receiver, guarded by `com.google.android.c2dm.permission.SEND`, delivers to it. |
 | UnifiedPush `MessagingReceiver` (Fdroid, github, optional on Play) | Yes, as the protocol requires | Acts only on a message from the distributor it registered with, whose payload decrypts under this install's RFC 8291 keys. Anything else is dropped unread. Added to the `checkExportedComponents` allowlist by name. |
-| `RingActivity` (full-screen and ring UI) | **No** | `showWhenLocked`, `turnScreenOn`. Started only by its own PendingIntent. |
+| `RingActivity` (full-screen and ring UI) | **No** | `showWhenLocked`, `turnScreenOn`. Started only by its own PendingIntent. Content-free while the keyguard is locked (§5.5). |
 | `RingActionReceiver` (Answer, Decline) | **No** | |
 | Ring and call services | **No** | `foregroundServiceType="phoneCall\|microphone\|camera"`. |
 
@@ -432,6 +442,15 @@ that may be cold.
    - A small SQLite table holds the per-install state of each wake, keyed by wake hash. It is
      kept 24 h, in no-unlock app storage, and written in transactions under one process-wide
      lock.
+   - **The raw wake id is kept, sealed, until the wake is terminal.**
+     - A restart must re-claim, and the claim needs the raw id, not its hash.
+     - Each row has `wake_sealed`: the raw wake id sealed with a `KeystoreCipher` AES-256-GCM
+       key of its own (alias `org.kysecurity.messages.ring_wakes.v1`), with the same protection
+       as the session store: hardware-backed, no unlocked-device requirement, so a locked phone
+       can recover it. The AAD is the wake hash.
+     - `wake_sealed` is set to NULL when the wake reaches a terminal state, or is purged with
+       its row. Every wipe tier and sign-out deletes the table's rows and the key.
+     - A row whose `wake_sealed` won't open (key lost, tampered) becomes `ignored`.
    - **One actor acts.** All ring side effects run on one in-process `RingController` actor
      (a serial dispatcher, like `KeyringLifecycle`). Inside one process no two handlers act at
      once, and the durable state below covers process death.
@@ -568,6 +587,18 @@ that may be cold.
   - It is `VISIBILITY_PRIVATE`, with a content-free public version: "Incoming call" and the app
     icon. The caller's name appears only in the private version, and only after the claim
     (Decision 5).
+- **`RingActivity` while locked.** `VISIBILITY_PRIVATE` redacts notifications, not an activity
+  shown over the lock screen. So while `KeyguardManager.isKeyguardLocked()`:
+  - `RingActivity` renders a **content-free** state: "Incoming call", the app icon, **Answer**
+    and **Decline**;
+  - no caller name, room or guest notice;
+  - the window is `FLAG_SECURE`, so it is kept out of screenshots and recents.
+  - Caller, room and the guest warning appear only after keyguard authentication, through
+    `requestDismissKeyguard` success, or once the keyguard is no longer locked.
+  - Android has no public API to read the user's "show sensitive content on the lock screen"
+    setting, so the activity always takes the stricter path. Where that setting allows it, the
+    caller's name is still shown on the lock screen, in the system-rendered private version of
+    the `CallStyle` notification (Decision 5).
 - **Full-screen gate.** A full-screen intent is attached only when all of these hold:
   1. the claim returned `ring`/`ringing` for the current identity and epoch;
   2. the phone is locked or the screen is off (`KeyguardManager.isKeyguardLocked` or
@@ -687,6 +718,13 @@ that may be cold.
   ending.
 - **Claim fencing:** a claim after the contact is withdrawn, the call has ended or the caller
   has left finalizes the ring and returns the final state (revert proof).
+- **Final states are never rewritten:** a ring answered on device A; device B's end-wake claim
+  returns `answered` unchanged (not `cancelled`), and B stops with no missed-call notice.
+  Revert proof: applying the active checks to final rings turns it into `cancelled`.
+- **Target authorization race:** the target is removed from the room, then separately mutes
+  it, between ring creation and (a) the send and (b) the claim. No wake is sent; the claim
+  finalizes the ring and returns no `room_id`, caller or other metadata. Each has a revert
+  proof.
 - **Lifecycle:** decline; answered elsewhere ends only that user's rings; timeout.
 - **Claims:** claim from another session gives 404; repeated same-session claims are
   idempotent.
@@ -712,6 +750,10 @@ that may be cold.
     compare-and-set, compensated, and rings again if the ring is still current;
   - purge removes terminal wakes and `ended` slots after 24 h, and abandoned slots after their
     ring window;
+  - **restart recovery, end to end:** a wake is persisted with `wake_sealed`, its first claim
+    fails transiently, and the process is killed. On restart the actor unseals the raw id,
+    re-claims and rings. `wake_sealed` is NULL once the wake is terminal. A row whose key is
+    gone becomes `ignored`;
   - **retry timer:** a task ends by writing `retry(after = now + 5 s)`; the timer fires at
     about 5 s and the wake rings with no other app event. The same deadline persisted before a
     process restart is re-armed at actor start. A deadline past the ring window becomes
@@ -748,7 +790,11 @@ that may be cold.
   - Decline works without unlocking;
   - the full-screen intent is denied, so the ring falls back to heads-up;
   - an end wake stops the ring;
-  - signing out while it rings stops it immediately.
+  - signing out while it rings stops it immediately;
+  - **locked redaction:** with "sensitive content on the lock screen" off
+    (`settings put secure lock_screen_allow_private_notifications 0`) and the phone locked, the
+    ring shows `RingActivity` with no caller, room or guest text, and a screenshot of it shows
+    no such text. After unlocking, the caller appears.
 
 **Staging proof:**
 
