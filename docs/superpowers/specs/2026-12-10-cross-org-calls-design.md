@@ -152,7 +152,18 @@ The source-side limits (requester and source-org daily/pending caps) run before 
 return `429` identically for matches and misses without adding rows. Every live read, cap count,
 cooldown check and Accept on `contact_request_receipts`, `contact_request_deliveries` and
 `contact_cooldowns` filters `expires_at > <db now>` on the database clock, so expiry enforcement
-never waits for the daily sweep. After those pass, the
+never waits for the daily sweep. **Serialization (no TOCTOU races or deadlocks):** cap checks,
+conditional daily-counter increments and receipt/delivery insertion run in one database
+transaction. On SQLite the transaction acquires the writer lock before reading counts
+(`BEGIN IMMEDIATE`, matching `internal/store/AGENTS.md` quota locks). On PostgreSQL it acquires
+schema-scoped transaction-scoped advisory locks (`pg_advisory_xact_lock`, matching
+`internal/store/chat.go:1326`) in a strict 4-level hierarchy:
+(1) `contact_src_org:<from_org>`, (2) `contact_src_user:<from_user>`, then — after
+`FindExternalContactByEmail` identifies a sole eligible recipient — (3) `contact_dst_user:<to_user>`
+and (4) `contact_dst_pair:<from_org>:<to_org>`. Because each transaction takes at most one lock
+per tier and always in tier order `src_org < src_user < dst_user < dst_pair`, mutual simultaneous
+requests cannot deadlock, while concurrent requests from distinct accounts serialize cleanly on
+every 50/100/1,000-row and daily cap. After source-side caps pass, the
 recipient and source-org-to-recipient-org counters are read on every request, whatever the outcome
 (for a miss, against the same keys with a dummy recipient), so the requester's `202` response,
 daily spend and outgoing list are identical whether a target limit was hit or not (§12 test 2,
@@ -466,7 +477,10 @@ Each fails with its guard reverted:
    table; resends to an already-pending address deduplicate on `(from_user, email_hmac)`. Total
    stored rows in `contact_request_receipts`, `contact_request_deliveries`, `contact_cooldowns`
    and daily counters stay strictly within every cap (fails with each cap or dedupe guard
-   reverted).
+   reverted). `TestConcurrentContactRequestCaps` (`-count=20`, separate PostgreSQL connections)
+   fires concurrent requests from distinct accounts against the 50-recipient, 100-requester and
+   1,000-source-org caps plus mutual simultaneous requests (A→B and B→A), asserting no cap is ever
+   exceeded and no deadlock occurs (fails if the transaction-scoped advisory locks are removed).
 2b. Email lookup: with two active `user`-role accounts sharing an email (differing case) —
    including when **only one** is eligible (the other is in another `home_region`, has
    `external_contact` off, or is in a suspended/unready org) — duplicate detection runs before
