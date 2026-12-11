@@ -481,12 +481,24 @@ that may be cold.
      - Before any side effect, the holder reserves the ring with `INSERT ... ON CONFLICT DO
        NOTHING`. Only the reserver acts. Every later wake for that `ring_id` only drives the
        slot to `ended`.
-     - **Stale-slot transfer:** a `reserved` or `ringing` slot whose lease has expired and whose
+     - **Stale `reserved` slot (not yet rung):** a slot whose lease has expired and whose
        holder is gone (the same rule as wakes) moves to a new holder by compare-and-set on
        `(owner, task_gen)`. The new holder first compensates: it cancels the notification by
-       tag and disconnects any leftover Telecom scope. It then re-claims the wake, and rings
-       again only if the ring is still current. So neither a crashed task nor a dead process
-       can suppress a valid ring for good.
+       tag and disconnects any leftover Telecom scope. It then re-claims the wake, which is
+       not terminal yet and still has `wake_sealed`, and rings only if the ring is still
+       current. So a task or process that dies **before** ringing can't suppress a valid ring.
+     - **Stale `ringing` slot (the phone was already ringing): not recoverable, by design.**
+       - Once a wake reaches `done(rang)` its raw id is gone. If the process dies mid-ring,
+         Telecom ends with it and the phone stops ringing.
+       - **The caller keeps ringing** until answered (on another device), timed out or
+         cancelled.
+       - There is no second recovery path. On the next start, the slot's holder is gone, so the
+         actor compensates (cancels the notification by tag) and marks the slot `ended`. It
+         never rings again.
+       - **If that ring later ends unanswered, the normal end and missed handling applies:**
+         the server queues an end wake for every device the ring reached (§4.3). That end
+         wake has its own raw id, so it can be claimed even if it restarts the process.
+         `expired` or `cancelled` posts the missed-call notice; `answered` stops silently.
    - **Idempotent side effects:**
      - **Notification:** tag = `ring_id`, with a stable id stored in the slot. Posting again
        replaces it and never duplicates.
@@ -525,7 +537,7 @@ that may be cold.
      - wake rows 24 h after they reach a terminal state;
      - `ended` slots 24 h after `ended_at`;
      - `reserved` or `ringing` slots whose holder is gone and whose `ring_expires_at` is more
-       than 60 s past. They first get the same compensation as a stale-slot transfer:
+       than 60 s past. They first get the same compensation as a stale `reserved` slot:
        - cancel the notification by tag;
        - disconnect any leftover `CallControlScope` the actor still holds for that `ring_id` in
          this process (a crashed task's scope can outlive the task);
@@ -746,8 +758,12 @@ that may be cold.
   - a dead process's wake is retaken, and its stale notification is cancelled first;
   - the same process retakes its own expired wake once the earlier task has ended, and never
     while that task is still running;
-  - a stale `reserved` or `ringing` slot (crashed task or dead process) is transferred by
-    compare-and-set, compensated, and rings again if the ring is still current;
+  - a stale `reserved` slot (crashed task or dead process, before ringing) is transferred by
+    compare-and-set, compensated, and rings if the ring is still current;
+  - **mid-ring process death is not recovered:** a wake reaches `done(rang)` and the process is
+    killed while ringing. On restart the `ringing` slot is compensated and marked `ended` and
+    never rings again. The later end wake for that ring (an `expired` ring) posts the
+    missed-call notice; an `answered` end stops silently;
   - purge removes terminal wakes and `ended` slots after 24 h, and abandoned slots after their
     ring window;
   - **restart recovery, end to end:** a wake is persisted with `wake_sealed`, its first claim
