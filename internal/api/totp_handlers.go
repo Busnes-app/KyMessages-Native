@@ -130,7 +130,7 @@ func (s *Server) handleTOTPConfirm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r.Context(), user.ID, r, "auth.totp_enabled", "user", "")
-	if _, _, err := s.sessions.IssueDerivedSession(r.Context(), w, r, user, sess.CreatedAt); err != nil {
+	if _, _, err := s.sessions.IssueDerivedSession(r.Context(), w, r, user, sess.CreatedAt, sess.EffectiveHardExpiry()); err != nil {
 		s.writeError(w, http.StatusInternalServerError, "Two-factor sign-in is on; sign in again")
 		return
 	}

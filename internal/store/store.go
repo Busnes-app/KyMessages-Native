@@ -26,6 +26,7 @@ var (
 	ErrUsernameTaken     = fmt.Errorf("username is taken: %w", ErrAlreadyExists)
 	ErrSessionExpired    = errors.New("session expired")
 	ErrSessionRevoked    = fmt.Errorf("session revoked: %w", ErrNotFound)
+	ErrAgentTokenExpired = errors.New("agent token expired")
 	ErrNativeFlowQuota   = errors.New("native flow quota exceeded")
 	ErrPairingExpired    = errors.New("pairing session expired")
 	ErrRoomClosed        = errors.New("room is closed")
@@ -424,6 +425,12 @@ type SessionStore interface {
 	ApplySSOLogout(ctx context.Context, issuer, subject, orgID, sid, jti string, issuedAt int64) (string, []string, error)
 	CreateSession(ctx context.Context, s *Session, expectedPasswordHash string) error
 	GetSession(ctx context.Context, tokenHash string) (*Session, error)
+	// TouchSession slides a session's idle expiry forward (never past its hard cap) and records activity.
+	TouchSession(ctx context.Context, tokenHash string, expiresAt, activeAt time.Time) error
+	// ClampSessionCeiling persists idle and hard expiry ceilings and session kind onto a legacy session whose hard_expires_at is NULL.
+	ClampSessionCeiling(ctx context.Context, tokenHash string, expiresAt, hardExpiresAt, activeAt time.Time, idleTTL time.Duration, kind string) error
+	// ExpireSessionToken deletes a session and records a 100-day expired tombstone so callers see ErrSessionExpired.
+	ExpireSessionToken(ctx context.Context, tokenHash string) error
 	// SetKeyringBinding records the keyring state of a sign-in (sessions.keyring_expected) and
 	// the binding JSON claimable once until expiresAt (empty when none).
 	SetKeyringBinding(ctx context.Context, tokenHash string, state int, binding string, expiresAt time.Time) error
@@ -485,6 +492,13 @@ type SettingsStore interface {
 	GetAllSettings(ctx context.Context) (map[string]string, error)
 }
 
+// AgentTokenExpect names the agent token snapshot that SetAgentToken compares against.
+type AgentTokenExpect struct {
+	TokenHash string
+	State     string
+	Revision  int64
+}
+
 // AgentStore is the registry of native chat bot/agent accounts.
 type AgentStore interface {
 	// CreateAgent returns ErrAlreadyExists when the username or backing user_id is taken.
@@ -496,10 +510,14 @@ type AgentStore interface {
 	ListAgents(ctx context.Context) ([]*Agent, error)
 	// ListAgentsByOwner returns agents owned by ownerUserID.
 	ListAgentsByOwner(ctx context.Context, ownerUserID string) ([]*Agent, error)
-	// SetAgentToken records the agent's current token hash and state: a non-empty hash with
-	// AgentTokenActive, or "" with AgentTokenRevoked or AgentTokenExpired. It returns ErrNotFound
-	// unless the agent still holds fromTokenHash, so a concurrent change is never overwritten.
-	SetAgentToken(ctx context.Context, id, fromTokenHash, newTokenHash, state string) error
+	// SetAgentToken records the agent's current token hash, state, and optional absolute expiry,
+	// incrementing token_revision: a non-empty hash with AgentTokenActive, or "" (with nil
+	// expiresAt) with AgentTokenRevoked or AgentTokenExpired. It returns ErrNotFound unless the
+	// agent still matches from (token_hash, token_state, and token_revision), so a concurrent
+	// revoke or change is never overwritten. When invalidateDevices is true, it also removes the
+	// bot's E2EE devices and clears its owner-signed bot device list while advancing its epoch
+	// in the same transaction so concurrent pre-renewal vouches cannot commit.
+	SetAgentToken(ctx context.Context, id string, from AgentTokenExpect, newTokenHash, state string, expiresAt *time.Time, invalidateDevices bool) error
 	// TouchAgentLastUsed records the most recent authenticated API/WS use of the agent.
 	TouchAgentLastUsed(ctx context.Context, id string, at time.Time) error
 	DeleteAgent(ctx context.Context, id string) error

@@ -222,16 +222,89 @@ func (s *sessionStore) expireSession(ctx context.Context, tokenHash, userID, sid
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM sessions WHERE token_hash = ?`), tokenHash); err != nil {
+	res, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM sessions WHERE token_hash = ? AND hard_expires_at IS NULL`), tokenHash)
+	if err != nil {
 		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return nil
 	}
 	if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM session_keyring_bindings WHERE token_hash = ?`), tokenHash); err != nil {
 		return err
 	}
-	if err := recordSessionRevocationsTx(ctx, s.store, tx, []string{tokenHash}, userID, sid, time.Now().UTC(), true); err != nil {
+	if err := recordSessionRevocationsTx(ctx, s.store, tx, []string{tokenHash}, userID, sid, s.store.now(), true); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// expireSessionIfExpired deletes tokenHash and records an expired tombstone only if the
+// persisted expires_at or hard_expires_at is still <= now, preventing a stale GetSession read
+// from deleting a sliding session that a concurrent TouchSession already extended.
+func (s *sessionStore) expireSessionIfExpired(ctx context.Context, tokenHash, userID, sid string, now time.Time) (bool, error) {
+	tx, err := s.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	nowUTC := now.UTC()
+	var n int64
+	if s.store.driver == "postgres" {
+		res, err := tx.ExecContext(ctx, `
+DELETE FROM sessions
+WHERE token_hash = $1
+  AND (expires_at <= $2::timestamptz OR (hard_expires_at IS NOT NULL AND hard_expires_at <= $2::timestamptz))
+`, tokenHash, nowUTC)
+		if err != nil {
+			return false, err
+		}
+		n, err = res.RowsAffected()
+		if err != nil {
+			return false, err
+		}
+	} else {
+		var curExp time.Time
+		var curHard sql.NullTime
+		err = tx.QueryRowContext(ctx, `SELECT expires_at, hard_expires_at FROM sessions WHERE token_hash = ?`, tokenHash).Scan(&curExp, &curHard)
+		if errorsIs(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		eff := curExp.UTC()
+		if curHard.Valid && curHard.Time.UTC().Before(eff) {
+			eff = curHard.Time.UTC()
+		}
+		if nowUTC.Before(eff) {
+			return false, nil
+		}
+		res, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE token_hash = ?`, tokenHash)
+		if err != nil {
+			return false, err
+		}
+		n, err = res.RowsAffected()
+		if err != nil {
+			return false, err
+		}
+	}
+	if n == 0 {
+		return false, nil
+	}
+	if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM session_keyring_bindings WHERE token_hash = ?`), tokenHash); err != nil {
+		return false, err
+	}
+	if err := recordSessionRevocationsTx(ctx, s.store, tx, []string{tokenHash}, userID, sid, nowUTC, true); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *sessionStore) RevokeSessionToken(ctx context.Context, tokenHash string) error {
@@ -252,7 +325,7 @@ func (s *sessionStore) RevokeSessionToken(ctx context.Context, tokenHash string)
 	if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM session_keyring_bindings WHERE token_hash = ?`), tokenHash); err != nil {
 		return err
 	}
-	now := time.Now().UTC()
+	now := s.store.now()
 	if found {
 		if err := recordSessionRevocationsTx(ctx, s.store, tx, []string{tokenHash}, userID, sid, now, false); err != nil {
 			return err

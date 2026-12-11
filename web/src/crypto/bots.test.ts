@@ -266,4 +266,32 @@ describe('bots as devices (E4)', () => {
     // A gone device is never new again: adding it back is refused.
     await expect(alice.vouchForBot(BOT, 5, { add: { ...keysOf(bot), code: botDeviceCode({ user_id: BOT, ...keysOf(bot) }) } })).rejects.toThrow(/no such device/);
   });
+
+  it('re-vouches cleanly at the next epoch after hosted token renewal invalidates the bot list', async () => {
+    const { server, alice, bob, bot } = await setup();
+    await vouch(alice, bot);
+    await bob.encrypt('r1', { type: 'text', body: 'before renewal' });
+    expect(mailTo(server, bot)).toBe(1);
+
+    // Hosted token renewal clears the bot's vouched list while retaining the epoch floor.
+    const prev = server.botLists.get(BOT)!;
+    server.botLists.delete(BOT);
+    server.botEpochs.set(BOT, { owner_id: prev.owner_id, version: prev.version, epoch: prev.epoch });
+
+    // Even if the bot re-uploads its old device keys, colleagues send no new room keys until re-vouched.
+    await bob.memberLeft('r1');
+    await bob.encrypt('r1', { type: 'text', body: 'after renewal before re-vouch' });
+    expect(mailTo(server, bot)).toBe(1);
+
+    // Owner sees no vouched devices and epoch floor 1, then re-vouches at epoch 2.
+    const view = await alice.botDevices(BOT);
+    expect(view.vouched).toEqual([]);
+    expect(view.epoch).toBe(1);
+    await alice.vouchForBot(BOT, view.epoch, { add: view.uploaded.find((u) => u.device_id === bot.deviceId)! });
+    expect(server.botLists.get(BOT)!.epoch).toBe(2);
+
+    // Colleagues accept epoch 2 cleanly (no rollback or fork) and resume sending room keys.
+    await bob.encrypt('r1', { type: 'text', body: 'after owner re-vouch' });
+    expect(mailTo(server, bot)).toBe(2);
+  });
 });

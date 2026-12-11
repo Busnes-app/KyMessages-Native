@@ -76,6 +76,8 @@ export interface QueryResult {
   devices: Record<string, DeviceKeys[]>;
   master_keys: Record<string, MasterKeyRecord>;
   bot_devices?: Record<string, BotDeviceList>;
+  /** Epoch floor of an owner's bot whose vouched list was invalidated on hosted token renewal. */
+  bot_epochs?: Record<string, number>;
 }
 
 /**
@@ -972,12 +974,13 @@ export class CryptoEngine {
       }
       const rec = listed.bot_devices?.[botId];
       const mine = validBotList(rec) && rec.owner_id === this.userId ? rec : undefined;
+      const floor = !mine && typeof listed.bot_epochs?.[botId] === 'number' && Number.isInteger(listed.bot_epochs[botId]) && listed.bot_epochs[botId] > 0 ? listed.bot_epochs[botId] : 0;
       let vouched: BotDevice[] = [];
       if (mine) {
         const master = await this.identity.trustedMaster(this.userId, listed.master_keys?.[this.userId], listed.tenant_id, [], new Map());
         if (master) vouched = [...(await this.identity.trustedBot(botId, this.userId, master, listed.tenant_id, mine)).values()];
       }
-      return { uploaded, vouched, epoch: mine?.epoch ?? 0 };
+      return { uploaded, vouched, epoch: mine?.epoch ?? floor };
     });
   }
 
@@ -994,12 +997,13 @@ export class CryptoEngine {
       const listed = await this.server.query([botId]);
       const rec = listed.bot_devices?.[botId];
       const mine = validBotList(rec) && rec.owner_id === this.userId ? rec : undefined;
-      if ((mine?.epoch ?? 0) !== expectedEpoch) throw new Error('The bot device list changed; reload it.');
+      const floor = !mine && typeof listed.bot_epochs?.[botId] === 'number' && Number.isInteger(listed.bot_epochs[botId]) && listed.bot_epochs[botId] > 0 ? listed.bot_epochs[botId] : 0;
+      if ((mine?.epoch ?? floor) !== expectedEpoch) throw new Error('The bot device list changed; reload it.');
       const master = mine && (await this.identity.trustedMaster(this.userId, listed.master_keys?.[this.userId], listed.tenant_id, [], new Map()));
       const kept = master ? await this.identity.trustedBot(botId, this.userId, master, listed.tenant_id, mine) : new Map<string, BotDevice>();
       // M2: a list at epoch > 0 that does not verify is never treated as empty, which would sign
       // away every device on it; nothing is signed.
-      if (expectedEpoch > 0 && kept.size !== (mine?.devices.length ?? 0)) throw new Error('The bot device list does not verify; nothing was signed.');
+      if (mine && expectedEpoch > 0 && kept.size !== mine.devices.length) throw new Error('The bot device list does not verify; nothing was signed.');
       if (remove !== undefined) kept.delete(remove);
       if (add) kept.set(add.device_id, { device_id: add.device_id, curve25519: add.curve25519, ed25519: add.ed25519, ...(add.xwing_key ? { xwing_key: add.xwing_key } : {}) });
       const list = [...kept.values()].map(({ device_id, curve25519, ed25519, xwing_key }) => ({ device_id, curve25519, ed25519, ...(xwing_key ? { xwing_key } : {}) }))

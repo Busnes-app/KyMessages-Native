@@ -248,18 +248,65 @@ type DatabaseConfig struct {
 	EncryptionKey   []byte        `json:"-"` // master key; seals push_subscriptions.auth_secret
 }
 
+// Hosted multi-tenant session and token lifetime ceilings.
+// Single-tenant installs keep SingleTenantSessionTTL (7 d fixed) and no bot absolute cap.
+const (
+	SingleTenantSessionTTL        = 7 * 24 * time.Hour
+	HostedWebSessionMaxTTL        = 24 * time.Hour
+	HostedWebSessionIdleTTL       = 8 * time.Hour
+	HostedNativeSessionDefaultTTL = 7 * 24 * time.Hour
+	HostedNativeSessionIdleTTL    = 14 * 24 * time.Hour
+	HostedNativeSessionMaxTTL     = 30 * 24 * time.Hour
+	HostedAgentTokenMaxTTL        = 90 * 24 * time.Hour
+)
+
 // SecurityConfig holds encryption keys, cookie secrets, and session settings.
 type SecurityConfig struct {
-	SessionSecret string `json:"session_secret"`
-	EncryptionKey []byte `json:"-"` // 32 bytes for AES-256-GCM; never serialised
-	CookieSecure  bool   `json:"cookie_secure"`
-	CookieDomain  string `json:"cookie_domain"`
-	SessionTTL    time.Duration
+	SessionSecret        string `json:"session_secret"`
+	EncryptionKey        []byte `json:"-"` // 32 bytes for AES-256-GCM; never serialised
+	CookieSecure         bool   `json:"cookie_secure"`
+	CookieDomain         string `json:"cookie_domain"`
+	SessionTTL           time.Duration
+	SessionIdleTTL       time.Duration
+	NativeSessionTTL     time.Duration
+	NativeSessionIdleTTL time.Duration
 	// TrustedProxies is the parsed KY_TRUSTED_PROXIES allowlist. Only a request whose peer
 	// address falls inside it may speak for a client other than itself.
 	TrustedProxies []netip.Prefix `json:"-"`
 	// AdminUsername names the local admin created on an empty database (KY_ADMIN_USERNAME).
 	AdminUsername string `json:"admin_username"`
+}
+
+// EffectiveForTenancy returns c with hosted multi-tenant session ceilings applied.
+// Single-tenant configuration is returned unchanged.
+func (c SecurityConfig) EffectiveForTenancy(t TenancyConfig) SecurityConfig {
+	if !t.IsMultiTenant() {
+		return c
+	}
+	if c.SessionTTL <= 0 || c.SessionTTL > HostedWebSessionMaxTTL {
+		c.SessionTTL = HostedWebSessionMaxTTL
+	}
+	if c.SessionIdleTTL <= 0 || c.SessionIdleTTL > HostedWebSessionIdleTTL {
+		c.SessionIdleTTL = HostedWebSessionIdleTTL
+	}
+	if c.SessionIdleTTL > c.SessionTTL {
+		c.SessionIdleTTL = c.SessionTTL
+	}
+	if c.NativeSessionTTL <= 0 {
+		c.NativeSessionTTL = HostedNativeSessionDefaultTTL
+	} else if c.NativeSessionTTL > HostedNativeSessionMaxTTL {
+		c.NativeSessionTTL = HostedNativeSessionMaxTTL
+	}
+	if c.NativeSessionIdleTTL > HostedNativeSessionIdleTTL {
+		c.NativeSessionIdleTTL = HostedNativeSessionIdleTTL
+	}
+	if c.NativeSessionIdleTTL <= 0 && c.NativeSessionTTL > HostedNativeSessionIdleTTL {
+		c.NativeSessionIdleTTL = HostedNativeSessionIdleTTL
+	}
+	if c.NativeSessionIdleTTL > c.NativeSessionTTL {
+		c.NativeSessionIdleTTL = c.NativeSessionTTL
+	}
+	return c
 }
 
 // usernamePattern is the account username rule; auth.ValidateUsername applies it too.
@@ -542,10 +589,10 @@ func loadFromEnv(tenancyMode string) (*Config, error) {
 			EncryptionKey:  encryptionKey,
 			CookieSecure:   cookieSecure,
 			CookieDomain:   getEnv("KY_COOKIE_DOMAIN", ""),
-			SessionTTL:     7 * 24 * time.Hour,
+			SessionTTL:     SingleTenantSessionTTL,
 			TrustedProxies: trustedProxies,
 			AdminUsername:  adminUsername,
-		},
+		}.EffectiveForTenancy(TenancyConfig{Mode: tenancyMode, StaffOrgID: staffOrgID, Cells: cells}),
 		SSO: SSOConfig{
 			Enabled:              getEnvBool("KY_SSO_ENABLED", true),
 			KyIdentityIssuer:     getEnv("KY_KYIDENTITY_ISSUER", ""),

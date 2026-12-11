@@ -109,10 +109,12 @@ func (c *chatStore) putCallSeat(ctx context.Context, cs *CallSession, seat CallS
 			return err
 		}
 		var expires time.Time
-		if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT expires_at FROM sessions WHERE token_hash=? AND user_id=?`), seat.SessionHash, userID).Scan(&expires); err != nil {
+		var hardExpires sql.NullTime
+		if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT expires_at, hard_expires_at FROM sessions WHERE token_hash=? AND user_id=?`), seat.SessionHash, userID).Scan(&expires, &hardExpires); err != nil {
 			return err
 		}
-		if !expires.After(time.Now().UTC()) {
+		now := c.store.now()
+		if !expires.After(now) || (hardExpires.Valid && !hardExpires.Time.After(now)) {
 			return ErrNotFound
 		}
 	}

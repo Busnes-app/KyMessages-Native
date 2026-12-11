@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync/atomic"
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/crypto"
@@ -18,6 +19,23 @@ type PairingService struct {
 	store   store.Store
 	appName string
 	appURL  string
+	clockFn atomic.Pointer[func() time.Time]
+}
+
+// SetClock overrides the wall clock used for pairing expiry checks (tests only). Pass nil to reset.
+func (s *PairingService) SetClock(fn func() time.Time) {
+	if fn == nil {
+		s.clockFn.Store(nil)
+		return
+	}
+	s.clockFn.Store(&fn)
+}
+
+func (s *PairingService) now() time.Time {
+	if fn := s.clockFn.Load(); fn != nil && *fn != nil {
+		return (*fn)().UTC()
+	}
+	return time.Now().UTC()
 }
 
 func NewPairingService(st store.Store, appName, appURL string) *PairingService {
@@ -39,17 +57,25 @@ type InitPairingResult struct {
 // authenticatedAt is the initiating session's credential time; the paired session inherits it.
 // The pairing is refused if user's credential snapshot was revoked since it was read.
 func (s *PairingService) InitPairing(ctx context.Context, user *store.User, authenticatedAt time.Time, binding ...store.SSOSession) (*InitPairingResult, error) {
+	return s.InitPairingWithCeiling(ctx, user, authenticatedAt, time.Time{}, binding...)
+}
+
+// InitPairingWithCeiling creates a 90-second pairing carrying both authenticatedAt (step-up
+// credential time) and parentHardExpiresAt (the initiating session's absolute deadline so the
+// paired session can never outlive its parent).
+func (s *PairingService) InitPairingWithCeiling(ctx context.Context, user *store.User, authenticatedAt, parentHardExpiresAt time.Time, binding ...store.SSOSession) (*InitPairingResult, error) {
 	secret := crypto.RandomHex(24)
-	now := time.Now().UTC()
+	now := s.now()
 	expiresAt := now.Add(90 * time.Second)
 
 	pairing := &store.DevicePairing{
-		Secret:          secret,
-		UserID:          user.ID,
-		Status:          "pending",
-		CreatedAt:       now,
-		ExpiresAt:       expiresAt,
-		AuthenticatedAt: authenticatedAt,
+		Secret:              secret,
+		UserID:              user.ID,
+		Status:              "pending",
+		CreatedAt:           now,
+		ExpiresAt:           expiresAt,
+		AuthenticatedAt:     authenticatedAt,
+		ParentHardExpiresAt: parentHardExpiresAt,
 	}
 
 	if len(binding) > 0 {
@@ -85,7 +111,7 @@ func (s *PairingService) VerifyPairing(ctx context.Context, secret, deviceName, 
 		}
 		return nil, nil, err
 	}
-	if time.Now().UTC().After(pairing.ExpiresAt) || pairing.Status != "pending" {
+	if s.now().After(pairing.ExpiresAt) || pairing.Status != "pending" {
 		return nil, nil, ErrPairingNotFound
 	}
 	// Carry the pre-consumption credential snapshot through session issuance.

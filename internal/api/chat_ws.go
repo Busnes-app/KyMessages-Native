@@ -63,18 +63,19 @@ func (s *Server) CloseChat() {
 // org that stopped serving, within one ping.
 func (s *Server) chatSessionCheck(ctx context.Context, userID, sessionHash string) (bool, error) {
 	var orgActive func(context.Context, string) (bool, error)
-	if s.config.Tenancy.IsMultiTenant() {
+	hosted := s.config.Tenancy.IsMultiTenant()
+	if hosted {
 		orgActive = s.isTenantActive
 	}
-	return chatSessionValid(ctx, s.store, orgActive, userID, sessionHash)
+	return chatSessionValid(ctx, s.store, orgActive, hosted, s.now(), userID, sessionHash)
 }
 
 // chatSessionValid repeats AuthenticateRequest's checks for a live socket: the session
 // still exists and is unexpired, and its user is active, allowed and not restricted.
 // A lookup failure is returned as an error, never as a revocation. orgActive (multi mode,
 // else nil) also requires the user's org to be serving.
-func chatSessionValid(ctx context.Context, st store.Store, orgActive func(context.Context, string) (bool, error), userID, sessionHash string) (bool, error) {
-	ok, err := chatCredentialValid(ctx, st, userID, sessionHash)
+func chatSessionValid(ctx context.Context, st store.Store, orgActive func(context.Context, string) (bool, error), hosted bool, now time.Time, userID, sessionHash string) (bool, error) {
+	ok, err := chatCredentialValid(ctx, st, hosted, now, userID, sessionHash)
 	if !ok || err != nil || orgActive == nil {
 		return ok, err
 	}
@@ -88,7 +89,7 @@ func chatSessionValid(ctx context.Context, st store.Store, orgActive func(contex
 	return orgActive(ctx, user.OrgID)
 }
 
-func chatCredentialValid(ctx context.Context, st store.Store, userID, sessionHash string) (bool, error) {
+func chatCredentialValid(ctx context.Context, st store.Store, hosted bool, now time.Time, userID, sessionHash string) (bool, error) {
 	if rest, ok := strings.CutPrefix(sessionHash, auth.AgentSessionPrefix); ok {
 		agentID, tokenHash, splitOK := strings.Cut(rest, ":")
 		if !splitOK || agentID == "" || tokenHash == "" {
@@ -102,6 +103,9 @@ func chatCredentialValid(ctx context.Context, st store.Store, userID, sessionHas
 			return false, err
 		}
 		if agent.ID != agentID || agent.UserID != userID || agent.TokenState != store.AgentTokenActive {
+			return false, nil
+		}
+		if hosted && !now.Before(auth.EffectiveAgentExpiry(agent)) {
 			return false, nil
 		}
 		botUser, err := st.Users().GetUserByID(ctx, userID)
