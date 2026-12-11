@@ -40,6 +40,8 @@ export function consumeHandoff(options: {
   expected: { issuer: string; clientId: string; redirectUri: string };
   adapter: XWingAdapter;
   store: KeyringStore;
+  /** Defaults to true. False keeps the new key in memory and clears any older cached key. */
+  persistKek?: boolean;
   now?: () => number;
 }): Promise<CachedKek>;
 export function wipeSeed(store: KeyringStore, keyringPk: string): Promise<unknown>;
