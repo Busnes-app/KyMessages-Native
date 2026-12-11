@@ -30,6 +30,8 @@ type SQLStore struct {
 	presence    *presenceStore
 	e2ee        *e2eeStore
 	pushAEAD    cipher.AEAD // seals push_subscriptions.auth_secret; nil without a key
+	nativeToken cipher.AEAD // seals native_push_targets.token_sealed; nil without a key
+	nativeAuth  cipher.AEAD // seals native_push_targets.auth_sealed; nil without a key
 }
 
 // newSQLStore creates and initializes a SQLStore, running migrations automatically.
@@ -52,15 +54,19 @@ func newSQLStore(ctx context.Context, db, readDB *sql.DB, driver string, key []b
 	}
 
 	aead, err := newPushSealer(key)
-	if err != nil {
+	nativeToken, terr := newSealer(key, nativeTokenSealLabel)
+	nativeAuth, aerr := newSealer(key, nativeAuthSealLabel)
+	if err := errors.Join(err, terr, aerr); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	s := &SQLStore{
-		db:       db,
-		readDB:   readDB,
-		driver:   driver,
-		pushAEAD: aead,
+		db:          db,
+		readDB:      readDB,
+		driver:      driver,
+		pushAEAD:    aead,
+		nativeToken: nativeToken,
+		nativeAuth:  nativeAuth,
 	}
 	if err := s.sealLegacyPushAuth(ctx); err != nil {
 		if readDB != db {
