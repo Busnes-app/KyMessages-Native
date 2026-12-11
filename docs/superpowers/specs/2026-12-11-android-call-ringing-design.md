@@ -104,8 +104,10 @@ Calls, as kypost-android does.
   - Values are stored as `v1:` plus base64url.
   - Writes are refused when there is no key. Never plaintext. This build depends on #114.
 - **Rotation.** The app calls `PUT` again on every new FCM token (`onNewToken`) or UnifiedPush
-  endpoint (`onNewEndpoint`), and once after each start or unlock if what it last registered
-  differs. The upsert replaces the row and increments `generation`.
+  endpoint (`onNewEndpoint`), and once after each start, unlock or re-authentication if the
+  current `{session_token_hash, transport, token hash}` differs from what it last registered
+  (so any new session always re-registers even when the provider token is unchanged). The
+  upsert replaces the row and increments `generation`.
 - **Generation-fenced sender writes.**
   - A sender reads `(id, generation)` together with the token it sends to.
   - Removing the target after FCM `UNREGISTERED` or a UnifiedPush 404/410 is
@@ -507,10 +509,14 @@ starve message notifications, or the other way round.
 - **Flavours:** Play uses `firebase-messaging` with the google-services plugin on the Play
   variant only, as kypost-android does. The non-Play variants disable its tasks and stay
   Google-free. Fdroid and github use the UnifiedPush connector only.
-- **Local state:** the last registered `{transport, token hash}` per account, in
-  `kymessages_ui_prefs`. No key that needs an unlocked device is involved.
-- **Every wipe tier and sign-out** unregisters from the provider and wipes local push state
-  (§4.2).
+- **Local state:** the last registered `{session_token_hash, transport, token hash}` per
+  account (where `session_token_hash` is the SHA-256 digest of the bearer session token, never
+  the raw token), in `kymessages_ui_prefs`. Whenever the session changes — including
+  re-authentication after Tier 3 (`session_expired`) with an unchanged provider token — the
+  cached identity differs and the app calls `PUT /api/v1/push/native` for the new session. No
+  key that needs an unlocked device is involved.
+- **Every wipe tier and sign-out** clears the cached registration entry; sign-out and Tier 1/2
+  also unregister from the provider and wipe local push state (§4.2).
 
 ### 5.2 Components and intents
 
@@ -1028,6 +1034,11 @@ that may be cold.
 - **Wake handler:** DENIED and UNKNOWN never claim or ring; an ordinary session rings only after
   `ORDINARY` in this process; a hosted account goes only through `RingWake`; a duplicate wake
   id or ring id never rings twice.
+- **Registration identity on session change:** after re-authentication (including Tier 3
+  `session_expired`) creates a new session with the same FCM token or UnifiedPush endpoint, the
+  cached `{session_token_hash, transport, token hash}` differs and the app calls
+  `PUT /api/v1/push/native` for the new session; an unchanged session with an unchanged token
+  skips the redundant `PUT`.
 - **Dedup state machine:**
   - a transient claim failure retries and still rings;
   - concurrent replays act once;
