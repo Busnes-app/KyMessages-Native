@@ -120,6 +120,8 @@ Key environment variables (see `internal/config/config.go` and `docker-compose.y
 | `KY_SCIM_ENABLED`, `KY_SCIM_TOKEN` | Optional inbound SCIM 2.0 provisioning (disabled when managed by `apply-setup`) |
 | `KY_ATTACHMENTS_DIR`, `KY_MAX_UPLOAD_BYTES` | Attachment blob directory (default `<KY_DATA_DIR>/attachments`) and per-file upload cap (default 25 MiB, max 100 MiB) |
 | `KY_PUSH_ENABLED`, `KY_VAPID_PRIVATE_KEY`, `KY_VAPID_SUBJECT` | Web Push delivery (enabled by default; auto-generates `data/vapid.key` if unset) |
+| `KY_FCM_SERVICE_ACCOUNT_FILE` | Hosted cell only: Google service-account key file (≤ 16 KiB, mode `0400` or `0440`) for direct FCM Android wakes; a bad file stops startup |
+| `PUSH_RELAY_URL` | Reserved; there is no relay client. Refused together with `KY_FCM_SERVICE_ACCOUNT_FILE`, and by the hosted build whenever set |
 | `KY_STUN_URLS` | Comma-separated `stun:`/`stuns:` URIs for WebRTC calls |
 | `KY_LIVEKIT_URL`, `KY_LIVEKIT_API_KEY`, `KY_LIVEKIT_API_SECRET` | Optional LiveKit SFU origin and credentials (`*_FILE` variants supported). The secret needs at least 32 bytes after trimming whitespace |
 | `KY_KYCALENDAR_URL`, `KY_KYCALENDAR_SECRET_FILE` | Explicit KyCalendar pair (both or neither; default: KyIdentity's suite directory). Signs meeting sync (`/api/meetings/{id}`) and calendar chat/status |

@@ -175,6 +175,8 @@ type PushConfig struct {
 	VAPIDPrivateKey string `json:"-"` // Optional base64url 32-byte P-256 scalar; defaults to <DataDir>/vapid.key
 	VAPIDSubject    string `json:"vapid_subject"`
 	AllowPrivate    bool   `json:"-"` // Tests only
+	// FCMServiceAccount is KY_FCM_SERVICE_ACCOUNT_FILE, parsed; nil when unset.
+	FCMServiceAccount *FCMServiceAccount `json:"-"`
 }
 
 // RTCConfig holds native hybrid P2P + LiveKit SFU calling settings.
@@ -510,6 +512,10 @@ func loadFromEnv(tenancyMode string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	fcmAccount, err := fcmFromEnv()
+	if err != nil {
+		return nil, err
+	}
 
 	cfg := &Config{
 		Tenancy: TenancyConfig{
@@ -578,9 +584,10 @@ func loadFromEnv(tenancyMode string) (*Config, error) {
 			PendingTTL:          DefaultPendingAttachmentTTL,
 		},
 		Push: PushConfig{
-			Disabled:        !getEnvBool("KY_PUSH_ENABLED", true),
-			VAPIDPrivateKey: strings.TrimSpace(os.Getenv("KY_VAPID_PRIVATE_KEY")),
-			VAPIDSubject:    strings.TrimSpace(os.Getenv("KY_VAPID_SUBJECT")),
+			Disabled:          !getEnvBool("KY_PUSH_ENABLED", true),
+			VAPIDPrivateKey:   strings.TrimSpace(os.Getenv("KY_VAPID_PRIVATE_KEY")),
+			VAPIDSubject:      strings.TrimSpace(os.Getenv("KY_VAPID_SUBJECT")),
+			FCMServiceAccount: fcmAccount,
 		},
 		KyPost:     kypostPair,
 		KyCalendar: kycalendarPair,

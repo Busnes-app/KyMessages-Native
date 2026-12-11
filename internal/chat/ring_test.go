@@ -1,0 +1,200 @@
+package chat
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/ky_server_base/internal/config"
+	"github.com/Busnes-app/ky_server_base/internal/crypto"
+	"github.com/Busnes-app/ky_server_base/internal/store"
+	"github.com/Busnes-app/ky_server_base/internal/testdb"
+)
+
+// ringFixture is a single-mode CallManager over a real store whose members each have one
+// ring.v1 device.
+type ringFixture struct {
+	t    *testing.T
+	st   store.Store
+	m    *CallManager
+	db   *sql.DB
+	pg   bool
+	room string
+	hash map[string]string // user -> session hash
+}
+
+func newRingFixture(t *testing.T, users map[string]string) *ringFixture {
+	t.Helper()
+	ctx := context.Background()
+	db := testdb.Config(t)
+	testdb.SeedSQLiteTemplate(t, db, func(dsn string) error {
+		s, err := store.Open(ctx, config.DatabaseConfig{Driver: "sqlite", DSN: dsn})
+		if err != nil {
+			return err
+		}
+		return s.Close()
+	})
+	st, err := store.Open(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	f := &ringFixture{t: t, st: st, hash: map[string]string{}, pg: db.Driver == "postgres"}
+	f.m = NewCallManager(st.Chat(), nil, fakeLiveKitClient(t), nil) // a guest needs the SFU
+	driver := db.Driver
+	if f.pg {
+		driver = "pgx"
+	}
+	if f.db, err = sql.Open(driver, db.DSN); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.db.Close() })
+	var ids []string
+	for id, role := range users {
+		if err := f.st.Users().CreateUser(ctx, &store.User{ID: id, Username: id, DisplayName: id, Role: role, Status: "active"}); err != nil {
+			t.Fatal(err)
+		}
+		f.hash[id] = crypto.SHA256Hex([]byte("tok_" + id))
+		if err := f.st.Sessions().CreateSession(ctx, &store.Session{TokenHash: f.hash[id], UserID: id, CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}, ""); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.st.Chat().UpsertNativePushTarget(ctx, &store.NativePushTarget{UserID: id, SessionHash: f.hash[id],
+			Transport: store.NativeTransportFCM, Token: "fcm-" + id, Capabilities: store.NativeCapabilityRing}, 10); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	room := &store.Room{TenantID: store.DefaultTenantID, Kind: store.RoomKindChannel, Name: "rings", CreatedBy: ids[0]}
+	if err := f.st.Chat().CreateRoom(ctx, room, ids); err != nil {
+		t.Fatal(err)
+	}
+	f.room = room.ID
+	return f
+}
+
+func (f *ringFixture) join(user, ringID string, guest bool) (*JoinCallResponse, error) {
+	return f.m.Join(context.Background(), JoinCallRequest{TenantID: store.DefaultTenantID, RoomID: f.room, UserID: user,
+		SessionHash: f.hash[user], DisplayName: user, IsGuest: guest, Audio: true, RingID: ringID})
+}
+
+func (f *ringFixture) rings(where string, args ...any) []string {
+	f.t.Helper()
+	q := `SELECT id FROM call_rings WHERE ` + where
+	if f.pg {
+		for i := 1; strings.Contains(q, "?"); i++ {
+			q = strings.Replace(q, "?", "$"+strconv.Itoa(i), 1)
+		}
+	}
+	rows, err := f.db.Query(q, args...)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		_ = rows.Scan(&id)
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+// A ring_id join is bound to its ring's call generation: once that call ended (with or
+// without a replacement), the join is refused with no seat and no new call or ring.
+func TestRingAnswerRejectsChangedGeneration(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newRingFixture(t, map[string]string{"alice": "user", "bob": "user"})
+	g1, err := f.join("alice", "", false)
+	if err != nil || !g1.Started {
+		t.Fatalf("start: %+v %v", g1, err)
+	}
+	r1 := f.rings(`call_generation = ? AND target_user_id = 'bob'`, g1.CallID)
+	if len(r1) != 1 {
+		t.Fatalf("rings for generation 1: %v", r1)
+	}
+	f.m.Leave(ctx, f.room, "alice")
+	if _, err := f.join("bob", r1[0], false); !errors.Is(err, store.ErrRingEnded) {
+		t.Fatalf("ended generation: %v", err)
+	}
+	if f.m.GetState(f.room) != nil || len(f.rings(`1 = 1`)) != 1 {
+		t.Fatal("a ring_id join started a call or rang")
+	}
+
+	g2, err := f.join("alice", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.join("bob", r1[0], false); !errors.Is(err, store.ErrRingEnded) {
+		t.Fatalf("replaced generation: %v", err)
+	}
+	if st := f.m.GetState(f.room); st == nil || st.CallID != g2.CallID || len(st.Peers) != 1 {
+		t.Fatalf("generation 2 after the stale answer: %+v", st)
+	}
+	r2 := f.rings(`call_generation = ? AND target_user_id = 'bob'`, g2.CallID)
+	got, err := f.join("bob", r2[0], false)
+	if err != nil || got.CallID != g2.CallID || len(f.rings(`state = 'answered'`)) != 1 {
+		t.Fatalf("live answer: %+v %v", got, err)
+	}
+}
+
+// Guests and bots start calls that ring nobody: no rows, so no budget either.
+func TestGuestsAndBotsRingNobody(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newRingFixture(t, map[string]string{"bob": "user", "robot": "bot", "carol": "user"})
+	if _, err := f.join("guest_visitor", "", true); err != nil {
+		t.Fatal(err)
+	}
+	f.m.Leave(ctx, f.room, "guest_visitor")
+	if _, err := f.join("robot", "", false); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(f.rings(`1 = 1`)); n != 0 {
+		t.Fatalf("%d rings", n)
+	}
+	var charged int
+	if err := f.db.QueryRow(`SELECT COUNT(*) FROM attempt_counters`).Scan(&charged); err != nil {
+		t.Fatal(err)
+	}
+	if charged != 0 {
+		t.Fatalf("%d ring budget rows", charged)
+	}
+	// The same room rings once a member starts the call.
+	f.m.Leave(ctx, f.room, "robot")
+	if _, err := f.join("carol", "", false); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(f.rings(`caller_user_id = 'carol'`)); n != 1 {
+		t.Fatalf("a member's call rang %d devices", n)
+	}
+}
+
+// Single mode: a member joining answers their rings; the caller leaving cancels the rest,
+// even while others stay in the call.
+func TestRingHooksSingleMode(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newRingFixture(t, map[string]string{"alice": "user", "bob": "user", "carol": "user"})
+	call, err := f.join("alice", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.join("carol", "", false); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(f.rings(`target_user_id = 'carol' AND state = 'answered'`)); n != 1 {
+		t.Fatalf("carol's join answered %d rings", n)
+	}
+	f.m.Leave(ctx, f.room, "alice")
+	if f.m.GetState(f.room) == nil {
+		t.Fatal("the call ended with carol in it")
+	}
+	if n := len(f.rings(`call_generation = ? AND target_user_id = 'bob' AND state = 'cancelled'`, call.CallID)); n != 1 {
+		t.Fatalf("caller left, bob's ring cancelled: %d", n)
+	}
+}

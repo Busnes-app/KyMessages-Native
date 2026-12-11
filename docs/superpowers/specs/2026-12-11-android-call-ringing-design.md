@@ -204,12 +204,14 @@ Calls, as kypost-android does.
 **Create** (owner pod, in the transaction that admits the first seat and returns `Started`):
 
 0. **Only a member starts rings.**
-   - The first seat must belong to an authenticated, active, non-bot `role=user` member of the
+   - "Human member" here and below means a `users.role` of `user` or `admin` (owner, 11 Dec
+     2026): bots, guests and export-only sessions never ring and are never rung.
+   - The first seat must belong to an authenticated, active, non-bot human member of the
      room, with an authoritative `caller_tenant_id` (the member's own org).
    - A call started by a guest (the `calls/guest/{token}` or `/api/meet/{token}` paths), a bot
      or anything else creates **no** `call_rings`, no wakes and no budget charges.
    - If a member joins later, that join does not start rings: only `Started` does.
-1. Pick targets: room members other than the caller who are `role=user`, not bots, have not
+1. Pick targets: room members other than the caller who are human members, not bots, have not
    muted the room, and have a live `ring.v1` target.
    - Membership is read under each member's **own** org (`principal_tenant_id`), as #112 does.
    - When `target_tenant_id ≠ room_tenant_id`, or `≠ caller_tenant_id`,
@@ -242,7 +244,7 @@ Calls, as kypost-android does.
   - the caller still holds a seat in it;
   - the target has not joined;
   - **the target is still an active member of the room**, read under its own
-    `principal_tenant_id`, is still `role=user` and not a bot, and has **not muted** it
+    `principal_tenant_id`, is still a human member and not a bot, and has **not muted** it
     (`notify_mode != mute`);
   - the target session would still authenticate (§4.2);
   - `LiveCrossOrgContact` still holds for a cross-org ring;
@@ -364,7 +366,7 @@ every device of that ring's user whose ring is `ringing`:
 | Target user, distinct callers | at most **8 distinct callers** may ring one target per hour | `target_user` |
 | Target user, repeats | a caller's second and later rings to a target within the hour share 10 of the 20 | `target_user`, `(caller, target_user)` |
 | Org | 1,000 ring wakes per hour, **charged to the caller's org** (`caller_tenant_id`), also for cross-org calls. **No caller may use more than 100 of them.** The last 200 are **reserved** for callers who have used fewer than 20 wakes this hour. | `caller_tenant_id`, `(caller_tenant_id, caller)` |
-| Install | the 6 Dec 20,000 per day, shared with all push | install |
+| Install | none: ringing stays out of the 6 Dec install-wide push cap (owner, 11 Dec 2026); the org and caller rows bound it | n/a |
 | Room size | rooms of more than 25 members never ring; they get the marker and the browser alert only | room |
 
 Rings never draw from the 6 Dec 300 per org per hour notification budget. Group calls would
@@ -415,7 +417,7 @@ starve message notifications, or the other way round.
   - the caller still holds a seat;
   - the target has not joined;
   - the target is still an active member of the room under `principal_tenant_id`, still
-    `role=user` and not a bot, and has not muted it;
+    a human member and not a bot, and has not muted it;
   - `LiveCrossOrgContact` still holds for a cross-org ring;
   - `now < expires_at`.
   - If any fails, the claim **finalizes the ring** (`cancelled` or `expired`), queues its end
@@ -424,7 +426,7 @@ starve message notifications, or the other way round.
 - **200**, for the wake's target session only. The body always has `{kind, ring_id, state}`.
   - **Metadata only for a live ring:** `room_id`, `caller: {user_id, display_name}`, `video`,
     `expires_at` and `guests` are added **only** when `kind=ring`, `state=ringing` and every
-    active check above has just passed.
+    active check above has just passed. `expires_at` is Unix milliseconds (UTC).
   - A final or failed ring returns no room or caller metadata at all.
 - **404** for any other session, an unknown wake, or 60 s after the wake's ring ended.
 - **Idempotent, not single-use.** The same session may claim again (a retry after a network
@@ -1258,7 +1260,7 @@ on each is noted.
      - an absolute per-target ceiling of 20 rings an hour from at most 8 distinct callers;
      - an org budget of 1,000 an hour, charged to the caller's org, with a 100-per-caller
        share and 200 reserved for light callers;
-     - the shared install limit; rooms over 25 members don't ring.
+     - no install-wide cap (owner, 11 Dec 2026: ringing stays out of the install push cap); rooms over 25 members don't ring.
    - **Owner, please accept the residual:** colluding members of one org, or many accepted
      cross-org contacts, can still use up a shared org budget and a target's hourly ceiling.
      The limits cap the harm, not who suffers it. Members are audited and removable, and

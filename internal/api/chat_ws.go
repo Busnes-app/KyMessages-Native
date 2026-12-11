@@ -24,9 +24,10 @@ func (s *Server) RunChatBus(ctx context.Context) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	done := make(chan struct{})
+	done, rings := make(chan struct{}), make(chan struct{})
 	go func() { defer close(done); s.reconcileCallsLoop(ctx) }()
-	defer func() { <-done }()
+	go func() { defer close(rings); s.ringLoop(ctx) }()
+	defer func() { <-done; <-rings }()
 	return s.chatHub.Run(ctx)
 }
 

@@ -252,16 +252,21 @@ func (s *Sender) VAPIDPublicKey() string {
 
 // Send encrypts payload and POSTs it to sub.Endpoint with RFC 8292 VAPID authorization.
 func (s *Sender) Send(ctx context.Context, sub Subscription, payload Payload, opts SendOptions) (SendResult, error) {
+	plain, err := json.Marshal(payload)
+	if err != nil {
+		return SendResult{}, fmt.Errorf("push: marshal payload: %w", err)
+	}
+	return s.SendBytes(ctx, sub, plain, opts)
+}
+
+// SendBytes is Send with the plaintext given as is (a ring wake's exact {"w":...}).
+func (s *Sender) SendBytes(ctx context.Context, sub Subscription, plain []byte, opts SendOptions) (SendResult, error) {
 	if s == nil || s.vapid == nil {
 		return SendResult{}, errors.New("push: sender not initialized")
 	}
 	u, err := ValidateEndpoint(sub.Endpoint, s.allowPrivate)
 	if err != nil {
 		return SendResult{}, err
-	}
-	plain, err := json.Marshal(payload)
-	if err != nil {
-		return SendResult{}, fmt.Errorf("push: marshal payload: %w", err)
 	}
 	body, err := EncryptPayload(plain, sub.P256DH, sub.AuthSecret)
 	if err != nil {

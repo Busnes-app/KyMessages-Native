@@ -47,6 +47,7 @@ type JoinCallRequest struct {
 	UserID      string          `json:"-"`
 	DisplayName string          `json:"-"`
 	IsGuest     bool            `json:"-"`
+	RingID      string          `json:"-"` // answering this push ring: join only its call
 	Audio       bool            `json:"audio"`
 	Video       bool            `json:"video"`
 	ScreenShare bool            `json:"screen_share"`
@@ -220,8 +221,21 @@ func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallR
 		}
 	}
 
+	ringCall := ""
+	if req.RingID != "" {
+		join, err := m.chatStore.AnswerRing(ctx, m.ringAnswer(req), m.ringSeats)
+		if err != nil {
+			return nil, err
+		}
+		ringCall = join.CallID
+	}
+
 	m.mu.Lock()
 	c := m.calls[req.RoomID]
+	if ringCall != "" && (c == nil || c.session.ID != ringCall) {
+		m.mu.Unlock()
+		return nil, store.ErrRingEnded // never a new or replacement call
+	}
 	created := false
 	if c == nil {
 		callID := "call_" + uuid.Must(uuid.NewV7()).String()
@@ -270,6 +284,7 @@ func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallR
 			ECDHPubJWK:  req.ECDHPubJWK,
 			JoinedAt:    time.Now().UTC().UnixMilli(),
 		},
+		sessionHash: req.SessionHash,
 	}
 
 	// Temporarily evaluate candidate peer map before mutating live state so strict privacy
@@ -346,10 +361,20 @@ func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallR
 	if created {
 		if err := m.chatStore.CreateCallSession(ctx, &sessionCopy); err != nil {
 			log.Printf("[CALL] persist new call session %s failed: %v", sessionCopy.ID, err)
+		} else if !req.IsGuest {
+			// The store rings only for an active human member (user or admin); guests never get here.
+			if err := m.chatStore.CreateCallRings(ctx, &sessionCopy, req.UserID, req.Video, m.ringSeats); err != nil {
+				log.Printf("[CALL] ringing for call %s failed", sessionCopy.ID)
+			}
 		}
 	} else if escalated {
 		if err := m.chatStore.UpdateCallSession(ctx, &sessionCopy); err != nil {
 			log.Printf("[CALL] persist escalated call session %s failed: %v", sessionCopy.ID, err)
+		}
+	}
+	if !created && !req.IsGuest {
+		if err := m.chatStore.RingTargetJoined(ctx, sessionCopy.ID, req.UserID); err != nil {
+			log.Printf("[CALL] answering rings of call %s failed", sessionCopy.ID)
 		}
 	}
 
@@ -393,6 +418,54 @@ func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallR
 		Peers:        statePayload.Peers,
 		Started:      created,
 	}, nil
+}
+
+// ringAnswer binds a ring_id join to the joining session, user and room.
+func (m *CallManager) ringAnswer(req JoinCallRequest) store.RingAnswer {
+	return store.RingAnswer{RingID: req.RingID, SessionHash: req.SessionHash, UserID: req.UserID,
+		UserTenantID: req.TenantID, RoomID: req.RoomID, RoomTenantID: req.TenantID}
+}
+
+// RingSeats is the store's seat check for rings: single mode answers from this process's
+// peers; multi mode returns nil, so the store reads call_seats.
+func (m *CallManager) RingSeats() store.RingSeats {
+	if m.routing != nil {
+		return nil
+	}
+	return m.ringSeats
+}
+
+func (m *CallManager) ringSeats(callID, userID, sessionHash string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, c := range m.calls {
+		if c.session.ID != callID || c.ending {
+			continue
+		}
+		for _, p := range c.peers {
+			if p.UserID == userID && (sessionHash == "" || p.sessionHash == sessionHash) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// HasGuests reports whether the active call in room has a guest (a ring claim's guests).
+func (m *CallManager) HasGuests(ctx context.Context, tenant, room string) (bool, error) {
+	if m.routing != nil {
+		seats, err := m.chatStore.CallSeats(ctx, tenant, room)
+		for _, seat := range seats {
+			if seat.Guest {
+				return true, err
+			}
+		}
+		return false, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c := m.calls[room]
+	return c != nil && hasGuest(c.peers), nil
 }
 
 func (m *CallManager) peerRegistered(roomID, peerID string) bool {
@@ -540,7 +613,15 @@ func (m *CallManager) Leave(ctx context.Context, roomID, userID string) {
 	// Re-evaluate whether SFU can step down to P2P after the hysteresis delay.
 	m.maybeScheduleStepDownLocked(roomID, c)
 	statePayload := m.buildStateLocked(c, true)
+	sessionCopy := c.session
 	m.mu.Unlock()
+
+	if userID == sessionCopy.StartedBy {
+		// The caller left: nobody is rung into a call without them.
+		if err := m.chatStore.CancelCallRings(ctx, &sessionCopy, userID); err != nil {
+			log.Printf("[CALL] cancelling rings of call %s failed", sessionCopy.ID)
+		}
+	}
 
 	if lkRoom != "" && m.livekit != nil {
 		_ = m.livekit.RemoveParticipant(ctx, lkRoom, removedPeer.PeerID)

@@ -216,6 +216,13 @@ func (m *CallManager) joinOwned(ctx context.Context, req JoinCallRequest) (respo
 		}
 		previous = nil
 	}
+	if req.RingID != "" && c == nil {
+		// No active call: the ring is over (or not this session's). Never start a call for it.
+		if _, err := m.chatStore.AnswerRing(ctx, m.ringAnswer(req), nil); err != nil {
+			return nil, err
+		}
+		return nil, store.ErrRingEnded
+	}
 	created := c == nil
 	if created {
 		lease, err := m.chatStore.AcquireCallRoom(ctx, req.TenantID, req.RoomID, m.routing.holder, roomOwnerTTL)
@@ -263,10 +270,14 @@ func (m *CallManager) joinOwned(ctx context.Context, req JoinCallRequest) (respo
 	}
 	seat := store.CallSeat{UserID: req.UserID, PeerID: peerID, SessionHash: req.SessionHash, Guest: req.IsGuest}
 	if created {
-		err = m.chatStore.CreateOwnedCallSession(ctx, &session, seat)
+		// Rings start with the call and its first seat; a guest's seat rings nobody.
+		err = m.chatStore.CreateOwnedCallSessionRinging(ctx, &session, seat, req.Video)
 	} else {
 		err = m.chatStore.UpdateCallSession(ctx, &session)
-		if err == nil {
+		if err == nil && req.RingID != "" {
+			// Binds the seat to the ring's exact generation; AlreadySeated wrote nothing.
+			_, err = m.chatStore.PutCallSeatForRing(ctx, &session, seat, m.ringAnswer(req))
+		} else if err == nil {
 			err = m.chatStore.PutCallSeat(ctx, &session, seat)
 		}
 	}

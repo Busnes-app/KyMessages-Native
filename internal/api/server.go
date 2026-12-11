@@ -46,6 +46,9 @@ type Server struct {
 	blobs            blobs.Backend
 	blobsErr         error
 	push             *push.Dispatcher
+	fcm              wakeFCM     // nil unless KY_FCM_SERVICE_ACCOUNT_FILE is set
+	wakeHolder       string      // this pod's push_wakes lease holder
+	rings            store.Store // the ring loop's store, fixed at NewServer (tests swap s.store)
 	sessions         *auth.SessionManager
 	pairing          *devices.PairingService
 	kyidentity       *sso.KyIdentityClient
@@ -271,6 +274,8 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		store:           st,
 		blobsErr:        blobsErr,
 		push:            initPushDispatcher(cfg, st),
+		wakeHolder:      uuid.NewString(),
+		rings:           st,
 		sessions:        sessions,
 		pairing:         pairing,
 		kyidentity:      kyidentity,
@@ -290,6 +295,9 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 
 	if blobStore != nil && blobsErr == nil {
 		s.blobs = blobStore
+	}
+	if cfg.Push.FCMServiceAccount != nil {
+		s.fcm = push.NewFCMSender(cfg.Push.FCMServiceAccount)
 	}
 	if st != nil {
 		chatHub.SetSessionCheck(s.chatSessionCheck)
@@ -591,6 +599,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("DELETE /api/v1/push/subscriptions", s.requireAuthenticated(s.handleDeletePushSubscription))
 	s.mux.HandleFunc("PUT /api/v1/push/native", s.requireAuthenticated(s.handlePutNativePush))
 	s.mux.HandleFunc("DELETE /api/v1/push/native", s.requireAuthenticated(s.handleDeleteNativePush))
+	// Ringing: not under /calls/, so any pod serves them from the database.
+	s.mux.HandleFunc("POST /api/v1/wakes/{w}/claim", s.handleClaimWake)
+	s.mux.HandleFunc("POST /api/v1/rings/{ring_id}/decline", s.handleDeclineRing)
 	s.mux.HandleFunc("POST /api/v1/keys/upload", s.handleE2EEUpload)
 	s.mux.HandleFunc("POST /api/v1/keys/query", s.handleE2EEQuery)
 	s.mux.HandleFunc("POST /api/v1/keys/claim", s.handleE2EEClaim)

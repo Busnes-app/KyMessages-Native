@@ -140,13 +140,23 @@ func (c *chatStore) EndCallSession(ctx context.Context, tenantID, callID string,
 	if endedAt == 0 {
 		endedAt = nowMilli()
 	}
-	_, err := c.store.db.ExecContext(ctx, c.store.rebind(`
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`
 		UPDATE call_sessions
 		SET ended_at = ?
 		WHERE tenant_id = ? AND id = ? AND ended_at IS NULL`),
 		endedAt, tenantID, callID,
-	)
-	return err
+	); err != nil {
+		return err
+	}
+	if err := c.store.endCallRingsTx(ctx, tx, RingCancelled, `call_generation = ?`, callID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ---------------------------------------------------------------------
@@ -587,6 +597,9 @@ func (c *chatStore) CloseMeeting(ctx context.Context, tenantID, meetingID string
 		}
 
 		if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE call_sessions SET ended_at=COALESCE(ended_at,?) WHERE tenant_id=? AND room_id=?`), now, tenantID, m.RoomID); err != nil {
+			return nil, err
+		}
+		if err := c.store.endCallRingsTx(ctx, tx, RingCancelled, `room_tenant_id = ? AND room_id = ?`, tenantID, m.RoomID); err != nil {
 			return nil, err
 		}
 

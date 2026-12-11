@@ -36,6 +36,9 @@ func (s *SQLStore) InvalidateRestoredGrants(ctx context.Context) error {
 		return err
 	}
 	for _, query := range []string{
+		// Restored rings and wakes are stale: they go without ends (the sessions they name go too).
+		`DELETE FROM push_wakes`,
+		`DELETE FROM call_rings`,
 		`DELETE FROM sessions`,
 		`DELETE FROM session_keyring_bindings`,
 		`DELETE FROM sso_native_flows`,

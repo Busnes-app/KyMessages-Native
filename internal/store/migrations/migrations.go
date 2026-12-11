@@ -316,6 +316,8 @@ ALTER TABLE mfa_challenges ADD COLUMN password_hash TEXT NOT NULL DEFAULT '';`,
 	{Version: 75, Name: "native_keyring_flows_and_revocations", SQLite: nativeKeyringFlowsAndRevocationsSchema, Postgres: nativeKeyringFlowsAndRevocationsSchema},
 	// Chat push ringing: one sealed native push target per session.
 	{Version: 76, Name: "native_push_targets", SQLite: nativePushTargetsSchema, Postgres: nativePushTargetsSchema},
+	// Chat push ringing: rings per rung device and their sealed wake outbox.
+	{Version: 78, Name: "call_rings", SQLite: callRingsSchema, Postgres: callRingsSchema},
 }
 
 const tenantDirectorySchema = `

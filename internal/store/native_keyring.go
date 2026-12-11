@@ -222,6 +222,9 @@ func (s *sessionStore) expireSession(ctx context.Context, tokenHash, userID, sid
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := s.store.finalizeSessionRingsTx(ctx, tx, true, `token_hash = ?`, tokenHash); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM sessions WHERE token_hash = ?`), tokenHash); err != nil {
 		return err
 	}
@@ -244,6 +247,9 @@ func (s *sessionStore) RevokeSessionToken(ctx context.Context, tokenHash string)
 	err = tx.QueryRowContext(ctx, s.store.rebind(`SELECT user_id, sso_sid FROM sessions WHERE token_hash = ?`), tokenHash).Scan(&userID, &sid)
 	found := err == nil
 	if err != nil && !errorsIs(err, sql.ErrNoRows) {
+		return err
+	}
+	if err := s.store.finalizeSessionRingsTx(ctx, tx, true, `token_hash = ?`, tokenHash); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM sessions WHERE token_hash = ?`), tokenHash); err != nil {

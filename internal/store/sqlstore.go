@@ -32,6 +32,8 @@ type SQLStore struct {
 	pushAEAD    cipher.AEAD // seals push_subscriptions.auth_secret; nil without a key
 	nativeToken cipher.AEAD // seals native_push_targets.token_sealed; nil without a key
 	nativeAuth  cipher.AEAD // seals native_push_targets.auth_sealed; nil without a key
+	wakeSeal    cipher.AEAD // seals push_wakes.wake_sealed; nil without a key
+	snapSeal    cipher.AEAD // seals push_wakes.target_snapshot_sealed; nil without a key
 }
 
 // newSQLStore creates and initializes a SQLStore, running migrations automatically.
@@ -56,7 +58,9 @@ func newSQLStore(ctx context.Context, db, readDB *sql.DB, driver string, key []b
 	aead, err := newPushSealer(key)
 	nativeToken, terr := newSealer(key, nativeTokenSealLabel)
 	nativeAuth, aerr := newSealer(key, nativeAuthSealLabel)
-	if err := errors.Join(err, terr, aerr); err != nil {
+	wakeSeal, werr := newSealer(key, wakeSealLabel)
+	snapSeal, serr := newSealer(key, snapshotSealLabel)
+	if err := errors.Join(err, terr, aerr, werr, serr); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -67,6 +71,8 @@ func newSQLStore(ctx context.Context, db, readDB *sql.DB, driver string, key []b
 		pushAEAD:    aead,
 		nativeToken: nativeToken,
 		nativeAuth:  nativeAuth,
+		wakeSeal:    wakeSeal,
+		snapSeal:    snapSeal,
 	}
 	if err := s.sealLegacyPushAuth(ctx); err != nil {
 		if readDB != db {
@@ -594,8 +600,17 @@ func oneRow(res sql.Result, err error) error {
 }
 
 func (u *userStore) DeleteUser(ctx context.Context, id string) error {
+	tx, err := u.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	// Sessions cascade with the account; their rings end first (§4.2).
+	if err := u.store.finalizeSessionRingsTx(ctx, tx, true, `user_id = ?`, id); err != nil {
+		return err
+	}
 	q := u.store.rebind("DELETE FROM users WHERE id = ? AND NOT EXISTS (SELECT 1 FROM server_settings z WHERE z.key LIKE 'installer.user.%' AND 'usr_' || substr(z.key,16,24) = users.id)")
-	res, err := u.store.db.ExecContext(ctx, q, id)
+	res, err := tx.ExecContext(ctx, q, id)
 	if err != nil {
 		return err
 	}
@@ -603,7 +618,7 @@ func (u *userStore) DeleteUser(ctx context.Context, id string) error {
 	if rows == 0 {
 		return ErrNotFound
 	}
-	return nil
+	return tx.Commit()
 }
 
 func (u *userStore) ListUsers(ctx context.Context, offset, limit int, filter UserFilter) ([]*User, int, error) {
@@ -864,10 +879,21 @@ func (s *sessionStore) ClaimKeyringBinding(ctx context.Context, tokenHash string
 }
 
 func (s *sessionStore) DeleteSession(ctx context.Context, tokenHash string) error {
-	q := s.store.rebind("DELETE FROM sessions WHERE token_hash = ?")
-	_, err := s.store.db.ExecContext(ctx, q, tokenHash)
-	_, _ = s.store.db.ExecContext(ctx, s.store.rebind("DELETE FROM session_keyring_bindings WHERE token_hash = ?"), tokenHash)
-	return err
+	tx, err := s.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := s.store.finalizeSessionRingsTx(ctx, tx, true, `token_hash = ?`, tokenHash); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, s.store.rebind("DELETE FROM sessions WHERE token_hash = ?"), tokenHash); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, s.store.rebind("DELETE FROM session_keyring_bindings WHERE token_hash = ?"), tokenHash); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // DeleteUserSessions revokes every grant the user holds: sessions, pending MFA challenges,
@@ -886,6 +912,9 @@ func (s *sessionStore) DeleteUserSessions(ctx context.Context, userID string) er
 }
 
 func deleteGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string) error {
+	if err := st.finalizeSessionRingsTx(ctx, tx, true, `user_id = ?`, userID); err != nil {
+		return err
+	}
 	if err := queueCallSeatsTx(ctx, st, tx, `call_seats.user_id=?`, userID); err != nil {
 		return err
 	}
@@ -940,6 +969,9 @@ func (s *sessionStore) CleanExpiredSessions(ctx context.Context) error {
 INSERT INTO session_revocations (token_hash, revoked_at, expires_at, expired, user_id, sso_sid)
 SELECT token_hash, ?, ?, 1, user_id, sso_sid FROM sessions WHERE expires_at < ?
 ON CONFLICT (token_hash) DO NOTHING`), now.Unix(), now.Add(RevocationTombstoneTTL).Unix(), now); err != nil {
+		return err
+	}
+	if err := s.store.finalizeSessionRingsTx(ctx, tx, true, `expires_at < ?`, now); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, s.store.rebind("DELETE FROM sessions WHERE expires_at < ?"), now); err != nil {
