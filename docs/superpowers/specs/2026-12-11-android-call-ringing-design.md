@@ -103,11 +103,15 @@ Calls, as kypost-android does.
   - AAD: `native_push_targets\0<column>\0<id>`.
   - Values are stored as `v1:` plus base64url.
   - Writes are refused when there is no key. Never plaintext. This build depends on #114.
-- **Rotation.** The app calls `PUT` again on every new FCM token (`onNewToken`) or UnifiedPush
-  endpoint (`onNewEndpoint`), and once after each start, unlock or re-authentication if the
-  current `{session_token_hash, transport, token hash}` differs from what it last registered
-  (so any new session always re-registers even when the provider token is unchanged). The
-  upsert replaces the row and increments `generation`.
+- **Rotation and refresh.** The app calls `PUT` again on every new FCM token (`onNewToken`) or
+  UnifiedPush endpoint (`onNewEndpoint`), and once after each start, unlock or
+  re-authentication whenever `{session_token_hash, transport, token hash}` differs from what it
+  last registered **or** `registered_at` is older than 24 hours (a daily refresh that reconciles
+  any server-side eviction under the 10-target cap even when the session and provider token are
+  unchanged). When the session already has a row with identical `(transport, token, p256dh,
+  auth)`, the upsert refreshes `updated_at` and `last_ok_at` without bumping `generation` (so
+  concurrent sends' generation fence stays intact); when the row was evicted or the token/keys
+  changed, the upsert inserts or replaces the row and increments `generation`.
 - **Generation-fenced sender writes.**
   - A sender reads `(id, generation)` together with the token it sends to.
   - Removing the target after FCM `UNREGISTERED` or a UnifiedPush 404/410 is
@@ -256,8 +260,11 @@ Calls, as kypost-android does.
     dial-time private-range checks) and does not write back to `native_push_targets`.
 
   It does **not** require an active call, a seated caller or an unjoined target. Those are
-  exactly what ended the ring. So answering on device A sends ends to devices B and C at once,
-  and they stop well before their local timeout.
+  exactly what ended the ring. So answering on device A queues ends to devices B and C at once;
+  when delivered promptly (the normal case on an awake/actively-ringing device), they stop well
+  before their local timeout. Because `ring_end` uses `NORMAL` FCM priority (§4.4), Doze may
+  still defer delivery on a sleeping device, in which case the 45 s local `expires_at` timeout
+  (§5.5) bounds ringing as an accepted limitation.
 - **What the guard does not promise.** The call can still end, or the target answer, between
   this commit and FCM accepting the wake, and a delivered wake can be late. So a wake **may
   arrive** after the call ended.
@@ -321,7 +328,9 @@ every device of that ring's user whose ring is `ringing`:
   - **No `collapse_key`.** A shared key would show FCM which end belongs to which ring.
   - A stale ring delivered after its end is harmless: its claim returns the final state.
   - Priority: `HIGH` for a ring, so it wakes through Doze, and `NORMAL` for an end, because
-    Android demotes apps whose high-priority messages show nothing.
+    Android demotes apps whose high-priority messages show nothing. **Accepted limitation:**
+    `NORMAL` priority may be deferred by Doze on a sleeping device; if an end wake is deferred
+    or dropped, the 45 s local `expires_at` timeout (§5.5) bounds ringing.
   - Only the hosted cell sends FCM, with the direct sender. Self-hosted servers send
     UnifiedPush only at launch.
 - **UnifiedPush:** the same JSON, RFC 8291 encrypted to the device's `p256dh`/`auth` with the
@@ -509,12 +518,13 @@ starve message notifications, or the other way round.
 - **Flavours:** Play uses `firebase-messaging` with the google-services plugin on the Play
   variant only, as kypost-android does. The non-Play variants disable its tasks and stay
   Google-free. Fdroid and github use the UnifiedPush connector only.
-- **Local state:** the last registered `{session_token_hash, transport, token hash}` per
-  account (where `session_token_hash` is the SHA-256 digest of the bearer session token, never
-  the raw token), in `kymessages_ui_prefs`. Whenever the session changes — including
-  re-authentication after Tier 3 (`session_expired`) with an unchanged provider token — the
-  cached identity differs and the app calls `PUT /api/v1/push/native` for the new session. No
-  key that needs an unlocked device is involved.
+- **Local state:** the last registered `{session_token_hash, transport, token hash,
+  registered_at}` per account (where `session_token_hash` is the SHA-256 digest of the bearer
+  session token, never the raw token), in `kymessages_ui_prefs`. Whenever the session changes —
+  including re-authentication after Tier 3 (`session_expired`) with an unchanged provider token
+  — **or** `registered_at` is older than 24 hours (reconciling any server-side 10-target
+  eviction), the app calls `PUT /api/v1/push/native` and updates the cached entry. No key that
+  needs an unlocked device is involved.
 - **Every wipe tier and sign-out** clears the cached registration entry; sign-out and Tier 1/2
   also unregister from the provider and wipe local push state (§4.2).
 
@@ -935,6 +945,10 @@ that may be cold.
 - **Unwanted rings:** a server can ring a member's phone for any call it creates. That is
   inherent to having the server set up calls, and the §4.5 limits bound how often. It cannot
   make the phone join without the user's tap.
+- **Delayed cancellation under Doze:** `ring_end` wakes use `NORMAL` FCM priority (and
+  UnifiedPush urgency `normal`) so Android does not demote the app for silent high-priority
+  pushes (§4.4). If Doze defers or drops a `ring_end` wake after an answer elsewhere or
+  revocation, ringing continues until the 45-second local `expires_at` timeout (§5.5).
 
 ## 7. Tests
 
@@ -951,9 +965,9 @@ that may be cold.
 - **Fencing and races,** each with a revert proof:
   - an answer committing between the ring insert and the send guard means no wake is sent;
   - **end delivery:** a ring is sent to devices A, B and C. Answering on A finalizes it, and
-    the `ring_end` guard sends ends to B and C while the call is still active. B and C claim
-    the final state and stop within seconds, not at the 45 s timeout. Revert proof: under the
-    `ring` guard, the ends are dropped;
+    the `ring_end` guard immediately queues and sends ends to B and C while the call is still
+    active; upon delivery, B and C claim the final state and stop promptly without waiting for
+    the 45 s timeout. Revert proof: under the `ring` guard, the ends are dropped;
   - a ring finalized before it was ever sent queues no end;
   - **stale-wake race:** the send guard commits, then the target answers (or the call ends)
     before FCM accepts the wake. The wake is delivered, the claim returns the final state, and
@@ -994,8 +1008,10 @@ that may be cold.
   holds the sealed transport-specific snapshot (`token`, `p256dh`, `auth` for UnifiedPush;
   `token` for FCM) with no plaintext secret in the row. For UnifiedPush, the server encrypts
   the `ring_end` wake from the snapshot, delivers it to the test endpoint, and the test device
-  decrypts the delivered `{"w":"..."}` payload; its claim gets `401 session_revoked` (no
-  metadata returned) and stops the ring at once, not at the 45 s local timeout.
+  decrypts the delivered `{"w":"..."}` payload; upon delivery, its claim gets
+  `401 session_revoked` (no metadata returned) and stops the ring at once without waiting for
+  the 45 s local timeout (with the 45 s local `expires_at` timeout remaining the accepted
+  fallback if Doze defers a `NORMAL`-priority FCM end wake, §4.4).
   `target_snapshot_sealed` and `wake_sealed` are NULL after the send, and an unsent expired end
   wake's snapshot is cleared to NULL by the 30 s sweep after 60 s. Revert proof: omitting
   `p256dh`/`auth` from the snapshot causes UnifiedPush end delivery to fail once the target row
@@ -1045,11 +1061,15 @@ that may be cold.
 - **Wake handler:** DENIED and UNKNOWN never claim or ring; an ordinary session rings only after
   `ORDINARY` in this process; a hosted account goes only through `RingWake`; a duplicate wake
   id or ring id never rings twice.
-- **Registration identity on session change:** after re-authentication (including Tier 3
-  `session_expired`) creates a new session with the same FCM token or UnifiedPush endpoint, the
-  cached `{session_token_hash, transport, token hash}` differs and the app calls
-  `PUT /api/v1/push/native` for the new session; an unchanged session with an unchanged token
-  skips the redundant `PUT`.
+- **Registration identity on session change and eviction refresh:** after re-authentication
+  (including Tier 3 `session_expired`) creates a new session with the same FCM token or
+  UnifiedPush endpoint, the cached `{session_token_hash, transport, token hash, registered_at}`
+  differs and the app calls `PUT /api/v1/push/native` for the new session; after a server-side
+  10-target eviction (or when `registered_at` is >24 h old) with the same session and provider
+  token, the next start/unlock refreshes `PUT /api/v1/push/native` and restores the server
+  target (and on the server, a refresh `PUT` with unchanged token/keys preserves `generation`
+  while updating `updated_at`/`last_ok_at`); an unchanged session and token within 24 h skips
+  the redundant `PUT`.
 - **Dedup state machine:**
   - a transient claim failure retries and still rings;
   - concurrent replays act once;
@@ -1151,7 +1171,12 @@ that may be cold.
   - `directBootAware=false`.
 - **Full-screen gate:** never before an authenticated ring, never when the phone is unlocked
   and interactive.
-- **Timeout, end wakes and missed-call rules.**
+- **Timeout, end wakes and missed-call rules:** including the accepted delayed-cancellation
+  fallback — if a `NORMAL`-priority `ring_end` wake is deferred by Doze or dropped after an
+  answer elsewhere or revocation, the local `expires_at` timer stops ringing at 45 s cleanly
+  (cancelling the notification, disconnecting Telecom, and marking the slot `ended`), and any
+  late end wake arriving afterward is claimed and handled silently (`answered`) or triggers
+  Tier 1 cleanup (`401 session_revoked`) without re-ringing.
 
 **Android, device on the Moto** (run `adb start-server` before taking
 `/tmp/ky-android-device.lock`):
