@@ -230,3 +230,42 @@ func TestRingAnswerCommitsOnlyAfterAdmission(t *testing.T) {
 		t.Fatalf("answer after admission works: %+v %v", got, err)
 	}
 }
+
+// countCallUpdates counts writes of the durable call session.
+type countCallUpdates struct {
+	store.ChatStore
+	n int
+}
+
+func (s *countCallUpdates) UpdateCallSession(ctx context.Context, cs *store.CallSession) error {
+	s.n++
+	return s.ChatStore.UpdateCallSession(ctx, cs)
+}
+
+// Multi mode refuses a ring_id join whose ring is not live before it touches the call: media
+// that would escalate it leaves the stored mode and epoch as they were.
+func TestRingMultiRefusedAnswerLeavesCallUnchanged(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, room, requests := seedRoutedCall(t)
+	wrapped := &countCallUpdates{ChatStore: st.Chat()}
+	m := NewCallManager(wrapped, NewHub(&captureBus{}), fakeLiveKitClient(t), nil)
+	m.EnableRoomRouting()
+	first, err := m.Join(ctx, requests[0])
+	if err != nil || first.Mode != store.CallModeP2PMesh {
+		t.Fatalf("start: %+v %v", first, err)
+	}
+	before := wrapped.n
+	bob := requests[1]
+	bob.ProtectIP, bob.RingID = true, strings.Repeat("0", 32)
+	if _, err := m.Join(ctx, bob); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("answer with no such ring: %v", err)
+	}
+	if wrapped.n != before {
+		t.Fatal("a refused answer wrote the call session")
+	}
+	cs, err := st.Chat().GetActiveCallSession(ctx, routedOrg, room)
+	if err != nil || cs.ID != first.CallID || cs.Mode != store.CallModeP2PMesh || cs.Epoch != first.Epoch {
+		t.Fatalf("call after the refused answer: %+v %v", cs, err)
+	}
+}
