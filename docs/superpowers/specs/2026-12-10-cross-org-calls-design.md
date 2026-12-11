@@ -152,18 +152,45 @@ The source-side limits (requester and source-org daily/pending caps) run before 
 return `429` identically for matches and misses without adding rows. Every live read, cap count,
 cooldown check and Accept on `contact_request_receipts`, `contact_request_deliveries` and
 `contact_cooldowns` filters `expires_at > <db now>` on the database clock, so expiry enforcement
-never waits for the daily sweep. **Serialization (no TOCTOU races or deadlocks):** cap checks,
-conditional daily-counter increments and receipt/delivery insertion run in one database
-transaction. On SQLite the transaction acquires the writer lock before reading counts
-(`BEGIN IMMEDIATE`, matching `internal/store/AGENTS.md` quota locks). On PostgreSQL it acquires
-schema-scoped transaction-scoped advisory locks (`pg_advisory_xact_lock`, matching
-`internal/store/chat.go:1326`) in a strict 4-level hierarchy:
-(1) `contact_src_org:<from_org>`, (2) `contact_src_user:<from_user>`, then — after
-`FindExternalContactByEmail` identifies a sole eligible recipient — (3) `contact_dst_user:<to_user>`
-and (4) `contact_dst_pair:<from_org>:<to_org>`. Because each transaction takes at most one lock
-per tier and always in tier order `src_org < src_user < dst_user < dst_pair`, mutual simultaneous
-requests cannot deadlock, while concurrent requests from distinct accounts serialize cleanly on
-every 50/100/1,000-row and daily cap. After source-side caps pass, the
+never waits for the daily sweep. **Serialization across caps and lifecycle revocations (no TOCTOU races or deadlocks):** cap
+checks, conditional daily-counter increments, revocation re-checks and receipt/delivery insertion
+run in one database transaction. On SQLite the transaction acquires the writer lock before
+reading counts (`BEGIN IMMEDIATE`, matching `internal/store/AGENTS.md` quota locks). On
+PostgreSQL every contact workflow acquires schema-scoped transaction-scoped advisory locks
+(`pg_advisory_xact_lock`, matching `internal/store/chat.go:1326`) in a strict ascending 6-tier
+order (and ascending ID order within any tier taking two locks):
+(1) `contact_src_org:<org>`, (2) `contact_src_user:<user>`, (3) `contact_dst_org:<org>`,
+(4) `contact_dst_user:<user>`, (5) `contact_dst_pair:<min(u1,u2)>:<max(u1,u2)>`, and
+(6) `contact_dst_org_pair:<from_org>:<to_org>`.
+
+- **Request creation** acquires Tier 1 (`from_org`) and Tier 2 (`from_user`), verifies under
+  those locks that `from_org` is still active, directory-ready and `external_contact = true` and
+  `from_user` is still an active `user`-role account (so concurrent `from_user` erasure or
+  `from_org` purge/policy-off cannot leave an orphan receipt), checks the source-side caps and
+  upserts the receipt; when `FindExternalContactByEmail` returns a sole active match
+  `(to_org, to_user)`, it acquires Tier 3 (`to_org`), Tier 4 (`to_user`), Tier 5
+  (`min/max(from_user, to_user)`) and Tier 6 (`from_org:to_org`), then **re-reads and re-checks**
+  under those locks immediately before inserting into `contact_request_deliveries` that `to_org`
+  and `from_org` are still active, directory-ready, same `home_region` and `external_contact =
+  true`, that `to_user` is still an active `user`-role account, that no `contact_blocks` row or
+  unexpired `contact_cooldowns` row exists, and that recipient/org-pair caps still have capacity.
+  If any re-check fails, zero delivery row is inserted while the requester's target-free receipt
+  and neutral `202` still commit.
+- **Revocation and lifecycle workflows** share the exact same canonical locks in their revoking
+  transaction (strictly ascending tier order, never inverting against `attachment-quota` or
+  `erased-subject` which request creation does not acquire): **Block**, **Decline** and **Leave**
+  acquire Tier 5 (`contact_dst_pair`); **user erasure** (`DeactivateForErasure`/`EraseUser`) and
+  **offboarding** (`DeleteDirectoryUser`) acquire Tier 2 (`user`) then Tier 4 (`user`);
+  **policy-off, suspension and org purge** (`ApplyTenantDirectory`/`PurgeTenantRows`) acquire
+  Tier 1 (`org`) then Tier 3 (`org`). **Accept** acquires Tier 3 (both orgs sorted), Tier 4 (both
+  users sorted) and Tier 5 (`contact_dst_pair`), re-checking `expires_at > <db now>`, org/user
+  eligibility and `contact_blocks` under those locks before creating `cross_org_contacts` and the
+  room.
+
+Because every workflow takes locks strictly in ascending `(tier, key)` order, no cycle is
+possible, concurrent requests serialize on every 50/100/1,000-row and daily cap, and a concurrent
+Block, policy-off, erasure or org purge can never leave behind a newly inserted delivery or
+target-linked contact row. After source-side caps pass, the
 recipient and source-org-to-recipient-org counters are read on every request, whatever the outcome
 (for a miss, against the same keys with a dummy recipient), so the requester's `202` response,
 daily spend and outgoing list are identical whether a target limit was hit or not (§12 test 2,
@@ -481,6 +508,12 @@ Each fails with its guard reverted:
    fires concurrent requests from distinct accounts against the 50-recipient, 100-requester and
    1,000-source-org caps plus mutual simultaneous requests (A→B and B→A), asserting no cap is ever
    exceeded and no deadlock occurs (fails if the transaction-scoped advisory locks are removed).
+   `TestConcurrentContactRequestRevocation` (separate PostgreSQL connections with barriers) races
+   request creation and Accept against concurrent Block, policy-off, `user.erased` and org purge,
+   asserting zero `contact_request_deliveries` or target-linked contact rows remain for the
+   revoked target/org (while the requester's target-free `contact_request_receipts` row stays
+   neutral) and no deadlock occurs (fails if any revocation workflow omits its shared canonical
+   lock or if request creation/Accept omits the post-lock re-check).
 2b. Email lookup: with two active `user`-role accounts sharing an email (differing case) —
    including when **only one** is eligible (the other is in another `home_region`, has
    `external_contact` off, or is in a suspended/unready org) — duplicate detection runs before
