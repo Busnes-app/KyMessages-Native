@@ -241,14 +241,15 @@ func TestLegacyHostedSessionUpgradeAndWS(t *testing.T) {
 		t.Fatalf("legacy ws initial HTTP = %d %s", rec.Code, rec.Body.String())
 	}
 
-	// Case C: pre-migration native kyn_ session (7-day expiry, migration baseline t0) ->
-	// retains its full 7-day lifetime across migration, even if first used after 3 days.
+	// Case C: pre-migration native kyn_ session (7-day expiry, migration baseline t0, older
+	// OIDC auth_time in CreatedAt = t0 - 5d) -> retains its full 7-day lifetime across
+	// migration even if first used after 3 days (never shortened by CreatedAt/auth_time).
 	rawNative := auth.NativeTokenPrefix + crypto.RandomHex(32)
 	hashNative := crypto.SHA256Hex([]byte(rawNative))
 	if err := st.Sessions().CreateSession(ctx, &store.Session{
 		TokenHash:    hashNative,
 		UserID:       user.ID,
-		CreatedAt:    t0,
+		CreatedAt:    t0.Add(-5 * 24 * time.Hour),
 		ExpiresAt:    t0.Add(7 * 24 * time.Hour),
 		LastActiveAt: &baseline,
 	}, ""); err != nil {

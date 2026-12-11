@@ -322,11 +322,6 @@ func (sm *SessionManager) AuthenticateRequest(r *http.Request) (*store.User, *st
 			if c := now.Add(absTTL); c.Before(hardExpires) {
 				hardExpires = c
 			}
-			if !sess.CreatedAt.IsZero() {
-				if c := sess.CreatedAt.UTC().Add(absTTL); c.Before(hardExpires) {
-					hardExpires = c
-				}
-			}
 			if !now.Before(hardExpires) {
 				_ = sm.store.Sessions().ExpireSessionToken(r.Context(), tokenHash)
 				return nil, nil, store.ErrSessionExpired
@@ -357,16 +352,6 @@ func (sm *SessionManager) AuthenticateRequest(r *http.Request) (*store.User, *st
 		hardExpires := now.Add(absTTL)
 		if sess.LastActiveAt != nil {
 			if c := sess.LastActiveAt.UTC().Add(absTTL); c.Before(hardExpires) {
-				hardExpires = c
-			}
-		}
-		if !sess.CreatedAt.IsZero() {
-			if c := sess.CreatedAt.UTC().Add(absTTL); c.Before(hardExpires) {
-				hardExpires = c
-			}
-		} else if sess.ExpiresAt.UTC().Sub(now) > absTTL {
-			// Pre-migration 7-day web session without auth_time: derive original issuance from ExpiresAt - 7d.
-			if c := sess.ExpiresAt.UTC().Add(absTTL - config.SingleTenantSessionTTL); c.Before(hardExpires) {
 				hardExpires = c
 			}
 		}
