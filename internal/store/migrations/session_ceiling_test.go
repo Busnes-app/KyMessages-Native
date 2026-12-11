@@ -14,10 +14,10 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// Migration 76 adds sliding/hard expiry columns to sessions and backfills agents.expires_at
+// Migration 77 adds sliding/hard expiry columns to sessions and backfills agents.expires_at
 // for existing active bot tokens: created_at + 90 d if still in the future, else now + 90 d
 // so no existing token becomes silently invalid on upgrade.
-func TestMigration76BackfillsAgentExpiry(t *testing.T) {
+func TestMigration77BackfillsAgentExpiry(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	cfg := testdb.Config(t)
@@ -31,8 +31,8 @@ func TestMigration76BackfillsAgentExpiry(t *testing.T) {
 	}
 	defer db.Close()
 
-	if err := migrations.RunThrough(ctx, db, cfg.Driver, 75); err != nil {
-		t.Fatalf("RunThrough(75): %v", err)
+	if err := migrations.RunThrough(ctx, db, cfg.Driver, 76); err != nil {
+		t.Fatalf("RunThrough(76): %v", err)
 	}
 
 	rebind := func(q string) string {
@@ -126,11 +126,11 @@ func TestMigration76BackfillsAgentExpiry(t *testing.T) {
 	}
 }
 
-// In a multi-tenant database (tenancy.mode = 'multi'), migration 76 records migration time in
+// In a multi-tenant database (tenancy.mode = 'multi'), migration 77 records migration time in
 // last_active_at for pre-migration sessions without shortening expires_at so existing native
 // kyn_ sessions preserve their 7-day default while legacy browser sessions enforce 8 h idle /
 // 24 h hard deadlines from that baseline on first presentation.
-func TestLegacyHostedSessionMigration76PreservesNative(t *testing.T) {
+func TestLegacyHostedSessionMigration77PreservesNative(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	cfg := testdb.Config(t)
@@ -144,8 +144,8 @@ func TestLegacyHostedSessionMigration76PreservesNative(t *testing.T) {
 	}
 	defer db.Close()
 
-	if err := migrations.RunThrough(ctx, db, cfg.Driver, 75); err != nil {
-		t.Fatalf("RunThrough(75): %v", err)
+	if err := migrations.RunThrough(ctx, db, cfg.Driver, 76); err != nil {
+		t.Fatalf("RunThrough(76): %v", err)
 	}
 
 	rebind := func(q string) string {

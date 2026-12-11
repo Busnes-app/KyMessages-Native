@@ -572,6 +572,10 @@ type ChatStore interface {
 	DeletePushSubscriptionByID(ctx context.Context, tenantID, userID, id string) error
 	DeletePushSubscriptionInternal(ctx context.Context, id string) error
 	TouchPushSubscription(ctx context.Context, id string, usedAt int64) error
+	// Native push targets (native_push.go): one sealed FCM or UnifiedPush target per session.
+	UpsertNativePushTarget(ctx context.Context, t *NativePushTarget, maxPerUser int) (*NativePushTarget, error)
+	GetNativePushTarget(ctx context.Context, sessionHash string) (*NativePushTarget, error)
+	DeleteNativePushTarget(ctx context.Context, sessionHash string) error
 
 	// Messages & Reactions
 	CreateMessage(ctx context.Context, p CreateMessageParams) (*Message, bool, error)

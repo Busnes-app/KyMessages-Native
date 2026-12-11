@@ -834,7 +834,7 @@ func TestSingleTenantBotTokenHasNoAbsoluteCap(t *testing.T) {
 	}
 }
 
-// TestSingleTenantMigratedIdleAgent verifies that migration 76's backfilled expires_at
+// TestSingleTenantMigratedIdleAgent verifies that migration 77's backfilled expires_at
 // (now + 90 d) does not reset single-tenant idle expiry for an agent already idle > 90 days.
 func TestSingleTenantMigratedIdleAgent(t *testing.T) {
 	t.Parallel()

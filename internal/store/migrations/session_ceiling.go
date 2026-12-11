@@ -8,7 +8,7 @@ import (
 
 const agentBackfillTTL = 90 * 24 * time.Hour
 
-// Migration 76 adds sliding idle + hard absolute expiry metadata and session_kind
+// Migration 77 adds sliding idle + hard absolute expiry metadata and session_kind
 // ('web', 'native', or ” for pre-migration rows) to sessions, and absolute expiry
 // to agents (backfilling existing active tokens so none become silently invalid on
 // upgrade: created_at + 90 d if still in the future, else now + 90 d).
