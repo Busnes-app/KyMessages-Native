@@ -223,7 +223,8 @@ func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallR
 
 	ringCall := ""
 	if req.RingID != "" {
-		join, err := m.chatStore.AnswerRing(ctx, m.ringAnswer(req), m.ringSeats)
+		// Only checked here; the answer commits once the seat is admitted (below).
+		join, err := m.chatStore.CheckRingAnswer(ctx, m.ringAnswer(req), m.ringSeats)
 		if err != nil {
 			return nil, err
 		}
@@ -372,7 +373,7 @@ func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallR
 			log.Printf("[CALL] persist escalated call session %s failed: %v", sessionCopy.ID, err)
 		}
 	}
-	if !created && !req.IsGuest {
+	if !created && !req.IsGuest && ringCall == "" { // a ring answer is committed below
 		if err := m.chatStore.RingTargetJoined(ctx, sessionCopy.ID, req.UserID); err != nil {
 			log.Printf("[CALL] answering rings of call %s failed", sessionCopy.ID)
 		}
@@ -394,6 +395,14 @@ func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallR
 	}
 	if !m.peerRegistered(req.RoomID, peerID) {
 		return nil, ErrCallSeatLost
+	}
+	if ringCall != "" {
+		// Admitted: now answer, which stops the user's other devices. A ring that ended
+		// meanwhile takes the seat back out.
+		if _, err := m.chatStore.AnswerRing(ctx, m.ringAnswer(req), m.ringSeats); err != nil {
+			m.Leave(ctx, req.RoomID, req.UserID)
+			return nil, err
+		}
 	}
 
 	// Broadcast updated call state to the room.

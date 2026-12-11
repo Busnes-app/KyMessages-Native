@@ -198,3 +198,35 @@ func TestRingHooksSingleMode(t *testing.T) {
 		t.Fatalf("caller left, bob's ring cancelled: %d", n)
 	}
 }
+
+// A ring_id join that fails admission answers nothing: the other devices keep ringing and
+// the same ring can still be answered once admission works.
+func TestRingAnswerCommitsOnlyAfterAdmission(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newRingFixture(t, map[string]string{"alice": "user", "bob": "user"})
+	f.m = NewCallManager(f.st.Chat(), nil, nil, nil) // no SFU
+	g, err := f.join("alice", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ring := f.rings(`call_generation = ? AND target_user_id = 'bob'`, g.CallID)
+	if len(ring) != 1 {
+		t.Fatalf("rings: %v", ring)
+	}
+	if _, err := f.st.Chat().UpdateTenantMediaPolicy(ctx, store.DefaultTenantID, store.P2PPolicySFUOnly, 2, 4, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.join("bob", ring[0], false); !errors.Is(err, ErrSFUUnavailable) {
+		t.Fatalf("admission should fail without an SFU: %v", err)
+	}
+	if n := len(f.rings(`id = ? AND state IN ('pending', 'ringing')`, ring[0])); n != 1 {
+		t.Fatal("a refused admission answered the ring")
+	}
+	if _, err := f.st.Chat().UpdateTenantMediaPolicy(ctx, store.DefaultTenantID, store.P2PPolicyHybrid, 2, 4, true); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := f.join("bob", ring[0], false); err != nil || got.CallID != g.CallID || len(f.rings(`state = 'answered'`)) != 1 {
+		t.Fatalf("answer after admission works: %+v %v", got, err)
+	}
+}

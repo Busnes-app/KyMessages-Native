@@ -578,8 +578,9 @@ type ChatStore interface {
 	ClaimWake(ctx context.Context, w, sessionHash string, seats RingSeats) (*RingClaim, error)
 	DeclineRing(ctx context.Context, ringID, sessionHash, userID, tenantID string) (string, error)
 	AnswerRing(ctx context.Context, a RingAnswer, seats RingSeats) (RingJoin, error)
+	CheckRingAnswer(ctx context.Context, a RingAnswer, seats RingSeats) (RingJoin, error)
 	PutCallSeatForRing(ctx context.Context, cs *CallSession, seat CallSeat, a RingAnswer) (RingJoin, error)
-	DueWakes(ctx context.Context, limit int) ([]string, error)
+	DueWakes(ctx context.Context, limit, perTenant int) ([]DueWake, error)
 	LeaseWake(ctx context.Context, id, holder string) (WakeLease, error)
 	RenewWakeLease(ctx context.Context, l WakeLease) error
 	GuardWake(ctx context.Context, l WakeLease, seats RingSeats) (*WakeDelivery, error)

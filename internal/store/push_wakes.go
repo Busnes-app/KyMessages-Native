@@ -38,20 +38,40 @@ type WakeDelivery struct {
 	TargetGeneration int64
 }
 
-// DueWakes lists up to limit wake ids ready to lease.
-func (c *chatStore) DueWakes(ctx context.Context, limit int) ([]string, error) {
+// DueWake is a wake ready to lease and the org of the device it goes to.
+type DueWake struct{ ID, Tenant string }
+
+// DueWakes lists up to limit wakes ready to lease, oldest first, at most perTenant per
+// target org, so one org's backlog never fills a batch.
+func (c *chatStore) DueWakes(ctx context.Context, limit, perTenant int) ([]DueWake, error) {
 	st := c.store
 	if limit < 1 || limit > 500 {
 		limit = 500
 	}
+	if perTenant < 1 {
+		perTenant = limit
+	}
 	now := st.dbNowMillis()
-	rows, err := st.db.QueryContext(ctx, st.rebind(`SELECT id FROM push_wakes WHERE sent_at IS NULL AND wake_sealed IS NOT NULL
-		AND send_after <= `+now+` AND expires_at > `+now+` AND (lease_until IS NULL OR lease_until < `+now+`)
-		ORDER BY send_after LIMIT ?`), limit)
+	rows, err := st.db.QueryContext(ctx, st.rebind(`SELECT id, tenant FROM (
+		SELECT w.id, COALESCE(r.target_tenant_id, '') AS tenant, w.send_after,
+			ROW_NUMBER() OVER (PARTITION BY COALESCE(r.target_tenant_id, '') ORDER BY w.send_after, w.id) AS n
+		FROM push_wakes w LEFT JOIN call_rings r ON r.id = w.ring_id
+		WHERE w.sent_at IS NULL AND w.wake_sealed IS NOT NULL AND w.send_after <= `+now+` AND w.expires_at > `+now+`
+			AND (w.lease_until IS NULL OR w.lease_until < `+now+`)) d
+		WHERE n <= ? ORDER BY send_after, id LIMIT ?`), perTenant, limit)
 	if err != nil {
 		return nil, err
 	}
-	return scanStrings(rows)
+	defer rows.Close()
+	var out []DueWake
+	for rows.Next() {
+		var w DueWake
+		if err := rows.Scan(&w.ID, &w.Tenant); err != nil {
+			return nil, err
+		}
+		out = append(out, w)
+	}
+	return out, rows.Err()
 }
 
 // LeaseWake takes an unsent wake for 15 s if nobody holds it (ErrWakeLeaseLost otherwise).

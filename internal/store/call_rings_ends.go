@@ -264,6 +264,27 @@ func (c *chatStore) AnswerRing(ctx context.Context, a RingAnswer, seats RingSeat
 	return out, err
 }
 
+// CheckRingAnswer runs AnswerRing's checks without answering, so single mode can admit
+// the seat first and only then commit AnswerRing. A ring found ended is still finalized.
+func (c *chatStore) CheckRingAnswer(ctx context.Context, a RingAnswer, seats RingSeats) (RingJoin, error) {
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return RingJoin{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	now, err := c.store.nowTx(ctx, tx)
+	if err != nil {
+		return RingJoin{}, err
+	}
+	out, err := c.store.answerRingTx(ctx, tx, now, a, seats, "")
+	if errors.Is(err, ErrRingEnded) {
+		if cerr := tx.Commit(); cerr != nil {
+			return out, cerr
+		}
+	}
+	return out, err // success rolls back: nothing is answered yet
+}
+
 // PutCallSeatForRing is PutCallSeat for a calls/join with ring_id (multi mode): the ring
 // check, the answer (its other devices' ends queued) and the seat commit together, under
 // the owner lease, into cs only. AlreadySeated means nothing was written.

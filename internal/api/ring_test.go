@@ -49,6 +49,7 @@ type ringRig struct {
 	upCode  int                          // status the UnifiedPush endpoint answers (0: 201)
 	fcmErr  error                        // what the fake FCM answers
 	fcmHook func(wake string, high bool) // runs inside the fake FCM send
+	upBlock chan struct{}                // when set, the UnifiedPush endpoint waits for it
 }
 
 // wakePush is one delivery as the device (or FCM) received it.
@@ -74,8 +75,11 @@ func newRingRig(t *testing.T) *ringRig {
 		body, _ := io.ReadAll(req.Body)
 		secs, _ := strconv.Atoi(req.Header.Get("TTL"))
 		r.mu.Lock()
-		code := r.upCode
+		code, block := r.upCode, r.upBlock
 		r.mu.Unlock()
+		if block != nil {
+			<-block
+		}
 		if code == 0 {
 			code = http.StatusCreated
 			r.up <- wakePush{path: req.URL.Path, urgency: req.Header.Get("Urgency"), ttl: time.Duration(secs) * time.Second, body: body}
@@ -991,7 +995,7 @@ func TestRingGuestCallRingsNobody(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("guest join: %d %s", rec.Code, rec.Body.String())
 	}
-	if due, err := st.Chat().DueWakes(context.Background(), 10); err != nil || len(due) != 0 {
+	if due, err := st.Chat().DueWakes(context.Background(), 10, 0); err != nil || len(due) != 0 {
 		t.Fatalf("wakes after a guest start: %v %v", due, err)
 	}
 	api.RingTickForTest(a, context.Background())
@@ -1088,4 +1092,39 @@ func TestRingWorkerOutcomes(t *testing.T) {
 			t.Fatal("last_ok_at not recorded")
 		}
 	})
+}
+
+// A slow UnifiedPush endpoint holds only its own send: the tick returns at once, and other
+// devices' wakes go out while it hangs.
+func TestRingWorkerSlowTenantDoesNotStarveOthers(t *testing.T) {
+	t.Parallel()
+	r := newRingRig(t)
+	alice, aliceTok := createChatTestUser(t, r.st, "usr_sl_alice", "slalice", "user")
+	bob, bobTok := createChatTestUser(t, r.st, "usr_sl_bob", "slbob", "user")
+	carol, carolTok := createChatTestUser(t, r.st, "usr_sl_carol", "slcarol", "user")
+	room := r.room(alice.ID, bob.ID, carol.ID)
+	dev := r.upDevice(bobTok)
+	r.fcmDevice(carolTok, "tokC")
+	block := make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(block) }) }
+	t.Cleanup(unblock)
+	r.mu.Lock()
+	r.upBlock = block
+	r.mu.Unlock()
+
+	r.join(aliceTok, room, map[string]any{"audio": true})
+	done := make(chan struct{})
+	go func() { api.RingTickNoWaitForTest(r.srv, context.Background()); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the tick waited on a hung push endpoint")
+	}
+	r.delivered(nil, true)                                 // carol's FCM wake, while bob's endpoint hangs
+	api.RingTickNoWaitForTest(r.srv, context.Background()) // passes bob's in-flight wake by
+	unblock()
+	api.WaitWakeSendsForTest(r.srv)
+	r.delivered(dev, true)
+	r.nothingDelivered() // the in-flight wake was not sent twice
 }

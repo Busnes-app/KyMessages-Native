@@ -82,20 +82,28 @@ func (s *FCMSender) Send(ctx context.Context, token, wake string, ttl time.Durat
 	if high {
 		priority = "HIGH"
 	}
-	secs := max(int64(ttl/time.Second), 0)
-	body, err := json.Marshal(fcmRequest{Message: fcmMessage{
-		Token:   token,
-		Data:    fcmData{W: wake},
-		Android: fcmAndroid{TTL: strconv.FormatInt(secs, 10) + "s", Priority: priority},
-	}})
-	if err != nil {
-		return err
-	}
+	deadline := s.now().Add(ttl)
 	reminted, fresh := false, false
 	var lastErr error
 	for attempt := 0; attempt < fcmAttempts; attempt++ {
 		access, err := s.accessToken(ctx, fresh)
 		fresh = false
+		if err != nil {
+			return err
+		}
+		// TTL is what is left now, so a retried wake never outlives its ring.
+		left := deadline.Sub(s.now())
+		if left < time.Second {
+			if lastErr == nil {
+				lastErr = errors.New("fcm: wake expired before sending")
+			}
+			return lastErr
+		}
+		body, err := json.Marshal(fcmRequest{Message: fcmMessage{
+			Token:   token,
+			Data:    fcmData{W: wake},
+			Android: fcmAndroid{TTL: strconv.FormatInt(int64(left/time.Second), 10) + "s", Priority: priority},
+		}})
 		if err != nil {
 			return err
 		}

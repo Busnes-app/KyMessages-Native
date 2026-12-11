@@ -33,8 +33,12 @@ func (f *ringFix) ownedCall(l CallLease) (*CallSession, CallSeat) {
 
 func (f *ringFix) sendAllDB() []*WakeDelivery {
 	f.seated = nil // RingSeats nil: read call_seats
-	ids, err := f.s.Chat().DueWakes(f.ctx, 0)
+	due, err := f.s.Chat().DueWakes(f.ctx, 0, 0)
 	f.must(err)
+	var ids []string
+	for _, w := range due {
+		ids = append(ids, w.ID)
+	}
 	var out []*WakeDelivery
 	for _, id := range ids {
 		l, err := f.s.Chat().LeaseWake(f.ctx, id, "pod")

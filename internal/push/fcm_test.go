@@ -127,11 +127,38 @@ func newFakeFCM(t *testing.T) (*FCMSender, *fakeGoogle, *[]time.Duration) {
 	s := NewFCMSender(&config.FCMServiceAccount{ProjectID: "device-streaming-test", ClientEmail: fakeEmail, TokenURI: f.tokenURL, PrivateKey: key})
 	s.sendURL = srv.URL + "/send"
 	var waits []time.Duration
+	clock := time.Now()
+	s.now = func() time.Time { return clock }
 	s.sleep = func(ctx context.Context, d time.Duration) error {
 		waits = append(waits, d)
+		clock = clock.Add(d)
 		return ctx.Err()
 	}
 	return s, f, &waits
+}
+
+// Each retry carries only the time the wake has left, and an expired wake is not sent.
+func TestFCMSenderTTLShrinksAcrossRetries(t *testing.T) {
+	s, f, _ := newFakeFCM(t)
+	f.sendStatus = func(n int) (int, string, string) {
+		if n < 3 {
+			return 429, `{}`, "10"
+		}
+		return 200, `{}`, ""
+	}
+	if err := s.Send(context.Background(), fakeDeviceToken, fakeWake, 45*time.Second, true); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{`"ttl":"45s"`, `"ttl":"35s"`, `"ttl":"25s"`} {
+		if !strings.Contains(f.sendBodies[i], want) {
+			t.Fatalf("send %d body %s, want %s", i, f.sendBodies[i], want)
+		}
+	}
+	s, f, _ = newFakeFCM(t)
+	f.sendStatus = func(int) (int, string, string) { return 429, `{}`, "10" }
+	if err := s.Send(context.Background(), fakeDeviceToken, fakeWake, 8*time.Second, true); err == nil || f.sends != 1 {
+		t.Fatalf("a wake past its TTL was retried: err %v, sends %d", err, f.sends)
+	}
 }
 
 // The body is exactly the data-only shape of §4.4: no collapse_key, no notification, no other

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log"
 	"net/http"
-	"sync"
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/push"
@@ -71,7 +70,8 @@ const (
 	wakeSendEvery  = time.Second      // ExpireDueRings and the outbox pass
 	ringSweepEvery = 30 * time.Second // SweepRings
 	wakeBatch      = 50
-	wakeSenders    = 8
+	wakeSenders    = 16 // sends in flight on this pod
+	wakeTenantMax  = 4  // of which one org may hold, so a slow endpoint can't starve others
 	wakeRenewEvery = 5 * time.Second
 	wakeAttempts   = 3 // leases before a failing wake is dropped
 )
@@ -100,6 +100,7 @@ func (s *Server) ringLoop(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
+			s.wakeSends.Wait() // settle in-flight sends before the store closes
 			return
 		case <-send.C:
 			s.ringTick(ctx)
@@ -132,10 +133,12 @@ func (s *Server) sweepRings(ctx context.Context) {
 	}
 }
 
-// sendDueWakes sends one batch of due wakes, a few at a time, and returns when all are done.
+// sendDueWakes starts sends for due wakes in the background and returns at once, so a slow
+// push endpoint never delays expiry, the sweep or the next pass. A wake already in flight
+// here, or past the pod's or its org's send cap, waits for a later pass.
 func (s *Server) sendDueWakes(ctx context.Context) {
 	qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	ids, err := s.rings.Chat().DueWakes(qctx, wakeBatch)
+	due, err := s.rings.Chat().DueWakes(qctx, wakeBatch, wakeTenantMax)
 	cancel()
 	if err != nil {
 		if ctx.Err() == nil {
@@ -143,18 +146,40 @@ func (s *Server) sendDueWakes(ctx context.Context) {
 		}
 		return
 	}
-	sem := make(chan struct{}, wakeSenders)
-	var wg sync.WaitGroup
-	for _, id := range ids {
-		sem <- struct{}{}
-		wg.Add(1)
+	for _, w := range due {
+		if !s.reserveWake(w) {
+			continue
+		}
+		s.wakeSends.Add(1)
 		go func() {
-			defer wg.Done()
-			defer func() { <-sem }()
-			s.sendWake(ctx, id)
+			defer s.wakeSends.Done()
+			defer s.releaseWake(w)
+			s.sendWake(ctx, w.ID)
 		}()
 	}
-	wg.Wait()
+}
+
+func (s *Server) reserveWake(w store.DueWake) bool {
+	s.wakeMu.Lock()
+	defer s.wakeMu.Unlock()
+	if s.wakeBusy == nil {
+		s.wakeBusy, s.wakeOrgs = map[string]bool{}, map[string]int{}
+	}
+	if s.wakeBusy[w.ID] || len(s.wakeBusy) >= wakeSenders || s.wakeOrgs[w.Tenant] >= wakeTenantMax {
+		return false
+	}
+	s.wakeBusy[w.ID] = true
+	s.wakeOrgs[w.Tenant]++
+	return true
+}
+
+func (s *Server) releaseWake(w store.DueWake) {
+	s.wakeMu.Lock()
+	defer s.wakeMu.Unlock()
+	delete(s.wakeBusy, w.ID)
+	if s.wakeOrgs[w.Tenant]--; s.wakeOrgs[w.Tenant] <= 0 {
+		delete(s.wakeOrgs, w.Tenant)
+	}
 }
 
 // sendWake leases, guards, sends and settles one wake.

@@ -141,8 +141,12 @@ func (f *ringFix) ends(session string) int {
 // sendAll leases, guards and marks sent every due wake, as one worker pass would.
 func (f *ringFix) sendAll() []*WakeDelivery {
 	f.t.Helper()
-	ids, err := f.s.Chat().DueWakes(f.ctx, 0)
+	due, err := f.s.Chat().DueWakes(f.ctx, 0, 0)
 	f.must(err)
+	var ids []string
+	for _, w := range due {
+		ids = append(ids, w.ID)
+	}
 	var out []*WakeDelivery
 	for _, id := range ids {
 		l, err := f.s.Chat().LeaseWake(f.ctx, id, "worker-1")
@@ -806,4 +810,29 @@ func (f *ringFix) dbNow() int64 {
 	now, err := f.s.nowTx(f.ctx, f.s.db)
 	f.must(err)
 	return now
+}
+
+// DueWakes caps each target org's share of a batch, so one org's backlog never fills it.
+func TestRingDueWakesFairAcrossOrgs(t *testing.T) {
+	f := newRingFix(t, "alice", "bob")
+	for range 3 {
+		f.device("bob")
+	}
+	f.ring()
+	f.exec(`UPDATE call_rings SET target_tenant_id = 'org-b' WHERE id = (SELECT MAX(id) FROM call_rings)`)
+	tenants := func(perTenant int) map[string]int {
+		due, err := f.s.Chat().DueWakes(f.ctx, 0, perTenant)
+		f.must(err)
+		got := map[string]int{}
+		for _, w := range due {
+			got[w.Tenant]++
+		}
+		return got
+	}
+	if got := tenants(0); got[f.tenant] != 2 || got["org-b"] != 1 {
+		t.Fatalf("uncapped: %v", got)
+	}
+	if got := tenants(1); got[f.tenant] != 1 || got["org-b"] != 1 || len(got) != 2 {
+		t.Fatalf("one per org: %v", got)
+	}
 }

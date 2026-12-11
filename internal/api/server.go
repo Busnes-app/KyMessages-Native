@@ -46,9 +46,13 @@ type Server struct {
 	blobs            blobs.Backend
 	blobsErr         error
 	push             *push.Dispatcher
-	fcm              wakeFCM     // nil unless KY_FCM_SERVICE_ACCOUNT_FILE is set
-	wakeHolder       string      // this pod's push_wakes lease holder
-	rings            store.Store // the ring loop's store, fixed at NewServer (tests swap s.store)
+	fcm              wakeFCM // nil unless KY_FCM_SERVICE_ACCOUNT_FILE is set
+	wakeHolder       string  // this pod's push_wakes lease holder
+	wakeSends        sync.WaitGroup
+	wakeMu           sync.Mutex
+	wakeBusy         map[string]bool // wakes sending on this pod
+	wakeOrgs         map[string]int  // in-flight sends per target org
+	rings            store.Store     // the ring loop's store, fixed at NewServer (tests swap s.store)
 	sessions         *auth.SessionManager
 	pairing          *devices.PairingService
 	kyidentity       *sso.KyIdentityClient
