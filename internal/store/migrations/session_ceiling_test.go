@@ -124,3 +124,85 @@ func TestMigration76BackfillsAgentExpiry(t *testing.T) {
 		t.Errorf("legacy_sess got hard=%v idle=%d active=%v, want NULL/0/NULL", hard, idle, active)
 	}
 }
+
+// In a multi-tenant database (tenancy.mode = 'multi'), migration 76 converts pre-migration
+// sessions to persisted 8 h idle and 24 h hard deadlines from migration time without extending
+// sessions that already expire sooner.
+func TestLegacyHostedSessionMigration76ClampsMultiOnly(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	cfg := testdb.Config(t)
+	driver := "sqlite"
+	if cfg.Driver == "postgres" {
+		driver = "pgx"
+	}
+	db, err := sql.Open(driver, cfg.DSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	if err := migrations.RunThrough(ctx, db, cfg.Driver, 75); err != nil {
+		t.Fatalf("RunThrough(75): %v", err)
+	}
+
+	rebind := func(q string) string {
+		if driver != "pgx" {
+			return q
+		}
+		var b strings.Builder
+		n := 0
+		for _, r := range q {
+			if r == '?' {
+				n++
+				fmt.Fprintf(&b, "$%d", n)
+			} else {
+				b.WriteRune(r)
+			}
+		}
+		return b.String()
+	}
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, rebind(q), args...); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	exec(`INSERT INTO server_settings (key, value, updated_at) VALUES ('tenancy.mode', 'multi', ?)`, now)
+	exec(`INSERT INTO users (id, username, created_at, updated_at) VALUES ('u_multi', 'umulti', ?, ?)`, now, now)
+	exec(`INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES ('legacy_7d', 'u_multi', ?, ?)`, now, now.Add(7*24*time.Hour))
+	exec(`INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES ('legacy_2h', 'u_multi', ?, ?)`, now, now.Add(2*time.Hour))
+
+	before := time.Now().UTC()
+	if err := migrations.Run(ctx, db, cfg.Driver); err != nil {
+		t.Fatalf("migrations.Run: %v", err)
+	}
+	after := time.Now().UTC()
+
+	var exp7d time.Time
+	var hard7d, active7d sql.NullTime
+	var idle7d int64
+	if err := db.QueryRowContext(ctx, rebind(`SELECT expires_at, hard_expires_at, idle_ttl_secs, last_active_at FROM sessions WHERE token_hash = 'legacy_7d'`)).Scan(&exp7d, &hard7d, &idle7d, &active7d); err != nil {
+		t.Fatal(err)
+	}
+	if idle7d != 8*3600 || !hard7d.Valid || !active7d.Valid {
+		t.Fatalf("legacy_7d ceilings not persisted: idle=%d hard=%v active=%v", idle7d, hard7d, active7d)
+	}
+	if exp7d.UTC().Before(before.Add(8*time.Hour-5*time.Second)) || exp7d.UTC().After(after.Add(8*time.Hour+5*time.Second)) {
+		t.Errorf("legacy_7d expires_at = %v, want ~now+8h", exp7d.UTC())
+	}
+	if hard7d.Time.UTC().Before(before.Add(24*time.Hour-5*time.Second)) || hard7d.Time.UTC().After(after.Add(24*time.Hour+5*time.Second)) {
+		t.Errorf("legacy_7d hard_expires_at = %v, want ~now+24h", hard7d.Time.UTC())
+	}
+
+	var exp2h time.Time
+	var hard2h sql.NullTime
+	if err := db.QueryRowContext(ctx, rebind(`SELECT expires_at, hard_expires_at FROM sessions WHERE token_hash = 'legacy_2h'`)).Scan(&exp2h, &hard2h); err != nil {
+		t.Fatal(err)
+	}
+	if !hard2h.Valid || exp2h.UTC().After(now.Add(2*time.Hour+2*time.Second)) || hard2h.Time.UTC().After(now.Add(2*time.Hour+2*time.Second)) {
+		t.Errorf("legacy_2h was extended: exp=%v hard=%v (orig %v)", exp2h.UTC(), hard2h.Time.UTC(), now.Add(2*time.Hour))
+	}
+}

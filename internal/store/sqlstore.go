@@ -908,6 +908,70 @@ WHERE token_hash = $3
 	return tx.Commit()
 }
 
+func (s *sessionStore) ClampSessionCeiling(ctx context.Context, tokenHash string, expiresAt, hardExpiresAt, activeAt time.Time, idleTTL time.Duration) error {
+	idleSecs := int64(idleTTL / time.Second)
+	if idleSecs < 0 {
+		idleSecs = 0
+	}
+	next := expiresAt.UTC()
+	hard := hardExpiresAt.UTC()
+	if next.After(hard) {
+		next = hard
+	}
+	act := activeAt.UTC()
+	if s.store.driver == "postgres" {
+		_, err := s.store.db.ExecContext(ctx, `
+UPDATE sessions
+SET expires_at = LEAST(expires_at, $1::timestamptz),
+    hard_expires_at = LEAST(expires_at, $2::timestamptz),
+    idle_ttl_secs = $3,
+    last_active_at = $4
+WHERE token_hash = $5 AND hard_expires_at IS NULL
+`, next, hard, idleSecs, act, tokenHash)
+		return err
+	}
+	tx, err := s.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var cur time.Time
+	var existingHard sql.NullTime
+	err = tx.QueryRowContext(ctx, `SELECT expires_at, hard_expires_at FROM sessions WHERE token_hash = ?`, tokenHash).Scan(&cur, &existingHard)
+	if errorsIs(err, sql.ErrNoRows) || (err == nil && existingHard.Valid) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	curUTC := cur.UTC()
+	if curUTC.Before(hard) {
+		hard = curUTC
+	}
+	if curUTC.Before(next) {
+		next = curUTC
+	}
+	if next.After(hard) {
+		next = hard
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET expires_at = ?, hard_expires_at = ?, idle_ttl_secs = ?, last_active_at = ? WHERE token_hash = ? AND hard_expires_at IS NULL`, next, hard, idleSecs, act, tokenHash); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *sessionStore) ExpireSessionToken(ctx context.Context, tokenHash string) error {
+	var userID, sid string
+	err := s.store.db.QueryRowContext(ctx, s.store.rebind(`SELECT user_id, sso_sid FROM sessions WHERE token_hash = ?`), tokenHash).Scan(&userID, &sid)
+	if errorsIs(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return s.expireSession(ctx, tokenHash, userID, sid)
+}
+
 // SetKeyringBinding records the sign-in's keyring outcome on the session and, when there is
 // a binding, stores it for one claim. Expired rows go with it.
 func (s *sessionStore) SetKeyringBinding(ctx context.Context, tokenHash string, state int, binding string, expiresAt time.Time) error {

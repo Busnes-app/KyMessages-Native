@@ -199,6 +199,66 @@ func TestHostedWebSessionBoundarySlideAndAbsoluteCap(t *testing.T) {
 	}
 }
 
+func TestHostedShortIdleWindowSlidesBeforeExpiry(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	_, st, cfg := setupTestServer(t)
+	cfg.Tenancy = config.TenancyConfig{Mode: config.TenancyMulti, StaffOrgID: testStaffOrg}
+	cfg.Security.SessionTTL = time.Hour
+	cfg.Security.SessionIdleTTL = 2 * time.Minute
+	cfg.Security.CookieSecure = true
+	cfg.SSO.AutoProvision = true
+	idp := newFakeIdP(t, cfg)
+	srv := api.NewServer(cfg, st)
+
+	t0 := time.Now().UTC().Truncate(time.Second)
+	clk := newTestClock(t0)
+	srv.SetClock(clk.Now)
+	const org = "00000000-0000-4000-8000-0000000000c9"
+	admitOrg(t, st, org)
+
+	w := idp.signIn(srv, map[string]any{
+		"sub":                "short-idle-1",
+		"preferred_username": "shortidle",
+		"org_id":             org,
+		"auth_time":          t0.Unix(),
+	})
+	var c *http.Cookie
+	for _, ck := range w.Result().Cookies() {
+		if ck.Name == "__Host-ky_session" {
+			c = ck
+		}
+	}
+	if c == nil {
+		t.Fatalf("sign-in failed: %d %s", w.Code, w.Body.String())
+	}
+
+	callAPI := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/rooms", nil)
+		req.AddCookie(c)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Continuous activity every 1 minute must keep a 2-minute idle session alive past 5 minutes.
+	for i := 1; i <= 6; i++ {
+		clk.Advance(time.Minute)
+		if r := callAPI(); r.Code != http.StatusOK {
+			t.Fatalf("short-idle request at +%dm = %d %s", i, r.Code, r.Body.String())
+		}
+	}
+	// Two minutes idle after the last request must expire it.
+	clk.Advance(2 * time.Minute)
+	if r := callAPI(); r.Code != http.StatusUnauthorized || decodeCode(t, r) != "session_expired" {
+		t.Fatalf("short-idle after 2m idle = %d %s, want 401 session_expired", r.Code, r.Body.String())
+	}
+	// Verify store cleaned it up.
+	if _, err := st.Sessions().GetSession(ctx, crypto.SHA256Hex([]byte(c.Value))); err != store.ErrSessionExpired {
+		t.Fatalf("stored session after short-idle expiry = %v, want ErrSessionExpired", err)
+	}
+}
+
 func TestHostedSessionSlideDoesNotRefreshStepUp(t *testing.T) {
 	t.Parallel()
 	_, st, cfg := setupTestServer(t)
@@ -761,5 +821,55 @@ func TestSingleTenantBotTokenHasNoAbsoluteCap(t *testing.T) {
 	got, err := st.Agents().GetAgent(ctx, created.Agent.ID)
 	if err != nil || got.TokenState != store.AgentTokenActive {
 		t.Fatalf("single bot after 95d active sweep: %+v err=%v", got, err)
+	}
+}
+
+// TestSingleTenantMigratedIdleAgent verifies that migration 76's backfilled expires_at
+// (now + 90 d) does not reset single-tenant idle expiry for an agent already idle > 90 days.
+func TestSingleTenantMigratedIdleAgent(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, st, _ := setupTestServer(t)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	owner := &store.User{
+		ID: "usr_st_mig_owner", Username: "stmigowner", Role: "user", Status: "active", SSOProvider: "local",
+	}
+	bot := &store.User{
+		ID: "bot_st_mig", Username: "agent-st-mig", Role: "bot", Status: "active", SSOProvider: "bot",
+	}
+	for _, u := range []*store.User{owner, bot} {
+		if err := st.Users().CreateUser(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	lastUsed := now.Add(-100 * 24 * time.Hour)
+	migratedExp := now.Add(90 * 24 * time.Hour)
+	if err := st.Agents().CreateAgent(ctx, &store.Agent{
+		ID:          "agt_st_mig",
+		UserID:      bot.ID,
+		Username:    bot.Username,
+		DisplayName: "Migrated Idle Bot",
+		OwnerUserID: owner.ID,
+		TokenHash:   crypto.SHA256Hex([]byte("kybot_migrated_idle")),
+		TokenState:  store.AgentTokenActive,
+		LastUsedAt:  &lastUsed,
+		ExpiresAt:   &migratedExp,
+		CreatedBy:   owner.ID,
+		CreatedAt:   now.Add(-120 * 24 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := srv.ExpireIdleAgents(ctx, now); err != nil {
+		t.Fatalf("ExpireIdleAgents: %v", err)
+	}
+	got, err := st.Agents().GetAgent(ctx, "agt_st_mig")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.TokenState != store.AgentTokenExpired || got.TokenHash != "" {
+		t.Fatalf("migrated idle single-tenant agent survived sweep: %+v", got)
 	}
 }

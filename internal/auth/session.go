@@ -311,24 +311,49 @@ func (sm *SessionManager) AuthenticateRequest(r *http.Request) (*store.User, *st
 	now := sm.now()
 	isNative := fromBearer && strings.HasPrefix(rawToken, NativeTokenPrefix)
 	if sm.hosted && !isNative && sess.HardExpiresAt.IsZero() {
-		legacyExpired := !sess.CreatedAt.IsZero() && !now.Before(sess.CreatedAt.UTC().Add(config.HostedWebSessionMaxTTL))
-		if !legacyExpired && sess.ExpiresAt.UTC().Sub(now) > config.HostedWebSessionMaxTTL {
+		eff := sm.config.EffectiveForTenancy(config.TenancyConfig{Mode: config.TenancyMulti})
+		absTTL := eff.SessionTTL
+		idleTTL := eff.SessionIdleTTL
+		hardExpires := now.Add(absTTL)
+		if !sess.CreatedAt.IsZero() {
+			if c := sess.CreatedAt.UTC().Add(absTTL); c.Before(hardExpires) {
+				hardExpires = c
+			}
+		} else if sess.ExpiresAt.UTC().Sub(now) > absTTL {
 			// Pre-migration 7-day web session without auth_time: derive original issuance from ExpiresAt - 7d.
-			legacyCap := sess.ExpiresAt.UTC().Add(config.HostedWebSessionMaxTTL - config.SingleTenantSessionTTL)
-			legacyExpired = !now.Before(legacyCap)
+			if c := sess.ExpiresAt.UTC().Add(absTTL - config.SingleTenantSessionTTL); c.Before(hardExpires) {
+				hardExpires = c
+			}
 		}
-		if legacyExpired {
-			_ = sm.store.Sessions().DeleteSession(r.Context(), tokenHash)
+		if sess.ExpiresAt.UTC().Before(hardExpires) {
+			hardExpires = sess.ExpiresAt.UTC()
+		}
+		if !now.Before(hardExpires) {
+			_ = sm.store.Sessions().ExpireSessionToken(r.Context(), tokenHash)
 			return nil, nil, store.ErrSessionExpired
 		}
+		idleExpires := now.Add(idleTTL)
+		if idleExpires.After(hardExpires) {
+			idleExpires = hardExpires
+		}
+		if err := sm.store.Sessions().ClampSessionCeiling(r.Context(), tokenHash, idleExpires, hardExpires, now, idleTTL); err != nil {
+			return nil, nil, err
+		}
+		sess.ExpiresAt = idleExpires
+		sess.HardExpiresAt = hardExpires
+		sess.IdleTTL = idleTTL
+		t := now
+		sess.LastActiveAt = &t
+		return user, sess, nil
 	}
 	if sess.IdleTTL > 0 {
 		newExpires := now.Add(sess.IdleTTL)
 		if !sess.HardExpiresAt.IsZero() && newExpires.After(sess.HardExpiresAt) {
 			newExpires = sess.HardExpiresAt
 		}
+		touchInterval := min(sessionTouchInterval, sess.IdleTTL/2)
 		if newExpires.After(sess.ExpiresAt) &&
-			(newExpires.Sub(sess.ExpiresAt) >= sessionTouchInterval ||
+			(newExpires.Sub(sess.ExpiresAt) >= touchInterval ||
 				(!sess.HardExpiresAt.IsZero() && newExpires.Equal(sess.HardExpiresAt))) {
 			_ = sm.store.Sessions().TouchSession(r.Context(), tokenHash, newExpires, now)
 			sess.ExpiresAt = newExpires

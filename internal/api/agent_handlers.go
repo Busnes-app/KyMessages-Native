@@ -579,7 +579,7 @@ func (s *Server) ExpireIdleAgents(ctx context.Context, now time.Time) error {
 		}
 
 		since := a.CreatedAt
-		if a.ExpiresAt != nil && !a.ExpiresAt.IsZero() {
+		if s.config.Tenancy.IsMultiTenant() && a.ExpiresAt != nil && !a.ExpiresAt.IsZero() {
 			if issued := a.ExpiresAt.UTC().Add(-config.HostedAgentTokenMaxTTL); issued.After(since) {
 				since = issued
 			}
