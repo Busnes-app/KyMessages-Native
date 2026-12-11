@@ -6,7 +6,7 @@ the council has reviewed it and the owner has answered §11.
 Owner, 10 Dec 2026: "a test call should work across orgs". Binding owner rules: every room and
 call is end-to-end encrypted with vodozemac Olm/Megolm and a user recovery key (now the
 keyring key) (22 Nov); orgs live under one sign-in, each account in one org, and hosted data is
-org-scoped (tenancy §1). Baseline: `origin/main` at `23ea404a`. Every `file:line` below was read
+org-scoped (tenancy §1). Baseline: `origin/main` at `d3d7e56`. Every `file:line` below was read
 there.
 
 ## 1. Where and why a cross-org call is refused today
@@ -49,7 +49,7 @@ channels and group calls are out either way (§9).
 
 1. A member asks for contact with someone in another org **by exact email** (§3). Nothing
    browses another org. The answer never says whether the address exists.
-2. The other person accepts, declines or blocks. Only an accepted request makes a DM.
+2. The other person accepts, declines or blocks. Only an accepted request creates the cross-org room.
 3. Accept creates an E2EE two-member room from two orgs: call-only at launch (A), a full DM
    only if the owner picks B (§1). Calls in it are ordinary E2EE calls: P2P, or the SFU, keyed
    per room.
@@ -67,11 +67,19 @@ channels and group calls are out either way (§9).
 `POST /api/v1/contacts/requests {"email"}` (member sessions only; bots, admins, guests and
 export-only sessions refused as today).
 
-- The server lowercases the address and looks it up **only by exact match** in its own `users`
+- **Source-side caps run first, before any email lookup.** The server checks the requester's daily
+  limit (20/day) and pending receipt cap (100 rows in `contact_request_receipts`), and the source
+  org's daily limit (200/day) and pending receipt cap (1,000 rows in `contact_request_receipts`,
+  with resends to an address already in the requester's pending receipts deduplicated on
+  `(from_user, email_hmac)`). Because these count every accepted request identically (match or
+  miss) and run before reading any target, exceeding any of them returns `429` without looking up
+  the address or inserting any row — strictly bounding storage while revealing nothing about any
+  target.
+- The server then lowercases the address and looks it up **only by exact match** in its own `users`
   table: an active `user`-role account whose org is active, directory-ready, has the
   requester's `home_region` and has external contact on. Same-org addresses take the normal DM
   path. **`GetUserByEmail` is not usable as is**: it runs `LOWER(email) = LOWER(?)`
-  (`internal/store/sqlstore.go:281-287`), and the only index is a plain one on `email`
+  (`internal/store/sqlstore.go:296-305`), and the only index is a plain one on `email`
   (`migrations/migrations.go:46`), so the lookup is a scan and nothing makes an address unique.
   The build adds a new lookup, `FindExternalContactByEmail`, backed by a migration with an
   expression index on `LOWER(email)` (SQLite and PostgreSQL both support it) and the query
@@ -79,20 +87,28 @@ export-only sessions refused as today).
   active matches count as no match (the neutral answer), so a duplicated address can never be
   delivered to the wrong person. A unique index is not assumed, because existing rows may
   already hold duplicates; the build PR reports whether production data allows one.
-- The answer is always `202 {"status":"sent"}`: for a match, no match, a duplicate address, an
-  org with external contact off, another home region, a blocked pair, a cooldown, a pending
-  request, or a recipient or source-org limit (§3.3), and every one spends the requester's
-  daily limit. **Every request stores a row**, with a `delivered` flag the requester never
-  sees, and the pending cap (§3.3) counts all of them, so neither the cap nor the requester's
-  outgoing list ("Sent", one line per address, the same for every row) shows which addresses
-  matched. A row that is not delivered (no match, or suppressed by a limit) is a dummy: never
-  shown to anyone, and it expires like any other. The UI says:
+- Once past the source-side caps, the answer is always `202 {"status":"sent"}`: for a match, no
+  match, a duplicate address, an org with external contact off, another home region, a blocked
+  pair, a cooldown, an already-pending request, or a hit recipient (`10/day`, `50` pending) or
+  source-org-to-recipient-org (`5/day`) limit (§3.3). Every one spends the requester and
+  source-org daily counters and records (or deduplicates) **one target-free receipt** in
+  `contact_request_receipts` (`from_org`, `from_user`, `email_hmac`, `email_sealed`, `expires_at` —
+  with **no `to_user`, `to_org` or `delivered` column**). Only when the lookup yields a unique
+  eligible recipient and every target-side cap, block and cooldown check passes does the server
+  also insert one row into `contact_request_deliveries` (deduplicated per `(from_user, to_user)`).
+  When any check fails or any target-side cap is reached, **no** `contact_request_deliveries` row
+  is inserted. The requester's outgoing list ("Sent", one line per address) reads solely from
+  `contact_request_receipts`; because receipts carry no target link, dropping a target delivery on
+  Decline, Block, policy-off, recipient erasure or recipient org purge leaves the requester's
+  "Sent" list and pending receipt count unchanged until the 30-day receipt expiry (or requester
+  cancel / Accept). The UI says:
   "If this person uses Chat in your home region and accepts requests from other organisations,
   they'll see your request." What is guaranteed is the answer, not the time: status, body,
-  headers, the limit spent, the pending cap and the outgoing list are the same (§12 test 2).
-  The request path does the same work for every outcome (one lookup, the same fixed set of
-  limit reads and writes, one insert, no external call, no recipient-side write), so the
-  residual timing gap is one indexed read; it is not claimed to be zero.
+  headers, the limit spent, the pending cap and the outgoing list are the same across every
+  post-cap outcome (§12 test 2, 2d). After the source-side cap check, the request path does the
+  same work for every outcome (one indexed lookup, the same fixed set of counter reads against
+  dummy keys on a miss, one receipt upsert, and at most one delivery insert on a delivered match;
+  no external call), so the residual timing gap is small; it is not claimed to be zero.
 - There is no prefix search, no `q`, no listing, and no cross-org name or avatar before
   acceptance. KyIdentity's `/api/suite/people` stays org-scoped and is not used.
 
@@ -113,34 +129,42 @@ Stored in PostgreSQL like every multi-mode limit (tenancy M4):
 
 | Limit | Value |
 |---|---|
-| New requests per requester | 20 a day, 100 pending at once; both count delivered and dummy rows alike |
-| New requests per recipient | 10 delivered a day and 50 pending, over all requesters. Past either, the new row is stored as a dummy (not delivered) and the requester still gets the neutral `202` and spends their limit. So coordinated accounts cannot push real requests out of the recipient's newest-50 view or grow what the recipient sees |
-| New requests per source org | 200 a day and 1,000 pending, over all its members, and 5 a day to any one recipient org. Past a limit the row is a dummy, as above |
-| Stored rows | The per-requester, per-source-org and per-recipient limits count dummy rows too, so storage is bounded by them and by the 30-day lifetime; the daily sweep deletes expired rows in batches |
-| Pending requests per recipient (list) | The list shows the newest 50 delivered rows; older ones stay hidden until they expire |
-| Same pair after a decline | No new request for 30 days |
-| Block | Permanent until the blocker unblocks. It ends the contact: the membership rows stay (each side keeps the history it already has), the DM turns read-only for both, a call in it ends, and every path that needs a live contact (§5) is refused |
-| Request lifetime | 30 days, then dropped |
+| New requests per requester | 20 a day, 100 pending receipts at once in `contact_request_receipts` (deduplicated per `(from_user, email_hmac)`). Checked before target lookup; past either, returns `429` and inserts no row. Counts matched and unmatched requests identically, so it leaks nothing about any target |
+| New requests per source org | 200 a day and 1,000 pending receipts at once in `contact_request_receipts` across all its members (checked before target lookup; past either, returns `429` and inserts no row). Also 5 delivered a day to any one recipient org (checked after lookup; past it, inserts **no** `contact_request_deliveries` row, records only the requester's already-capped receipt, and returns the neutral `202`) |
+| New requests per recipient | 10 delivered a day and 50 pending rows in `contact_request_deliveries`, over all requesters. Past either, **no** `contact_request_deliveries` row is inserted; the requester still gets the neutral `202`, spends their daily limit, and stores only their own capped receipt in `contact_request_receipts`. Coordinated accounts cannot grow the recipient's table past 50 rows or push real requests out of the recipient's view |
+| Stored rows | Storage is hard-bounded by construction: `contact_request_receipts` holds at most 100 rows per requester and 1,000 per source org (`429` before insert once full; resends deduplicate); `contact_request_deliveries` holds at most 50 rows per recipient, 100 per requester and 1,000 per source org (over-limit target requests insert zero delivery rows); `contact_cooldowns` is bounded by delivered declines; daily counters prune after 24 h. The daily sweep deletes expired rows in batches |
+| Pending requests per recipient (list) | Shows the recipient's `contact_request_deliveries` rows (hard-capped at 50) |
+| Same pair after a decline | No new delivery for 30 days (`contact_cooldowns`); requester still sees neutral `202` and their receipt |
+| Block | Permanent in `contact_blocks` (exempt from 30-day expiry) until the blocker unblocks (or either user is erased / either org is purged). Deletes any `contact_request_deliveries` row between the pair (leaving any requester receipt untouched), ends any active call via SFU room and epoch retirement (§6, §8), leaves membership rows (under B the DM turns read-only and each side keeps existing history; under A calls are refused), and fails `LiveCrossOrgContact` (§5) |
+| Pending request lifetime | 30 days for pending/transient rows only (`contact_request_receipts`, `contact_request_deliveries`, `contact_cooldowns`), then deleted in batches by the daily sweep. **Durable consent in `cross_org_contacts` (`accepted` and `left`) and blocks in `contact_blocks` live in separate tables and are never expired by the 30-day sweep** |
 | Report | Block sends `contact.reported` to the staff audit log (requester's user and org IDs, no content) |
 
-The recipient and source-org counters are read on every request, whatever the outcome (for a
-miss, against the same keys with a dummy recipient), so the requester's response, limit and
-list are identical whether a limit was hit or not (§12 test 2). Staff can see the counts per org
-in the audit log; nothing in the request is content.
+The source-side limits (requester and source-org daily/pending caps) run before target lookup and
+return `429` identically for matches and misses without adding rows. After those pass, the
+recipient and source-org-to-recipient-org counters are read on every request, whatever the outcome
+(for a miss, against the same keys with a dummy recipient), so the requester's `202` response,
+daily spend and outgoing list are identical whether a target limit was hit or not (§12 test 2,
+2a). Staff can see the counts per org in the audit log; nothing in the request is content.
 
 ### 3.4 Accepting
 
-Accept creates the room in one transaction with the request's status change. Its pair key is
-global for a cross-org pair (`x:<lower id>:<higher id>`, unique install-wide), so a second
-accept can't make a second room. (DM below means this room, whichever option §1 picks.) Either
-side can **Leave** the DM. In one transaction, Leave
-removes the leaver's membership and sets the request row to the terminal status `left`. If the
-leaver owned the room, ownership passes to the remaining member, and the room re-homes to that
-member's org with its call rows, exactly as for an erasure (§6). Talking again needs a new
-request. Its accept sets the row back to `accepted` and **reuses** the pair-key DM, re-adding
-the leaver as a new member: like any newcomer, they get only room keys minted after the
-re-join, and the history they had stays on their own devices only. When both have left, the
-DM has no members and is deleted, which frees the pair key.
+Accept runs in one transaction: it deletes the `contact_request_deliveries` row and its matching
+`contact_request_receipts` row (by `receipt_id`), upserts durable consent in `cross_org_contacts`
+for the canonical pair `(min(a, b), max(a, b))` with `status = 'accepted'`, and creates (or
+reuses) the room. Its pair key is global for a cross-org pair (`x:<lower id>:<higher id>`, unique
+install-wide), so a second accept can't make a second room. (DM below means this room, whichever
+option §1 picks.) A requester may also cancel a pending entry from their Sent list: deleting the
+`contact_request_receipts` row deletes any matching `contact_request_deliveries` row by
+`receipt_id` in the same transaction and answers `204` whether a delivery existed or not. Either
+side can **Leave** the DM. In one transaction, Leave removes the leaver's membership, sets
+`cross_org_contacts.status` to `'left'` (durable, never expired by the 30-day request sweep), and
+retires any active call seat and SFU room/epoch (§6, §8). If the leaver owned the room, ownership
+passes to the remaining member, and the room re-homes to that member's org with its call rows,
+exactly as for an erasure (§6). Talking again needs a new request. Its accept sets
+`cross_org_contacts.status` back to `'accepted'` and **reuses** the pair-key DM, re-adding the
+leaver as a new member: under B, like any newcomer, they get only room keys minted after the
+re-join, and the history they had stays on their own devices only. When both have left, the DM has
+no members and is deleted, which frees the pair key.
 
 ## 4. Org policy
 
@@ -150,10 +174,13 @@ DM has no members and is deleted, which frees the pair key.
   role implicitly. Every change writes an audit row (actor, old and new value), carried in the
   directory snapshot Chat already admits orgs from (`tenant_directory`, migration 62) as
   `external_contact: bool`. Chat never reads the plan (tenancy M1).
-- **Off** means: no requests out, requests in get the neutral answer, pending requests are
-  dropped, and existing cross-org DMs become **read-only** for both sides (history stays; no
-  new messages; calls in them end and new joins are `403 external_contact_off`). Turning it on
-  again makes them writable.
+- **Off** means: no requests out (`403 external_contact_off`), requests in get the neutral answer,
+  pending `contact_request_deliveries` where `to_org = X` or `from_org = X` are dropped (**other
+  orgs' `contact_request_receipts` are left untouched**, so remote requesters' "Sent" lists and
+  pending counts stay identical to unmatched addresses), and existing cross-org rooms become
+  inactive/read-only for both sides: active calls end with SFU room and epoch retirement (§6, §8),
+  new joins are `403 external_contact_off`, and under B history stays with no new messages.
+  Turning it on again restores existing `cross_org_contacts` (which were not deleted).
 - **Recommended default (Q1):** on for Personal, Couple and Family; off for Business, where
   the holder turns it on. KyIdentity applies the default by plan; Chat sees only the boolean.
   A snapshot without the field reads as off.
@@ -166,14 +193,16 @@ Nothing gets weaker. The server still holds public keys and ciphertext only.
   sign `(alg, tenant, user, …)` (`2026-11-22-e2ee-design.md:86-99`). A peer's statements are
   verified against **the peer's** org, never the viewer's.
 - **A live contact, not shared membership, opens a cross-org path.** For two users in
-  different orgs, a new check `LiveCrossOrgContact(a, b)` must hold: their `contact_requests`
-  row is `accepted` (not `left`) and not blocked, both are still members of their pair-key DM,
-  `external_contact` is on for both orgs, both orgs are active and have the same `home_region`,
-  and both people are active members. It gates key query, one-time-key claims,
-  to-device mail, room writes and call joins. Shared membership alone is not enough, because
-  a blocked, policy-off or suspended DM keeps its member rows (§3.3, §4, §6). Same-org pairs
-  keep today's `SharesRoom` check, so same-org behaviour and the single-tenant golden don't
-  change.
+  different orgs, a new check `LiveCrossOrgContact(a, b)` must hold: their durable
+  `cross_org_contacts` row is `accepted` (not `left`), no `contact_blocks` row exists in either
+  direction, both are still members of their pair-key DM, `external_contact` is on for both orgs,
+  both orgs are active, directory-ready and have the same `home_region`, and both people are active
+  members. Because `cross_org_contacts` and `contact_blocks` are separate from the 30-day pending
+  request tables, accepted contacts keep working indefinitely past 30 days. `LiveCrossOrgContact`
+  gates key query, one-time-key claims, to-device mail, room writes and call joins. Shared
+  membership alone is not enough, because a blocked, policy-off or suspended DM keeps its member
+  rows (§3.3, §4, §6). Same-org pairs keep today's `SharesRoom` check, so same-org behaviour and
+  the single-tenant golden don't change.
 - **Key query.** `/api/v1/keys/query` answers per user with that user's `org_id`. It answers
   for another org's user only under a live contact; otherwise that user is absent, as today. The client checks that each external
   user's `org_id` equals the org shown on the accepted request, and the rule at
@@ -214,30 +243,62 @@ per org, and that stays. Rule: **rows follow the person; the room follows its ow
 | `attachments`, `retained_attachment_versions`, S3 objects (**B** only) | The uploader's org: key prefix `cells/<home_region>/orgs/<uploader org>/`, charged to the uploader's pool | Room's org |
 | `call_sessions`, `call_room_owners` | The room's org | Room's org |
 | `call_seats`, `pending_call_evictions` | **Unchanged: the room's org** (`tenant_id`), plus a **new `principal_tenant_id`**: the participant's own org | Room's org |
-| `contact_requests` (new) | Both users and both orgs (`from_user`, `from_org`, `to_user`, `to_org`; the `to_*` pair is empty on a dummy row). The address is kept as a keyed hash (HMAC under a server secret) for the pending-pair and cooldown lookups, plus a copy sealed (AEAD under a separate server secret) for the requester's own "Sent" list; no plaintext address is stored, and a dummy row has `from_*` only. The sealed copy is opened only for the requester's own list and is purged with the row | — |
+| `contact_request_receipts` (new) | **The requester's org** (`from_org`, `from_user`, `email_hmac`, `email_sealed`, `created_at`, `expires_at`; unique on `(from_user, email_hmac)`). Carries **no `to_user`, `to_org` or `delivered` column**; hard-capped at 100/requester and 1,000/source-org; 30-day expiry. `email_hmac` uses a derived HMAC key for dedupe; `email_sealed` uses AES-256-GCM under a separate derived key with AAD bound to `(table, column, id, from_org, from_user)` and is opened only for the requester's own "Sent" list | — |
+| `contact_request_deliveries` (new) | Target-linked pending inbox rows (`receipt_id` referencing `contact_request_receipts(id) ON DELETE CASCADE`, `from_org`, `from_user`, `to_org`, `to_user`, `created_at`, `expires_at`; unique on `(from_user, to_user)`). Hard-capped at 50/recipient, 100/requester and 1,000/source-org; 30-day expiry; deleted immediately on Accept, Decline, Block, cancel, policy-off, erasure or org purge without touching other orgs' receipts | — |
+| `contact_cooldowns` (new) | 30-day post-decline pair cooldown (`from_org`, `from_user`, `to_org`, `to_user`, `expires_at`); swept after 30 days and deleted on erasure/purge of either side | — |
+| `cross_org_contacts` (new) | Durable consent keyed by canonical pair `(user_a, user_b)` (`org_a`, `org_b`, `status IN ('accepted', 'left')`, `room_id`, `created_at`, `updated_at`). **Exempt from the 30-day request sweep**; deleted on erasure/purge of either side | — |
+| `contact_blocks` (new) | Durable per-direction blocks (`blocker_org`, `blocker_user`, `blocked_org`, `blocked_user`, `created_at`; primary key `(blocker_user, blocked_user)`). **Exempt from the 30-day request sweep**; deleted on unblock or on erasure/purge of either side | — |
 
-**Why seats keep the room's `tenant_id`.** Every call fence reads `call_seats.tenant_id` as
-the room's org: the owner lease join `o.tenant_id = call_seats.tenant_id`, the org-active check,
-the cleanup sweep (`call_routing.go:319-323`), the epoch and eviction queue (`call_recovery.go:43`,
-`:61`, `:90`; `call_routing.go:274`, `:338`; `chat.go:500`; `chat_rtc.go:585`; `erase.go:177`)
-and the rule that a stale owner cannot issue seats (`internal/store/AGENTS.md`, migration 64).
-Writing the participant's org there would make the external member's seat fail the lease join
-(so they cannot join) or, worse, leave it unmatched by the sweep and the suspension,
-erasure and eviction queries, which scope by the room's org, so a revoked person would keep a
-usable SFU credential. So `tenant_id` stays the room's org and `principal_tenant_id` carries
-the participant's. Rules for the new field:
+**Why seats keep the room's `tenant_id`, and how SFU tokens are revoked.** Every call fence reads
+`call_seats.tenant_id` as the room's org: the owner lease join `o.tenant_id = call_seats.tenant_id`,
+the org-active check, the cleanup sweep (`call_routing.go:319-323`), the epoch and eviction queue
+(`call_recovery.go:43`, `:61`, `:90`; `call_routing.go:274`, `:338`; `chat.go:500`;
+`chat_rtc.go:585`; `erase.go:177`) and the rule that a stale owner cannot issue seats
+(`internal/store/AGENTS.md`, migration 64). Writing the participant's org there would make the
+external member's seat fail the lease join (so they cannot join) or, worse, leave it unmatched by
+the sweep and the suspension, erasure and eviction queries, which scope by the room's org, so a
+revoked person would keep a usable SFU credential. So `tenant_id` stays the room's org and
+`principal_tenant_id` carries the participant's.
+
+LiveKit join tokens (`internal/rtc/livekit.go:74-99`, `DefaultTokenTTL = 15m`) are stateless
+HS256 bearer JWTs scoped to `(livekit_room, peer_id)` with `roomJoin: true` and `roomCreate: false`.
+Calling `RemoveParticipant` only disconnects a live socket and **does not revoke the JWT**, so a
+revoked user could replay the token to rejoin the old SFU room during revocation or migration.
+Therefore, rules for `principal_tenant_id` and every principal revocation:
 
 - Seat issue locks the principal by `(principal_tenant_id, user_id)` and requires `users.org_id
   = principal_tenant_id`, member membership under `m.tenant_id = principal_tenant_id`, and
   `LiveCrossOrgContact` when the two orgs differ. The owner lease and room admission stay under
   `tenant_id`.
-- Every revocation, per principal, matches **either** field: suspension, purge and policy-off
-  of org X evict the seats where `tenant_id = X` **or** `principal_tenant_id = X`; erasure,
-  offboarding, logout, session expiry and block evict by `(principal_tenant_id, user_id)` and
-  `session_hash`. The cleanup sweep checks the principal's org active, user active and
-  membership under `principal_tenant_id`, and the room's org and lease under `tenant_id`.
-- `pending_call_evictions` keeps both fields, so the SFU cleanup survives the deletion of
-  either org's rows.
+- Every principal revocation — logout, session expiry, suspension of either org, offboarding,
+  erasure, block, policy-off, Leave, or owner eviction — matches **either** field (`tenant_id = X`
+  **or** `principal_tenant_id = X` for org-wide events; `(principal_tenant_id, user_id)` and
+  `session_hash` for per-user/session events). In one transaction (`queueCallSeatsTx`,
+  `internal/store/call_routing.go:165-204`, plus the `sessions` delete trigger in
+  `migrations/call_routing.go:50-71` updated to copy `principal_tenant_id`), it deletes the
+  revoked seat(s), writes `pending_call_evictions` with both `tenant_id` and `principal_tenant_id`
+  plus the exact issued `livekit_room`, and advances `call_sessions.epoch` and `livekit_room` to a
+  new epoch (`ky_<call_id>_e<epoch+1>`) — or ends the call when no authorized peer remains (as in
+  a 1:1 cross-org call after block, policy-off, suspension, erasure or Leave).
+- While any `pending_call_evictions` row exists for either `tenant_id` **or**
+  `principal_tenant_id`, `PutCallSeat` (`call_routing.go:128-136`) refuses new SFU credentials
+  with `ErrCallCleanupPending`.
+- **Before acknowledging the revocation** (HTTP/webhook completion, erasure completion audit, or
+  `MarkTenantPurged`), `DrainCleanup` (`internal/chat/call_cleanup.go:13-43`) drains
+  `pending_call_evictions` by calling **`livekit.DeleteRoom(ctx, oldLiveKitRoom)`** — retiring the
+  entire old media room and epoch, **never** relying on `RemoveParticipant`. If `DeleteRoom` fails,
+  the revocation returns a retryable error (`503`) and leaves the eviction row durable.
+- Only **after** `DeleteRoom` succeeds and clears the eviction row: if any surviving authorized
+  seat remains (for example, a session replacement or single-session eviction), the owner creates
+  the new-epoch room (`CreateRoom`) and remints surviving seats and tokens on the new epoch via
+  `migrateOwnedPeers` (`internal/chat/room_calls.go:367-409`). LiveKit must run with
+  `room.auto_create: false` (§8) so a replayed `roomJoin`-only JWT cannot recreate the deleted
+  old-epoch room.
+- The cleanup sweep (`PruneCallSeats`) checks the principal's org active, user active, membership
+  under `principal_tenant_id` and `LiveCrossOrgContact` when the orgs differ, and the room's org
+  and lease under `tenant_id`.
+- `pending_call_evictions` keeps both `tenant_id` and `principal_tenant_id`, so SFU cleanup
+  survives the deletion of either org's rows.
 - A same-org seat has `principal_tenant_id = tenant_id`, so single-org behaviour and
   `TestSingleTenantGolden` don't change. The migration backfills it from `tenant_id`.
 
@@ -250,21 +311,26 @@ queries in `internal/store/chat.go`, `chat_rtc.go`, `chat_push.go`, `erase.go` a
 
 Lifecycle:
 
-- **Erasure of one person** (`user.erased`): as today, plus **every `contact_requests` row
-  where `from_user` or `to_user` is them**, whichever side they were on, with its hashed and
-  sealed address, in the same transaction. Their messages, attachments and seats
+- **Erasure of one person** (`user.erased`): as today, plus in the same transaction delete their
+  own `contact_request_receipts` (`from_user = U`) and every row referencing them on either side
+  in `contact_request_deliveries`, `contact_cooldowns`, `cross_org_contacts` and `contact_blocks`.
+  **Other users' `contact_request_receipts` are left untouched**: they hold no `to_user` or
+  `to_org` link, carry only the requester's own submitted input until its 30-day expiry, and stay
+  indistinguishable from unmatched addresses (§12 test 2d). Their messages, attachments and seats
   go; ownership of a shared room passes to the remaining member (`handoverErasureRooms`), and
-  the room's `tenant_id` is re-homed to that member's org in the same transaction. A call in
-  the room has already ended (erasure ends the person's calls before the purge), and the
-  re-home deletes the room's `call_room_owners` lease and moves its `call_sessions` rows to the
-  new org in that transaction, so the next join claims a fresh lease under the room's current
-  org. Nothing of the erased person's org remains in it, so no object moves.
+  the room's `tenant_id` is re-homed to that member's org in the same transaction. Erasure drains
+  SFU `DeleteRoom` cleanup before writing the completion audit, and the re-home deletes the room's
+  `call_room_owners` lease and moves its `call_sessions` rows to the new org in that transaction,
+  so the next join claims a fresh lease under the room's current org. Nothing of the erased
+  person's org remains in it, so no object moves.
 - **Org deletion and purge**: each account the org ever had in Chat (offboarded ones
   included) is handled as an erasure, so every shared room it owns re-homes first, then the
-  org's rows go by `tenant_id` as today, and every `contact_requests` row where `from_org` **or**
-  `to_org` is the org (the other org's requests to it, and dummy rows it sent, included). Its
-  people's messages and objects vanish from shared
-  DMs, which re-home to the other org; the other side keeps its own messages.
+  org's rows go by `tenant_id` as today, plus `contact_request_receipts WHERE from_org = X` and
+  every row where either side is org X in `contact_request_deliveries`, `contact_cooldowns`,
+  `cross_org_contacts` and `contact_blocks`. **Other orgs' `contact_request_receipts` are left
+  untouched** for the same outgoing-list neutrality rule (§12 test 2d). Purge drains SFU
+  `DeleteRoom` cleanup before `MarkTenantPurged`. Under B, its people's messages and objects vanish
+  from shared DMs, which re-home to the other org; the other side keeps its own messages.
 - **Suspension**: cuts only the suspended org's people (sessions, sockets, their call seats,
   pushes). The other org's member keeps the DM, read-only while the peer is suspended, since no
   one can receive. Q6.
@@ -293,8 +359,13 @@ Matrix federation was, retired in 2026-10) and is out of scope. Staging has one 
   the room's org (`tenant_id`) and the participant's (`principal_tenant_id`, §6), so a
   suspension or erasure evicts exactly that org's or person's seats.
 - LiveKit: the room and the SFU are in the orgs' shared home region (§7). Each call epoch gets
-  its own room (`ky_<call id>_e<epoch>`), and each token is scoped to that one room and one peer identity (`internal/rtc/livekit.go:74-97`). Identities
-  are peer IDs, never an org or email. Nothing new.
+  its own room (`ky_<call id>_e<epoch>`), created explicitly by the server (`CreateRoom`,
+  `room_calls.go:294`, `:380`), and each stateless join JWT (`internal/rtc/livekit.go:74-99`, up
+  to 15 min) is scoped to that one room and one peer identity with `roomJoin: true` and
+  `roomCreate: false`. LiveKit **must** run with `room.auto_create: false` so a replayed join JWT
+  cannot recreate a deleted room, and every principal revocation retires the old media room via
+  `DeleteRoom` and advances the epoch before acknowledging or reminting surviving seats (§6).
+  Identities are peer IDs, never an org or email.
 - Ringing: the call push goes to the external member's own subscriptions under their org
   (`ListPushRecipients` joins on the member row's org).
 
@@ -315,9 +386,9 @@ Matrix federation was, retired in 2026-10) and is out of scope. Staging has one 
 | # | PR | Size |
 |---|---|---|
 | 1 | **KyIdentity-server**: org setting, plan default, portal toggle, `external_contact` in the org snapshot and `/api/suite/orgs` | S, ~1 day |
-| 2 | **KyMessages-Native server**: migration (`contact_requests`, `tenant_directory.external_contact`, global cross-org room key, `call_seats` and `pending_call_evictions` `principal_tenant_id` backfilled from `tenant_id`, the `LOWER(email)` expression index, no other column changes to existing rows); contact routes and limits; membership-based room reads; the `call` room kind (A); E2EE query, claim and mail across orgs; lifecycle (erasure re-home, purge, suspension, policy off); push. Tests: the cross-org matrix rewritten so every refusal in §1 still holds **without** an accepted contact and opens **only** with one, each with a revert proof; policy off, block, cooldown, recipient and source-org limits, and neutral-answer timing; the §12 revocation, erasure and purge tests; SQLite and PostgreSQL; golden unchanged | L, ~3-4 days (A); about a day more for B |
+| 2 | **KyMessages-Native server**: migration (`contact_request_receipts`, `contact_request_deliveries`, `contact_cooldowns`, `cross_org_contacts`, `contact_blocks`, `tenant_directory.external_contact`, global cross-org room key, `call_seats` and `pending_call_evictions` `principal_tenant_id` backfilled from `tenant_id` plus session-delete trigger update, the `LOWER(email)` expression index, no other column changes to existing rows); contact routes and bounded limits; membership-based room reads; the `call` room kind (A); E2EE query, claim and mail across orgs; SFU `DeleteRoom`/epoch retirement on every principal revocation; lifecycle (erasure re-home, purge, suspension, policy off); push. Tests: the cross-org matrix rewritten so every refusal in §1 still holds **without** an accepted contact and opens **only** with one, each with a revert proof; policy off, block, cooldown, recipient and source-org bounded limits, outgoing-list neutrality, 30-day expiry regression, and neutral-answer timing; the §12 revocation, SFU replay, erasure and purge tests; SQLite and PostgreSQL; golden unchanged | L, ~3-4 days (A); about a day more for B |
 | 3 | **KyMessages-Native web**: add contact by email, requests list, External badge and org name, per-user org verification in the crypto client, read-only state; web/dist rebuilt | M, ~2 days |
-| — | Staging: two one-person `.test` orgs in `eu-central-1`, request, accept, message, call in Chrome and Safari | 0.5 day |
+| — | Staging: two one-person `.test` orgs in `eu-central-1`, request, accept, verify message/attachment routes answer `403 call_only_room` (A) — or send a message if B is chosen — and call in Chrome and Safari; verify LiveKit runs with `room.auto_create: false` | 0.5 day |
 
 About 7 worker-days for A (8 with B), three PRs, before Android. Startup in multi mode stays refused until the
 tenancy spec's last gate; this work rides the same gate.
@@ -355,46 +426,93 @@ Each fails with its guard reverted:
    same holds after **Leave** by either side (fails with the `left` status change reverted).
 1b. Leave by the owner re-homes the room and its call rows to the remaining member's org, and a
    later org purge of the leaver's org keeps the room and the other member's rows. A new request
-   after Leave reuses the DM, and the re-joined member gets no room key minted before the
-   re-join. When both leave, the DM is deleted and a fresh accept makes a new one.
-2. A request's answer is identical (status, body, headers, limit spent) for a match, a miss,
-   a duplicated address, policy off, another home region, a block, a cooldown and a hit
-   recipient or source-org limit. One requester sending 100 matching addresses and another
-   sending 100 non-matching ones reach the pending cap at the same request with the same
-   answer, and see identical outgoing lists.
-2a. Limits: 20 accounts of one org (and 20 of different orgs) all request one recipient: the
-   recipient sees at most 10 new and 50 pending, never more than the newest 50; each requester
-   still sees the neutral `202`; stored rows stay within the caps (fails with each aggregate
-   check reverted).
-2b. Email lookup: with two active accounts on one address (differing case) the request is a
-   dummy and neither is notified; the query plan uses the `LOWER(email)` index on both backends.
+   after Leave reuses the DM (under B, the re-joined member gets no room key minted before the
+   re-join). When both leave, the DM is deleted and a fresh accept makes a new one.
+2. Neutrality: within source-side caps, a request's answer is identical (`202`, body, headers,
+   daily spend) for a match, a miss, a duplicated address, policy off, another home region, a
+   block, a cooldown, a hit recipient limit (`10/day`, `50` pending) and a hit
+   source-org-to-recipient-org limit (`5/day`). One requester sending 100 matching addresses and
+   another sending 100 non-matching ones both receive `202` on requests 1–100, hit `429` at
+   request 101 before target lookup with zero rows inserted, and see identical outgoing "Sent"
+   lists.
+2a. Bounded storage and aggregate limits: 20 accounts of one org (and 20 accounts across different
+   orgs) request one recipient: `contact_request_deliveries` for that recipient stays at most 10
+   new/day and 50 rows total; over-limit target requests insert zero delivery rows and still
+   return neutral `202`. Across a source org, requests past 200/day or 1,000 pending rows in
+   `contact_request_receipts` return `429` before target lookup and insert zero rows in either
+   table; resends to an already-pending address deduplicate on `(from_user, email_hmac)`. Total
+   stored rows in `contact_request_receipts`, `contact_request_deliveries`, `contact_cooldowns`
+   and daily counters stay strictly within every cap (fails with each cap or dedupe guard
+   reverted).
+2b. Email lookup: with two active accounts on one address (differing case) no delivery row is
+   inserted, neither is notified and only the requester receipt is kept; the query plan uses the
+   `LOWER(email)` index on both backends.
 2c. Regions: two orgs of one install with different `home_region` get the neutral answer; a
    live contact is refused if either org's region differs at use time.
-3. After accept, the two can message and call; a third user in either org sees nothing.
+2d. **Outgoing-list neutrality across policy-off, erasure and purge**: requester U1 (org A) sends
+   pending requests to an eligible user in org B, an eligible user in org C, an eligible user in
+   org D, and a non-existent address. Then org B turns `external_contact` off, the user in org C
+   is erased (`user.erased`), and org D is deleted and purged. Afterward, org B, the erased user
+   in org C and purged org D have zero `contact_request_deliveries` rows (and zero rows naming
+   them in any contact table), while U1's outgoing "Sent" list still shows all 4 addresses
+   identically and U1's pending receipt count remains 4 (fails if policy-off, erasure or purge
+   deletes or alters another org's `contact_request_receipts`).
+2e. **30-day expiry regression**: advance the clock past 30 days and run the daily sweep: expired
+   rows in `contact_request_receipts`, `contact_request_deliveries` and `contact_cooldowns` are
+   deleted, while an accepted `cross_org_contacts` row (still passing `LiveCrossOrgContact`, key
+   query and call join), a `left` row and a `contact_blocks` row all survive intact (fails if the
+   sweep deletes durable contacts or blocks, or if `LiveCrossOrgContact` depends on a 30-day
+   request row).
+3a. **Option A (call-only room, launch)**: after accept, the two can exchange keys, send to-device
+   mail and complete an E2EE call; every message and attachment route in that room answers
+   `403 call_only_room` and creates no message or attachment row; a third user in either org sees
+   nothing.
+3b. **Option B only (if chosen)**: after accept, the two can also send encrypted messages and
+   attachments in the DM (charged to the sender's/uploader's org); a third user in either org sees
+   nothing.
 4. Key query lists the external user under their own org; a client given the same keys under
    another org refuses them.
-5. Policy off, block, suspension and erasure each end the call and the room's writability for
-   the affected side, and leave the other side's rows.
+5. Policy off, block, suspension and erasure each end the call (and, under B, the room's message
+   writability) for the affected side, and leave the other side's rows.
 5a. **Call-seat fences**, on SQLite and PostgreSQL, each failing with its guard reverted, with
    an external member A (org X) in a room owned by org Y: A joins (seat has `tenant_id` Y,
    `principal_tenant_id` X); then, in turn, A's logout, A's session expiry, suspension of X,
-   suspension of Y, offboarding or erasure of A, block, policy off, and eviction by the owner.
-   After each, A's seat is gone, `pending_call_evictions` holds the cleanup, a new seat is
-   refused, and the other party's seat survives where the case is not about them.
-5b. **JWT replay**: after each case in 5a, the SFU token minted for A's seat is no longer
-   usable (the participant is removed and a reconnect with the same token fails), and a token
-   copied to another session or peer ID is refused.
+   suspension of Y, offboarding or erasure of A, block, policy off, Leave, and eviction by the
+   owner. After each, A's seat is gone, `pending_call_evictions` holds the cleanup with both
+   `tenant_id` and `principal_tenant_id`, `PutCallSeat` refuses new SFU credentials with
+   `ErrCallCleanupPending` for both orgs until cleanup drains, a new seat for A is refused, and
+   where `LiveCrossOrgContact` still holds (A's single-session logout/expiry or owner eviction)
+   the other party's seat survives by reminting on the new epoch after `DeleteRoom` (while cases
+   that end `LiveCrossOrgContact` — block, policy off, Leave, suspension, offboarding/erasure —
+   end the 1:1 cross-org call and keep the unaffected party's room rows).
+5b. **SFU room/epoch retirement and JWT replay (implementable against a fake SFU)**: run against
+   an `httptest` fake LiveKit SFU enforcing `room.auto_create: false` (tracks live rooms created
+   by `CreateRoom`, removes them on `DeleteRoom`, verifies HS256 JWT signature, `exp`, `sub` and
+   `video.room`, and rejects joins to deleted/nonexistent rooms or mismatched claims). After each
+   revocation case in 5a: (i) the server calls `DeleteRoom` (not merely `RemoveParticipant`) on
+   A's issued `livekit_room` (`ky_<call_id>_e<old>`) and advances `call_sessions.epoch` and
+   `livekit_room` (or ends the call) before acknowledging; if `DeleteRoom` returns 503, the
+   revocation does not acknowledge and `PutCallSeat` refuses new SFU seats for both `tenant_id`
+   and `principal_tenant_id`; (ii) replaying A's previously minted JWT against the fake SFU after
+   `DeleteRoom` fails because the old room no longer exists (`auto_create: false`), and replaying
+   it against the new-epoch room fails because `video.room` names the old epoch; (iii) where a
+   surviving authorized seat remains (e.g. session replacement), it is reminted only on the new
+   epoch after `DeleteRoom` succeeds; (iv) on the KyMessages server, presenting A's peer ID or
+   call signals from a different session (`session_hash` mismatch) or copying a seat/token to
+   another session or peer ID is refused (`joinOwned`, `PutCallSeat`, `handleOwnedFrame`). Fails
+   if `DeleteRoom` is replaced by `RemoveParticipant`, epoch advance is reverted, or
+   `principal_tenant_id` cleanup gating is reverted.
 5c. The stale-owner and epoch fences still hold with a cross-org seat: a seat cannot be issued
    under an expired lease or an old epoch, and the cleanup sweep neither drops a live
    cross-org seat nor keeps a revoked one.
-6. Org purge removes the org's messages, seats and objects from shared rooms and re-homes the
-   room with its call rows (no lease or call session left under the purged org); the other
-   org's objects stay under its own prefix, and a call join afterwards works.
-6a. **`contact_requests` erasure and purge**: after `user.erased` for either side, no row has
-   that user in `from_user` or `to_user`, hashed and sealed address included. After org purge, no
-   row has the org in `from_org` or `to_org`, dummy rows and rows other orgs sent to it
-   included, and `TestOrgPurgeClearsEveryErasureWorkflowTable` lists the table. Both fail with
-   the second column's delete reverted.
-6b. In a call-only room (A) every message or attachment route answers `403 call_only_room`
-   and no message or object row exists.
+6. Org purge removes the org's seats (and, under B, messages and objects) from shared rooms and
+   re-homes the room with its call rows (no lease or call session left under the purged org);
+   under B the other org's objects stay under its own prefix, and a call join afterwards works.
+6a. **Contact-table erasure and purge**: after `user.erased` for U, zero rows reference U in
+   `contact_request_receipts.from_user` or on either side of `contact_request_deliveries`,
+   `contact_cooldowns`, `cross_org_contacts` and `contact_blocks` (while other users' target-free
+   `contact_request_receipts` stay intact per 2d). After org purge for X, zero rows reference X in
+   `contact_request_receipts.from_org` or on either side of the other four tables, and
+   `TestOrgPurgeClearsEveryErasureWorkflowTable` lists all five tables. Both fail with any
+   second-column delete reverted.
 7. `TestSingleTenantGolden` byte-identical; same-org rooms unchanged.
