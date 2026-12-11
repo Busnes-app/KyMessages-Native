@@ -1,6 +1,6 @@
 # Incoming-call push ringing for Chat Android
 
-Status: draft for owner approval, 11 Dec 2026. Revised for council rounds 1, 2 and 3.
+Status: draft for owner approval, 11 Dec 2026. Revised for council rounds 1–4.
 **No code until the owner approves.**
 
 Owner, 11 Dec: "I want push ringing added to the Android app. Once all the Android Apps are
@@ -94,8 +94,8 @@ Calls, as kypost-android does.
 - **New table `native_push_targets`.**
   - Columns: `id`, `principal_tenant_id` (the user's own org, `users.org_id`), `user_id`,
     `session_token_hash` (UNIQUE, references `sessions` ON DELETE CASCADE), `transport`,
-    `token_sealed`, `p256dh`, `auth_sealed`, `capabilities`, `created_at`, `updated_at`,
-    `last_ok_at`.
+    `token_sealed`, `p256dh`, `auth_sealed`, `capabilities`, `generation`, `created_at`,
+    `updated_at`, `last_ok_at`.
   - One row per session, so the target never outlives its session.
 - **Sealed at rest with the same sealer as #114** (`internal/store/push_seal.go`, open). That
   is AES-256-GCM under `crypto.DeriveKey(KY_ENCRYPTION_KEY, label)`.
@@ -105,7 +105,14 @@ Calls, as kypost-android does.
   - Writes are refused when there is no key. Never plaintext. This build depends on #114.
 - **Rotation.** The app calls `PUT` again on every new FCM token (`onNewToken`) or UnifiedPush
   endpoint (`onNewEndpoint`), and once after each start or unlock if what it last registered
-  differs. The upsert replaces the row.
+  differs. The upsert replaces the row and increments `generation`.
+- **Generation-fenced sender writes.**
+  - A sender reads `(id, generation)` together with the token it sends to.
+  - Removing the target after FCM `UNREGISTERED` or a UnifiedPush 404/410 is
+    `DELETE ... WHERE id=? AND generation=?`.
+  - Recording success is `UPDATE ... SET last_ok_at=now WHERE id=? AND generation=?`.
+  - So a send to an old token that fails after a rotation can't delete or touch the newly
+    registered target.
 - **A target is live only while its session would authenticate.**
   - Before every send and every claim, the server runs the same acceptance check the bearer
     middleware uses: not revoked (`session_revocations`), not expired, and the user and org
@@ -123,7 +130,7 @@ Calls, as kypost-android does.
 | 401 Tier 2 (other 401) | The 401 itself deleted the target (above). | As sign-out, except keyring stores stay until re-auth (#422 Tier 2). | Yes |
 | 401 Tier 3 (`session_expired`) | The 401 deleted the target. | Keeps its stores. After re-auth, the new session registers again. | Yes, until re-auth |
 | Device removal (SSO back-channel logout, `deleteGrants`) | Revocation cascades. | Its next request gets Tier 1. | Yes |
-| Uninstall or a dead token | FCM `UNREGISTERED`, or a UnifiedPush 404/410, deletes the row (the KyPost rule). | n/a | n/a |
+| Uninstall or a dead token | FCM `UNREGISTERED`, or a UnifiedPush 404/410, deletes the row if its `generation` is unchanged (the KyPost rule, fenced). | n/a | n/a |
 
 ### 4.3 Rings: fenced creation, sending and ending
 
@@ -416,23 +423,39 @@ that may be cold.
    - **One actor acts.** All ring side effects run on one in-process `RingController` actor
      (a serial dispatcher, like `KeyringLifecycle`). Inside one process no two handlers act at
      once, and the durable state below covers process death.
+   - **Holder identity:** `(owner, task_gen)`.
+     - `owner` is this process's random start id.
+     - `task_gen` increases with each task the actor starts. The actor knows which of its own
+       `task_gen`s are still running.
    - **Wake states:**
-     - `processing(lease_until, owner)`: `owner` is this process's random start id;
+     - `processing(lease_until, owner, task_gen)`;
      - `retry(after)`;
      - terminal `done(rang|stopped|ignored)`.
-   - **Take:** a compare-and-set into `processing` from absent, from `retry` past its time, or
-     from `processing` whose lease has expired **and** whose owner is not this process (a dead
-     process).
-     - The holder renews the lease every 10 s while it works, with
-       `WHERE owner=<me> AND lease_until>now`.
+   - **Take:** a compare-and-set into `processing` with a new `(owner, task_gen)`, from any of:
+     - absent;
+     - `retry` past its time;
+     - `processing` whose lease has expired and whose holder is gone. Gone means another
+       `owner` (a dead process), or this `owner` with a `task_gen` the actor no longer runs (an
+       ended or crashed task). This is how the same process retakes its own expired wake.
+     - The holder renews the lease every 10 s while it works, and every write is fenced with
+       `WHERE owner=<me> AND task_gen=<mine>`.
      - A holder whose renewal fails stops before its next side effect.
      - Concurrent replays can't both act.
    - **Transient failure** (network or 5xx on the claim): `processing` → `retry(after)`, with
      up to 3 attempts inside the ring window. Then it becomes terminal `ignored`, with no ring
      and no missed-call notice.
-   - **Ring reservation.** Before any side effect, the holder atomically reserves the ring with
-     `INSERT INTO ring_slots(ring_id, state='reserved', owner) ON CONFLICT DO NOTHING`. Only
-     the reserver acts. Every later wake for that `ring_id` only drives the slot to `ended`.
+   - **Ring reservation.**
+     - A `ring_slots` row holds `(ring_id, state reserved|ringing|ended, owner, task_gen,
+       lease_until, ring_expires_at, ended_at)`.
+     - Before any side effect, the holder reserves the ring with `INSERT ... ON CONFLICT DO
+       NOTHING`. Only the reserver acts. Every later wake for that `ring_id` only drives the
+       slot to `ended`.
+     - **Stale-slot transfer:** a `reserved` or `ringing` slot whose lease has expired and whose
+       holder is gone (the same rule as wakes) moves to a new holder by compare-and-set on
+       `(owner, task_gen)`. The new holder first compensates: it cancels the notification by
+       tag and disconnects any leftover Telecom scope. It then re-claims the wake, and rings
+       again only if the ring is still current. So neither a crashed task nor a dead process
+       can suppress a valid ring for good.
    - **Idempotent side effects:**
      - **Notification:** tag = `ring_id`, with a stable id stored in the slot. Posting again
        replaces it and never duplicates.
@@ -448,6 +471,12 @@ that may be cold.
      - `rang`, with the slot `ringing`, once both side effects succeeded;
      - `stopped`, with the slot `ended`, once teardown finished;
      - `ignored` for DENIED, UNKNOWN or a final state.
+   - **Purge** (a pass on every wake and at app start):
+     - wake rows 24 h after they reach a terminal state;
+     - `ended` slots 24 h after `ended_at`;
+     - `reserved` or `ringing` slots whose holder is gone and whose `ring_expires_at` is more
+       than 60 s past, after cancelling their notification by tag.
+     - Both tables are bounded by the ring traffic of one day.
 2. Load the stored account from `SessionStore`. Its Keystore key does not require an unlocked
    device, so this works on a locked phone.
 3. **Hosted keyring account:** pass `RingWake(wakeId)` to `KeyringLifecycle` (§5.4).
@@ -621,6 +650,9 @@ that may be cold.
 - **Lifecycle:** decline; answered elsewhere ends only that user's rings; timeout.
 - **Claims:** claim from another session gives 404; repeated same-session claims are
   idempotent.
+- **Target generation:** a send to the old token that returns `UNREGISTERED` after a
+  concurrent rotation leaves the new target and its `last_ok_at` untouched (revert proof
+  without the generation guard).
 - **401 tiers:** each tier deletes the target, a later ring to that session is never sent, and
   a ringing device gets an end wake or its claim returns 404.
 
@@ -634,6 +666,12 @@ that may be cold.
   - concurrent replays act once;
   - a slow holder keeps its lease by renewing, so it is never retaken mid-work;
   - a dead process's wake is retaken, and its stale notification is cancelled first;
+  - the same process retakes its own expired wake once the earlier task has ended, and never
+    while that task is still running;
+  - a stale `reserved` or `ringing` slot (crashed task or dead process) is transferred by
+    compare-and-set, compensated, and rings again if the ring is still current;
+  - purge removes terminal wakes and `ended` slots after 24 h, and abandoned slots after their
+    ring window;
   - two wakes for one `ring_id` reserve one slot and make one `addCall`;
   - partial success (`addCall` without a notification, and the reverse) is compensated, then
     retried;
