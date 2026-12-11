@@ -121,11 +121,12 @@ func (sm *SessionManager) IssueDerivedSession(ctx context.Context, w http.Respon
 	now := sm.now()
 
 	sess := &store.Session{
-		TokenHash: tokenHash,
-		UserID:    user.ID,
-		UserAgent: r.UserAgent(),
-		IPAddress: ClientIP(r, sm.config.TrustedProxies),
-		CreatedAt: authenticatedAt,
+		TokenHash:   tokenHash,
+		UserID:      user.ID,
+		UserAgent:   r.UserAgent(),
+		IPAddress:   ClientIP(r, sm.config.TrustedProxies),
+		CreatedAt:   authenticatedAt,
+		SessionKind: store.SessionKindWeb,
 	}
 
 	var cookieExpires time.Time
@@ -199,11 +200,12 @@ func (sm *SessionManager) IssueNativeSession(ctx context.Context, r *http.Reques
 	now := sm.now()
 
 	sess := &store.Session{
-		TokenHash: tokenHash,
-		UserID:    user.ID,
-		UserAgent: r.UserAgent(),
-		IPAddress: ClientIP(r, sm.config.TrustedProxies),
-		CreatedAt: authenticatedAt,
+		TokenHash:   tokenHash,
+		UserID:      user.ID,
+		UserAgent:   r.UserAgent(),
+		IPAddress:   ClientIP(r, sm.config.TrustedProxies),
+		CreatedAt:   authenticatedAt,
+		SessionKind: store.SessionKindNative,
 	}
 
 	if sm.hosted {
@@ -310,11 +312,57 @@ func (sm *SessionManager) AuthenticateRequest(r *http.Request) (*store.User, *st
 
 	now := sm.now()
 	isNative := fromBearer && strings.HasPrefix(rawToken, NativeTokenPrefix)
-	if sm.hosted && !isNative && sess.HardExpiresAt.IsZero() {
+	if sm.hosted && sess.HardExpiresAt.IsZero() {
 		eff := sm.config.EffectiveForTenancy(config.TenancyConfig{Mode: config.TenancyMulti})
+		if isNative {
+			absTTL := eff.NativeSessionTTL
+			idleTTL := eff.NativeSessionIdleTTL
+			if idleTTL > 0 && sess.LastActiveAt != nil && !now.Before(sess.LastActiveAt.UTC().Add(idleTTL)) {
+				_ = sm.store.Sessions().ExpireSessionToken(r.Context(), tokenHash)
+				return nil, nil, store.ErrSessionExpired
+			}
+			hardExpires := sess.ExpiresAt.UTC()
+			if c := now.Add(absTTL); c.Before(hardExpires) {
+				hardExpires = c
+			}
+			if !sess.CreatedAt.IsZero() {
+				if c := sess.CreatedAt.UTC().Add(absTTL); c.Before(hardExpires) {
+					hardExpires = c
+				}
+			}
+			if !now.Before(hardExpires) {
+				_ = sm.store.Sessions().ExpireSessionToken(r.Context(), tokenHash)
+				return nil, nil, store.ErrSessionExpired
+			}
+			idleExpires := hardExpires
+			if idleTTL > 0 && idleTTL < absTTL {
+				if c := now.Add(idleTTL); c.Before(idleExpires) {
+					idleExpires = c
+				}
+			}
+			if err := sm.store.Sessions().ClampSessionCeiling(r.Context(), tokenHash, idleExpires, hardExpires, now, idleTTL, store.SessionKindNative); err != nil {
+				return nil, nil, err
+			}
+			sess.ExpiresAt = idleExpires
+			sess.HardExpiresAt = hardExpires
+			sess.IdleTTL = idleTTL
+			sess.SessionKind = store.SessionKindNative
+			t := now
+			sess.LastActiveAt = &t
+			return user, sess, nil
+		}
 		absTTL := eff.SessionTTL
 		idleTTL := eff.SessionIdleTTL
+		if sess.LastActiveAt != nil && !now.Before(sess.LastActiveAt.UTC().Add(idleTTL)) {
+			_ = sm.store.Sessions().ExpireSessionToken(r.Context(), tokenHash)
+			return nil, nil, store.ErrSessionExpired
+		}
 		hardExpires := now.Add(absTTL)
+		if sess.LastActiveAt != nil {
+			if c := sess.LastActiveAt.UTC().Add(absTTL); c.Before(hardExpires) {
+				hardExpires = c
+			}
+		}
 		if !sess.CreatedAt.IsZero() {
 			if c := sess.CreatedAt.UTC().Add(absTTL); c.Before(hardExpires) {
 				hardExpires = c
@@ -336,12 +384,13 @@ func (sm *SessionManager) AuthenticateRequest(r *http.Request) (*store.User, *st
 		if idleExpires.After(hardExpires) {
 			idleExpires = hardExpires
 		}
-		if err := sm.store.Sessions().ClampSessionCeiling(r.Context(), tokenHash, idleExpires, hardExpires, now, idleTTL); err != nil {
+		if err := sm.store.Sessions().ClampSessionCeiling(r.Context(), tokenHash, idleExpires, hardExpires, now, idleTTL, store.SessionKindWeb); err != nil {
 			return nil, nil, err
 		}
 		sess.ExpiresAt = idleExpires
 		sess.HardExpiresAt = hardExpires
 		sess.IdleTTL = idleTTL
+		sess.SessionKind = store.SessionKindWeb
 		t := now
 		sess.LastActiveAt = &t
 		return user, sess, nil

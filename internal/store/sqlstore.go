@@ -764,7 +764,7 @@ func (s *sessionStore) CreateSession(ctx context.Context, sess *Session, expecte
 		if idleSecs < 0 {
 			idleSecs = 0
 		}
-		_, err := tx.ExecContext(ctx, s.store.rebind(`INSERT INTO sessions (token_hash, user_id, user_agent, ip_address, created_at, expires_at, hard_expires_at, idle_ttl_secs, last_active_at, sso_sid, sso_issued_at, sso_generation, sso_issuer) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`), sess.TokenHash, sess.UserID, sess.UserAgent, sess.IPAddress, sess.CreatedAt, sess.ExpiresAt, hardExpires, idleSecs, lastActive, sess.SID, sess.IssuedAt, sess.Generation, sess.Issuer)
+		_, err := tx.ExecContext(ctx, s.store.rebind(`INSERT INTO sessions (token_hash, user_id, user_agent, ip_address, created_at, expires_at, hard_expires_at, idle_ttl_secs, last_active_at, session_kind, sso_sid, sso_issued_at, sso_generation, sso_issuer) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`), sess.TokenHash, sess.UserID, sess.UserAgent, sess.IPAddress, sess.CreatedAt, sess.ExpiresAt, hardExpires, idleSecs, lastActive, sess.SessionKind, sess.SID, sess.IssuedAt, sess.Generation, sess.Issuer)
 		return err
 	})
 }
@@ -822,7 +822,7 @@ func (u *userStore) revokePasswordGrants(ctx context.Context, tx *sql.Tx, userID
 
 func (s *sessionStore) GetSession(ctx context.Context, tokenHash string) (*Session, error) {
 	q := s.store.rebind(`
-SELECT token_hash, user_id, user_agent, ip_address, created_at, expires_at, hard_expires_at, idle_ttl_secs, last_active_at, sso_sid, sso_issued_at, sso_generation, sso_issuer, keyring_expected
+SELECT token_hash, user_id, user_agent, ip_address, created_at, expires_at, hard_expires_at, idle_ttl_secs, last_active_at, session_kind, sso_sid, sso_issued_at, sso_generation, sso_issuer, keyring_expected
 FROM sessions WHERE token_hash = ?
 `)
 	var sess Session
@@ -830,7 +830,7 @@ FROM sessions WHERE token_hash = ?
 	var idleSecs int64
 	err := s.store.db.QueryRowContext(ctx, q, tokenHash).Scan(
 		&sess.TokenHash, &sess.UserID, &sess.UserAgent, &sess.IPAddress,
-		&sess.CreatedAt, &sess.ExpiresAt, &hardExpires, &idleSecs, &lastActive,
+		&sess.CreatedAt, &sess.ExpiresAt, &hardExpires, &idleSecs, &lastActive, &sess.SessionKind,
 		&sess.SID, &sess.IssuedAt, &sess.Generation, &sess.Issuer, &sess.KeyringState,
 	)
 	now := s.store.now()
@@ -908,7 +908,7 @@ WHERE token_hash = $3
 	return tx.Commit()
 }
 
-func (s *sessionStore) ClampSessionCeiling(ctx context.Context, tokenHash string, expiresAt, hardExpiresAt, activeAt time.Time, idleTTL time.Duration) error {
+func (s *sessionStore) ClampSessionCeiling(ctx context.Context, tokenHash string, expiresAt, hardExpiresAt, activeAt time.Time, idleTTL time.Duration, kind string) error {
 	idleSecs := int64(idleTTL / time.Second)
 	if idleSecs < 0 {
 		idleSecs = 0
@@ -925,9 +925,10 @@ UPDATE sessions
 SET expires_at = LEAST(expires_at, $1::timestamptz),
     hard_expires_at = LEAST(expires_at, $2::timestamptz),
     idle_ttl_secs = $3,
-    last_active_at = $4
-WHERE token_hash = $5 AND hard_expires_at IS NULL
-`, next, hard, idleSecs, act, tokenHash)
+    last_active_at = $4,
+    session_kind = $5
+WHERE token_hash = $6 AND hard_expires_at IS NULL
+`, next, hard, idleSecs, act, kind, tokenHash)
 		return err
 	}
 	tx, err := s.store.db.BeginTx(ctx, nil)
@@ -954,7 +955,7 @@ WHERE token_hash = $5 AND hard_expires_at IS NULL
 	if next.After(hard) {
 		next = hard
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET expires_at = ?, hard_expires_at = ?, idle_ttl_secs = ?, last_active_at = ? WHERE token_hash = ? AND hard_expires_at IS NULL`, next, hard, idleSecs, act, tokenHash); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET expires_at = ?, hard_expires_at = ?, idle_ttl_secs = ?, last_active_at = ?, session_kind = ? WHERE token_hash = ? AND hard_expires_at IS NULL`, next, hard, idleSecs, act, kind, tokenHash); err != nil {
 		return err
 	}
 	return tx.Commit()

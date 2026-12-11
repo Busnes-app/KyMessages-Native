@@ -9,6 +9,7 @@ import (
 
 	"github.com/Busnes-app/ky_server_base/internal/auth"
 	"github.com/Busnes-app/ky_server_base/internal/chat"
+	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/store"
 	"github.com/coder/websocket"
 )
@@ -139,6 +140,21 @@ func chatCredentialValid(ctx context.Context, st store.Store, hosted bool, now t
 	}
 	if sess.UserID != userID {
 		return false, nil
+	}
+	if hosted && sess.HardExpiresAt.IsZero() && sess.SessionKind != store.SessionKindNative {
+		if sess.LastActiveAt != nil && !now.Before(sess.LastActiveAt.UTC().Add(config.HostedWebSessionIdleTTL)) {
+			return false, nil
+		}
+		if !sess.CreatedAt.IsZero() && !now.Before(sess.CreatedAt.UTC().Add(config.HostedWebSessionMaxTTL)) {
+			return false, nil
+		}
+		if sess.LastActiveAt != nil && !now.Before(sess.LastActiveAt.UTC().Add(config.HostedWebSessionMaxTTL)) {
+			return false, nil
+		}
+		if sess.CreatedAt.IsZero() && sess.ExpiresAt.UTC().Sub(now) > config.HostedWebSessionMaxTTL &&
+			!now.Before(sess.ExpiresAt.UTC().Add(config.HostedWebSessionMaxTTL-config.SingleTenantSessionTTL)) {
+			return false, nil
+		}
 	}
 	user, err := st.Users().GetUserByID(ctx, userID)
 	if errors.Is(err, store.ErrNotFound) {

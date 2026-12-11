@@ -427,8 +427,8 @@ type SessionStore interface {
 	GetSession(ctx context.Context, tokenHash string) (*Session, error)
 	// TouchSession slides a session's idle expiry forward (never past its hard cap) and records activity.
 	TouchSession(ctx context.Context, tokenHash string, expiresAt, activeAt time.Time) error
-	// ClampSessionCeiling persists idle and hard expiry ceilings onto a legacy session whose hard_expires_at is NULL.
-	ClampSessionCeiling(ctx context.Context, tokenHash string, expiresAt, hardExpiresAt, activeAt time.Time, idleTTL time.Duration) error
+	// ClampSessionCeiling persists idle and hard expiry ceilings and session kind onto a legacy session whose hard_expires_at is NULL.
+	ClampSessionCeiling(ctx context.Context, tokenHash string, expiresAt, hardExpiresAt, activeAt time.Time, idleTTL time.Duration, kind string) error
 	// ExpireSessionToken deletes a session and records a 100-day expired tombstone so callers see ErrSessionExpired.
 	ExpireSessionToken(ctx context.Context, tokenHash string) error
 	// SetKeyringBinding records the keyring state of a sign-in (sessions.keyring_expected) and

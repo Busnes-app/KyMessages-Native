@@ -179,15 +179,38 @@ func TestLegacyHostedSessionUpgradeAndWS(t *testing.T) {
 		srv.ServeHTTP(rec, req)
 		return rec
 	}
+	bearerCall := func(rawTok string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/rooms", nil)
+		req.Header.Set("Authorization", "Bearer "+rawTok)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
 
-	// Case A: legacy 7-day session presented once at t0, then left idle -> expires at +8h for both HTTP and WS.
+	// Case A0: untouched legacy browser session with migration baseline last_active_at=t0 ->
+	// fails at +8h on both WS and HTTP without ever having been presented before.
+	rawUntouched := crypto.RandomHex(32)
+	hashUntouched := crypto.SHA256Hex([]byte(rawUntouched))
+	baseline := t0
+	if err := st.Sessions().CreateSession(ctx, &store.Session{
+		TokenHash:    hashUntouched,
+		UserID:       user.ID,
+		CreatedAt:    t0,
+		ExpiresAt:    t0.Add(7 * 24 * time.Hour),
+		LastActiveAt: &baseline,
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case A: legacy 7-day browser session presented once at t0, then left idle -> expires at +8h for both HTTP and WS.
 	rawIdle := crypto.RandomHex(32)
 	hashIdle := crypto.SHA256Hex([]byte(rawIdle))
 	if err := st.Sessions().CreateSession(ctx, &store.Session{
-		TokenHash: hashIdle,
-		UserID:    user.ID,
-		CreatedAt: t0,
-		ExpiresAt: t0.Add(7 * 24 * time.Hour),
+		TokenHash:    hashIdle,
+		UserID:       user.ID,
+		CreatedAt:    t0,
+		ExpiresAt:    t0.Add(7 * 24 * time.Hour),
+		LastActiveAt: &baseline,
 	}, ""); err != nil {
 		t.Fatal(err)
 	}
@@ -198,18 +221,19 @@ func TestLegacyHostedSessionUpgradeAndWS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if persisted.IdleTTL != 8*time.Hour || !persisted.HardExpiresAt.UTC().Equal(t0.Add(24*time.Hour)) || !persisted.ExpiresAt.UTC().Equal(t0.Add(8*time.Hour)) {
-		t.Fatalf("legacy session ceilings not persisted: idle=%v exp=%v hard=%v", persisted.IdleTTL, persisted.ExpiresAt, persisted.HardExpiresAt)
+	if persisted.SessionKind != store.SessionKindWeb || persisted.IdleTTL != 8*time.Hour || !persisted.HardExpiresAt.UTC().Equal(t0.Add(24*time.Hour)) || !persisted.ExpiresAt.UTC().Equal(t0.Add(8*time.Hour)) {
+		t.Fatalf("legacy session ceilings not persisted: kind=%q idle=%v exp=%v hard=%v", persisted.SessionKind, persisted.IdleTTL, persisted.ExpiresAt, persisted.HardExpiresAt)
 	}
 
-	// Case B: legacy 7-day session with an already-open WebSocket + active HTTP sliding every 4 h -> WS drops at +24h exact (never survives to 7d).
+	// Case B: legacy 7-day browser session with an already-open WebSocket + active HTTP sliding every 4 h -> WS drops at +24h exact (never survives to 7d).
 	rawWS := crypto.RandomHex(32)
 	hashWS := crypto.SHA256Hex([]byte(rawWS))
 	if err := st.Sessions().CreateSession(ctx, &store.Session{
-		TokenHash: hashWS,
-		UserID:    user.ID,
-		CreatedAt: t0,
-		ExpiresAt: t0.Add(7 * 24 * time.Hour),
+		TokenHash:    hashWS,
+		UserID:       user.ID,
+		CreatedAt:    t0,
+		ExpiresAt:    t0.Add(7 * 24 * time.Hour),
+		LastActiveAt: &baseline,
 	}, ""); err != nil {
 		t.Fatal(err)
 	}
@@ -217,8 +241,28 @@ func TestLegacyHostedSessionUpgradeAndWS(t *testing.T) {
 		t.Fatalf("legacy ws initial HTTP = %d %s", rec.Code, rec.Body.String())
 	}
 
-	// Advance +8h: untouched idle session fails both WS and HTTP.
+	// Case C: pre-migration native kyn_ session (7-day expiry, migration baseline t0) ->
+	// retains its full 7-day lifetime across migration, even if first used after 3 days.
+	rawNative := auth.NativeTokenPrefix + crypto.RandomHex(32)
+	hashNative := crypto.SHA256Hex([]byte(rawNative))
+	if err := st.Sessions().CreateSession(ctx, &store.Session{
+		TokenHash:    hashNative,
+		UserID:       user.ID,
+		CreatedAt:    t0,
+		ExpiresAt:    t0.Add(7 * 24 * time.Hour),
+		LastActiveAt: &baseline,
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Advance +8h: both untouched and presented-once idle browser sessions fail on WS and HTTP.
 	now = t0.Add(8 * time.Hour)
+	if ok, err := srv.chatSessionCheck(ctx, user.ID, hashUntouched); err != nil || ok {
+		t.Fatalf("legacy untouched browser WS at +8h: ok=%v err=%v, want false", ok, err)
+	}
+	if rec := cookieCall(rawUntouched); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("legacy untouched browser HTTP at +8h = %d, want 401", rec.Code)
+	}
 	if ok, err := srv.chatSessionCheck(ctx, user.ID, hashIdle); err != nil || ok {
 		t.Fatalf("legacy idle WS at +8h: ok=%v err=%v, want false", ok, err)
 	}
@@ -245,5 +289,33 @@ func TestLegacyHostedSessionUpgradeAndWS(t *testing.T) {
 	}
 	if rec := cookieCall(rawWS); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("legacy active HTTP at +24h = %d, want 401", rec.Code)
+	}
+
+	// Case C: at +3d (well past browser 8h/24h caps), the pre-migration native session is still
+	// accepted, upgrades to session_kind='native', keeps its 7-day hard expiry, and expires at +7d.
+	now = t0.Add(3 * 24 * time.Hour)
+	if rec := bearerCall(rawNative); rec.Code != http.StatusOK {
+		t.Fatalf("legacy native HTTP at +3d = %d %s, want 200", rec.Code, rec.Body.String())
+	}
+	persistedNative, err := st.Sessions().GetSession(ctx, hashNative)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persistedNative.SessionKind != store.SessionKindNative || !persistedNative.HardExpiresAt.UTC().Equal(t0.Add(7*24*time.Hour)) {
+		t.Fatalf("legacy native session not preserved: kind=%q exp=%v hard=%v", persistedNative.SessionKind, persistedNative.ExpiresAt, persistedNative.HardExpiresAt)
+	}
+	if ok, err := srv.chatSessionCheck(ctx, user.ID, hashNative); err != nil || !ok {
+		t.Fatalf("legacy native WS at +3d: ok=%v err=%v, want true", ok, err)
+	}
+	now = t0.Add(6 * 24 * time.Hour)
+	if ok, err := srv.chatSessionCheck(ctx, user.ID, hashNative); err != nil || !ok {
+		t.Fatalf("legacy native WS at +6d: ok=%v err=%v, want true", ok, err)
+	}
+	now = t0.Add(7 * 24 * time.Hour)
+	if ok, err := srv.chatSessionCheck(ctx, user.ID, hashNative); err != nil || ok {
+		t.Fatalf("legacy native WS at +7d: ok=%v err=%v, want false", ok, err)
+	}
+	if rec := bearerCall(rawNative); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("legacy native HTTP at +7d = %d, want 401", rec.Code)
 	}
 }

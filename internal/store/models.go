@@ -37,6 +37,13 @@ type SSOSession struct {
 	Generation int64  `json:"-"`
 }
 
+// Session kinds distinguish browser cookie sessions from native Bearer sessions.
+// Pre-migration rows have an empty SessionKind until first authenticated use.
+const (
+	SessionKindWeb    = "web"
+	SessionKindNative = "native"
+)
+
 type Session struct {
 	SSOSession
 	// KeyringState is what the callback recorded about the keyring handoff: 0 none, 1 expected
@@ -54,8 +61,10 @@ type Session struct {
 	HardExpiresAt time.Time `json:"-"`
 	// IdleTTL is the sliding idle window for hosted sessions (zero when non-sliding).
 	IdleTTL time.Duration `json:"-"`
-	// LastActiveAt records the most recent authenticated request for sliding sessions.
+	// LastActiveAt records the most recent authenticated request (or migration baseline) for sliding sessions.
 	LastActiveAt *time.Time `json:"-"`
+	// SessionKind records SessionKindWeb or SessionKindNative (empty for pre-migration rows).
+	SessionKind string `json:"-"`
 }
 
 type MFAChallenge struct {
