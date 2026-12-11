@@ -36,8 +36,11 @@ admits them to the SFU. It does **not** need persistent text or files. Two optio
 
 - **A. Call-only room (recommended for launch).** An encrypted two-member room of a new kind
   `call`: key exchange, to-device mail and calls work; message and attachment routes answer
-  `403 call_only_room`, and nothing is stored but the room, two member rows and call rows. It
-  is what "a test call should work across orgs" needs.
+  `403 call_only_room`, and nothing is stored but the room, two member rows and call rows.
+  Generic room-membership routes (add member, remove member, role changes — `chat_handlers.go:500`,
+  `:581`) reject `call` rooms just as they reject `dm` rooms, and the store enforces the
+  two-member pair-key invariant so membership can change **only** through the transactional Accept
+  and Leave workflows (§3.4). It is what "a test call should work across orgs" needs.
 - **B. Cross-org DMs with text and files (later).** The same room kind as a normal DM. It adds
   cross-org message and attachment storage, S3 prefixes and quota (§6), and is a separate
   decision.
@@ -75,18 +78,24 @@ export-only sessions refused as today).
   miss) and run before reading any target, exceeding any of them returns `429` without looking up
   the address or inserting any row — strictly bounding storage while revealing nothing about any
   target.
-- The server then lowercases the address and looks it up **only by exact match** in its own `users`
-  table: an active `user`-role account whose org is active, directory-ready, has the
-  requester's `home_region` and has external contact on. Same-org addresses take the normal DM
-  path. **`GetUserByEmail` is not usable as is**: it runs `LOWER(email) = LOWER(?)`
+- The server then lowercases the address and runs `FindExternalContactByEmail` against its own
+  `users` table. **`GetUserByEmail` is not usable as is**: it runs `LOWER(email) = LOWER(?)`
   (`internal/store/sqlstore.go:296-305`), and the only index is a plain one on `email`
   (`migrations/migrations.go:46`), so the lookup is a scan and nothing makes an address unique.
-  The build adds a new lookup, `FindExternalContactByEmail`, backed by a migration with an
-  expression index on `LOWER(email)` (SQLite and PostgreSQL both support it) and the query
-  written to use that exact expression. It reads `LIMIT 2` and **fails closed**: two or more
-  active matches count as no match (the neutral answer), so a duplicated address can never be
-  delivered to the wrong person. A unique index is not assumed, because existing rows may
-  already hold duplicates; the build PR reports whether production data allows one.
+  The build adds a migration with an expression index on `LOWER(email)` (SQLite and PostgreSQL
+  both support it) and writes `FindExternalContactByEmail` to use that exact expression in two
+  ordered steps:
+  1. **Duplicate detection first, before any eligibility filter:** query `LIMIT 2` across **all
+     active `user`-role accounts installation-wide** matching `LOWER(email) = LOWER(?)` (without
+     filtering by `home_region`, org status, directory readiness or `external_contact`). If zero
+     or **two or more** active accounts match installation-wide, treat it as no match (neutral
+     answer, no delivery). Thus a duplicated email can never resolve to the wrong account even
+     when only one of the two accounts is eligible. A unique index is not assumed, because
+     existing rows may already hold duplicates; the build PR reports whether production data
+     allows one.
+  2. **Eligibility check on the sole match:** only when step 1 returns exactly one active account
+     does the server check same-org (normal DM path) vs another active, directory-ready org with
+     the requester's `home_region` and `external_contact = true`.
 - Once past the source-side caps, the answer is always `202 {"status":"sent"}`: for a match, no
   match, a duplicate address, an org with external contact off, another home region, a blocked
   pair, a cooldown, an already-pending request, or a hit recipient (`10/day`, `50` pending) or
@@ -133,14 +142,17 @@ Stored in PostgreSQL like every multi-mode limit (tenancy M4):
 | New requests per source org | 200 a day and 1,000 pending receipts at once in `contact_request_receipts` across all its members (checked before target lookup; past either, returns `429` and inserts no row). Also 5 delivered a day to any one recipient org (checked after lookup; past it, inserts **no** `contact_request_deliveries` row, records only the requester's already-capped receipt, and returns the neutral `202`) |
 | New requests per recipient | 10 delivered a day and 50 pending rows in `contact_request_deliveries`, over all requesters. Past either, **no** `contact_request_deliveries` row is inserted; the requester still gets the neutral `202`, spends their daily limit, and stores only their own capped receipt in `contact_request_receipts`. Coordinated accounts cannot grow the recipient's table past 50 rows or push real requests out of the recipient's view |
 | Stored rows | Storage is hard-bounded by construction: `contact_request_receipts` holds at most 100 rows per requester and 1,000 per source org (`429` before insert once full; resends deduplicate); `contact_request_deliveries` holds at most 50 rows per recipient, 100 per requester and 1,000 per source org (over-limit target requests insert zero delivery rows); `contact_cooldowns` is bounded by delivered declines; daily counters prune after 24 h. The daily sweep deletes expired rows in batches |
-| Pending requests per recipient (list) | Shows the recipient's `contact_request_deliveries` rows (hard-capped at 50) |
+| Pending requests per recipient (list) | Shows only unexpired (`expires_at > <db now>`) `contact_request_deliveries` rows for the recipient (hard-capped at 50) |
 | Same pair after a decline | No new delivery for 30 days (`contact_cooldowns`); requester still sees neutral `202` and their receipt |
 | Block | Permanent in `contact_blocks` (exempt from 30-day expiry) until the blocker unblocks (or either user is erased / either org is purged). Deletes any `contact_request_deliveries` row between the pair (leaving any requester receipt untouched), ends any active call via SFU room and epoch retirement (§6, §8), leaves membership rows (under B the DM turns read-only and each side keeps existing history; under A calls are refused), and fails `LiveCrossOrgContact` (§5) |
 | Pending request lifetime | 30 days for pending/transient rows only (`contact_request_receipts`, `contact_request_deliveries`, `contact_cooldowns`), then deleted in batches by the daily sweep. **Durable consent in `cross_org_contacts` (`accepted` and `left`) and blocks in `contact_blocks` live in separate tables and are never expired by the 30-day sweep** |
 | Report | Block sends `contact.reported` to the staff audit log (requester's user and org IDs, no content) |
 
 The source-side limits (requester and source-org daily/pending caps) run before target lookup and
-return `429` identically for matches and misses without adding rows. After those pass, the
+return `429` identically for matches and misses without adding rows. Every live read, cap count,
+cooldown check and Accept on `contact_request_receipts`, `contact_request_deliveries` and
+`contact_cooldowns` filters `expires_at > <db now>` on the database clock, so expiry enforcement
+never waits for the daily sweep. After those pass, the
 recipient and source-org-to-recipient-org counters are read on every request, whatever the outcome
 (for a miss, against the same keys with a dummy recipient), so the requester's `202` response,
 daily spend and outgoing list are identical whether a target limit was hit or not (§12 test 2,
@@ -148,12 +160,20 @@ daily spend and outgoing list are identical whether a target limit was hit or no
 
 ### 3.4 Accepting
 
-Accept runs in one transaction: it deletes the `contact_request_deliveries` row and its matching
-`contact_request_receipts` row (by `receipt_id`), upserts durable consent in `cross_org_contacts`
-for the canonical pair `(min(a, b), max(a, b))` with `status = 'accepted'`, and creates (or
-reuses) the room. Its pair key is global for a cross-org pair (`x:<lower id>:<higher id>`, unique
-install-wide), so a second accept can't make a second room. (DM below means this room, whichever
-option §1 picks.) A requester may also cancel a pending entry from their Sent list: deleting the
+Accept runs in one transaction: it locks and consumes the `contact_request_deliveries` row **only
+when `expires_at > <db now>`** (database clock, never replica wall clock) — if expired, Accept
+rejects the request (`404` / `410`) and deletes the stale delivery without creating any contact,
+room or membership (and without touching other orgs' receipts). When unexpired, the same
+transaction deletes the delivery and its matching `contact_request_receipts` row (by `receipt_id`),
+upserts durable consent in `cross_org_contacts` for the canonical pair `(min(a, b), max(a, b))`
+with `status = 'accepted'`, and creates (or reuses) the room. Its pair key is global for a
+cross-org pair (`x:<lower id>:<higher id>`, unique install-wide), so a second accept can't make a
+second room. (DM below means this room, whichever option §1 picks.) Generic room-membership routes
+(add member, remove member, role changes — `chat_handlers.go:500`, `:581`) treat `call` rooms (and
+cross-org `dm` rooms under B) as immutable and reject them; the store also enforces the two-member
+pair-key invariant so membership of a cross-org room changes **only** via Accept and Leave (never
+via generic `AddRoomMember` or `RemoveRoomMember`, which would bypass `left` or admit a third
+member). A requester may also cancel a pending entry from their Sent list: deleting the
 `contact_request_receipts` row deletes any matching `contact_request_deliveries` row by
 `receipt_id` in the same transaction and answers `204` whether a delivery existed or not. Either
 side can **Leave** the DM. In one transaction, Leave removes the leaver's membership, sets
@@ -447,9 +467,12 @@ Each fails with its guard reverted:
    stored rows in `contact_request_receipts`, `contact_request_deliveries`, `contact_cooldowns`
    and daily counters stay strictly within every cap (fails with each cap or dedupe guard
    reverted).
-2b. Email lookup: with two active accounts on one address (differing case) no delivery row is
-   inserted, neither is notified and only the requester receipt is kept; the query plan uses the
-   `LOWER(email)` index on both backends.
+2b. Email lookup: with two active `user`-role accounts sharing an email (differing case) —
+   including when **only one** is eligible (the other is in another `home_region`, has
+   `external_contact` off, or is in a suspended/unready org) — duplicate detection runs before
+   eligibility filtering, so no `contact_request_deliveries` row is inserted, neither is notified
+   and only the requester receipt is kept; the query plan uses the `LOWER(email)` index on both
+   backends (fails if eligibility filters are applied before the `LIMIT 2` check).
 2c. Regions: two orgs of one install with different `home_region` get the neutral answer; a
    live contact is refused if either org's region differs at use time.
 2d. **Outgoing-list neutrality across policy-off, erasure and purge**: requester U1 (org A) sends
@@ -460,8 +483,11 @@ Each fails with its guard reverted:
    them in any contact table), while U1's outgoing "Sent" list still shows all 4 addresses
    identically and U1's pending receipt count remains 4 (fails if policy-off, erasure or purge
    deletes or alters another org's `contact_request_receipts`).
-2e. **30-day expiry regression**: advance the clock past 30 days and run the daily sweep: expired
-   rows in `contact_request_receipts`, `contact_request_deliveries` and `contact_cooldowns` are
+2e. **30-day expiry regression**: (i) advance the database clock past 30 days **without running
+   the daily sweep** and attempt Accept on an expired `contact_request_deliveries` row: Accept is
+   refused (`404`/`410`) and creates no `cross_org_contacts` row, room or membership (fails if
+   Accept omits the `expires_at > <db now>` check); (ii) then run the daily sweep: expired rows
+   in `contact_request_receipts`, `contact_request_deliveries` and `contact_cooldowns` are
    deleted, while an accepted `cross_org_contacts` row (still passing `LiveCrossOrgContact`, key
    query and call join), a `left` row and a `contact_blocks` row all survive intact (fails if the
    sweep deletes durable contacts or blocks, or if `LiveCrossOrgContact` depends on a 30-day
@@ -469,7 +495,11 @@ Each fails with its guard reverted:
 3a. **Option A (call-only room, launch)**: after accept, the two can exchange keys, send to-device
    mail and complete an E2EE call; every message and attachment route in that room answers
    `403 call_only_room` and creates no message or attachment row; a third user in either org sees
-   nothing.
+   nothing. `TestCrossOrgCallRoomRejectsGenericMembership`: generic add-member, remove-member and
+   member-role routes (and direct store `AddRoomMember`/`RemoveRoomMember`) are refused on a
+   `call` room (and on a cross-org `dm` under B), leaving membership and `cross_org_contacts`
+   unchanged (fails if the `call`-kind handler guard or store two-member pair-key invariant is
+   reverted).
 3b. **Option B only (if chosen)**: after accept, the two can also send encrypted messages and
    attachments in the DM (charged to the sender's/uploader's org); a third user in either org sees
    nothing.
