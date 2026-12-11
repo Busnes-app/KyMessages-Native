@@ -83,7 +83,16 @@ channels and group calls are out either way (§9).
 `POST /api/v1/contacts/requests {"email"}` (member sessions only; bots, admins, guests and
 export-only sessions refused as today).
 
-- **Source-side caps run first, before any email lookup.** The server checks the requester's daily
+- **Request-body and canonical email validation run first, before counters, lookup or receipt
+  creation.** The handler caps the JSON body at **1 KiB** (`http.MaxBytesReader`, `413` on
+  oversize body) with strict decoding (`DisallowUnknownFields`), trims and lowercases `email`,
+  and validates canonical syntax and length: exact bare address (`mail.ParseAddress` with
+  `addr.Address == trimmed`, no display-name wrapper, whitespace or control characters), single
+  `@`, local part `<= 64` bytes, valid domain, and total length `<= 254` bytes (matching
+  `users.email VARCHAR(255)`). Malformed or over-limit inputs are rejected immediately with
+  `400 invalid_email` — inserting **zero** receipt rows and spending **zero** daily counters
+  (purely syntactic, so it reveals nothing about any target).
+- **Source-side caps run next, before any email lookup.** The server checks the requester's daily
   limit (20/day) and pending receipt cap (100 rows in `contact_request_receipts`), and the source
   org's daily limit (200/day) and pending receipt cap (1,000 rows in `contact_request_receipts`,
   with resends to an address already in the requester's pending receipts deduplicated on
@@ -154,7 +163,7 @@ Stored in PostgreSQL like every multi-mode limit (tenancy M4):
 | New requests per requester | 20 a day, 100 pending receipts at once in `contact_request_receipts` (deduplicated per `(from_user, email_hmac)`). Checked before target lookup; past either, returns `429` and inserts no row. Counts matched and unmatched requests identically, so it leaks nothing about any target |
 | New requests per source org | 200 a day and 1,000 pending receipts at once in `contact_request_receipts` across all its members (checked before target lookup; past either, returns `429` and inserts no row). Also 5 delivered a day to any one recipient org (checked after lookup; past it, inserts **no** `contact_request_deliveries` row, records only the requester's already-capped receipt, and returns the neutral `202`) |
 | New requests per recipient | 10 delivered a day and 50 pending rows in `contact_request_deliveries`, over all requesters. Past either, **no** `contact_request_deliveries` row is inserted; the requester still gets the neutral `202`, spends their daily limit, and stores only their own capped receipt in `contact_request_receipts`. Coordinated accounts cannot grow the recipient's table past 50 rows or push real requests out of the recipient's view |
-| Stored rows | Storage is hard-bounded by construction: `contact_request_receipts` holds at most 100 rows per requester and 1,000 per source org (`429` before insert once full; resends deduplicate); `contact_request_deliveries` holds at most 50 rows per recipient, 100 per requester and 1,000 per source org (over-limit target requests insert zero delivery rows); `contact_cooldowns` is bounded by delivered declines; daily counters prune after 24 h. The daily sweep deletes expired rows in batches |
+| Stored rows | Storage is hard-bounded in both row count and per-row bytes by construction: the request body is capped at 1 KiB and `email` at 254 canonical bytes before counters or storage (`email_sealed` constrained at the DB layer to `VARCHAR(512)` with `CHECK (length(email_sealed) <= 512)` on SQLite and PostgreSQL); `contact_request_receipts` holds at most 100 rows per requester and 1,000 per source org (`429` before insert once full; resends deduplicate); `contact_request_deliveries` holds at most 50 rows per recipient, 100 per requester and 1,000 per source org (over-limit target requests insert zero delivery rows); `contact_cooldowns` is bounded by delivered declines; daily counters prune after 24 h. The daily sweep deletes expired rows in batches |
 | Pending requests per recipient (list) | Shows only unexpired (`expires_at > <db now>`) `contact_request_deliveries` rows for the recipient (hard-capped at 50) |
 | Same pair after a decline | No new delivery for 30 days (`contact_cooldowns`); requester still sees neutral `202` and their receipt |
 | Block | Permanent in `contact_blocks` (exempt from 30-day expiry) until the blocker unblocks (or either user is erased / either org is purged). Deletes any `contact_request_deliveries` row between the pair (leaving any requester receipt untouched), ends any active call via SFU room and epoch retirement (§6, §8), leaves membership rows (under B the DM turns read-only and each side keeps existing history; under A calls are refused), and fails `LiveCrossOrgContact` (§5) |
@@ -321,7 +330,7 @@ per org, and that stays. Rule: **rows follow the person; the room follows its ow
 | `attachments`, `retained_attachment_versions`, S3 objects (**B** only) | The uploader's org: key prefix `cells/<home_region>/orgs/<uploader org>/`, charged to the uploader's pool | Room's org |
 | `call_sessions`, `call_room_owners` | The room's org | Room's org |
 | `call_seats`, `pending_call_evictions` | **Unchanged: the room's org** (`tenant_id`), plus a **new `principal_tenant_id`** (the participant's own org); `pending_call_evictions` also persists `room_id` and `call_id` so call-time fencing is scoped to the affected call/room | Room's org |
-| `contact_request_receipts` (new) | **The requester's org** (`from_org`, `from_user`, `email_hmac`, `email_sealed`, `created_at`, `expires_at`; unique on `(from_user, email_hmac)`). Carries **no `to_user`, `to_org` or `delivered` column**; hard-capped at 100/requester and 1,000/source-org; 30-day expiry. `email_hmac` uses a derived HMAC key for dedupe; `email_sealed` uses AES-256-GCM under a separate derived key with AAD bound to `(table, column, id, from_org, from_user)` and is opened only for the requester's own "Sent" list | — |
+| `contact_request_receipts` (new) | **The requester's org** (`from_org`, `from_user`, `email_hmac`, `email_sealed VARCHAR(512) NOT NULL CHECK (length(email_sealed) <= 512)`, `created_at`, `expires_at`; unique on `(from_user, email_hmac)`). Carries **no `to_user`, `to_org` or `delivered` column**; hard-capped at 100/requester and 1,000/source-org with canonical `email <= 254` bytes; 30-day expiry. `email_hmac` uses a derived HMAC key for dedupe; `email_sealed` uses AES-256-GCM under a separate derived key with AAD bound to `(table, column, id, from_org, from_user)` and is opened only for the requester's own "Sent" list | — |
 | `contact_request_deliveries` (new) | Target-linked pending inbox rows (`receipt_id` referencing `contact_request_receipts(id) ON DELETE CASCADE`, `from_org`, `from_user`, `to_org`, `to_user`, `consent_epoch`, `created_at`, `expires_at`; unique on `(from_user, to_user)`). Captures the pair's current `consent_epoch` (0 if none) under the Tier 5 pair lock; hard-capped at 50/recipient, 100/requester and 1,000/source-org; 30-day expiry; deleted immediately in both directions on Accept, Leave and Block, and deleted on Decline, cancel, policy-off, erasure or org purge without touching other orgs' receipts | — |
 | `contact_cooldowns` (new) | 30-day post-decline pair cooldown (`from_org`, `from_user`, `to_org`, `to_user`, `expires_at`); swept after 30 days and deleted on erasure/purge of either side | — |
 | `cross_org_contacts` (new) | Durable consent keyed by canonical pair `(user_a, user_b)` (`org_a`, `org_b`, `status IN ('accepted', 'left')`, `consent_epoch`, `left_at`, `room_id`, `created_at`, `updated_at`). `consent_epoch` increments and `left_at` stamps `<db now>` on every Leave so pre-leave requests can never be accepted after Leave. **Exempt from the 30-day request sweep**; deleted on erasure/purge of either side | — |
@@ -563,10 +572,15 @@ Each fails with its guard reverted:
    still return neutral `202`. Across a source org, requests past 200/day on one day — and past
    1,000 pending rows in `contact_request_receipts` across 5 days at 200/day (advancing the clock
    with receipts unexpired) — return `429` before target lookup and insert zero rows in either
-   table; resends to an already-pending address deduplicate on `(from_user, email_hmac)`. Total
-   stored rows in `contact_request_receipts`, `contact_request_deliveries`, `contact_cooldowns`
-   and daily counters stay strictly within every cap (fails with each cap or dedupe guard
-   reverted). `TestConcurrentContactRequestCaps` (`-count=20`, separate PostgreSQL connections)
+   table; resends to an already-pending address deduplicate on `(from_user, email_hmac)`. Submitting
+   an oversized request body (`> 1 KiB` → `413`) or an over-limit/malformed email (`> 254` bytes,
+   `> 64`-byte local part, or non-canonical syntax → `400 invalid_email`) is rejected before
+   counters or lookup with zero `contact_request_receipts` rows inserted and zero daily-counter
+   increment, and the DB `CHECK (length(email_sealed) <= 512)` constraint rejects oversized sealed
+   values on both SQLite and PostgreSQL (fails if the body limit, email length/syntax validation or
+   DB constraint is reverted). Total stored rows and byte sizes in `contact_request_receipts`,
+   `contact_request_deliveries`, `contact_cooldowns` and daily counters stay strictly within every
+   cap (fails with each cap or dedupe guard reverted). `TestConcurrentContactRequestCaps` (`-count=20`, separate PostgreSQL connections)
    fires concurrent requests from distinct accounts against the 50-recipient, 100-requester and
    1,000-source-org caps plus mutual simultaneous requests (A→B and B→A), asserting no cap is ever
    exceeded and no deadlock occurs (fails if the transaction-scoped advisory locks are removed).
