@@ -1,7 +1,7 @@
 # Incoming-call push ringing for Chat Android
 
-Status: draft for owner approval, 11 Dec 2026. Revised for council rounds 1–4.
-**No code until the owner approves.**
+Status: **approved by the owner, 11 Dec 2026** (all six decisions as recommended, §10).
+Revised for council rounds 1–5. The build follows §11.
 
 Owner, 11 Dec: "I want push ringing added to the Android app. Once all the Android Apps are
 built, we will do a copy migration to iOS."
@@ -467,6 +467,14 @@ that may be cold.
        - The notification posted but `addCall` failed: cancel it by tag.
        - Either way, `retry`.
      - Taking over a dead owner's wake starts by cancelling any notification with that tag.
+   - **Re-enqueue.** A provider won't redeliver a wake, so the app does not wait for one.
+     - On actor start (every app start, including a cold start from a later wake) and whenever
+       a task ends, the actor scans for **eligible** persisted wakes and schedules each as a new
+       task. Eligible means `retry` past its time, or `processing` with an expired lease and a
+       gone holder, and within the ring window.
+     - A wake whose only delivery task or process died is therefore picked up again, at the
+       latest on the next app start.
+     - Past the ring window, the wake is set to `ignored` and its slot is purged as below.
    - **Terminal only after the action completes:**
      - `rang`, with the slot `ringing`, once both side effects succeeded;
      - `stopped`, with the slot `ended`, once teardown finished;
@@ -475,7 +483,11 @@ that may be cold.
      - wake rows 24 h after they reach a terminal state;
      - `ended` slots 24 h after `ended_at`;
      - `reserved` or `ringing` slots whose holder is gone and whose `ring_expires_at` is more
-       than 60 s past, after cancelling their notification by tag.
+       than 60 s past. They first get the same compensation as a stale-slot transfer:
+       - cancel the notification by tag;
+       - disconnect any leftover `CallControlScope` the actor still holds for that `ring_id` in
+         this process (a crashed task's scope can outlive the task);
+       - stop the ring service if nothing else is ringing.
      - Both tables are bounded by the ring traffic of one day.
 2. Load the stored account from `SessionStore`. Its Keystore key does not require an unlocked
    device, so this works on a locked phone.
@@ -672,6 +684,11 @@ that may be cold.
     compare-and-set, compensated, and rings again if the ring is still current;
   - purge removes terminal wakes and `ended` slots after 24 h, and abandoned slots after their
     ring window;
+  - **single-delivery crash:** a wake is delivered once, and its task (then, separately, the
+    process) dies mid-way. With no redelivery, the actor's start or task-end scan re-enqueues
+    it, and it rings if still current;
+  - purging an abandoned `ringing` slot in the same process disconnects its leftover Telecom
+    scope and cancels its notification;
   - two wakes for one `ring_id` reserve one slot and make one `addCall`;
   - partial success (`addCall` without a notification, and the reverse) is compensated, then
     retried;
@@ -729,7 +746,8 @@ needs native push (**Decision 6**).
 
 ## 10. Decisions for the owner
 
-The council's view on each is noted.
+**All six approved by the owner as recommended, 11 Dec 2026 (~04:00 UTC).** The council's view
+on each is noted.
 
 1. **Push for self-hosted Play installs.**
    - **B (recommended, coordinator's call): UnifiedPush only at launch.** A self-hosted Play
@@ -746,6 +764,8 @@ The council's view on each is noted.
      - the TTL;
      - ring-to-end timing correlation.
    - The coordinator chose B after council round 3 found the relay design unsafe as written.
+   - **Owner, 11 Dec 2026: approved B**, and accepted the §4.4 metadata list (wake timing,
+     frequency, priority and ring-to-end correlation).
 2. **Ringing a locked account before unlock.**
    - Recommended: allow `RingWake` to claim and decline with the session credential only, in
      any keyring state, with no engine or store.
@@ -753,6 +773,7 @@ The council's view on each is noted.
      are **mandatory** (§5.4).
    - Without this, a locked hosted account cannot ring at all.
    - Council: agree, with those conditions (now in the spec).
+   - **Owner, 11 Dec 2026: approved.**
 3. **Ring limits.**
    - Recommended: the §4.5 table:
      - per call, caller, and caller-and-target pair (with a 2-minute cooldown after a
@@ -767,26 +788,31 @@ The council's view on each is noted.
      The limits cap the harm, not who suffers it. Members are audited and removable, and
      contacts are blockable.
    - Council: disagreed with rounds 1–3 as written; this version takes in all three findings.
+   - **Owner, 11 Dec 2026: approved**, including 20 rings an hour from at most 8 callers, and
+     accepted the denial-of-ringing residual.
 4. **Telecom.**
    - Recommended: Core-Telecom `CallsManager`, for Bluetooth and system audio routing,
      lock-screen and car or watch surfaces, and correct behaviour next to cellular calls.
    - Council: agree.
+   - **Owner, 11 Dec 2026: approved.**
 5. **The caller's name on the lock screen.**
    - Recommended: `VISIBILITY_PRIVATE` with a content-free public version ("Incoming call").
      The name shows only after the authenticated claim, and only where the user's lock-screen
      setting shows private content.
    - Council: agree.
+   - **Owner, 11 Dec 2026: approved.**
 6. **A shared push model for Notes and Drive.**
    - Recommended: no, Chat only for now; reuse the shape later.
    - Council: agree.
+   - **Owner, 11 Dec 2026: approved (Chat only).**
 
 **Owner steps (actions, not choices):**
 
 - Create the `kymessages-fcm` Secret from the existing `krorti-push` key.
 - Make the Play Console full-screen intent declaration.
-- Accept the §4.4 metadata list in writing (Decision 1).
+- ~~Accept the §4.4 metadata list in writing (Decision 1).~~ Done, 11 Dec 2026.
 
-## 11. Build plan (after approval)
+## 11. Build plan
 
 1. **KyMessages-Native:** `native_push_targets`, the registration API, sealing, and target
    deletion on 401. This depends on #114.
