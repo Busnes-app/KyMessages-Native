@@ -97,6 +97,7 @@ type activeCall struct {
 type callPeer struct {
 	CallPeerState
 	sessionHash     string
+	answering       bool // a ring answer not committed yet: ring checks don't see the seat
 	issuedEpoch     int
 	migratedEpoch   int
 	disconnectTimer *time.Timer
@@ -221,7 +222,7 @@ func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallR
 		}
 	}
 
-	ringCall := ""
+	ringCall, ringPending := "", false
 	if req.RingID != "" {
 		// Only checked here; the answer commits once the seat is admitted (below).
 		join, err := m.chatStore.CheckRingAnswer(ctx, m.ringAnswer(req), m.ringSeats)
@@ -229,6 +230,7 @@ func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallR
 			return nil, err
 		}
 		ringCall = join.CallID
+		ringPending = !join.AlreadySeated // a retry from the seated session answered already
 	}
 
 	m.mu.Lock()
@@ -286,6 +288,7 @@ func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallR
 			JoinedAt:    time.Now().UTC().UnixMilli(),
 		},
 		sessionHash: req.SessionHash,
+		answering:   ringPending,
 	}
 
 	// Temporarily evaluate candidate peer map before mutating live state so strict privacy
@@ -396,13 +399,16 @@ func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallR
 	if !m.peerRegistered(req.RoomID, peerID) {
 		return nil, ErrCallSeatLost
 	}
-	if ringCall != "" {
+	if ringPending {
 		// Admitted: now answer, which stops the user's other devices. A ring that ended
 		// meanwhile takes the seat back out.
 		if _, err := m.chatStore.AnswerRing(ctx, m.ringAnswer(req), m.ringSeats); err != nil {
 			m.Leave(ctx, req.RoomID, req.UserID)
 			return nil, err
 		}
+		m.mu.Lock()
+		peer.answering = false
+		m.mu.Unlock()
 	}
 
 	// Broadcast updated call state to the room.
@@ -452,7 +458,7 @@ func (m *CallManager) ringSeats(callID, userID, sessionHash string) bool {
 			continue
 		}
 		for _, p := range c.peers {
-			if p.UserID == userID && (sessionHash == "" || p.sessionHash == sessionHash) {
+			if p.UserID == userID && !p.answering && (sessionHash == "" || p.sessionHash == sessionHash) {
 				return true
 			}
 		}

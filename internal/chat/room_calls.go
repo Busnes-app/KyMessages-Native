@@ -274,17 +274,10 @@ func (m *CallManager) joinOwned(ctx context.Context, req JoinCallRequest) (respo
 		err = m.chatStore.CreateOwnedCallSessionRinging(ctx, &session, seat, req.Video)
 	} else {
 		if req.RingID != "" {
-			// Refuse a ring that is not live before the call's mode or epoch changes for it;
-			// PutCallSeatForRing below re-checks it, bound to this generation.
-			if _, err := m.chatStore.CheckRingAnswer(ctx, m.ringAnswer(req), nil); err != nil {
-				return nil, err
-			}
-		}
-		err = m.chatStore.UpdateCallSession(ctx, &session)
-		if err == nil && req.RingID != "" {
-			// Binds the seat to the ring's exact generation; a retry must name its seat's peer.
+			// One transaction: a refused answer changes neither the call nor its seats. Bound
+			// to the ring's exact generation; a retry must name its seat's peer.
 			_, err = m.chatStore.PutCallSeatForRing(ctx, &session, seat, m.ringAnswer(req))
-		} else if err == nil {
+		} else if err = m.chatStore.UpdateCallSession(ctx, &session); err == nil {
 			err = m.chatStore.PutCallSeat(ctx, &session, seat)
 		}
 	}

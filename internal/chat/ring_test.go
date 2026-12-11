@@ -231,41 +231,100 @@ func TestRingAnswerCommitsOnlyAfterAdmission(t *testing.T) {
 	}
 }
 
-// countCallUpdates counts writes of the durable call session.
-type countCallUpdates struct {
-	store.ChatStore
-	n int
-}
-
-func (s *countCallUpdates) UpdateCallSession(ctx context.Context, cs *store.CallSession) error {
-	s.n++
-	return s.ChatStore.UpdateCallSession(ctx, cs)
-}
-
-// Multi mode refuses a ring_id join whose ring is not live before it touches the call: media
-// that would escalate it leaves the stored mode and epoch as they were.
+// Multi mode answers in one transaction: a ring_id join whose ring is not live is refused
+// with the call untouched, even when its media would have escalated the call.
 func TestRingMultiRefusedAnswerLeavesCallUnchanged(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	st, room, requests := seedRoutedCall(t)
-	wrapped := &countCallUpdates{ChatStore: st.Chat()}
-	m := NewCallManager(wrapped, NewHub(&captureBus{}), fakeLiveKitClient(t), nil)
+	if _, err := st.Chat().UpsertNativePushTarget(ctx, &store.NativePushTarget{TenantID: routedOrg, UserID: requests[1].UserID, SessionHash: requests[1].SessionHash,
+		Transport: store.NativeTransportFCM, Token: "fcm-bob", Capabilities: store.NativeCapabilityRing}, 10); err != nil {
+		t.Fatal(err)
+	}
+	m := NewCallManager(st.Chat(), NewHub(&captureBus{}), fakeLiveKitClient(t), nil)
 	m.EnableRoomRouting()
 	first, err := m.Join(ctx, requests[0])
 	if err != nil || first.Mode != store.CallModeP2PMesh {
 		t.Fatalf("start: %+v %v", first, err)
 	}
-	before := wrapped.n
 	bob := requests[1]
 	bob.ProtectIP, bob.RingID = true, strings.Repeat("0", 32)
 	if _, err := m.Join(ctx, bob); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("answer with no such ring: %v", err)
 	}
-	if wrapped.n != before {
-		t.Fatal("a refused answer wrote the call session")
-	}
 	cs, err := st.Chat().GetActiveCallSession(ctx, routedOrg, room)
-	if err != nil || cs.ID != first.CallID || cs.Mode != store.CallModeP2PMesh || cs.Epoch != first.Epoch {
+	if err != nil || cs.ID != first.CallID || cs.Mode != store.CallModeP2PMesh || cs.Epoch != first.Epoch || cs.LiveKitRoom != "" {
 		t.Fatalf("call after the refused answer: %+v %v", cs, err)
+	}
+
+	// The real ring: the answer escalates the call in the same transaction as the seat.
+	due, err := st.Chat().DueWakes(ctx, 0, 0)
+	if err != nil || len(due) != 1 {
+		t.Fatalf("bob's ring wake: %v %v", due, err)
+	}
+	l, err := st.Chat().LeaseWake(ctx, due[0].ID, "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := st.Chat().GuardWake(ctx, l, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob.RingID = d.RingID
+	got, err := m.Join(ctx, bob)
+	if err != nil || got.Mode != store.CallModeSFULiveKit {
+		t.Fatalf("answer: %+v %v", got, err)
+	}
+	if cs, err = st.Chat().GetActiveCallSession(ctx, routedOrg, room); err != nil || cs.Mode != store.CallModeSFULiveKit || cs.Epoch != got.Epoch || cs.LiveKitRoom == "" {
+		t.Fatalf("call after the answer: %+v %v", cs, err)
+	}
+}
+
+// guardDuringAnswer runs the ring send guard inside AnswerRing, after the answering peer is
+// registered and before its answer commits.
+type guardDuringAnswer struct {
+	store.ChatStore
+	m     *CallManager
+	guard error
+}
+
+func (s *guardDuringAnswer) AnswerRing(ctx context.Context, a store.RingAnswer, seats store.RingSeats) (store.RingJoin, error) {
+	due, err := s.ChatStore.DueWakes(ctx, 0, 0)
+	for _, w := range due {
+		l, lerr := s.ChatStore.LeaseWake(ctx, w.ID, "worker")
+		if lerr == nil {
+			_, lerr = s.ChatStore.GuardWake(ctx, l, s.m.RingSeats())
+		}
+		err = errors.Join(err, lerr)
+	}
+	s.guard = err
+	return s.ChatStore.AnswerRing(ctx, a, seats)
+}
+
+// A send guard or claim that runs while a ring_id join is between admission and its answer
+// does not take the joining peer for a target who joined elsewhere and cancel the ring.
+func TestRingAnswerSurvivesGuardDuringAdmission(t *testing.T) {
+	t.Parallel()
+	f := newRingFixture(t, map[string]string{"alice": "user", "bob": "user"})
+	wrapped := &guardDuringAnswer{ChatStore: f.st.Chat()}
+	f.m = NewCallManager(wrapped, nil, fakeLiveKitClient(t), nil)
+	wrapped.m = f.m
+	g, err := f.join("alice", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ring := f.rings(`call_generation = ? AND target_user_id = 'bob'`, g.CallID)
+	if len(ring) != 1 {
+		t.Fatalf("rings: %v", ring)
+	}
+	got, err := f.join("bob", ring[0], false)
+	if err != nil || wrapped.guard != nil {
+		t.Fatalf("answer with a guard in between: %+v %v (guard %v)", got, err, wrapped.guard)
+	}
+	if len(f.rings(`id = ? AND state = 'answered'`, ring[0])) != 1 {
+		t.Fatal("the answered ring is not answered")
+	}
+	if !f.m.RingSeats()(g.CallID, "bob", f.hash["bob"]) {
+		t.Fatal("the committed answer's seat is hidden from ring checks")
 	}
 }

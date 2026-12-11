@@ -113,26 +113,27 @@ func (c *chatStore) GetActiveCallSession(ctx context.Context, tenantID, roomID s
 }
 
 func (c *chatStore) UpdateCallSession(ctx context.Context, cs *CallSession) error {
-	tenantID := normalizeTenant(cs.TenantID)
-	return c.withCallLease(ctx, cs, func(db execQuerier) error {
-		q := `UPDATE call_sessions SET mode=?,epoch=?,sfu_sticky=?,livekit_room=? WHERE tenant_id=? AND id=? AND ended_at IS NULL`
-		args := []any{cs.Mode, cs.Epoch, boolToInt(cs.SFUSticky), nullString(cs.LiveKitRoom), tenantID, cs.ID}
+	return c.withCallLease(ctx, cs, func(db execQuerier) error { return c.updateCallSessionTx(ctx, db, cs) })
+}
+
+func (c *chatStore) updateCallSessionTx(ctx context.Context, db execQuerier, cs *CallSession) error {
+	q := `UPDATE call_sessions SET mode=?,epoch=?,sfu_sticky=?,livekit_room=? WHERE tenant_id=? AND id=? AND ended_at IS NULL`
+	args := []any{cs.Mode, cs.Epoch, boolToInt(cs.SFUSticky), nullString(cs.LiveKitRoom), normalizeTenant(cs.TenantID), cs.ID}
+	if cs.OwnerID != "" {
+		q += ` AND room_id=? AND epoch<=?`
+		args = append(args, cs.RoomID, cs.Epoch)
+	}
+	res, err := db.ExecContext(ctx, c.store.rebind(q), args...)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
 		if cs.OwnerID != "" {
-			q += ` AND room_id=? AND epoch<=?`
-			args = append(args, cs.RoomID, cs.Epoch)
+			return ErrCallStateStale
 		}
-		res, err := db.ExecContext(ctx, c.store.rebind(q), args...)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			if cs.OwnerID != "" {
-				return ErrCallStateStale
-			}
-			return ErrNotFound
-		}
-		return nil
-	})
+		return ErrNotFound
+	}
+	return nil
 }
 
 func (c *chatStore) EndCallSession(ctx context.Context, tenantID, callID string, endedAt int64) error {
