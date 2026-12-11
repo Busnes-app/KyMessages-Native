@@ -107,12 +107,25 @@ func NewSessionManager(st store.Store, cfg config.SecurityConfig) *SessionManage
 // IssueSession creates an active session for credentials verified just now and writes the
 // HttpOnly cookie + CSRF token.
 func (sm *SessionManager) IssueSession(ctx context.Context, w http.ResponseWriter, r *http.Request, user *store.User) (*store.Session, string, error) {
-	return sm.IssueDerivedSession(ctx, w, r, user, sm.now())
+	return sm.IssueFreshSession(ctx, w, r, user, sm.now())
 }
 
-// IssueDerivedSession issues a session whose credentials were verified at authenticatedAt,
-// for a session minted from another one (device pairing) without a fresh sign-in.
-func (sm *SessionManager) IssueDerivedSession(ctx context.Context, w http.ResponseWriter, r *http.Request, user *store.User, authenticatedAt time.Time, binding ...store.SSOSession) (*store.Session, string, error) {
+// IssueFreshSession creates a browser session from a fresh sign-in (local password or OIDC
+// callback), keeping CreatedAt pinned to authenticatedAt for step-up checks while granting a
+// full hosted session lifetime from issuance.
+func (sm *SessionManager) IssueFreshSession(ctx context.Context, w http.ResponseWriter, r *http.Request, user *store.User, authenticatedAt time.Time, binding ...store.SSOSession) (*store.Session, string, error) {
+	return sm.issueWebSession(ctx, w, r, user, authenticatedAt, time.Time{}, binding...)
+}
+
+// IssueDerivedSession issues a session derived from an existing parent session (such as device
+// pairing or in-session TOTP enablement) without a fresh sign-in. In hosted mode, the child
+// session's hard deadline and cookie lifetime are capped to the earlier of parentHardExpiresAt
+// and the configured maximum so pairing can never extend the absolute ceiling.
+func (sm *SessionManager) IssueDerivedSession(ctx context.Context, w http.ResponseWriter, r *http.Request, user *store.User, authenticatedAt, parentHardExpiresAt time.Time, binding ...store.SSOSession) (*store.Session, string, error) {
+	return sm.issueWebSession(ctx, w, r, user, authenticatedAt, parentHardExpiresAt, binding...)
+}
+
+func (sm *SessionManager) issueWebSession(ctx context.Context, w http.ResponseWriter, r *http.Request, user *store.User, authenticatedAt, parentHardExpiresAt time.Time, binding ...store.SSOSession) (*store.Session, string, error) {
 	rawToken := crypto.RandomHex(32)
 	tokenHash := crypto.SHA256Hex([]byte(rawToken))
 	now := sm.now()
@@ -133,6 +146,15 @@ func (sm *SessionManager) IssueDerivedSession(ctx context.Context, w http.Respon
 		absTTL := eff.SessionTTL
 		idleTTL := eff.SessionIdleTTL
 		hardExpires := now.Add(absTTL)
+		if !parentHardExpiresAt.IsZero() {
+			p := parentHardExpiresAt.UTC()
+			if !now.Before(p) {
+				return nil, "", store.ErrSessionExpired
+			}
+			if p.Before(hardExpires) {
+				hardExpires = p
+			}
+		}
 		lastActive := now
 		sess.HardExpiresAt = hardExpires
 		sess.IdleTTL = idleTTL
@@ -142,7 +164,11 @@ func (sm *SessionManager) IssueDerivedSession(ctx context.Context, w http.Respon
 		}
 		sess.LastActiveAt = &lastActive
 		cookieExpires = hardExpires
-		cookieMaxAge = int(absTTL / time.Second)
+		remSecs := int(hardExpires.Sub(now) / time.Second)
+		if remSecs < 1 {
+			remSecs = 1
+		}
+		cookieMaxAge = remSecs
 	} else {
 		ttl := sm.config.SessionTTL
 		if ttl <= 0 {

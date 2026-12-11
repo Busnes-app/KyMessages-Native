@@ -22,6 +22,7 @@ ALTER TABLE sessions ADD COLUMN hard_expires_at DATETIME;
 ALTER TABLE sessions ADD COLUMN idle_ttl_secs BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE sessions ADD COLUMN last_active_at DATETIME;
 ALTER TABLE sessions ADD COLUMN session_kind TEXT NOT NULL DEFAULT '';
+ALTER TABLE device_pairings ADD COLUMN parent_hard_expires_at DATETIME;
 ALTER TABLE agents ADD COLUMN expires_at DATETIME;
 `
 
@@ -30,6 +31,7 @@ ALTER TABLE sessions ADD COLUMN hard_expires_at TIMESTAMPTZ;
 ALTER TABLE sessions ADD COLUMN idle_ttl_secs BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE sessions ADD COLUMN last_active_at TIMESTAMPTZ;
 ALTER TABLE sessions ADD COLUMN session_kind VARCHAR(16) NOT NULL DEFAULT '';
+ALTER TABLE device_pairings ADD COLUMN parent_hard_expires_at TIMESTAMPTZ;
 ALTER TABLE agents ADD COLUMN expires_at TIMESTAMPTZ;
 UPDATE agents
 SET expires_at = CASE

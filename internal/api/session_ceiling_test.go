@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -881,5 +882,240 @@ func TestSingleTenantMigratedIdleAgent(t *testing.T) {
 	}
 	if got.TokenState != store.AgentTokenExpired || got.TokenHash != "" {
 		t.Fatalf("migrated idle single-tenant agent survived sweep: %+v", got)
+	}
+}
+
+// TestHostedPairingPreservesParentHardExpiry verifies that pairing a child (and chained
+// grandchild) device from a hosted session inherits the parent's 24 h hard deadline so
+// repeated pairing can never extend a session past the hosted absolute ceiling.
+func TestHostedPairingPreservesParentHardExpiry(t *testing.T) {
+	t.Parallel()
+	_, st, cfg := setupTestServer(t)
+	cfg.Tenancy = config.TenancyConfig{Mode: config.TenancyMulti, StaffOrgID: testStaffOrg}
+	cfg.Security.SessionTTL = config.SingleTenantSessionTTL
+	cfg.Security.CookieSecure = true
+	cfg.SSO.AutoProvision = true
+	idp := newFakeIdP(t, cfg)
+	srv := api.NewServer(cfg, st)
+
+	t0 := time.Now().UTC().Truncate(time.Second)
+	clk := newTestClock(t0)
+	srv.SetClock(clk.Now)
+
+	const org = "00000000-0000-4000-8000-0000000000d1"
+	admitOrg(t, st, org)
+
+	w := idp.signIn(srv, map[string]any{
+		"sub":                "pair-parent-1",
+		"preferred_username": "pairparent",
+		"org_id":             org,
+		"auth_time":          t0.Unix(),
+	})
+	var parentSess, parentCSRF *http.Cookie
+	for _, ck := range w.Result().Cookies() {
+		switch ck.Name {
+		case "__Host-ky_session":
+			parentSess = ck
+		case "__Host-ky_csrf":
+			parentCSRF = ck
+		}
+	}
+	if parentSess == nil || parentCSRF == nil {
+		t.Fatalf("sign-in failed: %d %s", w.Code, w.Body.String())
+	}
+
+	callWith := func(sessCookie *http.Cookie) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/rooms", nil)
+		req.AddCookie(sessCookie)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Keep the parent session alive via HTTP sliding up to +23h (1 hour before its 24 h hard cap).
+	for _, step := range []time.Duration{6 * time.Hour, 6 * time.Hour, 6 * time.Hour, 5 * time.Hour} {
+		clk.Advance(step)
+		if r := callWith(parentSess); r.Code != http.StatusOK {
+			t.Fatalf("parent keepalive = %d %s", r.Code, r.Body.String())
+		}
+	}
+
+	pairFrom := func(sessCk, csrfCk *http.Cookie, name string) (*http.Cookie, *http.Cookie) {
+		t.Helper()
+		initReq := httptest.NewRequest(http.MethodPost, "/api/devices/pair/init", nil)
+		initReq.AddCookie(sessCk)
+		initReq.AddCookie(csrfCk)
+		initReq.Header.Set("X-CSRF-Token", csrfCk.Value)
+		initRec := httptest.NewRecorder()
+		srv.ServeHTTP(initRec, initReq)
+		if initRec.Code != http.StatusOK {
+			t.Fatalf("pair/init (%s) = %d %s", name, initRec.Code, initRec.Body.String())
+		}
+		var initOut struct {
+			Secret string `json:"secret"`
+		}
+		if err := json.Unmarshal(initRec.Body.Bytes(), &initOut); err != nil || initOut.Secret == "" {
+			t.Fatalf("pair/init decode (%s): %v %s", name, err, initRec.Body.String())
+		}
+
+		body := fmt.Sprintf(`{"secret":%q,"device_name":%q,"platform":"desktop"}`, initOut.Secret, name)
+		verReq := httptest.NewRequest(http.MethodPost, "/api/devices/pair/verify", strings.NewReader(body))
+		verReq.Header.Set("Content-Type", "application/json")
+		verRec := httptest.NewRecorder()
+		srv.ServeHTTP(verRec, verReq)
+		if verRec.Code != http.StatusOK {
+			t.Fatalf("pair/verify (%s) = %d %s", name, verRec.Code, verRec.Body.String())
+		}
+		var cSess, cCSRF *http.Cookie
+		for _, ck := range verRec.Result().Cookies() {
+			switch ck.Name {
+			case "__Host-ky_session":
+				cSess = ck
+			case "__Host-ky_csrf":
+				cCSRF = ck
+			}
+		}
+		if cSess == nil || cCSRF == nil {
+			t.Fatalf("pair/verify (%s) missing session/csrf cookies", name)
+		}
+		return cSess, cCSRF
+	}
+
+	childSess, childCSRF := pairFrom(parentSess, parentCSRF, "child-laptop")
+	if childSess.MaxAge > 3600 || childSess.Expires.After(t0.Add(24*time.Hour)) {
+		t.Fatalf("child cookie exceeded parent 24h cap: MaxAge=%d Expires=%v (parent cap %v)", childSess.MaxAge, childSess.Expires, t0.Add(24*time.Hour))
+	}
+
+	// Advance +30m (t0+23h30m): child works and pairs a grandchild; grandchild must also inherit t0+24h.
+	clk.Advance(30 * time.Minute)
+	if r := callWith(childSess); r.Code != http.StatusOK {
+		t.Fatalf("child at +23h30m = %d %s", r.Code, r.Body.String())
+	}
+	grandchildSess, _ := pairFrom(childSess, childCSRF, "grandchild-tablet")
+	if grandchildSess.MaxAge > 1800 || grandchildSess.Expires.After(t0.Add(24*time.Hour)) {
+		t.Fatalf("grandchild cookie exceeded parent 24h cap: MaxAge=%d Expires=%v", grandchildSess.MaxAge, grandchildSess.Expires)
+	}
+
+	// At +23h59m: child and grandchild are still valid.
+	clk.Advance(29 * time.Minute)
+	if r := callWith(childSess); r.Code != http.StatusOK {
+		t.Fatalf("child at +23h59m = %d %s", r.Code, r.Body.String())
+	}
+	if r := callWith(grandchildSess); r.Code != http.StatusOK {
+		t.Fatalf("grandchild at +23h59m = %d %s", r.Code, r.Body.String())
+	}
+
+	// At +24h00m exact: parent, child, and grandchild must all expire together.
+	clk.Advance(time.Minute)
+	for label, ck := range map[string]*http.Cookie{
+		"parent":     parentSess,
+		"child":      childSess,
+		"grandchild": grandchildSess,
+	} {
+		r := callWith(ck)
+		if r.Code != http.StatusUnauthorized || decodeCode(t, r) != "session_expired" {
+			t.Fatalf("%s at +24h = %d %s, want 401 session_expired", label, r.Code, r.Body.String())
+		}
+	}
+}
+
+// TestHostedMigratedIdleBotExpiresOnStartupSweep verifies that migration 77's backfilled
+// agents.expires_at (now + 90 d) does not reset idle age for hosted bot tokens that were
+// already unused for >90 days, while deliberate rotation resets last_used_at atomically.
+func TestHostedMigratedIdleBotExpiresOnStartupSweep(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	_, st, cfg := setupTestServer(t)
+	cfg.Tenancy = config.TenancyConfig{Mode: config.TenancyMulti, StaffOrgID: testStaffOrg}
+	cfg.Security.SessionTTL = config.SingleTenantSessionTTL
+	cfg.Security.CookieSecure = true
+	srv := api.NewServer(cfg, st)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	srv.SetClock(func() time.Time { return now })
+	admitOrg(t, st, testStaffOrg)
+
+	owner := &store.User{
+		ID: "usr_hmig_owner", Username: "hmigowner", Role: "user", Status: "active",
+		SSOProvider: "kyidentity", SSOSubject: "sub-hmig-owner", OrgID: testStaffOrg,
+	}
+	if err := st.Users().CreateUser(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range []struct{ id, name string }{
+		{"bot_hmig_idle_used", "agent-hmig-idle-used"},
+		{"bot_hmig_idle_never", "agent-hmig-idle-never"},
+		{"bot_hmig_recent", "agent-hmig-recent"},
+	} {
+		if err := st.Users().CreateUser(ctx, &store.User{
+			ID: b.id, Username: b.name, Role: "bot", Status: "active", SSOProvider: "bot", OrgID: testStaffOrg,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	backfilledExp := now.Add(config.HostedAgentTokenMaxTTL)
+	usedOld := now.Add(-100 * 24 * time.Hour)
+	usedRecent := now.Add(-5 * 24 * time.Hour)
+	for _, a := range []*store.Agent{
+		{
+			ID: "agt_hmig_idle_used", UserID: "bot_hmig_idle_used", Username: "agent-hmig-idle-used",
+			DisplayName: "Dormant Used", OwnerUserID: owner.ID, TokenHash: crypto.SHA256Hex([]byte("kybot_dormant_used")),
+			TokenState: store.AgentTokenActive, LastUsedAt: &usedOld, ExpiresAt: &backfilledExp,
+			CreatedBy: owner.ID, CreatedAt: now.Add(-120 * 24 * time.Hour),
+		},
+		{
+			ID: "agt_hmig_idle_never", UserID: "bot_hmig_idle_never", Username: "agent-hmig-idle-never",
+			DisplayName: "Dormant Never", OwnerUserID: owner.ID, TokenHash: crypto.SHA256Hex([]byte("kybot_dormant_never")),
+			TokenState: store.AgentTokenActive, LastUsedAt: nil, ExpiresAt: &backfilledExp,
+			CreatedBy: owner.ID, CreatedAt: now.Add(-100 * 24 * time.Hour),
+		},
+		{
+			ID: "agt_hmig_recent", UserID: "bot_hmig_recent", Username: "agent-hmig-recent",
+			DisplayName: "Recent Active", OwnerUserID: owner.ID, TokenHash: crypto.SHA256Hex([]byte("kybot_recent_active")),
+			TokenState: store.AgentTokenActive, LastUsedAt: &usedRecent, ExpiresAt: &backfilledExp,
+			CreatedBy: owner.ID, CreatedAt: now.Add(-120 * 24 * time.Hour),
+		},
+	} {
+		if err := st.Agents().CreateAgent(ctx, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := srv.ExpireIdleAgents(ctx, now); err != nil {
+		t.Fatalf("ExpireIdleAgents: %v", err)
+	}
+
+	for _, id := range []string{"agt_hmig_idle_used", "agt_hmig_idle_never"} {
+		got, err := st.Agents().GetAgent(ctx, id)
+		if err != nil {
+			t.Fatalf("GetAgent(%s): %v", id, err)
+		}
+		if got.TokenState != store.AgentTokenExpired || got.TokenHash != "" {
+			t.Fatalf("dormant migrated hosted bot %s survived sweep: %+v", id, got)
+		}
+	}
+	recent, err := st.Agents().GetAgent(ctx, "agt_hmig_recent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recent.TokenState != store.AgentTokenActive || recent.TokenHash == "" {
+		t.Fatalf("recently active migrated hosted bot was wrongly expired: %+v", recent)
+	}
+
+	// Deliberate rotation resets last_used_at atomically so the renewed token survives the sweep.
+	newExp := now.Add(config.HostedAgentTokenMaxTTL)
+	if err := st.Agents().SetAgentToken(ctx, "agt_hmig_idle_used", "", crypto.SHA256Hex([]byte("kybot_rotated")), store.AgentTokenActive, &newExp); err != nil {
+		t.Fatalf("SetAgentToken rotate: %v", err)
+	}
+	if err := srv.ExpireIdleAgents(ctx, now); err != nil {
+		t.Fatalf("ExpireIdleAgents after rotate: %v", err)
+	}
+	renewed, err := st.Agents().GetAgent(ctx, "agt_hmig_idle_used")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if renewed.TokenState != store.AgentTokenActive || renewed.TokenHash == "" || renewed.LastUsedAt == nil {
+		t.Fatalf("deliberately rotated bot should remain active with fresh last_used_at: %+v", renewed)
 	}
 }

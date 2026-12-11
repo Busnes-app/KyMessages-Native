@@ -67,6 +67,15 @@ type Session struct {
 	SessionKind string `json:"-"`
 }
 
+// EffectiveHardExpiry returns the session's non-sliding absolute ceiling: HardExpiresAt
+// when set on a hosted session, otherwise ExpiresAt.
+func (s *Session) EffectiveHardExpiry() time.Time {
+	if !s.HardExpiresAt.IsZero() {
+		return s.HardExpiresAt.UTC()
+	}
+	return s.ExpiresAt.UTC()
+}
+
 type MFAChallenge struct {
 	TokenHash string
 	UserID    string
@@ -87,7 +96,10 @@ type DevicePairing struct {
 	CreatedAt  time.Time `json:"created_at"`
 	// AuthenticatedAt is the initiating session's credential time, inherited by the paired session.
 	AuthenticatedAt time.Time `json:"-"`
-	ExpiresAt       time.Time `json:"expires_at"`
+	// ParentHardExpiresAt carries the initiating session's absolute hard deadline so a paired
+	// child session can never outlive its parent's hosted ceiling.
+	ParentHardExpiresAt time.Time `json:"-"`
+	ExpiresAt           time.Time `json:"expires_at"`
 }
 
 // Group represents a SCIM/RBAC user group.

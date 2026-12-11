@@ -124,12 +124,17 @@ func (s *agentStore) SetAgentToken(ctx context.Context, id, fromTokenHash, newTo
 	if err := validAgentToken(newTokenHash, state); err != nil {
 		return err
 	}
-	var exp any
-	if state == AgentTokenActive && expiresAt != nil {
-		exp = expiresAt.UTC()
+	if state == AgentTokenActive {
+		var exp any
+		if expiresAt != nil {
+			exp = expiresAt.UTC()
+		}
+		q := s.store.rebind(`UPDATE agents SET token_hash = ?, token_state = ?, expires_at = ?, last_used_at = ? WHERE id = ? AND token_hash = ?`)
+		res, err := s.store.db.ExecContext(ctx, q, newTokenHash, state, exp, s.store.now(), id, fromTokenHash)
+		return oneRow(uniqueResult(res, err))
 	}
-	q := s.store.rebind(`UPDATE agents SET token_hash = ?, token_state = ?, expires_at = ? WHERE id = ? AND token_hash = ?`)
-	res, err := s.store.db.ExecContext(ctx, q, newTokenHash, state, exp, id, fromTokenHash)
+	q := s.store.rebind(`UPDATE agents SET token_hash = ?, token_state = ?, expires_at = NULL WHERE id = ? AND token_hash = ?`)
+	res, err := s.store.db.ExecContext(ctx, q, newTokenHash, state, id, fromTokenHash)
 	return oneRow(uniqueResult(res, err))
 }
 

@@ -84,6 +84,9 @@ func (s *Server) SetClock(fn func() time.Time) {
 	if s.sessions != nil {
 		s.sessions.SetClock(fn)
 	}
+	if s.pairing != nil {
+		s.pairing.SetClock(fn)
+	}
 	if cs, ok := s.store.(interface{ SetClock(func() time.Time) }); ok {
 		cs.SetClock(fn)
 	}

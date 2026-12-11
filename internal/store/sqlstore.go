@@ -1163,17 +1163,21 @@ type deviceStore struct {
 }
 
 func (d *deviceStore) CreatePairing(ctx context.Context, p *DevicePairing, expectedPasswordHash string) error {
-	now := time.Now().UTC()
+	now := d.store.now()
 	if p.CreatedAt.IsZero() {
 		p.CreatedAt = now
 	}
 	if p.ExpiresAt.IsZero() {
 		p.ExpiresAt = now.Add(90 * time.Second) // 90-second ephemeral pairing standard
 	}
+	var parentHard any
+	if !p.ParentHardExpiresAt.IsZero() {
+		parentHard = p.ParentHardExpiresAt.UTC()
+	}
 
 	q := d.store.rebind(`
-INSERT INTO device_pairings (secret, user_id, device_name, platform, push_token, status, created_at, expires_at, authenticated_at, sso_sid, sso_issued_at, sso_generation, sso_issuer)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO device_pairings (secret, user_id, device_name, platform, push_token, status, created_at, expires_at, authenticated_at, parent_hard_expires_at, sso_sid, sso_issued_at, sso_generation, sso_issuer)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `)
 	return d.store.withPassword(ctx, p.UserID, expectedPasswordHash, func(tx *sql.Tx) error {
 		if err := checkSSOFence(ctx, d.store, tx, p.UserID, p.SSOSession); err != nil {
@@ -1181,7 +1185,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		}
 		_, err := tx.ExecContext(ctx, q,
 			p.Secret, p.UserID, p.DeviceName, p.Platform, p.PushToken,
-			p.Status, p.CreatedAt, p.ExpiresAt, p.AuthenticatedAt, p.SID, p.IssuedAt, p.Generation, p.Issuer,
+			p.Status, p.CreatedAt, p.ExpiresAt, p.AuthenticatedAt, parentHard, p.SID, p.IssuedAt, p.Generation, p.Issuer,
 		)
 		return err
 	})
@@ -1189,7 +1193,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 
 func (d *deviceStore) GetPairingBySecret(ctx context.Context, secret string) (*DevicePairing, error) {
 	q := d.store.rebind(`
-SELECT secret, user_id, device_name, platform, push_token, status, created_at, expires_at, authenticated_at, sso_sid, sso_issued_at, sso_generation, sso_issuer
+SELECT secret, user_id, device_name, platform, push_token, status, created_at, expires_at, authenticated_at, parent_hard_expires_at, sso_sid, sso_issued_at, sso_generation, sso_issuer
 FROM device_pairings WHERE secret = ?
 `)
 	return d.scanPairing(d.store.db.QueryRowContext(ctx, q, secret))
@@ -1197,9 +1201,10 @@ FROM device_pairings WHERE secret = ?
 
 func (d *deviceStore) scanPairing(row interface{ Scan(...any) error }) (*DevicePairing, error) {
 	var p DevicePairing
+	var parentHard sql.NullTime
 	err := row.Scan(
 		&p.Secret, &p.UserID, &p.DeviceName, &p.Platform,
-		&p.PushToken, &p.Status, &p.CreatedAt, &p.ExpiresAt, &p.AuthenticatedAt, &p.SID, &p.IssuedAt, &p.Generation, &p.Issuer,
+		&p.PushToken, &p.Status, &p.CreatedAt, &p.ExpiresAt, &p.AuthenticatedAt, &parentHard, &p.SID, &p.IssuedAt, &p.Generation, &p.Issuer,
 	)
 	if err != nil {
 		if errorsIs(err, sql.ErrNoRows) {
@@ -1207,7 +1212,10 @@ func (d *deviceStore) scanPairing(row interface{ Scan(...any) error }) (*DeviceP
 		}
 		return nil, err
 	}
-	if time.Now().UTC().After(p.ExpiresAt) {
+	if parentHard.Valid {
+		p.ParentHardExpiresAt = parentHard.Time.UTC()
+	}
+	if d.store.now().After(p.ExpiresAt) {
 		return nil, ErrPairingExpired
 	}
 	return &p, nil
@@ -1218,7 +1226,7 @@ func (d *deviceStore) ConsumePairing(ctx context.Context, secret, deviceName, pl
 UPDATE device_pairings SET status = 'consumed', device_name = ?, platform = ?, push_token = ?
 WHERE secret = ? AND status = 'pending' AND expires_at > ?
 `)
-	res, err := d.store.db.ExecContext(ctx, q, deviceName, platform, pushToken, secret, time.Now().UTC())
+	res, err := d.store.db.ExecContext(ctx, q, deviceName, platform, pushToken, secret, d.store.now())
 	if err != nil {
 		return err
 	}
