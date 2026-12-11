@@ -141,15 +141,16 @@ const (
 // and owned by an active human user (OwnerUserID). Its bearer token (kybot_<hex>) is shown once
 // at creation/rotation; only its SHA-256 hex digest is persisted in TokenHash.
 type Agent struct {
-	ID          string     `json:"id"`
-	UserID      string     `json:"user_id"`
-	Username    string     `json:"username"`
-	DisplayName string     `json:"display_name"`
-	OwnerUserID string     `json:"owner_user_id"`
-	TokenHash   string     `json:"-"`
-	TokenState  string     `json:"token_state"`
-	LastUsedAt  *time.Time `json:"last_used_at,omitempty"`
-	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
-	CreatedBy   string     `json:"created_by"`
-	CreatedAt   time.Time  `json:"created_at"`
+	ID            string     `json:"id"`
+	UserID        string     `json:"user_id"`
+	Username      string     `json:"username"`
+	DisplayName   string     `json:"display_name"`
+	OwnerUserID   string     `json:"owner_user_id"`
+	TokenHash     string     `json:"-"`
+	TokenState    string     `json:"token_state"`
+	TokenRevision int64      `json:"-"`
+	LastUsedAt    *time.Time `json:"last_used_at,omitempty"`
+	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
+	CreatedBy     string     `json:"created_by"`
+	CreatedAt     time.Time  `json:"created_at"`
 }

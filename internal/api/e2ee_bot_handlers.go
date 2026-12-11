@@ -70,7 +70,7 @@ func (s *Server) handleE2EEPutBotDevices(w http.ResponseWriter, r *http.Request)
 		}
 		for _, l := range lists {
 			var prev []e2eeid.BotDevice
-			if l.OwnerUserID == user.ID && l.OwnerVersion == req.Version && l.Epoch == req.ExpectedEpoch && json.Unmarshal([]byte(l.Devices), &prev) == nil {
+			if l.Signature != "" && l.OwnerUserID == user.ID && l.OwnerVersion == req.Version && l.Epoch == req.ExpectedEpoch && json.Unmarshal([]byte(l.Devices), &prev) == nil {
 				for _, d := range prev {
 					kept[d] = true
 				}
@@ -159,31 +159,60 @@ func (s *Server) ownsBot(r *http.Request, user *store.User, botID string) bool {
 
 // botLists answers the owner-signed device lists of the named users that are bots, with their
 // owners' master keys, which a client needs to check them. A list signed by a master key version
-// that is no longer current (the owner reset their identity) is left out: it vouches for nothing.
-func (s *Server) botLists(r *http.Request, tenantID string, userIDs []string) (map[string]e2eeBotDevicesJSON, []store.E2EEMasterKey, error) {
+// that is no longer current (the owner reset their identity) or invalidated on hosted renewal
+// (empty signature) is left out: it vouches for nothing. When callerUserID is the bot's owner and
+// a list was invalidated under their current master key version, its retained epoch floor is
+// returned in botEpochs so the owner can re-vouch at epoch + 1 without rollback.
+func (s *Server) botLists(r *http.Request, tenantID, callerUserID string, userIDs []string) (map[string]e2eeBotDevicesJSON, map[string]int64, []store.E2EEMasterKey, error) {
 	lists, err := s.store.E2EE().ListBotDevices(r.Context(), tenantID, userIDs)
 	if err != nil || len(lists) == 0 {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	owners := make([]string, 0, len(lists))
 	for _, l := range lists {
-		owners = append(owners, l.OwnerUserID)
+		if l.Signature != "" || (callerUserID != "" && l.OwnerUserID == callerUserID) {
+			owners = append(owners, l.OwnerUserID)
+		}
+	}
+	if len(owners) == 0 {
+		return nil, nil, nil, nil
 	}
 	masters, err := s.store.E2EE().ListMasterKeys(r.Context(), tenantID, owners)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	current := map[string]int64{}
 	for _, m := range masters {
 		current[m.UserID] = m.Version
 	}
 	out := map[string]e2eeBotDevicesJSON{}
+	var epochs map[string]int64
+	activeOwners := map[string]bool{}
 	for _, l := range lists {
-		var devs []e2eeid.BotDevice
-		if current[l.OwnerUserID] != l.OwnerVersion || json.Unmarshal([]byte(l.Devices), &devs) != nil {
+		if current[l.OwnerUserID] != l.OwnerVersion {
 			continue
 		}
+		if l.Signature == "" {
+			if callerUserID != "" && l.OwnerUserID == callerUserID && l.Epoch > 0 {
+				if epochs == nil {
+					epochs = map[string]int64{}
+				}
+				epochs[l.BotUserID] = l.Epoch
+			}
+			continue
+		}
+		var devs []e2eeid.BotDevice
+		if json.Unmarshal([]byte(l.Devices), &devs) != nil {
+			continue
+		}
+		activeOwners[l.OwnerUserID] = true
 		out[l.BotUserID] = e2eeBotDevicesJSON{OwnerID: l.OwnerUserID, Version: l.OwnerVersion, Epoch: l.Epoch, Devices: append([]e2eeid.BotDevice{}, devs...), Signature: l.Signature}
 	}
-	return out, masters, nil
+	var activeMasters []store.E2EEMasterKey
+	for _, m := range masters {
+		if activeOwners[m.UserID] {
+			activeMasters = append(activeMasters, m)
+		}
+	}
+	return out, epochs, activeMasters, nil
 }

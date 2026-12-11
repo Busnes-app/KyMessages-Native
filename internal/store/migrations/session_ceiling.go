@@ -24,6 +24,7 @@ ALTER TABLE sessions ADD COLUMN last_active_at DATETIME;
 ALTER TABLE sessions ADD COLUMN session_kind TEXT NOT NULL DEFAULT '';
 ALTER TABLE device_pairings ADD COLUMN parent_hard_expires_at DATETIME;
 ALTER TABLE agents ADD COLUMN expires_at DATETIME;
+ALTER TABLE agents ADD COLUMN token_revision BIGINT NOT NULL DEFAULT 0;
 `
 
 const sessionCeilingPostgres = `
@@ -33,6 +34,7 @@ ALTER TABLE sessions ADD COLUMN last_active_at TIMESTAMPTZ;
 ALTER TABLE sessions ADD COLUMN session_kind VARCHAR(16) NOT NULL DEFAULT '';
 ALTER TABLE device_pairings ADD COLUMN parent_hard_expires_at TIMESTAMPTZ;
 ALTER TABLE agents ADD COLUMN expires_at TIMESTAMPTZ;
+ALTER TABLE agents ADD COLUMN token_revision BIGINT NOT NULL DEFAULT 0;
 UPDATE agents
 SET expires_at = CASE
     WHEN created_at + INTERVAL '90 days' > NOW() THEN created_at + INTERVAL '90 days'
@@ -43,6 +45,10 @@ UPDATE sessions
 SET last_active_at = NOW()
 WHERE hard_expires_at IS NULL
   AND last_active_at IS NULL
+  AND EXISTS (SELECT 1 FROM server_settings WHERE key = 'tenancy.mode' AND value = 'multi');
+DELETE FROM device_pairings
+WHERE status = 'pending'
+  AND parent_hard_expires_at IS NULL
   AND EXISTS (SELECT 1 FROM server_settings WHERE key = 'tenancy.mode' AND value = 'multi');
 `
 
@@ -99,6 +105,9 @@ func backfillSessionCeilingSQLite(ctx context.Context, tx *sql.Tx, driver string
 	}
 
 	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET last_active_at = ? WHERE hard_expires_at IS NULL AND last_active_at IS NULL`, now); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM device_pairings WHERE status = 'pending' AND parent_hard_expires_at IS NULL`); err != nil {
 		return err
 	}
 	return nil

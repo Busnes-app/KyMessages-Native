@@ -113,6 +113,12 @@ const keyServer = (signal: AbortSignal): KeyServer => ({
     const master_keys: Record<string, MasterKeyRecord> = {};
     // Bots' lists stay as sent: the engine checks them (validBotList) and their owners' signatures.
     const bot_devices = res.bot_devices === undefined ? {} : obj(res.bot_devices);
+    const bot_epochs: Record<string, number> = {};
+    if (res.bot_epochs !== undefined) {
+      for (const [id, ep] of Object.entries(obj(res.bot_epochs))) {
+        if (typeof ep === 'number' && Number.isInteger(ep) && ep > 0) bot_epochs[id] = ep;
+      }
+    }
     for (const id of userIds) {
       out[id] = arr(devices[id] ?? []).flatMap((d) => {
         try {
@@ -130,7 +136,13 @@ const keyServer = (signal: AbortSignal): KeyServer => ({
         // A malformed master key is no master key: none of that user's devices gets room keys.
       }
     }
-    return { tenant_id: str(res.tenant_id, 128), devices: out, master_keys, bot_devices: bot_devices as QueryResult['bot_devices'] };
+    return {
+      tenant_id: str(res.tenant_id, 128),
+      devices: out,
+      master_keys,
+      bot_devices: bot_devices as QueryResult['bot_devices'],
+      ...(Object.keys(bot_epochs).length > 0 ? { bot_epochs } : {}),
+    };
   },
   async claim(devices) {
     return arr(obj(await call('/api/v1/keys/claim', 'POST', { devices }, signal)).keys).flatMap((v): ClaimedKey[] => {

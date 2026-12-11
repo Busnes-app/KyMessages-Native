@@ -376,7 +376,15 @@ func (s *Server) handleAgentRotate(w http.ResponseWriter, r *http.Request) {
 		exp := now.Add(config.HostedAgentTokenMaxTTL)
 		expiresAt = &exp
 	}
-	if err := s.store.Agents().SetAgentToken(ctx, a.ID, a.TokenHash, tokenHash, store.AgentTokenActive, expiresAt); err != nil {
+	expect := store.AgentTokenExpect{
+		TokenHash: a.TokenHash,
+		State:     a.TokenState,
+		Revision:  a.TokenRevision,
+	}
+	// In hosted multi-tenant mode, renewing a bot token atomically invalidates its uploaded
+	// devices and owner-vouched device list so an admin cannot extend encrypted access
+	// indefinitely without the owner vouching again.
+	if err := s.store.Agents().SetAgentToken(ctx, a.ID, expect, tokenHash, store.AgentTokenActive, expiresAt, hosted); err != nil {
 		record(a.Username, "error: "+err.Error())
 		if errors.Is(err, store.ErrNotFound) {
 			s.writeError(w, http.StatusConflict, "The agent changed meanwhile; retry rotation")
@@ -392,6 +400,7 @@ func (s *Server) handleAgentRotate(w http.ResponseWriter, r *http.Request) {
 	}
 	a.TokenHash = tokenHash
 	a.TokenState = store.AgentTokenActive
+	a.TokenRevision++
 	a.ExpiresAt = expiresAt
 	record(a.Username, outcome)
 	users := map[string]*store.User{owner.ID: owner}
@@ -399,11 +408,21 @@ func (s *Server) handleAgentRotate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) revokeAgent(ctx context.Context, a *store.Agent, state string) error {
+	hosted := s.config.Tenancy.IsMultiTenant()
 	for range 3 {
-		err := s.store.Agents().SetAgentToken(ctx, a.ID, a.TokenHash, "", state, nil)
+		expect := store.AgentTokenExpect{
+			TokenHash: a.TokenHash,
+			State:     a.TokenState,
+			Revision:  a.TokenRevision,
+		}
+		err := s.store.Agents().SetAgentToken(ctx, a.ID, expect, "", state, nil, hosted)
 		if err == nil {
 			a.TokenHash, a.TokenState, a.ExpiresAt = "", state, nil
+			a.TokenRevision++
 			s.disconnectBot(ctx, a.UserID)
+			if hosted {
+				return nil
+			}
 			// Its devices go too, so no colleague's client lists them for new room keys (E4).
 			return s.store.E2EE().DeleteUserDevices(ctx, a.UserID)
 		}

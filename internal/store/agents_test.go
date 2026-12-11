@@ -54,23 +54,23 @@ func TestAgentStoreLifecycle(t *testing.T) {
 		}
 	}
 
-	if err := st.SetAgentToken(ctx, "agt_1", "hash1", "", store.AgentTokenExpired, nil); err != nil {
+	if err := st.SetAgentToken(ctx, "agt_1", store.AgentTokenExpect{TokenHash: "hash1", State: store.AgentTokenActive, Revision: 0}, "", store.AgentTokenExpired, nil, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.GetAgentByTokenHash(ctx, "hash1"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("expired token still resolved: %v", err)
 	}
-	if got, _ := st.GetAgent(ctx, "agt_1"); got.TokenHash != "" || got.TokenState != store.AgentTokenExpired {
+	if got, _ := st.GetAgent(ctx, "agt_1"); got.TokenHash != "" || got.TokenState != store.AgentTokenExpired || got.TokenRevision != 1 {
 		t.Fatalf("after expiry: %+v", got)
 	}
-	if err := st.SetAgentToken(ctx, "agt_1", "", "hash3", store.AgentTokenActive, nil); err != nil {
+	if err := st.SetAgentToken(ctx, "agt_1", store.AgentTokenExpect{TokenHash: "", State: store.AgentTokenExpired, Revision: 1}, "hash3", store.AgentTokenActive, nil, false); err != nil {
 		t.Fatal(err)
 	}
-	// A writer that read an older token hash loses: the newer one stays recorded.
-	if err := st.SetAgentToken(ctx, "agt_1", "", "hash4", store.AgentTokenActive, nil); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("SetAgentToken from a stale token hash: %v", err)
+	// A writer that read an older token snapshot loses: the newer one stays recorded.
+	if err := st.SetAgentToken(ctx, "agt_1", store.AgentTokenExpect{TokenHash: "", State: store.AgentTokenExpired, Revision: 1}, "hash4", store.AgentTokenActive, nil, false); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("SetAgentToken from a stale token snapshot: %v", err)
 	}
-	if err := st.SetAgentToken(ctx, "missing", "", "", store.AgentTokenRevoked, nil); !errors.Is(err, store.ErrNotFound) {
+	if err := st.SetAgentToken(ctx, "missing", store.AgentTokenExpect{State: store.AgentTokenActive}, "", store.AgentTokenRevoked, nil, false); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("SetAgentToken missing: %v", err)
 	}
 
@@ -115,7 +115,7 @@ func TestAgentTokenStateIsConsistent(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, b := range bad {
-		if err := st.SetAgentToken(ctx, "agt", "hash1", b.hash, b.state, nil); err == nil {
+		if err := st.SetAgentToken(ctx, "agt", store.AgentTokenExpect{TokenHash: "hash1", State: store.AgentTokenActive, Revision: 0}, b.hash, b.state, nil, false); err == nil {
 			t.Fatalf("SetAgentToken accepted %+v", b)
 		}
 	}
@@ -157,5 +157,104 @@ func TestRemovedAgentRetainsOffboardedOwnerForErasure(t *testing.T) {
 	}
 	if _, err := st.Users().GetUserByID(ctx, unrelated.ID); err != nil {
 		t.Fatalf("unrelated bot was guessed from its name: %v", err)
+	}
+}
+
+// TestAgentTokenRevokeBeatsStaleReissue verifies both race orderings between a bot token
+// reissue and a concurrent revoke (including the ABA case where inactive states share an empty
+// token_hash) on both SQLite and PostgreSQL.
+func TestAgentTokenRevokeBeatsStaleReissue(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := newTestStore(t).Agents()
+	expectOf := func(a *store.Agent) store.AgentTokenExpect {
+		return store.AgentTokenExpect{TokenHash: a.TokenHash, State: a.TokenState, Revision: a.TokenRevision}
+	}
+
+	// Ordering 1a: expired -> concurrent revoke commits first -> stale reissue must fail.
+	a1 := &store.Agent{
+		ID: "agt_race_1a", UserID: "bot_race_1a", Username: "agent-race-1a",
+		DisplayName: "Race 1a", OwnerUserID: "usr_race", TokenHash: "",
+		TokenState: store.AgentTokenExpired, CreatedBy: "admin",
+	}
+	if err := st.CreateAgent(ctx, a1); err != nil {
+		t.Fatal(err)
+	}
+	snap1a, err := st.GetAgent(ctx, a1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetAgentToken(ctx, a1.ID, expectOf(snap1a), "", store.AgentTokenRevoked, nil, false); err != nil {
+		t.Fatalf("ordering 1a concurrent revoke: %v", err)
+	}
+	if err := st.SetAgentToken(ctx, a1.ID, expectOf(snap1a), "hash_revived_1a", store.AgentTokenActive, nil, false); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("ordering 1a stale reissue after revoke = %v, want ErrNotFound", err)
+	}
+	if got, err := st.GetAgent(ctx, a1.ID); err != nil || got.TokenState != store.AgentTokenRevoked || got.TokenHash != "" || got.TokenRevision != 1 {
+		t.Fatalf("ordering 1a final state = %+v err=%v", got, err)
+	}
+
+	// Ordering 1b (ABA): revoked(rev=0) -> reissue(rev=1) -> revoke(rev=2) -> stale reissue(rev=0) must fail.
+	a1b := &store.Agent{
+		ID: "agt_race_1b", UserID: "bot_race_1b", Username: "agent-race-1b",
+		DisplayName: "Race 1b", OwnerUserID: "usr_race", TokenHash: "",
+		TokenState: store.AgentTokenRevoked, CreatedBy: "admin",
+	}
+	if err := st.CreateAgent(ctx, a1b); err != nil {
+		t.Fatal(err)
+	}
+	staleABA, err := st.GetAgent(ctx, a1b.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetAgentToken(ctx, a1b.ID, expectOf(staleABA), "hash_mid_1b", store.AgentTokenActive, nil, false); err != nil {
+		t.Fatalf("ordering 1b intervening reissue: %v", err)
+	}
+	mid, err := st.GetAgent(ctx, a1b.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetAgentToken(ctx, a1b.ID, expectOf(mid), "", store.AgentTokenRevoked, nil, false); err != nil {
+		t.Fatalf("ordering 1b intervening revoke: %v", err)
+	}
+	if err := st.SetAgentToken(ctx, a1b.ID, expectOf(staleABA), "hash_aba_revived", store.AgentTokenActive, nil, false); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("ordering 1b ABA stale reissue = %v, want ErrNotFound", err)
+	}
+	if got, err := st.GetAgent(ctx, a1b.ID); err != nil || got.TokenState != store.AgentTokenRevoked || got.TokenHash != "" || got.TokenRevision != 2 {
+		t.Fatalf("ordering 1b final state = %+v err=%v", got, err)
+	}
+
+	// Ordering 2: reissue commits first -> concurrent revoke retries on ErrNotFound and wins.
+	a2 := &store.Agent{
+		ID: "agt_race_2", UserID: "bot_race_2", Username: "agent-race-2",
+		DisplayName: "Race 2", OwnerUserID: "usr_race", TokenHash: "",
+		TokenState: store.AgentTokenExpired, CreatedBy: "admin",
+	}
+	if err := st.CreateAgent(ctx, a2); err != nil {
+		t.Fatal(err)
+	}
+	snap2, err := st.GetAgent(ctx, a2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetAgentToken(ctx, a2.ID, expectOf(snap2), "hash_reissued_2", store.AgentTokenActive, nil, false); err != nil {
+		t.Fatalf("ordering 2 reissue: %v", err)
+	}
+	// Revoke first attempts with stale snapshot (gets ErrNotFound), reloads, and commits revoke.
+	if err := st.SetAgentToken(ctx, a2.ID, expectOf(snap2), "", store.AgentTokenRevoked, nil, false); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("ordering 2 stale revoke = %v, want ErrNotFound", err)
+	}
+	fresh2, err := st.GetAgent(ctx, a2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetAgentToken(ctx, a2.ID, expectOf(fresh2), "", store.AgentTokenRevoked, nil, false); err != nil {
+		t.Fatalf("ordering 2 retried revoke: %v", err)
+	}
+	if got, err := st.GetAgent(ctx, a2.ID); err != nil || got.TokenState != store.AgentTokenRevoked || got.TokenHash != "" || got.TokenRevision != 2 {
+		t.Fatalf("ordering 2 final state = %+v err=%v", got, err)
+	}
+	if _, err := st.GetAgentByTokenHash(ctx, "hash_reissued_2"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("ordering 2 reissued token still active: %v", err)
 	}
 }

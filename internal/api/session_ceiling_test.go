@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -1104,8 +1105,16 @@ func TestHostedMigratedIdleBotExpiresOnStartupSweep(t *testing.T) {
 	}
 
 	// Deliberate rotation resets last_used_at atomically so the renewed token survives the sweep.
+	beforeRot, err := st.Agents().GetAgent(ctx, "agt_hmig_idle_used")
+	if err != nil {
+		t.Fatal(err)
+	}
 	newExp := now.Add(config.HostedAgentTokenMaxTTL)
-	if err := st.Agents().SetAgentToken(ctx, "agt_hmig_idle_used", "", crypto.SHA256Hex([]byte("kybot_rotated")), store.AgentTokenActive, &newExp); err != nil {
+	if err := st.Agents().SetAgentToken(ctx, "agt_hmig_idle_used", store.AgentTokenExpect{
+		TokenHash: beforeRot.TokenHash,
+		State:     beforeRot.TokenState,
+		Revision:  beforeRot.TokenRevision,
+	}, crypto.SHA256Hex([]byte("kybot_rotated")), store.AgentTokenActive, &newExp, true); err != nil {
 		t.Fatalf("SetAgentToken rotate: %v", err)
 	}
 	if err := srv.ExpireIdleAgents(ctx, now); err != nil {
@@ -1117,5 +1126,300 @@ func TestHostedMigratedIdleBotExpiresOnStartupSweep(t *testing.T) {
 	}
 	if renewed.TokenState != store.AgentTokenActive || renewed.TokenHash == "" || renewed.LastUsedAt == nil {
 		t.Fatalf("deliberately rotated bot should remain active with fresh last_used_at: %+v", renewed)
+	}
+}
+
+// TestHostedBotRenewalInvalidatesVouchedDevices verifies that renewing a hosted bot token
+// invalidates its uploaded devices and its owner-vouched device list so an admin cannot extend
+// a bot's encrypted access indefinitely without the owner vouching again.
+func TestHostedBotRenewalInvalidatesVouchedDevices(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	_, st, cfg := setupTestServer(t)
+	cfg.Tenancy = config.TenancyConfig{Mode: config.TenancyMulti, StaffOrgID: testStaffOrg}
+	cfg.Security.SessionTTL = config.SingleTenantSessionTTL
+	cfg.Security.CookieSecure = true
+	cfg.SSO.AutoProvision = true
+	idp := newFakeIdP(t, cfg)
+	srv := api.NewServer(cfg, st)
+
+	t0 := time.Now().UTC().Truncate(time.Second)
+	clk := newTestClock(t0)
+	srv.SetClock(clk.Now)
+	admitOrg(t, st, testStaffOrg)
+
+	signInAs := func(sub, uname string, groups []string) (*http.Cookie, *http.Cookie) {
+		t.Helper()
+		claims := map[string]any{
+			"sub":                sub,
+			"preferred_username": uname,
+			"org_id":             testStaffOrg,
+			"auth_time":          clk.Now().Unix(),
+		}
+		if len(groups) > 0 {
+			claims["groups"] = groups
+		}
+		w := idp.signIn(srv, claims)
+		var sc, cc *http.Cookie
+		for _, ck := range w.Result().Cookies() {
+			switch ck.Name {
+			case "__Host-ky_session":
+				sc = ck
+			case "__Host-ky_csrf":
+				cc = ck
+			}
+		}
+		if sc == nil || cc == nil {
+			t.Fatalf("signIn(%s) failed: %d %s", uname, w.Code, w.Body.String())
+		}
+		return sc, cc
+	}
+
+	staffAdmin := &store.User{
+		ID: "usr_staff_renew", Username: "staffrenew", Role: "admin", Status: "active",
+		SSOProvider: "kyidentity", SSOSubject: "staff-bot-renew-1", OrgID: testStaffOrg,
+	}
+	if err := st.Users().CreateUser(ctx, staffAdmin); err != nil {
+		t.Fatal(err)
+	}
+	staffSC, staffCC := signInAs("staff-bot-renew-1", "staffrenew", nil)
+	ownerSC, _ := signInAs("owner-bot-renew-1", "ownerrenew", nil)
+	peerSC, _ := signInAs("peer-bot-renew-1", "peerenew", nil)
+	owner, err := st.Users().GetUserBySSO(ctx, "kyidentity", "owner-bot-renew-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer, err := st.Users().GetUserBySSO(ctx, "kyidentity", "peer-bot-renew-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	staffDo := func(sc, cc *http.Cookie, method, path string, body any) *httptest.ResponseRecorder {
+		t.Helper()
+		var rdr *strings.Reader
+		if body != nil {
+			raw, _ := json.Marshal(body)
+			rdr = strings.NewReader(string(raw))
+		} else {
+			rdr = strings.NewReader("")
+		}
+		req := httptest.NewRequest(method, path, rdr)
+		req.AddCookie(sc)
+		if method != http.MethodGet {
+			req.AddCookie(cc)
+			req.Header.Set("X-CSRF-Token", cc.Value)
+			if body != nil {
+				req.Header.Set("Content-Type", "application/json")
+			}
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	createRec := staffDo(staffSC, staffCC, http.MethodPost, "/api/admin/agents", map[string]string{
+		"name":  "agent-hosted-vouch",
+		"owner": owner.ID,
+	})
+	if createRec.Code != http.StatusOK {
+		t.Fatalf("create hosted bot: %d %s", createRec.Code, createRec.Body.String())
+	}
+	var created struct {
+		Agent struct {
+			ID     string `json:"id"`
+			UserID string `json:"user_id"`
+		} `json:"agent"`
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(createRec.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	botID := created.Agent.UserID
+	shareRoom(t, st, testStaffOrg, owner.ID, botID)
+	shareRoom(t, st, testStaffOrg, peer.ID, botID)
+
+	// Set up owner's E2EE master key and device, and bot's device d1.
+	ownerID := newIdentity(t, testStaffOrg, owner.ID)
+	if rec := doBearerJSON(t, srv, http.MethodPut, "/api/v1/keys/master", ownerSC.Value, ownerID.put(t, 0), nil); rec.Code != http.StatusOK {
+		t.Fatalf("owner master key = %d %s", rec.Code, rec.Body.String())
+	}
+	ownerDev := newTestDevice(t, owner.ID, "OWNERDEVICE1")
+	registerDevice(t, srv, ownerSC.Value, ownerDev)
+	d1 := newTestDevice(t, botID, "BOTDEVICE1")
+	registerDevice(t, srv, created.Token, d1)
+
+	vouchPath := "/api/v1/keys/bots/" + botID + "/devices"
+	if rec := doBearerJSON(t, srv, http.MethodPut, vouchPath, ownerSC.Value, botList(t, ownerID, owner.ID, botID, 0, 1, d1), nil); rec.Code != http.StatusOK {
+		t.Fatalf("owner vouch = %d %s", rec.Code, rec.Body.String())
+	}
+
+	sendMail := func(tok string) int {
+		return doBearerJSON(t, srv, http.MethodPut, "/api/v1/to-device", tok, map[string]any{
+			"device_id": d1.id,
+			"messages":  []map[string]string{{"user_id": owner.ID, "device_id": ownerDev.id, "type": "olm.v1", "content": "x"}},
+		}, nil).Code
+	}
+	if c := sendMail(created.Token); c != http.StatusOK {
+		t.Fatalf("send before renewal = %d, want 200", c)
+	}
+
+	// Admin renews the bot token without the owner taking part.
+	renewRec := staffDo(staffSC, staffCC, http.MethodPost, "/api/admin/agents/"+created.Agent.ID+"/rotate", nil)
+	if renewRec.Code != http.StatusOK {
+		t.Fatalf("renew hosted bot = %d %s", renewRec.Code, renewRec.Body.String())
+	}
+	var renewed struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(renewRec.Body.Bytes(), &renewed); err != nil {
+		t.Fatal(err)
+	}
+
+	type queryResp struct {
+		Devices    map[string][]map[string]any `json:"devices"`
+		BotDevices map[string]struct {
+			OwnerID string              `json:"owner_id"`
+			Epoch   int64               `json:"epoch"`
+			Devices []map[string]string `json:"devices"`
+		} `json:"bot_devices"`
+		BotEpochs map[string]int64 `json:"bot_epochs"`
+	}
+	queryAs := func(tok string) queryResp {
+		t.Helper()
+		var q queryResp
+		rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/keys/query", tok, map[string]any{"user_ids": []string{botID}}, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("keys/query = %d %s", rec.Code, rec.Body.String())
+		}
+		decodeBody(t, rec.Body.Bytes(), &q)
+		return q
+	}
+
+	// Immediately after renewal: bot has no uploaded devices and no vouched device list.
+	if q := queryAs(peerSC.Value); len(q.Devices[botID]) != 0 || len(q.BotDevices) != 0 {
+		t.Fatalf("after hosted renewal, peer still sees bot devices or vouch: devices=%v bot_devices=%v", q.Devices[botID], q.BotDevices)
+	}
+
+	// Even if the bot re-uploads its exact same old keys with the renewed token, it must remain
+	// unvouched (no bot_devices in query, 403 on to-device) until the owner vouches again.
+	registerDevice(t, srv, renewed.Token, d1)
+	if q := queryAs(peerSC.Value); len(q.BotDevices) != 0 {
+		t.Fatalf("after bot re-uploaded old keys post-renewal, bot_devices still vouched: %+v", q.BotDevices)
+	}
+	if c := sendMail(renewed.Token); c != http.StatusForbidden {
+		t.Fatalf("bot sent mail after renewal without owner re-vouch = %d, want 403", c)
+	}
+
+	// Non-owner query does not receive bot_epochs; owner query sees epoch floor 1.
+	if q := queryAs(peerSC.Value); len(q.BotEpochs) != 0 {
+		t.Fatalf("peer received bot_epochs = %+v, want empty", q.BotEpochs)
+	}
+	if q := queryAs(ownerSC.Value); q.BotEpochs[botID] != 1 {
+		t.Fatalf("owner bot_epochs[%s] = %d, want 1", botID, q.BotEpochs[botID])
+	}
+
+	// Rolling back to epoch 1 must be refused; vouching at epoch 2 succeeds and restores trust.
+	if rec := doBearerJSON(t, srv, http.MethodPut, vouchPath, ownerSC.Value, botList(t, ownerID, owner.ID, botID, 0, 1, d1), nil); rec.Code != http.StatusConflict {
+		t.Fatalf("vouch rollback epoch 0->1 = %d %s, want 409", rec.Code, rec.Body.String())
+	}
+	if rec := doBearerJSON(t, srv, http.MethodPut, vouchPath, ownerSC.Value, botList(t, ownerID, owner.ID, botID, 1, 2, d1), nil); rec.Code != http.StatusOK {
+		t.Fatalf("owner re-vouch epoch 1->2 = %d %s", rec.Code, rec.Body.String())
+	}
+	if q := queryAs(peerSC.Value); q.BotDevices[botID].Epoch != 2 || len(q.BotDevices[botID].Devices) != 1 {
+		t.Fatalf("after owner re-vouch, peer query = %+v", q.BotDevices)
+	}
+	if c := sendMail(renewed.Token); c != http.StatusOK {
+		t.Fatalf("bot send after owner re-vouch = %d, want 200", c)
+	}
+}
+
+// TestHostedLegacyPendingPairingRefused verifies that in hosted multi-tenant mode, a pending
+// device pairing without ParentHardExpiresAt is refused instead of guessing created_at + 24h.
+func TestHostedLegacyPendingPairingRefused(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	_, st, cfg := setupTestServer(t)
+	cfg.Tenancy = config.TenancyConfig{Mode: config.TenancyMulti, StaffOrgID: testStaffOrg}
+	cfg.Security.SessionTTL = config.SingleTenantSessionTTL
+	cfg.Security.CookieSecure = true
+	srv := api.NewServer(cfg, st)
+
+	t0 := time.Now().UTC().Truncate(time.Second)
+	srv.SetClock(func() time.Time { return t0 })
+	const org = "00000000-0000-4000-8000-0000000000d9"
+	admitOrg(t, st, org)
+
+	u := &store.User{
+		ID: "u_legacy_pair", Username: "legacypair", Role: "user", Status: "active",
+		SSOProvider: "kyidentity", SSOSubject: "sub-legacy-pair", OrgID: org,
+	}
+	if err := st.Users().CreateUser(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an upgraded legacy pending pairing with zero ParentHardExpiresAt.
+	const secret = "legacy-pending-pairing-secret-0123456789abcdef"
+	if err := st.Devices().CreatePairing(ctx, &store.DevicePairing{
+		Secret:          secret,
+		UserID:          u.ID,
+		Status:          "pending",
+		CreatedAt:       t0,
+		ExpiresAt:       t0.Add(90 * time.Second),
+		AuthenticatedAt: t0.Add(-23 * time.Hour),
+	}, u.PasswordHash); err != nil {
+		t.Fatalf("CreatePairing: %v", err)
+	}
+
+	body := fmt.Sprintf(`{"secret":%q,"device_name":"legacy-phone","platform":"android"}`, secret)
+	req := httptest.NewRequest(http.MethodPost, "/api/devices/pair/verify", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("legacy pending pairing verify = %d %s, want 400 refused", rec.Code, rec.Body.String())
+	}
+	for _, ck := range rec.Result().Cookies() {
+		if ck.Name == "__Host-ky_session" || ck.Name == "ky_session" {
+			t.Fatalf("refused legacy pairing still set session cookie: %+v", ck)
+		}
+	}
+	var resp map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+	if tok, _ := resp["session_token"].(string); tok != "" {
+		t.Fatalf("refused legacy pairing returned session_token")
+	}
+	if _, err := st.Audit().LatestAuditRecord(ctx, "device.paired"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("refused legacy pairing logged device.paired audit: %v", err)
+	}
+}
+
+// TestSingleTenantBotRotationKeepsVouchedDevices verifies that single-tenant bot rotation
+// keeps existing vouched device behavior unchanged.
+func TestSingleTenantBotRotationKeepsVouchedDevices(t *testing.T) {
+	t.Parallel()
+	srv, st, _ := setupTestServer(t)
+	alice, _ := createChatTestUser(t, st, "u_st_rot_alice", "strotalice", "user")
+	aliceTok := freshSession(t, st, alice)
+	admin := loginAs(t, srv, st, "strotadmin", "admin")
+	created := decode[agentTokenBody](t, adminDo(t, srv, admin, http.MethodPost, "/api/admin/agents", map[string]string{
+		"name": "agent-st-rot", "owner": alice.ID,
+	}))
+	botID := created.Agent.UserID
+	aliceID := newIdentity(t, store.DefaultTenantID, alice.ID)
+	if rec := doBearerJSON(t, srv, http.MethodPut, "/api/v1/keys/master", aliceTok, aliceID.put(t, 0), nil); rec.Code != http.StatusOK {
+		t.Fatalf("master key = %d %s", rec.Code, rec.Body.String())
+	}
+	d1 := newTestDevice(t, botID, "STBOTDEVICE1")
+	registerDevice(t, srv, created.Token, d1)
+	if rec := doBearerJSON(t, srv, http.MethodPut, "/api/v1/keys/bots/"+botID+"/devices", aliceTok, botList(t, aliceID, alice.ID, botID, 0, 1, d1), nil); rec.Code != http.StatusOK {
+		t.Fatalf("vouch = %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := adminDo(t, srv, admin, http.MethodPost, "/api/admin/agents/"+created.Agent.ID+"/rotate", nil); rec.Code != http.StatusOK {
+		t.Fatalf("single-tenant rotate = %d %s", rec.Code, rec.Body.String())
+	}
+	var q botQuery
+	decodeBody(t, doBearerJSON(t, srv, http.MethodPost, "/api/v1/keys/query", aliceTok, map[string]any{"user_ids": []string{botID}}, nil).Body.Bytes(), &q)
+	if len(q.Devices[botID]) != 1 || q.BotDevices[botID].Epoch != 1 {
+		t.Fatalf("single-tenant rotate altered bot devices: devices=%v bot_devices=%+v", q.Devices[botID], q.BotDevices)
 	}
 }

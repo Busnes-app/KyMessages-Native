@@ -242,7 +242,7 @@ export const Agents: React.FC = () => {
         ? 'Rotate'
         : 'Reissue';
     const confirmMsg = renewMode
-      ? `Renew token for ${agent.username}?\n\nA new ${maxDays ?? 90}-day token will be issued, and the current token and any active WebSocket session will be disconnected immediately.`
+      ? `Renew token for ${agent.username}?\n\nA new ${maxDays ?? 90}-day token will be issued. The current token, active WebSocket sessions, and owner-vouched devices will be invalidated immediately, and the bot's owner will need to vouch for it again.`
       : `Rotate token for ${agent.username}?\n\nThe current token and any active WebSocket session will be disconnected immediately.`;
     if (agent.token_state === 'active' && !window.confirm(confirmMsg)) {
       return;
@@ -259,7 +259,7 @@ export const Agents: React.FC = () => {
       setRevealed(rotated);
       setActionNotice(
         renewMode
-          ? `Renewed token for ${rotated.agent.username}. Copy it below now.`
+          ? `Renewed token for ${rotated.agent.username}. Copy it below now; its owner must vouch for the bot's devices again before it can read encrypted rooms.`
           : `Issued a new token for ${rotated.agent.username}. Copy it below now.`,
       );
       await load();

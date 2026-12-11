@@ -136,7 +136,7 @@ describe('Agents', () => {
     fireEvent.click(renewButtons[0]);
 
     expect(await screen.findByText('kybot_renewed_token')).toBeTruthy();
-    expect(screen.getByText(/Renewed token for agent-triage/i)).toBeTruthy();
+    expect(screen.getByText(/Renewed token for agent-triage.*vouch/i)).toBeTruthy();
   });
 
   it('refuses a malformed server response', async () => {

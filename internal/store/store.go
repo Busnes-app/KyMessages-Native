@@ -492,6 +492,13 @@ type SettingsStore interface {
 	GetAllSettings(ctx context.Context) (map[string]string, error)
 }
 
+// AgentTokenExpect names the agent token snapshot that SetAgentToken compares against.
+type AgentTokenExpect struct {
+	TokenHash string
+	State     string
+	Revision  int64
+}
+
 // AgentStore is the registry of native chat bot/agent accounts.
 type AgentStore interface {
 	// CreateAgent returns ErrAlreadyExists when the username or backing user_id is taken.
@@ -503,11 +510,14 @@ type AgentStore interface {
 	ListAgents(ctx context.Context) ([]*Agent, error)
 	// ListAgentsByOwner returns agents owned by ownerUserID.
 	ListAgentsByOwner(ctx context.Context, ownerUserID string) ([]*Agent, error)
-	// SetAgentToken records the agent's current token hash, state, and optional absolute expiry:
-	// a non-empty hash with AgentTokenActive, or "" (with nil expiresAt) with AgentTokenRevoked
-	// or AgentTokenExpired. It returns ErrNotFound unless the agent still holds fromTokenHash,
-	// so a concurrent change is never overwritten.
-	SetAgentToken(ctx context.Context, id, fromTokenHash, newTokenHash, state string, expiresAt *time.Time) error
+	// SetAgentToken records the agent's current token hash, state, and optional absolute expiry,
+	// incrementing token_revision: a non-empty hash with AgentTokenActive, or "" (with nil
+	// expiresAt) with AgentTokenRevoked or AgentTokenExpired. It returns ErrNotFound unless the
+	// agent still matches from (token_hash, token_state, and token_revision), so a concurrent
+	// revoke or change is never overwritten. When invalidateDevices is true, it also removes the
+	// bot's E2EE devices and clears its owner-signed bot device list (keeping the epoch floor)
+	// in the same transaction.
+	SetAgentToken(ctx context.Context, id string, from AgentTokenExpect, newTokenHash, state string, expiresAt *time.Time, invalidateDevices bool) error
 	// TouchAgentLastUsed records the most recent authenticated API/WS use of the agent.
 	TouchAgentLastUsed(ctx context.Context, id string, at time.Time) error
 	DeleteAgent(ctx context.Context, id string) error

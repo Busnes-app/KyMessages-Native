@@ -84,3 +84,33 @@ func TestAuthenticateRequestPropagatesTouchSessionError(t *testing.T) {
 		t.Fatalf("AuthenticateRequest returned user=%v sess=%v on TouchSession failure, want nil", gotUser, gotSess)
 	}
 }
+
+func TestHostedIssueDerivedSessionRefusesZeroParentHardExpiry(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, err := store.Open(ctx, testdb.Config(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	u := &store.User{
+		ID: "usr_derived_zero", Username: "derivedzero", Role: "user", Status: "active", SSOProvider: "local",
+	}
+	if err := st.Users().CreateUser(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.SecurityConfig{SessionSecret: "0123456789abcdef0123456789abcdef", CookieSecure: true}
+	sm := NewSessionManager(st, cfg)
+	sm.EnableHostedCeilings()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/devices/pair/verify", nil)
+	rec := httptest.NewRecorder()
+	sess, tok, err := sm.IssueDerivedSession(ctx, rec, req, u, time.Now().UTC(), time.Time{})
+	if !errors.Is(err, store.ErrSessionExpired) {
+		t.Fatalf("IssueDerivedSession(zero parentHard) err = %v, want ErrSessionExpired", err)
+	}
+	if sess != nil || tok != "" {
+		t.Fatalf("IssueDerivedSession(zero parentHard) returned sess=%v tok=%q, want nil/empty", sess, tok)
+	}
+}

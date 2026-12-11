@@ -83,6 +83,11 @@ func (s *Server) handlePairVerify(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, "Pairing failed")
 		return
 	}
+	if pairing.UserID != "" && s.config.Tenancy.IsMultiTenant() && pairing.ParentHardExpiresAt.IsZero() {
+		// Refuse legacy pending pairings with no recorded parent deadline rather than guessing.
+		s.writeError(w, http.StatusBadRequest, devices.ErrPairingNotFound.Error())
+		return
+	}
 	_ = s.store.Audit().LogAudit(r.Context(), &store.AuditRecord{
 		UserID:    user.ID,
 		Action:    "device.paired",
@@ -96,11 +101,7 @@ func (s *Server) handlePairVerify(w http.ResponseWriter, r *http.Request) {
 	if pairing.UserID != "" {
 		// Pairing verifies no credentials, so the new session is only as fresh as its parent
 		// and never outlives its parent's absolute hosted deadline.
-		parentHard := pairing.ParentHardExpiresAt
-		if parentHard.IsZero() && s.config.Tenancy.IsMultiTenant() && !pairing.CreatedAt.IsZero() {
-			parentHard = pairing.CreatedAt.UTC().Add(s.config.Security.EffectiveForTenancy(s.config.Tenancy).SessionTTL)
-		}
-		_, rawToken, err := s.sessions.IssueDerivedSession(r.Context(), w, r, user, pairing.AuthenticatedAt, parentHard, pairing.SSOSession)
+		_, rawToken, err := s.sessions.IssueDerivedSession(r.Context(), w, r, user, pairing.AuthenticatedAt, pairing.ParentHardExpiresAt, pairing.SSOSession)
 		if err != nil {
 			if errors.Is(err, store.ErrSessionExpired) {
 				s.writeAuthError(w, err)

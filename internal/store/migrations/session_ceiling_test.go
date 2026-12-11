@@ -64,6 +64,7 @@ func TestMigration77BackfillsAgentExpiry(t *testing.T) {
 
 	exec(`INSERT INTO users (id, username, created_at, updated_at) VALUES ('owner1', 'owner1', ?, ?)`, now, now)
 	exec(`INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES ('legacy_sess', 'owner1', ?, ?)`, now, now.Add(7*24*time.Hour))
+	exec(`INSERT INTO device_pairings (secret, user_id, status, created_at, expires_at, authenticated_at) VALUES ('single_pending', 'owner1', 'pending', ?, ?, ?)`, now, now.Add(90*time.Second), now)
 
 	// Active recent agent -> created_at + 90d (now + 80d).
 	exec(`INSERT INTO agents (id, user_id, username, display_name, owner_user_id, token_hash, token_state, created_by, created_at) VALUES ('agt_recent', 'bot_recent', 'agent-recent', 'Recent', 'owner1', 'hash_recent', 'active', 'admin', ?)`, recentCreated)
@@ -124,6 +125,14 @@ func TestMigration77BackfillsAgentExpiry(t *testing.T) {
 	if hard.Valid || idle != 0 || active.Valid || kind != "" {
 		t.Errorf("legacy_sess got hard=%v idle=%d active=%v kind=%q, want NULL/0/NULL/''", hard, idle, active, kind)
 	}
+	var rev int64
+	if err := db.QueryRowContext(ctx, rebind(`SELECT token_revision FROM agents WHERE id = 'agt_recent'`)).Scan(&rev); err != nil || rev != 0 {
+		t.Errorf("agt_recent token_revision = %d err=%v, want 0", rev, err)
+	}
+	var singlePending int
+	if err := db.QueryRowContext(ctx, rebind(`SELECT COUNT(*) FROM device_pairings WHERE secret = 'single_pending'`)).Scan(&singlePending); err != nil || singlePending != 1 {
+		t.Errorf("single_pending count = %d err=%v, want 1", singlePending, err)
+	}
 }
 
 // In a multi-tenant database (tenancy.mode = 'multi'), migration 77 records migration time in
@@ -178,6 +187,7 @@ func TestLegacyHostedSessionMigration77PreservesNative(t *testing.T) {
 	exec(`INSERT INTO users (id, username, created_at, updated_at) VALUES ('u_multi', 'umulti', ?, ?)`, now, now)
 	exec(`INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES ('legacy_native_7d', 'u_multi', ?, ?)`, now, want7d)
 	exec(`INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES ('legacy_2h', 'u_multi', ?, ?)`, now, want2h)
+	exec(`INSERT INTO device_pairings (secret, user_id, status, created_at, expires_at, authenticated_at) VALUES ('multi_pending', 'u_multi', 'pending', ?, ?, ?)`, now, now.Add(90*time.Second), now)
 
 	before := time.Now().UTC()
 	if err := migrations.Run(ctx, db, cfg.Driver); err != nil {
@@ -209,5 +219,10 @@ func TestLegacyHostedSessionMigration77PreservesNative(t *testing.T) {
 	}
 	if !active2h.Valid || !exp2h.UTC().Equal(want2h) {
 		t.Errorf("legacy_2h got exp=%v active=%v, want exp=%v active=non-null", exp2h.UTC(), active2h, want2h)
+	}
+	// Pre-migration multi-tenant pending pairings have no parent_hard_expires_at and must be dropped.
+	var multiPending int
+	if err := db.QueryRowContext(ctx, rebind(`SELECT COUNT(*) FROM device_pairings WHERE secret = 'multi_pending'`)).Scan(&multiPending); err != nil || multiPending != 0 {
+		t.Errorf("multi_pending count = %d err=%v, want 0 (dropped on upgrade)", multiPending, err)
 	}
 }

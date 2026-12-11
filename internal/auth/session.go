@@ -122,6 +122,9 @@ func (sm *SessionManager) IssueFreshSession(ctx context.Context, w http.Response
 // session's hard deadline and cookie lifetime are capped to the earlier of parentHardExpiresAt
 // and the configured maximum so pairing can never extend the absolute ceiling.
 func (sm *SessionManager) IssueDerivedSession(ctx context.Context, w http.ResponseWriter, r *http.Request, user *store.User, authenticatedAt, parentHardExpiresAt time.Time, binding ...store.SSOSession) (*store.Session, string, error) {
+	if sm.hosted && parentHardExpiresAt.IsZero() {
+		return nil, "", store.ErrSessionExpired
+	}
 	return sm.issueWebSession(ctx, w, r, user, authenticatedAt, parentHardExpiresAt, binding...)
 }
 
