@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"crypto/cipher"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -28,10 +29,11 @@ type SQLStore struct {
 	suiteReplay *suiteReplayStore
 	presence    *presenceStore
 	e2ee        *e2eeStore
+	pushAEAD    cipher.AEAD // seals push_subscriptions.auth_secret; nil without a key
 }
 
 // newSQLStore creates and initializes a SQLStore, running migrations automatically.
-func newSQLStore(ctx context.Context, db, readDB *sql.DB, driver string) (*SQLStore, error) {
+func newSQLStore(ctx context.Context, db, readDB *sql.DB, driver string, key []byte) (*SQLStore, error) {
 	driver = strings.ToLower(driver)
 	if driver == "postgresql" {
 		driver = "postgres"
@@ -49,10 +51,23 @@ func newSQLStore(ctx context.Context, db, readDB *sql.DB, driver string) (*SQLSt
 		readDB = db
 	}
 
+	aead, err := newPushSealer(key)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	s := &SQLStore{
-		db:     db,
-		readDB: readDB,
-		driver: driver,
+		db:       db,
+		readDB:   readDB,
+		driver:   driver,
+		pushAEAD: aead,
+	}
+	if err := s.sealLegacyPushAuth(ctx); err != nil {
+		if readDB != db {
+			_ = readDB.Close()
+		}
+		_ = db.Close()
+		return nil, fmt.Errorf("seal push subscription secrets: %w", err)
 	}
 
 	s.users = &userStore{store: s}

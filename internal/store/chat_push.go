@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"errors"
+	"log"
 	"strings"
 	"unicode/utf8"
 
@@ -107,6 +108,11 @@ func (c *chatStore) UpsertPushSubscription(ctx context.Context, sessionHash stri
 	err = tx.QueryRowContext(ctx, c.store.rebind(lookup), sub.Endpoint).Scan(
 		&existingID, &existingTenant, &existingUser, &existingP256DH, &existingAuth, &existingUsed)
 
+	if err == nil {
+		if existingAuth, err = c.store.openPushAuth(existingID, existingAuth); err != nil {
+			return nil, err
+		}
+	}
 	out := &PushSubscription{
 		TenantID:   tenantID,
 		UserID:     sub.UserID,
@@ -123,11 +129,15 @@ func (c *chatStore) UpsertPushSubscription(ctx context.Context, sessionHash stri
 		out.ID = existingID
 		out.CreatedAt = now
 		out.LastUsedAt = existingUsed
+		sealed, err := c.store.sealPushAuth(out.ID, out.AuthSecret)
+		if err != nil {
+			return nil, err
+		}
 		if _, err := tx.ExecContext(ctx, c.store.rebind(`
 			UPDATE push_subscriptions
 			SET p256dh = ?, auth_secret = ?, user_agent = ?, created_at = ?, sso_sid = ?
 			WHERE id = ?
-		`), out.P256DH, out.AuthSecret, out.UserAgent, out.CreatedAt, sid, out.ID); err != nil {
+		`), out.P256DH, sealed, out.UserAgent, out.CreatedAt, sid, out.ID); err != nil {
 			return nil, err
 		}
 	case err == nil || errors.Is(err, sql.ErrNoRows):
@@ -147,11 +157,15 @@ func (c *chatStore) UpsertPushSubscription(ctx context.Context, sessionHash stri
 		out.ID = "ps_" + uuid.Must(uuid.NewV7()).String()
 		out.CreatedAt = now
 		out.LastUsedAt = 0
+		sealed, err := c.store.sealPushAuth(out.ID, out.AuthSecret)
+		if err != nil {
+			return nil, err
+		}
 		if _, err := tx.ExecContext(ctx, c.store.rebind(`
 			INSERT INTO push_subscriptions
 				(id, tenant_id, user_id, endpoint, p256dh, auth_secret, user_agent, created_at, last_used_at, sso_sid)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
-		`), out.ID, out.TenantID, out.UserID, out.Endpoint, out.P256DH, out.AuthSecret, out.UserAgent, out.CreatedAt, sid); err != nil {
+		`), out.ID, out.TenantID, out.UserID, out.Endpoint, out.P256DH, sealed, out.UserAgent, out.CreatedAt, sid); err != nil {
 			return nil, err
 		}
 	default:
@@ -218,7 +232,7 @@ func (c *chatStore) ListPushSubscriptions(ctx context.Context, tenantID, userID 
 		return nil, err
 	}
 	defer rows.Close()
-	return scanPushSubscriptions(rows)
+	return c.store.scanPushSubscriptions(rows)
 }
 
 // ListPushRecipients loads the push subscriptions of those userIDs who are, right now, members
@@ -250,7 +264,7 @@ func (c *chatStore) ListPushRecipients(ctx context.Context, tenantID, roomID str
 		return nil, err
 	}
 	defer rows.Close()
-	return scanPushSubscriptions(rows)
+	return c.store.scanPushSubscriptions(rows)
 }
 
 // DeletePushSubscriptionByEndpoint removes one push subscription owned by (tenantID, userID).
@@ -285,17 +299,23 @@ func (c *chatStore) TouchPushSubscription(ctx context.Context, id string, usedAt
 	return err
 }
 
-func scanPushSubscriptions(rows *sql.Rows) ([]*PushSubscription, error) {
+func (s *SQLStore) scanPushSubscriptions(rows *sql.Rows) ([]*PushSubscription, error) {
 	var out []*PushSubscription
 	for rows.Next() {
-		var s PushSubscription
+		var sub PushSubscription
 		if err := rows.Scan(
-			&s.ID, &s.TenantID, &s.UserID, &s.Endpoint,
-			&s.P256DH, &s.AuthSecret, &s.UserAgent, &s.CreatedAt, &s.LastUsedAt,
+			&sub.ID, &sub.TenantID, &sub.UserID, &sub.Endpoint,
+			&sub.P256DH, &sub.AuthSecret, &sub.UserAgent, &sub.CreatedAt, &sub.LastUsedAt,
 		); err != nil {
 			return nil, err
 		}
-		out = append(out, &s)
+		auth, err := s.openPushAuth(sub.ID, sub.AuthSecret)
+		if err != nil { // one unreadable row must not silence everyone else's pushes
+			log.Printf("[PUSH] skipping subscription %s: %v", sub.ID, err)
+			continue
+		}
+		sub.AuthSecret = auth
+		out = append(out, &sub)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

@@ -11,6 +11,7 @@ import (
 
 	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/store"
+	"github.com/Busnes-app/ky_server_base/internal/testdb"
 )
 
 // seedGrants gives one user a session, an MFA challenge, a device pairing, an
@@ -160,7 +161,7 @@ func TestRestoreGrantInvalidationRollsBackWhenAuditFails(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "restore.db")
-	st, err := store.Open(ctx, config.DatabaseConfig{Driver: "sqlite", DSN: path})
+	st, err := store.Open(ctx, config.DatabaseConfig{Driver: "sqlite", DSN: path, EncryptionKey: testdb.Key})
 	if err != nil {
 		t.Fatal(err)
 	}
