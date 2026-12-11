@@ -449,16 +449,24 @@ starve message notifications, or the other way round.
       session hash>`, `target_tenant_id = <caller org>`, `target_user_id = <caller user>`,
       `room_id = {id}`, and `room_tenant_id = <room org>` (else **404**, admitting no seat and
       starting no call).
-    - Require `state IN ('pending', 'ringing')`, `now < expires_at`, and that the room
-      currently has an active call whose `call_generation` equals `call_rings.call_generation`
-      (else finalize the ring if still non-final, queue its `ring_end` if `sent_at` is set, and
-      return **409 `ring_ended`** with no metadata — admitting no seat, starting no new call,
-      and creating no new `call_rings`, `ring` wakes or budget charges).
     - Require normal call-join eligibility (active non-bot member under `principal_tenant_id`,
-      `LiveCrossOrgContact` for cross-org calls, open room, available capacity).
-    - On success, admit the seat into that exact `call_generation`, mark all non-final rings
-      of this user for this `call_generation` as `answered`, and queue `ring_end` wakes to that
-      user's other `ringing` devices in the same transaction.
+      `LiveCrossOrgContact` for cross-org calls, open room, available capacity) and that the
+      room currently has an active call whose `call_generation` equals
+      `call_rings.call_generation`.
+    - **First admission or idempotent retry:**
+      - If `state IN ('pending', 'ringing')` and `now < expires_at`: admit the seat into that
+        exact `call_generation`, mark all non-final rings of this user for this
+        `call_generation` as `answered`, and queue `ring_end` wakes to that user's other
+        `ringing` devices in the same transaction.
+      - If `state = 'answered'` and **this exact session already holds an active `call_seats`
+        row (`session_hash = <caller session hash>`) in that same active `call_generation`**:
+        treat the request as an idempotent retry after a lost HTTP response and return **200**
+        with the current seat/join grant (creating no new call, rings or wakes).
+      - Otherwise (finalized without a seat for this session — including answered on another
+        device or after leaving — expired, or call ended / replaced by a newer generation):
+        finalize the ring if still non-final, queue its `ring_end` if `sent_at` is set, and
+        return **409 `ring_ended`** with no metadata — admitting no seat, starting no new call,
+        and creating no new `call_rings`, `ring` wakes or budget charges.
 - `display_name` is the caller's server profile name, which the server already holds in
   plaintext. No message or room content is returned.
 - `guests: true` when the call has guest participants (§5.6).
@@ -520,9 +528,10 @@ starve message notifications, or the other way round.
   directly (never via `RingActionReceiver`, avoiding Android 12+ notification-trampoline
   blocks); Decline is a broadcast PendingIntent targeting `RingActionReceiver`.
   `RingController` keeps an in-memory map
-  `(handle, SessionIdentity, epoch) → {ring_id, room_id, video, guests}` for the lifetime of
-  the active ring in this process; a handle that is stale for the current identity and epoch,
-  or whose ring has ended, does nothing. Whenever a consumed `open` or `answer` action returns
+  `(handle, SessionIdentity, epoch) → {ring_id, room_id, caller_name, video, guests}` for the
+  lifetime of the active ring in this process; a handle that is stale for the current identity
+  and epoch, or whose ring has ended, does nothing. Whenever a consumed `open` or `answer`
+  action returns
   to ringing without ending the call (for example when the user cancels unlock, §5.4),
   `RingController` rotates the handle and request codes, updates any open `RingActivity` to the
   new handle, and re-posts the notification by tag (`ring_id`, `setOnlyAlertOnce(true)`) with
@@ -588,12 +597,13 @@ that may be cold.
        NOTHING`. Only the reserver acts. Every later wake for that `ring_id` only drives the
        slot to `ended`.
      - When ringing starts, `RingController` allocates the PendingIntent's random local handle
-       and maps `(handle, SessionIdentity, epoch) → {ring_id, room_id, video, guests}` in
-       memory for the ring's lifetime. `wake_sealed` is still cleared to NULL when the wake
-       reaches `done(rang)`; Decline resolves the handle to `ring_id` and calls
+       and maps `(handle, SessionIdentity, epoch) → {ring_id, room_id, caller_name, video,
+       guests}` in memory for the ring's lifetime. `wake_sealed` is still cleared to NULL when
+       the wake reaches `done(rang)`; Decline resolves the handle to `ring_id` and calls
        `POST /api/v1/rings/{ring_id}/decline`, and Answer resolves it to `(ring_id, room_id)`
        and passes `ring_id` to `POST /api/v1/rooms/{room_id}/calls/join` (§4.6, §5.4). The
-       handle entry is removed when the ring ends or on any epoch bump.
+       handle entry is removed when the ring ends or on any epoch bump. No `room_id` or
+       `caller_name` is persisted in `ring_slots`.
      - **Stale `reserved` slot (not yet rung):** a slot whose lease has expired and whose
        holder is gone (the same rule as wakes) moves to a new holder by compare-and-set on
        `(owner, task_gen)`. The new holder first compensates: it cancels the notification by
@@ -611,7 +621,9 @@ that may be cold.
        - **If that ring later ends unanswered, the normal end and missed handling applies:**
          the server queues an end wake for every device the ring reached (§4.3). That end
          wake has its own raw id, so it can be claimed even if it restarts the process.
-         `expired` or `cancelled` posts the missed-call notice; `answered` stops silently.
+         `expired` or `cancelled` posts the generic missed-call notice opening Chat's room
+         list (§5.5, because no `room_id` or caller name is persisted on disk and final
+         claims return no metadata); `answered` stops silently.
    - **Idempotent side effects:**
      - **Notification:** tag = `ring_id`, with a stable id stored in the slot. Posting again
        replaces it and never duplicates.
@@ -697,16 +709,20 @@ that may be cold.
      activity PendingIntent (no broadcast-receiver trampoline; tapping Answer inside
      `RingActivity` or via Telecom calls `RingController` directly). `RingController` verifies
      the local handle against the current `(SessionIdentity, epoch)` and resolves it to
-     `{ring_id, room_id, video, guests}`. If the handle is stale or the ring already ended,
-     `RingActivity` finishes immediately and Answer does nothing.
+     `{ring_id, room_id, caller_name, video, guests}`. If the handle is stale or the ring
+     already ended, `RingActivity` finishes immediately and Answer does nothing.
   2. Keep the pending answer `(ring_id, room_id, SessionIdentity, epoch)` in memory on
      `RingController` (never in an exported intent).
   3. From `RingActivity`, ask the lifecycle to unlock. The subkey needs an unlocked device, so
      the system keyguard prompt shows, plus BiometricPrompt when "require device lock" is on.
      Once unlocked, hand off from `RingActivity` to `MainActivity`.
   4. At Ready — only if `(SessionIdentity, epoch)` still matches and the ring has not ended —
-     call `POST /api/v1/rooms/{room_id}/calls/join` with `ring_id` (§4.6). On success, stop the
-     ring notification, mark the slot `ended`, invalidate the handle and enter the call.
+     call `POST /api/v1/rooms/{room_id}/calls/join` with `ring_id` (§4.6). On a transient
+     network error (for example a lost HTTP response after commit), the client may retry
+     `calls/join` with the same `ring_id` while `(SessionIdentity, epoch)` still matches and
+     the ring has not ended locally; the server returns idempotent 200 if this session already
+     holds the seat in that `call_generation`. On success, stop the ring notification, mark the
+     slot `ended`, invalidate the handle and enter the call.
   - If `calls/join` returns `409 ring_ended` (or `404`), stop ringing, mark the slot `ended`,
     invalidate the handle and show "Call ended". Never retry `calls/join` without `ring_id`.
   - If an end wake or an epoch bump arrives while unlocking, cancel the pending answer
@@ -770,10 +786,16 @@ that may be cold.
 - **Answered elsewhere:** the end wake, or a claim showing a final state, stops ringing with no
   missed-call notice.
 - **Missed call:**
-  - When a ring ends `expired` or `cancelled` and this device did not answer or decline, post
-    "Missed call from {name}", or "Missed call" if the claim failed.
+  - When a ring ends `expired` or `cancelled` and this device did not answer or decline:
+    - if `RingController` still holds the in-memory ring record (`room_id`, `caller_name`) for
+      that `ring_id` in this process, post "Missed call from {name}", and tapping it opens
+      `room_id`;
+    - otherwise (after a mid-ring process death, where the in-memory record is gone and the
+      final end-wake claim returns no metadata, or if a claim failed), no `room_id` or caller
+      name is persisted in no-unlock storage, so post generic "Missed call", and tapping it
+      opens Chat's room list (`MainActivity` home).
   - It goes on a new channel, `kymessages_missed_calls` (`IMPORTANCE_DEFAULT`),
-    `VISIBILITY_PRIVATE` with a content-free public version. Tapping it opens the room.
+    `VISIBILITY_PRIVATE` with a content-free public version.
 - **Do Not Disturb and silent mode:**
   - `CATEGORY_CALL` with the system DND rules. Calls break through only where the user's
     "calls" DND exception allows. The app maps no contacts, so by default DND silences rings.
@@ -899,8 +921,12 @@ that may be cold.
   when the room is empty, and creates no new `call_rings`, `ring` wakes or ring-budget charges.
   Separately, a `ring_id` owned by another session, user, org or room returns `404` with no
   seat or call created; a matching live generation admits the seat and marks the user's rings
-  `answered` in the same transaction. Revert proof: omitting the `ring_id`/`call_generation`
-  check lets the delayed Answer join generation 2 or start a new call and fan out wakes.
+  `answered` in the same transaction; retrying `calls/join` with the same `ring_id` from that
+  already-seated session after a lost HTTP response returns idempotent `200` (same generation,
+  no new call or wakes), while another device of the same user retrying with its unseated
+  `ring_id` (or retrying after leaving or after the generation ends) returns `409 ring_ended`.
+  Revert proof: omitting the `ring_id`/`call_generation` check lets the delayed Answer join
+  generation 2 or start a new call and fan out wakes.
 - **Decline by `ring_id` (`POST /api/v1/rings/{ring_id}/decline`):**
   - target session declines an active ring → all of that user's non-final rings for the
     `call_generation` become `declined`, `ring_end` wakes are queued to the user's `ringing`
@@ -937,8 +963,10 @@ that may be cold.
     compare-and-set, compensated, and rings if the ring is still current;
   - **mid-ring process death is not recovered:** a wake reaches `done(rang)` and the process is
     killed while ringing. On restart the `ringing` slot is compensated and marked `ended` and
-    never rings again. The later end wake for that ring (an `expired` ring) posts the
-    missed-call notice; an `answered` end stops silently;
+    never rings again. The later end wake for that ring (an `expired` ring) posts generic
+    "Missed call" whose tap opens Chat's room list (`MainActivity` home), because no `room_id`
+    or caller name is persisted on disk and final claims return no metadata; an `answered` end
+    stops silently;
   - purge removes terminal wakes and `ended` slots after 24 h, and abandoned slots after their
     ring window;
   - **restart recovery, end to end:** a wake is persisted with `wake_sealed`, its first claim
@@ -970,17 +998,19 @@ that may be cold.
     handles: the second ring's action hits the first;
   - **decline after `done(rang)`:** once ringing starts and `wake_sealed` is NULL, tapping
     Decline resolves the PendingIntent's local handle through `RingController`'s
-    `(handle, SessionIdentity, epoch) → {ring_id, room_id, video, guests}` map, stops local
-    ringing synchronously, invalidates the handle, and calls `port.decline(ringId)`
+    `(handle, SessionIdentity, epoch) → {ring_id, room_id, caller_name, video, guests}` map,
+    stops local ringing synchronously, invalidates the handle, and calls `port.decline(ringId)`
     (`POST /api/v1/rings/{ring_id}/decline`) without needing `w`; a stale handle (wrong
     identity or epoch, or an already-ended ring) is a no-op with no network call;
   - **answer sends `ring_id` and fences unlock:** notification Answer uses an activity
     PendingIntent targeting `RingActivity` directly (no `RingActionReceiver` trampoline) while
     Decline uses `RingActionReceiver`; tapping Answer resolves the local handle to
     `{ring_id, room_id}` and sends `ring_id` on `POST /api/v1/rooms/{room_id}/calls/join` at
-    Ready; if `409 ring_ended` is returned, the app stops ringing, marks the slot `ended`,
-    invalidates the handle and never retries without `ring_id`; if an end wake or epoch bump
-    arrives during unlock, the pending answer is cancelled and no `calls/join` is sent;
+    Ready (retrying with the same `ring_id` on a transient network error succeeds idempotently
+    when the server already committed this session's seat); if `409 ring_ended` is returned,
+    the app stops ringing, marks the slot `ended`, invalidates the handle and never retries
+    without `ring_id`; if an end wake or epoch bump arrives during unlock, the pending answer
+    is cancelled and no `calls/join` is sent;
   - **cancelled unlock refreshes Answer:** cancelling unlock while a ring is still active
     rotates the ring handle and request codes, invalidates the consumed handle, and re-posts
     the notification by tag (`ring_id`, `setOnlyAlertOnce(true)`) with fresh
