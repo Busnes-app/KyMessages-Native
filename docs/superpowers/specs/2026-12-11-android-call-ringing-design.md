@@ -1,6 +1,6 @@
 # Incoming-call push ringing for Chat Android
 
-Status: draft for owner approval, 11 Dec 2026. Revised for council round 1 (eight findings).
+Status: draft for owner approval, 11 Dec 2026. Revised for council rounds 1 and 2.
 **No code until the owner approves.**
 
 Owner, 11 Dec: "I want push ringing added to the Android app. Once all the Android Apps are
@@ -141,9 +141,14 @@ Calls, as kypost-android does.
   - `expires_at` (+45 s), `created_at`, `sent_at`, `ended_at`
   - In a same-org room all three tenant fields hold the same org.
 - **`push_wakes` (the outbox):**
-  - `wake_hash` (SHA-256 of the wake id, so the raw id is never stored), `ring_id`,
+  - `id`, `wake_hash` (SHA-256 of the wake id; claims look it up), `ring_id`,
     `target_session_token_hash`, `kind` (`ring|ring_end`), `send_after`, `attempts`,
     `sent_at`, `expires_at`.
+  - **`wake_sealed`:** the raw wake id, sealed with the #114 sealer (label
+    `kymessages/push_wakes.wake/v1`, AAD `push_wakes\0wake\0<id>`). A worker that restarts
+    after a crash can rebuild the wake to send. The value is set to NULL as soon as the wake is
+    sent or expires, after which only the hash remains.
+  - **`lease_holder`, `lease_until`, `lease_gen`:** the per-wake send lease (below).
 
 **Call generation:**
 
@@ -166,7 +171,16 @@ Calls, as kypost-android does.
 
 **Send** (any pod's outbox worker):
 
-- A wake is sent only after a guarded claim in one transaction.
+- **One sender per wake.** A worker takes a wake with a compare-and-set lease:
+  `UPDATE push_wakes SET lease_holder=<pod>, lease_until=now+15s, lease_gen=lease_gen+1
+  WHERE id=? AND sent_at IS NULL AND (lease_until IS NULL OR lease_until<now)`.
+  - It renews the lease every 5 s while sending, with `WHERE lease_gen=<its gen>`.
+  - It records `sent_at` and clears `wake_sealed` with the same `lease_gen` guard.
+  - A worker that lost its lease stops.
+  - A crash between FCM accepting the wake and recording `sent_at` can resend it once after
+    the lease runs out. The app's dedup (§5.3) and idempotent claims (§4.6) make that
+    harmless.
+- A wake is sent only after a guarded ring check in one transaction.
 - The claim is
   `UPDATE call_rings SET state='ringing', sent_at=now WHERE id=? AND state IN ('pending','ringing')`.
   It succeeds only if all of these hold, read inside the same transaction:
@@ -203,6 +217,15 @@ every device of that ring's user whose ring is `ringing`:
 - It covers rows that exist. The send guard above covers rows that do not exist yet, so late
   rings are impossible either way.
 
+**Retention (a sweep in the same 30 s loop):**
+
+- `push_wakes` rows are deleted 10 minutes after `expires_at`. `wake_sealed` is already NULL
+  once a wake is sent or expired.
+- Finalized `call_rings` rows are deleted 24 hours after `ended_at`.
+- Rate-limit counters live in the shared limiter under their own windows (an hour at most) and
+  never need ring rows.
+- Nothing about callers, targets, rooms, orgs or wakes outlives 24 hours.
+
 **Routing (ky-kubernetes #71):**
 
 - Create, answer and hang-up run on the owner pod, because `calls/join` and `calls/leave`
@@ -219,8 +242,9 @@ every device of that ring's user whose ring is `ringing`:
   - A ring and a ring's end look the same and have the same size.
   - It carries no type, caller name, room id or name, user id, tenant id, call id or content.
   - A golden test asserts the exact bytes' shape (§7).
-- **FCM:** data-only, the same `collapse_key` per ring, `android.ttl` set to the time left in
-  the ring (60 s for an end).
+- **FCM:** data-only, `android.ttl` set to the time left in the ring (60 s for an end).
+  - **No `collapse_key`.** A shared key would show FCM which end belongs to which ring.
+  - A stale ring delivered after its end is harmless: its claim returns the final state.
   - Priority: `HIGH` for a ring, so it wakes through Doze, and `NORMAL` for an end, because
     Android demotes apps whose high-priority messages show nothing.
   - The hosted cell uses the direct sender. Self-hosted servers use the relay if Decision 1 is
@@ -231,10 +255,16 @@ every device of that ring's user whose ring is `ringing`:
   - which device gets a wake, and when;
   - how often;
   - the priority, which tells a ring from an end;
-  - the TTL.
+  - the TTL, which reveals the time left in a ring;
+  - payload size, which is constant and so reveals only that this is a Chat wake;
+  - **timing correlation:** a ring followed by an end to the same device a few seconds later
+    links the two, and shows how long it rang. There is no collapse key, but timing alone
+    allows this.
+  - The relay also sees which self-hosted server sent each wake.
   - So they can infer roughly when calls start and end for a device, but not who, which room
     or what was said.
-  - This is accepted metadata. Decision 1 asks the owner to accept it in writing.
+  - This is accepted metadata. Decision 1 asks the owner to accept this whole list in
+    writing.
 
 ### 4.5 Limits
 
@@ -247,19 +277,50 @@ every device of that ring's user whose ring is `ringing`:
 | Device fan-out per target user | 5 newest live targets | `last_ok_at` |
 | Caller | 30 ringing call starts per hour | initiating principal |
 | Caller → target | 6 per hour, and 2 minutes after a decline | `(caller, target_user)` |
-| Target user | 60 ring sets per hour, from all callers | `target_user` |
-| Org | 1,000 ring wakes per hour, **charged to the caller's org** (`caller_tenant_id`), also for cross-org calls | `caller_tenant_id` |
+| Target user | A caller's **first** ring to this target in an hour always counts as its own. **Repeat** rings (a caller's second and later within the hour) share a bucket of 30 per hour per target. | `target_user`, `(caller, target_user)` |
+| Org | 1,000 ring wakes per hour, **charged to the caller's org** (`caller_tenant_id`), also for cross-org calls. **No caller may use more than 100 of them.** The last 200 are **reserved** for callers who have used fewer than 20 wakes this hour. | `caller_tenant_id`, `(caller_tenant_id, caller)` |
 | Install | the 6 Dec 20,000 per day, shared with all push | install |
 | Room size | rooms of more than 25 members never ring; they get the marker and the browser alert only | room |
 
 Rings never draw from the 6 Dec 300 per org per hour notification budget. Group calls would
 starve message notifications, or the other way round.
 
+**The attacker's arithmetic:**
+
+- **Exhausting the org budget.**
+  - One full room rings at most 24 targets × 5 devices = 120 wakes. Nine rooms started at once
+    want 1,080.
+  - One caller is cut off at 100 wakes, less than one full room.
+  - Eight colluding callers stop at 8 × 100 = 800, which is the whole unreserved pool.
+  - The reserved 200 still serve light callers (under 20 wakes each). A 1:1 ring is at most 5
+    wakes, so that is at least 40 more 1:1 rings, or 10 or more small calls, in that hour.
+  - Ten or more colluders can't take the reserve, because each would already have used 20 or
+    more wakes.
+  - Every colluder must be an org member, or have a live cross-org contact the target accepted
+    (#112). Each one shows in the org's audit.
+- **Shutting out a target's real callers.**
+  - Ten callers each get 6 rings an hour to the target (the pair limit).
+  - Their first rings, 10 in total, are their own. Their repeats share the target's 30.
+  - So the most the target can be rung is 10 + 30 = 40 times an hour.
+  - A real caller's **first** ring is never refused by the target limit: it doesn't draw on the
+    repeat bucket.
+  - The target can also mute the room, or block a cross-org contact.
+
 ### 4.6 Claiming a wake
 
 **Android contract.**
 
 - `POST /api/v1/wakes/{w}/claim` with the bearer session token.
+- **Every claim re-checks**, in one transaction, the same conditions as the send guard (§4.3):
+  - the call generation is still active;
+  - the caller still holds a seat;
+  - the target has not joined;
+  - the session would still authenticate;
+  - `LiveCrossOrgContact` still holds for a cross-org ring;
+  - `now < expires_at`.
+  - If any fails, the claim **finalizes the ring** (`cancelled` or `expired`), queues its end
+    wakes, and returns the final state. So a delayed wake can never ring after a contact is
+    withdrawn or the call is over.
 - **200**, for the session the wake targets only, while the ring's state is current. The body
   is `{kind: "ring"|"ring_end", ring_id, state, room_id, caller: {user_id, display_name}, video,
   expires_at, guests}`.
@@ -336,9 +397,25 @@ starve message notifications, or the other way round.
 A wake runs in a short-lived `FirebaseMessagingService` or `MessagingReceiver`, in a process
 that may be cold.
 
-1. **Deduplicate.** Drop a wake id already handled, using a durable per-install set of handled
-   wake-id hashes (24 h, in no-unlock app storage). A ring id that is already ringing or ended
-   on this device never rings again.
+1. **Deduplicate with a state machine.**
+   - A small SQLite table holds the per-install state of each wake, keyed by wake hash. It is
+     kept 24 h, in no-unlock app storage, and written in transactions under one process-wide
+     lock.
+   - States:
+     - `processing(lease_until)`;
+     - `retry(after)`;
+     - terminal `done`, recorded with what happened (`rang`, `stopped` or `ignored`).
+   - **Take:** a compare-and-set from absent, `retry` past its time, or `processing` past its
+     30 s lease, into `processing`. A wake in `processing` under a live lease, or in a terminal
+     state, is dropped. Concurrent replays can't both act.
+   - **Transient failure** (network or 5xx on the claim): `processing` → `retry(after)`, with
+     up to 3 attempts inside the ring window. Then it becomes terminal `ignored`, with no ring
+     and no missed-call notice.
+   - **Terminal only after the action completes:** `rang` once Telecom `addCall` and the
+     notification succeeded; `stopped` once the ring is torn down; `ignored` for DENIED,
+     UNKNOWN or a final state.
+   - **Per ring id**, a second table holds `ringing` or `ended`, so an ended ring never rings
+     again, whichever wake carried it.
 2. Load the stored account from `SessionStore`. Its Keystore key does not require an unlocked
    device, so this works on a locked phone.
 3. **Hosted keyring account:** pass `RingWake(wakeId)` to `KeyringLifecycle` (§5.4).
@@ -453,7 +530,7 @@ that may be cold.
 | Party | Sees | Can do |
 |---|---|---|
 | Google (FCM) and the UnifiedPush distributor | The device token, plus each opaque fixed-size wake's time, frequency, priority and TTL. From those, roughly when calls start and end for that device. UnifiedPush payloads are encrypted. | Delay, drop or replay wakes. A replayed wake does nothing: it is deduplicated, bound to one session and expires in 45–60 s. Dropping one means a missed ring, never a wrong one. |
-| The KyMessages relay (Decision 1 A) | The same as FCM, plus which self-hosted server sent each wake. | The same as FCM. It never learns names, rooms or ids. |
+| The KyMessages relay (Decision 1 A) | The same as FCM, plus which self-hosted server sent each wake. | The same as FCM. It never learns names, rooms or ids. It refuses any payload that isn't exactly `{"w":<43 chars>}`, and refuses to deliver to a token first registered under another server's key. |
 | The KyMessages server | What it already sees: call membership, the caller's profile name, device sessions. Sealed push tokens at rest. | Ring a member's live sessions, within the §4.5 limits, and see answers and declines. It **cannot** read call media or messages: E2EE is unchanged. |
 | A member of another org | Nothing, unless a live cross-org contact exists (#112). | Ring a member only through such a contact, re-checked at create and at every send. |
 | A database dump without `KY_ENCRYPTION_KEY` | `call_rings` metadata, wake hashes, sealed tokens. | Nothing with the tokens or the wakes. |
@@ -494,6 +571,17 @@ that may be cold.
   - Each has a revert proof against `SharesRoom`.
 - **Limits:** each row of §4.5, including the 2-minute decline cooldown and the 5-device
   fan-out.
+  - The attacker cases: one caller stops at 100 wakes; 8 colluders leave the 200 reserve; a
+    new caller's first ring passes a target that has been flooded.
+- **Outbox:**
+  - two workers racing for one wake send it once, through the lease;
+  - a worker that crashes mid-send is taken over after the lease expires, rebuilding the wake
+    from `wake_sealed`;
+  - `wake_sealed` is NULL after send or expiry.
+- **Retention:** wakes are gone 10 minutes after expiry, finalized rings 24 hours after
+  ending.
+- **Claim fencing:** a claim after the contact is withdrawn, the call has ended or the caller
+  has left finalizes the ring and returns the final state (revert proof).
 - **Lifecycle:** decline; answered elsewhere ends only that user's rings; timeout.
 - **Claims:** claim from another session gives 404; repeated same-session claims are
   idempotent.
@@ -505,6 +593,11 @@ that may be cold.
 - **Wake handler:** DENIED and UNKNOWN never claim or ring; an ordinary session rings only after
   `ORDINARY` in this process; a hosted account goes only through `RingWake`; a duplicate wake
   id or ring id never rings twice.
+- **Dedup state machine:**
+  - a transient claim failure retries and still rings;
+  - concurrent replays act once;
+  - a crash in `processing` is retaken after the lease;
+  - terminal is written only after the ring or teardown completes.
 - **Fencing:** a claim completing after sign-out, a policy change or each wipe tier never
   rings. Each epoch bump disconnects Telecom and cancels notifications synchronously, with a
   RED→GREEN proof like the #17 lifecycle tests.
@@ -562,12 +655,30 @@ The council's view on each is noted.
 
 1. **Push for self-hosted Play installs.**
    - **A (recommended):** add a public KyMessages FCM relay, built like the KyPost and
-     KyIdentity relays: per-server key, `/register` then `/send`. It carries only the generic
-     wake (§4.4).
+     KyIdentity relays. It carries only the generic wake (§4.4).
+   - **Relay authentication:**
+     - A self-hosted server calls `POST /register` once and gets a random per-server key. The
+       relay keeps one active key per public IP, as KyPost's does. The server stores the key
+       sealed (KyIdentity stores relay keys sealed).
+     - Every `POST /send` carries `Authorization: Bearer <key>`. On 401 `key_superseded` or
+       `key_unknown`, the server re-registers, at most once a minute.
+     - **Token binding:** the relay binds each FCM token to the first key that sends to it,
+       storing only a hash, as KyIdentity's relay does. Another server can't ring that device.
+     - **Payload lock:** the relay accepts only `{"w":<43 base64url chars>}` with no other
+       fields, so a compromised server can't use it to send content.
+     - **Limits:** a per-key rate limit equal to the install limit (20,000 per day).
+     - **The relay's FCM key** is the shared project's messaging-only service account, held
+       as a relay secret that the owner installs.
    - **B:** UnifiedPush only. Play users install a distributor or don't ring.
-   - **Owner, please confirm in writing** that the relay, FCM and distributors may see
-     per-device wake timing, frequency and ring-versus-end priority (§4.4, §6).
-   - Council: agree, once the wake is generic (done) and that metadata is accepted in writing.
+   - **Owner, please confirm in writing** that the relay, FCM and distributors may see the
+     §4.4 list:
+     - per-device wake timing and frequency;
+     - ring-versus-end priority;
+     - the TTL;
+     - ring-to-end timing correlation;
+     - for the relay, which server sent each wake.
+   - Council: agree, once relay authentication is specified and the full leakage is listed
+     (both now done).
 2. **Ringing a locked account before unlock.**
    - Recommended: allow `RingWake` to claim and decline with the session credential only, in
      any keyring state, with no engine or store.
@@ -577,11 +688,14 @@ The council's view on each is noted.
    - Council: agree, with those conditions (now in the spec).
 3. **Ring limits.**
    - Recommended: the §4.5 table. Per call, caller, caller-and-target pair (with a 2-minute
-     cooldown after a decline), target user, a 5-device fan-out, and 1,000 per hour charged to
-     the caller's org. The 20,000 per day install limit is shared, and rooms over 25 members
-     don't ring.
+     cooldown after a decline), and a 5-device fan-out.
+   - The target limit counts only repeats: a new caller's first ring is never blocked.
+   - The org budget is 1,000 per hour, charged to the caller's org, with a 100-per-caller fair
+     share and 200 reserved for light callers.
+   - The 20,000 per day install limit is shared, and rooms over 25 members don't ring.
    - Rings are kept apart from the 300 per org per hour notification budget.
-   - Council: disagreed with the first draft; this version takes in their finding.
+   - The attacker arithmetic is in §4.5.
+   - Council: disagreed with rounds 1 and 2 as written; this version takes in both findings.
 4. **Telecom.**
    - Recommended: Core-Telecom `CallsManager`, for Bluetooth and system audio routing,
      lock-screen and car or watch surfaces, and correct behaviour next to cellular calls.
