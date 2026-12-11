@@ -267,8 +267,10 @@ Calls, as kypost-android does.
 every device of that ring's user whose ring is `ringing`:
 
 - **Answered:** the target user joins this call generation, from any device or the web. All of
-  that user's rings become `answered`. Other members keep ringing, because anyone in a group
-  may join.
+  that user's rings for this generation become `answered`. Other members keep ringing, because
+  anyone in a group may join. When answering from a push ring, the client passes `ring_id` on
+  `POST /api/v1/rooms/{id}/calls/join` (§4.6) so the server atomically binds the join to that
+  exact ring and `call_generation` and never starts a new call or joins a replacement one.
 - **Declined:** `POST /api/v1/rings/{ring_id}/decline` (§4.6). All of that user's non-final
   rings for this generation become `declined`, and the 2-minute `(caller, target_user)`
   cooldown (§4.5) is recorded.
@@ -439,6 +441,24 @@ starve message notifications, or the other way round.
   - Never returns room or caller metadata.
   - **404** for any other session (including another device of the same user, another user or
     another org), an unknown `ring_id`, or more than 60 s after `ended_at`.
+- **Answering a ring (`POST /api/v1/rooms/{id}/calls/join` with optional `ring_id`):**
+  - Ordinary manual joins omit `ring_id` and keep their existing behaviour. When answering a
+    push ring, the client includes `ring_id` in the JSON body so the owner pod atomically
+    binds admission to the claimed call generation in the seat-admission transaction:
+    - Require a `call_rings` row matching `id = ring_id`, `target_session_token_hash = <caller
+      session hash>`, `target_tenant_id = <caller org>`, `target_user_id = <caller user>`,
+      `room_id = {id}`, and `room_tenant_id = <room org>` (else **404**, admitting no seat and
+      starting no call).
+    - Require `state IN ('pending', 'ringing')`, `now < expires_at`, and that the room
+      currently has an active call whose `call_generation` equals `call_rings.call_generation`
+      (else finalize the ring if still non-final, queue its `ring_end` if `sent_at` is set, and
+      return **409 `ring_ended`** with no metadata — admitting no seat, starting no new call,
+      and creating no new `call_rings`, `ring` wakes or budget charges).
+    - Require normal call-join eligibility (active non-bot member under `principal_tenant_id`,
+      `LiveCrossOrgContact` for cross-org calls, open room, available capacity).
+    - On success, admit the seat into that exact `call_generation`, mark all non-final rings
+      of this user for this `call_generation` as `answered`, and queue `ring_end` wakes to that
+      user's other `ringing` devices in the same transaction.
 - `display_name` is the caller's server profile name, which the server already holds in
   plaintext. No message or room content is returned.
 - `guests: true` when the call has guest participants (§5.6).
@@ -496,9 +516,10 @@ starve message notifications, or the other way round.
 
 - **Every PendingIntent** is explicit, `FLAG_IMMUTABLE | FLAG_ONE_SHOT`, and carries only a
   random local ring handle. It never carries `ring_id`, the wake id, a token or a credential.
-  `RingController` keeps an in-memory map `(handle, SessionIdentity, epoch) → ring_id` for the
-  lifetime of the active ring in this process; a handle that is stale for the current identity
-  and epoch, or whose ring has ended, does nothing.
+  `RingController` keeps an in-memory map
+  `(handle, SessionIdentity, epoch) → {ring_id, room_id, video, guests}` for the lifetime of
+  the active ring in this process; a handle that is stale for the current identity and epoch,
+  or whose ring has ended, does nothing.
 - **Each ring and action has its own PendingIntent identity.** Android ignores extras when it
   matches PendingIntents, so the handle goes into identity fields:
   - `Intent.setIdentifier("<handle>/<answer|decline|open>")` (API 29+, within minSdk 31), which
@@ -560,11 +581,12 @@ that may be cold.
        NOTHING`. Only the reserver acts. Every later wake for that `ring_id` only drives the
        slot to `ended`.
      - When ringing starts, `RingController` allocates the PendingIntent's random local handle
-       and maps `(handle, SessionIdentity, epoch) → ring_id` in memory for the ring's
-       lifetime. `wake_sealed` is still cleared to NULL when the wake reaches `done(rang)`;
-       Decline does not need `w` because it resolves the handle to `ring_id` and calls
-       `POST /api/v1/rings/{ring_id}/decline` (§4.6, §5.4). The handle entry is removed when
-       the ring ends or on any epoch bump.
+       and maps `(handle, SessionIdentity, epoch) → {ring_id, room_id, video, guests}` in
+       memory for the ring's lifetime. `wake_sealed` is still cleared to NULL when the wake
+       reaches `done(rang)`; Decline resolves the handle to `ring_id` and calls
+       `POST /api/v1/rings/{ring_id}/decline`, and Answer resolves it to `(ring_id, room_id)`
+       and passes `ring_id` to `POST /api/v1/rooms/{room_id}/calls/join` (§4.6, §5.4). The
+       handle entry is removed when the ring ends or on any epoch bump.
      - **Stale `reserved` slot (not yet rung):** a slot whose lease has expired and whose
        holder is gone (the same rule as wakes) moves to a new holder by compare-and-set on
        `(owner, task_gen)`. The new holder first compensates: it cancels the notification by
@@ -660,14 +682,25 @@ that may be cold.
     - disconnects any ringing Telecom call;
     - cancels the ring and missed-call notifications for that identity;
     - stops the ring service;
-    - invalidates every outstanding PendingIntent handle.
+    - invalidates every outstanding PendingIntent handle and cancels any pending answer.
   - Epoch bumps include sign-out, a policy change, Tier 1, 2 or 3, adopting a session, an
     account switch and `signOut` always bumping.
 - **Answer:**
-  1. Open `RingActivity` over the lock screen, then `MainActivity`.
-  2. Ask the lifecycle to unlock. The subkey needs an unlocked device, so the system keyguard
+  1. `RingController` verifies the local handle against the current `(SessionIdentity, epoch)`
+     and resolves it to `{ring_id, room_id, video, guests}`. If the handle is stale or the ring
+     already ended, Answer does nothing.
+  2. Open `RingActivity` over the lock screen, then `MainActivity`, keeping the pending answer
+     `(ring_id, room_id, SessionIdentity, epoch)` in memory on `RingController` (never in an
+     exported intent).
+  3. Ask the lifecycle to unlock. The subkey needs an unlocked device, so the system keyguard
      prompt shows, plus BiometricPrompt when "require device lock" is on.
-  3. At Ready, call `calls/join`.
+  4. At Ready — only if `(SessionIdentity, epoch)` still matches and the ring has not ended —
+     call `POST /api/v1/rooms/{room_id}/calls/join` with `ring_id` (§4.6). On success, stop the
+     ring notification, mark the slot `ended`, invalidate the handle and enter the call.
+  - If `calls/join` returns `409 ring_ended` (or `404`), stop ringing, mark the slot `ended`,
+    invalidate the handle and show "Call ended". Never retry `calls/join` without `ring_id`.
+  - If an end wake or an epoch bump arrives while unlocking, cancel the pending answer
+    synchronously so no `calls/join` is sent when Ready completes.
   - If the user cancels the unlock, it keeps ringing until the timeout.
   - If the lifecycle is Locked for re-sign-in (Tier 2, subkey wiped), the ring shows "Sign in
     to answer". That opens sign-in, and the ring ends as missed.
@@ -842,6 +875,17 @@ that may be cold.
   finalizes the ring and returns no `room_id`, caller or other metadata. Each has a revert
   proof.
 - **Lifecycle:** answered elsewhere ends only that user's rings; timeout.
+- **Answer bound to claimed generation (`TestRingAnswerRejectsChangedGeneration`):**
+  run `go test ./internal/api ./internal/chat -run TestRingAnswerRejectsChangedGeneration`.
+  A call (generation 1) rings a target device, then generation 1 ends — both with no
+  replacement call and with a replacement call (generation 2) starting in the same room —
+  before the target calls `POST /api/v1/rooms/{id}/calls/join` with `ring_id`. The server
+  rejects the join (`409 ring_ended`), admits no seat into generation 2, starts no new call
+  when the room is empty, and creates no new `call_rings`, `ring` wakes or ring-budget charges.
+  Separately, a `ring_id` owned by another session, user, org or room returns `404` with no
+  seat or call created; a matching live generation admits the seat and marks the user's rings
+  `answered` in the same transaction. Revert proof: omitting the `ring_id`/`call_generation`
+  check lets the delayed Answer join generation 2 or start a new call and fan out wakes.
 - **Decline by `ring_id` (`POST /api/v1/rings/{ring_id}/decline`):**
   - target session declines an active ring → all of that user's non-final rings for the
     `call_generation` become `declined`, `ring_end` wakes are queued to the user's `ringing`
@@ -911,10 +955,15 @@ that may be cold.
     handles: the second ring's action hits the first;
   - **decline after `done(rang)`:** once ringing starts and `wake_sealed` is NULL, tapping
     Decline resolves the PendingIntent's local handle through `RingController`'s
-    `(handle, SessionIdentity, epoch) → ring_id` map, stops local ringing synchronously,
-    invalidates the handle, and calls `port.decline(ringId)`
+    `(handle, SessionIdentity, epoch) → {ring_id, room_id, video, guests}` map, stops local
+    ringing synchronously, invalidates the handle, and calls `port.decline(ringId)`
     (`POST /api/v1/rings/{ring_id}/decline`) without needing `w`; a stale handle (wrong
     identity or epoch, or an already-ended ring) is a no-op with no network call;
+  - **answer sends `ring_id` and fences unlock:** tapping Answer resolves the local handle to
+    `{ring_id, room_id}` and sends `ring_id` on `POST /api/v1/rooms/{room_id}/calls/join` at
+    Ready; if `409 ring_ended` is returned, the app stops ringing, marks the slot `ended`,
+    invalidates the handle and never retries without `ring_id`; if an end wake or epoch bump
+    arrives during unlock, the pending answer is cancelled and no `calls/join` is sent;
   - every ring PendingIntent is immutable and one-shot (a lint check);
   - `directBootAware=false`.
 - **Full-screen gate:** never before an authenticated ring, never when the phone is unlocked
