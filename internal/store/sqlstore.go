@@ -821,6 +821,10 @@ func (u *userStore) revokePasswordGrants(ctx context.Context, tx *sql.Tx, userID
 }
 
 func (s *sessionStore) GetSession(ctx context.Context, tokenHash string) (*Session, error) {
+	return s.getSession(ctx, tokenHash, true)
+}
+
+func (s *sessionStore) getSession(ctx context.Context, tokenHash string, allowRetry bool) (*Session, error) {
 	q := s.store.rebind(`
 SELECT token_hash, user_id, user_agent, ip_address, created_at, expires_at, hard_expires_at, idle_ttl_secs, last_active_at, session_kind, sso_sid, sso_issued_at, sso_generation, sso_issuer, keyring_expected
 FROM sessions WHERE token_hash = ?
@@ -861,8 +865,18 @@ FROM sessions WHERE token_hash = ?
 		effectiveExpires = sess.HardExpiresAt
 	}
 	if !now.Before(effectiveExpires) {
-		// The row goes now (its triggers retire call seats); the tombstone keeps the answer stable.
-		_ = s.expireSession(ctx, tokenHash, sess.UserID, sess.SID)
+		// Delete and tombstone only if the persisted row is still expired (a concurrent
+		// TouchSession may have extended a sliding session after our SELECT).
+		expired, err := s.expireSessionIfExpired(ctx, tokenHash, sess.UserID, sess.SID, now)
+		if err != nil {
+			return nil, err
+		}
+		if expired {
+			return nil, ErrSessionExpired
+		}
+		if allowRetry {
+			return s.getSession(ctx, tokenHash, false)
+		}
 		return nil, ErrSessionExpired
 	}
 	return &sess, nil
