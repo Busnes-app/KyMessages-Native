@@ -432,14 +432,17 @@ Each fails with its guard reverted:
    daily spend) for a match, a miss, a duplicated address, policy off, another home region, a
    block, a cooldown, a hit recipient limit (`10/day`, `50` pending) and a hit
    source-org-to-recipient-org limit (`5/day`). One requester sending 100 matching addresses and
-   another sending 100 non-matching ones both receive `202` on requests 1–100, hit `429` at
-   request 101 before target lookup with zero rows inserted, and see identical outgoing "Sent"
-   lists.
+   another sending 100 non-matching ones across 5 days (20/day, advancing the clock each day
+   while keeping receipts unexpired) both receive `202` for each in-budget request, hit `429` at
+   the 21st request on day 1 (daily cap) and at request 101 on day 6 (100-pending cap) — in both
+   cases before target lookup with zero rows inserted — and see identical outgoing "Sent" lists.
 2a. Bounded storage and aggregate limits: 20 accounts of one org (and 20 accounts across different
-   orgs) request one recipient: `contact_request_deliveries` for that recipient stays at most 10
-   new/day and 50 rows total; over-limit target requests insert zero delivery rows and still
-   return neutral `202`. Across a source org, requests past 200/day or 1,000 pending rows in
-   `contact_request_receipts` return `429` before target lookup and insert zero rows in either
+   orgs) request one recipient across 6 days (advancing the clock while keeping deliveries
+   unexpired): `contact_request_deliveries` for that recipient stays at most 5/day per source org,
+   10 new/day overall and 50 rows total; over-limit target requests insert zero delivery rows and
+   still return neutral `202`. Across a source org, requests past 200/day on one day — and past
+   1,000 pending rows in `contact_request_receipts` across 5 days at 200/day (advancing the clock
+   with receipts unexpired) — return `429` before target lookup and insert zero rows in either
    table; resends to an already-pending address deduplicate on `(from_user, email_hmac)`. Total
    stored rows in `contact_request_receipts`, `contact_request_deliveries`, `contact_cooldowns`
    and daily counters stay strictly within every cap (fails with each cap or dedupe guard
