@@ -314,6 +314,8 @@ ALTER TABLE mfa_challenges ADD COLUMN password_hash TEXT NOT NULL DEFAULT '';`,
 	// binding it claims within 60 s (public coordinates, never a key).
 	{Version: 74, Name: "session_keyring_binding", SQLite: sessionKeyringSchema, Postgres: sessionKeyringSchema},
 	{Version: 75, Name: "native_keyring_flows_and_revocations", SQLite: nativeKeyringFlowsAndRevocationsSchema, Postgres: nativeKeyringFlowsAndRevocationsSchema},
+	// Chat push ringing: one sealed native push target per session.
+	{Version: 76, Name: "native_push_targets", SQLite: nativePushTargetsSchema, Postgres: nativePushTargetsSchema},
 }
 
 const tenantDirectorySchema = `

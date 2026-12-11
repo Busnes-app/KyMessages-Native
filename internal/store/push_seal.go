@@ -22,11 +22,14 @@ const (
 
 var errPushSealKey = errors.New("store: push subscription sealing key is not configured")
 
-func newPushSealer(master []byte) (cipher.AEAD, error) {
+func newPushSealer(master []byte) (cipher.AEAD, error) { return newSealer(master, pushSealLabel) }
+
+// newSealer derives one AES-256-GCM key per label from the master; nil without a master.
+func newSealer(master []byte, label string) (cipher.AEAD, error) {
 	if len(master) != 32 {
 		return nil, nil
 	}
-	block, err := aes.NewCipher(crypto.DeriveKey(master, pushSealLabel))
+	block, err := aes.NewCipher(crypto.DeriveKey(master, label))
 	if err != nil {
 		return nil, err
 	}
@@ -37,31 +40,41 @@ func newPushSealer(master []byte) (cipher.AEAD, error) {
 func pushAAD(id string) []byte { return []byte("push_subscriptions\x00auth_secret\x00" + id) }
 
 func (s *SQLStore) sealPushAuth(id, plain string) (string, error) {
-	if s.pushAEAD == nil {
-		return "", errPushSealKey
-	}
-	nonce := make([]byte, s.pushAEAD.NonceSize())
-	if _, err := rand.Read(nonce); err != nil {
-		return "", err
-	}
-	return pushSealPrefix + base64.RawURLEncoding.EncodeToString(s.pushAEAD.Seal(nonce, nonce, []byte(plain), pushAAD(id))), nil
+	return sealValue(s.pushAEAD, pushAAD(id), plain)
 }
 
 func (s *SQLStore) openPushAuth(id, stored string) (string, error) {
 	if !strings.HasPrefix(stored, pushSealPrefix) {
 		return stored, nil // legacy row not yet upgraded
 	}
-	if s.pushAEAD == nil {
+	return openValue(s.pushAEAD, pushAAD(id), stored)
+}
+
+// sealValue seals plain as v1:+base64url(nonce||ciphertext). Without a key it refuses:
+// a sealed column is never written in plaintext.
+func sealValue(aead cipher.AEAD, aad []byte, plain string) (string, error) {
+	if aead == nil {
+		return "", errPushSealKey
+	}
+	nonce := make([]byte, aead.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return "", err
+	}
+	return pushSealPrefix + base64.RawURLEncoding.EncodeToString(aead.Seal(nonce, nonce, []byte(plain), aad)), nil
+}
+
+func openValue(aead cipher.AEAD, aad []byte, stored string) (string, error) {
+	if aead == nil {
 		return "", errPushSealKey
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(stored, pushSealPrefix))
-	n := s.pushAEAD.NonceSize()
-	if err != nil || len(raw) < n {
-		return "", errors.New("store: push subscription secret is malformed")
+	n := aead.NonceSize()
+	if !strings.HasPrefix(stored, pushSealPrefix) || err != nil || len(raw) < n {
+		return "", errors.New("store: sealed push value is malformed")
 	}
-	plain, err := s.pushAEAD.Open(nil, raw[:n], raw[n:], pushAAD(id))
+	plain, err := aead.Open(nil, raw[:n], raw[n:], aad)
 	if err != nil {
-		return "", errors.New("store: push subscription secret does not open")
+		return "", errors.New("store: sealed push value does not open")
 	}
 	return string(plain), nil
 }
