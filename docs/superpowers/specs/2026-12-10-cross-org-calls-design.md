@@ -35,15 +35,28 @@ room, because the call keys travel over Olm between the two people's devices and
 admits them to the SFU. It does **not** need persistent text or files. Two options (Q2):
 
 - **A. Call-only room (recommended for launch).** An encrypted two-member room of a new kind
-  `call`: key exchange, to-device mail and calls work; message and attachment routes answer
-  `403 call_only_room`, and nothing is stored but the room, two member rows and call rows.
-  Generic room-membership routes (add member, remove member, role changes — `chat_handlers.go:500`,
-  `:581`) reject `call` rooms just as they reject `dm` rooms, and the store enforces the
-  two-member pair-key invariant so membership can change **only** through the transactional Accept
-  and Leave workflows (§3.4). It is what "a test call should work across orgs" needs.
-- **B. Cross-org DMs with text and files (later).** The same room kind as a normal DM. It adds
-  cross-org message and attachment storage, S3 prefixes and quota (§6), and is a separate
-  decision.
+  `call`, with empty, immutable `name` and `topic` (both members hold `RoomRoleMember` as on a
+  DM, never moderator). Room-scoped operations on a `call` room use an **explicit allowlist** and
+  fail closed with `403 call_only_room` for everything else:
+  - **Allowed:** `GET /api/v1/rooms/{id}` (read-only summary/members), `PUT /api/v1/rooms/{id}/notifications`
+    (caller's own per-member mute/ring preference; never broadcasts to the peer), member call
+    routes (`GET .../calls/state`, `POST .../calls/{join,leave,escalate}`, `GET .../calls/ws`,
+    gated by `LiveCrossOrgContact`), the E2EE key/to-device routes (§5, gated by
+    `LiveCrossOrgContact`), and the transactional Leave/Block contact workflows (§3.4).
+  - **Refused (`403 call_only_room`, and refused in the store layer too):** room-metadata writes
+    (`PATCH /api/v1/rooms/{id}`, `chat_handlers.go:416`, and direct store `UpdateRoom` — never
+    storing name/topic or broadcasting `room.updated`), all message, edit, delete, reaction,
+    read-receipt and attachment routes (`/messages`, `/messages/{mid}`, `/reactions/{emoji}`,
+    `/read`, `/attachments`), all guest/lobby/meeting-link routes (`/lobby`, `/meeting/guest-link`,
+    `/calls/guest/...`), and all generic room-membership routes (add member, remove member, role
+    changes — `chat_handlers.go:500`, `:581`; the store also enforces the two-member pair-key
+    invariant so membership changes **only** through transactional Accept and Leave, §3.4).
+  Nothing is stored but the room, two member rows and call rows. It is what "a test call should
+  work across orgs" needs.
+- **B. Cross-org DMs with text and files (later).** The same room kind as a normal DM (still
+  refusing `PATCH /api/v1/rooms/{id}` metadata writes, guest/lobby routes and generic membership
+  changes). It adds cross-org message and attachment storage, S3 prefixes and quota (§6), and is
+  a separate decision.
 
 Everything below holds for both; the rows marked **B** apply only if B is chosen. Cross-org
 channels and group calls are out either way (§9).
@@ -540,10 +553,13 @@ Each fails with its guard reverted:
    sweep deletes durable contacts or blocks, or if `LiveCrossOrgContact` depends on a 30-day
    request row).
 3a. **Option A (call-only room, launch)**: after accept, the two can exchange keys, send to-device
-   mail and complete an E2EE call; every message and attachment route in that room answers
-   `403 call_only_room` and creates no message or attachment row; a third user in either org sees
-   nothing. `TestCrossOrgCallRoomRejectsGenericMembership`: generic add-member, remove-member and
-   member-role routes (and direct store `AddRoomMember`/`RemoveRoomMember`) are refused on a
+   mail and complete an E2EE call; every non-allowlisted room route — including `PATCH /api/v1/rooms/{id}`
+   (and direct store `UpdateRoom`), messages, edits, deletes, reactions, read receipts, attachments
+   and guest/lobby/meeting-link routes — answers `403 call_only_room`, creates no message or
+   attachment row, leaves `name` and `topic` unchanged and emits no `room.updated` event (fails if
+   the `call`-room allowlist or store `UpdateRoom` guard is reverted); a third user in either org
+   sees nothing. `TestCrossOrgCallRoomRejectsGenericMembership`: generic add-member, remove-member
+   and member-role routes (and direct store `AddRoomMember`/`RemoveRoomMember`) are refused on a
    `call` room (and on a cross-org `dm` under B), leaving membership and `cross_org_contacts`
    unchanged (fails if the `call`-kind handler guard or store two-member pair-key invariant is
    reverted).
