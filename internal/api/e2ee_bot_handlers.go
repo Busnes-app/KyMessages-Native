@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/Busnes-app/ky_server_base/internal/auth"
 	"github.com/Busnes-app/ky_server_base/internal/e2eeid"
 	"github.com/Busnes-app/ky_server_base/internal/store"
 )
@@ -102,6 +103,16 @@ func (s *Server) handleE2EEPutBotDevices(w http.ResponseWriter, r *http.Request)
 	}
 }
 
+func (s *Server) agentTokenActive(a *store.Agent) bool {
+	if a == nil || a.TokenState != store.AgentTokenActive {
+		return false
+	}
+	if s.config.Tenancy.IsMultiTenant() && !s.now().Before(auth.EffectiveAgentExpiry(a)) {
+		return false
+	}
+	return true
+}
+
 // GET /api/v1/bots lists the caller's active bots, whose devices the caller may vouch for.
 func (s *Server) handleOwnBots(w http.ResponseWriter, r *http.Request) {
 	user, _, ok := s.currentUser(w, r)
@@ -121,7 +132,7 @@ func (s *Server) handleOwnBots(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		for _, a := range agents {
-			if a.TokenState == store.AgentTokenActive {
+			if s.agentTokenActive(a) {
 				out = append(out, bot{a.UserID, a.Username, a.DisplayName})
 			}
 		}
@@ -139,7 +150,7 @@ func (s *Server) ownsBot(r *http.Request, user *store.User, botID string) bool {
 		return false
 	}
 	for _, a := range agents {
-		if a.UserID == botID && a.TokenState == store.AgentTokenActive {
+		if a.UserID == botID && s.agentTokenActive(a) {
 			return true
 		}
 	}

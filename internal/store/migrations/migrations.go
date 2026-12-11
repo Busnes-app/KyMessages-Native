@@ -15,6 +15,7 @@ type Migration struct {
 	Name     string
 	SQLite   string
 	Postgres string
+	After    func(ctx context.Context, tx *sql.Tx, driver string) error
 }
 
 var registry = []Migration{
@@ -314,6 +315,7 @@ ALTER TABLE mfa_challenges ADD COLUMN password_hash TEXT NOT NULL DEFAULT '';`,
 	// binding it claims within 60 s (public coordinates, never a key).
 	{Version: 74, Name: "session_keyring_binding", SQLite: sessionKeyringSchema, Postgres: sessionKeyringSchema},
 	{Version: 75, Name: "native_keyring_flows_and_revocations", SQLite: nativeKeyringFlowsAndRevocationsSchema, Postgres: nativeKeyringFlowsAndRevocationsSchema},
+	{Version: 76, Name: "session_and_agent_ceilings", SQLite: sessionCeilingSQLite, Postgres: sessionCeilingPostgres, After: backfillAgentExpirySQLite},
 }
 
 const tenantDirectorySchema = `
@@ -796,6 +798,12 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 		if _, err := tx.ExecContext(ctx, ddl); err != nil {
 			_ = tx.Rollback()
 			return fmt.Errorf("failed executing migration v%d (%s): %w", m.Version, m.Name, err)
+		}
+		if m.After != nil {
+			if err := m.After(ctx, tx, driver); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("failed post-migration hook v%d (%s): %w", m.Version, m.Name, err)
+			}
 		}
 
 		recordQuery := "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)"

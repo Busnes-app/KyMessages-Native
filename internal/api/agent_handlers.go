@@ -13,6 +13,7 @@ import (
 
 	agentskill "github.com/Busnes-app/ky_server_base/agent-skill"
 	"github.com/Busnes-app/ky_server_base/internal/auth"
+	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/store"
 	"github.com/google/uuid"
 )
@@ -40,6 +41,7 @@ type agentView struct {
 	Owner       agentOwnerView `json:"owner"`
 	TokenState  string         `json:"token_state"` // active, revoked, expired
 	LastUsedAt  *time.Time     `json:"last_used_at"`
+	ExpiresAt   *time.Time     `json:"expires_at"`
 	CreatedAt   time.Time      `json:"created_at"`
 }
 
@@ -80,10 +82,24 @@ func ownerViewFor(users map[string]*store.User, ownerID string) agentOwnerView {
 	return v
 }
 
-func toAgentView(a *store.Agent, users map[string]*store.User) agentView {
+func toAgentView(a *store.Agent, users map[string]*store.User, hosted bool, now time.Time) agentView {
 	dn := a.DisplayName
 	if dn == "" {
 		dn = a.Username
+	}
+	state := a.TokenState
+	var expiresAt *time.Time
+	if hosted {
+		if state == store.AgentTokenActive {
+			exp := auth.EffectiveAgentExpiry(a)
+			expiresAt = &exp
+			if !now.Before(exp) {
+				state = store.AgentTokenExpired
+			}
+		} else if a.ExpiresAt != nil {
+			exp := a.ExpiresAt.UTC()
+			expiresAt = &exp
+		}
 	}
 	return agentView{
 		ID:          a.ID,
@@ -91,8 +107,9 @@ func toAgentView(a *store.Agent, users map[string]*store.User) agentView {
 		Username:    a.Username,
 		DisplayName: dn,
 		Owner:       ownerViewFor(users, a.OwnerUserID),
-		TokenState:  a.TokenState,
+		TokenState:  state,
 		LastUsedAt:  a.LastUsedAt,
+		ExpiresAt:   expiresAt,
 		CreatedAt:   a.CreatedAt,
 	}
 }
@@ -119,14 +136,16 @@ func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, "Could not read agents")
 		return
 	}
+	hosted := s.config.Tenancy.IsMultiTenant()
+	now := s.now()
 	out := make([]agentView, 0, len(agents))
 	for _, a := range agents {
-		if s.config.Tenancy.IsMultiTenant() {
+		if hosted {
 			if _, inOrg := users[a.OwnerUserID]; !inOrg {
 				continue
 			}
 		}
-		out = append(out, toAgentView(a, users))
+		out = append(out, toAgentView(a, users, hosted, now))
 	}
 	owners := make([]agentOwnerView, 0)
 	for _, u := range users {
@@ -140,11 +159,15 @@ func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	s.writeJSON(w, http.StatusOK, map[string]any{
+	reply := map[string]any{
 		"agents":    out,
 		"owners":    owners,
 		"idle_days": int(agentIdle / (24 * time.Hour)),
-	})
+	}
+	if hosted {
+		reply["max_days"] = int(config.HostedAgentTokenMaxTTL / (24 * time.Hour))
+	}
+	s.writeJSON(w, http.StatusOK, reply)
 }
 
 type agentTokenReply struct {
@@ -252,6 +275,13 @@ func (s *Server) handleAgentCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	now := s.now()
+	hosted := s.config.Tenancy.IsMultiTenant()
+	var expiresAt *time.Time
+	if hosted {
+		exp := now.Add(config.HostedAgentTokenMaxTTL)
+		expiresAt = &exp
+	}
 	a := &store.Agent{
 		ID:          uuid.NewString(),
 		UserID:      botUser.ID,
@@ -260,7 +290,9 @@ func (s *Server) handleAgentCreate(w http.ResponseWriter, r *http.Request) {
 		OwnerUserID: owner.ID,
 		TokenHash:   tokenHash,
 		TokenState:  store.AgentTokenActive,
+		ExpiresAt:   expiresAt,
 		CreatedBy:   s.actorID(r),
+		CreatedAt:   now,
 	}
 	if err := s.store.Agents().CreateAgent(ctx, a); err != nil {
 		// Roll back the backing bot user so no orphan user remains.
@@ -276,7 +308,7 @@ func (s *Server) handleAgentCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	record(a.Username, "created")
 	users := map[string]*store.User{owner.ID: owner}
-	s.tokenReply(w, toAgentView(a, users), rawToken)
+	s.tokenReply(w, toAgentView(a, users, hosted, now), rawToken)
 }
 
 func (s *Server) agentFor(w http.ResponseWriter, r *http.Request, ctx context.Context) (*store.Agent, bool) {
@@ -337,7 +369,14 @@ func (s *Server) handleAgentRotate(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, "Could not generate agent token")
 		return
 	}
-	if err := s.store.Agents().SetAgentToken(ctx, a.ID, a.TokenHash, tokenHash, store.AgentTokenActive); err != nil {
+	hosted := s.config.Tenancy.IsMultiTenant()
+	now := s.now()
+	var expiresAt *time.Time
+	if hosted {
+		exp := now.Add(config.HostedAgentTokenMaxTTL)
+		expiresAt = &exp
+	}
+	if err := s.store.Agents().SetAgentToken(ctx, a.ID, a.TokenHash, tokenHash, store.AgentTokenActive, expiresAt); err != nil {
 		record(a.Username, "error: "+err.Error())
 		if errors.Is(err, store.ErrNotFound) {
 			s.writeError(w, http.StatusConflict, "The agent changed meanwhile; retry rotation")
@@ -348,21 +387,22 @@ func (s *Server) handleAgentRotate(w http.ResponseWriter, r *http.Request) {
 	}
 	s.disconnectBot(ctx, a.UserID)
 	outcome := "rotated"
-	if a.TokenState != store.AgentTokenActive {
+	if a.TokenState != store.AgentTokenActive || (hosted && !now.Before(auth.EffectiveAgentExpiry(a))) {
 		outcome = "reissued"
 	}
 	a.TokenHash = tokenHash
 	a.TokenState = store.AgentTokenActive
+	a.ExpiresAt = expiresAt
 	record(a.Username, outcome)
 	users := map[string]*store.User{owner.ID: owner}
-	s.tokenReply(w, toAgentView(a, users), rawToken)
+	s.tokenReply(w, toAgentView(a, users, hosted, now), rawToken)
 }
 
 func (s *Server) revokeAgent(ctx context.Context, a *store.Agent, state string) error {
 	for range 3 {
-		err := s.store.Agents().SetAgentToken(ctx, a.ID, a.TokenHash, "", state)
+		err := s.store.Agents().SetAgentToken(ctx, a.ID, a.TokenHash, "", state, nil)
 		if err == nil {
-			a.TokenHash, a.TokenState = "", state
+			a.TokenHash, a.TokenState, a.ExpiresAt = "", state, nil
 			s.disconnectBot(ctx, a.UserID)
 			// Its devices go too, so no colleague's client lists them for new room keys (E4).
 			return s.store.E2EE().DeleteUserDevices(ctx, a.UserID)
@@ -517,8 +557,34 @@ func (s *Server) ExpireIdleAgents(ctx context.Context, now time.Time) error {
 			continue
 		}
 
+		if s.config.Tenancy.IsMultiTenant() {
+			exp := auth.EffectiveAgentExpiry(a)
+			if !now.Before(exp) {
+				outcome := "expired"
+				if err := s.revokeAgent(ctx, a, store.AgentTokenExpired); err != nil && !errors.Is(err, store.ErrNotFound) {
+					errs = append(errs, err)
+					outcome = "error: " + err.Error()
+				}
+				actx, acancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				if err := s.store.Audit().LogAudit(actx, &store.AuditRecord{
+					Action:   "agent.expire",
+					Resource: a.Username,
+					Details:  auditFields(outcome, "reason", "max_lifetime", "expires_at", exp.UTC().Format(time.RFC3339)),
+				}); err != nil {
+					errs = append(errs, err)
+				}
+				acancel()
+				continue
+			}
+		}
+
 		since := a.CreatedAt
-		if a.LastUsedAt != nil && !a.LastUsedAt.IsZero() {
+		if a.ExpiresAt != nil && !a.ExpiresAt.IsZero() {
+			if issued := a.ExpiresAt.UTC().Add(-config.HostedAgentTokenMaxTTL); issued.After(since) {
+				since = issued
+			}
+		}
+		if a.LastUsedAt != nil && !a.LastUsedAt.IsZero() && a.LastUsedAt.After(since) {
 			since = *a.LastUsedAt
 		}
 		if since.IsZero() || now.Sub(since) < agentIdle {

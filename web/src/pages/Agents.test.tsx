@@ -14,6 +14,7 @@ const AGENT: AgentRow = {
   owner: OWNER,
   token_state: 'active',
   last_used_at: '2026-10-01T12:00:00Z',
+  expires_at: null,
   created_at: '2026-09-01T12:00:00Z',
 };
 
@@ -42,6 +43,7 @@ describe('Agents', () => {
           owner: OWNER,
           token_state: 'active',
           last_used_at: null,
+          expires_at: null,
           created_at: '2026-10-02T12:00:00Z',
         };
         agents = [created, ...agents];
@@ -86,6 +88,55 @@ describe('Agents', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Delete agent-triage' }));
     await waitFor(() => expect(screen.queryByText('Triage Bot')).toBeNull());
+  });
+
+  it('shows bot token expiry and Renew action in hosted mode', async () => {
+    const soon = new Date(Date.now() + 5 * 24 * 60 * 60 * 1000).toISOString();
+    const renewed = new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString();
+    let agents: AgentRow[] = [
+      { ...AGENT, expires_at: soon },
+      {
+        ...AGENT,
+        id: '00000000-0000-0000-0000-000000000009',
+        user_id: 'bot_9',
+        username: 'agent-old',
+        display_name: 'Old Bot',
+        token_state: 'expired',
+        expires_at: '2026-11-01T00:00:00Z',
+      },
+    ];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url === '/api/admin/agents' && method === 'GET') {
+        return json({ agents, owners: [OWNER], idle_days: 90, max_days: 90 });
+      }
+      if (url === `/api/admin/agents/${AGENT.id}/rotate` && method === 'POST') {
+        const updated: AgentRow = { ...AGENT, token_state: 'active', expires_at: renewed };
+        agents = agents.map((a) => (a.id === AGENT.id ? updated : a));
+        return json({
+          agent: updated,
+          token: 'kybot_renewed_token',
+          configs: { openclaw: '{"token":"kybot_renewed_token"}' },
+        });
+      }
+      throw new Error(`unexpected fetch ${method} ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+
+    render(<Agents />);
+
+    expect(await screen.findByText('Expires')).toBeTruthy();
+    expect(screen.getByText(/Expires in 5 days/i)).toBeTruthy();
+    expect(screen.getByText(/Expired — renew to issue a new token/i)).toBeTruthy();
+
+    const renewButtons = screen.getAllByRole('button', { name: 'Renew' });
+    expect(renewButtons.length).toBe(2);
+    fireEvent.click(renewButtons[0]);
+
+    expect(await screen.findByText('kybot_renewed_token')).toBeTruthy();
+    expect(screen.getByText(/Renewed token for agent-triage/i)).toBeTruthy();
   });
 
   it('refuses a malformed server response', async () => {

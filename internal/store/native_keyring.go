@@ -228,7 +228,7 @@ func (s *sessionStore) expireSession(ctx context.Context, tokenHash, userID, sid
 	if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM session_keyring_bindings WHERE token_hash = ?`), tokenHash); err != nil {
 		return err
 	}
-	if err := recordSessionRevocationsTx(ctx, s.store, tx, []string{tokenHash}, userID, sid, time.Now().UTC(), true); err != nil {
+	if err := recordSessionRevocationsTx(ctx, s.store, tx, []string{tokenHash}, userID, sid, s.store.now(), true); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -252,7 +252,7 @@ func (s *sessionStore) RevokeSessionToken(ctx context.Context, tokenHash string)
 	if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM session_keyring_bindings WHERE token_hash = ?`), tokenHash); err != nil {
 		return err
 	}
-	now := time.Now().UTC()
+	now := s.store.now()
 	if found {
 		if err := recordSessionRevocationsTx(ctx, s.store, tx, []string{tokenHash}, userID, sid, now, false); err != nil {
 			return err

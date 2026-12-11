@@ -54,7 +54,7 @@ func TestAgentStoreLifecycle(t *testing.T) {
 		}
 	}
 
-	if err := st.SetAgentToken(ctx, "agt_1", "hash1", "", store.AgentTokenExpired); err != nil {
+	if err := st.SetAgentToken(ctx, "agt_1", "hash1", "", store.AgentTokenExpired, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.GetAgentByTokenHash(ctx, "hash1"); !errors.Is(err, store.ErrNotFound) {
@@ -63,14 +63,14 @@ func TestAgentStoreLifecycle(t *testing.T) {
 	if got, _ := st.GetAgent(ctx, "agt_1"); got.TokenHash != "" || got.TokenState != store.AgentTokenExpired {
 		t.Fatalf("after expiry: %+v", got)
 	}
-	if err := st.SetAgentToken(ctx, "agt_1", "", "hash3", store.AgentTokenActive); err != nil {
+	if err := st.SetAgentToken(ctx, "agt_1", "", "hash3", store.AgentTokenActive, nil); err != nil {
 		t.Fatal(err)
 	}
 	// A writer that read an older token hash loses: the newer one stays recorded.
-	if err := st.SetAgentToken(ctx, "agt_1", "", "hash4", store.AgentTokenActive); !errors.Is(err, store.ErrNotFound) {
+	if err := st.SetAgentToken(ctx, "agt_1", "", "hash4", store.AgentTokenActive, nil); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("SetAgentToken from a stale token hash: %v", err)
 	}
-	if err := st.SetAgentToken(ctx, "missing", "", "", store.AgentTokenRevoked); !errors.Is(err, store.ErrNotFound) {
+	if err := st.SetAgentToken(ctx, "missing", "", "", store.AgentTokenRevoked, nil); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("SetAgentToken missing: %v", err)
 	}
 
@@ -115,7 +115,7 @@ func TestAgentTokenStateIsConsistent(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, b := range bad {
-		if err := st.SetAgentToken(ctx, "agt", "hash1", b.hash, b.state); err == nil {
+		if err := st.SetAgentToken(ctx, "agt", "hash1", b.hash, b.state, nil); err == nil {
 			t.Fatalf("SetAgentToken accepted %+v", b)
 		}
 	}

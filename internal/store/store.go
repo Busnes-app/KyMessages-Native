@@ -26,6 +26,7 @@ var (
 	ErrUsernameTaken     = fmt.Errorf("username is taken: %w", ErrAlreadyExists)
 	ErrSessionExpired    = errors.New("session expired")
 	ErrSessionRevoked    = fmt.Errorf("session revoked: %w", ErrNotFound)
+	ErrAgentTokenExpired = errors.New("agent token expired")
 	ErrNativeFlowQuota   = errors.New("native flow quota exceeded")
 	ErrPairingExpired    = errors.New("pairing session expired")
 	ErrRoomClosed        = errors.New("room is closed")
@@ -424,6 +425,8 @@ type SessionStore interface {
 	ApplySSOLogout(ctx context.Context, issuer, subject, orgID, sid, jti string, issuedAt int64) (string, []string, error)
 	CreateSession(ctx context.Context, s *Session, expectedPasswordHash string) error
 	GetSession(ctx context.Context, tokenHash string) (*Session, error)
+	// TouchSession slides a session's idle expiry forward (never past its hard cap) and records activity.
+	TouchSession(ctx context.Context, tokenHash string, expiresAt, activeAt time.Time) error
 	// SetKeyringBinding records the keyring state of a sign-in (sessions.keyring_expected) and
 	// the binding JSON claimable once until expiresAt (empty when none).
 	SetKeyringBinding(ctx context.Context, tokenHash string, state int, binding string, expiresAt time.Time) error
@@ -496,10 +499,11 @@ type AgentStore interface {
 	ListAgents(ctx context.Context) ([]*Agent, error)
 	// ListAgentsByOwner returns agents owned by ownerUserID.
 	ListAgentsByOwner(ctx context.Context, ownerUserID string) ([]*Agent, error)
-	// SetAgentToken records the agent's current token hash and state: a non-empty hash with
-	// AgentTokenActive, or "" with AgentTokenRevoked or AgentTokenExpired. It returns ErrNotFound
-	// unless the agent still holds fromTokenHash, so a concurrent change is never overwritten.
-	SetAgentToken(ctx context.Context, id, fromTokenHash, newTokenHash, state string) error
+	// SetAgentToken records the agent's current token hash, state, and optional absolute expiry:
+	// a non-empty hash with AgentTokenActive, or "" (with nil expiresAt) with AgentTokenRevoked
+	// or AgentTokenExpired. It returns ErrNotFound unless the agent still holds fromTokenHash,
+	// so a concurrent change is never overwritten.
+	SetAgentToken(ctx context.Context, id, fromTokenHash, newTokenHash, state string, expiresAt *time.Time) error
 	// TouchAgentLastUsed records the most recent authenticated API/WS use of the agent.
 	TouchAgentLastUsed(ctx context.Context, id string, at time.Time) error
 	DeleteAgent(ctx context.Context, id string) error

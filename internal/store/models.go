@@ -50,6 +50,12 @@ type Session struct {
 	// so a session derived by pairing carries its parent's time, never a fresh one.
 	CreatedAt time.Time `json:"created_at"`
 	ExpiresAt time.Time `json:"expires_at"`
+	// HardExpiresAt is the non-sliding absolute cap for hosted sessions (zero when fixed/single-tenant).
+	HardExpiresAt time.Time `json:"-"`
+	// IdleTTL is the sliding idle window for hosted sessions (zero when non-sliding).
+	IdleTTL time.Duration `json:"-"`
+	// LastActiveAt records the most recent authenticated request for sliding sessions.
+	LastActiveAt *time.Time `json:"-"`
 }
 
 type MFAChallenge struct {
@@ -122,6 +128,7 @@ type Agent struct {
 	TokenHash   string     `json:"-"`
 	TokenState  string     `json:"token_state"`
 	LastUsedAt  *time.Time `json:"last_used_at,omitempty"`
+	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
 	CreatedBy   string     `json:"created_by"`
 	CreatedAt   time.Time  `json:"created_at"`
 }

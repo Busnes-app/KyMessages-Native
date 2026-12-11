@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/store/migrations"
@@ -30,6 +31,23 @@ type SQLStore struct {
 	presence    *presenceStore
 	e2ee        *e2eeStore
 	pushAEAD    cipher.AEAD // seals push_subscriptions.auth_secret; nil without a key
+	clockFn     atomic.Pointer[func() time.Time]
+}
+
+// SetClock overrides the wall clock used for session expiry checks (tests only). Pass nil to reset.
+func (s *SQLStore) SetClock(fn func() time.Time) {
+	if fn == nil {
+		s.clockFn.Store(nil)
+		return
+	}
+	s.clockFn.Store(&fn)
+}
+
+func (s *SQLStore) now() time.Time {
+	if fn := s.clockFn.Load(); fn != nil && *fn != nil {
+		return (*fn)().UTC()
+	}
+	return time.Now().UTC()
 }
 
 // newSQLStore creates and initializes a SQLStore, running migrations automatically.
@@ -735,7 +753,18 @@ func (s *sessionStore) CreateSession(ctx context.Context, sess *Session, expecte
 		if err := checkSSOFence(ctx, s.store, tx, sess.UserID, sess.SSOSession); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, s.store.rebind(`INSERT INTO sessions (token_hash, user_id, user_agent, ip_address, created_at, expires_at, sso_sid, sso_issued_at, sso_generation, sso_issuer) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`), sess.TokenHash, sess.UserID, sess.UserAgent, sess.IPAddress, sess.CreatedAt, sess.ExpiresAt, sess.SID, sess.IssuedAt, sess.Generation, sess.Issuer)
+		var hardExpires, lastActive any
+		if !sess.HardExpiresAt.IsZero() {
+			hardExpires = sess.HardExpiresAt.UTC()
+		}
+		if sess.LastActiveAt != nil {
+			lastActive = sess.LastActiveAt.UTC()
+		}
+		idleSecs := int64(sess.IdleTTL / time.Second)
+		if idleSecs < 0 {
+			idleSecs = 0
+		}
+		_, err := tx.ExecContext(ctx, s.store.rebind(`INSERT INTO sessions (token_hash, user_id, user_agent, ip_address, created_at, expires_at, hard_expires_at, idle_ttl_secs, last_active_at, sso_sid, sso_issued_at, sso_generation, sso_issuer) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`), sess.TokenHash, sess.UserID, sess.UserAgent, sess.IPAddress, sess.CreatedAt, sess.ExpiresAt, hardExpires, idleSecs, lastActive, sess.SID, sess.IssuedAt, sess.Generation, sess.Issuer)
 		return err
 	})
 }
@@ -793,17 +822,21 @@ func (u *userStore) revokePasswordGrants(ctx context.Context, tx *sql.Tx, userID
 
 func (s *sessionStore) GetSession(ctx context.Context, tokenHash string) (*Session, error) {
 	q := s.store.rebind(`
-SELECT token_hash, user_id, user_agent, ip_address, created_at, expires_at, sso_sid, sso_issued_at, sso_generation, sso_issuer, keyring_expected
+SELECT token_hash, user_id, user_agent, ip_address, created_at, expires_at, hard_expires_at, idle_ttl_secs, last_active_at, sso_sid, sso_issued_at, sso_generation, sso_issuer, keyring_expected
 FROM sessions WHERE token_hash = ?
 `)
 	var sess Session
+	var hardExpires, lastActive sql.NullTime
+	var idleSecs int64
 	err := s.store.db.QueryRowContext(ctx, q, tokenHash).Scan(
 		&sess.TokenHash, &sess.UserID, &sess.UserAgent, &sess.IPAddress,
-		&sess.CreatedAt, &sess.ExpiresAt, &sess.SID, &sess.IssuedAt, &sess.Generation, &sess.Issuer, &sess.KeyringState,
+		&sess.CreatedAt, &sess.ExpiresAt, &hardExpires, &idleSecs, &lastActive,
+		&sess.SID, &sess.IssuedAt, &sess.Generation, &sess.Issuer, &sess.KeyringState,
 	)
+	now := s.store.now()
 	if err != nil {
 		if errorsIs(err, sql.ErrNoRows) {
-			switch s.tombstone(ctx, tokenHash, time.Now().UTC()) {
+			switch s.tombstone(ctx, tokenHash, now) {
 			case tombstoneRevoked:
 				return nil, ErrSessionRevoked
 			case tombstoneExpired:
@@ -813,12 +846,66 @@ FROM sessions WHERE token_hash = ?
 		}
 		return nil, err
 	}
-	if time.Now().UTC().After(sess.ExpiresAt) {
+	if hardExpires.Valid {
+		sess.HardExpiresAt = hardExpires.Time.UTC()
+	}
+	if idleSecs > 0 {
+		sess.IdleTTL = time.Duration(idleSecs) * time.Second
+	}
+	if lastActive.Valid {
+		t := lastActive.Time.UTC()
+		sess.LastActiveAt = &t
+	}
+	effectiveExpires := sess.ExpiresAt.UTC()
+	if !sess.HardExpiresAt.IsZero() && sess.HardExpiresAt.Before(effectiveExpires) {
+		effectiveExpires = sess.HardExpiresAt
+	}
+	if !now.Before(effectiveExpires) {
 		// The row goes now (its triggers retire call seats); the tombstone keeps the answer stable.
 		_ = s.expireSession(ctx, tokenHash, sess.UserID, sess.SID)
 		return nil, ErrSessionExpired
 	}
 	return &sess, nil
+}
+
+func (s *sessionStore) TouchSession(ctx context.Context, tokenHash string, expiresAt, activeAt time.Time) error {
+	// Never slide past hard_expires_at or backwards on an out-of-order concurrent request.
+	next := expiresAt.UTC()
+	act := activeAt.UTC()
+	if s.store.driver == "postgres" {
+		_, err := s.store.db.ExecContext(ctx, `
+UPDATE sessions
+SET expires_at = LEAST($1::timestamptz, COALESCE(hard_expires_at, $1::timestamptz)),
+    last_active_at = $2
+WHERE token_hash = $3
+  AND expires_at < LEAST($1::timestamptz, COALESCE(hard_expires_at, $1::timestamptz))
+`, next, act, tokenHash)
+		return err
+	}
+	tx, err := s.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var currentExpires time.Time
+	var hardExpires sql.NullTime
+	err = tx.QueryRowContext(ctx, `SELECT expires_at, hard_expires_at FROM sessions WHERE token_hash = ?`, tokenHash).Scan(&currentExpires, &hardExpires)
+	if errorsIs(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if hardExpires.Valid && next.After(hardExpires.Time.UTC()) {
+		next = hardExpires.Time.UTC()
+	}
+	if !next.After(currentExpires.UTC()) {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET expires_at = ?, last_active_at = ? WHERE token_hash = ?`, next, act, tokenHash); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // SetKeyringBinding records the sign-in's keyring outcome on the session and, when there is
@@ -926,17 +1013,17 @@ func (s *sessionStore) CleanExpiredSessions(ctx context.Context) error {
 		return err
 	}
 	defer tx.Rollback()
-	now := time.Now().UTC()
+	now := s.store.now()
 	if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM session_revocations WHERE expires_at <= ?`), now.Unix()); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, s.store.rebind(`
 INSERT INTO session_revocations (token_hash, revoked_at, expires_at, expired, user_id, sso_sid)
-SELECT token_hash, ?, ?, 1, user_id, sso_sid FROM sessions WHERE expires_at < ?
-ON CONFLICT (token_hash) DO NOTHING`), now.Unix(), now.Add(RevocationTombstoneTTL).Unix(), now); err != nil {
+SELECT token_hash, ?, ?, 1, user_id, sso_sid FROM sessions WHERE expires_at <= ? OR (hard_expires_at IS NOT NULL AND hard_expires_at <= ?)
+ON CONFLICT (token_hash) DO NOTHING`), now.Unix(), now.Add(RevocationTombstoneTTL).Unix(), now, now); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, s.store.rebind("DELETE FROM sessions WHERE expires_at < ?"), now); err != nil {
+	if _, err := tx.ExecContext(ctx, s.store.rebind("DELETE FROM sessions WHERE expires_at <= ? OR (hard_expires_at IS NOT NULL AND hard_expires_at <= ?)"), now, now); err != nil {
 		return err
 	}
 	return tx.Commit()

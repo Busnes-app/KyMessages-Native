@@ -11,18 +11,22 @@ type agentStore struct {
 	store *SQLStore
 }
 
-const agentColumns = "id, user_id, username, display_name, owner_user_id, token_hash, token_state, last_used_at, created_by, created_at"
+const agentColumns = "id, user_id, username, display_name, owner_user_id, token_hash, token_state, last_used_at, expires_at, created_by, created_at"
 
 func scanAgent(row interface{ Scan(...any) error }) (*Agent, error) {
 	var a Agent
-	var lastUsed sql.NullTime
-	err := row.Scan(&a.ID, &a.UserID, &a.Username, &a.DisplayName, &a.OwnerUserID, &a.TokenHash, &a.TokenState, &lastUsed, &a.CreatedBy, &a.CreatedAt)
+	var lastUsed, expiresAt sql.NullTime
+	err := row.Scan(&a.ID, &a.UserID, &a.Username, &a.DisplayName, &a.OwnerUserID, &a.TokenHash, &a.TokenState, &lastUsed, &expiresAt, &a.CreatedBy, &a.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
 	if lastUsed.Valid {
 		t := lastUsed.Time.UTC()
 		a.LastUsedAt = &t
+	}
+	if expiresAt.Valid {
+		t := expiresAt.Time.UTC()
+		a.ExpiresAt = &t
 	}
 	return &a, nil
 }
@@ -44,12 +48,15 @@ func (s *agentStore) CreateAgent(ctx context.Context, a *Agent) error {
 	if a.CreatedAt.IsZero() {
 		a.CreatedAt = time.Now().UTC()
 	}
-	var lastUsed any
+	var lastUsed, expiresAt any
 	if a.LastUsedAt != nil {
 		lastUsed = a.LastUsedAt.UTC()
 	}
-	q := s.store.rebind(`INSERT INTO agents (` + agentColumns + `) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-	_, err := s.store.db.ExecContext(ctx, q, a.ID, a.UserID, a.Username, a.DisplayName, a.OwnerUserID, a.TokenHash, a.TokenState, lastUsed, a.CreatedBy, a.CreatedAt)
+	if a.ExpiresAt != nil && a.TokenState == AgentTokenActive {
+		expiresAt = a.ExpiresAt.UTC()
+	}
+	q := s.store.rebind(`INSERT INTO agents (` + agentColumns + `) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	_, err := s.store.db.ExecContext(ctx, q, a.ID, a.UserID, a.Username, a.DisplayName, a.OwnerUserID, a.TokenHash, a.TokenState, lastUsed, expiresAt, a.CreatedBy, a.CreatedAt)
 	return uniqueError(err)
 }
 
@@ -113,12 +120,16 @@ func (s *agentStore) ListAgentsByOwner(ctx context.Context, ownerUserID string) 
 	return out, rows.Err()
 }
 
-func (s *agentStore) SetAgentToken(ctx context.Context, id, fromTokenHash, newTokenHash, state string) error {
+func (s *agentStore) SetAgentToken(ctx context.Context, id, fromTokenHash, newTokenHash, state string, expiresAt *time.Time) error {
 	if err := validAgentToken(newTokenHash, state); err != nil {
 		return err
 	}
-	q := s.store.rebind(`UPDATE agents SET token_hash = ?, token_state = ? WHERE id = ? AND token_hash = ?`)
-	res, err := s.store.db.ExecContext(ctx, q, newTokenHash, state, id, fromTokenHash)
+	var exp any
+	if state == AgentTokenActive && expiresAt != nil {
+		exp = expiresAt.UTC()
+	}
+	q := s.store.rebind(`UPDATE agents SET token_hash = ?, token_state = ?, expires_at = ? WHERE id = ? AND token_hash = ?`)
+	res, err := s.store.db.ExecContext(ctx, q, newTokenHash, state, exp, id, fromTokenHash)
 	return oneRow(uniqueResult(res, err))
 }
 
