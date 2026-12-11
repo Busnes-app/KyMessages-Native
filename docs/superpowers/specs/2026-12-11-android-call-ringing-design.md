@@ -120,6 +120,17 @@ Calls, as kypost-android does.
   - When the middleware refuses a bearer token with **any** 401 (`session_revoked`,
     `session_expired` or a plain 401), it deletes that session's target in the same request.
   - So a session the server would 401 never rings, and its target does not linger.
+- **Ends still reach a revoked device.**
+  - Every path that deletes a target first finalizes, **in the same transaction**, every
+    `ringing` ring addressed to that session as `cancelled`. These paths are revocation,
+    back-channel logout, device removal, a 401 and `DELETE`.
+  - It queues each ring's `ring_end` wake with a **delivery snapshot**: the target's transport
+    and token, copied sealed into the outbox row (`push_wakes.target_snapshot_sealed`, the
+    #114 sealer). The snapshot is used only for that one end wake, and is set to NULL when the
+    wake is sent or after 60 s.
+  - The device receives the end, and its claim gets `401 session_revoked`. That is Tier 1, and
+    the lifecycle's synchronous epoch-bump teardown (§5.4) stops the ring at once.
+  - No revoked session ever gets ring state or metadata. The 401 alone is the stop signal.
 - **Removal on each event.** "Ring stops" means any ringing on this device stops and no later
   ring for this session arrives (tested in §7).
 
@@ -165,6 +176,12 @@ Calls, as kypost-android does.
 
 **Create** (owner pod, in the transaction that admits the first seat and returns `Started`):
 
+0. **Only a member starts rings.**
+   - The first seat must belong to an authenticated, active, non-bot `role=user` member of the
+     room, with an authoritative `caller_tenant_id` (the member's own org).
+   - A call started by a guest (the `calls/guest/{token}` or `/api/meet/{token}` paths), a bot
+     or anything else creates **no** `call_rings`, no wakes and no budget charges.
+   - If a member joins later, that join does not start rings: only `Started` does.
 1. Pick targets: room members other than the caller who are `role=user`, not bots, have not
    muted the room, and have a live `ring.v1` target.
    - Membership is read under each member's **own** org (`principal_tenant_id`), as #112 does.
@@ -197,7 +214,8 @@ Calls, as kypost-android does.
   - the caller still holds a seat in it;
   - the target has not joined;
   - **the target is still an active member of the room**, read under its own
-    `principal_tenant_id`, and has **not muted** it (`notify_mode != mute`);
+    `principal_tenant_id`, is still `role=user` and not a bot, and has **not muted** it
+    (`notify_mode != mute`);
   - the target session would still authenticate (§4.2);
   - `LiveCrossOrgContact` still holds for a cross-org ring;
   - `now < expires_at`.
@@ -208,6 +226,8 @@ Calls, as kypost-android does.
   - the ring had been sent (`sent_at` is set; a ring never sent needs no end);
   - the wake's target session is still the ring's target and would still authenticate (§4.2);
   - `now < wake.expires_at` (60 s after the end).
+  - For an end queued by a target deletion, the session-authentication check is replaced by
+    the delivery snapshot (§4.2), because the session is gone on purpose.
 
   It does **not** require an active call, a seated caller or an unjoined target. Those are
   exactly what ended the ring. So answering on device A sends ends to devices B and C at once,
@@ -354,8 +374,8 @@ starve message notifications, or the other way round.
   - the call generation is still active;
   - the caller still holds a seat;
   - the target has not joined;
-  - the target is still an active member of the room under `principal_tenant_id`, and has not
-    muted it;
+  - the target is still an active member of the room under `principal_tenant_id`, still
+    `role=user` and not a bot, and has not muted it;
   - `LiveCrossOrgContact` still holds for a cross-org ring;
   - `now < expires_at`.
   - If any fails, the claim **finalizes the ring** (`cancelled` or `expired`), queues its end
@@ -429,6 +449,14 @@ starve message notifications, or the other way round.
 - **Every PendingIntent** is explicit, `FLAG_IMMUTABLE | FLAG_ONE_SHOT`, and carries only a
   random local ring handle. It never carries the wake id, a token or a credential. A handle
   that is stale for the current identity and epoch does nothing.
+- **Each ring and action has its own PendingIntent identity.** Android ignores extras when it
+  matches PendingIntents, so the handle goes into identity fields:
+  - `Intent.setIdentifier("<handle>/<answer|decline|open>")` (API 29+, within minSdk 31), which
+    takes part in `filterEquals`;
+  - a unique request code per ring and action, taken from a counter stored in the ring's
+    `ring_slots` row.
+  - So two concurrent rings never alias, and Answer or Decline can only act on its own ring.
+    No URI scheme is involved.
 - **No Direct Boot.** Every component has `directBootAware="false"`. Wakes before the first
   unlock after a reboot are not handled: the credential-encrypted store holding the session
   isn't mounted yet.
@@ -733,6 +761,13 @@ that may be cold.
 - **Final states are never rewritten:** a ring answered on device A; device B's end-wake claim
   returns `answered` unchanged (not `cancelled`), and B stops with no missed-call notice.
   Revert proof: applying the active checks to final rings turns it into `cancelled`.
+- **Guests don't ring:** an admitted guest starts an empty call. No `call_rings`, no wakes,
+  no ring-budget charge. The same for a bot. Revert proof without the step-0 check.
+- **Revocation still delivers the end:** a device is ringing, and its session is revoked by
+  back-channel logout (and separately by device removal and a 401). The ring is finalized in
+  the same transaction, the end wake is sent from the snapshot, and the device's claim gets
+  `401 session_revoked`, which stops the ring at once, not at the local timeout. The snapshot
+  is NULL after the send. No metadata is returned.
 - **Target authorization race:** the target is removed from the room, then separately mutes
   it, between ring creation and (a) the send and (b) the claim. No wake is sent; the claim
   finalizes the ring and returns no `room_id`, caller or other metadata. Each has a revert
@@ -790,6 +825,9 @@ that may be cold.
   `PublishedEngineTest`).
 - **Manifest and intents:**
   - the export allowlist names only the UnifiedPush receiver as new;
+  - **two simultaneous rings:** each Answer and Decline resolves only its own ring handle (the
+    PendingIntents differ by identifier and request code). Revert proof with extras-only
+    handles: the second ring's action hits the first;
   - every ring PendingIntent is immutable and one-shot (a lint check);
   - `directBootAware=false`.
 - **Full-screen gate:** never before an authenticated ring, never when the phone is unlocked
