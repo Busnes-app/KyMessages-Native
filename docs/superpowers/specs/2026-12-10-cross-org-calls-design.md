@@ -211,31 +211,38 @@ daily spend and outgoing list are identical whether a target limit was hit or no
 
 ### 3.4 Accepting
 
-Accept runs in one transaction: it locks and consumes the `contact_request_deliveries` row **only
-when `expires_at > <db now>`** (database clock, never replica wall clock) — if expired, Accept
-rejects the request (`404` / `410`) and deletes the stale delivery without creating any contact,
-room or membership (and without touching other orgs' receipts). When unexpired, the same
-transaction deletes the delivery and its matching `contact_request_receipts` row (by `receipt_id`),
-upserts durable consent in `cross_org_contacts` for the canonical pair `(min(a, b), max(a, b))`
-with `status = 'accepted'`, and creates (or reuses) the room. Its pair key is global for a
-cross-org pair (`x:<lower id>:<higher id>`, unique install-wide), so a second accept can't make a
-second room. (DM below means this room, whichever option §1 picks.) Generic room-membership routes
-(add member, remove member, role changes — `chat_handlers.go:500`, `:581`) treat `call` rooms (and
-cross-org `dm` rooms under B) as immutable and reject them; the store also enforces the two-member
-pair-key invariant so membership of a cross-org room changes **only** via Accept and Leave (never
-via generic `AddRoomMember` or `RemoveRoomMember`, which would bypass `left` or admit a third
-member). A requester may also cancel a pending entry from their Sent list: deleting the
+Accept runs in one transaction under the canonical pair/user/org locks (§3.3): it locks and
+consumes the `contact_request_deliveries` row **only when `expires_at > <db now>`** (database
+clock, never replica wall clock) **and** the delivery matches the pair's current consent state
+(either no `cross_org_contacts` row exists yet, or `delivery.consent_epoch =
+cross_org_contacts.consent_epoch` and `delivery.created_at > COALESCE(cross_org_contacts.left_at,
+0)`) — if expired or pre-leave, Accept rejects the request (`404` / `410`) and deletes the stale
+delivery without creating any contact, room or membership (and without touching other orgs'
+receipts). When valid, the same transaction deletes `contact_request_deliveries` in **both
+directions** between the pair (invalidating any reciprocal pre-accept delivery) and deletes their
+matching `contact_request_receipts` row(s) (by `receipt_id`), upserts durable consent in
+`cross_org_contacts` for the canonical pair `(min(a, b), max(a, b))` with `status = 'accepted'`,
+and creates (or reuses) the room. Its pair key is global for a cross-org pair (`x:<lower id>:<higher id>`, unique install-wide), so a second accept can't make a second room. (DM below means
+this room, whichever option §1 picks.) Generic room-membership routes (add member, remove member,
+role changes — `chat_handlers.go:500`, `:581`) treat `call` rooms (and cross-org `dm` rooms under
+B) as immutable and reject them; the store also enforces the two-member pair-key invariant so
+membership of a cross-org room changes **only** via Accept and Leave (never via generic
+`AddRoomMember` or `RemoveRoomMember`, which would bypass `left` or admit a third member). A
+requester may also cancel a pending entry from their Sent list: deleting the
 `contact_request_receipts` row deletes any matching `contact_request_deliveries` row by
 `receipt_id` in the same transaction and answers `204` whether a delivery existed or not. Either
-side can **Leave** the DM. In one transaction, Leave removes the leaver's membership, sets
-`cross_org_contacts.status` to `'left'` (durable, never expired by the 30-day request sweep), and
-retires any active call seat and SFU room/epoch (§6, §8). If the leaver owned the room, ownership
-passes to the remaining member, and the room re-homes to that member's org with its call rows,
-exactly as for an erasure (§6). Talking again needs a new request. Its accept sets
-`cross_org_contacts.status` back to `'accepted'` and **reuses** the pair-key DM, re-adding the
-leaver as a new member: under B, like any newcomer, they get only room keys minted after the
-re-join, and the history they had stays on their own devices only. When both have left, the DM has
-no members and is deleted, which frees the pair key.
+side can **Leave** the DM. In one transaction under the Tier 5 `contact_dst_pair` lock, Leave
+removes the leaver's membership, sets `cross_org_contacts.status` to `'left'` (durable, never
+expired by the 30-day request sweep), increments `cross_org_contacts.consent_epoch` and stamps
+`left_at = <db now>`, deletes **all `contact_request_deliveries` in both directions** between the
+pair (leaving any `contact_request_receipts` untouched), and retires any active call seat and SFU
+room/epoch (§6, §8). If the leaver owned the room, ownership passes to the remaining member, and
+the room re-homes to that member's org with its call rows, exactly as for an erasure (§6).
+Talking again needs a **fresh post-leave request** (created after Leave, carrying the incremented
+`consent_epoch`). Its accept sets `cross_org_contacts.status` back to `'accepted'` and **reuses**
+the pair-key DM, re-adding the leaver as a new member: under B, like any newcomer, they get only
+room keys minted after the re-join, and the history they had stays on their own devices only.
+When both have left, the DM has no members and is deleted, which frees the pair key.
 
 ## 4. Org policy
 
@@ -315,9 +322,9 @@ per org, and that stays. Rule: **rows follow the person; the room follows its ow
 | `call_sessions`, `call_room_owners` | The room's org | Room's org |
 | `call_seats`, `pending_call_evictions` | **Unchanged: the room's org** (`tenant_id`), plus a **new `principal_tenant_id`**: the participant's own org | Room's org |
 | `contact_request_receipts` (new) | **The requester's org** (`from_org`, `from_user`, `email_hmac`, `email_sealed`, `created_at`, `expires_at`; unique on `(from_user, email_hmac)`). Carries **no `to_user`, `to_org` or `delivered` column**; hard-capped at 100/requester and 1,000/source-org; 30-day expiry. `email_hmac` uses a derived HMAC key for dedupe; `email_sealed` uses AES-256-GCM under a separate derived key with AAD bound to `(table, column, id, from_org, from_user)` and is opened only for the requester's own "Sent" list | — |
-| `contact_request_deliveries` (new) | Target-linked pending inbox rows (`receipt_id` referencing `contact_request_receipts(id) ON DELETE CASCADE`, `from_org`, `from_user`, `to_org`, `to_user`, `created_at`, `expires_at`; unique on `(from_user, to_user)`). Hard-capped at 50/recipient, 100/requester and 1,000/source-org; 30-day expiry; deleted immediately on Accept, Decline, Block, cancel, policy-off, erasure or org purge without touching other orgs' receipts | — |
+| `contact_request_deliveries` (new) | Target-linked pending inbox rows (`receipt_id` referencing `contact_request_receipts(id) ON DELETE CASCADE`, `from_org`, `from_user`, `to_org`, `to_user`, `consent_epoch`, `created_at`, `expires_at`; unique on `(from_user, to_user)`). Captures the pair's current `consent_epoch` (0 if none) under the Tier 5 pair lock; hard-capped at 50/recipient, 100/requester and 1,000/source-org; 30-day expiry; deleted immediately in both directions on Accept, Leave and Block, and deleted on Decline, cancel, policy-off, erasure or org purge without touching other orgs' receipts | — |
 | `contact_cooldowns` (new) | 30-day post-decline pair cooldown (`from_org`, `from_user`, `to_org`, `to_user`, `expires_at`); swept after 30 days and deleted on erasure/purge of either side | — |
-| `cross_org_contacts` (new) | Durable consent keyed by canonical pair `(user_a, user_b)` (`org_a`, `org_b`, `status IN ('accepted', 'left')`, `room_id`, `created_at`, `updated_at`). **Exempt from the 30-day request sweep**; deleted on erasure/purge of either side | — |
+| `cross_org_contacts` (new) | Durable consent keyed by canonical pair `(user_a, user_b)` (`org_a`, `org_b`, `status IN ('accepted', 'left')`, `consent_epoch`, `left_at`, `room_id`, `created_at`, `updated_at`). `consent_epoch` increments and `left_at` stamps `<db now>` on every Leave so pre-leave requests can never be accepted after Leave. **Exempt from the 30-day request sweep**; deleted on erasure/purge of either side | — |
 | `contact_blocks` (new) | Durable per-direction blocks (`blocker_org`, `blocker_user`, `blocked_org`, `blocked_user`, `created_at`; primary key `(blocker_user, blocked_user)`). **Exempt from the 30-day request sweep**; deleted on unblock or on erasure/purge of either side | — |
 
 **Why seats keep the room's `tenant_id`, and how SFU tokens are revoked.** Every call fence reads
@@ -509,9 +516,15 @@ Each fails with its guard reverted:
    both directions; each case fails with `LiveCrossOrgContact` reverted to `SharesRoom`. The
    same holds after **Leave** by either side (fails with the `left` status change reverted).
 1b. Leave by the owner re-homes the room and its call rows to the remaining member's org, and a
-   later org purge of the leaver's org keeps the room and the other member's rows. A new request
-   after Leave reuses the DM (under B, the re-joined member gets no room key minted before the
-   re-join). When both leave, the DM is deleted and a fresh accept makes a new one.
+   later org purge of the leaver's org keeps the room and the other member's rows. Reciprocal
+   pre-leave requests: A and B send reciprocal requests (A→B and B→A); B accepts A→B (asserting
+   the reciprocal delivery B→A is invalidated) and then either side Leaves (also asserting Leave
+   deletes any pending deliveries in both directions and advances `consent_epoch`/`left_at`);
+   attempting to accept any pre-leave delivery after Leave is refused without restoring
+   `accepted` or re-adding the leaver, while a fresh request created after Leave succeeds and
+   reuses the DM (under B, the re-joined member gets no room key minted before the re-join; fails
+   if bidirectional delivery deletion or the `consent_epoch`/`left_at` check is reverted). When
+   both leave, the DM is deleted and a fresh accept makes a new one.
 2. Neutrality: within source-side caps, a request's answer is identical (`202`, body, headers,
    daily spend) for a match, a miss, a duplicated address, policy off, another home region, a
    block, a cooldown, a hit recipient limit (`10/day`, `50` pending) and a hit
