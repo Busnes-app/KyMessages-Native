@@ -54,11 +54,35 @@ func (c *chatStore) CancelCallRings(ctx context.Context, cs *CallSession, caller
 	})
 }
 
-// ExpireDueRings marks every open ring past expires_at expired (the owner's ~1 s timer).
-func (c *chatStore) ExpireDueRings(ctx context.Context) error {
-	return c.ringTx(ctx, func(tx *sql.Tx, now int64) error {
-		return c.store.endRingsTx(ctx, tx, now, ringEnd{state: RingExpired, ends: true}, `expires_at <= ?`, now)
+// NoAnswerCall is a call whose rings all ended unanswered, the last by expiry.
+type NoAnswerCall struct{ TenantID, RoomID, CallID string }
+
+// ExpireDueRings marks every open ring past expires_at expired (the owner's ~1 s timer). It
+// returns the calls this expiry left with no open and no answered ring: "No answer".
+func (c *chatStore) ExpireDueRings(ctx context.Context) ([]NoAnswerCall, error) {
+	var out []NoAnswerCall
+	err := c.ringTx(ctx, func(tx *sql.Tx, now int64) error {
+		out = nil
+		gens := map[string]bool{}
+		if err := c.store.endRingsTx(ctx, tx, now, ringEnd{state: RingExpired, ends: true, gens: gens}, `expires_at <= ?`, now); err != nil {
+			return err
+		}
+		for gen := range gens {
+			n := NoAnswerCall{CallID: gen}
+			err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT room_tenant_id, room_id FROM call_rings WHERE call_generation = ?
+				AND NOT EXISTS (SELECT 1 FROM call_rings WHERE call_generation = ? AND state IN ('pending','ringing','answered'))
+				LIMIT 1`), gen, gen).Scan(&n.TenantID, &n.RoomID)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			out = append(out, n)
+		}
+		return nil
 	})
+	return out, err
 }
 
 // SweepRings is the 30 s reconcile and retention pass (§4.3): open rings past expiry are
@@ -67,7 +91,7 @@ func (c *chatStore) ExpireDueRings(ctx context.Context) error {
 // sealed values; wakes go 10 min after expiry and final rings 24 h after ending.
 func (c *chatStore) SweepRings(ctx context.Context, seats RingSeats) error {
 	st := c.store
-	if err := c.ExpireDueRings(ctx); err != nil {
+	if _, err := c.ExpireDueRings(ctx); err != nil {
 		return err
 	}
 	rows, err := st.db.QueryContext(ctx, `SELECT id FROM call_rings WHERE `+openRingSQL+` LIMIT 1000`)

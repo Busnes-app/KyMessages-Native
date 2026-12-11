@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"regexp"
 	"strings"
 	"sync"
@@ -133,6 +134,14 @@ func (f *ringFix) ringOf(session string) (string, string, bool) {
 }
 
 func (f *ringFix) state(session string) string { _, st, _ := f.ringOf(session); return st }
+
+// expire runs the 1 s expiry and returns the calls it reports as no answer.
+func (f *ringFix) expire() []NoAnswerCall {
+	f.t.Helper()
+	n, err := f.s.Chat().ExpireDueRings(f.ctx)
+	f.must(err)
+	return n
+}
 
 // ends counts session's ring_end wakes for the current generation.
 func (f *ringFix) ends(session string) int {
@@ -506,7 +515,7 @@ func TestRingFinalStatesAreNeverRewritten(t *testing.T) {
 	delete(f.seated, f.call.ID+"/usr_a") // the caller leaves, the call ends, time runs out
 	f.must(f.s.Chat().CancelCallRings(f.ctx, f.call, ""))
 	f.exec(`UPDATE call_rings SET expires_at = 1`)
-	f.must(f.s.Chat().ExpireDueRings(f.ctx))
+	f.expire()
 	f.must(f.s.Chat().SweepRings(f.ctx, f.seats))
 	ringB, _, _ := f.ringOf(b)
 	if st, err := f.s.Chat().DeclineRing(f.ctx, ringB, b, "usr_b", ""); err != nil || st != RingAnswered {
@@ -622,7 +631,7 @@ func TestRingRetentionAndExpiry(t *testing.T) {
 	now := f.dbNow()
 	f.exec(`UPDATE call_rings SET expires_at = ?`, now-1)
 	f.exec(`UPDATE push_wakes SET expires_at = ?`, now-1)
-	f.must(f.s.Chat().ExpireDueRings(f.ctx))
+	f.expire()
 	if f.state(b) != RingExpired {
 		t.Fatal("not expired")
 	}
@@ -989,5 +998,75 @@ func TestRingDueWakesFairAcrossMembers(t *testing.T) {
 	}
 	if got["usr_b"] != 2 || got["usr_c"] != 1 || len(due) != 3 {
 		t.Fatalf("per member: %v", got)
+	}
+}
+
+// ExpireDueRings reports a call as no answer once its last open ring expires and none was
+// answered; declined rings do not prevent it, an answered one or a still open one does.
+func TestRingExpiryReportsNoAnswer(t *testing.T) {
+	t.Parallel()
+	f := newRingFix(t, "usr_a", "usr_b", "usr_c")
+	b, c := f.device("usr_b"), f.device("usr_c")
+	expireRing := func(session string) {
+		id, _, _ := f.ringOf(session)
+		f.exec(`UPDATE call_rings SET expires_at = ? WHERE id = ?`, f.dbNow()-1, id)
+	}
+	want := []NoAnswerCall{{TenantID: f.tenant, RoomID: f.room, CallID: ""}}
+
+	// Both expire: no answer, reported once.
+	f.ring()
+	expireRing(b)
+	expireRing(c)
+	want[0].CallID = f.call.ID
+	if got := f.expire(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("both expired: %+v", got)
+	}
+	if got := f.expire(); len(got) != 0 {
+		t.Fatalf("reported twice: %+v", got)
+	}
+
+	// One expires while the other still rings: nothing; then the other expires: no answer.
+	f.startCall()
+	f.ring()
+	expireRing(b)
+	if got := f.expire(); len(got) != 0 {
+		t.Fatalf("one still ringing: %+v", got)
+	}
+	expireRing(c)
+	want[0].CallID = f.call.ID
+	if got := f.expire(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("last expired: %+v", got)
+	}
+
+	// One answers, the other expires: answered.
+	f.startCall()
+	f.ring()
+	f.seat(f.call.ID, "usr_b", b)
+	f.must(f.s.Chat().RingTargetJoined(f.ctx, f.call.ID, "usr_b"))
+	expireRing(c)
+	if got := f.expire(); len(got) != 0 || f.state(c) != RingExpired {
+		t.Fatalf("one answered: %+v", got)
+	}
+
+	// The call ends: its rings are cancelled, nothing expires.
+	f.startCall()
+	f.ring()
+	f.must(f.s.Chat().CancelCallRings(f.ctx, f.call, ""))
+	f.exec(`UPDATE call_rings SET expires_at = ? WHERE call_generation = ?`, f.dbNow()-1, f.call.ID)
+	if got := f.expire(); len(got) != 0 {
+		t.Fatalf("ended call: %+v", got)
+	}
+
+	// One declines, the other expires: no answer (last, as a decline holds off the next ring).
+	f.startCall()
+	f.ring()
+	ringB, _, _ := f.ringOf(b)
+	if st, err := f.s.Chat().DeclineRing(f.ctx, ringB, b, "usr_b", ""); err != nil || st != RingDeclined {
+		t.Fatalf("decline %s %v", st, err)
+	}
+	expireRing(c)
+	want[0].CallID = f.call.ID
+	if got := f.expire(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("declined and expired: %+v", got)
 	}
 }

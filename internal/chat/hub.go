@@ -38,6 +38,7 @@ type Hub struct {
 	callFrameHook  CallFrameHandler
 	disconnectHook DisconnectHandler
 	tenantRevoked  func(tenantID string)
+	callNoAnswer   func(noAnswer)
 	userRevoked    func(userID string)
 	// guestValid, when set, reports whether a guest still holds a lobby session. It is checked
 	// when the socket registers and on every ping, as sessionValid is for members.
@@ -137,6 +138,12 @@ func (h *Hub) SetTenantRevokeHandler(fn func(tenantID string)) {
 	h.tenantRevoked = fn
 }
 
+// PublishCallNoAnswer tells every pod that n's call got no answer; its room's owner re-sends
+// call.state.
+func (h *Hub) PublishCallNoAnswer(ctx context.Context, tenantID, roomID, callID string) error {
+	return h.bus.PublishUser(ctx, "", Event{Type: EventCallNoAnswer, Data: MustMarshalData(noAnswer{tenantID, roomID, callID})})
+}
+
 // SetRoomSource registers the store lookup resync uses. Call it before serving connections.
 func (h *Hub) SetRoomSource(fn func(ctx context.Context, tenantID, userID string) ([]string, error)) {
 	h.roomSource = fn
@@ -200,6 +207,12 @@ type tenantRevoke struct {
 	TenantID string `json:"tenant_id"`
 }
 
+type noAnswer struct {
+	TenantID string `json:"tenant_id"`
+	RoomID   string `json:"room_id"`
+	CallID   string `json:"call_id"`
+}
+
 // RevokeSession disconnects the user's WebSockets bound to sessionHash across all pods.
 func (h *Hub) RevokeSession(ctx context.Context, userID, sessionHash string) error {
 	if userID == "" || sessionHash == "" {
@@ -256,6 +269,13 @@ func (h *Hub) Dispatch(ev Event) {
 		var t tenantRevoke
 		if json.Unmarshal(ev.Data, &t) == nil && t.TenantID != "" && h.tenantRevoked != nil {
 			h.tenantRevoked(t.TenantID)
+		}
+		return
+
+	case EventCallNoAnswer:
+		var n noAnswer
+		if json.Unmarshal(ev.Data, &n) == nil && n.CallID != "" && h.callNoAnswer != nil {
+			h.callNoAnswer(n)
 		}
 		return
 

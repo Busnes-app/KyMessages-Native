@@ -295,9 +295,10 @@ func (s *SQLStore) ringVerdict(ctx context.Context, tx *sql.Tx, r *ringRow, seat
 // ringEnd says how endRingsTx finalizes.
 type ringEnd struct {
 	state    string
-	ends     bool   // queue a ring_end for each ring that was sent
-	skip     string // a ring that gets no end (the device answering)
-	snapshot string // plaintext delivery snapshot sealed into every end, or ""
+	ends     bool            // queue a ring_end for each ring that was sent
+	skip     string          // a ring that gets no end (the device answering)
+	snapshot string          // plaintext delivery snapshot sealed into every end, or ""
+	gens     map[string]bool // when set, collects the ended rings' call_generation
 }
 
 // endRingsTx moves every open ring matching where to e.state, drops their unsent ring wakes
@@ -308,7 +309,7 @@ func (s *SQLStore) endRingsTx(ctx context.Context, tx *sql.Tx, now int64, e ring
 		return err
 	}
 	rows, err := tx.QueryContext(ctx, s.rebind(`UPDATE call_rings SET state = ?, ended_at = ? WHERE `+openRingSQL+` AND (`+where+`)
-		RETURNING id, target_session_token_hash, sent_at`), append([]any{e.state, now}, args...)...)
+		RETURNING id, target_session_token_hash, sent_at, call_generation`), append([]any{e.state, now}, args...)...)
 	if err != nil {
 		return err
 	}
@@ -320,11 +321,15 @@ func (s *SQLStore) endRingsTx(ctx context.Context, tx *sql.Tx, now int64, e ring
 	for rows.Next() {
 		var d ended
 		var sent sql.NullInt64
-		if err := rows.Scan(&d.id, &d.session, &sent); err != nil {
+		var gen string
+		if err := rows.Scan(&d.id, &d.session, &sent, &gen); err != nil {
 			_ = rows.Close()
 			return err
 		}
 		d.sent = sent.Valid
+		if e.gens != nil {
+			e.gens[gen] = true
+		}
 		done = append(done, d)
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {

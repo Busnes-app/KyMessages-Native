@@ -113,10 +113,14 @@ func (s *Server) ringLoop(ctx context.Context) {
 
 func (s *Server) ringTick(ctx context.Context) {
 	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	err := s.rings.Chat().ExpireDueRings(rctx)
+	noAnswer, err := s.rings.Chat().ExpireDueRings(rctx)
 	cancel()
 	if err != nil && ctx.Err() == nil {
 		log.Printf("[RING] expiry failed: %v", err)
+	}
+	// Over the bus, so the room's call owner (any pod in multi mode) re-sends call.state.
+	for _, n := range noAnswer {
+		_ = s.chatHub.PublishCallNoAnswer(ctx, n.TenantID, n.RoomID, n.CallID)
 	}
 	s.sendDueWakes(ctx)
 }

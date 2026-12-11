@@ -92,6 +92,7 @@ type activeCall struct {
 	peers         map[string]*callPeer // peerID -> peer
 	stepDownTimer *time.Timer
 	ending        bool // routed owner must retry durable end before admitting another join
+	noAnswer      bool // every ring ended unanswered (store.NoAnswerCall)
 }
 
 type callPeer struct {
@@ -135,8 +136,24 @@ func NewCallManager(chatStore store.ChatStore, hub *Hub, livekit *rtc.Client, st
 	}
 	if hub != nil {
 		hub.SetCallFrameHandler(m.HandleClientFrame)
+		hub.callNoAnswer = m.markNoAnswer
 	}
 	return m
+}
+
+// markNoAnswer re-sends call.state with no_answer when this process holds n's call (in
+// multi mode only the room's owner does).
+func (m *CallManager) markNoAnswer(n noAnswer) {
+	m.mu.Lock()
+	c := m.calls[n.RoomID]
+	if c == nil || c.ending || c.session.ID != n.CallID || c.session.TenantID != n.TenantID {
+		m.mu.Unlock()
+		return
+	}
+	c.noAnswer = true
+	st := m.buildStateLocked(c, true)
+	m.mu.Unlock()
+	m.broadcastState(context.Background(), n.RoomID, st)
 }
 
 // SetStepDownDelay overrides the SFU -> P2P hysteretic step-down wait (useful for tests).
@@ -1001,6 +1018,7 @@ func (m *CallManager) buildStateLocked(c *activeCall, active bool) CallStatePayl
 		SFUAvailable: m.livekit != nil,
 		LiveKitURL:   m.LiveKitURL(),
 		Peers:        peers,
+		NoAnswer:     c.noAnswer && active && len(peers) == 1,
 	}
 }
 
