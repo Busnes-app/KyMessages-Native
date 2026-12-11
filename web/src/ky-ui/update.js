@@ -68,8 +68,9 @@ export function watchForUpdate({ name = 'This app', url = '/', interval = 5 * 60
     dismiss.addEventListener('click', () => { notice.remove(); });
     notice.append(text, reload, dismiss);
     doc.body.append(notice);
-    // Filled after insertion so screen readers announce the polite status.
-    text.textContent = `${name} was updated. Reload to use the new version.`;
+    // Filled after insertion, in one write, so screen readers announce the polite status once.
+    // shell.css keeps the newline: each sentence starts its own line.
+    text.textContent = `${name} was updated.\nReload to use the new version.`;
   };
 
   const onVisible = () => { if (doc.visibilityState === 'visible') check(); };
