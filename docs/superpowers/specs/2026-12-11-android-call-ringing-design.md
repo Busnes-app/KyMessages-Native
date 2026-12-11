@@ -1,6 +1,7 @@
 # Incoming-call push ringing for Chat Android
 
-Status: draft for owner approval, 11 Dec 2026. **No code until the owner approves.**
+Status: draft for owner approval, 11 Dec 2026. Revised for council round 1 (eight findings).
+**No code until the owner approves.**
 
 Owner, 11 Dec: "I want push ringing added to the Android app. Once all the Android Apps are
 built, we will do a copy migration to iOS."
@@ -23,6 +24,10 @@ The rest is the server's half.
   - There is no native push, no ring state, no unanswered timeout and no push budget.
   - A native device is just a bearer `sessions` row (#110). The old `device_pairings.push_token`
     column is written but never used.
+- **Cross-org calls (#112, spec open):**
+  - `call_seats` keeps `tenant_id` as the room's org and adds `principal_tenant_id`, the
+    participant's own org.
+  - Every cross-org use re-checks `LiveCrossOrgContact`.
 - **Reused patterns:**
   - Direct FCM from inside the cell: KyPost #842 (`processor/push_fcm.go`,
     `native_sender.go`, `push_budget.go`) and KyIdentity #401 (`internal/mfa/push_fcm.go`).
@@ -31,21 +36,26 @@ The rest is the server's half.
 
 ## 2. Summary
 
-1. **Wake, then fetch.**
-   - A push carries only `{t, w, v}`: a type, an opaque single-ring wake id and a version.
-   - The app wakes, fetches the ring over its own authenticated, pinned channel, and only
-     then decides whether to ring and whose name to show.
+1. **A generic wake, then fetch.**
+   - Every push, whether a ring or its end, is one fixed-size opaque value: `{"w":"<43 chars>"}`.
+   - The app claims it over its own authenticated, pinned channel to learn what it means, and
+     only then rings or stops ringing.
 2. **One transport-neutral contract on the server.** FCM, UnifiedPush and, later, APNs all
    carry the same wake. Only the sender differs.
-3. **Rings are server state.**
-   - The first `calls/join` creates one ring per target device.
-   - Answering, declining, hang-up and the 45 s timeout end the rings and push a cancel wake.
-4. **Android rings with a `CallStyle` notification and a full-screen intent**, registered
-   with Core-Telecom `CallsManager`.
-5. **The keyring rules from #17 and #18 hold.**
-   - The wake never opens an engine.
-   - DENIED and UNKNOWN origins never ring.
-   - Answering a locked hosted account goes through `KeyringLifecycle`'s unlock.
+3. **Rings are fenced server state.**
+   - They are created and sent through a durable outbox. Every insert and every send
+     re-checks, in the same transaction, that the call generation is still active, that the
+     caller is still in it, and that the cross-org contact is still live.
+   - Answering, declining, hang-up, call end and the 45 s timeout end them.
+4. **Abuse limits:** per call, caller, caller-and-target pair, target user, device fan-out and
+   the caller's org.
+5. **Android rings with a `CallStyle` notification**, registered with Core-Telecom
+   `CallsManager`. It may add a full-screen intent only for an authenticated, active ring on a
+   locked or non-interactive phone.
+6. **The keyring rules from #17 and #18 hold.**
+   - Ring work is bound to the lifecycle's session identity and epoch.
+   - Stale results are dropped, and every epoch bump stops ringing synchronously.
+   - No engine opens. DENIED and UNKNOWN origins never ring.
 
 ## 3. Transport per flavour
 
@@ -54,7 +64,7 @@ The rest is the server's half.
 | Play (Krotri) | Hosted Krotri cell | **Direct FCM from the cell**, through the shared KySecurity Firebase project (`device-streaming-e3aa5b87`), the KyPost #842 pattern. The `kyhosted` build refuses relays. |
 | Play | Self-hosted | No service account for the shared project, so not direct FCM. **Decision 1**: a public KyMessages FCM relay (recommended), or UnifiedPush and poll only. |
 | Fdroid, github | Any | **UnifiedPush** (RFC 8291 encrypted, the KyMessages VAPID key), the kypost-android `ChannelPush` pattern. No Google code in these flavours. |
-| Any | Push not set up, or no distributor | No ringing. The 15-minute unread job stays. See §5.6. |
+| Any | Push not set up, or no distributor | No ringing. The 15-minute unread job stays. See §5.7. |
 
 The Play build also accepts a UnifiedPush distributor if the user picks one in Settings →
 Calls, as kypost-android does.
@@ -72,19 +82,21 @@ Calls, as kypost-android does.
   - `p256dh` and `auth` are required for UnifiedPush.
 - `DELETE /api/v1/push/native` removes it.
 - Both calls are rate limited per user, like the Web Push routes (`chatLimitRooms`).
+- At most **10 targets per user**. The one with the oldest `last_ok_at` is dropped beyond that.
 - A UnifiedPush endpoint is checked against private ranges at registration and again at dial
   time, as the browser endpoints are today.
-- The server refuses a registration from a guest, a bot, or a session without
-  `ring.v1`. Rings go only to sessions that registered `ring.v1`. That capability means an
-  E2EE-capable member client, so old clients never ring.
+- The server refuses a registration from a guest, a bot, or a session without `ring.v1`.
+  - Rings go only to sessions that registered `ring.v1`.
+  - That capability means an E2EE-capable member client, so old clients never ring.
 
-### 4.2 Storage and sealing
+### 4.2 Storage, sealing and removal
 
 - **New table `native_push_targets`.**
-  - Columns: `id`, `tenant_id`, `user_id`, `session_token_hash` (UNIQUE, references
-    `sessions` ON DELETE CASCADE), `transport`, `token_sealed`, `p256dh`, `auth_sealed`,
-    `capabilities`, `created_at`, `updated_at`, `last_ok_at`.
-  - One row per session, so the session's lifetime is the target's lifetime.
+  - Columns: `id`, `principal_tenant_id` (the user's own org, `users.org_id`), `user_id`,
+    `session_token_hash` (UNIQUE, references `sessions` ON DELETE CASCADE), `transport`,
+    `token_sealed`, `p256dh`, `auth_sealed`, `capabilities`, `created_at`, `updated_at`,
+    `last_ok_at`.
+  - One row per session, so the target never outlives its session.
 - **Sealed at rest with the same sealer as #114** (`internal/store/push_seal.go`, open). That
   is AES-256-GCM under `crypto.DeriveKey(KY_ENCRYPTION_KEY, label)`.
   - Labels: `kymessages/native_push_targets.token/v1` and `.../auth/v1`.
@@ -94,93 +106,178 @@ Calls, as kypost-android does.
 - **Rotation.** The app calls `PUT` again on every new FCM token (`onNewToken`) or UnifiedPush
   endpoint (`onNewEndpoint`), and once after each start or unlock if what it last registered
   differs. The upsert replaces the row.
-- **Removal:**
+- **A target is live only while its session would authenticate.**
+  - Before every send and every claim, the server runs the same acceptance check the bearer
+    middleware uses: not revoked (`session_revocations`), not expired, and the user and org
+    active.
+  - When the middleware refuses a bearer token with **any** 401 (`session_revoked`,
+    `session_expired` or a plain 401), it deletes that session's target in the same request.
+  - So a session the server would 401 never rings, and its target does not linger.
+- **Removal on each event.** "Ring stops" means any ringing on this device stops and no later
+  ring for this session arrives (tested in §7).
 
-| Event | What happens |
-|---|---|
-| Sign-out | The app sends `DELETE`, then logs out. Revoking the session also cascades the row. |
-| 401 Tier 1 (`session_revoked`) | The server already revoked the session, so the row is gone. The app wipes its local push state. |
-| 401 Tier 2 (other 401) | The app wipes its local push state. The server row dies with the session (revocation, or the expiry sweep in `sqlstore.go`, `DELETE FROM sessions WHERE expires_at < ?`, cascades). |
-| 401 Tier 3 (`session_expired`) | The sender skips sessions past `expires_at`. The expiry sweep deletes them. The app registers again after re-auth. |
-| Device removal (SSO back-channel logout, `deleteGrants`) | Session revocation cascades. |
-| Uninstall or a dead token | FCM `UNREGISTERED`, or a UnifiedPush 404/410, deletes the row (the KyPost rule). |
+| Event | Server | App | Ring stops |
+|---|---|---|---|
+| Sign-out | `DELETE`, then logout. Revocation also cascades. | Unregisters from the provider (`FirebaseMessaging.deleteToken` or `UnifiedPush.unregister`) and wipes its local push state. | Yes |
+| 401 Tier 1 (`session_revoked`) | Already revoked; the target is gone. | As sign-out. | Yes |
+| 401 Tier 2 (other 401) | The 401 itself deleted the target (above). | As sign-out, except keyring stores stay until re-auth (#422 Tier 2). | Yes |
+| 401 Tier 3 (`session_expired`) | The 401 deleted the target. | Keeps its stores. After re-auth, the new session registers again. | Yes, until re-auth |
+| Device removal (SSO back-channel logout, `deleteGrants`) | Revocation cascades. | Its next request gets Tier 1. | Yes |
+| Uninstall or a dead token | FCM `UNREGISTERED`, or a UnifiedPush 404/410, deletes the row (the KyPost rule). | n/a | n/a |
 
-### 4.3 Ring lifecycle
+### 4.3 Rings: fenced creation, sending and ending
 
-- **Trigger.**
-  - When `calls/join` returns `Started` (the first joiner), the owner pod creates one ring per
-    target. That is the same place `dispatchCallPush` runs today.
-  - **Targets:** every push target of every other room member who is `role=user`, not a bot,
-    has not muted the room, and has `ring.v1`.
-  - The Web Push call alert stays as it is for browsers.
-- **Table `call_rings`.**
-  - Columns: `wake_hash` (SHA-256 of the wake id, so the raw id is never stored), `tenant_id`,
-    `room_id`, `call_generation`, `caller_user_id`, `target_user_id`,
-    `target_session_token_hash`, `video`, `state` (`ringing|answered|declined|cancelled|expired`),
-    `expires_at` (+45 s), `created_at`.
-  - Rows are deleted 24 h after they end.
-- **Ends.** Each end pushes a cancel wake (§4.4) to that user's other ringing targets:
-  - **Answered elsewhere:** the target user joins the call, from any device or the web.
-    That user's other rings become `answered`. Rings for other members keep ringing: in a
-    group, everyone may join.
-  - **Declined:** `POST /api/v1/rings/{wake}/decline` ends that user's rings.
-  - **Caller gone:** the call ends, or the caller leaves before anyone answers, and every ring
-    for the call becomes `cancelled`.
-  - **Timeout:** at `expires_at` the ring becomes `expired`. The caller's UI shows "No answer"
-    through `call.state`.
-- **Owner pod (ky-kubernetes #71).**
-  - `calls/join` and `calls/leave` already reach the room's owner pod, so the owner pod
-    creates rings and ends them on answer or hang-up.
-  - Decline and fetch live under `/api/v1/rings/`, not `/calls/`, so any pod serves them. They
-    work from `call_rings` in the database and send their own cancel wakes.
-  - Timeout runs on the owner pod's timer. As a backstop, a sweep added to every pod's 30 s
-    lease loop expires overdue rings, and every fetch checks `expires_at`. A lost owner pod never leaves a
-    phone ringing past 45 s.
+**Tables:**
+
+- **`call_rings`:**
+  - `id`
+  - `room_tenant_id`: the room's org, the same as `call_seats.tenant_id`; owns the call fence
+    and lease.
+  - `caller_tenant_id`: the initiating principal's org; charged for budgets.
+  - `target_tenant_id`: the target principal's own org, the same as `principal_tenant_id`.
+  - `room_id`, `call_generation`, `caller_user_id`, `target_user_id`,
+    `target_session_token_hash`, `video`
+  - `state`: `pending` → `ringing` → `answered|declined|cancelled|expired`
+  - `expires_at` (+45 s), `created_at`, `sent_at`, `ended_at`
+  - In a same-org room all three tenant fields hold the same org.
+- **`push_wakes` (the outbox):**
+  - `wake_hash` (SHA-256 of the wake id, so the raw id is never stored), `ring_id`,
+    `target_session_token_hash`, `kind` (`ring|ring_end`), `send_after`, `attempts`,
+    `sent_at`, `expires_at`.
+
+**Call generation:**
+
+- `call_generation` is a new value written with the first seat of each call.
+- It is fenced on the owner lease's generation, as seats are today.
+- Every ring, wake and ending names it.
+
+**Create** (owner pod, in the transaction that admits the first seat and returns `Started`):
+
+1. Pick targets: room members other than the caller who are `role=user`, not bots, have not
+   muted the room, and have a live `ring.v1` target.
+   - Membership is read under each member's **own** org (`principal_tenant_id`), as #112 does.
+   - When `target_tenant_id ≠ room_tenant_id`, or `≠ caller_tenant_id`,
+     **`LiveCrossOrgContact(caller, target)` must hold**. Blocked or withdrawn external members
+     never ring.
+2. Apply the limits (§4.5). A refused target is simply not rung.
+3. Insert `call_rings` (`pending`) and one `push_wakes` row per target device, in the same
+   transaction. If the transaction aborts, for example when the call start fails, nothing
+   rings.
+
+**Send** (any pod's outbox worker):
+
+- A wake is sent only after a guarded claim in one transaction.
+- The claim is
+  `UPDATE call_rings SET state='ringing', sent_at=now WHERE id=? AND state IN ('pending','ringing')`.
+  It succeeds only if all of these hold, read inside the same transaction:
+  - the call generation is still the room's active call;
+  - the caller still holds a seat in it;
+  - the target has not joined;
+  - the target session would still authenticate (§4.2);
+  - `LiveCrossOrgContact` still holds for a cross-org ring;
+  - `now < expires_at`.
+- If any check fails, the ring becomes `cancelled` or `expired` and the wake is dropped unsent.
+- So a crash, a lost owner, or an answer racing the send can **never** produce a ring after the
+  call has ended or been answered.
+
+**End.** Each is one transaction that sets the final state and queues a `ring_end` wake to
+every device of that ring's user whose ring is `ringing`:
+
+- **Answered:** the target user joins this call generation, from any device or the web. All of
+  that user's rings become `answered`. Other members keep ringing, because anyone in a group
+  may join.
+- **Declined:** `POST /api/v1/wakes/{w}/decline` (§4.6). All of that user's rings for this
+  generation become `declined`.
+- **Call end or caller gone:** the call generation ends, or the caller leaves before anyone
+  answers. Every ring of the generation becomes `cancelled`, in the same transaction that
+  removes the last seat or evicts it.
+- **Timeout:** the owner pod's timer at `expires_at` marks the ring `expired`. The caller sees
+  "No answer" through `call.state`.
+
+**Reconcile (owner loss and crashes):**
+
+- A sweep in every pod's 30 s lease loop ends every `pending` or `ringing` ring whose
+  generation is no longer active or whose caller has no seat. It also ends any ring past
+  `expires_at`.
+- For rings that were sent, it queues `ring_end` wakes.
+- It covers rows that exist. The send guard above covers rows that do not exist yet, so late
+  rings are impossible either way.
+
+**Routing (ky-kubernetes #71):**
+
+- Create, answer and hang-up run on the owner pod, because `calls/join` and `calls/leave`
+  already reach it.
+- Claim and decline live under `/api/v1/wakes/`, not `/calls/`. Any pod serves them, working
+  from the database in fenced transactions.
 
 ### 4.4 The push
 
 **Android contract.**
 
-- **Payload:** exactly `{"t":"ring"|"ring_end","w":"<wake id>","v":"1"}`.
-  - The wake id is 128 random bits, base64url.
-  - **No** caller name, room id or name, user id, tenant id, call id or content.
-  - A test asserts the exact key set (§7).
-- **FCM:** data-only, `android.priority: HIGH`, `android.ttl` set to the time left in the
-  ring. `ring_end` uses normal priority, the same `collapse_key` as its ring, and a 60 s TTL.
-  - The hosted cell uses the direct sender.
-  - Self-hosted servers use the relay if Decision 1 is A. The relay sees only this payload.
+- **Payload:** exactly `{"w":"<wake id>"}`. The wake id is 32 random bytes as base64url, 43
+  characters.
+  - A ring and a ring's end look the same and have the same size.
+  - It carries no type, caller name, room id or name, user id, tenant id, call id or content.
+  - A golden test asserts the exact bytes' shape (§7).
+- **FCM:** data-only, the same `collapse_key` per ring, `android.ttl` set to the time left in
+  the ring (60 s for an end).
+  - Priority: `HIGH` for a ring, so it wakes through Doze, and `NORMAL` for an end, because
+    Android demotes apps whose high-priority messages show nothing.
+  - The hosted cell uses the direct sender. Self-hosted servers use the relay if Decision 1 is
+    A.
 - **UnifiedPush:** the same JSON, RFC 8291 encrypted to the device's `p256dh`/`auth` with the
-  `kymessages-vapid` key. Urgency `high` for `ring`.
-- **Budgets:**
-  - Rings do **not** draw from the 6 Dec notification budget (300 per org per hour). One group
-    call can ring dozens of devices, so a shared budget would starve message notifications and
-    sign-in approvals, or block calls.
-  - **Decision 3** proposes a separate ring budget: 1,000 ring wakes per org per hour.
-  - Cancel wakes are exempt, because each is paired with one ring.
-  - Rings share the 20,000 per install per day limit.
-  - A room with more than 25 members never rings; it shows the marker and the browser alert
-    only.
+  `kymessages-vapid` key. Urgency `high` for a ring and `normal` for an end.
+- **What still leaks to FCM, the relay and a distributor:**
+  - which device gets a wake, and when;
+  - how often;
+  - the priority, which tells a ring from an end;
+  - the TTL.
+  - So they can infer roughly when calls start and end for a device, but not who, which room
+    or what was said.
+  - This is accepted metadata. Decision 1 asks the owner to accept it in writing.
 
-### 4.5 Fetch
+### 4.5 Limits
+
+- Every wake sent counts. End wakes are exempt, at most one per ring.
+- When a limit refuses a target, that target is not rung. The call still starts.
+
+| Limit | Value | Key |
+|---|---|---|
+| Rings per target per call | 1 (no re-ring within a generation) | `(call_generation, target_user)` |
+| Device fan-out per target user | 5 newest live targets | `last_ok_at` |
+| Caller | 30 ringing call starts per hour | initiating principal |
+| Caller → target | 6 per hour, and 2 minutes after a decline | `(caller, target_user)` |
+| Target user | 60 ring sets per hour, from all callers | `target_user` |
+| Org | 1,000 ring wakes per hour, **charged to the caller's org** (`caller_tenant_id`), also for cross-org calls | `caller_tenant_id` |
+| Install | the 6 Dec 20,000 per day, shared with all push | install |
+| Room size | rooms of more than 25 members never ring; they get the marker and the browser alert only | room |
+
+Rings never draw from the 6 Dec 300 per org per hour notification budget. Group calls would
+starve message notifications, or the other way round.
+
+### 4.6 Claiming a wake
 
 **Android contract.**
 
-- `GET /api/v1/rings/{wake}` with the bearer session token.
-  - **200** `{state, room_id, caller: {user_id, display_name}, video, expires_at, guests}`,
-    only to the session the ring targets.
-  - **404** for any other session, an unknown wake, or an ended ring past a 60 s grace.
-  - **410** once the ring has ended, with `state`, so a late wake stops ringing.
-- The wake id is therefore single-ring, single-session and short-lived. Replaying it from
-  another device or after the ring yields nothing.
+- `POST /api/v1/wakes/{w}/claim` with the bearer session token.
+- **200**, for the session the wake targets only, while the ring's state is current. The body
+  is `{kind: "ring"|"ring_end", ring_id, state, room_id, caller: {user_id, display_name}, video,
+  expires_at, guests}`.
+  - The caller fields are present only for `kind=ring` and `state=ringing`.
+- **404** for any other session, an unknown wake, or 60 s after the wake's ring ended.
+- **Idempotent, not single-use.** The same session may claim again (a retry after a network
+  error) and gets the current state. The wake is bound to one session, lasts 45 s for a ring
+  and 60 s for an end, and is useless to anyone else.
+- `POST /api/v1/wakes/{w}/decline` declines the wake's ring for this session's user (§4.3).
 - `display_name` is the caller's server profile name, which the server already holds in
-  plaintext. The fetch returns no message or room content.
-- `guests: true` when the call has guest participants (§5.5).
+  plaintext. No message or room content is returned.
+- `guests: true` when the call has guest participants (§5.6).
 
-### 4.6 Senders, egress and keys
+### 4.7 Senders, egress and keys
 
 - **`internal/push/fcm.go`** is a copy of the KyPost #842 sender:
-  - service-account JWT exchange, an access token cached until 5 minutes before expiry,
-    one re-mint on 401;
+  - service-account JWT exchange, an access token cached until 5 minutes before expiry, one
+    re-mint on 401;
   - `UNREGISTERED` means the token is stale;
   - 3 attempts on 429/5xx honouring `Retry-After`, with URL errors redacted.
 - **Config:** `KY_FCM_SERVICE_ACCOUNT_FILE` (a file of 16 KiB or less, mode 0400/0440).
@@ -193,8 +290,8 @@ Calls, as kypost-android does.
   `oauth2.googleapis.com`. Nothing new is needed. As with KyPost and KyIdentity, pods need an
   IPv4 route out (the 6 Dec IPv6-only node finding).
 - **Owner step: the key.**
-  - The `krorti-push@device-streaming-e3aa5b87` service account key is in the `kyidentity-fcm`
-    and `kypost-fcm` Secrets today. KyMessages needs a `kymessages-fcm` Secret (key
+  - The `krorti-push@device-streaming-e3aa5b87` key is in the `kyidentity-fcm` and
+    `kypost-fcm` Secrets today. KyMessages needs a `kymessages-fcm` Secret (key
     `service-account.json`, mounted at `/run/kymessages-fcm/`).
   - **The owner creates it. Agents never create or copy keys.**
   - The ky-kubernetes PR adds only the `PUSH_SECRETS` wiring.
@@ -214,80 +311,117 @@ Calls, as kypost-android does.
   Google-free. Fdroid and github use the UnifiedPush connector only.
 - **Local state:** the last registered `{transport, token hash}` per account, in
   `kymessages_ui_prefs`. No key that needs an unlocked device is involved.
-- **Sign-out and the 401 tiers** follow §4.2.
+- **Every wipe tier and sign-out** unregisters from the provider and wipes local push state
+  (§4.2).
 
-### 5.2 Wake handling
+### 5.2 Components and intents
+
+| Component | Exported | Notes |
+|---|---|---|
+| `KyFirebaseMessagingService` (Play) | **No** | The FCM library's own receiver, guarded by `com.google.android.c2dm.permission.SEND`, delivers to it. |
+| UnifiedPush `MessagingReceiver` (Fdroid, github, optional on Play) | Yes, as the protocol requires | Acts only on a message from the distributor it registered with, whose payload decrypts under this install's RFC 8291 keys. Anything else is dropped unread. Added to the `checkExportedComponents` allowlist by name. |
+| `RingActivity` (full-screen and ring UI) | **No** | `showWhenLocked`, `turnScreenOn`. Started only by its own PendingIntent. |
+| `RingActionReceiver` (Answer, Decline) | **No** | |
+| Ring and call services | **No** | `foregroundServiceType="phoneCall\|microphone\|camera"`. |
+
+- **Every PendingIntent** is explicit, `FLAG_IMMUTABLE | FLAG_ONE_SHOT`, and carries only a
+  random local ring handle. It never carries the wake id, a token or a credential. A handle
+  that is stale for the current identity and epoch does nothing.
+- **No Direct Boot.** Every component has `directBootAware="false"`. Wakes before the first
+  unlock after a reboot are not handled: the credential-encrypted store holding the session
+  isn't mounted yet.
+
+### 5.3 Wake handling
 
 A wake runs in a short-lived `FirebaseMessagingService` or `MessagingReceiver`, in a process
 that may be cold.
 
-1. Load the stored account from `SessionStore`. Its Keystore key does not require an
-   unlocked device, so this works on a locked phone. It does not work before the first unlock
-   after a reboot, because credential-encrypted storage is not mounted yet. Then: no ring.
-2. **Hosted keyring account:** pass `RingWake(wakeId)` to `KeyringLifecycle`, the only owner of
-   hosted sessions. See §5.3.
-3. **Ordinary account:** run the per-start classification first (`SignInController`, #18).
-   - `ORDINARY` → fetch and ring.
-   - `KEYRING` → hand the session to the lifecycle, as today, then step 2.
-   - `UNKNOWN` or `DENIED` → **no ring, no notification**. A DENIED origin is never even
-     contacted (`AuthApi.deniesOrigin`).
-4. Fetch `GET /api/v1/rings/{w}` over `AuthApi` (pinned, canonical host). Ring only on 200
-   `state=ringing`. `ring_end`, or a 410, stops any ring for `w`.
+1. **Deduplicate.** Drop a wake id already handled, using a durable per-install set of handled
+   wake-id hashes (24 h, in no-unlock app storage). A ring id that is already ringing or ended
+   on this device never rings again.
+2. Load the stored account from `SessionStore`. Its Keystore key does not require an unlocked
+   device, so this works on a locked phone.
+3. **Hosted keyring account:** pass `RingWake(wakeId)` to `KeyringLifecycle` (§5.4).
+4. **Ordinary account:** run the per-start classification first (`SignInController`, #18).
+   - `ORDINARY` → claim and act.
+   - `KEYRING` → hand the session to the lifecycle, as today, then step 3.
+   - `UNKNOWN` or `DENIED` → **no claim, no ring, no notification**. A DENIED origin is never
+     even contacted (`AuthApi.deniesOrigin`).
+   - The ring controller for ordinary sessions is keyed to the same `SessionIdentity` and to
+     `SignInController`'s account generation, with the same fencing as §5.4.
+5. Claim over `AuthApi` (pinned, canonical host).
+   - `kind=ring` and `state=ringing` → ring.
+   - `kind=ring_end`, a final state, or 404 → stop any ring for that `ring_id`.
 
-### 5.3 Locked keyring
+### 5.4 Locked keyring and fencing
 
 - **The rule from #17 stays: no engine or store opens outside `KeyringLifecycle`.**
-- `RingWake` is a new lifecycle event. It may use the stored **session credential only**,
-  through a narrow port with `fetchRing(wake)` and `declineRing(wake)`, in any state, including
-  Locked.
+- **`RingWake` is a lifecycle event.** It may use the stored session credential only, through
+  a narrow port with `claim(wake)` and `decline(wake)`, in any state, including Locked.
   - The port has no engine, no stores, no sync and no publishing.
-  - This is the one explicit exception to "not Ready ⇒ no background work". Ring metadata is
-    server plaintext, not E2EE content (#422 §4: credentials keep non-unlock keys so push still
-    works). **Decision 2** confirms it.
+  - This is the one exception to "not Ready ⇒ no background work". Ring metadata is server
+    plaintext, not E2EE content (#422 §4: credentials keep non-unlock keys so push still works).
+    **Decision 2.**
+- **Fencing (mandatory):**
+  - The actor tags each `RingWake` with the current `SessionIdentity` and lifecycle epoch, as
+    it tags every other event.
+  - The claim's result comes back as an event. It is applied only if the identity and epoch
+    still match; otherwise it is dropped, so it can never ring.
+  - Every epoch bump does the following **synchronously on the actor, before the bump
+    completes**:
+    - disconnects any ringing Telecom call;
+    - cancels the ring and missed-call notifications for that identity;
+    - stops the ring service;
+    - invalidates every outstanding PendingIntent handle.
+  - Epoch bumps include sign-out, a policy change, Tier 1, 2 or 3, adopting a session, an
+    account switch and `signOut` always bumping.
 - **Answer:**
-  1. Open `MainActivity` over the lock screen (`showWhenLocked`, `turnScreenOn`).
+  1. Open `RingActivity` over the lock screen, then `MainActivity`.
   2. Ask the lifecycle to unlock. The subkey needs an unlocked device, so the system keyguard
      prompt shows, plus BiometricPrompt when "require device lock" is on.
   3. At Ready, call `calls/join`.
   - If the user cancels the unlock, it keeps ringing until the timeout.
   - If the lifecycle is Locked for re-sign-in (Tier 2, subkey wiped), the ring shows "Sign in
     to answer". That opens sign-in, and the ring ends as missed.
-- **Decline** needs no unlock: `declineRing` uses the session credential only.
+- **Decline** needs no unlock: the port's `decline` uses the session credential only.
 
-### 5.4 Ringing UX (Android 12, minSdk 31, through API 37)
+### 5.5 Ringing UX (Android 12, minSdk 31, through API 37)
 
 - **Notification:**
   - A new channel `kymessages_incoming_call`, "Incoming calls", `IMPORTANCE_HIGH`, with the
     default ringtone and vibration.
   - A `NotificationCompat.CallStyle.forIncomingCall` notification with **Answer** and
-    **Decline** and a full-screen intent to the ring screen.
-  - It shows the caller's name only after the §4.5 fetch, with "Incoming call" as the public
-    lock-screen version until then.
-- **Full-screen intent:**
-  - Declare `USE_FULL_SCREEN_INTENT`. On Android 14+, check
-    `NotificationManager.canUseFullScreenIntent()`.
-  - When it is denied, the call still rings as a heads-up `CallStyle` notification. Settings →
-    Calls shows "Allow full-screen calls" and opens
+    **Decline**.
+  - It is `VISIBILITY_PRIVATE`, with a content-free public version: "Incoming call" and the app
+    icon. The caller's name appears only in the private version, and only after the claim
+    (Decision 5).
+- **Full-screen gate.** A full-screen intent is attached only when all of these hold:
+  1. the claim returned `ring`/`ringing` for the current identity and epoch;
+  2. the phone is locked or the screen is off (`KeyguardManager.isKeyguardLocked` or
+     `!PowerManager.isInteractive`);
+  3. on Android 14+, `NotificationManager.canUseFullScreenIntent()`.
+  - Otherwise the ring is a heads-up `CallStyle` notification only.
+  - Settings → Calls shows "Allow full-screen calls" when the permission is denied, and opens
     `ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT`.
-  - Play allows this permission for calling apps. **Owner step:** the Play Console declaration.
-- **Telecom: Core-Telecom `CallsManager`** (`androidx.core:core-telecom`), as recommended in
-  **Decision 4**.
+  - Play allows `USE_FULL_SCREEN_INTENT` for calling apps. **Owner step:** the Play Console
+    declaration.
+- **Telecom: Core-Telecom `CallsManager`** (`androidx.core:core-telecom`).
   - It registers each ring with `addCall` as an incoming VoIP call.
   - It gives system audio routing, including Bluetooth endpoints, plus lock-screen, watch and
     car surfaces, and correct handling of a concurrent cellular call.
   - It needs `MANAGE_OWN_CALLS` and the `phoneCall` foreground-service type
-    (`FOREGROUND_SERVICE_PHONE_CALL`) for the ring and the call. The existing `microphone` and
-    `camera` types stay for media.
+    (`FOREGROUND_SERVICE_PHONE_CALL`). The `microphone` and `camera` types stay for media.
   - The speaker toggle moves from `setCommunicationDevice` to `CallControlScope`
     `requestEndpointChange`.
-- **Ring timeout:** the server's `expires_at`. A local timer stops at the same moment if the
-  cancel wake is late.
-- **Answered elsewhere:** `ring_end` or a 410 stops ringing, with no missed-call notice.
+- **Ring timeout:** the claim's `expires_at`. A local timer stops at the same moment if the end
+  wake is late or lost.
+- **Answered elsewhere:** the end wake, or a claim showing a final state, stops ringing with no
+  missed-call notice.
 - **Missed call:**
-  - When a ring ends by timeout or caller hang-up and this device did not answer or decline,
-    post "Missed call from {name}", or "Missed call" if the fetch failed.
-  - It goes on a new channel, `kymessages_missed_calls` (`IMPORTANCE_DEFAULT`), private on the
-    lock screen, and tapping it opens the room.
+  - When a ring ends `expired` or `cancelled` and this device did not answer or decline, post
+    "Missed call from {name}", or "Missed call" if the claim failed.
+  - It goes on a new channel, `kymessages_missed_calls` (`IMPORTANCE_DEFAULT`),
+    `VISIBILITY_PRIVATE` with a content-free public version. Tapping it opens the room.
 - **Do Not Disturb and silent mode:**
   - `CATEGORY_CALL` with the system DND rules. Calls break through only where the user's
     "calls" DND exception allows. The app maps no contacts, so by default DND silences rings.
@@ -296,15 +430,15 @@ that may be cold.
   optimisation exemption. For UnifiedPush, the distributor (for example ntfy) handles its own
   exemption.
 
-### 5.5 Guests and E2EE
+### 5.6 Guests and E2EE
 
 - Rings go only to members' `ring.v1` sessions (§4.1). Guests never ring: they have no account,
   sessions or push targets.
-- When the fetch says `guests: true`, the ring screen says "This call includes guests: not
+- When the claim says `guests: true`, the ring screen says "This call includes guests: not
   end-to-end encrypted". Answering then goes through the existing "Continue without end-to-end
   encryption?" consent (`CallConsent.GUESTS`).
 
-### 5.6 No push
+### 5.7 No push
 
 - With no transport (Play without Firebase, Fdroid without a distributor, or a self-hosted Play
   install under Decision 1 B), calls do not ring.
@@ -318,116 +452,169 @@ that may be cold.
 
 | Party | Sees | Can do |
 |---|---|---|
-| Google (FCM) and the UnifiedPush distributor | That a device got a `ring` or `ring_end` wake at a time, plus the device token. FCM sees the payload, but it is only `{t, w, v}`. UnifiedPush payloads are encrypted. | Delay, drop or replay wakes. A replayed wake fetches nothing (single session, 45 s). Dropping one means a missed call, never a wrong one. |
-| The KyMessages relay (Decision 1 A) | The same as FCM, plus which self-hosted server sent it. | The same as FCM. It never learns names, rooms or ids. |
-| The KyMessages server | What it already sees: call membership, the caller's profile name, device sessions. Sealed push tokens at rest. | Ring a member's devices and see answers and declines. It **cannot** read call media or messages: E2EE is unchanged. |
-| A database dump without `KY_ENCRYPTION_KEY` | `call_rings` metadata and sealed tokens. | Nothing with the tokens. |
-| Another device or session of a different user | Nothing. | Fetch returns 404 for any wake not addressed to its own session. |
-| The phone while locked | The caller's name on the ring screen after the authenticated fetch (Decision 5). | Decline. Answering requires the device unlock and, for hosted accounts, the keyring unlock. |
+| Google (FCM) and the UnifiedPush distributor | The device token, plus each opaque fixed-size wake's time, frequency, priority and TTL. From those, roughly when calls start and end for that device. UnifiedPush payloads are encrypted. | Delay, drop or replay wakes. A replayed wake does nothing: it is deduplicated, bound to one session and expires in 45–60 s. Dropping one means a missed ring, never a wrong one. |
+| The KyMessages relay (Decision 1 A) | The same as FCM, plus which self-hosted server sent each wake. | The same as FCM. It never learns names, rooms or ids. |
+| The KyMessages server | What it already sees: call membership, the caller's profile name, device sessions. Sealed push tokens at rest. | Ring a member's live sessions, within the §4.5 limits, and see answers and declines. It **cannot** read call media or messages: E2EE is unchanged. |
+| A member of another org | Nothing, unless a live cross-org contact exists (#112). | Ring a member only through such a contact, re-checked at create and at every send. |
+| A database dump without `KY_ENCRYPTION_KEY` | `call_rings` metadata, wake hashes, sealed tokens. | Nothing with the tokens or the wakes. |
+| Another app on the phone | Only the exported UnifiedPush receiver. | Send it messages, which are dropped unless they decrypt under this install's keys from the registered distributor. Internal components are not exported, and the PendingIntents are immutable. |
+| The phone while locked | The content-free public notification ("Incoming call"), or the caller's name if the user's lock-screen setting shows private content. | Decline. Answering requires the device unlock and, for hosted accounts, the keyring unlock. |
 
-**Residual:** a server can ring a member's phone for any call it creates. That is inherent to
-having the server set up calls. It cannot make the phone join without the user's tap.
+**Residuals:**
+
+- **Metadata:** FCM, the relay and the distributor learn device-level call timing, frequency
+  and ring-versus-end priority (Decision 1).
+- **Unwanted rings:** a server can ring a member's phone for any call it creates. That is
+  inherent to having the server set up calls, and the §4.5 limits bound how often. It cannot
+  make the phone join without the user's tap.
 
 ## 7. Tests
 
-- **Server, unit and CI:**
-  - The payload has exactly the keys `{t, w, v}`. A golden test fails on any extra key, and
-    another checks that no tenant, room, user or call id appears in the encoded bytes.
-  - A fake FCM endpoint (`httptest`): JWT exchange, 401 re-mint, `UNREGISTERED` deletes the
-    target, 429/5xx retries.
-  - Sealing: the row bytes never contain the token, and there are no writes without a key.
-  - Ring lifecycle:
-    - answered elsewhere cancels only that user's other targets;
-    - decline;
-    - the caller hangs up;
-    - timeout;
-    - owner-pod loss (backstop expiry);
-    - fetch from another session returns 404;
-    - fetch after the end returns 410.
-  - Budgets, the 25-member cap, and guest and bot targets refused.
-- **Android, unit:**
-  - The wake handler: DENIED and UNKNOWN never fetch or ring; an ordinary session rings only
-    after `ORDINARY` in this process; a hosted account goes only through `RingWake`.
-  - The `RingWake` port has no engine and no store (a compile-time port test like
-    `PublishedEngineTest`).
-  - Timeout, `ring_end` and 410 stop the ring. Missed-call rules.
-- **Android, device on the Moto:**
-  - Run `adb start-server` before taking `/tmp/ky-android-device.lock`.
-  - An instrumented test drives the wake handler directly. It needs no exported test receiver,
-    so the release export allowlist stays unchanged.
-  - Checks: the ring shows with the phone locked; Answer leads to the keyring unlock and then
-    joins; Decline works without unlocking; the full-screen intent is denied, so the ring falls
-    back to heads-up; it stops on `ring_end`.
-- **Staging proof:**
-  - Needs the `kymessages-fcm` Secret (owner) and push on in the staging cell.
-  - A web caller in `staging.krotri.app` rings the Moto's Krotri Play build with Chat closed.
-  - Answer, then decline, then a timeout leading to a missed call, then answer on the web
-    leading to the phone stopping. Recorded with screenshots.
+**Server, unit and CI (SQLite and PostgreSQL):**
+
+- **Payload:**
+  - Every wake is exactly `{"w":"<43 base64url chars>"}`, and a ring and its end have the same
+    length.
+  - A golden test fails on any extra key, and another checks that no tenant, room, user or call
+    id appears in the encoded bytes.
+- **Fake FCM endpoint** (`httptest`): JWT exchange, 401 re-mint, `UNREGISTERED` deletes the
+  target, 429/5xx retries.
+- **Sealing:** the row bytes never contain the token, and there are no writes without a key.
+- **Fencing and races,** each with a revert proof:
+  - an answer committing between the ring insert and the send means no wake is sent;
+  - a call that ends before the send means the ring is cancelled unsent;
+  - an owner-pod crash after insert means the reconcile ends it, and no late ring;
+  - a call start that aborts means no ring rows;
+  - the reconcile ends rings whose generation is gone.
+- **Cross-org:**
+  - a target in another org rings only with `LiveCrossOrgContact`;
+  - a contact withdrawn between create and send means it is not sent;
+  - the budget is charged to the caller's org;
+  - the tenant fields are set as §4.3 says.
+  - Each has a revert proof against `SharesRoom`.
+- **Limits:** each row of §4.5, including the 2-minute decline cooldown and the 5-device
+  fan-out.
+- **Lifecycle:** decline; answered elsewhere ends only that user's rings; timeout.
+- **Claims:** claim from another session gives 404; repeated same-session claims are
+  idempotent.
+- **401 tiers:** each tier deletes the target, a later ring to that session is never sent, and
+  a ringing device gets an end wake or its claim returns 404.
+
+**Android, unit:**
+
+- **Wake handler:** DENIED and UNKNOWN never claim or ring; an ordinary session rings only after
+  `ORDINARY` in this process; a hosted account goes only through `RingWake`; a duplicate wake
+  id or ring id never rings twice.
+- **Fencing:** a claim completing after sign-out, a policy change or each wipe tier never
+  rings. Each epoch bump disconnects Telecom and cancels notifications synchronously, with a
+  RED→GREEN proof like the #17 lifecycle tests.
+- **Port:** the `RingWake` port has no engine and no store (a compile-time port test like
+  `PublishedEngineTest`).
+- **Manifest and intents:**
+  - the export allowlist names only the UnifiedPush receiver as new;
+  - every ring PendingIntent is immutable and one-shot (a lint check);
+  - `directBootAware=false`.
+- **Full-screen gate:** never before an authenticated ring, never when the phone is unlocked
+  and interactive.
+- **Timeout, end wakes and missed-call rules.**
+
+**Android, device on the Moto** (run `adb start-server` before taking
+`/tmp/ky-android-device.lock`):
+
+- An instrumented test drives the wake handler directly. It needs no exported test receiver.
+- Checks:
+  - the ring shows with the phone locked;
+  - Answer leads to the keyring unlock and then joins;
+  - Decline works without unlocking;
+  - the full-screen intent is denied, so the ring falls back to heads-up;
+  - an end wake stops the ring;
+  - signing out while it rings stops it immediately.
+
+**Staging proof:**
+
+- Needs the `kymessages-fcm` Secret (owner) and push on in the staging cell.
+- A web caller in `staging.krotri.app` rings the Moto's Krotri Play build with Chat closed.
+- Answer, then decline, then a timeout leading to a missed call, then answer on the web leading
+  to the phone stopping. Recorded with screenshots.
 
 ## 8. iOS later
 
-The server contract is transport-neutral: registration takes `transport`, and the wake is
-`{t, w, v}`. iOS adds `transport: "apns-voip"` and an APNs sender, with no change to the wake,
-fetch or ring states.
+The server contract is transport-neutral: registration takes `transport`, the wake is
+`{"w"}`, and its meaning comes from the claim. iOS adds `transport: "apns-voip"` and an APNs
+sender, with no change to the wake, claim or ring states.
 
 - PushKit requires every VoIP push to report a CallKit call immediately. So iOS reports
-  "Incoming call" at once, then updates the caller after the fetch.
-- `ring_end` must go as a normal APNs push, never VoIP.
+  "Incoming call" at once, then updates or ends it after the claim.
+- End wakes must go as normal APNs pushes, never VoIP. So iOS needs the server to tell a ring
+  from an end at send time, which it already does through the per-wake priority.
 - Not designed here.
 
 ## 9. The other apps
 
-The registration shape is reusable: per session, sealed, transport-neutral, cascade on revoke.
+The registration shape is reusable: per session, sealed, transport-neutral, removed on revoke.
 Notes and Drive have no ringing need. Notes uses browser push only, and Drive has none.
 **Recommendation: Chat only for now.** Lift the pattern into a shared package when a second app
 needs native push (**Decision 6**).
 
 ## 10. Decisions for the owner
 
+The council's view on each is noted.
+
 1. **Push for self-hosted Play installs.**
    - **A (recommended):** add a public KyMessages FCM relay, built like the KyPost and
-     KyIdentity relays: per-server key, `/register` then `/send`.
+     KyIdentity relays: per-server key, `/register` then `/send`. It carries only the generic
+     wake (§4.4).
    - **B:** UnifiedPush only. Play users install a distributor or don't ring.
-   - A is the only way self-hosted Play users ring without extra apps. The relay sees only
-     `{t, w, v}`. The hosted build still refuses relays.
-2. **The ring exception to the lifecycle's "nothing before Ready".**
-   - Recommended: allow `RingWake` to fetch and decline rings with the session credential
-     only, in any keyring state, with no engine or store.
-   - Without it, a locked hosted account cannot ring at all.
-3. **The ring budget.**
-   - Recommended: separate from the 300 per org per hour notification budget. 1,000 ring wakes
-     per org per hour; cancels exempt; the 20,000 per install per day limit shared.
-   - Rooms of more than 25 members don't ring.
+   - **Owner, please confirm in writing** that the relay, FCM and distributors may see
+     per-device wake timing, frequency and ring-versus-end priority (§4.4, §6).
+   - Council: agree, once the wake is generic (done) and that metadata is accepted in writing.
+2. **Ringing a locked account before unlock.**
+   - Recommended: allow `RingWake` to claim and decline with the session credential only, in
+     any keyring state, with no engine or store.
+   - Identity and epoch fencing, and synchronous cancellation on every epoch bump and wipe,
+     are **mandatory** (§5.4).
+   - Without this, a locked hosted account cannot ring at all.
+   - Council: agree, with those conditions (now in the spec).
+3. **Ring limits.**
+   - Recommended: the §4.5 table. Per call, caller, caller-and-target pair (with a 2-minute
+     cooldown after a decline), target user, a 5-device fan-out, and 1,000 per hour charged to
+     the caller's org. The 20,000 per day install limit is shared, and rooms over 25 members
+     don't ring.
+   - Rings are kept apart from the 300 per org per hour notification budget.
+   - Council: disagreed with the first draft; this version takes in their finding.
 4. **Telecom.**
    - Recommended: Core-Telecom `CallsManager`, for Bluetooth and system audio routing,
      lock-screen and car or watch surfaces, and correct behaviour next to cellular calls.
-   - The alternative, a plain `CallStyle` notification with our own audio routing, is less work
-     now but gives a worse call experience and more Bluetooth bugs.
+   - Council: agree.
 5. **The caller's name on the lock screen.**
-   - Recommended: show it after the authenticated fetch, as phones do, following the system
-     "hide sensitive content" setting.
-   - The alternative is "Incoming call" until the phone is unlocked.
+   - Recommended: `VISIBILITY_PRIVATE` with a content-free public version ("Incoming call").
+     The name shows only after the authenticated claim, and only where the user's lock-screen
+     setting shows private content.
+   - Council: agree.
 6. **A shared push model for Notes and Drive.**
    - Recommended: no, Chat only for now; reuse the shape later.
+   - Council: agree.
 
 **Owner steps (actions, not choices):**
 
 - Create the `kymessages-fcm` Secret from the existing `krorti-push` key.
 - Make the Play Console full-screen intent declaration.
-- If Decision 1 is A, approve the new relay hostname.
+- If Decision 1 is A, approve the relay hostname and accept the metadata in writing.
 
 ## 11. Build plan (after approval)
 
-1. **KyMessages-Native:** `native_push_targets` plus the registration API, sealed. This
-   depends on #114.
-2. **KyMessages-Native:** `call_rings`, the ring lifecycle, fetch and decline, the FCM direct
-   sender, UnifiedPush through the Web Push sender, budgets, and the `kyhosted` relay gate.
+1. **KyMessages-Native:** `native_push_targets`, the registration API, sealing, and target
+   deletion on 401. This depends on #114.
+2. **KyMessages-Native:** `call_rings` and the `push_wakes` outbox with generation fencing,
+   claim and decline, the limits, the FCM direct sender, UnifiedPush through the Web Push
+   sender, and the `kyhosted` relay gate. Cross-org fields from the start, with the
+   `LiveCrossOrgContact` checks live once #112 lands.
 3. **ky-kubernetes:** `PUSH_SECRETS["kymessages"]` gains `kymessages-fcm`. The owner creates
    the Secret.
 4. **KyMessages-for-Android:** registration (Firebase in Play, UnifiedPush in Fdroid and
-   github), the wake handler and `RingWake`.
-5. **KyMessages-for-Android:** the ring UX with Core-Telecom, missed calls, the Settings →
-   Calls status, and the device tests.
+   github), the hardened components, the wake handler, dedup, and `RingWake` with fencing.
+5. **KyMessages-for-Android:** the ring UX with Core-Telecom, the full-screen gate, missed
+   calls, the Settings → Calls status, and the device tests.
 6. **Relay (if Decision 1 is A):** a KyMessages route on the self-hosted relay pattern.
 
-Rough size: server 3–4 days, Android 4–5 days, staging proof 1 day.
+Rough size: server 4–5 days, Android 5–6 days, staging proof 1 day.
