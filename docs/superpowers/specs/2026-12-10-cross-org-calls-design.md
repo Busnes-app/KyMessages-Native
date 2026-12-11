@@ -120,8 +120,8 @@ export-only sessions refused as today).
      the requester's `home_region` and `external_contact = true`.
 - Once past the source-side caps, the answer is always `202 {"status":"sent"}`: for a match, no
   match, a duplicate address, an org with external contact off, another home region, a blocked
-  pair, a cooldown, an already-pending request, or a hit recipient (`10/day`, `50` pending) or
-  source-org-to-recipient-org (`5/day`) limit (§3.3). Every one spends the requester and
+  pair, a cooldown, an already-pending request, or a hit per-recipient limit (`10/day`, `50`
+  pending, §3.3). Every one spends the requester and
   source-org daily counters and records (or deduplicates) **one target-free receipt** in
   `contact_request_receipts` (`from_org`, `from_user`, `email_hmac`, `email_sealed`, `expires_at` —
   with **no `to_user`, `to_org` or `delivered` column**). Only when the lookup yields a unique
@@ -161,7 +161,7 @@ Stored in PostgreSQL like every multi-mode limit (tenancy M4):
 | Limit | Value |
 |---|---|
 | New requests per requester | 20 a day, 100 pending receipts at once in `contact_request_receipts` (deduplicated per `(from_user, email_hmac)`). Checked before target lookup; past either, returns `429` and inserts no row. Counts matched and unmatched requests identically, so it leaks nothing about any target |
-| New requests per source org | 200 a day and 1,000 pending receipts at once in `contact_request_receipts` across all its members (checked before target lookup; past either, returns `429` and inserts no row). Also 5 delivered a day to any one recipient org (checked after lookup; past it, inserts **no** `contact_request_deliveries` row, records only the requester's already-capped receipt, and returns the neutral `202`) |
+| New requests per source org | 200 a day and 1,000 pending receipts at once in `contact_request_receipts` across all its members (checked before target lookup; past either, returns `429` and inserts no row). Counts matched and unmatched requests identically. **No match-dependent shared target-org delivery quota exists**: target-side limits apply strictly per individual recipient so a hidden match to one member of an org can never alter delivery outcomes observable by a collaborating recipient in that same org |
 | New requests per recipient | 10 delivered a day and 50 pending rows in `contact_request_deliveries`, over all requesters. Past either, **no** `contact_request_deliveries` row is inserted; the requester still gets the neutral `202`, spends their daily limit, and stores only their own capped receipt in `contact_request_receipts`. Coordinated accounts cannot grow the recipient's table past 50 rows or push real requests out of the recipient's view |
 | Stored rows | Storage is hard-bounded in both row count and per-row bytes by construction: the request body is capped at 1 KiB and `email` at 254 canonical bytes before counters or storage (`email_sealed` constrained at the DB layer to `VARCHAR(512)` with `CHECK (length(email_sealed) <= 512)` on SQLite and PostgreSQL); `contact_request_receipts` holds at most 100 rows per requester and 1,000 per source org (`429` before insert once full; resends deduplicate); `contact_request_deliveries` holds at most 50 rows per recipient, 100 per requester and 1,000 per source org (over-limit target requests insert zero delivery rows); `contact_cooldowns` is bounded by delivered declines; daily counters prune after 24 h. The daily sweep deletes expired rows in batches |
 | Pending requests per recipient (list) | Shows only unexpired (`expires_at > <db now>`) `contact_request_deliveries` rows for the recipient (hard-capped at 50) |
@@ -179,23 +179,23 @@ checks, conditional daily-counter increments, revocation re-checks and receipt/d
 run in one database transaction. On SQLite the transaction acquires the writer lock before
 reading counts (`BEGIN IMMEDIATE`, matching `internal/store/AGENTS.md` quota locks). On
 PostgreSQL every contact workflow acquires schema-scoped transaction-scoped advisory locks
-(`pg_advisory_xact_lock`, matching `internal/store/chat.go:1326`) in a strict ascending 6-tier
+(`pg_advisory_xact_lock`, matching `internal/store/chat.go:1326`) in a strict ascending 5-tier
 order (and ascending ID order within any tier taking two locks):
 (1) `contact_src_org:<org>`, (2) `contact_src_user:<user>`, (3) `contact_dst_org:<org>`,
-(4) `contact_dst_user:<user>`, (5) `contact_dst_pair:<min(u1,u2)>:<max(u1,u2)>`, and
-(6) `contact_dst_org_pair:<from_org>:<to_org>`.
+(4) `contact_dst_user:<user>`, and (5) `contact_dst_pair:<min(u1,u2)>:<max(u1,u2)>`.
 
 - **Request creation** acquires Tier 1 (`from_org`) and Tier 2 (`from_user`), verifies under
   those locks that `from_org` is still active, directory-ready and `external_contact = true` and
   `from_user` is still an active `user`-role account (so concurrent `from_user` erasure or
   `from_org` purge/policy-off cannot leave an orphan receipt), checks the source-side caps and
   upserts the receipt; when `FindExternalContactByEmail` returns a sole active match
-  `(to_org, to_user)`, it acquires Tier 3 (`to_org`), Tier 4 (`to_user`), Tier 5
-  (`min/max(from_user, to_user)`) and Tier 6 (`from_org:to_org`), then **re-reads and re-checks**
+  `(to_org, to_user)`, it acquires Tier 3 (`to_org`), Tier 4 (`to_user`) and Tier 5
+  (`min/max(from_user, to_user)`), then **re-reads and re-checks**
   under those locks immediately before inserting into `contact_request_deliveries` that `to_org`
   and `from_org` are still active, directory-ready, same `home_region` and `external_contact =
   true`, that `to_user` is still an active `user`-role account, that no `contact_blocks` row or
-  unexpired `contact_cooldowns` row exists, and that recipient/org-pair caps still have capacity.
+  unexpired `contact_cooldowns` row exists, and that the per-recipient caps (`10/day`, `50`
+  pending) still have capacity.
   If any re-check fails, zero delivery row is inserted while the requester's target-free receipt
   and neutral `202` still commit.
 - **Revocation and lifecycle workflows** share the exact same canonical locks in their revoking
@@ -213,7 +213,7 @@ Because every workflow takes locks strictly in ascending `(tier, key)` order, no
 possible, concurrent requests serialize on every 50/100/1,000-row and daily cap, and a concurrent
 Block, policy-off, erasure or org purge can never leave behind a newly inserted delivery or
 target-linked contact row. After source-side caps pass, the
-recipient and source-org-to-recipient-org counters are read on every request, whatever the outcome
+per-recipient counters are read on every request, whatever the outcome
 (for a miss, against the same keys with a dummy recipient), so the requester's `202` response,
 daily spend and outgoing list are identical whether a target limit was hit or not (§12 test 2,
 2a). Staff can see the counts per org in the audit log; nothing in the request is content.
@@ -559,16 +559,23 @@ Each fails with its guard reverted:
    both leave, the DM is deleted and a fresh accept makes a new one.
 2. Neutrality: within source-side caps, a request's answer is identical (`202`, body, headers,
    daily spend) for a match, a miss, a duplicated address, policy off, another home region, a
-   block, a cooldown, a hit recipient limit (`10/day`, `50` pending) and a hit
-   source-org-to-recipient-org limit (`5/day`). One requester sending 100 matching addresses and
+   block, a cooldown, and a hit per-recipient limit (`10/day`, `50` pending). One requester sending
+   100 matching addresses and
    another sending 100 non-matching ones across 5 days (20/day, advancing the clock each day
    while keeping receipts unexpired) both receive `202` for each in-budget request, hit `429` at
    the 21st request on day 1 (daily cap) and at request 101 on day 6 (100-pending cap) — in both
    cases before target lookup with zero rows inserted — and see identical outgoing "Sent" lists.
+   `TestContactRequestOrgPairQuotaDoesNotRevealMatch`: a source org sends requests to a hidden
+   candidate address (comparing an eligible member of target org B vs a non-existent or other-org
+   address) and then sends control requests from multiple source accounts to a collaborating
+   recipient C in org B; C receives the exact same count of control deliveries in both cases
+   (bounded only by C's own `10/day` and `50` pending limits and the source org's lookup-independent
+   caps), proving no hidden match affects delivery outcomes observable by another recipient (fails
+   if any match-dependent shared target-org delivery quota is added).
 2a. Bounded storage and aggregate limits: 20 accounts of one org (and 20 accounts across different
    orgs) request one recipient across 6 days (advancing the clock while keeping deliveries
-   unexpired): `contact_request_deliveries` for that recipient stays at most 5/day per source org,
-   10 new/day overall and 50 rows total; over-limit target requests insert zero delivery rows and
+   unexpired): `contact_request_deliveries` for that recipient stays at most 10 new/day overall
+   and 50 rows total; over-limit target requests insert zero delivery rows and
    still return neutral `202`. Across a source org, requests past 200/day on one day — and past
    1,000 pending rows in `contact_request_receipts` across 5 days at 200/day (advancing the clock
    with receipts unexpired) — return `429` before target lookup and insert zero rows in either
