@@ -526,7 +526,7 @@ starve message notifications, or the other way round.
 | UnifiedPush `MessagingReceiver` (Fdroid, github, optional on Play) | Yes, as the protocol requires | Acts only on a message from the distributor it registered with, whose payload decrypts under this install's RFC 8291 keys. Anything else is dropped unread. Added to the `checkExportedComponents` allowlist by name. |
 | `RingActivity` (full-screen, open and Answer UI) | **No** | `showWhenLocked`, `turnScreenOn`. Started directly by its own activity PendingIntent (full-screen, notification content tap and the `CallStyle` **Answer** action — no broadcast-receiver trampoline, which Android 12+ blocks). Content-free while the keyguard is locked (§5.5). |
 | `RingActionReceiver` (Decline only) | **No** | Handles the notification **Decline** action in the background (`goAsync()`) without starting an activity or requiring unlock. |
-| `PendingDeclineJobService` (pending decline retries) | **No** | `permission="android.permission.BIND_JOB_SERVICE"`, `directBootAware="false"`. Flushes persisted `pending_declines` after a process restart within the 60 s ring window; cancelled when empty or on any epoch bump. |
+| `PendingDeclineJobService` (pending decline retries) | **No** | `permission="android.permission.BIND_JOB_SERVICE"`, `directBootAware="false"`. Expedited `JobScheduler` job (`setExpedited(true)`, `NETWORK_TYPE_ANY`, not persisted across reboot) that runs in-process retries and restarts after process death (exempt from Doze, subject to OS expedited-job quota) within the 60 s ring window; cancelled when empty or on any epoch bump. |
 | Ring and call services | **No** | `foregroundServiceType="phoneCall\|microphone\|camera"`. |
 
 - **Every PendingIntent** is explicit, `FLAG_IMMUTABLE | FLAG_ONE_SHOT`, and carries only a
@@ -666,8 +666,10 @@ that may be cold.
      - If the process dies with a wake retry pending, the deadline is recovered at the next
        start and acted on only if the ring window is still open; a retry that would land after
        the window becomes `ignored`. For `pending_declines`, `PendingDeclineJobService`
-       (`JobScheduler`, §5.4) also wakes the process on network availability within the 60 s
-       window. The app takes no exact alarm or extra wake-lock for either.
+       (`JobScheduler` expedited job, §5.4) keeps the short ≤60 s retry loop alive and restarts
+       on network availability without Doze deferral (subject to OS expedited-job quota; if
+       offline or OS-deferred past `deadline_at`, the row is dropped on the next start). The
+       app takes no exact alarm or extra wake-lock for either.
    - **Terminal only after the action completes:**
      - `rang`, with the slot `ringing`, once both side effects succeeded;
      - `stopped`, with the slot `ended`, once teardown finished;
@@ -769,12 +771,16 @@ that may be cold.
      window, inside the server's 60 s post-`ended_at` window), and `retry_after = now` — and
      marks `ring_slots` `ended` (recording local decline so a later end wake never posts a
      missed-call notice).
-  3. **Schedule restart recovery before stopping foreground work.** Immediately after the
-     transaction commits, `RingController` schedules `PendingDeclineJobService` (`JobScheduler`,
-     `NETWORK_TYPE_ANY`, unique job ID rescheduled for the earliest pending `retry_after` — or a
-     short ~3 s safety latency for a brand-new row — and `overrideDeadline` = earliest remaining
-     time to `deadline_at` across all `pending_declines` rows), so a process kill
-     mid-first-attempt after the ring foreground service stops still retries.
+  3. **Schedule expedited background delivery before stopping foreground work.** Immediately
+     after the transaction commits, `RingController` schedules `PendingDeclineJobService` as an
+     expedited `JobScheduler` job (`setExpedited(true)`, `NETWORK_TYPE_ANY`, unique job ID, no
+     `setMinimumLatency`/`setOverrideDeadline`/`setPersisted`, API 31+ within minSdk 31).
+     `PendingDeclineJobService` holds the job active while `RingController` runs the short
+     (≤60 s) retry loop and finishes (`jobFinished(params, false)`) once `pending_declines` is
+     empty or `deadline_at` passes (returning `true` from `onStopJob` if preempted while
+     unexpired rows remain). Because expedited jobs are exempt from Doze deferral (subject to
+     Android's expedited-job quota), this covers both the post-teardown backoff window and a
+     process kill mid-decline without taking exact alarms or a battery-optimisation exemption.
   4. **Tear down local ringing synchronously:** cancel the notification by tag, disconnect
      Telecom, stop the ring service if nothing else is ringing, invalidate the local handle and
      remove the in-memory ring record.
@@ -786,27 +792,32 @@ that may be cold.
      - **Response fencing:** apply the outcome only if `(SessionIdentity, epoch)` still matches;
        otherwise drop it.
      - **`200`** (idempotent on retries, returning `declined`, `answered`, `cancelled` or
-       `expired`): delete the `pending_declines` row and cancel `PendingDeclineJobService` if no
-       rows remain (otherwise reschedule it for the earliest remaining row).
+       `expired`): delete the `pending_declines` row and cancel/finish
+       `PendingDeclineJobService` if no rows remain.
      - **`401`** (`session_revoked`, `session_expired` or plain 401): delete the row immediately
-       (never retry), cancel `PendingDeclineJobService` if empty, and pass the 401 to the
-       lifecycle's 401 handler (Tier 1, 2 or 3 epoch bump).
-     - **`404` or other non-retryable `4xx`** (for example `403`): delete the row (no retry) and
-       cancel `PendingDeclineJobService` if empty (or reschedule for the earliest remaining row).
+       (never retry), cancel/finish `PendingDeclineJobService` if empty, and pass the 401 to
+       the lifecycle's 401 handler (Tier 1, 2 or 3 epoch bump).
+     - **`404` or other non-retryable `4xx`** (for example `403`): delete the row (no retry)
+       and cancel/finish `PendingDeclineJobService` if empty.
      - **Transient failure** (transport error including a lost HTTP response after server
        commit, `429` honouring `Retry-After` capped to `deadline_at`, or `5xx`): if
-       `now >= deadline_at`, delete the row (cancelling `PendingDeclineJobService` if empty);
-       otherwise schedule the next attempt with exponential backoff (`1 s, 2 s, 4 s, 8 s, 16 s`
-       capped, with small jitter), deleting the row if the next attempt would land past
-       `deadline_at`. Persist `(retry_after, attempts + 1)`, clear the lease, re-arm
-       `RingController`'s retry timer (§5.3), and update `PendingDeclineJobService` to the
-       earliest pending `retry_after` and remaining `deadline_at` across remaining rows.
+       `now >= deadline_at`, delete the row (cancelling/finishing `PendingDeclineJobService` if
+       empty); otherwise schedule the next attempt with exponential backoff
+       (`1 s, 2 s, 4 s, 8 s, 16 s` capped, with small jitter), deleting the row if the next
+       attempt would land past `deadline_at`. Persist `(retry_after, attempts + 1)`, clear the
+       lease, and re-arm `RingController`'s retry timer (§5.3) (keeping
+       `PendingDeclineJobService` active/scheduled while any row remains).
      - If a wake claim for `ring_id` already observes a final server state, delete any
-       `pending_declines` row for `ring_id` (cancelling `PendingDeclineJobService` if empty).
-  6. **Process restart mid-decline:** on actor start (via `PendingDeclineJobService`, a later
-     wake, or app launch), `RingController` scans `pending_declines`:
+       `pending_declines` row for `ring_id` (cancelling/finishing `PendingDeclineJobService` if
+       empty).
+  6. **Process restart mid-decline (best-effort within OS expedited-job quota and network
+     availability):** on actor start (via `PendingDeclineJobService`, a later wake, or app
+     launch), `RingController` scans `pending_declines`:
      - Delete any row with `now >= deadline_at` (or any same-process row whose
-       `(session_identity, epoch)` no longer matches).
+       `(session_identity, epoch)` no longer matches) with no network call; if the phone stayed
+       offline or Android's expedited-job quota deferred restart past `deadline_at`, the stale
+       decline is dropped cleanly (the server expires the ring at 45 s anyway, so other devices
+       still stop via normal timeout/end wake).
      - Load the stored account from `SessionStore` (no unlock required). If no account is stored
        or its `(SessionIdentity, SHA-256(sessionToken))` does not match the row's
        `(session_identity, session_token_hash)`, delete the row immediately with no network
@@ -1104,16 +1115,19 @@ that may be cold.
     `PendingDeclineJobService` until `200` (deleting the row once delivered); if failures
     persist past `deadline_at` (the 60-second ring window), the row is deleted and no further
     requests are sent;
-  - **process restart mid-decline:** Decline persists `pending_declines`, schedules
-    `PendingDeclineJobService` and tears down local UI, then the process is killed before
+  - **process restart mid-decline:** Decline persists `pending_declines`, schedules expedited
+    `PendingDeclineJobService` (`setExpedited(true)`, `NETWORK_TYPE_ANY`, no
+    latency/deadline/persisted flags) and tears down local UI, then the process is killed before
     `POST /api/v1/rings/{ring_id}/decline` completes (tested both mid-first-attempt and during
-    backoff). On restart (via `PendingDeclineJobService` or actor start), `RingController`
-    verifies matching `(SessionIdentity, session_token_hash)` (and `ORDINARY` classification for
-    ordinary accounts; `RingWake` port for hosted accounts even while Locked), adopts the row
-    under the new `(owner, epoch)`, delivers the idempotent decline (`200`), and deletes the
-    row. Revert proof: tearing down local ringing and dropping the in-memory handle without
-    persisting `pending_declines` loses the decline on restart, leaving other devices ringing
-    and skipping cooldown;
+    backoff). On restart within `deadline_at` (via `PendingDeclineJobService` or actor start),
+    `RingController` verifies matching `(SessionIdentity, session_token_hash)` (and `ORDINARY`
+    classification for ordinary accounts; `RingWake` port for hosted accounts even while
+    Locked), adopts the row under the new `(owner, epoch)`, delivers the idempotent decline
+    (`200`), and deletes the row. Separately, if restart is deferred (offline or OS
+    expedited-job quota) until `now >= deadline_at`, the startup scan deletes the expired row
+    with zero network calls and finishes the job. Revert proof: tearing down local ringing and
+    dropping the in-memory handle without persisting `pending_declines` loses the decline on
+    restart within the window, leaving other devices ringing and skipping cooldown;
   - **pending decline dropped on sign-out, revocation and epoch bump:** sign-out, a `401`
     (`session_revoked`, `session_expired` or plain 401), a policy change (`DENIED`) or any epoch
     bump synchronously deletes `pending_declines`, cancels `PendingDeclineJobService`, drops any
