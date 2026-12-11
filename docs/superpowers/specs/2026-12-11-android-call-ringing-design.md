@@ -1,7 +1,7 @@
 # Incoming-call push ringing for Chat Android
 
 Status: **approved by the owner, 11 Dec 2026** (all six decisions as recommended, §10).
-Revised for council rounds 1–5. The build follows §11.
+Revised for council rounds 1–5 and the PR Reviewer Guide. The build follows §11.
 
 Owner, 11 Dec: "I want push ringing added to the Android app. Once all the Android Apps are
 built, we will do a copy migration to iOS."
@@ -187,7 +187,9 @@ Calls, as kypost-android does.
   - A crash between FCM accepting the wake and recording `sent_at` can resend it once after
     the lease runs out. The app's dedup (§5.3) and idempotent claims (§4.6) make that
     harmless.
-- A wake is sent only after a guarded ring check in one transaction.
+- **Two send guards, by `kind`.** The guard below is for `ring` wakes. `ring_end` wakes have
+  their own guard (after this list), because an end is queued *because* the ring was finalized.
+- A `ring` wake is sent only after a guarded ring check in one transaction.
 - The claim is
   `UPDATE call_rings SET state='ringing', sent_at=now WHERE id=? AND state IN ('pending','ringing')`.
   It succeeds only if all of these hold, read inside the same transaction:
@@ -198,6 +200,16 @@ Calls, as kypost-android does.
   - `LiveCrossOrgContact` still holds for a cross-org ring;
   - `now < expires_at`.
 - If any check fails, the ring becomes `cancelled` or `expired` and the wake is dropped unsent.
+  A `ring_end` wake is queued for it only if the ring had already been sent (`sent_at` set).
+- **The `ring_end` guard:** in one transaction, the wake is sent if:
+  - its ring is in a final state (`answered|declined|cancelled|expired`);
+  - the ring had been sent (`sent_at` is set; a ring never sent needs no end);
+  - the wake's target session is still the ring's target and would still authenticate (§4.2);
+  - `now < wake.expires_at` (60 s after the end).
+
+  It does **not** require an active call, a seated caller or an unjoined target. Those are
+  exactly what ended the ring. So answering on device A sends ends to devices B and C at once,
+  and they stop well before their local timeout.
 - **What the guard does not promise.** The call can still end, or the target answer, between
   this commit and FCM accepting the wake, and a delivered wake can be late. So a wake **may
   arrive** after the call ended.
@@ -475,6 +487,17 @@ that may be cold.
      - A wake whose only delivery task or process died is therefore picked up again, at the
        latest on the next app start.
      - Past the ring window, the wake is set to `ignored` and its slot is purged as below.
+   - **Retry timer.** A scan only picks up deadlines that have already passed, so the actor also
+     keeps one in-process timer, set to the earliest pending deadline among:
+     - `retry(after)` times;
+     - `processing` lease expiries of gone holders;
+     - ring-window ends (for the `ignored` cut-off).
+     - The timer is re-armed whenever a task writes a state, and on actor start from the
+       persisted rows. When it fires, it runs the same scan.
+     - So a `retry(after)` written as a task ends fires on time, within the ring window.
+     - If the process dies with a retry pending, the deadline is recovered at the next start and
+       acted on only if the ring window is still open. A retry that would land after the window
+       becomes `ignored`. The app takes no exact alarm or extra wake-lock for this.
    - **Terminal only after the action completes:**
      - `rang`, with the slot `ringing`, once both side effects succeeded;
      - `stopped`, with the slot `ended`, once teardown finished;
@@ -633,6 +656,11 @@ that may be cold.
 - **Sealing:** the row bytes never contain the token, and there are no writes without a key.
 - **Fencing and races,** each with a revert proof:
   - an answer committing between the ring insert and the send guard means no wake is sent;
+  - **end delivery:** a ring is sent to devices A, B and C. Answering on A finalizes it, and
+    the `ring_end` guard sends ends to B and C while the call is still active. B and C claim
+    the final state and stop within seconds, not at the 45 s timeout. Revert proof: under the
+    `ring` guard, the ends are dropped;
+  - a ring finalized before it was ever sent queues no end;
   - **stale-wake race:** the send guard commits, then the target answers (or the call ends)
     before FCM accepts the wake. The wake is delivered, the claim returns the final state, and
     the device never rings;
@@ -684,6 +712,10 @@ that may be cold.
     compare-and-set, compensated, and rings again if the ring is still current;
   - purge removes terminal wakes and `ended` slots after 24 h, and abandoned slots after their
     ring window;
+  - **retry timer:** a task ends by writing `retry(after = now + 5 s)`; the timer fires at
+    about 5 s and the wake rings with no other app event. The same deadline persisted before a
+    process restart is re-armed at actor start. A deadline past the ring window becomes
+    `ignored`;
   - **single-delivery crash:** a wake is delivered once, and its task (then, separately, the
     process) dies mid-way. With no redelivery, the actor's start or task-end scan re-enqueues
     it, and it rings if still current;
