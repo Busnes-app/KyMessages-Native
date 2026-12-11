@@ -338,9 +338,13 @@ revoked user could replay the token to rejoin the old SFU room during revocation
 Therefore, rules for `principal_tenant_id` and every principal revocation:
 
 - Seat issue locks the principal by `(principal_tenant_id, user_id)` and requires `users.org_id
-  = principal_tenant_id`, member membership under `m.tenant_id = principal_tenant_id`, and
-  `LiveCrossOrgContact` when the two orgs differ. The owner lease and room admission stay under
-  `tenant_id`.
+  = principal_tenant_id`, member membership under `m.tenant_id = principal_tenant_id`, an
+  unexpired `sessions` row (`expires_at > <db now>`), and `LiveCrossOrgContact` when the two orgs
+  differ. The owner lease and room admission stay under `tenant_id`. Every LiveKit join JWT's TTL
+  (`room_calls.go:326`, `:394`) is clamped to `min(rtc.DefaultTokenTTL, session.ExpiresAt - <db
+  now>)` — refusing the join with `401 session_expired` if remaining lifetime is `<= 0` or below
+  `minTokenTTL` (`livekit.go:79-81`) — so an SFU credential's `exp` can never outlive its
+  application session.
 - Every principal revocation — logout, session expiry, suspension of either org, offboarding,
   erasure, block, policy-off, Leave, or owner eviction — matches **either** field (`tenant_id = X`
   **or** `principal_tenant_id = X` for org-wide events; `(principal_tenant_id, user_id)` and
@@ -351,6 +355,14 @@ Therefore, rules for `principal_tenant_id` and every principal revocation:
   plus the exact issued `livekit_room`, and advances `call_sessions.epoch` and `livekit_room` to a
   new epoch (`ky_<call_id>_e<epoch+1>`) — or ends the call when no authorized peer remains (as in
   a 1:1 cross-org call after block, policy-off, suspension, erasure or Leave).
+- **Proactive session-expiry retirement (never relying solely on a later request):** because
+  expired sessions are otherwise deleted only when presented, the production reconciliation path
+  (the leased `call_cleanup` / `maintenance` ticks, `internal/chat/calls.go:436`) schedules
+  `CleanExpiredSessions` (`sqlstore.go:923`, database clock) and `PruneCallSeats`
+  (`call_routing.go:313-330`), and `PruneCallSeats` also evicts any human seat whose `sessions`
+  row is missing or has `expires_at <= <db now>`, then drains `pending_call_evictions` via
+  `DrainCleanup` (`livekit.DeleteRoom`) — retiring expired SFU seats and rooms even with zero
+  subsequent application traffic.
 - While any `pending_call_evictions` row exists for either `tenant_id` **or**
   `principal_tenant_id`, `PutCallSeat` (`call_routing.go:128-136`) refuses new SFU credentials
   with `ErrCallCleanupPending`.
@@ -365,9 +377,9 @@ Therefore, rules for `principal_tenant_id` and every principal revocation:
   `migrateOwnedPeers` (`internal/chat/room_calls.go:367-409`). LiveKit must run with
   `room.auto_create: false` (§8) so a replayed `roomJoin`-only JWT cannot recreate the deleted
   old-epoch room.
-- The cleanup sweep (`PruneCallSeats`) checks the principal's org active, user active, membership
-  under `principal_tenant_id` and `LiveCrossOrgContact` when the orgs differ, and the room's org
-  and lease under `tenant_id`.
+- The cleanup sweep (`PruneCallSeats`) checks the principal's org active, user active, session
+  present and unexpired (`expires_at > <db now>`), membership under `principal_tenant_id` and
+  `LiveCrossOrgContact` when the orgs differ, and the room's org and lease under `tenant_id`.
 - `pending_call_evictions` keeps both `tenant_id` and `principal_tenant_id`, so SFU cleanup
   survives the deletion of either org's rows.
 - A same-org seat has `principal_tenant_id = tenant_id`, so single-org behaviour and
@@ -431,12 +443,13 @@ Matrix federation was, retired in 2026-10) and is out of scope. Staging has one 
   suspension or erasure evicts exactly that org's or person's seats.
 - LiveKit: the room and the SFU are in the orgs' shared home region (§7). Each call epoch gets
   its own room (`ky_<call id>_e<epoch>`), created explicitly by the server (`CreateRoom`,
-  `room_calls.go:294`, `:380`), and each stateless join JWT (`internal/rtc/livekit.go:74-99`, up
-  to 15 min) is scoped to that one room and one peer identity with `roomJoin: true` and
-  `roomCreate: false`. LiveKit **must** run with `room.auto_create: false` so a replayed join JWT
-  cannot recreate a deleted room, and every principal revocation retires the old media room via
-  `DeleteRoom` and advances the epoch before acknowledging or reminting surviving seats (§6).
-  Identities are peer IDs, never an org or email.
+  `room_calls.go:294`, `:380`), and each stateless join JWT (`internal/rtc/livekit.go:74-99`, TTL
+  clamped to `min(15 min, session.ExpiresAt - <db now>)`) is scoped to that one room and one peer
+  identity with `roomJoin: true` and `roomCreate: false`. LiveKit **must** run with
+  `room.auto_create: false` so a replayed join JWT cannot recreate a deleted room, and every
+  principal revocation — including database-clock-driven session expiry in production
+  reconciliation — retires the old media room via `DeleteRoom` and advances the epoch before
+  acknowledging or reminting surviving seats (§6). Identities are peer IDs, never an org or email.
 - Ringing: the call push goes to the external member's own subscriptions under their org
   (`ListPushRecipients` joins on the member row's org).
 
@@ -598,9 +611,17 @@ Each fails with its guard reverted:
    another session or peer ID is refused (`joinOwned`, `PutCallSeat`, `handleOwnedFrame`). Fails
    if `DeleteRoom` is replaced by `RemoveParticipant`, epoch advance is reverted, or
    `principal_tenant_id` cleanup gating is reverted.
-5c. The stale-owner and epoch fences still hold with a cross-org seat: a seat cannot be issued
-   under an expired lease or an old epoch, and the cleanup sweep neither drops a live
-   cross-org seat nor keeps a revoked one.
+5c. **Stale-owner, epoch and passive session-expiry fences**: a seat cannot be issued under an
+   expired lease or an old epoch, and the cleanup sweep neither drops a live cross-org seat nor
+   keeps a revoked one. For session expiry specifically: join through a near-expiry session
+   (asserting the minted LiveKit JWT `exp <= session.ExpiresAt`, and refusing a join when
+   remaining lifetime is `<= 0` or below `minTokenTTL`), advance the database clock past
+   `session.ExpiresAt` **without** sending another application request, run normal production
+   reconciliation (`CleanExpiredSessions` + `PruneCallSeats` + `DrainCleanup`), and assert the
+   seat is removed, `livekit.DeleteRoom` retires the old SFU room (and advances the epoch or ends
+   the call), and the credential is rejected by the fake SFU (fails if `PruneCallSeats` omits
+   session validity/expiry, if production reconciliation omits session-expiry cleanup +
+   `DrainCleanup`, or if LiveKit JWT TTL is not clamped to `session.ExpiresAt`).
 6. Org purge removes the org's seats (and, under B, messages and objects) from shared rooms and
    re-homes the room with its call rows (no lease or call session left under the purged org);
    under B the other org's objects stay under its own prefix, and a call join afterwards works.
