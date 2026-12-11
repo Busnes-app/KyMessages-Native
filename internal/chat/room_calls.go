@@ -275,7 +275,7 @@ func (m *CallManager) joinOwned(ctx context.Context, req JoinCallRequest) (respo
 	} else {
 		err = m.chatStore.UpdateCallSession(ctx, &session)
 		if err == nil && req.RingID != "" {
-			// Binds the seat to the ring's exact generation; AlreadySeated wrote nothing.
+			// Binds the seat to the ring's exact generation; a retry must name its seat's peer.
 			_, err = m.chatStore.PutCallSeatForRing(ctx, &session, seat, m.ringAnswer(req))
 		} else if err == nil {
 			err = m.chatStore.PutCallSeat(ctx, &session, seat)

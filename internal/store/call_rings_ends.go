@@ -287,26 +287,22 @@ func (c *chatStore) CheckRingAnswer(ctx context.Context, a RingAnswer, seats Rin
 
 // PutCallSeatForRing is PutCallSeat for a calls/join with ring_id (multi mode): the ring
 // check, the answer (its other devices' ends queued) and the seat commit together, under
-// the owner lease, into cs only. AlreadySeated means nothing was written.
+// the owner lease, into cs only. AlreadySeated (a retry from the seated session) still
+// writes the seat as PutCallSeat would, so it must name the seat's own peer: another peer
+// gets ErrCallStateStale and the stored seat is left as it was.
 func (c *chatStore) PutCallSeatForRing(ctx context.Context, cs *CallSession, seat CallSeat, a RingAnswer) (RingJoin, error) {
 	var out RingJoin
 	if seat.Guest || seat.UserID != a.UserID || seat.SessionHash != a.SessionHash {
 		return out, ErrInvalidInput
 	}
-	errSeated := errors.New("seated")
 	err := c.putCallSeat(ctx, cs, seat, false, func(tx *sql.Tx) error {
 		now, err := c.store.nowTx(ctx, tx)
 		if err != nil {
 			return err
 		}
-		if out, err = c.store.answerRingTx(ctx, tx, now, a, nil, cs.ID); err == nil && out.AlreadySeated {
-			return errSeated
-		}
+		out, err = c.store.answerRingTx(ctx, tx, now, a, nil, cs.ID)
 		return err
 	}, nil)
-	if errors.Is(err, errSeated) {
-		return out, nil
-	}
 	return out, err
 }
 

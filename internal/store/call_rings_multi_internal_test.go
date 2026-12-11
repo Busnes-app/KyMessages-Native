@@ -164,7 +164,14 @@ func TestRingMultiAnswerBindsSeatToGeneration(t *testing.T) {
 	if f.count(`SELECT COUNT(*) FROM call_seats WHERE call_id = ? AND session_hash = ?`, cs.ID, a) != 1 {
 		t.Fatal("seat not admitted")
 	}
-	if again, err := f.s.Chat().PutCallSeatForRing(f.ctx, cs, CallSeat{UserID: "usr_b", PeerID: "peer-b2", SessionHash: a}, ans(ringA, a)); err != nil || !again.AlreadySeated {
+	// A retry must name the seat's own peer: another peer is refused and the seat is kept.
+	if _, err := f.s.Chat().PutCallSeatForRing(f.ctx, cs, CallSeat{UserID: "usr_b", PeerID: "peer-b2", SessionHash: a}, ans(ringA, a)); !errors.Is(err, ErrCallStateStale) {
+		t.Fatalf("retry with a new peer: %v", err)
+	}
+	if f.count(`SELECT COUNT(*) FROM call_seats WHERE call_id = ? AND session_hash = ? AND peer_id = 'peer-b'`, cs.ID, a) != 1 {
+		t.Fatal("a retry with a new peer moved the seat")
+	}
+	if again, err := f.s.Chat().PutCallSeatForRing(f.ctx, cs, CallSeat{UserID: "usr_b", PeerID: "peer-b", SessionHash: a}, ans(ringA, a)); err != nil || !again.AlreadySeated || f.ends(b) != 1 {
 		t.Fatalf("retry %+v %v", again, err)
 	}
 	if _, err := f.s.Chat().PutCallSeatForRing(f.ctx, cs, CallSeat{UserID: "usr_b", PeerID: "peer-b3", SessionHash: b}, ans(ringB, b)); !errors.Is(err, ErrRingEnded) {
