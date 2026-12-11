@@ -124,12 +124,27 @@ Calls, as kypost-android does.
   - Every path that deletes a target first finalizes, **in the same transaction**, every
     `ringing` ring addressed to that session as `cancelled`. These paths are revocation,
     back-channel logout, device removal, a 401 and `DELETE`.
-  - It queues each ring's `ring_end` wake with a **delivery snapshot**: the target's transport
-    and token, copied sealed into the outbox row (`push_wakes.target_snapshot_sealed`, the
-    #114 sealer). The snapshot is used only for that one end wake, and is set to NULL when the
-    wake is sent or after 60 s.
-  - The device receives the end, and its claim gets `401 session_revoked`. That is Tier 1, and
-    the lifecycle's synchronous epoch-bump teardown (§5.4) stops the ring at once.
+  - Before deleting the `native_push_targets` row, the same transaction queues each ring's
+    `ring_end` wake with a complete, transport-specific **delivery snapshot**, sealed into the
+    outbox row (`push_wakes.target_snapshot_sealed`, using the #114 sealer: AES-256-GCM under
+    label `kymessages/push_wakes.target_snapshot/v1`, AAD
+    `push_wakes\0target_snapshot\0<wake_row_id>`, stored as `v1:` + base64url; writes are
+    refused without `KY_ENCRYPTION_KEY`, never plaintext):
+    - for `fcm`: `{transport: "fcm", token}`;
+    - for `unifiedpush`: `{transport: "unifiedpush", token, p256dh, auth}` (the endpoint URL,
+      P-256 public key and unsealed Web Push auth secret, immediately re-sealed in the
+      snapshot) so the server can still RFC 8291-encrypt the `ring_end` wake after the target
+      row is deleted.
+  - The snapshot is used only for that one `ring_end` wake (the sender still applies normal
+    UnifiedPush dial-time private-range checks and does not write back to
+    `native_push_targets`). It is set to NULL as soon as the wake is sent, permanently dropped
+    (for example `UNREGISTERED`, 404/410 or exhausted attempts), or passes `wake.expires_at`
+    (60 s after the end, cleared by the 30 s sweep if never sent).
+  - For a revoked or invalid session, the device receives the end and its claim gets `401`
+    (such as `401 session_revoked`, Tier 1), which triggers the lifecycle's synchronous
+    epoch-bump teardown (§5.4) and stops the ring at once. For an explicit
+    `DELETE /api/v1/push/native` on a still-valid session, the claim returns final state
+    `cancelled` with no metadata.
   - No revoked session ever gets ring state or metadata. The 401 alone is the stop signal.
 - **Removal on each event.** "Ring stops" means any ringing on this device stops and no later
   ring for this session arrives (tested in §7).
@@ -148,7 +163,7 @@ Calls, as kypost-android does.
 **Tables:**
 
 - **`call_rings`:**
-  - `id`
+  - `id` (opaque 128-bit random id, not sequential)
   - `room_tenant_id`: the room's org, the same as `call_seats.tenant_id`; owns the call fence
     and lease.
   - `caller_tenant_id`: the initiating principal's org; charged for budgets.
@@ -165,7 +180,13 @@ Calls, as kypost-android does.
   - **`wake_sealed`:** the raw wake id, sealed with the #114 sealer (label
     `kymessages/push_wakes.wake/v1`, AAD `push_wakes\0wake\0<id>`). A worker that restarts
     after a crash can rebuild the wake to send. The value is set to NULL as soon as the wake is
-    sent or expires, after which only the hash remains.
+    sent, permanently dropped or expires, after which only the hash remains.
+  - **`target_snapshot_sealed`:** optional one-time delivery snapshot for `ring_end` wakes
+    queued by target deletion (§4.2), sealed with the #114 sealer (label
+    `kymessages/push_wakes.target_snapshot/v1`, AAD `push_wakes\0target_snapshot\0<id>`). Holds
+    `{transport: "fcm", token}` or `{transport: "unifiedpush", token, p256dh, auth}`. NULL for
+    ordinary wakes, and set to NULL as soon as the wake is sent, permanently dropped or passes
+    `expires_at` (60 s).
   - **`lease_holder`, `lease_until`, `lease_gen`:** the per-wake send lease (below).
 
 **Call generation:**
@@ -199,7 +220,8 @@ Calls, as kypost-android does.
   `UPDATE push_wakes SET lease_holder=<pod>, lease_until=now+15s, lease_gen=lease_gen+1
   WHERE id=? AND sent_at IS NULL AND (lease_until IS NULL OR lease_until<now)`.
   - It renews the lease every 5 s while sending, with `WHERE lease_gen=<its gen>`.
-  - It records `sent_at` and clears `wake_sealed` with the same `lease_gen` guard.
+  - It records `sent_at` and clears `wake_sealed` and `target_snapshot_sealed` with the same
+    `lease_gen` guard (and clears both if the wake is dropped or fails permanently).
   - A worker that lost its lease stops.
   - A crash between FCM accepting the wake and recording `sent_at` can resend it once after
     the lease runs out. The app's dedup (§5.3) and idempotent claims (§4.6) make that
@@ -226,8 +248,10 @@ Calls, as kypost-android does.
   - the ring had been sent (`sent_at` is set; a ring never sent needs no end);
   - the wake's target session is still the ring's target and would still authenticate (§4.2);
   - `now < wake.expires_at` (60 s after the end).
-  - For an end queued by a target deletion, the session-authentication check is replaced by
-    the delivery snapshot (§4.2), because the session is gone on purpose.
+  - For an end queued by a target deletion, the session-authentication check and target lookup
+    are replaced by `target_snapshot_sealed` (§4.2), because the session and target row are
+    gone on purpose; the sender still runs normal transport validation (including UnifiedPush
+    dial-time private-range checks) and does not write back to `native_push_targets`.
 
   It does **not** require an active call, a seated caller or an unjoined target. Those are
   exactly what ended the ring. So answering on device A sends ends to devices B and C at once,
@@ -245,8 +269,9 @@ every device of that ring's user whose ring is `ringing`:
 - **Answered:** the target user joins this call generation, from any device or the web. All of
   that user's rings become `answered`. Other members keep ringing, because anyone in a group
   may join.
-- **Declined:** `POST /api/v1/wakes/{w}/decline` (§4.6). All of that user's rings for this
-  generation become `declined`.
+- **Declined:** `POST /api/v1/rings/{ring_id}/decline` (§4.6). All of that user's non-final
+  rings for this generation become `declined`, and the 2-minute `(caller, target_user)`
+  cooldown (§4.5) is recorded.
 - **Call end or caller gone:** the call generation ends, or the caller leaves before anyone
   answers. Every ring of the generation becomes `cancelled`, in the same transaction that
   removes the last seat or evicts it.
@@ -264,8 +289,9 @@ every device of that ring's user whose ring is `ringing`:
 
 **Retention (a sweep in the same 30 s loop):**
 
-- `push_wakes` rows are deleted 10 minutes after `expires_at`. `wake_sealed` is already NULL
-  once a wake is sent or expired.
+- `push_wakes` rows are deleted 10 minutes after `expires_at`. `wake_sealed` and
+  `target_snapshot_sealed` are set to NULL as soon as a wake is sent, dropped or passes
+  `expires_at` (cleared by the worker on completion and by the 30 s sweep on expiry).
 - Finalized `call_rings` rows are deleted 24 hours after `ended_at`.
 - Rate-limit counters live in the shared limiter under their own windows (an hour at most) and
   never need ring rows.
@@ -275,8 +301,8 @@ every device of that ring's user whose ring is `ringing`:
 
 - Create, answer and hang-up run on the owner pod, because `calls/join` and `calls/leave`
   already reach it.
-- Claim and decline live under `/api/v1/wakes/`, not `/calls/`. Any pod serves them, working
-  from the database in fenced transactions.
+- Claim (`/api/v1/wakes/{w}/claim`) and decline (`/api/v1/rings/{ring_id}/decline`) do not
+  live under `/calls/`. Any pod serves them, working from the database in fenced transactions.
 
 ### 4.4 The push
 
@@ -363,7 +389,8 @@ starve message notifications, or the other way round.
 
 **Android contract.**
 
-- `POST /api/v1/wakes/{w}/claim` with the bearer session token.
+- `POST /api/v1/wakes/{w}/claim` with the bearer session token (rate limited per user/session
+  like §4.1, `Cache-Control: no-store`).
 - The session must be the wake's target session, and must still authenticate (§4.2), on every
   claim.
 - **A ring that is already final** (`answered|declined|cancelled|expired`) is returned
@@ -390,7 +417,28 @@ starve message notifications, or the other way round.
 - **Idempotent, not single-use.** The same session may claim again (a retry after a network
   error) and gets the current state. The wake is bound to one session, lasts 45 s for a ring
   and 60 s for an end, and is useless to anyone else.
-- `POST /api/v1/wakes/{w}/decline` declines the wake's ring for this session's user (§4.3).
+- **`POST /api/v1/rings/{ring_id}/decline`** with the bearer session token (rate limited per
+  user/session like claim and registration, `Cache-Control: no-store`).
+  - Addressed by `ring_id` rather than `w`, because the device deletes the raw wake id as soon
+    as ringing starts (§5.3).
+  - The session must still authenticate (§4.2; any 401 runs the target-deletion cleanup) and
+    must own that exact `call_rings` row (`id = ring_id`, `target_session_token_hash = <caller
+    session hash>`, `target_tenant_id = <caller org>`, `target_user_id = <caller user>`).
+  - In one transaction:
+    - If the ring is already final (`answered|declined|cancelled|expired`) and within 60 s of
+      `ended_at`, return **200** `{ring_id, state}` unchanged (idempotent on retries; never
+      rewrites `answered`/`cancelled`/`expired` to `declined` and never re-records the decline
+      cooldown).
+    - If the ring is non-final (`pending` or `ringing`) and `now >= expires_at`, finalize it as
+      `expired`, queue `ring_end` wakes if `sent_at` is set, and return **200**
+      `{ring_id, state: "expired"}` without recording a decline cooldown.
+    - Otherwise (non-final and `now < expires_at`), mark all non-final rings of this user for
+      the same `call_generation` as `declined`, record the 2-minute `(caller, target_user)`
+      decline cooldown (§4.5), queue `ring_end` wakes to every `ringing` device of that user
+      (§4.3), and return **200** `{ring_id, state: "declined"}`.
+  - Never returns room or caller metadata.
+  - **404** for any other session (including another device of the same user, another user or
+    another org), an unknown `ring_id`, or more than 60 s after `ended_at`.
 - `display_name` is the caller's server profile name, which the server already holds in
   plaintext. No message or room content is returned.
 - `guests: true` when the call has guest participants (§5.6).
@@ -447,8 +495,10 @@ starve message notifications, or the other way round.
 | Ring and call services | **No** | `foregroundServiceType="phoneCall\|microphone\|camera"`. |
 
 - **Every PendingIntent** is explicit, `FLAG_IMMUTABLE | FLAG_ONE_SHOT`, and carries only a
-  random local ring handle. It never carries the wake id, a token or a credential. A handle
-  that is stale for the current identity and epoch does nothing.
+  random local ring handle. It never carries `ring_id`, the wake id, a token or a credential.
+  `RingController` keeps an in-memory map `(handle, SessionIdentity, epoch) → ring_id` for the
+  lifetime of the active ring in this process; a handle that is stale for the current identity
+  and epoch, or whose ring has ended, does nothing.
 - **Each ring and action has its own PendingIntent identity.** Android ignores extras when it
   matches PendingIntents, so the handle goes into identity fields:
   - `Intent.setIdentifier("<handle>/<answer|decline|open>")` (API 29+, within minSdk 31), which
@@ -509,6 +559,12 @@ that may be cold.
      - Before any side effect, the holder reserves the ring with `INSERT ... ON CONFLICT DO
        NOTHING`. Only the reserver acts. Every later wake for that `ring_id` only drives the
        slot to `ended`.
+     - When ringing starts, `RingController` allocates the PendingIntent's random local handle
+       and maps `(handle, SessionIdentity, epoch) → ring_id` in memory for the ring's
+       lifetime. `wake_sealed` is still cleared to NULL when the wake reaches `done(rang)`;
+       Decline does not need `w` because it resolves the handle to `ring_id` and calls
+       `POST /api/v1/rings/{ring_id}/decline` (§4.6, §5.4). The handle entry is removed when
+       the ring ends or on any epoch bump.
      - **Stale `reserved` slot (not yet rung):** a slot whose lease has expired and whose
        holder is gone (the same rule as wakes) moves to a new holder by compare-and-set on
        `(owner, task_gen)`. The new holder first compensates: it cancels the notification by
@@ -589,7 +645,7 @@ that may be cold.
 
 - **The rule from #17 stays: no engine or store opens outside `KeyringLifecycle`.**
 - **`RingWake` is a lifecycle event.** It may use the stored session credential only, through
-  a narrow port with `claim(wake)` and `decline(wake)`, in any state, including Locked.
+  a narrow port with `claim(wake)` and `decline(ringId)`, in any state, including Locked.
   - The port has no engine, no stores, no sync and no publishing.
   - This is the one exception to "not Ready ⇒ no background work". Ring metadata is server
     plaintext, not E2EE content (#422 §4: credentials keep non-unlock keys so push still works).
@@ -615,7 +671,11 @@ that may be cold.
   - If the user cancels the unlock, it keeps ringing until the timeout.
   - If the lifecycle is Locked for re-sign-in (Tier 2, subkey wiped), the ring shows "Sign in
     to answer". That opens sign-in, and the ring ends as missed.
-- **Decline** needs no unlock: the port's `decline` uses the session credential only.
+- **Decline** needs no unlock: `RingController` verifies the local handle against the current
+  identity and epoch, resolves it to `ring_id`, stops local ringing synchronously (cancels the
+  notification, disconnects Telecom, marks the slot `ended` and invalidates the handle), and
+  calls the port's `decline(ringId)` (`POST /api/v1/rings/{ring_id}/decline`) using the session
+  credential only.
 
 ### 5.5 Ringing UX (Android 12, minSdk 31, through API 37)
 
@@ -699,7 +759,7 @@ that may be cold.
 | Google (FCM) and the UnifiedPush distributor | The device token, plus each opaque fixed-size wake's time, frequency, priority and TTL. From those, roughly when calls start and end for that device. UnifiedPush payloads are encrypted. | Delay, drop or replay wakes. A replayed wake does nothing: it is deduplicated, bound to one session and expires in 45–60 s. Dropping one means a missed ring, never a wrong one. |
 | The KyMessages server | What it already sees: call membership, the caller's profile name, device sessions. Sealed push tokens at rest. | Ring a member's live sessions, within the §4.5 limits, and see answers and declines. It **cannot** read call media or messages: E2EE is unchanged. |
 | A member of another org | Nothing, unless a live cross-org contact exists (#112). | Ring a member only through such a contact, re-checked at create and at every send. |
-| A database dump without `KY_ENCRYPTION_KEY` | `call_rings` metadata, wake hashes, sealed tokens. | Nothing with the tokens or the wakes. |
+| A database dump without `KY_ENCRYPTION_KEY` | `call_rings` metadata, wake hashes, sealed tokens and sealed one-time delivery snapshots. | Nothing with the tokens, delivery snapshots or wakes. |
 | Another app on the phone | Only the exported UnifiedPush receiver. | Send it messages, which are dropped unless they decrypt under this install's keys from the registered distributor. Internal components are not exported, and the PendingIntents are immutable. |
 | The phone while locked | The content-free public notification ("Incoming call"), or the caller's name if the user's lock-screen setting shows private content. | Decline. Answering requires the device unlock and, for hosted accounts, the keyring unlock. |
 
@@ -763,16 +823,37 @@ that may be cold.
   Revert proof: applying the active checks to final rings turns it into `cancelled`.
 - **Guests don't ring:** an admitted guest starts an empty call. No `call_rings`, no wakes,
   no ring-budget charge. The same for a bot. Revert proof without the step-0 check.
-- **Revocation still delivers the end:** a device is ringing, and its session is revoked by
-  back-channel logout (and separately by device removal and a 401). The ring is finalized in
-  the same transaction, the end wake is sent from the snapshot, and the device's claim gets
-  `401 session_revoked`, which stops the ring at once, not at the local timeout. The snapshot
-  is NULL after the send. No metadata is returned.
+- **Revocation still delivers the end (`TestUnifiedPushRevocationDeliversRingEnd`):**
+  run `go test ./internal/api ./internal/push -run TestUnifiedPushRevocationDeliversRingEnd`.
+  A device is ringing over UnifiedPush (and separately over FCM), and its session is revoked by
+  back-channel logout (and separately by device removal and a 401). The ring is finalized as
+  `cancelled` in the same transaction before target deletion, and `target_snapshot_sealed`
+  holds the sealed transport-specific snapshot (`token`, `p256dh`, `auth` for UnifiedPush;
+  `token` for FCM) with no plaintext secret in the row. For UnifiedPush, the server encrypts
+  the `ring_end` wake from the snapshot, delivers it to the test endpoint, and the test device
+  decrypts the delivered `{"w":"..."}` payload; its claim gets `401 session_revoked` (no
+  metadata returned) and stops the ring at once, not at the 45 s local timeout.
+  `target_snapshot_sealed` and `wake_sealed` are NULL after the send, and an unsent expired end
+  wake's snapshot is cleared to NULL by the 30 s sweep after 60 s. Revert proof: omitting
+  `p256dh`/`auth` from the snapshot causes UnifiedPush end delivery to fail once the target row
+  is deleted.
 - **Target authorization race:** the target is removed from the room, then separately mutes
   it, between ring creation and (a) the send and (b) the claim. No wake is sent; the claim
   finalizes the ring and returns no `room_id`, caller or other metadata. Each has a revert
   proof.
-- **Lifecycle:** decline; answered elsewhere ends only that user's rings; timeout.
+- **Lifecycle:** answered elsewhere ends only that user's rings; timeout.
+- **Decline by `ring_id` (`POST /api/v1/rings/{ring_id}/decline`):**
+  - target session declines an active ring → all of that user's non-final rings for the
+    `call_generation` become `declined`, `ring_end` wakes are queued to the user's `ringing`
+    devices, the 2-minute `(caller, target_user)` cooldown takes effect, and
+    `200 {ring_id, state: "declined"}` is returned with no room or caller metadata;
+  - retrying decline on a `declined` ring is idempotent (`200 {ring_id, state: "declined"}`);
+  - declining an already `answered` (or `cancelled`/`expired`) ring returns that final state
+    unchanged and does not set the decline cooldown;
+  - declining from another session (another device of the same user, another user or another
+    org), an unknown `ring_id`, or >60 s after `ended_at` returns `404`;
+  - declining on a revoked or expired session returns `401` (running the §4.2 target-deletion
+    cleanup) without declining the user's other devices' rings.
 - **Claims:** claim from another session gives 404; repeated same-session claims are
   idempotent.
 - **Target generation:** a send to the old token that returns `UNREGISTERED` after a
@@ -828,6 +909,12 @@ that may be cold.
   - **two simultaneous rings:** each Answer and Decline resolves only its own ring handle (the
     PendingIntents differ by identifier and request code). Revert proof with extras-only
     handles: the second ring's action hits the first;
+  - **decline after `done(rang)`:** once ringing starts and `wake_sealed` is NULL, tapping
+    Decline resolves the PendingIntent's local handle through `RingController`'s
+    `(handle, SessionIdentity, epoch) → ring_id` map, stops local ringing synchronously,
+    invalidates the handle, and calls `port.decline(ringId)`
+    (`POST /api/v1/rings/{ring_id}/decline`) without needing `w`; a stale handle (wrong
+    identity or epoch, or an already-ended ring) is a no-op with no network call;
   - every ring PendingIntent is immutable and one-shot (a lint check);
   - `directBootAware=false`.
 - **Full-screen gate:** never before an authenticated ring, never when the phone is unlocked
