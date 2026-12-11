@@ -241,11 +241,21 @@ func TestHostedShortIdleWindowSlidesBeforeExpiry(t *testing.T) {
 		return rec
 	}
 
-	// Continuous activity every 1 minute must keep a 2-minute idle session alive past 5 minutes.
-	for i := 1; i <= 6; i++ {
+	// Activity at +59s followed by a 119s gap (+178s total, < 120s idleTTL) must still succeed
+	// without premature expiry.
+	clk.Advance(59 * time.Second)
+	if r := callAPI(); r.Code != http.StatusOK {
+		t.Fatalf("short-idle request at +59s = %d %s", r.Code, r.Body.String())
+	}
+	clk.Advance(119 * time.Second)
+	if r := callAPI(); r.Code != http.StatusOK {
+		t.Fatalf("short-idle request at +178s (119s after +59s) = %d %s, want 200", r.Code, r.Body.String())
+	}
+	// Continuous activity every 1 minute must keep the 2-minute idle session alive past 5 minutes.
+	for i := 1; i <= 5; i++ {
 		clk.Advance(time.Minute)
 		if r := callAPI(); r.Code != http.StatusOK {
-			t.Fatalf("short-idle request at +%dm = %d %s", i, r.Code, r.Body.String())
+			t.Fatalf("short-idle request step %d = %d %s", i, r.Code, r.Body.String())
 		}
 	}
 	// Two minutes idle after the last request must expire it.

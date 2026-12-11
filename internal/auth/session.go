@@ -36,9 +36,6 @@ var ErrPasswordChangeRequired = errors.New("password change required")
 // ErrOrgInactive refuses a credential whose org is suspended or otherwise not serving.
 var ErrOrgInactive = errors.New("organization is suspended or inactive")
 
-// sessionTouchInterval throttles database writes when sliding an idle session deadline.
-const sessionTouchInterval = 5 * time.Minute
-
 type SessionManager struct {
 	store  store.Store
 	config config.SecurityConfig
@@ -400,10 +397,7 @@ func (sm *SessionManager) AuthenticateRequest(r *http.Request) (*store.User, *st
 		if !sess.HardExpiresAt.IsZero() && newExpires.After(sess.HardExpiresAt) {
 			newExpires = sess.HardExpiresAt
 		}
-		touchInterval := min(sessionTouchInterval, sess.IdleTTL/2)
-		if newExpires.After(sess.ExpiresAt) &&
-			(newExpires.Sub(sess.ExpiresAt) >= touchInterval ||
-				(!sess.HardExpiresAt.IsZero() && newExpires.Equal(sess.HardExpiresAt))) {
+		if newExpires.After(sess.ExpiresAt) {
 			_ = sm.store.Sessions().TouchSession(r.Context(), tokenHash, newExpires, now)
 			sess.ExpiresAt = newExpires
 			t := now

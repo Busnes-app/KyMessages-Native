@@ -255,13 +255,14 @@ func TestLegacyHostedSessionUpgradeAndWS(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Advance +8h: both untouched and presented-once idle browser sessions fail on WS and HTTP.
+	// Advance +8h: untouched legacy browser session fails on HTTP and WS upgrade (which runs AuthenticateRequest),
+	// and presented-once idle browser session fails on both open WS and HTTP.
 	now = t0.Add(8 * time.Hour)
-	if ok, err := srv.chatSessionCheck(ctx, user.ID, hashUntouched); err != nil || ok {
-		t.Fatalf("legacy untouched browser WS at +8h: ok=%v err=%v, want false", ok, err)
-	}
 	if rec := cookieCall(rawUntouched); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("legacy untouched browser HTTP at +8h = %d, want 401", rec.Code)
+	}
+	if ok, err := srv.chatSessionCheck(ctx, user.ID, hashUntouched); err != nil || ok {
+		t.Fatalf("legacy untouched browser WS after +8h expiry: ok=%v err=%v, want false", ok, err)
 	}
 	if ok, err := srv.chatSessionCheck(ctx, user.ID, hashIdle); err != nil || ok {
 		t.Fatalf("legacy idle WS at +8h: ok=%v err=%v, want false", ok, err)
@@ -291,9 +292,13 @@ func TestLegacyHostedSessionUpgradeAndWS(t *testing.T) {
 		t.Fatalf("legacy active HTTP at +24h = %d, want 401", rec.Code)
 	}
 
-	// Case C: at +3d (well past browser 8h/24h caps), the pre-migration native session is still
-	// accepted, upgrades to session_kind='native', keeps its 7-day hard expiry, and expires at +7d.
+	// Case C: at +3d (well past browser 8h/24h caps), an already-open pre-migration native socket
+	// remains valid even BEFORE an HTTP request upgrades the row, and bearerCall then upgrades it
+	// to session_kind='native' while preserving its 7-day hard expiry until +7d.
 	now = t0.Add(3 * 24 * time.Hour)
+	if ok, err := srv.chatSessionCheck(ctx, user.ID, hashNative); err != nil || !ok {
+		t.Fatalf("legacy native WS at +3d before HTTP upgrade: ok=%v err=%v, want true", ok, err)
+	}
 	if rec := bearerCall(rawNative); rec.Code != http.StatusOK {
 		t.Fatalf("legacy native HTTP at +3d = %d %s, want 200", rec.Code, rec.Body.String())
 	}
@@ -303,9 +308,6 @@ func TestLegacyHostedSessionUpgradeAndWS(t *testing.T) {
 	}
 	if persistedNative.SessionKind != store.SessionKindNative || !persistedNative.HardExpiresAt.UTC().Equal(t0.Add(7*24*time.Hour)) {
 		t.Fatalf("legacy native session not preserved: kind=%q exp=%v hard=%v", persistedNative.SessionKind, persistedNative.ExpiresAt, persistedNative.HardExpiresAt)
-	}
-	if ok, err := srv.chatSessionCheck(ctx, user.ID, hashNative); err != nil || !ok {
-		t.Fatalf("legacy native WS at +3d: ok=%v err=%v, want true", ok, err)
 	}
 	now = t0.Add(6 * 24 * time.Hour)
 	if ok, err := srv.chatSessionCheck(ctx, user.ID, hashNative); err != nil || !ok {

@@ -16,7 +16,7 @@ const agentBackfillTTL = 90 * 24 * time.Hour
 // migration time in last_active_at without shortening expires_at, so existing native
 // kyn_ sessions retain their 7-day lifetime while legacy browser sessions enforce
 // persisted 8 h idle / 24 h hard deadlines from that baseline on first presentation
-// (and fail closed on live socket checks).
+// (including WebSocket upgrades, which authenticate before accepting).
 const sessionCeilingSQLite = `
 ALTER TABLE sessions ADD COLUMN hard_expires_at DATETIME;
 ALTER TABLE sessions ADD COLUMN idle_ttl_secs BIGINT NOT NULL DEFAULT 0;
