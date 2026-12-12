@@ -287,12 +287,10 @@ func (s *Server) handleKyCalendarCloseMeeting(w http.ResponseWriter, r *http.Req
 		RoomID: closed.RoomID,
 		Data:   chat.MustMarshalData(map[string]any{"room_id": closed.RoomID, "meeting_id": closed.ID}),
 	})
-	if s.config.Tenancy.IsMultiTenant() {
-		if err := s.calls.DrainCleanup(r.Context(), tenantID, ""); err != nil {
-			s.forgetSuiteEvent(ev)
-			s.writeError(w, http.StatusServiceUnavailable, "Meeting media cleanup is pending; retry")
-			return
-		}
+	if err := s.calls.DrainCleanup(r.Context(), tenantID, ""); err != nil {
+		s.forgetSuiteEvent(ev)
+		s.writeError(w, http.StatusServiceUnavailable, "Meeting media cleanup is pending; retry")
+		return
 	}
 	s.writeJSON(w, http.StatusOK, map[string]bool{"closed": true})
 }
@@ -602,12 +600,9 @@ func (s *Server) handleCreateRoomGuestLink(w http.ResponseWriter, r *http.Reques
 	})
 }
 
-// drainGuestMedia retries durable media cleanup left by earlier guest revocations (multi
-// mode). Every link issuance calls it, so none returns while an old guest's media lives on.
+// drainGuestMedia retries durable media cleanup left by earlier guest revocations. Every
+// link issuance calls it, so none returns while an old guest's media lives on.
 func (s *Server) drainGuestMedia(w http.ResponseWriter, r *http.Request, tenantID string) bool {
-	if !s.config.Tenancy.IsMultiTenant() {
-		return true
-	}
 	if err := s.calls.DrainCleanup(r.Context(), tenantID, ""); err != nil {
 		s.writeError(w, http.StatusServiceUnavailable, "Guest media cleanup is pending; retry")
 		return false
@@ -731,11 +726,9 @@ func (s *Server) handleRevokeRoomGuestLink(w http.ResponseWriter, r *http.Reques
 		_ = s.chatHub.RevokeUser(r.Context(), gid)
 	}
 	s.lobby.RevokeGuestKey(r.Context(), meeting.TenantID, meeting.ID, guestKey)
-	if s.config.Tenancy.IsMultiTenant() {
-		if err := s.calls.DrainCleanup(r.Context(), tenantID, ""); err != nil {
-			s.writeError(w, http.StatusServiceUnavailable, "Guest media cleanup is pending; retry")
-			return
-		}
+	if err := s.calls.DrainCleanup(r.Context(), tenantID, ""); err != nil {
+		s.writeError(w, http.StatusServiceUnavailable, "Guest media cleanup is pending; retry")
+		return
 	}
 	s.audit(r.Context(), user.ID, r, "meeting.guest_link_revoked", meeting.ID, "")
 	s.writeJSON(w, http.StatusOK, map[string]bool{"revoked": true})
@@ -789,11 +782,9 @@ func (s *Server) handleRevokeAllRoomGuestLinks(w http.ResponseWriter, r *http.Re
 	for _, gk := range revokedKeys {
 		s.lobby.RevokeGuestKey(r.Context(), meeting.TenantID, meeting.ID, gk)
 	}
-	if s.config.Tenancy.IsMultiTenant() {
-		if err := s.calls.DrainCleanup(r.Context(), tenantID, ""); err != nil {
-			s.writeError(w, http.StatusServiceUnavailable, "Guest media cleanup is pending; retry")
-			return
-		}
+	if err := s.calls.DrainCleanup(r.Context(), tenantID, ""); err != nil {
+		s.writeError(w, http.StatusServiceUnavailable, "Guest media cleanup is pending; retry")
+		return
 	}
 	s.audit(r.Context(), user.ID, r, "meeting.guest_link_revoked", meeting.ID, "")
 	s.writeJSON(w, http.StatusOK, map[string]any{"revoked": len(revokedKeys)})
@@ -850,11 +841,9 @@ func (s *Server) handleCloseRoomMeeting(w http.ResponseWriter, r *http.Request) 
 		RoomID: closed.RoomID,
 		Data:   chat.MustMarshalData(map[string]any{"room_id": closed.RoomID, "meeting_id": closed.ID}),
 	})
-	if s.config.Tenancy.IsMultiTenant() {
-		if err := s.calls.DrainCleanup(r.Context(), tenantID, ""); err != nil {
-			s.writeError(w, http.StatusServiceUnavailable, "Meeting media cleanup is pending; retry")
-			return
-		}
+	if err := s.calls.DrainCleanup(r.Context(), tenantID, ""); err != nil {
+		s.writeError(w, http.StatusServiceUnavailable, "Meeting media cleanup is pending; retry")
+		return
 	}
 	s.audit(r.Context(), user.ID, r, "meeting.closed", closed.ID, "")
 	s.writeJSON(w, http.StatusOK, map[string]bool{"closed": true})
