@@ -558,6 +558,11 @@ func loadFromEnv(tenancyMode string) (*Config, error) {
 		return nil, err
 	}
 
+	webAbsTTL, webIdleTTL, nativeAbsTTL, nativeIdleTTL, err := sessionTTLsFromEnv(multi)
+	if err != nil {
+		return nil, err
+	}
+
 	cfg := &Config{
 		Tenancy: TenancyConfig{
 			Mode:       tenancyMode,
@@ -585,13 +590,16 @@ func loadFromEnv(tenancyMode string) (*Config, error) {
 			EncryptionKey:   encryptionKey,
 		},
 		Security: SecurityConfig{
-			SessionSecret:  sessionSecret,
-			EncryptionKey:  encryptionKey,
-			CookieSecure:   cookieSecure,
-			CookieDomain:   getEnv("KY_COOKIE_DOMAIN", ""),
-			SessionTTL:     SingleTenantSessionTTL,
-			TrustedProxies: trustedProxies,
-			AdminUsername:  adminUsername,
+			SessionSecret:        sessionSecret,
+			EncryptionKey:        encryptionKey,
+			CookieSecure:         cookieSecure,
+			CookieDomain:         getEnv("KY_COOKIE_DOMAIN", ""),
+			SessionTTL:           webAbsTTL,
+			SessionIdleTTL:       webIdleTTL,
+			NativeSessionTTL:     nativeAbsTTL,
+			NativeSessionIdleTTL: nativeIdleTTL,
+			TrustedProxies:       trustedProxies,
+			AdminUsername:        adminUsername,
 		}.EffectiveForTenancy(TenancyConfig{Mode: tenancyMode, StaffOrgID: staffOrgID, Cells: cells}),
 		SSO: SSOConfig{
 			Enabled:              getEnvBool("KY_SSO_ENABLED", true),
