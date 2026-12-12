@@ -258,7 +258,7 @@ func TestRingMultiRefusedAnswerLeavesCallUnchanged(t *testing.T) {
 	}
 
 	// The real ring: the answer escalates the call in the same transaction as the seat.
-	due, err := st.Chat().DueWakes(ctx, 0, 0)
+	due, err := st.Chat().DueWakes(ctx, 0, 0, 0)
 	if err != nil || len(due) != 1 {
 		t.Fatalf("bob's ring wake: %v %v", due, err)
 	}
@@ -289,7 +289,7 @@ type guardDuringAnswer struct {
 }
 
 func (s *guardDuringAnswer) runGuard(ctx context.Context) {
-	due, err := s.ChatStore.DueWakes(ctx, 0, 0)
+	due, err := s.ChatStore.DueWakes(ctx, 0, 0, 0)
 	for _, w := range due {
 		l, lerr := s.ChatStore.LeaseWake(ctx, w.ID, "worker")
 		if lerr == nil {

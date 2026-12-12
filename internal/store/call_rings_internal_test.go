@@ -142,7 +142,7 @@ func (f *ringFix) ends(session string) int {
 // sendAll leases, guards and marks sent every due wake, as one worker pass would.
 func (f *ringFix) sendAll() []*WakeDelivery {
 	f.t.Helper()
-	due, err := f.s.Chat().DueWakes(f.ctx, 0, 0)
+	due, err := f.s.Chat().DueWakes(f.ctx, 0, 0, 0)
 	f.must(err)
 	var ids []string
 	for _, w := range due {
@@ -822,7 +822,7 @@ func TestRingDueWakesFairAcrossOrgs(t *testing.T) {
 	f.ring()
 	f.exec(`UPDATE call_rings SET target_tenant_id = 'org-b' WHERE id = (SELECT MAX(id) FROM call_rings)`)
 	tenants := func(perTenant int) map[string]int {
-		due, err := f.s.Chat().DueWakes(f.ctx, 0, perTenant)
+		due, err := f.s.Chat().DueWakes(f.ctx, 0, perTenant, 0)
 		f.must(err)
 		got := map[string]int{}
 		for _, w := range due {
@@ -968,5 +968,26 @@ func TestRingSkipsSeatedTarget(t *testing.T) {
 	}
 	if n := f.count(`SELECT COUNT(*) FROM call_rings WHERE target_user_id = 'usr_c'`); n != 1 {
 		t.Fatalf("the other target: %d rings", n)
+	}
+}
+
+// DueWakes caps each target member's share before the org's, so one member's devices never
+// take all of their org's picks.
+func TestRingDueWakesFairAcrossMembers(t *testing.T) {
+	t.Parallel()
+	f := newRingFix(t, "usr_a", "usr_b", "usr_c")
+	for range 4 {
+		f.device("usr_b")
+	}
+	f.device("usr_c")
+	f.ring()
+	due, err := f.s.Chat().DueWakes(f.ctx, 0, 3, 2)
+	f.must(err)
+	got := map[string]int{}
+	for _, w := range due {
+		got[w.User]++
+	}
+	if got["usr_b"] != 2 || got["usr_c"] != 1 || len(due) != 3 {
+		t.Fatalf("per member: %v", got)
 	}
 }

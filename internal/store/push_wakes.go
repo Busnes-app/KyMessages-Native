@@ -38,12 +38,13 @@ type WakeDelivery struct {
 	TargetGeneration int64
 }
 
-// DueWake is a wake ready to lease and the org of the device it goes to.
-type DueWake struct{ ID, Tenant string }
+// DueWake is a wake ready to lease, with the org and user of the device it goes to.
+type DueWake struct{ ID, Tenant, User string }
 
-// DueWakes lists up to limit wakes ready to lease, oldest first, at most perTenant per
-// target org, so one org's backlog never fills a batch.
-func (c *chatStore) DueWakes(ctx context.Context, limit, perTenant int) ([]DueWake, error) {
+// DueWakes lists up to limit wakes ready to lease, oldest first: at most perUser per target
+// user, then at most perTenant per target org, so neither one member's devices nor one org's
+// backlog fill a batch. 0 means no cap.
+func (c *chatStore) DueWakes(ctx context.Context, limit, perTenant, perUser int) ([]DueWake, error) {
 	st := c.store
 	if limit < 1 || limit > 500 {
 		limit = 500
@@ -51,14 +52,19 @@ func (c *chatStore) DueWakes(ctx context.Context, limit, perTenant int) ([]DueWa
 	if perTenant < 1 {
 		perTenant = limit
 	}
+	if perUser < 1 {
+		perUser = limit
+	}
 	now := st.dbNowMillis()
-	rows, err := st.db.QueryContext(ctx, st.rebind(`SELECT id, tenant FROM (
-		SELECT w.id, COALESCE(r.target_tenant_id, '') AS tenant, w.send_after,
-			ROW_NUMBER() OVER (PARTITION BY COALESCE(r.target_tenant_id, '') ORDER BY w.send_after, w.id) AS n
-		FROM push_wakes w LEFT JOIN call_rings r ON r.id = w.ring_id
-		WHERE w.sent_at IS NULL AND w.wake_sealed IS NOT NULL AND w.send_after <= `+now+` AND w.expires_at > `+now+`
-			AND (w.lease_until IS NULL OR w.lease_until < `+now+`)) d
-		WHERE n <= ? ORDER BY send_after, id LIMIT ?`), perTenant, limit)
+	rows, err := st.db.QueryContext(ctx, st.rebind(`SELECT id, tenant, target FROM (
+		SELECT id, tenant, target, send_after, ROW_NUMBER() OVER (PARTITION BY tenant ORDER BY send_after, id) AS tn FROM (
+			SELECT w.id, COALESCE(r.target_tenant_id, '') AS tenant, COALESCE(r.target_user_id, '') AS target, w.send_after,
+				ROW_NUMBER() OVER (PARTITION BY COALESCE(r.target_tenant_id, ''), COALESCE(r.target_user_id, '') ORDER BY w.send_after, w.id) AS un
+			FROM push_wakes w LEFT JOIN call_rings r ON r.id = w.ring_id
+			WHERE w.sent_at IS NULL AND w.wake_sealed IS NOT NULL AND w.send_after <= `+now+` AND w.expires_at > `+now+`
+				AND (w.lease_until IS NULL OR w.lease_until < `+now+`)) u
+		WHERE un <= ?) d
+		WHERE tn <= ? ORDER BY send_after, id LIMIT ?`), perUser, perTenant, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -66,7 +72,7 @@ func (c *chatStore) DueWakes(ctx context.Context, limit, perTenant int) ([]DueWa
 	var out []DueWake
 	for rows.Next() {
 		var w DueWake
-		if err := rows.Scan(&w.ID, &w.Tenant); err != nil {
+		if err := rows.Scan(&w.ID, &w.Tenant, &w.User); err != nil {
 			return nil, err
 		}
 		out = append(out, w)

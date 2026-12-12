@@ -995,7 +995,7 @@ func TestRingGuestCallRingsNobody(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("guest join: %d %s", rec.Code, rec.Body.String())
 	}
-	if due, err := st.Chat().DueWakes(context.Background(), 10, 0); err != nil || len(due) != 0 {
+	if due, err := st.Chat().DueWakes(context.Background(), 10, 0, 0); err != nil || len(due) != 0 {
 		t.Fatalf("wakes after a guest start: %v %v", due, err)
 	}
 	api.RingTickForTest(a, context.Background())
@@ -1127,4 +1127,35 @@ func TestRingWorkerSlowTenantDoesNotStarveOthers(t *testing.T) {
 	api.WaitWakeSendsForTest(r.srv)
 	r.delivered(dev, true)
 	r.nothingDelivered() // the in-flight wake was not sent twice
+}
+
+// One member's hung UnifiedPush devices hold at most wakeUserMax sends: another member of
+// the same org still gets rung while they hang.
+func TestRingWorkerSlowMemberDoesNotStarveOrg(t *testing.T) {
+	t.Parallel()
+	r := newRingRig(t)
+	alice, aliceTok := createChatTestUser(t, r.st, "usr_sm_alice", "smalice", "user")
+	bob, bobTok := createChatTestUser(t, r.st, "usr_sm_bob", "smbob", "user")
+	carol, carolTok := createChatTestUser(t, r.st, "usr_sm_carol", "smcarol", "user")
+	room := r.room(alice.ID, bob.ID, carol.ID)
+	r.upDevice(bobTok)
+	for range 3 {
+		r.upDevice(r.session(bob.ID, time.Now().Add(time.Hour)))
+	}
+	r.fcmDevice(carolTok, "tokC")
+	block := make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(block) }) }
+	t.Cleanup(unblock)
+	r.mu.Lock()
+	r.upBlock = block
+	r.mu.Unlock()
+
+	r.join(aliceTok, room, map[string]any{"audio": true})
+	// Bob's wakes are the oldest, so a batch capped only per org would pick all four.
+	r.exec(`UPDATE push_wakes SET send_after = send_after - 1000 WHERE ring_id IN (SELECT id FROM call_rings WHERE target_user_id = ?)`, bob.ID)
+	api.RingTickNoWaitForTest(r.srv, context.Background())
+	r.delivered(nil, true) // carol's FCM wake, while bob's four endpoints hang
+	unblock()
+	api.WaitWakeSendsForTest(r.srv)
 }

@@ -72,6 +72,7 @@ const (
 	wakeBatch      = 50
 	wakeSenders    = 16 // sends in flight on this pod
 	wakeTenantMax  = 4  // of which one org may hold, so a slow endpoint can't starve others
+	wakeUserMax    = 2  // and one member's devices, so they can't take all of their org's
 	wakeRenewEvery = 5 * time.Second
 	wakeAttempts   = 3 // leases before a failing wake is dropped
 )
@@ -138,7 +139,7 @@ func (s *Server) sweepRings(ctx context.Context) {
 // here, or past the pod's or its org's send cap, waits for a later pass.
 func (s *Server) sendDueWakes(ctx context.Context) {
 	qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	due, err := s.rings.Chat().DueWakes(qctx, wakeBatch, wakeTenantMax)
+	due, err := s.rings.Chat().DueWakes(qctx, wakeBatch, wakeTenantMax, wakeUserMax)
 	cancel()
 	if err != nil {
 		if ctx.Err() == nil {
@@ -163,13 +164,15 @@ func (s *Server) reserveWake(w store.DueWake) bool {
 	s.wakeMu.Lock()
 	defer s.wakeMu.Unlock()
 	if s.wakeBusy == nil {
-		s.wakeBusy, s.wakeOrgs = map[string]bool{}, map[string]int{}
+		s.wakeBusy, s.wakeOrgs, s.wakeUsers = map[string]bool{}, map[string]int{}, map[string]int{}
 	}
-	if s.wakeBusy[w.ID] || len(s.wakeBusy) >= wakeSenders || s.wakeOrgs[w.Tenant] >= wakeTenantMax {
+	user := w.Tenant + "\x00" + w.User
+	if s.wakeBusy[w.ID] || len(s.wakeBusy) >= wakeSenders || s.wakeOrgs[w.Tenant] >= wakeTenantMax || s.wakeUsers[user] >= wakeUserMax {
 		return false
 	}
 	s.wakeBusy[w.ID] = true
 	s.wakeOrgs[w.Tenant]++
+	s.wakeUsers[user]++
 	return true
 }
 
@@ -179,6 +182,10 @@ func (s *Server) releaseWake(w store.DueWake) {
 	delete(s.wakeBusy, w.ID)
 	if s.wakeOrgs[w.Tenant]--; s.wakeOrgs[w.Tenant] <= 0 {
 		delete(s.wakeOrgs, w.Tenant)
+	}
+	user := w.Tenant + "\x00" + w.User
+	if s.wakeUsers[user]--; s.wakeUsers[user] <= 0 {
+		delete(s.wakeUsers, user)
 	}
 }
 
