@@ -43,6 +43,7 @@ export const Settings: React.FC<SettingsProps> = ({ settings, onBrandingChanged 
   }, []);
 
   const handleSelectOrg = async (orgId: string) => {
+    if (savingMedia) return;
     const seq = ++orgReqSeq.current;
     setSelectedOrgId(orgId);
     setLoadingOrg(true);
@@ -66,14 +67,16 @@ export const Settings: React.FC<SettingsProps> = ({ settings, onBrandingChanged 
 
   const handleSaveMediaPolicy = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!policyForm || loadingOrg) return;
+    if (!policyForm || loadingOrg || savingMedia) return;
     if (mediaInfo?.orgs && selectedOrgId !== loadedOrgId) return;
+    const saveSeq = orgReqSeq.current;
     setSavingMedia(true);
     setMediaNotice('');
     setMediaError('');
     try {
       const orgId = mediaInfo?.orgs ? loadedOrgId || undefined : undefined;
       const updated = await updateAdminMediaPolicy(policyForm, orgId);
+      if (saveSeq !== orgReqSeq.current) return;
       setMediaInfo((prev) =>
         prev
           ? {
@@ -88,6 +91,7 @@ export const Settings: React.FC<SettingsProps> = ({ settings, onBrandingChanged 
       setPolicyForm(updated);
       setMediaNotice('Calling media policy saved.');
     } catch (err) {
+      if (saveSeq !== orgReqSeq.current) return;
       setMediaError(err instanceof Error ? err.message : 'Could not update media policy');
     } finally {
       setSavingMedia(false);
@@ -182,6 +186,7 @@ export const Settings: React.FC<SettingsProps> = ({ settings, onBrandingChanged 
                 <span>Organisation</span>
                 <select
                   value={selectedOrgId}
+                  disabled={savingMedia || loadingOrg}
                   onChange={(e) => void handleSelectOrg(e.target.value)}
                 >
                   {mediaInfo.orgs.map((org) => (

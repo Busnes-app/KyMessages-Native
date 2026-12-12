@@ -275,11 +275,15 @@ func TestMeetingGuestSwitchToggleOnAndOffKillsOldLinksSingleTenant(t *testing.T)
 		t.Fatalf("disable guests = %d %s", rec.Code, rec.Body.String())
 	}
 
-	// Guest WebSocket closes promptly.
+	// Guest WebSocket closes promptly (fail explicitly if the deadline expires instead of server close).
 	readCtx, readCancel := context.WithTimeout(ctx, 3*time.Second)
 	defer readCancel()
 	for {
-		if _, _, err := guestWS.Read(readCtx); err != nil {
+		_, _, err := guestWS.Read(readCtx)
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) || readCtx.Err() != nil {
+				t.Fatalf("guest WebSocket did not close after disabling guests: %v", err)
+			}
 			break
 		}
 	}

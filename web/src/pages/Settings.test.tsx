@@ -123,3 +123,48 @@ it('shows an organisation selector in hosted mode and scopes saves to the chosen
     allow_meeting_guests: true,
   });
 });
+
+it('disables organisation switching while saving media policy', async () => {
+  const orgA = '00000000-0000-4000-8000-00000000000a';
+  const orgB = '00000000-0000-4000-8000-00000000000b';
+  let resolvePut!: (res: Response) => void;
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    if (url.startsWith('/api/admin/media-policy')) {
+      if (init?.method === 'PUT') {
+        return await new Promise<Response>((resolve) => {
+          resolvePut = resolve;
+        });
+      }
+      return new Response(JSON.stringify(mediaPolicyPayload({
+        tenant_id: orgA,
+        orgs: [
+          { id: orgA, display_name: 'Alpha', status: 'active', allow_meeting_guests: false },
+          { id: orgB, display_name: 'Beta', status: 'active', allow_meeting_guests: false },
+        ],
+      })), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({
+      name: 'KyMessages',
+      stored_name: '',
+      default_name: 'KyMessages',
+      logo: { custom: false, sha256: '', size: 0 },
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  render(<Settings settings={{ app_name: 'KyMessages', chat_url: '', db_driver: 'postgres' }} onBrandingChanged={vi.fn()} />);
+
+  const orgSelect = (await screen.findByLabelText('Organisation')) as HTMLSelectElement;
+  expect(orgSelect.disabled).toBe(false);
+  fireEvent.click(screen.getByRole('button', { name: 'Save Media Policy' }));
+  await waitFor(() => {
+    expect(orgSelect.disabled).toBe(true);
+  });
+  resolvePut(new Response(JSON.stringify({ policy: mediaPolicyPayload().policy }), {
+    status: 200,
+    headers: { 'Content-Type': 'application/json' },
+  }));
+  await waitFor(() => {
+    expect(orgSelect.disabled).toBe(false);
+  });
+});
