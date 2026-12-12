@@ -210,3 +210,45 @@ func TestRingDeleteUserLocksUserFirst(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A bulk session delete locks all its rings in id order before finalizing any session, so
+// it can't hold one device's ring while waiting for another that a decline holds.
+func TestRingBulkFinalizeLocksRingsInOrder(t *testing.T) {
+	t.Parallel()
+	f := newRingFix(t, "usr_a", "usr_b")
+	if f.s.driver != "postgres" {
+		t.Skip("SQLite has one writer")
+	}
+	sessions := []string{f.device("usr_b"), f.device("usr_b"), f.device("usr_b")}
+	f.ring()
+	// The session finalized last (highest token hash) gets the lowest ring id.
+	last := sessions[0]
+	for _, s := range sessions {
+		if s > last {
+			last = s
+		}
+	}
+	old, _, _ := f.ringOf(last)
+	low := strings.Repeat("0", 32)
+	f.exec(`UPDATE call_rings SET id = ? WHERE id = ?`, low, old)
+	f.exec(`UPDATE push_wakes SET ring_id = ? WHERE ring_id = ?`, low, old)
+
+	tx, err := f.s.db.BeginTx(f.ctx, nil)
+	f.must(err)
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(f.ctx, f.s.rebind(`UPDATE call_rings SET state = state WHERE id = ?`), low); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- f.s.Sessions().DeleteUserSessions(f.ctx, "usr_b") }()
+	time.Sleep(300 * time.Millisecond) // the delete is now waiting on the lowest ring
+	ctx, cancel := context.WithTimeout(f.ctx, 2*time.Second)
+	defer cancel()
+	if _, err := tx.ExecContext(ctx, f.s.rebind(`UPDATE call_rings SET state = state WHERE target_user_id = 'usr_b' AND id <> ?`), low); err != nil {
+		t.Fatalf("the delete took a higher ring before the lowest: %v", err)
+	}
+	f.must(tx.Commit())
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

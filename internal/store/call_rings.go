@@ -429,13 +429,32 @@ func (s *SQLStore) finalizeSessionRingsTx(ctx context.Context, tx *sql.Tx, ends 
 	rows, err := tx.QueryContext(ctx, s.rebind(`SELECT token_hash FROM sessions WHERE (`+where+`) AND (
 		EXISTS (SELECT 1 FROM call_rings r WHERE r.target_session_token_hash = sessions.token_hash AND r.state IN ('pending','ringing'))
 		OR EXISTS (SELECT 1 FROM push_wakes w WHERE w.target_session_token_hash = sessions.token_hash AND w.kind = 'ring_end'
-			AND w.sent_at IS NULL AND w.wake_sealed IS NOT NULL))`), args...)
+			AND w.sent_at IS NULL AND w.wake_sealed IS NOT NULL)) ORDER BY token_hash`), args...)
 	if err != nil {
 		return err
 	}
 	hashes, err := scanStrings(rows)
 	if err != nil {
 		return err
+	}
+	if len(hashes) > 1 && s.driver == "postgres" {
+		// Several sessions: take their targets, then their rings, each in id order, as every
+		// other multi-row writer does, before finalizing one session at a time.
+		in := strings.TrimSuffix(strings.Repeat("?,", len(hashes)), ",")
+		hashArgs := make([]any, len(hashes))
+		for i, h := range hashes {
+			hashArgs[i] = h
+		}
+		trows, err := tx.QueryContext(ctx, s.rebind(`SELECT id FROM native_push_targets WHERE session_token_hash IN (`+in+`) ORDER BY id FOR UPDATE`), hashArgs...)
+		if err != nil {
+			return err
+		}
+		if _, err := scanStrings(trows); err != nil {
+			return err
+		}
+		if err := s.lockRingIDsTx(ctx, tx, openRingSQL+` AND target_session_token_hash IN (`+in+`)`, hashArgs...); err != nil {
+			return err
+		}
 	}
 	for _, h := range hashes {
 		if err := s.finalizeTargetRingsTx(ctx, tx, h, ends); err != nil {
