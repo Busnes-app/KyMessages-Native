@@ -76,6 +76,20 @@ func (c *chatStore) ExpireDueRings(ctx context.Context) ([]NoAnswerCall, error) 
 	return out, nil
 }
 
+// CallNoAnswer reports whether callID's rings in tenantID all ended unanswered, at least one
+// by expiry: a new call owner rebuilds "No answer" from it.
+func (c *chatStore) CallNoAnswer(ctx context.Context, tenantID, callID string) (bool, error) {
+	tenant := normalizeTenant(tenantID)
+	var one int
+	err := c.store.db.QueryRowContext(ctx, c.store.rebind(`SELECT 1 FROM call_rings WHERE call_generation = ? AND room_tenant_id = ?
+		AND state = 'expired' AND NOT EXISTS (SELECT 1 FROM call_rings WHERE call_generation = ? AND room_tenant_id = ?
+			AND state IN ('pending','ringing','answered')) LIMIT 1`), callID, tenant, callID, tenant).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // noAnswerTx returns the calls among gens (call generations whose rings just expired) left
 // with no open and no answered ring.
 func (s *SQLStore) noAnswerTx(ctx context.Context, tx *sql.Tx, gens map[string]bool) ([]NoAnswerCall, error) {

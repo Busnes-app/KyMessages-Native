@@ -1080,3 +1080,46 @@ func TestRingExpiryReportsNoAnswer(t *testing.T) {
 		t.Fatalf("declined and expired: %+v", got)
 	}
 }
+
+// CallNoAnswer rebuilds a call's "No answer" from its rings for a new owner: at least one
+// expired, none open or answered, in that org.
+func TestRingCallNoAnswerRecovers(t *testing.T) {
+	t.Parallel()
+	f := newRingFix(t, "usr_a", "usr_b", "usr_c")
+	b, c := f.device("usr_b"), f.device("usr_c")
+	noAnswer := func(tenant string) bool {
+		t.Helper()
+		got, err := f.s.Chat().CallNoAnswer(f.ctx, tenant, f.call.ID)
+		f.must(err)
+		return got
+	}
+	if noAnswer(f.tenant) {
+		t.Fatal("a call that never rang")
+	}
+	f.ring()
+	if noAnswer(f.tenant) {
+		t.Fatal("still ringing")
+	}
+	f.exec(`UPDATE call_rings SET expires_at = ? WHERE call_generation = ?`, f.dbNow()-1, f.call.ID)
+	f.expire()
+	if !noAnswer(f.tenant) || noAnswer("org-other") {
+		t.Fatal("expired unanswered")
+	}
+
+	f.startCall()
+	f.ring()
+	f.seat(f.call.ID, "usr_b", b)
+	f.must(f.s.Chat().RingTargetJoined(f.ctx, f.call.ID, "usr_b"))
+	f.exec(`UPDATE call_rings SET expires_at = ? WHERE call_generation = ?`, f.dbNow()-1, f.call.ID)
+	f.expire()
+	if f.state(c) != RingExpired || noAnswer(f.tenant) {
+		t.Fatal("answered by one")
+	}
+
+	f.startCall()
+	f.ring()
+	f.must(f.s.Chat().CancelCallRings(f.ctx, f.call, ""))
+	if noAnswer(f.tenant) {
+		t.Fatal("cancelled only")
+	}
+}
