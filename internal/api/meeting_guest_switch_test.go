@@ -828,10 +828,9 @@ func TestMeetingGuestSwitchRejectsCachedSFUToken(t *testing.T) {
 
 	var mu sync.Mutex
 	liveRooms := map[string]bool{}
-	retiredRooms := map[string]bool{}
 
-	// Stateful fake LiveKit server: CreateRoom opens a room, DeleteRoom retires it,
-	// and /rtc/connect accepts a LiveKit JWT only while its target room is live.
+	// Stateful fake LiveKit server (auto_create off): CreateRoom opens a room, even one deleted
+	// earlier, DeleteRoom removes it, and /rtc/connect accepts a LiveKit JWT only while its room is live.
 	lk := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/CreateRoom"):
@@ -840,9 +839,7 @@ func TestMeetingGuestSwitchRejectsCachedSFUToken(t *testing.T) {
 			}
 			_ = json.NewDecoder(r.Body).Decode(&in)
 			mu.Lock()
-			if !retiredRooms[in.Name] {
-				liveRooms[in.Name] = true
-			}
+			liveRooms[in.Name] = true
 			mu.Unlock()
 			_, _ = w.Write([]byte(`{}`))
 		case strings.HasSuffix(r.URL.Path, "/DeleteRoom"):
@@ -852,7 +849,6 @@ func TestMeetingGuestSwitchRejectsCachedSFUToken(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&in)
 			mu.Lock()
 			delete(liveRooms, in.Room)
-			retiredRooms[in.Room] = true
 			mu.Unlock()
 			_, _ = w.Write([]byte(`{}`))
 		case strings.HasSuffix(r.URL.Path, "/RemoveParticipant"):
