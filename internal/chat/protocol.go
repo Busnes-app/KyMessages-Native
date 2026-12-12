@@ -20,6 +20,8 @@ const (
 	EventToDevice = "to_device"
 	// EventTenantRevoked travels only on the bus: every pod drops that tenant's guests.
 	EventTenantRevoked = "tenant.revoked"
+	// EventCallNoAnswer travels only on the bus: the room's call owner re-sends call.state.
+	EventCallNoAnswer = "call.no_answer"
 
 	// Phase 3: Hybrid P2P + LiveKit SFU calling & external guest waiting room events.
 	EventCallState     = "call.state"
@@ -119,6 +121,9 @@ type CallStatePayload struct {
 	SFUAvailable bool            `json:"sfu_available"`
 	LiveKitURL   string          `json:"livekit_url,omitempty"`
 	Peers        []CallPeerState `json:"peers"`
+	// NoAnswer: every ring of the call ended unanswered, the last by expiry, and the caller
+	// is still alone in it.
+	NoAnswer bool `json:"no_answer,omitempty"`
 }
 
 // CallSignalPayload relays one P2P WebRTC SDP/ICE/E2EE key signal between two peers in a call.

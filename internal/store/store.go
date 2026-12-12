@@ -591,7 +591,7 @@ type ChatStore interface {
 	CreateOwnedCallSessionRinging(ctx context.Context, cs *CallSession, seat CallSeat, video bool) error
 	RingTargetJoined(ctx context.Context, callID, userID string) error
 	CancelCallRings(ctx context.Context, cs *CallSession, callerID string) error
-	ExpireDueRings(ctx context.Context) error
+	ExpireDueRings(ctx context.Context) ([]NoAnswerCall, error)
 	SweepRings(ctx context.Context, seats RingSeats) error
 	ClaimWake(ctx context.Context, w, sessionHash string, seats RingSeats) (*RingClaim, error)
 	DeclineRing(ctx context.Context, ringID, sessionHash, userID, tenantID string) (string, error)
