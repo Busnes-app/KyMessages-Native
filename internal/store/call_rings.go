@@ -374,7 +374,7 @@ type deliverySnapshot struct {
 // any unsent end already queued) carry a sealed delivery snapshot, so the end still reaches
 // the device once its target row is gone. A target that won't open finalizes without ends.
 func (s *SQLStore) finalizeTargetRingsTx(ctx context.Context, tx *sql.Tx, sessionHash string, ends bool) error {
-	// Lock order everywhere: sessions, native_push_targets, call_rings, push_wakes. A write
+	// Lock order everywhere: users, sessions, native_push_targets, call_rings, push_wakes. A write
 	// first also takes SQLite's writer before any read.
 	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE native_push_targets SET generation = generation WHERE session_token_hash = ?`), sessionHash); err != nil {
 		return err

@@ -623,7 +623,11 @@ func (u *userStore) DeleteUser(ctx context.Context, id string) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	// Sessions cascade with the account; their rings end first (§4.2).
+	// Sessions cascade with the account; their rings end first (§4.2). The user row is
+	// locked before its sessions, the order every other writer (push registration) uses.
+	if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE users SET id = id WHERE id = ?`), id); err != nil {
+		return err
+	}
 	if err := u.store.finalizeSessionRingsTx(ctx, tx, true, `user_id = ?`, id); err != nil {
 		return err
 	}

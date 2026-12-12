@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -176,5 +177,36 @@ func TestRingBulkPathsDropRings(t *testing.T) {
 	f.must(f.s.Chat().PurgeTenantRows(f.ctx, "org-p"))
 	if f.count(`SELECT COUNT(*) FROM call_rings`) != 1 || f.count(`SELECT COUNT(*) FROM push_wakes`) != 1 {
 		t.Fatal("purge kept org-p rings")
+	}
+}
+
+// DeleteUser locks the user before its sessions, as push registration does, so the two
+// running at once on PostgreSQL queue instead of deadlocking.
+func TestRingDeleteUserLocksUserFirst(t *testing.T) {
+	t.Parallel()
+	f := newRingFix(t, "usr_a", "usr_b")
+	if f.s.driver != "postgres" {
+		t.Skip("SQLite has one writer")
+	}
+	sess := f.device("usr_b")
+	f.ring()
+	tx, err := f.s.db.BeginTx(f.ctx, nil)
+	f.must(err)
+	defer func() { _ = tx.Rollback() }()
+	// Registration's order: the user, then the session.
+	if _, err := tx.ExecContext(f.ctx, f.s.rebind(`UPDATE users SET id = id WHERE id = ?`), "usr_b"); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- f.s.Users().DeleteUser(f.ctx, "usr_b") }()
+	time.Sleep(300 * time.Millisecond) // DeleteUser is now waiting on a lock
+	ctx, cancel := context.WithTimeout(f.ctx, 2*time.Second)
+	defer cancel()
+	if _, err := tx.ExecContext(ctx, f.s.rebind(`UPDATE sessions SET token_hash = token_hash WHERE token_hash = ?`), sess); err != nil {
+		t.Fatalf("DeleteUser took the session before the user: %v", err)
+	}
+	f.must(tx.Commit())
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }
