@@ -148,6 +148,11 @@ func (s *SQLStore) createRingsTx(ctx context.Context, tx *sql.Tx, cs *CallSessio
 		if !liveCrossOrgContact(&r) {
 			continue
 		}
+		if joined, err := s.seatedTx(ctx, tx, seats, cs.ID, t.user, ""); err != nil {
+			return err
+		} else if joined { // already in the call: nothing to ring, nothing to charge
+			continue
+		}
 		ok, err := s.chargeRingTx(ctx, tx, callerTenant, callerID, t.user, int64(len(t.devices)))
 		if err != nil {
 			return err

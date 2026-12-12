@@ -323,6 +323,12 @@ func (s *SQLStore) answerRingTx(ctx context.Context, tx *sql.Tx, now int64, a Ri
 		return out, err
 	}
 	active = active && (callID == "" || callID == r.gen) && liveCrossOrgContact(r)
+	if active && r.open() && now < r.expiresAt {
+		// The caller must still be in the call: a ring outliving its caller ends cancelled.
+		if active, err = s.seatedTx(ctx, tx, seats, r.gen, r.caller, ""); err != nil {
+			return out, err
+		}
+	}
 	switch {
 	case active && r.open() && now < r.expiresAt:
 		return out, s.endRingsTx(ctx, tx, now, ringEnd{state: RingAnswered, ends: true, skip: r.id},

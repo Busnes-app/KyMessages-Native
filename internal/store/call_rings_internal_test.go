@@ -928,3 +928,45 @@ func TestRingGroupLockOrdersDevices(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// An answer after the caller left (while others keep the call going) ends the ring cancelled.
+func TestRingAnswerNeedsSeatedCaller(t *testing.T) {
+	t.Parallel()
+	f := newRingFix(t, "usr_a", "usr_b", "usr_c")
+	b := f.device("usr_b")
+	f.ring()
+	ring, _, _ := f.ringOf(b)
+	f.seat(f.call.ID, "usr_c", "web")
+	delete(f.seated, f.call.ID+"/usr_a")
+	delete(f.seated, f.call.ID+"/usr_a/")
+	if _, err := f.s.Chat().AnswerRing(f.ctx, RingAnswer{RingID: ring, SessionHash: b, UserID: "usr_b", RoomID: f.room}, f.seats); !errors.Is(err, ErrRingEnded) {
+		t.Fatalf("answer after the caller left: %v", err)
+	}
+	if st := f.state(b); st != RingCancelled {
+		t.Fatalf("state %s, want cancelled", st)
+	}
+}
+
+// A member already in the call is neither rung nor charged against their ring limits.
+func TestRingSkipsSeatedTarget(t *testing.T) {
+	t.Parallel()
+	f := newRingFix(t, "usr_a", "usr_b", "usr_c")
+	f.device("usr_b")
+	f.device("usr_c")
+	f.seat(f.call.ID, "usr_b", "web")
+	f.ring()
+	if n := f.count(`SELECT COUNT(*) FROM call_rings WHERE target_user_id = 'usr_b'`); n != 0 {
+		t.Fatalf("a seated target was rung %d times", n)
+	}
+	for _, key := range []string{ringKeyTarget("usr_b"), ringKeyPair("usr_a", "usr_b")} {
+		if n, _, err := f.s.attemptStateTx(f.ctx, f.s.db, key); err != nil || n != 0 {
+			t.Fatalf("a seated target was charged on %s: %d %v", key, n, err)
+		}
+	}
+	if n, _, err := f.s.attemptStateTx(f.ctx, f.s.db, ringKeyTarget("usr_c")); err != nil || n != 1 {
+		t.Fatalf("the other target's charge: %d %v", n, err)
+	}
+	if n := f.count(`SELECT COUNT(*) FROM call_rings WHERE target_user_id = 'usr_c'`); n != 1 {
+		t.Fatalf("the other target: %d rings", n)
+	}
+}
