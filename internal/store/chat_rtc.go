@@ -298,11 +298,12 @@ func (c *chatStore) UpdateCallSession(ctx context.Context, cs *CallSession) erro
 }
 
 func (c *chatStore) updateCallSessionTx(ctx context.Context, db execQuerier, cs *CallSession) error {
-	q := `UPDATE call_sessions SET mode=?,epoch=?,sfu_sticky=?,livekit_room=? WHERE tenant_id=? AND id=? AND ended_at IS NULL`
-	args := []any{cs.Mode, cs.Epoch, boolToInt(cs.SFUSticky), nullString(cs.LiveKitRoom), normalizeTenant(cs.TenantID), cs.ID}
+	// The epoch fence stops a stale setup from rolling a rotated call back.
+	q := `UPDATE call_sessions SET mode=?,epoch=?,sfu_sticky=?,livekit_room=? WHERE tenant_id=? AND id=? AND ended_at IS NULL AND epoch<=?`
+	args := []any{cs.Mode, cs.Epoch, boolToInt(cs.SFUSticky), nullString(cs.LiveKitRoom), normalizeTenant(cs.TenantID), cs.ID, cs.Epoch}
 	if cs.OwnerID != "" {
-		q += ` AND room_id=? AND epoch<=?`
-		args = append(args, cs.RoomID, cs.Epoch)
+		q += ` AND room_id=?`
+		args = append(args, cs.RoomID)
 	}
 	res, err := db.ExecContext(ctx, c.store.rebind(q), args...)
 	if err != nil {

@@ -395,6 +395,10 @@ func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallR
 	if modeNow == store.CallModeSFULiveKit && m.livekit != nil {
 		if created || escalated {
 			_ = m.livekit.CreateRoom(ctx, lkRoom, req.RoomID)
+			if m.retireStaleSingleRoom(ctx, req.RoomID, sessionCopy) {
+				_ = m.leaveSingle(ctx, req.RoomID, req.UserID, peer)
+				return nil, ErrCallSeatLost
+			}
 		}
 		lkURL = m.livekit.WSURL()
 		lkToken = m.livekit.JoinToken(lkRoom, peerID, req.DisplayName, "", rtc.DefaultTokenTTL)
@@ -1044,6 +1048,12 @@ func (m *CallManager) ForceEscalate(ctx context.Context, roomID, userID, reason 
 	_ = m.chatStore.UpdateCallSession(ctx, &sessionCopy)
 	if !alreadySFU {
 		_ = m.livekit.CreateRoom(ctx, sessionCopy.LiveKitRoom, roomID)
+		if m.retireStaleSingleRoom(ctx, roomID, sessionCopy) {
+			if st := m.GetState(roomID); st != nil {
+				return st, nil
+			}
+			return nil, ErrCallNotActive
+		}
 	}
 	m.broadcastState(ctx, roomID, statePayload)
 	if !alreadySFU {
@@ -1209,6 +1219,9 @@ func (m *CallManager) handleMediaUpdate(ctx context.Context, userID string, fram
 	if escalated {
 		_ = m.chatStore.UpdateCallSession(ctx, &sessionCopy)
 		_ = m.livekit.CreateRoom(ctx, sessionCopy.LiveKitRoom, frame.RoomID)
+		if m.retireStaleSingleRoom(ctx, frame.RoomID, sessionCopy) {
+			return
+		}
 	}
 	m.broadcastState(ctx, frame.RoomID, statePayload)
 	if escalated {
@@ -1333,11 +1346,49 @@ func (m *CallManager) broadcastState(ctx context.Context, roomID string, payload
 	})
 }
 
+// retireStaleSingleRoom deletes s's LiveKit room unless roomID's call still holds it in SFU
+// mode, reporting whether it did. CreateRoom recreates a room a concurrent guest revocation
+// rotated away and deleted (a timed-out create too), so setup calls this after CreateRoom and
+// mints nothing when it is true. Revocation rotates the room name, so a stale name never
+// matches the current call. The deletion is queued first, so a failed delete is retried.
+func (m *CallManager) retireStaleSingleRoom(ctx context.Context, roomID string, s store.CallSession) bool {
+	m.mu.Lock()
+	c := m.calls[roomID]
+	live := c != nil && c.session.ID == s.ID && c.session.Mode == store.CallModeSFULiveKit && c.session.LiveKitRoom == s.LiveKitRoom
+	m.mu.Unlock()
+	if live {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if m.chatStore.QueueCallEviction(ctx, store.CallEviction{TenantID: s.TenantID, LiveKitRoom: s.LiveKitRoom}) != nil {
+		_ = m.livekit.DeleteRoom(ctx, s.LiveKitRoom)
+		return true
+	}
+	_ = m.DrainCleanup(ctx, s.TenantID, "")
+	return true
+}
+
 func (m *CallManager) sendMigrations(ctx context.Context, roomID string, session store.CallSession, reason string, peers []CallPeerState, targets []*callPeer) {
 	if m.hub == nil {
 		return
 	}
+	// targets is a snapshot: drop peers removed since (a revoked guest), and send nothing for
+	// an epoch the call has left.
+	m.mu.Lock()
+	c := m.calls[roomID]
+	if c == nil || c.session.ID != session.ID || c.session.Epoch != session.Epoch {
+		m.mu.Unlock()
+		return
+	}
+	live := make([]*callPeer, 0, len(targets))
 	for _, p := range targets {
+		if c.peers[p.PeerID] != nil {
+			live = append(live, p)
+		}
+	}
+	m.mu.Unlock()
+	for _, p := range live {
 		mig := CallMigratePayload{
 			CallID:     session.ID,
 			RoomID:     roomID,
