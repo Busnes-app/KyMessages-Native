@@ -247,6 +247,16 @@ func (c *chatStore) QueueCallRoomRemoval(ctx context.Context, tenantID, livekitR
 	return err
 }
 
+func (c *chatStore) QueueCallEviction(ctx context.Context, e CallEviction) error {
+	if e.LiveKitRoom == "" {
+		return nil
+	}
+	tenantID := normalizeTenant(e.TenantID)
+	_, err := c.store.db.ExecContext(ctx, c.store.rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id)
+ VALUES(?,?,?,?) ON CONFLICT DO NOTHING`), tenantID, e.LiveKitRoom, e.PeerID, e.UserID)
+	return err
+}
+
 func (c *chatStore) PendingCallEvictions(ctx context.Context, tenantID, userID string, limit int) ([]CallEviction, error) {
 	if limit < 1 || limit > 200 {
 		limit = 200

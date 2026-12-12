@@ -147,6 +147,9 @@ func TestGuestsAndBotsRingNobody(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	f := newRingFixture(t, map[string]string{"bob": "user", "robot": "bot", "carol": "user"})
+	if _, _, err := f.st.Chat().SetTenantAllowMeetingGuests(ctx, store.DefaultTenantID, true); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := f.join("guest_visitor", "", true); err != nil {
 		t.Fatal(err)
 	}

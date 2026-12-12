@@ -91,7 +91,9 @@ type activeCall struct {
 	tenant        store.Tenant
 	peers         map[string]*callPeer // peerID -> peer
 	stepDownTimer *time.Timer
-	ending        bool // routed owner must retry durable end before admitting another join
+	ending        bool   // routed owner must retry durable end before admitting another join
+	hadGuest      bool   // true once a guest held a token for the current single-tenant media room
+	retiringRoom  string // original SFU room while its replacement needs setup and migration
 }
 
 type callPeer struct {
@@ -208,10 +210,13 @@ func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallR
 		req.TenantID = store.DefaultTenantID
 	}
 	tenant, err := m.chatStore.GetTenant(ctx, req.TenantID)
-	if err == nil && tenant.Status != store.TenantStatusActive {
+	if err == nil && (tenant.Status != store.TenantStatusActive || (req.IsGuest && !tenant.AllowMeetingGuests)) {
 		return nil, ErrTenantInactive
 	}
 	if err != nil {
+		if req.IsGuest {
+			return nil, ErrTenantInactive
+		}
 		// Fall back to safe defaults if tenant row is missing in unit tests.
 		tenant = &store.Tenant{
 			ID:            req.TenantID,
@@ -313,6 +318,9 @@ func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallR
 	// Commit peer into activeCall.
 	prevMode := c.session.Mode
 	c.peers[peerID] = peer
+	if req.IsGuest {
+		c.hadGuest = true
+	}
 	if created {
 		c.session.Mode = desiredMode
 		if desiredMode == store.CallModeSFULiveKit {
@@ -356,7 +364,7 @@ func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallR
 	// Check the org again now the peer is registered, before any token exists. A suspension that
 	// committed first is seen here and the join takes itself back out; one that commits later
 	// finds the peer and its revocation removes it.
-	if !m.tenantStillActive(ctx, req.TenantID) {
+	if !m.tenantAllowsJoin(ctx, req.TenantID, req.IsGuest) {
 		m.Leave(ctx, req.RoomID, req.UserID)
 		return nil, ErrTenantInactive
 	}
@@ -393,7 +401,7 @@ func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallR
 	}
 	// The token is handed out only if the org is still active and the peer outlived setup. A
 	// peer that left or was replaced by a newer join is not touched: that seat is not ours now.
-	if !m.tenantStillActive(ctx, req.TenantID) {
+	if !m.tenantAllowsJoin(ctx, req.TenantID, req.IsGuest) {
 		m.Leave(ctx, req.RoomID, req.UserID)
 		return nil, ErrTenantInactive
 	}
@@ -404,7 +412,7 @@ func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallR
 		// Admitted: now answer, which stops the user's other devices. A ring that ended
 		// meanwhile takes the seat back out.
 		if _, err := m.chatStore.AnswerRing(ctx, m.ringAnswer(req), m.ringSeats); err != nil {
-			m.leavePeer(ctx, req.RoomID, req.UserID, peer) // never a newer join's seat
+			_ = m.leaveSingle(ctx, req.RoomID, req.UserID, peer) // never a newer join's seat
 			return nil, err
 		}
 		m.revealPeer(peer)
@@ -516,6 +524,243 @@ func (m *CallManager) RevokeTenant(ctx context.Context, tenantID string) {
 	}
 }
 
+// RevokeTenantGuests removes only external guest peers of tenantID from calls on this pod,
+// rotates any single-tenant SFU call that had guests (or whose LiveKit room is queued for
+// retirement) to a fresh media room while migrating surviving internal members, and drains
+// durable SFU room retirements for tenantID. Failed setup still retires the old room.
+func (m *CallManager) RevokeTenantGuests(ctx context.Context, tenantID string) error {
+	if tenantID == "" {
+		tenantID = store.DefaultTenantID
+	}
+	if m.routing != nil {
+		type seat struct{ roomID, userID string }
+		var seats []seat
+		m.mu.Lock()
+		for roomID, c := range m.calls {
+			if c.session.TenantID != tenantID {
+				continue
+			}
+			for _, p := range c.peers {
+				if p.IsGuest {
+					seats = append(seats, seat{roomID, p.UserID})
+				}
+			}
+		}
+		m.mu.Unlock()
+		var errs []error
+		for _, s := range seats {
+			if err := m.leaveOwned(ctx, s.roomID, s.userID, "", false); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if len(seats) == 0 || len(errs) == 0 {
+			if err := m.DrainCleanup(ctx, tenantID, ""); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		return errors.Join(errs...)
+	}
+
+	var roomIDs []string
+	m.mu.Lock()
+	for roomID, c := range m.calls {
+		if c.session.TenantID != tenantID {
+			continue
+		}
+		if hasGuest(c.peers) || c.hadGuest || c.retiringRoom != "" {
+			roomIDs = append(roomIDs, roomID)
+		}
+	}
+	m.mu.Unlock()
+	var errs []error
+	for _, roomID := range roomIDs {
+		if err := m.revokeRoomGuestsSingle(ctx, roomID, ""); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return m.DrainCleanup(ctx, tenantID, "")
+}
+
+// DrainPendingGuestCleanup finishes any pending single-tenant replacement SFU room setup
+// and drains pending_call_evictions for tenantID without touching unrelated active calls.
+func (m *CallManager) DrainPendingGuestCleanup(ctx context.Context, tenantID string) error {
+	if tenantID == "" {
+		tenantID = store.DefaultTenantID
+	}
+	if m.routing == nil {
+		var roomIDs []string
+		m.mu.Lock()
+		for roomID, c := range m.calls {
+			if c.session.TenantID == tenantID && c.retiringRoom != "" {
+				roomIDs = append(roomIDs, roomID)
+			}
+		}
+		m.mu.Unlock()
+		var errs []error
+		for _, roomID := range roomIDs {
+			if err := m.revokeRoomGuestsSingle(ctx, roomID, ""); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if len(errs) > 0 {
+			return errors.Join(errs...)
+		}
+	}
+	return m.DrainCleanup(ctx, tenantID, "")
+}
+
+// prepareSingleRoomRetirement rotates and migrates surviving members of any live
+// single-tenant call still holding livekitRoom (or awaiting replacement setup) before
+// DrainCleanup deletes that LiveKit room, independent of pending queue size.
+func (m *CallManager) prepareSingleRoomRetirement(ctx context.Context, tenantID, livekitRoom string) error {
+	if livekitRoom == "" {
+		return nil
+	}
+	var roomIDs []string
+	m.mu.Lock()
+	for roomID, c := range m.calls {
+		if c.session.TenantID == tenantID && (c.session.LiveKitRoom == livekitRoom || c.retiringRoom == livekitRoom) {
+			roomIDs = append(roomIDs, roomID)
+		}
+	}
+	m.mu.Unlock()
+	var errs []error
+	for _, roomID := range roomIDs {
+		if err := m.revokeRoomGuestsSingle(ctx, roomID, livekitRoom); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// revokeRoomGuestsSingle removes every guest from a single-tenant call. If the call holds
+// a LiveKit room, it durably queues full room retirement (so cached 15-minute guest JWTs
+// cannot reconnect), rotates the media epoch/room for surviving internal members, creates
+// the replacement room, and migrates surviving members only once replacement setup succeeds.
+func (m *CallManager) revokeRoomGuestsSingle(ctx context.Context, roomID, retireRoom string) error {
+	var queuedRoom string
+	for {
+		m.mu.Lock()
+		c := m.calls[roomID]
+		matchedRetire := c != nil && retireRoom != "" && c.session.LiveKitRoom == retireRoom
+		if c == nil || (!matchedRetire && !hasGuest(c.peers) && !c.hadGuest && c.retiringRoom == "") {
+			m.mu.Unlock()
+			return nil
+		}
+		oldRoom := c.session.LiveKitRoom
+		tenantID := c.session.TenantID
+		if !matchedRetire && c.retiringRoom == "" && oldRoom != "" && m.livekit != nil && queuedRoom != oldRoom {
+			m.mu.Unlock()
+			if m.chatStore != nil {
+				if err := m.chatStore.QueueCallEviction(ctx, store.CallEviction{
+					TenantID:    tenantID,
+					LiveKitRoom: oldRoom,
+				}); err != nil {
+					return err
+				}
+			}
+			queuedRoom = oldRoom
+			continue
+		}
+
+		for pid, p := range c.peers {
+			if !p.IsGuest {
+				continue
+			}
+			delete(c.peers, pid)
+			if rooms := m.userCalls[p.UserID]; rooms != nil {
+				delete(rooms, roomID)
+				if len(rooms) == 0 {
+					delete(m.userCalls, p.UserID)
+				}
+			}
+		}
+		c.hadGuest = false
+
+		if len(c.peers) == 0 {
+			c.retiringRoom = ""
+			c.stopStepDownLocked()
+			delete(m.calls, roomID)
+			endPayload := m.buildStateLocked(c, false)
+			sessionID := c.session.ID
+			m.mu.Unlock()
+
+			if m.chatStore != nil {
+				_ = m.chatStore.EndCallSession(ctx, tenantID, sessionID, time.Now().UTC().UnixMilli())
+			}
+			m.broadcastState(ctx, roomID, endPayload)
+			return nil
+		}
+
+		needsUpdate := false
+		if c.retiringRoom == "" && oldRoom != "" && m.livekit != nil {
+			c.stopStepDownLocked()
+			if c.session.Mode == store.CallModeSFULiveKit {
+				c.session.Epoch++
+				c.session.LiveKitRoom = mediaRoom(c.session)
+				c.retiringRoom = oldRoom
+			} else {
+				c.session.LiveKitRoom = ""
+				needsUpdate = true
+			}
+		}
+		retiringRoom := c.retiringRoom
+		sessionCopy := c.session
+		statePayload := m.buildStateLocked(c, true)
+		if retiringRoom == "" {
+			m.maybeScheduleStepDownLocked(roomID, c)
+		}
+		m.mu.Unlock()
+
+		if retiringRoom != "" {
+			if m.chatStore != nil {
+				if err := m.chatStore.UpdateCallSession(ctx, &sessionCopy); err != nil {
+					return err
+				}
+			}
+			if err := m.livekit.CreateRoom(ctx, sessionCopy.LiveKitRoom, roomID); err != nil {
+				// A timed-out create must not defer guest removal. Keep the queue
+				// entry until setup succeeds and the drain confirms retirement.
+				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+				defer cancel()
+				return errors.Join(err, m.livekit.DeleteRoom(cleanup, retiringRoom))
+			}
+			m.mu.Lock()
+			cur := m.calls[roomID]
+			if cur == nil || cur.session.ID != sessionCopy.ID || cur.session.Epoch != sessionCopy.Epoch {
+				m.mu.Unlock()
+				return nil
+			}
+			cur.retiringRoom = ""
+			m.maybeScheduleStepDownLocked(roomID, cur)
+			statePayload = m.buildStateLocked(cur, true)
+			survivors := make([]*callPeer, 0, len(cur.peers))
+			for _, p := range cur.peers {
+				if !p.IsGuest {
+					cp := *p
+					survivors = append(survivors, &cp)
+				}
+			}
+			m.mu.Unlock()
+
+			m.broadcastState(ctx, roomID, statePayload)
+			m.sendMigrations(ctx, roomID, sessionCopy, "guest_revoked", statePayload.Peers, survivors)
+			return nil
+		}
+
+		if needsUpdate && m.chatStore != nil {
+			if err := m.chatStore.UpdateCallSession(ctx, &sessionCopy); err != nil {
+				return err
+			}
+		}
+		m.broadcastState(ctx, roomID, statePayload)
+		return nil
+	}
+}
+
 // SetUserCheck registers the account check ReconcileTenants applies to member peers.
 func (m *CallManager) SetUserCheck(fn func(ctx context.Context, userID string) (bool, error)) {
 	m.userActive = fn
@@ -545,10 +790,26 @@ func (m *CallManager) ReconcileTenants(ctx context.Context) {
 		tenants[c.session.TenantID] = struct{}{}
 	}
 	m.mu.Unlock()
+	var failedEviction bool
 	for tenantID := range tenants {
 		tenant, err := m.chatStore.GetTenant(ctx, tenantID)
 		if err == nil && tenant.Status != store.TenantStatusActive {
 			m.RevokeTenant(ctx, tenantID)
+		} else if err == nil && !tenant.AllowMeetingGuests {
+			if err := m.RevokeTenantGuests(ctx, tenantID); err != nil {
+				failedEviction = true
+				log.Printf("[CALL] guest SFU eviction remains pending")
+			}
+		} else if err == nil {
+			if err := m.DrainPendingGuestCleanup(ctx, tenantID); err != nil {
+				failedEviction = true
+				log.Printf("[CALL] SFU cleanup remains pending")
+			}
+		}
+	}
+	if !failedEviction && m.livekit != nil && m.chatStore != nil {
+		if err := m.DrainCleanup(ctx, "", ""); err != nil {
+			log.Printf("[CALL] SFU cleanup remains pending")
 		}
 	}
 }
@@ -573,12 +834,15 @@ func (m *CallManager) reconcileUsers(ctx context.Context) {
 	}
 }
 
-func (m *CallManager) tenantStillActive(ctx context.Context, tenantID string) bool {
+func (m *CallManager) tenantAllowsJoin(ctx context.Context, tenantID string, isGuest bool) bool {
 	tenant, err := m.chatStore.GetTenant(ctx, tenantID)
 	if errors.Is(err, store.ErrNotFound) {
-		return true // unit tests without a tenant row, as above
+		return !isGuest // unit tests without a tenant row, as above; guests stay fail-closed
 	}
-	return err == nil && tenant.Status == store.TenantStatusActive
+	if err != nil || tenant.Status != store.TenantStatusActive {
+		return false
+	}
+	return !isGuest || tenant.AllowMeetingGuests
 }
 
 // Leave removes userID from the active call in roomID, ending the call if empty or
@@ -588,76 +852,130 @@ func (m *CallManager) Leave(ctx context.Context, roomID, userID string) {
 		_ = m.leaveOwned(ctx, roomID, userID, "", false)
 		return
 	}
-	m.leavePeer(ctx, roomID, userID, nil)
+	_ = m.leaveSingle(ctx, roomID, userID, nil)
 }
 
-// leavePeer is single mode's Leave; with only set it removes that exact peer and nothing if
-// a newer join replaced it.
-func (m *CallManager) leavePeer(ctx context.Context, roomID, userID string, only *callPeer) {
-	m.mu.Lock()
-	c := m.calls[roomID]
-	if c == nil {
-		m.mu.Unlock()
-		return
-	}
-
-	var removedPeer *callPeer
-	for pid, p := range c.peers {
-		if p.UserID == userID && (only == nil || p == only) {
-			removedPeer = p
-			delete(c.peers, pid)
-			break
+// leaveSingle removes userID from a single-tenant call. When the call uses LiveKit, the
+// participant eviction is durably persisted in pending_call_evictions before removing the
+// peer from memory so a LiveKit failure remains retryable (and cleared once confirmed).
+// A failed ring answer sets only so a newer join keeps its seat.
+func (m *CallManager) leaveSingle(ctx context.Context, roomID, userID string, only *callPeer) error {
+	drainNow := true
+	var queued *store.CallEviction
+	for {
+		m.mu.Lock()
+		c := m.calls[roomID]
+		if c == nil {
+			m.mu.Unlock()
+			return nil
 		}
-	}
-	if only != nil && removedPeer == nil {
-		m.mu.Unlock()
-		return
-	}
-	if rooms := m.userCalls[userID]; rooms != nil {
-		delete(rooms, roomID)
-		if len(rooms) == 0 {
-			delete(m.userCalls, userID)
-		}
-	}
-	if removedPeer == nil {
-		m.mu.Unlock()
-		return
-	}
 
-	lkRoom := c.session.LiveKitRoom
-	if len(c.peers) == 0 {
-		c.stopStepDownLocked()
-		delete(m.calls, roomID)
-		endPayload := m.buildStateLocked(c, false)
-		sessionID := c.session.ID
+		var target *callPeer
+		for _, p := range c.peers {
+			if p.UserID == userID {
+				target = p
+				break
+			}
+		}
+		if only != nil && target != only {
+			m.mu.Unlock()
+			return nil
+		}
+		if target == nil {
+			if rooms := m.userCalls[userID]; rooms != nil {
+				delete(rooms, roomID)
+				if len(rooms) == 0 {
+					delete(m.userCalls, userID)
+				}
+			}
+			m.mu.Unlock()
+			return nil
+		}
+
+		lkRoom := c.session.LiveKitRoom
 		tenantID := c.session.TenantID
+		peerID := target.PeerID
+		needQueue := lkRoom != "" && m.livekit != nil &&
+			(queued == nil || queued.LiveKitRoom != lkRoom || queued.PeerID != peerID || queued.TenantID != tenantID)
+		if needQueue {
+			m.mu.Unlock()
+			ev := store.CallEviction{
+				TenantID:    tenantID,
+				LiveKitRoom: lkRoom,
+				PeerID:      peerID,
+				UserID:      userID,
+			}
+			if m.chatStore != nil {
+				if err := m.chatStore.QueueCallEviction(ctx, ev); err != nil {
+					if rmErr := m.livekit.RemoveParticipant(ctx, lkRoom, peerID); rmErr != nil {
+						return errors.Join(err, rmErr)
+					}
+					queued = &ev
+					drainNow = false
+					continue
+				}
+			}
+			queued = &ev
+			continue
+		}
+
+		delete(c.peers, peerID)
+		if rooms := m.userCalls[userID]; rooms != nil {
+			delete(rooms, roomID)
+			if len(rooms) == 0 {
+				delete(m.userCalls, userID)
+			}
+		}
+
+		if len(c.peers) == 0 {
+			c.stopStepDownLocked()
+			delete(m.calls, roomID)
+			endPayload := m.buildStateLocked(c, false)
+			sessionID := c.session.ID
+			m.mu.Unlock()
+
+			if m.chatStore != nil {
+				_ = m.chatStore.EndCallSession(ctx, tenantID, sessionID, time.Now().UTC().UnixMilli())
+			}
+			var rmErr error
+			if drainNow && queued != nil {
+				rmErr = m.evictSingleParticipant(ctx, *queued)
+			}
+			m.broadcastState(ctx, roomID, endPayload)
+			return rmErr
+		}
+
+		// Re-evaluate whether SFU can step down to P2P after the hysteresis delay.
+		m.maybeScheduleStepDownLocked(roomID, c)
+		statePayload := m.buildStateLocked(c, true)
+		sessionCopy := c.session
 		m.mu.Unlock()
 
-		_ = m.chatStore.EndCallSession(ctx, tenantID, sessionID, time.Now().UTC().UnixMilli())
-		if lkRoom != "" && m.livekit != nil {
-			_ = m.livekit.RemoveParticipant(ctx, lkRoom, removedPeer.PeerID)
+		if userID == sessionCopy.StartedBy {
+			if err := m.chatStore.CancelCallRings(ctx, &sessionCopy, userID); err != nil {
+				log.Printf("[CALL] cancelling rings of call %s failed", sessionCopy.ID)
+			}
 		}
-		m.broadcastState(ctx, roomID, endPayload)
-		return
-	}
-
-	// Re-evaluate whether SFU can step down to P2P after the hysteresis delay.
-	m.maybeScheduleStepDownLocked(roomID, c)
-	statePayload := m.buildStateLocked(c, true)
-	sessionCopy := c.session
-	m.mu.Unlock()
-
-	if userID == sessionCopy.StartedBy {
-		// The caller left: nobody is rung into a call without them.
-		if err := m.chatStore.CancelCallRings(ctx, &sessionCopy, userID); err != nil {
-			log.Printf("[CALL] cancelling rings of call %s failed", sessionCopy.ID)
+		var rmErr error
+		if drainNow && queued != nil {
+			rmErr = m.evictSingleParticipant(ctx, *queued)
 		}
+		m.broadcastState(ctx, roomID, statePayload)
+		return rmErr
 	}
+}
 
-	if lkRoom != "" && m.livekit != nil {
-		_ = m.livekit.RemoveParticipant(ctx, lkRoom, removedPeer.PeerID)
+func (m *CallManager) evictSingleParticipant(ctx context.Context, ev store.CallEviction) error {
+	if m.livekit == nil || ev.LiveKitRoom == "" {
+		return nil
 	}
-	m.broadcastState(ctx, roomID, statePayload)
+	if err := m.livekit.RemoveParticipant(ctx, ev.LiveKitRoom, ev.PeerID); err != nil {
+		return err
+	}
+	if m.chatStore != nil {
+		return m.chatStore.ClearCallEviction(ctx, ev)
+	}
+	return nil
 }
 
 // ForceEscalate escalates the active call in roomID to LiveKit SFU (e.g. ICE failure or

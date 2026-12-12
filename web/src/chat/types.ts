@@ -37,6 +37,7 @@ export interface ChatTenant {
   p2p_max_video: number;
   p2p_max_audio: number;
   guest_force_sfu: boolean;
+  allow_meeting_guests: boolean;
 }
 
 export interface ChatRoom {
@@ -246,9 +247,19 @@ export interface MediaPolicyConfig {
   p2p_max_video: number;
   p2p_max_audio: number;
   guest_force_sfu: boolean;
+  allow_meeting_guests: boolean;
+}
+
+export interface AdminMediaPolicyOrg {
+  id: string;
+  display_name: string;
+  status: string;
+  allow_meeting_guests: boolean;
 }
 
 export interface AdminMediaPolicyResponse {
+  tenant_id?: string;
+  orgs?: AdminMediaPolicyOrg[];
   policy: MediaPolicyConfig;
   rtc: {
     sfu_available: boolean;
@@ -363,6 +374,7 @@ export function parseTenant(v: unknown): ChatTenant {
     p2p_max_video: opt(o.p2p_max_video, count) ?? 2,
     p2p_max_audio: opt(o.p2p_max_audio, count) ?? 4,
     guest_force_sfu: opt(o.guest_force_sfu, bool) ?? true,
+    allow_meeting_guests: opt(o.allow_meeting_guests, bool) ?? false,
   };
 }
 
@@ -585,12 +597,27 @@ export function parseAdminMediaPolicy(v: unknown): AdminMediaPolicyResponse {
   const p = obj(o.policy);
   const r = obj(o.rtc);
   const st = obj(o.stats);
+  const orgs =
+    o.orgs !== undefined
+      ? arr(o.orgs).map((entry) => {
+          const item = obj(entry);
+          return {
+            id: str(item.id, 128),
+            display_name: opt(item.display_name, (s) => str(s, 255)) ?? '',
+            status: opt(item.status, (s) => str(s, 32)) ?? 'active',
+            allow_meeting_guests: opt(item.allow_meeting_guests, bool) ?? false,
+          };
+        })
+      : undefined;
   return {
+    tenant_id: opt(o.tenant_id, (s) => str(s, 128)),
+    orgs,
     policy: {
       p2p_policy: oneOf(p.p2p_policy, ['hybrid', 'sfu_only'] as const),
       p2p_max_video: count(p.p2p_max_video),
       p2p_max_audio: count(p.p2p_max_audio),
       guest_force_sfu: bool(p.guest_force_sfu),
+      allow_meeting_guests: opt(p.allow_meeting_guests, bool) ?? false,
     },
     rtc: {
       sfu_available: opt(r.sfu_available, bool) ?? false,

@@ -139,6 +139,9 @@ func TestReplicasShareGuestSessions(t *testing.T) {
 	t.Parallel()
 	a, b, st, _ := newReplicas(t, withKyCalendar)
 	host, hostTok := createOrgUser(t, st, "usr_rep_host", "rephost", "user", replicaOrgA)
+	if _, _, err := st.Chat().SetTenantAllowMeetingGuests(context.Background(), replicaOrgA, true); err != nil {
+		t.Fatal(err)
+	}
 	m := putMeeting(t, a, "shared-1", replicaOrgA, host.SSOSubject)
 	guestID, secret := guestKnock(t, a, m.token)
 
@@ -182,6 +185,11 @@ func TestTwoOrgsShareAMeetingIDButNothingElse(t *testing.T) {
 	a, b, st, _ := newReplicas(t, withKyCalendar)
 	hostA, tokA := createOrgUser(t, st, "usr_rep_ha", "repha", "user", replicaOrgA)
 	hostB, tokB := createOrgUser(t, st, "usr_rep_hb", "rephb", "user", replicaOrgB)
+	for _, org := range []string{replicaOrgA, replicaOrgB} {
+		if _, _, err := st.Chat().SetTenantAllowMeetingGuests(context.Background(), org, true); err != nil {
+			t.Fatal(err)
+		}
+	}
 	ma := putMeeting(t, a, "same-id", replicaOrgA, hostA.SSOSubject)
 	mb := putMeeting(t, b, "same-id", replicaOrgB, hostB.SSOSubject)
 	if ma.roomID == mb.roomID || ma.token == mb.token {

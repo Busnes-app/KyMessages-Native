@@ -89,7 +89,7 @@ func (g *GuestSessionStore) create(ctx context.Context, secret string, sess Gues
 		return nil, err
 	}
 	var current int
-	if err := tx.QueryRowContext(ctx, g.s.rebind(`SELECT 1 FROM meeting_guests i JOIN meetings m ON m.tenant_id=i.tenant_id AND m.id=i.meeting_id JOIN rooms r ON r.tenant_id=m.tenant_id AND r.id=m.room_id WHERE i.tenant_id=? AND i.meeting_id=? AND i.guest_key=? AND i.token_hash=? AND i.revoked_at IS NULL AND m.room_id=? AND m.closed_at IS NULL AND r.closed_at IS NULL AND `+g.s.meetingWindowSQL("m")), sess.TenantID, sess.MeetingID, sess.GuestKey, sess.InviteHash, sess.RoomID).Scan(&current); err != nil {
+	if err := tx.QueryRowContext(ctx, g.s.rebind(`SELECT 1 FROM meeting_guests i JOIN meetings m ON m.tenant_id=i.tenant_id AND m.id=i.meeting_id JOIN rooms r ON r.tenant_id=m.tenant_id AND r.id=m.room_id JOIN tenants t ON t.id=i.tenant_id WHERE i.tenant_id=? AND i.meeting_id=? AND i.guest_key=? AND i.token_hash=? AND i.revoked_at IS NULL AND m.room_id=? AND m.closed_at IS NULL AND r.closed_at IS NULL AND t.allow_meeting_guests=1 AND `+g.s.meetingWindowSQL("m")), sess.TenantID, sess.MeetingID, sess.GuestKey, sess.InviteHash, sess.RoomID).Scan(&current); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -218,8 +218,8 @@ func (g *GuestSessionStore) DeleteKey(ctx context.Context, tenantID, meetingID, 
 // alias is a fixed internal SQL identifier. Invitation binding and scheduling are checked
 // against the primary, independently of whether a revocation notification was delivered.
 func (s *SQLStore) liveGuestInviteSQL(alias string) string {
-	return `EXISTS(SELECT 1 FROM meeting_guests i JOIN meetings m ON m.tenant_id=i.tenant_id AND m.id=i.meeting_id JOIN rooms r ON r.tenant_id=m.tenant_id AND r.id=m.room_id
- WHERE i.tenant_id=` + alias + `.tenant_id AND i.meeting_id=` + alias + `.meeting_id AND i.guest_key=` + alias + `.guest_key AND i.token_hash=` + alias + `.invite_hash AND i.revoked_at IS NULL AND m.room_id=` + alias + `.room_id AND m.closed_at IS NULL AND r.closed_at IS NULL
+	return `EXISTS(SELECT 1 FROM meeting_guests i JOIN meetings m ON m.tenant_id=i.tenant_id AND m.id=i.meeting_id JOIN rooms r ON r.tenant_id=m.tenant_id AND r.id=m.room_id JOIN tenants t ON t.id=i.tenant_id
+ WHERE i.tenant_id=` + alias + `.tenant_id AND i.meeting_id=` + alias + `.meeting_id AND i.guest_key=` + alias + `.guest_key AND i.token_hash=` + alias + `.invite_hash AND i.revoked_at IS NULL AND m.room_id=` + alias + `.room_id AND m.closed_at IS NULL AND r.closed_at IS NULL AND t.allow_meeting_guests=1
  AND ` + s.meetingWindowSQL("m") + `)`
 }
 

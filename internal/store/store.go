@@ -46,6 +46,8 @@ var (
 	ErrForbidden       = errors.New("forbidden")
 	// ErrMailboxFull: a sender's unread to-device mail for one device is at its cap.
 	ErrMailboxFull = errors.New("mailbox full")
+	// ErrMeetingGuestsOff: the org/install outside-meeting-guest switch is off.
+	ErrMeetingGuestsOff = errors.New("external meeting guests are disabled")
 )
 
 // Store defines the unified storage contract implemented across SQLite, PostgreSQL, and MySQL.
@@ -535,6 +537,7 @@ type ChatStore interface {
 	QueueCallSeatRemoval(ctx context.Context, roomID, userID string) error
 	QueueTenantCallSeatRemoval(ctx context.Context, tenantID string) error
 	QueueCallRoomRemoval(ctx context.Context, tenantID, livekitRoom string) error
+	QueueCallEviction(ctx context.Context, e CallEviction) error
 	PruneCallSeats(ctx context.Context, guestLive time.Duration) error
 	PendingCallEvictions(ctx context.Context, tenantID, userID string, limit int) ([]CallEviction, error)
 	ClearCallEviction(ctx context.Context, e CallEviction) error
@@ -546,6 +549,7 @@ type ChatStore interface {
 	CreateTenant(ctx context.Context, t *Tenant) error
 	EnsureTenant(ctx context.Context, tenantID string) (*Tenant, error)
 	GetTenant(ctx context.Context, tenantID string) (*Tenant, error)
+	ListTenants(ctx context.Context) ([]*Tenant, error)
 	SetTenantDisplayName(ctx context.Context, tenantID, displayName string) error
 	SetTenantStatus(ctx context.Context, tenantID, status string) error
 	ApplyTenantLifecycle(ctx context.Context, tenantID, status string, revision int64) (bool, error)
@@ -553,6 +557,8 @@ type ChatStore interface {
 	// OrgIDs lists every org ID the database binds: account org_ids and non-default tenants.
 	OrgIDs(ctx context.Context) ([]string, error)
 	UpdateTenantMediaPolicy(ctx context.Context, tenantID, policy string, maxVideo, maxAudio int, guestForceSFU bool) (*Tenant, error)
+	UpdateTenantPolicy(ctx context.Context, tenantID, policy string, maxVideo, maxAudio int, guestForceSFU bool, allowMeetingGuests *bool) (*Tenant, []string, error)
+	SetTenantAllowMeetingGuests(ctx context.Context, tenantID string, allow bool) (*Tenant, []string, error)
 
 	// Rooms & Membership
 	CreateRoom(ctx context.Context, r *Room, initialMemberIDs []string) error

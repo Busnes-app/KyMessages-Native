@@ -64,6 +64,9 @@ func TestCellsRefuseAnotherCellsOrgOnEveryWayIn(t *testing.T) {
 	if err := st.Agents().CreateAgent(ctx, &store.Agent{ID: "agt_cell", UserID: "usr_cell_bot", Username: "cell_bot", OwnerUserID: bob.ID, TokenHash: crypto.SHA256Hex([]byte(botTok)), TokenState: store.AgentTokenActive, CreatedBy: bob.ID, CreatedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
+	if _, _, err := st.Chat().SetTenantAllowMeetingGuests(ctx, replicaOrgB, true); err != nil {
+		t.Fatal(err)
+	}
 	room := roomOf(t, doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms", bobTok, map[string]any{"kind": store.RoomKindChannel, "name": "cell"}, nil))
 	link := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+room+"/meeting/guest-link", bobTok, nil, nil)
 	var guest struct {

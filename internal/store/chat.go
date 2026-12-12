@@ -75,11 +75,11 @@ func (c *chatStore) CreateTenant(ctx context.Context, t *Tenant) error {
 		t.CreatedAt = nowMilli()
 	}
 	q := c.store.rebind(`
-		INSERT INTO tenants (id, slug, display_name, plan, status, p2p_policy, p2p_max_video, p2p_max_audio, guest_force_sfu, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		INSERT INTO tenants (id, slug, display_name, plan, status, p2p_policy, p2p_max_video, p2p_max_audio, guest_force_sfu, allow_meeting_guests, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	_, err := c.store.db.ExecContext(ctx, q,
 		t.ID, t.Slug, t.DisplayName, t.Plan, t.Status, t.P2PPolicy,
-		t.P2PMaxVideo, t.P2PMaxAudio, boolToInt(t.GuestForceSFU), t.CreatedAt,
+		t.P2PMaxVideo, t.P2PMaxAudio, boolToInt(t.GuestForceSFU), boolToInt(t.AllowMeetingGuests), t.CreatedAt,
 	)
 	return uniqueError(err)
 }
@@ -117,14 +117,14 @@ func (c *chatStore) GetTenant(ctx context.Context, tenantID string) (*Tenant, er
 	q := c.store.rebind(`
 		SELECT id, slug, display_name, plan,
  CASE WHEN status = 'active' AND (EXISTS (SELECT 1 FROM tenant_pending_revocations p WHERE p.tenant_id = tenants.id) OR (EXISTS (SELECT 1 FROM server_settings WHERE key = 'tenancy.mode' AND value = 'multi') AND NOT ` + directoryReadySQL + `)) THEN 'suspended' ELSE status END,
- p2p_policy, p2p_max_video, p2p_max_audio, guest_force_sfu, created_at, ` + directoryReadySQL + `
+ p2p_policy, p2p_max_video, p2p_max_audio, guest_force_sfu, allow_meeting_guests, created_at, ` + directoryReadySQL + `
 		FROM tenants WHERE id = ?`)
 	var t Tenant
-	var guestForce int
+	var guestForce, allowGuests int
 	// Tenant status gates access, so it is read from the primary, never a lagging replica.
 	err := c.store.db.QueryRowContext(ctx, q, tenantID).Scan(
 		&t.ID, &t.Slug, &t.DisplayName, &t.Plan, &t.Status, &t.P2PPolicy,
-		&t.P2PMaxVideo, &t.P2PMaxAudio, &guestForce, &t.CreatedAt, &t.DirectoryReady,
+		&t.P2PMaxVideo, &t.P2PMaxAudio, &guestForce, &allowGuests, &t.CreatedAt, &t.DirectoryReady,
 	)
 	if errorsIs(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -136,7 +136,39 @@ func (c *chatStore) GetTenant(ctx context.Context, tenantID string) (*Tenant, er
 		t.Status = TenantStatusActive
 	}
 	t.GuestForceSFU = guestForce != 0
+	t.AllowMeetingGuests = allowGuests != 0
 	return &t, nil
+}
+
+func (c *chatStore) ListTenants(ctx context.Context) ([]*Tenant, error) {
+	q := `
+		SELECT id, slug, display_name, plan,
+ CASE WHEN status = 'active' AND (EXISTS (SELECT 1 FROM tenant_pending_revocations p WHERE p.tenant_id = tenants.id) OR (EXISTS (SELECT 1 FROM server_settings WHERE key = 'tenancy.mode' AND value = 'multi') AND NOT ` + directoryReadySQL + `)) THEN 'suspended' ELSE status END,
+ p2p_policy, p2p_max_video, p2p_max_audio, guest_force_sfu, allow_meeting_guests, created_at, ` + directoryReadySQL + `
+		FROM tenants WHERE status <> 'deleted' ORDER BY id ASC`
+	rows, err := c.store.db.QueryContext(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]*Tenant, 0)
+	for rows.Next() {
+		var t Tenant
+		var guestForce, allowGuests int
+		if err := rows.Scan(
+			&t.ID, &t.Slug, &t.DisplayName, &t.Plan, &t.Status, &t.P2PPolicy,
+			&t.P2PMaxVideo, &t.P2PMaxAudio, &guestForce, &allowGuests, &t.CreatedAt, &t.DirectoryReady,
+		); err != nil {
+			return nil, err
+		}
+		if t.Status == "" {
+			t.Status = TenantStatusActive
+		}
+		t.GuestForceSFU = guestForce != 0
+		t.AllowMeetingGuests = allowGuests != 0
+		out = append(out, &t)
+	}
+	return out, rows.Err()
 }
 
 func (c *chatStore) SetTenantDisplayName(ctx context.Context, tenantID, displayName string) error {

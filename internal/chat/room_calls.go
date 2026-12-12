@@ -191,7 +191,7 @@ func (m *CallManager) joinOwned(ctx context.Context, req JoinCallRequest) (respo
 		return nil, err
 	}
 	tenant, err := m.chatStore.GetTenant(ctx, req.TenantID)
-	if err != nil || tenant.Status != store.TenantStatusActive {
+	if err != nil || tenant.Status != store.TenantStatusActive || (req.IsGuest && !tenant.AllowMeetingGuests) {
 		return nil, ErrTenantInactive
 	}
 	m.mu.Lock()
@@ -768,6 +768,5 @@ func (m *CallManager) LeaveCall(ctx context.Context, room, user string) error {
 	if m.routing != nil {
 		return m.leaveOwned(ctx, room, user, "", false)
 	}
-	m.Leave(ctx, room, user)
-	return nil
+	return m.leaveSingle(ctx, room, user, nil)
 }
