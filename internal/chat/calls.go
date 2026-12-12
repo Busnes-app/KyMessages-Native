@@ -404,7 +404,7 @@ func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallR
 		// Admitted: now answer, which stops the user's other devices. A ring that ended
 		// meanwhile takes the seat back out.
 		if _, err := m.chatStore.AnswerRing(ctx, m.ringAnswer(req), m.ringSeats); err != nil {
-			m.Leave(ctx, req.RoomID, req.UserID)
+			m.leavePeer(ctx, req.RoomID, req.UserID, peer) // never a newer join's seat
 			return nil, err
 		}
 		m.revealPeer(peer)
@@ -588,6 +588,12 @@ func (m *CallManager) Leave(ctx context.Context, roomID, userID string) {
 		_ = m.leaveOwned(ctx, roomID, userID, "", false)
 		return
 	}
+	m.leavePeer(ctx, roomID, userID, nil)
+}
+
+// leavePeer is single mode's Leave; with only set it removes that exact peer and nothing if
+// a newer join replaced it.
+func (m *CallManager) leavePeer(ctx context.Context, roomID, userID string, only *callPeer) {
 	m.mu.Lock()
 	c := m.calls[roomID]
 	if c == nil {
@@ -597,11 +603,15 @@ func (m *CallManager) Leave(ctx context.Context, roomID, userID string) {
 
 	var removedPeer *callPeer
 	for pid, p := range c.peers {
-		if p.UserID == userID {
+		if p.UserID == userID && (only == nil || p == only) {
 			removedPeer = p
 			delete(c.peers, pid)
 			break
 		}
+	}
+	if only != nil && removedPeer == nil {
+		m.mu.Unlock()
+		return
 	}
 	if rooms := m.userCalls[userID]; rooms != nil {
 		delete(rooms, roomID)

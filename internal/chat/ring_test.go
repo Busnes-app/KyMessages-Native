@@ -364,3 +364,47 @@ func TestRingPlainJoinSurvivesGuardBeforeAnswer(t *testing.T) {
 		t.Fatal("the joined peer is hidden from ring checks")
 	}
 }
+
+// rejoinThenFail joins the same user again (a newer join replaces the answering peer) and
+// then fails the answer.
+type rejoinThenFail struct {
+	store.ChatStore
+	rejoin func()
+}
+
+var errAnswerInjected = errors.New("injected answer failure")
+
+func (s *rejoinThenFail) AnswerRing(ctx context.Context, a store.RingAnswer, seats store.RingSeats) (store.RingJoin, error) {
+	s.rejoin()
+	return store.RingJoin{}, errAnswerInjected
+}
+
+// A failed answer takes back only its own seat: a newer join of the same user that replaced
+// it in the meantime stays in the call.
+func TestRingFailedAnswerKeepsNewerJoin(t *testing.T) {
+	t.Parallel()
+	f := newRingFixture(t, map[string]string{"alice": "user", "bob": "user"})
+	wrapped := &rejoinThenFail{ChatStore: f.st.Chat()}
+	f.m = NewCallManager(wrapped, nil, fakeLiveKitClient(t), nil)
+	g, err := f.join("alice", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ring := f.rings(`call_generation = ? AND target_user_id = 'bob'`, g.CallID)
+	if len(ring) != 1 {
+		t.Fatalf("rings: %v", ring)
+	}
+	var newer *JoinCallResponse
+	wrapped.rejoin = func() {
+		if newer, err = f.join("bob", "", false); err != nil {
+			t.Error(err)
+		}
+	}
+	if _, err := f.join("bob", ring[0], false); !errors.Is(err, errAnswerInjected) {
+		t.Fatalf("answer: %v", err)
+	}
+	st := f.m.GetState(f.room)
+	if st == nil || newer == nil || len(st.Peers) != 2 {
+		t.Fatalf("the newer join was removed: %+v", st)
+	}
+}
