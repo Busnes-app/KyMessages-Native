@@ -487,8 +487,9 @@ func (c *chatStore) AddRoomMember(ctx context.Context, m *RoomMember) error {
 	if _, err := c.GetRoom(ctx, m.TenantID, m.RoomID); err != nil {
 		return err
 	}
-	// Lock the qualifying membership until insertion, so a concurrent channel
-	// removal either includes this grant in its cascade or wins before it.
+	// SQLite serializes this write. PostgreSQL holds the source and owner
+	// memberships through insertion. A concurrent DELETE either wins first
+	// or waits and includes this grant in its cascade.
 	lock := ""
 	if c.store.driver == "postgres" {
 		lock = " FOR KEY SHARE"
@@ -498,10 +499,13 @@ func (c *chatStore) AddRoomMember(ctx context.Context, m *RoomMember) error {
 		SELECT ?, ?, ?, ?, ?, ?, ?
 		WHERE NOT EXISTS (SELECT 1 FROM meetings m WHERE m.tenant_id = ? AND m.room_id = ?
 			AND m.source_room_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM room_members src
-				WHERE src.tenant_id = m.tenant_id AND src.room_id = m.source_room_id AND src.user_id = ?` + lock + `))`)
+				WHERE src.tenant_id = m.tenant_id AND src.room_id = m.source_room_id AND src.user_id = ?` + lock + `))
+		AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.user_id = ?
+			AND NOT EXISTS (SELECT 1 FROM room_members owner
+				WHERE owner.tenant_id = ? AND owner.room_id = ? AND owner.user_id = a.owner_user_id` + lock + `))`)
 	res, err := c.store.db.ExecContext(ctx, q,
 		m.TenantID, m.RoomID, m.UserID, m.Role, m.LastReadSeq, m.NotifyMode, m.JoinedAt,
-		m.TenantID, m.RoomID, m.UserID)
+		m.TenantID, m.RoomID, m.UserID, m.UserID, m.TenantID, m.RoomID)
 	return oneRow(res, uniqueError(err))
 }
 
@@ -549,10 +553,11 @@ func (c *chatStore) RemoveRoomMemberWithBots(ctx context.Context, tenantID, room
 
 func (c *chatStore) removeRoomMemberTx(ctx context.Context, tx *sql.Tx, tenantID, roomID, userID string) (RoomDeparture, error) {
 	// Serializes concurrent removals, so two moderators leaving at once cannot both
-	// see the other one stay.
+	// see the other one stay. Allow foreign-key checks on concurrent inserts
+	// while waiting for a membership lock held by AddRoomMember.
 	if c.store.driver == "postgres" {
 		var id string
-		err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT id FROM rooms WHERE tenant_id = ? AND id = ? FOR UPDATE`), tenantID, roomID).Scan(&id)
+		err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT id FROM rooms WHERE tenant_id = ? AND id = ? FOR NO KEY UPDATE`), tenantID, roomID).Scan(&id)
 		if errorsIs(err, sql.ErrNoRows) {
 			return RoomDeparture{}, ErrNotFound
 		}

@@ -3,6 +3,7 @@ package api_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/syncauth"
+	"github.com/Busnes-app/ky_server_base/internal/api"
 	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/store"
 	"github.com/coder/websocket"
@@ -24,7 +26,7 @@ func TestAuditH13BotRemovedWithOwner(t *testing.T) {
 	startChatBus(t, srv)
 	defer srv.CloseChat()
 
-	alice, aliceTok := createChatTestUser(t, st, "u_h13_alice", "h13alice", "user")
+	alice, _ := createChatTestUser(t, st, "u_h13_alice", "h13alice", "user")
 	bob, bobTok := createChatTestUser(t, st, "u_h13_bob", "h13bob", "user")
 	botTok := createChatTestBot(t, st, "bot_h13_helper", "agent-h13", alice.ID)
 
@@ -79,18 +81,15 @@ func TestAuditH13BotRemovedWithOwner(t *testing.T) {
 	}, nil); rec.Code != http.StatusForbidden {
 		t.Fatalf("H-13: non-owner DM with bot = %d %s, want 403", rec.Code, rec.Body.String())
 	}
-	// Defense-in-depth: even if a stale room_members row exists without the owner, bot access is refused.
-	if err := st.Chat().AddRoomMember(context.Background(), &store.RoomMember{
-		TenantID: store.DefaultTenantID, RoomID: roomID, UserID: "bot_h13_helper", Role: store.RoomRoleMember,
-	}); err != nil {
-		t.Fatalf("seed stale bot membership: %v", err)
+	// Seed an old room with a stale grant independently of AddRoomMember.
+	stale := &store.Room{Kind: store.RoomKindChannel, CreatedBy: bob.ID}
+	if err := st.Chat().CreateRoom(t.Context(), stale, []string{"bot_h13_helper"}); err != nil {
+		t.Fatal(err)
 	}
-	rec = doBearerJSON(t, srv, http.MethodGet, "/api/v1/rooms/"+roomID+"/messages", botTok, nil, nil)
+	rec = doBearerJSON(t, srv, http.MethodGet, "/api/v1/rooms/"+stale.ID+"/messages", botTok, nil, nil)
 	if rec.Code == http.StatusOK {
 		t.Fatalf("H-13 defense-in-depth: bot read room without owner membership: %d %s", rec.Code, rec.Body.String())
 	}
-	_ = aliceTok
-	_ = bob
 }
 
 // H-14: Guest-link creation produces distinct keys within 1s (no 500 collision),
@@ -750,5 +749,54 @@ func TestGuestSocketClosesAfterMeetingWindow(t *testing.T) {
 			}
 			break
 		}
+	}
+}
+
+type beforeMemberInsert struct {
+	store.ChatStore
+	before func()
+}
+
+func (s beforeMemberInsert) AddRoomMember(ctx context.Context, member *store.RoomMember) error {
+	s.before()
+	return s.ChatStore.AddRoomMember(ctx, member)
+}
+
+type memberInsertStore struct {
+	store.Store
+	chat store.ChatStore
+}
+
+func (s memberInsertStore) Chat() store.ChatStore { return s.chat }
+
+func TestConcurrentBotAddAndOwnerRemoval(t *testing.T) {
+	t.Parallel()
+	srv, st, cfg := setupTestServer(t)
+	defer srv.CloseChat()
+	_, token := createChatTestUser(t, st, "moderator", "moderator", "user")
+	owner, _ := createChatTestUser(t, st, "bot-owner", "botowner", "user")
+	createChatTestBot(t, st, "bot-race", "agent-race", owner.ID)
+	room := roomOf(t, doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms", token, map[string]any{
+		"kind": store.RoomKindChannel, "name": "membership", "member_ids": []string{owner.ID},
+	}, nil))
+	path := "/api/v1/rooms/" + room + "/members"
+	// Commit the removal through a second handler after all HTTP checks,
+	// immediately before the first handler enters the real store.
+	interleaved := api.NewServer(cfg, memberInsertStore{st, beforeMemberInsert{st.Chat(), func() {
+		if r := doBearerJSON(t, srv, http.MethodDelete, path+"/"+owner.ID, token, nil, nil); r.Code != http.StatusOK {
+			t.Fatalf("remove owner: %d", r.Code)
+		}
+	}}})
+	defer interleaved.CloseChat()
+	if r := doBearerJSON(t, interleaved, http.MethodPost, path, token, map[string]string{
+		"user_id": "bot-race", "role": store.RoomRoleAdmin,
+	}, nil); r.Code != http.StatusBadRequest {
+		t.Errorf("bot add: got %d, want 400", r.Code)
+	}
+	if r := doBearerJSON(t, srv, http.MethodPost, path, token, map[string]string{"user_id": owner.ID}, nil); r.Code != http.StatusCreated {
+		t.Fatalf("owner rejoin: %d", r.Code)
+	}
+	if _, err := st.Chat().GetRoomMember(t.Context(), store.DefaultTenantID, room, "bot-race"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("bot membership after owner rejoin: got %v, want ErrNotFound", err)
 	}
 }

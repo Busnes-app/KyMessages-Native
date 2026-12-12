@@ -562,23 +562,6 @@ func (s *Server) handleChatAddMember(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, "Failed to verify user")
 		return
 	}
-	if target.Role == "bot" {
-		agent, err := s.store.Agents().GetAgentByUserID(r.Context(), target.ID)
-		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			s.writeError(w, http.StatusInternalServerError, "Failed to verify bot owner")
-			return
-		}
-		if agent != nil {
-			if _, err := s.store.Chat().GetRoomMember(r.Context(), tenantID, roomID, agent.OwnerUserID); errors.Is(err, store.ErrNotFound) {
-				s.writeError(w, http.StatusBadRequest, "Bot owner must be a member of the room")
-				return
-			} else if err != nil {
-				s.writeError(w, http.StatusInternalServerError, "Failed to verify bot owner membership")
-				return
-			}
-		}
-	}
-
 	member := &store.RoomMember{
 		TenantID: tenantID,
 		RoomID:   roomID,
@@ -587,6 +570,10 @@ func (s *Server) handleChatAddMember(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.store.Chat().AddRoomMember(r.Context(), member); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
+			if target.Role == "bot" {
+				s.writeError(w, http.StatusBadRequest, "Bot owner must be a member of the room")
+				return
+			}
 			s.writeError(w, http.StatusNotFound, "Room or channel member not found")
 			return
 		}
