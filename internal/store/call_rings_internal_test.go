@@ -1123,3 +1123,24 @@ func TestRingCallNoAnswerRecovers(t *testing.T) {
 		t.Fatal("cancelled only")
 	}
 }
+
+// A decline, claim or send guard that finds the last ring past its expiry ends it itself;
+// the next timer pass still reports the call as "No answer", once.
+func TestRingExpiryByDeclineReportsNoAnswer(t *testing.T) {
+	t.Parallel()
+	f := newRingFix(t, "usr_a", "usr_b")
+	b := f.device("usr_b")
+	f.ring()
+	id, _, _ := f.ringOf(b)
+	f.exec(`UPDATE call_rings SET expires_at = ? WHERE id = ?`, f.dbNow()-1, id)
+	if st, err := f.s.Chat().DeclineRing(f.ctx, id, b, "usr_b", ""); err != nil || st != RingExpired {
+		t.Fatalf("decline %s %v", st, err)
+	}
+	want := []NoAnswerCall{{TenantID: f.tenant, RoomID: f.room, CallID: f.call.ID}}
+	if got := f.expire(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("expired by the decline: %+v", got)
+	}
+	if got := f.expire(); len(got) != 0 {
+		t.Fatalf("reported twice: %+v", got)
+	}
+}

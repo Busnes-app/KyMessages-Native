@@ -13,6 +13,8 @@ func (c *chatStore) ringTx(ctx context.Context, fn func(tx *sql.Tx, now int64) e
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	c.store.trackNoAnswer(tx)
+	defer c.store.untrackNoAnswer(tx, false)
 	now, err := c.store.nowTx(ctx, tx)
 	if err != nil {
 		return err
@@ -24,7 +26,47 @@ func (c *chatStore) ringTx(ctx context.Context, fn func(tx *sql.Tx, now int64) e
 	if cerr := tx.Commit(); cerr != nil {
 		return cerr
 	}
+	c.store.untrackNoAnswer(tx, true)
 	return err // these two keep the ring's finalization
+}
+
+func (s *SQLStore) trackNoAnswer(tx *sql.Tx) {
+	s.noAnswerMu.Lock()
+	defer s.noAnswerMu.Unlock()
+	if s.noAnswerTxs == nil {
+		s.noAnswerTxs = map[*sql.Tx][]NoAnswerCall{}
+	}
+	s.noAnswerTxs[tx] = nil
+}
+
+// untrackNoAnswer forgets tx; committed, its reports join the queue.
+func (s *SQLStore) untrackNoAnswer(tx *sql.Tx, committed bool) {
+	s.noAnswerMu.Lock()
+	defer s.noAnswerMu.Unlock()
+	if committed {
+		s.noAnswerQueue = append(s.noAnswerQueue, s.noAnswerTxs[tx]...)
+	}
+	delete(s.noAnswerTxs, tx)
+}
+
+// recordNoAnswer keeps calls for tx when it is a tracked ring transaction; it reports
+// whether it is.
+func (s *SQLStore) recordNoAnswer(tx *sql.Tx, calls []NoAnswerCall) bool {
+	s.noAnswerMu.Lock()
+	defer s.noAnswerMu.Unlock()
+	pending, ok := s.noAnswerTxs[tx]
+	if ok {
+		s.noAnswerTxs[tx] = append(pending, calls...)
+	}
+	return ok
+}
+
+func (s *SQLStore) drainNoAnswer() []NoAnswerCall {
+	s.noAnswerMu.Lock()
+	defer s.noAnswerMu.Unlock()
+	out := s.noAnswerQueue
+	s.noAnswerQueue = nil
+	return out
 }
 
 // RingTargetJoined answers userID's rings for callID when they join it from any device
@@ -73,7 +115,7 @@ func (c *chatStore) ExpireDueRings(ctx context.Context) ([]NoAnswerCall, error) 
 	if err != nil {
 		return nil, err // nothing committed: nothing to report
 	}
-	return out, nil
+	return append(c.store.drainNoAnswer(), out...), nil
 }
 
 // CallNoAnswer reports whether callID's rings in tenantID all ended unanswered, at least one

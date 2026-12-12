@@ -318,6 +318,14 @@ func (s *SQLStore) endRingsTx(ctx context.Context, tx *sql.Tx, now int64, e ring
 		sent        bool
 	}
 	var done []ended
+	// An expiry outside the timer and the sweep (which collect gens) is recorded for the
+	// next ExpireDueRings to report.
+	var expired map[string]bool
+	gens := e.gens
+	if gens == nil && e.state == RingExpired && s.recordNoAnswer(tx, nil) {
+		expired = map[string]bool{}
+		gens = expired
+	}
 	for rows.Next() {
 		var d ended
 		var sent sql.NullInt64
@@ -327,13 +335,20 @@ func (s *SQLStore) endRingsTx(ctx context.Context, tx *sql.Tx, now int64, e ring
 			return err
 		}
 		d.sent = sent.Valid
-		if e.gens != nil {
-			e.gens[gen] = true
+		if gens != nil {
+			gens[gen] = true
 		}
 		done = append(done, d)
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return err
+	}
+	if len(expired) > 0 {
+		found, err := s.noAnswerTx(ctx, tx, expired)
+		if err != nil {
+			return err
+		}
+		s.recordNoAnswer(tx, found)
 	}
 	for _, d := range done {
 		if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE push_wakes SET wake_sealed = NULL, target_snapshot_sealed = NULL
