@@ -432,6 +432,11 @@ func (s *Server) handleCreateRoomGuestLink(w http.ResponseWriter, r *http.Reques
 			s.writeError(w, http.StatusBadRequest, "External guest links are only available in channels and meeting rooms")
 			return
 		}
+		// Drain first: during a media outage each retry would otherwise insert another link
+		// before the post-rollover drain refuses, using up the active-link cap.
+		if !s.drainGuestMedia(w, r, tenantID) {
+			return
+		}
 		rawTok, err := chat.GenerateOpaqueToken()
 		if err != nil {
 			s.writeError(w, http.StatusInternalServerError, "Failed to generate guest token")

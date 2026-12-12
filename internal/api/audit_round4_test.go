@@ -285,6 +285,25 @@ func TestChannelRolloverWaitsForMediaCleanup(t *testing.T) {
 			t.Fatalf("rollover with pending cleanup: got %d, want 503: %s", r.Code, r.Body.String())
 		}
 	}
+	// Retries during the outage must not each insert a link and use up the active-link cap.
+	for range 3 {
+		if r := doBearerJSON(t, a, http.MethodPost, path, token, nil, nil); r.Code != http.StatusServiceUnavailable {
+			t.Fatalf("retry during outage: got %d, want 503", r.Code)
+		}
+	}
+	_, _, guests, err := st.Chat().GetMeeting(ctx, replicaOrgA, issued.MeetingID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	active := 0
+	for _, g := range guests {
+		if g.RevokedAt == nil {
+			active++
+		}
+	}
+	if active > 1 {
+		t.Fatalf("outage retries left %d active links, want at most 1", active)
+	}
 	unavailable.Store(false)
 	if r := doBearerJSON(t, b, http.MethodPost, path, token, nil, nil); r.Code != http.StatusCreated {
 		t.Fatalf("retry after cleanup: got %d, want 201: %s", r.Code, r.Body.String())
