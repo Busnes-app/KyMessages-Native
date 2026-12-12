@@ -30,6 +30,16 @@ func (s *Server) RunChatBus(ctx context.Context) error {
 	return s.chatHub.Run(ctx)
 }
 
+// StartupDrainCallEvictions synchronously drains every queued SFU call eviction
+// (such as pre-upgrade guest rooms queued by migration 79) before the server begins
+// serving traffic. Returns an error if LiveKit cleanup cannot complete.
+func (s *Server) StartupDrainCallEvictions(ctx context.Context) error {
+	if s.calls == nil {
+		return nil
+	}
+	return s.calls.DrainAllCleanup(ctx)
+}
+
 // callReconcileInterval bounds how long a call seat outlives its org after a missed
 // tenant.revoked notification.
 const callReconcileInterval = 30 * time.Second

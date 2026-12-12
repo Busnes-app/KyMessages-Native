@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/api"
+	"github.com/Busnes-app/ky_server_base/internal/chat"
 	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/store"
 	"github.com/Busnes-app/ky_server_base/internal/testdb"
@@ -1737,6 +1739,187 @@ func TestMeetingGuestSwitchConcurrentDisableBlocksReenable(t *testing.T) {
 		}
 		if pending, err := st.Chat().PendingCallEvictions(ctx, replicaOrgA, "", 10); err != nil || len(pending) != 0 {
 			t.Fatalf("expected org A pending evictions drained after recovery, got %+v err=%v", pending, err)
+		}
+	})
+}
+
+// StartupDrainCallEvictions must synchronously drain every queued SFU call eviction
+// across all batches (>200 entries) before the server becomes ready, failing closed
+// when LiveKit is unavailable or returns an error.
+func TestStartupDrainsMeetingGuestEvictions(t *testing.T) {
+	t.Parallel()
+
+	t.Run("single_tenant", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+
+		// Empty queue with no LiveKit configured succeeds immediately.
+		noLK, st, cfg := setupTestServer(t)
+		defer noLK.CloseChat()
+		if err := noLK.StartupDrainCallEvictions(ctx); err != nil {
+			t.Fatalf("empty queue without LiveKit: %v", err)
+		}
+
+		const totalRooms = 205 // exceeds one 200-entry global batch
+		wantRooms := make(map[string]struct{}, totalRooms)
+		for i := range totalRooms {
+			room := fmt.Sprintf("lk_st_startup_%03d", i)
+			wantRooms[room] = struct{}{}
+			if err := st.Chat().QueueCallEviction(ctx, store.CallEviction{
+				TenantID:    store.DefaultTenantID,
+				LiveKitRoom: room,
+			}); err != nil {
+				t.Fatalf("QueueCallEviction(%s): %v", room, err)
+			}
+		}
+
+		// Non-empty queue with no LiveKit configured must fail closed.
+		if err := noLK.StartupDrainCallEvictions(ctx); !errors.Is(err, chat.ErrSFUUnavailable) {
+			t.Fatalf("pending queue without LiveKit = %v, want ErrSFUUnavailable", err)
+		}
+
+		var mu sync.Mutex
+		failDelete := true
+		deleted := make(map[string]struct{}, totalRooms)
+		lk := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/DeleteRoom") {
+				var in struct {
+					Room string `json:"room"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&in)
+				mu.Lock()
+				fail := failDelete
+				if !fail && in.Room != "" {
+					deleted[in.Room] = struct{}{}
+				}
+				mu.Unlock()
+				if fail {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+			}
+			_, _ = w.Write([]byte(`{}`))
+		}))
+		defer lk.Close()
+
+		cfg.RTC.LiveKitURL = lk.URL
+		cfg.RTC.LiveKitAPIKey = "testkey"
+		cfg.RTC.LiveKitAPISecret = "testsecret1234567890"
+		srv := api.NewServer(cfg, st)
+		defer srv.CloseChat()
+
+		if err := srv.StartupDrainCallEvictions(ctx); err == nil {
+			t.Fatal("expected StartupDrainCallEvictions to fail while LiveKit returns 503")
+		}
+		if pending, err := st.Chat().PendingCallEvictions(ctx, "", "", 200); err != nil || len(pending) != 200 {
+			t.Fatalf("expected queued evictions retained after 503, got len=%d err=%v", len(pending), err)
+		}
+
+		mu.Lock()
+		failDelete = false
+		mu.Unlock()
+		if err := srv.StartupDrainCallEvictions(ctx); err != nil {
+			t.Fatalf("StartupDrainCallEvictions with healthy LiveKit: %v", err)
+		}
+		if pending, err := st.Chat().PendingCallEvictions(ctx, "", "", 200); err != nil || len(pending) != 0 {
+			t.Fatalf("expected all queued evictions cleared, got len=%d err=%v", len(pending), err)
+		}
+		mu.Lock()
+		gotCount := len(deleted)
+		for room := range wantRooms {
+			if _, ok := deleted[room]; !ok {
+				mu.Unlock()
+				t.Fatalf("room %q was not deleted before StartupDrainCallEvictions returned", room)
+			}
+		}
+		mu.Unlock()
+		if gotCount != totalRooms {
+			t.Fatalf("deleted room count = %d, want %d", gotCount, totalRooms)
+		}
+	})
+
+	t.Run("multi_tenant", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+
+		var mu sync.Mutex
+		failDelete := true
+		deleted := make(map[string]struct{})
+		lk := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/DeleteRoom") {
+				var in struct {
+					Room string `json:"room"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&in)
+				mu.Lock()
+				fail := failDelete
+				if !fail && in.Room != "" {
+					deleted[in.Room] = struct{}{}
+				}
+				mu.Unlock()
+				if fail {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+			}
+			_, _ = w.Write([]byte(`{}`))
+		}))
+		defer lk.Close()
+
+		a, _, st, _ := newReplicas(t, func(c *config.Config) {
+			c.RTC.LiveKitURL = lk.URL
+			c.RTC.LiveKitAPIKey = "testkey"
+			c.RTC.LiveKitAPISecret = "testsecret1234567890"
+		})
+		for _, org := range []string{replicaOrgA, replicaOrgB} {
+			if _, err := st.Chat().EnsureTenant(ctx, org); err != nil {
+				t.Fatalf("EnsureTenant(%s): %v", org, err)
+			}
+		}
+
+		const totalRooms = 205
+		wantRooms := make(map[string]struct{}, totalRooms)
+		for i := range totalRooms {
+			org := replicaOrgA
+			if i%2 == 1 {
+				org = replicaOrgB
+			}
+			room := fmt.Sprintf("lk_mt_startup_%03d", i)
+			wantRooms[room] = struct{}{}
+			if err := st.Chat().QueueCallEviction(ctx, store.CallEviction{
+				TenantID:    org,
+				LiveKitRoom: room,
+				PeerID:      fmt.Sprintf("peer_%03d", i),
+				UserID:      fmt.Sprintf("guest_%03d", i),
+			}); err != nil {
+				t.Fatalf("QueueCallEviction(%s): %v", room, err)
+			}
+		}
+
+		if err := a.StartupDrainCallEvictions(ctx); err == nil {
+			t.Fatal("expected multi-tenant StartupDrainCallEvictions to fail while LiveKit returns 503")
+		}
+
+		mu.Lock()
+		failDelete = false
+		mu.Unlock()
+		if err := a.StartupDrainCallEvictions(ctx); err != nil {
+			t.Fatalf("multi-tenant StartupDrainCallEvictions with healthy LiveKit: %v", err)
+		}
+		if pending, err := st.Chat().PendingCallEvictions(ctx, "", "", 200); err != nil || len(pending) != 0 {
+			t.Fatalf("expected all multi-tenant queued evictions cleared, got len=%d err=%v", len(pending), err)
+		}
+		mu.Lock()
+		gotCount := len(deleted)
+		for room := range wantRooms {
+			if _, ok := deleted[room]; !ok {
+				mu.Unlock()
+				t.Fatalf("multi-tenant room %q was not deleted before StartupDrainCallEvictions returned", room)
+			}
+		}
+		mu.Unlock()
+		if gotCount != totalRooms {
+			t.Fatalf("multi-tenant deleted room count = %d, want %d", gotCount, totalRooms)
 		}
 	})
 }

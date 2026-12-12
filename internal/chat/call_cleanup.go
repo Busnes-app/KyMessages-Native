@@ -11,6 +11,18 @@ func (m *CallManager) SetCleanupLease(fn func(context.Context) (bool, error)) { 
 // DrainCleanup keeps failed SFU work durable. Targeted erasure/purge drains its complete
 // queue before acknowledging; the leased shared sweep takes one bounded fair batch.
 func (m *CallManager) DrainCleanup(ctx context.Context, tenantID, userID string) error {
+	return m.drainCleanup(ctx, tenantID, userID, tenantID != "" || userID != "")
+}
+
+// DrainAllCleanup synchronously drains every queued SFU call eviction across all
+// tenants before returning, failing closed if LiveKit is unavailable or any
+// retirement fails. Used during startup so migration-queued rooms are retired
+// before the server begins serving traffic.
+func (m *CallManager) DrainAllCleanup(ctx context.Context) error {
+	return m.drainCleanup(ctx, "", "", true)
+}
+
+func (m *CallManager) drainCleanup(ctx context.Context, tenantID, userID string, drainAll bool) error {
 	if m.chatStore == nil {
 		return nil
 	}
@@ -30,6 +42,10 @@ func (m *CallManager) DrainCleanup(ctx context.Context, tenantID, userID string)
 		}
 		var failed []error
 		for _, e := range pending {
+			if err := ctx.Err(); err != nil {
+				failed = append(failed, err)
+				break
+			}
 			if m.routing == nil && e.PeerID != "" {
 				// Single-tenant participant departure: evict the departed participant
 				// without terminating surviving members' ongoing media.
@@ -54,7 +70,7 @@ func (m *CallManager) DrainCleanup(ctx context.Context, tenantID, userID string)
 		if err := errors.Join(failed...); err != nil {
 			return err
 		}
-		if tenantID == "" && userID == "" {
+		if !drainAll {
 			if m.routing != nil {
 				return m.chatStore.ClearPendingBlobDeletes(ctx, nil)
 			}
