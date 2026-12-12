@@ -105,6 +105,9 @@ func TestMeetingGuestSwitchDefaultOffSingleTenant(t *testing.T) {
 	rec := calSigned(srv, testMultiTenantHMAC, http.MethodPut, "/api/meetings/sw-off-1",
 		putMeetingGuestsPayload("sub-sw-host", "", []map[string]string{{"key": "ext-guest-00000001"}}))
 	wantCode(t, rec, http.StatusUnprocessableEntity, "guests_off", "PUT with guests while off")
+	if latest, err := st.Audit().LatestAuditRecord(ctx, "meeting.refused"); err != nil || !ipHashPattern.MatchString(latest.IPAddress) {
+		t.Fatalf("expected a refusal audit with a hashed address, err=%v", err)
+	}
 	if _, _, _, err := st.Chat().GetMeeting(ctx, store.DefaultTenantID, "sw-off-1"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("refused PUT created meeting: err=%v", err)
 	}
@@ -656,7 +659,7 @@ func TestMeetingGuestSwitchDisableRetriesFailedLiveKitEviction(t *testing.T) {
 		if stateRec.Code != http.StatusOK || strings.Contains(stateRec.Body.String(), knocked.GuestID) || !strings.Contains(stateRec.Body.String(), host.ID) {
 			t.Fatalf("unexpected call state after disable: %d %s", stateRec.Code, stateRec.Body.String())
 		}
-		if latest, err := st.Audit().LatestAuditRecord(ctx, "admin.meeting_guests"); err != nil || !strings.Contains(latest.Details, `outcome="eviction_pending"`) {
+		if latest, err := st.Audit().LatestAuditRecord(ctx, "admin.meeting_guests"); err != nil || !ipHashPattern.MatchString(latest.IPAddress) || !strings.Contains(latest.Details, `outcome="eviction_pending"`) {
 			t.Fatalf("expected eviction_pending audit while LiveKit eviction failed, got %+v err=%v", latest, err)
 		}
 

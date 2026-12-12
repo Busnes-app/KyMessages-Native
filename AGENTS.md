@@ -22,13 +22,16 @@ SCIM 2.0, and encrypted KyRecovery backup capsules.
   Dockerfile base images are pinned by tag and digest (Dependabot's `docker` entry bumps them). Preserve existing overlay chains. The release target is SQLite, one instance.
 - `make clean` removes generated artifacts only; never runtime data or backups.
 - `cmd/server` `bootstrapAdmin` creates the local admin on an empty database as
-  `KY_ADMIN_USERNAME` (default `admin`, passed through by Compose); a failed user count stops
+  `KY_ADMIN_USERNAME` (default `admin`, passed through by Compose); when `KY_ADMIN_PASSWORD` is
+  blank, it atomically writes a generated one-time password to
+  `<KY_DATA_DIR>/initial-admin-password` (`0600`) and logs only the file path (never the password
+  or username). A failed user count stops
   startup rather than reading as empty. `init-admin` reads the password from stdin (no echo on
   a terminal) and has no `-password` flag: argv is world-readable. A KyIdentity user whose
   username another account holds is refused, never merged: a webhook create gets 409 with
   sync reason `username_conflict` (recovery: rename, then Resync Directory in KyIdentity), an
-  update keeps the old username and applies the rest, both audit `sso.sync_conflict`; sign-in
-  gets 409 with `sso.login_conflict`.
+  update keeps the old username and applies the rest, both audit `sso.sync_conflict` with opaque
+  IDs (never usernames); sign-in gets 409 with `sso.login_conflict`.
 
 - Read [docs/PRODUCT.md](docs/PRODUCT.md) before product scope changes; it is the product
   definition: what ships, what is later or out of scope, and known risks. Keep it

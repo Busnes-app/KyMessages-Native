@@ -202,7 +202,8 @@ func (s *Server) agentAction(r *http.Request, action string) (ctx context.Contex
 	record = func(resource, outcome string) {
 		actx, acancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
 		defer acancel()
-		s.audit(actx, actor, r, action, resource, auditFields(outcome))
+		failure := strings.HasPrefix(outcome, "refused:") || strings.HasPrefix(outcome, "error:")
+		s.auditRecord(actx, actor, r, action, resource, auditFields(outcome), failure)
 	}
 	return ctx, cancel, record
 }
@@ -228,7 +229,7 @@ func (s *Server) handleAgentCreate(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel, record := s.agentAction(r, "agent.create")
 	defer cancel()
 	refuse := func(status int, msg string) {
-		record(clip200(req.Name), "refused: "+msg)
+		record("", "refused: "+msg)
 		s.writeError(w, status, msg)
 	}
 	if !agentName(req.Name) {
@@ -251,7 +252,7 @@ func (s *Server) handleAgentCreate(w http.ResponseWriter, r *http.Request) {
 
 	rawToken, tokenHash, err := mintAgentToken()
 	if err != nil {
-		record(req.Name, "error: "+err.Error())
+		record("", "error: "+err.Error())
 		s.writeError(w, http.StatusInternalServerError, "Could not generate agent token")
 		return
 	}
@@ -270,7 +271,7 @@ func (s *Server) handleAgentCreate(w http.ResponseWriter, r *http.Request) {
 			refuse(http.StatusConflict, "That username is already taken")
 			return
 		}
-		record(req.Name, "error: "+err.Error())
+		record(botUser.ID, "error: "+err.Error())
 		s.writeError(w, http.StatusInternalServerError, "Could not create bot user")
 		return
 	}
@@ -298,7 +299,7 @@ func (s *Server) handleAgentCreate(w http.ResponseWriter, r *http.Request) {
 		// Roll back the backing bot user so no orphan user remains.
 		botUser.Status = "deleted"
 		_ = s.store.Users().UpdateUser(ctx, botUser)
-		record(req.Name, "error: "+err.Error())
+		record(a.ID, "error: "+err.Error())
 		s.writeError(w, http.StatusInternalServerError, "Could not record the agent")
 		return
 	}
@@ -306,7 +307,7 @@ func (s *Server) handleAgentCreate(w http.ResponseWriter, r *http.Request) {
 	if stored, err := s.store.Agents().GetAgent(ctx, a.ID); err == nil {
 		a = stored
 	}
-	record(a.Username, "created")
+	record(a.ID, "created")
 	users := map[string]*store.User{owner.ID: owner}
 	s.tokenReply(w, toAgentView(a, users, hosted, now), rawToken)
 }
@@ -359,13 +360,13 @@ func (s *Server) handleAgentRotate(w http.ResponseWriter, r *http.Request) {
 	}
 	owner, err := s.store.Users().GetUserByID(ctx, a.OwnerUserID)
 	if err != nil || owner.Status != "active" {
-		record(a.Username, "refused: owner inactive")
+		record(a.ID, "refused: owner inactive")
 		s.writeError(w, http.StatusConflict, "The agent's owner is no longer active")
 		return
 	}
 	rawToken, tokenHash, err := mintAgentToken()
 	if err != nil {
-		record(a.Username, "error: "+err.Error())
+		record(a.ID, "error: "+err.Error())
 		s.writeError(w, http.StatusInternalServerError, "Could not generate agent token")
 		return
 	}
@@ -385,7 +386,7 @@ func (s *Server) handleAgentRotate(w http.ResponseWriter, r *http.Request) {
 	// devices and owner-vouched device list so an admin cannot extend encrypted access
 	// indefinitely without the owner vouching again.
 	if err := s.store.Agents().SetAgentToken(ctx, a.ID, expect, tokenHash, store.AgentTokenActive, expiresAt, hosted); err != nil {
-		record(a.Username, "error: "+err.Error())
+		record(a.ID, "error: "+err.Error())
 		if errors.Is(err, store.ErrNotFound) {
 			s.writeError(w, http.StatusConflict, "The agent changed meanwhile; retry rotation")
 			return
@@ -402,7 +403,7 @@ func (s *Server) handleAgentRotate(w http.ResponseWriter, r *http.Request) {
 	a.TokenState = store.AgentTokenActive
 	a.TokenRevision++
 	a.ExpiresAt = expiresAt
-	record(a.Username, outcome)
+	record(a.ID, outcome)
 	users := map[string]*store.User{owner.ID: owner}
 	s.tokenReply(w, toAgentView(a, users, hosted, now), rawToken)
 }
@@ -456,7 +457,7 @@ func (s *Server) handleAgentRevoke(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.revokeAgent(ctx, a, store.AgentTokenRevoked); err != nil {
-		record(a.Username, "error: "+err.Error())
+		record(a.ID, "error: "+err.Error())
 		if errors.Is(err, store.ErrNotFound) {
 			s.writeError(w, http.StatusNotFound, "No such agent")
 			return
@@ -464,7 +465,7 @@ func (s *Server) handleAgentRevoke(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, "Could not revoke the agent token")
 		return
 	}
-	record(a.Username, "revoked")
+	record(a.ID, "revoked")
 	s.writeJSON(w, http.StatusOK, map[string]string{"outcome": "revoked"})
 }
 
@@ -478,7 +479,7 @@ func (s *Server) handleAgentDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.revokeAgent(ctx, a, store.AgentTokenRevoked); err != nil {
-		record(a.Username, "error: "+err.Error())
+		record(a.ID, "error: "+err.Error())
 		if errors.Is(err, store.ErrNotFound) {
 			s.writeError(w, http.StatusNotFound, "No such agent")
 			return
@@ -491,7 +492,7 @@ func (s *Server) handleAgentDelete(w http.ResponseWriter, r *http.Request) {
 		_ = s.store.Users().UpdateUser(ctx, botUser)
 	}
 	if err := s.store.Agents().DeleteAgent(ctx, a.ID); err != nil {
-		record(a.Username, "error: "+err.Error())
+		record(a.ID, "error: "+err.Error())
 		if errors.Is(err, store.ErrNotFound) {
 			s.writeError(w, http.StatusNotFound, "No such agent")
 			return
@@ -500,7 +501,7 @@ func (s *Server) handleAgentDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.disconnectBot(ctx, a.UserID)
-	record(a.Username, "deleted")
+	record(a.ID, "deleted")
 	s.writeJSON(w, http.StatusOK, map[string]string{"outcome": "deleted"})
 }
 
@@ -539,7 +540,7 @@ func (s *Server) revokeAgentsForOwner(ctx context.Context, ownerUserID string) e
 		actx, acancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		_ = s.store.Audit().LogAudit(actx, &store.AuditRecord{
 			Action:   "agent.owner_inactive",
-			Resource: a.Username,
+			Resource: a.ID,
 			Details:  auditFields(outcome, "owner", ownerUserID),
 		})
 		acancel()
@@ -574,7 +575,7 @@ func (s *Server) ExpireIdleAgents(ctx context.Context, now time.Time) error {
 			actx, acancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			if err := s.store.Audit().LogAudit(actx, &store.AuditRecord{
 				Action:   "agent.owner_inactive",
-				Resource: a.Username,
+				Resource: a.ID,
 				Details:  auditFields(outcome, "owner", a.OwnerUserID),
 			}); err != nil {
 				errs = append(errs, err)
@@ -604,7 +605,7 @@ func (s *Server) ExpireIdleAgents(ctx context.Context, now time.Time) error {
 				actx, acancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 				if err := s.store.Audit().LogAudit(actx, &store.AuditRecord{
 					Action:   "agent.expire",
-					Resource: a.Username,
+					Resource: a.ID,
 					Details:  auditFields(outcome, "reason", "max_lifetime", "expires_at", exp.UTC().Format(time.RFC3339)),
 				}); err != nil {
 					errs = append(errs, err)
@@ -643,7 +644,7 @@ func (s *Server) ExpireIdleAgents(ctx context.Context, now time.Time) error {
 		actx, acancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		if err := s.store.Audit().LogAudit(actx, &store.AuditRecord{
 			Action:   "agent.expire",
-			Resource: a.Username,
+			Resource: a.ID,
 			Details:  auditFields(outcome, "idle_since", since.UTC().Format(time.RFC3339)),
 		}); err != nil {
 			errs = append(errs, err)

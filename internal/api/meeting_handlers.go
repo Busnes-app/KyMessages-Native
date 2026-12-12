@@ -79,7 +79,7 @@ func (s *Server) handleKyCalendarUpsertMeeting(w http.ResponseWriter, r *http.Re
 		return
 	}
 	if organizer == nil {
-		s.audit(r.Context(), "", r, "meeting.put", meetingID, "refused: no_user")
+		s.auditFailure(r.Context(), "", r, "meeting.put", meetingID, "refused: no_user")
 		s.suiteRefusal(w, http.StatusNotFound, "no_user", "account not found")
 		return
 	}
@@ -92,7 +92,7 @@ func (s *Server) handleKyCalendarUpsertMeeting(w http.ResponseWriter, r *http.Re
 			return
 		}
 		if !allowed {
-			s.audit(r.Context(), "", r, "meeting.refused", meetingID, auditFields(codeGuestsOff, "op", "put"))
+			s.auditFailure(r.Context(), "", r, "meeting.refused", meetingID, auditFields(codeGuestsOff, "op", "put"))
 			s.suiteRefusal(w, http.StatusUnprocessableEntity, codeGuestsOff, msgGuestsOff)
 			return
 		}
@@ -191,7 +191,7 @@ func (s *Server) handleKyCalendarUpsertMeeting(w http.ResponseWriter, r *http.Re
 		KeepGuestKeys:  keepGuests,
 	})
 	if errors.Is(err, store.ErrMeetingGuestsOff) {
-		s.audit(r.Context(), "", r, "meeting.refused", meetingID, auditFields(codeGuestsOff, "op", "put"))
+		s.auditFailure(r.Context(), "", r, "meeting.refused", meetingID, auditFields(codeGuestsOff, "op", "put"))
 		s.suiteRefusal(w, http.StatusUnprocessableEntity, codeGuestsOff, msgGuestsOff)
 		return
 	}

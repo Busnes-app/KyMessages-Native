@@ -517,7 +517,7 @@ func (s *Server) handleAdminUpdateMediaPolicy(w http.ResponseWriter, r *http.Req
 			}
 		}
 		if revokeErr != nil {
-			s.audit(ctx, user.ID, r, "admin.meeting_guests", "tenant:"+updated.ID, auditFields("eviction_pending"))
+			s.auditFailure(ctx, user.ID, r, "admin.meeting_guests", "tenant:"+updated.ID, auditFields("eviction_pending"))
 			w.Header().Set("Retry-After", "1")
 			s.writeError(w, http.StatusServiceUnavailable, "Guest media eviction is pending; retry")
 			return

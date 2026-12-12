@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/iphash"
 	"github.com/Busnes-app/ky-primitives/recoveryclient"
 	"github.com/Busnes-app/ky-primitives/s3"
 	"github.com/Busnes-app/ky-primitives/syncauth"
@@ -79,6 +80,7 @@ type Server struct {
 	// connection. http.Server.Shutdown does not know about them, so runServer waits on this
 	// before the store closes.
 	detached detachedCounter
+	ipHasher *iphash.Hasher
 	clockFn  atomic.Pointer[func() time.Time]
 }
 
@@ -175,6 +177,15 @@ func (s *Server) WaitDetached() {
 	c.L.Unlock()
 	if s.push != nil {
 		s.push.Close()
+	}
+	s.Close()
+}
+
+// Close releases background resources held by Server (such as the ephemeral IP hasher's
+// rotation timer). Safe to call multiple times.
+func (s *Server) Close() {
+	if s.ipHasher != nil {
+		s.ipHasher.Close()
 	}
 }
 
@@ -327,6 +338,7 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		cspHeader:       buildCSP(cfg),
 		clientAttempts:  attemptLimiter{m: make(map[string]attemptWindow), cap: attemptsCap},
 		accountAttempts: attemptLimiter{m: make(map[string]attemptWindow)},
+		ipHasher:        iphash.New(),
 	}
 
 	if blobStore != nil && blobsErr == nil {
@@ -517,11 +529,20 @@ func bumpWindow(entry attemptWindow, now time.Time, window time.Duration) attemp
 	return entry
 }
 
-// requestIP is the client address behind the limiter keys and audit rows. It resolves to the
-// same address a session is bound to, and honours X-Forwarded-For only from a configured
-// trusted proxy: keying on a caller-supplied header would make every limit here bypassable.
+// requestIP is the client address behind the limiter keys and failure audit hashes. It honours
+// X-Forwarded-For only from a configured trusted proxy: keying on a caller-supplied header would
+// make every limit here bypassable.
 func (s *Server) requestIP(r *http.Request) string {
 	return auth.ClientIP(r, s.config.Security.TrustedProxies)
+}
+
+// hashRequestIP returns an ephemeral 24h-rotating keyed IP hash ("iph_...") for failure/denial
+// audit rows, or "" when no client IP or hasher is available. Raw client IPs are never persisted.
+func (s *Server) hashRequestIP(r *http.Request) string {
+	if r == nil || s.ipHasher == nil {
+		return ""
+	}
+	return s.ipHasher.Hash(s.requestIP(r))
 }
 
 func (s *Server) routes() {

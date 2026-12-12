@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -145,11 +146,12 @@ func runServerWithConfig(cfg *config.Config, stop chan os.Signal, onReady func(a
 		return fmt.Errorf("Installer configuration unavailable: %w", err)
 	}
 
-	if err := bootstrapAdmin(ctx, st, cfg.Security.AdminUsername, os.Getenv("KY_ADMIN_PASSWORD")); err != nil {
+	if err := bootstrapAdmin(ctx, st, cfg.Database.DataDir, cfg.Security.AdminUsername, os.Getenv("KY_ADMIN_PASSWORD")); err != nil {
 		return fmt.Errorf("Failed to create bootstrap admin: %w", err)
 	}
 
 	srv := api.NewServer(cfg, st)
+	defer srv.Close()
 	if err := srv.BlobsError(); err != nil {
 		return fmt.Errorf("Failed to initialize attachment storage: %w", err)
 	}
@@ -500,11 +502,17 @@ func runDeposit(args []string) {
 	}
 }
 
-// bootstrapAdmin creates the local admin on an empty database, named by KY_ADMIN_USERNAME. A
-// blank password is generated and logged once; either way it must be replaced at first sign-in.
-func bootstrapAdmin(ctx context.Context, st store.Store, username, adminPass string) error {
+// initialAdminBootstrapFile holds a generated one-time bootstrap password under KY_DATA_DIR
+// (mode 0600), never stdout or stderr.
+const initialAdminBootstrapFile = "initial-admin-password"
+
+// bootstrapAdmin creates the local admin on an empty database, named by KY_ADMIN_USERNAME.
+// When adminPass is blank, a random password is written atomically to
+// <dataDir>/initial-admin-password (0600) and only the file path is logged. Either way the
+// password must be replaced at first sign-in.
+func bootstrapAdmin(ctx context.Context, st store.Store, dataDir, username, adminPass string) error {
 	// A failed count is not an empty database: bootstrapping on it would add a second admin
-	// and log its password.
+	// or write a password file nobody expects.
 	count, err := st.Users().CountUsers(ctx)
 	if err != nil {
 		return fmt.Errorf("count users: %w", err)
@@ -512,15 +520,22 @@ func bootstrapAdmin(ctx context.Context, st store.Store, username, adminPass str
 	if count != 0 {
 		return nil
 	}
+	var bootstrapFile string
 	if adminPass == "" {
-		adminPass = crypto.RandomHex(12)
-		log.Printf("[SECURITY] Initial bootstrap: Created admin account. Username: %s | Password: %s", username, adminPass)
+		if strings.TrimSpace(dataDir) == "" {
+			return errors.New("data directory is required to store generated bootstrap password")
+		}
+		bootstrapFile = filepath.Join(dataDir, initialAdminBootstrapFile)
+		adminPass, err = initialAdminPassword(dataDir, bootstrapFile)
+		if err != nil {
+			return err
+		}
 	}
 	hash, err := password.Hash(adminPass)
 	if err != nil {
 		return err
 	}
-	return st.Users().CreateUser(ctx, &store.User{
+	if err := st.Users().CreateUser(ctx, &store.User{
 		ID:                 fmt.Sprintf("usr_%s", crypto.RandomHex(12)),
 		Username:           username,
 		DisplayName:        "Administrator",
@@ -529,7 +544,62 @@ func bootstrapAdmin(ctx context.Context, st store.Store, username, adminPass str
 		Status:             "active",
 		SSOProvider:        "local",
 		MustChangePassword: true,
-	})
+	}); err != nil {
+		return err
+	}
+	if bootstrapFile != "" {
+		log.Printf("[SECURITY] Initial bootstrap: created admin account; one-time password written to %s (change it at first sign-in, then delete the file)", bootstrapFile)
+	}
+	return nil
+}
+
+// initialAdminPassword atomically creates path (mode 0600) with a fresh random password, or
+// reuses a non-empty regular file left behind by an earlier start that crashed before the
+// admin row was committed.
+func initialAdminPassword(dataDir, path string) (string, error) {
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return "", err
+	}
+	pw := crypto.RandomHex(12)
+	tmp, err := os.CreateTemp(dataDir, ".initial-admin-password-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if _, err := tmp.WriteString(pw + "\n"); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	if err := os.Link(tmpPath, path); errors.Is(err, fs.ErrExist) {
+		info, statErr := os.Lstat(path)
+		if statErr != nil || !info.Mode().IsRegular() {
+			return "", fmt.Errorf("%s exists and is not a regular file; remove it and restart", path)
+		}
+		raw, readErr := os.ReadFile(path)
+		if existing := strings.TrimSpace(string(raw)); readErr == nil && existing != "" {
+			return existing, nil
+		}
+		return "", fmt.Errorf("%s exists but holds no password; remove it and restart", path)
+	} else if err != nil {
+		return "", err
+	}
+	if d, err := os.Open(dataDir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return pw, nil
 }
 
 // runInvalidateGrants is the multi-mode restore step `restore` runs for a capsule: a database
@@ -598,7 +668,7 @@ func runInitAdmin(args []string) {
 		if err := st.Users().ResetAdminPassword(ctx, existing.ID, hash); err != nil {
 			log.Fatalf("Failed to update admin: %v", err)
 		}
-		log.Printf("✓ Admin user %q password successfully reset", *username)
+		log.Printf("✓ Admin account %s password successfully reset", existing.ID)
 		return
 	}
 	// Checked only on creation, so an existing account keeps its reset path.
@@ -620,7 +690,7 @@ func runInitAdmin(args []string) {
 	if err := st.Users().CreateUser(ctx, user); err != nil {
 		log.Fatalf("Failed to create admin: %v", err)
 	}
-	log.Printf("✓ Admin user %q created successfully", *username)
+	log.Printf("✓ Admin account %s created successfully", user.ID)
 }
 
 // collectFiles is what every CLI seal uses; the sealed-only members are safe here and nowhere else.
