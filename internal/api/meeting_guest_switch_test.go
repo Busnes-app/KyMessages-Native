@@ -1,0 +1,485 @@
+package api_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/ky_server_base/internal/api"
+	"github.com/Busnes-app/ky_server_base/internal/store"
+	"github.com/coder/websocket"
+)
+
+func putMeetingGuestsPayload(sub, orgID string, guests []map[string]string) map[string]any {
+	now := time.Now().UTC()
+	body := map[string]any{
+		"sub":         sub,
+		"title":       "External Sync",
+		"member_subs": []string{sub},
+		"windows": []map[string]string{{
+			"start": now.Add(-5 * time.Minute).Format(time.RFC3339),
+			"end":   now.Add(45 * time.Minute).Format(time.RFC3339),
+		}},
+	}
+	if orgID != "" {
+		body["org_id"] = orgID
+	}
+	if guests != nil {
+		body["guests"] = guests
+	}
+	return body
+}
+
+func setMeetingGuestsPolicy(t *testing.T, srv http.Handler, adminTok, orgID string, allow bool) *httptest.ResponseRecorder {
+	t.Helper()
+	payload := map[string]any{
+		"p2p_policy":           store.P2PPolicyHybrid,
+		"p2p_max_video":        2,
+		"p2p_max_audio":        4,
+		"guest_force_sfu":      false,
+		"allow_meeting_guests": allow,
+	}
+	if orgID != "" {
+		payload["org_id"] = orgID
+	}
+	return doBearerJSON(t, srv, http.MethodPut, "/api/admin/media-policy", adminTok, payload, nil)
+}
+
+// Self-hosted (single-tenant) installs default to outside meeting guests OFF.
+// Every path that mints a guest link refuses with 422 guests_off while member-only
+// KyCalendar meeting PUTs still succeed.
+func TestMeetingGuestSwitchDefaultOffSingleTenant(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, st, _ := setupTestServer(t, withKyCalendar)
+	startChatBus(t, srv)
+	defer srv.CloseChat()
+
+	_, adminTok := createChatTestUser(t, st, "u_sw_admin", "swadmin", "admin")
+	host, hostTok := createChatTestUser(t, st, "u_sw_host", "swhost", "user")
+	host.SSOProvider, host.SSOSubject = "kyidentity", "sub-sw-host"
+	if err := st.Users().UpdateUser(ctx, host); err != nil {
+		t.Fatal(err)
+	}
+
+	// Admin policy and chat bootstrap report allow_meeting_guests=false by default.
+	mpRec := doBearerJSON(t, srv, http.MethodGet, "/api/admin/media-policy", adminTok, nil, nil)
+	if mpRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/admin/media-policy = %d %s", mpRec.Code, mpRec.Body.String())
+	}
+	var mpResp struct {
+		Policy struct {
+			AllowMeetingGuests bool `json:"allow_meeting_guests"`
+		} `json:"policy"`
+	}
+	_ = json.Unmarshal(mpRec.Body.Bytes(), &mpResp)
+	if mpResp.Policy.AllowMeetingGuests {
+		t.Fatalf("expected allow_meeting_guests=false by default, got %s", mpRec.Body.String())
+	}
+
+	bootRec := doBearerJSON(t, srv, http.MethodGet, "/api/v1/bootstrap", hostTok, nil, nil)
+	if bootRec.Code != http.StatusOK || !strings.Contains(bootRec.Body.String(), `"allow_meeting_guests":false`) {
+		t.Fatalf("bootstrap = %d %s", bootRec.Code, bootRec.Body.String())
+	}
+
+	// Non-admin cannot change policy; org_id is refused in single-tenant mode.
+	if rec := setMeetingGuestsPolicy(t, srv, hostTok, "", true); rec.Code != http.StatusForbidden {
+		t.Fatalf("non-admin PUT media-policy = %d, want 403", rec.Code)
+	}
+	if rec := setMeetingGuestsPolicy(t, srv, adminTok, replicaOrgA, true); rec.Code != http.StatusBadRequest {
+		t.Fatalf("single-tenant PUT media-policy with org_id = %d, want 400", rec.Code)
+	}
+
+	// 1. KyCalendar PUT with non-empty guests -> 422 guests_off and no meeting created.
+	rec := calSigned(srv, testMultiTenantHMAC, http.MethodPut, "/api/meetings/sw-off-1",
+		putMeetingGuestsPayload("sub-sw-host", "", []map[string]string{{"key": "ext-guest-00000001"}}))
+	wantCode(t, rec, http.StatusUnprocessableEntity, "guests_off", "PUT with guests while off")
+	if _, _, _, err := st.Chat().GetMeeting(ctx, store.DefaultTenantID, "sw-off-1"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("refused PUT created meeting: err=%v", err)
+	}
+
+	// 2. KyCalendar fallback PUT without guests -> 200 OK (member-only room).
+	rec = calSigned(srv, testMultiTenantHMAC, http.MethodPut, "/api/meetings/sw-off-1",
+		putMeetingGuestsPayload("sub-sw-host", "", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("member-only PUT while guests off = %d %s", rec.Code, rec.Body.String())
+	}
+	var mtgResp struct {
+		RoomID    string            `json:"room_id"`
+		GuestURLs map[string]string `json:"guest_urls"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &mtgResp)
+	if mtgResp.RoomID == "" || len(mtgResp.GuestURLs) != 0 {
+		t.Fatalf("unexpected member-only meeting response: %s", rec.Body.String())
+	}
+
+	// 3. Instant meeting path (POST /api/v1/meetings) -> 422 guests_off, no room created.
+	roomsBefore, err := st.Chat().ListUserRooms(ctx, store.DefaultTenantID, host.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec = doBearerJSON(t, srv, http.MethodPost, "/api/v1/meetings", hostTok, map[string]any{"title": "Ad-hoc"}, nil)
+	wantCode(t, rec, http.StatusUnprocessableEntity, "guests_off", "POST /api/v1/meetings while off")
+	roomsAfter, err := st.Chat().ListUserRooms(ctx, store.DefaultTenantID, host.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(roomsAfter) != len(roomsBefore) {
+		t.Fatalf("refused POST /api/v1/meetings created room: before=%d after=%d", len(roomsBefore), len(roomsAfter))
+	}
+
+	// 4. Room guest-link on existing meeting room -> 422 guests_off.
+	rec = doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+mtgResp.RoomID+"/meeting/guest-link", hostTok, nil, nil)
+	wantCode(t, rec, http.StatusUnprocessableEntity, "guests_off", "guest-link on meeting room while off")
+
+	// 5. Room guest-link on a plain channel -> 422 guests_off.
+	chRoom := roomOf(t, doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms", hostTok, map[string]any{
+		"kind": store.RoomKindChannel,
+		"name": "general",
+	}, nil))
+	rec = doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+chRoom+"/meeting/guest-link", hostTok, nil, nil)
+	wantCode(t, rec, http.StatusUnprocessableEntity, "guests_off", "guest-link on channel while off")
+
+	// 6. Store layer enforces ErrMeetingGuestsOff directly as well.
+	if err := st.Chat().CreateMeetingGuest(ctx, &store.MeetingGuest{
+		TenantID:  store.DefaultTenantID,
+		MeetingID: "sw-off-1",
+		GuestKey:  "direct-key",
+		TokenHash: strings.Repeat("a", 64),
+	}); !errors.Is(err, store.ErrMeetingGuestsOff) {
+		t.Fatalf("CreateMeetingGuest while off = %v, want ErrMeetingGuestsOff", err)
+	}
+}
+
+// Turning the switch ON allows guest links and lobby admission; turning it OFF revokes
+// existing links, drops active guest sockets/calls (leaving members in the call), and
+// turning it back ON keeps previously revoked links dead while allowing fresh links.
+func TestMeetingGuestSwitchToggleOnAndOffKillsOldLinksSingleTenant(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, st, _ := setupTestServer(t, withKyCalendar)
+	startChatBus(t, srv)
+	defer srv.CloseChat()
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	_, adminTok := createChatTestUser(t, st, "u_tg_admin", "tgadmin", "admin")
+	host, hostTok := createChatTestUser(t, st, "u_tg_host", "tghost", "user")
+	host.SSOProvider, host.SSOSubject = "kyidentity", "sub-tg-host"
+	if err := st.Users().UpdateUser(ctx, host); err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn ON.
+	if rec := setMeetingGuestsPolicy(t, srv, adminTok, "", true); rec.Code != http.StatusOK {
+		t.Fatalf("enable guests = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Mint links via KyCalendar PUT, instant meeting, and room guest-link.
+	putRec := calSigned(srv, testMultiTenantHMAC, http.MethodPut, "/api/meetings/tg-mtg-1",
+		putMeetingGuestsPayload("sub-tg-host", "", []map[string]string{{"key": "ext-key-00000001"}}))
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("PUT while on = %d %s", putRec.Code, putRec.Body.String())
+	}
+	var putResp struct {
+		RoomID    string            `json:"room_id"`
+		GuestURLs map[string]string `json:"guest_urls"`
+	}
+	_ = json.Unmarshal(putRec.Body.Bytes(), &putResp)
+	_, calTok, ok := strings.Cut(putResp.GuestURLs["ext-key-00000001"], "/meet/")
+	if !ok || calTok == "" {
+		t.Fatalf("expected guest URL from PUT, got %s", putRec.Body.String())
+	}
+
+	instRec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/meetings", hostTok, map[string]any{"title": "Quick"}, nil)
+	if instRec.Code != http.StatusCreated {
+		t.Fatalf("instant meeting while on = %d %s", instRec.Code, instRec.Body.String())
+	}
+	var instResp struct {
+		GuestURL string `json:"guest_url"`
+	}
+	_ = json.Unmarshal(instRec.Body.Bytes(), &instResp)
+	_, instTok, _ := strings.Cut(instResp.GuestURL, "/meet/")
+
+	extraRec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+putResp.RoomID+"/meeting/guest-link", hostTok, nil, nil)
+	if extraRec.Code != http.StatusCreated {
+		t.Fatalf("room guest-link while on = %d %s", extraRec.Code, extraRec.Body.String())
+	}
+	var extraResp struct {
+		GuestURL string `json:"guest_url"`
+	}
+	_ = json.Unmarshal(extraRec.Body.Bytes(), &extraResp)
+	_, extraTok, _ := strings.Cut(extraResp.GuestURL, "/meet/")
+
+	// Lobby admission is still required while ON.
+	knockRec := goldenWithCookie(srv, http.MethodPost, "/api/meet/"+calTok+"/knock", nil, `{"display_name":"Guest One"}`)
+	if knockRec.Code != http.StatusOK {
+		t.Fatalf("knock while on = %d %s", knockRec.Code, knockRec.Body.String())
+	}
+	var knocked struct {
+		GuestID string `json:"guest_id"`
+		Status  string `json:"status"`
+	}
+	_ = json.Unmarshal(knockRec.Body.Bytes(), &knocked)
+	if knocked.Status != "waiting" {
+		t.Fatalf("expected waiting status before admission, got %+v", knocked)
+	}
+	var guestCookie *http.Cookie
+	for _, c := range knockRec.Result().Cookies() {
+		if c.Name == "ky_guest_session" {
+			guestCookie = c
+		}
+	}
+	if guestCookie == nil {
+		t.Fatal("missing ky_guest_session cookie")
+	}
+	if rec := goldenWithCookie(srv, http.MethodGet, "/api/meet/"+calTok+"/messages", guestCookie, ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("unadmitted guest messages = %d, want 403", rec.Code)
+	}
+	if rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+putResp.RoomID+"/lobby/"+knocked.GuestID+"/admit", hostTok, nil, nil); rec.Code != http.StatusOK {
+		t.Fatalf("admit while on = %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := goldenWithCookie(srv, http.MethodGet, "/api/meet/"+calTok+"/messages", guestCookie, ""); rec.Code != http.StatusOK {
+		t.Fatalf("admitted guest messages = %d, want 200", rec.Code)
+	}
+
+	// Host and admitted guest both join the call; guest holds an open WebSocket.
+	if rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+putResp.RoomID+"/calls/join", hostTok, map[string]any{"audio": true}, nil); rec.Code != http.StatusOK {
+		t.Fatalf("host call join = %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := goldenWithCookie(srv, http.MethodPost, "/api/meet/"+calTok+"/call/join", guestCookie, `{"audio":true}`); rec.Code != http.StatusOK {
+		t.Fatalf("guest call join = %d %s", rec.Code, rec.Body.String())
+	}
+	wsCtx, wsCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer wsCancel()
+	wsHeaders := http.Header{}
+	wsHeaders.Set("X-Guest-Session", guestCookie.Value)
+	guestWS, _, err := websocket.Dial(wsCtx, "ws"+strings.TrimPrefix(ts.URL, "http")+"/api/meet/"+calTok+"/ws", &websocket.DialOptions{HTTPHeader: wsHeaders})
+	if err != nil {
+		t.Fatalf("guest ws dial: %v", err)
+	}
+	defer guestWS.CloseNow()
+	if _, _, err := guestWS.Read(wsCtx); err != nil {
+		t.Fatalf("guest ws hello: %v", err)
+	}
+
+	// Turn OFF: kills all existing links, closes the guest WS, and evicts the guest from the call.
+	if rec := setMeetingGuestsPolicy(t, srv, adminTok, "", false); rec.Code != http.StatusOK {
+		t.Fatalf("disable guests = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Guest WebSocket closes promptly.
+	readCtx, readCancel := context.WithTimeout(ctx, 3*time.Second)
+	defer readCancel()
+	for {
+		if _, _, err := guestWS.Read(readCtx); err != nil {
+			break
+		}
+	}
+
+	// Guest was removed from the call while the host remains.
+	stateRec := doBearerJSON(t, srv, http.MethodGet, "/api/v1/rooms/"+putResp.RoomID+"/calls/state", hostTok, nil, nil)
+	if stateRec.Code != http.StatusOK {
+		t.Fatalf("call state = %d %s", stateRec.Code, stateRec.Body.String())
+	}
+	if strings.Contains(stateRec.Body.String(), knocked.GuestID) {
+		t.Fatalf("guest still in call after switch turned off: %s", stateRec.Body.String())
+	}
+	if !strings.Contains(stateRec.Body.String(), host.ID) {
+		t.Fatalf("host unexpectedly dropped from call when guests turned off: %s", stateRec.Body.String())
+	}
+
+	// All previously issued links fail immediately.
+	for name, tok := range map[string]string{"kycalendar": calTok, "instant": instTok, "room-link": extraTok} {
+		if rec := goldenWithCookie(srv, http.MethodGet, "/api/meet/"+tok, nil, ""); rec.Code != http.StatusNotFound {
+			t.Fatalf("%s link info after off = %d, want 404", name, rec.Code)
+		}
+		if rec := goldenWithCookie(srv, http.MethodPost, "/api/meet/"+tok+"/knock", nil, `{"display_name":"Retry"}`); rec.Code != http.StatusNotFound {
+			t.Fatalf("%s link knock after off = %d, want 404", name, rec.Code)
+		}
+	}
+	if rec := goldenWithCookie(srv, http.MethodGet, "/api/meet/"+calTok+"/messages", guestCookie, ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("guest messages after off = %d, want 404", rec.Code)
+	}
+	if rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+putResp.RoomID+"/lobby/"+knocked.GuestID+"/admit", hostTok, nil, nil); rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("lobby admit while off = %d, want 422", rec.Code)
+	}
+
+	// Turn back ON: old links stay permanently revoked, while a fresh PUT issues a new rotated link.
+	if rec := setMeetingGuestsPolicy(t, srv, adminTok, "", true); rec.Code != http.StatusOK {
+		t.Fatalf("re-enable guests = %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := goldenWithCookie(srv, http.MethodGet, "/api/meet/"+calTok, nil, ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("revoked link revived after re-enable: got %d, want 404", rec.Code)
+	}
+	rePutRec := calSigned(srv, testMultiTenantHMAC, http.MethodPut, "/api/meetings/tg-mtg-1",
+		putMeetingGuestsPayload("sub-tg-host", "", []map[string]string{{"key": "ext-key-00000001"}}))
+	if rePutRec.Code != http.StatusOK {
+		t.Fatalf("re-PUT after re-enable = %d %s", rePutRec.Code, rePutRec.Body.String())
+	}
+	var rePutResp struct {
+		GuestURLs map[string]string `json:"guest_urls"`
+	}
+	_ = json.Unmarshal(rePutRec.Body.Bytes(), &rePutResp)
+	_, newTok, ok := strings.Cut(rePutResp.GuestURLs["ext-key-00000001"], "/meet/")
+	if !ok || newTok == "" || newTok == calTok {
+		t.Fatalf("expected rotated guest link after re-enable, got %q (old %q)", newTok, calTok)
+	}
+	if rec := goldenWithCookie(srv, http.MethodGet, "/api/meet/"+newTok, nil, ""); rec.Code != http.StatusOK {
+		t.Fatalf("fresh link info after re-enable = %d, want 200", rec.Code)
+	}
+}
+
+// Hosted (multi-tenant) mode scopes the switch strictly per org across replicas.
+func TestMeetingGuestSwitchPerOrgMultiTenant(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	a, b, st, _ := newReplicas(t, withKyCalendar)
+
+	_, staffTok := createOrgUser(t, st, "usr_sw_staff", "swstaff", "admin", testStaffOrg)
+	hostA, tokA := createOrgUser(t, st, "usr_sw_a", "swa", "user", replicaOrgA)
+	hostB, tokB := createOrgUser(t, st, "usr_sw_b", "swb", "user", replicaOrgB)
+
+	// Customer org users cannot read or update admin media policy.
+	if rec := doBearerJSON(t, a, http.MethodGet, "/api/admin/media-policy", tokA, nil, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("customer GET media-policy = %d, want 403", rec.Code)
+	}
+	if rec := setMeetingGuestsPolicy(t, a, tokA, replicaOrgA, true); rec.Code != http.StatusForbidden {
+		t.Fatalf("customer PUT media-policy = %d, want 403", rec.Code)
+	}
+
+	// Both orgs default OFF and appear in the staff admin's org list.
+	listRec := doBearerJSON(t, a, http.MethodGet, "/api/admin/media-policy", staffTok, nil, nil)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("staff GET media-policy = %d %s", listRec.Code, listRec.Body.String())
+	}
+	var listResp struct {
+		Orgs []struct {
+			ID                 string `json:"id"`
+			AllowMeetingGuests bool   `json:"allow_meeting_guests"`
+		} `json:"orgs"`
+	}
+	_ = json.Unmarshal(listRec.Body.Bytes(), &listResp)
+	seen := map[string]bool{}
+	for _, o := range listResp.Orgs {
+		seen[o.ID] = true
+		if o.AllowMeetingGuests {
+			t.Fatalf("org %s defaulted to allow_meeting_guests=true", o.ID)
+		}
+	}
+	if !seen[replicaOrgA] || !seen[replicaOrgB] {
+		t.Fatalf("expected both orgs in media-policy org list, got %+v", listResp.Orgs)
+	}
+
+	// Enable ONLY Org A.
+	if rec := setMeetingGuestsPolicy(t, a, staffTok, replicaOrgA, true); rec.Code != http.StatusOK {
+		t.Fatalf("enable org A = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Org A can mint guest links and seat guests across replicas.
+	ma := putMeeting(t, a, "multi-sw-1", replicaOrgA, hostA.SSOSubject)
+	gidA, secretA := guestKnock(t, a, ma.token)
+	if rec := doBearerJSON(t, b, http.MethodPost, "/api/v1/rooms/"+ma.roomID+"/lobby/"+gidA+"/admit", tokA, nil, nil); rec.Code != http.StatusOK {
+		t.Fatalf("org A admit on replica b = %d %s", rec.Code, rec.Body.String())
+	}
+	if code := guestMessages(b, ma.token, secretA); code != http.StatusOK {
+		t.Fatalf("org A guest on replica b = %d, want 200", code)
+	}
+
+	// Org B stays OFF: all guest-minting paths answer 422 guests_off while member-only PUT succeeds.
+	recB := calSigned(a, testMultiTenantHMAC, http.MethodPut, "/api/meetings/multi-sw-b",
+		putMeetingGuestsPayload(hostB.SSOSubject, replicaOrgB, []map[string]string{{"key": "ext-b-0000000001"}}))
+	wantCode(t, recB, http.StatusUnprocessableEntity, "guests_off", "org B PUT with guests")
+
+	recBNoGuest := calSigned(a, testMultiTenantHMAC, http.MethodPut, "/api/meetings/multi-sw-b",
+		putMeetingGuestsPayload(hostB.SSOSubject, replicaOrgB, nil))
+	if recBNoGuest.Code != http.StatusOK {
+		t.Fatalf("org B member-only PUT = %d %s", recBNoGuest.Code, recBNoGuest.Body.String())
+	}
+	wantCode(t, doBearerJSON(t, a, http.MethodPost, "/api/v1/meetings", tokB, map[string]any{"title": "B Quick"}, nil),
+		http.StatusUnprocessableEntity, "guests_off", "org B instant meeting")
+
+	roomB := roomOf(t, doBearerJSON(t, a, http.MethodPost, "/api/v1/rooms", tokB, map[string]any{"kind": store.RoomKindChannel, "name": "b-chan"}, nil))
+	wantCode(t, doBearerJSON(t, a, http.MethodPost, "/api/v1/rooms/"+roomB+"/meeting/guest-link", tokB, nil, nil),
+		http.StatusUnprocessableEntity, "guests_off", "org B room guest-link")
+
+	// Turn Org A OFF via replica A -> replica B immediately rejects Org A's guest and deletes its shared session.
+	if rec := setMeetingGuestsPolicy(t, a, staffTok, replicaOrgA, false); rec.Code != http.StatusOK {
+		t.Fatalf("disable org A = %d %s", rec.Code, rec.Body.String())
+	}
+	if exists, err := st.GuestSessions().Exists(ctx, gidA); err != nil || exists {
+		t.Fatalf("org A shared guest session survived toggle-off: exists=%v err=%v", exists, err)
+	}
+	for name, srv := range map[string]*api.Server{"a": a, "b": b} {
+		if code := guestMessages(srv, ma.token, secretA); code != http.StatusNotFound {
+			t.Fatalf("org A guest on replica %s after off = %d, want 404", name, code)
+		}
+		if rec := goldenWithCookie(srv, http.MethodGet, "/api/meet/"+ma.token, nil, ""); rec.Code != http.StatusNotFound {
+			t.Fatalf("org A link info on replica %s after off = %d, want 404", name, rec.Code)
+		}
+	}
+}
+
+// Concurrent toggle-off vs guest link creation must never leave an unrevoked guest link on a disabled org.
+func TestMeetingGuestSwitchConcurrentToggleOffAndMintLeavesNoActiveLink(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, st, _ := setupTestServer(t, withKyCalendar)
+	startChatBus(t, srv)
+	defer srv.CloseChat()
+
+	_, adminTok := createChatTestUser(t, st, "u_rc_admin", "rcadmin", "admin")
+	host, hostTok := createChatTestUser(t, st, "u_rc_host", "rchost", "user")
+	host.SSOProvider, host.SSOSubject = "kyidentity", "sub-rc-host"
+	if err := st.Users().UpdateUser(ctx, host); err != nil {
+		t.Fatal(err)
+	}
+
+	for i := range 8 {
+		if rec := setMeetingGuestsPolicy(t, srv, adminTok, "", true); rec.Code != http.StatusOK {
+			t.Fatalf("enable round %d: %d %s", i, rec.Code, rec.Body.String())
+		}
+		start := make(chan struct{})
+		var mintRec *httptest.ResponseRecorder
+		var offRec *httptest.ResponseRecorder
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			mintRec = doBearerJSON(t, srv, http.MethodPost, "/api/v1/meetings", hostTok, map[string]any{"title": "Race"}, nil)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			offRec = setMeetingGuestsPolicy(t, srv, adminTok, "", false)
+		}()
+		close(start)
+		wg.Wait()
+
+		if offRec.Code != http.StatusOK {
+			t.Fatalf("round %d off = %d %s", i, offRec.Code, offRec.Body.String())
+		}
+		if mintRec.Code != http.StatusCreated && mintRec.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("round %d mint = %d %s", i, mintRec.Code, mintRec.Body.String())
+		}
+		// Regardless of race outcome, once OFF has committed, any minted link MUST NOT work.
+		if mintRec.Code == http.StatusCreated {
+			var res struct {
+				GuestURL string `json:"guest_url"`
+			}
+			_ = json.Unmarshal(mintRec.Body.Bytes(), &res)
+			_, tok, _ := strings.Cut(res.GuestURL, "/meet/")
+			if rec := goldenWithCookie(srv, http.MethodGet, "/api/meet/"+tok, nil, ""); rec.Code != http.StatusNotFound {
+				t.Fatalf("round %d raced link stayed usable after off: %d %s", i, rec.Code, rec.Body.String())
+			}
+		}
+	}
+}

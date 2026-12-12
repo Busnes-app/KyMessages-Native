@@ -491,15 +491,17 @@ export async function createRoomGuestLink(roomId: string): Promise<{ guestUrl: s
   };
 }
 
-export async function fetchAdminMediaPolicy(): Promise<AdminMediaPolicyResponse> {
-  return parseAdminMediaPolicy(await apiJSON('/api/admin/media-policy', {}, 'Could not load media policy'));
+export async function fetchAdminMediaPolicy(orgId?: string): Promise<AdminMediaPolicyResponse> {
+  const path = orgId ? `/api/admin/media-policy?org_id=${encodeURIComponent(orgId)}` : '/api/admin/media-policy';
+  return parseAdminMediaPolicy(await apiJSON(path, {}, 'Could not load media policy'));
 }
 
-export async function updateAdminMediaPolicy(policy: MediaPolicyConfig): Promise<MediaPolicyConfig> {
+export async function updateAdminMediaPolicy(policy: MediaPolicyConfig, orgId?: string): Promise<MediaPolicyConfig> {
+  const payload = orgId ? { ...policy, org_id: orgId } : policy;
   const data = obj(
     await apiJSON(
       '/api/admin/media-policy',
-      { method: 'PUT', body: JSON.stringify(policy) },
+      { method: 'PUT', body: JSON.stringify(payload) },
       'Could not save media policy',
     ),
   );
@@ -509,6 +511,7 @@ export async function updateAdminMediaPolicy(policy: MediaPolicyConfig): Promise
     p2p_max_video: count(p.p2p_max_video),
     p2p_max_audio: count(p.p2p_max_audio),
     guest_force_sfu: bool(p.guest_force_sfu),
+    allow_meeting_guests: opt(p.allow_meeting_guests, bool) ?? false,
   };
 }
 

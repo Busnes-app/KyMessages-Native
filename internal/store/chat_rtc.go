@@ -13,9 +13,14 @@ import (
 // ---------------------------------------------------------------------
 
 func (c *chatStore) UpdateTenantMediaPolicy(ctx context.Context, tenantID, policy string, maxVideo, maxAudio int, guestForceSFU bool) (*Tenant, error) {
+	t, _, err := c.UpdateTenantPolicy(ctx, tenantID, policy, maxVideo, maxAudio, guestForceSFU, nil)
+	return t, err
+}
+
+func (c *chatStore) UpdateTenantPolicy(ctx context.Context, tenantID, policy string, maxVideo, maxAudio int, guestForceSFU bool, allowMeetingGuests *bool) (*Tenant, []string, error) {
 	tenantID = normalizeTenant(tenantID)
 	if policy != P2PPolicyHybrid && policy != P2PPolicySFUOnly {
-		return nil, errors.New("p2p_policy must be hybrid or sfu_only")
+		return nil, nil, errors.New("p2p_policy must be hybrid or sfu_only")
 	}
 	if maxVideo < 2 {
 		maxVideo = 2
@@ -29,19 +34,141 @@ func (c *chatStore) UpdateTenantMediaPolicy(ctx context.Context, tenantID, polic
 	if maxAudio > 8 {
 		maxAudio = 8
 	}
-	res, err := c.store.db.ExecContext(ctx, c.store.rebind(`
-		UPDATE tenants
-		SET p2p_policy = ?, p2p_max_video = ?, p2p_max_audio = ?, guest_force_sfu = ?
-		WHERE id = ?`),
-		policy, maxVideo, maxAudio, boolToInt(guestForceSFU), tenantID,
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var res sql.Result
+	if allowMeetingGuests != nil {
+		res, err = tx.ExecContext(ctx, c.store.rebind(`
+			UPDATE tenants
+			SET p2p_policy = ?, p2p_max_video = ?, p2p_max_audio = ?, guest_force_sfu = ?, allow_meeting_guests = ?
+			WHERE id = ? AND status <> 'deleted'`),
+			policy, maxVideo, maxAudio, boolToInt(guestForceSFU), boolToInt(*allowMeetingGuests), tenantID,
+		)
+	} else {
+		res, err = tx.ExecContext(ctx, c.store.rebind(`
+			UPDATE tenants
+			SET p2p_policy = ?, p2p_max_video = ?, p2p_max_audio = ?, guest_force_sfu = ?
+			WHERE id = ? AND status <> 'deleted'`),
+			policy, maxVideo, maxAudio, boolToInt(guestForceSFU), tenantID,
+		)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, nil, ErrNotFound
+	}
+	var revokedGuestIDs []string
+	if allowMeetingGuests != nil && !*allowMeetingGuests {
+		revokedGuestIDs, err = c.revokeTenantGuestsTx(ctx, tx, tenantID, nowMilli())
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
+	updated, err := c.GetTenant(ctx, tenantID)
+	return updated, revokedGuestIDs, err
+}
+
+func (c *chatStore) SetTenantAllowMeetingGuests(ctx context.Context, tenantID string, allow bool) (*Tenant, []string, error) {
+	tenantID = normalizeTenant(tenantID)
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx, c.store.rebind(`
+		UPDATE tenants SET allow_meeting_guests = ? WHERE id = ? AND status <> 'deleted'`),
+		boolToInt(allow), tenantID,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, nil, ErrNotFound
+	}
+	var revokedGuestIDs []string
+	if !allow {
+		revokedGuestIDs, err = c.revokeTenantGuestsTx(ctx, tx, tenantID, nowMilli())
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
+	updated, err := c.GetTenant(ctx, tenantID)
+	return updated, revokedGuestIDs, err
+}
+
+// revokeTenantGuestsTx permanently revokes every active guest invite link of tenantID,
+// queues SFU evictions for guest call seats (session_hash=”), and removes shared guest
+// sessions in the same transaction as turning allow_meeting_guests off.
+func (c *chatStore) revokeTenantGuestsTx(ctx context.Context, tx *sql.Tx, tenantID string, now int64) ([]string, error) {
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`
+		UPDATE meeting_guests SET revoked_at = COALESCE(revoked_at, ?)
+		WHERE tenant_id = ? AND revoked_at IS NULL`),
+		now, tenantID,
+	); err != nil {
+		return nil, err
+	}
+	if err := queueCallSeatsTx(ctx, c.store, tx, `call_seats.tenant_id=? AND call_seats.session_hash=''`, tenantID); err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, c.store.rebind(`
+		DELETE FROM meeting_guest_sessions WHERE tenant_id = ? RETURNING guest_id`),
+		tenantID,
 	)
 	if err != nil {
 		return nil, err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return nil, ErrNotFound
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
 	}
-	return c.GetTenant(ctx, tenantID)
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+// requireMeetingGuestsAllowedTx locks the tenant's switch against concurrent disable
+// writes and returns ErrMeetingGuestsOff when outside meeting guests are disabled.
+func (c *chatStore) requireMeetingGuestsAllowedTx(ctx context.Context, tx *sql.Tx, tenantID string) error {
+	var allow int
+	var err error
+	if c.store.driver == "postgres" {
+		err = tx.QueryRowContext(ctx, `SELECT allow_meeting_guests FROM tenants WHERE id = $1 AND status <> 'deleted' FOR SHARE`, tenantID).Scan(&allow)
+	} else {
+		// Acquire SQLite's writer lock before reading so a concurrent toggle-off cannot
+		// interleave between this check and inserting meeting_guests.
+		if _, err = tx.ExecContext(ctx, `UPDATE tenants SET allow_meeting_guests = allow_meeting_guests WHERE id = ? AND status <> 'deleted'`, tenantID); err != nil {
+			return err
+		}
+		err = tx.QueryRowContext(ctx, `SELECT allow_meeting_guests FROM tenants WHERE id = ? AND status <> 'deleted'`, tenantID).Scan(&allow)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if allow == 0 {
+		return ErrMeetingGuestsOff
+	}
+	return nil
 }
 
 // ---------------------------------------------------------------------
@@ -166,6 +293,11 @@ func (c *chatStore) UpsertMeeting(ctx context.Context, p UpsertMeetingParams) (*
 		// Serialise writers of one org's meeting across replicas, keyed like the row, before the
 		// read below: two creates would otherwise both insert, and two updates both apply.
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext('kymessages:meeting:' || current_schema() || ':' || $1), hashtext($2))`, tenantID, p.ID); err != nil {
+			return nil, err
+		}
+	}
+	if len(p.NewGuestTokens) > 0 || len(p.KeepGuestKeys) > 0 {
+		if err := c.requireMeetingGuestsAllowedTx(ctx, tx, tenantID); err != nil {
 			return nil, err
 		}
 	}
@@ -450,18 +582,29 @@ func (c *chatStore) GetMeetingByRoomID(ctx context.Context, tenantID, roomID str
 }
 
 func (c *chatStore) CreateMeetingGuest(ctx context.Context, g *MeetingGuest) error {
+	tenantID := normalizeTenant(g.TenantID)
 	if g.ID == "" {
 		g.ID = "gst_" + uuid.Must(uuid.NewV7()).String()
 	}
 	if g.CreatedAt == 0 {
 		g.CreatedAt = nowMilli()
 	}
-	_, err := c.store.db.ExecContext(ctx, c.store.rebind(`
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := c.requireMeetingGuestsAllowedTx(ctx, tx, tenantID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`
 		INSERT INTO meeting_guests (id, tenant_id, meeting_id, guest_key, token_hash, revoked_at, created_at)
 		VALUES (?, ?, ?, ?, ?, NULL, ?)`),
-		g.ID, normalizeTenant(g.TenantID), g.MeetingID, g.GuestKey, g.TokenHash, g.CreatedAt,
-	)
-	return err
+		g.ID, tenantID, g.MeetingID, g.GuestKey, g.TokenHash, g.CreatedAt,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (c *chatStore) GetMeetingGuestByTokenHash(ctx context.Context, tokenHash string) (*MeetingGuest, *Meeting, []MeetingWindow, error) {

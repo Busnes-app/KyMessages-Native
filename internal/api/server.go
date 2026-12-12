@@ -343,7 +343,7 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 	kyidentity.OnUserErased(func(ctx context.Context, user *store.User) error {
 		return s.eraseUser(ctx, user, revokeUser)
 	})
-	chatHub.SetGuestCheck(lobbyMgr.GuestCheck(s.isTenantActive))
+	chatHub.SetGuestCheck(lobbyMgr.GuestCheck(s.isMeetingGuestsAllowed))
 	chatHub.SetTenantRevokeHandler(func(tenantID string) {
 		if err := lobbyMgr.RevokeTenant(context.Background(), tenantID); err != nil {
 			log.Printf("[TENANCY] guest revocation failed; the org's pending revocation retries it")
@@ -666,7 +666,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/rooms/{id}/meeting/guest-link", s.requireAuthenticated(s.handleCreateRoomGuestLink))
 	s.mux.HandleFunc("POST /api/v1/meetings", s.requireAuthenticated(s.handleCreateInstantMeeting))
 	s.mux.HandleFunc("GET /api/admin/media-policy", s.requireAdmin(s.handleAdminGetMediaPolicy))
-	s.mux.HandleFunc("PUT /api/admin/media-policy", s.requireAdmin(s.handleAdminUpdateMediaPolicy))
+	s.mux.HandleFunc("PUT /api/admin/media-policy", s.tracked(s.requireAdmin(s.handleAdminUpdateMediaPolicy)))
 
 	// KyCalendar signed meeting sync
 	s.mux.HandleFunc("PUT /api/meetings/{id}", s.handleKyCalendarUpsertMeeting)

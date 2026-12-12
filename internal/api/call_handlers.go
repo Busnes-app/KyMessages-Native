@@ -6,9 +6,12 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/chat"
+	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/store"
 )
 
@@ -265,6 +268,17 @@ func (s *Server) handleRoomLobbyList(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireRoomMember(w, r, tenantID, roomID, user.ID); !ok {
 		return
 	}
+	allowed, err := s.isMeetingGuestsAllowed(r.Context(), tenantID)
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, "Failed to verify meeting policy")
+		return
+	}
+	if !allowed {
+		s.writeJSON(w, http.StatusOK, map[string]any{
+			"guests": []chat.LobbyKnockPayload{},
+		})
+		return
+	}
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"guests": s.lobby.ListWaiting(roomID),
 	})
@@ -295,6 +309,17 @@ func (s *Server) handleRoomLobbyDecide(w http.ResponseWriter, r *http.Request, a
 	if _, ok := s.requireRoomMember(w, r, tenantID, roomID, user.ID); !ok {
 		return
 	}
+	if admit {
+		allowed, err := s.isMeetingGuestsAllowed(r.Context(), tenantID)
+		if err != nil {
+			s.writeError(w, http.StatusInternalServerError, "Failed to verify meeting policy")
+			return
+		}
+		if !allowed {
+			s.suiteRefusal(w, http.StatusUnprocessableEntity, codeGuestsOff, msgGuestsOff)
+			return
+		}
+	}
 	sess, err := s.lobby.Decide(r.Context(), roomID, guestID, user.ID, admit)
 	if errors.Is(err, chat.ErrGuestNotFound) {
 		s.writeError(w, http.StatusNotFound, "Waiting guest not found")
@@ -307,6 +332,49 @@ func (s *Server) handleRoomLobbyDecide(w http.ResponseWriter, r *http.Request, a
 	s.writeJSON(w, http.StatusOK, map[string]any{"guest": sess})
 }
 
+const mediaPolicyTimeout = 10 * time.Second
+
+func (s *Server) adminPolicyTenant(w http.ResponseWriter, r *http.Request, user *store.User, bodyOrgID string) (string, bool) {
+	queryOrg := strings.TrimSpace(r.URL.Query().Get("org_id"))
+	bodyOrg := strings.TrimSpace(bodyOrgID)
+	if queryOrg != "" && bodyOrg != "" && queryOrg != bodyOrg {
+		s.writeError(w, http.StatusBadRequest, "org_id query and body mismatch")
+		return "", false
+	}
+	targetOrg := queryOrg
+	if targetOrg == "" {
+		targetOrg = bodyOrg
+	}
+	if !s.config.Tenancy.IsMultiTenant() {
+		if targetOrg != "" {
+			s.writeError(w, http.StatusBadRequest, "org_id is not accepted in single-tenant mode")
+			return "", false
+		}
+		return store.DefaultTenantID, true
+	}
+	callerTenant, ok := s.requireUserTenant(w, r, user)
+	if !ok {
+		return "", false
+	}
+	if targetOrg == "" {
+		return callerTenant, true
+	}
+	if !config.IsCanonicalUUID(targetOrg) {
+		s.writeError(w, http.StatusBadRequest, "Invalid org_id")
+		return "", false
+	}
+	target, err := s.store.Chat().GetTenant(r.Context(), targetOrg)
+	if errors.Is(err, store.ErrNotFound) || (err == nil && target.Status == store.TenantStatusDeleted) {
+		s.writeError(w, http.StatusNotFound, "Organization not found")
+		return "", false
+	}
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, "Failed to load organization")
+		return "", false
+	}
+	return target.ID, true
+}
+
 // GET /api/admin/media-policy
 func (s *Server) handleAdminGetMediaPolicy(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
@@ -314,7 +382,7 @@ func (s *Server) handleAdminGetMediaPolicy(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
-	tenantID, ok := s.requireUserTenant(w, r, user)
+	tenantID, ok := s.adminPolicyTenant(w, r, user, "")
 	if !ok {
 		return
 	}
@@ -323,12 +391,13 @@ func (s *Server) handleAdminGetMediaPolicy(w http.ResponseWriter, r *http.Reques
 		s.writeError(w, http.StatusInternalServerError, "Failed to load tenant media policy")
 		return
 	}
-	s.writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"policy": map[string]any{
-			"p2p_policy":      tenant.P2PPolicy,
-			"p2p_max_video":   tenant.P2PMaxVideo,
-			"p2p_max_audio":   tenant.P2PMaxAudio,
-			"guest_force_sfu": tenant.GuestForceSFU,
+			"p2p_policy":           tenant.P2PPolicy,
+			"p2p_max_video":        tenant.P2PMaxVideo,
+			"p2p_max_audio":        tenant.P2PMaxAudio,
+			"guest_force_sfu":      tenant.GuestForceSFU,
+			"allow_meeting_guests": tenant.AllowMeetingGuests,
 		},
 		"rtc": map[string]any{
 			"sfu_available": s.calls.SFUAvailable(),
@@ -336,7 +405,29 @@ func (s *Server) handleAdminGetMediaPolicy(w http.ResponseWriter, r *http.Reques
 			"stun_urls":     s.config.RTC.STUNURLs,
 		},
 		"stats": s.calls.Stats(),
-	})
+	}
+	if s.config.Tenancy.IsMultiTenant() {
+		resp["tenant_id"] = tenant.ID
+		tenants, err := s.store.Chat().ListTenants(r.Context())
+		if err != nil {
+			s.writeError(w, http.StatusInternalServerError, "Failed to load organizations")
+			return
+		}
+		orgs := make([]map[string]any, 0, len(tenants))
+		for _, t := range tenants {
+			if t.ID == store.DefaultTenantID {
+				continue
+			}
+			orgs = append(orgs, map[string]any{
+				"id":                   t.ID,
+				"display_name":         humanOrgName(t.DisplayName, t.ID),
+				"status":               t.Status,
+				"allow_meeting_guests": t.AllowMeetingGuests,
+			})
+		}
+		resp["orgs"] = orgs
+	}
+	s.writeJSON(w, http.StatusOK, resp)
 }
 
 // PUT /api/admin/media-policy
@@ -346,18 +437,20 @@ func (s *Server) handleAdminUpdateMediaPolicy(w http.ResponseWriter, r *http.Req
 	if !ok {
 		return
 	}
-	tenantID, ok := s.requireUserTenant(w, r, user)
-	if !ok {
+	var req struct {
+		OrgID              string `json:"org_id"`
+		P2PPolicy          string `json:"p2p_policy"`
+		P2PMaxVideo        int    `json:"p2p_max_video"`
+		P2PMaxAudio        int    `json:"p2p_max_audio"`
+		GuestForceSFU      bool   `json:"guest_force_sfu"`
+		AllowMeetingGuests *bool  `json:"allow_meeting_guests"`
+	}
+	if !decodeStrict(w, r, &req) {
+		s.writeError(w, http.StatusBadRequest, "Invalid JSON payload")
 		return
 	}
-	var req struct {
-		P2PPolicy     string `json:"p2p_policy"`
-		P2PMaxVideo   int    `json:"p2p_max_video"`
-		P2PMaxAudio   int    `json:"p2p_max_audio"`
-		GuestForceSFU bool   `json:"guest_force_sfu"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		s.writeError(w, http.StatusBadRequest, "Invalid JSON payload")
+	tenantID, ok := s.adminPolicyTenant(w, r, user, req.OrgID)
+	if !ok {
 		return
 	}
 	if req.P2PPolicy != store.P2PPolicyHybrid && req.P2PPolicy != store.P2PPolicySFUOnly {
@@ -372,27 +465,60 @@ func (s *Server) handleAdminUpdateMediaPolicy(w http.ResponseWriter, r *http.Req
 		s.writeError(w, http.StatusBadRequest, "p2p_max_audio must be between 2 and 8")
 		return
 	}
-	updated, err := s.store.Chat().UpdateTenantMediaPolicy(
-		r.Context(),
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), mediaPolicyTimeout)
+	defer cancel()
+	updated, revokedGuestIDs, err := s.store.Chat().UpdateTenantPolicy(
+		ctx,
 		tenantID,
 		req.P2PPolicy,
 		req.P2PMaxVideo,
 		req.P2PMaxAudio,
 		req.GuestForceSFU,
+		req.AllowMeetingGuests,
 	)
+	if errors.Is(err, store.ErrNotFound) {
+		s.writeError(w, http.StatusNotFound, "Organization not found")
+		return
+	}
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, "Failed to update media policy")
 		return
 	}
-	s.audit(r.Context(), user.ID, r, "admin.media_policy_updated", "tenant:"+updated.ID, updated.P2PPolicy)
-	s.writeJSON(w, http.StatusOK, map[string]any{
+	if req.AllowMeetingGuests != nil && !*req.AllowMeetingGuests {
+		_ = s.lobby.RevokeTenant(ctx, tenantID)
+		s.calls.RevokeTenantGuests(ctx, tenantID)
+		for _, gid := range revokedGuestIDs {
+			_ = s.chatHub.RevokeUser(ctx, gid)
+		}
+		if s.config.Tenancy.IsMultiTenant() {
+			_ = s.calls.DrainCleanup(ctx, tenantID, "")
+		}
+	}
+	s.audit(ctx, user.ID, r, "admin.media_policy_updated", "tenant:"+updated.ID, auditFields(
+		"saved",
+		"p2p_policy", updated.P2PPolicy,
+		"allow_meeting_guests", strconv.FormatBool(updated.AllowMeetingGuests),
+	))
+	if req.AllowMeetingGuests != nil {
+		outcome := "disabled"
+		if *req.AllowMeetingGuests {
+			outcome = "enabled"
+		}
+		s.audit(ctx, user.ID, r, "admin.meeting_guests", "tenant:"+updated.ID, auditFields(outcome))
+	}
+	resp := map[string]any{
 		"policy": map[string]any{
-			"p2p_policy":      updated.P2PPolicy,
-			"p2p_max_video":   updated.P2PMaxVideo,
-			"p2p_max_audio":   updated.P2PMaxAudio,
-			"guest_force_sfu": updated.GuestForceSFU,
+			"p2p_policy":           updated.P2PPolicy,
+			"p2p_max_video":        updated.P2PMaxVideo,
+			"p2p_max_audio":        updated.P2PMaxAudio,
+			"guest_force_sfu":      updated.GuestForceSFU,
+			"allow_meeting_guests": updated.AllowMeetingGuests,
 		},
-	})
+	}
+	if s.config.Tenancy.IsMultiTenant() {
+		resp["tenant_id"] = updated.ID
+	}
+	s.writeJSON(w, http.StatusOK, resp)
 }
 
 // Owner contention is retryable without exposing internal replica addresses or permitting

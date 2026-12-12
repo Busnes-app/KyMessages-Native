@@ -142,3 +142,27 @@ func tenantActive(ctx context.Context, st store.Store, tenantID string) (bool, e
 	}
 	return tenant.Status == store.TenantStatusActive && tenant.DirectoryReady, nil
 }
+
+// isMeetingGuestsAllowed reports whether tenantID currently permits external meeting guests.
+// Reads from the primary; in multi-tenant mode the org must also be active and directory-ready.
+func (s *Server) isMeetingGuestsAllowed(ctx context.Context, tenantID string) (bool, error) {
+	if s.config.Tenancy.IsMultiTenant() {
+		tenantID = strings.TrimSpace(tenantID)
+		if tenantID == "" {
+			return false, nil
+		}
+	} else if strings.TrimSpace(tenantID) == "" {
+		tenantID = store.DefaultTenantID
+	}
+	tenant, err := s.store.Chat().GetTenant(ctx, tenantID)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if s.config.Tenancy.IsMultiTenant() && (tenant.Status != store.TenantStatusActive || !tenant.DirectoryReady) {
+		return false, nil
+	}
+	return tenant.AllowMeetingGuests, nil
+}

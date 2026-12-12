@@ -199,6 +199,9 @@ func TestMeetingSyncAndConfinedGuestWaitingRoom(t *testing.T) {
 	if err := st.Users().UpdateUser(context.Background(), host); err != nil {
 		t.Fatal(err)
 	}
+	if _, _, err := st.Chat().SetTenantAllowMeetingGuests(context.Background(), store.DefaultTenantID, true); err != nil {
+		t.Fatal(err)
+	}
 
 	// 1. KyCalendar upserts a meeting via syncauth-signed PUT /api/meetings/{id}.
 	now := time.Now().UTC()

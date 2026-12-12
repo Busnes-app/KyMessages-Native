@@ -301,7 +301,10 @@ func TestMultiTenantCrossOrgIsolation(t *testing.T) {
 		t.Fatalf("server search = %d, want 404 now that it is removed: %s", rec.Code, rec.Body.String())
 	}
 
-	// 4. Cross-org instant meeting invite must fail.
+	// 4. Cross-org instant meeting invite must fail (even with guests enabled for org-alpha).
+	if _, _, err := st.Chat().SetTenantAllowMeetingGuests(context.Background(), "00000000-0000-4000-8000-00000000000a", true); err != nil {
+		t.Fatal(err)
+	}
 	rec = doBearerJSON(t, srv, http.MethodPost, "/api/v1/meetings", aliceTok, map[string]any{
 		"title":      "Cross-Org Attempt",
 		"member_ids": []string{carol.ID},
@@ -548,6 +551,9 @@ func TestMultiTenantDirectoryWebhookAndOrgLifecycle(t *testing.T) {
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &roomCreated)
 
+	if _, _, err := st.Chat().SetTenantAllowMeetingGuests(context.Background(), "00000000-0000-4000-8000-00000000000a", true); err != nil {
+		t.Fatal(err)
+	}
 	rec = doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+roomCreated.Room.ID+"/meeting/guest-link", evaTok, nil, nil)
 	if rec.Code != http.StatusOK && rec.Code != http.StatusCreated {
 		t.Fatalf("create guest link = %d: %s", rec.Code, rec.Body.String())

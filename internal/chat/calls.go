@@ -206,10 +206,13 @@ func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallR
 		req.TenantID = store.DefaultTenantID
 	}
 	tenant, err := m.chatStore.GetTenant(ctx, req.TenantID)
-	if err == nil && tenant.Status != store.TenantStatusActive {
+	if err == nil && (tenant.Status != store.TenantStatusActive || (req.IsGuest && !tenant.AllowMeetingGuests)) {
 		return nil, ErrTenantInactive
 	}
 	if err != nil {
+		if req.IsGuest {
+			return nil, ErrTenantInactive
+		}
 		// Fall back to safe defaults if tenant row is missing in unit tests.
 		tenant = &store.Tenant{
 			ID:            req.TenantID,
@@ -337,7 +340,7 @@ func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallR
 	// Check the org again now the peer is registered, before any token exists. A suspension that
 	// committed first is seen here and the join takes itself back out; one that commits later
 	// finds the peer and its revocation removes it.
-	if !m.tenantStillActive(ctx, req.TenantID) {
+	if !m.tenantAllowsJoin(ctx, req.TenantID, req.IsGuest) {
 		m.Leave(ctx, req.RoomID, req.UserID)
 		return nil, ErrTenantInactive
 	}
@@ -363,7 +366,7 @@ func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallR
 	}
 	// The token is handed out only if the org is still active and the peer outlived setup. A
 	// peer that left or was replaced by a newer join is not touched: that seat is not ours now.
-	if !m.tenantStillActive(ctx, req.TenantID) {
+	if !m.tenantAllowsJoin(ctx, req.TenantID, req.IsGuest) {
 		m.Leave(ctx, req.RoomID, req.UserID)
 		return nil, ErrTenantInactive
 	}
@@ -422,6 +425,28 @@ func (m *CallManager) RevokeTenant(ctx context.Context, tenantID string) {
 	}
 }
 
+// RevokeTenantGuests removes only external guest peers of tenantID from calls on this pod,
+// leaving internal members' calls intact.
+func (m *CallManager) RevokeTenantGuests(ctx context.Context, tenantID string) {
+	type seat struct{ roomID, userID string }
+	var seats []seat
+	m.mu.Lock()
+	for roomID, c := range m.calls {
+		if c.session.TenantID != tenantID {
+			continue
+		}
+		for _, p := range c.peers {
+			if p.IsGuest {
+				seats = append(seats, seat{roomID, p.UserID})
+			}
+		}
+	}
+	m.mu.Unlock()
+	for _, s := range seats {
+		m.Leave(ctx, s.roomID, s.userID)
+	}
+}
+
 // SetUserCheck registers the account check ReconcileTenants applies to member peers.
 func (m *CallManager) SetUserCheck(fn func(ctx context.Context, userID string) (bool, error)) {
 	m.userActive = fn
@@ -455,6 +480,8 @@ func (m *CallManager) ReconcileTenants(ctx context.Context) {
 		tenant, err := m.chatStore.GetTenant(ctx, tenantID)
 		if err == nil && tenant.Status != store.TenantStatusActive {
 			m.RevokeTenant(ctx, tenantID)
+		} else if err == nil && !tenant.AllowMeetingGuests {
+			m.RevokeTenantGuests(ctx, tenantID)
 		}
 	}
 }
@@ -479,12 +506,15 @@ func (m *CallManager) reconcileUsers(ctx context.Context) {
 	}
 }
 
-func (m *CallManager) tenantStillActive(ctx context.Context, tenantID string) bool {
+func (m *CallManager) tenantAllowsJoin(ctx context.Context, tenantID string, isGuest bool) bool {
 	tenant, err := m.chatStore.GetTenant(ctx, tenantID)
 	if errors.Is(err, store.ErrNotFound) {
-		return true // unit tests without a tenant row, as above
+		return !isGuest // unit tests without a tenant row, as above; guests stay fail-closed
 	}
-	return err == nil && tenant.Status == store.TenantStatusActive
+	if err != nil || tenant.Status != store.TenantStatusActive {
+		return false
+	}
+	return !isGuest || tenant.AllowMeetingGuests
 }
 
 // Leave removes userID from the active call in roomID, ending the call if empty or

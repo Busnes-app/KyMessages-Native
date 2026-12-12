@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Settings as SettingsIcon, Database, Palette, Radio, Wifi } from 'lucide-react';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { BrandingPanel } from '../components/BrandingPanel';
@@ -15,6 +15,10 @@ interface SettingsProps {
 export const Settings: React.FC<SettingsProps> = ({ settings, onBrandingChanged }) => {
   const driver = settings?.db_driver;
   const [mediaInfo, setMediaInfo] = useState<AdminMediaPolicyResponse | null>(null);
+  const [selectedOrgId, setSelectedOrgId] = useState<string>('');
+  const [loadedOrgId, setLoadedOrgId] = useState<string>('');
+  const [loadingOrg, setLoadingOrg] = useState(false);
+  const orgReqSeq = useRef(0);
   const [policyForm, setPolicyForm] = useState<MediaPolicyConfig | null>(null);
   const [savingMedia, setSavingMedia] = useState(false);
   const [mediaNotice, setMediaNotice] = useState('');
@@ -26,6 +30,8 @@ export const Settings: React.FC<SettingsProps> = ({ settings, onBrandingChanged 
       .then((res) => {
         if (!active) return;
         setMediaInfo(res);
+        setSelectedOrgId(res.tenant_id ?? '');
+        setLoadedOrgId(res.tenant_id ?? '');
         setPolicyForm(res.policy);
       })
       .catch(() => {
@@ -36,15 +42,49 @@ export const Settings: React.FC<SettingsProps> = ({ settings, onBrandingChanged 
     };
   }, []);
 
+  const handleSelectOrg = async (orgId: string) => {
+    const seq = ++orgReqSeq.current;
+    setSelectedOrgId(orgId);
+    setLoadingOrg(true);
+    setMediaNotice('');
+    setMediaError('');
+    try {
+      const res = await fetchAdminMediaPolicy(orgId);
+      if (seq !== orgReqSeq.current) return;
+      setMediaInfo(res);
+      setLoadedOrgId(res.tenant_id ?? orgId);
+      setPolicyForm(res.policy);
+    } catch (err) {
+      if (seq !== orgReqSeq.current) return;
+      setMediaError(err instanceof Error ? err.message : 'Could not load organisation policy');
+    } finally {
+      if (seq === orgReqSeq.current) {
+        setLoadingOrg(false);
+      }
+    }
+  };
+
   const handleSaveMediaPolicy = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!policyForm) return;
+    if (!policyForm || loadingOrg) return;
+    if (mediaInfo?.orgs && selectedOrgId !== loadedOrgId) return;
     setSavingMedia(true);
     setMediaNotice('');
     setMediaError('');
     try {
-      const updated = await updateAdminMediaPolicy(policyForm);
-      setMediaInfo((prev) => (prev ? { ...prev, policy: updated } : prev));
+      const orgId = mediaInfo?.orgs ? loadedOrgId || undefined : undefined;
+      const updated = await updateAdminMediaPolicy(policyForm, orgId);
+      setMediaInfo((prev) =>
+        prev
+          ? {
+              ...prev,
+              policy: updated,
+              orgs: prev.orgs?.map((o) =>
+                o.id === (orgId ?? prev.tenant_id) ? { ...o, allow_meeting_guests: updated.allow_meeting_guests } : o,
+              ),
+            }
+          : prev,
+      );
       setPolicyForm(updated);
       setMediaNotice('Calling media policy saved.');
     } catch (err) {
@@ -137,6 +177,36 @@ export const Settings: React.FC<SettingsProps> = ({ settings, onBrandingChanged 
           </p>
 
           <form onSubmit={handleSaveMediaPolicy} style={{ display: 'grid', gap: '14px' }}>
+            {mediaInfo.orgs && mediaInfo.orgs.length > 0 && (
+              <label style={{ display: 'grid', gap: '6px', fontSize: '13px', maxWidth: '380px' }}>
+                <span>Organisation</span>
+                <select
+                  value={selectedOrgId}
+                  onChange={(e) => void handleSelectOrg(e.target.value)}
+                >
+                  {mediaInfo.orgs.map((org) => (
+                    <option key={org.id} value={org.id}>
+                      {org.display_name ? `${org.display_name} (${org.id})` : org.id}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+
+            <div style={{ display: 'grid', gap: '4px' }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', cursor: 'pointer', fontWeight: 500 }}>
+                <input
+                  type="checkbox"
+                  checked={policyForm.allow_meeting_guests}
+                  onChange={(e) => setPolicyForm({ ...policyForm, allow_meeting_guests: e.target.checked })}
+                />
+                <span>Let people outside the organisation join meetings</span>
+              </label>
+              <span style={{ color: 'var(--ink-muted, var(--ink))', fontSize: '12px', paddingLeft: '24px' }}>
+                Off by default. Turning this off revokes existing guest invite links and disconnects active guests.
+              </span>
+            </div>
+
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '14px' }}>
               <label style={{ display: 'grid', gap: '6px', fontSize: '13px' }}>
                 <span>Routing Policy</span>
@@ -194,7 +264,7 @@ export const Settings: React.FC<SettingsProps> = ({ settings, onBrandingChanged 
             {mediaNotice && <div className="dr-alert dr-alert-success" role="status">{mediaNotice}</div>}
 
             <div>
-              <button type="submit" disabled={savingMedia}>
+              <button type="submit" disabled={savingMedia || loadingOrg || (Boolean(mediaInfo.orgs) && selectedOrgId !== loadedOrgId)}>
                 {savingMedia ? 'Saving…' : 'Save Media Policy'}
               </button>
             </div>
