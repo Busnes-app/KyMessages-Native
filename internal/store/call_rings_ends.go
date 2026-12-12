@@ -200,7 +200,7 @@ func (c *chatStore) DeclineRing(ctx context.Context, ringID, sessionHash, userID
 	st := c.store
 	state := ""
 	err := c.ringTx(ctx, func(tx *sql.Tx, now int64) error {
-		r, err := st.lockRingTx(ctx, tx, `id = ? AND target_session_token_hash = ? AND target_user_id = ? AND target_tenant_id = ?`,
+		r, err := st.lockRingGroupTx(ctx, tx, `id = ? AND target_session_token_hash = ? AND target_user_id = ? AND target_tenant_id = ?`,
 			ringID, sessionHash, userID, normalizeTenant(tenantID))
 		if err != nil {
 			return err
@@ -311,7 +311,7 @@ func (c *chatStore) PutCallSeatForRing(ctx context.Context, cs *CallSession, sea
 
 // answerRingTx: callID, when set, is the only generation the seat may join.
 func (s *SQLStore) answerRingTx(ctx context.Context, tx *sql.Tx, now int64, a RingAnswer, seats RingSeats, callID string) (RingJoin, error) {
-	r, err := s.lockRingTx(ctx, tx, `id = ? AND target_session_token_hash = ? AND target_user_id = ? AND target_tenant_id = ?
+	r, err := s.lockRingGroupTx(ctx, tx, `id = ? AND target_session_token_hash = ? AND target_user_id = ? AND target_tenant_id = ?
 		AND room_id = ? AND room_tenant_id = ?`, a.RingID, a.SessionHash, a.UserID, normalizeTenant(a.UserTenantID),
 		a.RoomID, normalizeTenant(a.RoomTenantID))
 	if err != nil {

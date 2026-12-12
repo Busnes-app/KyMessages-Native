@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -834,5 +835,96 @@ func TestRingDueWakesFairAcrossOrgs(t *testing.T) {
 	}
 	if got := tenants(1); got[f.tenant] != 1 || got["org-b"] != 1 || len(got) != 2 {
 		t.Fatalf("one per org: %v", got)
+	}
+}
+
+// Two devices of one user declining (or one declining while the other answers) at the same
+// moment both get a final state: neither transaction deadlocks on the other's ring.
+func TestRingConcurrentDevicesNeverDeadlock(t *testing.T) {
+	t.Parallel()
+	f := newRingFix(t, "usr_a", "usr_b")
+	a, b := f.device("usr_b"), f.device("usr_b")
+	for i := range 12 {
+		if i > 0 {
+			f.exec(`DELETE FROM attempt_counters`) // the decline cooldown and hourly caps
+			f.startCall()
+		}
+		f.ring()
+		ringA, _, _ := f.ringOf(a)
+		ringB, _, _ := f.ringOf(b)
+		start := make(chan struct{})
+		errs := make([]error, 2)
+		var wg sync.WaitGroup
+		for j, act := range []func() error{
+			func() error { _, err := f.s.Chat().DeclineRing(f.ctx, ringA, a, "usr_b", ""); return err },
+			func() error {
+				if i%2 == 0 {
+					_, err := f.s.Chat().DeclineRing(f.ctx, ringB, b, "usr_b", "")
+					return err
+				}
+				f.seat(f.call.ID, "usr_b", b)
+				_, err := f.s.Chat().AnswerRing(f.ctx, RingAnswer{RingID: ringB, SessionHash: b, UserID: "usr_b", RoomID: f.room}, f.seats)
+				if errors.Is(err, ErrRingEnded) {
+					err = nil // declined first: a final state, not a failure
+				}
+				return err
+			},
+		} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				errs[j] = act()
+			}()
+		}
+		close(start)
+		wg.Wait()
+		if err := errors.Join(errs...); err != nil {
+			t.Fatalf("round %d: %v", i, err)
+		}
+		if f.state(a) == RingRinging || f.state(a) == RingPending || f.state(b) == RingRinging || f.state(b) == RingPending {
+			t.Fatalf("round %d left a ring open: %s %s", i, f.state(a), f.state(b))
+		}
+	}
+}
+
+// On PostgreSQL a decline or answer locks all the target's rings of the call before its own,
+// so a second device's writer waits for the first instead of taking its ring and then
+// waiting in a cycle.
+func TestRingGroupLockOrdersDevices(t *testing.T) {
+	t.Parallel()
+	f := newRingFix(t, "usr_a", "usr_b")
+	if f.s.driver != "postgres" {
+		t.Skip("SQLite has one writer")
+	}
+	a, b := f.device("usr_b"), f.device("usr_b")
+	f.ring()
+	ringA, _, _ := f.ringOf(a)
+	ringB, _, _ := f.ringOf(b)
+	tx1, err := f.s.db.BeginTx(f.ctx, nil)
+	f.must(err)
+	defer func() { _ = tx1.Rollback() }()
+	if _, err := f.s.lockRingGroupTx(f.ctx, tx1, `id = ?`, ringA); err != nil {
+		t.Fatal(err)
+	}
+	got := make(chan error, 1)
+	go func() {
+		tx2, err := f.s.db.BeginTx(f.ctx, nil)
+		if err != nil {
+			got <- err
+			return
+		}
+		defer func() { _ = tx2.Rollback() }()
+		_, err = f.s.lockRingGroupTx(f.ctx, tx2, `id = ?`, ringB)
+		got <- err
+	}()
+	select {
+	case err := <-got:
+		t.Fatalf("the second device locked its ring while the first held the group: %v", err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	f.must(tx1.Commit())
+	if err := <-got; err != nil {
+		t.Fatal(err)
 	}
 }

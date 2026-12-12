@@ -134,6 +134,40 @@ func (s *SQLStore) lockRingTx(ctx context.Context, tx *sql.Tx, match string, arg
 	return &r, err
 }
 
+// lockRingGroupTx is lockRingTx for a writer that may end the target's other rings of the
+// call too (decline, answer): on PostgreSQL it first locks all of them in id order, as
+// endRingsTx does, so two devices of one user acting at once queue instead of deadlocking.
+// A ring's generation and target never change, so the unlocked read is safe.
+func (s *SQLStore) lockRingGroupTx(ctx context.Context, tx *sql.Tx, match string, args ...any) (*ringRow, error) {
+	if s.driver == "postgres" {
+		var gen, target string
+		err := tx.QueryRowContext(ctx, s.rebind(`SELECT call_generation, target_user_id FROM call_rings WHERE `+match), args...).Scan(&gen, &target)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
+		if err := s.lockRingIDsTx(ctx, tx, `call_generation = ? AND target_user_id = ?`, gen, target); err != nil {
+			return nil, err
+		}
+	}
+	return s.lockRingTx(ctx, tx, match, args...)
+}
+
+// lockRingIDsTx locks the rings matching where in id order (PostgreSQL; SQLite has one writer).
+func (s *SQLStore) lockRingIDsTx(ctx context.Context, tx *sql.Tx, where string, args ...any) error {
+	if s.driver != "postgres" {
+		return nil
+	}
+	rows, err := tx.QueryContext(ctx, s.rebind(`SELECT id FROM call_rings WHERE `+where+` ORDER BY id FOR UPDATE`), args...)
+	if err != nil {
+		return err
+	}
+	_, err = scanStrings(rows)
+	return err
+}
+
 func (s *SQLStore) nowTx(ctx context.Context, q execQuerier) (int64, error) {
 	var now int64
 	err := q.QueryRowContext(ctx, `SELECT `+s.dbNowMillis()).Scan(&now)
@@ -257,6 +291,10 @@ type ringEnd struct {
 // endRingsTx moves every open ring matching where to e.state, drops their unsent ring wakes
 // and queues ends for those already sent.
 func (s *SQLStore) endRingsTx(ctx context.Context, tx *sql.Tx, now int64, e ringEnd, where string, args ...any) error {
+	// Lock in id order first: every multi-ring writer does, so none waits in a cycle.
+	if err := s.lockRingIDsTx(ctx, tx, openRingSQL+` AND (`+where+`)`, args...); err != nil {
+		return err
+	}
 	rows, err := tx.QueryContext(ctx, s.rebind(`UPDATE call_rings SET state = ?, ended_at = ? WHERE `+openRingSQL+` AND (`+where+`)
 		RETURNING id, target_session_token_hash, sent_at`), append([]any{e.state, now}, args...)...)
 	if err != nil {
