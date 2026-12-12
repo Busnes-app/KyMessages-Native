@@ -175,6 +175,8 @@ type PushConfig struct {
 	VAPIDPrivateKey string `json:"-"` // Optional base64url 32-byte P-256 scalar; defaults to <DataDir>/vapid.key
 	VAPIDSubject    string `json:"vapid_subject"`
 	AllowPrivate    bool   `json:"-"` // Tests only
+	// FCMServiceAccount is KY_FCM_SERVICE_ACCOUNT_FILE, parsed; nil when unset.
+	FCMServiceAccount *FCMServiceAccount `json:"-"`
 }
 
 // RTCConfig holds native hybrid P2P + LiveKit SFU calling settings.
@@ -557,6 +559,15 @@ func loadFromEnv(tenancyMode string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	fcmAccount, err := fcmFromEnv()
+	if err != nil {
+		return nil, err
+	}
+
+	webAbsTTL, webIdleTTL, nativeAbsTTL, nativeIdleTTL, err := sessionTTLsFromEnv(multi)
+	if err != nil {
+		return nil, err
+	}
 
 	cfg := &Config{
 		Tenancy: TenancyConfig{
@@ -585,13 +596,16 @@ func loadFromEnv(tenancyMode string) (*Config, error) {
 			EncryptionKey:   encryptionKey,
 		},
 		Security: SecurityConfig{
-			SessionSecret:  sessionSecret,
-			EncryptionKey:  encryptionKey,
-			CookieSecure:   cookieSecure,
-			CookieDomain:   getEnv("KY_COOKIE_DOMAIN", ""),
-			SessionTTL:     SingleTenantSessionTTL,
-			TrustedProxies: trustedProxies,
-			AdminUsername:  adminUsername,
+			SessionSecret:        sessionSecret,
+			EncryptionKey:        encryptionKey,
+			CookieSecure:         cookieSecure,
+			CookieDomain:         getEnv("KY_COOKIE_DOMAIN", ""),
+			SessionTTL:           webAbsTTL,
+			SessionIdleTTL:       webIdleTTL,
+			NativeSessionTTL:     nativeAbsTTL,
+			NativeSessionIdleTTL: nativeIdleTTL,
+			TrustedProxies:       trustedProxies,
+			AdminUsername:        adminUsername,
 		}.EffectiveForTenancy(TenancyConfig{Mode: tenancyMode, StaffOrgID: staffOrgID, Cells: cells}),
 		SSO: SSOConfig{
 			Enabled:              getEnvBool("KY_SSO_ENABLED", true),
@@ -625,9 +639,10 @@ func loadFromEnv(tenancyMode string) (*Config, error) {
 			PendingTTL:          DefaultPendingAttachmentTTL,
 		},
 		Push: PushConfig{
-			Disabled:        !getEnvBool("KY_PUSH_ENABLED", true),
-			VAPIDPrivateKey: strings.TrimSpace(os.Getenv("KY_VAPID_PRIVATE_KEY")),
-			VAPIDSubject:    strings.TrimSpace(os.Getenv("KY_VAPID_SUBJECT")),
+			Disabled:          !getEnvBool("KY_PUSH_ENABLED", true),
+			VAPIDPrivateKey:   strings.TrimSpace(os.Getenv("KY_VAPID_PRIVATE_KEY")),
+			VAPIDSubject:      strings.TrimSpace(os.Getenv("KY_VAPID_SUBJECT")),
+			FCMServiceAccount: fcmAccount,
 		},
 		KyPost:     kypostPair,
 		KyCalendar: kycalendarPair,

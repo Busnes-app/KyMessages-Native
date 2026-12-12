@@ -72,7 +72,7 @@ func (c *chatStore) callLeaseTx(ctx context.Context, tx *sql.Tx, cs *CallSession
 // PutCallSeat binds SFU credentials to a durable opaque account/peer link before they leave
 // the server. User/guest locks serialize it with revocation; the owner generation fences it.
 func (c *chatStore) PutCallSeat(ctx context.Context, cs *CallSession, seat CallSeat) error {
-	return c.putCallSeat(ctx, cs, seat, false)
+	return c.putCallSeat(ctx, cs, seat, false, nil, nil)
 }
 
 // CreateOwnedCallSession commits a new call and its first authorized seat together.
@@ -82,10 +82,13 @@ func (c *chatStore) CreateOwnedCallSession(ctx context.Context, cs *CallSession,
 		return ErrInvalidInput
 	}
 	prepareCallSession(cs)
-	return c.putCallSeat(ctx, cs, seat, true)
+	return c.putCallSeat(ctx, cs, seat, true, nil, nil)
 }
 
-func (c *chatStore) putCallSeat(ctx context.Context, cs *CallSession, seat CallSeat, create bool) error {
+// before runs under the owner fence ahead of any call or seat write; ErrRingEnded from it
+// still commits (a refused answer keeps its ring's finalization). after runs once the seat
+// is in. A human seat answers that user's rings for this call in the same transaction.
+func (c *chatStore) putCallSeat(ctx context.Context, cs *CallSession, seat CallSeat, create bool, before, after func(*sql.Tx) error) error {
 	userID, peerID, guest := seat.UserID, seat.PeerID, seat.Guest
 	if !guest && seat.SessionHash == "" {
 		return ErrInvalidInput
@@ -136,6 +139,16 @@ func (c *chatStore) putCallSeat(ctx context.Context, cs *CallSession, seat CallS
 			return ErrCallCleanupPending
 		}
 	}
+	if before != nil {
+		if err := before(tx); err != nil {
+			if errors.Is(err, ErrRingEnded) {
+				if cerr := tx.Commit(); cerr != nil {
+					return cerr
+				}
+			}
+			return err
+		}
+	}
 	if create {
 		if err := c.insertCallSession(ctx, tx, cs); err != nil {
 			return err
@@ -158,6 +171,16 @@ func (c *chatStore) putCallSeat(ctx context.Context, cs *CallSession, seat CallS
 		return err
 	} else if n != 1 {
 		return ErrCallStateStale
+	}
+	if !guest {
+		if err := c.store.endCallRingsTx(ctx, tx, RingAnswered, `call_generation = ? AND target_user_id = ?`, cs.ID, userID); err != nil {
+			return err
+		}
+	}
+	if after != nil {
+		if err := after(tx); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -280,6 +303,9 @@ func (c *chatStore) EndOwnedCallSession(ctx context.Context, cs *CallSession, en
 		endedAt = nowMilli()
 	}
 	if err := oneRow(tx.ExecContext(ctx, c.store.rebind(`UPDATE call_sessions SET ended_at=COALESCE(ended_at,?) WHERE tenant_id=? AND room_id=? AND id=?`), endedAt, cs.TenantID, cs.RoomID, cs.ID)); err != nil {
+		return err
+	}
+	if err := c.store.endCallRingsTx(ctx, tx, RingCancelled, `call_generation = ?`, cs.ID); err != nil {
 		return err
 	}
 	return tx.Commit()

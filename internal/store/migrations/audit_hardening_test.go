@@ -23,7 +23,7 @@ func beforeAuditHardening(t *testing.T, seed ...string) (*sql.DB, string) {
 	}
 	t.Cleanup(func() { db.Close() })
 
-	if err := migrations.RunThrough(ctx, db, cfg.Driver, 77); err != nil {
+	if err := migrations.RunThrough(ctx, db, cfg.Driver, 78); err != nil {
 		t.Fatal(err)
 	}
 	for _, stmt := range []string{
@@ -37,7 +37,7 @@ func beforeAuditHardening(t *testing.T, seed ...string) (*sql.DB, string) {
 	}
 	for _, stmt := range seed {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
-			t.Fatalf("seed v77: %v", err)
+			t.Fatalf("seed v78: %v", err)
 		}
 	}
 	return db, cfg.Driver

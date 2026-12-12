@@ -174,6 +174,9 @@ func (s *sessionStore) ApplySSOLogout(ctx context.Context, issuer, subject, orgI
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return "", nil, err
 	}
+	if err := s.store.finalizeSessionRingsTx(ctx, tx, true, predicate, args...); err != nil {
+		return "", nil, err
+	}
 	if _, err := tx.ExecContext(ctx, s.store.rebind("DELETE FROM sessions WHERE "+predicate), args...); err != nil {
 		return "", nil, err
 	}

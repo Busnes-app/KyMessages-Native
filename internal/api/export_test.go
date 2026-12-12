@@ -65,3 +65,28 @@ func DispatchMessagePushForTest(s *Server, ctx context.Context, tenantID, roomID
 func PushPayloadsForTest(room *store.Room, sender string) (push.Payload, push.Payload) {
 	return messagePushPayload(room, sender), callPushPayload(room, sender)
 }
+
+// FCMFunc stands in for the FCM sender (a fake endpoint, never real credentials). Test-only.
+type FCMFunc func(ctx context.Context, token, wake string, ttl time.Duration, high bool) error
+
+func (f FCMFunc) Send(ctx context.Context, token, wake string, ttl time.Duration, high bool) error {
+	return f(ctx, token, wake, ttl, high)
+}
+
+// SetFCMForTest installs the FCM sender the ring worker uses. Test-only.
+func SetFCMForTest(s *Server, f FCMFunc) {
+	if f == nil {
+		s.fcm = nil // no FCM sender configured
+		return
+	}
+	s.fcm = f
+}
+
+// RingTickForTest runs one pass of the ring loop's 1 s tick (expiry, then the outbox) and
+// SweepRingsForTest its 30 s sweep, synchronously. Test-only.
+func RingTickForTest(s *Server, ctx context.Context) { s.ringTick(ctx); s.wakeSends.Wait() }
+
+// RingTickNoWaitForTest is one tick that leaves its sends running; WaitWakeSendsForTest waits.
+func RingTickNoWaitForTest(s *Server, ctx context.Context) { s.ringTick(ctx) }
+func WaitWakeSendsForTest(s *Server)                       { s.wakeSends.Wait() }
+func SweepRingsForTest(s *Server, ctx context.Context)     { s.sweepRings(ctx) }

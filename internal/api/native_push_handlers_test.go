@@ -119,6 +119,20 @@ func TestNativePushRefusals(t *testing.T) {
 	if rec.Code != http.StatusForbidden || nativeTargetOf(t, st, tok) != nil {
 		t.Fatalf("cookie session: %d %s", rec.Code, rec.Body.String())
 	}
+	// An empty Bearer header makes the middleware fall back to the cookie: still not native.
+	for _, method := range []string{http.MethodPut, http.MethodDelete} {
+		req = httptest.NewRequest(method, "/api/v1/push/native", strings.NewReader(`{"transport":"fcm","token":"`+testFCMToken+`","capabilities":["ring.v1"]}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer ")
+		req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: tok})
+		req.AddCookie(&http.Cookie{Name: auth.CSRFCookieName, Value: "csrf-pair"})
+		req.Header.Set(auth.HeaderCSRF, "csrf-pair")
+		rec = httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden || nativeTargetOf(t, st, tok) != nil {
+			t.Fatalf("%s with an empty Bearer and a cookie: %d %s", method, rec.Code, rec.Body.String())
+		}
+	}
 }
 
 func TestNativePushIsRateLimitedPerUser(t *testing.T) {

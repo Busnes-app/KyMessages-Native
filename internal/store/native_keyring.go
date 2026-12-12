@@ -222,6 +222,9 @@ func (s *sessionStore) expireSession(ctx context.Context, tokenHash, userID, sid
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := s.store.finalizeSessionRingsTx(ctx, tx, true, `token_hash = ? AND hard_expires_at IS NULL`, tokenHash); err != nil {
+		return err
+	}
 	res, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM sessions WHERE token_hash = ? AND hard_expires_at IS NULL`), tokenHash)
 	if err != nil {
 		return err
@@ -254,6 +257,9 @@ func (s *sessionStore) expireSessionIfExpired(ctx context.Context, tokenHash, us
 	nowUTC := now.UTC()
 	var n int64
 	if s.store.driver == "postgres" {
+		if err := s.store.finalizeSessionRingsTx(ctx, tx, true, `token_hash = ? AND (expires_at <= ? OR (hard_expires_at IS NOT NULL AND hard_expires_at <= ?))`, tokenHash, nowUTC, nowUTC); err != nil {
+			return false, err
+		}
 		res, err := tx.ExecContext(ctx, `
 DELETE FROM sessions
 WHERE token_hash = $1
@@ -282,6 +288,9 @@ WHERE token_hash = $1
 		}
 		if nowUTC.Before(eff) {
 			return false, nil
+		}
+		if err := s.store.finalizeSessionRingsTx(ctx, tx, true, `token_hash = ?`, tokenHash); err != nil {
+			return false, err
 		}
 		res, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE token_hash = ?`, tokenHash)
 		if err != nil {
@@ -317,6 +326,9 @@ func (s *sessionStore) RevokeSessionToken(ctx context.Context, tokenHash string)
 	err = tx.QueryRowContext(ctx, s.store.rebind(`SELECT user_id, sso_sid FROM sessions WHERE token_hash = ?`), tokenHash).Scan(&userID, &sid)
 	found := err == nil
 	if err != nil && !errorsIs(err, sql.ErrNoRows) {
+		return err
+	}
+	if err := s.store.finalizeSessionRingsTx(ctx, tx, true, `token_hash = ?`, tokenHash); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM sessions WHERE token_hash = ?`), tokenHash); err != nil {

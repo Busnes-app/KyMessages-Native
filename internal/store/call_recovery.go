@@ -90,5 +90,10 @@ func (c *chatStore) QueueOwnedCallSeatRemoval(ctx context.Context, cs *CallSessi
 	if err := queueCallSeatsTx(ctx, c.store, tx, `call_seats.tenant_id=? AND call_seats.room_id=? AND call_seats.call_id=? AND call_seats.user_id=? AND call_seats.peer_id=? AND call_seats.session_hash=? AND call_seats.media_epoch=?`, cs.TenantID, cs.RoomID, cs.ID, seat.UserID, seat.PeerID, seat.SessionHash, cs.Epoch); err != nil {
 		return err
 	}
+	// A caller who leaves takes their rings with them.
+	if err := c.store.endCallRingsTx(ctx, tx, RingCancelled, `call_generation = ? AND caller_user_id = ?
+		AND NOT EXISTS (SELECT 1 FROM call_seats p WHERE p.call_id = call_rings.call_generation AND p.user_id = call_rings.caller_user_id)`, cs.ID, seat.UserID); err != nil {
+		return err
+	}
 	return tx.Commit()
 }

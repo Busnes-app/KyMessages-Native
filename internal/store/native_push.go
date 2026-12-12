@@ -122,27 +122,30 @@ func (c *chatStore) UpsertNativePushTarget(ctx context.Context, t *NativePushTar
 
 	if maxPerUser > 0 {
 		rows, err := tx.QueryContext(ctx, st.rebind(`
-			SELECT id FROM native_push_targets WHERE user_id = ? AND id <> ?
+			SELECT session_token_hash FROM native_push_targets WHERE user_id = ? AND id <> ?
 			ORDER BY last_ok_at DESC, id DESC`), out.UserID, out.ID)
 		if err != nil {
 			return nil, err
 		}
 		var stale []string
 		for kept := 1; rows.Next(); kept++ {
-			var id string
-			if err := rows.Scan(&id); err != nil {
+			var session string
+			if err := rows.Scan(&session); err != nil {
 				_ = rows.Close()
 				return nil, err
 			}
 			if kept >= maxPerUser {
-				stale = append(stale, id)
+				stale = append(stale, session)
 			}
 		}
 		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 			return nil, err
 		}
-		for _, id := range stale {
-			if _, err := tx.ExecContext(ctx, st.rebind(`DELETE FROM native_push_targets WHERE id = ?`), id); err != nil {
+		for _, session := range stale {
+			if err := st.finalizeTargetRingsTx(ctx, tx, session, true); err != nil {
+				return nil, err
+			}
+			if _, err := tx.ExecContext(ctx, st.rebind(`DELETE FROM native_push_targets WHERE session_token_hash = ?`), session); err != nil {
 				return nil, err
 			}
 		}
@@ -195,8 +198,19 @@ func (c *chatStore) GetNativePushTarget(ctx context.Context, sessionHash string)
 	return &t, nil
 }
 
-// DeleteNativePushTarget removes the session's target; no row is not an error.
+// DeleteNativePushTarget removes the session's target; no row is not an error. Its ringing
+// rings are cancelled first, their ends carrying a sealed delivery snapshot (§4.2).
 func (c *chatStore) DeleteNativePushTarget(ctx context.Context, sessionHash string) error {
-	_, err := c.store.db.ExecContext(ctx, c.store.rebind(`DELETE FROM native_push_targets WHERE session_token_hash = ?`), sessionHash)
-	return err
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := c.store.finalizeTargetRingsTx(ctx, tx, sessionHash, true); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`DELETE FROM native_push_targets WHERE session_token_hash = ?`), sessionHash); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
