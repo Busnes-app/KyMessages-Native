@@ -487,6 +487,11 @@ func (s *Server) handleAdminUpdateMediaPolicy(w http.ResponseWriter, r *http.Req
 		s.writeError(w, http.StatusNotFound, "Organization not found")
 		return
 	}
+	if errors.Is(err, store.ErrCallCleanupPending) {
+		w.Header().Set("Retry-After", "1")
+		s.writeError(w, http.StatusServiceUnavailable, "Guest media eviction is pending; retry")
+		return
+	}
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, "Failed to update media policy")
 		return

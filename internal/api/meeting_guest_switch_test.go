@@ -15,6 +15,7 @@ import (
 	"github.com/Busnes-app/ky_server_base/internal/api"
 	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/store"
+	"github.com/Busnes-app/ky_server_base/internal/testdb"
 	"github.com/coder/websocket"
 )
 
@@ -1423,6 +1424,319 @@ func TestMeetingGuestSwitchDisableProtectsMembersAndRetriesReplacementSetup(t *t
 		}
 		if pending, err := st.Chat().PendingCallEvictions(ctx, replicaOrgA, "", 10); err != nil || len(pending) != 0 {
 			t.Fatalf("unexpected pending evictions for hosted member-only call: %+v err=%v", pending, err)
+		}
+	})
+}
+
+type policyHookStore struct {
+	store.Store
+	beforeEnable func(tenantID string)
+}
+
+func (s *policyHookStore) Chat() store.ChatStore {
+	return &policyHookChatStore{
+		ChatStore:    s.Store.Chat(),
+		beforeEnable: s.beforeEnable,
+	}
+}
+
+type policyHookChatStore struct {
+	store.ChatStore
+	beforeEnable func(tenantID string)
+}
+
+func (c *policyHookChatStore) UpdateTenantPolicy(ctx context.Context, tenantID, policy string, maxVideo, maxAudio int, guestForceSFU bool, allowMeetingGuests *bool) (*store.Tenant, []string, error) {
+	if allowMeetingGuests != nil && *allowMeetingGuests && c.beforeEnable != nil {
+		c.beforeEnable(tenantID)
+	}
+	return c.ChatStore.UpdateTenantPolicy(ctx, tenantID, policy, maxVideo, maxAudio, guestForceSFU, allowMeetingGuests)
+}
+
+// Re-enabling meeting guests must check pending_call_evictions inside the same
+// row-locked transaction that sets allow_meeting_guests=true, so a concurrent
+// disable that commits a durable eviction (and fails LiveKit cleanup) between
+// DrainPendingGuestCleanup and UpdateTenantPolicy cannot be overwritten.
+func TestMeetingGuestSwitchConcurrentDisableBlocksReenable(t *testing.T) {
+	t.Parallel()
+
+	t.Run("single_tenant", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+
+		var lkMu sync.Mutex
+		failDelete := true
+		lk := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/DeleteRoom") {
+				lkMu.Lock()
+				fail := failDelete
+				lkMu.Unlock()
+				if fail {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+			}
+			_, _ = w.Write([]byte(`{}`))
+		}))
+		defer lk.Close()
+
+		var hookMu sync.Mutex
+		var hook func(string)
+		cfg := newTestConfig(t, testdb.Config(t))
+		withKyCalendar(cfg)
+		cfg.RTC.LiveKitURL = lk.URL
+		cfg.RTC.LiveKitAPIKey = "testkey"
+		cfg.RTC.LiveKitAPISecret = "testsecret1234567890"
+		base := openTestStore(t, cfg.Database)
+		wrapped := &policyHookStore{
+			Store: base,
+			beforeEnable: func(tenantID string) {
+				hookMu.Lock()
+				fn := hook
+				hookMu.Unlock()
+				if fn != nil {
+					fn(tenantID)
+				}
+			},
+		}
+		srv := api.NewServer(cfg, wrapped)
+		startChatBus(t, srv)
+		defer srv.CloseChat()
+
+		_, adminTok := createChatTestUser(t, base, "u_race_re_admin", "racereadmin", "admin")
+		host, hostTok := createChatTestUser(t, base, "u_race_re_host", "racerehost", "user")
+		host.SSOProvider, host.SSOSubject = "kyidentity", "sub-race-re-host"
+		if err := base.Users().UpdateUser(ctx, host); err != nil {
+			t.Fatal(err)
+		}
+
+		if rec := setMeetingGuestsSFUPolicy(t, srv, adminTok, "", true, true); rec.Code != http.StatusOK {
+			t.Fatalf("enable guests = %d %s", rec.Code, rec.Body.String())
+		}
+		putRec := calSigned(srv, testMultiTenantHMAC, http.MethodPut, "/api/meetings/race-re-mtg-1",
+			putMeetingGuestsPayload("sub-race-re-host", "", []map[string]string{{"key": "ext-racere-00000001"}}))
+		if putRec.Code != http.StatusOK {
+			t.Fatalf("PUT meeting = %d %s", putRec.Code, putRec.Body.String())
+		}
+		var putResp struct {
+			RoomID    string            `json:"room_id"`
+			GuestURLs map[string]string `json:"guest_urls"`
+		}
+		_ = json.Unmarshal(putRec.Body.Bytes(), &putResp)
+		_, calTok, ok := strings.Cut(putResp.GuestURLs["ext-racere-00000001"], "/meet/")
+		if !ok || calTok == "" {
+			t.Fatalf("missing guest token: %s", putRec.Body.String())
+		}
+		knockRec := goldenWithCookie(srv, http.MethodPost, "/api/meet/"+calTok+"/knock", nil, `{"display_name":"Race Guest"}`)
+		if knockRec.Code != http.StatusOK {
+			t.Fatalf("knock = %d %s", knockRec.Code, knockRec.Body.String())
+		}
+		var knocked struct {
+			GuestID string `json:"guest_id"`
+		}
+		_ = json.Unmarshal(knockRec.Body.Bytes(), &knocked)
+		var guestCookie *http.Cookie
+		for _, c := range knockRec.Result().Cookies() {
+			if c.Name == "ky_guest_session" {
+				guestCookie = c
+			}
+		}
+		if guestCookie == nil {
+			t.Fatal("missing ky_guest_session cookie")
+		}
+		if rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+putResp.RoomID+"/lobby/"+knocked.GuestID+"/admit", hostTok, nil, nil); rec.Code != http.StatusOK {
+			t.Fatalf("admit = %d %s", rec.Code, rec.Body.String())
+		}
+		if rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+putResp.RoomID+"/calls/join", hostTok, map[string]any{"audio": true}, nil); rec.Code != http.StatusOK {
+			t.Fatalf("host join = %d %s", rec.Code, rec.Body.String())
+		}
+		guestJoinRec := goldenWithCookie(srv, http.MethodPost, "/api/meet/"+calTok+"/call/join", guestCookie, `{"audio":true}`)
+		if guestJoinRec.Code != http.StatusOK {
+			t.Fatalf("guest join = %d %s", guestJoinRec.Code, guestJoinRec.Body.String())
+		}
+
+		// Pause an enabling request right after DrainPendingGuestCleanup returned nil
+		// and before UpdateTenantPolicy takes the tenant row lock.
+		enablePaused := make(chan struct{})
+		releaseEnable := make(chan struct{})
+		hookMu.Lock()
+		hook = func(string) {
+			close(enablePaused)
+			<-releaseEnable
+		}
+		hookMu.Unlock()
+
+		enableDone := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			enableDone <- setMeetingGuestsSFUPolicy(t, srv, adminTok, "", true, true)
+		}()
+
+		select {
+		case <-enablePaused:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for re-enable to reach UpdateTenantPolicy")
+		}
+
+		// Clear hook before running the concurrent disable, which commits durable
+		// pending_call_evictions and fails LiveKit DeleteRoom (503).
+		hookMu.Lock()
+		hook = nil
+		hookMu.Unlock()
+
+		offRec := setMeetingGuestsSFUPolicy(t, srv, adminTok, "", true, false)
+		if offRec.Code != http.StatusServiceUnavailable {
+			close(releaseEnable)
+			t.Fatalf("concurrent disable with failing LiveKit = %d %s, want 503", offRec.Code, offRec.Body.String())
+		}
+
+		close(releaseEnable)
+		enableRec := <-enableDone
+		if enableRec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("raced re-enable while eviction pending = %d %s, want 503", enableRec.Code, enableRec.Body.String())
+		}
+		if enableRec.Header().Get("Retry-After") == "" {
+			t.Fatalf("expected Retry-After header on refused re-enable")
+		}
+
+		if tenant, err := base.Chat().GetTenant(ctx, store.DefaultTenantID); err != nil || tenant.AllowMeetingGuests {
+			t.Fatalf("allow_meeting_guests flipped back on while eviction pending: tenant=%+v err=%v", tenant, err)
+		}
+		if pending, err := base.Chat().PendingCallEvictions(ctx, store.DefaultTenantID, "", 10); err != nil || len(pending) != 1 {
+			t.Fatalf("expected 1 pending eviction retained, got %+v err=%v", pending, err)
+		}
+
+		// Once LiveKit recovers, a retried re-enable drains cleanup and succeeds.
+		lkMu.Lock()
+		failDelete = false
+		lkMu.Unlock()
+		if rec := setMeetingGuestsSFUPolicy(t, srv, adminTok, "", true, true); rec.Code != http.StatusOK {
+			t.Fatalf("re-enable after LiveKit recovery = %d %s, want 200", rec.Code, rec.Body.String())
+		}
+		if tenant, err := base.Chat().GetTenant(ctx, store.DefaultTenantID); err != nil || !tenant.AllowMeetingGuests {
+			t.Fatalf("expected allow_meeting_guests=true after recovery, got %+v err=%v", tenant, err)
+		}
+		if pending, err := base.Chat().PendingCallEvictions(ctx, store.DefaultTenantID, "", 10); err != nil || len(pending) != 0 {
+			t.Fatalf("expected pending evictions drained after recovery, got %+v err=%v", pending, err)
+		}
+	})
+
+	t.Run("multi_tenant", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+
+		var lkMu sync.Mutex
+		failDelete := true
+		lk := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/DeleteRoom") {
+				lkMu.Lock()
+				fail := failDelete
+				lkMu.Unlock()
+				if fail {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+			}
+			_, _ = w.Write([]byte(`{}`))
+		}))
+		defer lk.Close()
+
+		var hookMu sync.Mutex
+		var hook func(string)
+		a, b, st, _ := newReplicasWithStore(t, func(base store.Store) store.Store {
+			return &policyHookStore{
+				Store: base,
+				beforeEnable: func(tenantID string) {
+					hookMu.Lock()
+					fn := hook
+					hookMu.Unlock()
+					if fn != nil {
+						fn(tenantID)
+					}
+				},
+			}
+		}, withKyCalendar, func(c *config.Config) {
+			c.RTC.LiveKitURL = lk.URL
+			c.RTC.LiveKitAPIKey = "testkey"
+			c.RTC.LiveKitAPISecret = "testsecret1234567890"
+		})
+
+		_, staffTok := createOrgUser(t, st, "usr_mre_staff", "mrestaff", "admin", testStaffOrg)
+		hostA, tokA := createOrgUser(t, st, "usr_mre_a", "mrea", "user", replicaOrgA)
+
+		if rec := setMeetingGuestsSFUPolicy(t, a, staffTok, replicaOrgA, true, true); rec.Code != http.StatusOK {
+			t.Fatalf("enable org A = %d %s", rec.Code, rec.Body.String())
+		}
+		ma := putMeeting(t, a, "multi-race-re-1", replicaOrgA, hostA.SSOSubject)
+		gidA, secretA := guestKnock(t, a, ma.token)
+		if rec := doBearerJSON(t, a, http.MethodPost, "/api/v1/rooms/"+ma.roomID+"/lobby/"+gidA+"/admit", tokA, nil, nil); rec.Code != http.StatusOK {
+			t.Fatalf("admit org A guest = %d %s", rec.Code, rec.Body.String())
+		}
+		if rec := doBearerJSON(t, a, http.MethodPost, "/api/v1/rooms/"+ma.roomID+"/calls/join", tokA, map[string]any{"audio": true}, nil); rec.Code != http.StatusOK {
+			t.Fatalf("host join = %d %s", rec.Code, rec.Body.String())
+		}
+		guestCookie := &http.Cookie{Name: "ky_guest_session", Value: secretA}
+		if rec := goldenWithCookie(a, http.MethodPost, "/api/v1/rooms/"+ma.roomID+"/calls/guest/"+ma.token+"/join", guestCookie, `{"audio":true}`); rec.Code != http.StatusOK {
+			t.Fatalf("guest join = %d %s", rec.Code, rec.Body.String())
+		}
+
+		enablePaused := make(chan struct{})
+		releaseEnable := make(chan struct{})
+		hookMu.Lock()
+		hook = func(tid string) {
+			if tid == replicaOrgA {
+				close(enablePaused)
+				<-releaseEnable
+			}
+		}
+		hookMu.Unlock()
+
+		enableDone := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			enableDone <- setMeetingGuestsSFUPolicy(t, a, staffTok, replicaOrgA, true, true)
+		}()
+
+		select {
+		case <-enablePaused:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for replica A re-enable to reach UpdateTenantPolicy")
+		}
+
+		hookMu.Lock()
+		hook = nil
+		hookMu.Unlock()
+
+		offRec := setMeetingGuestsSFUPolicy(t, b, staffTok, replicaOrgA, true, false)
+		if offRec.Code != http.StatusServiceUnavailable {
+			close(releaseEnable)
+			t.Fatalf("replica B concurrent disable with failing LiveKit = %d %s, want 503", offRec.Code, offRec.Body.String())
+		}
+
+		close(releaseEnable)
+		enableRec := <-enableDone
+		if enableRec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("replica A raced re-enable while eviction pending = %d %s, want 503", enableRec.Code, enableRec.Body.String())
+		}
+		if enableRec.Header().Get("Retry-After") == "" {
+			t.Fatalf("expected Retry-After header on refused multi-tenant re-enable")
+		}
+
+		if tenant, err := st.Chat().GetTenant(ctx, replicaOrgA); err != nil || tenant.AllowMeetingGuests {
+			t.Fatalf("org A allow_meeting_guests flipped back on while eviction pending: tenant=%+v err=%v", tenant, err)
+		}
+		if pending, err := st.Chat().PendingCallEvictions(ctx, replicaOrgA, "", 10); err != nil || len(pending) != 1 {
+			t.Fatalf("expected 1 pending eviction retained for org A, got %+v err=%v", pending, err)
+		}
+
+		lkMu.Lock()
+		failDelete = false
+		lkMu.Unlock()
+		if rec := setMeetingGuestsSFUPolicy(t, a, staffTok, replicaOrgA, true, true); rec.Code != http.StatusOK {
+			t.Fatalf("replica A re-enable after LiveKit recovery = %d %s, want 200", rec.Code, rec.Body.String())
+		}
+		if tenant, err := st.Chat().GetTenant(ctx, replicaOrgA); err != nil || !tenant.AllowMeetingGuests {
+			t.Fatalf("expected org A allow_meeting_guests=true after recovery, got %+v err=%v", tenant, err)
+		}
+		if pending, err := st.Chat().PendingCallEvictions(ctx, replicaOrgA, "", 10); err != nil || len(pending) != 0 {
+			t.Fatalf("expected org A pending evictions drained after recovery, got %+v err=%v", pending, err)
 		}
 	})
 }

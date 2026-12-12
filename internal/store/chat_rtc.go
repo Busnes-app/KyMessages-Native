@@ -63,10 +63,16 @@ func (c *chatStore) UpdateTenantPolicy(ctx context.Context, tenantID, policy str
 		return nil, nil, ErrNotFound
 	}
 	var revokedGuestIDs []string
-	if allowMeetingGuests != nil && !*allowMeetingGuests {
-		revokedGuestIDs, err = c.revokeTenantGuestsTx(ctx, tx, tenantID, nowMilli())
-		if err != nil {
-			return nil, nil, err
+	if allowMeetingGuests != nil {
+		if *allowMeetingGuests {
+			if err := c.requireNoPendingCallEvictionsTx(ctx, tx, tenantID); err != nil {
+				return nil, nil, err
+			}
+		} else {
+			revokedGuestIDs, err = c.revokeTenantGuestsTx(ctx, tx, tenantID, nowMilli())
+			if err != nil {
+				return nil, nil, err
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -95,7 +101,11 @@ func (c *chatStore) SetTenantAllowMeetingGuests(ctx context.Context, tenantID st
 		return nil, nil, ErrNotFound
 	}
 	var revokedGuestIDs []string
-	if !allow {
+	if allow {
+		if err := c.requireNoPendingCallEvictionsTx(ctx, tx, tenantID); err != nil {
+			return nil, nil, err
+		}
+	} else {
 		revokedGuestIDs, err = c.revokeTenantGuestsTx(ctx, tx, tenantID, nowMilli())
 		if err != nil {
 			return nil, nil, err
@@ -106,6 +116,23 @@ func (c *chatStore) SetTenantAllowMeetingGuests(ctx context.Context, tenantID st
 	}
 	updated, err := c.GetTenant(ctx, tenantID)
 	return updated, revokedGuestIDs, err
+}
+
+// requireNoPendingCallEvictionsTx refuses enabling meeting guests while any durable
+// SFU room/seat retirement remains queued for tenantID. Must be called inside the
+// same row-locked transaction that updates tenants.allow_meeting_guests.
+func (c *chatStore) requireNoPendingCallEvictionsTx(ctx context.Context, tx *sql.Tx, tenantID string) error {
+	var pending int
+	if err := tx.QueryRowContext(ctx, c.store.rebind(`
+		SELECT COUNT(*) FROM pending_call_evictions WHERE tenant_id = ?`),
+		tenantID,
+	).Scan(&pending); err != nil {
+		return err
+	}
+	if pending != 0 {
+		return ErrCallCleanupPending
+	}
+	return nil
 }
 
 // revokeTenantGuestsTx permanently revokes every active guest invite link of tenantID,
