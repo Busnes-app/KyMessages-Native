@@ -122,11 +122,40 @@ func (s *Server) ringTick(ctx context.Context) {
 	s.sendDueWakes(ctx)
 }
 
+// noAnswerTries bounds the passes (about one a second) a refused "No answer" report is
+// retried before it is dropped.
+const noAnswerTries = 30
+
+type noAnswerRetry struct {
+	call  store.NoAnswerCall
+	tries int
+}
+
 // publishNoAnswer goes over the bus, so the room's call owner (any pod in multi mode)
-// re-sends call.state.
+// re-sends call.state. The expiry behind a report is already final and nothing reports it
+// again, so a report the bus refuses is kept and retried on the next passes, at most
+// noAnswerTries times.
 func (s *Server) publishNoAnswer(ctx context.Context, calls []store.NoAnswerCall) {
+	s.noAnswerMu.Lock()
+	pending := s.noAnswerRetry
+	s.noAnswerRetry = nil
+	s.noAnswerMu.Unlock()
 	for _, n := range calls {
-		_ = s.chatHub.PublishCallNoAnswer(ctx, n.TenantID, n.RoomID, n.CallID)
+		pending = append(pending, noAnswerRetry{call: n})
+	}
+	var keep []noAnswerRetry
+	for _, p := range pending {
+		n := p.call
+		if err := s.chatHub.PublishCallNoAnswer(ctx, n.TenantID, n.RoomID, n.CallID); err != nil && ctx.Err() == nil {
+			if p.tries++; p.tries < noAnswerTries {
+				keep = append(keep, p)
+			}
+		}
+	}
+	if len(keep) > 0 {
+		s.noAnswerMu.Lock()
+		s.noAnswerRetry = append(s.noAnswerRetry, keep...)
+		s.noAnswerMu.Unlock()
 	}
 }
 
