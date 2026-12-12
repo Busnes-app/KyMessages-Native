@@ -136,8 +136,8 @@ func (sm *SessionManager) issueWebSession(ctx context.Context, w http.ResponseWr
 	sess := &store.Session{
 		TokenHash:   tokenHash,
 		UserID:      user.ID,
-		UserAgent:   r.UserAgent(),
-		IPAddress:   ClientIP(r, sm.config.TrustedProxies),
+		UserAgent:   "",
+		IPAddress:   "",
 		CreatedAt:   authenticatedAt,
 		SessionKind: store.SessionKindWeb,
 	}
@@ -228,8 +228,8 @@ func (sm *SessionManager) IssueNativeSession(ctx context.Context, r *http.Reques
 	sess := &store.Session{
 		TokenHash:   tokenHash,
 		UserID:      user.ID,
-		UserAgent:   r.UserAgent(),
-		IPAddress:   ClientIP(r, sm.config.TrustedProxies),
+		UserAgent:   "",
+		IPAddress:   "",
 		CreatedAt:   authenticatedAt,
 		SessionKind: store.SessionKindNative,
 	}

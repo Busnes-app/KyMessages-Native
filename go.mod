@@ -5,7 +5,7 @@ go 1.27
 toolchain go1.27.4
 
 require (
-	github.com/Busnes-app/ky-primitives v0.13.2-0.20261209190041-8a0bebe82fae
+	github.com/Busnes-app/ky-primitives v0.14.0
 	github.com/coder/websocket v1.8.16
 	github.com/coreos/go-oidc/v3 v3.22.0
 	github.com/elimity-com/scim v0.0.0-20260728105928-2641426a1539

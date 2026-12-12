@@ -107,7 +107,7 @@ Key environment variables (see `internal/config/config.go` and `docker-compose.y
 | `KY_APP_URL` | Exact public origin used for OIDC callbacks and browser `Origin` checks |
 | `KY_ENV` | `development` (default) or `production` (requires `KY_SESSION_SECRET` and `https://` `KY_APP_URL` unless `KY_COOKIE_SECURE=false`) |
 | `KY_HOST`, `KY_PORT` | Listen address and port (defaults `0.0.0.0` / `8080` in container; bind `127.0.0.1` for local preview) |
-| `KY_ADMIN_USERNAME`, `KY_ADMIN_PASSWORD` | Initial local operator account created on an empty database (`KY_ADMIN_USERNAME` defaults to `admin`; must be replaced before privileged use) |
+| `KY_ADMIN_USERNAME`, `KY_ADMIN_PASSWORD` | Initial local operator account created on an empty database (`KY_ADMIN_USERNAME` defaults to `admin`; when `KY_ADMIN_PASSWORD` is omitted, a generated one-time password is written to `<KY_DATA_DIR>/initial-admin-password` with mode `0600` and never logged; must be replaced before privileged use) |
 | `KY_SESSION_SECRET` | Proof-of-work signing secret. Use at least 32 bytes (generate with `openssl rand -hex 32`) |
 | `KY_COOKIE_SECURE` | Defaults to `true` in production or for `https://` `KY_APP_URL`; enables HSTS and `__Host-` cookie prefixes when `KY_COOKIE_DOMAIN` is unset |
 | `KY_TRUSTED_PROXIES` | Comma-separated `/32` IP addresses of the reverse proxy only (never a whole bridge subnet) |

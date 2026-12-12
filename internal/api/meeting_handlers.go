@@ -77,7 +77,7 @@ func (s *Server) handleKyCalendarUpsertMeeting(w http.ResponseWriter, r *http.Re
 		return
 	}
 	if organizer == nil {
-		s.audit(r.Context(), "", r, "meeting.put", meetingID, "refused: no_user")
+		s.auditFailure(r.Context(), "", r, "meeting.put", meetingID, "refused: no_user")
 		s.suiteRefusal(w, http.StatusNotFound, "no_user", "account not found")
 		return
 	}
