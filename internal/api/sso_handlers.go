@@ -232,7 +232,7 @@ func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request
 	orgID := strings.TrimSpace(claims.OrgID)
 	if s.config.Tenancy.IsMultiTenant() {
 		if !config.IsCanonicalUUID(orgID) {
-			s.audit(r.Context(), "", r, "sso.missing_org_id", "session", fmt.Sprintf("subject=%q", claims.Subject))
+			s.auditFailure(r.Context(), "", r, "sso.missing_org_id", "session", fmt.Sprintf("subject=%q", claims.Subject))
 			fail(http.StatusForbidden, "Valid organization claim (org_id) is required")
 			return
 		}
@@ -240,7 +240,7 @@ func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request
 		// export route, and the server holds only ciphertext of encrypted rooms. Same answer as
 		// a suspended org; the audit row names the org, never the person.
 		if claims.ExportOnly {
-			s.audit(r.Context(), "", r, "sso.export_only_refused", "tenant:"+orgID, "")
+			s.auditFailure(r.Context(), "", r, "sso.export_only_refused", "tenant:"+orgID, "")
 			fail(http.StatusForbidden, "Organization is suspended or inactive")
 			return
 		}
@@ -254,7 +254,7 @@ func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request
 			return
 		}
 		if tenant.Status != store.TenantStatusActive || !tenant.DirectoryReady {
-			s.audit(r.Context(), "", r, "sso.tenant_inactive", "tenant:"+orgID, fmt.Sprintf("status=%q", tenant.Status))
+			s.auditFailure(r.Context(), "", r, "sso.tenant_inactive", "tenant:"+orgID, fmt.Sprintf("status=%q", tenant.Status))
 			fail(http.StatusForbidden, "Organization is suspended or inactive")
 			return
 		}
@@ -290,8 +290,8 @@ func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request
 			return
 		}
 		if errors.Is(err, store.ErrUsernameTaken) {
-			log.Printf("[SSO] sign-in by %q refused: username %q is held by another KyMessages account", claims.Subject, user.Username)
-			s.audit(r.Context(), "", r, "sso.login_conflict", user.Username, fmt.Sprintf("subject=%q", claims.Subject))
+			log.Printf("[SSO] sign-in by %q refused: username conflict with another KyMessages account", claims.Subject)
+			s.auditFailure(r.Context(), "", r, "sso.login_conflict", claims.Subject, fmt.Sprintf("subject=%q", claims.Subject))
 			fail(http.StatusConflict, fmt.Sprintf("KyIdentity username %q is held by another KyMessages account; ask an administrator", user.Username))
 			return
 		}
@@ -304,19 +304,19 @@ func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if s.config.Tenancy.IsMultiTenant() && user.OrgID != orgID {
-		s.audit(r.Context(), user.ID, r, "sso.org_mismatch", "session", fmt.Sprintf("expected=%q got=%q", user.OrgID, orgID))
+		s.auditFailure(r.Context(), user.ID, r, "sso.org_mismatch", "session", fmt.Sprintf("expected=%q got=%q", user.OrgID, orgID))
 		fail(http.StatusForbidden, "Account belongs to a different organization")
 		return
 	}
 	if user.Status != "active" {
-		s.audit(r.Context(), user.ID, r, "sso.login_refused", "session", fmt.Sprintf("status=%q", user.Status))
+		s.auditFailure(r.Context(), user.ID, r, "sso.login_refused", "session", fmt.Sprintf("status=%q", user.Status))
 		fail(http.StatusForbidden, "Account is disabled or inactive")
 		return
 	}
 
 	// The handoff claim names this org; one that disagrees with the org_id claim is a forgery.
 	if keyringPK != "" && s.config.Tenancy.IsMultiTenant() && claims.KeyringHandoff && claims.KeyringOrgID != orgID {
-		s.audit(r.Context(), user.ID, r, "sso.keyring_org_mismatch", "session", "")
+		s.auditFailure(r.Context(), user.ID, r, "sso.keyring_org_mismatch", "session", "")
 		fail(http.StatusForbidden, "Suite sign-in failed; try again")
 		return
 	}

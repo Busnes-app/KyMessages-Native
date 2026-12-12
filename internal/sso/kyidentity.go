@@ -229,18 +229,19 @@ func (k *KyIdentityClient) HandleSyncWebhook(ctx context.Context, headers syncau
 
 // auditUsernameConflict records a directory username another account holds; merging the two
 // would hand that account to whoever KyIdentity names alike. The delivery is authenticated, so
-// unlike other refusals it is logged and audited. kept is the username retained, if any.
-func (k *KyIdentityClient) auditUsernameConflict(ctx context.Context, in DirectoryUser, kept string) {
+// unlike other refusals it is logged and audited. keptUserID is the opaque local account ID
+// whose username was kept on a rename conflict, if any.
+func (k *KyIdentityClient) auditUsernameConflict(ctx context.Context, in DirectoryUser, keptUserID string) {
 	details := fmt.Sprintf("subject=%q", in.ID)
-	if kept != "" {
-		details += fmt.Sprintf(" kept=%q", kept)
+	if keptUserID != "" {
+		details += fmt.Sprintf(" user_id=%q", keptUserID)
 	}
-	log.Printf("[SSO] directory username %q refused for %s: held by another KyMessages account", in.UserName, details)
+	log.Printf("[SSO] directory username conflict refused for %s: held by another KyMessages account", details)
 	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if err := k.store.Audit().LogAudit(actx, &store.AuditRecord{
 		Action:   "sso.sync_conflict",
-		Resource: recoveryclient.AuditSafe(in.UserName),
+		Resource: recoveryclient.AuditSafe(in.ID),
 		Details:  recoveryclient.AuditSafe(details),
 	}); err != nil {
 		log.Printf("[AUDIT] sso.sync_conflict not recorded: %v", err)
@@ -560,7 +561,7 @@ func (k *KyIdentityClient) upsertDirectoryUser(ctx context.Context, in Directory
 	if errors.Is(err, store.ErrUsernameTaken) {
 		// Refuse only the rename: the same event may deactivate or downgrade, which must land.
 		// The failed write rolled back with its event ID, so it applies again under the old name.
-		k.auditUsernameConflict(ctx, in, existing.Username)
+		k.auditUsernameConflict(ctx, in, existing.ID)
 		updated.Username = existing.Username
 		applied, err = k.store.Users().ApplyDirectoryProfile(ctx, &updated, ev)
 	}

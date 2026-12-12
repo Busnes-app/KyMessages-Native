@@ -93,7 +93,7 @@ func (s *Server) handlePairVerify(w http.ResponseWriter, r *http.Request) {
 		Action:    "device.paired",
 		Resource:  "session",
 		Details:   "platform=" + auditValue(req.Platform),
-		IPAddress: s.requestIP(r),
+		IPAddress: "",
 	})
 
 	// Issue session token for the mobile device if pairing had user

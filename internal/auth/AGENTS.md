@@ -22,7 +22,8 @@ Owns session issuance and verification, TOTP token generation/validation, recove
 - PoW solutions must carry unexpired server-signed challenge metadata, and `PoWSpender` accepts each challenge once: in memory, or, with `Shared` set (multi mode), in the database every replica reads; a `Shared` error refuses.
 - Password verification creates a five-minute opaque MFA transaction; MFA endpoints never accept a user ID and consume the transaction once.
 - Single-use recovery codes are invalidated immediately upon redemption.
-- `ClientIP` is the one client-address helper: the rate limiter and session binding both use it. `X-Forwarded-For` is honoured only when the peer is in `KY_TRUSTED_PROXIES`, walking the chain from the right past trusted hops; `X-Real-IP` is ignored. Each entry may be a bare IP or `ip:port` (Azure App Service/Application Gateway append the port); anything else ends the walk and falls back to the peer.
+- `ClientIP` is the one client-address helper: rate limiting, failure audit IP hashing, and network diagnostics all use it. `X-Forwarded-For` is honoured only when the peer is in `KY_TRUSTED_PROXIES`, walking the chain from the right past trusted hops; `X-Real-IP` is ignored. Each entry may be a bare IP or `ip:port` (Azure App Service/Application Gateway append the port); anything else ends the walk and falls back to the peer.
+- `IssueFreshSession`, `IssueDerivedSession`, and `IssueNativeSession` persist `""` for `sessions.ip_address` and `sessions.user_agent` (keeping the existing columns empty for zero-downtime rollout).
 - `PeerIP` (transport peer, IPv4-mapped normalised) and `TrustedPeer` (peer is in the trusted list) are exported for the admin network check; `ClientIP` uses the same `PeerIP`.
 
 - Managed KyIdentity sessions recheck retained exact issuer/subject/user/role ownership.

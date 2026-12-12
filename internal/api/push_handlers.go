@@ -126,7 +126,7 @@ func (s *Server) handleRegisterPushSubscription(w http.ResponseWriter, r *http.R
 		Endpoint:   endpoint,
 		P256DH:     p256dh,
 		AuthSecret: authSecret,
-		UserAgent:  strings.TrimSpace(r.UserAgent()),
+		UserAgent:  "",
 	}, maxPushSubsPerUser)
 	if errors.Is(err, store.ErrInvalidInput) {
 		s.writeError(w, http.StatusBadRequest, "Invalid push subscription")
