@@ -1193,14 +1193,13 @@ func TestMeetingGuestSwitchDisableProtectsMembersAndRetriesReplacementSetup(t *t
 		}
 	})
 
-	t.Run("failed_replacement_create_retried_before_retiring_old_room", func(t *testing.T) {
+	t.Run("failed_replacement_retires_old_room_before_retry", func(t *testing.T) {
 		t.Parallel()
 		ctx := context.Background()
 
 		var mu sync.Mutex
 		failCreateRoom := false
-		var created []string
-		var deleted []string
+		rooms := make(map[string]map[string]bool)
 		lk := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case strings.HasSuffix(r.URL.Path, "/CreateRoom"):
@@ -1209,8 +1208,10 @@ func TestMeetingGuestSwitchDisableProtectsMembersAndRetriesReplacementSetup(t *t
 				}
 				_ = json.NewDecoder(r.Body).Decode(&in)
 				mu.Lock()
-				created = append(created, in.Name)
 				fail := failCreateRoom
+				if !fail && rooms[in.Name] == nil {
+					rooms[in.Name] = make(map[string]bool)
+				}
 				mu.Unlock()
 				if fail {
 					w.WriteHeader(http.StatusServiceUnavailable)
@@ -1223,8 +1224,13 @@ func TestMeetingGuestSwitchDisableProtectsMembersAndRetriesReplacementSetup(t *t
 				}
 				_ = json.NewDecoder(r.Body).Decode(&in)
 				mu.Lock()
-				deleted = append(deleted, in.Room)
+				_, live := rooms[in.Room]
+				delete(rooms, in.Room)
 				mu.Unlock()
+				if !live {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
 				_, _ = w.Write([]byte(`{}`))
 			default:
 				_, _ = w.Write([]byte(`{}`))
@@ -1292,21 +1298,40 @@ func TestMeetingGuestSwitchDisableProtectsMembersAndRetriesReplacementSetup(t *t
 		if rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+putResp.RoomID+"/lobby/"+knocked.GuestID+"/admit", hostTok, nil, nil); rec.Code != http.StatusOK {
 			t.Fatalf("admit = %d %s", rec.Code, rec.Body.String())
 		}
-		if rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+putResp.RoomID+"/calls/join", hostTok, map[string]any{"audio": true}, nil); rec.Code != http.StatusOK {
-			t.Fatalf("host join = %d %s", rec.Code, rec.Body.String())
+		hostJoinRec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+putResp.RoomID+"/calls/join", hostTok, map[string]any{"audio": true, "protect_ip": true}, nil)
+		if hostJoinRec.Code != http.StatusOK {
+			t.Fatalf("host join = %d %s", hostJoinRec.Code, hostJoinRec.Body.String())
 		}
 		guestJoinRec := goldenWithCookie(srv, http.MethodPost, "/api/meet/"+calTok+"/call/join", guestCookie, `{"audio":true}`)
 		if guestJoinRec.Code != http.StatusOK {
 			t.Fatalf("guest join = %d %s", guestJoinRec.Code, guestJoinRec.Body.String())
 		}
-		var guestJoin struct {
-			LiveKitToken string `json:"livekit_token"`
+		connect := func(rec *httptest.ResponseRecorder) string {
+			t.Helper()
+			var join struct {
+				LiveKitToken string `json:"livekit_token"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &join); err != nil {
+				t.Fatal(err)
+			}
+			room, peer := decodeLiveKitTokenRoom(t, join.LiveKitToken)
+			mu.Lock()
+			defer mu.Unlock()
+			if rooms[room] == nil || peer == "" {
+				t.Fatal("join must target a live room and identify a participant")
+			}
+			rooms[room][peer] = true
+			return room
 		}
-		_ = json.Unmarshal(guestJoinRec.Body.Bytes(), &guestJoin)
-		oldRoom, _ := decodeLiveKitTokenRoom(t, guestJoin.LiveKitToken)
-
-		// Fail replacement CreateRoom on the first disable attempt.
+		oldRoom := connect(hostJoinRec)
+		if connect(guestJoinRec) != oldRoom {
+			t.Fatal("guest did not join the host's room")
+		}
 		mu.Lock()
+		if len(rooms[oldRoom]) != 2 {
+			mu.Unlock()
+			t.Fatal("expected two connected participants before disable")
+		}
 		failCreateRoom = true
 		mu.Unlock()
 
@@ -1314,19 +1339,26 @@ func TestMeetingGuestSwitchDisableProtectsMembersAndRetriesReplacementSetup(t *t
 		if off1.Code != http.StatusServiceUnavailable {
 			t.Fatalf("disable with failing replacement CreateRoom = %d %s, want 503", off1.Code, off1.Body.String())
 		}
-		// Old room must NOT have been deleted before replacement setup succeeded.
 		mu.Lock()
-		deletedDuringFail := len(deleted)
+		remaining := len(rooms[oldRoom])
 		mu.Unlock()
-		if deletedDuringFail != 0 {
-			t.Fatalf("old room deleted before replacement CreateRoom succeeded: %+v", deleted)
+		if remaining != 0 {
+			t.Fatalf("old room still has %d connected participants at 503", remaining)
+		}
+		pending, err := st.Chat().PendingCallEvictions(ctx, store.DefaultTenantID, "", 10)
+		if err != nil || len(pending) != 1 || pending[0].LiveKitRoom != oldRoom {
+			t.Fatalf("expected durable retirement of %q, got %+v err=%v", oldRoom, pending, err)
+		}
+		replacement, err := st.Chat().GetActiveCallSession(ctx, store.DefaultTenantID, putResp.RoomID)
+		if err != nil || replacement.LiveKitRoom == "" || replacement.LiveKitRoom == oldRoom {
+			t.Fatalf("expected a persisted replacement room, got %+v err=%v", replacement, err)
 		}
 		// Re-enabling while replacement setup is still failing must stay refused (503).
 		if reOn := setMeetingGuestsSFUPolicy(t, srv, adminTok, "", true, true); reOn.Code != http.StatusServiceUnavailable {
 			t.Fatalf("re-enable while replacement CreateRoom failing = %d %s, want 503", reOn.Code, reOn.Body.String())
 		}
 
-		// Recover CreateRoom and retry disable: replacement succeeds, host migrates, old room retires.
+		// Recover CreateRoom and retry disable: the host moves to the persisted replacement.
 		mu.Lock()
 		failCreateRoom = false
 		mu.Unlock()
@@ -1361,14 +1393,11 @@ func TestMeetingGuestSwitchDisableProtectsMembersAndRetriesReplacementSetup(t *t
 				break
 			}
 		}
-		if hostNewRoom == "" || hostNewRoom == oldRoom {
-			t.Fatalf("expected rotated room != %q, got %q", oldRoom, hostNewRoom)
-		}
 		mu.Lock()
-		gotDeleted := append([]string(nil), deleted...)
+		_, live := rooms[hostNewRoom]
 		mu.Unlock()
-		if len(gotDeleted) != 1 || gotDeleted[0] != oldRoom {
-			t.Fatalf("expected exactly 1 DeleteRoom(%q) after replacement setup succeeded, got %+v", oldRoom, gotDeleted)
+		if !live || hostNewRoom != replacement.LiveKitRoom {
+			t.Fatalf("expected migration to live replacement %q, got %q (live=%v)", replacement.LiveKitRoom, hostNewRoom, live)
 		}
 		if pending, err := st.Chat().PendingCallEvictions(ctx, store.DefaultTenantID, "", 10); err != nil || len(pending) != 0 {
 			t.Fatalf("expected empty pending_call_evictions after retry, got %+v err=%v", pending, err)
