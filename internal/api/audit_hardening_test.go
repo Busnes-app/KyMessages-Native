@@ -788,6 +788,7 @@ func TestConcurrentBotAddAndOwnerRemoval(t *testing.T) {
 			t.Fatalf("remove owner: %d", r.Code)
 		}
 	}}})
+	t.Cleanup(interleaved.Close)
 	defer interleaved.CloseChat()
 	if r := doBearerJSON(t, interleaved, http.MethodPost, path, token, map[string]string{
 		"user_id": "bot-race", "role": store.RoomRoleAdmin,
