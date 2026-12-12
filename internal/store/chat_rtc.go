@@ -476,8 +476,9 @@ func (c *chatStore) CreateMeetingGuest(ctx context.Context, g *MeetingGuest) err
 }
 
 // CreateMeetingGuestCapped atomically checks that the meeting is open and holds fewer
-// than maxActive unrevoked guest links before inserting g.
-func (c *chatStore) CreateMeetingGuestCapped(ctx context.Context, g *MeetingGuest, maxActive int) error {
+// than maxActive unrevoked guest links before inserting g. grantor must still be a
+// member of the meeting's room when the link is inserted.
+func (c *chatStore) CreateMeetingGuestCapped(ctx context.Context, g *MeetingGuest, maxActive int, grantor string) error {
 	tenantID := normalizeTenant(g.TenantID)
 	if g.ID == "" {
 		g.ID = "gst_" + uuid.Must(uuid.NewV7()).String()
@@ -496,14 +497,23 @@ func (c *chatStore) CreateMeetingGuestCapped(ctx context.Context, g *MeetingGues
 		}
 	}
 	// Invitations may be issued in advance, including between recurrences.
+	var roomID string
 	var closedAt, lastEnd sql.NullInt64
 	if err := tx.QueryRowContext(ctx, c.store.rebind(`
-		SELECT m.closed_at, (SELECT MAX(w.ends_at) FROM meeting_windows w
+		SELECT m.room_id, m.closed_at, (SELECT MAX(w.ends_at) FROM meeting_windows w
 			WHERE w.tenant_id = m.tenant_id AND w.meeting_id = m.id)
-		FROM meetings m WHERE m.tenant_id = ? AND m.id = ?`), tenantID, g.MeetingID).Scan(&closedAt, &lastEnd); err != nil {
+		FROM meetings m WHERE m.tenant_id = ? AND m.id = ?`), tenantID, g.MeetingID).Scan(&roomID, &closedAt, &lastEnd); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
 		}
+		return err
+	}
+	if c.store.driver == "postgres" { // the lock room-member removal takes
+		if _, err := tx.ExecContext(ctx, `SELECT 1 FROM rooms WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE`, tenantID, roomID); err != nil {
+			return err
+		}
+	}
+	if err := c.store.requireMemberTx(ctx, tx, tenantID, roomID, grantor); err != nil {
 		return err
 	}
 	if closedAt.Valid {
@@ -570,12 +580,7 @@ func (c *chatStore) EnsureChannelMeetingGuest(ctx context.Context, p ChannelMeet
 		}
 		return nil, err
 	}
-	var member int
-	if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT 1 FROM room_members WHERE tenant_id=? AND room_id=? AND user_id=?`),
-		tenantID, sourceID, p.OrganizerID).Scan(&member); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, ErrNotFound
-		}
+	if err := c.store.requireMemberTx(ctx, tx, tenantID, sourceID, p.OrganizerID); err != nil {
 		return nil, err
 	}
 
@@ -695,8 +700,8 @@ func (c *chatStore) EnsureChannelMeetingGuest(ctx context.Context, p ChannelMeet
 	// When the last moderator has left, the next host takes over, even if already a member.
 	if !needsOwner {
 		var hasModerator bool
-		if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT EXISTS (SELECT 1 FROM room_members
-			WHERE tenant_id=? AND room_id=? AND role IN ('owner','admin'))`), tenantID, m.RoomID).Scan(&hasModerator); err != nil {
+		if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT EXISTS (SELECT 1 FROM room_members rm JOIN users u ON u.id = rm.user_id
+			WHERE rm.tenant_id=? AND rm.room_id=? AND rm.role IN ('owner','admin') AND u.status='active' AND u.role <> 'bot')`), tenantID, m.RoomID).Scan(&hasModerator); err != nil {
 			return nil, err
 		}
 		needsOwner = !hasModerator

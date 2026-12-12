@@ -375,6 +375,44 @@ func currentMemberSQL(alias string) string {
 				WHERE owner.tenant_id = ` + alias + `.tenant_id AND owner.room_id = ` + alias + `.room_id AND owner.user_id = a.owner_user_id))`
 }
 
+// requireMemberTx fails with ErrNotFound unless userID is a current member of
+// roomID. Callers hold the room's row lock, which room-member removal takes too, so a grant
+// is either decided before the removal commits or sees it.
+func (s *SQLStore) requireMemberTx(ctx context.Context, tx *sql.Tx, tenantID, roomID, userID string) error {
+	var one int
+	err := tx.QueryRowContext(ctx, s.rebind(`
+		SELECT 1 FROM room_members rm
+		WHERE rm.tenant_id = ? AND rm.room_id = ? AND rm.user_id = ? AND `+currentMemberSQL("rm")),
+		tenantID, roomID, userID).Scan(&one)
+	if errorsIs(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	return err
+}
+
+// WithRoomMember runs fn while userID is a member of roomID and the room's lock is held, so a
+// concurrent removal waits for fn or is seen by it. fn must not use the database.
+func (c *chatStore) WithRoomMember(ctx context.Context, tenantID, roomID, userID string, fn func() error) error {
+	tenantID = normalizeTenant(tenantID)
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if c.store.driver == "postgres" {
+		if _, err := tx.ExecContext(ctx, `SELECT 1 FROM rooms WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE`, tenantID, roomID); err != nil {
+			return err
+		}
+	}
+	if err := c.store.requireMemberTx(ctx, tx, tenantID, roomID, userID); err != nil {
+		return err
+	}
+	if err := fn(); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (c *chatStore) ListUserRooms(ctx context.Context, tenantID, userID string) ([]*RoomSummary, error) {
 	tenantID = normalizeTenant(tenantID)
 	q := c.store.rebind(`
@@ -601,11 +639,11 @@ func (c *chatStore) removeRoomMemberTx(ctx context.Context, tx *sql.Tx, tenantID
 		}
 	}
 
-	// Only active accounts count: a suspended admin cannot moderate.
+	// Only active humans count: a suspended admin cannot moderate and a bot cannot manage meetings.
 	var moderators int
 	if err := tx.QueryRowContext(ctx, c.store.rebind(`
 		SELECT COUNT(*) FROM room_members m JOIN users u ON u.id = m.user_id
-		WHERE m.tenant_id = ? AND m.room_id = ? AND m.role IN (?, ?) AND u.status = 'active'`),
+		WHERE m.tenant_id = ? AND m.room_id = ? AND m.role IN (?, ?) AND u.status = 'active' AND u.role <> 'bot'`),
 		tenantID, roomID, RoomRoleOwner, RoomRoleAdmin,
 	).Scan(&moderators); err != nil {
 		return RoomDeparture{}, err

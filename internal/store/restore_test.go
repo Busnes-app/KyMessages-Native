@@ -208,7 +208,7 @@ func TestRestoreInvalidatesGuestSessions(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
-	res, err := st.Chat().UpsertMeeting(ctx, store.UpsertMeetingParams{ID: "m", TenantID: store.DefaultTenantID, OrganizerSub: "s", Title: "T"})
+	res, err := st.Chat().UpsertMeeting(ctx, store.UpsertMeetingParams{ID: "m", TenantID: store.DefaultTenantID, OrganizerSub: "s", OrganizerID: "host", MemberUserIDs: []string{"host"}, Title: "T"})
 	if err != nil {
 		t.Fatal(err)
 	}

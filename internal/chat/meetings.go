@@ -441,6 +441,26 @@ func (l *LobbyManager) RevokeMeeting(ctx context.Context, roomID string) {
 	}
 }
 
+// GuestFloor reports the history floor of an admitted guest: the room's last seq at admission.
+func (l *LobbyManager) GuestFloor(guestID string) (int64, bool) {
+	if l.db != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), sharedLobbyTimeout)
+		defer cancel()
+		g, err := l.db.ByID(ctx, guestID, l.now().UnixMilli(), l.presence())
+		if err != nil || g.Status != "admitted" {
+			return 0, false
+		}
+		return g.AdmittedAfterSeq, true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	s := l.byGuestID[guestID]
+	if s == nil || s.Status != "admitted" {
+		return 0, false
+	}
+	return s.AdmittedAfterSeq, true
+}
+
 // GuestCheck revalidates the original invitation on registration and every
 // ping. Never hold the lobby lock during primary reads or evict a replacement.
 func (l *LobbyManager) GuestCheck(isActive func(ctx context.Context, tenantID string) (bool, error), meetings store.ChatStore) func(guestID string) bool {

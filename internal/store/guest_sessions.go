@@ -146,18 +146,23 @@ func (g *GuestSessionStore) InRoom(ctx context.Context, roomID string, nowMs int
 	return g.list(ctx, `SELECT `+guestSessionCols+` FROM meeting_guest_sessions WHERE room_id = ? AND expires_at > ?`+g.present()+` ORDER BY knocked_at ASC`, roomID, nowMs, live.Milliseconds())
 }
 
-// Admit marks guestID in roomID admitted by actorID.
+// Admit marks guestID in roomID admitted by actorID, who must still be a member of
+// the room: the check shares the room's row lock with room-member removal.
 func (g *GuestSessionStore) Admit(ctx context.Context, roomID, guestID, actorID string, nowMs int64, live time.Duration) (*GuestSession, error) {
 	tx, err := g.s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
+	var tenantID string
 	var lastSeq int64
-	if err := tx.QueryRowContext(ctx, g.s.rebind(`UPDATE rooms SET topic=topic WHERE id=? AND closed_at IS NULL AND tenant_id=(SELECT tenant_id FROM meeting_guest_sessions WHERE guest_id=? AND room_id=?) RETURNING last_seq`), roomID, guestID, roomID).Scan(&lastSeq); err != nil {
+	if err := tx.QueryRowContext(ctx, g.s.rebind(`UPDATE rooms SET topic=topic WHERE id=? AND closed_at IS NULL AND tenant_id=(SELECT tenant_id FROM meeting_guest_sessions WHERE guest_id=? AND room_id=?) RETURNING tenant_id, last_seq`), roomID, guestID, roomID).Scan(&tenantID, &lastSeq); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
+		return nil, err
+	}
+	if err := g.s.requireMemberTx(ctx, tx, tenantID, roomID, actorID); err != nil {
 		return nil, err
 	}
 	session, err := scanGuestSession(tx.QueryRowContext(ctx, g.s.rebind(`UPDATE meeting_guest_sessions SET status='admitted',decided_by=?,admitted_after_seq=CASE WHEN status='admitted' THEN admitted_after_seq ELSE ? END WHERE guest_id=? AND room_id=? AND expires_at>?`+g.present()+` RETURNING `+guestSessionCols), actorID, lastSeq, guestID, roomID, nowMs, live.Milliseconds()))

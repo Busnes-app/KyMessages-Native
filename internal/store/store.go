@@ -577,6 +577,8 @@ type ChatStore interface {
 	// otherwise be left without a moderator; "" when none was needed or possible.
 	// Any bots owned by userID in the room are removed atomically in the same transaction.
 	RemoveRoomMember(ctx context.Context, tenantID, roomID, userID string) (string, error)
+	// WithRoomMember runs fn only while userID is a member, serialized with removal.
+	WithRoomMember(ctx context.Context, tenantID, roomID, userID string, fn func() error) error
 	// RemoveRoomMemberWithBots returns the source room first and any derived meeting second.
 	RemoveRoomMemberWithBots(ctx context.Context, tenantID, roomID, userID string) ([]RoomDeparture, error)
 	GetRoomMember(ctx context.Context, tenantID, roomID, userID string) (*RoomMember, error)
@@ -694,7 +696,7 @@ type ChatStore interface {
 	GetMeeting(ctx context.Context, tenantID, meetingID string) (*Meeting, []MeetingWindow, []MeetingGuest, error)
 	GetMeetingByRoomID(ctx context.Context, tenantID, roomID string) (*Meeting, []MeetingWindow, error)
 	CreateMeetingGuest(ctx context.Context, g *MeetingGuest) error
-	CreateMeetingGuestCapped(ctx context.Context, g *MeetingGuest, maxActive int) error
+	CreateMeetingGuestCapped(ctx context.Context, g *MeetingGuest, maxActive int, grantor string) error
 	EnsureChannelMeetingGuest(ctx context.Context, p ChannelMeetingGuestParams) (*ChannelMeetingGuestResult, error)
 	RevokeMeetingGuest(ctx context.Context, tenantID, meetingID, guestKey string) (revokedGuestIDs []string, err error)
 	RevokeAllMeetingGuests(ctx context.Context, tenantID, meetingID string) (revokedKeys []string, revokedGuestIDs []string, err error)

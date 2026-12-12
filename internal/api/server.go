@@ -369,6 +369,15 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		return s.eraseUser(ctx, user, revokeUser)
 	})
 	chatHub.SetGuestCheck(lobbyMgr.GuestCheck(s.isTenantActive, chatStore))
+	if chatStore != nil {
+		chatHub.SetGuestHistory(lobbyMgr.GuestFloor, func(ctx context.Context, tenantID, roomID, messageID string) (int64, error) {
+			m, err := chatStore.GetMessage(ctx, tenantID, roomID, messageID)
+			if err != nil {
+				return 0, err
+			}
+			return m.Seq, nil
+		})
+	}
 	chatHub.SetTenantRevokeHandler(func(tenantID string) {
 		if err := lobbyMgr.RevokeTenant(context.Background(), tenantID); err != nil {
 			log.Printf("[TENANCY] guest revocation failed; the org's pending revocation retries it")

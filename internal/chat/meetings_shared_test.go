@@ -118,7 +118,7 @@ func TestSharedLobbyAdmissionLapsesWithoutAnyReplica(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	res, err := st.Chat().UpsertMeeting(ctx, store.UpsertMeetingParams{ID: "m", TenantID: store.DefaultTenantID, OrganizerSub: "s", Title: "T"})
+	res, err := st.Chat().UpsertMeeting(ctx, store.UpsertMeetingParams{ID: "m", TenantID: store.DefaultTenantID, OrganizerSub: "s", OrganizerID: "host", MemberUserIDs: []string{"host"}, Title: "T"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +166,7 @@ func TestSharedLobbyPollingGuestStaysWaiting(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	res, err := st.Chat().UpsertMeeting(ctx, store.UpsertMeetingParams{ID: "m", TenantID: store.DefaultTenantID, OrganizerSub: "s", Title: "T"})
+	res, err := st.Chat().UpsertMeeting(ctx, store.UpsertMeetingParams{ID: "m", TenantID: store.DefaultTenantID, OrganizerSub: "s", OrganizerID: "host", MemberUserIDs: []string{"host"}, Title: "T"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +276,7 @@ func TestSharedGuestRevocationRemovesRemoteCallWithoutSocket(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	st := openChatTestStore(t)
-	res, err := st.Chat().UpsertMeeting(ctx, store.UpsertMeetingParams{ID: "remote", TenantID: store.DefaultTenantID, OrganizerSub: "host", Title: "Remote"})
+	res, err := st.Chat().UpsertMeeting(ctx, store.UpsertMeetingParams{ID: "remote", TenantID: store.DefaultTenantID, OrganizerSub: "host", OrganizerID: "host", MemberUserIDs: []string{"host"}, Title: "Remote"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -347,7 +347,7 @@ func TestSharedLobbyDepartureAfterPollingStops(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	res, err := st.Chat().UpsertMeeting(ctx, store.UpsertMeetingParams{ID: "departure", TenantID: store.DefaultTenantID, OrganizerSub: "host", Title: "Departure"})
+	res, err := st.Chat().UpsertMeeting(ctx, store.UpsertMeetingParams{ID: "departure", TenantID: store.DefaultTenantID, OrganizerSub: "host", OrganizerID: "host", MemberUserIDs: []string{"host"}, Title: "Departure"})
 	if err != nil {
 		t.Fatal(err)
 	}

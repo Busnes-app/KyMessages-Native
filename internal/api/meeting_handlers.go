@@ -479,8 +479,8 @@ func (s *Server) handleCreateRoomGuestLink(w http.ResponseWriter, r *http.Reques
 		for _, gk := range res.RevokedGuestKeys {
 			s.lobby.RevokeGuestKey(r.Context(), res.Meeting.TenantID, res.Meeting.ID, gk)
 		}
-		if s.config.Tenancy.IsMultiTenant() && len(res.RevokedGuestIDs) > 0 {
-			_ = s.calls.DrainCleanup(r.Context(), tenantID, "")
+		if !s.drainGuestMedia(w, r, tenantID) {
+			return
 		}
 		baseURL := strings.TrimRight(s.config.Server.AppURL, "/")
 		s.writeJSON(w, http.StatusCreated, map[string]any{
@@ -502,6 +502,9 @@ func (s *Server) handleCreateRoomGuestLink(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	if !s.drainGuestMedia(w, r, tenantID) {
+		return
+	}
 	rawTok, err := chat.GenerateOpaqueToken()
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, "Failed to generate guest token")
@@ -514,7 +517,11 @@ func (s *Server) handleCreateRoomGuestLink(w http.ResponseWriter, r *http.Reques
 		GuestKey:  guestKey,
 		TokenHash: chat.HashMeetingToken(rawTok),
 	}
-	if err := s.store.Chat().CreateMeetingGuestCapped(r.Context(), guest, maxMeetingGuests); err != nil {
+	if err := s.store.Chat().CreateMeetingGuestCapped(r.Context(), guest, maxMeetingGuests, user.ID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			s.writeError(w, http.StatusNotFound, "Room not found")
+			return
+		}
 		if errors.Is(err, store.ErrMeetingGuestLimitReached) {
 			s.writeError(w, http.StatusConflict, "Too many active guest links for this meeting")
 			return
@@ -538,6 +545,19 @@ func (s *Server) handleCreateRoomGuestLink(w http.ResponseWriter, r *http.Reques
 		"meeting_id": meeting.ID,
 		"room_id":    meeting.RoomID,
 	})
+}
+
+// drainGuestMedia retries durable media cleanup left by earlier guest revocations (multi
+// mode). Every link issuance calls it, so none returns while an old guest's media lives on.
+func (s *Server) drainGuestMedia(w http.ResponseWriter, r *http.Request, tenantID string) bool {
+	if !s.config.Tenancy.IsMultiTenant() {
+		return true
+	}
+	if err := s.calls.DrainCleanup(r.Context(), tenantID, ""); err != nil {
+		s.writeError(w, http.StatusServiceUnavailable, "Guest media cleanup is pending; retry")
+		return false
+	}
+	return true
 }
 
 func (s *Server) resolveRoomMeeting(r *http.Request, tenantID, roomID string) (*store.Meeting, []store.MeetingWindow, []store.MeetingGuest, error) {
@@ -579,7 +599,8 @@ func (s *Server) handleListRoomGuestLinks(w http.ResponseWriter, r *http.Request
 		return
 	}
 	roomID := r.PathValue("id")
-	if _, ok := s.requireRoomMember(w, r, tenantID, roomID, user.ID); !ok {
+	member, ok := s.requireRoomMember(w, r, tenantID, roomID, user.ID)
+	if !ok {
 		return
 	}
 	meeting, windows, guests, err := s.resolveRoomMeeting(r, tenantID, roomID)
@@ -589,6 +610,10 @@ func (s *Server) handleListRoomGuestLinks(w http.ResponseWriter, r *http.Request
 	}
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, "Failed to load meeting")
+		return
+	}
+	if !canManageRoomMeeting(member, user, meeting) {
+		s.writeError(w, http.StatusForbidden, "Room moderator or meeting organizer role required")
 		return
 	}
 	s.writeJSON(w, http.StatusOK, map[string]any{
