@@ -343,7 +343,7 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 	kyidentity.OnUserErased(func(ctx context.Context, user *store.User) error {
 		return s.eraseUser(ctx, user, revokeUser)
 	})
-	chatHub.SetGuestCheck(lobbyMgr.GuestCheck(s.isTenantActive))
+	chatHub.SetGuestCheck(lobbyMgr.GuestCheck(s.isTenantActive, chatStore))
 	chatHub.SetTenantRevokeHandler(func(tenantID string) {
 		if err := lobbyMgr.RevokeTenant(context.Background(), tenantID); err != nil {
 			log.Printf("[TENANCY] guest revocation failed; the org's pending revocation retries it")

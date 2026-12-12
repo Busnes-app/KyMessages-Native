@@ -586,6 +586,10 @@ func (s *Server) handleChatAddMember(w http.ResponseWriter, r *http.Request) {
 		Role:     role,
 	}
 	if err := s.store.Chat().AddRoomMember(r.Context(), member); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			s.writeError(w, http.StatusNotFound, "Room or channel member not found")
+			return
+		}
 		if errors.Is(err, store.ErrAlreadyExists) {
 			s.writeError(w, http.StatusConflict, "User is already a member")
 			return
@@ -633,7 +637,7 @@ func (s *Server) handleChatRemoveMember(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	promoted, removedBots, err := s.store.Chat().RemoveRoomMemberWithBots(r.Context(), tenantID, roomID, targetID)
+	changes, err := s.store.Chat().RemoveRoomMemberWithBots(r.Context(), tenantID, roomID, targetID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			s.writeError(w, http.StatusNotFound, "Member not found")
@@ -643,30 +647,20 @@ func (s *Server) handleChatRemoveMember(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if s.calls != nil {
-		s.calls.Leave(r.Context(), roomID, targetID)
-		for _, botID := range removedBots {
-			s.calls.Leave(r.Context(), roomID, botID)
+	for _, change := range changes {
+		for _, id := range change.RemovedIDs {
+			s.calls.Leave(r.Context(), change.RoomID, id)
+			_ = s.chatHub.PublishRoom(r.Context(), change.RoomID, chat.Event{
+				Type: chat.EventRoomMember, RoomID: change.RoomID,
+				Data: chat.MustMarshalData(chat.RoomMemberDelta{Action: "removed", UserID: id}),
+			})
 		}
-	}
-	_ = s.chatHub.PublishRoom(r.Context(), roomID, chat.Event{
-		Type:   chat.EventRoomMember,
-		RoomID: roomID,
-		Data:   chat.MustMarshalData(chat.RoomMemberDelta{Action: "removed", UserID: targetID}),
-	})
-	for _, botID := range removedBots {
-		_ = s.chatHub.PublishRoom(r.Context(), roomID, chat.Event{
-			Type:   chat.EventRoomMember,
-			RoomID: roomID,
-			Data:   chat.MustMarshalData(chat.RoomMemberDelta{Action: "removed", UserID: botID}),
-		})
-	}
-	if promoted != "" {
-		_ = s.chatHub.PublishRoom(r.Context(), roomID, chat.Event{
-			Type:   chat.EventRoomMember,
-			RoomID: roomID,
-			Data:   chat.MustMarshalData(chat.RoomMemberDelta{Action: "role", UserID: promoted, Role: store.RoomRoleOwner}),
-		})
+		if change.Promoted != "" {
+			_ = s.chatHub.PublishRoom(r.Context(), change.RoomID, chat.Event{
+				Type: chat.EventRoomMember, RoomID: change.RoomID,
+				Data: chat.MustMarshalData(chat.RoomMemberDelta{Action: "role", UserID: change.Promoted, Role: store.RoomRoleOwner}),
+			})
+		}
 	}
 	s.writeJSON(w, http.StatusOK, map[string]bool{"removed": true})
 }

@@ -46,6 +46,9 @@ var (
 	ErrForbidden       = errors.New("forbidden")
 	// ErrMailboxFull: a sender's unread to-device mail for one device is at its cap.
 	ErrMailboxFull = errors.New("mailbox full")
+	// ErrMeetingExpired indicates that the final invitation window has ended.
+	ErrMeetingExpired = errors.New("meeting window has ended")
+
 	// ErrMeetingGuestLimitReached: a meeting already holds the maximum number of active guest links.
 	ErrMeetingGuestLimitReached = errors.New("meeting active guest link limit reached")
 )
@@ -574,9 +577,8 @@ type ChatStore interface {
 	// otherwise be left without a moderator; "" when none was needed or possible.
 	// Any bots owned by userID in the room are removed atomically in the same transaction.
 	RemoveRoomMember(ctx context.Context, tenantID, roomID, userID string) (string, error)
-	// RemoveRoomMemberWithBots removes userID and any owned bots from roomID atomically,
-	// returning the promoted owner (if any) and the cascade-removed bot user IDs.
-	RemoveRoomMemberWithBots(ctx context.Context, tenantID, roomID, userID string) (promoted string, removedBots []string, err error)
+	// RemoveRoomMemberWithBots returns the source room first and any derived meeting second.
+	RemoveRoomMemberWithBots(ctx context.Context, tenantID, roomID, userID string) ([]RoomDeparture, error)
 	GetRoomMember(ctx context.Context, tenantID, roomID, userID string) (*RoomMember, error)
 	ListRoomMembers(ctx context.Context, tenantID, roomID string) ([]*RoomMember, error)
 	UpdateReadCursor(ctx context.Context, tenantID, roomID, userID string, seq int64) (int64, error)

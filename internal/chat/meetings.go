@@ -47,6 +47,7 @@ type GuestSession struct {
 	KnockedAt        int64  `json:"knocked_at"`
 	DecidedBy        string `json:"decided_by,omitempty"`
 	AdmittedAfterSeq int64  `json:"-"`
+	inviteHash       string
 	leaveTimer       *time.Timer
 }
 
@@ -187,6 +188,7 @@ func (l *LobbyManager) Knock(ctx context.Context, guest *store.MeetingGuest, mee
 		TenantID:      meeting.TenantID,
 		RoomID:        meeting.RoomID,
 		GuestKey:      guest.GuestKey,
+		inviteHash:    guest.TokenHash,
 		DisplayName:   displayName,
 		Status:        "waiting",
 		KnockedAt:     nowMs,
@@ -439,11 +441,9 @@ func (l *LobbyManager) RevokeMeeting(ctx context.Context, roomID string) {
 	}
 }
 
-// GuestCheck returns the hub's guest check: a guest needs its lobby session on this pod and an
-// active org (isActive, read from the primary), so a missed tenant.revoked notification still
-// closes it on the next ping. A lookup error closes it too: a guest is not a member, and an
-// outage must not keep a revoked org's guest connected (Daybreak DB-M6).
-func (l *LobbyManager) GuestCheck(isActive func(ctx context.Context, tenantID string) (bool, error)) func(guestID string) bool {
+// GuestCheck revalidates the original invitation on registration and every
+// ping. Never hold the lobby lock during primary reads or evict a replacement.
+func (l *LobbyManager) GuestCheck(isActive func(ctx context.Context, tenantID string) (bool, error), meetings store.ChatStore) func(guestID string) bool {
 	return func(guestID string) bool {
 		if l.db != nil {
 			return l.guestValidShared(isActive, guestID)
@@ -457,7 +457,26 @@ func (l *LobbyManager) GuestCheck(isActive func(ctx context.Context, tenantID st
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		active, err := isActive(ctx, s.TenantID)
-		return err == nil && active
+		valid := err == nil && active
+		if valid {
+			g, m, windows, err := meetings.GetMeetingGuestByTokenHash(ctx, s.inviteHash)
+			valid = err == nil && g.RevokedAt == nil && g.GuestKey == s.GuestKey &&
+				m.TenantID == s.TenantID && m.ID == s.MeetingID && m.RoomID == s.RoomID &&
+				m.ClosedAt == nil && IsWithinMeetingWindows(l.now(), windows)
+		}
+		l.mu.Lock()
+		if l.byGuestID[guestID] != s {
+			l.mu.Unlock()
+			return false
+		}
+		if !valid {
+			l.deleteSessionLocked(s)
+		}
+		l.mu.Unlock()
+		if !valid {
+			l.evictLiveGuest(ctx, s.RoomID, guestID)
+		}
+		return valid
 	}
 }
 

@@ -44,6 +44,12 @@ WHERE substr(m.id, 1, 4) = 'mtg_'
               AND (g.guest_key = 'guest-1' OR g.guest_key LIKE 'invite-________'))
   AND NOT EXISTS (SELECT 1 FROM meeting_windows w WHERE w.tenant_id = m.tenant_id AND w.meeting_id = m.id);
 
+-- Only the reusable channel meeting has a source. Legacy guest rooms
+-- were independent and did not record which channel created them.
+ALTER TABLE meetings ADD COLUMN source_room_id VARCHAR(64);
+CREATE UNIQUE INDEX idx_meetings_source_room ON meetings(tenant_id, source_room_id)
+    WHERE source_room_id IS NOT NULL;
+
 ALTER TABLE meeting_guest_sessions ADD COLUMN admitted_after_seq BIGINT NOT NULL DEFAULT 0;
 UPDATE meeting_guest_sessions
 SET admitted_after_seq = (

@@ -6,11 +6,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/syncauth"
+	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/store"
+	"github.com/coder/websocket"
 )
 
 // H-13: Removing a bot's owner from a room removes the owned bot too and blocks
@@ -554,5 +557,198 @@ func TestAuditH30InstantAndChannelGuestLinkWindowAndRevoke(t *testing.T) {
 	}
 	if rec := doBearerJSON(t, srv, http.MethodGet, "/api/meet/"+cTok, "", nil, nil); rec.Code != http.StatusNotFound {
 		t.Fatalf("H-30: revoked channel token GET /api/meet = %d, want 404", rec.Code)
+	}
+}
+
+func TestExpiredMeetingGuestLink(t *testing.T) {
+	t.Parallel()
+	srv, st, _ := setupTestServer(t)
+	host, token := createChatTestUser(t, st, "expired-host", "expiredhost", "user")
+	now := time.Now().UnixMilli()
+	past := store.MeetingWindow{StartsAt: now - 20000, EndsAt: now - 10000}
+	future := store.MeetingWindow{StartsAt: now + 10000, EndsAt: now + 20000}
+	for _, tc := range []struct {
+		id      string
+		windows []store.MeetingWindow
+		want    int
+	}{
+		{"expired", []store.MeetingWindow{past}, http.StatusConflict},
+		{"recurring", []store.MeetingWindow{past, future}, http.StatusCreated},
+		{"open", nil, http.StatusCreated},
+	} {
+		m, err := st.Chat().UpsertMeeting(t.Context(), store.UpsertMeetingParams{
+			ID: tc.id, TenantID: store.DefaultTenantID, OrganizerID: host.ID, OrganizerSub: host.ID,
+			MemberUserIDs: []string{host.ID}, Windows: tc.windows,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+m.Room.ID+"/meeting/guest-link", token, nil, nil)
+		if r.Code != tc.want {
+			t.Errorf("%s: status %d, want %d", tc.id, r.Code, tc.want)
+		}
+		if tc.want == http.StatusConflict {
+			_, _, guests, err := st.Chat().GetMeeting(t.Context(), store.DefaultTenantID, tc.id)
+			if err != nil || len(guests) != 0 {
+				t.Fatalf("expired meeting has %d guest links (%v)", len(guests), err)
+			}
+		}
+	}
+}
+
+func TestGuestLinkRevocationRetriesCleanup(t *testing.T) {
+	t.Parallel()
+	for _, suffix := range []string{"guest-links/client", "guest-link"} {
+		t.Run(suffix, func(t *testing.T) {
+			var unavailable atomic.Bool
+			unavailable.Store(true)
+			sfu := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if unavailable.Load() {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				_, _ = w.Write([]byte(`{}`))
+			}))
+			defer sfu.Close()
+			a, b, st, _ := newReplicas(t, withKyCalendar, func(c *config.Config) {
+				c.RTC.LiveKitURL = sfu.URL
+				c.RTC.LiveKitAPIKey = "test"
+				c.RTC.LiveKitAPISecret = "test-secret"
+			})
+			host, token := createOrgUser(t, st, "retry-host", "retryhost", "user", replicaOrgA)
+			m := putMeeting(t, a, "retry", replicaOrgA, host.SSOSubject)
+			gid, _ := guestKnock(t, a, m.token)
+			room := "/api/v1/rooms/" + m.roomID
+			if r := doBearerJSON(t, a, http.MethodPost, room+"/lobby/"+gid+"/admit", token, nil, nil); r.Code != http.StatusOK {
+				t.Fatal(r.Code)
+			}
+			ctx := t.Context()
+			lease, err := st.Chat().AcquireCallRoom(ctx, replicaOrgA, m.roomID, "owner", time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			call := &store.CallSession{ID: "guest-call", TenantID: replicaOrgA, RoomID: m.roomID, Mode: store.CallModeSFULiveKit,
+				Epoch: 1, LiveKitRoom: "retired", StartedBy: host.ID, OwnerID: lease.Holder, OwnerGeneration: lease.Generation}
+			if err := st.Chat().CreateOwnedCallSession(ctx, call, store.CallSeat{UserID: gid, PeerID: "peer", Guest: true}); err != nil {
+				t.Fatal(err)
+			}
+			path := room + "/meeting/" + suffix
+			for _, srv := range []http.Handler{a, b} {
+				if r := doBearerJSON(t, srv, http.MethodDelete, path, token, nil, nil); r.Code != http.StatusServiceUnavailable {
+					t.Fatalf("pending cleanup: got %d, want 503", r.Code)
+				}
+			}
+			unavailable.Store(false)
+			if r := doBearerJSON(t, b, http.MethodDelete, path, token, nil, nil); r.Code != http.StatusOK {
+				t.Fatalf("retry: got %d, want 200", r.Code)
+			}
+			if pending, err := st.Chat().PendingCallEvictions(ctx, replicaOrgA, gid, 10); err != nil || len(pending) != 0 {
+				t.Fatalf("pending after retry: %v (%v)", pending, err)
+			}
+		})
+	}
+}
+
+func TestRemovedChannelMemberLosesGuestMeetingAccess(t *testing.T) {
+	t.Parallel()
+	srv, st, _ := setupTestServer(t)
+	startChatBus(t, srv)
+	defer srv.CloseChat()
+	_, owner := createChatTestUser(t, st, "source-owner", "sourceowner", "user")
+	member, token := createChatTestUser(t, st, "source-member", "sourcemember", "user")
+	channel := roomOf(t, doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms", owner, map[string]any{
+		"kind": store.RoomKindChannel, "name": "source", "member_ids": []string{member.ID},
+	}, nil))
+	source := "/api/v1/rooms/" + channel
+	create := func(tok string) string {
+		t.Helper()
+		r := doBearerJSON(t, srv, http.MethodPost, source+"/meeting/guest-link", tok, nil, nil)
+		if r.Code != http.StatusCreated {
+			t.Fatalf("create link: %d", r.Code)
+		}
+		var link struct {
+			RoomID string `json:"room_id"`
+		}
+		decodeBody(t, r.Body.Bytes(), &link)
+		return link.RoomID
+	}
+	derived := create(token)
+	if r := doBearerJSON(t, srv, http.MethodDelete, source+"/members/"+member.ID, owner, nil, nil); r.Code != http.StatusOK {
+		t.Fatal(r.Code)
+	}
+	if create(owner) != derived {
+		t.Fatal("channel stopped reusing its meeting room")
+	}
+	if members, err := st.Chat().ListRoomMembers(t.Context(), store.DefaultTenantID, derived); err != nil || len(members) != 1 || members[0].Role != store.RoomRoleOwner {
+		t.Errorf("expected one remaining owner, got %+v (%v)", members, err)
+	}
+	room := "/api/v1/rooms/" + derived
+	for _, op := range []struct{ method, path string }{
+		{http.MethodGet, "/messages"}, {http.MethodPost, "/meeting/guest-link"}, {http.MethodPost, "/meeting/close"},
+	} {
+		if r := doBearerJSON(t, srv, op.method, room+op.path, token, nil, nil); r.Code != http.StatusNotFound {
+			t.Errorf("%s: got %d, want 404", op.path, r.Code)
+		}
+	}
+	if r := doBearerJSON(t, srv, http.MethodPost, room+"/members", owner, map[string]string{"user_id": member.ID}, nil); r.Code != http.StatusNotFound {
+		t.Fatalf("direct guest-room add: got %d, want 404", r.Code)
+	}
+	if r := doBearerJSON(t, srv, http.MethodPost, source+"/members", owner, map[string]string{"user_id": member.ID}, nil); r.Code != http.StatusCreated {
+		t.Fatal(r.Code)
+	}
+	if r := doBearerJSON(t, srv, http.MethodPost, source+"/meeting/close", token, nil, nil); r.Code != http.StatusForbidden {
+		t.Fatalf("rejoined channel member retained organizer role: %d", r.Code)
+	}
+}
+
+func TestGuestSocketClosesAfterMeetingWindow(t *testing.T) {
+	t.Parallel()
+	srv, st, _ := setupTestServer(t)
+	startChatBus(t, srv)
+	defer srv.CloseChat()
+	host, token := createChatTestUser(t, st, "socket-host", "sockethost", "user")
+	r := doBearerJSON(t, srv, http.MethodPost, "/api/v1/meetings", token, nil, nil)
+	var m struct {
+		Room     store.Room    `json:"room"`
+		Meeting  store.Meeting `json:"meeting"`
+		GuestURL string        `json:"guest_url"`
+		GuestKey string        `json:"guest_key"`
+	}
+	decodeBody(t, r.Body.Bytes(), &m)
+	_, invite, _ := strings.Cut(m.GuestURL, "/meet/")
+	gid, secret := guestKnock(t, srv, invite)
+	if r := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+m.Room.ID+"/lobby/"+gid+"/admit", token, nil, nil); r.Code != http.StatusOK {
+		t.Fatal(r.Code)
+	}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+	defer cancel()
+	ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(ts.URL, "http")+"/api/meet/"+invite+"/ws", &websocket.DialOptions{
+		HTTPHeader: http.Header{"X-Guest-Session": []string{secret}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.CloseNow()
+	if _, _, err := ws.Read(ctx); err != nil {
+		t.Fatalf("guest hello: %v", err)
+	}
+	// Keep the invitation and change only the schedule after the socket opens.
+	_, err = st.Chat().UpsertMeeting(ctx, store.UpsertMeetingParams{
+		ID: m.Meeting.ID, TenantID: store.DefaultTenantID, OrganizerID: host.ID, OrganizerSub: host.ID,
+		MemberUserIDs: []string{host.ID}, KeepGuestKeys: map[string]struct{}{m.GuestKey: {}},
+		Windows: []store.MeetingWindow{{StartsAt: 1, EndsAt: 2}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if _, _, err := ws.Read(ctx); err != nil {
+			if websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
+				t.Fatalf("guest socket after end of window: %v", err)
+			}
+			break
+		}
 	}
 }

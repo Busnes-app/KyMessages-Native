@@ -442,10 +442,11 @@ func (s *Server) handleCreateRoomGuestLink(w http.ResponseWriter, r *http.Reques
 		now := time.Now().UTC()
 		windowEnd := now.Add(defaultAdHocMeetingWindow)
 		res, err := s.store.Chat().EnsureChannelMeetingGuest(r.Context(), store.ChannelMeetingGuestParams{
-			TenantID:    tenantID,
-			MeetingID:   meetingID,
-			OrganizerID: user.ID,
-			Title:       "Guest meeting", // D11: guests never see the channel's name
+			SourceRoomID: roomID,
+			TenantID:     tenantID,
+			MeetingID:    meetingID,
+			OrganizerID:  user.ID,
+			Title:        "Guest meeting", // D11: guests never see the channel's name
 			Guest: store.MeetingGuest{
 				TenantID:  tenantID,
 				MeetingID: meetingID,
@@ -460,6 +461,10 @@ func (s *Server) handleCreateRoomGuestLink(w http.ResponseWriter, r *http.Reques
 			MaxActive: maxMeetingGuests,
 			NowMs:     now.UnixMilli(),
 		})
+		if errors.Is(err, store.ErrNotFound) {
+			s.writeError(w, http.StatusNotFound, "Channel not found")
+			return
+		}
 		if errors.Is(err, store.ErrMeetingGuestLimitReached) {
 			s.writeError(w, http.StatusConflict, "Too many active guest links for this meeting")
 			return
@@ -512,6 +517,10 @@ func (s *Server) handleCreateRoomGuestLink(w http.ResponseWriter, r *http.Reques
 	if err := s.store.Chat().CreateMeetingGuestCapped(r.Context(), guest, maxMeetingGuests); err != nil {
 		if errors.Is(err, store.ErrMeetingGuestLimitReached) {
 			s.writeError(w, http.StatusConflict, "Too many active guest links for this meeting")
+			return
+		}
+		if errors.Is(err, store.ErrMeetingExpired) {
+			s.writeError(w, http.StatusConflict, "The meeting window has ended")
 			return
 		}
 		if errors.Is(err, store.ErrRoomClosed) {
@@ -642,7 +651,7 @@ func (s *Server) handleRevokeRoomGuestLink(w http.ResponseWriter, r *http.Reques
 		_ = s.chatHub.RevokeUser(r.Context(), gid)
 	}
 	s.lobby.RevokeGuestKey(r.Context(), meeting.TenantID, meeting.ID, guestKey)
-	if s.config.Tenancy.IsMultiTenant() && len(revokedGuestIDs) > 0 {
+	if s.config.Tenancy.IsMultiTenant() {
 		if err := s.calls.DrainCleanup(r.Context(), tenantID, ""); err != nil {
 			s.writeError(w, http.StatusServiceUnavailable, "Guest media cleanup is pending; retry")
 			return
@@ -700,7 +709,7 @@ func (s *Server) handleRevokeAllRoomGuestLinks(w http.ResponseWriter, r *http.Re
 	for _, gk := range revokedKeys {
 		s.lobby.RevokeGuestKey(r.Context(), meeting.TenantID, meeting.ID, gk)
 	}
-	if s.config.Tenancy.IsMultiTenant() && len(revokedGuestIDs) > 0 {
+	if s.config.Tenancy.IsMultiTenant() {
 		if err := s.calls.DrainCleanup(r.Context(), tenantID, ""); err != nil {
 			s.writeError(w, http.StatusServiceUnavailable, "Guest media cleanup is pending; retry")
 			return
