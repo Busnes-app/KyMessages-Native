@@ -468,7 +468,7 @@ func (s *Server) handleAdminUpdateMediaPolicy(w http.ResponseWriter, r *http.Req
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), mediaPolicyTimeout)
 	defer cancel()
 	if req.AllowMeetingGuests != nil && *req.AllowMeetingGuests {
-		if err := s.calls.DrainCleanup(ctx, tenantID, ""); err != nil {
+		if err := s.calls.DrainPendingGuestCleanup(ctx, tenantID); err != nil {
 			w.Header().Set("Retry-After", "1")
 			s.writeError(w, http.StatusServiceUnavailable, "Guest media eviction is pending; retry")
 			return
