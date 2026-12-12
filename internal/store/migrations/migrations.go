@@ -320,6 +320,7 @@ ALTER TABLE mfa_challenges ADD COLUMN password_hash TEXT NOT NULL DEFAULT '';`,
 	{Version: 77, Name: "session_and_agent_ceilings", SQLite: sessionCeilingSQLite, Postgres: sessionCeilingPostgres, After: backfillSessionCeilingSQLite},
 	// Chat push ringing: rings per rung device and their sealed wake outbox.
 	{Version: 78, Name: "call_rings", SQLite: callRingsSchema, Postgres: callRingsSchema},
+	{Version: 79, Name: "tenant_allow_meeting_guests", SQLite: tenantAllowMeetingGuestsSQLite, Postgres: tenantAllowMeetingGuestsPostgres},
 }
 
 const tenantDirectorySchema = `

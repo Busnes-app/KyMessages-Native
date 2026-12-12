@@ -200,6 +200,10 @@ func TestSingleTenantGolden(t *testing.T) {
 		if err := st.Users().UpdateUser(context.Background(), host); err != nil {
 			t.Fatal(err)
 		}
+		// Guests default off; enable the switch to pin unchanged guest-enabled single-mode answers.
+		if _, _, err := st.Chat().SetTenantAllowMeetingGuests(context.Background(), store.DefaultTenantID, true); err != nil {
+			t.Fatal(err)
+		}
 		now := time.Now().UTC()
 		meeting := func(title string) map[string]any {
 			return map[string]any{"sub": "sub-g-host", "title": title, "member_subs": []string{"sub-g-host"},

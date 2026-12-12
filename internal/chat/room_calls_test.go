@@ -402,6 +402,9 @@ func TestRoomCallMissedGuestInviteRevocationCannotRefreshMedia(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	st, _, requests := seedRoutedCall(t)
+	if _, _, err := st.Chat().SetTenantAllowMeetingGuests(ctx, routedOrg, true); err != nil {
+		t.Fatal(err)
+	}
 	oldHash := strings.Repeat("a", 64)
 	params := store.UpsertMeetingParams{ID: "invite-fence", TenantID: routedOrg, OrganizerID: requests[0].UserID, OrganizerSub: requests[0].UserID, Title: "T", KeepGuestKeys: map[string]struct{}{"key": {}}, NewGuestTokens: map[string]store.MeetingGuest{"key": {TokenHash: oldHash}}}
 	meeting, err := st.Chat().UpsertMeeting(ctx, params)

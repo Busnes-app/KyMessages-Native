@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -106,11 +107,23 @@ const shutdownTimeout = 5 * time.Second
 // TestComposeGracePeriodCoversTheShutdownBudget holds them in step.
 const backupWaitTimeout = 20 * time.Minute
 
+// callEvictionStartupTimeout bounds synchronous LiveKit room retirement before readiness.
+const callEvictionStartupTimeout = time.Minute
+
 func runServer() {
 	cfg, err := config.LoadFromEnv()
 	if err != nil {
 		log.Fatalf("Failed to load configuration: %v", err)
 	}
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(stop)
+	if err := runServerWithConfig(cfg, stop, nil); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func runServerWithConfig(cfg *config.Config, stop chan os.Signal, onReady func(addr string)) error {
 	if cfg.Tenancy.IsMultiTenant() && strings.TrimSpace(os.Getenv("KY_ATTACHMENTS_MAX_TOTAL_BYTES")) != "" {
 		log.Printf("[ATTACHMENTS] KY_ATTACHMENTS_MAX_TOTAL_BYTES is ignored in multi-tenant mode: each org's storage pool (KyIdentity) limits its attachments")
 	}
@@ -123,24 +136,24 @@ func runServer() {
 
 	st, err := store.Open(ctx, cfg.Database)
 	if err != nil {
-		log.Fatalf("Failed to initialize database (%s): %v", cfg.Database.Driver, err)
+		return fmt.Errorf("Failed to initialize database (%s): %w", cfg.Database.Driver, err)
 	}
 	defer st.Close()
 	if err := api.EnsureTenancyMode(ctx, st, cfg.Tenancy); err != nil {
-		log.Fatalf("Tenancy mode check failed: %v", err)
+		return fmt.Errorf("Tenancy mode check failed: %w", err)
 	}
 	if err := loadInstallerConfiguration(ctx, cfg, st); err != nil {
-		log.Fatalf("Installer configuration unavailable: %v", err)
+		return fmt.Errorf("Installer configuration unavailable: %w", err)
 	}
 
 	if err := bootstrapAdmin(ctx, st, cfg.Database.DataDir, cfg.Security.AdminUsername, os.Getenv("KY_ADMIN_PASSWORD")); err != nil {
-		log.Fatalf("Failed to create bootstrap admin: %v", err)
+		return fmt.Errorf("Failed to create bootstrap admin: %w", err)
 	}
 
 	srv := api.NewServer(cfg, st)
 	defer srv.Close()
 	if err := srv.BlobsError(); err != nil {
-		log.Fatalf("Failed to initialize attachment storage: %v", err)
+		return fmt.Errorf("Failed to initialize attachment storage: %w", err)
 	}
 	if cfg.Tenancy.IsMultiTenant() {
 		// Before serving: re-read KyIdentity's org and erased lists (a restore may have undone
@@ -149,7 +162,17 @@ func runServer() {
 		err := srv.StartupTenancySync(sctx)
 		scancel()
 		if err != nil {
-			log.Fatalf("Tenancy sync failed: %v", err)
+			return fmt.Errorf("Tenancy sync failed: %w", err)
+		}
+	}
+	// Before serving: drain every queued SFU call eviction (including rooms queued by
+	// migration 79) so revoked guest rooms are retired before the server becomes ready.
+	{
+		dctx, dcancel := context.WithTimeout(ctx, callEvictionStartupTimeout)
+		err := srv.StartupDrainCallEvictions(dctx)
+		dcancel()
+		if err != nil {
+			return fmt.Errorf("Pending call eviction drain failed: %w", err)
 		}
 	}
 	chatBusDone := make(chan struct{})
@@ -211,13 +234,14 @@ func runServer() {
 		WriteTimeout: cfg.Server.WriteTimeout,
 	}
 
-	// Graceful shutdown channel
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(stop)
 	socket, err := config.InstallerSocket(cfg.Database.DataDir)
 	if err != nil {
-		log.Fatal(err)
+		srv.CloseChat()
+		cancel()
+		waitCtx, waitCancel := context.WithTimeout(context.Background(), backupWaitTimeout)
+		waitForBackupWork(waitCtx, backgroundDone, srv.WaitDetached)
+		waitCancel()
+		return err
 	}
 	closeInstaller, err := applysetup.StartLocal(ctx, socket, srv.ApplyInstaller, func() {
 		select {
@@ -226,19 +250,42 @@ func runServer() {
 		}
 	})
 	if err != nil {
-		log.Fatalf("Installer IPC: %v", err)
+		srv.CloseChat()
+		cancel()
+		waitCtx, waitCancel := context.WithTimeout(context.Background(), backupWaitTimeout)
+		waitForBackupWork(waitCtx, backgroundDone, srv.WaitDetached)
+		waitCancel()
+		return fmt.Errorf("Installer IPC: %w", err)
 	}
 	defer closeInstaller()
 
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		srv.CloseChat()
+		cancel()
+		waitCtx, waitCancel := context.WithTimeout(context.Background(), backupWaitTimeout)
+		waitForBackupWork(waitCtx, backgroundDone, srv.WaitDetached)
+		waitCancel()
+		return fmt.Errorf("HTTP listen error: %w", err)
+	}
+
 	srv.StartSuitePairs(ctx)
+	serveErr := make(chan error, 1)
 	go func() {
-		log.Printf("[KYMESSAGES] %s listening on http://%s (DB: %s)", cfg.Server.AppName, addr, cfg.Database.Driver)
-		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("HTTP server error: %v", err)
+		log.Printf("[KYMESSAGES] %s listening on http://%s (DB: %s)", cfg.Server.AppName, ln.Addr().String(), cfg.Database.Driver)
+		if err := httpServer.Serve(ln); err != nil && err != http.ErrServerClosed {
+			serveErr <- fmt.Errorf("HTTP server error: %w", err)
 		}
 	}()
+	if onReady != nil {
+		onReady(ln.Addr().String())
+	}
 
-	<-stop
+	var runErr error
+	select {
+	case <-stop:
+	case runErr = <-serveErr:
+	}
 	log.Println("[KYMESSAGES] Shutting down gracefully...")
 	srv.CloseChat()
 
@@ -253,6 +300,7 @@ func runServer() {
 	defer waitCancel()
 	waitForBackupWork(waitCtx, backgroundDone, srv.WaitDetached)
 	log.Println("[KYMESSAGES] Server stopped")
+	return runErr
 }
 
 // waitForBackupWork blocks until the background loops (backup scheduler, maintenance and

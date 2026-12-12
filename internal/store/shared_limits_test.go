@@ -180,6 +180,9 @@ func TestGuestAdmissionCannotRacePastHostedMeetingClosure(t *testing.T) {
 
 func storeInviteFixture(t *testing.T, st store.Store, meeting *store.Meeting, key string) string {
 	t.Helper()
+	if _, _, err := st.Chat().SetTenantAllowMeetingGuests(context.Background(), meeting.TenantID, true); err != nil {
+		t.Fatal(err)
+	}
 	_, _, guests, err := st.Chat().GetMeeting(context.Background(), meeting.TenantID, meeting.ID)
 	if err != nil {
 		t.Fatal(err)

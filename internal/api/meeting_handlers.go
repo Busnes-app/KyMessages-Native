@@ -35,6 +35,8 @@ const (
 const (
 	meetingEventPut   = "kycalendar.meeting.put"
 	meetingEventClose = "kycalendar.meeting.close"
+	codeGuestsOff     = "guests_off"
+	msgGuestsOff      = "People outside the organisation are not allowed to join meetings"
 )
 
 // PUT /api/meetings/{id}
@@ -82,6 +84,19 @@ func (s *Server) handleKyCalendarUpsertMeeting(w http.ResponseWriter, r *http.Re
 		return
 	}
 	tenantID := s.suiteTenant(orgID)
+	if len(req.Guests) > 0 {
+		allowed, err := s.isMeetingGuestsAllowed(r.Context(), tenantID)
+		if err != nil {
+			s.forgetSuiteEvent(ev)
+			s.suiteRefusal(w, http.StatusServiceUnavailable, "unavailable", "Try again later")
+			return
+		}
+		if !allowed {
+			s.auditFailure(r.Context(), "", r, "meeting.refused", meetingID, auditFields(codeGuestsOff, "op", "put"))
+			s.suiteRefusal(w, http.StatusUnprocessableEntity, codeGuestsOff, msgGuestsOff)
+			return
+		}
+	}
 
 	title := strings.TrimSpace(req.Title)
 	if title == "" {
@@ -175,6 +190,11 @@ func (s *Server) handleKyCalendarUpsertMeeting(w http.ResponseWriter, r *http.Re
 		NewGuestTokens: newGuestTokens,
 		KeepGuestKeys:  keepGuests,
 	})
+	if errors.Is(err, store.ErrMeetingGuestsOff) {
+		s.auditFailure(r.Context(), "", r, "meeting.refused", meetingID, auditFields(codeGuestsOff, "op", "put"))
+		s.suiteRefusal(w, http.StatusUnprocessableEntity, codeGuestsOff, msgGuestsOff)
+		return
+	}
 	if err != nil {
 		s.forgetSuiteEvent(ev)
 		s.writeError(w, http.StatusInternalServerError, "Failed to sync meeting")
@@ -291,6 +311,15 @@ func (s *Server) handleCreateInstantMeeting(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
+	allowed, err := s.isMeetingGuestsAllowed(r.Context(), tenantID)
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, "Failed to verify meeting policy")
+		return
+	}
+	if !allowed {
+		s.suiteRefusal(w, http.StatusUnprocessableEntity, codeGuestsOff, msgGuestsOff)
+		return
+	}
 	var req struct {
 		Title     string   `json:"title"`
 		MemberIDs []string `json:"member_ids"`
@@ -345,6 +374,10 @@ func (s *Server) handleCreateInstantMeeting(w http.ResponseWriter, r *http.Reque
 		},
 		KeepGuestKeys: map[string]struct{}{guestKey: {}},
 	})
+	if errors.Is(err, store.ErrMeetingGuestsOff) {
+		s.suiteRefusal(w, http.StatusUnprocessableEntity, codeGuestsOff, msgGuestsOff)
+		return
+	}
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, "Failed to create meeting")
 		return
@@ -391,6 +424,15 @@ func (s *Server) handleCreateRoomGuestLink(w http.ResponseWriter, r *http.Reques
 	if _, ok := s.requireRoomMember(w, r, tenantID, roomID, user.ID); !ok {
 		return
 	}
+	allowed, err := s.isMeetingGuestsAllowed(r.Context(), tenantID)
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, "Failed to verify meeting policy")
+		return
+	}
+	if !allowed {
+		s.suiteRefusal(w, http.StatusUnprocessableEntity, codeGuestsOff, msgGuestsOff)
+		return
+	}
 	room, err := s.store.Chat().GetRoom(r.Context(), tenantID, roomID)
 	if errors.Is(err, store.ErrNotFound) {
 		s.writeError(w, http.StatusNotFound, "Room not found")
@@ -433,6 +475,10 @@ func (s *Server) handleCreateRoomGuestLink(w http.ResponseWriter, r *http.Reques
 			},
 			KeepGuestKeys: map[string]struct{}{"guest-1": {}},
 		}); err != nil {
+			if errors.Is(err, store.ErrMeetingGuestsOff) {
+				s.suiteRefusal(w, http.StatusUnprocessableEntity, codeGuestsOff, msgGuestsOff)
+				return
+			}
 			s.writeError(w, http.StatusInternalServerError, "Failed to create guest meeting link")
 			return
 		}
@@ -464,6 +510,10 @@ func (s *Server) handleCreateRoomGuestLink(w http.ResponseWriter, r *http.Reques
 		TokenHash: chat.HashMeetingToken(rawTok),
 	}
 	if err := s.store.Chat().CreateMeetingGuest(r.Context(), guest); err != nil {
+		if errors.Is(err, store.ErrMeetingGuestsOff) {
+			s.suiteRefusal(w, http.StatusUnprocessableEntity, codeGuestsOff, msgGuestsOff)
+			return
+		}
 		s.writeError(w, http.StatusInternalServerError, "Failed to save guest invite")
 		return
 	}
@@ -487,11 +537,11 @@ func (s *Server) lookupGuestToken(r *http.Request) (*store.MeetingGuest, *store.
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	active, err := s.isTenantActive(r.Context(), meeting.TenantID)
+	allowed, err := s.isMeetingGuestsAllowed(r.Context(), meeting.TenantID)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	if !active {
+	if !allowed {
 		return nil, nil, nil, store.ErrNotFound
 	}
 	return guest, meeting, windows, nil

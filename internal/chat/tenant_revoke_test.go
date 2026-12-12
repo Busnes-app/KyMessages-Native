@@ -32,6 +32,9 @@ func TestRevokeTenantEvictsGuestsOnEveryPod(t *testing.T) {
 		if _, err := st.Chat().EnsureTenant(ctx, tenant); err != nil {
 			t.Fatalf("EnsureTenant: %v", err)
 		}
+		if _, _, err := st.Chat().SetTenantAllowMeetingGuests(ctx, tenant, true); err != nil {
+			t.Fatalf("SetTenantAllowMeetingGuests: %v", err)
+		}
 		room := &store.Room{TenantID: tenant, Kind: store.RoomKindChannel, Name: "meet-" + key, CreatedBy: "u_host"}
 		if err := st.Chat().CreateRoom(ctx, room, []string{"u_host"}); err != nil {
 			t.Fatalf("CreateRoom: %v", err)
