@@ -191,7 +191,7 @@ func (m *CallManager) joinOwned(ctx context.Context, req JoinCallRequest) (respo
 		return nil, err
 	}
 	tenant, err := m.chatStore.GetTenant(ctx, req.TenantID)
-	if err != nil || tenant.Status != store.TenantStatusActive {
+	if err != nil || tenant.Status != store.TenantStatusActive || (req.IsGuest && !tenant.AllowMeetingGuests) {
 		return nil, ErrTenantInactive
 	}
 	m.mu.Lock()
@@ -302,8 +302,15 @@ func (m *CallManager) joinOwned(ctx context.Context, req JoinCallRequest) (respo
 		}
 	}()
 	if mode == store.CallModeSFULiveKit {
-		if err := m.livekit.CreateRoom(ctx, session.LiveKitRoom, req.RoomID); err != nil {
+		// CreateRoom can recreate a room a concurrent disable just deleted (even when it
+		// times out), so confirm the seat and room afterwards, before any token exists.
+		createErr := m.livekit.CreateRoom(ctx, session.LiveKitRoom, req.RoomID)
+		stale, err := m.retireStaleMedia(ctx, session, seat)
+		if err = errors.Join(createErr, err); err != nil {
 			return nil, err
+		}
+		if stale {
+			return nil, ErrCallSeatLost
 		}
 	}
 	m.mu.Lock()
@@ -371,6 +378,18 @@ func (m *CallManager) notifyP2PPeerReady(ctx context.Context, c *activeCall, pee
 	return nil
 }
 
+// retireStaleMedia queues and deletes session's room when its call, epoch or seat no longer
+// backs it. It runs detached so a cancelled request still retires a room it just created.
+func (m *CallManager) retireStaleMedia(ctx context.Context, session store.CallSession, seat store.CallSeat) (bool, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	stale, err := m.chatStore.RetireStaleCallMedia(ctx, &session, seat)
+	if err != nil || !stale {
+		return false, err
+	}
+	return true, m.DrainCleanup(ctx, session.TenantID, "")
+}
+
 func mediaRoom(cs store.CallSession) string { return "ky_" + cs.ID + "_e" + strconv.Itoa(cs.Epoch) }
 
 // migrateOwnedPeers binds the exact new epoch to each still-valid principal before
@@ -388,8 +407,13 @@ func (m *CallManager) migrateOwnedPeers(ctx context.Context, c *activeCall, reas
 		if m.livekit == nil {
 			return ErrSFUUnavailable
 		}
-		if err := m.livekit.CreateRoom(ctx, session.LiveKitRoom, session.RoomID); err != nil {
+		createErr := m.livekit.CreateRoom(ctx, session.LiveKitRoom, session.RoomID)
+		stale, err := m.retireStaleMedia(ctx, session, store.CallSeat{})
+		if err = errors.Join(createErr, err); err != nil {
 			return err
+		}
+		if stale {
+			return ErrCallSeatLost
 		}
 	}
 	for _, p := range peers {
@@ -768,6 +792,5 @@ func (m *CallManager) LeaveCall(ctx context.Context, room, user string) error {
 	if m.routing != nil {
 		return m.leaveOwned(ctx, room, user, "", false)
 	}
-	m.Leave(ctx, room, user)
-	return nil
+	return m.leaveSingle(ctx, room, user, nil)
 }

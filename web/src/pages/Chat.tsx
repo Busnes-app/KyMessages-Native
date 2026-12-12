@@ -204,6 +204,7 @@ export const Chat: React.FC<ChatProps> = ({
   }, [currentUser?.id]);
   const [tenantId, setTenantId] = useState('');
   const [tenantName, setTenantName] = useState('');
+  const [allowMeetingGuests, setAllowMeetingGuests] = useState(false);
   const title = workspaceTitle(tenantName, tenantId, appName);
   const [rooms, setRooms] = useState<ChatRoomSummary[]>([]);
   const [directory, setDirectory] = useState<ChatDirectoryUser[]>([]);
@@ -1069,6 +1070,7 @@ export const Chat: React.FC<ChatProps> = ({
         setCurrentUser(boot.user);
         setTenantId(boot.tenant?.id || '');
         setTenantName(boot.tenant?.display_name || '');
+        setAllowMeetingGuests(Boolean(boot.tenant?.allow_meeting_guests));
         setRooms(boot.rooms);
         setDirectory(users);
         setSfuAvailable(boot.rtc.sfu_available);
@@ -2092,7 +2094,7 @@ export const Chat: React.FC<ChatProps> = ({
           onOpenNewChannel={() => setModal('new-channel')}
           onOpenNewDM={() => setModal('new-dm')}
           onOpenSearch={() => setModal('search')}
-          onStartInstantMeeting={() => void handleStartInstantMeeting()}
+          onStartInstantMeeting={allowMeetingGuests ? () => void handleStartInstantMeeting() : undefined}
           onOpenSettings={onOpenSettings}
           onLogout={onLogout}
         />
@@ -2818,7 +2820,7 @@ export const Chat: React.FC<ChatProps> = ({
           }}
           onDecideLobby={(guestId, admit) => handleDecideLobby(activeRoom.id, guestId, admit)}
           onAdmitAllLobby={() => handleAdmitAllLobby(activeRoom.id)}
-          onCreateGuestLink={() => handleCreateGuestLink(activeRoom.id)}
+          onCreateGuestLink={allowMeetingGuests ? () => handleCreateGuestLink(activeRoom.id) : undefined}
           onNotifyModeChanged={handleNotifyModeChanged}
           onLeftRoom={(leftId) => {
             setDrawerOpen(false);

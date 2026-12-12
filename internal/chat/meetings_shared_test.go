@@ -415,6 +415,9 @@ func TestSharedLobbyDepartureAfterPollingStops(t *testing.T) {
 
 func sharedInviteFixture(t *testing.T, st store.Store, meeting *store.Meeting, key string) *store.MeetingGuest {
 	t.Helper()
+	if _, _, err := st.Chat().SetTenantAllowMeetingGuests(context.Background(), meeting.TenantID, true); err != nil {
+		t.Fatal(err)
+	}
 	_, _, guests, err := st.Chat().GetMeeting(context.Background(), meeting.TenantID, meeting.ID)
 	if err != nil {
 		t.Fatal(err)

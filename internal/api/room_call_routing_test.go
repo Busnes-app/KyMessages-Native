@@ -104,6 +104,9 @@ func TestGuestRoomCallAliasRequiresExactMeetingAndAdmission(t *testing.T) {
 		c.RTC.LiveKitAPISecret = "test-secret"
 	})
 	user, token := createOrgUser(t, st, "routed-guest-host", "routedguesthost", "user", replicaOrgA)
+	if _, _, err := st.Chat().SetTenantAllowMeetingGuests(context.Background(), replicaOrgA, true); err != nil {
+		t.Fatal(err)
+	}
 	meeting := putMeeting(t, a, "routed-guest", replicaOrgA, user.SSOSubject)
 	gid, secret := guestKnock(t, a, meeting.token)
 	path := "/api/v1/rooms/" + meeting.roomID + "/calls/guest/" + meeting.token + "/join"
@@ -167,6 +170,11 @@ func TestHostedMeetingCloseRetainsMediaCleanupAndRevokesAdmissions(t *testing.T)
 	})
 	host, token := createOrgUser(t, st, "close-host", "closehost", "user", replicaOrgA)
 	other, otherToken := createOrgUser(t, st, "close-other", "closeother", "user", replicaOrgB)
+	for _, org := range []string{replicaOrgA, replicaOrgB} {
+		if _, _, err := st.Chat().SetTenantAllowMeetingGuests(context.Background(), org, true); err != nil {
+			t.Fatal(err)
+		}
+	}
 	meeting := putMeeting(t, a, "closing", replicaOrgA, host.SSOSubject)
 	otherMeeting := putMeeting(t, a, "closing", replicaOrgB, other.SSOSubject)
 	gid, _ := guestKnock(t, a, meeting.token)

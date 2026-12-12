@@ -75,6 +75,9 @@ func TestMeetingUpsertReconcileAndClose(t *testing.T) {
 	st := openTestStore(t)
 	ctx := context.Background()
 	now := time.Now().UTC().UnixMilli()
+	if _, _, err := st.Chat().SetTenantAllowMeetingGuests(ctx, store.DefaultTenantID, true); err != nil {
+		t.Fatalf("SetTenantAllowMeetingGuests: %v", err)
+	}
 
 	// Create meeting with 2 internal members and 2 guests.
 	res, err := st.Chat().UpsertMeeting(ctx, store.UpsertMeetingParams{

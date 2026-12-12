@@ -11,21 +11,55 @@ func (m *CallManager) SetCleanupLease(fn func(context.Context) (bool, error)) { 
 // DrainCleanup keeps failed SFU work durable. Targeted erasure/purge drains its complete
 // queue before acknowledging; the leased shared sweep takes one bounded fair batch.
 func (m *CallManager) DrainCleanup(ctx context.Context, tenantID, userID string) error {
+	return m.drainCleanup(ctx, tenantID, userID, tenantID != "" || userID != "")
+}
+
+// DrainAllCleanup synchronously drains every queued SFU call eviction across all
+// tenants before returning, failing closed if LiveKit is unavailable or any
+// retirement fails. Used during startup so migration-queued rooms are retired
+// before the server begins serving traffic.
+func (m *CallManager) DrainAllCleanup(ctx context.Context) error {
+	return m.drainCleanup(ctx, "", "", true)
+}
+
+func (m *CallManager) drainCleanup(ctx context.Context, tenantID, userID string, drainAll bool) error {
+	if m.chatStore == nil {
+		return nil
+	}
 	for {
 		pending, err := m.chatStore.PendingCallEvictions(ctx, tenantID, userID, 200)
 		if err != nil {
 			return err
 		}
 		if len(pending) == 0 {
-			return m.chatStore.ClearPendingBlobDeletes(ctx, nil)
+			if m.routing != nil {
+				return m.chatStore.ClearPendingBlobDeletes(ctx, nil)
+			}
+			return nil
 		}
 		if m.livekit == nil {
 			return ErrSFUUnavailable
 		}
 		var failed []error
 		for _, e := range pending {
-			// Revocation retires the old media epoch, not only one current connection.
-			err = m.livekit.DeleteRoom(ctx, e.LiveKitRoom)
+			if err := ctx.Err(); err != nil {
+				failed = append(failed, err)
+				break
+			}
+			if m.routing == nil && e.PeerID != "" {
+				// Single-tenant participant departure: evict the departed participant
+				// without terminating surviving members' ongoing media.
+				err = m.livekit.RemoveParticipant(ctx, e.LiveKitRoom, e.PeerID)
+			} else {
+				if m.routing == nil {
+					if err = m.prepareSingleRoomRetirement(ctx, e.TenantID, e.LiveKitRoom); err != nil {
+						failed = append(failed, err)
+						continue
+					}
+				}
+				// Revocation retires the old media epoch, not only one current connection.
+				err = m.livekit.DeleteRoom(ctx, e.LiveKitRoom)
+			}
 			if err == nil {
 				err = m.chatStore.ClearCallEviction(ctx, e)
 			}
@@ -36,8 +70,11 @@ func (m *CallManager) DrainCleanup(ctx context.Context, tenantID, userID string)
 		if err := errors.Join(failed...); err != nil {
 			return err
 		}
-		if tenantID == "" && userID == "" {
-			return m.chatStore.ClearPendingBlobDeletes(ctx, nil)
+		if !drainAll {
+			if m.routing != nil {
+				return m.chatStore.ClearPendingBlobDeletes(ctx, nil)
+			}
+			return nil
 		}
 	}
 }

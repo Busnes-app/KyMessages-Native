@@ -137,6 +137,9 @@ KyMessages supports two calling modes with zero extra subdomains required for ba
      }
      ```
 
+   - Run LiveKit with `room: {auto_create: false}`. KyMessages creates each room before it issues a
+     token, and retires the room when the call's guest seat or the outside-guest switch goes away. With
+     auto-create on, a guest's cached 15-minute token would bring a deleted room back.
    - Forward direct media ports (`TCP 7881` and `UDP 7882`) to the LiveKit host. HTTP tunnels such
      as `cloudflared` cannot carry WebRTC UDP media; restrictive client firewalls require an
      external TURN/TLS relay on TCP 443 / UDP 3478 with a DNS-only hostname and trusted

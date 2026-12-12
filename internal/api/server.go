@@ -368,7 +368,7 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 	kyidentity.OnUserErased(func(ctx context.Context, user *store.User) error {
 		return s.eraseUser(ctx, user, revokeUser)
 	})
-	chatHub.SetGuestCheck(lobbyMgr.GuestCheck(s.isTenantActive, chatStore))
+	chatHub.SetGuestCheck(lobbyMgr.GuestCheck(s.isMeetingGuestsAllowed, chatStore))
 	if chatStore != nil {
 		chatHub.SetGuestHistory(lobbyMgr.GuestFloor, func(ctx context.Context, tenantID, roomID, messageID string) (int64, error) {
 			m, err := chatStore.GetMessage(ctx, tenantID, roomID, messageID)
@@ -716,7 +716,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/rooms/{id}/meeting/close", s.requireAuthenticated(s.handleCloseRoomMeeting))
 	s.mux.HandleFunc("POST /api/v1/meetings", s.requireAuthenticated(s.handleCreateInstantMeeting))
 	s.mux.HandleFunc("GET /api/admin/media-policy", s.requireAdmin(s.handleAdminGetMediaPolicy))
-	s.mux.HandleFunc("PUT /api/admin/media-policy", s.requireAdmin(s.handleAdminUpdateMediaPolicy))
+	s.mux.HandleFunc("PUT /api/admin/media-policy", s.tracked(s.requireAdmin(s.handleAdminUpdateMediaPolicy)))
 
 	// KyCalendar signed meeting sync
 	s.mux.HandleFunc("PUT /api/meetings/{id}", s.handleKyCalendarUpsertMeeting)

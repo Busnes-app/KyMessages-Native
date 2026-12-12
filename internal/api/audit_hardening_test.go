@@ -101,6 +101,7 @@ func TestAuditH14GuestLinkDistinctKeysRateLimitAndNoRoomSpam(t *testing.T) {
 	defer srv.CloseChat()
 
 	alice, aliceTok := createChatTestUser(t, st, "u_h14_alice", "h14alice", "user")
+	allowGuests(t, st, store.DefaultTenantID)
 
 	// 1. Instant meeting: two back-to-back guest-link calls within 1s must succeed with distinct links.
 	mRec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/meetings", aliceTok, map[string]any{
@@ -313,12 +314,14 @@ func TestAuditH29GuestCannotReadPreAdmissionHistory(t *testing.T) {
 			t.Cleanup(s.CloseChat)
 			handler, st = s, storeInst
 			_, hostTok = createOrgUser(t, st, "usr_h29_m_host", "h29mhost", "user", "00000000-0000-4000-8000-000000000029")
+			allowGuests(t, st, "00000000-0000-4000-8000-000000000029")
 		} else {
 			s, storeInst, _ := setupTestServer(t)
 			startChatBus(t, s)
 			t.Cleanup(s.CloseChat)
 			handler, st = s, storeInst
 			_, hostTok = createChatTestUser(t, st, "usr_h29_s_host", "h29shost", "user")
+			allowGuests(t, st, store.DefaultTenantID)
 		}
 		_ = srv
 
@@ -415,6 +418,7 @@ func TestAuditH30InstantAndChannelGuestLinkWindowAndRevoke(t *testing.T) {
 
 	_, hostTok := createChatTestUser(t, st, "u_h30_host", "h30host", "user")
 	member, memberTok := createChatTestUser(t, st, "u_h30_member", "h30member", "user")
+	allowGuests(t, st, store.DefaultTenantID)
 
 	// 1. Instant meeting has a bounded window and supports single-link revoke + meeting close.
 	mRec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/meetings", hostTok, map[string]any{
@@ -563,6 +567,7 @@ func TestExpiredMeetingGuestLink(t *testing.T) {
 	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	host, token := createChatTestUser(t, st, "expired-host", "expiredhost", "user")
+	allowGuests(t, st, store.DefaultTenantID)
 	now := time.Now().UnixMilli()
 	past := store.MeetingWindow{StartsAt: now - 20000, EndsAt: now - 10000}
 	future := store.MeetingWindow{StartsAt: now + 10000, EndsAt: now + 20000}
@@ -615,6 +620,7 @@ func TestGuestLinkRevocationRetriesCleanup(t *testing.T) {
 				c.RTC.LiveKitAPISecret = "test-secret"
 			})
 			host, token := createOrgUser(t, st, "retry-host", "retryhost", "user", replicaOrgA)
+			allowGuests(t, st, replicaOrgA)
 			m := putMeeting(t, a, "retry", replicaOrgA, host.SSOSubject)
 			gid, _ := guestKnock(t, a, m.token)
 			room := "/api/v1/rooms/" + m.roomID
@@ -668,6 +674,7 @@ func TestRemovedChannelMemberLosesGuestMeetingAccess(t *testing.T) {
 	defer srv.CloseChat()
 	_, owner := createChatTestUser(t, st, "source-owner", "sourceowner", "user")
 	member, token := createChatTestUser(t, st, "source-member", "sourcemember", "user")
+	allowGuests(t, st, store.DefaultTenantID)
 	channel := roomOf(t, doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms", owner, map[string]any{
 		"kind": store.RoomKindChannel, "name": "source", "member_ids": []string{member.ID},
 	}, nil))
@@ -707,6 +714,7 @@ func TestGuestSocketClosesAfterMeetingWindow(t *testing.T) {
 	startChatBus(t, srv)
 	defer srv.CloseChat()
 	host, token := createChatTestUser(t, st, "socket-host", "sockethost", "user")
+	allowGuests(t, st, store.DefaultTenantID)
 	r := doBearerJSON(t, srv, http.MethodPost, "/api/v1/meetings", token, nil, nil)
 	var m struct {
 		Room     store.Room    `json:"room"`
@@ -809,6 +817,7 @@ func TestReturningChannelHostBecomesGuestRoomOwner(t *testing.T) {
 	defer srv.CloseChat()
 	first, firstToken := createChatTestUser(t, st, "first-host", "firsthost", "user")
 	next, nextToken := createChatTestUser(t, st, "next-host", "nexthost", "user")
+	allowGuests(t, st, store.DefaultTenantID)
 	channel := roomOf(t, doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms", firstToken, map[string]any{
 		"kind": store.RoomKindChannel, "name": "hosts", "member_ids": []string{next.ID},
 	}, nil))
@@ -839,4 +848,12 @@ func TestReturningChannelHostBecomesGuestRoomOwner(t *testing.T) {
 	// A subsequent link must leave the moderator role intact.
 	issueChannelLink(t, srv, channel, nextToken)
 	checkRole(next.ID, store.RoomRoleOwner)
+}
+
+// allowGuests turns the outside-guest switch on for tenant (it defaults off).
+func allowGuests(t *testing.T, st store.Store, tenant string) {
+	t.Helper()
+	if _, _, err := st.Chat().SetTenantAllowMeetingGuests(t.Context(), tenant, true); err != nil {
+		t.Fatal(err)
+	}
 }

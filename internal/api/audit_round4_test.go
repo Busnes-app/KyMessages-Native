@@ -21,6 +21,7 @@ func TestGuestLinkListNeedsModeratorOrOrganizer(t *testing.T) {
 	defer srv.CloseChat()
 	_, owner := createChatTestUser(t, st, "list-owner", "listowner", "user")
 	member, memberTok := createChatTestUser(t, st, "list-member", "listmember", "user")
+	allowGuests(t, st, store.DefaultTenantID)
 	channel := roomOf(t, doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms", owner, map[string]any{
 		"kind": store.RoomKindChannel, "name": "list", "member_ids": []string{member.ID},
 	}, nil))
@@ -45,6 +46,7 @@ func TestBotAdminDoesNotBlockMeetingSuccession(t *testing.T) {
 			ctx := t.Context()
 			alice, aliceTok := createChatTestUser(t, st, "succ-alice", "succalice", "user")
 			dave, daveTok := createChatTestUser(t, st, "succ-dave", "succdave", "user")
+			allowGuests(t, st, store.DefaultTenantID)
 			createChatTestBot(t, st, "succ-bot", "succbot", dave.ID)
 			channel := roomOf(t, doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms", aliceTok, map[string]any{
 				"kind": store.RoomKindChannel, "name": "succession", "member_ids": []string{dave.ID},
@@ -105,6 +107,7 @@ func TestRemovedMemberMintsNoGuestLink(t *testing.T) {
 	_, owner := createChatTestUser(t, st, "grant-owner", "grantowner", "user")
 	member, memberTok := createChatTestUser(t, st, "grant-member", "grantmember", "user")
 	other, otherTok := createChatTestUser(t, st, "grant-other", "grantother", "user")
+	allowGuests(t, st, store.DefaultTenantID)
 	_ = other
 	var armed atomic.Pointer[func()]
 	interleaved := api.NewServer(cfg, memberInsertStore{st, grantHook{st.Chat(), func() {
@@ -190,12 +193,14 @@ func TestRemovedMemberCannotAdmitGuest(t *testing.T) {
 					return memberInsertStore{s, onGetRoom{s.Chat(), hook}}
 				}, withKyCalendar)
 				host, tok := createOrgUser(t, st, "adm-host", "admhost", "user", replicaOrgA)
+				allowGuests(t, st, replicaOrgA)
 				m := putMeeting(t, a, "adm", replicaOrgA, host.SSOSubject)
 				srv, base, hostTok, hostID, roomID, token = a, a, tok, host.ID, m.roomID, m.token
 			} else {
 				s, st, cfg := setupTestServer(t)
 				defer s.CloseChat()
 				host, tok := createChatTestUser(t, st, "adm-host", "admhost", "user")
+				allowGuests(t, st, store.DefaultTenantID)
 				r := doBearerJSON(t, s, http.MethodPost, "/api/v1/meetings", tok, nil, nil)
 				var m struct {
 					Room     store.Room `json:"room"`
@@ -247,6 +252,7 @@ func TestChannelRolloverWaitsForMediaCleanup(t *testing.T) {
 		c.RTC.LiveKitAPISecret = "test-secret"
 	})
 	host, token := createOrgUser(t, st, "roll-host", "rollhost", "user", replicaOrgA)
+	allowGuests(t, st, replicaOrgA)
 	channel := roomOf(t, doBearerJSON(t, a, http.MethodPost, "/api/v1/rooms", token, map[string]any{"kind": store.RoomKindChannel, "name": "roll"}, nil))
 	link := doBearerJSON(t, a, http.MethodPost, "/api/v1/rooms/"+channel+"/meeting/guest-link", token, nil, nil)
 	var issued struct {
