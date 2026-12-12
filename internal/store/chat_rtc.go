@@ -692,7 +692,7 @@ func (c *chatStore) EnsureChannelMeetingGuest(ctx context.Context, p ChannelMeet
 		}
 	}
 
-	// When the last moderator has left, the next host takes over the empty room.
+	// When the last moderator has left, the next host takes over, even if already a member.
 	if !needsOwner {
 		var hasModerator bool
 		if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT EXISTS (SELECT 1 FROM room_members
@@ -715,7 +715,8 @@ func (c *chatStore) EnsureChannelMeetingGuest(ctx context.Context, p ChannelMeet
 	if _, err := tx.ExecContext(ctx, c.store.rebind(`
 		INSERT INTO room_members (tenant_id, room_id, user_id, role, last_read_seq, notify_mode, joined_at)
 		VALUES (?, ?, ?, ?, 0, 'all', ?)
-		ON CONFLICT (room_id, user_id) DO NOTHING`),
+		ON CONFLICT (room_id, user_id) DO UPDATE SET role = excluded.role
+		WHERE excluded.role = 'owner'`),
 		tenantID, m.RoomID, p.OrganizerID, memberRole, now,
 	); err != nil {
 		return nil, err

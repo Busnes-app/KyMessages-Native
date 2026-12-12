@@ -648,6 +648,19 @@ func TestGuestLinkRevocationRetriesCleanup(t *testing.T) {
 	}
 }
 
+func issueChannelLink(t *testing.T, srv *api.Server, channel, tok string) string {
+	t.Helper()
+	r := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+channel+"/meeting/guest-link", tok, nil, nil)
+	if r.Code != http.StatusCreated {
+		t.Fatalf("create link: %d", r.Code)
+	}
+	var link struct {
+		RoomID string `json:"room_id"`
+	}
+	decodeBody(t, r.Body.Bytes(), &link)
+	return link.RoomID
+}
+
 func TestRemovedChannelMemberLosesGuestMeetingAccess(t *testing.T) {
 	t.Parallel()
 	srv, st, _ := setupTestServer(t)
@@ -659,23 +672,11 @@ func TestRemovedChannelMemberLosesGuestMeetingAccess(t *testing.T) {
 		"kind": store.RoomKindChannel, "name": "source", "member_ids": []string{member.ID},
 	}, nil))
 	source := "/api/v1/rooms/" + channel
-	create := func(tok string) string {
-		t.Helper()
-		r := doBearerJSON(t, srv, http.MethodPost, source+"/meeting/guest-link", tok, nil, nil)
-		if r.Code != http.StatusCreated {
-			t.Fatalf("create link: %d", r.Code)
-		}
-		var link struct {
-			RoomID string `json:"room_id"`
-		}
-		decodeBody(t, r.Body.Bytes(), &link)
-		return link.RoomID
-	}
-	derived := create(token)
+	derived := issueChannelLink(t, srv, channel, token)
 	if r := doBearerJSON(t, srv, http.MethodDelete, source+"/members/"+member.ID, owner, nil, nil); r.Code != http.StatusOK {
 		t.Fatal(r.Code)
 	}
-	if create(owner) != derived {
+	if issueChannelLink(t, srv, channel, owner) != derived {
 		t.Fatal("channel stopped reusing its meeting room")
 	}
 	if members, err := st.Chat().ListRoomMembers(t.Context(), store.DefaultTenantID, derived); err != nil || len(members) != 1 || members[0].Role != store.RoomRoleOwner {
@@ -799,4 +800,42 @@ func TestConcurrentBotAddAndOwnerRemoval(t *testing.T) {
 	if _, err := st.Chat().GetRoomMember(t.Context(), store.DefaultTenantID, room, "bot-race"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("bot membership after owner rejoin: got %v, want ErrNotFound", err)
 	}
+}
+
+func TestReturningChannelHostBecomesGuestRoomOwner(t *testing.T) {
+	t.Parallel()
+	srv, st, _ := setupTestServer(t)
+	defer srv.CloseChat()
+	first, firstToken := createChatTestUser(t, st, "first-host", "firsthost", "user")
+	next, nextToken := createChatTestUser(t, st, "next-host", "nexthost", "user")
+	channel := roomOf(t, doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms", firstToken, map[string]any{
+		"kind": store.RoomKindChannel, "name": "hosts", "member_ids": []string{next.ID},
+	}, nil))
+	room := issueChannelLink(t, srv, channel, firstToken)
+	issueChannelLink(t, srv, channel, nextToken)
+	checkRole := func(userID, want string) {
+		t.Helper()
+		m, err := st.Chat().GetRoomMember(t.Context(), store.DefaultTenantID, room, userID)
+		if err != nil || m.Role != want {
+			t.Fatalf("membership for %s: got %+v, %v, want %s", userID, m, err, want)
+		}
+	}
+	checkRole(next.ID, store.RoomRoleMember)
+	// Nobody is eligible to succeed the departing moderator.
+	next.Status = "suspended"
+	if err := st.Users().UpdateUser(t.Context(), next); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Chat().RemoveRoomMember(t.Context(), store.DefaultTenantID, channel, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	next.Status = "active"
+	if err := st.Users().UpdateUser(t.Context(), next); err != nil {
+		t.Fatal(err)
+	}
+	issueChannelLink(t, srv, channel, nextToken)
+	checkRole(next.ID, store.RoomRoleOwner)
+	// A subsequent link must leave the moderator role intact.
+	issueChannelLink(t, srv, channel, nextToken)
+	checkRole(next.ID, store.RoomRoleOwner)
 }
