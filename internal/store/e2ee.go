@@ -26,6 +26,9 @@ func (s *e2eeStore) UpsertDevice(ctx context.Context, d *E2EEDevice) error {
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (user_id, device_id) DO NOTHING`),
 		d.UserID, d.DeviceID, d.TenantID, d.Curve25519, d.Ed25519, d.Signature, d.XWingKey, now)
 	if err != nil {
+		if errors.Is(uniqueError(err), ErrAlreadyExists) {
+			return ErrE2EEKeyMismatch
+		}
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 1 {

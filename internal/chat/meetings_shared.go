@@ -32,7 +32,8 @@ func (l *LobbyManager) UseShared(db *store.GuestSessionStore) {
 
 func fromShared(g store.GuestSession) *GuestSession {
 	return &GuestSession{GuestID: g.GuestID, MeetingID: g.MeetingID, TenantID: g.TenantID, RoomID: g.RoomID,
-		GuestKey: g.GuestKey, DisplayName: g.DisplayName, Status: g.Status, KnockedAt: g.KnockedAt, DecidedBy: g.DecidedBy}
+		GuestKey: g.GuestKey, DisplayName: g.DisplayName, Status: g.Status, KnockedAt: g.KnockedAt, DecidedBy: g.DecidedBy,
+		AdmittedAfterSeq: g.AdmittedAfterSeq}
 }
 
 func (l *LobbyManager) knockShared(ctx context.Context, meeting *store.Meeting, guestKey, inviteHash, displayName, secret, guestID string, nowMs int64) (*GuestSession, error) {

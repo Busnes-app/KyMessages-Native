@@ -44,6 +44,11 @@ type Hub struct {
 	guestValid   func(guestID string) bool
 	pingInterval time.Duration
 
+	// guestFloor reports an admitted guest's history floor; messageSeq reads the seq of a
+	// message an event names without one. A guest socket sees only events above its floor.
+	guestFloor func(guestID string) (int64, bool)
+	messageSeq func(ctx context.Context, tenantID, roomID, messageID string) (int64, error)
+
 	// roomSource, when set, rebuilds each socket's rooms from the store after it registers
 	// and on every ping, so a membership change the bus never delivered (one made during
 	// connect, or while the Postgres listener reconnected) lasts one ping at most.
@@ -67,6 +72,10 @@ type Client struct {
 	// memberEvents counts membership events applied to this client, under hub.mu, so a
 	// resync that raced one discards its now-stale list.
 	memberEvents uint64
+
+	floorMu sync.Mutex // guards the guest's cached admission floor
+	floor   int64
+	floorOK bool
 
 	send      chan []byte
 	stop      chan struct{}
@@ -124,6 +133,12 @@ func (h *Hub) SetDisconnectHandler(fn DisconnectHandler) {
 // SetGuestCheck registers the guest session lookup. Call it before serving connections.
 func (h *Hub) SetGuestCheck(fn func(guestID string) bool) {
 	h.guestValid = fn
+}
+
+// SetGuestHistory registers the guest admission floor lookup and the message seq lookup that
+// gate message events to guest sockets. Call it before serving connections.
+func (h *Hub) SetGuestHistory(floor func(guestID string) (int64, bool), messageSeq func(ctx context.Context, tenantID, roomID, messageID string) (int64, error)) {
+	h.guestFloor, h.messageSeq = floor, messageSeq
 }
 
 // SetUserRevokeHandler registers what each pod does when a user (not one session) is revoked,
@@ -290,10 +305,10 @@ func (h *Hub) Dispatch(ev Event) {
 			switch delta.Action {
 			case "added":
 				h.subscribeUserToRoom(delta.UserID, ev.RoomID)
-				h.broadcastRoom(ev.RoomID, raw)
+				h.broadcastRoom(ev, raw)
 				return
 			case "removed":
-				h.broadcastRoom(ev.RoomID, raw)
+				h.broadcastRoom(ev, raw)
 				h.unsubscribeUserFromRoom(delta.UserID, ev.RoomID)
 				return
 			}
@@ -314,7 +329,7 @@ func (h *Hub) Dispatch(ev Event) {
 		return
 	}
 	if ev.RoomID != "" {
-		h.broadcastRoom(ev.RoomID, raw)
+		h.broadcastRoom(ev, raw)
 		if h.roomCalls && (ev.Type == EventCallState || ev.Type == EventRoomClosed) {
 			h.mu.RLock()
 			targets := copyClients(h.byRoom[ev.RoomID])
@@ -328,16 +343,59 @@ func (h *Hub) Dispatch(ev Event) {
 	}
 }
 
-func (h *Hub) broadcastRoom(roomID string, raw []byte) {
+func (h *Hub) broadcastRoom(ev Event, raw []byte) {
 	h.mu.RLock()
-	targets := copyClients(h.byRoom[roomID])
+	targets := copyClients(h.byRoom[ev.RoomID])
 	h.mu.RUnlock()
 
+	gated := ev.Type == EventMessageNew || ev.Type == EventMessageEdit || ev.Type == EventMessageDelete || ev.Type == EventReactionSet
+	var seq int64
+	seqLoaded := false
 	for _, c := range targets {
-		if c.callRoomID == "" {
-			c.enqueue(raw)
+		if c.callRoomID != "" {
+			continue
 		}
+		if gated && c.isGuest {
+			if !seqLoaded {
+				seq, seqLoaded = h.eventSeq(c.tenantID, ev), true
+			}
+			if !c.mayRead(seq) {
+				continue
+			}
+		}
+		c.enqueue(raw)
 	}
+}
+
+// eventSeq is the seq of the message ev is about, or 0 when it cannot be told.
+func (h *Hub) eventSeq(tenantID string, ev Event) int64 {
+	if ev.Seq > 0 {
+		return ev.Seq
+	}
+	var d struct {
+		MessageID string `json:"message_id"`
+	}
+	if h.messageSeq == nil || json.Unmarshal(ev.Data, &d) != nil || d.MessageID == "" {
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), clientWriteTimeout)
+	defer cancel()
+	seq, err := h.messageSeq(ctx, tenantID, ev.RoomID, d.MessageID)
+	if err != nil {
+		return 0
+	}
+	return seq
+}
+
+// mayRead reports whether a guest admitted after its floor may see the message at seq. An
+// unknown seq or floor hides it.
+func (c *Client) mayRead(seq int64) bool {
+	c.floorMu.Lock()
+	defer c.floorMu.Unlock()
+	if !c.floorOK && c.hub.guestFloor != nil {
+		c.floor, c.floorOK = c.hub.guestFloor(c.userID)
+	}
+	return c.floorOK && seq > 0 && seq > c.floor
 }
 
 func (h *Hub) broadcastUser(userID string, raw []byte) {

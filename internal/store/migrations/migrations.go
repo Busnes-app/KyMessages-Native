@@ -321,6 +321,7 @@ ALTER TABLE mfa_challenges ADD COLUMN password_hash TEXT NOT NULL DEFAULT '';`,
 	// Chat push ringing: rings per rung device and their sealed wake outbox.
 	{Version: 78, Name: "call_rings", SQLite: callRingsSchema, Postgres: callRingsSchema},
 	{Version: 79, Name: "tenant_allow_meeting_guests", SQLite: tenantAllowMeetingGuestsSQLite, Postgres: tenantAllowMeetingGuestsPostgres},
+	{Version: 80, Name: "audit_hardening_e2ee_keys_and_guest_seq", SQLite: auditHardeningSchema, Postgres: auditHardeningSchema},
 }
 
 const tenantDirectorySchema = `

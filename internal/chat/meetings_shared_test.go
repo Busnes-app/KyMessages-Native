@@ -118,7 +118,7 @@ func TestSharedLobbyAdmissionLapsesWithoutAnyReplica(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	res, err := st.Chat().UpsertMeeting(ctx, store.UpsertMeetingParams{ID: "m", TenantID: store.DefaultTenantID, OrganizerSub: "s", Title: "T"})
+	res, err := st.Chat().UpsertMeeting(ctx, store.UpsertMeetingParams{ID: "m", TenantID: store.DefaultTenantID, OrganizerSub: "s", OrganizerID: "host", MemberUserIDs: []string{"host"}, Title: "T"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +166,7 @@ func TestSharedLobbyPollingGuestStaysWaiting(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	res, err := st.Chat().UpsertMeeting(ctx, store.UpsertMeetingParams{ID: "m", TenantID: store.DefaultTenantID, OrganizerSub: "s", Title: "T"})
+	res, err := st.Chat().UpsertMeeting(ctx, store.UpsertMeetingParams{ID: "m", TenantID: store.DefaultTenantID, OrganizerSub: "s", OrganizerID: "host", MemberUserIDs: []string{"host"}, Title: "T"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,7 +257,7 @@ func TestSharedLobbyConnectedGuestSurvivesAnOutage(t *testing.T) {
 	l.mu.Unlock()
 	ageSharedPresence(t, dbCfg, s.GuestID)
 	active := func(context.Context, string) (bool, error) { return true, nil }
-	if !l.GuestCheck(active)(s.GuestID) {
+	if !l.GuestCheck(active, st.Chat())(s.GuestID) {
 		t.Fatal("a guest still connected here was dropped after the outage")
 	}
 	// A guest with no socket here gets no such refresh.
@@ -266,7 +266,7 @@ func TestSharedLobbyConnectedGuestSurvivesAnOutage(t *testing.T) {
 		t.Fatal(err)
 	}
 	ageSharedPresence(t, dbCfg, s2.GuestID)
-	if l.GuestCheck(active)(s2.GuestID) {
+	if l.GuestCheck(active, st.Chat())(s2.GuestID) {
 		t.Fatal("a guest with no socket here was kept alive by the check")
 	}
 }
@@ -276,7 +276,7 @@ func TestSharedGuestRevocationRemovesRemoteCallWithoutSocket(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	st := openChatTestStore(t)
-	res, err := st.Chat().UpsertMeeting(ctx, store.UpsertMeetingParams{ID: "remote", TenantID: store.DefaultTenantID, OrganizerSub: "host", Title: "Remote"})
+	res, err := st.Chat().UpsertMeeting(ctx, store.UpsertMeetingParams{ID: "remote", TenantID: store.DefaultTenantID, OrganizerSub: "host", OrganizerID: "host", MemberUserIDs: []string{"host"}, Title: "Remote"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -347,7 +347,7 @@ func TestSharedLobbyDepartureAfterPollingStops(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	res, err := st.Chat().UpsertMeeting(ctx, store.UpsertMeetingParams{ID: "departure", TenantID: store.DefaultTenantID, OrganizerSub: "host", Title: "Departure"})
+	res, err := st.Chat().UpsertMeeting(ctx, store.UpsertMeetingParams{ID: "departure", TenantID: store.DefaultTenantID, OrganizerSub: "host", OrganizerID: "host", MemberUserIDs: []string{"host"}, Title: "Departure"})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -77,7 +77,7 @@ func TestGuestSessionStore(t *testing.T) {
 		if _, err := chat.EnsureTenant(ctx, org); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := chat.UpsertMeeting(ctx, store.UpsertMeetingParams{ID: "m", TenantID: org, OrganizerSub: "s", Title: "T"}); err != nil {
+		if _, err := chat.UpsertMeeting(ctx, store.UpsertMeetingParams{ID: "m", TenantID: org, OrganizerSub: "s", OrganizerID: "host", MemberUserIDs: []string{"host"}, Title: "T"}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -206,7 +206,7 @@ func TestSharedGuestRequiresCurrentInvitationAfterMissedRevocation(t *testing.T)
 	if _, err := st.Chat().EnsureTenant(ctx, "bound-org"); err != nil {
 		t.Fatal(err)
 	}
-	meeting, err := st.Chat().UpsertMeeting(ctx, store.UpsertMeetingParams{ID: "bound", TenantID: "bound-org", OrganizerSub: "host", Title: "T"})
+	meeting, err := st.Chat().UpsertMeeting(ctx, store.UpsertMeetingParams{ID: "bound", TenantID: "bound-org", OrganizerSub: "host", OrganizerID: "host", MemberUserIDs: []string{"host"}, Title: "T"})
 	if err != nil {
 		t.Fatal(err)
 	}

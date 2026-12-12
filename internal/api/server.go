@@ -368,7 +368,16 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 	kyidentity.OnUserErased(func(ctx context.Context, user *store.User) error {
 		return s.eraseUser(ctx, user, revokeUser)
 	})
-	chatHub.SetGuestCheck(lobbyMgr.GuestCheck(s.isMeetingGuestsAllowed))
+	chatHub.SetGuestCheck(lobbyMgr.GuestCheck(s.isMeetingGuestsAllowed, chatStore))
+	if chatStore != nil {
+		chatHub.SetGuestHistory(lobbyMgr.GuestFloor, func(ctx context.Context, tenantID, roomID, messageID string) (int64, error) {
+			m, err := chatStore.GetMessage(ctx, tenantID, roomID, messageID)
+			if err != nil {
+				return 0, err
+			}
+			return m.Seq, nil
+		})
+	}
 	chatHub.SetTenantRevokeHandler(func(tenantID string) {
 		if err := lobbyMgr.RevokeTenant(context.Background(), tenantID); err != nil {
 			log.Printf("[TENANCY] guest revocation failed; the org's pending revocation retries it")
@@ -701,6 +710,10 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/rooms/{id}/lobby/{gid}/admit", s.requireAuthenticated(s.handleRoomLobbyAdmit))
 	s.mux.HandleFunc("POST /api/v1/rooms/{id}/lobby/{gid}/deny", s.requireAuthenticated(s.handleRoomLobbyDeny))
 	s.mux.HandleFunc("POST /api/v1/rooms/{id}/meeting/guest-link", s.requireAuthenticated(s.handleCreateRoomGuestLink))
+	s.mux.HandleFunc("DELETE /api/v1/rooms/{id}/meeting/guest-link", s.requireAuthenticated(s.handleRevokeAllRoomGuestLinks))
+	s.mux.HandleFunc("GET /api/v1/rooms/{id}/meeting/guest-links", s.requireAuthenticated(s.handleListRoomGuestLinks))
+	s.mux.HandleFunc("DELETE /api/v1/rooms/{id}/meeting/guest-links/{key}", s.requireAuthenticated(s.handleRevokeRoomGuestLink))
+	s.mux.HandleFunc("POST /api/v1/rooms/{id}/meeting/close", s.requireAuthenticated(s.handleCloseRoomMeeting))
 	s.mux.HandleFunc("POST /api/v1/meetings", s.requireAuthenticated(s.handleCreateInstantMeeting))
 	s.mux.HandleFunc("GET /api/admin/media-policy", s.requireAdmin(s.handleAdminGetMediaPolicy))
 	s.mux.HandleFunc("PUT /api/admin/media-policy", s.tracked(s.requireAdmin(s.handleAdminUpdateMediaPolicy)))

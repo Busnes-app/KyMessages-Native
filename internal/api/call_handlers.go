@@ -330,9 +330,37 @@ func (s *Server) handleRoomLobbyDecide(w http.ResponseWriter, r *http.Request, a
 			return
 		}
 	}
-	sess, err := s.lobby.Decide(r.Context(), roomID, guestID, user.ID, admit)
+	var roomLastSeq int64
+	if admit {
+		room, err := s.store.Chat().GetRoom(r.Context(), tenantID, roomID)
+		if errors.Is(err, store.ErrNotFound) {
+			s.writeError(w, http.StatusNotFound, "Room not found")
+			return
+		}
+		if err != nil {
+			s.writeError(w, http.StatusInternalServerError, "Failed to load room")
+			return
+		}
+		roomLastSeq = room.LastSeq
+	}
+	var sess *chat.GuestSession
+	decide := func() (err error) {
+		sess, err = s.lobby.DecideAt(r.Context(), roomID, guestID, user.ID, admit, roomLastSeq)
+		return err
+	}
+	var err error
+	if admit && !s.config.Tenancy.IsMultiTenant() {
+		// The in-memory lobby has no transaction; the room lock fences its admission.
+		err = s.store.Chat().WithRoomMember(r.Context(), tenantID, roomID, user.ID, decide)
+	} else {
+		err = decide() // the shared lobby checks the admitter inside its own transaction
+	}
 	if errors.Is(err, chat.ErrGuestNotFound) {
 		s.writeError(w, http.StatusNotFound, "Waiting guest not found")
+		return
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		s.writeError(w, http.StatusNotFound, "Room not found")
 		return
 	}
 	if err != nil {

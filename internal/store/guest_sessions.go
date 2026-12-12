@@ -14,18 +14,19 @@ import (
 // GuestSession is one meeting guest's lobby session as every replica sees it (multi mode).
 // The secret the guest presents is stored only as its SHA-256.
 type GuestSession struct {
-	GuestID     string
-	TenantID    string
-	MeetingID   string
-	RoomID      string
-	GuestKey    string
-	InviteHash  string
-	DisplayName string
-	Status      string // "waiting" or "admitted"
-	KnockedAt   int64
-	DecidedBy   string
-	SeenAt      int64
-	ExpiresAt   int64
+	GuestID          string
+	TenantID         string
+	MeetingID        string
+	RoomID           string
+	GuestKey         string
+	InviteHash       string
+	DisplayName      string
+	Status           string // "waiting" or "admitted"
+	KnockedAt        int64
+	DecidedBy        string
+	SeenAt           int64
+	ExpiresAt        int64
+	AdmittedAfterSeq int64
 }
 
 // GuestSessionStore holds lobby sessions in the shared database.
@@ -34,11 +35,11 @@ type GuestSessionStore struct{ s *SQLStore }
 // GuestSessions returns the shared lobby session store.
 func (s *SQLStore) GuestSessions() *GuestSessionStore { return &GuestSessionStore{s: s} }
 
-const guestSessionCols = `guest_id, tenant_id, meeting_id, room_id, guest_key, invite_hash, display_name, status, knocked_at, decided_by, seen_at, expires_at`
+const guestSessionCols = `guest_id, tenant_id, meeting_id, room_id, guest_key, invite_hash, display_name, status, knocked_at, decided_by, seen_at, expires_at, admitted_after_seq`
 
 func scanGuestSession(row interface{ Scan(...any) error }) (*GuestSession, error) {
 	var g GuestSession
-	err := row.Scan(&g.GuestID, &g.TenantID, &g.MeetingID, &g.RoomID, &g.GuestKey, &g.InviteHash, &g.DisplayName, &g.Status, &g.KnockedAt, &g.DecidedBy, &g.SeenAt, &g.ExpiresAt)
+	err := row.Scan(&g.GuestID, &g.TenantID, &g.MeetingID, &g.RoomID, &g.GuestKey, &g.InviteHash, &g.DisplayName, &g.Status, &g.KnockedAt, &g.DecidedBy, &g.SeenAt, &g.ExpiresAt, &g.AdmittedAfterSeq)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -112,9 +113,9 @@ func (g *GuestSessionStore) create(ctx context.Context, secret string, sess Gues
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return nil, err
 	}
-	if _, err := tx.ExecContext(ctx, g.s.rebind(`INSERT INTO meeting_guest_sessions (secret_hash, `+guestSessionCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, `+g.s.dbNowMillis()+`, ?)`),
+	if _, err := tx.ExecContext(ctx, g.s.rebind(`INSERT INTO meeting_guest_sessions (secret_hash, `+guestSessionCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, `+g.s.dbNowMillis()+`, ?, ?)`),
 		crypto.SHA256Hex([]byte(secret)), sess.GuestID, sess.TenantID, sess.MeetingID, sess.RoomID, sess.GuestKey, sess.InviteHash, sess.DisplayName,
-		sess.Status, sess.KnockedAt, sess.DecidedBy, sess.ExpiresAt); err != nil {
+		sess.Status, sess.KnockedAt, sess.DecidedBy, sess.ExpiresAt, sess.AdmittedAfterSeq); err != nil {
 		return nil, fmt.Errorf("guest session insert: %w", err)
 	}
 	return replaced, tx.Commit()
@@ -145,17 +146,26 @@ func (g *GuestSessionStore) InRoom(ctx context.Context, roomID string, nowMs int
 	return g.list(ctx, `SELECT `+guestSessionCols+` FROM meeting_guest_sessions WHERE room_id = ? AND expires_at > ?`+g.present()+` ORDER BY knocked_at ASC`, roomID, nowMs, live.Milliseconds())
 }
 
-// Admit marks guestID in roomID admitted by actorID.
+// Admit marks guestID in roomID admitted by actorID, who must still be a member of
+// the room: the check shares the room's row lock with room-member removal.
 func (g *GuestSessionStore) Admit(ctx context.Context, roomID, guestID, actorID string, nowMs int64, live time.Duration) (*GuestSession, error) {
 	tx, err := g.s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-	if err := oneRow(tx.ExecContext(ctx, g.s.rebind(`UPDATE rooms SET topic=topic WHERE id=? AND closed_at IS NULL AND tenant_id=(SELECT tenant_id FROM meeting_guest_sessions WHERE guest_id=? AND room_id=?)`), roomID, guestID, roomID)); err != nil {
+	var tenantID string
+	var lastSeq int64
+	if err := tx.QueryRowContext(ctx, g.s.rebind(`UPDATE rooms SET topic=topic WHERE id=? AND closed_at IS NULL AND tenant_id=(SELECT tenant_id FROM meeting_guest_sessions WHERE guest_id=? AND room_id=?) RETURNING tenant_id, last_seq`), roomID, guestID, roomID).Scan(&tenantID, &lastSeq); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
 		return nil, err
 	}
-	session, err := scanGuestSession(tx.QueryRowContext(ctx, g.s.rebind(`UPDATE meeting_guest_sessions SET status='admitted',decided_by=? WHERE guest_id=? AND room_id=? AND expires_at>?`+g.present()+` RETURNING `+guestSessionCols), actorID, guestID, roomID, nowMs, live.Milliseconds()))
+	if err := g.s.requireMemberTx(ctx, tx, tenantID, roomID, actorID); err != nil {
+		return nil, err
+	}
+	session, err := scanGuestSession(tx.QueryRowContext(ctx, g.s.rebind(`UPDATE meeting_guest_sessions SET status='admitted',decided_by=?,admitted_after_seq=CASE WHEN status='admitted' THEN admitted_after_seq ELSE ? END WHERE guest_id=? AND room_id=? AND expires_at>?`+g.present()+` RETURNING `+guestSessionCols), actorID, lastSeq, guestID, roomID, nowMs, live.Milliseconds()))
 	if err != nil {
 		return nil, err
 	}

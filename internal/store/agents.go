@@ -71,6 +71,20 @@ func (s *agentStore) GetAgent(ctx context.Context, id string) (*Agent, error) {
 	return a, nil
 }
 
+func (s *agentStore) GetAgentByUserID(ctx context.Context, userID string) (*Agent, error) {
+	if userID == "" {
+		return nil, ErrNotFound
+	}
+	a, err := scanAgent(s.store.db.QueryRowContext(ctx, s.store.rebind(`SELECT `+agentColumns+` FROM agents WHERE user_id = ?`), userID))
+	if errorsIs(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return a, nil
+}
+
 func (s *agentStore) GetAgentByTokenHash(ctx context.Context, tokenHash string) (*Agent, error) {
 	if tokenHash == "" {
 		return nil, ErrNotFound
