@@ -293,7 +293,8 @@ every device of that ring's user whose ring is `ringing`:
 - **Timeout:** the owner pod's timer at `expires_at` marks the ring `expired`. The caller sees
   "No answer" through `call.state`.
   `no_answer` is set when the timer's expiry leaves every ring of the generation final with
-  none `answered`, and is sent only while the caller is alone in the call.
+  none `answered`, and is sent only while the caller is alone in the call and nobody else has
+  joined it.
 
 **Reconcile (owner loss and crashes):**
 

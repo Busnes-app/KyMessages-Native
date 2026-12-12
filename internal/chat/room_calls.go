@@ -314,6 +314,7 @@ func (m *CallManager) joinOwned(ctx context.Context, req JoinCallRequest) (respo
 		previous.disconnectTimer.Stop()
 	}
 	c.peers[peerID] = peer
+	c.othersJoined = c.othersJoined || req.UserID != c.session.StartedBy
 	m.calls[req.RoomID] = c
 	if m.userCalls[req.UserID] == nil {
 		m.userCalls[req.UserID] = make(map[string]string)

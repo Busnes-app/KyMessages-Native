@@ -93,6 +93,7 @@ type activeCall struct {
 	stepDownTimer *time.Timer
 	ending        bool // routed owner must retry durable end before admitting another join
 	noAnswer      bool // every ring ended unanswered (store.NoAnswerCall)
+	othersJoined  bool // someone besides the caller has joined: never "No answer"
 }
 
 type callPeer struct {
@@ -146,7 +147,7 @@ func NewCallManager(chatStore store.ChatStore, hub *Hub, livekit *rtc.Client, st
 func (m *CallManager) markNoAnswer(n noAnswer) {
 	m.mu.Lock()
 	c := m.calls[n.RoomID]
-	if c == nil || c.ending || c.session.ID != n.CallID || c.session.TenantID != n.TenantID {
+	if c == nil || c.ending || c.othersJoined || c.session.ID != n.CallID || c.session.TenantID != n.TenantID {
 		m.mu.Unlock()
 		return
 	}
@@ -330,6 +331,7 @@ func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallR
 	// Commit peer into activeCall.
 	prevMode := c.session.Mode
 	c.peers[peerID] = peer
+	c.othersJoined = c.othersJoined || req.UserID != c.session.StartedBy
 	if created {
 		c.session.Mode = desiredMode
 		if desiredMode == store.CallModeSFULiveKit {
@@ -1018,7 +1020,7 @@ func (m *CallManager) buildStateLocked(c *activeCall, active bool) CallStatePayl
 		SFUAvailable: m.livekit != nil,
 		LiveKitURL:   m.LiveKitURL(),
 		Peers:        peers,
-		NoAnswer:     c.noAnswer && active && len(peers) == 1,
+		NoAnswer:     c.noAnswer && !c.othersJoined && active && len(peers) == 1,
 	}
 }
 

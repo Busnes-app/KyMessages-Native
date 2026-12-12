@@ -102,6 +102,34 @@ func TestRingNoAnswer(t *testing.T) {
 	if d := next(); strings.Contains(string(d), "no_answer") {
 		t.Fatalf("after bob joined: %s", d)
 	}
+	r.leave(bobTok, room) // alone again, but someone came: not "No answer" any more
+	if d := next(); strings.Contains(string(d), "no_answer") {
+		t.Fatalf("after bob left: %s", d)
+	}
+	if st := r.callState(aliceTok, room); st["no_answer"] != nil {
+		t.Fatalf("state read after bob left: %v", st)
+	}
+}
+
+// Someone who joined and left before the last ring expired (here an unrung member) means
+// the caller was not left unanswered: the later expiry shows no "No answer".
+func TestRingNoAnswerNotAfterSomeoneJoined(t *testing.T) {
+	t.Parallel()
+	r := newRingRig(t)
+	alice, aliceTok := createChatTestUser(t, r.st, "usr_nj_alice", "njalice", "user")
+	bob, bobTok := createChatTestUser(t, r.st, "usr_nj_bob", "njbob", "user")
+	carol, carolTok := createChatTestUser(t, r.st, "usr_nj_carol", "njcarol", "user")
+	room := r.room(alice.ID, bob.ID, carol.ID)
+	r.fcmDevice(bobTok, "tokNJ")
+	r.join(aliceTok, room, nil)
+	r.tick()
+	r.drainFCM()
+	r.join(carolTok, room, nil)
+	r.leave(carolTok, room)
+	r.expireRings(`target_user_id = ?`, bob.ID)
+	if st := r.callState(aliceTok, room); st["no_answer"] != nil {
+		t.Fatalf("someone had joined: %v", st)
+	}
 }
 
 // A ring answered (even by someone who left again), declined or ended never shows "No

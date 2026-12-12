@@ -51,4 +51,18 @@ func TestNoAnswerReachesTheRoomOwner(t *testing.T) {
 	if err := json.Unmarshal(events[0].Data, &state); err != nil || !state.NoAnswer || state.CallID != joined.CallID {
 		t.Fatalf("owner state %+v %v", state, err)
 	}
+	// A late joiner who leaves again: the caller is alone, but someone came.
+	if _, err := owner.Join(ctx, requests[1]); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.LeaveCall(ctx, room, requests[1].UserID); err != nil {
+		t.Fatal(err)
+	}
+	if st := owner.GetState(room); st == nil || st.NoAnswer || len(st.Peers) != 1 {
+		t.Fatalf("after a late join and leave: %+v", st)
+	}
+	owner.hub.Dispatch(notice) // a repeated report changes nothing now
+	if st := owner.GetState(room); st == nil || st.NoAnswer {
+		t.Fatalf("report after a join: %+v", st)
+	}
 }
