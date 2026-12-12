@@ -1371,4 +1371,58 @@ func TestMeetingGuestSwitchDisableProtectsMembersAndRetriesReplacementSetup(t *t
 			t.Fatalf("expected empty pending_call_evictions after retry, got %+v err=%v", pending, err)
 		}
 	})
+
+	t.Run("hosted_member_only_meeting_with_unused_guest_link_keeps_sfu_room", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+
+		var mu sync.Mutex
+		var deleted []string
+		lk := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/DeleteRoom") {
+				var in struct {
+					Room string `json:"room"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&in)
+				mu.Lock()
+				deleted = append(deleted, in.Room)
+				mu.Unlock()
+			}
+			_, _ = w.Write([]byte(`{}`))
+		}))
+		defer lk.Close()
+
+		a, b, st, _ := newReplicas(t, withKyCalendar, func(c *config.Config) {
+			c.RTC.LiveKitURL = lk.URL
+			c.RTC.LiveKitAPIKey = "testkey"
+			c.RTC.LiveKitAPISecret = "testsecret1234567890"
+		})
+		_, staffTok := createOrgUser(t, st, "usr_hm_staff", "hmstaff", "admin", testStaffOrg)
+		hostA, tokA := createOrgUser(t, st, "usr_hm_a", "hma", "user", replicaOrgA)
+
+		if rec := setMeetingGuestsSFUPolicy(t, a, staffTok, replicaOrgA, true, true); rec.Code != http.StatusOK {
+			t.Fatalf("enable org A = %d %s", rec.Code, rec.Body.String())
+		}
+		ma := putMeeting(t, a, "hosted-unused-1", replicaOrgA, hostA.SSOSubject)
+		// Only the member joins the hosted SFU call; the guest link is unused.
+		if rec := doBearerJSON(t, a, http.MethodPost, "/api/v1/rooms/"+ma.roomID+"/calls/join", tokA, map[string]any{"audio": true, "protect_ip": true}, nil); rec.Code != http.StatusOK {
+			t.Fatalf("host join = %d %s", rec.Code, rec.Body.String())
+		}
+		if rec := setMeetingGuestsSFUPolicy(t, b, staffTok, replicaOrgA, true, false); rec.Code != http.StatusOK {
+			t.Fatalf("disable org A = %d %s", rec.Code, rec.Body.String())
+		}
+		mu.Lock()
+		gotDeleted := append([]string(nil), deleted...)
+		mu.Unlock()
+		if len(gotDeleted) != 0 {
+			t.Fatalf("hosted member-only SFU call unexpectedly deleted when guest link was unused: %+v", gotDeleted)
+		}
+		stateRec := doBearerJSON(t, a, http.MethodGet, "/api/v1/rooms/"+ma.roomID+"/calls/state", tokA, nil, nil)
+		if stateRec.Code != http.StatusOK || !strings.Contains(stateRec.Body.String(), hostA.ID) {
+			t.Fatalf("hosted member dropped from call: %d %s", stateRec.Code, stateRec.Body.String())
+		}
+		if pending, err := st.Chat().PendingCallEvictions(ctx, replicaOrgA, "", 10); err != nil || len(pending) != 0 {
+			t.Fatalf("unexpected pending evictions for hosted member-only call: %+v err=%v", pending, err)
+		}
+	})
 }

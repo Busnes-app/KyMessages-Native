@@ -112,8 +112,9 @@ func (c *chatStore) SetTenantAllowMeetingGuests(ctx context.Context, tenantID st
 // queues SFU room retirements for active meeting calls and guest call seats (session_hash=”),
 // and removes shared guest sessions in the same transaction as turning allow_meeting_guests off.
 func (c *chatStore) revokeTenantGuestsTx(ctx context.Context, tx *sql.Tx, tenantID string, now int64) ([]string, error) {
-	// Queue retirement for single-tenant active SFU calls in meeting rooms with active
-	// guest links (multi-tenant calls with call_seats are handled by queueCallSeatsTx below).
+	// Queue retirement for unowned single-tenant active SFU calls in meeting rooms with active
+	// guest links. Hosted/routed calls track seats in call_seats (handled by queueCallSeatsTx
+	// below when a guest seat exists; hosted member-only calls without guest seats stay intact).
 	if _, err := tx.ExecContext(ctx, c.store.rebind(`
 		INSERT INTO pending_call_evictions(tenant_id, livekit_room, peer_id, user_id)
 		SELECT cs.tenant_id, cs.livekit_room, '', ''
@@ -127,7 +128,11 @@ func (c *chatStore) revokeTenantGuestsTx(ctx context.Context, tx *sql.Tx, tenant
 		  )
 		  AND NOT EXISTS (
 		      SELECT 1 FROM call_seats s
-		      WHERE s.call_id = cs.id AND s.session_hash = ''
+		      WHERE s.call_id = cs.id
+		  )
+		  AND NOT EXISTS (
+		      SELECT 1 FROM call_room_owners o
+		      WHERE o.room_id = cs.room_id
 		  )
 		ON CONFLICT DO NOTHING`),
 		tenantID,
