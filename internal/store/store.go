@@ -592,7 +592,7 @@ type ChatStore interface {
 	RingTargetJoined(ctx context.Context, callID, userID string) error
 	CancelCallRings(ctx context.Context, cs *CallSession, callerID string) error
 	ExpireDueRings(ctx context.Context) ([]NoAnswerCall, error)
-	SweepRings(ctx context.Context, seats RingSeats) error
+	SweepRings(ctx context.Context, seats RingSeats) ([]NoAnswerCall, error)
 	ClaimWake(ctx context.Context, w, sessionHash string, seats RingSeats) (*RingClaim, error)
 	DeclineRing(ctx context.Context, ringID, sessionHash, userID, tenantID string) (string, error)
 	AnswerRing(ctx context.Context, a RingAnswer, seats RingSeats) (RingJoin, error)

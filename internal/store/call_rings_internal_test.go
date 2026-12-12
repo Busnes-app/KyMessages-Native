@@ -516,7 +516,9 @@ func TestRingFinalStatesAreNeverRewritten(t *testing.T) {
 	f.must(f.s.Chat().CancelCallRings(f.ctx, f.call, ""))
 	f.exec(`UPDATE call_rings SET expires_at = 1`)
 	f.expire()
-	f.must(f.s.Chat().SweepRings(f.ctx, f.seats))
+	if _, err := f.s.Chat().SweepRings(f.ctx, f.seats); err != nil {
+		f.t.Fatal(err)
+	}
 	ringB, _, _ := f.ringOf(b)
 	if st, err := f.s.Chat().DeclineRing(f.ctx, ringB, b, "usr_b", ""); err != nil || st != RingAnswered {
 		t.Fatalf("decline %s %v", st, err)
@@ -538,7 +540,9 @@ func TestRingReconcileEndsRingsWhoseGenerationIsGone(t *testing.T) {
 	f.must(err)
 	// The owner dies: the call row goes with no end function run.
 	f.exec(`DELETE FROM call_sessions WHERE id = ?`, f.call.ID)
-	f.must(f.s.Chat().SweepRings(f.ctx, f.seats))
+	if _, err := f.s.Chat().SweepRings(f.ctx, f.seats); err != nil {
+		f.t.Fatal(err)
+	}
 	if f.state(b) != RingCancelled || f.state(c) != RingCancelled || f.ends(b) != 1 || f.ends(c) != 0 {
 		t.Fatalf("states %s %s ends %d %d", f.state(b), f.state(c), f.ends(b), f.ends(c))
 	}
@@ -635,20 +639,26 @@ func TestRingRetentionAndExpiry(t *testing.T) {
 	if f.state(b) != RingExpired {
 		t.Fatal("not expired")
 	}
-	f.must(f.s.Chat().SweepRings(f.ctx, f.seats))
+	if _, err := f.s.Chat().SweepRings(f.ctx, f.seats); err != nil {
+		f.t.Fatal(err)
+	}
 	if n := f.count(`SELECT COUNT(*) FROM push_wakes WHERE wake_sealed IS NOT NULL OR target_snapshot_sealed IS NOT NULL`); n != 0 {
 		t.Fatalf("expired wakes keep sealed values: %d", n)
 	}
 	// A wake 9 minutes past expiry stays; at 10 it goes. A ring 23 h after ending stays; at 24 it goes.
 	f.exec(`UPDATE push_wakes SET expires_at = ?`, now-wakeRetention+60_000)
 	f.exec(`UPDATE call_rings SET ended_at = ?`, now-ringRetention+60_000)
-	f.must(f.s.Chat().SweepRings(f.ctx, f.seats))
+	if _, err := f.s.Chat().SweepRings(f.ctx, f.seats); err != nil {
+		f.t.Fatal(err)
+	}
 	if f.count(`SELECT COUNT(*) FROM push_wakes`) != 1 || f.count(`SELECT COUNT(*) FROM call_rings`) != 1 {
 		t.Fatal("retained rows went early")
 	}
 	f.exec(`UPDATE push_wakes SET expires_at = ?`, now-wakeRetention-1)
 	f.exec(`UPDATE call_rings SET ended_at = ?`, now-ringRetention-1)
-	f.must(f.s.Chat().SweepRings(f.ctx, f.seats))
+	if _, err := f.s.Chat().SweepRings(f.ctx, f.seats); err != nil {
+		f.t.Fatal(err)
+	}
 	if f.count(`SELECT COUNT(*) FROM push_wakes`) != 0 || f.count(`SELECT COUNT(*) FROM call_rings`) != 0 {
 		t.Fatal("rows outlived retention")
 	}

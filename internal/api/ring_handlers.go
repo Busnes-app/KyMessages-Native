@@ -118,11 +118,16 @@ func (s *Server) ringTick(ctx context.Context) {
 	if err != nil && ctx.Err() == nil {
 		log.Printf("[RING] expiry failed: %v", err)
 	}
-	// Over the bus, so the room's call owner (any pod in multi mode) re-sends call.state.
-	for _, n := range noAnswer {
+	s.publishNoAnswer(ctx, noAnswer)
+	s.sendDueWakes(ctx)
+}
+
+// publishNoAnswer goes over the bus, so the room's call owner (any pod in multi mode)
+// re-sends call.state.
+func (s *Server) publishNoAnswer(ctx context.Context, calls []store.NoAnswerCall) {
+	for _, n := range calls {
 		_ = s.chatHub.PublishCallNoAnswer(ctx, n.TenantID, n.RoomID, n.CallID)
 	}
-	s.sendDueWakes(ctx)
 }
 
 func (s *Server) sweepRings(ctx context.Context) {
@@ -133,9 +138,11 @@ func (s *Server) sweepRings(ctx context.Context) {
 			return
 		}
 	}
-	if err := s.rings.Chat().SweepRings(rctx, s.calls.RingSeats()); err != nil && ctx.Err() == nil {
+	noAnswer, err := s.rings.Chat().SweepRings(rctx, s.calls.RingSeats())
+	if err != nil && ctx.Err() == nil {
 		log.Printf("[RING] sweep failed: %v", err)
 	}
+	s.publishNoAnswer(ctx, noAnswer)
 }
 
 // sendDueWakes starts sends for due wakes in the background and returns at once, so a slow

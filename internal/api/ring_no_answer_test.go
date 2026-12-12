@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/ky_server_base/internal/api"
 	"github.com/Busnes-app/ky_server_base/internal/store"
 	"github.com/coder/websocket"
 )
@@ -108,6 +109,27 @@ func TestRingNoAnswer(t *testing.T) {
 	}
 	if st := r.callState(aliceTok, room); st["no_answer"] != nil {
 		t.Fatalf("state read after bob left: %v", st)
+	}
+}
+
+// The 30 s sweep expiring the last ring before the 1 s tick sees it still reports "No
+// answer": the tick finds nothing left to expire afterwards.
+func TestRingNoAnswerWhenSweepExpiresFirst(t *testing.T) {
+	t.Parallel()
+	r := newRingRig(t)
+	alice, aliceTok := createChatTestUser(t, r.st, "usr_ns_alice", "nsalice", "user")
+	bob, bobTok := createChatTestUser(t, r.st, "usr_ns_bob", "nsbob", "user")
+	room := r.room(alice.ID, bob.ID)
+	r.fcmDevice(bobTok, "tokNS")
+	next := r.watchCallState(aliceTok)
+	r.join(aliceTok, room, nil)
+	_ = next()
+	r.tick()
+	r.drainFCM()
+	r.exec(`UPDATE call_rings SET expires_at = ? WHERE target_user_id = ?`, time.Now().UnixMilli()-1, bob.ID)
+	api.SweepRingsForTest(r.srv, context.Background())
+	if d := next(); !strings.Contains(string(d), `"no_answer":true`) {
+		t.Fatalf("swept ring: %s", d)
 	}
 }
 
