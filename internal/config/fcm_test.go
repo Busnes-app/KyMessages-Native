@@ -68,6 +68,10 @@ func writeSAFile(t *testing.T, raw []byte, mode os.FileMode) string {
 }
 
 func fcmEnv(t *testing.T, file, relay string) {
+	if config.HostedBuild { // the hosted build starts only as a complete multi-tenant cell
+		completeMultiEnv(t)
+		t.Setenv("KY_KYIDENTITY_ISSUER", "https://id.krotri.app")
+	}
 	t.Setenv("KY_DATA_DIR", t.TempDir())
 	t.Setenv(config.FCMServiceAccountFileEnv, file)
 	t.Setenv("PUSH_RELAY_URL", relay)
@@ -166,6 +170,9 @@ func TestFCMServiceAccountMalformed(t *testing.T) {
 // There is no relay client: FCM direct and a relay URL together are refused in every build.
 // A relay URL alone is ignored here and refused by the hosted build (TestHostedBuildRefusesPushRelay).
 func TestFCMServiceAccountWithRelayRefused(t *testing.T) {
+	if config.HostedBuild {
+		t.Skip("release-build rules; gate_hosted_test.go covers the hosted build, which refuses any relay")
+	}
 	fcmEnv(t, writeSAFile(t, serviceAccountJSON(t, testSAKey(t, 2048), nil), 0o400), "https://fcm.relay.example")
 	if _, err := config.LoadFromEnv(); err == nil || err.Error() != config.FCMServiceAccountFileEnv+" and PUSH_RELAY_URL are both set; keep one" {
 		t.Fatalf("FCM and relay: %v", err)
