@@ -586,6 +586,27 @@ type ChatStore interface {
 	UpsertNativePushTarget(ctx context.Context, t *NativePushTarget, maxPerUser int) (*NativePushTarget, error)
 	GetNativePushTarget(ctx context.Context, sessionHash string) (*NativePushTarget, error)
 	DeleteNativePushTarget(ctx context.Context, sessionHash string) error
+	// Push ringing (call_rings*.go, push_wakes.go; spec 2026-12-11 §4.3-§4.6).
+	CreateCallRings(ctx context.Context, cs *CallSession, callerID string, video bool, seats RingSeats) error
+	CreateOwnedCallSessionRinging(ctx context.Context, cs *CallSession, seat CallSeat, video bool) error
+	RingTargetJoined(ctx context.Context, callID, userID string) error
+	CancelCallRings(ctx context.Context, cs *CallSession, callerID string) error
+	ExpireDueRings(ctx context.Context) error
+	SweepRings(ctx context.Context, seats RingSeats) error
+	ClaimWake(ctx context.Context, w, sessionHash string, seats RingSeats) (*RingClaim, error)
+	DeclineRing(ctx context.Context, ringID, sessionHash, userID, tenantID string) (string, error)
+	AnswerRing(ctx context.Context, a RingAnswer, seats RingSeats) (RingJoin, error)
+	CheckRingAnswer(ctx context.Context, a RingAnswer, seats RingSeats) (RingJoin, error)
+	PutCallSeatForRing(ctx context.Context, cs *CallSession, seat CallSeat, a RingAnswer) (RingJoin, error)
+	DueWakes(ctx context.Context, limit, perTenant, perUser int) ([]DueWake, error)
+	LeaseWake(ctx context.Context, id, holder string) (WakeLease, error)
+	RenewWakeLease(ctx context.Context, l WakeLease) error
+	GuardWake(ctx context.Context, l WakeLease, seats RingSeats) (*WakeDelivery, error)
+	MarkWakeSent(ctx context.Context, l WakeLease) error
+	DropWake(ctx context.Context, l WakeLease) error
+	RetryWake(ctx context.Context, l WakeLease, after time.Duration) error
+	DeleteNativePushTargetIfGeneration(ctx context.Context, id string, generation int64) error
+	MarkNativePushTargetOK(ctx context.Context, id string, generation int64) error
 
 	// Messages & Reactions
 	CreateMessage(ctx context.Context, p CreateMessageParams) (*Message, bool, error)

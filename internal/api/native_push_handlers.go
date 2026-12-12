@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/Busnes-app/ky_server_base/internal/auth"
+	"github.com/Busnes-app/ky_server_base/internal/crypto"
 	"github.com/Busnes-app/ky_server_base/internal/push"
 	"github.com/Busnes-app/ky_server_base/internal/store"
 )
@@ -43,7 +43,11 @@ func (s *Server) nativePushSession(w http.ResponseWriter, r *http.Request) (*sto
 	if !ok {
 		return nil, nil, "", false
 	}
-	if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") || strings.HasPrefix(sess.TokenHash, auth.AgentSessionPrefix) || user.Role == "bot" {
+	// The session must be the one the Bearer token names: an empty "Bearer " header falls
+	// back to the cookie in AuthenticateRequest, and a bot token's hash is prefixed.
+	bearer := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+	if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") || bearer == "" ||
+		crypto.SHA256Hex([]byte(bearer)) != sess.TokenHash || user.Role == "bot" {
 		s.writeError(w, http.StatusForbidden, "Native push needs a member's bearer session")
 		return nil, nil, "", false
 	}

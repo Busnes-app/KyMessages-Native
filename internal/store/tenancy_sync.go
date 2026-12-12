@@ -211,6 +211,9 @@ func (c *chatStore) PurgeTenantRows(ctx context.Context, tenantID string) error 
 		{`DELETE FROM meeting_windows WHERE tenant_id = ?`, []any{tenantID}},
 		{`DELETE FROM meetings WHERE tenant_id = ?`, []any{tenantID}},
 		{`DELETE FROM call_sessions WHERE tenant_id = ?`, []any{tenantID}},
+		// Rings go without ends: the org's sessions and targets go with it.
+		{`DELETE FROM push_wakes WHERE ring_id IN (SELECT id FROM call_rings WHERE room_tenant_id = ? OR caller_tenant_id = ? OR target_tenant_id = ?)`, []any{tenantID, tenantID, tenantID}},
+		{`DELETE FROM call_rings WHERE room_tenant_id = ? OR caller_tenant_id = ? OR target_tenant_id = ?`, []any{tenantID, tenantID, tenantID}},
 		{`DELETE FROM room_members WHERE tenant_id = ?`, []any{tenantID}},
 		// Room webhooks (where the table exists) cascade from rooms.
 		{`DELETE FROM rooms WHERE tenant_id = ?`, []any{tenantID}},

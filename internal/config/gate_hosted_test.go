@@ -119,3 +119,23 @@ func TestHostedBuildRefusesBadAssetLinks(t *testing.T) {
 		})
 	}
 }
+
+// The hosted build has no push relay (spec §4.7): a set PUSH_RELAY_URL stops it, with or
+// without the direct sender; the direct sender alone loads.
+func TestHostedBuildRefusesPushRelay(t *testing.T) {
+	file := writeSAFile(t, serviceAccountJSON(t, testSAKey(t, 2048), nil), 0o440)
+	for _, fcm := range []string{"", file} {
+		completeMultiEnv(t)
+		t.Setenv("KY_KYIDENTITY_ISSUER", "https://id.krotri.app")
+		t.Setenv(config.FCMServiceAccountFileEnv, fcm)
+		t.Setenv("PUSH_RELAY_URL", "https://fcm.relay.example")
+		if _, err := config.LoadFromEnv(); err == nil || !strings.HasPrefix(err.Error(), "PUSH_RELAY_URL: this is a hosted build: push never goes through a relay") {
+			t.Fatalf("fcm %q: %v, want the hosted relay refusal", fcm, err)
+		}
+		t.Setenv("PUSH_RELAY_URL", "")
+		cfg, err := config.LoadFromEnv()
+		if err != nil || (cfg.Push.FCMServiceAccount != nil) != (fcm != "") {
+			t.Fatalf("fcm %q without relay: %v", fcm, err)
+		}
+	}
+}

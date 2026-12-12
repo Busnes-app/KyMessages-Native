@@ -246,6 +246,9 @@ func (c *chatStore) eraseActorTx(ctx context.Context, tx *sql.Tx, tenantID, user
 		{`DELETE FROM attachment_upload_reservations WHERE tenant_id = ? AND uploader_id = ?`, []any{tenantID, userID}},
 		{`DELETE FROM device_pairings WHERE user_id = ?`, []any{userID}},
 		{`UPDATE session_revocations SET user_id = '', sso_sid = '' WHERE user_id = ?`, []any{userID}},
+		// Rings naming them go without ends (their grants were dropped before erasure).
+		{`DELETE FROM push_wakes WHERE ring_id IN (SELECT id FROM call_rings WHERE caller_user_id = ? OR target_user_id = ?)`, []any{userID, userID}},
+		{`DELETE FROM call_rings WHERE caller_user_id = ? OR target_user_id = ?`, []any{userID, userID}},
 		// The account; sessions, MFA challenges, presence and push subscriptions cascade.
 		{`DELETE FROM users WHERE id = ? AND (org_id = ? OR (sso_provider = 'bot' AND org_id = ''))`, []any{userID, tenantID}},
 	}

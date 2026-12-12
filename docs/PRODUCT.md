@@ -104,6 +104,10 @@ archived under `docs/superpowers/`.
   vendor's push service, encrypted to
   the browser (RFC 8291). Signing out, offboarding, org suspension and a restore remove
   subscriptions.
+- Native Chat apps can be rung for incoming calls (spec 2026-12-11): a member's call start
+  wakes the other members' registered devices with an opaque `{"w":"..."}` push (FCM on the
+  hosted cell, UnifiedPush through the Web Push sender), and the app claims the wake to learn
+  who is calling. Guests and bots never ring; browsers are unchanged.
 
 **Sign-in, tenancy & offboarding.**
 - KyIdentity back-channel logout (`POST /api/sso/kyidentity/logout`) ends one IdP session
