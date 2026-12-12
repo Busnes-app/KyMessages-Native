@@ -474,6 +474,9 @@ func (s *Server) handleCreateRoomGuestLink(w http.ResponseWriter, r *http.Reques
 		for _, gk := range res.RevokedGuestKeys {
 			s.lobby.RevokeGuestKey(r.Context(), res.Meeting.TenantID, res.Meeting.ID, gk)
 		}
+		if s.config.Tenancy.IsMultiTenant() && len(res.RevokedGuestIDs) > 0 {
+			_ = s.calls.DrainCleanup(r.Context(), tenantID, "")
+		}
 		baseURL := strings.TrimRight(s.config.Server.AppURL, "/")
 		s.writeJSON(w, http.StatusCreated, map[string]any{
 			"guest_url":  baseURL + "/meet/" + rawTok,

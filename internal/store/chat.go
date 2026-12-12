@@ -564,7 +564,7 @@ func (c *chatStore) RemoveRoomMemberWithBots(ctx context.Context, tenantID, room
 	if moderators == 0 {
 		err := tx.QueryRowContext(ctx, c.store.rebind(`
 			SELECT m.user_id FROM room_members m JOIN users u ON u.id = m.user_id
-			WHERE m.tenant_id = ? AND m.room_id = ? AND u.status = 'active'
+			WHERE m.tenant_id = ? AND m.room_id = ? AND u.status = 'active' AND u.role <> 'bot'
 			ORDER BY m.joined_at, m.user_id LIMIT 1`),
 			tenantID, roomID,
 		).Scan(&promoted)

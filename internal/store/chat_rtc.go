@@ -548,9 +548,11 @@ func (c *chatStore) EnsureChannelMeetingGuest(ctx context.Context, p ChannelMeet
 	).Scan(&m.ID, &m.TenantID, &m.RoomID, &m.OrganizerSub, &m.Title, &closedAt, &m.UpdatedAt)
 
 	res := &ChannelMeetingGuestResult{}
+	createdMeeting := false
 	needResetWindow := false
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
+		createdMeeting = true
 		roomID := "rm_" + uuid.Must(uuid.NewV7()).String()
 		if _, err := tx.ExecContext(ctx, c.store.rebind(`
 			INSERT INTO rooms (id, tenant_id, kind, dm_pair_key, name, topic, is_private, last_seq, created_by, created_at)
@@ -649,12 +651,17 @@ func (c *chatStore) EnsureChannelMeetingGuest(ctx context.Context, p ChannelMeet
 	}
 
 	// Ensure the caller is a member of the channel's guest meeting room so they can admit guests.
+	// Only the creator of a new ad-hoc meeting room receives owner role; subsequent members join as member.
 	if p.OrganizerID != "" {
+		memberRole := RoomRoleMember
+		if createdMeeting {
+			memberRole = RoomRoleOwner
+		}
 		if _, err := tx.ExecContext(ctx, c.store.rebind(`
 			INSERT INTO room_members (tenant_id, room_id, user_id, role, last_read_seq, notify_mode, joined_at)
 			VALUES (?, ?, ?, ?, 0, 'all', ?)
 			ON CONFLICT (room_id, user_id) DO NOTHING`),
-			tenantID, m.RoomID, p.OrganizerID, RoomRoleOwner, now,
+			tenantID, m.RoomID, p.OrganizerID, memberRole, now,
 		); err != nil {
 			return nil, err
 		}
