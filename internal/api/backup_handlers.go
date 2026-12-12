@@ -88,17 +88,31 @@ func auditValue(v any) string {
 	return strings.ReplaceAll(fmt.Sprintf("%q", fmt.Sprint(v)), "=", `\x3d`)
 }
 
-// audit records an admin event against the acting admin. Details never carry the
-// token or capsule bytes, and both text fields are bounded and printable before they are
-// stored: a resource may be an operator-typed URL and details may quote a remote body.
+// audit records a successful event against the acting user with an empty IPAddress.
+// Details never carry tokens or capsule bytes, and both text fields are bounded and printable
+// before they are stored.
 func (s *Server) audit(ctx context.Context, userID string, r *http.Request, action, resource, details string) {
+	s.auditRecord(ctx, userID, r, action, resource, details, false)
+}
+
+// auditFailure records a failed or denied event with an ephemeral 24h-rotating keyed IP hash
+// (never the raw client IP).
+func (s *Server) auditFailure(ctx context.Context, userID string, r *http.Request, action, resource, details string) {
+	s.auditRecord(ctx, userID, r, action, resource, details, true)
+}
+
+func (s *Server) auditRecord(ctx context.Context, userID string, r *http.Request, action, resource, details string, failure bool) {
 	resource, details = recoveryclient.AuditSafe(resource), recoveryclient.AuditSafe(details)
+	ip := ""
+	if failure {
+		ip = s.hashRequestIP(r)
+	}
 	if err := s.store.Audit().LogAudit(ctx, &store.AuditRecord{
 		UserID:    userID,
 		Action:    action,
 		Resource:  resource,
 		Details:   details,
-		IPAddress: s.requestIP(r),
+		IPAddress: ip,
 	}); err != nil {
 		log.Printf("[AUDIT] audit %s for %s not recorded: %v", action, resource, err)
 	}
@@ -233,8 +247,10 @@ func (s *Server) handleExportCapsule(w http.ResponseWriter, r *http.Request) {
 	details := map[string]any{"size_bytes": len(raw), "outcome": "delivered"}
 	if werr != nil {
 		details["outcome"], details["error"] = "interrupted", werr.Error()
+		s.auditFailure(context.WithoutCancel(ctx), actor, r, "admin.backup_export", m.CapsuleID, AuditDetails(details))
+	} else {
+		s.audit(context.WithoutCancel(ctx), actor, r, "admin.backup_export", m.CapsuleID, AuditDetails(details))
 	}
-	s.audit(context.WithoutCancel(ctx), actor, r, "admin.backup_export", m.CapsuleID, AuditDetails(details))
 }
 
 type RemotePairRequest struct {
@@ -281,7 +297,7 @@ func (s *Server) handlePairRemoteRecovery(w http.ResponseWriter, r *http.Request
 	// capsule's manifest is checked against, so it is the same AppName the collector seals under.
 	result, err := s.recovery.ClaimPairing(ctx, req.RecoveryURL, req.PairingCode, s.config.Server.AppName, s.config.Server.AppName)
 	if err != nil {
-		s.audit(ctx, actor, r, "backup.pair_failed", target, "error="+err.Error())
+		s.auditFailure(ctx, actor, r, "backup.pair_failed", target, "error="+err.Error())
 		s.writeError(w, http.StatusBadRequest, "Recovery pairing failed")
 		return
 	}
@@ -289,11 +305,11 @@ func (s *Server) handlePairRemoteRecovery(w http.ResponseWriter, r *http.Request
 	settings := backup.Settings(ctx, s.store.Settings())
 	if err := recoveryclient.StoreRecoveryKey(s.config.Database.DataDir, settings, result.Key); err != nil {
 		if errors.Is(err, fs.ErrExist) {
-			s.audit(ctx, actor, r, "backup.pair_failed", target, "error=already paired to a different recovery key")
+			s.auditFailure(ctx, actor, r, "backup.pair_failed", target, "error=already paired to a different recovery key")
 			s.writeError(w, http.StatusConflict, "Already paired to a different recovery key")
 			return
 		}
-		s.audit(ctx, actor, r, "backup.pair_failed", target, "error=recovery key not saved: "+err.Error())
+		s.auditFailure(ctx, actor, r, "backup.pair_failed", target, "error=recovery key not saved: "+err.Error())
 		s.writeError(w, http.StatusInternalServerError, "Failed to save recovery key")
 		return
 	}
@@ -305,7 +321,7 @@ func (s *Server) handlePairRemoteRecovery(w http.ResponseWriter, r *http.Request
 	// The key is now pinned on disk whatever happens next, so it is recorded whatever happens
 	// next: a write-once pin that exists nowhere in the audit trail is the gap this closes.
 	if err := recoveryclient.StorePairing(settings, sealer, req.RecoveryURL, result.APIToken); err != nil {
-		s.audit(ctx, actor, r, "backup.pair_failed", target,
+		s.auditFailure(ctx, actor, r, "backup.pair_failed", target,
 			"error=key pinned but the pairing was not stored: "+err.Error())
 		s.writeError(w, http.StatusInternalServerError, "Failed to save recovery pairing")
 		return
@@ -369,7 +385,7 @@ func (s *Server) handleRunBackup(w http.ResponseWriter, r *http.Request) {
 
 	action, outcome, details := recoveryclient.Outcome(res, err)
 	details["outcome"] = outcome
-	s.audit(ctx, actor, r, action, res.Manifest.CapsuleID, AuditDetails(details))
+	s.auditRecord(ctx, actor, r, action, res.Manifest.CapsuleID, AuditDetails(details), outcome != "success")
 
 	if errors.Is(err, recoveryclient.ErrReceiptUnrecorded) {
 		// The store has the capsule; only this side's record is missing. This is the one path
@@ -444,7 +460,7 @@ func (s *Server) handleUnpair(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, http.StatusPreconditionFailed, "Not paired with KyRecovery")
 			return
 		}
-		s.audit(ctx, actor, r, "admin.backup_unpair", target, "error="+err.Error())
+		s.auditFailure(ctx, actor, r, "admin.backup_unpair", target, "error="+err.Error())
 		s.writeError(w, http.StatusInternalServerError, "Failed to remove the pairing")
 		return
 	}
@@ -478,18 +494,18 @@ func (s *Server) handlePinKey(w http.ResponseWriter, r *http.Request) {
 	ctx := context.WithoutCancel(r.Context())
 	key, err := recoveryclient.ParsePinRequest(req.PublicKey, req.Threshold, req.TotalShares)
 	if err != nil {
-		s.audit(ctx, actor, r, "admin.backup_key_pin", "", "error="+err.Error())
+		s.auditFailure(ctx, actor, r, "admin.backup_key_pin", "", "error="+err.Error())
 		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	settings := backup.Settings(ctx, s.store.Settings())
 	if err := recoveryclient.StoreRecoveryKey(s.config.Database.DataDir, settings, key); err != nil {
 		if errors.Is(err, fs.ErrExist) {
-			s.audit(ctx, actor, r, "admin.backup_key_pin", key.Public.ID(), "error=already pinned to a different recovery key")
+			s.auditFailure(ctx, actor, r, "admin.backup_key_pin", key.Public.ID(), "error=already pinned to a different recovery key")
 			s.writeError(w, http.StatusConflict, "Already pinned to a different recovery key")
 			return
 		}
-		s.audit(ctx, actor, r, "admin.backup_key_pin", key.Public.ID(), "error=recovery key not saved: "+err.Error())
+		s.auditFailure(ctx, actor, r, "admin.backup_key_pin", key.Public.ID(), "error=recovery key not saved: "+err.Error())
 		s.writeError(w, http.StatusInternalServerError, "Failed to save recovery key")
 		return
 	}

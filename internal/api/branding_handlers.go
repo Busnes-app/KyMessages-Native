@@ -115,7 +115,8 @@ func (s *Server) handleBrandName(w http.ResponseWriter, r *http.Request) {
 	old, _ := s.effectiveName(ctx) // audit detail only
 	record := func(outcome, name string) {
 		// 40 bytes each: %q can double a name, and details are capped at 200 bytes.
-		s.audit(ctx, actor, r, "admin.brand_name", "", auditFields(outcome, "old", clipTo(old, 40), "new", clipTo(name, 40)))
+		failure := strings.HasPrefix(outcome, "refused:") || strings.HasPrefix(outcome, "error:")
+		s.auditRecord(ctx, actor, r, "admin.brand_name", "", auditFields(outcome, "old", clipTo(old, 40), "new", clipTo(name, 40)), failure)
 	}
 	name := ""
 	if strings.TrimSpace(*req.Name) != "" {
@@ -149,7 +150,8 @@ func (s *Server) handleBrandLogo(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), brandTimeout)
 	defer cancel()
 	record := func(outcome string, kv ...string) {
-		s.audit(ctx, actor, r, "admin.brand_logo", "", auditFields(outcome, kv...))
+		failure := strings.HasPrefix(outcome, "refused:") || strings.HasPrefix(outcome, "error:")
+		s.auditRecord(ctx, actor, r, "admin.brand_logo", "", auditFields(outcome, kv...), failure)
 	}
 	refuse := func(status int, reason string) {
 		record("refused: " + reason)
@@ -200,7 +202,7 @@ func (s *Server) handleBrandLogoReset(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		outcome = "error: " + err.Error()
 	}
-	s.audit(ctx, actor, r, "admin.brand_logo", "", auditFields(outcome))
+	s.auditRecord(ctx, actor, r, "admin.brand_logo", "", auditFields(outcome), err != nil)
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, "Could not reset the logo")
 		return

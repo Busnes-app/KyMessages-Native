@@ -30,26 +30,26 @@ func (s *Server) presenceUser(w http.ResponseWriter, r *http.Request, ev syncaut
 		return nil
 	}
 	if user == nil {
-		s.audit(r.Context(), "", r, action, "", "refused: no_user")
+		s.auditFailure(r.Context(), "", r, action, "", "refused: no_user")
 		s.suiteRefusal(w, http.StatusNotFound, "no_user", "account not found")
 		return nil
 	}
 	if s.suiteRateLimited(w, ev, action+":"+user.ID, limit) {
-		s.audit(r.Context(), user.ID, r, action, "", "refused: rate_limited")
+		s.auditFailure(r.Context(), user.ID, r, action, "", "refused: rate_limited")
 		return nil
 	}
 	return user
 }
 
 func (s *Server) presenceBadBody(w http.ResponseWriter, r *http.Request, action string) {
-	s.audit(r.Context(), "", r, action, "", "refused: bad_body")
+	s.auditFailure(r.Context(), "", r, action, "", "refused: bad_body")
 	s.suiteRefusal(w, http.StatusBadRequest, "bad_body", "Invalid request")
 }
 
 // presenceFailed lets the sender retry under the same event ID.
 func (s *Server) presenceFailed(w http.ResponseWriter, r *http.Request, ev syncauth.Event, userID, action string) {
 	s.forgetSuiteEvent(ev)
-	s.audit(r.Context(), userID, r, action, "", "error")
+	s.auditFailure(r.Context(), userID, r, action, "", "error")
 	s.suiteRefusal(w, http.StatusServiceUnavailable, "unavailable", "Try again later")
 }
 
@@ -158,7 +158,7 @@ func (s *Server) handlePresenceMe(w http.ResponseWriter, r *http.Request) {
 		}
 		err := st.SetManual(r.Context(), tenant, user.ID, m.State, m.Until)
 		if errors.Is(err, store.ErrSharingOff) {
-			s.audit(r.Context(), user.ID, r, action, "", "refused: sharing_off")
+			s.auditFailure(r.Context(), user.ID, r, action, "", "refused: sharing_off")
 			s.suiteRefusal(w, http.StatusConflict, "sharing_off", "Turn on status sharing first")
 			return
 		}
@@ -208,7 +208,7 @@ func (s *Server) handlePresenceLookup(w http.ResponseWriter, r *http.Request) {
 	}
 	req, err := presence.DecodeLookup(rest)
 	if errors.Is(err, presence.ErrTooMany) {
-		s.audit(r.Context(), "", r, action, "", "refused: too_many via="+pair.client)
+		s.auditFailure(r.Context(), "", r, action, "", "refused: too_many via="+pair.client)
 		s.suiteRefusal(w, http.StatusBadRequest, "too_many", "At most 50 people at a time")
 		return
 	}

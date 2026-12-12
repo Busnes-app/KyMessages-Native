@@ -247,6 +247,54 @@ func (c *chatStore) QueueCallRoomRemoval(ctx context.Context, tenantID, livekitR
 	return err
 }
 
+func (c *chatStore) QueueCallEviction(ctx context.Context, e CallEviction) error {
+	if e.LiveKitRoom == "" {
+		return nil
+	}
+	tenantID := normalizeTenant(e.TenantID)
+	_, err := c.store.db.ExecContext(ctx, c.store.rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id)
+ VALUES(?,?,?,?) ON CONFLICT DO NOTHING`), tenantID, e.LiveKitRoom, e.PeerID, e.UserID)
+	return err
+}
+
+// RetireStaleCallMedia fences external media setup. A LiveKit room name embeds the call
+// epoch, and every seat removal (the guest switch turning off included) bumps that epoch
+// in its own transaction, so a room is live only while its call is open at that epoch and,
+// when seat.UserID is set, that exact seat survives (a guest seat also needs the switch on).
+// A room that fails this is queued for deletion even though CreateRoom may just have
+// recreated it, and the caller must not issue a token for it.
+func (c *chatStore) RetireStaleCallMedia(ctx context.Context, cs *CallSession, seat CallSeat) (bool, error) {
+	if cs.LiveKitRoom == "" {
+		return false, nil
+	}
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	q := `SELECT COUNT(*) FROM call_sessions cs WHERE cs.id=? AND cs.tenant_id=? AND cs.room_id=? AND cs.ended_at IS NULL AND cs.epoch=? AND cs.livekit_room=?`
+	args := []any{cs.ID, cs.TenantID, cs.RoomID, cs.Epoch, cs.LiveKitRoom}
+	if seat.UserID != "" {
+		q += ` AND EXISTS(SELECT 1 FROM call_seats s WHERE s.call_id=cs.id AND s.user_id=? AND s.peer_id=? AND s.session_hash=? AND s.media_epoch=?)`
+		args = append(args, seat.UserID, seat.PeerID, seat.SessionHash, cs.Epoch)
+		if seat.Guest {
+			q += ` AND EXISTS(SELECT 1 FROM tenants t WHERE t.id=cs.tenant_id AND t.allow_meeting_guests=1)`
+		}
+	}
+	var live int
+	if err := tx.QueryRowContext(ctx, c.store.rebind(q), args...).Scan(&live); err != nil {
+		return false, err
+	}
+	if live != 0 {
+		return false, nil
+	}
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id)
+ VALUES(?,?,'','') ON CONFLICT DO NOTHING`), cs.TenantID, cs.LiveKitRoom); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
 func (c *chatStore) PendingCallEvictions(ctx context.Context, tenantID, userID string, limit int) ([]CallEviction, error) {
 	if limit < 1 || limit > 200 {
 		limit = 200

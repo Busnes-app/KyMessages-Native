@@ -982,6 +982,9 @@ func TestRingGuestCallRingsNobody(t *testing.T) {
 	if rec := doBearerJSON(t, a, http.MethodPut, "/api/v1/push/native", token, map[string]any{"transport": "fcm", "token": "tokG", "capabilities": []string{"ring.v1"}}, nil); rec.Code != http.StatusNoContent {
 		t.Fatalf("register: %d %s", rec.Code, rec.Body.String())
 	}
+	if _, _, err := st.Chat().SetTenantAllowMeetingGuests(context.Background(), replicaOrgA, true); err != nil {
+		t.Fatal(err)
+	}
 	meeting := putMeeting(t, a, "ring-guest", replicaOrgA, host.SSOSubject)
 	gid, secret := guestKnock(t, a, meeting.token)
 	if rec := doBearerJSON(t, a, http.MethodPost, "/api/v1/rooms/"+meeting.roomID+"/lobby/"+gid+"/admit", token, nil, nil); rec.Code != http.StatusOK {

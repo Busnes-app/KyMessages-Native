@@ -1,10 +1,12 @@
 package sso_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"testing"
 	"time"
@@ -316,8 +318,11 @@ func TestDirectoryWebhookRefusesUsernameHeldByLocalAccount(t *testing.T) {
 		t.Fatalf("rejections: %+v", r)
 	}
 	recs, _, err := d.st.Audit().ListAuditRecords(ctx, 0, 10, "sso.")
-	if err != nil || len(recs) != 1 || recs[0].Action != "sso.sync_conflict" || recs[0].Resource != "admin" || !strings.Contains(recs[0].Details, `"kid-root"`) {
+	if err != nil || len(recs) != 1 || recs[0].Action != "sso.sync_conflict" || recs[0].Resource != "kid-root" || !strings.Contains(recs[0].Details, `"kid-root"`) {
 		t.Fatalf("audit: %v %+v", err, recs)
+	}
+	if strings.Contains(recs[0].Resource, "admin") || strings.Contains(recs[0].Details, "admin") {
+		t.Fatalf("sso.sync_conflict audit leaked username: %+v", recs[0])
 	}
 	if _, err := d.st.Settings().GetSetting(ctx, sso.WebhookRecordKey); err == nil {
 		t.Fatal("a refused delivery was recorded as accepted")
@@ -411,5 +416,53 @@ func TestDirectoryWebhookRenameOntoLocalAccountKeepsUsernameAppliesTheRest(t *te
 	d.must("user.updated", named("kid-ann", "ann", "admin", 3))
 	if u := d.user("kid-ann"); u.Username != "ann" || u.Role != "admin" {
 		t.Fatalf("same-subject update: %+v", u)
+	}
+}
+
+// Neither directory create conflicts nor rename conflicts may log or audit usernames.
+func TestDirectoryWebhookConflictOmitsUsernamesFromLogsAndAudit(t *testing.T) {
+	ctx := context.Background()
+	d := newDirectory(t)
+	if err := d.st.Users().CreateUser(ctx, &store.User{
+		ID: "usr_local_canary", Username: "canary_held_name", Role: "admin", Status: "active", SSOProvider: "local",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	d.must("user.created", named("kid-canary-upd", "canary_old_name", "user", 1))
+	existing := d.user("kid-canary-upd")
+
+	var buf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	if err := d.send("user.created", named("kid-canary-new", "canary_held_name", "user", 1)); !errors.Is(err, sso.ErrSyncUsernameConflict) {
+		t.Fatalf("expected conflict on create, got %v", err)
+	}
+	if err := d.send("user.updated", named("kid-canary-upd", "canary_held_name", "user", 2)); err != nil {
+		t.Fatalf("unexpected error on rename conflict: %v", err)
+	}
+
+	logged := buf.String()
+	for _, secret := range []string{"canary_held_name", "canary_old_name"} {
+		if strings.Contains(logged, secret) {
+			t.Errorf("directory conflict log leaked username %q: %q", secret, logged)
+		}
+	}
+
+	recs, _, err := d.st.Audit().ListAuditRecords(ctx, 0, 10, "sso.sync_conflict")
+	if err != nil || len(recs) != 2 {
+		t.Fatalf("sso.sync_conflict records: %v %+v", err, recs)
+	}
+	for _, r := range recs {
+		for _, secret := range []string{"canary_held_name", "canary_old_name"} {
+			if strings.Contains(r.Resource, secret) || strings.Contains(r.Details, secret) {
+				t.Errorf("sso.sync_conflict audit leaked username %q: %+v", secret, r)
+			}
+		}
+	}
+	// Newest record is the rename conflict; its Resource is the opaque subject and Details holds the opaque local user ID.
+	if recs[0].Resource != "kid-canary-upd" || !strings.Contains(recs[0].Details, existing.ID) {
+		t.Errorf("rename conflict audit = %+v, want Resource=kid-canary-upd and user_id=%s", recs[0], existing.ID)
 	}
 }

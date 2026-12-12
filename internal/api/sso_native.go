@@ -239,12 +239,12 @@ func (s *Server) handleNativeKeyringExchange(w http.ResponseWriter, r *http.Requ
 	}
 	orgID := strings.TrimSpace(claims.OrgID)
 	if !config.IsCanonicalUUID(orgID) {
-		s.audit(r.Context(), "", r, "sso.missing_org_id", "session", fmt.Sprintf("subject=%q", claims.Subject))
+		s.auditFailure(r.Context(), "", r, "sso.missing_org_id", "session", fmt.Sprintf("subject=%q", claims.Subject))
 		s.writeError(w, http.StatusForbidden, "Valid organization claim (org_id) is required")
 		return
 	}
 	if claims.ExportOnly {
-		s.audit(r.Context(), "", r, "sso.export_only_refused", "tenant:"+orgID, "")
+		s.auditFailure(r.Context(), "", r, "sso.export_only_refused", "tenant:"+orgID, "")
 		s.writeError(w, http.StatusForbidden, "Organization is suspended or inactive")
 		return
 	}
@@ -258,7 +258,7 @@ func (s *Server) handleNativeKeyringExchange(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if tenant.Status != store.TenantStatusActive || !tenant.DirectoryReady {
-		s.audit(r.Context(), "", r, "sso.tenant_inactive", "tenant:"+orgID, fmt.Sprintf("status=%q", tenant.Status))
+		s.auditFailure(r.Context(), "", r, "sso.tenant_inactive", "tenant:"+orgID, fmt.Sprintf("status=%q", tenant.Status))
 		s.writeError(w, http.StatusForbidden, "Organization is suspended or inactive")
 		return
 	}
@@ -286,7 +286,7 @@ func (s *Server) handleNativeKeyringExchange(w http.ResponseWriter, r *http.Requ
 			return
 		}
 		if errors.Is(err, store.ErrUsernameTaken) {
-			s.audit(r.Context(), "", r, "sso.login_conflict", user.Username, fmt.Sprintf("subject=%q", claims.Subject))
+			s.auditFailure(r.Context(), "", r, "sso.login_conflict", claims.Subject, fmt.Sprintf("subject=%q", claims.Subject))
 			s.writeError(w, http.StatusConflict, fmt.Sprintf("KyIdentity username %q is held by another KyMessages account; ask an administrator", user.Username))
 			return
 		}
@@ -299,17 +299,17 @@ func (s *Server) handleNativeKeyringExchange(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if user.OrgID != orgID {
-		s.audit(r.Context(), user.ID, r, "sso.org_mismatch", "session", fmt.Sprintf("expected=%q got=%q", user.OrgID, orgID))
+		s.auditFailure(r.Context(), user.ID, r, "sso.org_mismatch", "session", fmt.Sprintf("expected=%q got=%q", user.OrgID, orgID))
 		s.writeError(w, http.StatusForbidden, "Account belongs to a different organization")
 		return
 	}
 	if user.Status != "active" {
-		s.audit(r.Context(), user.ID, r, "sso.login_refused", "session", fmt.Sprintf("status=%q", user.Status))
+		s.auditFailure(r.Context(), user.ID, r, "sso.login_refused", "session", fmt.Sprintf("status=%q", user.Status))
 		s.writeError(w, http.StatusForbidden, "Account is disabled or inactive")
 		return
 	}
 	if claims.KeyringHandoff && claims.KeyringOrgID != orgID {
-		s.audit(r.Context(), user.ID, r, "sso.keyring_org_mismatch", "session", "")
+		s.auditFailure(r.Context(), user.ID, r, "sso.keyring_org_mismatch", "session", "")
 		s.writeError(w, http.StatusForbidden, "Suite sign-in failed; try again")
 		return
 	}

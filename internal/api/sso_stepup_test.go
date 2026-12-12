@@ -194,6 +194,7 @@ func TestSSOSignInRefusesUsernameHeldByLocalAccount(t *testing.T) {
 	}
 	idp := newFakeIdP(t, cfg)
 	srv := api.NewServer(cfg, st)
+	t.Cleanup(srv.Close)
 
 	w := idp.signIn(srv, map[string]any{"sub": "kid-root", "preferred_username": "admin"})
 	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `\"admin\"`) || sessionCookie(w) != nil {
@@ -207,8 +208,11 @@ func TestSSOSignInRefusesUsernameHeldByLocalAccount(t *testing.T) {
 		t.Fatalf("local admin changed: %v %+v", err, got)
 	}
 	recs, _, err := st.Audit().ListAuditRecords(ctx, 0, 10, "sso.")
-	if err != nil || len(recs) != 1 || recs[0].Action != "sso.login_conflict" || recs[0].Resource != "admin" || !strings.Contains(recs[0].Details, `"kid-root"`) {
+	if err != nil || len(recs) != 1 || recs[0].Action != "sso.login_conflict" || recs[0].Resource != "kid-root" || !strings.Contains(recs[0].Details, `"kid-root"`) {
 		t.Fatalf("audit: %v %+v", err, recs)
+	}
+	if strings.Contains(recs[0].Resource, "admin") || strings.Contains(recs[0].Details, "admin") {
+		t.Fatalf("sso.login_conflict audit leaked username: %+v", recs[0])
 	}
 
 	// Another username still provisions.

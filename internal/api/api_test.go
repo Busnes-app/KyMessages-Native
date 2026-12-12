@@ -130,6 +130,7 @@ func setupTestServer(t *testing.T, opts ...func(*config.Config)) (*api.Server, s
 
 	st := openTestStore(t, cfg.Database)
 	srv := api.NewServer(cfg, st)
+	t.Cleanup(srv.Close)
 	return srv, st, cfg
 }
 
@@ -802,10 +803,9 @@ func TestLimiterFallsBackWhenTheChainIsAllTrusted(t *testing.T) {
 	t.Fatalf("no window keyed on the peer; keys: %v", api.AttemptKeysForTest(srv))
 }
 
-// A session records the address it was issued to. Binding it to an unvalidated header let any
-// caller write whatever origin they liked into the audit trail, and made the limiter's key and
-// the session's IP disagree about who the caller was.
-func TestSessionIPIgnoresForgedForwardedFor(t *testing.T) {
+// Sessions never persist client IP addresses or User-Agents (Decision #2: columns stay
+// empty for zero-downtime rollout).
+func TestSessionOmitsClientIPAndUserAgent(t *testing.T) {
 	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 
@@ -822,6 +822,7 @@ func TestSessionIPIgnoresForgedForwardedFor(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Forwarded-For", "10.66.66.66")
 	req.Header.Set("X-Real-IP", "10.77.77.77")
+	req.Header.Set("User-Agent", "CanaryUA/9.9")
 	req.RemoteAddr = "203.0.113.5:41000"
 	w := httptest.NewRecorder()
 	srv.ServeHTTP(w, req)
@@ -842,8 +843,11 @@ func TestSessionIPIgnoresForgedForwardedFor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sess.IPAddress != "203.0.113.5" {
-		t.Errorf("session bound to %q, want the peer 203.0.113.5: a header decided the address", sess.IPAddress)
+	if sess.IPAddress != "" {
+		t.Errorf("session stored IPAddress %q, want empty", sess.IPAddress)
+	}
+	if sess.UserAgent != "" {
+		t.Errorf("session stored UserAgent %q, want empty", sess.UserAgent)
 	}
 }
 
@@ -903,7 +907,9 @@ func setupSQLiteServer(t *testing.T) (*api.Server, store.Store, *config.Config) 
 	}
 	cfg := newTestConfig(t, db)
 	st := openTestStore(t, cfg.Database)
-	return api.NewServer(cfg, st), st, cfg
+	srv := api.NewServer(cfg, st)
+	t.Cleanup(srv.Close)
+	return srv, st, cfg
 }
 
 func TestDepositRequiresAPairing(t *testing.T) {

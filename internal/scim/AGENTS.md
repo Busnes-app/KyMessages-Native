@@ -16,6 +16,7 @@ Owns local persistence adapters and bearer authentication; the library owns `/sc
 - Roles are exactly `admin` or `user`; any other value on create, replace or patch is 400 `invalidValue` and nothing is written. A PATCH `remove` of `roles` leaves `user`, of `active` leaves `inactive`: removing a grant never keeps it.
 - Group members must be SCIM-provisioned users; a group create or replace naming any other ID is 400 `invalidValue` before any write (`roles_test.go`).
 - SCIM protocol models and parsing must come from `github.com/elimity-com/scim`; do not add parallel local request/response implementations.
+- `scim.user.create` audits the opaque `user.ID` in `Resource` (never the username) with an empty `IPAddress`.
 
 ## Verification
 - `go test -v ./internal/scim/...`

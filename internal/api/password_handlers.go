@@ -61,7 +61,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, "Failed to secure password")
 		return
 	}
-	if err := s.store.Users().CompletePasswordChange(r.Context(), user.ID, user.PasswordHash, hash, s.requestIP(r)); err != nil {
+	if err := s.store.Users().CompletePasswordChange(r.Context(), user.ID, user.PasswordHash, hash, ""); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			s.writeError(w, http.StatusConflict, "Account changed; sign in again")
 			return

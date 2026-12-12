@@ -1,5 +1,5 @@
-github.com/Busnes-app/ky-primitives v0.13.2-0.20261209190041-8a0bebe82fae h1:sHn8NJdqaiV+AKGPUJiwE8qeB2OhqzM+PQSO0Ts5SBo=
-github.com/Busnes-app/ky-primitives v0.13.2-0.20261209190041-8a0bebe82fae/go.mod h1:S0h1FBj9ne6as9xqDSAB0TQnF2KXq/u62kMX3T4LrB0=
+github.com/Busnes-app/ky-primitives v0.14.0 h1:l5T8YRCxZ75Tg0n8HFRsvWWYEDejzczK3BFS8sYZPtA=
+github.com/Busnes-app/ky-primitives v0.14.0/go.mod h1:3yvQSesgFSMrOioSwVIQq00IUhKCbbRKTf8vEsOLlo4=
 github.com/coder/websocket v1.8.16 h1:3u7G2/C4IF5ncN2CgWFzJDxi6r2YcAkrH4iuhW9Ufwo=
 github.com/coder/websocket v1.8.16/go.mod h1:slZlZ2RCpBuY7SoXP2ua+STdhFHqyi8S9HbNrP06H18=
 github.com/coreos/go-oidc/v3 v3.22.0 h1:y8M77qLxyngarwgF2GyM8BNksxlcvofh5o/47cZNA+s=
