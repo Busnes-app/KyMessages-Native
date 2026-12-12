@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/recoveryclient"
@@ -77,6 +78,32 @@ type Server struct {
 	// connection. http.Server.Shutdown does not know about them, so runServer waits on this
 	// before the store closes.
 	detached detachedCounter
+	clockFn  atomic.Pointer[func() time.Time]
+}
+
+// SetClock overrides the wall clock across the server, session manager, and store (tests only).
+func (s *Server) SetClock(fn func() time.Time) {
+	if fn == nil {
+		s.clockFn.Store(nil)
+	} else {
+		s.clockFn.Store(&fn)
+	}
+	if s.sessions != nil {
+		s.sessions.SetClock(fn)
+	}
+	if s.pairing != nil {
+		s.pairing.SetClock(fn)
+	}
+	if cs, ok := s.store.(interface{ SetClock(func() time.Time) }); ok {
+		cs.SetClock(fn)
+	}
+}
+
+func (s *Server) now() time.Time {
+	if fn := s.clockFn.Load(); fn != nil && *fn != nil {
+		return (*fn)().UTC()
+	}
+	return time.Now().UTC()
 }
 
 // BlobsError returns any initialization error encountered while opening the attachment blob store.
@@ -189,7 +216,11 @@ const sharedLimitTimeout = 2 * time.Second
 func (s *Server) OnDirectoryChange(fn func()) { s.directoryChanged = fn }
 
 func NewServer(cfg *config.Config, st store.Store) *Server {
-	sessions := auth.NewSessionManager(st, cfg.Security)
+	secCfg := cfg.Security.EffectiveForTenancy(cfg.Tenancy)
+	sessions := auth.NewSessionManager(st, secCfg)
+	if cfg.Tenancy.IsMultiTenant() {
+		sessions.EnableHostedCeilings()
+	}
 	pairing := devices.NewPairingService(st, cfg.Server.AppName, cfg.Server.AppURL)
 	kyidentity := sso.NewKyIdentityClient(cfg.SSO, st)
 	kyidentity.SetTenancy(cfg.Tenancy)
@@ -718,7 +749,7 @@ func (s *Server) admin(h http.HandlerFunc, fresh bool) http.HandlerFunc {
 				return
 			}
 		}
-		if fresh && time.Since(sess.CreatedAt) > stepUpWindow {
+		if fresh && s.now().Sub(sess.CreatedAt) > stepUpWindow {
 			s.writeStepUp(w, user)
 			return
 		}
@@ -747,6 +778,8 @@ func (s *Server) writeAuthError(w http.ResponseWriter, err error) {
 		s.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Session revoked", "code": "session_revoked"})
 	case errors.Is(err, store.ErrSessionExpired):
 		s.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Session expired", "code": "session_expired"})
+	case errors.Is(err, store.ErrAgentTokenExpired):
+		s.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Bot token expired; renew it in Bots & Agents", "code": "token_expired"})
 	default:
 		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 	}

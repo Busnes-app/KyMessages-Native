@@ -13,7 +13,7 @@ Owns ephemeral PIN code generation, QR payload creation, device verification, an
 - Verification rejects inactive or password-restricted accounts and returns the pre-consumption user snapshot; session issuance checks that snapshot against concurrent password replacement.
 - Pairings are carried only by a 24-byte QR secret with a strict 90-second TTL (`InitPairing`). The secret redeems a session, so callers send it only in request bodies, never in URLs. Never add a short typed code: the anonymous verify route issues a full session, so anything guessable inside the window is an account takeover. Unknown, expired and consumed secrets return the same `ErrPairingNotFound`.
 - A pairing records the initiating session's credential time (`authenticated_at`); the paired session inherits it and is never fresher than its parent.
-- `InitPairing` takes the initiating user's snapshot; creation is refused once it is revoked.
+- `InitPairing` / `InitPairingWithCeiling` takes the initiating user's snapshot and parent hard expiry ceiling; creation is refused once the snapshot is revoked, and paired sessions inherit the parent's hard deadline.
 - Pairing requires an authenticated initiating account; successful verification atomically consumes the pending pairing and cannot be replayed.
 
 ## Verification

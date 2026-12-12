@@ -212,7 +212,7 @@ type e2eeDeviceJSON struct {
 // organization, which it names as tenant_id (the org every signed statement binds). Anyone
 // else has no devices and no master key, exactly like a user who has never set up encryption.
 func (s *Server) handleE2EEQuery(w http.ResponseWriter, r *http.Request) {
-	_, tenantID, ok := s.e2eeCaller(w, r)
+	caller, tenantID, ok := s.e2eeCaller(w, r)
 	if !ok {
 		return
 	}
@@ -229,9 +229,10 @@ func (s *Server) handleE2EEQuery(w http.ResponseWriter, r *http.Request) {
 		masters, err = s.store.E2EE().ListMasterKeys(r.Context(), tenantID, req.UserIDs)
 	}
 	var bots map[string]e2eeBotDevicesJSON
+	var botEpochs map[string]int64
 	var owners []store.E2EEMasterKey
 	if err == nil {
-		bots, owners, err = s.botLists(r, tenantID, req.UserIDs)
+		bots, botEpochs, owners, err = s.botLists(r, tenantID, caller.ID, req.UserIDs)
 	}
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, "Failed to load devices")
@@ -265,6 +266,9 @@ func (s *Server) handleE2EEQuery(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]any{"tenant_id": tenantID, "devices": out, "master_keys": masterOut}
 	if len(bots) > 0 {
 		resp["bot_devices"] = bots
+	}
+	if len(botEpochs) > 0 {
+		resp["bot_epochs"] = botEpochs
 	}
 	s.writeJSON(w, http.StatusOK, resp)
 }
@@ -420,7 +424,7 @@ func (s *Server) mayMail(r *http.Request, tenantID, sender, recipient string) (b
 // for a bot the list its owner signed, with the same keys.
 func (s *Server) deviceListed(r *http.Request, tenantID, userID string, d *store.E2EEDevice) (bool, error) {
 	if strings.HasPrefix(userID, "bot_") {
-		bots, _, err := s.botLists(r, tenantID, []string{userID})
+		bots, _, _, err := s.botLists(r, tenantID, "", []string{userID})
 		return err == nil && slices.ContainsFunc(bots[userID].Devices, func(b e2eeid.BotDevice) bool {
 			return b.DeviceID == d.DeviceID && b.Curve25519 == d.Curve25519 && b.Ed25519 == d.Ed25519
 		}), err

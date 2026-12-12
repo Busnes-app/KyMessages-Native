@@ -44,6 +44,7 @@ Owns environment variable parsing, configuration validation, default fallbacks, 
 
 - `LoadForMaintenance` is the offline `invalidate-grants` loader: it validates the full deployment configuration while accepting multi mode. Server startup exclusively uses the gated `LoadFromEnv`.
 - `KY_ANDROID_ASSETLINKS_JSON` (inline JSON array or file path, validated once at config load (hosted or multi-tenant startup refuses a bad value; single-tenant ignores it with a warning), into `Server.AndroidAssetLinksJSON`, `json:"-"`) configures `GET /.well-known/assetlinks.json`.
+- Hosted multi-tenant session ceilings (`EffectiveForTenancy`, `multi` mode only; single-tenant stays 7 d fixed with no bot absolute cap): web sessions 24 h absolute / 8 h sliding idle (`HostedWebSessionMaxTTL`, `HostedWebSessionIdleTTL`), native `kyn_` sessions default 7 d and capped at 14 d idle / 30 d absolute (`HostedNativeSessionIdleTTL`, `HostedNativeSessionMaxTTL`), and `kybot_` bot tokens capped at 90 d absolute (`HostedAgentTokenMaxTTL`).
 
 ## Verification
 - `go test -v ./internal/config/...`

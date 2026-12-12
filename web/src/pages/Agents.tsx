@@ -36,6 +36,7 @@ export interface AgentRow {
   owner: AgentOwner;
   token_state: TokenState;
   last_used_at: string | null;
+  expires_at: string | null;
   created_at: string;
 }
 
@@ -43,6 +44,7 @@ export interface AgentListResponse {
   agents: AgentRow[];
   owners: AgentOwner[];
   idle_days: number;
+  max_days: number | null;
 }
 
 export interface AgentTokenReveal {
@@ -74,6 +76,7 @@ function parseAgent(v: unknown): AgentRow {
     owner: parseOwner(o.owner),
     token_state: oneOf(o.token_state, TOKEN_STATES),
     last_used_at: opt(o.last_used_at, iso) ?? null,
+    expires_at: opt(o.expires_at, iso) ?? null,
     created_at: iso(o.created_at),
   };
 }
@@ -84,6 +87,7 @@ export function parseAgentList(v: unknown): AgentListResponse {
     agents: arr(o.agents).map(parseAgent),
     owners: arr(o.owners).map(parseOwner),
     idle_days: opt(o.idle_days, count) ?? 90,
+    max_days: opt(o.max_days, count) ?? null,
   };
 }
 
@@ -105,6 +109,15 @@ function formatWhen(raw: string | null): string {
   if (!raw) return 'Never';
   const d = new Date(raw);
   return Number.isNaN(d.getTime()) ? raw : d.toLocaleString();
+}
+
+const EXPIRING_SOON_DAYS = 14;
+
+function daysUntilExpiry(raw: string | null): number | null {
+  if (!raw) return null;
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return null;
+  return Math.ceil((d.getTime() - Date.now()) / (24 * 60 * 60 * 1000));
 }
 
 function errorText(err: unknown, fallback: string): string {
@@ -220,11 +233,18 @@ export const Agents: React.FC = () => {
   };
 
   const handleRotate = async (agent: AgentRow) => {
-    const label = agent.token_state === 'active' ? 'Rotate' : 'Reissue';
-    if (
-      agent.token_state === 'active' &&
-      !window.confirm(`Rotate token for ${agent.username}?\n\nThe current token and any active WebSocket session will be disconnected immediately.`)
-    ) {
+    const renewMode = showExpiry;
+    const label = renewMode
+      ? agent.token_state === 'revoked'
+        ? 'Reissue'
+        : 'Renew'
+      : agent.token_state === 'active'
+        ? 'Rotate'
+        : 'Reissue';
+    const confirmMsg = renewMode
+      ? `Renew token for ${agent.username}?\n\nA new ${maxDays ?? 90}-day token will be issued. The current token, active WebSocket sessions, and owner-vouched devices will be invalidated immediately, and the bot's owner will need to vouch for it again.`
+      : `Rotate token for ${agent.username}?\n\nThe current token and any active WebSocket session will be disconnected immediately.`;
+    if (agent.token_state === 'active' && !window.confirm(confirmMsg)) {
       return;
     }
     setBusyId(agent.id);
@@ -237,7 +257,11 @@ export const Agents: React.FC = () => {
       if (!res.ok) throw new Error(await errorMessage(res, `Could not ${label.toLowerCase()} token`));
       const rotated = parseAgentTokenReveal(await res.json());
       setRevealed(rotated);
-      setActionNotice(`Issued a new token for ${rotated.agent.username}. Copy it below now.`);
+      setActionNotice(
+        renewMode
+          ? `Renewed token for ${rotated.agent.username}. Copy it below now; its owner must vouch for the bot's devices again before it can read encrypted rooms.`
+          : `Issued a new token for ${rotated.agent.username}. Copy it below now.`,
+      );
       await load();
     } catch (err) {
       setActionError(errorText(err, `Could not ${label.toLowerCase()} token`));
@@ -293,6 +317,8 @@ export const Agents: React.FC = () => {
 
   const agents = data?.agents ?? [];
   const idleDays = data?.idle_days ?? 90;
+  const maxDays = data?.max_days ?? null;
+  const showExpiry = maxDays !== null || agents.some((a) => a.expires_at !== null);
   const runtimeKeys = revealed ? Object.keys(revealed.configs) : [];
   const activeRuntime = runtimeKeys.includes(selectedRuntime) ? selectedRuntime : runtimeKeys[0] ?? '';
 
@@ -319,8 +345,10 @@ export const Agents: React.FC = () => {
 
       <p className="dr-hint">
         Create native bot accounts that connect over HTTPS and WebSockets with a bearer token. Invite a bot into any channel
-        from Room Details &rarr; Members. Tokens expire automatically after {idleDays} days without use, or immediately if the
-        owning user is deactivated.
+        from Room Details &rarr; Members.{' '}
+        {maxDays !== null
+          ? `Tokens expire after ${maxDays} days (or ${idleDays} days without use), or immediately if the owning user is deactivated. Renew a token before it expires to issue a new one.`
+          : `Tokens expire automatically after ${idleDays} days without use, or immediately if the owning user is deactivated.`}
       </p>
 
       {loadError && (
@@ -361,7 +389,10 @@ export const Agents: React.FC = () => {
           </div>
           <div className="dr-alert dr-alert-warn" role="status">
             <AlertCircle size={16} aria-hidden="true" />
-            <span>Copy this token now. {names.chat} stores only its hash and cannot display it again.</span>
+            <span>
+              Copy this token now. {names.chat} stores only its hash and cannot display it again.
+              {revealed.agent.expires_at ? ` Expires ${formatWhen(revealed.agent.expires_at)}.` : ''}
+            </span>
           </div>
           <div className="dr-row" style={{ alignItems: 'center' }}>
             <code
@@ -495,6 +526,7 @@ export const Agents: React.FC = () => {
                 <th>Bot</th>
                 <th>Owner</th>
                 <th>Status</th>
+                {showExpiry && <th>Expires</th>}
                 <th>Last active</th>
                 <th>Actions</th>
               </tr>
@@ -504,6 +536,14 @@ export const Agents: React.FC = () => {
                 const badge = STATE_BADGE[a.token_state];
                 const isBusy = busyId === a.id;
                 const ownerInactive = a.owner.status !== 'active';
+                const daysLeft = a.token_state === 'active' ? daysUntilExpiry(a.expires_at) : null;
+                const rotateLabel = showExpiry
+                  ? a.token_state === 'revoked'
+                    ? 'Reissue'
+                    : 'Renew'
+                  : a.token_state === 'active'
+                    ? 'Rotate'
+                    : 'Reissue';
                 return (
                   <tr key={a.id}>
                     <td>
@@ -520,6 +560,27 @@ export const Agents: React.FC = () => {
                     <td>
                       <span className={badge.className}>{badge.label}</span>
                     </td>
+                    {showExpiry && (
+                      <td>
+                        {a.token_state === 'expired' ? (
+                          <>
+                            <div className="dr-mono">{a.expires_at ? formatWhen(a.expires_at) : 'Expired'}</div>
+                            <div className="dr-hint">Expired — renew to issue a new token</div>
+                          </>
+                        ) : a.token_state === 'active' && a.expires_at ? (
+                          <>
+                            <div className="dr-mono">{formatWhen(a.expires_at)}</div>
+                            {daysLeft !== null && daysLeft <= EXPIRING_SOON_DAYS && (
+                              <span className="badge badge-warn">
+                                {daysLeft <= 0 ? 'Expired' : daysLeft <= 1 ? 'Expires in <1 day' : `Expires in ${daysLeft} days`}
+                              </span>
+                            )}
+                          </>
+                        ) : (
+                          <span className="dr-hint">—</span>
+                        )}
+                      </td>
+                    )}
                     <td className="dr-mono">{formatWhen(a.last_used_at)}</td>
                     <td>
                       <div className="dr-actions">
@@ -530,7 +591,7 @@ export const Agents: React.FC = () => {
                           onClick={() => void handleRotate(a)}
                         >
                           <KeyRound size={13} aria-hidden="true" />
-                          <span>{a.token_state === 'active' ? 'Rotate' : 'Reissue'}</span>
+                          <span>{rotateLabel}</span>
                         </button>
                         {a.token_state === 'active' && (
                           <button

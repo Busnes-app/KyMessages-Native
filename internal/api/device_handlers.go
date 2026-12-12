@@ -39,7 +39,7 @@ func (s *Server) handlePairInit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := s.pairing.InitPairing(r.Context(), user, sess.CreatedAt, sess.SSOSession)
+	res, err := s.pairing.InitPairingWithCeiling(r.Context(), user, sess.CreatedAt, sess.EffectiveHardExpiry(), sess.SSOSession)
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, "Failed to initialize pairing")
 		return
@@ -83,6 +83,11 @@ func (s *Server) handlePairVerify(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, "Pairing failed")
 		return
 	}
+	if pairing.UserID != "" && s.config.Tenancy.IsMultiTenant() && pairing.ParentHardExpiresAt.IsZero() {
+		// Refuse legacy pending pairings with no recorded parent deadline rather than guessing.
+		s.writeError(w, http.StatusBadRequest, devices.ErrPairingNotFound.Error())
+		return
+	}
 	_ = s.store.Audit().LogAudit(r.Context(), &store.AuditRecord{
 		UserID:    user.ID,
 		Action:    "device.paired",
@@ -94,11 +99,18 @@ func (s *Server) handlePairVerify(w http.ResponseWriter, r *http.Request) {
 	// Issue session token for the mobile device if pairing had user
 	var sessionToken string
 	if pairing.UserID != "" {
-		// Pairing verifies no credentials, so the new session is only as fresh as its parent.
-		_, rawToken, err := s.sessions.IssueDerivedSession(r.Context(), w, r, user, pairing.AuthenticatedAt, pairing.SSOSession)
-		if err == nil {
-			sessionToken = rawToken
+		// Pairing verifies no credentials, so the new session is only as fresh as its parent
+		// and never outlives its parent's absolute hosted deadline.
+		_, rawToken, err := s.sessions.IssueDerivedSession(r.Context(), w, r, user, pairing.AuthenticatedAt, pairing.ParentHardExpiresAt, pairing.SSOSession)
+		if err != nil {
+			if errors.Is(err, store.ErrSessionExpired) {
+				s.writeAuthError(w, err)
+				return
+			}
+			s.writeError(w, http.StatusInternalServerError, "Failed to issue paired session")
+			return
 		}
+		sessionToken = rawToken
 	}
 
 	s.writeJSON(w, http.StatusOK, map[string]any{

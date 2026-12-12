@@ -36,6 +36,7 @@ export class FakeKeyServer {
   /** Each bot's owner (the agents table) and the list the owner signed (E4). */
   readonly botOwners = new Map<string, string>();
   readonly botLists = new Map<string, BotDeviceList>();
+  readonly botEpochs = new Map<string, { owner_id: string; version: number; epoch: number }>();
   /** The backup's session cap, as the server's E2EEBackupMaxSessions. */
   backupCap = 2000;
   private nextMail = 1;
@@ -115,14 +116,22 @@ export class FakeKeyServer {
           if (m) master_keys[u] = { version: m.version, master_key: m.master_key, self_signature: m.self_signature, ...(m.device_list ? { device_list: structuredClone(m.device_list) } : {}) };
         }
         const bot_devices: Record<string, BotDeviceList> = {};
+        const bot_epochs: Record<string, number> = {};
         for (const u of userIds) {
           const l = this.botLists.get(u);
           const owner = l && this.masters.get(l.owner_id);
-          if (!l || owner?.version !== l.version) continue;
-          bot_devices[u] = structuredClone(l);
-          master_keys[l.owner_id] = { version: owner.version, master_key: owner.master_key, self_signature: owner.self_signature, ...(owner.device_list ? { device_list: structuredClone(owner.device_list) } : {}) };
+          if (l && owner?.version === l.version) {
+            bot_devices[u] = structuredClone(l);
+            master_keys[l.owner_id] = { version: owner.version, master_key: owner.master_key, self_signature: owner.self_signature, ...(owner.device_list ? { device_list: structuredClone(owner.device_list) } : {}) };
+            continue;
+          }
+          const ep = this.botEpochs.get(u);
+          const epOwner = ep && this.masters.get(ep.owner_id);
+          if (ep && ep.owner_id === userId && epOwner?.version === ep.version && ep.epoch > 0) {
+            bot_epochs[u] = ep.epoch;
+          }
         }
-        return { tenant_id: TENANT, devices, master_keys, bot_devices };
+        return { tenant_id: TENANT, devices, master_keys, bot_devices, ...(Object.keys(bot_epochs).length > 0 ? { bot_epochs } : {}) };
       },
       getMaster: async () => {
         const m = this.masters.get(userId);
@@ -280,9 +289,11 @@ export class FakeKeyServer {
         if (!m || m.version !== b.version) throw new Conflict('409');
         if (!pqc.verifyBotDevices(m.master_key, TENANT, userId, b.version, botId, b.epoch, b.devices, b.signature)) throw new Error('The bot device list is not validly signed');
         const cur = this.botLists.get(botId);
+        const floor = !cur ? this.botEpochs.get(botId) : undefined;
         // As the server: expected 0 also replaces a list another owner identity signed.
-        const stale = cur && (cur.owner_id !== userId || cur.version !== b.version);
-        if (((stale && b.expected_epoch === 0) ? 0 : cur?.epoch ?? 0) !== b.expected_epoch || b.epoch <= b.expected_epoch) throw new Conflict('409');
+        const stale = (cur && (cur.owner_id !== userId || cur.version !== b.version)) || (floor && (floor.owner_id !== userId || floor.version !== b.version));
+        const curEpoch = cur?.epoch ?? floor?.epoch ?? 0;
+        if (((stale && b.expected_epoch === 0) ? 0 : curEpoch) !== b.expected_epoch || b.epoch <= b.expected_epoch) throw new Conflict('409');
         // As the server: a new or changed entry must be an upload; one kept unchanged need not.
         const same = (x: BotDevice, y: BotDevice) => x.device_id === y.device_id && x.curve25519 === y.curve25519 && x.ed25519 === y.ed25519;
         for (const d of b.devices) {
@@ -291,6 +302,7 @@ export class FakeKeyServer {
           // E7: an entry's X-Wing key is the one the bot uploaded; none is a client from before E7.
           if (!up || !same(up, d) || (d.xwing_key !== undefined && d.xwing_key !== up.xwing_key)) throw new Error('400 The bot has no such device');
         }
+        this.botEpochs.delete(botId);
         this.botLists.set(botId, { owner_id: userId, version: b.version, epoch: b.epoch, devices: structuredClone(b.devices), signature: b.signature });
       },
     };

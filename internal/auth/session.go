@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/config"
@@ -38,8 +39,45 @@ var ErrOrgInactive = errors.New("organization is suspended or inactive")
 type SessionManager struct {
 	store  store.Store
 	config config.SecurityConfig
+	hosted bool
 	// orgActive, set in multi mode only, refuses every credential of an org that stopped serving.
 	orgActive func(ctx context.Context, orgID string) (bool, error)
+	clockFn   atomic.Pointer[func() time.Time]
+}
+
+// EnableHostedCeilings enforces hosted multi-tenant session and bot token ceilings.
+func (sm *SessionManager) EnableHostedCeilings() {
+	sm.hosted = true
+	sm.config = sm.config.EffectiveForTenancy(config.TenancyConfig{Mode: config.TenancyMulti})
+}
+
+// SetClock overrides the wall clock used for session issuance and expiry (tests only). Pass nil to reset.
+func (sm *SessionManager) SetClock(fn func() time.Time) {
+	if fn == nil {
+		sm.clockFn.Store(nil)
+		return
+	}
+	sm.clockFn.Store(&fn)
+}
+
+func (sm *SessionManager) now() time.Time {
+	if fn := sm.clockFn.Load(); fn != nil && *fn != nil {
+		return (*fn)().UTC()
+	}
+	return time.Now().UTC()
+}
+
+// EffectiveAgentExpiry returns the absolute expiry deadline for a bot token in hosted mode.
+// When ExpiresAt is unset (e.g. a row created without an explicit expiry), it falls back to
+// CreatedAt + HostedAgentTokenMaxTTL.
+func EffectiveAgentExpiry(a *store.Agent) time.Time {
+	if a == nil {
+		return time.Time{}
+	}
+	if a.ExpiresAt != nil && !a.ExpiresAt.IsZero() {
+		return a.ExpiresAt.UTC()
+	}
+	return a.CreatedAt.UTC().Add(config.HostedAgentTokenMaxTTL)
 }
 
 // SetOrgCheck makes authentication refuse a user or bot whose org is not active (multi mode).
@@ -69,27 +107,78 @@ func NewSessionManager(st store.Store, cfg config.SecurityConfig) *SessionManage
 // IssueSession creates an active session for credentials verified just now and writes the
 // HttpOnly cookie + CSRF token.
 func (sm *SessionManager) IssueSession(ctx context.Context, w http.ResponseWriter, r *http.Request, user *store.User) (*store.Session, string, error) {
-	return sm.IssueDerivedSession(ctx, w, r, user, time.Now().UTC())
+	return sm.IssueFreshSession(ctx, w, r, user, sm.now())
 }
 
-// IssueDerivedSession issues a session whose credentials were verified at authenticatedAt,
-// for a session minted from another one (device pairing) without a fresh sign-in.
-func (sm *SessionManager) IssueDerivedSession(ctx context.Context, w http.ResponseWriter, r *http.Request, user *store.User, authenticatedAt time.Time, binding ...store.SSOSession) (*store.Session, string, error) {
+// IssueFreshSession creates a browser session from a fresh sign-in (local password or OIDC
+// callback), keeping CreatedAt pinned to authenticatedAt for step-up checks while granting a
+// full hosted session lifetime from issuance.
+func (sm *SessionManager) IssueFreshSession(ctx context.Context, w http.ResponseWriter, r *http.Request, user *store.User, authenticatedAt time.Time, binding ...store.SSOSession) (*store.Session, string, error) {
+	return sm.issueWebSession(ctx, w, r, user, authenticatedAt, time.Time{}, binding...)
+}
+
+// IssueDerivedSession issues a session derived from an existing parent session (such as device
+// pairing or in-session TOTP enablement) without a fresh sign-in. In hosted mode, the child
+// session's hard deadline and cookie lifetime are capped to the earlier of parentHardExpiresAt
+// and the configured maximum so pairing can never extend the absolute ceiling.
+func (sm *SessionManager) IssueDerivedSession(ctx context.Context, w http.ResponseWriter, r *http.Request, user *store.User, authenticatedAt, parentHardExpiresAt time.Time, binding ...store.SSOSession) (*store.Session, string, error) {
+	if sm.hosted && parentHardExpiresAt.IsZero() {
+		return nil, "", store.ErrSessionExpired
+	}
+	return sm.issueWebSession(ctx, w, r, user, authenticatedAt, parentHardExpiresAt, binding...)
+}
+
+func (sm *SessionManager) issueWebSession(ctx context.Context, w http.ResponseWriter, r *http.Request, user *store.User, authenticatedAt, parentHardExpiresAt time.Time, binding ...store.SSOSession) (*store.Session, string, error) {
 	rawToken := crypto.RandomHex(32)
 	tokenHash := crypto.SHA256Hex([]byte(rawToken))
-
-	ttl := sm.config.SessionTTL
-	if ttl <= 0 {
-		ttl = 7 * 24 * time.Hour
-	}
+	now := sm.now()
 
 	sess := &store.Session{
-		TokenHash: tokenHash,
-		UserID:    user.ID,
-		UserAgent: r.UserAgent(),
-		IPAddress: ClientIP(r, sm.config.TrustedProxies),
-		CreatedAt: authenticatedAt,
-		ExpiresAt: time.Now().UTC().Add(ttl),
+		TokenHash:   tokenHash,
+		UserID:      user.ID,
+		UserAgent:   r.UserAgent(),
+		IPAddress:   ClientIP(r, sm.config.TrustedProxies),
+		CreatedAt:   authenticatedAt,
+		SessionKind: store.SessionKindWeb,
+	}
+
+	var cookieExpires time.Time
+	var cookieMaxAge int
+	if sm.hosted {
+		eff := sm.config.EffectiveForTenancy(config.TenancyConfig{Mode: config.TenancyMulti})
+		absTTL := eff.SessionTTL
+		idleTTL := eff.SessionIdleTTL
+		hardExpires := now.Add(absTTL)
+		if !parentHardExpiresAt.IsZero() {
+			p := parentHardExpiresAt.UTC()
+			if !now.Before(p) {
+				return nil, "", store.ErrSessionExpired
+			}
+			if p.Before(hardExpires) {
+				hardExpires = p
+			}
+		}
+		lastActive := now
+		sess.HardExpiresAt = hardExpires
+		sess.IdleTTL = idleTTL
+		sess.ExpiresAt = now.Add(idleTTL)
+		if sess.ExpiresAt.After(hardExpires) {
+			sess.ExpiresAt = hardExpires
+		}
+		sess.LastActiveAt = &lastActive
+		cookieExpires = hardExpires
+		remSecs := int(hardExpires.Sub(now) / time.Second)
+		if remSecs < 1 {
+			remSecs = 1
+		}
+		cookieMaxAge = remSecs
+	} else {
+		ttl := sm.config.SessionTTL
+		if ttl <= 0 {
+			ttl = config.SingleTenantSessionTTL
+		}
+		sess.ExpiresAt = now.Add(ttl)
+		cookieExpires = sess.ExpiresAt
 	}
 
 	if len(binding) > 0 {
@@ -104,7 +193,8 @@ func (sm *SessionManager) IssueDerivedSession(ctx context.Context, w http.Respon
 		Name:     CookieName(SessionCookieName, sm.config),
 		Value:    rawToken,
 		Path:     "/",
-		Expires:  sess.ExpiresAt,
+		Expires:  cookieExpires,
+		MaxAge:   cookieMaxAge,
 		HttpOnly: true,
 		Secure:   sm.config.CookieSecure,
 		SameSite: http.SameSiteLaxMode,
@@ -117,7 +207,8 @@ func (sm *SessionManager) IssueDerivedSession(ctx context.Context, w http.Respon
 		Name:     CookieName(CSRFCookieName, sm.config),
 		Value:    csrfToken,
 		Path:     "/",
-		Expires:  sess.ExpiresAt,
+		Expires:  cookieExpires,
+		MaxAge:   cookieMaxAge,
 		HttpOnly: false, // Read by JS to put into X-CSRF-Token header
 		Secure:   sm.config.CookieSecure,
 		SameSite: http.SameSiteLaxMode,
@@ -132,19 +223,37 @@ func (sm *SessionManager) IssueDerivedSession(ctx context.Context, w http.Respon
 func (sm *SessionManager) IssueNativeSession(ctx context.Context, r *http.Request, user *store.User, authenticatedAt time.Time, binding ...store.SSOSession) (*store.Session, string, error) {
 	rawToken := NativeTokenPrefix + crypto.RandomHex(32)
 	tokenHash := crypto.SHA256Hex([]byte(rawToken))
-
-	ttl := sm.config.SessionTTL
-	if ttl <= 0 {
-		ttl = 7 * 24 * time.Hour
-	}
+	now := sm.now()
 
 	sess := &store.Session{
-		TokenHash: tokenHash,
-		UserID:    user.ID,
-		UserAgent: r.UserAgent(),
-		IPAddress: ClientIP(r, sm.config.TrustedProxies),
-		CreatedAt: authenticatedAt,
-		ExpiresAt: time.Now().UTC().Add(ttl),
+		TokenHash:   tokenHash,
+		UserID:      user.ID,
+		UserAgent:   r.UserAgent(),
+		IPAddress:   ClientIP(r, sm.config.TrustedProxies),
+		CreatedAt:   authenticatedAt,
+		SessionKind: store.SessionKindNative,
+	}
+
+	if sm.hosted {
+		eff := sm.config.EffectiveForTenancy(config.TenancyConfig{Mode: config.TenancyMulti})
+		absTTL := eff.NativeSessionTTL
+		idleTTL := eff.NativeSessionIdleTTL
+		hardExpires := now.Add(absTTL)
+		sess.HardExpiresAt = hardExpires
+		sess.IdleTTL = idleTTL
+		if idleTTL > 0 && idleTTL < absTTL {
+			sess.ExpiresAt = now.Add(idleTTL)
+			lastActive := now
+			sess.LastActiveAt = &lastActive
+		} else {
+			sess.ExpiresAt = hardExpires
+		}
+	} else {
+		ttl := sm.config.SessionTTL
+		if ttl <= 0 {
+			ttl = config.SingleTenantSessionTTL
+		}
+		sess.ExpiresAt = now.Add(ttl)
 	}
 	if len(binding) > 0 {
 		sess.SSOSession = binding[0]
@@ -226,6 +335,91 @@ func (sm *SessionManager) AuthenticateRequest(r *http.Request) (*store.User, *st
 	if user.MustChangePassword && !((r.Method == http.MethodGet && r.URL.Path == "/api/auth/me") || (r.Method == http.MethodPost && (r.URL.Path == "/api/auth/change-password" || r.URL.Path == "/api/auth/logout"))) {
 		return nil, nil, ErrPasswordChangeRequired
 	}
+
+	now := sm.now()
+	isNative := fromBearer && strings.HasPrefix(rawToken, NativeTokenPrefix)
+	if sm.hosted && sess.HardExpiresAt.IsZero() {
+		eff := sm.config.EffectiveForTenancy(config.TenancyConfig{Mode: config.TenancyMulti})
+		if isNative {
+			absTTL := eff.NativeSessionTTL
+			idleTTL := eff.NativeSessionIdleTTL
+			if idleTTL > 0 && sess.LastActiveAt != nil && !now.Before(sess.LastActiveAt.UTC().Add(idleTTL)) {
+				_ = sm.store.Sessions().ExpireSessionToken(r.Context(), tokenHash)
+				return nil, nil, store.ErrSessionExpired
+			}
+			hardExpires := sess.ExpiresAt.UTC()
+			if c := now.Add(absTTL); c.Before(hardExpires) {
+				hardExpires = c
+			}
+			if !now.Before(hardExpires) {
+				_ = sm.store.Sessions().ExpireSessionToken(r.Context(), tokenHash)
+				return nil, nil, store.ErrSessionExpired
+			}
+			idleExpires := hardExpires
+			if idleTTL > 0 && idleTTL < absTTL {
+				if c := now.Add(idleTTL); c.Before(idleExpires) {
+					idleExpires = c
+				}
+			}
+			if err := sm.store.Sessions().ClampSessionCeiling(r.Context(), tokenHash, idleExpires, hardExpires, now, idleTTL, store.SessionKindNative); err != nil {
+				return nil, nil, err
+			}
+			sess.ExpiresAt = idleExpires
+			sess.HardExpiresAt = hardExpires
+			sess.IdleTTL = idleTTL
+			sess.SessionKind = store.SessionKindNative
+			t := now
+			sess.LastActiveAt = &t
+			return user, sess, nil
+		}
+		absTTL := eff.SessionTTL
+		idleTTL := eff.SessionIdleTTL
+		if sess.LastActiveAt != nil && !now.Before(sess.LastActiveAt.UTC().Add(idleTTL)) {
+			_ = sm.store.Sessions().ExpireSessionToken(r.Context(), tokenHash)
+			return nil, nil, store.ErrSessionExpired
+		}
+		hardExpires := now.Add(absTTL)
+		if sess.LastActiveAt != nil {
+			if c := sess.LastActiveAt.UTC().Add(absTTL); c.Before(hardExpires) {
+				hardExpires = c
+			}
+		}
+		if sess.ExpiresAt.UTC().Before(hardExpires) {
+			hardExpires = sess.ExpiresAt.UTC()
+		}
+		if !now.Before(hardExpires) {
+			_ = sm.store.Sessions().ExpireSessionToken(r.Context(), tokenHash)
+			return nil, nil, store.ErrSessionExpired
+		}
+		idleExpires := now.Add(idleTTL)
+		if idleExpires.After(hardExpires) {
+			idleExpires = hardExpires
+		}
+		if err := sm.store.Sessions().ClampSessionCeiling(r.Context(), tokenHash, idleExpires, hardExpires, now, idleTTL, store.SessionKindWeb); err != nil {
+			return nil, nil, err
+		}
+		sess.ExpiresAt = idleExpires
+		sess.HardExpiresAt = hardExpires
+		sess.IdleTTL = idleTTL
+		sess.SessionKind = store.SessionKindWeb
+		t := now
+		sess.LastActiveAt = &t
+		return user, sess, nil
+	}
+	if sess.IdleTTL > 0 {
+		newExpires := now.Add(sess.IdleTTL)
+		if !sess.HardExpiresAt.IsZero() && newExpires.After(sess.HardExpiresAt) {
+			newExpires = sess.HardExpiresAt
+		}
+		if newExpires.After(sess.ExpiresAt) {
+			if err := sm.store.Sessions().TouchSession(r.Context(), tokenHash, newExpires, now); err != nil {
+				return nil, nil, err
+			}
+			sess.ExpiresAt = newExpires
+			t := now
+			sess.LastActiveAt = &t
+		}
+	}
 	return user, sess, nil
 }
 
@@ -250,7 +444,13 @@ func (sm *SessionManager) authenticateAgent(ctx context.Context, rawToken string
 	if err := errors.Join(sm.orgRefusal(ctx, botUser), sm.orgRefusal(ctx, owner)); err != nil {
 		return nil, nil, err
 	}
-	now := time.Now().UTC()
+	now := sm.now()
+	if sm.hosted {
+		exp := EffectiveAgentExpiry(agent)
+		if !now.Before(exp) {
+			return nil, nil, store.ErrAgentTokenExpired
+		}
+	}
 	if agent.LastUsedAt == nil || now.Sub(*agent.LastUsedAt) >= 5*time.Minute {
 		_ = sm.store.Agents().TouchAgentLastUsed(ctx, agent.ID, now)
 	}

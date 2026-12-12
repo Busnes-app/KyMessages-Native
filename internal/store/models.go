@@ -37,6 +37,13 @@ type SSOSession struct {
 	Generation int64  `json:"-"`
 }
 
+// Session kinds distinguish browser cookie sessions from native Bearer sessions.
+// Pre-migration rows have an empty SessionKind until first authenticated use.
+const (
+	SessionKindWeb    = "web"
+	SessionKindNative = "native"
+)
+
 type Session struct {
 	SSOSession
 	// KeyringState is what the callback recorded about the keyring handoff: 0 none, 1 expected
@@ -50,6 +57,23 @@ type Session struct {
 	// so a session derived by pairing carries its parent's time, never a fresh one.
 	CreatedAt time.Time `json:"created_at"`
 	ExpiresAt time.Time `json:"expires_at"`
+	// HardExpiresAt is the non-sliding absolute cap for hosted sessions (zero when fixed/single-tenant).
+	HardExpiresAt time.Time `json:"-"`
+	// IdleTTL is the sliding idle window for hosted sessions (zero when non-sliding).
+	IdleTTL time.Duration `json:"-"`
+	// LastActiveAt records the most recent authenticated request (or migration baseline) for sliding sessions.
+	LastActiveAt *time.Time `json:"-"`
+	// SessionKind records SessionKindWeb or SessionKindNative (empty for pre-migration rows).
+	SessionKind string `json:"-"`
+}
+
+// EffectiveHardExpiry returns the session's non-sliding absolute ceiling: HardExpiresAt
+// when set on a hosted session, otherwise ExpiresAt.
+func (s *Session) EffectiveHardExpiry() time.Time {
+	if !s.HardExpiresAt.IsZero() {
+		return s.HardExpiresAt.UTC()
+	}
+	return s.ExpiresAt.UTC()
 }
 
 type MFAChallenge struct {
@@ -72,7 +96,10 @@ type DevicePairing struct {
 	CreatedAt  time.Time `json:"created_at"`
 	// AuthenticatedAt is the initiating session's credential time, inherited by the paired session.
 	AuthenticatedAt time.Time `json:"-"`
-	ExpiresAt       time.Time `json:"expires_at"`
+	// ParentHardExpiresAt carries the initiating session's absolute hard deadline so a paired
+	// child session can never outlive its parent's hosted ceiling.
+	ParentHardExpiresAt time.Time `json:"-"`
+	ExpiresAt           time.Time `json:"expires_at"`
 }
 
 // Group represents a SCIM/RBAC user group.
@@ -114,14 +141,16 @@ const (
 // and owned by an active human user (OwnerUserID). Its bearer token (kybot_<hex>) is shown once
 // at creation/rotation; only its SHA-256 hex digest is persisted in TokenHash.
 type Agent struct {
-	ID          string     `json:"id"`
-	UserID      string     `json:"user_id"`
-	Username    string     `json:"username"`
-	DisplayName string     `json:"display_name"`
-	OwnerUserID string     `json:"owner_user_id"`
-	TokenHash   string     `json:"-"`
-	TokenState  string     `json:"token_state"`
-	LastUsedAt  *time.Time `json:"last_used_at,omitempty"`
-	CreatedBy   string     `json:"created_by"`
-	CreatedAt   time.Time  `json:"created_at"`
+	ID            string     `json:"id"`
+	UserID        string     `json:"user_id"`
+	Username      string     `json:"username"`
+	DisplayName   string     `json:"display_name"`
+	OwnerUserID   string     `json:"owner_user_id"`
+	TokenHash     string     `json:"-"`
+	TokenState    string     `json:"token_state"`
+	TokenRevision int64      `json:"-"`
+	LastUsedAt    *time.Time `json:"last_used_at,omitempty"`
+	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
+	CreatedBy     string     `json:"created_by"`
+	CreatedAt     time.Time  `json:"created_at"`
 }

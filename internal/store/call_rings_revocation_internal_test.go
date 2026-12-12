@@ -23,6 +23,17 @@ var ringRevocationPaths = map[string]func(f *ringFix, sess string) error{
 		f.exec(`UPDATE sessions SET expires_at = ? WHERE token_hash = ?`, time.Now().UTC().Add(-time.Second), sess)
 		return f.s.Sessions().CleanExpiredSessions(f.ctx)
 	},
+	"hard ceiling at sign-in check": func(f *ringFix, sess string) error {
+		f.exec(`UPDATE sessions SET hard_expires_at = ? WHERE token_hash = ?`, time.Now().UTC().Add(-time.Second), sess)
+		if _, err := f.s.Sessions().GetSession(f.ctx, sess); !errors.Is(err, ErrSessionExpired) {
+			return errors.Join(errors.New("not expired"), err)
+		}
+		return nil
+	},
+	"hard ceiling swept": func(f *ringFix, sess string) error {
+		f.exec(`UPDATE sessions SET hard_expires_at = ? WHERE token_hash = ?`, time.Now().UTC().Add(-time.Second), sess)
+		return f.s.Sessions().CleanExpiredSessions(f.ctx)
+	},
 	"deleteGrants": func(f *ringFix, _ string) error { return f.s.Sessions().DeleteUserSessions(f.ctx, "usr_b") },
 	"ApplySSOLogout": func(f *ringFix, _ string) error {
 		f.exec(`UPDATE users SET sso_provider = 'kyidentity', sso_subject = 'sub-b' WHERE id = 'usr_b'`)
