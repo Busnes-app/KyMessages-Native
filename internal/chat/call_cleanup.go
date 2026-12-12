@@ -31,10 +31,16 @@ func (m *CallManager) DrainCleanup(ctx context.Context, tenantID, userID string)
 		var failed []error
 		for _, e := range pending {
 			if m.routing == nil && e.PeerID != "" {
-				// Single-tenant calls share one LiveKit room across surviving members:
-				// evict the revoked participant without terminating members' ongoing media.
+				// Single-tenant participant departure: evict the departed participant
+				// without terminating surviving members' ongoing media.
 				err = m.livekit.RemoveParticipant(ctx, e.LiveKitRoom, e.PeerID)
 			} else {
+				if m.routing == nil {
+					if err = m.prepareSingleRoomRetirement(ctx, e.TenantID, e.LiveKitRoom); err != nil {
+						failed = append(failed, err)
+						continue
+					}
+				}
 				// Revocation retires the old media epoch, not only one current connection.
 				err = m.livekit.DeleteRoom(ctx, e.LiveKitRoom)
 			}

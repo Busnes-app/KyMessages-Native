@@ -467,25 +467,20 @@ func (m *CallManager) RevokeTenantGuests(ctx context.Context, tenantID string) e
 		return errors.Join(errs...)
 	}
 
-	pendingRooms, err := m.pendingRetiredRooms(ctx, tenantID)
-	if err != nil {
-		return err
-	}
-
 	var roomIDs []string
 	m.mu.Lock()
 	for roomID, c := range m.calls {
 		if c.session.TenantID != tenantID {
 			continue
 		}
-		if hasGuest(c.peers) || c.hadGuest || c.pendingRotation || pendingRooms[c.session.LiveKitRoom] {
+		if hasGuest(c.peers) || c.hadGuest || c.pendingRotation {
 			roomIDs = append(roomIDs, roomID)
 		}
 	}
 	m.mu.Unlock()
 	var errs []error
 	for _, roomID := range roomIDs {
-		if err := m.revokeRoomGuestsSingle(ctx, roomID, pendingRooms); err != nil {
+		if err := m.revokeRoomGuestsSingle(ctx, roomID, ""); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -502,21 +497,17 @@ func (m *CallManager) DrainPendingGuestCleanup(ctx context.Context, tenantID str
 		tenantID = store.DefaultTenantID
 	}
 	if m.routing == nil {
-		pendingRooms, err := m.pendingRetiredRooms(ctx, tenantID)
-		if err != nil {
-			return err
-		}
 		var roomIDs []string
 		m.mu.Lock()
 		for roomID, c := range m.calls {
-			if c.session.TenantID == tenantID && (c.pendingRotation || pendingRooms[c.session.LiveKitRoom]) {
+			if c.session.TenantID == tenantID && c.pendingRotation {
 				roomIDs = append(roomIDs, roomID)
 			}
 		}
 		m.mu.Unlock()
 		var errs []error
 		for _, roomID := range roomIDs {
-			if err := m.revokeRoomGuestsSingle(ctx, roomID, pendingRooms); err != nil {
+			if err := m.revokeRoomGuestsSingle(ctx, roomID, ""); err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -527,51 +518,54 @@ func (m *CallManager) DrainPendingGuestCleanup(ctx context.Context, tenantID str
 	return m.DrainCleanup(ctx, tenantID, "")
 }
 
-func (m *CallManager) pendingRetiredRooms(ctx context.Context, tenantID string) (map[string]bool, error) {
-	if m.chatStore == nil {
-		return nil, nil
+// prepareSingleRoomRetirement rotates and migrates surviving members of any live
+// single-tenant call still holding livekitRoom (or awaiting replacement setup) before
+// DrainCleanup deletes that LiveKit room, independent of pending queue size.
+func (m *CallManager) prepareSingleRoomRetirement(ctx context.Context, tenantID, livekitRoom string) error {
+	if livekitRoom == "" {
+		return nil
 	}
-	pending, err := m.chatStore.PendingCallEvictions(ctx, tenantID, "", 200)
-	if err != nil {
-		return nil, err
-	}
-	if len(pending) == 0 {
-		return nil, nil
-	}
-	rooms := make(map[string]bool, len(pending))
-	for _, e := range pending {
-		if e.PeerID == "" && e.LiveKitRoom != "" {
-			rooms[e.LiveKitRoom] = true
+	var roomIDs []string
+	m.mu.Lock()
+	for roomID, c := range m.calls {
+		if c.session.TenantID == tenantID && (c.session.LiveKitRoom == livekitRoom || c.pendingRotation) {
+			roomIDs = append(roomIDs, roomID)
 		}
 	}
-	return rooms, nil
+	m.mu.Unlock()
+	var errs []error
+	for _, roomID := range roomIDs {
+		if err := m.revokeRoomGuestsSingle(ctx, roomID, livekitRoom); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // revokeRoomGuestsSingle removes every guest from a single-tenant call. If the call holds
 // a LiveKit room, it durably queues full room retirement (so cached 15-minute guest JWTs
 // cannot reconnect), rotates the media epoch/room for surviving internal members, creates
 // the replacement room, and migrates surviving members only once replacement setup succeeds.
-func (m *CallManager) revokeRoomGuestsSingle(ctx context.Context, roomID string, pendingRooms map[string]bool) error {
+func (m *CallManager) revokeRoomGuestsSingle(ctx context.Context, roomID, retireRoom string) error {
 	var queuedRoom string
 	for {
 		m.mu.Lock()
 		c := m.calls[roomID]
-		if c == nil || (!hasGuest(c.peers) && !c.hadGuest && !c.pendingRotation && !pendingRooms[c.session.LiveKitRoom]) {
+		matchedRetire := c != nil && retireRoom != "" && c.session.LiveKitRoom == retireRoom
+		if c == nil || (!matchedRetire && !hasGuest(c.peers) && !c.hadGuest && !c.pendingRotation) {
 			m.mu.Unlock()
 			return nil
 		}
 		oldRoom := c.session.LiveKitRoom
 		tenantID := c.session.TenantID
-		if !c.pendingRotation && oldRoom != "" && m.livekit != nil && queuedRoom != oldRoom && !pendingRooms[oldRoom] {
+		if !matchedRetire && !c.pendingRotation && oldRoom != "" && m.livekit != nil && queuedRoom != oldRoom {
 			m.mu.Unlock()
 			if m.chatStore != nil {
 				if err := m.chatStore.QueueCallEviction(ctx, store.CallEviction{
 					TenantID:    tenantID,
 					LiveKitRoom: oldRoom,
 				}); err != nil {
-					if delErr := m.livekit.DeleteRoom(ctx, oldRoom); delErr != nil {
-						return errors.Join(err, delErr)
-					}
+					return err
 				}
 			}
 			queuedRoom = oldRoom
