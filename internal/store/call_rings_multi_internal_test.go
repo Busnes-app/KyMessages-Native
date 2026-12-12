@@ -97,6 +97,26 @@ func TestRingMultiCreateWithFirstSeatAndJoinAnswers(t *testing.T) {
 	}
 }
 
+// Multi mode admits only role=user members to calls (calls/join and PutCallSeat), so an
+// org admin is never rung there, and a ring whose target became one is cancelled unsent.
+func TestRingMultiNeverRingsAdmins(t *testing.T) {
+	t.Parallel()
+	f, l := newMultiRingFix(t, "usr_a", "usr_b", "usr_m")
+	f.exec(`UPDATE users SET role = 'admin' WHERE id = 'usr_m'`)
+	b := f.device("usr_b")
+	f.device("usr_m")
+	cs, seat := f.ownedCall(l)
+	f.must(f.s.Chat().CreateOwnedCallSessionRinging(f.ctx, cs, seat, false))
+	f.call = cs
+	if n := f.count(`SELECT COUNT(*) FROM call_rings`); n != 1 || f.count(`SELECT COUNT(*) FROM call_rings WHERE target_user_id = 'usr_m'`) != 0 {
+		t.Fatalf("rings %d, admin rung", n)
+	}
+	f.exec(`UPDATE users SET role = 'admin' WHERE id = 'usr_b'`)
+	if got := f.sendAllDB(); len(deliveredTo(got, WakeKindRing)) != 0 || f.state(b) != RingCancelled {
+		t.Fatalf("admin target sent %d, state %s", len(deliveredTo(got, WakeKindRing)), f.state(b))
+	}
+}
+
 func TestRingMultiAbortedStartLeavesNoRows(t *testing.T) {
 	t.Parallel()
 	f, l := newMultiRingFix(t, "usr_a", "usr_b")

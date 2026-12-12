@@ -205,7 +205,9 @@ Calls, as kypost-android does.
 
 0. **Only a member starts rings.**
    - "Human member" here and below means a `users.role` of `user` or `admin` (owner, 11 Dec
-     2026): bots, guests and export-only sessions never ring and are never rung.
+     2026): bots, guests and export-only sessions never ring and are never rung. In multi
+     mode calls admit only `user` (org admins are kept apart from member features), so
+     there only `user` rings or is rung: no account is rung that could not answer.
    - The first seat must belong to an authenticated, active, non-bot human member of the
      room, with an authoritative `caller_tenant_id` (the member's own org).
    - A call started by a guest (the `calls/guest/{token}` or `/api/meet/{token}` paths), a bot

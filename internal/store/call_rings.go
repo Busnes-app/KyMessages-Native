@@ -74,6 +74,17 @@ var (
 var userOrgActiveSQL = `(u.org_id = '' OR EXISTS (SELECT 1 FROM tenants t WHERE t.id = u.org_id AND t.status = 'active' AND ` +
 	directoryReady("t") + ` AND NOT EXISTS (SELECT 1 FROM tenant_pending_revocations p WHERE p.tenant_id = t.id)))`
 
+// ringRoleSQL is who may call or be rung: the accounts that can hold a seat. Single mode
+// (seats set) seats users and admins; multi mode (nil seats: routed calls) seats only
+// role=user, as calls/join and PutCallSeat admit, so it never rings an account that
+// could not answer.
+func ringRoleSQL(seats RingSeats) string {
+	if seats == nil {
+		return `u.role = 'user'`
+	}
+	return `u.role IN ('user', 'admin')`
+}
+
 const userTenantSQL = `CASE WHEN u.org_id = '' THEN '` + DefaultTenantID + `' ELSE u.org_id END`
 
 // RingSeats answers whether userID (with sessionHash, or any session when "") holds a seat
@@ -200,11 +211,12 @@ func (s *SQLStore) generationActiveTx(ctx context.Context, tx *sql.Tx, r *ringRo
 			AND n.ended_at IS NULL AND n.id <> c.id AND n.started_at >= c.started_at)`, r.gen, r.roomTenant, r.roomID)
 }
 
-// targetMemberTx: still an active role=user member of the room in its own org, not muted.
-func (s *SQLStore) targetMemberTx(ctx context.Context, tx *sql.Tx, r *ringRow) (bool, error) {
+// targetMemberTx: still an active member of the room in its own org who can hold a seat
+// (ringRoleSQL), not muted.
+func (s *SQLStore) targetMemberTx(ctx context.Context, tx *sql.Tx, r *ringRow, seats RingSeats) (bool, error) {
 	return s.existsTx(ctx, tx, `SELECT 1 FROM room_members m JOIN users u ON u.id = m.user_id
 		WHERE m.tenant_id = ? AND m.room_id = ? AND m.user_id = ? AND m.notify_mode <> 'mute'
-		AND u.status = 'active' AND u.role IN ('user', 'admin') AND NOT u.must_change_password AND `+userTenantSQL+` = ?`,
+		AND u.status = 'active' AND `+ringRoleSQL(seats)+` AND NOT u.must_change_password AND `+userTenantSQL+` = ?`,
 		r.roomTenant, r.roomID, r.target, r.targetTenant)
 }
 
@@ -271,7 +283,7 @@ func (s *SQLStore) ringVerdict(ctx context.Context, tx *sql.Tx, r *ringRow, seat
 			joined, err := s.seatedTx(ctx, tx, seats, r.gen, r.target, "")
 			return !joined, err
 		},
-		func() (bool, error) { return s.targetMemberTx(ctx, tx, r) },
+		func() (bool, error) { return s.targetMemberTx(ctx, tx, r, seats) },
 	} {
 		if ok, err := check(); err != nil || !ok {
 			return RingCancelled, err

@@ -63,7 +63,7 @@ func (s *SQLStore) createRingsTx(ctx context.Context, tx *sql.Tx, cs *CallSessio
 	}
 	var callerOrg string
 	err := tx.QueryRowContext(ctx, s.rebind(`SELECT u.org_id FROM users u JOIN room_members m ON m.user_id = u.id
-		WHERE u.id = ? AND m.tenant_id = ? AND m.room_id = ? AND u.status = 'active' AND u.role IN ('user', 'admin')
+		WHERE u.id = ? AND m.tenant_id = ? AND m.room_id = ? AND u.status = 'active' AND `+ringRoleSQL(seats)+`
 		AND NOT u.must_change_password AND `+userOrgActiveSQL), callerID, roomTenant, cs.RoomID).Scan(&callerOrg)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
@@ -108,7 +108,7 @@ func (s *SQLStore) createRingsTx(ctx context.Context, tx *sql.Tx, cs *CallSessio
 		JOIN native_push_targets t ON t.user_id = u.id
 		JOIN sessions s ON s.token_hash = t.session_token_hash AND s.user_id = u.id
 		WHERE m.tenant_id = ? AND m.room_id = ? AND m.user_id <> ? AND m.notify_mode <> 'mute'
-		AND u.status = 'active' AND u.role IN ('user', 'admin') AND NOT u.must_change_password AND `+userOrgActiveSQL+`
+		AND u.status = 'active' AND `+ringRoleSQL(seats)+` AND NOT u.must_change_password AND `+userOrgActiveSQL+`
 		AND NOT EXISTS (SELECT 1 FROM session_revocations v WHERE v.token_hash = s.token_hash)
 		AND NOT EXISTS (SELECT 1 FROM call_rings r WHERE r.call_generation = ? AND r.target_user_id = u.id)
 		ORDER BY u.id, t.last_ok_at DESC, t.id DESC`), roomTenant, cs.RoomID, callerID, cs.ID)
