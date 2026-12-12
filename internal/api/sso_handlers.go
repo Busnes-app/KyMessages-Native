@@ -378,6 +378,9 @@ func (s *Server) handleKyIdentitySyncWebhook(w http.ResponseWriter, r *http.Requ
 		// Received and explained: KyIdentity fences a 500 as an uncertain write.
 		s.writeError(w, http.StatusConflict, err.Error())
 		return
+	case errors.Is(err, sso.ErrSyncStaffOrgProtected):
+		s.writeError(w, http.StatusForbidden, err.Error())
+		return
 	case err != nil:
 		s.writeError(w, http.StatusInternalServerError, "Directory update failed")
 		return

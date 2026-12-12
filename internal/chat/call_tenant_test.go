@@ -271,16 +271,22 @@ func TestGuestCheckFollowsOrgStatus(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	lobby := NewLobbyManager(nil, nil)
-	now := time.Now().UTC()
-	s, err := lobby.Knock(ctx, &store.MeetingGuest{ID: "gst", MeetingID: "mtg", GuestKey: "k"},
-		&store.Meeting{ID: "mtg", TenantID: "org-a", RoomID: "rm"},
-		[]store.MeetingWindow{{StartsAt: now.Add(-time.Minute).UnixMilli(), EndsAt: now.Add(time.Hour).UnixMilli()}}, "g")
+	st := openChatTestStore(t)
+	if _, err := st.Chat().EnsureTenant(ctx, "org-a"); err != nil {
+		t.Fatal(err)
+	}
+	m, err := st.Chat().UpsertMeeting(ctx, store.UpsertMeetingParams{ID: "mtg", TenantID: "org-a", OrganizerSub: "host"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	invite := sharedInviteFixture(t, st, m.Meeting, "k")
+	s, err := lobby.Knock(ctx, invite, m.Meeting, nil, "g")
 	if err != nil {
 		t.Fatal(err)
 	}
 	status := map[string]bool{"org-a": true}
 	var lookupErr error
-	check := lobby.GuestCheck(func(_ context.Context, tenantID string) (bool, error) { return status[tenantID], lookupErr })
+	check := lobby.GuestCheck(func(_ context.Context, tenantID string) (bool, error) { return status[tenantID], lookupErr }, st.Chat())
 	if !check(s.GuestID) {
 		t.Fatal("guest of an active org refused")
 	}
@@ -291,7 +297,14 @@ func TestGuestCheckFollowsOrgStatus(t *testing.T) {
 	if check(s.GuestID) {
 		t.Fatal("guest of an inactive org accepted")
 	}
+	if _, ok := lobby.GetBySecret(s.SessionSecret); ok {
+		t.Fatal("inactive guest retained its session")
+	}
 	status["org-a"] = true
+	s, err = lobby.Knock(ctx, invite, m.Meeting, nil, "g")
+	if err != nil {
+		t.Fatal(err)
+	}
 	lookupErr = errors.New("database unavailable")
 	if check(s.GuestID) {
 		t.Fatal("a lookup error kept the guest open")

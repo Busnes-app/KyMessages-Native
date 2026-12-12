@@ -472,7 +472,397 @@ func (c *chatStore) CreateMeetingGuest(ctx context.Context, g *MeetingGuest) err
 		VALUES (?, ?, ?, ?, ?, NULL, ?)`),
 		g.ID, normalizeTenant(g.TenantID), g.MeetingID, g.GuestKey, g.TokenHash, g.CreatedAt,
 	)
-	return err
+	return uniqueError(err)
+}
+
+// CreateMeetingGuestCapped atomically checks that the meeting is open and holds fewer
+// than maxActive unrevoked guest links before inserting g.
+func (c *chatStore) CreateMeetingGuestCapped(ctx context.Context, g *MeetingGuest, maxActive int) error {
+	tenantID := normalizeTenant(g.TenantID)
+	if g.ID == "" {
+		g.ID = "gst_" + uuid.Must(uuid.NewV7()).String()
+	}
+	if g.CreatedAt == 0 {
+		g.CreatedAt = nowMilli()
+	}
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if c.store.driver == "postgres" {
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext('kymessages:meeting:' || current_schema() || ':' || $1), hashtext($2))`, tenantID, g.MeetingID); err != nil {
+			return err
+		}
+	}
+	// Invitations may be issued in advance, including between recurrences.
+	var closedAt, lastEnd sql.NullInt64
+	if err := tx.QueryRowContext(ctx, c.store.rebind(`
+		SELECT m.closed_at, (SELECT MAX(w.ends_at) FROM meeting_windows w
+			WHERE w.tenant_id = m.tenant_id AND w.meeting_id = m.id)
+		FROM meetings m WHERE m.tenant_id = ? AND m.id = ?`), tenantID, g.MeetingID).Scan(&closedAt, &lastEnd); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if closedAt.Valid {
+		return ErrRoomClosed
+	}
+	if lastEnd.Valid && lastEnd.Int64 < nowMilli() {
+		return ErrMeetingExpired
+	}
+	if maxActive > 0 {
+		var active int
+		if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT COUNT(*) FROM meeting_guests WHERE tenant_id = ? AND meeting_id = ? AND revoked_at IS NULL`), tenantID, g.MeetingID).Scan(&active); err != nil {
+			return err
+		}
+		if active >= maxActive {
+			return ErrMeetingGuestLimitReached
+		}
+	}
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`
+		INSERT INTO meeting_guests (id, tenant_id, meeting_id, guest_key, token_hash, revoked_at, created_at)
+		VALUES (?, ?, ?, ?, ?, NULL, ?)`),
+		g.ID, tenantID, g.MeetingID, g.GuestKey, g.TokenHash, g.CreatedAt,
+	); err != nil {
+		return uniqueError(err)
+	}
+	return tx.Commit()
+}
+
+// EnsureChannelMeetingGuest atomically attaches a new guest link to a channel's single
+// ad-hoc guest meeting (identified by p.MeetingID). If no meeting exists yet, or it was
+// closed, or its bounded window has already elapsed, it creates/reopens that one meeting
+// with a fresh window and revokes any expired/previous links so old links are never revived.
+func (c *chatStore) EnsureChannelMeetingGuest(ctx context.Context, p ChannelMeetingGuestParams) (*ChannelMeetingGuestResult, error) {
+	tenantID := normalizeTenant(p.TenantID)
+	now := p.NowMs
+	if now == 0 {
+		now = nowMilli()
+	}
+	if p.Guest.ID == "" {
+		p.Guest.ID = "gst_" + uuid.Must(uuid.NewV7()).String()
+	}
+	if p.Guest.CreatedAt == 0 {
+		p.Guest.CreatedAt = now
+	}
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if c.store.driver == "postgres" {
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext('kymessages:meeting:' || current_schema() || ':' || $1), hashtext($2))`, tenantID, p.MeetingID); err != nil {
+			return nil, err
+		}
+	}
+
+	// Serialize the membership check and the derived grant with channel removal.
+	source := `SELECT id FROM rooms WHERE tenant_id = ? AND id = ? AND kind = 'channel' AND closed_at IS NULL`
+	if c.store.driver == "postgres" {
+		source += " FOR UPDATE"
+	}
+	var sourceID string
+	if err := tx.QueryRowContext(ctx, c.store.rebind(source), tenantID, p.SourceRoomID).Scan(&sourceID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	var member int
+	if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT 1 FROM room_members WHERE tenant_id=? AND room_id=? AND user_id=?`),
+		tenantID, sourceID, p.OrganizerID).Scan(&member); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+
+	var m Meeting
+	var boundSource sql.NullString
+	var closedAt sql.NullInt64
+	err = tx.QueryRowContext(ctx, c.store.rebind(`
+		SELECT id, tenant_id, room_id, organizer_sub, title, closed_at, updated_at, source_room_id
+		FROM meetings WHERE tenant_id = ? AND id = ?`), tenantID, p.MeetingID,
+	).Scan(&m.ID, &m.TenantID, &m.RoomID, &m.OrganizerSub, &m.Title, &closedAt, &m.UpdatedAt, &boundSource)
+
+	res := &ChannelMeetingGuestResult{}
+	needsOwner := false
+	needResetWindow := false
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		needsOwner = true
+		roomID := "rm_" + uuid.Must(uuid.NewV7()).String()
+		if _, err := tx.ExecContext(ctx, c.store.rebind(`
+			INSERT INTO rooms (id, tenant_id, kind, dm_pair_key, name, topic, is_private, last_seq, created_by, created_at)
+			VALUES (?, ?, ?, NULL, ?, '', 1, 0, ?, ?)`),
+			roomID, tenantID, RoomKindMeeting, p.Title, p.OrganizerID, now,
+		); err != nil {
+			return nil, err
+		}
+		if _, err := tx.ExecContext(ctx, c.store.rebind(`
+			INSERT INTO meetings (id, tenant_id, room_id, organizer_sub, title, closed_at, updated_at, source_room_id)
+			VALUES (?, ?, ?, ?, ?, NULL, ?, ?)`),
+			p.MeetingID, tenantID, roomID, p.OrganizerID, p.Title, now, sourceID,
+		); err != nil {
+			return nil, err
+		}
+		m = Meeting{ID: p.MeetingID, TenantID: tenantID, RoomID: roomID, OrganizerSub: p.OrganizerID, Title: p.Title, UpdatedAt: now}
+		needResetWindow = true
+	case err != nil:
+		return nil, err
+	case boundSource.String != sourceID:
+		return nil, ErrNotFound
+	default:
+		if closedAt.Valid {
+			needResetWindow = true
+		} else {
+			var inWindow int
+			if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT COUNT(*) FROM meeting_windows WHERE tenant_id = ? AND meeting_id = ? AND starts_at <= ? AND ends_at >= ?`), tenantID, p.MeetingID, now, now).Scan(&inWindow); err != nil {
+				return nil, err
+			}
+			if inWindow == 0 {
+				needResetWindow = true
+			}
+		}
+	}
+
+	if needResetWindow {
+		if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE meetings SET closed_at = NULL, updated_at = ? WHERE tenant_id = ? AND id = ?`), now, tenantID, p.MeetingID); err != nil {
+			return nil, err
+		}
+		if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE rooms SET closed_at = NULL WHERE tenant_id = ? AND id = ?`), tenantID, m.RoomID); err != nil {
+			return nil, err
+		}
+		m.ClosedAt = nil
+		m.UpdatedAt = now
+		// Revoke any unrevoked previous links before replacing the window so expired links are never revived.
+		rRows, err := tx.QueryContext(ctx, c.store.rebind(`UPDATE meeting_guests SET revoked_at = ? WHERE tenant_id = ? AND meeting_id = ? AND revoked_at IS NULL RETURNING guest_key`), now, tenantID, p.MeetingID)
+		if err != nil {
+			return nil, err
+		}
+		for rRows.Next() {
+			var gk string
+			if err := rRows.Scan(&gk); err != nil {
+				rRows.Close()
+				return nil, err
+			}
+			res.RevokedGuestKeys = append(res.RevokedGuestKeys, gk)
+		}
+		if err := errors.Join(rRows.Err(), rRows.Close()); err != nil {
+			return nil, err
+		}
+		if tenantID != DefaultTenantID && len(res.RevokedGuestKeys) > 0 {
+			sRows, err := tx.QueryContext(ctx, c.store.rebind(`DELETE FROM meeting_guest_sessions WHERE tenant_id = ? AND meeting_id = ? RETURNING guest_id`), tenantID, p.MeetingID)
+			if err != nil {
+				return nil, err
+			}
+			for sRows.Next() {
+				var gid string
+				if err := sRows.Scan(&gid); err != nil {
+					sRows.Close()
+					return nil, err
+				}
+				res.RevokedGuestIDs = append(res.RevokedGuestIDs, gid)
+			}
+			if err := errors.Join(sRows.Err(), sRows.Close()); err != nil {
+				return nil, err
+			}
+			for _, gid := range res.RevokedGuestIDs {
+				if err := queueCallSeatsTx(ctx, c.store, tx, `call_seats.tenant_id=? AND call_seats.user_id=?`, tenantID, gid); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if _, err := tx.ExecContext(ctx, c.store.rebind(`DELETE FROM meeting_windows WHERE tenant_id = ? AND meeting_id = ?`), tenantID, p.MeetingID); err != nil {
+			return nil, err
+		}
+		if _, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO meeting_windows (tenant_id, meeting_id, starts_at, ends_at) VALUES (?, ?, ?, ?)`), tenantID, p.MeetingID, p.Window.StartsAt, p.Window.EndsAt); err != nil {
+			return nil, err
+		}
+		res.ExpiresAt = p.Window.EndsAt
+	} else {
+		var maxEnd sql.NullInt64
+		if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT MAX(ends_at) FROM meeting_windows WHERE tenant_id = ? AND meeting_id = ?`), tenantID, p.MeetingID).Scan(&maxEnd); err != nil {
+			return nil, err
+		}
+		if maxEnd.Valid {
+			res.ExpiresAt = maxEnd.Int64
+		}
+	}
+
+	// When the last moderator has left, the next host takes over, even if already a member.
+	if !needsOwner {
+		var hasModerator bool
+		if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT EXISTS (SELECT 1 FROM room_members
+			WHERE tenant_id=? AND room_id=? AND role IN ('owner','admin'))`), tenantID, m.RoomID).Scan(&hasModerator); err != nil {
+			return nil, err
+		}
+		needsOwner = !hasModerator
+		if needsOwner {
+			if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE meetings SET organizer_sub=? WHERE tenant_id=? AND id=?`),
+				p.OrganizerID, tenantID, p.MeetingID); err != nil {
+				return nil, err
+			}
+			m.OrganizerSub = p.OrganizerID
+		}
+	}
+	memberRole := RoomRoleMember
+	if needsOwner {
+		memberRole = RoomRoleOwner
+	}
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`
+		INSERT INTO room_members (tenant_id, room_id, user_id, role, last_read_seq, notify_mode, joined_at)
+		VALUES (?, ?, ?, ?, 0, 'all', ?)
+		ON CONFLICT (room_id, user_id) DO UPDATE SET role = excluded.role
+		WHERE excluded.role = 'owner'`),
+		tenantID, m.RoomID, p.OrganizerID, memberRole, now,
+	); err != nil {
+		return nil, err
+	}
+
+	if p.MaxActive > 0 {
+		var active int
+		if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT COUNT(*) FROM meeting_guests WHERE tenant_id = ? AND meeting_id = ? AND revoked_at IS NULL`), tenantID, p.MeetingID).Scan(&active); err != nil {
+			return nil, err
+		}
+		if active >= p.MaxActive {
+			return nil, ErrMeetingGuestLimitReached
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`
+		INSERT INTO meeting_guests (id, tenant_id, meeting_id, guest_key, token_hash, revoked_at, created_at)
+		VALUES (?, ?, ?, ?, ?, NULL, ?)`),
+		p.Guest.ID, tenantID, p.MeetingID, p.Guest.GuestKey, p.Guest.TokenHash, p.Guest.CreatedAt,
+	); err != nil {
+		return nil, uniqueError(err)
+	}
+
+	room, err := scanRoom(tx.QueryRowContext(ctx, c.store.rebind(`
+		SELECT id, tenant_id, kind, dm_pair_key, name, topic, is_private, last_seq, closed_at, created_by, created_at
+		FROM rooms WHERE tenant_id = ? AND id = ?`), tenantID, m.RoomID))
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	res.Meeting = &m
+	res.Room = room
+	return res, nil
+}
+
+// RevokeMeetingGuest revokes one guest link by guestKey, removes any shared guest sessions
+// for it, and queues call seat cleanup for those guests in multi mode.
+func (c *chatStore) RevokeMeetingGuest(ctx context.Context, tenantID, meetingID, guestKey string) ([]string, error) {
+	tenantID = normalizeTenant(tenantID)
+	now := nowMilli()
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var existingID string
+	if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT id FROM meeting_guests WHERE tenant_id = ? AND meeting_id = ? AND guest_key = ?`), tenantID, meetingID, guestKey).Scan(&existingID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE meeting_guests SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?`), now, existingID); err != nil {
+		return nil, err
+	}
+	var revokedGuestIDs []string
+	if tenantID != DefaultTenantID {
+		rows, err := tx.QueryContext(ctx, c.store.rebind(`DELETE FROM meeting_guest_sessions WHERE tenant_id = ? AND meeting_id = ? AND guest_key = ? RETURNING guest_id`), tenantID, meetingID, guestKey)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var gid string
+			if err := rows.Scan(&gid); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			revokedGuestIDs = append(revokedGuestIDs, gid)
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return nil, err
+		}
+		for _, gid := range revokedGuestIDs {
+			if err := queueCallSeatsTx(ctx, c.store, tx, `call_seats.tenant_id=? AND call_seats.user_id=?`, tenantID, gid); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return revokedGuestIDs, nil
+}
+
+// RevokeAllMeetingGuests revokes every active guest link for meetingID, removing any shared
+// guest sessions and queueing call seat cleanup in multi mode.
+func (c *chatStore) RevokeAllMeetingGuests(ctx context.Context, tenantID, meetingID string) ([]string, []string, error) {
+	tenantID = normalizeTenant(tenantID)
+	now := nowMilli()
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var exists int
+	if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT 1 FROM meetings WHERE tenant_id = ? AND id = ?`), tenantID, meetingID).Scan(&exists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil, ErrNotFound
+		}
+		return nil, nil, err
+	}
+	kRows, err := tx.QueryContext(ctx, c.store.rebind(`UPDATE meeting_guests SET revoked_at = ? WHERE tenant_id = ? AND meeting_id = ? AND revoked_at IS NULL RETURNING guest_key`), now, tenantID, meetingID)
+	if err != nil {
+		return nil, nil, err
+	}
+	var revokedKeys []string
+	for kRows.Next() {
+		var gk string
+		if err := kRows.Scan(&gk); err != nil {
+			kRows.Close()
+			return nil, nil, err
+		}
+		revokedKeys = append(revokedKeys, gk)
+	}
+	if err := errors.Join(kRows.Err(), kRows.Close()); err != nil {
+		return nil, nil, err
+	}
+	var revokedGuestIDs []string
+	if tenantID != DefaultTenantID {
+		sRows, err := tx.QueryContext(ctx, c.store.rebind(`DELETE FROM meeting_guest_sessions WHERE tenant_id = ? AND meeting_id = ? RETURNING guest_id`), tenantID, meetingID)
+		if err != nil {
+			return nil, nil, err
+		}
+		for sRows.Next() {
+			var gid string
+			if err := sRows.Scan(&gid); err != nil {
+				sRows.Close()
+				return nil, nil, err
+			}
+			revokedGuestIDs = append(revokedGuestIDs, gid)
+		}
+		if err := errors.Join(sRows.Err(), sRows.Close()); err != nil {
+			return nil, nil, err
+		}
+		for _, gid := range revokedGuestIDs {
+			if err := queueCallSeatsTx(ctx, c.store, tx, `call_seats.tenant_id=? AND call_seats.user_id=?`, tenantID, gid); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
+	return revokedKeys, revokedGuestIDs, nil
 }
 
 func (c *chatStore) GetMeetingGuestByTokenHash(ctx context.Context, tokenHash string) (*MeetingGuest, *Meeting, []MeetingWindow, error) {

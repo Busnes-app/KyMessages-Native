@@ -43,8 +43,9 @@ func displayNameFor(u *store.User) string {
 // Per-user chat limits per minute. Rooms covers what reaches other users' room
 // lists: creating rooms and DMs, adding members, renaming, creating webhooks.
 var (
-	chatLimitRooms  = chatLimit{"chat-rooms:", 30}
-	chatLimitWrites = chatLimit{"chat-writes:", 240}
+	chatLimitRooms      = chatLimit{"chat-rooms:", 30}
+	chatLimitWrites     = chatLimit{"chat-writes:", 240}
+	chatLimitGuestLinks = chatLimit{"chat-guest-links:", 10}
 )
 
 type chatLimit struct {
@@ -283,13 +284,25 @@ func (s *Server) handleChatCreateRoom(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, http.StatusBadRequest, "dm_user_id is required for DM rooms")
 			return
 		}
-		if _, err := s.activeChatUser(r.Context(), tenantID, targetID); err != nil {
+		target, err := s.activeChatUser(r.Context(), tenantID, targetID)
+		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				s.writeError(w, http.StatusNotFound, "Target user not found")
 				return
 			}
 			s.writeError(w, http.StatusInternalServerError, "Failed to verify target user")
 			return
+		}
+		if target.Role == "bot" {
+			agent, err := s.store.Agents().GetAgentByUserID(r.Context(), target.ID)
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				s.writeError(w, http.StatusInternalServerError, "Failed to verify bot owner")
+				return
+			}
+			if agent != nil && agent.OwnerUserID != user.ID {
+				s.writeError(w, http.StatusForbidden, "Only a bot's owner can direct-message it")
+				return
+			}
 		}
 		room, created, err := s.store.Chat().GetOrCreateDM(r.Context(), tenantID, user.ID, targetID)
 		if err != nil {
@@ -323,12 +336,15 @@ func (s *Server) handleChatCreateRoom(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		validMembers := make([]string, 0, len(req.MemberIDs))
+		memberSet := map[string]struct{}{user.ID: {}}
+		var pendingBots []string
 		for _, uid := range req.MemberIDs {
 			uid = strings.TrimSpace(uid)
 			if uid == "" || uid == user.ID {
 				continue
 			}
-			if _, err := s.activeChatUser(r.Context(), tenantID, uid); err != nil {
+			u, err := s.activeChatUser(r.Context(), tenantID, uid)
+			if err != nil {
 				if errors.Is(err, store.ErrNotFound) {
 					s.writeError(w, http.StatusBadRequest, "Unknown member user_id")
 					return
@@ -337,6 +353,23 @@ func (s *Server) handleChatCreateRoom(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			validMembers = append(validMembers, uid)
+			memberSet[uid] = struct{}{}
+			if u.Role == "bot" {
+				pendingBots = append(pendingBots, uid)
+			}
+		}
+		for _, botID := range pendingBots {
+			agent, err := s.store.Agents().GetAgentByUserID(r.Context(), botID)
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				s.writeError(w, http.StatusInternalServerError, "Failed to validate bot owner")
+				return
+			}
+			if agent != nil {
+				if _, ok := memberSet[agent.OwnerUserID]; !ok {
+					s.writeError(w, http.StatusBadRequest, "Bot owner must be a member of the room")
+					return
+				}
+			}
 		}
 
 		room := &store.Room{
@@ -520,7 +553,8 @@ func (s *Server) handleChatAddMember(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "role must be member or admin")
 		return
 	}
-	if _, err := s.activeChatUser(r.Context(), tenantID, targetID); err != nil {
+	target, err := s.activeChatUser(r.Context(), tenantID, targetID)
+	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			s.writeError(w, http.StatusNotFound, "Target user not found")
 			return
@@ -528,7 +562,6 @@ func (s *Server) handleChatAddMember(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, "Failed to verify user")
 		return
 	}
-
 	member := &store.RoomMember{
 		TenantID: tenantID,
 		RoomID:   roomID,
@@ -536,6 +569,14 @@ func (s *Server) handleChatAddMember(w http.ResponseWriter, r *http.Request) {
 		Role:     role,
 	}
 	if err := s.store.Chat().AddRoomMember(r.Context(), member); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			if target.Role == "bot" {
+				s.writeError(w, http.StatusBadRequest, "Bot owner must be a member of the room")
+				return
+			}
+			s.writeError(w, http.StatusNotFound, "Room or channel member not found")
+			return
+		}
 		if errors.Is(err, store.ErrAlreadyExists) {
 			s.writeError(w, http.StatusConflict, "User is already a member")
 			return
@@ -583,7 +624,7 @@ func (s *Server) handleChatRemoveMember(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	promoted, err := s.store.Chat().RemoveRoomMember(r.Context(), tenantID, roomID, targetID)
+	changes, err := s.store.Chat().RemoveRoomMemberWithBots(r.Context(), tenantID, roomID, targetID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			s.writeError(w, http.StatusNotFound, "Member not found")
@@ -593,20 +634,20 @@ func (s *Server) handleChatRemoveMember(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if s.calls != nil {
-		s.calls.Leave(r.Context(), roomID, targetID)
-	}
-	_ = s.chatHub.PublishRoom(r.Context(), roomID, chat.Event{
-		Type:   chat.EventRoomMember,
-		RoomID: roomID,
-		Data:   chat.MustMarshalData(chat.RoomMemberDelta{Action: "removed", UserID: targetID}),
-	})
-	if promoted != "" {
-		_ = s.chatHub.PublishRoom(r.Context(), roomID, chat.Event{
-			Type:   chat.EventRoomMember,
-			RoomID: roomID,
-			Data:   chat.MustMarshalData(chat.RoomMemberDelta{Action: "role", UserID: promoted, Role: store.RoomRoleOwner}),
-		})
+	for _, change := range changes {
+		for _, id := range change.RemovedIDs {
+			s.calls.Leave(r.Context(), change.RoomID, id)
+			_ = s.chatHub.PublishRoom(r.Context(), change.RoomID, chat.Event{
+				Type: chat.EventRoomMember, RoomID: change.RoomID,
+				Data: chat.MustMarshalData(chat.RoomMemberDelta{Action: "removed", UserID: id}),
+			})
+		}
+		if change.Promoted != "" {
+			_ = s.chatHub.PublishRoom(r.Context(), change.RoomID, chat.Event{
+				Type: chat.EventRoomMember, RoomID: change.RoomID,
+				Data: chat.MustMarshalData(chat.RoomMemberDelta{Action: "role", UserID: change.Promoted, Role: store.RoomRoleOwner}),
+			})
+		}
 	}
 	s.writeJSON(w, http.StatusOK, map[string]bool{"removed": true})
 }

@@ -36,17 +36,19 @@ var (
 
 // GuestSession tracks one external meeting guest's lobby/room admission state.
 type GuestSession struct {
-	SessionSecret string `json:"-"`
-	GuestID       string `json:"guest_id"`
-	MeetingID     string `json:"meeting_id"`
-	TenantID      string `json:"tenant_id"`
-	RoomID        string `json:"room_id"`
-	GuestKey      string `json:"guest_key"`
-	DisplayName   string `json:"display_name"`
-	Status        string `json:"status"` // "waiting", "admitted", "denied"
-	KnockedAt     int64  `json:"knocked_at"`
-	DecidedBy     string `json:"decided_by,omitempty"`
-	leaveTimer    *time.Timer
+	SessionSecret    string `json:"-"`
+	GuestID          string `json:"guest_id"`
+	MeetingID        string `json:"meeting_id"`
+	TenantID         string `json:"tenant_id"`
+	RoomID           string `json:"room_id"`
+	GuestKey         string `json:"guest_key"`
+	DisplayName      string `json:"display_name"`
+	Status           string `json:"status"` // "waiting", "admitted", "denied"
+	KnockedAt        int64  `json:"knocked_at"`
+	DecidedBy        string `json:"decided_by,omitempty"`
+	AdmittedAfterSeq int64  `json:"-"`
+	inviteHash       string
+	leaveTimer       *time.Timer
 }
 
 // LobbyManager manages external meeting guest waiting rooms, admission, and confined sessions.
@@ -186,6 +188,7 @@ func (l *LobbyManager) Knock(ctx context.Context, guest *store.MeetingGuest, mee
 		TenantID:      meeting.TenantID,
 		RoomID:        meeting.RoomID,
 		GuestKey:      guest.GuestKey,
+		inviteHash:    guest.TokenHash,
 		DisplayName:   displayName,
 		Status:        "waiting",
 		KnockedAt:     nowMs,
@@ -272,6 +275,13 @@ func (l *LobbyManager) ListWaiting(roomID string) []LobbyKnockPayload {
 
 // Decide admits or denies a waiting guest in roomID.
 func (l *LobbyManager) Decide(ctx context.Context, roomID, guestID, actorID string, admit bool) (*GuestSession, error) {
+	return l.DecideAt(ctx, roomID, guestID, actorID, admit, 0)
+}
+
+// DecideAt admits or denies a waiting guest in roomID, recording admittedAfterSeq as
+// the guest's history visibility floor on initial admission in single-replica mode.
+// (Multi mode captures rooms.last_seq atomically in GuestSessionStore.Admit.)
+func (l *LobbyManager) DecideAt(ctx context.Context, roomID, guestID, actorID string, admit bool, admittedAfterSeq int64) (*GuestSession, error) {
 	if l.db != nil {
 		return l.decideShared(ctx, roomID, guestID, actorID, admit)
 	}
@@ -284,6 +294,9 @@ func (l *LobbyManager) Decide(ctx context.Context, roomID, guestID, actorID stri
 	decision := "denied"
 	if admit {
 		decision = "admitted"
+		if s.Status != "admitted" {
+			s.AdmittedAfterSeq = admittedAfterSeq
+		}
 		s.Status = "admitted"
 		s.DecidedBy = actorID
 	} else {
@@ -428,11 +441,9 @@ func (l *LobbyManager) RevokeMeeting(ctx context.Context, roomID string) {
 	}
 }
 
-// GuestCheck returns the hub's guest check: a guest needs its lobby session on this pod and an
-// active org (isActive, read from the primary), so a missed tenant.revoked notification still
-// closes it on the next ping. A lookup error closes it too: a guest is not a member, and an
-// outage must not keep a revoked org's guest connected (Daybreak DB-M6).
-func (l *LobbyManager) GuestCheck(isActive func(ctx context.Context, tenantID string) (bool, error)) func(guestID string) bool {
+// GuestCheck revalidates the original invitation on registration and every
+// ping. Never hold the lobby lock during primary reads or evict a replacement.
+func (l *LobbyManager) GuestCheck(isActive func(ctx context.Context, tenantID string) (bool, error), meetings store.ChatStore) func(guestID string) bool {
 	return func(guestID string) bool {
 		if l.db != nil {
 			return l.guestValidShared(isActive, guestID)
@@ -446,7 +457,26 @@ func (l *LobbyManager) GuestCheck(isActive func(ctx context.Context, tenantID st
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		active, err := isActive(ctx, s.TenantID)
-		return err == nil && active
+		valid := err == nil && active
+		if valid {
+			g, m, windows, err := meetings.GetMeetingGuestByTokenHash(ctx, s.inviteHash)
+			valid = err == nil && g.RevokedAt == nil && g.GuestKey == s.GuestKey &&
+				m.TenantID == s.TenantID && m.ID == s.MeetingID && m.RoomID == s.RoomID &&
+				m.ClosedAt == nil && IsWithinMeetingWindows(l.now(), windows)
+		}
+		l.mu.Lock()
+		if l.byGuestID[guestID] != s {
+			l.mu.Unlock()
+			return false
+		}
+		if !valid {
+			l.deleteSessionLocked(s)
+		}
+		l.mu.Unlock()
+		if !valid {
+			l.evictLiveGuest(ctx, s.RoomID, guestID)
+		}
+		return valid
 	}
 }
 

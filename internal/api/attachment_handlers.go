@@ -706,6 +706,13 @@ func (s *Server) PurgeDeletedOrgs(ctx context.Context, held func() bool) error {
 		return err
 	}
 	for _, id := range ids {
+		if id == store.DefaultTenantID || (s.config.Tenancy.StaffOrgID != "" && id == s.config.Tenancy.StaffOrgID) {
+			_ = s.store.Audit().LogAudit(ctx, &store.AuditRecord{
+				Action:   "tenancy.staff_org_purge_refused",
+				Resource: id,
+			})
+			continue
+		}
 		for {
 			if !held() {
 				return nil

@@ -191,6 +191,10 @@ func (k *KyIdentityClient) applyListedOrg(ctx context.Context, o suitedir.Org) e
 		return nil // never an org of ours
 	}
 	status := listedStatus(o.Status)
+	if status == store.TenantStatusDeleted && k.tenancy.StaffOrgID != "" && o.ID == k.tenancy.StaffOrgID {
+		k.auditSync(ctx, "tenancy.staff_org_delete_refused", o.ID, "")
+		return ErrSyncStaffOrgProtected
+	}
 	if !o.Enabled && status == store.TenantStatusActive {
 		status = store.TenantStatusSuspended
 	}

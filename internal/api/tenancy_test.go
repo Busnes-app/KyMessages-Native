@@ -759,6 +759,10 @@ func TestMultiTenantCrossOrgUserPaths(t *testing.T) {
 			{http.MethodGet, "/api/v1/rooms/" + rm + "/lobby"},
 			{http.MethodPost, "/api/v1/rooms/" + rm + "/lobby/guest_x/admit"},
 			{http.MethodPost, "/api/v1/rooms/" + rm + "/meeting/guest-link"},
+			{http.MethodDelete, "/api/v1/rooms/" + rm + "/meeting/guest-link"},
+			{http.MethodGet, "/api/v1/rooms/" + rm + "/meeting/guest-links"},
+			{http.MethodDelete, "/api/v1/rooms/" + rm + "/meeting/guest-links/invite-x"},
+			{http.MethodPost, "/api/v1/rooms/" + rm + "/meeting/close"},
 		} {
 			body := map[string]any{"name": "x", "topic": "", "mode": "all", "seq": 1, "audio": true}
 			rec := doBearerJSON(t, srv, tc.method, tc.path, carolTok, body, nil)

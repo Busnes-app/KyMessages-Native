@@ -295,6 +295,38 @@ type UpsertMeetingResult struct {
 	RevokedGuestKeys []string
 }
 
+// RoomDeparture describes the membership events to publish after commit.
+type RoomDeparture struct {
+	RoomID     string
+	RemovedIDs []string
+	Promoted   string
+}
+
+// ChannelMeetingGuestParams configures atomic guest-link issuance on a channel's
+// dedicated ad-hoc guest meeting (reusing one meeting room per channel instead of
+// spawning a new room on every call).
+type ChannelMeetingGuestParams struct {
+	SourceRoomID string
+	TenantID     string
+	MeetingID    string
+	OrganizerID  string
+	Title        string
+	Guest        MeetingGuest
+	Window       MeetingWindow
+	MaxActive    int
+	NowMs        int64
+}
+
+// ChannelMeetingGuestResult reports the meeting, room, and any expired keys revoked
+// while issuing a channel guest link.
+type ChannelMeetingGuestResult struct {
+	Meeting          *Meeting
+	Room             *Room
+	RevokedGuestKeys []string
+	RevokedGuestIDs  []string
+	ExpiresAt        int64
+}
+
 // BlobRef names one attachment blob: its org and its key.
 type BlobRef struct {
 	ID         string // the attachment row, where known

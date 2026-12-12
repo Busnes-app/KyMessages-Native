@@ -144,7 +144,7 @@ func (s *Server) handleE2EEUpload(w http.ResponseWriter, r *http.Request) {
 		dev = &store.E2EEDevice{TenantID: tenantID, UserID: user.ID, DeviceID: req.DeviceID, Curve25519: k.Curve25519, Ed25519: k.Ed25519, Signature: k.Signature, XWingKey: k.XWingKey}
 		switch err := s.store.E2EE().UpsertDevice(ctx, dev); {
 		case errors.Is(err, store.ErrE2EEKeyMismatch):
-			s.writeError(w, http.StatusConflict, "This device ID already has other keys")
+			s.writeError(w, http.StatusConflict, "Device keys conflict with an existing device")
 			return
 		case err != nil:
 			s.writeError(w, http.StatusInternalServerError, "Failed to register device")
