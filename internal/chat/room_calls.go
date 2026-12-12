@@ -757,6 +757,5 @@ func (m *CallManager) LeaveCall(ctx context.Context, room, user string) error {
 	if m.routing != nil {
 		return m.leaveOwned(ctx, room, user, "", false)
 	}
-	m.Leave(ctx, room, user)
-	return nil
+	return m.leaveSingle(ctx, room, user, true)
 }

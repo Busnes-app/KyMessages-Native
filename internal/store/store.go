@@ -537,6 +537,7 @@ type ChatStore interface {
 	QueueCallSeatRemoval(ctx context.Context, roomID, userID string) error
 	QueueTenantCallSeatRemoval(ctx context.Context, tenantID string) error
 	QueueCallRoomRemoval(ctx context.Context, tenantID, livekitRoom string) error
+	QueueCallEviction(ctx context.Context, e CallEviction) error
 	PruneCallSeats(ctx context.Context, guestLive time.Duration) error
 	PendingCallEvictions(ctx context.Context, tenantID, userID string, limit int) ([]CallEviction, error)
 	ClearCallEviction(ctx context.Context, e CallEviction) error

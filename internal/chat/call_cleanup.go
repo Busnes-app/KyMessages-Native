@@ -11,21 +11,33 @@ func (m *CallManager) SetCleanupLease(fn func(context.Context) (bool, error)) { 
 // DrainCleanup keeps failed SFU work durable. Targeted erasure/purge drains its complete
 // queue before acknowledging; the leased shared sweep takes one bounded fair batch.
 func (m *CallManager) DrainCleanup(ctx context.Context, tenantID, userID string) error {
+	if m.chatStore == nil {
+		return nil
+	}
 	for {
 		pending, err := m.chatStore.PendingCallEvictions(ctx, tenantID, userID, 200)
 		if err != nil {
 			return err
 		}
 		if len(pending) == 0 {
-			return m.chatStore.ClearPendingBlobDeletes(ctx, nil)
+			if m.routing != nil {
+				return m.chatStore.ClearPendingBlobDeletes(ctx, nil)
+			}
+			return nil
 		}
 		if m.livekit == nil {
 			return ErrSFUUnavailable
 		}
 		var failed []error
 		for _, e := range pending {
-			// Revocation retires the old media epoch, not only one current connection.
-			err = m.livekit.DeleteRoom(ctx, e.LiveKitRoom)
+			if m.routing == nil && e.PeerID != "" {
+				// Single-tenant calls share one LiveKit room across surviving members:
+				// evict the revoked participant without terminating members' ongoing media.
+				err = m.livekit.RemoveParticipant(ctx, e.LiveKitRoom, e.PeerID)
+			} else {
+				// Revocation retires the old media epoch, not only one current connection.
+				err = m.livekit.DeleteRoom(ctx, e.LiveKitRoom)
+			}
 			if err == nil {
 				err = m.chatStore.ClearCallEviction(ctx, e)
 			}
@@ -37,7 +49,10 @@ func (m *CallManager) DrainCleanup(ctx context.Context, tenantID, userID string)
 			return err
 		}
 		if tenantID == "" && userID == "" {
-			return m.chatStore.ClearPendingBlobDeletes(ctx, nil)
+			if m.routing != nil {
+				return m.chatStore.ClearPendingBlobDeletes(ctx, nil)
+			}
+			return nil
 		}
 	}
 }

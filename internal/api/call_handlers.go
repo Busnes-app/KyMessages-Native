@@ -467,6 +467,13 @@ func (s *Server) handleAdminUpdateMediaPolicy(w http.ResponseWriter, r *http.Req
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), mediaPolicyTimeout)
 	defer cancel()
+	if req.AllowMeetingGuests != nil && *req.AllowMeetingGuests {
+		if err := s.calls.DrainCleanup(ctx, tenantID, ""); err != nil {
+			w.Header().Set("Retry-After", "1")
+			s.writeError(w, http.StatusServiceUnavailable, "Guest media eviction is pending; retry")
+			return
+		}
+	}
 	updated, revokedGuestIDs, err := s.store.Chat().UpdateTenantPolicy(
 		ctx,
 		tenantID,
@@ -485,13 +492,20 @@ func (s *Server) handleAdminUpdateMediaPolicy(w http.ResponseWriter, r *http.Req
 		return
 	}
 	if req.AllowMeetingGuests != nil && !*req.AllowMeetingGuests {
-		_ = s.lobby.RevokeTenant(ctx, tenantID)
-		s.calls.RevokeTenantGuests(ctx, tenantID)
-		for _, gid := range revokedGuestIDs {
-			_ = s.chatHub.RevokeUser(ctx, gid)
+		revokeErr := s.calls.RevokeTenantGuests(ctx, tenantID)
+		if err := s.lobby.RevokeTenant(ctx, tenantID); err != nil {
+			revokeErr = errors.Join(revokeErr, err)
 		}
-		if s.config.Tenancy.IsMultiTenant() {
-			_ = s.calls.DrainCleanup(ctx, tenantID, "")
+		for _, gid := range revokedGuestIDs {
+			if err := s.chatHub.RevokeUser(ctx, gid); err != nil {
+				revokeErr = errors.Join(revokeErr, err)
+			}
+		}
+		if revokeErr != nil {
+			s.audit(ctx, user.ID, r, "admin.meeting_guests", "tenant:"+updated.ID, auditFields("eviction_pending"))
+			w.Header().Set("Retry-After", "1")
+			s.writeError(w, http.StatusServiceUnavailable, "Guest media eviction is pending; retry")
+			return
 		}
 	}
 	s.audit(ctx, user.ID, r, "admin.media_policy_updated", "tenant:"+updated.ID, auditFields(

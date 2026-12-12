@@ -426,8 +426,11 @@ func (m *CallManager) RevokeTenant(ctx context.Context, tenantID string) {
 }
 
 // RevokeTenantGuests removes only external guest peers of tenantID from calls on this pod,
-// leaving internal members' calls intact.
-func (m *CallManager) RevokeTenantGuests(ctx context.Context, tenantID string) {
+// leaving internal members' calls intact, and drains any durable SFU evictions for tenantID.
+func (m *CallManager) RevokeTenantGuests(ctx context.Context, tenantID string) error {
+	if tenantID == "" {
+		tenantID = store.DefaultTenantID
+	}
 	type seat struct{ roomID, userID string }
 	var seats []seat
 	m.mu.Lock()
@@ -442,9 +445,29 @@ func (m *CallManager) RevokeTenantGuests(ctx context.Context, tenantID string) {
 		}
 	}
 	m.mu.Unlock()
-	for _, s := range seats {
-		m.Leave(ctx, s.roomID, s.userID)
+	var errs []error
+	if m.routing != nil {
+		for _, s := range seats {
+			if err := m.leaveOwned(ctx, s.roomID, s.userID, "", false); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if len(seats) == 0 || len(errs) == 0 {
+			if err := m.DrainCleanup(ctx, tenantID, ""); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		return errors.Join(errs...)
 	}
+	for _, s := range seats {
+		if err := m.leaveSingle(ctx, s.roomID, s.userID, false); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if err := m.DrainCleanup(ctx, tenantID, ""); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 // SetUserCheck registers the account check ReconcileTenants applies to member peers.
@@ -476,12 +499,21 @@ func (m *CallManager) ReconcileTenants(ctx context.Context) {
 		tenants[c.session.TenantID] = struct{}{}
 	}
 	m.mu.Unlock()
+	var failedEviction bool
 	for tenantID := range tenants {
 		tenant, err := m.chatStore.GetTenant(ctx, tenantID)
 		if err == nil && tenant.Status != store.TenantStatusActive {
 			m.RevokeTenant(ctx, tenantID)
 		} else if err == nil && !tenant.AllowMeetingGuests {
-			m.RevokeTenantGuests(ctx, tenantID)
+			if err := m.RevokeTenantGuests(ctx, tenantID); err != nil {
+				failedEviction = true
+				log.Printf("[CALL] guest SFU eviction remains pending")
+			}
+		}
+	}
+	if !failedEviction && m.livekit != nil && m.chatStore != nil {
+		if err := m.DrainCleanup(ctx, "", ""); err != nil {
+			log.Printf("[CALL] SFU cleanup remains pending")
 		}
 	}
 }
@@ -524,58 +556,118 @@ func (m *CallManager) Leave(ctx context.Context, roomID, userID string) {
 		_ = m.leaveOwned(ctx, roomID, userID, "", false)
 		return
 	}
-	m.mu.Lock()
-	c := m.calls[roomID]
-	if c == nil {
-		m.mu.Unlock()
-		return
-	}
+	_ = m.leaveSingle(ctx, roomID, userID, true)
+}
 
-	var removedPeer *callPeer
-	for pid, p := range c.peers {
-		if p.UserID == userID {
-			removedPeer = p
-			delete(c.peers, pid)
-			break
+// leaveSingle removes userID from a single-tenant call. When the call uses LiveKit, the
+// participant eviction is durably persisted in pending_call_evictions before removing the
+// peer from memory so a LiveKit failure remains retryable (and cleared once confirmed).
+func (m *CallManager) leaveSingle(ctx context.Context, roomID, userID string, drainNow bool) error {
+	var queued *store.CallEviction
+	for {
+		m.mu.Lock()
+		c := m.calls[roomID]
+		if c == nil {
+			m.mu.Unlock()
+			return nil
 		}
-	}
-	if rooms := m.userCalls[userID]; rooms != nil {
-		delete(rooms, roomID)
-		if len(rooms) == 0 {
-			delete(m.userCalls, userID)
-		}
-	}
-	if removedPeer == nil {
-		m.mu.Unlock()
-		return
-	}
 
-	lkRoom := c.session.LiveKitRoom
-	if len(c.peers) == 0 {
-		c.stopStepDownLocked()
-		delete(m.calls, roomID)
-		endPayload := m.buildStateLocked(c, false)
-		sessionID := c.session.ID
+		var target *callPeer
+		for _, p := range c.peers {
+			if p.UserID == userID {
+				target = p
+				break
+			}
+		}
+		if target == nil {
+			if rooms := m.userCalls[userID]; rooms != nil {
+				delete(rooms, roomID)
+				if len(rooms) == 0 {
+					delete(m.userCalls, userID)
+				}
+			}
+			m.mu.Unlock()
+			return nil
+		}
+
+		lkRoom := c.session.LiveKitRoom
 		tenantID := c.session.TenantID
+		peerID := target.PeerID
+		needQueue := lkRoom != "" && m.livekit != nil &&
+			(queued == nil || queued.LiveKitRoom != lkRoom || queued.PeerID != peerID || queued.TenantID != tenantID)
+		if needQueue {
+			m.mu.Unlock()
+			ev := store.CallEviction{
+				TenantID:    tenantID,
+				LiveKitRoom: lkRoom,
+				PeerID:      peerID,
+				UserID:      userID,
+			}
+			if m.chatStore != nil {
+				if err := m.chatStore.QueueCallEviction(ctx, ev); err != nil {
+					if rmErr := m.livekit.RemoveParticipant(ctx, lkRoom, peerID); rmErr != nil {
+						return errors.Join(err, rmErr)
+					}
+					queued = &ev
+					drainNow = false
+					continue
+				}
+			}
+			queued = &ev
+			continue
+		}
+
+		delete(c.peers, peerID)
+		if rooms := m.userCalls[userID]; rooms != nil {
+			delete(rooms, roomID)
+			if len(rooms) == 0 {
+				delete(m.userCalls, userID)
+			}
+		}
+
+		if len(c.peers) == 0 {
+			c.stopStepDownLocked()
+			delete(m.calls, roomID)
+			endPayload := m.buildStateLocked(c, false)
+			sessionID := c.session.ID
+			m.mu.Unlock()
+
+			if m.chatStore != nil {
+				_ = m.chatStore.EndCallSession(ctx, tenantID, sessionID, time.Now().UTC().UnixMilli())
+			}
+			var rmErr error
+			if drainNow && queued != nil {
+				rmErr = m.evictSingleParticipant(ctx, *queued)
+			}
+			m.broadcastState(ctx, roomID, endPayload)
+			return rmErr
+		}
+
+		// Re-evaluate whether SFU can step down to P2P after the hysteresis delay.
+		m.maybeScheduleStepDownLocked(roomID, c)
+		statePayload := m.buildStateLocked(c, true)
 		m.mu.Unlock()
 
-		_ = m.chatStore.EndCallSession(ctx, tenantID, sessionID, time.Now().UTC().UnixMilli())
-		if lkRoom != "" && m.livekit != nil {
-			_ = m.livekit.RemoveParticipant(ctx, lkRoom, removedPeer.PeerID)
+		var rmErr error
+		if drainNow && queued != nil {
+			rmErr = m.evictSingleParticipant(ctx, *queued)
 		}
-		m.broadcastState(ctx, roomID, endPayload)
-		return
+		m.broadcastState(ctx, roomID, statePayload)
+		return rmErr
 	}
+}
 
-	// Re-evaluate whether SFU can step down to P2P after the hysteresis delay.
-	m.maybeScheduleStepDownLocked(roomID, c)
-	statePayload := m.buildStateLocked(c, true)
-	m.mu.Unlock()
-
-	if lkRoom != "" && m.livekit != nil {
-		_ = m.livekit.RemoveParticipant(ctx, lkRoom, removedPeer.PeerID)
+func (m *CallManager) evictSingleParticipant(ctx context.Context, ev store.CallEviction) error {
+	if m.livekit == nil || ev.LiveKitRoom == "" {
+		return nil
 	}
-	m.broadcastState(ctx, roomID, statePayload)
+	if err := m.livekit.RemoveParticipant(ctx, ev.LiveKitRoom, ev.PeerID); err != nil {
+		return err
+	}
+	if m.chatStore != nil {
+		return m.chatStore.ClearCallEviction(ctx, ev)
+	}
+	return nil
 }
 
 // ForceEscalate escalates the active call in roomID to LiveKit SFU (e.g. ICE failure or

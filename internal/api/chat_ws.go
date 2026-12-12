@@ -35,7 +35,7 @@ func (s *Server) RunChatBus(ctx context.Context) error {
 const callReconcileInterval = 30 * time.Second
 
 func (s *Server) reconcileCallsLoop(ctx context.Context) {
-	if s.calls == nil || !s.config.Tenancy.IsMultiTenant() {
+	if s.calls == nil || (!s.config.Tenancy.IsMultiTenant() && !s.calls.SFUAvailable()) {
 		return
 	}
 	t := time.NewTicker(callReconcileInterval)
