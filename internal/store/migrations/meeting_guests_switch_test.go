@@ -39,6 +39,13 @@ func TestMigration79MeetingGuestsDefaultOffForExistingOrgs(t *testing.T) {
 		`INSERT INTO call_seats(room_id,tenant_id,user_id,peer_id,session_hash,livekit_room,media_epoch,call_id) VALUES('rm_def','default','u_human','peer_h','human-sess','lk_pre',2,'call_pre')`,
 		`INSERT INTO call_seats(room_id,tenant_id,user_id,peer_id,session_hash,livekit_room,media_epoch,call_id) VALUES('rm_def','default','guest_pre','peer_g','','lk_pre',2,'call_pre')`,
 		`INSERT INTO meeting_guest_sessions(secret_hash,guest_id,tenant_id,meeting_id,room_id,guest_key,invite_hash,display_name,status,knocked_at,decided_by,seen_at,expires_at) VALUES('sec_pre','guest_pre','default','mtg_def','rm_def','k1','hash_pre_79','Visitor','admitted',1,'u_human',1,9999999999999)`,
+		// Single-tenant pre-upgrade SFU meeting call (no call_seats rows) + internal-only SFU channel call.
+		`INSERT INTO rooms(id,tenant_id,kind,created_by,created_at) VALUES('rm_st_mtg','default','meeting','u_human',1)`,
+		`INSERT INTO meetings(id,tenant_id,room_id,organizer_sub,title,updated_at) VALUES('mtg_st','default','rm_st_mtg','sub-h','Single Mtg',1)`,
+		`INSERT INTO meeting_guests(id,tenant_id,meeting_id,guest_key,token_hash,revoked_at,created_at) VALUES('gst_st_pre','default','mtg_st','k2','hash_st_pre_79',NULL,1)`,
+		`INSERT INTO call_sessions(id,tenant_id,room_id,mode,epoch,livekit_room,started_by,started_at) VALUES('call_st_pre','default','rm_st_mtg','sfu_livekit',1,'lk_st_pre','u_human',1)`,
+		`INSERT INTO rooms(id,tenant_id,kind,created_by,created_at) VALUES('rm_int','default','channel','u_human',1)`,
+		`INSERT INTO call_sessions(id,tenant_id,room_id,mode,epoch,livekit_room,started_by,started_at) VALUES('call_int_pre','default','rm_int','sfu_livekit',1,'lk_int_pre','u_human',1)`,
 	} {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
 			t.Fatalf("seed %s: %v", stmt, err)
@@ -56,12 +63,17 @@ func TestMigration79MeetingGuestsDefaultOffForExistingOrgs(t *testing.T) {
 		}{
 			{`SELECT COUNT(*) FROM tenants WHERE allow_meeting_guests <> 0`, 0},
 			{`SELECT COUNT(*) FROM tenants WHERE id IN ('default', '00000000-0000-4000-8000-0000000000aa') AND allow_meeting_guests = 0`, 2},
-			{`SELECT COUNT(*) FROM meeting_guests WHERE id = 'gst_pre' AND revoked_at IS NOT NULL`, 1},
+			{`SELECT COUNT(*) FROM meeting_guests WHERE id IN ('gst_pre', 'gst_st_pre') AND revoked_at IS NOT NULL`, 2},
 			{`SELECT COUNT(*) FROM meeting_guest_sessions`, 0},
 			{`SELECT COUNT(*) FROM call_seats WHERE session_hash = ''`, 0},
 			{`SELECT COUNT(*) FROM call_seats WHERE user_id = 'u_human' AND session_hash = 'human-sess'`, 1},
 			{`SELECT COUNT(*) FROM pending_call_evictions WHERE tenant_id = 'default' AND livekit_room = 'lk_pre' AND user_id = 'guest_pre'`, 1},
-			{`SELECT COUNT(*) FROM call_sessions WHERE id = 'call_pre' AND epoch > 2 AND livekit_room <> 'lk_pre'`, 1},
+			{`SELECT COUNT(*) FROM pending_call_evictions WHERE tenant_id = 'default' AND livekit_room = 'lk_pre' AND peer_id = ''`, 0},
+			{`SELECT COUNT(*) FROM pending_call_evictions WHERE tenant_id = 'default' AND livekit_room = 'lk_st_pre' AND peer_id = ''`, 1},
+			{`SELECT COUNT(*) FROM pending_call_evictions WHERE tenant_id = 'default' AND livekit_room = 'lk_int_pre'`, 0},
+			{`SELECT COUNT(*) FROM call_sessions WHERE id = 'call_pre' AND epoch = 3 AND livekit_room <> 'lk_pre'`, 1},
+			{`SELECT COUNT(*) FROM call_sessions WHERE id = 'call_st_pre' AND epoch = 2 AND livekit_room <> 'lk_st_pre'`, 1},
+			{`SELECT COUNT(*) FROM call_sessions WHERE id = 'call_int_pre' AND epoch = 1 AND livekit_room = 'lk_int_pre'`, 1},
 		} {
 			var got int
 			if err := db.QueryRowContext(ctx, check.query).Scan(&got); err != nil || got != check.want {

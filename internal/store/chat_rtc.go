@@ -109,9 +109,31 @@ func (c *chatStore) SetTenantAllowMeetingGuests(ctx context.Context, tenantID st
 }
 
 // revokeTenantGuestsTx permanently revokes every active guest invite link of tenantID,
-// queues SFU evictions for guest call seats (session_hash=”), and removes shared guest
-// sessions in the same transaction as turning allow_meeting_guests off.
+// queues SFU room retirements for active meeting calls and guest call seats (session_hash=”),
+// and removes shared guest sessions in the same transaction as turning allow_meeting_guests off.
 func (c *chatStore) revokeTenantGuestsTx(ctx context.Context, tx *sql.Tx, tenantID string, now int64) ([]string, error) {
+	// Queue retirement for single-tenant active SFU calls in meeting rooms with active
+	// guest links (multi-tenant calls with call_seats are handled by queueCallSeatsTx below).
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`
+		INSERT INTO pending_call_evictions(tenant_id, livekit_room, peer_id, user_id)
+		SELECT cs.tenant_id, cs.livekit_room, '', ''
+		FROM call_sessions cs
+		JOIN meetings m ON m.tenant_id = cs.tenant_id AND m.room_id = cs.room_id
+		WHERE cs.tenant_id = ? AND cs.ended_at IS NULL
+		  AND cs.livekit_room IS NOT NULL AND cs.livekit_room <> ''
+		  AND EXISTS (
+		      SELECT 1 FROM meeting_guests mg
+		      WHERE mg.tenant_id = m.tenant_id AND mg.meeting_id = m.id AND mg.revoked_at IS NULL
+		  )
+		  AND NOT EXISTS (
+		      SELECT 1 FROM call_seats s
+		      WHERE s.call_id = cs.id AND s.session_hash = ''
+		  )
+		ON CONFLICT DO NOTHING`),
+		tenantID,
+	); err != nil {
+		return nil, err
+	}
 	if _, err := tx.ExecContext(ctx, c.store.rebind(`
 		UPDATE meeting_guests SET revoked_at = COALESCE(revoked_at, ?)
 		WHERE tenant_id = ? AND revoked_at IS NULL`),

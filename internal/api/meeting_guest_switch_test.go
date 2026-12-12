@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -516,29 +517,20 @@ func TestMeetingGuestSwitchDisableRetriesFailedLiveKitEviction(t *testing.T) {
 		ctx := context.Background()
 
 		var mu sync.Mutex
-		failRemove := true
-		type rmCall struct {
-			Room     string `json:"room"`
-			Identity string `json:"identity"`
-		}
-		var removed []rmCall
+		failDelete := true
+		var createdRooms []string
 		var deletedRooms []string
 
 		lk := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case strings.HasSuffix(r.URL.Path, "/CreateRoom"):
-				_, _ = w.Write([]byte(`{}`))
-			case strings.HasSuffix(r.URL.Path, "/RemoveParticipant"):
-				var in rmCall
+				var in struct {
+					Name string `json:"name"`
+				}
 				_ = json.NewDecoder(r.Body).Decode(&in)
 				mu.Lock()
-				removed = append(removed, in)
-				fail := failRemove
+				createdRooms = append(createdRooms, in.Name)
 				mu.Unlock()
-				if fail {
-					w.WriteHeader(http.StatusServiceUnavailable)
-					return
-				}
 				_, _ = w.Write([]byte(`{}`))
 			case strings.HasSuffix(r.URL.Path, "/DeleteRoom"):
 				var in struct {
@@ -547,7 +539,14 @@ func TestMeetingGuestSwitchDisableRetriesFailedLiveKitEviction(t *testing.T) {
 				_ = json.NewDecoder(r.Body).Decode(&in)
 				mu.Lock()
 				deletedRooms = append(deletedRooms, in.Room)
+				fail := failDelete
 				mu.Unlock()
+				if fail {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				_, _ = w.Write([]byte(`{}`))
+			case strings.HasSuffix(r.URL.Path, "/RemoveParticipant"):
 				_, _ = w.Write([]byte(`{}`))
 			default:
 				w.WriteHeader(http.StatusNotFound)
@@ -622,15 +621,17 @@ func TestMeetingGuestSwitchDisableRetriesFailedLiveKitEviction(t *testing.T) {
 		var guestJoin struct {
 			Mode         string `json:"mode"`
 			PeerID       string `json:"peer_id"`
+			Epoch        int    `json:"epoch"`
 			LiveKitToken string `json:"livekit_token"`
 		}
 		_ = json.Unmarshal(guestJoinRec.Body.Bytes(), &guestJoin)
 		if guestJoin.Mode != store.CallModeSFULiveKit || guestJoin.PeerID == "" || guestJoin.LiveKitToken == "" {
 			t.Fatalf("expected SFU join with peer_id and token, got %s", guestJoinRec.Body.String())
 		}
+		oldRoom, _ := decodeLiveKitTokenRoom(t, guestJoin.LiveKitToken)
 
-		// First disable attempt while LiveKit returns 503 MUST fail closed (503, not 200)
-		// and retain durable pending_call_evictions state.
+		// First disable attempt while LiveKit DeleteRoom returns 503 MUST fail closed (503, not 200)
+		// and retain durable pending_call_evictions state for oldRoom.
 		off1 := setMeetingGuestsSFUPolicy(t, srv, adminTok, "", true, false)
 		if off1.Code != http.StatusServiceUnavailable {
 			t.Fatalf("disable with failing LiveKit = %d %s, want 503", off1.Code, off1.Body.String())
@@ -640,11 +641,11 @@ func TestMeetingGuestSwitchDisableRetriesFailedLiveKitEviction(t *testing.T) {
 		}
 
 		pending, err := st.Chat().PendingCallEvictions(ctx, store.DefaultTenantID, "", 10)
-		if err != nil || len(pending) != 1 || pending[0].PeerID != guestJoin.PeerID || pending[0].UserID != knocked.GuestID {
-			t.Fatalf("expected 1 durable pending eviction for guest peer %s, got %+v err=%v", guestJoin.PeerID, pending, err)
+		if err != nil || len(pending) != 1 || pending[0].LiveKitRoom != oldRoom || pending[0].PeerID != "" {
+			t.Fatalf("expected 1 durable room retirement for %q, got %+v err=%v", oldRoom, pending, err)
 		}
 
-		// Policy is already OFF, link is revoked, guest removed from call state, host stays in call.
+		// Policy is already OFF, link is revoked, guest removed from call state, host stays in rotated call.
 		if rec := goldenWithCookie(srv, http.MethodGet, "/api/meet/"+calTok, nil, ""); rec.Code != http.StatusNotFound {
 			t.Fatalf("guest link after failed LiveKit disable = %d, want 404", rec.Code)
 		}
@@ -656,7 +657,7 @@ func TestMeetingGuestSwitchDisableRetriesFailedLiveKitEviction(t *testing.T) {
 			t.Fatalf("expected eviction_pending audit while LiveKit eviction failed, got %+v err=%v", latest, err)
 		}
 
-		// Re-enabling while LiveKit eviction is still failing must stay refused (503).
+		// Re-enabling while LiveKit retirement is still failing must stay refused (503).
 		if reOn := setMeetingGuestsSFUPolicy(t, srv, adminTok, "", true, true); reOn.Code != http.StatusServiceUnavailable {
 			t.Fatalf("re-enable while LiveKit eviction still failing = %d %s, want 503", reOn.Code, reOn.Body.String())
 		}
@@ -667,7 +668,7 @@ func TestMeetingGuestSwitchDisableRetriesFailedLiveKitEviction(t *testing.T) {
 		// Recover LiveKit and verify retry succeeds even from a fresh server instance
 		// (proving retry state is durable in the database, not in-memory only).
 		mu.Lock()
-		failRemove = false
+		failDelete = false
 		mu.Unlock()
 
 		restarted := api.NewServer(cfg, st)
@@ -680,26 +681,26 @@ func TestMeetingGuestSwitchDisableRetriesFailedLiveKitEviction(t *testing.T) {
 
 		pending, err = st.Chat().PendingCallEvictions(ctx, store.DefaultTenantID, "", 10)
 		if err != nil || len(pending) != 0 {
-			t.Fatalf("pending evictions not cleared after confirmed removal: %+v err=%v", pending, err)
+			t.Fatalf("pending evictions not cleared after confirmed retirement: %+v err=%v", pending, err)
 		}
 		if latest, err := st.Audit().LatestAuditRecord(ctx, "admin.meeting_guests"); err != nil || !strings.Contains(latest.Details, `outcome="disabled"`) {
 			t.Fatalf("expected disabled audit after confirmed eviction, got %+v err=%v", latest, err)
 		}
 
 		mu.Lock()
-		gotRemoved := append([]rmCall(nil), removed...)
+		gotCreated := append([]string(nil), createdRooms...)
 		gotDeleted := append([]string(nil), deletedRooms...)
 		mu.Unlock()
-		if len(gotRemoved) != 3 {
-			t.Fatalf("expected 3 RemoveParticipant calls (initial fail + blocked re-enable + retry success), got %d: %+v", len(gotRemoved), gotRemoved)
+		if len(gotCreated) < 2 || gotCreated[len(gotCreated)-1] == oldRoom {
+			t.Fatalf("expected a rotated LiveKit room != %q to be created for surviving host, got %+v", oldRoom, gotCreated)
 		}
-		for _, c := range gotRemoved {
-			if c.Identity != guestJoin.PeerID || c.Room == "" {
-				t.Fatalf("unexpected RemoveParticipant target %+v, want peer %s", c, guestJoin.PeerID)
+		if len(gotDeleted) != 3 {
+			t.Fatalf("expected 3 DeleteRoom calls (initial fail + blocked re-enable + retry success), got %d: %+v", len(gotDeleted), gotDeleted)
+		}
+		for _, room := range gotDeleted {
+			if room != oldRoom {
+				t.Fatalf("unexpected DeleteRoom target %q, want %q", room, oldRoom)
 			}
-		}
-		if len(gotDeleted) != 0 {
-			t.Fatalf("single-tenant guest eviction unexpectedly called DeleteRoom (would kick internal members): %+v", gotDeleted)
 		}
 	})
 
@@ -788,4 +789,256 @@ func TestMeetingGuestSwitchDisableRetriesFailedLiveKitEviction(t *testing.T) {
 			t.Fatalf("expected 1 failed + 1 succeeded DeleteRoom on same SFU room, got %+v", gotDeleted)
 		}
 	})
+}
+
+func decodeLiveKitTokenRoom(t *testing.T, jwtToken string) (room, sub string) {
+	t.Helper()
+	parts := strings.Split(jwtToken, ".")
+	if len(parts) != 3 {
+		t.Fatalf("invalid JWT format: %q", jwtToken)
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		t.Fatalf("decode JWT payload: %v", err)
+	}
+	var claims struct {
+		Sub   string `json:"sub"`
+		Video struct {
+			Room string `json:"room"`
+		} `json:"video"`
+	}
+	if err := json.Unmarshal(raw, &claims); err != nil {
+		t.Fatalf("unmarshal JWT claims: %v", err)
+	}
+	return claims.Video.Room, claims.Sub
+}
+
+// Disabling meeting guests during a single-tenant SFU call must rotate the media epoch
+// and LiveKit room, migrate surviving internal members to the new room, and retire the
+// old room so a guest's cached 15-minute LiveKit JWT cannot reconnect while members remain.
+func TestMeetingGuestSwitchRejectsCachedSFUToken(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	var mu sync.Mutex
+	liveRooms := map[string]bool{}
+	retiredRooms := map[string]bool{}
+
+	// Stateful fake LiveKit server: CreateRoom opens a room, DeleteRoom retires it,
+	// and /rtc/connect accepts a LiveKit JWT only while its target room is live.
+	lk := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/CreateRoom"):
+			var in struct {
+				Name string `json:"name"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			mu.Lock()
+			if !retiredRooms[in.Name] {
+				liveRooms[in.Name] = true
+			}
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{}`))
+		case strings.HasSuffix(r.URL.Path, "/DeleteRoom"):
+			var in struct {
+				Room string `json:"room"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			mu.Lock()
+			delete(liveRooms, in.Room)
+			retiredRooms[in.Room] = true
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{}`))
+		case strings.HasSuffix(r.URL.Path, "/RemoveParticipant"):
+			// RemoveParticipant kicks an active connection but does not invalidate
+			// the room or prevent reconnect with a still-valid 15-minute JWT.
+			_, _ = w.Write([]byte(`{}`))
+		case r.URL.Path == "/rtc/connect":
+			tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+			room, _ := decodeLiveKitTokenRoom(t, tok)
+			mu.Lock()
+			open := liveRooms[room]
+			mu.Unlock()
+			if !open {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			_, _ = w.Write([]byte(`{"connected":true}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer lk.Close()
+
+	trySFUConnect := func(jwtToken string) int {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, lk.URL+"/rtc/connect", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+jwtToken)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	srv, st, _ := setupTestServer(t, withKyCalendar, func(c *config.Config) {
+		c.RTC.LiveKitURL = lk.URL
+		c.RTC.LiveKitAPIKey = "testkey"
+		c.RTC.LiveKitAPISecret = "testsecret1234567890"
+	})
+	startChatBus(t, srv)
+	defer srv.CloseChat()
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	_, adminTok := createChatTestUser(t, st, "u_rot_admin", "rotadmin", "admin")
+	host, hostTok := createChatTestUser(t, st, "u_rot_host", "rothost", "user")
+	host.SSOProvider, host.SSOSubject = "kyidentity", "sub-rot-host"
+	if err := st.Users().UpdateUser(ctx, host); err != nil {
+		t.Fatal(err)
+	}
+
+	if rec := setMeetingGuestsSFUPolicy(t, srv, adminTok, "", true, true); rec.Code != http.StatusOK {
+		t.Fatalf("enable guests = %d %s", rec.Code, rec.Body.String())
+	}
+
+	putRec := calSigned(srv, testMultiTenantHMAC, http.MethodPut, "/api/meetings/rot-mtg-1",
+		putMeetingGuestsPayload("sub-rot-host", "", []map[string]string{{"key": "ext-rot-00000001"}}))
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("PUT meeting = %d %s", putRec.Code, putRec.Body.String())
+	}
+	var putResp struct {
+		RoomID    string            `json:"room_id"`
+		GuestURLs map[string]string `json:"guest_urls"`
+	}
+	_ = json.Unmarshal(putRec.Body.Bytes(), &putResp)
+	_, calTok, ok := strings.Cut(putResp.GuestURLs["ext-rot-00000001"], "/meet/")
+	if !ok || calTok == "" {
+		t.Fatalf("missing guest token: %s", putRec.Body.String())
+	}
+
+	// Host opens chat WS so we can observe call.migrate frames.
+	wsCtx, wsCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer wsCancel()
+	hostHeaders := http.Header{}
+	hostHeaders.Set("Authorization", "Bearer "+hostTok)
+	hostWS, _, err := websocket.Dial(wsCtx, "ws"+strings.TrimPrefix(ts.URL, "http")+"/api/v1/ws", &websocket.DialOptions{HTTPHeader: hostHeaders})
+	if err != nil {
+		t.Fatalf("host ws dial: %v", err)
+	}
+	defer hostWS.CloseNow()
+	if _, _, err := hostWS.Read(wsCtx); err != nil {
+		t.Fatalf("host ws hello: %v", err)
+	}
+
+	// Admit guest.
+	knockRec := goldenWithCookie(srv, http.MethodPost, "/api/meet/"+calTok+"/knock", nil, `{"display_name":"Cached Token Guest"}`)
+	if knockRec.Code != http.StatusOK {
+		t.Fatalf("knock = %d %s", knockRec.Code, knockRec.Body.String())
+	}
+	var knocked struct {
+		GuestID string `json:"guest_id"`
+	}
+	_ = json.Unmarshal(knockRec.Body.Bytes(), &knocked)
+	var guestCookie *http.Cookie
+	for _, c := range knockRec.Result().Cookies() {
+		if c.Name == "ky_guest_session" {
+			guestCookie = c
+		}
+	}
+	if guestCookie == nil {
+		t.Fatal("missing ky_guest_session cookie")
+	}
+	if rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+putResp.RoomID+"/lobby/"+knocked.GuestID+"/admit", hostTok, nil, nil); rec.Code != http.StatusOK {
+		t.Fatalf("admit = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Host and guest join the SFU call.
+	if rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+putResp.RoomID+"/calls/join", hostTok, map[string]any{"audio": true}, nil); rec.Code != http.StatusOK {
+		t.Fatalf("host join = %d %s", rec.Code, rec.Body.String())
+	}
+	guestJoinRec := goldenWithCookie(srv, http.MethodPost, "/api/meet/"+calTok+"/call/join", guestCookie, `{"audio":true}`)
+	if guestJoinRec.Code != http.StatusOK {
+		t.Fatalf("guest join = %d %s", guestJoinRec.Code, guestJoinRec.Body.String())
+	}
+	var guestJoin struct {
+		Mode         string `json:"mode"`
+		Epoch        int    `json:"epoch"`
+		LiveKitToken string `json:"livekit_token"`
+	}
+	_ = json.Unmarshal(guestJoinRec.Body.Bytes(), &guestJoin)
+	if guestJoin.Mode != store.CallModeSFULiveKit || guestJoin.LiveKitToken == "" {
+		t.Fatalf("expected SFU guest join, got %s", guestJoinRec.Body.String())
+	}
+	oldRoom, _ := decodeLiveKitTokenRoom(t, guestJoin.LiveKitToken)
+	if code := trySFUConnect(guestJoin.LiveKitToken); code != http.StatusOK {
+		t.Fatalf("guest SFU connect before disable = %d, want 200", code)
+	}
+
+	// Disable meeting guests: must rotate the SFU room, migrate host, and retire oldRoom.
+	if rec := setMeetingGuestsSFUPolicy(t, srv, adminTok, "", true, false); rec.Code != http.StatusOK {
+		t.Fatalf("disable guests = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Cached guest LiveKit JWT must no longer be accepted on the SFU.
+	if code := trySFUConnect(guestJoin.LiveKitToken); code == http.StatusOK {
+		t.Fatalf("cached guest SFU JWT reconnected to %q after guests were disabled", oldRoom)
+	}
+
+	// Host must have received a call.migrate frame to a rotated room and remain connected.
+	readCtx, readCancel := context.WithTimeout(ctx, 3*time.Second)
+	defer readCancel()
+	var hostNewToken string
+	var hostNewEpoch int
+	for {
+		_, msg, err := hostWS.Read(readCtx)
+		if err != nil {
+			t.Fatalf("host did not receive call.migrate to rotated SFU room: %v", err)
+		}
+		var env struct {
+			Type string          `json:"t"`
+			Data json.RawMessage `json:"d"`
+		}
+		if err := json.Unmarshal(msg, &env); err != nil || env.Type != "call.migrate" {
+			continue
+		}
+		var mig struct {
+			Epoch        int    `json:"epoch"`
+			TargetMode   string `json:"target_mode"`
+			Reason       string `json:"reason"`
+			LiveKitToken string `json:"livekit_token"`
+		}
+		if err := json.Unmarshal(env.Data, &mig); err != nil {
+			t.Fatalf("unmarshal call.migrate: %v", err)
+		}
+		if mig.Reason == "guest_revoked" {
+			hostNewToken = mig.LiveKitToken
+			hostNewEpoch = mig.Epoch
+			break
+		}
+	}
+	if hostNewEpoch <= guestJoin.Epoch || hostNewToken == "" {
+		t.Fatalf("expected rotated epoch (>%d) and fresh host token, got epoch=%d token=%q", guestJoin.Epoch, hostNewEpoch, hostNewToken)
+	}
+	newRoom, _ := decodeLiveKitTokenRoom(t, hostNewToken)
+	if newRoom == "" || newRoom == oldRoom {
+		t.Fatalf("expected rotated SFU room != %q, got %q", oldRoom, newRoom)
+	}
+	if code := trySFUConnect(hostNewToken); code != http.StatusOK {
+		t.Fatalf("host could not connect to rotated SFU room %q: status %d", newRoom, code)
+	}
+
+	// Call state keeps host at the rotated epoch and excludes guest.
+	stateRec := doBearerJSON(t, srv, http.MethodGet, "/api/v1/rooms/"+putResp.RoomID+"/calls/state", hostTok, nil, nil)
+	if stateRec.Code != http.StatusOK || strings.Contains(stateRec.Body.String(), knocked.GuestID) || !strings.Contains(stateRec.Body.String(), host.ID) {
+		t.Fatalf("unexpected call state after rotation: %d %s", stateRec.Code, stateRec.Body.String())
+	}
+	if pending, err := st.Chat().PendingCallEvictions(ctx, store.DefaultTenantID, "", 10); err != nil || len(pending) != 0 {
+		t.Fatalf("expected empty pending_call_evictions after confirmed room retirement, got %+v err=%v", pending, err)
+	}
 }
