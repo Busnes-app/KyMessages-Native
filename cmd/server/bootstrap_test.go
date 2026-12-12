@@ -35,8 +35,8 @@ func TestBootstrapAdminUsesConfiguredUsername(t *testing.T) {
 	if _, err := st.Users().GetLocalUserByUsername(ctx, "admin"); err == nil {
 		t.Fatal("an account named admin was created as well")
 	}
-	if _, err := os.Stat(filepath.Join(dataDir, initialAdminPasswordFile)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("explicit KY_ADMIN_PASSWORD must not write %s: %v", initialAdminPasswordFile, err)
+	if _, err := os.Stat(filepath.Join(dataDir, initialAdminBootstrapFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("explicit KY_ADMIN_PASSWORD must not write %s: %v", initialAdminBootstrapFile, err)
 	}
 	// Only an empty database is bootstrapped.
 	if err := bootstrapAdmin(ctx, st, dataDir, "second", "a-long-bootstrap-password"); err != nil {
@@ -69,7 +69,7 @@ func TestBootstrapAdminWrites0600FileAndNeverLogsSecretOrUsername(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	pwPath := filepath.Join(dataDir, initialAdminPasswordFile)
+	pwPath := filepath.Join(dataDir, initialAdminBootstrapFile)
 	info, err := os.Lstat(pwPath)
 	if err != nil {
 		t.Fatalf("expected password file at %s: %v", pwPath, err)
@@ -121,7 +121,7 @@ func TestBootstrapAdminReusesExistingPasswordFile(t *testing.T) {
 	t.Cleanup(func() { _ = st.Close() })
 
 	dataDir := t.TempDir()
-	pwPath := filepath.Join(dataDir, initialAdminPasswordFile)
+	pwPath := filepath.Join(dataDir, initialAdminBootstrapFile)
 	const priorPass = "prior-crash-password-123"
 	if err := os.WriteFile(pwPath, []byte(priorPass+"\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -173,7 +173,7 @@ func TestBootstrapAdminRefusesOnCountError(t *testing.T) {
 	if n, _ := st.Users().CountUsers(ctx); n != 0 {
 		t.Fatalf("users after a failed count: %d", n)
 	}
-	if _, err := os.Stat(filepath.Join(dataDir, initialAdminPasswordFile)); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(filepath.Join(dataDir, initialAdminBootstrapFile)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("failed count wrote password file: %v", err)
 	}
 }

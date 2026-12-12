@@ -454,9 +454,9 @@ func runDeposit(args []string) {
 	}
 }
 
-// initialAdminPasswordFile holds a generated one-time bootstrap password under KY_DATA_DIR
+// initialAdminBootstrapFile holds a generated one-time bootstrap password under KY_DATA_DIR
 // (mode 0600), never stdout or stderr.
-const initialAdminPasswordFile = "initial-admin-password"
+const initialAdminBootstrapFile = "initial-admin-password"
 
 // bootstrapAdmin creates the local admin on an empty database, named by KY_ADMIN_USERNAME.
 // When adminPass is blank, a random password is written atomically to
@@ -472,13 +472,13 @@ func bootstrapAdmin(ctx context.Context, st store.Store, dataDir, username, admi
 	if count != 0 {
 		return nil
 	}
-	var passwordPath string
+	var bootstrapFile string
 	if adminPass == "" {
 		if strings.TrimSpace(dataDir) == "" {
 			return errors.New("data directory is required to store generated bootstrap password")
 		}
-		passwordPath = filepath.Join(dataDir, initialAdminPasswordFile)
-		adminPass, err = initialAdminPassword(dataDir, passwordPath)
+		bootstrapFile = filepath.Join(dataDir, initialAdminBootstrapFile)
+		adminPass, err = initialAdminPassword(dataDir, bootstrapFile)
 		if err != nil {
 			return err
 		}
@@ -499,8 +499,8 @@ func bootstrapAdmin(ctx context.Context, st store.Store, dataDir, username, admi
 	}); err != nil {
 		return err
 	}
-	if passwordPath != "" {
-		log.Printf("[SECURITY] Initial bootstrap: created admin account; one-time password written to %s (change it at first sign-in, then delete the file)", passwordPath)
+	if bootstrapFile != "" {
+		log.Printf("[SECURITY] Initial bootstrap: created admin account; one-time password written to %s (change it at first sign-in, then delete the file)", bootstrapFile)
 	}
 	return nil
 }
