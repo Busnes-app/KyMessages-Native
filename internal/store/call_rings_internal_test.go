@@ -1144,3 +1144,24 @@ func TestRingExpiryByDeclineReportsNoAnswer(t *testing.T) {
 		t.Fatalf("reported twice: %+v", got)
 	}
 }
+
+// Two writers expiring different rings of one call at once each see the other's ring
+// still open; the timer rechecks the call after both commit, so it is still reported.
+func TestRingConcurrentExpiriesStillReportNoAnswer(t *testing.T) {
+	t.Parallel()
+	f := newRingFix(t, "usr_a", "usr_b", "usr_c")
+	b, c := f.device("usr_b"), f.device("usr_c")
+	f.ring()
+	idB, _, _ := f.ringOf(b)
+	idC, _, _ := f.ringOf(c)
+	f.exec(`UPDATE call_rings SET expires_at = ? WHERE id = ?`, f.dbNow()-1, idB)
+	if st, err := f.s.Chat().DeclineRing(f.ctx, idB, b, "usr_b", ""); err != nil || st != RingExpired {
+		t.Fatalf("decline %s %v", st, err)
+	}
+	// The other writer's result, as it commits having seen b still open: c expired, unreported.
+	f.exec(`UPDATE call_rings SET state = 'expired', ended_at = ?, expires_at = ? WHERE id = ?`, f.dbNow(), f.dbNow()-1, idC)
+	want := []NoAnswerCall{{TenantID: f.tenant, RoomID: f.room, CallID: f.call.ID}}
+	if got := f.expire(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("after both committed: %+v", got)
+	}
+}

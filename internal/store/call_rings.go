@@ -343,12 +343,8 @@ func (s *SQLStore) endRingsTx(ctx context.Context, tx *sql.Tx, now int64, e ring
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return err
 	}
-	if len(expired) > 0 {
-		found, err := s.noAnswerTx(ctx, tx, expired)
-		if err != nil {
-			return err
-		}
-		s.recordNoAnswer(tx, found)
+	for gen := range expired {
+		s.recordNoAnswer(tx, []string{gen})
 	}
 	for _, d := range done {
 		if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE push_wakes SET wake_sealed = NULL, target_snapshot_sealed = NULL

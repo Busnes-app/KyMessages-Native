@@ -34,7 +34,7 @@ func (s *SQLStore) trackNoAnswer(tx *sql.Tx) {
 	s.noAnswerMu.Lock()
 	defer s.noAnswerMu.Unlock()
 	if s.noAnswerTxs == nil {
-		s.noAnswerTxs = map[*sql.Tx][]NoAnswerCall{}
+		s.noAnswerTxs = map[*sql.Tx][]string{}
 	}
 	s.noAnswerTxs[tx] = nil
 }
@@ -49,24 +49,30 @@ func (s *SQLStore) untrackNoAnswer(tx *sql.Tx, committed bool) {
 	delete(s.noAnswerTxs, tx)
 }
 
-// recordNoAnswer keeps calls for tx when it is a tracked ring transaction; it reports
-// whether it is.
-func (s *SQLStore) recordNoAnswer(tx *sql.Tx, calls []NoAnswerCall) bool {
+// recordNoAnswer keeps call generations for tx when it is a tracked ring transaction; it
+// reports whether it is.
+func (s *SQLStore) recordNoAnswer(tx *sql.Tx, gens []string) bool {
 	s.noAnswerMu.Lock()
 	defer s.noAnswerMu.Unlock()
 	pending, ok := s.noAnswerTxs[tx]
 	if ok {
-		s.noAnswerTxs[tx] = append(pending, calls...)
+		s.noAnswerTxs[tx] = append(pending, gens...)
 	}
 	return ok
 }
 
-func (s *SQLStore) drainNoAnswer() []NoAnswerCall {
+func (s *SQLStore) drainNoAnswer() []string {
 	s.noAnswerMu.Lock()
 	defer s.noAnswerMu.Unlock()
 	out := s.noAnswerQueue
 	s.noAnswerQueue = nil
 	return out
+}
+
+func (s *SQLStore) requeueNoAnswer(gens []string) {
+	s.noAnswerMu.Lock()
+	defer s.noAnswerMu.Unlock()
+	s.noAnswerQueue = append(s.noAnswerQueue, gens...)
 }
 
 // RingTargetJoined answers userID's rings for callID when they join it from any device
@@ -103,8 +109,12 @@ type NoAnswerCall struct{ TenantID, RoomID, CallID string }
 // returns the calls this expiry left with no open and no answered ring: "No answer".
 func (c *chatStore) ExpireDueRings(ctx context.Context) ([]NoAnswerCall, error) {
 	var out []NoAnswerCall
+	queued := c.store.drainNoAnswer()
 	err := c.ringTx(ctx, func(tx *sql.Tx, now int64) error {
 		gens := map[string]bool{}
+		for _, gen := range queued {
+			gens[gen] = true
+		}
 		if err := c.store.endRingsTx(ctx, tx, now, ringEnd{state: RingExpired, ends: true, gens: gens}, `expires_at <= ?`, now); err != nil {
 			return err
 		}
@@ -113,9 +123,10 @@ func (c *chatStore) ExpireDueRings(ctx context.Context) ([]NoAnswerCall, error) 
 		return err
 	})
 	if err != nil {
+		c.store.requeueNoAnswer(queued)
 		return nil, err // nothing committed: nothing to report
 	}
-	return append(c.store.drainNoAnswer(), out...), nil
+	return out, nil
 }
 
 // CallNoAnswer reports whether callID's rings in tenantID all ended unanswered, at least one
