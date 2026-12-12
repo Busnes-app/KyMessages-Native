@@ -95,6 +95,7 @@ func (s *Server) handleCallJoin(w http.ResponseWriter, r *http.Request) {
 		ScreenShare bool            `json:"screen_share"`
 		ProtectIP   bool            `json:"protect_ip"`
 		ECDHPubJWK  json.RawMessage `json:"ecdh_pub_jwk"`
+		RingID      string          `json:"ring_id"` // answering a push ring (§4.6)
 	}
 	if r.Body != nil {
 		_ = json.NewDecoder(r.Body).Decode(&body)
@@ -119,6 +120,7 @@ func (s *Server) handleCallJoin(w http.ResponseWriter, r *http.Request) {
 		ScreenShare: body.ScreenShare,
 		ProtectIP:   body.ProtectIP,
 		ECDHPubJWK:  body.ECDHPubJWK,
+		RingID:      body.RingID,
 	})
 	if err != nil && s.config.Tenancy.IsMultiTenant() {
 		valid, checkErr := s.chatSessionCheck(r.Context(), user.ID, sess.TokenHash)
@@ -138,6 +140,14 @@ func (s *Server) handleCallJoin(w http.ResponseWriter, r *http.Request) {
 	}
 	if errors.Is(err, chat.ErrCallSeatLost) {
 		s.writeError(w, http.StatusConflict, "The call seat ended while joining; join again")
+		return
+	}
+	if body.RingID != "" && errors.Is(err, store.ErrNotFound) {
+		s.writeError(w, http.StatusNotFound, "Ring not found")
+		return
+	}
+	if errors.Is(err, store.ErrRingEnded) {
+		s.writeJSON(w, http.StatusConflict, map[string]string{"error": "This call has ended", "code": "ring_ended"})
 		return
 	}
 	if errors.Is(err, chat.ErrTenantInactive) {

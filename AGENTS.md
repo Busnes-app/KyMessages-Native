@@ -289,7 +289,7 @@ the compose checks. Run the same checks locally with `make ci` (`tidy-check lint
 - [internal/branding/AGENTS.md](internal/branding/AGENTS.md): Product name validation and PNG normalisation behind console settings.
 - [internal/health/AGENTS.md](internal/health/AGENTS.md): Per-request component health probes (service, database, optional LiveKit).
 - [internal/blobs/AGENTS.md](internal/blobs/AGENTS.md): Local chat attachment blob store: confined keys, atomic writes, sniffed MIME types.
-- [internal/push/AGENTS.md](internal/push/AGENTS.md): Web Push: VAPID key, payload encryption, endpoint validation and the bounded delivery pool.
+- [internal/push/AGENTS.md](internal/push/AGENTS.md): Web Push: VAPID key, payload encryption, endpoint validation and the bounded delivery pool; the direct FCM sender.
 - [internal/backup/AGENTS.md](internal/backup/AGENTS.md): Product-side adapters over `ky-primitives/recoveryclient`: payload collection, attachment mirroring, drill checks, settings and sealer glue.
 - [internal/devices/AGENTS.md](internal/devices/AGENTS.md): 90-second ephemeral QR device pairing and push registration.
 - [internal/testdb/AGENTS.md](internal/testdb/AGENTS.md): Test-only isolated database provisioning (SQLite or PostgreSQL).

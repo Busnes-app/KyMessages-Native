@@ -318,7 +318,8 @@ ALTER TABLE mfa_challenges ADD COLUMN password_hash TEXT NOT NULL DEFAULT '';`,
 	// Chat push ringing: one sealed native push target per session.
 	{Version: 76, Name: "native_push_targets", SQLite: nativePushTargetsSchema, Postgres: nativePushTargetsSchema},
 	{Version: 77, Name: "session_and_agent_ceilings", SQLite: sessionCeilingSQLite, Postgres: sessionCeilingPostgres, After: backfillSessionCeilingSQLite},
-	// Migration 78 is reserved by push-ringing PR 2 (#119).
+	// Chat push ringing: rings per rung device and their sealed wake outbox.
+	{Version: 78, Name: "call_rings", SQLite: callRingsSchema, Postgres: callRingsSchema},
 	{Version: 79, Name: "tenant_allow_meeting_guests", SQLite: tenantAllowMeetingGuestsSQLite, Postgres: tenantAllowMeetingGuestsPostgres},
 }
 

@@ -10,9 +10,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/ky-primitives/pqtls"
+	"github.com/Busnes-app/ky_server_base/internal/config"
 )
 
 // TestOutboundPQTLS verifies that the production outbound Web Push HTTP/TLS
@@ -91,5 +94,41 @@ func TestOutboundPQTLS(t *testing.T) {
 		pqtls.RequireHybrid(t, serverState)
 	default:
 		t.Fatal("server did not observe TLS connection state")
+	}
+
+	t.Run("fcm", testFCMPQTLS)
+}
+
+// testFCMPQTLS checks the FCM sender's transport (token mint and send) the same way.
+func testFCMPQTLS(t *testing.T) {
+	var mu sync.Mutex
+	var states []tls.ConnectionState
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		states = append(states, *r.TLS)
+		mu.Unlock()
+		if r.URL.Path == "/token" {
+			_, _ = w.Write([]byte(`{"access_token":"pq","expires_in":3600}`))
+		}
+	}))
+	srv.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
+	srv.StartTLS()
+	defer srv.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+
+	s := NewFCMSender(&config.FCMServiceAccount{ProjectID: "device-streaming-test", ClientEmail: fakeEmail, TokenURI: srv.URL + "/token", PrivateKey: testFCMKey(t)})
+	s.sendURL = srv.URL + "/send"
+	s.client.Transport.(*http.Transport).TLSClientConfig = &tls.Config{RootCAs: roots}
+	if err := s.Send(context.Background(), fakeDeviceToken, fakeWake, time.Minute, true); err != nil {
+		t.Fatalf("Send failed: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(states) != 2 {
+		t.Fatalf("server saw %d requests, want the mint and the send", len(states))
+	}
+	for _, st := range states {
+		pqtls.RequireHybrid(t, st)
 	}
 }
