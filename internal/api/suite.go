@@ -382,7 +382,7 @@ func (s *Server) suiteUser(ctx context.Context, r *http.Request, sub, issuer, or
 		return u, err
 	}
 	if u.OrgID != orgID {
-		s.audit(ctx, u.ID, r, "suite.org_mismatch", "suite", "")
+		s.auditFailure(ctx, u.ID, r, "suite.org_mismatch", "suite", "")
 		return nil, nil
 	}
 	active, err := s.isTenantActive(ctx, orgID)
@@ -447,7 +447,7 @@ func (s *Server) handleSuiteChat(w http.ResponseWriter, r *http.Request) {
 	}
 	orgID, err := s.decodeSuiteBody(body, &req)
 	if err != nil || !suiteText(req.Sub, 255) || !suiteText(req.Issuer, 512) || !suiteText(req.TargetSub, 255) {
-		s.audit(r.Context(), "", r, "chat.open", "", "refused: bad_body "+via)
+		s.auditFailure(r.Context(), "", r, "chat.open", "", "refused: bad_body "+via)
 		s.suiteRefusal(w, http.StatusBadRequest, "bad_body", "Invalid request")
 		return
 	}
@@ -458,12 +458,12 @@ func (s *Server) handleSuiteChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if caller == nil {
-		s.audit(r.Context(), "", r, "chat.open", "", "refused: no_user "+via)
+		s.auditFailure(r.Context(), "", r, "chat.open", "", "refused: no_user "+via)
 		s.suiteRefusal(w, http.StatusNotFound, "no_user", "account not found")
 		return
 	}
 	if s.suiteRateLimited(w, ev, "suite-chat:"+caller.ID, chatPerUser) {
-		s.audit(r.Context(), caller.ID, r, "chat.open", "", "refused: rate_limited "+via)
+		s.auditFailure(r.Context(), caller.ID, r, "chat.open", "", "refused: rate_limited "+via)
 		return
 	}
 	var target *store.User
@@ -475,7 +475,7 @@ func (s *Server) handleSuiteChat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if target == nil {
-		s.audit(r.Context(), caller.ID, r, "chat.open", "", "refused: no_target "+via)
+		s.auditFailure(r.Context(), caller.ID, r, "chat.open", "", "refused: no_target "+via)
 		s.suiteRefusal(w, http.StatusNotFound, "no_target", "This person isn't on KyMessages yet")
 		return
 	}
