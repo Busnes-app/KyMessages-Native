@@ -202,6 +202,8 @@ var (
 	ErrSyncUsernameConflict = errors.New("directory username is held by another KyMessages account")
 	// ErrSyncOrgMismatch is an authenticated user whose org_id disagrees with the existing account.
 	ErrSyncOrgMismatch = errors.New("directory user org_id does not match existing KyMessages account")
+	// ErrSyncStaffOrgProtected is an org.deleted event targeting the configured staff organization.
+	ErrSyncStaffOrgProtected = errors.New("staff organization cannot be deleted")
 	// errNoSecret: the receiver has no key, so nothing can be verified.
 	errNoSecret = errors.New("KY_KYIDENTITY_HMAC_SECRET is not set")
 )
@@ -219,7 +221,7 @@ func (k *KyIdentityClient) HandleSyncWebhook(ctx context.Context, headers syncau
 	switch {
 	case err == nil:
 		k.recordDelivery(ctx, kind)
-	case errors.Is(err, ErrSyncUnauthorized), errors.Is(err, ErrSyncMalformed), errors.Is(err, ErrSyncUsernameConflict), errors.Is(err, ErrSyncOrgMismatch):
+	case errors.Is(err, ErrSyncUnauthorized), errors.Is(err, ErrSyncMalformed), errors.Is(err, ErrSyncUsernameConflict), errors.Is(err, ErrSyncOrgMismatch), errors.Is(err, ErrSyncStaffOrgProtected):
 		k.reject(err)
 	}
 	return err
@@ -424,6 +426,10 @@ func (k *KyIdentityClient) applyOrgLifecycle(ctx context.Context, eventType stri
 	}
 	if !config.IsCanonicalUUID(orgID) {
 		return ErrSyncMalformed
+	}
+	if eventType == "org.deleted" && k.tenancy.StaffOrgID != "" && orgID == k.tenancy.StaffOrgID {
+		k.auditSync(ctx, "tenancy.staff_org_delete_refused", orgID, "")
+		return ErrSyncStaffOrgProtected
 	}
 	if _, err := k.store.Chat().EnsureTenant(ctx, orgID); err != nil {
 		return err

@@ -201,6 +201,13 @@ func (c *chatStore) ApplyTenantLifecycle(ctx context.Context, tenantID, status s
 		q = `UPDATE tenants SET status = ?, lifecycle_revision = ?, missing_since = NULL WHERE id = ? AND lifecycle_revision < ? AND status <> ?`
 		args = []any{status, revision, strings.TrimSpace(tenantID), revision, TenantStatusDeleted}
 	case TenantStatusDeleted:
+		protected, err := c.isProtectedTenant(ctx, c.store.db, strings.TrimSpace(tenantID))
+		if err != nil {
+			return false, err
+		}
+		if protected {
+			return false, ErrForbidden
+		}
 		q = `UPDATE tenants SET status = ?, lifecycle_revision = CASE WHEN lifecycle_revision < ? THEN ? ELSE lifecycle_revision END, missing_since = NULL WHERE id = ? AND status <> ?`
 		args = []any{status, revision, revision, strings.TrimSpace(tenantID), TenantStatusDeleted}
 	default:
@@ -356,6 +363,12 @@ func (c *chatStore) GetRoom(ctx context.Context, tenantID, roomID string) (*Room
 	return r, err
 }
 
+// botOwnerMemberSQL enforces that if room_members row alias belongs to a bot in agents,
+// its owner is also a member of the same room and tenant.
+func botOwnerMemberSQL(alias string) string {
+	return `NOT EXISTS (SELECT 1 FROM agents _ba WHERE _ba.user_id = ` + alias + `.user_id AND NOT EXISTS (SELECT 1 FROM room_members _om WHERE _om.tenant_id = ` + alias + `.tenant_id AND _om.room_id = ` + alias + `.room_id AND _om.user_id = _ba.owner_user_id))`
+}
+
 func (c *chatStore) ListUserRooms(ctx context.Context, tenantID, userID string) ([]*RoomSummary, error) {
 	tenantID = normalizeTenant(tenantID)
 	q := c.store.rebind(`
@@ -364,7 +377,7 @@ func (c *chatStore) ListUserRooms(ctx context.Context, tenantID, userID string) 
 		       rm.role, rm.last_read_seq, rm.notify_mode
 		FROM rooms r
 		INNER JOIN room_members rm ON rm.room_id = r.id AND rm.tenant_id = r.tenant_id
-		WHERE rm.tenant_id = ? AND rm.user_id = ?
+		WHERE rm.tenant_id = ? AND rm.user_id = ? AND ` + botOwnerMemberSQL("rm") + `
 		ORDER BY r.created_at DESC, r.id ASC`)
 	// The primary: the list decides which rooms a user sees, so replica lag must not keep
 	// a removed member's room in it.
@@ -405,7 +418,7 @@ func (c *chatStore) SharesRoom(ctx context.Context, tenantID, a, b string) (bool
 	tenantID = normalizeTenant(tenantID)
 	var one int
 	err := c.store.db.QueryRowContext(ctx, c.store.rebind(`SELECT 1 FROM room_members x JOIN room_members y ON y.tenant_id = x.tenant_id AND y.room_id = x.room_id
-		WHERE x.tenant_id = ? AND x.user_id = ? AND y.user_id = ? LIMIT 1`), tenantID, a, b).Scan(&one)
+		WHERE x.tenant_id = ? AND x.user_id = ? AND y.user_id = ? AND `+botOwnerMemberSQL("x")+` AND `+botOwnerMemberSQL("y")+` LIMIT 1`), tenantID, a, b).Scan(&one)
 	if errorsIs(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -414,7 +427,7 @@ func (c *chatStore) SharesRoom(ctx context.Context, tenantID, a, b string) (bool
 
 func (c *chatStore) ListUserRoomIDs(ctx context.Context, tenantID, userID string) ([]string, error) {
 	tenantID = normalizeTenant(tenantID)
-	q := c.store.rebind(`SELECT room_id FROM room_members WHERE tenant_id = ? AND user_id = ? ORDER BY room_id`)
+	q := c.store.rebind(`SELECT rm.room_id FROM room_members rm WHERE rm.tenant_id = ? AND rm.user_id = ? AND ` + botOwnerMemberSQL("rm") + ` ORDER BY rm.room_id`)
 	rows, err := c.store.db.QueryContext(ctx, q, tenantID, userID)
 	if err != nil {
 		return nil, err
@@ -478,10 +491,15 @@ func (c *chatStore) AddRoomMember(ctx context.Context, m *RoomMember) error {
 }
 
 func (c *chatStore) RemoveRoomMember(ctx context.Context, tenantID, roomID, userID string) (string, error) {
+	promoted, _, err := c.RemoveRoomMemberWithBots(ctx, tenantID, roomID, userID)
+	return promoted, err
+}
+
+func (c *chatStore) RemoveRoomMemberWithBots(ctx context.Context, tenantID, roomID, userID string) (string, []string, error) {
 	tenantID = normalizeTenant(tenantID)
 	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -491,18 +509,46 @@ func (c *chatStore) RemoveRoomMember(ctx context.Context, tenantID, roomID, user
 		var id string
 		err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT id FROM rooms WHERE tenant_id = ? AND id = ? FOR UPDATE`), tenantID, roomID).Scan(&id)
 		if errorsIs(err, sql.ErrNoRows) {
-			return "", ErrNotFound
+			return "", nil, ErrNotFound
 		}
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 	}
 	if err := queueCallSeatsTx(ctx, c.store, tx, `call_seats.tenant_id=? AND call_seats.room_id=? AND call_seats.user_id=?`, tenantID, roomID, userID); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	res, err := tx.ExecContext(ctx, c.store.rebind(`DELETE FROM room_members WHERE tenant_id = ? AND room_id = ? AND user_id = ?`), tenantID, roomID, userID)
 	if err := oneRow(res, err); err != nil {
-		return "", err
+		return "", nil, err
+	}
+
+	// Remove any bots owned by the departing user from this room in the same transaction,
+	// before checking moderator succession so an owned bot can neither linger nor be promoted.
+	botRows, err := tx.QueryContext(ctx, c.store.rebind(`
+		DELETE FROM room_members
+		WHERE tenant_id = ? AND room_id = ?
+		  AND user_id IN (SELECT user_id FROM agents WHERE owner_user_id = ?)
+		RETURNING user_id`), tenantID, roomID, userID)
+	if err != nil {
+		return "", nil, err
+	}
+	var removedBots []string
+	for botRows.Next() {
+		var botID string
+		if err := botRows.Scan(&botID); err != nil {
+			botRows.Close()
+			return "", nil, err
+		}
+		removedBots = append(removedBots, botID)
+	}
+	if err := errors.Join(botRows.Err(), botRows.Close()); err != nil {
+		return "", nil, err
+	}
+	for _, botID := range removedBots {
+		if err := queueCallSeatsTx(ctx, c.store, tx, `call_seats.tenant_id=? AND call_seats.room_id=? AND call_seats.user_id=?`, tenantID, roomID, botID); err != nil {
+			return "", nil, err
+		}
 	}
 
 	// Only active accounts count: a suspended admin cannot moderate.
@@ -512,7 +558,7 @@ func (c *chatStore) RemoveRoomMember(ctx context.Context, tenantID, roomID, user
 		WHERE m.tenant_id = ? AND m.room_id = ? AND m.role IN (?, ?) AND u.status = 'active'`),
 		tenantID, roomID, RoomRoleOwner, RoomRoleAdmin,
 	).Scan(&moderators); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	var promoted string
 	if moderators == 0 {
@@ -523,28 +569,28 @@ func (c *chatStore) RemoveRoomMember(ctx context.Context, tenantID, roomID, user
 			tenantID, roomID,
 		).Scan(&promoted)
 		if err != nil && !errorsIs(err, sql.ErrNoRows) {
-			return "", err
+			return "", nil, err
 		}
 		if promoted != "" {
 			if _, err := tx.ExecContext(ctx, c.store.rebind(`
 				UPDATE room_members SET role = ? WHERE tenant_id = ? AND room_id = ? AND user_id = ?`),
 				RoomRoleOwner, tenantID, roomID, promoted,
 			); err != nil {
-				return "", err
+				return "", nil, err
 			}
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return "", err
+		return "", nil, err
 	}
-	return promoted, nil
+	return promoted, removedBots, nil
 }
 
 func (c *chatStore) GetRoomMember(ctx context.Context, tenantID, roomID, userID string) (*RoomMember, error) {
 	tenantID = normalizeTenant(tenantID)
 	q := c.store.rebind(`
-		SELECT tenant_id, room_id, user_id, role, last_read_seq, notify_mode, joined_at
-		FROM room_members WHERE tenant_id = ? AND room_id = ? AND user_id = ?`)
+		SELECT rm.tenant_id, rm.room_id, rm.user_id, rm.role, rm.last_read_seq, rm.notify_mode, rm.joined_at
+		FROM room_members rm WHERE rm.tenant_id = ? AND rm.room_id = ? AND rm.user_id = ? AND ` + botOwnerMemberSQL("rm"))
 	var m RoomMember
 	err := c.store.db.QueryRowContext(ctx, q, tenantID, roomID, userID).Scan(
 		&m.TenantID, &m.RoomID, &m.UserID, &m.Role, &m.LastReadSeq, &m.NotifyMode, &m.JoinedAt,
@@ -676,7 +722,7 @@ func (c *chatStore) CreateMessage(ctx context.Context, p CreateMessageParams) (*
 	if !p.SkipMemberCheck {
 		var role string
 		err := tx.QueryRowContext(ctx,
-			c.store.rebind(`SELECT role FROM room_members WHERE tenant_id = ? AND room_id = ? AND user_id = ?`),
+			c.store.rebind(`SELECT rm.role FROM room_members rm WHERE rm.tenant_id = ? AND rm.room_id = ? AND rm.user_id = ? AND `+botOwnerMemberSQL("rm")),
 			tenantID, p.RoomID, p.SenderID,
 		).Scan(&role)
 		if errorsIs(err, sql.ErrNoRows) {
@@ -838,7 +884,7 @@ func (c *chatStore) MessageStates(ctx context.Context, tenantID, userID string, 
 	}
 	q := c.store.rebind(`SELECT m.id, m.room_id, m.deleted_at, m.edited_at FROM messages m
 		JOIN room_members rm ON rm.tenant_id = m.tenant_id AND rm.room_id = m.room_id
-		WHERE m.tenant_id = ? AND rm.user_id = ? AND m.id IN (?` + strings.Repeat(", ?", len(ids)-1) + `)`)
+		WHERE m.tenant_id = ? AND rm.user_id = ? AND ` + botOwnerMemberSQL("rm") + ` AND m.id IN (?` + strings.Repeat(", ?", len(ids)-1) + `)`)
 	rows, err := c.store.db.QueryContext(ctx, q, args...) // the primary: a lagging replica could vouch for a deleted message
 	if err != nil {
 		return nil, err

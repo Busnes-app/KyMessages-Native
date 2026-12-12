@@ -57,9 +57,28 @@ func (c *chatStore) ActiveTenantIDs(ctx context.Context) ([]string, error) {
 	return c.ids(ctx, `SELECT id FROM tenants WHERE status = 'active' AND id <> ? ORDER BY id`, DefaultTenantID)
 }
 
+// isProtectedTenant reports whether tenantID is the default tenant or the configured staff org
+// (tenancy.staff_org_id), neither of which may ever be marked deleted or purged.
+func (c *chatStore) isProtectedTenant(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, tenantID string) (bool, error) {
+	if tenantID == "" || tenantID == DefaultTenantID {
+		return true, nil
+	}
+	var staffID string
+	err := q.QueryRowContext(ctx, c.store.rebind(`SELECT value FROM server_settings WHERE key = ?`), TenancyStaffOrgSettingKey).Scan(&staffID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return staffID != "" && tenantID == staffID, nil
+}
+
 // DeletedUnpurgedTenants lists deleted orgs whose data has not been purged yet.
 func (c *chatStore) DeletedUnpurgedTenants(ctx context.Context) ([]string, error) {
-	return c.ids(ctx, `SELECT id FROM tenants WHERE status = 'deleted' AND purged_at IS NULL AND id <> ? ORDER BY id`, DefaultTenantID)
+	return c.ids(ctx, `SELECT id FROM tenants WHERE status = 'deleted' AND purged_at IS NULL AND id <> ? AND id NOT IN (SELECT value FROM server_settings WHERE key = ? AND value <> '') ORDER BY id`, DefaultTenantID, TenancyStaffOrgSettingKey)
 }
 
 func (c *chatStore) ids(ctx context.Context, q string, args ...any) ([]string, error) {
@@ -132,6 +151,13 @@ func (c *chatStore) changed(ctx context.Context, q string, args ...any) (bool, e
 // deletes the blobs, then DeleteAttachmentRows, so an interrupted purge still has a row for
 // every blob left.
 func (c *chatStore) PurgeAttachmentBatch(ctx context.Context, tenantID string, limit int) ([]BlobRef, error) {
+	protected, err := c.isProtectedTenant(ctx, c.store.db, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	if protected {
+		return nil, ErrForbidden
+	}
 	rows, err := c.store.db.QueryContext(ctx, c.store.rebind(`SELECT a.id, a.tenant_id, a.blob_key FROM attachments a
 JOIN tenants t ON t.id = a.tenant_id AND t.status = 'deleted' WHERE a.tenant_id = ? ORDER BY a.id LIMIT ?`), tenantID, limit)
 	if err != nil {
@@ -173,6 +199,13 @@ func (c *chatStore) PurgeTenantRows(ctx context.Context, tenantID string) error 
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	protected, err := c.isProtectedTenant(ctx, tx, tenantID)
+	if err != nil {
+		return err
+	}
+	if protected {
+		return ErrForbidden
+	}
 	// The upload commit's lock: a commit in flight finishes first, and later ones see the org
 	// deleted and commit nothing.
 	if err := c.lockAttachmentQuotaTx(ctx, tx, tenantID); err != nil {
@@ -243,6 +276,13 @@ func (c *chatStore) MarkTenantPurged(ctx context.Context, tenantID string) error
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	protected, err := c.isProtectedTenant(ctx, tx, tenantID)
+	if err != nil {
+		return err
+	}
+	if protected {
+		return ErrForbidden
+	}
 	if err := c.lockAttachmentQuotaTx(ctx, tx, tenantID); err != nil {
 		return err
 	}

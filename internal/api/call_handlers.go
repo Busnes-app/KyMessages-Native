@@ -295,7 +295,20 @@ func (s *Server) handleRoomLobbyDecide(w http.ResponseWriter, r *http.Request, a
 	if _, ok := s.requireRoomMember(w, r, tenantID, roomID, user.ID); !ok {
 		return
 	}
-	sess, err := s.lobby.Decide(r.Context(), roomID, guestID, user.ID, admit)
+	var roomLastSeq int64
+	if admit {
+		room, err := s.store.Chat().GetRoom(r.Context(), tenantID, roomID)
+		if errors.Is(err, store.ErrNotFound) {
+			s.writeError(w, http.StatusNotFound, "Room not found")
+			return
+		}
+		if err != nil {
+			s.writeError(w, http.StatusInternalServerError, "Failed to load room")
+			return
+		}
+		roomLastSeq = room.LastSeq
+	}
+	sess, err := s.lobby.DecideAt(r.Context(), roomID, guestID, user.ID, admit, roomLastSeq)
 	if errors.Is(err, chat.ErrGuestNotFound) {
 		s.writeError(w, http.StatusNotFound, "Waiting guest not found")
 		return

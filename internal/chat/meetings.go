@@ -36,17 +36,18 @@ var (
 
 // GuestSession tracks one external meeting guest's lobby/room admission state.
 type GuestSession struct {
-	SessionSecret string `json:"-"`
-	GuestID       string `json:"guest_id"`
-	MeetingID     string `json:"meeting_id"`
-	TenantID      string `json:"tenant_id"`
-	RoomID        string `json:"room_id"`
-	GuestKey      string `json:"guest_key"`
-	DisplayName   string `json:"display_name"`
-	Status        string `json:"status"` // "waiting", "admitted", "denied"
-	KnockedAt     int64  `json:"knocked_at"`
-	DecidedBy     string `json:"decided_by,omitempty"`
-	leaveTimer    *time.Timer
+	SessionSecret    string `json:"-"`
+	GuestID          string `json:"guest_id"`
+	MeetingID        string `json:"meeting_id"`
+	TenantID         string `json:"tenant_id"`
+	RoomID           string `json:"room_id"`
+	GuestKey         string `json:"guest_key"`
+	DisplayName      string `json:"display_name"`
+	Status           string `json:"status"` // "waiting", "admitted", "denied"
+	KnockedAt        int64  `json:"knocked_at"`
+	DecidedBy        string `json:"decided_by,omitempty"`
+	AdmittedAfterSeq int64  `json:"-"`
+	leaveTimer       *time.Timer
 }
 
 // LobbyManager manages external meeting guest waiting rooms, admission, and confined sessions.
@@ -272,6 +273,13 @@ func (l *LobbyManager) ListWaiting(roomID string) []LobbyKnockPayload {
 
 // Decide admits or denies a waiting guest in roomID.
 func (l *LobbyManager) Decide(ctx context.Context, roomID, guestID, actorID string, admit bool) (*GuestSession, error) {
+	return l.DecideAt(ctx, roomID, guestID, actorID, admit, 0)
+}
+
+// DecideAt admits or denies a waiting guest in roomID, recording admittedAfterSeq as
+// the guest's history visibility floor on initial admission in single-replica mode.
+// (Multi mode captures rooms.last_seq atomically in GuestSessionStore.Admit.)
+func (l *LobbyManager) DecideAt(ctx context.Context, roomID, guestID, actorID string, admit bool, admittedAfterSeq int64) (*GuestSession, error) {
 	if l.db != nil {
 		return l.decideShared(ctx, roomID, guestID, actorID, admit)
 	}
@@ -284,6 +292,9 @@ func (l *LobbyManager) Decide(ctx context.Context, roomID, guestID, actorID stri
 	decision := "denied"
 	if admit {
 		decision = "admitted"
+		if s.Status != "admitted" {
+			s.AdmittedAfterSeq = admittedAfterSeq
+		}
 		s.Status = "admitted"
 		s.DecidedBy = actorID
 	} else {

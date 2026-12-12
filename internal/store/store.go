@@ -46,6 +46,8 @@ var (
 	ErrForbidden       = errors.New("forbidden")
 	// ErrMailboxFull: a sender's unread to-device mail for one device is at its cap.
 	ErrMailboxFull = errors.New("mailbox full")
+	// ErrMeetingGuestLimitReached: a meeting already holds the maximum number of active guest links.
+	ErrMeetingGuestLimitReached = errors.New("meeting active guest link limit reached")
 )
 
 // Store defines the unified storage contract implemented across SQLite, PostgreSQL, and MySQL.
@@ -504,6 +506,8 @@ type AgentStore interface {
 	// CreateAgent returns ErrAlreadyExists when the username or backing user_id is taken.
 	CreateAgent(ctx context.Context, a *Agent) error
 	GetAgent(ctx context.Context, id string) (*Agent, error)
+	// GetAgentByUserID returns the agent record for a bot user ID, or ErrNotFound.
+	GetAgentByUserID(ctx context.Context, userID string) (*Agent, error)
 	// GetAgentByTokenHash returns the active agent matching the SHA-256 token hash, or ErrNotFound.
 	GetAgentByTokenHash(ctx context.Context, tokenHash string) (*Agent, error)
 	// ListAgents returns every agent, oldest first.
@@ -568,7 +572,11 @@ type ChatStore interface {
 	AddRoomMember(ctx context.Context, m *RoomMember) error
 	// RemoveRoomMember returns the member it promoted to owner when the room would
 	// otherwise be left without a moderator; "" when none was needed or possible.
+	// Any bots owned by userID in the room are removed atomically in the same transaction.
 	RemoveRoomMember(ctx context.Context, tenantID, roomID, userID string) (string, error)
+	// RemoveRoomMemberWithBots removes userID and any owned bots from roomID atomically,
+	// returning the promoted owner (if any) and the cascade-removed bot user IDs.
+	RemoveRoomMemberWithBots(ctx context.Context, tenantID, roomID, userID string) (promoted string, removedBots []string, err error)
 	GetRoomMember(ctx context.Context, tenantID, roomID, userID string) (*RoomMember, error)
 	ListRoomMembers(ctx context.Context, tenantID, roomID string) ([]*RoomMember, error)
 	UpdateReadCursor(ctx context.Context, tenantID, roomID, userID string, seq int64) (int64, error)
@@ -663,6 +671,10 @@ type ChatStore interface {
 	GetMeeting(ctx context.Context, tenantID, meetingID string) (*Meeting, []MeetingWindow, []MeetingGuest, error)
 	GetMeetingByRoomID(ctx context.Context, tenantID, roomID string) (*Meeting, []MeetingWindow, error)
 	CreateMeetingGuest(ctx context.Context, g *MeetingGuest) error
+	CreateMeetingGuestCapped(ctx context.Context, g *MeetingGuest, maxActive int) error
+	EnsureChannelMeetingGuest(ctx context.Context, p ChannelMeetingGuestParams) (*ChannelMeetingGuestResult, error)
+	RevokeMeetingGuest(ctx context.Context, tenantID, meetingID, guestKey string) (revokedGuestIDs []string, err error)
+	RevokeAllMeetingGuests(ctx context.Context, tenantID, meetingID string) (revokedKeys []string, revokedGuestIDs []string, err error)
 	GetMeetingGuestByTokenHash(ctx context.Context, tokenHash string) (*MeetingGuest, *Meeting, []MeetingWindow, error)
 	CloseMeeting(ctx context.Context, tenantID, meetingID string) (*Meeting, error)
 }

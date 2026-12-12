@@ -36,6 +36,15 @@ func (c *chatStore) ApplyTenantDirectory(ctx context.Context, e TenantDirectoryE
 	if err := c.lockAttachmentQuotaTx(ctx, tx, e.TenantID); err != nil {
 		return err
 	}
+	if e.Status == TenantStatusDeleted {
+		protected, err := c.isProtectedTenant(ctx, tx, e.TenantID)
+		if err != nil {
+			return err
+		}
+		if protected {
+			return ErrForbidden
+		}
+	}
 	if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE tenants SET id = id WHERE id = ?`), e.TenantID); err != nil {
 		return err
 	}

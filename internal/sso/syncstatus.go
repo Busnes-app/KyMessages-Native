@@ -31,6 +31,8 @@ const (
 	RejectMalformed     = "malformed"      // signed, but not a usable SCIM user
 	// signed, but another KyMessages account holds the username
 	RejectUsernameConflict = "username_conflict"
+	// signed org.deleted targeting the configured staff organization
+	RejectStaffOrgProtected = "staff_org_protected"
 )
 
 // Rejections counts refused deliveries since this process started. Memory only; an
@@ -66,6 +68,8 @@ func rejectReason(err error) string {
 		return RejectMalformed
 	case errors.Is(err, ErrSyncUsernameConflict):
 		return RejectUsernameConflict
+	case errors.Is(err, ErrSyncStaffOrgProtected):
+		return RejectStaffOrgProtected
 	case errors.Is(err, errNoSecret), errors.Is(err, syncauth.ErrShortKey):
 		return RejectNotConfigured
 	case errors.Is(err, syncauth.ErrStale):

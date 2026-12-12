@@ -17,14 +17,19 @@ import (
 )
 
 const (
-	guestSessionCookieName = "ky_guest_session"
-	maxMeetingMembers      = 100
-	maxMeetingGuests       = 100
-	maxMeetingWindows      = 400
-	maxMeetingAheadDays    = 90
-	guestKnockRateLimit    = 10
-	guestKnockRateWindow   = 15 * time.Minute
+	guestSessionCookieName    = "ky_guest_session"
+	maxMeetingMembers         = 100
+	maxMeetingGuests          = 100
+	maxMeetingWindows         = 400
+	maxMeetingAheadDays       = 90
+	defaultAdHocMeetingWindow = 24 * time.Hour
+	guestKnockRateLimit       = 10
+	guestKnockRateWindow      = 15 * time.Minute
 )
+
+func channelGuestMeetingID(roomID string) string { return "chmtg_" + roomID }
+
+func newGuestInviteKey() string { return "invite-" + uuid.NewString() }
 
 // ---------------------------------------------------------------------
 // KyCalendar Sync Endpoints: PUT /api/meetings/{id}, DELETE /api/meetings/{id}
@@ -291,6 +296,9 @@ func (s *Server) handleCreateInstantMeeting(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
+	if !s.allowChatAction(w, user.ID, chatLimitRooms) {
+		return
+	}
 	var req struct {
 		Title     string   `json:"title"`
 		MemberIDs []string `json:"member_ids"`
@@ -330,7 +338,9 @@ func (s *Server) handleCreateInstantMeeting(w http.ResponseWriter, r *http.Reque
 		s.writeError(w, http.StatusInternalServerError, "Failed to generate invite link")
 		return
 	}
-	guestKey := "invite-" + uuid.Must(uuid.NewV7()).String()[:8]
+	guestKey := newGuestInviteKey()
+	now := time.Now().UTC()
+	windowEnd := now.Add(defaultAdHocMeetingWindow)
 
 	res, err := s.store.Chat().UpsertMeeting(r.Context(), store.UpsertMeetingParams{
 		ID:            meetingID,
@@ -339,7 +349,11 @@ func (s *Server) handleCreateInstantMeeting(w http.ResponseWriter, r *http.Reque
 		OrganizerSub:  user.ID,
 		Title:         title,
 		MemberUserIDs: members,
-		Windows:       nil, // Ad-hoc meeting: open until closed
+		Windows: []store.MeetingWindow{{
+			MeetingID: meetingID,
+			StartsAt:  now.UnixMilli(),
+			EndsAt:    windowEnd.UnixMilli(),
+		}},
 		NewGuestTokens: map[string]store.MeetingGuest{
 			guestKey: {MeetingID: meetingID, GuestKey: guestKey, TokenHash: chat.HashMeetingToken(rawTok)},
 		},
@@ -369,6 +383,8 @@ func (s *Server) handleCreateInstantMeeting(w http.ResponseWriter, r *http.Reque
 		"member_url": baseURL + "/chat/" + res.Room.ID,
 		"guest_url":  baseURL + "/meet/" + rawTok,
 		"guest_path": "/meet/" + rawTok,
+		"guest_key":  guestKey,
+		"expires_at": windowEnd.UnixMilli(),
 	})
 }
 
@@ -391,6 +407,9 @@ func (s *Server) handleCreateRoomGuestLink(w http.ResponseWriter, r *http.Reques
 	if _, ok := s.requireRoomMember(w, r, tenantID, roomID, user.ID); !ok {
 		return
 	}
+	if !s.allowChatAction(w, user.ID, chatLimitGuestLinks) {
+		return
+	}
 	room, err := s.store.Chat().GetRoom(r.Context(), tenantID, roomID)
 	if errors.Is(err, store.ErrNotFound) {
 		s.writeError(w, http.StatusNotFound, "Room not found")
@@ -407,39 +426,62 @@ func (s *Server) handleCreateRoomGuestLink(w http.ResponseWriter, r *http.Reques
 
 	meeting, _, err := s.store.Chat().GetMeetingByRoomID(r.Context(), tenantID, roomID)
 	if errors.Is(err, store.ErrNotFound) {
-		// Allow attaching a guest link to any non-DM room by creating an ad-hoc meeting record.
+		// Allow attaching a guest link to any non-DM channel by reusing one dedicated
+		// ad-hoc guest meeting per channel with a bounded default window (D11: generic title).
 		if room.Kind == store.RoomKindDM {
 			s.writeError(w, http.StatusBadRequest, "External guest links are only available in channels and meeting rooms")
 			return
 		}
-		meetingID := "mtg_" + uuid.Must(uuid.NewV7()).String()
 		rawTok, err := chat.GenerateOpaqueToken()
 		if err != nil {
 			s.writeError(w, http.StatusInternalServerError, "Failed to generate guest token")
 			return
 		}
-		// Insert meeting directly linked to existing room via CreateMeetingGuest after creating meeting row.
-		// Reuse UpsertMeeting? No, UpsertMeeting inserts a new room; for an existing channel we only mint on meeting rooms
-		// OR return a new meeting link cleanly. Let's keep guest links strictly on meeting rooms or attach directly!
-		if _, err := s.store.Chat().UpsertMeeting(r.Context(), store.UpsertMeetingParams{
-			ID:            meetingID,
-			TenantID:      tenantID,
-			OrganizerID:   user.ID,
-			OrganizerSub:  user.ID,
-			Title:         "Guest meeting", // D11: guests never see the channel's name
-			MemberUserIDs: []string{user.ID},
-			NewGuestTokens: map[string]store.MeetingGuest{
-				"guest-1": {MeetingID: meetingID, GuestKey: "guest-1", TokenHash: chat.HashMeetingToken(rawTok)},
+		meetingID := channelGuestMeetingID(roomID)
+		guestKey := newGuestInviteKey()
+		now := time.Now().UTC()
+		windowEnd := now.Add(defaultAdHocMeetingWindow)
+		res, err := s.store.Chat().EnsureChannelMeetingGuest(r.Context(), store.ChannelMeetingGuestParams{
+			TenantID:    tenantID,
+			MeetingID:   meetingID,
+			OrganizerID: user.ID,
+			Title:       "Guest meeting", // D11: guests never see the channel's name
+			Guest: store.MeetingGuest{
+				TenantID:  tenantID,
+				MeetingID: meetingID,
+				GuestKey:  guestKey,
+				TokenHash: chat.HashMeetingToken(rawTok),
 			},
-			KeepGuestKeys: map[string]struct{}{"guest-1": {}},
-		}); err != nil {
+			Window: store.MeetingWindow{
+				MeetingID: meetingID,
+				StartsAt:  now.UnixMilli(),
+				EndsAt:    windowEnd.UnixMilli(),
+			},
+			MaxActive: maxMeetingGuests,
+			NowMs:     now.UnixMilli(),
+		})
+		if errors.Is(err, store.ErrMeetingGuestLimitReached) {
+			s.writeError(w, http.StatusConflict, "Too many active guest links for this meeting")
+			return
+		}
+		if err != nil {
 			s.writeError(w, http.StatusInternalServerError, "Failed to create guest meeting link")
 			return
+		}
+		for _, gid := range res.RevokedGuestIDs {
+			_ = s.chatHub.RevokeUser(r.Context(), gid)
+		}
+		for _, gk := range res.RevokedGuestKeys {
+			s.lobby.RevokeGuestKey(r.Context(), res.Meeting.TenantID, res.Meeting.ID, gk)
 		}
 		baseURL := strings.TrimRight(s.config.Server.AppURL, "/")
 		s.writeJSON(w, http.StatusCreated, map[string]any{
 			"guest_url":  baseURL + "/meet/" + rawTok,
 			"guest_path": "/meet/" + rawTok,
+			"guest_key":  guestKey,
+			"meeting_id": res.Meeting.ID,
+			"room_id":    res.Room.ID,
+			"expires_at": res.ExpiresAt,
 		})
 		return
 	}
@@ -457,13 +499,22 @@ func (s *Server) handleCreateRoomGuestLink(w http.ResponseWriter, r *http.Reques
 		s.writeError(w, http.StatusInternalServerError, "Failed to generate guest token")
 		return
 	}
+	guestKey := newGuestInviteKey()
 	guest := &store.MeetingGuest{
 		TenantID:  meeting.TenantID,
 		MeetingID: meeting.ID,
-		GuestKey:  "invite-" + uuid.Must(uuid.NewV7()).String()[:8],
+		GuestKey:  guestKey,
 		TokenHash: chat.HashMeetingToken(rawTok),
 	}
-	if err := s.store.Chat().CreateMeetingGuest(r.Context(), guest); err != nil {
+	if err := s.store.Chat().CreateMeetingGuestCapped(r.Context(), guest, maxMeetingGuests); err != nil {
+		if errors.Is(err, store.ErrMeetingGuestLimitReached) {
+			s.writeError(w, http.StatusConflict, "Too many active guest links for this meeting")
+			return
+		}
+		if errors.Is(err, store.ErrRoomClosed) {
+			s.writeError(w, http.StatusConflict, "Meeting is closed")
+			return
+		}
 		s.writeError(w, http.StatusInternalServerError, "Failed to save guest invite")
 		return
 	}
@@ -471,7 +522,250 @@ func (s *Server) handleCreateRoomGuestLink(w http.ResponseWriter, r *http.Reques
 	s.writeJSON(w, http.StatusCreated, map[string]any{
 		"guest_url":  baseURL + "/meet/" + rawTok,
 		"guest_path": "/meet/" + rawTok,
+		"guest_key":  guestKey,
+		"meeting_id": meeting.ID,
+		"room_id":    meeting.RoomID,
 	})
+}
+
+func (s *Server) resolveRoomMeeting(r *http.Request, tenantID, roomID string) (*store.Meeting, []store.MeetingWindow, []store.MeetingGuest, error) {
+	ctx := r.Context()
+	if m, _, err := s.store.Chat().GetMeetingByRoomID(ctx, tenantID, roomID); err == nil {
+		return s.store.Chat().GetMeeting(ctx, tenantID, m.ID)
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return nil, nil, nil, err
+	}
+	return s.store.Chat().GetMeeting(ctx, tenantID, channelGuestMeetingID(roomID))
+}
+
+func canManageRoomMeeting(member *store.RoomMember, user *store.User, meeting *store.Meeting) bool {
+	if isRoomModerator(member, user) {
+		return true
+	}
+	if user == nil || meeting == nil || meeting.OrganizerSub == "" {
+		return false
+	}
+	if meeting.OrganizerSub == user.ID {
+		return true
+	}
+	return user.SSOSubject != "" && meeting.OrganizerSub == user.SSOSubject
+}
+
+// GET /api/v1/rooms/{id}/meeting/guest-links — lists a room's meeting guest links (without tokens).
+func (s *Server) handleListRoomGuestLinks(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	user, _, ok := s.currentUser(w, r)
+	if !ok {
+		return
+	}
+	if user.Role == "bot" {
+		s.writeError(w, http.StatusForbidden, "Bot accounts cannot manage meeting links")
+		return
+	}
+	tenantID, ok := s.requireUserTenant(w, r, user)
+	if !ok {
+		return
+	}
+	roomID := r.PathValue("id")
+	if _, ok := s.requireRoomMember(w, r, tenantID, roomID, user.ID); !ok {
+		return
+	}
+	meeting, windows, guests, err := s.resolveRoomMeeting(r, tenantID, roomID)
+	if errors.Is(err, store.ErrNotFound) {
+		s.writeError(w, http.StatusNotFound, "Meeting not found")
+		return
+	}
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, "Failed to load meeting")
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"meeting_id":  meeting.ID,
+		"room_id":     meeting.RoomID,
+		"closed_at":   meeting.ClosedAt,
+		"windows":     windows,
+		"guest_links": guests,
+	})
+}
+
+// DELETE /api/v1/rooms/{id}/meeting/guest-links/{key} — revokes one guest invite link and evicts its live guest session.
+func (s *Server) handleRevokeRoomGuestLink(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	user, _, ok := s.currentUser(w, r)
+	if !ok {
+		return
+	}
+	if user.Role == "bot" {
+		s.writeError(w, http.StatusForbidden, "Bot accounts cannot revoke meeting links")
+		return
+	}
+	tenantID, ok := s.requireUserTenant(w, r, user)
+	if !ok {
+		return
+	}
+	roomID := r.PathValue("id")
+	guestKey := strings.TrimSpace(r.PathValue("key"))
+	if guestKey == "" || len(guestKey) > 128 {
+		s.writeError(w, http.StatusBadRequest, "Invalid guest link key")
+		return
+	}
+	member, ok := s.requireRoomMember(w, r, tenantID, roomID, user.ID)
+	if !ok {
+		return
+	}
+	meeting, _, _, err := s.resolveRoomMeeting(r, tenantID, roomID)
+	if errors.Is(err, store.ErrNotFound) {
+		s.writeError(w, http.StatusNotFound, "Meeting not found")
+		return
+	}
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, "Failed to load meeting")
+		return
+	}
+	if !canManageRoomMeeting(member, user, meeting) {
+		s.writeError(w, http.StatusForbidden, "Room moderator or meeting organizer role required")
+		return
+	}
+	revokedGuestIDs, err := s.store.Chat().RevokeMeetingGuest(r.Context(), tenantID, meeting.ID, guestKey)
+	if errors.Is(err, store.ErrNotFound) {
+		s.writeError(w, http.StatusNotFound, "Guest link not found")
+		return
+	}
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, "Failed to revoke guest link")
+		return
+	}
+	for _, gid := range revokedGuestIDs {
+		_ = s.chatHub.RevokeUser(r.Context(), gid)
+	}
+	s.lobby.RevokeGuestKey(r.Context(), meeting.TenantID, meeting.ID, guestKey)
+	if s.config.Tenancy.IsMultiTenant() && len(revokedGuestIDs) > 0 {
+		if err := s.calls.DrainCleanup(r.Context(), tenantID, ""); err != nil {
+			s.writeError(w, http.StatusServiceUnavailable, "Guest media cleanup is pending; retry")
+			return
+		}
+	}
+	s.audit(r.Context(), user.ID, r, "meeting.guest_link_revoked", meeting.ID, "")
+	s.writeJSON(w, http.StatusOK, map[string]bool{"revoked": true})
+}
+
+// DELETE /api/v1/rooms/{id}/meeting/guest-link — revokes all active guest invite links for the room's meeting.
+func (s *Server) handleRevokeAllRoomGuestLinks(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	user, _, ok := s.currentUser(w, r)
+	if !ok {
+		return
+	}
+	if user.Role == "bot" {
+		s.writeError(w, http.StatusForbidden, "Bot accounts cannot revoke meeting links")
+		return
+	}
+	tenantID, ok := s.requireUserTenant(w, r, user)
+	if !ok {
+		return
+	}
+	roomID := r.PathValue("id")
+	member, ok := s.requireRoomMember(w, r, tenantID, roomID, user.ID)
+	if !ok {
+		return
+	}
+	meeting, _, _, err := s.resolveRoomMeeting(r, tenantID, roomID)
+	if errors.Is(err, store.ErrNotFound) {
+		s.writeError(w, http.StatusNotFound, "Meeting not found")
+		return
+	}
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, "Failed to load meeting")
+		return
+	}
+	if !canManageRoomMeeting(member, user, meeting) {
+		s.writeError(w, http.StatusForbidden, "Room moderator or meeting organizer role required")
+		return
+	}
+	revokedKeys, revokedGuestIDs, err := s.store.Chat().RevokeAllMeetingGuests(r.Context(), tenantID, meeting.ID)
+	if errors.Is(err, store.ErrNotFound) {
+		s.writeError(w, http.StatusNotFound, "Meeting not found")
+		return
+	}
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, "Failed to revoke guest links")
+		return
+	}
+	for _, gid := range revokedGuestIDs {
+		_ = s.chatHub.RevokeUser(r.Context(), gid)
+	}
+	for _, gk := range revokedKeys {
+		s.lobby.RevokeGuestKey(r.Context(), meeting.TenantID, meeting.ID, gk)
+	}
+	if s.config.Tenancy.IsMultiTenant() && len(revokedGuestIDs) > 0 {
+		if err := s.calls.DrainCleanup(r.Context(), tenantID, ""); err != nil {
+			s.writeError(w, http.StatusServiceUnavailable, "Guest media cleanup is pending; retry")
+			return
+		}
+	}
+	s.audit(r.Context(), user.ID, r, "meeting.guest_link_revoked", meeting.ID, "")
+	s.writeJSON(w, http.StatusOK, map[string]any{"revoked": len(revokedKeys)})
+}
+
+// POST /api/v1/rooms/{id}/meeting/close — closes the room's meeting, revoking all guest links and evicting live guests.
+func (s *Server) handleCloseRoomMeeting(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	user, _, ok := s.currentUser(w, r)
+	if !ok {
+		return
+	}
+	if user.Role == "bot" {
+		s.writeError(w, http.StatusForbidden, "Bot accounts cannot close meetings")
+		return
+	}
+	tenantID, ok := s.requireUserTenant(w, r, user)
+	if !ok {
+		return
+	}
+	roomID := r.PathValue("id")
+	member, ok := s.requireRoomMember(w, r, tenantID, roomID, user.ID)
+	if !ok {
+		return
+	}
+	meeting, _, _, err := s.resolveRoomMeeting(r, tenantID, roomID)
+	if errors.Is(err, store.ErrNotFound) {
+		s.writeError(w, http.StatusNotFound, "Meeting not found")
+		return
+	}
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, "Failed to load meeting")
+		return
+	}
+	if !canManageRoomMeeting(member, user, meeting) {
+		s.writeError(w, http.StatusForbidden, "Room moderator or meeting organizer role required")
+		return
+	}
+	closed, err := s.store.Chat().CloseMeeting(r.Context(), tenantID, meeting.ID)
+	if errors.Is(err, store.ErrNotFound) {
+		s.writeError(w, http.StatusNotFound, "Meeting not found")
+		return
+	}
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, "Failed to close meeting")
+		return
+	}
+	for _, gid := range closed.RevokedGuestIDs {
+		_ = s.chatHub.RevokeUser(r.Context(), gid)
+	}
+	s.lobby.RevokeMeeting(r.Context(), closed.RoomID)
+	_ = s.chatHub.PublishRoom(r.Context(), closed.RoomID, chat.Event{
+		Type:   chat.EventRoomClosed,
+		RoomID: closed.RoomID,
+		Data:   chat.MustMarshalData(map[string]any{"room_id": closed.RoomID, "meeting_id": closed.ID}),
+	})
+	if s.config.Tenancy.IsMultiTenant() {
+		if err := s.calls.DrainCleanup(r.Context(), tenantID, ""); err != nil {
+			s.writeError(w, http.StatusServiceUnavailable, "Meeting media cleanup is pending; retry")
+			return
+		}
+	}
+	s.audit(r.Context(), user.ID, r, "meeting.closed", closed.ID, "")
+	s.writeJSON(w, http.StatusOK, map[string]bool{"closed": true})
 }
 
 // ---------------------------------------------------------------------
@@ -786,17 +1080,18 @@ func (s *Server) handleGuestCallLeave(w http.ResponseWriter, r *http.Request) {
 // GET /api/meet/{token}/messages
 func (s *Server) handleGuestListMessages(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	_, meeting, ok := s.authenticateGuestRequest(w, r, true)
+	sess, meeting, ok := s.authenticateGuestRequest(w, r, true)
 	if !ok {
 		return
 	}
 	q := store.MessagePageQuery{
 		TenantID: meeting.TenantID,
 		RoomID:   meeting.RoomID,
+		AfterSeq: sess.AdmittedAfterSeq,
 		Limit:    50,
 	}
 	if v := r.URL.Query().Get("after_seq"); v != "" {
-		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > q.AfterSeq {
 			q.AfterSeq = n
 		}
 	}
