@@ -113,3 +113,29 @@ func TestTenantPolicyEnableRefusedWhileCallEvictionsPending(t *testing.T) {
 		t.Fatalf("in-flight raced enable mutated tenant: %+v", gotA)
 	}
 }
+
+// Both link-grant transactions re-read the guest switch under the tenant lock: with it off
+// they refuse before any room or membership lookup, so a handler-side check cannot be raced.
+func TestLinkGrantsRefuseWhileGuestSwitchOff(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	opened, err := Open(ctx, testdb.Config(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = opened.Close() })
+	org := "00000000-0000-4000-8000-0000000000c3"
+	if _, err := opened.Chat().EnsureTenant(ctx, org); err != nil {
+		t.Fatal(err)
+	}
+	g := MeetingGuest{TenantID: org, MeetingID: "m", GuestKey: "k", TokenHash: "h"}
+	if err := opened.Chat().CreateMeetingGuestCapped(ctx, &g, 5, "u"); !errors.Is(err, ErrMeetingGuestsOff) {
+		t.Fatalf("CreateMeetingGuestCapped = %v, want ErrMeetingGuestsOff", err)
+	}
+	_, err = opened.Chat().EnsureChannelMeetingGuest(ctx, ChannelMeetingGuestParams{
+		TenantID: org, SourceRoomID: "rm", MeetingID: "m", OrganizerID: "u", Guest: g,
+	})
+	if !errors.Is(err, ErrMeetingGuestsOff) {
+		t.Fatalf("EnsureChannelMeetingGuest = %v, want ErrMeetingGuestsOff", err)
+	}
+}
