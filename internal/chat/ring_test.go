@@ -288,7 +288,7 @@ type guardDuringAnswer struct {
 	guard error
 }
 
-func (s *guardDuringAnswer) AnswerRing(ctx context.Context, a store.RingAnswer, seats store.RingSeats) (store.RingJoin, error) {
+func (s *guardDuringAnswer) runGuard(ctx context.Context) {
 	due, err := s.ChatStore.DueWakes(ctx, 0, 0)
 	for _, w := range due {
 		l, lerr := s.ChatStore.LeaseWake(ctx, w.ID, "worker")
@@ -298,7 +298,16 @@ func (s *guardDuringAnswer) AnswerRing(ctx context.Context, a store.RingAnswer, 
 		err = errors.Join(err, lerr)
 	}
 	s.guard = err
+}
+
+func (s *guardDuringAnswer) AnswerRing(ctx context.Context, a store.RingAnswer, seats store.RingSeats) (store.RingJoin, error) {
+	s.runGuard(ctx)
 	return s.ChatStore.AnswerRing(ctx, a, seats)
+}
+
+func (s *guardDuringAnswer) RingTargetJoined(ctx context.Context, callID, userID string) error {
+	s.runGuard(ctx)
+	return s.ChatStore.RingTargetJoined(ctx, callID, userID)
 }
 
 // A send guard or claim that runs while a ring_id join is between admission and its answer
@@ -326,5 +335,32 @@ func TestRingAnswerSurvivesGuardDuringAdmission(t *testing.T) {
 	}
 	if !f.m.RingSeats()(g.CallID, "bob", f.hash["bob"]) {
 		t.Fatal("the committed answer's seat is hidden from ring checks")
+	}
+}
+
+// The same for a plain join (no ring_id, say from the web): a guard running before its rings
+// are marked answered does not cancel them, so the other devices learn "answered".
+func TestRingPlainJoinSurvivesGuardBeforeAnswer(t *testing.T) {
+	t.Parallel()
+	f := newRingFixture(t, map[string]string{"alice": "user", "bob": "user"})
+	wrapped := &guardDuringAnswer{ChatStore: f.st.Chat()}
+	f.m = NewCallManager(wrapped, nil, fakeLiveKitClient(t), nil)
+	wrapped.m = f.m
+	g, err := f.join("alice", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ring := f.rings(`call_generation = ? AND target_user_id = 'bob'`, g.CallID)
+	if len(ring) != 1 {
+		t.Fatalf("rings: %v", ring)
+	}
+	if _, err := f.join("bob", "", false); err != nil || wrapped.guard != nil {
+		t.Fatalf("join with a guard in between: %v (guard %v)", err, wrapped.guard)
+	}
+	if len(f.rings(`id = ? AND state = 'answered'`, ring[0])) != 1 {
+		t.Fatal("a plain join's ring was not answered")
+	}
+	if !f.m.RingSeats()(g.CallID, "bob", f.hash["bob"]) {
+		t.Fatal("the joined peer is hidden from ring checks")
 	}
 }

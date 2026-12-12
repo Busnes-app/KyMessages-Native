@@ -97,7 +97,7 @@ type activeCall struct {
 type callPeer struct {
 	CallPeerState
 	sessionHash     string
-	answering       bool // a ring answer not committed yet: ring checks don't see the seat
+	answering       bool // its rings not answered yet: ring checks don't see the seat
 	issuedEpoch     int
 	migratedEpoch   int
 	disconnectTimer *time.Timer
@@ -288,7 +288,7 @@ func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallR
 			JoinedAt:    time.Now().UTC().UnixMilli(),
 		},
 		sessionHash: req.SessionHash,
-		answering:   ringPending,
+		answering:   ringPending || (!created && !req.IsGuest && ringCall == ""),
 	}
 
 	// Temporarily evaluate candidate peer map before mutating live state so strict privacy
@@ -380,6 +380,7 @@ func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallR
 		if err := m.chatStore.RingTargetJoined(ctx, sessionCopy.ID, req.UserID); err != nil {
 			log.Printf("[CALL] answering rings of call %s failed", sessionCopy.ID)
 		}
+		m.revealPeer(peer)
 	}
 
 	var lkURL, lkToken string
@@ -406,9 +407,7 @@ func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallR
 			m.Leave(ctx, req.RoomID, req.UserID)
 			return nil, err
 		}
-		m.mu.Lock()
-		peer.answering = false
-		m.mu.Unlock()
+		m.revealPeer(peer)
 	}
 
 	// Broadcast updated call state to the room.
@@ -433,6 +432,13 @@ func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallR
 		Peers:        statePayload.Peers,
 		Started:      created,
 	}, nil
+}
+
+// revealPeer shows a joined peer to ring checks once its rings are answered.
+func (m *CallManager) revealPeer(p *callPeer) {
+	m.mu.Lock()
+	p.answering = false
+	m.mu.Unlock()
 }
 
 // ringAnswer binds a ring_id join to the joining session, user and room.
