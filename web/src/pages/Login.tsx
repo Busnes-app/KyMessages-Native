@@ -1,10 +1,11 @@
+import { LoginLoader } from '../LoginLoader';
 import React, { useEffect, useRef, useState } from 'react';
 import { Key, AlertCircle, LogIn } from 'lucide-react';
 import { CaptchaWidget } from '../components/CaptchaWidget';
 import { LegalFooter } from '../components/LegalFooter';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { obj, parseUser, str, type SessionUser } from '../dto';
-import { names } from '../brand';
+import { names, profile } from '../brand';
 import { startKeyringSignIn, type KeyringSettings } from '../chat/keyring';
 import { PQCUnavailable } from '../pqc/index';
 
@@ -45,6 +46,7 @@ export function HostedSignIn({ manual, keyring }: { manual: boolean; keyring?: K
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [manual, start]);
 
+  if (profile !== 'ky' && !manual && !err) return <LoginLoader />;
   return (
     <main className="panel" style={{ margin: '2rem auto', maxWidth: 420 }}>
       {err && <p role="alert">{err}</p>}
