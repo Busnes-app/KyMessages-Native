@@ -113,12 +113,50 @@ func (s *Server) ringLoop(ctx context.Context) {
 
 func (s *Server) ringTick(ctx context.Context) {
 	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	err := s.rings.Chat().ExpireDueRings(rctx)
+	noAnswer, err := s.rings.Chat().ExpireDueRings(rctx)
 	cancel()
 	if err != nil && ctx.Err() == nil {
 		log.Printf("[RING] expiry failed: %v", err)
 	}
+	s.publishNoAnswer(ctx, noAnswer)
 	s.sendDueWakes(ctx)
+}
+
+// noAnswerTries bounds the passes (about one a second) a refused "No answer" report is
+// retried before it is dropped.
+const noAnswerTries = 30
+
+type noAnswerRetry struct {
+	call  store.NoAnswerCall
+	tries int
+}
+
+// publishNoAnswer goes over the bus, so the room's call owner (any pod in multi mode)
+// re-sends call.state. The expiry behind a report is already final and nothing reports it
+// again, so a report the bus refuses is kept and retried on the next passes, at most
+// noAnswerTries times.
+func (s *Server) publishNoAnswer(ctx context.Context, calls []store.NoAnswerCall) {
+	s.noAnswerMu.Lock()
+	pending := s.noAnswerRetry
+	s.noAnswerRetry = nil
+	s.noAnswerMu.Unlock()
+	for _, n := range calls {
+		pending = append(pending, noAnswerRetry{call: n})
+	}
+	var keep []noAnswerRetry
+	for _, p := range pending {
+		n := p.call
+		if err := s.chatHub.PublishCallNoAnswer(ctx, n.TenantID, n.RoomID, n.CallID); err != nil && ctx.Err() == nil {
+			if p.tries++; p.tries < noAnswerTries {
+				keep = append(keep, p)
+			}
+		}
+	}
+	if len(keep) > 0 {
+		s.noAnswerMu.Lock()
+		s.noAnswerRetry = append(s.noAnswerRetry, keep...)
+		s.noAnswerMu.Unlock()
+	}
 }
 
 func (s *Server) sweepRings(ctx context.Context) {
@@ -129,9 +167,11 @@ func (s *Server) sweepRings(ctx context.Context) {
 			return
 		}
 	}
-	if err := s.rings.Chat().SweepRings(rctx, s.calls.RingSeats()); err != nil && ctx.Err() == nil {
+	noAnswer, err := s.rings.Chat().SweepRings(rctx, s.calls.RingSeats())
+	if err != nil && ctx.Err() == nil {
 		log.Printf("[RING] sweep failed: %v", err)
 	}
+	s.publishNoAnswer(ctx, noAnswer)
 }
 
 // sendDueWakes starts sends for due wakes in the background and returns at once, so a slow

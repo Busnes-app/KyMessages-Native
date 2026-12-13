@@ -134,7 +134,9 @@ func TestRingRevocationOfUnsentRingAndQueuedEnd(t *testing.T) {
 	}
 	// Unsent past its 60 s, the sweep clears the snapshot and the wake id.
 	f.exec(`UPDATE push_wakes SET expires_at = ? WHERE kind = 'ring_end'`, f.dbNow()-1)
-	f.must(f.s.Chat().SweepRings(f.ctx, f.seats))
+	if _, err := f.s.Chat().SweepRings(f.ctx, f.seats); err != nil {
+		f.t.Fatal(err)
+	}
 	if f.count(`SELECT COUNT(*) FROM push_wakes WHERE target_snapshot_sealed IS NOT NULL OR wake_sealed IS NOT NULL`) != 0 {
 		t.Fatal("sweep kept the snapshot")
 	}

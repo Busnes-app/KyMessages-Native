@@ -13,6 +13,8 @@ func (c *chatStore) ringTx(ctx context.Context, fn func(tx *sql.Tx, now int64) e
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	c.store.trackNoAnswer(tx)
+	defer c.store.untrackNoAnswer(tx, false)
 	now, err := c.store.nowTx(ctx, tx)
 	if err != nil {
 		return err
@@ -24,7 +26,53 @@ func (c *chatStore) ringTx(ctx context.Context, fn func(tx *sql.Tx, now int64) e
 	if cerr := tx.Commit(); cerr != nil {
 		return cerr
 	}
+	c.store.untrackNoAnswer(tx, true)
 	return err // these two keep the ring's finalization
+}
+
+func (s *SQLStore) trackNoAnswer(tx *sql.Tx) {
+	s.noAnswerMu.Lock()
+	defer s.noAnswerMu.Unlock()
+	if s.noAnswerTxs == nil {
+		s.noAnswerTxs = map[*sql.Tx][]string{}
+	}
+	s.noAnswerTxs[tx] = nil
+}
+
+// untrackNoAnswer forgets tx; committed, its reports join the queue.
+func (s *SQLStore) untrackNoAnswer(tx *sql.Tx, committed bool) {
+	s.noAnswerMu.Lock()
+	defer s.noAnswerMu.Unlock()
+	if committed {
+		s.noAnswerQueue = append(s.noAnswerQueue, s.noAnswerTxs[tx]...)
+	}
+	delete(s.noAnswerTxs, tx)
+}
+
+// recordNoAnswer keeps call generations for tx when it is a tracked ring transaction; it
+// reports whether it is.
+func (s *SQLStore) recordNoAnswer(tx *sql.Tx, gens []string) bool {
+	s.noAnswerMu.Lock()
+	defer s.noAnswerMu.Unlock()
+	pending, ok := s.noAnswerTxs[tx]
+	if ok {
+		s.noAnswerTxs[tx] = append(pending, gens...)
+	}
+	return ok
+}
+
+func (s *SQLStore) drainNoAnswer() []string {
+	s.noAnswerMu.Lock()
+	defer s.noAnswerMu.Unlock()
+	out := s.noAnswerQueue
+	s.noAnswerQueue = nil
+	return out
+}
+
+func (s *SQLStore) requeueNoAnswer(gens []string) {
+	s.noAnswerMu.Lock()
+	defer s.noAnswerMu.Unlock()
+	s.noAnswerQueue = append(s.noAnswerQueue, gens...)
 }
 
 // RingTargetJoined answers userID's rings for callID when they join it from any device
@@ -54,31 +102,88 @@ func (c *chatStore) CancelCallRings(ctx context.Context, cs *CallSession, caller
 	})
 }
 
-// ExpireDueRings marks every open ring past expires_at expired (the owner's ~1 s timer).
-func (c *chatStore) ExpireDueRings(ctx context.Context) error {
-	return c.ringTx(ctx, func(tx *sql.Tx, now int64) error {
-		return c.store.endRingsTx(ctx, tx, now, ringEnd{state: RingExpired, ends: true}, `expires_at <= ?`, now)
+// NoAnswerCall is a call whose rings all ended unanswered, the last by expiry.
+type NoAnswerCall struct{ TenantID, RoomID, CallID string }
+
+// ExpireDueRings marks every open ring past expires_at expired (the owner's ~1 s timer). It
+// returns the calls this expiry left with no open and no answered ring: "No answer".
+func (c *chatStore) ExpireDueRings(ctx context.Context) ([]NoAnswerCall, error) {
+	var out []NoAnswerCall
+	queued := c.store.drainNoAnswer()
+	err := c.ringTx(ctx, func(tx *sql.Tx, now int64) error {
+		gens := map[string]bool{}
+		for _, gen := range queued {
+			gens[gen] = true
+		}
+		if err := c.store.endRingsTx(ctx, tx, now, ringEnd{state: RingExpired, ends: true, gens: gens}, `expires_at <= ?`, now); err != nil {
+			return err
+		}
+		found, err := c.store.noAnswerTx(ctx, tx, gens)
+		out = found
+		return err
 	})
+	if err != nil {
+		c.store.requeueNoAnswer(queued)
+		return nil, err // nothing committed: nothing to report
+	}
+	return out, nil
+}
+
+// CallNoAnswer reports whether callID's rings in tenantID all ended unanswered, at least one
+// by expiry: a new call owner rebuilds "No answer" from it.
+func (c *chatStore) CallNoAnswer(ctx context.Context, tenantID, callID string) (bool, error) {
+	tenant := normalizeTenant(tenantID)
+	var one int
+	err := c.store.db.QueryRowContext(ctx, c.store.rebind(`SELECT 1 FROM call_rings WHERE call_generation = ? AND room_tenant_id = ?
+		AND state = 'expired' AND NOT EXISTS (SELECT 1 FROM call_rings WHERE call_generation = ? AND room_tenant_id = ?
+			AND state IN ('pending','ringing','answered')) LIMIT 1`), callID, tenant, callID, tenant).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// noAnswerTx returns the calls among gens (call generations whose rings just expired) left
+// with no open and no answered ring.
+func (s *SQLStore) noAnswerTx(ctx context.Context, tx *sql.Tx, gens map[string]bool) ([]NoAnswerCall, error) {
+	var out []NoAnswerCall
+	for gen := range gens {
+		n := NoAnswerCall{CallID: gen}
+		err := tx.QueryRowContext(ctx, s.rebind(`SELECT room_tenant_id, room_id FROM call_rings WHERE call_generation = ?
+			AND NOT EXISTS (SELECT 1 FROM call_rings WHERE call_generation = ? AND state IN ('pending','ringing','answered'))
+			LIMIT 1`), gen, gen).Scan(&n.TenantID, &n.RoomID)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, nil
 }
 
 // SweepRings is the 30 s reconcile and retention pass (§4.3): open rings past expiry are
 // expired; those whose generation is no longer active, whose caller holds no seat or whose
 // target session is gone are cancelled (ends queued for sent ones); expired wakes lose their
-// sealed values; wakes go 10 min after expiry and final rings 24 h after ending.
-func (c *chatStore) SweepRings(ctx context.Context, seats RingSeats) error {
+// sealed values; wakes go 10 min after expiry and final rings 24 h after ending. It returns
+// what its expiry reports as "No answer", as ExpireDueRings does.
+func (c *chatStore) SweepRings(ctx context.Context, seats RingSeats) ([]NoAnswerCall, error) {
 	st := c.store
-	if err := c.ExpireDueRings(ctx); err != nil {
-		return err
+	noAnswer, err := c.ExpireDueRings(ctx)
+	if err != nil {
+		return nil, err
 	}
 	rows, err := st.db.QueryContext(ctx, `SELECT id FROM call_rings WHERE `+openRingSQL+` LIMIT 1000`)
 	if err != nil {
-		return err
+		return noAnswer, err
 	}
 	ids, err := scanStrings(rows)
 	if err != nil {
-		return err
+		return noAnswer, err
 	}
 	for _, id := range ids {
+		var expired []NoAnswerCall
 		if err := c.ringTx(ctx, func(tx *sql.Tx, now int64) error {
 			r, err := st.lockRingTx(ctx, tx, `id = ?`, id)
 			if errors.Is(err, ErrNotFound) || (err == nil && !r.open()) {
@@ -102,14 +207,23 @@ func (c *chatStore) SweepRings(ctx context.Context, seats RingSeats) error {
 			if state == "" {
 				return nil
 			}
-			return st.endRingsTx(ctx, tx, now, ringEnd{state: state, ends: true}, `id = ?`, r.id)
-		}); err != nil {
+			if state != RingExpired {
+				return st.endRingsTx(ctx, tx, now, ringEnd{state: state, ends: true}, `id = ?`, r.id)
+			}
+			gens := map[string]bool{}
+			if err := st.endRingsTx(ctx, tx, now, ringEnd{state: state, ends: true, gens: gens}, `id = ?`, r.id); err != nil {
+				return err
+			}
+			expired, err = st.noAnswerTx(ctx, tx, gens)
 			return err
+		}); err != nil {
+			return noAnswer, err
 		}
+		noAnswer = append(noAnswer, expired...)
 	}
 	now, err := st.nowTx(ctx, st.db)
 	if err != nil {
-		return err
+		return noAnswer, err
 	}
 	for _, q := range []struct {
 		sql  string
@@ -121,10 +235,10 @@ func (c *chatStore) SweepRings(ctx context.Context, seats RingSeats) error {
 		{`DELETE FROM call_rings WHERE state NOT IN ('pending','ringing') AND ended_at < ?`, []any{now - ringRetention}},
 	} {
 		if _, err := st.db.ExecContext(ctx, st.rebind(q.sql), q.args...); err != nil {
-			return err
+			return noAnswer, err
 		}
 	}
-	return nil
+	return noAnswer, nil
 }
 
 // RingClaim is POST /api/v1/wakes/{w}/claim's answer. The room and caller fields are set

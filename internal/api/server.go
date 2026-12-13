@@ -55,6 +55,8 @@ type Server struct {
 	wakeBusy         map[string]bool // wakes sending on this pod
 	wakeOrgs         map[string]int  // in-flight sends per target org
 	wakeUsers        map[string]int  // in-flight sends per target org and user
+	noAnswerMu       sync.Mutex
+	noAnswerRetry    []noAnswerRetry // "No answer" reports the bus refused, retried each pass
 	rings            store.Store     // the ring loop's store, fixed at NewServer (tests swap s.store)
 	sessions         *auth.SessionManager
 	pairing          *devices.PairingService

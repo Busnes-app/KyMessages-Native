@@ -68,7 +68,13 @@ func (m *CallManager) ownedRoom(ctx context.Context, tenant, room string) (*acti
 		if err != nil {
 			return nil, err
 		}
-		cached = &activeCall{session: *session, tenant: *policy, peers: make(map[string]*callPeer)}
+		// "No answer" lived in the old owner's memory and its final rings report no expiry
+		// again: rebuild it from them. Who joined and left before is not recorded.
+		noAnswer, err := m.chatStore.CallNoAnswer(ctx, tenant, session.ID)
+		if err != nil {
+			return nil, err
+		}
+		cached = &activeCall{session: *session, tenant: *policy, peers: make(map[string]*callPeer), noAnswer: noAnswer}
 		m.mu.Lock()
 		m.forgetRoomLocked(room)
 		m.calls[room] = cached
@@ -321,6 +327,7 @@ func (m *CallManager) joinOwned(ctx context.Context, req JoinCallRequest) (respo
 		previous.disconnectTimer.Stop()
 	}
 	c.peers[peerID] = peer
+	c.othersJoined = c.othersJoined || req.UserID != c.session.StartedBy
 	m.calls[req.RoomID] = c
 	if m.userCalls[req.UserID] == nil {
 		m.userCalls[req.UserID] = make(map[string]string)

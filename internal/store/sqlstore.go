@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -16,6 +17,13 @@ import (
 
 // SQLStore implements Store on top of database/sql.
 type SQLStore struct {
+	// Call generations with a ring expired outside the timer (a claim, decline or send
+	// guard): kept per open ring transaction, queued on commit, and rechecked for "No
+	// answer" by the next ExpireDueRings, after every concurrent writer has committed.
+	noAnswerMu    sync.Mutex
+	noAnswerTxs   map[*sql.Tx][]string
+	noAnswerQueue []string
+
 	db          *sql.DB
 	readDB      *sql.DB
 	driver      string
