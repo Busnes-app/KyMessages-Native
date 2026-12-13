@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Loading">
+  <style>
+    svg { --tile: #5b4482; --bird: #fff; --bough: .52; --loop: 2.4s; }
+    @media (prefers-color-scheme: dark) {
+      svg { --tile: #baa6e3; --bird: #1e212b; --bough: .46; }
+    }
+    .branch { transform-origin: 20px 64px; }
+    .body { transform-origin: 32px 36px; }
+    .eye { transform-origin: 37px 17.4px; }
+    .sound { opacity: 0; transform-origin: 42px 17px; }
+    @media (prefers-reduced-motion: no-preference) {
+      .branch { animation: flex var(--loop) ease-in-out infinite; }
+      .step { animation: step var(--loop) linear infinite; }
+      .hop { animation: hop var(--loop) ease-in-out infinite; }
+      .body { animation: pose var(--loop) ease-in-out infinite; }
+      .eye { animation: blink var(--loop) ease-in-out infinite; }
+      .sound { animation: chirp var(--loop) linear infinite; }
+      .echo { animation-delay: .135s; }
+    }
+    @keyframes step {
+      0%, 8%, 80%, 100% { transform: translateX(0); }
+      24%, 64% { transform: translateX(-5px); }
+    }
+    @keyframes hop {
+      0%, 8%, 24%, 32%, 64%, 80%, 88%, 100% { transform: translateY(0); }
+      8%, 64% { animation-timing-function: cubic-bezier(.33,.66,.66,1); }
+      16%, 72% { transform: translateY(-8.5px); animation-timing-function: cubic-bezier(.33,0,.66,.34); }
+      26%, 82% { transform: translateY(1.2px); }
+      29%, 85% { transform: translateY(-.35px); }
+    }
+    @keyframes flex {
+      0%, 8%, 21%, 32%, 64%, 77%, 88%, 100% { transform: scaleY(1); }
+      12%, 68% { transform: scaleY(1.024); }
+      26%, 82% { transform: scaleY(.956); }
+      29%, 85% { transform: scaleY(1.013); }
+    }
+    @keyframes pose {
+      0%, 32%, 57%, 88%, 100% { transform: none; }
+      6%, 62% { transform: rotate(5deg) scaleY(.86); }
+      12%, 69% { transform: rotate(-6deg) scaleY(1.02); }
+      21%, 77% { transform: rotate(3deg); }
+      26%, 82% { transform: rotate(5deg) scaleY(.89); }
+      38%, 46% { transform: rotate(-8deg); }
+      42% { transform: rotate(-4deg); }
+      94% { transform: rotate(3deg); }
+    }
+    @keyframes blink {
+      0%, 5%, 11%, 53%, 59%, 100% { transform: scaleY(1); }
+      8%, 56% { transform: scaleY(.12); }
+    }
+    @keyframes chirp {
+      0%, 36% { opacity: 0; stroke-width: 2.7; transform: scale(.68); }
+      40% { opacity: 1; stroke-width: 1.95; transform: scale(1); }
+      45% { opacity: .84; stroke-width: 1.4; transform: scale(1.4); }
+      54%, 100% { opacity: 0; stroke-width: .88; transform: scale(2.12); }
+    }
+  </style>
+  <defs><clipPath id="tile"><rect width="64" height="64" rx="14"/></clipPath></defs>
+  <g clip-path="url(#tile)">
+    <rect width="64" height="64" fill="var(--tile)"/>
+    <g fill="var(--bird)">
+      <path class="branch" opacity="var(--bough)" d="M15.36,64 C17.92,51.2 19.84,44.8 21.76,39.68 L8.32,29.44 L10.56,26.75 L24,35.46 L53.44,34.94 L53.12,38.66 L28.48,39.04 C26.56,40.45 25.28,43.2 24.45,47.36 L22.08,64 Z"/>
+      <g class="step">
+        <g class="hop">
+          <path fill="none" stroke="var(--bird)" stroke-width="1.8" stroke-linecap="round" d="M29.7,32 L28.86,37.25 M33.92,30.98 L34.5,37.25"/>
+          <g class="body">
+            <path d="M33.6,13.95 C36.35,13.63 38.91,14.59 40.19,16.06 C43.39,16.19 46.59,17.28 48.96,19.33 L40.58,20.61 C40.9,24.19 38.72,28.42 34.82,31.1 C32.64,32.64 30.08,33.41 27.39,33.79 L23.81,34.24 L14.85,41.6 L11.52,38.53 L21.63,28.29 C25.22,24.58 28.54,21.12 30.59,18.56 C31.68,16.51 32.13,14.21 33.6,13.95 Z"/>
+            <circle class="eye" cx="37" cy="17.4" r="1.2" fill="var(--tile)"/>
+          </g>
+        </g>
+      </g>
+      <g stroke="var(--bird)" fill="none" stroke-linecap="round" stroke-width="1.8">
+        <path class="sound" d="M48 13 Q51 16.5 48.5 20.5"/>
+        <path class="sound echo" d="M48 13 Q51 16.5 48.5 20.5"/>
+      </g>
+    </g>
+  </g>
+</svg>

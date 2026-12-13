@@ -1,3 +1,4 @@
+import { LoginLoader } from './LoginLoader';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Loader2, Mic, MicOff } from 'lucide-react';
 import { AppHeader } from './components/AppHeader';
@@ -29,7 +30,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { AppRail, loadSuiteApps, type SuiteApp } from './components/AppRail';
 import { LegalFooter } from './components/LegalFooter';
 import { LicenseFooter } from './components/LicenseFooter';
-import { names } from './brand';
+import { names, profile } from './brand';
 
 function extractMeetToken(): string | null {
   if (typeof window === 'undefined') return null;
@@ -190,6 +191,7 @@ export const App: React.FC = () => {
   }
 
   if (loading) {
+    if (profile !== 'ky') return <LoginLoader />;
     return (
       <div
         role="status"
