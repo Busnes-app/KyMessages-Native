@@ -4,7 +4,7 @@
   security and launch/startup gates first. Then validate and qualify guest-ready meetings in
   this existing KyMessages product: external-person browser invitation/join links, screen
   sharing and host controls. Existing implementation is not hosted qualification. Scope and
-  unresolved product decisions live in [the existing tenancy plan §15](docs/superpowers/specs/2026-11-23-tenancy-design.md#15-owner-approved-guest-meeting-planning).
+  unresolved product decisions live in [the existing tenancy plan §15](../superpowers/specs/2026-11-23-tenancy-design.md#15-owner-approved-guest-meeting-planning).
   The third-party installer catalog's video-call exclusion does not exclude this approved
   native scope. No second meetings product, first-party password manager or password-manager
   builder; compatibility with existing managers is sufficient, with no mandatory new
@@ -20,7 +20,7 @@ When the user requests a durable behavior change, record it here or in the relev
   Preserve existing overlays when updating `COMPOSE_FILE`; the base keeps automatic addressing.
 - `docker-compose.proxy.yml` names the network `kymessages-net`, publishes no port and sets
   `KY_ENV=production`; `scripts/check-compose-proxy.sh` checks it, including with the static-IP
-  overlay. Guide: [docs/Reverse_Proxy_Networking.md](docs/Reverse_Proxy_Networking.md).
+  overlay. Guide: [docs/Reverse_Proxy_Networking.md](../Reverse_Proxy_Networking.md).
 - Voice and video calls use native WebRTC signalling (`internal/rtc`) with configurable STUN
   (`KY_STUN_URLS`) and an optional LiveKit SFU (`KY_LIVEKIT_URL`, `KY_LIVEKIT_API_KEY`,
   `KY_LIVEKIT_API_SECRET`). KyCalendar meeting rooms (signed with the KyCalendar pair secret) admit external
@@ -34,7 +34,7 @@ When the user requests a durable behavior change, record it here or in the relev
   only events without `user_id` fan out to a room (`TestHubUserEventWithRoomReachesOnlyThatUser`).
 ## Tenancy
 
-- Permanent retained-version removal (owner, 2026-11-24) is an original-uploader operation requiring fresh KyIdentity sign-in. Existing attachment-delete permissions do not suffice. The selected contract is in [the tenancy plan §9.4](docs/superpowers/specs/2026-11-23-tenancy-design.md#94-backup-copy-and-deletion); keep its member-facing action inactive until enforced and verified. Required erasure/org purge still removes every affected version and replica copy.
+- Permanent retained-version removal (owner, 2026-11-24) is an original-uploader operation requiring fresh KyIdentity sign-in. Existing attachment-delete permissions do not suffice. The selected contract is in [the tenancy plan §9.4](../superpowers/specs/2026-11-23-tenancy-design.md#94-backup-copy-and-deletion); keep its member-facing action inactive until enforced and verified. Required erasure/org purge still removes every affected version and replica copy.
 - Multi mode stores attachments in S3 when `KY_ATTACHMENTS_S3_*` is set (`blobs.S3Store`, sealed per org/key; single mode refuses the variables). A member's message delete keeps the bucket's version, charged to the org (migration 66, `retained_attachment_versions`); erasure, org purge, upload rollback and unsent-upload cleanup call `Erase`/`DeletePrefix`, which remove every version. Multi startup stays refused; lifting it must also refuse multi without S3. Not built: the verified download cache, the admin reachability answer and provider-replica erasure.
 - Cells (KyIdentity C1–C5, K22 §6.2): multi mode requires `KY_CELLS` (≤32 home-region slugs; `KY_REGION` is refused) and writes it to `served_cells` at every start. Directory readiness, which every way in requires, also requires the org snapshot's `home_region` to be a served cell; the listing never creates another cell's org and suspends one already present. The staff org is served by every cell. S3 object keys start `<KY_ATTACHMENTS_S3_PREFIX>/cells/<home_region>/` (prefix default `kymessages`, one segment, so apps can share a bucket). No database or schema per org.
 - Hosted multi mode requires S3-compatible object storage only; there is no disk-volume fallback.
@@ -47,7 +47,7 @@ When the user requests a durable behavior change, record it here or in the relev
   sockets, calls and bot tokens. Resume: members sign in again; owners reissue bot tokens.
 - Only `KY_TENANCY_MODE=single` (default) can start until the final tenancy build phase.
   Preserve the first-boot `tenancy.mode` database lock, including on refused startup.
-  Exercise the multi-tenant contracts below through internal constructors. Product contract: [docs/PRODUCT.md](docs/PRODUCT.md).
+  Exercise the multi-tenant contracts below through internal constructors. Product contract: [docs/PRODUCT.md](../PRODUCT.md).
 - Signed suite peer routes (`/api/suite/*`, `/api/meetings/*`) follow the `org_id` wire contract in
   `docs/superpowers/specs/2026-11-22-tenancy-design.md` §4: required canonical UUID in `multi`,
   refused (even `""`/`null`) in `single`, cross-org callers and targets answered exactly like
@@ -115,7 +115,7 @@ When the user requests a durable behavior change, record it here or in the relev
 ## Installer setup
 
 - `kymessages apply-setup` is the container-local installer boundary; see
-  [docs/INSTALLER_SETUP.md](docs/INSTALLER_SETUP.md) for protected inputs and deployment gates.
+  [docs/INSTALLER_SETUP.md](../INSTALLER_SETUP.md) for protected inputs and deployment gates.
   Stock Compose sets nothing setup refuses: SCIM and backup retention/interval pass through
   only when `.env` sets them (`TestStockComposeEnvironmentAcceptsInstallerSetup`).
 - Common envelope service `kymessage` owns new exact KyIdentity subjects and immutable
@@ -160,23 +160,23 @@ CI (`.github/workflows/ci.yml`) runs on every push and pull request:
 the compose checks. Run the same checks locally with `make ci` (`tidy-check lint test-race test-web smoke`); add `make test-postgres` when a Postgres instance is available.
 ## Child DOX Index
 
-- [internal/config/AGENTS.md](internal/config/AGENTS.md): Configuration management and environment loader.
-- [internal/store/AGENTS.md](internal/store/AGENTS.md): Pluggable database abstraction layer (SQLite & PostgreSQL).
-- [internal/crypto/AGENTS.md](internal/crypto/AGENTS.md): Cryptographic primitives (AES-256-GCM, HMAC, SHA-256, randomness, PKCE).
-- [internal/e2eeid/AGENTS.md](internal/e2eeid/AGENTS.md): E3 identity formats (master key statements, recovery key, key backup, QR transfer) shared with the browser.
-- [internal/auth/AGENTS.md](internal/auth/AGENTS.md): Authentication, MFA (TOTP), recovery codes, sessions, and CAPTCHA.
-- [internal/sso/AGENTS.md](internal/sso/AGENTS.md): KyIdentity OIDC sign-in and signed directory webhooks.
-- [internal/scim/AGENTS.md](internal/scim/AGENTS.md): SCIM 2.0 user and group provisioning engine.
-- [internal/branding/AGENTS.md](internal/branding/AGENTS.md): Product name validation and PNG normalisation behind console settings.
-- [internal/health/AGENTS.md](internal/health/AGENTS.md): Per-request component health probes (service, database, optional LiveKit).
-- [internal/blobs/AGENTS.md](internal/blobs/AGENTS.md): Local chat attachment blob store: confined keys, atomic writes, sniffed MIME types.
-- [internal/push/AGENTS.md](internal/push/AGENTS.md): Web Push: VAPID key, payload encryption, endpoint validation and the bounded delivery pool; the direct FCM sender.
-- [internal/backup/AGENTS.md](internal/backup/AGENTS.md): Product-side adapters over `ky-primitives/recoveryclient`: payload collection, attachment mirroring, drill checks, settings and sealer glue.
-- [internal/devices/AGENTS.md](internal/devices/AGENTS.md): 90-second ephemeral QR device pairing and push registration.
-- [internal/testdb/AGENTS.md](internal/testdb/AGENTS.md): Test-only isolated database provisioning (SQLite or PostgreSQL).
-- [internal/api/AGENTS.md](internal/api/AGENTS.md): HTTP REST API endpoints, routing, and middleware.
-- [agent-skill/AGENTS.md](agent-skill/AGENTS.md): The `kymessages` skill for chat agents (OpenClaw, Hermes Agent) and the console's config blocks.
-- [web/AGENTS.md](web/AGENTS.md): React 19 + TypeScript + Vite PWA frontend and KySecurity design system.
+- [internal/config/AGENTS.md](../../internal/config/AGENTS.md): Configuration management and environment loader.
+- [internal/store/AGENTS.md](../../internal/store/AGENTS.md): Pluggable database abstraction layer (SQLite & PostgreSQL).
+- [internal/crypto/AGENTS.md](../../internal/crypto/AGENTS.md): Cryptographic primitives (AES-256-GCM, HMAC, SHA-256, randomness, PKCE).
+- [internal/e2eeid/AGENTS.md](../../internal/e2eeid/AGENTS.md): E3 identity formats (master key statements, recovery key, key backup, QR transfer) shared with the browser.
+- [internal/auth/AGENTS.md](../../internal/auth/AGENTS.md): Authentication, MFA (TOTP), recovery codes, sessions, and CAPTCHA.
+- [internal/sso/AGENTS.md](../../internal/sso/AGENTS.md): KyIdentity OIDC sign-in and signed directory webhooks.
+- [internal/scim/AGENTS.md](../../internal/scim/AGENTS.md): SCIM 2.0 user and group provisioning engine.
+- [internal/branding/AGENTS.md](../../internal/branding/AGENTS.md): Product name validation and PNG normalisation behind console settings.
+- [internal/health/AGENTS.md](../../internal/health/AGENTS.md): Per-request component health probes (service, database, optional LiveKit).
+- [internal/blobs/AGENTS.md](../../internal/blobs/AGENTS.md): Local chat attachment blob store: confined keys, atomic writes, sniffed MIME types.
+- [internal/push/AGENTS.md](../../internal/push/AGENTS.md): Web Push: VAPID key, payload encryption, endpoint validation and the bounded delivery pool; the direct FCM sender.
+- [internal/backup/AGENTS.md](../../internal/backup/AGENTS.md): Product-side adapters over `ky-primitives/recoveryclient`: payload collection, attachment mirroring, drill checks, settings and sealer glue.
+- [internal/devices/AGENTS.md](../../internal/devices/AGENTS.md): 90-second ephemeral QR device pairing and push registration.
+- [internal/testdb/AGENTS.md](../../internal/testdb/AGENTS.md): Test-only isolated database provisioning (SQLite or PostgreSQL).
+- [internal/api/AGENTS.md](../../internal/api/AGENTS.md): HTTP REST API endpoints, routing, and middleware.
+- [agent-skill/AGENTS.md](../../agent-skill/AGENTS.md): The `kymessages` skill for chat agents (OpenClaw, Hermes Agent) and the console's config blocks.
+- [web/AGENTS.md](../../web/AGENTS.md): React 19 + TypeScript + Vite PWA frontend and KySecurity design system.
 
 `cmd/server` owns the scheduler: `backupLoop` builds the server capsule's `RunConfig` and the client once
 and returns with `scheduler disabled: ...` if that fails, because a run that never stamps its
