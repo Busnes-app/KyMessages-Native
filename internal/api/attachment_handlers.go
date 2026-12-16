@@ -575,11 +575,11 @@ func (s *Server) SweepOrphanAttachments(ctx context.Context, now time.Time) (int
 	// their keys join the queue drained just below.
 	if s.config != nil && s.config.Attachments.RetainedVersionTTL > 0 {
 		ttl := s.config.Attachments.RetainedVersionTTL
-		expired, err := s.store.Chat().ExpireRetainedVersions(ctx, now.Add(-ttl))
+		dropped, queued, err := s.store.Chat().ExpireRetainedVersions(ctx, now.Add(-ttl))
 		if err != nil && ctx.Err() == nil {
 			log.Printf("[ATTACHMENTS] retained version expiry failed (retrying next sweep): %v", err)
-		} else if expired > 0 {
-			log.Printf("[ATTACHMENTS] expired %d retained version(s)", expired)
+		} else if dropped+queued > 0 {
+			log.Printf("[ATTACHMENTS] retained version expiry: %d version(s) dropped, %d object(s) queued for erase", dropped, queued)
 		}
 	}
 	// Every mode: staged removals and abandoned uploads that failed to erase, and (multi) erasures.

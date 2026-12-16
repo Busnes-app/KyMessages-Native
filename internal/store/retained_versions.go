@@ -75,35 +75,35 @@ func (c *chatStore) requireNoRetainedVersionsTx(ctx context.Context, tx *sql.Tx,
 // original uploader, and its rows stay until that Erase succeeds (ClearPendingBlobDeletes drops
 // them): a copy the bucket kept (a hide that failed, a provider lag) is never left uncharged or
 // hidden from that person's erasure and its completion check. Both statements are idempotent,
-// so a retried or concurrent sweep drops nothing twice and queues each key once. It returns how
-// many versions it dropped plus how many keys it newly queued.
-func (c *chatStore) ExpireRetainedVersions(ctx context.Context, cutoff time.Time) (int, error) {
+// so a retried or concurrent sweep drops nothing twice and queues each key once. It returns the
+// versions it dropped (no longer charged) and the keys it newly queued for Erase (still charged).
+func (c *chatStore) ExpireRetainedVersions(ctx context.Context, cutoff time.Time) (dropped, queued int, err error) {
 	at := cutoff.UnixMilli()
 	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
 	const stillFound = `(EXISTS (SELECT 1 FROM attachments a WHERE a.tenant_id = v.tenant_id AND a.blob_key = v.blob_key)
  OR EXISTS (SELECT 1 FROM retained_attachment_versions n WHERE n.tenant_id = v.tenant_id AND n.blob_key = v.blob_key AND n.retained_at > ?))`
-	queued, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO pending_blob_deletes (tenant_id, blob_key, user_id, not_before)
+	queuedRes, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO pending_blob_deletes (tenant_id, blob_key, user_id, not_before)
  SELECT DISTINCT v.tenant_id, v.blob_key, v.uploader_id, 0 FROM retained_attachment_versions v
  WHERE v.retained_at <= ? AND NOT `+stillFound+`
  ON CONFLICT (tenant_id, blob_key) DO NOTHING`), at, at)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	dropped, err := tx.ExecContext(ctx, c.store.rebind(`DELETE FROM retained_attachment_versions AS v WHERE v.retained_at <= ? AND `+stillFound), at, at)
+	droppedRes, err := tx.ExecContext(ctx, c.store.rebind(`DELETE FROM retained_attachment_versions AS v WHERE v.retained_at <= ? AND `+stillFound), at, at)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	q, err := queued.RowsAffected()
+	q, err := queuedRes.RowsAffected()
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	d, err := dropped.RowsAffected()
+	d, err := droppedRes.RowsAffected()
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	return int(q + d), tx.Commit()
+	return int(d), int(q), tx.Commit()
 }

@@ -301,8 +301,8 @@ func TestExpireRetainedVersions(t *testing.T) {
 	}
 
 	// Drops shared-key/old and live-key/old, queues retained-key.
-	if n, err := s.Chat().ExpireRetainedVersions(ctx, cutoff); err != nil || n != 3 {
-		t.Fatalf("expired %d %v, want 3", n, err)
+	if dropped, queued, err := s.Chat().ExpireRetainedVersions(ctx, cutoff); err != nil || dropped != 2 || queued != 1 {
+		t.Fatalf("dropped %d queued %d %v, want 2 and 1", dropped, queued, err)
 	}
 	if after := poolUsed(t, replica); after != 700+300+60+live.SizeBytes {
 		t.Fatalf("pool after the sweep: %d", after)
@@ -329,8 +329,8 @@ func TestExpireRetainedVersions(t *testing.T) {
 			if i%2 == 1 {
 				st = replica
 			}
-			n, err := st.Chat().ExpireRetainedVersions(ctx, cutoff)
-			if err == nil && n != 0 {
+			dropped, queued, err := st.Chat().ExpireRetainedVersions(ctx, cutoff)
+			if err == nil && dropped+queued != 0 {
 				err = errors.New("a repeated sweep expired more")
 			}
 			errs <- err
@@ -384,8 +384,8 @@ func TestExpiredVersionStaysErasableUntilErased(t *testing.T) {
 	deleteRetainedMessage(t, s, a)
 	cutoff := time.Now().Add(-35 * 24 * time.Hour)
 	backdateRetained(t, s, a.BlobKey, cutoff.UnixMilli()-1)
-	if n, err := s.Chat().ExpireRetainedVersions(ctx, cutoff); err != nil || n != 1 {
-		t.Fatalf("expired %d %v", n, err)
+	if dropped, queued, err := s.Chat().ExpireRetainedVersions(ctx, cutoff); err != nil || dropped != 0 || queued != 1 {
+		t.Fatalf("dropped %d queued %d %v", dropped, queued, err)
 	}
 	// The sweep's Erase fails: nothing is cleared. Then the uploader is erased.
 	if err := s.Chat().RememberErasedSubject(ctx, u.SSOSubject, retainedOrg); err != nil {
