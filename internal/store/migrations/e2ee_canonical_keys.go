@@ -3,119 +3,197 @@ package migrations
 import (
 	"context"
 	"database/sql"
-	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"log"
 	"strconv"
+	"strings"
+
+	"github.com/Busnes-app/ky_server_base/internal/e2eeid"
 )
 
 // e2eeCanonicalKeysSchema does nothing itself; dropNonCanonicalE2EEKeys does the work.
 const e2eeCanonicalKeysSchema = `SELECT 1`
 
-// canonicalB64 reports whether v is the one unpadded standard base64 spelling of its bytes,
-// the only form the key upload accepts. Empty means no key.
-func canonicalB64(v string) bool {
-	b, err := base64.RawStdEncoding.Strict().DecodeString(v)
-	return err == nil && base64.RawStdEncoding.EncodeToString(b) == v
+// canonical reports whether every value is the one unpadded standard base64 spelling of its
+// bytes, the only form the E2EE routes accept.
+func canonical(vs ...string) bool {
+	for _, v := range vs {
+		if _, err := e2eeid.DecodeB64(v); err != nil {
+			return false
+		}
+	}
+	return true
 }
 
-// dropNonCanonicalE2EEKeys removes public keys stored before uploads required canonical base64.
+// canonicalOrEmpty is canonical for optional values, where "" means none.
+func canonicalOrEmpty(vs ...string) bool {
+	for _, v := range vs {
+		if v != "" && !canonical(v) {
+			return false
+		}
+	}
+	return true
+}
+
+// dropNonCanonicalE2EEKeys removes E2EE rows stored before the routes required canonical base64.
 // Conforming clients only ever wrote canonical text, so such a row came from some other client.
-// Rewriting it is not an option: the device's self-signature covers the text it sent, and the
-// rewritten key could collide with another device's under the unique identity-key indexes. So a
-// device with a non-canonical identity key goes with its one-time keys and inbound mail, as
-// do one-time keys and mail carrying non-canonical keys. A client whose device row goes is told
-// the device is unknown and must register again in canonical form.
+// Rewriting it is not an option: signatures cover the text that was sent, and a rewritten
+// identity key could collide with another device's under the unique identity-key indexes. So:
+//   - a master identity with any non-canonical field goes the way a reset clears it: its key
+//     backup, pairings, the bot lists it vouched for and its devices' cross-signatures go too,
+//     and the user sets up encryption again;
+//   - a device with a non-canonical identity or X-Wing key goes with its one-time keys and inbound
+//     mail, and the client registers again; a non-canonical cross-signature alone is cleared;
+//   - one-time keys, backup sessions, bot device lists, pairings and mail carrying non-canonical
+//     text go on their own.
+//
+// Dependents are deleted by name, so the result does not hang on SQLite's foreign_keys pragma.
+// Only per-table counts are logged.
 func dropNonCanonicalE2EEKeys(ctx context.Context, tx *sql.Tx, driver string) error {
-	ph := func(n int) string {
-		if driver == "postgres" {
-			return "$" + strconv.Itoa(n)
-		}
-		return "?"
-	}
-	type pair struct{ a, b string }
-	var devices []pair
-	if err := scanRows(ctx, tx, `SELECT user_id, device_id, curve25519, ed25519, xwing_key FROM e2ee_devices`, func(r *sql.Rows) error {
-		var u, d, c, e, x string
-		if err := r.Scan(&u, &d, &c, &e, &x); err != nil {
-			return err
-		}
-		if !canonicalB64(c) || !canonicalB64(e) || (x != "" && !canonicalB64(x)) {
-			devices = append(devices, pair{u, d})
-		}
-		return nil
-	}); err != nil {
-		return err
-	}
-	// Dependents first and by name, so the result does not hang on SQLite's foreign_keys pragma.
-	for _, d := range devices {
-		for _, q := range []string{
-			`DELETE FROM e2ee_one_time_keys WHERE user_id = ` + ph(1) + ` AND device_id = ` + ph(2),
-			`DELETE FROM e2ee_to_device WHERE recipient_user = ` + ph(1) + ` AND recipient_device = ` + ph(2),
-			`DELETE FROM e2ee_devices WHERE user_id = ` + ph(1) + ` AND device_id = ` + ph(2),
-		} {
-			if _, err := tx.ExecContext(ctx, q, d.a, d.b); err != nil {
-				return err
+	m := sweeper{ctx: ctx, tx: tx, driver: driver, counts: map[string]int64{}}
+
+	// Master identities first: clearing one also removes rows the later passes would scan.
+	m.sweep(`SELECT user_id, master_key, self_signature, backup_key, backup_signature, recovery_master, recovery_backup, pins, device_list_signature FROM e2ee_master_keys`,
+		func(v []string) bool { return canonical(v[1:7]...) && canonicalOrEmpty(v[7:]...) },
+		func(v []string) {
+			m.exec("e2ee_key_backup", `DELETE FROM e2ee_key_backup WHERE user_id = ?`, v[0])
+			m.exec("e2ee_pairings", `DELETE FROM e2ee_pairings WHERE user_id = ?`, v[0])
+			m.exec("e2ee_bot_devices", `DELETE FROM e2ee_bot_devices WHERE owner_user_id = ?`, v[0])
+			m.exec("e2ee_devices.master_signature", `UPDATE e2ee_devices SET master_signature = '', master_version = 0 WHERE user_id = ? AND master_signature <> ''`, v[0])
+			m.exec("e2ee_master_keys", `DELETE FROM e2ee_master_keys WHERE user_id = ?`, v[0])
+		})
+	m.sweep(`SELECT user_id, device_id, curve25519, ed25519, xwing_key FROM e2ee_devices`,
+		func(v []string) bool { return canonical(v[2], v[3]) && canonicalOrEmpty(v[4]) },
+		func(v []string) {
+			m.exec("e2ee_one_time_keys", `DELETE FROM e2ee_one_time_keys WHERE user_id = ? AND device_id = ?`, v[0], v[1])
+			m.exec("e2ee_to_device", `DELETE FROM e2ee_to_device WHERE recipient_user = ? AND recipient_device = ?`, v[0], v[1])
+			m.exec("e2ee_devices", `DELETE FROM e2ee_devices WHERE user_id = ? AND device_id = ?`, v[0], v[1])
+		})
+	m.sweep(`SELECT user_id, device_id, master_signature FROM e2ee_devices`,
+		func(v []string) bool { return canonicalOrEmpty(v[2]) },
+		func(v []string) {
+			m.exec("e2ee_devices.master_signature", `UPDATE e2ee_devices SET master_signature = '', master_version = 0 WHERE user_id = ? AND device_id = ?`, v[0], v[1])
+		})
+	m.sweep(`SELECT user_id, device_id, fallback, key_id, key_value, signature FROM e2ee_one_time_keys`,
+		func(v []string) bool { return canonical(v[4], v[5]) },
+		func(v []string) {
+			m.exec("e2ee_one_time_keys", `DELETE FROM e2ee_one_time_keys WHERE user_id = ? AND device_id = ? AND fallback = ? AND key_id = ?`, v[0], v[1], v[2], v[3])
+		})
+	m.sweep(`SELECT user_id, version, room_id, sender_key, session_id, sealed FROM e2ee_key_backup`,
+		func(v []string) bool { return canonical(v[3], v[5]) },
+		func(v []string) {
+			m.exec("e2ee_key_backup", `DELETE FROM e2ee_key_backup WHERE user_id = ? AND version = ? AND room_id = ? AND sender_key = ? AND session_id = ?`, v[0], v[1], v[2], v[3], v[4])
+		})
+	m.sweep(`SELECT bot_user_id, devices, signature FROM e2ee_bot_devices`,
+		func(v []string) bool {
+			var devices []e2eeid.BotDevice
+			if json.Unmarshal([]byte(v[1]), &devices) != nil || !canonical(v[2]) {
+				return false
 			}
-		}
+			for _, d := range devices {
+				if !canonical(d.Curve25519, d.Ed25519) || !canonicalOrEmpty(d.XWingKey) {
+					return false
+				}
+			}
+			return true
+		},
+		func(v []string) {
+			m.exec("e2ee_bot_devices", `DELETE FROM e2ee_bot_devices WHERE bot_user_id = ?`, v[0])
+		})
+	m.sweep(`SELECT id, ephemeral_key, sealed FROM e2ee_pairings`,
+		func(v []string) bool { return canonicalOrEmpty(v[1], v[2]) },
+		func(v []string) {
+			m.exec("e2ee_pairings", `DELETE FROM e2ee_pairings WHERE id = ?`, v[0])
+		})
+	// Empty sender keys predate migration 54; clients already refuse those.
+	m.sweep(`SELECT id, sender_curve25519, sender_ed25519, sender_signature, sender_xwing_key, sender_master_signature FROM e2ee_to_device`,
+		func(v []string) bool { return canonicalOrEmpty(v[1:]...) },
+		func(v []string) {
+			m.exec("e2ee_to_device", `DELETE FROM e2ee_to_device WHERE id = ?`, v[0])
+		})
+	if m.err != nil {
+		return m.err
 	}
 
-	type otk struct {
-		user, device, keyID string
-		fallback            int
+	parts := make([]string, 0, len(m.counts))
+	for _, table := range []string{"e2ee_master_keys", "e2ee_devices", "e2ee_devices.master_signature", "e2ee_one_time_keys", "e2ee_key_backup", "e2ee_bot_devices", "e2ee_pairings", "e2ee_to_device"} {
+		parts = append(parts, fmt.Sprintf("%s=%d", table, m.counts[table]))
 	}
-	var keys []otk
-	if err := scanRows(ctx, tx, `SELECT user_id, device_id, key_id, fallback, key_value FROM e2ee_one_time_keys`, func(r *sql.Rows) error {
-		var k otk
-		var v string
-		if err := r.Scan(&k.user, &k.device, &k.keyID, &k.fallback, &v); err != nil {
-			return err
-		}
-		if !canonicalB64(v) {
-			keys = append(keys, k)
-		}
-		return nil
-	}); err != nil {
-		return err
-	}
-	for _, k := range keys {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM e2ee_one_time_keys WHERE user_id = `+ph(1)+` AND device_id = `+ph(2)+` AND key_id = `+ph(3)+` AND fallback = `+ph(4),
-			k.user, k.device, k.keyID, k.fallback); err != nil {
-			return err
-		}
-	}
-
-	var mail []int64
-	if err := scanRows(ctx, tx, `SELECT id, sender_curve25519, sender_ed25519, sender_xwing_key FROM e2ee_to_device`, func(r *sql.Rows) error {
-		var id int64
-		var c, e, x string
-		if err := r.Scan(&id, &c, &e, &x); err != nil {
-			return err
-		}
-		// Empty sender keys predate migration 54; clients already refuse those.
-		if (c != "" && !canonicalB64(c)) || (e != "" && !canonicalB64(e)) || (x != "" && !canonicalB64(x)) {
-			mail = append(mail, id)
-		}
-		return nil
-	}); err != nil {
-		return err
-	}
-	for _, id := range mail {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM e2ee_to_device WHERE id = `+ph(1), id); err != nil {
-			return err
-		}
-	}
+	log.Printf("[MIGRATIONS] v81 removed non-canonical E2EE rows: %s", strings.Join(parts, " "))
 	return nil
 }
 
-func scanRows(ctx context.Context, tx *sql.Tx, query string, each func(*sql.Rows) error) error {
-	rows, err := tx.QueryContext(ctx, query)
-	if err != nil {
-		return err
+// sweeper runs the passes, keeping the first error and the rows each table lost.
+type sweeper struct {
+	ctx    context.Context
+	tx     *sql.Tx
+	driver string
+	counts map[string]int64
+	err    error
+}
+
+// sweep scans query (every column read as text) and calls drop for each row ok refuses, after
+// the scan has closed its cursor.
+func (m *sweeper) sweep(query string, ok func([]string) bool, drop func([]string)) {
+	if m.err != nil {
+		return
 	}
-	defer func() { _ = rows.Close() }()
-	for rows.Next() {
-		if err := each(rows); err != nil {
-			return err
+	rows, err := m.tx.QueryContext(m.ctx, query)
+	if err != nil {
+		m.err = err
+		return
+	}
+	cols, err := rows.Columns()
+	var bad [][]string
+	for err == nil && rows.Next() {
+		v := make([]string, len(cols))
+		ptrs := make([]any, len(v))
+		for i := range v {
+			ptrs[i] = &v[i]
+		}
+		if err = rows.Scan(ptrs...); err == nil && !ok(v) {
+			bad = append(bad, v)
 		}
 	}
-	return rows.Err()
+	if err == nil {
+		err = rows.Err()
+	}
+	if cerr := rows.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		m.err = err
+		return
+	}
+	for _, v := range bad {
+		drop(v)
+	}
+}
+
+// exec runs one statement with ? placeholders and adds its affected rows to table's count.
+func (m *sweeper) exec(table, query string, args ...any) {
+	if m.err != nil {
+		return
+	}
+	if m.driver == "postgres" {
+		n := 0
+		var b strings.Builder
+		for _, r := range query {
+			if r == '?' {
+				n++
+				b.WriteString("$" + strconv.Itoa(n))
+				continue
+			}
+			b.WriteRune(r)
+		}
+		query = b.String()
+	}
+	res, err := m.tx.ExecContext(m.ctx, query, args...)
+	if err != nil {
+		m.err = err
+		return
+	}
+	n, _ := res.RowsAffected()
+	m.counts[table] += n
 }

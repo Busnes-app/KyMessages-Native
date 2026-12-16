@@ -14,6 +14,10 @@ and the two-layer QR transfer.
   `DeviceListDigest` names a proposed list for its reservation (the browser's `hash` of the same
   fields), which the master key signs as `DeviceListReserveMessage` under
   `.device-list-reserve.v1`. `BotDevicesMessage` (`.bot-devices.v1`, E4) is an owner's signature over their bot's devices and keys at an epoch. `DeviceMessageV3` (`.device.v3`, E7, spec §3.2) is a device with its X-Wing key; `SealRoomKey`/`OpenRoomKey` seal a Megolm session key to that key (info `kymessages.room-key.v1` ‖ 0x00 ‖ Fields(both Olm ends, room, session), no AAD), for inside Olm. `ComparisonCode` binds the joining device's ID as well as its ephemeral key.
+- `b64.go`: `DecodeB64`, the one canonical unpadded standard base64 decoder for E2EE values
+  (strict trailing bits plus a re-encoding check). The server routes, migration 81,
+  `BotDevicesMessage` and `call.go`'s `dec` all use it; never add another base64 decoder for
+  E2EE values (`TestDecodeB64AcceptsOnlyTheCanonicalSpelling`).
 - `call.go`: `Call(name, args)`, the string API (unpadded base64; base64url for pairing IDs and
   QR text) that the product adapter exposes to the browser as `kyPQCCall`.
   `safetyNumber(app, a, b)` is ky-primitives' shared `kt.SafetyNumber` (v1); `safety_test.go` and

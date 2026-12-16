@@ -190,9 +190,9 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   route stays inside the caller's org; another org's device reads as no device. A sent message
   publishes a `to_device` WebSocket event to the recipient. These routes spend their own `e2ee:`
   budget (600 a minute), not chat writes. Every base64 value on the E2EE routes (keys, signatures,
-  wraps, envelopes) goes through `decodeB64`: unpadded standard base64 in its one canonical
-  spelling (no non-zero trailing bits, no line breaks), else 400, so stored keys compare as their
-  bytes (`TestE2EEKeyUploadAcceptsOnlyCanonicalKeys`).
+  wraps, envelopes) goes through `e2eeid.DecodeB64`: unpadded standard base64 in its one canonical
+  spelling (no non-zero trailing bits, line breaks, padding or URL alphabet), else 400, so stored keys compare as their
+  bytes (`TestE2EEKeyUploadAcceptsOnlyCanonicalKeys`, `TestE2EERoutesRefuseNonCanonicalBase64`, `TestE2EEBotListAndEnvelopeRefuseNonCanonicalBase64`).
 
 - E3 identity routes (`e2ee_identity_handlers.go`, spec §9.1): `GET/PUT /api/v1/keys/master`,
   `PUT /api/v1/keys/pins`, `POST /api/v1/keys/devices/list/reserve`, `PUT /api/v1/keys/devices/list`, `POST /api/v1/keys/devices/{id}/signature` (optional `xwing_key`, E7: then the signature must be `kymessages.device.v3` over it; set once, so another key or a later v2 signature is `409`; `/keys/query` and mail `sender_keys` carry it with the cross-signature only), `GET/PUT/DELETE

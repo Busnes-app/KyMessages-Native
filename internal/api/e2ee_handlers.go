@@ -2,7 +2,6 @@ package api
 
 import (
 	"crypto/ed25519"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -54,29 +53,15 @@ func E2EEOneTimeKeySigned(userID, deviceID, keyID, key string) string {
 	return "kymessages.otk.v1\n" + userID + "\n" + deviceID + "\n" + keyID + "\n" + key
 }
 
-var errB64 = errors.New("e2ee: not canonical unpadded base64")
-
-// decodeB64 decodes the protocol's unpadded standard base64 and accepts only its canonical
-// spelling: Strict refuses non-zero trailing bits, and the re-encoding check also refuses the
-// line breaks Go's decoder skips. So each value has one accepted text, and a key stored and
-// compared as text (the unique identity-key indexes) is compared as its bytes.
-func decodeB64(s string) ([]byte, error) {
-	b, err := base64.RawStdEncoding.Strict().DecodeString(s)
-	if err != nil || base64.RawStdEncoding.EncodeToString(b) != s {
-		return nil, errB64
-	}
-	return b, nil
-}
-
 // e2eeKey decodes an unpadded base64 32-byte public key, as vodozemac writes them.
 func e2eeKey(s string) ([]byte, bool) {
-	b, err := decodeB64(s)
+	b, err := e2eeid.DecodeB64(s)
 	return b, err == nil && len(b) == 32
 }
 
 func e2eeSigned(edKey, message, signature string) bool {
 	pub, ok := e2eeKey(edKey)
-	sig, err := decodeB64(signature)
+	sig, err := e2eeid.DecodeB64(signature)
 	return ok && err == nil && len(sig) == ed25519.SignatureSize && ed25519.Verify(pub, []byte(message), sig)
 }
 
@@ -149,7 +134,7 @@ func (s *Server) handleE2EEUpload(w http.ResponseWriter, r *http.Request) {
 		}
 		// A person's device gets its X-Wing key with its master cross-signature (v3) instead.
 		if k.XWingKey != "" {
-			b, err := decodeB64(k.XWingKey)
+			b, err := e2eeid.DecodeB64(k.XWingKey)
 			if _, perr := xwing.ParsePublicKey(b); err != nil || perr != nil || !strings.HasPrefix(user.ID, "bot_") {
 				s.writeError(w, http.StatusBadRequest, "Invalid X-Wing key")
 				return
