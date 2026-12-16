@@ -20,6 +20,7 @@ import (
 	"github.com/Busnes-app/ky_server_base/internal/api"
 	"github.com/Busnes-app/ky_server_base/internal/auth"
 	"github.com/Busnes-app/ky_server_base/internal/blobs"
+	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/crypto"
 	"github.com/Busnes-app/ky_server_base/internal/store"
 	"github.com/google/uuid"
@@ -718,5 +719,67 @@ func TestDeletedFileVersionIsRetainedThenErased(t *testing.T) {
 	}
 	if v, err := st.Chat().RetainedAttachmentVersions(ctx, replicaOrgA, alice.ID); err != nil || len(v) != 0 {
 		t.Fatalf("erased file still charged: %+v %v", v, err)
+	}
+}
+
+// The attachment sweep drops a retained version once the bucket's noncurrent expiry
+// (RetainedVersionTTL) has passed, so the pool stops charging it, and erases whatever copy
+// is left. With no TTL (self-hosted default) the version stays charged however old it is.
+func TestRetainedVersionExpiresWithTheBucket(t *testing.T) {
+	t.Parallel()
+	for _, ttl := range []time.Duration{0, config.HostedRetainedVersionTTL} {
+		t.Run(ttl.String(), func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			srv, _, st, _ := newReplicas(t, withPool(t, &fakePool{headroom: 1 << 20}), func(cfg *config.Config) {
+				cfg.Attachments.RetainedVersionTTL = ttl
+			})
+			alice, tok := createOrgUser(t, st, "usr_rvx_alice", "rvxalice", "user", replicaOrgA)
+			vb := &versioningBlobs{Backend: api.BlobsForTest(srv)}
+			api.SetBlobsForTest(srv, vb)
+			room := roomOf(t, doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms", tok, map[string]any{"kind": store.RoomKindChannel, "name": "rvx"}, nil))
+			rec := doMultipartUpload(t, srv, "/api/v1/rooms/"+room+"/attachments", tok, "file", "a.txt", []byte("expire me"))
+			var up struct {
+				Attachment store.Attachment `json:"attachment"`
+			}
+			_ = json.Unmarshal(rec.Body.Bytes(), &up)
+			var msg struct {
+				Message store.Message `json:"message"`
+			}
+			sent := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+room+"/messages", tok, sealed("file", map[string]any{"attachment_ids": []string{up.Attachment.ID}}), nil)
+			if err := json.Unmarshal(sent.Body.Bytes(), &msg); err != nil || sent.Code != http.StatusCreated {
+				t.Fatalf("send: %d %s", sent.Code, sent.Body.String())
+			}
+			if rec := doBearerJSON(t, srv, http.MethodDelete, "/api/v1/rooms/"+room+"/messages/"+msg.Message.ID, tok, nil, nil); rec.Code/100 != 2 {
+				t.Fatalf("delete: %d %s", rec.Code, rec.Body.String())
+			}
+			// Well past any TTL: only the configured one may expire the version.
+			if _, err := srv.SweepOrphanAttachments(ctx, time.Now().Add(config.HostedRetainedVersionTTL+time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+			v, err := st.Chat().RetainedAttachmentVersions(ctx, replicaOrgA, alice.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, used, err := st.Chat().NextPoolReport(ctx, replicaOrgA)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ttl == 0 {
+				if len(v) != 1 || used != int64(len("expire me")) || len(vb.erased) != 0 {
+					t.Fatalf("no TTL changed retention: %+v used=%d erased=%v", v, used, vb.erased)
+				}
+				return
+			}
+			if len(v) != 0 || used != 0 {
+				t.Fatalf("expired version still charged: %+v used=%d", v, used)
+			}
+			if !slices.Contains(vb.erased, up.Attachment.ID) {
+				t.Fatalf("expired version's leftovers not erased: %v", vb.erased)
+			}
+			if pending, err := st.Chat().PendingBlobDeletes(ctx, 10); err != nil || len(pending) != 0 {
+				t.Fatalf("erase left queued: %+v %v", pending, err)
+			}
+		})
 	}
 }

@@ -64,3 +64,36 @@ func (c *chatStore) requireNoRetainedVersionsTx(ctx context.Context, tx *sql.Tx,
 	}
 	return nil
 }
+
+// ExpireRetainedVersions drops every retained version whose retention began at or before
+// cutoff (hosted: the bucket's noncurrent-version expiry, KY_ATTACHMENTS_RETAINED_VERSION_TTL),
+// so the pool stops charging bytes the provider has deleted. A key with no live attachment and
+// no younger retained version is queued for the attachment sweep's Erase in the same
+// transaction: a version the bucket kept anyway (a hide that failed, a provider lag) is
+// removed rather than left uncharged and undiscoverable. Both statements are idempotent, so a
+// retried or concurrent sweep removes nothing twice and queues each key at most once.
+func (c *chatStore) ExpireRetainedVersions(ctx context.Context, cutoff time.Time) (int, error) {
+	at := cutoff.UnixMilli()
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO pending_blob_deletes (tenant_id, blob_key, user_id, not_before)
+ SELECT DISTINCT v.tenant_id, v.blob_key, '', 0 FROM retained_attachment_versions v
+ WHERE v.retained_at <= ?
+ AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.tenant_id = v.tenant_id AND a.blob_key = v.blob_key)
+ AND NOT EXISTS (SELECT 1 FROM retained_attachment_versions n WHERE n.tenant_id = v.tenant_id AND n.blob_key = v.blob_key AND n.retained_at > ?)
+ ON CONFLICT (tenant_id, blob_key) DO NOTHING`), at, at); err != nil {
+		return 0, err
+	}
+	res, err := tx.ExecContext(ctx, c.store.rebind(`DELETE FROM retained_attachment_versions WHERE retained_at <= ?`), at)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	return int(n), tx.Commit()
+}

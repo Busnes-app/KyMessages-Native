@@ -228,3 +228,139 @@ func TestRetainedVersionIsErasedAndPurged(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// insertRetained adds one retained version directly, with a chosen retention time.
+func insertRetained(t *testing.T, s *SQLStore, key, version string, size, retainedAt int64) {
+	t.Helper()
+	if _, err := s.db.ExecContext(context.Background(), s.rebind(`INSERT INTO retained_attachment_versions
+ (tenant_id,attachment_id,blob_key,version_id,uploader_id,uploader_provider,uploader_subject,size_bytes,sha256_hex,retained_at)
+ VALUES (?,?,?,?,'original-uploader','kyidentity','immutable-original-subject',?,?,?)`), retainedOrg, "att-"+key, key, version, size, strings.Repeat("b", 64), retainedAt); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func pendingKeys(t *testing.T, s *SQLStore) map[string]string {
+	t.Helper()
+	rows, err := s.db.QueryContext(context.Background(), `SELECT blob_key, user_id FROM pending_blob_deletes`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var k, u string
+		if err := rows.Scan(&k, &u); err != nil {
+			t.Fatal(err)
+		}
+		out[k] = u
+	}
+	return out
+}
+
+// Retained versions retained at or before the cutoff stop counting in the pool; younger ones
+// stay. Only keys nothing else still references are queued for Erase, once, and a repeated or
+// concurrent sweep changes nothing more.
+func TestExpireRetainedVersions(t *testing.T) {
+	t.Parallel()
+	s, replica, u, a := retainedFixture(t)
+	ctx := context.Background()
+	deleteRetainedMessage(t, s, a) // "retained-key", 700 bytes, retained now
+	cutoff := time.UnixMilli(time.Now().Add(-35 * 24 * time.Hour).UnixMilli())
+	at := cutoff.UnixMilli()
+	if _, err := s.db.ExecContext(ctx, s.rebind(`UPDATE retained_attachment_versions SET retained_at = ? WHERE blob_key = ?`), at, a.BlobKey); err != nil {
+		t.Fatal(err)
+	}
+	insertRetained(t, s, "younger-key", "v1", 300, at+1)   // 1 ms short of the retention age
+	insertRetained(t, s, "shared-key", "old", 50, at-1000) // expired, but a younger version of
+	insertRetained(t, s, "shared-key", "new", 60, at+1000) // the same key remains: no Erase yet
+	insertRetained(t, s, "live-key", "old", 40, at-1000)   // expired, but a live row uses the key
+	live := *a
+	live.ID, live.BlobKey, live.MessageID, live.VersionID = "live-file", "live-key", "", "live-version"
+	if err := s.Chat().CreateAttachment(ctx, &live); err != nil {
+		t.Fatal(err)
+	}
+	_, before, err := s.Chat().NextPoolReport(ctx, retainedOrg)
+	if err != nil || before != 700+300+50+60+40+live.SizeBytes {
+		t.Fatalf("pool before: %d %v", before, err)
+	}
+
+	n, err := s.Chat().ExpireRetainedVersions(ctx, cutoff)
+	if err != nil || n != 3 {
+		t.Fatalf("expired %d %v, want 3", n, err)
+	}
+	_, after, err := replica.Chat().NextPoolReport(ctx, retainedOrg)
+	if err != nil || after != 300+60+live.SizeBytes {
+		t.Fatalf("pool after: %d %v", after, err)
+	}
+	if usages, err := s.Chat().PoolUsages(ctx, time.Now().UnixMilli(), retainedOrg); err != nil || len(usages) != 1 || usages[0].UsedBytes != after {
+		t.Fatalf("reporter disagrees: %+v %v", usages, err)
+	}
+	versions, err := s.Chat().RetainedAttachmentVersions(ctx, retainedOrg, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	left := map[string]bool{}
+	for _, v := range versions {
+		left[v.BlobKey+"/"+v.VersionID] = true
+	}
+	if len(left) != 2 || !left["younger-key/v1"] || !left["shared-key/new"] {
+		t.Fatalf("wrong versions kept: %v", left)
+	}
+	if q := pendingKeys(t, s); len(q) != 1 || q[a.BlobKey] != "" {
+		t.Fatalf("queued erases: %v", q)
+	}
+
+	// Idempotent, also from another connection at once.
+	start := make(chan struct{})
+	errs := make(chan error, 4)
+	var wg sync.WaitGroup
+	var serial sync.Mutex
+	for i := range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if s.driver != "postgres" {
+				serial.Lock()
+				defer serial.Unlock()
+			}
+			st := Store(s)
+			if i%2 == 1 {
+				st = replica
+			}
+			n, err := st.Chat().ExpireRetainedVersions(ctx, cutoff)
+			if err == nil && n != 0 {
+				err = errors.New("a repeated sweep expired more")
+			}
+			errs <- err
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if q := pendingKeys(t, s); len(q) != 1 {
+		t.Fatalf("repeat sweeps queued more: %v", q)
+	}
+	if _, again, err := s.Chat().NextPoolReport(ctx, retainedOrg); err != nil || again != after {
+		t.Fatalf("repeat sweeps changed the pool: %d %v", again, err)
+	}
+	// The queued erase completes through the ordinary cleanup path.
+	due, err := s.Chat().DuePendingBlobDeletes(ctx, 10, time.Now(), time.Minute)
+	if err != nil || len(due) != 1 || due[0].Key != a.BlobKey {
+		t.Fatalf("queued erase not due: %+v %v", due, err)
+	}
+	if err := s.Chat().ClearPendingBlobDeletes(ctx, due); err != nil {
+		t.Fatal(err)
+	}
+	if q := pendingKeys(t, s); len(q) != 0 {
+		t.Fatalf("cleanup left: %v", q)
+	}
+	if v, err := s.Chat().RetainedAttachmentVersions(ctx, retainedOrg, u.ID); err != nil || len(v) != 2 {
+		t.Fatalf("cleanup of an expired key dropped younger versions: %+v %v", v, err)
+	}
+}

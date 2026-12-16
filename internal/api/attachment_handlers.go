@@ -571,6 +571,17 @@ func (s *Server) SweepOrphanAttachments(ctx context.Context, now time.Time) (int
 			break
 		}
 	}
+	// Hosted: retained versions older than the bucket's noncurrent expiry stop counting, and
+	// their keys join the queue drained just below.
+	if s.config != nil && s.config.Attachments.RetainedVersionTTL > 0 {
+		ttl := s.config.Attachments.RetainedVersionTTL
+		expired, err := s.store.Chat().ExpireRetainedVersions(ctx, now.Add(-ttl))
+		if err != nil && ctx.Err() == nil {
+			log.Printf("[ATTACHMENTS] retained version expiry failed (retrying next sweep): %v", err)
+		} else if expired > 0 {
+			log.Printf("[ATTACHMENTS] expired %d retained version(s)", expired)
+		}
+	}
 	// Every mode: staged removals and abandoned uploads that failed to erase, and (multi) erasures.
 	if err := s.drainPendingBlobDeletes(ctx, now); err != nil && ctx.Err() == nil {
 		log.Printf("[ATTACHMENTS] queued blob deletes incomplete (retrying next sweep): %v", err)

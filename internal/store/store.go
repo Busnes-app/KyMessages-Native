@@ -688,6 +688,9 @@ type ChatStore interface {
 	QueueLateUploadCleanup(ctx context.Context, tenantID, key string) error
 	DuePendingBlobDeletes(ctx context.Context, limit int, now time.Time, lease time.Duration) ([]BlobRef, error)
 	ClearPendingBlobDeletes(ctx context.Context, refs []BlobRef) error
+	// ExpireRetainedVersions drops retained versions retained at or before cutoff and queues
+	// their now-unreferenced keys for Erase; it returns how many versions it dropped.
+	ExpireRetainedVersions(ctx context.Context, cutoff time.Time) (int, error)
 	// AttachmentTenant returns the org of the attachment stored under blobKey.
 	AttachmentTenant(ctx context.Context, blobKey string) (string, error)
 

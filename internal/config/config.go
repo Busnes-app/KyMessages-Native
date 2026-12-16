@@ -156,7 +156,15 @@ type AttachmentsConfig struct {
 	PendingTTL          time.Duration `json:"pending_ttl"`
 	// ObjectStore is the multi-mode S3 backend (KY_ATTACHMENTS_S3_*); nil keeps disk.
 	ObjectStore *ObjectStoreConfig `json:"-"`
+	// RetainedVersionTTL is KY_ATTACHMENTS_RETAINED_VERSION_TTL: how long a deleted message's
+	// object-store version stays charged to the org before the sweep drops it (and erases any
+	// copy left). Zero keeps every version charged until explicit removal (tenancy spec §9.4).
+	RetainedVersionTTL time.Duration `json:"retained_version_ttl"`
 }
+
+// HostedRetainedVersionTTL is the hosted build's default RetainedVersionTTL: the hosted
+// bucket's noncurrent-version expiry (ky-kubernetes rule expire-noncurrent-35d).
+const HostedRetainedVersionTTL = 35 * 24 * time.Hour
 
 // ObjectStoreConfig is the attachment bucket and the key that seals every object in it.
 // Neither secret is printable: s3.Config hides its keys and SealKey is never logged.
@@ -678,6 +686,9 @@ func loadFromEnv(tenancyMode string) (*Config, error) {
 	if cfg.Attachments.ObjectStore, err = objectStoreFromEnv(multi); err != nil {
 		return nil, err
 	}
+	if cfg.Attachments.RetainedVersionTTL, err = retainedVersionTTLFromEnv(cfg.Attachments.ObjectStore != nil); err != nil {
+		return nil, err
+	}
 	// Every upload is staged before it can be attached to a message, so a single-file limit
 	// above the pending or total quota would advertise an unreachable maximum to clients.
 	if cfg.Attachments.MaxUploadBytes > cfg.Attachments.MaxPendingUserBytes {
@@ -916,6 +927,28 @@ func PeerOrigin(raw string) (string, error) {
 		return "", errors.New("must not be a loopback address")
 	}
 	return "https://" + u.Host, nil
+}
+
+// retainedVersionTTLFromEnv reads KY_ATTACHMENTS_RETAINED_VERSION_TTL, a Go duration: 0 keeps
+// retained versions charged until explicit removal, otherwise 24h to 87600h. Unset is 0, or
+// HostedRetainedVersionTTL in the hosted build. Only object storage retains versions, so a
+// nonzero value without it fails startup rather than configuring nothing.
+func retainedVersionTTLFromEnv(objectStore bool) (time.Duration, error) {
+	raw := strings.TrimSpace(os.Getenv("KY_ATTACHMENTS_RETAINED_VERSION_TTL"))
+	if raw == "" {
+		if HostedBuild && objectStore {
+			return HostedRetainedVersionTTL, nil
+		}
+		return 0, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || (d != 0 && (d < 24*time.Hour || d > 87600*time.Hour)) {
+		return 0, errors.New("KY_ATTACHMENTS_RETAINED_VERSION_TTL: must be 0 or a duration between 24h and 87600h")
+	}
+	if d != 0 && !objectStore {
+		return 0, errors.New("KY_ATTACHMENTS_RETAINED_VERSION_TTL: requires object storage (KY_ATTACHMENTS_S3_*)")
+	}
+	return d, nil
 }
 
 // objectStoreFromEnv reads KY_ATTACHMENTS_S3_*: all of them or none, and only in multi mode,
