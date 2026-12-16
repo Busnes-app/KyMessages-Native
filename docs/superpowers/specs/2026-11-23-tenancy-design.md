@@ -399,9 +399,8 @@ once versions survive a row deletion.
 expiry (ky-kubernetes `docs/HOSTED-BACKUPS.md` section 3, rule `expire-noncurrent-35d`). A
 retained attachment version is deleted by the provider 35 days after it stops being current,
 the same erasure delay as backups. Self-hosted buckets keep the launch rule above unless their
-operator sets a lifecycle rule. Open follow-up: `retained_attachment_versions` still charges an
-expired version to the pool and offers its removal, so the ledger must drop rows older than the
-bucket's noncurrent period.
+operator sets a lifecycle rule. The ledger ages out with the bucket (see "Built: retained-version
+expiry" below).
 
 **Owner-selected permission (2026-11-24):** member-initiated permanent removal of a retained
 file version is allowed only to the original uploader, after a fresh KyIdentity sign-in.
@@ -689,7 +688,8 @@ Tests each PR must add, beyond its own:
    staff only, and say so in `docs/PRODUCT.md`.
 7. **Retained versions (decided).** No automatic pruning at launch. Every kept version counts
    in the pool until explicitly removed; erasure and org purge remove all versions immediately.
-   On hosted cells the owner accepted the bucket's 35-day noncurrent expiry (16 Dec 2026; see 9.4).
+   On hosted cells the owner accepted the bucket's 35-day noncurrent expiry (16 Dec 2026), and
+   the ledger stops charging a version on the same schedule (`KY_ATTACHMENTS_RETAINED_VERSION_TTL`; see 9.4).
 8. **The S3 client:** one ky-primitives type shared with KyNotes. *Default:* yes. The other
    choice, a KyMessages-only SigV4 client, duplicates signing code.
 9. **`org.unsuspended`:** *Default:* keep accepting it until KyIdentity confirms it never sends it,
