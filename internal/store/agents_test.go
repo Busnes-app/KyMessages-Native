@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"errors"
+	"math"
 	"testing"
 	"time"
 
@@ -347,5 +348,33 @@ func TestAgentRenewalRejectsConcurrentVouch(t *testing.T) {
 		Epoch: 2, Devices: `[{"device_id":"DEVB"}]`, Signature: "sig_fresh_b",
 	}, 1, okProof); err != nil {
 		t.Fatalf("fresh PutBotDevices(1->2) after renewal = %v", err)
+	}
+	// Case C: a list already at the BIGINT limit is cleared on renewal and keeps that epoch as
+	// its floor: the advance never overflows (or fails the renewal) and never lowers it.
+	botC := &store.User{ID: "bot_ren_cv_c", Username: "agent-ren-cv-c", Role: "bot", Status: "active", SSOProvider: "bot", OrgID: org}
+	if err := st.Users().CreateUser(ctx, botC); err != nil {
+		t.Fatal(err)
+	}
+	c := &store.Agent{
+		ID: "agt_ren_cv_c", UserID: botC.ID, Username: botC.Username, DisplayName: "Bot C",
+		OwnerUserID: owner.ID, TokenHash: "hash_c1", TokenState: store.AgentTokenActive, CreatedBy: "admin",
+	}
+	if err := st.Agents().CreateAgent(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.E2EE().PutBotDevices(ctx, &store.E2EEBotDevices{
+		TenantID: org, BotUserID: botC.ID, OwnerUserID: owner.ID, OwnerVersion: 1,
+		Epoch: math.MaxInt64, Devices: `[{"device_id":"DEVC"}]`, Signature: "sig_c",
+	}, 0, okProof); err != nil {
+		t.Fatalf("PutBotDevices at the limit: %v", err)
+	}
+	if err := st.Agents().SetAgentToken(ctx, c.ID, store.AgentTokenExpect{
+		TokenHash: "hash_c1", State: store.AgentTokenActive, Revision: 0,
+	}, "hash_c2", store.AgentTokenActive, nil, true); err != nil {
+		t.Fatalf("SetAgentToken renew C at the epoch limit: %v", err)
+	}
+	lists, err := st.E2EE().ListBotDevices(ctx, org, []string{botC.ID})
+	if err != nil || len(lists) != 1 || lists[0].Epoch != math.MaxInt64 || lists[0].Devices != "[]" || lists[0].Signature != "" {
+		t.Fatalf("list after renewal at the limit = %+v, %v; want cleared at epoch %d", lists, err, int64(math.MaxInt64))
 	}
 }

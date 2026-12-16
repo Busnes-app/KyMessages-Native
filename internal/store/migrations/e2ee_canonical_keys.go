@@ -101,8 +101,9 @@ func dropNonCanonicalE2EEKeys(ctx context.Context, tx *sql.Tx, driver string) er
 		},
 		func(v []string) {
 			// The owner keeps their identity, so keep the epoch as a floor (as a token renewal
-			// does): colleagues who saw this epoch accept the owner's next list above it.
-			m.exec("e2ee_bot_devices.cleared", `UPDATE e2ee_bot_devices SET epoch = epoch + 1, devices = '[]', signature = '' WHERE bot_user_id = ?`, v[0])
+			// does): colleagues who saw this epoch accept the owner's next list above it. At the
+			// BIGINT limit the epoch stays rather than overflow, which would fail the upgrade.
+			m.exec("e2ee_bot_devices.cleared", `UPDATE e2ee_bot_devices SET epoch = CASE WHEN epoch < 9223372036854775807 THEN epoch + 1 ELSE epoch END, devices = '[]', signature = '' WHERE bot_user_id = ?`, v[0])
 		})
 	m.sweep(`SELECT id, ephemeral_key, sealed FROM e2ee_pairings`,
 		func(v []string) bool { return canonicalOrEmpty(v[1], v[2]) },

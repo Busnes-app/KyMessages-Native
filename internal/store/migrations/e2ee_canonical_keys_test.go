@@ -169,7 +169,7 @@ func TestE2EECanonicalKeysMigration81IdentityTables(t *testing.T) {
 	}
 
 	var users []string
-	for _, u := range []string{"u1", "u2", "u3", "u4", "bot_b1", "bot_b2", "bot_b3"} {
+	for _, u := range []string{"u1", "u2", "u3", "u4", "bot_b1", "bot_b2", "bot_b3", "bot_b4"} {
 		users = append(users, row(q(u), q(u), q("user"), q("active"), "CURRENT_TIMESTAMP", "CURRENT_TIMESTAMP"))
 	}
 	for _, stmt := range []string{
@@ -192,6 +192,8 @@ func TestE2EECanonicalKeysMigration81IdentityTables(t *testing.T) {
 			botList("bot_b1", "u2", key(), 1),       // vouched by an identity that goes: deleted
 			botList("bot_b2", "u1", bits(key()), 3), // a non-canonical device key: emptied, epoch kept as a floor
 			botList("bot_b3", "u1", key(), 1),       // kept
+			// Already at the BIGINT limit: emptied, keeping that epoch rather than overflowing.
+			row(q("bot_b4"), q("default"), q("u1"), "1", "9223372036854775807", q(`[{"device_id":"BOTDEV01","curve25519":"`+bits(key())+`","ed25519":"`+key()+`"}]`), q(key()), "1"),
 		}, ","),
 		`INSERT INTO e2ee_pairings(id,user_id,tenant_id,initiator_device,master_version,ephemeral_key,sealed,expires_at) VALUES ` + strings.Join([]string{
 			row(q("p1"), q("u1"), q("default"), q("U1DEV002"), "1", q(bits(key())), q(""), "9999999999"),
@@ -233,7 +235,7 @@ func TestE2EECanonicalKeysMigration81IdentityTables(t *testing.T) {
 		{`SELECT device_id || ':' || CAST(master_version AS VARCHAR(8)) FROM e2ee_devices ORDER BY device_id`, "U1DEV001:0,U1DEV002:1,U2DEV001:0"},
 		{`SELECT device_id FROM e2ee_devices WHERE master_signature = '' ORDER BY device_id`, "U1DEV001,U2DEV001"},
 		{`SELECT user_id || '/' || session_id FROM e2ee_key_backup ORDER BY user_id, session_id`, "u1/s1"},
-		{`SELECT bot_user_id || ':' || epoch || ':' || devices || ':' || signature FROM e2ee_bot_devices WHERE signature = '' ORDER BY bot_user_id`, "bot_b2:4:[]:"},
+		{`SELECT bot_user_id || ':' || epoch || ':' || devices || ':' || signature FROM e2ee_bot_devices WHERE signature = '' ORDER BY bot_user_id`, "bot_b2:4:[]:,bot_b4:9223372036854775807:[]:"},
 		{`SELECT bot_user_id || ':' || epoch FROM e2ee_bot_devices WHERE signature <> '' ORDER BY bot_user_id`, "bot_b3:1"},
 		{`SELECT id FROM e2ee_pairings ORDER BY id`, "p4"},
 	} {
