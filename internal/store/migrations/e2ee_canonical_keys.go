@@ -21,7 +21,7 @@ func canonicalB64(v string) bool {
 // Conforming clients only ever wrote canonical text, so such a row came from some other client.
 // Rewriting it is not an option: the device's self-signature covers the text it sent, and the
 // rewritten key could collide with another device's under the unique identity-key indexes. So a
-// device with a non-canonical identity key goes (its one-time keys and inbound mail cascade), as
+// device with a non-canonical identity key goes with its one-time keys and inbound mail, as
 // do one-time keys and mail carrying non-canonical keys. A client whose device row goes is told
 // the device is unknown and must register again in canonical form.
 func dropNonCanonicalE2EEKeys(ctx context.Context, tx *sql.Tx, driver string) error {
@@ -45,9 +45,16 @@ func dropNonCanonicalE2EEKeys(ctx context.Context, tx *sql.Tx, driver string) er
 	}); err != nil {
 		return err
 	}
+	// Dependents first and by name, so the result does not hang on SQLite's foreign_keys pragma.
 	for _, d := range devices {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM e2ee_devices WHERE user_id = `+ph(1)+` AND device_id = `+ph(2), d.a, d.b); err != nil {
-			return err
+		for _, q := range []string{
+			`DELETE FROM e2ee_one_time_keys WHERE user_id = ` + ph(1) + ` AND device_id = ` + ph(2),
+			`DELETE FROM e2ee_to_device WHERE recipient_user = ` + ph(1) + ` AND recipient_device = ` + ph(2),
+			`DELETE FROM e2ee_devices WHERE user_id = ` + ph(1) + ` AND device_id = ` + ph(2),
+		} {
+			if _, err := tx.ExecContext(ctx, q, d.a, d.b); err != nil {
+				return err
+			}
 		}
 	}
 

@@ -399,10 +399,11 @@ func TestE2EEClaimTakesOneKeyPerDevice(t *testing.T) {
 }
 
 // altSpellings are other texts the lenient decoder reads as the same bytes as key, a canonical
-// unpadded 32-byte key: non-zero trailing bits in the last character, and a line break.
+// unpadded 32-byte key: the last of its 43 characters carries four data bits and two unused
+// bits, so setting an unused bit is one spelling, and a line break is another.
 func altSpellings(key string) map[string]string {
 	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-	last := strings.IndexByte(alphabet, key[len(key)-1]) // 32 bytes leave four zero bits
+	last := strings.IndexByte(alphabet, key[len(key)-1]) // canonical: both unused bits are zero
 	return map[string]string{
 		"trailing bits": key[:len(key)-1] + string(alphabet[last+1]),
 		"line break":    key[:20] + "\n" + key[20:],
