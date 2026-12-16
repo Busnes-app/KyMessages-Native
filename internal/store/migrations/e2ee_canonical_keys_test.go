@@ -157,23 +157,27 @@ func TestE2EECanonicalKeysMigration81IdentityTables(t *testing.T) {
 	}
 	q := func(v string) string { return "'" + v + "'" }
 	row := func(vs ...string) string { return "(" + strings.Join(vs, ",") + ")" }
-	master := func(user, selfSig string) string {
-		return row(q(user), q("default"), "1", q(key()), q(selfSig), q(key()), q(key()), q(key()), q(key()), "1")
+	// master is an identity row with its pin set, signed device list and a live reservation
+	// (a hex digest, never base64).
+	master := func(user, selfSig, pins string) string {
+		return row(q(user), q("default"), "1", q(key()), q(selfSig), q(key()), q(key()), q(key()), q(key()),
+			"1", q(pins), q(`["U1DEV002"]`), "2", q(key()), q(strings.Repeat("ab", 32)), "9999999999", "3", "1")
 	}
-	botList := func(bot, owner, curve string) string {
+	botList := func(bot, owner, curve string, epoch int) string {
 		devices := `[{"device_id":"BOTDEV01","curve25519":"` + curve + `","ed25519":"` + key() + `"}]`
-		return row(q(bot), q("default"), q(owner), "1", "1", q(devices), q(key()), "1")
+		return row(q(bot), q("default"), q(owner), "1", strconv.Itoa(epoch), q(devices), q(key()), "1")
 	}
 
 	var users []string
-	for _, u := range []string{"u1", "u2", "u3", "bot_b1", "bot_b2", "bot_b3"} {
+	for _, u := range []string{"u1", "u2", "u3", "u4", "bot_b1", "bot_b2", "bot_b3"} {
 		users = append(users, row(q(u), q(u), q("user"), q("active"), "CURRENT_TIMESTAMP", "CURRENT_TIMESTAMP"))
 	}
 	for _, stmt := range []string{
 		`INSERT INTO users(id,username,role,status,created_at,updated_at) VALUES ` + strings.Join(users, ","),
-		// u2's identity has a non-canonical self-signature; u1's is canonical.
-		`INSERT INTO e2ee_master_keys(user_id,tenant_id,version,master_key,self_signature,backup_key,backup_signature,recovery_master,recovery_backup,updated_at) VALUES ` +
-			master("u1", key()) + "," + master("u2", bits(key())),
+		// u1's identity is canonical throughout; u2's self-signature and u3's pin set are not.
+		`INSERT INTO e2ee_master_keys(user_id,tenant_id,version,master_key,self_signature,backup_key,backup_signature,recovery_master,recovery_backup,
+		 pins_counter,pins,device_list,device_list_epoch,device_list_signature,device_list_reserved,device_list_reserved_until,device_list_reserved_epoch,updated_at) VALUES ` +
+			master("u1", key(), key()) + "," + master("u2", bits(key()), key()) + "," + master("u3", key(), bits(key())),
 		`INSERT INTO e2ee_devices(user_id,device_id,tenant_id,curve25519,ed25519,signature,master_signature,master_version,created_at) VALUES ` + strings.Join([]string{
 			row(q("u1"), q("U1DEV001"), q("default"), q(key()), q(key()), q(key()), q(bits(key())), "1", "1"), // its cross-signature alone is cleared
 			row(q("u1"), q("U1DEV002"), q("default"), q(key()), q(key()), q(key()), q(key()), "1", "1"),       // kept
@@ -185,14 +189,15 @@ func TestE2EECanonicalKeysMigration81IdentityTables(t *testing.T) {
 			row(q("u2"), q("default"), "1", q("r1"), q(key()), q("s1"), "0", q(key()), "1"),       // owner's identity goes
 		}, ","),
 		`INSERT INTO e2ee_bot_devices(bot_user_id,tenant_id,owner_user_id,owner_version,epoch,devices,signature,updated_at) VALUES ` + strings.Join([]string{
-			botList("bot_b1", "u2", key()),       // vouched by an identity that goes
-			botList("bot_b2", "u1", bits(key())), // a non-canonical device key
-			botList("bot_b3", "u1", key()),       // kept
+			botList("bot_b1", "u2", key(), 1),       // vouched by an identity that goes: deleted
+			botList("bot_b2", "u1", bits(key()), 3), // a non-canonical device key: emptied, epoch kept as a floor
+			botList("bot_b3", "u1", key(), 1),       // kept
 		}, ","),
 		`INSERT INTO e2ee_pairings(id,user_id,tenant_id,initiator_device,master_version,ephemeral_key,sealed,expires_at) VALUES ` + strings.Join([]string{
 			row(q("p1"), q("u1"), q("default"), q("U1DEV002"), "1", q(bits(key())), q(""), "9999999999"),
 			row(q("p2"), q("u2"), q("default"), q("U2DEV001"), "1", q(key()), q(""), "9999999999"),
-			row(q("p3"), q("u3"), q("default"), q("U3DEV001"), "1", q(key()), q(key()), "9999999999"),
+			row(q("p3"), q("u3"), q("default"), q("U3DEV001"), "1", q(key()), q(key()), "9999999999"), // u3's identity goes
+			row(q("p4"), q("u4"), q("default"), q("U4DEV001"), "1", q(key()), q(key()), "9999999999"),
 		}, ","),
 	} {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
@@ -224,12 +229,13 @@ func TestE2EECanonicalKeysMigration81IdentityTables(t *testing.T) {
 		return strings.Join(out, ",")
 	}
 	for _, c := range []struct{ query, want string }{
-		{`SELECT user_id FROM e2ee_master_keys ORDER BY user_id`, "u1"},
+		{`SELECT user_id || ':' || pins_counter || ':' || device_list_epoch || ':' || device_list_reserved_epoch FROM e2ee_master_keys ORDER BY user_id`, "u1:1:2:3"},
 		{`SELECT device_id || ':' || CAST(master_version AS VARCHAR(8)) FROM e2ee_devices ORDER BY device_id`, "U1DEV001:0,U1DEV002:1,U2DEV001:0"},
 		{`SELECT device_id FROM e2ee_devices WHERE master_signature = '' ORDER BY device_id`, "U1DEV001,U2DEV001"},
 		{`SELECT user_id || '/' || session_id FROM e2ee_key_backup ORDER BY user_id, session_id`, "u1/s1"},
-		{`SELECT bot_user_id FROM e2ee_bot_devices ORDER BY bot_user_id`, "bot_b3"},
-		{`SELECT id FROM e2ee_pairings ORDER BY id`, "p3"},
+		{`SELECT bot_user_id || ':' || epoch || ':' || devices || ':' || signature FROM e2ee_bot_devices WHERE signature = '' ORDER BY bot_user_id`, "bot_b2:4:[]:"},
+		{`SELECT bot_user_id || ':' || epoch FROM e2ee_bot_devices WHERE signature <> '' ORDER BY bot_user_id`, "bot_b3:1"},
+		{`SELECT id FROM e2ee_pairings ORDER BY id`, "p4"},
 	} {
 		if got := strs(c.query); got != c.want {
 			t.Errorf("%s = %q, want %q", c.query, got, c.want)

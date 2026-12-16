@@ -45,11 +45,12 @@ func canonicalOrEmpty(vs ...string) bool {
 //     and the user sets up encryption again;
 //   - a device with a non-canonical identity or X-Wing key goes with its one-time keys and inbound
 //     mail, and the client registers again; a non-canonical cross-signature alone is cleared;
-//   - one-time keys, backup sessions, bot device lists, pairings and mail carrying non-canonical
-//     text go on their own.
+//   - a bot device list with non-canonical text is emptied and its epoch advanced, so the owner
+//     vouches again above the epoch colleagues saw (a list whose owner's identity went is deleted);
+//   - one-time keys, backup sessions, pairings and mail carrying non-canonical text go on their own.
 //
 // Dependents are deleted by name, so the result does not hang on SQLite's foreign_keys pragma.
-// Only per-table counts are logged.
+// Only per-table counts are logged, before the migration commits: they hold only if it does.
 func dropNonCanonicalE2EEKeys(ctx context.Context, tx *sql.Tx, driver string) error {
 	m := sweeper{ctx: ctx, tx: tx, driver: driver, counts: map[string]int64{}}
 
@@ -99,7 +100,9 @@ func dropNonCanonicalE2EEKeys(ctx context.Context, tx *sql.Tx, driver string) er
 			return true
 		},
 		func(v []string) {
-			m.exec("e2ee_bot_devices", `DELETE FROM e2ee_bot_devices WHERE bot_user_id = ?`, v[0])
+			// The owner keeps their identity, so keep the epoch as a floor (as a token renewal
+			// does): colleagues who saw this epoch accept the owner's next list above it.
+			m.exec("e2ee_bot_devices.cleared", `UPDATE e2ee_bot_devices SET epoch = epoch + 1, devices = '[]', signature = '' WHERE bot_user_id = ?`, v[0])
 		})
 	m.sweep(`SELECT id, ephemeral_key, sealed FROM e2ee_pairings`,
 		func(v []string) bool { return canonicalOrEmpty(v[1], v[2]) },
@@ -117,10 +120,10 @@ func dropNonCanonicalE2EEKeys(ctx context.Context, tx *sql.Tx, driver string) er
 	}
 
 	parts := make([]string, 0, len(m.counts))
-	for _, table := range []string{"e2ee_master_keys", "e2ee_devices", "e2ee_devices.master_signature", "e2ee_one_time_keys", "e2ee_key_backup", "e2ee_bot_devices", "e2ee_pairings", "e2ee_to_device"} {
+	for _, table := range []string{"e2ee_master_keys", "e2ee_devices", "e2ee_devices.master_signature", "e2ee_one_time_keys", "e2ee_key_backup", "e2ee_bot_devices", "e2ee_bot_devices.cleared", "e2ee_pairings", "e2ee_to_device"} {
 		parts = append(parts, fmt.Sprintf("%s=%d", table, m.counts[table]))
 	}
-	log.Printf("[MIGRATIONS] v81 removed non-canonical E2EE rows: %s", strings.Join(parts, " "))
+	log.Printf("[MIGRATIONS] v81 removing non-canonical E2EE rows (applies once v81 is recorded): %s", strings.Join(parts, " "))
 	return nil
 }
 
