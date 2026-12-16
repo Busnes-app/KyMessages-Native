@@ -43,8 +43,9 @@ func canonicalOrEmpty(vs ...string) bool {
 //   - a master identity with any non-canonical field goes the way a reset clears it: its key
 //     backup, pairings, the bot lists it vouched for and its devices' cross-signatures go too,
 //     and the user sets up encryption again;
-//   - a device with a non-canonical identity or X-Wing key goes with its one-time keys and inbound
-//     mail, and the client registers again; a non-canonical cross-signature alone is cleared;
+//   - a device with a non-canonical identity key, X-Wing key or self-signature goes with its
+//     one-time keys and inbound mail, and the client registers again (strict clients could not
+//     check its keys); a non-canonical cross-signature alone is cleared;
 //   - a bot device list with non-canonical text is emptied and its epoch advanced, so the owner
 //     vouches again above the epoch colleagues saw (a list whose owner's identity went is deleted);
 //   - one-time keys, backup sessions, pairings and mail carrying non-canonical text go on their own.
@@ -64,8 +65,8 @@ func dropNonCanonicalE2EEKeys(ctx context.Context, tx *sql.Tx, driver string) er
 			m.exec("e2ee_devices.master_signature", `UPDATE e2ee_devices SET master_signature = '', master_version = 0 WHERE user_id = ? AND master_signature <> ''`, v[0])
 			m.exec("e2ee_master_keys", `DELETE FROM e2ee_master_keys WHERE user_id = ?`, v[0])
 		})
-	m.sweep(`SELECT user_id, device_id, curve25519, ed25519, xwing_key FROM e2ee_devices`,
-		func(v []string) bool { return canonical(v[2], v[3]) && canonicalOrEmpty(v[4]) },
+	m.sweep(`SELECT user_id, device_id, curve25519, ed25519, xwing_key, signature FROM e2ee_devices`,
+		func(v []string) bool { return canonical(v[2], v[3], v[5]) && canonicalOrEmpty(v[4]) },
 		func(v []string) {
 			m.exec("e2ee_one_time_keys", `DELETE FROM e2ee_one_time_keys WHERE user_id = ? AND device_id = ?`, v[0], v[1])
 			m.exec("e2ee_to_device", `DELETE FROM e2ee_to_device WHERE recipient_user = ? AND recipient_device = ?`, v[0], v[1])

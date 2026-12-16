@@ -39,8 +39,11 @@ func TestE2EECanonicalKeysMigration81(t *testing.T) {
 		return k[:len(k)-1] + string(alphabet[strings.IndexByte(alphabet, k[len(k)-1])+1])
 	}
 	wrapped := func(k string) string { return k[:20] + "\n" + k[20:] }
+	devSig := func(user, id, curve, ed, sig, xwing string, created int) string {
+		return "('" + user + "','" + id + "','default','" + curve + "','" + ed + "','" + sig + "','" + xwing + "'," + strconv.Itoa(created) + ")"
+	}
 	dev := func(user, id, curve, ed, xwing string, created int) string {
-		return "('" + user + "','" + id + "','default','" + curve + "','" + ed + "','sig','" + xwing + "'," + strconv.Itoa(created) + ")"
+		return devSig(user, id, curve, ed, "sig", xwing, created)
 	}
 	mail := func(to, from, curve, ed string, created int) string {
 		return "('default','" + to[:2] + "','" + to[3:] + "','" + from[:2] + "','" + from[3:] + "','m','{}'," + strconv.Itoa(created) + ",'" + curve + "','" + ed + "')"
@@ -56,6 +59,8 @@ func TestE2EECanonicalKeysMigration81(t *testing.T) {
 			dev("u2", "BITS0001", bits(key('a')), key('f'), "", 20),
 			dev("u2", "WRAP0001", key('g'), wrapped(key('b')), "", 30),
 			dev("u1", "XWNG0001", key('h'), key('i'), bits(key('j')), 40),
+			// Canonical keys with a non-canonical self-signature.
+			devSig("u1", "SIGS0001", key('p'), key('q'), bits(key('r')), "", 50),
 		}, ","),
 		`INSERT INTO e2ee_one_time_keys(user_id,device_id,key_id,key_value,signature,fallback) VALUES
 		 ('u1','GOOD0001','k1','` + key('k') + `','sig',0),
