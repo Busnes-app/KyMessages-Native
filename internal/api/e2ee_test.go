@@ -10,6 +10,7 @@ import (
 	"maps"
 	"net/http"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/Busnes-app/ky_server_base/internal/api"
@@ -394,5 +395,66 @@ func TestE2EEClaimTakesOneKeyPerDevice(t *testing.T) {
 	}
 	if got := claim(1); len(got) != 1 || got[0]["fallback"] != false {
 		t.Fatalf("next claim = %d keys, want the second one-time key", len(got))
+	}
+}
+
+// altSpellings are other texts the lenient decoder reads as the same bytes as key, a canonical
+// unpadded 32-byte key: non-zero trailing bits in the last character, and a line break.
+func altSpellings(key string) map[string]string {
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	last := strings.IndexByte(alphabet, key[len(key)-1]) // 32 bytes leave four zero bits
+	return map[string]string{
+		"trailing bits": key[:len(key)-1] + string(alphabet[last+1]),
+		"line break":    key[:20] + "\n" + key[20:],
+	}
+}
+
+func TestE2EEKeyUploadAcceptsOnlyCanonicalKeys(t *testing.T) {
+	t.Parallel()
+	srv, st, _ := newMultiTenantTestServer(t)
+	alice, aliceTok := createOrgUser(t, st, "usr_e2c_alice", "e2calice", "user", "00000000-0000-4000-8000-00000000000a")
+	bob, bobTok := createOrgUser(t, st, "usr_e2c_bob", "e2cbob", "user", "00000000-0000-4000-8000-00000000000a")
+	upload := func(tok string, body map[string]any) int {
+		return doBearerJSON(t, srv, http.MethodPost, "/api/v1/keys/upload", tok, body, nil).Code
+	}
+	aliceDev := newTestDevice(t, alice.ID, "DEVICE_ALICE_C")
+	if c := upload(aliceTok, map[string]any{"device_id": aliceDev.id, "device_keys": aliceDev.keys()}); c != http.StatusOK {
+		t.Fatalf("alice's upload = %d", c)
+	}
+
+	for i, name := range []string{"trailing bits", "line break"} {
+		alt := altSpellings(aliceDev.curve)[name]
+		if b, err := b64.DecodeString(alt); err != nil || b64.EncodeToString(b) != aliceDev.curve {
+			t.Fatalf("%s: %q is not another spelling of the same key", name, alt)
+		}
+		// Validly self-signed over the alternate text, so only its encoding is wrong.
+		d := newTestDevice(t, bob.ID, "DEVICE_BOB_ALT"+strconv.Itoa(i))
+		d.curve = alt
+		if c := upload(bobTok, map[string]any{"device_id": d.id, "device_keys": d.keys()}); c != http.StatusBadRequest {
+			t.Errorf("%s spelling of a registered curve25519 key = %d, want 400", name, c)
+		}
+		// The same goes for a device's own Curve25519 key that nobody else holds.
+		fresh := newTestDevice(t, bob.ID, "DEVICE_BOB_OWN"+strconv.Itoa(i))
+		fresh.curve = altSpellings(fresh.curve)[name]
+		if c := upload(bobTok, map[string]any{"device_id": fresh.id, "device_keys": fresh.keys()}); c != http.StatusBadRequest {
+			t.Errorf("%s: non-canonical curve25519 key = %d, want 400", name, c)
+		}
+		// And for one-time and fallback keys.
+		k := aliceDev.otk("AAAAAQ")
+		k["key"] = altSpellings(k["key"])[name]
+		k["signature"] = aliceDev.sign(api.E2EEOneTimeKeySigned(alice.ID, aliceDev.id, k["key_id"], k["key"]))
+		if c := upload(aliceTok, map[string]any{"device_id": aliceDev.id, "one_time_keys": []map[string]string{k}}); c != http.StatusBadRequest {
+			t.Errorf("%s spelling of a one-time key = %d, want 400", name, c)
+		}
+		if c := upload(aliceTok, map[string]any{"device_id": aliceDev.id, "fallback_key": k}); c != http.StatusBadRequest {
+			t.Errorf("%s spelling of a fallback key = %d, want 400", name, c)
+		}
+	}
+
+	// The canonical text of a key another device holds is a conflict.
+	dup := newTestDevice(t, bob.ID, "DEVICE_BOB_DUP")
+	dup.curve = aliceDev.curve
+	if c := upload(bobTok, map[string]any{"device_id": dup.id, "device_keys": dup.keys()}); c != http.StatusConflict {
+		t.Fatalf("canonical duplicate curve25519 key = %d, want 409", c)
 	}
 }

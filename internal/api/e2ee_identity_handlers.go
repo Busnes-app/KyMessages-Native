@@ -56,7 +56,7 @@ var (
 // Master keys and their signatures travel as unpadded base64 of hybridsig's tagged encodings
 // ("mldsa65+ed25519" 0x00 ‖ ML-DSA-65 half ‖ Ed25519 half), which name the algorithm.
 func parseMasterKey(v string) (*hybridsig.PublicKey, bool) {
-	b, err := base64.RawStdEncoding.DecodeString(v)
+	b, err := decodeB64(v)
 	if err != nil {
 		return nil, false
 	}
@@ -66,7 +66,7 @@ func parseMasterKey(v string) (*hybridsig.PublicKey, bool) {
 
 // verifyHybrid reports whether sig verifies under pub for domain and msg.
 func verifyHybrid(pub *hybridsig.PublicKey, domain string, msg []byte, sig string) bool {
-	b, err := base64.RawStdEncoding.DecodeString(sig)
+	b, err := decodeB64(sig)
 	return err == nil && len(b) == hybridsig.SignatureBytes && pub.Verify(domain, msg, b) == nil
 }
 
@@ -105,7 +105,7 @@ func proofOf(domain string, msg []byte, sig string) store.Proof {
 }
 
 func decodedLen(s string) (int, bool) {
-	b, err := base64.RawStdEncoding.DecodeString(s)
+	b, err := decodeB64(s)
 	return len(b), err == nil
 }
 
@@ -251,7 +251,7 @@ func (s *Server) handleE2EEPutMaster(w http.ResponseWriter, r *http.Request) {
 	}
 	version := req.ExpectedVersion + 1
 	pub, ok := parseMasterKey(req.MasterKey)
-	backupPub, err := base64.RawStdEncoding.DecodeString(req.BackupKey.PublicKey)
+	backupPub, err := decodeB64(req.BackupKey.PublicKey)
 	if !ok || err != nil || xwingKey(backupPub) != nil {
 		s.writeError(w, http.StatusBadRequest, "Invalid encryption identity")
 		return
@@ -287,7 +287,7 @@ func (s *Server) handleE2EEPutMaster(w http.ResponseWriter, r *http.Request) {
 
 // wrapOK reports whether wrap is version 1 and exactly n bytes.
 func wrapOK(wrap string, n int) bool {
-	b, err := base64.RawStdEncoding.DecodeString(wrap)
+	b, err := decodeB64(wrap)
 	return err == nil && len(b) == n && b[0] == 1
 }
 
@@ -307,7 +307,7 @@ func (s *Server) handleE2EEPutPins(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "Invalid pin set")
 		return
 	}
-	sealed, err := base64.RawStdEncoding.DecodeString(req.Sealed)
+	sealed, err := decodeB64(req.Sealed)
 	if err != nil || len(sealed) < 29 || len(sealed) > e2eeMaxPins {
 		s.writeError(w, http.StatusBadRequest, "Invalid pin set")
 		return
@@ -348,7 +348,7 @@ func (s *Server) handleE2EESignDevice(w http.ResponseWriter, r *http.Request) {
 	deviceID := r.PathValue("id")
 	var xwingKey []byte
 	if req.XWingKey != "" {
-		b, err := base64.RawStdEncoding.DecodeString(req.XWingKey)
+		b, err := decodeB64(req.XWingKey)
 		if _, perr := xwing.ParsePublicKey(b); err != nil || perr != nil {
 			s.writeError(w, http.StatusBadRequest, "Invalid X-Wing key")
 			return
@@ -680,7 +680,7 @@ func (s *Server) handleE2EEPairingJoin(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "Invalid pairing")
 		return
 	}
-	eph, err := base64.RawStdEncoding.DecodeString(req.EphemeralKey)
+	eph, err := decodeB64(req.EphemeralKey)
 	if err != nil || xwingKey(eph) != nil {
 		s.writeError(w, http.StatusBadRequest, "Invalid ephemeral key")
 		return
