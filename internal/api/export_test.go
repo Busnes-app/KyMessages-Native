@@ -95,3 +95,8 @@ func SweepRingsForTest(s *Server, ctx context.Context)     { s.sweepRings(ctx) }
 func DrainPendingBlobDeletesForTest(s *Server, ctx context.Context, now time.Time) (drainRun, error) {
 	return s.drainPendingBlobDeletes(ctx, now)
 }
+
+// SetRetainedExpiryLimitsForTest shortens one version's read deadline and a run's budget.
+func SetRetainedExpiryLimitsForTest(s *Server, read, budget time.Duration) {
+	s.retainedReadLimit, s.retainedBudget = read, budget
+}

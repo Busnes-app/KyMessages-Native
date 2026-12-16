@@ -128,8 +128,11 @@ Multi mode runs several replicas on one PostgreSQL database. The capsule schedul
   `retained_attachment_versions` rows whose versions the bucket has since removed, or rows the
   restore brought back after the expiry sweep released them. The sweep reconciles both: it
   releases a row's charge only once a version listing shows the version gone. If the restore
-  also made an object current again, the sweep leaves it alone and counts it as `unexpected` in
-  its log line, keeping it charged and findable by erasure until an operator resolves it. The capsule attachment mirror remains
+  made a *different* version current under the key, the sweep leaves it alone and counts it as
+  `unexpected` in its log line, keeping it charged and findable by erasure until an operator
+  resolves it. If it made the recorded version itself current again with no live attachment
+  row, the sweep cannot tell that from a hide that failed: it writes a delete marker over it
+  again, which starts the bucket's 35-day clock. The capsule attachment mirror remains
   single-tenant only. Org-layout disk/store-ID tests are internal migration checks, not a hosted
   backup or rolling-upgrade procedure.
 - **Return to service.** Stop every replica before the restore, then start them all. Migrations

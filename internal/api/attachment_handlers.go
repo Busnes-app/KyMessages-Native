@@ -561,12 +561,13 @@ func (s *Server) SweepOrphanAttachments(ctx context.Context, now time.Time) (int
 	}
 	cutoff := now.Add(-s.pendingAttachmentTTL()).UnixMilli()
 	deleted := 0
-	for {
+	// Each batch removes expired staged rows and queues their blobs in the same transaction; the
+	// bounded drain below erases them, so this loop issues no storage request of its own.
+	for ctx.Err() == nil {
 		keys, err := s.store.Chat().PurgeOrphanAttachments(ctx, cutoff, 200)
 		if err != nil {
 			return deleted, err
 		}
-		s.eraseQueued(ctx, keys) // never sent; queued with their rows' removal
 		deleted += len(keys)
 		if len(keys) < 200 {
 			break
@@ -575,7 +576,7 @@ func (s *Server) SweepOrphanAttachments(ctx context.Context, now time.Time) (int
 	// Hosted: retained versions past the bucket's noncurrent expiry stop counting once the bucket
 	// confirms them gone. Its own budget leaves the drain below time to run.
 	if s.config != nil && s.config.Attachments.RetainedVersionTTL > 0 {
-		rctx, cancel := context.WithTimeout(ctx, retainedExpiryBudget)
+		rctx, cancel := context.WithTimeout(ctx, s.retainedExpiryBudget())
 		run, err := s.reconcileRetainedVersions(rctx, now)
 		cancel()
 		logRetainedExpiry(run, err)
@@ -583,8 +584,8 @@ func (s *Server) SweepOrphanAttachments(ctx context.Context, now time.Time) (int
 	// Every mode: staged removals and abandoned uploads that failed to erase, and (multi) erasures.
 	drained, err := s.drainPendingBlobDeletes(ctx, now)
 	if err != nil || drained.incomplete() > 0 {
-		log.Printf("[ATTACHMENTS] queued blob deletes: erased=%d invalid=%d failed=%d unstarted=%d (the rest retry next sweep) %v",
-			drained.Erased, drained.Invalid, drained.Failed, drained.Unstarted, errOrEmpty(err))
+		log.Printf("[ATTACHMENTS] queued blob deletes: erased=%d; incomplete invalid=%d failed=%d unstarted=%d unrecorded=%d (retried next sweep) %v",
+			drained.Erased, drained.Invalid, drained.Failed, drained.Unstarted, drained.Unrecorded, errOrEmpty(err))
 	}
 	s.blobs.SweepStaleTemps(time.Hour)
 	return deleted, nil
@@ -675,13 +676,14 @@ func (s *Server) eraseUser(ctx context.Context, user *store.User, revoke func(co
 
 // drainRun counts one drain of the blob-delete queue.
 type drainRun struct {
-	Erased    int // erased and cleared
-	Invalid   int // the stored address is invalid: kept queued, since absence is not established
-	Failed    int // Erase failed: kept queued
-	Unstarted int // left for the next run because the run's context ended
+	Erased     int // erased, and the clear committed
+	Invalid    int // the stored address is invalid: kept queued, since absence is not established
+	Failed     int // Erase failed or ran out of time: kept queued
+	Unstarted  int // left for the next run because the run's context ended
+	Unrecorded int // erased, but clearing the group failed: kept queued, so erased again
 }
 
-func (r drainRun) incomplete() int { return r.Invalid + r.Failed + r.Unstarted }
+func (r drainRun) incomplete() int { return r.Invalid + r.Failed + r.Unstarted + r.Unrecorded }
 
 func errOrEmpty(err error) string {
 	if err == nil {
@@ -711,6 +713,7 @@ func (s *Server) drainPendingBlobDeletes(ctx context.Context, now time.Time) (dr
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sweepCheckpointTimeout)
 		defer cancel()
 		if err := s.store.Chat().ClearPendingBlobDeletes(cctx, done); err != nil {
+			run.Unrecorded += len(done)
 			failed = append(failed, err)
 		} else {
 			run.Erased += len(done)
@@ -722,7 +725,7 @@ func (s *Server) drainPendingBlobDeletes(ctx context.Context, now time.Time) (dr
 			run.Unstarted = len(refs) - i
 			break
 		}
-		switch err := s.blobs.Erase(ref.TenantID, ref.Key); {
+		switch err := s.eraseWithin(ctx, ref); {
 		case errors.Is(err, blobs.ErrInvalidKey):
 			run.Invalid++
 		case err != nil:
@@ -737,6 +740,14 @@ func (s *Server) drainPendingBlobDeletes(ctx context.Context, now time.Time) (dr
 	}
 	flush()
 	return run, errors.Join(failed...)
+}
+
+// eraseWithin erases one blob within ctx when the backend can be bounded (object storage).
+func (s *Server) eraseWithin(ctx context.Context, ref store.BlobRef) error {
+	if e, ok := s.blobs.(blobs.ContextEraser); ok {
+		return e.EraseContext(ctx, ref.TenantID, ref.Key)
+	}
+	return s.blobs.Erase(ref.TenantID, ref.Key)
 }
 
 // deleteBlobs erases refs and returns the ones it erased. An invalid address is skipped (it

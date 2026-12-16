@@ -324,6 +324,8 @@ func TestRetainedVersionChecks(t *testing.T) {
 	errs := make(chan error, 4)
 	var wg sync.WaitGroup
 	var serial sync.Mutex
+	var releasedTotal int
+	var tally sync.Mutex
 	for i := range 4 {
 		wg.Add(1)
 		go func() {
@@ -337,7 +339,11 @@ func TestRetainedVersionChecks(t *testing.T) {
 			if i%2 == 1 {
 				st = replica
 			}
-			errs <- st.Chat().RecordRetainedVersionChecks(ctx, release, keep, now)
+			n, err := st.Chat().RecordRetainedVersionChecks(ctx, release, keep, now)
+			tally.Lock()
+			releasedTotal += n
+			tally.Unlock()
+			errs <- err
 		}()
 	}
 	close(start)
@@ -347,6 +353,9 @@ func TestRetainedVersionChecks(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+	}
+	if releasedTotal != 1 { // counts are committed changes: one charge, released once
+		t.Fatalf("concurrent records released %d charges, want 1", releasedTotal)
 	}
 	if used := poolUsed(t, replica); used != 300+40+live.SizeBytes {
 		t.Fatalf("pool after release: %d", used)
@@ -382,7 +391,7 @@ func TestUnreleasedVersionStaysErasable(t *testing.T) {
 	if err != nil || len(due) != 1 {
 		t.Fatalf("due: %+v %v", due, err)
 	}
-	if err := s.Chat().RecordRetainedVersionChecks(ctx, nil, due, now); err != nil { // e.g. the read failed
+	if _, err := s.Chat().RecordRetainedVersionChecks(ctx, nil, due, now); err != nil { // e.g. the read failed
 		t.Fatal(err)
 	}
 	if err := s.Chat().RememberErasedSubject(ctx, u.SSOSubject, retainedOrg); err != nil {

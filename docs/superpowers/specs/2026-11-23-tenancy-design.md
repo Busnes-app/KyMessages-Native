@@ -412,7 +412,10 @@ KyIdentity authentication, not a new local or derived session. Keep the member-f
 inactive until these checks and the normal tests/review/startup gates are implemented.
 
 A person's erasure and an org purge delete every version of each affected object immediately,
-and the same objects on a provider replica. Neither waits for retention. The local attachment
+and the same objects on a provider replica. Neither waits for retention. On hosted cells this
+needs a permanent version delete that hosted app keys are denied (ky-kubernetes
+`docs/HOSTED-BACKUPS.md` section 2), so hosted erasure is a separate open item, tracked apart
+from expiry. The local attachment
 mirror remains off in multi mode.
 
 **Built (PR 6, startup still gated).** `blobs.S3Store` is the multi-mode backend when
@@ -440,9 +443,14 @@ so release usually follows eligibility by up to a day, and longer if the hide ha
 recorded version that is still current is hidden again (a delete marker), which starts the
 lifecycle clock. A different current version under the key (a restore) is left alone, reported,
 and stays charged and findable by erasure. Each run reads at most 100 versions and each version at
-most every 6 hours. Clearing or lengthening the TTL stops new checks but restores nothing already
-released. A self-hosted operator who sets the TTL needs a matching lifecycle rule; without one the
-versions are never removed and their charge stays.
+most every 6 hours. Each read, and any re-hide after it, has its own 15-second deadline inside
+the run's one-minute budget; an attempted read is recorded even when it fails or times out, so
+the next run moves past a slow key, and no read or marker write starts once the budget ends.
+Changing the TTL affects only future checks: an explicit `0` stops them; unsetting it restores
+the build default (840h on hosted); a longer value defers rows younger than the new cutoff; a
+shorter one brings checks, and any re-hide, forward. Nothing already released is restored. A
+self-hosted operator who sets the TTL needs a matching lifecycle rule; without one the versions
+are never removed and their charge stays.
 
 Not built yet: the verified per-replica cache and its bus eviction (§9.3: every download fetches
 the object), the admin "reachable" answer, the member's fresh-sign-in removal action, and erasure

@@ -36,11 +36,11 @@ func TestS3StorePurgeLeavesAnotherAppsObjectsInASharedBucket(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		sharedBucketPurge(t, client, uuid.NewString(), func(string) (string, error) { return "us-east-2", nil })
+		sharedBucketPurge(t, client, uuid.NewString(), func(context.Context, string) (string, error) { return "us-east-2", nil })
 	})
 }
 
-func sharedBucketPurge(t *testing.T, client *s3.Client, org string, cellOf func(string) (string, error)) {
+func sharedBucketPurge(t *testing.T, client *s3.Client, org string, cellOf CellFunc) {
 	t.Helper()
 	open := func(app string) *S3Store {
 		st, err := NewS3Store(client, app, bytes.Repeat([]byte{1}, 32), cellOf, t.TempDir(), 1024)
@@ -50,7 +50,7 @@ func sharedBucketPurge(t *testing.T, client *s3.Client, org string, cellOf func(
 		return st
 	}
 	messages, drive := open("kymessages"), open("kydrive")
-	cell, _ := cellOf(org)
+	cell, _ := cellOf(context.Background(), org)
 	legacy := "cells/" + cell + "/orgs/" + org + "/att/att_shared"
 	t.Cleanup(func() {
 		_ = drive.DeletePrefix(org)

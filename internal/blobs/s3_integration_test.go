@@ -2,6 +2,7 @@ package blobs
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -35,7 +36,7 @@ func TestS3StoreVersionedIntegration(t *testing.T) {
 	}
 	orgA, orgB := uuid.NewString(), uuid.NewString()
 	cells := map[string]string{orgA: "us-east-2", orgB: "us-east-3"}
-	cellOf := func(id string) (string, error) { return cells[id], nil }
+	cellOf := func(_ context.Context, id string) (string, error) { return cells[id], nil }
 	path := func(org, key string) string { return "kymessages/cells/" + cells[org] + "/orgs/" + org + "/att/" + key }
 	st, err := NewS3Store(client, "kymessages", bytes.Repeat([]byte{7}, 32), cellOf, t.TempDir(), 1<<20)
 	if err != nil {

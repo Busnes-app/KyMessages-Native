@@ -99,25 +99,36 @@ func (c *chatStore) DueRetainedVersions(ctx context.Context, cutoff, checkedBefo
 
 // RecordRetainedVersionChecks applies one group of expiry checks in a transaction: each released
 // version (the bucket confirmed it gone) stops being charged, and each kept one is stamped
-// checked at at. Both are idempotent; a version erasure or purge already removed is skipped.
-func (c *chatStore) RecordRetainedVersionChecks(ctx context.Context, released, kept []RetainedVersionRef, at time.Time) error {
+// checked at at. Both are idempotent; a version erasure, purge or another replica already
+// removed is skipped. It returns how many charges this call actually released.
+func (c *chatStore) RecordRetainedVersionChecks(ctx context.Context, released, kept []RetainedVersionRef, at time.Time) (int, error) {
 	if len(released) == 0 && len(kept) == 0 {
-		return nil
+		return 0, nil
 	}
 	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	var n int64
 	for _, r := range released {
-		if _, err := tx.ExecContext(ctx, c.store.rebind(`DELETE FROM retained_attachment_versions WHERE tenant_id = ? AND blob_key = ? AND version_id = ?`), r.TenantID, r.BlobKey, r.VersionID); err != nil {
-			return err
+		res, err := tx.ExecContext(ctx, c.store.rebind(`DELETE FROM retained_attachment_versions WHERE tenant_id = ? AND blob_key = ? AND version_id = ?`), r.TenantID, r.BlobKey, r.VersionID)
+		if err != nil {
+			return 0, err
 		}
+		got, err := res.RowsAffected()
+		if err != nil {
+			return 0, err
+		}
+		n += got
 	}
 	for _, r := range kept {
 		if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE retained_attachment_versions SET checked_at = ? WHERE tenant_id = ? AND blob_key = ? AND version_id = ?`), at.UnixMilli(), r.TenantID, r.BlobKey, r.VersionID); err != nil {
-			return err
+			return 0, err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return int(n), nil
 }

@@ -691,7 +691,7 @@ type ChatStore interface {
 	// DueRetainedVersions lists retained versions eligible for an expiry check (hosted TTL);
 	// RecordRetainedVersionChecks releases the ones the bucket confirmed gone and stamps the rest.
 	DueRetainedVersions(ctx context.Context, cutoff, checkedBefore time.Time, limit int) ([]RetainedVersionRef, error)
-	RecordRetainedVersionChecks(ctx context.Context, released, kept []RetainedVersionRef, at time.Time) error
+	RecordRetainedVersionChecks(ctx context.Context, released, kept []RetainedVersionRef, at time.Time) (int, error)
 	// AttachmentTenant returns the org of the attachment stored under blobKey.
 	AttachmentTenant(ctx context.Context, blobKey string) (string, error)
 

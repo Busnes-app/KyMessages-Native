@@ -15,6 +15,7 @@ import (
 	"github.com/Busnes-app/ky_server_base/internal/blobs"
 	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/store"
+	"github.com/google/uuid"
 )
 
 type fakeVersion struct {
@@ -33,6 +34,10 @@ type hostedBucket struct {
 	failHide bool
 	erases   int
 	deletes  int
+	// slow names a key whose read waits for its deadline; afterRead runs after a read returns.
+	slow      string
+	afterRead func(key string, st blobs.VersionState)
+	reads     map[string]int
 }
 
 func (b *hostedBucket) addVersion(key string) string {
@@ -53,10 +58,18 @@ func (b *hostedBucket) Put(tenantID, key string, r io.Reader, maxBytes int64, op
 	return res, nil
 }
 
-func (b *hostedBucket) Delete(_, key string) error {
+func (b *hostedBucket) Delete(tenantID, key string) error {
+	return b.Hide(context.Background(), tenantID, key)
+}
+
+// Hide writes a delete marker, like S3Store, and never starts after ctx has ended.
+func (b *hostedBucket) Hide(ctx context.Context, _, key string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.deletes++
+	b.deletes++ // counts attempts, so a test sees a hide started after cancellation
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if b.failHide {
 		return errors.New("hide failed")
 	}
@@ -73,7 +86,26 @@ func (b *hostedBucket) Erase(string, string) error {
 	return errors.New("s3: DELETE failed (HTTP 403)")
 }
 
-func (b *hostedBucket) VersionState(_ context.Context, _ string, key, versionID string) (blobs.VersionState, error) {
+func (b *hostedBucket) VersionState(ctx context.Context, _ string, key, versionID string) (blobs.VersionState, error) {
+	b.mu.Lock()
+	if b.reads == nil {
+		b.reads = map[string]int{}
+	}
+	b.reads[key]++
+	slow, after := b.slow == key, b.afterRead
+	b.mu.Unlock()
+	if slow {
+		<-ctx.Done()
+		return blobs.VersionState{}, ctx.Err()
+	}
+	st := b.state(key, versionID)
+	if after != nil {
+		after(key, st)
+	}
+	return st, nil
+}
+
+func (b *hostedBucket) state(key, versionID string) blobs.VersionState {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	var st blobs.VersionState
@@ -90,7 +122,7 @@ func (b *hostedBucket) VersionState(_ context.Context, _ string, key, versionID 
 		st.OtherVersions++
 		st.OtherCurrent = st.OtherCurrent || latest
 	}
-	return st, nil
+	return st
 }
 
 // lifecycle removes every noncurrent version, then a marker left alone (the bucket's rule).
@@ -113,7 +145,7 @@ func (b *hostedBucket) lifecycle() {
 // retainOneFile uploads, posts and deletes one file, leaving one retained version.
 func retainOneFile(t *testing.T, srv *api.Server, tok string) store.Attachment {
 	t.Helper()
-	room := roomOf(t, doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms", tok, map[string]any{"kind": store.RoomKindChannel, "name": "rvx"}, nil))
+	room := roomOf(t, doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms", tok, map[string]any{"kind": store.RoomKindChannel, "name": "rvx-" + uuid.NewString()[:8]}, nil))
 	rec := doMultipartUpload(t, srv, "/api/v1/rooms/"+room+"/attachments", tok, "file", "a.txt", []byte("expire me"))
 	var up struct {
 		Attachment store.Attachment `json:"attachment"`
@@ -139,6 +171,7 @@ type expiryFixture struct {
 	st     store.Store
 	bucket *hostedBucket
 	alice  *store.User
+	tok    string
 	file   store.Attachment
 	at     time.Time // the next sweep's clock
 }
@@ -151,7 +184,7 @@ func newExpiryFixture(t *testing.T, ttl time.Duration, failHide bool) *expiryFix
 	alice, tok := createOrgUser(t, st, "usr_rvx_alice", "rvxalice", "user", replicaOrgA)
 	b := &hostedBucket{Backend: api.BlobsForTest(srv), versions: map[string][]fakeVersion{}, failHide: failHide}
 	api.SetBlobsForTest(srv, b)
-	f := &expiryFixture{srv: srv, st: st, bucket: b, alice: alice}
+	f := &expiryFixture{srv: srv, st: st, bucket: b, alice: alice, tok: tok}
 	f.file = retainOneFile(t, srv, tok)
 	// The API never returns the blob key or version; take them from the retained row.
 	v, err := st.Chat().RetainedAttachmentVersions(context.Background(), replicaOrgA, alice.ID)
@@ -363,5 +396,125 @@ func TestDrainCheckpointsBeforeASlowErase(t *testing.T) {
 	pending, err = st.Chat().PendingBlobDeletes(ctx, 100)
 	if err != nil || len(pending) != 1 || pending[0].Key != b.invalid {
 		t.Fatalf("invalid address not kept queued alone: %+v %v", pending, err)
+	}
+}
+
+// Cancelling the sweep just as the listing shows the recorded version still current starts no
+// delete marker: the run ends there and the version stays charged.
+func TestRetainedExpiryStopsAtTheListToHideBoundary(t *testing.T) {
+	t.Parallel()
+	f := newExpiryFixture(t, config.HostedRetainedVersionTTL, true) // hide failed: still current
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.bucket.mu.Lock()
+	f.bucket.afterRead = func(_ string, st blobs.VersionState) {
+		if st.RecordedCurrent {
+			cancel()
+		}
+	}
+	f.bucket.mu.Unlock()
+	hides, _ := f.counts()
+	if _, err := f.srv.SweepOrphanAttachments(ctx, f.at); err != nil {
+		t.Fatal(err)
+	}
+	if d, _ := f.counts(); d != hides {
+		t.Fatalf("a delete marker was written after cancellation (%d)", d-hides)
+	}
+	if n, _ := f.charged(t); n != 1 {
+		t.Fatal("an unhidden version was released")
+	}
+}
+
+// A slow first key whose read uses up the run is recorded as attempted, so later runs move past
+// it: a healthy key behind it is released on the next run while the slow one stays charged.
+func TestRetainedExpiryRotatesPastASlowKey(t *testing.T) {
+	t.Parallel()
+	f := newExpiryFixture(t, config.HostedRetainedVersionTTL, false)
+	second := retainOneFile(t, f.srv, f.tok)
+	f.bucket.lifecycle() // both versions are gone from the bucket
+	ctx := context.Background()
+	due, err := f.st.Chat().DueRetainedVersions(ctx, f.at.Add(-config.HostedRetainedVersionTTL), f.at, 10)
+	if err != nil || len(due) != 2 {
+		t.Fatalf("due: %+v %v", due, err)
+	}
+	slow, healthy := due[0].BlobKey, due[1].BlobKey
+	f.bucket.mu.Lock()
+	f.bucket.slow = slow
+	f.bucket.mu.Unlock()
+	// One read may use the whole run: the slow key is attempted, the healthy one never starts.
+	api.SetRetainedExpiryLimitsForTest(f.srv, 100*time.Millisecond, 100*time.Millisecond)
+	run := func(at time.Time) {
+		t.Helper()
+		if _, err := f.srv.SweepOrphanAttachments(ctx, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run(f.at)
+	if n, _ := f.charged(t); n != 1+1 {
+		t.Fatalf("first run changed charges: %d rows", n)
+	}
+	run(f.at.Add(15 * time.Minute)) // the next sweep moves past the slow key
+	remaining, err := f.st.Chat().RetainedAttachmentVersions(ctx, replicaOrgA, f.alice.ID)
+	if err != nil || len(remaining) != 1 || remaining[0].BlobKey != slow {
+		t.Fatalf("healthy key not released behind a slow one: %+v %v (healthy %s, second %s)", remaining, err, healthy, second.ID)
+	}
+	run(f.at.Add(7 * time.Hour)) // the slow key is retried after the recheck interval, still charged
+	f.bucket.mu.Lock()
+	reads := f.bucket.reads[slow]
+	f.bucket.mu.Unlock()
+	if n, used := f.charged(t); n != 1 || used != int64(len("expire me")) || reads != 2 {
+		t.Fatalf("slow key: %d rows, %d bytes, %d reads", n, used, reads)
+	}
+}
+
+// cancelOnErase ends the sweep's context during its first erase, which still succeeds.
+type cancelOnErase struct {
+	blobs.Backend
+	mu     sync.Mutex
+	cancel context.CancelFunc
+	calls  int
+}
+
+func (b *cancelOnErase) Erase(tenantID, key string) error {
+	b.mu.Lock()
+	b.calls++
+	b.mu.Unlock()
+	b.cancel()
+	return b.Backend.Erase(tenantID, key)
+}
+
+// Cancelling the sweep during its first staged-file erase starts no further erase, records the
+// finished one, and leaves the rest queued for the next sweep.
+func TestStagedCleanupStopsAfterCancellation(t *testing.T) {
+	t.Parallel()
+	srv, _, st, _ := newReplicas(t, withPool(t, &fakePool{headroom: 1 << 20}))
+	_, tok := createOrgUser(t, st, "usr_stg_alice", "stgalice", "user", replicaOrgA)
+	room := roomOf(t, doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms", tok, map[string]any{"kind": store.RoomKindChannel, "name": "stg"}, nil))
+	for i := range 3 {
+		if rec := doMultipartUpload(t, srv, "/api/v1/rooms/"+room+"/attachments", tok, "file", fmt.Sprintf("s%d.txt", i), []byte("staged")); rec.Code != http.StatusCreated {
+			t.Fatalf("upload: %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	b := &cancelOnErase{Backend: api.BlobsForTest(srv), cancel: cancel}
+	api.SetBlobsForTest(srv, b)
+	if _, err := srv.SweepOrphanAttachments(ctx, time.Now().Add(48*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	b.mu.Lock()
+	calls := b.calls
+	b.mu.Unlock()
+	pending, err := st.Chat().PendingBlobDeletes(context.Background(), 10)
+	if err != nil || calls != 1 || len(pending) != 2 {
+		t.Fatalf("after cancellation: %d erase(s), %d pending (%v)", calls, len(pending), err)
+	}
+	// The next sweep finishes the rest.
+	b.cancel = func() {}
+	if _, err := srv.SweepOrphanAttachments(context.Background(), time.Now().Add(49*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := st.Chat().PendingBlobDeletes(context.Background(), 10); err != nil || len(pending) != 0 {
+		t.Fatalf("next sweep left %d pending (%v)", len(pending), err)
 	}
 }
