@@ -430,13 +430,15 @@ a version receipt is erased at once, so no unaccounted object remains.
 **Built: retained-version expiry (owner, 16 Dec 2026).** Hosted buckets expire noncurrent
 versions after 35 days, so the ledger follows them: `KY_ATTACHMENTS_RETAINED_VERSION_TTL`
 (the `kyhosted` build defaults it to 840h; every other build leaves it off, keeping each
-version charged until explicitly removed) makes the 15-minute attachment sweep delete each
-`retained_attachment_versions` row whose `retained_at` is at least that old, which lowers the
-org's pool. In the same transaction it queues an `Erase` of each such key that has no live
-attachment and no younger retained version, so a copy the bucket did not expire (a failed hide,
-a provider lag) is removed instead of lingering uncharged and invisible to erasure. The sweep
-makes no S3 call of its own; the queued erases drain through the existing blob-delete queue.
-An operator who sets a different bucket expiry sets the variable to match.
+version charged until explicitly removed) makes the 15-minute attachment sweep end the charge
+of each `retained_attachment_versions` row whose `retained_at` is at least that old. A row whose
+key a live attachment or a younger retained version still references is deleted at once.
+Any other key is queued for `Erase`, attributed to its original uploader, and its rows stay
+until that `Erase` succeeds: a copy the bucket did not expire (a failed hide, a provider lag)
+is removed, and until then it stays charged and visible to that person's erasure and its
+completion check. The sweep makes no S3 call of its own; the queued erases drain through the
+existing blob-delete queue in the same run. An operator who sets a different bucket expiry
+sets the variable to match.
 
 Not built yet: the verified per-replica cache and its bus eviction (§9.3: every download fetches
 the object), the admin "reachable" answer, the member's fresh-sign-in removal action, and erasure

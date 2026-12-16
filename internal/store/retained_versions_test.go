@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -257,9 +258,27 @@ func pendingKeys(t *testing.T, s *SQLStore) map[string]string {
 	return out
 }
 
-// Retained versions retained at or before the cutoff stop counting in the pool; younger ones
-// stay. Only keys nothing else still references are queued for Erase, once, and a repeated or
-// concurrent sweep changes nothing more.
+// backdateRetained moves every retained version of key to retainedAt.
+func backdateRetained(t *testing.T, s *SQLStore, key string, retainedAt int64) {
+	t.Helper()
+	if _, err := s.db.ExecContext(context.Background(), s.rebind(`UPDATE retained_attachment_versions SET retained_at = ? WHERE blob_key = ?`), retainedAt, key); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func poolUsed(t *testing.T, st Store) int64 {
+	t.Helper()
+	_, used, err := st.Chat().NextPoolReport(context.Background(), retainedOrg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return used
+}
+
+// Versions retained at or before the cutoff stop counting in the pool; younger ones stay. A key
+// still found another way drops at once; any other key is queued for Erase in its uploader's
+// name and keeps its rows until that Erase completes. Repeated or concurrent sweeps change
+// nothing more.
 func TestExpireRetainedVersions(t *testing.T) {
 	t.Parallel()
 	s, replica, u, a := retainedFixture(t)
@@ -267,46 +286,28 @@ func TestExpireRetainedVersions(t *testing.T) {
 	deleteRetainedMessage(t, s, a) // "retained-key", 700 bytes, retained now
 	cutoff := time.UnixMilli(time.Now().Add(-35 * 24 * time.Hour).UnixMilli())
 	at := cutoff.UnixMilli()
-	if _, err := s.db.ExecContext(ctx, s.rebind(`UPDATE retained_attachment_versions SET retained_at = ? WHERE blob_key = ?`), at, a.BlobKey); err != nil {
-		t.Fatal(err)
-	}
-	insertRetained(t, s, "younger-key", "v1", 300, at+1)   // 1 ms short of the retention age
+	backdateRetained(t, s, a.BlobKey, at)                  // exactly the retention age
+	insertRetained(t, s, "younger-key", "v1", 300, at+1)   // 1 ms short of it
 	insertRetained(t, s, "shared-key", "old", 50, at-1000) // expired, but a younger version of
-	insertRetained(t, s, "shared-key", "new", 60, at+1000) // the same key remains: no Erase yet
+	insertRetained(t, s, "shared-key", "new", 60, at+1000) // the key keeps it findable
 	insertRetained(t, s, "live-key", "old", 40, at-1000)   // expired, but a live row uses the key
 	live := *a
 	live.ID, live.BlobKey, live.MessageID, live.VersionID = "live-file", "live-key", "", "live-version"
 	if err := s.Chat().CreateAttachment(ctx, &live); err != nil {
 		t.Fatal(err)
 	}
-	_, before, err := s.Chat().NextPoolReport(ctx, retainedOrg)
-	if err != nil || before != 700+300+50+60+40+live.SizeBytes {
-		t.Fatalf("pool before: %d %v", before, err)
+	if before := poolUsed(t, s); before != 700+300+50+60+40+live.SizeBytes {
+		t.Fatalf("pool before: %d", before)
 	}
 
-	n, err := s.Chat().ExpireRetainedVersions(ctx, cutoff)
-	if err != nil || n != 3 {
+	// Drops shared-key/old and live-key/old, queues retained-key.
+	if n, err := s.Chat().ExpireRetainedVersions(ctx, cutoff); err != nil || n != 3 {
 		t.Fatalf("expired %d %v, want 3", n, err)
 	}
-	_, after, err := replica.Chat().NextPoolReport(ctx, retainedOrg)
-	if err != nil || after != 300+60+live.SizeBytes {
-		t.Fatalf("pool after: %d %v", after, err)
+	if after := poolUsed(t, replica); after != 700+300+60+live.SizeBytes {
+		t.Fatalf("pool after the sweep: %d", after)
 	}
-	if usages, err := s.Chat().PoolUsages(ctx, time.Now().UnixMilli(), retainedOrg); err != nil || len(usages) != 1 || usages[0].UsedBytes != after {
-		t.Fatalf("reporter disagrees: %+v %v", usages, err)
-	}
-	versions, err := s.Chat().RetainedAttachmentVersions(ctx, retainedOrg, u.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	left := map[string]bool{}
-	for _, v := range versions {
-		left[v.BlobKey+"/"+v.VersionID] = true
-	}
-	if len(left) != 2 || !left["younger-key/v1"] || !left["shared-key/new"] {
-		t.Fatalf("wrong versions kept: %v", left)
-	}
-	if q := pendingKeys(t, s); len(q) != 1 || q[a.BlobKey] != "" {
+	if q := pendingKeys(t, s); len(q) != 1 || q[a.BlobKey] != u.ID {
 		t.Fatalf("queued erases: %v", q)
 	}
 
@@ -346,10 +347,8 @@ func TestExpireRetainedVersions(t *testing.T) {
 	if q := pendingKeys(t, s); len(q) != 1 {
 		t.Fatalf("repeat sweeps queued more: %v", q)
 	}
-	if _, again, err := s.Chat().NextPoolReport(ctx, retainedOrg); err != nil || again != after {
-		t.Fatalf("repeat sweeps changed the pool: %d %v", again, err)
-	}
-	// The queued erase completes through the ordinary cleanup path.
+
+	// The queued erase is an attributed entry (never leased); its completion ends the charge.
 	due, err := s.Chat().DuePendingBlobDeletes(ctx, 10, time.Now(), time.Minute)
 	if err != nil || len(due) != 1 || due[0].Key != a.BlobKey {
 		t.Fatalf("queued erase not due: %+v %v", due, err)
@@ -360,7 +359,59 @@ func TestExpireRetainedVersions(t *testing.T) {
 	if q := pendingKeys(t, s); len(q) != 0 {
 		t.Fatalf("cleanup left: %v", q)
 	}
-	if v, err := s.Chat().RetainedAttachmentVersions(ctx, retainedOrg, u.ID); err != nil || len(v) != 2 {
-		t.Fatalf("cleanup of an expired key dropped younger versions: %+v %v", v, err)
+	if used := poolUsed(t, s); used != 300+60+live.SizeBytes {
+		t.Fatalf("pool after the erase: %d", used)
+	}
+	versions, err := s.Chat().RetainedAttachmentVersions(ctx, retainedOrg, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	left := map[string]bool{}
+	for _, v := range versions {
+		left[v.BlobKey+"/"+v.VersionID] = true
+	}
+	if len(left) != 2 || !left["younger-key/v1"] || !left["shared-key/new"] {
+		t.Fatalf("wrong versions kept: %v", left)
+	}
+}
+
+// An expired version whose Erase has not succeeded keeps its uploader's provenance, so that
+// person's erasure still finds the object and does not complete until the object is gone.
+func TestExpiredVersionStaysErasableUntilErased(t *testing.T) {
+	t.Parallel()
+	s, _, u, a := retainedFixture(t)
+	ctx := context.Background()
+	deleteRetainedMessage(t, s, a)
+	cutoff := time.Now().Add(-35 * 24 * time.Hour)
+	backdateRetained(t, s, a.BlobKey, cutoff.UnixMilli()-1)
+	if n, err := s.Chat().ExpireRetainedVersions(ctx, cutoff); err != nil || n != 1 {
+		t.Fatalf("expired %d %v", n, err)
+	}
+	// The sweep's Erase fails: nothing is cleared. Then the uploader is erased.
+	if err := s.Chat().RememberErasedSubject(ctx, u.SSOSubject, retainedOrg); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Chat().DeactivateForErasure(ctx, retainedOrg, u.ID); err != nil {
+		t.Fatal(err)
+	}
+	refs, err := s.Chat().ErasureBlobs(ctx, retainedOrg, u.ID)
+	if err != nil || !slices.ContainsFunc(refs, func(r BlobRef) bool { return r.Key == a.BlobKey }) {
+		t.Fatalf("erasure lost the expired object: %+v %v", refs, err)
+	}
+	late, err := s.Chat().EraseUser(ctx, retainedOrg, u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, n, err := s.Audit().ListAuditRecords(ctx, 0, 10, "sso.user_erased"); err != nil || n != 0 {
+		t.Fatalf("erasure completed while the object may remain: %d %v", n, err)
+	}
+	if err := s.Chat().ClearPendingBlobDeletes(ctx, append(refs, late...)); err != nil {
+		t.Fatal(err)
+	}
+	if _, n, err := s.Audit().ListAuditRecords(ctx, 0, 10, "sso.user_erased"); err != nil || n != 1 {
+		t.Fatalf("erasure did not complete once the object was erased: %d %v", n, err)
+	}
+	if v, err := s.Chat().RetainedAttachmentVersions(ctx, retainedOrg, u.ID); err != nil || len(v) != 0 {
+		t.Fatalf("erased object still charged: %+v %v", v, err)
 	}
 }
