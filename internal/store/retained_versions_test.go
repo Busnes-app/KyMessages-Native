@@ -275,43 +275,51 @@ func poolUsed(t *testing.T, st Store) int64 {
 	return used
 }
 
-// Versions retained at or before the cutoff stop counting in the pool; younger ones stay. A key
-// still found another way drops at once; any other key is queued for Erase in its uploader's
-// name and keeps its rows until that Erase completes. Repeated or concurrent sweeps change
+// Eligibility is inclusive at the retention age, excludes recently checked rows, reports a live
+// row under the key, and is bounded. Releasing lowers the pool by exactly the released bytes;
+// stamping keeps the charge and defers the next check. Repeated or concurrent records change
 // nothing more.
-func TestExpireRetainedVersions(t *testing.T) {
+func TestRetainedVersionChecks(t *testing.T) {
 	t.Parallel()
 	s, replica, u, a := retainedFixture(t)
 	ctx := context.Background()
-	deleteRetainedMessage(t, s, a) // "retained-key", 700 bytes, retained now
-	cutoff := time.UnixMilli(time.Now().Add(-35 * 24 * time.Hour).UnixMilli())
+	deleteRetainedMessage(t, s, a) // "retained-key", 700 bytes
+	now := time.UnixMilli(time.Now().UnixMilli())
+	cutoff := now.Add(-35 * 24 * time.Hour)
 	at := cutoff.UnixMilli()
-	backdateRetained(t, s, a.BlobKey, at)                  // exactly the retention age
-	insertRetained(t, s, "younger-key", "v1", 300, at+1)   // 1 ms short of it
-	insertRetained(t, s, "shared-key", "old", 50, at-1000) // expired, but a younger version of
-	insertRetained(t, s, "shared-key", "new", 60, at+1000) // the key keeps it findable
-	insertRetained(t, s, "live-key", "old", 40, at-1000)   // expired, but a live row uses the key
+	backdateRetained(t, s, a.BlobKey, at)                // exactly the retention age
+	insertRetained(t, s, "younger-key", "v1", 300, at+1) // 1 ms short of it
+	insertRetained(t, s, "live-key", "old", 40, at-1000) // eligible; a live row uses the key
 	live := *a
 	live.ID, live.BlobKey, live.MessageID, live.VersionID = "live-file", "live-key", "", "live-version"
 	if err := s.Chat().CreateAttachment(ctx, &live); err != nil {
 		t.Fatal(err)
 	}
-	if before := poolUsed(t, s); before != 700+300+50+60+40+live.SizeBytes {
-		t.Fatalf("pool before: %d", before)
+	if used := poolUsed(t, s); used != 700+300+40+live.SizeBytes {
+		t.Fatalf("pool before: %d", used)
+	}
+	recheck := now.Add(-6 * time.Hour)
+	due, err := replica.Chat().DueRetainedVersions(ctx, cutoff, recheck, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byKey := map[string]RetainedVersionRef{}
+	for _, d := range due {
+		byKey[d.BlobKey] = d
+	}
+	if len(due) != 2 || byKey[a.BlobKey].VersionID != retainedVersion || byKey[a.BlobKey].Referenced || !byKey["live-key"].Referenced {
+		t.Fatalf("due: %+v", due)
+	}
+	if one, err := s.Chat().DueRetainedVersions(ctx, cutoff, recheck, 1); err != nil || len(one) != 1 {
+		t.Fatalf("limit ignored: %+v %v", one, err)
+	}
+	if used := poolUsed(t, s); used != 700+300+40+live.SizeBytes {
+		t.Fatalf("listing changed the pool: %d", used)
 	}
 
-	// Drops shared-key/old and live-key/old, queues retained-key.
-	if dropped, queued, err := s.Chat().ExpireRetainedVersions(ctx, cutoff); err != nil || dropped != 2 || queued != 1 {
-		t.Fatalf("dropped %d queued %d %v, want 2 and 1", dropped, queued, err)
-	}
-	if after := poolUsed(t, replica); after != 700+300+60+live.SizeBytes {
-		t.Fatalf("pool after the sweep: %d", after)
-	}
-	if q := pendingKeys(t, s); len(q) != 1 || q[a.BlobKey] != u.ID {
-		t.Fatalf("queued erases: %v", q)
-	}
-
-	// Idempotent, also from another connection at once.
+	// The bucket confirmed retained-key gone; live-key was checked and kept.
+	release := []RetainedVersionRef{byKey[a.BlobKey]}
+	keep := []RetainedVersionRef{byKey["live-key"]}
 	start := make(chan struct{})
 	errs := make(chan error, 4)
 	var wg sync.WaitGroup
@@ -329,11 +337,7 @@ func TestExpireRetainedVersions(t *testing.T) {
 			if i%2 == 1 {
 				st = replica
 			}
-			dropped, queued, err := st.Chat().ExpireRetainedVersions(ctx, cutoff)
-			if err == nil && dropped+queued != 0 {
-				err = errors.New("a repeated sweep expired more")
-			}
-			errs <- err
+			errs <- st.Chat().RecordRetainedVersionChecks(ctx, release, keep, now)
 		}()
 	}
 	close(start)
@@ -344,50 +348,43 @@ func TestExpireRetainedVersions(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if q := pendingKeys(t, s); len(q) != 1 {
-		t.Fatalf("repeat sweeps queued more: %v", q)
+	if used := poolUsed(t, replica); used != 300+40+live.SizeBytes {
+		t.Fatalf("pool after release: %d", used)
 	}
-
-	// The queued erase is an attributed entry (never leased); its completion ends the charge.
-	due, err := s.Chat().DuePendingBlobDeletes(ctx, 10, time.Now(), time.Minute)
-	if err != nil || len(due) != 1 || due[0].Key != a.BlobKey {
-		t.Fatalf("queued erase not due: %+v %v", due, err)
+	if usages, err := s.Chat().PoolUsages(ctx, time.Now().UnixMilli(), retainedOrg); err != nil || len(usages) != 1 || usages[0].UsedBytes != 300+40+live.SizeBytes {
+		t.Fatalf("reporter disagrees: %+v %v", usages, err)
 	}
-	if err := s.Chat().ClearPendingBlobDeletes(ctx, due); err != nil {
-		t.Fatal(err)
+	// Checked rows wait for the recheck interval, then come back.
+	if again, err := s.Chat().DueRetainedVersions(ctx, cutoff, recheck, 10); err != nil || len(again) != 0 {
+		t.Fatalf("checked row due again at once: %+v %v", again, err)
 	}
-	if q := pendingKeys(t, s); len(q) != 0 {
-		t.Fatalf("cleanup left: %v", q)
+	if later, err := s.Chat().DueRetainedVersions(ctx, cutoff, now, 10); err != nil || len(later) != 1 || later[0].BlobKey != "live-key" {
+		t.Fatalf("checked row not due after the interval: %+v %v", later, err)
 	}
-	if used := poolUsed(t, s); used != 300+60+live.SizeBytes {
-		t.Fatalf("pool after the erase: %d", used)
+	if pending := pendingKeys(t, s); len(pending) != 0 {
+		t.Fatalf("checks queued erasure work: %v", pending)
 	}
-	versions, err := s.Chat().RetainedAttachmentVersions(ctx, retainedOrg, u.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	left := map[string]bool{}
-	for _, v := range versions {
-		left[v.BlobKey+"/"+v.VersionID] = true
-	}
-	if len(left) != 2 || !left["younger-key/v1"] || !left["shared-key/new"] {
-		t.Fatalf("wrong versions kept: %v", left)
+	if v, err := s.Chat().RetainedAttachmentVersions(ctx, retainedOrg, u.ID); err != nil || len(v) != 2 {
+		t.Fatalf("wrong versions kept: %+v %v", v, err)
 	}
 }
 
-// An expired version whose Erase has not succeeded keeps its uploader's provenance, so that
-// person's erasure still finds the object and does not complete until the object is gone.
-func TestExpiredVersionStaysErasableUntilErased(t *testing.T) {
+// A version whose release is not confirmed keeps its uploader's provenance, so that person's
+// erasure still finds the object and does not complete until it is erased.
+func TestUnreleasedVersionStaysErasable(t *testing.T) {
 	t.Parallel()
 	s, _, u, a := retainedFixture(t)
 	ctx := context.Background()
 	deleteRetainedMessage(t, s, a)
-	cutoff := time.Now().Add(-35 * 24 * time.Hour)
-	backdateRetained(t, s, a.BlobKey, cutoff.UnixMilli()-1)
-	if dropped, queued, err := s.Chat().ExpireRetainedVersions(ctx, cutoff); err != nil || dropped != 0 || queued != 1 {
-		t.Fatalf("dropped %d queued %d %v", dropped, queued, err)
+	now := time.Now()
+	backdateRetained(t, s, a.BlobKey, now.Add(-36*24*time.Hour).UnixMilli())
+	due, err := s.Chat().DueRetainedVersions(ctx, now.Add(-35*24*time.Hour), now, 10)
+	if err != nil || len(due) != 1 {
+		t.Fatalf("due: %+v %v", due, err)
 	}
-	// The sweep's Erase fails: nothing is cleared. Then the uploader is erased.
+	if err := s.Chat().RecordRetainedVersionChecks(ctx, nil, due, now); err != nil { // e.g. the read failed
+		t.Fatal(err)
+	}
 	if err := s.Chat().RememberErasedSubject(ctx, u.SSOSubject, retainedOrg); err != nil {
 		t.Fatal(err)
 	}
@@ -396,7 +393,7 @@ func TestExpiredVersionStaysErasableUntilErased(t *testing.T) {
 	}
 	refs, err := s.Chat().ErasureBlobs(ctx, retainedOrg, u.ID)
 	if err != nil || !slices.ContainsFunc(refs, func(r BlobRef) bool { return r.Key == a.BlobKey }) {
-		t.Fatalf("erasure lost the expired object: %+v %v", refs, err)
+		t.Fatalf("erasure lost the object: %+v %v", refs, err)
 	}
 	late, err := s.Chat().EraseUser(ctx, retainedOrg, u)
 	if err != nil {
@@ -410,8 +407,5 @@ func TestExpiredVersionStaysErasableUntilErased(t *testing.T) {
 	}
 	if _, n, err := s.Audit().ListAuditRecords(ctx, 0, 10, "sso.user_erased"); err != nil || n != 1 {
 		t.Fatalf("erasure did not complete once the object was erased: %d %v", n, err)
-	}
-	if v, err := s.Chat().RetainedAttachmentVersions(ctx, retainedOrg, u.ID); err != nil || len(v) != 0 {
-		t.Fatalf("erased object still charged: %+v %v", v, err)
 	}
 }

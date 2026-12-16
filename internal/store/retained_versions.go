@@ -65,45 +65,59 @@ func (c *chatStore) requireNoRetainedVersionsTx(ctx context.Context, tx *sql.Tx,
 	return nil
 }
 
-// ExpireRetainedVersions ends the charge of every retained version whose retention began at
-// or before cutoff (hosted: the bucket's noncurrent-version expiry,
-// KY_ATTACHMENTS_RETAINED_VERSION_TTL), so the pool stops counting bytes the provider deletes.
-//
-// A version whose key is still found another way (a live attachment, or a younger retained
-// version that keeps the uploader's provenance) is dropped at once: erasure still reaches the
-// key, and Erase removes every version. Any other key is queued for Erase attributed to its
-// original uploader, and its rows stay until that Erase succeeds (ClearPendingBlobDeletes drops
-// them): a copy the bucket kept (a hide that failed, a provider lag) is never left uncharged or
-// hidden from that person's erasure and its completion check. Both statements are idempotent,
-// so a retried or concurrent sweep drops nothing twice and queues each key once. It returns the
-// versions it dropped (no longer charged) and the keys it newly queued for Erase (still charged).
-func (c *chatStore) ExpireRetainedVersions(ctx context.Context, cutoff time.Time) (dropped, queued int, err error) {
-	at := cutoff.UnixMilli()
+// RetainedVersionRef names one retained version for the hosted expiry reconciliation.
+// Referenced reports a live attachment row under the same key when the row was read.
+type RetainedVersionRef struct {
+	TenantID, BlobKey, VersionID string
+	Referenced                   bool
+}
+
+// DueRetainedVersions returns up to limit retained versions eligible for an expiry check: retained
+// at or before cutoff and last checked at or before checkedBefore, least recently checked first.
+// Reading a row neither releases nor changes it.
+func (c *chatStore) DueRetainedVersions(ctx context.Context, cutoff, checkedBefore time.Time, limit int) ([]RetainedVersionRef, error) {
+	rows, err := c.store.db.QueryContext(ctx, c.store.rebind(`SELECT v.tenant_id, v.blob_key, v.version_id,
+ CASE WHEN EXISTS (SELECT 1 FROM attachments a WHERE a.tenant_id = v.tenant_id AND a.blob_key = v.blob_key) THEN 1 ELSE 0 END
+ FROM retained_attachment_versions v WHERE v.retained_at <= ? AND v.checked_at <= ?
+ ORDER BY v.checked_at, v.retained_at, v.tenant_id, v.blob_key, v.version_id LIMIT ?`), cutoff.UnixMilli(), checkedBefore.UnixMilli(), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []RetainedVersionRef
+	for rows.Next() {
+		var r RetainedVersionRef
+		var referenced int
+		if err := rows.Scan(&r.TenantID, &r.BlobKey, &r.VersionID, &referenced); err != nil {
+			return nil, err
+		}
+		r.Referenced = referenced == 1
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// RecordRetainedVersionChecks applies one group of expiry checks in a transaction: each released
+// version (the bucket confirmed it gone) stops being charged, and each kept one is stamped
+// checked at at. Both are idempotent; a version erasure or purge already removed is skipped.
+func (c *chatStore) RecordRetainedVersionChecks(ctx context.Context, released, kept []RetainedVersionRef, at time.Time) error {
+	if len(released) == 0 && len(kept) == 0 {
+		return nil
+	}
 	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, 0, err
+		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	const stillFound = `(EXISTS (SELECT 1 FROM attachments a WHERE a.tenant_id = v.tenant_id AND a.blob_key = v.blob_key)
- OR EXISTS (SELECT 1 FROM retained_attachment_versions n WHERE n.tenant_id = v.tenant_id AND n.blob_key = v.blob_key AND n.retained_at > ?))`
-	queuedRes, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO pending_blob_deletes (tenant_id, blob_key, user_id, not_before)
- SELECT DISTINCT v.tenant_id, v.blob_key, v.uploader_id, 0 FROM retained_attachment_versions v
- WHERE v.retained_at <= ? AND NOT `+stillFound+`
- ON CONFLICT (tenant_id, blob_key) DO NOTHING`), at, at)
-	if err != nil {
-		return 0, 0, err
+	for _, r := range released {
+		if _, err := tx.ExecContext(ctx, c.store.rebind(`DELETE FROM retained_attachment_versions WHERE tenant_id = ? AND blob_key = ? AND version_id = ?`), r.TenantID, r.BlobKey, r.VersionID); err != nil {
+			return err
+		}
 	}
-	droppedRes, err := tx.ExecContext(ctx, c.store.rebind(`DELETE FROM retained_attachment_versions AS v WHERE v.retained_at <= ? AND `+stillFound), at, at)
-	if err != nil {
-		return 0, 0, err
+	for _, r := range kept {
+		if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE retained_attachment_versions SET checked_at = ? WHERE tenant_id = ? AND blob_key = ? AND version_id = ?`), at.UnixMilli(), r.TenantID, r.BlobKey, r.VersionID); err != nil {
+			return err
+		}
 	}
-	q, err := queuedRes.RowsAffected()
-	if err != nil {
-		return 0, 0, err
-	}
-	d, err := droppedRes.RowsAffected()
-	if err != nil {
-		return 0, 0, err
-	}
-	return int(d), int(q), tx.Commit()
+	return tx.Commit()
 }

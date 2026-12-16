@@ -220,6 +220,65 @@ func (o *S3Store) Erase(tenantID, key string) error {
 	return o.client.DeleteAllVersions(ctx, object)
 }
 
+// VersionState is what a versioned bucket holds under one key, relative to a recorded version.
+type VersionState struct {
+	RecordedPresent bool // the recorded version still exists, current or not
+	RecordedCurrent bool // the recorded version is the key's current version (not hidden)
+	OtherVersions   int  // other versions with data under the key (delete markers excluded)
+	OtherCurrent    bool // one of those is current: a restore or a rewrite replaced the recorded one
+}
+
+// Versions is the read-only, version-aware view of an object store. Hosted app keys may write
+// delete markers but never delete a version (ky-kubernetes docs/HOSTED-BACKUPS.md section 2), so
+// expiry reconciliation reads state here and only ever hides (Delete) a current object.
+type Versions interface {
+	VersionState(ctx context.Context, tenantID, key, versionID string) (VersionState, error)
+}
+
+var _ Versions = (*S3Store)(nil)
+
+// versionStatePages bounds one key's version listing; a write-once key has one version and a
+// marker, so a longer history is refused rather than read without limit.
+const versionStatePages = 4
+
+// VersionState lists the versions and delete markers of one object (ListBucketVersions, read-only)
+// and reports where versionID stands. A listing longer than versionStatePages fails.
+func (o *S3Store) VersionState(ctx context.Context, tenantID, key, versionID string) (VersionState, error) {
+	object, err := o.objectPath(tenantID, key)
+	if err != nil {
+		return VersionState{}, err
+	}
+	if versionID == "" {
+		return VersionState{}, ErrInvalidKey
+	}
+	ctx, cancel := context.WithTimeout(ctx, s3OpTimeout)
+	defer cancel()
+	var st VersionState
+	cursor := s3.VersionCursor{}
+	for range versionStatePages {
+		page, err := o.client.ListObjectVersions(ctx, object, cursor)
+		if err != nil {
+			return VersionState{}, err
+		}
+		for _, v := range page.Objects {
+			if v.Key != object || v.DeleteMarker {
+				continue // a longer key sharing the prefix, or a marker
+			}
+			if v.VersionID == versionID {
+				st.RecordedPresent, st.RecordedCurrent = true, v.IsLatest
+				continue
+			}
+			st.OtherVersions++
+			st.OtherCurrent = st.OtherCurrent || v.IsLatest
+		}
+		if page.Next == (s3.VersionCursor{}) {
+			return st, nil
+		}
+		cursor = page.Next
+	}
+	return VersionState{}, errors.New("blobs: version listing too long")
+}
+
 // DeletePrefix removes every version of every object of one org, orphans included.
 func (o *S3Store) DeletePrefix(tenantID string) error {
 	prefix, err := o.orgPrefix(tenantID)

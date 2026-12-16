@@ -157,8 +157,9 @@ type AttachmentsConfig struct {
 	// ObjectStore is the multi-mode S3 backend (KY_ATTACHMENTS_S3_*); nil keeps disk.
 	ObjectStore *ObjectStoreConfig `json:"-"`
 	// RetainedVersionTTL is KY_ATTACHMENTS_RETAINED_VERSION_TTL: how long a deleted message's
-	// object-store version stays charged to the org before the sweep drops it (and erases any
-	// copy left). Zero keeps every version charged until explicit removal (tenancy spec §9.4).
+	// object-store version is retained before the sweep checks the bucket for it. Its charge ends
+	// only when the bucket confirms the version gone. Zero means no checks: every version stays
+	// charged until explicit removal (tenancy spec §9.4).
 	RetainedVersionTTL time.Duration `json:"retained_version_ttl"`
 }
 

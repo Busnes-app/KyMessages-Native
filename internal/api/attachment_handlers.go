@@ -372,7 +372,8 @@ func (s *Server) abandonUpload(ctx context.Context, tenantID, key string) {
 func (s *Server) eraseQueued(ctx context.Context, refs []store.BlobRef) {
 	var done []store.BlobRef
 	for _, ref := range refs {
-		if err := s.blobs.Erase(ref.TenantID, ref.Key); err != nil && !errors.Is(err, blobs.ErrInvalidKey) {
+		if err := s.blobs.Erase(ref.TenantID, ref.Key); err != nil {
+			// An invalid address cannot establish absence: it stays queued like a failure.
 			log.Printf("[ATTACHMENTS] blob %s not erased yet (queued for the sweep): %v", ref.Key, err)
 			continue
 		}
@@ -571,20 +572,19 @@ func (s *Server) SweepOrphanAttachments(ctx context.Context, now time.Time) (int
 			break
 		}
 	}
-	// Hosted: retained versions older than the bucket's noncurrent expiry stop counting, and
-	// their keys join the queue drained just below.
+	// Hosted: retained versions past the bucket's noncurrent expiry stop counting once the bucket
+	// confirms them gone. Its own budget leaves the drain below time to run.
 	if s.config != nil && s.config.Attachments.RetainedVersionTTL > 0 {
-		ttl := s.config.Attachments.RetainedVersionTTL
-		dropped, queued, err := s.store.Chat().ExpireRetainedVersions(ctx, now.Add(-ttl))
-		if err != nil && ctx.Err() == nil {
-			log.Printf("[ATTACHMENTS] retained version expiry failed (retrying next sweep): %v", err)
-		} else if dropped+queued > 0 {
-			log.Printf("[ATTACHMENTS] retained version expiry: %d version(s) dropped, %d object(s) queued for erase", dropped, queued)
-		}
+		rctx, cancel := context.WithTimeout(ctx, retainedExpiryBudget)
+		run, err := s.reconcileRetainedVersions(rctx, now)
+		cancel()
+		logRetainedExpiry(run, err)
 	}
 	// Every mode: staged removals and abandoned uploads that failed to erase, and (multi) erasures.
-	if err := s.drainPendingBlobDeletes(ctx, now); err != nil && ctx.Err() == nil {
-		log.Printf("[ATTACHMENTS] queued blob deletes incomplete (retrying next sweep): %v", err)
+	drained, err := s.drainPendingBlobDeletes(ctx, now)
+	if err != nil || drained.incomplete() > 0 {
+		log.Printf("[ATTACHMENTS] queued blob deletes: erased=%d invalid=%d failed=%d unstarted=%d (the rest retry next sweep) %v",
+			drained.Erased, drained.Invalid, drained.Failed, drained.Unstarted, errOrEmpty(err))
 	}
 	s.blobs.SweepStaleTemps(time.Hour)
 	return deleted, nil
@@ -649,7 +649,8 @@ func (s *Server) eraseUser(ctx context.Context, user *store.User, revoke func(co
 	if err != nil {
 		return err
 	}
-	if err := s.deleteBlobs(refs); err != nil {
+	erased, err := s.deleteBlobs(refs)
+	if err != nil {
 		return err
 	}
 	late, err := s.store.Chat().EraseUser(ctx, user.OrgID, user)
@@ -660,7 +661,8 @@ func (s *Server) eraseUser(ctx context.Context, user *store.User, revoke func(co
 		return err
 	}
 	// EraseUser queued these; a failure here leaves them for the attachment sweep.
-	if err := s.deleteBlobs(late); err != nil {
+	erasedLate, err := s.deleteBlobs(late)
+	if err != nil {
 		return err
 	}
 	if s.calls != nil {
@@ -668,39 +670,94 @@ func (s *Server) eraseUser(ctx context.Context, user *store.User, revoke func(co
 			return err
 		}
 	}
-	return s.store.Chat().ClearPendingBlobDeletes(ctx, append(refs, late...))
+	return s.store.Chat().ClearPendingBlobDeletes(ctx, append(erased, erasedLate...))
+}
+
+// drainRun counts one drain of the blob-delete queue.
+type drainRun struct {
+	Erased    int // erased and cleared
+	Invalid   int // the stored address is invalid: kept queued, since absence is not established
+	Failed    int // Erase failed: kept queued
+	Unstarted int // left for the next run because the run's context ended
+}
+
+func (r drainRun) incomplete() int { return r.Invalid + r.Failed + r.Unstarted }
+
+func errOrEmpty(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }
 
 // drainPendingBlobDeletes finishes blob deletes an erasure committed but could not complete.
-// Each entry is tried on its own: successes are cleared, failures stay queued, and the batch is
-// a random sample, so a blob that keeps failing cannot hold back the others.
-func (s *Server) drainPendingBlobDeletes(ctx context.Context, now time.Time) error {
+// Each entry is tried on its own: successes are cleared in groups of sweepCheckpointEvery under
+// a bounded context of their own, so a slow entry or the end of the run's budget never discards
+// finished erases; failures and invalid addresses stay queued; and once ctx ends no further
+// erase starts. The batch is a random sample, so an entry that keeps failing cannot hold back
+// the others.
+func (s *Server) drainPendingBlobDeletes(ctx context.Context, now time.Time) (drainRun, error) {
+	var run drainRun
 	refs, err := s.store.Chat().DuePendingBlobDeletes(ctx, 500, now, 10*time.Minute)
 	if err != nil || len(refs) == 0 || s.blobs == nil {
-		return err
+		return run, err
 	}
 	var done []store.BlobRef
 	var failed []error
-	for _, ref := range refs {
-		if err := s.blobs.Erase(ref.TenantID, ref.Key); err != nil && !errors.Is(err, blobs.ErrInvalidKey) {
-			failed = append(failed, err)
-			continue
+	flush := func() {
+		if len(done) == 0 {
+			return
 		}
-		done = append(done, ref)
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sweepCheckpointTimeout)
+		defer cancel()
+		if err := s.store.Chat().ClearPendingBlobDeletes(cctx, done); err != nil {
+			failed = append(failed, err)
+		} else {
+			run.Erased += len(done)
+		}
+		done = done[:0]
 	}
-	return errors.Join(append(failed, s.store.Chat().ClearPendingBlobDeletes(ctx, done))...)
+	for i, ref := range refs {
+		if ctx.Err() != nil {
+			run.Unstarted = len(refs) - i
+			break
+		}
+		switch err := s.blobs.Erase(ref.TenantID, ref.Key); {
+		case errors.Is(err, blobs.ErrInvalidKey):
+			run.Invalid++
+		case err != nil:
+			run.Failed++
+			failed = append(failed, err)
+		default:
+			done = append(done, ref)
+			if len(done) >= sweepCheckpointEvery {
+				flush()
+			}
+		}
+	}
+	flush()
+	return run, errors.Join(failed...)
 }
 
-func (s *Server) deleteBlobs(refs []store.BlobRef) error {
+// deleteBlobs erases refs and returns the ones it erased. An invalid address is skipped (it
+// cannot establish absence, so its queued entry and charge stay); any other failure stops.
+func (s *Server) deleteBlobs(refs []store.BlobRef) ([]store.BlobRef, error) {
 	if s.blobs == nil {
-		return nil
+		return refs, nil
 	}
+	erased := make([]store.BlobRef, 0, len(refs))
 	for _, ref := range refs {
-		if err := s.blobs.Erase(ref.TenantID, ref.Key); err != nil && !errors.Is(err, blobs.ErrInvalidKey) {
-			return err
+		err := s.blobs.Erase(ref.TenantID, ref.Key)
+		if errors.Is(err, blobs.ErrInvalidKey) {
+			log.Printf("[ATTACHMENTS] queued blob has an invalid address; kept queued")
+			continue
 		}
+		if err != nil {
+			return erased, err
+		}
+		erased = append(erased, ref)
 	}
-	return nil
+	return erased, nil
 }
 
 // PurgeDeletedOrgs deletes the data of every deleted org not purged yet (multi mode): attachment

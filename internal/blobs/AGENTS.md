@@ -19,6 +19,7 @@ Owns the shared attachment ciphertext codec, the on-disk blob directory (`KY_ATT
 
 ## Verification
 - `go test ./internal/blobs/ ./internal/api/ -run Attachment`
+- `Versions.VersionState(ctx, tenant, key, versionID)` (`S3Store` only) is read-only (`ListBucketVersions` on the exact key, at most 4 pages, longer keys sharing the prefix ignored): whether the recorded version is present and current, and how many other data versions exist and whether one is current. Delete markers are not data. An empty version or invalid address is `ErrInvalidKey` (`TestS3StoreVersionState`).
 - `TestS3StoreVersionedIntegration` runs with `KY_TEST_S3_*` against a disposable loopback versioned S3 server (CI job `s3`); it skips without them.
 
 ## Child DOX Index

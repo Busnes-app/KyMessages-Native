@@ -323,6 +323,8 @@ ALTER TABLE mfa_challenges ADD COLUMN password_hash TEXT NOT NULL DEFAULT '';`,
 	{Version: 79, Name: "tenant_allow_meeting_guests", SQLite: tenantAllowMeetingGuestsSQLite, Postgres: tenantAllowMeetingGuestsPostgres},
 	{Version: 80, Name: "audit_hardening_e2ee_keys_and_guest_seq", SQLite: auditHardeningSchema, Postgres: auditHardeningSchema},
 	{Version: 81, Name: "e2ee_canonical_keys", SQLite: e2eeCanonicalKeysSchema, Postgres: e2eeCanonicalKeysSchema, After: dropNonCanonicalE2EEKeys},
+	// Hosted retained-version expiry: when each version's bucket state was last read.
+	{Version: 82, Name: "retained_version_checks", SQLite: retainedVersionChecksSchema, Postgres: retainedVersionChecksSchema},
 }
 
 const tenantDirectorySchema = `
