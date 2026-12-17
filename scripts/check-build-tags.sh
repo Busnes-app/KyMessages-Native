@@ -31,6 +31,8 @@ gate internal/config/gate_hosted.go 'kyhosted && !kye2e' true true
 go vet -tags kyhosted ./...
 go test -count=1 -run '^TestHostedCommands$' ./cmd/server/
 go test -count=1 -tags kyhosted -run '^TestHostedBuild|^TestHostedCommands$' ./internal/config/ ./cmd/server/
+# Shared config cases whose expectations depend on the build (HostedBuild) run tagged too.
+go test -count=1 -tags kyhosted -run '^TestTenancyModeFromEnv$/^(object_store|single_retained_version_ttl)$' ./internal/config/
 # An untagged binary serves the Ky web app; only a kyhosted one serves Krotri.
 go test -count=1 -run '^TestPublicBuildServesKy$' ./web/
 go test -count=1 -tags kyhosted -run '^TestHostedBuildServesKrotri$' ./web/

@@ -64,3 +64,71 @@ func (c *chatStore) requireNoRetainedVersionsTx(ctx context.Context, tx *sql.Tx,
 	}
 	return nil
 }
+
+// RetainedVersionRef names one retained version for the hosted expiry reconciliation.
+// Referenced reports a live attachment row under the same key when the row was read.
+type RetainedVersionRef struct {
+	TenantID, BlobKey, VersionID string
+	Referenced                   bool
+}
+
+// DueRetainedVersions returns up to limit retained versions eligible for an expiry check: retained
+// at or before cutoff and last checked at or before checkedBefore, least recently checked first.
+// Reading a row neither releases nor changes it.
+func (c *chatStore) DueRetainedVersions(ctx context.Context, cutoff, checkedBefore time.Time, limit int) ([]RetainedVersionRef, error) {
+	rows, err := c.store.db.QueryContext(ctx, c.store.rebind(`SELECT v.tenant_id, v.blob_key, v.version_id,
+ CASE WHEN EXISTS (SELECT 1 FROM attachments a WHERE a.tenant_id = v.tenant_id AND a.blob_key = v.blob_key) THEN 1 ELSE 0 END
+ FROM retained_attachment_versions v WHERE v.retained_at <= ? AND v.checked_at <= ?
+ ORDER BY v.checked_at, v.retained_at, v.tenant_id, v.blob_key, v.version_id LIMIT ?`), cutoff.UnixMilli(), checkedBefore.UnixMilli(), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []RetainedVersionRef
+	for rows.Next() {
+		var r RetainedVersionRef
+		var referenced int
+		if err := rows.Scan(&r.TenantID, &r.BlobKey, &r.VersionID, &referenced); err != nil {
+			return nil, err
+		}
+		r.Referenced = referenced == 1
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// RecordRetainedVersionChecks applies one group of expiry checks in a transaction: each released
+// version (the bucket confirmed it gone) stops being charged, and each kept one is stamped
+// checked at at. Both are idempotent; a version erasure, purge or another replica already
+// removed is skipped. It returns how many charges this call actually released.
+func (c *chatStore) RecordRetainedVersionChecks(ctx context.Context, released, kept []RetainedVersionRef, at time.Time) (int, error) {
+	if len(released) == 0 && len(kept) == 0 {
+		return 0, nil
+	}
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var n int64
+	for _, r := range released {
+		res, err := tx.ExecContext(ctx, c.store.rebind(`DELETE FROM retained_attachment_versions WHERE tenant_id = ? AND blob_key = ? AND version_id = ?`), r.TenantID, r.BlobKey, r.VersionID)
+		if err != nil {
+			return 0, err
+		}
+		got, err := res.RowsAffected()
+		if err != nil {
+			return 0, err
+		}
+		n += got
+	}
+	for _, r := range kept {
+		if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE retained_attachment_versions SET checked_at = ? WHERE tenant_id = ? AND blob_key = ? AND version_id = ?`), at.UnixMilli(), r.TenantID, r.BlobKey, r.VersionID); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return int(n), nil
+}

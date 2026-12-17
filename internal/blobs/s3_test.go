@@ -2,6 +2,7 @@ package blobs
 
 import (
 	"bytes"
+	"context"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -147,7 +148,7 @@ func (b *versionedBucket) versions(key string) []fakeVersion {
 }
 
 // Org A lives in cell us-east-2, org B in us-east-3; any other org has no known cell.
-func fixtureCell(tenantID string) (string, error) {
+func fixtureCell(_ context.Context, tenantID string) (string, error) {
 	switch tenantID {
 	case objectOrgA:
 		return "us-east-2", nil
@@ -159,7 +160,7 @@ func fixtureCell(tenantID string) (string, error) {
 
 // cellPath is the bucket key of "<org>/att/<key>".
 func cellPath(orgKey string) string {
-	cell, _ := fixtureCell(orgKey[:36])
+	cell, _ := fixtureCell(context.Background(), orgKey[:36])
 	return "kymessages/cells/" + cell + "/orgs/" + orgKey
 }
 

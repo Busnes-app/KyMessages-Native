@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/config"
 )
@@ -137,5 +138,20 @@ func TestHostedBuildRefusesPushRelay(t *testing.T) {
 		if err != nil || (cfg.Push.FCMServiceAccount != nil) != (fcm != "") {
 			t.Fatalf("fcm %q without relay: %v", fcm, err)
 		}
+	}
+}
+
+// The hosted build expires retained versions with the bucket (35 days) unless set otherwise.
+func TestHostedBuildRetainedVersionTTL(t *testing.T) {
+	completeMultiEnv(t)
+	t.Setenv("KY_KYIDENTITY_ISSUER", "https://id.krotri.app")
+	t.Setenv("KY_ATTACHMENTS_RETAINED_VERSION_TTL", "")
+	cfg, err := config.LoadFromEnv()
+	if err != nil || cfg.Attachments.RetainedVersionTTL != config.HostedRetainedVersionTTL || config.HostedRetainedVersionTTL != 35*24*time.Hour {
+		t.Fatalf("hosted default: %v %v", cfg, err)
+	}
+	t.Setenv("KY_ATTACHMENTS_RETAINED_VERSION_TTL", "720h")
+	if cfg, err := config.LoadFromEnv(); err != nil || cfg.Attachments.RetainedVersionTTL != 720*time.Hour {
+		t.Fatalf("hosted override: %v", err)
 	}
 }

@@ -611,6 +611,36 @@ func TestTenancyModeFromEnv(t *testing.T) {
 		if cfg, err := config.LoadForTenancy(config.TenancyMulti); err != nil || cfg.Attachments.ObjectStore.Prefix != "messages-eu" {
 			t.Fatalf("set prefix: %v", err)
 		}
+		// Retained-version expiry: off unless set, except that the hosted build defaults it.
+		s3Env(t)
+		t.Setenv("KY_ATTACHMENTS_RETAINED_VERSION_TTL", "")
+		wantTTL := time.Duration(0)
+		if config.HostedBuild {
+			wantTTL = config.HostedRetainedVersionTTL
+		}
+		cfg, err = config.LoadForTenancy(config.TenancyMulti)
+		if err != nil {
+			t.Fatalf("unset retained-version TTL: %v", err)
+		}
+		if cfg.Attachments.RetainedVersionTTL != wantTTL {
+			t.Fatalf("unset retained-version TTL = %v, want %v", cfg.Attachments.RetainedVersionTTL, wantTTL)
+		}
+		for raw, want := range map[string]time.Duration{"0": 0, "0s": 0, "24h": 24 * time.Hour, "840h": 35 * 24 * time.Hour, "87600h": 87600 * time.Hour} {
+			t.Setenv("KY_ATTACHMENTS_RETAINED_VERSION_TTL", raw)
+			cfg, err := config.LoadForTenancy(config.TenancyMulti)
+			if err != nil {
+				t.Errorf("KY_ATTACHMENTS_RETAINED_VERSION_TTL=%q: %v", raw, err)
+			} else if cfg.Attachments.RetainedVersionTTL != want {
+				t.Errorf("KY_ATTACHMENTS_RETAINED_VERSION_TTL=%q = %v, want %v", raw, cfg.Attachments.RetainedVersionTTL, want)
+			}
+		}
+		for _, raw := range []string{"23h59m", "-840h", "87601h", "35d", "forever"} {
+			t.Setenv("KY_ATTACHMENTS_RETAINED_VERSION_TTL", raw)
+			if _, err := config.LoadForTenancy(config.TenancyMulti); err == nil || !strings.Contains(err.Error(), "KY_ATTACHMENTS_RETAINED_VERSION_TTL") {
+				t.Errorf("KY_ATTACHMENTS_RETAINED_VERSION_TTL=%q accepted: %v", raw, err)
+			}
+		}
+		t.Setenv("KY_ATTACHMENTS_RETAINED_VERSION_TTL", "")
 		// Single mode never takes object storage, even fully configured.
 		s3Env(t)
 		t.Setenv("KY_DB_DRIVER", "sqlite")
@@ -622,6 +652,32 @@ func TestTenancyModeFromEnv(t *testing.T) {
 		t.Setenv("KY_ATTACHMENTS_S3_ENDPOINT", "")
 		if _, err := config.LoadForTenancy(config.TenancySingle); err == nil {
 			t.Fatal("single mode accepted a partial object store setting")
+		}
+	})
+
+	// Self-hosted (single mode, disk) keeps every behaviour: no expiry unless set, and a set
+	// expiry without object storage fails startup instead of configuring nothing.
+	t.Run("single_retained_version_ttl", func(t *testing.T) {
+		if config.HostedBuild {
+			t.Skip("the hosted build has no single mode (TestHostedBuildMode)")
+		}
+		t.Setenv("KY_DATA_DIR", t.TempDir())
+		t.Setenv("KY_TENANCY_MODE", "")
+		t.Setenv("KY_ATTACHMENTS_RETAINED_VERSION_TTL", "")
+		cfg, err := config.LoadFromEnv()
+		if err != nil {
+			t.Fatalf("single mode default: %v", err)
+		}
+		if cfg.Attachments.RetainedVersionTTL != 0 {
+			t.Fatalf("single mode default TTL = %v", cfg.Attachments.RetainedVersionTTL)
+		}
+		t.Setenv("KY_ATTACHMENTS_RETAINED_VERSION_TTL", "0")
+		if _, err := config.LoadFromEnv(); err != nil {
+			t.Fatalf("explicit 0 refused: %v", err)
+		}
+		t.Setenv("KY_ATTACHMENTS_RETAINED_VERSION_TTL", "840h")
+		if _, err := config.LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "requires object storage") {
+			t.Fatalf("single mode accepted a retained-version TTL: %v", err)
 		}
 	})
 

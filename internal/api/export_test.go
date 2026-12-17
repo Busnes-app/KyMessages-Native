@@ -90,3 +90,13 @@ func RingTickForTest(s *Server, ctx context.Context) { s.ringTick(ctx); s.wakeSe
 func RingTickNoWaitForTest(s *Server, ctx context.Context) { s.ringTick(ctx) }
 func WaitWakeSendsForTest(s *Server)                       { s.wakeSends.Wait() }
 func SweepRingsForTest(s *Server, ctx context.Context)     { s.sweepRings(ctx) }
+
+// DrainPendingBlobDeletesForTest runs one drain of the blob-delete queue. Test-only.
+func DrainPendingBlobDeletesForTest(s *Server, ctx context.Context, now time.Time) (drainRun, error) {
+	return s.drainPendingBlobDeletes(ctx, now)
+}
+
+// SetRetainedExpiryLimitsForTest shortens one version's read deadline and a run's budget.
+func SetRetainedExpiryLimitsForTest(s *Server, read, budget time.Duration) {
+	s.retainedReadLimit, s.retainedBudget = read, budget
+}

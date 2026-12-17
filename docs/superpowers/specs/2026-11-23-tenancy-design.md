@@ -391,7 +391,8 @@ single mode cannot change by accident.
 
 The bucket uses versioning or a provider replica as its backup copy. The owner decided there
 is **no automatic version pruning at launch**: every retained previous version counts in the
-org pool until a person explicitly removes it. PR 6 must extend the usage ledger to account for
+org pool until a person explicitly removes it, or (hosted, below) until the bucket's lifecycle
+removes it. PR 6 must extend the usage ledger to account for
 those retained bytes and provide explicit removal; attachment-row totals alone are insufficient
 once versions survive a row deletion.
 
@@ -399,9 +400,8 @@ once versions survive a row deletion.
 expiry (ky-kubernetes `docs/HOSTED-BACKUPS.md` section 3, rule `expire-noncurrent-35d`). A
 retained attachment version is deleted by the provider 35 days after it stops being current,
 the same erasure delay as backups. Self-hosted buckets keep the launch rule above unless their
-operator sets a lifecycle rule. Open follow-up: `retained_attachment_versions` still charges an
-expired version to the pool and offers its removal, so the ledger must drop rows older than the
-bucket's noncurrent period.
+operator sets a lifecycle rule. The ledger ages out with the bucket (see "Built: retained-version
+expiry" below).
 
 **Owner-selected permission (2026-11-24):** member-initiated permanent removal of a retained
 file version is allowed only to the original uploader, after a fresh KyIdentity sign-in.
@@ -412,7 +412,10 @@ KyIdentity authentication, not a new local or derived session. Keep the member-f
 inactive until these checks and the normal tests/review/startup gates are implemented.
 
 A person's erasure and an org purge delete every version of each affected object immediately,
-and the same objects on a provider replica. Neither waits for retention. The local attachment
+and the same objects on a provider replica. Neither waits for retention. On hosted cells this
+needs a permanent version delete that hosted app keys are denied (ky-kubernetes
+`docs/HOSTED-BACKUPS.md` section 2), so hosted erasure is a separate open item, tracked apart
+from expiry. The local attachment
 mirror remains off in multi mode.
 
 **Built (PR 6, startup still gated).** `blobs.S3Store` is the multi-mode backend when
@@ -427,13 +430,35 @@ An unsent upload (staged delete, expiry) and a failed upload commit are erased, 
 they were never posted (decided in PR 6; open to the owner). A PUT that may have landed without
 a version receipt is erased at once, so no unaccounted object remains.
 
+**Built: retained-version expiry (owner, 16 Dec 2026).** Hosted buckets expire noncurrent
+versions 35 days after they stop being current, and hosted app keys may write delete markers but
+never delete a version (ky-kubernetes `docs/HOSTED-BACKUPS.md` section 2). The ledger therefore
+follows the bucket instead of deleting anything. `KY_ATTACHMENTS_RETAINED_VERSION_TTL` (the
+`kyhosted` build defaults it to 840h; every other build leaves it off, keeping each version
+charged until explicitly removed) makes a version *eligible* once its `retained_at` is at least
+that old. Eligibility is not release: the attachment sweep lists the key's versions (read-only)
+and releases the charge only when the recorded version is gone and no other data remains under
+the key. `retained_at` is when the database row was written, not when the bucket hid the object,
+so release usually follows eligibility by up to a day, and longer if the hide had failed: a
+recorded version that is still current is hidden again (a delete marker), which starts the
+lifecycle clock. A different current version under the key (a restore) is left alone, reported,
+and stays charged and findable by erasure. Each run reads at most 100 versions and each version at
+most every 6 hours. Each read, and any re-hide after it, has its own 15-second deadline inside
+the run's one-minute budget; an attempted read is recorded even when it fails or times out, so
+the next run moves past a slow key, and no read or marker write starts once the budget ends.
+Changing the TTL affects only future checks: an explicit `0` stops them; unsetting it restores
+the build default (840h on hosted); a longer value defers rows younger than the new cutoff; a
+shorter one brings checks, and any re-hide, forward. Nothing already released is restored. A
+self-hosted operator who sets the TTL needs a matching lifecycle rule; without one the versions
+are never removed and their charge stays.
+
 Not built yet: the verified per-replica cache and its bus eviction (§9.3: every download fetches
 the object), the admin "reachable" answer, the member's fresh-sign-in removal action, and erasure
 on a provider replica outside the bucket. A crash between a PUT and its row commit leaves an
 orphan object that only the org purge's prefix delete removes. Multi startup stays refused in
-release builds; every build refuses multi mode without `KY_ATTACHMENTS_S3_*` (§9.1). Only a
-`-tags kye2e` test build, with a `.test` issuer, starts in multi mode (KyCalendar's cross-app
-e2e design, 2026-11-24).
+public release builds; every build refuses multi mode without `KY_ATTACHMENTS_S3_*` (§9.1). The
+private `-tags kyhosted` build starts only in multi mode, and a `-tags kye2e` test build starts
+in multi mode with a `.test` issuer (KyCalendar's cross-app e2e design, 2026-11-24).
 
 ### 9.5 What KyMessages needs from ky-primitives
 
@@ -649,7 +674,8 @@ Tests each PR must add, beyond its own:
   local.
 - A stale allowance can let the pool be overshot by other apps' growth for up to 15 minutes.
 - Retained object versions continue to consume the org pool until explicitly removed; there is
-  no automatic pruning at launch.
+  no automatic pruning at launch, except that on hosted cells a version's charge ends once the
+  bucket's 35-day lifecycle has removed it (9.4).
 - Staff see every org's usernames in the install-wide audit (open question 6).
 - An org that KyIdentity stops listing without a `deleted` status is held offline and kept, not
   purged, until a later full read lists it again or staff resolve it. Its data costs storage
@@ -675,8 +701,10 @@ Tests each PR must add, beyond its own:
 6. **Staff audit shows usernames from every org.** *Default:* keep (platform operations),
    staff only, and say so in `docs/PRODUCT.md`.
 7. **Retained versions (decided).** No automatic pruning at launch. Every kept version counts
-   in the pool until explicitly removed; erasure and org purge remove all versions immediately.
-   On hosted cells the owner accepted the bucket's 35-day noncurrent expiry (16 Dec 2026; see 9.4).
+   in the pool until explicitly removed (hosted: until the bucket's lifecycle removes it); erasure
+   and org purge remove all versions immediately where the store permits it.
+   On hosted cells the owner accepted the bucket's 35-day noncurrent expiry (16 Dec 2026), and
+   the ledger stops charging a version on the same schedule (`KY_ATTACHMENTS_RETAINED_VERSION_TTL`; see 9.4).
 8. **The S3 client:** one ky-primitives type shared with KyNotes. *Default:* yes. The other
    choice, a KyMessages-only SigV4 client, duplicates signing code.
 9. **`org.unsuspended`:** *Default:* keep accepting it until KyIdentity confirms it never sends it,

@@ -43,36 +43,38 @@ type recoveryClient interface {
 }
 
 type Server struct {
-	config           *config.Config
-	store            store.Store
-	blobs            blobs.Backend
-	blobsErr         error
-	push             *push.Dispatcher
-	fcm              wakeFCM // nil unless KY_FCM_SERVICE_ACCOUNT_FILE is set
-	wakeHolder       string  // this pod's push_wakes lease holder
-	wakeSends        sync.WaitGroup
-	wakeMu           sync.Mutex
-	wakeBusy         map[string]bool // wakes sending on this pod
-	wakeOrgs         map[string]int  // in-flight sends per target org
-	wakeUsers        map[string]int  // in-flight sends per target org and user
-	noAnswerMu       sync.Mutex
-	noAnswerRetry    []noAnswerRetry // "No answer" reports the bus refused, retried each pass
-	rings            store.Store     // the ring loop's store, fixed at NewServer (tests swap s.store)
-	sessions         *auth.SessionManager
-	pairing          *devices.PairingService
-	kyidentity       *sso.KyIdentityClient
-	directoryChanged func()
-	scim             *scim.Server
-	chatHub          *chat.Hub
-	calls            *chat.CallManager
-	lobby            *chat.LobbyManager
-	recovery         recoveryClient
-	kypost           *suitePair
-	kycal            *suitePair
-	suiteApps        suiteAppsCache
-	probeHTTP        *http.Client
-	mux              *http.ServeMux
-	cspHeader        string
+	config   *config.Config
+	store    store.Store
+	blobs    blobs.Backend
+	blobsErr error
+	// Tests shorten the retained-version expiry limits; zero keeps the defaults.
+	retainedReadLimit, retainedBudget time.Duration
+	push                              *push.Dispatcher
+	fcm                               wakeFCM // nil unless KY_FCM_SERVICE_ACCOUNT_FILE is set
+	wakeHolder                        string  // this pod's push_wakes lease holder
+	wakeSends                         sync.WaitGroup
+	wakeMu                            sync.Mutex
+	wakeBusy                          map[string]bool // wakes sending on this pod
+	wakeOrgs                          map[string]int  // in-flight sends per target org
+	wakeUsers                         map[string]int  // in-flight sends per target org and user
+	noAnswerMu                        sync.Mutex
+	noAnswerRetry                     []noAnswerRetry // "No answer" reports the bus refused, retried each pass
+	rings                             store.Store     // the ring loop's store, fixed at NewServer (tests swap s.store)
+	sessions                          *auth.SessionManager
+	pairing                           *devices.PairingService
+	kyidentity                        *sso.KyIdentityClient
+	directoryChanged                  func()
+	scim                              *scim.Server
+	chatHub                           *chat.Hub
+	calls                             *chat.CallManager
+	lobby                             *chat.LobbyManager
+	recovery                          recoveryClient
+	kypost                            *suitePair
+	kycal                             *suitePair
+	suiteApps                         suiteAppsCache
+	probeHTTP                         *http.Client
+	mux                               *http.ServeMux
+	cspHeader                         string
 	// clientAttempts throttles anonymous callers by address; accountAttempts throttles by
 	// user ID. Separate maps, so anonymous traffic filling one cannot evict the other.
 	clientAttempts  attemptLimiter
@@ -286,8 +288,8 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 	if obj := cfg.Attachments.ObjectStore; obj != nil && cfg.Tenancy.IsMultiTenant() {
 		// The bucket holds every org; the local directory is only private scratch.
 		client, err := s3.New(obj.S3)
-		cellOf := func(tenantID string) (string, error) {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		cellOf := func(ctx context.Context, tenantID string) (string, error) {
+			ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			defer cancel()
 			return st.Chat().TenantHomeRegion(ctx, tenantID)
 		}

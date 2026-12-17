@@ -2,6 +2,7 @@ package blobs
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -35,7 +36,7 @@ func TestS3StoreVersionedIntegration(t *testing.T) {
 	}
 	orgA, orgB := uuid.NewString(), uuid.NewString()
 	cells := map[string]string{orgA: "us-east-2", orgB: "us-east-3"}
-	cellOf := func(id string) (string, error) { return cells[id], nil }
+	cellOf := func(_ context.Context, id string) (string, error) { return cells[id], nil }
 	path := func(org, key string) string { return "kymessages/cells/" + cells[org] + "/orgs/" + org + "/att/" + key }
 	st, err := NewS3Store(client, "kymessages", bytes.Repeat([]byte{7}, 32), cellOf, t.TempDir(), 1<<20)
 	if err != nil {
@@ -51,11 +52,18 @@ func TestS3StoreVersionedIntegration(t *testing.T) {
 		return page.Objects
 	}
 	png := []byte("\x89PNG\r\n\x1a\nnot really an image")
+	var firstVersion string
 	for _, k := range []struct{ org, key string }{{orgA, "att_first"}, {orgA, "att_second"}, {orgB, "att_first"}} {
 		res, err := st.Put(k.org, k.key, bytes.NewReader(png), 1<<20, PutOptions{})
 		if err != nil || res.VersionID == "" || res.MimeType != "application/octet-stream" {
 			t.Fatalf("put %v: %+v %v", k, res, err)
 		}
+		if k.org == orgA && k.key == "att_first" {
+			firstVersion = res.VersionID
+		}
+	}
+	if vs, err := st.VersionState(t.Context(), orgA, "att_first", firstVersion); err != nil || vs != (VersionState{RecordedPresent: true, RecordedCurrent: true}) {
+		t.Fatalf("current version state: %+v %v", vs, err)
 	}
 	if _, err := st.Put(orgA, "att_first", bytes.NewReader(png), 1<<20, PutOptions{}); !errors.Is(err, s3.ErrAlreadyExists) {
 		t.Fatal("a key was written twice", err)
@@ -95,11 +103,17 @@ func TestS3StoreVersionedIntegration(t *testing.T) {
 	if v := versions(orgA, "att_first"); len(v) != 2 {
 		t.Fatalf("delete did not retain the version: %+v", v)
 	}
+	if vs, err := st.VersionState(t.Context(), orgA, "att_first", firstVersion); err != nil || vs != (VersionState{RecordedPresent: true}) {
+		t.Fatalf("hidden version state: %+v %v", vs, err)
+	}
 	if err := st.Erase(orgA, "att_first"); err != nil {
 		t.Fatal(err)
 	}
 	if v := versions(orgA, "att_first"); len(v) != 0 {
 		t.Fatalf("erase left versions: %+v", v)
+	}
+	if vs, err := st.VersionState(t.Context(), orgA, "att_first", firstVersion); err != nil || vs != (VersionState{}) {
+		t.Fatalf("erased version state: %+v %v", vs, err)
 	}
 	if err := st.Delete(orgA, "att_second"); err != nil {
 		t.Fatal(err)

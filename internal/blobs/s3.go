@@ -33,17 +33,21 @@ type S3Store struct {
 	client   *s3.Client
 	app      string
 	sealer   *Sealer
-	cellOf   func(tenantID string) (string, error)
+	cellOf   CellFunc
 	scratch  string
 	maxBytes int64
 }
 
 var _ Backend = (*S3Store)(nil)
 
+// CellFunc returns an org's fixed home cell. It honours ctx, so a caller's deadline bounds the
+// lookup as well as the object operation that needs it.
+type CellFunc func(ctx context.Context, tenantID string) (string, error)
+
 // NewS3Store needs the app's key prefix, a 32-byte seal key that never goes in the bucket,
 // the org's cell (cellOf), and a private local scratch directory for staging uploads and
 // verified downloads.
-func NewS3Store(client *s3.Client, app string, sealKey []byte, cellOf func(string) (string, error), scratch string, maxBytes int64) (*S3Store, error) {
+func NewS3Store(client *s3.Client, app string, sealKey []byte, cellOf CellFunc, scratch string, maxBytes int64) (*S3Store, error) {
 	if client == nil || !config.ValidAppPrefix(app) || cellOf == nil || maxBytes <= 0 || maxBytes > config.MaxAllowedUploadBytes {
 		return nil, errors.New("blobs: invalid object store configuration")
 	}
@@ -57,11 +61,11 @@ func NewS3Store(client *s3.Client, app string, sealKey []byte, cellOf func(strin
 	return &S3Store{client: client, app: app, sealer: sealer, cellOf: cellOf, scratch: scratch, maxBytes: maxBytes}, nil
 }
 
-func (o *S3Store) objectPath(tenantID, key string) (string, error) {
+func (o *S3Store) objectPath(ctx context.Context, tenantID, key string) (string, error) {
 	if !ValidKey(key) {
 		return "", ErrInvalidKey
 	}
-	prefix, err := o.orgPrefix(tenantID)
+	prefix, err := o.orgPrefix(ctx, tenantID)
 	if err != nil {
 		return "", err
 	}
@@ -69,11 +73,11 @@ func (o *S3Store) objectPath(tenantID, key string) (string, error) {
 }
 
 // orgPrefix is the org's whole namespace. An org without a known cell has none.
-func (o *S3Store) orgPrefix(tenantID string) (string, error) {
+func (o *S3Store) orgPrefix(ctx context.Context, tenantID string) (string, error) {
 	if !config.IsCanonicalUUID(tenantID) {
 		return "", ErrInvalidKey
 	}
-	cell, err := o.cellOf(tenantID)
+	cell, err := o.cellOf(ctx, tenantID)
 	if err != nil {
 		return "", err
 	}
@@ -87,7 +91,7 @@ func (o *S3Store) orgPrefix(tenantID string) (string, error) {
 // once with If-None-Match (keys are never reused). When the write may have landed but gave
 // no usable receipt, every version of the key is erased, so no unaccounted object remains.
 func (o *S3Store) Put(tenantID, key string, r io.Reader, maxBytes int64, opts PutOptions) (PutResult, error) {
-	object, err := o.objectPath(tenantID, key)
+	object, err := o.objectPath(context.Background(), tenantID, key)
 	if err != nil {
 		return PutResult{}, err
 	}
@@ -140,7 +144,7 @@ func (o *S3Store) Put(tenantID, key string, r io.Reader, maxBytes int64, opts Pu
 // size, at most the fixed hard maximum) plus the seal: a lowered upload limit restricts new
 // writes, never existing files. It serves ranges from a private local copy that Close removes.
 func (o *S3Store) Open(tenantID, key string, sizeBytes int64) (io.ReadSeekCloser, int64, error) {
-	object, err := o.objectPath(tenantID, key)
+	object, err := o.objectPath(context.Background(), tenantID, key)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -196,12 +200,18 @@ func (f *verifiedObject) Close() error {
 // Delete is a user's own delete: it hides the current version and the bucket keeps the
 // previous one as its backup copy, which the store keeps charged to the org (§9.4).
 func (o *S3Store) Delete(tenantID, key string) error {
-	object, err := o.objectPath(tenantID, key)
+	return o.Hide(context.Background(), tenantID, key)
+}
+
+// Hide writes a delete marker over the current version (Delete) within ctx and s3OpTimeout,
+// the cell lookup included.
+func (o *S3Store) Hide(ctx context.Context, tenantID, key string) error {
+	ctx, cancel := context.WithTimeout(ctx, s3OpTimeout)
+	defer cancel()
+	object, err := o.objectPath(ctx, tenantID, key)
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), s3OpTimeout)
-	defer cancel()
 	_, err = o.client.Delete(ctx, object, "")
 	if errors.Is(err, s3.ErrNotFound) {
 		return nil
@@ -211,18 +221,91 @@ func (o *S3Store) Delete(tenantID, key string) error {
 
 // Erase removes every version and delete marker of one object (erasure, purge, rollback).
 func (o *S3Store) Erase(tenantID, key string) error {
-	object, err := o.objectPath(tenantID, key)
+	return o.EraseContext(context.Background(), tenantID, key)
+}
+
+// EraseContext is Erase within ctx and s3OpTimeout, the cell lookup included.
+func (o *S3Store) EraseContext(ctx context.Context, tenantID, key string) error {
+	ctx, cancel := context.WithTimeout(ctx, s3OpTimeout)
+	defer cancel()
+	object, err := o.objectPath(ctx, tenantID, key)
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), s3OpTimeout)
-	defer cancel()
 	return o.client.DeleteAllVersions(ctx, object)
+}
+
+// VersionState is what a versioned bucket holds under one key, relative to a recorded version.
+type VersionState struct {
+	RecordedPresent bool // the recorded version still exists, current or not
+	RecordedCurrent bool // the recorded version is the key's current version (not hidden)
+	OtherVersions   int  // other versions with data under the key (delete markers excluded)
+	OtherCurrent    bool // one of those is current: a restore or a rewrite replaced the recorded one
+}
+
+// Versions is the read-only, version-aware view of an object store. Hosted app keys may write
+// delete markers but never delete a version (ky-kubernetes docs/HOSTED-BACKUPS.md section 2), so
+// expiry reconciliation reads state here and only ever hides (Delete) a current object.
+type Versions interface {
+	VersionState(ctx context.Context, tenantID, key, versionID string) (VersionState, error)
+	Hide(ctx context.Context, tenantID, key string) error
+}
+
+// ContextEraser is Erase bounded by the caller's context (S3Store). The disk store's Erase is
+// local and needs none.
+type ContextEraser interface {
+	EraseContext(ctx context.Context, tenantID, key string) error
+}
+
+var _ ContextEraser = (*S3Store)(nil)
+
+var _ Versions = (*S3Store)(nil)
+
+// versionStatePages bounds one key's version listing; a write-once key has one version and a
+// marker, so a longer history is refused rather than read without limit.
+const versionStatePages = 4
+
+// VersionState lists the versions and delete markers of one object (ListBucketVersions, read-only)
+// and reports where versionID stands. A listing longer than versionStatePages fails.
+func (o *S3Store) VersionState(ctx context.Context, tenantID, key, versionID string) (VersionState, error) {
+	if versionID == "" {
+		return VersionState{}, ErrInvalidKey
+	}
+	ctx, cancel := context.WithTimeout(ctx, s3OpTimeout)
+	defer cancel()
+	object, err := o.objectPath(ctx, tenantID, key)
+	if err != nil {
+		return VersionState{}, err
+	}
+	var st VersionState
+	cursor := s3.VersionCursor{}
+	for range versionStatePages {
+		page, err := o.client.ListObjectVersions(ctx, object, cursor)
+		if err != nil {
+			return VersionState{}, err
+		}
+		for _, v := range page.Objects {
+			if v.Key != object || v.DeleteMarker {
+				continue // a longer key sharing the prefix, or a marker
+			}
+			if v.VersionID == versionID {
+				st.RecordedPresent, st.RecordedCurrent = true, v.IsLatest
+				continue
+			}
+			st.OtherVersions++
+			st.OtherCurrent = st.OtherCurrent || v.IsLatest
+		}
+		if page.Next == (s3.VersionCursor{}) {
+			return st, nil
+		}
+		cursor = page.Next
+	}
+	return VersionState{}, errors.New("blobs: version listing too long")
 }
 
 // DeletePrefix removes every version of every object of one org, orphans included.
 func (o *S3Store) DeletePrefix(tenantID string) error {
-	prefix, err := o.orgPrefix(tenantID)
+	prefix, err := o.orgPrefix(context.Background(), tenantID)
 	if err != nil {
 		return err
 	}
