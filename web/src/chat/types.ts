@@ -295,6 +295,7 @@ export interface ChatBootstrap {
   tenant: ChatTenant;
   rooms: ChatRoomSummary[];
   active_calls: Record<string, CallState>;
+  active_call_room_ids?: string[];
   rtc: {
     sfu_available: boolean;
     ice_servers: RTCIceServer[];
@@ -672,11 +673,16 @@ export function parseBootstrap(v: unknown): ChatBootstrap {
   const rtcObj = o.rtc && typeof o.rtc === 'object' ? obj(o.rtc) : {};
   const attObj = o.attachments && typeof o.attachments === 'object' ? obj(o.attachments) : {};
   const pushObj = o.push && typeof o.push === 'object' ? obj(o.push) : {};
+  const activeCallRoomIds =
+    o.active_call_room_ids !== undefined && o.active_call_room_ids !== null
+      ? arr(o.active_call_room_ids).map((id) => str(id, 128))
+      : undefined;
   return {
     user: parseCurrentUser(o.user),
     tenant: parseTenant(o.tenant),
     rooms: opt(o.rooms, (list) => arr(list).map(parseRoomSummary)) ?? [],
     active_calls: activeCalls,
+    ...(activeCallRoomIds !== undefined ? { active_call_room_ids: activeCallRoomIds } : {}),
     rtc: {
       sfu_available: opt(rtcObj.sfu_available, bool) ?? false,
       ice_servers: parseICEServers(rtcObj.ice_servers),

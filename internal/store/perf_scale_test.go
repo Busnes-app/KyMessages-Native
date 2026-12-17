@@ -3,6 +3,9 @@ package store_test
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -256,5 +259,176 @@ func TestBatchValidateActiveSessionsAndExpireDueRingsEmpty(t *testing.T) {
 	}
 	if !valid["h_ok"] || valid["h_exp"] || valid["h_off"] || valid["h_missing"] {
 		t.Fatalf("BatchValidateActiveSessions = %+v, want only h_ok=true", valid)
+	}
+}
+
+func TestE2EEBatchedGetDevicesSharesRoomAndSendToDeviceCapped(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, err := store.Open(ctx, testdb.Config(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	for _, u := range []*store.User{
+		{ID: "u_e_alice", Username: "ealice", Role: "user", Status: "active"},
+		{ID: "u_e_bob", Username: "ebob", Role: "user", Status: "active"},
+		{ID: "u_e_carol", Username: "ecarol", Role: "user", Status: "active"},
+		{ID: "u_e_outsider", Username: "eoutsider", Role: "user", Status: "active"},
+		{ID: "u_e_otherorg", Username: "eotherorg", Role: "user", Status: "active"},
+	} {
+		if err := st.Users().CreateUser(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.Chat().EnsureTenant(ctx, "t_a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Chat().EnsureTenant(ctx, "t_b"); err != nil {
+		t.Fatal(err)
+	}
+	rm := &store.Room{ID: "rm_e2ee_batch", TenantID: "t_a", Kind: store.RoomKindChannel, Name: "E2EE", CreatedBy: "u_e_alice"}
+	if err := st.Chat().CreateRoom(ctx, rm, []string{"u_e_alice", "u_e_bob", "u_e_carol"}); err != nil {
+		t.Fatal(err)
+	}
+
+	e2 := st.E2EE()
+	for _, d := range []*store.E2EEDevice{
+		{TenantID: "t_a", UserID: "u_e_alice", DeviceID: "A1", Curve25519: "c-A1", Ed25519: "e-A1", Signature: "s-A1"},
+		{TenantID: "t_a", UserID: "u_e_bob", DeviceID: "B1", Curve25519: "c-B1", Ed25519: "e-B1", Signature: "s-B1"},
+		{TenantID: "t_a", UserID: "u_e_bob", DeviceID: "B2", Curve25519: "c-B2", Ed25519: "e-B2", Signature: "s-B2"},
+		{TenantID: "t_a", UserID: "u_e_carol", DeviceID: "C1", Curve25519: "c-C1", Ed25519: "e-C1", Signature: "s-C1"},
+		{TenantID: "t_b", UserID: "u_e_otherorg", DeviceID: "O1", Curve25519: "c-O1", Ed25519: "e-O1", Signature: "s-O1"},
+	} {
+		if err := e2.UpsertDevice(ctx, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// GetDevices returns only requested devices in tenant t_a, omitting unknown & cross-tenant ones.
+	gotDevs, err := e2.GetDevices(ctx, "t_a", []store.E2EEDeviceRef{
+		{UserID: "u_e_bob", DeviceID: "B1"},
+		{UserID: "u_e_bob", DeviceID: "B2"},
+		{UserID: "u_e_bob", DeviceID: "B1"}, // duplicate
+		{UserID: "u_e_carol", DeviceID: "C1"},
+		{UserID: "u_e_carol", DeviceID: "MISSING"},
+		{UserID: "u_e_otherorg", DeviceID: "O1"}, // wrong tenant
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gotDevs) != 3 || gotDevs[store.E2EEDeviceRef{UserID: "u_e_bob", DeviceID: "B1"}] == nil ||
+		gotDevs[store.E2EEDeviceRef{UserID: "u_e_bob", DeviceID: "B2"}] == nil ||
+		gotDevs[store.E2EEDeviceRef{UserID: "u_e_carol", DeviceID: "C1"}] == nil {
+		t.Fatalf("GetDevices = %+v, want only B1, B2, C1", gotDevs)
+	}
+
+	// SharesRoomWithUsers matches SharesRoom semantics in one query.
+	shared, err := st.Chat().SharesRoomWithUsers(ctx, "t_a", "u_e_alice", []string{"u_e_bob", "u_e_carol", "u_e_outsider", "u_e_otherorg"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !shared["u_e_bob"] || !shared["u_e_carol"] || shared["u_e_outsider"] || shared["u_e_otherorg"] {
+		t.Fatalf("SharesRoomWithUsers = %+v, want bob+carol only", shared)
+	}
+
+	// Batched SendToDeviceCapped inserts across multiple devices preserving exact order.
+	mk := func(ru, rd, su, content string) store.E2EEToDevice {
+		return store.E2EEToDevice{
+			TenantID: "t_a", RecipientUserID: ru, RecipientDeviceID: rd,
+			SenderUserID: su, SenderDeviceID: "A1", Type: "olm.v1", Content: content,
+		}
+	}
+	if err := e2.SendToDeviceCapped(ctx, []store.E2EEToDevice{
+		mk("u_e_bob", "B1", "u_e_alice", "b1-first"),
+		mk("u_e_bob", "B2", "u_e_alice", "b2-first"),
+		mk("u_e_carol", "C1", "u_e_alice", "c1-first"),
+		mk("u_e_bob", "B1", "u_e_alice", "b1-second"),
+	}, 3, 100); err != nil {
+		t.Fatalf("initial batch: %v", err)
+	}
+
+	// One device (B1) already has 2 messages; adding 2 more to B1 alongside a valid message to C1
+	// must refuse the ENTIRE batch atomically (C1 must NOT receive the new message).
+	if err := e2.SendToDeviceCapped(ctx, []store.E2EEToDevice{
+		mk("u_e_carol", "C1", "u_e_alice", "c1-must-rollback"),
+		mk("u_e_bob", "B1", "u_e_alice", "b1-third"),
+		mk("u_e_bob", "B1", "u_e_alice", "b1-fourth-over-cap"),
+	}, 3, 100); !errors.Is(err, store.ErrMailboxFull) {
+		t.Fatalf("count cap overflow = %v, want ErrMailboxFull", err)
+	}
+
+	// Multibyte byte cap overflow on one device (B2) also rolls back the entire batch.
+	if err := e2.SendToDeviceCapped(ctx, []store.E2EEToDevice{
+		mk("u_e_carol", "C1", "u_e_alice", "c1-must-rollback-2"),
+		mk("u_e_bob", "B2", "u_e_alice", strings.Repeat("é", 50)), // 100 bytes + len("b2-first") > 100
+	}, 10, 100); !errors.Is(err, store.ErrMailboxFull) {
+		t.Fatalf("byte cap overflow = %v, want ErrMailboxFull", err)
+	}
+
+	// Verify C1 still has only its original 1 message and B1 has its 2 messages in order.
+	b1Mail, err := e2.ToDevice(ctx, "u_e_bob", "B1", 0, 10)
+	if err != nil || len(b1Mail) != 2 || b1Mail[0].Content != "b1-first" || b1Mail[1].Content != "b1-second" {
+		t.Fatalf("B1 mail = %+v (err=%v)", b1Mail, err)
+	}
+	c1Mail, err := e2.ToDevice(ctx, "u_e_carol", "C1", 0, 10)
+	if err != nil || len(c1Mail) != 1 || c1Mail[0].Content != "c1-first" {
+		t.Fatalf("C1 mail = %+v (err=%v), want rollback to leave 1 msg", c1Mail, err)
+	}
+}
+
+func TestListActiveCallRoomIDs(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, err := store.Open(ctx, testdb.Config(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	if err := st.Users().CreateUser(ctx, &store.User{ID: "u_call_list", Username: "calllist", Role: "user", Status: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tid := range []string{"t_call_a", "t_call_b"} {
+		if _, err := st.Chat().EnsureTenant(ctx, tid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mkRoom := func(id, tid string) {
+		t.Helper()
+		if err := st.Chat().CreateRoom(ctx, &store.Room{ID: id, TenantID: tid, Kind: store.RoomKindChannel, Name: id, CreatedBy: "u_call_list"}, []string{"u_call_list"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mkRoom("rm_c_active", "t_call_a")
+	mkRoom("rm_c_ended", "t_call_a")
+	mkRoom("rm_c_idle", "t_call_a")
+	mkRoom("rm_c_other_tenant", "t_call_b")
+
+	if err := st.Chat().CreateCallSession(ctx, &store.CallSession{ID: "cs_active", TenantID: "t_call_a", RoomID: "rm_c_active", StartedBy: "u_call_list"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Chat().CreateCallSession(ctx, &store.CallSession{ID: "cs_ended", TenantID: "t_call_a", RoomID: "rm_c_ended", StartedBy: "u_call_list"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Chat().EndCallSession(ctx, "t_call_a", "cs_ended", time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Chat().CreateCallSession(ctx, &store.CallSession{ID: "cs_other", TenantID: "t_call_b", RoomID: "rm_c_other_tenant", StartedBy: "u_call_list"}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := st.Chat().ListActiveCallRoomIDs(ctx, "t_call_a", []string{"rm_c_active", "rm_c_ended", "rm_c_idle", "rm_c_other_tenant"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, []string{"rm_c_active"}) {
+		t.Fatalf("ListActiveCallRoomIDs = %v, want [rm_c_active]", got)
+	}
+
+	empty, err := st.Chat().ListActiveCallRoomIDs(ctx, "t_call_a", nil)
+	if err != nil || empty == nil || len(empty) != 0 {
+		t.Fatalf("ListActiveCallRoomIDs(nil) = (%#v, %v), want non-nil empty slice", empty, err)
 	}
 }

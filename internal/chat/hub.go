@@ -12,12 +12,14 @@ import (
 )
 
 const (
-	clientSendBuffer      = 128
-	clientMaxReadBytes    = 64 << 10 // 64 KiB max inbound control frame (WebRTC SDP + ICE)
-	clientWriteTimeout    = 10 * time.Second
-	clientPingInterval    = 25 * time.Second
-	defaultResyncInterval = 5 * time.Minute
-	typingMinInterval     = 2 * time.Second
+	clientSendBuffer            = 512
+	clientMaxReadBytes          = 64 << 10 // 64 KiB max inbound control frame (WebRTC SDP + ICE)
+	clientWriteTimeout          = 10 * time.Second
+	clientPingInterval          = 25 * time.Second
+	defaultResyncInterval       = 5 * time.Minute
+	typingMinInterval           = 2 * time.Second
+	asyncDispatchWorkers        = 16
+	asyncDispatchQueuePerWorker = 512
 )
 
 // CallFrameHandler handles inbound WebRTC signaling and call control frames from WS clients.
@@ -66,6 +68,17 @@ type Hub struct {
 	sweepClosed  bool
 	sweepStop    chan struct{}
 	sweepDone    chan struct{}
+
+	// Sharded bounded worker pool for Dispatch work that may hit the store
+	// (guest message-seq/floor lookups and room-call session checks), keeping
+	// the single-threaded EventBus reader non-blocking while preserving per-key order.
+	asyncMu      sync.Mutex
+	asyncStarted bool
+	asyncClosed  bool
+	asyncCtx     context.Context
+	asyncCancel  context.CancelFunc
+	asyncQueues  []chan func(context.Context)
+	asyncWG      sync.WaitGroup
 }
 
 // Client represents one authenticated WebSocket connection (member or confined guest).
@@ -279,7 +292,77 @@ func (h *Hub) Close() {
 	for _, c := range targets {
 		c.kick(websocket.StatusGoingAway, "server shutting down")
 	}
+	h.stopAsync()
 	h.stopSweep()
+}
+
+func shardIndex(key string, n int) int {
+	var h uint64 = 14695981039346656037
+	for i := 0; i < len(key); i++ {
+		h ^= uint64(key[i])
+		h *= 1099511628211
+	}
+	return int(h % uint64(n))
+}
+
+func (h *Hub) enqueueAsync(key string, fn func(context.Context)) bool {
+	h.asyncMu.Lock()
+	if h.asyncClosed {
+		h.asyncMu.Unlock()
+		return false
+	}
+	if !h.asyncStarted {
+		h.asyncStarted = true
+		h.asyncCtx, h.asyncCancel = context.WithCancel(context.Background())
+		h.asyncQueues = make([]chan func(context.Context), asyncDispatchWorkers)
+		for i := range h.asyncQueues {
+			q := make(chan func(context.Context), asyncDispatchQueuePerWorker)
+			h.asyncQueues[i] = q
+			h.asyncWG.Add(1)
+			go h.runAsyncWorker(q, h.asyncCtx)
+		}
+	}
+	q := h.asyncQueues[shardIndex(key, len(h.asyncQueues))]
+	select {
+	case q <- fn:
+		h.asyncMu.Unlock()
+		return true
+	default:
+		h.asyncMu.Unlock()
+		return false
+	}
+}
+
+func (h *Hub) runAsyncWorker(q <-chan func(context.Context), ctx context.Context) {
+	defer h.asyncWG.Done()
+	for fn := range q {
+		if ctx.Err() != nil {
+			continue
+		}
+		fn(ctx)
+	}
+}
+
+func (h *Hub) stopAsync() {
+	h.asyncMu.Lock()
+	if h.asyncClosed {
+		h.asyncMu.Unlock()
+		return
+	}
+	h.asyncClosed = true
+	started := h.asyncStarted
+	cancel := h.asyncCancel
+	queues := h.asyncQueues
+	if started {
+		cancel()
+		for _, q := range queues {
+			close(q)
+		}
+	}
+	h.asyncMu.Unlock()
+	if started {
+		h.asyncWG.Wait()
+	}
 }
 
 // Stats returns live counts of connected clients, unique users, and subscribed rooms.
@@ -297,7 +380,24 @@ func (h *Hub) Dispatch(ev Event) {
 	ev.SessionHash = ""
 
 	if h.roomCalls && (ev.Type == EventCallSignal || ev.Type == EventCallMigrate) {
-		h.dispatchRoomCall(ev, sessionHash)
+		if ev.UserID == "" || ev.RoomID == "" {
+			return
+		}
+		h.mu.RLock()
+		hasTarget := false
+		for c := range h.byUser[ev.UserID] {
+			if c.callRoomID == ev.RoomID && (c.isGuest || (sessionHash != "" && c.sessionHash == sessionHash)) {
+				hasTarget = true
+				break
+			}
+		}
+		h.mu.RUnlock()
+		if !hasTarget {
+			return
+		}
+		h.enqueueAsync("call:"+ev.UserID+"\x00"+ev.RoomID, func(ctx context.Context) {
+			h.dispatchRoomCall(ctx, ev, sessionHash)
+		})
 		return
 	}
 	switch ev.Type {
@@ -404,9 +504,7 @@ func (h *Hub) broadcastRoom(ev Event, includeRoomCalls bool) {
 		return raw, true
 	}
 
-	gated := ev.Type == EventMessageNew || ev.Type == EventMessageEdit || ev.Type == EventMessageDelete || ev.Type == EventReactionSet
-	var seq int64
-	seqLoaded := false
+	var guests []*Client
 	for _, c := range targets {
 		if c.callRoomID != "" {
 			if includeRoomCalls && c.callRoomID == ev.RoomID {
@@ -416,22 +514,49 @@ func (h *Hub) broadcastRoom(ev Event, includeRoomCalls bool) {
 			}
 			continue
 		}
-		if gated && c.isGuest {
-			if !seqLoaded {
-				seq, seqLoaded = h.eventSeq(c.tenantID, ev), true
-			}
-			if !c.mayRead(seq) {
-				continue
-			}
+		if c.isGuest {
+			guests = append(guests, c)
+			continue
 		}
 		if data, ok := marshalOnce(); ok {
 			c.enqueue(data)
 		}
 	}
+	if len(guests) == 0 {
+		return
+	}
+	// Offload guest room delivery to a room-sharded worker so eventSeq / guestFloor DB
+	// lookups never stall the single-threaded EventBus reader, while preserving strict
+	// per-room event ordering for guest sockets.
+	gated := ev.Type == EventMessageNew || ev.Type == EventMessageEdit || ev.Type == EventMessageDelete || ev.Type == EventReactionSet
+	preMarshaled := raw
+	h.enqueueAsync("room:"+ev.RoomID, func(ctx context.Context) {
+		var seq int64
+		seqLoaded := false
+		data := preMarshaled
+		for _, c := range guests {
+			if gated {
+				if !seqLoaded {
+					seq, seqLoaded = h.eventSeq(ctx, c.tenantID, ev), true
+				}
+				if !c.mayRead(seq) {
+					continue
+				}
+			}
+			if data == nil {
+				b, err := json.Marshal(ev)
+				if err != nil {
+					return
+				}
+				data = b
+			}
+			c.enqueue(data)
+		}
+	})
 }
 
 // eventSeq is the seq of the message ev is about, or 0 when it cannot be told.
-func (h *Hub) eventSeq(tenantID string, ev Event) int64 {
+func (h *Hub) eventSeq(parent context.Context, tenantID string, ev Event) int64 {
 	if ev.Seq > 0 {
 		return ev.Seq
 	}
@@ -441,7 +566,7 @@ func (h *Hub) eventSeq(tenantID string, ev Event) int64 {
 	if h.messageSeq == nil || json.Unmarshal(ev.Data, &d) != nil || d.MessageID == "" {
 		return 0
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), clientWriteTimeout)
+	ctx, cancel := context.WithTimeout(parent, clientWriteTimeout)
 	defer cancel()
 	seq, err := h.messageSeq(ctx, tenantID, ev.RoomID, d.MessageID)
 	if err != nil {
@@ -1182,7 +1307,7 @@ func (c *Client) readLoop(ctx context.Context) {
 
 // dispatchRoomCall never sends a fresh media grant to another session or the global chat
 // socket. Primary revocation checks precede delivery; transient database failures just defer it.
-func (h *Hub) dispatchRoomCall(ev Event, sessionHash string) {
+func (h *Hub) dispatchRoomCall(parent context.Context, ev Event, sessionHash string) {
 	if ev.UserID == "" || ev.RoomID == "" {
 		return
 	}
@@ -1193,8 +1318,13 @@ func (h *Hub) dispatchRoomCall(ev Event, sessionHash string) {
 		return
 	}
 	var raw []byte
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 	defer cancel()
+	var (
+		sessionChecked bool
+		sessionOK      bool
+		sessionErr     error
+	)
 	for _, c := range targets {
 		if c.callRoomID != ev.RoomID || !c.hasRoom(ev.RoomID) {
 			continue
@@ -1208,11 +1338,14 @@ func (h *Hub) dispatchRoomCall(ev Event, sessionHash string) {
 				continue
 			}
 			if h.sessionValid != nil {
-				valid, err := h.sessionValid(ctx, c.userID, c.sessionHash)
-				if err != nil {
+				if !sessionChecked {
+					sessionOK, sessionErr = h.sessionValid(ctx, c.userID, c.sessionHash)
+					sessionChecked = true
+				}
+				if sessionErr != nil {
 					continue
 				}
-				if !valid {
+				if !sessionOK {
 					c.kick(websocket.StatusPolicyViolation, "session revoked")
 					continue
 				}

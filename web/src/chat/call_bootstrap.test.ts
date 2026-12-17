@@ -117,4 +117,43 @@ describe('room-routed call bootstrap', () => {
     else expect(calls.one.epoch).toBe(9);
   });
 
+  it('skips all /calls/state requests when active_call_room_ids is empty and clears stale calls', async () => {
+    const request = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/api/v1/bootstrap') {
+        return json({ ...bootstrap('hosted-org'), active_calls: {}, active_call_room_ids: [] });
+      }
+      throw new Error(`unexpected call state fetch: ${String(input)}`);
+    });
+    vi.stubGlobal('fetch', request);
+    const previous = { one: state('one'), two: state('two') };
+    const result = await fetchBootstrap(() => ({ calls: previous, revisions: {} }));
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(result.active_calls).toEqual({});
+  });
+
+  it('fetches /calls/state only for rooms in active_call_room_ids and preserves live revisions on skipped rooms', async () => {
+    let current: Record<string, CallState> = { two: state('two') };
+    const revisions: Record<string, number> = { one: 0, two: 0, three: 0 };
+    const request = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/v1/bootstrap') {
+        return json({ ...bootstrap('hosted-org'), active_calls: {}, active_call_room_ids: ['one'] });
+      }
+      if (url === '/api/v1/rooms/one/calls/state') {
+        // Simulate a live WS call.state arriving for room 'three' while 'one' is fetched.
+        current = { ...current, three: { ...state('three'), epoch: 5 } };
+        revisions.three++;
+        return json({ call: state('one') });
+      }
+      throw new Error(`should not fetch idle room: ${url}`);
+    });
+    vi.stubGlobal('fetch', request);
+    const result = await fetchBootstrap(() => ({ calls: current, revisions }));
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(Object.keys(result.active_calls).sort()).toEqual(['one', 'three']);
+    expect(result.active_calls.one.room_id).toBe('one');
+    expect(result.active_calls.three.epoch).toBe(5);
+    expect(result.active_calls.two).toBeUndefined();
+  });
+
 });

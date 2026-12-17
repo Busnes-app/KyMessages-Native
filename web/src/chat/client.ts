@@ -63,46 +63,59 @@ export async function fetchBootstrap(currentCalls?: () => {
   const boot = parseBootstrap(await apiJSON('/api/v1/bootstrap', {}, 'Could not load chat'));
   if (boot.tenant.id === 'default') return boot;
   // The global chat socket/HTTP may reach any pod. Only the room route can supply its
-  // current call roster. Bound fanout and time so an unavailable owner cannot stall chat.
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 2_000);
-  const rooms = boot.rooms.values();
+  // current call roster. When the server reports active_call_room_ids, only query those
+  // rooms instead of fanning out to every idle room on reconnect; fall back to all rooms
+  // only when the field is absent.
+  const activeSet = boot.active_call_room_ids !== undefined ? new Set(boot.active_call_room_ids) : null;
+  const roomsToFetch = activeSet ? boot.rooms.filter((room) => activeSet.has(room.id)) : boot.rooms;
   const results = new Map<string, CallState | null>();
-  const readRooms = async () => {
-    for (const room of rooms) {
-      if (controller.signal.aborted) return;
-      try {
-        const reply = obj(await apiJSON(
-          `/api/v1/rooms/${encodeURIComponent(room.id)}/calls/state`,
-          { signal: controller.signal }, 'Could not load call state',
-        ));
-        if (reply.call === null) {
-          results.set(room.id, null);
-        } else {
-          const state = parseCallState(reply.call);
-          if (state.room_id !== room.id) throw new Error('Unexpected call room');
-          results.set(room.id, state);
+  if (roomsToFetch.length > 0) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2_000);
+    const rooms = roomsToFetch.values();
+    const readRooms = async () => {
+      for (const room of rooms) {
+        if (controller.signal.aborted) return;
+        try {
+          const reply = obj(await apiJSON(
+            `/api/v1/rooms/${encodeURIComponent(room.id)}/calls/state`,
+            { signal: controller.signal }, 'Could not load call state',
+          ));
+          if (reply.call === null) {
+            results.set(room.id, null);
+          } else {
+            const state = parseCallState(reply.call);
+            if (state.room_id !== room.id) throw new Error('Unexpected call room');
+            results.set(room.id, state);
+          }
+        } catch {
+          // Merge the caller's latest displayed snapshot after all room reads finish.
         }
-      } catch {
-        // Merge the caller's latest displayed snapshot after all room reads finish.
       }
+    };
+    try {
+      await Promise.all(Array.from({ length: Math.min(4, roomsToFetch.length) }, readRooms));
+    } finally {
+      clearTimeout(timer);
     }
-  };
-  try {
-    await Promise.all(Array.from({ length: 4 }, readRooms));
-    const latest = currentCalls?.();
-    const previous = latest?.calls ?? boot.active_calls;
-    const calls: Record<string, CallState> = {};
-    for (const room of boot.rooms) {
-      const result = results.get(room.id);
-      const changed = (latest?.revisions[room.id] ?? 0) !== (startedRevisions[room.id] ?? 0);
-      const state = changed || result === undefined ? previous[room.id] : result;
-      if (state) calls[room.id] = state;
-    }
-    return { ...boot, active_calls: calls };
-  } finally {
-    clearTimeout(timer);
   }
+  const latest = currentCalls?.();
+  const previous = latest?.calls ?? boot.active_calls;
+  const calls: Record<string, CallState> = {};
+  for (const room of boot.rooms) {
+    const changed = (latest?.revisions[room.id] ?? 0) !== (startedRevisions[room.id] ?? 0);
+    let state: CallState | null | undefined;
+    if (changed) {
+      state = previous[room.id];
+    } else if (activeSet && !activeSet.has(room.id)) {
+      state = null;
+    } else {
+      const result = results.get(room.id);
+      state = result === undefined ? previous[room.id] : result;
+    }
+    if (state) calls[room.id] = state;
+  }
+  return { ...boot, active_calls: calls };
 }
 
 export async function fetchDirectoryUsers(): Promise<ChatDirectoryUser[]> {

@@ -163,6 +163,21 @@ func (s *Server) handleChatBootstrap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.resolveDMRoomNames(r, tenantID, user.ID, rooms)
+	roomIDs := make([]string, 0, len(rooms))
+	for _, rm := range rooms {
+		if rm.ClosedAt == nil {
+			roomIDs = append(roomIDs, rm.ID)
+		}
+	}
+	activeCallRoomIDs := []string{}
+	if len(roomIDs) > 0 {
+		ids, err := s.store.Chat().ListActiveCallRoomIDs(r.Context(), tenantID, roomIDs)
+		if err != nil {
+			s.writeError(w, http.StatusInternalServerError, "Failed to load active calls")
+			return
+		}
+		activeCallRoomIDs = ids
+	}
 	activeCalls := make(map[string]*chat.CallStatePayload)
 	if s.calls != nil {
 		for _, rm := range rooms {
@@ -176,10 +191,11 @@ func (s *Server) handleChatBootstrap(w http.ResponseWriter, r *http.Request) {
 		tenantView.DisplayName = ""
 	}
 	s.writeJSON(w, http.StatusOK, map[string]any{
-		"user":         user,
-		"tenant":       &tenantView,
-		"rooms":        rooms,
-		"active_calls": activeCalls,
+		"user":                 user,
+		"tenant":               &tenantView,
+		"rooms":                rooms,
+		"active_calls":         activeCalls,
+		"active_call_room_ids": activeCallRoomIDs,
 		"rtc": map[string]any{
 			"sfu_available": s.calls != nil && s.calls.SFUAvailable(),
 			"ice_servers":   s.calls.ICEServers(),

@@ -296,28 +296,50 @@ func (s *Server) handleE2EEClaim(w http.ResponseWriter, r *http.Request) {
 		Fallback bool `json:"fallback"`
 	}
 	out := []claimed{}
-	seen := map[[2]string]bool{}
+	seen := make(map[store.E2EEDeviceRef]struct{}, len(req.Devices))
+	unique := make([]store.E2EEDeviceRef, 0, len(req.Devices))
 	for _, want := range req.Devices {
 		// One key per device per request: repeating a device must not drain its one-time keys.
-		key := [2]string{want.UserID, want.DeviceID}
-		if seen[key] {
+		ref := store.E2EEDeviceRef{UserID: want.UserID, DeviceID: want.DeviceID}
+		if _, dup := seen[ref]; dup {
 			continue
 		}
-		seen[key] = true
-		d, err := s.store.E2EE().GetDevice(r.Context(), want.UserID, want.DeviceID)
-		if errors.Is(err, store.ErrNotFound) || (err == nil && d.TenantID != tenantID) {
-			continue // another org's device reads as no device
+		seen[ref] = struct{}{}
+		unique = append(unique, ref)
+	}
+	ctx := r.Context()
+	devices, err := s.store.E2EE().GetDevices(ctx, tenantID, unique)
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, "Failed to claim keys")
+		return
+	}
+	otherUsers := make([]string, 0, len(devices))
+	seenUsers := make(map[string]struct{}, len(devices))
+	for _, ref := range unique {
+		if devices[ref] == nil || ref.UserID == user.ID {
+			continue
 		}
-		if err == nil {
-			var shared bool
-			if shared, err = s.mayMail(r, tenantID, user.ID, want.UserID); err == nil && !shared {
-				continue // a colleague who shares no room with the caller reads as no device
-			}
+		if _, dup := seenUsers[ref.UserID]; !dup {
+			seenUsers[ref.UserID] = struct{}{}
+			otherUsers = append(otherUsers, ref.UserID)
 		}
-		var k *store.E2EEOneTimeKey
-		if err == nil {
-			k, err = s.store.E2EE().ClaimOneTimeKey(r.Context(), want.UserID, want.DeviceID)
+	}
+	var shared map[string]bool
+	if len(otherUsers) > 0 {
+		shared, err = s.store.Chat().SharesRoomWithUsers(ctx, tenantID, user.ID, otherUsers)
+		if err != nil {
+			s.writeError(w, http.StatusInternalServerError, "Failed to claim keys")
+			return
 		}
+	}
+	for _, ref := range unique {
+		if devices[ref] == nil {
+			continue // missing or another org's device reads as no device
+		}
+		if ref.UserID != user.ID && !shared[ref.UserID] {
+			continue // a colleague who shares no room with the caller reads as no device
+		}
+		k, err := s.store.E2EE().ClaimOneTimeKey(ctx, ref.UserID, ref.DeviceID)
 		if errors.Is(err, store.ErrNotFound) {
 			continue
 		}
@@ -325,7 +347,7 @@ func (s *Server) handleE2EEClaim(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, http.StatusInternalServerError, "Failed to claim keys")
 			return
 		}
-		out = append(out, claimed{want.UserID, want.DeviceID, e2eeKeyJSON{k.KeyID, k.Key, k.Signature}, k.Fallback})
+		out = append(out, claimed{ref.UserID, ref.DeviceID, e2eeKeyJSON{k.KeyID, k.Key, k.Signature}, k.Fallback})
 	}
 	s.writeJSON(w, http.StatusOK, map[string]any{"keys": out})
 }
@@ -363,60 +385,70 @@ func (s *Server) handleE2EESendToDevice(w http.ResponseWriter, r *http.Request) 
 		s.writeError(w, http.StatusForbidden, "This device is not on its signed device list")
 		return
 	}
-	msgs := make([]store.E2EEToDevice, 0, len(req.Messages))
-	recipients := map[string]struct{}{}
+	refs := make([]store.E2EEDeviceRef, 0, len(req.Messages))
+	otherUsers := make([]string, 0, len(req.Messages))
+	seenOther := make(map[string]struct{}, len(req.Messages))
 	for _, m := range req.Messages {
 		if !e2eeMsgType.MatchString(m.Type) || m.Content == "" || len(m.Content) > e2eeMaxContent {
 			s.writeError(w, http.StatusBadRequest, "Invalid message")
 			return
 		}
-		d, err := s.store.E2EE().GetDevice(r.Context(), m.UserID, m.DeviceID)
-		if errors.Is(err, store.ErrNotFound) || (err == nil && d.TenantID != tenantID) {
+		refs = append(refs, store.E2EEDeviceRef{UserID: m.UserID, DeviceID: m.DeviceID})
+		if m.UserID != user.ID {
+			if _, dup := seenOther[m.UserID]; !dup {
+				seenOther[m.UserID] = struct{}{}
+				otherUsers = append(otherUsers, m.UserID)
+			}
+		}
+	}
+	ctx := r.Context()
+	devices, err := s.store.E2EE().GetDevices(ctx, tenantID, refs)
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, "Failed to load device")
+		return
+	}
+	var shared map[string]bool
+	if len(otherUsers) > 0 {
+		shared, err = s.store.Chat().SharesRoomWithUsers(ctx, tenantID, user.ID, otherUsers)
+		if err != nil {
+			s.writeError(w, http.StatusInternalServerError, "Failed to check rooms")
+			return
+		}
+	}
+	msgs := make([]store.E2EEToDevice, 0, len(req.Messages))
+	seenRecipient := make(map[string]struct{}, len(req.Messages))
+	recipientOrder := make([]string, 0, len(req.Messages))
+	for _, m := range req.Messages {
+		ref := store.E2EEDeviceRef{UserID: m.UserID, DeviceID: m.DeviceID}
+		if devices[ref] == nil {
 			s.writeError(w, http.StatusNotFound, "Unknown recipient device")
 			return
 		}
-		if err != nil {
-			s.writeError(w, http.StatusInternalServerError, "Failed to load device")
-			return
-		}
 		// Room keys go only to people the sender shares a room with (Daybreak DB-M1, DB-H3).
-		if _, seen := recipients[m.UserID]; !seen {
-			shared, err := s.mayMail(r, tenantID, user.ID, m.UserID)
-			if err != nil {
-				s.writeError(w, http.StatusInternalServerError, "Failed to check rooms")
-				return
-			}
-			if !shared {
-				s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "You share no room with this recipient", "code": "no_shared_room"})
-				return
-			}
+		if m.UserID != user.ID && !shared[m.UserID] {
+			s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "You share no room with this recipient", "code": "no_shared_room"})
+			return
 		}
 		msgs = append(msgs, store.E2EEToDevice{TenantID: tenantID, RecipientUserID: m.UserID, RecipientDeviceID: m.DeviceID,
 			SenderUserID: user.ID, SenderDeviceID: sender.DeviceID,
 			SenderCurve25519: sender.Curve25519, SenderEd25519: sender.Ed25519, SenderSignature: sender.Signature, SenderMasterSignature: sender.MasterSignature, SenderXWingKey: sender.XWingKey,
 			Type: m.Type, Content: m.Content})
-		recipients[m.UserID] = struct{}{}
+		if _, dup := seenRecipient[m.UserID]; !dup {
+			seenRecipient[m.UserID] = struct{}{}
+			recipientOrder = append(recipientOrder, m.UserID)
+		}
 	}
-	if err := s.store.E2EE().SendToDeviceCapped(r.Context(), msgs, e2eeMailPerSender, e2eeMailBytesPerSender); errors.Is(err, store.ErrMailboxFull) {
+	if err := s.store.E2EE().SendToDeviceCapped(ctx, msgs, e2eeMailPerSender, e2eeMailBytesPerSender); errors.Is(err, store.ErrMailboxFull) {
 		s.writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "Too much unread mail for this device", "code": "mailbox_full"})
 		return
 	} else if err != nil {
 		s.writeError(w, http.StatusInternalServerError, "Failed to send")
 		return
 	}
-	for id := range recipients {
-		_ = s.chatHub.PublishUser(r.Context(), id, chat.Event{Type: chat.EventToDevice, UserID: id})
+	for _, id := range recipientOrder {
+		_ = s.chatHub.PublishUser(ctx, id, chat.Event{Type: chat.EventToDevice, UserID: id})
 	}
 	s.writeJSON(w, http.StatusOK, map[string]int{"sent": len(msgs)})
-}
-
-// mayMail says whether sender may claim keys of, and send mail to, recipient: themselves, or a
-// colleague they share a room with.
-func (s *Server) mayMail(r *http.Request, tenantID, sender, recipient string) (bool, error) {
-	if sender == recipient {
-		return true, nil
-	}
-	return s.store.Chat().SharesRoom(r.Context(), tenantID, sender, recipient)
 }
 
 // deviceListed says whether d is on userID's current signed list: a person's device list, or

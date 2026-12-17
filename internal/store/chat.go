@@ -535,6 +535,63 @@ func (c *chatStore) SharesRoom(ctx context.Context, tenantID, a, b string) (bool
 	return err == nil, err
 }
 
+func (c *chatStore) SharesRoomWithUsers(ctx context.Context, tenantID, userID string, otherUserIDs []string) (map[string]bool, error) {
+	out := make(map[string]bool, len(otherUserIDs))
+	if len(otherUserIDs) == 0 {
+		return out, nil
+	}
+	tenantID = normalizeTenant(tenantID)
+	seen := make(map[string]struct{}, len(otherUserIDs))
+	unique := make([]string, 0, len(otherUserIDs))
+	for _, id := range otherUserIDs {
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; !dup {
+			seen[id] = struct{}{}
+			unique = append(unique, id)
+		}
+	}
+	if len(unique) == 0 {
+		return out, nil
+	}
+	const chunkSize = 500
+	for start := 0; start < len(unique); start += chunkSize {
+		chunk := unique[start:min(start+chunkSize, len(unique))]
+		placeholders := strings.Repeat("?,", len(chunk))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, 0, 2+len(chunk))
+		args = append(args, tenantID, userID)
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		q := c.store.rebind(`
+			SELECT DISTINCT y.user_id
+			FROM room_members x
+			JOIN room_members y ON y.tenant_id = x.tenant_id AND y.room_id = x.room_id
+			WHERE x.tenant_id = ? AND x.user_id = ? AND y.user_id IN (` + placeholders + `)
+			  AND ` + currentMemberSQL("x") + ` AND ` + currentMemberSQL("y"))
+		rows, err := c.store.db.QueryContext(ctx, q, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var uid string
+			if err := rows.Scan(&uid); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			out[uid] = true
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+	return out, nil
+}
+
 func (c *chatStore) ListUserRoomIDs(ctx context.Context, tenantID, userID string) ([]string, error) {
 	tenantID = normalizeTenant(tenantID)
 	q := c.store.rebind(`SELECT rm.room_id FROM room_members rm WHERE rm.tenant_id = ? AND rm.user_id = ? AND ` + currentMemberSQL("rm") + ` ORDER BY rm.room_id`)

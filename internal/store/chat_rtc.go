@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 
 	"github.com/google/uuid"
 )
@@ -291,6 +292,62 @@ func (c *chatStore) GetActiveCallSession(ctx context.Context, tenantID, roomID s
 		cs.EndedAt = &v
 	}
 	return &cs, nil
+}
+
+func (c *chatStore) ListActiveCallRoomIDs(ctx context.Context, tenantID string, roomIDs []string) ([]string, error) {
+	if len(roomIDs) == 0 {
+		return []string{}, nil
+	}
+	tenantID = normalizeTenant(tenantID)
+	seen := make(map[string]struct{}, len(roomIDs))
+	unique := make([]string, 0, len(roomIDs))
+	for _, id := range roomIDs {
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; !dup {
+			seen[id] = struct{}{}
+			unique = append(unique, id)
+		}
+	}
+	if len(unique) == 0 {
+		return []string{}, nil
+	}
+	out := make([]string, 0)
+	const chunkSize = 500
+	for start := 0; start < len(unique); start += chunkSize {
+		chunk := unique[start:min(start+chunkSize, len(unique))]
+		placeholders := strings.Repeat("?,", len(chunk))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, 0, 1+len(chunk))
+		args = append(args, tenantID)
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		q := c.store.rebind(`
+			SELECT DISTINCT room_id
+			FROM call_sessions
+			WHERE tenant_id = ? AND ended_at IS NULL AND room_id IN (` + placeholders + `)
+			ORDER BY room_id`)
+		rows, err := c.store.db.QueryContext(ctx, q, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var rid string
+			if err := rows.Scan(&rid); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			out = append(out, rid)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+	return out, nil
 }
 
 func (c *chatStore) UpdateCallSession(ctx context.Context, cs *CallSession) error {

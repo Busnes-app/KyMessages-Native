@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -23,11 +24,18 @@ type perfCountingStore struct {
 	store.Store
 	sessions *perfCountingSessions
 	chat     *perfCountingChat
+	e2ee     *perfCountingE2EE
 	bumpCnt  atomic.Int64
 }
 
 func (p *perfCountingStore) Sessions() store.SessionStore { return p.sessions }
 func (p *perfCountingStore) Chat() store.ChatStore        { return p.chat }
+func (p *perfCountingStore) E2EE() store.E2EEStore {
+	if p.e2ee != nil {
+		return p.e2ee
+	}
+	return p.Store.E2EE()
+}
 func (p *perfCountingStore) BumpAttempt(ctx context.Context, key string, window time.Duration) (int64, error) {
 	p.bumpCnt.Add(1)
 	return p.Store.BumpAttempt(ctx, key, window)
@@ -66,6 +74,34 @@ type perfCountingChat struct {
 	pushRecipientsCalls  atomic.Int64
 	resolveDMPeerCalls   atomic.Int64
 	listRoomMembersCalls atomic.Int64
+	sharesRoomCalls      atomic.Int64
+	sharesRoomBatchCalls atomic.Int64
+}
+
+func (p *perfCountingChat) SharesRoom(ctx context.Context, tenantID, a, b string) (bool, error) {
+	p.sharesRoomCalls.Add(1)
+	return p.ChatStore.SharesRoom(ctx, tenantID, a, b)
+}
+
+func (p *perfCountingChat) SharesRoomWithUsers(ctx context.Context, tenantID, userID string, otherUserIDs []string) (map[string]bool, error) {
+	p.sharesRoomBatchCalls.Add(1)
+	return p.ChatStore.SharesRoomWithUsers(ctx, tenantID, userID, otherUserIDs)
+}
+
+type perfCountingE2EE struct {
+	store.E2EEStore
+	getDeviceCalls  atomic.Int64
+	getDevicesCalls atomic.Int64
+}
+
+func (p *perfCountingE2EE) GetDevice(ctx context.Context, userID, deviceID string) (*store.E2EEDevice, error) {
+	p.getDeviceCalls.Add(1)
+	return p.E2EEStore.GetDevice(ctx, userID, deviceID)
+}
+
+func (p *perfCountingE2EE) GetDevices(ctx context.Context, tenantID string, refs []store.E2EEDeviceRef) (map[store.E2EEDeviceRef]*store.E2EEDevice, error) {
+	p.getDevicesCalls.Add(1)
+	return p.E2EEStore.GetDevices(ctx, tenantID, refs)
 }
 
 func (p *perfCountingChat) GetTenant(ctx context.Context, tenantID string) (*store.Tenant, error) {
@@ -285,6 +321,222 @@ func TestMarkReadNoOpSkipsEventReadSyncAndBootstrapBatchesDMNames(t *testing.T) 
 	}
 	if byID[dm1.ID] == "" || byID[dm2.ID] == "" {
 		t.Fatalf("DM room names not resolved in bootstrap: %+v", byID)
+	}
+}
+
+func TestE2EESendToDeviceAndClaimBatchedQueries(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	rawSt := openTestStore(t, testdb.Config(t))
+	const orgA = "00000000-0000-4000-8000-0000000000e1"
+	const orgB = "00000000-0000-4000-8000-0000000000e2"
+	cfg := &config.Config{
+		Server:   config.ServerConfig{AppName: "KyMessages", AppURL: "https://chat.example.com"},
+		Database: config.DatabaseConfig{DataDir: t.TempDir()},
+		Security: config.SecurityConfig{SessionTTL: 24 * time.Hour, SessionIdleTTL: 8 * time.Hour, SessionSecret: "0123456789abcdef0123456789abcdef", CookieSecure: true},
+		Tenancy:  config.TenancyConfig{Mode: config.TenancyMulti, StaffOrgID: testStaffOrg},
+		Push:     config.PushConfig{Disabled: true},
+	}
+	if err := api.EnsureTenancyMode(ctx, rawSt, cfg.Tenancy); err != nil {
+		t.Fatal(err)
+	}
+	admitOrg(t, rawSt, orgA)
+	admitOrg(t, rawSt, orgB)
+
+	pc := &perfCountingChat{ChatStore: rawSt.Chat()}
+	pe := &perfCountingE2EE{E2EEStore: rawSt.E2EE()}
+	st := &perfCountingStore{Store: rawSt, sessions: &perfCountingSessions{SessionStore: rawSt.Sessions()}, chat: pc, e2ee: pe}
+	srv := api.NewServer(cfg, st)
+	t.Cleanup(func() { srv.WaitDetached() })
+
+	alice, aliceTok := createOrgUser(t, rawSt, "u_be_alice", "bealice", "user", orgA)
+	bob, bobTok := createOrgUser(t, rawSt, "u_be_bob", "bebob", "user", orgA)
+	carol, carolTok := createOrgUser(t, rawSt, "u_be_carol", "becarol", "user", orgA)
+	outsider, outsiderTok := createOrgUser(t, rawSt, "u_be_out", "beout", "user", orgA)
+	foreign, foreignTok := createOrgUser(t, rawSt, "u_be_for", "befor", "user", orgB)
+
+	shareRoom(t, rawSt, orgA, alice.ID, bob.ID, carol.ID)
+
+	regDev := func(uid, devID, tok string) *testDevice {
+		t.Helper()
+		d := newTestDevice(t, uid, devID)
+		rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/keys/upload", tok, map[string]any{
+			"device_id":     d.id,
+			"device_keys":   d.keys(),
+			"one_time_keys": []map[string]string{d.otk("OTK001"), d.otk("OTK002")},
+			"fallback_key":  d.otk("FB0001"),
+		}, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("upload %s/%s = %d %s", uid, devID, rec.Code, rec.Body.String())
+		}
+		return d
+	}
+	devA := regDev(alice.ID, "DEV_ALICE_01", aliceTok)
+	devB1 := regDev(bob.ID, "DEV_BOB_0001", bobTok)
+	devB2 := regDev(bob.ID, "DEV_BOB_0002", bobTok)
+	devC1 := regDev(carol.ID, "DEV_CAROL_01", carolTok)
+	devOut := regDev(outsider.ID, "DEV_OUT_0001", outsiderTok)
+	devFor := regDev(foreign.ID, "DEV_FOR_0001", foreignTok)
+
+	aliceID := newIdentity(t, orgA, alice.ID)
+	if rec := doBearerJSON(t, srv, http.MethodPut, "/api/v1/keys/master", aliceTok, aliceID.put(t, 0), nil); rec.Code != http.StatusOK {
+		t.Fatalf("master = %d %s", rec.Code, rec.Body.String())
+	}
+	aliceID.listDevices(t, srv, aliceTok, 1, devA.id)
+
+	// 1. Batched PUT /api/v1/to-device across 3 devices of 2 colleagues: 1 GetDevices + 1 SharesRoomWithUsers.
+	pe.getDeviceCalls.Store(0)
+	pe.getDevicesCalls.Store(0)
+	pc.sharesRoomCalls.Store(0)
+	pc.sharesRoomBatchCalls.Store(0)
+
+	rec := doBearerJSON(t, srv, http.MethodPut, "/api/v1/to-device", aliceTok, map[string]any{
+		"device_id": devA.id,
+		"messages": []map[string]string{
+			{"user_id": bob.ID, "device_id": devB1.id, "type": "olm.v1", "content": "msg-b1"},
+			{"user_id": bob.ID, "device_id": devB2.id, "type": "olm.v1", "content": "msg-b2"},
+			{"user_id": carol.ID, "device_id": devC1.id, "type": "olm.v1", "content": "msg-c1"},
+		},
+	}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("to-device = %d %s", rec.Code, rec.Body.String())
+	}
+	if got := pe.getDeviceCalls.Load(); got != 1 {
+		t.Fatalf("to-device GetDevice calls = %d, want 1 (sender only)", got)
+	}
+	if got := pe.getDevicesCalls.Load(); got != 1 {
+		t.Fatalf("to-device GetDevices calls = %d, want 1", got)
+	}
+	if got := pc.sharesRoomCalls.Load(); got != 0 {
+		t.Fatalf("to-device per-user SharesRoom calls = %d, want 0", got)
+	}
+	if got := pc.sharesRoomBatchCalls.Load(); got != 1 {
+		t.Fatalf("to-device SharesRoomWithUsers calls = %d, want 1", got)
+	}
+
+	// Non-shared colleague still refused with 403 no_shared_room, cross-tenant with 404.
+	if rec := doBearerJSON(t, srv, http.MethodPut, "/api/v1/to-device", aliceTok, map[string]any{
+		"device_id": devA.id,
+		"messages": []map[string]string{
+			{"user_id": bob.ID, "device_id": devB1.id, "type": "olm.v1", "content": "should-not-deliver"},
+			{"user_id": outsider.ID, "device_id": devOut.id, "type": "olm.v1", "content": "no-room"},
+		},
+	}, nil); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "no_shared_room") {
+		t.Fatalf("non-shared recipient = %d %s, want 403 no_shared_room", rec.Code, rec.Body.String())
+	}
+	if rec := doBearerJSON(t, srv, http.MethodPut, "/api/v1/to-device", aliceTok, map[string]any{
+		"device_id": devA.id,
+		"messages": []map[string]string{
+			{"user_id": foreign.ID, "device_id": devFor.id, "type": "olm.v1", "content": "cross-org"},
+		},
+	}, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("cross-tenant recipient = %d %s, want 404", rec.Code, rec.Body.String())
+	}
+
+	// 2. Batched POST /api/v1/keys/claim: 0 GetDevice, 1 GetDevices, 0 SharesRoom, 1 SharesRoomWithUsers.
+	pe.getDeviceCalls.Store(0)
+	pe.getDevicesCalls.Store(0)
+	pc.sharesRoomCalls.Store(0)
+	pc.sharesRoomBatchCalls.Store(0)
+
+	rec = doBearerJSON(t, srv, http.MethodPost, "/api/v1/keys/claim", aliceTok, map[string]any{
+		"devices": []map[string]string{
+			{"user_id": bob.ID, "device_id": devB1.id},
+			{"user_id": bob.ID, "device_id": devB1.id}, // duplicate must yield 1 key
+			{"user_id": bob.ID, "device_id": devB2.id},
+			{"user_id": carol.ID, "device_id": devC1.id},
+			{"user_id": outsider.ID, "device_id": devOut.id}, // no shared room -> omitted
+			{"user_id": foreign.ID, "device_id": devFor.id},  // other org -> omitted
+		},
+	}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("claim = %d %s", rec.Code, rec.Body.String())
+	}
+	var claimedResp struct {
+		Keys []struct {
+			UserID   string `json:"user_id"`
+			DeviceID string `json:"device_id"`
+		} `json:"keys"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &claimedResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(claimedResp.Keys) != 3 {
+		t.Fatalf("claimed keys = %+v, want 3 (B1, B2, C1)", claimedResp.Keys)
+	}
+	if got := pe.getDeviceCalls.Load(); got != 0 {
+		t.Fatalf("claim GetDevice calls = %d, want 0", got)
+	}
+	if got := pe.getDevicesCalls.Load(); got != 1 {
+		t.Fatalf("claim GetDevices calls = %d, want 1", got)
+	}
+	if got := pc.sharesRoomCalls.Load(); got != 0 {
+		t.Fatalf("claim per-user SharesRoom calls = %d, want 0", got)
+	}
+	if got := pc.sharesRoomBatchCalls.Load(); got != 1 {
+		t.Fatalf("claim SharesRoomWithUsers calls = %d, want 1", got)
+	}
+}
+
+func TestBootstrapActiveCallRoomIDs(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	rawSt := openTestStore(t, testdb.Config(t))
+	cfg := &config.Config{
+		Server:   config.ServerConfig{AppName: "KyMessages", AppURL: "https://chat.example.com"},
+		Database: config.DatabaseConfig{DataDir: t.TempDir()},
+		Security: config.SecurityConfig{SessionTTL: time.Hour, SessionSecret: "0123456789abcdef0123456789abcdef"},
+		Push:     config.PushConfig{Disabled: true},
+	}
+	srv := api.NewServer(cfg, rawSt)
+	t.Cleanup(func() { srv.WaitDetached() })
+
+	alice, aliceTok := createChatTestUser(t, rawSt, "u_boot_call", "bootcall", "user")
+	rActive := &store.Room{ID: "rm_boot_active", TenantID: store.DefaultTenantID, Kind: store.RoomKindChannel, Name: "Active", CreatedBy: alice.ID}
+	rEnded := &store.Room{ID: "rm_boot_ended", TenantID: store.DefaultTenantID, Kind: store.RoomKindChannel, Name: "Ended", CreatedBy: alice.ID}
+	rIdle := &store.Room{ID: "rm_boot_idle", TenantID: store.DefaultTenantID, Kind: store.RoomKindChannel, Name: "Idle", CreatedBy: alice.ID}
+	for _, rm := range []*store.Room{rActive, rEnded, rIdle} {
+		if err := rawSt.Chat().CreateRoom(ctx, rm, []string{alice.ID}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := rawSt.Chat().CreateCallSession(ctx, &store.CallSession{ID: "call_boot_1", TenantID: store.DefaultTenantID, RoomID: rActive.ID, StartedBy: alice.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawSt.Chat().CreateCallSession(ctx, &store.CallSession{ID: "call_boot_2", TenantID: store.DefaultTenantID, RoomID: rEnded.ID, StartedBy: alice.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawSt.Chat().EndCallSession(ctx, store.DefaultTenantID, "call_boot_2", time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+
+	readIDs := func() []string {
+		t.Helper()
+		rec := doBearerJSON(t, srv, http.MethodGet, "/api/v1/bootstrap", aliceTok, nil, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("bootstrap = %d: %s", rec.Code, rec.Body.String())
+		}
+		var boot struct {
+			ActiveCallRoomIDs []string `json:"active_call_room_ids"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &boot); err != nil {
+			t.Fatal(err)
+		}
+		if boot.ActiveCallRoomIDs == nil {
+			t.Fatalf("active_call_room_ids was null/absent: %s", rec.Body.String())
+		}
+		return boot.ActiveCallRoomIDs
+	}
+
+	if got := readIDs(); !slices.Equal(got, []string{rActive.ID}) {
+		t.Fatalf("active_call_room_ids = %v, want [%s]", got, rActive.ID)
+	}
+
+	if err := rawSt.Chat().EndCallSession(ctx, store.DefaultTenantID, "call_boot_1", time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if got := readIDs(); len(got) != 0 {
+		t.Fatalf("active_call_room_ids after end = %v, want []", got)
 	}
 }
 

@@ -94,6 +94,12 @@ type Store interface {
 	Close() error
 }
 
+// E2EEDeviceRef identifies one device belonging to a user.
+type E2EEDeviceRef struct {
+	UserID   string
+	DeviceID string
+}
+
 // E2EEStore is the end-to-end encryption key server: public device keys, claim-once one-time
 // keys and the to-device mailbox. It holds no private key and no plaintext.
 type E2EEStore interface {
@@ -101,6 +107,9 @@ type E2EEStore interface {
 	// when the device exists with other keys or in another tenant.
 	UpsertDevice(ctx context.Context, d *E2EEDevice) error
 	GetDevice(ctx context.Context, userID, deviceID string) (*E2EEDevice, error)
+	// GetDevices loads the named devices belonging to tenantID in a single query; unknown or
+	// cross-tenant devices are omitted.
+	GetDevices(ctx context.Context, tenantID string, refs []E2EEDeviceRef) (map[E2EEDeviceRef]*E2EEDevice, error)
 	// ListDevices returns userIDs' devices in tenantID only.
 	ListDevices(ctx context.Context, tenantID string, userIDs []string) ([]E2EEDevice, error)
 	// DeleteDevice removes the device with its one-time keys and mail. ErrNotFound if absent.
@@ -577,6 +586,9 @@ type ChatStore interface {
 	ListUserRoomIDs(ctx context.Context, tenantID, userID string) ([]string, error)
 	// SharesRoom reports whether users a and b are both members of some room of tenantID.
 	SharesRoom(ctx context.Context, tenantID, a, b string) (bool, error)
+	// SharesRoomWithUsers reports which users in otherUserIDs share at least one room of
+	// tenantID with userID.
+	SharesRoomWithUsers(ctx context.Context, tenantID, userID string, otherUserIDs []string) (map[string]bool, error)
 	UpdateRoom(ctx context.Context, tenantID, roomID, name, topic string) (*Room, error)
 	CloseRoom(ctx context.Context, tenantID, roomID string) (*Room, error)
 
@@ -711,6 +723,9 @@ type ChatStore interface {
 	// CreateOwnedCallSession atomically creates the call and admits its first seat.
 	CreateOwnedCallSession(ctx context.Context, cs *CallSession, seat CallSeat) error
 	GetActiveCallSession(ctx context.Context, tenantID, roomID string) (*CallSession, error)
+	// ListActiveCallRoomIDs returns the subset of roomIDs in tenantID that currently have an
+	// active (ended_at IS NULL) call session.
+	ListActiveCallRoomIDs(ctx context.Context, tenantID string, roomIDs []string) ([]string, error)
 	UpdateCallSession(ctx context.Context, cs *CallSession) error
 	EndCallSession(ctx context.Context, tenantID, callID string, endedAt int64) error
 
