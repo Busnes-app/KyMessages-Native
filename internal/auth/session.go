@@ -273,6 +273,10 @@ const AgentTokenPrefix = "kybot_"
 // AgentSessionPrefix tags synthetic Session.TokenHash values returned for authenticated bots.
 const AgentSessionPrefix = "agent:"
 
+type sessionWithUserGetter interface {
+	GetSessionWithUser(ctx context.Context, tokenHash string) (*store.Session, *store.User, error)
+}
+
 // AuthenticateRequest extracts the session token from cookie or Authorization header and returns the user.
 func (sm *SessionManager) AuthenticateRequest(r *http.Request) (*store.User, *store.Session, error) {
 	var rawToken string
@@ -305,14 +309,23 @@ func (sm *SessionManager) AuthenticateRequest(r *http.Request) (*store.User, *st
 	}
 
 	tokenHash := crypto.SHA256Hex([]byte(rawToken))
-	sess, err := sm.store.Sessions().GetSession(r.Context(), tokenHash)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	user, err := sm.store.Users().GetUserByID(r.Context(), sess.UserID)
-	if err != nil {
-		return nil, nil, err
+	var sess *store.Session
+	var user *store.User
+	var err error
+	if joined, ok := sm.store.Sessions().(sessionWithUserGetter); ok {
+		sess, user, err = joined.GetSessionWithUser(r.Context(), tokenHash)
+		if err != nil {
+			return nil, nil, err
+		}
+	} else {
+		sess, err = sm.store.Sessions().GetSession(r.Context(), tokenHash)
+		if err != nil {
+			return nil, nil, err
+		}
+		user, err = sm.store.Users().GetUserByID(r.Context(), sess.UserID)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	allowed, ownershipErr := sm.store.InstallerUserAllowed(r.Context(), user)
 	if ownershipErr != nil || !allowed || user.Status != "active" {
@@ -320,10 +333,12 @@ func (sm *SessionManager) AuthenticateRequest(r *http.Request) (*store.User, *st
 		return nil, nil, store.ErrSessionRevoked
 	}
 
-	// The password transaction may revoke the session between the two reads.
-	// Recheck after loading the user so an old session cannot inherit a cleared flag.
-	if _, err := sm.store.Sessions().GetSession(r.Context(), tokenHash); err != nil {
-		return nil, nil, err
+	// The local password-change transaction may revoke the session between reads.
+	// Recheck after loading a local user so an old session cannot inherit a cleared flag.
+	if user.SSOProvider == "local" {
+		if _, err := sm.store.Sessions().GetSession(r.Context(), tokenHash); err != nil {
+			return nil, nil, err
+		}
 	}
 
 	// The session is kept: tenancy sync revokes it, and a lookup error must not sign anyone out.
@@ -407,17 +422,20 @@ func (sm *SessionManager) AuthenticateRequest(r *http.Request) (*store.User, *st
 		return user, sess, nil
 	}
 	if sess.IdleTTL > 0 {
-		newExpires := now.Add(sess.IdleTTL)
-		if !sess.HardExpiresAt.IsZero() && newExpires.After(sess.HardExpiresAt) {
-			newExpires = sess.HardExpiresAt
-		}
-		if newExpires.After(sess.ExpiresAt) {
-			if err := sm.store.Sessions().TouchSession(r.Context(), tokenHash, newExpires, now); err != nil {
-				return nil, nil, err
+		touchInterval := min(5*time.Minute, sess.IdleTTL/4)
+		if sess.LastActiveAt == nil || now.Sub(*sess.LastActiveAt) >= touchInterval {
+			newExpires := now.Add(sess.IdleTTL)
+			if !sess.HardExpiresAt.IsZero() && newExpires.After(sess.HardExpiresAt) {
+				newExpires = sess.HardExpiresAt
 			}
-			sess.ExpiresAt = newExpires
-			t := now
-			sess.LastActiveAt = &t
+			if newExpires.After(sess.ExpiresAt) {
+				if err := sm.store.Sessions().TouchSession(r.Context(), tokenHash, newExpires, now); err != nil {
+					return nil, nil, err
+				}
+				sess.ExpiresAt = newExpires
+				t := now
+				sess.LastActiveAt = &t
+			}
 		}
 	}
 	return user, sess, nil
