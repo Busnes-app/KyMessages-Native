@@ -222,6 +222,16 @@ func TestRetainedVersionIsErasedAndPurged(t *testing.T) {
 	if err := s.Chat().PurgeTenantRows(ctx, retainedOrg); err != nil {
 		t.Fatal(err)
 	}
+	// The charge outlives the row purge until the prefix delete is confirmed.
+	if v, err := s.Chat().RetainedAttachmentVersions(ctx, retainedOrg, other.ID); err != nil || len(v) != 1 {
+		t.Fatalf("row purge dropped a retained charge before its objects went: %+v %v", v, err)
+	}
+	if err := s.Chat().MarkTenantPurged(ctx, retainedOrg); !errors.Is(err, ErrObjectCleanupPending) {
+		t.Fatalf("purge marked done with a retained charge: %v", err)
+	}
+	if err := s.Chat().FinishTenantObjects(ctx, retainedOrg); err != nil {
+		t.Fatal(err)
+	}
 	if v, err := s.Chat().RetainedAttachmentVersions(ctx, retainedOrg, other.ID); err != nil || len(v) != 0 {
 		t.Fatalf("purge kept a retained charge: %+v %v", v, err)
 	}

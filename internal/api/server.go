@@ -297,7 +297,11 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 			err = errors.New("object storage needs the database")
 		}
 		if err == nil {
-			blobStore, err = blobs.NewS3Store(client, obj.Prefix, obj.SealKey, cellOf, filepath.Join(attDir, ".s3-scratch"), cfg.Attachments.MaxUploadBytes)
+			var opts []blobs.S3Option
+			if obj.LifecycleErasure {
+				opts = append(opts, blobs.WithLifecycleErasure())
+			}
+			blobStore, err = blobs.NewS3Store(client, obj.Prefix, obj.SealKey, cellOf, filepath.Join(attDir, ".s3-scratch"), cfg.Attachments.MaxUploadBytes, opts...)
 		}
 		if err != nil {
 			blobsErr = err

@@ -668,6 +668,9 @@ type ChatStore interface {
 	MissingTenantIDs(ctx context.Context) ([]string, error)
 	ActiveTenantIDs(ctx context.Context) ([]string, error)
 	DeletedUnpurgedTenants(ctx context.Context) ([]string, error)
+	DuePurgeTenants(ctx context.Context, now time.Time) ([]string, error)
+	DeferTenantPurge(ctx context.Context, tenantID string, until time.Time) error
+	FinishTenantObjects(ctx context.Context, tenantID string) error
 	PendingTenantRevocations(ctx context.Context) ([]string, error)
 	CompleteTenantRevocation(ctx context.Context, tenantID string) error
 	MarkTenantMissing(ctx context.Context, tenantID string, nowMs int64) (bool, error)
@@ -688,6 +691,7 @@ type ChatStore interface {
 	QueueLateUploadCleanup(ctx context.Context, tenantID, key string) error
 	DuePendingBlobDeletes(ctx context.Context, limit int, now time.Time, lease time.Duration) ([]BlobRef, error)
 	ClearPendingBlobDeletes(ctx context.Context, refs []BlobRef) error
+	DeferPendingBlobDeletes(ctx context.Context, refs []BlobRef, until time.Time) error
 	// DueRetainedVersions lists retained versions eligible for an expiry check (hosted TTL);
 	// RecordRetainedVersionChecks releases the ones the bucket confirmed gone and stamps the rest.
 	DueRetainedVersions(ctx context.Context, cutoff, checkedBefore time.Time, limit int) ([]RetainedVersionRef, error)

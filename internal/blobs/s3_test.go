@@ -39,6 +39,10 @@ type versionedBucket struct {
 	nullVersion bool // versioning suspended: every write answers version "null"
 	corrupt     bool
 	substitute  map[string]string // GET of key serves another key
+	// denyVersionDelete answers 403 to a version-specific DELETE, as the hosted app key's
+	// policy does; versionDeletes counts those requests either way.
+	denyVersionDelete bool
+	versionDeletes    int
 }
 
 func (b *versionedBucket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -121,6 +125,11 @@ func (b *versionedBucket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodDelete:
 		vs := b.keys[key]
 		if want := q.Get("versionId"); want != "" {
+			b.versionDeletes++
+			if b.denyVersionDelete {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
 			for i, v := range vs {
 				if v.id == want {
 					b.keys[key] = append(vs[:i:i], vs[i+1:]...)

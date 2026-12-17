@@ -155,3 +155,15 @@ func TestHostedBuildRetainedVersionTTL(t *testing.T) {
 		t.Fatalf("hosted override: %v", err)
 	}
 }
+
+// The hosted app key may not delete a version, so the hosted build erases by lifecycle unless
+// told otherwise.
+func TestHostedBuildLifecycleErasure(t *testing.T) {
+	completeMultiEnv(t)
+	t.Setenv("KY_KYIDENTITY_ISSUER", "https://id.krotri.app")
+	t.Setenv("KY_ATTACHMENTS_S3_ERASURE", "")
+	cfg, err := config.LoadFromEnv()
+	if err != nil || !cfg.Attachments.ObjectStore.LifecycleErasure {
+		t.Fatalf("hosted default: %v", err)
+	}
+}

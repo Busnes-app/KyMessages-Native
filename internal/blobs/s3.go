@@ -36,6 +36,8 @@ type S3Store struct {
 	cellOf   CellFunc
 	scratch  string
 	maxBytes int64
+	// lifecycle: erase by delete markers and the bucket's lifecycle rule (WithLifecycleErasure).
+	lifecycle bool
 }
 
 var _ Backend = (*S3Store)(nil)
@@ -47,7 +49,7 @@ type CellFunc func(ctx context.Context, tenantID string) (string, error)
 // NewS3Store needs the app's key prefix, a 32-byte seal key that never goes in the bucket,
 // the org's cell (cellOf), and a private local scratch directory for staging uploads and
 // verified downloads.
-func NewS3Store(client *s3.Client, app string, sealKey []byte, cellOf CellFunc, scratch string, maxBytes int64) (*S3Store, error) {
+func NewS3Store(client *s3.Client, app string, sealKey []byte, cellOf CellFunc, scratch string, maxBytes int64, opts ...S3Option) (*S3Store, error) {
 	if client == nil || !config.ValidAppPrefix(app) || cellOf == nil || maxBytes <= 0 || maxBytes > config.MaxAllowedUploadBytes {
 		return nil, errors.New("blobs: invalid object store configuration")
 	}
@@ -58,7 +60,11 @@ func NewS3Store(client *s3.Client, app string, sealKey []byte, cellOf CellFunc, 
 	if _, err := NewStore(scratch); err != nil {
 		return nil, err
 	}
-	return &S3Store{client: client, app: app, sealer: sealer, cellOf: cellOf, scratch: scratch, maxBytes: maxBytes}, nil
+	o := &S3Store{client: client, app: app, sealer: sealer, cellOf: cellOf, scratch: scratch, maxBytes: maxBytes}
+	for _, opt := range opts {
+		opt(o)
+	}
+	return o, nil
 }
 
 func (o *S3Store) objectPath(ctx context.Context, tenantID, key string) (string, error) {
@@ -129,7 +135,9 @@ func (o *S3Store) Put(tenantID, key string, r io.Reader, maxBytes int64, opts Pu
 	}
 	if err != nil {
 		if !errors.Is(err, s3.ErrAlreadyExists) {
-			if eraseErr := o.Erase(tenantID, key); eraseErr != nil {
+			// Under lifecycle erasure this hides the object; the upload's queued intent keeps
+			// the key pending until the bucket has removed it.
+			if eraseErr := o.Erase(tenantID, key); eraseErr != nil && !errors.Is(eraseErr, ErrErasurePending) {
 				log.Printf("[ATTACHMENTS] object %s may be orphaned after a failed write: %v", key, eraseErr)
 			}
 		}
@@ -219,7 +227,9 @@ func (o *S3Store) Hide(ctx context.Context, tenantID, key string) error {
 	return err
 }
 
-// Erase removes every version and delete marker of one object (erasure, purge, rollback).
+// Erase removes every version and delete marker of one object (erasure, purge, rollback). Under
+// lifecycle erasure it instead hides the object and returns ErrErasurePending until no data
+// version is left.
 func (o *S3Store) Erase(tenantID, key string) error {
 	return o.EraseContext(context.Background(), tenantID, key)
 }
@@ -231,6 +241,9 @@ func (o *S3Store) EraseContext(ctx context.Context, tenantID, key string) error 
 	object, err := o.objectPath(ctx, tenantID, key)
 	if err != nil {
 		return err
+	}
+	if o.lifecycle {
+		return o.lifecycleErase(ctx, object)
 	}
 	return o.client.DeleteAllVersions(ctx, object)
 }
@@ -303,14 +316,23 @@ func (o *S3Store) VersionState(ctx context.Context, tenantID, key, versionID str
 	return VersionState{}, errors.New("blobs: version listing too long")
 }
 
-// DeletePrefix removes every version of every object of one org, orphans included.
+// DeletePrefix removes every version of every object of one org, orphans included. Under
+// lifecycle erasure it hides every current object under the org's prefix and returns
+// ErrErasurePending until a listing shows no data version left.
 func (o *S3Store) DeletePrefix(tenantID string) error {
-	prefix, err := o.orgPrefix(context.Background(), tenantID)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	defer cancel()
+	prefix, err := o.orgPrefix(ctx, tenantID)
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
-	defer cancel()
+	if o.lifecycle {
+		data, err := o.hideUnder(ctx, prefix, false)
+		if err == nil && data > 0 {
+			err = ErrErasurePending
+		}
+		return err
+	}
 	return o.client.DeletePrefix(ctx, prefix)
 }
 

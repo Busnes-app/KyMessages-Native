@@ -373,7 +373,11 @@ func (s *Server) eraseQueued(ctx context.Context, refs []store.BlobRef) {
 	var done []store.BlobRef
 	for _, ref := range refs {
 		if err := s.blobs.Erase(ref.TenantID, ref.Key); err != nil {
-			// An invalid address cannot establish absence: it stays queued like a failure.
+			// Hidden and awaiting the bucket's lifecycle, an invalid address, or a failure: it
+			// stays queued for the sweep, which confirms the removal.
+			if errors.Is(err, blobs.ErrErasurePending) {
+				continue
+			}
 			log.Printf("[ATTACHMENTS] blob %s not erased yet (queued for the sweep): %v", ref.Key, err)
 			continue
 		}
@@ -583,9 +587,9 @@ func (s *Server) SweepOrphanAttachments(ctx context.Context, now time.Time) (int
 	}
 	// Every mode: staged removals and abandoned uploads that failed to erase, and (multi) erasures.
 	drained, err := s.drainPendingBlobDeletes(ctx, now)
-	if err != nil || drained.incomplete() > 0 {
-		log.Printf("[ATTACHMENTS] queued blob deletes: erased=%d; incomplete invalid=%d failed=%d unstarted=%d unrecorded=%d (retried next sweep) %v",
-			drained.Erased, drained.Invalid, drained.Failed, drained.Unstarted, drained.Unrecorded, errOrEmpty(err))
+	if err != nil || drained.incomplete() > 0 || drained.Pending > 0 {
+		log.Printf("[ATTACHMENTS] queued blob deletes: erased=%d pending_lifecycle=%d; incomplete invalid=%d failed=%d unstarted=%d unrecorded=%d (retried next sweep) %v",
+			drained.Erased, drained.Pending, drained.Invalid, drained.Failed, drained.Unstarted, drained.Unrecorded, errOrEmpty(err))
 	}
 	s.blobs.SweepStaleTemps(time.Hour)
 	return deleted, nil
@@ -674,9 +678,14 @@ func (s *Server) eraseUser(ctx context.Context, user *store.User, revoke func(co
 	return s.store.Chat().ClearPendingBlobDeletes(ctx, append(erased, erasedLate...))
 }
 
+// erasureRecheckEvery spaces re-checks of an object hidden under lifecycle erasure: the bucket
+// removes it 35 days after the hide, so checking more often only costs listings.
+const erasureRecheckEvery = 6 * time.Hour
+
 // drainRun counts one drain of the blob-delete queue.
 type drainRun struct {
 	Erased     int // erased, and the clear committed
+	Pending    int // hidden, data versions left for the bucket's lifecycle: rechecked later
 	Invalid    int // the stored address is invalid: kept queued, since absence is not established
 	Failed     int // Erase failed or ran out of time: kept queued
 	Unstarted  int // left for the next run because the run's context ended
@@ -704,21 +713,31 @@ func (s *Server) drainPendingBlobDeletes(ctx context.Context, now time.Time) (dr
 	if err != nil || len(refs) == 0 || s.blobs == nil {
 		return run, err
 	}
-	var done []store.BlobRef
+	var done, waiting []store.BlobRef
 	var failed []error
 	flush := func() {
-		if len(done) == 0 {
+		if len(done)+len(waiting) == 0 {
 			return
 		}
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sweepCheckpointTimeout)
 		defer cancel()
-		if err := s.store.Chat().ClearPendingBlobDeletes(cctx, done); err != nil {
-			run.Unrecorded += len(done)
-			failed = append(failed, err)
-		} else {
-			run.Erased += len(done)
+		if len(done) > 0 {
+			if err := s.store.Chat().ClearPendingBlobDeletes(cctx, done); err != nil {
+				run.Unrecorded += len(done)
+				failed = append(failed, err)
+			} else {
+				run.Erased += len(done)
+			}
 		}
-		done = done[:0]
+		if len(waiting) > 0 {
+			if err := s.store.Chat().DeferPendingBlobDeletes(cctx, waiting, now.Add(erasureRecheckEvery)); err != nil {
+				run.Unrecorded += len(waiting)
+				failed = append(failed, err)
+			} else {
+				run.Pending += len(waiting)
+			}
+		}
+		done, waiting = done[:0], waiting[:0]
 	}
 	for i, ref := range refs {
 		if ctx.Err() != nil {
@@ -726,6 +745,11 @@ func (s *Server) drainPendingBlobDeletes(ctx context.Context, now time.Time) (dr
 			break
 		}
 		switch err := s.eraseWithin(ctx, ref); {
+		case errors.Is(err, blobs.ErrErasurePending):
+			waiting = append(waiting, ref)
+			if len(waiting) >= sweepCheckpointEvery {
+				flush()
+			}
 		case errors.Is(err, blobs.ErrInvalidKey):
 			run.Invalid++
 		case err != nil:
@@ -750,8 +774,9 @@ func (s *Server) eraseWithin(ctx context.Context, ref store.BlobRef) error {
 	return s.blobs.Erase(ref.TenantID, ref.Key)
 }
 
-// deleteBlobs erases refs and returns the ones it erased. An invalid address is skipped (it
-// cannot establish absence, so its queued entry and charge stay); any other failure stops.
+// deleteBlobs erases refs and returns the ones it erased. A hidden object still awaiting the
+// bucket's lifecycle and an invalid address are skipped (neither establishes absence, so the
+// queued entry and charge stay); any other failure stops.
 func (s *Server) deleteBlobs(refs []store.BlobRef) ([]store.BlobRef, error) {
 	if s.blobs == nil {
 		return refs, nil
@@ -759,6 +784,9 @@ func (s *Server) deleteBlobs(refs []store.BlobRef) ([]store.BlobRef, error) {
 	erased := make([]store.BlobRef, 0, len(refs))
 	for _, ref := range refs {
 		err := s.blobs.Erase(ref.TenantID, ref.Key)
+		if errors.Is(err, blobs.ErrErasurePending) {
+			continue // hidden; stays queued until the bucket's lifecycle has removed it
+		}
 		if errors.Is(err, blobs.ErrInvalidKey) {
 			log.Printf("[ATTACHMENTS] queued blob has an invalid address; kept queued")
 			continue
@@ -780,7 +808,7 @@ func (s *Server) PurgeDeletedOrgs(ctx context.Context, held func() bool) error {
 		return nil
 	}
 	chat := s.store.Chat()
-	ids, err := chat.DeletedUnpurgedTenants(ctx)
+	ids, err := chat.DuePurgeTenants(ctx, time.Now())
 	if err != nil {
 		return err
 	}
@@ -803,9 +831,11 @@ func (s *Server) PurgeDeletedOrgs(ctx context.Context, held func() bool) error {
 			if len(refs) == 0 {
 				break
 			}
+			// The prefix step below confirms every object gone, so a hidden object awaiting the
+			// lifecycle, or a key no object can be stored under, does not stop the batch.
 			if s.blobs != nil {
 				for _, ref := range refs {
-					if err := s.blobs.Erase(ref.TenantID, ref.Key); err != nil && !errors.Is(err, blobs.ErrInvalidKey) {
+					if err := s.blobs.Erase(ref.TenantID, ref.Key); err != nil && !errors.Is(err, blobs.ErrInvalidKey) && !errors.Is(err, blobs.ErrErasurePending) {
 						return err
 					}
 				}
@@ -818,14 +848,33 @@ func (s *Server) PurgeDeletedOrgs(ctx context.Context, held func() bool) error {
 			return nil
 		}
 		// Rows first (under the upload commit's lock, so no commit lands after), then the whole
-		// prefix, which also takes any blob an in-flight upload wrote, then the purged mark.
+		// prefix, which also takes any blob an in-flight upload wrote. Retained charges and queued
+		// deletes go only once the prefix is confirmed empty, then the purged mark. Under
+		// lifecycle erasure the prefix is hidden and rechecked until the bucket has removed it.
 		if err := chat.PurgeTenantRows(ctx, id); err != nil {
 			return err
 		}
 		if s.blobs != nil {
-			if err := s.blobs.DeletePrefix(id); err != nil && !errors.Is(err, blobs.ErrInvalidKey) {
+			switch err := s.blobs.DeletePrefix(id); {
+			case errors.Is(err, blobs.ErrErasurePending):
+				if err := chat.DeferTenantPurge(ctx, id, time.Now().Add(erasureRecheckEvery)); err != nil {
+					return err
+				}
+				log.Printf("[TENANCY] org purge waiting for the bucket's lifecycle (rechecked in %s)", erasureRecheckEvery)
+				continue
+			case errors.Is(err, blobs.ErrInvalidKey):
+				// No address for the org's objects: their absence cannot be established.
+				if err := chat.DeferTenantPurge(ctx, id, time.Now().Add(erasureRecheckEvery)); err != nil {
+					return err
+				}
+				log.Printf("[TENANCY] org purge incomplete: the org's object address is invalid (rechecked in %s)", erasureRecheckEvery)
+				continue
+			case err != nil:
 				return err
 			}
+		}
+		if err := chat.FinishTenantObjects(ctx, id); err != nil {
+			return err
 		}
 		if s.calls != nil {
 			if err := s.calls.DrainCleanup(ctx, id, ""); err != nil {

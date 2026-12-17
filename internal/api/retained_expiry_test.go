@@ -38,6 +38,10 @@ type hostedBucket struct {
 	slow      string
 	afterRead func(key string, st blobs.VersionState)
 	reads     map[string]int
+	// lifecycleMode makes Erase and DeletePrefix follow the hosted erasure contract (hide, then
+	// pending until lifecycle() removed the data); badPrefix makes DeletePrefix see no address.
+	lifecycleMode bool
+	badPrefix     bool
 }
 
 func (b *hostedBucket) addVersion(key string) string {
@@ -78,12 +82,62 @@ func (b *hostedBucket) Hide(ctx context.Context, _, key string) error {
 	return nil
 }
 
-// Erase is a permanent version delete, which the hosted app key may not do.
-func (b *hostedBucket) Erase(string, string) error {
+// Erase is a permanent version delete, which the hosted app key may not do. In lifecycleMode it
+// is S3Store's hosted contract instead: hide what is current, pending while data is left.
+func (b *hostedBucket) Erase(_, key string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.erases++
-	return errors.New("s3: DELETE failed (HTTP 403)")
+	if !b.lifecycleMode {
+		return errors.New("s3: DELETE failed (HTTP 403)")
+	}
+	return b.hideLocked(key)
+}
+
+func (b *hostedBucket) hideLocked(key string) error {
+	h := b.versions[key]
+	data := 0
+	for _, v := range h {
+		if !v.marker {
+			data++
+		}
+	}
+	if data == 0 {
+		return nil
+	}
+	if !h[len(h)-1].marker {
+		b.deletes++
+		b.next++
+		b.versions[key] = append(h, fakeVersion{id: fmt.Sprintf("m%d", b.next), marker: true})
+	}
+	return blobs.ErrErasurePending
+}
+
+// DeletePrefix is the org purge's prefix delete (one org per fixture).
+func (b *hostedBucket) DeletePrefix(string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.badPrefix {
+		return blobs.ErrInvalidKey
+	}
+	if !b.lifecycleMode {
+		return errors.New("s3: DELETE failed (HTTP 403)")
+	}
+	var pending error
+	for key := range b.versions {
+		if err := b.hideLocked(key); err != nil {
+			pending = err
+		}
+	}
+	return pending
+}
+
+// current reports whether key has a data version that is current.
+func (b *hostedBucket) current(key string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	h := b.versions[key]
+	return len(h) > 0 && !h[len(h)-1].marker
 }
 
 func (b *hostedBucket) VersionState(ctx context.Context, _ string, key, versionID string) (blobs.VersionState, error) {

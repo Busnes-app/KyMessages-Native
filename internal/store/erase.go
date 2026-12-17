@@ -334,6 +334,30 @@ func (c *chatStore) DuePendingBlobDeletes(ctx context.Context, limit int, at tim
 	return out, tx.Commit()
 }
 
+// DeferPendingBlobDeletes makes queued deletes due again only at until: their objects are hidden
+// and wait for the bucket's lifecycle (lifecycle erasure). Each entry keeps its owner, so an
+// erasure's entry still blocks that erasure's completion and a swept entry keeps its claim.
+func (c *chatStore) DeferPendingBlobDeletes(ctx context.Context, refs []BlobRef, until time.Time) error {
+	if len(refs) == 0 {
+		return nil
+	}
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, r := range refs {
+		q, args := `UPDATE pending_blob_deletes SET not_before = ? WHERE tenant_id = ? AND blob_key = ? AND user_id <> '' AND user_id NOT LIKE ?`, []any{until.UnixMilli(), r.TenantID, r.Key, blobDeleteClaimed + "%"}
+		if r.sweepClaim != "" {
+			q, args = `UPDATE pending_blob_deletes SET not_before = ? WHERE tenant_id = ? AND blob_key = ? AND user_id = ?`, []any{until.UnixMilli(), r.TenantID, r.Key, r.sweepClaim}
+		}
+		if _, err := tx.ExecContext(ctx, c.store.rebind(q), args...); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 // PendingBlobDeletes lists up to limit queued blob deletes, a random sample of them.
 func (c *chatStore) PendingBlobDeletes(ctx context.Context, limit int) ([]BlobRef, error) {
 	rows, err := c.store.db.QueryContext(ctx, c.store.rebind(`SELECT tenant_id, blob_key FROM pending_blob_deletes ORDER BY random() LIMIT ?`), limit)

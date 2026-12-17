@@ -173,6 +173,9 @@ type ObjectStoreConfig struct {
 	S3      s3.Config
 	SealKey []byte
 	Prefix  string // KY_ATTACHMENTS_S3_PREFIX: every object key is under it
+	// LifecycleErasure is KY_ATTACHMENTS_S3_ERASURE=lifecycle: erase by delete markers and the
+	// bucket's lifecycle rule, never a version delete (the hosted bucket policy denies it).
+	LifecycleErasure bool
 }
 
 func (ObjectStoreConfig) String() string   { return "config.ObjectStoreConfig" }
@@ -956,7 +959,7 @@ func retainedVersionTTLFromEnv(objectStore bool) (time.Duration, error) {
 // so a single-mode server can never move off its disk store by accident. Errors name the
 // variable, never its value.
 func objectStoreFromEnv(multi bool) (*ObjectStoreConfig, error) {
-	names := []string{"ENDPOINT", "REGION", "BUCKET", "ACCESS_KEY", "ACCESS_KEY_FILE", "SECRET", "SECRET_FILE", "SEAL_KEY_FILE", "PREFIX"}
+	names := []string{"ENDPOINT", "REGION", "BUCKET", "ACCESS_KEY", "ACCESS_KEY_FILE", "SECRET", "SECRET_FILE", "SEAL_KEY_FILE", "PREFIX", "ERASURE"}
 	set := false
 	for _, n := range names {
 		set = set || strings.TrimSpace(os.Getenv("KY_ATTACHMENTS_S3_"+n)) != ""
@@ -1019,5 +1022,18 @@ func objectStoreFromEnv(multi bool) (*ObjectStoreConfig, error) {
 	if !ValidAppPrefix(prefix) {
 		return nil, errors.New("KY_ATTACHMENTS_S3_PREFIX must be one key segment: lowercase letters, digits, '.', '_' or '-', no slash and no '..'")
 	}
-	return &ObjectStoreConfig{S3: cfg, SealKey: sealKey, Prefix: prefix}, nil
+	// Erasure: "delete" removes every version at once; "lifecycle" hides and waits for the bucket's
+	// lifecycle rule. Unset is "lifecycle" in the hosted build, whose app key may not delete a
+	// version, and "delete" everywhere else.
+	lifecycle := HostedBuild
+	switch strings.TrimSpace(os.Getenv("KY_ATTACHMENTS_S3_ERASURE")) {
+	case "":
+	case "delete":
+		lifecycle = false
+	case "lifecycle":
+		lifecycle = true
+	default:
+		return nil, errors.New("KY_ATTACHMENTS_S3_ERASURE must be delete or lifecycle")
+	}
+	return &ObjectStoreConfig{S3: cfg, SealKey: sealKey, Prefix: prefix, LifecycleErasure: lifecycle}, nil
 }

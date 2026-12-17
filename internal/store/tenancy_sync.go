@@ -81,6 +81,18 @@ func (c *chatStore) DeletedUnpurgedTenants(ctx context.Context) ([]string, error
 	return c.ids(ctx, `SELECT id FROM tenants WHERE status = 'deleted' AND purged_at IS NULL AND id <> ? AND id NOT IN (SELECT value FROM server_settings WHERE key = ? AND value <> '') ORDER BY id`, DefaultTenantID, TenancyStaffOrgSettingKey)
 }
 
+// DuePurgeTenants lists deleted, unpurged orgs whose next purge check is due at now.
+func (c *chatStore) DuePurgeTenants(ctx context.Context, now time.Time) ([]string, error) {
+	return c.ids(ctx, `SELECT id FROM tenants WHERE status = 'deleted' AND purged_at IS NULL AND purge_check_after <= ? AND id <> ? AND id NOT IN (SELECT value FROM server_settings WHERE key = ? AND value <> '') ORDER BY id`, now.UnixMilli(), DefaultTenantID, TenancyStaffOrgSettingKey)
+}
+
+// DeferTenantPurge postpones a deleted org's next purge check (its objects still await the
+// bucket's lifecycle, or its address could not be resolved).
+func (c *chatStore) DeferTenantPurge(ctx context.Context, tenantID string, until time.Time) error {
+	_, err := c.store.db.ExecContext(ctx, c.store.rebind(`UPDATE tenants SET purge_check_after = ? WHERE id = ? AND status = 'deleted' AND purged_at IS NULL`), until.UnixMilli(), tenantID)
+	return err
+}
+
 func (c *chatStore) ids(ctx context.Context, q string, args ...any) ([]string, error) {
 	rows, err := c.store.db.QueryContext(ctx, c.store.rebind(q), args...)
 	if err != nil {
@@ -218,10 +230,8 @@ func (c *chatStore) PurgeTenantRows(ctx context.Context, tenantID string) error 
 		}
 		return err
 	}
-	// The prefix delete that follows removes every version these rows charged.
-	if _, err := tx.ExecContext(ctx, c.store.rebind(`DELETE FROM retained_attachment_versions WHERE tenant_id = ?`), tenantID); err != nil {
-		return err
-	}
+	// Retained charges and queued blob deletes stay until the prefix delete that follows has
+	// confirmed every object gone (FinishTenantObjects).
 	if err := queueCallSeatsTx(ctx, c.store, tx, `call_seats.tenant_id=?`, tenantID); err != nil {
 		return err
 	}
@@ -260,11 +270,44 @@ func (c *chatStore) PurgeTenantRows(ctx context.Context, tenantID string) error 
 		// Sessions, MFA challenges, presence and push subscriptions cascade from users.
 		{`DELETE FROM users WHERE org_id = ?`, []any{tenantID}},
 		{`DELETE FROM user_subjects WHERE org_id = ?`, []any{tenantID}},
-		{`DELETE FROM pending_blob_deletes WHERE tenant_id = ?`, []any{tenantID}},
 		{`DELETE FROM user_erasure_actors WHERE tenant_id = ?`, []any{tenantID}},
 		{`DELETE FROM user_erasure_state WHERE tenant_id = ?`, []any{tenantID}},
 	} {
 		if _, err := tx.ExecContext(ctx, c.store.rebind(s.q), s.args...); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// FinishTenantObjects drops a deleted org's retained charges and queued blob deletes once the
+// caller has confirmed its whole object prefix gone (DeletePrefix returned nil). Until then they
+// keep the org's stored bytes accounted for and its queued erasures retryable.
+func (c *chatStore) FinishTenantObjects(ctx context.Context, tenantID string) error {
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	protected, err := c.isProtectedTenant(ctx, tx, tenantID)
+	if err != nil {
+		return err
+	}
+	if protected {
+		return ErrForbidden
+	}
+	if err := c.lockAttachmentQuotaTx(ctx, tx, tenantID); err != nil {
+		return err
+	}
+	var one int
+	if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT 1 FROM tenants WHERE id = ? AND status = 'deleted' AND purged_at IS NULL`), tenantID).Scan(&one); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	for _, q := range []string{`DELETE FROM retained_attachment_versions WHERE tenant_id = ?`, `DELETE FROM pending_blob_deletes WHERE tenant_id = ?`} {
+		if _, err := tx.ExecContext(ctx, c.store.rebind(q), tenantID); err != nil {
 			return err
 		}
 	}
@@ -291,6 +334,13 @@ func (c *chatStore) MarkTenantPurged(ctx context.Context, tenantID string) error
 	}
 	if err := c.requireNoRetainedVersionsTx(ctx, tx, tenantID); err != nil {
 		return err
+	}
+	var queued int
+	if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT COUNT(*) FROM pending_blob_deletes WHERE tenant_id=?`), tenantID).Scan(&queued); err != nil {
+		return err
+	}
+	if queued != 0 {
+		return ErrObjectCleanupPending // FinishTenantObjects runs only after the prefix is confirmed empty
 	}
 	var pending int
 	if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT COUNT(*) FROM pending_call_evictions WHERE tenant_id=?`), tenantID).Scan(&pending); err != nil {

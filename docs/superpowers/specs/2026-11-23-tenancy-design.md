@@ -412,10 +412,21 @@ KyIdentity authentication, not a new local or derived session. Keep the member-f
 inactive until these checks and the normal tests/review/startup gates are implemented.
 
 A person's erasure and an org purge delete every version of each affected object immediately,
-and the same objects on a provider replica. Neither waits for retention. On hosted cells this
-needs a permanent version delete that hosted app keys are denied (ky-kubernetes
-`docs/HOSTED-BACKUPS.md` section 2), so hosted erasure is a separate open item, tracked apart
-from expiry. The local attachment
+and the same objects on a provider replica. Neither waits for retention, except on hosted cells.
+
+**Hosted erasure contract (built, owner launch blocker 16 Dec 2026).** Hosted app keys may write
+delete markers but never delete a version (ky-kubernetes `docs/HOSTED-BACKUPS.md` section 2), and
+the bucket's lifecycle rule removes a hidden version 35 days after it stops being current. With
+`KY_ATTACHMENTS_S3_ERASURE=lifecycle` (the `kyhosted` default) a person's erasure, an org purge,
+an upload rollback and staged-upload cleanup hide every current object at once, which stops it
+being served and starts the lifecycle clock, and keep the work pending in the durable delete queue
+(or, for an org, unpurged). Each pending item is re-checked by a version listing at most every 6
+hours. It is finished only when the listing shows no data version left, so a person's erasure is
+recorded complete (`sso.user_erased`) and an org marked purged only after the bucket has removed
+their data, about 35 days after the request. Retained charges and queued deletes stay until then.
+An org whose object address cannot be resolved is never marked purged. KyMessages acknowledges
+`user.erased` on acceptance; that answer does not claim the data is gone. Self-hosted and every
+other build keep `delete`, which removes every version immediately. The local attachment
 mirror remains off in multi mode.
 
 **Built (PR 6, startup still gated).** `blobs.S3Store` is the multi-mode backend when

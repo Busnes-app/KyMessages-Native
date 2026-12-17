@@ -195,10 +195,15 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
 - Migration 61 adds `tenants.missing_since` and `tenants.purged_at` (`tenancy_sync.go`). The org
   purge deletes a deleted org's attachments in batches (`PurgeAttachmentBatch`, the caller deletes
   the blobs, then `DeleteAttachmentRows`), then every other row child first (`PurgeTenantRows`,
-  under the upload commit's tenant lock), and after the caller deletes the org's blob prefix it
-  removes every per-person erasure workflow row (`user_subjects`, `pending_blob_deletes`,
-  `user_erasure_state`, `user_erasure_actors`) in the row transaction, then marks the org purged
-  (`MarkTenantPurged`, audited `tenancy.org_purged`). The `tenants` row stays
+  under the upload commit's tenant lock, including `user_subjects`, `user_erasure_state` and
+  `user_erasure_actors`). Retained charges and `pending_blob_deletes` stay until the caller has
+  confirmed the org's whole blob prefix gone; `FinishTenantObjects` then drops them, and only then
+  `MarkTenantPurged` (audited `tenancy.org_purged`), which refuses with `ErrObjectCleanupPending`
+  while either remains. Migration 83 (`tenant_purge_checks`) adds `tenants.purge_check_after`:
+  `DuePurgeTenants(now)` skips an org until then, and `DeferTenantPurge` sets it when the prefix
+  awaits the bucket's lifecycle or its address is invalid. `DeferPendingBlobDeletes(refs, until)`
+  makes queued deletes due again only at `until`, keeping each entry's owner (an erasure's person,
+  or a sweep's claim), so an erasure stays incomplete meanwhile. The `tenants` row stays
   as a tombstone. With `ActiveUploader`, a commit also needs its org active, so an upload in
   flight when its org is deleted commits nothing. `ApplyTenantLifecycle` clears `missing_since`.
   Room webhooks go by the `rooms` cascade (the E2EE build drops that table); a new table with
