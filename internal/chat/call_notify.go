@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -84,6 +85,14 @@ func (d *callNotifyDecoder) decode(payload string, now time.Time) (*Event, error
 		if !now.Before(p.expires) {
 			delete(d.pending, id)
 		}
+	}
+	// Fast path: non-fragment events never carry a "call_fragment" key, avoiding double JSON unmarshal.
+	if !strings.Contains(payload, `"call_fragment"`) {
+		var ev Event
+		if err := json.Unmarshal([]byte(payload), &ev); err != nil {
+			return nil, err
+		}
+		return &ev, nil
 	}
 	var envelope callNotifyEnvelope
 	if err := json.Unmarshal([]byte(payload), &envelope); err != nil {

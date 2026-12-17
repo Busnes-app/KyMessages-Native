@@ -3,6 +3,8 @@ package chat
 import (
 	"context"
 	"encoding/json"
+	"math/rand/v2"
+	"strings"
 	"sync"
 	"time"
 
@@ -10,11 +12,12 @@ import (
 )
 
 const (
-	clientSendBuffer   = 128
-	clientMaxReadBytes = 64 << 10 // 64 KiB max inbound control frame (WebRTC SDP + ICE)
-	clientWriteTimeout = 10 * time.Second
-	clientPingInterval = 25 * time.Second
-	typingMinInterval  = 2 * time.Second
+	clientSendBuffer      = 128
+	clientMaxReadBytes    = 64 << 10 // 64 KiB max inbound control frame (WebRTC SDP + ICE)
+	clientWriteTimeout    = 10 * time.Second
+	clientPingInterval    = 25 * time.Second
+	defaultResyncInterval = 5 * time.Minute
+	typingMinInterval     = 2 * time.Second
 )
 
 // CallFrameHandler handles inbound WebRTC signaling and call control frames from WS clients.
@@ -32,30 +35,37 @@ type Hub struct {
 	byUser  map[string]map[*Client]struct{}
 	byRoom  map[string]map[*Client]struct{}
 
-	// sessionValid, when set, is re-checked on every ping so a socket never outlives
-	// its session, whichever path revoked or expired it. An error skips that tick.
-	sessionValid   func(ctx context.Context, userID, sessionHash string) (bool, error)
-	callFrameHook  CallFrameHandler
-	disconnectHook DisconnectHandler
-	tenantRevoked  func(tenantID string)
-	callNoAnswer   func(noAnswer)
-	userRevoked    func(userID string)
+	// sessionValid, when set, is re-checked periodically in a background sweep so a socket
+	// never outlives its session, whichever path revoked or expired it. An error skips that tick.
+	sessionValid      func(ctx context.Context, userID, sessionHash string) (bool, error)
+	batchSessionValid func(ctx context.Context, sessions map[string]string) (map[string]bool, error)
+	callFrameHook     CallFrameHandler
+	disconnectHook    DisconnectHandler
+	tenantRevoked     func(tenantID string)
+	callNoAnswer      func(noAnswer)
+	userRevoked       func(userID string)
 	// guestValid, when set, reports whether a guest still holds a lobby session. It is checked
-	// when the socket registers and on every ping, as sessionValid is for members.
-	guestValid   func(guestID string) bool
-	pingInterval time.Duration
+	// when the socket registers and periodically in the background sweep.
+	guestValid     func(guestID string) bool
+	pingInterval   time.Duration
+	resyncInterval time.Duration
 
 	// guestFloor reports an admitted guest's history floor; messageSeq reads the seq of a
 	// message an event names without one. A guest socket sees only events above its floor.
 	guestFloor func(guestID string) (int64, bool)
 	messageSeq func(ctx context.Context, tenantID, roomID, messageID string) (int64, error)
 
-	// roomSource, when set, rebuilds each socket's rooms from the store after it registers
-	// and on every ping, so a membership change the bus never delivered (one made during
-	// connect, or while the Postgres listener reconnected) lasts one ping at most.
+	// roomSource, when set, rebuilds each socket's rooms from the store after it registers,
+	// on PostgresBus reconnect, and on a low-frequency safety sweep.
 	roomSource           func(ctx context.Context, tenantID, userID string) ([]string, error)
 	roomCalls            bool
 	roomCallDisconnected func(userID, roomID, sessionHash string)
+
+	sweepMu      sync.Mutex
+	sweepStarted bool
+	sweepClosed  bool
+	sweepStop    chan struct{}
+	sweepDone    chan struct{}
 }
 
 // Client represents one authenticated WebSocket connection (member or confined guest).
@@ -116,9 +126,16 @@ func (h *Hub) EnableRoomCalls(onDisconnect func(userID, roomID, sessionHash stri
 	h.roomCallDisconnected = onDisconnect
 }
 
-// SetSessionCheck registers the per-ping session check. Call it before serving connections.
+// SetSessionCheck registers the periodic session check. Call it before serving connections.
 func (h *Hub) SetSessionCheck(fn func(ctx context.Context, userID, sessionHash string) (bool, error)) {
 	h.sessionValid = fn
+}
+
+// SetBatchSessionCheck registers a batched session check used by the hub's background sweep
+// to validate active non-agent sessions in bulk before falling back to SetSessionCheck for
+// any session not confirmed valid. Call it before serving connections.
+func (h *Hub) SetBatchSessionCheck(fn func(ctx context.Context, sessions map[string]string) (map[string]bool, error)) {
+	h.batchSessionValid = fn
 }
 
 // SetCallFrameHandler registers the handler for inbound call.* WebSocket frames.
@@ -166,6 +183,11 @@ func (h *Hub) SetRoomSource(fn func(ctx context.Context, tenantID, userID string
 
 // Run starts consuming events from the EventBus and dispatching them until ctx is canceled.
 func (h *Hub) Run(ctx context.Context) error {
+	if pgBus, ok := h.bus.(*PostgresBus); ok {
+		pgBus.SetReconnectHandler(func() {
+			go h.resyncAll(ctx)
+		})
+	}
 	return h.bus.Run(ctx, h.Dispatch)
 }
 
@@ -257,6 +279,7 @@ func (h *Hub) Close() {
 	for _, c := range targets {
 		c.kick(websocket.StatusGoingAway, "server shutting down")
 	}
+	h.stopSweep()
 }
 
 // Stats returns live counts of connected clients, unique users, and subscribed rooms.
@@ -267,16 +290,14 @@ func (h *Hub) Stats() (clients, users, rooms int) {
 }
 
 // Dispatch delivers an EventBus event to all matching local WebSocket clients.
+// Marshaling is deferred until at least one local listener matches so multi-pod NOTIFY
+// fan-out avoids serializing events for rooms or users with no local sockets.
 func (h *Hub) Dispatch(ev Event) {
 	sessionHash := ev.SessionHash
 	ev.SessionHash = ""
-	raw, err := json.Marshal(ev)
-	if err != nil {
-		return
-	}
 
 	if h.roomCalls && (ev.Type == EventCallSignal || ev.Type == EventCallMigrate) {
-		h.dispatchRoomCall(ev, sessionHash, raw)
+		h.dispatchRoomCall(ev, sessionHash)
 		return
 	}
 	switch ev.Type {
@@ -302,7 +323,6 @@ func (h *Hub) Dispatch(ev Event) {
 		var only sessionRevoke
 		if len(ev.Data) > 0 {
 			_ = json.Unmarshal(ev.Data, &only)
-			raw, _ = json.Marshal(Event{Type: EventAuthRevoked, UserID: ev.UserID})
 		}
 		if only.Session == "" && h.userRevoked != nil {
 			go h.userRevoked(ev.UserID) // may call LiveKit; never block the bus
@@ -310,6 +330,15 @@ func (h *Hub) Dispatch(ev Event) {
 		h.mu.RLock()
 		targets := copyClients(h.byUser[ev.UserID])
 		h.mu.RUnlock()
+		if len(targets) == 0 {
+			return
+		}
+		var raw []byte
+		if len(ev.Data) > 0 {
+			raw, _ = json.Marshal(Event{Type: EventAuthRevoked, UserID: ev.UserID})
+		} else {
+			raw, _ = json.Marshal(ev)
+		}
 		for _, c := range targets {
 			if only.Session != "" && c.sessionHash != only.Session {
 				continue
@@ -325,10 +354,10 @@ func (h *Hub) Dispatch(ev Event) {
 			switch delta.Action {
 			case "added":
 				h.subscribeUserToRoom(delta.UserID, ev.RoomID)
-				h.broadcastRoom(ev, raw)
+				h.broadcastRoom(ev, false)
 				return
 			case "removed":
-				h.broadcastRoom(ev, raw)
+				h.broadcastRoom(ev, false)
 				h.unsubscribeUserFromRoom(delta.UserID, ev.RoomID)
 				return
 			}
@@ -345,34 +374,46 @@ func (h *Hub) Dispatch(ev Event) {
 				h.subscribeUserToRoom(ev.UserID, ev.RoomID)
 			}
 		}
-		h.broadcastUser(ev.UserID, raw)
+		h.broadcastUser(ev)
 		return
 	}
 	if ev.RoomID != "" {
-		h.broadcastRoom(ev, raw)
-		if h.roomCalls && (ev.Type == EventCallState || ev.Type == EventRoomClosed) {
-			h.mu.RLock()
-			targets := copyClients(h.byRoom[ev.RoomID])
-			h.mu.RUnlock()
-			for _, c := range targets {
-				if c.callRoomID == ev.RoomID {
-					c.enqueue(raw)
-				}
-			}
-		}
+		includeRoomCalls := h.roomCalls && (ev.Type == EventCallState || ev.Type == EventRoomClosed)
+		h.broadcastRoom(ev, includeRoomCalls)
 	}
 }
 
-func (h *Hub) broadcastRoom(ev Event, raw []byte) {
+func (h *Hub) broadcastRoom(ev Event, includeRoomCalls bool) {
 	h.mu.RLock()
 	targets := copyClients(h.byRoom[ev.RoomID])
 	h.mu.RUnlock()
+	if len(targets) == 0 {
+		return
+	}
+
+	var raw []byte
+	marshalOnce := func() ([]byte, bool) {
+		if raw != nil {
+			return raw, true
+		}
+		b, err := json.Marshal(ev)
+		if err != nil {
+			return nil, false
+		}
+		raw = b
+		return raw, true
+	}
 
 	gated := ev.Type == EventMessageNew || ev.Type == EventMessageEdit || ev.Type == EventMessageDelete || ev.Type == EventReactionSet
 	var seq int64
 	seqLoaded := false
 	for _, c := range targets {
 		if c.callRoomID != "" {
+			if includeRoomCalls && c.callRoomID == ev.RoomID {
+				if data, ok := marshalOnce(); ok {
+					c.enqueue(data)
+				}
+			}
 			continue
 		}
 		if gated && c.isGuest {
@@ -383,7 +424,9 @@ func (h *Hub) broadcastRoom(ev Event, raw []byte) {
 				continue
 			}
 		}
-		c.enqueue(raw)
+		if data, ok := marshalOnce(); ok {
+			c.enqueue(data)
+		}
 	}
 }
 
@@ -418,13 +461,23 @@ func (c *Client) mayRead(seq int64) bool {
 	return c.floorOK && seq > 0 && seq > c.floor
 }
 
-func (h *Hub) broadcastUser(userID string, raw []byte) {
+func (h *Hub) broadcastUser(ev Event) {
 	h.mu.RLock()
-	targets := copyClients(h.byUser[userID])
+	targets := copyClients(h.byUser[ev.UserID])
 	h.mu.RUnlock()
-
+	if len(targets) == 0 {
+		return
+	}
+	var raw []byte
 	for _, c := range targets {
 		if c.callRoomID == "" {
+			if raw == nil {
+				var err error
+				raw, err = json.Marshal(ev)
+				if err != nil {
+					return
+				}
+			}
 			c.enqueue(raw)
 		}
 	}
@@ -597,8 +650,21 @@ func (h *Hub) unsubscribeUserFromRoom(userID, roomID string) {
 	}
 }
 
+func roomsEqual(have, want map[string]struct{}) bool {
+	if len(have) != len(want) {
+		return false
+	}
+	for rid := range have {
+		if _, ok := want[rid]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // resync replaces c's rooms with the store's list. A membership event that lands while
-// the list is loading makes it stale, so it retries; after three races the next ping does.
+// the list is loading makes it stale, so it retries; after three races the next sweep does.
+// Unchanged rooms return under read locks without taking Hub.mu.Lock().
 // Guests have no store membership: the lobby admits them, so they are left alone.
 func (h *Hub) resync(ctx context.Context, c *Client) {
 	if h.roomSource == nil || c.isGuest {
@@ -606,12 +672,43 @@ func (h *Hub) resync(ctx context.Context, c *Client) {
 	}
 	for range 3 {
 		h.mu.RLock()
+		if _, live := h.clients[c]; !live {
+			h.mu.RUnlock()
+			return
+		}
 		seen := c.memberEvents
 		h.mu.RUnlock()
 		ids, err := h.roomSource(ctx, c.tenantID, c.userID)
 		if err != nil {
-			return // keep the current rooms; the next ping retries
+			return // keep the current rooms; the next sweep retries
 		}
+		want := make(map[string]struct{}, len(ids))
+		for _, rid := range ids {
+			if rid != "" && (c.callRoomID == "" || rid == c.callRoomID) {
+				want[rid] = struct{}{}
+			}
+		}
+		// Fast path: verify under read locks whether c's rooms already match want.
+		h.mu.RLock()
+		_, live := h.clients[c]
+		raced := c.memberEvents != seen
+		unchanged := false
+		if live && !raced {
+			c.roomsMu.RLock()
+			unchanged = roomsEqual(c.rooms, want)
+			c.roomsMu.RUnlock()
+		}
+		h.mu.RUnlock()
+		if !live {
+			return
+		}
+		if raced {
+			continue
+		}
+		if unchanged {
+			return
+		}
+
 		h.mu.Lock()
 		if _, live := h.clients[c]; !live {
 			h.mu.Unlock()
@@ -620,12 +717,6 @@ func (h *Hub) resync(ctx context.Context, c *Client) {
 		if c.memberEvents != seen {
 			h.mu.Unlock()
 			continue
-		}
-		want := make(map[string]struct{}, len(ids))
-		for _, rid := range ids {
-			if rid != "" && (c.callRoomID == "" || rid == c.callRoomID) {
-				want[rid] = struct{}{}
-			}
 		}
 		c.roomsMu.Lock()
 		for rid := range c.rooms {
@@ -650,6 +741,207 @@ func (h *Hub) resync(ctx context.Context, c *Client) {
 		c.roomsMu.Unlock()
 		h.mu.Unlock()
 		return
+	}
+}
+
+func (h *Hub) effectiveResyncInterval() time.Duration {
+	if h.resyncInterval > 0 {
+		return h.resyncInterval
+	}
+	if h.pingInterval > 0 && h.pingInterval < time.Second {
+		return h.pingInterval
+	}
+	return defaultResyncInterval
+}
+
+func (h *Hub) ensureSweep() {
+	if h.sessionValid == nil && h.batchSessionValid == nil && h.guestValid == nil && h.roomSource == nil {
+		return
+	}
+	h.sweepMu.Lock()
+	if h.sweepStarted || h.sweepClosed {
+		h.sweepMu.Unlock()
+		return
+	}
+	h.sweepStarted = true
+	h.sweepStop = make(chan struct{})
+	h.sweepDone = make(chan struct{})
+	h.sweepMu.Unlock()
+	go h.sweepLoop()
+}
+
+func (h *Hub) stopSweep() {
+	h.sweepMu.Lock()
+	if h.sweepClosed {
+		h.sweepMu.Unlock()
+		return
+	}
+	h.sweepClosed = true
+	started := h.sweepStarted
+	stop := h.sweepStop
+	done := h.sweepDone
+	h.sweepMu.Unlock()
+	if started {
+		close(stop)
+		<-done
+	}
+}
+
+func (h *Hub) sweepLoop() {
+	defer close(h.sweepDone)
+	sweepCtx, sweepCancel := context.WithCancel(context.Background())
+	defer sweepCancel()
+	go func() {
+		<-h.sweepStop
+		sweepCancel()
+	}()
+
+	sessionInterval := h.pingInterval
+	if sessionInterval <= 0 {
+		sessionInterval = clientPingInterval
+	}
+	resyncInterval := h.effectiveResyncInterval()
+	sessionTicker := time.NewTicker(sessionInterval)
+	defer sessionTicker.Stop()
+	resyncTicker := time.NewTicker(resyncInterval)
+	defer resyncTicker.Stop()
+
+	for {
+		select {
+		case <-h.sweepStop:
+			return
+		case <-sessionTicker.C:
+			h.sweepSessions(sweepCtx)
+		case <-resyncTicker.C:
+			h.resyncAll(sweepCtx)
+		}
+	}
+}
+
+func (h *Hub) sweepSessions(ctx context.Context) {
+	if h.sessionValid == nil && h.batchSessionValid == nil && h.guestValid == nil {
+		return
+	}
+	type memberKey struct {
+		userID      string
+		sessionHash string
+	}
+	var guests map[string][]*Client
+	var members map[memberKey][]*Client
+
+	h.mu.RLock()
+	for c := range h.clients {
+		if c.isGuest {
+			if h.guestValid != nil {
+				if guests == nil {
+					guests = make(map[string][]*Client)
+				}
+				guests[c.userID] = append(guests[c.userID], c)
+			}
+			continue
+		}
+		if h.sessionValid != nil || h.batchSessionValid != nil {
+			if members == nil {
+				members = make(map[memberKey][]*Client)
+			}
+			k := memberKey{userID: c.userID, sessionHash: c.sessionHash}
+			members[k] = append(members[k], c)
+		}
+	}
+	h.mu.RUnlock()
+
+	for guestID, cs := range guests {
+		if ctx.Err() != nil {
+			return
+		}
+		if !h.guestValid(guestID) {
+			for _, c := range cs {
+				c.kick(websocket.StatusPolicyViolation, "guest session ended")
+			}
+		}
+	}
+
+	if len(members) == 0 {
+		return
+	}
+
+	var confirmed map[string]bool
+	var batchInput map[string]string
+	if h.batchSessionValid != nil {
+		batchInput = make(map[string]string, len(members))
+		collisions := map[string]bool{}
+		for k := range members {
+			if k.sessionHash == "" || strings.HasPrefix(k.sessionHash, "agent:") {
+				continue
+			}
+			if prev, exists := batchInput[k.sessionHash]; exists && prev != k.userID {
+				collisions[k.sessionHash] = true
+				continue
+			}
+			batchInput[k.sessionHash] = k.userID
+		}
+		for col := range collisions {
+			delete(batchInput, col)
+		}
+		if len(batchInput) > 0 {
+			vctx, vcancel := context.WithTimeout(ctx, clientWriteTimeout)
+			validSet, err := h.batchSessionValid(vctx, batchInput)
+			vcancel()
+			if err != nil {
+				// Store outage: never sign anyone out on a transient lookup failure.
+				return
+			}
+			confirmed = validSet
+		}
+	}
+
+	var revokedFrame []byte
+	for k, cs := range members {
+		if ctx.Err() != nil {
+			return
+		}
+		if confirmed != nil && batchInput[k.sessionHash] == k.userID && confirmed[k.sessionHash] {
+			continue
+		}
+		if h.sessionValid == nil {
+			continue
+		}
+		vctx, vcancel := context.WithTimeout(ctx, clientWriteTimeout)
+		valid, err := h.sessionValid(vctx, k.userID, k.sessionHash)
+		vcancel()
+		// A store outage must not sign everyone out: only a definite answer revokes.
+		if err == nil && !valid {
+			if revokedFrame == nil {
+				revokedFrame, _ = json.Marshal(Event{Type: EventAuthRevoked})
+			}
+			for _, c := range cs {
+				c.tryEnqueue(revokedFrame)
+				c.kick(websocket.StatusPolicyViolation, "session revoked")
+			}
+		}
+	}
+}
+
+func (h *Hub) resyncAll(ctx context.Context) {
+	if h.roomSource == nil {
+		return
+	}
+	h.mu.RLock()
+	targets := make([]*Client, 0, len(h.clients))
+	for c := range h.clients {
+		if !c.isGuest {
+			targets = append(targets, c)
+		}
+	}
+	h.mu.RUnlock()
+
+	for _, c := range targets {
+		if ctx.Err() != nil {
+			return
+		}
+		rctx, rcancel := context.WithTimeout(ctx, clientWriteTimeout)
+		h.resync(rctx, c)
+		rcancel()
 	}
 }
 
@@ -710,6 +1002,7 @@ func (h *Hub) serveClient(ctx context.Context, conn *websocket.Conn, tenantID, u
 	rctx, rcancel := context.WithTimeout(ctx, clientWriteTimeout)
 	h.resync(rctx, c)
 	rcancel()
+	h.ensureSweep()
 
 	hello, _ := json.Marshal(Event{
 		Type: EventHello,
@@ -777,8 +1070,17 @@ func (c *Client) kick(code websocket.StatusCode, reason string) {
 }
 
 func (c *Client) writeLoop(ctx context.Context, cancel context.CancelFunc) {
-	ticker := time.NewTicker(c.hub.pingInterval)
-	defer ticker.Stop()
+	interval := c.hub.pingInterval
+	if interval <= 0 {
+		interval = clientPingInterval
+	}
+	initialDelay := interval
+	if interval >= time.Second {
+		half := interval / 2
+		initialDelay = half + time.Duration(rand.Int64N(int64(half)))
+	}
+	pingTimer := time.NewTimer(initialDelay)
+	defer pingTimer.Stop()
 
 	flushFinal := func() {
 		// Drain any queued final control frame (e.g. auth.revoked) before closing.
@@ -814,26 +1116,7 @@ func (c *Client) writeLoop(ctx context.Context, cancel context.CancelFunc) {
 				cancel()
 				return
 			}
-		case <-ticker.C:
-			if c.isGuest && c.hub.guestValid != nil && !c.hub.guestValid(c.userID) {
-				c.kick(websocket.StatusPolicyViolation, "guest session ended")
-				continue
-			}
-			if !c.isGuest && c.hub.sessionValid != nil {
-				vctx, vcancel := context.WithTimeout(ctx, clientWriteTimeout)
-				valid, err := c.hub.sessionValid(vctx, c.userID, c.sessionHash)
-				vcancel()
-				// A store outage must not sign everyone out: only a definite answer revokes.
-				if err == nil && !valid {
-					frame, _ := json.Marshal(Event{Type: EventAuthRevoked})
-					c.tryEnqueue(frame)
-					c.kick(websocket.StatusPolicyViolation, "session revoked")
-					continue // the stop case flushes the frame and closes
-				}
-			}
-			rctx, rcancel := context.WithTimeout(ctx, clientWriteTimeout)
-			c.hub.resync(rctx, c)
-			rcancel()
+		case <-pingTimer.C:
 			pctx, pcancel := context.WithTimeout(ctx, clientWriteTimeout)
 			err := c.conn.Ping(pctx)
 			pcancel()
@@ -842,6 +1125,7 @@ func (c *Client) writeLoop(ctx context.Context, cancel context.CancelFunc) {
 				cancel()
 				return
 			}
+			pingTimer.Reset(interval)
 		}
 	}
 }
@@ -898,13 +1182,17 @@ func (c *Client) readLoop(ctx context.Context) {
 
 // dispatchRoomCall never sends a fresh media grant to another session or the global chat
 // socket. Primary revocation checks precede delivery; transient database failures just defer it.
-func (h *Hub) dispatchRoomCall(ev Event, sessionHash string, raw []byte) {
+func (h *Hub) dispatchRoomCall(ev Event, sessionHash string) {
 	if ev.UserID == "" || ev.RoomID == "" {
 		return
 	}
 	h.mu.RLock()
 	targets := copyClients(h.byUser[ev.UserID])
 	h.mu.RUnlock()
+	if len(targets) == 0 {
+		return
+	}
+	var raw []byte
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	for _, c := range targets {
@@ -928,6 +1216,13 @@ func (h *Hub) dispatchRoomCall(ev Event, sessionHash string, raw []byte) {
 					c.kick(websocket.StatusPolicyViolation, "session revoked")
 					continue
 				}
+			}
+		}
+		if raw == nil {
+			var err error
+			raw, err = json.Marshal(ev)
+			if err != nil {
+				return
 			}
 		}
 		c.enqueue(raw)

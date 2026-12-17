@@ -255,6 +255,7 @@ type DatabaseConfig struct {
 	Driver          string        `json:"driver"` // "sqlite", "postgres", "mysql"
 	DSN             string        `json:"dsn"`    // Connection string or file path
 	ReadReplicaDSN  string        `json:"-"`      // Optional read-only PostgreSQL replica DSN
+	ListenDSN       string        `json:"-"`      // Optional direct/session-mode PostgreSQL DSN for LISTEN/NOTIFY (falls back to DSN)
 	DataDir         string        `json:"data_dir"`
 	MaxOpenConns    int           `json:"max_open_conns"`
 	MaxIdleConns    int           `json:"max_idle_conns"`
@@ -601,6 +602,7 @@ func loadFromEnv(tenancyMode string) (*Config, error) {
 			Driver:          driver,
 			DSN:             dsn,
 			ReadReplicaDSN:  getEnv("KY_DB_READ_REPLICA_DSN", ""),
+			ListenDSN:       getEnv("KY_DB_LISTEN_DSN", ""),
 			DataDir:         dataDir,
 			MaxOpenConns:    getEnvInt("KY_DB_MAX_OPEN_CONNS", 25),
 			MaxIdleConns:    getEnvInt("KY_DB_MAX_IDLE_CONNS", 5),
