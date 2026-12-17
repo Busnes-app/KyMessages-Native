@@ -176,7 +176,8 @@ func (s *agentStore) SetAgentToken(ctx context.Context, id string, from AgentTok
 	// Clear the owner-vouched bot device list and advance its epoch atomically (seeding epoch 1
 	// when no row exists yet and the owner holds a master key) so any concurrent pre-renewal
 	// PutBotDevices compare-and-swap fails with ErrE2EEVersion while post-renewal owner
-	// re-vouching advances cleanly from the bumped floor.
+	// re-vouching advances cleanly from the bumped floor. A list already at the BIGINT limit
+	// keeps that epoch as its floor instead of overflowing.
 	upsertRes, err := tx.ExecContext(ctx, s.store.rebind(`
 		INSERT INTO e2ee_bot_devices (bot_user_id, tenant_id, owner_user_id, owner_version, epoch, devices, signature, updated_at)
 		SELECT a.user_id, COALESCE(NULLIF(u.org_id, ''), ?), a.owner_user_id, m.version, 1, '[]', '', ?
@@ -185,7 +186,7 @@ func (s *agentStore) SetAgentToken(ctx context.Context, id string, from AgentTok
 		JOIN e2ee_master_keys m ON m.user_id = a.owner_user_id AND m.tenant_id = COALESCE(NULLIF(u.org_id, ''), ?)
 		WHERE a.id = ?
 		ON CONFLICT (bot_user_id) DO UPDATE SET
-			epoch = e2ee_bot_devices.epoch + 1,
+			epoch = CASE WHEN e2ee_bot_devices.epoch < `+maxEpochSQL+` THEN e2ee_bot_devices.epoch + 1 ELSE e2ee_bot_devices.epoch END,
 			devices = '[]',
 			signature = '',
 			updated_at = excluded.updated_at`),
@@ -194,12 +195,20 @@ func (s *agentStore) SetAgentToken(ctx context.Context, id string, from AgentTok
 		return err
 	}
 	if n, _ := upsertRes.RowsAffected(); n == 0 {
-		if _, err := tx.ExecContext(ctx, s.store.rebind(`UPDATE e2ee_bot_devices SET epoch = epoch + 1, devices = '[]', signature = '', updated_at = ? WHERE bot_user_id = ?`), now.Unix(), botUserID); err != nil {
+		if _, err := tx.ExecContext(ctx, s.store.rebind(`UPDATE e2ee_bot_devices SET epoch = `+advanceEpochSQL+`, devices = '[]', signature = '', updated_at = ? WHERE bot_user_id = ?`), now.Unix(), botUserID); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
 }
+
+// maxEpochSQL is the largest BIGINT, and advanceEpochSQL raises an epoch column by one without
+// passing it: at the limit the epoch stays, so it never overflows (an error on PostgreSQL, a
+// silent REAL on SQLite) or goes back.
+const (
+	maxEpochSQL     = "9223372036854775807"
+	advanceEpochSQL = "CASE WHEN epoch < " + maxEpochSQL + " THEN epoch + 1 ELSE epoch END"
+)
 
 func (s *agentStore) TouchAgentLastUsed(ctx context.Context, id string, at time.Time) error {
 	q := s.store.rebind(`UPDATE agents SET last_used_at = ? WHERE id = ?`)

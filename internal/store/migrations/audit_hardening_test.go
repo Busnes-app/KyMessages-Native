@@ -52,11 +52,11 @@ func TestAuditHardeningMigration80(t *testing.T) {
 		       ('u1','D2','default','curve-dup','ed-other','sig',10)`,
 	)
 
-	if err := migrations.Run(ctx, db, driver); err != nil {
+	if err := migrations.RunThrough(ctx, db, driver, 80); err != nil {
 		t.Fatalf("upgrade to v80 with pre-existing duplicates: %v", err)
 	}
 	// Re-running is idempotent.
-	if err := migrations.Run(ctx, db, driver); err != nil {
+	if err := migrations.RunThrough(ctx, db, driver, 80); err != nil {
 		t.Fatalf("re-run v80: %v", err)
 	}
 
@@ -80,7 +80,7 @@ func TestAuditHardeningMigrationRejectsCrossUserPriorityPoisoning(t *testing.T) 
 			 ('u2','D3','default','curve-other','ed-dup','sig','signed',30)`,
 			`INSERT INTO e2ee_one_time_keys(user_id,device_id,key_id,key_value,signature) VALUES('u3','D1','key','value','sig')`,
 		)
-		if err := migrations.Run(t.Context(), db, driver); err != nil {
+		if err := migrations.RunThrough(t.Context(), db, driver, 80); err != nil {
 			t.Fatal(err)
 		}
 		var count int
@@ -97,7 +97,7 @@ func TestAuditHardeningMigrationRejectsCrossUserPriorityPoisoning(t *testing.T) 
 				 ('u2','D2','default','curve2','ed2','sig','signed',10)`,
 				`UPDATE e2ee_devices SET `+key+`='shared'`,
 			)
-			if err := migrations.Run(t.Context(), db, driver); err == nil {
+			if err := migrations.RunThrough(t.Context(), db, driver, 80); err == nil {
 				t.Fatal("expected migration to stop on tied registrations")
 			}
 			var count int
@@ -126,7 +126,7 @@ func TestLegacyAdHocGuestLinkGetsBoundedWindow(t *testing.T) {
 		`INSERT INTO meeting_windows(tenant_id,meeting_id,starts_at,ends_at)
 		 SELECT tenant_id,id,600,700 FROM meetings WHERE room_id='scheduled'`,
 	)
-	if err := migrations.Run(t.Context(), db, driver); err != nil {
+	if err := migrations.RunThrough(t.Context(), db, driver, 80); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := db.Query(`SELECT m.room_id,w.starts_at,w.ends_at FROM meeting_windows w
@@ -162,7 +162,7 @@ func TestAdmittedGuestSessionMigrationPreservesHistoryFloor(t *testing.T) {
 		 ('s1','g1','default','m1','r1','k1','ih1','Guest','waiting',1,'',1,9999999999999),
 		 ('s2','g2','default','m1','r1','k2','ih2','Guest','admitted',1,'u1',1,9999999999999)`,
 	)
-	if err := migrations.Run(t.Context(), db, driver); err != nil {
+	if err := migrations.RunThrough(t.Context(), db, driver, 80); err != nil {
 		t.Fatal(err)
 	}
 	var waiting, admitted int64

@@ -38,7 +38,7 @@ var (
 )
 
 func dec(v string) ([]byte, error) {
-	b, err := b64.DecodeString(v)
+	b, err := DecodeB64(v)
 	if err != nil {
 		return nil, errArg
 	}

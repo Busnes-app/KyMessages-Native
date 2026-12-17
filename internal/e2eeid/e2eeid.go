@@ -193,7 +193,7 @@ func BotDevicesMessage(tenantID, ownerID string, version int64, botID string, ep
 		if v2 {
 			var x []byte
 			if d.XWingKey != "" {
-				b, err := b64.DecodeString(d.XWingKey)
+				b, err := DecodeB64(d.XWingKey)
 				if _, perr := xwing.ParsePublicKey(b); err != nil || perr != nil {
 					return nil, ErrDeviceList
 				}

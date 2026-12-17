@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -9,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/Busnes-app/ky_server_base/internal/e2eeid"
 	"github.com/Busnes-app/ky_server_base/internal/store"
 )
 
@@ -42,7 +42,7 @@ func validRoomEnvelope(body string) bool {
 		return false
 	}
 	_, keyOK := e2eeKey(env.SenderKey)
-	ct, err := base64.RawStdEncoding.DecodeString(env.Ciphertext)
+	ct, err := e2eeid.DecodeB64(env.Ciphertext)
 	return env.Alg == "megolm.v1" && keyOK && e2eeDeviceID.MatchString(env.DeviceID) &&
 		e2eeSessionID.MatchString(env.SessionID) && err == nil && len(ct) > 0
 }

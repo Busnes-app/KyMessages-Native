@@ -2,7 +2,6 @@ package api
 
 import (
 	"crypto/ed25519"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -56,13 +55,13 @@ func E2EEOneTimeKeySigned(userID, deviceID, keyID, key string) string {
 
 // e2eeKey decodes an unpadded base64 32-byte public key, as vodozemac writes them.
 func e2eeKey(s string) ([]byte, bool) {
-	b, err := base64.RawStdEncoding.DecodeString(s)
+	b, err := e2eeid.DecodeB64(s)
 	return b, err == nil && len(b) == 32
 }
 
 func e2eeSigned(edKey, message, signature string) bool {
 	pub, ok := e2eeKey(edKey)
-	sig, err := base64.RawStdEncoding.DecodeString(signature)
+	sig, err := e2eeid.DecodeB64(signature)
 	return ok && err == nil && len(sig) == ed25519.SignatureSize && ed25519.Verify(pub, []byte(message), sig)
 }
 
@@ -135,7 +134,7 @@ func (s *Server) handleE2EEUpload(w http.ResponseWriter, r *http.Request) {
 		}
 		// A person's device gets its X-Wing key with its master cross-signature (v3) instead.
 		if k.XWingKey != "" {
-			b, err := base64.RawStdEncoding.DecodeString(k.XWingKey)
+			b, err := e2eeid.DecodeB64(k.XWingKey)
 			if _, perr := xwing.ParsePublicKey(b); err != nil || perr != nil || !strings.HasPrefix(user.ID, "bot_") {
 				s.writeError(w, http.StatusBadRequest, "Invalid X-Wing key")
 				return
