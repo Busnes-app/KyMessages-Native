@@ -54,6 +54,15 @@ func (c *chatStore) ApplyTenantDirectory(ctx context.Context, e TenantDirectoryE
 		return err
 	}
 	if status == TenantStatusDeleted {
+		// Terminal, except that a deleted org whose storage address was never recorded takes
+		// it from a later signed snapshot: the purge cannot confirm its objects gone without
+		// one. A recorded address never changes.
+		if e.HomeRegion != "" {
+			if _, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO tenant_directory (tenant_id, revision, status, enabled, valid, max_upload_bytes, max_pending_user_bytes, home_region) VALUES (?, ?, 'deleted', 0, 0, 0, 0, ?)
+ ON CONFLICT (tenant_id) DO UPDATE SET home_region = excluded.home_region WHERE tenant_directory.home_region = ''`), e.TenantID, max(revision, e.Revision), e.HomeRegion); err != nil {
+				return err
+			}
+		}
 		return tx.Commit()
 	}
 	// Explicit deletion remains terminal even when delivered out of revision order.
@@ -79,7 +88,8 @@ func (c *chatStore) ApplyTenantDirectory(ctx context.Context, e TenantDirectoryE
 		}
 	}
 	if _, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO tenant_directory (tenant_id, revision, status, enabled, valid, max_upload_bytes, max_pending_user_bytes, home_region) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
- ON CONFLICT (tenant_id) DO UPDATE SET revision = excluded.revision, status = excluded.status, enabled = excluded.enabled, valid = excluded.valid, max_upload_bytes = excluded.max_upload_bytes, max_pending_user_bytes = excluded.max_pending_user_bytes, home_region = excluded.home_region`), e.TenantID, max(revision, e.Revision), e.Status, boolToInt(e.Enabled), boolToInt(e.Valid), e.Quotas.MaxUploadBytes, e.Quotas.MaxPendingUserBytes, e.HomeRegion); err != nil {
+ ON CONFLICT (tenant_id) DO UPDATE SET revision = excluded.revision, status = excluded.status, enabled = excluded.enabled, valid = excluded.valid, max_upload_bytes = excluded.max_upload_bytes, max_pending_user_bytes = excluded.max_pending_user_bytes,
+ home_region = CASE WHEN tenant_directory.home_region <> '' THEN tenant_directory.home_region ELSE excluded.home_region END`), e.TenantID, max(revision, e.Revision), e.Status, boolToInt(e.Enabled), boolToInt(e.Valid), e.Quotas.MaxUploadBytes, e.Quotas.MaxPendingUserBytes, e.HomeRegion); err != nil {
 		return err
 	}
 	var served bool

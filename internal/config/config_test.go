@@ -642,7 +642,11 @@ func TestTenancyModeFromEnv(t *testing.T) {
 		}
 		t.Setenv("KY_ATTACHMENTS_RETAINED_VERSION_TTL", "")
 		// Erasure: delete unless set, except that the hosted build erases by lifecycle.
-		for raw, want := range map[string]bool{"": config.HostedBuild, "delete": false, "lifecycle": true} {
+		erasureModes := map[string]bool{"": config.HostedBuild, "lifecycle": true}
+		if !config.HostedBuild {
+			erasureModes["delete"] = false // refused in the hosted build (TestHostedBuildLifecycleErasure)
+		}
+		for raw, want := range erasureModes {
 			s3Env(t)
 			t.Setenv("KY_ATTACHMENTS_S3_ERASURE", raw)
 			cfg, err := config.LoadForTenancy(config.TenancyMulti)

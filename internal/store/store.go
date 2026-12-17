@@ -670,7 +670,8 @@ type ChatStore interface {
 	DeletedUnpurgedTenants(ctx context.Context) ([]string, error)
 	DuePurgeTenants(ctx context.Context, now time.Time) ([]string, error)
 	DeferTenantPurge(ctx context.Context, tenantID string, until time.Time) error
-	FinishTenantObjects(ctx context.Context, tenantID string) error
+	StartTenantPurge(ctx context.Context, tenantID string, now time.Time) (time.Time, error)
+	TenantQueuedBlobDeletes(ctx context.Context, tenantID string) (int, error)
 	PendingTenantRevocations(ctx context.Context) ([]string, error)
 	CompleteTenantRevocation(ctx context.Context, tenantID string) error
 	MarkTenantMissing(ctx context.Context, tenantID string, nowMs int64) (bool, error)
@@ -687,9 +688,10 @@ type ChatStore interface {
 	DeactivateForErasure(ctx context.Context, tenantID, userID string) error
 	EraseUser(ctx context.Context, tenantID string, user *User) ([]BlobRef, error)
 	PendingBlobDeletes(ctx context.Context, limit int) ([]BlobRef, error)
-	QueueUploadIntent(ctx context.Context, tenantID, key string, notBefore int64) error
-	QueueLateUploadCleanup(ctx context.Context, tenantID, key string) error
+	QueueUploadIntent(ctx context.Context, tenantID, key, uploaderID string, notBefore int64) error
+	QueueLateUploadCleanup(ctx context.Context, tenantID, key, uploaderID string) error
 	DuePendingBlobDeletes(ctx context.Context, limit int, now time.Time, lease time.Duration) ([]BlobRef, error)
+	DueErasureBlobDeletes(ctx context.Context, tenantID, ownerID string, limit int, now time.Time, lease time.Duration) ([]BlobRef, error)
 	ClearPendingBlobDeletes(ctx context.Context, refs []BlobRef) error
 	DeferPendingBlobDeletes(ctx context.Context, refs []BlobRef, until time.Time) error
 	// DueRetainedVersions lists retained versions eligible for an expiry check (hosted TTL);

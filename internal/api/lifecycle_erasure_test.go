@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/ky_server_base/internal/api"
 	"github.com/Busnes-app/ky_server_base/internal/store"
 )
 
@@ -103,6 +104,7 @@ func TestLifecycleOrgPurgeWaitsForTheBucket(t *testing.T) {
 	if _, err := f.st.Chat().ApplyTenantLifecycle(ctx, replicaOrgA, store.TenantStatusDeleted, 99); err != nil {
 		t.Fatal(err)
 	}
+	api.SetPurgeSettleForTest(f.srv, time.Nanosecond)
 	purge := func() {
 		t.Helper()
 		if err := f.srv.PurgeDeletedOrgs(ctx, func() bool { return true }); err != nil {
@@ -163,21 +165,34 @@ func TestLifecycleOrgPurgeWaitsForTheBucket(t *testing.T) {
 	}
 }
 
-// Staged-upload cleanup hides the blob and keeps its queued delete until the lifecycle has
-// removed it.
+// Staged-upload cleanup hides the blob (a delete marker, no version delete), keeps its queued
+// delete without re-reading it before the recheck interval, and finishes after the lifecycle.
 func TestLifecycleStagedCleanupWaitsForTheBucket(t *testing.T) {
 	t.Parallel()
 	f := lifecycleFixture(t)
 	room := roomOf(t, doBearerJSON(t, f.srv, http.MethodPost, "/api/v1/rooms", f.tok, map[string]any{"kind": store.RoomKindChannel, "name": "staged"}, nil))
-	if rec := doMultipartUpload(t, f.srv, "/api/v1/rooms/"+room+"/attachments", f.tok, "file", "s.txt", []byte("never sent")); rec.Code != http.StatusCreated {
+	rec := doMultipartUpload(t, f.srv, "/api/v1/rooms/"+room+"/attachments", f.tok, "file", "s.txt", []byte("never sent"))
+	var up struct {
+		Attachment store.Attachment `json:"attachment"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &up); err != nil || rec.Code != http.StatusCreated {
 		t.Fatalf("upload: %d %s", rec.Code, rec.Body.String())
 	}
+	key := up.Attachment.ID
 	at := time.Now().Add(48 * time.Hour)
 	if _, err := f.srv.SweepOrphanAttachments(context.Background(), at); err != nil {
 		t.Fatal(err)
 	}
-	if pendingDeletes(t, f.st) != 1 {
-		t.Fatal("staged cleanup was recorded done before the lifecycle")
+	if f.bucket.current(key) || pendingDeletes(t, f.st) != 1 {
+		t.Fatal("staged cleanup did not hide the blob and keep its delete queued")
+	}
+	hides, erases := f.counts()
+	// Before the recheck interval: the queued delete is not even read again.
+	if _, err := f.srv.SweepOrphanAttachments(context.Background(), at.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if d, e := f.counts(); d != hides || e != erases || pendingDeletes(t, f.st) != 1 {
+		t.Fatalf("rechecked early: %d hides, %d erases", d-hides, e-erases)
 	}
 	f.bucket.lifecycle()
 	if _, err := f.srv.SweepOrphanAttachments(context.Background(), at.Add(7*time.Hour)); err != nil {
@@ -185,5 +200,8 @@ func TestLifecycleStagedCleanupWaitsForTheBucket(t *testing.T) {
 	}
 	if pendingDeletes(t, f.st) != 0 {
 		t.Fatal("staged cleanup not finished after the lifecycle")
+	}
+	if d, _ := f.counts(); d != hides {
+		t.Fatal("a removed object was hidden again")
 	}
 }

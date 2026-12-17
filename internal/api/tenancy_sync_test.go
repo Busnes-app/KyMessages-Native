@@ -357,6 +357,7 @@ func TestTenancySyncDeletedOrgIsPurged(t *testing.T) {
 	if e.status(t, gone) != store.TenantStatusDeleted {
 		t.Fatal("deleted status not applied")
 	}
+	api.SetPurgeSettleForTest(e.srv, time.Nanosecond)
 	// A lost lease purges nothing.
 	if err := e.srv.PurgeDeletedOrgs(ctx, func() bool { return false }); err != nil {
 		t.Fatal(err)

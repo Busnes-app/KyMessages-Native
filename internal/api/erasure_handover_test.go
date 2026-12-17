@@ -66,10 +66,11 @@ func TestErasureHandsSharedRoomsToTheLongestStandingSuccessor(t *testing.T) {
 			}
 			otherRoom := roomOf(t, doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms", outsiderToken, map[string]any{"kind": "channel", "name": "otherorg"}, nil))
 			// Fail cleanup after the handover transaction commits; the retry must not pick a new owner.
-			api.SetBlobsForTest(srv, &failSecondBlobDelete{Backend: api.BlobsForTest(srv)})
+			api.SetBlobsForTest(srv, &failFirstBlobDelete{Backend: api.BlobsForTest(srv)})
 			event := uuid.NewString()
-			if r := postErased(t, srv, owner.SSOSubject, replicaOrgA, event); r.Code < 500 {
-				t.Fatalf("cleanup failure: %d %s", r.Code, r.Body.String())
+			// Accepted once its work is queued; the failed blob stays queued for the retry.
+			if r := postErased(t, srv, owner.SSOSubject, replicaOrgA, event); r.Code != http.StatusOK {
+				t.Fatalf("erasure not accepted: %d %s", r.Code, r.Body.String())
 			}
 			want := first.ID
 			if !tc.admins {

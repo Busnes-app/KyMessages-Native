@@ -193,21 +193,39 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   `ErrPoolFull`, or `ErrPoolUnavailable` with no grant or an expired one. Single mode never sets
   `Pool` and never reads the columns.
 - Migration 61 adds `tenants.missing_since` and `tenants.purged_at` (`tenancy_sync.go`). The org
-  purge deletes a deleted org's attachments in batches (`PurgeAttachmentBatch`, the caller deletes
-  the blobs, then `DeleteAttachmentRows`), then every other row child first (`PurgeTenantRows`,
-  under the upload commit's tenant lock, including `user_subjects`, `user_erasure_state` and
-  `user_erasure_actors`). Retained charges and `pending_blob_deletes` stay until the caller has
-  confirmed the org's whole blob prefix gone; `FinishTenantObjects` then drops them, and only then
-  `MarkTenantPurged` (audited `tenancy.org_purged`), which refuses with `ErrObjectCleanupPending`
-  while either remains. Migration 83 (`tenant_purge_checks`) adds `tenants.purge_check_after`:
-  `DuePurgeTenants(now)` skips an org until then, and `DeferTenantPurge` sets it when the prefix
-  awaits the bucket's lifecycle or its address is invalid. `DeferPendingBlobDeletes(refs, until)`
-  makes queued deletes due again only at `until`, keeping each entry's owner (an erasure's person,
-  or a sweep's claim), so an erasure stays incomplete meanwhile. The `tenants` row stays
-  as a tombstone. With `ActiveUploader`, a commit also needs its org active, so an upload in
-  flight when its org is deleted commits nothing. `ApplyTenantLifecycle` clears `missing_since`.
-  Room webhooks go by the `rooms` cascade (the E2EE build drops that table); a new table with
-  `tenant_id` must join `PurgeTenantRows`.
+  purge deletes a deleted org's attachment rows in batches (`PurgeAttachmentBatch`,
+  `DeleteAttachmentRows`), then every other row child first (`PurgeTenantRows`, under the upload
+  commit's tenant lock). Retained charges, `pending_blob_deletes` and every accepted erasure's
+  state (`user_erasure_state`, `user_erasure_actors`, `user_subjects`) outlive it. The last step,
+  `MarkTenantPurged`, is called only after the caller confirmed the org's whole blob prefix empty;
+  in one transaction under the tenant lock it refuses while any queued blob delete
+  (`ErrObjectCleanupPending`) or SFU cleanup (`ErrCallCleanupPending`) remains, then drops the
+  retained charges, records every still-pending erasure of the org complete (audited
+  `sso.user_erased`, once), deletes the erasure workflow rows (the `erased_subjects` fence stays)
+  and marks the org purged (audited `tenancy.org_purged`). `EraseUser` and `DeactivateForErasure`
+  take the same lock and do nothing for a purged org, so a stale erasure cannot recreate state.
+  Migration 83 (`hosted_erasure_state`) adds `tenants.purge_check_after` (`DuePurgeTenants(now)`,
+  least recently deferred first; `DeferTenantPurge`), `tenants.purge_started_at`
+  (`StartTenantPurge`, for the upload settle window) and `pending_blob_deletes.uploader_id`.
+  `QueueUploadIntent` refuses a deleted org (`ErrForbidden`); `TenantQueuedBlobDeletes` counts an
+  org's queued deletes. `DeferPendingBlobDeletes(refs, until)` makes queued deletes due again only
+  at `until`, keeping each entry's owner (an erasure's person, or a sweep's claim). The `tenants`
+  row stays as a tombstone. With `ActiveUploader`, a commit also needs its org active, so an upload
+  in flight when its org is deleted commits nothing. `ApplyTenantLifecycle` clears
+  `missing_since`. Room webhooks go by the `rooms` cascade (the E2EE build drops that table); a new
+  table with `tenant_id` must join `PurgeTenantRows`.
+- Every `pending_blob_deletes` insert keeps the blob's uploader (`uploader_id`) independent of the
+  entry's owner (`user_id`: an erasure's person, empty for an intent or staged removal, or a sweep
+  claim): upload intents and late cleanups take it from the request, staged removals and erasure
+  queueing from the attachment row (another person's file in a room an erasure removes included),
+  retained copies from their uploader. `ErasureBlobs` finds the person's (and their bots') entries by
+  owner or uploader; `DueErasureBlobDeletes` selects the due ones (never deferred ones); and
+  `ClearPendingBlobDeletes` records an erasure complete only when no queued entry is owned by the
+  person or uploaded by them or one of their bots, besides the retained and SFU checks
+  (`TestHostedErasureWaitsFor*`).
+- A tenant directory snapshot never changes a recorded `home_region`, not even with the org's
+  deletion; a deleted org with none takes it from a later snapshot, without reactivation
+  (`TestTenantHomeRegionSurvivesDeletionAndCanBeRepaired`).
 - `ErasureBlobs` and `EraseUser` (`erase.go`, multi mode `user.erased`) delete one person's data:
   account (sessions, MFA, presence and push cascade), pairings, reservations, reactions,
   memberships, owned bots and their content/accounts, staged and posted attachments, and every DM whose

@@ -89,18 +89,33 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   mode every replica drops a whole-user `auth.revoked` user's call seats (`Hub.SetUserRevokeHandler`),
   and call reconciliation removes member peers whose account no longer serves
   (`CallManager.SetUserCheck`, `TestUserRevocationDropsRemoteCallSeats`).
-- `PurgeDeletedOrgs` is the leased `org_purge` job: per deleted org (skipping and auditing `tenancy.staff_org_purge_refused` for `DefaultTenantID` and `StaffOrgID`), attachment blobs then rows in
-  batches of 200, re-checking the lease before each batch, then `store.PurgeTenantRows`, then
-  `DeletePrefix` (which takes any blob an in-flight upload wrote), then `FinishTenantObjects`, then
-  `MarkTenantPurged` (`TestTenancySyncDeletedOrgIsPurged`). Only a confirmed `DeletePrefix` (nil)
-  finishes the org: `blobs.ErrErasurePending` (lifecycle erasure) and `blobs.ErrInvalidKey` (no
-  object address) defer it `erasureRecheckEvery` (6 h) and keep its retained charges and queued
-  deletes (`TestLifecycleOrgPurgeWaitsForTheBucket`). Under lifecycle erasure every erase path
-  (user erasure, rollback, staged cleanup, the drain) treats `ErrErasurePending` as unfinished: the
-  queued entry stays, the drain defers it 6 h, and the person's erasure is recorded complete
-  (`sso.user_erased`) only when the drain confirms the last object gone
-  (`TestLifecycleUserErasurePendingUntilTheBucketRemovesIt`, `TestLifecycleStagedCleanupWaitsForTheBucket`).
-  The `user.erased` answer acknowledges acceptance, not completion. `SyncTenancy(full)` is the leased
+- `PurgeDeletedOrgs` is the leased `org_purge` job: per due deleted org, least recently deferred
+  first (skipping and auditing `tenancy.staff_org_purge_refused` for `DefaultTenantID` and
+  `StaffOrgID`), `purgeTenant` deletes its attachment rows in batches of 200 (re-checking the lease
+  before each) and `store.PurgeTenantRows`, with no storage request. It then waits `uploadSettle`
+  (the longest upload and commit window plus one object write, about 20 min) from the purge's
+  start, so no upload begun before the deletion can still publish (new ones are refused), and
+  until every queued blob delete of the org has finished on its own. Only then does it delete the
+  whole prefix within the job's context (`blobs.ContextPrefixDeleter`), drain SFU cleanup and call
+  `MarkTenantPurged`, which re-checks the queue. An org that is not ready is deferred alone
+  (`purgeRetryEvery` 15 min while deletes drain, `erasureRecheckEvery` 6 h while hidden objects
+  await the lifecycle or its address is `blobs.ErrUnknownCell` / `ErrInvalidKey`); an org whose step
+  failed is retried next run; the job always moves on to the next org
+  (`TestTenancySyncDeletedOrgIsPurged`, `TestHostedPurge*`, `TestLifecycleOrgPurgeWaitsForTheBucket`).
+- `eraseUser` (`user.erased`) deactivates the account, deletes its sessions and revokes it, then
+  `store.EraseUser` deletes the rows and queues every blob in the same transaction before any
+  storage request; then SFU cleanup, then a bounded pass (`eraseUserBatch`, within the caller's
+  context) over this erasure's due entries (`DueErasureBlobDeletes`), and a completion check on
+  its own short context. The answer means accepted, not erased: a caller that gives up, a failed
+  or slow erase, or objects awaiting the bucket's lifecycle leave the work queued for the sweep
+  (`TestHostedErasureSurvivesTheCallersDeadline`, `TestHostedErasureReplayDoesNotReReadDeferredObjects`).
+  Under lifecycle erasure every erase path treats `ErrErasurePending` as unfinished: the entry
+  stays, the drain defers it 6 h, and `sso.user_erased` is written only when the last object it
+  waits for is confirmed absent (`TestLifecycleUserErasurePendingUntilTheBucketRemovesIt`,
+  `TestLifecycleStagedCleanupWaitsForTheBucket`). A queued key that keeps failing as an invalid
+  address stays queued and charged; the repair is an operator verifying the object absent and
+  deleting its `pending_blob_deletes` row.
+  `SyncTenancy(full)` is the leased
   `tenancy_sync` job (incremental every 10 s, full once a day when `TenancyFullSyncDue`);
   `StartupTenancySync` runs before serving. `handleKyIdentitySyncWebhook` answers `403` for `sso.ErrSyncStaffOrgProtected`.
 - Suspension (multi mode): `writeAuthError` answers `auth.ErrOrgInactive` with 403

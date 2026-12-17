@@ -325,8 +325,8 @@ ALTER TABLE mfa_challenges ADD COLUMN password_hash TEXT NOT NULL DEFAULT '';`,
 	{Version: 81, Name: "e2ee_canonical_keys", SQLite: e2eeCanonicalKeysSchema, Postgres: e2eeCanonicalKeysSchema, After: dropNonCanonicalE2EEKeys},
 	// Hosted retained-version expiry: when each version's bucket state was last read.
 	{Version: 82, Name: "retained_version_checks", SQLite: retainedVersionChecksSchema, Postgres: retainedVersionChecksSchema},
-	// Lifecycle erasure: when a deleted org's purge next checks its prefix.
-	{Version: 83, Name: "tenant_purge_checks", SQLite: tenantPurgeChecksSchema, Postgres: tenantPurgeChecksSchema},
+	// Lifecycle erasure: purge timing and the uploader of each queued blob delete.
+	{Version: 83, Name: "hosted_erasure_state", SQLite: tenantPurgeChecksSchema, Postgres: tenantPurgeChecksSchema},
 }
 
 const tenantDirectorySchema = `

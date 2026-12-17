@@ -53,13 +53,14 @@ func TestOrgPurgeClearsEveryErasureWorkflowTable(t *testing.T) {
 			t.Fatal(err)
 		}
 		if replay == 0 {
-			// Queued blob deletes outlive the row purge until the prefix is confirmed empty.
+			// A queued blob delete outlives the row purge and blocks the last step until it
+			// finishes on its own (the drain's confirmed erase).
 			if err := s.Chat().MarkTenantPurged(ctx, target); !errors.Is(err, ErrObjectCleanupPending) {
-				t.Fatalf("purge marked done before its objects were confirmed gone: %v", err)
+				t.Fatalf("purge marked done with a queued blob delete: %v", err)
 			}
-		}
-		if err := s.Chat().FinishTenantObjects(ctx, target); err != nil {
-			t.Fatal(err)
+			if err := s.Chat().ClearPendingBlobDeletes(ctx, []BlobRef{{TenantID: target, Key: target + "-blob"}}); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if replay == 0 {
 			if err := s.Chat().MarkTenantPurged(ctx, target); !errors.Is(err, ErrCallCleanupPending) {

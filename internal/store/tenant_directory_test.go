@@ -164,7 +164,7 @@ func TestTenantDirectoryQuotasSerializeReservationsAndCommit(t *testing.T) {
 		t.Fatalf("old reservation bypassed new quota: %v", err)
 	}
 	a.SizeBytes = 2048
-	if err := st.Chat().QueueUploadIntent(ctx, org, a.ID, time.Now().Add(time.Minute).UnixMilli()); err != nil {
+	if err := st.Chat().QueueUploadIntent(ctx, org, a.ID, "", time.Now().Add(time.Minute).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.Chat().CommitAttachmentWithQuota(ctx, reservation.ID, a, limits); err != nil {
@@ -183,5 +183,50 @@ func TestTenantDirectoryQuotasSerializeReservationsAndCommit(t *testing.T) {
 	a.TenantID = other
 	if err := st.Chat().CommitAttachmentWithQuota(ctx, "", a, limits); !errors.Is(err, store.ErrForbidden) {
 		t.Fatalf("wrong-org commit: %v", err)
+	}
+}
+
+// An org's storage address never changes, not even with its deletion: the purge must look under
+// the prefix its objects were written to. A deleted org that never had one may take it from a
+// later snapshot (so its purge can finish), without being reactivated.
+func TestTenantHomeRegionSurvivesDeletionAndCanBeRepaired(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := newTestStore(t)
+	const kept, missing = "00000000-0000-4000-8000-0000000000e1", "00000000-0000-4000-8000-0000000000e2"
+	for _, org := range []string{kept, missing} {
+		if _, err := st.Chat().EnsureTenant(ctx, org); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.Chat().ApplyTenantDirectory(ctx, store.TenantDirectoryEntry{TenantID: kept, Revision: 1, Status: store.TenantStatusActive, Enabled: true, Valid: true, HomeRegion: "us-east-2"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Chat().ApplyTenantDirectory(ctx, store.TenantDirectoryEntry{TenantID: kept, Revision: 2, Status: store.TenantStatusDeleted, HomeRegion: "us-east-3"}); err != nil {
+		t.Fatal(err)
+	}
+	if cell, err := st.Chat().TenantHomeRegion(ctx, kept); err != nil || cell != "us-east-2" {
+		t.Fatalf("deletion changed the address: %q %v", cell, err)
+	}
+	if _, err := st.Chat().ApplyTenantLifecycle(ctx, missing, store.TenantStatusDeleted, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Chat().TenantHomeRegion(ctx, missing); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("fixture: %v", err)
+	}
+	if err := st.Chat().ApplyTenantDirectory(ctx, store.TenantDirectoryEntry{TenantID: missing, Revision: 3, Status: store.TenantStatusActive, Enabled: true, Valid: true, HomeRegion: "us-east-4"}); err != nil {
+		t.Fatal(err)
+	}
+	if cell, err := st.Chat().TenantHomeRegion(ctx, missing); err != nil || cell != "us-east-4" {
+		t.Fatalf("address not repaired: %q %v", cell, err)
+	}
+	if got, err := st.Chat().GetTenant(ctx, missing); err != nil || got.Status != store.TenantStatusDeleted {
+		t.Fatalf("repair reactivated the org: %+v %v", got, err)
+	}
+	if err := st.Chat().ApplyTenantDirectory(ctx, store.TenantDirectoryEntry{TenantID: missing, Revision: 4, Status: store.TenantStatusDeleted, HomeRegion: "us-east-5"}); err != nil {
+		t.Fatal(err)
+	}
+	if cell, _ := st.Chat().TenantHomeRegion(ctx, missing); cell != "us-east-4" {
+		t.Fatalf("a repaired address changed again: %q", cell)
 	}
 }

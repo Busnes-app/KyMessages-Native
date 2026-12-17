@@ -322,6 +322,12 @@ func (o *S3Store) VersionState(ctx context.Context, tenantID, key, versionID str
 func (o *S3Store) DeletePrefix(tenantID string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
+	return o.DeletePrefixContext(ctx, tenantID)
+}
+
+// DeletePrefixContext is DeletePrefix within ctx, the cell lookup included; work done before
+// ctx ends stays done, so a rerun continues it.
+func (o *S3Store) DeletePrefixContext(ctx context.Context, tenantID string) error {
 	prefix, err := o.orgPrefix(ctx, tenantID)
 	if err != nil {
 		return err

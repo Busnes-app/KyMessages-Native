@@ -29,7 +29,7 @@ func TestChatUploadCommitWaitsForSweepClaim(t *testing.T) {
 		t.Fatal(err)
 	}
 	const key = "att_sweep_claim"
-	if err := chat.QueueUploadIntent(ctx, DefaultTenantID, key, 0); err != nil {
+	if err := chat.QueueUploadIntent(ctx, DefaultTenantID, key, "", 0); err != nil {
 		t.Fatal(err)
 	}
 
@@ -96,7 +96,7 @@ func TestLateUploadCleanupSurvivesOldSweepCompletion(t *testing.T) {
 	defer st.Close()
 	chat := st.Chat()
 	const key = "att_late_publication"
-	if err := chat.QueueUploadIntent(ctx, DefaultTenantID, key, 0); err != nil {
+	if err := chat.QueueUploadIntent(ctx, DefaultTenantID, key, "", 0); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now()
@@ -109,7 +109,7 @@ func TestLateUploadCleanupSurvivesOldSweepCompletion(t *testing.T) {
 		return refs
 	}
 	old := claim()
-	if err := chat.QueueLateUploadCleanup(ctx, DefaultTenantID, key); err != nil {
+	if err := chat.QueueLateUploadCleanup(ctx, DefaultTenantID, key, ""); err != nil {
 		t.Fatal(err)
 	}
 	newer := claim()

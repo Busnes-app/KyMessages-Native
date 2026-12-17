@@ -1466,7 +1466,7 @@ func (c *chatStore) DeleteStagedAttachment(ctx context.Context, tenantID, attach
 		return "", ErrAttachmentInvalid
 	}
 	// Queued with the row's removal, so a failed blob delete is retried by the sweep.
-	if err := queueBlobDeleteTx(ctx, c, tx, tenantID, blobKey); err != nil {
+	if err := queueBlobDeleteTx(ctx, c, tx, tenantID, blobKey, uploaderID); err != nil {
 		return "", err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1475,9 +1475,10 @@ func (c *chatStore) DeleteStagedAttachment(ctx context.Context, tenantID, attach
 	return blobKey, nil
 }
 
-// queueBlobDeleteTx queues an unposted upload's blob for deletion with its row's removal.
-func queueBlobDeleteTx(ctx context.Context, c *chatStore, tx *sql.Tx, tenantID, key string) error {
-	_, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO pending_blob_deletes (tenant_id, blob_key, user_id, not_before) VALUES (?, ?, '', 0) ON CONFLICT (tenant_id, blob_key) DO NOTHING`), tenantID, key)
+// queueBlobDeleteTx queues an unposted upload's blob for deletion with its row's removal,
+// keeping its uploader so that person's erasure waits for it.
+func queueBlobDeleteTx(ctx context.Context, c *chatStore, tx *sql.Tx, tenantID, key, uploaderID string) error {
+	_, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO pending_blob_deletes (tenant_id, blob_key, user_id, not_before, uploader_id) VALUES (?, ?, '', 0, ?) ON CONFLICT (tenant_id, blob_key) DO UPDATE SET uploader_id = excluded.uploader_id WHERE pending_blob_deletes.uploader_id = ''`), tenantID, key, uploaderID)
 	return err
 }
 
@@ -1762,7 +1763,7 @@ func (c *chatStore) PurgeOrphanAttachments(ctx context.Context, olderThanMilli i
 	}
 
 	selQ := c.store.rebind(`
-		SELECT id, tenant_id, blob_key FROM attachments
+		SELECT id, tenant_id, blob_key, uploader_id FROM attachments
 		WHERE message_id IS NULL AND created_at < ?
 		ORDER BY created_at ASC, id ASC
 		LIMIT ?`)
@@ -1771,13 +1772,13 @@ func (c *chatStore) PurgeOrphanAttachments(ctx context.Context, olderThanMilli i
 		return nil, err
 	}
 	type candidate struct {
-		id string
+		id, uploader string
 		BlobRef
 	}
 	var candidates []candidate
 	for rows.Next() {
 		var item candidate
-		if err := rows.Scan(&item.id, &item.TenantID, &item.Key); err != nil {
+		if err := rows.Scan(&item.id, &item.TenantID, &item.Key, &item.uploader); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
@@ -1803,7 +1804,7 @@ func (c *chatStore) PurgeOrphanAttachments(ctx context.Context, olderThanMilli i
 			return nil, err
 		}
 		if n, err := res.RowsAffected(); err == nil && n == 1 {
-			if err := queueBlobDeleteTx(ctx, c, tx, item.TenantID, item.Key); err != nil {
+			if err := queueBlobDeleteTx(ctx, c, tx, item.TenantID, item.Key, item.uploader); err != nil {
 				return nil, err
 			}
 			deletedKeys = append(deletedKeys, item.BlobRef)

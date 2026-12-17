@@ -42,6 +42,15 @@ type hostedBucket struct {
 	// pending until lifecycle() removed the data); badPrefix makes DeletePrefix see no address.
 	lifecycleMode bool
 	badPrefix     bool
+	// putHold, when set, makes Put announce itself on putStarted and wait before publishing;
+	// lastPut is the key it wrote. cells, when set, resolves the org's address first (the real
+	// resolver in the address tests). slowErase makes a bounded erase wait for its deadline.
+	putHold    chan struct{}
+	putStarted chan string
+	lastPut    string
+	cells      blobs.CellFunc
+	slowErase  int
+	onSlow     func() // runs when a slow erase starts (the caller gives up then)
 }
 
 func (b *hostedBucket) addVersion(key string) string {
@@ -52,6 +61,13 @@ func (b *hostedBucket) addVersion(key string) string {
 }
 
 func (b *hostedBucket) Put(tenantID, key string, r io.Reader, maxBytes int64, opts blobs.PutOptions) (blobs.PutResult, error) {
+	b.mu.Lock()
+	hold, started := b.putHold, b.putStarted
+	b.mu.Unlock()
+	if hold != nil {
+		started <- key
+		<-hold
+	}
 	res, err := b.Backend.Put(tenantID, key, r, maxBytes, opts)
 	if err != nil {
 		return res, err
@@ -59,7 +75,49 @@ func (b *hostedBucket) Put(tenantID, key string, r io.Reader, maxBytes int64, op
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	res.VersionID = b.addVersion(key)
+	b.lastPut = key
 	return res, nil
+}
+
+func (b *hostedBucket) resolve(ctx context.Context, tenantID string) error {
+	b.mu.Lock()
+	cells := b.cells
+	b.mu.Unlock()
+	if cells == nil {
+		return nil
+	}
+	_, err := cells(ctx, tenantID)
+	return err
+}
+
+// EraseContext is Erase bounded by ctx; with slowErase set, that many calls wait for ctx to end.
+func (b *hostedBucket) EraseContext(ctx context.Context, tenantID, key string) error {
+	b.mu.Lock()
+	slow, onSlow := b.slowErase > 0, b.onSlow
+	if slow {
+		b.slowErase--
+		b.erases++
+	}
+	b.mu.Unlock()
+	if slow {
+		if onSlow != nil {
+			onSlow()
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	if err := b.resolve(ctx, tenantID); err != nil {
+		return err
+	}
+	return b.Erase(tenantID, key)
+}
+
+// DeletePrefixContext is DeletePrefix after the org's address resolves.
+func (b *hostedBucket) DeletePrefixContext(ctx context.Context, tenantID string) error {
+	if err := b.resolve(ctx, tenantID); err != nil {
+		return err
+	}
+	return b.DeletePrefix(tenantID)
 }
 
 func (b *hostedBucket) Delete(tenantID, key string) error {
@@ -407,7 +465,7 @@ func TestDrainCheckpointsBeforeASlowErase(t *testing.T) {
 	ctx := context.Background()
 	const total = 40
 	for i := range total {
-		if err := st.Chat().QueueUploadIntent(ctx, replicaOrgA, fmt.Sprintf("att_drain_%02d", i), 0); err != nil {
+		if err := st.Chat().QueueUploadIntent(ctx, replicaOrgA, fmt.Sprintf("att_drain_%02d", i), "", 0); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -31,7 +31,7 @@ func TestCommitRefusesAnInactiveUploader(t *testing.T) {
 	}
 	limits := store.AttachmentQuotaLimits{ActiveUploader: true}
 	commit := func(id string) error {
-		if err := st.Chat().QueueUploadIntent(ctx, org, id, time.Now().Add(time.Minute).UnixMilli()); err != nil {
+		if err := st.Chat().QueueUploadIntent(ctx, org, id, "", time.Now().Add(time.Minute).UnixMilli()); err != nil {
 			return err
 		}
 		return st.Chat().CommitAttachmentWithQuota(ctx, "", &store.Attachment{ID: id, TenantID: org, RoomID: room.ID, UploaderID: "u_up", Filename: "f", MimeType: "text/plain", SizeBytes: 1, SHA256Hex: "h"}, limits)
@@ -69,5 +69,28 @@ func TestCommitRefusesADeletedOrg(t *testing.T) {
 	err := st.Chat().CommitAttachmentWithQuota(ctx, "", &store.Attachment{ID: "att_dead_0001", TenantID: org, RoomID: room.ID, UploaderID: "u_org", Filename: "f", MimeType: "text/plain", SizeBytes: 1, SHA256Hex: "h"}, store.AttachmentQuotaLimits{ActiveUploader: true})
 	if !errors.Is(err, store.ErrForbidden) {
 		t.Fatalf("commit into a deleted org: %v", err)
+	}
+}
+
+// A deleted org takes no new upload intent, so its purge only waits for uploads begun before.
+func TestDeletedOrgRefusesUploadIntents(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := newTestStore(t)
+	const org = "00000000-0000-4000-8000-0000000000e7"
+	if _, err := st.Chat().EnsureTenant(ctx, org); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Chat().QueueUploadIntent(ctx, org, "att_before_deletion", "uploader", time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Chat().ApplyTenantLifecycle(ctx, org, store.TenantStatusDeleted, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Chat().QueueUploadIntent(ctx, org, "att_after_deletion", "uploader", time.Now().UnixMilli()); !errors.Is(err, store.ErrForbidden) {
+		t.Fatalf("intent queued for a deleted org: %v", err)
+	}
+	if n, err := st.Chat().TenantQueuedBlobDeletes(ctx, org); err != nil || n != 1 {
+		t.Fatalf("queued: %d %v", n, err)
 	}
 }

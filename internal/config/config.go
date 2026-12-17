@@ -1029,6 +1029,11 @@ func objectStoreFromEnv(multi bool) (*ObjectStoreConfig, error) {
 	switch strings.TrimSpace(os.Getenv("KY_ATTACHMENTS_S3_ERASURE")) {
 	case "":
 	case "delete":
+		// The hosted app key may not delete a version: delete mode would leave every erasure,
+		// rollback and purge unable to finish there.
+		if HostedBuild {
+			return nil, errors.New("KY_ATTACHMENTS_S3_ERASURE=delete: the hosted build erases through the bucket lifecycle only")
+		}
 		lifecycle = false
 	case "lifecycle":
 		lifecycle = true

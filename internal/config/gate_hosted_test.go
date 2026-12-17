@@ -166,4 +166,12 @@ func TestHostedBuildLifecycleErasure(t *testing.T) {
 	if err != nil || !cfg.Attachments.ObjectStore.LifecycleErasure {
 		t.Fatalf("hosted default: %v", err)
 	}
+	t.Setenv("KY_ATTACHMENTS_S3_ERASURE", "delete")
+	if _, err := config.LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "KY_ATTACHMENTS_S3_ERASURE=delete") {
+		t.Fatalf("hosted build accepted delete-mode erasure: %v", err)
+	}
+	t.Setenv("KY_ATTACHMENTS_S3_ERASURE", "lifecycle")
+	if cfg, err := config.LoadFromEnv(); err != nil || !cfg.Attachments.ObjectStore.LifecycleErasure {
+		t.Fatalf("hosted explicit lifecycle: %v", err)
+	}
 }

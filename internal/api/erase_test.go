@@ -428,14 +428,15 @@ func TestQueuedBlobDeletesAreIndependent(t *testing.T) {
 	}
 }
 
-type failSecondBlobDelete struct {
+type failFirstBlobDelete struct {
 	blobs.Backend
 	calls int
 }
 
-func (b *failSecondBlobDelete) Erase(tenant, key string) error {
+// The erasure's first blob erase fails: the erasure is still accepted, its entry stays queued.
+func (b *failFirstBlobDelete) Erase(tenant, key string) error {
 	b.calls++
-	if b.calls == 2 {
+	if b.calls == 1 {
 		return errors.New("injected post-commit blob failure")
 	}
 	return b.Backend.Erase(tenant, key)
@@ -450,7 +451,7 @@ func TestErasureCompletionAuditSurvivesReplayAndCleanupRetry(t *testing.T) {
 	if rec := doMultipartUpload(t, srv, "/api/v1/rooms/"+room+"/attachments", tok, "file", "file.txt", []byte("erase me")); rec.Code != http.StatusCreated {
 		t.Fatalf("upload: %d %s", rec.Code, rec.Body.String())
 	}
-	api.SetBlobsForTest(srv, &failSecondBlobDelete{Backend: api.BlobsForTest(srv)})
+	api.SetBlobsForTest(srv, &failFirstBlobDelete{Backend: api.BlobsForTest(srv)})
 	auditCount := func(want int) {
 		t.Helper()
 		_, n, err := st.Audit().ListAuditRecords(ctx, 0, 100, "sso.user_erased")
@@ -459,8 +460,9 @@ func TestErasureCompletionAuditSurvivesReplayAndCleanupRetry(t *testing.T) {
 		}
 	}
 	event := uuid.NewString()
-	if rec := postErased(t, srv, user.SSOSubject, replicaOrgA, event); rec.Code < 500 {
-		t.Fatalf("failed cleanup acknowledged: %d %s", rec.Code, rec.Body.String())
+	// Accepted once its work is queued; the failed blob keeps it incomplete.
+	if rec := postErased(t, srv, user.SSOSubject, replicaOrgA, event); rec.Code != http.StatusOK {
+		t.Fatalf("erasure not accepted: %d %s", rec.Code, rec.Body.String())
 	}
 	if _, err := st.Users().GetUserByID(ctx, user.ID); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("rows did not commit before failure: %v", err)
@@ -548,10 +550,11 @@ func TestErasureIncludesOwnedBotContentAcrossCleanupRetry(t *testing.T) {
 					t.Fatalf("ordinary removal must keep attribution account: %+v %v", saved, err)
 				}
 			}
-			api.SetBlobsForTest(srv, &failSecondBlobDelete{Backend: api.BlobsForTest(srv)})
+			api.SetBlobsForTest(srv, &failFirstBlobDelete{Backend: api.BlobsForTest(srv)})
 			event := uuid.NewString()
-			if r := postErased(t, srv, owner.SSOSubject, orgID, event); r.Code < 500 {
-				t.Fatalf("expected retryable cleanup failure: %d %s", r.Code, r.Body.String())
+			// Accepted once its work is queued; the failed blob keeps it incomplete.
+			if r := postErased(t, srv, owner.SSOSubject, orgID, event); r.Code != http.StatusOK {
+				t.Fatalf("erasure not accepted: %d %s", r.Code, r.Body.String())
 			}
 			// Ownership/account rows are gone after the committed cleanup. Durable actor IDs and the
 			// owner's pending blob work must still make retry possible.

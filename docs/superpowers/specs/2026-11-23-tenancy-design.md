@@ -193,8 +193,11 @@ Multi mode, `origin/main` plus PR #27. Every row has a cross-org test in
    deletes only themselves", step 3). **Fix:** delete the user row and everything derived from
    it: sessions, pairings, push subscriptions, agents, staged attachments, and DM rooms whose
    other member is gone too. Their messages in shared rooms become tombstones (body and
-   attachments removed, the row kept so the thread's order holds; open question 4). Blobs are
-   deleted before their rows, as in the purge (§7.3). Audit rows name the opaque ID only. Acknowledge with 200 once done, and make it idempotent.
+   attachments removed, the row kept so the thread's order holds; open question 4). The rows'
+   blobs are queued in the same transaction as the row deletion (as built, superseding "blobs
+   before rows": the durable queue names every blob) and erased afterwards. Audit rows name the
+   opaque ID only. Acknowledge with 200 once the work is durably accepted; completion is recorded
+   separately (§9.4). Idempotent.
 3. **`org.deleted` purges nothing.** `ApplyTenantLifecycle` sets `status` only
    (`internal/store/chat.go:188-200`). **Fix:** after the status write commits, a leased job
    (§8.1) purges the org in batches. For each batch of `attachments` rows it deletes the blobs
@@ -411,23 +414,40 @@ provenance across ordinary attachment/account deletion and verify freshness from
 KyIdentity authentication, not a new local or derived session. Keep the member-facing action
 inactive until these checks and the normal tests/review/startup gates are implemented.
 
-A person's erasure and an org purge delete every version of each affected object immediately,
-and the same objects on a provider replica. Neither waits for retention, except on hosted cells.
+A person's erasure and an org purge delete every version of each affected object without
+waiting for retention: at once in delete mode, and through the bucket's lifecycle on hosted cells
+(below). The same objects on a provider replica are not built yet.
 
 **Hosted erasure contract (built, owner launch blocker 16 Dec 2026).** Hosted app keys may write
 delete markers but never delete a version (ky-kubernetes `docs/HOSTED-BACKUPS.md` section 2), and
-the bucket's lifecycle rule removes a hidden version 35 days after it stops being current. With
-`KY_ATTACHMENTS_S3_ERASURE=lifecycle` (the `kyhosted` default) a person's erasure, an org purge,
-an upload rollback and staged-upload cleanup hide every current object at once, which stops it
-being served and starts the lifecycle clock, and keep the work pending in the durable delete queue
-(or, for an org, unpurged). Each pending item is re-checked by a version listing at most every 6
-hours. It is finished only when the listing shows no data version left, so a person's erasure is
-recorded complete (`sso.user_erased`) and an org marked purged only after the bucket has removed
-their data, about 35 days after the request. Retained charges and queued deletes stay until then.
-An org whose object address cannot be resolved is never marked purged. KyMessages acknowledges
-`user.erased` on acceptance; that answer does not claim the data is gone. Self-hosted and every
-other build keep `delete`, which removes every version immediately. The local attachment
-mirror remains off in multi mode.
+the bucket's lifecycle rule removes a noncurrent version 35 days after it stops being current,
+then the lone delete marker. `KY_ATTACHMENTS_S3_ERASURE=lifecycle` is the `kyhosted` default and
+the only value it accepts. Four states are kept apart:
+
+- *Accepted.* `user.erased` answers 200 once the person's rows are deleted and every blob they
+  named (and every retained copy) is queued in the same transaction. Acceptance is not deletion.
+- *Hidden.* Every erase path (a person's erasure, an org purge, an upload rollback, staged-upload
+  cleanup) writes a delete marker over each current object, which stops it being served and starts
+  the lifecycle clock. The work stays queued (an org stays unpurged).
+- *Confirmed absent.* A version listing of the key (or the org prefix) shows no data version left
+  in this bucket. Only then is the queued delete cleared, and a person's erasure is recorded
+  complete (`sso.user_erased`, once) when nothing it waits for remains: its own queued deletes and
+  every queued, staged or still-uploading blob whose uploader is the person or one of their bots,
+  including files in rooms another erasure removed. That is about 35 days after the request.
+- *Markers removed.* The lifecycle later removes the lone markers. KyMessages does not wait for it,
+  and confirms nothing about a provider replica outside the bucket.
+
+Each queued item is re-checked at most every 6 hours, and a replayed erasure does not re-read
+items already waiting. An org purge refuses new uploads once the org is deleted, waits until every
+upload begun before the deletion has settled, and confirms its prefix only once each queued delete
+of the org has finished on its own; its last step re-checks the queue, completes the org's
+still-pending accepted erasures, and drops their state and the retained charges in one
+transaction. An org whose storage address is unknown or invalid is deferred and never marked
+purged; a later signed snapshot can supply a missing address, and a recorded address never
+changes, not even with the deletion. A queued key that keeps failing as an invalid address stays
+queued and charged; an operator who has verified the object absent removes its
+`pending_blob_deletes` row. Self-hosted and every other build keep `delete`, which removes every
+version immediately. The local attachment mirror remains off in multi mode.
 
 **Built (PR 6, startup still gated).** `blobs.S3Store` is the multi-mode backend when
 `KY_ATTACHMENTS_S3_*` is set (§9.2; single mode refuses the variables). It seals every object
@@ -436,10 +456,12 @@ after the whole object authenticates. Migration 66 adds `retained_attachment_ver
 `attachments.version_id`. A member's message delete moves each posted file's version into the
 retained table in the same transaction, snapshotting the uploader, and adds a delete marker:
 the bytes stay in the bucket and in the org's pool. Erasure and org purge call `Erase` and
-`DeletePrefix`, which remove every version and marker, and only then drop the retained rows.
+`DeletePrefix` (delete mode: every version and marker at once; hosted: the contract above), and
+drop the retained rows only once the objects are confirmed absent.
 An unsent upload (staged delete, expiry) and a failed upload commit are erased, not retained:
 they were never posted (decided in PR 6; open to the owner). A PUT that may have landed without
-a version receipt is erased at once, so no unaccounted object remains.
+a version receipt is erased at once (hosted: hidden, its upload intent keeping it queued), so no
+unaccounted object remains.
 
 **Built: retained-version expiry (owner, 16 Dec 2026).** Hosted buckets expire noncurrent
 versions 35 days after they stop being current, and hosted app keys may write delete markers but
