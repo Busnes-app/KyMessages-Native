@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,6 +32,7 @@ func newHostedFixture(t *testing.T) *hostedFixture {
 	srv, _, st, _ := newReplicas(t, withPool(t, &fakePool{headroom: 1 << 20}))
 	alice, tok := createOrgUser(t, st, "usr_he_alice", "healice", "user", replicaOrgA)
 	b := &hostedBucket{Backend: api.BlobsForTest(srv), versions: map[string][]fakeVersion{}, lifecycleMode: true}
+	attachRealHostedStore(t, b) // the store with the hosted app policy, when it is set up
 	api.SetBlobsForTest(srv, b)
 	api.SetPurgeSettleForTest(srv, time.Nanosecond)
 	room := roomOf(t, doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms", tok, map[string]any{"kind": store.RoomKindChannel, "name": "he"}, nil))
@@ -324,7 +326,12 @@ func TestHostedPurgeDefersOnlyAnOrgWithoutAnAddress(t *testing.T) {
 	for _, org := range []string{missing, empty, healthy} {
 		f.deleteOrg(t, org)
 	}
-	_ = f.srv.PurgeDeletedOrgs(ctx, func() bool { return true })
+	if err := f.srv.PurgeDeletedOrgs(ctx, func() bool { return true }); err != nil {
+		t.Fatalf("an unknown address failed the job instead of deferring its org: %v", err)
+	}
+	if due, err := f.st.Chat().DuePurgeTenants(ctx, time.Now().Add(time.Hour)); err != nil || len(due) != 0 {
+		t.Fatalf("orgs without an address not deferred: %v %v", due, err)
+	}
 	ids, err := f.st.Chat().DeletedUnpurgedTenants(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -350,34 +357,57 @@ func TestHostedPurgeDefersOnlyAnOrgWithoutAnAddress(t *testing.T) {
 	}
 }
 
-// Finding 6: the erasure is accepted with its work durably queued even when the caller gives up
-// during the first storage request; the sweep then finishes what the request could not.
-func TestHostedErasureSurvivesTheCallersDeadline(t *testing.T) {
+// Finding 4 (round 2): the erased-subject feed accepts each erasure without storage work, so a
+// storage that never answers stalls neither the next subject nor the org list read in the same
+// ten-second sync; the queued blobs wait for the sweep.
+func TestErasedFeedDoesNoStorageWork(t *testing.T) {
 	t.Parallel()
-	f := newHostedFixture(t)
-	first, second := f.upload(t, f.tok, f.room), f.upload(t, f.tok, f.room)
-	f.post(t, f.tok, f.room, first)
-	f.post(t, f.tok, f.room, second)
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx := context.Background()
+	e := newSyncEnv(t)
+	b := &hostedBucket{Backend: api.BlobsForTest(e.srv), versions: map[string][]fakeVersion{}, lifecycleMode: true, slowErase: 1 << 20}
+	api.SetBlobsForTest(e.srv, b)
+	org, other := syncOrgID(0), syncOrgID(1)
+	e.dir.list(listedOrg{ID: org, Status: "active", Enabled: true, Revision: 1})
+	if err := e.srv.SyncTenancy(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	var subjects []erasedSubject
+	for i, name := range []string{"feed_a", "feed_b"} {
+		u, _ := createOrgUser(t, e.st, "usr_"+name, name, "user", org)
+		room := &store.Room{TenantID: org, Kind: store.RoomKindChannel, CreatedBy: u.ID, Name: name}
+		if err := e.st.Chat().CreateRoom(ctx, room, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.st.Chat().CreateAttachment(ctx, &store.Attachment{ID: "att_" + name + "_0001", TenantID: org, RoomID: room.ID, UploaderID: u.ID, BlobKey: "att_" + name + "_0001", Filename: "f", MimeType: "application/octet-stream", SizeBytes: 5, SHA256Hex: strings.Repeat("c", 64), VersionID: "v-" + name}); err != nil {
+			t.Fatal(err)
+		}
+		subjects = append(subjects, erasedSubject{Sub: u.SSOSubject, OrgID: org, Revision: int64(7 + i)})
+	}
+	e.dir.list(listedOrg{ID: org, Status: "active", Enabled: true, Revision: 1}, listedOrg{ID: other, Status: "active", Enabled: true, Revision: 2})
+	e.dir.mu.Lock()
+	e.dir.erased = subjects
+	e.dir.mu.Unlock()
+	sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	f.bucket.mu.Lock()
-	f.bucket.slowErase, f.bucket.onSlow = 1, cancel // the caller gives up during the first erase
-	f.bucket.mu.Unlock()
-	if rec := postErasedCtx(t, ctx, f.srv, f.alice.SSOSubject, replicaOrgA); rec.Code != http.StatusOK {
-		t.Fatalf("erasure not accepted when its caller gave up: %d %s", rec.Code, rec.Body.String())
+	if err := e.srv.SyncTenancy(sctx, false); err != nil {
+		t.Fatalf("sync stalled: %v", err)
 	}
-	if pending := pendingDeletes(t, f.st); pending != 2 || f.audits(t, "sso.user_erased") != 0 {
-		t.Fatalf("%d queued, %d audits; want both files queued and no completion", pending, f.audits(t, "sso.user_erased"))
+	for _, id := range []string{"usr_feed_a", "usr_feed_b"} {
+		if _, err := e.st.Users().GetUserByID(ctx, id); err == nil {
+			t.Fatalf("%s not erased", id)
+		}
 	}
-	now := time.Now()
-	f.sweep(t, now.Add(time.Hour))
-	if f.bucket.current(first) || f.bucket.current(second) {
-		t.Fatal("the sweep did not finish hiding the files")
+	if e.status(t, other) != store.TenantStatusActive {
+		t.Fatal("the org list behind the erasures was not applied")
 	}
-	f.bucket.lifecycle()
-	f.sweep(t, now.Add(8*time.Hour))
-	if f.audits(t, "sso.user_erased") != 1 || pendingDeletes(t, f.st) != 0 {
-		t.Fatal("erasure not completed after the lifecycle")
+	if n := pendingDeletes(t, e.st); n != 2 {
+		t.Fatalf("%d queued blob deletes, want both files", n)
+	}
+	b.mu.Lock()
+	calls := b.erases + b.deletes
+	b.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("the feed made %d storage calls", calls)
 	}
 }
 
@@ -408,3 +438,89 @@ func (f *hostedFixture) counts() (deletes, erases int) {
 }
 
 // Finding 5 is TestHostedBuildLifecycleErasure in internal/config (the hosted build).
+
+// Finding 1 (round 2): a purge finishes only right after its own confirmed listing. A lost lease
+// renewal at any step ends that attempt, and a later healthy attempt does not finish without
+// listing: with an object still stored, no interleaving of failed renewals purges the org.
+func TestHostedPurgeNeverFinishesWithoutItsOwnListing(t *testing.T) {
+	t.Parallel()
+	f := newHostedFixture(t)
+	key := f.upload(t, f.tok, f.room)
+	f.post(t, f.tok, f.room, key)
+	f.deleteOrg(t, replicaOrgA)
+	ctx := context.Background()
+	for failAt := 1; failAt <= 8; failAt++ {
+		if err := f.st.Chat().DeferTenantPurge(ctx, replicaOrgA, time.UnixMilli(0)); err != nil {
+			t.Fatal(err)
+		}
+		calls := 0
+		_ = f.srv.PurgeDeletedOrgs(ctx, func() bool { calls++; return calls != failAt })
+		if f.audits(t, "tenancy.org_purged") != 0 {
+			t.Fatalf("purged with an object still stored (renewal %d failed)", failAt)
+		}
+	}
+	if f.bucket.current(key) {
+		t.Fatal("no attempt hid the org's object")
+	}
+	f.bucket.lifecycle()
+	if !f.purge(t, replicaOrgA) {
+		t.Fatal("not purged once the object was gone")
+	}
+}
+
+// Finding 2 (round 2): an erasure in a deleted org completes only with the org's purge, after
+// its whole prefix is confirmed empty, even when the purge already removed the person's rows.
+func TestHostedErasureInADeletedOrgWaitsForThePurge(t *testing.T) {
+	t.Parallel()
+	f := newHostedFixture(t)
+	key := f.upload(t, f.tok, f.room)
+	f.post(t, f.tok, f.room, key)
+	f.deleteOrg(t, replicaOrgA)
+	ctx := context.Background()
+	calls := 0 // the purge removes the attachment rows, then loses its lease
+	_ = f.srv.PurgeDeletedOrgs(ctx, func() bool { calls++; return calls <= 2 })
+	if rec := postErased(t, f.srv, f.alice.SSOSubject, replicaOrgA); rec.Code != http.StatusOK {
+		t.Fatalf("erasure: %d %s", rec.Code, rec.Body.String())
+	}
+	if f.audits(t, "sso.user_erased") != 0 {
+		t.Fatal("erasure in a deleted org completed before its prefix was confirmed empty")
+	}
+	if f.purge(t, replicaOrgA) || f.bucket.current(key) {
+		t.Fatal("purge finished, or left the object current")
+	}
+	f.bucket.lifecycle()
+	if !f.purge(t, replicaOrgA) {
+		t.Fatal("not purged once every object was gone")
+	}
+	if n := f.audits(t, "sso.user_erased"); n != 1 {
+		t.Fatalf("%d completion audits, want 1", n)
+	}
+}
+
+// Finding 6 (round 2): once uploads have settled every purge attempt hides the org's current
+// objects, even while an erasure's queued deletes still drain, so no member's file waits for them.
+func TestHostedPurgeHidesWhileQueuedDeletesDrain(t *testing.T) {
+	t.Parallel()
+	f := newHostedFixture(t)
+	bob, bobTok := createOrgUser(t, f.st, "usr_he_bob2", "hebob2", "user", replicaOrgA)
+	if r := doBearerJSON(t, f.srv, http.MethodPost, "/api/v1/rooms/"+f.room+"/members", f.tok, map[string]any{"user_id": bob.ID}, nil); r.Code/100 != 2 {
+		t.Fatalf("add member: %d %s", r.Code, r.Body.String())
+	}
+	mine := f.upload(t, f.tok, f.room)
+	f.post(t, f.tok, f.room, mine)
+	bobs := f.upload(t, bobTok, f.room)
+	f.post(t, bobTok, f.room, bobs)
+	if rec := postErasedOnly(t, f.srv, f.alice.SSOSubject, replicaOrgA); rec.Code != http.StatusOK {
+		t.Fatalf("erasure: %d %s", rec.Code, rec.Body.String())
+	}
+	f.deleteOrg(t, replicaOrgA)
+	if pendingDeletes(t, f.st) == 0 {
+		t.Fatal("fixture: the erasure queued nothing")
+	}
+	if f.purge(t, replicaOrgA) {
+		t.Fatal("purged with queued deletes")
+	}
+	if f.bucket.current(bobs) {
+		t.Fatal("another member's file stayed current behind the queued deletes")
+	}
+}

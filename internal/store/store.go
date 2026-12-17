@@ -690,8 +690,8 @@ type ChatStore interface {
 	PendingBlobDeletes(ctx context.Context, limit int) ([]BlobRef, error)
 	QueueUploadIntent(ctx context.Context, tenantID, key, uploaderID string, notBefore int64) error
 	QueueLateUploadCleanup(ctx context.Context, tenantID, key, uploaderID string) error
+	AdmitUpload(ctx context.Context, tenantID, reservationID, key, uploaderID string, activeUploader bool, notBefore int64) error
 	DuePendingBlobDeletes(ctx context.Context, limit int, now time.Time, lease time.Duration) ([]BlobRef, error)
-	DueErasureBlobDeletes(ctx context.Context, tenantID, ownerID string, limit int, now time.Time, lease time.Duration) ([]BlobRef, error)
 	ClearPendingBlobDeletes(ctx context.Context, refs []BlobRef) error
 	DeferPendingBlobDeletes(ctx context.Context, refs []BlobRef, until time.Time) error
 	// DueRetainedVersions lists retained versions eligible for an expiry check (hosted TTL);

@@ -25,7 +25,21 @@ import (
 	"github.com/google/uuid"
 )
 
+// postErased delivers user.erased and then runs one attachment sweep, which is what erases the
+// queued blobs (the webhook only accepts the erasure and does no storage work).
 func postErased(t *testing.T, srv http.Handler, sub, org string, eventIDs ...string) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := postErasedOnly(t, srv, sub, org, eventIDs...)
+	if s, ok := srv.(*api.Server); ok && rec.Code == http.StatusOK {
+		if _, err := s.SweepOrphanAttachments(context.Background(), time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return rec
+}
+
+// postErasedOnly delivers user.erased and nothing else.
+func postErasedOnly(t *testing.T, srv http.Handler, sub, org string, eventIDs ...string) *httptest.ResponseRecorder {
 	t.Helper()
 	body, _ := json.Marshal(map[string]any{"schemas": []string{"urn:ietf:params:scim:schemas:core:2.0:User"}, "id": sub, "externalId": sub, "active": false, "org_id": org})
 	req := httptest.NewRequest(http.MethodPost, "/api/sso/kyidentity/sync", bytes.NewReader(body))

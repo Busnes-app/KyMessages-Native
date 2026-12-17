@@ -301,6 +301,41 @@ func (c *chatStore) QueueUploadIntent(ctx context.Context, tenantID, key, upload
 	return nil
 }
 
+// AdmitUpload is the last check before an upload publishes its blob, and records its intent.
+// Under the upload commit's tenant lock it requires the upload's quota reservation to still
+// exist (an erasure deletes the uploader's reservations), the org not deleted and, when
+// activeUploader (multi mode), the uploader still active (erasure deactivates the person and
+// their bots first). It then queues the intent, keeping the uploader, in the same transaction.
+// So an erasure either sees the intent and waits for its blob, or the upload stops before it
+// writes anything (ErrForbidden).
+func (c *chatStore) AdmitUpload(ctx context.Context, tenantID, reservationID, key, uploaderID string, activeUploader bool, notBefore int64) error {
+	tenantID = normalizeTenant(tenantID)
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := c.lockAttachmentQuotaTx(ctx, tx, tenantID); err != nil {
+		return err
+	}
+	q := `SELECT 1 FROM attachment_upload_reservations r WHERE r.id = ? AND r.tenant_id = ? AND r.uploader_id = ?
+ AND NOT EXISTS (SELECT 1 FROM tenants t WHERE t.id = r.tenant_id AND t.status = 'deleted')`
+	if activeUploader {
+		q += ` AND EXISTS (SELECT 1 FROM users u WHERE u.id = r.uploader_id AND u.status = 'active')`
+	}
+	var one int
+	if err := tx.QueryRowContext(ctx, c.store.rebind(q), reservationID, tenantID, uploaderID).Scan(&one); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrForbidden
+		}
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO pending_blob_deletes (tenant_id, blob_key, user_id, not_before, uploader_id) VALUES (?, ?, '', ?, ?)`), tenantID, key, notBefore, uploaderID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // QueueLateUploadCleanup records a blob published after its upload lost the intent. Replacing
 // an old sweep claim prevents its completion from clearing this new cleanup.
 func (c *chatStore) QueueLateUploadCleanup(ctx context.Context, tenantID, key, uploaderID string) error {
@@ -317,13 +352,6 @@ func (c *chatStore) QueueLateUploadCleanup(ctx context.Context, tenantID, key, u
 // before it erases leaves them due again once the lease ends.
 func (c *chatStore) DuePendingBlobDeletes(ctx context.Context, limit int, at time.Time, lease time.Duration) ([]BlobRef, error) {
 	return c.duePendingBlobDeletes(ctx, limit, at, lease, "", nil)
-}
-
-// DueErasureBlobDeletes is DuePendingBlobDeletes for one person's erasure: the due entries it
-// owns or whose uploader is the person or one of their bots. A deferred entry is not due, so a
-// replayed erasure does not re-read objects already waiting for the bucket's lifecycle.
-func (c *chatStore) DueErasureBlobDeletes(ctx context.Context, tenantID, ownerID string, limit int, at time.Time, lease time.Duration) ([]BlobRef, error) {
-	return c.duePendingBlobDeletes(ctx, limit, at, lease, ` AND tenant_id = ? AND (user_id = ? OR uploader_id = ? OR uploader_id IN (SELECT user_id FROM user_erasure_actors WHERE tenant_id = ? AND owner_user_id = ?))`, []any{tenantID, ownerID, ownerID, tenantID, ownerID})
 }
 
 func (c *chatStore) duePendingBlobDeletes(ctx context.Context, limit int, at time.Time, lease time.Duration, where string, args []any) ([]BlobRef, error) {
@@ -456,7 +484,14 @@ func (c *chatStore) ClearPendingBlobDeletes(ctx context.Context, refs []BlobRef)
 			return err
 		}
 	}
-	rows, err := tx.QueryContext(ctx, c.store.rebind(`UPDATE user_erasure_state SET completed_at = ? WHERE completed_at IS NULL AND NOT EXISTS (SELECT 1 FROM pending_blob_deletes p WHERE p.tenant_id = user_erasure_state.tenant_id AND (p.user_id = user_erasure_state.user_id OR p.uploader_id = user_erasure_state.user_id OR p.uploader_id IN (SELECT a.user_id FROM user_erasure_actors a WHERE a.tenant_id = p.tenant_id AND a.owner_user_id = user_erasure_state.user_id)))
+	// Completion here needs, besides no queued delete owned by the person or uploaded by them or one
+	// of their bots: the org not deleted (a deleted org's erasures complete only in MarkTenantPurged,
+	// after its whole prefix is confirmed empty) and no queued delete in the org whose uploader is
+	// unknown (uploader_id empty: written before migration 83 or by an older replica).
+	rows, err := tx.QueryContext(ctx, c.store.rebind(`UPDATE user_erasure_state SET completed_at = ? WHERE completed_at IS NULL
+ AND NOT EXISTS (SELECT 1 FROM tenants t WHERE t.id = user_erasure_state.tenant_id AND t.status = 'deleted')
+ AND NOT EXISTS (SELECT 1 FROM pending_blob_deletes u WHERE u.tenant_id = user_erasure_state.tenant_id AND u.uploader_id = '')
+ AND NOT EXISTS (SELECT 1 FROM pending_blob_deletes p WHERE p.tenant_id = user_erasure_state.tenant_id AND (p.user_id = user_erasure_state.user_id OR p.uploader_id = user_erasure_state.user_id OR p.uploader_id IN (SELECT a.user_id FROM user_erasure_actors a WHERE a.tenant_id = p.tenant_id AND a.owner_user_id = user_erasure_state.user_id)))
  AND NOT EXISTS (SELECT 1 FROM pending_call_evictions p WHERE p.tenant_id=user_erasure_state.tenant_id AND (p.user_id=user_erasure_state.user_id OR p.user_id IN(SELECT a.user_id FROM user_erasure_actors a WHERE a.tenant_id=p.tenant_id AND a.owner_user_id=user_erasure_state.user_id))) AND NOT EXISTS (SELECT 1 FROM retained_attachment_versions v WHERE v.tenant_id=user_erasure_state.tenant_id AND (v.uploader_id=user_erasure_state.user_id OR v.uploader_id IN (SELECT a.user_id FROM user_erasure_actors a WHERE a.tenant_id=v.tenant_id AND a.owner_user_id=user_erasure_state.user_id))) RETURNING user_id`), time.Now().UnixMilli())
 	if err != nil {
 		return err

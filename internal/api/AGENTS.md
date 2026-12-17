@@ -85,36 +85,48 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   `TestUserErasedAfterUserDeleted`). Multi-mode uploads commit only for an active uploader, and a
   multi-mode call join re-checks the account after its peer registers, leaving the call and
   answering 401 when it no longer serves (`TestCallJoinOverlappingErasureIsRefused`). The
-  attachment sweep drains `pending_blob_deletes`, each entry on its own in a random sample, so one failing blob holds back nothing (`TestErasureQueuesStragglerBlobs`, `TestQueuedBlobDeletesAreIndependent`). It starts no erase once its context ends, bounds each object-store erase by that context (`blobs.ContextEraser`), and clears finished erases in groups of 20 under a separate 10-second context, the only step that may outlive the run, so a slow entry never discards earlier successes. `blobs.ErrInvalidKey` is not success: the entry and any retained charge stay queued and are counted. Every run with unfinished work logs erased/invalid/failed/unstarted/unrecorded counts (`TestDrainCheckpointsBeforeASlowErase`). The sweep's staged-file purge only removes rows and queues their blobs, leaving the erases to this drain (`TestStagedCleanupStopsAfterCancellation`). With `KY_ATTACHMENTS_RETAINED_VERSION_TTL` set, the sweep first runs `reconcileRetainedVersions` (`retained_expiry.go`): at most 100 versions and one minute per run, each version's read plus any re-hide within its own 15-second deadline, and each version re-read at most every 6 hours. It releases a charge only when `blobs.Versions.VersionState` shows the recorded version gone and no other data under the key; re-hides (`Versions.Hide`, a delete marker, never started after the deadline or the run ends) a recorded version that is still current with no live row; leaves a different current version (a restore) or a live row alone and counts it unexpected; and never calls `Erase`, which hosted app keys may not perform. Every attempted version is recorded (released, or `checked_at` stamped, failures and timeouts included) so a slow key cannot block the rest; unstarted ones stay due. Its log line counts committed releases and acknowledged re-hides, the waiting/unexpected observations, and unfinished invalid/failed/unstarted/unrecorded work, never keys or orgs (`TestRetainedExpiry*`). KyMessages has no metrics endpoint; these log lines are the counters. In multi
+  attachment sweep drains `pending_blob_deletes`, each entry on its own in a random sample, so one failing blob holds back nothing (`TestErasureQueuesStragglerBlobs`, `TestQueuedBlobDeletesAreIndependent`). It starts no erase once its context ends, bounds each object-store erase by that context and `blobEraseTimeout` (`blobs.ContextEraser`), and clears finished erases in groups of 20 under a separate 10-second context, the only step that may outlive the run, so a slow entry never discards earlier successes. `blobs.ErrInvalidKey` is not success: the entry and any retained charge stay queued and are counted. Every run with unfinished work logs erased/invalid/failed/unstarted/unrecorded counts (`TestDrainCheckpointsBeforeASlowErase`). The sweep's staged-file purge only removes rows and queues their blobs, leaving the erases to this drain (`TestStagedCleanupStopsAfterCancellation`). With `KY_ATTACHMENTS_RETAINED_VERSION_TTL` set, the sweep first runs `reconcileRetainedVersions` (`retained_expiry.go`): at most 100 versions and one minute per run, each version's read plus any re-hide within its own 15-second deadline, and each version re-read at most every 6 hours. It releases a charge only when `blobs.Versions.VersionState` shows the recorded version gone and no other data under the key; re-hides (`Versions.Hide`, a delete marker, never started after the deadline or the run ends) a recorded version that is still current with no live row; leaves a different current version (a restore) or a live row alone and counts it unexpected; and never calls `Erase`, which hosted app keys may not perform. Every attempted version is recorded (released, or `checked_at` stamped, failures and timeouts included) so a slow key cannot block the rest; unstarted ones stay due. Its log line counts committed releases and acknowledged re-hides, the waiting/unexpected observations, and unfinished invalid/failed/unstarted/unrecorded work, never keys or orgs (`TestRetainedExpiry*`). KyMessages has no metrics endpoint; these log lines are the counters. In multi
   mode every replica drops a whole-user `auth.revoked` user's call seats (`Hub.SetUserRevokeHandler`),
   and call reconciliation removes member peers whose account no longer serves
   (`CallManager.SetUserCheck`, `TestUserRevocationDropsRemoteCallSeats`).
+- Hosted erasure invariants (spec §9.4; each has a test that fails without it):
+  1. `purgeTenant` calls `MarkTenantPurged` only directly after its own successful
+     `DeletePrefixContext` (nil: deleted, or in lifecycle mode no data version left), with `held()`
+     true at every step and the org's queue empty; a false `held()` ends the attempt and no
+     earlier run, queue state or missing object store stands in for the listing
+     (`TestHostedPurgeNeverFinishesWithoutItsOwnListing`).
+  2. An erasure in a deleted org completes only in `MarkTenantPurged`
+     (`TestHostedErasureInADeletedOrgWaitsForThePurge`).
+  3. An upload writes its object only after `store.AdmitUpload` (reservation alive, uploader active
+     in multi mode, org not deleted, intent recorded with the uploader, one transaction under the
+     tenant lock); refused, it answers 403 before writing (`TestAdmitUploadSerializesWithErasure`).
+  4. No erasure completes while its org has a queued delete of unknown uploader
+     (`TestUnknownUploaderBlocksErasureCompletion`).
 - `PurgeDeletedOrgs` is the leased `org_purge` job: per due deleted org, least recently deferred
   first (skipping and auditing `tenancy.staff_org_purge_refused` for `DefaultTenantID` and
-  `StaffOrgID`), `purgeTenant` deletes its attachment rows in batches of 200 (re-checking the lease
-  before each) and `store.PurgeTenantRows`, with no storage request. It then waits `uploadSettle`
-  (the longest upload and commit window plus one object write, about 20 min) from the purge's
-  start, so no upload begun before the deletion can still publish (new ones are refused), and
-  until every queued blob delete of the org has finished on its own. Only then does it delete the
-  whole prefix within the job's context (`blobs.ContextPrefixDeleter`), drain SFU cleanup and call
-  `MarkTenantPurged`, which re-checks the queue. An org that is not ready is deferred alone
-  (`purgeRetryEvery` 15 min while deletes drain, `erasureRecheckEvery` 6 h while hidden objects
-  await the lifecycle or its address is `blobs.ErrUnknownCell` / `ErrInvalidKey`); an org whose step
-  failed is retried next run; the job always moves on to the next org
+  `StaffOrgID`), `purgeTenant` deletes its attachment rows in batches of 200 and
+  `store.PurgeTenantRows`, with no storage request. After `uploadSettle` (about 20 min from the
+  purge's start, so no upload admitted before the deletion can still publish) every attempt deletes
+  or hides the whole prefix within the job's context, even while queued deletes drain
+  (`TestHostedPurgeHidesWhileQueuedDeletesDrain`); it finishes (SFU cleanup, `MarkTenantPurged`) only
+  when that prefix is confirmed empty and the queue is empty. An org that is not ready is deferred
+  alone (`purgeRetryEvery` 15 min while deletes drain, `erasureRecheckEvery` 6 h while hidden objects
+  await the lifecycle or its address is `blobs.ErrUnknownCell` / `ErrInvalidKey`, the settle window
+  while uploads settle); an org whose step failed is retried next run; the job always moves on
   (`TestTenancySyncDeletedOrgIsPurged`, `TestHostedPurge*`, `TestLifecycleOrgPurgeWaitsForTheBucket`).
 - `eraseUser` (`user.erased`) deactivates the account, deletes its sessions and revokes it, then
-  `store.EraseUser` deletes the rows and queues every blob in the same transaction before any
-  storage request; then SFU cleanup, then a bounded pass (`eraseUserBatch`, within the caller's
-  context) over this erasure's due entries (`DueErasureBlobDeletes`), and a completion check on
-  its own short context. The answer means accepted, not erased: a caller that gives up, a failed
-  or slow erase, or objects awaiting the bucket's lifecycle leave the work queued for the sweep
-  (`TestHostedErasureSurvivesTheCallersDeadline`, `TestHostedErasureReplayDoesNotReReadDeferredObjects`).
-  Under lifecycle erasure every erase path treats `ErrErasurePending` as unfinished: the entry
-  stays, the drain defers it 6 h, and `sso.user_erased` is written only when the last object it
-  waits for is confirmed absent (`TestLifecycleUserErasurePendingUntilTheBucketRemovesIt`,
-  `TestLifecycleStagedCleanupWaitsForTheBucket`). A queued key that keeps failing as an invalid
-  address stays queued and charged; the repair is an operator verifying the object absent and
-  deleting its `pending_blob_deletes` row.
+  `store.EraseUser` deletes the rows and queues every blob in the same transaction, then SFU cleanup
+  and a completion check. It does no storage work, so the erased-subject feed and the org list read
+  behind it never wait on an object (`TestErasedFeedDoesNoStorageWork`); the attachment sweep erases
+  each queued blob within `blobEraseTimeout` (30 s). The answer means accepted, not erased. Under
+  lifecycle erasure every erase path treats `ErrErasurePending` as unfinished: the entry stays, the
+  drain defers it 6 h, and `sso.user_erased` is written only when the last object it waits for is
+  confirmed absent (`TestLifecycleUserErasurePendingUntilTheBucketRemovesIt`,
+  `TestLifecycleStagedCleanupWaitsForTheBucket`, `TestHostedErasureWaitsFor*`). A queued key that keeps
+  failing as an invalid address stays queued and charged; the repair is an operator verifying the
+  object absent and deleting its `pending_blob_deletes` row. The `TestHosted*` erasure tests run
+  against a real lifecycle `S3Store` on the CI MinIO with the hosted app policy when
+  `KY_TEST_S3_HOSTED_*` is set (`attachRealHostedStore`), and against an in-memory model otherwise.
   `SyncTenancy(full)` is the leased
   `tenancy_sync` job (incremental every 10 s, full once a day when `TenancyFullSyncDue`);
   `StartupTenancySync` runs before serving. `handleKyIdentitySyncWebhook` answers `403` for `sso.ErrSyncStaffOrgProtected`.

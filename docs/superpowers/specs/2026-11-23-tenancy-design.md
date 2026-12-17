@@ -200,13 +200,12 @@ Multi mode, `origin/main` plus PR #27. Every row has a cross-org test in
    separately (§9.4). Idempotent.
 3. **`org.deleted` purges nothing.** `ApplyTenantLifecycle` sets `status` only
    (`internal/store/chat.go:188-200`). **Fix:** after the status write commits, a leased job
-   (§8.1) purges the org in batches. For each batch of `attachments` rows it deletes the blobs
-   first, then the rows, so an interrupted run leaves rows that still point at every remaining
-   blob, and the next run finishes them. A missing blob counts as deleted. When no attachment
-   rows remain, it deletes the other tables, child tables first. In S3 a final
-   `DeletePrefix("orgs/<org_id>/")` catches any object without a row, such as one whose upload
-   died between `PUT` and commit. The `tenants` row stays as a tombstone, so
-   a late event cannot revive it.
+   (§8.1) purges the org. As built it deletes the rows first (attachments in batches, then the
+   other tables, child tables first) and then deletes, or on hosted cells hides, the org's whole
+   prefix (`orgs/<org_id>/`), which covers every object with or without a row, such as one whose
+   upload died between `PUT` and commit. It is marked purged only right after its own confirmed
+   prefix delete or empty listing (§9.4). The `tenants` row stays as a tombstone, so a late event
+   cannot revive it.
 4. **A restore must not bring back a deleted org or an erased person.** A backup taken before
    the deletion has no tombstone, so the restored database cannot be the authority. KyIdentity
    is. Multi mode re-reads `GET /api/suite/erased` from `since=0` and the org list
@@ -426,27 +425,49 @@ the only value it accepts. Four states are kept apart:
 
 - *Accepted.* `user.erased` answers 200 once the person's rows are deleted and every blob they
   named (and every retained copy) is queued in the same transaction. Acceptance is not deletion.
-- *Hidden.* Every erase path (a person's erasure, an org purge, an upload rollback, staged-upload
-  cleanup) writes a delete marker over each current object, which stops it being served and starts
-  the lifecycle clock. The work stays queued (an org stays unpurged).
+- *Hidden.* The attachment sweep (for a person's erasure, an upload rollback or staged-upload
+  cleanup) and the org purge write a delete marker over each current object, which stops it being
+  served and starts the lifecycle clock; for an erasure that is within a sweep (15 minutes) of the
+  request. The work stays queued (an org stays unpurged).
 - *Confirmed absent.* A version listing of the key (or the org prefix) shows no data version left
   in this bucket. Only then is the queued delete cleared, and a person's erasure is recorded
   complete (`sso.user_erased`, once) when nothing it waits for remains: its own queued deletes and
   every queued, staged or still-uploading blob whose uploader is the person or one of their bots,
-  including files in rooms another erasure removed. That is about 35 days after the request.
+  including files in rooms another erasure removed. That is about 35 days after the hide.
 - *Markers removed.* The lifecycle later removes the lone markers. KyMessages does not wait for it,
   and confirms nothing about a provider replica outside the bucket.
 
-Each queued item is re-checked at most every 6 hours, and a replayed erasure does not re-read
-items already waiting. An org purge refuses new uploads once the org is deleted, waits until every
-upload begun before the deletion has settled, and confirms its prefix only once each queued delete
-of the org has finished on its own; its last step re-checks the queue, completes the org's
-still-pending accepted erasures, and drops their state and the retained charges in one
-transaction. An org whose storage address is unknown or invalid is deferred and never marked
-purged; a later signed snapshot can supply a missing address, and a recorded address never
-changes, not even with the deletion. A queued key that keeps failing as an invalid address stays
-queued and charged; an operator who has verified the object absent removes its
-`pending_blob_deletes` row. Self-hosted and every other build keep `delete`, which removes every
+Completion rests on four invariants, each a final authoritative check rather than bookkeeping:
+
+1. **An org is marked purged only directly after its own confirmed prefix.** The purge's final
+   step runs only in the same attempt as a successful prefix delete (delete mode) or a listing
+   that found no data version (lifecycle), with the job's lease renewed at every step and the
+   org's delete queue empty (re-checked in the final transaction). A lost renewal ends the
+   attempt; an earlier attempt, the queue, or a missing object store never stands in for the
+   listing.
+2. **An erasure in a deleted org completes only with that purge.** Its final transaction records
+   every still-pending accepted erasure complete, once, then drops their state. So whatever the
+   purge removed first (rows, attachments), no erasure in the org completes on bookkeeping alone.
+3. **Nothing can publish behind a completed erasure.** An upload writes its object only after
+   `AdmitUpload`, which, under the same tenant lock as the erasure, requires the reservation to
+   survive (erasure deletes it), the uploader (person or bot) to still be active and the org not
+   deleted, and records the upload's intent, with its uploader, in the same transaction. A purge
+   also waits an upload settle window (about 20 minutes) after it starts.
+4. **No erasure completes while an unattributed queued delete remains in its org.** Every queued
+   delete records its uploader. Entries written before this version are backfilled from a
+   surviving retained copy or attachment row, and the rest (and any written by an older replica)
+   have no uploader, which blocks completion in their org until they are confirmed gone.
+
+`user.erased` does no storage work: it revokes access, deletes the rows and queues their blobs
+durably, so a slow object never delays the erased-subject feed or the org list behind it. The
+attachment sweep erases (or hides) each queued blob within its own 30-second deadline from a
+random sample, and re-checks hidden ones at most every 6 hours. Every purge attempt after the
+settle window lists, and hides, the whole prefix, even while queued deletes still drain, so no
+member's file waits for them; finishing still needs the queue empty. A recorded storage address
+never changes, not even with the deletion; an org with none is deferred alone and can take one
+from a later signed snapshot. A queued key that keeps failing as an invalid address stays queued
+and charged; an operator who has verified the object absent removes its `pending_blob_deletes`
+row. Self-hosted and every other build keep `delete`, which removes every
 version immediately. The local attachment mirror remains off in multi mode.
 
 **Built (PR 6, startup still gated).** `blobs.S3Store` is the multi-mode backend when

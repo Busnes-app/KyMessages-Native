@@ -219,10 +219,17 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   claim): upload intents and late cleanups take it from the request, staged removals and erasure
   queueing from the attachment row (another person's file in a room an erasure removes included),
   retained copies from their uploader. `ErasureBlobs` finds the person's (and their bots') entries by
-  owner or uploader; `DueErasureBlobDeletes` selects the due ones (never deferred ones); and
-  `ClearPendingBlobDeletes` records an erasure complete only when no queued entry is owned by the
-  person or uploaded by them or one of their bots, besides the retained and SFU checks
-  (`TestHostedErasureWaitsFor*`).
+  owner or uploader; and `ClearPendingBlobDeletes` records an erasure complete only when no queued
+  entry is owned by the person or uploaded by them or one of their bots, the org is not deleted
+  (its erasures complete in `MarkTenantPurged`), and no queued entry of the org has an unknown
+  (empty) uploader, besides the retained and SFU checks (`TestHostedErasureWaitsFor*`,
+  `TestUnknownUploaderBlocksErasureCompletion`). Migration 83 backfills `uploader_id` from a
+  surviving retained copy or attachment row of the key and leaves the rest empty
+  (`TestHostedErasureStateBackfillsUploaders`). `AdmitUpload(reservation, key, uploader,
+  activeUploader, notBefore)` is an upload's last step before it writes its object: under the tenant
+  lock it requires the reservation (erasure deletes it), the org not deleted and, in multi mode, the
+  uploader active, and queues the intent with its uploader in the same transaction
+  (`TestAdmitUploadSerializesWithErasure`); `QueueUploadIntent` remains for tests and tools.
 - A tenant directory snapshot never changes a recorded `home_region`, not even with the org's
   deletion; a deleted org with none takes it from a later snapshot, without reactivation
   (`TestTenantHomeRegionSurvivesDeletionAndCanBeRepaired`).

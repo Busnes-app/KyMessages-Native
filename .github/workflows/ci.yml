@@ -198,6 +198,8 @@ jobs:
           docker exec hosted mc admin policy create ky hosted-app /ci/hosted-app-policy.json
           docker exec hosted mc admin policy attach ky hosted-app --user "$KY_TEST_S3_HOSTED_APP_ACCESS_KEY"
       - run: go test -race -count=1 -run 'S3' ./internal/blobs/
+      # The hosted-erasure API tests against a real lifecycle S3Store on the hosted-policy store.
+      - run: go test -race -count=1 -run 'TestHosted(Erasure|Purge)|TestErasedFeed' ./internal/api/
       - if: failure()
         run: |
           docker logs s3 || true
