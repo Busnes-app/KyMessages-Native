@@ -104,7 +104,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:18.7-alpine3.24@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
+        image: mirror.gcr.io/library/postgres:18.7-alpine3.24@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
         env:
           POSTGRES_USER: ci
           POSTGRES_PASSWORD: ci
@@ -171,7 +171,7 @@ jobs:
         run: |
           docker run -d --name s3 --memory=512m --memory-swap=512m --cpus=1 --pids-limit=256 \
             -p 127.0.0.1:8333:8333 -v "$PWD/.github/ci/s3.json:/etc/s3.json:ro" \
-            chrislusf/seaweedfs:4.52@sha256:57877e32bb90073b37dc109b438ba66e84fd5ed9ced5f5c04f56444ef243ce59 \
+            mirror.gcr.io/chrislusf/seaweedfs:4.52@sha256:57877e32bb90073b37dc109b438ba66e84fd5ed9ced5f5c04f56444ef243ce59 \
             server -dir=/data -s3 -s3.port=8333 -s3.config=/etc/s3.json
           for _ in $(seq 60); do curl -s -o /dev/null http://127.0.0.1:8333 && break; sleep 1; done
           export AWS_ACCESS_KEY_ID="$KY_TEST_S3_ACCESS_KEY" AWS_SECRET_ACCESS_KEY="$KY_TEST_S3_SECRET_KEY" AWS_DEFAULT_REGION=us-east-1
@@ -414,7 +414,7 @@ jobs:
       - name: LiveKit SFU
         run: >-
           docker run -d --name livekit --network host
-          livekit/livekit-server:v1.13.11@sha256:25cd902de7cacbd5f1f779f6a6ac1eae20ba8f56b0935934ce6b0ab80d1e3d20
+          mirror.gcr.io/livekit/livekit-server:v1.13.11@sha256:25cd902de7cacbd5f1f779f6a6ac1eae20ba8f56b0935934ce6b0ab80d1e3d20
           --bind 127.0.0.1 --node-ip 127.0.0.1 --keys 'browserkey: browser-livekit-fixture-secret-0123456789'
       - run: npm run test:browser
         working-directory: web
@@ -462,6 +462,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # Docker Hub refuses GitHub-hosted runners intermittently: BuildKit and
+          # its FROM pulls go through Google's mirror (digest-pinned, same bytes).
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
       - name: Build image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
