@@ -157,13 +157,13 @@ func TestChatStoreMessagesSeqIdempotencyPaginationAndReadCursor(t *testing.T) {
 	}
 
 	// Read cursor is monotonic and clamped to room.last_seq (6).
-	cur, err := chat.UpdateReadCursor(ctx, store.DefaultTenantID, room.ID, "u_bob", 999)
-	if err != nil || cur != 6 {
-		t.Fatalf("clamped UpdateReadCursor = (%d, %v), want 6", cur, err)
+	cur, advanced, err := chat.UpdateReadCursor(ctx, store.DefaultTenantID, room.ID, "u_bob", 999)
+	if err != nil || cur != 6 || !advanced {
+		t.Fatalf("clamped UpdateReadCursor = (%d, %v, %v), want (6, true, nil)", cur, advanced, err)
 	}
-	cur, err = chat.UpdateReadCursor(ctx, store.DefaultTenantID, room.ID, "u_bob", 2)
-	if err != nil || cur != 6 {
-		t.Fatalf("regressive UpdateReadCursor = (%d, %v), want 6", cur, err)
+	cur, advanced, err = chat.UpdateReadCursor(ctx, store.DefaultTenantID, room.ID, "u_bob", 2)
+	if err != nil || cur != 6 || advanced {
+		t.Fatalf("regressive UpdateReadCursor = (%d, %v, %v), want (6, false, nil)", cur, advanced, err)
 	}
 
 	// Pagination: latest 3 -> seqs [4, 5, 6], hasMore=true.

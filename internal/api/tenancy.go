@@ -103,6 +103,9 @@ func (s *Server) requireUserTenant(w http.ResponseWriter, r *http.Request, user 
 		s.writeError(w, http.StatusForbidden, "Account is not bound to an organization")
 		return "", false
 	}
+	if ac := authContextFromRequest(r); ac != nil && ac.tenantChecked && ac.user != nil && ac.user.ID == user.ID && ac.tenantID == orgID {
+		return orgID, true
+	}
 	tenant, err := s.store.Chat().GetTenant(r.Context(), orgID)
 	if errors.Is(err, store.ErrNotFound) {
 		s.writeError(w, http.StatusForbidden, "Organization is not provisioned")

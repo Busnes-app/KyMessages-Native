@@ -23,8 +23,12 @@ const (
 	maxIdempotencyKeyLen = 128
 )
 
-// currentUser authenticates the request, or writes the refusal (writeAuthError) and returns false.
+// currentUser returns the already-verified user/session from request context when present,
+// or authenticates the request, writing the refusal (writeAuthError) and returning false.
 func (s *Server) currentUser(w http.ResponseWriter, r *http.Request) (*store.User, *store.Session, bool) {
+	if ac := authContextFromRequest(r); ac != nil && ac.user != nil && ac.sess != nil {
+		return ac.user, ac.sess, true
+	}
 	user, sess, err := s.sessions.AuthenticateRequest(r)
 	if err != nil {
 		s.writeAuthError(w, err)
@@ -43,19 +47,26 @@ func displayNameFor(u *store.User) string {
 // Per-user chat limits per minute. Rooms covers what reaches other users' room
 // lists: creating rooms and DMs, adding members, renaming, creating webhooks.
 var (
-	chatLimitRooms      = chatLimit{"chat-rooms:", 30}
-	chatLimitWrites     = chatLimit{"chat-writes:", 240}
-	chatLimitGuestLinks = chatLimit{"chat-guest-links:", 10}
+	chatLimitRooms      = chatLimit{scope: "chat-rooms:", perMinute: 30}
+	chatLimitWrites     = chatLimit{scope: "chat-writes:", perMinute: 240, localOnly: true}
+	chatLimitGuestLinks = chatLimit{scope: "chat-guest-links:", perMinute: 10}
 )
 
 type chatLimit struct {
 	scope     string
 	perMinute int
+	localOnly bool
 }
 
 // allowChatAction counts one action against the user's limit, writing 429 when it is spent.
 func (s *Server) allowChatAction(w http.ResponseWriter, userID string, l chatLimit) bool {
-	if s.allowAccountAttempt(l.scope+userID, l.perMinute, time.Minute) {
+	var ok bool
+	if l.localOnly {
+		ok = s.localChatAttempts.allow(l.scope+userID, l.perMinute, time.Minute)
+	} else {
+		ok = s.allowAccountAttempt(l.scope+userID, l.perMinute, time.Minute)
+	}
+	if ok {
 		return true
 	}
 	w.Header().Set("Retry-After", "60")
@@ -108,24 +119,24 @@ type chatDirectoryUser struct {
 }
 
 func (s *Server) resolveDMRoomNames(r *http.Request, tenantID, selfID string, rooms []*store.RoomSummary) {
-	ctx := r.Context()
+	dmIDs := make([]string, 0, len(rooms))
 	for _, rm := range rooms {
-		if rm.Kind != store.RoomKindDM || rm.Name != "" {
-			continue
+		if rm.Kind == store.RoomKindDM && rm.Name == "" {
+			dmIDs = append(dmIDs, rm.ID)
 		}
-		members, err := s.store.Chat().ListRoomMembers(ctx, tenantID, rm.ID)
-		if err != nil {
-			continue
-		}
-		peerID := selfID
-		for _, m := range members {
-			if m.UserID != selfID {
-				peerID = m.UserID
-				break
+	}
+	if len(dmIDs) == 0 {
+		return
+	}
+	names, err := s.store.Chat().ResolveDMRoomPeerNames(r.Context(), tenantID, selfID, dmIDs)
+	if err != nil {
+		return
+	}
+	for _, rm := range rooms {
+		if rm.Kind == store.RoomKindDM && rm.Name == "" {
+			if name, ok := names[rm.ID]; ok {
+				rm.Name = name
 			}
-		}
-		if peer, err := s.store.Users().GetUserByID(ctx, peerID); err == nil {
-			rm.Name = displayNameFor(peer)
 		}
 	}
 }
@@ -1083,7 +1094,7 @@ func (s *Server) handleChatMarkRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cur, err := s.store.Chat().UpdateReadCursor(r.Context(), tenantID, roomID, user.ID, req.Seq)
+	cur, advanced, err := s.store.Chat().UpdateReadCursor(r.Context(), tenantID, roomID, user.ID, req.Seq)
 	if errors.Is(err, store.ErrNotFound) {
 		s.writeError(w, http.StatusNotFound, "Room not found")
 		return
@@ -1093,11 +1104,13 @@ func (s *Server) handleChatMarkRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_ = s.chatHub.PublishUser(r.Context(), user.ID, chat.Event{
-		Type:   chat.EventReadSync,
-		UserID: user.ID,
-		Data:   chat.MustMarshalData(chat.ReadSyncPayload{RoomID: roomID, LastReadSeq: cur}),
-	})
+	if advanced {
+		_ = s.chatHub.PublishUser(r.Context(), user.ID, chat.Event{
+			Type:   chat.EventReadSync,
+			UserID: user.ID,
+			Data:   chat.MustMarshalData(chat.ReadSyncPayload{RoomID: roomID, LastReadSeq: cur}),
+		})
+	}
 	s.writeJSON(w, http.StatusOK, map[string]any{"room_id": roomID, "last_read_seq": cur})
 }
 

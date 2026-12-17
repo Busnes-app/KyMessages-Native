@@ -54,6 +54,20 @@ type PushSubscription struct {
 	LastUsedAt int64  `json:"last_used_at,omitempty"`
 }
 
+// RoomPushTarget is one eligible push subscription for a room notification alongside the
+// member's notification mode and username (for plaintext @mention checks).
+type RoomPushTarget struct {
+	Subscription *PushSubscription
+	Username     string
+	NotifyMode   string
+}
+
+// RoomPushTargets carries the room metadata and eligible push targets loaded in one query.
+type RoomPushTargets struct {
+	Room    Room
+	Targets []RoomPushTarget
+}
+
 // Tenant P2P media policies.
 const (
 	P2PPolicyHybrid  = "hybrid"

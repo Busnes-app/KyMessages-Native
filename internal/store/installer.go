@@ -142,6 +142,7 @@ func (s *SQLStore) ApplyInstaller(ctx context.Context, b applysetup.Common, chec
 	if err = tx.Commit(); err != nil {
 		return r, err
 	}
+	s.installerCfg.Store(nil)
 	return r, nil
 }
 

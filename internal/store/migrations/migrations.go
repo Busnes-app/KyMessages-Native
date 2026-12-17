@@ -327,6 +327,8 @@ ALTER TABLE mfa_challenges ADD COLUMN password_hash TEXT NOT NULL DEFAULT '';`,
 	{Version: 82, Name: "retained_version_checks", SQLite: retainedVersionChecksSchema, Postgres: retainedVersionChecksSchema},
 	// Lifecycle erasure: purge timing and the uploader of each queued blob delete.
 	{Version: 83, Name: "hosted_erasure_state", SQLite: tenantPurgeChecksSchema, Postgres: tenantPurgeChecksSchema},
+	// Scale indexing: drop redundant message indexes, add partial OTK index, and HOT fillfactor.
+	{Version: 84, Name: "perf_scale_indexes", SQLite: perfScaleIndexesSQLite, Postgres: perfScaleIndexesPostgres},
 }
 
 const tenantDirectorySchema = `

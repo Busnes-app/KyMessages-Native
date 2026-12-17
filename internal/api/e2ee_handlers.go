@@ -35,7 +35,7 @@ const (
 
 // e2eeLimit is its own budget: key queries, claims and mailbox fetches and acks follow every
 // room join and WebSocket wake, and must not spend the user's chat-write budget.
-var e2eeLimit = chatLimit{"e2ee:", 600}
+var e2eeLimit = chatLimit{scope: "e2ee:", perMinute: 600, localOnly: true}
 
 var (
 	e2eeDeviceID = regexp.MustCompile(`^[A-Za-z0-9_-]{8,64}$`)

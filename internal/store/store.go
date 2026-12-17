@@ -591,13 +591,16 @@ type ChatStore interface {
 	RemoveRoomMemberWithBots(ctx context.Context, tenantID, roomID, userID string) ([]RoomDeparture, error)
 	GetRoomMember(ctx context.Context, tenantID, roomID, userID string) (*RoomMember, error)
 	ListRoomMembers(ctx context.Context, tenantID, roomID string) ([]*RoomMember, error)
-	UpdateReadCursor(ctx context.Context, tenantID, roomID, userID string, seq int64) (int64, error)
+	ResolveDMRoomPeerNames(ctx context.Context, tenantID, selfID string, roomIDs []string) (map[string]string, error)
+	UpdateReadCursor(ctx context.Context, tenantID, roomID, userID string, seq int64) (int64, bool, error)
 	UpdateRoomNotifyMode(ctx context.Context, tenantID, roomID, userID, mode string) error
 
 	// Web Push Subscriptions
 	UpsertPushSubscription(ctx context.Context, sessionHash string, sub *PushSubscription, maxPerUser int) (*PushSubscription, error)
 	ListPushSubscriptions(ctx context.Context, tenantID, userID string) ([]*PushSubscription, error)
 	ListPushRecipients(ctx context.Context, tenantID, roomID string, userIDs []string) ([]*PushSubscription, error)
+	ListRoomPushTargets(ctx context.Context, tenantID, roomID, excludeUserID string) (*RoomPushTargets, error)
+	HasPushSubscriptions(ctx context.Context) (bool, error)
 	DeletePushSubscriptionByEndpoint(ctx context.Context, tenantID, userID, endpoint string) error
 	DeletePushSubscriptionByID(ctx context.Context, tenantID, userID, id string) error
 	DeletePushSubscriptionInternal(ctx context.Context, id string) error

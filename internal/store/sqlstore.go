@@ -24,26 +24,35 @@ type SQLStore struct {
 	noAnswerTxs   map[*sql.Tx][]string
 	noAnswerQueue []string
 
-	db          *sql.DB
-	readDB      *sql.DB
-	driver      string
-	users       *userStore
-	sessions    *sessionStore
-	devices     *deviceStore
-	groups      *groupStore
-	audit       *auditStore
-	settings    *settingsStore
-	agents      *agentStore
-	chat        *chatStore
-	suiteReplay *suiteReplayStore
-	presence    *presenceStore
-	e2ee        *e2eeStore
-	pushAEAD    cipher.AEAD // seals push_subscriptions.auth_secret; nil without a key
-	nativeToken cipher.AEAD // seals native_push_targets.token_sealed; nil without a key
-	nativeAuth  cipher.AEAD // seals native_push_targets.auth_sealed; nil without a key
-	wakeSeal    cipher.AEAD // seals push_wakes.wake_sealed; nil without a key
-	snapSeal    cipher.AEAD // seals push_wakes.target_snapshot_sealed; nil without a key
-	clockFn     atomic.Pointer[func() time.Time]
+	db           *sql.DB
+	readDB       *sql.DB
+	driver       string
+	users        *userStore
+	sessions     *sessionStore
+	devices      *deviceStore
+	groups       *groupStore
+	audit        *auditStore
+	settings     *settingsStore
+	agents       *agentStore
+	chat         *chatStore
+	suiteReplay  *suiteReplayStore
+	presence     *presenceStore
+	e2ee         *e2eeStore
+	pushAEAD     cipher.AEAD // seals push_subscriptions.auth_secret; nil without a key
+	nativeToken  cipher.AEAD // seals native_push_targets.token_sealed; nil without a key
+	nativeAuth   cipher.AEAD // seals native_push_targets.auth_sealed; nil without a key
+	wakeSeal     cipher.AEAD // seals push_wakes.wake_sealed; nil without a key
+	snapSeal     cipher.AEAD // seals push_wakes.target_snapshot_sealed; nil without a key
+	clockFn      atomic.Pointer[func() time.Time]
+	installerCfg atomic.Pointer[cachedInstallerCfg]
+	// hasPushSubs caches whether push_subscriptions has any rows: -1 unknown, 0 empty, 1 nonempty.
+	hasPushSubs       atomic.Int32
+	pushSubsCheckedAt atomic.Int64
+}
+
+type cachedInstallerCfg struct {
+	present bool
+	raw     string
 }
 
 // SetClock overrides the wall clock used for session expiry checks (tests only). Pass nil to reset.
@@ -100,6 +109,7 @@ func newSQLStore(ctx context.Context, db, readDB *sql.DB, driver string, key []b
 		wakeSeal:    wakeSeal,
 		snapSeal:    snapSeal,
 	}
+	s.hasPushSubs.Store(-1)
 	if err := s.sealLegacyPushAuth(ctx); err != nil {
 		if readDB != db {
 			_ = readDB.Close()
@@ -855,6 +865,239 @@ func (u *userStore) revokePasswordGrants(ctx context.Context, tx *sql.Tx, userID
 
 func (s *sessionStore) GetSession(ctx context.Context, tokenHash string) (*Session, error) {
 	return s.getSession(ctx, tokenHash, true)
+}
+
+// GetSessionWithUser loads both the session and its owning user in one JOIN query, preserving
+// GetSession's expiry/tombstone and concurrent-touch retry semantics.
+func (s *sessionStore) GetSessionWithUser(ctx context.Context, tokenHash string) (*Session, *User, error) {
+	return s.getSessionWithUser(ctx, tokenHash, true)
+}
+
+func (s *sessionStore) getSessionWithUser(ctx context.Context, tokenHash string, allowRetry bool) (*Session, *User, error) {
+	q := s.store.rebind(`
+SELECT s.token_hash, s.user_id, s.user_agent, s.ip_address, s.created_at, s.expires_at,
+       s.hard_expires_at, s.idle_ttl_secs, s.last_active_at, s.session_kind,
+       s.sso_sid, s.sso_issued_at, s.sso_generation, s.sso_issuer, s.keyring_expected,
+       u.id, u.username, u.email, u.display_name, u.password_hash,
+       u.role, u.status, u.sso_provider, u.sso_subject, u.org_id,
+       u.totp_secret_enc, u.totp_enabled, u.recovery_codes_hash,
+       u.push_device_id, u.must_change_password, u.totp_last_counter,
+       u.created_at, u.updated_at, u.last_login_at
+FROM sessions s
+INNER JOIN users u ON u.id = s.user_id
+WHERE s.token_hash = ?
+`)
+	var sess Session
+	var hardExpires, lastActive sql.NullTime
+	var idleSecs int64
+	var user User
+	var lastLogin sql.NullTime
+	err := s.store.db.QueryRowContext(ctx, q, tokenHash).Scan(
+		&sess.TokenHash, &sess.UserID, &sess.UserAgent, &sess.IPAddress,
+		&sess.CreatedAt, &sess.ExpiresAt, &hardExpires, &idleSecs, &lastActive, &sess.SessionKind,
+		&sess.SID, &sess.IssuedAt, &sess.Generation, &sess.Issuer, &sess.KeyringState,
+		&user.ID, &user.Username, &user.Email, &user.DisplayName, &user.PasswordHash,
+		&user.Role, &user.Status, &user.SSOProvider, &user.SSOSubject, &user.OrgID,
+		&user.TOTPSecretEnc, &user.TOTPEnabled, &user.RecoveryCodesHash,
+		&user.PushDeviceID, &user.MustChangePassword, &user.TOTPLastCounter,
+		&user.CreatedAt, &user.UpdatedAt, &lastLogin,
+	)
+	now := s.store.now()
+	if err != nil {
+		if errorsIs(err, sql.ErrNoRows) {
+			switch s.tombstone(ctx, tokenHash, now) {
+			case tombstoneRevoked:
+				return nil, nil, ErrSessionRevoked
+			case tombstoneExpired:
+				return nil, nil, ErrSessionExpired
+			}
+			return nil, nil, ErrNotFound
+		}
+		return nil, nil, err
+	}
+	if hardExpires.Valid {
+		sess.HardExpiresAt = hardExpires.Time.UTC()
+	}
+	if idleSecs > 0 {
+		sess.IdleTTL = time.Duration(idleSecs) * time.Second
+	}
+	if lastActive.Valid {
+		t := lastActive.Time.UTC()
+		sess.LastActiveAt = &t
+	}
+	if lastLogin.Valid {
+		user.LastLoginAt = &lastLogin.Time
+	}
+	effectiveExpires := sess.ExpiresAt.UTC()
+	if !sess.HardExpiresAt.IsZero() && sess.HardExpiresAt.Before(effectiveExpires) {
+		effectiveExpires = sess.HardExpiresAt
+	}
+	if !now.Before(effectiveExpires) {
+		expired, err := s.expireSessionIfExpired(ctx, tokenHash, sess.UserID, sess.SID, now)
+		if err != nil {
+			return nil, nil, err
+		}
+		if expired {
+			return nil, nil, ErrSessionExpired
+		}
+		if allowRetry {
+			return s.getSessionWithUser(ctx, tokenHash, false)
+		}
+		return nil, nil, ErrSessionExpired
+	}
+	return &sess, &user, nil
+}
+
+// BatchValidateActiveSessions checks regular (non-agent) sessions in batched SQL queries on
+// the primary and returns the set of tokenHashes that are definitely valid right now. Sessions
+// not present in the returned map (missing, expired, inactive, installer-managed, or org
+// inactive) should be verified individually by the caller so expiry tombstones and installer
+// rules run with identical semantics.
+func (s *SQLStore) BatchValidateActiveSessions(ctx context.Context, hosted bool, sessions map[string]string) (map[string]bool, error) {
+	if len(sessions) == 0 {
+		return nil, nil
+	}
+	present, _, err := s.cachedInstallerConfig(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if present {
+		return map[string]bool{}, nil
+	}
+
+	type candidate struct {
+		tokenHash string
+		orgID     string
+	}
+	hashes := make([]string, 0, len(sessions))
+	for h := range sessions {
+		if h != "" {
+			hashes = append(hashes, h)
+		}
+	}
+	now := s.now()
+	candidates := make([]candidate, 0, len(hashes))
+	orgSet := make(map[string]struct{})
+
+	const chunkSize = 500
+	for start := 0; start < len(hashes); start += chunkSize {
+		end := min(start+chunkSize, len(hashes))
+		chunk := hashes[start:end]
+		placeholders := strings.Repeat("?,", len(chunk))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, len(chunk))
+		for i, h := range chunk {
+			args[i] = h
+		}
+		q := s.rebind(`
+SELECT s.token_hash, s.user_id, s.expires_at, s.hard_expires_at,
+       u.status, u.must_change_password, u.org_id
+FROM sessions s
+INNER JOIN users u ON u.id = s.user_id
+WHERE s.token_hash IN (` + placeholders + `)
+`)
+		rows, err := s.db.QueryContext(ctx, q, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var tokHash, userID, status, orgID string
+			var expiresAt time.Time
+			var hardExpires sql.NullTime
+			var mustChange bool
+			if err := rows.Scan(&tokHash, &userID, &expiresAt, &hardExpires, &status, &mustChange, &orgID); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			if sessions[tokHash] != userID || status != "active" || mustChange {
+				continue
+			}
+			effectiveExpires := expiresAt.UTC()
+			if hardExpires.Valid && hardExpires.Time.UTC().Before(effectiveExpires) {
+				effectiveExpires = hardExpires.Time.UTC()
+			}
+			if !now.Before(effectiveExpires) {
+				continue
+			}
+			orgID = strings.TrimSpace(orgID)
+			candidates = append(candidates, candidate{tokenHash: tokHash, orgID: orgID})
+			if hosted && orgID != "" {
+				orgSet[orgID] = struct{}{}
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+
+	activeOrgs := make(map[string]bool, len(orgSet))
+	if hosted && len(orgSet) > 0 {
+		orgIDs := make([]string, 0, len(orgSet))
+		for id := range orgSet {
+			orgIDs = append(orgIDs, id)
+		}
+		for start := 0; start < len(orgIDs); start += chunkSize {
+			end := min(start+chunkSize, len(orgIDs))
+			chunk := orgIDs[start:end]
+			placeholders := strings.Repeat("?,", len(chunk))
+			placeholders = placeholders[:len(placeholders)-1]
+			args := make([]any, len(chunk))
+			for i, id := range chunk {
+				args[i] = id
+			}
+			q := s.rebind(`
+SELECT t.id, t.status, t.lifecycle_revision,
+       CASE WHEN p.tenant_id IS NOT NULL THEN 1 ELSE 0 END,
+       COALESCE(d.status, ''), COALESCE(d.enabled, 0), COALESCE(d.valid, 0), COALESCE(d.revision, 0),
+       CASE WHEN d.tenant_id IS NOT NULL THEN 1 ELSE 0 END,
+       COALESCE((SELECT value FROM server_settings WHERE key = 'tenancy.mode'), ''),
+       COALESCE((SELECT value FROM server_settings WHERE key = 'tenancy.staff_org_id'), ''),
+       CASE
+           WHEN d.tenant_id IS NULL THEN 0
+           WHEN d.home_region IN (SELECT cell FROM served_cells) THEN 1
+           WHEN NOT EXISTS (SELECT 1 FROM served_cells) THEN 1
+           ELSE 0
+       END
+FROM tenants t
+LEFT JOIN tenant_directory d ON d.tenant_id = t.id
+LEFT JOIN tenant_pending_revocations p ON p.tenant_id = t.id
+WHERE t.id IN (` + placeholders + `)
+`)
+			rows, err := s.db.QueryContext(ctx, q, args...)
+			if err != nil {
+				return nil, err
+			}
+			for rows.Next() {
+				var id, status, dirStatus, tenancyMode, staffOrgID string
+				var lifecycleRev, dirRev int64
+				var pendingRev, dirEnabled, dirValid, hasDir, cellServedInt int
+				if err := rows.Scan(&id, &status, &lifecycleRev, &pendingRev, &dirStatus, &dirEnabled, &dirValid, &dirRev, &hasDir, &tenancyMode, &staffOrgID, &cellServedInt); err != nil {
+					_ = rows.Close()
+					return nil, err
+				}
+				effStatus, dirReady := evalTenantStatus(id, status, lifecycleRev, pendingRev != 0, hasDir != 0, dirStatus, dirEnabled != 0, dirValid != 0, dirRev, tenancyMode, staffOrgID, cellServedInt != 0)
+				if effStatus == TenantStatusActive && dirReady {
+					activeOrgs[id] = true
+				}
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			_ = rows.Close()
+		}
+	}
+
+	valid := make(map[string]bool, len(candidates))
+	for _, c := range candidates {
+		if hosted && c.orgID != "" && !activeOrgs[c.orgID] {
+			continue
+		}
+		valid[c.tokenHash] = true
+	}
+	return valid, nil
 }
 
 func (s *sessionStore) getSession(ctx context.Context, tokenHash string, allowRetry bool) (*Session, error) {

@@ -81,87 +81,96 @@ func (s *Server) chatSessionCheck(ctx context.Context, userID, sessionHash strin
 	return chatSessionValid(ctx, s.store, orgActive, hosted, s.now(), userID, sessionHash)
 }
 
+type batchSessionValidator interface {
+	BatchValidateActiveSessions(ctx context.Context, hosted bool, sessions map[string]string) (map[string]bool, error)
+}
+
+// chatBatchSessionCheck validates active non-agent WebSocket sessions in batched SQL queries
+// on the primary; sessions not confirmed valid fall back to chatSessionCheck individually.
+func (s *Server) chatBatchSessionCheck(ctx context.Context, sessions map[string]string) (map[string]bool, error) {
+	v, ok := s.store.(batchSessionValidator)
+	if !ok {
+		return nil, nil
+	}
+	return v.BatchValidateActiveSessions(ctx, s.config.Tenancy.IsMultiTenant(), sessions)
+}
+
 // chatSessionValid repeats AuthenticateRequest's checks for a live socket: the session
 // still exists and is unexpired, and its user is active, allowed and not restricted.
 // A lookup failure is returned as an error, never as a revocation. orgActive (multi mode,
 // else nil) also requires the user's org to be serving.
 func chatSessionValid(ctx context.Context, st store.Store, orgActive func(context.Context, string) (bool, error), hosted bool, now time.Time, userID, sessionHash string) (bool, error) {
-	ok, err := chatCredentialValid(ctx, st, hosted, now, userID, sessionHash)
-	if !ok || err != nil || orgActive == nil {
+	orgID, ok, err := chatCredentialValid(ctx, st, hosted, now, userID, sessionHash)
+	if !ok || err != nil || orgActive == nil || orgID == "" {
 		return ok, err
 	}
-	user, err := st.Users().GetUserByID(ctx, userID)
-	if errors.Is(err, store.ErrNotFound) {
-		return false, nil
-	}
-	if err != nil || user.OrgID == "" {
-		return err == nil, err
-	}
-	return orgActive(ctx, user.OrgID)
+	return orgActive(ctx, orgID)
 }
 
-func chatCredentialValid(ctx context.Context, st store.Store, hosted bool, now time.Time, userID, sessionHash string) (bool, error) {
+func chatCredentialValid(ctx context.Context, st store.Store, hosted bool, now time.Time, userID, sessionHash string) (string, bool, error) {
 	if rest, ok := strings.CutPrefix(sessionHash, auth.AgentSessionPrefix); ok {
 		agentID, tokenHash, splitOK := strings.Cut(rest, ":")
 		if !splitOK || agentID == "" || tokenHash == "" {
-			return false, nil
+			return "", false, nil
 		}
 		agent, err := st.Agents().GetAgentByTokenHash(ctx, tokenHash)
 		if errors.Is(err, store.ErrNotFound) {
-			return false, nil
+			return "", false, nil
 		}
 		if err != nil {
-			return false, err
+			return "", false, err
 		}
 		if agent.ID != agentID || agent.UserID != userID || agent.TokenState != store.AgentTokenActive {
-			return false, nil
+			return "", false, nil
 		}
 		if hosted && !now.Before(auth.EffectiveAgentExpiry(agent)) {
-			return false, nil
+			return "", false, nil
 		}
 		botUser, err := st.Users().GetUserByID(ctx, userID)
 		if errors.Is(err, store.ErrNotFound) {
-			return false, nil
+			return "", false, nil
 		}
 		if err != nil {
-			return false, err
+			return "", false, err
 		}
 		if botUser.Status != "active" || botUser.Role != "bot" {
-			return false, nil
+			return "", false, nil
 		}
 		owner, err := st.Users().GetUserByID(ctx, agent.OwnerUserID)
 		if errors.Is(err, store.ErrNotFound) {
-			return false, nil
+			return "", false, nil
 		}
 		if err != nil {
-			return false, err
+			return "", false, err
 		}
 		if owner.Status != "active" {
-			return false, nil
+			return "", false, nil
 		}
-		return st.InstallerUserAllowed(ctx, owner)
+		allowed, err := st.InstallerUserAllowed(ctx, owner)
+		return botUser.OrgID, allowed, err
 	}
 	sess, err := st.Sessions().GetSession(ctx, sessionHash)
 	if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrSessionExpired) {
-		return false, nil
+		return "", false, nil
 	}
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
 	if sess.UserID != userID {
-		return false, nil
+		return "", false, nil
 	}
 	user, err := st.Users().GetUserByID(ctx, userID)
 	if errors.Is(err, store.ErrNotFound) {
-		return false, nil
+		return "", false, nil
 	}
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
 	if user.Status != "active" || user.MustChangePassword {
-		return false, nil
+		return "", false, nil
 	}
-	return st.InstallerUserAllowed(ctx, user)
+	allowed, err := st.InstallerUserAllowed(ctx, user)
+	return user.OrgID, allowed, err
 }
 
 func hasBearerAuth(r *http.Request) bool {
@@ -175,7 +184,7 @@ func (s *Server) handleChatWS(w http.ResponseWriter, r *http.Request) {
 	//    (browsers always send Origin on RFC 6455 upgrades; non-browser clients use Bearer tokens).
 	origin := r.Header.Get("Origin")
 	if origin != "" {
-		if !sameOrigin(origin, s.config.Server.AppURL) {
+		if !s.isSameOrigin(origin) {
 			s.writeError(w, http.StatusForbidden, "Origin not allowed")
 			return
 		}
@@ -189,6 +198,7 @@ func (s *Server) handleChatWS(w http.ResponseWriter, r *http.Request) {
 		s.writeAuthError(w, err)
 		return
 	}
+	r = s.withAuthContext(r, user, sess)
 
 	tenantID, ok := s.requireUserTenant(w, r, user)
 	if !ok {

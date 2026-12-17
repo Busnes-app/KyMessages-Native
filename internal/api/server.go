@@ -54,6 +54,11 @@ type Server struct {
 	// Tests shorten the queued-delete sweep's per-object deadline; zero keeps blobEraseTimeout.
 	blobEraseLimit   time.Duration
 	push             *push.Dispatcher
+	pushPoolMu       sync.Mutex
+	pushPoolStarted  bool
+	pushPoolClosed   bool
+	pushPoolCh       chan pushFanoutTask
+	pushPoolWG       sync.WaitGroup
 	fcm              wakeFCM // nil unless KY_FCM_SERVICE_ACCOUNT_FILE is set
 	wakeHolder       string  // this pod's push_wakes lease holder
 	wakeSends        sync.WaitGroup
@@ -79,11 +84,16 @@ type Server struct {
 	probeHTTP        *http.Client
 	mux              *http.ServeMux
 	cspHeader        string
+	appURLRaw        string
+	appURLParsed     *url.URL
+	appOrigin        string
 	// clientAttempts throttles anonymous callers by address; accountAttempts throttles by
 	// user ID. Separate maps, so anonymous traffic filling one cannot evict the other.
-	clientAttempts  attemptLimiter
-	accountAttempts attemptLimiter
-	pow             auth.PoWSpender
+	// localChatAttempts keeps high-QPS authenticated chat/E2EE limits in process memory.
+	clientAttempts    attemptLimiter
+	accountAttempts   attemptLimiter
+	localChatAttempts attemptLimiter
+	pow               auth.PoWSpender
 	// detached counts the requests running on a context deliberately separated from their
 	// connection. http.Server.Shutdown does not know about them, so runServer waits on this
 	// before the store closes.
@@ -183,6 +193,7 @@ func (s *Server) WaitDetached() {
 		c.Wait()
 	}
 	c.L.Unlock()
+	s.stopPushFanout()
 	if s.push != nil {
 		s.push.Close()
 	}
@@ -262,8 +273,12 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 	recovery := recoveryclient.NewClient(recoveryclient.Options{AllowPrivate: cfg.Backup.AllowPrivateRecovery})
 
 	var bus chat.EventBus = chat.NewMemoryBus()
-	if st != nil && st.Driver() == "postgres" && cfg.Database.DSN != "" {
-		pgBus := chat.NewPostgresBus(cfg.Database.DSN, st)
+	listenDSN := cfg.Database.ListenDSN
+	if listenDSN == "" {
+		listenDSN = cfg.Database.DSN
+	}
+	if st != nil && st.Driver() == "postgres" && listenDSN != "" {
+		pgBus := chat.NewPostgresBus(listenDSN, st)
 		if cfg.Tenancy.IsMultiTenant() {
 			pgBus.EnableCallFragments()
 		}
@@ -338,29 +353,41 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		}
 	}
 
+	parsedAppURL, appErr := url.Parse(cfg.Server.AppURL)
+	var appOrigin string
+	if appErr == nil && parsedAppURL != nil && parsedAppURL.Scheme != "" && parsedAppURL.Host != "" {
+		appOrigin = parsedAppURL.Scheme + "://" + parsedAppURL.Host
+	} else {
+		parsedAppURL = nil
+	}
+
 	s := &Server{
-		config:          cfg,
-		store:           st,
-		blobsErr:        blobsErr,
-		push:            initPushDispatcher(cfg, st),
-		wakeHolder:      uuid.NewString(),
-		rings:           st,
-		sessions:        sessions,
-		pairing:         pairing,
-		kyidentity:      kyidentity,
-		scim:            scimSrv,
-		chatHub:         chatHub,
-		calls:           callMgr,
-		lobby:           lobbyMgr,
-		recovery:        recovery,
-		kypost:          newSuitePair("kypost", cfg.KyPost),
-		kycal:           newSuitePair("kycalendar", cfg.KyCalendar),
-		probeHTTP:       health.NewHTTPClient(),
-		mux:             http.NewServeMux(),
-		cspHeader:       buildCSP(cfg),
-		clientAttempts:  attemptLimiter{m: make(map[string]attemptWindow), cap: attemptsCap},
-		accountAttempts: attemptLimiter{m: make(map[string]attemptWindow)},
-		ipHasher:        iphash.New(),
+		config:            cfg,
+		store:             st,
+		blobsErr:          blobsErr,
+		push:              initPushDispatcher(cfg, st),
+		wakeHolder:        uuid.NewString(),
+		rings:             st,
+		sessions:          sessions,
+		pairing:           pairing,
+		kyidentity:        kyidentity,
+		scim:              scimSrv,
+		chatHub:           chatHub,
+		calls:             callMgr,
+		lobby:             lobbyMgr,
+		recovery:          recovery,
+		kypost:            newSuitePair("kypost", cfg.KyPost),
+		kycal:             newSuitePair("kycalendar", cfg.KyCalendar),
+		probeHTTP:         health.NewHTTPClient(),
+		mux:               http.NewServeMux(),
+		cspHeader:         buildCSP(cfg),
+		appURLRaw:         cfg.Server.AppURL,
+		appURLParsed:      parsedAppURL,
+		appOrigin:         appOrigin,
+		clientAttempts:    attemptLimiter{m: make(map[string]attemptWindow), cap: attemptsCap},
+		accountAttempts:   attemptLimiter{m: make(map[string]attemptWindow)},
+		localChatAttempts: attemptLimiter{m: make(map[string]attemptWindow)},
+		ipHasher:          iphash.New(),
 	}
 
 	if blobStore != nil && blobsErr == nil {
@@ -371,6 +398,7 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 	}
 	if st != nil {
 		chatHub.SetSessionCheck(s.chatSessionCheck)
+		chatHub.SetBatchSessionCheck(s.chatBatchSessionCheck)
 	}
 	if cfg.Tenancy.IsMultiTenant() && st != nil {
 		// Several replicas: limits and lobby sessions live in the database.
@@ -474,8 +502,16 @@ func (l *attemptLimiter) allow(key string, limit int, window time.Duration) bool
 	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if _, known := l.m[key]; !known && l.cap > 0 && len(l.m) >= l.cap {
-		l.makeRoom(now)
+	if _, known := l.m[key]; !known {
+		if l.cap > 0 && len(l.m) >= l.cap {
+			l.makeRoom(now)
+		} else if l.cap == 0 && len(l.m) >= attemptsCap {
+			for candidate, w := range l.m {
+				if now.After(w.reset) {
+					delete(l.m, candidate)
+				}
+			}
+		}
 	}
 	entry := bumpWindow(l.m[key], now, window)
 	l.m[key] = entry
@@ -788,6 +824,33 @@ func (s *Server) requireAdmin(h http.HandlerFunc) http.HandlerFunc { return s.ad
 // requireFreshAdmin is requireAdmin with step-up: the session must be younger than stepUpWindow.
 func (s *Server) requireFreshAdmin(h http.HandlerFunc) http.HandlerFunc { return s.admin(h, true) }
 
+type authContextKey struct{}
+
+type authContext struct {
+	user          *store.User
+	sess          *store.Session
+	tenantID      string
+	tenantChecked bool
+}
+
+func (s *Server) withAuthContext(r *http.Request, user *store.User, sess *store.Session) *http.Request {
+	ac := &authContext{user: user, sess: sess}
+	if !s.config.Tenancy.IsMultiTenant() {
+		ac.tenantID = store.DefaultTenantID
+		ac.tenantChecked = true
+	} else if orgID := strings.TrimSpace(user.OrgID); orgID != "" {
+		// AuthenticateRequest already verified tenantActive for non-empty user.OrgID.
+		ac.tenantID = orgID
+		ac.tenantChecked = true
+	}
+	return r.WithContext(context.WithValue(r.Context(), authContextKey{}, ac))
+}
+
+func authContextFromRequest(r *http.Request) *authContext {
+	ac, _ := r.Context().Value(authContextKey{}).(*authContext)
+	return ac
+}
+
 func (s *Server) admin(h http.HandlerFunc, fresh bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		user, sess, err := s.sessions.AuthenticateRequest(r)
@@ -810,7 +873,7 @@ func (s *Server) admin(h http.HandlerFunc, fresh bool) http.HandlerFunc {
 			s.writeStepUp(w, user)
 			return
 		}
-		h(w, r)
+		h(w, s.withAuthContext(r, user, sess))
 	}
 }
 
@@ -844,12 +907,34 @@ func (s *Server) writeAuthError(w http.ResponseWriter, err error) {
 
 func (s *Server) requireAuthenticated(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if _, _, err := s.sessions.AuthenticateRequest(r); err != nil {
+		user, sess, err := s.sessions.AuthenticateRequest(r)
+		if err != nil {
 			s.writeAuthError(w, err)
 			return
 		}
-		h(w, r)
+		h(w, s.withAuthContext(r, user, sess))
 	}
+}
+
+func (s *Server) parsedAppURL() *url.URL {
+	if s.config.Server.AppURL == s.appURLRaw {
+		return s.appURLParsed
+	}
+	u, err := url.Parse(s.config.Server.AppURL)
+	if err != nil {
+		return nil
+	}
+	return u
+}
+
+func (s *Server) isSameOrigin(origin string) bool {
+	if origin == "" {
+		return false
+	}
+	if s.config.Server.AppURL == s.appURLRaw && s.appOrigin != "" && origin == s.appOrigin {
+		return true
+	}
+	return sameOriginParsed(origin, s.parsedAppURL())
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -857,12 +942,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 	w.Header().Set("Content-Security-Policy", s.cspHeader)
-	if app, err := url.Parse(s.config.Server.AppURL); s.config.Security.CookieSecure && err == nil && hostMatches(r.Host, app) {
+	if app := s.parsedAppURL(); s.config.Security.CookieSecure && app != nil && hostMatches(r.Host, app) {
 		w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 	}
 
 	origin := r.Header.Get("Origin")
-	if origin != "" && sameOrigin(origin, s.config.Server.AppURL) {
+	if origin != "" && s.isSameOrigin(origin) {
 		w.Header().Set("Access-Control-Allow-Origin", origin)
 		w.Header().Set("Access-Control-Allow-Credentials", "true")
 		w.Header().Set("Vary", "Origin")
@@ -871,7 +956,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-CSRF-Token, X-Guest-Session, Idempotency-Key, "+syncauth.HeaderSignature)
 
 	if r.Method == http.MethodOptions {
-		if origin != "" && !sameOrigin(origin, s.config.Server.AppURL) {
+		if origin != "" && !s.isSameOrigin(origin) {
 			http.Error(w, "Origin not allowed", http.StatusForbidden)
 			return
 		}
@@ -939,13 +1024,20 @@ func jsonRequest(r *http.Request) bool {
 	return err == nil && mediaType == "application/json"
 }
 
-func sameOrigin(origin, appURL string) bool {
-	a, err := url.Parse(appURL)
-	if err != nil || a.Scheme == "" || a.Host == "" {
+func sameOriginParsed(origin string, app *url.URL) bool {
+	if app == nil || app.Scheme == "" || app.Host == "" {
 		return false
 	}
 	o, err := url.Parse(origin)
-	return err == nil && o.Scheme == a.Scheme && o.Host == a.Host
+	return err == nil && o.Scheme == app.Scheme && o.Host == app.Host
+}
+
+func sameOrigin(origin, appURL string) bool {
+	a, err := url.Parse(appURL)
+	if err != nil {
+		return false
+	}
+	return sameOriginParsed(origin, a)
 }
 
 func (s *Server) writeJSON(w http.ResponseWriter, status int, data any) {
