@@ -160,6 +160,14 @@ jobs:
       KY_TEST_S3_BUCKET: kymessages-ci
       KY_TEST_S3_ACCESS_KEY: kymessages-ci
       KY_TEST_S3_SECRET_KEY: kymessages-ci-fixture-secret
+      # A second store whose app key has the hosted policy (no version deletes; .github/ci/
+      # hosted-app-policy.json mirrors ky-kubernetes cell/backup/policies/app.json).
+      KY_TEST_S3_HOSTED_ENDPOINT: http://127.0.0.1:9000
+      KY_TEST_S3_HOSTED_BUCKET: kymessages-hosted
+      KY_TEST_S3_HOSTED_APP_ACCESS_KEY: kyapp
+      KY_TEST_S3_HOSTED_APP_SECRET_KEY: kyapp-fixture-secret
+      KY_TEST_S3_HOSTED_ADMIN_ACCESS_KEY: kyadmin
+      KY_TEST_S3_HOSTED_ADMIN_SECRET_KEY: kyadmin-fixture-secret
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -177,9 +185,25 @@ jobs:
           export AWS_ACCESS_KEY_ID="$KY_TEST_S3_ACCESS_KEY" AWS_SECRET_ACCESS_KEY="$KY_TEST_S3_SECRET_KEY" AWS_DEFAULT_REGION=us-east-1
           aws --endpoint-url "$KY_TEST_S3_ENDPOINT" s3api create-bucket --bucket "$KY_TEST_S3_BUCKET"
           aws --endpoint-url "$KY_TEST_S3_ENDPOINT" s3api put-bucket-versioning --bucket "$KY_TEST_S3_BUCKET" --versioning-configuration Status=Enabled
+      - name: Start disposable versioned store with the hosted app policy
+        run: |
+          docker run -d --name hosted --memory=512m --memory-swap=512m --cpus=1 --pids-limit=256 \
+            -p 127.0.0.1:9000:9000 -v "$PWD/.github/ci:/ci:ro" \
+            -e MINIO_ROOT_USER="$KY_TEST_S3_HOSTED_ADMIN_ACCESS_KEY" -e MINIO_ROOT_PASSWORD="$KY_TEST_S3_HOSTED_ADMIN_SECRET_KEY" \
+            mirror.gcr.io/pgsty/minio@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372 server /data
+          for _ in $(seq 60); do curl -sf -o /dev/null http://127.0.0.1:9000/minio/health/live && break; sleep 1; done
+          docker exec hosted mc alias set ky http://127.0.0.1:9000 "$KY_TEST_S3_HOSTED_ADMIN_ACCESS_KEY" "$KY_TEST_S3_HOSTED_ADMIN_SECRET_KEY"
+          docker exec hosted mc mb --with-versioning "ky/$KY_TEST_S3_HOSTED_BUCKET"
+          docker exec hosted mc admin user add ky "$KY_TEST_S3_HOSTED_APP_ACCESS_KEY" "$KY_TEST_S3_HOSTED_APP_SECRET_KEY"
+          docker exec hosted mc admin policy create ky hosted-app /ci/hosted-app-policy.json
+          docker exec hosted mc admin policy attach ky hosted-app --user "$KY_TEST_S3_HOSTED_APP_ACCESS_KEY"
       - run: go test -race -count=1 -run 'S3' ./internal/blobs/
+      # The hosted-erasure API tests against a real lifecycle S3Store on the hosted-policy store.
+      - run: go test -race -count=1 -run 'TestHosted(Erasure|Purge)|TestErasedFeed' ./internal/api/
       - if: failure()
-        run: docker logs s3
+        run: |
+          docker logs s3 || true
+          docker logs hosted || true
 
   web:
     name: Frontend typecheck & build

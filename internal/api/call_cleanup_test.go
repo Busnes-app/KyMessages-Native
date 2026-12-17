@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/ky_server_base/internal/api"
 	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/crypto"
 	"github.com/Busnes-app/ky_server_base/internal/store"
@@ -142,6 +143,7 @@ func TestCallPurgeRetriesSFURoomAfterRowsDisappear(t *testing.T) {
 	if _, err := st.Chat().ApplyTenantLifecycle(ctx, replicaOrgA, store.TenantStatusDeleted, 2); err != nil {
 		t.Fatal(err)
 	}
+	api.SetPurgeSettleForTest(srv, time.Nanosecond)
 	if err := srv.PurgeDeletedOrgs(ctx, func() bool { return true }); err == nil {
 		t.Fatal("failed SFU purge acknowledged")
 	}

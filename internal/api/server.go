@@ -49,32 +49,36 @@ type Server struct {
 	blobsErr error
 	// Tests shorten the retained-version expiry limits; zero keeps the defaults.
 	retainedReadLimit, retainedBudget time.Duration
-	push                              *push.Dispatcher
-	fcm                               wakeFCM // nil unless KY_FCM_SERVICE_ACCOUNT_FILE is set
-	wakeHolder                        string  // this pod's push_wakes lease holder
-	wakeSends                         sync.WaitGroup
-	wakeMu                            sync.Mutex
-	wakeBusy                          map[string]bool // wakes sending on this pod
-	wakeOrgs                          map[string]int  // in-flight sends per target org
-	wakeUsers                         map[string]int  // in-flight sends per target org and user
-	noAnswerMu                        sync.Mutex
-	noAnswerRetry                     []noAnswerRetry // "No answer" reports the bus refused, retried each pass
-	rings                             store.Store     // the ring loop's store, fixed at NewServer (tests swap s.store)
-	sessions                          *auth.SessionManager
-	pairing                           *devices.PairingService
-	kyidentity                        *sso.KyIdentityClient
-	directoryChanged                  func()
-	scim                              *scim.Server
-	chatHub                           *chat.Hub
-	calls                             *chat.CallManager
-	lobby                             *chat.LobbyManager
-	recovery                          recoveryClient
-	kypost                            *suitePair
-	kycal                             *suitePair
-	suiteApps                         suiteAppsCache
-	probeHTTP                         *http.Client
-	mux                               *http.ServeMux
-	cspHeader                         string
+	// Tests shorten the org purge's upload settle window; zero keeps uploadSettle.
+	purgeSettle time.Duration
+	// Tests shorten the queued-delete sweep's per-object deadline; zero keeps blobEraseTimeout.
+	blobEraseLimit   time.Duration
+	push             *push.Dispatcher
+	fcm              wakeFCM // nil unless KY_FCM_SERVICE_ACCOUNT_FILE is set
+	wakeHolder       string  // this pod's push_wakes lease holder
+	wakeSends        sync.WaitGroup
+	wakeMu           sync.Mutex
+	wakeBusy         map[string]bool // wakes sending on this pod
+	wakeOrgs         map[string]int  // in-flight sends per target org
+	wakeUsers        map[string]int  // in-flight sends per target org and user
+	noAnswerMu       sync.Mutex
+	noAnswerRetry    []noAnswerRetry // "No answer" reports the bus refused, retried each pass
+	rings            store.Store     // the ring loop's store, fixed at NewServer (tests swap s.store)
+	sessions         *auth.SessionManager
+	pairing          *devices.PairingService
+	kyidentity       *sso.KyIdentityClient
+	directoryChanged func()
+	scim             *scim.Server
+	chatHub          *chat.Hub
+	calls            *chat.CallManager
+	lobby            *chat.LobbyManager
+	recovery         recoveryClient
+	kypost           *suitePair
+	kycal            *suitePair
+	suiteApps        suiteAppsCache
+	probeHTTP        *http.Client
+	mux              *http.ServeMux
+	cspHeader        string
 	// clientAttempts throttles anonymous callers by address; accountAttempts throttles by
 	// user ID. Separate maps, so anonymous traffic filling one cannot evict the other.
 	clientAttempts  attemptLimiter
@@ -231,6 +235,20 @@ const sharedLimitTimeout = 2 * time.Second
 // fn must not block: the webhook's sender is waiting.
 func (s *Server) OnDirectoryChange(fn func()) { s.directoryChanged = fn }
 
+// tenantCellResolver is the object store's org-to-cell lookup: the org's recorded home region,
+// or blobs.ErrUnknownCell when none is recorded, so callers can tell a missing address apart.
+func tenantCellResolver(st store.Store) blobs.CellFunc {
+	return func(ctx context.Context, tenantID string) (string, error) {
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		cell, err := st.Chat().TenantHomeRegion(ctx, tenantID)
+		if errors.Is(err, store.ErrNotFound) {
+			return "", blobs.ErrUnknownCell
+		}
+		return cell, err
+	}
+}
+
 func NewServer(cfg *config.Config, st store.Store) *Server {
 	secCfg := cfg.Security.EffectiveForTenancy(cfg.Tenancy)
 	sessions := auth.NewSessionManager(st, secCfg)
@@ -288,16 +306,16 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 	if obj := cfg.Attachments.ObjectStore; obj != nil && cfg.Tenancy.IsMultiTenant() {
 		// The bucket holds every org; the local directory is only private scratch.
 		client, err := s3.New(obj.S3)
-		cellOf := func(ctx context.Context, tenantID string) (string, error) {
-			ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			defer cancel()
-			return st.Chat().TenantHomeRegion(ctx, tenantID)
-		}
+		cellOf := tenantCellResolver(st)
 		if err == nil && st == nil {
 			err = errors.New("object storage needs the database")
 		}
 		if err == nil {
-			blobStore, err = blobs.NewS3Store(client, obj.Prefix, obj.SealKey, cellOf, filepath.Join(attDir, ".s3-scratch"), cfg.Attachments.MaxUploadBytes)
+			var opts []blobs.S3Option
+			if obj.LifecycleErasure {
+				opts = append(opts, blobs.WithLifecycleErasure())
+			}
+			blobStore, err = blobs.NewS3Store(client, obj.Prefix, obj.SealKey, cellOf, filepath.Join(attDir, ".s3-scratch"), cfg.Attachments.MaxUploadBytes, opts...)
 		}
 		if err != nil {
 			blobsErr = err

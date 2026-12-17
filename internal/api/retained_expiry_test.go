@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/s3"
 	"github.com/Busnes-app/ky_server_base/internal/api"
 	"github.com/Busnes-app/ky_server_base/internal/blobs"
 	"github.com/Busnes-app/ky_server_base/internal/config"
@@ -38,6 +40,29 @@ type hostedBucket struct {
 	slow      string
 	afterRead func(key string, st blobs.VersionState)
 	reads     map[string]int
+	// lifecycleMode makes Erase and DeletePrefix follow the hosted erasure contract (hide, then
+	// pending until lifecycle() removed the data); badPrefix makes DeletePrefix see no address.
+	lifecycleMode bool
+	badPrefix     bool
+	// putHold, when set, makes Put announce itself on putStarted and wait before publishing;
+	// lastPut is the key it wrote. cells, when set, resolves the org's address first (the real
+	// resolver in the address tests). slowErase makes a bounded erase wait for its deadline.
+	putHold    chan struct{}
+	putStarted chan string
+	lastPut    string
+	cells      blobs.CellFunc
+	slowErase  int
+	onSlow     func() // runs when a slow erase starts (the caller gives up then)
+	// real, when set (attachRealHostedStore), is a lifecycle-erasure S3Store on a store with the
+	// hosted app policy; the bucket then delegates storage to it and admin stands in for the
+	// lifecycle rule.
+	real  *blobs.S3Store
+	admin *s3.Client
+	cell  string
+	// ambiguousPut makes the next Put fail at the client while its write is still in flight;
+	// landLate then commits that write, as a store may after the client gave up.
+	ambiguousPut bool
+	landLate     func()
 }
 
 func (b *hostedBucket) addVersion(key string) string {
@@ -48,6 +73,45 @@ func (b *hostedBucket) addVersion(key string) string {
 }
 
 func (b *hostedBucket) Put(tenantID, key string, r io.Reader, maxBytes int64, opts blobs.PutOptions) (blobs.PutResult, error) {
+	b.mu.Lock()
+	hold, started := b.putHold, b.putStarted
+	b.mu.Unlock()
+	if hold != nil {
+		started <- key
+		<-hold
+	}
+	b.mu.Lock()
+	ambiguous := b.ambiguousPut
+	b.ambiguousPut = false
+	b.mu.Unlock()
+	if ambiguous {
+		body, err := io.ReadAll(r)
+		if err != nil {
+			return blobs.PutResult{}, err
+		}
+		b.mu.Lock()
+		b.landLate = func() {
+			if b.real != nil {
+				if _, err := b.realPut(tenantID, key, bytes.NewReader(body), maxBytes, opts); err != nil {
+					panic(err)
+				}
+				return
+			}
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			b.addVersion(key)
+		}
+		b.lastPut = key
+		b.mu.Unlock()
+		return blobs.PutResult{}, errors.New("s3: PUT failed (timeout)")
+	}
+	if b.real != nil {
+		res, err := b.realPut(tenantID, key, r, maxBytes, opts)
+		b.mu.Lock()
+		b.lastPut = key
+		b.mu.Unlock()
+		return res, err
+	}
 	res, err := b.Backend.Put(tenantID, key, r, maxBytes, opts)
 	if err != nil {
 		return res, err
@@ -55,7 +119,68 @@ func (b *hostedBucket) Put(tenantID, key string, r io.Reader, maxBytes int64, op
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	res.VersionID = b.addVersion(key)
+	b.lastPut = key
 	return res, nil
+}
+
+func (b *hostedBucket) Open(tenantID, key string, sizeBytes int64) (io.ReadSeekCloser, int64, error) {
+	if b.real != nil {
+		return b.real.Open(tenantID, key, sizeBytes)
+	}
+	return b.Backend.Open(tenantID, key, sizeBytes)
+}
+
+func (b *hostedBucket) resolve(ctx context.Context, tenantID string) error {
+	b.mu.Lock()
+	cells := b.cells
+	b.mu.Unlock()
+	if cells == nil {
+		return nil
+	}
+	_, err := cells(ctx, tenantID)
+	return err
+}
+
+// EraseContext is Erase bounded by ctx; with slowErase set, that many calls wait for ctx to end.
+func (b *hostedBucket) EraseContext(ctx context.Context, tenantID, key string) error {
+	b.mu.Lock()
+	slow, onSlow := b.slowErase > 0, b.onSlow
+	if slow {
+		b.slowErase--
+		b.erases++
+	}
+	b.mu.Unlock()
+	if slow {
+		if onSlow != nil {
+			onSlow()
+		}
+		if ctx.Done() == nil {
+			return errors.New("fixture: a slow erase without a deadline would never end")
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	if b.real != nil {
+		b.mu.Lock()
+		b.erases++
+		b.mu.Unlock()
+		return b.real.EraseContext(ctx, tenantID, key)
+	}
+	if err := b.resolve(ctx, tenantID); err != nil {
+		return err
+	}
+	return b.Erase(tenantID, key)
+}
+
+// DeletePrefixContext is DeletePrefix after the org's address resolves.
+func (b *hostedBucket) DeletePrefixContext(ctx context.Context, tenantID string) error {
+	if b.real != nil {
+		return b.real.DeletePrefixContext(ctx, tenantID)
+	}
+	if err := b.resolve(ctx, tenantID); err != nil {
+		return err
+	}
+	return b.DeletePrefix(tenantID)
 }
 
 func (b *hostedBucket) Delete(tenantID, key string) error {
@@ -63,10 +188,16 @@ func (b *hostedBucket) Delete(tenantID, key string) error {
 }
 
 // Hide writes a delete marker, like S3Store, and never starts after ctx has ended.
-func (b *hostedBucket) Hide(ctx context.Context, _, key string) error {
+func (b *hostedBucket) Hide(ctx context.Context, tenantID, key string) error {
+	b.mu.Lock()
+	b.deletes++ // counts attempts, so a test sees a hide started after cancellation
+	real := b.real
+	b.mu.Unlock()
+	if real != nil { // unlocked: the real store's cell lookup reads b.cells
+		return real.Hide(ctx, tenantID, key)
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.deletes++ // counts attempts, so a test sees a hide started after cancellation
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -78,15 +209,80 @@ func (b *hostedBucket) Hide(ctx context.Context, _, key string) error {
 	return nil
 }
 
-// Erase is a permanent version delete, which the hosted app key may not do.
-func (b *hostedBucket) Erase(string, string) error {
+// Erase is a permanent version delete, which the hosted app key may not do. In lifecycleMode it
+// is S3Store's hosted contract instead: hide what is current, pending while data is left.
+func (b *hostedBucket) Erase(tenantID, key string) error {
+	b.mu.Lock()
+	b.erases++
+	real := b.real
+	b.mu.Unlock()
+	if real != nil {
+		return real.Erase(tenantID, key)
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.erases++
-	return errors.New("s3: DELETE failed (HTTP 403)")
+	if !b.lifecycleMode {
+		return errors.New("s3: DELETE failed (HTTP 403)")
+	}
+	return b.hideLocked(key)
 }
 
-func (b *hostedBucket) VersionState(ctx context.Context, _ string, key, versionID string) (blobs.VersionState, error) {
+func (b *hostedBucket) hideLocked(key string) error {
+	h := b.versions[key]
+	data := 0
+	for _, v := range h {
+		if !v.marker {
+			data++
+		}
+	}
+	if data == 0 {
+		return nil
+	}
+	if !h[len(h)-1].marker {
+		b.deletes++
+		b.next++
+		b.versions[key] = append(h, fakeVersion{id: fmt.Sprintf("m%d", b.next), marker: true})
+	}
+	return blobs.ErrErasurePending
+}
+
+// DeletePrefix is the org purge's prefix delete (one org per fixture).
+func (b *hostedBucket) DeletePrefix(tenantID string) error {
+	if b.real != nil {
+		return b.real.DeletePrefix(tenantID)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.badPrefix {
+		return blobs.ErrInvalidKey
+	}
+	if !b.lifecycleMode {
+		return errors.New("s3: DELETE failed (HTTP 403)")
+	}
+	var pending error
+	for key := range b.versions {
+		if err := b.hideLocked(key); err != nil {
+			pending = err
+		}
+	}
+	return pending
+}
+
+// current reports whether key has a data version that is current.
+func (b *hostedBucket) current(key string) bool {
+	if b.real != nil {
+		return b.realCurrent(key)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	h := b.versions[key]
+	return len(h) > 0 && !h[len(h)-1].marker
+}
+
+func (b *hostedBucket) VersionState(ctx context.Context, tenantID string, key, versionID string) (blobs.VersionState, error) {
+	if b.real != nil {
+		return b.real.VersionState(ctx, tenantID, key, versionID)
+	}
 	b.mu.Lock()
 	if b.reads == nil {
 		b.reads = map[string]int{}
@@ -127,6 +323,10 @@ func (b *hostedBucket) state(key, versionID string) blobs.VersionState {
 
 // lifecycle removes every noncurrent version, then a marker left alone (the bucket's rule).
 func (b *hostedBucket) lifecycle() {
+	if b.real != nil {
+		b.realLifecycle()
+		return
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for key, h := range b.versions {
@@ -353,7 +553,7 @@ func TestDrainCheckpointsBeforeASlowErase(t *testing.T) {
 	ctx := context.Background()
 	const total = 40
 	for i := range total {
-		if err := st.Chat().QueueUploadIntent(ctx, replicaOrgA, fmt.Sprintf("att_drain_%02d", i), 0); err != nil {
+		if err := st.Chat().QueueUploadIntent(ctx, replicaOrgA, fmt.Sprintf("att_drain_%02d", i), "", 0); err != nil {
 			t.Fatal(err)
 		}
 	}

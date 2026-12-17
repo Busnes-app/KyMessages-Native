@@ -439,7 +439,7 @@ func TestAttachmentQuotaAtomicConcurrencyAndReservationRelease(t *testing.T) {
 				defer wg.Done()
 				<-start
 				id := fmt.Sprintf("att_pending_%d", idx)
-				if err := chat.QueueUploadIntent(ctx, "", id, time.Now().Add(time.Minute).UnixMilli()); err != nil {
+				if err := chat.QueueUploadIntent(ctx, "", id, "", time.Now().Add(time.Minute).UnixMilli()); err != nil {
 					errs <- err
 					return
 				}
@@ -507,7 +507,7 @@ func TestAttachmentQuotaAtomicConcurrencyAndReservationRelease(t *testing.T) {
 						return
 					}
 					id := fmt.Sprintf("att_%s_%d", uploader, idx)
-					if err := chat.QueueUploadIntent(ctx, "", id, time.Now().Add(time.Minute).UnixMilli()); err != nil {
+					if err := chat.QueueUploadIntent(ctx, "", id, "", time.Now().Add(time.Minute).UnixMilli()); err != nil {
 						errs <- err
 						return
 					}
@@ -660,7 +660,7 @@ func TestChatStoreUploadIntentsAndQueuedRemovals(t *testing.T) {
 	}
 
 	// In flight: not due, and its commit removes it.
-	if err := chat.QueueUploadIntent(ctx, "", "att_intent_ok", future); err != nil {
+	if err := chat.QueueUploadIntent(ctx, "", "att_intent_ok", "", future); err != nil {
 		t.Fatal(err)
 	}
 	if keys := due(); len(keys) != 0 {
@@ -674,7 +674,7 @@ func TestChatStoreUploadIntentsAndQueuedRemovals(t *testing.T) {
 	}
 
 	// Crashed past its deadline: due, leased by the sweep, and a late commit refuses.
-	if err := chat.QueueUploadIntent(ctx, "", "att_intent_late", past); err != nil {
+	if err := chat.QueueUploadIntent(ctx, "", "att_intent_late", "", past); err != nil {
 		t.Fatal(err)
 	}
 	if keys := due(); len(keys) != 1 || keys[0] != "att_intent_late" {
@@ -695,7 +695,7 @@ func TestChatStoreUploadIntentsAndQueuedRemovals(t *testing.T) {
 	}
 
 	// A staged removal is queued with the row, due at once.
-	if err := chat.QueueUploadIntent(ctx, "", "att_staged", future); err != nil {
+	if err := chat.QueueUploadIntent(ctx, "", "att_staged", "", future); err != nil {
 		t.Fatal(err)
 	}
 	if err := chat.CommitAttachmentWithQuota(ctx, "", att("att_staged"), store.AttachmentQuotaLimits{}); err != nil {

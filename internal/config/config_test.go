@@ -641,6 +641,28 @@ func TestTenancyModeFromEnv(t *testing.T) {
 			}
 		}
 		t.Setenv("KY_ATTACHMENTS_RETAINED_VERSION_TTL", "")
+		// Erasure: delete unless set, except that the hosted build erases by lifecycle.
+		erasureModes := map[string]bool{"": config.HostedBuild, "lifecycle": true}
+		if !config.HostedBuild {
+			erasureModes["delete"] = false // refused in the hosted build (TestHostedBuildLifecycleErasure)
+		}
+		for raw, want := range erasureModes {
+			s3Env(t)
+			t.Setenv("KY_ATTACHMENTS_S3_ERASURE", raw)
+			cfg, err := config.LoadForTenancy(config.TenancyMulti)
+			if err != nil {
+				t.Fatalf("KY_ATTACHMENTS_S3_ERASURE=%q: %v", raw, err)
+			}
+			if cfg.Attachments.ObjectStore.LifecycleErasure != want {
+				t.Fatalf("KY_ATTACHMENTS_S3_ERASURE=%q: lifecycle=%v, want %v", raw, cfg.Attachments.ObjectStore.LifecycleErasure, want)
+			}
+		}
+		s3Env(t)
+		t.Setenv("KY_ATTACHMENTS_S3_ERASURE", "erase")
+		if _, err := config.LoadForTenancy(config.TenancyMulti); err == nil || !strings.Contains(err.Error(), "KY_ATTACHMENTS_S3_ERASURE") {
+			t.Fatalf("bad erasure mode accepted: %v", err)
+		}
+		t.Setenv("KY_ATTACHMENTS_S3_ERASURE", "")
 		// Single mode never takes object storage, even fully configured.
 		s3Env(t)
 		t.Setenv("KY_DB_DRIVER", "sqlite")

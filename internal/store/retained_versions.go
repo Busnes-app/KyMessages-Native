@@ -54,17 +54,6 @@ func (c *chatStore) RetainedAttachmentVersions(ctx context.Context, tenantID, up
 	return out, rows.Err()
 }
 
-func (c *chatStore) requireNoRetainedVersionsTx(ctx context.Context, tx *sql.Tx, tenantID string) error {
-	var count int
-	if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT COUNT(*) FROM retained_attachment_versions WHERE tenant_id=?`), tenantID).Scan(&count); err != nil {
-		return err
-	}
-	if count != 0 {
-		return ErrObjectCleanupPending
-	}
-	return nil
-}
-
 // RetainedVersionRef names one retained version for the hosted expiry reconciliation.
 // Referenced reports a live attachment row under the same key when the row was read.
 type RetainedVersionRef struct {

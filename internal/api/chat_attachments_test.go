@@ -1176,7 +1176,7 @@ func TestChatAttachmentBlobRemovalsAreDurable(t *testing.T) {
 	// The crash boundary: a blob written, its intent queued, no row (the request died). Once due,
 	// the sweep erases it and clears the queue.
 	const crashed = "att_00000000-0000-7000-8000-00000000c4a5"
-	if err := st.Chat().QueueUploadIntent(context.Background(), "", crashed, time.Now().Add(-time.Second).UnixMilli()); err != nil {
+	if err := st.Chat().QueueUploadIntent(context.Background(), "", crashed, "", time.Now().Add(-time.Second).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := fb.Put(store.DefaultTenantID, crashed, strings.NewReader("half an upload"), 1<<20, blobs.PutOptions{Opaque: true}); err != nil {

@@ -222,11 +222,16 @@ func TestRetainedVersionIsErasedAndPurged(t *testing.T) {
 	if err := s.Chat().PurgeTenantRows(ctx, retainedOrg); err != nil {
 		t.Fatal(err)
 	}
-	if v, err := s.Chat().RetainedAttachmentVersions(ctx, retainedOrg, other.ID); err != nil || len(v) != 0 {
-		t.Fatalf("purge kept a retained charge: %+v %v", v, err)
+	// The charge outlives the row purge; the last step, after the caller confirmed the prefix
+	// empty, drops it.
+	if v, err := s.Chat().RetainedAttachmentVersions(ctx, retainedOrg, other.ID); err != nil || len(v) != 1 {
+		t.Fatalf("row purge dropped a retained charge before its objects went: %+v %v", v, err)
 	}
 	if err := s.Chat().MarkTenantPurged(ctx, retainedOrg); err != nil {
 		t.Fatal(err)
+	}
+	if v, err := s.Chat().RetainedAttachmentVersions(ctx, retainedOrg, other.ID); err != nil || len(v) != 0 {
+		t.Fatalf("purge kept a retained charge: %+v %v", v, err)
 	}
 }
 
@@ -416,5 +421,89 @@ func TestUnreleasedVersionStaysErasable(t *testing.T) {
 	}
 	if _, n, err := s.Audit().ListAuditRecords(ctx, 0, 10, "sso.user_erased"); err != nil || n != 1 {
 		t.Fatalf("erasure did not complete once the object was erased: %d %v", n, err)
+	}
+}
+
+// An upload publishes only after AdmitUpload: once its person (or bot) is being erased, or its
+// reservation is gone, it is refused before writing anything; before that, its intent is queued
+// with its uploader in the same transaction, so the erasure waits for the blob.
+func TestAdmitUploadSerializesWithErasure(t *testing.T) {
+	t.Parallel()
+	s, _, u, _ := retainedFixture(t)
+	ctx := context.Background()
+	bot := &User{ID: "uploader-bot", Username: "uploader-bot", OrgID: retainedOrg, SSOProvider: "bot", Role: "bot", Status: "active"}
+	if err := s.Users().CreateUser(ctx, bot); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Agents().CreateAgent(ctx, &Agent{ID: "agt_uploader", UserID: bot.ID, Username: bot.Username, DisplayName: "Uploader", OwnerUserID: u.ID, TokenHash: "uploader-hash", TokenState: AgentTokenActive, CreatedBy: u.ID}); err != nil {
+		t.Fatal(err)
+	}
+	reserve := func(uploader string) string {
+		t.Helper()
+		r, err := s.Chat().ReserveAttachmentQuota(ctx, retainedOrg, uploader, 10, AttachmentQuotaLimits{}, time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.ID
+	}
+	early := reserve(u.ID)
+	if err := s.Chat().AdmitUpload(ctx, retainedOrg, early, "att_admitted_early", u.ID, true, time.Now().Add(time.Minute).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	lateHuman, lateBot := reserve(u.ID), reserve(bot.ID)
+	if err := s.Chat().DeactivateForErasure(ctx, retainedOrg, u.ID); err != nil {
+		t.Fatal(err)
+	}
+	for uploader, res := range map[string]string{u.ID: lateHuman, bot.ID: lateBot} {
+		if err := s.Chat().AdmitUpload(ctx, retainedOrg, res, "att_late_"+uploader, uploader, true, time.Now().Add(time.Minute).UnixMilli()); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("%s admitted after its erasure began: %v", uploader, err)
+		}
+	}
+	if _, err := s.Chat().EraseUser(ctx, retainedOrg, u); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Chat().ClearPendingBlobDeletes(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, n, err := s.Audit().ListAuditRecords(ctx, 0, 10, "sso.user_erased"); err != nil || n != 0 {
+		t.Fatalf("erasure completed with an admitted upload's intent queued: %d %v", n, err)
+	}
+	// Single mode keeps admitting on the reservation alone.
+	single := reserve(u.ID)
+	if err := s.Chat().AdmitUpload(ctx, retainedOrg, single, "att_single", u.ID, false, time.Now().UnixMilli()); err != nil {
+		t.Fatalf("reservation-only admission: %v", err)
+	}
+}
+
+// A queued delete whose uploader is unknown (from before migration 83, or an older replica)
+// blocks every erasure completion in its org until it is confirmed gone.
+func TestUnknownUploaderBlocksErasureCompletion(t *testing.T) {
+	t.Parallel()
+	s, _, u, a := retainedFixture(t)
+	ctx := context.Background()
+	if _, err := s.db.ExecContext(ctx, s.rebind(`INSERT INTO pending_blob_deletes (tenant_id, blob_key, user_id, uploader_id) VALUES (?, 'legacy-key', '', '')`), retainedOrg); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Chat().DeactivateForErasure(ctx, retainedOrg, u.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Chat().EraseUser(ctx, retainedOrg, u); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Chat().ClearPendingBlobDeletes(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	// The person's own file is confirmed gone; only the unknown entry remains.
+	if err := s.Chat().ClearPendingBlobDeletes(ctx, []BlobRef{{TenantID: retainedOrg, Key: a.BlobKey}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, n, _ := s.Audit().ListAuditRecords(ctx, 0, 10, "sso.user_erased"); n != 0 {
+		t.Fatal("erasure completed with a queued delete of unknown uploader in its org")
+	}
+	if err := s.Chat().ClearPendingBlobDeletes(ctx, []BlobRef{{TenantID: retainedOrg, Key: "legacy-key"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, n, _ := s.Audit().ListAuditRecords(ctx, 0, 10, "sso.user_erased"); n != 1 {
+		t.Fatal("erasure not completed once the unknown entry was confirmed gone")
 	}
 }

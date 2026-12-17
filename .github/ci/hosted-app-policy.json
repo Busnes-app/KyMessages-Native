@@ -1,0 +1,21 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:GetObjectVersion"],
+      "Resource": ["arn:aws:s3:::kymessages-hosted/kymessages/*"]
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["s3:ListBucket", "s3:ListBucketVersions"],
+      "Resource": ["arn:aws:s3:::kymessages-hosted"],
+      "Condition": {"StringLike": {"s3:prefix": ["kymessages/*"]}}
+    },
+    {
+      "Effect": "Deny",
+      "Action": ["s3:DeleteObjectVersion", "s3:PutBucketVersioning", "s3:PutLifecycleConfiguration", "s3:PutBucketPolicy", "s3:PutBucketObjectLockConfiguration"],
+      "Resource": ["arn:aws:s3:::kymessages-hosted", "arn:aws:s3:::kymessages-hosted/*"]
+    }
+  ]
+}
