@@ -106,3 +106,6 @@ func SetPurgeSettleForTest(s *Server, d time.Duration) { s.purgeSettle = d }
 
 // TenantCellResolverForTest is the object store's real org-to-cell lookup.
 func TenantCellResolverForTest(st store.Store) blobs.CellFunc { return tenantCellResolver(st) }
+
+// SetBlobEraseLimitForTest shortens the queued-delete sweep's per-object deadline.
+func SetBlobEraseLimitForTest(s *Server, d time.Duration) { s.blobEraseLimit = d }

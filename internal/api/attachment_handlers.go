@@ -275,7 +275,7 @@ func (s *Server) handleChatUploadAttachment(w http.ResponseWriter, r *http.Reque
 	}
 	putRes, err := s.blobs.Put(tenantID, attID, body, res.ReservedBytes, blobs.PutOptions{Opaque: true})
 	if err != nil {
-		s.abandonUpload(r.Context(), tenantID, attID)
+		s.holdFailedUpload(r.Context(), tenantID, attID)
 		var maxErr *http.MaxBytesError
 		switch {
 		case errors.Is(err, errTrailingPart):
@@ -366,12 +366,20 @@ func (f *soleFile) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// abandonUpload erases the blob of an upload that will not commit and drops its intent. If the
-// erase fails the intent stays queued, so the sweep erases the blob after the upload's deadline.
-func (s *Server) abandonUpload(ctx context.Context, tenantID, key string) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+// uploadWriteSettle is how long after a failed object write the write may still land: an error
+// seen by the client does not prove the store dropped it. Twice the object-operation bound.
+const uploadWriteSettle = 2 * blobs.ObjectOpTimeout
+
+// holdFailedUpload keeps the intent of an upload whose object write failed, due only after
+// uploadWriteSettle. It never erases or clears on the failure: only the sweep's later exact-key
+// listing, which then finds the object or nothing for good, may clear it. Until then the
+// uploader's erasure and the org's purge wait for it.
+func (s *Server) holdFailedUpload(ctx context.Context, tenantID, key string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	s.eraseQueued(ctx, []store.BlobRef{{TenantID: tenantID, Key: key}})
+	if err := s.store.Chat().HoldUploadIntent(ctx, tenantID, key, time.Now().Add(uploadWriteSettle)); err != nil {
+		log.Printf("[ATTACHMENTS] failed upload's intent kept at its own deadline: %v", err)
+	}
 }
 
 // eraseQueued erases blobs whose deletes are queued and clears the ones that went; a failure stays
@@ -756,7 +764,11 @@ func (s *Server) processBlobDeletes(ctx context.Context, refs []store.BlobRef, n
 			run.Unstarted = len(refs) - i
 			break
 		}
-		ictx, cancel := context.WithTimeout(ctx, blobEraseTimeout)
+		limit := blobEraseTimeout
+		if s.blobEraseLimit > 0 {
+			limit = s.blobEraseLimit
+		}
+		ictx, cancel := context.WithTimeout(ctx, limit)
 		err := s.eraseWithin(ictx, ref)
 		cancel()
 		switch {

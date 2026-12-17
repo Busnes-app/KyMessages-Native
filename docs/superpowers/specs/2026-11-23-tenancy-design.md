@@ -451,8 +451,11 @@ Completion rests on four invariants, each a final authoritative check rather tha
 3. **Nothing can publish behind a completed erasure.** An upload writes its object only after
    `AdmitUpload`, which, under the same tenant lock as the erasure, requires the reservation to
    survive (erasure deletes it), the uploader (person or bot) to still be active and the org not
-   deleted, and records the upload's intent, with its uploader, in the same transaction. A purge
-   also waits an upload settle window (about 20 minutes) after it starts.
+   deleted, and records the upload's intent, with its uploader, in the same transaction. If the
+   write then fails at the client, the intent is kept and becomes due only after twice the
+   object-operation limit, because a failed write may still land; only the sweep's exact-key
+   listing after that clears it. A purge also waits an upload settle window (about 20 minutes)
+   after it starts.
 4. **No erasure completes while an unattributed queued delete remains in its org.** Every queued
    delete records its uploader. Entries written before this version are backfilled from a
    surviving retained copy or attachment row, and the rest (and any written by an older replica)

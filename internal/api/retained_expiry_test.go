@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -58,6 +59,10 @@ type hostedBucket struct {
 	real  *blobs.S3Store
 	admin *s3.Client
 	cell  string
+	// ambiguousPut makes the next Put fail at the client while its write is still in flight;
+	// landLate then commits that write, as a store may after the client gave up.
+	ambiguousPut bool
+	landLate     func()
 }
 
 func (b *hostedBucket) addVersion(key string) string {
@@ -74,6 +79,31 @@ func (b *hostedBucket) Put(tenantID, key string, r io.Reader, maxBytes int64, op
 	if hold != nil {
 		started <- key
 		<-hold
+	}
+	b.mu.Lock()
+	ambiguous := b.ambiguousPut
+	b.ambiguousPut = false
+	b.mu.Unlock()
+	if ambiguous {
+		body, err := io.ReadAll(r)
+		if err != nil {
+			return blobs.PutResult{}, err
+		}
+		b.mu.Lock()
+		b.landLate = func() {
+			if b.real != nil {
+				if _, err := b.realPut(tenantID, key, bytes.NewReader(body), maxBytes, opts); err != nil {
+					panic(err)
+				}
+				return
+			}
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			b.addVersion(key)
+		}
+		b.lastPut = key
+		b.mu.Unlock()
+		return blobs.PutResult{}, errors.New("s3: PUT failed (timeout)")
 	}
 	if b.real != nil {
 		res, err := b.realPut(tenantID, key, r, maxBytes, opts)

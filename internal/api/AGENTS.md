@@ -100,6 +100,9 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   3. An upload writes its object only after `store.AdmitUpload` (reservation alive, uploader active
      in multi mode, org not deleted, intent recorded with the uploader, one transaction under the
      tenant lock); refused, it answers 403 before writing (`TestAdmitUploadSerializesWithErasure`).
+     If the object write then fails, `holdFailedUpload` keeps the intent and defers it
+     `uploadWriteSettle` (twice `blobs.ObjectOpTimeout`); it never erases or clears on the failure,
+     since the write may still land (`TestHosted*WaitsForAWriteThatFailedAtTheClient`).
   4. No erasure completes while its org has a queued delete of unknown uploader
      (`TestUnknownUploaderBlocksErasureCompletion`).
 - `PurgeDeletedOrgs` is the leased `org_purge` job: per due deleted org, least recently deferred
@@ -118,7 +121,8 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   `store.EraseUser` deletes the rows and queues every blob in the same transaction, then SFU cleanup
   and a completion check. It does no storage work, so the erased-subject feed and the org list read
   behind it never wait on an object (`TestErasedFeedDoesNoStorageWork`); the attachment sweep erases
-  each queued blob within `blobEraseTimeout` (30 s). The answer means accepted, not erased. Under
+  each queued blob within `blobEraseTimeout` (30 s), so a slow object costs one deadline and the
+  sample moves on (`TestQueuedDeleteSweepRotatesPastASlowObject`). The answer means accepted, not erased. Under
   lifecycle erasure every erase path treats `ErrErasurePending` as unfinished: the entry stays, the
   drain defers it 6 h, and `sso.user_erased` is written only when the last object it waits for is
   confirmed absent (`TestLifecycleUserErasurePendingUntilTheBucketRemovesIt`,

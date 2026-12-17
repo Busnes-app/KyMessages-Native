@@ -50,7 +50,9 @@ type Server struct {
 	// Tests shorten the retained-version expiry limits; zero keeps the defaults.
 	retainedReadLimit, retainedBudget time.Duration
 	// Tests shorten the org purge's upload settle window; zero keeps uploadSettle.
-	purgeSettle      time.Duration
+	purgeSettle time.Duration
+	// Tests shorten the queued-delete sweep's per-object deadline; zero keeps blobEraseTimeout.
+	blobEraseLimit   time.Duration
 	push             *push.Dispatcher
 	fcm              wakeFCM // nil unless KY_FCM_SERVICE_ACCOUNT_FILE is set
 	wakeHolder       string  // this pod's push_wakes lease holder

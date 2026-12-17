@@ -336,6 +336,15 @@ func (c *chatStore) AdmitUpload(ctx context.Context, tenantID, reservationID, ke
 	return tx.Commit()
 }
 
+// HoldUploadIntent keeps an upload's intent queued after its object write failed, and makes it
+// due no earlier than until. A failed write does not prove the store dropped it: the object may
+// still land, so the intent may be cleared only by a later exact-key listing that finds nothing,
+// once no write started for it can still arrive.
+func (c *chatStore) HoldUploadIntent(ctx context.Context, tenantID, key string, until time.Time) error {
+	_, err := c.store.db.ExecContext(ctx, c.store.rebind(`UPDATE pending_blob_deletes SET not_before = ? WHERE tenant_id = ? AND blob_key = ? AND user_id = '' AND not_before < ?`), until.UnixMilli(), normalizeTenant(tenantID), key, until.UnixMilli())
+	return err
+}
+
 // QueueLateUploadCleanup records a blob published after its upload lost the intent. Replacing
 // an old sweep claim prevents its completion from clearing this new cleanup.
 func (c *chatStore) QueueLateUploadCleanup(ctx context.Context, tenantID, key, uploaderID string) error {

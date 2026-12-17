@@ -691,6 +691,7 @@ type ChatStore interface {
 	QueueUploadIntent(ctx context.Context, tenantID, key, uploaderID string, notBefore int64) error
 	QueueLateUploadCleanup(ctx context.Context, tenantID, key, uploaderID string) error
 	AdmitUpload(ctx context.Context, tenantID, reservationID, key, uploaderID string, activeUploader bool, notBefore int64) error
+	HoldUploadIntent(ctx context.Context, tenantID, key string, until time.Time) error
 	DuePendingBlobDeletes(ctx context.Context, limit int, now time.Time, lease time.Duration) ([]BlobRef, error)
 	ClearPendingBlobDeletes(ctx context.Context, refs []BlobRef) error
 	DeferPendingBlobDeletes(ctx context.Context, refs []BlobRef, until time.Time) error

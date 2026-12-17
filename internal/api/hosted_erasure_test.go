@@ -20,6 +20,7 @@ import (
 // member, alice, and nothing stored yet.
 type hostedFixture struct {
 	srv    *api.Server
+	srv2   *api.Server // another replica on the same database and bucket (a restart)
 	st     store.Store
 	bucket *hostedBucket
 	alice  *store.User
@@ -29,14 +30,16 @@ type hostedFixture struct {
 
 func newHostedFixture(t *testing.T) *hostedFixture {
 	t.Helper()
-	srv, _, st, _ := newReplicas(t, withPool(t, &fakePool{headroom: 1 << 20}))
+	srv, srv2, st, _ := newReplicas(t, withPool(t, &fakePool{headroom: 1 << 20}))
 	alice, tok := createOrgUser(t, st, "usr_he_alice", "healice", "user", replicaOrgA)
 	b := &hostedBucket{Backend: api.BlobsForTest(srv), versions: map[string][]fakeVersion{}, lifecycleMode: true}
 	attachRealHostedStore(t, b) // the store with the hosted app policy, when it is set up
 	api.SetBlobsForTest(srv, b)
+	api.SetBlobsForTest(srv2, b)
 	api.SetPurgeSettleForTest(srv, time.Nanosecond)
+	api.SetPurgeSettleForTest(srv2, time.Nanosecond)
 	room := roomOf(t, doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms", tok, map[string]any{"kind": store.RoomKindChannel, "name": "he"}, nil))
-	return &hostedFixture{srv: srv, st: st, bucket: b, alice: alice, tok: tok, room: room}
+	return &hostedFixture{srv: srv, srv2: srv2, st: st, bucket: b, alice: alice, tok: tok, room: room}
 }
 
 func (f *hostedFixture) upload(t *testing.T, tok, room string) string {
@@ -522,5 +525,132 @@ func TestHostedPurgeHidesWhileQueuedDeletesDrain(t *testing.T) {
 	}
 	if f.bucket.current(bobs) {
 		t.Fatal("another member's file stayed current behind the queued deletes")
+	}
+}
+
+// ambiguousUpload makes one upload's object write fail at the client while the write itself is
+// still in flight, and returns the key and a function that lands that write later.
+func (f *hostedFixture) ambiguousUpload(t *testing.T) (string, func()) {
+	t.Helper()
+	f.bucket.mu.Lock()
+	f.bucket.ambiguousPut = true
+	f.bucket.mu.Unlock()
+	rec := doMultipartUpload(t, f.srv, "/api/v1/rooms/"+f.room+"/attachments", f.tok, "file", "lost.txt", []byte("written late"))
+	if rec.Code == http.StatusCreated {
+		t.Fatalf("fixture: the failed write was reported stored: %s", rec.Body.String())
+	}
+	f.bucket.mu.Lock()
+	key, land := f.bucket.lastPut, f.bucket.landLate
+	f.bucket.mu.Unlock()
+	if key == "" || land == nil {
+		t.Fatal("fixture: no write in flight")
+	}
+	return key, land
+}
+
+// Round 3: an object write that failed at the client may still land. Its intent stays queued, so
+// the uploader's erasure completes only after an exact-key listing, made once no such write can
+// still arrive (here on another replica, as after a restart), confirms the object gone.
+func TestHostedErasureWaitsForAWriteThatFailedAtTheClient(t *testing.T) {
+	t.Parallel()
+	f := newHostedFixture(t)
+	key, land := f.ambiguousUpload(t)
+	if rec := postErased(t, f.srv, f.alice.SSOSubject, replicaOrgA); rec.Code != http.StatusOK {
+		t.Fatalf("erasure: %d %s", rec.Code, rec.Body.String())
+	}
+	if f.audits(t, "sso.user_erased") != 0 || pendingDeletes(t, f.st) != 1 {
+		t.Fatalf("after a failed write: %d audits, %d queued; want 0 and 1", f.audits(t, "sso.user_erased"), pendingDeletes(t, f.st))
+	}
+	land() // the store commits the write the client gave up on
+	if !f.bucket.current(key) {
+		t.Fatal("fixture: the late write did not land")
+	}
+	now := time.Now()
+	if _, err := f.srv2.SweepOrphanAttachments(context.Background(), now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if f.bucket.current(key) || f.audits(t, "sso.user_erased") != 0 {
+		t.Fatal("the late write was not hidden, or the erasure completed before the lifecycle")
+	}
+	f.bucket.lifecycle()
+	if _, err := f.srv2.SweepOrphanAttachments(context.Background(), now.Add(8*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if f.audits(t, "sso.user_erased") != 1 || pendingDeletes(t, f.st) != 0 {
+		t.Fatal("erasure not completed once the late write was gone")
+	}
+}
+
+// Round 3: the same failed write keeps a deleted org unpurged until it is confirmed gone.
+func TestHostedPurgeWaitsForAWriteThatFailedAtTheClient(t *testing.T) {
+	t.Parallel()
+	f := newHostedFixture(t)
+	key, land := f.ambiguousUpload(t)
+	f.deleteOrg(t, replicaOrgA)
+	if f.purge(t, replicaOrgA) {
+		t.Fatal("purged with a failed write's intent queued")
+	}
+	land()
+	now := time.Now()
+	if _, err := f.srv2.SweepOrphanAttachments(context.Background(), now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if f.bucket.current(key) || f.purge(t, replicaOrgA) {
+		t.Fatal("the late write stayed current, or the org was purged before the lifecycle")
+	}
+	f.bucket.lifecycle()
+	if _, err := f.srv2.SweepOrphanAttachments(context.Background(), now.Add(8*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if !f.purge(t, replicaOrgA) {
+		t.Fatal("not purged once the late write was gone")
+	}
+}
+
+// Round 3: each queued delete gets its own deadline, so one object that never answers costs one
+// deadline of a sweep and the rest of the sample still finishes; the next sweep retries it.
+func TestQueuedDeleteSweepRotatesPastASlowObject(t *testing.T) {
+	t.Parallel()
+	f := newHostedFixture(t)
+	if f.bucket.real != nil {
+		t.Skip("the slow object is modelled in memory")
+	}
+	var keys []string
+	for range 3 {
+		k := f.upload(t, f.tok, f.room)
+		f.post(t, f.tok, f.room, k)
+		keys = append(keys, k)
+	}
+	if rec := postErasedOnly(t, f.srv, f.alice.SSOSubject, replicaOrgA); rec.Code != http.StatusOK {
+		t.Fatalf("erasure: %d %s", rec.Code, rec.Body.String())
+	}
+	f.bucket.mu.Lock()
+	f.bucket.slowErase = 1
+	f.bucket.mu.Unlock()
+	api.SetBlobEraseLimitForTest(f.srv, 100*time.Millisecond)
+	start := time.Now()
+	sctx, cancel := context.WithTimeout(context.Background(), 3*time.Second) // a sweep's budget
+	_, err := f.srv.SweepOrphanAttachments(sctx, time.Now())
+	cancel()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("one slow object held the sweep for %s", took)
+	}
+	hidden := 0
+	for _, k := range keys {
+		if !f.bucket.current(k) {
+			hidden++
+		}
+	}
+	if hidden != 2 {
+		t.Fatalf("%d of 3 objects hidden past one slow one, want 2", hidden)
+	}
+	f.sweep(t, time.Now())
+	for _, k := range keys {
+		if f.bucket.current(k) {
+			t.Fatalf("%s still current after the next sweep", k)
+		}
 	}
 }

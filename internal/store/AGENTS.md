@@ -238,12 +238,18 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   memberships, owned bots and their content/accounts, staged and posted attachments, and every DM whose
   other members are all gone; their messages elsewhere become tombstones (`body`, `sender_name`
   emptied, `deleted_at` set, row kept). KyIdentity first records `RememberErasedSubject`; the API then runs `DeactivateForErasure` (status
-  `deleted`) and drops every grant, deletes the blobs `ErasureBlobs` lists, then `EraseUser`
-  removes the rows and returns the blobs of attachment rows it deleted (an upload that committed
-  meanwhile) for the caller to delete; it queues them in `pending_blob_deletes` in the same
-  transaction, so a delete that fails after commit is retried (`PendingBlobDeletes`,
-  `ClearPendingBlobDeletes`; the multi-mode attachment sweep drains the queue). Both are idempotent and need no account row. The completion audit
-  `sso.user_erased` names only `user:<id>` and commits once after all queued cleanup succeeds.
+  `deleted`) and drops every grant, then `EraseUser` removes the rows and, in the same
+  transaction, queues every blob they named (and every retained copy) in `pending_blob_deletes`.
+  The API does no storage work itself: the multi-mode attachment sweep drains the queue
+  (`DuePendingBlobDeletes`, `ClearPendingBlobDeletes`), each object within its own deadline.
+  `ErasureBlobs` lists what an erasure covers (tests and tools). Both are idempotent and need no
+  account row. The completion audit `sso.user_erased` names only `user:<id>` and commits once,
+  when every queued object it waits for is confirmed absent (see the uploader bullet above).
+- `HoldUploadIntent(key, until)` keeps an upload's intent after its object write failed and makes
+  it due only at `until` (the API uses twice the object-operation limit): a write that failed at
+  the client may still land, so only a later exact-key listing by the sweep may clear the intent,
+  and until then the uploader's erasure and the org's purge wait
+  (`TestHosted*WaitsForAWriteThatFailedAtTheClient`).
 - `user_erasure_actors` retains the human and owned bot IDs before deactivation. Every actor's messages, memberships and attachments join the same durable workflow, with pending blob deletes attributed to the human owner and one completion audit. Actor IDs outlive removed agent/account rows so retries remain complete. `DeleteAgent` records the exact owner-to-bot association in that table atomically before ordinary registry removal, using the live owner or retained `user_subjects` mapping; a later erasure therefore includes previously removed bots. No ownership is inferred from usernames or audit text.
 - Migration 60 (`erasure_state`) adds `pending_blob_deletes` and `user_subjects (provider, subject, user_id, org_id)`: `DeleteDirectoryUser`
   and `EraseUser` record an org-bound account's mapping before its row goes, so an erasure after
