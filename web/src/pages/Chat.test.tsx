@@ -1136,4 +1136,132 @@ describe('Native Chat page', () => {
     expect(container.querySelector('.ky-license-link')).not.toBeNull();
     expect(container.querySelector('.ky-app > .ky-content > .ky-legal-footer:last-child')).not.toBeNull();
   });
+
+  it('deduplicates and debounces POST /read across burst messages and own sends', async () => {
+    const readSeqs: number[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url === '/api/v1/bootstrap') {
+          return json({
+            user: { id: 'u_alice', username: 'alice', display_name: 'Alice', role: 'user' },
+            tenant: { id: 'default', slug: 'default', display_name: 'Busnes HQ', plan: 'business' },
+            rooms: [
+              {
+                id: 'rm_gen',
+                tenant_id: 'default',
+                kind: 'channel',
+                name: 'general',
+                topic: '',
+                is_private: false,
+                last_seq: 1,
+                created_by: 'u_alice',
+                created_at: 1_700_000_000_000,
+                role: 'owner',
+                last_read_seq: 1,
+                unread_count: 0,
+                notify_mode: 'all',
+              },
+            ],
+            active_calls: {},
+          });
+        }
+        if (url === '/api/v1/users') return json({ users: [] });
+        if (url === '/api/v1/rooms/rm_gen/lobby') return json({ guests: [] });
+        if (url.startsWith('/api/v1/rooms/rm_gen/messages') && method === 'GET') {
+          return json({
+            messages: [
+              {
+                id: 'msg_1',
+                tenant_id: 'default',
+                room_id: 'rm_gen',
+                seq: 1,
+                sender_id: 'u_bob',
+                sender_name: 'Bob',
+                encoding: 'plain_v1',
+                body: 'Initial',
+                created_at: 1_700_000_000_000,
+                reactions: [],
+              },
+            ],
+            has_more: false,
+          });
+        }
+        if (url === '/api/v1/rooms/rm_gen/messages' && method === 'POST') {
+          const sent = JSON.parse(String(init?.body)) as { body: string; encoding: string };
+          return json(
+            {
+              message: {
+                id: 'msg_2',
+                tenant_id: 'default',
+                room_id: 'rm_gen',
+                seq: 2,
+                sender_id: 'u_alice',
+                sender_name: 'Alice',
+                encoding: sent.encoding,
+                body: sent.body,
+                created_at: 1_700_000_010_000,
+                reactions: [],
+              },
+            },
+            201,
+          );
+        }
+        if (url === '/api/v1/rooms/rm_gen/read' && method === 'POST') {
+          const parsed = JSON.parse(String(init?.body)) as { seq: number };
+          readSeqs.push(parsed.seq);
+          return json({ room_id: 'rm_gen', last_read_seq: parsed.seq });
+        }
+        return json({ error: `unexpected ${method} ${url}` }, 404);
+      }),
+    );
+
+    const { unmount } = render(<Chat />);
+    expect(await screen.findByText('Initial')).toBeTruthy();
+
+    // Bootstrap already had last_read_seq === 1: zero POST /read on initial load.
+    expect(readSeqs).toEqual([]);
+
+    // Own send advances server cursor in CreateMessage: zero redundant POST /read.
+    const input = screen.getByLabelText('Message input');
+    fireEvent.change(input, { target: { value: 'Own message' } });
+    fireEvent.submit(input.closest('form')!);
+    expect(await screen.findByText('Own message')).toBeTruthy();
+    expect(readSeqs).toEqual([]);
+
+    // Burst of 3 incoming WS messages collapses into a single debounced POST /read at seq 5.
+    const ws = FakeWebSocket.instances[0];
+    expect(ws).toBeDefined();
+    deliverKey('s_bob');
+    act(() => {
+      for (const seq of [3, 4, 5]) {
+        ws.emit({
+          t: 'message.new',
+          room: 'rm_gen',
+          seq,
+          d: {
+            id: `msg_${seq}`,
+            tenant_id: 'default',
+            room_id: 'rm_gen',
+            seq,
+            sender_id: 'u_bob',
+            sender_name: 'Bob',
+            encoding: 'e2ee_room_v1',
+            body: fakeEnvelope({ room_id: 'rm_gen', type: 'text', body: `Burst ${seq}` }, 's_bob'),
+            created_at: 1_700_000_020_000 + seq,
+            reactions: [],
+          },
+        });
+      }
+    });
+    expect(await screen.findByText('Burst 5')).toBeTruthy();
+    // Still debounced before timer / flush.
+    expect(readSeqs).toEqual([]);
+
+    // Unmount flushes the single coalesced read cursor at seq 5.
+    unmount();
+    await waitFor(() => expect(readSeqs).toEqual([5]));
+  });
 });
