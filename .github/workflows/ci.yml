@@ -190,7 +190,7 @@ jobs:
           docker run -d --name hosted --memory=512m --memory-swap=512m --cpus=1 --pids-limit=256 \
             -p 127.0.0.1:9000:9000 -v "$PWD/.github/ci:/ci:ro" \
             -e MINIO_ROOT_USER="$KY_TEST_S3_HOSTED_ADMIN_ACCESS_KEY" -e MINIO_ROOT_PASSWORD="$KY_TEST_S3_HOSTED_ADMIN_SECRET_KEY" \
-            pgsty/minio@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372 server /data
+            mirror.gcr.io/pgsty/minio@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372 server /data
           for _ in $(seq 60); do curl -sf -o /dev/null http://127.0.0.1:9000/minio/health/live && break; sleep 1; done
           docker exec hosted mc alias set ky http://127.0.0.1:9000 "$KY_TEST_S3_HOSTED_ADMIN_ACCESS_KEY" "$KY_TEST_S3_HOSTED_ADMIN_SECRET_KEY"
           docker exec hosted mc mb --with-versioning "ky/$KY_TEST_S3_HOSTED_BUCKET"
