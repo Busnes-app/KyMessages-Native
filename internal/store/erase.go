@@ -259,6 +259,7 @@ func (c *chatStore) eraseActorTx(ctx context.Context, tx *sql.Tx, tenantID, user
 		// Elsewhere: tombstones, and nothing of theirs reacted.
 		{`UPDATE messages SET body = '', original_body = '', sender_name = '', deleted_at = COALESCE(deleted_at, ?) WHERE tenant_id = ? AND sender_id = ?`, []any{now, tenantID, userID}},
 		{`DELETE FROM message_reactions WHERE user_id = ?`, []any{userID}},
+		{`UPDATE rooms SET membership_gen = membership_gen + 1 WHERE tenant_id = ? AND id IN (SELECT room_id FROM room_members WHERE tenant_id = ? AND user_id = ?)`, []any{tenantID, tenantID, userID}},
 		{`DELETE FROM room_members WHERE tenant_id = ? AND user_id = ?`, []any{tenantID, userID}},
 		{`DELETE FROM attachment_upload_reservations WHERE tenant_id = ? AND uploader_id = ?`, []any{tenantID, userID}},
 		{`DELETE FROM device_pairings WHERE user_id = ?`, []any{userID}},

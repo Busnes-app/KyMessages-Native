@@ -176,8 +176,10 @@ func TestSingleAuthPerRequestAndNoDBRateLimitForChatWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Prime HasPushSubscriptions empty cache (0 subs).
-	_, _ = rawSt.Chat().HasPushSubscriptions(ctx)
+	// Confirm 0 push subscriptions exist before measuring the send path.
+	if has, err := rawSt.Chat().HasPushSubscriptions(ctx); err != nil || has {
+		t.Fatalf("HasPushSubscriptions = (%v, %v), want (false, nil)", has, err)
+	}
 
 	// Reset counters right before the measured request.
 	ps.getCalls.Store(0)
@@ -589,5 +591,89 @@ func BenchmarkHandleChatMarkReadNoOp(b *testing.B) {
 		if rec.Code != http.StatusOK {
 			b.Fatalf("mark read status = %d: %s", rec.Code, rec.Body.String())
 		}
+	}
+}
+
+func TestDroppedRemovalNotificationNeverLeaksMessageEndToEnd(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := openTestStore(t, testdb.Config(t))
+	cfg := &config.Config{
+		Server:   config.ServerConfig{AppName: "KyMessages", AppURL: "https://chat.example.com"},
+		Database: config.DatabaseConfig{DataDir: t.TempDir()},
+		Security: config.SecurityConfig{SessionTTL: time.Hour, SessionSecret: "0123456789abcdef0123456789abcdef"},
+		Push:     config.PushConfig{Disabled: true},
+	}
+	srv := api.NewServer(cfg, st)
+	t.Cleanup(func() { srv.CloseChat(); srv.WaitDetached() })
+
+	alice, aliceTok := createChatTestUser(t, st, "u_drop_a", "dropa", "user")
+	bob, bobTok := createChatTestUser(t, st, "u_drop_b", "dropb", "user")
+
+	secretRoom := &store.Room{ID: "rm_drop_secret", TenantID: store.DefaultTenantID, Kind: store.RoomKindChannel, Name: "Secret", CreatedBy: bob.ID}
+	if err := st.Chat().CreateRoom(ctx, secretRoom, []string{bob.ID, alice.ID}); err != nil {
+		t.Fatal(err)
+	}
+	otherRoom := &store.Room{ID: "rm_drop_other", TenantID: store.DefaultTenantID, Kind: store.RoomKindChannel, Name: "Other", CreatedBy: bob.ID}
+	if err := st.Chat().CreateRoom(ctx, otherRoom, []string{bob.ID, alice.ID}); err != nil {
+		t.Fatal(err)
+	}
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	cfg.Server.AppURL = ts.URL
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/v1/ws"
+	dial := func(tok string) *websocket.Conn {
+		t.Helper()
+		dctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		c, _, err := websocket.Dial(dctx, wsURL, &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": {"Bearer " + tok}},
+		})
+		if err != nil {
+			t.Fatalf("dial ws: %v", err)
+		}
+		t.Cleanup(func() { _ = c.CloseNow() })
+		if ev := readWSEvent(t, c); ev.Type != chat.EventHello {
+			t.Fatalf("first event = %q, want hello", ev.Type)
+		}
+		return c
+	}
+
+	aliceWS := dial(aliceTok)
+	bobWS := dial(bobTok)
+
+	// Commit Alice's removal from secretRoom directly in the store WITHOUT publishing
+	// EventRoomMember Action:"removed" to srv's Hub (simulating a dropped bus notification).
+	changes, err := st.Chat().RemoveRoomMemberWithBots(ctx, store.DefaultTenantID, secretRoom.ID, alice.ID)
+	if err != nil || len(changes) != 1 || changes[0].MembershipGen == 0 {
+		t.Fatalf("RemoveRoomMemberWithBots = (%+v, %v)", changes, err)
+	}
+
+	// Bob posts a confidential message to secretRoom via HTTP.
+	if rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+secretRoom.ID+"/messages", bobTok, map[string]any{
+		"encoding": "e2ee_room_v1",
+		"body":     testEnvelope("confidential-after-kick"),
+	}, nil); rec.Code != http.StatusCreated {
+		t.Fatalf("send secret = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Bob MUST receive the message on secretRoom.
+	if ev := readWSEvent(t, bobWS); ev.Type != chat.EventMessageNew || ev.RoomID != secretRoom.ID {
+		t.Fatalf("bob got %+v, want secretRoom message.new", ev)
+	}
+
+	// Now Bob posts a sentinel message to otherRoom (which Alice is still in).
+	if rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+otherRoom.ID+"/messages", bobTok, map[string]any{
+		"encoding": "e2ee_room_v1",
+		"body":     testEnvelope("sentinel-other-room"),
+	}, nil); rec.Code != http.StatusCreated {
+		t.Fatalf("send other = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Alice MUST receive ONLY the otherRoom sentinel, NEVER the secretRoom message.
+	if ev := readWSEvent(t, aliceWS); ev.Type != chat.EventMessageNew || ev.RoomID != otherRoom.ID {
+		t.Fatalf("alice received %+v after dropped removal notification, want only otherRoom sentinel", ev)
 	}
 }

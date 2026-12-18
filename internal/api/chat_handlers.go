@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -517,9 +518,10 @@ func (s *Server) handleChatUpdateRoom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.chatHub.PublishRoom(r.Context(), roomID, chat.Event{
-		Type:   chat.EventRoomUpdated,
-		RoomID: roomID,
-		Data:   chat.MustMarshalData(room),
+		MembershipGen: room.MembershipGen,
+		Type:          chat.EventRoomUpdated,
+		RoomID:        roomID,
+		Data:          chat.MustMarshalData(room),
 	})
 	s.writeJSON(w, http.StatusOK, map[string]any{"room": room})
 }
@@ -613,9 +615,10 @@ func (s *Server) handleChatAddMember(w http.ResponseWriter, r *http.Request) {
 	}
 
 	_ = s.chatHub.PublishRoom(r.Context(), roomID, chat.Event{
-		Type:   chat.EventRoomMember,
-		RoomID: roomID,
-		Data:   chat.MustMarshalData(chat.RoomMemberDelta{Action: "added", UserID: targetID, Role: role}),
+		MembershipGen: member.RoomMembershipGen,
+		Type:          chat.EventRoomMember,
+		RoomID:        roomID,
+		Data:          chat.MustMarshalData(chat.RoomMemberDelta{Action: "added", UserID: targetID, Role: role}),
 	})
 	s.writeJSON(w, http.StatusCreated, map[string]any{"member": member})
 }
@@ -664,19 +667,48 @@ func (s *Server) handleChatRemoveMember(w http.ResponseWriter, r *http.Request) 
 	for _, change := range changes {
 		for _, id := range change.RemovedIDs {
 			s.calls.Leave(r.Context(), change.RoomID, id)
-			_ = s.chatHub.PublishRoom(r.Context(), change.RoomID, chat.Event{
-				Type: chat.EventRoomMember, RoomID: change.RoomID,
-				Data: chat.MustMarshalData(chat.RoomMemberDelta{Action: "removed", UserID: id}),
-			})
+			s.publishRoomMemberRemoved(r.Context(), change.RoomID, id, change.MembershipGen)
 		}
 		if change.Promoted != "" {
 			_ = s.chatHub.PublishRoom(r.Context(), change.RoomID, chat.Event{
-				Type: chat.EventRoomMember, RoomID: change.RoomID,
-				Data: chat.MustMarshalData(chat.RoomMemberDelta{Action: "role", UserID: change.Promoted, Role: store.RoomRoleOwner}),
+				MembershipGen: change.MembershipGen,
+				Type:          chat.EventRoomMember,
+				RoomID:        change.RoomID,
+				Data:          chat.MustMarshalData(chat.RoomMemberDelta{Action: "role", UserID: change.Promoted, Role: store.RoomRoleOwner}),
 			})
 		}
 	}
 	s.writeJSON(w, http.StatusOK, map[string]bool{"removed": true})
+}
+
+// publishRoomMemberRemoved retries membership-removal bus delivery briefly so transient
+// transport errors do not leave remote replicas waiting for the next event or resync tick.
+// Even if every retry fails, local sockets are unsubscribed immediately and rooms.membership_gen
+// guarantees 0ms fail-open on remote replicas for all subsequent room events.
+func (s *Server) publishRoomMemberRemoved(ctx context.Context, roomID, userID string, membershipGen int64) {
+	ev := chat.Event{
+		MembershipGen: membershipGen,
+		Type:          chat.EventRoomMember,
+		RoomID:        roomID,
+		Data:          chat.MustMarshalData(chat.RoomMemberDelta{Action: "removed", UserID: userID}),
+	}
+	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	var err error
+	for attempt := range 3 {
+		if err = s.chatHub.PublishRoom(pctx, roomID, ev); err == nil {
+			return
+		}
+		if attempt < 2 {
+			delay := time.Duration(25*(1<<attempt)) * time.Millisecond
+			select {
+			case <-time.After(delay):
+			case <-pctx.Done():
+			}
+		}
+	}
+	log.Printf("[CHAT] failed to publish member removal for room %s after retries: %v", roomID, err)
+	s.chatHub.UnsubscribeUserFromRoom(userID, roomID)
 }
 
 // GET /api/v1/rooms/{id}/messages?before=&after=&limit=
@@ -862,10 +894,11 @@ func (s *Server) handleChatSendMessage(w http.ResponseWriter, r *http.Request) {
 
 	if created {
 		_ = s.chatHub.PublishRoom(r.Context(), roomID, chat.Event{
-			Type:   chat.EventMessageNew,
-			RoomID: roomID,
-			Seq:    msg.Seq,
-			Data:   chat.MustMarshalData(msg),
+			MembershipGen: msg.RoomMembershipGen,
+			Type:          chat.EventMessageNew,
+			RoomID:        roomID,
+			Seq:           msg.Seq,
+			Data:          chat.MustMarshalData(msg),
 		})
 		s.pushAsync(r.Context(), func(ctx context.Context) { s.dispatchMessagePush(ctx, tenantID, roomID, msg) })
 	}
@@ -959,10 +992,11 @@ func (s *Server) handleChatEditMessage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	_ = s.chatHub.PublishRoom(r.Context(), roomID, chat.Event{
-		Type:   chat.EventMessageEdit,
-		RoomID: roomID,
-		Seq:    msg.Seq,
-		Data:   chat.MustMarshalData(msg),
+		MembershipGen: msg.RoomMembershipGen,
+		Type:          chat.EventMessageEdit,
+		RoomID:        roomID,
+		Seq:           msg.Seq,
+		Data:          chat.MustMarshalData(msg),
 	})
 	s.writeJSON(w, http.StatusOK, map[string]any{"message": msg})
 }
@@ -1011,9 +1045,10 @@ func (s *Server) handleChatDeleteMessage(w http.ResponseWriter, r *http.Request)
 	}
 
 	_ = s.chatHub.PublishRoom(r.Context(), roomID, chat.Event{
-		Type:   chat.EventMessageDelete,
-		RoomID: roomID,
-		Seq:    msg.Seq,
+		MembershipGen: msg.RoomMembershipGen,
+		Type:          chat.EventMessageDelete,
+		RoomID:        roomID,
+		Seq:           msg.Seq,
 		Data: chat.MustMarshalData(map[string]any{
 			"id":         msg.ID,
 			"deleted_at": msg.DeletedAt,
@@ -1052,7 +1087,8 @@ func (s *Server) handleChatReaction(w http.ResponseWriter, r *http.Request, add 
 		s.writeError(w, http.StatusBadRequest, "Invalid reaction emoji")
 		return
 	}
-	if _, ok := s.requireRoomMember(w, r, tenantID, roomID, user.ID); !ok {
+	member, ok := s.requireRoomMember(w, r, tenantID, roomID, user.ID)
+	if !ok {
 		return
 	}
 
@@ -1072,8 +1108,9 @@ func (s *Server) handleChatReaction(w http.ResponseWriter, r *http.Request, add 
 	}
 
 	_ = s.chatHub.PublishRoom(r.Context(), roomID, chat.Event{
-		Type:   chat.EventReactionSet,
-		RoomID: roomID,
+		MembershipGen: member.RoomMembershipGen,
+		Type:          chat.EventReactionSet,
+		RoomID:        roomID,
 		Data: chat.MustMarshalData(map[string]any{
 			"message_id": msgID,
 			"user_id":    user.ID,

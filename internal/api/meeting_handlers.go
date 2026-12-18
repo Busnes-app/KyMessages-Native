@@ -209,17 +209,14 @@ func (s *Server) handleKyCalendarUpsertMeeting(w http.ResponseWriter, r *http.Re
 	// Emit real-time room membership deltas for added/removed members.
 	for _, uid := range res.AddedMemberIDs {
 		_ = s.chatHub.PublishRoom(r.Context(), res.Room.ID, chat.Event{
-			Type:   chat.EventRoomMember,
-			RoomID: res.Room.ID,
-			Data:   chat.MustMarshalData(chat.RoomMemberDelta{Action: "added", UserID: uid, Role: store.RoomRoleMember}),
+			MembershipGen: res.Room.MembershipGen,
+			Type:          chat.EventRoomMember,
+			RoomID:        res.Room.ID,
+			Data:          chat.MustMarshalData(chat.RoomMemberDelta{Action: "added", UserID: uid, Role: store.RoomRoleMember}),
 		})
 	}
 	for _, uid := range res.RemovedMemberIDs {
-		_ = s.chatHub.PublishRoom(r.Context(), res.Room.ID, chat.Event{
-			Type:   chat.EventRoomMember,
-			RoomID: res.Room.ID,
-			Data:   chat.MustMarshalData(chat.RoomMemberDelta{Action: "removed", UserID: uid}),
-		})
+		s.publishRoomMemberRemoved(r.Context(), res.Room.ID, uid, res.Room.MembershipGen)
 	}
 	// Evict any live guests whose invite keys were removed.
 	for _, gk := range res.RevokedGuestKeys {
@@ -1232,10 +1229,11 @@ func (s *Server) handleGuestSendMessage(w http.ResponseWriter, r *http.Request) 
 	}
 	if created {
 		_ = s.chatHub.PublishRoom(r.Context(), meeting.RoomID, chat.Event{
-			Type:   chat.EventMessageNew,
-			RoomID: meeting.RoomID,
-			Seq:    msg.Seq,
-			Data:   chat.MustMarshalData(msg),
+			MembershipGen: msg.RoomMembershipGen,
+			Type:          chat.EventMessageNew,
+			RoomID:        meeting.RoomID,
+			Seq:           msg.Seq,
+			Data:          chat.MustMarshalData(msg),
 		})
 	}
 	s.writeJSON(w, http.StatusCreated, map[string]any{"message": msg})

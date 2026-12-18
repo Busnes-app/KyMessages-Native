@@ -84,11 +84,12 @@ func encodeNotifyPayload(ev Event) (string, error) {
 		data["id"] = msg.ID
 	}
 	slim := Event{
-		Type:   ev.Type,
-		RoomID: ev.RoomID,
-		Seq:    ev.Seq,
-		UserID: ev.UserID,
-		Data:   MustMarshalData(data),
+		MembershipGen: ev.MembershipGen,
+		Type:          ev.Type,
+		RoomID:        ev.RoomID,
+		Seq:           ev.Seq,
+		UserID:        ev.UserID,
+		Data:          MustMarshalData(data),
 	}
 	b, err = json.Marshal(slim)
 	if err != nil {

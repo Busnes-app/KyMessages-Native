@@ -547,6 +547,14 @@ func (c *chatStore) UpsertMeeting(ctx context.Context, p UpsertMeetingParams) (*
 			res.RemovedMemberIDs = append(res.RemovedMemberIDs, uid)
 		}
 	}
+	if len(res.AddedMemberIDs) > 0 || len(res.RemovedMemberIDs) > 0 {
+		if _, err := tx.ExecContext(ctx, c.store.rebind(`
+			UPDATE rooms SET membership_gen = membership_gen + 1 WHERE tenant_id = ? AND id = ?`),
+			tenantID, existing.RoomID,
+		); err != nil {
+			return nil, err
+		}
+	}
 
 	// Replace meeting windows.
 	if _, err := tx.ExecContext(ctx, c.store.rebind(`DELETE FROM meeting_windows WHERE tenant_id = ? AND meeting_id = ?`), tenantID, p.ID); err != nil {
@@ -631,7 +639,7 @@ func (c *chatStore) UpsertMeeting(ctx context.Context, p UpsertMeetingParams) (*
 	}
 
 	room, err := scanRoom(tx.QueryRowContext(ctx, c.store.rebind(`
-		SELECT id, tenant_id, kind, dm_pair_key, name, topic, is_private, last_seq, closed_at, created_by, created_at
+		SELECT `+roomColumns+`
 		FROM rooms WHERE tenant_id = ? AND id = ?`),
 		tenantID, existing.RoomID,
 	))
@@ -987,6 +995,12 @@ func (c *chatStore) EnsureChannelMeetingGuest(ctx context.Context, p ChannelMeet
 	); err != nil {
 		return nil, err
 	}
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`
+		UPDATE rooms SET membership_gen = membership_gen + 1 WHERE tenant_id = ? AND id = ?`),
+		tenantID, m.RoomID,
+	); err != nil {
+		return nil, err
+	}
 
 	if p.MaxActive > 0 {
 		var active int
@@ -1007,7 +1021,7 @@ func (c *chatStore) EnsureChannelMeetingGuest(ctx context.Context, p ChannelMeet
 	}
 
 	room, err := scanRoom(tx.QueryRowContext(ctx, c.store.rebind(`
-		SELECT id, tenant_id, kind, dm_pair_key, name, topic, is_private, last_seq, closed_at, created_by, created_at
+		SELECT `+roomColumns+`
 		FROM rooms WHERE tenant_id = ? AND id = ?`), tenantID, m.RoomID))
 	if err != nil {
 		return nil, err

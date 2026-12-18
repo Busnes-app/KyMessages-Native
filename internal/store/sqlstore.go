@@ -45,9 +45,6 @@ type SQLStore struct {
 	snapSeal     cipher.AEAD // seals push_wakes.target_snapshot_sealed; nil without a key
 	clockFn      atomic.Pointer[func() time.Time]
 	installerCfg atomic.Pointer[cachedInstallerCfg]
-	// hasPushSubs caches whether push_subscriptions has any rows: -1 unknown, 0 empty, 1 nonempty.
-	hasPushSubs       atomic.Int32
-	pushSubsCheckedAt atomic.Int64
 }
 
 type cachedInstallerCfg struct {
@@ -109,7 +106,6 @@ func newSQLStore(ctx context.Context, db, readDB *sql.DB, driver string, key []b
 		wakeSeal:    wakeSeal,
 		snapSeal:    snapSeal,
 	}
-	s.hasPushSubs.Store(-1)
 	if err := s.sealLegacyPushAuth(ctx); err != nil {
 		if readDB != db {
 			_ = readDB.Close()

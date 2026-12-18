@@ -584,6 +584,13 @@ type ChatStore interface {
 	GetRoom(ctx context.Context, tenantID, roomID string) (*Room, error)
 	ListUserRooms(ctx context.Context, tenantID, userID string) ([]*RoomSummary, error)
 	ListUserRoomIDs(ctx context.Context, tenantID, userID string) ([]string, error)
+	// ListUserRoomGens returns the user's current rooms and each room's membership_gen from the primary.
+	ListUserRoomGens(ctx context.Context, tenantID, userID string) (map[string]int64, error)
+	// BatchListUserRoomGens returns room_id -> membership_gen per user in userIDs from the primary.
+	BatchListUserRoomGens(ctx context.Context, tenantID string, userIDs []string) (map[string]map[string]int64, error)
+	// VerifyRoomMembers reads the room's current membership_gen and which of userIDs are live
+	// members in a single primary query. Returns ErrNotFound if the room does not exist.
+	VerifyRoomMembers(ctx context.Context, tenantID, roomID string, userIDs []string) (int64, map[string]bool, error)
 	// SharesRoom reports whether users a and b are both members of some room of tenantID.
 	SharesRoom(ctx context.Context, tenantID, a, b string) (bool, error)
 	// SharesRoomWithUsers reports which users in otherUserIDs share at least one room of

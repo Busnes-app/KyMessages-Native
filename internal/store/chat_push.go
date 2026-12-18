@@ -204,8 +204,6 @@ func (c *chatStore) UpsertPushSubscription(ctx context.Context, sessionHash stri
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	c.store.hasPushSubs.Store(1)
-	c.store.pushSubsCheckedAt.Store(time.Now().UnixNano())
 	return out, nil
 }
 
@@ -267,34 +265,16 @@ func (c *chatStore) ListPushRecipients(ctx context.Context, tenantID, roomID str
 	return c.store.scanPushSubscriptions(rows)
 }
 
-const (
-	pushSubsEmptyCacheTTL    = 10 * time.Second
-	pushSubsNonEmptyCacheTTL = 60 * time.Second
-	pushTouchMinIntervalMs   = int64(time.Hour / time.Millisecond)
-)
+const pushTouchMinIntervalMs = int64(time.Hour / time.Millisecond)
 
-// HasPushSubscriptions reports whether push_subscriptions holds at least one row, using a
-// short-TTL atomic cache so message sends make zero DB queries when no subscriptions exist.
+// HasPushSubscriptions reports whether push_subscriptions holds at least one row on the primary.
+// It never caches an empty result locally so a subscription registered on another replica is
+// immediately visible.
 func (c *chatStore) HasPushSubscriptions(ctx context.Context) (bool, error) {
-	now := time.Now().UnixNano()
-	state := c.store.hasPushSubs.Load()
-	checked := c.store.pushSubsCheckedAt.Load()
-	if state == 0 && now-checked < int64(pushSubsEmptyCacheTTL) {
-		return false, nil
-	}
-	if state == 1 && now-checked < int64(pushSubsNonEmptyCacheTTL) {
-		return true, nil
-	}
 	var exists bool
 	if err := c.store.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM push_subscriptions)`).Scan(&exists); err != nil {
 		return false, err
 	}
-	if exists {
-		c.store.hasPushSubs.Store(1)
-	} else {
-		c.store.hasPushSubs.Store(0)
-	}
-	c.store.pushSubsCheckedAt.Store(now)
 	return exists, nil
 }
 
@@ -399,9 +379,6 @@ func (c *chatStore) DeletePushSubscriptionByEndpoint(ctx context.Context, tenant
 		DELETE FROM push_subscriptions
 		WHERE tenant_id = ? AND user_id = ? AND endpoint = ?
 	`), tenantID, userID, endpoint)
-	if err == nil {
-		c.store.hasPushSubs.Store(-1)
-	}
 	return err
 }
 
@@ -412,18 +389,12 @@ func (c *chatStore) DeletePushSubscriptionByID(ctx context.Context, tenantID, us
 		DELETE FROM push_subscriptions
 		WHERE tenant_id = ? AND user_id = ? AND id = ?
 	`), tenantID, userID, id)
-	if err == nil {
-		c.store.hasPushSubs.Store(-1)
-	}
 	return err
 }
 
 // DeletePushSubscriptionInternal removes a subscription by ID (used when a push service returns 404/410).
 func (c *chatStore) DeletePushSubscriptionInternal(ctx context.Context, id string) error {
 	_, err := c.store.db.ExecContext(ctx, c.store.rebind(`DELETE FROM push_subscriptions WHERE id = ?`), id)
-	if err == nil {
-		c.store.hasPushSubs.Store(-1)
-	}
 	return err
 }
 

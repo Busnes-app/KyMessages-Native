@@ -432,3 +432,158 @@ func TestListActiveCallRoomIDs(t *testing.T) {
 		t.Fatalf("ListActiveCallRoomIDs(nil) = (%#v, %v), want non-nil empty slice", empty, err)
 	}
 }
+
+func TestPushSubscriptionsVisibleAcrossStores(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	cfg := testdb.Config(t)
+	cfg.EncryptionKey = []byte("0123456789abcdef0123456789abcdef")
+
+	storeA, err := store.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = storeA.Close() })
+
+	storeB, err := store.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = storeB.Close() })
+
+	for _, u := range []*store.User{
+		{ID: "u_xrep_sender", Username: "xrepsender", DisplayName: "Sender", Role: "user", Status: "active"},
+		{ID: "u_xrep_alice", Username: "xrepalice", DisplayName: "Alice", Role: "user", Status: "active"},
+	} {
+		if err := storeA.Users().CreateUser(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rm := &store.Room{ID: "rm_xrep_push", TenantID: store.DefaultTenantID, Kind: store.RoomKindChannel, Name: "CrossReplica", CreatedBy: "u_xrep_sender"}
+	if err := storeA.Chat().CreateRoom(ctx, rm, []string{"u_xrep_sender", "u_xrep_alice"}); err != nil {
+		t.Fatal(err)
+	}
+	aliceSess := "sess_xrep_alice"
+	if err := storeA.Sessions().CreateSession(ctx, &store.Session{
+		TokenHash: aliceSess, UserID: "u_xrep_alice",
+		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Hour),
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replica B observes empty push_subscriptions first.
+	has, err := storeB.Chat().HasPushSubscriptions(ctx)
+	if err != nil || has {
+		t.Fatalf("storeB HasPushSubscriptions(before upsert) = (%v, %v), want (false, nil)", has, err)
+	}
+	targets, err := storeB.Chat().ListRoomPushTargets(ctx, store.DefaultTenantID, rm.ID, "u_xrep_sender")
+	if err != nil || (targets != nil && len(targets.Targets) != 0) {
+		t.Fatalf("storeB ListRoomPushTargets(before upsert) = (%+v, %v), want empty", targets, err)
+	}
+
+	// Replica A registers a push subscription.
+	sub, err := storeA.Chat().UpsertPushSubscription(ctx, aliceSess, &store.PushSubscription{
+		TenantID: store.DefaultTenantID, UserID: "u_xrep_alice",
+		Endpoint:   "https://push.example/xrep-alice",
+		P256DH:     "BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nksh8U",
+		AuthSecret: "tBHItJI5svbpez7KI4CCXg",
+	}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Replica B MUST immediately see the newly registered subscription with zero stale cache delay.
+	has, err = storeB.Chat().HasPushSubscriptions(ctx)
+	if err != nil || !has {
+		t.Fatalf("storeB HasPushSubscriptions(after storeA upsert) = (%v, %v), want (true, nil)", has, err)
+	}
+	targets, err = storeB.Chat().ListRoomPushTargets(ctx, store.DefaultTenantID, rm.ID, "u_xrep_sender")
+	if err != nil || targets == nil || len(targets.Targets) != 1 || targets.Targets[0].Subscription.ID != sub.ID {
+		t.Fatalf("storeB ListRoomPushTargets(after storeA upsert) = (%+v, %v), want sub %s", targets, err, sub.ID)
+	}
+}
+
+func TestRoomMembershipGenAndVerifyRoomMembers(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, err := store.Open(ctx, testdb.Config(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	for _, u := range []*store.User{
+		{ID: "u_mg_a", Username: "mga", Role: "user", Status: "active"},
+		{ID: "u_mg_b", Username: "mgb", Role: "user", Status: "active"},
+		{ID: "u_mg_c", Username: "mgc", Role: "user", Status: "active"},
+	} {
+		if err := st.Users().CreateUser(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rm := &store.Room{ID: "rm_mgen", TenantID: store.DefaultTenantID, Kind: store.RoomKindChannel, Name: "GenRoom", CreatedBy: "u_mg_a"}
+	if err := st.Chat().CreateRoom(ctx, rm, []string{"u_mg_a", "u_mg_b"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Initial membership_gen is 0.
+	gens, err := st.Chat().ListUserRoomGens(ctx, store.DefaultTenantID, "u_mg_a")
+	if err != nil || gens[rm.ID] != 0 {
+		t.Fatalf("initial ListUserRoomGens = (%v, %v), want %s:0", gens, err, rm.ID)
+	}
+
+	// AddRoomMember increments membership_gen atomically to 1.
+	addM := &store.RoomMember{TenantID: store.DefaultTenantID, RoomID: rm.ID, UserID: "u_mg_c", Role: store.RoomRoleMember}
+	if err := st.Chat().AddRoomMember(ctx, addM); err != nil {
+		t.Fatal(err)
+	}
+	if addM.RoomMembershipGen != 1 {
+		t.Fatalf("AddRoomMember RoomMembershipGen = %d, want 1", addM.RoomMembershipGen)
+	}
+
+	// RemoveRoomMemberWithBots increments membership_gen atomically to 2.
+	changes, err := st.Chat().RemoveRoomMemberWithBots(ctx, store.DefaultTenantID, rm.ID, "u_mg_b")
+	if err != nil || len(changes) != 1 || changes[0].MembershipGen != 2 {
+		t.Fatalf("RemoveRoomMemberWithBots = (%+v, %v), want MembershipGen=2", changes, err)
+	}
+
+	// CreateMessage / EditMessage / DeleteMessage / GetRoomMember all carry membership_gen=2.
+	msg, created, err := st.Chat().CreateMessage(ctx, store.CreateMessageParams{
+		TenantID: store.DefaultTenantID, RoomID: rm.ID, SenderID: "u_mg_a", SenderName: "A",
+		Encoding: store.MessageEncodingPlainV1, Body: "hello",
+	})
+	if err != nil || !created || msg.RoomMembershipGen != 2 {
+		t.Fatalf("CreateMessage = (%+v, %v, %v), want RoomMembershipGen=2", msg, created, err)
+	}
+	edited, err := st.Chat().EditMessage(ctx, store.DefaultTenantID, rm.ID, msg.ID, "u_mg_a", "edited", store.MessageEncodingPlainV1)
+	if err != nil || edited.RoomMembershipGen != 2 {
+		t.Fatalf("EditMessage = (%+v, %v), want RoomMembershipGen=2", edited, err)
+	}
+	deleted, err := st.Chat().DeleteMessage(ctx, store.DefaultTenantID, rm.ID, msg.ID, "u_mg_a", true)
+	if err != nil || deleted.RoomMembershipGen != 2 {
+		t.Fatalf("DeleteMessage = (%+v, %v), want RoomMembershipGen=2", deleted, err)
+	}
+	mem, err := st.Chat().GetRoomMember(ctx, store.DefaultTenantID, rm.ID, "u_mg_a")
+	if err != nil || mem.RoomMembershipGen != 2 {
+		t.Fatalf("GetRoomMember = (%+v, %v), want RoomMembershipGen=2", mem, err)
+	}
+
+	// BatchListUserRoomGens and VerifyRoomMembers reflect live membership and gen=2.
+	batch, err := st.Chat().BatchListUserRoomGens(ctx, store.DefaultTenantID, []string{"u_mg_a", "u_mg_b", "u_mg_c"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if batch["u_mg_a"][rm.ID] != 2 || batch["u_mg_c"][rm.ID] != 2 || len(batch["u_mg_b"]) != 0 {
+		t.Fatalf("BatchListUserRoomGens = %+v, want a=2 c=2 b=empty", batch)
+	}
+	vgen, active, err := st.Chat().VerifyRoomMembers(ctx, store.DefaultTenantID, rm.ID, []string{"u_mg_a", "u_mg_b", "u_mg_c"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vgen != 2 || !active["u_mg_a"] || active["u_mg_b"] || !active["u_mg_c"] {
+		t.Fatalf("VerifyRoomMembers = (gen=%d, active=%+v), want gen=2 a=true b=false c=true", vgen, active)
+	}
+	if _, _, err := st.Chat().VerifyRoomMembers(ctx, store.DefaultTenantID, "rm_missing", []string{"u_mg_a"}); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("VerifyRoomMembers(missing) err = %v, want ErrNotFound", err)
+	}
+}
