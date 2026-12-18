@@ -2059,3 +2059,324 @@ func TestHubCallFrameRateLimitCannotBypassByRotatingRoomID(t *testing.T) {
 		waitCallRatesZero(t, hub)
 	})
 }
+
+// TestHubBroadcastRoomPreservesStrictOrderAcrossFreshnessTransition verifies that a client
+// transitioning from stale to fresh on a room's shard worker keeps strict per-room FIFO order
+// while earlier shard tasks are still queued (M1, M2, M3, M4), skips redundant DB queries for
+// queued tasks once verified, and cleanly returns to the direct fast path once drained (M5).
+func TestHubBroadcastRoomPreservesStrictOrderAcrossFreshnessTransition(t *testing.T) {
+	t.Parallel()
+
+	t.Run("strict_M1_M2_M3_M4_order_and_M5_direct_fast_path", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		st := openChatTestStore(t)
+
+		for _, u := range []*store.User{
+			{ID: "u_ord_alice", Username: "ord_alice", Role: "user", Status: "active"},
+			{ID: "u_ord_bob", Username: "ord_bob", Role: "user", Status: "active"},
+			{ID: "u_ord_charlie", Username: "ord_charlie", Role: "user", Status: "active"},
+		} {
+			if err := st.Users().CreateUser(ctx, u); err != nil {
+				t.Fatal(err)
+			}
+		}
+		rm := &store.Room{
+			ID:        "rm_ord_fifo",
+			TenantID:  store.DefaultTenantID,
+			Kind:      store.RoomKindChannel,
+			Name:      "FIFO Order",
+			CreatedBy: "u_ord_bob",
+		}
+		if err := st.Chat().CreateRoom(ctx, rm, []string{"u_ord_alice", "u_ord_bob"}); err != nil {
+			t.Fatal(err)
+		}
+
+		hub := NewHub(NewMemoryBus())
+		defer hub.Close()
+		hub.resyncInterval = time.Hour
+		hub.pingInterval = time.Hour
+		hub.SetRoomSource(st.Chat().ListUserRoomIDs)
+		hub.SetRoomGenSource(st.Chat().ListUserRoomGens)
+		hub.SetBatchRoomGenSource(st.Chat().BatchListUserRoomGens)
+		hub.SetRoomGenLookup(st.Chat().GetRoomMembershipGen)
+
+		var verifyCount atomic.Int32
+		verifyEntered := make(chan struct{}, 1)
+		verifyRelease := make(chan struct{})
+		hub.SetRoomMemberVerifier(func(vctx context.Context, tenantID, roomID string, userIDs []string) (int64, map[string]bool, error) {
+			n := verifyCount.Add(1)
+			if n == 1 {
+				select {
+				case verifyEntered <- struct{}{}:
+				default:
+				}
+				select {
+				case <-verifyRelease:
+				case <-vctx.Done():
+					return 0, nil, vctx.Err()
+				}
+			}
+			return st.Chat().VerifyRoomMembers(vctx, tenantID, roomID, userIDs)
+		})
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			hub.ServeConn(r.Context(), conn, store.DefaultTenantID, "u_ord_alice", "sess_ord_alice", []string{rm.ID})
+		}))
+		defer srv.Close()
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+		alice := dialTestWS(t, wsURL)
+		if ev := readEvent(t, alice); ev.Type != EventHello {
+			t.Fatalf("hello = %+v, want hello", ev)
+		}
+
+		var aliceClient *Client
+		hub.mu.RLock()
+		for c := range hub.byUser["u_ord_alice"] {
+			aliceClient = c
+		}
+		hub.mu.RUnlock()
+		if aliceClient == nil {
+			t.Fatal("alice client not registered")
+		}
+		gen1 := aliceClient.getRoomGen(rm.ID)
+		if gen1 < 1 {
+			t.Fatalf("initial roomGen = %d, want >= 1", gen1)
+		}
+		if got := aliceClient.getRoomPending(rm.ID); got != 0 {
+			t.Fatalf("initial roomPending = %d, want 0", got)
+		}
+
+		// Bump membership generation on the real DB store (SQLite / PostgreSQL).
+		addM := &store.RoomMember{
+			TenantID: store.DefaultTenantID,
+			RoomID:   rm.ID,
+			UserID:   "u_ord_charlie",
+			Role:     store.RoomRoleMember,
+		}
+		if err := st.Chat().AddRoomMember(ctx, addM); err != nil {
+			t.Fatal(err)
+		}
+		gen2 := addM.RoomMembershipGen
+		if gen2 <= gen1 {
+			t.Fatalf("expected gen2 (%d) > gen1 (%d)", gen2, gen1)
+		}
+
+		// 1. Dispatch M1 (gen2): alice is stale (gen1 < gen2), so T1 runs on the room shard worker
+		// and pauses inside verifyRoomMembership.
+		hub.Dispatch(Event{Type: EventMessageNew, RoomID: rm.ID, Seq: 1, MembershipGen: gen2})
+		select {
+		case <-verifyEntered:
+		case <-time.After(2 * time.Second):
+			close(verifyRelease)
+			t.Fatal("T1 did not enter roomMemberVerifier")
+		}
+
+		// 2. While T1 is blocked in verification, queue a shard-worker barrier immediately after T1,
+		// followed by M2 (T2) and M3 (T3).
+		barrierEntered := make(chan struct{})
+		barrierRelease := make(chan struct{})
+		if !hub.enqueueAsync("room:"+rm.ID, func(bctx context.Context) {
+			close(barrierEntered)
+			select {
+			case <-barrierRelease:
+			case <-bctx.Done():
+			}
+		}) {
+			close(verifyRelease)
+			t.Fatal("failed to enqueue shard barrier")
+		}
+		hub.Dispatch(Event{Type: EventMessageNew, RoomID: rm.ID, Seq: 2, MembershipGen: gen2})
+		hub.Dispatch(Event{Type: EventMessageNew, RoomID: rm.ID, Seq: 3, MembershipGen: gen2})
+		if got := aliceClient.getRoomPending(rm.ID); got != 3 {
+			close(verifyRelease)
+			close(barrierRelease)
+			t.Fatalf("roomPending with T1..T3 queued = %d, want 3", got)
+		}
+
+		// 3. Release T1: it finishes DB verification, delivers M1, advances roomGen to gen2,
+		// and releases its pending slot; the shard worker then pauses at the barrier BEFORE T2 & T3.
+		close(verifyRelease)
+		select {
+		case <-barrierEntered:
+		case <-time.After(2 * time.Second):
+			close(barrierRelease)
+			t.Fatal("shard worker did not reach post-T1 barrier")
+		}
+
+		if ev := readEvent(t, alice); ev.Type != EventMessageNew || ev.Seq != 1 {
+			close(barrierRelease)
+			t.Fatalf("frame 1 = %+v, want seq 1", ev)
+		}
+		if got := aliceClient.getRoomGen(rm.ID); got != gen2 {
+			close(barrierRelease)
+			t.Fatalf("roomGen after T1 = %d, want %d", got, gen2)
+		}
+		if got := aliceClient.getRoomPending(rm.ID); got != 2 {
+			close(barrierRelease)
+			t.Fatalf("roomPending after T1 while T2..T3 wait = %d, want 2", got)
+		}
+
+		// 4. While alice is now fresh (roomGen == gen2) AND T2, T3 are still waiting on the shard worker,
+		// dispatch M4 (gen2). M4 MUST queue behind T2 and T3 rather than overtaking them synchronously.
+		hub.Dispatch(Event{Type: EventMessageNew, RoomID: rm.ID, Seq: 4, MembershipGen: gen2})
+		if got := aliceClient.getRoomPending(rm.ID); got != 3 {
+			close(barrierRelease)
+			t.Fatalf("roomPending after M4 = %d, want 3 (M4 must queue behind T2 and T3)", got)
+		}
+
+		// 5. Unpause the shard worker and assert strict M2, M3, M4 delivery order without re-querying DB.
+		close(barrierRelease)
+		for _, wantSeq := range []int64{2, 3, 4} {
+			ev := readEvent(t, alice)
+			if ev.Type != EventMessageNew || ev.RoomID != rm.ID || ev.Seq != wantSeq {
+				t.Fatalf("received frame %+v, want seq %d in strict order", ev, wantSeq)
+			}
+		}
+		if got := verifyCount.Load(); got != 1 {
+			t.Fatalf("roomMemberVerifier calls = %d, want 1 (T2..T4 must reuse verified roomGen)", got)
+		}
+
+		// Wait for T4's deferred releaseRoomPending to clear roomPending[rm.ID] to 0.
+		deadline := time.Now().Add(2 * time.Second)
+		for aliceClient.getRoomPending(rm.ID) != 0 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if got := aliceClient.getRoomPending(rm.ID); got != 0 {
+			t.Fatalf("roomPending after drain = %d, want 0", got)
+		}
+
+		// 6. Prove M5 now takes the direct synchronous path (bypassing the shard worker completely)
+		// by blocking the room shard worker and verifying M5 still arrives immediately.
+		b2Entered := make(chan struct{})
+		b2Release := make(chan struct{})
+		if !hub.enqueueAsync("room:"+rm.ID, func(bctx context.Context) {
+			close(b2Entered)
+			select {
+			case <-b2Release:
+			case <-bctx.Done():
+			}
+		}) {
+			t.Fatal("failed to enqueue post-drain barrier")
+		}
+		defer close(b2Release)
+		select {
+		case <-b2Entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("shard worker did not enter post-drain barrier")
+		}
+
+		hub.Dispatch(Event{Type: EventMessageNew, RoomID: rm.ID, Seq: 5, MembershipGen: gen2})
+		if ev := readEvent(t, alice); ev.Type != EventMessageNew || ev.RoomID != rm.ID || ev.Seq != 5 {
+			t.Fatalf("M5 frame = %+v, want seq 5 delivered directly while shard worker is blocked", ev)
+		}
+		if got := aliceClient.getRoomPending(rm.ID); got != 0 {
+			t.Fatalf("roomPending after direct M5 = %d, want 0", got)
+		}
+		if got := verifyCount.Load(); got != 1 {
+			t.Fatalf("roomMemberVerifier calls after M5 = %d, want 1", got)
+		}
+	})
+
+	t.Run("enqueueAsync_overflow_rolls_back_roomPending", func(t *testing.T) {
+		t.Parallel()
+		hub := NewHub(NewMemoryBus())
+		defer hub.Close()
+		hub.resyncInterval = time.Hour
+		hub.pingInterval = time.Hour
+		hub.asyncMaxPerKey = 2
+
+		verifyEntered := make(chan struct{}, 1)
+		verifyRelease := make(chan struct{})
+		hub.SetRoomGenSource(func(context.Context, string, string) (map[string]int64, error) {
+			return map[string]int64{"rm_ovf_pend": 1}, nil
+		})
+		hub.SetRoomMemberVerifier(func(vctx context.Context, _, _ string, userIDs []string) (int64, map[string]bool, error) {
+			select {
+			case verifyEntered <- struct{}{}:
+			default:
+			}
+			select {
+			case <-verifyRelease:
+			case <-vctx.Done():
+				return 0, nil, vctx.Err()
+			}
+			active := make(map[string]bool, len(userIDs))
+			for _, u := range userIDs {
+				active[u] = true
+			}
+			return 2, active, nil
+		})
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			hub.ServeConn(r.Context(), conn, "default", "u_ovf_p", "sess_ovf_p", []string{"rm_ovf_pend"})
+		}))
+		defer srv.Close()
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+		conn := dialTestWS(t, wsURL)
+		if ev := readEvent(t, conn); ev.Type != EventHello {
+			t.Fatalf("hello = %+v, want hello", ev)
+		}
+		var client *Client
+		hub.mu.RLock()
+		for c := range hub.byUser["u_ovf_p"] {
+			client = c
+		}
+		hub.mu.RUnlock()
+		if client == nil {
+			t.Fatal("client not registered")
+		}
+
+		// Fill the per-key cap (2): T1 blocks in verifier, T2 sits in queue.
+		hub.Dispatch(Event{Type: EventMessageNew, RoomID: "rm_ovf_pend", Seq: 1, MembershipGen: 2})
+		select {
+		case <-verifyEntered:
+		case <-time.After(2 * time.Second):
+			close(verifyRelease)
+			t.Fatal("T1 did not enter verifier")
+		}
+		hub.Dispatch(Event{Type: EventMessageNew, RoomID: "rm_ovf_pend", Seq: 2, MembershipGen: 2})
+		if got := client.getRoomPending("rm_ovf_pend"); got != 2 {
+			close(verifyRelease)
+			t.Fatalf("roomPending before overflow = %d, want 2", got)
+		}
+
+		// T3 hits asyncMaxPerKey=2 -> enqueueAsync fails -> must roll back roomPending to 2 and close 1013.
+		hub.Dispatch(Event{Type: EventMessageNew, RoomID: "rm_ovf_pend", Seq: 3, MembershipGen: 2})
+		if got := client.getRoomPending("rm_ovf_pend"); got != 2 {
+			close(verifyRelease)
+			t.Fatalf("roomPending immediately after failed enqueueAsync = %d, want 2 (rolled back)", got)
+		}
+
+		close(verifyRelease)
+		// Socket must close with 1013 Try Again Later and pending count must drain cleanly to 0.
+		readCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		for {
+			_, _, err := conn.Read(readCtx)
+			if err != nil {
+				if code := websocket.CloseStatus(err); code != websocket.StatusTryAgainLater {
+					t.Fatalf("close status = %v (err=%v), want 1013 Try Again Later", code, err)
+				}
+				break
+			}
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for client.getRoomPending("rm_ovf_pend") != 0 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if got := client.getRoomPending("rm_ovf_pend"); got != 0 {
+			t.Fatalf("roomPending after overflow drain = %d, want 0", got)
+		}
+	})
+}

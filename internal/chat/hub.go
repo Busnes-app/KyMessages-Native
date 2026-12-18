@@ -138,9 +138,10 @@ type Client struct {
 	callRoomID  string
 	isGuest     bool
 
-	roomsMu sync.RWMutex
-	rooms   map[string]struct{}
-	roomGen map[string]int64
+	roomsMu     sync.RWMutex
+	rooms       map[string]struct{}
+	roomGen     map[string]int64
+	roomPending map[string]int // pending room-shard tasks per roomID; preserves FIFO while draining
 	// memberEvents counts membership events applied to this client, under hub.mu, so a
 	// resync that raced one discards its now-stale list.
 	memberEvents uint64
@@ -789,33 +790,21 @@ func (h *Hub) broadcastRoom(ev Event, membershipGen int64, includeRoomCalls bool
 	var guests []*Client
 	var stale []*Client
 	for _, c := range targets {
-		if c.callRoomID != "" {
-			if !includeRoomCalls || c.callRoomID != ev.RoomID {
-				continue
-			}
-			if c.isGuest {
-				guests = append(guests, c)
-				continue
-			}
-			if verifyEnabled && c.userID != exemptRemovedUser && (membershipGen <= 0 || c.getRoomGen(ev.RoomID) < membershipGen) {
-				stale = append(stale, c)
-				continue
-			}
-			if data, ok := marshalOnce(); ok {
-				c.enqueue(data)
-			}
+		if c.callRoomID != "" && (!includeRoomCalls || c.callRoomID != ev.RoomID) {
 			continue
 		}
 		if c.isGuest {
 			guests = append(guests, c)
 			continue
 		}
-		if verifyEnabled && c.userID != exemptRemovedUser && (membershipGen <= 0 || c.getRoomGen(ev.RoomID) < membershipGen) {
-			stale = append(stale, c)
+		if c.userID == exemptRemovedUser {
+			if data, ok := marshalOnce(); ok {
+				c.enqueue(data)
+			}
 			continue
 		}
-		if data, ok := marshalOnce(); ok {
-			c.enqueue(data)
+		if c.claimRoomDelivery(ev.RoomID, membershipGen, verifyEnabled, marshalOnce) {
+			stale = append(stale, c)
 		}
 	}
 	if len(stale) == 0 && len(guests) == 0 {
@@ -876,6 +865,7 @@ func (h *Hub) broadcastRoom(ev Event, membershipGen int64, includeRoomCalls bool
 		}
 	}) {
 		for _, c := range stale {
+			c.releaseRoomPending(ev.RoomID)
 			c.kick(websocket.StatusTryAgainLater, "membership verification overloaded")
 		}
 		for _, c := range guests {
@@ -885,6 +875,12 @@ func (h *Hub) broadcastRoom(ev Event, membershipGen int64, includeRoomCalls bool
 }
 
 func (h *Hub) deliverStaleRoomClients(ctx context.Context, ev Event, membershipGen int64, data []byte, stale []*Client) []byte {
+	defer func() {
+		for _, c := range stale {
+			c.releaseRoomPending(ev.RoomID)
+		}
+	}()
+
 	marshal := func() ([]byte, bool) {
 		if data != nil {
 			return data, true
@@ -902,7 +898,8 @@ func (h *Hub) deliverStaleRoomClients(ctx context.Context, ev Event, membershipG
 		if !c.hasRoom(ev.RoomID) {
 			continue
 		}
-		// An earlier queued task on this same room shard may have already verified c at >= membershipGen.
+		// An earlier queued task on this same room shard may have already verified c at >= membershipGen,
+		// or c may have been routed here while draining roomPending > 0.
 		// Never skip verification when membershipGen <= 0 (unstamped events always fail closed).
 		if membershipGen > 0 && c.getRoomGen(ev.RoomID) >= membershipGen {
 			if b, ok := marshal(); ok {
@@ -960,8 +957,8 @@ func (h *Hub) deliverStaleRoomClients(ctx context.Context, ev Event, membershipG
 				continue
 			}
 			if b, ok := marshal(); ok {
-				// Enqueue before advancing roomGen so any concurrent fast-path Dispatch
-				// cannot observe roomGen >= membershipGen before this frame is queued.
+				// Enqueue before advancing roomGen (and before the deferred releaseRoomPending)
+				// so no concurrent fast-path Dispatch can observe fresh+idle before this frame is queued.
 				c.enqueue(b)
 				if verifiedGen > 0 {
 					c.setRoomGen(ev.RoomID, verifiedGen)
@@ -1186,6 +1183,9 @@ func (h *Hub) unregister(c *Client) {
 			}
 		}
 	}
+	clear(c.rooms)
+	clear(c.roomGen)
+	clear(c.roomPending)
 	c.roomsMu.Unlock()
 	remainingCalls := 0
 	if c.callRoomID != "" {
@@ -2047,6 +2047,54 @@ func (c *Client) setRoomGen(roomID string, gen int64) {
 		}
 	}
 	c.roomsMu.Unlock()
+}
+
+// claimRoomDelivery atomically checks under c.roomsMu whether an event for roomID at
+// membershipGen can be enqueued directly or must wait behind room-shard tasks.
+//
+// If c is no longer subscribed to roomID, it drops the event and returns false.
+// If verification is required (verifyEnabled && (membershipGen <= 0 || roomGen < membershipGen))
+// or earlier room-shard tasks for (c, roomID) have not yet finished delivering (roomPending > 0),
+// it increments roomPending[roomID] and returns true; the caller must either enqueue a room-shard
+// task that calls releaseRoomPending(roomID) after delivery, or call releaseRoomPending(roomID)
+// immediately if enqueueAsync fails.
+//
+// Otherwise (fresh and roomPending == 0), it marshals and enqueues directly under c.roomsMu so
+// no concurrent room delivery can overtake it, and returns false.
+func (c *Client) claimRoomDelivery(roomID string, membershipGen int64, verifyEnabled bool, marshalOnce func() ([]byte, bool)) bool {
+	c.roomsMu.Lock()
+	defer c.roomsMu.Unlock()
+	if _, ok := c.rooms[roomID]; !ok {
+		return false
+	}
+	if (verifyEnabled && (membershipGen <= 0 || c.roomGen[roomID] < membershipGen)) || c.roomPending[roomID] > 0 {
+		if c.roomPending == nil {
+			c.roomPending = make(map[string]int)
+		}
+		c.roomPending[roomID]++
+		return true
+	}
+	if data, ok := marshalOnce(); ok {
+		c.enqueue(data)
+	}
+	return false
+}
+
+func (c *Client) releaseRoomPending(roomID string) {
+	c.roomsMu.Lock()
+	if n := c.roomPending[roomID] - 1; n <= 0 {
+		delete(c.roomPending, roomID)
+	} else {
+		c.roomPending[roomID] = n
+	}
+	c.roomsMu.Unlock()
+}
+
+func (c *Client) getRoomPending(roomID string) int {
+	c.roomsMu.RLock()
+	n := c.roomPending[roomID]
+	c.roomsMu.RUnlock()
+	return n
 }
 
 func (c *Client) enqueue(data []byte) {
