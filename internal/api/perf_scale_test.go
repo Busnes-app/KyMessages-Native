@@ -3,10 +3,12 @@ package api_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -675,5 +677,111 @@ func TestDroppedRemovalNotificationNeverLeaksMessageEndToEnd(t *testing.T) {
 	// Alice MUST receive ONLY the otherRoom sentinel, NEVER the secretRoom message.
 	if ev := readWSEvent(t, aliceWS); ev.Type != chat.EventMessageNew || ev.RoomID != otherRoom.ID {
 		t.Fatalf("alice received %+v after dropped removal notification, want only otherRoom sentinel", ev)
+	}
+}
+
+// TestSendMessageConcurrentRemovalNeverStoresPostRemovalMessage races RemoveRoomMemberWithBots
+// against HTTP POST /api/v1/rooms/{id}/messages across concurrent iterations. handleChatSendMessage
+// maps store.ErrNotFound (non-member) to HTTP 404 to prevent room-ID enumeration. Whenever removal
+// wins or completes before the send, the removed user receives 404 with zero stored messages and
+// zero sequence gap.
+func TestSendMessageConcurrentRemovalNeverStoresPostRemovalMessage(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := openTestStore(t, testdb.Config(t))
+	cfg := &config.Config{
+		Server:   config.ServerConfig{AppName: "KyMessages", AppURL: "https://chat.example.com"},
+		Database: config.DatabaseConfig{DataDir: t.TempDir()},
+		Security: config.SecurityConfig{SessionTTL: time.Hour, SessionSecret: "0123456789abcdef0123456789abcdef"},
+		Push:     config.PushConfig{Disabled: true},
+	}
+	srv := api.NewServer(cfg, st)
+	t.Cleanup(func() { srv.CloseChat(); srv.WaitDetached() })
+
+	alice, _ := createChatTestUser(t, st, "u_race_api_a", "raceapia", "user")
+	bob, bobTok := createChatTestUser(t, st, "u_race_api_b", "raceapib", "user")
+
+	const iterations = 20
+	for i := range iterations {
+		roomID := fmt.Sprintf("rm_api_race_%02d", i)
+		rm := &store.Room{ID: roomID, TenantID: store.DefaultTenantID, Kind: store.RoomKindChannel, Name: roomID, CreatedBy: alice.ID}
+		if err := st.Chat().CreateRoom(ctx, rm, []string{alice.ID, bob.ID}); err != nil {
+			t.Fatalf("iter %d CreateRoom: %v", i, err)
+		}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+
+		var (
+			changes []store.RoomDeparture
+			remErr  error
+			rec     *httptest.ResponseRecorder
+		)
+		go func() {
+			defer wg.Done()
+			<-start
+			changes, remErr = st.Chat().RemoveRoomMemberWithBots(ctx, store.DefaultTenantID, roomID, bob.ID)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			rec = doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+roomID+"/messages", bobTok, map[string]any{
+				"encoding": "e2ee_room_v1",
+				"body":     testEnvelope(fmt.Sprintf("race-msg-%d", i)),
+			}, nil)
+		}()
+		close(start)
+		wg.Wait()
+
+		if remErr != nil || len(changes) != 1 || changes[0].MembershipGen < 2 {
+			t.Fatalf("iter %d RemoveRoomMemberWithBots = (%+v, %v)", i, changes, remErr)
+		}
+
+		msgs, _, err := st.Chat().ListMessages(ctx, store.MessagePageQuery{
+			TenantID: store.DefaultTenantID,
+			RoomID:   roomID,
+			Limit:    20,
+		})
+		if err != nil {
+			t.Fatalf("iter %d ListMessages: %v", i, err)
+		}
+		gotRoom, err := st.Chat().GetRoom(ctx, store.DefaultTenantID, roomID)
+		if err != nil {
+			t.Fatalf("iter %d GetRoom: %v", i, err)
+		}
+
+		switch rec.Code {
+		case http.StatusCreated:
+			if len(msgs) != 1 || gotRoom.LastSeq != 1 {
+				t.Fatalf("iter %d 201 send: stored=%d last_seq=%d, want 1 and 1", i, len(msgs), gotRoom.LastSeq)
+			}
+		case http.StatusNotFound:
+			if len(msgs) != 0 || gotRoom.LastSeq != 0 {
+				t.Fatalf("iter %d 404 rejected send stored message or bumped seq: stored=%d last_seq=%d", i, len(msgs), gotRoom.LastSeq)
+			}
+		default:
+			t.Fatalf("iter %d unexpected POST /messages status = %d: %s", i, rec.Code, rec.Body.String())
+		}
+
+		// Any POST after removal must return 404 and leave stored messages and last_seq unchanged.
+		afterRec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+roomID+"/messages", bobTok, map[string]any{
+			"encoding": "e2ee_room_v1",
+			"body":     testEnvelope(fmt.Sprintf("after-removal-%d", i)),
+		}, nil)
+		if afterRec.Code != http.StatusNotFound {
+			t.Fatalf("iter %d post-removal POST /messages = %d: %s, want 404", i, afterRec.Code, afterRec.Body.String())
+		}
+		afterMsgs, _, err := st.Chat().ListMessages(ctx, store.MessagePageQuery{
+			TenantID: store.DefaultTenantID,
+			RoomID:   roomID,
+			Limit:    20,
+		})
+		if err != nil {
+			t.Fatalf("iter %d post-removal ListMessages: %v", i, err)
+		}
+		if len(afterMsgs) != len(msgs) {
+			t.Fatalf("iter %d post-removal send inserted message: count %d -> %d", i, len(msgs), len(afterMsgs))
+		}
 	}
 }

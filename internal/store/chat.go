@@ -1291,9 +1291,10 @@ func (c *chatStore) CreateMessage(ctx context.Context, p CreateMessageParams) (*
 		attIDs = append(attIDs, id)
 	}
 
-	// Fast path on PostgreSQL for standard messages without reply or attachments: collapse
-	// membership check, room lock + sequence bump, message insert, and sender read cursor
-	// update into a single atomic CTE round-trip (eliminating 5+ RTTs under rooms FOR UPDATE).
+	// Fast path on PostgreSQL for standard messages without reply or attachments: lock the
+	// rooms row first (FOR NO KEY UPDATE), verify active membership in a separate READ COMMITTED
+	// statement snapshot, then collapse sequence bump, message insert, and sender read cursor
+	// update into one CTE statement inside the same transaction.
 	if c.store.driver == "postgres" && len(attIDs) == 0 && p.ReplyToID == "" && !p.SkipMemberCheck {
 		return c.createMessageFastPG(ctx, tenantID, msgID, encoding, p)
 	}
@@ -1304,23 +1305,11 @@ func (c *chatStore) CreateMessage(ctx context.Context, p CreateMessageParams) (*
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if !p.SkipMemberCheck {
-		var role string
-		err := tx.QueryRowContext(ctx,
-			c.store.rebind(`SELECT rm.role FROM room_members rm WHERE rm.tenant_id = ? AND rm.room_id = ? AND rm.user_id = ? AND `+currentMemberSQL("rm")),
-			tenantID, p.RoomID, p.SenderID,
-		).Scan(&role)
-		if errorsIs(err, sql.ErrNoRows) {
-			return nil, false, ErrNotFound
-		}
-		if err != nil {
-			return nil, false, err
-		}
-	}
-
+	// Lock the rooms row before checking membership so any concurrent RemoveRoomMemberWithBots
+	// commits first and the subsequent membership query observes its deletions under READ COMMITTED.
 	roomLockSQL := `SELECT closed_at FROM rooms WHERE tenant_id = ? AND id = ?`
 	if c.store.driver == "postgres" {
-		roomLockSQL += ` FOR UPDATE`
+		roomLockSQL += ` FOR NO KEY UPDATE`
 	}
 	var closedAt sql.NullInt64
 	if err := tx.QueryRowContext(ctx, c.store.rebind(roomLockSQL), tenantID, p.RoomID).Scan(&closedAt); err != nil {
@@ -1328,6 +1317,13 @@ func (c *chatStore) CreateMessage(ctx context.Context, p CreateMessageParams) (*
 			return nil, false, ErrNotFound
 		}
 		return nil, false, err
+	}
+
+	// Check membership before closed_at so non-members receive ErrNotFound rather than ErrRoomClosed.
+	if !p.SkipMemberCheck {
+		if err := c.store.requireMemberTx(ctx, tx, tenantID, p.RoomID, p.SenderID); err != nil {
+			return nil, false, err
+		}
 	}
 	if closedAt.Valid {
 		return nil, false, ErrRoomClosed
@@ -1444,22 +1440,60 @@ func (c *chatStore) CreateMessage(ctx context.Context, p CreateMessageParams) (*
 }
 
 func (c *chatStore) createMessageFastPG(ctx context.Context, tenantID, msgID, encoding string, p CreateMessageParams) (*Message, bool, error) {
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Lock the rooms row first so any concurrent RemoveRoomMemberWithBots / EraseUser /
+	// CloseMeeting commits before we take a fresh READ COMMITTED snapshot for membership.
+	var closedAt sql.NullInt64
+	if err := tx.QueryRowContext(ctx,
+		`SELECT closed_at FROM rooms WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE`,
+		tenantID, p.RoomID,
+	).Scan(&closedAt); err != nil {
+		if errorsIs(err, sql.ErrNoRows) {
+			return nil, false, ErrNotFound
+		}
+		return nil, false, err
+	}
+
+	// Verify active membership in a separate statement after the room row lock is held.
+	if err := c.store.requireMemberTx(ctx, tx, tenantID, p.RoomID, p.SenderID); err != nil {
+		return nil, false, err
+	}
+	if closedAt.Valid {
+		return nil, false, ErrRoomClosed
+	}
+
+	// Idempotency deduplication before incrementing room sequence number.
+	if p.IdempotencyKey != "" {
+		existing, err := scanMessage(tx.QueryRowContext(ctx,
+			`SELECT `+messageColumns+` FROM messages WHERE tenant_id = $1 AND room_id = $2 AND sender_id = $3 AND idempotency_key = $4`,
+			tenantID, p.RoomID, p.SenderID, p.IdempotencyKey,
+		))
+		if err == nil {
+			if err := c.attachReactions(ctx, tx, []*Message{existing}); err != nil {
+				return nil, false, err
+			}
+			if err := c.attachAttachments(ctx, tx, []*Message{existing}); err != nil {
+				return nil, false, err
+			}
+			return existing, false, nil
+		}
+		if !errorsIs(err, sql.ErrNoRows) {
+			return nil, false, err
+		}
+	}
+
 	createdAt := nowMilli()
-	var isMember bool
 	var seq, membershipGen int64
-	err := c.store.db.QueryRowContext(ctx, `
-		WITH member AS (
-			SELECT 1 AS ok
-			FROM room_members rm
-			WHERE rm.tenant_id = $1 AND rm.room_id = $2 AND rm.user_id = $3
-			  AND `+currentMemberSQL("rm")+`
-		),
-		bumped AS (
+	if err := tx.QueryRowContext(ctx, `
+		WITH bumped AS (
 			UPDATE rooms
 			SET last_seq = last_seq + 1
 			WHERE tenant_id = $1 AND id = $2
-			  AND closed_at IS NULL
-			  AND EXISTS (SELECT 1 FROM member)
 			RETURNING last_seq, membership_gen
 		),
 		inserted AS (
@@ -1472,49 +1506,19 @@ func (c *chatStore) createMessageFastPG(ctx context.Context, tenantID, msgID, en
 			UPDATE room_members
 			SET last_read_seq = GREATEST(last_read_seq, (SELECT seq FROM inserted))
 			WHERE tenant_id = $1 AND room_id = $2 AND user_id = $3
-			  AND EXISTS (SELECT 1 FROM inserted)
 			  AND last_read_seq < (SELECT seq FROM inserted)
 		)
 		SELECT
-			EXISTS (SELECT 1 FROM member),
-			COALESCE((SELECT seq FROM inserted), 0),
-			COALESCE((SELECT membership_gen FROM bumped), 0)
-	`, tenantID, p.RoomID, p.SenderID, msgID, p.SenderName, encoding, p.Body, p.IdempotencyKey, createdAt).Scan(&isMember, &seq, &membershipGen)
-	if err != nil {
-		uerr := uniqueError(err)
-		if p.IdempotencyKey != "" && errors.Is(uerr, ErrAlreadyExists) {
-			existing, lerr := scanMessage(c.store.db.QueryRowContext(ctx,
-				c.store.rebind(`SELECT `+messageColumns+` FROM messages WHERE tenant_id = ? AND room_id = ? AND sender_id = ? AND idempotency_key = ?`),
-				tenantID, p.RoomID, p.SenderID, p.IdempotencyKey,
-			))
-			if lerr == nil {
-				if err := c.attachReactions(ctx, c.store.db, []*Message{existing}); err != nil {
-					return nil, false, err
-				}
-				if err := c.attachAttachments(ctx, c.store.db, []*Message{existing}); err != nil {
-					return nil, false, err
-				}
-				return existing, false, nil
-			}
-		}
-		return nil, false, uerr
+			(SELECT seq FROM inserted),
+			(SELECT membership_gen FROM bumped)
+	`, tenantID, p.RoomID, p.SenderID, msgID, p.SenderName, encoding, p.Body, p.IdempotencyKey, createdAt).Scan(&seq, &membershipGen); err != nil {
+		return nil, false, uniqueError(err)
 	}
-	if !isMember {
-		return nil, false, ErrNotFound
+
+	if err := tx.Commit(); err != nil {
+		return nil, false, err
 	}
-	if seq == 0 {
-		var closedAt sql.NullInt64
-		if err := c.store.db.QueryRowContext(ctx, c.store.rebind(`SELECT closed_at FROM rooms WHERE tenant_id = ? AND id = ?`), tenantID, p.RoomID).Scan(&closedAt); err != nil {
-			if errorsIs(err, sql.ErrNoRows) {
-				return nil, false, ErrNotFound
-			}
-			return nil, false, err
-		}
-		if closedAt.Valid {
-			return nil, false, ErrRoomClosed
-		}
-		return nil, false, ErrNotFound
-	}
+
 	return &Message{
 		ID:                msgID,
 		TenantID:          tenantID,
