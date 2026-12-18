@@ -127,11 +127,9 @@ func evalTenantStatus(id, status string, lifecycleRev int64, pendingRev, hasDir 
 	return effStatus, dirReady
 }
 
-func (c *chatStore) GetTenant(ctx context.Context, tenantID string) (*Tenant, error) {
-	tenantID = normalizeTenant(tenantID)
-	q := c.store.rebind(`
-		SELECT t.id, t.slug, t.display_name, t.plan, t.status, t.lifecycle_revision,
-		       t.p2p_policy, t.p2p_max_video, t.p2p_max_audio, t.guest_force_sfu, t.allow_meeting_guests, t.created_at,
+// tenantStatusEvalColsSQL and tenantStatusFromSQL are shared by GetTenant and BatchActiveTenants
+// so single-tenant and batched tenant-serving checks always evaluate the exact same primary state.
+const tenantStatusEvalColsSQL = `
 		       CASE WHEN p.tenant_id IS NOT NULL THEN 1 ELSE 0 END,
 		       COALESCE(d.status, ''), COALESCE(d.enabled, 0), COALESCE(d.valid, 0), COALESCE(d.revision, 0),
 		       CASE WHEN d.tenant_id IS NOT NULL THEN 1 ELSE 0 END,
@@ -142,10 +140,19 @@ func (c *chatStore) GetTenant(ctx context.Context, tenantID string) (*Tenant, er
 		           WHEN d.home_region IN (SELECT cell FROM served_cells) THEN 1
 		           WHEN NOT EXISTS (SELECT 1 FROM served_cells) THEN 1
 		           ELSE 0
-		       END
+		       END`
+
+const tenantStatusFromSQL = `
 		FROM tenants t
 		LEFT JOIN tenant_directory d ON d.tenant_id = t.id
-		LEFT JOIN tenant_pending_revocations p ON p.tenant_id = t.id
+		LEFT JOIN tenant_pending_revocations p ON p.tenant_id = t.id`
+
+func (c *chatStore) GetTenant(ctx context.Context, tenantID string) (*Tenant, error) {
+	tenantID = normalizeTenant(tenantID)
+	q := c.store.rebind(`
+		SELECT t.id, t.slug, t.display_name, t.plan, t.status, t.lifecycle_revision,
+		       t.p2p_policy, t.p2p_max_video, t.p2p_max_audio, t.guest_force_sfu, t.allow_meeting_guests, t.created_at,` +
+		tenantStatusEvalColsSQL + tenantStatusFromSQL + `
 		WHERE t.id = ?`)
 	var t Tenant
 	var guestForce, allowGuests int
@@ -172,6 +179,71 @@ func (c *chatStore) GetTenant(ctx context.Context, tenantID string) (*Tenant, er
 	t.GuestForceSFU = guestForce != 0
 	t.AllowMeetingGuests = allowGuests != 0
 	return &t, nil
+}
+
+// BatchActiveTenants returns the subset of tenantIDs currently permitted to serve hosted traffic
+// (effective status active AND directory ready, respecting pending revocations and served cells),
+// evaluated in chunked queries on the primary using the exact same rules as GetTenant.
+func (s *SQLStore) BatchActiveTenants(ctx context.Context, tenantIDs []string) (map[string]bool, error) {
+	seen := make(map[string]struct{}, len(tenantIDs))
+	ids := make([]string, 0, len(tenantIDs))
+	for _, raw := range tenantIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	active := make(map[string]bool, len(ids))
+	if len(ids) == 0 {
+		return active, nil
+	}
+	const chunkSize = 500
+	for start := 0; start < len(ids); start += chunkSize {
+		end := min(start+chunkSize, len(ids))
+		chunk := ids[start:end]
+		placeholders := strings.Repeat("?,", len(chunk))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		q := s.rebind(`
+		SELECT t.id, t.status, t.lifecycle_revision,` +
+			tenantStatusEvalColsSQL + tenantStatusFromSQL + `
+		WHERE t.id IN (` + placeholders + `)`)
+		rows, err := s.db.QueryContext(ctx, q, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id, status, dirStatus, tenancyMode, staffOrgID string
+			var lifecycleRev, dirRev int64
+			var pendingRev, dirEnabled, dirValid, hasDir, cellServedInt int
+			if err := rows.Scan(&id, &status, &lifecycleRev, &pendingRev, &dirStatus, &dirEnabled, &dirValid, &dirRev, &hasDir, &tenancyMode, &staffOrgID, &cellServedInt); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			effStatus, dirReady := evalTenantStatus(
+				id, status, lifecycleRev, pendingRev != 0, hasDir != 0,
+				dirStatus, dirEnabled != 0, dirValid != 0, dirRev,
+				tenancyMode, staffOrgID, cellServedInt != 0,
+			)
+			if effStatus == TenantStatusActive && dirReady {
+				active[id] = true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+	return active, nil
 }
 
 func (c *chatStore) ListTenants(ctx context.Context) ([]*Tenant, error) {

@@ -251,7 +251,7 @@ func TestBatchValidateActiveSessionsAndExpireDueRingsEmpty(t *testing.T) {
 	if !ok {
 		t.Skip("not SQLStore")
 	}
-	valid, err := sqlSt.BatchValidateActiveSessions(ctx, false, map[string]string{
+	valid, err := sqlSt.BatchValidateActiveSessions(ctx, map[string]string{
 		"h_ok":      "u_ok",
 		"h_exp":     "u_ok",
 		"h_off":     "u_off",
@@ -260,8 +260,115 @@ func TestBatchValidateActiveSessionsAndExpireDueRingsEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !valid["h_ok"] || valid["h_exp"] || valid["h_off"] || valid["h_missing"] {
-		t.Fatalf("BatchValidateActiveSessions = %+v, want only h_ok=true", valid)
+	_, hasOK := valid["h_ok"]
+	_, hasExp := valid["h_exp"]
+	_, hasOff := valid["h_off"]
+	_, hasMissing := valid["h_missing"]
+	if !hasOK || hasExp || hasOff || hasMissing {
+		t.Fatalf("BatchValidateActiveSessions = %+v, want only h_ok", valid)
+	}
+}
+
+func TestBatchActiveTenantsEnforcesServingRules(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, err := store.Open(ctx, testdb.Config(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	sqlSt, ok := st.(*store.SQLStore)
+	if !ok {
+		t.Skip("not SQLStore")
+	}
+
+	const (
+		staffOrg   = "00000000-0000-4000-8000-000000000100"
+		activeOrg  = "00000000-0000-4000-8000-000000000101"
+		suspOrg    = "00000000-0000-4000-8000-000000000102"
+		pendingOrg = "00000000-0000-4000-8000-000000000103"
+		unreadyOrg = "00000000-0000-4000-8000-000000000104"
+		wrongCell  = "00000000-0000-4000-8000-000000000105"
+		missingOrg = "00000000-0000-4000-8000-000000000199"
+	)
+	if err := st.Settings().SetSetting(ctx, store.TenancyModeSettingKey, "multi"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Settings().SetSetting(ctx, store.TenancyStaffOrgSettingKey, staffOrg); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Chat().SetServedCells(ctx, []string{"cell-a"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{staffOrg, activeOrg, suspOrg, pendingOrg, unreadyOrg, wrongCell} {
+		if _, err := st.Chat().EnsureTenant(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Staff org served even with home_region outside served_cells.
+	if err := st.Chat().ApplyTenantDirectory(ctx, store.TenantDirectoryEntry{
+		TenantID: staffOrg, Revision: 1, Status: store.TenantStatusActive, Enabled: true, Valid: true, HomeRegion: "cell-staff",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Active org on served cell.
+	if err := st.Chat().ApplyTenantDirectory(ctx, store.TenantDirectoryEntry{
+		TenantID: activeOrg, Revision: 1, Status: store.TenantStatusActive, Enabled: true, Valid: true, HomeRegion: "cell-a",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Suspended org.
+	if err := st.Chat().ApplyTenantDirectory(ctx, store.TenantDirectoryEntry{
+		TenantID: suspOrg, Revision: 1, Status: store.TenantStatusActive, Enabled: true, Valid: true, HomeRegion: "cell-a",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Chat().SetTenantStatus(ctx, suspOrg, store.TenantStatusSuspended); err != nil {
+		t.Fatal(err)
+	}
+	// Pending revocation org: suspended queues tenant_pending_revocations, then resumed to active without clearing pending revocation.
+	if err := st.Chat().ApplyTenantDirectory(ctx, store.TenantDirectoryEntry{
+		TenantID: pendingOrg, Revision: 1, Status: store.TenantStatusSuspended, Enabled: true, Valid: true, HomeRegion: "cell-a",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Chat().ApplyTenantDirectory(ctx, store.TenantDirectoryEntry{
+		TenantID: pendingOrg, Revision: 2, Status: store.TenantStatusActive, Enabled: true, Valid: true, HomeRegion: "cell-a",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Directory not ready (disabled).
+	if err := st.Chat().ApplyTenantDirectory(ctx, store.TenantDirectoryEntry{
+		TenantID: unreadyOrg, Revision: 1, Status: store.TenantStatusActive, Enabled: false, Valid: true, HomeRegion: "cell-a",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Wrong cell (cell-b not in served_cells).
+	if err := st.Chat().ApplyTenantDirectory(ctx, store.TenantDirectoryEntry{
+		TenantID: wrongCell, Revision: 1, Status: store.TenantStatusActive, Enabled: true, Valid: true, HomeRegion: "cell-b",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := sqlSt.BatchActiveTenants(ctx, []string{staffOrg, activeOrg, suspOrg, pendingOrg, unreadyOrg, wrongCell, missingOrg, "", "   "})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got[staffOrg] || !got[activeOrg] {
+		t.Fatalf("BatchActiveTenants = %+v, want staffOrg and activeOrg active", got)
+	}
+	for _, blocked := range []string{suspOrg, pendingOrg, unreadyOrg, wrongCell, missingOrg} {
+		if got[blocked] {
+			t.Fatalf("BatchActiveTenants marked blocked org %s active: %+v", blocked, got)
+		}
+	}
+	// Clearing pending revocation makes pendingOrg active again.
+	if err := st.Chat().CompleteTenantRevocation(ctx, pendingOrg); err != nil {
+		t.Fatal(err)
+	}
+	gotAfter, err := sqlSt.BatchActiveTenants(ctx, []string{pendingOrg})
+	if err != nil || !gotAfter[pendingOrg] {
+		t.Fatalf("BatchActiveTenants after CompleteTenantRevocation = (%+v, %v), want pendingOrg active", gotAfter, err)
 	}
 }
 
@@ -642,8 +749,8 @@ func TestInstallerOwnershipNoAbsentCacheAcrossReplicas(t *testing.T) {
 	if err != nil || !allowed {
 		t.Fatalf("before ApplyInstaller: InstallerUserAllowed = (%v, %v), want (true, nil)", allowed, err)
 	}
-	batchBefore, err := sqlA.BatchValidateActiveSessions(ctx, false, map[string]string{tokHash: unowned.ID})
-	if err != nil || !batchBefore[tokHash] {
+	batchBefore, err := sqlA.BatchValidateActiveSessions(ctx, map[string]string{tokHash: unowned.ID})
+	if _, ok := batchBefore[tokHash]; err != nil || !ok {
 		t.Fatalf("before ApplyInstaller: BatchValidateActiveSessions = (%v, %v), want confirmed", batchBefore, err)
 	}
 
@@ -664,7 +771,7 @@ func TestInstallerOwnershipNoAbsentCacheAcrossReplicas(t *testing.T) {
 					if _, err := storeA.InstallerUserAllowed(ctx, unowned); err != nil && !errors.Is(err, store.ErrNotFound) {
 						raceErr.Store(err)
 					}
-					if _, err := sqlA.BatchValidateActiveSessions(ctx, false, map[string]string{tokHash: unowned.ID}); err != nil {
+					if _, err := sqlA.BatchValidateActiveSessions(ctx, map[string]string{tokHash: unowned.ID}); err != nil {
 						raceErr.Store(err)
 					}
 				}
@@ -704,11 +811,11 @@ func TestInstallerOwnershipNoAbsentCacheAcrossReplicas(t *testing.T) {
 		if allowed {
 			t.Fatalf("check %d after ApplyInstaller: Store A InstallerUserAllowed = (true, %v), want false", i, err)
 		}
-		batchAfter, err := sqlA.BatchValidateActiveSessions(ctx, false, map[string]string{tokHash: unowned.ID})
+		batchAfter, err := sqlA.BatchValidateActiveSessions(ctx, map[string]string{tokHash: unowned.ID})
 		if err != nil {
 			t.Fatalf("check %d after ApplyInstaller: Store A BatchValidateActiveSessions err = %v", i, err)
 		}
-		if batchAfter[tokHash] {
+		if _, ok := batchAfter[tokHash]; ok {
 			t.Fatalf("check %d after ApplyInstaller: Store A BatchValidateActiveSessions confirmed unowned session %+v, want empty", i, batchAfter)
 		}
 	}

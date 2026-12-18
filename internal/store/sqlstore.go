@@ -939,26 +939,24 @@ WHERE s.token_hash = ?
 }
 
 // BatchValidateActiveSessions checks regular (non-agent) sessions in batched SQL queries on
-// the primary and returns the set of tokenHashes that are definitely valid right now. Sessions
-// not present in the returned map (missing, expired, inactive, installer-managed, or org
-// inactive) should be verified individually by the caller so expiry tombstones and installer
-// rules run with identical semantics.
-func (s *SQLStore) BatchValidateActiveSessions(ctx context.Context, hosted bool, sessions map[string]string) (map[string]bool, error) {
+// the primary and returns a map of tokenHash -> user org_id for sessions that pass session,
+// user status, expiry, and installer-config checks right now. Callers in hosted multi-tenant
+// mode must additionally enforce tenant-serving checks (e.g., via BatchActiveTenants /
+// isTenantActive) per distinct org_id before confirming a session. Sessions absent from the
+// returned map (missing, expired, inactive, restricted, or when installer.config is present)
+// should be verified individually so expiry tombstones and installer rules run identically.
+func (s *SQLStore) BatchValidateActiveSessions(ctx context.Context, sessions map[string]string) (map[string]string, error) {
 	if len(sessions) == 0 {
 		return nil, nil
 	}
 	_, err := s.Settings().GetSetting(ctx, InstallerConfigKey)
 	if err == nil {
-		return map[string]bool{}, nil
+		return map[string]string{}, nil
 	}
 	if !errors.Is(err, ErrNotFound) {
 		return nil, err
 	}
 
-	type candidate struct {
-		tokenHash string
-		orgID     string
-	}
 	hashes := make([]string, 0, len(sessions))
 	for h := range sessions {
 		if h != "" {
@@ -966,8 +964,7 @@ func (s *SQLStore) BatchValidateActiveSessions(ctx context.Context, hosted bool,
 		}
 	}
 	now := s.now()
-	candidates := make([]candidate, 0, len(hashes))
-	orgSet := make(map[string]struct{})
+	valid := make(map[string]string, len(hashes))
 
 	const chunkSize = 500
 	for start := 0; start < len(hashes); start += chunkSize {
@@ -1009,11 +1006,7 @@ WHERE s.token_hash IN (` + placeholders + `)
 			if !now.Before(effectiveExpires) {
 				continue
 			}
-			orgID = strings.TrimSpace(orgID)
-			candidates = append(candidates, candidate{tokenHash: tokHash, orgID: orgID})
-			if hosted && orgID != "" {
-				orgSet[orgID] = struct{}{}
-			}
+			valid[tokHash] = orgID
 		}
 		if err := rows.Err(); err != nil {
 			_ = rows.Close()
@@ -1022,71 +1015,6 @@ WHERE s.token_hash IN (` + placeholders + `)
 		_ = rows.Close()
 	}
 
-	activeOrgs := make(map[string]bool, len(orgSet))
-	if hosted && len(orgSet) > 0 {
-		orgIDs := make([]string, 0, len(orgSet))
-		for id := range orgSet {
-			orgIDs = append(orgIDs, id)
-		}
-		for start := 0; start < len(orgIDs); start += chunkSize {
-			end := min(start+chunkSize, len(orgIDs))
-			chunk := orgIDs[start:end]
-			placeholders := strings.Repeat("?,", len(chunk))
-			placeholders = placeholders[:len(placeholders)-1]
-			args := make([]any, len(chunk))
-			for i, id := range chunk {
-				args[i] = id
-			}
-			q := s.rebind(`
-SELECT t.id, t.status, t.lifecycle_revision,
-       CASE WHEN p.tenant_id IS NOT NULL THEN 1 ELSE 0 END,
-       COALESCE(d.status, ''), COALESCE(d.enabled, 0), COALESCE(d.valid, 0), COALESCE(d.revision, 0),
-       CASE WHEN d.tenant_id IS NOT NULL THEN 1 ELSE 0 END,
-       COALESCE((SELECT value FROM server_settings WHERE key = 'tenancy.mode'), ''),
-       COALESCE((SELECT value FROM server_settings WHERE key = 'tenancy.staff_org_id'), ''),
-       CASE
-           WHEN d.tenant_id IS NULL THEN 0
-           WHEN d.home_region IN (SELECT cell FROM served_cells) THEN 1
-           WHEN NOT EXISTS (SELECT 1 FROM served_cells) THEN 1
-           ELSE 0
-       END
-FROM tenants t
-LEFT JOIN tenant_directory d ON d.tenant_id = t.id
-LEFT JOIN tenant_pending_revocations p ON p.tenant_id = t.id
-WHERE t.id IN (` + placeholders + `)
-`)
-			rows, err := s.db.QueryContext(ctx, q, args...)
-			if err != nil {
-				return nil, err
-			}
-			for rows.Next() {
-				var id, status, dirStatus, tenancyMode, staffOrgID string
-				var lifecycleRev, dirRev int64
-				var pendingRev, dirEnabled, dirValid, hasDir, cellServedInt int
-				if err := rows.Scan(&id, &status, &lifecycleRev, &pendingRev, &dirStatus, &dirEnabled, &dirValid, &dirRev, &hasDir, &tenancyMode, &staffOrgID, &cellServedInt); err != nil {
-					_ = rows.Close()
-					return nil, err
-				}
-				effStatus, dirReady := evalTenantStatus(id, status, lifecycleRev, pendingRev != 0, hasDir != 0, dirStatus, dirEnabled != 0, dirValid != 0, dirRev, tenancyMode, staffOrgID, cellServedInt != 0)
-				if effStatus == TenantStatusActive && dirReady {
-					activeOrgs[id] = true
-				}
-			}
-			if err := rows.Err(); err != nil {
-				_ = rows.Close()
-				return nil, err
-			}
-			_ = rows.Close()
-		}
-	}
-
-	valid := make(map[string]bool, len(candidates))
-	for _, c := range candidates {
-		if hosted && c.orgID != "" && !activeOrgs[c.orgID] {
-			continue
-		}
-		valid[c.tokenHash] = true
-	}
 	return valid, nil
 }
 

@@ -130,6 +130,46 @@ func (s *Server) isTenantActive(ctx context.Context, tenantID string) (bool, err
 	return tenantActive(ctx, s.store, tenantID)
 }
 
+type batchTenantValidator interface {
+	BatchActiveTenants(ctx context.Context, tenantIDs []string) (map[string]bool, error)
+}
+
+// batchTenantsActive reports which distinct tenantIDs are currently permitted to serve traffic,
+// enforcing the exact same active + directory-ready + pending-revocation + cell-serving rules
+// as isTenantActive. Uses BatchActiveTenants in chunked primary SQL when available, otherwise
+// evaluates isTenantActive once per distinct tenant ID (never per socket).
+func (s *Server) batchTenantsActive(ctx context.Context, tenantIDs map[string]struct{}) (map[string]bool, error) {
+	active := make(map[string]bool, len(tenantIDs))
+	if len(tenantIDs) == 0 {
+		return active, nil
+	}
+	if !s.config.Tenancy.IsMultiTenant() {
+		for id := range tenantIDs {
+			active[id] = true
+		}
+		return active, nil
+	}
+	if bt, ok := s.store.(batchTenantValidator); ok {
+		ids := make([]string, 0, len(tenantIDs))
+		for id := range tenantIDs {
+			if id = strings.TrimSpace(id); id != "" {
+				ids = append(ids, id)
+			}
+		}
+		return bt.BatchActiveTenants(ctx, ids)
+	}
+	for id := range tenantIDs {
+		ok, err := s.isTenantActive(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			active[id] = true
+		}
+	}
+	return active, nil
+}
+
 // tenantActive is isTenantActive's multi-mode answer, for checks built before the Server.
 func tenantActive(ctx context.Context, st store.Store, tenantID string) (bool, error) {
 	tenantID = strings.TrimSpace(tenantID)

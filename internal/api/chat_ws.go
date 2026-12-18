@@ -82,17 +82,53 @@ func (s *Server) chatSessionCheck(ctx context.Context, userID, sessionHash strin
 }
 
 type batchSessionValidator interface {
-	BatchValidateActiveSessions(ctx context.Context, hosted bool, sessions map[string]string) (map[string]bool, error)
+	BatchValidateActiveSessions(ctx context.Context, sessions map[string]string) (map[string]string, error)
 }
 
 // chatBatchSessionCheck validates active non-agent WebSocket sessions in batched SQL queries
-// on the primary; sessions not confirmed valid fall back to chatSessionCheck individually.
+// on the primary and, in hosted multi-tenant mode, enforces the exact same tenant-serving rules
+// as chatSessionCheck / s.isTenantActive once per distinct tenant_id. Sessions not confirmed
+// valid (including org-less/blank-org accounts or any suspended, pending-revocation,
+// directory-not-ready, or unserved-cell org) fall back to chatSessionCheck individually so
+// expiry tombstones, installer rules, and auth.revoked socket closes run identically.
 func (s *Server) chatBatchSessionCheck(ctx context.Context, sessions map[string]string) (map[string]bool, error) {
 	v, ok := s.store.(batchSessionValidator)
 	if !ok {
 		return nil, nil
 	}
-	return v.BatchValidateActiveSessions(ctx, s.config.Tenancy.IsMultiTenant(), sessions)
+	candidates, err := v.BatchValidateActiveSessions(ctx, sessions)
+	if err != nil {
+		return nil, err
+	}
+	if len(candidates) == 0 {
+		return map[string]bool{}, nil
+	}
+	if !s.config.Tenancy.IsMultiTenant() {
+		valid := make(map[string]bool, len(candidates))
+		for h := range candidates {
+			valid[h] = true
+		}
+		return valid, nil
+	}
+	orgSet := make(map[string]struct{})
+	for _, rawOrgID := range candidates {
+		if orgID := strings.TrimSpace(rawOrgID); orgID != "" {
+			orgSet[orgID] = struct{}{}
+		}
+	}
+	activeOrgs, err := s.batchTenantsActive(ctx, orgSet)
+	if err != nil {
+		return nil, err
+	}
+	valid := make(map[string]bool, len(candidates))
+	for h, rawOrgID := range candidates {
+		orgID := strings.TrimSpace(rawOrgID)
+		if orgID == "" || !activeOrgs[orgID] {
+			continue
+		}
+		valid[h] = true
+	}
+	return valid, nil
 }
 
 // chatSessionValid repeats AuthenticateRequest's checks for a live socket: the session

@@ -267,13 +267,18 @@ func (h *Hub) SetRoomMemberVerifier(fn func(ctx context.Context, tenantID, roomI
 	h.roomMemberVerifier = fn
 }
 
-// SetRoomGenLookup registers the primary lookup used to stamp live MembershipGen on room events
-// whose publisher did not already capture a generation from a primary write transaction.
 // SetPingIntervalForTest overrides the session-sweep / ping interval in tests. Call before serving.
 func (h *Hub) SetPingIntervalForTest(d time.Duration) {
 	h.pingInterval = d
 }
 
+// SweepSessionsForTest runs a single background session-validation sweep immediately in tests.
+func (h *Hub) SweepSessionsForTest(ctx context.Context) {
+	h.sweepSessions(ctx)
+}
+
+// SetRoomGenLookup registers the primary lookup used to stamp live MembershipGen on room events
+// whose publisher did not already capture a generation from a primary write transaction.
 func (h *Hub) SetRoomGenLookup(fn func(ctx context.Context, roomID string) (int64, error)) {
 	h.roomGenLookup = fn
 }
