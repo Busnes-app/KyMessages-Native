@@ -908,3 +908,79 @@ func TestBatchListTenantUserRoomGensAcrossManyTenants(t *testing.T) {
 		t.Fatalf("cross-tenant pair leaked rooms: %+v", rooms)
 	}
 }
+
+// TestResolveDMRoomPeerNamesExcludesDepartedPeer verifies that ResolveDMRoomPeerNames reads
+// from the primary with currentMemberSQL("rm") so departed peers (and bots whose owner left)
+// are never returned as the DM label.
+func TestResolveDMRoomPeerNamesExcludesDepartedPeer(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	for _, u := range []struct{ id, name string }{
+		{"u_dm_alice", "Alice"},
+		{"u_dm_bob", "Bob"},
+		{"u_dm_bot", "BobBot"},
+	} {
+		if err := st.Users().CreateUser(ctx, &store.User{
+			ID:           u.id,
+			Username:     u.id,
+			DisplayName:  u.name,
+			Role:         "user",
+			Status:       "active",
+			PasswordHash: "$2a$10$placeholder",
+			OrgID:        store.DefaultTenantID,
+		}); err != nil {
+			t.Fatalf("CreateUser(%s): %v", u.id, err)
+		}
+	}
+	rm, _, err := st.Chat().GetOrCreateDM(ctx, store.DefaultTenantID, "u_dm_alice", "u_dm_bob")
+	if err != nil {
+		t.Fatalf("GetOrCreateDM: %v", err)
+	}
+
+	// Before departure: Bob is resolved as Alice's peer.
+	names, err := st.Chat().ResolveDMRoomPeerNames(ctx, store.DefaultTenantID, "u_dm_alice", []string{rm.ID})
+	if err != nil {
+		t.Fatalf("ResolveDMRoomPeerNames before remove: %v", err)
+	}
+	if names[rm.ID] != "Bob" {
+		t.Fatalf("before remove: peer name = %q, want Bob", names[rm.ID])
+	}
+
+	// Register u_dm_bot as an agent owned by Bob, add it to the room, then remove Bob directly
+	// from room_members to prove currentMemberSQL excludes both departed peers and orphaned bots.
+	if err := st.Agents().CreateAgent(ctx, &store.Agent{
+		ID:          "agt_dm_bot",
+		UserID:      "u_dm_bot",
+		Username:    "u_dm_bot",
+		DisplayName: "BobBot",
+		OwnerUserID: "u_dm_bob",
+		TokenHash:   "hash_dm_bot",
+		TokenState:  store.AgentTokenActive,
+		CreatedBy:   "u_dm_bob",
+	}); err != nil {
+		t.Fatalf("CreateAgent: %v", err)
+	}
+	if err := st.Chat().AddRoomMember(ctx, &store.RoomMember{
+		TenantID: store.DefaultTenantID,
+		RoomID:   rm.ID,
+		UserID:   "u_dm_bot",
+		Role:     "member",
+	}); err != nil {
+		t.Fatalf("AddRoomMember(bot): %v", err)
+	}
+	if _, err := st.Chat().RemoveRoomMember(ctx, store.DefaultTenantID, rm.ID, "u_dm_bob"); err != nil {
+		t.Fatalf("RemoveRoomMember(bob): %v", err)
+	}
+
+	namesAfter, err := st.Chat().ResolveDMRoomPeerNames(ctx, store.DefaultTenantID, "u_dm_alice", []string{rm.ID})
+	if err != nil {
+		t.Fatalf("ResolveDMRoomPeerNames after remove: %v", err)
+	}
+	if namesAfter[rm.ID] == "Bob" || namesAfter[rm.ID] == "BobBot" {
+		t.Fatalf("after departure: peer name = %q, must not name departed peer or orphaned bot", namesAfter[rm.ID])
+	}
+	if namesAfter[rm.ID] != "Alice" {
+		t.Fatalf("after departure: fallback peer name = %q, want Alice", namesAfter[rm.ID])
+	}
+}

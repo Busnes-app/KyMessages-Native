@@ -1454,7 +1454,11 @@ func (m *CallManager) deliverToUser(ctx context.Context, userID string, ev Event
 	if (ev.Type == EventCallSignal || ev.Type == EventCallMigrate) && ev.RoomID != "" && ev.MembershipGen <= 0 {
 		ev.MembershipGen = m.roomMembershipGen(ctx, ev.RoomID)
 	}
-	if !m.hub.SendToUserLocal(userID, ev) {
+	if !m.hub.sendToUserLocal(userID, ev, func() {
+		if _, isMem := m.hub.bus.(*MemoryBus); !isMem {
+			_ = m.hub.PublishUser(context.Background(), userID, ev)
+		}
+	}) {
 		_ = m.hub.PublishUser(ctx, userID, ev)
 	}
 }

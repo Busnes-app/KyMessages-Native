@@ -1238,9 +1238,9 @@ func (c *chatStore) ResolveDMRoomPeerNames(ctx context.Context, tenantID, selfID
 		SELECT rm.room_id, rm.user_id, u.display_name, u.username
 		FROM room_members rm
 		INNER JOIN users u ON u.id = rm.user_id
-		WHERE rm.tenant_id = ? AND rm.room_id IN (` + placeholders + `)
+		WHERE rm.tenant_id = ? AND rm.room_id IN (` + placeholders + `) AND ` + currentMemberSQL("rm") + `
 		ORDER BY rm.joined_at ASC, rm.user_id ASC`)
-	rows, err := c.store.read().QueryContext(ctx, q, args...)
+	rows, err := c.store.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}

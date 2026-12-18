@@ -2661,6 +2661,10 @@ func TestSendToUserLocalReturnsFalseAndTriggersFallbackWhenDropped(t *testing.T)
 		cm := &CallManager{hub: hub}
 		ev := Event{Type: EventCallSignal, RoomID: "rm_fv", UserID: "u_fv", MembershipGen: 3, Data: MustMarshalData(map[string]string{"k": "v"})}
 		cm.deliverToUser(context.Background(), "u_fv", ev)
+		deadline := time.Now().Add(2 * time.Second)
+		for bus.count() < 1 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
 		if bus.count() != 1 {
 			t.Fatalf("failed verify fallback bus count = %d, want 1", bus.count())
 		}
@@ -2668,9 +2672,10 @@ func TestSendToUserLocalReturnsFalseAndTriggersFallbackWhenDropped(t *testing.T)
 			t.Fatalf("removed socket received %d frames, want 0", len(removed.send))
 		}
 
-		// Verified, subscribed local socket receives the frame directly and skips bus publish.
+		// Verified, subscribed local socket with matching roomGen delivers inline with zero DB calls
+		// and skips bus publish.
 		allow = true
-		live := makeClient(hub, "u_ok", "rm_fv", "", "sess_ok", 1)
+		live := makeClient(hub, "u_ok", "rm_fv", "", "sess_ok", 3)
 		defer hub.unregister(live)
 		evOK := Event{Type: EventCallSignal, RoomID: "rm_fv", UserID: "u_ok", MembershipGen: 3, Data: MustMarshalData(map[string]string{"k": "ok"})}
 		cm.deliverToUser(context.Background(), "u_ok", evOK)
@@ -2679,6 +2684,64 @@ func TestSendToUserLocalReturnsFalseAndTriggersFallbackWhenDropped(t *testing.T)
 		}
 		if len(live.send) != 1 {
 			t.Fatalf("verified local socket received %d frames, want 1", len(live.send))
+		}
+	})
+
+	t.Run("unstamped_signal_does_not_block_caller_and_stamped_skips_db", func(t *testing.T) {
+		bus := &recordingBus{}
+		hub := NewHub(bus)
+		defer hub.Close()
+		var dbCalls atomic.Int32
+		releaseVerify := make(chan struct{})
+		hub.SetRoomMemberVerifier(func(ctx context.Context, _, _ string, ids []string) (int64, map[string]bool, error) {
+			dbCalls.Add(1)
+			select {
+			case <-releaseVerify:
+			case <-ctx.Done():
+				return 0, nil, ctx.Err()
+			}
+			out := map[string]bool{}
+			for _, id := range ids {
+				out[id] = true
+			}
+			return 2, out, nil
+		})
+		c := makeClient(hub, "u_nb", "rm_nb", "", "sess_nb", 2)
+		defer hub.unregister(c)
+
+		// 1) Stamped ICE trickle matching client's verified gen=2 hits zero DB calls and delivers immediately.
+		for range 3 {
+			evStamped := Event{Type: EventCallSignal, RoomID: "rm_nb", UserID: "u_nb", MembershipGen: 2, Data: MustMarshalData(map[string]string{"ice": "1"})}
+			if !hub.SendToUserLocal("u_nb", evStamped) {
+				t.Fatal("stamped verified signal returned false")
+			}
+		}
+		if got := dbCalls.Load(); got != 0 {
+			t.Fatalf("stamped verified signals made %d DB calls, want 0", got)
+		}
+		if len(c.send) != 3 {
+			t.Fatalf("stamped signals delivered %d frames, want 3", len(c.send))
+		}
+
+		// 2) Unstamped signal (MembershipGen == 0) routes asynchronously through the shard worker
+		// and MUST return immediately without blocking on the paused verifier.
+		start := time.Now()
+		evUnstamped := Event{Type: EventCallSignal, RoomID: "rm_nb", UserID: "u_nb", MembershipGen: 0, Data: MustMarshalData(map[string]string{"ice": "unstamped"})}
+		if !hub.SendToUserLocal("u_nb", evUnstamped) {
+			close(releaseVerify)
+			t.Fatal("unstamped signal on eligible socket returned false")
+		}
+		if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+			close(releaseVerify)
+			t.Fatalf("unstamped SendToUserLocal blocked caller for %v", elapsed)
+		}
+		close(releaseVerify)
+		deadline := time.Now().Add(2 * time.Second)
+		for len(c.send) < 4 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if len(c.send) != 4 {
+			t.Fatalf("unstamped async signal delivered %d total frames, want 4", len(c.send))
 		}
 	})
 }

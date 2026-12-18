@@ -1094,6 +1094,10 @@ func copyClients(set map[*Client]struct{}) []*Client {
 // passing through the PostgreSQL NOTIFY bus (preserving full >4 KiB WebRTC SDP frames).
 // Returns true if at least one local connection for userID was found.
 func (h *Hub) SendToUserLocal(userID string, ev Event) bool {
+	return h.sendToUserLocal(userID, ev, nil)
+}
+
+func (h *Hub) sendToUserLocal(userID string, ev Event, onAsyncDrop func()) bool {
 	if userID == "" {
 		return false
 	}
@@ -1106,10 +1110,75 @@ func (h *Hub) SendToUserLocal(userID string, ev Event) bool {
 		ev.SessionHash = ""
 		membershipGen := ev.MembershipGen
 		ev.MembershipGen = 0
-		if h.roomCalls {
-			return h.dispatchRoomCall(context.Background(), ev, sessionHash, membershipGen)
+		verifyEnabled := h.hasRoomVerifier()
+
+		h.mu.RLock()
+		var eligible []*Client
+		needsVerify := false
+		for c := range h.byUser[userID] {
+			if c.isStopped() || !c.hasRoom(ev.RoomID) {
+				continue
+			}
+			if h.roomCalls {
+				if c.callRoomID != ev.RoomID {
+					continue
+				}
+				if !c.isGuest && (sessionHash == "" || c.sessionHash != sessionHash) {
+					continue
+				}
+			} else if c.callRoomID != "" {
+				continue
+			}
+			if !c.isGuest && !verifyEnabled {
+				continue
+			}
+			eligible = append(eligible, c)
+			if c.isGuest {
+				if h.guestValid != nil {
+					needsVerify = true
+				}
+			} else {
+				if (h.roomCalls && h.sessionValid != nil) || membershipGen <= 0 || c.getRoomGen(ev.RoomID) < membershipGen {
+					needsVerify = true
+				}
+			}
 		}
-		return h.dispatchDirectCall(context.Background(), ev, membershipGen)
+		h.mu.RUnlock()
+		if len(eligible) == 0 {
+			return false
+		}
+		if !needsVerify {
+			raw, err := json.Marshal(ev)
+			if err != nil {
+				return false
+			}
+			delivered := false
+			for _, c := range eligible {
+				if c.enqueue(raw) {
+					delivered = true
+				}
+			}
+			return delivered
+		}
+		// Verification requires a primary DB check: route onto the sharded async worker so
+		// callers (e.g. ICE trickle) never block synchronously on DB I/O.
+		if !h.enqueueAsync("call:"+userID+"\x00"+ev.RoomID, func(ctx context.Context) {
+			var delivered bool
+			if h.roomCalls {
+				delivered = h.dispatchRoomCall(ctx, ev, sessionHash, membershipGen)
+			} else {
+				delivered = h.dispatchDirectCall(ctx, ev, membershipGen)
+			}
+			if !delivered && onAsyncDrop != nil {
+				onAsyncDrop()
+			}
+		}) {
+			for _, c := range eligible {
+				c.kick(websocket.StatusTryAgainLater, "call dispatch overloaded")
+			}
+			return false
+		}
+		return true
 	}
 	raw, err := json.Marshal(ev)
 	if err != nil {
@@ -2189,6 +2258,18 @@ func (c *Client) getRoomPending(roomID string) int {
 	n := c.roomPending[roomID]
 	c.roomsMu.RUnlock()
 	return n
+}
+
+func (c *Client) isStopped() bool {
+	if c.stop == nil {
+		return false
+	}
+	select {
+	case <-c.stop:
+		return true
+	default:
+		return false
+	}
 }
 
 func (c *Client) enqueue(data []byte) bool {
