@@ -1861,3 +1861,201 @@ func TestHubDirectCallFailsClosedWithoutRoomVerifier(t *testing.T) {
 		})
 	}
 }
+
+// Verify inbound WebSocket call.* frames require room membership in EVERY mode (both
+// roomCalls == false and roomCalls == true) and cannot bypass the burst cap or grow
+// hub.callRates unboundedly by rotating frame.RoomID across 50 distinct room IDs.
+func TestHubCallFrameRateLimitCannotBypassByRotatingRoomID(t *testing.T) {
+	t.Parallel()
+
+	callRatesLen := func(h *Hub) int {
+		h.callRateMu.Lock()
+		defer h.callRateMu.Unlock()
+		return len(h.callRates)
+	}
+
+	waitCallRatesZero := func(t *testing.T, h *Hub) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if callRatesLen(h) == 0 {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("callRates did not drain to 0 after disconnect, got %d", callRatesLen(h))
+	}
+
+	syncPing := func(t *testing.T, c *websocket.Conn) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := c.Write(ctx, websocket.MessageText, []byte(`{"t":"ping"}`)); err != nil {
+			t.Fatalf("write ping: %v", err)
+		}
+		if ev := readEvent(t, c); ev.Type != EventPong {
+			t.Fatalf("expected pong, got %+v", ev)
+		}
+	}
+
+	t.Run("roomCalls_false", func(t *testing.T) {
+		t.Parallel()
+		hub := NewHub(NewMemoryBus())
+		defer hub.Close()
+		hub.callFrameBurst = 5
+		hub.callFrameRate = 0.5 // slow refill so a tight burst cannot refill during test
+
+		var handled atomic.Int32
+		hub.SetCallFrameHandler(func(_ context.Context, _ string, _ bool, _ ClientFrame) {
+			handled.Add(1)
+		})
+
+		subscribed := make([]string, 50)
+		for i := range 50 {
+			subscribed[i] = fmt.Sprintf("rm_rot_sub_%d", i)
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			hub.ServeConn(r.Context(), conn, "default", "alice", "sess_rot_a", subscribed)
+		}))
+		defer srv.Close()
+
+		alice := dialTestWS(t, "ws"+strings.TrimPrefix(srv.URL, "http"))
+		if ev := readEvent(t, alice); ev.Type != EventHello {
+			t.Fatalf("hello = %+v", ev)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+
+		// 1. Rotate across 50 unsubscribed room IDs -> 0 handled, 0 callRates entries.
+		for i := range 50 {
+			frame := fmt.Sprintf(`{"t":"call.signal","room":"rm_rot_unsub_%d","kind":"ice","to_peer_id":"p2","data":{"i":%d}}`, i, i)
+			if err := alice.Write(ctx, websocket.MessageText, []byte(frame)); err != nil {
+				t.Fatalf("write unsubscribed call.signal %d: %v", i, err)
+			}
+		}
+		syncPing(t, alice)
+		if got := handled.Load(); got != 0 {
+			t.Fatalf("unsubscribed call.signal handled = %d, want 0", got)
+		}
+		if got := callRatesLen(hub); got != 0 {
+			t.Fatalf("callRates len after unsubscribed frames = %d, want 0", got)
+		}
+
+		// 2. Rotate across 50 subscribed room IDs -> capped strictly at burst=5, callRates len <= 1.
+		for i := range 50 {
+			frame := fmt.Sprintf(`{"t":"call.signal","room":"%s","kind":"ice","to_peer_id":"p2","data":{"i":%d}}`, subscribed[i], i)
+			if err := alice.Write(ctx, websocket.MessageText, []byte(frame)); err != nil {
+				t.Fatalf("write subscribed call.signal %d: %v", i, err)
+			}
+		}
+		syncPing(t, alice)
+		if got := handled.Load(); got != 5 {
+			t.Fatalf("rotating subscribed room IDs handled = %d, want exactly 5 (burst cap)", got)
+		}
+		if got := callRatesLen(hub); got != 1 {
+			t.Fatalf("callRates len after 50 distinct subscribed rooms = %d, want 1", got)
+		}
+
+		_ = alice.Close(websocket.StatusNormalClosure, "done")
+		waitCallRatesZero(t, hub)
+	})
+
+	t.Run("roomCalls_true", func(t *testing.T) {
+		t.Parallel()
+		hub := NewHub(NewMemoryBus())
+		defer hub.Close()
+		hub.EnableRoomCalls(nil)
+		hub.callFrameBurst = 5
+		hub.callFrameRate = 0.5
+
+		var handled atomic.Int32
+		hub.SetCallFrameHandler(func(_ context.Context, _ string, _ bool, _ ClientFrame) {
+			handled.Add(1)
+		})
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			switch r.URL.Query().Get("mode") {
+			case "global":
+				hub.ServeConn(r.Context(), conn, "default", "alice", "sess_rot_rc", []string{"rm_rc_0"})
+			default:
+				hub.ServeRoomCallConn(r.Context(), conn, "default", "alice", "sess_rot_rc", "rm_rc_0")
+			}
+		}))
+		defer srv.Close()
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+		globalSock := dialTestWS(t, wsURL+"?mode=global")
+		callSock := dialTestWS(t, wsURL+"?mode=call")
+		for _, c := range []*websocket.Conn{globalSock, callSock} {
+			if ev := readEvent(t, c); ev.Type != EventHello {
+				t.Fatalf("hello = %+v", ev)
+			}
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+
+		// 1. Global chat socket sending call.signal on subscribed room must be dropped before rate limiter.
+		for i := range 10 {
+			frame := fmt.Sprintf(`{"t":"call.signal","room":"rm_rc_0","kind":"ice","to_peer_id":"p2","data":{"i":%d}}`, i)
+			if err := globalSock.Write(ctx, websocket.MessageText, []byte(frame)); err != nil {
+				t.Fatalf("write global call.signal %d: %v", i, err)
+			}
+		}
+		syncPing(t, globalSock)
+		if got := handled.Load(); got != 0 {
+			t.Fatalf("global socket call.signal handled = %d, want 0", got)
+		}
+		if got := callRatesLen(hub); got != 0 {
+			t.Fatalf("callRates len after global socket frames = %d, want 0", got)
+		}
+
+		// 2. Call socket rotating across 50 distinct unsubscribed room IDs -> 0 handled, 0 callRates entries.
+		for i := range 50 {
+			frame := fmt.Sprintf(`{"t":"call.signal","room":"rm_rc_other_%d","kind":"ice","to_peer_id":"p2","data":{"i":%d}}`, i, i)
+			if err := callSock.Write(ctx, websocket.MessageText, []byte(frame)); err != nil {
+				t.Fatalf("write unsubscribed room call.signal %d: %v", i, err)
+			}
+		}
+		syncPing(t, callSock)
+		if got := handled.Load(); got != 0 {
+			t.Fatalf("call socket unsubscribed handled = %d, want 0", got)
+		}
+		if got := callRatesLen(hub); got != 0 {
+			t.Fatalf("callRates len after unsubscribed room frames = %d, want 0", got)
+		}
+
+		// 3. Call socket mixing valid rm_rc_0 and 49 other room IDs -> capped at burst=5, callRates len == 1.
+		for i := range 50 {
+			rid := "rm_rc_0"
+			if i%2 == 1 {
+				rid = fmt.Sprintf("rm_rc_other_%d", i)
+			}
+			frame := fmt.Sprintf(`{"t":"call.signal","room":"%s","kind":"ice","to_peer_id":"p2","data":{"i":%d}}`, rid, i)
+			if err := callSock.Write(ctx, websocket.MessageText, []byte(frame)); err != nil {
+				t.Fatalf("write mixed call.signal %d: %v", i, err)
+			}
+		}
+		syncPing(t, callSock)
+		if got := handled.Load(); got != 5 {
+			t.Fatalf("roomCalls_true mixed handled = %d, want 5", got)
+		}
+		if got := callRatesLen(hub); got != 1 {
+			t.Fatalf("callRates len in roomCalls_true = %d, want 1", got)
+		}
+
+		_ = callSock.Close(websocket.StatusNormalClosure, "done")
+		_ = globalSock.Close(websocket.StatusNormalClosure, "done")
+		waitCallRatesZero(t, hub)
+	})
+}

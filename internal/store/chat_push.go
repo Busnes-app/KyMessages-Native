@@ -278,9 +278,10 @@ func (c *chatStore) HasPushSubscriptions(ctx context.Context) (bool, error) {
 	return exists, nil
 }
 
-// ListRoomPushTargets loads the room metadata and every eligible active-member push
-// subscription for roomID (excluding excludeUserID, bots, and muted members) in a single
-// primary query, enforcing the same org-serving and pending-revocation checks as GetTenant.
+// ListRoomPushTargets loads the room metadata and every eligible active human member push
+// subscription for roomID (excluding excludeUserID, bots/agents, inactive/disabled/deleted
+// users, and muted members) in a single primary query, enforcing the same org-serving and
+// pending-revocation checks as GetTenant.
 func (c *chatStore) ListRoomPushTargets(ctx context.Context, tenantID, roomID, excludeUserID string) (*RoomPushTargets, error) {
 	tenantID = normalizeTenant(tenantID)
 	q := c.store.rebind(`
@@ -312,6 +313,7 @@ func (c *chatStore) ListRoomPushTargets(ctx context.Context, tenantID, roomID, e
 		  AND rm.notify_mode <> 'mute'
 		  AND u.status = 'active'
 		  AND u.role <> 'bot'
+		  AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.user_id = ps.user_id)
 		  AND t.status = 'active'
 		ORDER BY ps.created_at DESC
 	`)

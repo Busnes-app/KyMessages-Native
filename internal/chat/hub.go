@@ -486,7 +486,7 @@ func (h *Hub) runAsyncWorker(q <-chan asyncTask, ctx context.Context) {
 	}
 }
 
-func (h *Hub) allowCallFrame(userID, roomID string, now time.Time) bool {
+func (h *Hub) allowCallFrame(userID string, now time.Time) bool {
 	burst := h.callFrameBurst
 	if burst <= 0 {
 		burst = defaultCallFrameRateBurst
@@ -495,16 +495,15 @@ func (h *Hub) allowCallFrame(userID, roomID string, now time.Time) bool {
 	if rate <= 0 {
 		rate = defaultCallFrameRatePerSec
 	}
-	key := userID + "\x00" + roomID
 	h.callRateMu.Lock()
 	defer h.callRateMu.Unlock()
 	if h.callRates == nil {
 		h.callRates = make(map[string]*callTokenBucket)
 	}
-	b := h.callRates[key]
+	b := h.callRates[userID]
 	if b == nil {
 		b = &callTokenBucket{tokens: burst, last: now}
-		h.callRates[key] = b
+		h.callRates[userID] = b
 	} else if elapsed := now.Sub(b.last).Seconds(); elapsed > 0 {
 		b.tokens = min(burst, b.tokens+elapsed*rate)
 		b.last = now
@@ -1199,13 +1198,8 @@ func (h *Hub) unregister(c *Client) {
 	hook := h.disconnectHook
 	h.mu.Unlock()
 	if remaining == 0 {
-		prefix := c.userID + "\x00"
 		h.callRateMu.Lock()
-		for k := range h.callRates {
-			if strings.HasPrefix(k, prefix) {
-				delete(h.callRates, k)
-			}
-		}
+		delete(h.callRates, c.userID)
 		h.callRateMu.Unlock()
 	}
 	if c.callRoomID != "" && remainingCalls == 0 && h.roomCallDisconnected != nil {
@@ -2223,10 +2217,13 @@ func (c *Client) readLoop(ctx context.Context) {
 				Data:          MustMarshalData(TypingPayload{UserID: c.userID, Active: frame.Active}),
 			})
 		case ClientFrameCallSignal, ClientFrameCallMedia, ClientFrameCallMigrated, ClientFrameCallICEFailed:
-			if c.hub.roomCalls && (c.callRoomID == "" || frame.RoomID != c.callRoomID || !c.hasRoom(c.callRoomID)) {
+			if frame.RoomID == "" || !c.hasRoom(frame.RoomID) {
 				continue
 			}
-			if !c.hub.allowCallFrame(c.userID, frame.RoomID, time.Now()) {
+			if c.hub.roomCalls && (c.callRoomID == "" || frame.RoomID != c.callRoomID) {
+				continue
+			}
+			if !c.hub.allowCallFrame(c.userID, time.Now()) {
 				continue
 			}
 			frame.SessionHash = c.sessionHash

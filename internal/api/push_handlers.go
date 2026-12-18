@@ -297,6 +297,10 @@ func (s *Server) dispatchMessagePush(ctx context.Context, tenantID, roomID strin
 	if hasSubs, err := s.store.Chat().HasPushSubscriptions(ctx); err != nil || !hasSubs {
 		return
 	}
+	// M11: the same org-serving check as every other way in (pending revocation, directory).
+	if ok, err := s.isTenantActive(ctx, tenantID); err != nil || !ok {
+		return
+	}
 	res, err := s.store.Chat().ListRoomPushTargets(ctx, tenantID, roomID, msg.SenderID)
 	if err != nil || res == nil || len(res.Targets) == 0 {
 		return
@@ -373,6 +377,10 @@ func (s *Server) dispatchCallPush(ctx context.Context, tenantID, roomID, starter
 	if hasSubs, err := s.store.Chat().HasPushSubscriptions(ctx); err != nil || !hasSubs {
 		return
 	}
+	// M11: the same org-serving check as every other way in (pending revocation, directory).
+	if ok, err := s.isTenantActive(ctx, tenantID); err != nil || !ok {
+		return
+	}
 	res, err := s.store.Chat().ListRoomPushTargets(ctx, tenantID, roomID, starterUserID)
 	if err != nil || res == nil || len(res.Targets) == 0 {
 		return
@@ -381,7 +389,12 @@ func (s *Server) dispatchCallPush(ctx context.Context, tenantID, roomID, starter
 	payload := callPushPayload(&res.Room, starterName)
 
 	dropped := 0
+	total := 0
 	for _, target := range res.Targets {
+		if target.NotifyMode == store.NotifyModeMute {
+			continue
+		}
+		total++
 		sub := target.Subscription
 		if !s.push.Enqueue(push.Job{
 			Subscription: push.Subscription{
@@ -400,7 +413,7 @@ func (s *Server) dispatchCallPush(ctx context.Context, tenantID, roomID, starter
 		}
 	}
 	if dropped > 0 {
-		log.Printf("[PUSH] queue full: dropped %d of %d call notifications in room %s", dropped, len(res.Targets), roomID)
+		log.Printf("[PUSH] queue full: dropped %d of %d call notifications in room %s", dropped, total, roomID)
 	}
 }
 
