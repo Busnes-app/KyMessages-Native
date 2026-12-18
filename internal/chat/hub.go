@@ -330,8 +330,21 @@ func (h *Hub) PublishRoom(ctx context.Context, roomID string, ev Event) error {
 	return h.bus.PublishRoom(ctx, roomID, ev)
 }
 
-// PublishUser emits a user-scoped event onto the bus (all pods).
+// PublishUser emits a user-scoped event onto the bus (all pods). For room-scoped call
+// signaling/migration events without a pre-stamped generation, it stamps the live primary
+// rooms.membership_gen so recipients can fence delivery without relying on cached state.
 func (h *Hub) PublishUser(ctx context.Context, userID string, ev Event) error {
+	if (ev.Type == EventCallSignal || ev.Type == EventCallMigrate) && ev.RoomID != "" && ev.MembershipGen <= 0 && h.roomGenLookup != nil {
+		lctx := ctx
+		if lctx == nil {
+			lctx = context.Background()
+		}
+		lctx, cancel := context.WithTimeout(lctx, 2*time.Second)
+		if gen, err := h.roomGenLookup(lctx, ev.RoomID); err == nil && gen > 0 {
+			ev.MembershipGen = gen
+		}
+		cancel()
+	}
 	return h.bus.PublishUser(ctx, userID, ev)
 }
 
@@ -557,7 +570,7 @@ func (h *Hub) Dispatch(ev Event) {
 			return
 		}
 		if !h.enqueueAsync("call:"+ev.UserID+"\x00"+ev.RoomID, func(ctx context.Context) {
-			h.dispatchRoomCall(ctx, ev, sessionHash)
+			h.dispatchRoomCall(ctx, ev, sessionHash, membershipGen)
 		}) {
 			for _, c := range targets {
 				c.kick(websocket.StatusTryAgainLater, "call dispatch overloaded")
@@ -631,6 +644,27 @@ func (h *Hub) Dispatch(ev Event) {
 	// A user-targeted event (call signal, call migration, lobby decision) may also name its
 	// room; it still goes only to that user, never to everyone in the room.
 	if ev.UserID != "" {
+		if (ev.Type == EventCallSignal || ev.Type == EventCallMigrate) && ev.RoomID != "" && (h.hasRoomVerifier() || h.guestValid != nil) {
+			h.mu.RLock()
+			var targets []*Client
+			for c := range h.byUser[ev.UserID] {
+				if c.callRoomID == "" && c.hasRoom(ev.RoomID) {
+					targets = append(targets, c)
+				}
+			}
+			h.mu.RUnlock()
+			if len(targets) == 0 {
+				return
+			}
+			if !h.enqueueAsync("call:"+ev.UserID+"\x00"+ev.RoomID, func(ctx context.Context) {
+				h.dispatchDirectCall(ctx, ev, membershipGen)
+			}) {
+				for _, c := range targets {
+					c.kick(websocket.StatusTryAgainLater, "call dispatch overloaded")
+				}
+			}
+			return
+		}
 		// An admission decided on another replica subscribes the guest's sockets here.
 		if ev.Type == EventLobbyDecision && ev.RoomID != "" {
 			var d LobbyDecisionPayload
@@ -662,7 +696,7 @@ func (h *Hub) handleRoomMemberAdded(ev Event, userID string, membershipGen int64
 	}
 
 	if !h.hasRoomVerifier() {
-		h.subscribeUserToRoomChecked(userID, ev.RoomID, membershipGen)
+		// Fail closed: never subscribe a socket from an unverified bus 'added' hint.
 		h.broadcastRoom(ev, membershipGen, false, "")
 		return
 	}
@@ -1052,6 +1086,17 @@ func (h *Hub) SendToUserLocal(userID string, ev Event) bool {
 	if userID == "" {
 		return false
 	}
+	if (ev.Type == EventCallSignal || ev.Type == EventCallMigrate) && ev.RoomID != "" && (h.hasRoomVerifier() || h.guestValid != nil) {
+		h.mu.RLock()
+		hasLocal := len(h.byUser[userID]) > 0
+		h.mu.RUnlock()
+		if !hasLocal {
+			return false
+		}
+		ev.UserID = userID
+		h.Dispatch(ev)
+		return true
+	}
 	raw, err := json.Marshal(ev)
 	if err != nil {
 		return false
@@ -1217,44 +1262,6 @@ func (h *Hub) subscribeUserToRoom(userID, roomID string, gen int64) {
 		h.byRoom[roomID][c] = struct{}{}
 	}
 	h.recordMemberWatermarkLocked(userID, roomID, gen, false)
-}
-
-func (h *Hub) subscribeUserToRoomChecked(userID, roomID string, gen int64) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
-	if wm := h.memberWatermarks[userID]; wm != nil {
-		if w, ok := wm[roomID]; ok && w.removed && w.gen > 0 && gen <= w.gen {
-			return false
-		}
-	}
-	set := h.byUser[userID]
-	if len(set) == 0 {
-		return false
-	}
-	if h.byRoom[roomID] == nil {
-		h.byRoom[roomID] = make(map[*Client]struct{})
-	}
-	for c := range set {
-		if c.callRoomID != "" && c.callRoomID != roomID {
-			continue
-		}
-		c.memberEvents++
-		c.roomsMu.Lock()
-		c.rooms[roomID] = struct{}{}
-		if gen > 0 {
-			if c.roomGen == nil {
-				c.roomGen = make(map[string]int64)
-			}
-			if gen > c.roomGen[roomID] {
-				c.roomGen[roomID] = gen
-			}
-		}
-		c.roomsMu.Unlock()
-		h.byRoom[roomID][c] = struct{}{}
-	}
-	h.recordMemberWatermarkLocked(userID, roomID, gen, false)
-	return true
 }
 
 func (h *Hub) subscribeVerifiedClientsToRoom(userID, roomID string, verifiedGen int64, clients []*Client, raw []byte) {
@@ -2227,9 +2234,17 @@ func (c *Client) readLoop(ctx context.Context) {
 	}
 }
 
-// dispatchRoomCall never sends a fresh media grant to another session or the global chat
-// socket. Primary revocation checks precede delivery; transient database failures just defer it.
-func (h *Hub) dispatchRoomCall(parent context.Context, ev Event, sessionHash string) {
+type callVerifyOutcome struct {
+	verifiedGen int64
+	active      bool
+	notFound    bool
+	err         error
+}
+
+// dispatchRoomCall never sends a fresh media grant or call signal to another session or the
+// global chat socket. Primary membership-generation fencing, guest revocation checks, and
+// session revocation checks all precede delivery.
+func (h *Hub) dispatchRoomCall(parent context.Context, ev Event, sessionHash string, membershipGen int64) {
 	if ev.UserID == "" || ev.RoomID == "" {
 		return
 	}
@@ -2242,18 +2257,31 @@ func (h *Hub) dispatchRoomCall(parent context.Context, ev Event, sessionHash str
 	var raw []byte
 	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 	defer cancel()
+	verifyEnabled := h.hasRoomVerifier()
 	var (
 		sessionChecked bool
 		sessionOK      bool
 		sessionErr     error
+		guestChecked   bool
+		guestOK        bool
+		verifiedTenant map[string]callVerifyOutcome
 	)
 	for _, c := range targets {
 		if c.callRoomID != ev.RoomID || !c.hasRoom(ev.RoomID) {
 			continue
 		}
+		var advanceGen int64
 		if c.isGuest {
-			if h.guestValid != nil && !h.guestValid(c.userID) {
-				continue
+			if h.guestValid != nil {
+				if !guestChecked {
+					guestOK = h.guestValid(c.userID)
+					guestChecked = true
+				}
+				if !guestOK {
+					h.unsubscribeClientFromRoom(c, ev.RoomID)
+					c.kick(websocket.StatusPolicyViolation, "guest session ended")
+					continue
+				}
 			}
 		} else {
 			if sessionHash == "" || c.sessionHash != sessionHash {
@@ -2272,6 +2300,39 @@ func (h *Hub) dispatchRoomCall(parent context.Context, ev Event, sessionHash str
 					continue
 				}
 			}
+			if verifyEnabled && (membershipGen <= 0 || c.getRoomGen(ev.RoomID) < membershipGen) {
+				if verifiedTenant == nil {
+					verifiedTenant = make(map[string]callVerifyOutcome, 1)
+				}
+				out, done := verifiedTenant[c.tenantID]
+				if !done {
+					vgen, active, err := h.verifyRoomMembership(ctx, c.tenantID, ev.RoomID, membershipGen, []string{c.userID})
+					out = callVerifyOutcome{
+						verifiedGen: vgen,
+						active:      active[c.userID],
+						notFound:    errors.Is(err, store.ErrNotFound),
+						err:         err,
+					}
+					verifiedTenant[c.tenantID] = out
+				}
+				if out.notFound || (out.err == nil && !out.active) {
+					h.unsubscribeClientFromRoom(c, ev.RoomID)
+					c.kick(websocket.StatusPolicyViolation, "removed from room")
+					continue
+				}
+				if out.err != nil {
+					c.kick(websocket.StatusTryAgainLater, "membership verification failed")
+					continue
+				}
+				if membershipGen > 0 && out.verifiedGen < membershipGen {
+					c.kick(websocket.StatusTryAgainLater, "membership verification stale")
+					continue
+				}
+				if !c.hasRoom(ev.RoomID) {
+					continue
+				}
+				advanceGen = out.verifiedGen
+			}
 		}
 		if raw == nil {
 			var err error
@@ -2281,6 +2342,93 @@ func (h *Hub) dispatchRoomCall(parent context.Context, ev Event, sessionHash str
 			}
 		}
 		c.enqueue(raw)
+		if advanceGen > 0 {
+			c.setRoomGen(ev.RoomID, advanceGen)
+		}
+	}
+}
+
+// dispatchDirectCall enforces the same primary generation fence and live guestValid check
+// for direct call.signal / call.migrate events delivered on single-mode chat sockets.
+func (h *Hub) dispatchDirectCall(parent context.Context, ev Event, membershipGen int64) {
+	if ev.UserID == "" || ev.RoomID == "" {
+		return
+	}
+	h.mu.RLock()
+	targets := copyClients(h.byUser[ev.UserID])
+	h.mu.RUnlock()
+	if len(targets) == 0 {
+		return
+	}
+	var raw []byte
+	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
+	defer cancel()
+	verifyEnabled := h.hasRoomVerifier()
+	var (
+		guestChecked   bool
+		guestOK        bool
+		verifiedTenant map[string]callVerifyOutcome
+	)
+	for _, c := range targets {
+		if c.callRoomID != "" || !c.hasRoom(ev.RoomID) {
+			continue
+		}
+		var advanceGen int64
+		if c.isGuest {
+			if h.guestValid != nil {
+				if !guestChecked {
+					guestOK = h.guestValid(c.userID)
+					guestChecked = true
+				}
+				if !guestOK {
+					h.unsubscribeClientFromRoom(c, ev.RoomID)
+					c.kick(websocket.StatusPolicyViolation, "guest session ended")
+					continue
+				}
+			}
+		} else if verifyEnabled && (membershipGen <= 0 || c.getRoomGen(ev.RoomID) < membershipGen) {
+			if verifiedTenant == nil {
+				verifiedTenant = make(map[string]callVerifyOutcome, 1)
+			}
+			out, done := verifiedTenant[c.tenantID]
+			if !done {
+				vgen, active, err := h.verifyRoomMembership(ctx, c.tenantID, ev.RoomID, membershipGen, []string{c.userID})
+				out = callVerifyOutcome{
+					verifiedGen: vgen,
+					active:      active[c.userID],
+					notFound:    errors.Is(err, store.ErrNotFound),
+					err:         err,
+				}
+				verifiedTenant[c.tenantID] = out
+			}
+			if out.notFound || (out.err == nil && !out.active) {
+				h.unsubscribeClientFromRoom(c, ev.RoomID)
+				continue
+			}
+			if out.err != nil {
+				c.kick(websocket.StatusTryAgainLater, "membership verification failed")
+				continue
+			}
+			if membershipGen > 0 && out.verifiedGen < membershipGen {
+				c.kick(websocket.StatusTryAgainLater, "membership verification stale")
+				continue
+			}
+			if !c.hasRoom(ev.RoomID) {
+				continue
+			}
+			advanceGen = out.verifiedGen
+		}
+		if raw == nil {
+			var err error
+			raw, err = json.Marshal(ev)
+			if err != nil {
+				return
+			}
+		}
+		c.enqueue(raw)
+		if advanceGen > 0 {
+			c.setRoomGen(ev.RoomID, advanceGen)
+		}
 	}
 }
 

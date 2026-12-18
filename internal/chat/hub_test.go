@@ -47,6 +47,20 @@ func TestHubFanoutMembershipAndRevocation(t *testing.T) {
 	t.Parallel()
 	hub := NewHub(NewMemoryBus())
 	defer hub.Close()
+	var memMu sync.Mutex
+	members := map[string]bool{"alice": true}
+	var gen int64 = 1
+	hub.SetRoomMemberVerifier(func(_ context.Context, _, roomID string, userIDs []string) (int64, map[string]bool, error) {
+		memMu.Lock()
+		defer memMu.Unlock()
+		active := make(map[string]bool, len(userIDs))
+		for _, uid := range userIDs {
+			if roomID == "r1" && members[uid] {
+				active[uid] = true
+			}
+		}
+		return gen, active, nil
+	})
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		uid := r.URL.Query().Get("u")
@@ -76,10 +90,15 @@ func TestHubFanoutMembershipAndRevocation(t *testing.T) {
 	}
 
 	// Add bob to r1 dynamically; both should receive room.member and subsequent messages.
+	memMu.Lock()
+	members["bob"] = true
+	gen = 2
+	memMu.Unlock()
 	if err := hub.PublishRoom(context.Background(), "r1", Event{
-		Type:   EventRoomMember,
-		RoomID: "r1",
-		Data:   MustMarshalData(RoomMemberDelta{Action: "added", UserID: "bob", Role: "member"}),
+		MembershipGen: 2,
+		Type:          EventRoomMember,
+		RoomID:        "r1",
+		Data:          MustMarshalData(RoomMemberDelta{Action: "added", UserID: "bob", Role: "member"}),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -107,10 +126,15 @@ func TestHubFanoutMembershipAndRevocation(t *testing.T) {
 	}
 
 	// Remove bob from r1; bob gets the removal event, then stops receiving r1 messages.
+	memMu.Lock()
+	delete(members, "bob")
+	gen = 3
+	memMu.Unlock()
 	if err := hub.PublishRoom(context.Background(), "r1", Event{
-		Type:   EventRoomMember,
-		RoomID: "r1",
-		Data:   MustMarshalData(RoomMemberDelta{Action: "removed", UserID: "bob"}),
+		MembershipGen: 3,
+		Type:          EventRoomMember,
+		RoomID:        "r1",
+		Data:          MustMarshalData(RoomMemberDelta{Action: "removed", UserID: "bob"}),
 	}); err != nil {
 		t.Fatal(err)
 	}
