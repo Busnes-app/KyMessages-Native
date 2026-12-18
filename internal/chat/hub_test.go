@@ -569,6 +569,13 @@ func TestHubUserEventWithRoomReachesOnlyThatUser(t *testing.T) {
 	t.Parallel()
 	hub := NewHub(NewMemoryBus())
 	defer hub.Close()
+	hub.SetRoomMemberVerifier(func(_ context.Context, _, _ string, userIDs []string) (int64, map[string]bool, error) {
+		active := make(map[string]bool, len(userIDs))
+		for _, uid := range userIDs {
+			active[uid] = true
+		}
+		return 1, active, nil
+	})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)
 		if err != nil {

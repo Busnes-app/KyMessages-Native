@@ -644,7 +644,10 @@ func (h *Hub) Dispatch(ev Event) {
 	// A user-targeted event (call signal, call migration, lobby decision) may also name its
 	// room; it still goes only to that user, never to everyone in the room.
 	if ev.UserID != "" {
-		if (ev.Type == EventCallSignal || ev.Type == EventCallMigrate) && ev.RoomID != "" && (h.hasRoomVerifier() || h.guestValid != nil) {
+		if ev.Type == EventCallSignal || ev.Type == EventCallMigrate {
+			if ev.RoomID == "" {
+				return
+			}
 			h.mu.RLock()
 			var targets []*Client
 			for c := range h.byUser[ev.UserID] {
@@ -1086,7 +1089,7 @@ func (h *Hub) SendToUserLocal(userID string, ev Event) bool {
 	if userID == "" {
 		return false
 	}
-	if (ev.Type == EventCallSignal || ev.Type == EventCallMigrate) && ev.RoomID != "" && (h.hasRoomVerifier() || h.guestValid != nil) {
+	if ev.Type == EventCallSignal || ev.Type == EventCallMigrate {
 		h.mu.RLock()
 		hasLocal := len(h.byUser[userID]) > 0
 		h.mu.RUnlock()
@@ -2300,7 +2303,11 @@ func (h *Hub) dispatchRoomCall(parent context.Context, ev Event, sessionHash str
 					continue
 				}
 			}
-			if verifyEnabled && (membershipGen <= 0 || c.getRoomGen(ev.RoomID) < membershipGen) {
+			if !verifyEnabled {
+				// Fail closed: never deliver member call signaling/grants without a room verifier.
+				continue
+			}
+			if membershipGen <= 0 || c.getRoomGen(ev.RoomID) < membershipGen {
 				if verifiedTenant == nil {
 					verifiedTenant = make(map[string]callVerifyOutcome, 1)
 				}
@@ -2386,37 +2393,44 @@ func (h *Hub) dispatchDirectCall(parent context.Context, ev Event, membershipGen
 					continue
 				}
 			}
-		} else if verifyEnabled && (membershipGen <= 0 || c.getRoomGen(ev.RoomID) < membershipGen) {
-			if verifiedTenant == nil {
-				verifiedTenant = make(map[string]callVerifyOutcome, 1)
+		} else {
+			if !verifyEnabled {
+				// Fail closed: never deliver member call signaling/grants without a room verifier.
+				continue
 			}
-			out, done := verifiedTenant[c.tenantID]
-			if !done {
-				vgen, active, err := h.verifyRoomMembership(ctx, c.tenantID, ev.RoomID, membershipGen, []string{c.userID})
-				out = callVerifyOutcome{
-					verifiedGen: vgen,
-					active:      active[c.userID],
-					notFound:    errors.Is(err, store.ErrNotFound),
-					err:         err,
+			if membershipGen <= 0 || c.getRoomGen(ev.RoomID) < membershipGen {
+				if verifiedTenant == nil {
+					verifiedTenant = make(map[string]callVerifyOutcome, 1)
 				}
-				verifiedTenant[c.tenantID] = out
+				out, done := verifiedTenant[c.tenantID]
+				if !done {
+					vgen, active, err := h.verifyRoomMembership(ctx, c.tenantID, ev.RoomID, membershipGen, []string{c.userID})
+					out = callVerifyOutcome{
+						verifiedGen: vgen,
+						active:      active[c.userID],
+						notFound:    errors.Is(err, store.ErrNotFound),
+						err:         err,
+					}
+					verifiedTenant[c.tenantID] = out
+				}
+				if out.notFound || (out.err == nil && !out.active) {
+					h.unsubscribeClientFromRoom(c, ev.RoomID)
+					c.kick(websocket.StatusPolicyViolation, "removed from room")
+					continue
+				}
+				if out.err != nil {
+					c.kick(websocket.StatusTryAgainLater, "membership verification failed")
+					continue
+				}
+				if membershipGen > 0 && out.verifiedGen < membershipGen {
+					c.kick(websocket.StatusTryAgainLater, "membership verification stale")
+					continue
+				}
+				if !c.hasRoom(ev.RoomID) {
+					continue
+				}
+				advanceGen = out.verifiedGen
 			}
-			if out.notFound || (out.err == nil && !out.active) {
-				h.unsubscribeClientFromRoom(c, ev.RoomID)
-				continue
-			}
-			if out.err != nil {
-				c.kick(websocket.StatusTryAgainLater, "membership verification failed")
-				continue
-			}
-			if membershipGen > 0 && out.verifiedGen < membershipGen {
-				c.kick(websocket.StatusTryAgainLater, "membership verification stale")
-				continue
-			}
-			if !c.hasRoom(ev.RoomID) {
-				continue
-			}
-			advanceGen = out.verifiedGen
 		}
 		if raw == nil {
 			var err error

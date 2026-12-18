@@ -324,6 +324,13 @@ func TestHubOffloadedDispatchDoesNotStallFanout(t *testing.T) {
 		t.Parallel()
 		hub := NewHub(NewMemoryBus())
 		hub.EnableRoomCalls(nil)
+		hub.SetRoomMemberVerifier(func(_ context.Context, _, _ string, userIDs []string) (int64, map[string]bool, error) {
+			active := make(map[string]bool, len(userIDs))
+			for _, uid := range userIDs {
+				active[uid] = true
+			}
+			return 1, active, nil
+		})
 
 		checkEntered := make(chan struct{}, 2)
 		checkRelease := make(chan struct{})
@@ -662,6 +669,13 @@ func TestHubAsyncQueueOverflowDisconnectsAndRecovers(t *testing.T) {
 		hub := NewHub(NewMemoryBus())
 		defer hub.Close()
 		hub.EnableRoomCalls(nil)
+		hub.SetRoomMemberVerifier(func(_ context.Context, _, _ string, userIDs []string) (int64, map[string]bool, error) {
+			active := make(map[string]bool, len(userIDs))
+			for _, uid := range userIDs {
+				active[uid] = true
+			}
+			return 1, active, nil
+		})
 
 		var blockFirst atomic.Bool
 		blockFirst.Store(true)
@@ -1663,39 +1677,35 @@ func TestHubDirectCallSignalAndMigrateEnforceFenceAndGuestRevocation(t *testing.
 			}
 			guestRevoked.Store(true)
 
-			// Dispatch both stale-gen and zero-gen events to alice; neither may be delivered and alice must be evicted from byRoom[rm.ID].
+			// Case 1: Stale-gen direct call event -> delivers nothing and closes alice's socket with 1008.
 			hub.Dispatch(Event{MembershipGen: changes[0].MembershipGen, Type: evType, RoomID: rm.ID, UserID: "u_sc_alice", Data: MustMarshalData(map[string]string{"secret": "stale"})})
-			hub.Dispatch(Event{MembershipGen: 0, Type: evType, RoomID: rm.ID, UserID: "u_sc_alice", Data: MustMarshalData(map[string]string{"secret": "zero"})})
-			// Also test SendToUserLocal path directly.
-			hub.SendToUserLocal("u_sc_alice", Event{MembershipGen: 0, Type: evType, RoomID: rm.ID, UserID: "u_sc_alice", Data: MustMarshalData(map[string]string{"secret": "local"})})
-
-			// Wait for the async call worker to evict alice from byRoom[rm.ID].
-			evicted := false
-			deadline := time.Now().Add(2 * time.Second)
-			for time.Now().Before(deadline) {
-				found := false
-				hub.mu.RLock()
-				for c := range hub.byRoom[rm.ID] {
-					if c.userID == "u_sc_alice" {
-						found = true
-						break
-					}
-				}
-				hub.mu.RUnlock()
-				if !found {
-					evicted = true
-					break
-				}
-				time.Sleep(5 * time.Millisecond)
+			actx, acancel := context.WithTimeout(ctx, 2*time.Second)
+			_, aframe, aerr := alice.Read(actx)
+			acancel()
+			if aerr == nil {
+				t.Fatalf("removed member received direct %s at stale gen: %s", evType, aframe)
 			}
-			if !evicted {
-				t.Fatal("alice remained subscribed to byRoom after fenced direct call event")
+			if got := websocket.CloseStatus(aerr); got != websocket.StatusPolicyViolation {
+				t.Fatalf("removed member direct stale-gen close = %v, want 1008", got)
 			}
 
-			// Sentinel on other room (sent AFTER eviction) proves alice received none of the call events.
-			hub.Dispatch(Event{MembershipGen: 1, Type: EventMessageNew, RoomID: other.ID, Seq: 55})
-			if ev := readEvent(t, alice); ev.RoomID != other.ID || ev.Seq != 55 {
-				t.Fatalf("alice received %+v after removal, want ONLY other room sentinel", ev)
+			// Case 2: Zero-gen direct call event (via SendToUserLocal) -> delivers nothing and closes bob's socket with 1008.
+			bob := dialTestWS(t, wsURL+"?u=u_sc_bob")
+			if ev := readEvent(t, bob); ev.Type != EventHello {
+				t.Fatalf("bob hello = %+v", ev)
+			}
+			if _, err := st.Chat().RemoveRoomMemberWithBots(ctx, store.DefaultTenantID, rm.ID, "u_sc_bob"); err != nil {
+				t.Fatal(err)
+			}
+			hub.SendToUserLocal("u_sc_bob", Event{MembershipGen: 0, Type: evType, RoomID: rm.ID, UserID: "u_sc_bob", Data: MustMarshalData(map[string]string{"secret": "zero-local"})})
+			bctx, bcancel := context.WithTimeout(ctx, 2*time.Second)
+			_, bframe, berr := bob.Read(bctx)
+			bcancel()
+			if berr == nil {
+				t.Fatalf("removed member received direct %s at MembershipGen==0: %s", evType, bframe)
+			}
+			if got := websocket.CloseStatus(berr); got != websocket.StatusPolicyViolation {
+				t.Fatalf("removed member direct zero-gen close = %v, want 1008", got)
 			}
 
 			// Revoked guest receives nothing and closes with 1008.
@@ -1772,5 +1782,82 @@ func TestHubUnverifiedAddedHintFailsClosedWithoutVerifier(t *testing.T) {
 	hub.Dispatch(Event{MembershipGen: 1, Type: EventMessageNew, RoomID: "rm_other", Seq: 42})
 	if ev := readEvent(t, bob); ev.RoomID != "rm_other" || ev.Seq != 42 {
 		t.Fatalf("bob received %+v, want ONLY rm_other sentinel", ev)
+	}
+}
+
+// Verify both call.signal and call.migrate fail closed for member sockets when no room
+// verifier is configured (across both room_calls and direct_chat delivery paths).
+func TestHubDirectCallFailsClosedWithoutRoomVerifier(t *testing.T) {
+	t.Parallel()
+
+	for _, evType := range []string{EventCallSignal, EventCallMigrate} {
+		t.Run("room_calls_"+evType, func(t *testing.T) {
+			t.Parallel()
+			hub := NewHub(NewMemoryBus())
+			defer hub.Close()
+			hub.EnableRoomCalls(nil)
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					return
+				}
+				hub.ServeRoomCallConn(r.Context(), conn, "default", "alice", "sess_a", "rm_noverify")
+			}))
+			defer srv.Close()
+
+			alice := dialTestWS(t, "ws"+strings.TrimPrefix(srv.URL, "http"))
+			if ev := readEvent(t, alice); ev.Type != EventHello {
+				t.Fatalf("hello = %+v", ev)
+			}
+
+			hub.Dispatch(Event{MembershipGen: 1, Type: evType, RoomID: "rm_noverify", UserID: "alice", SessionHash: "sess_a", Data: MustMarshalData(map[string]string{"secret": "blocked"})})
+			hub.Dispatch(Event{MembershipGen: 0, Type: evType, RoomID: "rm_noverify", UserID: "alice", SessionHash: "sess_a", Data: MustMarshalData(map[string]string{"secret": "blocked0"})})
+
+			// Synchronize via ping/pong after the room call shard has drained: alice must see ONLY pong.
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			// Wait briefly for the async shard task to run before writing ping.
+			time.Sleep(30 * time.Millisecond)
+			if err := alice.Write(ctx, websocket.MessageText, []byte(`{"t":"ping"}`)); err != nil {
+				t.Fatalf("ping write: %v", err)
+			}
+			if ev := readEvent(t, alice); ev.Type != EventPong {
+				t.Fatalf("expected pong (no unverified %s), got %+v", evType, ev)
+			}
+		})
+
+		t.Run("direct_chat_"+evType, func(t *testing.T) {
+			t.Parallel()
+			hub := NewHub(NewMemoryBus())
+			defer hub.Close()
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					return
+				}
+				hub.ServeConn(r.Context(), conn, "default", "alice", "sess_a", []string{"rm_noverify"})
+			}))
+			defer srv.Close()
+
+			alice := dialTestWS(t, "ws"+strings.TrimPrefix(srv.URL, "http"))
+			if ev := readEvent(t, alice); ev.Type != EventHello {
+				t.Fatalf("hello = %+v", ev)
+			}
+
+			hub.Dispatch(Event{MembershipGen: 1, Type: evType, RoomID: "rm_noverify", UserID: "alice", Data: MustMarshalData(map[string]string{"secret": "blocked"})})
+			hub.SendToUserLocal("alice", Event{MembershipGen: 1, Type: evType, RoomID: "rm_noverify", UserID: "alice", Data: MustMarshalData(map[string]string{"secret": "blocked-local"})})
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			time.Sleep(30 * time.Millisecond)
+			if err := alice.Write(ctx, websocket.MessageText, []byte(`{"t":"ping"}`)); err != nil {
+				t.Fatalf("ping write: %v", err)
+			}
+			if ev := readEvent(t, alice); ev.Type != EventPong {
+				t.Fatalf("expected pong (no unverified %s), got %+v", evType, ev)
+			}
+		})
 	}
 }
