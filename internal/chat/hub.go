@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"math/rand/v2"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/store"
@@ -18,13 +20,34 @@ const (
 	clientMaxReadBytes          = 64 << 10 // 64 KiB max inbound control frame (WebRTC SDP + ICE)
 	clientWriteTimeout          = 10 * time.Second
 	clientPingInterval          = 25 * time.Second
-	defaultResyncInterval       = 25 * time.Second
+	defaultResyncInterval       = 10 * time.Second
+	defaultResyncSweepTimeout   = 8 * time.Second
+	defaultMaxResyncAge         = 25 * time.Second
 	resyncSweepWorkers          = 8
 	resyncBatchSize             = 500
+	resyncMaxQueuedJobs         = 64
 	typingMinInterval           = 2 * time.Second
 	asyncDispatchWorkers        = 16
 	asyncDispatchQueuePerWorker = 512
+	asyncDispatchMaxPerKey      = 32
+	defaultCallFrameRateBurst   = 60.0
+	defaultCallFrameRatePerSec  = 20.0
 )
+
+type memberEventWatermark struct {
+	gen     int64
+	removed bool
+}
+
+type asyncTask struct {
+	key string
+	fn  func(context.Context)
+}
+
+type callTokenBucket struct {
+	tokens float64
+	last   time.Time
+}
 
 // CallFrameHandler handles inbound WebRTC signaling and call control frames from WS clients.
 type CallFrameHandler func(ctx context.Context, userID string, isGuest bool, frame ClientFrame)
@@ -36,10 +59,11 @@ type DisconnectHandler func(userID string, isGuest bool, remainingConns int)
 type Hub struct {
 	bus EventBus
 
-	mu      sync.RWMutex
-	clients map[*Client]struct{}
-	byUser  map[string]map[*Client]struct{}
-	byRoom  map[string]map[*Client]struct{}
+	mu               sync.RWMutex
+	clients          map[*Client]struct{}
+	byUser           map[string]map[*Client]struct{}
+	byRoom           map[string]map[*Client]struct{}
+	memberWatermarks map[string]map[string]memberEventWatermark // userID -> roomID -> latest applied event
 
 	// sessionValid, when set, is re-checked periodically in a background sweep so a socket
 	// never outlives its session, whichever path revoked or expired it. An error skips that tick.
@@ -52,9 +76,12 @@ type Hub struct {
 	userRevoked       func(userID string)
 	// guestValid, when set, reports whether a guest still holds a lobby session. It is checked
 	// when the socket registers and periodically in the background sweep.
-	guestValid     func(guestID string) bool
-	pingInterval   time.Duration
-	resyncInterval time.Duration
+	guestValid         func(guestID string) bool
+	pingInterval       time.Duration
+	resyncInterval     time.Duration
+	resyncSweepTimeout time.Duration
+	maxResyncAge       time.Duration
+	maxResyncJobs      int
 
 	// guestFloor reports an admitted guest's history floor; messageSeq reads the seq of a
 	// message an event names without one. A guest socket sees only events above its floor.
@@ -69,6 +96,7 @@ type Hub struct {
 	roomGenSource        func(ctx context.Context, tenantID, userID string) (map[string]int64, error)
 	batchRoomGenSource   func(ctx context.Context, tenantID string, userIDs []string) (map[string]map[string]int64, error)
 	roomMemberVerifier   func(ctx context.Context, tenantID, roomID string, userIDs []string) (int64, map[string]bool, error)
+	roomGenLookup        func(ctx context.Context, roomID string) (int64, error)
 	roomCalls            bool
 	roomCallDisconnected func(userID, roomID, sessionHash string)
 
@@ -76,18 +104,28 @@ type Hub struct {
 	sweepStarted bool
 	sweepClosed  bool
 	sweepStop    chan struct{}
-	sweepDone    chan struct{}
+	sweepWG      sync.WaitGroup
 
 	// Sharded bounded worker pool for Dispatch work that may hit the store
-	// (guest message-seq/floor lookups and room-call session checks), keeping
+	// (stale membership checks, guest delivery, and room-call session checks), keeping
 	// the single-threaded EventBus reader non-blocking while preserving per-key order.
-	asyncMu      sync.Mutex
-	asyncStarted bool
-	asyncClosed  bool
-	asyncCtx     context.Context
-	asyncCancel  context.CancelFunc
-	asyncQueues  []chan func(context.Context)
-	asyncWG      sync.WaitGroup
+	// asyncKeyQueued isolates noisy rooms/principals so one key cannot fill a shared shard.
+	asyncMu        sync.Mutex
+	asyncStarted   bool
+	asyncClosed    bool
+	asyncCtx       context.Context
+	asyncCancel    context.CancelFunc
+	asyncQueues    []chan asyncTask
+	asyncKeyQueued map[string]int
+	asyncMaxPerKey int
+	asyncWG        sync.WaitGroup
+
+	// Frame-boundary token-bucket rate limiter for inbound WebSocket call.* frames,
+	// keyed by (userID, roomID) and cleaned up when the user's last socket unregisters.
+	callRateMu     sync.Mutex
+	callRates      map[string]*callTokenBucket
+	callFrameBurst float64
+	callFrameRate  float64
 }
 
 // Client represents one authenticated WebSocket connection (member or confined guest).
@@ -106,6 +144,9 @@ type Client struct {
 	// memberEvents counts membership events applied to this client, under hub.mu, so a
 	// resync that raced one discards its now-stale list.
 	memberEvents uint64
+	// lastRoomSyncAt tracks UnixNano of the last completed primary room reconciliation
+	// (or registration) so sockets never silently outlive the reconciliation deadline.
+	lastRoomSyncAt atomic.Int64
 
 	floorMu sync.Mutex // guards the guest's cached admission floor
 	floor   int64
@@ -129,10 +170,13 @@ func NewHub(bus EventBus) *Hub {
 		bus = NewMemoryBus()
 	}
 	h := &Hub{
-		bus:     bus,
-		clients: make(map[*Client]struct{}),
-		byUser:  make(map[string]map[*Client]struct{}),
-		byRoom:  make(map[string]map[*Client]struct{}),
+		bus:              bus,
+		clients:          make(map[*Client]struct{}),
+		byUser:           make(map[string]map[*Client]struct{}),
+		byRoom:           make(map[string]map[*Client]struct{}),
+		memberWatermarks: make(map[string]map[string]memberEventWatermark),
+		asyncKeyQueued:   make(map[string]int),
+		callRates:        make(map[string]*callTokenBucket),
 
 		pingInterval: clientPingInterval,
 	}
@@ -217,9 +261,28 @@ func (h *Hub) SetBatchRoomGenSource(fn func(ctx context.Context, tenantID string
 }
 
 // SetRoomMemberVerifier registers the batched primary verifier invoked when an incoming room
-// event carries a newer MembershipGen than a subscribed client has verified.
+// event carries a newer (or unstamped zero) MembershipGen than a subscribed client has verified.
 func (h *Hub) SetRoomMemberVerifier(fn func(ctx context.Context, tenantID, roomID string, userIDs []string) (int64, map[string]bool, error)) {
 	h.roomMemberVerifier = fn
+}
+
+// SetRoomGenLookup registers the primary lookup used to stamp live MembershipGen on room events
+// whose publisher did not already capture a generation from a primary write transaction.
+// SetPingIntervalForTest overrides the session-sweep / ping interval in tests. Call before serving.
+func (h *Hub) SetPingIntervalForTest(d time.Duration) {
+	h.pingInterval = d
+}
+
+func (h *Hub) SetRoomGenLookup(fn func(ctx context.Context, roomID string) (int64, error)) {
+	h.roomGenLookup = fn
+}
+
+func (h *Hub) hasRoomVerifier() bool {
+	return h.roomMemberVerifier != nil || h.roomGenSource != nil || h.roomSource != nil
+}
+
+func (h *Hub) hasRoomResyncSource() bool {
+	return h.batchRoomGenSource != nil || h.roomGenSource != nil || h.roomSource != nil
 }
 
 // Run starts consuming events from the EventBus and dispatching them until ctx is canceled.
@@ -248,9 +311,22 @@ func (h *Hub) WaitReady(ctx context.Context) error {
 }
 
 // PublishRoom emits a room-scoped event onto the bus (all pods). It clears UserID, which
-// names a recipient (see Event), so a room event always reaches the whole room.
+// names a recipient (see Event), so a room event always reaches the whole room. When
+// MembershipGen is unset and a primary lookup is configured, it stamps the live primary
+// rooms.membership_gen so remote replicas can fence delivery without relying on cached state.
 func (h *Hub) PublishRoom(ctx context.Context, roomID string, ev Event) error {
 	ev.UserID = ""
+	if ev.MembershipGen <= 0 && h.roomGenLookup != nil && roomID != "" {
+		lctx := ctx
+		if lctx == nil {
+			lctx = context.Background()
+		}
+		lctx, cancel := context.WithTimeout(lctx, 2*time.Second)
+		if gen, err := h.roomGenLookup(lctx, roomID); err == nil && gen > 0 {
+			ev.MembershipGen = gen
+		}
+		cancel()
+	}
 	return h.bus.PublishRoom(ctx, roomID, ev)
 }
 
@@ -333,18 +409,32 @@ func shardIndex(key string, n int) int {
 	return int(h % uint64(n))
 }
 
+func (h *Hub) effectiveAsyncMaxPerKey() int {
+	if h.asyncMaxPerKey > 0 {
+		return h.asyncMaxPerKey
+	}
+	return asyncDispatchMaxPerKey
+}
+
 func (h *Hub) enqueueAsync(key string, fn func(context.Context)) bool {
 	h.asyncMu.Lock()
 	if h.asyncClosed {
 		h.asyncMu.Unlock()
 		return false
 	}
+	if h.asyncKeyQueued == nil {
+		h.asyncKeyQueued = make(map[string]int)
+	}
+	if h.asyncKeyQueued[key] >= h.effectiveAsyncMaxPerKey() {
+		h.asyncMu.Unlock()
+		return false
+	}
 	if !h.asyncStarted {
 		h.asyncStarted = true
 		h.asyncCtx, h.asyncCancel = context.WithCancel(context.Background())
-		h.asyncQueues = make([]chan func(context.Context), asyncDispatchWorkers)
+		h.asyncQueues = make([]chan asyncTask, asyncDispatchWorkers)
 		for i := range h.asyncQueues {
-			q := make(chan func(context.Context), asyncDispatchQueuePerWorker)
+			q := make(chan asyncTask, asyncDispatchQueuePerWorker)
 			h.asyncQueues[i] = q
 			h.asyncWG.Add(1)
 			go h.runAsyncWorker(q, h.asyncCtx)
@@ -352,7 +442,8 @@ func (h *Hub) enqueueAsync(key string, fn func(context.Context)) bool {
 	}
 	q := h.asyncQueues[shardIndex(key, len(h.asyncQueues))]
 	select {
-	case q <- fn:
+	case q <- asyncTask{key: key, fn: fn}:
+		h.asyncKeyQueued[key]++
 		h.asyncMu.Unlock()
 		return true
 	default:
@@ -361,14 +452,55 @@ func (h *Hub) enqueueAsync(key string, fn func(context.Context)) bool {
 	}
 }
 
-func (h *Hub) runAsyncWorker(q <-chan func(context.Context), ctx context.Context) {
+func (h *Hub) runAsyncWorker(q <-chan asyncTask, ctx context.Context) {
 	defer h.asyncWG.Done()
-	for fn := range q {
-		if ctx.Err() != nil {
-			continue
-		}
-		fn(ctx)
+	for task := range q {
+		func() {
+			defer func() {
+				h.asyncMu.Lock()
+				if n := h.asyncKeyQueued[task.key] - 1; n <= 0 {
+					delete(h.asyncKeyQueued, task.key)
+				} else {
+					h.asyncKeyQueued[task.key] = n
+				}
+				h.asyncMu.Unlock()
+			}()
+			if ctx.Err() != nil {
+				return
+			}
+			task.fn(ctx)
+		}()
 	}
+}
+
+func (h *Hub) allowCallFrame(userID, roomID string, now time.Time) bool {
+	burst := h.callFrameBurst
+	if burst <= 0 {
+		burst = defaultCallFrameRateBurst
+	}
+	rate := h.callFrameRate
+	if rate <= 0 {
+		rate = defaultCallFrameRatePerSec
+	}
+	key := userID + "\x00" + roomID
+	h.callRateMu.Lock()
+	defer h.callRateMu.Unlock()
+	if h.callRates == nil {
+		h.callRates = make(map[string]*callTokenBucket)
+	}
+	b := h.callRates[key]
+	if b == nil {
+		b = &callTokenBucket{tokens: burst, last: now}
+		h.callRates[key] = b
+	} else if elapsed := now.Sub(b.last).Seconds(); elapsed > 0 {
+		b.tokens = min(burst, b.tokens+elapsed*rate)
+		b.last = now
+	}
+	if b.tokens < 1.0 {
+		return false
+	}
+	b.tokens -= 1.0
+	return true
 }
 
 func (h *Hub) stopAsync() {
@@ -486,12 +618,11 @@ func (h *Hub) Dispatch(ev Event) {
 		if len(ev.Data) > 0 && json.Unmarshal(ev.Data, &delta) == nil && delta.UserID != "" && ev.RoomID != "" {
 			switch delta.Action {
 			case "added":
-				h.subscribeUserToRoom(delta.UserID, ev.RoomID, membershipGen)
-				h.broadcastRoom(ev, membershipGen, false, "")
+				h.handleRoomMemberAdded(ev, delta.UserID, membershipGen)
 				return
 			case "removed":
 				h.broadcastRoom(ev, membershipGen, false, delta.UserID)
-				h.unsubscribeUserFromRoom(delta.UserID, ev.RoomID)
+				h.unsubscribeUserFromRoomAt(delta.UserID, ev.RoomID, membershipGen)
 				return
 			}
 		}
@@ -516,6 +647,87 @@ func (h *Hub) Dispatch(ev Event) {
 	}
 }
 
+func (h *Hub) handleRoomMemberAdded(ev Event, userID string, membershipGen int64) {
+	// Reject delayed adds whose generation is at or behind a recorded removal for this (user, room).
+	h.mu.RLock()
+	staleAdd := false
+	if wm := h.memberWatermarks[userID]; wm != nil {
+		if w, ok := wm[ev.RoomID]; ok && w.removed && (w.gen > 0 && membershipGen <= w.gen || (w.gen == 0 && membershipGen == 0 && h.hasRoomVerifier())) {
+			staleAdd = true
+		}
+	}
+	h.mu.RUnlock()
+	if staleAdd {
+		return
+	}
+
+	if !h.hasRoomVerifier() {
+		h.subscribeUserToRoomChecked(userID, ev.RoomID, membershipGen)
+		h.broadcastRoom(ev, membershipGen, false, "")
+		return
+	}
+
+	// Treat bus 'added' notifications as hints: broadcast to currently verified room members,
+	// and verify the added user's live primary membership on the room's sharded worker before
+	// subscribing their local sockets.
+	h.broadcastRoom(ev, membershipGen, false, "")
+
+	h.mu.RLock()
+	var candidates []*Client
+	for c := range h.byUser[userID] {
+		if c.isGuest {
+			continue
+		}
+		if c.callRoomID != "" && c.callRoomID != ev.RoomID {
+			continue
+		}
+		if c.hasRoom(ev.RoomID) {
+			continue
+		}
+		candidates = append(candidates, c)
+	}
+	h.mu.RUnlock()
+	if len(candidates) == 0 {
+		return
+	}
+
+	if !h.enqueueAsync("room:"+ev.RoomID, func(ctx context.Context) {
+		byTenant := make(map[string][]*Client)
+		for _, c := range candidates {
+			byTenant[c.tenantID] = append(byTenant[c.tenantID], c)
+		}
+		var raw []byte
+		for tenantID, group := range byTenant {
+			vctx, vcancel := context.WithTimeout(ctx, clientWriteTimeout)
+			verifiedGen, active, err := h.verifyRoomMembership(vctx, tenantID, ev.RoomID, membershipGen, []string{userID})
+			vcancel()
+			if errors.Is(err, store.ErrNotFound) || (err == nil && !active[userID]) {
+				h.unsubscribeUserFromRoomAt(userID, ev.RoomID, max(verifiedGen, membershipGen))
+				continue
+			}
+			if err != nil {
+				// Fail closed: do not subscribe when primary membership cannot be confirmed.
+				continue
+			}
+			if membershipGen > 0 && verifiedGen < membershipGen {
+				continue
+			}
+			if raw == nil {
+				b, merr := json.Marshal(ev)
+				if merr != nil {
+					return
+				}
+				raw = b
+			}
+			h.subscribeVerifiedClientsToRoom(userID, ev.RoomID, verifiedGen, group, raw)
+		}
+	}) {
+		for _, c := range candidates {
+			c.kick(websocket.StatusTryAgainLater, "membership verification overloaded")
+		}
+	}
+}
+
 func (h *Hub) broadcastRoom(ev Event, membershipGen int64, includeRoomCalls bool, exemptRemovedUser string) {
 	h.mu.RLock()
 	targets := copyClients(h.byRoom[ev.RoomID])
@@ -524,6 +736,7 @@ func (h *Hub) broadcastRoom(ev Event, membershipGen int64, includeRoomCalls bool
 		return
 	}
 
+	verifyEnabled := h.hasRoomVerifier()
 	var raw []byte
 	marshalOnce := func() ([]byte, bool) {
 		if raw != nil {
@@ -544,7 +757,11 @@ func (h *Hub) broadcastRoom(ev Event, membershipGen int64, includeRoomCalls bool
 			if !includeRoomCalls || c.callRoomID != ev.RoomID {
 				continue
 			}
-			if !c.isGuest && membershipGen > 0 && c.userID != exemptRemovedUser && c.getRoomGen(ev.RoomID) < membershipGen {
+			if c.isGuest {
+				guests = append(guests, c)
+				continue
+			}
+			if verifyEnabled && c.userID != exemptRemovedUser && (membershipGen <= 0 || c.getRoomGen(ev.RoomID) < membershipGen) {
 				stale = append(stale, c)
 				continue
 			}
@@ -557,7 +774,7 @@ func (h *Hub) broadcastRoom(ev Event, membershipGen int64, includeRoomCalls bool
 			guests = append(guests, c)
 			continue
 		}
-		if membershipGen > 0 && c.userID != exemptRemovedUser && c.getRoomGen(ev.RoomID) < membershipGen {
+		if verifyEnabled && c.userID != exemptRemovedUser && (membershipGen <= 0 || c.getRoomGen(ev.RoomID) < membershipGen) {
 			stale = append(stale, c)
 			continue
 		}
@@ -570,8 +787,8 @@ func (h *Hub) broadcastRoom(ev Event, membershipGen int64, includeRoomCalls bool
 	}
 	// Offload stale membership verification and guest room delivery to a room-sharded worker
 	// so DB lookups never stall the single-threaded EventBus reader, while preserving strict
-	// per-room event ordering. If the shard queue is saturated, fail closed by closing
-	// affected sockets with 1013 Try Again Later so they reconnect and resync.
+	// per-room event ordering. If the shard or per-key queue is saturated, fail closed by
+	// closing only the affected sockets with 1013 Try Again Later so they reconnect and resync.
 	gated := ev.Type == EventMessageNew || ev.Type == EventMessageEdit || ev.Type == EventMessageDelete || ev.Type == EventReactionSet
 	preMarshaled := raw
 	if !h.enqueueAsync("room:"+ev.RoomID, func(ctx context.Context) {
@@ -582,10 +799,29 @@ func (h *Hub) broadcastRoom(ev Event, membershipGen int64, includeRoomCalls bool
 		if len(guests) == 0 {
 			return
 		}
+		var guestOK map[string]bool
+		if h.guestValid != nil {
+			guestOK = make(map[string]bool, len(guests))
+		}
 		var seq int64
 		seqLoaded := false
 		for _, c := range guests {
-			if gated {
+			if !c.hasRoom(ev.RoomID) {
+				continue
+			}
+			if h.guestValid != nil {
+				valid, checked := guestOK[c.userID]
+				if !checked {
+					valid = h.guestValid(c.userID)
+					guestOK[c.userID] = valid
+				}
+				if !valid {
+					h.unsubscribeClientFromRoom(c, ev.RoomID)
+					c.kick(websocket.StatusPolicyViolation, "guest session ended")
+					continue
+				}
+			}
+			if c.callRoomID == "" && gated {
 				if !seqLoaded {
 					seq, seqLoaded = h.eventSeq(ctx, c.tenantID, ev), true
 				}
@@ -630,8 +866,9 @@ func (h *Hub) deliverStaleRoomClients(ctx context.Context, ev Event, membershipG
 		if !c.hasRoom(ev.RoomID) {
 			continue
 		}
-		// An earlier queued task on this same room shard may have already verified c.
-		if c.getRoomGen(ev.RoomID) >= membershipGen {
+		// An earlier queued task on this same room shard may have already verified c at >= membershipGen.
+		// Never skip verification when membershipGen <= 0 (unstamped events always fail closed).
+		if membershipGen > 0 && c.getRoomGen(ev.RoomID) >= membershipGen {
 			if b, ok := marshal(); ok {
 				c.enqueue(b)
 			}
@@ -679,7 +916,7 @@ func (h *Hub) deliverStaleRoomClients(ctx context.Context, ev Event, membershipG
 				}
 				continue
 			}
-			if verifiedGen < membershipGen {
+			if membershipGen > 0 && verifiedGen < membershipGen {
 				c.kick(websocket.StatusTryAgainLater, "membership verification stale")
 				continue
 			}
@@ -690,7 +927,9 @@ func (h *Hub) deliverStaleRoomClients(ctx context.Context, ev Event, membershipG
 				// Enqueue before advancing roomGen so any concurrent fast-path Dispatch
 				// cannot observe roomGen >= membershipGen before this frame is queued.
 				c.enqueue(b)
-				c.setRoomGen(ev.RoomID, verifiedGen)
+				if verifiedGen > 0 {
+					c.setRoomGen(ev.RoomID, verifiedGen)
+				}
 			}
 		}
 	}
@@ -887,6 +1126,7 @@ func (h *Hub) unregister(c *Client) {
 		remaining = len(set)
 		if remaining == 0 {
 			delete(h.byUser, c.userID)
+			delete(h.memberWatermarks, c.userID)
 		}
 	}
 
@@ -910,12 +1150,40 @@ func (h *Hub) unregister(c *Client) {
 	}
 	hook := h.disconnectHook
 	h.mu.Unlock()
+	if remaining == 0 {
+		prefix := c.userID + "\x00"
+		h.callRateMu.Lock()
+		for k := range h.callRates {
+			if strings.HasPrefix(k, prefix) {
+				delete(h.callRates, k)
+			}
+		}
+		h.callRateMu.Unlock()
+	}
 	if c.callRoomID != "" && remainingCalls == 0 && h.roomCallDisconnected != nil {
 		h.roomCallDisconnected(c.userID, c.callRoomID, c.sessionHash)
 	}
 
 	if hook != nil {
 		hook(c.userID, c.isGuest, remaining)
+	}
+}
+
+func (h *Hub) recordMemberWatermarkLocked(userID, roomID string, gen int64, removed bool) {
+	if len(h.byUser[userID]) == 0 {
+		return
+	}
+	if h.memberWatermarks == nil {
+		h.memberWatermarks = make(map[string]map[string]memberEventWatermark)
+	}
+	wm := h.memberWatermarks[userID]
+	if wm == nil {
+		wm = make(map[string]memberEventWatermark)
+		h.memberWatermarks[userID] = wm
+	}
+	cur, exists := wm[roomID]
+	if !exists || gen > cur.gen || (gen == cur.gen && removed && !cur.removed) {
+		wm[roomID] = memberEventWatermark{gen: max(cur.gen, gen), removed: removed}
 	}
 }
 
@@ -948,12 +1216,101 @@ func (h *Hub) subscribeUserToRoom(userID, roomID string, gen int64) {
 		c.roomsMu.Unlock()
 		h.byRoom[roomID][c] = struct{}{}
 	}
+	h.recordMemberWatermarkLocked(userID, roomID, gen, false)
 }
 
-func (h *Hub) unsubscribeUserFromRoom(userID, roomID string) {
+func (h *Hub) subscribeUserToRoomChecked(userID, roomID string, gen int64) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
+	if wm := h.memberWatermarks[userID]; wm != nil {
+		if w, ok := wm[roomID]; ok && w.removed && w.gen > 0 && gen <= w.gen {
+			return false
+		}
+	}
+	set := h.byUser[userID]
+	if len(set) == 0 {
+		return false
+	}
+	if h.byRoom[roomID] == nil {
+		h.byRoom[roomID] = make(map[*Client]struct{})
+	}
+	for c := range set {
+		if c.callRoomID != "" && c.callRoomID != roomID {
+			continue
+		}
+		c.memberEvents++
+		c.roomsMu.Lock()
+		c.rooms[roomID] = struct{}{}
+		if gen > 0 {
+			if c.roomGen == nil {
+				c.roomGen = make(map[string]int64)
+			}
+			if gen > c.roomGen[roomID] {
+				c.roomGen[roomID] = gen
+			}
+		}
+		c.roomsMu.Unlock()
+		h.byRoom[roomID][c] = struct{}{}
+	}
+	h.recordMemberWatermarkLocked(userID, roomID, gen, false)
+	return true
+}
+
+func (h *Hub) subscribeVerifiedClientsToRoom(userID, roomID string, verifiedGen int64, clients []*Client, raw []byte) {
+	h.mu.Lock()
+	if wm := h.memberWatermarks[userID]; wm != nil {
+		if w, ok := wm[roomID]; ok && w.removed && (w.gen > 0 && verifiedGen <= w.gen || (w.gen == 0 && verifiedGen == 0)) {
+			h.mu.Unlock()
+			return
+		}
+	}
+	var delivered []*Client
+	for _, c := range clients {
+		if _, live := h.clients[c]; !live {
+			continue
+		}
+		if c.callRoomID != "" && c.callRoomID != roomID {
+			continue
+		}
+		c.memberEvents++
+		c.roomsMu.Lock()
+		_, already := c.rooms[roomID]
+		c.rooms[roomID] = struct{}{}
+		if verifiedGen > 0 {
+			if c.roomGen == nil {
+				c.roomGen = make(map[string]int64)
+			}
+			if verifiedGen > c.roomGen[roomID] {
+				c.roomGen[roomID] = verifiedGen
+			}
+		}
+		c.roomsMu.Unlock()
+		if h.byRoom[roomID] == nil {
+			h.byRoom[roomID] = make(map[*Client]struct{})
+		}
+		h.byRoom[roomID][c] = struct{}{}
+		if !already {
+			delivered = append(delivered, c)
+		}
+	}
+	h.recordMemberWatermarkLocked(userID, roomID, verifiedGen, false)
+	h.mu.Unlock()
+
+	for _, c := range delivered {
+		c.enqueue(raw)
+	}
+}
+
+func (h *Hub) unsubscribeUserFromRoom(userID, roomID string) {
+	h.unsubscribeUserFromRoomAt(userID, roomID, 0)
+}
+
+func (h *Hub) unsubscribeUserFromRoomAt(userID, roomID string, gen int64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.recordMemberWatermarkLocked(userID, roomID, gen, true)
 	set := h.byUser[userID]
 	roomSet := h.byRoom[roomID]
 	for c := range set {
@@ -1042,6 +1399,7 @@ func (h *Hub) applyResyncResult(c *Client, seen uint64, want map[string]int64, h
 		return false
 	}
 	if unchanged {
+		c.lastRoomSyncAt.Store(time.Now().UnixNano())
 		return true
 	}
 
@@ -1084,6 +1442,7 @@ func (h *Hub) applyResyncResult(c *Client, seen uint64, want map[string]int64, h
 	callRemoved := c.callRoomID != "" && func() bool { _, ok := want[c.callRoomID]; return !ok }()
 	c.roomsMu.Unlock()
 	h.mu.Unlock()
+	c.lastRoomSyncAt.Store(time.Now().UnixNano())
 	if callRemoved {
 		c.kick(websocket.StatusPolicyViolation, "removed from room")
 	}
@@ -1154,9 +1513,38 @@ func (h *Hub) effectiveResyncInterval() time.Duration {
 	return defaultResyncInterval
 }
 
+func (h *Hub) effectiveMaxResyncAge() time.Duration {
+	if h.maxResyncAge > 0 {
+		return h.maxResyncAge
+	}
+	if h.resyncInterval > 0 {
+		return max(defaultMaxResyncAge, h.resyncInterval*2)
+	}
+	return defaultMaxResyncAge
+}
+
+func (h *Hub) effectiveResyncSweepTimeout() time.Duration {
+	if h.resyncSweepTimeout > 0 {
+		return h.resyncSweepTimeout
+	}
+	maxAge := h.effectiveMaxResyncAge()
+	if maxAge < defaultResyncSweepTimeout {
+		return max(maxAge/2, time.Millisecond)
+	}
+	return defaultResyncSweepTimeout
+}
+
+func (h *Hub) effectiveMaxResyncJobs() int {
+	if h.maxResyncJobs > 0 {
+		return h.maxResyncJobs
+	}
+	return resyncMaxQueuedJobs
+}
+
 func (h *Hub) ensureSweep() {
-	if h.sessionValid == nil && h.batchSessionValid == nil && h.guestValid == nil &&
-		h.roomSource == nil && h.roomGenSource == nil && h.batchRoomGenSource == nil {
+	hasSessionSweep := h.sessionValid != nil || h.batchSessionValid != nil || h.guestValid != nil
+	hasRoomSweep := h.hasRoomResyncSource()
+	if !hasSessionSweep && !hasRoomSweep {
 		return
 	}
 	h.sweepMu.Lock()
@@ -1166,9 +1554,21 @@ func (h *Hub) ensureSweep() {
 	}
 	h.sweepStarted = true
 	h.sweepStop = make(chan struct{})
-	h.sweepDone = make(chan struct{})
+	sweepCtx, sweepCancel := context.WithCancel(context.Background())
+	go func() {
+		<-h.sweepStop
+		sweepCancel()
+	}()
+	if hasSessionSweep {
+		h.sweepWG.Add(1)
+		go h.sessionSweepLoop(sweepCtx)
+	}
+	if hasRoomSweep {
+		h.sweepWG.Add(2)
+		go h.roomResyncLoop(sweepCtx)
+		go h.resyncAgeWatchdog(sweepCtx)
+	}
 	h.sweepMu.Unlock()
-	go h.sweepLoop()
 }
 
 func (h *Hub) stopSweep() {
@@ -1180,42 +1580,84 @@ func (h *Hub) stopSweep() {
 	h.sweepClosed = true
 	started := h.sweepStarted
 	stop := h.sweepStop
-	done := h.sweepDone
 	h.sweepMu.Unlock()
 	if started {
 		close(stop)
-		<-done
+		h.sweepWG.Wait()
 	}
 }
 
-func (h *Hub) sweepLoop() {
-	defer close(h.sweepDone)
-	sweepCtx, sweepCancel := context.WithCancel(context.Background())
-	defer sweepCancel()
-	go func() {
-		<-h.sweepStop
-		sweepCancel()
-	}()
-
+func (h *Hub) sessionSweepLoop(ctx context.Context) {
+	defer h.sweepWG.Done()
 	sessionInterval := h.pingInterval
 	if sessionInterval <= 0 {
 		sessionInterval = clientPingInterval
 	}
-	resyncInterval := h.effectiveResyncInterval()
-	sessionTicker := time.NewTicker(sessionInterval)
-	defer sessionTicker.Stop()
-	resyncTicker := time.NewTicker(resyncInterval)
-	defer resyncTicker.Stop()
-
+	ticker := time.NewTicker(sessionInterval)
+	defer ticker.Stop()
 	for {
 		select {
-		case <-h.sweepStop:
+		case <-ctx.Done():
 			return
-		case <-sessionTicker.C:
-			h.sweepSessions(sweepCtx)
-		case <-resyncTicker.C:
-			h.resyncAll(sweepCtx)
+		case <-ticker.C:
+			h.sweepSessions(ctx)
 		}
+	}
+}
+
+func (h *Hub) roomResyncLoop(ctx context.Context) {
+	defer h.sweepWG.Done()
+	ticker := time.NewTicker(h.effectiveResyncInterval())
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			h.resyncAll(ctx)
+		}
+	}
+}
+
+// resyncAgeWatchdog runs purely in memory on its own goroutine so even if every
+// room-resync worker is blocked on slow primary reads, any socket whose room state
+// has gone unverified for >= effectiveMaxResyncAge is closed with 1013 on time.
+func (h *Hub) resyncAgeWatchdog(ctx context.Context) {
+	defer h.sweepWG.Done()
+	maxAge := h.effectiveMaxResyncAge()
+	checkEvery := min(time.Second, max(maxAge/5, 10*time.Millisecond))
+	ticker := time.NewTicker(checkEvery)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			h.enforceResyncAge()
+		}
+	}
+}
+
+func (h *Hub) enforceResyncAge() {
+	if !h.hasRoomResyncSource() {
+		return
+	}
+	maxAge := h.effectiveMaxResyncAge()
+	now := time.Now()
+	h.mu.RLock()
+	var expired []*Client
+	for c := range h.clients {
+		if c.isGuest {
+			continue
+		}
+		last := c.lastRoomSyncAt.Load()
+		if last > 0 && now.Sub(time.Unix(0, last)) >= maxAge {
+			expired = append(expired, c)
+		}
+	}
+	h.mu.RUnlock()
+	for _, c := range expired {
+		c.kick(websocket.StatusTryAgainLater, "membership resync deadline exceeded")
 	}
 }
 
@@ -1324,7 +1766,7 @@ func (h *Hub) sweepSessions(ctx context.Context) {
 }
 
 func (h *Hub) resyncAll(ctx context.Context) {
-	if h.batchRoomGenSource == nil && h.roomGenSource == nil && h.roomSource == nil {
+	if !h.hasRoomResyncSource() {
 		return
 	}
 	h.mu.RLock()
@@ -1339,17 +1781,37 @@ func (h *Hub) resyncAll(ctx context.Context) {
 		return
 	}
 
+	// Process oldest-synced clients first so no tenant or client is starved across ticks.
+	sort.Slice(targets, func(i, j int) bool {
+		return targets[i].lastRoomSyncAt.Load() < targets[j].lastRoomSyncAt.Load()
+	})
+
+	sweepTimeout := h.effectiveResyncSweepTimeout()
+	sweepCtx, sweepCancel := context.WithTimeout(ctx, sweepTimeout)
+	defer sweepCancel()
+	defer func() {
+		if ctx.Err() == nil {
+			h.enforceResyncAge()
+		}
+	}()
+
 	if h.batchRoomGenSource != nil {
 		type tenantGroup struct {
-			byUser map[string][]*Client
-			users  []string
+			byUser   map[string][]*Client
+			users    []string
+			oldestAt int64
 		}
 		tenants := make(map[string]*tenantGroup)
 		for _, c := range targets {
 			g := tenants[c.tenantID]
 			if g == nil {
-				g = &tenantGroup{byUser: make(map[string][]*Client)}
+				g = &tenantGroup{
+					byUser:   make(map[string][]*Client),
+					oldestAt: c.lastRoomSyncAt.Load(),
+				}
 				tenants[c.tenantID] = g
+			} else if ts := c.lastRoomSyncAt.Load(); ts < g.oldestAt {
+				g.oldestAt = ts
 			}
 			if _, exists := g.byUser[c.userID]; !exists {
 				g.users = append(g.users, c.userID)
@@ -1361,21 +1823,35 @@ func (h *Hub) resyncAll(ctx context.Context) {
 			tenantID string
 			userIDs  []string
 			clients  []*Client
+			oldestAt int64
 		}
 		var jobs []batchJob
 		for tid, g := range tenants {
 			for start := 0; start < len(g.users); start += resyncBatchSize {
 				chunkUsers := g.users[start:min(start+resyncBatchSize, len(g.users))]
 				var chunkClients []*Client
+				var oldest int64
 				for _, uid := range chunkUsers {
-					chunkClients = append(chunkClients, g.byUser[uid]...)
+					for _, c := range g.byUser[uid] {
+						chunkClients = append(chunkClients, c)
+						if ts := c.lastRoomSyncAt.Load(); oldest == 0 || ts < oldest {
+							oldest = ts
+						}
+					}
 				}
 				jobs = append(jobs, batchJob{
 					tenantID: tid,
 					userIDs:  chunkUsers,
 					clients:  chunkClients,
+					oldestAt: oldest,
 				})
 			}
+		}
+		sort.Slice(jobs, func(i, j int) bool {
+			return jobs[i].oldestAt < jobs[j].oldestAt
+		})
+		if maxJobs := h.effectiveMaxResyncJobs(); len(jobs) > maxJobs {
+			jobs = jobs[:maxJobs]
 		}
 
 		workers := min(resyncSweepWorkers, len(jobs))
@@ -1391,7 +1867,7 @@ func (h *Hub) resyncAll(ctx context.Context) {
 			go func() {
 				defer wg.Done()
 				for job := range jobCh {
-					if ctx.Err() != nil {
+					if sweepCtx.Err() != nil {
 						return
 					}
 					seen := make(map[*Client]uint64, len(job.clients))
@@ -1401,11 +1877,11 @@ func (h *Hub) resyncAll(ctx context.Context) {
 					}
 					h.mu.RUnlock()
 
-					rctx, rcancel := context.WithTimeout(ctx, clientWriteTimeout)
+					rctx, rcancel := context.WithTimeout(sweepCtx, min(clientWriteTimeout, sweepTimeout))
 					byUser, err := h.batchRoomGenSource(rctx, job.tenantID, job.userIDs)
 					rcancel()
 					if err != nil {
-						if ctx.Err() == nil {
+						if ctx.Err() == nil && sweepCtx.Err() == nil {
 							for _, c := range job.clients {
 								c.kick(websocket.StatusTryAgainLater, "membership resync failed")
 							}
@@ -1415,7 +1891,7 @@ func (h *Hub) resyncAll(ctx context.Context) {
 					for _, c := range job.clients {
 						want := filterWantRooms(c, byUser[c.userID])
 						if !h.applyResyncResult(c, seen[c], want, true) {
-							h.resync(ctx, c)
+							h.resync(sweepCtx, c)
 						}
 					}
 				}
@@ -1438,10 +1914,10 @@ func (h *Hub) resyncAll(ctx context.Context) {
 		go func() {
 			defer wg.Done()
 			for c := range ch {
-				if ctx.Err() != nil {
+				if sweepCtx.Err() != nil {
 					return
 				}
-				h.resync(ctx, c)
+				h.resync(sweepCtx, c)
 			}
 		}()
 	}
@@ -1487,6 +1963,7 @@ func (h *Hub) serveClient(ctx context.Context, conn *websocket.Conn, tenantID, u
 		closeCode:   websocket.StatusNormalClosure,
 		lastTyping:  make(map[string]time.Time),
 	}
+	c.lastRoomSyncAt.Store(time.Now().UnixNano())
 
 	if !h.register(c, roomIDs) {
 		_ = conn.Close(websocket.StatusPolicyViolation, "too many call sockets")
@@ -1696,14 +2173,50 @@ func (c *Client) readLoop(ctx context.Context) {
 			c.lastTyping[frame.RoomID] = now
 			c.typingMu.Unlock()
 
+			var liveGen int64
+			if c.isGuest {
+				if c.hub.guestValid != nil && !c.hub.guestValid(c.userID) {
+					c.hub.unsubscribeClientFromRoom(c, frame.RoomID)
+					c.kick(websocket.StatusPolicyViolation, "guest session ended")
+					return
+				}
+			} else if c.hub.hasRoomVerifier() {
+				if c.hub.roomGenLookup != nil {
+					lctx, lcancel := context.WithTimeout(ctx, 2*time.Second)
+					if g, err := c.hub.roomGenLookup(lctx, frame.RoomID); err == nil && g > 0 {
+						liveGen = g
+					}
+					lcancel()
+				}
+				if liveGen <= 0 || c.getRoomGen(frame.RoomID) < liveGen {
+					vctx, vcancel := context.WithTimeout(ctx, 2*time.Second)
+					verifiedGen, active, err := c.hub.verifyRoomMembership(vctx, c.tenantID, frame.RoomID, liveGen, []string{c.userID})
+					vcancel()
+					if errors.Is(err, store.ErrNotFound) || (err == nil && !active[c.userID]) {
+						c.hub.unsubscribeClientFromRoom(c, frame.RoomID)
+						continue
+					}
+					if err != nil {
+						continue
+					}
+					if verifiedGen > 0 {
+						c.setRoomGen(frame.RoomID, verifiedGen)
+						liveGen = verifiedGen
+					}
+				}
+			}
+
 			_ = c.hub.PublishRoom(ctx, frame.RoomID, Event{
-				MembershipGen: c.getRoomGen(frame.RoomID),
+				MembershipGen: liveGen,
 				Type:          EventTyping,
 				RoomID:        frame.RoomID,
 				Data:          MustMarshalData(TypingPayload{UserID: c.userID, Active: frame.Active}),
 			})
 		case ClientFrameCallSignal, ClientFrameCallMedia, ClientFrameCallMigrated, ClientFrameCallICEFailed:
 			if c.hub.roomCalls && (c.callRoomID == "" || frame.RoomID != c.callRoomID || !c.hasRoom(c.callRoomID)) {
+				continue
+			}
+			if !c.hub.allowCallFrame(c.userID, frame.RoomID, time.Now()) {
 				continue
 			}
 			frame.SessionHash = c.sessionHash

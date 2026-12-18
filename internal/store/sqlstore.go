@@ -24,32 +24,26 @@ type SQLStore struct {
 	noAnswerTxs   map[*sql.Tx][]string
 	noAnswerQueue []string
 
-	db           *sql.DB
-	readDB       *sql.DB
-	driver       string
-	users        *userStore
-	sessions     *sessionStore
-	devices      *deviceStore
-	groups       *groupStore
-	audit        *auditStore
-	settings     *settingsStore
-	agents       *agentStore
-	chat         *chatStore
-	suiteReplay  *suiteReplayStore
-	presence     *presenceStore
-	e2ee         *e2eeStore
-	pushAEAD     cipher.AEAD // seals push_subscriptions.auth_secret; nil without a key
-	nativeToken  cipher.AEAD // seals native_push_targets.token_sealed; nil without a key
-	nativeAuth   cipher.AEAD // seals native_push_targets.auth_sealed; nil without a key
-	wakeSeal     cipher.AEAD // seals push_wakes.wake_sealed; nil without a key
-	snapSeal     cipher.AEAD // seals push_wakes.target_snapshot_sealed; nil without a key
-	clockFn      atomic.Pointer[func() time.Time]
-	installerCfg atomic.Pointer[cachedInstallerCfg]
-}
-
-type cachedInstallerCfg struct {
-	present bool
-	raw     string
+	db          *sql.DB
+	readDB      *sql.DB
+	driver      string
+	users       *userStore
+	sessions    *sessionStore
+	devices     *deviceStore
+	groups      *groupStore
+	audit       *auditStore
+	settings    *settingsStore
+	agents      *agentStore
+	chat        *chatStore
+	suiteReplay *suiteReplayStore
+	presence    *presenceStore
+	e2ee        *e2eeStore
+	pushAEAD    cipher.AEAD // seals push_subscriptions.auth_secret; nil without a key
+	nativeToken cipher.AEAD // seals native_push_targets.token_sealed; nil without a key
+	nativeAuth  cipher.AEAD // seals native_push_targets.auth_sealed; nil without a key
+	wakeSeal    cipher.AEAD // seals push_wakes.wake_sealed; nil without a key
+	snapSeal    cipher.AEAD // seals push_wakes.target_snapshot_sealed; nil without a key
+	clockFn     atomic.Pointer[func() time.Time]
 }
 
 // SetClock overrides the wall clock used for session expiry checks (tests only). Pass nil to reset.
@@ -953,12 +947,12 @@ func (s *SQLStore) BatchValidateActiveSessions(ctx context.Context, hosted bool,
 	if len(sessions) == 0 {
 		return nil, nil
 	}
-	present, _, err := s.cachedInstallerConfig(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if present {
+	_, err := s.Settings().GetSetting(ctx, InstallerConfigKey)
+	if err == nil {
 		return map[string]bool{}, nil
+	}
+	if !errors.Is(err, ErrNotFound) {
+		return nil, err
 	}
 
 	type candidate struct {

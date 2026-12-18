@@ -1359,10 +1359,23 @@ func (m *CallManager) broadcastState(ctx context.Context, roomID string, payload
 	if m.hub == nil {
 		return
 	}
+	var membershipGen int64
+	if m.chatStore != nil && roomID != "" {
+		lctx := ctx
+		if lctx == nil {
+			lctx = context.Background()
+		}
+		lctx, cancel := context.WithTimeout(lctx, 2*time.Second)
+		if gen, err := m.chatStore.GetRoomMembershipGen(lctx, roomID); err == nil && gen > 0 {
+			membershipGen = gen
+		}
+		cancel()
+	}
 	_ = m.hub.PublishRoom(ctx, roomID, Event{
-		Type:   EventCallState,
-		RoomID: roomID,
-		Data:   MustMarshalData(payload),
+		MembershipGen: membershipGen,
+		Type:          EventCallState,
+		RoomID:        roomID,
+		Data:          MustMarshalData(payload),
 	})
 }
 

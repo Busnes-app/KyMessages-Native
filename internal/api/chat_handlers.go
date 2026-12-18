@@ -683,8 +683,10 @@ func (s *Server) handleChatRemoveMember(w http.ResponseWriter, r *http.Request) 
 
 // publishRoomMemberRemoved retries membership-removal bus delivery briefly so transient
 // transport errors do not leave remote replicas waiting for the next event or resync tick.
-// Even if every retry fails, local sockets are unsubscribed immediately and rooms.membership_gen
-// guarantees 0ms fail-open on remote replicas for all subsequent room events.
+// Even if every retry fails, local sockets are unsubscribed immediately, rooms.membership_gen
+// forces primary membership verification on remote replicas before any subsequent room event
+// is delivered (including unstamped zero-generation events), and the bounded resync sweep
+// reconciles or closes any remaining stale socket within the 25-second reconciliation deadline.
 func (s *Server) publishRoomMemberRemoved(ctx context.Context, roomID, userID string, membershipGen int64) {
 	ev := chat.Event{
 		MembershipGen: membershipGen,

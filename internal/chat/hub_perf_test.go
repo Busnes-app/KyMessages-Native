@@ -3,6 +3,8 @@ package chat
 import (
 	"context"
 	"errors"
+	"fmt"
+	"github.com/Busnes-app/ky_server_base/internal/store"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -833,6 +835,625 @@ func TestHubAsyncQueueOverflowDisconnectsAndRecovers(t *testing.T) {
 		hub.Dispatch(Event{Type: EventMessageNew, RoomID: "rm_guest_ovf", Seq: 9999})
 		if ev := readEvent(t, guest2); ev.Type != EventMessageNew || ev.Seq != 9999 {
 			t.Fatalf("recovered guest event = %+v, want message.new seq 9999", ev)
+		}
+	})
+}
+
+// Verify the membership generation fence must cover ALL room-scoped member events (chat message,
+// zero-gen unstamped event, CallManager.broadcastState, LobbyManager knock, typing)
+// AND guest revocation (both chat and room-call guest sockets), before any periodic sweep.
+func TestHubGenerationFenceCoversAllRoomEventsAndGuestRevocation(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := openChatTestStore(t)
+
+	for _, u := range []*store.User{
+		{ID: "u_fa_alice", Username: "fa_alice", Role: "user", Status: "active"},
+		{ID: "u_fa_bob", Username: "fa_bob", Role: "user", Status: "active"},
+	} {
+		if err := st.Users().CreateUser(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err := st.Chat().UpsertMeeting(ctx, store.UpsertMeetingParams{
+		ID:            "mtg_fa",
+		TenantID:      store.DefaultTenantID,
+		OrganizerSub:  "fa_bob",
+		OrganizerID:   "u_fa_bob",
+		MemberUserIDs: []string{"u_fa_bob", "u_fa_alice"},
+		Title:         "Fence Meeting",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	roomID := res.Room.ID
+	otherRoom := &store.Room{ID: "rm_fa_other", TenantID: store.DefaultTenantID, Kind: store.RoomKindChannel, Name: "Other", CreatedBy: "u_fa_bob"}
+	if err := st.Chat().CreateRoom(ctx, otherRoom, []string{"u_fa_bob", "u_fa_alice"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pod A (receives remote events; removal/revocation bus notifications to Pod A are DROPPED).
+	hubA := NewHub(NewMemoryBus())
+	defer hubA.Close()
+	hubA.resyncInterval = time.Hour // prove enforcement happens BEFORE any periodic sweep
+	hubA.pingInterval = time.Hour
+	hubA.EnableRoomCalls(nil)
+	hubA.SetRoomSource(st.Chat().ListUserRoomIDs)
+	hubA.SetRoomGenSource(st.Chat().ListUserRoomGens)
+	hubA.SetBatchRoomGenSource(st.Chat().BatchListUserRoomGens)
+	hubA.SetRoomMemberVerifier(st.Chat().VerifyRoomMembers)
+	hubA.SetRoomGenLookup(st.Chat().GetRoomMembershipGen)
+
+	// Shared guest revocation state checked live by Pod A's guestValid.
+	var guestRevoked atomic.Bool
+	hubA.SetGuestCheck(func(guestID string) bool {
+		return guestID == "gst_fa_1" && !guestRevoked.Load()
+	})
+	hubA.SetGuestHistory(
+		func(guestID string) (int64, bool) { return 0, guestID == "gst_fa_1" },
+		func(context.Context, string, string, string) (int64, error) { return 1, nil },
+	)
+
+	// Pod B emits room events and forwards them to Pod A via a controlled relay bus.
+	var dropRelay atomic.Bool
+	busB := &relayTestBus{onRoom: func(ev Event) {
+		if dropRelay.Load() {
+			return
+		}
+		hubA.Dispatch(ev)
+	}}
+	hubB := NewHub(busB)
+	defer hubB.Close()
+	hubB.resyncInterval = time.Hour
+	hubB.pingInterval = time.Hour
+	hubB.SetRoomSource(st.Chat().ListUserRoomIDs)
+	hubB.SetRoomGenSource(st.Chat().ListUserRoomGens)
+	hubB.SetRoomMemberVerifier(st.Chat().VerifyRoomMembers)
+	hubB.SetRoomGenLookup(st.Chat().GetRoomMembershipGen)
+
+	callMgrB := NewCallManager(st.Chat(), hubB, nil, nil)
+	lobbyB := NewLobbyManager(hubB, callMgrB)
+
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		q := r.URL.Query()
+		switch q.Get("kind") {
+		case "member":
+			hubA.ServeConn(r.Context(), conn, store.DefaultTenantID, q.Get("u"), "sess_"+q.Get("u"), []string{roomID, otherRoom.ID})
+		case "member_call":
+			hubA.ServeRoomCallConn(r.Context(), conn, store.DefaultTenantID, q.Get("u"), "sess_"+q.Get("u"), roomID)
+		case "guest":
+			hubA.ServeGuestConn(r.Context(), conn, store.DefaultTenantID, q.Get("u"), []string{roomID})
+		case "guest_call":
+			hubA.ServeGuestRoomCallConn(r.Context(), conn, store.DefaultTenantID, q.Get("u"), roomID)
+		}
+	}))
+	defer srvA.Close()
+	wsA := "ws" + strings.TrimPrefix(srvA.URL, "http")
+
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		uid := r.URL.Query().Get("u")
+		hubB.ServeConn(r.Context(), conn, store.DefaultTenantID, uid, "sess_b_"+uid, []string{roomID})
+	}))
+	defer srvB.Close()
+	wsB := "ws" + strings.TrimPrefix(srvB.URL, "http")
+
+	aliceChat := dialTestWS(t, wsA+"?kind=member&u=u_fa_alice")
+	aliceCall := dialTestWS(t, wsA+"?kind=member_call&u=u_fa_alice")
+	bobChat := dialTestWS(t, wsA+"?kind=member&u=u_fa_bob")
+	guestChat := dialTestWS(t, wsA+"?kind=guest&u=gst_fa_1")
+	guestCall := dialTestWS(t, wsA+"?kind=guest_call&u=gst_fa_1")
+	bobPodB := dialTestWS(t, wsB+"?u=u_fa_bob")
+	for _, c := range []*websocket.Conn{aliceChat, aliceCall, bobChat, guestChat, guestCall, bobPodB} {
+		if ev := readEvent(t, c); ev.Type != EventHello {
+			t.Fatalf("first frame = %+v, want hello", ev)
+		}
+	}
+
+	// Remove alice on primary DB and revoke guest — DROP all bus notifications to Pod A.
+	dropRelay.Store(true)
+	changes, err := st.Chat().RemoveRoomMemberWithBots(ctx, store.DefaultTenantID, roomID, "u_fa_alice")
+	if err != nil || len(changes) != 1 {
+		t.Fatalf("RemoveRoomMemberWithBots = (%+v, %v)", changes, err)
+	}
+	guestRevoked.Store(true)
+	dropRelay.Store(false)
+
+	// 1. Emit CallManager.broadcastState from Pod B (must carry live gen and never reach alice or guest).
+	callMgrB.broadcastState(ctx, roomID, CallStatePayload{CallID: "call_fa", RoomID: roomID, Active: true, Mode: store.CallModeP2PMesh, Epoch: 1})
+	if ev := readEvent(t, bobChat); ev.Type != EventCallState || ev.RoomID != roomID {
+		t.Fatalf("bob got %+v, want call.state", ev)
+	}
+
+	// Both aliceCall (removed member call socket) and guestChat + guestCall (revoked guest)
+	// MUST be closed with 1008 Policy Violation immediately without receiving call.state.
+	for name, c := range map[string]*websocket.Conn{"aliceCall": aliceCall, "guestChat": guestChat, "guestCall": guestCall} {
+		rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		_, frame, err := c.Read(rctx)
+		cancel()
+		if err == nil {
+			t.Fatalf("%s received frame %s after removal/revocation, want 1008 close", name, frame)
+		}
+		if got := websocket.CloseStatus(err); got != websocket.StatusPolicyViolation {
+			t.Fatalf("%s close status = %v, want StatusPolicyViolation (1008)", name, got)
+		}
+	}
+
+	// 2. Emit LobbyManager knock from Pod B.
+	lobbyB.publishKnock(ctx, res.Meeting, "gst_new_visitor", "Secret Visitor", time.Now().UnixMilli())
+	if ev := readEvent(t, bobChat); ev.Type != EventLobbyKnock || ev.RoomID != roomID {
+		t.Fatalf("bob got %+v, want lobby.knock", ev)
+	}
+
+	// 3. Emit socket ClientFrameTyping from Bob on Pod B (must stamp live primary gen, never stale cache).
+	wctx, wcancel := context.WithTimeout(ctx, 2*time.Second)
+	if err := bobPodB.Write(wctx, websocket.MessageText, []byte(`{"t":"typing","room":"`+roomID+`","active":true}`)); err != nil {
+		wcancel()
+		t.Fatalf("bobPodB typing write: %v", err)
+	}
+	wcancel()
+	if ev := readEvent(t, bobChat); ev.Type != EventTyping || ev.RoomID != roomID {
+		t.Fatalf("bob got %+v, want typing", ev)
+	}
+
+	// 4. Emit a normal chat message from Pod B.
+	msg, created, err := st.Chat().CreateMessage(ctx, store.CreateMessageParams{
+		TenantID: store.DefaultTenantID, RoomID: roomID, SenderID: "u_fa_bob", SenderName: "Bob",
+		Encoding: store.MessageEncodingPlainV1, Body: "after-removal-secret",
+	})
+	if err != nil || !created {
+		t.Fatalf("CreateMessage = (%+v, %v, %v)", msg, created, err)
+	}
+	if err := hubB.PublishRoom(ctx, roomID, Event{
+		MembershipGen: msg.RoomMembershipGen, Type: EventMessageNew, RoomID: roomID, Seq: msg.Seq,
+		Data: MustMarshalData(msg),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if ev := readEvent(t, bobChat); ev.Type != EventMessageNew || ev.Seq != msg.Seq {
+		t.Fatalf("bob got %+v, want message.new seq %d", ev, msg.Seq)
+	}
+
+	// 5. Force an unstamped zero-generation event directly into Pod A's Dispatch — must STILL fail closed!
+	// Re-subscribe alice artificially in memory at stale gen to prove MembershipGen==0 NEVER bypasses verification.
+	hubA.subscribeUserToRoom("u_fa_alice", roomID, 1)
+	hubA.Dispatch(Event{Type: EventMessageNew, RoomID: roomID, Seq: msg.Seq + 1, MembershipGen: 0})
+	if ev := readEvent(t, bobChat); ev.Type != EventMessageNew || ev.Seq != msg.Seq+1 {
+		t.Fatalf("bob got %+v, want zero-gen verified message.new", ev)
+	}
+
+	// 6. Verify aliceChat received NONE of the above roomID events by sending a sentinel on otherRoom.
+	if err := hubA.PublishRoom(ctx, otherRoom.ID, Event{Type: EventMessageNew, RoomID: otherRoom.ID, Seq: 777}); err != nil {
+		t.Fatal(err)
+	}
+	if ev := readEvent(t, aliceChat); ev.RoomID != otherRoom.ID || ev.Seq != 777 {
+		t.Fatalf("aliceChat received %+v after removal, want ONLY otherRoom sentinel", ev)
+	}
+
+	// 7. Verify an admitted guest revoked AFTER connect receives NO chat message and is kicked with 1008.
+	var guest3Revoked atomic.Bool
+	hubA.SetGuestCheck(func(guestID string) bool {
+		return guestID == "gst_fa_3" && !guest3Revoked.Load()
+	})
+	hubA.SetGuestHistory(
+		func(guestID string) (int64, bool) { return 0, guestID == "gst_fa_3" },
+		func(context.Context, string, string, string) (int64, error) { return 1, nil },
+	)
+	guestChat3 := dialTestWS(t, wsA+"?kind=guest&u=gst_fa_3")
+	if ev := readEvent(t, guestChat3); ev.Type != EventHello {
+		t.Fatalf("guestChat3 hello = %+v", ev)
+	}
+	guest3Revoked.Store(true)
+	if err := hubB.PublishRoom(ctx, roomID, Event{
+		MembershipGen: msg.RoomMembershipGen, Type: EventMessageNew, RoomID: roomID, Seq: msg.Seq + 2,
+		Data: MustMarshalData(map[string]string{"body": "secret-after-guest-revoke"}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rctx, rcancel := context.WithTimeout(ctx, 2*time.Second)
+	_, frame, err := guestChat3.Read(rctx)
+	rcancel()
+	if err == nil {
+		t.Fatalf("revoked guestChat3 received message %s, want 1008 close", frame)
+	}
+	if got := websocket.CloseStatus(err); got != websocket.StatusPolicyViolation {
+		t.Fatalf("revoked guestChat3 close status = %v, want StatusPolicyViolation (1008)", got)
+	}
+}
+
+type relayTestBus struct {
+	onRoom func(Event)
+}
+
+func (b *relayTestBus) PublishRoom(_ context.Context, roomID string, ev Event) error {
+	ev.RoomID = roomID
+	if b.onRoom != nil {
+		b.onRoom(ev)
+	}
+	return nil
+}
+func (b *relayTestBus) PublishUser(context.Context, string, Event) error { return nil }
+func (b *relayTestBus) Run(ctx context.Context, _ func(Event)) error     { <-ctx.Done(); return ctx.Err() }
+
+// Verify a delayed older `added` event (gen N) arriving after `removed` (gen N+1)
+// — or arriving after a dropped removal — must NEVER resurrect a removed subscription.
+func TestHubDelayedAddNeverResurrectsRemovedSubscription(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	runCase := func(t *testing.T, dispatchRemovalFirst bool) {
+		t.Helper()
+		st := openChatTestStore(t)
+		for _, u := range []*store.User{
+			{ID: "u_fb_alice", Username: "fb_alice", Role: "user", Status: "active"},
+			{ID: "u_fb_bob", Username: "fb_bob", Role: "user", Status: "active"},
+		} {
+			if err := st.Users().CreateUser(ctx, u); err != nil {
+				t.Fatal(err)
+			}
+		}
+		targetRoom := &store.Room{ID: "rm_fb_target", TenantID: store.DefaultTenantID, Kind: store.RoomKindChannel, Name: "Target", CreatedBy: "u_fb_bob"}
+		if err := st.Chat().CreateRoom(ctx, targetRoom, []string{"u_fb_bob"}); err != nil {
+			t.Fatal(err)
+		}
+		otherRoom := &store.Room{ID: "rm_fb_other", TenantID: store.DefaultTenantID, Kind: store.RoomKindChannel, Name: "Other", CreatedBy: "u_fb_bob"}
+		if err := st.Chat().CreateRoom(ctx, otherRoom, []string{"u_fb_bob", "u_fb_alice"}); err != nil {
+			t.Fatal(err)
+		}
+
+		hub := NewHub(NewMemoryBus())
+		defer hub.Close()
+		hub.resyncInterval = time.Hour
+		hub.SetRoomSource(st.Chat().ListUserRoomIDs)
+		hub.SetRoomGenSource(st.Chat().ListUserRoomGens)
+		hub.SetRoomMemberVerifier(st.Chat().VerifyRoomMembers)
+		hub.SetRoomGenLookup(st.Chat().GetRoomMembershipGen)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			uid := r.URL.Query().Get("u")
+			rooms := []string{otherRoom.ID}
+			if uid == "u_fb_bob" {
+				rooms = append(rooms, targetRoom.ID)
+			}
+			hub.ServeConn(r.Context(), conn, store.DefaultTenantID, uid, "sess_"+uid, rooms)
+		}))
+		defer srv.Close()
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+		alice := dialTestWS(t, wsURL+"?u=u_fb_alice")
+		bob := dialTestWS(t, wsURL+"?u=u_fb_bob")
+		for _, c := range []*websocket.Conn{alice, bob} {
+			if ev := readEvent(t, c); ev.Type != EventHello {
+				t.Fatalf("hello = %+v", ev)
+			}
+		}
+
+		// Commit add at generation N, then remove at generation N+1 on primary DB.
+		addM := &store.RoomMember{TenantID: store.DefaultTenantID, RoomID: targetRoom.ID, UserID: "u_fb_alice", Role: store.RoomRoleMember}
+		if err := st.Chat().AddRoomMember(ctx, addM); err != nil {
+			t.Fatal(err)
+		}
+		genAdd := addM.RoomMembershipGen
+		changes, err := st.Chat().RemoveRoomMemberWithBots(ctx, store.DefaultTenantID, targetRoom.ID, "u_fb_alice")
+		if err != nil || len(changes) != 1 {
+			t.Fatalf("RemoveRoomMemberWithBots = (%+v, %v)", changes, err)
+		}
+		genRemove := changes[0].MembershipGen
+		if genRemove <= genAdd {
+			t.Fatalf("expected genRemove (%d) > genAdd (%d)", genRemove, genAdd)
+		}
+
+		// Optionally dispatch remove(N+1) FIRST, then delayed add(N) SECOND.
+		if dispatchRemovalFirst {
+			hub.Dispatch(Event{
+				MembershipGen: genRemove,
+				Type:          EventRoomMember,
+				RoomID:        targetRoom.ID,
+				Data:          MustMarshalData(RoomMemberDelta{Action: "removed", UserID: "u_fb_alice"}),
+			})
+			_ = readEvent(t, bob) // bob receives removal notice
+		}
+		hub.Dispatch(Event{
+			MembershipGen: genAdd,
+			Type:          EventRoomMember,
+			RoomID:        targetRoom.ID,
+			Data:          MustMarshalData(RoomMemberDelta{Action: "added", UserID: "u_fb_alice", Role: store.RoomRoleMember}),
+		})
+
+		// Dispatch subsequent messages (both stamped at genRemove and unstamped gen=0).
+		hub.Dispatch(Event{MembershipGen: genRemove, Type: EventMessageNew, RoomID: targetRoom.ID, Seq: 10})
+		hub.Dispatch(Event{MembershipGen: 0, Type: EventMessageNew, RoomID: targetRoom.ID, Seq: 11})
+
+		// Wait until bob receives seq 11 so all room shard work has drained.
+		for {
+			ev := readEvent(t, bob)
+			if ev.Type == EventMessageNew && ev.Seq == 11 {
+				break
+			}
+		}
+
+		// Verify alice is NOT in byRoom[targetRoom.ID].
+		hub.mu.RLock()
+		for c := range hub.byRoom[targetRoom.ID] {
+			if c.userID == "u_fb_alice" {
+				hub.mu.RUnlock()
+				t.Fatalf("alice was resurrected in byRoom[%s] by delayed add(gen=%d) after remove(gen=%d)", targetRoom.ID, genAdd, genRemove)
+			}
+		}
+		hub.mu.RUnlock()
+
+		// Sentinel on otherRoom proves alice received ZERO targetRoom events.
+		hub.Dispatch(Event{MembershipGen: 1, Type: EventMessageNew, RoomID: otherRoom.ID, Seq: 999})
+		if ev := readEvent(t, alice); ev.RoomID != otherRoom.ID || ev.Seq != 999 {
+			t.Fatalf("alice received %+v, want ONLY otherRoom sentinel", ev)
+		}
+	}
+
+	t.Run("remove_dispatched_before_delayed_add", func(t *testing.T) {
+		t.Parallel()
+		runCase(t, true)
+	})
+	t.Run("removal_dropped_delayed_add_rejected_by_primary", func(t *testing.T) {
+		t.Parallel()
+		runCase(t, false)
+	})
+}
+
+// Verify the hub enforces a real end-to-end reconciliation deadline even with more jobs
+// than workers, slow primary queries, and a stalled session sweep.
+func TestHubResyncEnforcesEndToEndDeadlineAndIsolatesSessionSweep(t *testing.T) {
+	t.Parallel()
+	hub := NewHub(NewMemoryBus())
+	defer hub.Close()
+
+	// Short deterministic bounds for the test.
+	hub.pingInterval = 40 * time.Millisecond
+	hub.resyncInterval = 100 * time.Millisecond
+	hub.resyncSweepTimeout = 120 * time.Millisecond
+	hub.maxResyncAge = 250 * time.Millisecond
+
+	// Deliberately block sweepSessions to prove room resync & deadline watchdog are isolated.
+	hub.SetSessionCheck(func(ctx context.Context, _, _ string) (bool, error) {
+		select {
+		case <-time.After(5 * time.Second):
+			return true, nil
+		case <-ctx.Done():
+			return true, ctx.Err()
+		}
+	})
+
+	// Initial registration sync succeeds fast; subsequent batch sweeps are slow across 16 tenants (> 8 workers).
+	hub.SetRoomGenSource(func(_ context.Context, tenantID, _ string) (map[string]int64, error) {
+		return map[string]int64{"rm_" + tenantID: 1}, nil
+	})
+	hub.SetBatchRoomGenSource(func(ctx context.Context, tenantID string, userIDs []string) (map[string]map[string]int64, error) {
+		// Every tenant query takes longer than resyncSweepTimeout so late jobs miss the deadline.
+		select {
+		case <-time.After(400 * time.Millisecond):
+			out := make(map[string]map[string]int64, len(userIDs))
+			for _, uid := range userIDs {
+				out[uid] = map[string]int64{"rm_" + tenantID: 1}
+			}
+			return out, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		tid := r.URL.Query().Get("t")
+		uid := r.URL.Query().Get("u")
+		hub.ServeConn(r.Context(), conn, tid, uid, "sess_"+uid, []string{"rm_" + tid})
+	}))
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	// Connect 16 clients in 16 distinct tenants (> resyncSweepWorkers=8).
+	const numTenants = 16
+	conns := make([]*websocket.Conn, numTenants)
+	for i := range numTenants {
+		c := dialTestWS(t, fmt.Sprintf("%s?t=org_%02d&u=u_%02d", wsURL, i, i))
+		if ev := readEvent(t, c); ev.Type != EventHello {
+			t.Fatalf("tenant %d hello = %+v", i, ev)
+		}
+		conns[i] = c
+	}
+
+	// Late client (org_15) had its removal dropped and primary reads are stalled:
+	// MUST be closed with 1013 Try Again Later shortly after maxResyncAge (250ms),
+	// well before the stalled 5s session sweep or 400ms*2 job drain!
+	start := time.Now()
+	rctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, frame, err := conns[numTenants-1].Read(rctx)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatalf("expected 1013 close after resync deadline, got frame: %s", frame)
+	}
+	if got := websocket.CloseStatus(err); got != websocket.StatusTryAgainLater {
+		t.Fatalf("late client close status = %v, want StatusTryAgainLater (1013)", got)
+	}
+	if elapsed > 700*time.Millisecond {
+		t.Fatalf("late client took %v to close, want bounded close near maxResyncAge (250ms)", elapsed)
+	}
+}
+
+// Verify per-key async shard caps isolate noisy rooms from unrelated rooms hashing
+// to the same shard, and WebSocket call.* frames are rate-limited at the frame boundary.
+func TestHubAsyncShardIsolationAndCallFrameRateLimit(t *testing.T) {
+	t.Parallel()
+
+	t.Run("noisy_room_does_not_disconnect_colliding_room_on_same_shard", func(t *testing.T) {
+		t.Parallel()
+		hub := NewHub(NewMemoryBus())
+		defer hub.Close()
+		hub.resyncInterval = time.Hour
+
+		// Deterministically pick two distinct rooms that hash to the exact same async shard.
+		roomA := "rm_noisy_0"
+		targetShard := shardIndex("room:"+roomA, asyncDispatchWorkers)
+		var roomB string
+		for i := 1; i < 1000; i++ {
+			cand := fmt.Sprintf("rm_healthy_%d", i)
+			if shardIndex("room:"+cand, asyncDispatchWorkers) == targetShard {
+				roomB = cand
+				break
+			}
+		}
+		if roomB == "" {
+			t.Fatal("failed to find colliding room on same shard")
+		}
+
+		var blockA atomic.Bool
+		blockA.Store(true)
+		enteredA := make(chan struct{}, 1)
+		releaseA := make(chan struct{})
+		hub.SetRoomGenSource(func(_ context.Context, _, userID string) (map[string]int64, error) {
+			if userID == "alice" {
+				return map[string]int64{roomA: 1}, nil
+			}
+			return map[string]int64{roomB: 1}, nil
+		})
+		hub.SetRoomMemberVerifier(func(ctx context.Context, _, roomID string, userIDs []string) (int64, map[string]bool, error) {
+			if roomID == roomA && blockA.CompareAndSwap(true, false) {
+				enteredA <- struct{}{}
+				select {
+				case <-releaseA:
+				case <-ctx.Done():
+					return 0, nil, ctx.Err()
+				}
+			}
+			active := make(map[string]bool, len(userIDs))
+			for _, u := range userIDs {
+				active[u] = true
+			}
+			return 2, active, nil
+		})
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			uid := r.URL.Query().Get("u")
+			rid := roomA
+			if uid == "bob" {
+				rid = roomB
+			}
+			hub.ServeConn(r.Context(), conn, "default", uid, "sess_"+uid, []string{rid})
+		}))
+		defer srv.Close()
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+		alice := dialTestWS(t, wsURL+"?u=alice")
+		bob := dialTestWS(t, wsURL+"?u=bob")
+		for _, c := range []*websocket.Conn{alice, bob} {
+			if ev := readEvent(t, c); ev.Type != EventHello {
+				t.Fatalf("hello = %+v", ev)
+			}
+		}
+
+		// Stall roomA's first verification task on the shared shard worker.
+		hub.Dispatch(Event{Type: EventMessageNew, RoomID: roomA, Seq: 1, MembershipGen: 2})
+		select {
+		case <-enteredA:
+		case <-time.After(2 * time.Second):
+			close(releaseA)
+			t.Fatal("roomA worker never entered verifier")
+		}
+
+		// Flood roomA far past its per-key cap (asyncDispatchMaxPerKey=32) AND well past
+		// what would have filled a single unisolated shard if uncapped.
+		for i := 2; i <= asyncDispatchMaxPerKey+40; i++ {
+			hub.Dispatch(Event{Type: EventMessageNew, RoomID: roomA, Seq: int64(i), MembershipGen: 2})
+		}
+
+		// Simultaneously dispatch 10 events to colliding roomB (requiring async verification too!).
+		for i := 1; i <= 10; i++ {
+			hub.Dispatch(Event{Type: EventMessageNew, RoomID: roomB, Seq: int64(i), MembershipGen: 2})
+		}
+
+		// roomA MUST fail closed with 1013 due to its per-key budget.
+		rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_, frame, err := alice.Read(rctx)
+		rcancel()
+		if err == nil {
+			close(releaseA)
+			t.Fatalf("expected roomA socket to close with 1013, got frame: %s", frame)
+		}
+		if got := websocket.CloseStatus(err); got != websocket.StatusTryAgainLater {
+			close(releaseA)
+			t.Fatalf("roomA close status = %v, want StatusTryAgainLater (1013)", got)
+		}
+
+		// Unblock roomA's stalled task; roomB MUST suffer ZERO disconnects and receive all 10 messages in order.
+		close(releaseA)
+		for wantSeq := int64(1); wantSeq <= 10; wantSeq++ {
+			ev := readEvent(t, bob)
+			if ev.Type != EventMessageNew || ev.RoomID != roomB || ev.Seq != wantSeq {
+				t.Fatalf("bob got %+v, want roomB seq %d", ev, wantSeq)
+			}
+		}
+	})
+
+	t.Run("websocket_call_signal_frame_rate_limit", func(t *testing.T) {
+		t.Parallel()
+		hub := NewHub(NewMemoryBus())
+		defer hub.Close()
+		hub.callFrameBurst = 5
+		hub.callFrameRate = 0.5 // slow refill so a tight burst cannot refill during test
+
+		var handled atomic.Int32
+		hub.SetCallFrameHandler(func(_ context.Context, _ string, _ bool, _ ClientFrame) {
+			handled.Add(1)
+		})
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			hub.ServeConn(r.Context(), conn, "default", "alice", "sess_a", []string{"rm_rl"})
+		}))
+		defer srv.Close()
+
+		alice := dialTestWS(t, "ws"+strings.TrimPrefix(srv.URL, "http"))
+		if ev := readEvent(t, alice); ev.Type != EventHello {
+			t.Fatalf("hello = %+v", ev)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		for i := range 25 {
+			frame := fmt.Sprintf(`{"t":"call.signal","room":"rm_rl","kind":"ice","to_peer_id":"p2","data":{"i":%d}}`, i)
+			if err := alice.Write(ctx, websocket.MessageText, []byte(frame)); err != nil {
+				t.Fatalf("write call.signal %d: %v", i, err)
+			}
+		}
+		// Send a ping after the burst to synchronize readLoop completion.
+		if err := alice.Write(ctx, websocket.MessageText, []byte(`{"t":"ping"}`)); err != nil {
+			t.Fatalf("write ping: %v", err)
+		}
+		if ev := readEvent(t, alice); ev.Type != EventPong {
+			t.Fatalf("expected pong after burst, got %+v", ev)
+		}
+		if got := handled.Load(); got != 5 {
+			t.Fatalf("callFrameHook invocations = %d, want exactly 5 (burst cap)", got)
 		}
 	})
 }

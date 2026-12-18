@@ -6,9 +6,12 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/applysetup"
 	"github.com/Busnes-app/ky_server_base/internal/store"
 	"github.com/Busnes-app/ky_server_base/internal/testdb"
 )
@@ -526,64 +529,187 @@ func TestRoomMembershipGenAndVerifyRoomMembers(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Initial membership_gen is 0.
+	// Initial membership_gen is 1 (never 0 for persisted rooms).
 	gens, err := st.Chat().ListUserRoomGens(ctx, store.DefaultTenantID, "u_mg_a")
-	if err != nil || gens[rm.ID] != 0 {
-		t.Fatalf("initial ListUserRoomGens = (%v, %v), want %s:0", gens, err, rm.ID)
+	if err != nil || gens[rm.ID] != 1 {
+		t.Fatalf("initial ListUserRoomGens = (%v, %v), want %s:1", gens, err, rm.ID)
+	}
+	if liveGen, err := st.Chat().GetRoomMembershipGen(ctx, rm.ID); err != nil || liveGen != 1 {
+		t.Fatalf("initial GetRoomMembershipGen = (%d, %v), want 1", liveGen, err)
 	}
 
-	// AddRoomMember increments membership_gen atomically to 1.
+	// AddRoomMember increments membership_gen atomically to 2.
 	addM := &store.RoomMember{TenantID: store.DefaultTenantID, RoomID: rm.ID, UserID: "u_mg_c", Role: store.RoomRoleMember}
 	if err := st.Chat().AddRoomMember(ctx, addM); err != nil {
 		t.Fatal(err)
 	}
-	if addM.RoomMembershipGen != 1 {
-		t.Fatalf("AddRoomMember RoomMembershipGen = %d, want 1", addM.RoomMembershipGen)
+	if addM.RoomMembershipGen != 2 {
+		t.Fatalf("AddRoomMember RoomMembershipGen = %d, want 2", addM.RoomMembershipGen)
 	}
 
-	// RemoveRoomMemberWithBots increments membership_gen atomically to 2.
+	// RemoveRoomMemberWithBots increments membership_gen atomically to 3.
 	changes, err := st.Chat().RemoveRoomMemberWithBots(ctx, store.DefaultTenantID, rm.ID, "u_mg_b")
-	if err != nil || len(changes) != 1 || changes[0].MembershipGen != 2 {
-		t.Fatalf("RemoveRoomMemberWithBots = (%+v, %v), want MembershipGen=2", changes, err)
+	if err != nil || len(changes) != 1 || changes[0].MembershipGen != 3 {
+		t.Fatalf("RemoveRoomMemberWithBots = (%+v, %v), want MembershipGen=3", changes, err)
 	}
 
-	// CreateMessage / EditMessage / DeleteMessage / GetRoomMember all carry membership_gen=2.
+	// CreateMessage / EditMessage / DeleteMessage / GetRoomMember all carry membership_gen=3.
 	msg, created, err := st.Chat().CreateMessage(ctx, store.CreateMessageParams{
 		TenantID: store.DefaultTenantID, RoomID: rm.ID, SenderID: "u_mg_a", SenderName: "A",
 		Encoding: store.MessageEncodingPlainV1, Body: "hello",
 	})
-	if err != nil || !created || msg.RoomMembershipGen != 2 {
-		t.Fatalf("CreateMessage = (%+v, %v, %v), want RoomMembershipGen=2", msg, created, err)
+	if err != nil || !created || msg.RoomMembershipGen != 3 {
+		t.Fatalf("CreateMessage = (%+v, %v, %v), want RoomMembershipGen=3", msg, created, err)
 	}
 	edited, err := st.Chat().EditMessage(ctx, store.DefaultTenantID, rm.ID, msg.ID, "u_mg_a", "edited", store.MessageEncodingPlainV1)
-	if err != nil || edited.RoomMembershipGen != 2 {
-		t.Fatalf("EditMessage = (%+v, %v), want RoomMembershipGen=2", edited, err)
+	if err != nil || edited.RoomMembershipGen != 3 {
+		t.Fatalf("EditMessage = (%+v, %v), want RoomMembershipGen=3", edited, err)
 	}
 	deleted, err := st.Chat().DeleteMessage(ctx, store.DefaultTenantID, rm.ID, msg.ID, "u_mg_a", true)
-	if err != nil || deleted.RoomMembershipGen != 2 {
-		t.Fatalf("DeleteMessage = (%+v, %v), want RoomMembershipGen=2", deleted, err)
+	if err != nil || deleted.RoomMembershipGen != 3 {
+		t.Fatalf("DeleteMessage = (%+v, %v), want RoomMembershipGen=3", deleted, err)
 	}
 	mem, err := st.Chat().GetRoomMember(ctx, store.DefaultTenantID, rm.ID, "u_mg_a")
-	if err != nil || mem.RoomMembershipGen != 2 {
-		t.Fatalf("GetRoomMember = (%+v, %v), want RoomMembershipGen=2", mem, err)
+	if err != nil || mem.RoomMembershipGen != 3 {
+		t.Fatalf("GetRoomMember = (%+v, %v), want RoomMembershipGen=3", mem, err)
 	}
 
-	// BatchListUserRoomGens and VerifyRoomMembers reflect live membership and gen=2.
+	// BatchListUserRoomGens and VerifyRoomMembers reflect live membership and gen=3.
 	batch, err := st.Chat().BatchListUserRoomGens(ctx, store.DefaultTenantID, []string{"u_mg_a", "u_mg_b", "u_mg_c"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if batch["u_mg_a"][rm.ID] != 2 || batch["u_mg_c"][rm.ID] != 2 || len(batch["u_mg_b"]) != 0 {
-		t.Fatalf("BatchListUserRoomGens = %+v, want a=2 c=2 b=empty", batch)
+	if batch["u_mg_a"][rm.ID] != 3 || batch["u_mg_c"][rm.ID] != 3 || len(batch["u_mg_b"]) != 0 {
+		t.Fatalf("BatchListUserRoomGens = %+v, want a=3 c=3 b=empty", batch)
 	}
 	vgen, active, err := st.Chat().VerifyRoomMembers(ctx, store.DefaultTenantID, rm.ID, []string{"u_mg_a", "u_mg_b", "u_mg_c"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if vgen != 2 || !active["u_mg_a"] || active["u_mg_b"] || !active["u_mg_c"] {
-		t.Fatalf("VerifyRoomMembers = (gen=%d, active=%+v), want gen=2 a=true b=false c=true", vgen, active)
+	if vgen != 3 || !active["u_mg_a"] || active["u_mg_b"] || !active["u_mg_c"] {
+		t.Fatalf("VerifyRoomMembers = (gen=%d, active=%+v), want gen=3 a=true b=false c=true", vgen, active)
 	}
 	if _, _, err := st.Chat().VerifyRoomMembers(ctx, store.DefaultTenantID, "rm_missing", []string{"u_mg_a"}); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("VerifyRoomMembers(missing) err = %v, want ErrNotFound", err)
+	}
+}
+
+// Verify absent installer.config is never cached installer.config locally. Two SQLStore instances sharing
+// one primary DB must immediately observe ApplyInstaller commits across replicas in both
+// InstallerUserAllowed and BatchValidateActiveSessions, including under concurrent reads.
+func TestInstallerOwnershipNoAbsentCacheAcrossReplicas(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	cfg := testdb.Config(t)
+
+	storeA, err := store.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = storeA.Close() })
+
+	storeB, err := store.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = storeB.Close() })
+	sqlA := storeA.(*store.SQLStore)
+
+	unowned := &store.User{
+		ID:          "u_unowned_f",
+		Username:    "unowned-f",
+		Email:       "unowned-f@example.com",
+		DisplayName: "Unowned",
+		Role:        "user",
+		Status:      "active",
+		SSOProvider: "kyidentity",
+		SSOSubject:  "sub-unowned-f",
+	}
+	if err := storeA.Users().CreateUser(ctx, unowned); err != nil {
+		t.Fatal(err)
+	}
+	tokHash := "tok_hash_unowned_f"
+	if err := storeA.Sessions().CreateSession(ctx, &store.Session{
+		TokenHash: tokHash,
+		UserID:    unowned.ID,
+		ExpiresAt: time.Now().UTC().Add(time.Hour),
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Step 1: Observe absence on Store A (both HTTP auth helper and WS batch validator).
+	allowed, err := storeA.InstallerUserAllowed(ctx, unowned)
+	if err != nil || !allowed {
+		t.Fatalf("before ApplyInstaller: InstallerUserAllowed = (%v, %v), want (true, nil)", allowed, err)
+	}
+	batchBefore, err := sqlA.BatchValidateActiveSessions(ctx, false, map[string]string{tokHash: unowned.ID})
+	if err != nil || !batchBefore[tokHash] {
+		t.Fatalf("before ApplyInstaller: BatchValidateActiveSessions = (%v, %v), want confirmed", batchBefore, err)
+	}
+
+	// Step 2: Hammer Store A with concurrent overlapping reads while Store B commits ApplyInstaller.
+	// A stale-fill cache bug would allow a pre-commit absent read on A to repopulate the cache after B commits.
+	stopRace := make(chan struct{})
+	var raceWG sync.WaitGroup
+	var raceErr atomic.Value
+	for range 4 {
+		raceWG.Add(1)
+		go func() {
+			defer raceWG.Done()
+			for {
+				select {
+				case <-stopRace:
+					return
+				default:
+					if _, err := storeA.InstallerUserAllowed(ctx, unowned); err != nil && !errors.Is(err, store.ErrNotFound) {
+						raceErr.Store(err)
+					}
+					if _, err := sqlA.BatchValidateActiveSessions(ctx, false, map[string]string{tokHash: unowned.ID}); err != nil {
+						raceErr.Store(err)
+					}
+				}
+			}
+		}()
+	}
+
+	bundle := applysetup.Common{
+		Schema:  applysetup.Schema,
+		Service: "kymessage",
+		SetupID: "12345678-1234-1234-1234-123456789abd",
+		SSO: &applysetup.SSO{
+			IssuerURL:           "https://identity.example",
+			ClientID:            "message",
+			ClientSecretFile:    "/data/installer/client.secret",
+			DirectorySecretFile: "/data/installer/directory.secret",
+			RedirectURI:         "https://message.example/api/sso/kyidentity/callback",
+		},
+		Admins:   []applysetup.Identity{{Issuer: "https://identity.example", Subject: "owner-f", Username: "owner-admin-f"}},
+		Everyday: []applysetup.Identity{{Issuer: "https://identity.example", Subject: "daily-f", Username: "everyday-f"}},
+	}
+	if _, err := storeB.ApplyInstaller(ctx, bundle, false); err != nil {
+		close(stopRace)
+		raceWG.Wait()
+		t.Fatalf("storeB.ApplyInstaller: %v", err)
+	}
+	close(stopRace)
+	raceWG.Wait()
+	if v := raceErr.Load(); v != nil {
+		t.Fatalf("concurrent Store A lookup error: %v", v)
+	}
+
+	// Step 3: Store A MUST immediately refuse the unowned identity in BOTH InstallerUserAllowed
+	// AND BatchValidateActiveSessions (no stale cache, even after overlapping reads).
+	for i := range 5 {
+		allowed, err = storeA.InstallerUserAllowed(ctx, unowned)
+		if allowed {
+			t.Fatalf("check %d after ApplyInstaller: Store A InstallerUserAllowed = (true, %v), want false", i, err)
+		}
+		batchAfter, err := sqlA.BatchValidateActiveSessions(ctx, false, map[string]string{tokHash: unowned.ID})
+		if err != nil {
+			t.Fatalf("check %d after ApplyInstaller: Store A BatchValidateActiveSessions err = %v", i, err)
+		}
+		if batchAfter[tokHash] {
+			t.Fatalf("check %d after ApplyInstaller: Store A BatchValidateActiveSessions confirmed unowned session %+v, want empty", i, batchAfter)
+		}
 	}
 }

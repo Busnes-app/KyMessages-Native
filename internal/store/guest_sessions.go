@@ -197,32 +197,51 @@ func (g *GuestSessionStore) Exists(ctx context.Context, guestID string) (bool, e
 	return err == nil, err
 }
 
+func (g *GuestSessionStore) deleteAndBump(ctx context.Context, query string, args ...any) ([]GuestSession, error) {
+	rows, err := g.list(ctx, query, args...)
+	if err != nil || len(rows) == 0 {
+		return rows, err
+	}
+	seen := make(map[string]struct{}, len(rows))
+	for _, r := range rows {
+		if r.RoomID == "" {
+			continue
+		}
+		if _, ok := seen[r.RoomID]; ok {
+			continue
+		}
+		seen[r.RoomID] = struct{}{}
+		_, _ = g.s.db.ExecContext(ctx, g.s.rebind(`UPDATE rooms SET membership_gen = membership_gen + 1 WHERE id = ?`), r.RoomID)
+	}
+	return rows, nil
+}
+
 // Delete removes guestID's session (in roomID when roomID is set) and returns it.
 func (g *GuestSessionStore) Delete(ctx context.Context, roomID, guestID string) ([]GuestSession, error) {
 	if roomID == "" {
-		return g.list(ctx, `DELETE FROM meeting_guest_sessions WHERE guest_id = ? RETURNING `+guestSessionCols, guestID)
+		return g.deleteAndBump(ctx, `DELETE FROM meeting_guest_sessions WHERE guest_id = ? RETURNING `+guestSessionCols, guestID)
 	}
-	return g.list(ctx, `DELETE FROM meeting_guest_sessions WHERE guest_id = ? AND room_id = ? RETURNING `+guestSessionCols, guestID, roomID)
+	return g.deleteAndBump(ctx, `DELETE FROM meeting_guest_sessions WHERE guest_id = ? AND room_id = ? RETURNING `+guestSessionCols, guestID, roomID)
 }
 
 // DeleteIfUnseen removes guestID's session only if no replica touched it for idle.
 func (g *GuestSessionStore) DeleteIfUnseen(ctx context.Context, guestID string, idle time.Duration) ([]GuestSession, error) {
-	return g.list(ctx, `DELETE FROM meeting_guest_sessions WHERE guest_id = ? AND seen_at <= `+g.s.dbNowMillis()+` - ? RETURNING `+guestSessionCols, guestID, idle.Milliseconds())
+	return g.deleteAndBump(ctx, `DELETE FROM meeting_guest_sessions WHERE guest_id = ? AND seen_at <= `+g.s.dbNowMillis()+` - ? RETURNING `+guestSessionCols, guestID, idle.Milliseconds())
 }
 
 // DeleteRoom removes every session in roomID.
 func (g *GuestSessionStore) DeleteRoom(ctx context.Context, roomID string) ([]GuestSession, error) {
-	return g.list(ctx, `DELETE FROM meeting_guest_sessions WHERE room_id = ? RETURNING `+guestSessionCols, roomID)
+	return g.deleteAndBump(ctx, `DELETE FROM meeting_guest_sessions WHERE room_id = ? RETURNING `+guestSessionCols, roomID)
 }
 
 // DeleteTenant removes every session of tenantID.
 func (g *GuestSessionStore) DeleteTenant(ctx context.Context, tenantID string) ([]GuestSession, error) {
-	return g.list(ctx, `DELETE FROM meeting_guest_sessions WHERE tenant_id = ? RETURNING `+guestSessionCols, tenantID)
+	return g.deleteAndBump(ctx, `DELETE FROM meeting_guest_sessions WHERE tenant_id = ? RETURNING `+guestSessionCols, tenantID)
 }
 
 // DeleteKey removes the session of one invite.
 func (g *GuestSessionStore) DeleteKey(ctx context.Context, tenantID, meetingID, guestKey string) ([]GuestSession, error) {
-	return g.list(ctx, `DELETE FROM meeting_guest_sessions WHERE tenant_id = ? AND meeting_id = ? AND guest_key = ? RETURNING `+guestSessionCols, tenantID, meetingID, guestKey)
+	return g.deleteAndBump(ctx, `DELETE FROM meeting_guest_sessions WHERE tenant_id = ? AND meeting_id = ? AND guest_key = ? RETURNING `+guestSessionCols, tenantID, meetingID, guestKey)
 }
 
 // alias is a fixed internal SQL identifier. Invitation binding and scheduling are checked

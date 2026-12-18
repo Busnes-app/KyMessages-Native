@@ -295,6 +295,7 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		chatHub.SetRoomGenSource(st.Chat().ListUserRoomGens)
 		chatHub.SetBatchRoomGenSource(st.Chat().BatchListUserRoomGens)
 		chatHub.SetRoomMemberVerifier(st.Chat().VerifyRoomMembers)
+		chatHub.SetRoomGenLookup(st.Chat().GetRoomMembershipGen)
 	}
 	var chatStore store.ChatStore
 	if st != nil {

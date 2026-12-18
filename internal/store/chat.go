@@ -699,6 +699,18 @@ func (c *chatStore) BatchListUserRoomGens(ctx context.Context, tenantID string, 
 	return out, nil
 }
 
+func (c *chatStore) GetRoomMembershipGen(ctx context.Context, roomID string) (int64, error) {
+	if roomID == "" {
+		return 0, ErrNotFound
+	}
+	var gen int64
+	err := c.store.db.QueryRowContext(ctx, c.store.rebind(`SELECT membership_gen FROM rooms WHERE id = ?`), roomID).Scan(&gen)
+	if errorsIs(err, sql.ErrNoRows) {
+		return 0, ErrNotFound
+	}
+	return gen, err
+}
+
 func (c *chatStore) VerifyRoomMembers(ctx context.Context, tenantID, roomID string, userIDs []string) (int64, map[string]bool, error) {
 	tenantID = normalizeTenant(tenantID)
 	seen := make(map[string]struct{}, len(userIDs))

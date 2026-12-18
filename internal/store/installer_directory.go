@@ -153,32 +153,16 @@ func (s *SQLStore) ApplyInstallerDirectory(ctx context.Context, issuer, subject,
 	return revoked, nil
 }
 
-func (s *SQLStore) cachedInstallerConfig(ctx context.Context) (bool, string, error) {
-	if cached := s.installerCfg.Load(); cached != nil {
-		return cached.present, cached.raw, nil
-	}
-	raw, err := s.Settings().GetSetting(ctx, InstallerConfigKey)
-	if errors.Is(err, ErrNotFound) {
-		s.installerCfg.Store(&cachedInstallerCfg{present: false})
-		return false, "", nil
-	}
-	if err != nil {
-		return false, "", err
-	}
-	s.installerCfg.Store(&cachedInstallerCfg{present: true, raw: raw})
-	return true, raw, nil
-}
-
 func (s *SQLStore) InstallerUserAllowed(ctx context.Context, u *User) (bool, error) {
 	if u.SSOProvider != "kyidentity" {
 		return true, nil
 	}
-	present, raw, err := s.cachedInstallerConfig(ctx)
+	raw, err := s.Settings().GetSetting(ctx, InstallerConfigKey)
+	if errors.Is(err, ErrNotFound) {
+		return true, nil
+	}
 	if err != nil {
 		return false, err
-	}
-	if !present {
-		return true, nil
 	}
 	var cfg struct {
 		SSO struct {

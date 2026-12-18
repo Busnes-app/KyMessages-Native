@@ -588,6 +588,9 @@ type ChatStore interface {
 	ListUserRoomGens(ctx context.Context, tenantID, userID string) (map[string]int64, error)
 	// BatchListUserRoomGens returns room_id -> membership_gen per user in userIDs from the primary.
 	BatchListUserRoomGens(ctx context.Context, tenantID string, userIDs []string) (map[string]map[string]int64, error)
+	// GetRoomMembershipGen reads the room's current membership_gen directly from the primary.
+	// Returns ErrNotFound if the room does not exist.
+	GetRoomMembershipGen(ctx context.Context, roomID string) (int64, error)
 	// VerifyRoomMembers reads the room's current membership_gen and which of userIDs are live
 	// members in a single primary query. Returns ErrNotFound if the room does not exist.
 	VerifyRoomMembers(ctx context.Context, tenantID, roomID string, userIDs []string) (int64, map[string]bool, error)

@@ -11,11 +11,12 @@ import (
 
 // Migration represents an incremental schema change step.
 type Migration struct {
-	Version  int
-	Name     string
-	SQLite   string
-	Postgres string
-	After    func(ctx context.Context, tx *sql.Tx, driver string) error
+	Version             int
+	Name                string
+	SQLite              string
+	Postgres            string
+	PostgresLockTimeout string
+	After               func(ctx context.Context, tx *sql.Tx, driver string) error
 }
 
 var registry = []Migration{
@@ -327,8 +328,8 @@ ALTER TABLE mfa_challenges ADD COLUMN password_hash TEXT NOT NULL DEFAULT '';`,
 	{Version: 82, Name: "retained_version_checks", SQLite: retainedVersionChecksSchema, Postgres: retainedVersionChecksSchema},
 	// Lifecycle erasure: purge timing and the uploader of each queued blob delete.
 	{Version: 83, Name: "hosted_erasure_state", SQLite: tenantPurgeChecksSchema, Postgres: tenantPurgeChecksSchema},
-	// Scale indexing: drop redundant message indexes, add partial OTK index, and HOT fillfactor.
-	{Version: 84, Name: "perf_scale_indexes", SQLite: perfScaleIndexesSQLite, Postgres: perfScaleIndexesPostgres},
+	// Scale indexing: rooms.membership_gen (online index/fillfactor work runs post-migration on PostgreSQL).
+	{Version: 84, Name: "perf_scale_indexes", SQLite: perfScaleIndexesSQLite, Postgres: perfScaleIndexesPostgres, PostgresLockTimeout: pgOnlineLockTimeout},
 }
 
 const tenantDirectorySchema = `
@@ -706,9 +707,17 @@ UPDATE messaging_devices SET suspended_at = `
 // ErrNewerSchema is a database already migrated past this build's newest migration.
 var ErrNewerSchema = errors.New("database schema is newer than this build")
 
-// Run executes all pending migrations for the specified database driver.
+// Run executes all pending migrations for the specified database driver, followed on
+// PostgreSQL by idempotent non-transactional CONCURRENTLY online index maintenance.
 func Run(ctx context.Context, db *sql.DB, driver string) error {
-	return runMigrations(ctx, db, driver, registry)
+	if err := runMigrations(ctx, db, driver, registry); err != nil {
+		return err
+	}
+	switch strings.ToLower(driver) {
+	case "postgres", "postgresql":
+		return EnsurePostgresOnlineIndexes(ctx, db)
+	}
+	return nil
 }
 
 func runMigrations(ctx context.Context, db *sql.DB, driver string, list []Migration) error {
@@ -803,34 +812,62 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 			ddl = m.Postgres
 		}
 
-		tx, err := q.BeginTx(ctx, nil)
-		if err != nil {
-			return fmt.Errorf("failed to begin migration tx for v%d: %w", m.Version, err)
+		maxAttempts := 1
+		if driver == "postgres" && m.PostgresLockTimeout != "" {
+			maxAttempts = pgOnlineMaxAttempts
 		}
-
-		if _, err := tx.ExecContext(ctx, ddl); err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("failed executing migration v%d (%s): %w", m.Version, m.Name, err)
-		}
-		if m.After != nil {
-			if err := m.After(ctx, tx, driver); err != nil {
-				_ = tx.Rollback()
-				return fmt.Errorf("failed post-migration hook v%d (%s): %w", m.Version, m.Name, err)
+		backoff := pgOnlineInitialBackoff
+		for attempt := range maxAttempts {
+			tx, err := q.BeginTx(ctx, nil)
+			if err != nil {
+				return fmt.Errorf("failed to begin migration tx for v%d: %w", m.Version, err)
 			}
-		}
+			if driver == "postgres" && m.PostgresLockTimeout != "" {
+				if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout = '`+m.PostgresLockTimeout+`'`); err != nil {
+					_ = tx.Rollback()
+					return fmt.Errorf("failed setting lock_timeout for v%d (%s): %w", m.Version, m.Name, err)
+				}
+			}
 
-		recordQuery := "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)"
-		if driver == "postgres" {
-			recordQuery = "INSERT INTO schema_migrations (version, name, applied_at) VALUES ($1, $2, $3)"
-		}
+			if _, err := tx.ExecContext(ctx, ddl); err != nil {
+				_ = tx.Rollback()
+				if driver == "postgres" && m.PostgresLockTimeout != "" && isRetryablePGLockErr(err) && attempt < maxAttempts-1 {
+					if serr := sleepWithContext(ctx, backoff); serr != nil {
+						return fmt.Errorf("failed executing migration v%d (%s): %w", m.Version, m.Name, serr)
+					}
+					backoff = min(backoff*2, pgOnlineMaxBackoff)
+					continue
+				}
+				return fmt.Errorf("failed executing migration v%d (%s): %w", m.Version, m.Name, err)
+			}
+			if m.After != nil {
+				if err := m.After(ctx, tx, driver); err != nil {
+					_ = tx.Rollback()
+					return fmt.Errorf("failed post-migration hook v%d (%s): %w", m.Version, m.Name, err)
+				}
+			}
 
-		if _, err := tx.ExecContext(ctx, recordQuery, m.Version, m.Name, time.Now().UTC()); err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("failed to record migration v%d: %w", m.Version, err)
-		}
+			recordQuery := "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)"
+			if driver == "postgres" {
+				recordQuery = "INSERT INTO schema_migrations (version, name, applied_at) VALUES ($1, $2, $3)"
+			}
 
-		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("failed to commit migration v%d: %w", m.Version, err)
+			if _, err := tx.ExecContext(ctx, recordQuery, m.Version, m.Name, time.Now().UTC()); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("failed to record migration v%d: %w", m.Version, err)
+			}
+
+			if err := tx.Commit(); err != nil {
+				if driver == "postgres" && m.PostgresLockTimeout != "" && isRetryablePGLockErr(err) && attempt < maxAttempts-1 {
+					if serr := sleepWithContext(ctx, backoff); serr != nil {
+						return fmt.Errorf("failed to commit migration v%d: %w", m.Version, serr)
+					}
+					backoff = min(backoff*2, pgOnlineMaxBackoff)
+					continue
+				}
+				return fmt.Errorf("failed to commit migration v%d: %w", m.Version, err)
+			}
+			break
 		}
 	}
 
