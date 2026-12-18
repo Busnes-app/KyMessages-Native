@@ -2494,3 +2494,191 @@ func TestHubResync300SmallTenantsNoHealthyWatchdogClose(t *testing.T) {
 	t.Run("merged_multi_tenant_batch_source", func(t *testing.T) { runCase(t, true) })
 	t.Run("per_tenant_batch_fallback_300_tenants", func(t *testing.T) { runCase(t, false) })
 }
+
+type recordingBus struct {
+	mu     sync.Mutex
+	events []Event
+}
+
+func (b *recordingBus) PublishRoom(_ context.Context, _ string, ev Event) error {
+	b.mu.Lock()
+	b.events = append(b.events, ev)
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *recordingBus) PublishUser(_ context.Context, _ string, ev Event) error {
+	b.mu.Lock()
+	b.events = append(b.events, ev)
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *recordingBus) Run(ctx context.Context, _ func(Event)) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (b *recordingBus) count() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.events)
+}
+
+// TestSendToUserLocalReturnsFalseAndTriggersFallbackWhenDropped proves that SendToUserLocal
+// returns true for call.signal / call.migrate ONLY when a frame is actually enqueued for a
+// verified, subscribed local socket. Whenever local delivery is dropped (unsubscribed room,
+// roomCalls mismatch/empty SessionHash, missing room verifier, or failed verification),
+// SendToUserLocal returns false so CallManager.deliverToUser falls back to PublishUser.
+func TestSendToUserLocalReturnsFalseAndTriggersFallbackWhenDropped(t *testing.T) {
+	t.Parallel()
+
+	makeClient := func(hub *Hub, uid, roomID, callRoomID, sessionHash string, gen int64) *Client {
+		c := &Client{
+			hub:         hub,
+			tenantID:    store.DefaultTenantID,
+			userID:      uid,
+			sessionHash: sessionHash,
+			callRoomID:  callRoomID,
+			send:        make(chan []byte, 4),
+			stop:        make(chan struct{}),
+			rooms:       map[string]struct{}{},
+			roomGen:     map[string]int64{},
+		}
+		var initial []string
+		if roomID != "" {
+			c.rooms[roomID] = struct{}{}
+			c.roomGen[roomID] = gen
+			initial = []string{roomID}
+		}
+		hub.register(c, initial)
+		return c
+	}
+
+	t.Run("not_subscribed_to_room_falls_back_to_bus", func(t *testing.T) {
+		bus := &recordingBus{}
+		hub := NewHub(bus)
+		defer hub.Close()
+		hub.SetRoomMemberVerifier(func(_ context.Context, _, _ string, ids []string) (int64, map[string]bool, error) {
+			out := map[string]bool{}
+			for _, id := range ids {
+				out[id] = true
+			}
+			return 2, out, nil
+		})
+		c := makeClient(hub, "u_other_room", "rm_other", "", "sess_1", 2)
+		defer hub.unregister(c)
+
+		cm := &CallManager{hub: hub}
+		ev := Event{Type: EventCallSignal, RoomID: "rm_target", UserID: "u_other_room", MembershipGen: 2, Data: MustMarshalData(map[string]string{"k": "v"})}
+		if hub.SendToUserLocal("u_other_room", ev) {
+			t.Fatal("SendToUserLocal returned true for unsubscribed room")
+		}
+		cm.deliverToUser(context.Background(), "u_other_room", ev)
+		if bus.count() != 1 {
+			t.Fatalf("deliverToUser bus fallback count = %d, want 1", bus.count())
+		}
+		if len(c.send) != 0 {
+			t.Fatalf("unsubscribed socket received %d frames, want 0", len(c.send))
+		}
+	})
+
+	t.Run("room_calls_chat_socket_or_empty_session_falls_back_to_bus", func(t *testing.T) {
+		bus := &recordingBus{}
+		hub := NewHub(bus)
+		defer hub.Close()
+		hub.EnableRoomCalls(nil)
+		hub.SetRoomMemberVerifier(func(_ context.Context, _, _ string, ids []string) (int64, map[string]bool, error) {
+			out := map[string]bool{}
+			for _, id := range ids {
+				out[id] = true
+			}
+			return 2, out, nil
+		})
+		// User has an ordinary chat socket on this pod (callRoomID == ""), while their call socket is on another pod.
+		chatSock := makeClient(hub, "u_rc", "rm_rc", "", "sess_rc", 2)
+		defer hub.unregister(chatSock)
+
+		cm := &CallManager{hub: hub}
+		ev := Event{Type: EventCallMigrate, RoomID: "rm_rc", UserID: "u_rc", SessionHash: "sess_rc", MembershipGen: 2, Data: MustMarshalData(map[string]string{"m": "1"})}
+		if hub.SendToUserLocal("u_rc", ev) {
+			t.Fatal("SendToUserLocal returned true when roomCalls had only a chat socket")
+		}
+		cm.deliverToUser(context.Background(), "u_rc", ev)
+		if bus.count() != 1 {
+			t.Fatalf("deliverToUser bus fallback count = %d, want 1", bus.count())
+		}
+
+		// Even with a call socket on this pod, empty SessionHash on a member event must drop and trigger fallback.
+		callSock := makeClient(hub, "u_rc", "rm_rc", "rm_rc", "sess_rc", 2)
+		defer hub.unregister(callSock)
+		evNoSess := Event{Type: EventCallSignal, RoomID: "rm_rc", UserID: "u_rc", SessionHash: "", MembershipGen: 2, Data: MustMarshalData(map[string]string{"m": "2"})}
+		if hub.SendToUserLocal("u_rc", evNoSess) {
+			t.Fatal("SendToUserLocal returned true with empty SessionHash under roomCalls")
+		}
+		cm.deliverToUser(context.Background(), "u_rc", evNoSess)
+		if bus.count() != 2 {
+			t.Fatalf("deliverToUser bus fallback count after empty SessionHash = %d, want 2", bus.count())
+		}
+	})
+
+	t.Run("no_verifier_fails_closed_and_triggers_fallback", func(t *testing.T) {
+		bus := &recordingBus{}
+		hub := NewHub(bus)
+		defer hub.Close()
+		c := makeClient(hub, "u_nv", "rm_nv", "", "sess_nv", 1)
+		defer hub.unregister(c)
+
+		cm := &CallManager{hub: hub}
+		ev := Event{Type: EventCallSignal, RoomID: "rm_nv", UserID: "u_nv", MembershipGen: 1, Data: MustMarshalData(map[string]string{"k": "v"})}
+		if hub.SendToUserLocal("u_nv", ev) {
+			t.Fatal("SendToUserLocal returned true with no room verifier configured")
+		}
+		cm.deliverToUser(context.Background(), "u_nv", ev)
+		if bus.count() != 1 {
+			t.Fatalf("deliverToUser bus fallback count = %d, want 1", bus.count())
+		}
+		if len(c.send) != 0 {
+			t.Fatalf("unverified socket received %d frames, want 0", len(c.send))
+		}
+	})
+
+	t.Run("failed_verify_returns_false_and_verified_delivery_returns_true", func(t *testing.T) {
+		bus := &recordingBus{}
+		hub := NewHub(bus)
+		defer hub.Close()
+		allow := false
+		hub.SetRoomMemberVerifier(func(_ context.Context, _, _ string, ids []string) (int64, map[string]bool, error) {
+			out := map[string]bool{}
+			for _, id := range ids {
+				out[id] = allow
+			}
+			return 3, out, nil
+		})
+		removed := makeClient(hub, "u_fv", "rm_fv", "", "sess_fv", 1)
+		defer hub.unregister(removed)
+
+		cm := &CallManager{hub: hub}
+		ev := Event{Type: EventCallSignal, RoomID: "rm_fv", UserID: "u_fv", MembershipGen: 3, Data: MustMarshalData(map[string]string{"k": "v"})}
+		cm.deliverToUser(context.Background(), "u_fv", ev)
+		if bus.count() != 1 {
+			t.Fatalf("failed verify fallback bus count = %d, want 1", bus.count())
+		}
+		if len(removed.send) != 0 {
+			t.Fatalf("removed socket received %d frames, want 0", len(removed.send))
+		}
+
+		// Verified, subscribed local socket receives the frame directly and skips bus publish.
+		allow = true
+		live := makeClient(hub, "u_ok", "rm_fv", "", "sess_ok", 1)
+		defer hub.unregister(live)
+		evOK := Event{Type: EventCallSignal, RoomID: "rm_fv", UserID: "u_ok", MembershipGen: 3, Data: MustMarshalData(map[string]string{"k": "ok"})}
+		cm.deliverToUser(context.Background(), "u_ok", evOK)
+		if bus.count() != 1 {
+			t.Fatalf("verified local delivery should not publish to bus: count = %d, want 1", bus.count())
+		}
+		if len(live.send) != 1 {
+			t.Fatalf("verified local socket received %d frames, want 1", len(live.send))
+		}
+	})
+}

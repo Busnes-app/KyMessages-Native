@@ -1098,15 +1098,18 @@ func (h *Hub) SendToUserLocal(userID string, ev Event) bool {
 		return false
 	}
 	if ev.Type == EventCallSignal || ev.Type == EventCallMigrate {
-		h.mu.RLock()
-		hasLocal := len(h.byUser[userID]) > 0
-		h.mu.RUnlock()
-		if !hasLocal {
+		if ev.RoomID == "" {
 			return false
 		}
 		ev.UserID = userID
-		h.Dispatch(ev)
-		return true
+		sessionHash := ev.SessionHash
+		ev.SessionHash = ""
+		membershipGen := ev.MembershipGen
+		ev.MembershipGen = 0
+		if h.roomCalls {
+			return h.dispatchRoomCall(context.Background(), ev, sessionHash, membershipGen)
+		}
+		return h.dispatchDirectCall(context.Background(), ev, membershipGen)
 	}
 	raw, err := json.Marshal(ev)
 	if err != nil {
@@ -1118,12 +1121,13 @@ func (h *Hub) SendToUserLocal(userID string, ev Event) bool {
 	if len(targets) == 0 {
 		return false
 	}
+	delivered := false
 	for _, c := range targets {
-		if c.callRoomID == "" {
-			c.enqueue(raw)
+		if c.callRoomID == "" && c.enqueue(raw) {
+			delivered = true
 		}
 	}
-	return true
+	return delivered
 }
 
 // SubscribeUserToRoom subscribes all local WebSocket connections for userID to roomID.
@@ -2187,18 +2191,21 @@ func (c *Client) getRoomPending(roomID string) int {
 	return n
 }
 
-func (c *Client) enqueue(data []byte) {
+func (c *Client) enqueue(data []byte) bool {
 	select {
 	case <-c.stop:
-		return
+		return false
 	default:
 	}
 	select {
 	case c.send <- data:
+		return true
 	case <-c.stop:
+		return false
 	default:
 		// Slow consumer: disconnect rather than growing server memory.
 		c.kick(websocket.StatusTryAgainLater, "slow consumer")
+		return false
 	}
 }
 
@@ -2382,16 +2389,17 @@ type callVerifyOutcome struct {
 // dispatchRoomCall never sends a fresh media grant or call signal to another session or the
 // global chat socket. Primary membership-generation fencing, guest revocation checks, and
 // session revocation checks all precede delivery.
-func (h *Hub) dispatchRoomCall(parent context.Context, ev Event, sessionHash string, membershipGen int64) {
+func (h *Hub) dispatchRoomCall(parent context.Context, ev Event, sessionHash string, membershipGen int64) bool {
 	if ev.UserID == "" || ev.RoomID == "" {
-		return
+		return false
 	}
 	h.mu.RLock()
 	targets := copyClients(h.byUser[ev.UserID])
 	h.mu.RUnlock()
 	if len(targets) == 0 {
-		return
+		return false
 	}
+	delivered := false
 	var raw []byte
 	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 	defer cancel()
@@ -2480,28 +2488,32 @@ func (h *Hub) dispatchRoomCall(parent context.Context, ev Event, sessionHash str
 			var err error
 			raw, err = json.Marshal(ev)
 			if err != nil {
-				return
+				return delivered
 			}
 		}
-		c.enqueue(raw)
+		if c.enqueue(raw) {
+			delivered = true
+		}
 		if advanceGen > 0 {
 			c.setRoomGen(ev.RoomID, advanceGen)
 		}
 	}
+	return delivered
 }
 
 // dispatchDirectCall enforces the same primary generation fence and live guestValid check
 // for direct call.signal / call.migrate events delivered on single-mode chat sockets.
-func (h *Hub) dispatchDirectCall(parent context.Context, ev Event, membershipGen int64) {
+func (h *Hub) dispatchDirectCall(parent context.Context, ev Event, membershipGen int64) bool {
 	if ev.UserID == "" || ev.RoomID == "" {
-		return
+		return false
 	}
 	h.mu.RLock()
 	targets := copyClients(h.byUser[ev.UserID])
 	h.mu.RUnlock()
 	if len(targets) == 0 {
-		return
+		return false
 	}
+	delivered := false
 	var raw []byte
 	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 	defer cancel()
@@ -2571,14 +2583,17 @@ func (h *Hub) dispatchDirectCall(parent context.Context, ev Event, membershipGen
 			var err error
 			raw, err = json.Marshal(ev)
 			if err != nil {
-				return
+				return delivered
 			}
 		}
-		c.enqueue(raw)
+		if c.enqueue(raw) {
+			delivered = true
+		}
 		if advanceGen > 0 {
 			c.setRoomGen(ev.RoomID, advanceGen)
 		}
 	}
+	return delivered
 }
 
 // CloseRoomCalls makes clients reconnect through the room's new edge affinity after loss
