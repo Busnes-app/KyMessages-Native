@@ -219,7 +219,7 @@ type attemptLimiter struct {
 	shared store.Store
 	mu     sync.Mutex
 	m      map[string]attemptWindow
-	// cap bounds the map when callers influence the keys; zero means unbounded.
+	// cap hard-bounds the in-memory map; zero defaults to attemptsCap.
 	cap int
 }
 
@@ -237,7 +237,13 @@ type attemptLimiter struct {
 // long window could keep the one-minute login counter from ever reaching its limit. Every key
 // is therefore equally likely to go. No key carries caller-supplied bytes, and IPv6 clients
 // share one key per /64, so filling the map costs an attacker a distinct IPv4 address or /64.
-const attemptsCap = 10000
+const (
+	attemptsCap          = 10000
+	localChatAttemptsCap = 20000
+	// attemptsEvictSample bounds the number of random map entries inspected under mu when
+	// reclaiming expired windows before falling back to unbiased random eviction.
+	attemptsEvictSample = 16
+)
 
 // sharedLimitTimeout bounds one shared-limit database call.
 const sharedLimitTimeout = 2 * time.Second
@@ -389,8 +395,8 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		appURLParsed:      parsedAppURL,
 		appOrigin:         appOrigin,
 		clientAttempts:    attemptLimiter{m: make(map[string]attemptWindow), cap: attemptsCap},
-		accountAttempts:   attemptLimiter{m: make(map[string]attemptWindow)},
-		localChatAttempts: attemptLimiter{m: make(map[string]attemptWindow)},
+		accountAttempts:   attemptLimiter{m: make(map[string]attemptWindow), cap: attemptsCap},
+		localChatAttempts: attemptLimiter{m: make(map[string]attemptWindow), cap: localChatAttemptsCap},
 		ipHasher:          iphash.New(),
 	}
 
@@ -506,38 +512,44 @@ func (l *attemptLimiter) allow(key string, limit int, window time.Duration) bool
 	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if _, known := l.m[key]; !known {
-		if l.cap > 0 && len(l.m) >= l.cap {
-			l.makeRoom(now)
-		} else if l.cap == 0 && len(l.m) >= attemptsCap {
-			for candidate, w := range l.m {
-				if now.After(w.reset) {
-					delete(l.m, candidate)
-				}
-			}
-		}
+	if l.m == nil {
+		l.m = make(map[string]attemptWindow)
+	}
+	effectiveCap := l.cap
+	if effectiveCap <= 0 {
+		effectiveCap = attemptsCap
+	}
+	if _, known := l.m[key]; !known && len(l.m) >= effectiveCap {
+		l.makeRoom(now, effectiveCap)
 	}
 	entry := bumpWindow(l.m[key], now, window)
 	l.m[key] = entry
 	return entry.count <= limit
 }
 
-// makeRoom frees a slot for a new key: it drops every expired window, and if the map is still
-// full it drops one live entry chosen at random, never the one nearest expiry. Caller holds
-// mu. The scan is O(cap) and only runs for a new key while the map is full; 10 000 entries is
-// microseconds.
-func (l *attemptLimiter) makeRoom(now time.Time) {
+// makeRoom frees at least one slot for a new key in O(1) bounded work under mu: it inspects at
+// most attemptsEvictSample random entries, deleting any expired windows found, and if the map
+// is still at or above limit it drops the first sampled entry as an unbiased random victim
+// (never picking the entry nearest expiry). Caller holds mu.
+func (l *attemptLimiter) makeRoom(now time.Time, limit int) {
+	var victim string
+	haveVictim := false
+	checked := 0
 	for candidate, w := range l.m {
+		if !haveVictim {
+			victim = candidate
+			haveVictim = true
+		}
 		if now.After(w.reset) {
 			delete(l.m, candidate)
 		}
-	}
-	if len(l.m) >= l.cap {
-		// Go randomises map iteration, so the first entry is an unbiased victim.
-		for candidate := range l.m {
-			delete(l.m, candidate)
+		checked++
+		if checked >= attemptsEvictSample {
 			break
 		}
+	}
+	if len(l.m) >= limit && haveVictim {
+		delete(l.m, victim)
 	}
 }
 
