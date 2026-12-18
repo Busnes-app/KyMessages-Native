@@ -2380,3 +2380,117 @@ func TestHubBroadcastRoomPreservesStrictOrderAcrossFreshnessTransition(t *testin
 		}
 	})
 }
+
+// TestHubResync300SmallTenantsNoHealthyWatchdogClose proves that a pod serving 300 small
+// tenants reconciles every healthy socket well inside maxResyncAge with zero 1013 closes:
+// both with cross-tenant merged batching (1 query per tick for 300 tenants) and with the
+// per-tenant batch fallback (no artificial 64-job drop cap).
+func TestHubResync300SmallTenantsNoHealthyWatchdogClose(t *testing.T) {
+	t.Parallel()
+
+	const numTenants = 300
+
+	runCase := func(t *testing.T, merged bool) {
+		hub := NewHub(NewMemoryBus())
+		defer hub.Close()
+
+		hub.pingInterval = time.Hour
+		hub.resyncInterval = 80 * time.Millisecond
+		hub.resyncSweepTimeout = 200 * time.Millisecond
+		hub.maxResyncAge = 260 * time.Millisecond
+
+		var multiCalls atomic.Int64
+		var perTenantCalls atomic.Int64
+
+		hub.SetRoomGenSource(func(_ context.Context, tenantID, _ string) (map[string]int64, error) {
+			return map[string]int64{"rm_" + tenantID: 1}, nil
+		})
+		if merged {
+			hub.SetMultiTenantBatchRoomGenSource(func(_ context.Context, users []store.TenantUser) (map[store.TenantUser]map[string]int64, error) {
+				multiCalls.Add(1)
+				out := make(map[store.TenantUser]map[string]int64, len(users))
+				for _, u := range users {
+					out[u] = map[string]int64{"rm_" + u.TenantID: 1}
+				}
+				return out, nil
+			})
+		} else {
+			hub.SetBatchRoomGenSource(func(_ context.Context, tenantID string, userIDs []string) (map[string]map[string]int64, error) {
+				perTenantCalls.Add(1)
+				out := make(map[string]map[string]int64, len(userIDs))
+				for _, uid := range userIDs {
+					out[uid] = map[string]int64{"rm_" + tenantID: 1}
+				}
+				return out, nil
+			})
+		}
+
+		// Register 300 healthy clients across 300 distinct tenants directly on the Hub
+		// (avoids opening 300 local TCP sockets while exercising the exact resyncAll +
+		// resyncAgeWatchdog + client kick path).
+		clients := make([]*Client, numTenants)
+		initialSync := make([]int64, numTenants)
+		for i := range numTenants {
+			tid := fmt.Sprintf("org_300_%03d", i)
+			uid := fmt.Sprintf("u_300_%03d", i)
+			rid := "rm_" + tid
+			c := &Client{
+				hub:      hub,
+				tenantID: tid,
+				userID:   uid,
+				send:     make(chan []byte, clientSendBuffer),
+				stop:     make(chan struct{}),
+				rooms:    map[string]struct{}{rid: {}},
+				roomGen:  map[string]int64{rid: 1},
+			}
+			nowNano := time.Now().UnixNano()
+			c.lastRoomSyncAt.Store(nowNano)
+			initialSync[i] = nowNano
+			hub.register(c, []string{rid})
+			clients[i] = c
+		}
+		hub.ensureSweep()
+
+		// Run well past 2x maxResyncAge (260ms -> 600ms, ~7 ticks of 80ms).
+		time.Sleep(600 * time.Millisecond)
+
+		closedCount := 0
+		unreconciledCount := 0
+		for i, c := range clients {
+			select {
+			case <-c.stop:
+				closedCount++
+			default:
+			}
+			if c.lastRoomSyncAt.Load() <= initialSync[i] {
+				unreconciledCount++
+			}
+		}
+		if closedCount != 0 {
+			t.Fatalf("merged=%v: %d/%d healthy sockets were closed by resyncAgeWatchdog, want 0", merged, closedCount, numTenants)
+		}
+		if unreconciledCount != 0 {
+			t.Fatalf("merged=%v: %d/%d healthy sockets were never refreshed by resyncAll, want 0", merged, unreconciledCount, numTenants)
+		}
+		if merged {
+			// 300 users across 300 tenants fit in 1 merged query per tick (< 500 batch size),
+			// so ~7 ticks produce ~7 calls, NOT 7*300 = 2100 calls.
+			calls := multiCalls.Load()
+			if calls < 3 || calls > 30 {
+				t.Fatalf("merged batch calls = %d over 600ms, want ~5-10 (1 merged query per tick)", calls)
+			}
+		} else {
+			calls := perTenantCalls.Load()
+			if calls < numTenants*3 {
+				t.Fatalf("per-tenant fallback calls = %d over 600ms, want >= %d (all 300 tenants per tick)", calls, numTenants*3)
+			}
+		}
+
+		for _, c := range clients {
+			hub.unregister(c)
+		}
+	}
+
+	t.Run("merged_multi_tenant_batch_source", func(t *testing.T) { runCase(t, true) })
+	t.Run("per_tenant_batch_fallback_300_tenants", func(t *testing.T) { runCase(t, false) })
+}

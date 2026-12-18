@@ -543,6 +543,12 @@ type AgentStore interface {
 }
 
 // ChatStore handles multi-tenant native KyMessages tenants, rooms, messages and reactions.
+// TenantUser pairs a tenant ID with a user ID for cross-tenant batched membership reads.
+type TenantUser struct {
+	TenantID string
+	UserID   string
+}
+
 type ChatStore interface {
 	QueueOwnedCallSeatRemoval(ctx context.Context, cs *CallSession, seat CallSeat) error
 	RecoverCallSession(ctx context.Context, lease CallLease) (*CallSession, error)
@@ -588,6 +594,9 @@ type ChatStore interface {
 	ListUserRoomGens(ctx context.Context, tenantID, userID string) (map[string]int64, error)
 	// BatchListUserRoomGens returns room_id -> membership_gen per user in userIDs from the primary.
 	BatchListUserRoomGens(ctx context.Context, tenantID string, userIDs []string) (map[string]map[string]int64, error)
+	// BatchListTenantUserRoomGens returns room_id -> membership_gen per normalized (TenantID, UserID)
+	// pair from the primary, merging users across tenants into chunked queries.
+	BatchListTenantUserRoomGens(ctx context.Context, users []TenantUser) (map[TenantUser]map[string]int64, error)
 	// GetRoomMembershipGen reads the room's current membership_gen directly from the primary.
 	// Returns ErrNotFound if the room does not exist.
 	GetRoomMembershipGen(ctx context.Context, roomID string) (int64, error)

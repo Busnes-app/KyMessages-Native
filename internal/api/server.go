@@ -300,6 +300,7 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		chatHub.SetRoomSource(st.Chat().ListUserRoomIDs)
 		chatHub.SetRoomGenSource(st.Chat().ListUserRoomGens)
 		chatHub.SetBatchRoomGenSource(st.Chat().BatchListUserRoomGens)
+		chatHub.SetMultiTenantBatchRoomGenSource(st.Chat().BatchListTenantUserRoomGens)
 		chatHub.SetRoomMemberVerifier(st.Chat().VerifyRoomMembers)
 		chatHub.SetRoomGenLookup(st.Chat().GetRoomMembershipGen)
 	}

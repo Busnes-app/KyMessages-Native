@@ -771,6 +771,74 @@ func (c *chatStore) BatchListUserRoomGens(ctx context.Context, tenantID string, 
 	return out, nil
 }
 
+func (c *chatStore) BatchListTenantUserRoomGens(ctx context.Context, users []TenantUser) (map[TenantUser]map[string]int64, error) {
+	out := make(map[TenantUser]map[string]int64, len(users))
+	if len(users) == 0 {
+		return out, nil
+	}
+	seen := make(map[TenantUser]struct{}, len(users))
+	unique := make([]TenantUser, 0, len(users))
+	for _, u := range users {
+		if u.UserID == "" {
+			continue
+		}
+		norm := TenantUser{TenantID: normalizeTenant(u.TenantID), UserID: u.UserID}
+		if _, dup := seen[norm]; !dup {
+			seen[norm] = struct{}{}
+			unique = append(unique, norm)
+		}
+	}
+	if len(unique) == 0 {
+		return out, nil
+	}
+	const chunkSize = 500
+	for start := 0; start < len(unique); start += chunkSize {
+		chunk := unique[start:min(start+chunkSize, len(unique))]
+		var values strings.Builder
+		args := make([]any, 0, len(chunk)*2)
+		for i, u := range chunk {
+			if i == 0 {
+				values.WriteString("(CAST(? AS TEXT), CAST(? AS TEXT))")
+			} else {
+				values.WriteString(", (?, ?)")
+			}
+			args = append(args, u.TenantID, u.UserID)
+		}
+		q := c.store.rebind(`
+			WITH q(tenant_id, user_id) AS (VALUES ` + values.String() + `)
+			SELECT rm.tenant_id, rm.user_id, rm.room_id, r.membership_gen
+			FROM q
+			INNER JOIN room_members rm ON rm.tenant_id = q.tenant_id AND rm.user_id = q.user_id
+			INNER JOIN rooms r ON r.id = rm.room_id AND r.tenant_id = rm.tenant_id
+			WHERE ` + currentMemberSQL("rm"))
+		rows, err := c.store.db.QueryContext(ctx, q, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var tid, uid, rid string
+			var gen int64
+			if err := rows.Scan(&tid, &uid, &rid, &gen); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			k := TenantUser{TenantID: tid, UserID: uid}
+			m := out[k]
+			if m == nil {
+				m = make(map[string]int64)
+				out[k] = m
+			}
+			m[rid] = gen
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+	return out, nil
+}
+
 func (c *chatStore) GetRoomMembershipGen(ctx context.Context, roomID string) (int64, error) {
 	if roomID == "" {
 		return 0, ErrNotFound

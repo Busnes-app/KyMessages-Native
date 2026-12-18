@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -818,5 +819,92 @@ func TestInstallerOwnershipNoAbsentCacheAcrossReplicas(t *testing.T) {
 		if _, ok := batchAfter[tokHash]; ok {
 			t.Fatalf("check %d after ApplyInstaller: Store A BatchValidateActiveSessions confirmed unowned session %+v, want empty", i, batchAfter)
 		}
+	}
+}
+
+// TestBatchListTenantUserRoomGensAcrossManyTenants verifies that BatchListTenantUserRoomGens
+// merges 300 distinct tenants into chunked cross-tenant queries while preserving strict
+// per-(tenant, user) isolation and live membership_gen updates.
+func TestBatchListTenantUserRoomGensAcrossManyTenants(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	const numTenants = 300
+	queryUsers := make([]store.TenantUser, 0, numTenants+2)
+	for i := range numTenants {
+		tid := fmt.Sprintf("org_mt_%03d", i)
+		uid := fmt.Sprintf("u_mt_%03d", i)
+		rid := fmt.Sprintf("rm_mt_%03d", i)
+		if _, err := st.Chat().EnsureTenant(ctx, tid); err != nil {
+			t.Fatalf("EnsureTenant(%s): %v", tid, err)
+		}
+		if err := st.Users().CreateUser(ctx, &store.User{
+			ID:           uid,
+			Username:     uid,
+			DisplayName:  uid,
+			Role:         "user",
+			Status:       "active",
+			PasswordHash: "$2a$10$placeholder",
+			OrgID:        tid,
+		}); err != nil {
+			t.Fatalf("CreateUser(%s): %v", uid, err)
+		}
+		if err := st.Chat().CreateRoom(ctx, &store.Room{
+			ID:        rid,
+			TenantID:  tid,
+			Kind:      store.RoomKindChannel,
+			Name:      rid,
+			CreatedBy: uid,
+		}, []string{uid}); err != nil {
+			t.Fatalf("CreateRoom(%s): %v", rid, err)
+		}
+		queryUsers = append(queryUsers, store.TenantUser{TenantID: tid, UserID: uid})
+	}
+	// Bump gen on org_mt_000 by adding then removing a second user, and query a mismatched
+	// (tenant, user) pair to prove cross-tenant isolation.
+	if err := st.Users().CreateUser(ctx, &store.User{
+		ID:           "u_mt_extra",
+		Username:     "u_mt_extra",
+		DisplayName:  "Extra",
+		Role:         "user",
+		Status:       "active",
+		PasswordHash: "$2a$10$placeholder",
+		OrgID:        "org_mt_000",
+	}); err != nil {
+		t.Fatalf("CreateUser(extra): %v", err)
+	}
+	if err := st.Chat().AddRoomMember(ctx, &store.RoomMember{TenantID: "org_mt_000", RoomID: "rm_mt_000", UserID: "u_mt_extra", Role: "member"}); err != nil {
+		t.Fatalf("AddRoomMember: %v", err)
+	}
+	if _, err := st.Chat().RemoveRoomMemberWithBots(ctx, "org_mt_000", "rm_mt_000", "u_mt_extra"); err != nil {
+		t.Fatalf("RemoveRoomMemberWithBots: %v", err)
+	}
+	queryUsers = append(queryUsers,
+		store.TenantUser{TenantID: "org_mt_000", UserID: "u_mt_extra"}, // removed
+		store.TenantUser{TenantID: "org_mt_001", UserID: "u_mt_000"},   // wrong tenant
+	)
+
+	got, err := st.Chat().BatchListTenantUserRoomGens(ctx, queryUsers)
+	if err != nil {
+		t.Fatalf("BatchListTenantUserRoomGens: %v", err)
+	}
+	for i := range numTenants {
+		tid := fmt.Sprintf("org_mt_%03d", i)
+		uid := fmt.Sprintf("u_mt_%03d", i)
+		rid := fmt.Sprintf("rm_mt_%03d", i)
+		wantGen := int64(1)
+		if i == 0 {
+			wantGen = 3 // initial 1 + add 2 + remove 3
+		}
+		rooms := got[store.TenantUser{TenantID: tid, UserID: uid}]
+		if len(rooms) != 1 || rooms[rid] != wantGen {
+			t.Fatalf("tenant %s user %s rooms = %+v, want {%s:%d}", tid, uid, rooms, rid, wantGen)
+		}
+	}
+	if rooms := got[store.TenantUser{TenantID: "org_mt_000", UserID: "u_mt_extra"}]; len(rooms) != 0 {
+		t.Fatalf("removed user still returned: %+v", rooms)
+	}
+	if rooms := got[store.TenantUser{TenantID: "org_mt_001", UserID: "u_mt_000"}]; len(rooms) != 0 {
+		t.Fatalf("cross-tenant pair leaked rooms: %+v", rooms)
 	}
 }

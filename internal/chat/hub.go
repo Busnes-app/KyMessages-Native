@@ -25,7 +25,6 @@ const (
 	defaultMaxResyncAge         = 25 * time.Second
 	resyncSweepWorkers          = 8
 	resyncBatchSize             = 500
-	resyncMaxQueuedJobs         = 64
 	typingMinInterval           = 2 * time.Second
 	asyncDispatchWorkers        = 16
 	asyncDispatchQueuePerWorker = 512
@@ -92,13 +91,14 @@ type Hub struct {
 	// verified membership generations) after register, on PostgresBus reconnect, and on
 	// the bounded periodic resync sweep. roomMemberVerifier re-verifies live membership on
 	// the primary whenever an event carries a newer MembershipGen than a client has verified.
-	roomSource           func(ctx context.Context, tenantID, userID string) ([]string, error)
-	roomGenSource        func(ctx context.Context, tenantID, userID string) (map[string]int64, error)
-	batchRoomGenSource   func(ctx context.Context, tenantID string, userIDs []string) (map[string]map[string]int64, error)
-	roomMemberVerifier   func(ctx context.Context, tenantID, roomID string, userIDs []string) (int64, map[string]bool, error)
-	roomGenLookup        func(ctx context.Context, roomID string) (int64, error)
-	roomCalls            bool
-	roomCallDisconnected func(userID, roomID, sessionHash string)
+	roomSource                    func(ctx context.Context, tenantID, userID string) ([]string, error)
+	roomGenSource                 func(ctx context.Context, tenantID, userID string) (map[string]int64, error)
+	batchRoomGenSource            func(ctx context.Context, tenantID string, userIDs []string) (map[string]map[string]int64, error)
+	multiTenantBatchRoomGenSource func(ctx context.Context, users []store.TenantUser) (map[store.TenantUser]map[string]int64, error)
+	roomMemberVerifier            func(ctx context.Context, tenantID, roomID string, userIDs []string) (int64, map[string]bool, error)
+	roomGenLookup                 func(ctx context.Context, roomID string) (int64, error)
+	roomCalls                     bool
+	roomCallDisconnected          func(userID, roomID, sessionHash string)
 
 	sweepMu      sync.Mutex
 	sweepStarted bool
@@ -261,6 +261,13 @@ func (h *Hub) SetBatchRoomGenSource(fn func(ctx context.Context, tenantID string
 	h.batchRoomGenSource = fn
 }
 
+// SetMultiTenantBatchRoomGenSource registers a cross-tenant batched primary lookup used by
+// periodic and reconnect resync sweeps so many small tenants share one 500-user batch query
+// instead of spawning one query per tenant. Call it before serving connections.
+func (h *Hub) SetMultiTenantBatchRoomGenSource(fn func(ctx context.Context, users []store.TenantUser) (map[store.TenantUser]map[string]int64, error)) {
+	h.multiTenantBatchRoomGenSource = fn
+}
+
 // SetRoomMemberVerifier registers the batched primary verifier invoked when an incoming room
 // event carries a newer (or unstamped zero) MembershipGen than a subscribed client has verified.
 func (h *Hub) SetRoomMemberVerifier(fn func(ctx context.Context, tenantID, roomID string, userIDs []string) (int64, map[string]bool, error)) {
@@ -288,7 +295,7 @@ func (h *Hub) hasRoomVerifier() bool {
 }
 
 func (h *Hub) hasRoomResyncSource() bool {
-	return h.batchRoomGenSource != nil || h.roomGenSource != nil || h.roomSource != nil
+	return h.multiTenantBatchRoomGenSource != nil || h.batchRoomGenSource != nil || h.roomGenSource != nil || h.roomSource != nil
 }
 
 // Run starts consuming events from the EventBus and dispatching them until ctx is canceled.
@@ -1544,10 +1551,7 @@ func (h *Hub) effectiveResyncSweepTimeout() time.Duration {
 }
 
 func (h *Hub) effectiveMaxResyncJobs() int {
-	if h.maxResyncJobs > 0 {
-		return h.maxResyncJobs
-	}
-	return resyncMaxQueuedJobs
+	return h.maxResyncJobs
 }
 
 func (h *Hub) ensureSweep() {
@@ -1804,6 +1808,87 @@ func (h *Hub) resyncAll(ctx context.Context) {
 		}
 	}()
 
+	if h.multiTenantBatchRoomGenSource != nil {
+		normTenant := func(tid string) string {
+			if tid == "" {
+				return store.DefaultTenantID
+			}
+			return tid
+		}
+		byKey := make(map[store.TenantUser][]*Client, len(targets))
+		orderedKeys := make([]store.TenantUser, 0, len(targets))
+		for _, c := range targets {
+			k := store.TenantUser{TenantID: normTenant(c.tenantID), UserID: c.userID}
+			if _, exists := byKey[k]; !exists {
+				orderedKeys = append(orderedKeys, k)
+			}
+			byKey[k] = append(byKey[k], c)
+		}
+		type multiBatchJob struct {
+			users   []store.TenantUser
+			clients []*Client
+		}
+		jobs := make([]multiBatchJob, 0, (len(orderedKeys)+resyncBatchSize-1)/resyncBatchSize)
+		for start := 0; start < len(orderedKeys); start += resyncBatchSize {
+			chunkUsers := orderedKeys[start:min(start+resyncBatchSize, len(orderedKeys))]
+			var chunkClients []*Client
+			for _, k := range chunkUsers {
+				chunkClients = append(chunkClients, byKey[k]...)
+			}
+			jobs = append(jobs, multiBatchJob{users: chunkUsers, clients: chunkClients})
+		}
+		if maxJobs := h.effectiveMaxResyncJobs(); maxJobs > 0 && len(jobs) > maxJobs {
+			jobs = jobs[:maxJobs]
+		}
+
+		workers := min(resyncSweepWorkers, len(jobs))
+		var nextJob atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for {
+					if sweepCtx.Err() != nil {
+						return
+					}
+					idx := int(nextJob.Add(1) - 1)
+					if idx >= len(jobs) {
+						return
+					}
+					job := jobs[idx]
+					seen := make(map[*Client]uint64, len(job.clients))
+					h.mu.RLock()
+					for _, c := range job.clients {
+						seen[c] = c.memberEvents
+					}
+					h.mu.RUnlock()
+
+					rctx, rcancel := context.WithTimeout(sweepCtx, min(clientWriteTimeout, sweepTimeout))
+					byTenantUser, err := h.multiTenantBatchRoomGenSource(rctx, job.users)
+					rcancel()
+					if err != nil {
+						if ctx.Err() == nil && sweepCtx.Err() == nil {
+							for _, c := range job.clients {
+								c.kick(websocket.StatusTryAgainLater, "membership resync failed")
+							}
+						}
+						continue
+					}
+					for _, c := range job.clients {
+						k := store.TenantUser{TenantID: normTenant(c.tenantID), UserID: c.userID}
+						want := filterWantRooms(c, byTenantUser[k])
+						if !h.applyResyncResult(c, seen[c], want, true) {
+							h.resync(sweepCtx, c)
+						}
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		return
+	}
+
 	if h.batchRoomGenSource != nil {
 		type tenantGroup struct {
 			byUser   map[string][]*Client
@@ -1859,26 +1944,26 @@ func (h *Hub) resyncAll(ctx context.Context) {
 		sort.Slice(jobs, func(i, j int) bool {
 			return jobs[i].oldestAt < jobs[j].oldestAt
 		})
-		if maxJobs := h.effectiveMaxResyncJobs(); len(jobs) > maxJobs {
+		if maxJobs := h.effectiveMaxResyncJobs(); maxJobs > 0 && len(jobs) > maxJobs {
 			jobs = jobs[:maxJobs]
 		}
 
 		workers := min(resyncSweepWorkers, len(jobs))
-		jobCh := make(chan batchJob, len(jobs))
-		for _, j := range jobs {
-			jobCh <- j
-		}
-		close(jobCh)
-
+		var nextJob atomic.Int64
 		var wg sync.WaitGroup
 		wg.Add(workers)
 		for range workers {
 			go func() {
 				defer wg.Done()
-				for job := range jobCh {
+				for {
 					if sweepCtx.Err() != nil {
 						return
 					}
+					idx := int(nextJob.Add(1) - 1)
+					if idx >= len(jobs) {
+						return
+					}
+					job := jobs[idx]
 					seen := make(map[*Client]uint64, len(job.clients))
 					h.mu.RLock()
 					for _, c := range job.clients {
