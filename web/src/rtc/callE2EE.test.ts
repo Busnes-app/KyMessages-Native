@@ -543,3 +543,21 @@ describe('CallFrames', () => {
     }
   });
 });
+
+describe('CallKeys close', () => {
+  it('runs once, and a cut that throws still drops every peer', async () => {
+    const a = participant('DEV_ALICE_1');
+    await a.keys.start();
+    await a.keys.setMembers(new Map([['p_bob', 'u_bob']]));
+    a.frames.peers.set('p_bob', [1]);
+    a.frames.suspendSend = function () {
+      this.suspends++;
+      throw new Error('sink gone');
+    };
+    expect(() => a.keys.close()).toThrow('sink gone');
+    expect(a.frames.peers.has('p_bob')).toBe(false);
+    // dispose() closes again after fatal() did: that call must neither throw nor cut again.
+    expect(() => a.keys.close()).not.toThrow();
+    expect(a.frames.suspends).toBe(1);
+  });
+});

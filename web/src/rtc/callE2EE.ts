@@ -769,12 +769,18 @@ export class CallKeys {
 
   /** The worker outlives the call: its key, held by this call's peers, is not used again. */
   close(): void {
+    // Once only: fatal() closes before its caller's dispose() closes again, and a sink whose
+    // cut throws must not stop that teardown from reaching the worker (§1.8 rule 4).
+    if (this.closed) return;
     this.closed = true;
     for (const p of this.probes.values()) clearTimeout(p.timer);
     this.probes.clear();
     this.endRotation();
-    this.frames.suspendSend();
-    for (const peer of this.members.keys()) this.frames.dropPeer(peer);
+    try {
+      this.frames.suspendSend();
+    } finally {
+      for (const peer of this.members.keys()) this.frames.dropPeer(peer);
+    }
   }
 
   private forget(peer: string): void {
