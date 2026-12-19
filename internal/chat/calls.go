@@ -448,8 +448,16 @@ func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallR
 		m.Leave(ctx, req.RoomID, req.UserID)
 		return nil, ErrTenantInactive
 	}
-	// A removal that began meanwhile fenced the user and takes the seat: no token leaves.
-	if !m.admitSeat(req.RoomID, peerID, req.UserID) {
+	// A removal that began meanwhile fenced the user and takes the seat: no token leaves. A
+	// token for a room the call has since left is not handed out either.
+	tokenRoom := ""
+	if lkToken != "" {
+		tokenRoom = lkRoom
+	}
+	if seated, ok := m.admitSeat(req.RoomID, peerID, req.UserID, tokenRoom); !ok {
+		if seated {
+			_ = m.leaveSingle(ctx, req.RoomID, req.UserID, peer)
+		}
 		return nil, ErrCallSeatLost
 	}
 	if ringPending {
@@ -1472,7 +1480,25 @@ func (m *CallManager) sendMigrations(ctx context.Context, roomID string, session
 		}
 		live = kept
 	}
+	// Tokens are minted under the lock a removal fences under, after a last check that the call
+	// is still on this epoch and room and each peer is still seated and not being removed. A
+	// removal is then either fenced first (no token) or reads the call's room afterwards and
+	// retires exactly the room the token names.
+	type outgoing struct {
+		userID string
+		mig    CallMigratePayload
+	}
+	m.mu.Lock()
+	c = m.calls[roomID]
+	if c == nil || c.session.ID != session.ID || c.session.Epoch != session.Epoch || c.session.LiveKitRoom != session.LiveKitRoom {
+		m.mu.Unlock()
+		return
+	}
+	out := make([]outgoing, 0, len(live))
 	for _, p := range live {
+		if c.peers[p.PeerID] == nil || m.fencedLocked(roomID, p.UserID) {
+			continue
+		}
 		mig := CallMigratePayload{
 			CallID:     session.ID,
 			RoomID:     roomID,
@@ -1485,11 +1511,15 @@ func (m *CallManager) sendMigrations(ctx context.Context, roomID string, session
 			mig.LiveKitURL = m.livekit.WSURL()
 			mig.LiveKitToken = m.livekit.JoinToken(session.LiveKitRoom, p.PeerID, p.DisplayName, "", rtc.DefaultTokenTTL)
 		}
-		m.deliverToUser(ctx, p.UserID, Event{
+		out = append(out, outgoing{p.UserID, mig})
+	}
+	m.mu.Unlock()
+	for _, o := range out {
+		m.deliverToUser(ctx, o.userID, Event{
 			Type:   EventCallMigrate,
 			RoomID: roomID,
-			UserID: p.UserID,
-			Data:   MustMarshalData(mig),
+			UserID: o.userID,
+			Data:   MustMarshalData(o.mig),
 		})
 	}
 }

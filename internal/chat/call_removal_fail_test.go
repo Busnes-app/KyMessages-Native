@@ -2,6 +2,7 @@ package chat
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
@@ -20,6 +21,17 @@ import (
 type faultChat struct {
 	store.ChatStore
 	failQueue, failUpdate, failClear atomic.Bool
+	// afterRemovalsCheck, when set, runs once a CallRemovalsPending call has read its answer and
+	// before that answer is returned (a barrier between the check and what follows it).
+	afterRemovalsCheck func(userIDs []string)
+}
+
+func (f *faultChat) CallRemovalsPending(ctx context.Context, tenantID, roomID string, userIDs []string) (map[string]bool, error) {
+	got, err := f.ChatStore.CallRemovalsPending(ctx, tenantID, roomID, userIDs)
+	if hook := f.afterRemovalsCheck; hook != nil {
+		hook(userIDs)
+	}
+	return got, err
 }
 
 var errInjected = errors.New("injected store failure")
@@ -332,5 +344,55 @@ func waitFor(t *testing.T, limit time.Duration, cond func() bool) {
 			t.Fatalf("condition not met within %v", limit)
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// Council round 4: a removal that commits between a migration's removal check and its token
+// minting. The check said u3 was not blocked; the removal then fences u3, queues its block and
+// (with DeleteRoom failing) leaves the old room live. The migration must not mint u3 a token.
+func TestSingleMigrationRacingRemovalMintsNoToken(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	c, fc := newFaultSFUCall(t, "host", "u2", "u3")
+	session := c.session(t)
+	oldRoom := session.LiveKitRoom
+	c.lk.fail = func(method, room string) bool { return method == "DeleteRoom" && room == oldRoom }
+
+	var armed atomic.Bool
+	armed.Store(true)
+	removed := make(chan error, 1)
+	fc.afterRemovalsCheck = func(ids []string) {
+		for _, id := range ids {
+			if id == "u3" && armed.CompareAndSwap(true, false) {
+				removed <- c.m.Remove(ctx, c.room, "u3")
+				return
+			}
+		}
+	}
+	c.m.mu.Lock()
+	targets := make([]*callPeer, 0, 3)
+	for _, p := range c.m.calls[c.room].peers {
+		cp := *p
+		targets = append(targets, &cp)
+	}
+	c.m.mu.Unlock()
+	before := len(c.bus.snapshot())
+	c.m.sendMigrations(ctx, c.room, session, "test", nil, targets)
+
+	if armed.Load() {
+		t.Fatal("test setup: the removal never ran between the check and the minting")
+	}
+	if err := <-removed; err == nil {
+		t.Fatal("test setup: the removal should report its failed DeleteRoom")
+	}
+	if !c.lk.live(oldRoom) {
+		t.Fatal("test setup: the old room should still be live")
+	}
+	for _, ev := range c.bus.snapshot()[before:] {
+		if ev.Type == EventCallMigrate && ev.UserID == "u3" {
+			var mig CallMigratePayload
+			_ = json.Unmarshal(ev.Data, &mig)
+			t.Fatalf("the removed user was minted a token for %q (epoch %d) after its removal", oldRoom, mig.Epoch)
+		}
 	}
 }

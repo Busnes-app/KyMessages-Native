@@ -94,14 +94,22 @@ func (m *CallManager) removalBlocked(ctx context.Context, tenantID, roomID, user
 	return err != nil || pending[userID]
 }
 
-// admitSeat is the last step of a single-mode join: the peer must still hold its seat and its
-// user must not be under removal. A removal takes the seat (dropPeerSingle) after fencing, so a
-// join admitted here either finished before the removal read the room or never gets a token.
-func (m *CallManager) admitSeat(roomID, peerID, userID string) bool {
+// admitSeat is the last step of a single-mode join: the peer must still hold its seat, its user
+// must not be under removal and, when the join minted a token for tokenRoom, the call must still
+// be on that room. A removal fences under this lock and then reads the call's room, so a join
+// admitted here holds a token for the room that removal retires, or none. seated reports
+// whether a refused peer still holds its seat (the caller takes it back out).
+func (m *CallManager) admitSeat(roomID, peerID, userID, tokenRoom string) (seated, ok bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	c := m.calls[roomID]
-	return c != nil && c.peers[peerID] != nil && !m.fencedLocked(roomID, userID)
+	if c == nil || c.peers[peerID] == nil {
+		return false, false
+	}
+	if m.fencedLocked(roomID, userID) || (tokenRoom != "" && c.session.LiveKitRoom != tokenRoom) {
+		return true, false
+	}
+	return true, true
 }
 
 // Remove takes userID out of the call in roomID because someone else removed them (a room
