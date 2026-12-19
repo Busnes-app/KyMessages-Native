@@ -235,12 +235,23 @@ export interface RotationLimits {
   kfDeadline: number;
   /** The second key frame comes only this long after the first, or not at all. */
   kfGap: number;
+  /**
+   * A hello is answered with a generation already answered to the same device at most once per
+   * this. Below HELLO_EVERY (5 s), so every paced recovery hello (§1.2 receiver step 4, §5.7)
+   * is still answered; duplicates in between (the join's hello exchange, a flood) are coalesced.
+   */
+  answerEvery: number;
+  /** Hellos answered per peer per answerEvery, across its device records. */
+  answerBurst: number;
+  /** Asks answered per peer device and generation (each names up to 64 departed peers). */
+  askMax: number;
 }
 
 export const LIMITS: RotationLimits = {
   step: KEY_RING, genMax: 2 ** 20, budgetStart: 4, budgetPerRoster: 1, budgetPerHello: 8,
   jumpMax: 256, jumpEvery: 15_000, jumpTotal: 4096,
   sealDeadline: 1500, retryMs: 1000, ackTimeout: 1000, sends: 3, kfDeadline: 1000, kfGap: 250,
+  answerEvery: 4000, answerBurst: 3, askMax: 8,
 };
 
 /** What rotation records for telemetry: never a key, only peer IDs and generations. */
@@ -283,7 +294,7 @@ function parseWire(data: unknown): Wire | undefined {
 }
 
 /** A member peer's current device: the one its latest hello named, the only one keys go to. */
-interface DeviceRecord { user_id: string; device_id: string; rot2: boolean }
+interface DeviceRecord { readonly user_id: string; readonly device_id: string; rot2: boolean }
 
 type AckState = 'SEALING' | 'SENT' | 'ACKED' | 'UNACKED' | 'FAILED';
 interface Ack { device_id: string; state: AckState; sends: number; timer?: ReturnType<typeof setTimeout> }
@@ -340,6 +351,11 @@ export class CallKeys {
   private readonly departed = new Map<string, string>();
   // A peer's device named before the roster names the peer (signals can overtake call state).
   private readonly early = new Map<string, Hello>();
+  // Keys sealed on request, per peer: hello answers in the last answerEvery, and asks answered
+  // for one device and generation (the names answered, and when last). Requests from a member
+  // never make us seal more than these allow (cleared when the peer leaves).
+  private readonly helloAnswers = new Map<string, { device_id: string; generation: number; at: number }[]>();
+  private readonly askAnswers = new Map<string, { device_id: string; generation: number; names: Set<string>; count: number; at: number }>();
   // `have` jumps (§1.5): when the last one was, and the generations they added beyond the step.
   private lastJump = -Infinity;
   private jumped = 0;
@@ -450,7 +466,7 @@ export class CallKeys {
     if (w.t === 'device') return this.onHello(peer, user, w);
     if (w.t === 'ask') {
       // Our current key was minted after our last roster change and went only to members.
-      if (w.gone.every((p) => !this.members.has(p))) await this.deliver(peer, 3, w.gone);
+      if (w.gone.every((p) => !this.members.has(p)) && this.mayAnswerAsk(peer, w.gone)) await this.deliver(peer, 3, w.gone);
       return;
     }
     if (w.t === 'ack') return this.onAck(peer, w);
@@ -504,14 +520,59 @@ export class CallKeys {
     // Another device under the same peer ID (the user's other device, or a reloaded page)
     // supersedes the record: its ack states go, and acks naming the old device are ignored.
     if (prev && prev.device_id !== w.device_id) this.dropAck(peer);
-    this.devices.set(peer, { user_id: user, device_id: w.device_id, rot2: w.caps?.includes(ROT2) ?? false });
+    // The same device again (the join's hello exchange, a recovery hello) keeps its record, so a
+    // delivery or resend already under way for it stays current; only its caps are updated.
+    const rot2 = w.caps?.includes(ROT2) ?? false;
+    if (prev && prev.device_id === w.device_id) prev.rot2 = rot2;
+    else this.devices.set(peer, { user_id: user, device_id: w.device_id, rot2 });
     // A receiver ahead of us (§1.5 "Ahead"): jump past its newest, rate-limited and capped. The
     // jump rotation sends the new key to every member, this peer included.
     if (w.have !== undefined && w.have > this.generation) {
       const target = this.jumpTarget(peer, w.have);
       if (target !== undefined) return this.rotate(false, target);
     }
-    await this.deliver(peer);
+    if (this.mayAnswerHello(peer)) await this.deliver(peer);
+  }
+
+  /**
+   * Whether a hello from peer may be answered now: the same generation goes to the same device
+   * at most once per answerEvery, and at most answerBurst answers go to the peer in that time,
+   * so no member can make us seal and send our key over and over. A new generation (a roster
+   * change, or a `have` jump under its own limits) or another device is answered at once.
+   */
+  private mayAnswerHello(peer: string): boolean {
+    const to = this.devices.get(peer);
+    const rot = this.rot;
+    if (!to || !rot) return true;
+    const now = Date.now();
+    const recent = (this.helloAnswers.get(peer) ?? []).filter((a) => now - a.at < this.limits.answerEvery);
+    this.helloAnswers.set(peer, recent);
+    if (recent.length >= this.limits.answerBurst || recent.some((a) => a.device_id === to.device_id && a.generation === rot.generation)) return false;
+    recent.push({ device_id: to.device_id, generation: rot.generation, at: now });
+    return true;
+  }
+
+  /**
+   * Whether an ask may be answered now: one naming only peers already answered for this device
+   * and generation waits answerEvery, and at most askMax asks are answered per device and
+   * generation (enough to page through 512 departed peers, 64 at a time).
+   */
+  private mayAnswerAsk(peer: string, gone: string[]): boolean {
+    const to = this.devices.get(peer);
+    const rot = this.rot;
+    if (!to || !rot) return true;
+    const now = Date.now();
+    let a = this.askAnswers.get(peer);
+    if (!a || a.device_id !== to.device_id || a.generation !== rot.generation) {
+      a = { device_id: to.device_id, generation: rot.generation, names: new Set(), count: 0, at: -Infinity };
+      this.askAnswers.set(peer, a);
+    }
+    if (a.count >= this.limits.askMax) return false;
+    if (gone.every((p) => a.names.has(p)) && now - a.at < this.limits.answerEvery) return false;
+    for (const p of gone) a.names.add(p);
+    a.count++;
+    a.at = now;
+    return true;
   }
 
   private jumpTarget(peer: string, have: number): number | undefined {
@@ -548,6 +609,8 @@ export class CallKeys {
     this.named.delete(peer);
     this.taken.delete(peer);
     this.budget.delete(peer);
+    this.helloAnswers.delete(peer);
+    this.askAnswers.delete(peer);
     this.dropAck(peer);
     this.frames.dropPeer(peer);
   }

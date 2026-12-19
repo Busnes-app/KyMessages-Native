@@ -81,14 +81,20 @@ export async function openFrame(keyFor: (index: number) => CryptoKey | undefined
 /** The keys one side of a call holds: its own send key and each peer's recent keys. */
 export class FrameCipher {
   private send: { index: number; key: CryptoKey } | undefined;
+  // The send barrier (rotation v2 §1.3): every suspend and every new send key advance it. A frame
+  // is sealed under the key it looked up, but passed on only if no cut or key came while it was
+  // being encrypted, so nothing under a suspended (or replaced) key leaves after the cut.
+  private sendEpoch = 0;
   private readonly peers = new Map<string, Map<number, CryptoKey>>();
 
   setSendKey(index: number, key: CryptoKey): void {
+    this.sendEpoch++;
     this.send = { index: index % KEY_RING, key };
   }
 
-  /** No frame is sent until the next send key. */
+  /** No frame is sent until the next send key, including one being encrypted now. */
   suspend(): void {
+    this.sendEpoch++;
     this.send = undefined;
   }
 
@@ -113,7 +119,11 @@ export class FrameCipher {
     if (opts.side === 'send') {
       const s = this.send;
       if (!s) return undefined;
-      frame.data = await sealFrame(s.key, s.index, frame.data, clearBytes(opts.kind, frame));
+      const epoch = this.sendEpoch;
+      const sealed = await sealFrame(s.key, s.index, frame.data, clearBytes(opts.kind, frame));
+      // A suspend or another key came while this frame was being encrypted: drop it (§1.3).
+      if (this.sendEpoch !== epoch) return undefined;
+      frame.data = sealed;
       return frame;
     }
     const keys = this.peers.get(opts.peer);

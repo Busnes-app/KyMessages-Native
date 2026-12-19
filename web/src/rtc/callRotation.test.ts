@@ -3,6 +3,7 @@
 // rules (§1.8) and keys following the roster (§1.9). Spec section numbers name each test.
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { LIMITS } from './callE2EE';
+import { STALL_LIMITS } from './callStall';
 import { keyOf, legacyStreamsBrowser, Net, sealedKey } from './rotation.testkit';
 
 beforeAll(legacyStreamsBrowser);
@@ -96,33 +97,48 @@ describe('§1.3 the send barrier (§5.1 test 1, §5.0 statements)', () => {
     }
   }
 
-  it('a frame looked up before the cut and encrypted after it is under the old key, and the next is not (§5.2 test 1)', async () => {
+  it('a frame looked up before the cut and still being encrypted at it is dropped, never sent under the old key (§5.2 test 1)', async () => {
     const net = await call(['a', 'b', 'c']);
     const a = net.parts.get('a')!;
     const old = a.sink.sends.at(-1)!.generation;
-    // Hold one frame between its key lookup and its encryption.
+    // The hook: hold one frame between its key lookup and the end of its encryption.
     const real = crypto.subtle.encrypt.bind(crypto.subtle);
     let release: () => void = () => undefined;
-    const gate = new Promise<void>((r) => (release = r));
-    let held = true;
+    let hold = false;
     const spy = vi.spyOn(crypto.subtle, 'encrypt').mockImplementation(async (...args: Parameters<SubtleCrypto['encrypt']>) => {
-      if (held) { held = false; await gate; }
+      if (hold) {
+        hold = false;
+        await new Promise<void>((r) => (release = r));
+      }
       return real(...args);
     });
     try {
-      const inFlight = a.sink.encrypt(1);
+      // Control: a held frame with no cut while it waits goes out under the current key.
+      hold = true;
+      const control = a.sink.encrypt(0);
       await Promise.resolve();
-      net.roster(['a', 'b'], ['a']); // A = B on this path
-      const after = await a.sink.encrypt(2);
       release();
-      const heldBytes = await inFlight;
-      expect(await keyOf(a.sink, heldBytes)).toBe(old);
+      expect(await keyOf(a.sink, await control)).toBe(old);
+      // Encrypted before A, then queued for transport past B.
+      const queued = await a.sink.encrypt(1);
+      const queuedCopy = queued!.slice(0);
+      hold = true;
+      const inFlight = a.sink.encrypt(2);
+      await Promise.resolve();
+      const atA = performance.now();
+      net.roster(['a', 'b'], ['a']); // the cut is synchronous on this path: B = A
+      const bMinusA = performance.now() - atA;
+      const after = await a.sink.encrypt(3);
+      release();
+      // Looked up before B, finished after it: dropped, as is everything until the new key.
+      expect(await keyOf(a.sink, await inFlight)).toBe('dropped');
       expect(await keyOf(a.sink, after)).toBe('dropped');
-      // Transport: the held frame's bytes are sent later as they are, never re-encrypted.
-      const queued = heldBytes!.slice(0);
+      expect(bMinusA).toBeLessThanOrEqual(50);
+      // Transport: a frame encrypted before B is sent later as it is, never re-encrypted.
       await net.settle();
-      expect(new Uint8Array(queued)).toEqual(new Uint8Array(heldBytes!));
-      expect(await keyOf(a.sink, await a.sink.encrypt(3))).toBeGreaterThan(old);
+      expect(new Uint8Array(queued!)).toEqual(new Uint8Array(queuedCopy));
+      expect(await keyOf(a.sink, queued)).toBe(old);
+      expect(await keyOf(a.sink, await a.sink.encrypt(4))).toBeGreaterThan(old);
     } finally {
       spy.mockRestore();
     }
@@ -227,6 +243,7 @@ describe('§1.5 generation acceptance (§5.1 test 6)', () => {
   });
 
   it('Behind: a receiver that missed 20 rotations takes the current key after ⌈(20 − 4) / 8⌉ recovery hellos, and its frames open', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
     const net = await call(['a', 'b']);
     const [a, b] = [net.parts.get('a')!, net.parts.get('b')!];
     // b's signalling is out while a rotates 20 times (a sees 20 roster updates that b misses).
@@ -247,6 +264,8 @@ describe('§1.5 generation acceptance (§5.1 test 6)', () => {
       b.keys.recover('a');
       hellos++;
       await net.settle();
+      // StallWatch paces recovery hellos at least HELLO_EVERY apart (§5.7).
+      vi.setSystemTime(Date.now() + STALL_LIMITS.helloEvery);
     }
     expect(hellos).toBe(Math.ceil((20 - 4) / 8));
     expect(await b.sink.opens('a', await a.sink.encrypt())).toBe(true);

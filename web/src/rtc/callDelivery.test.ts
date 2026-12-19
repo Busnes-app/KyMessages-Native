@@ -2,6 +2,7 @@
 // (§1.4), and the race and delivery tests of §5.1 test 7, §5.2 tests 2–3 and §5.3.
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LIMITS } from './callE2EE';
+import { STALL_LIMITS } from './callStall';
 import { legacyStreamsBrowser, Net, type Part } from './rotation.testkit';
 
 beforeAll(legacyStreamsBrowser);
@@ -22,6 +23,19 @@ const at = async (ms: number) => {
     await vi.advanceTimersByTimeAsync(Math.min(10, ms - t));
     await flush();
   }
+};
+
+/**
+ * Lets real crypto settle, without moving fake time, until cond holds: a wait on the event, not a
+ * guess at how long a loaded host takes (fails after 5,000 turns).
+ */
+const until = async (cond: () => boolean | Promise<boolean>, what: string) => {
+  for (let i = 0; i < 5000; i++) {
+    if (await cond()) return;
+    await new Promise((r) => setImmediate(r));
+    await vi.advanceTimersByTimeAsync(0);
+  }
+  throw new Error(`never happened: ${what}`);
 };
 
 async function call(peers = ['a', 'b', 'c']) {
@@ -219,17 +233,19 @@ describe('§1.4 acknowledgements (§5.3)', () => {
     net.rule = (m) => (m.data.t === 'key' && m.from === 'a' && m.to === 'c' && first ? ((first = false), 2000) : 'pass');
     net.add('d', 'u_d', 'DEV_D_000');
     void net.roster(['a', 'b', 'c', 'd'], ['a']);
-    await flush();
     const g = a.keys.currentGeneration;
-    expect(await b.sink.opens('a', await a.sink.encrypt())).toBe(true);
+    const acks = (from: string) => net.sent('ack', from, 'a').filter((m) => m.data.generation === g).length;
+    // Fake time stands still: a switches and b installs (its ack) on crypto alone.
+    await until(async () => acks('b') > 0 && await b.sink.opens('a', await a.sink.encrypt()), 'a switched and b installed');
     expect(await c.sink.opens('a', await a.sink.encrypt())).toBe(false);
+    expect(acks('c')).toBe(0);
     await at(LIMITS.ackTimeout + 10);
     // The resend at ACK_TIMEOUT reached c first; the delayed original is a duplicate.
-    expect(await c.sink.opens('a', await a.sink.encrypt())).toBe(true);
+    await until(async () => acks('c') > 0 && await c.sink.opens('a', await a.sink.encrypt()), 'c installed the resend');
     const installs = c.sink.log.filter((l) => l === `peer a ${g}`).length;
     await at(1500);
+    await until(() => acks('c') >= 2, 'c acked the delayed original');
     expect(c.sink.log.filter((l) => l === `peer a ${g}`).length).toBe(installs);
-    expect(net.sent('ack', 'c', 'a').filter((m) => m.data.generation === g).length).toBeGreaterThanOrEqual(2);
     expect(net.keysSent('a', 'c').filter((x) => x === g)).toHaveLength(2);
   });
 
@@ -392,5 +408,109 @@ describe('§5.2 test 2: rapid roster changes', () => {
       }
       expect(await r.sink.opens('a', await a.sink.encrypt())).toBe(true);
     }
+  });
+});
+
+describe('§1.9 requests from a member are bounded', () => {
+  const hello = (device = 'DEV_B_000') => ({ v: 1, t: 'device', device_id: device, caps: ['rot2'] });
+  type Attempts = { device: string; generation: number }[] & { mark: number };
+  /** Seals a made for b (real or refused) and keys it signalled to b at generation g, since countSeals. */
+  const counts = (net: Net, _a: Part, attempts: Attempts, g: number) => ({
+    seals: attempts.filter((s) => s.generation === g).length,
+    keys: net.log.slice(attempts.mark).filter((m) => m.data.t === 'key' && m.from === 'a' && m.to === 'b' &&
+      (JSON.parse(m.data.sealed as string) as { key: { generation: number } }).key.generation === g).length,
+  });
+  function countSeals(net: Net, a: Part): Attempts {
+    const attempts = Object.assign([] as { device: string; generation: number }[], { mark: net.log.length });
+    a.sealWith = (to, key, real) => {
+      if (to.user_id === 'u_b') attempts.push({ device: to.device_id, generation: key.generation });
+      return net.trusted.has(`${to.user_id}/${to.device_id}`) ? real() : Promise.resolve(undefined);
+    };
+    return attempts;
+  }
+
+  it('a hello flood re-seals and re-sends the same generation to the same device at most once per answerEvery', async () => {
+    const net = await call(['a', 'b', 'c']);
+    const a = net.parts.get('a')!;
+    const g = a.keys.currentGeneration;
+    const attempts = countSeals(net, a);
+    net.rule = (m) => (m.data.t === 'ack' ? 'drop' : 'pass'); // no ack ends anything early
+    // 100 hellos at once: one answer.
+    for (let i = 0; i < 100; i++) net.send('b', 'a', hello());
+    await flush();
+    expect(counts(net, a, attempts, g)).toEqual({ seals: 1, keys: 1 });
+    // A hello every 100 ms for 20 s: at most one more per answerEvery.
+    for (let t = 0; t < 20_000; t += 100) {
+      net.send('b', 'a', hello());
+      await at(100);
+    }
+    const bound = 1 + Math.ceil(20_000 / LIMITS.answerEvery);
+    const after = counts(net, a, attempts, g);
+    expect(after.seals).toBeLessThanOrEqual(bound);
+    expect(after.keys).toBeLessThanOrEqual(bound);
+    expect(after.seals).toBeGreaterThan(1);
+    // Nothing else moved: no rotation, no key to c.
+    expect(a.keys.currentGeneration).toBe(g);
+  });
+
+  it('a flood cycling through device IDs seals at most answerBurst times per answerEvery', async () => {
+    const net = await call(['a', 'b', 'c']);
+    const a = net.parts.get('a')!;
+    const attempts = countSeals(net, a);
+    for (let i = 0; i < 300; i++) net.send('b', 'a', hello(`DEV_B_${String(i % 30).padStart(3, '0')}`));
+    await flush();
+    expect(attempts.length).toBeLessThanOrEqual(LIMITS.answerBurst);
+    await at(LIMITS.answerEvery);
+    for (let i = 0; i < 300; i++) net.send('b', 'a', hello(`DEV_B_${String(i % 30).padStart(3, '0')}`));
+    await flush();
+    expect(attempts.length).toBeLessThanOrEqual(2 * LIMITS.answerBurst);
+  });
+
+  it('paced recovery hellos are each answered, and a new generation or device is answered at once', async () => {
+    expect(LIMITS.answerEvery).toBeLessThan(STALL_LIMITS.helloEvery);
+    const net = await call(['a', 'b', 'c']);
+    const a = net.parts.get('a')!;
+    const attempts = countSeals(net, a);
+    let g = a.keys.currentGeneration;
+    for (let i = 1; i <= 4; i++) {
+      net.send('b', 'a', hello());
+      await flush();
+      expect(counts(net, a, attempts, g).keys).toBe(i);
+      await at(STALL_LIMITS.helloEvery);
+    }
+    // Answered just now, then a roster change: the next hello gets the new generation at once.
+    net.send('b', 'a', hello());
+    await flush();
+    net.add('d', 'u_d', 'DEV_D_000');
+    void net.roster(['a', 'b', 'c', 'd'], ['a']);
+    await at(LIMITS.sealDeadline + 10);
+    g = a.keys.currentGeneration;
+    const before = counts(net, a, attempts, g);
+    net.send('b', 'a', hello());
+    await flush();
+    expect(counts(net, a, attempts, g).seals).toBe(before.seals + 1);
+    // b's other device, under the same peer ID: answered at once too.
+    net.trusted.add('u_b/DEV_B_OTHER');
+    net.send('b', 'a', hello('DEV_B_OTHER'));
+    await flush();
+    expect(attempts.filter((s) => s.device === 'DEV_B_OTHER' && s.generation === g)).toHaveLength(1);
+  });
+
+  it('an ask flood is answered once per name set per answerEvery, and at most askMax times per generation', async () => {
+    const net = await call(['a', 'b', 'c']);
+    const a = net.parts.get('a')!;
+    const g = a.keys.currentGeneration;
+    const attempts = countSeals(net, a);
+    for (let i = 0; i < 100; i++) net.send('b', 'a', { v: 1, t: 'ask', gone: ['peer_gone_1'] });
+    await flush();
+    expect(counts(net, a, attempts, g)).toEqual({ seals: 1, keys: 1 });
+    // New names each time (an honest receiver pages past 64 departed peers this way).
+    for (let i = 0; i < 100; i++) net.send('b', 'a', { v: 1, t: 'ask', gone: [`peer_new_${i}`] });
+    await flush();
+    expect(counts(net, a, attempts, g).seals).toBe(LIMITS.askMax);
+    await at(60_000);
+    for (let i = 0; i < 100; i++) net.send('b', 'a', { v: 1, t: 'ask', gone: [`peer_more_${i}`] });
+    await flush();
+    expect(counts(net, a, attempts, g).seals).toBe(LIMITS.askMax);
   });
 });
