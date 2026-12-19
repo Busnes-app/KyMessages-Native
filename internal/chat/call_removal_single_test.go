@@ -76,6 +76,7 @@ func newSFUCall(t *testing.T, users ...string) *sfuCall {
 	lk.onRequest = func(method, room, identity string) { log.add(method + ":" + room + ":" + identity) }
 	bus := &orderBus{log: log}
 	c := &sfuCall{m: NewCallManager(st.Chat(), NewHub(bus), lk.client, nil), st: st, lk: lk, bus: bus, log: log, room: room.ID, joins: map[string]*JoinCallResponse{}}
+	t.Cleanup(func() { stopRetirements(c.m) })
 	for _, u := range users {
 		resp, err := c.m.Join(ctx, JoinCallRequest{TenantID: org, RoomID: room.ID, UserID: u, DisplayName: u, Audio: true, ProtectIP: true})
 		if err != nil {
@@ -311,5 +312,15 @@ func TestSingleRemovalFromP2PCallRetiresNothing(t *testing.T) {
 	}
 	if m.peerRegistered(room.ID, peer3) {
 		t.Fatal("the removed user is still in the call")
+	}
+}
+
+// stopRetirements cancels a test's pending retirement retries.
+func stopRetirements(m *CallManager) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for lk, p := range m.retiring {
+		p.timer.Stop()
+		delete(m.retiring, lk)
 	}
 }

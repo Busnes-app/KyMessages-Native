@@ -422,9 +422,10 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 
 	// Every step runs; any failure is returned so a pending org revocation stays pending (DB-M6).
 	revokeUser := func(ctx context.Context, userID string) error {
-		// A revocation is a removal: in single mode every LiveKit room the user can still reach
-		// is retired (RemoveUser). A failed retirement is retried (the drain, or reconciliation
-		// when it could not be queued) and is returned, so the caller does not report success.
+		// A revocation is a removal: in single mode the current LiveKit room of every active call
+		// in the user's rooms is retired (RemoveUser). A failed retirement is retried, the user
+		// stays blocked from those calls meanwhile, and it is returned, so the caller does not
+		// report success.
 		return errors.Join(callMgr.RemoveUser(ctx, userID), chatHub.RevokeUser(ctx, userID), s.revokeAgentsForOwner(ctx, userID))
 	}
 	kyidentity.OnUserRevoked(revokeUser)

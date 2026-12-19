@@ -565,6 +565,10 @@ type ChatStore interface {
 	PruneCallSeats(ctx context.Context, guestLive time.Duration) error
 	PendingCallEvictions(ctx context.Context, tenantID, userID string, limit int) ([]CallEviction, error)
 	ClearCallEviction(ctx context.Context, e CallEviction) error
+	// Single-mode call removal (call_removal.go).
+	QueueCallRemoval(ctx context.Context, e CallEviction, roomID string) error
+	CallRemovalsPending(ctx context.Context, tenantID, roomID string, userIDs []string) (map[string]bool, error)
+	EndOrphanedCallSessions(ctx context.Context, queueMedia bool) (int64, error)
 	EndOwnedCallSession(ctx context.Context, cs *CallSession, endedAt int64) error
 	ApplyTenantDirectory(ctx context.Context, entry TenantDirectoryEntry) error
 	SetServedCells(ctx context.Context, cells []string) error

@@ -671,8 +671,8 @@ func (s *Server) handleChatRemoveMember(w http.ResponseWriter, r *http.Request) 
 				// Leaving a room yourself is a voluntary leave: the call keeps its SFU room.
 				s.calls.Leave(r.Context(), change.RoomID, id)
 			} else if err := s.calls.Remove(context.WithoutCancel(r.Context()), change.RoomID, id); err != nil {
-				// The membership removal stands and the retirement is retried (queued for the
-				// drain, or held for reconciliation), but the caller is told it is not complete.
+				// The membership removal stands and the retirement is retried (the user stays
+				// blocked from the room's calls meanwhile), but the caller is told it is not complete.
 				retirementPending = true
 				log.Printf("[CALL] SFU room retirement after a removal remains pending")
 			}
@@ -688,7 +688,7 @@ func (s *Server) handleChatRemoveMember(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	if retirementPending {
-		w.Header().Set("Retry-After", "30")
+		w.Header().Set("Retry-After", "10")
 		s.writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 			"error":   "Member removed; ending their access to the call is still in progress",
 			"code":    "call_retirement_pending",
@@ -1194,5 +1194,15 @@ func (s *Server) handleChatIncomingWebhook(w http.ResponseWriter, r *http.Reques
 	s.writeJSON(w, http.StatusGone, map[string]string{
 		"error": "Incoming webhooks were removed because rooms are end-to-end encrypted; post through a bot (Bots & Agents) instead",
 		"code":  "gone",
+	})
+}
+
+// writeCallRetirementPending refuses a call join while the caller's removal from the room is
+// still retiring the call's old LiveKit room (chat.ErrCallRetirementPending).
+func writeCallRetirementPending(w http.ResponseWriter, s *Server) {
+	w.Header().Set("Retry-After", "10")
+	s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+		"error": "Ending a removed member's access to this call is still in progress; retry",
+		"code":  "call_retirement_pending",
 	})
 }

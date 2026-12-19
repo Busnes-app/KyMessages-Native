@@ -125,11 +125,10 @@ type CallManager struct {
 	calls     map[string]*activeCall       // roomID -> call
 	userCalls map[string]map[string]string // userID -> roomID -> peerID
 
-	// Single mode removal state (call_removal.go): LiveKit access handed out per user, the
-	// removals in progress, and retirements that could not be queued durably.
-	grants     map[string]map[string]mediaGrant // userID -> LiveKit room -> grant
-	removing   map[string]map[string]int        // roomID ("" for every room) -> userID -> removals
-	heldRetire map[string]store.CallEviction    // LiveKit room -> retirement to retry
+	// Single mode removal state (call_removal.go): removals in progress, and removal
+	// retirements awaiting a retry.
+	removing map[string]map[string]int     // roomID ("" for every room) -> userID -> removals
+	retiring map[string]*pendingRetirement // LiveKit room -> retirement to retry
 }
 
 // NewCallManager constructs a CallManager and wires it into Hub for signaling & cleanup.
@@ -262,10 +261,15 @@ func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallR
 		ringPending = !join.AlreadySeated // a retry from the seated session answered already
 	}
 
+	// A pending removal from this room refuses the join (checked again once seated, below).
+	if m.removalBlocked(ctx, req.TenantID, req.RoomID, req.UserID) {
+		return nil, ErrCallRetirementPending
+	}
+
 	m.mu.Lock()
 	if m.fencedLocked(req.RoomID, req.UserID) {
 		m.mu.Unlock()
-		return nil, ErrCallSeatLost // being removed: no seat and no token
+		return nil, ErrCallRetirementPending // being removed: no seat and no token
 	}
 	c := m.calls[req.RoomID]
 	if ringCall != "" && (c == nil || c.session.ID != ringCall) {
@@ -397,6 +401,12 @@ func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallR
 		m.Leave(ctx, req.RoomID, req.UserID)
 		return nil, ErrTenantInactive
 	}
+	// Likewise a removal: one that queued its block before this seat existed is seen here; one
+	// that comes later takes the seat (dropPeerSingle) before admitSeat.
+	if m.removalBlocked(ctx, req.TenantID, req.RoomID, req.UserID) {
+		_ = m.leaveSingle(ctx, req.RoomID, req.UserID, peer)
+		return nil, ErrCallRetirementPending
+	}
 
 	// Persist call session row.
 	if created {
@@ -438,13 +448,8 @@ func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallR
 		m.Leave(ctx, req.RoomID, req.UserID)
 		return nil, ErrTenantInactive
 	}
-	// Admission and the grant record are one step under the lock: a removal either sees the
-	// grant (and retires lkRoom) or has already taken the seat (and no token leaves).
-	grantRoom := ""
-	if lkToken != "" {
-		grantRoom = lkRoom
-	}
-	if !m.admitSeat(req.RoomID, peerID, req.UserID, grantRoom) {
+	// A removal that began meanwhile fenced the user and takes the seat: no token leaves.
+	if !m.admitSeat(req.RoomID, peerID, req.UserID) {
 		return nil, ErrCallSeatLost
 	}
 	if ringPending {
@@ -828,7 +833,6 @@ func (m *CallManager) ReconcileTenants(ctx context.Context) {
 		return
 	}
 	defer m.reconcileUsers(ctx)
-	m.retryHeldRetirements(ctx)
 	m.mu.Lock()
 	tenants := map[string]struct{}{}
 	for _, c := range m.calls {
@@ -1440,18 +1444,34 @@ func (m *CallManager) sendMigrations(ctx context.Context, roomID string, session
 		m.mu.Unlock()
 		return
 	}
-	// A user being removed gets no migration and no token, whatever the snapshot held. Each
-	// token is recorded as a grant before it is minted, so a removal that follows retires it.
+	// A user being removed gets no migration and no token, whatever the snapshot held.
 	live := make([]*callPeer, 0, len(targets))
 	for _, p := range targets {
 		if c.peers[p.PeerID] != nil && !m.fencedLocked(roomID, p.UserID) {
 			live = append(live, p)
-			if session.Mode == store.CallModeSFULiveKit && m.livekit != nil {
-				m.recordGrantLocked(p.UserID, roomID, session.LiveKitRoom, c.session)
-			}
 		}
 	}
 	m.mu.Unlock()
+	if session.Mode == store.CallModeSFULiveKit && m.livekit != nil && m.chatStore != nil && m.routing == nil && len(live) > 0 {
+		// Nor does a user whose removal from this room is still retiring an old room. A store
+		// error mints nothing: the survivors rejoin, and Join checks again.
+		ids := make([]string, 0, len(live))
+		for _, p := range live {
+			ids = append(ids, p.UserID)
+		}
+		blocked, err := m.chatStore.CallRemovalsPending(ctx, session.TenantID, roomID, ids)
+		if err != nil {
+			log.Printf("[CALL] migration of call %s withheld: removal check failed", session.ID)
+			return
+		}
+		kept := live[:0]
+		for _, p := range live {
+			if !blocked[p.UserID] {
+				kept = append(kept, p)
+			}
+		}
+		live = kept
+	}
 	for _, p := range live {
 		mig := CallMigratePayload{
 			CallID:     session.ID,

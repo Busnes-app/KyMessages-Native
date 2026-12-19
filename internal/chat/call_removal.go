@@ -6,89 +6,45 @@ import (
 	"log"
 	"time"
 
-	"github.com/Busnes-app/ky_server_base/internal/rtc"
 	"github.com/Busnes-app/ky_server_base/internal/store"
 )
 
 // Call key rotation v2, owner decision Q4: in single mode a removal (a room moderator or an
-// account admin removing a member, or an account revocation) retires every LiveKit room the
-// removed user can still reach and advances the call's epoch; a voluntary leave keeps the room.
+// account admin removing a member, or an account revocation) retires the current LiveKit room
+// of the chat room's active call and advances its epoch; a voluntary leave keeps the room.
 //
-// LiveKit join tokens cannot be revoked, only made useless by deleting their room. A user
-// keeps a token after leaving a call, so the peer map alone does not say which rooms a removal
-// must retire. Every token this process hands out is recorded as a grant, per user and LiveKit
-// room, until the token expires or, while the call that issued it is still running, longer
-// (LiveKit refreshes a connected participant's token). A removal retires every room the user
-// holds a live grant for in that chat room, seated or not.
+// LiveKit join tokens cannot be revoked, only made useless by deleting their room. Nothing here
+// tracks which tokens were handed out: a removal retires the call's current room (and a room
+// still being retired) whether or not the removed user is seated, so a token they kept after
+// leaving reaches no live room. The room name and epoch live in the call's call_sessions row;
+// single mode keeps active calls only in memory, so at startup EndOrphanedCalls ends every call
+// session a restart left open and queues its room, and the startup drain deletes those rooms
+// before serving. A token from before a restart therefore reaches no live room either.
+//
+// The retirement and a block keeping the removed user out of that chat room's calls are queued
+// together in pending_call_evictions (store.QueueCallRemoval). Join and every token minted for
+// the room refuse a blocked user (ErrCallRetirementPending) until the old room is deleted and the
+// queue entry cleared; a failed deletion is retried promptly (retirementRetryMin, doubling to
+// retirementRetryMax), as well as by the reconciliation drain and the startup drain.
 
-// mediaGrant is one LiveKit join token handed to a user.
-type mediaGrant struct {
-	tenantID, roomID, callID string
-	expires                  time.Time
-}
+// ErrCallRetirementPending refuses a join, or a token, to a user whose removal from the room is
+// still retiring the call's old LiveKit room.
+var ErrCallRetirementPending = errors.New("call retirement pending")
 
-// grantTTL outlives the token's own validity by a margin for clock skew.
-const grantTTL = rtc.DefaultTokenTTL + time.Minute
+// Retry delays for a removal's room retirement that failed.
+const (
+	retirementRetryMin = time.Second
+	retirementRetryMax = 10 * time.Second
+)
 
-// recordGrantLocked records that userID holds a token for lkRoom, issued by session's call in
-// roomID, and drops the user's grants that can no longer reach anything.
-func (m *CallManager) recordGrantLocked(userID, roomID, lkRoom string, session store.CallSession) {
-	if userID == "" || lkRoom == "" {
-		return
-	}
-	now := time.Now()
-	if m.grants == nil {
-		m.grants = make(map[string]map[string]mediaGrant)
-	}
-	g := m.grants[userID]
-	if g == nil {
-		g = make(map[string]mediaGrant)
-		m.grants[userID] = g
-	}
-	for room, old := range g {
-		if !m.grantLiveLocked(old, now) {
-			delete(g, room)
-		}
-	}
-	g[lkRoom] = mediaGrant{tenantID: session.TenantID, roomID: roomID, callID: session.ID, expires: now.Add(grantTTL)}
-}
-
-// grantLiveLocked reports whether g may still reach its room: the token has not expired, or
-// the call that issued it is still running.
-func (m *CallManager) grantLiveLocked(g mediaGrant, now time.Time) bool {
-	if now.Before(g.expires) {
-		return true
-	}
-	c := m.calls[g.roomID]
-	return c != nil && c.session.ID == g.callID
-}
-
-// forgetRoomGrants drops every grant for a LiveKit room that has been deleted.
-func (m *CallManager) forgetRoomGrants(lkRoom string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for uid, g := range m.grants {
-		delete(g, lkRoom)
-		if len(g) == 0 {
-			delete(m.grants, uid)
-		}
-	}
-	delete(m.heldRetire, lkRoom)
-}
-
-// pruneGrantsLocked drops grants that can no longer reach anything.
-func (m *CallManager) pruneGrantsLocked() {
-	now := time.Now()
-	for uid, g := range m.grants {
-		for room, grant := range g {
-			if !m.grantLiveLocked(grant, now) {
-				delete(g, room)
-			}
-		}
-		if len(g) == 0 {
-			delete(m.grants, uid)
-		}
-	}
+// pendingRetirement is a removal's room retirement awaiting a retry.
+type pendingRetirement struct {
+	tenantID, roomID string
+	// fenced lists users whose durable block could not be written: the retry holds one
+	// in-memory fence on roomID for each until the room is retired.
+	fenced []string
+	delay  time.Duration
+	timer  *time.Timer
 }
 
 // fenceLocked marks userID as being removed from roomID ("" for every room). While fenced the
@@ -106,6 +62,10 @@ func (m *CallManager) fenceLocked(roomID, userID string) {
 func (m *CallManager) unfence(roomID, userID string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.unfenceLocked(roomID, userID)
+}
+
+func (m *CallManager) unfenceLocked(roomID, userID string) {
 	if m.removing[roomID][userID]--; m.removing[roomID][userID] <= 0 {
 		delete(m.removing[roomID], userID)
 		if len(m.removing[roomID]) == 0 {
@@ -118,34 +78,44 @@ func (m *CallManager) fencedLocked(roomID, userID string) bool {
 	return m.removing[roomID][userID] > 0 || m.removing[""][userID] > 0
 }
 
+// removalBlocked reports whether a pending removal keeps userID out of roomID's calls: being
+// removed now, or a queued retirement of the room they were removed from. A store error blocks.
+func (m *CallManager) removalBlocked(ctx context.Context, tenantID, roomID, userID string) bool {
+	m.mu.Lock()
+	fenced := m.fencedLocked(roomID, userID)
+	m.mu.Unlock()
+	if fenced {
+		return true
+	}
+	if m.chatStore == nil || m.routing != nil {
+		return false
+	}
+	pending, err := m.chatStore.CallRemovalsPending(ctx, tenantID, roomID, []string{userID})
+	return err != nil || pending[userID]
+}
+
 // admitSeat is the last step of a single-mode join: the peer must still hold its seat and its
-// user must not be under removal. When the join minted a token for lkRoom, the grant is
-// recorded in the same critical section, so a removal either sees it or has taken the seat.
-func (m *CallManager) admitSeat(roomID, peerID, userID, lkRoom string) bool {
+// user must not be under removal. A removal takes the seat (dropPeerSingle) after fencing, so a
+// join admitted here either finished before the removal read the room or never gets a token.
+func (m *CallManager) admitSeat(roomID, peerID, userID string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	c := m.calls[roomID]
-	if c == nil || c.peers[peerID] == nil || m.fencedLocked(roomID, userID) {
-		return false
-	}
-	if lkRoom != "" {
-		m.recordGrantLocked(userID, roomID, lkRoom, c.session)
-	}
-	return true
+	return c != nil && c.peers[peerID] != nil && !m.fencedLocked(roomID, userID)
 }
 
 // Remove takes userID out of the call in roomID because someone else removed them (a room
 // moderator or account admin, or an account revocation), not because they left. In single mode
-// it also retires every LiveKit room the user holds a live grant for in roomID, seated or not:
-// the epoch advances, the survivors move to a new room and the old one is deleted, so a token
-// the user kept (or one from LiveKit's refresh) reaches no live room. A voluntary leave (Leave,
+// it also retires the current LiveKit room of roomID's active call, seated or not: the epoch
+// advances, the survivors move to a new room and the old one is deleted, so a token the user
+// kept (or one from LiveKit's refresh) reaches no live room. A voluntary leave (Leave,
 // LeaveCall, a closed socket) keeps the room. Multi mode already retires on every departure.
 //
-// Order: the user is fenced (no seat, token or migration from here on), each room's retirement
-// is queued in pending_call_evictions, the peer is taken out of the call, and each room is
-// rotated and deleted. The room is deleted even when moving the survivors failed. A non-nil
-// error means some step failed: a queued retirement is retried by the drain, an unqueued one
-// by ReconcileTenants, and the caller should report it rather than claim success.
+// Order: the user is fenced (no seat, token or migration from here on), the retirement and the
+// user's block are queued in pending_call_evictions, the peer is taken out of the call, and the
+// room is rotated and deleted, even when moving the survivors failed. A non-nil error means a
+// step failed: the retirement is retried and the user stays blocked until the room is deleted,
+// and the caller should report it rather than claim success.
 func (m *CallManager) Remove(ctx context.Context, roomID, userID string) error {
 	if m.routing != nil {
 		return m.leaveOwned(ctx, roomID, userID, "", false)
@@ -153,8 +123,9 @@ func (m *CallManager) Remove(ctx context.Context, roomID, userID string) error {
 	return m.removeSingle(ctx, roomID, userID)
 }
 
-// RemoveUser is Remove for every call userID is in or holds a live grant for (an account
-// revocation). The user stays fenced from every room until all of them are done.
+// RemoveUser is Remove for every chat room userID belongs to, or is seated in, that has an
+// active call (an account revocation). The user stays fenced from every room until all of them
+// are done.
 func (m *CallManager) RemoveUser(ctx context.Context, userID string) error {
 	if m.routing != nil {
 		m.HandleDisconnect(userID, 0)
@@ -166,15 +137,26 @@ func (m *CallManager) RemoveUser(ctx context.Context, userID string) error {
 	for rid := range m.userCalls[userID] {
 		rooms[rid] = struct{}{}
 	}
-	now := time.Now()
-	for _, g := range m.grants[userID] {
-		if m.grantLiveLocked(g, now) {
-			rooms[g.roomID] = struct{}{}
-		}
+	tenants := map[string]struct{}{}
+	for _, c := range m.calls {
+		tenants[c.session.TenantID] = struct{}{}
 	}
 	m.mu.Unlock()
 	defer m.unfence("", userID)
+
 	var errs []error
+	if m.chatStore != nil {
+		for tenantID := range tenants {
+			ids, err := m.chatStore.ListUserRoomIDs(ctx, tenantID, userID)
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			for _, rid := range ids {
+				rooms[rid] = struct{}{}
+			}
+		}
+	}
 	for rid := range rooms {
 		errs = append(errs, m.removeSingle(ctx, rid, userID))
 	}
@@ -184,50 +166,45 @@ func (m *CallManager) RemoveUser(ctx context.Context, userID string) error {
 func (m *CallManager) removeSingle(ctx context.Context, roomID, userID string) error {
 	m.mu.Lock()
 	m.fenceLocked(roomID, userID)
-	retire := map[string]string{} // LiveKit room -> tenant
-	if c := m.calls[roomID]; c != nil && c.session.Mode == store.CallModeSFULiveKit && c.session.LiveKitRoom != "" {
-		for _, p := range c.peers {
-			if p.UserID == userID {
-				retire[c.session.LiveKitRoom] = c.session.TenantID
-				break
-			}
+	var tenantID string
+	var retire []string
+	if c := m.calls[roomID]; c != nil {
+		tenantID = c.session.TenantID
+		if c.session.LiveKitRoom != "" {
+			retire = append(retire, c.session.LiveKitRoom)
 		}
-	}
-	now := time.Now()
-	for lk, g := range m.grants[userID] {
-		if g.roomID == roomID && m.grantLiveLocked(g, now) {
-			retire[lk] = g.tenantID
+		if c.retiringRoom != "" && c.retiringRoom != c.session.LiveKitRoom {
+			retire = append(retire, c.retiringRoom)
 		}
 	}
 	m.mu.Unlock()
 	defer m.unfence(roomID, userID)
-
 	if len(retire) == 0 || m.livekit == nil {
-		// No LiveKit access to retire (a P2P call, or no call): an ordinary departure.
+		// No LiveKit room to retire (a P2P call, or no call): an ordinary departure.
 		return m.leaveSingle(ctx, roomID, userID, nil)
 	}
 
 	var errs []error
 	queued := map[string]bool{}
-	for lk, tenantID := range retire {
-		ev := store.CallEviction{TenantID: tenantID, LiveKitRoom: lk}
-		if m.chatStore != nil {
-			if err := m.chatStore.QueueCallEviction(ctx, ev); err != nil {
-				errs = append(errs, err)
-				m.holdRetirement(ev)
-				continue
-			}
-			queued[lk] = true
-		} else {
-			m.holdRetirement(ev)
+	for _, lk := range retire {
+		if m.chatStore == nil {
+			continue
 		}
+		ev := store.CallEviction{TenantID: tenantID, LiveKitRoom: lk, UserID: userID}
+		if err := m.chatStore.QueueCallRemoval(ctx, ev, roomID); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		queued[lk] = true
 	}
 
 	m.dropPeerSingle(ctx, roomID, userID)
 
-	for lk, tenantID := range retire {
-		if err := m.retireRoomSingle(ctx, tenantID, lk, queued[lk]); err != nil {
+	for _, lk := range retire {
+		if err := m.retireRoomSingle(ctx, tenantID, lk); err != nil {
 			errs = append(errs, err)
+			// Without a durable block the retry holds an in-memory fence until it succeeds.
+			m.scheduleRetirement(tenantID, roomID, lk, userID, !queued[lk])
 		}
 	}
 	return errors.Join(errs...)
@@ -289,51 +266,87 @@ func (m *CallManager) dropPeerSingle(ctx context.Context, roomID, userID string)
 }
 
 // retireRoomSingle moves any call still on lkRoom to a new epoch and room, then deletes lkRoom
-// even if that move failed, and clears its queue entry.
-func (m *CallManager) retireRoomSingle(ctx context.Context, tenantID, lkRoom string, queued bool) error {
+// even if that move failed, and clears its queue entry with the removal blocks waiting on it.
+// An error means the room may still be live or a block may remain: the caller retries.
+func (m *CallManager) retireRoomSingle(ctx context.Context, tenantID, lkRoom string) error {
 	prepErr := m.prepareSingleRoomRetirement(ctx, tenantID, lkRoom, "member_removed")
 	if err := m.livekit.DeleteRoom(ctx, lkRoom); err != nil {
-		if !queued {
-			m.holdRetirement(store.CallEviction{TenantID: tenantID, LiveKitRoom: lkRoom})
-		}
 		return errors.Join(prepErr, err)
 	}
-	m.forgetRoomGrants(lkRoom)
-	if queued && m.chatStore != nil {
+	if m.chatStore != nil {
 		if err := m.chatStore.ClearCallEviction(ctx, store.CallEviction{TenantID: tenantID, LiveKitRoom: lkRoom}); err != nil {
-			// The room is gone; a leftover entry only deletes it again.
-			log.Printf("[CALL] clearing a completed SFU room retirement failed")
+			// The room is gone, but the removed user stays blocked until the entry clears.
+			return errors.Join(prepErr, err)
 		}
 	}
 	return prepErr
 }
 
-// holdRetirement keeps in memory a retirement that could not be queued durably, for
-// ReconcileTenants to retry.
-func (m *CallManager) holdRetirement(ev store.CallEviction) {
+// scheduleRetirement retries lkRoom's retirement after a bounded delay until it succeeds. With
+// fenced, userID's in-memory fence on roomID is held by the retry and released on success.
+func (m *CallManager) scheduleRetirement(tenantID, roomID, lkRoom, userID string, fenced bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.heldRetire == nil {
-		m.heldRetire = make(map[string]store.CallEviction)
+	if m.retiring == nil {
+		m.retiring = make(map[string]*pendingRetirement)
 	}
-	m.heldRetire[ev.LiveKitRoom] = ev
+	p := m.retiring[lkRoom]
+	if p == nil {
+		p = &pendingRetirement{tenantID: tenantID, roomID: roomID, delay: retirementRetryMin}
+		m.retiring[lkRoom] = p
+		p.timer = time.AfterFunc(p.delay, func() { m.retryRetirement(lkRoom) })
+	}
+	if fenced {
+		m.fenceLocked(roomID, userID)
+		p.fenced = append(p.fenced, userID)
+	}
 }
 
-// retryHeldRetirements retries the retirements holdRetirement kept, and prunes dead grants.
-func (m *CallManager) retryHeldRetirements(ctx context.Context) {
+// retryRetirement is one retry of a removal's room retirement.
+func (m *CallManager) retryRetirement(lkRoom string) {
 	m.mu.Lock()
-	m.pruneGrantsLocked()
-	held := make([]store.CallEviction, 0, len(m.heldRetire))
-	for _, ev := range m.heldRetire {
-		held = append(held, ev)
-	}
-	m.mu.Unlock()
-	if m.livekit == nil {
+	p := m.retiring[lkRoom]
+	if p == nil {
+		m.mu.Unlock()
 		return
 	}
-	for _, ev := range held {
-		if err := m.retireRoomSingle(ctx, ev.TenantID, ev.LiveKitRoom, false); err != nil {
-			log.Printf("[CALL] SFU room retirement after a removal remains pending")
-		}
+	tenantID := p.tenantID
+	m.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	err := m.retireRoomSingle(ctx, tenantID, lkRoom)
+	cancel()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.retiring[lkRoom] != p {
+		return
 	}
+	if err != nil {
+		log.Printf("[CALL] SFU room retirement after a removal remains pending")
+		p.delay = min(p.delay*2, retirementRetryMax)
+		p.timer = time.AfterFunc(p.delay, func() { m.retryRetirement(lkRoom) })
+		return
+	}
+	delete(m.retiring, lkRoom)
+	for _, uid := range p.fenced {
+		m.unfenceLocked(p.roomID, uid)
+	}
+}
+
+// EndOrphanedCalls is single mode's startup step, before StartupDrainCallEvictions: active calls
+// live only in memory there, so every call session a restart left open is ended, and its
+// LiveKit room is queued for the drain to delete. Multi mode recovers owned calls instead.
+func (m *CallManager) EndOrphanedCalls(ctx context.Context) error {
+	if m.routing != nil || m.chatStore == nil {
+		return nil
+	}
+	n, err := m.chatStore.EndOrphanedCallSessions(ctx, m.livekit != nil)
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		log.Printf("[CALL] ended %d call sessions left open by a restart", n)
+	}
+	return nil
 }

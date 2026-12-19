@@ -8,9 +8,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/Busnes-app/ky_server_base/internal/api"
 	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/store"
+	"github.com/Busnes-app/ky_server_base/internal/testdb"
 )
 
 // Council round 2 on call key rotation v2 (Q4), through the HTTP routes: a removal retires
@@ -32,7 +35,8 @@ func (f *removalLiveKit) deletedRooms() []string {
 
 type removalFixture struct {
 	t    *testing.T
-	srv  http.Handler
+	srv  *api.Server
+	cfg  *config.Config
 	st   store.Store
 	lk   *removalLiveKit
 	room string
@@ -43,6 +47,12 @@ type removalFixture struct {
 // newRemovalFixture creates a single-mode server with LiveKit, a room owned by "alice" and the
 // given members (name -> room role), plus account roles (name -> "user" or "admin").
 func newRemovalFixture(t *testing.T, members map[string]string, accountRoles map[string]string) *removalFixture {
+	t.Helper()
+	return newRemovalFixtureWith(t, members, accountRoles, nil)
+}
+
+// newRemovalFixtureWith is newRemovalFixture with the server's store wrapped by wrap (when set).
+func newRemovalFixtureWith(t *testing.T, members map[string]string, accountRoles map[string]string, wrap func(store.Store) store.Store) *removalFixture {
 	t.Helper()
 	f := &removalFixture{t: t, lk: &removalLiveKit{}, tok: map[string]string{}, ids: map[string]string{}}
 	lk := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -62,14 +72,20 @@ func newRemovalFixture(t *testing.T, members map[string]string, accountRoles map
 		_, _ = w.Write([]byte(`{}`))
 	}))
 	t.Cleanup(lk.Close)
-	srv, st, _ := setupTestServer(t, func(c *config.Config) {
-		c.RTC.LiveKitURL = lk.URL
-		c.RTC.LiveKitAPIKey = "testkey"
-		c.RTC.LiveKitAPISecret = "testsecret1234567890"
-	})
+	cfg := newTestConfig(t, testdb.Config(t))
+	cfg.RTC.LiveKitURL = lk.URL
+	cfg.RTC.LiveKitAPIKey = "testkey"
+	cfg.RTC.LiveKitAPISecret = "testsecret1234567890"
+	st := openTestStore(t, cfg.Database)
+	served := st
+	if wrap != nil {
+		served = wrap(st)
+	}
+	srv := api.NewServer(cfg, served)
+	t.Cleanup(srv.Close)
 	startChatBus(t, srv)
 	t.Cleanup(srv.CloseChat)
-	f.srv, f.st = srv, st
+	f.srv, f.st, f.cfg = srv, st, cfg
 	names := []string{"alice"}
 	for n := range members {
 		names = append(names, n)
@@ -175,6 +191,30 @@ func TestRoomMemberRemovalReportsPendingRetirement(t *testing.T) {
 	rec = doBearerJSON(t, f.srv, http.MethodPost, f.room+"/calls/join", f.tok["bob"], map[string]any{"audio": true, "protect_ip": true}, nil)
 	if rec.Code == http.StatusOK {
 		t.Fatalf("removed member rejoined while the retirement is pending: %s", rec.Body)
+	}
+	// Added back while the old room still lives, bob is refused until its deletion succeeds.
+	if rec := doBearerJSON(t, f.srv, http.MethodPost, f.room+"/members", f.tok["alice"], map[string]any{"user_id": f.ids["bob"], "role": "member"}, nil); rec.Code != http.StatusCreated {
+		t.Fatalf("re-add bob = %d (%s)", rec.Code, rec.Body)
+	}
+	rec = doBearerJSON(t, f.srv, http.MethodPost, f.room+"/calls/join", f.tok["bob"], map[string]any{"audio": true, "protect_ip": true}, nil)
+	if rec.Code != http.StatusServiceUnavailable || json.Unmarshal(rec.Body.Bytes(), &body) != nil || body.Code != "call_retirement_pending" || strings.Contains(rec.Body.String(), "livekit_token") {
+		t.Fatalf("re-added bob joins while the retirement is pending = %d (%s), want 503 call_retirement_pending", rec.Code, rec.Body)
+	}
+	// LiveKit recovers: the retry deletes the room within its bounded delay, and bob can join.
+	f.lk.failDelete.Store(false)
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		rec = doBearerJSON(t, f.srv, http.MethodPost, f.room+"/calls/join", f.tok["bob"], map[string]any{"audio": true, "protect_ip": true}, nil)
+		if rec.Code == http.StatusOK {
+			break
+		}
+		if rec.Code != http.StatusServiceUnavailable || time.Now().After(deadline) {
+			t.Fatalf("re-added bob joins after LiveKit recovered = %d (%s)", rec.Code, rec.Body)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if len(f.lk.deletedRooms()) == 0 {
+		t.Fatal("bob joined but the old room was never deleted")
 	}
 }
 

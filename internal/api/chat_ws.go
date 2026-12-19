@@ -33,10 +33,17 @@ func (s *Server) RunChatBus(ctx context.Context) error {
 
 // StartupDrainCallEvictions synchronously drains every queued SFU call eviction
 // (such as pre-upgrade guest rooms queued by migration 79) before the server begins
-// serving traffic. Returns an error if LiveKit cleanup cannot complete.
+// serving traffic. Returns an error if LiveKit cleanup cannot complete. In single mode it
+// first ends the call sessions a restart left open and queues their LiveKit rooms
+// (CallManager.EndOrphanedCalls), so no room from before the restart stays live.
 func (s *Server) StartupDrainCallEvictions(ctx context.Context) error {
 	if s.calls == nil {
 		return nil
+	}
+	if !s.config.Tenancy.IsMultiTenant() {
+		if err := s.calls.EndOrphanedCalls(ctx); err != nil {
+			return err
+		}
 	}
 	return s.calls.DrainAllCleanup(ctx)
 }

@@ -143,6 +143,10 @@ func (s *Server) handleCallJoin(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusConflict, "The call seat ended while joining; join again")
 		return
 	}
+	if errors.Is(err, chat.ErrCallRetirementPending) {
+		writeCallRetirementPending(w, s)
+		return
+	}
 	if body.RingID != "" && errors.Is(err, store.ErrNotFound) {
 		s.writeError(w, http.StatusNotFound, "Ring not found")
 		return

@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/store"
 )
@@ -28,6 +29,13 @@ func (f *faultChat) QueueCallEviction(ctx context.Context, e store.CallEviction)
 		return errInjected
 	}
 	return f.ChatStore.QueueCallEviction(ctx, e)
+}
+
+func (f *faultChat) QueueCallRemoval(ctx context.Context, e store.CallEviction, roomID string) error {
+	if f.failQueue.Load() {
+		return errInjected
+	}
+	return f.ChatStore.QueueCallRemoval(ctx, e, roomID)
 }
 
 func (f *faultChat) UpdateCallSession(ctx context.Context, s *store.CallSession) error {
@@ -53,8 +61,8 @@ func newFaultSFUCall(t *testing.T, users ...string) (*sfuCall, *faultChat) {
 	return c, fc
 }
 
-// assertRemovedHasNoAccess checks that user is out of the call, got no migration, holds no grant
-// for any room but the retired ones, and that its kept token reaches no live room.
+// assertRemovedHasNoAccess checks that user is out of the call, got no migration, and that its
+// kept token reaches no live room.
 func (c *sfuCall) assertRemovedHasNoAccess(t *testing.T, user, oldRoom string) {
 	t.Helper()
 	c.m.mu.Lock()
@@ -64,12 +72,6 @@ func (c *sfuCall) assertRemovedHasNoAccess(t *testing.T, user, oldRoom string) {
 				c.m.mu.Unlock()
 				t.Fatalf("%s is still seated", user)
 			}
-		}
-	}
-	for lk := range c.m.grants[user] {
-		if lk != oldRoom {
-			c.m.mu.Unlock()
-			t.Fatalf("%s holds a grant for %q, a room it was never given before the removal", user, lk)
 		}
 	}
 	c.m.mu.Unlock()
@@ -128,16 +130,23 @@ func TestSingleRemoveUserAfterLeave(t *testing.T) {
 	c.assertRemovedHasNoAccess(t, "u3", oldRoom)
 }
 
-// A removal of someone who was never given LiveKit access touches no room.
-func TestSingleRemoveWithoutGrantKeepsRoom(t *testing.T) {
+// A removal retires the call's room whether or not the removed member was ever seated: nothing
+// records who holds a token, so the room is retired for every removal.
+func TestSingleRemoveUnseatedMemberRetiresRoom(t *testing.T) {
 	t.Parallel()
 	c := newSFUCall(t, "host", "u2")
 	before := c.session(t)
 	if err := c.m.Remove(context.Background(), c.room, "never-joined"); err != nil {
 		t.Fatal(err)
 	}
-	if after := c.session(t); after.Epoch != before.Epoch || !c.lk.live(before.LiveKitRoom) {
-		t.Fatalf("removing a user with no access moved the call: %+v -> %+v", before, after)
+	after := c.session(t)
+	if after.Epoch != before.Epoch+1 || after.LiveKitRoom == before.LiveKitRoom || c.lk.live(before.LiveKitRoom) {
+		t.Fatalf("removing an unseated member kept the room: %+v -> %+v", before, after)
+	}
+	for _, u := range []string{"host", "u2"} {
+		if mig, ok := c.migrations()[u]; !ok || mig.Reason != "member_removed" || !c.lk.connect(t, mig.LiveKitToken) {
+			t.Fatalf("survivor %s migration %+v (present %v)", u, mig, ok)
+		}
 	}
 }
 
@@ -158,9 +167,10 @@ func TestSingleRemovalFailuresNeverLeaveAccess(t *testing.T) {
 		"create_new_room": {setup: func(c *sfuCall, fc *faultChat, _ string) {
 			c.lk.fail = func(method, _ string) bool { return method == "CreateRoom" }
 		}, wantErr: true},
+		// The room is gone but the removed user's block stays until the entry clears.
 		"clear_queue_entry": {setup: func(c *sfuCall, fc *faultChat, _ string) {
 			fc.failClear.Store(true)
-		}},
+		}, wantErr: true},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -184,9 +194,11 @@ func TestSingleRemovalFailuresNeverLeaveAccess(t *testing.T) {
 	}
 }
 
-// A failed DeleteRoom leaves the removed user out of the call and is retried until the old room
-// is gone: from the durable queue, or (when queueing failed too) from reconciliation.
-func TestSingleRemovalFailedDeleteIsRetried(t *testing.T) {
+// A failed DeleteRoom keeps the removed user out of the room's calls (no join, no token) until a
+// prompt retry deletes the old room. Queued, the block is durable: the in-memory fence is gone
+// and a call manager rebuilt on the same store refuses the join too. Unqueued (the queue write
+// failed as well), the retry holds the in-memory fence.
+func TestSingleRemovalFailedDeleteKeepsUserBlocked(t *testing.T) {
 	t.Parallel()
 	for name, failQueue := range map[string]bool{"queued": false, "unqueued": true} {
 		t.Run(name, func(t *testing.T) {
@@ -201,36 +213,51 @@ func TestSingleRemovalFailedDeleteIsRetried(t *testing.T) {
 			if err := c.m.Remove(ctx, c.room, "u3"); err == nil {
 				t.Fatal("Remove reported success with the old room still live")
 			}
+			fc.failQueue.Store(false)
 			if !c.lk.live(oldRoom) {
 				t.Fatal("test setup: the old room should still be live")
 			}
-			// Even now u3 is out, got nothing new, and cannot rejoin while the room lives.
 			if mig, ok := c.migrations()["u3"]; ok {
 				t.Fatalf("u3 got a migration: %+v", mig)
 			}
-			pending, err := c.st.Chat().PendingCallEvictions(ctx, "", "", 200)
-			if err != nil {
-				t.Fatal(err)
+			rejoin := JoinCallRequest{TenantID: "org-a", RoomID: c.room, UserID: "u3", DisplayName: "u3", Audio: true, ProtectIP: true}
+			if _, err := c.m.Join(ctx, rejoin); !errors.Is(err, ErrCallRetirementPending) {
+				t.Fatalf("join while the retirement is pending = %v, want ErrCallRetirementPending", err)
 			}
-			if got := len(pending) == 1 && pending[0].LiveKitRoom == oldRoom && pending[0].PeerID == ""; got == failQueue {
-				t.Fatalf("pending evictions %+v (queue failing %v)", pending, failQueue)
+			// Token minting: a migration names u3 (a stale seat) and must not carry a token for it.
+			c.assertNoMigrationToken(t, "u3")
+
+			c.m.mu.Lock()
+			fenced := c.m.fencedLocked(c.room, "u3")
+			c.m.mu.Unlock()
+			if fenced == !failQueue {
+				t.Fatalf("in-memory fence held = %v with the queue failing %v", fenced, failQueue)
+			}
+			if !failQueue {
+				// The block is durable: after a restart (no startup drain yet) u3 is still refused.
+				m2 := NewCallManager(c.st.Chat(), NewHub(&captureBus{}), c.lk.client, nil)
+				if _, err := m2.Join(ctx, rejoin); !errors.Is(err, ErrCallRetirementPending) {
+					t.Fatalf("join on a rebuilt call manager = %v, want ErrCallRetirementPending", err)
+				}
+				if pending, err := c.st.Chat().PendingCallEvictions(ctx, "", "", 200); err != nil || len(pending) != 1 || pending[0].LiveKitRoom != oldRoom || pending[0].PeerID != "" {
+					t.Fatalf("pending evictions %+v, %v: want the old room's retirement only", pending, err)
+				}
 			}
 
+			// LiveKit recovers: the prompt retry (no reconciliation tick) deletes the room.
 			deleteDown.Store(false)
-			fc.failQueue.Store(false)
-			c.m.ReconcileTenants(ctx)
-			if c.lk.live(oldRoom) {
-				t.Fatal("the retry did not delete the old room")
-			}
+			waitFor(t, 3*retirementRetryMax, func() bool {
+				pending, err := c.st.Chat().CallRemovalsPending(ctx, "org-a", c.room, []string{"u3"})
+				c.m.mu.Lock()
+				defer c.m.mu.Unlock()
+				return !c.lk.live(oldRoom) && err == nil && !pending["u3"] && len(c.m.retiring) == 0 && !c.m.fencedLocked(c.room, "u3")
+			})
 			c.assertRemovedHasNoAccess(t, "u3", oldRoom)
 			if pending, err := c.st.Chat().PendingCallEvictions(ctx, "", "", 200); err != nil || len(pending) != 0 {
 				t.Fatalf("pending evictions after the retry: %+v, %v", pending, err)
 			}
-			c.m.mu.Lock()
-			held := len(c.m.heldRetire)
-			c.m.mu.Unlock()
-			if held != 0 {
-				t.Fatalf("%d held retirements after the retry", held)
+			if resp, err := c.m.Join(ctx, rejoin); err != nil || resp.LiveKitToken == "" {
+				t.Fatalf("join after the retirement completed = %+v, %v", resp, err)
 			}
 		})
 	}
@@ -259,12 +286,51 @@ func TestSingleRemovalFencesJoinDuringRetirement(t *testing.T) {
 	go func() { done <- c.m.Remove(ctx, c.room, "u3") }()
 	<-entered
 
-	if _, err := c.m.Join(ctx, JoinCallRequest{TenantID: "org-a", RoomID: c.room, UserID: "u3", DisplayName: "u3", Audio: true, ProtectIP: true}); !errors.Is(err, ErrCallSeatLost) {
-		t.Fatalf("join during the removal = %v, want ErrCallSeatLost", err)
+	if _, err := c.m.Join(ctx, JoinCallRequest{TenantID: "org-a", RoomID: c.room, UserID: "u3", DisplayName: "u3", Audio: true, ProtectIP: true}); !errors.Is(err, ErrCallRetirementPending) {
+		t.Fatalf("join during the removal = %v, want ErrCallRetirementPending", err)
 	}
 	unblock()
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
 	c.assertRemovedHasNoAccess(t, "u3", oldRoom)
+}
+
+// assertNoMigrationToken seats a stale peer for user on the current call, sends a migration that
+// names it, and checks no migration (so no LiveKit token) reached user.
+func (c *sfuCall) assertNoMigrationToken(t *testing.T, user string) {
+	t.Helper()
+	c.m.mu.Lock()
+	call := c.m.calls[c.room]
+	if call == nil {
+		c.m.mu.Unlock()
+		t.Fatal("the call ended")
+	}
+	stale := &callPeer{CallPeerState: CallPeerState{PeerID: "peer_stale_" + user, UserID: user, DisplayName: user}}
+	call.peers[stale.PeerID] = stale
+	session := call.session
+	c.m.mu.Unlock()
+	defer func() {
+		c.m.mu.Lock()
+		delete(call.peers, stale.PeerID)
+		c.m.mu.Unlock()
+	}()
+	before := len(c.bus.snapshot())
+	c.m.sendMigrations(context.Background(), c.room, session, "test", nil, []*callPeer{stale})
+	for _, ev := range c.bus.snapshot()[before:] {
+		if ev.Type == EventCallMigrate && ev.UserID == user {
+			t.Fatalf("%s was sent a migration (with a LiveKit token) while blocked", user)
+		}
+	}
+}
+
+func waitFor(t *testing.T, limit time.Duration, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(limit)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("condition not met within %v", limit)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }

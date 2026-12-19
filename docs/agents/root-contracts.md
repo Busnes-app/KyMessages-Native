@@ -33,23 +33,35 @@ When the user requests a durable behavior change, record it here or in the relev
   removing someone from a room (`handleChatRemoveMember`, not a self-leave) and an account
   revocation call `CallManager.Remove`/`RemoveUser`. Leave, `LeaveCall` and a closed socket keep
   the room. Multi mode retires on every departure already. In single mode (`call_removal.go`):
-  - Every LiveKit token handed out (join admission, migration) is recorded as a grant per user
-    and room until it expires plus a minute, or while its call runs (LiveKit refreshes connected
-    tokens). A removal retires every room the user holds a live grant for in that chat room,
-    seated or not, so removing someone who already left the call still retires it.
-  - The user is fenced for the whole removal: no seat, token or migration (`Join`, `admitSeat`,
-    `sendMigrations`, retirement survivors all check `fencedLocked`). Each room's retirement is
-    queued in `pending_call_evictions`, the peer is dropped from memory whatever LiveKit answers,
-    then the epoch advances, survivors migrate (`member_removed`) and the old room is deleted
-    even if the survivors' setup (session update, new room) failed. Any retirement (this, the
-    drain, guest revocation) deletes the old room on a setup failure; setup is retried later.
-  - Failure is retried and reported: a queued retirement by the drain, an unqueued one from
-    memory by `ReconcileTenants`. `Remove` then returns an error; the route answers 503
+  - Nothing records which LiveKit tokens were handed out. A removal retires the current LiveKit
+    room (and any room still being retired) of the chat room's active call, whether or not the
+    removed user is seated. `RemoveUser` does this for every room the user belongs to
+    (`ListUserRoomIDs`) or is seated in.
+  - The call's room name and epoch persist in `call_sessions` (`livekit_room`, `epoch`), but
+    single mode holds active calls only in memory and does not rebuild them. So startup
+    (`StartupDrainCallEvictions` → `CallManager.EndOrphanedCalls` →
+    `EndOrphanedCallSessions`) ends every call session still open and queues its room, and the
+    startup drain deletes those rooms before serving (or startup fails). A token from before a
+    restart reaches no live room, and a call after it never reuses a room name (new call ID).
+  - The user is fenced in memory for the removal (`Join`, `admitSeat`, `sendMigrations` and the
+    retirement's survivors skip them by user ID). The retirement and a block are queued together
+    in `pending_call_evictions` (`QueueCallRemoval`: the room row with `peer_id` '', and a block
+    row `peer_id = CallRemovalMarker(roomID, userID)`). The peer is dropped from memory whatever
+    LiveKit answers, the epoch advances, survivors migrate (`member_removed`) and the old room is
+    deleted even if the survivors' setup failed. Clearing the room row clears its blocks; the
+    drain never sees block rows.
+  - Until the old room is deleted, `Join` (before and after seating) and migration tokens refuse
+    a blocked user (`CallRemovalsPending`; a store error refuses too) with
+    `ErrCallRetirementPending`, 503 `call_retirement_pending`. A failed deletion is retried after
+    1 s, doubling to at most 10 s (`scheduleRetirement`), as well as by the reconciliation and
+    startup drains. If the block could not be queued, the retry holds the in-memory fence.
+  - `Remove` returns an error when a step failed; the removal route answers 503
     `call_retirement_pending` with `"removed": true` (the membership removal stands), and a
     revocation returns it to its caller. The join route re-reads membership after `Join` and
     takes a seat back out (as a removal, no token sent) if a removal committed meanwhile.
-  - Tests: `call_removal_single_test.go`, `call_removal_fail_test.go`, `call_removal_test.go`,
-    `call_removal_access_test.go`.
+  - Tests: `call_removal_single_test.go`, `call_removal_fail_test.go`,
+    `call_removal_restart_test.go` (chat and api), `call_removal_test.go`,
+    `call_removal_access_test.go`, store `call_removal_test.go`.
 - `chat.Hub.Dispatch` sends an event that carries `user_id` only to that user's sockets, even when
   it also names a room (call signals, call migrations with their LiveKit token, lobby decisions);
   only events without `user_id` fan out to a room (`TestHubUserEventWithRoomReachesOnlyThatUser`).
