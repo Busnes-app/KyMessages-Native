@@ -664,13 +664,16 @@ func (s *Server) handleChatRemoveMember(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	retirementPending := false
 	for _, change := range changes {
 		for _, id := range change.RemovedIDs {
 			if id == user.ID {
 				// Leaving a room yourself is a voluntary leave: the call keeps its SFU room.
 				s.calls.Leave(r.Context(), change.RoomID, id)
-			} else if err := s.calls.Remove(r.Context(), change.RoomID, id); err != nil {
-				// The membership removal stands; the drain retries the SFU retirement.
+			} else if err := s.calls.Remove(context.WithoutCancel(r.Context()), change.RoomID, id); err != nil {
+				// The membership removal stands and the retirement is retried (queued for the
+				// drain, or held for reconciliation), but the caller is told it is not complete.
+				retirementPending = true
 				log.Printf("[CALL] SFU room retirement after a removal remains pending")
 			}
 			s.publishRoomMemberRemoved(r.Context(), change.RoomID, id, change.MembershipGen)
@@ -683,6 +686,15 @@ func (s *Server) handleChatRemoveMember(w http.ResponseWriter, r *http.Request) 
 				Data:          chat.MustMarshalData(chat.RoomMemberDelta{Action: "role", UserID: change.Promoted, Role: store.RoomRoleOwner}),
 			})
 		}
+	}
+	if retirementPending {
+		w.Header().Set("Retry-After", "30")
+		s.writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error":   "Member removed; ending their access to the call is still in progress",
+			"code":    "call_retirement_pending",
+			"removed": true,
+		})
+		return
 	}
 	s.writeJSON(w, http.StatusOK, map[string]bool{"removed": true})
 }

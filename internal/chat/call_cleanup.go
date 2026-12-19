@@ -52,13 +52,17 @@ func (m *CallManager) drainCleanup(ctx context.Context, tenantID, userID string,
 				err = m.livekit.RemoveParticipant(ctx, e.LiveKitRoom, e.PeerID)
 			} else {
 				if m.routing == nil {
-					if err = m.prepareSingleRoomRetirement(ctx, e.TenantID, e.LiveKitRoom, "guest_revoked"); err != nil {
-						failed = append(failed, err)
-						continue
+					// The room is deleted even when moving its survivors failed: retirement
+					// fails closed, and the survivors' setup is retried on its own.
+					if perr := m.prepareSingleRoomRetirement(ctx, e.TenantID, e.LiveKitRoom, "guest_revoked"); perr != nil {
+						failed = append(failed, perr)
 					}
 				}
 				// Revocation retires the old media epoch, not only one current connection.
 				err = m.livekit.DeleteRoom(ctx, e.LiveKitRoom)
+				if err == nil && m.routing == nil {
+					m.forgetRoomGrants(e.LiveKitRoom)
+				}
 			}
 			if err == nil {
 				err = m.chatStore.ClearCallEviction(ctx, e)

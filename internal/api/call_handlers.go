@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -178,6 +179,21 @@ func (s *Server) handleCallJoin(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, http.StatusUnauthorized, "Authentication required")
 			return
 		}
+	}
+	// A removal from the room that committed while this join was in flight: the seat comes back
+	// out as a removal (retiring any LiveKit room it reached) and its token is never sent.
+	if _, err := s.store.Chat().GetRoomMember(r.Context(), tenantID, roomID, user.ID); err != nil {
+		ctx := context.WithoutCancel(r.Context())
+		if errors.Is(err, store.ErrNotFound) {
+			if rmErr := s.calls.Remove(ctx, roomID, user.ID); rmErr != nil {
+				log.Printf("[CALL] SFU room retirement after a refused join remains pending")
+			}
+			s.writeError(w, http.StatusNotFound, "Room not found")
+			return
+		}
+		s.calls.Leave(ctx, roomID, user.ID)
+		s.writeError(w, http.StatusInternalServerError, "Failed to verify membership")
+		return
 	}
 	if resp.Started {
 		starter := displayNameFor(user)

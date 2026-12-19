@@ -29,13 +29,27 @@ When the user requests a durable behavior change, record it here or in the relev
   With a guest (`hasGuest`), `CallManager.callMode` keeps them within the P2P budget: a join past
   it is `ErrCallFull` (409 `call_full`), and escalate requests and ICE failures are refused
   (`ErrEscalationRefused`).
-- A removal is not a leave (call key rotation v2, Q4): a moderator removing someone from a room
-  (`handleChatRemoveMember`, not a self-leave) and an account revocation call
-  `CallManager.Remove`/`RemoveUser`. In single mode an SFU call then retires its LiveKit room
-  after the peer is gone: queued in `pending_call_evictions`, epoch advanced, survivors migrated
-  (`member_removed`), old room deleted, so a kept or refreshed join token reaches no live room.
-  Leave, `LeaveCall` and a closed socket keep the room (`call_removal_single_test.go`,
-  `call_removal_test.go`). Multi mode retires on every departure already.
+- A removal is not a leave (call key rotation v2, Q4): a room owner, room admin or account admin
+  removing someone from a room (`handleChatRemoveMember`, not a self-leave) and an account
+  revocation call `CallManager.Remove`/`RemoveUser`. Leave, `LeaveCall` and a closed socket keep
+  the room. Multi mode retires on every departure already. In single mode (`call_removal.go`):
+  - Every LiveKit token handed out (join admission, migration) is recorded as a grant per user
+    and room until it expires plus a minute, or while its call runs (LiveKit refreshes connected
+    tokens). A removal retires every room the user holds a live grant for in that chat room,
+    seated or not, so removing someone who already left the call still retires it.
+  - The user is fenced for the whole removal: no seat, token or migration (`Join`, `admitSeat`,
+    `sendMigrations`, retirement survivors all check `fencedLocked`). Each room's retirement is
+    queued in `pending_call_evictions`, the peer is dropped from memory whatever LiveKit answers,
+    then the epoch advances, survivors migrate (`member_removed`) and the old room is deleted
+    even if the survivors' setup (session update, new room) failed. Any retirement (this, the
+    drain, guest revocation) deletes the old room on a setup failure; setup is retried later.
+  - Failure is retried and reported: a queued retirement by the drain, an unqueued one from
+    memory by `ReconcileTenants`. `Remove` then returns an error; the route answers 503
+    `call_retirement_pending` with `"removed": true` (the membership removal stands), and a
+    revocation returns it to its caller. The join route re-reads membership after `Join` and
+    takes a seat back out (as a removal, no token sent) if a removal committed meanwhile.
+  - Tests: `call_removal_single_test.go`, `call_removal_fail_test.go`, `call_removal_test.go`,
+    `call_removal_access_test.go`.
 - `chat.Hub.Dispatch` sends an event that carries `user_id` only to that user's sockets, even when
   it also names a room (call signals, call migrations with their LiveKit token, lobby decisions);
   only events without `user_id` fan out to a room (`TestHubUserEventWithRoomReachesOnlyThatUser`).
