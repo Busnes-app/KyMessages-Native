@@ -317,7 +317,10 @@ describe('§1.4 acks are harmless (§5.1 test 7)', () => {
     // Same device again (a recovery hello): its SENT state is kept, so an ack still counts.
     await a.keys.onSignal('c', { v: 1, t: 'device', device_id: 'DEV_C_000', caps: ['rot2'], have: 1 });
     await a.keys.onSignal('c', { v: 1, t: 'ack', generation: g, device_id: 'DEV_C_000' });
-    // b's user switches device under the same peer ID: the old device's ack is ignored.
+    // b's user switches device under the same peer ID; the new device lacks our key and asks
+    // again (its stall recovery), which confirms it. The old device's ack is ignored from then on.
+    await a.keys.onSignal('b', { v: 1, t: 'device', device_id: 'DEV_B_NEW1', caps: ['rot2'] });
+    await at(LIMITS.confirmMs);
     await a.keys.onSignal('b', { v: 1, t: 'device', device_id: 'DEV_B_NEW1', caps: ['rot2'] });
     await flush();
     await a.keys.onSignal('b', { v: 1, t: 'ack', generation: g, device_id: 'DEV_B_000' });
@@ -453,21 +456,136 @@ describe('§1.9 requests from a member are bounded', () => {
     expect(a.keys.currentGeneration).toBe(g);
   });
 
-  it('a flood cycling through device IDs seals at most answerBurst times per answerEvery', async () => {
+  it('a flood cycling through device IDs seals at most deviceBurst times per answerEvery, and the live device keeps its record', async () => {
     const net = await call(['a', 'b', 'c']);
-    const a = net.parts.get('a')!;
+    const [a, b] = [net.parts.get('a')!, net.parts.get('b')!];
     const attempts = countSeals(net, a);
-    for (let i = 0; i < 300; i++) net.send('b', 'a', hello(`DEV_B_${String(i % 30).padStart(3, '0')}`));
+    const fake = (i: number) => ({ v: 1, t: 'device', device_id: `DEV_B_${String(i % 30).padStart(3, '0')}X`, ...(i % 2 ? { caps: ['rot2'] } : {}) });
+    for (let i = 0; i < 300; i++) net.send('b', 'a', fake(i));
     await flush();
-    expect(attempts.length).toBeLessThanOrEqual(LIMITS.answerBurst);
-    await at(LIMITS.answerEvery);
-    for (let i = 0; i < 300; i++) net.send('b', 'a', hello(`DEV_B_${String(i % 30).padStart(3, '0')}`));
-    await flush();
-    expect(attempts.length).toBeLessThanOrEqual(2 * LIMITS.answerBurst);
+    expect(attempts.length).toBeLessThanOrEqual(LIMITS.deviceBurst);
+    // One every 100 ms for 20 s.
+    for (let t = 0; t < 20_000; t += 100) {
+      net.send('b', 'a', fake(t / 100));
+      await at(100);
+    }
+    await at(LIMITS.probeMs);
+    expect(attempts.length).toBeLessThanOrEqual(LIMITS.deviceBurst * (1 + Math.ceil((20_000 + LIMITS.probeMs) / LIMITS.answerEvery)));
+    // Every seal was a probe of the live device (it acked each), never a key to a fake one.
+    expect(attempts.every((x) => x.device === 'DEV_B_000')).toBe(true);
+    expect(await b.sink.opens('a', await a.sink.encrypt())).toBe(true);
   });
 
-  it('paced recovery hellos are each answered, and a new generation or device is answered at once', async () => {
+  it('with an old client\'s record (no acks), a flood cycling device IDs answers at most deviceBurst replacements per answerEvery', async () => {
+    const net = await call(['a', 'b', 'c']);
+    const a = net.parts.get('a')!;
+    // b's device says hello without rot2: an old client, whose newest hello wins as before.
+    net.send('b', 'a', { v: 1, t: 'device', device_id: 'DEV_B_000' });
+    await at(LIMITS.answerEvery);
+    const attempts = countSeals(net, a);
+    for (let t = 0; t < 20_000; t += 100) {
+      for (const d of ['P', 'Q', 'R']) net.send('b', 'a', { v: 1, t: 'device', device_id: `DEV_B_${d}${t}` });
+      await at(100);
+    }
+    // Replacement answers within deviceBurst per window, and nothing else.
+    expect(attempts.length).toBeLessThanOrEqual(LIMITS.deviceBurst * Math.ceil(20_000 / LIMITS.answerEvery));
+  });
+
+  it('a recovery hello from the current device is answered even after its ack retries ran out and a flood spent the device budget', async () => {
     expect(LIMITS.answerEvery).toBeLessThan(STALL_LIMITS.helloEvery);
+    const net = await call(['a', 'b', 'c']);
+    const [a, b] = [net.parts.get('a')!, net.parts.get('b')!];
+    // Every key to b is lost through a rotation: its resends run out (UNACKED).
+    net.rule = (m) => (m.data.t === 'key' && m.to === 'b' ? 'drop' : 'pass');
+    net.add('d', 'u_d', 'DEV_D_000');
+    void net.roster(['a', 'b', 'c', 'd'], ['a']);
+    await at(10_000);
+    const g = a.keys.currentGeneration;
+    expect(a.events).toContainEqual({ kind: 'call_key_unacked', peer: 'b', generation: g });
+    expect(await b.sink.opens('a', await a.sink.encrypt())).toBe(false);
+    net.rule = () => 'pass';
+    // A flood under b's peer ID names other devices (rot2 or not) and spends every device-change
+    // seal of this window: each probe it causes is answered, so the next can start.
+    const attempts = countSeals(net, a);
+    for (let i = 0; i < 20; i++) {
+      for (let j = 0; j < 3; j++) net.send('b', 'a', { v: 1, t: 'device', device_id: `DEV_B_${i}_${j}X`, ...(j > 0 ? { caps: ['rot2'] } : {}) });
+      await flush();
+    }
+    const spent = attempts.length;
+    expect(spent).toBe(LIMITS.deviceBurst);
+    // b's own recovery hello: answered at once with the current key, and b's frames open.
+    b.keys.recover('a');
+    await until(async () => await b.sink.opens('a', await a.sink.encrypt()), 'b recovered');
+    expect(attempts.slice(spent).filter((x) => x.device === 'DEV_B_000' && x.generation === g)).toHaveLength(1);
+    expect(attempts.every((x) => x.device === 'DEV_B_000')).toBe(true);
+  });
+
+  it('a stale hello naming an old device after a genuine re-registration does not redirect keys away from the new device', async () => {
+    const net = await call(['a', 'b', 'c']);
+    const a = net.parts.get('a')!;
+    // b's user moves to a new device under the same peer ID; the old one is gone.
+    const nb = net.add('b', 'u_b', 'DEV_B_NEW');
+    await nb.keys.start();
+    void net.roster(['a', 'b', 'c'], ['b']);
+    await flush();
+    await at(LIMITS.confirmMs);
+    nb.keys.recover('a'); // the new device lacks a's key and asks again
+    await until(async () => await nb.sink.opens('a', await a.sink.encrypt()), 'the new device has a\'s key');
+    await at(10_000);
+    // Delayed hellos from old devices arrive now, one each: an old client's (no rot2, so the
+    // record is probed) and a rot2 one's.
+    net.trusted.add('u_b/DEV_B_OLD');
+    const attempts = countSeals(net, a);
+    net.send('b', 'a', { v: 1, t: 'device', device_id: 'DEV_B_000' });
+    await at(LIMITS.probeMs + 100);
+    net.send('b', 'a', { v: 1, t: 'device', device_id: 'DEV_B_OLD', caps: ['rot2'] });
+    await at(LIMITS.probeMs + 100);
+    // At most a probe of the new device (which acks it); nothing sealed to the old one.
+    expect(attempts.filter((x) => x.device !== 'DEV_B_NEW')).toEqual([]);
+    // The next rotation still goes to the new device, which installs it.
+    net.add('e', 'u_e', 'DEV_E_000');
+    void net.roster(['a', 'b', 'c', 'e'], ['a']);
+    await at(LIMITS.sealDeadline + 10);
+    const g = a.keys.currentGeneration;
+    expect(new Set(attempts.filter((x) => x.generation === g).map((x) => x.device))).toEqual(new Set(['DEV_B_NEW']));
+    await until(async () => await nb.sink.opens('a', await a.sink.encrypt()), 'the new device installed the rotation');
+  });
+
+  it('a genuine device change still works: a rot2 device by asking again, an old client by an unanswered probe', async () => {
+    for (const rot2 of [true, false]) {
+      const net = await call(['a', 'b', 'c']);
+      const a = net.parts.get('a')!;
+      net.trusted.add('u_b/DEV_B_NEW');
+      // The old device is gone: nothing it would have acked arrives.
+      net.rule = (m) => (m.to === 'b' ? 'drop' : 'pass');
+      const attempts = countSeals(net, a);
+      const hellos = net.sent('device', 'a', 'b').length;
+      net.send('b', 'a', { v: 1, t: 'device', device_id: 'DEV_B_NEW', ...(rot2 ? { caps: ['rot2'] } : {}) });
+      await flush();
+      if (rot2) {
+        // One hello is not enough; asking again after confirmMs is.
+        await at(LIMITS.probeMs + 100);
+        expect(attempts.filter((x) => x.device === 'DEV_B_NEW')).toEqual([]);
+        net.send('b', 'a', { v: 1, t: 'device', device_id: 'DEV_B_NEW', caps: ['rot2'] });
+        await flush();
+      } else {
+        // The old record was probed; with no ack in probeMs, the new device takes over.
+        expect(attempts.map((x) => x.device)).toEqual(['DEV_B_000']);
+        await at(LIMITS.probeMs + 10);
+      }
+      const g = a.keys.currentGeneration;
+      expect(attempts.filter((x) => x.device === 'DEV_B_NEW' && x.generation === g)).toHaveLength(1);
+      // The new device gets our hello, so it knows to ack.
+      expect(net.sent('device', 'a', 'b').length).toBe(hellos + 1);
+      // Later rotations go to the new device only.
+      net.add('e', 'u_e', 'DEV_E_000');
+      void net.roster(['a', 'b', 'c', 'e'], ['a']);
+      await at(LIMITS.sealDeadline + 10);
+      expect(new Set(attempts.filter((x) => x.generation === a.keys.currentGeneration).map((x) => x.device))).toEqual(new Set(['DEV_B_NEW']));
+    }
+  });
+
+  it('paced recovery hellos are each answered, and a new generation is answered at once', async () => {
     const net = await call(['a', 'b', 'c']);
     const a = net.parts.get('a')!;
     const attempts = countSeals(net, a);
@@ -489,11 +607,6 @@ describe('§1.9 requests from a member are bounded', () => {
     net.send('b', 'a', hello());
     await flush();
     expect(counts(net, a, attempts, g).seals).toBe(before.seals + 1);
-    // b's other device, under the same peer ID: answered at once too.
-    net.trusted.add('u_b/DEV_B_OTHER');
-    net.send('b', 'a', hello('DEV_B_OTHER'));
-    await flush();
-    expect(attempts.filter((s) => s.device === 'DEV_B_OTHER' && s.generation === g)).toHaveLength(1);
   });
 
   it('an ask flood is answered once per name set per answerEvery, and at most askMax times per generation', async () => {
