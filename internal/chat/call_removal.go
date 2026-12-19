@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"sync"
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/store"
@@ -173,7 +174,15 @@ func (m *CallManager) RemoveUser(ctx context.Context, userID string) error {
 
 func (m *CallManager) removeSingle(ctx context.Context, roomID, userID string) error {
 	m.mu.Lock()
-	m.fenceLocked(roomID, userID)
+	m.fenceLocked(roomID, userID) // at once: no seat, token or migration from here on
+	m.mu.Unlock()
+	defer m.unfence(roomID, userID)
+	// One retirement of this call at a time: the room read below is the one this removal
+	// retires, and no earlier retirement is still creating a room this one would miss.
+	unlock := m.lockRetirement(roomID)
+	defer unlock()
+
+	m.mu.Lock()
 	var tenantID string
 	var retire []string
 	if c := m.calls[roomID]; c != nil {
@@ -186,7 +195,6 @@ func (m *CallManager) removeSingle(ctx context.Context, roomID, userID string) e
 		}
 	}
 	m.mu.Unlock()
-	defer m.unfence(roomID, userID)
 	if len(retire) == 0 || m.livekit == nil {
 		// No LiveKit room to retire (a P2P call, or no call): an ordinary departure.
 		return m.leaveSingle(ctx, roomID, userID, nil)
@@ -209,7 +217,7 @@ func (m *CallManager) removeSingle(ctx context.Context, roomID, userID string) e
 	m.dropPeerSingle(ctx, roomID, userID)
 
 	for _, lk := range retire {
-		if err := m.retireRoomSingle(ctx, tenantID, lk); err != nil {
+		if err := m.retireRoomSingle(ctx, tenantID, roomID, lk); err != nil {
 			errs = append(errs, err)
 			// Without a durable block the retry holds an in-memory fence until it succeeds.
 			m.scheduleRetirement(tenantID, roomID, lk, userID, !queued[lk])
@@ -275,9 +283,10 @@ func (m *CallManager) dropPeerSingle(ctx context.Context, roomID, userID string)
 
 // retireRoomSingle moves any call still on lkRoom to a new epoch and room, then deletes lkRoom
 // even if that move failed, and clears its queue entry with the removal blocks waiting on it.
-// An error means the room may still be live or a block may remain: the caller retries.
-func (m *CallManager) retireRoomSingle(ctx context.Context, tenantID, lkRoom string) error {
-	prepErr := m.prepareSingleRoomRetirement(ctx, tenantID, lkRoom, "member_removed")
+// An error means the room may still be live or a block may remain: the caller retries. The
+// caller holds roomID's retirement lock.
+func (m *CallManager) retireRoomSingle(ctx context.Context, tenantID, roomID, lkRoom string) error {
+	prepErr := m.prepareSingleRoomRetirement(ctx, tenantID, lkRoom, "member_removed", roomID)
 	if err := m.livekit.DeleteRoom(ctx, lkRoom); err != nil {
 		return errors.Join(prepErr, err)
 	}
@@ -318,12 +327,14 @@ func (m *CallManager) retryRetirement(lkRoom string) {
 		m.mu.Unlock()
 		return
 	}
-	tenantID := p.tenantID
+	tenantID, roomID := p.tenantID, p.roomID
 	m.mu.Unlock()
 
+	unlock := m.lockRetirement(roomID)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	err := m.retireRoomSingle(ctx, tenantID, lkRoom)
+	err := m.retireRoomSingle(ctx, tenantID, roomID, lkRoom)
 	cancel()
+	unlock()
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -355,6 +366,60 @@ func (m *CallManager) EndOrphanedCalls(ctx context.Context) error {
 	}
 	if n > 0 {
 		log.Printf("[CALL] ended %d call sessions left open by a restart", n)
+	}
+	return nil
+}
+
+// retireLock serializes the room retirements of one chat room's call (removals, guest
+// revocations, the drain's preparation, retries). refs counts holders and waiters, so the map
+// entry goes away with the last of them.
+type retireLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// lockRetirement takes roomID's retirement lock and returns its release. It is taken before,
+// never while holding, m.mu.
+func (m *CallManager) lockRetirement(roomID string) func() {
+	m.mu.Lock()
+	if m.retireLocks == nil {
+		m.retireLocks = make(map[string]*retireLock)
+	}
+	l := m.retireLocks[roomID]
+	if l == nil {
+		l = &retireLock{}
+		m.retireLocks[roomID] = l
+	}
+	l.refs++
+	m.mu.Unlock()
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		m.mu.Lock()
+		if l.refs--; l.refs == 0 {
+			delete(m.retireLocks, roomID)
+		}
+		m.mu.Unlock()
+	}
+}
+
+// discardStaleRoom deletes a LiveKit room whose creation finished after a later retirement
+// moved the call past it. The deletion is queued first, so a failure is retried by the drain.
+func (m *CallManager) discardStaleRoom(ctx context.Context, tenantID, lkRoom string) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	ev := store.CallEviction{TenantID: tenantID, LiveKitRoom: lkRoom}
+	var queueErr error
+	if m.chatStore != nil {
+		queueErr = m.chatStore.QueueCallEviction(ctx, ev)
+	}
+	if err := m.livekit.DeleteRoom(ctx, lkRoom); err != nil {
+		return errors.Join(queueErr, err)
+	}
+	if queueErr == nil && m.chatStore != nil {
+		if err := m.chatStore.ClearCallEviction(ctx, ev); err != nil {
+			log.Printf("[CALL] clearing a stale SFU room's retirement failed")
+		}
 	}
 	return nil
 }

@@ -56,6 +56,12 @@ When the user requests a durable behavior change, record it here or in the relev
     update) advances the epoch first, so a retired room's name is never created again, not
     even after a removal cleared the room of a call that had stepped down to P2P
     (`TestSingleRetiredRoomNameNeverRecreated`).
+  - Room retirements of one call are serialized by its retirement lock (`lockRetirement`:
+    removals, guest revocations, the drain's preparation and retries), taken before `m.mu`.
+    Retiring the call's current room always moves it to a new epoch and room, even while an
+    earlier replacement awaits setup, and a room whose creation finishes after a later
+    retirement or step-down moved past it is deleted at once (`discardStaleRoom`) with nothing
+    minted for it (`TestSingleOverlappingRemovalsNeverRevivePendingRoom`).
   - Migration tokens are minted under the lock removal fences under, after a last check of the
     call's epoch and room and of each peer's seat and fence, so a removal is either fenced first
     (no token) or retires the room the token names; the join path's `admitSeat` likewise refuses

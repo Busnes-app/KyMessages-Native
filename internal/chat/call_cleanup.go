@@ -58,7 +58,7 @@ func (m *CallManager) drainCleanup(ctx context.Context, tenantID, userID string,
 					if e.UserID != "" {
 						reason = "member_removed" // a removal's retirement (call_removal.go)
 					}
-					if perr := m.prepareSingleRoomRetirement(ctx, e.TenantID, e.LiveKitRoom, reason); perr != nil {
+					if perr := m.prepareSingleRoomRetirement(ctx, e.TenantID, e.LiveKitRoom, reason, ""); perr != nil {
 						failed = append(failed, perr)
 					}
 				}

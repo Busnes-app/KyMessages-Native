@@ -127,8 +127,9 @@ type CallManager struct {
 
 	// Single mode removal state (call_removal.go): removals in progress, and removal
 	// retirements awaiting a retry.
-	removing map[string]map[string]int     // roomID ("" for every room) -> userID -> removals
-	retiring map[string]*pendingRetirement // LiveKit room -> retirement to retry
+	removing    map[string]map[string]int     // roomID ("" for every room) -> userID -> removals
+	retiring    map[string]*pendingRetirement // LiveKit room -> retirement to retry
+	retireLocks map[string]*retireLock        // roomID -> serializes that call's room retirements
 }
 
 // NewCallManager constructs a CallManager and wires it into Hub for signaling & cleanup.
@@ -672,8 +673,9 @@ func (m *CallManager) DrainPendingGuestCleanup(ctx context.Context, tenantID str
 
 // prepareSingleRoomRetirement rotates and migrates surviving members of any live
 // single-tenant call still holding livekitRoom (or awaiting replacement setup) before
-// DrainCleanup deletes that LiveKit room, independent of pending queue size.
-func (m *CallManager) prepareSingleRoomRetirement(ctx context.Context, tenantID, livekitRoom, reason string) error {
+// DrainCleanup deletes that LiveKit room, independent of pending queue size. heldRoom names the
+// chat room whose retirement lock the caller already holds ("" for none).
+func (m *CallManager) prepareSingleRoomRetirement(ctx context.Context, tenantID, livekitRoom, reason, heldRoom string) error {
 	if livekitRoom == "" {
 		return nil
 	}
@@ -687,7 +689,13 @@ func (m *CallManager) prepareSingleRoomRetirement(ctx context.Context, tenantID,
 	m.mu.Unlock()
 	var errs []error
 	for _, roomID := range roomIDs {
-		if err := m.revokeRoomGuestsSingle(ctx, roomID, livekitRoom, reason); err != nil {
+		var err error
+		if roomID == heldRoom {
+			err = m.revokeRoomGuestsSingleLocked(ctx, roomID, livekitRoom, reason)
+		} else {
+			err = m.revokeRoomGuestsSingle(ctx, roomID, livekitRoom, reason)
+		}
+		if err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -699,7 +707,18 @@ func (m *CallManager) prepareSingleRoomRetirement(ctx context.Context, tenantID,
 // cannot reconnect), rotates the media epoch/room for surviving internal members, creates
 // the replacement room, and migrates surviving members only once replacement setup succeeds.
 // reason names the migration: "guest_revoked", or "member_removed" for Remove.
+//
+// Retirements of one call are serialized by its retirement lock (lockRetirement): a second one
+// never runs while the first is still creating the replacement room.
 func (m *CallManager) revokeRoomGuestsSingle(ctx context.Context, roomID, retireRoom, reason string) error {
+	unlock := m.lockRetirement(roomID)
+	defer unlock()
+	return m.revokeRoomGuestsSingleLocked(ctx, roomID, retireRoom, reason)
+}
+
+// revokeRoomGuestsSingleLocked is revokeRoomGuestsSingle for a caller holding roomID's
+// retirement lock.
+func (m *CallManager) revokeRoomGuestsSingleLocked(ctx context.Context, roomID, retireRoom, reason string) error {
 	var queuedRoom string
 	for {
 		m.mu.Lock()
@@ -756,7 +775,10 @@ func (m *CallManager) revokeRoomGuestsSingle(ctx context.Context, roomID, retire
 		}
 
 		needsUpdate := false
-		if c.retiringRoom == "" && oldRoom != "" && m.livekit != nil {
+		// Retiring the call's current room always moves it to a new epoch and room name, even
+		// while an earlier replacement still awaits setup: that earlier room (still queued for
+		// retirement) is never set up again under a name a retirement already deleted.
+		if (c.retiringRoom == "" || matchedRetire) && oldRoom != "" && m.livekit != nil {
 			c.stopStepDownLocked()
 			if c.session.Mode == store.CallModeSFULiveKit {
 				c.session.Epoch++
@@ -793,9 +815,11 @@ func (m *CallManager) revokeRoomGuestsSingle(ctx context.Context, roomID, retire
 			}
 			m.mu.Lock()
 			cur := m.calls[roomID]
-			if cur == nil || cur.session.ID != sessionCopy.ID || cur.session.Epoch != sessionCopy.Epoch {
+			if cur == nil || cur.session.ID != sessionCopy.ID || cur.session.Epoch != sessionCopy.Epoch || cur.session.LiveKitRoom != sessionCopy.LiveKitRoom {
+				// A later retirement or step-down moved past the room this created: it is deleted
+				// at once and nothing is minted for it.
 				m.mu.Unlock()
-				return nil
+				return m.discardStaleRoom(ctx, sessionCopy.TenantID, sessionCopy.LiveKitRoom)
 			}
 			cur.retiringRoom = ""
 			m.maybeScheduleStepDownLocked(roomID, cur)

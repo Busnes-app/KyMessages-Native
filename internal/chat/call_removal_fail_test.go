@@ -396,3 +396,83 @@ func TestSingleMigrationRacingRemovalMintsNoToken(t *testing.T) {
 		}
 	}
 }
+
+// Overlapping removals while a replacement room is still being created. Removing u3 rotates the
+// call to a new room and pauses in CreateRoom for it; meanwhile u4 rejoins and is handed a token
+// for that pending room, and a second removal (of u4) starts. Once the paused creation is
+// released and both removals finish, no removed user's token may reach a live room, and the
+// survivors end on a live room of their own.
+func TestSingleOverlappingRemovalsNeverRevivePendingRoom(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	c := newSFUCall(t, "host", "u2", "u3", "u4")
+	first := c.session(t).LiveKitRoom
+	tokens := map[string][]string{"u3": {c.joins["u3"].LiveKitToken}, "u4": {c.joins["u4"].LiveKitToken}}
+
+	// Only the first replacement creation is held; later ones go straight through.
+	entered, release := make(chan string, 1), make(chan struct{})
+	var held atomic.Bool
+	c.lk.mu.Lock()
+	c.lk.gate = func(room string) {
+		if room != first && held.CompareAndSwap(false, true) {
+			entered <- room
+			<-release
+		}
+	}
+	c.lk.mu.Unlock()
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+
+	done1 := make(chan error, 1)
+	go func() { done1 <- c.m.Remove(ctx, c.room, "u3") }()
+	pending := <-entered // the first removal's replacement room, not yet created
+
+	// u4 rejoins while the replacement is pending and is handed a token for it.
+	resp, err := c.m.Join(ctx, JoinCallRequest{TenantID: "org-a", RoomID: c.room, UserID: "u4", DisplayName: "u4", Audio: true, ProtectIP: true})
+	if err != nil {
+		t.Fatalf("u4 rejoin during the pending replacement: %v", err)
+	}
+	tokens["u4"] = append(tokens["u4"], resp.LiveKitToken)
+
+	done2 := make(chan error, 1)
+	go func() { done2 <- c.m.Remove(ctx, c.room, "u4") }()
+	// Give the second removal every chance to run ahead of the paused creation.
+	select {
+	case err := <-done2:
+		done2 <- err
+	case <-time.After(300 * time.Millisecond):
+	}
+	unblock()
+	for _, ch := range []chan error{done1, done2} {
+		if err := <-ch; err != nil {
+			t.Fatalf("removal: %v", err)
+		}
+	}
+
+	for user, toks := range tokens {
+		for i, tok := range toks {
+			if c.lk.connect(t, tok) {
+				t.Fatalf("%s's token %d reaches a live room after its removal (pending room %q)", user, i, pending)
+			}
+		}
+	}
+	final := c.session(t)
+	if !c.lk.live(final.LiveKitRoom) || final.LiveKitRoom == pending || final.LiveKitRoom == first {
+		t.Fatalf("survivors' room %q live=%v (first %q, pending %q)", final.LiveKitRoom, c.lk.live(final.LiveKitRoom), first, pending)
+	}
+	c.m.mu.Lock()
+	for _, p := range c.m.calls[c.room].peers {
+		if p.UserID == "u3" || p.UserID == "u4" {
+			c.m.mu.Unlock()
+			t.Fatalf("%s is still seated", p.UserID)
+		}
+	}
+	c.m.mu.Unlock()
+	for _, u := range []string{"host", "u2"} {
+		mig, ok := c.migrations()[u]
+		if !ok || mig.Epoch != final.Epoch || !c.lk.connect(t, mig.LiveKitToken) {
+			t.Fatalf("survivor %s's latest migration %+v (present %v), want epoch %d on a live room", u, mig, ok, final.Epoch)
+		}
+	}
+}
