@@ -1535,7 +1535,7 @@ export class HybridCallController {
       });
     }
     if (this.stall !== stall) return;
-    for (const [peer, tracks] of seen) stall.keepTracks(peer, tracks);
+    stall.keepOnly(seen);
     stall.tick(now);
   }
 

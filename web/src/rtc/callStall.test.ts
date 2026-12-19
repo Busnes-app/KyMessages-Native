@@ -17,21 +17,27 @@ function feed() {
     hello: (peer) => { hellos.push({ peer, t: now }); return true; },
     event: (e) => events.push({ ...e, t: now }),
   });
-  const state = new Map<string, { packets: number; decoded: number; failing: boolean; decoding: boolean }>();
-  const sender = (peer: string, s: { failing?: boolean; decoding?: boolean } = {}) => {
-    const cur = state.get(peer) ?? { packets: 0, decoded: 0, failing: false, decoding: true };
+  const state = new Map<string, { packets: number; decoded: number; failing: boolean; decoding: boolean; gone: boolean }>();
+  const sender = (peer: string, s: { failing?: boolean; decoding?: boolean; gone?: boolean } = {}) => {
+    const cur = state.get(peer) ?? { packets: 0, decoded: 0, failing: false, decoding: true, gone: false };
     state.set(peer, { ...cur, ...s });
   };
-  const run = (ms: number) => {
+  /** `prune`: hand each poll's tracks to keepOnly, as hybridCall.pollStalls does. */
+  const run = (ms: number, prune = false) => {
     const end = now + ms;
     while (now < end) {
       now += POLL;
+      const seen = new Map<string, Set<string>>();
       for (const [peer, s] of state) {
+        // A gone sender's tracks are no longer in the stats: no sample, no frame.
+        if (s.gone) continue;
         s.packets += 25;
         if (s.decoding) s.decoded += 25;
         if (s.failing) watch.failed(peer, now);
         watch.sample(peer, 'audio', { packets: s.packets, decoded: s.decoded }, now);
+        seen.set(peer, new Set(['audio']));
       }
+      if (prune) watch.keepOnly(seen);
       watch.tick(now);
     }
   };
@@ -39,6 +45,27 @@ function feed() {
 }
 
 describe('StallWatch (§5.7)', () => {
+  for (const prune of [true, false]) {
+    it(`a failing track that leaves the stats records nothing further (${prune ? 'pruned by the poll' : 'its frozen history ignored'})`, () => {
+      const f = feed();
+      f.sender('p', { decoding: false, failing: true });
+      f.sender('q');
+      f.run(3000, prune);
+      expect(f.hellos.filter((h) => h.peer === 'p')).toHaveLength(1);
+      // p's tracks go (unsubscribed, or the transport changed) while they were stalled.
+      f.sender('p', { gone: true });
+      const [hellos, events] = [f.hellos.length, f.events.length];
+      f.run(60_000, prune);
+      // Its failed frames age out: no call_media_stalled from the frozen samples.
+      expect(f.events.slice(events)).toEqual([]);
+      // A later failed frame from p starts nothing against the frozen track.
+      f.watch.failed('p', f.at());
+      f.run(60_000, prune);
+      expect(f.hellos.slice(hellos)).toEqual([]);
+      expect(f.events.slice(events)).toEqual([]);
+    });
+  }
+
   it('asks a key-mismatch stall\'s sender for its key: 5, 10, 20, 40 and 40 s apart, then stops after the sixth', () => {
     const f = feed();
     f.sender('p', { decoding: false, failing: true });

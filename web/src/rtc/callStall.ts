@@ -114,11 +114,20 @@ export class StallWatch {
     for (const id of s.tracks.keys()) if (!tracks.has(id)) s.tracks.delete(id);
   }
 
+  /**
+   * One poll's tracks, per sender: every other track goes, including all of a sender the poll
+   * did not see at all (its tracks unsubscribed, or the transport changed).
+   */
+  keepOnly(seen: Map<string, Set<string>>): void {
+    for (const peer of this.senders.keys()) this.keepTracks(peer, seen.get(peer) ?? new Set());
+  }
+
   private stalled(s: Sender, now: number): boolean {
     for (const h of s.tracks.values()) {
       const first = h[0];
       const last = h[h.length - 1];
-      if (h.length < 2 || first.t > now - this.limits.stallMs) continue;
+      // A track no longer sampled (gone from the stats) has a frozen history: it says nothing.
+      if (h.length < 2 || first.t > now - this.limits.stallMs || last.t < now - this.limits.stallMs) continue;
       if (last.s.packets > first.s.packets && last.s.decoded <= first.s.decoded) return true;
     }
     return false;
