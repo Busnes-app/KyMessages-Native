@@ -1,6 +1,6 @@
 # Call key rotation v2: same-slot overwrite (amends E2EE §7)
 
-Date: 2026-12-19, revision 2. Status: **design for review and owner decisions; nothing here is
+Date: 2026-12-19, revision 3. Status: **design for review and owner decisions; nothing here is
 built.** Implementation starts only after the owner answers §6. It amends the calls section of
 `2026-11-22-e2ee-design.md` (§7, E6) and applies to the calls in
 `2026-12-10-cross-org-calls-design.md` (§5 "Calls"). Every other §7 rule is unchanged.
@@ -102,7 +102,8 @@ updated together.**
 
 So a partial "pause and sync" already exists on leave: pause until the key is sent, not until it
 is acknowledged. This amendment keeps that pause. It changes the slot (§1.1), changes how keys
-are sent (§1.2), defines the send barrier (§1.3), and adds acknowledgements and resends (§1.4).
+are sent (§1.2), defines the send barrier (§1.3), adds acknowledgements and resends (§1.4),
+bounds generations (§1.5), and states which roster every key follows (§1.9).
 
 ## 1. Same-slot overwrite rotation
 
@@ -148,27 +149,45 @@ Call the moment the client applies a roster update **A**. On a roster change, th
    `rtcKeyProvider.setKey(self, slot, raw)`, with no `setKeyIndex` call and no reflection. A newer
    roster change while sealing makes this key stale, and it is not used (as today:
    `generation === this.generation`).
+   - **The switch is a delivery decision, not a roster check.** The new key was sealed for the
+     roster this sender has applied. A departure that the server has made but not yet told this
+     sender about is not reflected in it, however long the sender waits. `SEAL_DEADLINE` and every
+     other client timer only decide when the sender switches. They cannot shorten the server's
+     removal-to-notification delay Δ_n. §1.9 bounds that case.
 5. **Tracks acknowledgements** and resends or requests keyframes as in §1.4.
 
 The receiver:
 
 1. **On a departure:** drops every remaining sender's keys at once (unchanged).
 2. **On a key message:** opens it (`CallCrypto.open`, unchanged checks: this call and room, a
-   current verified device of the sender's user). It accepts the key only if its generation is
-   newer than the newest it holds for that sender **and inside the window in §1.5**. It installs
-   the key only once its `gone` lists name every departed peer, asking for the rest if needed
-   (unchanged). The install overwrites the slot at `generation % 16`.
+   current verified device of the sender's user). It accepts the key only if it passes §1.5
+   (ceiling, step, newer, and within that sender's budget). It installs the key only once its
+   `gone` lists name every departed peer, asking for the rest if needed (unchanged). The install
+   overwrites the slot at `generation % 16`.
 3. **After the install has been handed to every sink** (the `setPeerKey` promise has resolved),
-   sends `{v:1,t:"ack",generation}` to that sender on the `e2ee_key` slot, but only if the sender
-   said in its hello that it takes acks (§1.4). On web, a resolved `setPeerKey` means the key
-   was posted, not yet written (§0.1). The ack therefore says "installed or about to be", and
-   nothing depends on it being exact.
-4. **Recovers a lost key by itself (new, works with old senders).** If a sender's track is
-   receiving packets but no frame from it has opened for `STALL_MS` = 2000 ms, the receiver sends
-   that sender its `{v:1,t:"device",device_id}` hello again, at most once every 5 s per sender.
-   Every sender, old or new, answers a hello from a member by sealing and sending its current key
-   (`callE2EE.ts:299-305`, `CallKeys.kt:293-299`, `315-317`). A duplicate of a key the receiver
-   already holds changes nothing (`callE2EE.ts:317-321`).
+   sends `{v:1,t:"ack",generation,device_id}` to that sender on the `e2ee_key` slot, with its own
+   device ID, but only if the sender's current hello carried `"rot2"` (§1.4). On web, a resolved
+   `setPeerKey` means the key was posted, not yet written (§0.1). The ack therefore says
+   "installed or about to be", and nothing depends on it being exact.
+4. **Recovers a lost key by itself (new, works with old senders).**
+   - **Stall:** over the last `STALL_MS` = 2000 ms, `getStats()` shows one of the sender's inbound
+     tracks receiving packets (`packetsReceived` grows) but decoding nothing (`framesDecoded` for
+     video; `totalSamplesReceived − concealedSamples` for audio). It is sampled every `POLL_MS` =
+     500 ms. This is the same `inbound-rtp` statistic on every platform and path: a frame that
+     does not open never reaches the decoder.
+   - **Recovery hello:** on a stall, the receiver sends that sender its hello again,
+     `{v:1,t:"device",device_id,caps,have}` (§1.4, §1.5), at most once every `HELLO_EVERY` = 5 s
+     per sender while the stall lasts. Every sender, old or new, answers a hello from a member by
+     sealing and sending its current key (`callE2EE.ts:299-305`, `CallKeys.kt:293-299`,
+     `315-317`). The answer follows §1.9: only the current generation, only to the current device
+     record. A duplicate of a key the receiver already holds changes nothing
+     (`callE2EE.ts:316-321`).
+   - **Recovery time:** `RECOVERY_MAX` = `STALL_MS` + `POLL_MS` + 2 s = 4.5 s, from the first frame
+     that fails to the first that opens (measured on audio), when the relay adds no delay. The 2 s covers the hello, a
+     seal (including a one-time-key claim), the key's relay, and the open and install. With a relay
+     delay of *d* each way it is `RECOVERY_MAX` + 2*d*. **If the relay withholds the hello or the
+     key, recovery is unbounded.** The server can always deny media (§7 accepted risk). Video also
+     needs a keyframe after the install (§2.1). §5.3 test 3 asserts the bound.
 
 Join rotations (no departure) skip sender step 1. The old key stays allowed until the switch,
 because only current members hold it.
@@ -209,8 +228,14 @@ is guaranteed instead.
    bytes. Neither adds media captured after B.
 
 **What *D* can still decrypt, measured in media time:** everything captured before B. Beyond what
-*D* was entitled to, that is the time from the server's removal to A (signalling to this client,
-which the server controls: the §7 accepted risk), plus B − A.
+*D* was entitled to, that is Δ_n + (B − A):
+
+- **Δ_n** runs from the server's removal of *D* to A at this sender. The server and the network
+  set it, not this client (§1.9 lists what it is made of). The batch deadline (§1.2 step 3) does
+  not enter into it.
+- With an honest server, no new key reaches *D* after its removal: the relay stops forwarding to
+  it at that moment (§1.9). A malicious server can hide the departure for as long as it likes
+  (the §7 accepted risk).
 
 - **B − A is zero on Android and on legacy-streams web.**
 - **On web with a worker, B − A is one `postMessage` hop plus whatever is queued ahead of the
@@ -225,31 +250,52 @@ test 1 checks which key every captured frame used.
 
 ### 1.4 Acknowledgements, resends and keyframes
 
-**Capability.** A new client adds `caps:["ack"]` to its hello: `{v:1,t:"device",device_id,caps}`.
-Old parsers ignore the extra field (`callE2EE.ts:201`, `CallKeys.kt:134-137`), and old clients
-never send it. A sender expects acks only from devices whose latest hello carried `"ack"`. With
+**Capability.** A new client adds `caps:["rot2"]` to its hello:
+`{v:1,t:"device",device_id,caps}`. `rot2` says that this client steps by 16 in one slot (§1.1)
+and sends and takes acks. A recovery hello also carries `have` (§1.5). Old parsers read only
+`device_id` from a hello (`callE2EE.ts:201`, `CallKeys.kt:134-137`), and old clients never send
+these fields. A sender expects acks only from a device whose current hello carried `"rot2"`. With
 old receivers it behaves as today and relies on the receiver's own recovery (§1.2 receiver
 step 4).
 
-**The ack.** `{v:1,t:"ack",generation}`. It is not secret, and it is not authenticated beyond
-the relay. The server stamps the sender of every call signal from the authenticated socket
-(`internal/chat/calls.go:1127-1172`, `fromPeer` at 1143-1157), so a participant cannot ack on
-another's behalf. The relaying server can forge, delay or drop acks, as it can any signal. Old
-clients ignore an `ack`: web `parseWire` and Android `CallKeyWire.parse` return nothing for an
-unknown `t` (`callE2EE.ts:197-206`, `CallKeys.kt:133-153`).
+**The ack.** `{v:1,t:"ack",generation,device_id}`, where `device_id` is the acking device's own
+ID, as in its hello. It is not secret, and it is not authenticated beyond the relay. Old clients
+ignore it: web `parseWire` and Android `CallKeyWire.parse` return nothing for an unknown `t`
+(`callE2EE.ts:197-206`, `CallKeys.kt:133-153`).
 
-**Sender state, per rotation (generation *g*) and per ack-capable device *d*:**
+**Ack identity.** An ack belongs to the pair (peer ID, device ID):
+
+- **Peer ID:** the server stamps `from_peer_id` from the authenticated socket
+  (`internal/chat/calls.go:1127-1173`, `fromPeer` at 1143-1149). It finds the peer by user, so a
+  participant cannot ack as another user's peer, but any device of the same user can send as that
+  user's peer.
+- **Device ID:** taken from the ack. The pair must equal the sender's **current device record**
+  for that peer: the record set by the peer's latest hello, which is the device the key for the
+  generation was sealed to (`devices.get(peer)`, `callE2EE.ts:303`, `379`; `CallKeys.kt:296`,
+  `476`).
+- **Superseded records:** a hello that names a different device for the same peer ID replaces the
+  record. That happens when the same user's other device or a reloaded page joins, because the
+  server keeps one peer per user and reuses its peer ID (`calls.go:287-297`). Every ack state for
+  the old device is discarded, and acks naming it are ignored from then on. A hello that names the
+  same device again (a recovery hello) updates `caps` and `have` and keeps the state.
+- **What is not proven:** `device_id` is claimed, not signed. Another device of the same user, or
+  the relay, can name the current device. Either can already drop or delay the key itself, which
+  is all a false ack can achieve (below).
+
+**Sender state, per rotation (generation *g*) and per device record (peer ID, device ID) of a
+`rot2` device:**
 
 | State | Entered when | Leaves when |
 |---|---|---|
 | `SEALING` | Rotation at A | Seal done and signalled → `SENT`; seal refused or failed after three tries → `FAILED` |
-| `SENT(n)` | Key signalled; *n* = sends so far (1 to 3) | A valid ack for *g* from *d* → `ACKED`. No ack within `ACK_TIMEOUT · 2^(n−1)`, with `ACK_TIMEOUT` = 1000 ms, and *n* < 3 → re-seal the current key and send again → `SENT(n+1)`. No ack after the third send → `UNACKED` |
-| `ACKED`, `UNACKED`, `FAILED` | (final) | A newer rotation or *d* leaving discards every state for *g* |
+| `SENT(n)` | Key signalled; *n* = sends so far (1 to 3) | A valid ack for *g* from this record → `ACKED`. No ack within `ACK_TIMEOUT · 2^(n−1)`, with `ACK_TIMEOUT` = 1000 ms, and *n* < 3 → re-seal the current key and send again → `SENT(n+1)`. No ack after the third send → `UNACKED` |
+| `ACKED`, `UNACKED`, `FAILED` | (final) | A newer rotation, the peer leaving, or its record being superseded discards every state for *g* |
 
-- **A valid ack** names the current generation and comes from a current member peer with a device
-  in `SENT`. Any other ack is ignored: stale or future generation, unknown peer, a device already
-  `ACKED`, a peer that never advertised `"ack"`. A late ack after `UNACKED` moves the state to
-  `ACKED`, for telemetry only.
+- **A valid ack** names the current generation, comes from a current member peer, names that
+  peer's current device record, which advertised `"rot2"`, and finds that record in `SENT`. Any
+  other ack is ignored: a stale or future generation, an unknown peer, a superseded or unknown
+  device, a record already `ACKED`, a record without `"rot2"`. A late ack after `UNACKED` moves
+  the state to `ACKED`, for telemetry only.
 - **A resend re-seals** (a new Olm message for the same `CallKey`). It never replays the old
   ciphertext. The receiver treats it as the same key again and changes nothing
   (`callE2EE.ts:317-321`, `CallKeys.kt:343-354`), then acks again.
@@ -284,43 +330,98 @@ proposed, because it buys nothing the server cannot already do by dropping or de
 - A delayed ack arriving after a resend is ignored if the device is already `ACKED`.
 - A duplicate is ignored.
 
-### 1.5 Generation window
+### 1.5 Generation acceptance
 
 A sealed key with a far-future generation would be accepted, and every later real key, being
-older, would then be ignored. That sender's media would stay unreadable for the rest of the call.
-Only a current verified device of the sender's own user can seal such a key (§1.2 receiver step
-2). A client bug can produce one too.
+older, would then be refused. That sender's media would stay unreadable.
 
-**New receivers enforce two bounds:**
+**Who can produce such a key.** A key from peer *P* opens only if a current verified device of
+*P*'s user sealed it (`CallCrypto.open(user, …)`, `callE2EE.ts:312`; `CallKeys.kt:325-331`). The
+relay finds *P* by user (`calls.go:1143-1149`), so any device of that user can send as *P*. The
+source is therefore *P*'s own user: a client bug, or a compromised device of that user. Such a
+device can already join as that user and take over *P*'s seat, because the server keeps one peer
+per user (`calls.go:287-297`). So these rules contain bugs, bound how far anyone can push a
+sender's generation, and always leave a way back. They do not try to stop a sender's own user
+from denying that sender's media.
 
-- **Ceiling:** `generation ≤ GEN_MAX` = 2^20 (1,048,576) for every key. That allows 65,535 rotations
-  for a new sender (+16) and about a million for an old one (+1). Both are far beyond any real
-  call, and both stay well inside Android's `Int` and web's safe integers.
-- **Forward window:** once the receiver holds a key from that sender, it accepts a new one only if
-  `newest < generation ≤ newest + GEN_AHEAD`, with `GEN_AHEAD` = 4096. That allows 256 missed
-  new-style rotations, or 4096 old-style ones. A receiver misses a sender's generations only when
-  rotations supersede each other while sealing, or while its signalling is down. Every roster
-  change also reaches the receiver, which asks for and gets the sender's newest key.
-- The first key from a sender has no baseline, so only the ceiling applies. A receiver that joins
-  late takes the sender's current key, whatever it is.
+**State at a new receiver, per sender peer ID**, cleared when that peer leaves (`forget`,
+`callE2EE.ts:335-342`): `newest`, the newest generation accepted, and `budget`, counted in
+rotations.
 
-**When a key exceeds either bound:** the receiver drops the message after opening it. It does
-not install it, does not update `latest` or `named`, does not ack and does not ask. It records
-`call_key_out_of_window` with the sender and the size of the jump, and keeps its current key.
-That sender's real keys keep working.
+**A key with generation *g* from *P* is accepted only if all of these hold:**
 
-**Senders:** a new sender never mints above `GEN_MAX`. One that would has to leave the call and
-join again, which starts a fresh key state at generation 1. This cannot happen in practice. It is
-tested with a lowered constant.
+1. **Ceiling:** *g* ≤ `GEN_MAX` = 2^20.
+2. **Step:** if *P*'s current hello carries `"rot2"`, then *g* ≡ 1 (mod 16), the only
+   generations a new sender mints. An old sender may use any generation.
+3. **Newer, within budget:** `newest` < *g* ≤ `newest` + 16 × `budget`. The first key from *P*
+   has no `newest`, so only rules 1 and 2 apply to it.
+
+Accepting *g* spends ⌈(*g* − `newest`) / 16⌉ rotations of budget: one for a new sender's +16, and
+one for an old sender's +1.
+
+**Budget: forward jumps are rate-limited.** Budget starts at `BUDGET_START` = 4 when the first
+key from *P* is accepted. It grows by:
+
+- **1 for each member who joins or leaves** in a roster update this receiver applies. A sender
+  mints one generation per roster update it applies (§1.2), including updates superseded while
+  sealing, and every participant applies the same server updates. So an honest sender never needs
+  more budget than the receiver has earned, give or take updates still in flight, which
+  `BUDGET_START` covers.
+- **8 for each recovery hello** this receiver sends to *P* (§1.2 receiver step 4, at most one
+  every 5 s, and only while *P*'s media is stalled).
+
+So over a call, *P*'s accepted generation at this receiver can advance by at most
+16 × (4 + *J* + 8*H*), where *J* counts the joins and leaves this receiver applied and *H* the
+recovery hellos it sent to *P*. Reaching `GEN_MAX` takes about 65,000 rotations of budget: with
+no roster changes, over 11 hours of continuous stall.
+
+**A refused key** is dropped after opening. It is not installed. It changes no `newest`, `named`
+or budget. It sends no ack and no ask. The receiver records `call_key_refused` with the sender,
+the rule that failed and the size of the jump.
+
+**Recovery, by case:**
+
+- **Behind:** an honest key is refused for budget, because this receiver missed more roster
+  updates than `BUDGET_START` covers, for example during a signalling outage. *P*'s media
+  stalls, and recovery hellos start (§1.2 receiver step 4). Each one earns 8 rotations and is
+  answered with *P*'s current key. That key is accepted after at most ⌈(gap − budget) / 8⌉
+  hellos, where the gap is counted in rotations.
+- **Ahead:** `newest` is above anything *P* will send, because *P*'s user sealed a key *P* does not
+  use, or *P* restarted its key state under the same peer ID. *P*'s real keys are refused as
+  older, and recovery hellos start. A new receiver's recovery hello carries `have`: its
+  `newest` for *P*.
+  - A new sender that gets a hello whose `have` is above its own current generation rotates at
+    once. It mints a fresh key, with no departure and no cut, at the smallest generation
+    ≡ 1 (mod 16) above `have`, but at most 256 (16 rotations) above its own. It does so at most
+    once every `JUMP_EVERY` = 15 s, and sends the key to every current member, as in any rotation
+    (§1.9). Other receivers take it within their budget, or after at most two recovery hellos
+    (16 rotations of budget).
+  - The relay can forge `have`, since a hello is not authenticated beyond the relay. So it can
+    make *P* rotate at most once every 15 s, by at most 256 generations each time. *P* reaches
+    `GEN_MAX` after at least 4,096 such jumps, about 17 hours, and then rejoins (below). That is a
+    denial of service, which the relay can already cause by dropping keys.
+  - An old sender ignores `have`. A new receiver that is ahead of an old sender recovers when that
+    sender's generation passes `newest`, or at a baseline reset.
+- **Baseline reset:** a sender's state at a receiver resets only when its peer ID changes. When
+  *P* leaves, the receiver's `forget` drops *P*'s state. If *P*'s user joins again after the
+  removal, the server gives it a fresh peer ID (`calls.go:295-297`), which starts with no
+  baseline. A receiver that leaves and joins again starts with no baseline for every sender.
+  **Nothing else resets a baseline, in particular no hello.** So within one peer ID, a key older
+  than one already accepted is never taken again, whatever the relay replays.
+- **Ceiling at the sender:** a new sender never mints above `GEN_MAX`. One that would has to leave
+  the call and join again, which gives it a fresh peer ID and key state. It is tested with a
+  lowered constant.
 
 **Residual risk:**
 
-- An honest sender whose rotations ran more than `GEN_AHEAD` past what this receiver last
-  installed stays unreadable to it until the receiver leaves and joins again. That needs a
-  signalling outage spanning 256 of that sender's rotations.
-- A malicious device of the sender's own user can still push the sender's generation forward by
-  up to `GEN_AHEAD` per accepted key.
-- Old receivers do not enforce the window until they update.
+- *P*'s own user (a bug or a compromised device) can make *P*'s media unreadable to a receiver
+  until a jump or a reset. It could already do that by taking *P*'s seat.
+- With an old sender, a receiver that is ahead stays so until that sender passes `newest` or
+  either side rejoins.
+- A device that rejoins the same call starts with no baseline, as today. The relay could hand it
+  an older key that was sealed to the same device earlier in the call. That is unchanged by this
+  design and falls under the §7 accepted risk: the relay controls delivery.
+- Old receivers do not enforce any of this until they update.
 
 ### 1.6 The 16-slot ring
 
@@ -348,15 +449,16 @@ tested with a lowered constant.
 
 | Sender ↓ / receiver → | Old web (`47a4f16`) or Android (`9f0b3e3`, 2.31) | New web, desktop or Android 2.32 |
 |---|---|---|
-| **Old** (+1 per rotation, moves slot) | Today's behaviour | Works: the receiver installs at `generation % 16`, any slot. The window allows +1 steps |
-| **New** (+16, same slot) | Works: the old receiver installs at `generation % 16`, which is the same slot, so it overwrites. It ignores `ack` and `caps` | Works |
+| **Old** (+1 per rotation, moves slot) | Today's behaviour | Works: the receiver installs at `generation % 16`, any slot. §1.5 charges each +1 one rotation of budget, and never applies the step rule (no `"rot2"`) |
+| **New** (+16, same slot) | Works: the old receiver installs at `generation % 16`, which is the same slot, so it overwrites. It ignores `ack`, `caps` and `have`, and never sends `have`, so it never triggers a jump | Works |
 
 §5.4 proves each cell.
 
 - **Web (PWA):**
   - `CallKeys.rotate` steps by 16, batches its sends, and switches without waiting for retries
     (§1.2).
-  - It sends and handles `ack` and `caps`, enforces §1.5, and runs stall recovery.
+  - It sends and handles `ack`, `caps` and `have`, enforces §1.5 and §1.9, and runs stall
+    recovery.
   - `SfuKeys` and `FrameCipher` need no index change. They already key everything by
     `index % KEY_RING`.
   - Web updates on reload, so it goes first.
@@ -377,9 +479,11 @@ tested with a lowered constant.
     raised (`AndroidCallMediaBackend.kt:360`) can no longer pick a wrong index. §5.2 test 4
     covers it.
   - P2P links use the same rule, so `CallKeys` has one behaviour.
+  - `CallKeys.kt` gets the same §1.4, §1.5 and §1.9 rules as web, from the same transcripts
+    (§5.4).
 - **No version bump and no flag day.** Old and new clients read each other's keys and frames.
   The §7 rollout rule ("no window that speaks both formats") is not affected, because the format
-  does not change. `ack` and `caps` are optional additions that old clients ignore.
+  does not change. `ack`, `caps` and `have` are optional additions that old clients ignore.
 - **If #1106 lands upstream:** the design stays as it is. It does not depend on moving a sender's
   index (see Q7).
 
@@ -407,9 +511,84 @@ These hold for every implementation PR. Each needs a test that fails with its gu
    never carries on.
 5. **Receivers fail closed (unchanged).** A frame that does not open is dropped
    (`failureTolerance = -1`, no ratchet, no key written off). A key is installed only when its
-   `gone` lists name every departed peer, and only inside the §1.5 window.
-6. **An ack never moves a key** (§1.4). Only the sender's own roster changes mint, send or switch
-   keys.
+   `gone` lists name every departed peer, and only if it passes §1.5.
+6. **An ack never moves a key** (§1.4). Only the sender's own roster changes, and the §1.5
+   jump, mint, send or switch keys.
+7. **Keys follow the roster (§1.9).** Every key a sender seals is its current generation, sealed
+   to the current device record of a peer in its applied roster. No request can make it seal an
+   older generation.
+
+### 1.9 Which roster a key follows
+
+**What the server already enforces (single mode, the release target):**
+
+- **Removal and relay use one map under one lock.** `leaveSingle` deletes the peer from the call's
+  live peer map under `m.mu` (`calls.go:945`). The relay reads the same map under the same lock,
+  and forwards a signal only if the sending user's peer and the target peer are both in it
+  (`handleSignal`, `calls.go:1137-1154`). From the moment of removal, the relay forwards nothing
+  to or from the removed peer: no hello, key, ask or ack. Delivery after that check is
+  asynchronous (`calls.go:1173`), so a signal checked just before the removal can arrive just
+  after it.
+- **A removed peer ID never returns.** A join by a user who is not in the call gets a fresh
+  `peer_<UUIDv7>` (`calls.go:295-297`). Only a user still present keeps its peer ID
+  (`calls.go:287-294`). So a peer ID names one continuous membership, and a stale signal that
+  names a removed peer can never match a later one.
+- **No call roster version exists.** `call.state` carries `epoch`, but that counts media changes
+  (mode, migration, guest revocation: `calls.go:361`, `725`, `1053`, `1218`, `1310`), not
+  membership. The event's `MembershipGen` belongs to the chat room, not the call
+  (`calls.go:1358-1385`). The relayed signal carries no version (`CallSignalPayload`,
+  `internal/chat/protocol.go:132-139`).
+
+**The client's binding: a sender's generation is its roster epoch.** A sender mints a new
+generation at every change to its applied roster (§1.2 step 2). So for generation *g*,
+roster(*g*) is the member set the sender applied at the mint, and it stays the same while *g* is
+current. Every message that carries a key seals the current *g*, which the HPKE info binds. That
+covers the batch send, a resend (§1.4), a jump (§1.5), and the answer to a hello or an ask. The
+key goes to a device whose peer is in roster(*g*) and whose record is current:
+
+- `deliver` already checks this (`current()`: the same record and generation, `callE2EE.ts:379`;
+  `CallKeys.kt:476`).
+- Records exist only for members. A hello from a non-member is parked and never answered
+  (`callE2EE.ts:295-297`; `CallKeys.kt:286-290`). A departure deletes the record
+  (`callE2EE.ts:335-342`).
+- A hello and an ask name no generation. **A request can only ever obtain the sender's current
+  key**, so a delayed or replayed request cannot fetch an older one.
+
+**Every ordering of a stale request against a departure:**
+
+| Case | Result |
+|---|---|
+| Requester *R* left, and the sender has applied it | *R* is not a member. Its hello is parked and never used, because *R*'s peer ID never returns. No reply |
+| *R* left, and the server removed it, but the sender has not applied it yet | The sender seals its current *g* to *R*. The relay drops the reply, because *R* is no longer in the map. If the reply was checked before the removal, *R* was still a member then, and *g* is a key *R* was sent anyway as a member of roster(*g*). Its exposure is the Δ_n bound below |
+| *R* is a member. Another peer *D* left, and the sender rotated to *g′* | *R* gets *g′*, since *R* is in roster(*g′*) |
+| *R*'s user changed devices under the same peer ID | Only the current record gets keys. Acks from the old device are ignored (§1.4) |
+| An ask that names departed peers | Answered with the current key only once none of them is a member (unchanged, `callE2EE.ts:307-310`) |
+
+**So no new field and no server change are needed (Q9).** A roster version stamped by the relay
+would add nothing that the relay's own gate does not already enforce. The relay is also the only
+source of the roster, so a server that lied about one would lie about the other (§7 accepted
+risk).
+
+**The bound that remains: Δ_n, from removal to notification.** Between the server's removal of
+*D* and the moment a sender applies it (A), the sender keeps encrypting under a key *D* may hold.
+No client timer can shorten that: the client learns of the removal only when the server tells it.
+With an honest server, the relay gate stops new keys from reaching *D* at its removal, so *D*'s
+extra exposure is Δ_n + (B − A) of media (§1.3). In single mode, Δ_n is made of these steps, in
+order (`calls.go:945-986`):
+
+1. for the call's starter only, a database update that cancels rings (`calls.go:977-981`);
+2. on SFU calls, LiveKit's `RemoveParticipant` (`calls.go:983-985`), under an HTTP timeout of
+   10 s (`internal/rtc/livekit.go:56`). It disconnects *D* from the SFU before anyone is told, so
+   after it returns, only a kept token reaches the media (§4.2);
+3. a membership-generation read, under a 2 s timeout (`calls.go:1358-1372`), then the room
+   publish (`calls.go:1374-1385`);
+4. delivery over the socket, then the client's handling up to A.
+
+Δ_n is normally a few milliseconds on P2P and one LiveKit round trip on SFU. It reaches about
+12 s when LiveKit or the database is slow. This design does not change it, and §2.2 measures it.
+Multi-instance mode is not released (`docs/PRODUCT.md:21`). Its relay has the same membership
+check (`internal/chat/room_calls.go:670-676`), and its removal path must be checked against this
+section before that mode ships.
 
 ## 2. The drop
 
@@ -444,10 +623,11 @@ Frames sent between *S* and *I_r* − *m_r* fail, whichever order those two come
 - **Delayed key:** the drop for *r* grows by the delay. Other receivers are not affected.
 - **Reordered keys:** a key older than one *r* already holds is ignored (§1.5, and as today). *r*
   stays on the newer key. If the older one was the current key, *r* recovers when its stall
-  recovery fetches the current key (§1.2 receiver step 4).
+  recovery fetches the current key (§1.2 receiver step 4), within `RECOVERY_MAX`.
 - **Failed key** (seal refused, three failed tries, or a lost signal): *r* drops *s*'s frames until
-  its stall recovery fetches the key, at most `STALL_MS` + one hello round trip after frames
-  stop opening. Repeated failures are retried every 5 s while the sender's track stays live.
+  its stall recovery fetches the key: within `RECOVERY_MAX` = 4.5 s of the first failed frame when
+  the relay adds no delay, plus 2*d* with a relay delay *d* each way, and unbounded if the relay
+  withholds it (§1.2 receiver step 4). Recovery hellos repeat every 5 s while the stall lasts.
 - **Audio:** Opus frames stand alone. Audio comes back on the first frame after the install, and
   the jitter buffer conceals the gap.
 - **Video:** a dropped frame breaks the decoder's reference chain. Video comes back at the next
@@ -480,8 +660,8 @@ Frames sent between *S* and *I_r* − *m_r* fail, whichever order those two come
   - From `inbound-rtp` video: `framesDecoded`, `freezeCount`, `totalFreezesDuration`,
     `keyFramesDecoded`, `pliCount` and `framesDropped`.
   - From LiveKit: each `EncryptionError` / decryption-failure event, with its timestamp.
-  - Each client's A, B (§5.2 test 1's instrumentation), switch time, install time and acks,
-    logged with a shared clock (one host).
+  - The §5.0 events: each client's A and B, the server's removal time R_s, each frame's C(n)
+    and key, plus switch time, install time and acks, logged with a shared clock (one host).
 - **Results:**
   - **Audio gap:** from the last audio frame decoded under the old key to the first decoded
     under the new key.
@@ -490,11 +670,14 @@ Frames sent between *S* and *I_r* − *m_r* fail, whichever order those two come
   - **Keyframe recovery:** from the install to `keyFramesDecoded` going up.
   - **Failed frames:** how many frames failed authentication per rotation.
   - **B − A**, per client.
+  - **Δ_n** = A − R_s, per client (§1.9).
+  - **Recovery time:** from the first frame that fails to the first that opens, for events 5
+    and 6.
 - **Assertions:**
   - The security checks are exact: §5.1 tests 1–3 and §5.2 test 1 hold in this run too.
-  - The timing checks are loose regression bounds (audio gap < 2 s, video gap < 5 s, and
-    recovery after a dropped key signal < `STALL_MS` + 3 s). Tighter targets come from the
-    staging run.
+  - The timing checks are loose regression bounds: audio gap < 2 s, video gap < 5 s, and
+    recovery after a dropped key signal (event 6) ≤ `RECOVERY_MAX`. Tighter targets come from the
+    staging run. Δ_n is recorded, not asserted: the client cannot change it.
 
 **Staging (before each platform's PR merges, then on each LiveKit upgrade):**
 
@@ -512,12 +695,13 @@ Frames sent between *S* and *I_r* − *m_r* fail, whichever order those two come
 - **Android:** the receiver logs `FrameCryptionState` transitions (`ok`, `decryptionFailed`,
   `missingKey`) with timestamps, plus the same `getStats` fields through LiveKit's stats API.
 - **Report:** p50 and p95 for the audio gap, the video gap, keyframe recovery and failed frames,
-  per receiver class and per event, and p99 of B − A per platform. Also record whether any
-  receiver needed more than one PLI to recover.
+  per receiver class and per event, p99 of B − A per platform, and p50 and p99 of Δ_n on P2P
+  and on SFU. Also record whether any receiver needed more than one PLI to recover.
 - **Proposed acceptance (Q5):**
   - **Audio gap p95:** ≤ 300 ms on a fast receiver, ≤ 800 ms on a slow one.
   - **Video gap p95:** ≤ 1 s on a fast receiver, ≤ 2.5 s on a slow one.
   - **B − A p99:** ≤ 50 ms on web; 0 on Android (asserted, not measured).
+  - **Recovery after a lost key, p95:** ≤ `RECOVERY_MAX` = 4.5 s.
 
   §3 says how the numbers decide between immediate switch and pause and sync.
 
@@ -757,6 +941,36 @@ See Q4.
 There is one PR each for web (desktop reuses it) and Android, plus an optional server PR (Q4).
 Each test below must fail when its guard is reverted, and the PR states that proof.
 
+### 5.0 Instrumented events
+
+Every test and run below records the same events, on one clock (one host):
+
+| Event | Meaning | Web | Android |
+|---|---|---|---|
+| A | The client applies a roster update | `CallKeys.setMembers` entry | `CallKeys.setMembers` entry |
+| B | The cut is in effect where key lookup happens (§1.3) | P2P worker: a test build posts the time it applied `{op:"suspend"}`. Legacy streams: B = A. SFU: a wrapper loaded before LiveKit's worker (as `sfuGuard.ts` is) records when the junk key's `crypto.subtle.deriveKey` resolves, before LiveKit writes the slot (`utils.ts:98-112`, `ParticipantKeyHandler.ts:170-184`). The recorded B is never later than the real one, so the test errs toward failing | `rtcKeyProvider.setKey` returns |
+| C(n) | Frame *n* is captured | The test source stamps *n* (a canvas or track generator) | The test capturer stamps *n* |
+| L(n) | The send key is looked up for frame *n* | P2P: a test-build hook at the `this.send` read (`frameCrypto.ts:110`). SFU: the wrapper's first `crypto.subtle.encrypt` call for the frame, which is exact because LiveKit makes it with no await after the lookup (`FrameCryptor.ts:501-560`) | Not observable without patching webrtc-sdk: the lookup is inside native `encryptFrame` (`frame_crypto_transformer.cc:549-564`) |
+| K(n) | The key frame *n* is under | The test receiver tries every key it knows | Same |
+| R_s | The server removes the peer | A server test hook at `calls.go:945` | Same |
+
+The receiver recovers *n* from the frame's RTP timestamp, which the encoder derives from the
+capture time.
+
+**The cross-platform assertions use C(n), the same event on both platforms.** Lookup follows
+capture, so "captured after B" implies "looked up after B". Every platform asserts:
+
+- every frame with C(n) after B has K(n) = the junk key or a key minted after A (§1.3
+  guarantee 1);
+- per cryptor, K is monotonic: once one frame is under the junk key or a new key, no later frame
+  is under the old key.
+
+L(n) adds the in-flight check (§1.3 guarantee 2) where it can be observed: on web, at most one
+frame per cryptor has L(n) before B and is encrypted after B. On Android that holds by
+construction: one cryptor thread, and one read of the key set per frame under the handler's
+mutex (`frame_crypto_transformer.cc:508-648`). The Android tests assert the two C(n) statements
+only, and no Android assertion uses a different event.
+
 ### 5.1 Security tests (all platforms that apply)
 
 1. **Key attribution at the barrier.**
@@ -765,11 +979,9 @@ Each test below must fail when its guard is reverted, and the PR states that pro
      after the batch closes, before the switch, and during an async import.
    - Every encrypted frame the test captures is tried against every key the test knows (each
      generation's key and the junk key), and labelled with the one that opens it.
-   - Assertions:
-     - every frame whose key lookup came after B (§1.3) opens only under the junk key or a key
-       minted after A and sealed only to members of the updated roster;
-     - the frames that open under the old key are exactly those whose lookup came before B, and
-       at most one per sender cryptor was mid-encryption at B.
+   - Assertions: the §5.0 statements. Here the recording sink is the cryptor, so L(n) is observed
+     directly on both platforms, and the test also asserts that the frames under the old key are
+     exactly those with L(n) before B, with at most one per sender cryptor mid-encryption at B.
    - Coverage: web `FrameCipher` (P2P, worker and legacy streams) and `SfuKeys` with LiveKit's
      worker; Android `CallKeys` with `RawCallKeyProvider` on a fake native provider, and on the
      real one in §5.1 test 2.
@@ -800,23 +1012,33 @@ Each test below must fail when its guard is reverted, and the PR states that pro
      web tests exist; Android needs equivalents).
    - An older generation is never installed after a newer one.
    - A reconnect does not replay an old send key.
-6. **Generation window (§1.5).**
-   - Out-of-window keys are refused, at `newest + GEN_AHEAD + 1` and at `GEN_MAX + 1`, and as a
-     first key above `GEN_MAX`.
-   - In-window keys are accepted, at exactly `newest + GEN_AHEAD` and at `GEN_MAX`.
-   - After a refused far-future key, the sender's next real key (+16, or +1 for an old sender) is
-     installed and its frames open.
-   - A refused key writes no slot and changes no `latest` or `named`. It sends no ack and no ask,
-     and records `call_key_out_of_window`.
+6. **Generation acceptance (§1.5).**
+   - **Refused:** *g* = `GEN_MAX` + 1, as a first key and later; a `rot2` sender's *g* that is not
+     ≡ 1 (mod 16); *g* ≤ `newest`; *g* one rotation beyond `newest` + 16 × `budget`.
+   - **Accepted:** *g* exactly at the budget edge, and at `GEN_MAX`.
+   - **Budget:** starts at 4; earns 1 per member joining or leaving and 8 per recovery hello;
+     spends ⌈(*g* − `newest`) / 16⌉ per accepted key. A scripted poisoner sealing as the sender's
+     user never moves `newest` by more than 16 × (4 + *J* + 8*H*) over a call.
+   - **Behind:** a receiver that missed 20 of a sender's rotations takes its current key after at
+     most ⌈(20 − budget) / 8⌉ recovery hellos, and its frames open.
+   - **Ahead:** a receiver holding a key above the sender's generation sends `have`. The sender
+     jumps once, by at most 256 generations, and the receiver installs the jump key and its frames
+     open. Forged `have` values cause at most one jump per 15 s. An old sender ignores `have`.
+   - **Reset:** only a new peer ID resets a baseline. After any number of hellos, an older key
+     from the same peer ID is still refused.
+   - A refused key writes no slot and changes no `newest`, `named` or budget. It sends no ack and
+     no ask, and records `call_key_refused`.
    - A sender at `GEN_MAX` (constant lowered in the test) leaves and joins again instead of
      minting above it.
 7. **Acks are harmless (§1.4).**
-   - Forged, duplicate, stale, future-generation and out-of-order acks, and acks from a peer that
-     never advertised `"ack"`, never cause a mint, a switch, or a key sent to anyone not a current
-     member.
+   - Forged, duplicate, stale, future-generation and out-of-order acks, acks from a peer whose
+     record lacks `"rot2"`, and acks that name a superseded or unknown device never cause a mint,
+     a switch, or a key sent to anyone not a current member.
+   - After a hello names a new device for the same peer ID, an ack naming the old device is
+     ignored, and the old device's states are gone. A hello naming the same device keeps them.
    - At most they stop a resend for that device, and they cause at most two keyframe requests
      per rotation.
-   - Old clients ignore `t:"ack"` and `caps` (a parser fixture on each platform, against the
+   - Old clients ignore `t:"ack"`, `caps` and `have` (a parser fixture on each platform, against the
      pinned revisions).
 8. **Overwrite failure stops media.** A provider that throws or is disposed during `setSendKey`
    or `suspendSend` ends with the tracks unpublished and the call left with an error.
@@ -831,26 +1053,33 @@ Each test below must fail when its guard is reverted, and the PR states that pro
     and that it fails once the room is retired. A LiveKit upgrade that changes either result fails
     this test and needs §4.2 updated.
 
+11. **Keys follow the roster (§1.9).**
+    - **Server (Go):** after `leaveSingle` removes a peer, `handleSignal` forwards nothing to or
+      from it, for every kind and both directions. A user who joins again after removal gets a new
+      peer ID, and a user still present keeps it. The `call.state` broadcast comes after the
+      removal and after `RemoveParticipant`, in that order (documenting Δ_n, §1.9).
+    - **Client (web and Android):** a hello from a removed peer gets no reply, whether it arrives
+      before or after the departure is applied. A member's hello delayed past a departure gets
+      only the newest generation, sealed to its current record. No hello, ask or ack makes a
+      sender seal anything but its current generation.
+
 ### 5.2 Race tests at the key-exposure boundary
 
 1. **A frame paused between lookup, encryption and transport.**
    - **Web:** a test hook in each worker wraps `crypto.subtle.encrypt` with a gate:
      - for our frame worker, a test build of `frameWorker.ts`;
-     - for LiveKit's, a wrapper loaded before `livekit-client/e2ee-worker`, as `sfuGuard.ts` is.
-   - It holds one frame after its key lookup, applies the departure (A), waits for B, and then
-     releases the frame.
-   - **Assertions:**
-     - the held frame is under the old key;
-     - every frame whose lookup came after B is not;
-     - B − A is recorded (the instrumented worker posts the time it applied the cut).
-   - **Transport:** the same test holds an encrypted frame in a fake packetizer queue past B.
-     It asserts that the bytes sent later are identical to the bytes encrypted before B (no
-     re-encryption under either key), and that nothing encrypted after B is under the old key.
-   - **Android:** an instrumented test feeds frames into a sender `FrameCryptor` from one thread
-     while another calls `suspendSend`. Each output frame is labelled by key as in §5.1 test 1,
-     with the time its `Transform` was called. Assertions:
-     - no frame whose `Transform` started after `setKey` returned is under the old key;
-     - at most one frame per cryptor was under the old key while `setKey` ran.
+     - for LiveKit's, the §5.0 wrapper.
+   - It holds one frame after L(n), applies the departure (A), waits for B, and then releases the
+     frame.
+   - **Assertions (web):** the held frame is under the old key; the §5.0 statements hold; B − A is
+     recorded.
+   - **Transport (web):** the same test holds an encrypted frame in a fake packetizer queue past
+     B. It asserts that the bytes sent later are identical to the bytes encrypted before B (no
+     re-encryption under either key), and that nothing captured after B is under the old key.
+   - **Android:** an instrumented test captures frames with a test capturer into a sender
+     `FrameCryptor` while another thread calls `suspendSend`. It asserts the same §5.0 C(n)
+     statements as web, on the same events: no frame with C(n) after B (the return of `setKey`) is
+     under the old key, and K is monotonic per cryptor.
 2. **Rapid roster changes.**
    - Ten changes within 100 ms: leaves, joins, and the same peer leaving and coming back.
    - Assertions:
@@ -880,7 +1109,8 @@ Each test below must fail when its guard is reverted, and the PR states that pro
      - Android re-delivers through `resyncAfterReconnect` (`CallKeys.kt:370-382`);
      - web recovers through stall recovery (§1.2 receiver step 4), or through its rejoin path
        (`hybridCall.ts:216-240`);
-     - no receiver stays without the current key for longer than `STALL_MS` + 5 s.
+     - no receiver stays without the current key for longer than `RECOVERY_MAX` after its
+       signalling is back.
 
 ### 5.3 Delivery and acknowledgement tests
 
@@ -893,7 +1123,10 @@ Each test below must fail when its guard is reverted, and the PR states that pro
 3. **Failed delivery.**
    - A key signal dropped by the relay: ack-capable receivers get it again through resends.
    - An old receiver, or one whose resends are all dropped: it gets the key through stall
-     recovery, within `STALL_MS` + one hello round trip.
+     recovery, within `RECOVERY_MAX` (4.5 s) of its first failed frame with no injected relay
+     delay, and within `RECOVERY_MAX` + 2*d* with an injected delay *d* each way.
+   - A relay that drops every hello and key: the receiver keeps sending recovery hellos every
+     5 s and records `call_key_stalled`. The test asserts no bound, as §1.2 states.
 4. **No ack ever arrives.**
    - The relay drops every ack. The sender:
      - switches when the batch closes, not later;
@@ -959,10 +1192,12 @@ Either is replaced by a release tag if one exists when the PR is opened (see the
 6. **Mixed call:** legacy web, new web, legacy Android and new Android in one SFU call, then in a
    three-way P2P call. One join and one departure. Every pair, both directions, opens the other's
    frames after its install. The four §5.1 test 1 assertions hold for the new senders.
-7. **Window against old senders:** a legacy sender's honest +1 sequence, with up to 4096 skipped
-   generations, is always accepted. A new receiver never refuses an honest old sender.
-8. **Optional messages:** legacy receivers given `ack` and `caps` (in hellos) behave exactly as
-   without them, and a new sender with only legacy receivers never waits on or resends for acks.
+7. **Budget against old senders:** a legacy sender's honest +1 sequence through 40 roster
+   updates, including updates superseded while sealing, is always accepted by a new receiver
+   that applied the same updates. A new receiver never refuses an honest old sender.
+8. **Optional messages:** legacy receivers given `ack` (with `device_id`), and `caps` and `have`
+   in hellos, behave exactly as without them. A legacy sender given `have` does not jump. A new
+   sender with only legacy receivers never waits on or resends for acks.
 
 ### 5.5 Drop tests
 
@@ -973,7 +1208,7 @@ Either is replaced by a release tag if one exists when the PR is opened (see the
    switch against pause and sync. The PR does not merge if it misses the accepted targets (Q5)
    without an owner exception.
 3. A regression bound in CI (audio < 2 s, video < 5 s, recovery after a dropped key signal
-   < `STALL_MS` + 3 s) fails the build if rotation breaks recovery entirely. An example is a
+   ≤ `RECOVERY_MAX`) fails the build if rotation breaks recovery entirely. An example is a
    receiver that never recovers video because no keyframe ever follows the install.
 
 ### 5.6 Spec text to update when built
@@ -981,10 +1216,11 @@ Either is replaced by a release tag if one exists when the PR is opened (see the
 In `2026-11-22-e2ee-design.md` §7, the following must change when this is built:
 
 - "receivers keep each sender's last four keys": true only for old senders;
-- "rotation is a new key": now a new key in the same slot, generation + 16, inside the §1.5
-  window;
-- the departure barrier: state §1.3's guarantee and bound, not "no frame after the departure";
-- the `ack` message, `caps` in the hello, and receiver stall recovery;
+- "rotation is a new key": now a new key in the same slot, generation + 16, accepted under §1.5;
+- the departure barrier: state §1.3's guarantee and its Δ_n + (B − A) bound, not "no frame after
+  the departure";
+- the `ack` message and its identity, `caps` and `have` in the hello, receiver stall recovery
+  with `RECOVERY_MAX`, and §1.9's roster binding;
 - the livekit-android version.
 
 ## 6. Open questions for the owner
@@ -1007,9 +1243,10 @@ In `2026-11-22-e2ee-design.md` §7, the following must change when this is built
 5. **Acceptance targets?** **Recommended:**
    - an audio gap p95 of at most 300 ms on a fast receiver and 800 ms on a slow one;
    - a video gap p95 of at most 1 s fast and 2.5 s slow;
-   - a send barrier with B − A p99 of at most 50 ms on web (zero on Android).
+   - a send barrier with B − A p99 of at most 50 ms on web (zero on Android);
+   - recovery after a lost key within `RECOVERY_MAX` = 4.5 s at p95, with no added relay delay.
 
-   All are measured as in §2.2.
+   All are measured as in §2.2. Δ_n is reported, not targeted: the client cannot change it.
 6. **Keep rotating when someone joins?** **Recommended: yes.** Without it, a newcomer who gets the
    encrypted media from earlier in the call (through the SFU) can read it. A join's drop is the
    smallest case (§2.1).
@@ -1017,8 +1254,15 @@ In `2026-11-22-e2ee-design.md` §7, the following must change when this is built
    new-slot rotation?** **Recommended: no.** Same-slot is one rule on every platform, and it
    depends on no SDK internals. Revisit only if staging shows make-before-break on joins (two
    slots and acks) is worth its complexity.
-8. **Generation window values (§1.5)?** **Recommended:** `GEN_MAX` = 2^20 and `GEN_AHEAD` = 4096
-   (256 new-style rotations).
-   - Larger values weaken the protection against a far-future key.
-   - Smaller ones raise the chance that an honest sender lands outside the window after a long
-     signalling outage.
+8. **Generation acceptance values (§1.5)?** **Recommended:** `GEN_MAX` = 2^20,
+   `BUDGET_START` = 4, 1 rotation of budget per join or leave, 8 per recovery hello, jumps of at
+   most 256 generations, at most once every 15 s.
+   - More budget per hello makes recovery after an outage faster, and lets a sender's own user
+     push its generation forward faster.
+   - Less budget makes an honest receiver that missed roster updates wait for more hellos.
+9. **Bind key replies to the roster without a server change (§1.9)?** **Recommended: yes.** The
+   relay already forwards signals only between peers in the live call, under the lock that
+   removes them, and never gives a removed peer ID back. Each sender's generation serves as its
+   roster epoch. A relay-stamped roster version would add nothing, because the relay is also the
+   source of the roster. Δ_n, the server's removal-to-notification delay, stays as it is and is
+   measured (§2.2).
