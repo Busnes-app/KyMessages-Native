@@ -443,8 +443,8 @@ export class CallKeys {
     // §1.5: every member who joins or leaves earns each remaining sender one rotation of budget,
     // since each of them mints one generation per roster update it applies.
     const changes = left.size + joined.length;
-    for (const [peer, b] of this.budget) this.budget.set(peer, b + changes * this.limits.budgetPerRoster);
-    for (const [peer, c] of this.credit) this.credit.set(peer, c + changes * this.limits.budgetPerRoster);
+    for (const [peer, b] of this.budget) this.budget.set(peer, this.earn(b, changes * this.limits.budgetPerRoster));
+    for (const [peer, c] of this.credit) this.credit.set(peer, this.earn(c, changes * this.limits.budgetPerRoster));
     let rotation: Promise<void> | undefined;
     if (changes > 0) {
       // Its key may already name the departure (it saw it first), or need not any more.
@@ -466,6 +466,15 @@ export class CallKeys {
     await Promise.all([...hellos, rotation]);
   }
 
+  /**
+   * Every budget earning (a receiver's budget, and our mirror of each receiver's, for roster
+   * updates and recovery hellos) saturates at GEN_MAX / STEP rotations, the most any key can
+   * need, so both clients count identically however large the grants.
+   */
+  private earn(budget: number, grant: number): number {
+    return Math.min(budget + grant, Math.floor(this.limits.genMax / this.limits.step));
+  }
+
   /** Our hello. A recovery hello (stall recovery, §1.2 receiver step 4) also names `have`. */
   private hello(have?: number): Hello {
     const h: Hello = { v: 1, t: 'device', device_id: this.crypto.deviceId, caps: [ROT2] };
@@ -481,7 +490,7 @@ export class CallKeys {
   recover(peer: string): boolean {
     if (this.closed || !this.members.has(peer)) return false;
     const b = this.budget.get(peer);
-    if (b !== undefined) this.budget.set(peer, b + this.limits.budgetPerHello);
+    if (b !== undefined) this.budget.set(peer, this.earn(b, this.limits.budgetPerHello));
     this.signal(peer, this.hello(this.latest.get(peer)?.generation));
     return true;
   }
@@ -573,7 +582,7 @@ export class CallKeys {
     }
     // A recovery hello earned its sender BUDGET_PER_HELLO rotations for our keys (after any reset).
     const credit = this.credit.get(peer);
-    if (w.have !== undefined && credit !== undefined) this.credit.set(peer, credit + this.limits.budgetPerHello);
+    if (w.have !== undefined && credit !== undefined) this.credit.set(peer, this.earn(credit, this.limits.budgetPerHello));
     // A receiver ahead of us (§1.5 "Ahead"): jump past its newest, rate-limited and capped. The
     // jump rotation sends the new key to every member, this peer included.
     if (w.have !== undefined && w.have > this.generation) {

@@ -348,6 +348,41 @@ describe('§1.5 generation acceptance (§5.1 test 6)', () => {
     expect(c.events.filter((e) => e.kind === 'call_key_refused' && e.peer === 'a' && e.rule !== 'budget')).toEqual([]);
   });
 
+  it('Budget saturation: huge grants cap every budget at GEN_MAX / STEP; the newest key installs, a far-ahead claim gets the full JUMP_MAX jump, and nothing is refused', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const huge = { budgetPerRoster: Number.MAX_SAFE_INTEGER, budgetPerHello: Number.MAX_SAFE_INTEGER };
+    const net = await call(['a', 'r', 'c'], huge);
+    const [a, r] = [net.parts.get('a')!, net.parts.get('r')!];
+    const cap = LIMITS.genMax / LIMITS.step;
+    type Budgets = { budget: Map<string, number>; credit: Map<string, number> };
+    const budgets = () => [...net.parts.values()].flatMap((p) => {
+      const k = p.keys as unknown as Budgets;
+      return [...k.budget.values(), ...k.credit.values()];
+    });
+    // Roster grants and recovery-hello grants, many times over.
+    net.add('d', 'u_d', 'DEV_D_000', huge);
+    await net.parts.get('d')!.keys.start();
+    net.roster(['a', 'r', 'c', 'd']);
+    await net.settle();
+    for (const p of ['r', 'c', 'd']) net.parts.get(p)!.keys.recover('a');
+    r.keys.recover('c');
+    await net.settle();
+    expect(budgets().length).toBeGreaterThan(0);
+    for (const b of budgets()) expect(b).toBeLessThanOrEqual(cap);
+    expect(budgets()).toContain(cap);
+    // Every receiver holds a's newest key.
+    for (const p of ['r', 'c', 'd']) expect(await net.parts.get(p)!.sink.opens('a', await a.sink.encrypt())).toBe(true);
+    // A far-ahead claim: the full JUMP_MAX jump, which every other member takes.
+    vi.setSystemTime(Date.now() + LIMITS.jumpEvery);
+    const g = a.keys.currentGeneration;
+    net.send('c', 'a', { v: 1, t: 'device', device_id: 'DEV_C_000', caps: ['rot2'], have: g + 16 * 200 });
+    await net.settle();
+    expect(a.keys.currentGeneration).toBe(g + LIMITS.jumpMax);
+    for (const p of ['r', 'd']) expect(await net.parts.get(p)!.sink.opens('a', await a.sink.encrypt())).toBe(true);
+    for (const p of net.parts.values()) expect(p.events.filter((e) => e.kind === 'call_key_refused')).toEqual([]);
+    for (const b of budgets()) expect(b).toBeLessThanOrEqual(cap);
+  });
+
   it('Jump cap: forged `have` every 15 s for 24 h adds at most JUMP_TOTAL, then mints nothing and records the cap', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     const net = await call(['a', 'b']);
