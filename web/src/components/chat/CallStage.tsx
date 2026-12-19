@@ -304,9 +304,14 @@ export const CallStage: React.FC<CallStageProps> = ({
           )}
           {snapshot.unrostered && snapshot.unrostered.length > 0 && (
             <span className="ky-call-notice ky-call-unrostered" role="alert" title={snapshot.unrostered.join(', ')}>
-              {snapshot.unrostered.length === 1
-                ? 'Someone not in this call is connected to the relay. They cannot decrypt the call.'
-                : `${snapshot.unrostered.length} connections not in this call are on the relay. They cannot decrypt the call.`}
+              {(snapshot.unrostered.length === 1
+                ? 'Someone not in this call is connected to the relay.'
+                : `${snapshot.unrostered.length} connections not in this call are on the relay.`) +
+                // Only end-to-end encrypted media is unreadable to them; otherwise the relay's
+                // subscribers can receive it as it is.
+                (snapshot.encryption === 'e2ee'
+                  ? ' They cannot decrypt the call.'
+                  : ' This call is not end-to-end encrypted, so they may receive its audio and video.')}
             </span>
           )}
         </div>

@@ -113,6 +113,21 @@ describe('CallStage', () => {
         onToggleAudio={vi.fn()} onToggleVideo={vi.fn()} onToggleScreenShare={vi.fn()} onToggleProtectIp={vi.fn()} onLeave={vi.fn()} />,
     );
     expect(container.querySelector('.ky-call-unrostered')?.textContent).toMatch(/not in this call/);
+    expect(container.querySelector('.ky-call-unrostered')?.textContent).toMatch(/cannot decrypt/);
+  });
+
+  it('without end-to-end encryption, warns that a connection not on the roster may receive the media', () => {
+    for (const unrostered of [['peer_gone'], ['peer_a', 'peer_b']]) {
+      const { container, unmount } = render(
+        <CallStage snapshot={{ ...baseSnapshot, encryption: 'relay', unrostered }} sfuAvailable={false} externalAudio
+          onToggleAudio={vi.fn()} onToggleVideo={vi.fn()} onToggleScreenShare={vi.fn()} onToggleProtectIp={vi.fn()} onLeave={vi.fn()} />,
+      );
+      const text = container.querySelector('.ky-call-unrostered')?.textContent ?? '';
+      unmount();
+      expect(text).toMatch(/not in this call/);
+      expect(text).toMatch(/may receive its audio and video/);
+      expect(text).not.toMatch(/cannot decrypt/i);
+    }
   });
 
   const baseSnapshot: HybridCallSnapshot = {
