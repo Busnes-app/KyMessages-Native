@@ -2,6 +2,8 @@ package api_test
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -113,5 +115,38 @@ func TestCallJoinRacingRemovalIsTakenBackOut(t *testing.T) {
 	state := doBearerJSON(t, f.srv, http.MethodGet, f.room+"/calls/state", f.tok["alice"], nil, nil)
 	if state.Code != http.StatusOK || strings.Contains(state.Body.String(), f.ids["bob"]) {
 		t.Fatalf("call state after bob's refused join = %d (%s), want bob not seated", state.Code, state.Body)
+	}
+}
+
+// The escalate route's call state names the SFU room: ky_<call_id>_e<epoch> is the room the
+// server created (web/browser/calls.spec.mjs joins it as an outside participant).
+func TestEscalateStateNamesTheSFURoom(t *testing.T) {
+	t.Parallel()
+	f := newRemovalFixture(t, map[string]string{"bob": "member"}, nil)
+	for _, n := range []string{"alice", "bob"} {
+		if rec := doBearerJSON(t, f.srv, http.MethodPost, f.room+"/calls/join", f.tok[n], map[string]any{"audio": true}, nil); rec.Code != http.StatusOK {
+			t.Fatalf("%s join = %d (%s)", n, rec.Code, rec.Body)
+		}
+	}
+	rec := doBearerJSON(t, f.srv, http.MethodPost, f.room+"/calls/escalate", f.tok["alice"], map[string]any{"reason": "manual"}, nil)
+	var resp struct {
+		Call struct {
+			CallID string `json:"call_id"`
+			Mode   string `json:"mode"`
+			Epoch  int    `json:"epoch"`
+		} `json:"call"`
+	}
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &resp) != nil || resp.Call.Mode != store.CallModeSFULiveKit {
+		t.Fatalf("escalate = %d (%s)", rec.Code, rec.Body)
+	}
+	want := fmt.Sprintf("ky_%s_e%d", resp.Call.CallID, resp.Call.Epoch)
+	f.lk.mu.Lock()
+	created := append([]string(nil), f.lk.created...)
+	f.lk.mu.Unlock()
+	if !contains(created, want) {
+		t.Fatalf("created rooms %v, want %s", created, want)
+	}
+	if now := f.join("alice"); now != want {
+		t.Fatalf("a join's token names %q, want %s", now, want)
 	}
 }

@@ -23,6 +23,7 @@ import (
 
 type removalLiveKit struct {
 	mu         sync.Mutex
+	created    []string
 	deleted    []string
 	failDelete atomic.Bool
 }
@@ -56,6 +57,15 @@ func newRemovalFixtureWith(t *testing.T, members map[string]string, accountRoles
 	t.Helper()
 	f := &removalFixture{t: t, lk: &removalLiveKit{}, tok: map[string]string{}, ids: map[string]string{}}
 	lk := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/CreateRoom") {
+			var in struct {
+				Name string `json:"name"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			f.lk.mu.Lock()
+			f.lk.created = append(f.lk.created, in.Name)
+			f.lk.mu.Unlock()
+		}
 		if strings.HasSuffix(r.URL.Path, "/DeleteRoom") {
 			if f.lk.failDelete.Load() {
 				http.Error(w, "unavailable", http.StatusInternalServerError)
