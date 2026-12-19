@@ -102,6 +102,19 @@ describe('CallStage', () => {
     expect(labels).toEqual(['End-to-end encrypted', 'Guests: in transit only', 'Relay: in transit only', 'Encrypted in transit']);
   });
 
+  it('flags relay participants that are not on the call roster (rotation v2 Q4)', () => {
+    const { container, rerender } = render(
+      <CallStage snapshot={{ ...baseSnapshot, encryption: 'e2ee' }} sfuAvailable={false} externalAudio
+        onToggleAudio={vi.fn()} onToggleVideo={vi.fn()} onToggleScreenShare={vi.fn()} onToggleProtectIp={vi.fn()} onLeave={vi.fn()} />,
+    );
+    expect(container.querySelector('.ky-call-unrostered')).toBeNull();
+    rerender(
+      <CallStage snapshot={{ ...baseSnapshot, encryption: 'e2ee', unrostered: ['peer_gone'] }} sfuAvailable={false} externalAudio
+        onToggleAudio={vi.fn()} onToggleVideo={vi.fn()} onToggleScreenShare={vi.fn()} onToggleProtectIp={vi.fn()} onLeave={vi.fn()} />,
+    );
+    expect(container.querySelector('.ky-call-unrostered')?.textContent).toMatch(/not in this call/);
+  });
+
   const baseSnapshot: HybridCallSnapshot = {
     callId: 'call-1',
     roomId: 'room-1',

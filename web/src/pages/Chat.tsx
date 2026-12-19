@@ -1911,6 +1911,15 @@ export const Chat: React.FC<ChatProps> = ({
         socket: () => socketRef.current,
         rejoin: (media) => joinRoomCall(roomId,media),
         onEnded: () => { callCtrlRef.current = null; setCallSnap(null); setCallExpanded(false); },
+        // Rotation v2: a key that cannot be applied ends the call; one at its generation ceiling
+        // leaves and joins again, which gives a fresh peer ID and key state.
+        onKeyFailure: (restart, message) => {
+          if (callCtrlRef.current !== ctrl) return;
+          void handleLeaveCall().then(() => {
+            if (restart) void joinCallRef.current(roomId, withVideo);
+            else setBannerError(message);
+          });
+        },
         onChange: setCallSnap,
       });
       callCtrlRef.current = ctrl;
@@ -1934,6 +1943,10 @@ export const Chat: React.FC<ChatProps> = ({
       setJoiningCall(false);
     }
   };
+
+  // The latest handleJoinCall, for a rejoin started from an older render's callback.
+  const joinCallRef = useRef(handleJoinCall);
+  joinCallRef.current = handleJoinCall;
 
   const handleDecideLobby = async (roomId: string, guestId: string, admit: boolean) => {
     setLobbyBusy(true);

@@ -742,9 +742,31 @@ describe('HybridCallController call encryption (E6)', () => {
     expect(toGuest.transceiver.sender.transform).toBeUndefined();
     expect(t.snapshots.at(-1)?.encryption).toBe('guests');
     const keySignals = t.sendCallSignal.mock.calls.filter((c) => c[3] === 'e2ee_key');
-    expect(keySignals).toEqual([['r', 'c', 'z-bob', 'e2ee_key', { v: 1, t: 'device', device_id: 'DEV_LOCAL_1' }]]);
+    expect(keySignals).toEqual([['r', 'c', 'z-bob', 'e2ee_key', { v: 1, t: 'device', device_id: 'DEV_LOCAL_1', caps: ['rot2'] }]]);
     expect(t.sendCallSignal.mock.calls.filter((c) => c[3] === 'offer').map((c) => c[2]).sort()).toEqual(['z-bob', 'z-guest']);
     t.controller.dispose();
+  });
+
+  // Rotation v2 §1.8 rule 4, §5.1 test 8: if our new key cannot be written where frames are
+  // encrypted, the call ends; it never carries on under the old or junk key.
+  it('ends the call when the overwrite of our send key fails', async () => {
+    const t = setup();
+    await t.controller.start(t.response, { audio: false, video: false, protectIp: false });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(t.ended).not.toHaveBeenCalled();
+    const spy = vi.spyOn(crypto.subtle, 'importKey').mockRejectedValue(new Error('provider disposed'));
+    try {
+      // Bob leaves: the rotation's switch fails.
+      t.controller.handleCallState({ call_id: 'c', room_id: 'r', mode: 'p2p_mesh', epoch: 1, sfu_sticky: false, active: true, peers: t.response.peers.filter((p) => p.peer_id !== 'z-bob') });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(t.ended).toHaveBeenCalledTimes(1);
+      const calls = t.sendCallSignal.mock.calls.length;
+      t.controller.handleCallState({ call_id: 'c', room_id: 'r', mode: 'p2p_mesh', epoch: 1, sfu_sticky: false, active: true, peers: t.response.peers });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(t.sendCallSignal.mock.calls.length).toBe(calls);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('puts an answered member link behind the cipher before the remote offer is applied', async () => {

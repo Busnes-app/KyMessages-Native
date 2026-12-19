@@ -302,6 +302,13 @@ export const CallStage: React.FC<CallStageProps> = ({
               {snapshot.notice}
             </span>
           )}
+          {snapshot.unrostered && snapshot.unrostered.length > 0 && (
+            <span className="ky-call-notice ky-call-unrostered" role="alert" title={snapshot.unrostered.join(', ')}>
+              {snapshot.unrostered.length === 1
+                ? 'Someone not in this call is connected to the relay. They cannot decrypt the call.'
+                : `${snapshot.unrostered.length} connections not in this call are on the relay. They cannot decrypt the call.`}
+            </span>
+          )}
         </div>
         <div className="ky-call-topbar-right">
           <button
