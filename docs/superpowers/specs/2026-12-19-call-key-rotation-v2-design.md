@@ -1,6 +1,6 @@
 # Call key rotation v2: same-slot overwrite (amends E2EE §7)
 
-Date: 2026-12-19, revision 3. Status: **design for review and owner decisions; nothing here is
+Date: 2026-12-19, revision 4. Status: **design for review and owner decisions; nothing here is
 built.** Implementation starts only after the owner answers §6. It amends the calls section of
 `2026-11-22-e2ee-design.md` (§7, E6) and applies to the calls in
 `2026-12-10-cross-org-calls-design.md` (§5 "Calls"). Every other §7 rule is unchanged.
@@ -175,19 +175,37 @@ The receiver:
      video; `totalSamplesReceived − concealedSamples` for audio). It is sampled every `POLL_MS` =
      500 ms. This is the same `inbound-rtp` statistic on every platform and path: a frame that
      does not open never reaches the decoder.
-   - **Recovery hello:** on a stall, the receiver sends that sender its hello again,
+   - **Key mismatch or not:** the stall test alone also matches a decoder failure or audio that is
+     all concealment, with every frame opening. So a stall counts as a **key-mismatch stall** only
+     if the E2EE layer also reported frames from that sender that failed to open during the same
+     window:
+     - web P2P: frames the `FrameCipher` drops because they do not open (`onFrame(false)`,
+       `frameCrypto.ts:123-131`), counted per sender in the worker;
+     - web SFU: LiveKit's encryption-error events for that participant (a frame that fails to
+       decrypt or has no key);
+     - Android: the sender's receiving `FrameCryptor` reporting `ERROR_DECRYPTION_FAILED` or
+       `MISSING_KEY`.
+
+     Any other stall is a **decode stall**: the frames open, but the decoder outputs nothing or
+     audio is all concealment. It sends no recovery hello, earns no budget (§1.5) and is recorded
+     as `call_media_stalled`. The keyframe that video needs after an install is §1.4's and §2.3's
+     job. Nothing below bounds a decode stall.
+   - **Recovery hello:** on a key-mismatch stall, the receiver sends that sender its hello again,
      `{v:1,t:"device",device_id,caps,have}` (§1.4, §1.5), at most once every `HELLO_EVERY` = 5 s
-     per sender while the stall lasts. Every sender, old or new, answers a hello from a member by
-     sealing and sending its current key (`callE2EE.ts:299-305`, `CallKeys.kt:293-299`,
-     `315-317`). The answer follows §1.9: only the current generation, only to the current device
+     per sender while the stall lasts, within the call-wide limit and backoff of §5.7. Every
+     sender, old or new, answers a hello from a member by sealing and sending its current key
+     (`callE2EE.ts:299-305`, `CallKeys.kt:293-299`, `315-317`). The answer follows §1.9: only the current generation, only to the current device
      record. A duplicate of a key the receiver already holds changes nothing
      (`callE2EE.ts:316-321`).
-   - **Recovery time:** `RECOVERY_MAX` = `STALL_MS` + `POLL_MS` + 2 s = 4.5 s, from the first frame
-     that fails to the first that opens (measured on audio), when the relay adds no delay. The 2 s covers the hello, a
-     seal (including a one-time-key claim), the key's relay, and the open and install. With a relay
-     delay of *d* each way it is `RECOVERY_MAX` + 2*d*. **If the relay withholds the hello or the
-     key, recovery is unbounded.** The server can always deny media (§7 accepted risk). Video also
-     needs a keyframe after the install (§2.1). §5.3 test 3 asserts the bound.
+   - **Recovery time:** `RECOVERY_MAX` = `STALL_MS` + `POLL_MS` + 2 s = 4.5 s is a **target for a
+     key-mismatch stall only**, from the first frame that fails to open to the first that opens
+     (measured on audio). It holds only if the relay adds no delay and the sender is still in the
+     call and answers hellos. The 2 s covers the hello, a seal (including a one-time-key claim),
+     the key's relay, and the open and install. With a relay delay of *d* each way it is
+     `RECOVERY_MAX` + 2*d*. It is not a bound on media recovery in general: a decode stall is
+     outside it. **If the relay withholds the hello or the key, recovery is unbounded.** The
+     server can always deny media (§7 accepted risk). Video also needs a keyframe after the
+     install (§2.1). §5.3 test 3 asserts the target.
 
 Join rotations (no departure) skip sender step 1. The old key stays allowed until the switch,
 because only current members hold it.
@@ -368,7 +386,7 @@ key from *P* is accepted. It grows by:
   more budget than the receiver has earned, give or take updates still in flight, which
   `BUDGET_START` covers.
 - **8 for each recovery hello** this receiver sends to *P* (§1.2 receiver step 4, at most one
-  every 5 s, and only while *P*'s media is stalled).
+  every 5 s, and only during a key-mismatch stall of *P*'s media).
 
 So over a call, *P*'s accepted generation at this receiver can advance by at most
 16 × (4 + *J* + 8*H*), where *J* counts the joins and leaves this receiver applied and *H* the
@@ -396,10 +414,17 @@ the rule that failed and the size of the jump.
     once every `JUMP_EVERY` = 15 s, and sends the key to every current member, as in any rotation
     (§1.9). Other receivers take it within their budget, or after at most two recovery hellos
     (16 rotations of budget).
+  - **Jump cap:** a sender counts the generations it has added by `have` jumps beyond its own
+    +16 step, per call, in the same state as its generation. Once that total reaches
+    `JUMP_TOTAL` = 4096 (256 rotations, 16 full jumps), it ignores `have` for the rest of the
+    call and records `call_key_jump_capped`. The count resets only with the key state itself, at
+    a rejoin, which also restarts the generation at 1. A receiver still ahead then recovers
+    through *P*'s own rotations passing `newest`, or a baseline reset (below).
   - The relay can forge `have`, since a hello is not authenticated beyond the relay. So it can
-    make *P* rotate at most once every 15 s, by at most 256 generations each time. *P* reaches
-    `GEN_MAX` after at least 4,096 such jumps, about 17 hours, and then rejoins (below). That is a
-    denial of service, which the relay can already cause by dropping keys.
+    make *P* rotate at most once every 15 s, by at most 256 generations each time, and by at most
+    `JUMP_TOTAL` over the call. Jumps alone therefore never bring *P* near `GEN_MAX`: that still
+    takes about 65,000 rotations driven by roster updates (below). That is a denial of service,
+    which the relay can already cause by dropping keys.
   - An old sender ignores `have`. A new receiver that is ahead of an old sender recovers when that
     sender's generation passes `newest`, or at a baseline reset.
 - **Baseline reset:** a sender's state at a receiver resets only when its peer ID changes. When
@@ -408,19 +433,29 @@ the rule that failed and the size of the jump.
   baseline. A receiver that leaves and joins again starts with no baseline for every sender.
   **Nothing else resets a baseline, in particular no hello.** So within one peer ID, a key older
   than one already accepted is never taken again, whatever the relay replays.
-- **Ceiling at the sender:** a new sender never mints above `GEN_MAX`. One that would has to leave
-  the call and join again, which gives it a fresh peer ID and key state. It is tested with a
-  lowered constant.
+- **Ceiling at the sender:** a new sender never mints above `GEN_MAX`. One that would leaves the
+  call and joins again by itself, which gives it a fresh peer ID and key state, and records
+  `call_key_gen_max`. It is tested with a lowered constant. With the jump cap, only roster
+  updates can bring a sender there: at least (`GEN_MAX` − `JUMP_TOTAL`) / 16 ≈ 65,280 of them in
+  one call.
+  - **No in-call reset.** A fresh baseline without leaving would need a fresh peer ID. The server
+    issues one only on a join after removal (`calls.go:295-297`), and a media-only reconnect
+    keeps the peer ID, so every receiver would refuse the restarted generations as older. Adding
+    one needs a server change, and is not proposed for a case only fabricated roster churn can
+    reach.
 
 **Residual risk:**
 
 - *P*'s own user (a bug or a compromised device) can make *P*'s media unreadable to a receiver
   until a jump or a reset. It could already do that by taking *P*'s seat.
 - With an old sender, a receiver that is ahead stays so until that sender passes `newest` or
-  either side rejoins.
+  either side rejoins. The same holds for a new sender once its jump cap is spent.
+- **Generation ceiling:** a server that fabricates about 65,000 roster updates in one call pushes
+  a sender to `GEN_MAX`. That sender then leaves and rejoins, a drop for its media. The server
+  can already deny media, and every one of those updates costs it a rotation at every client.
 - A device that rejoins the same call starts with no baseline, as today. The relay could hand it
-  an older key that was sealed to the same device earlier in the call. That is unchanged by this
-  design and falls under the §7 accepted risk: the relay controls delivery.
+  an older key that was sealed to the same device earlier in the call. Q10 asks whether to keep
+  a generation floor across rejoins.
 - Old receivers do not enforce any of this until they update.
 
 ### 1.6 The 16-slot ring
@@ -627,7 +662,7 @@ Frames sent between *S* and *I_r* − *m_r* fail, whichever order those two come
 - **Failed key** (seal refused, three failed tries, or a lost signal): *r* drops *s*'s frames until
   its stall recovery fetches the key: within `RECOVERY_MAX` = 4.5 s of the first failed frame when
   the relay adds no delay, plus 2*d* with a relay delay *d* each way, and unbounded if the relay
-  withholds it (§1.2 receiver step 4). Recovery hellos repeat every 5 s while the stall lasts.
+  withholds it (§1.2 receiver step 4). Recovery hellos repeat from every 5 s, with backoff (§5.7).
 - **Audio:** Opus frames stand alone. Audio comes back on the first frame after the install, and
   the jitter buffer conceals the gap.
 - **Video:** a dropped frame breaks the decoder's reference chain. Video comes back at the next
@@ -1024,12 +1059,17 @@ only, and no Android assertion uses a different event.
    - **Ahead:** a receiver holding a key above the sender's generation sends `have`. The sender
      jumps once, by at most 256 generations, and the receiver installs the jump key and its frames
      open. Forged `have` values cause at most one jump per 15 s. An old sender ignores `have`.
+   - **Jump cap:** forged `have` values, one every 15 s over a simulated 24 h, add at most
+     `JUMP_TOTAL` generations at the sender. After the cap, a hello with `have` mints nothing and
+     records `call_key_jump_capped`, and a receiver still ahead opens frames again once the
+     sender's rotations pass its `newest`. A rejoin resets the count with the generation.
    - **Reset:** only a new peer ID resets a baseline. After any number of hellos, an older key
      from the same peer ID is still refused.
    - A refused key writes no slot and changes no `newest`, `named` or budget. It sends no ack and
      no ask, and records `call_key_refused`.
-   - A sender at `GEN_MAX` (constant lowered in the test) leaves and joins again instead of
-     minting above it.
+   - A sender at `GEN_MAX` (constant lowered in the test) leaves and joins again by itself instead
+     of minting above it, records `call_key_gen_max`, and every receiver opens its frames under
+     the new peer ID.
 7. **Acks are harmless (§1.4).**
    - Forged, duplicate, stale, future-generation and out-of-order acks, acks from a peer whose
      record lacks `"rot2"`, and acks that name a superseded or unknown device never cause a mint,
@@ -1125,8 +1165,9 @@ only, and no Android assertion uses a different event.
    - An old receiver, or one whose resends are all dropped: it gets the key through stall
      recovery, within `RECOVERY_MAX` (4.5 s) of its first failed frame with no injected relay
      delay, and within `RECOVERY_MAX` + 2*d* with an injected delay *d* each way.
-   - A relay that drops every hello and key: the receiver keeps sending recovery hellos every
-     5 s and records `call_key_stalled`. The test asserts no bound, as §1.2 states.
+   - A relay that drops every hello and key: the receiver sends recovery hellos with the §5.7
+     backoff, stops after `HELLO_UNANSWERED` unanswered ones, and records `call_key_stalled`. The
+     test asserts no recovery bound, as §1.2 states.
 4. **No ack ever arrives.**
    - The relay drops every ack. The sender:
      - switches when the batch closes, not later;
@@ -1220,8 +1261,33 @@ In `2026-11-22-e2ee-design.md` §7, the following must change when this is built
 - the departure barrier: state §1.3's guarantee and its Δ_n + (B − A) bound, not "no frame after
   the departure";
 - the `ack` message and its identity, `caps` and `have` in the hello, receiver stall recovery
-  with `RECOVERY_MAX`, and §1.9's roster binding;
+  for key-mismatch stalls with `RECOVERY_MAX` and the §5.7 limits, the `JUMP_TOTAL` cap, and
+  §1.9's roster binding;
 - the livekit-android version.
+
+### 5.7 Recovery hello limits
+
+Required in both PRs. The values are proposals that each PR confirms in its tests.
+
+- **Call-wide limit:** at most `HELLO_CALL_MAX` = 4 recovery hellos in any 5 s across all
+  senders, so many stalled senders at once cannot flood the relay or the senders' seals.
+  Stalled senders share the limit in turn, oldest stall first.
+- **Backoff:** per sender, the interval doubles from `HELLO_EVERY` = 5 s after each unanswered
+  hello, up to 40 s. A hello is answered when a key from that sender opens, whether §1.5 accepts
+  it or refuses it, so the Behind case (§1.5) still earns its budget.
+- **Stop:** after `HELLO_UNANSWERED` = 6 unanswered hellos to a sender, the receiver stops and
+  records `call_key_stalled`. It starts again, with the interval reset, on the next roster update
+  or when that sender's frames open again and later stall.
+- **Tests:**
+  - **Several stalls at once:** five senders' keys dropped together. The hellos never exceed
+    the call-wide limit, every sender gets one within 10 s, and each receiver recovers once its
+    keys are delivered.
+  - **Decode failure without a key mismatch:** every frame opens but the decoder outputs
+    nothing (a corrupted payload under the right key), and separately audio that is all
+    concealment. No recovery hello is sent, no budget is earned, and `call_media_stalled` is
+    recorded, not `call_key_stalled`.
+  - **Backoff and stop:** with every key dropped, hellos go out at 5, 10, 20, 40 and 40 s
+    intervals and stop after the sixth. A roster update restarts them.
 
 ## 6. Open questions for the owner
 
@@ -1244,7 +1310,8 @@ In `2026-11-22-e2ee-design.md` §7, the following must change when this is built
    - an audio gap p95 of at most 300 ms on a fast receiver and 800 ms on a slow one;
    - a video gap p95 of at most 1 s fast and 2.5 s slow;
    - a send barrier with B − A p99 of at most 50 ms on web (zero on Android);
-   - recovery after a lost key within `RECOVERY_MAX` = 4.5 s at p95, with no added relay delay.
+   - recovery from a key-mismatch stall (§1.2) within `RECOVERY_MAX` = 4.5 s at p95, with no
+     added relay delay. Decode stalls are not targeted.
 
    All are measured as in §2.2. Δ_n is reported, not targeted: the client cannot change it.
 6. **Keep rotating when someone joins?** **Recommended: yes.** Without it, a newcomer who gets the
@@ -1256,7 +1323,8 @@ In `2026-11-22-e2ee-design.md` §7, the following must change when this is built
    slots and acks) is worth its complexity.
 8. **Generation acceptance values (§1.5)?** **Recommended:** `GEN_MAX` = 2^20,
    `BUDGET_START` = 4, 1 rotation of budget per join or leave, 8 per recovery hello, jumps of at
-   most 256 generations, at most once every 15 s.
+   most 256 generations, at most once every 15 s, and at most `JUMP_TOTAL` = 4096 generations of
+   jumps per sender per call.
    - More budget per hello makes recovery after an outage faster, and lets a sender's own user
      push its generation forward faster.
    - Less budget makes an honest receiver that missed roster updates wait for more hellos.
@@ -1266,3 +1334,12 @@ In `2026-11-22-e2ee-design.md` §7, the following must change when this is built
    roster epoch. A relay-stamped roster version would add nothing, because the relay is also the
    source of the roster. Δ_n, the server's removal-to-notification delay, stays as it is and is
    measured (§2.2).
+10. **Keep a generation floor across a rejoin of the same call (§1.5)?** A device that leaves and
+    rejoins has no baseline, so the relay could hand it an older key that was sealed to it
+    earlier in the call. **Recommended: accept it for now.** The replayed key is one the device
+    already held, so it learns nothing new. Its only effect is a key-mismatch stall, which stall
+    recovery ends, and which the relay can already cause by dropping keys. The floor is cheap if
+    wanted: one integer per sender peer ID (the newest accepted generation) in local storage
+    keyed by `call_id`, written on each accepted key, deleted when the call ends, and checked on
+    rejoin. Its cost is a new ahead case: a sender that restarted its key state under the same
+    peer ID while the device was away is refused until a `have` jump, within `JUMP_TOTAL`.
