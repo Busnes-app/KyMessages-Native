@@ -94,6 +94,12 @@ type Store interface {
 	Close() error
 }
 
+// E2EEDeviceRef identifies one device belonging to a user.
+type E2EEDeviceRef struct {
+	UserID   string
+	DeviceID string
+}
+
 // E2EEStore is the end-to-end encryption key server: public device keys, claim-once one-time
 // keys and the to-device mailbox. It holds no private key and no plaintext.
 type E2EEStore interface {
@@ -101,6 +107,9 @@ type E2EEStore interface {
 	// when the device exists with other keys or in another tenant.
 	UpsertDevice(ctx context.Context, d *E2EEDevice) error
 	GetDevice(ctx context.Context, userID, deviceID string) (*E2EEDevice, error)
+	// GetDevices loads the named devices belonging to tenantID in a single query; unknown or
+	// cross-tenant devices are omitted.
+	GetDevices(ctx context.Context, tenantID string, refs []E2EEDeviceRef) (map[E2EEDeviceRef]*E2EEDevice, error)
 	// ListDevices returns userIDs' devices in tenantID only.
 	ListDevices(ctx context.Context, tenantID string, userIDs []string) ([]E2EEDevice, error)
 	// DeleteDevice removes the device with its one-time keys and mail. ErrNotFound if absent.
@@ -534,6 +543,12 @@ type AgentStore interface {
 }
 
 // ChatStore handles multi-tenant native KyMessages tenants, rooms, messages and reactions.
+// TenantUser pairs a tenant ID with a user ID for cross-tenant batched membership reads.
+type TenantUser struct {
+	TenantID string
+	UserID   string
+}
+
 type ChatStore interface {
 	QueueOwnedCallSeatRemoval(ctx context.Context, cs *CallSession, seat CallSeat) error
 	RecoverCallSession(ctx context.Context, lease CallLease) (*CallSession, error)
@@ -575,8 +590,24 @@ type ChatStore interface {
 	GetRoom(ctx context.Context, tenantID, roomID string) (*Room, error)
 	ListUserRooms(ctx context.Context, tenantID, userID string) ([]*RoomSummary, error)
 	ListUserRoomIDs(ctx context.Context, tenantID, userID string) ([]string, error)
+	// ListUserRoomGens returns the user's current rooms and each room's membership_gen from the primary.
+	ListUserRoomGens(ctx context.Context, tenantID, userID string) (map[string]int64, error)
+	// BatchListUserRoomGens returns room_id -> membership_gen per user in userIDs from the primary.
+	BatchListUserRoomGens(ctx context.Context, tenantID string, userIDs []string) (map[string]map[string]int64, error)
+	// BatchListTenantUserRoomGens returns room_id -> membership_gen per normalized (TenantID, UserID)
+	// pair from the primary, merging users across tenants into chunked queries.
+	BatchListTenantUserRoomGens(ctx context.Context, users []TenantUser) (map[TenantUser]map[string]int64, error)
+	// GetRoomMembershipGen reads the room's current membership_gen directly from the primary.
+	// Returns ErrNotFound if the room does not exist.
+	GetRoomMembershipGen(ctx context.Context, roomID string) (int64, error)
+	// VerifyRoomMembers reads the room's current membership_gen and which of userIDs are live
+	// members in a single primary query. Returns ErrNotFound if the room does not exist.
+	VerifyRoomMembers(ctx context.Context, tenantID, roomID string, userIDs []string) (int64, map[string]bool, error)
 	// SharesRoom reports whether users a and b are both members of some room of tenantID.
 	SharesRoom(ctx context.Context, tenantID, a, b string) (bool, error)
+	// SharesRoomWithUsers reports which users in otherUserIDs share at least one room of
+	// tenantID with userID.
+	SharesRoomWithUsers(ctx context.Context, tenantID, userID string, otherUserIDs []string) (map[string]bool, error)
 	UpdateRoom(ctx context.Context, tenantID, roomID, name, topic string) (*Room, error)
 	CloseRoom(ctx context.Context, tenantID, roomID string) (*Room, error)
 
@@ -591,13 +622,16 @@ type ChatStore interface {
 	RemoveRoomMemberWithBots(ctx context.Context, tenantID, roomID, userID string) ([]RoomDeparture, error)
 	GetRoomMember(ctx context.Context, tenantID, roomID, userID string) (*RoomMember, error)
 	ListRoomMembers(ctx context.Context, tenantID, roomID string) ([]*RoomMember, error)
-	UpdateReadCursor(ctx context.Context, tenantID, roomID, userID string, seq int64) (int64, error)
+	ResolveDMRoomPeerNames(ctx context.Context, tenantID, selfID string, roomIDs []string) (map[string]string, error)
+	UpdateReadCursor(ctx context.Context, tenantID, roomID, userID string, seq int64) (int64, bool, error)
 	UpdateRoomNotifyMode(ctx context.Context, tenantID, roomID, userID, mode string) error
 
 	// Web Push Subscriptions
 	UpsertPushSubscription(ctx context.Context, sessionHash string, sub *PushSubscription, maxPerUser int) (*PushSubscription, error)
 	ListPushSubscriptions(ctx context.Context, tenantID, userID string) ([]*PushSubscription, error)
 	ListPushRecipients(ctx context.Context, tenantID, roomID string, userIDs []string) ([]*PushSubscription, error)
+	ListRoomPushTargets(ctx context.Context, tenantID, roomID, excludeUserID string) (*RoomPushTargets, error)
+	HasPushSubscriptions(ctx context.Context) (bool, error)
 	DeletePushSubscriptionByEndpoint(ctx context.Context, tenantID, userID, endpoint string) error
 	DeletePushSubscriptionByID(ctx context.Context, tenantID, userID, id string) error
 	DeletePushSubscriptionInternal(ctx context.Context, id string) error
@@ -708,6 +742,9 @@ type ChatStore interface {
 	// CreateOwnedCallSession atomically creates the call and admits its first seat.
 	CreateOwnedCallSession(ctx context.Context, cs *CallSession, seat CallSeat) error
 	GetActiveCallSession(ctx context.Context, tenantID, roomID string) (*CallSession, error)
+	// ListActiveCallRoomIDs returns the subset of roomIDs in tenantID that currently have an
+	// active (ended_at IS NULL) call session.
+	ListActiveCallRoomIDs(ctx context.Context, tenantID string, roomIDs []string) ([]string, error)
 	UpdateCallSession(ctx context.Context, cs *CallSession) error
 	EndCallSession(ctx context.Context, tenantID, callID string, endedAt int64) error
 

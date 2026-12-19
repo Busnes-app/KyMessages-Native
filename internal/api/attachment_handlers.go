@@ -40,7 +40,7 @@ func attachmentUploadDeadline(maxBytes int64) time.Duration {
 }
 
 // A file and its thumbnail are two uploads, so ten photos are twenty.
-var chatLimitUploads = chatLimit{"chat-uploads:", 60}
+var chatLimitUploads = chatLimit{scope: "chat-uploads:", perMinute: 60}
 
 func (s *Server) maxUploadBytes() int64 {
 	if s.config != nil && s.config.Attachments.MaxUploadBytes > 0 {

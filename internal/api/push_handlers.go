@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -18,8 +19,15 @@ import (
 )
 
 const (
-	maxPushSubsPerUser = 20
+	maxPushSubsPerUser  = 20
+	pushFanoutWorkers   = 16
+	pushFanoutQueueSize = 4096
 )
+
+type pushFanoutTask struct {
+	ctx context.Context
+	fn  func(context.Context)
+}
 
 type registerPushRequest struct {
 	Endpoint string `json:"endpoint"`
@@ -221,19 +229,63 @@ func (s *Server) handleUpdateRoomNotifications(w http.ResponseWriter, r *http.Re
 	})
 }
 
-// pushAsync runs a push fan-out off the request path. It is counted as detached so shutdown
-// waits for it before closing the dispatcher.
+// pushAsync runs a push fan-out off the request path on a bounded worker pool. It is counted
+// as detached so shutdown waits for queued fan-out work before closing the dispatcher.
 func (s *Server) pushAsync(ctx context.Context, fan func(context.Context)) {
 	if s.push == nil {
 		return
 	}
+	s.pushPoolMu.Lock()
+	if s.pushPoolClosed {
+		s.pushPoolMu.Unlock()
+		return
+	}
+	if !s.pushPoolStarted {
+		s.pushPoolStarted = true
+		s.pushPoolCh = make(chan pushFanoutTask, pushFanoutQueueSize)
+		for range pushFanoutWorkers {
+			s.pushPoolWG.Add(1)
+			go s.pushFanoutWorker()
+		}
+	}
+	ch := s.pushPoolCh
 	s.detached.add()
-	go func() {
-		defer s.detached.done()
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		defer cancel()
-		fan(ctx)
-	}()
+	select {
+	case ch <- pushFanoutTask{ctx: context.WithoutCancel(ctx), fn: fan}:
+		s.pushPoolMu.Unlock()
+	default:
+		s.pushPoolMu.Unlock()
+		s.detached.done()
+		log.Printf("[PUSH] fanout queue full: dropping async push fanout")
+	}
+}
+
+func (s *Server) pushFanoutWorker() {
+	defer s.pushPoolWG.Done()
+	for task := range s.pushPoolCh {
+		func() {
+			defer s.detached.done()
+			tctx, cancel := context.WithTimeout(task.ctx, 30*time.Second)
+			defer cancel()
+			task.fn(tctx)
+		}()
+	}
+}
+
+func (s *Server) stopPushFanout() {
+	s.pushPoolMu.Lock()
+	if s.pushPoolClosed {
+		s.pushPoolMu.Unlock()
+		return
+	}
+	s.pushPoolClosed = true
+	started := s.pushPoolStarted
+	ch := s.pushPoolCh
+	s.pushPoolMu.Unlock()
+	if started {
+		close(ch)
+		s.pushPoolWG.Wait()
+	}
 }
 
 // dispatchMessagePush fans out encrypted Web Push alerts for a newly created message,
@@ -242,16 +294,15 @@ func (s *Server) dispatchMessagePush(ctx context.Context, tenantID, roomID strin
 	if s.push == nil || msg == nil || s.store == nil {
 		return
 	}
+	if hasSubs, err := s.store.Chat().HasPushSubscriptions(ctx); err != nil || !hasSubs {
+		return
+	}
 	// M11: the same org-serving check as every other way in (pending revocation, directory).
 	if ok, err := s.isTenantActive(ctx, tenantID); err != nil || !ok {
 		return
 	}
-	room, err := s.store.Chat().GetRoom(ctx, tenantID, roomID)
-	if err != nil {
-		return
-	}
-	members, err := s.store.Chat().ListRoomMembers(ctx, tenantID, roomID)
-	if err != nil || len(members) == 0 {
+	res, err := s.store.Chat().ListRoomPushTargets(ctx, tenantID, roomID, msg.SenderID)
+	if err != nil || res == nil || len(res.Targets) == 0 {
 		return
 	}
 
@@ -259,48 +310,23 @@ func (s *Server) dispatchMessagePush(ctx context.Context, tenantID, roomID strin
 	hasAtSign := isPlain && strings.Contains(msg.Body, "@")
 	broadcastMention := hasAtSign && (bodyHasMention(msg.Body, "all") || bodyHasMention(msg.Body, "here") || bodyHasMention(msg.Body, "channel"))
 
-	var recipientIDs []string
-	var checkMentionMembers []*store.RoomMember
-	for _, m := range members {
-		if m.UserID == msg.SenderID || m.Role == store.RoomRoleBot {
-			continue
-		}
-		switch m.NotifyMode {
+	payload := messagePushPayload(&res.Room, msg.SenderName)
+
+	dropped := 0
+	total := 0
+	for _, target := range res.Targets {
+		switch target.NotifyMode {
 		case store.NotifyModeMute:
 			continue
 		case store.NotifyModeMentions:
-			if room.Kind == store.RoomKindDM || broadcastMention {
-				recipientIDs = append(recipientIDs, m.UserID)
-			} else if hasAtSign {
-				checkMentionMembers = append(checkMentionMembers, m)
+			if res.Room.Kind != store.RoomKindDM && !broadcastMention {
+				if !hasAtSign || !bodyHasMention(msg.Body, target.Username) {
+					continue
+				}
 			}
-		default: // "all" or unset
-			recipientIDs = append(recipientIDs, m.UserID)
 		}
-	}
-
-	for _, m := range checkMentionMembers {
-		u, err := s.store.Users().GetUserByID(ctx, m.UserID)
-		if err != nil || u == nil || u.Status != "active" {
-			continue
-		}
-		if bodyHasMention(msg.Body, u.Username) {
-			recipientIDs = append(recipientIDs, m.UserID)
-		}
-	}
-	if len(recipientIDs) == 0 {
-		return
-	}
-
-	subs, err := s.store.Chat().ListPushRecipients(ctx, tenantID, roomID, recipientIDs)
-	if err != nil || len(subs) == 0 {
-		return
-	}
-
-	payload := messagePushPayload(room, msg.SenderName)
-
-	dropped := 0
-	for _, sub := range subs {
+		total++
+		sub := target.Subscription
 		if !s.push.Enqueue(push.Job{
 			Subscription: push.Subscription{
 				ID:         sub.ID,
@@ -317,7 +343,7 @@ func (s *Server) dispatchMessagePush(ctx context.Context, tenantID, roomID strin
 		}
 	}
 	if dropped > 0 {
-		log.Printf("[PUSH] queue full: dropped %d of %d message notifications in room %s", dropped, len(subs), roomID)
+		log.Printf("[PUSH] queue full: dropped %d of %d message notifications in room %s", dropped, total, roomID)
 	}
 }
 
@@ -348,39 +374,28 @@ func (s *Server) dispatchCallPush(ctx context.Context, tenantID, roomID, starter
 	if s.push == nil || s.store == nil {
 		return
 	}
+	if hasSubs, err := s.store.Chat().HasPushSubscriptions(ctx); err != nil || !hasSubs {
+		return
+	}
 	// M11: the same org-serving check as every other way in (pending revocation, directory).
 	if ok, err := s.isTenantActive(ctx, tenantID); err != nil || !ok {
 		return
 	}
-	room, err := s.store.Chat().GetRoom(ctx, tenantID, roomID)
-	if err != nil {
-		return
-	}
-	members, err := s.store.Chat().ListRoomMembers(ctx, tenantID, roomID)
-	if err != nil || len(members) == 0 {
+	res, err := s.store.Chat().ListRoomPushTargets(ctx, tenantID, roomID, starterUserID)
+	if err != nil || res == nil || len(res.Targets) == 0 {
 		return
 	}
 
-	var recipientIDs []string
-	for _, m := range members {
-		if m.UserID == starterUserID || m.Role == store.RoomRoleBot || m.NotifyMode == store.NotifyModeMute {
-			continue
-		}
-		recipientIDs = append(recipientIDs, m.UserID)
-	}
-	if len(recipientIDs) == 0 {
-		return
-	}
-
-	subs, err := s.store.Chat().ListPushRecipients(ctx, tenantID, roomID, recipientIDs)
-	if err != nil || len(subs) == 0 {
-		return
-	}
-
-	payload := callPushPayload(room, starterName)
+	payload := callPushPayload(&res.Room, starterName)
 
 	dropped := 0
-	for _, sub := range subs {
+	total := 0
+	for _, target := range res.Targets {
+		if target.NotifyMode == store.NotifyModeMute {
+			continue
+		}
+		total++
+		sub := target.Subscription
 		if !s.push.Enqueue(push.Job{
 			Subscription: push.Subscription{
 				ID:         sub.ID,
@@ -398,7 +413,7 @@ func (s *Server) dispatchCallPush(ctx context.Context, tenantID, roomID, starter
 		}
 	}
 	if dropped > 0 {
-		log.Printf("[PUSH] queue full: dropped %d of %d call notifications in room %s", dropped, len(subs), roomID)
+		log.Printf("[PUSH] queue full: dropped %d of %d call notifications in room %s", dropped, total, roomID)
 	}
 }
 
@@ -476,11 +491,37 @@ func initPushDispatcher(cfg *config.Config, st store.Store) *push.Dispatcher {
 	})
 	var onGone, onSent func(context.Context, string)
 	if st != nil {
+		const touchInterval = time.Hour
+		const touchCacheCap = 16384
+		var touchMu sync.Mutex
+		lastTouched := make(map[string]time.Time)
+
 		onGone = func(ctx context.Context, subID string) {
+			touchMu.Lock()
+			delete(lastTouched, subID)
+			touchMu.Unlock()
 			_ = st.Chat().DeletePushSubscriptionInternal(ctx, subID)
 		}
 		onSent = func(ctx context.Context, subID string) {
-			_ = st.Chat().TouchPushSubscription(ctx, subID, time.Now().UTC().UnixMilli())
+			now := time.Now().UTC()
+			touchMu.Lock()
+			if prev, ok := lastTouched[subID]; ok && now.Sub(prev) < touchInterval {
+				touchMu.Unlock()
+				return
+			}
+			if len(lastTouched) >= touchCacheCap {
+				for k, v := range lastTouched {
+					if now.Sub(v) >= touchInterval {
+						delete(lastTouched, k)
+					}
+				}
+				if len(lastTouched) >= touchCacheCap {
+					clear(lastTouched)
+				}
+			}
+			lastTouched[subID] = now
+			touchMu.Unlock()
+			_ = st.Chat().TouchPushSubscription(ctx, subID, now.UnixMilli())
 		}
 	}
 	return push.NewDispatcher(sender, onGone, onSent)

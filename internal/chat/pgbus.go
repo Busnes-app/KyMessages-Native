@@ -17,8 +17,8 @@ const (
 	NumPGShards = 16
 	// UserBusChannel carries targeted user control events (auth.revoked, read.sync, membership).
 	UserBusChannel = "km_user_bus"
-	// MaxNotifyBytes keeps every pg_notify payload well below PostgreSQL's 8000-byte limit.
-	MaxNotifyBytes = 4096
+	// MaxNotifyBytes keeps every pg_notify payload below PostgreSQL's 8000-byte limit.
+	MaxNotifyBytes = 7600
 )
 
 // Notifier emits PostgreSQL NOTIFY statements (satisfied by store.Store).
@@ -39,10 +39,15 @@ type PostgresBus struct {
 	dsn           string
 	notifier      Notifier
 	callFragments bool
+	onReconnect   func()
 
 	readyOnce sync.Once
 	ready     chan struct{}
 }
+
+// SetReconnectHandler registers a callback invoked after LISTEN re-subscribes following a
+// disconnect, so the hub can resync room memberships missed while disconnected.
+func (b *PostgresBus) SetReconnectHandler(fn func()) { b.onReconnect = fn }
 
 func NewPostgresBus(dsn string, notifier Notifier) *PostgresBus {
 	return &PostgresBus{
@@ -79,11 +84,12 @@ func encodeNotifyPayload(ev Event) (string, error) {
 		data["id"] = msg.ID
 	}
 	slim := Event{
-		Type:   ev.Type,
-		RoomID: ev.RoomID,
-		Seq:    ev.Seq,
-		UserID: ev.UserID,
-		Data:   MustMarshalData(data),
+		MembershipGen: ev.MembershipGen,
+		Type:          ev.Type,
+		RoomID:        ev.RoomID,
+		Seq:           ev.Seq,
+		UserID:        ev.UserID,
+		Data:          MustMarshalData(data),
 	}
 	b, err = json.Marshal(slim)
 	if err != nil {
@@ -131,11 +137,13 @@ func (b *PostgresBus) Run(ctx context.Context, onEvent func(Event)) error {
 	backoff := 200 * time.Millisecond
 	const maxBackoff = 5 * time.Second
 
+	connectedOnce := false
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		err := b.listenOnce(ctx, onEvent)
+		err := b.listenOnce(ctx, onEvent, connectedOnce)
+		connectedOnce = true
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -149,7 +157,7 @@ func (b *PostgresBus) Run(ctx context.Context, onEvent func(Event)) error {
 	}
 }
 
-func (b *PostgresBus) listenOnce(ctx context.Context, onEvent func(Event)) error {
+func (b *PostgresBus) listenOnce(ctx context.Context, onEvent func(Event), isReconnect bool) error {
 	conn, err := pgx.Connect(ctx, b.dsn)
 	if err != nil {
 		return fmt.Errorf("connect: %w", err)
@@ -169,6 +177,9 @@ func (b *PostgresBus) listenOnce(ctx context.Context, onEvent func(Event)) error
 		return fmt.Errorf("listen user bus: %w", err)
 	}
 	b.readyOnce.Do(func() { close(b.ready) })
+	if isReconnect && b.onReconnect != nil {
+		b.onReconnect()
+	}
 
 	var calls callNotifyDecoder
 	for {

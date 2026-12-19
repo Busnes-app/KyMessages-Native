@@ -687,3 +687,274 @@ func TestPushTitlesNameNoRoom(t *testing.T) {
 		t.Fatalf("titles = %q, %q", msg.Title, call.Title)
 	}
 }
+
+func TestPushFanoutTenantActiveAndUserFilters(t *testing.T) {
+	t.Parallel()
+
+	newMultiPushEnv := func(t *testing.T, orgID string, admit bool) (*api.Server, store.Store, *httptest.Server, chan string) {
+		t.Helper()
+		ctx := context.Background()
+		st := openTestStore(t, testdb.Config(t))
+		cfg := &config.Config{
+			Server:   config.ServerConfig{AppName: "KyMessages", AppURL: "https://chat.example.com"},
+			Database: config.DatabaseConfig{DataDir: t.TempDir()},
+			Security: config.SecurityConfig{SessionTTL: 24 * time.Hour, SessionIdleTTL: 8 * time.Hour, SessionSecret: "0123456789abcdef0123456789abcdef", CookieSecure: true},
+			Tenancy:  config.TenancyConfig{Mode: config.TenancyMulti, StaffOrgID: testStaffOrg},
+		}
+		if err := api.EnsureTenancyMode(ctx, st, cfg.Tenancy); err != nil {
+			t.Fatal(err)
+		}
+		if admit {
+			admitOrg(t, st, orgID)
+		} else {
+			if _, err := st.Chat().EnsureTenant(ctx, orgID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		srv := api.NewServer(cfg, st)
+		t.Cleanup(func() { srv.CloseChat(); srv.WaitDetached() })
+
+		gotPaths := make(chan string, 32)
+		fakePush := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPaths <- r.URL.Path
+			w.WriteHeader(http.StatusCreated)
+		}))
+		t.Cleanup(fakePush.Close)
+		attachTestPushDispatcher(t, srv, st, fakePush)
+		return srv, st, fakePush, gotPaths
+	}
+
+	registerSub := func(t *testing.T, st store.Store, orgID, uid, baseURL, suffix string) {
+		t.Helper()
+		ctx := context.Background()
+		p256dh, auth := newTestPushKeys(t)
+		hash := "sess_pf_" + uid + "_" + suffix
+		owner, err := st.Users().GetUserByID(ctx, uid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Sessions().CreateSession(ctx, &store.Session{
+			TokenHash: hash, UserID: uid, CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour),
+		}, owner.PasswordHash); err != nil {
+			t.Fatalf("CreateSession(%s): %v", suffix, err)
+		}
+		if _, err := st.Chat().UpsertPushSubscription(ctx, hash, &store.PushSubscription{
+			TenantID:   orgID,
+			UserID:     uid,
+			Endpoint:   baseURL + "/push/" + suffix,
+			P256DH:     p256dh,
+			AuthSecret: auth,
+		}, 10); err != nil {
+			t.Fatalf("UpsertPushSubscription(%s): %v", suffix, err)
+		}
+	}
+
+	expectZeroPushes := func(t *testing.T, ch <-chan string, label string) {
+		t.Helper()
+		select {
+		case got := <-ch:
+			t.Fatalf("%s: expected 0 pushes, got %q", label, got)
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+
+	expectOnePush := func(t *testing.T, ch <-chan string, wantPath, label string) {
+		t.Helper()
+		select {
+		case got := <-ch:
+			if got != wantPath {
+				t.Fatalf("%s: got push %q, want %q", label, got, wantPath)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("%s: timed out waiting for push %q", label, wantPath)
+		}
+		expectZeroPushes(t, ch, label+" extra")
+	}
+
+	t.Run("suspended_org_sends_zero_pushes", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		const orgID = "00000000-0000-4000-8000-00000000a101"
+		srv, st, fakePush, gotPaths := newMultiPushEnv(t, orgID, true)
+
+		sender, _ := createOrgUser(t, st, "u_ps_s1", "pss1", "user", orgID)
+		target, _ := createOrgUser(t, st, "u_ps_t1", "pst1", "user", orgID)
+		rm := &store.Room{TenantID: orgID, Kind: store.RoomKindChannel, Name: "susp-push", CreatedBy: sender.ID}
+		if err := st.Chat().CreateRoom(ctx, rm, []string{sender.ID, target.ID}); err != nil {
+			t.Fatal(err)
+		}
+		registerSub(t, st, orgID, target.ID, fakePush.URL, "target")
+
+		// Active org baseline: both message push and call push deliver.
+		api.DispatchMessagePushForTest(srv, ctx, orgID, rm.ID, &store.Message{
+			ID: "m1", RoomID: rm.ID, SenderID: sender.ID, SenderName: "Sender", Encoding: store.MessageEncodingE2EERoomV1,
+		})
+		expectOnePush(t, gotPaths, "/push/target", "active message push")
+
+		api.DispatchCallPushForTest(srv, ctx, orgID, rm.ID, sender.ID, "Sender")
+		expectOnePush(t, gotPaths, "/push/target", "active call push")
+
+		// Suspend the org -> 0 pushes for both message and call dispatch.
+		if _, err := st.Chat().ApplyTenantLifecycle(ctx, orgID, store.TenantStatusSuspended, 2); err != nil {
+			t.Fatal(err)
+		}
+		api.DispatchMessagePushForTest(srv, ctx, orgID, rm.ID, &store.Message{
+			ID: "m2", RoomID: rm.ID, SenderID: sender.ID, SenderName: "Sender", Encoding: store.MessageEncodingE2EERoomV1,
+		})
+		expectZeroPushes(t, gotPaths, "suspended org message push")
+
+		api.DispatchCallPushForTest(srv, ctx, orgID, rm.ID, sender.ID, "Sender")
+		expectZeroPushes(t, gotPaths, "suspended org call push")
+	})
+
+	t.Run("pending_revocation_and_unready_org_send_zero_pushes", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		const pendingOrg = "00000000-0000-4000-8000-00000000a102"
+		srv, st, fakePush, gotPaths := newMultiPushEnv(t, pendingOrg, true)
+
+		sender, _ := createOrgUser(t, st, "u_pp_s1", "pps1", "user", pendingOrg)
+		target, _ := createOrgUser(t, st, "u_pp_t1", "ppt1", "user", pendingOrg)
+		rm := &store.Room{TenantID: pendingOrg, Kind: store.RoomKindChannel, Name: "pend-push", CreatedBy: sender.ID}
+		if err := st.Chat().CreateRoom(ctx, rm, []string{sender.ID, target.ID}); err != nil {
+			t.Fatal(err)
+		}
+		registerSub(t, st, pendingOrg, target.ID, fakePush.URL, "pend-target")
+
+		// Queue pending revocation and flip raw tenant status back to active.
+		if err := st.Chat().ApplyTenantDirectory(ctx, store.TenantDirectoryEntry{
+			TenantID: pendingOrg, Status: store.TenantStatusSuspended, Enabled: true, Valid: true, Revision: 11,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Chat().SetTenantStatus(ctx, pendingOrg, store.TenantStatusActive); err != nil {
+			t.Fatal(err)
+		}
+		if pending, err := st.Chat().PendingTenantRevocations(ctx); err != nil || len(pending) == 0 {
+			t.Fatalf("setup pending revocations = (%v, %v)", pending, err)
+		}
+
+		api.DispatchMessagePushForTest(srv, ctx, pendingOrg, rm.ID, &store.Message{
+			ID: "m_pend", RoomID: rm.ID, SenderID: sender.ID, SenderName: "Sender", Encoding: store.MessageEncodingE2EERoomV1,
+		})
+		expectZeroPushes(t, gotPaths, "pending revocation message push")
+
+		api.DispatchCallPushForTest(srv, ctx, pendingOrg, rm.ID, sender.ID, "Sender")
+		expectZeroPushes(t, gotPaths, "pending revocation call push")
+
+		// Unready org: admit at rev=1 to register push subscription, then advance lifecycle_revision
+		// while keeping raw status=active and no pending revocation so ONLY !DirectoryReady gates it.
+		const unreadyOrg = "00000000-0000-4000-8000-00000000a103"
+		srv2, st2, fakePush2, gotPaths2 := newMultiPushEnv(t, unreadyOrg, true)
+		uSender, _ := createOrgUser(t, st2, "u_pu_s1", "pus1", "user", unreadyOrg)
+		uTarget, _ := createOrgUser(t, st2, "u_pu_t1", "put1", "user", unreadyOrg)
+		rm2 := &store.Room{TenantID: unreadyOrg, Kind: store.RoomKindChannel, Name: "unready-push", CreatedBy: uSender.ID}
+		if err := st2.Chat().CreateRoom(ctx, rm2, []string{uSender.ID, uTarget.ID}); err != nil {
+			t.Fatal(err)
+		}
+		registerSub(t, st2, unreadyOrg, uTarget.ID, fakePush2.URL, "unready-target")
+		if _, err := st2.Chat().ApplyTenantLifecycle(ctx, unreadyOrg, store.TenantStatusActive, 50); err != nil {
+			t.Fatal(err)
+		}
+		if tn, err := st2.Chat().GetTenant(ctx, unreadyOrg); err != nil || tn.DirectoryReady {
+			t.Fatalf("setup unready org GetTenant = (%+v, %v), want DirectoryReady=false", tn, err)
+		}
+
+		api.DispatchMessagePushForTest(srv2, ctx, unreadyOrg, rm2.ID, &store.Message{
+			ID: "m_unready", RoomID: rm2.ID, SenderID: uSender.ID, SenderName: "Sender", Encoding: store.MessageEncodingE2EERoomV1,
+		})
+		expectZeroPushes(t, gotPaths2, "unready org message push")
+
+		api.DispatchCallPushForTest(srv2, ctx, unreadyOrg, rm2.ID, uSender.ID, "Sender")
+		expectZeroPushes(t, gotPaths2, "unready org call push")
+	})
+
+	t.Run("active_org_filters_bots_and_inactive_users_including_mentions", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		const orgID = "00000000-0000-4000-8000-00000000a104"
+		srv, st, fakePush, gotPaths := newMultiPushEnv(t, orgID, true)
+
+		sender, _ := createOrgUser(t, st, "u_pf_sender", "pfsender", "user", orgID)
+		activeUser, _ := createOrgUser(t, st, "u_pf_active", "pfactive", "user", orgID)
+		botUser, _ := createOrgUser(t, st, "u_pf_bot", "pfbot", "bot", orgID)
+		if err := st.Agents().CreateAgent(ctx, &store.Agent{
+			ID: "agt_pf_bot", UserID: botUser.ID, Username: botUser.Username,
+			OwnerUserID: sender.ID, TokenHash: crypto.SHA256Hex([]byte("pf-bot-tok")),
+			TokenState: store.AgentTokenActive, CreatedBy: sender.ID, CreatedAt: time.Now(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		inactiveUser, _ := createOrgUser(t, st, "u_pf_inactive", "pfinactive", "user", orgID)
+		disabledUser, _ := createOrgUser(t, st, "u_pf_disabled", "pfdisabled", "user", orgID)
+		deletedUser, _ := createOrgUser(t, st, "u_pf_deleted", "pfdeleted", "user", orgID)
+
+		rm := &store.Room{TenantID: orgID, Kind: store.RoomKindChannel, Name: "filter-push", CreatedBy: sender.ID}
+		if err := st.Chat().CreateRoom(ctx, rm, []string{
+			sender.ID, activeUser.ID, botUser.ID, inactiveUser.ID, disabledUser.ID, deletedUser.ID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Register push subscriptions for every non-sender member BEFORE deactivating users.
+		registerSub(t, st, orgID, activeUser.ID, fakePush.URL, "active")
+		registerSub(t, st, orgID, botUser.ID, fakePush.URL, "bot")
+		registerSub(t, st, orgID, inactiveUser.ID, fakePush.URL, "inactive")
+		registerSub(t, st, orgID, disabledUser.ID, fakePush.URL, "disabled")
+		registerSub(t, st, orgID, deletedUser.ID, fakePush.URL, "deleted")
+
+		// Put all recipients in mentions mode first to test mention filtering.
+		for _, uid := range []string{activeUser.ID, botUser.ID, inactiveUser.ID, disabledUser.ID, deletedUser.ID} {
+			if err := st.Chat().UpdateRoomNotifyMode(ctx, orgID, rm.ID, uid, store.NotifyModeMentions); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Mark inactive/disabled/deleted users without clearing push_subscriptions (defense in depth).
+		for _, pair := range []struct {
+			u      *store.User
+			status string
+		}{
+			{inactiveUser, "inactive"},
+			{disabledUser, "disabled"},
+			{deletedUser, "deleted"},
+		} {
+			pair.u.Status = pair.status
+			if err := st.Users().UpdateUser(ctx, pair.u); err != nil {
+				t.Fatalf("UpdateUser(%s): %v", pair.status, err)
+			}
+		}
+
+		// 1. Plaintext message mentioning ONLY bots & inactive/disabled/deleted users -> 0 pushes.
+		api.DispatchMessagePushForTest(srv, ctx, orgID, rm.ID, &store.Message{
+			ID: "m_only_bad", RoomID: rm.ID, SenderID: sender.ID, SenderName: "Sender",
+			Encoding: store.MessageEncodingPlainV1,
+			Body:     "hi @pfbot @pfinactive @pfdisabled @pfdeleted",
+		})
+		expectZeroPushes(t, gotPaths, "mention only bot/inactive users")
+
+		// 2. Plaintext message mentioning everyone including @pfactive -> ONLY active receives push.
+		api.DispatchMessagePushForTest(srv, ctx, orgID, rm.ID, &store.Message{
+			ID: "m_all_mentions", RoomID: rm.ID, SenderID: sender.ID, SenderName: "Sender",
+			Encoding: store.MessageEncodingPlainV1,
+			Body:     "hi @pfbot @pfinactive @pfdisabled @pfdeleted @pfactive",
+		})
+		expectOnePush(t, gotPaths, "/push/active", "mention active+bot+inactive")
+
+		// 3. Switch everyone to NotifyModeAll and send E2EE message + call push -> ONLY active receives each.
+		for _, uid := range []string{activeUser.ID, botUser.ID, inactiveUser.ID, disabledUser.ID, deletedUser.ID} {
+			if err := st.Chat().UpdateRoomNotifyMode(ctx, orgID, rm.ID, uid, store.NotifyModeAll); err != nil {
+				t.Fatal(err)
+			}
+		}
+		api.DispatchMessagePushForTest(srv, ctx, orgID, rm.ID, &store.Message{
+			ID: "m_e2ee", RoomID: rm.ID, SenderID: sender.ID, SenderName: "Sender",
+			Encoding: store.MessageEncodingE2EERoomV1,
+			Body:     testEnvelope("all-mode"),
+		})
+		expectOnePush(t, gotPaths, "/push/active", "all-mode message push")
+
+		api.DispatchCallPushForTest(srv, ctx, orgID, rm.ID, sender.ID, "Sender")
+		expectOnePush(t, gotPaths, "/push/active", "call push")
+	})
+}

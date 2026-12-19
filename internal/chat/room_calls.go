@@ -378,7 +378,7 @@ func (m *CallManager) notifyP2PPeerReady(ctx context.Context, c *activeCall, pee
 			return err
 		}
 		notice := CallMigratePayload{CallID: session.ID, RoomID: session.RoomID, Epoch: session.Epoch, TargetMode: store.CallModeP2PMesh, Reason: "peer_signaling_ready", Peers: []CallPeerState{ready}}
-		if err := m.hub.PublishUser(ctx, p.UserID, Event{Type: EventCallMigrate, RoomID: session.RoomID, UserID: p.UserID, SessionHash: p.sessionHash, Data: MustMarshalData(notice)}); err != nil {
+		if err := m.hub.PublishUser(ctx, p.UserID, Event{MembershipGen: m.roomMembershipGen(ctx, session.RoomID), Type: EventCallMigrate, RoomID: session.RoomID, UserID: p.UserID, SessionHash: p.sessionHash, Data: MustMarshalData(notice)}); err != nil {
 			return err
 		}
 	}
@@ -436,7 +436,7 @@ func (m *CallManager) migrateOwnedPeers(ctx context.Context, c *activeCall, reas
 			migration.LiveKitToken = m.livekit.JoinToken(session.LiveKitRoom, p.PeerID, p.DisplayName, "", rtc.DefaultTokenTTL)
 		}
 		if m.hub != nil {
-			if err := m.hub.PublishUser(ctx, p.UserID, Event{Type: EventCallMigrate, RoomID: session.RoomID, UserID: p.UserID, SessionHash: p.sessionHash, Data: MustMarshalData(migration)}); err != nil {
+			if err := m.hub.PublishUser(ctx, p.UserID, Event{MembershipGen: m.roomMembershipGen(ctx, session.RoomID), Type: EventCallMigrate, RoomID: session.RoomID, UserID: p.UserID, SessionHash: p.sessionHash, Data: MustMarshalData(migration)}); err != nil {
 				return err
 			}
 		}
@@ -679,7 +679,7 @@ func (m *CallManager) handleOwnedFrame(ctx context.Context, user string, frame C
 		if err := m.chatStore.PutCallSeat(ctx, &c.session, store.CallSeat{UserID: to.UserID, PeerID: to.PeerID, SessionHash: to.sessionHash, Guest: to.IsGuest}); err != nil {
 			return
 		}
-		_ = m.hub.PublishUser(ctx, to.UserID, Event{Type: EventCallSignal, RoomID: frame.RoomID, UserID: to.UserID, SessionHash: to.sessionHash, Data: MustMarshalData(CallSignalPayload{CallID: c.session.ID, RoomID: frame.RoomID, FromPeerID: from.PeerID, ToPeerID: to.PeerID, Kind: frame.Kind, Data: frame.Data})})
+		_ = m.hub.PublishUser(ctx, to.UserID, Event{MembershipGen: m.roomMembershipGen(ctx, frame.RoomID), Type: EventCallSignal, RoomID: frame.RoomID, UserID: to.UserID, SessionHash: to.sessionHash, Data: MustMarshalData(CallSignalPayload{CallID: c.session.ID, RoomID: frame.RoomID, FromPeerID: from.PeerID, ToPeerID: to.PeerID, Kind: frame.Kind, Data: frame.Data})})
 	case ClientFrameCallICEFailed:
 		// Hosted: with a guest, one member's network never moves everyone's media to the relay
 		// (KM-1); members alone go there end-to-end encrypted.

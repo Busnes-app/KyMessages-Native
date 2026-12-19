@@ -47,12 +47,14 @@ const (
 // puts any actor ID in Data.
 type Event struct {
 	// SessionHash is an internal bus recipient fence, stripped before client delivery.
-	SessionHash string          `json:"session_hash,omitempty"`
-	Type        string          `json:"t"`
-	RoomID      string          `json:"room,omitempty"`
-	Seq         int64           `json:"seq,omitempty"`
-	UserID      string          `json:"user_id,omitempty"`
-	Data        json.RawMessage `json:"d,omitempty"`
+	SessionHash string `json:"session_hash,omitempty"`
+	// MembershipGen is an internal bus room-membership generation fence, stripped before client delivery.
+	MembershipGen int64           `json:"membership_gen,omitempty"`
+	Type          string          `json:"t"`
+	RoomID        string          `json:"room,omitempty"`
+	Seq           int64           `json:"seq,omitempty"`
+	UserID        string          `json:"user_id,omitempty"`
+	Data          json.RawMessage `json:"d,omitempty"`
 }
 
 // ClientFrame is a client-to-server WebSocket control frame.

@@ -32,6 +32,15 @@ func TestPostgresReplicasDeliverFullCallSignalOnlyToItsUser(t *testing.T) {
 	a.EnableCallFragments()
 	b.EnableCallFragments()
 	ha, hb := NewHub(a), NewHub(b)
+	allowAll := func(_ context.Context, _, _ string, userIDs []string) (int64, map[string]bool, error) {
+		active := make(map[string]bool, len(userIDs))
+		for _, uid := range userIDs {
+			active[uid] = true
+		}
+		return 1, active, nil
+	}
+	ha.SetRoomMemberVerifier(allowAll)
+	hb.SetRoomMemberVerifier(allowAll)
 	done := make(chan struct{}, 2)
 	for _, h := range []*Hub{ha, hb} {
 		go func(h *Hub) { defer func() { done <- struct{}{} }(); _ = h.Run(ctx) }(h)

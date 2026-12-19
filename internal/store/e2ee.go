@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -75,6 +76,71 @@ func (s *e2eeStore) GetDevice(ctx context.Context, userID, deviceID string) (*E2
 		return nil, ErrNotFound
 	}
 	return d, err
+}
+
+func (s *e2eeStore) GetDevices(ctx context.Context, tenantID string, refs []E2EEDeviceRef) (map[E2EEDeviceRef]*E2EEDevice, error) {
+	out := make(map[E2EEDeviceRef]*E2EEDevice, len(refs))
+	if len(refs) == 0 {
+		return out, nil
+	}
+	seen := make(map[E2EEDeviceRef]struct{}, len(refs))
+	unique := make([]E2EEDeviceRef, 0, len(refs))
+	for _, ref := range refs {
+		if ref.UserID == "" || ref.DeviceID == "" {
+			continue
+		}
+		if _, dup := seen[ref]; !dup {
+			seen[ref] = struct{}{}
+			unique = append(unique, ref)
+		}
+	}
+	if len(unique) == 0 {
+		return out, nil
+	}
+	const chunkSize = 400
+	for start := 0; start < len(unique); start += chunkSize {
+		chunk := unique[start:min(start+chunkSize, len(unique))]
+		args := make([]any, 0, 1+2*len(chunk))
+		args = append(args, tenantID)
+		var b strings.Builder
+		b.WriteString(`SELECT ` + deviceColumns + ` FROM e2ee_devices WHERE tenant_id = ? AND `)
+		if len(chunk) == 1 {
+			b.WriteString(`user_id = ? AND device_id = ?`)
+			args = append(args, chunk[0].UserID, chunk[0].DeviceID)
+		} else {
+			if s.store.driver == "postgres" {
+				b.WriteString(`(user_id, device_id) IN (`)
+			} else {
+				b.WriteString(`(user_id, device_id) IN (VALUES `)
+			}
+			for i, ref := range chunk {
+				if i > 0 {
+					b.WriteString(", ")
+				}
+				b.WriteString("(?, ?)")
+				args = append(args, ref.UserID, ref.DeviceID)
+			}
+			b.WriteString(")")
+		}
+		rows, err := s.store.db.QueryContext(ctx, s.store.rebind(b.String()), args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			d, err := scanDevice(rows)
+			if err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			out[E2EEDeviceRef{UserID: d.UserID, DeviceID: d.DeviceID}] = d
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+	return out, nil
 }
 
 func (s *e2eeStore) ListDevices(ctx context.Context, tenantID string, userIDs []string) ([]E2EEDevice, error) {
@@ -218,20 +284,34 @@ func (s *e2eeStore) SendToDevice(ctx context.Context, msgs []E2EEToDevice) error
 }
 
 func (s *e2eeStore) SendToDeviceCapped(ctx context.Context, msgs []E2EEToDevice, maxCount int, maxBytes int64) error {
+	if len(msgs) == 0 {
+		return nil
+	}
 	tx, err := s.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if maxCount > 0 && len(msgs) > 0 {
+	if maxCount > 0 {
 		if err := s.checkMailCapsTx(ctx, tx, msgs, maxCount, maxBytes); err != nil {
 			return err
 		}
 	}
 	now := time.Now().Unix()
-	q := s.store.rebind(`INSERT INTO e2ee_to_device (tenant_id, recipient_user, recipient_device, sender_user, sender_device, sender_curve25519, sender_ed25519, sender_signature, sender_master_signature, sender_xwing_key, type, content, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-	for _, m := range msgs {
-		if _, err := tx.ExecContext(ctx, q, m.TenantID, m.RecipientUserID, m.RecipientDeviceID, m.SenderUserID, m.SenderDeviceID, m.SenderCurve25519, m.SenderEd25519, m.SenderSignature, m.SenderMasterSignature, m.SenderXWingKey, m.Type, m.Content, now); err != nil {
+	const insertChunk = 200
+	for start := 0; start < len(msgs); start += insertChunk {
+		chunk := msgs[start:min(start+insertChunk, len(msgs))]
+		var b strings.Builder
+		b.WriteString(`INSERT INTO e2ee_to_device (tenant_id, recipient_user, recipient_device, sender_user, sender_device, sender_curve25519, sender_ed25519, sender_signature, sender_master_signature, sender_xwing_key, type, content, created_at) VALUES `)
+		args := make([]any, 0, len(chunk)*13)
+		for i, m := range chunk {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			b.WriteString("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+			args = append(args, m.TenantID, m.RecipientUserID, m.RecipientDeviceID, m.SenderUserID, m.SenderDeviceID, m.SenderCurve25519, m.SenderEd25519, m.SenderSignature, m.SenderMasterSignature, m.SenderXWingKey, m.Type, m.Content, now)
+		}
+		if _, err := tx.ExecContext(ctx, s.store.rebind(b.String()), args...); err != nil {
 			return err
 		}
 	}
@@ -239,8 +319,9 @@ func (s *e2eeStore) SendToDeviceCapped(ctx context.Context, msgs []E2EEToDevice,
 }
 
 // checkMailCapsTx locks each (sender, recipient device) the batch writes to, then counts what is
-// already queued plus the batch. PostgreSQL takes an advisory lock per pair, in a fixed order;
-// SQLite takes its single writer first, so a second sender cannot read the same headroom.
+// already queued plus the batch in a single batched GROUP BY query. PostgreSQL acquires all
+// advisory locks in a single sorted-order query; SQLite takes its single writer first, so a
+// second sender cannot read the same headroom.
 func (s *e2eeStore) checkMailCapsTx(ctx context.Context, tx *sql.Tx, msgs []E2EEToDevice, maxCount int, maxBytes int64) error {
 	type box struct {
 		n int
@@ -256,34 +337,124 @@ func (s *e2eeStore) checkMailCapsTx(ctx context.Context, tx *sql.Tx, msgs []E2EE
 		adds[k].b += int64(len(m.Content))
 	}
 	keys := make([][3]string, 0, len(adds))
-	for k := range adds {
+	for k, add := range adds {
+		if add.n > maxCount || add.b > maxBytes {
+			return ErrMailboxFull
+		}
 		keys = append(keys, k)
 	}
 	sort.Slice(keys, func(i, j int) bool { return strings.Join(keys[i][:], "\n") < strings.Join(keys[j][:], "\n") })
 	if s.store.driver == "postgres" {
-		for _, k := range keys {
-			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext('kymessages:mail:' || current_schema()), hashtext($1))`, strings.Join(k[:], "\n")); err != nil {
+		if len(keys) == 1 {
+			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext('kymessages:mail:' || current_schema()), hashtext($1))`, strings.Join(keys[0][:], "\n")); err != nil {
+				return err
+			}
+		} else {
+			// Acquire every advisory lock in deterministic sorted order in one round-trip.
+			var lb strings.Builder
+			lb.WriteString(`WITH ordered AS MATERIALIZED (SELECT k FROM (VALUES `)
+			largs := make([]any, 0, len(keys))
+			for i, k := range keys {
+				if i > 0 {
+					lb.WriteString(", ")
+				}
+				fmt.Fprintf(&lb, "($%d::text, %d)", i+1, i+1)
+				largs = append(largs, strings.Join(k[:], "\n"))
+			}
+			lb.WriteString(`) AS v(k, ord) ORDER BY ord) SELECT pg_advisory_xact_lock(hashtext('kymessages:mail:' || current_schema()), hashtext(k)) FROM ordered`)
+			if _, err := tx.ExecContext(ctx, lb.String(), largs...); err != nil {
 				return err
 			}
 		}
 	} else if _, err := tx.ExecContext(ctx, `UPDATE tenants SET id = id WHERE id = ?`, msgs[0].TenantID); err != nil {
 		return err
 	}
+	// Collect unique (recipient_user, recipient_device) pairs and sender_user IDs so the
+	// GROUP BY query scans idx_e2ee_to_device_recipient(recipient_user, recipient_device, id).
+	recipSeen := make(map[[2]string]struct{}, len(keys))
+	recips := make([][2]string, 0, len(keys))
+	senderSeen := make(map[string]struct{}, 1)
+	senders := make([]string, 0, 1)
+	for _, k := range keys {
+		rp := [2]string{k[1], k[2]}
+		if _, dup := recipSeen[rp]; !dup {
+			recipSeen[rp] = struct{}{}
+			recips = append(recips, rp)
+		}
+		if _, dup := senderSeen[k[0]]; !dup {
+			senderSeen[k[0]] = struct{}{}
+			senders = append(senders, k[0])
+		}
+	}
 	// Bytes, as the batch counts them: LENGTH would count characters.
 	size := "LENGTH(CAST(content AS BLOB))"
 	if s.store.driver == "postgres" {
 		size = "OCTET_LENGTH(content)"
 	}
-	for _, k := range keys {
-		var n int
-		var b int64
-		if err := tx.QueryRowContext(ctx, s.store.rebind(`SELECT COUNT(*), COALESCE(SUM(`+size+`), 0) FROM e2ee_to_device
-			WHERE recipient_user = ? AND recipient_device = ? AND sender_user = ?`), k[1], k[2], k[0]).Scan(&n, &b); err != nil {
+	senderPlaceholders := strings.Repeat("?,", len(senders))
+	senderPlaceholders = senderPlaceholders[:len(senderPlaceholders)-1]
+
+	const recipChunk = 400
+	for start := 0; start < len(recips); start += recipChunk {
+		chunk := recips[start:min(start+recipChunk, len(recips))]
+		args := make([]any, 0, 2*len(chunk)+len(senders))
+		var qb strings.Builder
+		qb.WriteString(`SELECT recipient_user, recipient_device, sender_user, COUNT(*), COALESCE(SUM(` + size + `), 0) FROM e2ee_to_device WHERE `)
+		if len(chunk) == 1 {
+			qb.WriteString(`recipient_user = ? AND recipient_device = ?`)
+			args = append(args, chunk[0][0], chunk[0][1])
+		} else {
+			if s.store.driver == "postgres" {
+				qb.WriteString(`(recipient_user, recipient_device) IN (`)
+			} else {
+				qb.WriteString(`(recipient_user, recipient_device) IN (VALUES `)
+			}
+			for i, rp := range chunk {
+				if i > 0 {
+					qb.WriteString(", ")
+				}
+				qb.WriteString("(?, ?)")
+				args = append(args, rp[0], rp[1])
+			}
+			qb.WriteString(")")
+		}
+		if len(senders) == 1 {
+			qb.WriteString(` AND sender_user = ?`)
+			args = append(args, senders[0])
+		} else {
+			qb.WriteString(` AND sender_user IN (` + senderPlaceholders + `)`)
+			for _, su := range senders {
+				args = append(args, su)
+			}
+		}
+		qb.WriteString(` GROUP BY recipient_user, recipient_device, sender_user`)
+
+		rows, err := tx.QueryContext(ctx, s.store.rebind(qb.String()), args...)
+		if err != nil {
 			return err
 		}
-		if n+adds[k].n > maxCount || b+adds[k].b > maxBytes {
-			return ErrMailboxFull
+		for rows.Next() {
+			var ru, rd, su string
+			var n int
+			var b int64
+			if err := rows.Scan(&ru, &rd, &su, &n, &b); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			add, ok := adds[[3]string{su, ru, rd}]
+			if !ok {
+				continue
+			}
+			if n+add.n > maxCount || b+add.b > maxBytes {
+				_ = rows.Close()
+				return ErrMailboxFull
+			}
 		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
 	}
 	return nil
 }

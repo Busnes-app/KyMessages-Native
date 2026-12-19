@@ -857,6 +857,167 @@ func (s *sessionStore) GetSession(ctx context.Context, tokenHash string) (*Sessi
 	return s.getSession(ctx, tokenHash, true)
 }
 
+// GetSessionWithUser loads both the session and its owning user in one JOIN query, preserving
+// GetSession's expiry/tombstone and concurrent-touch retry semantics.
+func (s *sessionStore) GetSessionWithUser(ctx context.Context, tokenHash string) (*Session, *User, error) {
+	return s.getSessionWithUser(ctx, tokenHash, true)
+}
+
+func (s *sessionStore) getSessionWithUser(ctx context.Context, tokenHash string, allowRetry bool) (*Session, *User, error) {
+	q := s.store.rebind(`
+SELECT s.token_hash, s.user_id, s.user_agent, s.ip_address, s.created_at, s.expires_at,
+       s.hard_expires_at, s.idle_ttl_secs, s.last_active_at, s.session_kind,
+       s.sso_sid, s.sso_issued_at, s.sso_generation, s.sso_issuer, s.keyring_expected,
+       u.id, u.username, u.email, u.display_name, u.password_hash,
+       u.role, u.status, u.sso_provider, u.sso_subject, u.org_id,
+       u.totp_secret_enc, u.totp_enabled, u.recovery_codes_hash,
+       u.push_device_id, u.must_change_password, u.totp_last_counter,
+       u.created_at, u.updated_at, u.last_login_at
+FROM sessions s
+INNER JOIN users u ON u.id = s.user_id
+WHERE s.token_hash = ?
+`)
+	var sess Session
+	var hardExpires, lastActive sql.NullTime
+	var idleSecs int64
+	var user User
+	var lastLogin sql.NullTime
+	err := s.store.db.QueryRowContext(ctx, q, tokenHash).Scan(
+		&sess.TokenHash, &sess.UserID, &sess.UserAgent, &sess.IPAddress,
+		&sess.CreatedAt, &sess.ExpiresAt, &hardExpires, &idleSecs, &lastActive, &sess.SessionKind,
+		&sess.SID, &sess.IssuedAt, &sess.Generation, &sess.Issuer, &sess.KeyringState,
+		&user.ID, &user.Username, &user.Email, &user.DisplayName, &user.PasswordHash,
+		&user.Role, &user.Status, &user.SSOProvider, &user.SSOSubject, &user.OrgID,
+		&user.TOTPSecretEnc, &user.TOTPEnabled, &user.RecoveryCodesHash,
+		&user.PushDeviceID, &user.MustChangePassword, &user.TOTPLastCounter,
+		&user.CreatedAt, &user.UpdatedAt, &lastLogin,
+	)
+	now := s.store.now()
+	if err != nil {
+		if errorsIs(err, sql.ErrNoRows) {
+			switch s.tombstone(ctx, tokenHash, now) {
+			case tombstoneRevoked:
+				return nil, nil, ErrSessionRevoked
+			case tombstoneExpired:
+				return nil, nil, ErrSessionExpired
+			}
+			return nil, nil, ErrNotFound
+		}
+		return nil, nil, err
+	}
+	if hardExpires.Valid {
+		sess.HardExpiresAt = hardExpires.Time.UTC()
+	}
+	if idleSecs > 0 {
+		sess.IdleTTL = time.Duration(idleSecs) * time.Second
+	}
+	if lastActive.Valid {
+		t := lastActive.Time.UTC()
+		sess.LastActiveAt = &t
+	}
+	if lastLogin.Valid {
+		user.LastLoginAt = &lastLogin.Time
+	}
+	effectiveExpires := sess.ExpiresAt.UTC()
+	if !sess.HardExpiresAt.IsZero() && sess.HardExpiresAt.Before(effectiveExpires) {
+		effectiveExpires = sess.HardExpiresAt
+	}
+	if !now.Before(effectiveExpires) {
+		expired, err := s.expireSessionIfExpired(ctx, tokenHash, sess.UserID, sess.SID, now)
+		if err != nil {
+			return nil, nil, err
+		}
+		if expired {
+			return nil, nil, ErrSessionExpired
+		}
+		if allowRetry {
+			return s.getSessionWithUser(ctx, tokenHash, false)
+		}
+		return nil, nil, ErrSessionExpired
+	}
+	return &sess, &user, nil
+}
+
+// BatchValidateActiveSessions checks regular (non-agent) sessions in batched SQL queries on
+// the primary and returns a map of tokenHash -> user org_id for sessions that pass session,
+// user status, expiry, and installer-config checks right now. Callers in hosted multi-tenant
+// mode must additionally enforce tenant-serving checks (e.g., via BatchActiveTenants /
+// isTenantActive) per distinct org_id before confirming a session. Sessions absent from the
+// returned map (missing, expired, inactive, restricted, or when installer.config is present)
+// should be verified individually so expiry tombstones and installer rules run identically.
+func (s *SQLStore) BatchValidateActiveSessions(ctx context.Context, sessions map[string]string) (map[string]string, error) {
+	if len(sessions) == 0 {
+		return nil, nil
+	}
+	_, err := s.Settings().GetSetting(ctx, InstallerConfigKey)
+	if err == nil {
+		return map[string]string{}, nil
+	}
+	if !errors.Is(err, ErrNotFound) {
+		return nil, err
+	}
+
+	hashes := make([]string, 0, len(sessions))
+	for h := range sessions {
+		if h != "" {
+			hashes = append(hashes, h)
+		}
+	}
+	now := s.now()
+	valid := make(map[string]string, len(hashes))
+
+	const chunkSize = 500
+	for start := 0; start < len(hashes); start += chunkSize {
+		end := min(start+chunkSize, len(hashes))
+		chunk := hashes[start:end]
+		placeholders := strings.Repeat("?,", len(chunk))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, len(chunk))
+		for i, h := range chunk {
+			args[i] = h
+		}
+		q := s.rebind(`
+SELECT s.token_hash, s.user_id, s.expires_at, s.hard_expires_at,
+       u.status, u.must_change_password, u.org_id
+FROM sessions s
+INNER JOIN users u ON u.id = s.user_id
+WHERE s.token_hash IN (` + placeholders + `)
+`)
+		rows, err := s.db.QueryContext(ctx, q, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var tokHash, userID, status, orgID string
+			var expiresAt time.Time
+			var hardExpires sql.NullTime
+			var mustChange bool
+			if err := rows.Scan(&tokHash, &userID, &expiresAt, &hardExpires, &status, &mustChange, &orgID); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			if sessions[tokHash] != userID || status != "active" || mustChange {
+				continue
+			}
+			effectiveExpires := expiresAt.UTC()
+			if hardExpires.Valid && hardExpires.Time.UTC().Before(effectiveExpires) {
+				effectiveExpires = hardExpires.Time.UTC()
+			}
+			if !now.Before(effectiveExpires) {
+				continue
+			}
+			valid[tokHash] = orgID
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+
+	return valid, nil
+}
+
 func (s *sessionStore) getSession(ctx context.Context, tokenHash string, allowRetry bool) (*Session, error) {
 	q := s.store.rebind(`
 SELECT token_hash, user_id, user_agent, ip_address, created_at, expires_at, hard_expires_at, idle_ttl_secs, last_active_at, session_kind, sso_sid, sso_issued_at, sso_generation, sso_issuer, keyring_expected

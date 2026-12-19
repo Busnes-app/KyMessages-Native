@@ -112,19 +112,58 @@ func (c *chatStore) EnsureTenant(ctx context.Context, tenantID string) (*Tenant,
 	return c.GetTenant(ctx, tenantID)
 }
 
+// evalTenantStatus applies pending-revocation and multi-tenant directory-readiness rules
+// identically to the historical SQL expression, without evaluating directoryReadySQL twice.
+func evalTenantStatus(id, status string, lifecycleRev int64, pendingRev, hasDir bool, dirStatus string, dirEnabled, dirValid bool, dirRev int64, tenancyMode, staffOrgID string, cellServed bool) (effStatus string, dirReady bool) {
+	served := hasDir && (cellServed || (staffOrgID != "" && id == staffOrgID))
+	dirReady = hasDir && dirStatus == TenantStatusActive && dirEnabled && dirValid && dirRev >= lifecycleRev && served
+	effStatus = status
+	if effStatus == TenantStatusActive && (pendingRev || (tenancyMode == "multi" && !dirReady)) {
+		effStatus = TenantStatusSuspended
+	}
+	if effStatus == "" {
+		effStatus = TenantStatusActive
+	}
+	return effStatus, dirReady
+}
+
+// tenantStatusEvalColsSQL and tenantStatusFromSQL are shared by GetTenant and BatchActiveTenants
+// so single-tenant and batched tenant-serving checks always evaluate the exact same primary state.
+const tenantStatusEvalColsSQL = `
+		       CASE WHEN p.tenant_id IS NOT NULL THEN 1 ELSE 0 END,
+		       COALESCE(d.status, ''), COALESCE(d.enabled, 0), COALESCE(d.valid, 0), COALESCE(d.revision, 0),
+		       CASE WHEN d.tenant_id IS NOT NULL THEN 1 ELSE 0 END,
+		       COALESCE((SELECT value FROM server_settings WHERE key = 'tenancy.mode'), ''),
+		       COALESCE((SELECT value FROM server_settings WHERE key = 'tenancy.staff_org_id'), ''),
+		       CASE
+		           WHEN d.tenant_id IS NULL THEN 0
+		           WHEN d.home_region IN (SELECT cell FROM served_cells) THEN 1
+		           WHEN NOT EXISTS (SELECT 1 FROM served_cells) THEN 1
+		           ELSE 0
+		       END`
+
+const tenantStatusFromSQL = `
+		FROM tenants t
+		LEFT JOIN tenant_directory d ON d.tenant_id = t.id
+		LEFT JOIN tenant_pending_revocations p ON p.tenant_id = t.id`
+
 func (c *chatStore) GetTenant(ctx context.Context, tenantID string) (*Tenant, error) {
 	tenantID = normalizeTenant(tenantID)
 	q := c.store.rebind(`
-		SELECT id, slug, display_name, plan,
- CASE WHEN status = 'active' AND (EXISTS (SELECT 1 FROM tenant_pending_revocations p WHERE p.tenant_id = tenants.id) OR (EXISTS (SELECT 1 FROM server_settings WHERE key = 'tenancy.mode' AND value = 'multi') AND NOT ` + directoryReadySQL + `)) THEN 'suspended' ELSE status END,
- p2p_policy, p2p_max_video, p2p_max_audio, guest_force_sfu, allow_meeting_guests, created_at, ` + directoryReadySQL + `
-		FROM tenants WHERE id = ?`)
+		SELECT t.id, t.slug, t.display_name, t.plan, t.status, t.lifecycle_revision,
+		       t.p2p_policy, t.p2p_max_video, t.p2p_max_audio, t.guest_force_sfu, t.allow_meeting_guests, t.created_at,` +
+		tenantStatusEvalColsSQL + tenantStatusFromSQL + `
+		WHERE t.id = ?`)
 	var t Tenant
 	var guestForce, allowGuests int
+	var lifecycleRev, dirRev int64
+	var pendingRev, dirEnabled, dirValid, hasDir, cellServedInt int
+	var dirStatus, tenancyMode, staffOrgID string
 	// Tenant status gates access, so it is read from the primary, never a lagging replica.
 	err := c.store.db.QueryRowContext(ctx, q, tenantID).Scan(
-		&t.ID, &t.Slug, &t.DisplayName, &t.Plan, &t.Status, &t.P2PPolicy,
-		&t.P2PMaxVideo, &t.P2PMaxAudio, &guestForce, &allowGuests, &t.CreatedAt, &t.DirectoryReady,
+		&t.ID, &t.Slug, &t.DisplayName, &t.Plan, &t.Status, &lifecycleRev,
+		&t.P2PPolicy, &t.P2PMaxVideo, &t.P2PMaxAudio, &guestForce, &allowGuests, &t.CreatedAt,
+		&pendingRev, &dirStatus, &dirEnabled, &dirValid, &dirRev, &hasDir, &tenancyMode, &staffOrgID, &cellServedInt,
 	)
 	if errorsIs(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -132,12 +171,79 @@ func (c *chatStore) GetTenant(ctx context.Context, tenantID string) (*Tenant, er
 	if err != nil {
 		return nil, err
 	}
-	if t.Status == "" {
-		t.Status = TenantStatusActive
-	}
+	t.Status, t.DirectoryReady = evalTenantStatus(
+		t.ID, t.Status, lifecycleRev, pendingRev != 0, hasDir != 0,
+		dirStatus, dirEnabled != 0, dirValid != 0, dirRev,
+		tenancyMode, staffOrgID, cellServedInt != 0,
+	)
 	t.GuestForceSFU = guestForce != 0
 	t.AllowMeetingGuests = allowGuests != 0
 	return &t, nil
+}
+
+// BatchActiveTenants returns the subset of tenantIDs currently permitted to serve hosted traffic
+// (effective status active AND directory ready, respecting pending revocations and served cells),
+// evaluated in chunked queries on the primary using the exact same rules as GetTenant.
+func (s *SQLStore) BatchActiveTenants(ctx context.Context, tenantIDs []string) (map[string]bool, error) {
+	seen := make(map[string]struct{}, len(tenantIDs))
+	ids := make([]string, 0, len(tenantIDs))
+	for _, raw := range tenantIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	active := make(map[string]bool, len(ids))
+	if len(ids) == 0 {
+		return active, nil
+	}
+	const chunkSize = 500
+	for start := 0; start < len(ids); start += chunkSize {
+		end := min(start+chunkSize, len(ids))
+		chunk := ids[start:end]
+		placeholders := strings.Repeat("?,", len(chunk))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		q := s.rebind(`
+		SELECT t.id, t.status, t.lifecycle_revision,` +
+			tenantStatusEvalColsSQL + tenantStatusFromSQL + `
+		WHERE t.id IN (` + placeholders + `)`)
+		rows, err := s.db.QueryContext(ctx, q, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id, status, dirStatus, tenancyMode, staffOrgID string
+			var lifecycleRev, dirRev int64
+			var pendingRev, dirEnabled, dirValid, hasDir, cellServedInt int
+			if err := rows.Scan(&id, &status, &lifecycleRev, &pendingRev, &dirStatus, &dirEnabled, &dirValid, &dirRev, &hasDir, &tenancyMode, &staffOrgID, &cellServedInt); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			effStatus, dirReady := evalTenantStatus(
+				id, status, lifecycleRev, pendingRev != 0, hasDir != 0,
+				dirStatus, dirEnabled != 0, dirValid != 0, dirRev,
+				tenancyMode, staffOrgID, cellServedInt != 0,
+			)
+			if effStatus == TenantStatusActive && dirReady {
+				active[id] = true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+	return active, nil
 }
 
 func (c *chatStore) ListTenants(ctx context.Context) ([]*Tenant, error) {
@@ -257,7 +363,7 @@ func (c *chatStore) ApplyTenantLifecycle(ctx context.Context, tenantID, status s
 // Rooms & Membership
 // ---------------------------------------------------------------------
 
-const roomColumns = `id, tenant_id, kind, dm_pair_key, name, topic, is_private, last_seq, closed_at, created_by, created_at`
+const roomColumns = `id, tenant_id, kind, dm_pair_key, name, topic, is_private, last_seq, membership_gen, closed_at, created_by, created_at`
 
 func scanRoom(row interface{ Scan(...any) error }) (*Room, error) {
 	var r Room
@@ -266,7 +372,7 @@ func scanRoom(row interface{ Scan(...any) error }) (*Room, error) {
 	var closedAt sql.NullInt64
 	err := row.Scan(
 		&r.ID, &r.TenantID, &r.Kind, &pairKey, &r.Name, &r.Topic,
-		&isPrivate, &r.LastSeq, &closedAt, &r.CreatedBy, &r.CreatedAt,
+		&isPrivate, &r.LastSeq, &r.MembershipGen, &closedAt, &r.CreatedBy, &r.CreatedAt,
 	)
 	if err != nil {
 		return nil, err
@@ -449,7 +555,7 @@ func (c *chatStore) ListUserRooms(ctx context.Context, tenantID, userID string) 
 	tenantID = normalizeTenant(tenantID)
 	q := c.store.rebind(`
 		SELECT r.id, r.tenant_id, r.kind, r.dm_pair_key, r.name, r.topic, r.is_private,
-		       r.last_seq, r.closed_at, r.created_by, r.created_at,
+		       r.last_seq, r.membership_gen, r.closed_at, r.created_by, r.created_at,
 		       rm.role, rm.last_read_seq, rm.notify_mode
 		FROM rooms r
 		INNER JOIN room_members rm ON rm.room_id = r.id AND rm.tenant_id = r.tenant_id
@@ -471,7 +577,7 @@ func (c *chatStore) ListUserRooms(ctx context.Context, tenantID, userID string) 
 		var closedAt sql.NullInt64
 		if err := rows.Scan(
 			&rs.ID, &rs.TenantID, &rs.Kind, &pairKey, &rs.Name, &rs.Topic, &isPrivate,
-			&rs.LastSeq, &closedAt, &rs.CreatedBy, &rs.CreatedAt,
+			&rs.LastSeq, &rs.MembershipGen, &closedAt, &rs.CreatedBy, &rs.CreatedAt,
 			&rs.Role, &rs.LastReadSeq, &rs.NotifyMode,
 		); err != nil {
 			return nil, err
@@ -501,6 +607,63 @@ func (c *chatStore) SharesRoom(ctx context.Context, tenantID, a, b string) (bool
 	return err == nil, err
 }
 
+func (c *chatStore) SharesRoomWithUsers(ctx context.Context, tenantID, userID string, otherUserIDs []string) (map[string]bool, error) {
+	out := make(map[string]bool, len(otherUserIDs))
+	if len(otherUserIDs) == 0 {
+		return out, nil
+	}
+	tenantID = normalizeTenant(tenantID)
+	seen := make(map[string]struct{}, len(otherUserIDs))
+	unique := make([]string, 0, len(otherUserIDs))
+	for _, id := range otherUserIDs {
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; !dup {
+			seen[id] = struct{}{}
+			unique = append(unique, id)
+		}
+	}
+	if len(unique) == 0 {
+		return out, nil
+	}
+	const chunkSize = 500
+	for start := 0; start < len(unique); start += chunkSize {
+		chunk := unique[start:min(start+chunkSize, len(unique))]
+		placeholders := strings.Repeat("?,", len(chunk))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, 0, 2+len(chunk))
+		args = append(args, tenantID, userID)
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		q := c.store.rebind(`
+			SELECT DISTINCT y.user_id
+			FROM room_members x
+			JOIN room_members y ON y.tenant_id = x.tenant_id AND y.room_id = x.room_id
+			WHERE x.tenant_id = ? AND x.user_id = ? AND y.user_id IN (` + placeholders + `)
+			  AND ` + currentMemberSQL("x") + ` AND ` + currentMemberSQL("y"))
+		rows, err := c.store.db.QueryContext(ctx, q, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var uid string
+			if err := rows.Scan(&uid); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			out[uid] = true
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+	return out, nil
+}
+
 func (c *chatStore) ListUserRoomIDs(ctx context.Context, tenantID, userID string) ([]string, error) {
 	tenantID = normalizeTenant(tenantID)
 	q := c.store.rebind(`SELECT rm.room_id FROM room_members rm WHERE rm.tenant_id = ? AND rm.user_id = ? AND ` + currentMemberSQL("rm") + ` ORDER BY rm.room_id`)
@@ -519,6 +682,252 @@ func (c *chatStore) ListUserRoomIDs(ctx context.Context, tenantID, userID string
 		ids = append(ids, id)
 	}
 	return ids, rows.Err()
+}
+
+func (c *chatStore) ListUserRoomGens(ctx context.Context, tenantID, userID string) (map[string]int64, error) {
+	tenantID = normalizeTenant(tenantID)
+	q := c.store.rebind(`
+		SELECT rm.room_id, r.membership_gen
+		FROM room_members rm
+		INNER JOIN rooms r ON r.id = rm.room_id AND r.tenant_id = rm.tenant_id
+		WHERE rm.tenant_id = ? AND rm.user_id = ? AND ` + currentMemberSQL("rm"))
+	rows, err := c.store.db.QueryContext(ctx, q, tenantID, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[string]int64)
+	for rows.Next() {
+		var rid string
+		var gen int64
+		if err := rows.Scan(&rid, &gen); err != nil {
+			return nil, err
+		}
+		out[rid] = gen
+	}
+	return out, rows.Err()
+}
+
+func (c *chatStore) BatchListUserRoomGens(ctx context.Context, tenantID string, userIDs []string) (map[string]map[string]int64, error) {
+	out := make(map[string]map[string]int64, len(userIDs))
+	if len(userIDs) == 0 {
+		return out, nil
+	}
+	tenantID = normalizeTenant(tenantID)
+	seen := make(map[string]struct{}, len(userIDs))
+	unique := make([]string, 0, len(userIDs))
+	for _, id := range userIDs {
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; !dup {
+			seen[id] = struct{}{}
+			unique = append(unique, id)
+		}
+	}
+	if len(unique) == 0 {
+		return out, nil
+	}
+	const chunkSize = 500
+	for start := 0; start < len(unique); start += chunkSize {
+		chunk := unique[start:min(start+chunkSize, len(unique))]
+		placeholders := strings.Repeat("?,", len(chunk))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, 0, 1+len(chunk))
+		args = append(args, tenantID)
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		q := c.store.rebind(`
+			SELECT rm.user_id, rm.room_id, r.membership_gen
+			FROM room_members rm
+			INNER JOIN rooms r ON r.id = rm.room_id AND r.tenant_id = rm.tenant_id
+			WHERE rm.tenant_id = ? AND rm.user_id IN (` + placeholders + `) AND ` + currentMemberSQL("rm"))
+		rows, err := c.store.db.QueryContext(ctx, q, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var uid, rid string
+			var gen int64
+			if err := rows.Scan(&uid, &rid, &gen); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			m := out[uid]
+			if m == nil {
+				m = make(map[string]int64)
+				out[uid] = m
+			}
+			m[rid] = gen
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+	return out, nil
+}
+
+func (c *chatStore) BatchListTenantUserRoomGens(ctx context.Context, users []TenantUser) (map[TenantUser]map[string]int64, error) {
+	out := make(map[TenantUser]map[string]int64, len(users))
+	if len(users) == 0 {
+		return out, nil
+	}
+	seen := make(map[TenantUser]struct{}, len(users))
+	unique := make([]TenantUser, 0, len(users))
+	for _, u := range users {
+		if u.UserID == "" {
+			continue
+		}
+		norm := TenantUser{TenantID: normalizeTenant(u.TenantID), UserID: u.UserID}
+		if _, dup := seen[norm]; !dup {
+			seen[norm] = struct{}{}
+			unique = append(unique, norm)
+		}
+	}
+	if len(unique) == 0 {
+		return out, nil
+	}
+	const chunkSize = 500
+	for start := 0; start < len(unique); start += chunkSize {
+		chunk := unique[start:min(start+chunkSize, len(unique))]
+		var values strings.Builder
+		args := make([]any, 0, len(chunk)*2)
+		for i, u := range chunk {
+			if i == 0 {
+				values.WriteString("(CAST(? AS TEXT), CAST(? AS TEXT))")
+			} else {
+				values.WriteString(", (?, ?)")
+			}
+			args = append(args, u.TenantID, u.UserID)
+		}
+		q := c.store.rebind(`
+			WITH q(tenant_id, user_id) AS (VALUES ` + values.String() + `)
+			SELECT rm.tenant_id, rm.user_id, rm.room_id, r.membership_gen
+			FROM q
+			INNER JOIN room_members rm ON rm.tenant_id = q.tenant_id AND rm.user_id = q.user_id
+			INNER JOIN rooms r ON r.id = rm.room_id AND r.tenant_id = rm.tenant_id
+			WHERE ` + currentMemberSQL("rm"))
+		rows, err := c.store.db.QueryContext(ctx, q, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var tid, uid, rid string
+			var gen int64
+			if err := rows.Scan(&tid, &uid, &rid, &gen); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			k := TenantUser{TenantID: tid, UserID: uid}
+			m := out[k]
+			if m == nil {
+				m = make(map[string]int64)
+				out[k] = m
+			}
+			m[rid] = gen
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+	return out, nil
+}
+
+func (c *chatStore) GetRoomMembershipGen(ctx context.Context, roomID string) (int64, error) {
+	if roomID == "" {
+		return 0, ErrNotFound
+	}
+	var gen int64
+	err := c.store.db.QueryRowContext(ctx, c.store.rebind(`SELECT membership_gen FROM rooms WHERE id = ?`), roomID).Scan(&gen)
+	if errorsIs(err, sql.ErrNoRows) {
+		return 0, ErrNotFound
+	}
+	return gen, err
+}
+
+func (c *chatStore) VerifyRoomMembers(ctx context.Context, tenantID, roomID string, userIDs []string) (int64, map[string]bool, error) {
+	tenantID = normalizeTenant(tenantID)
+	seen := make(map[string]struct{}, len(userIDs))
+	unique := make([]string, 0, len(userIDs))
+	for _, id := range userIDs {
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; !dup {
+			seen[id] = struct{}{}
+			unique = append(unique, id)
+		}
+	}
+	active := make(map[string]bool, len(unique))
+	if len(unique) == 0 {
+		var gen int64
+		err := c.store.db.QueryRowContext(ctx, c.store.rebind(`SELECT membership_gen FROM rooms WHERE tenant_id = ? AND id = ?`), tenantID, roomID).Scan(&gen)
+		if errorsIs(err, sql.ErrNoRows) {
+			return 0, nil, ErrNotFound
+		}
+		return gen, active, err
+	}
+
+	var roomGen int64
+	foundRoom := false
+	const chunkSize = 500
+	for start := 0; start < len(unique); start += chunkSize {
+		chunk := unique[start:min(start+chunkSize, len(unique))]
+		placeholders := strings.Repeat("?,", len(chunk))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, 0, 2+len(chunk))
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		args = append(args, tenantID, roomID)
+		q := c.store.rebind(`
+			SELECT r.membership_gen, rm.user_id
+			FROM rooms r
+			LEFT JOIN room_members rm
+			  ON rm.tenant_id = r.tenant_id
+			 AND rm.room_id = r.id
+			 AND rm.user_id IN (` + placeholders + `)
+			 AND ` + currentMemberSQL("rm") + `
+			WHERE r.tenant_id = ? AND r.id = ?`)
+		rows, err := c.store.db.QueryContext(ctx, q, args...)
+		if err != nil {
+			return 0, nil, err
+		}
+		chunkFound := false
+		for rows.Next() {
+			var gen int64
+			var uid sql.NullString
+			if err := rows.Scan(&gen, &uid); err != nil {
+				_ = rows.Close()
+				return 0, nil, err
+			}
+			chunkFound = true
+			if !foundRoom || gen < roomGen {
+				// If multiple chunks observe a concurrent bump, use the earliest verified gen
+				// so clients from earlier chunks never claim a newer generation than they checked.
+				roomGen = gen
+			}
+			foundRoom = true
+			if uid.Valid && uid.String != "" {
+				active[uid.String] = true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return 0, nil, err
+		}
+		_ = rows.Close()
+		if !chunkFound {
+			return 0, nil, ErrNotFound
+		}
+	}
+	return roomGen, active, nil
 }
 
 func (c *chatStore) UpdateRoom(ctx context.Context, tenantID, roomID, name, topic string) (*Room, error) {
@@ -553,11 +962,57 @@ func (c *chatStore) AddRoomMember(ctx context.Context, m *RoomMember) error {
 	if m.JoinedAt == 0 {
 		m.JoinedAt = nowMilli()
 	}
-	// Verify room exists in the same tenant before adding member.
-	if _, err := c.GetRoom(ctx, m.TenantID, m.RoomID); err != nil {
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
 		return err
 	}
-	// SQLite serializes this write. PostgreSQL holds the source and owner
+	defer func() { _ = tx.Rollback() }()
+
+	if c.store.driver == "postgres" {
+		// Match RemoveRoomMemberWithBots lock order (source room before derived meeting room,
+		// rooms before room_members) so concurrent add/remove never deadlocks.
+		var sourceRoom sql.NullString
+		err := tx.QueryRowContext(ctx,
+			`SELECT source_room_id FROM meetings WHERE tenant_id = $1 AND room_id = $2`,
+			m.TenantID, m.RoomID,
+		).Scan(&sourceRoom)
+		if err != nil && !errorsIs(err, sql.ErrNoRows) {
+			return err
+		}
+		if sourceRoom.Valid && sourceRoom.String != "" && sourceRoom.String != m.RoomID {
+			if _, err := tx.ExecContext(ctx,
+				`SELECT 1 FROM rooms WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE`,
+				m.TenantID, sourceRoom.String,
+			); err != nil {
+				return err
+			}
+		}
+		var roomID string
+		err = tx.QueryRowContext(ctx,
+			`SELECT id FROM rooms WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE`,
+			m.TenantID, m.RoomID,
+		).Scan(&roomID)
+		if errorsIs(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+	} else {
+		var roomID string
+		err := tx.QueryRowContext(ctx,
+			c.store.rebind(`SELECT id FROM rooms WHERE tenant_id = ? AND id = ?`),
+			m.TenantID, m.RoomID,
+		).Scan(&roomID)
+		if errorsIs(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+	}
+
+	// SQLite serializes this write. PostgreSQL holds the room and source/owner
 	// memberships through insertion. A concurrent DELETE either wins first
 	// or waits and includes this grant in its cascade.
 	lock := ""
@@ -573,10 +1028,19 @@ func (c *chatStore) AddRoomMember(ctx context.Context, m *RoomMember) error {
 		AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.user_id = ?
 			AND NOT EXISTS (SELECT 1 FROM room_members owner
 				WHERE owner.tenant_id = ? AND owner.room_id = ? AND owner.user_id = a.owner_user_id` + lock + `))`)
-	res, err := c.store.db.ExecContext(ctx, q,
+	res, err := tx.ExecContext(ctx, q,
 		m.TenantID, m.RoomID, m.UserID, m.Role, m.LastReadSeq, m.NotifyMode, m.JoinedAt,
 		m.TenantID, m.RoomID, m.UserID, m.UserID, m.TenantID, m.RoomID)
-	return oneRow(res, uniqueError(err))
+	if err := oneRow(res, uniqueError(err)); err != nil {
+		return err
+	}
+	if err := tx.QueryRowContext(ctx,
+		c.store.rebind(`UPDATE rooms SET membership_gen = membership_gen + 1 WHERE tenant_id = ? AND id = ? RETURNING membership_gen`),
+		m.TenantID, m.RoomID,
+	).Scan(&m.RoomMembershipGen); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (c *chatStore) RemoveRoomMember(ctx context.Context, tenantID, roomID, userID string) (string, error) {
@@ -700,17 +1164,26 @@ func (c *chatStore) removeRoomMemberTx(ctx context.Context, tx *sql.Tx, tenantID
 			}
 		}
 	}
-	return RoomDeparture{RoomID: roomID, RemovedIDs: append([]string{userID}, removedBots...), Promoted: promoted}, nil
+	var membershipGen int64
+	if err := tx.QueryRowContext(ctx,
+		c.store.rebind(`UPDATE rooms SET membership_gen = membership_gen + 1 WHERE tenant_id = ? AND id = ? RETURNING membership_gen`),
+		tenantID, roomID,
+	).Scan(&membershipGen); err != nil {
+		return RoomDeparture{}, err
+	}
+	return RoomDeparture{RoomID: roomID, RemovedIDs: append([]string{userID}, removedBots...), Promoted: promoted, MembershipGen: membershipGen}, nil
 }
 
 func (c *chatStore) GetRoomMember(ctx context.Context, tenantID, roomID, userID string) (*RoomMember, error) {
 	tenantID = normalizeTenant(tenantID)
 	q := c.store.rebind(`
-		SELECT rm.tenant_id, rm.room_id, rm.user_id, rm.role, rm.last_read_seq, rm.notify_mode, rm.joined_at
-		FROM room_members rm WHERE rm.tenant_id = ? AND rm.room_id = ? AND rm.user_id = ? AND ` + currentMemberSQL("rm"))
+		SELECT rm.tenant_id, rm.room_id, rm.user_id, rm.role, rm.last_read_seq, rm.notify_mode, rm.joined_at, r.membership_gen
+		FROM room_members rm
+		INNER JOIN rooms r ON r.id = rm.room_id AND r.tenant_id = rm.tenant_id
+		WHERE rm.tenant_id = ? AND rm.room_id = ? AND rm.user_id = ? AND ` + currentMemberSQL("rm"))
 	var m RoomMember
 	err := c.store.db.QueryRowContext(ctx, q, tenantID, roomID, userID).Scan(
-		&m.TenantID, &m.RoomID, &m.UserID, &m.Role, &m.LastReadSeq, &m.NotifyMode, &m.JoinedAt,
+		&m.TenantID, &m.RoomID, &m.UserID, &m.Role, &m.LastReadSeq, &m.NotifyMode, &m.JoinedAt, &m.RoomMembershipGen,
 	)
 	if errorsIs(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -746,47 +1219,133 @@ func (c *chatStore) ListRoomMembers(ctx context.Context, tenantID, roomID string
 	return out, rows.Err()
 }
 
-func (c *chatStore) UpdateReadCursor(ctx context.Context, tenantID, roomID, userID string, seq int64) (int64, error) {
+// ResolveDMRoomPeerNames returns a map of roomID -> peer display name (falling back to username,
+// and to selfID for a self-DM) for all named DM rooms in one batched SQL query.
+func (c *chatStore) ResolveDMRoomPeerNames(ctx context.Context, tenantID, selfID string, roomIDs []string) (map[string]string, error) {
+	out := make(map[string]string, len(roomIDs))
+	if len(roomIDs) == 0 {
+		return out, nil
+	}
+	tenantID = normalizeTenant(tenantID)
+	placeholders := strings.Repeat("?,", len(roomIDs))
+	placeholders = placeholders[:len(placeholders)-1]
+	args := make([]any, 0, 1+len(roomIDs))
+	args = append(args, tenantID)
+	for _, id := range roomIDs {
+		args = append(args, id)
+	}
+	q := c.store.rebind(`
+		SELECT rm.room_id, rm.user_id, u.display_name, u.username
+		FROM room_members rm
+		INNER JOIN users u ON u.id = rm.user_id
+		WHERE rm.tenant_id = ? AND rm.room_id IN (` + placeholders + `) AND ` + currentMemberSQL("rm") + `
+		ORDER BY rm.joined_at ASC, rm.user_id ASC`)
+	rows, err := c.store.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	hasPeer := make(map[string]bool, len(roomIDs))
+	for rows.Next() {
+		var roomID, userID, displayName, username string
+		if err := rows.Scan(&roomID, &userID, &displayName, &username); err != nil {
+			return nil, err
+		}
+		if hasPeer[roomID] {
+			continue
+		}
+		name := displayName
+		if name == "" {
+			name = username
+		}
+		if userID != selfID {
+			out[roomID] = name
+			hasPeer[roomID] = true
+		} else if _, exists := out[roomID]; !exists {
+			out[roomID] = name
+		}
+	}
+	return out, rows.Err()
+}
+
+func (c *chatStore) UpdateReadCursor(ctx context.Context, tenantID, roomID, userID string, seq int64) (int64, bool, error) {
 	tenantID = normalizeTenant(tenantID)
 	if seq < 0 {
 		seq = 0
 	}
-	tx, err := c.store.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	var roomLastSeq int64
-	if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT last_seq FROM rooms WHERE tenant_id = ? AND id = ?`), tenantID, roomID).Scan(&roomLastSeq); err != nil {
+	if c.store.driver == "postgres" {
+		var cur int64
+		var advanced bool
+		err := c.store.db.QueryRowContext(ctx, `
+			WITH target AS (
+				SELECT rm.room_id, rm.user_id,
+				       GREATEST(rm.last_read_seq, LEAST($1::bigint, r.last_seq)) AS next_seq
+				FROM room_members rm
+				INNER JOIN rooms r ON r.id = rm.room_id AND r.tenant_id = rm.tenant_id
+				WHERE rm.tenant_id = $2 AND rm.room_id = $3 AND rm.user_id = $4
+			),
+			upd AS (
+				UPDATE room_members rm
+				SET last_read_seq = GREATEST(rm.last_read_seq, t.next_seq)
+				FROM target t
+				WHERE rm.tenant_id = $2 AND rm.room_id = t.room_id AND rm.user_id = t.user_id
+				  AND t.next_seq > rm.last_read_seq
+				RETURNING rm.last_read_seq
+			)
+			SELECT COALESCE((SELECT last_read_seq FROM upd), t.next_seq),
+			       EXISTS (SELECT 1 FROM upd)
+			FROM target t
+		`, seq, tenantID, roomID, userID).Scan(&cur, &advanced)
 		if errorsIs(err, sql.ErrNoRows) {
-			return 0, ErrNotFound
+			return 0, false, ErrNotFound
 		}
-		return 0, err
+		if err != nil {
+			return 0, false, err
+		}
+		return cur, advanced, nil
+	}
+
+	var roomLastSeq, currentRead int64
+	err := c.store.db.QueryRowContext(ctx, c.store.rebind(`
+		SELECT r.last_seq, rm.last_read_seq
+		FROM room_members rm
+		INNER JOIN rooms r ON r.id = rm.room_id AND r.tenant_id = rm.tenant_id
+		WHERE rm.tenant_id = ? AND rm.room_id = ? AND rm.user_id = ?
+	`), tenantID, roomID, userID).Scan(&roomLastSeq, &currentRead)
+	if errorsIs(err, sql.ErrNoRows) {
+		return 0, false, ErrNotFound
+	}
+	if err != nil {
+		return 0, false, err
 	}
 	if seq > roomLastSeq {
 		seq = roomLastSeq
 	}
-
-	var currentRead int64
-	if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT last_read_seq FROM room_members WHERE tenant_id = ? AND room_id = ? AND user_id = ?`), tenantID, roomID, userID).Scan(&currentRead); err != nil {
+	if seq <= currentRead {
+		return currentRead, false, nil
+	}
+	res, err := c.store.db.ExecContext(ctx, c.store.rebind(`
+		UPDATE room_members
+		SET last_read_seq = ?
+		WHERE tenant_id = ? AND room_id = ? AND user_id = ? AND last_read_seq < ?
+	`), seq, tenantID, roomID, userID, seq)
+	if err != nil {
+		return 0, false, err
+	}
+	n, _ := res.RowsAffected()
+	if n > 0 {
+		return seq, true, nil
+	}
+	if err := c.store.db.QueryRowContext(ctx, c.store.rebind(`
+		SELECT last_read_seq FROM room_members WHERE tenant_id = ? AND room_id = ? AND user_id = ?
+	`), tenantID, roomID, userID).Scan(&currentRead); err != nil {
 		if errorsIs(err, sql.ErrNoRows) {
-			return 0, ErrNotFound
+			return 0, false, ErrNotFound
 		}
-		return 0, err
+		return 0, false, err
 	}
-	if seq > currentRead {
-		q := c.store.rebind(`UPDATE room_members SET last_read_seq = ? WHERE tenant_id = ? AND room_id = ? AND user_id = ?`)
-		if _, err := tx.ExecContext(ctx, q, seq, tenantID, roomID, userID); err != nil {
-			return 0, err
-		}
-		currentRead = seq
-	}
-
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
-	return currentRead, nil
+	return currentRead, false, nil
 }
 
 // ---------------------------------------------------------------------
@@ -794,6 +1353,33 @@ func (c *chatStore) UpdateReadCursor(ctx context.Context, tenantID, roomID, user
 // ---------------------------------------------------------------------
 
 const messageColumns = `id, tenant_id, room_id, seq, sender_id, sender_name, reply_to_id, encoding, body, original_body, edited_at, deleted_at, idempotency_key, created_at`
+
+const messageColumnsM = `m.id, m.tenant_id, m.room_id, m.seq, m.sender_id, m.sender_name, m.reply_to_id, m.encoding, m.body, m.original_body, m.edited_at, m.deleted_at, m.idempotency_key, m.created_at`
+
+func scanMessageWithRoomGen(row interface{ Scan(...any) error }) (*Message, error) {
+	var m Message
+	var replyTo, idemKey sql.NullString
+	var editedAt, deletedAt sql.NullInt64
+	err := row.Scan(
+		&m.ID, &m.TenantID, &m.RoomID, &m.Seq, &m.SenderID, &m.SenderName,
+		&replyTo, &m.Encoding, &m.Body, &m.OriginalBody, &editedAt, &deletedAt, &idemKey, &m.CreatedAt,
+		&m.RoomMembershipGen,
+	)
+	if err != nil {
+		return nil, err
+	}
+	m.ReplyToID = replyTo.String
+	m.IdempotencyKey = idemKey.String
+	if editedAt.Valid {
+		v := editedAt.Int64
+		m.EditedAt = &v
+	}
+	if deletedAt.Valid {
+		v := deletedAt.Int64
+		m.DeletedAt = &v
+	}
+	return &m, nil
+}
 
 func scanMessage(row interface{ Scan(...any) error }) (*Message, error) {
 	var m Message
@@ -830,29 +1416,40 @@ func (c *chatStore) CreateMessage(ctx context.Context, p CreateMessageParams) (*
 		msgID = "msg_" + uuid.Must(uuid.NewV7()).String()
 	}
 
+	// Deduplicate requested attachment IDs while preserving order.
+	attIDs := make([]string, 0, len(p.AttachmentIDs))
+	seenAtt := make(map[string]struct{}, len(p.AttachmentIDs))
+	for _, rawID := range p.AttachmentIDs {
+		id := strings.TrimSpace(rawID)
+		if id == "" {
+			continue
+		}
+		if _, dup := seenAtt[id]; dup {
+			continue
+		}
+		seenAtt[id] = struct{}{}
+		attIDs = append(attIDs, id)
+	}
+
+	// Fast path on PostgreSQL for standard messages without reply or attachments: lock the
+	// rooms row first (FOR NO KEY UPDATE), verify active membership in a separate READ COMMITTED
+	// statement snapshot, then collapse sequence bump, message insert, and sender read cursor
+	// update into one CTE statement inside the same transaction.
+	if c.store.driver == "postgres" && len(attIDs) == 0 && p.ReplyToID == "" && !p.SkipMemberCheck {
+		return c.createMessageFastPG(ctx, tenantID, msgID, encoding, p)
+	}
+
 	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if !p.SkipMemberCheck {
-		var role string
-		err := tx.QueryRowContext(ctx,
-			c.store.rebind(`SELECT rm.role FROM room_members rm WHERE rm.tenant_id = ? AND rm.room_id = ? AND rm.user_id = ? AND `+currentMemberSQL("rm")),
-			tenantID, p.RoomID, p.SenderID,
-		).Scan(&role)
-		if errorsIs(err, sql.ErrNoRows) {
-			return nil, false, ErrNotFound
-		}
-		if err != nil {
-			return nil, false, err
-		}
-	}
-
+	// Lock the rooms row before checking membership so any concurrent RemoveRoomMemberWithBots
+	// commits first and the subsequent membership query observes its deletions under READ COMMITTED.
 	roomLockSQL := `SELECT closed_at FROM rooms WHERE tenant_id = ? AND id = ?`
 	if c.store.driver == "postgres" {
-		roomLockSQL += ` FOR UPDATE`
+		roomLockSQL += ` FOR NO KEY UPDATE`
 	}
 	var closedAt sql.NullInt64
 	if err := tx.QueryRowContext(ctx, c.store.rebind(roomLockSQL), tenantID, p.RoomID).Scan(&closedAt); err != nil {
@@ -860,6 +1457,13 @@ func (c *chatStore) CreateMessage(ctx context.Context, p CreateMessageParams) (*
 			return nil, false, ErrNotFound
 		}
 		return nil, false, err
+	}
+
+	// Check membership before closed_at so non-members receive ErrNotFound rather than ErrRoomClosed.
+	if !p.SkipMemberCheck {
+		if err := c.store.requireMemberTx(ctx, tx, tenantID, p.RoomID, p.SenderID); err != nil {
+			return nil, false, err
+		}
 	}
 	if closedAt.Valid {
 		return nil, false, ErrRoomClosed
@@ -899,26 +1503,11 @@ func (c *chatStore) CreateMessage(ctx context.Context, p CreateMessageParams) (*
 		}
 	}
 
-	// Deduplicate requested attachment IDs while preserving order.
-	attIDs := make([]string, 0, len(p.AttachmentIDs))
-	seenAtt := make(map[string]struct{}, len(p.AttachmentIDs))
-	for _, rawID := range p.AttachmentIDs {
-		id := strings.TrimSpace(rawID)
-		if id == "" {
-			continue
-		}
-		if _, dup := seenAtt[id]; dup {
-			continue
-		}
-		seenAtt[id] = struct{}{}
-		attIDs = append(attIDs, id)
-	}
-
-	var seq int64
+	var seq, membershipGen int64
 	if err := tx.QueryRowContext(ctx,
-		c.store.rebind(`UPDATE rooms SET last_seq = last_seq + 1 WHERE tenant_id = ? AND id = ? RETURNING last_seq`),
+		c.store.rebind(`UPDATE rooms SET last_seq = last_seq + 1 WHERE tenant_id = ? AND id = ? RETURNING last_seq, membership_gen`),
 		tenantID, p.RoomID,
-	).Scan(&seq); err != nil {
+	).Scan(&seq, &membershipGen); err != nil {
 		return nil, false, err
 	}
 
@@ -974,18 +1563,114 @@ func (c *chatStore) CreateMessage(ctx context.Context, p CreateMessageParams) (*
 	}
 
 	return &Message{
-		ID:             msgID,
-		TenantID:       tenantID,
-		RoomID:         p.RoomID,
-		Seq:            seq,
-		SenderID:       p.SenderID,
-		SenderName:     p.SenderName,
-		ReplyToID:      p.ReplyToID,
-		Encoding:       encoding,
-		Body:           p.Body,
-		IdempotencyKey: p.IdempotencyKey,
-		CreatedAt:      createdAt,
-		Attachments:    linkedAttachments,
+		ID:                msgID,
+		TenantID:          tenantID,
+		RoomID:            p.RoomID,
+		Seq:               seq,
+		SenderID:          p.SenderID,
+		SenderName:        p.SenderName,
+		ReplyToID:         p.ReplyToID,
+		Encoding:          encoding,
+		Body:              p.Body,
+		IdempotencyKey:    p.IdempotencyKey,
+		RoomMembershipGen: membershipGen,
+		CreatedAt:         createdAt,
+		Attachments:       linkedAttachments,
+	}, true, nil
+}
+
+func (c *chatStore) createMessageFastPG(ctx context.Context, tenantID, msgID, encoding string, p CreateMessageParams) (*Message, bool, error) {
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Lock the rooms row first so any concurrent RemoveRoomMemberWithBots / EraseUser /
+	// CloseMeeting commits before we take a fresh READ COMMITTED snapshot for membership.
+	var closedAt sql.NullInt64
+	if err := tx.QueryRowContext(ctx,
+		`SELECT closed_at FROM rooms WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE`,
+		tenantID, p.RoomID,
+	).Scan(&closedAt); err != nil {
+		if errorsIs(err, sql.ErrNoRows) {
+			return nil, false, ErrNotFound
+		}
+		return nil, false, err
+	}
+
+	// Verify active membership in a separate statement after the room row lock is held.
+	if err := c.store.requireMemberTx(ctx, tx, tenantID, p.RoomID, p.SenderID); err != nil {
+		return nil, false, err
+	}
+	if closedAt.Valid {
+		return nil, false, ErrRoomClosed
+	}
+
+	// Idempotency deduplication before incrementing room sequence number.
+	if p.IdempotencyKey != "" {
+		existing, err := scanMessage(tx.QueryRowContext(ctx,
+			`SELECT `+messageColumns+` FROM messages WHERE tenant_id = $1 AND room_id = $2 AND sender_id = $3 AND idempotency_key = $4`,
+			tenantID, p.RoomID, p.SenderID, p.IdempotencyKey,
+		))
+		if err == nil {
+			if err := c.attachReactions(ctx, tx, []*Message{existing}); err != nil {
+				return nil, false, err
+			}
+			if err := c.attachAttachments(ctx, tx, []*Message{existing}); err != nil {
+				return nil, false, err
+			}
+			return existing, false, nil
+		}
+		if !errorsIs(err, sql.ErrNoRows) {
+			return nil, false, err
+		}
+	}
+
+	createdAt := nowMilli()
+	var seq, membershipGen int64
+	if err := tx.QueryRowContext(ctx, `
+		WITH bumped AS (
+			UPDATE rooms
+			SET last_seq = last_seq + 1
+			WHERE tenant_id = $1 AND id = $2
+			RETURNING last_seq, membership_gen
+		),
+		inserted AS (
+			INSERT INTO messages (id, tenant_id, room_id, seq, sender_id, sender_name, reply_to_id, encoding, body, idempotency_key, created_at)
+			SELECT $4, $1, $2, b.last_seq, $3, $5, NULL, $6, $7, NULLIF($8, ''), $9
+			FROM bumped b
+			RETURNING seq
+		),
+		cursor_upd AS (
+			UPDATE room_members
+			SET last_read_seq = GREATEST(last_read_seq, (SELECT seq FROM inserted))
+			WHERE tenant_id = $1 AND room_id = $2 AND user_id = $3
+			  AND last_read_seq < (SELECT seq FROM inserted)
+		)
+		SELECT
+			(SELECT seq FROM inserted),
+			(SELECT membership_gen FROM bumped)
+	`, tenantID, p.RoomID, p.SenderID, msgID, p.SenderName, encoding, p.Body, p.IdempotencyKey, createdAt).Scan(&seq, &membershipGen); err != nil {
+		return nil, false, uniqueError(err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, false, err
+	}
+
+	return &Message{
+		ID:                msgID,
+		TenantID:          tenantID,
+		RoomID:            p.RoomID,
+		Seq:               seq,
+		SenderID:          p.SenderID,
+		SenderName:        p.SenderName,
+		Encoding:          encoding,
+		Body:              p.Body,
+		IdempotencyKey:    p.IdempotencyKey,
+		RoomMembershipGen: membershipGen,
+		CreatedAt:         createdAt,
 	}, true, nil
 }
 
@@ -1120,8 +1805,8 @@ func (c *chatStore) EditMessage(ctx context.Context, tenantID, roomID, messageID
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	m, err := scanMessage(tx.QueryRowContext(ctx,
-		c.store.rebind(`SELECT `+messageColumns+` FROM messages WHERE tenant_id = ? AND room_id = ? AND id = ?`),
+	m, err := scanMessageWithRoomGen(tx.QueryRowContext(ctx,
+		c.store.rebind(`SELECT `+messageColumnsM+`, r.membership_gen FROM messages m INNER JOIN rooms r ON r.tenant_id = m.tenant_id AND r.id = m.room_id WHERE m.tenant_id = ? AND m.room_id = ? AND m.id = ?`),
 		tenantID, roomID, messageID,
 	))
 	if errorsIs(err, sql.ErrNoRows) {
@@ -1184,8 +1869,8 @@ func (c *chatStore) DeleteMessage(ctx context.Context, tenantID, roomID, message
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	m, err := scanMessage(tx.QueryRowContext(ctx,
-		c.store.rebind(`SELECT `+messageColumns+` FROM messages WHERE tenant_id = ? AND room_id = ? AND id = ?`),
+	m, err := scanMessageWithRoomGen(tx.QueryRowContext(ctx,
+		c.store.rebind(`SELECT `+messageColumnsM+`, r.membership_gen FROM messages m INNER JOIN rooms r ON r.tenant_id = m.tenant_id AND r.id = m.room_id WHERE m.tenant_id = ? AND m.room_id = ? AND m.id = ?`),
 		tenantID, roomID, messageID,
 	))
 	if errorsIs(err, sql.ErrNoRows) {

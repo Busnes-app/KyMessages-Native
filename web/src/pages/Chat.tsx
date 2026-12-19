@@ -507,10 +507,41 @@ export const Chat: React.FC<ChatProps> = ({
     [directory],
   );
 
-  const syncReadCursor = useCallback(async (roomId: string, seq: number) => {
+  const lastSentReadSeqRef = useRef<Record<string, number>>({});
+  const pendingReadSeqRef = useRef<Record<string, number>>({});
+  const readCursorTimersRef = useRef<Record<string, number>>({});
+
+  const noteReadCursorSynced = useCallback((roomId: string, seq: number) => {
     if (seq <= 0) return;
+    if (seq > (lastSentReadSeqRef.current[roomId] ?? 0)) {
+      lastSentReadSeqRef.current[roomId] = seq;
+    }
+    if ((pendingReadSeqRef.current[roomId] ?? 0) <= seq) {
+      delete pendingReadSeqRef.current[roomId];
+      const timer = readCursorTimersRef.current[roomId];
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        delete readCursorTimersRef.current[roomId];
+      }
+    }
+  }, []);
+
+  const flushReadCursor = useCallback(async (roomId: string) => {
+    const timer = readCursorTimersRef.current[roomId];
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      delete readCursorTimersRef.current[roomId];
+    }
+    const seq = pendingReadSeqRef.current[roomId] ?? 0;
+    delete pendingReadSeqRef.current[roomId];
+    const sent = lastSentReadSeqRef.current[roomId] ?? 0;
+    if (seq <= 0 || seq <= sent) return;
+    lastSentReadSeqRef.current[roomId] = seq;
     try {
       const updated = await markRoomRead(roomId, seq);
+      if (updated > (lastSentReadSeqRef.current[roomId] ?? 0)) {
+        lastSentReadSeqRef.current[roomId] = updated;
+      }
       setRooms((prev) =>
         prev.map((r) =>
           r.id === roomId
@@ -523,9 +554,53 @@ export const Chat: React.FC<ChatProps> = ({
         ),
       );
     } catch {
-      // Non-fatal; will catch up on next interaction.
+      // Non-fatal; roll back optimistic watermark if nothing newer superseded it.
+      if (lastSentReadSeqRef.current[roomId] === seq) {
+        lastSentReadSeqRef.current[roomId] = sent;
+      }
     }
   }, []);
+
+  const flushAllReadCursors = useCallback(() => {
+    for (const rid of Object.keys(pendingReadSeqRef.current)) {
+      void flushReadCursor(rid);
+    }
+  }, [flushReadCursor]);
+
+  const syncReadCursor = useCallback(
+    (roomId: string, seq: number, immediate = false) => {
+      if (seq <= 0) return;
+      const sent = lastSentReadSeqRef.current[roomId] ?? 0;
+      const pending = pendingReadSeqRef.current[roomId] ?? 0;
+      if (seq <= Math.max(sent, pending)) return;
+      pendingReadSeqRef.current[roomId] = seq;
+      if (immediate) {
+        void flushReadCursor(roomId);
+        return;
+      }
+      if (readCursorTimersRef.current[roomId] === undefined) {
+        readCursorTimersRef.current[roomId] = window.setTimeout(() => {
+          delete readCursorTimersRef.current[roomId];
+          void flushReadCursor(roomId);
+        }, 1500);
+      }
+    },
+    [flushReadCursor],
+  );
+
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') flushAllReadCursors();
+    };
+    const onPageHide = () => flushAllReadCursors();
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pagehide', onPageHide);
+      flushAllReadCursors();
+    };
+  }, [flushAllReadCursors]);
 
   const scrollToBottom = useCallback(() => {
     const el = timelineRef.current;
@@ -850,8 +925,11 @@ export const Chat: React.FC<ChatProps> = ({
             setSrAnnouncement(`${incoming.sender_name || 'Member'}: ${incoming.body}`);
           }
 
-          if (markAsReadNow && !isSelf) {
-            void syncReadCursor(event.roomId, incoming.seq);
+          if (isSelf) {
+            // CreateMessage already advances the sender's read cursor server-side.
+            noteReadCursorSynced(event.roomId, incoming.seq);
+          } else if (markAsReadNow) {
+            syncReadCursor(event.roomId, incoming.seq);
           }
           if (isViewing && nearBottomRef.current) {
             requestAnimationFrame(scrollToBottom);
@@ -978,6 +1056,7 @@ export const Chat: React.FC<ChatProps> = ({
           return;
         }
         case 'read.sync': {
+          noteReadCursorSynced(event.roomId, event.lastReadSeq);
           setRooms((prev) =>
             prev.map((r) =>
               r.id === event.roomId
@@ -1045,7 +1124,7 @@ export const Chat: React.FC<ChatProps> = ({
         }
       }
     },
-    [catchUpRoom, forgetIndexed, refetchRow, refreshRoomDetail, refreshRoomsList, scrollToBottom, syncReadCursor, updateCallState],
+    [catchUpRoom, forgetIndexed, noteReadCursorSynced, refetchRow, refreshRoomDetail, refreshRoomsList, scrollToBottom, syncReadCursor, updateCallState],
   );
 
   // Initial bootstrap + WebSocket connection.
@@ -1071,6 +1150,7 @@ export const Chat: React.FC<ChatProps> = ({
         setTenantId(boot.tenant?.id || '');
         setTenantName(boot.tenant?.display_name || '');
         setAllowMeetingGuests(Boolean(boot.tenant?.allow_meeting_guests));
+        for (const r of boot.rooms) noteReadCursorSynced(r.id, r.last_read_seq);
         setRooms(boot.rooms);
         setDirectory(users);
         setSfuAvailable(boot.rtc.sfu_available);
@@ -1135,6 +1215,7 @@ export const Chat: React.FC<ChatProps> = ({
             if (cancelled) return;
             // Mail may have arrived while offline, or the device may not have started.
             if (!encryptionOff()) void startE2EE(boot.user.id).then(receiveRoomKeys, () => undefined);
+            for (const r of boot.rooms) noteReadCursorSynced(r.id, r.last_read_seq);
             setRooms(boot.rooms);
             const callMap: Record<string, CallState> = {};
             for (const [rid, c] of Object.entries(boot.active_calls)) {
@@ -1295,7 +1376,10 @@ export const Chat: React.FC<ChatProps> = ({
       .catch(() => {
         // Non-meeting rooms or transient failures simply show empty lobby.
       });
-  }, [activeRoomId, loadRoomHistory, refreshRoomDetail, syncReadCursor]);
+    return () => {
+      void flushReadCursor(activeRoomId);
+    };
+  }, [activeRoomId, flushReadCursor, loadRoomHistory, refreshRoomDetail, syncReadCursor]);
 
   // Fulfill pending search-result message jump once target room messages render.
   useEffect(() => {
@@ -1583,7 +1667,7 @@ export const Chat: React.FC<ChatProps> = ({
             : r,
         ),
       );
-      void syncReadCursor(roomId, confirmed.seq);
+      noteReadCursorSynced(roomId, confirmed.seq);
     } catch (e) {
       const msg = e instanceof Error ? e.message : 'Send failed';
       setBuckets((prev) => {

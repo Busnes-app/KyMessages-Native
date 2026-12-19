@@ -103,6 +103,9 @@ func (s *Server) requireUserTenant(w http.ResponseWriter, r *http.Request, user 
 		s.writeError(w, http.StatusForbidden, "Account is not bound to an organization")
 		return "", false
 	}
+	if ac := authContextFromRequest(r); ac != nil && ac.tenantChecked && ac.user != nil && ac.user.ID == user.ID && ac.tenantID == orgID {
+		return orgID, true
+	}
 	tenant, err := s.store.Chat().GetTenant(r.Context(), orgID)
 	if errors.Is(err, store.ErrNotFound) {
 		s.writeError(w, http.StatusForbidden, "Organization is not provisioned")
@@ -125,6 +128,46 @@ func (s *Server) isTenantActive(ctx context.Context, tenantID string) (bool, err
 		return true, nil
 	}
 	return tenantActive(ctx, s.store, tenantID)
+}
+
+type batchTenantValidator interface {
+	BatchActiveTenants(ctx context.Context, tenantIDs []string) (map[string]bool, error)
+}
+
+// batchTenantsActive reports which distinct tenantIDs are currently permitted to serve traffic,
+// enforcing the exact same active + directory-ready + pending-revocation + cell-serving rules
+// as isTenantActive. Uses BatchActiveTenants in chunked primary SQL when available, otherwise
+// evaluates isTenantActive once per distinct tenant ID (never per socket).
+func (s *Server) batchTenantsActive(ctx context.Context, tenantIDs map[string]struct{}) (map[string]bool, error) {
+	active := make(map[string]bool, len(tenantIDs))
+	if len(tenantIDs) == 0 {
+		return active, nil
+	}
+	if !s.config.Tenancy.IsMultiTenant() {
+		for id := range tenantIDs {
+			active[id] = true
+		}
+		return active, nil
+	}
+	if bt, ok := s.store.(batchTenantValidator); ok {
+		ids := make([]string, 0, len(tenantIDs))
+		for id := range tenantIDs {
+			if id = strings.TrimSpace(id); id != "" {
+				ids = append(ids, id)
+			}
+		}
+		return bt.BatchActiveTenants(ctx, ids)
+	}
+	for id := range tenantIDs {
+		ok, err := s.isTenantActive(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			active[id] = true
+		}
+	}
+	return active, nil
 }
 
 // tenantActive is isTenantActive's multi-mode answer, for checks built before the Server.

@@ -110,6 +110,18 @@ type NoAnswerCall struct{ TenantID, RoomID, CallID string }
 func (c *chatStore) ExpireDueRings(ctx context.Context) ([]NoAnswerCall, error) {
 	var out []NoAnswerCall
 	queued := c.store.drainNoAnswer()
+	if len(queued) == 0 {
+		// Fast read-only partial-index check so idle pods avoid a write transaction every second.
+		var hasDue bool
+		if err := c.store.db.QueryRowContext(ctx,
+			`SELECT EXISTS(SELECT 1 FROM call_rings WHERE `+openRingSQL+` AND expires_at <= `+c.store.dbNowMillis()+`)`,
+		).Scan(&hasDue); err != nil {
+			return nil, err
+		}
+		if !hasDue {
+			return nil, nil
+		}
+	}
 	err := c.ringTx(ctx, func(tx *sql.Tx, now int64) error {
 		gens := map[string]bool{}
 		for _, gen := range queued {

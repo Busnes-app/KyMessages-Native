@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -264,6 +265,115 @@ func (c *chatStore) ListPushRecipients(ctx context.Context, tenantID, roomID str
 	return c.store.scanPushSubscriptions(rows)
 }
 
+const pushTouchMinIntervalMs = int64(time.Hour / time.Millisecond)
+
+// HasPushSubscriptions reports whether push_subscriptions holds at least one row on the primary.
+// It never caches an empty result locally so a subscription registered on another replica is
+// immediately visible.
+func (c *chatStore) HasPushSubscriptions(ctx context.Context) (bool, error) {
+	var exists bool
+	if err := c.store.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM push_subscriptions)`).Scan(&exists); err != nil {
+		return false, err
+	}
+	return exists, nil
+}
+
+// ListRoomPushTargets loads the room metadata and every eligible active human member push
+// subscription for roomID (excluding excludeUserID, bots/agents, inactive/disabled/deleted
+// users, and muted members) in a single primary query, enforcing the same org-serving and
+// pending-revocation checks as GetTenant.
+func (c *chatStore) ListRoomPushTargets(ctx context.Context, tenantID, roomID, excludeUserID string) (*RoomPushTargets, error) {
+	tenantID = normalizeTenant(tenantID)
+	q := c.store.rebind(`
+		SELECT r.id, r.kind, r.name,
+		       ps.id, ps.tenant_id, ps.user_id, ps.endpoint, ps.p256dh, ps.auth_secret, ps.user_agent, ps.created_at, ps.last_used_at,
+		       rm.notify_mode, u.username,
+		       t.status, t.lifecycle_revision,
+		       CASE WHEN p.tenant_id IS NOT NULL THEN 1 ELSE 0 END,
+		       COALESCE(d.status, ''), COALESCE(d.enabled, 0), COALESCE(d.valid, 0), COALESCE(d.revision, 0),
+		       CASE WHEN d.tenant_id IS NOT NULL THEN 1 ELSE 0 END,
+		       COALESCE((SELECT value FROM server_settings WHERE key = 'tenancy.mode'), ''),
+		       COALESCE((SELECT value FROM server_settings WHERE key = 'tenancy.staff_org_id'), ''),
+		       CASE
+		           WHEN d.tenant_id IS NULL THEN 0
+		           WHEN d.home_region IN (SELECT cell FROM served_cells) THEN 1
+		           WHEN NOT EXISTS (SELECT 1 FROM served_cells) THEN 1
+		           ELSE 0
+		       END
+		FROM push_subscriptions ps
+		INNER JOIN room_members rm ON rm.tenant_id = ps.tenant_id AND rm.room_id = ? AND rm.user_id = ps.user_id
+		INNER JOIN rooms r ON r.id = rm.room_id AND r.tenant_id = rm.tenant_id
+		INNER JOIN users u ON u.id = ps.user_id
+		INNER JOIN tenants t ON t.id = ps.tenant_id
+		LEFT JOIN tenant_directory d ON d.tenant_id = t.id
+		LEFT JOIN tenant_pending_revocations p ON p.tenant_id = t.id
+		WHERE ps.tenant_id = ?
+		  AND ps.user_id <> ?
+		  AND rm.role <> 'bot'
+		  AND rm.notify_mode <> 'mute'
+		  AND u.status = 'active'
+		  AND u.role <> 'bot'
+		  AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.user_id = ps.user_id)
+		  AND t.status = 'active'
+		ORDER BY ps.created_at DESC
+	`)
+	rows, err := c.store.db.QueryContext(ctx, q, roomID, tenantID, excludeUserID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out *RoomPushTargets
+	checkedTenant := false
+	for rows.Next() {
+		var room Room
+		var sub PushSubscription
+		var notifyMode, username string
+		var tStatus, dirStatus, tenancyMode, staffOrgID string
+		var lifecycleRev, dirRev int64
+		var pendingRev, dirEnabled, dirValid, hasDir, cellServedInt int
+		if err := rows.Scan(
+			&room.ID, &room.Kind, &room.Name,
+			&sub.ID, &sub.TenantID, &sub.UserID, &sub.Endpoint,
+			&sub.P256DH, &sub.AuthSecret, &sub.UserAgent, &sub.CreatedAt, &sub.LastUsedAt,
+			&notifyMode, &username,
+			&tStatus, &lifecycleRev, &pendingRev,
+			&dirStatus, &dirEnabled, &dirValid, &dirRev, &hasDir,
+			&tenancyMode, &staffOrgID, &cellServedInt,
+		); err != nil {
+			return nil, err
+		}
+		if !checkedTenant {
+			checkedTenant = true
+			effStatus, dirReady := evalTenantStatus(
+				tenantID, tStatus, lifecycleRev, pendingRev != 0, hasDir != 0,
+				dirStatus, dirEnabled != 0, dirValid != 0, dirRev,
+				tenancyMode, staffOrgID, cellServedInt != 0,
+			)
+			if effStatus != TenantStatusActive || (tenancyMode == "multi" && !dirReady) {
+				return nil, nil
+			}
+			room.TenantID = tenantID
+			out = &RoomPushTargets{Room: room}
+		}
+		auth, err := c.store.openPushAuth(sub.ID, sub.AuthSecret)
+		if err != nil {
+			log.Printf("[PUSH] skipping subscription %s: %v", sub.ID, err)
+			continue
+		}
+		sub.AuthSecret = auth
+		out.Targets = append(out.Targets, RoomPushTarget{
+			Subscription: &sub,
+			Username:     username,
+			NotifyMode:   notifyMode,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // DeletePushSubscriptionByEndpoint removes one push subscription owned by (tenantID, userID).
 func (c *chatStore) DeletePushSubscriptionByEndpoint(ctx context.Context, tenantID, userID, endpoint string) error {
 	tenantID = normalizeTenant(tenantID)
@@ -290,9 +400,14 @@ func (c *chatStore) DeletePushSubscriptionInternal(ctx context.Context, id strin
 	return err
 }
 
-// TouchPushSubscription records the last successful delivery time (Unix milliseconds).
+// TouchPushSubscription records the last successful delivery time (Unix milliseconds),
+// throttled so a busy subscription writes at most once per hour.
 func (c *chatStore) TouchPushSubscription(ctx context.Context, id string, usedAt int64) error {
-	_, err := c.store.db.ExecContext(ctx, c.store.rebind(`UPDATE push_subscriptions SET last_used_at = ? WHERE id = ?`), usedAt, id)
+	cutoff := usedAt - pushTouchMinIntervalMs
+	_, err := c.store.db.ExecContext(ctx, c.store.rebind(`
+		UPDATE push_subscriptions SET last_used_at = ?
+		WHERE id = ? AND (last_used_at = 0 OR last_used_at <= ?)
+	`), usedAt, id, cutoff)
 	return err
 }
 

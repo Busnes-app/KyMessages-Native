@@ -54,6 +54,20 @@ type PushSubscription struct {
 	LastUsedAt int64  `json:"last_used_at,omitempty"`
 }
 
+// RoomPushTarget is one eligible push subscription for a room notification alongside the
+// member's notification mode and username (for plaintext @mention checks).
+type RoomPushTarget struct {
+	Subscription *PushSubscription
+	Username     string
+	NotifyMode   string
+}
+
+// RoomPushTargets carries the room metadata and eligible push targets loaded in one query.
+type RoomPushTargets struct {
+	Room    Room
+	Targets []RoomPushTarget
+}
+
 // Tenant P2P media policies.
 const (
 	P2PPolicyHybrid  = "hybrid"
@@ -85,17 +99,18 @@ type Tenant struct {
 
 // Room represents a DM, team channel, or KyCalendar meeting room.
 type Room struct {
-	ID        string `json:"id"`
-	TenantID  string `json:"tenant_id"`
-	Kind      string `json:"kind"`
-	DMPairKey string `json:"-"`
-	Name      string `json:"name"`
-	Topic     string `json:"topic"`
-	IsPrivate bool   `json:"is_private"`
-	LastSeq   int64  `json:"last_seq"`
-	ClosedAt  *int64 `json:"closed_at,omitempty"`
-	CreatedBy string `json:"created_by"`
-	CreatedAt int64  `json:"created_at"` // Unix milliseconds
+	ID            string `json:"id"`
+	TenantID      string `json:"tenant_id"`
+	Kind          string `json:"kind"`
+	DMPairKey     string `json:"-"`
+	Name          string `json:"name"`
+	Topic         string `json:"topic"`
+	IsPrivate     bool   `json:"is_private"`
+	LastSeq       int64  `json:"last_seq"`
+	MembershipGen int64  `json:"-"`
+	ClosedAt      *int64 `json:"closed_at,omitempty"`
+	CreatedBy     string `json:"created_by"`
+	CreatedAt     int64  `json:"created_at"` // Unix milliseconds
 }
 
 // RoomSummary extends Room with the requesting user's membership state and unread count.
@@ -109,13 +124,14 @@ type RoomSummary struct {
 
 // RoomMember represents a user or agent's membership in a room.
 type RoomMember struct {
-	TenantID    string `json:"tenant_id"`
-	RoomID      string `json:"room_id"`
-	UserID      string `json:"user_id"`
-	Role        string `json:"role"`
-	LastReadSeq int64  `json:"last_read_seq"`
-	NotifyMode  string `json:"notify_mode"`
-	JoinedAt    int64  `json:"joined_at"` // Unix milliseconds
+	TenantID          string `json:"tenant_id"`
+	RoomID            string `json:"room_id"`
+	UserID            string `json:"user_id"`
+	Role              string `json:"role"`
+	LastReadSeq       int64  `json:"last_read_seq"`
+	NotifyMode        string `json:"notify_mode"`
+	JoinedAt          int64  `json:"joined_at"` // Unix milliseconds
+	RoomMembershipGen int64  `json:"-"`
 }
 
 // Attachment represents a file or image uploaded to a room (optionally linked to a message).
@@ -178,13 +194,14 @@ type Message struct {
 	Body       string `json:"body"`
 	// OriginalBody is the envelope an edited e2ee message with attachments was first sent in: it
 	// carries the files' keys, which edits never repeat (E5).
-	OriginalBody   string            `json:"original_body,omitempty"`
-	EditedAt       *int64            `json:"edited_at,omitempty"`
-	DeletedAt      *int64            `json:"deleted_at,omitempty"`
-	IdempotencyKey string            `json:"-"`
-	CreatedAt      int64             `json:"created_at"` // Unix milliseconds
-	Reactions      []ReactionSummary `json:"reactions,omitempty"`
-	Attachments    []Attachment      `json:"attachments,omitempty"`
+	OriginalBody      string            `json:"original_body,omitempty"`
+	EditedAt          *int64            `json:"edited_at,omitempty"`
+	DeletedAt         *int64            `json:"deleted_at,omitempty"`
+	IdempotencyKey    string            `json:"-"`
+	RoomMembershipGen int64             `json:"-"`
+	CreatedAt         int64             `json:"created_at"` // Unix milliseconds
+	Reactions         []ReactionSummary `json:"reactions,omitempty"`
+	Attachments       []Attachment      `json:"attachments,omitempty"`
 }
 
 // ReactionSummary aggregates reactions by emoji for a single message.
@@ -298,9 +315,10 @@ type UpsertMeetingResult struct {
 
 // RoomDeparture describes the membership events to publish after commit.
 type RoomDeparture struct {
-	RoomID     string
-	RemovedIDs []string
-	Promoted   string
+	RoomID        string
+	RemovedIDs    []string
+	Promoted      string
+	MembershipGen int64
 }
 
 // ChannelMeetingGuestParams configures atomic guest-link issuance on a channel's

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 
 	"github.com/google/uuid"
 )
@@ -293,6 +294,62 @@ func (c *chatStore) GetActiveCallSession(ctx context.Context, tenantID, roomID s
 	return &cs, nil
 }
 
+func (c *chatStore) ListActiveCallRoomIDs(ctx context.Context, tenantID string, roomIDs []string) ([]string, error) {
+	if len(roomIDs) == 0 {
+		return []string{}, nil
+	}
+	tenantID = normalizeTenant(tenantID)
+	seen := make(map[string]struct{}, len(roomIDs))
+	unique := make([]string, 0, len(roomIDs))
+	for _, id := range roomIDs {
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; !dup {
+			seen[id] = struct{}{}
+			unique = append(unique, id)
+		}
+	}
+	if len(unique) == 0 {
+		return []string{}, nil
+	}
+	out := make([]string, 0)
+	const chunkSize = 500
+	for start := 0; start < len(unique); start += chunkSize {
+		chunk := unique[start:min(start+chunkSize, len(unique))]
+		placeholders := strings.Repeat("?,", len(chunk))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, 0, 1+len(chunk))
+		args = append(args, tenantID)
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		q := c.store.rebind(`
+			SELECT DISTINCT room_id
+			FROM call_sessions
+			WHERE tenant_id = ? AND ended_at IS NULL AND room_id IN (` + placeholders + `)
+			ORDER BY room_id`)
+		rows, err := c.store.db.QueryContext(ctx, q, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var rid string
+			if err := rows.Scan(&rid); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			out = append(out, rid)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+	return out, nil
+}
+
 func (c *chatStore) UpdateCallSession(ctx context.Context, cs *CallSession) error {
 	return c.withCallLease(ctx, cs, func(db execQuerier) error { return c.updateCallSessionTx(ctx, db, cs) })
 }
@@ -490,6 +547,14 @@ func (c *chatStore) UpsertMeeting(ctx context.Context, p UpsertMeetingParams) (*
 			res.RemovedMemberIDs = append(res.RemovedMemberIDs, uid)
 		}
 	}
+	if len(res.AddedMemberIDs) > 0 || len(res.RemovedMemberIDs) > 0 {
+		if _, err := tx.ExecContext(ctx, c.store.rebind(`
+			UPDATE rooms SET membership_gen = membership_gen + 1 WHERE tenant_id = ? AND id = ?`),
+			tenantID, existing.RoomID,
+		); err != nil {
+			return nil, err
+		}
+	}
 
 	// Replace meeting windows.
 	if _, err := tx.ExecContext(ctx, c.store.rebind(`DELETE FROM meeting_windows WHERE tenant_id = ? AND meeting_id = ?`), tenantID, p.ID); err != nil {
@@ -543,6 +608,11 @@ func (c *chatStore) UpsertMeeting(ctx context.Context, p UpsertMeetingParams) (*
 			res.RevokedGuestKeys = append(res.RevokedGuestKeys, key)
 		}
 	}
+	if len(res.RevokedGuestKeys) > 0 {
+		if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE rooms SET membership_gen = membership_gen + 1 WHERE tenant_id = ? AND id = ?`), tenantID, existing.RoomID); err != nil {
+			return nil, err
+		}
+	}
 
 	for key, cand := range p.NewGuestTokens {
 		existingGuest, found := curGuests[key]
@@ -574,7 +644,7 @@ func (c *chatStore) UpsertMeeting(ctx context.Context, p UpsertMeetingParams) (*
 	}
 
 	room, err := scanRoom(tx.QueryRowContext(ctx, c.store.rebind(`
-		SELECT id, tenant_id, kind, dm_pair_key, name, topic, is_private, last_seq, closed_at, created_by, created_at
+		SELECT `+roomColumns+`
 		FROM rooms WHERE tenant_id = ? AND id = ?`),
 		tenantID, existing.RoomID,
 	))
@@ -862,6 +932,11 @@ func (c *chatStore) EnsureChannelMeetingGuest(ctx context.Context, p ChannelMeet
 		if err := errors.Join(rRows.Err(), rRows.Close()); err != nil {
 			return nil, err
 		}
+		if len(res.RevokedGuestKeys) > 0 {
+			if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE rooms SET membership_gen = membership_gen + 1 WHERE tenant_id = ? AND id = ?`), tenantID, m.RoomID); err != nil {
+				return nil, err
+			}
+		}
 		if tenantID != DefaultTenantID && len(res.RevokedGuestKeys) > 0 {
 			sRows, err := tx.QueryContext(ctx, c.store.rebind(`DELETE FROM meeting_guest_sessions WHERE tenant_id = ? AND meeting_id = ? RETURNING guest_id`), tenantID, p.MeetingID)
 			if err != nil {
@@ -930,6 +1005,12 @@ func (c *chatStore) EnsureChannelMeetingGuest(ctx context.Context, p ChannelMeet
 	); err != nil {
 		return nil, err
 	}
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`
+		UPDATE rooms SET membership_gen = membership_gen + 1 WHERE tenant_id = ? AND id = ?`),
+		tenantID, m.RoomID,
+	); err != nil {
+		return nil, err
+	}
 
 	if p.MaxActive > 0 {
 		var active int
@@ -950,7 +1031,7 @@ func (c *chatStore) EnsureChannelMeetingGuest(ctx context.Context, p ChannelMeet
 	}
 
 	room, err := scanRoom(tx.QueryRowContext(ctx, c.store.rebind(`
-		SELECT id, tenant_id, kind, dm_pair_key, name, topic, is_private, last_seq, closed_at, created_by, created_at
+		SELECT `+roomColumns+`
 		FROM rooms WHERE tenant_id = ? AND id = ?`), tenantID, m.RoomID))
 	if err != nil {
 		return nil, err
@@ -981,6 +1062,9 @@ func (c *chatStore) RevokeMeetingGuest(ctx context.Context, tenantID, meetingID,
 		return nil, err
 	}
 	if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE meeting_guests SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?`), now, existingID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE rooms SET membership_gen = membership_gen + 1 WHERE tenant_id = ? AND id = (SELECT room_id FROM meetings WHERE tenant_id = ? AND id = ?)`), tenantID, tenantID, meetingID); err != nil {
 		return nil, err
 	}
 	var revokedGuestIDs []string
@@ -1022,8 +1106,8 @@ func (c *chatStore) RevokeAllMeetingGuests(ctx context.Context, tenantID, meetin
 		return nil, nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	var exists int
-	if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT 1 FROM meetings WHERE tenant_id = ? AND id = ?`), tenantID, meetingID).Scan(&exists); err != nil {
+	var roomID string
+	if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT room_id FROM meetings WHERE tenant_id = ? AND id = ?`), tenantID, meetingID).Scan(&roomID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil, ErrNotFound
 		}
@@ -1043,6 +1127,9 @@ func (c *chatStore) RevokeAllMeetingGuests(ctx context.Context, tenantID, meetin
 		revokedKeys = append(revokedKeys, gk)
 	}
 	if err := errors.Join(kRows.Err(), kRows.Close()); err != nil {
+		return nil, nil, err
+	}
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE rooms SET membership_gen = membership_gen + 1 WHERE tenant_id = ? AND id = ?`), tenantID, roomID); err != nil {
 		return nil, nil, err
 	}
 	var revokedGuestIDs []string
@@ -1155,7 +1242,7 @@ func (c *chatStore) CloseMeeting(ctx context.Context, tenantID, meetingID string
 		return nil, err
 	}
 	if _, err := tx.ExecContext(ctx, c.store.rebind(`
-		UPDATE rooms SET closed_at = COALESCE(closed_at, ?) WHERE tenant_id = ? AND id = ?`),
+		UPDATE rooms SET closed_at = COALESCE(closed_at, ?), membership_gen = membership_gen + 1 WHERE tenant_id = ? AND id = ?`),
 		now, tenantID, m.RoomID,
 	); err != nil {
 		return nil, err

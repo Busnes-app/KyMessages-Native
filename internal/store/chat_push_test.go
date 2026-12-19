@@ -252,3 +252,113 @@ func TestPushUserAgentTruncatesOnARuneBoundary(t *testing.T) {
 		t.Fatalf("stored user agent %q (%d bytes), want the 254 ASCII bytes", got, len(got))
 	}
 }
+
+func TestListRoomPushTargetsFiltersTenantBotsAndInactiveUsers(t *testing.T) {
+	t.Parallel()
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	const orgID = "00000000-0000-4000-8000-00000000b201"
+	if err := st.Settings().SetSetting(ctx, store.TenancyModeSettingKey, "multi"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Chat().EnsureTenant(ctx, orgID); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Chat().ApplyTenantDirectory(ctx, store.TenantDirectoryEntry{
+		TenantID: orgID, Status: store.TenantStatusActive, Enabled: true, Valid: true, Revision: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mkUser := func(id, username, role string) *store.User {
+		t.Helper()
+		u := &store.User{ID: id, Username: username, Role: role, Status: "active", OrgID: orgID, CreatedAt: time.Now()}
+		if err := st.Users().CreateUser(ctx, u); err != nil {
+			t.Fatalf("CreateUser(%s): %v", id, err)
+		}
+		return u
+	}
+	sender := mkUser("u_lpt_sender", "lptsender", "user")
+	active := mkUser("u_lpt_active", "lptactive", "user")
+	botRole := mkUser("u_lpt_bot", "lptbot", "bot")
+	agentLinked := mkUser("u_lpt_agent", "lptagent", "user")
+	if err := st.Agents().CreateAgent(ctx, &store.Agent{
+		ID: "agt_lpt", UserID: agentLinked.ID, Username: agentLinked.Username,
+		OwnerUserID: sender.ID, TokenHash: "hash-lpt-agent", TokenState: store.AgentTokenActive,
+		CreatedBy: sender.ID, CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	inactive := mkUser("u_lpt_inactive", "lptinactive", "user")
+	disabled := mkUser("u_lpt_disabled", "lptdisabled", "user")
+	deleted := mkUser("u_lpt_deleted", "lptdeleted", "user")
+
+	rm := &store.Room{TenantID: orgID, Kind: store.RoomKindChannel, Name: "lpt-room", CreatedBy: sender.ID}
+	if err := st.Chat().CreateRoom(ctx, rm, []string{
+		sender.ID, active.ID, botRole.ID, agentLinked.ID, inactive.ID, disabled.ID, deleted.ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	addSub := func(uid string) {
+		t.Helper()
+		if _, err := st.Chat().UpsertPushSubscription(ctx, liveSession(t, st, uid), &store.PushSubscription{
+			TenantID: orgID, UserID: uid, Endpoint: "https://fcm.googleapis.com/fcm/send/" + uid, P256DH: "k", AuthSecret: "a",
+		}, 20); err != nil {
+			t.Fatalf("UpsertPushSubscription(%s): %v", uid, err)
+		}
+	}
+	for _, uid := range []string{active.ID, botRole.ID, agentLinked.ID, inactive.ID, disabled.ID, deleted.ID} {
+		addSub(uid)
+	}
+
+	for _, pair := range []struct {
+		u      *store.User
+		status string
+	}{
+		{inactive, "inactive"},
+		{disabled, "disabled"},
+		{deleted, "deleted"},
+	} {
+		pair.u.Status = pair.status
+		if err := st.Users().UpdateUser(ctx, pair.u); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Active admitted org -> ONLY active human user returned (bots, agents, inactive/disabled/deleted filtered).
+	got, err := st.Chat().ListRoomPushTargets(ctx, orgID, rm.ID, sender.ID)
+	if err != nil || got == nil || len(got.Targets) != 1 || got.Targets[0].Subscription.UserID != active.ID {
+		t.Fatalf("active org ListRoomPushTargets = (%+v, %v), want only %s", got, err, active.ID)
+	}
+
+	// 2. Multi-tenant org whose directory snapshot is stale (unready, raw status=active) -> nil targets.
+	if _, err := st.Chat().ApplyTenantLifecycle(ctx, orgID, store.TenantStatusActive, 5); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := st.Chat().ListRoomPushTargets(ctx, orgID, rm.ID, sender.ID); err != nil || got != nil {
+		t.Fatalf("unready org ListRoomPushTargets = (%+v, %v), want (nil, nil)", got, err)
+	}
+
+	// 3. Suspend org -> nil targets.
+	if _, err := st.Chat().ApplyTenantLifecycle(ctx, orgID, store.TenantStatusSuspended, 6); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := st.Chat().ListRoomPushTargets(ctx, orgID, rm.ID, sender.ID); err != nil || got != nil {
+		t.Fatalf("suspended org ListRoomPushTargets = (%+v, %v), want (nil, nil)", got, err)
+	}
+
+	// 4. Pending revocation with raw status flipped back to active -> still nil targets.
+	if err := st.Chat().ApplyTenantDirectory(ctx, store.TenantDirectoryEntry{
+		TenantID: orgID, Status: store.TenantStatusSuspended, Enabled: true, Valid: true, Revision: 7,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Chat().SetTenantStatus(ctx, orgID, store.TenantStatusActive); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := st.Chat().ListRoomPushTargets(ctx, orgID, rm.ID, sender.ID); err != nil || got != nil {
+		t.Fatalf("pending-revocation org ListRoomPushTargets = (%+v, %v), want (nil, nil)", got, err)
+	}
+}

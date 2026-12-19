@@ -1355,14 +1355,31 @@ func (m *CallManager) buildStateLocked(c *activeCall, active bool) CallStatePayl
 	}
 }
 
+func (m *CallManager) roomMembershipGen(ctx context.Context, roomID string) int64 {
+	if m.chatStore == nil || roomID == "" {
+		return 0
+	}
+	lctx := ctx
+	if lctx == nil {
+		lctx = context.Background()
+	}
+	lctx, cancel := context.WithTimeout(lctx, 2*time.Second)
+	defer cancel()
+	if gen, err := m.chatStore.GetRoomMembershipGen(lctx, roomID); err == nil && gen > 0 {
+		return gen
+	}
+	return 0
+}
+
 func (m *CallManager) broadcastState(ctx context.Context, roomID string, payload CallStatePayload) {
 	if m.hub == nil {
 		return
 	}
 	_ = m.hub.PublishRoom(ctx, roomID, Event{
-		Type:   EventCallState,
-		RoomID: roomID,
-		Data:   MustMarshalData(payload),
+		MembershipGen: m.roomMembershipGen(ctx, roomID),
+		Type:          EventCallState,
+		RoomID:        roomID,
+		Data:          MustMarshalData(payload),
 	})
 }
 
@@ -1434,7 +1451,14 @@ func (m *CallManager) deliverToUser(ctx context.Context, userID string, ev Event
 	if m.hub == nil || userID == "" {
 		return
 	}
-	if !m.hub.SendToUserLocal(userID, ev) {
+	if (ev.Type == EventCallSignal || ev.Type == EventCallMigrate) && ev.RoomID != "" && ev.MembershipGen <= 0 {
+		ev.MembershipGen = m.roomMembershipGen(ctx, ev.RoomID)
+	}
+	if !m.hub.sendToUserLocal(userID, ev, func() {
+		if _, isMem := m.hub.bus.(*MemoryBus); !isMem {
+			_ = m.hub.PublishUser(context.Background(), userID, ev)
+		}
+	}) {
 		_ = m.hub.PublishUser(ctx, userID, ev)
 	}
 }

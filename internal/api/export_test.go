@@ -61,6 +61,11 @@ func DispatchMessagePushForTest(s *Server, ctx context.Context, tenantID, roomID
 	s.dispatchMessagePush(ctx, tenantID, roomID, msg)
 }
 
+// DispatchCallPushForTest fans out one call's Web Push synchronously. Test-only.
+func DispatchCallPushForTest(s *Server, ctx context.Context, tenantID, roomID, starterUserID, starterName string) {
+	s.dispatchCallPush(ctx, tenantID, roomID, starterUserID, starterName)
+}
+
 // PushPayloadsForTest returns the message and call notifications for room. Test-only.
 func PushPayloadsForTest(room *store.Room, sender string) (push.Payload, push.Payload) {
 	return messagePushPayload(room, sender), callPushPayload(room, sender)

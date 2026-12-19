@@ -24,8 +24,8 @@ const (
 	callPushTTL       = 60    // 60s for incoming calls
 	sendTimeout       = 10 * time.Second
 	maxResponseDrain  = 4096
-	defaultQueueSize  = 256
-	defaultWorkers    = 4
+	defaultQueueSize  = 4096
+	defaultWorkers    = 32
 )
 
 // ErrEndpointBlocked indicates an endpoint failed URL or SSRF validation.
@@ -180,8 +180,8 @@ func NewSender(opts SenderOptions) *Sender {
 	transport := &http.Transport{
 		Proxy:               nil, // never follow ambient proxy env for SSRF-checked endpoints
 		ForceAttemptHTTP2:   true,
-		MaxIdleConns:        32,
-		MaxIdleConnsPerHost: 4,
+		MaxIdleConns:        128,
+		MaxIdleConnsPerHost: 32,
 		IdleConnTimeout:     60 * time.Second,
 		TLSHandshakeTimeout: 5 * time.Second,
 		TLSClientConfig:     opts.TLSConfig,
