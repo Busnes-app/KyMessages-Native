@@ -3,7 +3,9 @@ package chat
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/store"
 )
@@ -126,5 +128,99 @@ func TestSingleRemoveUserRetiresEveryRoomTheyBelongTo(t *testing.T) {
 	}
 	if !c.lk.live(oldC) || liveKitRoomOf(t, c.m, roomC) != oldC {
 		t.Fatal("a call in a room u3 is not in was retired")
+	}
+}
+
+// A retired LiveKit room's name is never created again. Each round: a member escalates the call
+// to SFU (keeping its token), leaves, the call steps down to P2P, a moderator removes that member
+// (retiring the room while the call is P2P), and the next escalation sets up SFU again. Setup
+// must never recreate a deleted name, and no removed member's token may reach a live room.
+func TestSingleRetiredRoomNameNeverRecreated(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	const org = "org-a"
+	st := openChatTestStore(t)
+	if _, err := st.Chat().EnsureTenant(ctx, org); err != nil {
+		t.Fatal(err)
+	}
+	members := []string{"host", "u2", "r1", "r2", "r3", "late"}
+	room := &store.Room{TenantID: org, Kind: store.RoomKindChannel, Name: "standup", CreatedBy: "host"}
+	if err := st.Chat().CreateRoom(ctx, room, members); err != nil {
+		t.Fatal(err)
+	}
+	lk := newFakeLiveKit(t)
+	var mu sync.Mutex
+	deleted := map[string]bool{}
+	var recreated []string
+	lk.onRequest = func(method, name, _ string) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch method {
+		case "DeleteRoom":
+			deleted[name] = true
+		case "CreateRoom":
+			if deleted[name] {
+				recreated = append(recreated, name)
+			}
+		}
+	}
+	m := NewCallManager(st.Chat(), NewHub(&captureBus{}), lk.client, nil)
+	m.SetStepDownDelay(10 * time.Millisecond)
+	t.Cleanup(func() { stopRetirements(m) })
+	join := func(u string, protect bool) *JoinCallResponse {
+		t.Helper()
+		resp, err := m.Join(ctx, JoinCallRequest{TenantID: org, RoomID: room.ID, UserID: u, DisplayName: u, Audio: true, ProtectIP: protect})
+		if err != nil {
+			t.Fatalf("join %s: %v", u, err)
+		}
+		return resp
+	}
+	mode := func() string {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if c := m.calls[room.ID]; c != nil {
+			return c.session.Mode
+		}
+		return ""
+	}
+
+	join("host", false)
+	join("u2", false)
+	if mode() != store.CallModeP2PMesh {
+		t.Fatalf("test setup: mode %q, want P2P", mode())
+	}
+	var kept []string
+	for _, removed := range []string{"r1", "r2", "r3"} {
+		resp := join(removed, true) // ProtectIP forces the relay: P2P -> SFU
+		if resp.Mode != store.CallModeSFULiveKit || resp.LiveKitToken == "" {
+			t.Fatalf("%s: mode %q, want an SFU seat with a token", removed, resp.Mode)
+		}
+		kept = append(kept, resp.LiveKitToken)
+		if err := m.LeaveCall(ctx, room.ID, removed); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, 5*time.Second, func() bool { return mode() == store.CallModeP2PMesh })
+		if err := m.Remove(ctx, room.ID, removed); err != nil {
+			t.Fatal(err)
+		}
+		for i, tok := range kept {
+			if lk.connect(t, tok) {
+				t.Fatalf("after removing %s, token %d of a removed member reaches a live room", removed, i)
+			}
+		}
+	}
+	// One more escalation after the last removal.
+	if resp := join("late", true); resp.LiveKitToken == "" {
+		t.Fatal("final escalation handed out no token")
+	}
+	for i, tok := range kept {
+		if lk.connect(t, tok) {
+			t.Fatalf("a removed member's token %d reaches a live room", i)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(recreated) != 0 {
+		t.Fatalf("SFU setup recreated retired rooms %v", recreated)
 	}
 }

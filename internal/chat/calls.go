@@ -357,7 +357,7 @@ func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallR
 	if created {
 		c.session.Mode = desiredMode
 		if desiredMode == store.CallModeSFULiveKit {
-			c.session.LiveKitRoom = "ky_" + c.session.ID
+			c.session.LiveKitRoom = mediaRoom(c.session)
 		}
 		m.calls[req.RoomID] = c
 	}
@@ -371,11 +371,7 @@ func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallR
 	escalated := false
 	if !created && prevMode == store.CallModeP2PMesh && desiredMode == store.CallModeSFULiveKit {
 		c.stopStepDownLocked()
-		c.session.Mode = store.CallModeSFULiveKit
-		c.session.Epoch++
-		if c.session.LiveKitRoom == "" {
-			c.session.LiveKitRoom = "ky_" + c.session.ID
-		}
+		enterSFULocked(c)
 		escalated = true
 		for _, p := range c.peers {
 			if p.PeerID != peerID {
@@ -492,6 +488,16 @@ func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallR
 		Peers:        statePayload.Peers,
 		Started:      created,
 	}, nil
+}
+
+// enterSFULocked moves a single-mode call from P2P to SFU at a new epoch and a LiveKit room
+// named for that epoch (mediaRoom). Every room name a call is given carries an epoch it has
+// never named a room at, so a retired room's name is never created again: an earlier room, kept
+// over a step-down or cleared by a removal, is never reused.
+func enterSFULocked(c *activeCall) {
+	c.session.Mode = store.CallModeSFULiveKit
+	c.session.Epoch++
+	c.session.LiveKitRoom = mediaRoom(c.session)
 }
 
 // revealPeer shows a joined peer to ring checks once its rings are answered.
@@ -1083,11 +1089,7 @@ func (m *CallManager) ForceEscalate(ctx context.Context, roomID, userID, reason 
 
 	alreadySFU := c.session.Mode == store.CallModeSFULiveKit
 	if !alreadySFU {
-		c.session.Mode = store.CallModeSFULiveKit
-		c.session.Epoch++
-		if c.session.LiveKitRoom == "" {
-			c.session.LiveKitRoom = "ky_" + c.session.ID
-		}
+		enterSFULocked(c)
 	}
 
 	sessionCopy := c.session
@@ -1248,11 +1250,7 @@ func (m *CallManager) handleMediaUpdate(ctx context.Context, userID string, fram
 	var targets []*callPeer
 	if c.session.Mode == store.CallModeP2PMesh && desiredMode == store.CallModeSFULiveKit && m.livekit != nil {
 		c.stopStepDownLocked()
-		c.session.Mode = store.CallModeSFULiveKit
-		c.session.Epoch++
-		if c.session.LiveKitRoom == "" {
-			c.session.LiveKitRoom = "ky_" + c.session.ID
-		}
+		enterSFULocked(c)
 		escalated = true
 		for _, p := range c.peers {
 			targets = append(targets, p)

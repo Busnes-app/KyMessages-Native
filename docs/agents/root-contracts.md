@@ -51,6 +51,11 @@ When the user requests a durable behavior change, record it here or in the relev
     LiveKit answers, the epoch advances, survivors migrate (`member_removed`) and the old room is
     deleted even if the survivors' setup failed. Clearing the room row clears its blocks; the
     drain never sees block rows.
+  - Every single-mode LiveKit room name carries the epoch it was created at (`mediaRoom`,
+    `ky_<call>_e<epoch>`), and every move into SFU (`enterSFULocked`: join, escalation, media
+    update) advances the epoch first, so a retired room's name is never created again, not
+    even after a removal cleared the room of a call that had stepped down to P2P
+    (`TestSingleRetiredRoomNameNeverRecreated`).
   - Migration tokens are minted under the lock removal fences under, after a last check of the
     call's epoch and room and of each peer's seat and fence, so a removal is either fenced first
     (no token) or retires the room the token names; the join path's `admitSeat` likewise refuses
