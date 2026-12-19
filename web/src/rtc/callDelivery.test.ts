@@ -609,16 +609,41 @@ describe('§1.9 requests from a member are bounded', () => {
     expect(counts(net, a, attempts, g).seals).toBe(before.seals + 1);
   });
 
+  it('changing device records never resets the ask cap: ask-triggered seals per peer and generation stay within askMax', async () => {
+    const net = await call(['a', 'b', 'c']);
+    const a = net.parts.get('a')!;
+    const g = a.keys.currentGeneration;
+    // b's record is an old client's, so each hello naming another device replaces it at once.
+    net.send('b', 'a', { v: 1, t: 'device', device_id: 'DEV_B_000' });
+    await flush();
+    let askSeals = 0;
+    a.sealWith = (_to, key, real) => {
+      if (key.generation === g && key.gone.some((p) => p.startsWith('peer_ask_'))) askSeals++;
+      return real();
+    };
+    for (let i = 0; i < 40; i++) {
+      net.send('b', 'a', { v: 1, t: 'device', device_id: `DEV_B_${String(i).padStart(3, '0')}Y` });
+      net.send('b', 'a', { v: 1, t: 'ask', gone: [`peer_ask_${i}`] });
+      await flush();
+    }
+    await until(() => askSeals >= LIMITS.askMax, 'askMax asks answered');
+    await flush();
+    expect(a.keys.currentGeneration).toBe(g);
+    expect(askSeals).toBe(LIMITS.askMax);
+  });
+
   it('an ask flood is answered once per name set per answerEvery, and at most askMax times per generation', async () => {
     const net = await call(['a', 'b', 'c']);
     const a = net.parts.get('a')!;
     const g = a.keys.currentGeneration;
     const attempts = countSeals(net, a);
     for (let i = 0; i < 100; i++) net.send('b', 'a', { v: 1, t: 'ask', gone: ['peer_gone_1'] });
+    await until(() => counts(net, a, attempts, g).keys === 1, 'the first ask answered');
     await flush();
     expect(counts(net, a, attempts, g)).toEqual({ seals: 1, keys: 1 });
     // New names each time (an honest receiver pages past 64 departed peers this way).
     for (let i = 0; i < 100; i++) net.send('b', 'a', { v: 1, t: 'ask', gone: [`peer_new_${i}`] });
+    await until(() => counts(net, a, attempts, g).keys === LIMITS.askMax, 'askMax asks answered');
     await flush();
     expect(counts(net, a, attempts, g).seals).toBe(LIMITS.askMax);
     await at(60_000);

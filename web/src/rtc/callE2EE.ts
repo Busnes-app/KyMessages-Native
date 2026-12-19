@@ -257,7 +257,7 @@ export interface RotationLimits {
    * this the candidate replaces it.
    */
   probeMs: number;
-  /** Asks answered per peer device and generation (each names up to 64 departed peers). */
+  /** Asks answered per peer and generation, across device changes (each names up to 64 departed peers). */
   askMax: number;
 }
 
@@ -276,7 +276,8 @@ export type KeyEvent =
   | { kind: 'call_key_no_device'; peer: string; generation: number }
   | { kind: 'call_key_refused'; peer: string; rule: 'ceiling' | 'step' | 'newer' | 'budget'; generation: number; jump: number }
   | { kind: 'call_key_jump'; peer: string; from: number; to: number }
-  | { kind: 'call_key_jump_capped'; peer: string }
+  /** A `have` jump not made: JUMP_TOTAL spent, or another rot2 member has no budget left (§1.5). */
+  | { kind: 'call_key_jump_capped'; peer: string; reason: 'total' | 'budget' }
   | { kind: 'call_key_gen_max'; generation: number }
   | { kind: 'call_key_keyframe'; generation: number; n: 1 | 2 }
   | { kind: 'call_key_stalled'; peer: string }
@@ -379,6 +380,13 @@ export class CallKeys {
   private readonly candidates = new Map<string, { record: DeviceRecord; since: number }>();
   private readonly probes = new Map<string, { device_id: string; alive: boolean; timer?: ReturnType<typeof setTimeout> }>();
   private readonly askAnswers = new Map<string, { device_id: string; generation: number; names: Set<string>; count: number; at: number }>();
+  // Each rot2 member's budget for our keys, as it counts it (§1.5), so a `have` jump never goes
+  // past what another member accepts. Reset to BUDGET_START whenever its device record is made
+  // or replaced (or changes rot2); + BUDGET_PER_ROSTER per member joining or leaving in each
+  // roster update we apply; + BUDGET_PER_HELLO per hello from it naming `have` (only recovery
+  // hellos do, which is when it adds that); − ⌈(g2 − g) / STEP⌉ for each of our mints after
+  // the first. Old clients have no budget rule and are not tracked.
+  private readonly credit = new Map<string, number>();
   // `have` jumps (§1.5): when the last one was, and the generations they added beyond the step.
   private lastJump = -Infinity;
   private jumped = 0;
@@ -436,6 +444,7 @@ export class CallKeys {
     // since each of them mints one generation per roster update it applies.
     const changes = left.size + joined.length;
     for (const [peer, b] of this.budget) this.budget.set(peer, b + changes * this.limits.budgetPerRoster);
+    for (const [peer, c] of this.credit) this.credit.set(peer, c + changes * this.limits.budgetPerRoster);
     let rotation: Promise<void> | undefined;
     if (changes > 0) {
       // Its key may already name the departure (it saw it first), or need not any more.
@@ -544,11 +553,15 @@ export class CallKeys {
       // peer is answered once with ours, so either side's hello is enough.
       this.signal(peer, this.hello());
       this.devices.set(peer, record);
+      this.resetCredit(peer);
       answer = this.markAnswer(peer, true);
     } else if (prev.device_id === w.device_id) {
       // The same device again (the join's hello exchange, a recovery hello) keeps its record, so
       // a delivery or resend under way for it stays current; only its caps are updated.
-      prev.rot2 = record.rot2;
+      if (prev.rot2 !== record.rot2) {
+        prev.rot2 = record.rot2;
+        this.resetCredit(peer);
+      }
       answer = this.markAnswer(peer, false);
     } else if (prev.rot2 && this.rot) {
       // Another device under the same peer ID, while the record can prove it is live (§1.4):
@@ -558,6 +571,9 @@ export class CallKeys {
       // An old client's record cannot ack, so the newest hello wins, as before rotation v2.
       answer = this.replace(peer, record);
     }
+    // A recovery hello earned its sender BUDGET_PER_HELLO rotations for our keys (after any reset).
+    const credit = this.credit.get(peer);
+    if (w.have !== undefined && credit !== undefined) this.credit.set(peer, credit + this.limits.budgetPerHello);
     // A receiver ahead of us (§1.5 "Ahead"): jump past its newest, rate-limited and capped. The
     // jump rotation sends the new key to every member, this peer included.
     if (w.have !== undefined && w.have > this.generation) {
@@ -586,6 +602,12 @@ export class CallKeys {
     return true;
   }
 
+  /** A new or replaced device record (or a change of rot2): its budget for our keys starts over. */
+  private resetCredit(peer: string): void {
+    if (this.devices.get(peer)?.rot2) this.credit.set(peer, this.limits.budgetStart);
+    else this.credit.delete(peer);
+  }
+
   /** Spends one of peer's deviceBurst seals for a device change (an answer or a probe). */
   private spendDeviceChange(peer: string): boolean {
     const now = Date.now();
@@ -605,6 +627,7 @@ export class CallKeys {
     this.dropCandidate(peer);
     this.dropAck(peer);
     this.devices.set(peer, record);
+    this.resetCredit(peer);
     this.markAnswer(peer, true);
     if (!this.spendDeviceChange(peer)) {
       this.helloOwed.add(peer);
@@ -678,8 +701,8 @@ export class CallKeys {
 
   /**
    * Whether an ask may be answered now: one naming only peers already answered for this device
-   * and generation waits answerEvery, and at most askMax asks are answered per device and
-   * generation (enough to page through 512 departed peers, 64 at a time).
+   * and generation waits answerEvery, and at most askMax asks are answered per peer and
+   * generation, across device changes (enough to page through 512 departed peers, 64 at a time).
    */
   private mayAnswerAsk(peer: string, gone: string[]): boolean {
     const to = this.devices.get(peer);
@@ -687,9 +710,15 @@ export class CallKeys {
     if (!to || !rot) return true;
     const now = Date.now();
     let a = this.askAnswers.get(peer);
-    if (!a || a.device_id !== to.device_id || a.generation !== rot.generation) {
+    // The count is the peer's for this generation, whatever device its hellos name since; only
+    // the names answered start again for another device, which has not had those answers.
+    if (!a || a.generation !== rot.generation) {
       a = { device_id: to.device_id, generation: rot.generation, names: new Set(), count: 0, at: -Infinity };
       this.askAnswers.set(peer, a);
+    } else if (a.device_id !== to.device_id) {
+      a.device_id = to.device_id;
+      a.names = new Set();
+      a.at = -Infinity;
     }
     if (a.count >= this.limits.askMax) return false;
     if (gone.every((p) => a.names.has(p)) && now - a.at < this.limits.answerEvery) return false;
@@ -702,7 +731,7 @@ export class CallKeys {
   private jumpTarget(peer: string, have: number): number | undefined {
     const { step, jumpMax, jumpEvery, jumpTotal } = this.limits;
     if (this.jumped >= jumpTotal) {
-      this.event({ kind: 'call_key_jump_capped', peer });
+      this.event({ kind: 'call_key_jump_capped', peer, reason: 'total' });
       return undefined;
     }
     const now = Date.now();
@@ -712,6 +741,17 @@ export class CallKeys {
     let target = Math.floor((have - 1) / step) * step + step + 1;
     target = Math.min(target, this.generation + jumpMax);
     target = Math.min(target, this.generation + step + Math.floor((jumpTotal - this.jumped) / step) * step);
+    // No further than every other rot2 member accepts: STEP × its least remaining budget. With
+    // none left, no jump: this hello gets our current key, and neither the JUMP_EVERY slot nor
+    // JUMP_TOTAL is used.
+    const others = [...this.credit].filter(([r]) => r !== peer).map(([, c]) => c);
+    if (others.length > 0) {
+      target = Math.min(target, this.generation + step * Math.min(...others));
+      if (target <= this.generation) {
+        this.event({ kind: 'call_key_jump_capped', peer, reason: 'budget' });
+        return undefined;
+      }
+    }
     this.lastJump = now;
     this.jumped += target - this.generation - step;
     this.event({ kind: 'call_key_jump', peer, from: this.generation, to: target });
@@ -735,6 +775,7 @@ export class CallKeys {
     this.named.delete(peer);
     this.taken.delete(peer);
     this.budget.delete(peer);
+    this.credit.delete(peer);
     this.lastAnswer.delete(peer);
     this.deviceChanges.delete(peer);
     this.helloOwed.delete(peer);
@@ -818,6 +859,12 @@ export class CallKeys {
       return;
     }
     this.endRotation();
+    // Every rot2 member spends ⌈(next − generation) / STEP⌉ when it takes this key (one for an
+    // ordinary rotation); the first key costs nothing.
+    if (this.generation !== 0) {
+      const spend = Math.ceil((next - this.generation) / this.limits.step);
+      for (const [peer, c] of this.credit) this.credit.set(peer, c - spend);
+    }
     this.generation = next;
     const rot: Rotation = {
       generation: next, raw: crypto.getRandomValues(new Uint8Array(32)), open: true, ready: [],

@@ -298,6 +298,56 @@ describe('§1.5 generation acceptance (§5.1 test 6)', () => {
     expect(a.keys.currentGeneration).toBe(g0 + 256);
   });
 
+  it('Jump bound: a member\'s far-ahead `have` moves the sender only as far as every other rot2 member accepts, and repeated claims never make one refuse', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const net = await call(['a', 'r', 'c']);
+    const [a, r, c] = ['a', 'r', 'c'].map((p) => net.parts.get(p)!);
+    const claim = () => net.send('c', 'a', { v: 1, t: 'device', device_id: 'DEV_C_000', caps: ['rot2'], have: a.keys.currentGeneration + 16 * 200 });
+    const rOpens = async () => r.sink.opens('a', await a.sink.encrypt());
+    // r's budget for a is BUDGET_START: the first jump is capped at 4 steps, not JUMP_MAX.
+    const g0 = a.keys.currentGeneration;
+    claim();
+    await net.settle();
+    expect(a.keys.currentGeneration).toBe(g0 + 16 * LIMITS.budgetStart);
+    expect(a.events).toContainEqual({ kind: 'call_key_jump', peer: 'c', from: g0, to: g0 + 16 * LIMITS.budgetStart });
+    expect(await rOpens()).toBe(true);
+    // r has nothing left: the next claims, one per JUMP_EVERY, jump nowhere and use no slot.
+    for (let i = 0; i < 4; i++) {
+      vi.setSystemTime(Date.now() + LIMITS.jumpEvery);
+      const g = a.keys.currentGeneration;
+      claim();
+      await net.settle();
+      expect(a.keys.currentGeneration).toBe(g);
+      expect(await rOpens()).toBe(true);
+    }
+    expect(a.events.filter((e) => e.kind === 'call_key_jump_capped')).toHaveLength(4);
+    expect(a.events).toContainEqual({ kind: 'call_key_jump_capped', peer: 'c', reason: 'budget' });
+    // A roster update earns r one rotation and a's mint spends it: still no room to jump.
+    net.add('d', 'u_d', 'DEV_D_000');
+    await net.parts.get('d')!.keys.start();
+    net.roster(['a', 'r', 'c', 'd']);
+    await net.settle();
+    expect(await rOpens()).toBe(true);
+    let g = a.keys.currentGeneration;
+    vi.setSystemTime(Date.now() + LIMITS.jumpEvery);
+    claim();
+    await net.settle();
+    expect(a.keys.currentGeneration).toBe(g);
+    // r's own recovery hello earns it BUDGET_PER_HELLO, which a counts too; d, new, has
+    // BUDGET_START left. The jump goes as far as the least of them.
+    r.keys.recover('a');
+    await net.settle();
+    g = a.keys.currentGeneration;
+    vi.setSystemTime(Date.now() + LIMITS.jumpEvery);
+    claim();
+    await net.settle();
+    expect(a.keys.currentGeneration).toBe(g + 16 * Math.min(LIMITS.budgetPerHello, LIMITS.budgetStart));
+    expect(await net.parts.get('d')!.sink.opens('a', await a.sink.encrypt())).toBe(true);
+    expect(await rOpens()).toBe(true);
+    for (const p of [r, net.parts.get('d')!]) expect(p.events.filter((e) => e.kind === 'call_key_refused' && e.peer === 'a')).toEqual([]);
+    expect(c.events.filter((e) => e.kind === 'call_key_refused' && e.peer === 'a' && e.rule !== 'budget')).toEqual([]);
+  });
+
   it('Jump cap: forged `have` every 15 s for 24 h adds at most JUMP_TOTAL, then mints nothing and records the cap', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     const net = await call(['a', 'b']);
