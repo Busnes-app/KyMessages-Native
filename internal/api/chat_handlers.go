@@ -1206,3 +1206,13 @@ func writeCallRetirementPending(w http.ResponseWriter, s *Server) {
 		"code":  "call_retirement_pending",
 	})
 }
+
+// writeCallsNotServing answers a call operation this instance may not serve: it lost the
+// database's single-instance lease and is shutting down (chat.ErrNotServing).
+func writeCallsNotServing(w http.ResponseWriter, s *Server) {
+	w.Header().Set("Retry-After", "10")
+	s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+		"error": "Calls are unavailable on this server right now; retry",
+		"code":  "calls_unavailable",
+	})
+}

@@ -200,6 +200,15 @@ func (s *Server) WaitDetached() {
 	s.Close()
 }
 
+// FenceCalls gates call admission and LiveKit token minting on serving: once it reports false
+// every join, escalation and migration token is refused (chat.ErrNotServing). Single mode wires
+// it to the database's single-instance lease (cmd/server single_instance.go). Call before serving.
+func (s *Server) FenceCalls(serving func() bool) {
+	if s.calls != nil {
+		s.calls.SetServingCheck(serving)
+	}
+}
+
 // Close releases background resources held by Server (such as the ephemeral IP hasher's
 // rotation timer). Safe to call multiple times.
 func (s *Server) Close() {

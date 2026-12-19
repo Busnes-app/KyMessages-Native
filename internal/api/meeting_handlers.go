@@ -1110,6 +1110,10 @@ func (s *Server) handleGuestCallJoin(w http.ResponseWriter, r *http.Request) {
 		writeCallRetirementPending(w, s)
 		return
 	}
+	if errors.Is(err, chat.ErrNotServing) {
+		writeCallsNotServing(w, s)
+		return
+	}
 	if errors.Is(err, chat.ErrTenantInactive) {
 		s.writeError(w, http.StatusForbidden, "Meeting is not available")
 		return

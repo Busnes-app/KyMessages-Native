@@ -147,6 +147,10 @@ func (s *Server) handleCallJoin(w http.ResponseWriter, r *http.Request) {
 		writeCallRetirementPending(w, s)
 		return
 	}
+	if errors.Is(err, chat.ErrNotServing) {
+		writeCallsNotServing(w, s)
+		return
+	}
 	if body.RingID != "" && errors.Is(err, store.ErrNotFound) {
 		s.writeError(w, http.StatusNotFound, "Ring not found")
 		return
@@ -276,6 +280,8 @@ func (s *Server) handleCallEscalate(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, store.ErrCallOwnerLost), errors.Is(err, store.ErrCallCleanupPending), errors.Is(err, store.ErrCallStateStale):
 		w.Header().Set("Retry-After", "1")
 		s.writeError(w, http.StatusServiceUnavailable, "Call control is temporarily unavailable; retry")
+	case errors.Is(err, chat.ErrNotServing):
+		writeCallsNotServing(w, s)
 	case err != nil:
 		s.writeError(w, http.StatusInternalServerError, "Failed to escalate call")
 	default:

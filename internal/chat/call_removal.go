@@ -96,8 +96,8 @@ func (m *CallManager) removalBlocked(ctx context.Context, tenantID, roomID, user
 }
 
 // admitSeat is the last step of a single-mode join: the peer must still hold its seat, its user
-// must not be under removal and, when the join minted a token for tokenRoom, the call must still
-// be on that room. A removal fences under this lock and then reads the call's room, so a join
+// must not be under removal, this process must still serve calls (call_serving.go) and, when
+// the join minted a token for tokenRoom, the call must still be on that room. A removal fences under this lock and then reads the call's room, so a join
 // admitted here holds a token for the room that removal retires, or none. seated reports
 // whether a refused peer still holds its seat (the caller takes it back out).
 func (m *CallManager) admitSeat(roomID, peerID, userID, tokenRoom string) (seated, ok bool) {
@@ -107,7 +107,7 @@ func (m *CallManager) admitSeat(roomID, peerID, userID, tokenRoom string) (seate
 	if c == nil || c.peers[peerID] == nil {
 		return false, false
 	}
-	if m.fencedLocked(roomID, userID) || (tokenRoom != "" && c.session.LiveKitRoom != tokenRoom) {
+	if m.fencedLocked(roomID, userID) || (tokenRoom != "" && c.session.LiveKitRoom != tokenRoom) || !m.servingNow() {
 		return true, false
 	}
 	return true, true
@@ -359,6 +359,9 @@ func (m *CallManager) retryRetirement(lkRoom string) {
 func (m *CallManager) EndOrphanedCalls(ctx context.Context) error {
 	if m.routing != nil || m.chatStore == nil {
 		return nil
+	}
+	if !m.servingNow() {
+		return ErrNotServing // without the lease these sessions may be another instance's live calls
 	}
 	n, err := m.chatStore.EndOrphanedCallSessions(ctx, m.livekit != nil)
 	if err != nil {

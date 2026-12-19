@@ -19,7 +19,7 @@ SCIM 2.0, and encrypted KyRecovery backup capsules.
   `$BUILDPLATFORM` and cross-compile for `$TARGETARCH`. Compose runs it as `KY_UID:KY_GID` (required, the
   owner of `./data` and `./backups`) with `cap_drop: [ALL]`, `no-new-privileges`,
   `read_only: true` and a `/tmp` tmpfs; `scripts/check-compose-proxy.sh` fails if any of that is lost.
-  Dockerfile base images are pinned by tag and digest (Dependabot's `docker` entry bumps them). Preserve existing overlay chains. The release target is SQLite, one instance. Single mode is a hard one-instance-per-database constraint: each process holds the `single_instance` job lease (`cmd/server/single_instance.go`) and a second start against the same database is refused (startup waits up to 32 s for a crashed holder's lease to lapse).
+  Dockerfile base images are pinned by tag and digest (Dependabot's `docker` entry bumps them). Preserve existing overlay chains. The release target is SQLite, one instance. Single mode is a hard one-instance-per-database constraint: each process holds the `single_instance` job lease (`cmd/server/single_instance.go`) and a second start against the same database is refused (startup waits up to 32 s for a crashed holder's lease to lapse). A process that loses the lease refuses call operations at once and exits non-zero (`instanceLease.Held`/`Lost`).
 - `make clean` removes generated artifacts only; never runtime data or backups.
 - `cmd/server` `bootstrapAdmin` creates the local admin on an empty database as
   `KY_ADMIN_USERNAME` (default `admin`, passed through by Compose); when `KY_ADMIN_PASSWORD` is

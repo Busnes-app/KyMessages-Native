@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/rtc"
@@ -130,6 +131,8 @@ type CallManager struct {
 	removing    map[string]map[string]int     // roomID ("" for every room) -> userID -> removals
 	retiring    map[string]*pendingRetirement // LiveKit room -> retirement to retry
 	retireLocks map[string]*retireLock        // roomID -> serializes that call's room retirements
+
+	serving atomic.Pointer[func() bool] // call_serving.go; nil serves
 }
 
 // NewCallManager constructs a CallManager and wires it into Hub for signaling & cleanup.
@@ -227,6 +230,9 @@ func (m *CallManager) GetState(roomID string) *CallStatePayload {
 
 // Join starts or joins the active call in req.RoomID, evaluating P2P vs SFU policy.
 func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallResponse, error) {
+	if !m.servingNow() {
+		return nil, ErrNotServing
+	}
 	if m.routing != nil {
 		return m.joinOwned(ctx, req)
 	}
@@ -436,6 +442,10 @@ func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallR
 				return nil, ErrCallSeatLost
 			}
 		}
+		if !m.servingNow() {
+			_ = m.leaveSingle(ctx, req.RoomID, req.UserID, peer)
+			return nil, ErrNotServing
+		}
 		lkURL = m.livekit.WSURL()
 		lkToken = m.livekit.JoinToken(lkRoom, peerID, req.DisplayName, "", rtc.DefaultTokenTTL)
 	}
@@ -454,6 +464,9 @@ func (m *CallManager) Join(ctx context.Context, req JoinCallRequest) (*JoinCallR
 	if seated, ok := m.admitSeat(req.RoomID, peerID, req.UserID, tokenRoom); !ok {
 		if seated {
 			_ = m.leaveSingle(ctx, req.RoomID, req.UserID, peer)
+		}
+		if !m.servingNow() {
+			return nil, ErrNotServing
 		}
 		return nil, ErrCallSeatLost
 	}
@@ -1068,6 +1081,9 @@ func (m *CallManager) evictSingleParticipant(ctx context.Context, ev store.CallE
 // ForceEscalate escalates the active call in roomID to LiveKit SFU (e.g. ICE failure or
 // user-requested escalation). Sets SFUSticky=true when reason is "ice_failed".
 func (m *CallManager) ForceEscalate(ctx context.Context, roomID, userID, reason string) (*CallStatePayload, error) {
+	if !m.servingNow() {
+		return nil, ErrNotServing
+	}
 	if reason == "" {
 		reason = "manual"
 	}
@@ -1510,9 +1526,10 @@ func (m *CallManager) sendMigrations(ctx context.Context, roomID string, session
 		userID string
 		mig    CallMigratePayload
 	}
+	// Nothing is minted once this process may no longer serve calls (call_serving.go).
 	m.mu.Lock()
 	c = m.calls[roomID]
-	if c == nil || c.session.ID != session.ID || c.session.Epoch != session.Epoch || c.session.LiveKitRoom != session.LiveKitRoom {
+	if c == nil || c.session.ID != session.ID || c.session.Epoch != session.Epoch || c.session.LiveKitRoom != session.LiveKitRoom || !m.servingNow() {
 		m.mu.Unlock()
 		return
 	}

@@ -142,14 +142,17 @@ func runServerWithConfig(cfg *config.Config, stop chan os.Signal, onReady func(a
 	if err := api.EnsureTenancyMode(ctx, st, cfg.Tenancy); err != nil {
 		return fmt.Errorf("Tenancy mode check failed: %w", err)
 	}
+	var leaseLost <-chan struct{} // nil in multi mode: never ready
+	var lease *instanceLease
 	if !cfg.Tenancy.IsMultiTenant() {
 		// One single-mode instance per database: its startup ends calls left open, which
 		// would end a second instance's live calls (single_instance.go).
-		release, err := claimSingleInstance(ctx, st, singleInstanceTTL, singleInstanceTTL+2*time.Second)
+		lease, err = claimSingleInstance(ctx, st, singleInstanceTTL, singleInstanceTTL+2*time.Second)
 		if err != nil {
 			return fmt.Errorf("Single-instance check failed: %w", err)
 		}
-		defer release()
+		defer lease.release()
+		leaseLost = lease.Lost()
 	}
 	if err := loadInstallerConfiguration(ctx, cfg, st); err != nil {
 		return fmt.Errorf("Installer configuration unavailable: %w", err)
@@ -161,6 +164,9 @@ func runServerWithConfig(cfg *config.Config, stop chan os.Signal, onReady func(a
 
 	srv := api.NewServer(cfg, st)
 	defer srv.Close()
+	if lease != nil {
+		srv.FenceCalls(lease.Held) // no call admitted or token minted without the lease
+	}
 	if err := srv.BlobsError(); err != nil {
 		return fmt.Errorf("Failed to initialize attachment storage: %w", err)
 	}
@@ -294,6 +300,8 @@ func runServerWithConfig(cfg *config.Config, stop chan os.Signal, onReady func(a
 	select {
 	case <-stop:
 	case runErr = <-serveErr:
+	case <-leaseLost:
+		runErr = errInstanceLeaseLost // exit non-zero so the platform restarts this process
 	}
 	log.Println("[KYMESSAGES] Shutting down gracefully...")
 	srv.CloseChat()

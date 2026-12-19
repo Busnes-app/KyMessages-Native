@@ -139,7 +139,10 @@ Hosted web sign-in still redirects to KyIdentity without offering a password.
 Run exactly one KyMessages instance against a database in the default (single) mode. It keeps
 calls, guest sessions and limits in memory, and at startup it ends every call left open. A
 second instance pointed at the same database is refused at startup. After a crash, the next
-start waits up to 32 seconds for the old instance's claim to lapse.
+start waits up to 32 seconds for the old instance's claim to lapse. An instance that loses its
+claim (it cannot renew it for 30 seconds, or another instance holds it) stops accepting calls
+at once and exits with an error, so run it under a restart policy (Compose uses
+`restart: unless-stopped`).
 
 ### Upgrading a preview
 
