@@ -52,7 +52,7 @@ func (m *CallManager) drainCleanup(ctx context.Context, tenantID, userID string,
 				err = m.livekit.RemoveParticipant(ctx, e.LiveKitRoom, e.PeerID)
 			} else {
 				if m.routing == nil {
-					if err = m.prepareSingleRoomRetirement(ctx, e.TenantID, e.LiveKitRoom); err != nil {
+					if err = m.prepareSingleRoomRetirement(ctx, e.TenantID, e.LiveKitRoom, "guest_revoked"); err != nil {
 						failed = append(failed, err)
 						continue
 					}

@@ -29,6 +29,13 @@ When the user requests a durable behavior change, record it here or in the relev
   With a guest (`hasGuest`), `CallManager.callMode` keeps them within the P2P budget: a join past
   it is `ErrCallFull` (409 `call_full`), and escalate requests and ICE failures are refused
   (`ErrEscalationRefused`).
+- A removal is not a leave (call key rotation v2, Q4): a moderator removing someone from a room
+  (`handleChatRemoveMember`, not a self-leave) and an account revocation call
+  `CallManager.Remove`/`RemoveUser`. In single mode an SFU call then retires its LiveKit room
+  after the peer is gone: queued in `pending_call_evictions`, epoch advanced, survivors migrated
+  (`member_removed`), old room deleted, so a kept or refreshed join token reaches no live room.
+  Leave, `LeaveCall` and a closed socket keep the room (`call_removal_single_test.go`,
+  `call_removal_test.go`). Multi mode retires on every departure already.
 - `chat.Hub.Dispatch` sends an event that carries `user_id` only to that user's sockets, even when
   it also names a room (call signals, call migrations with their LiveKit token, lobby decisions);
   only events without `user_id` fan out to a room (`TestHubUserEventWithRoomReachesOnlyThatUser`).

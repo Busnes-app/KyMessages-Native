@@ -16,12 +16,14 @@ import (
 )
 
 // fakeLiveKit follows real LiveKit: CreateRoom (re)creates a room even after DeleteRoom, and a
-// join to a missing room creates it only when auto_create is on. gate pauses CreateRoom.
+// join to a missing room creates it only when auto_create is on. gate pauses CreateRoom, and
+// onRequest (when set) hears every request's method, room and participant identity in order.
 type fakeLiveKit struct {
 	mu         sync.Mutex
 	rooms      map[string]bool
 	autoCreate bool
 	gate       func(room string)
+	onRequest  func(method, room, identity string)
 	client     *rtc.Client
 }
 
@@ -29,8 +31,14 @@ func newFakeLiveKit(t *testing.T) *fakeLiveKit {
 	t.Helper()
 	f := &fakeLiveKit{rooms: map[string]bool{}}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var in struct{ Name, Room string }
+		var in struct{ Name, Room, Identity string }
 		_ = json.NewDecoder(r.Body).Decode(&in)
+		f.mu.Lock()
+		hook := f.onRequest
+		f.mu.Unlock()
+		if hook != nil {
+			hook(r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:], in.Room+in.Name, in.Identity)
+		}
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/CreateRoom"):
 			f.mu.Lock()

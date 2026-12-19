@@ -666,7 +666,13 @@ func (s *Server) handleChatRemoveMember(w http.ResponseWriter, r *http.Request) 
 
 	for _, change := range changes {
 		for _, id := range change.RemovedIDs {
-			s.calls.Leave(r.Context(), change.RoomID, id)
+			if id == user.ID {
+				// Leaving a room yourself is a voluntary leave: the call keeps its SFU room.
+				s.calls.Leave(r.Context(), change.RoomID, id)
+			} else if err := s.calls.Remove(r.Context(), change.RoomID, id); err != nil {
+				// The membership removal stands; the drain retries the SFU retirement.
+				log.Printf("[CALL] SFU room retirement after a removal remains pending")
+			}
 			s.publishRoomMemberRemoved(r.Context(), change.RoomID, id, change.MembershipGen)
 		}
 		if change.Promoted != "" {
