@@ -142,6 +142,15 @@ func runServerWithConfig(cfg *config.Config, stop chan os.Signal, onReady func(a
 	if err := api.EnsureTenancyMode(ctx, st, cfg.Tenancy); err != nil {
 		return fmt.Errorf("Tenancy mode check failed: %w", err)
 	}
+	if !cfg.Tenancy.IsMultiTenant() {
+		// One single-mode instance per database: its startup ends calls left open, which
+		// would end a second instance's live calls (single_instance.go).
+		release, err := claimSingleInstance(ctx, st, singleInstanceTTL, singleInstanceTTL+2*time.Second)
+		if err != nil {
+			return fmt.Errorf("Single-instance check failed: %w", err)
+		}
+		defer release()
+	}
 	if err := loadInstallerConfiguration(ctx, cfg, st); err != nil {
 		return fmt.Errorf("Installer configuration unavailable: %w", err)
 	}
