@@ -80,3 +80,39 @@ describe('KeyFanout', () => {
     expect(late.log.at(-1)).toBe('send 2');
   });
 });
+
+describe('rotation v2 on the SFU (§1.1, §5.2 test 4)', () => {
+  it('every send key of ours lands in slot 1, and a cut writes the junk key there', async () => {
+    const { keys, set } = await provider();
+    for (const g of [1, 17, 33, 1 + 16 * 1000]) await keys.setSendKey(g, raw(g & 0xff));
+    keys.suspendSend();
+    const self = set.filter(([id]) => id === 'p_self');
+    expect(self.map(([, i]) => i)).toEqual([1, 1, 1, 1, 1]);
+    expect(self.at(-1)![2]).toBe(true);
+  });
+
+  it('a reconnect between the cut and the switch gives the new sink no send key', async () => {
+    const first = await provider();
+    const fan = new KeyFanout(first.keys);
+    await fan.setSendKey(17, raw(1));
+    fan.suspendSend();
+    const fresh = await provider();
+    await fan.attach(fresh.keys);
+    expect(fresh.set.filter(([id]) => id === 'p_self')).toEqual([]);
+    await fan.setSendKey(33, raw(2));
+    expect(fresh.set.filter(([id]) => id === 'p_self')).toEqual([['p_self', 1, false]]);
+  });
+
+  it('a reconnect during the switch\'s import gets the new key once and never the old one', async () => {
+    const first = await provider();
+    const fan = new KeyFanout(first.keys);
+    await fan.setSendKey(17, raw(1));
+    fan.suspendSend();
+    const fresh = await provider();
+    const switching = fan.setSendKey(33, raw(2));
+    const attaching = fan.attach(fresh.keys);
+    await Promise.all([switching, attaching]);
+    const sent = fresh.set.filter(([id]) => id === 'p_self');
+    expect(sent).toEqual([['p_self', 1, false]]);
+  });
+});

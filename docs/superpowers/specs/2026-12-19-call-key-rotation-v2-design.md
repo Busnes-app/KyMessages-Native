@@ -1,7 +1,10 @@
 # Call key rotation v2: same-slot overwrite (amends E2EE §7)
 
-Date: 2026-12-19, revision 4. Status: **design for review and owner decisions; nothing here is
-built.** Implementation starts only after the owner answers §6. It amends the calls section of
+Date: 2026-12-19, revision 4. Status: **accepted and built.** On 19 Dec 2026 the owner accepted
+every recommended answer in §6. Built in: the web client (`web/src/rtc/callE2EE.ts`,
+`callStall.ts`), the server's Q4 part (KyMessages-Native PR #144), and Android
+(KyMessages-for-Android, on livekit-android 2.32). §7 of `2026-11-22-e2ee-design.md` now states
+the built rules (§5.6). The file references below are the pre-build baseline. It amends the calls section of
 `2026-11-22-e2ee-design.md` (§7, E6) and applies to the calls in
 `2026-12-10-cross-org-calls-design.md` (§5 "Calls"). Every other §7 rule is unchanged.
 

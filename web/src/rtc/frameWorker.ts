@@ -21,9 +21,20 @@ scope.onmessage = (e) => {
   // Only the page that made this dedicated worker can post to it; refuse anything else anyway.
   if (e.origin && e.origin !== self.location.origin) return;
   applyMessage(cipher, e.data);
-  // A new send key starts with a key frame, so peers that just got it can decode at once.
-  if (e.data.op === 'send') for (const t of videoSenders) void t.generateKeyFrame?.().catch(() => undefined);
+  // A new send key starts with a key frame, so peers that just got it can decode at once; the
+  // page asks for more once receivers acknowledge the key (rotation v2 §1.4).
+  if (e.data.op === 'send' || e.data.op === 'keyframe') for (const t of videoSenders) void t.generateKeyFrame?.().catch(() => undefined);
 };
+
+// Tells the page which peer's frames did not open, at most every 250 ms per peer: a stall with
+// failed frames is a key mismatch, and the page asks that peer for its key (rotation v2 §1.2).
+const reported = new Map<string, number>();
+function failed(peer: string): void {
+  const now = Date.now();
+  if (now - (reported.get(peer) ?? 0) < 250) return;
+  reported.set(peer, now);
+  (self as unknown as { postMessage(m: unknown): void }).postMessage({ failed: peer });
+}
 scope.onrtctransform = (e) => {
   const t = e.transformer;
   const video = t.options.kind === 'video';
@@ -32,7 +43,10 @@ scope.onrtctransform = (e) => {
   // first frame that opens after a drop, and at most once a second while frames do not open.
   let asked = 0;
   let dropping = false;
-  const onFrame = video && t.options.side === 'recv' ? (passed: boolean) => {
+  const recv = t.options.side === 'recv';
+  const onFrame = recv ? (passed: boolean) => {
+    if (!passed) failed(t.options.peer);
+    if (!video) return;
     if (passed) {
       if (!dropping) return;
       dropping = false;

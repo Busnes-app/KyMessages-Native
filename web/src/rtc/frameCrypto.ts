@@ -11,7 +11,11 @@ export const FRAME_SALT = 'LKFrameEncryptionKey';
 export const KEY_RING = 16;
 const IV_BYTES = 12;
 const TAG_BYTES = 16;
-/** Keys kept per sender, so frames still in flight across a rotation open. */
+/**
+ * Keys kept per sender, so frames still in flight across a rotation open. This helps only senders
+ * that move slot on each rotation (old clients); a rotation v2 sender overwrites one slot, so its
+ * previous key is gone once the new one is installed (rotation v2 §1.6).
+ */
 const KEPT = 4;
 
 export type Side = 'send' | 'recv';
@@ -136,11 +140,13 @@ export type WorkerMessage =
   | { op: 'send'; index: number; key: CryptoKey }
   | { op: 'suspend' }
   | { op: 'peer'; peer: string; index: number; key: CryptoKey }
-  | { op: 'drop'; peer: string };
+  | { op: 'drop'; peer: string }
+  // Asks every video sender for a key frame (rotation v2 §1.4).
+  | { op: 'keyframe' };
 
 export function applyMessage(cipher: FrameCipher, m: WorkerMessage): void {
   if (m.op === 'send') cipher.setSendKey(m.index, m.key);
   else if (m.op === 'suspend') cipher.suspend();
   else if (m.op === 'peer') cipher.setPeerKey(m.peer, m.index, m.key);
-  else cipher.dropPeer(m.peer);
+  else if (m.op === 'drop') cipher.dropPeer(m.peer);
 }
