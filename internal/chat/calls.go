@@ -597,7 +597,7 @@ func (m *CallManager) RevokeTenantGuests(ctx context.Context, tenantID string) e
 	m.mu.Unlock()
 	var errs []error
 	for _, roomID := range roomIDs {
-		if err := m.revokeRoomGuestsSingle(ctx, roomID, ""); err != nil {
+		if err := m.revokeRoomGuestsSingle(ctx, roomID, "", "guest_revoked"); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -624,7 +624,7 @@ func (m *CallManager) DrainPendingGuestCleanup(ctx context.Context, tenantID str
 		m.mu.Unlock()
 		var errs []error
 		for _, roomID := range roomIDs {
-			if err := m.revokeRoomGuestsSingle(ctx, roomID, ""); err != nil {
+			if err := m.revokeRoomGuestsSingle(ctx, roomID, "", "guest_revoked"); err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -638,7 +638,7 @@ func (m *CallManager) DrainPendingGuestCleanup(ctx context.Context, tenantID str
 // prepareSingleRoomRetirement rotates and migrates surviving members of any live
 // single-tenant call still holding livekitRoom (or awaiting replacement setup) before
 // DrainCleanup deletes that LiveKit room, independent of pending queue size.
-func (m *CallManager) prepareSingleRoomRetirement(ctx context.Context, tenantID, livekitRoom string) error {
+func (m *CallManager) prepareSingleRoomRetirement(ctx context.Context, tenantID, livekitRoom, reason string) error {
 	if livekitRoom == "" {
 		return nil
 	}
@@ -652,7 +652,7 @@ func (m *CallManager) prepareSingleRoomRetirement(ctx context.Context, tenantID,
 	m.mu.Unlock()
 	var errs []error
 	for _, roomID := range roomIDs {
-		if err := m.revokeRoomGuestsSingle(ctx, roomID, livekitRoom); err != nil {
+		if err := m.revokeRoomGuestsSingle(ctx, roomID, livekitRoom, reason); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -663,7 +663,8 @@ func (m *CallManager) prepareSingleRoomRetirement(ctx context.Context, tenantID,
 // a LiveKit room, it durably queues full room retirement (so cached 15-minute guest JWTs
 // cannot reconnect), rotates the media epoch/room for surviving internal members, creates
 // the replacement room, and migrates surviving members only once replacement setup succeeds.
-func (m *CallManager) revokeRoomGuestsSingle(ctx context.Context, roomID, retireRoom string) error {
+// reason names the migration: "guest_revoked", or "member_removed" for Remove.
+func (m *CallManager) revokeRoomGuestsSingle(ctx context.Context, roomID, retireRoom, reason string) error {
 	var queuedRoom string
 	for {
 		m.mu.Lock()
@@ -770,7 +771,7 @@ func (m *CallManager) revokeRoomGuestsSingle(ctx context.Context, roomID, retire
 			m.mu.Unlock()
 
 			m.broadcastState(ctx, roomID, statePayload)
-			m.sendMigrations(ctx, roomID, sessionCopy, "guest_revoked", statePayload.Peers, survivors)
+			m.sendMigrations(ctx, roomID, sessionCopy, reason, statePayload.Peers, survivors)
 			return nil
 		}
 
@@ -876,6 +877,77 @@ func (m *CallManager) Leave(ctx context.Context, roomID, userID string) {
 		return
 	}
 	_ = m.leaveSingle(ctx, roomID, userID, nil)
+}
+
+// Remove takes userID out of the call in roomID because someone else removed them (a room
+// moderator, or an account revocation), not because they left. In single mode an SFU call also
+// retires its LiveKit room once the peer is gone, as for guests: the epoch advances, the
+// survivors move to a new room and the old one is deleted, so a join token (or a token from
+// LiveKit's refresh) the removed participant kept reaches no live room (call key rotation v2,
+// Q4). A voluntary leave (Leave, LeaveCall, a closed socket) keeps the room. Multi mode already
+// retires the room on every departure. The retirement is queued in pending_call_evictions
+// before it runs, so a LiveKit failure stays retryable by the drain.
+func (m *CallManager) Remove(ctx context.Context, roomID, userID string) error {
+	if m.routing != nil {
+		return m.leaveOwned(ctx, roomID, userID, "", false)
+	}
+	var lkRoom, tenantID string
+	m.mu.Lock()
+	if c := m.calls[roomID]; c != nil {
+		for _, p := range c.peers {
+			if p.UserID == userID {
+				lkRoom, tenantID = c.session.LiveKitRoom, c.session.TenantID
+				break
+			}
+		}
+	}
+	m.mu.Unlock()
+	// The peer leaves first, so the retirement's migration never names it.
+	leaveErr := m.leaveSingle(ctx, roomID, userID, nil)
+	if lkRoom == "" || m.livekit == nil {
+		return leaveErr
+	}
+	return errors.Join(leaveErr, m.retireSingleRoom(ctx, tenantID, lkRoom, "member_removed"))
+}
+
+// RemoveUser is Remove for every call userID is in (an account revocation).
+func (m *CallManager) RemoveUser(ctx context.Context, userID string) error {
+	if m.routing != nil {
+		m.HandleDisconnect(userID, 0)
+		return nil
+	}
+	m.mu.Lock()
+	roomIDs := make([]string, 0, len(m.userCalls[userID]))
+	for rid := range m.userCalls[userID] {
+		roomIDs = append(roomIDs, rid)
+	}
+	m.mu.Unlock()
+	var errs []error
+	for _, rid := range roomIDs {
+		errs = append(errs, m.Remove(ctx, rid, userID))
+	}
+	return errors.Join(errs...)
+}
+
+// retireSingleRoom durably queues livekitRoom's retirement, moves any call still on it to a new
+// epoch and room, deletes the old room, and clears the queue entry.
+func (m *CallManager) retireSingleRoom(ctx context.Context, tenantID, livekitRoom, reason string) error {
+	ev := store.CallEviction{TenantID: tenantID, LiveKitRoom: livekitRoom}
+	if m.chatStore != nil {
+		if err := m.chatStore.QueueCallEviction(ctx, ev); err != nil {
+			return err
+		}
+	}
+	if err := m.prepareSingleRoomRetirement(ctx, tenantID, livekitRoom, reason); err != nil {
+		return err
+	}
+	if err := m.livekit.DeleteRoom(ctx, livekitRoom); err != nil {
+		return err
+	}
+	if m.chatStore != nil {
+		return m.chatStore.ClearCallEviction(ctx, ev)
+	}
+	return nil
 }
 
 // leaveSingle removes userID from a single-tenant call. When the call uses LiveKit, the

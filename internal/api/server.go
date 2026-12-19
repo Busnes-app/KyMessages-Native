@@ -422,7 +422,11 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 
 	// Every step runs; any failure is returned so a pending org revocation stays pending (DB-M6).
 	revokeUser := func(ctx context.Context, userID string) error {
-		callMgr.HandleDisconnect(userID, 0)
+		// A revocation is a removal: in single mode an SFU call retires its room (Remove). A
+		// failed retirement stays queued for the drain and does not hold the revocation.
+		if err := callMgr.RemoveUser(ctx, userID); err != nil {
+			log.Printf("[CALL] SFU room retirement after a revocation remains pending")
+		}
 		return errors.Join(chatHub.RevokeUser(ctx, userID), s.revokeAgentsForOwner(ctx, userID))
 	}
 	kyidentity.OnUserRevoked(revokeUser)
