@@ -10,9 +10,10 @@ import (
 	"github.com/Busnes-app/ky_server_base/internal/store"
 )
 
-// Council round 3 on call key rotation v2 (Q4): nothing records which tokens were handed out, so
-// a removal retires the current room of the chat room's active call, a restart retires every
-// room from before it, and an account revocation covers every room the user belongs to.
+// Council round 3 on call key rotation v2 (Q4): a removal retires the current room of the chat
+// room's active call, a restart retires every room from before it, and an account revocation
+// covers every room the user belongs to (and, call_removal_issued_test.go, every room it holds a
+// token for).
 
 // addRoom creates another chat room in c's org with members and seats joiners on its SFU call.
 func (c *sfuCall) addRoom(t *testing.T, name string, members []string, joiners ...string) (string, map[string]*JoinCallResponse) {

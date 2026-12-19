@@ -33,10 +33,14 @@ When the user requests a durable behavior change, record it here or in the relev
   removing someone from a room (`handleChatRemoveMember`, not a self-leave) and an account
   revocation call `CallManager.Remove`/`RemoveUser`. Leave, `LeaveCall` and a closed socket keep
   the room. Multi mode retires on every departure already. In single mode (`call_removal.go`):
-  - Nothing records which LiveKit tokens were handed out. A removal retires the current LiveKit
-    room (and any room still being retired) of the chat room's active call, whether or not the
-    removed user is seated. `RemoveUser` does this for every room the user belongs to
-    (`ListUserRoomIDs`) or is seated in.
+  - A removal retires the current LiveKit room (and any room still being retired) of the chat
+    room's active call, whether or not the removed user is seated, and every other room of that
+    call the user was handed a token for. `RemoveUser` does this for every room the user belongs
+    to (`ListUserRoomIDs`), is seated in, or holds a token for. Tokens handed out (`admitSeat`,
+    `sendMigrations`) are recorded in memory per LiveKit room and user (`issued`,
+    `recordIssuedLocked`) until the room is deleted (`forgetIssued`: removal retirement, drain) or
+    its call ends; a restart needs no record, since it ends every call and deletes its room.
+    Multi mode records nothing.
   - The call's room name and epoch persist in `call_sessions` (`livekit_room`, `epoch`), but
     single mode holds active calls only in memory and does not rebuild them, and serves one
     instance per database (`single_instance` lease, below). So startup
@@ -75,7 +79,7 @@ When the user requests a durable behavior change, record it here or in the relev
     `call_retirement_pending` with `"removed": true` (the membership removal stands), and a
     revocation returns it to its caller. The join route re-reads membership after `Join` and
     takes a seat back out (as a removal, no token sent) if a removal committed meanwhile.
-  - Tests: `call_removal_single_test.go`, `call_removal_fail_test.go`,
+  - Tests: `call_removal_single_test.go`, `call_removal_issued_test.go`, `call_removal_fail_test.go`,
     `call_removal_restart_test.go` (chat and api), `call_removal_test.go`,
     `call_removal_access_test.go`, store `call_removal_test.go`.
 - `chat.Hub.Dispatch` sends an event that carries `user_id` only to that user's sockets, even when

@@ -132,6 +132,11 @@ type CallManager struct {
 	retiring    map[string]*pendingRetirement // LiveKit room -> retirement to retry
 	retireLocks map[string]*retireLock        // roomID -> serializes that call's room retirements
 
+	// Single mode: LiveKit rooms whose tokens were handed out, kept until the room is deleted or
+	// its call ends (call_removal.go), so a removal also finds rooms the user has since left.
+	issued       map[string]*issuedRoom         // LiveKit room -> its call and token holders
+	issuedByUser map[string]map[string]struct{} // userID -> LiveKit rooms
+
 	serving atomic.Pointer[func() bool] // call_serving.go; nil serves
 }
 
@@ -776,6 +781,7 @@ func (m *CallManager) revokeRoomGuestsSingleLocked(ctx context.Context, roomID, 
 			c.retiringRoom = ""
 			c.stopStepDownLocked()
 			delete(m.calls, roomID)
+			m.forgetCallIssuedLocked(c.session.ID)
 			endPayload := m.buildStateLocked(c, false)
 			sessionID := c.session.ID
 			m.mu.Unlock()
@@ -1030,6 +1036,7 @@ func (m *CallManager) leaveSingle(ctx context.Context, roomID, userID string, on
 		if len(c.peers) == 0 {
 			c.stopStepDownLocked()
 			delete(m.calls, roomID)
+			m.forgetCallIssuedLocked(c.session.ID)
 			endPayload := m.buildStateLocked(c, false)
 			sessionID := c.session.ID
 			m.mu.Unlock()
@@ -1549,6 +1556,7 @@ func (m *CallManager) sendMigrations(ctx context.Context, roomID string, session
 		if session.Mode == store.CallModeSFULiveKit && m.livekit != nil {
 			mig.LiveKitURL = m.livekit.WSURL()
 			mig.LiveKitToken = m.livekit.JoinToken(session.LiveKitRoom, p.PeerID, p.DisplayName, "", rtc.DefaultTokenTTL)
+			m.recordIssuedLocked(c, session.LiveKitRoom, p.UserID)
 		}
 		out = append(out, outgoing{p.UserID, mig})
 	}
