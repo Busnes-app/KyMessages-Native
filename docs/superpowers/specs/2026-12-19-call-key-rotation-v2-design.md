@@ -28,6 +28,30 @@ Baseline: KyMessages-Native `origin/main` at `47a4f16`, KyMessages-for-Android `
   participant's key for its index on every frame, so existing cryptors pick up the new key with
   no private API.
 
+### 0.1 What clients do today
+
+This is `web/src/rtc/callE2EE.ts` `CallKeys`. Android's `CallKeys.kt` mirrors it.
+
+- **A fresh key per call.** `start()` calls `rotate(false)`, which mints generation 1 from
+  `crypto.getRandomValues`. No key carries over between calls or meetings.
+- **Rotation on every roster change.** `setMembers` calls `rotate` whenever a member peer joins
+  **or** leaves. A join rotation means a newcomer never gets a key that encrypted media from
+  before it joined. A leave rotation means a departed peer's key stops being used.
+- **On a leave, sending already pauses until delivery.** `rotate(true)` calls
+  `frames.suspendSend()` before any await: junk key in the SFU slot, no P2P send key. It then
+  awaits `deliver` to every known device (seal, then signal, per peer, in parallel). Only then
+  does it call `setSendKey` with the new generation. It does **not** wait for receivers to
+  acknowledge or install the key. Receivers drop every remaining sender's keys on the same
+  departure, and install each new key once its `gone` lists name every departed peer.
+- **On a join there is no pause.** The sender keeps sending under the old key while it
+  delivers, then switches.
+- **Every rotation moves to a new slot** (`generation % 16`, generation + 1). That is the step
+  §1 changes.
+
+So a partial "pause and sync" already exists on leave: pause until the key is sent, not until
+it is acknowledged. This amendment keeps that pause. It changes the slot, and it changes the
+send order so every key leaves at once (§1.2). §3 decides whether to also wait for acks.
+
 ## 1. Same-slot overwrite rotation
 
 ### 1.1 The rule: generations step by 16
@@ -44,8 +68,10 @@ slot. Generations stay well inside each client's integer range: web checks
 
 ### 1.2 Protocol, step by step
 
-Who mints, and when (unchanged): **every participant mints its own key** at join and whenever
-the member roster it sees changes (anyone joins or leaves). No one mints a key for anyone else.
+Who mints, and when (unchanged): **every participant mints its own key**, fresh and random for
+each call, at join and whenever the member roster it sees changes (anyone joins or leaves). No
+one mints a key for anyone else. The join rotation stays: it keeps a newcomer from decrypting
+media sent before it joined, even if it later gets that media from the SFU.
 
 On a roster change, the sender:
 
@@ -270,6 +296,7 @@ call where one exists. It may not reach into LiveKit internals to do so.
 3. It switches, resumes, and forces a keyframe.
 
 **Immediate switch** (§1.2): switch as soon as the keys are sent, and force a keyframe on acks.
+On a leave, this is today's behaviour (§0.1): pause until delivery, not until acks.
 
 | | Immediate switch (+ keyframe on ack) | Pause and sync |
 |---|---|---|
