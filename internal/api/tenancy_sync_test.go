@@ -1167,3 +1167,112 @@ func TestTenancyFullReadAppliesOnlyChangedOrgs(t *testing.T) {
 		t.Fatalf("restored orgs not re-admitted: %d active", got)
 	}
 }
+
+func (e *syncEnv) get(t *testing.T, path, tok string) *httptest.ResponseRecorder {
+	t.Helper()
+	return doBearerJSON(t, e.srv, http.MethodGet, path, tok, nil, nil)
+}
+
+// While serving, the start-up limit still holds: once no replica has recorded a KyIdentity sync
+// for 24 hours, stored org admission is not trusted. An org KyIdentity suspended after the last
+// sync, and every other org, is refused (503 tenancy_stale, /readyz 503) while KyIdentity stays
+// unreachable; the next successful sync restores service and applies the suspension.
+func TestTenancyStaleSyncFailsTenantTrafficClosed(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	e := newSyncEnv(t)
+	revoked, kept := syncOrgID(0), syncOrgID(1)
+	orgs := []listedOrg{
+		{ID: revoked, Status: "active", Enabled: true, Revision: 10},
+		{ID: kept, Status: "active", Enabled: true, Revision: 11},
+	}
+	e.dir.list(orgs...)
+	if err := e.kyid.StartupSync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, revokedTok := createOrgUser(t, e.st, "usr_stale_revoked", "stalerevoked", "user", revoked)
+	_, keptTok := createOrgUser(t, e.st, "usr_stale_kept", "stalekept", "user", kept)
+	if err := e.srv.EnforceTenancyFreshness(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, tok := range []string{revokedTok, keptTok} {
+		if rec := e.get(t, "/api/v1/rooms", tok); rec.Code != http.StatusOK {
+			t.Fatalf("fresh sync refused a member: %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	if rec := e.get(t, "/readyz", ""); rec.Code != http.StatusOK {
+		t.Fatalf("readyz on a fresh sync: %d", rec.Code)
+	}
+
+	// KyIdentity suspends one org, then cannot be reached; the last sync ages past the limit.
+	orgs[0] = listedOrg{ID: revoked, Status: "suspended", Enabled: true, Revision: 12}
+	e.dir.list(orgs[1], orgs[0])
+	e.dir.mu.Lock()
+	e.dir.down = true
+	e.dir.mu.Unlock()
+	if err := e.srv.SyncTenancy(ctx, false); err == nil {
+		t.Fatal("sync succeeded with KyIdentity down")
+	}
+	e.setSyncedAt(t, time.Now().Add(-sso.StartupSyncMaxAge-time.Minute))
+	api.ExpireTenancyFreshnessCacheForTest(e.srv)
+	for _, tok := range []string{revokedTok, keptTok} {
+		rec := e.get(t, "/api/v1/rooms", tok)
+		var body struct{ Code string }
+		_ = json.Unmarshal(rec.Body.Bytes(), &body)
+		if rec.Code != http.StatusServiceUnavailable || body.Code != "tenancy_stale" || rec.Header().Get("Retry-After") == "" {
+			t.Fatalf("stale sync served a member: %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	if rec := e.get(t, "/readyz", ""); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("readyz while stale: %d", rec.Code)
+	}
+	if rec := e.get(t, "/api/settings", ""); rec.Code != http.StatusOK {
+		t.Fatalf("public settings refused while stale: %d", rec.Code)
+	}
+	// Live sockets and pushes use the same answer.
+	if ok, err := api.IsTenantActiveForTest(e.srv, ctx, kept); ok || err != nil {
+		t.Fatalf("stale sync kept an org serving its sockets: %v %v", ok, err)
+	}
+	// A failed sync changes nothing.
+	if err := e.srv.SyncTenancy(ctx, false); err == nil {
+		t.Fatal("sync succeeded with KyIdentity down")
+	}
+	if rec := e.get(t, "/api/v1/rooms", keptTok); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("failed sync restored service: %d", rec.Code)
+	}
+
+	// KyIdentity answers again: the suspension applies and the other org serves.
+	e.dir.mu.Lock()
+	e.dir.down = false
+	e.dir.mu.Unlock()
+	if err := e.srv.SyncTenancy(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if rec := e.get(t, "/api/v1/rooms", keptTok); rec.Code != http.StatusOK {
+		t.Fatalf("successful sync did not restore service: %d %s", rec.Code, rec.Body.String())
+	}
+	// The suspension ended the org's sessions (401 session_revoked) and its org check refuses (403).
+	if rec := e.get(t, "/api/v1/rooms", revokedTok); rec.Code != http.StatusUnauthorized && rec.Code != http.StatusForbidden {
+		t.Fatalf("org suspended upstream served after the sync: %d %s", rec.Code, rec.Body.String())
+	}
+	if got := e.status(t, revoked); got != store.TenantStatusSuspended {
+		t.Fatalf("upstream suspension not applied: %s", got)
+	}
+	if rec := e.get(t, "/readyz", ""); rec.Code != http.StatusOK {
+		t.Fatalf("readyz after a successful sync: %d", rec.Code)
+	}
+}
+
+// Single mode has no KyIdentity org list: the freshness limit never applies.
+func TestTenancyFreshnessOffInSingleMode(t *testing.T) {
+	t.Parallel()
+	srv, _, _ := setupTestServer(t)
+	if err := srv.EnforceTenancyFreshness(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/readyz", "/api/settings", "/api/auth/me"} {
+		if rec := doBearerJSON(t, srv, http.MethodGet, path, "", nil, nil); rec.Code != http.StatusOK {
+			t.Fatalf("%s in single mode: %d %s", path, rec.Code, rec.Body.String())
+		}
+	}
+}

@@ -167,6 +167,13 @@ func runServerWithConfig(cfg *config.Config, stop chan os.Signal, onReady func(a
 			return fmt.Errorf("Tenancy sync failed: %w", err)
 		}
 		go func() { defer close(startupSyncDone); <-ended; scancel() }()
+		// While serving, the same 24-hour limit holds: tenant traffic fails closed (503
+		// tenancy_stale, /readyz 503) once no replica has recorded a sync for that long.
+		if err := srv.EnforceTenancyFreshness(ctx); err != nil {
+			cancel()
+			<-startupSyncDone
+			return fmt.Errorf("Tenancy freshness check failed: %w", err)
+		}
 	} else {
 		close(startupSyncDone)
 	}

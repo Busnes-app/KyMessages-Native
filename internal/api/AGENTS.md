@@ -134,6 +134,16 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   `SyncTenancy(full)` is the leased
   `tenancy_sync` job (incremental every 10 s, full once a day when `TenancyFullSyncDue`);
   `StartupTenancySync` runs before serving. `handleKyIdentitySyncWebhook` answers `403` for `sso.ErrSyncStaffOrgProtected`.
+- Serving-time freshness (multi mode, `tenancy_freshness.go`): after `EnforceTenancyFreshness`
+  (cmd/server, once the start-up sync let the replica serve), when `tenancy.kyidentity_synced_at`
+  (any replica's last successful sync) is at least `sso.StartupSyncMaxAge` (24 h) old, every
+  `/api/` route answers 503 `tenancy_stale` with `Retry-After` except `/api/settings` and
+  KyIdentity's signed `/api/sso/kyidentity/sync` and `/logout`; `isTenantActive`,
+  `batchTenantsActive` and `isMeetingGuestsAllowed` answer inactive, so live sockets close and
+  pushes stop; `GET /readyz` answers 503 `{"status":"tenancy_stale"}`, else 200. The time is
+  cached and re-read at most every 10 s (2 s deadline; a failed read keeps the cached time, which
+  only ages); a successful local `SyncTenancy` forces a re-read. Single mode never enables it
+  (`TestTenancyStaleSyncFailsTenantTrafficClosed`, `TestTenancyFreshnessOffInSingleMode`).
 - Suspension (multi mode): `writeAuthError` answers `auth.ErrOrgInactive` with 403
   "Organization is suspended or inactive"; `chatSessionCheck` (each socket ping, call admission)
   requires the user's org active; push already skips it (`ListPushRecipients` joins

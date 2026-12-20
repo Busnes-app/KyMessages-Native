@@ -234,6 +234,14 @@ Multi mode, `origin/main` plus PR #27. Every row has a cross-org test in
      succeeds; it waits for the read up to its deadline. This bounds the coupling: an
      ordinary restart or a rolling deploy during a KyIdentity outage stays up. The
      `RESTORE.md` multi section (PR 2) says to restart every replica after a restore.
+   - **while serving**, the same 24-hour limit holds. When no replica has recorded a successful
+     sync for 24 hours, stored admission may miss a suspension, deletion or erasure KyIdentity
+     made since, so tenant traffic fails closed: every `/api/` route except the public settings
+     and KyIdentity's signed sync and back-channel logout answers 503 `tenancy_stale`, live
+     sockets close, pushes stop, and `/readyz` answers 503. The next successful sync by any
+     replica restores service (each replica re-reads the time at most every 10 seconds) and
+     applies what changed. A KyIdentity outage therefore has about 24 hours before tenant
+     traffic stops, whether or not replicas restart.
 
    A full read (daily or at a start) compares the list with every stored tenant and directory
    row in one query and applies only orgs whose stored state differs from what applying them

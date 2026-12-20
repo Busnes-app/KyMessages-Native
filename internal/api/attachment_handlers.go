@@ -959,7 +959,11 @@ func (s *Server) SyncTenancy(ctx context.Context, full bool) error {
 	if !s.config.Tenancy.IsMultiTenant() {
 		return nil
 	}
-	return s.kyidentity.SyncTenancy(ctx, full, false)
+	err := s.kyidentity.SyncTenancy(ctx, full, false)
+	if err == nil {
+		s.noteTenancySynced()
+	}
+	return err
 }
 
 // TenancyFullSyncDue reports whether the daily full read is due.
