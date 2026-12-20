@@ -17,14 +17,16 @@ import (
 //
 // LiveKit join tokens cannot be revoked, only made useless by deleting their room. A removal
 // retires the call's current room (and a room still being retired) whether or not the removed
-// user is seated, and every other room of the call the user was handed a token for, so a token
-// they kept after leaving reaches no live room. Which rooms each user was handed tokens for is
-// kept in memory (issued) from the mint until the room is deleted or its call ends, so an account
-// revocation also reaches a call the user left after leaving its chat room. The room name and
-// epoch live in the call's call_sessions row; single mode keeps active calls only in memory, so
-// at startup EndOrphanedCalls ends every call session a restart left open and queues its room,
-// and the startup drain deletes those rooms before serving. A token from before a restart
-// therefore reaches no live room either.
+// user is seated, and every other room the user was handed a token for, so a token they kept
+// after leaving reaches no live room. Which rooms each user was handed tokens for is recorded
+// durably (store call_issued_rooms) before the token is minted, and the record goes only in the
+// transaction that confirms the room deleted (ClearCallEviction), so a removal or an account
+// revocation finds every such room however the user left: the call, the chat room, or both.
+// A call that ends queues every room it handed tokens for and deletes them (endCallSingle).
+// The room name and epoch live in the call's call_sessions row; single mode keeps active calls
+// only in memory, so at startup EndOrphanedCalls ends every call session a restart left open and
+// queues its room and every recorded room, and the startup drain deletes those rooms before
+// serving. A token from before a restart therefore reaches no live room either.
 //
 // The retirement and a block keeping the removed user out of that chat room's calls are queued
 // together in pending_call_evictions (store.QueueCallRemoval). Join and every token minted for
@@ -52,66 +54,43 @@ type pendingRetirement struct {
 	timer  *time.Timer
 }
 
-// issuedRoom is a single-mode LiveKit room whose tokens were handed out: its call and the users
-// who hold them. The entry goes when the room is deleted (forgetIssued) or its call ends
-// (forgetCallIssuedLocked): every room name carries a call ID and epoch and is never created
-// again, and an ended call's departed peers were evicted from it. Nothing persists it: a restart
-// ends every call and deletes its room before serving (EndOrphanedCalls).
-type issuedRoom struct {
-	tenantID, roomID, callID string
-	users                    map[string]struct{}
+// recordIssued durably records that userIDs are about to be handed a token for lkRoom of
+// session's call. Single mode writes it before minting (Join, sendMigrations): a removal fences
+// the user and then reads the record, so any token minted after a check the fence did not stop
+// names a room the removal finds. Multi mode retires on every departure and records nothing.
+func (m *CallManager) recordIssued(ctx context.Context, session store.CallSession, lkRoom string, userIDs ...string) error {
+	if m.routing != nil || m.chatStore == nil || lkRoom == "" {
+		return nil
+	}
+	return m.chatStore.RecordCallIssuedRoom(ctx, store.CallIssuedRoom{
+		TenantID: session.TenantID, LiveKitRoom: lkRoom, RoomID: session.RoomID, CallID: session.ID,
+	}, userIDs)
 }
 
-// recordIssuedLocked notes, under m.mu and before the token leaves, that userID holds a token
-// for lkRoom of call c. Multi mode retires on every departure and records nothing.
-func (m *CallManager) recordIssuedLocked(c *activeCall, lkRoom, userID string) {
-	if m.routing != nil || lkRoom == "" {
+// endCallSingle ends a single-mode call whose last peer is gone: its session ends and every room
+// it handed tokens for is queued for retirement in one transaction, then deleted. A room whose
+// deletion fails stays queued for the reconciliation and startup drains.
+func (m *CallManager) endCallSingle(ctx context.Context, tenantID, callID string) {
+	if m.chatStore == nil {
 		return
 	}
-	if m.issued == nil {
-		m.issued = make(map[string]*issuedRoom)
-		m.issuedByUser = make(map[string]map[string]struct{})
-	}
-	r := m.issued[lkRoom]
-	if r == nil {
-		r = &issuedRoom{tenantID: c.session.TenantID, roomID: c.session.RoomID, callID: c.session.ID, users: map[string]struct{}{}}
-		m.issued[lkRoom] = r
-	}
-	r.users[userID] = struct{}{}
-	if m.issuedByUser[userID] == nil {
-		m.issuedByUser[userID] = make(map[string]struct{})
-	}
-	m.issuedByUser[userID][lkRoom] = struct{}{}
-}
-
-// forgetIssued drops lkRoom's token holders once the room is deleted.
-func (m *CallManager) forgetIssued(lkRoom string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.forgetIssuedLocked(lkRoom)
-}
-
-func (m *CallManager) forgetIssuedLocked(lkRoom string) {
-	r := m.issued[lkRoom]
-	if r == nil {
+	rooms, err := m.chatStore.EndCallSessionRetiringRooms(ctx, tenantID, callID, time.Now().UTC().UnixMilli())
+	if err != nil {
+		log.Printf("[CALL] ending call %s failed", callID)
 		return
 	}
-	delete(m.issued, lkRoom)
-	for uid := range r.users {
-		if rooms := m.issuedByUser[uid]; rooms != nil {
-			delete(rooms, lkRoom)
-			if len(rooms) == 0 {
-				delete(m.issuedByUser, uid)
-			}
+	if m.livekit == nil || len(rooms) == 0 {
+		return
+	}
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	for _, lk := range rooms {
+		if err := m.livekit.DeleteRoom(dctx, lk); err != nil {
+			log.Printf("[CALL] SFU room retirement after call %s ended remains pending", callID)
+			continue
 		}
-	}
-}
-
-// forgetCallIssuedLocked drops the token holders of every room of an ended call.
-func (m *CallManager) forgetCallIssuedLocked(callID string) {
-	for lk, r := range m.issued {
-		if r.callID == callID {
-			m.forgetIssuedLocked(lk)
+		if err := m.chatStore.ClearCallEviction(dctx, store.CallEviction{TenantID: tenantID, LiveKitRoom: lk}); err != nil {
+			log.Printf("[CALL] clearing an ended call's SFU room retirement failed")
 		}
 	}
 }
@@ -178,9 +157,6 @@ func (m *CallManager) admitSeat(roomID, peerID, userID, tokenRoom string) (seate
 	if m.fencedLocked(roomID, userID) || (tokenRoom != "" && c.session.LiveKitRoom != tokenRoom) || !m.servingNow() {
 		return true, false
 	}
-	if tokenRoom != "" {
-		m.recordIssuedLocked(c, tokenRoom, userID)
-	}
 	return true, true
 }
 
@@ -203,9 +179,9 @@ func (m *CallManager) Remove(ctx context.Context, roomID, userID string) error {
 	return m.removeSingle(ctx, roomID, userID)
 }
 
-// RemoveUser is Remove for every chat room userID belongs to, is seated in, or holds a LiveKit
-// token for (issued), that has an active call (an account revocation). The user stays fenced
-// from every room until all of them are done.
+// RemoveUser is Remove for every chat room userID belongs to, is seated in, or was handed a
+// LiveKit token for (call_issued_rooms) (an account revocation). The user stays fenced from
+// every room until all of them are done.
 func (m *CallManager) RemoveUser(ctx context.Context, userID string) error {
 	if m.routing != nil {
 		m.HandleDisconnect(userID, 0)
@@ -217,9 +193,6 @@ func (m *CallManager) RemoveUser(ctx context.Context, userID string) error {
 	for rid := range m.userCalls[userID] {
 		rooms[rid] = struct{}{}
 	}
-	for lk := range m.issuedByUser[userID] {
-		rooms[m.issued[lk].roomID] = struct{}{}
-	}
 	tenants := map[string]struct{}{}
 	for _, c := range m.calls {
 		tenants[c.session.TenantID] = struct{}{}
@@ -229,6 +202,15 @@ func (m *CallManager) RemoveUser(ctx context.Context, userID string) error {
 
 	var errs []error
 	if m.chatStore != nil {
+		// Read after the fence: every token minted from here on was stopped by it, and every
+		// earlier one was recorded before it was minted.
+		issued, err := m.chatStore.CallIssuedRooms(ctx, userID)
+		if err != nil {
+			errs = append(errs, err)
+		}
+		for _, r := range issued {
+			rooms[r.RoomID] = struct{}{}
+		}
 		for tenantID := range tenants {
 			ids, err := m.chatStore.ListUserRoomIDs(ctx, tenantID, userID)
 			if err != nil {
@@ -269,23 +251,33 @@ func (m *CallManager) removeSingle(ctx context.Context, roomID, userID string) e
 		add(c.session.LiveKitRoom)
 		add(c.retiringRoom)
 	}
-	// Any other room of this chat room's call the user holds a token for (an earlier epoch kept
-	// over a step-down) is deleted too.
-	for lk := range m.issuedByUser[userID] {
-		if r := m.issued[lk]; r.roomID == roomID {
-			if tenantID == "" {
-				tenantID = r.tenantID
+	m.mu.Unlock()
+	// Every other room of this chat room the user was handed a token for (an earlier epoch kept
+	// over a step-down, a room of an earlier call) is retired too. Read after the fence above.
+	var errs []error
+	if m.chatStore != nil {
+		issued, err := m.chatStore.CallIssuedRooms(ctx, userID)
+		if err != nil {
+			errs = append(errs, err)
+		}
+		for _, r := range issued {
+			if r.RoomID != roomID {
+				continue
 			}
-			add(lk)
+			if tenantID == "" {
+				tenantID = r.TenantID
+			}
+			if r.TenantID == tenantID {
+				add(r.LiveKitRoom)
+			}
 		}
 	}
-	m.mu.Unlock()
 	if len(retire) == 0 || m.livekit == nil {
 		// No LiveKit room to retire (a P2P call, or no call): an ordinary departure.
-		return m.leaveSingle(ctx, roomID, userID, nil)
+		errs = append(errs, m.leaveSingle(ctx, roomID, userID, nil))
+		return errors.Join(errs...)
 	}
 
-	var errs []error
 	queued := map[string]bool{}
 	for _, lk := range retire {
 		if m.chatStore == nil {
@@ -343,7 +335,6 @@ func (m *CallManager) dropPeerSingle(ctx context.Context, roomID, userID string)
 	if ended {
 		c.stopStepDownLocked()
 		delete(m.calls, roomID)
-		m.forgetCallIssuedLocked(c.session.ID)
 		payload = m.buildStateLocked(c, false)
 	} else {
 		m.maybeScheduleStepDownLocked(roomID, c)
@@ -353,7 +344,7 @@ func (m *CallManager) dropPeerSingle(ctx context.Context, roomID, userID string)
 
 	if m.chatStore != nil {
 		if ended {
-			_ = m.chatStore.EndCallSession(ctx, sessionCopy.TenantID, sessionCopy.ID, time.Now().UTC().UnixMilli())
+			m.endCallSingle(ctx, sessionCopy.TenantID, sessionCopy.ID)
 		} else if userID == sessionCopy.StartedBy {
 			if err := m.chatStore.CancelCallRings(ctx, &sessionCopy, userID); err != nil {
 				log.Printf("[CALL] cancelling rings of call %s failed", sessionCopy.ID)
@@ -376,7 +367,6 @@ func (m *CallManager) retireRoomSingle(ctx context.Context, tenantID, roomID, lk
 	if err := m.livekit.DeleteRoom(ctx, lkRoom); err != nil {
 		return errors.Join(prepErr, err)
 	}
-	m.forgetIssued(lkRoom)
 	if m.chatStore != nil {
 		if err := m.chatStore.ClearCallEviction(ctx, store.CallEviction{TenantID: tenantID, LiveKitRoom: lkRoom}); err != nil {
 			// The room is gone, but the removed user stays blocked until the entry clears.

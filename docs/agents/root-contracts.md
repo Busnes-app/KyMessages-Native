@@ -35,18 +35,24 @@ When the user requests a durable behavior change, record it here or in the relev
   the room. Multi mode retires on every departure already. In single mode (`call_removal.go`):
   - A removal retires the current LiveKit room (and any room still being retired) of the chat
     room's active call, whether or not the removed user is seated, and every other room of that
-    call the user was handed a token for. `RemoveUser` does this for every room the user belongs
-    to (`ListUserRoomIDs`), is seated in, or holds a token for. Tokens handed out (`admitSeat`,
-    `sendMigrations`) are recorded in memory per LiveKit room and user (`issued`,
-    `recordIssuedLocked`) until the room is deleted (`forgetIssued`: removal retirement, drain) or
-    its call ends; a restart needs no record, since it ends every call and deletes its room.
-    Multi mode records nothing.
+    chat room the user was handed a token for. `RemoveUser` does this for every room the user
+    belongs to (`ListUserRoomIDs`), is seated in, or was handed a token for.
+  - Every room a token is minted for is recorded durably first (`call_issued_rooms`, migration 85;
+    `CallManager.recordIssued` in `Join` before `JoinToken` and in `sendMigrations` before the
+    minting lock; a store error mints nothing). A removal reads the record after fencing the
+    user, so it finds every room a token it let through names, however the user left, and across
+    a restart. A room's record goes only in the transaction that confirms it deleted
+    (`ClearCallEviction` of its room row). A call's end (`endCallSingle`:
+    `EndCallSessionRetiringRooms`) queues every room it recorded in the transaction that ends the
+    session and deletes them, leaving failures to the reconciliation drain; startup queues every
+    recorded room, not only each open session's latest. Multi mode records nothing.
   - The call's room name and epoch persist in `call_sessions` (`livekit_room`, `epoch`), but
     single mode holds active calls only in memory and does not rebuild them, and serves one
     instance per database (`single_instance` lease, below). So startup
     (`StartupDrainCallEvictions` → `CallManager.EndOrphanedCalls` →
-    `EndOrphanedCallSessions`) ends every call session still open and queues its room, and the
-    startup drain deletes those rooms before serving (or startup fails). A token from before a
+    `EndOrphanedCallSessions`) ends every call session still open and queues its room and every
+    recorded issued room, and the startup drain deletes those rooms before serving (or startup
+    fails). A token from before a
     restart reaches no live room, and a call after it never reuses a room name (new call ID).
   - The user is fenced in memory for the removal (`Join`, `admitSeat`, `sendMigrations` and the
     retirement's survivors skip them by user ID). The retirement and a block are queued together

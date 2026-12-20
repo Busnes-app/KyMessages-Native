@@ -2,31 +2,30 @@ package chat
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/store"
 )
 
-// Single mode records which LiveKit rooms each user was handed tokens for until the room is
-// deleted or its call ends, so an account revocation also retires a room the user left after
-// leaving its chat room too, while the rest of the call stays.
+// Single mode records durably (call_issued_rooms) which LiveKit rooms each user was handed
+// tokens for, until the room is confirmed deleted, so a removal or account revocation retires a
+// room the user left (with its chat room), a call's end deletes every room it handed out, and
+// neither a restart nor a call moving on to a new room loses one.
 
-// issuedTo lists the LiveKit rooms m records userID as holding a token for.
-func issuedTo(m *CallManager, userID string) []string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+// issuedTo lists the LiveKit rooms st records userID as holding a token for.
+func issuedTo(t *testing.T, st store.Store, userID string) []string {
+	t.Helper()
+	rows, err := st.Chat().CallIssuedRooms(context.Background(), userID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var out []string
-	for lk := range m.issuedByUser[userID] {
-		out = append(out, lk)
+	for _, r := range rows {
+		out = append(out, r.LiveKitRoom)
 	}
 	return out
-}
-
-func issuedCount(m *CallManager) (rooms, users int) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return len(m.issued), len(m.issuedByUser)
 }
 
 func TestSingleRemoveUserRetiresRoomTheyLeft(t *testing.T) {
@@ -45,7 +44,7 @@ func TestSingleRemoveUserRetiresRoomTheyLeft(t *testing.T) {
 	if got := c.session(t); got.LiveKitRoom != oldRoom || !c.lk.live(oldRoom) || !c.lk.connect(t, kept) {
 		t.Fatal("test setup: a voluntary leave moved the call")
 	}
-	if got := issuedTo(c.m, "u3"); len(got) != 1 || got[0] != oldRoom {
+	if got := issuedTo(t, c.st, "u3"); len(got) != 1 || got[0] != oldRoom {
 		t.Fatalf("rooms issued to u3 = %v, want [%s]", got, oldRoom)
 	}
 
@@ -73,66 +72,87 @@ func TestSingleRemoveUserRetiresRoomTheyLeft(t *testing.T) {
 	if pending, err := c.st.Chat().PendingCallEvictions(ctx, "", "", 200); err != nil || len(pending) != 0 {
 		t.Fatalf("pending evictions after a completed retirement: %+v, %v", pending, err)
 	}
-	// The deleted room is no longer tracked; the survivors' new room is.
-	if got := issuedTo(c.m, "u3"); len(got) != 0 {
+	// The deleted room's record went with it; the survivors' new room is recorded.
+	if got := issuedTo(t, c.st, "u3"); len(got) != 0 {
 		t.Fatalf("rooms still issued to u3 after its room was deleted: %v", got)
 	}
 	for _, u := range []string{"host", "u2"} {
-		if got := issuedTo(c.m, u); len(got) != 1 || got[0] != after.LiveKitRoom {
+		if got := issuedTo(t, c.st, u); len(got) != 1 || got[0] != after.LiveKitRoom {
 			t.Fatalf("rooms issued to %s = %v, want [%s]", u, got, after.LiveKitRoom)
 		}
 	}
 
-	// The tracking ends with the call.
+	// The call's end deletes its room and the record with it.
 	c.m.Leave(ctx, c.room, "host")
 	c.m.Leave(ctx, c.room, "u2")
-	if rooms, users := issuedCount(c.m); rooms != 0 || users != 0 {
-		t.Fatalf("issued rooms %d, users %d after the call ended", rooms, users)
+	if c.lk.live(after.LiveKitRoom) {
+		t.Fatal("an ended call's room is still live")
+	}
+	for _, u := range []string{"host", "u2"} {
+		if got := issuedTo(t, c.st, u); len(got) != 0 {
+			t.Fatalf("rooms still issued to %s after the call ended: %v", u, got)
+		}
+	}
+	if pending, err := c.st.Chat().PendingCallEvictions(ctx, "", "", 200); err != nil || len(pending) != 0 {
+		t.Fatalf("pending evictions after the call ended: %+v, %v", pending, err)
 	}
 }
 
-// A room the call left over a step-down (it is kept, not deleted) is retired too when a user
-// who held a token for it is revoked after leaving.
-func TestSingleRemoveUserRetiresEarlierRoomTheyHeld(t *testing.T) {
-	t.Parallel()
+// twoRoomCall moves one single-mode call through two SFU rooms: "gone" joins (P2P -> SFU, the
+// first room), leaves the call and its chat room, the call steps down to P2P (the first room is
+// kept, not deleted), and "late" takes it back to SFU in a second room.
+type twoRoomCall struct {
+	st                  store.Store
+	lk                  *fakeLiveKit
+	m                   *CallManager
+	room                string
+	first, second, kept string
+	failDelete          func(room string) bool
+	mu                  sync.Mutex
+}
+
+func newTwoRoomCall(t *testing.T) *twoRoomCall {
+	t.Helper()
 	ctx := context.Background()
 	const org = "org-a"
-	st := openChatTestStore(t)
-	if _, err := st.Chat().EnsureTenant(ctx, org); err != nil {
+	c := &twoRoomCall{st: openChatTestStore(t), lk: newFakeLiveKit(t)}
+	if _, err := c.st.Chat().EnsureTenant(ctx, org); err != nil {
 		t.Fatal(err)
 	}
 	room := &store.Room{TenantID: org, Kind: store.RoomKindChannel, Name: "standup", CreatedBy: "host"}
-	if err := st.Chat().CreateRoom(ctx, room, []string{"host", "u2", "gone", "late"}); err != nil {
+	if err := c.st.Chat().CreateRoom(ctx, room, []string{"host", "u2", "gone", "late"}); err != nil {
 		t.Fatal(err)
 	}
-	lk := newFakeLiveKit(t)
-	m := NewCallManager(st.Chat(), NewHub(&captureBus{}), lk.client, nil)
-	m.SetStepDownDelay(10 * time.Millisecond)
-	t.Cleanup(func() { stopRetirements(m) })
+	c.room = room.ID
+	c.lk.fail = func(method, name string) bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return method == "DeleteRoom" && c.failDelete != nil && c.failDelete(name)
+	}
+	c.m = c.manager(t)
+	c.m.SetStepDownDelay(10 * time.Millisecond)
 	join := func(u string, protect bool) *JoinCallResponse {
 		t.Helper()
-		resp, err := m.Join(ctx, JoinCallRequest{TenantID: org, RoomID: room.ID, UserID: u, DisplayName: u, Audio: true, ProtectIP: protect})
+		resp, err := c.m.Join(ctx, JoinCallRequest{TenantID: org, RoomID: room.ID, UserID: u, DisplayName: u, Audio: true, ProtectIP: protect})
 		if err != nil {
 			t.Fatalf("join %s: %v", u, err)
 		}
 		return resp
 	}
 	session := func() store.CallSession {
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		return m.calls[room.ID].session
+		c.m.mu.Lock()
+		defer c.m.mu.Unlock()
+		return c.m.calls[room.ID].session
 	}
-
 	join("host", false)
 	join("u2", false)
 	resp := join("gone", true) // ProtectIP forces the relay: P2P -> SFU
 	if resp.Mode != store.CallModeSFULiveKit || resp.LiveKitToken == "" {
 		t.Fatalf("test setup: mode %q, want an SFU seat with a token", resp.Mode)
 	}
-	earlier, kept := session().LiveKitRoom, resp.LiveKitToken
-
-	m.Leave(ctx, room.ID, "gone")
-	if _, err := st.Chat().RemoveRoomMember(ctx, org, room.ID, "gone"); err != nil {
+	c.first, c.kept = session().LiveKitRoom, resp.LiveKitToken
+	c.m.Leave(ctx, room.ID, "gone")
+	if _, err := c.st.Chat().RemoveRoomMember(ctx, org, room.ID, "gone"); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(5 * time.Second)
@@ -145,21 +165,122 @@ func TestSingleRemoveUserRetiresEarlierRoomTheyHeld(t *testing.T) {
 	if join("late", true).Mode != store.CallModeSFULiveKit {
 		t.Fatal("test setup: the call did not return to SFU")
 	}
-	current := session().LiveKitRoom
-	if current == earlier || !lk.live(earlier) || !lk.connect(t, kept) {
-		t.Fatalf("test setup: earlier room %q live=%v, current %q", earlier, lk.live(earlier), current)
+	c.second = session().LiveKitRoom
+	if c.second == c.first || !c.lk.live(c.first) || !c.lk.connect(t, c.kept) {
+		t.Fatalf("test setup: first room %q live=%v, second %q", c.first, c.lk.live(c.first), c.second)
 	}
+	return c
+}
 
-	if err := m.RemoveUser(ctx, "gone"); err != nil {
+func (c *twoRoomCall) manager(t *testing.T) *CallManager {
+	m := NewCallManager(c.st.Chat(), NewHub(&captureBus{}), c.lk.client, nil)
+	t.Cleanup(func() { stopRetirements(m) })
+	return m
+}
+
+func (c *twoRoomCall) setFailDelete(fn func(room string) bool) {
+	c.mu.Lock()
+	c.failDelete = fn
+	c.mu.Unlock()
+}
+
+// A room the call left over a step-down (kept, not deleted) is retired when a user who held a
+// token for it is revoked after leaving it and its chat room.
+func TestSingleRemoveUserRetiresEarlierRoomTheyHeld(t *testing.T) {
+	t.Parallel()
+	c := newTwoRoomCall(t)
+	if err := c.m.RemoveUser(context.Background(), "gone"); err != nil {
 		t.Fatal(err)
 	}
-	if lk.live(earlier) || lk.connect(t, kept) {
+	if c.lk.live(c.first) || c.lk.connect(t, c.kept) {
 		t.Fatal("a revoked user's kept token still reaches the earlier room it held")
 	}
-	if got := issuedTo(m, "gone"); len(got) != 0 {
+	if got := issuedTo(t, c.st, "gone"); len(got) != 0 {
 		t.Fatalf("rooms still issued to the revoked user: %v", got)
 	}
-	if pending, err := st.Chat().PendingCallEvictions(ctx, "", "", 200); err != nil || len(pending) != 0 {
+	if pending, err := c.st.Chat().PendingCallEvictions(context.Background(), "", "", 200); err != nil || len(pending) != 0 {
 		t.Fatalf("pending evictions after a completed retirement: %+v, %v", pending, err)
+	}
+}
+
+// The record survives a restart: a process that never saw the call revokes a holder of the
+// first room's token, and that room is deleted.
+func TestSingleRemoveUserAfterRestartRetiresEarlierRoom(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	c := newTwoRoomCall(t)
+
+	restarted := c.manager(t)
+	if err := restarted.RemoveUser(ctx, "gone"); err != nil {
+		t.Fatal(err)
+	}
+	if c.lk.live(c.first) || c.lk.connect(t, c.kept) {
+		t.Fatal("after a restart a revoked user's kept token still reaches the first room")
+	}
+	if got := issuedTo(t, c.st, "gone"); len(got) != 0 {
+		t.Fatalf("rooms still issued to the revoked user: %v", got)
+	}
+}
+
+// Startup retires every recorded room, not only each open session's latest one, and keeps a
+// room whose deletion failed recorded (and queued) until it succeeds.
+func TestSingleStartupRetiresEveryIssuedRoom(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	c := newTwoRoomCall(t)
+
+	// The first start cannot delete the first room: startup fails closed and it stays recorded.
+	c.setFailDelete(func(room string) bool { return room == c.first })
+	restarted := c.manager(t)
+	if err := restarted.EndOrphanedCalls(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.DrainAllCleanup(ctx); err == nil {
+		t.Fatal("startup drain succeeded with a room it could not delete")
+	}
+	if !c.lk.live(c.first) || c.lk.live(c.second) {
+		t.Fatalf("first room live=%v (deletion failing), second live=%v", c.lk.live(c.first), c.lk.live(c.second))
+	}
+	if got := issuedTo(t, c.st, "gone"); len(got) != 1 || got[0] != c.first {
+		t.Fatalf("rooms issued to gone = %v, want the first room kept on record", got)
+	}
+
+	// The next start succeeds and nothing stays recorded.
+	c.setFailDelete(nil)
+	again := c.manager(t)
+	if err := again.EndOrphanedCalls(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := again.DrainAllCleanup(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if c.lk.live(c.first) || c.lk.connect(t, c.kept) {
+		t.Fatal("after startup a kept token still reaches the first room")
+	}
+	for _, u := range []string{"host", "u2", "gone", "late"} {
+		if got := issuedTo(t, c.st, u); len(got) != 0 {
+			t.Fatalf("rooms still issued to %s after startup: %v", u, got)
+		}
+	}
+}
+
+// A call's end deletes every room it handed tokens for, including one it left over a step-down.
+func TestSingleCallEndRetiresEveryIssuedRoom(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	c := newTwoRoomCall(t)
+	for _, u := range []string{"host", "u2", "late"} {
+		c.m.Leave(ctx, c.room, u)
+	}
+	if c.lk.live(c.first) || c.lk.live(c.second) || c.lk.connect(t, c.kept) {
+		t.Fatalf("after the call ended first live=%v second live=%v", c.lk.live(c.first), c.lk.live(c.second))
+	}
+	for _, u := range []string{"host", "u2", "gone", "late"} {
+		if got := issuedTo(t, c.st, u); len(got) != 0 {
+			t.Fatalf("rooms still issued to %s after the call ended: %v", u, got)
+		}
+	}
+	if pending, err := c.st.Chat().PendingCallEvictions(ctx, "", "", 200); err != nil || len(pending) != 0 {
+		t.Fatalf("pending evictions after the call ended: %+v, %v", pending, err)
 	}
 }

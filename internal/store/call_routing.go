@@ -329,14 +329,29 @@ func (c *chatStore) PendingCallEvictions(ctx context.Context, tenantID, userID s
 }
 
 // ClearCallEviction removes a completed eviction. Clearing a room retirement (no PeerID) also
-// clears the removal blocks waiting on that room (call_removal.go).
+// clears, in the same transaction, the removal blocks waiting on that room and its record of
+// token holders (call_removal.go): the room is confirmed deleted.
 func (c *chatStore) ClearCallEviction(ctx context.Context, e CallEviction) error {
-	q := `DELETE FROM pending_call_evictions WHERE tenant_id=? AND livekit_room=? AND peer_id=?`
-	if e.PeerID == "" {
-		q = `DELETE FROM pending_call_evictions WHERE tenant_id=? AND livekit_room=? AND (peer_id=? OR ` + callRemovalMarkerSQL + `)`
+	tenantID := normalizeTenant(e.TenantID)
+	if e.PeerID != "" {
+		q := `DELETE FROM pending_call_evictions WHERE tenant_id=? AND livekit_room=? AND peer_id=?`
+		if _, err := c.store.db.ExecContext(ctx, c.store.rebind(q), tenantID, e.LiveKitRoom, e.PeerID); err != nil {
+			return err
+		}
+		return c.ClearPendingBlobDeletes(ctx, nil)
 	}
-	_, err := c.store.db.ExecContext(ctx, c.store.rebind(q), normalizeTenant(e.TenantID), e.LiveKitRoom, e.PeerID)
+	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`DELETE FROM pending_call_evictions WHERE tenant_id=? AND livekit_room=? AND (peer_id='' OR `+callRemovalMarkerSQL+`)`), tenantID, e.LiveKitRoom); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`DELETE FROM call_issued_rooms WHERE tenant_id=? AND livekit_room=?`), tenantID, e.LiveKitRoom); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
 		return err
 	}
 	return c.ClearPendingBlobDeletes(ctx, nil)

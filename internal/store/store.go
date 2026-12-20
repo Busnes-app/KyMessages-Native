@@ -569,6 +569,9 @@ type ChatStore interface {
 	QueueCallRemoval(ctx context.Context, e CallEviction, roomID string) error
 	CallRemovalsPending(ctx context.Context, tenantID, roomID string, userIDs []string) (map[string]bool, error)
 	EndOrphanedCallSessions(ctx context.Context, queueMedia bool) (int64, error)
+	RecordCallIssuedRoom(ctx context.Context, r CallIssuedRoom, userIDs []string) error
+	CallIssuedRooms(ctx context.Context, userID string) ([]CallIssuedRoom, error)
+	EndCallSessionRetiringRooms(ctx context.Context, tenantID, callID string, endedAt int64) ([]string, error)
 	EndOwnedCallSession(ctx context.Context, cs *CallSession, endedAt int64) error
 	ApplyTenantDirectory(ctx context.Context, entry TenantDirectoryEntry) error
 	SetServedCells(ctx context.Context, cells []string) error

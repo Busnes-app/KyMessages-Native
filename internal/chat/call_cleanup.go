@@ -64,9 +64,6 @@ func (m *CallManager) drainCleanup(ctx context.Context, tenantID, userID string,
 				}
 				// Revocation retires the old media epoch, not only one current connection.
 				err = m.livekit.DeleteRoom(ctx, e.LiveKitRoom)
-				if err == nil {
-					m.forgetIssued(e.LiveKitRoom) // a deleted room admits no kept token
-				}
 			}
 			if err == nil {
 				err = m.chatStore.ClearCallEviction(ctx, e)

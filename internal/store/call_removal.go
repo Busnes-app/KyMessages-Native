@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"strings"
 )
 
@@ -91,10 +92,103 @@ func (c *chatStore) CallRemovalsPending(ctx context.Context, tenantID, roomID st
 	return out, rows.Err()
 }
 
+// RecordCallIssuedRoom durably records that userIDs are about to be handed join tokens for
+// r.LiveKitRoom. Single mode writes it before minting, so a removal that reads the record after
+// fencing the user finds every room a token it let through names. The rows go only when the
+// room is confirmed deleted (ClearCallEviction of its room row) or with the org.
+func (c *chatStore) RecordCallIssuedRoom(ctx context.Context, r CallIssuedRoom, userIDs []string) error {
+	if r.LiveKitRoom == "" || len(userIDs) == 0 {
+		return nil
+	}
+	tenantID := normalizeTenant(r.TenantID)
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	insert := c.store.rebind(`INSERT INTO call_issued_rooms(tenant_id,livekit_room,user_id,room_id,call_id) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING`)
+	for _, uid := range userIDs {
+		if uid == "" {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, insert, tenantID, r.LiveKitRoom, uid, r.RoomID, r.CallID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// CallIssuedRooms lists, across orgs, the LiveKit rooms userID was handed a token for that are
+// not yet confirmed deleted.
+func (c *chatStore) CallIssuedRooms(ctx context.Context, userID string) ([]CallIssuedRoom, error) {
+	if userID == "" {
+		return nil, nil
+	}
+	rows, err := c.store.db.QueryContext(ctx, c.store.rebind(`SELECT tenant_id,livekit_room,room_id,call_id FROM call_issued_rooms WHERE user_id=? ORDER BY tenant_id,livekit_room`), userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []CallIssuedRoom
+	for rows.Next() {
+		var r CallIssuedRoom
+		if err := rows.Scan(&r.TenantID, &r.LiveKitRoom, &r.RoomID, &r.CallID); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// EndCallSessionRetiringRooms is EndCallSession for a single-mode call that ended: in the same
+// transaction every LiveKit room of the call that tokens were handed out for is queued for
+// retirement (a room row in pending_call_evictions). It returns those rooms; the caller deletes
+// them, and the drain retries any it could not.
+func (c *chatStore) EndCallSessionRetiringRooms(ctx context.Context, tenantID, callID string, endedAt int64) ([]string, error) {
+	tenantID = normalizeTenant(tenantID)
+	if endedAt == 0 {
+		endedAt = nowMilli()
+	}
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(ctx, c.store.rebind(`SELECT DISTINCT livekit_room FROM call_issued_rooms WHERE tenant_id=? AND call_id=? ORDER BY livekit_room`), tenantID, callID)
+	if err != nil {
+		return nil, err
+	}
+	var rooms []string
+	for rows.Next() {
+		var lk string
+		if err := rows.Scan(&lk); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rooms = append(rooms, lk)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, err
+	}
+	insert := c.store.rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id) VALUES(?,?,'','') ON CONFLICT DO NOTHING`)
+	for _, lk := range rooms {
+		if _, err := tx.ExecContext(ctx, insert, tenantID, lk); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE call_sessions SET ended_at=? WHERE tenant_id=? AND id=? AND ended_at IS NULL`), endedAt, tenantID, callID); err != nil {
+		return nil, err
+	}
+	if err := c.store.endCallRingsTx(ctx, tx, RingCancelled, `call_generation = ?`, callID); err != nil {
+		return nil, err
+	}
+	return rooms, tx.Commit()
+}
+
 // EndOrphanedCallSessions is single mode's startup step: no call survives a restart there (the
 // call manager holds them in memory), so every call session still open is ended with its
-// rings. With queueMedia, each one's LiveKit room is queued for retirement first, in the same
-// transaction, so a token handed out before the restart reaches no live room once the startup
+// rings. With queueMedia, each one's LiveKit room and every room in call_issued_rooms are
+// queued for retirement first, in the same transaction, so a token handed out before the restart reaches no live room once the startup
 // drain has run. It returns how many sessions it ended. Never call it in multi mode, where
 // other replicas own open calls.
 func (c *chatStore) EndOrphanedCallSessions(ctx context.Context, queueMedia bool) (int64, error) {
@@ -107,6 +201,12 @@ func (c *chatStore) EndOrphanedCallSessions(ctx context.Context, queueMedia bool
 		if _, err := tx.ExecContext(ctx, `INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id)
  SELECT DISTINCT tenant_id,livekit_room,'','' FROM call_sessions
  WHERE ended_at IS NULL AND livekit_room IS NOT NULL AND livekit_room<>''
+ ON CONFLICT DO NOTHING`); err != nil {
+			return 0, err
+		}
+		// Every room any token was handed out for, not only each session's latest one.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id)
+ SELECT DISTINCT tenant_id,livekit_room,'','' FROM call_issued_rooms WHERE livekit_room<>''
  ON CONFLICT DO NOTHING`); err != nil {
 			return 0, err
 		}
