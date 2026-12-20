@@ -136,6 +136,19 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   `SyncTenancy(full)` is the leased
   `tenancy_sync` job (incremental every 10 s, full once a day when `TenancyFullSyncDue`);
   `StartupTenancySync` runs before serving. `handleKyIdentitySyncWebhook` answers `403` for `sso.ErrSyncStaffOrgProtected`.
+- Serving-time freshness (multi mode, `tenancy_freshness.go`): after `EnforceTenancyFreshness`
+  (cmd/server, once the start-up sync let the replica serve), when `tenancy.kyidentity_synced_at`
+  (any replica's last successful sync) is not `sso.SyncAgeFresh` by the database clock (at least
+  24 h old, ahead of that clock (logged once), unset or unparseable), every
+  `/api/` route answers 503 `tenancy_stale` with `Retry-After` except `/api/settings` (public tier only) and
+  KyIdentity's signed `/api/sso/kyidentity/sync` and `/logout`; `isTenantActive`,
+  `batchTenantsActive` and `isMeetingGuestsAllowed` answer inactive, so live sockets close and
+  pushes stop; `GET /readyz` answers 503 `{"status":"tenancy_stale"}`, else 200. The age
+  (`store.TenancySettingAge`, computed on the database) is cached with the local monotonic time
+  of the read and grows by monotonic elapsed time; it is re-read at most every 10 s (2 s
+  deadline; a failed read keeps aging the cached reading); a successful local `SyncTenancy`
+  forces a re-read. No wall clock enters it (`TestTenancyFreshnessUsesTheDatabaseClock`). Single mode never enables it
+  (`TestTenancyStaleSyncFailsTenantTrafficClosed`, `TestTenancyFreshnessOffInSingleMode`).
 - Suspension (multi mode): `writeAuthError` answers `auth.ErrOrgInactive` with 403
   "Organization is suspended or inactive"; `chatSessionCheck` (each socket ping, call admission)
   requires the user's org active; push already skips it (`ListPushRecipients` joins

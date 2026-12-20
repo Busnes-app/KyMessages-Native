@@ -127,6 +127,9 @@ func (s *Server) isTenantActive(ctx context.Context, tenantID string) (bool, err
 	if !s.config.Tenancy.IsMultiTenant() {
 		return true, nil
 	}
+	if s.tenancyStale(ctx) {
+		return false, nil // live sockets close, pushes stop (tenancy_freshness.go)
+	}
 	return tenantActive(ctx, s.store, tenantID)
 }
 
@@ -147,6 +150,9 @@ func (s *Server) batchTenantsActive(ctx context.Context, tenantIDs map[string]st
 		for id := range tenantIDs {
 			active[id] = true
 		}
+		return active, nil
+	}
+	if s.tenancyStale(ctx) {
 		return active, nil
 	}
 	if bt, ok := s.store.(batchTenantValidator); ok {
@@ -190,6 +196,9 @@ func tenantActive(ctx context.Context, st store.Store, tenantID string) (bool, e
 // Reads from the primary; in multi-tenant mode the org must also be active and directory-ready.
 func (s *Server) isMeetingGuestsAllowed(ctx context.Context, tenantID string) (bool, error) {
 	if s.config.Tenancy.IsMultiTenant() {
+		if s.tenancyStale(ctx) {
+			return false, nil
+		}
 		tenantID = strings.TrimSpace(tenantID)
 		if tenantID == "" {
 			return false, nil

@@ -14,4 +14,8 @@ func TestTenancyPollBoundsSuspension(t *testing.T) {
 	if tenancyFullSyncTimeout < time.Minute {
 		t.Fatalf("full read bounded by %s: a large org list could never finish", tenancyFullSyncTimeout)
 	}
+	// A start serves on a recent sync after tenancyStartupWait; the read itself gets longer.
+	if tenancyStartupWait > time.Minute || tenancyStartupReadTimeout <= tenancyStartupWait {
+		t.Fatalf("start waits %s for a read bounded by %s", tenancyStartupWait, tenancyStartupReadTimeout)
+	}
 }

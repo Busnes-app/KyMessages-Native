@@ -43,10 +43,11 @@ type recoveryClient interface {
 }
 
 type Server struct {
-	config   *config.Config
-	store    store.Store
-	blobs    blobs.Backend
-	blobsErr error
+	freshness tenancyFreshness
+	config    *config.Config
+	store     store.Store
+	blobs     blobs.Backend
+	blobsErr  error
 	// Tests shorten the retained-version expiry limits; zero keeps the defaults.
 	retainedReadLimit, retainedBudget time.Duration
 	// Tests shorten the org purge's upload settle window; zero keeps uploadSettle.
@@ -715,6 +716,7 @@ func (s *Server) routes() {
 
 	// Settings & Theme. The read endpoint tiers its own payload by role.
 	s.mux.HandleFunc("/api/settings", s.handleGetSettings)
+	s.mux.HandleFunc("GET /readyz", s.handleReadyz)
 	s.mux.HandleFunc("/api/settings/theme", s.requireAdmin(s.handleSetTheme))
 
 	// Branding. Any admin reads it; changes need a recent sign-in, run detached and are audited.
@@ -990,6 +992,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	// Multi mode: tenant routes fail closed once no replica has synced KyIdentity for a day.
+	if strings.HasPrefix(r.URL.Path, "/api/") && !tenancyFreshnessExempt(r.URL.Path) && s.tenancyStale(r.Context()) {
+		s.writeTenancyStale(w)
 		return
 	}
 

@@ -165,7 +165,17 @@ func poolLoop(ctx context.Context, refresh func(context.Context, time.Time) erro
 const tenancyPollEvery = 10 * time.Second
 
 // tenancyFullSyncTimeout bounds the daily full read, which holds the lease for 3x as long.
+// A full read applies only orgs that changed and checkpoints them, so one cut short resumes.
 const tenancyFullSyncTimeout = 5 * time.Minute
+
+// tenancyStartupWait is how long a start waits for its KyIdentity read before serving on a
+// sync recorded in the last 24 hours; tenancyStartupReadTimeout bounds that read, in the
+// background or, with no recent sync, before serving (its applied orgs persist, so a start
+// cut short resumes on the next).
+const (
+	tenancyStartupWait        = time.Minute
+	tenancyStartupReadTimeout = tenancyFullSyncTimeout
+)
 
 // leasedLoop runs job every interval on the replica holding its lease (multi mode). run gets a
 // held func that renews the lease, for jobs that must stop between batches once it is lost.
