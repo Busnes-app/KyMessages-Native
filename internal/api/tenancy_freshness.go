@@ -33,6 +33,7 @@ type tenancyFreshness struct {
 	syncedAt atomic.Int64 // Unix seconds of the last sync any replica recorded; 0 is none
 	checked  atomic.Int64 // Unix nanoseconds of the last read; 0 forces a read
 	mu       sync.Mutex   // one re-read at a time; others use the cached value
+	future   atomic.Bool  // a future sync time was logged; cleared once times are sane
 }
 
 // EnforceTenancyFreshness turns the serving-time freshness limit on (multi mode; single mode is
@@ -67,7 +68,8 @@ func (s *Server) readTenancyFreshness(ctx context.Context) error {
 func (s *Server) noteTenancySynced() { s.freshness.checked.Store(0) }
 
 // tenancyStale reports whether tenant traffic must be refused: the limit is on and the last
-// sync any replica recorded is at least sso.StartupSyncMaxAge old. A failed re-read keeps the
+// sync any replica recorded is at least sso.StartupSyncMaxAge old, or more than
+// sso.SyncClockSkew in the future (a fast clock cannot stretch the limit). A failed re-read keeps the
 // cached time, which only ages, so it never extends service.
 func (s *Server) tenancyStale(ctx context.Context) bool {
 	f := &s.freshness
@@ -82,7 +84,13 @@ func (s *Server) tenancyStale(ctx context.Context) bool {
 		f.checked.Store(now.UnixNano())
 		f.mu.Unlock()
 	}
-	return now.Sub(time.Unix(f.syncedAt.Load(), 0)) >= sso.StartupSyncMaxAge
+	fresh, future := sso.SyncAgeFresh(f.syncedAt.Load(), now)
+	if future && !f.future.Swap(true) {
+		log.Printf("[TENANCY] ALERT: last sync time is more than %s ahead of this replica's clock; refusing tenant traffic until a sync records a sane time", sso.SyncClockSkew)
+	} else if !future {
+		f.future.Store(false)
+	}
+	return !fresh
 }
 
 // tenancyFreshnessExempt are the /api/ routes served while stale: the public settings the SPA

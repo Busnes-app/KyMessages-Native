@@ -1276,3 +1276,78 @@ func TestTenancyFreshnessOffInSingleMode(t *testing.T) {
 		}
 	}
 }
+
+// A recorded sync time more than sso.SyncClockSkew ahead of the reader's clock is not trusted,
+// at a start or while serving, so a replica's fast clock cannot stretch the 24-hour limit;
+// within the skew it is fresh. Sync times are stamped from the database clock, so the next
+// successful sync replaces a future one.
+func TestTenancySyncTimeInTheFutureIsNotFresh(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	e := newSyncEnv(t)
+	org := syncOrgID(0)
+	e.dir.list(listedOrg{ID: org, Status: "active", Enabled: true, Revision: 10})
+	if err := e.kyid.StartupSync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, tok := createOrgUser(t, e.st, "usr_skew", "skewmember", "user", org)
+	if err := e.srv.EnforceTenancyFreshness(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e.dir.mu.Lock()
+	e.dir.down = true
+	e.dir.mu.Unlock()
+	for _, c := range []struct {
+		ahead time.Duration
+		fresh bool
+	}{
+		{sso.SyncClockSkew + 10*time.Minute, false},
+		{23 * time.Hour, false},
+		{sso.SyncClockSkew - 30*time.Second, true},
+	} {
+		e.setSyncedAt(t, time.Now().Add(c.ahead))
+		if err := e.kyid.StartupSync(ctx); (err == nil) != c.fresh {
+			t.Fatalf("sync time %s ahead: start error %v, want fresh=%t", c.ahead, err, c.fresh)
+		}
+		api.ExpireTenancyFreshnessCacheForTest(e.srv)
+		want := http.StatusOK
+		if !c.fresh {
+			want = http.StatusServiceUnavailable
+		}
+		if rec := e.get(t, "/api/v1/rooms", tok); rec.Code != want {
+			t.Fatalf("sync time %s ahead: serving answered %d, want %d", c.ahead, rec.Code, want)
+		}
+		if rec := e.get(t, "/readyz", ""); rec.Code != want {
+			t.Fatalf("sync time %s ahead: readyz %d, want %d", c.ahead, rec.Code, want)
+		}
+	}
+	// A future daily-sync time never postpones the daily full read.
+	if err := e.st.Settings().SetSetting(ctx, sso.SettingFullSyncAt, strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10)); err != nil {
+		t.Fatal(err)
+	}
+	if !e.kyid.FullSyncDue(ctx) {
+		t.Fatal("a future full-sync time postponed the daily full read")
+	}
+	// The next successful sync records the database clock's time over a future one.
+	e.setSyncedAt(t, time.Now().Add(time.Hour))
+	e.dir.mu.Lock()
+	e.dir.down = false
+	e.dir.mu.Unlock()
+	for _, full := range []bool{false, true} {
+		e.setSyncedAt(t, time.Now().Add(time.Hour))
+		if err := e.srv.SyncTenancy(ctx, full); err != nil {
+			t.Fatal(err)
+		}
+		v, err := e.st.Settings().GetSetting(ctx, sso.SettingSyncedAt)
+		at, _ := strconv.ParseInt(v, 10, 64)
+		if err != nil || time.Unix(at, 0).After(time.Now().Add(5*time.Second)) || time.Since(time.Unix(at, 0)) > time.Minute {
+			t.Fatalf("full=%t: sync recorded %q (%v), want the database's now", full, v, err)
+		}
+		if rec := e.get(t, "/api/v1/rooms", tok); rec.Code != http.StatusOK {
+			t.Fatalf("full=%t: serving after a sane sync: %d", full, rec.Code)
+		}
+	}
+	if e.kyid.FullSyncDue(ctx) {
+		t.Fatal("a completed full read left the daily read due")
+	}
+}

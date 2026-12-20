@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"strconv"
 	"time"
 )
 
@@ -38,13 +37,33 @@ func (c *chatStore) TenancySyncState(ctx context.Context) (map[string]string, []
 	return settings, pending, rows.Err()
 }
 
-// FinishTenancyFullSync clears daily progress atomically with the full-sync timestamp.
-func (c *chatStore) FinishTenancyFullSync(ctx context.Context, now time.Time) error {
-	stamp, now := strconv.FormatInt(now.Unix(), 10), now.UTC()
+// dbUnixNowSQL is the database clock's current Unix second as text. Sync times are stamped
+// from it so every replica of a PostgreSQL install shares one clock and a replica's fast
+// clock cannot date a sync in the future; SQLite is one process on one host.
+func (c *chatStore) dbUnixNowSQL() string {
+	if c.store.driver == "postgres" {
+		return `CAST(CAST(floor(EXTRACT(EPOCH FROM clock_timestamp())) AS BIGINT) AS TEXT)`
+	}
+	return `CAST(strftime('%s', 'now') AS TEXT)`
+}
+
+// FinishTenancyFullSync clears daily progress atomically with the full-sync and sync
+// timestamps, both from the database clock.
+func (c *chatStore) FinishTenancyFullSync(ctx context.Context) error {
+	now, stamp := time.Now().UTC(), c.dbUnixNowSQL()
 	_, err := c.store.db.ExecContext(ctx, c.store.rebind(`INSERT INTO server_settings (key, value, updated_at) VALUES
  ('tenancy.full_orgs_revision', '0', ?), ('tenancy.full_erased_revision', '0', ?),
- ('tenancy.full_sync_at', ?, ?), ('tenancy.kyidentity_synced_at', ?, ?)
- ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`), now, now, stamp, now, stamp, now)
+ ('tenancy.full_sync_at', `+stamp+`, ?), ('tenancy.kyidentity_synced_at', `+stamp+`, ?)
+ ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`), now, now, now, now)
+	return err
+}
+
+// StampTenancySynced records a complete sync (tenancy.kyidentity_synced_at) at the database
+// clock's time.
+func (c *chatStore) StampTenancySynced(ctx context.Context) error {
+	_, err := c.store.db.ExecContext(ctx, c.store.rebind(`INSERT INTO server_settings (key, value, updated_at) VALUES
+ ('tenancy.kyidentity_synced_at', `+c.dbUnixNowSQL()+`, ?)
+ ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`), time.Now().UTC())
 	return err
 }
 

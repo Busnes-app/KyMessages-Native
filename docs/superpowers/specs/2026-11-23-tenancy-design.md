@@ -242,6 +242,9 @@ Multi mode, `origin/main` plus PR #27. Every row has a cross-org test in
      replica restores service (each replica re-reads the time at most every 10 seconds) and
      applies what changed. A KyIdentity outage therefore has about 24 hours before tenant
      traffic stops, whether or not replicas restart.
+   - Sync times are stamped from the database clock, which every replica shares. A reader
+     treats a recorded time more than 2 minutes ahead of its own clock as not fresh (and
+     alerts), at a start and while serving, so no clock can stretch the 24 hours.
 
    A full read (daily or at a start) compares the list with every stored tenant and directory
    row in one query and applies only orgs whose stored state differs from what applying them

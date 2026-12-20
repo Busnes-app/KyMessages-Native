@@ -136,7 +136,8 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   `StartupTenancySync` runs before serving. `handleKyIdentitySyncWebhook` answers `403` for `sso.ErrSyncStaffOrgProtected`.
 - Serving-time freshness (multi mode, `tenancy_freshness.go`): after `EnforceTenancyFreshness`
   (cmd/server, once the start-up sync let the replica serve), when `tenancy.kyidentity_synced_at`
-  (any replica's last successful sync) is at least `sso.StartupSyncMaxAge` (24 h) old, every
+  (any replica's last successful sync) is not `sso.SyncAgeFresh` (at least 24 h old, or more
+  than `sso.SyncClockSkew` ahead of this replica's clock, logged once), every
   `/api/` route answers 503 `tenancy_stale` with `Retry-After` except `/api/settings` and
   KyIdentity's signed `/api/sso/kyidentity/sync` and `/logout`; `isTenantActive`,
   `batchTenantsActive` and `isMeetingGuestsAllowed` answer inactive, so live sockets close and
