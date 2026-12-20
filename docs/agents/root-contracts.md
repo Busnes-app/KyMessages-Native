@@ -32,10 +32,12 @@ When the user requests a durable behavior change, record it here or in the relev
 - A removal is not a leave (call key rotation v2, Q4): a room owner, room admin or account admin
   removing someone from a room (`handleChatRemoveMember`, not a self-leave) and an account
   revocation call `CallManager.Remove`/`RemoveUser`. Leave, `LeaveCall` and a closed socket keep
-  the room. Multi mode retires on every departure already. In single mode (`call_removal.go`):
-  - A removal retires the current LiveKit room (and any room still being retired) of the chat
-    room's active call, whether or not the removed user is seated, and every other room of that
-    chat room the user was handed a token for. `RemoveUser` fences the user from every room,
+  the room, and so does a self-leave's departure of the leaver's bots (`RemovedIDs`; bots cannot
+  join calls). Multi mode retires on every departure already. In single mode (`call_removal.go`):
+  - A removal retires every LiveKit room of the chat room the user was handed a token for and,
+    when the user is seated in the active call, its current room (and any room still being
+    retired). Both are read after the fence. Removing a member neither seated nor recorded
+    holds no token and leaves the call alone (`TestSingleRemoveNeverJoinedMemberKeepsRoom`). `RemoveUser` fences the user from every room,
     reads the issued-room record once, and does this for every room the user is seated in, was
     handed a token for, or belongs to (`ListUserRoomIDs`) while it has an active call; a member
     room with neither is skipped (`TestSingleRemoveUserVisitsOnlyRoomsWithWork`).

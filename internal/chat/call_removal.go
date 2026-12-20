@@ -12,13 +12,15 @@ import (
 )
 
 // Call key rotation v2, owner decision Q4: in single mode a removal (a room moderator or an
-// account admin removing a member, or an account revocation) retires the current LiveKit room
-// of the chat room's active call and advances its epoch; a voluntary leave keeps the room.
+// account admin removing a member, or an account revocation) of a user who may hold a token
+// retires the LiveKit rooms it could name and advances the call's epoch; a voluntary leave keeps
+// the room, and so does removing a member who never held a token for the call.
 //
 // LiveKit join tokens cannot be revoked, only made useless by deleting their room. A removal
-// retires the call's current room (and a room still being retired) whether or not the removed
-// user is seated, and every other room the user was handed a token for, so a token they kept
-// after leaving reaches no live room. Which rooms each user was handed tokens for is recorded
+// retires every room of the chat room the user was handed a token for and, when the user is
+// seated, the call's current room (and a room still being retired), so a token they kept after
+// leaving reaches no live room. A member neither seated nor recorded holds no token: the call
+// keeps its room. Which rooms each user was handed tokens for is recorded
 // durably (store call_issued_rooms) before the token is minted, and the record goes only in the
 // transaction that confirms the room deleted (ClearCallEviction), so a removal or an account
 // revocation finds every such room however the user left: the call, the chat room, or both.
@@ -162,9 +164,10 @@ func (m *CallManager) admitSeat(roomID, peerID, userID, tokenRoom string) (seate
 
 // Remove takes userID out of the call in roomID because someone else removed them (a room
 // moderator or account admin, or an account revocation), not because they left. In single mode
-// it also retires the current LiveKit room of roomID's active call, seated or not: the epoch
-// advances, the survivors move to a new room and the old one is deleted, so a token the user
-// kept (or one from LiveKit's refresh) reaches no live room. A voluntary leave (Leave,
+// it also retires every LiveKit room of roomID the user was handed a token for, and the call's
+// current room if the user is seated: the epoch advances, the survivors move to a new room and
+// the old one is deleted, so a token the user kept (or one from LiveKit's refresh) reaches no
+// live room. Removing a member with neither changes nothing in the call. A voluntary leave (Leave,
 // LeaveCall, a closed socket) keeps the room. Multi mode already retires on every departure.
 //
 // Order: the user is fenced (no seat, token or migration from here on), the retirement and the
@@ -261,12 +264,20 @@ func (m *CallManager) removeSingle(ctx context.Context, roomID, userID string, i
 	}
 	if c := m.calls[roomID]; c != nil {
 		tenantID = c.session.TenantID
-		add(c.session.LiveKitRoom)
-		add(c.retiringRoom)
+		// A seated user may hold a token for the call's rooms: they are retired. An unseated
+		// one holds a token only for a room recorded below; with none, the call is left alone.
+		// Read after the fence, so a join either is seen here or was refused by it.
+		for _, p := range c.peers {
+			if p.UserID == userID {
+				add(c.session.LiveKitRoom)
+				add(c.retiringRoom)
+				break
+			}
+		}
 	}
 	m.mu.Unlock()
-	// Every other room of this chat room the user was handed a token for (an earlier epoch kept
-	// over a step-down, a room of an earlier call) is retired too. Read after the fence above.
+	// Every room of this chat room the user was handed a token for (the current one, an earlier
+	// epoch kept over a step-down, a room of an earlier call) is retired. Read after the fence.
 	var errs []error
 	if issued == nil && m.chatStore != nil {
 		rows, err := m.chatStore.CallIssuedRooms(ctx, userID)

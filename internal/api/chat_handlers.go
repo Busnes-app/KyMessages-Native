@@ -665,10 +665,12 @@ func (s *Server) handleChatRemoveMember(w http.ResponseWriter, r *http.Request) 
 	}
 
 	retirementPending := false
+	// Leaving a room yourself is a voluntary leave, and so is the departure of the bots you own
+	// that leave with you (RemovedIDs): the call keeps its SFU room.
+	selfLeave := targetID == user.ID
 	for _, change := range changes {
 		for _, id := range change.RemovedIDs {
-			if id == user.ID {
-				// Leaving a room yourself is a voluntary leave: the call keeps its SFU room.
+			if selfLeave {
 				s.calls.Leave(r.Context(), change.RoomID, id)
 			} else if err := s.calls.Remove(context.WithoutCancel(r.Context()), change.RoomID, id); err != nil {
 				// The membership removal stands and the retirement is retried (the user stays

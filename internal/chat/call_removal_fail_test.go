@@ -142,22 +142,30 @@ func TestSingleRemoveUserAfterLeave(t *testing.T) {
 	c.assertRemovedHasNoAccess(t, "u3", oldRoom)
 }
 
-// A removal retires the call's room whether or not the removed member was ever seated: nothing
-// records who holds a token, so the room is retired for every removal.
-func TestSingleRemoveUnseatedMemberRetiresRoom(t *testing.T) {
+// Removing a member who was never seated and was never handed a token for the call changes
+// nothing in it: no rotation, no migration, no queued work. One who left after holding a token
+// is still retired (call_removal_issued_test.go).
+func TestSingleRemoveNeverJoinedMemberKeepsRoom(t *testing.T) {
 	t.Parallel()
+	ctx := context.Background()
 	c := newSFUCall(t, "host", "u2")
 	before := c.session(t)
-	if err := c.m.Remove(context.Background(), c.room, "never-joined"); err != nil {
+	if err := c.m.Remove(ctx, c.room, "never-joined"); err != nil {
 		t.Fatal(err)
 	}
 	after := c.session(t)
-	if after.Epoch != before.Epoch+1 || after.LiveKitRoom == before.LiveKitRoom || c.lk.live(before.LiveKitRoom) {
-		t.Fatalf("removing an unseated member kept the room: %+v -> %+v", before, after)
+	if after.Epoch != before.Epoch || after.LiveKitRoom != before.LiveKitRoom || !c.lk.live(before.LiveKitRoom) {
+		t.Fatalf("removing a never-joined member moved the call: %+v -> %+v", before, after)
+	}
+	if migs := c.migrations(); len(migs) != 0 {
+		t.Fatalf("removing a never-joined member migrated survivors: %+v", migs)
+	}
+	if pending, err := c.st.Chat().PendingCallEvictions(ctx, "", "", 200); err != nil || len(pending) != 0 {
+		t.Fatalf("removing a never-joined member queued work: %+v, %v", pending, err)
 	}
 	for _, u := range []string{"host", "u2"} {
-		if mig, ok := c.migrations()[u]; !ok || mig.Reason != "member_removed" || !c.lk.connect(t, mig.LiveKitToken) {
-			t.Fatalf("survivor %s migration %+v (present %v)", u, mig, ok)
+		if !c.lk.connect(t, c.joins[u].LiveKitToken) {
+			t.Fatalf("%s lost its room", u)
 		}
 	}
 }

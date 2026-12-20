@@ -76,9 +76,10 @@ func (c *raceChat) CallRemovalsPending(ctx context.Context, tenantID, roomID str
 	return c.ChatStore.CallRemovalsPending(ctx, tenantID, roomID, userIDs)
 }
 
-// A removal that commits, and finishes retiring the call's room, while bob's join is in flight
-// (after the route checked membership, before the call seated him): the route re-reads
-// membership after Join, takes the seat back out as a removal and sends no token.
+// A removal that commits while bob's join is in flight (after the route checked membership,
+// before the call seated him; bob holds no seat or token yet, so it leaves the call alone): the
+// route re-reads membership after Join, takes the seat back out as a removal, which retires the
+// room the join reached, and sends no token.
 func TestCallJoinRacingRemovalIsTakenBackOut(t *testing.T) {
 	t.Parallel()
 	rc := &raceChat{}
@@ -103,14 +104,16 @@ func TestCallJoinRacingRemovalIsTakenBackOut(t *testing.T) {
 	if rec.Code != http.StatusNotFound || strings.Contains(rec.Body.String(), "livekit_token") {
 		t.Fatalf("join racing a removal = %d (%s), want 404 without a token", rec.Code, rec.Body)
 	}
+	// The room bob's join reached is retired and the call moved on.
 	deleted := f.lk.deletedRooms()
 	if !contains(deleted, first) {
-		t.Fatalf("deleted %v, want the room from before the removal %s", deleted, first)
+		t.Fatalf("deleted %v, want the room bob's join reached %s", deleted, first)
 	}
-	// The room bob's join reached (the one the removal moved the call to) is retired too.
-	now := f.join("alice")
-	if now == first || len(deleted) < 2 {
+	if now := f.join("alice"); now == first || contains(deleted, now) {
 		t.Fatalf("call on %q, deleted %v: want bob's seat taken back out as a removal", now, deleted)
+	}
+	if issued, err := f.st.Chat().CallIssuedRooms(context.Background(), f.ids["bob"]); err != nil || len(issued) != 0 {
+		t.Fatalf("rooms still recorded for bob: %+v, %v", issued, err)
 	}
 	state := doBearerJSON(t, f.srv, http.MethodGet, f.room+"/calls/state", f.tok["alice"], nil, nil)
 	if state.Code != http.StatusOK || strings.Contains(state.Body.String(), f.ids["bob"]) {
