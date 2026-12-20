@@ -138,7 +138,7 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   (cmd/server, once the start-up sync let the replica serve), when `tenancy.kyidentity_synced_at`
   (any replica's last successful sync) is not `sso.SyncAgeFresh` by the database clock (at least
   24 h old, ahead of that clock (logged once), unset or unparseable), every
-  `/api/` route answers 503 `tenancy_stale` with `Retry-After` except `/api/settings` and
+  `/api/` route answers 503 `tenancy_stale` with `Retry-After` except `/api/settings` (public tier only) and
   KyIdentity's signed `/api/sso/kyidentity/sync` and `/logout`; `isTenantActive`,
   `batchTenantsActive` and `isMeetingGuestsAllowed` answer inactive, so live sockets close and
   pushes stop; `GET /readyz` answers 503 `{"status":"tenancy_stale"}`, else 200. The age

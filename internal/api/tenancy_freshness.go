@@ -106,7 +106,7 @@ func (s *Server) tenancyStale(ctx context.Context) bool {
 }
 
 // tenancyFreshnessExempt are the /api/ routes served while stale: the public settings the SPA
-// and probes read, and KyIdentity's own signed deliveries (directory sync and back-channel
+// and probes read (public tier only while stale), and KyIdentity's own signed deliveries (directory sync and back-channel
 // logout), which only narrow access and must keep applying.
 func tenancyFreshnessExempt(path string) bool {
 	switch path {

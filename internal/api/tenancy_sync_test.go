@@ -1365,3 +1365,48 @@ func TestTenancyFreshnessUsesTheDatabaseClock(t *testing.T) {
 		t.Fatalf("unparseable sync time served: %d", rec.Code)
 	}
 }
+
+// While stale, /api/settings answers with its public tier only, whatever session is presented.
+func TestTenancyStaleSettingsServePublicTier(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	e := newSyncEnv(t)
+	e.dir.list(listedOrg{ID: testStaffOrg, Status: "active", Enabled: true, Revision: 10})
+	if err := e.kyid.StartupSync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, tok := createOrgUser(t, e.st, "usr_staff_settings", "staffsettings", "admin", testStaffOrg)
+	if err := e.srv.EnforceTenancyFreshness(ctx); err != nil {
+		t.Fatal(err)
+	}
+	settings := func() map[string]any {
+		t.Helper()
+		rec := e.get(t, "/api/settings", tok)
+		var out map[string]any
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &out) != nil {
+			t.Fatalf("/api/settings: %d %s", rec.Code, rec.Body.String())
+		}
+		return out
+	}
+	if out := settings(); out["extra_settings"] == nil || out["app_name"] == nil {
+		t.Fatalf("fresh: staff admin settings missing their tier: %v", out)
+	}
+	e.setSyncedAt(t, time.Now().Add(-sso.StartupSyncMaxAge-time.Minute))
+	api.ExpireTenancyFreshnessCacheForTest(e.srv)
+	out := settings()
+	for _, k := range []string{"extra_settings", "scim_enabled", "db_driver", "version"} {
+		if _, ok := out[k]; ok {
+			t.Fatalf("stale: /api/settings served %q beyond the public tier", k)
+		}
+	}
+	if out["app_name"] == nil || out["sign_in_mode"] != "hosted" {
+		t.Fatalf("stale: public tier missing: %v", out)
+	}
+	if err := e.st.Chat().StampTenancySynced(ctx); err != nil {
+		t.Fatal(err)
+	}
+	api.ExpireTenancyFreshnessCacheForTest(e.srv)
+	if out := settings(); out["extra_settings"] == nil {
+		t.Fatal("fresh again: staff admin settings tier not restored")
+	}
+}
