@@ -35,8 +35,10 @@ When the user requests a durable behavior change, record it here or in the relev
   the room. Multi mode retires on every departure already. In single mode (`call_removal.go`):
   - A removal retires the current LiveKit room (and any room still being retired) of the chat
     room's active call, whether or not the removed user is seated, and every other room of that
-    chat room the user was handed a token for. `RemoveUser` does this for every room the user
-    belongs to (`ListUserRoomIDs`), is seated in, or was handed a token for.
+    chat room the user was handed a token for. `RemoveUser` fences the user from every room,
+    reads the issued-room record once, and does this for every room the user is seated in, was
+    handed a token for, or belongs to (`ListUserRoomIDs`) while it has an active call; a member
+    room with neither is skipped (`TestSingleRemoveUserVisitsOnlyRoomsWithWork`).
   - Every room a token is minted for is recorded durably first (`call_issued_rooms`, migration 85;
     `CallManager.recordIssued` in `Join` before `JoinToken` and in `sendMigrations` before the
     minting lock; a store error mints nothing). A removal reads the record after fencing the

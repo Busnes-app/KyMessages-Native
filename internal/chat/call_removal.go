@@ -176,12 +176,14 @@ func (m *CallManager) Remove(ctx context.Context, roomID, userID string) error {
 	if m.routing != nil {
 		return m.leaveOwned(ctx, roomID, userID, "", false)
 	}
-	return m.removeSingle(ctx, roomID, userID)
+	return m.removeSingle(ctx, roomID, userID, nil)
 }
 
-// RemoveUser is Remove for every chat room userID belongs to, is seated in, or was handed a
-// LiveKit token for (call_issued_rooms) (an account revocation). The user stays fenced from
-// every room until all of them are done.
+// RemoveUser is Remove for every chat room userID is seated in, was handed a LiveKit token for
+// (call_issued_rooms), or belongs to while it has an active call (an account revocation). A
+// member room with no call and no record has nothing to retire and is skipped: the user stays
+// fenced from every room until all of them are done, so no call started meanwhile admits them.
+// The record is read once, after that fence.
 func (m *CallManager) RemoveUser(ctx context.Context, userID string) error {
 	if m.routing != nil {
 		m.HandleDisconnect(userID, 0)
@@ -201,34 +203,45 @@ func (m *CallManager) RemoveUser(ctx context.Context, userID string) error {
 	defer m.unfence("", userID)
 
 	var errs []error
+	var issued *[]store.CallIssuedRoom // nil: each room reads the record itself
 	if m.chatStore != nil {
 		// Read after the fence: every token minted from here on was stopped by it, and every
 		// earlier one was recorded before it was minted.
-		issued, err := m.chatStore.CallIssuedRooms(ctx, userID)
-		if err != nil {
+		if rows, err := m.chatStore.CallIssuedRooms(ctx, userID); err != nil {
 			errs = append(errs, err)
+		} else {
+			issued = &rows
+			for _, r := range rows {
+				rooms[r.RoomID] = struct{}{}
+			}
 		}
-		for _, r := range issued {
-			rooms[r.RoomID] = struct{}{}
-		}
+		var members []string
 		for tenantID := range tenants {
 			ids, err := m.chatStore.ListUserRoomIDs(ctx, tenantID, userID)
 			if err != nil {
 				errs = append(errs, err)
 				continue
 			}
-			for _, rid := range ids {
+			members = append(members, ids...)
+		}
+		m.mu.Lock()
+		for _, rid := range members {
+			if m.calls[rid] != nil {
 				rooms[rid] = struct{}{}
 			}
 		}
+		m.mu.Unlock()
 	}
 	for rid := range rooms {
-		errs = append(errs, m.removeSingle(ctx, rid, userID))
+		errs = append(errs, m.removeSingle(ctx, rid, userID, issued))
 	}
 	return errors.Join(errs...)
 }
 
-func (m *CallManager) removeSingle(ctx context.Context, roomID, userID string) error {
+// removeSingle is Remove in single mode. issued is the user's call_issued_rooms record when the
+// caller read it after fencing the user from every room (RemoveUser); nil reads it here, after
+// this room's fence.
+func (m *CallManager) removeSingle(ctx context.Context, roomID, userID string, issued *[]store.CallIssuedRoom) error {
 	m.mu.Lock()
 	m.fenceLocked(roomID, userID) // at once: no seat, token or migration from here on
 	m.mu.Unlock()
@@ -255,12 +268,15 @@ func (m *CallManager) removeSingle(ctx context.Context, roomID, userID string) e
 	// Every other room of this chat room the user was handed a token for (an earlier epoch kept
 	// over a step-down, a room of an earlier call) is retired too. Read after the fence above.
 	var errs []error
-	if m.chatStore != nil {
-		issued, err := m.chatStore.CallIssuedRooms(ctx, userID)
+	if issued == nil && m.chatStore != nil {
+		rows, err := m.chatStore.CallIssuedRooms(ctx, userID)
 		if err != nil {
 			errs = append(errs, err)
 		}
-		for _, r := range issued {
+		issued = &rows
+	}
+	if issued != nil {
+		for _, r := range *issued {
 			if r.RoomID != roomID {
 				continue
 			}

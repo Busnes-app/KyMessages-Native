@@ -2,6 +2,7 @@ package chat
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -282,5 +283,61 @@ func TestSingleCallEndRetiresEveryIssuedRoom(t *testing.T) {
 	}
 	if pending, err := c.st.Chat().PendingCallEvictions(ctx, "", "", 200); err != nil || len(pending) != 0 {
 		t.Fatalf("pending evictions after the call ended: %+v, %v", pending, err)
+	}
+}
+
+// countingStore counts the record reads a revocation makes.
+type countingStore struct {
+	store.ChatStore
+	mu     sync.Mutex
+	issued int
+}
+
+func (s *countingStore) CallIssuedRooms(ctx context.Context, userID string) ([]store.CallIssuedRoom, error) {
+	s.mu.Lock()
+	s.issued++
+	s.mu.Unlock()
+	return s.ChatStore.CallIssuedRooms(ctx, userID)
+}
+
+// A revocation reads the issued-room record once and visits only rooms with a call or a record:
+// a member of many rooms without calls takes none of their retirement locks.
+func TestSingleRemoveUserVisitsOnlyRoomsWithWork(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	c := newSFUCall(t, "host", "u2", "u3")
+	idle := make([]string, 0, 30)
+	for i := range 30 {
+		room := &store.Room{TenantID: "org-a", Kind: store.RoomKindChannel, Name: fmt.Sprintf("idle-%d", i), CreatedBy: "host"}
+		if err := c.st.Chat().CreateRoom(ctx, room, []string{"host", "u3"}); err != nil {
+			t.Fatal(err)
+		}
+		idle = append(idle, room.ID)
+	}
+	// Hold every idle room's retirement lock: a revocation that visits one would block on it.
+	for _, rid := range idle {
+		unlock := c.m.lockRetirement(rid)
+		t.Cleanup(unlock)
+	}
+	counting := &countingStore{ChatStore: c.st.Chat()}
+	c.m.chatStore = counting
+	oldRoom := c.session(t).LiveKitRoom
+	kept := c.joins["u3"].LiveKitToken
+
+	done := make(chan error, 1)
+	go func() { done <- c.m.RemoveUser(ctx, "u3") }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the revocation waited on a room with no call and no issued token")
+	}
+	if counting.issued != 1 {
+		t.Fatalf("issued-room record read %d times, want once", counting.issued)
+	}
+	if c.lk.live(oldRoom) || c.lk.connect(t, kept) {
+		t.Fatal("the revoked user's call kept its SFU room")
 	}
 }
