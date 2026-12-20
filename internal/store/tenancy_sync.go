@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -13,10 +15,16 @@ import (
 // offline (suspended, missing_since set, its lifecycle revision untouched) and never purged.
 // Only an explicit deletion purges.
 
-// TenancySyncState reads the cursors and durable cleanup queue in one primary query.
+// TenancyDBNowKey is the TenancySyncState entry holding the database clock's Unix second, so
+// sync-time ages are measured on the clock that stamped them, never a replica's.
+const TenancyDBNowKey = "~db_now"
+
+// TenancySyncState reads the cursors, the database clock and the durable cleanup queue in one
+// primary query.
 func (c *chatStore) TenancySyncState(ctx context.Context) (map[string]string, []string, error) {
 	rows, err := c.store.db.QueryContext(ctx, `SELECT key, value FROM server_settings WHERE key IN (
  'tenancy.orgs_revision', 'tenancy.erased_revision', 'tenancy.full_orgs_revision', 'tenancy.full_erased_revision', 'tenancy.kyidentity_synced_at')
+ UNION ALL SELECT '`+TenancyDBNowKey+`', `+c.dbUnixNowSQL()+`
  UNION ALL SELECT '', tenant_id FROM tenant_pending_revocations ORDER BY 1, 2`)
 	if err != nil {
 		return nil, nil, err
@@ -38,13 +46,61 @@ func (c *chatStore) TenancySyncState(ctx context.Context) (map[string]string, []
 	return settings, pending, rows.Err()
 }
 
-// FinishTenancyFullSync clears daily progress atomically with the full-sync timestamp.
-func (c *chatStore) FinishTenancyFullSync(ctx context.Context, now time.Time) error {
-	stamp, now := strconv.FormatInt(now.Unix(), 10), now.UTC()
+// dbUnixNowSQL is the database clock's current Unix second as text. Sync times are stamped
+// from it so every replica of a PostgreSQL install shares one clock and a replica's fast
+// clock cannot date a sync in the future; SQLite is one process on one host.
+func (c *chatStore) dbUnixNowSQL() string {
+	if c.store.driver == "postgres" {
+		return `CAST(CAST(floor(EXTRACT(EPOCH FROM clock_timestamp())) AS BIGINT) AS TEXT)`
+	}
+	return `CAST(strftime('%s', 'now') AS TEXT)`
+}
+
+// dbEpochSQL is the database clock's current time in fractional Unix seconds.
+func (c *chatStore) dbEpochSQL() string {
+	if c.store.driver == "postgres" {
+		return `CAST(EXTRACT(EPOCH FROM clock_timestamp()) AS DOUBLE PRECISION)`
+	}
+	return `((julianday('now') - 2440587.5) * 86400.0)`
+}
+
+// TenancySettingAge is how long before the database clock's now the Unix second stored under
+// key lies (negative when it is ahead). No replica's clock enters it. ErrNotFound when unset,
+// ErrInvalidInput when unparseable; callers treat both as no sync on record (fail closed).
+func (c *chatStore) TenancySettingAge(ctx context.Context, key string) (time.Duration, error) {
+	var v string
+	var now float64
+	err := c.store.db.QueryRowContext(ctx, c.store.rebind(`SELECT value, `+c.dbEpochSQL()+` FROM server_settings WHERE key = ?`), key).Scan(&v, &now)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrNotFound
+	}
+	if err != nil {
+		return 0, err
+	}
+	at, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %s is not a Unix time: %v", ErrInvalidInput, key, err)
+	}
+	return time.Duration((now - float64(at)) * float64(time.Second)), nil
+}
+
+// FinishTenancyFullSync clears daily progress atomically with the full-sync and sync
+// timestamps, both from the database clock.
+func (c *chatStore) FinishTenancyFullSync(ctx context.Context) error {
+	now, stamp := time.Now().UTC(), c.dbUnixNowSQL()
 	_, err := c.store.db.ExecContext(ctx, c.store.rebind(`INSERT INTO server_settings (key, value, updated_at) VALUES
  ('tenancy.full_orgs_revision', '0', ?), ('tenancy.full_erased_revision', '0', ?),
- ('tenancy.full_sync_at', ?, ?), ('tenancy.kyidentity_synced_at', ?, ?)
- ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`), now, now, stamp, now, stamp, now)
+ ('tenancy.full_sync_at', `+stamp+`, ?), ('tenancy.kyidentity_synced_at', `+stamp+`, ?)
+ ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`), now, now, now, now)
+	return err
+}
+
+// StampTenancySynced records a complete sync (tenancy.kyidentity_synced_at) at the database
+// clock's time.
+func (c *chatStore) StampTenancySynced(ctx context.Context) error {
+	_, err := c.store.db.ExecContext(ctx, c.store.rebind(`INSERT INTO server_settings (key, value, updated_at) VALUES
+ ('tenancy.kyidentity_synced_at', `+c.dbUnixNowSQL()+`, ?)
+ ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`), time.Now().UTC())
 	return err
 }
 
@@ -400,4 +456,48 @@ func (c *chatStore) PendingTenantRevocations(ctx context.Context) ([]string, err
 func (c *chatStore) CompleteTenantRevocation(ctx context.Context, id string) error {
 	_, err := c.store.db.ExecContext(ctx, c.store.rebind(`DELETE FROM tenant_pending_revocations WHERE tenant_id = ?`), id)
 	return err
+}
+
+// TenantSyncRow is what a full tenancy read compares a listed org with: the stored tenant row,
+// its directory snapshot (HasDirectory) and whether that snapshot's cell is served here.
+type TenantSyncRow struct {
+	Status            string
+	LifecycleRevision int64
+	Missing           bool
+	PendingRevocation bool
+	HasDirectory      bool
+	Directory         TenantDirectoryEntry
+	Served            bool
+}
+
+// TenantSyncSnapshot reads every tenant row with its directory snapshot in one primary query,
+// so a full read of thousands of orgs applies only the ones that changed.
+func (c *chatStore) TenantSyncSnapshot(ctx context.Context) (map[string]TenantSyncRow, error) {
+	rows, err := c.store.db.QueryContext(ctx, `SELECT t.id, t.status, t.lifecycle_revision,
+ CASE WHEN t.missing_since IS NULL THEN 0 ELSE 1 END, CASE WHEN p.tenant_id IS NULL THEN 0 ELSE 1 END,
+ CASE WHEN d.tenant_id IS NULL THEN 0 ELSE 1 END, COALESCE(d.revision, 0), COALESCE(d.status, ''), COALESCE(d.enabled, 0), COALESCE(d.valid, 0),
+ COALESCE(d.max_upload_bytes, 0), COALESCE(d.max_pending_user_bytes, 0), COALESCE(d.home_region, ''),
+ CASE WHEN d.tenant_id IS NOT NULL AND `+cellServedSQL+` THEN 1 ELSE 0 END
+ FROM tenants t
+ LEFT JOIN tenant_directory d ON d.tenant_id = t.id
+ LEFT JOIN tenant_pending_revocations p ON p.tenant_id = t.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]TenantSyncRow)
+	for rows.Next() {
+		var id string
+		var r TenantSyncRow
+		var missing, pending, hasDir, enabled, valid, served int
+		if err := rows.Scan(&id, &r.Status, &r.LifecycleRevision, &missing, &pending, &hasDir,
+			&r.Directory.Revision, &r.Directory.Status, &enabled, &valid,
+			&r.Directory.Quotas.MaxUploadBytes, &r.Directory.Quotas.MaxPendingUserBytes, &r.Directory.HomeRegion, &served); err != nil {
+			return nil, err
+		}
+		r.Missing, r.PendingRevocation, r.HasDirectory, r.Served = missing == 1, pending == 1, hasDir == 1, served == 1
+		r.Directory.TenantID, r.Directory.Enabled, r.Directory.Valid = id, enabled == 1, valid == 1
+		out[id] = r
+	}
+	return out, rows.Err()
 }

@@ -51,6 +51,11 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// While the tenancy freshness limit refuses tenant traffic, only the public tier is served.
+	if s.tenancyStale(r.Context()) {
+		s.writeJSON(w, http.StatusOK, out)
+		return
+	}
 	user, _, err := s.sessions.AuthenticateRequest(r)
 	if err != nil {
 		s.writeJSON(w, http.StatusOK, out)

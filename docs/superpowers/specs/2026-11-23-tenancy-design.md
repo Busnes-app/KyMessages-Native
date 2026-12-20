@@ -223,14 +223,37 @@ Multi mode, `origin/main` plus PR #27. Every row has a cross-org test in
      interrupt a revision batch; the next attempt resumes writes at the last completed one but
      reads current org membership from zero before drawing any conclusions about missing orgs;
    - on **every start** of every replica, before it serves. If KyIdentity cannot be reached,
-     the replica still serves, and keeps retrying, as long as the database records a successful
-     sync, incremental or full (`server_settings`, `tenancy.kyidentity_synced_at`), less than 24
-     hours old. In normal operation the record is about a minute old or less, and a
-     KyIdentity outage has about 24 hours before a restart is refused. A
-     database with no such record or an older one (a fresh install, or a restore from a backup
-     more than a day old) does not serve until the reads succeed. This bounds the coupling: an
+     or the read is still running after one minute, the replica still serves, and keeps
+     retrying, as long as the database records a successful sync by any replica, incremental
+     or full (`server_settings`, `tenancy.kyidentity_synced_at`), less than 24 hours old; a
+     read still running continues in the background (5-minute deadline). That record is read
+     on its own short deadline, never the spent one of the failed read. In normal operation the
+     record is about a minute old or less, and a KyIdentity outage has about 24 hours before a
+     restart is refused. A database with no such record or an older one (a fresh install, or a
+     restore, whose `invalidate-grants` clears the record) does not serve until the read
+     succeeds; it waits for the read up to its deadline. This bounds the coupling: an
      ordinary restart or a rolling deploy during a KyIdentity outage stays up. The
      `RESTORE.md` multi section (PR 2) says to restart every replica after a restore.
+   - **while serving**, the same 24-hour limit holds. When no replica has recorded a successful
+     sync for 24 hours, stored admission may miss a suspension, deletion or erasure KyIdentity
+     made since, so tenant traffic fails closed: every `/api/` route except the public settings
+     and KyIdentity's signed sync and back-channel logout answers 503 `tenancy_stale`, live
+     sockets close, pushes stop, and `/readyz` answers 503. The next successful sync by any
+     replica restores service (each replica re-reads the time at most every 10 seconds) and
+     applies what changed. A KyIdentity outage therefore has about 24 hours before tenant
+     traffic stops, whether or not replicas restart.
+   - Sync times are stamped, and their age measured, on the database clock, which every
+     replica shares; between reads a replica adds monotonic elapsed time. No replica's wall
+     clock enters the decision, so a slow or fast clock can neither stretch the 24 hours nor
+     refuse traffic after a successful sync. A time ahead of the database clock (beyond
+     sub-second rounding) is not fresh, and alerts.
+
+   A full read (daily or at a start) compares the list with every stored tenant and directory
+   row in one query and applies only orgs whose stored state differs from what applying them
+   would write (revision, status, enablement, quotas, region, effective status in the served
+   cells, no missing mark or pending revocation). Thousands of unchanged orgs therefore cost no
+   per-org database work, and orgs applied before a deadline stay applied, so a cut-short read
+   resumes.
 
    Each erased subject is erased again (§7.2). An org is purged (§7.3) **only** on an explicit
    deletion: an `org.deleted` event, or an entry in `/api/suite/orgs` whose `status` is
