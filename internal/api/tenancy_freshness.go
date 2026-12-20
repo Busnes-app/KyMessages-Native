@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log"
 	"net/http"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,18 +21,27 @@ import (
 // (503 tenancy_stale) until a sync succeeds.
 
 const (
-	// tenancyFreshnessEvery is how often the shared sync time is re-read; between reads a
-	// request costs two atomic loads.
+	// tenancyFreshnessEvery is how often the shared sync age is re-read; between reads a
+	// request costs two atomic loads and a monotonic clock read.
 	tenancyFreshnessEvery = 10 * time.Second
 	tenancyFreshnessRead  = 2 * time.Second
 )
 
+// freshnessReading is one read of the last sync's age, measured on the database clock, and the
+// local monotonic time of that read. The current age is age plus the monotonic time elapsed
+// since: no wall clock, this replica's or another's, enters it.
+type freshnessReading struct {
+	age    time.Duration
+	synced bool // a sync is on record
+	at     time.Time
+}
+
 type tenancyFreshness struct {
-	enabled  atomic.Bool
-	syncedAt atomic.Int64 // Unix seconds of the last sync any replica recorded; 0 is none
-	checked  atomic.Int64 // Unix nanoseconds of the last read; 0 forces a read
-	mu       sync.Mutex   // one re-read at a time; others use the cached value
-	future   atomic.Bool  // a future sync time was logged; cleared once times are sane
+	enabled atomic.Bool
+	reading atomic.Pointer[freshnessReading]
+	force   atomic.Bool // a local sync succeeded: re-read at the next check
+	mu      sync.Mutex  // one re-read at a time; others use the cached reading
+	ahead   atomic.Bool // a sync time ahead of the database clock was logged
 }
 
 // EnforceTenancyFreshness turns the serving-time freshness limit on (multi mode; single mode is
@@ -52,45 +60,49 @@ func (s *Server) EnforceTenancyFreshness(ctx context.Context) error {
 func (s *Server) readTenancyFreshness(ctx context.Context) error {
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tenancyFreshnessRead)
 	defer cancel()
-	v, err := s.store.Settings().GetSetting(rctx, sso.SettingSyncedAt)
-	if errors.Is(err, store.ErrNotFound) {
-		v, err = "0", nil
+	age, err := s.store.Chat().TenancySettingAge(rctx, sso.SettingSyncedAt)
+	r := &freshnessReading{age: age, synced: err == nil, at: time.Now()} // monotonic
+	if err != nil && !errors.Is(err, store.ErrNotFound) && !errors.Is(err, store.ErrInvalidInput) {
+		return err // unreadable: the caller keeps aging the cached reading
 	}
-	if err != nil {
-		return err
-	}
-	at, _ := strconv.ParseInt(v, 10, 64)
-	s.freshness.syncedAt.Store(at)
+	s.freshness.reading.Store(r)
 	return nil
 }
 
-// noteTenancySynced makes the next check re-read the shared sync time (a local sync succeeded).
-func (s *Server) noteTenancySynced() { s.freshness.checked.Store(0) }
+// noteTenancySynced makes the next check re-read the shared sync age (a local sync succeeded).
+func (s *Server) noteTenancySynced() { s.freshness.force.Store(true) }
 
 // tenancyStale reports whether tenant traffic must be refused: the limit is on and the last
-// sync any replica recorded is at least sso.StartupSyncMaxAge old, or more than
-// sso.SyncClockSkew in the future (a fast clock cannot stretch the limit). A failed re-read keeps the
-// cached time, which only ages, so it never extends service.
+// sync any replica recorded is not sso.SyncAgeFresh by the database clock (24 h or older, or
+// ahead of that clock). A failed re-read keeps the cached reading, whose age keeps growing
+// with monotonic time, so it never extends service.
 func (s *Server) tenancyStale(ctx context.Context) bool {
 	f := &s.freshness
 	if !f.enabled.Load() {
 		return false
 	}
-	now := s.now()
-	if now.Sub(time.Unix(0, f.checked.Load())) >= tenancyFreshnessEvery && f.mu.TryLock() {
+	r := f.reading.Load()
+	if (r == nil || f.force.Load() || time.Since(r.at) >= tenancyFreshnessEvery) && f.mu.TryLock() {
+		f.force.Store(false)
 		if err := s.readTenancyFreshness(ctx); err != nil {
 			log.Printf("[TENANCY] last sync time unreadable: %v", err)
+			if r != nil { // retry after the interval, still aging the old reading
+				f.reading.Store(&freshnessReading{age: r.age + time.Since(r.at), synced: r.synced, at: time.Now()})
+			}
 		}
-		f.checked.Store(now.UnixNano())
 		f.mu.Unlock()
+		r = f.reading.Load()
 	}
-	fresh, future := sso.SyncAgeFresh(f.syncedAt.Load(), now)
-	if future && !f.future.Swap(true) {
-		log.Printf("[TENANCY] ALERT: last sync time is more than %s ahead of this replica's clock; refusing tenant traffic until a sync records a sane time", sso.SyncClockSkew)
-	} else if !future {
-		f.future.Store(false)
+	if r == nil || !r.synced {
+		return true
 	}
-	return !fresh
+	age := r.age + time.Since(r.at)
+	if ahead := age < -sso.SyncAgeTolerance; ahead && !f.ahead.Swap(true) {
+		log.Printf("[TENANCY] ALERT: last sync time is %s ahead of the database clock; refusing tenant traffic until a sync records a sane time", (-age).Round(time.Second))
+	} else if !ahead {
+		f.ahead.Store(false)
+	}
+	return !sso.SyncAgeFresh(age)
 }
 
 // tenancyFreshnessExempt are the /api/ routes served while stale: the public settings the SPA

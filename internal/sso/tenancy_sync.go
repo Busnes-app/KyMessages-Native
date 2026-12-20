@@ -36,20 +36,16 @@ const (
 	// StartupSyncMaxAge is how old the last sync may be for a replica to serve while KyIdentity
 	// cannot be reached at its start, and while it serves.
 	StartupSyncMaxAge = 24 * time.Hour
-	// SyncClockSkew is how far ahead of a reader's clock a recorded sync time may be. Beyond it
-	// the time is not trusted (a fast clock must not stretch the limit) and reads as not fresh.
-	SyncClockSkew = 2 * time.Minute
+	// SyncAgeTolerance is how far a recorded sync time may lie ahead of the database clock's
+	// now (sub-second rounding of the whole-second stamp). Further ahead it is not trusted.
+	SyncAgeTolerance = time.Second
 )
 
-// SyncAgeFresh reports whether a sync recorded at Unix second at is fresh at now: younger than
-// StartupSyncMaxAge and at most SyncClockSkew in the future. future reports a time beyond the
-// skew, which callers log.
-func SyncAgeFresh(at int64, now time.Time) (fresh, future bool) {
-	age := now.Sub(time.Unix(at, 0))
-	if age < -SyncClockSkew {
-		return false, true
-	}
-	return at > 0 && age < StartupSyncMaxAge, false
+// SyncAgeFresh reports whether a sync recorded age ago, measured on the database clock that
+// stamped it (store.TenancySettingAge), is fresh: younger than StartupSyncMaxAge and not ahead
+// of that clock beyond SyncAgeTolerance. No replica's wall clock enters the decision.
+func SyncAgeFresh(age time.Duration) bool {
+	return age >= -SyncAgeTolerance && age < StartupSyncMaxAge
 }
 
 // listedStatus maps KyIdentity's org status to the tenant status this app enforces.
@@ -183,8 +179,9 @@ func (k *KyIdentityClient) SyncTenancy(ctx context.Context, full, startup bool) 
 	if full && !startup {
 		return k.store.Chat().FinishTenancyFullSync(ctx)
 	}
-	// A stamp in the future (another clock) is replaced at once, never left to stretch the limit.
-	if age := time.Since(time.Unix(revision(settings[SettingSyncedAt]), 0)); full || next != orgSince || erased != erasedSince || age >= syncFreshnessEvery || age < 0 {
+	// Ages are on the database clock. A stamp ahead of it is replaced at once.
+	age := time.Duration(revision(settings[store.TenancyDBNowKey])-revision(settings[SettingSyncedAt])) * time.Second
+	if full || next != orgSince || erased != erasedSince || age >= syncFreshnessEvery || age < 0 {
 		return k.store.Chat().StampTenancySynced(ctx)
 	}
 	return nil
@@ -519,38 +516,28 @@ func (k *KyIdentityClient) startupFallback(ctx context.Context, err error) error
 	return fmt.Errorf("tenancy: no KyIdentity sync within %s and KyIdentity unreachable: %w", StartupSyncMaxAge, err)
 }
 
-// lastSyncAge reads the last recorded sync by any replica, on a fresh short deadline detached
-// from ctx's, and reports whether it is younger than StartupSyncMaxAge.
+// lastSyncAge reads how long ago, on the database clock, any replica recorded a sync, on a
+// fresh short deadline detached from ctx's, and reports whether that is fresh (SyncAgeFresh).
 func (k *KyIdentityClient) lastSyncAge(ctx context.Context) (time.Duration, bool) {
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), startupFreshnessRead)
 	defer cancel()
-	v, err := k.store.Settings().GetSetting(rctx, SettingSyncedAt)
+	age, err := k.store.Chat().TenancySettingAge(rctx, SettingSyncedAt)
 	if err != nil {
 		if !errors.Is(err, store.ErrNotFound) {
 			log.Printf("[TENANCY] last sync time unreadable: %v", err)
 		}
 		return 0, false
 	}
-	at, err := strconv.ParseInt(v, 10, 64)
-	if err != nil {
-		return 0, false
+	if age < -SyncAgeTolerance {
+		log.Printf("[TENANCY] ALERT: last sync time is %s ahead of the database clock; not trusting it", (-age).Round(time.Second))
 	}
-	now := time.Now()
-	fresh, future := SyncAgeFresh(at, now)
-	if future {
-		log.Printf("[TENANCY] ALERT: last sync time is %s ahead of this replica's clock (over %s); not trusting it", time.Unix(at, 0).Sub(now).Round(time.Second), SyncClockSkew)
-	}
-	return now.Sub(time.Unix(at, 0)), fresh
+	return age, SyncAgeFresh(age)
 }
 
 // FullSyncDue reports whether the daily full read is due.
 func (k *KyIdentityClient) FullSyncDue(ctx context.Context) bool {
-	v, err := k.store.Settings().GetSetting(ctx, SettingFullSyncAt)
-	if err != nil {
-		return true
-	}
-	fresh, _ := SyncAgeFresh(revision(v), time.Now()) // a future time never postpones it
-	return !fresh
+	age, err := k.store.Chat().TenancySettingAge(ctx, SettingFullSyncAt)
+	return err != nil || !SyncAgeFresh(age) // a time ahead of the database clock never postpones it
 }
 
 func (k *KyIdentityClient) finishPendingRevocations(ctx context.Context) error {

@@ -4,6 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -12,10 +15,16 @@ import (
 // offline (suspended, missing_since set, its lifecycle revision untouched) and never purged.
 // Only an explicit deletion purges.
 
-// TenancySyncState reads the cursors and durable cleanup queue in one primary query.
+// TenancyDBNowKey is the TenancySyncState entry holding the database clock's Unix second, so
+// sync-time ages are measured on the clock that stamped them, never a replica's.
+const TenancyDBNowKey = "~db_now"
+
+// TenancySyncState reads the cursors, the database clock and the durable cleanup queue in one
+// primary query.
 func (c *chatStore) TenancySyncState(ctx context.Context) (map[string]string, []string, error) {
 	rows, err := c.store.db.QueryContext(ctx, `SELECT key, value FROM server_settings WHERE key IN (
  'tenancy.orgs_revision', 'tenancy.erased_revision', 'tenancy.full_orgs_revision', 'tenancy.full_erased_revision', 'tenancy.kyidentity_synced_at')
+ UNION ALL SELECT '`+TenancyDBNowKey+`', `+c.dbUnixNowSQL()+`
  UNION ALL SELECT '', tenant_id FROM tenant_pending_revocations ORDER BY 1, 2`)
 	if err != nil {
 		return nil, nil, err
@@ -45,6 +54,34 @@ func (c *chatStore) dbUnixNowSQL() string {
 		return `CAST(CAST(floor(EXTRACT(EPOCH FROM clock_timestamp())) AS BIGINT) AS TEXT)`
 	}
 	return `CAST(strftime('%s', 'now') AS TEXT)`
+}
+
+// dbEpochSQL is the database clock's current time in fractional Unix seconds.
+func (c *chatStore) dbEpochSQL() string {
+	if c.store.driver == "postgres" {
+		return `CAST(EXTRACT(EPOCH FROM clock_timestamp()) AS DOUBLE PRECISION)`
+	}
+	return `((julianday('now') - 2440587.5) * 86400.0)`
+}
+
+// TenancySettingAge is how long before the database clock's now the Unix second stored under
+// key lies (negative when it is ahead). No replica's clock enters it. ErrNotFound when unset,
+// ErrInvalidInput when unparseable; callers treat both as no sync on record (fail closed).
+func (c *chatStore) TenancySettingAge(ctx context.Context, key string) (time.Duration, error) {
+	var v string
+	var now float64
+	err := c.store.db.QueryRowContext(ctx, c.store.rebind(`SELECT value, `+c.dbEpochSQL()+` FROM server_settings WHERE key = ?`), key).Scan(&v, &now)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrNotFound
+	}
+	if err != nil {
+		return 0, err
+	}
+	at, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %s is not a Unix time: %v", ErrInvalidInput, key, err)
+	}
+	return time.Duration((now - float64(at)) * float64(time.Second)), nil
 }
 
 // FinishTenancyFullSync clears daily progress atomically with the full-sync and sync

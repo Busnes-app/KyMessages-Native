@@ -700,6 +700,7 @@ type ChatStore interface {
 	TenancySyncState(ctx context.Context) (settings map[string]string, pendingRevocations []string, err error)
 	FinishTenancyFullSync(ctx context.Context) error
 	StampTenancySynced(ctx context.Context) error
+	TenancySettingAge(ctx context.Context, key string) (time.Duration, error)
 	MissingTenantIDs(ctx context.Context) ([]string, error)
 	TenantSyncSnapshot(ctx context.Context) (map[string]TenantSyncRow, error)
 	ActiveTenantIDs(ctx context.Context) ([]string, error)
