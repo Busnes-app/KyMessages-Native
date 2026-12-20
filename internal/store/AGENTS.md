@@ -194,6 +194,10 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   check the org's usage plus the new bytes against the unexpired ceiling under the tenant lock:
   `ErrPoolFull`, or `ErrPoolUnavailable` with no grant or an expired one. Single mode never sets
   `Pool` and never reads the columns.
+- `TenantSyncSnapshot` (`tenancy_sync.go`) reads every tenant with its directory snapshot,
+  missing mark, pending revocation and served-cell check (`cellServedSQL`) in one primary
+  query, keyed by tenant ID; a full tenancy read compares listed orgs against it instead of
+  applying each one.
 - Migration 61 adds `tenants.missing_since` and `tenants.purged_at` (`tenancy_sync.go`). The org
   purge deletes a deleted org's attachment rows in batches (`PurgeAttachmentBatch`,
   `DeleteAttachmentRows`), then every other row child first (`PurgeTenantRows`, under the upload

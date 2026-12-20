@@ -401,3 +401,47 @@ func (c *chatStore) CompleteTenantRevocation(ctx context.Context, id string) err
 	_, err := c.store.db.ExecContext(ctx, c.store.rebind(`DELETE FROM tenant_pending_revocations WHERE tenant_id = ?`), id)
 	return err
 }
+
+// TenantSyncRow is what a full tenancy read compares a listed org with: the stored tenant row,
+// its directory snapshot (HasDirectory) and whether that snapshot's cell is served here.
+type TenantSyncRow struct {
+	Status            string
+	LifecycleRevision int64
+	Missing           bool
+	PendingRevocation bool
+	HasDirectory      bool
+	Directory         TenantDirectoryEntry
+	Served            bool
+}
+
+// TenantSyncSnapshot reads every tenant row with its directory snapshot in one primary query,
+// so a full read of thousands of orgs applies only the ones that changed.
+func (c *chatStore) TenantSyncSnapshot(ctx context.Context) (map[string]TenantSyncRow, error) {
+	rows, err := c.store.db.QueryContext(ctx, `SELECT t.id, t.status, t.lifecycle_revision,
+ CASE WHEN t.missing_since IS NULL THEN 0 ELSE 1 END, CASE WHEN p.tenant_id IS NULL THEN 0 ELSE 1 END,
+ CASE WHEN d.tenant_id IS NULL THEN 0 ELSE 1 END, COALESCE(d.revision, 0), COALESCE(d.status, ''), COALESCE(d.enabled, 0), COALESCE(d.valid, 0),
+ COALESCE(d.max_upload_bytes, 0), COALESCE(d.max_pending_user_bytes, 0), COALESCE(d.home_region, ''),
+ CASE WHEN d.tenant_id IS NOT NULL AND `+cellServedSQL+` THEN 1 ELSE 0 END
+ FROM tenants t
+ LEFT JOIN tenant_directory d ON d.tenant_id = t.id
+ LEFT JOIN tenant_pending_revocations p ON p.tenant_id = t.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]TenantSyncRow)
+	for rows.Next() {
+		var id string
+		var r TenantSyncRow
+		var missing, pending, hasDir, enabled, valid, served int
+		if err := rows.Scan(&id, &r.Status, &r.LifecycleRevision, &missing, &pending, &hasDir,
+			&r.Directory.Revision, &r.Directory.Status, &enabled, &valid,
+			&r.Directory.Quotas.MaxUploadBytes, &r.Directory.Quotas.MaxPendingUserBytes, &r.Directory.HomeRegion, &served); err != nil {
+			return nil, err
+		}
+		r.Missing, r.PendingRevocation, r.HasDirectory, r.Served = missing == 1, pending == 1, hasDir == 1, served == 1
+		r.Directory.TenantID, r.Directory.Enabled, r.Directory.Valid = id, enabled == 1, valid == 1
+		out[id] = r
+	}
+	return out, rows.Err()
+}

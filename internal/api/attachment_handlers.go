@@ -967,7 +967,9 @@ func (s *Server) TenancyFullSyncDue(ctx context.Context) bool {
 	return s.config.Tenancy.IsMultiTenant() && s.kyidentity.FullSyncDue(ctx)
 }
 
-// StartupTenancySync is the full read every multi-mode replica makes before it serves.
-func (s *Server) StartupTenancySync(ctx context.Context) error {
-	return s.kyidentity.StartupSync(ctx)
+// StartupTenancySync is the full read every multi-mode replica makes before it serves. It waits
+// at most wait while a recent sync is on record, then serves while the read finishes under ctx;
+// the channel closes when the read has ended (see sso.KyIdentityClient.StartupSyncWithin).
+func (s *Server) StartupTenancySync(ctx context.Context, wait time.Duration) (<-chan struct{}, error) {
+	return s.kyidentity.StartupSyncWithin(ctx, wait)
 }

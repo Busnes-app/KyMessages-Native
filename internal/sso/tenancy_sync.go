@@ -108,7 +108,18 @@ func (k *KyIdentityClient) SyncTenancy(ctx context.Context, full, startup bool) 
 			return err
 		}
 	}
+	var stored map[string]store.TenantSyncRow
+	if full {
+		// A full read lists every org; one query finds those already applied as listed, so
+		// thousands of unchanged orgs cost no per-org database round trips.
+		if stored, err = k.store.Chat().TenantSyncSnapshot(ctx); err != nil {
+			return err
+		}
+	}
 	// Normally each org is its own batch. Ties must checkpoint together so no org is skipped.
+	// A batch whose orgs were all unchanged defers its checkpoint to the next write: losing it
+	// to a deadline only repeats comparisons.
+	var deferred int64
 	for rest := orgs; len(rest) > 0; {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -118,19 +129,30 @@ func (k *KyIdentityClient) SyncTenancy(ctx context.Context, full, startup bool) 
 		for i < len(rest) && rest[i].Revision == rev {
 			i++
 		}
+		applied := false
 		for _, o := range rest[:i] {
-			if rev > orgSince || slices.Contains(missing, o.ID) {
+			if (rev > orgSince || slices.Contains(missing, o.ID)) && !k.listedOrgUnchanged(stored, o) {
 				if err := k.applyListedOrg(ctx, o); err != nil {
 					return err
 				}
+				applied = true
 			}
 		}
 		if rev > orgSince {
-			if err := k.checkpoint(ctx, orgKey, rev); err != nil {
-				return err
+			deferred = rev
+			if applied {
+				if err := k.checkpoint(ctx, orgKey, rev); err != nil {
+					return err
+				}
+				deferred = 0
 			}
 		}
 		rest = rest[i:]
+	}
+	if deferred > 0 {
+		if err := k.checkpoint(ctx, orgKey, deferred); err != nil {
+			return err
+		}
 	}
 	if full {
 		if err := k.checkMissing(ctx, orgs, startup); err != nil {
@@ -183,6 +205,42 @@ func (k *KyIdentityClient) checkpoint(ctx context.Context, key string, rev int64
 		return nil
 	}
 	return k.store.Settings().SetSetting(ctx, key, strconv.FormatInt(rev, 10))
+}
+
+// listedOrgUnchanged reports whether applyListedOrg would write nothing for o: the stored
+// tenant and directory rows already hold o's revision, status, enablement, quotas and region,
+// the tenant's effective status is the one that snapshot yields in this deployment's cells,
+// and no missing mark or revocation is outstanding. Anything else (a restore's suspended rows,
+// a conflicting same-revision snapshot, refused quotas, a changed cell set) is applied as before.
+func (k *KyIdentityClient) listedOrgUnchanged(stored map[string]store.TenantSyncRow, o suitedir.Org) bool {
+	if stored == nil || !config.IsCanonicalUUID(o.ID) {
+		return false
+	}
+	r, ok := stored[o.ID]
+	if !ok {
+		// No tenant row: applyListedOrg creates none for another cell's org, and reads nothing else.
+		return len(k.tenancy.Cells) > 0 && !slices.Contains(k.tenancy.Cells, o.HomeRegion) && o.ID != k.tenancy.StaffOrgID
+	}
+	if !r.HasDirectory || r.Missing || r.PendingRevocation {
+		return false
+	}
+	if r.Status == store.TenantStatusDeleted {
+		// Terminal: a stored deletion takes only a missing region from a later snapshot.
+		return r.Directory.HomeRegion != "" || o.HomeRegion == ""
+	}
+	quotas, qerr := parseTenantQuotas(o.Quotas)
+	if qerr != nil {
+		return false // keep auditing a refused snapshot on every full read
+	}
+	status := listedStatus(o.Status)
+	effective := status
+	if status != store.TenantStatusDeleted && (!o.Enabled || !r.Served) {
+		effective = store.TenantStatusSuspended
+	}
+	d := r.Directory
+	return d.Revision == o.Revision && r.LifecycleRevision == o.Revision && d.Status == status &&
+		d.Enabled == o.Enabled && d.Valid && d.Quotas == quotas && d.HomeRegion == o.HomeRegion &&
+		r.Status == effective
 }
 
 // applyListedOrg applies one org as KyIdentity lists it.
@@ -380,6 +438,10 @@ func (k *KyIdentityClient) auditSync(ctx context.Context, action, orgID, details
 	}
 }
 
+// startupFreshnessRead bounds the fallback read of the last sync's time. It runs on its own
+// context: the start-up read that failed may have spent the caller's deadline.
+const startupFreshnessRead = 10 * time.Second
+
 // StartupSync is every multi-mode replica's start: a full read before serving. If KyIdentity
 // cannot answer, the replica may still serve while the database records a sync younger than
 // StartupSyncMaxAge; otherwise (a fresh install, or a restore of an older backup) it must not.
@@ -388,13 +450,78 @@ func (k *KyIdentityClient) StartupSync(ctx context.Context) error {
 	if err == nil {
 		return nil
 	}
-	if v, gerr := k.store.Settings().GetSetting(ctx, SettingSyncedAt); gerr == nil {
-		if at, perr := strconv.ParseInt(v, 10, 64); perr == nil && time.Since(time.Unix(at, 0)) < StartupSyncMaxAge {
-			log.Printf("[TENANCY] KyIdentity unreachable at start (%v); serving on the last sync and retrying", err)
-			return nil
+	return k.startupFallback(ctx, err)
+}
+
+// StartupSyncWithin is StartupSync that waits at most wait for the read. If the read is still
+// running then and any replica recorded a sync within StartupSyncMaxAge, the replica serves on
+// the stored snapshot while the read finishes in the background under ctx. With no such sync it
+// keeps waiting until the read ends (ctx bounds it), so a fresh install or restore still fails
+// closed. The returned channel closes once the read has ended; ctx must outlive it.
+func (k *KyIdentityClient) StartupSyncWithin(ctx context.Context, wait time.Duration) (<-chan struct{}, error) {
+	result := make(chan error, 1)
+	ended := make(chan struct{})
+	started := time.Now()
+	go func() { result <- k.SyncTenancy(ctx, true, true) }()
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case err := <-result:
+		close(ended)
+		if err == nil {
+			return ended, nil
 		}
+		return ended, k.startupFallback(ctx, err)
+	case <-timer.C:
+	}
+	if age, ok := k.lastSyncAge(ctx); ok {
+		log.Printf("[TENANCY] start-up read still running after %s; serving on the last sync (%s ago) while it finishes", wait, age.Round(time.Second))
+		go func() {
+			defer close(ended)
+			if err := <-result; err != nil {
+				log.Printf("[TENANCY] background start-up read failed after %s: %v; the leased sync retries", time.Since(started).Round(time.Second), err)
+				return
+			}
+			log.Printf("[TENANCY] background start-up read finished after %s", time.Since(started).Round(time.Second))
+		}()
+		return ended, nil
+	}
+	log.Printf("[TENANCY] start-up read still running after %s and no sync within %s on record; waiting for it", wait, StartupSyncMaxAge)
+	err := <-result
+	close(ended)
+	if err == nil {
+		return ended, nil
+	}
+	return ended, k.startupFallback(ctx, err)
+}
+
+// startupFallback decides a start whose read failed: serve on a recent recorded sync, or refuse.
+func (k *KyIdentityClient) startupFallback(ctx context.Context, err error) error {
+	if _, ok := k.lastSyncAge(ctx); ok {
+		log.Printf("[TENANCY] KyIdentity read failed at start (%v); serving on the last sync and retrying", err)
+		return nil
 	}
 	return fmt.Errorf("tenancy: no KyIdentity sync within %s and KyIdentity unreachable: %w", StartupSyncMaxAge, err)
+}
+
+// lastSyncAge reads the last recorded sync by any replica, on a fresh short deadline detached
+// from ctx's, and reports whether it is younger than StartupSyncMaxAge.
+func (k *KyIdentityClient) lastSyncAge(ctx context.Context) (time.Duration, bool) {
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), startupFreshnessRead)
+	defer cancel()
+	v, err := k.store.Settings().GetSetting(rctx, SettingSyncedAt)
+	if err != nil {
+		if !errors.Is(err, store.ErrNotFound) {
+			log.Printf("[TENANCY] last sync time unreadable: %v", err)
+		}
+		return 0, false
+	}
+	at, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	age := time.Since(time.Unix(at, 0))
+	return age, age < StartupSyncMaxAge
 }
 
 // FullSyncDue reports whether the daily full read is due.

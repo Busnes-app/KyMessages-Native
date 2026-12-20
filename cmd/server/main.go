@@ -155,15 +155,20 @@ func runServerWithConfig(cfg *config.Config, stop chan os.Signal, onReady func(a
 	if err := srv.BlobsError(); err != nil {
 		return fmt.Errorf("Failed to initialize attachment storage: %w", err)
 	}
+	startupSyncDone := make(chan struct{})
 	if cfg.Tenancy.IsMultiTenant() {
 		// Before serving: re-read KyIdentity's org and erased lists (a restore may have undone
-		// deletions), or serve only on a sync the database records from the last 24 hours.
-		sctx, scancel := context.WithTimeout(ctx, time.Minute)
-		err := srv.StartupTenancySync(sctx)
-		scancel()
+		// deletions). Past tenancyStartupWait a replica serves on a sync any replica recorded in
+		// the last 24 hours while the read finishes; with none it waits for the read.
+		sctx, scancel := context.WithTimeout(ctx, tenancyStartupReadTimeout)
+		ended, err := srv.StartupTenancySync(sctx, tenancyStartupWait)
 		if err != nil {
+			scancel()
 			return fmt.Errorf("Tenancy sync failed: %w", err)
 		}
+		go func() { defer close(startupSyncDone); <-ended; scancel() }()
+	} else {
+		close(startupSyncDone)
 	}
 	// Before serving: drain every queued SFU call eviction (including rooms queued by
 	// migration 79) so revoked guest rooms are retired before the server becomes ready.
@@ -172,6 +177,8 @@ func runServerWithConfig(cfg *config.Config, stop chan os.Signal, onReady func(a
 		err := srv.StartupDrainCallEvictions(dctx)
 		dcancel()
 		if err != nil {
+			cancel() // ends a background start-up read before the store closes
+			<-startupSyncDone
 			return fmt.Errorf("Pending call eviction drain failed: %w", err)
 		}
 	}
@@ -224,7 +231,7 @@ func runServerWithConfig(cfg *config.Config, stop chan os.Signal, onReady func(a
 		close(maintenanceDone)
 	}()
 	backgroundDone := make(chan struct{})
-	go func() { defer close(backgroundDone); <-backupDone; <-maintenanceDone; <-chatBusDone }()
+	go func() { defer close(backgroundDone); <-backupDone; <-maintenanceDone; <-chatBusDone; <-startupSyncDone }()
 
 	addr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port)
 	httpServer := &http.Server{

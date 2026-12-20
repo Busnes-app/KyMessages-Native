@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -46,13 +47,26 @@ type fakeDirectory struct {
 	erased     []erasedSubject
 	down       bool
 	erasedDown bool
-	page       int // entries per page when set: answers carry next, and a cursor resumes
+	page       int           // entries per page when set: answers carry next, and a cursor resumes
+	slow       chan struct{} // when set, the org list answers only once it is closed
 }
 
 func (f *fakeDirectory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/api/suite/storage" {
 		f.pool.ServeHTTP(w, r)
 		return
+	}
+	if r.URL.Path == "/api/suite/orgs" {
+		f.mu.Lock()
+		slow := f.slow
+		f.mu.Unlock()
+		if slow != nil {
+			select {
+			case <-slow:
+			case <-r.Context().Done():
+				return
+			}
+		}
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -196,10 +210,15 @@ type syncBudgetStore struct {
 func (s syncBudgetStore) Chat() store.ChatStore { return s.chat }
 
 func (e *syncEnv) syncWithBudget(ctx context.Context, full bool, budget int) error {
+	return e.budgetClient(budget).SyncTenancy(ctx, full, false)
+}
+
+// budgetClient is a KyIdentity client whose store applies at most budget org snapshots.
+func (e *syncEnv) budgetClient(budget int) *sso.KyIdentityClient {
 	st := syncBudgetStore{Store: e.st, chat: &syncBatchBudget{ChatStore: e.st.Chat(), left: budget}}
 	client := sso.NewKyIdentityClient(e.cfg.SSO, st)
 	client.SetTenancy(e.cfg.Tenancy)
-	return client.SyncTenancy(ctx, full, false)
+	return client
 }
 
 func TestTenancySyncResumesAfterTimeout(t *testing.T) {
@@ -980,5 +999,171 @@ func TestTenancySyncKeepsPendingWhenUserRevocationFails(t *testing.T) {
 	}
 	if pending, err := e.st.Chat().PendingTenantRevocations(ctx); err != nil || len(pending) != 0 {
 		t.Fatalf("pending after retry: %v %v", pending, err)
+	}
+}
+
+func (e *syncEnv) setSyncedAt(t *testing.T, at time.Time) {
+	t.Helper()
+	if err := e.st.Settings().SetSetting(context.Background(), sso.SettingSyncedAt, strconv.FormatInt(at.Unix(), 10)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (e *syncEnv) slowOrgList() chan struct{} {
+	slow := make(chan struct{})
+	e.dir.mu.Lock()
+	e.dir.slow = slow
+	e.dir.mu.Unlock()
+	return slow
+}
+
+func (e *syncEnv) requireAdmitted(t *testing.T, orgs []listedOrg) {
+	t.Helper()
+	for _, o := range orgs {
+		if got, err := e.st.Chat().GetTenant(context.Background(), o.ID); err != nil || !got.DirectoryReady || got.Status != store.TenantStatusActive {
+			t.Fatalf("org %s not admitted: %+v %v", o.ID, got, err)
+		}
+	}
+}
+
+// A replica whose KyIdentity read outlasts its start-up budget serves on a sync another replica
+// recorded moments ago (hosted UAT: ~1,000 orgs, synced 53 s earlier), while the read completes
+// in the background. The freshness fallback never inherits the read's spent deadline.
+func TestTenancyStartupServesOnRecentSyncWhileReadIsSlow(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	e := newSyncEnv(t)
+	orgs := listedAll(3)
+	e.dir.list(orgs...)
+	slow := e.slowOrgList()
+	e.setSyncedAt(t, time.Now().Add(-53*time.Second))
+
+	sctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	err := e.kyid.StartupSync(sctx)
+	cancel()
+	if err != nil {
+		t.Fatalf("a read past the caller's deadline refused a recent sync: %v", err)
+	}
+
+	rctx, rcancel := context.WithTimeout(ctx, time.Minute)
+	defer rcancel()
+	ended, err := e.kyid.StartupSyncWithin(rctx, 50*time.Millisecond)
+	if err != nil {
+		t.Fatalf("refused to serve on a recent sync while the read ran: %v", err)
+	}
+	select {
+	case <-ended:
+		t.Fatal("start-up read ended before KyIdentity answered")
+	default:
+	}
+	close(slow)
+	select {
+	case <-ended:
+	case <-time.After(30 * time.Second):
+		t.Fatal("background start-up read never ended")
+	}
+	e.requireAdmitted(t, orgs)
+}
+
+// With no sync on record within a day, a slow read is waited for, never skipped: past its
+// deadline the start is refused and admits nothing; an answer after the wait budget serves.
+func TestTenancyStartupWithoutRecentSyncWaitsForTheRead(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	e := newSyncEnv(t)
+	orgs := listedAll(3)
+	e.dir.list(orgs...)
+	slow := e.slowOrgList()
+
+	for _, stale := range []bool{false, true} {
+		if stale {
+			e.setSyncedAt(t, time.Now().Add(-25*time.Hour))
+		}
+		sctx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+		ended, err := e.kyid.StartupSyncWithin(sctx, 50*time.Millisecond)
+		cancel()
+		if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("stale=%t: served with no recent sync while the read timed out: %v", stale, err)
+		}
+		select {
+		case <-ended:
+		default:
+			t.Fatalf("stale=%t: refused start left its read running", stale)
+		}
+		if _, err := e.st.Chat().GetTenant(ctx, orgs[0].ID); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("stale=%t: refused start admitted an org: %v", stale, err)
+		}
+	}
+
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		close(slow)
+	}()
+	rctx, rcancel := context.WithTimeout(ctx, time.Minute)
+	defer rcancel()
+	ended, err := e.kyid.StartupSyncWithin(rctx, 50*time.Millisecond)
+	if err != nil {
+		t.Fatalf("a read finishing past the wait budget refused the start: %v", err)
+	}
+	select {
+	case <-ended:
+	default:
+		t.Fatal("start without a recent sync served before its read ended")
+	}
+	e.requireAdmitted(t, orgs)
+}
+
+// An org list over several pages is admitted whole; later full reads (daily, or at a start)
+// apply no unchanged org and only the one that changed, so thousands of orgs fit the deadline.
+func TestTenancyFullReadAppliesOnlyChangedOrgs(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	e := newSyncEnv(t)
+	const n = 1010 // more than two of KyIdentity's 500-org pages
+	orgs := listedAll(n)
+	e.dir.mu.Lock()
+	e.dir.page, e.dir.orgs = 500, orgs
+	e.dir.mu.Unlock()
+	if err := e.kyid.StartupSync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.activeCount(t); got != n {
+		t.Fatalf("admitted %d of %d paged orgs", got, n)
+	}
+	// A budget of zero fails any org applied, so these prove nothing is re-applied.
+	if err := e.budgetClient(0).SyncTenancy(ctx, true, true); err != nil {
+		t.Fatalf("start re-applied unchanged orgs: %v", err)
+	}
+	if !e.kyid.FullSyncDue(ctx) {
+		t.Fatal("start renewed the daily full read")
+	}
+	if err := e.syncWithBudget(ctx, true, 0); err != nil {
+		t.Fatalf("daily full read re-applied unchanged orgs: %v", err)
+	}
+	if e.kyid.FullSyncDue(ctx) {
+		t.Fatal("daily full read did not finish")
+	}
+	changed := orgs[n-5]
+	changed.Status, changed.Revision = "suspended", int64(10+n)
+	orgs = append(slices.Delete(orgs, n-5, n-4), changed) // the list is in revision order
+	e.dir.list(orgs...)
+	if err := e.syncWithBudget(ctx, true, 1); err != nil {
+		t.Fatalf("full read applied more than the changed org: %v", err)
+	}
+	if got := e.status(t, changed.ID); got != store.TenantStatusSuspended {
+		t.Fatalf("changed org status %q", got)
+	}
+	if got := e.activeCount(t); got != n-1 {
+		t.Fatalf("%d active after one suspension", got)
+	}
+	// A restore's suspended rows at unchanged revisions are applied again, not skipped.
+	if err := e.st.InvalidateRestoredGrants(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.kyid.StartupSync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.activeCount(t); got != n-1 {
+		t.Fatalf("restored orgs not re-admitted: %d active", got)
 	}
 }

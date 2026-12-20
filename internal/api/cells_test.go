@@ -252,3 +252,34 @@ func TestCellsSyncAdmitsOnlyServedCells(t *testing.T) {
 		}
 	}
 }
+
+// An unchanged listing still suspends an admitted org whose cell a restart dropped from KY_CELLS.
+func TestCellsDroppedCellSuspendsUnchangedOrg(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	e := newSyncEnv(t)
+	setCells := func(cells ...string) {
+		e.cfg.Tenancy.Cells = cells
+		e.kyid.SetTenancy(e.cfg.Tenancy)
+		if err := api.EnsureTenancyMode(ctx, e.st, e.cfg.Tenancy); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setCells("us-east-2", "us-east-4")
+	org := syncOrgID(1)
+	e.dir.list(listedOrg{ID: org, Status: "active", Enabled: true, Revision: 10, HomeRegion: "us-east-2"})
+	if err := e.kyid.StartupSync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.status(t, org); got != store.TenantStatusActive {
+		t.Fatalf("served org: %s", got)
+	}
+	setCells("us-east-4")
+	if err := e.kyid.StartupSync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	active, err := e.st.Chat().ActiveTenantIDs(ctx)
+	if err != nil || slices.Contains(active, org) {
+		t.Fatalf("org of a dropped cell stays active: %v %v", active, err)
+	}
+}
