@@ -183,24 +183,69 @@ describe('§1.4 acknowledgements (§5.3)', () => {
     for (const p of ['b', 'c']) expect(await net.parts.get(p)!.sink.opens('a', await a.sink.encrypt())).toBe(true);
   });
 
+  /**
+   * a rotates to `peers` with c's ack held back. Fake time stands still, with only real crypto
+   * running, until a has switched, sent its first key frame (at b's ack) and c has acked; the
+   * caller then delivers c's ack, the last, at an exact fake time.
+   */
+  async function holdLastAck(net: Net, peers: string[]) {
+    const a = net.parts.get('a')!;
+    const g0 = a.keys.currentGeneration;
+    let held: Record<string, unknown> | undefined;
+    net.rule = (m) => (m.data.t === 'ack' && m.from === 'c' && m.to === 'a' ? ((held = m.data), 'drop') : 'pass');
+    void net.roster(peers, ['a']);
+    const g = () => a.keys.currentGeneration;
+    const acked = (p: string) => net.sent('ack', p, 'a').some((m) => m.data.generation === g());
+    // b's ack, at once, brings the first key frame; c's is the last (d, with no hello, gets no key).
+    await until(() => g() !== g0 && keyframes(a, g()) > 0 && acked('b') && held?.generation === g(),
+      'a switched and sent its first key frame at b\'s ack, and c acked');
+    await flush();
+    const t0 = Date.now();
+    return {
+      g: g(),
+      /** Delivers c's ack exactly `ms` of fake time after the first key frame. */
+      land: async (ms: number) => {
+        await at(t0 + ms - Date.now());
+        expect(Date.now() - t0).toBe(ms);
+        await a.keys.onSignal('c', held!);
+        await flush();
+      },
+    };
+  }
+
   it('a key frame at the first ack, and a second once all are final if more than 250 ms later', async () => {
     const net = await call(['a', 'b', 'c']);
     const a = net.parts.get('a')!;
-    net.rule = (m) => (m.data.t === 'ack' && m.from === 'c' ? 600 : 'pass');
     net.add('d', 'u_d', 'DEV_D_000');
     const frames0 = a.sink.keyframes;
-    void net.roster(['a', 'b', 'c', 'd'], ['a']);
-    await flush();
-    const g = a.keys.currentGeneration;
+    const { g, land } = await holdLastAck(net, ['a', 'b', 'c', 'd']);
     expect(keyframes(a, g)).toBe(1);
-    await at(700);
+    expect(a.sink.keyframes - frames0).toBe(1);
+    // Not every ack is final yet: no second.
+    await at(599);
+    expect(keyframes(a, g)).toBe(1);
+    await land(600);
     expect(keyframes(a, g)).toBe(2);
     expect(a.sink.keyframes - frames0).toBe(2);
-    // Both acks at once: one only.
-    net.rule = () => 'pass';
-    void net.roster(['a', 'b', 'c'], ['a']);
-    await at(5000);
-    expect(keyframes(a, a.keys.currentGeneration)).toBe(1);
+  });
+
+  it.each([
+    [0, 1],
+    [LIMITS.kfGap, 1],
+    [LIMITS.kfGap + 1, 2],
+  ])('c\'s ack, the last, %i ms after the first key frame: %i key frame(s) in all', async (ms, n) => {
+    const net = await call(['a', 'b', 'c']);
+    const a = net.parts.get('a')!;
+    net.add('d', 'u_d', 'DEV_D_000');
+    const frames0 = a.sink.keyframes;
+    const { g, land } = await holdLastAck(net, ['a', 'b', 'c', 'd']);
+    await land(ms);
+    expect(keyframes(a, g)).toBe(n);
+    expect(a.sink.keyframes - frames0).toBe(n);
+    // c's ack was final: no resend to c, and nothing more later.
+    await at(LIMITS.ackTimeout + LIMITS.kfDeadline);
+    expect(net.keysSent('a', 'c').filter((x) => x === g)).toHaveLength(1);
+    expect(keyframes(a, g)).toBe(n);
   });
 
   it('a lost first ack leads to ACKED after one resend; a late ack after UNACKED changes telemetry only (§5.3 test 5)', async () => {
