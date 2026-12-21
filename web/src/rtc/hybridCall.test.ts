@@ -676,7 +676,7 @@ describe('HybridCallController call encryption (E6)', () => {
     vi.useRealTimers();
   });
 
-  function setup(transformThrows = false, answerer = false, legacy = false) {
+  function setup(transformThrows = false, answerer = false, legacy = false, onKeyFailure?: (restart: boolean, message: string) => void) {
     const transforms: Array<{ options: unknown }> = [];
     class ScriptTransform {
       constructor(_worker: unknown, public options: unknown) {
@@ -684,7 +684,14 @@ describe('HybridCallController call encryption (E6)', () => {
         transforms.push(this);
       }
     }
-    class FakeWorker { postMessage = vi.fn(); terminate = vi.fn(); }
+    const workers: FakeWorker[] = [];
+    class FakeWorker {
+      postMessage = vi.fn();
+      terminate = vi.fn();
+      onerror: ((e: Event) => void) | null = null;
+      onmessageerror: ((e: Event) => void) | null = null;
+      constructor() { workers.push(this); }
+    }
     class PeerConnection {
       static instances: PeerConnection[] = [];
       localDescription: RTCSessionDescriptionInit | null = null;
@@ -719,10 +726,10 @@ describe('HybridCallController call encryption (E6)', () => {
     const snapshots: Array<{ encryption: string; consent?: string }> = [];
     const ended = vi.fn();
     const controller = new HybridCallController({ localUserId: 'local', localDisplayName: 'Local', isGuest: false, e2ee,
-      socket: () => socket, onChange: (s) => snapshots.push(s), onEnded: ended });
+      socket: () => socket, onChange: (s) => snapshots.push(s), onEnded: ended, onKeyFailure });
     const response: CallJoinResponse = { call_id: 'c', room_id: 'r', peer_id: 'a-self', mode: 'p2p_mesh',
       epoch: 1, sfu_sticky: false, ice_servers: [], peers: answerer ? [self, { ...peer, peer_id: '0-carol', user_id: 'u_carol' }] : [self, bob, guest] };
-    return { controller, response, PeerConnection, transforms, sendCallSignal, snapshots, ended };
+    return { controller, response, PeerConnection, transforms, sendCallSignal, snapshots, ended, workers };
   }
 
   it('puts every member link behind the frame cipher and asks only members for keys', async () => {
@@ -767,6 +774,29 @@ describe('HybridCallController call encryption (E6)', () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+  // A failed frame worker has taken every key with it: the call ends with a message rather than
+  // carrying on as end to end with no media. Ending the call normally is no such failure.
+  it('ends the call with a message when the frame worker fails, and not after a normal end', async () => {
+    const failed = vi.fn();
+    const t = setup(false, false, false, failed);
+    await t.controller.start(t.response, { audio: false, video: false, protectIp: false });
+    const [worker] = t.workers;
+    worker.onmessageerror!(new Event('messageerror'));
+    expect(failed).toHaveBeenCalledExactlyOnceWith(false, 'Encrypted call media stopped: the call encryption worker failed');
+    expect(worker.terminate).toHaveBeenCalled();
+    expect(worker.onerror).toBeNull();
+
+    const u = setup(false, false, false, failed);
+    await u.controller.start(u.response, { audio: false, video: false, protectIp: false });
+    const [w] = u.workers;
+    const onerror = w.onerror!;
+    u.controller.dispose();
+    expect(w.onerror).toBeNull();
+    expect(w.onmessageerror).toBeNull();
+    onerror(new Event('error'));
+    expect(failed).toHaveBeenCalledTimes(1);
   });
 
   it('puts an answered member link behind the cipher before the remote offer is applied', async () => {

@@ -107,12 +107,19 @@ export class CallFrames implements KeySink {
   private readonly local: FrameCipher | undefined;
   private readonly attached = new WeakSet<object>();
 
-  /** onFailed hears each peer whose received frames do not open (stall recovery, §1.2). */
-  constructor(private readonly onFailed?: (peer: string) => void) {
+  /**
+   * onFailed hears each peer whose received frames do not open (stall recovery, §1.2); onBroken
+   * hears once if the worker fails, after which no key reaches the frames and the call must end.
+   */
+  constructor(private readonly onFailed?: (peer: string) => void, onBroken?: (e: Error) => void) {
     if (scriptTransform()) {
       this.worker = frameWorker();
       this.worker.onmessage = (e: MessageEvent<{ failed?: unknown }>) => {
         if (typeof e.data?.failed === 'string') this.onFailed?.(e.data.failed);
+      };
+      this.worker.onerror = this.worker.onmessageerror = () => {
+        this.close();
+        onBroken?.(new Error('the call encryption worker failed'));
       };
     } else if (legacyStreams()) {
       this.local = new FrameCipher();
@@ -200,7 +207,10 @@ export class CallFrames implements KeySink {
   }
 
   close(): void {
-    this.worker?.terminate();
+    if (!this.worker) return;
+    // Ending the call is not a failure: no error the worker queued before this is heard.
+    this.worker.onerror = this.worker.onmessageerror = null;
+    this.worker.terminate();
   }
 }
 
@@ -360,6 +370,9 @@ export class CallKeys {
   private readonly latest = new Map<string, CallKey>();
   private readonly named = new Map<string, Set<string>>();
   private readonly taken = new Map<string, number>();
+  // A key being handed to the sinks, per peer: it is taken (and acked) only if no drop or other
+  // install came meanwhile, and a failed one is not, so the same key sent again installs then.
+  private readonly installing = new Map<string, { generation: number }>();
   private readonly budget = new Map<string, number>();
   // Peers that left this call and are not back (-> user, '' once under two users). Every key
   // taken from anyone must name them all: a peer that has not seen one go may still send it keys.
@@ -437,6 +450,7 @@ export class CallKeys {
     for (const peer of left.size > 0 ? this.members.keys() : []) {
       this.frames.dropPeer(peer);
       this.taken.delete(peer);
+      this.installing.delete(peer);
     }
     // A peer back as the same user is entitled to any key again, so none need exclude it.
     for (const [peer, user] of joined) if (this.departed.get(peer) === user) this.departed.delete(peer);
@@ -789,6 +803,7 @@ export class CallKeys {
     this.latest.delete(peer);
     this.named.delete(peer);
     this.taken.delete(peer);
+    this.installing.delete(peer);
     this.budget.delete(peer);
     this.credit.delete(peer);
     this.lastAnswer.delete(peer);
@@ -821,16 +836,26 @@ export class CallKeys {
    */
   private async check(peer: string): Promise<void> {
     const k = this.latest.get(peer);
-    if (!k || this.taken.get(peer) === k.generation) return;
+    if (!k || this.taken.get(peer) === k.generation || this.installing.get(peer)?.generation === k.generation) return;
     const named = this.named.get(peer)!;
     const missing = [...this.departed.keys()].filter((p) => !named.has(p));
     if (missing.length > 0) {
       this.signal(peer, { v: 1, t: 'ask', gone: missing.slice(0, GONE) });
       return;
     }
+    const install = { generation: k.generation };
+    this.installing.set(peer, install);
+    let ours: boolean;
+    try {
+      await this.frames.setPeerKey(peer, k.generation, unb64(k.key));
+    } finally {
+      // Not ours any more if a drop or another key came while the sinks took this one.
+      ours = this.installing.get(peer) === install;
+      if (ours) this.installing.delete(peer);
+    }
+    if (!ours || this.latest.get(peer) !== k) return;
     this.taken.set(peer, k.generation);
-    await this.frames.setPeerKey(peer, k.generation, unb64(k.key));
-    if (this.latest.get(peer) === k && this.taken.get(peer) === k.generation) this.ack(peer, k.generation);
+    this.ack(peer, k.generation);
   }
 
   /** Acks generation to a peer whose current hello named rot2: old senders never get one. */

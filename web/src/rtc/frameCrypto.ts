@@ -128,7 +128,9 @@ export class FrameCipher {
     }
     const keys = this.peers.get(opts.peer);
     const plain = await openFrame((i) => keys?.get(i), frame.data, clearBytes(opts.kind, frame));
-    if (!plain) return undefined;
+    // The receive barrier: dropPeer removes these keys (a key set after it starts a new set), so a
+    // frame still being decrypted when its sender's keys were dropped is not played.
+    if (!plain || this.peers.get(opts.peer) !== keys) return undefined;
     frame.data = plain;
     return frame;
   }

@@ -492,6 +492,64 @@ describe('CallKeys', () => {
   });
 });
 
+describe('CallKeys install', () => {
+  const bobKey = (generation: number, gone: string[] = []) => ({ v: 1, t: 'key', sealed: JSON.stringify({ from: 'DEV_BOB_01',
+    key: { room_id: 'r1', call_id: 'call_1', generation, key: btoa(String.fromCharCode(generation).repeat(32)), gone } }) });
+
+  async function withBob() {
+    const a = participant('DEV_ALICE_1');
+    await a.keys.start();
+    await a.keys.setMembers(new Map([['p_bob', 'u_bob'], ['p_carol', 'u_carol']]));
+    await a.keys.onSignal('p_bob', { v: 1, t: 'device', device_id: 'DEV_BOB_01', caps: ['rot2'] });
+    a.wire.length = 0;
+    const install = a.frames.setPeerKey.bind(a.frames);
+    const acks = () => a.wire.filter((w) => w.peer === 'p_bob' && w.data.t === 'ack').map((w) => w.data.generation);
+    return { ...a, install, acks };
+  }
+
+  it('installs a key sent again after its first install failed, and acks it only then', async () => {
+    const a = await withBob();
+    a.frames.setPeerKey = vi.fn(a.install).mockRejectedValueOnce(new Error('sink gone'));
+    await expect(a.keys.onSignal('p_bob', bobKey(1))).rejects.toThrow('sink gone');
+    expect(a.acks()).toEqual([]);
+    // Bob resends the unacked key: this time it is installed, and acked.
+    await a.keys.onSignal('p_bob', bobKey(1));
+    expect(a.frames.peers.get('p_bob')).toEqual([1]);
+    expect(a.acks()).toEqual([1]);
+  });
+
+  it('installs a key once while it is being installed, and never counts one whose peer was dropped meanwhile', async () => {
+    const a = await withBob();
+    const held: (() => void)[] = [];
+    const setPeerKey = vi.fn((peer: string, index: number) => new Promise<void>((r) => held.push(r)).then(() => a.install(peer, index)));
+    a.frames.setPeerKey = setPeerKey;
+    const first = a.keys.onSignal('p_bob', bobKey(1));
+    await vi.waitFor(() => expect(held).toHaveLength(1));
+    // The same key again while the first install is in flight: no second install, no early ack.
+    await a.keys.onSignal('p_bob', bobKey(1));
+    expect(setPeerKey).toHaveBeenCalledTimes(1);
+    expect(a.acks()).toEqual([]);
+    held[0]();
+    await first;
+    expect(a.acks()).toEqual([1]);
+
+    // Carol leaves while bob's next key is being installed: bob's keys are dropped, so that
+    // install neither counts nor is acked, and bob is asked for a key naming carol.
+    const second = a.keys.onSignal('p_bob', bobKey(17));
+    await vi.waitFor(() => expect(held).toHaveLength(2));
+    await a.keys.setMembers(new Map([['p_bob', 'u_bob']]));
+    held[1]();
+    await second;
+    expect(a.acks()).toEqual([1]);
+    expect(a.wire.filter((w) => w.peer === 'p_bob' && w.data.t === 'ask').map((w) => w.data.gone)).toEqual([['p_carol']]);
+    // Once it names carol, the same key installs again and is acked.
+    a.frames.setPeerKey = vi.fn(a.install);
+    await a.keys.onSignal('p_bob', bobKey(17, ['p_carol']));
+    expect(a.frames.setPeerKey).toHaveBeenCalledWith('p_bob', 17, expect.any(Uint8Array));
+    expect(a.acks()).toEqual([1, 17]);
+  });
+});
+
 describe('CallFrames', () => {
   it('never installs a key still being derived when sending is suspended or the peer dropped', async () => {
     const posted: { op: string }[] = [];
