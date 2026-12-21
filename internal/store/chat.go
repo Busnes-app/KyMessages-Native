@@ -1052,6 +1052,14 @@ func (c *chatStore) RemoveRoomMember(ctx context.Context, tenantID, roomID, user
 }
 
 func (c *chatStore) RemoveRoomMemberWithBots(ctx context.Context, tenantID, roomID, userID string) ([]RoomDeparture, error) {
+	return c.removeRoomMemberWithBots(ctx, tenantID, roomID, userID, false)
+}
+
+func (c *chatStore) RemoveRoomMemberRetiringCalls(ctx context.Context, tenantID, roomID, userID string) ([]RoomDeparture, error) {
+	return c.removeRoomMemberWithBots(ctx, tenantID, roomID, userID, true)
+}
+
+func (c *chatStore) removeRoomMemberWithBots(ctx context.Context, tenantID, roomID, userID string, retireCalls bool) ([]RoomDeparture, error) {
 	tenantID = normalizeTenant(tenantID)
 	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1081,6 +1089,16 @@ func (c *chatStore) RemoveRoomMemberWithBots(ctx context.Context, tenantID, room
 		changes = append(changes, change)
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
+	}
+	if retireCalls {
+		// Any failure here aborts the removal: the membership stays and the caller retries.
+		for _, change := range changes {
+			for _, id := range change.RemovedIDs {
+				if err := c.queueIssuedRemovalsTx(ctx, tx, `tenant_id=? AND room_id=? AND user_id=?`, tenantID, change.RoomID, id); err != nil {
+					return nil, err
+				}
+			}
+		}
 	}
 	return changes, tx.Commit()
 }

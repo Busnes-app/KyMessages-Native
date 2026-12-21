@@ -131,6 +131,7 @@ type CallManager struct {
 	removing    map[string]map[string]int     // roomID ("" for every room) -> userID -> removals
 	retiring    map[string]*pendingRetirement // LiveKit room -> retirement to retry
 	retireLocks map[string]*retireLock        // roomID -> serializes that call's room retirements
+	revoking    map[string]*time.Timer        // userID -> retry of a revocation's durable queueing
 
 	serving atomic.Pointer[func() bool] // call_serving.go; nil serves
 }

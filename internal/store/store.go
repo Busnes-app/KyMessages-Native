@@ -571,6 +571,7 @@ type ChatStore interface {
 	EndOrphanedCallSessions(ctx context.Context, queueMedia bool) (int64, error)
 	RecordCallIssuedRoom(ctx context.Context, r CallIssuedRoom, userIDs []string) error
 	CallIssuedRooms(ctx context.Context, userID string) ([]CallIssuedRoom, error)
+	QueueUserCallRemovals(ctx context.Context, userID string) error
 	EndCallSessionRetiringRooms(ctx context.Context, tenantID, callID string, endedAt int64) ([]string, error)
 	EndOwnedCallSession(ctx context.Context, cs *CallSession, endedAt int64) error
 	ApplyTenantDirectory(ctx context.Context, entry TenantDirectoryEntry) error
@@ -627,6 +628,10 @@ type ChatStore interface {
 	WithRoomMember(ctx context.Context, tenantID, roomID, userID string, fn func() error) error
 	// RemoveRoomMemberWithBots returns the source room first and any derived meeting second.
 	RemoveRoomMemberWithBots(ctx context.Context, tenantID, roomID, userID string) ([]RoomDeparture, error)
+	// RemoveRoomMemberRetiringCalls is RemoveRoomMemberWithBots for a removal by someone else: in
+	// the same transaction it queues the retirement of every LiveKit room each departing user
+	// was handed a token for in the affected rooms (call_removal.go).
+	RemoveRoomMemberRetiringCalls(ctx context.Context, tenantID, roomID, userID string) ([]RoomDeparture, error)
 	GetRoomMember(ctx context.Context, tenantID, roomID, userID string) (*RoomMember, error)
 	ListRoomMembers(ctx context.Context, tenantID, roomID string) ([]*RoomMember, error)
 	ResolveDMRoomPeerNames(ctx context.Context, tenantID, selfID string, roomIDs []string) (map[string]string, error)

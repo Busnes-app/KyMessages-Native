@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"strings"
@@ -138,6 +139,57 @@ func (c *chatStore) CallIssuedRooms(ctx context.Context, userID string) ([]CallI
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// queueIssuedRemovalsTx queues, in tx, the retirement of every call_issued_rooms room matching
+// where, with the block keeping its user out of that chat room's calls until the room is deleted
+// (as QueueCallRemoval does for one room).
+func (c *chatStore) queueIssuedRemovalsTx(ctx context.Context, tx *sql.Tx, where string, args ...any) error {
+	rows, err := tx.QueryContext(ctx, c.store.rebind(`SELECT tenant_id,livekit_room,room_id,user_id FROM call_issued_rooms WHERE `+where), args...)
+	if err != nil {
+		return err
+	}
+	type issued struct{ tenant, lk, room, user string }
+	var found []issued
+	for rows.Next() {
+		var r issued
+		if err := rows.Scan(&r.tenant, &r.lk, &r.room, &r.user); err != nil {
+			rows.Close()
+			return err
+		}
+		found = append(found, r)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	insert := c.store.rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id) VALUES(?,?,?,?) ON CONFLICT DO NOTHING`)
+	for _, r := range found {
+		if _, err := tx.ExecContext(ctx, insert, r.tenant, r.lk, "", r.user); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, insert, r.tenant, r.lk, CallRemovalMarker(r.room, r.user), r.user); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// QueueUserCallRemovals durably queues, in one transaction, the retirement of every LiveKit room
+// userID was handed a token for, across orgs and chat rooms, with the blocks keeping the user out
+// of those calls until each room is deleted (an account revocation).
+func (c *chatStore) QueueUserCallRemovals(ctx context.Context, userID string) error {
+	if userID == "" {
+		return nil
+	}
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := c.queueIssuedRemovalsTx(ctx, tx, `user_id=?`, userID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // EndCallSessionRetiringRooms is EndCallSession for a single-mode call that ended: in the same

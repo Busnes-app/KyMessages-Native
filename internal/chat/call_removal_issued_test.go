@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -393,4 +394,164 @@ func TestSingleRemovalRetiresRoomWhenIssuedLookupFails(t *testing.T) {
 			}
 		})
 	}
+}
+
+// twoTokenCall seats host and u2 on one call and moves it through two SFU rooms that both stay
+// live, with "gone" handed a token for each: gone joins (P2P -> SFU, the first room) and leaves,
+// the call steps down to P2P keeping that room, gone joins again (a second room) and leaves, and
+// the call steps down again. gone stays a member of the chat room.
+type twoTokenCall struct {
+	st            store.Store
+	lk            *fakeLiveKit
+	m             *CallManager
+	room          string
+	rooms, tokens [2]string
+	failIssued    atomic.Bool // CallIssuedRooms and QueueUserCallRemovals fail
+}
+
+type flakyIssuedStore struct {
+	store.ChatStore
+	c *twoTokenCall
+}
+
+func (s flakyIssuedStore) CallIssuedRooms(ctx context.Context, userID string) ([]store.CallIssuedRoom, error) {
+	if s.c.failIssued.Load() {
+		return nil, errors.New("injected issued-room read failure")
+	}
+	return s.ChatStore.CallIssuedRooms(ctx, userID)
+}
+
+func (s flakyIssuedStore) QueueUserCallRemovals(ctx context.Context, userID string) error {
+	if s.c.failIssued.Load() {
+		return errors.New("injected issued-room read failure")
+	}
+	return s.ChatStore.QueueUserCallRemovals(ctx, userID)
+}
+
+func newTwoTokenCall(t *testing.T) *twoTokenCall {
+	t.Helper()
+	ctx := context.Background()
+	const org = "org-a"
+	c := &twoTokenCall{st: openChatTestStore(t), lk: newFakeLiveKit(t)}
+	if _, err := c.st.Chat().EnsureTenant(ctx, org); err != nil {
+		t.Fatal(err)
+	}
+	room := &store.Room{TenantID: org, Kind: store.RoomKindChannel, Name: "standup", CreatedBy: "host"}
+	if err := c.st.Chat().CreateRoom(ctx, room, []string{"host", "u2", "gone"}); err != nil {
+		t.Fatal(err)
+	}
+	c.room = room.ID
+	c.m = NewCallManager(flakyIssuedStore{ChatStore: c.st.Chat(), c: c}, NewHub(&captureBus{}), c.lk.client, nil)
+	c.m.SetStepDownDelay(10 * time.Millisecond)
+	t.Cleanup(func() { stopRetirements(c.m) })
+	join := func(u string, protect bool) *JoinCallResponse {
+		t.Helper()
+		resp, err := c.m.Join(ctx, JoinCallRequest{TenantID: org, RoomID: room.ID, UserID: u, DisplayName: u, Audio: true, ProtectIP: protect})
+		if err != nil {
+			t.Fatalf("join %s: %v", u, err)
+		}
+		return resp
+	}
+	waitP2P := func() {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			c.m.mu.Lock()
+			mode := c.m.calls[room.ID].session.Mode
+			c.m.mu.Unlock()
+			if mode == store.CallModeP2PMesh {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("test setup: the call never stepped down")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	join("host", false)
+	join("u2", false)
+	for i := range 2 {
+		resp := join("gone", true) // ProtectIP forces the relay: P2P -> SFU in a new room
+		if resp.Mode != store.CallModeSFULiveKit || resp.LiveKitToken == "" {
+			t.Fatalf("test setup: mode %q, want an SFU seat with a token", resp.Mode)
+		}
+		c.tokens[i] = resp.LiveKitToken
+		c.m.mu.Lock()
+		c.rooms[i] = c.m.calls[room.ID].session.LiveKitRoom
+		c.m.mu.Unlock()
+		c.m.Leave(ctx, room.ID, "gone")
+		waitP2P()
+	}
+	if c.rooms[0] == c.rooms[1] {
+		t.Fatal("test setup: the call did not move to a second room")
+	}
+	for i := range 2 {
+		if !c.lk.live(c.rooms[i]) || !c.lk.connect(t, c.tokens[i]) {
+			t.Fatalf("test setup: room %d %q is not live for gone's token", i, c.rooms[i])
+		}
+	}
+	return c
+}
+
+func (c *twoTokenCall) assertRetired(t *testing.T) {
+	t.Helper()
+	for i := range 2 {
+		if c.lk.live(c.rooms[i]) || c.lk.connect(t, c.tokens[i]) {
+			t.Fatalf("gone's token for room %d %q still reaches a live room", i, c.rooms[i])
+		}
+	}
+	if got := issuedTo(t, c.st, "gone"); len(got) != 0 {
+		t.Fatalf("rooms still recorded for gone: %v", got)
+	}
+}
+
+// A removal by a moderator queues both rooms in the membership removal's transaction: even when
+// the live lookup after it fails, the drain retires the earlier room too.
+func TestSingleRemovalQueuesEveryIssuedRoomWithTheMembership(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	c := newTwoTokenCall(t)
+	if _, err := c.st.Chat().RemoveRoomMemberRetiringCalls(ctx, "org-a", c.room, "gone"); err != nil {
+		t.Fatal(err)
+	}
+	c.failIssued.Store(true)
+	if err := c.m.Remove(ctx, c.room, "gone"); err == nil {
+		t.Fatal("a removal whose lookup failed reported success")
+	}
+	c.failIssued.Store(false)
+	if err := c.m.DrainCleanup(ctx, "", ""); err != nil { // the reconciliation drain
+		t.Fatal(err)
+	}
+	c.assertRetired(t)
+
+	// With the lookup working the removal alone retires both.
+	d := newTwoTokenCall(t)
+	if _, err := d.st.Chat().RemoveRoomMemberRetiringCalls(ctx, "org-a", d.room, "gone"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.m.Remove(ctx, d.room, "gone"); err != nil {
+		t.Fatal(err)
+	}
+	d.assertRetired(t)
+}
+
+// A revocation whose durable queueing fails reports it and retries until it is written, then
+// retires every room the user was handed, the earlier one included.
+func TestSingleRevocationRetriesQueueingEveryIssuedRoom(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	c := newTwoTokenCall(t)
+	c.failIssued.Store(true)
+	if err := c.m.RemoveUser(ctx, "gone"); err == nil {
+		t.Fatal("a revocation whose queueing failed reported success")
+	}
+	c.failIssued.Store(false)
+	deadline := time.Now().Add(10 * time.Second)
+	for c.lk.live(c.rooms[0]) || c.lk.live(c.rooms[1]) {
+		if time.Now().After(deadline) {
+			t.Fatalf("rooms still live after the retry: %v %v", c.lk.live(c.rooms[0]), c.lk.live(c.rooms[1]))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	c.assertRetired(t)
 }

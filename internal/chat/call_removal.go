@@ -187,6 +187,11 @@ func (m *CallManager) Remove(ctx context.Context, roomID, userID string) error {
 // member room with no call and no record has nothing to retire and is skipped: the user stays
 // fenced from every room until all of them are done, so no call started meanwhile admits them.
 // The record is read once, after that fence.
+//
+// First, also after the fence, the retirement of every room the record names is queued durably
+// (QueueUserCallRemovals), so no later failure leaves one live. If that cannot be written, the
+// error is returned and the queueing is retried until it succeeds (scheduleRevocationRetry),
+// then the revocation runs again; a restart retires every recorded room anyway.
 func (m *CallManager) RemoveUser(ctx context.Context, userID string) error {
 	if m.routing != nil {
 		m.HandleDisconnect(userID, 0)
@@ -208,6 +213,10 @@ func (m *CallManager) RemoveUser(ctx context.Context, userID string) error {
 	var errs []error
 	var issued *[]store.CallIssuedRoom // nil: each room reads the record itself
 	if m.chatStore != nil {
+		if err := m.chatStore.QueueUserCallRemovals(ctx, userID); err != nil {
+			errs = append(errs, err)
+			m.scheduleRevocationRetry(userID)
+		}
 		// Read after the fence: every token minted from here on was stopped by it, and every
 		// earlier one was recorded before it was minted.
 		if rows, err := m.chatStore.CallIssuedRooms(ctx, userID); err != nil {
@@ -246,6 +255,46 @@ func (m *CallManager) RemoveUser(ctx context.Context, userID string) error {
 		errs = append(errs, m.removeSingle(ctx, rid, userID, issued))
 	}
 	return errors.Join(errs...)
+}
+
+// scheduleRevocationRetry retries, after a bounded delay, a revocation whose durable queueing
+// failed (RemoveUser), until it is written; the revocation then runs again. One retry per user.
+func (m *CallManager) scheduleRevocationRetry(userID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.revoking == nil {
+		m.revoking = make(map[string]*time.Timer)
+	}
+	if m.revoking[userID] != nil {
+		return
+	}
+	delay := retirementRetryMin
+	var retry func()
+	retry = func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err := m.chatStore.QueueUserCallRemovals(ctx, userID)
+		cancel()
+		m.mu.Lock()
+		if _, ok := m.revoking[userID]; !ok {
+			m.mu.Unlock()
+			return // stopped
+		}
+		if err != nil {
+			log.Printf("[CALL] queueing a revocation's SFU room retirements remains pending")
+			delay = min(delay*2, retirementRetryMax)
+			m.revoking[userID] = time.AfterFunc(delay, retry)
+			m.mu.Unlock()
+			return
+		}
+		delete(m.revoking, userID)
+		m.mu.Unlock()
+		ctx, cancel = context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := m.RemoveUser(ctx, userID); err != nil {
+			log.Printf("[CALL] SFU room retirement after a revocation remains pending")
+		}
+	}
+	m.revoking[userID] = time.AfterFunc(delay, retry)
 }
 
 // removeSingle is Remove in single mode. issued is the user's call_issued_rooms record when the

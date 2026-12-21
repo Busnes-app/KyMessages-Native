@@ -654,7 +654,16 @@ func (s *Server) handleChatRemoveMember(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	changes, err := s.store.Chat().RemoveRoomMemberWithBots(r.Context(), tenantID, roomID, targetID)
+	// Leaving a room yourself is a voluntary leave, and so is the departure of the bots you own
+	// that leave with you (RemovedIDs): the call keeps its SFU room. A removal by someone else
+	// queues the retirement of every room the departing users hold a token for in the same
+	// transaction; if that fails nothing is removed and the caller retries.
+	selfLeave := targetID == user.ID
+	remove := s.store.Chat().RemoveRoomMemberRetiringCalls
+	if selfLeave {
+		remove = s.store.Chat().RemoveRoomMemberWithBots
+	}
+	changes, err := remove(r.Context(), tenantID, roomID, targetID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			s.writeError(w, http.StatusNotFound, "Member not found")
@@ -665,9 +674,6 @@ func (s *Server) handleChatRemoveMember(w http.ResponseWriter, r *http.Request) 
 	}
 
 	retirementPending := false
-	// Leaving a room yourself is a voluntary leave, and so is the departure of the bots you own
-	// that leave with you (RemovedIDs): the call keeps its SFU room.
-	selfLeave := targetID == user.ID
 	for _, change := range changes {
 		for _, id := range change.RemovedIDs {
 			if selfLeave {

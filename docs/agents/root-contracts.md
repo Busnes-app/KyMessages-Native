@@ -40,10 +40,22 @@ When the user requests a durable behavior change, record it here or in the relev
     holds no token and leaves the call alone (`TestSingleRemoveNeverJoinedMemberKeepsRoom`). If
     the record cannot be read, the removal retires the call's current room as for a seated user
     (`RemoveUser` then visits every room with a call) and returns the error
-    (`TestSingleRemovalRetiresRoomWhenIssuedLookupFails`). `RemoveUser` fences the user from every room,
-    reads the issued-room record once, and does this for every room the user is seated in, was
-    handed a token for, or belongs to (`ListUserRoomIDs`) while it has an active call; a member
-    room with neither is skipped (`TestSingleRemoveUserVisitsOnlyRoomsWithWork`).
+    (`TestSingleRemovalRetiresRoomWhenIssuedLookupFails`). `RemoveUser` fences the user from every
+    room, reads the issued-room record once, and does this for every room the user is seated in,
+    was handed a token for, or belongs to (`ListUserRoomIDs`) while it has an active call; a
+    member room with neither is skipped (`TestSingleRemoveUserVisitsOnlyRoomsWithWork`).
+  - Every recorded room is queued durably before the live work, so no later failure leaves one
+    live: a moderator's removal (`RemoveRoomMemberRetiringCalls`; a self-leave uses
+    `RemoveRoomMemberWithBots`) queues the retirement and block of every room each departing
+    user holds a token for in the membership removal's own transaction, which fails (membership
+    kept, 500, the caller retries) if that cannot be written. A revocation (`RemoveUser`), whose
+    account change committed elsewhere, queues them after the fence (`QueueUserCallRemovals`);
+    if that fails it returns the error and retries the queueing (1 s doubling to 10 s,
+    `scheduleRevocationRetry`) until written, then runs again; a restart retires every recorded
+    room anyway. The reconciliation drain deletes queued rooms the live path did not
+    (`TestRemoveRoomMemberRetiringCallsIsAtomic`,
+    `TestSingleRemovalQueuesEveryIssuedRoomWithTheMembership`,
+    `TestSingleRevocationRetriesQueueingEveryIssuedRoom`).
   - Every room a token is minted for is recorded durably first (`call_issued_rooms`, migration 85;
     `CallManager.recordIssued` in `Join` before `JoinToken` and in `sendMigrations` before the
     minting lock; a store error mints nothing). A removal reads the record after fencing the

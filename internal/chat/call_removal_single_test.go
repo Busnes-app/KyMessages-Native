@@ -323,4 +323,8 @@ func stopRetirements(m *CallManager) {
 		p.timer.Stop()
 		delete(m.retiring, lk)
 	}
+	for uid, t := range m.revoking {
+		t.Stop()
+		delete(m.revoking, uid)
+	}
 }
