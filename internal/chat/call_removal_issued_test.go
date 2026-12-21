@@ -436,6 +436,10 @@ func newTwoTokenCall(t *testing.T) *twoTokenCall {
 	if _, err := c.st.Chat().EnsureTenant(ctx, org); err != nil {
 		t.Fatal(err)
 	}
+	// The removing moderator: the room's owner, an active account.
+	if err := c.st.Users().CreateUser(ctx, &store.User{ID: "host", Username: "host", OrgID: org, Role: "user", Status: "active"}); err != nil {
+		t.Fatal(err)
+	}
 	room := &store.Room{TenantID: org, Kind: store.RoomKindChannel, Name: "standup", CreatedBy: "host"}
 	if err := c.st.Chat().CreateRoom(ctx, room, []string{"host", "u2", "gone"}); err != nil {
 		t.Fatal(err)
@@ -511,7 +515,7 @@ func TestSingleRemovalQueuesEveryIssuedRoomWithTheMembership(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	c := newTwoTokenCall(t)
-	if _, err := c.st.Chat().RemoveRoomMemberRetiringCalls(ctx, "org-a", c.room, "gone"); err != nil {
+	if _, err := c.st.Chat().RemoveRoomMemberRetiringCalls(ctx, "org-a", c.room, "host", "gone"); err != nil {
 		t.Fatal(err)
 	}
 	c.failIssued.Store(true)
@@ -526,7 +530,7 @@ func TestSingleRemovalQueuesEveryIssuedRoomWithTheMembership(t *testing.T) {
 
 	// With the lookup working the removal alone retires both.
 	d := newTwoTokenCall(t)
-	if _, err := d.st.Chat().RemoveRoomMemberRetiringCalls(ctx, "org-a", d.room, "gone"); err != nil {
+	if _, err := d.st.Chat().RemoveRoomMemberRetiringCalls(ctx, "org-a", d.room, "host", "gone"); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.m.Remove(ctx, d.room, "gone"); err != nil {

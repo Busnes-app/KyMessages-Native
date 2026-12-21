@@ -1155,7 +1155,7 @@ func TestHubDelayedAddNeverResurrectsRemovedSubscription(t *testing.T) {
 
 		// Commit add at generation N, then remove at generation N+1 on primary DB.
 		addM := &store.RoomMember{TenantID: store.DefaultTenantID, RoomID: targetRoom.ID, UserID: "u_fb_alice", Role: store.RoomRoleMember}
-		if err := st.Chat().AddRoomMember(ctx, addM); err != nil {
+		if err := st.Chat().AddRoomMember(ctx, addM, ""); err != nil {
 			t.Fatal(err)
 		}
 		genAdd := addM.RoomMembershipGen
@@ -2159,7 +2159,7 @@ func TestHubBroadcastRoomPreservesStrictOrderAcrossFreshnessTransition(t *testin
 			UserID:   "u_ord_charlie",
 			Role:     store.RoomRoleMember,
 		}
-		if err := st.Chat().AddRoomMember(ctx, addM); err != nil {
+		if err := st.Chat().AddRoomMember(ctx, addM, ""); err != nil {
 			t.Fatal(err)
 		}
 		gen2 := addM.RoomMembershipGen

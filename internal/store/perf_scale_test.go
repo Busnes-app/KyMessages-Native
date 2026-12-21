@@ -648,7 +648,7 @@ func TestRoomMembershipGenAndVerifyRoomMembers(t *testing.T) {
 
 	// AddRoomMember increments membership_gen atomically to 2.
 	addM := &store.RoomMember{TenantID: store.DefaultTenantID, RoomID: rm.ID, UserID: "u_mg_c", Role: store.RoomRoleMember}
-	if err := st.Chat().AddRoomMember(ctx, addM); err != nil {
+	if err := st.Chat().AddRoomMember(ctx, addM, ""); err != nil {
 		t.Fatal(err)
 	}
 	if addM.RoomMembershipGen != 2 {
@@ -873,7 +873,7 @@ func TestBatchListTenantUserRoomGensAcrossManyTenants(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("CreateUser(extra): %v", err)
 	}
-	if err := st.Chat().AddRoomMember(ctx, &store.RoomMember{TenantID: "org_mt_000", RoomID: "rm_mt_000", UserID: "u_mt_extra", Role: "member"}); err != nil {
+	if err := st.Chat().AddRoomMember(ctx, &store.RoomMember{TenantID: "org_mt_000", RoomID: "rm_mt_000", UserID: "u_mt_extra", Role: "member"}, ""); err != nil {
 		t.Fatalf("AddRoomMember: %v", err)
 	}
 	if _, err := st.Chat().RemoveRoomMemberWithBots(ctx, "org_mt_000", "rm_mt_000", "u_mt_extra"); err != nil {
@@ -966,7 +966,7 @@ func TestResolveDMRoomPeerNamesExcludesDepartedPeer(t *testing.T) {
 		RoomID:   rm.ID,
 		UserID:   "u_dm_bot",
 		Role:     "member",
-	}); err != nil {
+	}, ""); err != nil {
 		t.Fatalf("AddRoomMember(bot): %v", err)
 	}
 	if _, err := st.Chat().RemoveRoomMember(ctx, store.DefaultTenantID, rm.ID, "u_dm_bob"); err != nil {
