@@ -188,6 +188,15 @@ func (c *chatStore) eraseActorTx(ctx context.Context, tx *sql.Tx, tenantID, user
 	if err := queueCallSeatsTx(ctx, c.store, tx, `call_seats.tenant_id=? AND call_seats.user_id=?`, tenantID, userID); err != nil {
 		return nil, err
 	}
+	// Rooms the actor was handed a token for stay queued for retirement; the record naming them
+	// goes now.
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id)
+ SELECT DISTINCT tenant_id,livekit_room,'','' FROM call_issued_rooms WHERE tenant_id=? AND user_id=? ON CONFLICT DO NOTHING`), tenantID, userID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`DELETE FROM call_issued_rooms WHERE tenant_id=? AND user_id=?`), tenantID, userID); err != nil {
+		return nil, err
+	}
 	var late []BlobRef
 	uploaders := map[BlobRef]string{}
 	// Retained files survive the ordinary delete and have no live attachment row.

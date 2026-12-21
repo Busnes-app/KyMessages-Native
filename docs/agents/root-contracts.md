@@ -29,6 +29,84 @@ When the user requests a durable behavior change, record it here or in the relev
   With a guest (`hasGuest`), `CallManager.callMode` keeps them within the P2P budget: a join past
   it is `ErrCallFull` (409 `call_full`), and escalate requests and ICE failures are refused
   (`ErrEscalationRefused`).
+- A removal is not a leave (call key rotation v2, Q4): a room owner, room admin or account admin
+  removing someone from a room (`handleChatRemoveMember`, not a self-leave) and an account
+  revocation call `CallManager.Remove`/`RemoveUser`. Leave, `LeaveCall` and a closed socket keep
+  the room, and so does a self-leave's departure of the leaver's bots (`RemovedIDs`; bots cannot
+  join calls). Multi mode retires on every departure already. In single mode (`call_removal.go`):
+  - A removal retires every LiveKit room of the chat room the user was handed a token for and,
+    when the user is seated in the active call, its current room (and any room still being
+    retired). Both are read after the fence. Removing a member neither seated nor recorded
+    holds no token and leaves the call alone (`TestSingleRemoveNeverJoinedMemberKeepsRoom`). If
+    the record cannot be read, the removal retires the call's current room as for a seated user
+    (`RemoveUser` then visits every room with a call) and returns the error
+    (`TestSingleRemovalRetiresRoomWhenIssuedLookupFails`). `RemoveUser` fences the user from every
+    room, reads the issued-room record once, and does this for every room the user is seated in,
+    was handed a token for, or belongs to (`ListUserRoomIDs`) while it has an active call; a
+    member room with neither is skipped (`TestSingleRemoveUserVisitsOnlyRoomsWithWork`).
+  - Every recorded room is queued durably before the live work, so no later failure leaves one
+    live: a moderator's removal (`RemoveRoomMemberRetiringCalls`; a self-leave uses
+    `RemoveRoomMemberWithBots`) queues the retirement and block of every room each departing
+    user holds a token for in the membership removal's own transaction, which fails (membership
+    kept, 500, the caller retries) if that cannot be written. A revocation (`RemoveUser`), whose
+    account change committed elsewhere, queues them after the fence (`QueueUserCallRemovals`);
+    if that fails it returns the error and retries the queueing (1 s doubling to 10 s,
+    `scheduleRevocationRetry`) until written, then runs again; a restart retires every recorded
+    room anyway. The reconciliation drain deletes queued rooms the live path did not
+    (`TestRemoveRoomMemberRetiringCallsIsAtomic`,
+    `TestSingleRemovalQueuesEveryIssuedRoomWithTheMembership`,
+    `TestSingleRevocationRetriesQueueingEveryIssuedRoom`).
+  - Every room a token is minted for is recorded durably first (`call_issued_rooms`, migration 85;
+    `CallManager.recordIssued` in `Join` before `JoinToken` and in `sendMigrations` before the
+    minting lock; a store error mints nothing). A removal reads the record after fencing the
+    user, so it finds every room a token it let through names, however the user left, and across
+    a restart. A room's record goes only in the transaction that confirms it deleted
+    (`ClearCallEviction` of its room row). A call's end (`endCallSingle`:
+    `EndCallSessionRetiringRooms`) queues every room it recorded in the transaction that ends the
+    session and deletes them, leaving failures to the reconciliation drain; startup queues every
+    recorded room, not only each open session's latest. Multi mode records nothing.
+  - The call's room name and epoch persist in `call_sessions` (`livekit_room`, `epoch`), but
+    single mode holds active calls only in memory and does not rebuild them, and serves one
+    instance per database (`single_instance` lease, below). So startup
+    (`StartupDrainCallEvictions` → `CallManager.EndOrphanedCalls` →
+    `EndOrphanedCallSessions`) ends every call session still open and queues its room and every
+    recorded issued room, and the startup drain deletes those rooms before serving (or startup
+    fails). A token from before a
+    restart reaches no live room, and a call after it never reuses a room name (new call ID).
+  - The user is fenced in memory for the removal (`Join`, `admitSeat`, `sendMigrations` and the
+    retirement's survivors skip them by user ID). The retirement and a block are queued together
+    in `pending_call_evictions` (`QueueCallRemoval`: the room row with `peer_id` '', and a block
+    row `peer_id = CallRemovalMarker(roomID, userID)`). The peer is dropped from memory whatever
+    LiveKit answers, the epoch advances, survivors migrate (`member_removed`) and the old room is
+    deleted even if the survivors' setup failed. Clearing the room row clears its blocks; the
+    drain never sees block rows.
+  - Every single-mode LiveKit room name carries the epoch it was created at (`mediaRoom`,
+    `ky_<call>_e<epoch>`), and every move into SFU (`enterSFULocked`: join, escalation, media
+    update) advances the epoch first, so a retired room's name is never created again, not
+    even after a removal cleared the room of a call that had stepped down to P2P
+    (`TestSingleRetiredRoomNameNeverRecreated`).
+  - Room retirements of one call are serialized by its retirement lock (`lockRetirement`:
+    removals, guest revocations, the drain's preparation and retries), taken before `m.mu`.
+    Retiring the call's current room always moves it to a new epoch and room, even while an
+    earlier replacement awaits setup, and a room whose creation finishes after a later
+    retirement or step-down moved past it is deleted at once (`discardStaleRoom`) with nothing
+    minted for it (`TestSingleOverlappingRemovalsNeverRevivePendingRoom`).
+  - Migration tokens are minted under the lock removal fences under, after a last check of the
+    call's epoch and room and of each peer's seat and fence, so a removal is either fenced first
+    (no token) or retires the room the token names; the join path's `admitSeat` likewise refuses
+    a token for a room the call has left.
+  - Until the old room is deleted, `Join` (before and after seating) and migration tokens refuse
+    a blocked user (`CallRemovalsPending`; a store error refuses too) with
+    `ErrCallRetirementPending`, 503 `call_retirement_pending`. A failed deletion is retried after
+    1 s, doubling to at most 10 s (`scheduleRetirement`), as well as by the reconciliation and
+    startup drains. If the block could not be queued, the retry holds the in-memory fence.
+  - `Remove` returns an error when a step failed; the removal route answers 503
+    `call_retirement_pending` with `"removed": true` (the membership removal stands), and a
+    revocation returns it to its caller. The join route re-reads membership after `Join` and
+    takes a seat back out (as a removal, no token sent) if a removal committed meanwhile.
+  - Tests: `call_removal_single_test.go`, `call_removal_issued_test.go`, `call_removal_fail_test.go`,
+    `call_removal_restart_test.go` (chat and api), `call_removal_test.go`,
+    `call_removal_access_test.go`, store `call_removal_test.go`.
 - `chat.Hub.Dispatch` sends an event that carries `user_id` only to that user's sockets, even when
   it also names a room (call signals, call migrations with their LiveKit token, lobby decisions);
   only events without `user_id` fan out to a room (`TestHubUserEventWithRoomReachesOnlyThatUser`).
@@ -188,7 +266,7 @@ The loop closes its `done` channel
 only where it returns, between runs, and `runServer` cancels and waits on that channel after
 `httpServer.Shutdown` and before the store closes, then waits on `api.Server.WaitDetached()` for
 the pair, pin-key, unpair, deposit, export and drill handlers, which detach or run long and can outlive
-`Shutdown`. In `KY_TENANCY_MODE=multi` (refused at startup in this release; `internal/config`) the capsule scheduler returns at once (`backup.MultiTenantOff`, which backup status reports as `scheduler_error`; no audit row), and each other loop runs a tick only while it holds that job's `job_leases` row (`leasedJobs`: jobs `maintenance`, `agent_expiry`, `attachment_sweep`; lease three ticks, renewed each tick; `maintenance` also runs `PruneShared` in multi mode; `poolLoop` runs `pool_report`, and `leasedLoop` runs `tenancy_sync` and `org_purge` every 5 minutes, in multi mode only). A multi-mode start runs `StartupTenancySync` (read deadline `tenancyStartupReadTimeout`, 5 min) and waits `tenancyStartupWait` (1 min) for it: past that, or when KyIdentity cannot answer, it serves on a sync any replica recorded in the last 24 h while the read finishes in the background (joined before the store closes, with the other background work); with no such sync it waits for the read and fails startup if the read fails. It then calls `EnforceTenancyFreshness`: while serving, tenant traffic fails closed (503 `tenancy_stale`, `/readyz` 503) once no replica has recorded a sync for 24 h (`internal/api/AGENTS.md`). Every start also runs `StartupDrainCallEvictions` before binding HTTP, synchronously draining all `pending_call_evictions` batches (such as pre-upgrade guest rooms queued by migration 79) from LiveKit and failing startup if cleanup cannot complete. Single mode passes `everyReplica` and runs every tick as before. `kymessages invalidate-grants` runs `InvalidateRestoredGrants` on the configured database, for a PostgreSQL restore (docs/RESTORE.md, multi section), clearing restored grants along with KyIdentity sync freshness/cursors, active customer org admission, and cached storage pool grants so even a <24h backup requires a fresh KyIdentity sync before serving.
+`Shutdown`. In `KY_TENANCY_MODE=multi` (refused at startup in this release; `internal/config`) the capsule scheduler returns at once (`backup.MultiTenantOff`, which backup status reports as `scheduler_error`; no audit row), and each other loop runs a tick only while it holds that job's `job_leases` row (`leasedJobs`: jobs `maintenance`, `agent_expiry`, `attachment_sweep`; lease three ticks, renewed each tick; `maintenance` also runs `PruneShared` in multi mode; `poolLoop` runs `pool_report`, and `leasedLoop` runs `tenancy_sync` and `org_purge` every 5 minutes, in multi mode only). A multi-mode start runs `StartupTenancySync` (read deadline `tenancyStartupReadTimeout`, 5 min) and waits `tenancyStartupWait` (1 min) for it: past that, or when KyIdentity cannot answer, it serves on a sync any replica recorded in the last 24 h while the read finishes in the background (joined before the store closes, with the other background work); with no such sync it waits for the read and fails startup if the read fails. It then calls `EnforceTenancyFreshness`: while serving, tenant traffic fails closed (503 `tenancy_stale`, `/readyz` 503) once no replica has recorded a sync for 24 h (`internal/api/AGENTS.md`). A single-mode start first takes the database's `single_instance` job lease (`claimSingleInstance`: 30 s, renewed every 10 s, released at shutdown), waiting up to 32 s for a lapsed holder and otherwise refusing to start (`ErrSecondInstance`), because single mode keeps live state in memory and its startup ends every call session left open; run exactly one single-mode instance per database (`TestSingleInstanceLease`). Call operations are fenced on confirmed ownership (`Server.FenceCalls(lease.Held)` → `CallManager.SetServingCheck`): `Held` is false once a renewal finds another holder, or once no renewal has succeeded for a whole TTL counted from the start of the last successful acquisition (a renewal error inside the TTL is retried; past it the lease stays lost even if a later renewal succeeds). Without it `Join` (at its start, before its token is minted, and in `admitSeat`), `ForceEscalate`, `sendMigrations` (under `m.mu`, before any token) and `EndOrphanedCalls` refuse with `chat.ErrNotServing` (HTTP 503 `calls_unavailable`, `writeCallsNotServing`), and `Lost` ends `runServerWithConfig` with `errInstanceLeaseLost` so the process exits non-zero and the platform restarts it (`TestSingleInstanceLeaseLossFencesCalls`, `TestSingleInstanceLeaseTakenOverIsLostAtOnce`, `TestCallsRefusedOnceNotServing`). Every start also runs `StartupDrainCallEvictions` before binding HTTP, synchronously draining all `pending_call_evictions` batches (such as pre-upgrade guest rooms queued by migration 79) from LiveKit and failing startup if cleanup cannot complete. Single mode passes `everyReplica` and runs every tick as before. `kymessages invalidate-grants` runs `InvalidateRestoredGrants` on the configured database, for a PostgreSQL restore (docs/RESTORE.md, multi section), clearing restored grants along with KyIdentity sync freshness/cursors, active customer org admission, and cached storage pool grants so even a <24h backup requires a fresh KyIdentity sync before serving.
 `maintenanceLoop` sweeps expired device pairings, expired suite replay IDs
 (`suite_replay_events`) and to-device mail older than `api.E2EEMailboxTTL` (30 days) every
 minute, each with a 30-second deadline; `agentExpiryLoop` revokes idle or inactive-owner bot tokens every hour; `attachmentSweepLoop` expires staged attachments older than `KY_ATTACHMENTS_PENDING_TTL` and, when `KY_ATTACHMENTS_RETAINED_VERSION_TTL` is set, reconciles retained versions retained at least that long (inclusive) against the bucket, at start and every 15 minutes. All background loops join the backup scheduler's wait before the same shutdown drain finishes. Nothing writes

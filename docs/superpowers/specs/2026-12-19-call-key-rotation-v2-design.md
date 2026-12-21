@@ -864,6 +864,12 @@ refused (`docs/PRODUCT.md:21`).
   - A member's departure does not retire the room. The room also outlives a removal: LiveKit
     deletes it only once it is empty (`empty_timeout` 60 s, `departure_timeout` 20 s,
     `livekit.go:101-109`).
+  - **Built since (Q4 accepted):** a removal (a moderator's, or an account revocation) now
+    retires the current room of the chat room's active call in single mode through
+    `CallManager.Remove`, the same way, whether or not the removed user is still seated, so a
+    token kept after leaving the call reaches no live room. A restart ends the calls it left open
+    and retires their rooms before serving. A voluntary leave still does not retire. The text above
+    describes the baseline; the contract is in `docs/agents/root-contracts.md`.
 - **Deployment requirement.** A retired room stays retired only if LiveKit runs with
   `room.auto_create: false`. The operator guide requires this
   (`docs/Reverse_Proxy_Networking.md:140`). The code cannot enforce it.

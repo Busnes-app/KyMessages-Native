@@ -134,6 +134,16 @@ confidential OAuth client. If the list is empty or unavailable, the existing pas
 **Sign in with KyIdentity** link remain available. Existing installs need no new configuration.
 Hosted web sign-in still redirects to KyIdentity without offering a password.
 
+### One instance per database
+
+Run exactly one KyMessages instance against a database in the default (single) mode. It keeps
+calls, guest sessions and limits in memory, and at startup it ends every call left open. A
+second instance pointed at the same database is refused at startup. After a crash, the next
+start waits up to 32 seconds for the old instance's claim to lapse. An instance that loses its
+claim (it cannot renew it for 30 seconds, or another instance holds it) stops accepting calls
+at once and exits with an error, so run it under a restart policy (Compose uses
+`restart: unless-stopped`).
+
 ### Upgrading a preview
 
 Replace supplied signing secrets shorter than 32 bytes before upgrading. Generate a separate random value for each secret with `openssl rand -hex 32`. Keep `KY_SESSION_SECRET` identical across replicas. After rotation, refresh any sign-in or guest proof-of-work challenge already in progress. For LiveKit, update the matching secret on the SFU and in KyMessages, including the secret file if used.

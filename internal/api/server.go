@@ -201,6 +201,15 @@ func (s *Server) WaitDetached() {
 	s.Close()
 }
 
+// FenceCalls gates call admission and LiveKit token minting on serving: once it reports false
+// every join, escalation and migration token is refused (chat.ErrNotServing). Single mode wires
+// it to the database's single-instance lease (cmd/server single_instance.go). Call before serving.
+func (s *Server) FenceCalls(serving func() bool) {
+	if s.calls != nil {
+		s.calls.SetServingCheck(serving)
+	}
+}
+
 // Close releases background resources held by Server (such as the ephemeral IP hasher's
 // rotation timer). Safe to call multiple times.
 func (s *Server) Close() {
@@ -423,8 +432,11 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 
 	// Every step runs; any failure is returned so a pending org revocation stays pending (DB-M6).
 	revokeUser := func(ctx context.Context, userID string) error {
-		callMgr.HandleDisconnect(userID, 0)
-		return errors.Join(chatHub.RevokeUser(ctx, userID), s.revokeAgentsForOwner(ctx, userID))
+		// A revocation is a removal: in single mode the current LiveKit room of every active call
+		// in the user's rooms is retired (RemoveUser). A failed retirement is retried, the user
+		// stays blocked from those calls meanwhile, and it is returned, so the caller does not
+		// report success.
+		return errors.Join(callMgr.RemoveUser(ctx, userID), chatHub.RevokeUser(ctx, userID), s.revokeAgentsForOwner(ctx, userID))
 	}
 	kyidentity.OnUserRevoked(revokeUser)
 	kyidentity.OnUserErased(func(ctx context.Context, user *store.User) error {

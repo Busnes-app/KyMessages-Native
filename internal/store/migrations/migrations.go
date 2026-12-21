@@ -330,6 +330,8 @@ ALTER TABLE mfa_challenges ADD COLUMN password_hash TEXT NOT NULL DEFAULT '';`,
 	{Version: 83, Name: "hosted_erasure_state", SQLite: tenantPurgeChecksSchema, Postgres: tenantPurgeChecksSchema},
 	// Scale indexing: rooms.membership_gen (online index/fillfactor work runs post-migration on PostgreSQL).
 	{Version: 84, Name: "perf_scale_indexes", SQLite: perfScaleIndexesSQLite, Postgres: perfScaleIndexesPostgres, PostgresLockTimeout: pgOnlineLockTimeout},
+	// Single-mode call removal: the LiveKit rooms each user was handed a token for.
+	{Version: 85, Name: "call_issued_rooms", SQLite: callIssuedRoomsSchema, Postgres: callIssuedRoomsSchema},
 }
 
 const tenantDirectorySchema = `

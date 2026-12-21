@@ -32,6 +32,7 @@ func TestOrgPurgeClearsEveryErasureWorkflowTable(t *testing.T) {
 			{`INSERT INTO call_room_owners(room_id,tenant_id,holder,generation,expires_at) VALUES (?,?,'holder',1,123)`, []any{org + "-room", org}},
 			{`INSERT INTO call_seats(room_id,tenant_id,user_id,peer_id,call_id) VALUES (?,?,?,?,?)`, []any{org + "-room", org, owner, org + "-peer", org + "-call"}},
 			{`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id) VALUES (?,'retired-media',?,?)`, []any{org, org + "-peer", owner}},
+			{`INSERT INTO call_issued_rooms(tenant_id,livekit_room,user_id,room_id,call_id) VALUES (?,'issued-media',?,?,?)`, []any{org, owner, org + "-room", org + "-call"}},
 			{`INSERT INTO user_subjects(provider,subject,user_id,org_id) VALUES ('kyidentity',?,?,?)`, []any{org + "-subject", owner, org}},
 			{`INSERT INTO user_erasure_state(user_id,tenant_id,completed_at) VALUES (?,?,123)`, []any{owner, org}},
 			{`INSERT INTO pending_blob_deletes(user_id,tenant_id,blob_key) VALUES (?,?,?)`, []any{owner, org, org + "-blob"}},
@@ -66,12 +67,15 @@ func TestOrgPurgeClearsEveryErasureWorkflowTable(t *testing.T) {
 			if err := s.Chat().MarkTenantPurged(ctx, target); !errors.Is(err, ErrCallCleanupPending) {
 				t.Fatalf("purge hid pending SFU work: %v", err)
 			}
+			// The participant eviction and the issued room's retirement.
 			pending, err := s.Chat().PendingCallEvictions(ctx, target, "", 10)
-			if err != nil || len(pending) != 1 {
+			if err != nil || len(pending) != 2 {
 				t.Fatalf("pending cleanup: %+v %v", pending, err)
 			}
-			if err := s.Chat().ClearCallEviction(ctx, pending[0]); err != nil {
-				t.Fatal(err)
+			for _, e := range pending {
+				if err := s.Chat().ClearCallEviction(ctx, e); err != nil {
+					t.Fatal(err)
+				}
 			}
 		}
 		if err := s.Chat().MarkTenantPurged(ctx, target); err != nil {
@@ -88,6 +92,7 @@ func TestOrgPurgeClearsEveryErasureWorkflowTable(t *testing.T) {
 			{"call_room_owners", "tenant_id", 1},
 			{"call_seats", "tenant_id", 1},
 			{"pending_call_evictions", "tenant_id", 1},
+			{"call_issued_rooms", "tenant_id", 1},
 			{"user_subjects", "org_id", 1},
 			{"pending_blob_deletes", "tenant_id", 1},
 			{"user_erasure_state", "tenant_id", 1},

@@ -227,7 +227,8 @@ test.describe('end-to-end encrypted calls', () => {
     try {
       const moved = await a.page.request.post(`/api/v1/rooms/${roomId}/calls/escalate`, { headers: { 'X-CSRF-Token': csrf }, data: { reason: 'manual' } });
       expect(moved.ok(), await moved.text()).toBe(true);
-      const { call: { call_id: callId } } = await moved.json();
+      // The server names each SFU room for the epoch it was created at (mediaRoom: ky_<call>_e<epoch>).
+      const { call: { call_id: callId, epoch } } = await moved.json();
       for (const p of [a.page, b.page]) {
         await expect(p.locator('.ky-call-mode-badge')).toContainText('Relayed', { timeout: 20_000 });
         // No question: members alone are end-to-end encrypted on the relay.
@@ -239,7 +240,7 @@ test.describe('end-to-end encrypted calls', () => {
       // Eve joins the SFU room as the server could let anyone, with livekit-client and no keys.
       const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
       const now = Math.floor(Date.now() / 1000);
-      const body = `${b64({ alg: 'HS256', typ: 'JWT' })}.${b64({ iss: 'browserkey', sub: 'eve', nbf: now - 10, exp: now + 600, video: { room: `ky_${callId}`, roomJoin: true, canSubscribe: true, canPublish: false } })}`;
+      const body = `${b64({ alg: 'HS256', typ: 'JWT' })}.${b64({ iss: 'browserkey', sub: 'eve', nbf: now - 10, exp: now + 600, video: { room: `ky_${callId}_e${epoch}`, roomJoin: true, canSubscribe: true, canPublish: false } })}`;
       const token = `${body}.${createHmac('sha256', 'browser-livekit-fixture-secret-0123456789').update(body).digest('base64url')}`;
       const page = await (await eve.newContext()).newPage();
       if (process.env.KY_DEBUG_CALL) page.on('console', (m) => console.log(`[eve] ${m.type()} ${m.text()}`.slice(0, 400)));

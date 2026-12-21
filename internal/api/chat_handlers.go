@@ -654,7 +654,16 @@ func (s *Server) handleChatRemoveMember(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	changes, err := s.store.Chat().RemoveRoomMemberWithBots(r.Context(), tenantID, roomID, targetID)
+	// Leaving a room yourself is a voluntary leave, and so is the departure of the bots you own
+	// that leave with you (RemovedIDs): the call keeps its SFU room. A removal by someone else
+	// queues the retirement of every room the departing users hold a token for in the same
+	// transaction; if that fails nothing is removed and the caller retries.
+	selfLeave := targetID == user.ID
+	remove := s.store.Chat().RemoveRoomMemberRetiringCalls
+	if selfLeave {
+		remove = s.store.Chat().RemoveRoomMemberWithBots
+	}
+	changes, err := remove(r.Context(), tenantID, roomID, targetID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			s.writeError(w, http.StatusNotFound, "Member not found")
@@ -664,9 +673,17 @@ func (s *Server) handleChatRemoveMember(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	retirementPending := false
 	for _, change := range changes {
 		for _, id := range change.RemovedIDs {
-			s.calls.Leave(r.Context(), change.RoomID, id)
+			if selfLeave {
+				s.calls.Leave(r.Context(), change.RoomID, id)
+			} else if err := s.calls.Remove(context.WithoutCancel(r.Context()), change.RoomID, id); err != nil {
+				// The membership removal stands and the retirement is retried (the user stays
+				// blocked from the room's calls meanwhile), but the caller is told it is not complete.
+				retirementPending = true
+				log.Printf("[CALL] SFU room retirement after a removal remains pending")
+			}
 			s.publishRoomMemberRemoved(r.Context(), change.RoomID, id, change.MembershipGen)
 		}
 		if change.Promoted != "" {
@@ -677,6 +694,15 @@ func (s *Server) handleChatRemoveMember(w http.ResponseWriter, r *http.Request) 
 				Data:          chat.MustMarshalData(chat.RoomMemberDelta{Action: "role", UserID: change.Promoted, Role: store.RoomRoleOwner}),
 			})
 		}
+	}
+	if retirementPending {
+		w.Header().Set("Retry-After", "10")
+		s.writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error":   "Member removed; ending their access to the call is still in progress",
+			"code":    "call_retirement_pending",
+			"removed": true,
+		})
+		return
 	}
 	s.writeJSON(w, http.StatusOK, map[string]bool{"removed": true})
 }
@@ -1176,5 +1202,25 @@ func (s *Server) handleChatIncomingWebhook(w http.ResponseWriter, r *http.Reques
 	s.writeJSON(w, http.StatusGone, map[string]string{
 		"error": "Incoming webhooks were removed because rooms are end-to-end encrypted; post through a bot (Bots & Agents) instead",
 		"code":  "gone",
+	})
+}
+
+// writeCallRetirementPending refuses a call join while the caller's removal from the room is
+// still retiring the call's old LiveKit room (chat.ErrCallRetirementPending).
+func writeCallRetirementPending(w http.ResponseWriter, s *Server) {
+	w.Header().Set("Retry-After", "10")
+	s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+		"error": "Ending a removed member's access to this call is still in progress; retry",
+		"code":  "call_retirement_pending",
+	})
+}
+
+// writeCallsNotServing answers a call operation this instance may not serve: it lost the
+// database's single-instance lease and is shutting down (chat.ErrNotServing).
+func writeCallsNotServing(w http.ResponseWriter, s *Server) {
+	w.Header().Set("Retry-After", "10")
+	s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+		"error": "Calls are unavailable on this server right now; retry",
+		"code":  "calls_unavailable",
 	})
 }

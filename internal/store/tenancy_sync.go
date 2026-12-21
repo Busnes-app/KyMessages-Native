@@ -297,6 +297,15 @@ func (c *chatStore) PurgeTenantRows(ctx context.Context, tenantID string) error 
  SELECT DISTINCT tenant_id,livekit_room,'','' FROM call_sessions WHERE tenant_id=? AND livekit_room IS NOT NULL AND livekit_room<>'' ON CONFLICT DO NOTHING`), tenantID); err != nil {
 		return err
 	}
+	// And every room a token was handed out for (single-mode call_issued_rooms): its record goes
+	// now, its retirement stays queued.
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id)
+ SELECT DISTINCT tenant_id,livekit_room,'','' FROM call_issued_rooms WHERE tenant_id=? ON CONFLICT DO NOTHING`), tenantID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`DELETE FROM call_issued_rooms WHERE tenant_id=?`), tenantID); err != nil {
+		return err
+	}
 	members := `SELECT id FROM users WHERE org_id = ?`
 	for _, s := range []struct {
 		q    string
