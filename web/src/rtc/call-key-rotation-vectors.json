@@ -1,0 +1,5651 @@
+{
+ "version": 1,
+ "spec": "docs/superpowers/specs/2026-12-19-call-key-rotation-v2-design.md §5.4",
+ "format": "Opus frames: 1 clear TOC byte (AAD) | AES-256-GCM ciphertext+tag | IV (12) | 12 | generation % 16. Key: HKDF-SHA256(raw, salt \"LKFrameEncryptionKey\", info 128 zero bytes). A receiver takes only a newer generation, at generation % 16; p2p keeps the last 4 slots used, sfu all 16.",
+ "transcripts": [
+  {
+   "name": "1. old sender (+1) to p2p: generations 1-40, slot wraps twice",
+   "receiver": "p2p",
+   "steps": [
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 1,
+      "key": "Ob4BCsarU6BnYzavyCM+LkjOy3907bWQDlatDoh+oPk="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 1,
+      "data": "+Jp/96PdknNPLzP1jTwvw4u2LMAPtLb35SnTK9aAC7BnoSihyAwB"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 2,
+      "key": "oft2eP2m6sB7HKhaj+ZMt10f2egqfHSU7wo6or7afiA="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 2,
+      "data": "+JELV3QHgEBBCLJkH7CFseZ+yHJf79W7ycz0mv9dwnuxCxKWhAwC"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 1,
+      "data": "+CGzqy1XxmFh+eu7gYFY0zdMQKh13UTztY9Pa6y+qIG0YRdPtwwB"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 3,
+      "key": "aCT53xBwJM770TMyAqcFZOjwRQBHb86kGoVgxwzQGbc="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 3,
+      "data": "+FctwleAbB3SRxaL2WdQW2t6x6a69nFpM7jrrmLC6DgxPxA2uAwD"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 2,
+      "data": "+ECpq8MTfRdyDrwU714BiKZgjTM2rKjs6/y09ssC20GjT6/M+gwC"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 4,
+      "key": "DNLHeqv+HOSJHQB1l9TruGltdie0/EB6s/3+0/vHhZE="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 4,
+      "data": "+NGBhZQNPfIS1rxhs0Hec2h/EkHqW1fzOtDXaomLI4R1lCzAWAwE"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 3,
+      "data": "+BAOprA4xsphPPe/jziIPVzNRQEG9N51LOK2fzxVVsxDBzb0AQwD"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 5,
+      "key": "RDl7xcQeAq7+w244MsTWInVMV6nPrA9mLRKKEixMDlI="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 5,
+      "data": "+CqJlC8bpb2+ESRwIvaCDZZr8/2oaHRZOvqHNetdRyMSdatF/QwF"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 4,
+      "data": "+F8cnpCtw79HejRzx9SD7a2FlwdtAQYv0AuJTiEK7MV+bOvfawwE"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 6,
+      "key": "E0LBWwJTxObszel6I5RKjneU2VD6XAAo9OYW/V5z+fs="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 6,
+      "data": "+NIWO29wp0IIw2BPPfAfkbHXDdYUSirzClL6gly1NSm4LtTGugwG"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 5,
+      "data": "+MxsFiauAWqegUsn/CadghHUhOfl1oaDYoMXCYPEH1YXMyrQpwwF"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 7,
+      "key": "5gMwta8yhdaI1ehjUeYFtu70LBTEdW+37nL2BJFClZg="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 7,
+      "data": "+AOuITxP1SS8qsf9YtMpt9eH4YnyDcrG0IYfb08PQte685AV2wwH"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 6,
+      "data": "+Cuo5G+i8zhHi8j+NVbVJ+FHpk2Dci6+grXbtQ1jwN8BejwzQAwG"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 8,
+      "key": "UhMLe3diFj44Rr5G8yQEKLquABsZQv6IY7Y7l5Bmh3A="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 8,
+      "data": "+PGfM+9XZRiGjVEY4uWQzyFiYuTQDu7byIG+/XiWrzWxY+TUlwwI"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 7,
+      "data": "+JA6bB6R5MlMLVEpwMMh7y8efUIzDjOD1c1HnSZBDkwzi/dsSgwH"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 9,
+      "key": "2LWQ1sewneqztpzj8d6URwplbe3R9dI9mBKhm79hYfA="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 9,
+      "data": "+JFdEb3lKHSBAIlyQ2DdTxEjjSxzZ0VpVG9G3TTM8hZzbJCHhQwJ"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 8,
+      "data": "+AHQ4JSj0B6M4HmOF+dTDfVhYIPJNacIwfo/j4naVLKRITWzcAwI"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 10,
+      "key": "9HZqBwA4FSMeTrDIvfGISB6gunKmYdnlHVuz0/7+gT8="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 10,
+      "data": "+FK/dF2NPUjWxWxnjvB8geVzy5cQY0II7BIWMQ3aigs15gjVNAwK"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 9,
+      "data": "+FIlv+AtducNsPSq62r2cpdmyOWrK2v07+NZEFy4gz+VDWPtCAwJ"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 11,
+      "key": "6YC8DHeGWeO8S4O0Q3gHwSDnpBhrLSBmAQKLV3LkygQ="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 11,
+      "data": "+A76KLwT7ZS+iJhRNjcChOB+RNfMJFz7Nw7iICIWTQGF/+GoWAwL"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 10,
+      "data": "+O2RAEQ44vDqqSqXwl/mhvnGvsQlSXWlxDeTqyx8r+i6M/lQGAwK"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 12,
+      "key": "nTKK8WusXzUidx+2mSpZ7Rfy//kqyf1pZIXgWlmJ/t8="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 12,
+      "data": "+Ankj3qmrXNcdU+jyPqbM8LjVa0n6mM8NOu/4aXmgFBxayEkDwwM"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 11,
+      "data": "+BRbSkqWsbIPzRqoXp/O5PiDN8ABiL8Rfu7uK+P0+UuIBqxjYwwL"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 13,
+      "key": "cgBn03udMSGL7AeVO+SwX6VIvqQ94LnA75AwST6CcsI="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 13,
+      "data": "+DgSZ8lBFz05IAwS6NtAvFkYogn8g3m0rz5rNrsploai/LGhZwwN"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 12,
+      "data": "+OuRJXuUu8iTBUDIR2MYkGLc3urjm5AQm6j13b6sMwiogW3WSgwM"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 14,
+      "key": "fI0BnArl75uzAuugyPKUoRaOgjYdnjtNqcC/LUBK8KA="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 14,
+      "data": "+Nm9EN7jdygX8v/kwVbiVsHekTrYvryBl7Eo7BuXm74AcsFIAQwO"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 13,
+      "data": "+Fm7K2uvhx/sKCKK7NGfIwY/ajM/gPjj2p6OaE9HfVpw9shjLQwN"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 15,
+      "key": "TFoEbaFgK90GAs5BTFz+dml+Gxn+SRv2VkI2DjdvgGI="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 15,
+      "data": "+BNRxsnJTVWW3U0xm5gs/+6Id39iY6aPPonhdnMMRajPyaA17AwP"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 14,
+      "data": "+F3wDbWbYEfof5yyHpYMt/lCSPYdPPdRRi62KwrrxyeI0gZrKAwO"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 16,
+      "key": "cHDywUy0XCY6pWoUqtzDT/uTKEo4Xa9xIcF1O9mxGCU="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 16,
+      "data": "+MmJAdmAECfMfzE31B/oB3N5iYQJ2LH3S2eAao4Fvubbyxqo1AwA"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 15,
+      "data": "+EvFcVDR2DwhIrNgkFpce3agkmWvJ6dmW1Ep5tyTlL5Du9lWHgwP"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 17,
+      "key": "tYUo0KdyXSpuKJ/4Q6I1nkh57D5RnYsqEZFQtp5X97I="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 17,
+      "data": "+I40ccVGaJY3xvtAeL1NKMIdsbi9eGeuyvkPoAqDoo2RU3wFxAwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 16,
+      "data": "+ATEYip6GNAvLwsITTR4Ky0DZC9o7qBzujSRTptr9CUbG/cn2QwA"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 18,
+      "key": "PUqC2cBuC4/hDmWPT3+S6WMoI4RPYInKVhDex6u7Ss4="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 18,
+      "data": "+CFrsYl7oMA4c+dZ1g+vFwKMiFyuj0r4c89VNPDk5T9Ao6pdUwwC"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 17,
+      "data": "+P6A6u1V13lNoqVoydsRnnqTb6+Dj2K5hlOtE3mvkR2B5yuU3QwB"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 19,
+      "key": "QtqZh+DxQY/6mSyXRQwmWBUy4M6uiHgwGUHVVTf2KpY="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 19,
+      "data": "+N30JARzQVkSrhPHWE9gWmsagLA1B5ifCkkqiROkQh6YKSD+NQwD"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 18,
+      "data": "+JuBFJZie4MXcGY7M+Qh0sjKfwTCSPuxZWgoma2Bpvcraz/vzgwC"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 20,
+      "key": "I4kqK6FTUC4ncy4/supXgHMN6h11LnWHzzuaqOHt+UQ="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 20,
+      "data": "+B5Hm/Mto5G8xrSZq70U4R61Vz9GPDzLAQTQvRCCuW2s+6KAUAwE"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 19,
+      "data": "+D0s72LCULp48zIHAdjix61Me5odUtVT9qaMlUJnxI1w2CdDAgwD"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 21,
+      "key": "C3UvGDGkQCOh5ZiLQMbfzc+yGkW0qFUXHEbk1oJ+boA="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 21,
+      "data": "+K2G1wBKZN2yMW+8H252GOulD5XTNeIcCP4a9CamtYvDaZmYtwwF"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 20,
+      "data": "+JY7g7IGDoek7hRKPdcG40UW2FpBydksLxRSky7mkuPbBtdSsAwE"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 22,
+      "key": "oHlftzTGOy8Nt+H/NmpmgO/+hEfVaHUvDb+L+zpWgIQ="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 22,
+      "data": "+PwyONc7eD16dP+8Iag+GzQmb5SLsk6zpo2qPakiOZlLz7DXaQwG"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 21,
+      "data": "+Gr8KAMyIIx6Si7ax/acx2eWsugM/L7hL0QPI79Jnw/oKXNrNAwF"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 23,
+      "key": "vQQVlWsNl1fbSF0qDcb6maznPuAKr8lkJk2CO/M93sM="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 23,
+      "data": "+CL3tIIIEehVwzFc5zodB3xIDlblkG8TmsTWIWSbs5dd7CjefQwH"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 22,
+      "data": "+NgO7U+jis4+sDQUDpk54gkbjOqJSP7QCrgQowrQeUwLSnIhHwwG"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 24,
+      "key": "eMKKqlktMmAOwqP+NHPRHVvJ1I7BcTigSywwlc0JY3w="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 24,
+      "data": "+C+Yu9lrUpin84U9JY4TA2U5beRaEUi9dbR6J1TVuGfPrPdb2wwI"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 23,
+      "data": "+OSbyocBrq1M3ooiLvapCAagHfyQQyiAXPtU+14YFtdVkyxbMQwH"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 25,
+      "key": "NhB0F2UlL85kDLz/Q/3Y1ERXeVwUL/etOLFlwPX4hJY="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 25,
+      "data": "+NWx8gYyLBx4I8W0UO2tTkxXZWuVw97fWMAbXLOUNcLhmE40BAwJ"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 24,
+      "data": "+MBr1hK9lZ0TF6IgxKgVl2HvHrKjCo0f6YVwIFliFQIIaFdbMgwI"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 26,
+      "key": "MCo5bKRO0avIRmb9k1lIq4YwCUANm8X2DDuAYaUpAGs="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 26,
+      "data": "+D+TbtxVY7CUVyUKbUdkYgaGWBvaDFRhAZ6XCPDda4TV2GsjIgwK"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 25,
+      "data": "+Ktb+vRexZfHjp3PJOLTSi8JD5xv/8rpN3APcFGoyaUvSF4mIAwJ"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 27,
+      "key": "ggOLmIypOnRWhG/WUqChK1EOhIHpubJS1L/Rsz4WA/4="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 27,
+      "data": "+BpGNN2l3iN2gnlAq+5yVMDM1FDtVSYB2K0x4K4HI7vcQrMcJQwL"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 26,
+      "data": "+JNFR43vmekhvbIohGARxwNgHi3+5co7DVoexGNvdQLM5saTzQwK"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 28,
+      "key": "sWup94pyuG8H7yylkKgEMX2lv39KpprmDNAR8ckqzgs="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 28,
+      "data": "+DAW/JqNRwbxq9sRhC0ahRSMO9V1MQs7wz66Kzw/xiiKKKIY6wwM"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 27,
+      "data": "+IzZZzprrnhLPrOHYkDKa5iU2k8h/LfNITxFbLsz6r2wTonTBwwL"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 29,
+      "key": "YctAH0X7WkMK3mBG58rq25UQa4/NaDYCAj2MqdZEB8U="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 29,
+      "data": "+LwK+sHTlnIMKTF12ReS+8FRqSm1saMsXbeL/+LfrQG8Ai+RGwwN"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 28,
+      "data": "+MDkUFvFBJS5Eh3ReOV0w+5exeI25UIDM7fN8qaK6SlYXOxasQwM"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 30,
+      "key": "6Gzoe7gkE3a5LlI4z8HV+3t1DovjW99Ih3aLaHkix4Y="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 30,
+      "data": "+OClLX+vxbEXkJtEvInOA2z6YdrgUjDCKbQjwSgW16LkB+p2lgwO"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 29,
+      "data": "+E33ySyW6f0aQZ23hSIO55wJFjRNU0gYCRuPnWEiCmIazfOPkgwN"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 31,
+      "key": "R8T1CiN5i9uaOaWr/EbCTd+8D+t4hFzg3XgWHp5DFHE="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 31,
+      "data": "+GZ70rsT5lN/JFMUcJnBz25AOO2a6xR2adVJMgnzhc3Z9tfaPAwP"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 30,
+      "data": "+C+Ao/GQyH7kjzYR3LskmJZWV4C8NVg52uHPoXe4vyaJOxbxUQwO"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 32,
+      "key": "oZng1pLOrgiH/1fyTnD8InnyZQc9w3juzGLvKbH9t98="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 32,
+      "data": "+Le+6NO3DBd25uBJHTOQKLdzJHYw/w4c7qS5ObQW3H1ji/8dGQwA"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 31,
+      "data": "+Bvq2cMODly+UuK+tbZUTrj12dQpNICQKlYbozycFIUBye1aPwwP"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 33,
+      "key": "xCfMWD5satTP18qXwx9DjmOY7CwiuOXY2YLMxzA1We0="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 33,
+      "data": "+CxYm+9n0Yq9HPyJobBEowZDfRYSvBXSK2QJqBVTEp4wRoDJ2QwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 32,
+      "data": "+MDEt045RotEDT80dgnVOLKNqTo1y4X3e8JXje8Le07i/uAhEQwA"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 34,
+      "key": "TfWvIJmIWcZ8XjT1pW+iqv9Q7HSZ6jWgCkck7GwDa38="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 34,
+      "data": "+NQNFCukGrQNMEMFhjxO6Kune9j3vu21tj4Sqm6pcTCdg+TgqQwC"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 33,
+      "data": "+L19p10cShGworAfoa/6Rr8CbJE+6VbIW0Iz37DDWgNRjVccWwwB"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 35,
+      "key": "DJAs+Dh7Sbka0ZXkzGcN7wqXwwh133hj9m/nsb7xVW8="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 35,
+      "data": "+ClozvcDNyg9rQhM4ZO+hSrjn+hydTJNG1aMLM5kgaLCYpDcWQwD"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 34,
+      "data": "+IsuTMIlbnnuM88JdCoQtt3P7VcMJJtOwY4+IWxVh4mwg8pSUgwC"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 36,
+      "key": "IugzaL+FaulpaUcqceoNfe1D+lqY81T9nWAFz3RkSyg="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 36,
+      "data": "+GGTj07vyzumcOU2UF3yeP1qw8Fw45DV0UUw9JBIe3Nu9D3VVgwE"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 35,
+      "data": "+LCSG7RxAP7Nhi0b225TKuZUAZ35i7Yg0rkWX9kbOB3G4GPOBQwD"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 37,
+      "key": "zQnvbJiKUrBPs9FRgS8IWowsq7WIfu7UoS+T26ZQxdM="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 37,
+      "data": "+MGTsmcVjkEtnjC9XQrvqGH+BnfUXwty9kN0a7/QX9ZqhySqsAwF"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 36,
+      "data": "+M95Nc1eiPq2N0Fuer9Xt7y6ts4oziLNQJnib/rSb9kEvAZs/wwE"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 38,
+      "key": "s7ka1jd6pyK7WuaLRTvorJV+/X2SvpeTitGQVk5m3Vk="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 38,
+      "data": "+H5jV4F5vkV0jLyCfJ0LQKnfHYzluYjxLsPyiJxHBPHez0hVQAwG"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 37,
+      "data": "+MjiKVWMVGkhsg3H18IB5+Et/uOCIVQgNVMfqPFVHH3sG/c7IAwF"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 39,
+      "key": "u4uyHkvDWL4u3bkaCWq4tJjKnw3RnsM++MaEC0m+s4c="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 39,
+      "data": "+MrbqoBUsH8IJSxHKNrg2SANx0bXxzvKTG8Z3grNBkf+Qz3VNQwH"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 38,
+      "data": "+OpxBHocbuMsIJcau8MEZ//pzZs+2HE7FFjNPJtx7Pqp6GsA4AwG"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 40,
+      "key": "pExBWZQCwqwa6m0Uobp+SR3fvaI/gZEotaDWLDOZyaQ="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 40,
+      "data": "+HZbwBSMDELFLwZUVVDshr3ieu3tj9mCeBvUgpOPIEhPWCPVxQwI"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 39,
+      "data": "+MeGjEwouuAXqjv5fyGAX0T7GgXiNxkK+BYZWQrC68t4Z0PT5gwH"
+     },
+     "opens": true
+    }
+   ]
+  },
+  {
+   "name": "2. new sender (+16) to p2p: generations 1-641, always slot 1",
+   "receiver": "p2p",
+   "steps": [
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 1,
+      "key": "nebxA7AKuY/HxA0k8bjeTfkUPa2q3kBinG+zynEjZws="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 1,
+      "data": "+AvwXQXAx5yfaU1kJkF9FcqNReG+1QWv21RGNC19Mbx9lVLgegwB"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 17,
+      "key": "ZaO7WMnTR2CqHuW26YXAzIVDKXoMfka2C3jRC6MTNcc="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 17,
+      "data": "+BUKp+bwnshH1bt3HtMNmrD/wlIeZfknWQEjJ+C8Khc92Fr8UQwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 1,
+      "data": "+K6C/pbacPs1Xl8nW0BPQIe3pnY2qT9M5cCd5Bd+VlRUeUCy5QwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 33,
+      "key": "xvCqvlb98cLBxY+kHs1jo9HGC0HLPdOfGtxISn5pqjI="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 33,
+      "data": "+Ed9OH/5KVoimGk9ONhjZSeh4G+8lSCJOkhJVkxwM6U0B98BkAwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 17,
+      "data": "+L0mqmKmn7INrE2tAVH4jBJXT27cTCchvl31kmsklhNYW8cgKAwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 49,
+      "key": "nWr1t21L9vRctBVjDDIiE4xH0cxfAuzQzKjVuu73edQ="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 49,
+      "data": "+LD9GrxcwYPd8vDWQPzoKf4errTfOEL3QabU8yUsvZ89LdLM+gwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 33,
+      "data": "+AlBYMkenM/z8HW9/dZuYe69vCQKRMtEiG1B9LwnSsqvaEcshwwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 65,
+      "key": "5j81e5J59GMSL20nFFGg42S3NW4GU2oYG9whVRX+AOw="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 65,
+      "data": "+AwSeT8LbPgbmK1BO7Q6ESHpS0KkYRFBU9gPv2ItgN4vu+RNXgwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 49,
+      "data": "+C1KrSdU1shUfforJVCAAJh6PRx52chWvaBeXoT3z/moAiRuLgwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 81,
+      "key": "Fgfx4+w9g6c92nnGjGVSZLnq9YJ0S9NvCX/wgC9r2kQ="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 81,
+      "data": "+JSUUf1w8bjuwOP/c8LYnl4EClqYYe0HHnpEjI06To9Ip4dj+gwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 65,
+      "data": "+LpL8AondRHtKGNUQayPFSQpEk4j0p9rrwbvtl4ttWYY2FcdNQwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 97,
+      "key": "+Y+lPVTFJrzRohlgVG9oJurMnqdAmBd2tfPWEaSlh1Q="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 97,
+      "data": "+KOGKdqricdsqa/nY+/tHwJ0V6pslvDRG1pxzDabDQzZhWFTYwwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 81,
+      "data": "+OT4hbhtF3gwtzvQ/fjLpTNmXNCJ9TvE8+S9ZGm1eGgzemB/TQwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 113,
+      "key": "d8pwCokqxf7ERPS3oF+pyMiDFTCcq+pR3abjzJkEdWo="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 113,
+      "data": "+JEQ+PZu0m3hUWdFkIFbAh3xavrwWfYPmwPGIDubWdAutaLeTwwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 97,
+      "data": "+EBridG3p1og0fX/oUaDFyD/gsEC7dl0epygqU5mRm6BUc3XDwwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 129,
+      "key": "SaPDror6oeA1i3fb1Q5FHyG60FW6Sa/9u+Bk/LzuX2Y="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 129,
+      "data": "+PBONWS9Oe8Evvv9z5zXuL5Orgr8ve+jOMaAX/CCJ+jPqiwEwAwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 113,
+      "data": "+IfZrKMeq7HJDt/vUS7hPRwkbA/NDNaL4jQUnUx4F4D1BN9HEQwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 145,
+      "key": "DSZvMid6OX6Jsywn81LoTBzr3VbeMRFAM5/QPX/X3V8="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 145,
+      "data": "+DWc1CloZCqrC5qrmII+HQU901OhCYN8gPD39Dft6SRGgK/BzgwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 129,
+      "data": "+KHGDLhlL5POJJOaEYbq4rKpZswGZAiied3+hucsB8vzVyK0TgwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 161,
+      "key": "JMY0P1sh0HfdPCmkY5qdgUcBAnYFarHOXibAobIhMoY="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 161,
+      "data": "+CseKhn07dCRUdG3aj8HDnboyqUFHQhJW4W1VcjRqE4ZKc3D3QwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 145,
+      "data": "+LrqfMsFH0m+aGeE+alApR9uU5atPJI8v4nYEPmmD0qJEV8oNAwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 177,
+      "key": "R37OY4rh0lhu0a6rf74mWwcZKVVA6kzkSZpCcOTp+a0="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 177,
+      "data": "+GhKsgfryWOYoqd1AWVGOmLODA62VvZUOjI1aa4kTIn26o/WHQwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 161,
+      "data": "+H4A4RfxBaVkYNr2d28bGM12V4q6gZstAqgTXXjMfYAryyljEQwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 193,
+      "key": "UN5xWVdK5EDF7XMFCkAdJn+dHlu8vg1EQh16iZuFQVA="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 193,
+      "data": "+OOpt1WUYX/OcQOM/iTuoD0iC6C3xU4tsy+bYZMaYdjnZ5AaTwwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 177,
+      "data": "+OCTmbtcMJyWw39Tl8s+UjhLD9D7NUfPVaoWUEq3GQsO1Mwa7AwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 209,
+      "key": "XFiKPJyQ5PhHZNP0+LFKzaoyW/7QAd7LJgGA49ocwz8="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 209,
+      "data": "+CSrD6GOupMGs+qWKN67x4kmTUn8ku/ge9L9RB5xvhYsM247nQwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 193,
+      "data": "+E9iuBJK8WQHzVpjH9tZJYIgGLRv+5Vze6/SH/djd2e9EAEsWgwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 225,
+      "key": "axNdjTOmtYvW5hNCsm4tNO74e09oop2wzkb+9fSLuXA="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 225,
+      "data": "+G6Ai59q6F/AoGhhpuGxpP1haqSeZtiKW6I/kTG/7nJM91kKXwwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 209,
+      "data": "+CYApdwMXej8eqC8QS8bl3yzYtlpOqBiimpGhjjYglJIHPD55gwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 241,
+      "key": "fLJORY2cE3Um5Ryu/5aZNQCtaMPJOw+CXfrvE9K7gSk="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 241,
+      "data": "+HOX/I4KwmH2Jd3i1aEVYNOAY9B8gsIMxh5DrEjFD/W+2dMKJQwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 225,
+      "data": "+HIjZB1z5S+jAq3OXeODSrmlQhOGry5zVe+GO5+p8UA771tQpAwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 257,
+      "key": "3FeeCccplw2bDTDoAR6Ub8Cd293r6BPvqK+Ygrv8nwQ="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 257,
+      "data": "+M01ANKv0mMYEaMz8yHVYSjwa3Bs234UFXUE3OTwgwNnbzkgwgwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 241,
+      "data": "+JWDVnyyqHPwj8KOgF1B5/piGkmEyKzW7eLcys3lZZYidTDKcgwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 273,
+      "key": "tuci+tYi6DqsE7M1m6gi7BUMaFJa0poQ9NLoKdkt3LM="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 273,
+      "data": "+KmP54RDAGx0ANRl7QIsQ8Whdpzoc0CaNZr0TDYwEeTiHYFZ9AwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 257,
+      "data": "+K/UsXc3uuQDlaZpWn/7NlC2zl9tdRNAXbzNV2dRURJBql3bPwwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 289,
+      "key": "mj4yRvKL8jDgdDw6XfCKOynlMqDIVLIVltkN1vgjrNc="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 289,
+      "data": "+BDS2IvXoOmZglSka5fv/XK46Dz6OLzSEp3Y8XeGJblkguwcRgwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 273,
+      "data": "+FT3N1MejjBQdA5nFQBWug2S81d7Fi2SWPVGQJST2plZ0x61rQwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 305,
+      "key": "kb4fQngPB+0q3obKRLFPIfTHljSCp9oQJMkDPnmyiEI="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 305,
+      "data": "+J508x888QHxutqsN/tOtoIvOnlS3QU55HjecDH3iZ+bJpREBwwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 289,
+      "data": "+ITweMyJRDOFp8vdfNryUlXuTRCRynC4eY2PH9o3YPzgPN7MUgwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 321,
+      "key": "DU3JEJVtq7oa/BdsnYY58bsZO0+1dlPNHACjzEDRbnY="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 321,
+      "data": "+C6jRgXDkBsBYQsGGWN86TCcIZuR4ZlChYCyGPCZFvSCu/wbaAwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 305,
+      "data": "+LYAVc1pdyDBFFEnZVbJ1kn+ufMW94Di92DuedJAiWC2sHIApQwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 337,
+      "key": "5aob0LBC98/O7a97nrsyTKm3WU/owVpjtEwSK11Cgqg="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 337,
+      "data": "+LJMLRJbLBm+uoq8CO9N5/JM5moR3k9/CLTJ1GNVN6mZnE6QFAwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 321,
+      "data": "+E4y8tnTxrc+eKqh1aoIx5Ok59LpXfMesZTK8ofm2ttHIFHo6gwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 353,
+      "key": "nMeN/IAjJuLjxCFyI2U60MTdudGVK43xkgs7WwFZTfo="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 353,
+      "data": "+BWT32MtIK4nE2Au/BSwm7rY/2QSM5FS2RKFv5JZG1IaVEOvywwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 337,
+      "data": "+PyHGxJas/HpdqFQdAO4h8ycas/GrUdHNuOv2vtCMq82uR2L1wwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 369,
+      "key": "oDzOqH6vXFVoyhKgqq5JrdceFikWZf2do07HGmdfsDE="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 369,
+      "data": "+Bc0dqgduMvHDO12lj6VIS4qzAOsysi/7YSHft8N3u8gWwhNYwwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 353,
+      "data": "+DlGvgJjRurbM77uYUqUBtTso6Wq/YRUxl8Q9EzTuj/RpfPjEwwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 385,
+      "key": "yJ8hTt3BgjBVjMTh5umfQ73VouNJ5OyziTJDgdO2bnc="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 385,
+      "data": "+LC2Z1D9RgPM1nbUNxdifJRP7OO+nJ68UQBVOlRqsvQFqJqCLQwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 369,
+      "data": "+AULraS44c/Ec9oCImbGn+HB5NEAys+/zK8JyEgesRbuLKqGRwwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 401,
+      "key": "TB4OPtjhAMygyuy8FTRu5q9kX5dWJJ68QYDPKMnT+pE="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 401,
+      "data": "+KC0IftruCJOaK5gcH51PkPLJKvKk9M96q1R5tdOkawqEpxGeAwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 385,
+      "data": "+A3kpNyKAFhcdSulTBHlDJYWvgVBo03p/F2CSAiMoWPyBZFnuAwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 417,
+      "key": "1j9p4giGW4asaQznY8AGGpdMP0is5HQ87Mgy7OPNdUQ="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 417,
+      "data": "+H+a6Ow3g1/f7bRVpXqH1Ogd9EfOZ7YOsdBP0FRFtr81GTl97gwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 401,
+      "data": "+HESf4lL5X8KPGnDObrBs0VaOo+VrYqFOw2fA4qIxyPSeFxxDAwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 433,
+      "key": "cL2XGksFXl0mE2shJweL0q+nWCbIafjC2/WrdgFKXvA="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 433,
+      "data": "+A01dZhAM+4366LWVPuSCrm7qgLxUvYhn9MkRAVJj00f2/xs1gwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 417,
+      "data": "+A0Lc15W00CvD5xKjBgBEp6cPS0VOSnPKSHdn36tz+CJPbB9NgwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 449,
+      "key": "AfnPETJUjUGSk0QyXN0ZBRVPuiQ+IrS05CRXOh84hQs="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 449,
+      "data": "+Kou7qDaVPrqhSUTrPlFy7y4Q9Po1+RlTTfBj4QnmBzZxTHfpwwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 433,
+      "data": "+EPQSHBhEFYyAtXFwBhTrhGwnsMzrSM01ABvEP6FiXZHw107MgwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 465,
+      "key": "JEBBxlcFGX7CaDUAluaAUCw+Ihkea8xs3sz8rXPvdls="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 465,
+      "data": "+K2SQQtUAyk+b+ZvM+T6ItelbSMpIRSqL/C0gPVXZC5BJYeIgwwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 449,
+      "data": "+NfdMsdodegoEZ1QHZxg/CVG3Rb1pK0VuwY8pGGfHipcNxBnQAwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 481,
+      "key": "IJJKZOefc/V8xOB8sGHKduo8MT992E6oExgyAH+tjQQ="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 481,
+      "data": "+PdsllhU48KjaJxBcpJEPSKfx1kYosdIUXMVWcKZxtKyokY5nAwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 465,
+      "data": "+JQfuTon9tfykPQaqbBXZ1HccEv+k0LCyhCdqOZmr6E+R/zoxwwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 497,
+      "key": "7zcbdAKJtTu0dSIh3OMkge5lIg582+0WN2OYtyZfPrk="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 497,
+      "data": "+MwUiH7OKTvuA1tVV68sEnckqZjtaXnmJC6x6LfG4/nJEi7wpwwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 481,
+      "data": "+Pvr/BOQo+JfDb0P5JkiA/A2ccJ50sjvPeX/LDHnAEHzYbn91gwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 513,
+      "key": "qOaTfeWoc8gqE6HI/MUwvoFnO8MWE3QAznh23J2sZpE="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 513,
+      "data": "+Ccl+cWxynz6ZirTH3KBH5tnG2NKXiVo7l0ua0j4JlHjdIRIrwwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 497,
+      "data": "+HSX0cI2wBS9D51vDChzxDtRyxoskmGYtF3toaDgrwaJL2bB+QwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 529,
+      "key": "84ljjHHABd0ESawy+QPTd0eMdbBuDn6arSTZKXUwDNI="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 529,
+      "data": "+ACFPAbORL3h9TsQugexOQkzQjrfA6XD2B/nIPI0YDkjp4vU5QwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 513,
+      "data": "+N1+0aCnpueE3nO1sKBncR4BBShPXkn6qaw/xy5GZA2WgOUURgwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 545,
+      "key": "fu9smb0C+dShxKNI2sewm23mNnqa19DvM76WV7ti4Qk="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 545,
+      "data": "+C2EULai7pED8OLohIASKk83lOH2wi4l+HH3mj35CZaYDAKrBgwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 529,
+      "data": "+O3ABsIj+oGaOiJExL5SCOi879eZGslSadaLIW5ohQOYLOE1nwwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 561,
+      "key": "C1FdILcc5qmwHfdxJRpfSyBB0+KNwcqFXScsmBBYC+w="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 561,
+      "data": "+MnVwQ5S4w9tvLo838ZdWn9+/EJTbEwXC7lkrWlpnS64VjBNRAwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 545,
+      "data": "+IJNEyp3Tk37ACpe08HIbMPOCGBg5YblkHb+oWT98d5crODeMwwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 577,
+      "key": "EtTxo8AfBbH1kC3cJAX2uojkovUbRJF9uuQ8S5LXQkI="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 577,
+      "data": "+GUA62Y5SnDm+ULckDQJR1PMZtJdCs9pIpq5BwkIL7MBozrQRAwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 561,
+      "data": "+Phi4UDVHTijRAKVNhVystKb5/laiKAUZF6xJOk03nFe4z9l/QwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 593,
+      "key": "inwTwTouku9gNxgmUkjb5gIAI15AxQBziiQrKEomOEc="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 593,
+      "data": "+P9tFq50YD2Jn9XNmmOwRlFTS+R1jncK6KDUjH5zq9FE+IRevwwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 577,
+      "data": "+NZRSVovy+CThztk2lkEtS2iQTcVjLTucWbwbmzaCEv7zL3rYQwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 609,
+      "key": "U6BgGEvh4EDGy0K+3xZwkta1aLTJ6hUqPFzOWT21gvs="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 609,
+      "data": "+N11SEPAuDI1g3Vamb2eZNaBOUhYqPt2Pq6z2dvWnC6XNWLDEQwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 593,
+      "data": "+GE8FGZQZS3H9CJzlgqaH9GsXTBbY0YYNWZ85LwQkxGgNYYzuwwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 625,
+      "key": "G/mdfUpiMmAhknscUj+t6O/0g+4FEDlH0TfSbCzY9yY="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 625,
+      "data": "+JJs0Vngqdu+pGknAA4vwI6UQgR0Zw8vbF0P7yoTH8lYouItxwwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 609,
+      "data": "+F2r5rdzUZ9yiW/zNCoYLS0N5xGzZncNgoab0hbvHNeH04SQIwwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 641,
+      "key": "ZP+YNXk2EoCGQEHltH2o8FQ5ptVYCw2hQg+TGMpA/vI="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 641,
+      "data": "+GpQ5lET9R6TovUgRJ+zShtkIoqrKuuglCWa2QxtKbThIeuBigwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 625,
+      "data": "+PzIIZj8N9+D8eMtmufXgTAgjKPQXke3iXlVH8lMuAs/C2bKgwwB"
+     },
+     "opens": false
+    }
+   ]
+  },
+  {
+   "name": "3. reordered keys to p2p: the last two delivered in reverse",
+   "receiver": "p2p",
+   "steps": [
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 1,
+      "key": "Ob4BCsarU6BnYzavyCM+LkjOy3907bWQDlatDoh+oPk="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 2,
+      "key": "oft2eP2m6sB7HKhaj+ZMt10f2egqfHSU7wo6or7afiA="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 3,
+      "key": "aCT53xBwJM770TMyAqcFZOjwRQBHb86kGoVgxwzQGbc="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 4,
+      "key": "DNLHeqv+HOSJHQB1l9TruGltdie0/EB6s/3+0/vHhZE="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 5,
+      "key": "RDl7xcQeAq7+w244MsTWInVMV6nPrA9mLRKKEixMDlI="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 6,
+      "key": "E0LBWwJTxObszel6I5RKjneU2VD6XAAo9OYW/V5z+fs="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 7,
+      "key": "5gMwta8yhdaI1ehjUeYFtu70LBTEdW+37nL2BJFClZg="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 8,
+      "key": "UhMLe3diFj44Rr5G8yQEKLquABsZQv6IY7Y7l5Bmh3A="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 9,
+      "key": "2LWQ1sewneqztpzj8d6URwplbe3R9dI9mBKhm79hYfA="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 10,
+      "key": "9HZqBwA4FSMeTrDIvfGISB6gunKmYdnlHVuz0/7+gT8="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 11,
+      "key": "6YC8DHeGWeO8S4O0Q3gHwSDnpBhrLSBmAQKLV3LkygQ="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 12,
+      "key": "nTKK8WusXzUidx+2mSpZ7Rfy//kqyf1pZIXgWlmJ/t8="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 13,
+      "key": "cgBn03udMSGL7AeVO+SwX6VIvqQ94LnA75AwST6CcsI="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 14,
+      "key": "fI0BnArl75uzAuugyPKUoRaOgjYdnjtNqcC/LUBK8KA="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 15,
+      "key": "TFoEbaFgK90GAs5BTFz+dml+Gxn+SRv2VkI2DjdvgGI="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 16,
+      "key": "cHDywUy0XCY6pWoUqtzDT/uTKEo4Xa9xIcF1O9mxGCU="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 17,
+      "key": "tYUo0KdyXSpuKJ/4Q6I1nkh57D5RnYsqEZFQtp5X97I="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 18,
+      "key": "PUqC2cBuC4/hDmWPT3+S6WMoI4RPYInKVhDex6u7Ss4="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 19,
+      "key": "QtqZh+DxQY/6mSyXRQwmWBUy4M6uiHgwGUHVVTf2KpY="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 20,
+      "key": "I4kqK6FTUC4ncy4/supXgHMN6h11LnWHzzuaqOHt+UQ="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 21,
+      "key": "C3UvGDGkQCOh5ZiLQMbfzc+yGkW0qFUXHEbk1oJ+boA="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 22,
+      "key": "oHlftzTGOy8Nt+H/NmpmgO/+hEfVaHUvDb+L+zpWgIQ="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 23,
+      "key": "vQQVlWsNl1fbSF0qDcb6maznPuAKr8lkJk2CO/M93sM="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 24,
+      "key": "eMKKqlktMmAOwqP+NHPRHVvJ1I7BcTigSywwlc0JY3w="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 25,
+      "key": "NhB0F2UlL85kDLz/Q/3Y1ERXeVwUL/etOLFlwPX4hJY="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 26,
+      "key": "MCo5bKRO0avIRmb9k1lIq4YwCUANm8X2DDuAYaUpAGs="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 27,
+      "key": "ggOLmIypOnRWhG/WUqChK1EOhIHpubJS1L/Rsz4WA/4="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 28,
+      "key": "sWup94pyuG8H7yylkKgEMX2lv39KpprmDNAR8ckqzgs="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 29,
+      "key": "YctAH0X7WkMK3mBG58rq25UQa4/NaDYCAj2MqdZEB8U="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 30,
+      "key": "6Gzoe7gkE3a5LlI4z8HV+3t1DovjW99Ih3aLaHkix4Y="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 31,
+      "key": "R8T1CiN5i9uaOaWr/EbCTd+8D+t4hFzg3XgWHp5DFHE="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 32,
+      "key": "oZng1pLOrgiH/1fyTnD8InnyZQc9w3juzGLvKbH9t98="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 33,
+      "key": "xCfMWD5satTP18qXwx9DjmOY7CwiuOXY2YLMxzA1We0="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 34,
+      "key": "TfWvIJmIWcZ8XjT1pW+iqv9Q7HSZ6jWgCkck7GwDa38="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 35,
+      "key": "DJAs+Dh7Sbka0ZXkzGcN7wqXwwh133hj9m/nsb7xVW8="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 36,
+      "key": "IugzaL+FaulpaUcqceoNfe1D+lqY81T9nWAFz3RkSyg="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 37,
+      "key": "zQnvbJiKUrBPs9FRgS8IWowsq7WIfu7UoS+T26ZQxdM="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 38,
+      "key": "s7ka1jd6pyK7WuaLRTvorJV+/X2SvpeTitGQVk5m3Vk="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 40,
+      "key": "pExBWZQCwqwa6m0Uobp+SR3fvaI/gZEotaDWLDOZyaQ="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 39,
+      "key": "u4uyHkvDWL4u3bkaCWq4tJjKnw3RnsM++MaEC0m+s4c="
+     },
+     "installed": false
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 40,
+      "data": "+L8Ek5+4z5KcPZs2G5caOESFA4tCVjaYJWNj38TD3Yz5L6BunwwI"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 39,
+      "data": "+EqJqXA1yAYXxeAKLqprmXcNt5oJqaYw7QkrDc8erdjx28iRugwH"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 1,
+      "key": "nebxA7AKuY/HxA0k8bjeTfkUPa2q3kBinG+zynEjZws="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 17,
+      "key": "ZaO7WMnTR2CqHuW26YXAzIVDKXoMfka2C3jRC6MTNcc="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 33,
+      "key": "xvCqvlb98cLBxY+kHs1jo9HGC0HLPdOfGtxISn5pqjI="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 49,
+      "key": "nWr1t21L9vRctBVjDDIiE4xH0cxfAuzQzKjVuu73edQ="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 65,
+      "key": "5j81e5J59GMSL20nFFGg42S3NW4GU2oYG9whVRX+AOw="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 81,
+      "key": "Fgfx4+w9g6c92nnGjGVSZLnq9YJ0S9NvCX/wgC9r2kQ="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 97,
+      "key": "+Y+lPVTFJrzRohlgVG9oJurMnqdAmBd2tfPWEaSlh1Q="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 113,
+      "key": "d8pwCokqxf7ERPS3oF+pyMiDFTCcq+pR3abjzJkEdWo="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 129,
+      "key": "SaPDror6oeA1i3fb1Q5FHyG60FW6Sa/9u+Bk/LzuX2Y="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 145,
+      "key": "DSZvMid6OX6Jsywn81LoTBzr3VbeMRFAM5/QPX/X3V8="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 161,
+      "key": "JMY0P1sh0HfdPCmkY5qdgUcBAnYFarHOXibAobIhMoY="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 177,
+      "key": "R37OY4rh0lhu0a6rf74mWwcZKVVA6kzkSZpCcOTp+a0="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 193,
+      "key": "UN5xWVdK5EDF7XMFCkAdJn+dHlu8vg1EQh16iZuFQVA="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 209,
+      "key": "XFiKPJyQ5PhHZNP0+LFKzaoyW/7QAd7LJgGA49ocwz8="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 225,
+      "key": "axNdjTOmtYvW5hNCsm4tNO74e09oop2wzkb+9fSLuXA="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 241,
+      "key": "fLJORY2cE3Um5Ryu/5aZNQCtaMPJOw+CXfrvE9K7gSk="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 257,
+      "key": "3FeeCccplw2bDTDoAR6Ub8Cd293r6BPvqK+Ygrv8nwQ="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 273,
+      "key": "tuci+tYi6DqsE7M1m6gi7BUMaFJa0poQ9NLoKdkt3LM="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 289,
+      "key": "mj4yRvKL8jDgdDw6XfCKOynlMqDIVLIVltkN1vgjrNc="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 305,
+      "key": "kb4fQngPB+0q3obKRLFPIfTHljSCp9oQJMkDPnmyiEI="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 321,
+      "key": "DU3JEJVtq7oa/BdsnYY58bsZO0+1dlPNHACjzEDRbnY="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 337,
+      "key": "5aob0LBC98/O7a97nrsyTKm3WU/owVpjtEwSK11Cgqg="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 353,
+      "key": "nMeN/IAjJuLjxCFyI2U60MTdudGVK43xkgs7WwFZTfo="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 369,
+      "key": "oDzOqH6vXFVoyhKgqq5JrdceFikWZf2do07HGmdfsDE="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 385,
+      "key": "yJ8hTt3BgjBVjMTh5umfQ73VouNJ5OyziTJDgdO2bnc="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 401,
+      "key": "TB4OPtjhAMygyuy8FTRu5q9kX5dWJJ68QYDPKMnT+pE="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 417,
+      "key": "1j9p4giGW4asaQznY8AGGpdMP0is5HQ87Mgy7OPNdUQ="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 433,
+      "key": "cL2XGksFXl0mE2shJweL0q+nWCbIafjC2/WrdgFKXvA="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 449,
+      "key": "AfnPETJUjUGSk0QyXN0ZBRVPuiQ+IrS05CRXOh84hQs="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 465,
+      "key": "JEBBxlcFGX7CaDUAluaAUCw+Ihkea8xs3sz8rXPvdls="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 481,
+      "key": "IJJKZOefc/V8xOB8sGHKduo8MT992E6oExgyAH+tjQQ="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 497,
+      "key": "7zcbdAKJtTu0dSIh3OMkge5lIg582+0WN2OYtyZfPrk="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 513,
+      "key": "qOaTfeWoc8gqE6HI/MUwvoFnO8MWE3QAznh23J2sZpE="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 529,
+      "key": "84ljjHHABd0ESawy+QPTd0eMdbBuDn6arSTZKXUwDNI="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 545,
+      "key": "fu9smb0C+dShxKNI2sewm23mNnqa19DvM76WV7ti4Qk="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 561,
+      "key": "C1FdILcc5qmwHfdxJRpfSyBB0+KNwcqFXScsmBBYC+w="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 577,
+      "key": "EtTxo8AfBbH1kC3cJAX2uojkovUbRJF9uuQ8S5LXQkI="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 593,
+      "key": "inwTwTouku9gNxgmUkjb5gIAI15AxQBziiQrKEomOEc="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 625,
+      "key": "G/mdfUpiMmAhknscUj+t6O/0g+4FEDlH0TfSbCzY9yY="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 609,
+      "key": "U6BgGEvh4EDGy0K+3xZwkta1aLTJ6hUqPFzOWT21gvs="
+     },
+     "installed": false
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 625,
+      "data": "+NvFKJzyjsEgPcJUOKFyCHg6MFvo+E1WZIWjZ7qmqMGRpLBnjAwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 609,
+      "data": "+C1c9AjoTwcRjhrGkIjlYS2KBwNKaME4DVb+fCbO+Yyr6aoAgAwB"
+     },
+     "opens": false
+    }
+   ]
+  },
+  {
+   "name": "4. five frames reordered across a switch, to p2p",
+   "receiver": "p2p",
+   "steps": [
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 7,
+      "key": "5gMwta8yhdaI1ehjUeYFtu70LBTEdW+37nL2BJFClZg="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 8,
+      "key": "UhMLe3diFj44Rr5G8yQEKLquABsZQv6IY7Y7l5Bmh3A="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 7,
+      "data": "+DsLU3YlYtzOJypV5/wdm2b3FTyi1BrI8E7oyFXdDVLpmtPIXwwH"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 7,
+      "data": "+C09P1x8lopX/Zhsk68CsRMEUsmkrHQwfHPliCcYlogQgO2j/gwH"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 7,
+      "data": "+KlSXMxavgthY9HUT8H9OmtYWA8LL1WgegvA/5KCaLEoM8rVkQwH"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 7,
+      "data": "+AZHTiDT1xJtUAK5ckDZu1d+/A0pwG2IZtQuTO8/8x7/G5/K+QwH"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 7,
+      "data": "+OFN7d4gDquC/xrJsuRGfFhhHPDrkwlODPH5LbOewFGFg7Z25QwH"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 17,
+      "key": "ZaO7WMnTR2CqHuW26YXAzIVDKXoMfka2C3jRC6MTNcc="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 33,
+      "key": "xvCqvlb98cLBxY+kHs1jo9HGC0HLPdOfGtxISn5pqjI="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 17,
+      "data": "+CmnBg6o1pf412jy/90yxkdgot6Z5ePYgn+dsWBv0ro9aLyIEQwB"
+     },
+     "opens": false
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 17,
+      "data": "+KitEVEZLnMXbCidYaJhHz4xGI5tvH4CWyCmjjGTLHqD6z9RnQwB"
+     },
+     "opens": false
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 17,
+      "data": "+IJb64TbLtinUFQQBn4XnL5LATvXn81BayGMBC37Dvn2uPoGjgwB"
+     },
+     "opens": false
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 17,
+      "data": "+KE3Bh/jhfIK9os5jStwsccQYQH2OoJ4WfMIRvDn4wwJXSIz+AwB"
+     },
+     "opens": false
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 17,
+      "data": "+Dvc+luacpVAvN9JIa6S9HvJ533l7QtymNzC0o7lRjSWeAF5vwwB"
+     },
+     "opens": false
+    }
+   ]
+  },
+  {
+   "name": "5. wraparound: an old sender through slots 15, 0, 1 beside a new sender in slot 1, to p2p",
+   "receiver": "p2p",
+   "steps": [
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 17,
+      "key": "ZaO7WMnTR2CqHuW26YXAzIVDKXoMfka2C3jRC6MTNcc="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 15,
+      "key": "TFoEbaFgK90GAs5BTFz+dml+Gxn+SRv2VkI2DjdvgGI="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 15,
+      "data": "+KJwEFyVGKYh9ZKm6OhUJS8Z9V+WlNQToB1zogTXi+k6Zy67PwwP"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 17,
+      "data": "+BUKp+bwnshH1bt3HtMNmrD/wlIeZfknWQEjJ+C8Khc92Fr8UQwB"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 16,
+      "key": "cHDywUy0XCY6pWoUqtzDT/uTKEo4Xa9xIcF1O9mxGCU="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 16,
+      "data": "+HLQ6EXVZpV4QbgF8zc8a7qyzxmnMaBzCYHz8xKubqUfyOsnVgwA"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 17,
+      "data": "+Oj2bPinTx4UzUGNONSyz8y9xLhrJ7Ye2vO5cTb7B0RltUBVOAwB"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 17,
+      "key": "tYUo0KdyXSpuKJ/4Q6I1nkh57D5RnYsqEZFQtp5X97I="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 17,
+      "data": "+I2FMflLG51ZNR2+9cNRjCV26Rnme5SR6Hqo6cXjg5/40A3GEQwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 17,
+      "data": "+CmnBg6o1pf412jy/90yxkdgot6Z5ePYgn+dsWBv0ro9aLyIEQwB"
+     },
+     "opens": true
+    }
+   ]
+  },
+  {
+   "name": "1. old sender (+1) to sfu: generations 1-40, slot wraps twice",
+   "receiver": "sfu",
+   "steps": [
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 1,
+      "key": "Ob4BCsarU6BnYzavyCM+LkjOy3907bWQDlatDoh+oPk="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 1,
+      "data": "+Jp/96PdknNPLzP1jTwvw4u2LMAPtLb35SnTK9aAC7BnoSihyAwB"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 2,
+      "key": "oft2eP2m6sB7HKhaj+ZMt10f2egqfHSU7wo6or7afiA="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 2,
+      "data": "+JELV3QHgEBBCLJkH7CFseZ+yHJf79W7ycz0mv9dwnuxCxKWhAwC"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 1,
+      "data": "+CGzqy1XxmFh+eu7gYFY0zdMQKh13UTztY9Pa6y+qIG0YRdPtwwB"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 3,
+      "key": "aCT53xBwJM770TMyAqcFZOjwRQBHb86kGoVgxwzQGbc="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 3,
+      "data": "+FctwleAbB3SRxaL2WdQW2t6x6a69nFpM7jrrmLC6DgxPxA2uAwD"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 2,
+      "data": "+ECpq8MTfRdyDrwU714BiKZgjTM2rKjs6/y09ssC20GjT6/M+gwC"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 4,
+      "key": "DNLHeqv+HOSJHQB1l9TruGltdie0/EB6s/3+0/vHhZE="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 4,
+      "data": "+NGBhZQNPfIS1rxhs0Hec2h/EkHqW1fzOtDXaomLI4R1lCzAWAwE"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 3,
+      "data": "+BAOprA4xsphPPe/jziIPVzNRQEG9N51LOK2fzxVVsxDBzb0AQwD"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 5,
+      "key": "RDl7xcQeAq7+w244MsTWInVMV6nPrA9mLRKKEixMDlI="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 5,
+      "data": "+CqJlC8bpb2+ESRwIvaCDZZr8/2oaHRZOvqHNetdRyMSdatF/QwF"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 4,
+      "data": "+F8cnpCtw79HejRzx9SD7a2FlwdtAQYv0AuJTiEK7MV+bOvfawwE"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 6,
+      "key": "E0LBWwJTxObszel6I5RKjneU2VD6XAAo9OYW/V5z+fs="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 6,
+      "data": "+NIWO29wp0IIw2BPPfAfkbHXDdYUSirzClL6gly1NSm4LtTGugwG"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 5,
+      "data": "+MxsFiauAWqegUsn/CadghHUhOfl1oaDYoMXCYPEH1YXMyrQpwwF"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 7,
+      "key": "5gMwta8yhdaI1ehjUeYFtu70LBTEdW+37nL2BJFClZg="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 7,
+      "data": "+AOuITxP1SS8qsf9YtMpt9eH4YnyDcrG0IYfb08PQte685AV2wwH"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 6,
+      "data": "+Cuo5G+i8zhHi8j+NVbVJ+FHpk2Dci6+grXbtQ1jwN8BejwzQAwG"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 8,
+      "key": "UhMLe3diFj44Rr5G8yQEKLquABsZQv6IY7Y7l5Bmh3A="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 8,
+      "data": "+PGfM+9XZRiGjVEY4uWQzyFiYuTQDu7byIG+/XiWrzWxY+TUlwwI"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 7,
+      "data": "+JA6bB6R5MlMLVEpwMMh7y8efUIzDjOD1c1HnSZBDkwzi/dsSgwH"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 9,
+      "key": "2LWQ1sewneqztpzj8d6URwplbe3R9dI9mBKhm79hYfA="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 9,
+      "data": "+JFdEb3lKHSBAIlyQ2DdTxEjjSxzZ0VpVG9G3TTM8hZzbJCHhQwJ"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 8,
+      "data": "+AHQ4JSj0B6M4HmOF+dTDfVhYIPJNacIwfo/j4naVLKRITWzcAwI"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 10,
+      "key": "9HZqBwA4FSMeTrDIvfGISB6gunKmYdnlHVuz0/7+gT8="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 10,
+      "data": "+FK/dF2NPUjWxWxnjvB8geVzy5cQY0II7BIWMQ3aigs15gjVNAwK"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 9,
+      "data": "+FIlv+AtducNsPSq62r2cpdmyOWrK2v07+NZEFy4gz+VDWPtCAwJ"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 11,
+      "key": "6YC8DHeGWeO8S4O0Q3gHwSDnpBhrLSBmAQKLV3LkygQ="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 11,
+      "data": "+A76KLwT7ZS+iJhRNjcChOB+RNfMJFz7Nw7iICIWTQGF/+GoWAwL"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 10,
+      "data": "+O2RAEQ44vDqqSqXwl/mhvnGvsQlSXWlxDeTqyx8r+i6M/lQGAwK"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 12,
+      "key": "nTKK8WusXzUidx+2mSpZ7Rfy//kqyf1pZIXgWlmJ/t8="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 12,
+      "data": "+Ankj3qmrXNcdU+jyPqbM8LjVa0n6mM8NOu/4aXmgFBxayEkDwwM"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 11,
+      "data": "+BRbSkqWsbIPzRqoXp/O5PiDN8ABiL8Rfu7uK+P0+UuIBqxjYwwL"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 13,
+      "key": "cgBn03udMSGL7AeVO+SwX6VIvqQ94LnA75AwST6CcsI="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 13,
+      "data": "+DgSZ8lBFz05IAwS6NtAvFkYogn8g3m0rz5rNrsploai/LGhZwwN"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 12,
+      "data": "+OuRJXuUu8iTBUDIR2MYkGLc3urjm5AQm6j13b6sMwiogW3WSgwM"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 14,
+      "key": "fI0BnArl75uzAuugyPKUoRaOgjYdnjtNqcC/LUBK8KA="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 14,
+      "data": "+Nm9EN7jdygX8v/kwVbiVsHekTrYvryBl7Eo7BuXm74AcsFIAQwO"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 13,
+      "data": "+Fm7K2uvhx/sKCKK7NGfIwY/ajM/gPjj2p6OaE9HfVpw9shjLQwN"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 15,
+      "key": "TFoEbaFgK90GAs5BTFz+dml+Gxn+SRv2VkI2DjdvgGI="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 15,
+      "data": "+BNRxsnJTVWW3U0xm5gs/+6Id39iY6aPPonhdnMMRajPyaA17AwP"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 14,
+      "data": "+F3wDbWbYEfof5yyHpYMt/lCSPYdPPdRRi62KwrrxyeI0gZrKAwO"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 16,
+      "key": "cHDywUy0XCY6pWoUqtzDT/uTKEo4Xa9xIcF1O9mxGCU="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 16,
+      "data": "+MmJAdmAECfMfzE31B/oB3N5iYQJ2LH3S2eAao4Fvubbyxqo1AwA"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 15,
+      "data": "+EvFcVDR2DwhIrNgkFpce3agkmWvJ6dmW1Ep5tyTlL5Du9lWHgwP"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 17,
+      "key": "tYUo0KdyXSpuKJ/4Q6I1nkh57D5RnYsqEZFQtp5X97I="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 17,
+      "data": "+I40ccVGaJY3xvtAeL1NKMIdsbi9eGeuyvkPoAqDoo2RU3wFxAwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 16,
+      "data": "+ATEYip6GNAvLwsITTR4Ky0DZC9o7qBzujSRTptr9CUbG/cn2QwA"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 18,
+      "key": "PUqC2cBuC4/hDmWPT3+S6WMoI4RPYInKVhDex6u7Ss4="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 18,
+      "data": "+CFrsYl7oMA4c+dZ1g+vFwKMiFyuj0r4c89VNPDk5T9Ao6pdUwwC"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 17,
+      "data": "+P6A6u1V13lNoqVoydsRnnqTb6+Dj2K5hlOtE3mvkR2B5yuU3QwB"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 19,
+      "key": "QtqZh+DxQY/6mSyXRQwmWBUy4M6uiHgwGUHVVTf2KpY="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 19,
+      "data": "+N30JARzQVkSrhPHWE9gWmsagLA1B5ifCkkqiROkQh6YKSD+NQwD"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 18,
+      "data": "+JuBFJZie4MXcGY7M+Qh0sjKfwTCSPuxZWgoma2Bpvcraz/vzgwC"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 20,
+      "key": "I4kqK6FTUC4ncy4/supXgHMN6h11LnWHzzuaqOHt+UQ="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 20,
+      "data": "+B5Hm/Mto5G8xrSZq70U4R61Vz9GPDzLAQTQvRCCuW2s+6KAUAwE"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 19,
+      "data": "+D0s72LCULp48zIHAdjix61Me5odUtVT9qaMlUJnxI1w2CdDAgwD"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 21,
+      "key": "C3UvGDGkQCOh5ZiLQMbfzc+yGkW0qFUXHEbk1oJ+boA="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 21,
+      "data": "+K2G1wBKZN2yMW+8H252GOulD5XTNeIcCP4a9CamtYvDaZmYtwwF"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 20,
+      "data": "+JY7g7IGDoek7hRKPdcG40UW2FpBydksLxRSky7mkuPbBtdSsAwE"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 22,
+      "key": "oHlftzTGOy8Nt+H/NmpmgO/+hEfVaHUvDb+L+zpWgIQ="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 22,
+      "data": "+PwyONc7eD16dP+8Iag+GzQmb5SLsk6zpo2qPakiOZlLz7DXaQwG"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 21,
+      "data": "+Gr8KAMyIIx6Si7ax/acx2eWsugM/L7hL0QPI79Jnw/oKXNrNAwF"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 23,
+      "key": "vQQVlWsNl1fbSF0qDcb6maznPuAKr8lkJk2CO/M93sM="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 23,
+      "data": "+CL3tIIIEehVwzFc5zodB3xIDlblkG8TmsTWIWSbs5dd7CjefQwH"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 22,
+      "data": "+NgO7U+jis4+sDQUDpk54gkbjOqJSP7QCrgQowrQeUwLSnIhHwwG"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 24,
+      "key": "eMKKqlktMmAOwqP+NHPRHVvJ1I7BcTigSywwlc0JY3w="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 24,
+      "data": "+C+Yu9lrUpin84U9JY4TA2U5beRaEUi9dbR6J1TVuGfPrPdb2wwI"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 23,
+      "data": "+OSbyocBrq1M3ooiLvapCAagHfyQQyiAXPtU+14YFtdVkyxbMQwH"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 25,
+      "key": "NhB0F2UlL85kDLz/Q/3Y1ERXeVwUL/etOLFlwPX4hJY="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 25,
+      "data": "+NWx8gYyLBx4I8W0UO2tTkxXZWuVw97fWMAbXLOUNcLhmE40BAwJ"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 24,
+      "data": "+MBr1hK9lZ0TF6IgxKgVl2HvHrKjCo0f6YVwIFliFQIIaFdbMgwI"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 26,
+      "key": "MCo5bKRO0avIRmb9k1lIq4YwCUANm8X2DDuAYaUpAGs="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 26,
+      "data": "+D+TbtxVY7CUVyUKbUdkYgaGWBvaDFRhAZ6XCPDda4TV2GsjIgwK"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 25,
+      "data": "+Ktb+vRexZfHjp3PJOLTSi8JD5xv/8rpN3APcFGoyaUvSF4mIAwJ"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 27,
+      "key": "ggOLmIypOnRWhG/WUqChK1EOhIHpubJS1L/Rsz4WA/4="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 27,
+      "data": "+BpGNN2l3iN2gnlAq+5yVMDM1FDtVSYB2K0x4K4HI7vcQrMcJQwL"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 26,
+      "data": "+JNFR43vmekhvbIohGARxwNgHi3+5co7DVoexGNvdQLM5saTzQwK"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 28,
+      "key": "sWup94pyuG8H7yylkKgEMX2lv39KpprmDNAR8ckqzgs="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 28,
+      "data": "+DAW/JqNRwbxq9sRhC0ahRSMO9V1MQs7wz66Kzw/xiiKKKIY6wwM"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 27,
+      "data": "+IzZZzprrnhLPrOHYkDKa5iU2k8h/LfNITxFbLsz6r2wTonTBwwL"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 29,
+      "key": "YctAH0X7WkMK3mBG58rq25UQa4/NaDYCAj2MqdZEB8U="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 29,
+      "data": "+LwK+sHTlnIMKTF12ReS+8FRqSm1saMsXbeL/+LfrQG8Ai+RGwwN"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 28,
+      "data": "+MDkUFvFBJS5Eh3ReOV0w+5exeI25UIDM7fN8qaK6SlYXOxasQwM"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 30,
+      "key": "6Gzoe7gkE3a5LlI4z8HV+3t1DovjW99Ih3aLaHkix4Y="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 30,
+      "data": "+OClLX+vxbEXkJtEvInOA2z6YdrgUjDCKbQjwSgW16LkB+p2lgwO"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 29,
+      "data": "+E33ySyW6f0aQZ23hSIO55wJFjRNU0gYCRuPnWEiCmIazfOPkgwN"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 31,
+      "key": "R8T1CiN5i9uaOaWr/EbCTd+8D+t4hFzg3XgWHp5DFHE="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 31,
+      "data": "+GZ70rsT5lN/JFMUcJnBz25AOO2a6xR2adVJMgnzhc3Z9tfaPAwP"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 30,
+      "data": "+C+Ao/GQyH7kjzYR3LskmJZWV4C8NVg52uHPoXe4vyaJOxbxUQwO"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 32,
+      "key": "oZng1pLOrgiH/1fyTnD8InnyZQc9w3juzGLvKbH9t98="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 32,
+      "data": "+Le+6NO3DBd25uBJHTOQKLdzJHYw/w4c7qS5ObQW3H1ji/8dGQwA"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 31,
+      "data": "+Bvq2cMODly+UuK+tbZUTrj12dQpNICQKlYbozycFIUBye1aPwwP"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 33,
+      "key": "xCfMWD5satTP18qXwx9DjmOY7CwiuOXY2YLMxzA1We0="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 33,
+      "data": "+CxYm+9n0Yq9HPyJobBEowZDfRYSvBXSK2QJqBVTEp4wRoDJ2QwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 32,
+      "data": "+MDEt045RotEDT80dgnVOLKNqTo1y4X3e8JXje8Le07i/uAhEQwA"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 34,
+      "key": "TfWvIJmIWcZ8XjT1pW+iqv9Q7HSZ6jWgCkck7GwDa38="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 34,
+      "data": "+NQNFCukGrQNMEMFhjxO6Kune9j3vu21tj4Sqm6pcTCdg+TgqQwC"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 33,
+      "data": "+L19p10cShGworAfoa/6Rr8CbJE+6VbIW0Iz37DDWgNRjVccWwwB"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 35,
+      "key": "DJAs+Dh7Sbka0ZXkzGcN7wqXwwh133hj9m/nsb7xVW8="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 35,
+      "data": "+ClozvcDNyg9rQhM4ZO+hSrjn+hydTJNG1aMLM5kgaLCYpDcWQwD"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 34,
+      "data": "+IsuTMIlbnnuM88JdCoQtt3P7VcMJJtOwY4+IWxVh4mwg8pSUgwC"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 36,
+      "key": "IugzaL+FaulpaUcqceoNfe1D+lqY81T9nWAFz3RkSyg="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 36,
+      "data": "+GGTj07vyzumcOU2UF3yeP1qw8Fw45DV0UUw9JBIe3Nu9D3VVgwE"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 35,
+      "data": "+LCSG7RxAP7Nhi0b225TKuZUAZ35i7Yg0rkWX9kbOB3G4GPOBQwD"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 37,
+      "key": "zQnvbJiKUrBPs9FRgS8IWowsq7WIfu7UoS+T26ZQxdM="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 37,
+      "data": "+MGTsmcVjkEtnjC9XQrvqGH+BnfUXwty9kN0a7/QX9ZqhySqsAwF"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 36,
+      "data": "+M95Nc1eiPq2N0Fuer9Xt7y6ts4oziLNQJnib/rSb9kEvAZs/wwE"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 38,
+      "key": "s7ka1jd6pyK7WuaLRTvorJV+/X2SvpeTitGQVk5m3Vk="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 38,
+      "data": "+H5jV4F5vkV0jLyCfJ0LQKnfHYzluYjxLsPyiJxHBPHez0hVQAwG"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 37,
+      "data": "+MjiKVWMVGkhsg3H18IB5+Et/uOCIVQgNVMfqPFVHH3sG/c7IAwF"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 39,
+      "key": "u4uyHkvDWL4u3bkaCWq4tJjKnw3RnsM++MaEC0m+s4c="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 39,
+      "data": "+MrbqoBUsH8IJSxHKNrg2SANx0bXxzvKTG8Z3grNBkf+Qz3VNQwH"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 38,
+      "data": "+OpxBHocbuMsIJcau8MEZ//pzZs+2HE7FFjNPJtx7Pqp6GsA4AwG"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 40,
+      "key": "pExBWZQCwqwa6m0Uobp+SR3fvaI/gZEotaDWLDOZyaQ="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 40,
+      "data": "+HZbwBSMDELFLwZUVVDshr3ieu3tj9mCeBvUgpOPIEhPWCPVxQwI"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 39,
+      "data": "+MeGjEwouuAXqjv5fyGAX0T7GgXiNxkK+BYZWQrC68t4Z0PT5gwH"
+     },
+     "opens": true
+    }
+   ]
+  },
+  {
+   "name": "2. new sender (+16) to sfu: generations 1-641, always slot 1",
+   "receiver": "sfu",
+   "steps": [
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 1,
+      "key": "nebxA7AKuY/HxA0k8bjeTfkUPa2q3kBinG+zynEjZws="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 1,
+      "data": "+AvwXQXAx5yfaU1kJkF9FcqNReG+1QWv21RGNC19Mbx9lVLgegwB"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 17,
+      "key": "ZaO7WMnTR2CqHuW26YXAzIVDKXoMfka2C3jRC6MTNcc="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 17,
+      "data": "+BUKp+bwnshH1bt3HtMNmrD/wlIeZfknWQEjJ+C8Khc92Fr8UQwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 1,
+      "data": "+K6C/pbacPs1Xl8nW0BPQIe3pnY2qT9M5cCd5Bd+VlRUeUCy5QwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 33,
+      "key": "xvCqvlb98cLBxY+kHs1jo9HGC0HLPdOfGtxISn5pqjI="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 33,
+      "data": "+Ed9OH/5KVoimGk9ONhjZSeh4G+8lSCJOkhJVkxwM6U0B98BkAwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 17,
+      "data": "+L0mqmKmn7INrE2tAVH4jBJXT27cTCchvl31kmsklhNYW8cgKAwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 49,
+      "key": "nWr1t21L9vRctBVjDDIiE4xH0cxfAuzQzKjVuu73edQ="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 49,
+      "data": "+LD9GrxcwYPd8vDWQPzoKf4errTfOEL3QabU8yUsvZ89LdLM+gwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 33,
+      "data": "+AlBYMkenM/z8HW9/dZuYe69vCQKRMtEiG1B9LwnSsqvaEcshwwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 65,
+      "key": "5j81e5J59GMSL20nFFGg42S3NW4GU2oYG9whVRX+AOw="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 65,
+      "data": "+AwSeT8LbPgbmK1BO7Q6ESHpS0KkYRFBU9gPv2ItgN4vu+RNXgwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 49,
+      "data": "+C1KrSdU1shUfforJVCAAJh6PRx52chWvaBeXoT3z/moAiRuLgwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 81,
+      "key": "Fgfx4+w9g6c92nnGjGVSZLnq9YJ0S9NvCX/wgC9r2kQ="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 81,
+      "data": "+JSUUf1w8bjuwOP/c8LYnl4EClqYYe0HHnpEjI06To9Ip4dj+gwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 65,
+      "data": "+LpL8AondRHtKGNUQayPFSQpEk4j0p9rrwbvtl4ttWYY2FcdNQwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 97,
+      "key": "+Y+lPVTFJrzRohlgVG9oJurMnqdAmBd2tfPWEaSlh1Q="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 97,
+      "data": "+KOGKdqricdsqa/nY+/tHwJ0V6pslvDRG1pxzDabDQzZhWFTYwwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 81,
+      "data": "+OT4hbhtF3gwtzvQ/fjLpTNmXNCJ9TvE8+S9ZGm1eGgzemB/TQwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 113,
+      "key": "d8pwCokqxf7ERPS3oF+pyMiDFTCcq+pR3abjzJkEdWo="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 113,
+      "data": "+JEQ+PZu0m3hUWdFkIFbAh3xavrwWfYPmwPGIDubWdAutaLeTwwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 97,
+      "data": "+EBridG3p1og0fX/oUaDFyD/gsEC7dl0epygqU5mRm6BUc3XDwwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 129,
+      "key": "SaPDror6oeA1i3fb1Q5FHyG60FW6Sa/9u+Bk/LzuX2Y="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 129,
+      "data": "+PBONWS9Oe8Evvv9z5zXuL5Orgr8ve+jOMaAX/CCJ+jPqiwEwAwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 113,
+      "data": "+IfZrKMeq7HJDt/vUS7hPRwkbA/NDNaL4jQUnUx4F4D1BN9HEQwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 145,
+      "key": "DSZvMid6OX6Jsywn81LoTBzr3VbeMRFAM5/QPX/X3V8="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 145,
+      "data": "+DWc1CloZCqrC5qrmII+HQU901OhCYN8gPD39Dft6SRGgK/BzgwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 129,
+      "data": "+KHGDLhlL5POJJOaEYbq4rKpZswGZAiied3+hucsB8vzVyK0TgwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 161,
+      "key": "JMY0P1sh0HfdPCmkY5qdgUcBAnYFarHOXibAobIhMoY="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 161,
+      "data": "+CseKhn07dCRUdG3aj8HDnboyqUFHQhJW4W1VcjRqE4ZKc3D3QwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 145,
+      "data": "+LrqfMsFH0m+aGeE+alApR9uU5atPJI8v4nYEPmmD0qJEV8oNAwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 177,
+      "key": "R37OY4rh0lhu0a6rf74mWwcZKVVA6kzkSZpCcOTp+a0="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 177,
+      "data": "+GhKsgfryWOYoqd1AWVGOmLODA62VvZUOjI1aa4kTIn26o/WHQwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 161,
+      "data": "+H4A4RfxBaVkYNr2d28bGM12V4q6gZstAqgTXXjMfYAryyljEQwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 193,
+      "key": "UN5xWVdK5EDF7XMFCkAdJn+dHlu8vg1EQh16iZuFQVA="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 193,
+      "data": "+OOpt1WUYX/OcQOM/iTuoD0iC6C3xU4tsy+bYZMaYdjnZ5AaTwwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 177,
+      "data": "+OCTmbtcMJyWw39Tl8s+UjhLD9D7NUfPVaoWUEq3GQsO1Mwa7AwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 209,
+      "key": "XFiKPJyQ5PhHZNP0+LFKzaoyW/7QAd7LJgGA49ocwz8="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 209,
+      "data": "+CSrD6GOupMGs+qWKN67x4kmTUn8ku/ge9L9RB5xvhYsM247nQwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 193,
+      "data": "+E9iuBJK8WQHzVpjH9tZJYIgGLRv+5Vze6/SH/djd2e9EAEsWgwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 225,
+      "key": "axNdjTOmtYvW5hNCsm4tNO74e09oop2wzkb+9fSLuXA="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 225,
+      "data": "+G6Ai59q6F/AoGhhpuGxpP1haqSeZtiKW6I/kTG/7nJM91kKXwwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 209,
+      "data": "+CYApdwMXej8eqC8QS8bl3yzYtlpOqBiimpGhjjYglJIHPD55gwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 241,
+      "key": "fLJORY2cE3Um5Ryu/5aZNQCtaMPJOw+CXfrvE9K7gSk="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 241,
+      "data": "+HOX/I4KwmH2Jd3i1aEVYNOAY9B8gsIMxh5DrEjFD/W+2dMKJQwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 225,
+      "data": "+HIjZB1z5S+jAq3OXeODSrmlQhOGry5zVe+GO5+p8UA771tQpAwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 257,
+      "key": "3FeeCccplw2bDTDoAR6Ub8Cd293r6BPvqK+Ygrv8nwQ="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 257,
+      "data": "+M01ANKv0mMYEaMz8yHVYSjwa3Bs234UFXUE3OTwgwNnbzkgwgwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 241,
+      "data": "+JWDVnyyqHPwj8KOgF1B5/piGkmEyKzW7eLcys3lZZYidTDKcgwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 273,
+      "key": "tuci+tYi6DqsE7M1m6gi7BUMaFJa0poQ9NLoKdkt3LM="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 273,
+      "data": "+KmP54RDAGx0ANRl7QIsQ8Whdpzoc0CaNZr0TDYwEeTiHYFZ9AwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 257,
+      "data": "+K/UsXc3uuQDlaZpWn/7NlC2zl9tdRNAXbzNV2dRURJBql3bPwwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 289,
+      "key": "mj4yRvKL8jDgdDw6XfCKOynlMqDIVLIVltkN1vgjrNc="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 289,
+      "data": "+BDS2IvXoOmZglSka5fv/XK46Dz6OLzSEp3Y8XeGJblkguwcRgwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 273,
+      "data": "+FT3N1MejjBQdA5nFQBWug2S81d7Fi2SWPVGQJST2plZ0x61rQwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 305,
+      "key": "kb4fQngPB+0q3obKRLFPIfTHljSCp9oQJMkDPnmyiEI="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 305,
+      "data": "+J508x888QHxutqsN/tOtoIvOnlS3QU55HjecDH3iZ+bJpREBwwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 289,
+      "data": "+ITweMyJRDOFp8vdfNryUlXuTRCRynC4eY2PH9o3YPzgPN7MUgwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 321,
+      "key": "DU3JEJVtq7oa/BdsnYY58bsZO0+1dlPNHACjzEDRbnY="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 321,
+      "data": "+C6jRgXDkBsBYQsGGWN86TCcIZuR4ZlChYCyGPCZFvSCu/wbaAwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 305,
+      "data": "+LYAVc1pdyDBFFEnZVbJ1kn+ufMW94Di92DuedJAiWC2sHIApQwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 337,
+      "key": "5aob0LBC98/O7a97nrsyTKm3WU/owVpjtEwSK11Cgqg="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 337,
+      "data": "+LJMLRJbLBm+uoq8CO9N5/JM5moR3k9/CLTJ1GNVN6mZnE6QFAwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 321,
+      "data": "+E4y8tnTxrc+eKqh1aoIx5Ok59LpXfMesZTK8ofm2ttHIFHo6gwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 353,
+      "key": "nMeN/IAjJuLjxCFyI2U60MTdudGVK43xkgs7WwFZTfo="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 353,
+      "data": "+BWT32MtIK4nE2Au/BSwm7rY/2QSM5FS2RKFv5JZG1IaVEOvywwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 337,
+      "data": "+PyHGxJas/HpdqFQdAO4h8ycas/GrUdHNuOv2vtCMq82uR2L1wwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 369,
+      "key": "oDzOqH6vXFVoyhKgqq5JrdceFikWZf2do07HGmdfsDE="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 369,
+      "data": "+Bc0dqgduMvHDO12lj6VIS4qzAOsysi/7YSHft8N3u8gWwhNYwwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 353,
+      "data": "+DlGvgJjRurbM77uYUqUBtTso6Wq/YRUxl8Q9EzTuj/RpfPjEwwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 385,
+      "key": "yJ8hTt3BgjBVjMTh5umfQ73VouNJ5OyziTJDgdO2bnc="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 385,
+      "data": "+LC2Z1D9RgPM1nbUNxdifJRP7OO+nJ68UQBVOlRqsvQFqJqCLQwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 369,
+      "data": "+AULraS44c/Ec9oCImbGn+HB5NEAys+/zK8JyEgesRbuLKqGRwwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 401,
+      "key": "TB4OPtjhAMygyuy8FTRu5q9kX5dWJJ68QYDPKMnT+pE="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 401,
+      "data": "+KC0IftruCJOaK5gcH51PkPLJKvKk9M96q1R5tdOkawqEpxGeAwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 385,
+      "data": "+A3kpNyKAFhcdSulTBHlDJYWvgVBo03p/F2CSAiMoWPyBZFnuAwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 417,
+      "key": "1j9p4giGW4asaQznY8AGGpdMP0is5HQ87Mgy7OPNdUQ="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 417,
+      "data": "+H+a6Ow3g1/f7bRVpXqH1Ogd9EfOZ7YOsdBP0FRFtr81GTl97gwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 401,
+      "data": "+HESf4lL5X8KPGnDObrBs0VaOo+VrYqFOw2fA4qIxyPSeFxxDAwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 433,
+      "key": "cL2XGksFXl0mE2shJweL0q+nWCbIafjC2/WrdgFKXvA="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 433,
+      "data": "+A01dZhAM+4366LWVPuSCrm7qgLxUvYhn9MkRAVJj00f2/xs1gwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 417,
+      "data": "+A0Lc15W00CvD5xKjBgBEp6cPS0VOSnPKSHdn36tz+CJPbB9NgwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 449,
+      "key": "AfnPETJUjUGSk0QyXN0ZBRVPuiQ+IrS05CRXOh84hQs="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 449,
+      "data": "+Kou7qDaVPrqhSUTrPlFy7y4Q9Po1+RlTTfBj4QnmBzZxTHfpwwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 433,
+      "data": "+EPQSHBhEFYyAtXFwBhTrhGwnsMzrSM01ABvEP6FiXZHw107MgwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 465,
+      "key": "JEBBxlcFGX7CaDUAluaAUCw+Ihkea8xs3sz8rXPvdls="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 465,
+      "data": "+K2SQQtUAyk+b+ZvM+T6ItelbSMpIRSqL/C0gPVXZC5BJYeIgwwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 449,
+      "data": "+NfdMsdodegoEZ1QHZxg/CVG3Rb1pK0VuwY8pGGfHipcNxBnQAwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 481,
+      "key": "IJJKZOefc/V8xOB8sGHKduo8MT992E6oExgyAH+tjQQ="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 481,
+      "data": "+PdsllhU48KjaJxBcpJEPSKfx1kYosdIUXMVWcKZxtKyokY5nAwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 465,
+      "data": "+JQfuTon9tfykPQaqbBXZ1HccEv+k0LCyhCdqOZmr6E+R/zoxwwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 497,
+      "key": "7zcbdAKJtTu0dSIh3OMkge5lIg582+0WN2OYtyZfPrk="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 497,
+      "data": "+MwUiH7OKTvuA1tVV68sEnckqZjtaXnmJC6x6LfG4/nJEi7wpwwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 481,
+      "data": "+Pvr/BOQo+JfDb0P5JkiA/A2ccJ50sjvPeX/LDHnAEHzYbn91gwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 513,
+      "key": "qOaTfeWoc8gqE6HI/MUwvoFnO8MWE3QAznh23J2sZpE="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 513,
+      "data": "+Ccl+cWxynz6ZirTH3KBH5tnG2NKXiVo7l0ua0j4JlHjdIRIrwwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 497,
+      "data": "+HSX0cI2wBS9D51vDChzxDtRyxoskmGYtF3toaDgrwaJL2bB+QwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 529,
+      "key": "84ljjHHABd0ESawy+QPTd0eMdbBuDn6arSTZKXUwDNI="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 529,
+      "data": "+ACFPAbORL3h9TsQugexOQkzQjrfA6XD2B/nIPI0YDkjp4vU5QwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 513,
+      "data": "+N1+0aCnpueE3nO1sKBncR4BBShPXkn6qaw/xy5GZA2WgOUURgwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 545,
+      "key": "fu9smb0C+dShxKNI2sewm23mNnqa19DvM76WV7ti4Qk="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 545,
+      "data": "+C2EULai7pED8OLohIASKk83lOH2wi4l+HH3mj35CZaYDAKrBgwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 529,
+      "data": "+O3ABsIj+oGaOiJExL5SCOi879eZGslSadaLIW5ohQOYLOE1nwwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 561,
+      "key": "C1FdILcc5qmwHfdxJRpfSyBB0+KNwcqFXScsmBBYC+w="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 561,
+      "data": "+MnVwQ5S4w9tvLo838ZdWn9+/EJTbEwXC7lkrWlpnS64VjBNRAwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 545,
+      "data": "+IJNEyp3Tk37ACpe08HIbMPOCGBg5YblkHb+oWT98d5crODeMwwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 577,
+      "key": "EtTxo8AfBbH1kC3cJAX2uojkovUbRJF9uuQ8S5LXQkI="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 577,
+      "data": "+GUA62Y5SnDm+ULckDQJR1PMZtJdCs9pIpq5BwkIL7MBozrQRAwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 561,
+      "data": "+Phi4UDVHTijRAKVNhVystKb5/laiKAUZF6xJOk03nFe4z9l/QwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 593,
+      "key": "inwTwTouku9gNxgmUkjb5gIAI15AxQBziiQrKEomOEc="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 593,
+      "data": "+P9tFq50YD2Jn9XNmmOwRlFTS+R1jncK6KDUjH5zq9FE+IRevwwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 577,
+      "data": "+NZRSVovy+CThztk2lkEtS2iQTcVjLTucWbwbmzaCEv7zL3rYQwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 609,
+      "key": "U6BgGEvh4EDGy0K+3xZwkta1aLTJ6hUqPFzOWT21gvs="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 609,
+      "data": "+N11SEPAuDI1g3Vamb2eZNaBOUhYqPt2Pq6z2dvWnC6XNWLDEQwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 593,
+      "data": "+GE8FGZQZS3H9CJzlgqaH9GsXTBbY0YYNWZ85LwQkxGgNYYzuwwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 625,
+      "key": "G/mdfUpiMmAhknscUj+t6O/0g+4FEDlH0TfSbCzY9yY="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 625,
+      "data": "+JJs0Vngqdu+pGknAA4vwI6UQgR0Zw8vbF0P7yoTH8lYouItxwwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 609,
+      "data": "+F2r5rdzUZ9yiW/zNCoYLS0N5xGzZncNgoab0hbvHNeH04SQIwwB"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 641,
+      "key": "ZP+YNXk2EoCGQEHltH2o8FQ5ptVYCw2hQg+TGMpA/vI="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 641,
+      "data": "+GpQ5lET9R6TovUgRJ+zShtkIoqrKuuglCWa2QxtKbThIeuBigwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 625,
+      "data": "+PzIIZj8N9+D8eMtmufXgTAgjKPQXke3iXlVH8lMuAs/C2bKgwwB"
+     },
+     "opens": false
+    }
+   ]
+  },
+  {
+   "name": "3. reordered keys to sfu: the last two delivered in reverse",
+   "receiver": "sfu",
+   "steps": [
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 1,
+      "key": "Ob4BCsarU6BnYzavyCM+LkjOy3907bWQDlatDoh+oPk="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 2,
+      "key": "oft2eP2m6sB7HKhaj+ZMt10f2egqfHSU7wo6or7afiA="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 3,
+      "key": "aCT53xBwJM770TMyAqcFZOjwRQBHb86kGoVgxwzQGbc="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 4,
+      "key": "DNLHeqv+HOSJHQB1l9TruGltdie0/EB6s/3+0/vHhZE="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 5,
+      "key": "RDl7xcQeAq7+w244MsTWInVMV6nPrA9mLRKKEixMDlI="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 6,
+      "key": "E0LBWwJTxObszel6I5RKjneU2VD6XAAo9OYW/V5z+fs="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 7,
+      "key": "5gMwta8yhdaI1ehjUeYFtu70LBTEdW+37nL2BJFClZg="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 8,
+      "key": "UhMLe3diFj44Rr5G8yQEKLquABsZQv6IY7Y7l5Bmh3A="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 9,
+      "key": "2LWQ1sewneqztpzj8d6URwplbe3R9dI9mBKhm79hYfA="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 10,
+      "key": "9HZqBwA4FSMeTrDIvfGISB6gunKmYdnlHVuz0/7+gT8="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 11,
+      "key": "6YC8DHeGWeO8S4O0Q3gHwSDnpBhrLSBmAQKLV3LkygQ="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 12,
+      "key": "nTKK8WusXzUidx+2mSpZ7Rfy//kqyf1pZIXgWlmJ/t8="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 13,
+      "key": "cgBn03udMSGL7AeVO+SwX6VIvqQ94LnA75AwST6CcsI="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 14,
+      "key": "fI0BnArl75uzAuugyPKUoRaOgjYdnjtNqcC/LUBK8KA="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 15,
+      "key": "TFoEbaFgK90GAs5BTFz+dml+Gxn+SRv2VkI2DjdvgGI="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 16,
+      "key": "cHDywUy0XCY6pWoUqtzDT/uTKEo4Xa9xIcF1O9mxGCU="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 17,
+      "key": "tYUo0KdyXSpuKJ/4Q6I1nkh57D5RnYsqEZFQtp5X97I="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 18,
+      "key": "PUqC2cBuC4/hDmWPT3+S6WMoI4RPYInKVhDex6u7Ss4="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 19,
+      "key": "QtqZh+DxQY/6mSyXRQwmWBUy4M6uiHgwGUHVVTf2KpY="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 20,
+      "key": "I4kqK6FTUC4ncy4/supXgHMN6h11LnWHzzuaqOHt+UQ="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 21,
+      "key": "C3UvGDGkQCOh5ZiLQMbfzc+yGkW0qFUXHEbk1oJ+boA="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 22,
+      "key": "oHlftzTGOy8Nt+H/NmpmgO/+hEfVaHUvDb+L+zpWgIQ="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 23,
+      "key": "vQQVlWsNl1fbSF0qDcb6maznPuAKr8lkJk2CO/M93sM="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 24,
+      "key": "eMKKqlktMmAOwqP+NHPRHVvJ1I7BcTigSywwlc0JY3w="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 25,
+      "key": "NhB0F2UlL85kDLz/Q/3Y1ERXeVwUL/etOLFlwPX4hJY="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 26,
+      "key": "MCo5bKRO0avIRmb9k1lIq4YwCUANm8X2DDuAYaUpAGs="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 27,
+      "key": "ggOLmIypOnRWhG/WUqChK1EOhIHpubJS1L/Rsz4WA/4="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 28,
+      "key": "sWup94pyuG8H7yylkKgEMX2lv39KpprmDNAR8ckqzgs="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 29,
+      "key": "YctAH0X7WkMK3mBG58rq25UQa4/NaDYCAj2MqdZEB8U="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 30,
+      "key": "6Gzoe7gkE3a5LlI4z8HV+3t1DovjW99Ih3aLaHkix4Y="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 31,
+      "key": "R8T1CiN5i9uaOaWr/EbCTd+8D+t4hFzg3XgWHp5DFHE="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 32,
+      "key": "oZng1pLOrgiH/1fyTnD8InnyZQc9w3juzGLvKbH9t98="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 33,
+      "key": "xCfMWD5satTP18qXwx9DjmOY7CwiuOXY2YLMxzA1We0="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 34,
+      "key": "TfWvIJmIWcZ8XjT1pW+iqv9Q7HSZ6jWgCkck7GwDa38="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 35,
+      "key": "DJAs+Dh7Sbka0ZXkzGcN7wqXwwh133hj9m/nsb7xVW8="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 36,
+      "key": "IugzaL+FaulpaUcqceoNfe1D+lqY81T9nWAFz3RkSyg="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 37,
+      "key": "zQnvbJiKUrBPs9FRgS8IWowsq7WIfu7UoS+T26ZQxdM="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 38,
+      "key": "s7ka1jd6pyK7WuaLRTvorJV+/X2SvpeTitGQVk5m3Vk="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 40,
+      "key": "pExBWZQCwqwa6m0Uobp+SR3fvaI/gZEotaDWLDOZyaQ="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 39,
+      "key": "u4uyHkvDWL4u3bkaCWq4tJjKnw3RnsM++MaEC0m+s4c="
+     },
+     "installed": false
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 40,
+      "data": "+L8Ek5+4z5KcPZs2G5caOESFA4tCVjaYJWNj38TD3Yz5L6BunwwI"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 39,
+      "data": "+EqJqXA1yAYXxeAKLqprmXcNt5oJqaYw7QkrDc8erdjx28iRugwH"
+     },
+     "opens": false
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 1,
+      "key": "nebxA7AKuY/HxA0k8bjeTfkUPa2q3kBinG+zynEjZws="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 17,
+      "key": "ZaO7WMnTR2CqHuW26YXAzIVDKXoMfka2C3jRC6MTNcc="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 33,
+      "key": "xvCqvlb98cLBxY+kHs1jo9HGC0HLPdOfGtxISn5pqjI="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 49,
+      "key": "nWr1t21L9vRctBVjDDIiE4xH0cxfAuzQzKjVuu73edQ="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 65,
+      "key": "5j81e5J59GMSL20nFFGg42S3NW4GU2oYG9whVRX+AOw="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 81,
+      "key": "Fgfx4+w9g6c92nnGjGVSZLnq9YJ0S9NvCX/wgC9r2kQ="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 97,
+      "key": "+Y+lPVTFJrzRohlgVG9oJurMnqdAmBd2tfPWEaSlh1Q="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 113,
+      "key": "d8pwCokqxf7ERPS3oF+pyMiDFTCcq+pR3abjzJkEdWo="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 129,
+      "key": "SaPDror6oeA1i3fb1Q5FHyG60FW6Sa/9u+Bk/LzuX2Y="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 145,
+      "key": "DSZvMid6OX6Jsywn81LoTBzr3VbeMRFAM5/QPX/X3V8="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 161,
+      "key": "JMY0P1sh0HfdPCmkY5qdgUcBAnYFarHOXibAobIhMoY="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 177,
+      "key": "R37OY4rh0lhu0a6rf74mWwcZKVVA6kzkSZpCcOTp+a0="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 193,
+      "key": "UN5xWVdK5EDF7XMFCkAdJn+dHlu8vg1EQh16iZuFQVA="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 209,
+      "key": "XFiKPJyQ5PhHZNP0+LFKzaoyW/7QAd7LJgGA49ocwz8="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 225,
+      "key": "axNdjTOmtYvW5hNCsm4tNO74e09oop2wzkb+9fSLuXA="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 241,
+      "key": "fLJORY2cE3Um5Ryu/5aZNQCtaMPJOw+CXfrvE9K7gSk="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 257,
+      "key": "3FeeCccplw2bDTDoAR6Ub8Cd293r6BPvqK+Ygrv8nwQ="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 273,
+      "key": "tuci+tYi6DqsE7M1m6gi7BUMaFJa0poQ9NLoKdkt3LM="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 289,
+      "key": "mj4yRvKL8jDgdDw6XfCKOynlMqDIVLIVltkN1vgjrNc="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 305,
+      "key": "kb4fQngPB+0q3obKRLFPIfTHljSCp9oQJMkDPnmyiEI="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 321,
+      "key": "DU3JEJVtq7oa/BdsnYY58bsZO0+1dlPNHACjzEDRbnY="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 337,
+      "key": "5aob0LBC98/O7a97nrsyTKm3WU/owVpjtEwSK11Cgqg="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 353,
+      "key": "nMeN/IAjJuLjxCFyI2U60MTdudGVK43xkgs7WwFZTfo="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 369,
+      "key": "oDzOqH6vXFVoyhKgqq5JrdceFikWZf2do07HGmdfsDE="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 385,
+      "key": "yJ8hTt3BgjBVjMTh5umfQ73VouNJ5OyziTJDgdO2bnc="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 401,
+      "key": "TB4OPtjhAMygyuy8FTRu5q9kX5dWJJ68QYDPKMnT+pE="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 417,
+      "key": "1j9p4giGW4asaQznY8AGGpdMP0is5HQ87Mgy7OPNdUQ="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 433,
+      "key": "cL2XGksFXl0mE2shJweL0q+nWCbIafjC2/WrdgFKXvA="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 449,
+      "key": "AfnPETJUjUGSk0QyXN0ZBRVPuiQ+IrS05CRXOh84hQs="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 465,
+      "key": "JEBBxlcFGX7CaDUAluaAUCw+Ihkea8xs3sz8rXPvdls="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 481,
+      "key": "IJJKZOefc/V8xOB8sGHKduo8MT992E6oExgyAH+tjQQ="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 497,
+      "key": "7zcbdAKJtTu0dSIh3OMkge5lIg582+0WN2OYtyZfPrk="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 513,
+      "key": "qOaTfeWoc8gqE6HI/MUwvoFnO8MWE3QAznh23J2sZpE="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 529,
+      "key": "84ljjHHABd0ESawy+QPTd0eMdbBuDn6arSTZKXUwDNI="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 545,
+      "key": "fu9smb0C+dShxKNI2sewm23mNnqa19DvM76WV7ti4Qk="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 561,
+      "key": "C1FdILcc5qmwHfdxJRpfSyBB0+KNwcqFXScsmBBYC+w="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 577,
+      "key": "EtTxo8AfBbH1kC3cJAX2uojkovUbRJF9uuQ8S5LXQkI="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 593,
+      "key": "inwTwTouku9gNxgmUkjb5gIAI15AxQBziiQrKEomOEc="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 625,
+      "key": "G/mdfUpiMmAhknscUj+t6O/0g+4FEDlH0TfSbCzY9yY="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 609,
+      "key": "U6BgGEvh4EDGy0K+3xZwkta1aLTJ6hUqPFzOWT21gvs="
+     },
+     "installed": false
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 625,
+      "data": "+NvFKJzyjsEgPcJUOKFyCHg6MFvo+E1WZIWjZ7qmqMGRpLBnjAwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 609,
+      "data": "+C1c9AjoTwcRjhrGkIjlYS2KBwNKaME4DVb+fCbO+Yyr6aoAgAwB"
+     },
+     "opens": false
+    }
+   ]
+  },
+  {
+   "name": "4. five frames reordered across a switch, to sfu",
+   "receiver": "sfu",
+   "steps": [
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 7,
+      "key": "5gMwta8yhdaI1ehjUeYFtu70LBTEdW+37nL2BJFClZg="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 8,
+      "key": "UhMLe3diFj44Rr5G8yQEKLquABsZQv6IY7Y7l5Bmh3A="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 7,
+      "data": "+DsLU3YlYtzOJypV5/wdm2b3FTyi1BrI8E7oyFXdDVLpmtPIXwwH"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 7,
+      "data": "+C09P1x8lopX/Zhsk68CsRMEUsmkrHQwfHPliCcYlogQgO2j/gwH"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 7,
+      "data": "+KlSXMxavgthY9HUT8H9OmtYWA8LL1WgegvA/5KCaLEoM8rVkQwH"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 7,
+      "data": "+AZHTiDT1xJtUAK5ckDZu1d+/A0pwG2IZtQuTO8/8x7/G5/K+QwH"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 7,
+      "data": "+OFN7d4gDquC/xrJsuRGfFhhHPDrkwlODPH5LbOewFGFg7Z25QwH"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 17,
+      "key": "ZaO7WMnTR2CqHuW26YXAzIVDKXoMfka2C3jRC6MTNcc="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 33,
+      "key": "xvCqvlb98cLBxY+kHs1jo9HGC0HLPdOfGtxISn5pqjI="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 17,
+      "data": "+CmnBg6o1pf412jy/90yxkdgot6Z5ePYgn+dsWBv0ro9aLyIEQwB"
+     },
+     "opens": false
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 17,
+      "data": "+KitEVEZLnMXbCidYaJhHz4xGI5tvH4CWyCmjjGTLHqD6z9RnQwB"
+     },
+     "opens": false
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 17,
+      "data": "+IJb64TbLtinUFQQBn4XnL5LATvXn81BayGMBC37Dvn2uPoGjgwB"
+     },
+     "opens": false
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 17,
+      "data": "+KE3Bh/jhfIK9os5jStwsccQYQH2OoJ4WfMIRvDn4wwJXSIz+AwB"
+     },
+     "opens": false
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 17,
+      "data": "+Dvc+luacpVAvN9JIa6S9HvJ533l7QtymNzC0o7lRjSWeAF5vwwB"
+     },
+     "opens": false
+    }
+   ]
+  },
+  {
+   "name": "5. wraparound: an old sender through slots 15, 0, 1 beside a new sender in slot 1, to sfu",
+   "receiver": "sfu",
+   "steps": [
+    {
+     "deliver": {
+      "peer": "new",
+      "generation": 17,
+      "key": "ZaO7WMnTR2CqHuW26YXAzIVDKXoMfka2C3jRC6MTNcc="
+     },
+     "installed": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 15,
+      "key": "TFoEbaFgK90GAs5BTFz+dml+Gxn+SRv2VkI2DjdvgGI="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 15,
+      "data": "+KJwEFyVGKYh9ZKm6OhUJS8Z9V+WlNQToB1zogTXi+k6Zy67PwwP"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 17,
+      "data": "+BUKp+bwnshH1bt3HtMNmrD/wlIeZfknWQEjJ+C8Khc92Fr8UQwB"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 16,
+      "key": "cHDywUy0XCY6pWoUqtzDT/uTKEo4Xa9xIcF1O9mxGCU="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 16,
+      "data": "+HLQ6EXVZpV4QbgF8zc8a7qyzxmnMaBzCYHz8xKubqUfyOsnVgwA"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 17,
+      "data": "+Oj2bPinTx4UzUGNONSyz8y9xLhrJ7Ye2vO5cTb7B0RltUBVOAwB"
+     },
+     "opens": true
+    },
+    {
+     "deliver": {
+      "peer": "old",
+      "generation": 17,
+      "key": "tYUo0KdyXSpuKJ/4Q6I1nkh57D5RnYsqEZFQtp5X97I="
+     },
+     "installed": true
+    },
+    {
+     "frame": {
+      "peer": "old",
+      "generation": 17,
+      "data": "+I2FMflLG51ZNR2+9cNRjCV26Rnme5SR6Hqo6cXjg5/40A3GEQwB"
+     },
+     "opens": true
+    },
+    {
+     "frame": {
+      "peer": "new",
+      "generation": 17,
+      "data": "+CmnBg6o1pf412jy/90yxkdgot6Z5ePYgn+dsWBv0ro9aLyIEQwB"
+     },
+     "opens": true
+    }
+   ]
+  }
+ ]
+}

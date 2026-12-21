@@ -11,7 +11,11 @@ export const FRAME_SALT = 'LKFrameEncryptionKey';
 export const KEY_RING = 16;
 const IV_BYTES = 12;
 const TAG_BYTES = 16;
-/** Keys kept per sender, so frames still in flight across a rotation open. */
+/**
+ * Keys kept per sender, so frames still in flight across a rotation open. This helps only senders
+ * that move slot on each rotation (old clients); a rotation v2 sender overwrites one slot, so its
+ * previous key is gone once the new one is installed (rotation v2 §1.6).
+ */
 const KEPT = 4;
 
 export type Side = 'send' | 'recv';
@@ -77,14 +81,20 @@ export async function openFrame(keyFor: (index: number) => CryptoKey | undefined
 /** The keys one side of a call holds: its own send key and each peer's recent keys. */
 export class FrameCipher {
   private send: { index: number; key: CryptoKey } | undefined;
+  // The send barrier (rotation v2 §1.3): every suspend and every new send key advance it. A frame
+  // is sealed under the key it looked up, but passed on only if no cut or key came while it was
+  // being encrypted, so nothing under a suspended (or replaced) key leaves after the cut.
+  private sendEpoch = 0;
   private readonly peers = new Map<string, Map<number, CryptoKey>>();
 
   setSendKey(index: number, key: CryptoKey): void {
+    this.sendEpoch++;
     this.send = { index: index % KEY_RING, key };
   }
 
-  /** No frame is sent until the next send key. */
+  /** No frame is sent until the next send key, including one being encrypted now. */
   suspend(): void {
+    this.sendEpoch++;
     this.send = undefined;
   }
 
@@ -109,7 +119,11 @@ export class FrameCipher {
     if (opts.side === 'send') {
       const s = this.send;
       if (!s) return undefined;
-      frame.data = await sealFrame(s.key, s.index, frame.data, clearBytes(opts.kind, frame));
+      const epoch = this.sendEpoch;
+      const sealed = await sealFrame(s.key, s.index, frame.data, clearBytes(opts.kind, frame));
+      // A suspend or another key came while this frame was being encrypted: drop it (§1.3).
+      if (this.sendEpoch !== epoch) return undefined;
+      frame.data = sealed;
       return frame;
     }
     const keys = this.peers.get(opts.peer);
@@ -136,11 +150,13 @@ export type WorkerMessage =
   | { op: 'send'; index: number; key: CryptoKey }
   | { op: 'suspend' }
   | { op: 'peer'; peer: string; index: number; key: CryptoKey }
-  | { op: 'drop'; peer: string };
+  | { op: 'drop'; peer: string }
+  // Asks every video sender for a key frame (rotation v2 §1.4).
+  | { op: 'keyframe' };
 
 export function applyMessage(cipher: FrameCipher, m: WorkerMessage): void {
   if (m.op === 'send') cipher.setSendKey(m.index, m.key);
   else if (m.op === 'suspend') cipher.suspend();
   else if (m.op === 'peer') cipher.setPeerKey(m.peer, m.index, m.key);
-  else cipher.dropPeer(m.peer);
+  else if (m.op === 'drop') cipher.dropPeer(m.peer);
 }

@@ -9,7 +9,8 @@ import type {
 } from '../chat/types';
 import { ChatSocket } from '../chat/client';
 import { OLD_CALL_CLIENT } from '../crypto/engine';
-import { CallFrames, CallKeys, framesSupported, KeyFanout, UNSUPPORTED_BROWSER, type CallCrypto } from './callE2EE';
+import { CallFrames, CallKeys, framesSupported, KeyFanout, UNSUPPORTED_BROWSER, type CallCrypto, type KeyEvent } from './callE2EE';
+import { StallWatch, STALL_LIMITS, type TrackSample } from './callStall';
 import type { SfuKeys } from './sfuE2EE';
 
 export interface CallParticipantTile {
@@ -57,6 +58,11 @@ export interface HybridCallSnapshot {
   encryption: CallEncryption;
   /** Set while media is held back for the user's per-call choice (`allowWithoutE2EE`). */
   consent?: CallConsent;
+  /**
+   * SFU participants that are not on the call roster (rotation v2 Q4): a connection the server
+   * did not seat, such as a removed participant's kept token. Shown on the call screen.
+   */
+  unrostered?: string[];
   tiles: CallParticipantTile[];
 }
 
@@ -90,6 +96,12 @@ export interface HybridCallControllerOptions {
   rejoin?: (media: { audio: boolean; video: boolean; screenShare: boolean; protectIp: boolean }) => Promise<CallJoinResponse>;
   onChange: (snapshot: HybridCallSnapshot) => void;
  onEnded?: () => void;
+  /**
+   * Our call key could not be put where frames are encrypted, so the call is over (rotation v2
+   * §1.8 rule 4), or (`restart`) our key generation reached its ceiling and the call must be left
+   * and joined again for a fresh key state (§1.5). The controller is disposed either way.
+   */
+  onKeyFailure?: (restart: boolean, message: string) => void;
 }
 
 const PROTECT_IP_TIMEOUT_MS = 10_000;
@@ -139,6 +151,12 @@ export class HybridCallController {
   private relayE2EE = false;
   private relayAccess: { url: string; token: string } | null = null;
   private keys: CallKeys | null = null;
+  // Receiver stall recovery (rotation v2 §1.2): polled every POLL_MS while keys are in use.
+  private stall: StallWatch | null = null;
+  private stallTimer: ReturnType<typeof setInterval> | null = null;
+  private stallRoster = '';
+  private readonly keyEvents: KeyEvent[] = [];
+  private unrostered: string[] = [];
   // KM-1: the call ID the user let go without end-to-end encryption, the relay step held until
   // then, and the guest-marked peers whose links were not made.
   private withoutE2EE = '';
@@ -294,7 +312,7 @@ export class HybridCallController {
     if (this.opts.e2ee && !this.frames) {
       try {
         if (!framesSupported()) throw new Error(UNSUPPORTED_BROWSER);
-        this.frames = new CallFrames();
+        this.frames = new CallFrames((peer) => this.stall?.failed(peer, Date.now()));
         this.keySinks = new KeyFanout(this.frames);
       } catch (error) {
         this.dispose();
@@ -869,6 +887,7 @@ export class HybridCallController {
     void this.disconnectLiveKit();
     this.keys?.close();
     this.keys = null;
+    this.stopStallWatch();
     this.heldRelay = null;
     this.frames?.close();
     this.frames = null;
@@ -1360,7 +1379,18 @@ export class HybridCallController {
     });
     room.on(RoomEvent.ParticipantDisconnected, (participant) => {
       this.livekitStreams.delete(participant.identity);
+      this.checkRoster();
       this.emit();
+    });
+    room.on(RoomEvent.ParticipantConnected, () => {
+      this.checkRoster();
+      this.emit();
+    });
+    // A frame that failed to decrypt or had no key: stall recovery tells a key mismatch from a
+    // decoder stall by these (§1.2).
+    room.on(RoomEvent.EncryptionError, (error: Error & { participantIdentity?: string }, participant?: { identity: string }) => {
+      const id = participant?.identity ?? error.participantIdentity;
+      if (id) this.stall?.failed(id, Date.now());
     });
 
     await room.connect(url, token);
@@ -1373,6 +1403,7 @@ export class HybridCallController {
     for (const participant of room.remoteParticipants.values()) {
       syncParticipantStreams(participant);
     }
+    this.checkRoster();
 
     // Publish already-captured local tracks directly so we never open duplicate hardware captures.
     // Let failures propagate so handleMigrate rolls back cleanly instead of leaving silent tracks.
@@ -1432,6 +1463,89 @@ export class HybridCallController {
       this.peersMeta.set(peerKey(p), p);
     }
     this.syncKeys();
+    this.checkRoster();
+  }
+
+  /**
+   * Rotation v2 Q4: a LiveKit participant whose identity (our peer ID) is not on the call roster
+   * was not seated by the server, for example a removed participant reconnecting with a token it
+   * kept. Its media stays unreadable to it after rotation; this makes it visible.
+   */
+  private checkRoster(): void {
+    const room = this.livekitRoom;
+    const found = room ? [...room.remoteParticipants.values()].map((p) => p.identity).filter((id) => !this.peersMeta.has(id)).sort() : [];
+    if (found.join('\n') === this.unrostered.join('\n')) return;
+    for (const id of found) if (!this.unrostered.includes(id)) console.warn('[call] SFU participant not on the call roster', id);
+    this.unrostered = found;
+  }
+
+  /** What rotation recorded (telemetry; never a key). Newest last, at most 200. */
+  keyEventLog(): readonly KeyEvent[] {
+    return this.keyEvents;
+  }
+
+  private recordKeyEvent(e: KeyEvent): void {
+    this.keyEvents.push(e);
+    if (this.keyEvents.length > 200) this.keyEvents.shift();
+    if (e.kind !== 'call_key_keyframe' && e.kind !== 'call_key_jump') console.info('[call-e2ee]', e.kind, e);
+  }
+
+  private startStallWatch(keys: CallKeys): void {
+    this.stopStallWatch();
+    const stall = new StallWatch({
+      hello: (peer) => this.keys === keys && keys.recover(peer),
+      event: (e) => this.recordKeyEvent(e),
+    });
+    keys.answered = (peer) => stall.answered(peer);
+    this.stall = stall;
+    this.stallRoster = '';
+    this.stallTimer = setInterval(() => void this.pollStalls(stall), STALL_LIMITS.pollMs);
+  }
+
+  private stopStallWatch(): void {
+    if (this.stallTimer) clearInterval(this.stallTimer);
+    this.stallTimer = null;
+    this.stall = null;
+  }
+
+  /** inbound-rtp packets and decoded frames (video) or real samples (audio), per sender track. */
+  private async pollStalls(stall: StallWatch): Promise<void> {
+    const reports: [string, Promise<RTCStatsReport | undefined>][] = [];
+    if (this.livekitRoom && this.relayE2EE) {
+      for (const p of this.livekitRoom.remoteParticipants.values()) {
+        for (const pub of p.trackPublications.values()) if (pub.track) reports.push([p.identity, pub.track.getRTCStatsReport().catch(() => undefined)]);
+      }
+    } else {
+      for (const [peer, link] of this.peerConns) if (link.framed) reports.push([peer, link.pc.getStats().catch(() => undefined)]);
+    }
+    const now = Date.now();
+    const seen = new Map<string, Set<string>>();
+    for (const [peer, pending] of reports) {
+      const report = await pending;
+      const tracks = seen.get(peer) ?? new Set<string>();
+      seen.set(peer, tracks);
+      report?.forEach((r: Record<string, unknown>) => {
+        if (r.type !== 'inbound-rtp') return;
+        const n = (k: string) => (typeof r[k] === 'number' ? (r[k] as number) : 0);
+        const video = r.kind === 'video' || r.mediaType === 'video';
+        const sample: TrackSample = { packets: n('packetsReceived'), decoded: video ? n('framesDecoded') : n('totalSamplesReceived') - n('concealedSamples') };
+        const id = String(r.id);
+        tracks.add(id);
+        stall.sample(peer, id, sample, now);
+      });
+    }
+    if (this.stall !== stall) return;
+    stall.keepOnly(seen);
+    stall.tick(now);
+  }
+
+  /** The key failed where frames are encrypted, or must start afresh: the call ends here. */
+  private keyFatal(restart: boolean, e?: unknown): void {
+    if (this.disposed) return;
+    const message = restart ? 'Rejoining the call to refresh its encryption keys' : `Encrypted call media stopped: ${e instanceof Error ? e.message : 'the call key could not be applied'}`;
+    this.dispose();
+    if (this.opts.onKeyFailure) this.opts.onKeyFailure(restart, message);
+    else this.opts.onEnded?.();
   }
 
   // One CallKeys per call: a new call ID starts a new key, and peers that left take theirs along.
@@ -1443,14 +1557,26 @@ export class HybridCallController {
       const callId = this.callId;
       const keys = new CallKeys(callId, this.roomId, crypto, this.keySinks ?? this.frames,
         (peer, data) => this.signalSocket()?.sendCallSignal(this.roomId, callId, peer, 'e2ee_key', data),
-        (e) => this.keyFailure(e));
+        (e) => this.keyFailure(e), {
+          onFatal: (e) => this.keyFatal(false, e),
+          onRestart: () => this.keyFatal(true),
+          onEvent: (e) => this.recordKeyEvent(e),
+        });
       this.keys = keys;
+      this.startStallWatch(keys);
       void keys.start().catch((e: unknown) => this.keyFailure(e));
     }
     const members = new Map<string, string>();
     for (const p of this.peersMeta.values()) {
       if (!this.isSelfPeer(p) && !p.is_guest) members.set(peerKey(p), p.user_id);
     }
+    const roster = [...members.keys()].sort().join('\n');
+    if (this.stall && roster !== this.stallRoster) {
+      // A roster update restarts stopped recovery; departed senders stop counting.
+      for (const peer of this.stallRoster.split('\n')) if (peer && !members.has(peer)) this.stall.forget(peer);
+      this.stall.roster();
+    }
+    this.stallRoster = roster;
     void this.keys.setMembers(members).catch((e: unknown) => this.keyFailure(e));
   }
 
@@ -1543,6 +1669,7 @@ export class HybridCallController {
       notice: this.notice,
       encryption: this.encryption(),
       ...(this.mayDropE2EE() ? {} : this.heldRelay ? { consent: 'relay' as const } : this.heldGuests.size > 0 ? { consent: 'guests' as const } : {}),
+      ...(this.unrostered.length > 0 ? { unrostered: [...this.unrostered] } : {}),
       tiles,
     });
   }

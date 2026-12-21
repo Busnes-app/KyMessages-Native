@@ -1,7 +1,7 @@
 // Call end-to-end encryption (E6, spec §7): each participant's own call key, sealed over Olm to
 // each other member's device on the `e2ee_key` signal, and the frame transforms that use it.
 import { frameWorker } from './workers';
-import { applyMessage, FrameCipher, frameKey, type FrameOptions, type MediaKind, type WorkerMessage } from './frameCrypto';
+import { applyMessage, FrameCipher, frameKey, KEY_RING, type FrameOptions, type MediaKind, type WorkerMessage } from './frameCrypto';
 
 import type { CallKey } from '../crypto/engine';
 
@@ -47,6 +47,8 @@ export interface KeySink {
   suspendSend(): void;
   setPeerKey(peer: string, index: number, raw: Uint8Array): Promise<void>;
   dropPeer(peer: string): void;
+  /** Asks the sender for a key frame now, where the platform can force one (web P2P only). */
+  keyframe?(): void;
 }
 
 /**
@@ -93,6 +95,10 @@ export class KeyFanout implements KeySink {
     this.peers.delete(peer);
     for (const s of this.sinks) s.dropPeer(peer);
   }
+
+  keyframe(): void {
+    for (const s of this.sinks) s.keyframe?.();
+  }
 }
 
 /** Frame transforms for one call's peer connections, in a worker where the browser allows. */
@@ -101,9 +107,13 @@ export class CallFrames implements KeySink {
   private readonly local: FrameCipher | undefined;
   private readonly attached = new WeakSet<object>();
 
-  constructor() {
+  /** onFailed hears each peer whose received frames do not open (stall recovery, §1.2). */
+  constructor(private readonly onFailed?: (peer: string) => void) {
     if (scriptTransform()) {
       this.worker = frameWorker();
+      this.worker.onmessage = (e: MessageEvent<{ failed?: unknown }>) => {
+        if (typeof e.data?.failed === 'string') this.onFailed?.(e.data.failed);
+      };
     } else if (legacyStreams()) {
       this.local = new FrameCipher();
     } else {
@@ -156,6 +166,11 @@ export class CallFrames implements KeySink {
     this.cut(peer, { op: 'drop', peer });
   }
 
+  /** The worker asks its video senders for a key frame; encoded streams have no way to. */
+  keyframe(): void {
+    if (this.worker) this.worker.postMessage({ op: 'keyframe' } satisfies WorkerMessage);
+  }
+
   /**
    * Puts every sender and receiver of pc behind the cipher. Throws when one cannot be, so the
    * caller never negotiates (and so never sends) media around it.
@@ -176,7 +191,8 @@ export class CallFrames implements KeySink {
       (end as { transform: unknown }).transform = new Ctor(this.worker, opts);
     } else if (this.local && end.createEncodedStreams) {
       const { readable, writable } = end.createEncodedStreams();
-      void readable.pipeThrough(this.local.stream(opts)).pipeTo(writable).catch(() => undefined);
+      const onFrame = opts.side === 'recv' ? (passed: boolean) => { if (!passed) this.onFailed?.(opts.peer); } : undefined;
+      void readable.pipeThrough(this.local.stream(opts, onFrame)).pipeTo(writable).catch(() => undefined);
     } else {
       throw new Error(UNSUPPORTED_BROWSER);
     }
@@ -191,50 +207,191 @@ export class CallFrames implements KeySink {
 /** Departed peers named in our key, newest last (engine.ts caps `gone` at 64). */
 const GONE = 64;
 
+/** The capability a rotation v2 client names in its hello (rotation v2 §1.4). */
+export const ROT2 = 'rot2';
+
+/**
+ * Rotation v2 (docs/superpowers/specs/2026-12-19-call-key-rotation-v2-design.md). Every value the
+ * spec names; tests pass lowered ones (a GEN_MAX test cannot mint 65,000 keys).
+ */
+export interface RotationLimits {
+  /** A sender's first key is generation 1; every later one adds this (= KEY_RING, one slot). */
+  step: number;
+  /** §1.5 rule 1, and a sender never mints above it. */
+  genMax: number;
+  budgetStart: number;
+  budgetPerRoster: number;
+  budgetPerHello: number;
+  /** A `have` jump adds at most this many generations above the sender's own. */
+  jumpMax: number;
+  jumpEvery: number;
+  /** Generations a sender adds by jumps beyond its own step, per call. */
+  jumpTotal: number;
+  sealDeadline: number;
+  retryMs: number;
+  ackTimeout: number;
+  /** Sends per device per rotation, the first included. */
+  sends: number;
+  kfDeadline: number;
+  /** The second key frame comes only this long after the first, or not at all. */
+  kfGap: number;
+  /**
+   * A hello from the current device is answered with a generation already answered to it at most
+   * once per this. Below HELLO_EVERY (5 s), so every paced recovery hello (§1.2 receiver step 4,
+   * §5.7) is still answered; duplicates in between (the join's hello exchange, a flood) are
+   * coalesced. No other request can use up this device's answers.
+   */
+  answerEvery: number;
+  /** Answers to a replacement device record, and liveness probes, per peer per answerEvery. */
+  deviceBurst: number;
+  /**
+   * A hello naming another device than a live rot2 record (one that can ack) only makes it the
+   * candidate; it replaces the record when it says hello again at least this much later. A
+   * device that is really there and lacks our key stalls and asks again, no sooner than STALL_MS
+   * (2 s) after its first hello; a delayed copy of an old hello arrives once.
+   */
+  confirmMs: number;
+  /**
+   * A candidate that cannot ask again (no rot2: no stall recovery) is confirmed by probing the
+   * current record instead: our current key is sealed to it once more, and with no ack within
+   * this the candidate replaces it.
+   */
+  probeMs: number;
+  /** Asks answered per peer and generation, across device changes (each names up to 64 departed peers). */
+  askMax: number;
+}
+
+export const LIMITS: RotationLimits = {
+  step: KEY_RING, genMax: 2 ** 20, budgetStart: 4, budgetPerRoster: 1, budgetPerHello: 8,
+  jumpMax: 256, jumpEvery: 15_000, jumpTotal: 4096,
+  sealDeadline: 1500, retryMs: 1000, ackTimeout: 1000, sends: 3, kfDeadline: 1000, kfGap: 250,
+  answerEvery: 4000, deviceBurst: 2, confirmMs: 2000, probeMs: 2000, askMax: 8,
+};
+
+/** What rotation records for telemetry: never a key, only peer IDs and generations. */
+export type KeyEvent =
+  | { kind: 'call_key_unacked'; peer: string; generation: number }
+  | { kind: 'call_key_acked_late'; peer: string; generation: number }
+  | { kind: 'call_key_seal_failed'; peer: string; generation: number }
+  | { kind: 'call_key_no_device'; peer: string; generation: number }
+  | { kind: 'call_key_refused'; peer: string; rule: 'ceiling' | 'step' | 'newer' | 'budget'; generation: number; jump: number }
+  | { kind: 'call_key_jump'; peer: string; from: number; to: number }
+  /** A `have` jump not made: JUMP_TOTAL spent, or another rot2 member has no budget left (§1.5). */
+  | { kind: 'call_key_jump_capped'; peer: string; reason: 'total' | 'budget' }
+  | { kind: 'call_key_gen_max'; generation: number }
+  | { kind: 'call_key_keyframe'; generation: number; n: 1 | 2 }
+  | { kind: 'call_key_stalled'; peer: string }
+  | { kind: 'call_media_stalled'; peer: string };
+
+type Hello = { v: 1; t: 'device'; device_id: string; caps?: string[]; have?: number };
 // `ask` names departed peers a receiver still needs a sender's current key to exclude.
-type Wire = { v: 1; t: 'device'; device_id: string } | { v: 1; t: 'key'; sealed: string } | { v: 1; t: 'ask'; gone: string[] };
+type Wire = Hello | { v: 1; t: 'key'; sealed: string } | { v: 1; t: 'ask'; gone: string[] } | { v: 1; t: 'ack'; generation: number; device_id: string };
+
+const DEVICE_ID = /^[A-Za-z0-9_-]{8,64}$/;
+const generationOk = (g: unknown): g is number => Number.isSafeInteger(g) && (g as number) >= 0;
 
 function parseWire(data: unknown): Wire | undefined {
   if (typeof data !== 'object' || data === null) return undefined;
   const d = data as Record<string, unknown>;
   if (d.v !== 1) return undefined;
-  if (d.t === 'device' && typeof d.device_id === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(d.device_id)) return { v: 1, t: 'device', device_id: d.device_id };
+  if (d.t === 'device' && typeof d.device_id === 'string' && DEVICE_ID.test(d.device_id)) {
+    const hello: Hello = { v: 1, t: 'device', device_id: d.device_id };
+    // Optional (rotation v2): old clients send neither and read neither.
+    if (Array.isArray(d.caps) && d.caps.length <= 16) hello.caps = d.caps.filter((c): c is string => typeof c === 'string' && c.length <= 32);
+    if (generationOk(d.have)) hello.have = d.have;
+    return hello;
+  }
   if (d.t === 'key' && typeof d.sealed === 'string' && d.sealed.length <= 8192) return { v: 1, t: 'key', sealed: d.sealed };
   if (d.t === 'ask' && Array.isArray(d.gone) && d.gone.length > 0 && d.gone.length <= GONE &&
     d.gone.every((g) => typeof g === 'string' && g.length > 0 && g.length <= 64)) return { v: 1, t: 'ask', gone: d.gone as string[] };
+  if (d.t === 'ack' && generationOk(d.generation) && typeof d.device_id === 'string' && DEVICE_ID.test(d.device_id)) return { v: 1, t: 'ack', generation: d.generation, device_id: d.device_id };
   return undefined;
 }
 
+/** A member peer's current device: the one its latest hello named, the only one keys go to. */
+interface DeviceRecord { readonly user_id: string; readonly device_id: string; rot2: boolean }
+
+type AckState = 'SEALING' | 'SENT' | 'ACKED' | 'UNACKED' | 'FAILED';
+interface Ack { device_id: string; state: AckState; sends: number; timer?: ReturnType<typeof setTimeout> }
+
+/** One rotation of our key: generation g, its raw key, and the acks of the rot2 devices sent g. */
+interface Rotation {
+  generation: number;
+  raw: Uint8Array;
+  /** The batch closed: seals that land now are signalled at once (§1.2 step 3). */
+  open: boolean;
+  /** Seals finished while the batch was open, signalled together when it closes. */
+  ready: (() => void)[];
+  switched: boolean;
+  acks: Map<string, Ack>;
+  keyframes: number;
+  firstKeyframe: number;
+  kfTimer?: ReturnType<typeof setTimeout>;
+}
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
 /**
  * This participant's call key for one call: minted at join, sealed to each member peer's device
- * when that peer names it, and replaced whenever anyone joins or leaves, before any await, so a
- * key reaches only peers that were members all the time it was current, and never one its `gone`
- * or an answer names. Peers' keys are accepted only through CallCrypto.open.
+ * when that peer names it, and replaced whenever anyone joins or leaves, so a key reaches only
+ * the peers of the roster it was minted for (§1.9), and never one its `gone` or an answer names.
+ * Peers' keys are accepted only through CallCrypto.open, and only within §1.5's bounds.
  *
- * A departure suspends both directions at once, before any await: nothing is sent until our
- * replacement key is in use, and a remaining peer's frames open only under a key that names
- * the departed peers in `gone`, so never under a key they hold. Its `gone` holds at most 64, so
- * the receiver asks for the rest by name; the sender answers with its current key naming them
- * once none is its member, and the receiver adds up every name its current key was sent with.
+ * Rotation v2: every key after the first adds 16 to the generation, so it overwrites the same
+ * slot (generation % 16) and the sender's key index never moves (§1.1). A rotation seals to every
+ * device in parallel, signals what is sealed in one batch when every first attempt has settled
+ * or SEAL_DEADLINE passed, and switches then, without waiting for retries (§1.2). rot2 receivers
+ * ack each key; the sender resends unacked keys twice and asks for at most two key frames (§1.4).
+ *
+ * A departure cuts both directions at once, before any await (the send barrier, §1.3): nothing
+ * readable is sent until our replacement key is in use, and a remaining peer's frames open only
+ * under a key that names the departed peers in `gone`. Its `gone` holds at most 64, so the
+ * receiver asks for the rest by name; the sender answers with its current key naming them once
+ * none is its member, and the receiver adds up every name its current key was sent with.
  */
-const RETRY_MS = 1000;
-
 export class CallKeys {
   private generation = 0;
-  private raw = new Uint8Array(32);
+  private rot: Rotation | undefined;
   private gone: string[] = [];
-  private readonly devices = new Map<string, { user_id: string; device_id: string }>();
+  private readonly devices = new Map<string, DeviceRecord>();
   private readonly members = new Map<string, string>();
-  // Each peer's newest key, the names it has had, and the generation installed.
+  // Each peer's newest accepted key, the names it has had, the generation installed, and the
+  // rotations of budget left for its next key (§1.5). All cleared when the peer leaves.
   private readonly latest = new Map<string, CallKey>();
   private readonly named = new Map<string, Set<string>>();
   private readonly taken = new Map<string, number>();
+  private readonly budget = new Map<string, number>();
   // Peers that left this call and are not back (-> user, '' once under two users). Every key
   // taken from anyone must name them all: a peer that has not seen one go may still send it keys.
   private readonly departed = new Map<string, string>();
   // A peer's device named before the roster names the peer (signals can overtake call state).
-  private readonly early = new Map<string, string>();
+  private readonly early = new Map<string, Hello>();
+  // Keys sealed on request, per peer (all cleared when the peer leaves): the last hello answer
+  // (or record change), the device changes answered or probed in the last answerEvery, and asks
+  // answered for one device and generation (the names answered, and when last). Requests from a
+  // member never make us seal more than these allow.
+  private readonly lastAnswer = new Map<string, { device_id: string; generation: number; at: number }>();
+  private readonly deviceChanges = new Map<string, number[]>();
+  // Peers whose record changed past deviceBurst: our hello goes with their next answer.
+  private readonly helloOwed = new Set<string>();
+  // Another device a peer's hello named while its record is a live rot2 device: it replaces the
+  // record only once confirmed (confirmMs, probeMs), so a stale or replayed hello cannot redirect
+  // our key away from the device in use. One per peer; the newest wins.
+  private readonly candidates = new Map<string, { record: DeviceRecord; since: number }>();
+  private readonly probes = new Map<string, { device_id: string; alive: boolean; timer?: ReturnType<typeof setTimeout> }>();
+  private readonly askAnswers = new Map<string, { device_id: string; generation: number; names: Set<string>; count: number; at: number }>();
+  // Each rot2 member's budget for our keys, as it counts it (§1.5), so a `have` jump never goes
+  // past what another member accepts. Reset to BUDGET_START whenever its device record is made
+  // or replaced (or changes rot2); + BUDGET_PER_ROSTER per member joining or leaving in each
+  // roster update we apply; + BUDGET_PER_HELLO per hello from it naming `have` (only recovery
+  // hellos do, which is when it adds that); − ⌈(g2 − g) / STEP⌉ for each of our mints after
+  // the first. Old clients have no budget rule and are not tracked.
+  private readonly credit = new Map<string, number>();
+  // `have` jumps (§1.5): when the last one was, and the generations they added beyond the step.
+  private lastJump = -Infinity;
+  private jumped = 0;
   private closed = false;
+  private readonly limits: RotationLimits;
 
   constructor(
     readonly callId: string,
@@ -243,11 +400,26 @@ export class CallKeys {
     private readonly frames: KeySink,
     private readonly signal: (peer: string, data: Wire) => void,
     private readonly onError: (e: unknown) => void,
-  ) {}
+    private readonly opts: {
+      /** Our key can no longer reach media (the overwrite failed): leave the call (§1.8 rule 4). */
+      onFatal?: (e: unknown) => void;
+      /** Our next generation would pass GEN_MAX: leave and join again for a fresh peer ID (§1.5). */
+      onRestart?: () => void;
+      onEvent?: (e: KeyEvent) => void;
+      limits?: Partial<RotationLimits>;
+    } = {},
+  ) {
+    this.limits = { ...LIMITS, ...opts.limits };
+  }
 
   /** Mints the first key; resolves once frames can be sent. */
   start(): Promise<void> {
     return this.rotate(false);
+  }
+
+  /** Our current generation (tests and telemetry). */
+  get currentGeneration(): number {
+    return this.generation;
   }
 
   /** The member peers in the call now (guests and self excluded), by peer ID -> user ID. */
@@ -261,14 +433,20 @@ export class CallKeys {
     }
     const joined = [...now].filter(([peer]) => !this.members.has(peer));
     for (const [p, u] of left) this.departed.set(p, this.departed.has(p) && this.departed.get(p) !== u ? '' : u);
+    // §1.3 step 1: every remaining sender's keys go at once, before any await.
     for (const peer of left.size > 0 ? this.members.keys() : []) {
       this.frames.dropPeer(peer);
       this.taken.delete(peer);
     }
     // A peer back as the same user is entitled to any key again, so none need exclude it.
     for (const [peer, user] of joined) if (this.departed.get(peer) === user) this.departed.delete(peer);
+    // §1.5: every member who joins or leaves earns each remaining sender one rotation of budget,
+    // since each of them mints one generation per roster update it applies.
+    const changes = left.size + joined.length;
+    for (const [peer, b] of this.budget) this.budget.set(peer, this.earn(b, changes * this.limits.budgetPerRoster));
+    for (const [peer, c] of this.credit) this.credit.set(peer, this.earn(c, changes * this.limits.budgetPerRoster));
     let rotation: Promise<void> | undefined;
-    if (left.size > 0 || joined.length > 0) {
+    if (changes > 0) {
       // Its key may already name the departure (it saw it first), or need not any more.
       for (const peer of this.members.keys()) void this.check(peer);
       // Our next key goes to the peers in `now`, so it never names one of them.
@@ -279,13 +457,42 @@ export class CallKeys {
     for (const [peer, user] of joined) {
       this.members.set(peer, user);
       // Ask for the peer's key, and say where ours can go.
-      this.signal(peer, { v: 1, t: 'device', device_id: this.crypto.deviceId });
-      const device = this.early.get(peer);
+      this.signal(peer, this.hello());
+      const early = this.early.get(peer);
       // Only the hellos used here go: one from a peer the roster names later still counts (M10).
       this.early.delete(peer);
-      if (device) hellos.push(this.onSignal(peer, { v: 1, t: 'device', device_id: device }));
+      if (early) hellos.push(this.onSignal(peer, early));
     }
     await Promise.all([...hellos, rotation]);
+  }
+
+  /**
+   * Every budget earning (a receiver's budget, and our mirror of each receiver's, for roster
+   * updates and recovery hellos) saturates at GEN_MAX / STEP rotations, the most any key can
+   * need, so both clients count identically however large the grants.
+   */
+  private earn(budget: number, grant: number): number {
+    return Math.min(budget + grant, Math.floor(this.limits.genMax / this.limits.step));
+  }
+
+  /** Our hello. A recovery hello (stall recovery, §1.2 receiver step 4) also names `have`. */
+  private hello(have?: number): Hello {
+    const h: Hello = { v: 1, t: 'device', device_id: this.crypto.deviceId, caps: [ROT2] };
+    if (have !== undefined) h.have = have;
+    return h;
+  }
+
+  /**
+   * Asks a member peer for its current key again, during a key-mismatch stall of its media (the
+   * caller decides that and paces it, §5.7). Earns that sender BUDGET_PER_HELLO rotations, and
+   * names our newest generation from it, so a sender we are ahead of can jump past it (§1.5).
+   */
+  recover(peer: string): boolean {
+    if (this.closed || !this.members.has(peer)) return false;
+    const b = this.budget.get(peer);
+    if (b !== undefined) this.budget.set(peer, this.earn(b, this.limits.budgetPerHello));
+    this.signal(peer, this.hello(this.latest.get(peer)?.generation));
+    return true;
   }
 
   async onSignal(peer: string, data: unknown): Promise<void> {
@@ -293,43 +500,287 @@ export class CallKeys {
     const user = this.members.get(peer);
     if (this.closed || !w) return;
     if (!user) {
-      if (w.t === 'device' && this.early.size < 64) this.early.set(peer, w.device_id);
+      // A hello from a peer the roster does not name yet is parked, never answered (§1.9).
+      if (w.t === 'device' && this.early.size < 64) this.early.set(peer, w);
       return;
     }
-    if (w.t === 'device') {
-      // Our own hello may have reached the peer before it listened: the first one heard from a
-      // peer is answered once with ours, so either side's hello is enough.
-      if (!this.devices.has(peer)) this.signal(peer, { v: 1, t: 'device', device_id: this.crypto.deviceId });
-      this.devices.set(peer, { user_id: user, device_id: w.device_id });
-      await this.deliver(peer);
-      return;
-    }
+    if (w.t === 'device') return this.onHello(peer, user, w);
     if (w.t === 'ask') {
       // Our current key was minted after our last roster change and went only to members.
-      if (w.gone.every((p) => !this.members.has(p))) await this.deliver(peer, 3, w.gone);
+      if (w.gone.every((p) => !this.members.has(p)) && this.mayAnswerAsk(peer, w.gone)) await this.deliver(peer, 3, w.gone);
       return;
     }
+    if (w.t === 'ack') return this.onAck(peer, w);
     const k = await this.crypto.open(user, w.sealed);
     if (k.call_id !== this.callId || k.room_id !== this.roomId || !Number.isInteger(k.generation) || unb64(k.key).byteLength !== 32) return;
     if (this.closed || this.members.get(peer) !== user) return;
-    // Only a newer key: an older one may be held by a peer that has since left. The same key
-    // again (an answer to an ask) adds to the names it has had.
+    this.answered?.(peer);
     const newest = this.latest.get(peer);
-    if (newest && (k.generation < newest.generation || (k.generation === newest.generation && k.key !== newest.key))) return;
-    if (newest?.generation === k.generation) {
+    // The same key again (a resend, or an answer to an ask or a hello) adds to the names it has
+    // had, and is acknowledged again once installed.
+    if (newest && k.generation === newest.generation && k.key === newest.key) {
       for (const p of k.gone) this.named.get(peer)?.add(p);
-    } else {
-      this.latest.set(peer, k);
-      this.named.set(peer, new Set(k.gone));
+      if (this.taken.get(peer) === k.generation) this.ack(peer, k.generation);
+      await this.check(peer);
+      return;
     }
+    const refused = this.refuse(peer, k.generation, newest?.generation);
+    if (refused) {
+      // Dropped after opening: no slot, no newest, no names, no budget, no ack, no ask (§1.5).
+      this.event({ kind: 'call_key_refused', peer, rule: refused, generation: k.generation, jump: newest ? k.generation - newest.generation : 0 });
+      return;
+    }
+    const b = this.budget.get(peer);
+    this.budget.set(peer, newest && b !== undefined ? b - Math.ceil((k.generation - newest.generation) / this.limits.step) : this.limits.budgetStart);
+    this.latest.set(peer, k);
+    this.named.set(peer, new Set(k.gone));
     await this.check(peer);
+  }
+
+  /** Stall recovery hears here when a key from peer opened, accepted or refused (§5.7). */
+  answered: ((peer: string) => void) | undefined;
+
+  /** §1.5: the rule a key with generation g from peer fails, if any. */
+  private refuse(peer: string, g: number, newest: number | undefined): 'ceiling' | 'step' | 'newer' | 'budget' | undefined {
+    const { genMax, step } = this.limits;
+    if (g > genMax) return 'ceiling';
+    if (this.devices.get(peer)?.rot2 && g % step !== 1) return 'step';
+    if (newest === undefined) return undefined;
+    // Only a newer key: an older one may be held by a peer that has since left, and the same
+    // generation under another key is not ours to choose between.
+    if (g <= newest) return 'newer';
+    if (g > newest + step * (this.budget.get(peer) ?? 0)) return 'budget';
+    return undefined;
+  }
+
+  private async onHello(peer: string, user: string, w: Hello): Promise<void> {
+    const prev = this.devices.get(peer);
+    const record: DeviceRecord = { user_id: user, device_id: w.device_id, rot2: w.caps?.includes(ROT2) ?? false };
+    let answer = false;
+    if (!prev) {
+      // Our own hello may have reached the peer before it listened: the first one heard from a
+      // peer is answered once with ours, so either side's hello is enough.
+      this.signal(peer, this.hello());
+      this.devices.set(peer, record);
+      this.resetCredit(peer);
+      answer = this.markAnswer(peer, true);
+    } else if (prev.device_id === w.device_id) {
+      // The same device again (the join's hello exchange, a recovery hello) keeps its record, so
+      // a delivery or resend under way for it stays current; only its caps are updated.
+      if (prev.rot2 !== record.rot2) {
+        prev.rot2 = record.rot2;
+        this.resetCredit(peer);
+      }
+      answer = this.markAnswer(peer, false);
+    } else if (prev.rot2 && this.rot) {
+      // Another device under the same peer ID, while the record can prove it is live (§1.4):
+      // nothing is sealed to the newcomer until it is confirmed.
+      this.candidate(peer, record);
+    } else {
+      // An old client's record cannot ack, so the newest hello wins, as before rotation v2.
+      answer = this.replace(peer, record);
+    }
+    // A recovery hello earned its sender BUDGET_PER_HELLO rotations for our keys (after any reset).
+    const credit = this.credit.get(peer);
+    if (w.have !== undefined && credit !== undefined) this.credit.set(peer, this.earn(credit, this.limits.budgetPerHello));
+    // A receiver ahead of us (§1.5 "Ahead"): jump past its newest, rate-limited and capped. The
+    // jump rotation sends the new key to every member, this peer included.
+    if (w.have !== undefined && w.have > this.generation) {
+      const target = this.jumpTarget(peer, w.have);
+      if (target !== undefined) return this.rotate(false, target);
+    }
+    if (!answer) return;
+    if (this.helloOwed.delete(peer)) this.signal(peer, this.hello());
+    await this.deliver(peer);
+  }
+
+  /**
+   * Notes a hello answer of our current generation to peer's current device, or a change of its
+   * record (`changed`). A same-device hello is answered unless that generation went to that
+   * device in the last answerEvery: only the device's own hellos (or a change of record) touch
+   * this, so no other request can hold back an answer it needs (§1.2 receiver step 4).
+   */
+  private markAnswer(peer: string, changed: boolean): boolean {
+    const to = this.devices.get(peer);
+    const rot = this.rot;
+    if (!to || !rot) return true;
+    const now = Date.now();
+    const last = this.lastAnswer.get(peer);
+    if (!changed && last && last.device_id === to.device_id && last.generation === rot.generation && now - last.at < this.limits.answerEvery) return false;
+    this.lastAnswer.set(peer, { device_id: to.device_id, generation: rot.generation, at: now });
+    return true;
+  }
+
+  /** A new or replaced device record (or a change of rot2): its budget for our keys starts over. */
+  private resetCredit(peer: string): void {
+    if (this.devices.get(peer)?.rot2) this.credit.set(peer, this.limits.budgetStart);
+    else this.credit.delete(peer);
+  }
+
+  /** Spends one of peer's deviceBurst seals for a device change (an answer or a probe). */
+  private spendDeviceChange(peer: string): boolean {
+    const now = Date.now();
+    const recent = (this.deviceChanges.get(peer) ?? []).filter((t) => now - t < this.limits.answerEvery);
+    this.deviceChanges.set(peer, recent);
+    if (recent.length >= this.limits.deviceBurst) return false;
+    recent.push(now);
+    return true;
+  }
+
+  /**
+   * Makes record peer's current device: the old device's ack states go, and acks naming it are
+   * ignored from now on (§1.4). Says hello to the new device (it may never have had ours, so it
+   * would not ack) and answers it, within deviceBurst; past that both wait for its next hello.
+   */
+  private replace(peer: string, record: DeviceRecord): boolean {
+    this.dropCandidate(peer);
+    this.dropAck(peer);
+    this.devices.set(peer, record);
+    this.resetCredit(peer);
+    this.markAnswer(peer, true);
+    if (!this.spendDeviceChange(peer)) {
+      this.helloOwed.add(peer);
+      return false;
+    }
+    this.helloOwed.delete(peer);
+    this.signal(peer, this.hello());
+    return true;
+  }
+
+  private candidate(peer: string, record: DeviceRecord): void {
+    const now = Date.now();
+    const c = this.candidates.get(peer);
+    if (c && c.record.device_id === record.device_id) {
+      c.record.rot2 = record.rot2;
+      // Asked again, later than any copy of one hello: a device really there (confirmMs).
+      if (now - c.since >= this.limits.confirmMs) void this.promote(peer);
+      return;
+    }
+    this.candidates.set(peer, { record, since: now });
+    // A candidate without rot2 never asks again: probe the current record instead.
+    if (!record.rot2 && !this.probes.has(peer) && this.spendDeviceChange(peer)) void this.probe(peer);
+  }
+
+  private async promote(peer: string): Promise<void> {
+    const c = this.candidates.get(peer);
+    if (!c || this.closed) return;
+    // Within deviceBurst like any device change; a promotion past it waits for the next hello.
+    if (this.replace(peer, c.record)) await this.deliver(peer);
+  }
+
+  private dropCandidate(peer: string): void {
+    this.candidates.delete(peer);
+    const p = this.probes.get(peer);
+    if (p) clearTimeout(p.timer);
+    this.probes.delete(peer);
+  }
+
+  /**
+   * Seals our current key to peer's current record once more. A live rot2 device acks it (a
+   * duplicate is acknowledged again, §1.4); with no ack for our current generation from that
+   * device within probeMs, or the device off its user's list, the candidate replaces it.
+   */
+  private async probe(peer: string): Promise<void> {
+    const to = this.devices.get(peer);
+    const rot = this.rot;
+    if (!to || !rot) return;
+    const p: { device_id: string; alive: boolean; timer?: ReturnType<typeof setTimeout> } = { device_id: to.device_id, alive: false };
+    this.probes.set(peer, p);
+    const key: CallKey = { room_id: this.roomId, call_id: this.callId, generation: rot.generation, key: b64(rot.raw), gone: this.gone };
+    let sealed: string | undefined;
+    let threw = false;
+    try {
+      sealed = await this.crypto.seal({ user_id: to.user_id, device_id: to.device_id }, key);
+    } catch {
+      threw = true;
+    }
+    if (this.probes.get(peer) !== p || this.closed || p.alive) return;
+    if (!threw && sealed === undefined) {
+      // Not on its user's signed list: it is not the device in use.
+      this.probes.delete(peer);
+      return this.promote(peer);
+    }
+    if (sealed && rot === this.rot && this.devices.get(peer) === to) this.signal(peer, { v: 1, t: 'key', sealed });
+    p.timer = setTimeout(() => {
+      if (this.probes.get(peer) !== p) return;
+      this.probes.delete(peer);
+      if (!p.alive && !this.closed && this.devices.get(peer)?.device_id === p.device_id) void this.promote(peer);
+    }, this.limits.probeMs);
+  }
+
+  /**
+   * Whether an ask may be answered now: one naming only peers already answered for this device
+   * and generation waits answerEvery, and at most askMax asks are answered per peer and
+   * generation, across device changes (enough to page through 512 departed peers, 64 at a time).
+   */
+  private mayAnswerAsk(peer: string, gone: string[]): boolean {
+    const to = this.devices.get(peer);
+    const rot = this.rot;
+    if (!to || !rot) return true;
+    const now = Date.now();
+    let a = this.askAnswers.get(peer);
+    // The count is the peer's for this generation, whatever device its hellos name since; only
+    // the names answered start again for another device, which has not had those answers.
+    if (!a || a.generation !== rot.generation) {
+      a = { device_id: to.device_id, generation: rot.generation, names: new Set(), count: 0, at: -Infinity };
+      this.askAnswers.set(peer, a);
+    } else if (a.device_id !== to.device_id) {
+      a.device_id = to.device_id;
+      a.names = new Set();
+      a.at = -Infinity;
+    }
+    if (a.count >= this.limits.askMax) return false;
+    if (gone.every((p) => a.names.has(p)) && now - a.at < this.limits.answerEvery) return false;
+    for (const p of gone) a.names.add(p);
+    a.count++;
+    a.at = now;
+    return true;
+  }
+
+  private jumpTarget(peer: string, have: number): number | undefined {
+    const { step, jumpMax, jumpEvery, jumpTotal } = this.limits;
+    if (this.jumped >= jumpTotal) {
+      this.event({ kind: 'call_key_jump_capped', peer, reason: 'total' });
+      return undefined;
+    }
+    const now = Date.now();
+    if (now - this.lastJump < jumpEvery) return undefined;
+    // The smallest generation ≡ 1 (mod 16) above `have`, at most jumpMax above our own, and
+    // adding at most what is left of jumpTotal beyond our own step.
+    let target = Math.floor((have - 1) / step) * step + step + 1;
+    target = Math.min(target, this.generation + jumpMax);
+    target = Math.min(target, this.generation + step + Math.floor((jumpTotal - this.jumped) / step) * step);
+    // No further than every other rot2 member accepts: STEP × its least remaining budget. With
+    // none left, no jump: this hello gets our current key, and neither the JUMP_EVERY slot nor
+    // JUMP_TOTAL is used.
+    const others = [...this.credit].filter(([r]) => r !== peer).map(([, c]) => c);
+    if (others.length > 0) {
+      target = Math.min(target, this.generation + step * Math.min(...others));
+      if (target <= this.generation) {
+        this.event({ kind: 'call_key_jump_capped', peer, reason: 'budget' });
+        return undefined;
+      }
+    }
+    this.lastJump = now;
+    this.jumped += target - this.generation - step;
+    this.event({ kind: 'call_key_jump', peer, from: this.generation, to: target });
+    return target;
   }
 
   /** The worker outlives the call: its key, held by this call's peers, is not used again. */
   close(): void {
+    // Once only: fatal() closes before its caller's dispose() closes again, and a sink whose
+    // cut throws must not stop that teardown from reaching the worker (§1.8 rule 4).
+    if (this.closed) return;
     this.closed = true;
-    this.frames.suspendSend();
-    for (const peer of this.members.keys()) this.frames.dropPeer(peer);
+    for (const p of this.probes.values()) clearTimeout(p.timer);
+    this.probes.clear();
+    this.endRotation();
+    try {
+      this.frames.suspendSend();
+    } finally {
+      for (const peer of this.members.keys()) this.frames.dropPeer(peer);
+    }
   }
 
   private forget(peer: string): void {
@@ -338,12 +789,35 @@ export class CallKeys {
     this.latest.delete(peer);
     this.named.delete(peer);
     this.taken.delete(peer);
+    this.budget.delete(peer);
+    this.credit.delete(peer);
+    this.lastAnswer.delete(peer);
+    this.deviceChanges.delete(peer);
+    this.helloOwed.delete(peer);
+    this.dropCandidate(peer);
+    this.askAnswers.delete(peer);
+    this.dropAck(peer);
     this.frames.dropPeer(peer);
+  }
+
+  private event(e: KeyEvent): void {
+    this.opts.onEvent?.(e);
+  }
+
+  /** Our key can no longer be written where frames are encrypted: stop everything (§1.8 rule 4). */
+  private fatal(e: unknown): void {
+    if (this.closed) return;
+    try {
+      this.close();
+    } catch {
+      // Already failing closed.
+    }
+    (this.opts.onFatal ?? this.onError)(e);
   }
 
   /**
    * Installs the peer's newest key once it has named every departed peer, in any order; else
-   * asks for up to 64 of the rest.
+   * asks for up to 64 of the rest. Acks it once every sink has taken it (§1.4).
    */
   private async check(peer: string): Promise<void> {
     const k = this.latest.get(peer);
@@ -356,38 +830,242 @@ export class CallKeys {
     }
     this.taken.set(peer, k.generation);
     await this.frames.setPeerKey(peer, k.generation, unb64(k.key));
+    if (this.latest.get(peer) === k && this.taken.get(peer) === k.generation) this.ack(peer, k.generation);
   }
 
-  private async rotate(suspend: boolean): Promise<void> {
-    this.generation++;
-    this.raw = crypto.getRandomValues(new Uint8Array(32));
-    const generation = this.generation;
-    const raw = this.raw;
-    // After a departure nothing more goes out under the key the departed peer holds. The peers
-    // get the new key first, so its frames open on arrival; then it is used.
-    if (suspend) this.frames.suspendSend();
-    await Promise.all([...this.devices.keys()].map((p) => this.deliver(p)));
-    if (generation === this.generation && !this.closed) await this.frames.setSendKey(generation, raw);
+  /** Acks generation to a peer whose current hello named rot2: old senders never get one. */
+  private ack(peer: string, generation: number): void {
+    if (this.closed || !this.devices.get(peer)?.rot2) return;
+    this.signal(peer, { v: 1, t: 'ack', generation, device_id: this.crypto.deviceId });
   }
 
-  /** `answer`: the departed peers an ask named, instead of our own `gone`. */
-  private async deliver(peer: string, tries = 3, answer?: string[]): Promise<void> {
-    const to = this.devices.get(peer);
-    if (!to) return;
-    const key: CallKey = { room_id: this.roomId, call_id: this.callId, generation: this.generation, key: b64(this.raw), gone: answer ?? this.gone };
-    // A newer key or the peer gone meanwhile (any roster change mints one): the newer delivery covers it.
-    const current = () => !this.closed && this.devices.get(peer) === to && key.generation === this.generation;
+  private endRotation(): void {
+    const rot = this.rot;
+    if (!rot) return;
+    clearTimeout(rot.kfTimer);
+    for (const a of rot.acks.values()) clearTimeout(a.timer);
+    rot.acks.clear();
+  }
+
+  private dropAck(peer: string): void {
+    const a = this.rot?.acks.get(peer);
+    if (!a) return;
+    clearTimeout(a.timer);
+    this.rot!.acks.delete(peer);
+  }
+
+  private async rotate(suspend: boolean, target?: number): Promise<void> {
+    const next = this.generation === 0 ? 1 : target ?? this.generation + this.limits.step;
+    // §1.3: after a departure nothing more goes out under the key the departed peer holds.
+    // Synchronous, before any await; a sink that cannot take it ends the call.
+    if (suspend) {
+      try {
+        this.frames.suspendSend();
+      } catch (e) {
+        this.fatal(e);
+        return;
+      }
+    }
+    if (next > this.limits.genMax) {
+      // Never mint above the ceiling: a fresh peer ID gives a fresh key state (§1.5).
+      this.event({ kind: 'call_key_gen_max', generation: this.generation });
+      this.close();
+      this.opts.onRestart?.();
+      return;
+    }
+    this.endRotation();
+    // Every rot2 member spends ⌈(next − generation) / STEP⌉ when it takes this key (one for an
+    // ordinary rotation); the first key costs nothing.
+    if (this.generation !== 0) {
+      const spend = Math.ceil((next - this.generation) / this.limits.step);
+      for (const [peer, c] of this.credit) this.credit.set(peer, c - spend);
+    }
+    this.generation = next;
+    const rot: Rotation = {
+      generation: next, raw: crypto.getRandomValues(new Uint8Array(32)), open: true, ready: [],
+      switched: false, acks: new Map(), keyframes: 0, firstKeyframe: 0,
+    };
+    this.rot = rot;
+    // Seal for every device in parallel; the batch closes when every first attempt has settled
+    // or at SEAL_DEADLINE, whichever comes first. Retries go on without holding the switch.
+    const firsts = [...this.devices.keys()].map((p) => new Promise<void>((settled) => void this.deliver(p, 3, undefined, settled)));
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([Promise.all(firsts), new Promise<void>((r) => { deadline = setTimeout(r, this.limits.sealDeadline); })]);
+    clearTimeout(deadline);
+    if (rot !== this.rot || this.closed) return;
+    rot.open = false;
+    // One synchronous loop: every key sealed so far goes out together.
+    for (const send of rot.ready.splice(0)) send();
     try {
-      const sealed = await this.crypto.seal(to, key);
-      if (sealed && current()) this.signal(peer, { v: 1, t: 'key', sealed });
+      await this.frames.setSendKey(rot.generation, rot.raw);
     } catch (e) {
+      this.fatal(e);
+      return;
+    }
+    if (rot !== this.rot || this.closed) return;
+    rot.switched = true;
+    // A key frame at the first valid ack, else at KF_DEADLINE (§1.4).
+    if ([...rot.acks.values()].some((a) => a.state === 'ACKED')) this.keyframe(rot);
+    else rot.kfTimer = setTimeout(() => this.keyframe(rot), this.limits.kfDeadline);
+  }
+
+  /**
+   * Seals our current key to the peer's current device and signals it. `answer`: the departed
+   * peers an ask named, instead of our own `gone`. `settled` hears when the first attempt is
+   * done, whatever its outcome (the batch, §1.2 step 3).
+   */
+  private async deliver(peer: string, tries = 3, answer?: string[], settled?: () => void): Promise<void> {
+    const to = this.devices.get(peer);
+    const rot = this.rot;
+    if (!to || !rot) {
+      settled?.();
+      return;
+    }
+    const key: CallKey = { room_id: this.roomId, call_id: this.callId, generation: rot.generation, key: b64(rot.raw), gone: answer ?? this.gone };
+    // A newer key or the peer gone meanwhile (any roster change mints one): the newer delivery
+    // covers it. Keys only ever follow the roster their generation was minted for (§1.9).
+    const current = () => !this.closed && this.devices.get(peer) === to && rot === this.rot;
+    if (to.rot2 && !rot.acks.has(peer)) rot.acks.set(peer, { device_id: to.device_id, state: 'SEALING', sends: 0 });
+    let sealed: string | undefined;
+    try {
+      sealed = await this.crypto.seal({ user_id: to.user_id, device_id: to.device_id }, key);
+    } catch (e) {
+      settled?.();
       // Nothing else resends while the roster stands still, so a failed seal is retried.
       if (tries > 1 && current()) {
-        await new Promise((r) => setTimeout(r, RETRY_MS));
+        await sleep(this.limits.retryMs);
         if (current()) return this.deliver(peer, tries - 1, answer);
         return;
       }
+      if (current()) {
+        this.failAck(peer, rot);
+        this.event({ kind: 'call_key_seal_failed', peer, generation: rot.generation });
+      }
       this.onError(e);
+      return;
     }
+    settled?.();
+    if (!current()) return;
+    if (!sealed) {
+      // Not on its user's signed list: no key, no error, recorded (§5.2 test 3).
+      this.failAck(peer, rot);
+      this.event({ kind: 'call_key_no_device', peer, generation: rot.generation });
+      return;
+    }
+    const send = () => {
+      if (!current()) return;
+      this.signal(peer, { v: 1, t: 'key', sealed: sealed! });
+      this.sent(peer, to, rot);
+    };
+    if (rot.open) rot.ready.push(send);
+    else send();
+  }
+
+  private failAck(peer: string, rot: Rotation): void {
+    const a = rot.acks.get(peer);
+    if (a && a.state === 'SEALING') {
+      a.state = 'FAILED';
+      this.maybeSecondKeyframe(rot);
+    }
+  }
+
+  /** A key went to a rot2 device: SENT(1), and a resend if no ack comes in time (§1.4). */
+  private sent(peer: string, to: DeviceRecord, rot: Rotation): void {
+    const a = rot.acks.get(peer);
+    if (!to.rot2 || !a || a.device_id !== to.device_id || a.state !== 'SEALING') return;
+    a.state = 'SENT';
+    a.sends = 1;
+    this.awaitAck(peer, to, rot, a);
+  }
+
+  private awaitAck(peer: string, to: DeviceRecord, rot: Rotation, a: Ack): void {
+    a.timer = setTimeout(() => {
+      a.timer = undefined;
+      if (rot !== this.rot || this.closed || a.state !== 'SENT' || this.devices.get(peer) !== to) return;
+      if (a.sends >= this.limits.sends) {
+        a.state = 'UNACKED';
+        this.event({ kind: 'call_key_unacked', peer, generation: rot.generation });
+        this.maybeSecondKeyframe(rot);
+        return;
+      }
+      // A resend re-seals (a new Olm message for the same key), never replays the ciphertext.
+      void this.reseal(peer, to, rot, a);
+    }, this.limits.ackTimeout * 2 ** (a.sends - 1));
+  }
+
+  private async reseal(peer: string, to: DeviceRecord, rot: Rotation, a: Ack): Promise<void> {
+    const key: CallKey = { room_id: this.roomId, call_id: this.callId, generation: rot.generation, key: b64(rot.raw), gone: this.gone };
+    let sealed: string | undefined;
+    try {
+      sealed = await this.crypto.seal({ user_id: to.user_id, device_id: to.device_id }, key);
+    } catch {
+      sealed = undefined;
+    }
+    if (rot !== this.rot || this.closed || a.state !== 'SENT' || this.devices.get(peer) !== to) return;
+    if (!sealed) {
+      a.state = 'FAILED';
+      this.event({ kind: 'call_key_seal_failed', peer, generation: rot.generation });
+      this.maybeSecondKeyframe(rot);
+      return;
+    }
+    this.signal(peer, { v: 1, t: 'key', sealed });
+    a.sends++;
+    this.awaitAck(peer, to, rot, a);
+  }
+
+  /**
+   * An ack never mints, sends or switches a key (§1.4). A valid one names our current
+   * generation and the peer's current rot2 device record, which must be waiting in SENT; it
+   * stops that record's resends and may ask for a key frame. Anything else is ignored.
+   */
+  private onAck(peer: string, w: { generation: number; device_id: string }): void {
+    const rot = this.rot;
+    const to = this.devices.get(peer);
+    // Any ack of our current generation from the current record answers a probe: it is the
+    // device in use, and the candidate that caused the probe is dropped.
+    const p = this.probes.get(peer);
+    if (p && rot && to && w.generation === rot.generation && w.device_id === p.device_id && to.device_id === p.device_id) {
+      p.alive = true;
+      this.dropCandidate(peer);
+    }
+    const a = rot?.acks.get(peer);
+    if (!rot || !to?.rot2 || !a || w.generation !== rot.generation || w.device_id !== to.device_id || a.device_id !== to.device_id) return;
+    if (a.state === 'UNACKED') {
+      a.state = 'ACKED';
+      this.event({ kind: 'call_key_acked_late', peer, generation: rot.generation });
+      return;
+    }
+    if (a.state !== 'SENT') return;
+    a.state = 'ACKED';
+    clearTimeout(a.timer);
+    a.timer = undefined;
+    if (rot.switched) this.keyframe(rot);
+    this.maybeSecondKeyframe(rot);
+  }
+
+  /** The first key frame of a rotation: at the first valid ack, or at KF_DEADLINE. */
+  private keyframe(rot: Rotation): void {
+    if (rot !== this.rot || this.closed || !rot.switched || rot.keyframes > 0) return;
+    clearTimeout(rot.kfTimer);
+    rot.keyframes = 1;
+    rot.firstKeyframe = Date.now();
+    this.frames.keyframe?.();
+    this.event({ kind: 'call_key_keyframe', generation: rot.generation, n: 1 });
+    this.maybeSecondKeyframe(rot);
+  }
+
+  /**
+   * The second and last: once every ack-capable device is final (ACKED, UNACKED or FAILED) and
+   * at least one acked, if that is more than kfGap after the first. With no ack at all there is
+   * exactly one, at the deadline.
+   */
+  private maybeSecondKeyframe(rot: Rotation): void {
+    if (rot !== this.rot || this.closed || rot.keyframes !== 1) return;
+    const acks = [...rot.acks.values()];
+    if (!acks.some((a) => a.state === 'ACKED') || acks.some((a) => a.state === 'SEALING' || a.state === 'SENT')) return;
+    rot.keyframes = 2;
+    if (Date.now() - rot.firstKeyframe <= this.limits.kfGap) return;
+    this.frames.keyframe?.();
+    this.event({ kind: 'call_key_keyframe', generation: rot.generation, n: 2 });
   }
 }
