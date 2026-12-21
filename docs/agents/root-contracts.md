@@ -37,7 +37,10 @@ When the user requests a durable behavior change, record it here or in the relev
   - A removal retires every LiveKit room of the chat room the user was handed a token for and,
     when the user is seated in the active call, its current room (and any room still being
     retired). Both are read after the fence. Removing a member neither seated nor recorded
-    holds no token and leaves the call alone (`TestSingleRemoveNeverJoinedMemberKeepsRoom`). `RemoveUser` fences the user from every room,
+    holds no token and leaves the call alone (`TestSingleRemoveNeverJoinedMemberKeepsRoom`). If
+    the record cannot be read, the removal retires the call's current room as for a seated user
+    (`RemoveUser` then visits every room with a call) and returns the error
+    (`TestSingleRemovalRetiresRoomWhenIssuedLookupFails`). `RemoveUser` fences the user from every room,
     reads the issued-room record once, and does this for every room the user is seated in, was
     handed a token for, or belongs to (`ListUserRoomIDs`) while it has an active call; a member
     room with neither is skipped (`TestSingleRemoveUserVisitsOnlyRoomsWithWork`).

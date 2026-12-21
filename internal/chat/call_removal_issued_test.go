@@ -2,6 +2,7 @@ package chat
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -339,5 +340,57 @@ func TestSingleRemoveUserVisitsOnlyRoomsWithWork(t *testing.T) {
 	}
 	if c.lk.live(oldRoom) || c.lk.connect(t, kept) {
 		t.Fatal("the revoked user's call kept its SFU room")
+	}
+}
+
+// failingIssuedStore fails every read of the issued-room record.
+type failingIssuedStore struct{ store.ChatStore }
+
+func (failingIssuedStore) CallIssuedRooms(context.Context, string) ([]store.CallIssuedRoom, error) {
+	return nil, errors.New("injected issued-room read failure")
+}
+
+// When the issued-room record cannot be read, a removal of a member who left the call (and an
+// account revocation of one who also left the chat room) still retires the call's room: the
+// retained token reaches no live room, the survivors move on, and the error is reported.
+func TestSingleRemovalRetiresRoomWhenIssuedLookupFails(t *testing.T) {
+	t.Parallel()
+	for name, remove := range map[string]func(c *sfuCall) error{
+		"remove": func(c *sfuCall) error { return c.m.Remove(context.Background(), c.room, "u3") },
+		"remove_user": func(c *sfuCall) error {
+			if _, err := c.st.Chat().RemoveRoomMember(context.Background(), "org-a", c.room, "u3"); err != nil {
+				t.Fatal(err)
+			}
+			return c.m.RemoveUser(context.Background(), "u3")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			c := newSFUCall(t, "host", "u2", "u3")
+			before := c.session(t)
+			kept := c.joins["u3"].LiveKitToken
+			c.m.Leave(ctx, c.room, "u3")
+			c.m.chatStore = failingIssuedStore{c.st.Chat()}
+
+			if err := remove(c); err == nil {
+				t.Fatal("a removal that could not read the issued-room record reported success")
+			}
+			after := c.session(t)
+			if after.Epoch != before.Epoch+1 || after.LiveKitRoom == before.LiveKitRoom {
+				t.Fatalf("the call stayed on %q after the removal", after.LiveKitRoom)
+			}
+			if c.lk.live(before.LiveKitRoom) || c.lk.connect(t, kept) {
+				t.Fatal("a removed user's kept token still reaches the call's room")
+			}
+			for _, u := range []string{"host", "u2"} {
+				if mig, ok := c.migrations()[u]; !ok || mig.Reason != "member_removed" || !c.lk.connect(t, mig.LiveKitToken) {
+					t.Fatalf("survivor %s migration %+v (present %v)", u, mig, ok)
+				}
+			}
+			if pending, err := c.st.Chat().PendingCallEvictions(ctx, "", "", 200); err != nil || len(pending) != 0 {
+				t.Fatalf("pending evictions after the retirement: %+v, %v", pending, err)
+			}
+		})
 	}
 }

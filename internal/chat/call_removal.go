@@ -211,7 +211,14 @@ func (m *CallManager) RemoveUser(ctx context.Context, userID string) error {
 		// Read after the fence: every token minted from here on was stopped by it, and every
 		// earlier one was recorded before it was minted.
 		if rows, err := m.chatStore.CallIssuedRooms(ctx, userID); err != nil {
+			// Without the record any active call may hold a room the user has a token for:
+			// each room reads it again and retires its call's room if that read fails too.
 			errs = append(errs, err)
+			m.mu.Lock()
+			for rid := range m.calls {
+				rooms[rid] = struct{}{}
+			}
+			m.mu.Unlock()
 		} else {
 			issued = &rows
 			for _, r := range rows {
@@ -254,6 +261,21 @@ func (m *CallManager) removeSingle(ctx context.Context, roomID, userID string, i
 	unlock := m.lockRetirement(roomID)
 	defer unlock()
 
+	// Every room of this chat room the user was handed a token for (the current one, an earlier
+	// epoch kept over a step-down, a room of an earlier call) is retired. Read after the fence.
+	// If the record cannot be read, the user may hold a token for the call's current room: it
+	// is retired as for a seated user (durably queued and retried), and the error is returned.
+	var errs []error
+	lookupFailed := false
+	if issued == nil && m.chatStore != nil {
+		rows, err := m.chatStore.CallIssuedRooms(ctx, userID)
+		if err != nil {
+			errs = append(errs, err)
+			lookupFailed = true
+		}
+		issued = &rows
+	}
+
 	m.mu.Lock()
 	var tenantID string
 	var retire []string
@@ -267,25 +289,19 @@ func (m *CallManager) removeSingle(ctx context.Context, roomID, userID string, i
 		// A seated user may hold a token for the call's rooms: they are retired. An unseated
 		// one holds a token only for a room recorded below; with none, the call is left alone.
 		// Read after the fence, so a join either is seen here or was refused by it.
+		seated := lookupFailed
 		for _, p := range c.peers {
 			if p.UserID == userID {
-				add(c.session.LiveKitRoom)
-				add(c.retiringRoom)
+				seated = true
 				break
 			}
 		}
+		if seated {
+			add(c.session.LiveKitRoom)
+			add(c.retiringRoom)
+		}
 	}
 	m.mu.Unlock()
-	// Every room of this chat room the user was handed a token for (the current one, an earlier
-	// epoch kept over a step-down, a room of an earlier call) is retired. Read after the fence.
-	var errs []error
-	if issued == nil && m.chatStore != nil {
-		rows, err := m.chatStore.CallIssuedRooms(ctx, userID)
-		if err != nil {
-			errs = append(errs, err)
-		}
-		issued = &rows
-	}
 	if issued != nil {
 		for _, r := range *issued {
 			if r.RoomID != roomID {
