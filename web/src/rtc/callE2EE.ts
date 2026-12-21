@@ -106,21 +106,21 @@ export class CallFrames implements KeySink {
   private readonly worker: Worker | undefined;
   private readonly local: FrameCipher | undefined;
   private readonly attached = new WeakSet<object>();
+  private closed = false;
 
   /**
    * onFailed hears each peer whose received frames do not open (stall recovery, §1.2); onBroken
-   * hears once if the worker fails, after which no key reaches the frames and the call must end.
+   * hears once if the frame encryption fails (the worker, a frame pipe that breaks while its
+   * link is in use, or the cipher itself), after which media cannot flow and the call must end.
    */
-  constructor(private readonly onFailed?: (peer: string) => void, onBroken?: (e: Error) => void) {
+  constructor(private readonly onFailed?: (peer: string) => void, private readonly onBroken?: (e: Error) => void) {
     if (scriptTransform()) {
       this.worker = frameWorker();
-      this.worker.onmessage = (e: MessageEvent<{ failed?: unknown }>) => {
+      this.worker.onmessage = (e: MessageEvent<{ failed?: unknown; broken?: unknown }>) => {
         if (typeof e.data?.failed === 'string') this.onFailed?.(e.data.failed);
+        if (e.data?.broken === true) this.fail('the call encryption failed');
       };
-      this.worker.onerror = this.worker.onmessageerror = () => {
-        this.close();
-        onBroken?.(new Error('the call encryption worker failed'));
-      };
+      this.worker.onerror = this.worker.onmessageerror = () => this.fail('the call encryption worker failed');
     } else if (legacyStreams()) {
       this.local = new FrameCipher();
     } else {
@@ -178,6 +178,13 @@ export class CallFrames implements KeySink {
     if (this.worker) this.worker.postMessage({ op: 'keyframe' } satisfies WorkerMessage);
   }
 
+  /** Once: the frames can no longer be encrypted, so the call ends (not after close()). */
+  private fail(why: string): void {
+    if (this.closed) return;
+    this.close();
+    this.onBroken?.(new Error(why));
+  }
+
   /**
    * Puts every sender and receiver of pc behind the cipher. Throws when one cannot be, so the
    * caller never negotiates (and so never sends) media around it.
@@ -186,12 +193,16 @@ export class CallFrames implements KeySink {
     for (const t of pc.getTransceivers()) {
       const kind = t.receiver.track.kind as MediaKind;
       if (kind === 'video' && !this.attached.has(t.sender)) onlyVP8(t);
-      this.attach(t.sender, { side: 'send', peer, kind });
-      this.attach(t.receiver, { side: 'recv', peer, kind });
+      // An encoded-streams pipe may end with an error when its link closes, its transceiver
+      // stops or its track goes: only a break while all of them are still in use is a failure.
+      const inUse = () => pc.signalingState !== 'closed' && t.currentDirection !== 'stopped';
+      const live = (track: MediaStreamTrack | null) => inUse() && !!track && track.readyState !== 'ended';
+      this.attach(t.sender, { side: 'send', peer, kind }, () => live(t.sender.track));
+      this.attach(t.receiver, { side: 'recv', peer, kind }, () => live(t.receiver.track));
     }
   }
 
-  private attach(end: LegacySender | LegacyReceiver, opts: FrameOptions): void {
+  private attach(end: LegacySender | LegacyReceiver, opts: FrameOptions, live: () => boolean): void {
     if (this.attached.has(end)) return;
     const Ctor = scriptTransform();
     if (this.worker && Ctor) {
@@ -199,7 +210,8 @@ export class CallFrames implements KeySink {
     } else if (this.local && end.createEncodedStreams) {
       const { readable, writable } = end.createEncodedStreams();
       const onFrame = opts.side === 'recv' ? (passed: boolean) => { if (!passed) this.onFailed?.(opts.peer); } : undefined;
-      void readable.pipeThrough(this.local.stream(opts, onFrame)).pipeTo(writable).catch(() => undefined);
+      const broken = () => this.fail('the call encryption failed');
+      void readable.pipeThrough(this.local.stream(opts, onFrame, broken)).pipeTo(writable).catch(() => { if (live()) broken(); });
     } else {
       throw new Error(UNSUPPORTED_BROWSER);
     }
@@ -207,10 +219,19 @@ export class CallFrames implements KeySink {
   }
 
   close(): void {
+    // Ending the call is not a failure: nothing reported after this (a pipe that ends with its
+    // links, an error the worker queued before terminate) is heard.
+    this.closed = true;
     if (!this.worker) return;
-    // Ending the call is not a failure: no error the worker queued before this is heard.
     this.worker.onerror = this.worker.onmessageerror = null;
     this.worker.terminate();
+  }
+}
+
+/** A receive key that did not reach every sink in time (installTimeout). */
+class InstallTimeout extends Error {
+  constructor() {
+    super('a call key could not be applied in time');
   }
 }
 
@@ -239,6 +260,12 @@ export interface RotationLimits {
   jumpTotal: number;
   sealDeadline: number;
   retryMs: number;
+  /**
+   * A receive key not handed to every sink within this is a sink that no longer works: the call
+   * ends. RECOVERY_MAX (§1.2 receiver step 4, 4.5 s): an install that alone takes the whole
+   * key-mismatch recovery target is a fault, not load, and by then both resends have come.
+   */
+  installTimeout: number;
   ackTimeout: number;
   /** Sends per device per rotation, the first included. */
   sends: number;
@@ -274,7 +301,7 @@ export interface RotationLimits {
 export const LIMITS: RotationLimits = {
   step: KEY_RING, genMax: 2 ** 20, budgetStart: 4, budgetPerRoster: 1, budgetPerHello: 8,
   jumpMax: 256, jumpEvery: 15_000, jumpTotal: 4096,
-  sealDeadline: 1500, retryMs: 1000, ackTimeout: 1000, sends: 3, kfDeadline: 1000, kfGap: 250,
+  sealDeadline: 1500, retryMs: 1000, installTimeout: 4500, ackTimeout: 1000, sends: 3, kfDeadline: 1000, kfGap: 250,
   answerEvery: 4000, deviceBurst: 2, confirmMs: 2000, probeMs: 2000, askMax: 8,
 };
 
@@ -365,6 +392,9 @@ export class CallKeys {
   private gone: string[] = [];
   private readonly devices = new Map<string, DeviceRecord>();
   private readonly members = new Map<string, string>();
+  // A fresh marker each time a peer joins, gone when it leaves: work started before an await
+  // goes on only for the same seat, never for the same peer ID back as the same user.
+  private readonly seats = new Map<string, object>();
   // Each peer's newest accepted key, the names it has had, the generation installed, and the
   // rotations of budget left for its next key (§1.5). All cleared when the peer leaves.
   private readonly latest = new Map<string, CallKey>();
@@ -372,7 +402,8 @@ export class CallKeys {
   private readonly taken = new Map<string, number>();
   // A key being handed to the sinks, per peer: it is taken (and acked) only if no drop or other
   // install came meanwhile, and a failed one is not, so the same key sent again installs then.
-  private readonly installing = new Map<string, { generation: number }>();
+  // again: the same key came again during the install, so a failed install is retried once.
+  private readonly installing = new Map<string, { generation: number; again: boolean }>();
   private readonly budget = new Map<string, number>();
   // Peers that left this call and are not back (-> user, '' once under two users). Every key
   // taken from anyone must name them all: a peer that has not seen one go may still send it keys.
@@ -462,7 +493,7 @@ export class CallKeys {
     let rotation: Promise<void> | undefined;
     if (changes > 0) {
       // Its key may already name the departure (it saw it first), or need not any more.
-      for (const peer of this.members.keys()) void this.check(peer);
+      for (const peer of this.members.keys()) void this.check(peer).catch((e: unknown) => this.onError(e));
       // Our next key goes to the peers in `now`, so it never names one of them.
       this.gone = [...this.gone, ...left.keys()].filter((p) => !now.has(p)).slice(-GONE);
       rotation = this.rotate(left.size > 0);
@@ -470,6 +501,7 @@ export class CallKeys {
     const hellos: Promise<void>[] = [];
     for (const [peer, user] of joined) {
       this.members.set(peer, user);
+      this.seats.set(peer, {});
       // Ask for the peer's key, and say where ours can go.
       this.signal(peer, this.hello());
       const early = this.early.get(peer);
@@ -525,9 +557,11 @@ export class CallKeys {
       return;
     }
     if (w.t === 'ack') return this.onAck(peer, w);
+    const seat = this.seats.get(peer);
     const k = await this.crypto.open(user, w.sealed);
     if (k.call_id !== this.callId || k.room_id !== this.roomId || !Number.isInteger(k.generation) || unb64(k.key).byteLength !== 32) return;
-    if (this.closed || this.members.get(peer) !== user) return;
+    // Opened for the seat it came to: a peer that left and is back meanwhile sends its key again.
+    if (this.closed || this.members.get(peer) !== user || this.seats.get(peer) !== seat) return;
     this.answered?.(peer);
     const newest = this.latest.get(peer);
     // The same key again (a resend, or an answer to an ask or a hello) adds to the names it has
@@ -799,6 +833,7 @@ export class CallKeys {
 
   private forget(peer: string): void {
     this.members.delete(peer);
+    this.seats.delete(peer);
     this.devices.delete(peer);
     this.latest.delete(peer);
     this.named.delete(peer);
@@ -836,24 +871,42 @@ export class CallKeys {
    */
   private async check(peer: string): Promise<void> {
     const k = this.latest.get(peer);
-    if (!k || this.taken.get(peer) === k.generation || this.installing.get(peer)?.generation === k.generation) return;
+    if (!k || this.taken.get(peer) === k.generation) return;
+    const pending = this.installing.get(peer);
+    if (pending?.generation === k.generation) {
+      pending.again = true;
+      return;
+    }
     const named = this.named.get(peer)!;
     const missing = [...this.departed.keys()].filter((p) => !named.has(p));
     if (missing.length > 0) {
       this.signal(peer, { v: 1, t: 'ask', gone: missing.slice(0, GONE) });
       return;
     }
-    const install = { generation: k.generation };
+    const install = { generation: k.generation, again: false };
     this.installing.set(peer, install);
-    let ours: boolean;
+    // Not ours any more if a drop or another key came while the sinks took this one.
+    const ours = () => this.installing.get(peer) === install;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await this.frames.setPeerKey(peer, k.generation, unb64(k.key));
+      await Promise.race([
+        this.frames.setPeerKey(peer, k.generation, unb64(k.key)),
+        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new InstallTimeout()), this.limits.installTimeout); }),
+      ]);
+    } catch (e) {
+      if (!ours()) return;
+      this.installing.delete(peer);
+      // A sink that never answers cannot take a later key either: the call ends (§1.8 rule 4).
+      if (e instanceof InstallTimeout) return this.fatal(e);
+      // Once more if the key came again meanwhile; a later failure waits for the next copy.
+      if (install.again && this.latest.get(peer) === k) return this.check(peer);
+      throw e;
     } finally {
-      // Not ours any more if a drop or another key came while the sinks took this one.
-      ours = this.installing.get(peer) === install;
-      if (ours) this.installing.delete(peer);
+      clearTimeout(timer);
     }
-    if (!ours || this.latest.get(peer) !== k) return;
+    if (!ours()) return;
+    this.installing.delete(peer);
+    if (this.latest.get(peer) !== k) return;
     this.taken.set(peer, k.generation);
     this.ack(peer, k.generation);
   }

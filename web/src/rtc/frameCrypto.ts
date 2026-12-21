@@ -135,11 +135,20 @@ export class FrameCipher {
     return frame;
   }
 
-  /** onFrame hears whether each frame was passed on (a dropped one leaves the decoder needing a key frame). */
-  stream(opts: FrameOptions, onFrame?: (passed: boolean) => void): TransformStream<EncodedFrame, EncodedFrame> {
+  /**
+   * onFrame hears whether each frame was passed on (a dropped one leaves the decoder needing a key
+   * frame). onFault hears when the cipher itself throws: the stream then errors and passes nothing.
+   */
+  stream(opts: FrameOptions, onFrame?: (passed: boolean) => void, onFault?: () => void): TransformStream<EncodedFrame, EncodedFrame> {
     return new TransformStream({
       transform: async (frame, out) => {
-        const done = await this.transform(opts, frame);
+        let done: EncodedFrame | undefined;
+        try {
+          done = await this.transform(opts, frame);
+        } catch (e) {
+          onFault?.();
+          throw e;
+        }
         if (done) out.enqueue(done);
         onFrame?.(done !== undefined);
       },

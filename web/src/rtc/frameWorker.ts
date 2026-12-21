@@ -35,6 +35,13 @@ function failed(peer: string): void {
   reported.set(peer, now);
   (self as unknown as { postMessage(m: unknown): void }).postMessage({ failed: peer });
 }
+// Tells the page once that the cipher failed: the call cannot go on encrypted (CallFrames ends it).
+let faulted = false;
+function broken(): void {
+  if (faulted) return;
+  faulted = true;
+  (self as unknown as { postMessage(m: unknown): void }).postMessage({ broken: true });
+}
 scope.onrtctransform = (e) => {
   const t = e.transformer;
   const video = t.options.kind === 'video';
@@ -57,6 +64,8 @@ scope.onrtctransform = (e) => {
     asked = Date.now();
     void t.sendKeyFrameRequest?.().catch(() => undefined);
   } : undefined;
-  void t.readable.pipeThrough(cipher.stream(t.options, onFrame)).pipeTo(t.writable)
+  // A pipe that ends with an error when its link closes is normal and the worker cannot tell it
+  // from any other, so only the cipher throwing (never part of a normal end) is reported.
+  void t.readable.pipeThrough(cipher.stream(t.options, onFrame, broken)).pipeTo(t.writable)
     .catch(() => undefined).finally(() => videoSenders.delete(t));
 };

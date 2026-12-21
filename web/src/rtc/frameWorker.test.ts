@@ -104,3 +104,16 @@ describe('frame worker send barrier (§1.3)', () => {
     expect(await opensUnder(newRaw, s.out[0])).toBe(true);
   });
 });
+
+describe('frame worker faults', () => {
+  it('tells the page once when the cipher throws, so the call ends', async () => {
+    const posted: unknown[] = [];
+    vi.spyOn(self as unknown as { postMessage: (m: unknown) => void }, 'postMessage').mockImplementation((m) => { posted.push(m); });
+    scope.onmessage!({ data: { op: 'send', index: 1, key: await frameKey(new Uint8Array(32).fill(1)) } });
+    vi.spyOn(crypto.subtle, 'encrypt').mockRejectedValue(new Error('key unusable'));
+    sender().push(0);
+    sender().push(0);
+    await drain();
+    expect(posted).toEqual([{ broken: true }]);
+  });
+});

@@ -696,7 +696,7 @@ describe('HybridCallController call encryption (E6)', () => {
       static instances: PeerConnection[] = [];
       localDescription: RTCSessionDescriptionInit | null = null;
       remoteDescription = null;
-      transceiver = { sender: { ...streams() } as { transform?: unknown }, receiver: { track: { kind: 'audio' }, ...streams() } as { transform?: unknown; track: { kind: string } }, setCodecPreferences: vi.fn() };
+      transceiver = { sender: { ...streams('send') } as { transform?: unknown }, receiver: { track: { kind: 'audio' }, ...streams('recv') } as { transform?: unknown; track: { kind: string } }, setCodecPreferences: vi.fn() };
       getTransceivers() { return [this.transceiver]; }
       createOffer = vi.fn(async () => ({ type: 'offer' as const, sdp: 'offer' }));
       setLocalDescription = vi.fn(async (d: RTCSessionDescriptionInit) => { this.localDescription = d; });
@@ -709,7 +709,8 @@ describe('HybridCallController call encryption (E6)', () => {
       constructor(public config: Record<string, unknown>) { PeerConnection.instances.push(this); }
     }
     // Chromium's older createEncodedStreams, when the browser has no RTCRtpScriptTransform.
-    const streams = () => legacy ? { createEncodedStreams: () => ({ readable: new ReadableStream(), writable: new WritableStream() }) } : {};
+    const pipes: { side: string; c: ReadableStreamDefaultController }[] = [];
+    const streams = (side: string) => legacy ? { createEncodedStreams: () => ({ readable: new ReadableStream({ start: (c) => { pipes.push({ side, c }); } }), writable: new WritableStream() }) } : {};
     vi.stubGlobal('RTCRtpScriptTransform', legacy ? undefined : ScriptTransform);
     if (legacy) vi.stubGlobal('RTCRtpSender', { prototype: { createEncodedStreams() {} } });
     vi.stubGlobal('Worker', FakeWorker);
@@ -729,7 +730,7 @@ describe('HybridCallController call encryption (E6)', () => {
       socket: () => socket, onChange: (s) => snapshots.push(s), onEnded: ended, onKeyFailure });
     const response: CallJoinResponse = { call_id: 'c', room_id: 'r', peer_id: 'a-self', mode: 'p2p_mesh',
       epoch: 1, sfu_sticky: false, ice_servers: [], peers: answerer ? [self, { ...peer, peer_id: '0-carol', user_id: 'u_carol' }] : [self, bob, guest] };
-    return { controller, response, PeerConnection, transforms, sendCallSignal, snapshots, ended, workers };
+    return { controller, response, PeerConnection, transforms, sendCallSignal, snapshots, ended, workers, pipes };
   }
 
   it('puts every member link behind the frame cipher and asks only members for keys', async () => {
@@ -797,6 +798,39 @@ describe('HybridCallController call encryption (E6)', () => {
     expect(w.onmessageerror).toBeNull();
     onerror(new Event('error'));
     expect(failed).toHaveBeenCalledTimes(1);
+
+    // The worker's cipher failed (frameWorker posts it): the same end.
+    const v = setup(false, false, false, failed);
+    await v.controller.start(v.response, { audio: false, video: false, protectIp: false });
+    (v.workers[0] as unknown as { onmessage: (e: { data: unknown }) => void }).onmessage({ data: { broken: true } });
+    expect(failed).toHaveBeenLastCalledWith(false, 'Encrypted call media stopped: the call encryption failed');
+  });
+
+  // Encoded streams (no worker): a frame pipe that breaks while its link is in use ends the call;
+  // one that ends with its closed link, or after the call ended, does not.
+  it('ends the call when an encoded-streams pipe breaks on a link in use, and only then', async () => {
+    const tick = () => new Promise((r) => setTimeout(r, 0));
+    const recvPipe = (t: ReturnType<typeof setup>) => t.pipes.find((p) => p.side === 'recv')!.c;
+    const failed = vi.fn();
+    const closed = setup(false, false, true, failed);
+    await closed.controller.start(closed.response, { audio: false, video: false, protectIp: false });
+    await tick();
+    closed.PeerConnection.instances[0].signalingState = 'closed';
+    recvPipe(closed).error(new Error('link closed'));
+    await tick();
+    const ended = setup(false, false, true, failed);
+    await ended.controller.start(ended.response, { audio: false, video: false, protectIp: false });
+    await tick();
+    ended.controller.dispose();
+    recvPipe(ended).error(new Error('call ended'));
+    await tick();
+    expect(failed).not.toHaveBeenCalled();
+
+    const t = setup(false, false, true, failed);
+    await t.controller.start(t.response, { audio: false, video: false, protectIp: false });
+    await tick();
+    recvPipe(t).error(new Error('pipe broke'));
+    await vi.waitFor(() => expect(failed).toHaveBeenCalledExactlyOnceWith(false, 'Encrypted call media stopped: the call encryption failed'));
   });
 
   it('puts an answered member link behind the cipher before the remote offer is applied', async () => {
