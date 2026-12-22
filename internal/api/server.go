@@ -895,7 +895,12 @@ func (s *Server) admin(h http.HandlerFunc, fresh bool) http.HandlerFunc {
 			return
 		}
 		if user.OrgID != "" {
-			if active, err := s.isTenantActive(r.Context(), user.OrgID); err != nil || !active {
+			active, err := s.isTenantActive(r.Context(), user.OrgID)
+			if err != nil {
+				s.writeUnavailable(w, err)
+				return
+			}
+			if !active {
 				s.writeError(w, http.StatusForbidden, "Organization is suspended or inactive")
 				return
 			}
@@ -918,7 +923,11 @@ func (s *Server) writeStepUp(w http.ResponseWriter, user *store.User) {
 	s.writeJSON(w, http.StatusForbidden, body)
 }
 
-// writeAuthError is the refusal for a failed AuthenticateRequest.
+// writeAuthError is the refusal for a failed AuthenticateRequest. Clients act on these answers:
+// the apps delete local data (encryption keys, decrypted stores) on 401 session_revoked, and the
+// hosted Android app drops its cached key on any other 401. So session_revoked is sent only for a
+// revocation record really read or written (store.ErrSessionRevoked), 401 only for no valid
+// credential (auth.SignedOut), and every store failure is 503 (writeUnavailable).
 func (s *Server) writeAuthError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, auth.ErrPasswordChangeRequired):
@@ -931,9 +940,25 @@ func (s *Server) writeAuthError(w http.ResponseWriter, err error) {
 		s.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Session expired", "code": "session_expired"})
 	case errors.Is(err, store.ErrAgentTokenExpired):
 		s.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Bot token expired; renew it in Bots & Agents", "code": "token_expired"})
-	default:
+	case auth.SignedOut(err):
 		s.writeError(w, http.StatusUnauthorized, "Authentication required")
+	default:
+		s.writeUnavailable(w, err)
 	}
+}
+
+// definiteAuthAnswer reports whether an AuthenticateRequest error is an answer about the
+// credential (signed out, password change required, org inactive) rather than the store failing.
+func definiteAuthAnswer(err error) bool {
+	return auth.SignedOut(err) || errors.Is(err, auth.ErrPasswordChangeRequired) || errors.Is(err, auth.ErrOrgInactive)
+}
+
+// writeUnavailable answers a request the store could not serve: 503, never 401, so a browser
+// keeps its session and a client its credentials and keys. The cause is logged, never sent.
+func (s *Server) writeUnavailable(w http.ResponseWriter, err error) {
+	log.Printf("[API] store unavailable: %v", err)
+	w.Header().Set("Retry-After", "5")
+	s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": s.config.Server.AppName + " is temporarily unavailable; try again", "code": "unavailable"})
 }
 
 func (s *Server) requireAuthenticated(h http.HandlerFunc) http.HandlerFunc {

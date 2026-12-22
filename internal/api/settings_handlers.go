@@ -57,6 +57,10 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user, _, err := s.sessions.AuthenticateRequest(r)
+	if err != nil && !definiteAuthAnswer(err) {
+		s.writeUnavailable(w, err)
+		return
+	}
 	if err != nil {
 		s.writeJSON(w, http.StatusOK, out)
 		return

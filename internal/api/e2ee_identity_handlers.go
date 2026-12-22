@@ -74,7 +74,12 @@ func verifyHybrid(pub *hybridsig.PublicKey, domain string, msg []byte, sig strin
 // stepUpWindow. Identity setup, reset and backup deletion all change what the user's other
 // devices and colleagues trust or can recover, so a stolen older session cannot do them.
 func (s *Server) e2eeFresh(w http.ResponseWriter, r *http.Request, user *store.User) bool {
-	if _, sess, _ := s.sessions.AuthenticateRequest(r); sess != nil && s.now().Sub(sess.CreatedAt) <= stepUpWindow {
+	_, sess, err := s.sessions.AuthenticateRequest(r)
+	if err != nil && !definiteAuthAnswer(err) {
+		s.writeUnavailable(w, err)
+		return false
+	}
+	if sess != nil && s.now().Sub(sess.CreatedAt) <= stepUpWindow {
 		return true
 	}
 	s.writeStepUp(w, user)
