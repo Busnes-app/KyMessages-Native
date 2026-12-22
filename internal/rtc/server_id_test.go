@@ -2,7 +2,8 @@ package rtc
 
 import "testing"
 
-// One server written differently is one server; another port, scheme or path is another.
+// One server written differently is one server; another port or scheme is another. A path
+// is not part of it: config keeps only KY_LIVEKIT_URL's origin, so a path would match nothing.
 func TestServerIDNormalizes(t *testing.T) {
 	t.Parallel()
 	for raw, want := range map[string]string{
@@ -13,7 +14,8 @@ func TestServerIDNormalizes(t *testing.T) {
 		"ws://127.0.0.1:7880":                      "http://127.0.0.1:7880",
 		"http://127.0.0.1:80/":                     "http://127.0.0.1",
 		"https://livekit.example.com:8443":         "https://livekit.example.com:8443",
-		"https://proxy.example.com/LiveKit//":      "https://proxy.example.com/LiveKit",
+		"https://proxy.example.com/LiveKit//":      "https://proxy.example.com",
+		"wss://livekit.example.com/rtc?x=1":        "https://livekit.example.com",
 		"wss://[2001:DB8::1]:443":                  "https://[2001:db8::1]",
 		"wss://[2001:db8::1]:7880":                 "https://[2001:db8::1]:7880",
 		"https://livekit.example.com.":             "https://livekit.example.com",

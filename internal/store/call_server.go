@@ -11,91 +11,123 @@ import (
 // Single-mode rooms and their queued retirements name the LiveKit server they are on
 // (migration 86), so a retirement is confirmed only by that server: a server switched off, or
 // replaced by another URL, leaves its rooms queued instead of letting another server's 404 clear
-// them.
+// them. A room an older version recorded names no server. Nobody knows where it is, so a "not
+// found" from the configured server proves nothing for it, however often it is repeated: it
+// stays queued, with its removal blocks, until the configured server confirms its deletion or an
+// operator drops it (ForgetCallRooms with Unrecorded). Each "not found" defers its next try by a
+// pause that doubles, so it costs one request per room per pause and blocks nothing else.
 
-// callServerSQL is the server a pending_call_evictions row p's room is on: its own, else the
-// one its room's token record names, else empty (no token was ever recorded for the room).
-const callServerSQL = `COALESCE(NULLIF(p.sfu_server,''), (SELECT MAX(i.sfu_server) FROM call_issued_rooms i WHERE i.tenant_id=p.tenant_id AND i.livekit_room=p.livekit_room), '')`
+// Unrecorded rooms are retried after unrecordedRetryMin, doubling with each "not found" up to
+// unrecordedRetryMax.
+const (
+	unrecordedRetryMin = time.Minute
+	unrecordedRetryMax = 24 * time.Hour
+)
+
+// roomServerSQL is the server the room of row alias (a pending_call_evictions or
+// call_issued_rooms row) is on: the one any of its queued or recorded rows names, else empty.
+func roomServerSQL(alias string) string {
+	q := `COALESCE((SELECT MAX(q.sfu_server) FROM pending_call_evictions q WHERE q.tenant_id=` + alias + `.tenant_id AND q.livekit_room=` + alias + `.livekit_room),'')`
+	i := `COALESCE((SELECT MAX(i.sfu_server) FROM call_issued_rooms i WHERE i.tenant_id=` + alias + `.tenant_id AND i.livekit_room=` + alias + `.livekit_room),'')`
+	return `(CASE WHEN ` + q + `>=` + i + ` THEN ` + q + ` ELSE ` + i + ` END)`
+}
+
+// callServerSQL is roomServerSQL of the pending_call_evictions row p.
+var callServerSQL = roomServerSQL("p")
 
 // CallEvictionQueue is the single-mode drain's view of the queue with one LiveKit server
 // configured (PendingCallEvictionsOn).
 type CallEvictionQueue struct {
 	// Work is what the configured server may retire now: its own rooms, and rooms whose server
-	// nobody knows that it has not yet answered "not found" for, or did a token lifetime ago.
+	// nobody knows that are due for another try.
 	Work []CallEviction
-	// Held counts the rows in scope that wait: rooms on another server (every room without a
-	// configured server), and Waiting.
-	Held int
-	// Waiting counts rooms whose server nobody knows that the configured server answered "not
-	// found" for less than a token lifetime ago (GoneFromUnknownServer).
-	Waiting int
+	// Other counts the rows in scope on another server (every recorded server when none is
+	// configured): only that server can retire them.
+	Other int
+	// Unrecorded counts the rows in scope whose server nobody knows that wait: deferred after a
+	// "not found", or every one when no server is configured.
+	Unrecorded int
 }
 
+// Held is every row in scope that waits.
+func (q CallEvictionQueue) Held() int { return q.Other + q.Unrecorded }
+
 // PendingCallEvictionsOn is PendingCallEvictions for single mode with server configured (empty
-// for none), for rooms whose server nobody knows waiting out unknownWait after the configured
-// server first reports them gone.
-func (c *chatStore) PendingCallEvictionsOn(ctx context.Context, server, tenantID, userID string, limit int, unknownWait time.Duration) (CallEvictionQueue, error) {
+// for none).
+func (c *chatStore) PendingCallEvictionsOn(ctx context.Context, server, tenantID, userID string, limit int) (CallEvictionQueue, error) {
 	var q CallEvictionQueue
 	where, args := pendingCallEvictionsScope(tenantID, userID)
-	if server == "" {
-		err := c.store.db.QueryRowContext(ctx, c.store.rebind(`SELECT COUNT(*) FROM pending_call_evictions p WHERE `+where), args...).Scan(&q.Held)
-		return q, err
+	now := c.store.dbNowMillis()
+	if server != "" {
+		var err error
+		q.Work, err = c.pendingCallEvictions(ctx, where+` AND (`+callServerSQL+`=? OR (`+callServerSQL+`='' AND p.retry_at<=`+now+`))`, append(args, server), limit)
+		if err != nil {
+			return q, err
+		}
 	}
-	waiting := `(` + callServerSQL + `='' AND p.gone_since>0 AND p.gone_since>` + c.store.dbNowMillis() + `-?)`
-	var err error
-	q.Work, err = c.pendingCallEvictions(ctx, where+` AND `+callServerSQL+` IN ('', ?) AND NOT `+waiting, append(args, server, unknownWait.Milliseconds()), limit)
-	if err != nil {
-		return q, err
-	}
-	err = c.store.db.QueryRowContext(ctx, c.store.rebind(`SELECT
- COALESCE(SUM(CASE WHEN `+callServerSQL+` NOT IN ('', ?) OR `+waiting+` THEN 1 ELSE 0 END), 0),
- COALESCE(SUM(CASE WHEN `+waiting+` THEN 1 ELSE 0 END), 0)
- FROM pending_call_evictions p WHERE `+where), append([]any{server, unknownWait.Milliseconds(), unknownWait.Milliseconds()}, args...)...).Scan(&q.Held, &q.Waiting)
+	err := c.store.db.QueryRowContext(ctx, c.store.rebind(`SELECT
+ COALESCE(SUM(CASE WHEN `+callServerSQL+` NOT IN ('', ?) THEN 1 ELSE 0 END), 0),
+ COALESCE(SUM(CASE WHEN `+callServerSQL+`='' AND (?='' OR p.retry_at>`+now+`) THEN 1 ELSE 0 END), 0)
+ FROM pending_call_evictions p WHERE `+where), append([]any{server, server}, args...)...).Scan(&q.Other, &q.Unrecorded)
 	return q, err
 }
 
-// GoneFromUnknownServer records that the configured server answered "not found" for e, a queued
-// room whose server nobody knows (an older version recorded it), and reports whether that answer
-// may clear it now: only once the first such answer (gone_since, database clock) is wait old.
-// "Not found" is what a server says both for a call that ended and for a room it never had, so
-// it clears the record only when no token minted for the room before that answer can still be
-// valid, whichever server issued it.
-func (c *chatStore) GoneFromUnknownServer(ctx context.Context, e CallEviction, wait time.Duration) (bool, error) {
-	now := c.store.dbNowMillis()
+// DeferUnrecordedCallRoom notes that the configured server answered "not found" for e, a queued
+// row whose room's server nobody knows: that proves nothing (the room may be on another
+// server), so the row stays and its next try waits a pause that doubles with each such answer.
+func (c *chatStore) DeferUnrecordedCallRoom(ctx context.Context, e CallEviction) error {
 	tenantID := normalizeTenant(e.TenantID)
-	if _, err := c.store.db.ExecContext(ctx, c.store.rebind(`UPDATE pending_call_evictions SET gone_since=`+now+` WHERE tenant_id=? AND livekit_room=? AND peer_id=? AND gone_since=0`), tenantID, e.LiveKitRoom, e.PeerID); err != nil {
-		return false, err
-	}
-	var aged int
-	err := c.store.db.QueryRowContext(ctx, c.store.rebind(`SELECT CASE WHEN gone_since<=`+now+`-? THEN 1 ELSE 0 END FROM pending_call_evictions WHERE tenant_id=? AND livekit_room=? AND peer_id=?`), wait.Milliseconds(), tenantID, e.LiveKitRoom, e.PeerID).Scan(&aged)
+	var retries int
+	err := c.store.db.QueryRowContext(ctx, c.store.rebind(`SELECT retries FROM pending_call_evictions WHERE tenant_id=? AND livekit_room=? AND peer_id=?`), tenantID, e.LiveKitRoom, e.PeerID).Scan(&retries)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil // cleared meanwhile: nothing left to clear
+		return nil // cleared meanwhile
 	}
-	return aged == 1, err
+	if err != nil {
+		return err
+	}
+	pause := unrecordedRetryMax
+	if retries < 20 && unrecordedRetryMin<<retries < unrecordedRetryMax {
+		pause = unrecordedRetryMin << retries
+	}
+	_, err = c.store.db.ExecContext(ctx, c.store.rebind(`UPDATE pending_call_evictions SET retries=retries+1, retry_at=`+c.store.dbNowMillis()+`+? WHERE tenant_id=? AND livekit_room=? AND peer_id=? AND retries=?`),
+		pause.Milliseconds(), tenantID, e.LiveKitRoom, e.PeerID, retries)
+	return err
 }
 
 // CallServerSettingKey is the server_settings key under which each single-mode start records
 // the LiveKit server it retires rooms on (rtc.ServerID; empty without LiveKit).
 const CallServerSettingKey = "calls.sfu_server"
 
-// CallServerRecords is what ForgetCallServer would drop for server: the queued and recorded
-// rooms on it, and the people recorded or blocked on them.
+// CallRoomSet names the rooms ForgetCallRooms drops: those on Server, or, with Unrecorded,
+// those whose server nobody knows (recorded by an older version). Exactly one of the two.
+type CallRoomSet struct {
+	Server     string
+	Unrecorded bool
+}
+
+// LeaseHold is a job lease the caller holds; ForgetCallRooms renews it as its transaction's
+// first statement and gives up when it is no longer held.
+type LeaseHold struct {
+	Name, Holder string
+	TTL          time.Duration
+}
+
+// ErrLeaseLost reports a lease that was no longer held when a transaction depending on it began.
+var ErrLeaseLost = errors.New("store: lease no longer held")
+
+// CallServerRecords is what ForgetCallRooms drops: the queued and recorded rooms, and the people
+// recorded or blocked on them.
 type CallServerRecords struct{ Rooms, People int }
 
-// callServerRoomsSQL lists (tenant_id, livekit_room) of every room on a server (one parameter
-// each side of the UNION, both the server).
-const callServerRoomsSQL = `SELECT tenant_id,livekit_room FROM call_issued_rooms WHERE sfu_server=?
- UNION SELECT p.tenant_id,p.livekit_room FROM pending_call_evictions p WHERE ` + callServerSQL + `=?`
-
-// ForgetCallServer drops, in one transaction, every queued retirement, block and token record
-// of the rooms on server, with an audit record (action call.server_forgotten): an operator's
-// statement that the server is shut down for good, so no token for its rooms can still be used.
-// With unrecorded, rooms with no server recorded count as on it too (they are stamped with it
-// first): with LiveKit switched off, no start stamps the rows an older version wrote with the
-// server they are on. Without apply it only counts. Never for a server that may still be running.
-func (c *chatStore) ForgetCallServer(ctx context.Context, server, actor string, apply, unrecorded bool) (CallServerRecords, error) {
+// ForgetCallRooms drops, in one transaction, every queued retirement, block and token record of
+// the rooms in set, with an audit record (action call.server_forgotten): an operator's statement
+// that the server they are on is shut down for good (with Unrecorded: every server the install
+// used other than the configured one), so no token for them can still be used. The transaction
+// first renews lease and stops if it is no longer held, so no instance can have started since
+// the caller checked. Without apply it only counts, and changes nothing.
+func (c *chatStore) ForgetCallRooms(ctx context.Context, set CallRoomSet, lease LeaseHold, actor string, apply bool) (CallServerRecords, error) {
 	var n CallServerRecords
-	if server == "" {
+	if (set.Server == "") == !set.Unrecorded {
 		return n, ErrInvalidInput
 	}
 	tx, err := c.store.db.BeginTx(ctx, nil)
@@ -103,54 +135,50 @@ func (c *chatStore) ForgetCallServer(ctx context.Context, server, actor string, 
 		return n, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if unrecorded {
-		for _, q := range []string{`UPDATE call_issued_rooms SET sfu_server=? WHERE sfu_server=''`,
-			`UPDATE pending_call_evictions SET sfu_server=? WHERE sfu_server='' AND NOT EXISTS (SELECT 1 FROM call_issued_rooms i WHERE i.tenant_id=pending_call_evictions.tenant_id AND i.livekit_room=pending_call_evictions.livekit_room)`} {
-			if _, err := tx.ExecContext(ctx, c.store.rebind(q), server); err != nil {
-				return n, err
-			}
-		}
-	}
-	rooms := `(` + callServerRoomsSQL + `)`
-	if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT COUNT(*) FROM `+rooms+` r`), server, server).Scan(&n.Rooms); err != nil {
+	now := c.store.dbNowMillis()
+	res, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE job_leases SET expires_at=`+now+`+? WHERE name=? AND holder=? AND expires_at>=`+now), lease.TTL.Milliseconds(), lease.Name, lease.Holder)
+	if err != nil {
 		return n, err
 	}
-	if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT COUNT(DISTINCT u) FROM (
- SELECT i.user_id AS u FROM call_issued_rooms i JOIN `+rooms+` r ON r.tenant_id=i.tenant_id AND r.livekit_room=i.livekit_room
- UNION SELECT p.user_id FROM pending_call_evictions p JOIN `+rooms+` r ON r.tenant_id=p.tenant_id AND r.livekit_room=p.livekit_room WHERE p.user_id<>'') x`),
-		server, server, server, server).Scan(&n.People); err != nil {
+	if rows, err := res.RowsAffected(); err != nil || rows != 1 {
+		return n, errors.Join(err, ErrLeaseLost)
+	}
+	// Every row takes its room's server first, so each statement below reads only its own row
+	// (rolled back without apply). Filling in only empty ones, row by row, gives every order the
+	// same result.
+	for _, q := range []string{
+		`UPDATE pending_call_evictions SET sfu_server=` + roomServerSQL("pending_call_evictions") + ` WHERE sfu_server=''`,
+		`UPDATE call_issued_rooms SET sfu_server=` + roomServerSQL("call_issued_rooms") + ` WHERE sfu_server=''`,
+	} {
+		if _, err := tx.ExecContext(ctx, q); err != nil {
+			return n, err
+		}
+	}
+	server := set.Server // "" with Unrecorded
+	if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT COUNT(*) FROM (
+ SELECT tenant_id,livekit_room FROM call_issued_rooms WHERE sfu_server=?
+ UNION SELECT tenant_id,livekit_room FROM pending_call_evictions WHERE sfu_server=?) r`), server, server).Scan(&n.Rooms); err != nil {
+		return n, err
+	}
+	if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT COUNT(*) FROM (
+ SELECT user_id FROM call_issued_rooms WHERE sfu_server=?
+ UNION SELECT user_id FROM pending_call_evictions WHERE sfu_server=? AND user_id<>'') x`), server, server).Scan(&n.People); err != nil {
 		return n, err
 	}
 	if !apply || n.Rooms == 0 {
 		return n, nil
 	}
-	// The rooms first: the delete of the records below changes which rows callServerSQL names.
-	type room struct{ tenant, lk string }
-	var found []room
-	rows, err := tx.QueryContext(ctx, c.store.rebind(callServerRoomsSQL), server, server)
-	if err != nil {
-		return n, err
-	}
-	for rows.Next() {
-		var r room
-		if err := rows.Scan(&r.tenant, &r.lk); err != nil {
-			rows.Close()
+	for _, q := range []string{`DELETE FROM pending_call_evictions WHERE sfu_server=?`, `DELETE FROM call_issued_rooms WHERE sfu_server=?`} {
+		if _, err := tx.ExecContext(ctx, c.store.rebind(q), server); err != nil {
 			return n, err
 		}
-		found = append(found, r)
 	}
-	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return n, err
-	}
-	for _, r := range found {
-		for _, q := range []string{`DELETE FROM pending_call_evictions WHERE tenant_id=? AND livekit_room=?`, `DELETE FROM call_issued_rooms WHERE tenant_id=? AND livekit_room=?`} {
-			if _, err := tx.ExecContext(ctx, c.store.rebind(q), r.tenant, r.lk); err != nil {
-				return n, err
-			}
-		}
+	resource := set.Server
+	if set.Unrecorded {
+		resource = "unrecorded"
 	}
 	if _, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO audit_records(user_id,action,resource,details,ip_address,created_at) VALUES(?,?,?,?,?,?)`),
-		actor, "call.server_forgotten", server, fmt.Sprintf("rooms=%d people=%d", n.Rooms, n.People), "", time.Now().UTC()); err != nil {
+		actor, "call.server_forgotten", resource, fmt.Sprintf("rooms=%d people=%d", n.Rooms, n.People), "", time.Now().UTC()); err != nil {
 		return n, err
 	}
 	if err := tx.Commit(); err != nil {

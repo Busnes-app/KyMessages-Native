@@ -1228,6 +1228,7 @@ func TestMeetingGuestSwitchDisableProtectsMembersAndRetriesReplacementSetup(t *t
 				mu.Unlock()
 				if !live {
 					w.WriteHeader(http.StatusNotFound)
+					_, _ = w.Write([]byte(`{"code":"not_found"}`))
 					return
 				}
 				_, _ = w.Write([]byte(`{}`))

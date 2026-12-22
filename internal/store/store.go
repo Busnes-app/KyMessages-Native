@@ -572,12 +572,12 @@ type ChatStore interface {
 	PendingCallEvictions(ctx context.Context, tenantID, userID string, limit int) ([]CallEviction, error)
 	// PendingCallEvictionsOn is the single-mode drain's view with LiveKit server configured (empty
 	// for none): the rows it can retire now, and how many in scope wait (call_server.go).
-	PendingCallEvictionsOn(ctx context.Context, server, tenantID, userID string, limit int, unknownWait time.Duration) (CallEvictionQueue, error)
-	// GoneFromUnknownServer notes a "not found" for a room whose server nobody knows and says
-	// whether it may clear the room now (call_server.go).
-	GoneFromUnknownServer(ctx context.Context, e CallEviction, wait time.Duration) (bool, error)
-	// ForgetCallServer drops what is queued and recorded for a LiveKit server shut down for good.
-	ForgetCallServer(ctx context.Context, server, actor string, apply, unrecorded bool) (CallServerRecords, error)
+	PendingCallEvictionsOn(ctx context.Context, server, tenantID, userID string, limit int) (CallEvictionQueue, error)
+	// DeferUnrecordedCallRoom notes a "not found" for a room whose server nobody knows: it stays
+	// queued and is tried again after a growing pause (call_server.go).
+	DeferUnrecordedCallRoom(ctx context.Context, e CallEviction) error
+	// ForgetCallRooms drops what is queued and recorded for rooms on a server shut down for good.
+	ForgetCallRooms(ctx context.Context, set CallRoomSet, lease LeaseHold, actor string, apply bool) (CallServerRecords, error)
 	ClearCallEviction(ctx context.Context, e CallEviction) error
 	// Single-mode call removal (call_removal.go).
 	QueueCallRemoval(ctx context.Context, e CallEviction, roomID string) error

@@ -426,7 +426,7 @@ func (m *CallManager) removeSingle(ctx context.Context, roomID, userID string, i
 		unknown := servers[lk] == ""
 		if err := m.retireRoomSingle(ctx, tenantID, roomID, lk, unknown); err != nil {
 			errs = append(errs, err)
-			// A room whose server nobody knows, gone from this server too recently, waits in the
+			// A room whose server nobody knows, which this server does not have, waits in the
 			// queue (drains retry it) unless its block could not be written: then the retry holds
 			// an in-memory fence until it succeeds.
 			if !errors.Is(err, ErrCallRetirementHeld) || !queued[lk] {
@@ -503,11 +503,10 @@ func (m *CallManager) retireRoomSingle(ctx context.Context, tenantID, roomID, lk
 		return errors.Join(prepErr, err)
 	}
 	if unknown && !found && m.chatStore != nil {
-		// Recorded by an older version, with no server: "not found" may be another server's.
-		ev := store.CallEviction{TenantID: tenantID, LiveKitRoom: lkRoom}
-		if gone, err := m.chatStore.GoneFromUnknownServer(ctx, ev, unknownServerWait); err != nil || !gone {
-			return errors.Join(prepErr, err, ErrCallRetirementHeld)
-		}
+		// Recorded by an older version, with no server: "not found" may be another server's. It
+		// stays queued (the drains try it again after a growing pause) with the user's block.
+		err := m.chatStore.DeferUnrecordedCallRoom(ctx, store.CallEviction{TenantID: tenantID, LiveKitRoom: lkRoom})
+		return errors.Join(prepErr, err, ErrCallRetirementHeld)
 	}
 	if m.chatStore != nil {
 		if err := m.chatStore.ClearCallEviction(ctx, store.CallEviction{TenantID: tenantID, LiveKitRoom: lkRoom}); err != nil {

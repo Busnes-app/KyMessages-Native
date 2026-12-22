@@ -62,7 +62,7 @@ func TestMigration86WaitsForItsLockWithRetries(t *testing.T) {
 		t.Fatalf("the migration finished in %s, before the reader let go", took)
 	}
 	var n int
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.columns WHERE table_name IN ('call_issued_rooms','pending_call_evictions') AND column_name IN ('sfu_server','gone_since')`).Scan(&n); err != nil || n != 3 {
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.columns WHERE table_name IN ('call_issued_rooms','pending_call_evictions') AND column_name IN ('sfu_server','retry_at','retries')`).Scan(&n); err != nil || n != 4 {
 		t.Fatalf("columns added: %d %v", n, err)
 	}
 }

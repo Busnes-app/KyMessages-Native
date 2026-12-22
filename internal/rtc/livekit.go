@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,6 +21,19 @@ const (
 	minTokenTTL     = 5 * time.Second
 	maxTokenTTL     = 60 * time.Minute
 )
+
+// APIError is a LiveKit RoomService answer other than 200: its HTTP status and, when the body
+// is a Twirp error, its code ("not_found", …).
+type APIError struct {
+	Method string
+	Status int
+	Code   string
+	Body   string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("livekit %s: status %d: %s", e.Method, e.Status, e.Body)
+}
 
 // Client talks to a LiveKit SFU using its Twirp RoomService API and signs HS256 access tokens.
 // Zero third-party dependencies: only Go standard library crypto and net/http.
@@ -136,9 +150,11 @@ func (c *Client) RemoveParticipantFound(ctx context.Context, room, identity stri
 	}, nil))
 }
 
-// found turns LiveKit's 404 into success that found nothing.
+// found turns LiveKit's own "not found" (HTTP 404 with the Twirp code not_found) into success
+// that found nothing. Any other answer, a proxy's 404 page included, stays an error.
 func found(err error) (bool, error) {
-	if err != nil && strings.Contains(err.Error(), "status 404") {
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound && apiErr.Code == "not_found" {
 		return false, nil
 	}
 	return err == nil, err
@@ -166,7 +182,14 @@ func (c *Client) twirp(ctx context.Context, method string, grant videoGrant, req
 		return fmt.Errorf("livekit %s: read body: %w", method, err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("livekit %s: status %d: %s", method, resp.StatusCode, strings.TrimSpace(string(body)))
+		apiErr := &APIError{Method: method, Status: resp.StatusCode, Body: strings.TrimSpace(string(body))}
+		var twirpErr struct {
+			Code string `json:"code"`
+		}
+		if json.Unmarshal(body, &twirpErr) == nil {
+			apiErr.Code = twirpErr.Code
+		}
+		return apiErr
 	}
 	if dst != nil && len(body) > 0 {
 		if err := json.Unmarshal(body, dst); err != nil {

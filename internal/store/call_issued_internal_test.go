@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"errors"
+	"maps"
 	"testing"
 	"time"
 
@@ -122,14 +124,14 @@ func TestErasedUsersRoomsKeepTheirServer(t *testing.T) {
 	if issued, err := chat.CallIssuedRooms(ctx, "gone"); err != nil || len(issued) != 0 {
 		t.Fatalf("records after erasure: %+v %v", issued, err)
 	}
-	if q, err := chat.PendingCallEvictionsOn(ctx, other, "", "", 200, time.Hour); err != nil || len(q.Work) != 0 || q.Held != 2 {
-		t.Fatalf("on another server: work %+v held %d %v", q.Work, q.Held, err)
+	if q, err := chat.PendingCallEvictionsOn(ctx, other, "", "", 200); err != nil || len(q.Work) != 0 || q.Held() != 2 {
+		t.Fatalf("on another server: work %+v held %d %v", q.Work, q.Held(), err)
 	}
-	if q, err := chat.PendingCallEvictionsOn(ctx, old, "", "", 200, time.Hour); err != nil || len(q.Work) != 2 || q.Held != 0 {
-		t.Fatalf("on the issuing server: work %+v held %d %v", q.Work, q.Held, err)
+	if q, err := chat.PendingCallEvictionsOn(ctx, old, "", "", 200); err != nil || len(q.Work) != 2 || q.Held() != 0 {
+		t.Fatalf("on the issuing server: work %+v held %d %v", q.Work, q.Held(), err)
 	}
-	if q, err := chat.PendingCallEvictionsOn(ctx, "", "", "", 200, time.Hour); err != nil || len(q.Work) != 0 || q.Held != 2 {
-		t.Fatalf("without LiveKit: work %+v held %d %v", q.Work, q.Held, err)
+	if q, err := chat.PendingCallEvictionsOn(ctx, "", "", "", 200); err != nil || len(q.Work) != 0 || q.Held() != 2 {
+		t.Fatalf("without LiveKit: work %+v held %d %v", q.Work, q.Held(), err)
 	}
 }
 
@@ -179,9 +181,10 @@ func TestCallServerColumnsKeepTheOlderVersionWorking(t *testing.T) {
 	}
 }
 
-// With LiveKit off no start stamps the rooms an older version recorded without a server: the
-// operator's forget names the server they were on, and only with unrecorded do they count.
-func TestForgetCallServerTakesUnrecordedRoomsOnlyWhenAsked(t *testing.T) {
+// forget-call-server drops exactly one set: the rooms on the server it names (a room's block
+// row goes with it even when only the room's other rows name the server), or with Unrecorded
+// those whose server nobody knows. The other sets stay.
+func TestForgetCallRoomsDropsOnlyTheNamedSet(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	opened, err := Open(ctx, testdb.Config(t))
@@ -194,20 +197,183 @@ func TestForgetCallServerTakesUnrecordedRoomsOnlyWhenAsked(t *testing.T) {
 	if _, err := chat.EnsureTenant(ctx, DefaultTenantID); err != nil {
 		t.Fatal(err)
 	}
-	if err := chat.RecordCallIssuedRoom(ctx, CallIssuedRoom{TenantID: DefaultTenantID, LiveKitRoom: "ky_old_e2", RoomID: "room", CallID: "c"}, []string{"u1"}); err != nil {
+	const a, b = "https://a.example", "https://b.example"
+	for lk, server := range map[string]string{"ky_a_e2": a, "ky_b_e2": b, "ky_u_e2": ""} {
+		if err := chat.RecordCallIssuedRoom(ctx, CallIssuedRoom{TenantID: DefaultTenantID, LiveKitRoom: lk, RoomID: "room", CallID: "c", Server: server}, []string{"u_" + lk[3:4]}); err != nil {
+			t.Fatal(err)
+		}
+		// A removal's room row and block row: written without a server, as QueueCallRemoval does.
+		if err := chat.QueueCallRemoval(ctx, CallEviction{TenantID: DefaultTenantID, LiveKitRoom: lk, UserID: "removed_" + lk[3:4]}, "room"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A room only the queue names, with its server on the room row only (as an erasure leaves it)
+	// and a block row without one.
+	if _, err := s.db.ExecContext(ctx, s.rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id,sfu_server) VALUES(?,?,?,?,?),(?,?,?,?,?)`),
+		DefaultTenantID, "ky_a_e4", "", "", a, DefaultTenantID, "ky_a_e4", CallRemovalMarker("room", "removed_x"), "removed_x", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := chat.QueueCallEviction(ctx, CallEviction{TenantID: DefaultTenantID, LiveKitRoom: "ky_never_e2"}); err != nil {
+	lease := holdLease(t, s, "single_instance", "forget")
+	rows := func() map[string]int {
+		t.Helper()
+		out := map[string]int{}
+		for _, q := range []string{`SELECT livekit_room FROM pending_call_evictions`, `SELECT livekit_room FROM call_issued_rooms`} {
+			r, err := s.db.QueryContext(ctx, q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for r.Next() {
+				var lk string
+				if err := r.Scan(&lk); err != nil {
+					t.Fatal(err)
+				}
+				out[lk]++
+			}
+			if err := errors.Join(r.Err(), r.Close()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return out
+	}
+	before := rows()
+
+	if n, err := chat.ForgetCallRooms(ctx, CallRoomSet{Server: a}, lease, "test", false); err != nil || n.Rooms != 2 || n.People != 3 {
+		t.Fatalf("count on A: %+v %v", n, err)
+	}
+	if got := rows(); !maps.Equal(got, before) {
+		t.Fatalf("a count changed rows: %v, was %v", got, before)
+	}
+	if n, err := chat.ForgetCallRooms(ctx, CallRoomSet{Server: a}, lease, "test", true); err != nil || n.Rooms != 2 {
+		t.Fatalf("forget A: %+v %v", n, err)
+	}
+	got := rows()
+	if got["ky_a_e2"] != 0 || got["ky_a_e4"] != 0 || got["ky_b_e2"] != before["ky_b_e2"] || got["ky_u_e2"] != before["ky_u_e2"] {
+		t.Fatalf("after forgetting A: %v, was %v", got, before)
+	}
+	if n, err := chat.ForgetCallRooms(ctx, CallRoomSet{Unrecorded: true}, lease, "test", true); err != nil || n.Rooms != 1 || n.People != 2 {
+		t.Fatalf("forget unrecorded: %+v %v", n, err)
+	}
+	got = rows()
+	if got["ky_u_e2"] != 0 || got["ky_b_e2"] != before["ky_b_e2"] {
+		t.Fatalf("after forgetting the unrecorded rooms: %v, was %v", got, before)
+	}
+	if _, err := chat.ForgetCallRooms(ctx, CallRoomSet{Server: b, Unrecorded: true}, lease, "test", true); err != ErrInvalidInput {
+		t.Fatalf("both sets: %v", err)
+	}
+	if _, err := chat.ForgetCallRooms(ctx, CallRoomSet{}, lease, "test", true); err != ErrInvalidInput {
+		t.Fatalf("no set: %v", err)
+	}
+}
+
+// The forget's transaction renews the single_instance lease first and stops if another holder
+// has it: an instance that started after the command checked finds nothing dropped under it.
+func TestForgetCallRoomsChecksTheLeaseInItsTransaction(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	opened, err := Open(ctx, testdb.Config(t))
+	if err != nil {
 		t.Fatal(err)
 	}
-	const old = "https://old.example"
-	if n, err := chat.ForgetCallServer(ctx, old, "test", true, false); err != nil || n.Rooms != 0 {
-		t.Fatalf("without unrecorded: %+v %v", n, err)
+	t.Cleanup(func() { _ = opened.Close() })
+	s := opened.(*SQLStore)
+	chat := s.Chat()
+	if _, err := chat.EnsureTenant(ctx, DefaultTenantID); err != nil {
+		t.Fatal(err)
 	}
-	if n, err := chat.ForgetCallServer(ctx, old, "test", true, true); err != nil || n.Rooms != 2 || n.People != 1 {
-		t.Fatalf("with unrecorded: %+v %v", n, err)
+	const a = "https://a.example"
+	if err := chat.RecordCallIssuedRoom(ctx, CallIssuedRoom{TenantID: DefaultTenantID, LiveKitRoom: "ky_a_e2", RoomID: "room", CallID: "c", Server: a}, []string{"u1"}); err != nil {
+		t.Fatal(err)
 	}
-	if q, err := chat.PendingCallEvictionsOn(ctx, "", "", "", 200, time.Hour); err != nil || len(q.Work) != 0 || q.Held != 0 {
-		t.Fatalf("left: %+v %d %v", q.Work, q.Held, err)
+	lease := holdLease(t, s, "single_instance", "forget")
+	// The command's lease lapses and an instance takes it.
+	if _, err := s.db.ExecContext(ctx, s.rebind(`UPDATE job_leases SET expires_at=0 WHERE name=?`), "single_instance"); err != nil {
+		t.Fatal(err)
 	}
+	if ok, err := s.AcquireLease(ctx, "single_instance", "instance", time.Minute); err != nil || !ok {
+		t.Fatalf("instance lease: %v %v", ok, err)
+	}
+	if _, err := chat.ForgetCallRooms(ctx, CallRoomSet{Server: a}, lease, "test", true); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("forget under another holder: %v", err)
+	}
+	if issued, err := chat.CallIssuedRooms(ctx, "u1"); err != nil || len(issued) != 1 {
+		t.Fatalf("records after the refused forget: %+v %v", issued, err)
+	}
+	// A lapsed lease nobody took is not held either.
+	if _, err := s.db.ExecContext(ctx, s.rebind(`DELETE FROM job_leases WHERE name=?`), "single_instance"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := chat.ForgetCallRooms(ctx, CallRoomSet{Server: a}, lease, "test", true); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("forget without the lease: %v", err)
+	}
+}
+
+// A room whose server nobody knows is tried on the configured server; a "not found" defers it
+// by a pause that doubles (1 min, 2 min, …, at most a day) and never clears it.
+func TestUnrecordedCallRoomRetriesWithAGrowingPause(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	opened, err := Open(ctx, testdb.Config(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = opened.Close() })
+	s := opened.(*SQLStore)
+	chat := s.Chat()
+	if _, err := chat.EnsureTenant(ctx, DefaultTenantID); err != nil {
+		t.Fatal(err)
+	}
+	const server = "https://b.example"
+	e := CallEviction{TenantID: DefaultTenantID, LiveKitRoom: "ky_u_e2"}
+	if err := chat.QueueCallEviction(ctx, e); err != nil {
+		t.Fatal(err)
+	}
+	pause := func() time.Duration {
+		t.Helper()
+		var retryAt, now int64
+		if err := s.db.QueryRowContext(ctx, `SELECT retry_at, `+s.dbNowMillis()+` FROM pending_call_evictions`).Scan(&retryAt, &now); err != nil {
+			t.Fatal(err)
+		}
+		return time.Duration(retryAt-now) * time.Millisecond
+	}
+	for i, want := range []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute} {
+		q, err := chat.PendingCallEvictionsOn(ctx, server, "", "", 200)
+		if err != nil || len(q.Work) != 1 || q.Work[0].Server != "" || q.Unrecorded != 0 {
+			t.Fatalf("try %d: %+v %v", i, q, err)
+		}
+		if err := chat.DeferUnrecordedCallRoom(ctx, q.Work[0]); err != nil {
+			t.Fatal(err)
+		}
+		if q, err := chat.PendingCallEvictionsOn(ctx, server, "", "", 200); err != nil || len(q.Work) != 0 || q.Unrecorded != 1 {
+			t.Fatalf("deferred %d: %+v %v", i, q, err)
+		}
+		if got := pause(); got < want-5*time.Second || got > want {
+			t.Fatalf("pause %d = %s, want %s", i, got, want)
+		}
+		// The pause passes.
+		if _, err := s.db.ExecContext(ctx, `UPDATE pending_call_evictions SET retry_at=0`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE pending_call_evictions SET retries=30`); err != nil {
+		t.Fatal(err)
+	}
+	if err := chat.DeferUnrecordedCallRoom(ctx, e); err != nil {
+		t.Fatal(err)
+	}
+	if got := pause(); got < 24*time.Hour-5*time.Second || got > 24*time.Hour {
+		t.Fatalf("longest pause = %s, want a day", got)
+	}
+	// Without LiveKit every one waits.
+	if q, err := chat.PendingCallEvictionsOn(ctx, "", "", "", 200); err != nil || len(q.Work) != 0 || q.Unrecorded != 1 {
+		t.Fatalf("without LiveKit: %+v %v", q, err)
+	}
+}
+
+// holdLease takes a job lease for the test and names it for ForgetCallRooms.
+func holdLease(t *testing.T, s *SQLStore, name, holder string) LeaseHold {
+	t.Helper()
+	if ok, err := s.AcquireLease(context.Background(), name, holder, time.Minute); err != nil || !ok {
+		t.Fatalf("lease: %v %v", ok, err)
+	}
+	return LeaseHold{Name: name, Holder: holder, TTL: time.Minute}
 }

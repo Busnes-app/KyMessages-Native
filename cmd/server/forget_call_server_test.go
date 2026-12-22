@@ -14,7 +14,8 @@ import (
 )
 
 // forget-call-server names one server, refuses the configured one, counts before it drops
-// anything, and drops only with -confirm.
+// anything, and drops only with -confirm. -unrecorded drops only the rooms recorded without a
+// server, also while a server is configured, and only with -earlier-servers-shut-down.
 func TestForgetCallServerCommand(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("KY_DB_DRIVER", "sqlite")
@@ -41,6 +42,10 @@ func TestForgetCallServerCommand(t *testing.T) {
 	if err := st.Chat().RecordCallIssuedRoom(ctx, store.CallIssuedRoom{TenantID: store.DefaultTenantID, LiveKitRoom: "ky_c_e2", RoomID: "room", CallID: "c", Server: "https://old.example.com"}, []string{"u1", "u2"}); err != nil {
 		t.Fatal(err)
 	}
+	// Recorded by an older version: no server.
+	if err := st.Chat().RecordCallIssuedRoom(ctx, store.CallIssuedRoom{TenantID: store.DefaultTenantID, LiveKitRoom: "ky_c_e1", RoomID: "room", CallID: "c"}, []string{"u3"}); err != nil {
+		t.Fatal(err)
+	}
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -58,6 +63,15 @@ func TestForgetCallServerCommand(t *testing.T) {
 	if _, err := run(); err == nil {
 		t.Fatal("no -url was accepted")
 	}
+	if _, err := run("-url", "https://old.example.com", "-unrecorded"); err == nil {
+		t.Fatal("-url with -unrecorded was accepted")
+	}
+	if _, err := run("-unrecorded", "-confirm"); err == nil || !strings.Contains(err.Error(), "-earlier-servers-shut-down") {
+		t.Fatalf("-unrecorded -confirm without the confirmation: %v", err)
+	}
+	if out, err := run("-unrecorded"); err != nil || !strings.Contains(out, "1 call rooms on no recorded server") || !strings.Contains(out, "naming 1 people") {
+		t.Fatalf("unrecorded count: %q %v", out, err)
+	}
 	out, err := run("-url", "wss://old.example.com")
 	if err != nil || !strings.Contains(out, "1 call rooms on https://old.example.com") || !strings.Contains(out, "naming 2 people") || !strings.Contains(out, "Nothing changed") {
 		t.Fatalf("count: %q %v", out, err)
@@ -69,9 +83,15 @@ func TestForgetCallServerCommand(t *testing.T) {
 	if out, err := run("-url", "https://old.example.com"); err != nil || !strings.Contains(out, "Nothing is queued") {
 		t.Fatalf("after: %q %v", out, err)
 	}
+	if out, err := run("-unrecorded"); err != nil || !strings.Contains(out, "1 call rooms on no recorded server") {
+		t.Fatalf("-url touched the unrecorded room: %q %v", out, err)
+	}
+	if out, err := run("-unrecorded", "-earlier-servers-shut-down", "-confirm"); err != nil || !strings.Contains(out, "Dropped 1 call rooms on no recorded server") {
+		t.Fatalf("unrecorded confirm: %q %v", out, err)
+	}
 	var help bytes.Buffer
 	_ = runForgetCallServer([]string{"-h"}, &help)
-	if !strings.Contains(help.String(), "shut down for good") {
+	if !strings.Contains(help.String(), "shut down for good") || !strings.Contains(help.String(), "-earlier-servers-shut-down") {
 		t.Fatalf("help: %q", help.String())
 	}
 }
@@ -111,12 +131,12 @@ func TestForgetCallServerNeedsTheInstanceStopped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := forgetCallServer(ctx, st, old, true); !errors.Is(err, errInstanceRunning) {
+	if _, err := forgetCallServer(ctx, st, store.CallRoomSet{Server: old}, true); !errors.Is(err, errInstanceRunning) {
 		t.Fatalf("while running: %v", err)
 	}
 	running.release()
 
-	if _, err := forgetCallServer(ctx, st, current, true); err == nil || !strings.Contains(err.Error(), "last started with") {
+	if _, err := forgetCallServer(ctx, st, store.CallRoomSet{Server: current}, true); err == nil || !strings.Contains(err.Error(), "last started with") {
 		t.Fatalf("the server the last start used: %v", err)
 	}
 
@@ -129,13 +149,13 @@ func TestForgetCallServerNeedsTheInstanceStopped(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `ALTER TABLE audit_records RENAME TO audit_records_off`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := forgetCallServer(ctx, st, old, true); err == nil {
+	if _, err := forgetCallServer(ctx, st, store.CallRoomSet{Server: old}, true); err == nil {
 		t.Fatal("a forget that could not be audited succeeded")
 	}
 	if _, err := db.ExecContext(ctx, `ALTER TABLE audit_records_off RENAME TO audit_records`); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := st.Chat().ForgetCallServer(ctx, old, "test", false, false); err != nil || n.Rooms != 1 {
+	if n, err := forgetCallServer(ctx, st, store.CallRoomSet{Server: old}, false); err != nil || n.Rooms != 1 {
 		t.Fatalf("after the interrupted forget: %+v %v", n, err)
 	}
 	// The forget gave the lease back: an instance starts.
@@ -145,10 +165,23 @@ func TestForgetCallServerNeedsTheInstanceStopped(t *testing.T) {
 	}
 	again.release()
 
-	if n, err := forgetCallServer(ctx, st, old, true); err != nil || n.Rooms != 1 {
+	if n, err := forgetCallServer(ctx, st, store.CallRoomSet{Server: old}, true); err != nil || n.Rooms != 1 {
 		t.Fatalf("forget once stopped: %+v %v", n, err)
 	}
-	if n, err := st.Chat().ForgetCallServer(ctx, current, "test", false, false); err != nil || n.Rooms != 1 {
+	// The current server's room is still there.
+	hold := claimForTest(t, st)
+	if n, err := st.Chat().ForgetCallRooms(ctx, store.CallRoomSet{Server: current}, hold, "test", false); err != nil || n.Rooms != 1 {
 		t.Fatalf("the current server's room: %+v %v", n, err)
 	}
+}
+
+// claimForTest takes the single_instance lease for the test's lifetime and names it for the store.
+func claimForTest(t *testing.T, st store.Store) store.LeaseHold {
+	t.Helper()
+	l, err := claimSingleInstance(context.Background(), st, singleInstanceTTL, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(l.release)
+	return store.LeaseHold{Name: singleInstanceLease, Holder: l.holder, TTL: singleInstanceTTL}
 }

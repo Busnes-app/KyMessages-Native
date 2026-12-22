@@ -146,14 +146,15 @@ func TestCallRetirementWithLiveKitOffWaitsUntilTheServerIsForgotten(t *testing.T
 		t.Fatalf("queued %d, deleted %v", f.queued(), f.lk.deletedRooms())
 	}
 	ctx := context.Background()
-	counted, err := f.st.Chat().ForgetCallServer(ctx, issuer, "test", false, true)
+	lease := f.forgetLease()
+	counted, err := f.st.Chat().ForgetCallRooms(ctx, store.CallRoomSet{Server: issuer}, lease, "test", false)
 	if err != nil || counted.Rooms != 1 || counted.People != 2 {
 		t.Fatalf("count = %+v %v, want 1 room naming alice and bob", counted, err)
 	}
 	if f.queued() == 0 {
 		t.Fatal("counting dropped something")
 	}
-	if dropped, err := f.st.Chat().ForgetCallServer(ctx, issuer, "test", true, true); err != nil || dropped != counted {
+	if dropped, err := f.st.Chat().ForgetCallRooms(ctx, store.CallRoomSet{Server: issuer}, lease, "test", true); err != nil || dropped != counted {
 		t.Fatalf("drop = %+v %v, want %+v", dropped, err, counted)
 	}
 	if n := f.queued(); n != 0 {
@@ -167,7 +168,7 @@ func TestCallRetirementWithLiveKitOffWaitsUntilTheServerIsForgotten(t *testing.T
 	if rec, err := f.st.Audit().LatestAuditRecord(ctx, "call.server_forgotten"); err != nil || rec.Resource != issuer {
 		t.Fatalf("audit %+v %v", rec, err)
 	}
-	if _, err := f.st.Chat().ForgetCallServer(ctx, "", "test", true, true); err != store.ErrInvalidInput {
+	if _, err := f.st.Chat().ForgetCallRooms(ctx, store.CallRoomSet{}, lease, "test", true); err != store.ErrInvalidInput {
 		t.Fatalf("an empty server: %v", err)
 	}
 }
@@ -212,13 +213,22 @@ func (f *removalFixture) olderRoom(issued, guest string, users ...string) {
 	}
 }
 
-// age moves every "not found" answer about rooms whose server nobody knows back by d.
-func (f *removalFixture) age(d time.Duration) {
+// letTimePass makes every deferred try due, as if every pause had passed.
+func (f *removalFixture) letTimePass() {
 	f.t.Helper()
-	db, rebind := f.rawDB()
-	if _, err := db.ExecContext(context.Background(), rebind(`UPDATE pending_call_evictions SET gone_since=gone_since-? WHERE gone_since>0`), d.Milliseconds()); err != nil {
+	db, _ := f.rawDB()
+	if _, err := db.ExecContext(context.Background(), `UPDATE pending_call_evictions SET retry_at=0`); err != nil {
 		f.t.Fatal(err)
 	}
+}
+
+// forgetLease takes the single_instance lease, as forget-call-server does with KyMessages stopped.
+func (f *removalFixture) forgetLease() store.LeaseHold {
+	f.t.Helper()
+	if ok, err := f.st.AcquireLease(context.Background(), "single_instance", "forget-test", time.Minute); err != nil || !ok {
+		f.t.Fatalf("lease: %v %v", ok, err)
+	}
+	return store.LeaseHold{Name: "single_instance", Holder: "forget-test", TTL: time.Minute}
 }
 
 func (f *removalFixture) queuedRoom(lk string) bool {
@@ -235,70 +245,90 @@ func (f *removalFixture) queuedRoom(lk string) bool {
 	return false
 }
 
-// Upgraded and switched from server A to server B in one step: what the older version recorded
-// names no server, so B's "not found" (B never had those rooms) does not clear it at once, for a
-// room a member holds a token for or a guest room queued alone. The start goes on; a removal
-// stays pending; only a token lifetime after B's first answer are they cleared.
-func TestUpgradeAndServerSwitchInOneStepKeepsOlderRoomsATokenLifetime(t *testing.T) {
+// Upgraded and switched from server A to server B in one step, while someone is still connected
+// to A: what the older version recorded names no server, and B's "not found" (B never had those
+// rooms) proves nothing for it, however often and however long it is repeated. The start goes
+// on; the room, the removed member's block and the guest room stay queued; a new call in the
+// same chat room and another member's removal are not held up. Only the operator's explicit
+// forget-call-server -unrecorded drops them.
+func TestUpgradeAndServerSwitchKeepOlderRoomsUntilForgotten(t *testing.T) {
 	t.Parallel()
-	f := newRemovalFixture(t, map[string]string{"bob": "member"}, nil)
+	f := newRemovalFixture(t, map[string]string{"bob": "member", "carol": "member"}, nil)
 	f.olderRoom("ky_older_e2", "ky_older_guest_e2", "alice", "bob")
 	other, otherURL := deletingLiveKit(t)
 	other.missing.Store(true)
 
 	f.restart(otherURL)
+	wantRetirementPending(t, f.remove("alice", "bob"))
+	ctx := context.Background()
+	room := strings.TrimPrefix(f.room, "/api/v1/rooms/")
+	blocked := func() bool {
+		t.Helper()
+		got, err := f.st.Chat().CallRemovalsPending(ctx, store.DefaultTenantID, room, []string{f.ids["bob"]})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got[f.ids["bob"]]
+	}
+	// A long time passes: every pause runs out again and again, and B keeps saying not found.
+	for range 12 {
+		f.letTimePass()
+		if err := api.CallsForTest(f.srv).DrainCleanup(ctx, store.DefaultTenantID, ""); !errors.Is(err, chat.ErrCallRetirementHeld) {
+			t.Fatalf("drain = %v, want held", err)
+		}
+	}
+	f.restart(otherURL) // and a restart does not clear them either
 	for _, lk := range []string{"ky_older_e2", "ky_older_guest_e2"} {
 		if !f.queuedRoom(lk) {
 			t.Fatalf("%s cleared by another server's not found", lk)
 		}
 	}
+	if !blocked() {
+		t.Fatal("bob's block went without its room")
+	}
 	if contains(f.lk.deletedRooms(), "ky_older_e2") {
 		t.Fatal("the old server was asked though it is not configured")
 	}
-	wantRetirementPending(t, f.remove("alice", "bob"))
-	ctx := context.Background()
-	if err := api.CallsForTest(f.srv).DrainCleanup(ctx, store.DefaultTenantID, ""); !errors.Is(err, chat.ErrCallRetirementHeld) {
-		t.Fatalf("drain within a token lifetime = %v, want held", err)
+	// Nothing else waits on them: a new call in the same chat room, and carol's removal from it.
+	f.join("alice")
+	f.join("carol")
+	if rec := f.remove("alice", "carol"); rec.Code != http.StatusOK {
+		t.Fatalf("carol's removal = %d %s", rec.Code, rec.Body)
 	}
-	// A token lifetime after B first said not found, no token minted before it is valid.
-	f.age(rtc.DefaultTokenTTL)
-	if err := api.CallsForTest(f.srv).DrainCleanup(ctx, "", ""); err != nil {
-		t.Fatal(err)
+
+	// The operator confirms every earlier server is shut down for good.
+	if n, err := f.st.Chat().ForgetCallRooms(ctx, store.CallRoomSet{Unrecorded: true}, f.forgetLease(), "test", true); err != nil || n.Rooms != 2 {
+		t.Fatalf("forget unrecorded = %+v %v, want the 2 older rooms", n, err)
 	}
-	if n := f.queued(); n != 0 {
-		t.Fatalf("%d still queued after a token lifetime", n)
+	if f.queuedRoom("ky_older_e2") || f.queuedRoom("ky_older_guest_e2") || blocked() {
+		t.Fatal("still queued or blocked after the forget")
 	}
 	if issued, err := f.st.Chat().CallIssuedRooms(ctx, f.ids["bob"]); err != nil || len(issued) != 0 {
 		t.Fatalf("bob still recorded: %+v %v", issued, err)
 	}
 }
 
-// A normal upgrade (same server): the older version's rooms of calls that ended are gone from
-// that server too, and clear by themselves a token lifetime later; one the server still has is
-// deleted and cleared at once.
-func TestNormalUpgradeClearsOlderRoomsByItself(t *testing.T) {
+// A normal upgrade (same server): an older room the server still has is deleted and cleared at
+// once; one it no longer has (its call ended while the older version ran) stays queued, since
+// "not found" proves nothing for a room whose server nobody knows.
+func TestNormalUpgradeClearsOlderRoomsTheServerStillHas(t *testing.T) {
 	t.Parallel()
 	f := newRemovalFixture(t, map[string]string{"bob": "member"}, nil)
-	f.olderRoom("ky_ended_e2", "ky_ended_guest_e2", "bob")
-	f.lk.missing.Store(true) // the calls ended: the server has neither room
-	f.restart(f.cfg.RTC.LiveKitURL)
-	if !f.queuedRoom("ky_ended_e2") || !f.queuedRoom("ky_ended_guest_e2") {
-		t.Fatal("cleared at the first not found")
-	}
-	f.age(rtc.DefaultTokenTTL)
-	if err := api.CallsForTest(f.srv).DrainCleanup(context.Background(), "", ""); err != nil {
-		t.Fatal(err)
-	}
-	if n := f.queued(); n != 0 {
-		t.Fatalf("%d still queued", n)
-	}
-
-	// The server still has an older room: deleting it confirms it at once.
-	f.lk.missing.Store(false)
 	f.olderRoom("ky_live_e2", "ky_live_guest_e2", "bob")
 	f.restart(f.cfg.RTC.LiveKitURL)
-	if n := f.queued(); n != 0 || !contains(f.lk.deletedRooms(), "ky_live_e2") {
+	if n := f.queued(); n != 0 || !contains(f.lk.deletedRooms(), "ky_live_e2") || !contains(f.lk.deletedRooms(), "ky_live_guest_e2") {
 		t.Fatalf("queued %d, deleted %v", n, f.lk.deletedRooms())
+	}
+
+	f.lk.missing.Store(true) // the calls ended: the server has neither room
+	f.olderRoom("ky_ended_e2", "ky_ended_guest_e2", "bob")
+	f.restart(f.cfg.RTC.LiveKitURL)
+	f.letTimePass()
+	if err := api.CallsForTest(f.srv).DrainCleanup(context.Background(), store.DefaultTenantID, ""); !errors.Is(err, chat.ErrCallRetirementHeld) {
+		t.Fatalf("drain = %v, want held", err)
+	}
+	if !f.queuedRoom("ky_ended_e2") || !f.queuedRoom("ky_ended_guest_e2") {
+		t.Fatal("cleared by a not found")
 	}
 }
 

@@ -9,10 +9,10 @@ import (
 )
 
 // ServerID names a LiveKit server the same way however its URL is written, so a room's record
-// can say which server it is on: ws and http are one scheme, wss and https another, the host is
-// in its lower-case ASCII form (an internationalised name as punycode, without a trailing dot),
-// a default port and trailing slashes are dropped, and so are any credentials, query or fragment
-// (none is stored). "" for a URL that names no server.
+// can say which server it is on: its origin. ws and http are one scheme, wss and https another,
+// the host is in its lower-case ASCII form (an internationalised name as punycode, without a
+// trailing dot), a default port is dropped, and so are any path, credentials, query or fragment
+// (config keeps only the origin of KY_LIVEKIT_URL too). "" for a URL that names no server.
 func ServerID(raw string) string {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Hostname() == "" {
@@ -43,7 +43,7 @@ func ServerID(raw string) string {
 	} else if strings.Contains(host, ":") {
 		host = "[" + host + "]"
 	}
-	return scheme + "://" + host + strings.TrimRight(u.EscapedPath(), "/")
+	return scheme + "://" + host
 }
 
 // ServerID is ServerID of the server this client talks to.

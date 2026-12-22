@@ -69,23 +69,33 @@ When the user requests a durable behavior change, record it here or in the relev
     and only that server's answer clears it (`CallManager.sfuServer`). A removal whose room is on
     another server, or with LiveKit unset, queues it, drops the user from the call and returns
     `ErrCallRetirementHeld` (503 `call_retirement_pending`, `"removed": true`).
+    - A server is its origin (`rtc.ServerID`: scheme, host and port, no path). Only a Twirp
+      `not_found` (HTTP 404 with that code, `rtc.APIError`) is "not found"; any other answer is an
+      error and clears nothing.
     - An older version's records name no server. The configured server's `DeleteRoomFound`
-      clears such a room when it had it. When it answers "not found" (a call that ended, or
-      another server's room), the room clears only `unknownServerWait` (`rtc.DefaultTokenTTL`)
-      after that first answer, and is held meanwhile (`GoneFromUnknownServer`).
+      clears such a room when it had it. Its "not found" proves nothing (the room may be on a
+      server used before), so the room stays queued with its blocks and is retried after a
+      pause from 1 minute doubling to 24 hours (`DeferUnrecordedCallRoom`); a removal reports it
+      pending (`ErrCallRetirementHeld`). It holds up neither the start, nor new calls in its
+      chat room, nor another member's removal (unless they held a token for it).
     - Every drain skips held rooms; a targeted one (meeting, erasure, purge) then returns that
-      error too. The startup drain logs warnings with their counts and serves; a room on the
-      configured server that cannot be retired still fails startup.
+      error too. The startup drain logs one warning per kind with its count and the command
+      (no room names) and serves; a room on the configured server that cannot be retired still
+      fails startup.
     - Each single-mode start records its server (`store.CallServerSettingKey`).
-    - `kymessages forget-call-server -url <URL> [-confirm]` drops a server shut down for good. It
-      takes the `single_instance` lease (refusing while an instance runs), refuses the server the
-      last start recorded and the configured one, counts first, and is audited.
+    - `kymessages forget-call-server` drops what no running server can confirm: `-url <URL>` a
+      server shut down for good (never the configured one or the one the last start recorded),
+      or `-unrecorded` the rooms with no server, whatever is configured, applied only with
+      `-earlier-servers-shut-down -confirm`. It takes the `single_instance` lease (refusing while
+      an instance runs) and `ForgetCallRooms` checks it again in its transaction; it counts
+      first and is audited.
     - Tests: `TestCallRetirementWaitsForTheServerThatIssuedTheRoom`,
-      `TestUpgradeAndServerSwitchInOneStepKeepsOlderRoomsATokenLifetime`,
-      `TestNormalUpgradeClearsOlderRoomsByItself`,
+      `TestUpgradeAndServerSwitchKeepOlderRoomsUntilForgotten`,
+      `TestNormalUpgradeClearsOlderRoomsTheServerStillHas`,
       `TestStartupFailsWhileTheIssuingServerDoesNotAnswer`,
       `TestCallRetirementWithLiveKitOffWaitsUntilTheServerIsForgotten`,
-      `TestForgetCallServerNeedsTheInstanceStopped`.
+      `TestForgetCallServerCommand`, `TestForgetCallServerNeedsTheInstanceStopped`,
+      `TestFoundOnlyOnTwirpNotFound`.
     - Operators: docs/Reverse_Proxy_Networking.md. A crash between a removal and its room's
       deletion leaves the room reachable until the next start retires it.
   - The call's room name and epoch persist in `call_sessions` (`livekit_room`, `epoch`), but
