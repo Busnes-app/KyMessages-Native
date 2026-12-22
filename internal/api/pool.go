@@ -100,18 +100,20 @@ func (s *Server) lockPoolReport(ctx context.Context, name, holder string, wait b
 // reportPool is the periodic reporter: contended orgs retry on a later tick without
 // holding up other orgs or later batches. A single upload may wait for its own exchange.
 func (s *Server) reportPool(ctx context.Context, usages []store.PoolUsage) error {
-	var blocked []error
-	for len(usages) > 0 {
+	// Batches are independent (their own leases and time limit): one that fails does not hold
+	// up the orgs of the next, until the run itself is out of time.
+	var failed []error
+	for len(usages) > 0 && ctx.Err() == nil {
 		batch := usages[:min(len(usages), poolReportBatch)]
 		usages = usages[len(batch):]
 		if err := s.reportPoolBatch(ctx, batch, false); err != nil {
-			if !errors.Is(err, store.ErrPoolUnavailable) {
-				return err
-			}
-			blocked = append(blocked, err)
+			failed = append(failed, err)
 		}
 	}
-	return errors.Join(blocked...)
+	if len(usages) > 0 {
+		failed = append(failed, ctx.Err())
+	}
+	return errors.Join(failed...)
 }
 
 // reportPoolBatch reports one batch in a fixed number of database round trips, however many
@@ -196,9 +198,11 @@ func (s *Server) reportPoolBatch(ctx context.Context, batch []store.PoolUsage, w
 			grants = append(grants, store.PoolGrant{TenantID: rep.OrgID, Seq: rep.Seq, ReportedBytes: rep.UsedBytes, CeilingBytes: r.CeilingBytes, ExpiresAtMs: sentAt.Add(ttl).UnixMilli()})
 		case "stale":
 			// A newer writer or restored database needs explicit operator reconciliation.
-			// Never jump past that writer automatically or keep a restored grant usable.
+			// Never jump past that writer automatically or keep a restored grant usable. If that
+			// fence cannot be written the error is reported, after the other orgs' grants are kept.
 			if err := chat.RecordStalePoolReport(ctx, rep.OrgID, rep.Seq, r.Seq); err != nil {
-				return err
+				blocked = append(blocked, err)
+				continue
 			}
 			log.Printf("[POOL] ALERT: report sequence requires offline operator reconciliation")
 		case "unknown_org":
