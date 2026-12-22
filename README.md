@@ -157,6 +157,7 @@ The `kymessages` binary accepts:
 - `kymessages apply-setup --file <path> [--check] [--restart] [--capabilities]` — container-local installer setup boundary ([docs/INSTALLER_SETUP.md](docs/INSTALLER_SETUP.md))
 - `kymessages deposit` / `export-capsule` / `backup-drill` — seal and test SQLite server capsules
 - `kymessages restore` / `restore-attachments` / `invalidate-grants` — offline disaster recovery ([docs/RESTORE.md](docs/RESTORE.md))
+- `kymessages forget-call-server -url <URL> | -unrecorded [-earlier-servers-shut-down] [-confirm]` — drop queued call rooms no running LiveKit server can confirm ([docs/Reverse_Proxy_Networking.md](docs/Reverse_Proxy_Networking.md))
 - `kymessages version` — print the server version
 
 ## Verification

@@ -296,23 +296,33 @@ func (c *chatStore) RetireStaleCallMedia(ctx context.Context, cs *CallSession, s
 }
 
 func (c *chatStore) PendingCallEvictions(ctx context.Context, tenantID, userID string, limit int) ([]CallEviction, error) {
-	if limit < 1 || limit > 200 {
-		limit = 200
-	}
-	// Block rows (call_removal.go) are not work: they go with their room's retirement.
-	q := `SELECT p.tenant_id,p.livekit_room,p.peer_id,p.user_id FROM pending_call_evictions p WHERE NOT p.` + callRemovalMarkerSQL
+	where, args := pendingCallEvictionsScope(tenantID, userID)
+	return c.pendingCallEvictions(ctx, where, args, limit)
+}
+
+// pendingCallEvictionsScope is the condition on pending_call_evictions p for the work of
+// tenantID and userID ("" for any): never block rows (call_removal.go), which go with their
+// room's retirement.
+func pendingCallEvictionsScope(tenantID, userID string) (string, []any) {
+	where := `NOT p.` + callRemovalMarkerSQL
 	var args []any
 	if tenantID != "" {
-		q += ` AND p.tenant_id=?`
+		where += ` AND p.tenant_id=?`
 		args = append(args, tenantID)
 	}
 	if userID != "" {
-		q += ` AND (p.user_id=? OR p.user_id IN(SELECT a.user_id FROM user_erasure_actors a WHERE a.tenant_id=p.tenant_id AND a.owner_user_id=?))`
+		where += ` AND (p.user_id=? OR p.user_id IN(SELECT a.user_id FROM user_erasure_actors a WHERE a.tenant_id=p.tenant_id AND a.owner_user_id=?))`
 		args = append(args, userID, userID)
 	}
-	q += ` ORDER BY random() LIMIT ?`
-	args = append(args, limit)
-	rows, err := c.store.db.QueryContext(ctx, c.store.rebind(q), args...)
+	return where, args
+}
+
+// pendingCallEvictions lists up to limit (at most 200) rows matching where, in random order.
+func (c *chatStore) pendingCallEvictions(ctx context.Context, where string, args []any, limit int) ([]CallEviction, error) {
+	if limit < 1 || limit > 200 {
+		limit = 200
+	}
+	rows, err := c.store.db.QueryContext(ctx, c.store.rebind(`SELECT p.tenant_id,p.livekit_room,p.peer_id,p.user_id,`+callServerSQL+` FROM pending_call_evictions p WHERE `+where+` ORDER BY random() LIMIT ?`), append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}
@@ -320,7 +330,7 @@ func (c *chatStore) PendingCallEvictions(ctx context.Context, tenantID, userID s
 	var out []CallEviction
 	for rows.Next() {
 		var e CallEviction
-		if err := rows.Scan(&e.TenantID, &e.LiveKitRoom, &e.PeerID, &e.UserID); err != nil {
+		if err := rows.Scan(&e.TenantID, &e.LiveKitRoom, &e.PeerID, &e.UserID, &e.Server); err != nil {
 			return nil, err
 		}
 		out = append(out, e)

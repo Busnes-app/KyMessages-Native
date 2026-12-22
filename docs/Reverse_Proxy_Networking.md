@@ -144,6 +144,55 @@ KyMessages supports two calling modes with zero extra subdomains required for ba
      as `cloudflared` cannot carry WebRTC UDP media; restrictive client firewalls require an
      external TURN/TLS relay on TCP 443 / UDP 3478 with a DNS-only hostname and trusted
      certificate.
+   - **Changing or removing the LiveKit server (single instance).** Each call room is recorded
+     with the server that issued it, and only that server can confirm the room is gone. Removing
+     someone from a call deletes its room, so their saved join token stops working. Plan the
+     change:
+     1. **End running calls before upgrading**, then upgrade KyMessages with `KY_LIVEKIT_URL`
+        unchanged and start it once. Rooms the older version recorded don't name their server.
+        The configured server retires any it still has at once. A room it doesn't have (its call
+        ended before the restart) stays queued: "not found" from one server proves nothing about
+        a room that may be on another. Calls ended before the upgrade leave none, and
+        peer-to-peer calls never do; otherwise expect about one per LiveKit call that was
+        running at the upgrade.
+        - Such a room does not hold up the start, new calls in its chat room, or removing anyone
+          else. It keeps only the person removed from that call blocked from that chat room's
+          calls (and a removal of someone who held a token for it reports pending).
+        - It is tried again after 1 minute, then after a pause that doubles each time up to
+          24 hours, across restarts. A server that confirms it deleted the room clears it.
+        - Each start logs one warning with the count and the command below, never room names.
+        - Once every LiveKit server this install used before the configured one is shut down for
+          good (if it never used another, that already holds), **stop KyMessages** and run
+          `kymessages forget-call-server -unrecorded` to count them, then
+          `kymessages forget-call-server -unrecorded -earlier-servers-shut-down -confirm` to drop
+          them. This works whichever server is configured.
+     2. End the calls on the old server before switching: leave them or wait until nobody is in
+        one.
+     3. Change or remove `KY_LIVEKIT_URL` and restart. Rooms the old server still holds stay
+        queued, and the server starts with a warning that counts them. Until they are retired,
+        removing someone from one of those calls answers 503 `call_retirement_pending`: the
+        person is removed, but their old token may still work. The removed person also cannot
+        join that room's calls again.
+     4. To retire those rooms, point `KY_LIVEKIT_URL` at the old server again for one start. If
+        that server is shut down for good, **stop KyMessages** and run
+        `kymessages forget-call-server -url <old URL>` instead.
+        - It refuses while KyMessages runs, because it needs the database's single-instance lease
+          (and checks it again in the transaction that drops the rooms).
+        - It refuses the server KyMessages last started with, so start it once with the new
+          setting first.
+        - It shows how many rooms and people it affects. Run it again with `-confirm` to drop the
+          queued rooms, which is recorded in the audit log (`call.server_forgotten`).
+        - Only do this for a server that can no longer accept any token.
+     - A server is recognised by its address: the scheme (ws and http are one, wss and https
+       another), host and port of `KY_LIVEKIT_URL`, without any path. Two URLs for one server
+       that differ there (another host name for it, say) count as two servers, and one host
+       serving two LiveKit servers under different paths counts as one.
+   - **Going back to an older KyMessages after this upgrade** means restoring the backup taken
+     before it: an older build refuses to start on a database a newer one migrated (as after
+     every migration), and queued call rooms recorded since are lost with that restore.
+   - **A crash between a removal and its room's deletion** leaves the old room reachable until
+     KyMessages starts again: the removal is already queued, and every start retires queued rooms
+     on the configured server before it serves.
 
 ## Outbound Web Push connectivity
 

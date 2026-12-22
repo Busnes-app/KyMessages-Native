@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -87,5 +88,50 @@ func TestTwirpCreateAndRemove(t *testing.T) {
 	}
 	if len(seenPaths) != 3 {
 		t.Fatalf("expected 3 requests, got %v", seenPaths)
+	}
+}
+
+// Only LiveKit's own "not found" (404 with the Twirp code not_found) means the server does not
+// have the room. A proxy's 404 page, or an error whose text happens to mention a 404, proves
+// nothing: it stays an error, so the retirement is retried.
+func TestFoundOnlyOnTwirpNotFound(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		found  bool
+		gone   bool // answered "not found"
+	}{
+		{"twirp not_found", http.StatusNotFound, `{"code":"not_found","msg":"requested room does not exist"}`, false, true},
+		{"deleted", http.StatusOK, `{}`, true, false},
+		{"html 404 from a proxy", http.StatusNotFound, `<html><body>404 Not Found</body></html>`, false, false},
+		{"bare 404", http.StatusNotFound, ``, false, false},
+		{"another twirp code on 404", http.StatusNotFound, `{"code":"bad_route"}`, false, false},
+		{"502 naming a 404", http.StatusBadGateway, `upstream said: livekit DeleteRoom: status 404: {"code":"not_found"}`, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			c := NewClient(srv.URL, "k", "s")
+			found, err := c.DeleteRoomFound(context.Background(), "call-1")
+			if tc.found || tc.gone {
+				if err != nil || found != tc.found {
+					t.Fatalf("DeleteRoomFound = %v, %v; want %v, nil", found, err, tc.found)
+				}
+				return
+			}
+			var apiErr *APIError
+			if err == nil || found || !errors.As(err, &apiErr) || apiErr.Status != tc.status {
+				t.Fatalf("DeleteRoomFound = %v, %v; want an APIError with status %d", found, err, tc.status)
+			}
+			if _, err := c.RemoveParticipantFound(context.Background(), "call-1", "peer-1"); err == nil {
+				t.Fatal("RemoveParticipantFound took it as not found")
+			}
+		})
 	}
 }

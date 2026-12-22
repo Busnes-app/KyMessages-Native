@@ -578,11 +578,19 @@ type ChatStore interface {
 	RetireStaleCallMedia(ctx context.Context, cs *CallSession, seat CallSeat) (bool, error)
 	PruneCallSeats(ctx context.Context, guestLive time.Duration) error
 	PendingCallEvictions(ctx context.Context, tenantID, userID string, limit int) ([]CallEviction, error)
+	// PendingCallEvictionsOn is the single-mode drain's view with LiveKit server configured (empty
+	// for none): the rows it can retire now, and how many in scope wait (call_server.go).
+	PendingCallEvictionsOn(ctx context.Context, server, tenantID, userID string, limit int, roomIDs ...string) (CallEvictionQueue, error)
+	// DeferUnrecordedCallRoom notes a "not found" for a room whose server nobody knows: it stays
+	// queued and is tried again after a growing pause (call_server.go).
+	DeferUnrecordedCallRoom(ctx context.Context, e CallEviction) error
+	// ForgetCallRooms drops what is queued and recorded for rooms on a server shut down for good.
+	ForgetCallRooms(ctx context.Context, set CallRoomSet, lease LeaseHold, actor string, apply bool) (CallServerRecords, error)
 	ClearCallEviction(ctx context.Context, e CallEviction) error
 	// Single-mode call removal (call_removal.go).
 	QueueCallRemoval(ctx context.Context, e CallEviction, roomID string) error
 	CallRemovalsPending(ctx context.Context, tenantID, roomID string, userIDs []string) (map[string]bool, error)
-	EndOrphanedCallSessions(ctx context.Context, queueMedia bool) (int64, error)
+	EndOrphanedCallSessions(ctx context.Context) (int64, error)
 	RecordCallIssuedRoom(ctx context.Context, r CallIssuedRoom, userIDs []string) error
 	CallIssuedRooms(ctx context.Context, userID string) ([]CallIssuedRoom, error)
 	QueueUserCallRemovals(ctx context.Context, userID string) error
