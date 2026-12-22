@@ -361,6 +361,7 @@ func TestPoolStuckOrgHoldsUpNoOther(t *testing.T) {
 
 	releaseDue := lock(due)
 	pool.set("", 5000)
+	endLeases(t, db)
 	if err := a.RefreshPool(ctx, time.Now().Add(6*time.Minute)); !errors.Is(err, store.ErrPoolUnavailable) {
 		t.Fatalf("report with locked rows = %v, want ErrPoolUnavailable", err)
 	}
@@ -372,6 +373,7 @@ func TestPoolStuckOrgHoldsUpNoOther(t *testing.T) {
 	}
 	want("held org's row free", 5000, 4096, 4096)
 	releaseDue()
+	endLeases(t, db)
 	if err := a.RefreshPool(ctx, time.Now().Add(6*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
@@ -383,6 +385,7 @@ func TestPoolStuckOrgHoldsUpNoOther(t *testing.T) {
 	seen.mu.Lock()
 	seen.onWrite = func() { release = lock(held) }
 	seen.mu.Unlock()
+	endLeases(t, db)
 	if err := a.RefreshPool(ctx, time.Now().Add(6*time.Minute)); !errors.Is(err, store.ErrPoolUnavailable) {
 		t.Fatalf("report whose grant met a locked row = %v, want ErrPoolUnavailable", err)
 	}
@@ -461,14 +464,12 @@ func TestPoolLockedLeaseHoldsUpNoOther(t *testing.T) {
 	want("first retry", 4096, 4096)
 
 	pool.set("", 5000)
+	endLeases(t, db)
 	if err := a.RefreshPool(t.Context(), time.Now().Add(6*time.Minute)); !errors.Is(err, store.ErrPoolUnavailable) {
 		t.Fatalf("report with a locked lease = %v, want ErrPoolUnavailable", err)
 	}
 	want("report", 5000, 4096)
 	release()
-	if err := st.ReleaseLease(t.Context(), "pool-report:"+stuck, holderOf(t, db, "pool-report:"+stuck)); err != nil {
-		t.Fatal(err)
-	}
 
 	pool.set("", 6000)
 	pool.mu.Lock()
@@ -478,6 +479,7 @@ func TestPoolLockedLeaseHoldsUpNoOther(t *testing.T) {
 	pool.beforeReply = func(int64) {
 		once.Do(func() { release = lock(`SELECT 1 FROM tenants WHERE id = $1 FOR UPDATE`, stuck) })
 	}
+	endLeases(t, db)
 	if err := a.RefreshPool(t.Context(), time.Now().Add(6*time.Minute)); !errors.Is(err, store.ErrPoolUnavailable) {
 		t.Fatalf("stale answer for a locked org = %v, want ErrPoolUnavailable", err)
 	}
@@ -485,10 +487,11 @@ func TestPoolLockedLeaseHoldsUpNoOther(t *testing.T) {
 	release()
 }
 
-func holderOf(t *testing.T, db *sql.DB, lease string) (holder string) {
+// endLeases ends every report lease whose row is not locked. A report has a second to release its
+// own; on a slow machine they may last until they expire, and the next report would skip their orgs.
+func endLeases(t *testing.T, db *sql.DB) {
 	t.Helper()
-	if err := db.QueryRowContext(t.Context(), `SELECT holder FROM job_leases WHERE name = $1`, lease).Scan(&holder); err != nil {
+	if _, err := db.ExecContext(t.Context(), `DELETE FROM job_leases WHERE name IN (SELECT name FROM job_leases FOR UPDATE SKIP LOCKED)`); err != nil {
 		t.Fatal(err)
 	}
-	return holder
 }
