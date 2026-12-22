@@ -226,6 +226,9 @@ func TestSharedLobbyPollingAfterDisconnect(t *testing.T) {
 		}
 	}
 	ageSharedPresence(t, dbCfg, s.GuestID)
+	if rows, err := st.GuestSessions().DeleteIfUnseen(ctx, s.GuestID, l.presence()); err != nil || len(rows) != 1 {
+		t.Fatalf("cleanup kept an idle guest: %v %v", rows, err)
+	}
 	if _, ok := l.GetBySecret(s.SessionSecret); ok {
 		t.Fatal("an idle guest kept the session")
 	}

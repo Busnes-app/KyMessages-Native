@@ -121,17 +121,20 @@ func (g *GuestSessionStore) create(ctx context.Context, secret string, sess Gues
 	return replaced, tx.Commit()
 }
 
-// BySecret atomically checks and refreshes the live session a guest's secret names.
-// It shares the row lock with DeleteIfUnseen: a poll cannot succeed without extending presence.
-// present is the presence rule every read and admission applies: a session counts only while
+// present is the presence rule reads and admissions apply (BySecret: with one exception): a session counts only while
 // some replica refreshed seen_at (database clock) within live. Departure is therefore enforced
 // by the database, not by whichever replica's leave timer happens to run.
 func (g *GuestSessionStore) present() string {
 	return ` AND seen_at > ` + g.s.dbNowMillis() + ` - ? AND ` + g.s.liveGuestInviteSQL("meeting_guest_sessions")
 }
 
+// BySecret atomically checks and refreshes the live session a guest's secret names.
+// It shares the row lock with DeleteIfUnseen: a poll cannot succeed without extending presence.
+// A guest still waiting needs no earlier presence: the request is presence, and one who was
+// declined or has left has no row. Without it, a guest back from an outage longer than live
+// would read as declined. An admission nobody refreshed within live stays ended.
 func (g *GuestSessionStore) BySecret(ctx context.Context, secret string, nowMs int64, live time.Duration) (*GuestSession, error) {
-	return scanGuestSession(g.s.db.QueryRowContext(ctx, g.s.rebind(`UPDATE meeting_guest_sessions SET seen_at = `+g.s.dbNowMillis()+` WHERE secret_hash = ? AND expires_at > ?`+g.present()+` RETURNING `+guestSessionCols),
+	return scanGuestSession(g.s.db.QueryRowContext(ctx, g.s.rebind(`UPDATE meeting_guest_sessions SET seen_at = `+g.s.dbNowMillis()+` WHERE secret_hash = ? AND expires_at > ? AND (status = 'waiting' OR seen_at > `+g.s.dbNowMillis()+` - ?) AND `+g.s.liveGuestInviteSQL("meeting_guest_sessions")+` RETURNING `+guestSessionCols),
 		crypto.SHA256Hex([]byte(secret)), nowMs, live.Milliseconds()))
 }
 
