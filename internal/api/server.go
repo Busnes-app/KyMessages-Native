@@ -43,6 +43,7 @@ type recoveryClient interface {
 }
 
 type Server struct {
+	poolHeld  heldPoolGrants // pool.go
 	freshness tenancyFreshness
 	config    *config.Config
 	store     store.Store

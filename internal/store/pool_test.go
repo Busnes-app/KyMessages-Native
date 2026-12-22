@@ -73,11 +73,11 @@ func TestPoolReportBatches(t *testing.T) {
 	if ok, err := st.AcquireLease(ctx, "pool-report:"+b, "other", time.Minute); err != nil || !ok {
 		t.Fatalf("other holder: %v %v", ok, err)
 	}
-	held, err := st.AcquireLeases(ctx, []string{"pool-report:" + c, "pool-report:" + b, "pool-report:" + a}, "me", time.Minute)
+	held, err := st.AcquireLeases(ctx, []store.Lease{{Name: "pool-report:" + c, Holder: "me"}, {Name: "pool-report:" + b, Holder: "me"}, {Name: "pool-report:" + a, Holder: "me"}}, time.Minute)
 	if err != nil || len(held) != 2 || slices.Contains(held, "pool-report:"+b) {
 		t.Fatalf("held %v %v", held, err)
 	}
-	if err := st.ReleaseLeases(ctx, []string{"pool-report:" + a, "pool-report:" + b}, "me"); err != nil {
+	if err := st.ReleaseLeases(ctx, []store.Lease{{Name: "pool-report:" + a, Holder: "me"}, {Name: "pool-report:" + b, Holder: "me"}}); err != nil {
 		t.Fatal(err)
 	}
 	if ok, _ := st.AcquireLease(ctx, "pool-report:"+a, "next", time.Minute); !ok {
@@ -105,8 +105,10 @@ func TestPoolReportBatches(t *testing.T) {
 	for _, n := range first {
 		grants = append(grants, store.PoolGrant{TenantID: n.TenantID, Seq: n.Seq, ReportedBytes: 7, CeilingBytes: 99, ExpiresAtMs: time.Now().Add(time.Hour).UnixMilli()})
 	}
-	if err := st.Chat().SetPoolGrants(ctx, grants); err != nil {
-		t.Fatal(err)
+	// An org that is gone is not busy: there is nothing left to store for it.
+	grants = append(grants, store.PoolGrant{TenantID: "00000000-0000-4000-8000-0000000000d9", Seq: 1})
+	if busy, err := st.Chat().SetPoolGrants(ctx, grants); err != nil || len(busy) != 0 {
+		t.Fatalf("busy %v %v", busy, err)
 	}
 	for org, want := range map[string]bool{a: true, b: false} {
 		u, err := st.Chat().PoolUsages(ctx, time.Now().UnixMilli(), org)

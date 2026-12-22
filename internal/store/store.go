@@ -85,9 +85,9 @@ type Store interface {
 	AcquireLease(ctx context.Context, name, holder string, ttl time.Duration) (bool, error)
 	ReleaseLease(ctx context.Context, name, holder string) error
 	// AcquireLeases and ReleaseLeases do the same for many leases in one statement (storage
-	// reports take one lease per org).
-	AcquireLeases(ctx context.Context, names []string, holder string, ttl time.Duration) ([]string, error)
-	ReleaseLeases(ctx context.Context, names []string, holder string) error
+	// reports take one lease per org), and wait for no row another transaction has locked.
+	AcquireLeases(ctx context.Context, leases []Lease, ttl time.Duration) (held []string, err error)
+	ReleaseLeases(ctx context.Context, leases []Lease) error
 	// Multi mode's shared limits, spent proof-of-work and lobby sessions (shared_limits.go,
 	// guest_sessions.go). Single mode keeps them in process memory.
 	BumpAttempt(ctx context.Context, key string, window time.Duration) (int64, error)
@@ -578,11 +578,19 @@ type ChatStore interface {
 	RetireStaleCallMedia(ctx context.Context, cs *CallSession, seat CallSeat) (bool, error)
 	PruneCallSeats(ctx context.Context, guestLive time.Duration) error
 	PendingCallEvictions(ctx context.Context, tenantID, userID string, limit int) ([]CallEviction, error)
+	// PendingCallEvictionsOn is the single-mode drain's view with LiveKit server configured (empty
+	// for none): the rows it can retire now, and how many in scope wait (call_server.go).
+	PendingCallEvictionsOn(ctx context.Context, server, tenantID, userID string, limit int, roomIDs ...string) (CallEvictionQueue, error)
+	// DeferUnrecordedCallRoom notes a "not found" for a room whose server nobody knows: it stays
+	// queued and is tried again after a growing pause (call_server.go).
+	DeferUnrecordedCallRoom(ctx context.Context, e CallEviction) error
+	// ForgetCallRooms drops what is queued and recorded for rooms on a server shut down for good.
+	ForgetCallRooms(ctx context.Context, set CallRoomSet, lease LeaseHold, actor string, apply bool) (CallServerRecords, error)
 	ClearCallEviction(ctx context.Context, e CallEviction) error
 	// Single-mode call removal (call_removal.go).
 	QueueCallRemoval(ctx context.Context, e CallEviction, roomID string) error
 	CallRemovalsPending(ctx context.Context, tenantID, roomID string, userIDs []string) (map[string]bool, error)
-	EndOrphanedCallSessions(ctx context.Context, queueMedia bool) (int64, error)
+	EndOrphanedCallSessions(ctx context.Context) (int64, error)
 	RecordCallIssuedRoom(ctx context.Context, r CallIssuedRoom, userIDs []string) error
 	CallIssuedRooms(ctx context.Context, userID string) ([]CallIssuedRoom, error)
 	QueueUserCallRemovals(ctx context.Context, userID string) error
@@ -728,8 +736,8 @@ type ChatStore interface {
 	SetPoolGrant(ctx context.Context, tenantID string, seq, reportedBytes, ceilingBytes, expiresAtMs int64) error
 	// NextPoolReports and SetPoolGrants do the same for a batch of orgs in a fixed number of
 	// statements (the periodic report, pool.go).
-	NextPoolReports(ctx context.Context, tenantIDs []string) (numbered []PoolReportNumber, fenced []string, err error)
-	SetPoolGrants(ctx context.Context, grants []PoolGrant) error
+	NextPoolReports(ctx context.Context, tenantIDs []string) (numbered []PoolReportNumber, skipped []string, err error)
+	SetPoolGrants(ctx context.Context, grants []PoolGrant) (busy []string, err error)
 	RecordStalePoolReport(ctx context.Context, tenantID string, sentSeq, heldSeq int64) error
 	RaisePoolSeq(ctx context.Context, tenantID string, seq int64) error
 	// Tenancy sync and the org purge (multi mode, tenancy_sync.go).

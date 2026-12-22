@@ -62,7 +62,25 @@ func (l *LobbyManager) bySecretShared(secret string) (*GuestSession, error) {
 	if err != nil {
 		return nil, err
 	}
+	if g.Revived {
+		l.publishRevived(ctx, *g)
+	}
 	return fromShared(*g), nil
+}
+
+// touch refreshes the presence of guests this replica holds.
+func (l *LobbyManager) touch(ctx context.Context, guestIDs ...string) error {
+	revived, err := l.db.Touch(ctx, l.now().UnixMilli(), l.presence(), guestIDs...)
+	l.publishRevived(ctx, revived...)
+	return err
+}
+
+// publishRevived announces waiting guests who are back after their presence ran out, as a knock
+// does: a host who opened the room meanwhile got a list without them and does not read it again.
+func (l *LobbyManager) publishRevived(ctx context.Context, guests ...store.GuestSession) {
+	for _, g := range guests {
+		l.publishKnock(ctx, &store.Meeting{ID: g.MeetingID, RoomID: g.RoomID}, g.GuestID, g.DisplayName, g.KnockedAt)
+	}
 }
 
 func (l *LobbyManager) listShared(roomID string) []LobbyKnockPayload {
@@ -127,7 +145,7 @@ func (l *LobbyManager) markConnectedShared(guestID string) {
 	l.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), sharedLobbyTimeout)
 	defer cancel()
-	_ = l.db.Touch(ctx, guestID)
+	_ = l.touch(ctx, guestID)
 	if start {
 		go l.heartbeat()
 	}
@@ -152,7 +170,7 @@ func (l *LobbyManager) heartbeat() {
 		}
 		l.mu.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), sharedLobbyTimeout)
-		_ = l.db.Touch(ctx, ids...)
+		_ = l.touch(ctx, ids...)
 		cancel()
 	}
 }
@@ -254,7 +272,7 @@ func (l *LobbyManager) guestValidShared(isActive func(ctx context.Context, tenan
 	_, local := l.live[guestID]
 	l.mu.Unlock()
 	if local {
-		if err := l.db.Touch(ctx, guestID); err != nil {
+		if err := l.touch(ctx, guestID); err != nil {
 			return false, undecidedGuest(err)
 		}
 	}

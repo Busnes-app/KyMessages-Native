@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,6 +21,19 @@ const (
 	minTokenTTL     = 5 * time.Second
 	maxTokenTTL     = 60 * time.Minute
 )
+
+// APIError is a LiveKit RoomService answer other than 200: its HTTP status and, when the body
+// is a Twirp error, its code ("not_found", …).
+type APIError struct {
+	Method string
+	Status int
+	Code   string
+	Body   string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("livekit %s: status %d: %s", e.Method, e.Status, e.Body)
+}
 
 // Client talks to a LiveKit SFU using its Twirp RoomService API and signs HS256 access tokens.
 // Zero third-party dependencies: only Go standard library crypto and net/http.
@@ -110,24 +124,40 @@ func (c *Client) CreateRoom(ctx context.Context, name, metadata string) error {
 
 // DeleteRoom retires every participant/token target of an old owner epoch or purged org.
 func (c *Client) DeleteRoom(ctx context.Context, room string) error {
-	err := c.twirp(ctx, "DeleteRoom", videoGrant{RoomCreate: true}, map[string]any{"room": room}, nil)
-	if err != nil && strings.Contains(err.Error(), "status 404") {
-		return nil
-	}
+	_, err := c.DeleteRoomFound(ctx, room)
 	return err
+}
+
+// DeleteRoomFound is DeleteRoom that also says whether this server had the room: false when it
+// answered 404 (already gone, or never on this server).
+func (c *Client) DeleteRoomFound(ctx context.Context, room string) (bool, error) {
+	return found(c.twirp(ctx, "DeleteRoom", videoGrant{RoomCreate: true}, map[string]any{"room": room}, nil))
 }
 
 // RemoveParticipant forcefully disconnects a participant from a LiveKit room.
 // LiveKit returns 404 when the room or participant is already gone; that is treated as success.
 func (c *Client) RemoveParticipant(ctx context.Context, room, identity string) error {
-	err := c.twirp(ctx, "RemoveParticipant", videoGrant{RoomAdmin: true, Room: room}, map[string]any{
+	_, err := c.RemoveParticipantFound(ctx, room, identity)
+	return err
+}
+
+// RemoveParticipantFound is RemoveParticipant that also says whether this server had the room
+// and participant: false when it answered 404.
+func (c *Client) RemoveParticipantFound(ctx context.Context, room, identity string) (bool, error) {
+	return found(c.twirp(ctx, "RemoveParticipant", videoGrant{RoomAdmin: true, Room: room}, map[string]any{
 		"room":     room,
 		"identity": identity,
-	}, nil)
-	if err != nil && strings.Contains(err.Error(), "status 404") {
-		return nil
+	}, nil))
+}
+
+// found turns LiveKit's own "not found" (HTTP 404 with the Twirp code not_found) into success
+// that found nothing. Any other answer, a proxy's 404 page included, stays an error.
+func found(err error) (bool, error) {
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound && apiErr.Code == "not_found" {
+		return false, nil
 	}
-	return err
+	return err == nil, err
 }
 
 func (c *Client) twirp(ctx context.Context, method string, grant videoGrant, reqBody any, dst any) error {
@@ -152,7 +182,14 @@ func (c *Client) twirp(ctx context.Context, method string, grant videoGrant, req
 		return fmt.Errorf("livekit %s: read body: %w", method, err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("livekit %s: status %d: %s", method, resp.StatusCode, strings.TrimSpace(string(body)))
+		apiErr := &APIError{Method: method, Status: resp.StatusCode, Body: strings.TrimSpace(string(body))}
+		var twirpErr struct {
+			Code string `json:"code"`
+		}
+		if json.Unmarshal(body, &twirpErr) == nil {
+			apiErr.Code = twirpErr.Code
+		}
+		return apiErr
 	}
 	if dst != nil && len(body) > 0 {
 		if err := json.Unmarshal(body, dst); err != nil {

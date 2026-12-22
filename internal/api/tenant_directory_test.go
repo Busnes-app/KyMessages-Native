@@ -258,13 +258,13 @@ func (s observeHeldReportStore) AcquireLease(ctx context.Context, name, holder s
 }
 
 // The batch path counts as one attempt per org it names.
-func (s observeHeldReportStore) AcquireLeases(ctx context.Context, names []string, holder string, ttl time.Duration) ([]string, error) {
-	for _, name := range names {
-		if name == "pool-report:"+s.held {
+func (s observeHeldReportStore) AcquireLeases(ctx context.Context, leases []store.Lease, ttl time.Duration) ([]string, error) {
+	for _, l := range leases {
+		if l.Name == "pool-report:"+s.held {
 			*s.attempts++
 		}
 	}
-	return s.Store.AcquireLeases(ctx, names, holder, ttl)
+	return s.Store.AcquireLeases(ctx, leases, ttl)
 }
 
 func TestPeriodicPoolReportSkipsContendedOrgAndRenewsOthers(t *testing.T) {

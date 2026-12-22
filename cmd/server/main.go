@@ -26,6 +26,7 @@ import (
 	"github.com/Busnes-app/ky_server_base/internal/backup"
 	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/crypto"
+	"github.com/Busnes-app/ky_server_base/internal/rtc"
 	"github.com/Busnes-app/ky_server_base/internal/store"
 	"golang.org/x/term"
 )
@@ -77,6 +78,12 @@ func main() {
 			return
 		case "restore-attachments":
 			runRestoreAttachments(os.Args[2:])
+			return
+		case "forget-call-server":
+			if err := runForgetCallServer(os.Args[2:], os.Stdout); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
 			return
 		case "healthcheck":
 			if err := healthcheck(); err != nil {
@@ -222,8 +229,13 @@ func runServerWithConfig(cfg *config.Config, stop chan os.Signal, onReady func(a
 		attachmentsDone := make(chan struct{})
 		go attachmentSweepLoop(ctx, srv.SweepOrphanAttachments, gate, attachmentsDone)
 		poolDone, syncDone, purgeDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		grantsDone := make(chan struct{})
 		if cfg.Tenancy.IsMultiTenant() {
 			go poolLoop(ctx, srv.RefreshPool, gate, poolDone)
+			// Every replica: a grant not stored yet is known only to the replica that asked for it.
+			go leasedLoop(ctx, "pool_grants", api.PoolGrantRetryEvery, everyReplica, func(rctx context.Context, _ func() bool) error {
+				return srv.StoreHeldPoolGrants(rctx)
+			}, grantsDone)
 			var fullChecked time.Time // ticks run one at a time
 			go leasedLoop(ctx, "tenancy_sync", tenancyPollEvery, gate, func(rctx context.Context, _ func() bool) error {
 				if time.Since(fullChecked) >= tenancyFullSyncTimeout {
@@ -240,6 +252,7 @@ func runServerWithConfig(cfg *config.Config, stop chan os.Signal, onReady func(a
 			go leasedLoop(ctx, "org_purge", 5*time.Minute, gate, srv.PurgeDeletedOrgs, purgeDone)
 		} else {
 			close(poolDone)
+			close(grantsDone)
 			close(syncDone)
 			close(purgeDone)
 		}
@@ -251,6 +264,7 @@ func runServerWithConfig(cfg *config.Config, stop chan os.Signal, onReady func(a
 		<-agentsDone
 		<-attachmentsDone
 		<-poolDone
+		<-grantsDone
 		<-syncDone
 		<-purgeDone
 		close(maintenanceDone)
@@ -657,6 +671,132 @@ func runInvalidateGrants(args []string) {
 		log.Fatalf("Invalidating restored grants: %v", err)
 	}
 	fmt.Println("Sessions, challenges, pairings, push subscriptions, guest sessions, active calls and bot tokens invalidated.")
+}
+
+// runForgetCallServer drops what a single-mode install still queues and records for rooms whose
+// retirement no running server can confirm: those on one LiveKit server shut down for good
+// (-url), or those an older version recorded without their server (-unrecorded) (store
+// ForgetCallRooms).
+func runForgetCallServer(args []string, out io.Writer) error {
+	flags := flag.NewFlagSet("forget-call-server", flag.ContinueOnError)
+	flags.SetOutput(out)
+	server := flags.String("url", "", "the LiveKit server's URL, as KY_LIVEKIT_URL named it: drop the rooms recorded on it")
+	unrecorded := flags.Bool("unrecorded", false, "drop the rooms an older version recorded without their LiveKit server")
+	shutDown := flags.Bool("earlier-servers-shut-down", false, "with -unrecorded -confirm: you confirm that every LiveKit server this install used before the configured one is shut down for good")
+	confirm := flags.Bool("confirm", false, "drop them (without it, only count)")
+	flags.Usage = func() {
+		fmt.Fprintf(out, "Usage: kymessages forget-call-server -url <LiveKit URL> [-confirm]\n"+
+			"       kymessages forget-call-server -unrecorded [-earlier-servers-shut-down -confirm]\n\n"+
+			"Call rooms that a removal or a restart retired stay queued, and the people removed from\n"+
+			"those calls stay blocked from them, until the LiveKit server the room is on confirms it\n"+
+			"is gone. This drops those records when no running server can confirm them:\n\n"+
+			"  -url        rooms recorded on that server. Only for a server shut down for good; never\n"+
+			"              the configured one or the one KyMessages last started with.\n"+
+			"  -unrecorded rooms an older version recorded without their server. The configured\n"+
+			"              server has been asked and does not have them, which proves nothing: they\n"+
+			"              may be on a server used before it. Only once every LiveKit server this\n"+
+			"              install used before the configured one is shut down for good (if it never\n"+
+			"              used another, that holds), confirmed with -earlier-servers-shut-down.\n\n"+
+			"Stop KyMessages first: it refuses while an instance runs. Without -confirm it only shows\n"+
+			"how many rooms and people it would affect. The change is audited (call.server_forgotten).\n\n")
+		flags.PrintDefaults()
+	}
+	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+		return nil // Parse printed the usage, as it does for a bad flag
+	} else if err != nil {
+		return errors.New("invalid arguments")
+	}
+	if flags.NArg() > 0 {
+		flags.Usage()
+		return errors.New("invalid arguments")
+	}
+	var set store.CallRoomSet
+	switch {
+	case *unrecorded && *server != "":
+		flags.Usage()
+		return errors.New("give either -url or -unrecorded, not both")
+	case *unrecorded:
+		if *confirm && !*shutDown {
+			return errors.New("-unrecorded -confirm needs -earlier-servers-shut-down: confirm that every LiveKit server this install used before the configured one is shut down for good")
+		}
+		set.Unrecorded = true
+	default:
+		if set.Server = rtc.ServerID(*server); set.Server == "" {
+			flags.Usage()
+			return errors.New("-url must be the LiveKit server's http(s) or ws(s) URL, or give -unrecorded")
+		}
+	}
+	cfg, err := config.LoadForMaintenance()
+	if err != nil {
+		return fmt.Errorf("failed to load configuration: %w", err)
+	}
+	if cfg.Tenancy.IsMultiTenant() {
+		return errors.New("forget-call-server is for single mode: multi mode records no rooms")
+	}
+	if set.Server != "" && cfg.RTC.LiveKitEnabled() && rtc.ServerID(cfg.RTC.LiveKitURL) == set.Server {
+		return fmt.Errorf("%s is the configured LiveKit server (KY_LIVEKIT_URL): it retires its own rooms", set.Server)
+	}
+	ctx := context.Background()
+	st, err := store.Open(ctx, cfg.Database)
+	if err != nil {
+		return fmt.Errorf("DB error: %w", err)
+	}
+	n, err := forgetCallServer(ctx, st, set, *confirm)
+	name := set.Server
+	if set.Unrecorded {
+		name = "no recorded server"
+	}
+	if err := errors.Join(err, st.Close()); err != nil {
+		return fmt.Errorf("forgetting rooms on %s: %w", name, err)
+	}
+	switch {
+	case n.Rooms == 0:
+		fmt.Fprintf(out, "Nothing is queued or recorded on %s.\n", name)
+	case *confirm:
+		fmt.Fprintf(out, "Dropped %d call rooms on %s and their records of %d people.\n", n.Rooms, name, n.People)
+	default:
+		fmt.Fprintf(out, "%d call rooms on %s are queued or recorded, naming %d people. Nothing changed: run again with -confirm to drop them.\n", n.Rooms, name, n.People)
+	}
+	return nil
+}
+
+// errInstanceRunning refuses forget-call-server while a KyMessages instance serves the database.
+var errInstanceRunning = errors.New("KyMessages is running against this database: stop it first, then run forget-call-server")
+
+// forgetCallServer runs ForgetCallRooms for set only while no instance runs: it holds the
+// database's single_instance lease throughout (a start waits for it, a running instance holds it)
+// and the transaction checks it again first, and it refuses the server the last start recorded
+// as its own, which may still be in use.
+func forgetCallServer(ctx context.Context, st store.Store, set store.CallRoomSet, apply bool) (store.CallServerRecords, error) {
+	var none store.CallServerRecords
+	if mode, err := st.Settings().GetSetting(ctx, "tenancy.mode"); err == nil && mode == "multi" {
+		return none, errors.New("forget-call-server is for single mode: multi mode records no rooms")
+	} else if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return none, err
+	}
+	lease, err := claimSingleInstance(ctx, st, singleInstanceTTL, 0)
+	if errors.Is(err, ErrSecondInstance) {
+		return none, errInstanceRunning
+	}
+	if err != nil {
+		return none, err
+	}
+	defer lease.release()
+	if set.Server != "" {
+		last, err := st.Settings().GetSetting(ctx, store.CallServerSettingKey)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return none, err
+		}
+		if last == set.Server {
+			return none, fmt.Errorf("%s is the LiveKit server KyMessages last started with: it may still be in use; start KyMessages with the new KY_LIVEKIT_URL first", set.Server)
+		}
+	}
+	hold := store.LeaseHold{Name: singleInstanceLease, Holder: lease.holder, TTL: singleInstanceTTL}
+	n, err := st.Chat().ForgetCallRooms(ctx, set, hold, "system:forget-call-server", apply)
+	if errors.Is(err, store.ErrLeaseLost) {
+		return n, errInstanceRunning
+	}
+	return n, err
 }
 
 func runInitAdmin(args []string) {

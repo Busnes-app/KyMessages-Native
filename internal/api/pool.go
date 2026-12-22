@@ -5,7 +5,9 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/config"
@@ -97,6 +99,171 @@ func (s *Server) lockPoolReport(ctx context.Context, name, holder string, wait b
 	}
 }
 
+// PoolGrantRetryEvery is how often every replica stores the grants it still holds
+// (StoreHeldPoolGrants); heldPoolLease is how long each retry keeps their orgs' report leases.
+const (
+	PoolGrantRetryEvery = 10 * time.Second
+	heldPoolLease       = 3 * PoolGrantRetryEvery
+	heldPoolRenewWait   = 3 * time.Second // for all renewals of a retry: the writes keep the rest
+)
+
+func poolLeaseName(tenantID string) string { return "pool-report:" + tenantID }
+
+// heldPoolGrant is a grant not stored yet and the holder of its org's report lease.
+type heldPoolGrant struct {
+	store.PoolGrant
+	holder string
+}
+
+// heldPoolGrants are grants whose write failed or skipped their org's locked row, one per org. A new report number would make a
+// held grant void, and lose it if that report fails, so until it is stored the org is not
+// reported again: here because it stays listed until the write succeeded, on other replicas
+// because its report lease is kept and renewed (StoreHeldPoolGrants). If this replica stops or
+// cannot renew, the lease ends by itself; the org's old grant then lasts at most maxPoolTTL from
+// when it was given.
+type heldPoolGrants struct {
+	mu     sync.Mutex
+	grants map[string]heldPoolGrant
+}
+
+func (h *heldPoolGrants) keep(grants []store.PoolGrant, holder string) {
+	if len(grants) == 0 {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.grants == nil {
+		h.grants = make(map[string]heldPoolGrant)
+	}
+	for _, g := range grants {
+		if old, ok := h.grants[g.TenantID]; !ok || old.Seq < g.Seq {
+			h.grants[g.TenantID] = heldPoolGrant{g, holder}
+		}
+	}
+	log.Printf("[POOL] %d storage grants not stored yet (retried before the next report)", len(h.grants))
+}
+
+// list returns the grant held for tenantID, or every one when it is empty.
+func (h *heldPoolGrants) list(tenantID string) []heldPoolGrant {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var grants []heldPoolGrant
+	for id, g := range h.grants {
+		if tenantID == "" || id == tenantID {
+			grants = append(grants, g)
+		}
+	}
+	return grants
+}
+
+// drop forgets a grant that was stored, or that a later report superseded.
+func (h *heldPoolGrants) drop(g store.PoolGrant) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.grants[g.TenantID].PoolGrant == g {
+		delete(h.grants, g.TenantID)
+	}
+}
+
+func (h *heldPoolGrants) has(tenantID string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	_, ok := h.grants[tenantID]
+	return ok
+}
+
+// split sorts report leases into those of orgs with a grant held under them and the others.
+func (h *heldPoolGrants) split(leases []store.Lease) (kept, done []store.Lease) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, l := range leases {
+		if g, ok := h.grants[strings.TrimPrefix(l.Name, poolLeaseName(""))]; ok && g.holder == l.Holder {
+			kept = append(kept, l)
+		} else {
+			done = append(done, l)
+		}
+	}
+	return kept, done
+}
+
+// StoreHeldPoolGrants tries again to store the grants this replica still holds. Every replica
+// runs it each PoolGrantRetryEvery: the one that holds a grant need not be the one reporting.
+func (s *Server) StoreHeldPoolGrants(ctx context.Context) error {
+	return s.storeHeldPoolGrants(ctx, "")
+}
+
+// storeHeldPoolGrants is StoreHeldPoolGrants for one org, or for all when tenantID is empty. It
+// renews every held org's report lease first and releases it once the grant is stored. Runs may
+// overlap: storing a grant again changes nothing, and each releases what is no longer held. No
+// step waits for one org's locked row, and none takes a statement per org or per holder.
+func (s *Server) storeHeldPoolGrants(ctx context.Context, tenantID string) error {
+	held := s.poolHeld.list(tenantID)
+	if len(held) == 0 {
+		return nil
+	}
+	leases := make([]store.Lease, len(held))
+	for i, g := range held {
+		leases[i] = store.Lease{Name: poolLeaseName(g.TenantID), Holder: g.holder}
+	}
+	var failed []error
+	renewCtx, cancel := context.WithTimeout(ctx, heldPoolRenewWait)
+	for batch := range slices.Chunk(leases, poolReportBatch) {
+		if _, err := s.store.AcquireLeases(renewCtx, batch, heldPoolLease); err != nil {
+			failed = append(failed, err)
+		}
+	}
+	cancel()
+	// A lease that was lost or could not be renewed stops no write: the report number fences it.
+	for batch := range slices.Chunk(held, poolReportBatch) {
+		grants := make([]store.PoolGrant, len(batch))
+		for i, g := range batch {
+			grants[i] = g.PoolGrant
+		}
+		busy, err := s.store.Chat().SetPoolGrants(ctx, grants)
+		if err != nil {
+			failed = append(failed, err)
+			continue
+		}
+		if len(busy) > 0 {
+			failed = append(failed, store.ErrPoolUnavailable)
+		}
+		for _, g := range grants {
+			if !slices.Contains(busy, g.TenantID) {
+				s.poolHeld.drop(g)
+			}
+		}
+	}
+	_, done := s.poolHeld.split(leases)
+	s.releasePoolLeases(ctx, done)
+	return errors.Join(failed...)
+}
+
+func (s *Server) releasePoolLeases(ctx context.Context, leases []store.Lease) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
+	for batch := range slices.Chunk(leases, poolReportBatch) {
+		if err := s.store.ReleaseLeases(ctx, batch); err != nil {
+			log.Printf("[POOL] report lease release failed (expires automatically): %v", err)
+		}
+	}
+}
+
+// finishPoolReport ends an exchange: it releases its leases, except that an org whose grant is
+// held keeps its own for heldPoolLease.
+func (s *Server) finishPoolReport(ctx context.Context, leases []store.Lease) {
+	if kept, _ := s.poolHeld.split(leases); len(kept) > 0 {
+		extendCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		_, err := s.store.AcquireLeases(extendCtx, kept, heldPoolLease)
+		cancel()
+		if err != nil {
+			log.Printf("[POOL] report lease of a held grant not extended (retried): %v", err)
+		}
+	}
+	// Asked again: a retry may have stored a grant, and released its lease, before the extension.
+	_, done := s.poolHeld.split(leases)
+	s.releasePoolLeases(ctx, done)
+}
+
 // reportPool is the periodic reporter: contended orgs retry on a later tick without
 // holding up other orgs or later batches. A single upload may wait for its own exchange.
 func (s *Server) reportPool(ctx context.Context, usages []store.PoolUsage) error {
@@ -118,57 +285,64 @@ func (s *Server) reportPool(ctx context.Context, usages []store.PoolUsage) error
 
 // reportPoolBatch reports one batch in a fixed number of database round trips, however many
 // orgs it holds: one statement takes every org's lease, one transaction numbers every report,
-// one request goes to KyIdentity, one statement stores the grants and one releases the leases.
+// one request goes to KyIdentity, one transaction stores the grants and one statement releases the leases.
 // With wait (one org's upload), a lease another exchange holds is waited for.
 func (s *Server) reportPoolBatch(ctx context.Context, batch []store.PoolUsage, wait bool) error {
 	ctx, cancel := context.WithTimeout(ctx, poolSyncTimeout)
 	defer cancel()
-	holder := uuid.NewString()
-	names := make([]string, len(batch))
-	for i, u := range batch {
-		names[i] = "pool-report:" + u.TenantID
-	}
-	held, err := s.store.AcquireLeases(ctx, names, holder, 2*poolSyncTimeout)
-	defer func() {
-		releaseCtx, releaseCancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-		defer releaseCancel()
-		if err := s.store.ReleaseLeases(releaseCtx, held, holder); err != nil {
-			log.Printf("[POOL] report lease release failed (expires automatically): %v", err)
+	var blocked []error
+	ready := make([]store.PoolUsage, 0, len(batch))
+	for _, u := range batch {
+		if s.poolHeld.has(u.TenantID) {
+			blocked = append(blocked, store.ErrPoolUnavailable)
+			continue
 		}
+		ready = append(ready, u)
+	}
+	if batch = ready; len(batch) == 0 {
+		return errors.Join(blocked...)
+	}
+	holder := uuid.NewString()
+	leases := make([]store.Lease, len(batch))
+	for i, u := range batch {
+		leases[i] = store.Lease{Name: poolLeaseName(u.TenantID), Holder: holder}
+	}
+	held, err := s.store.AcquireLeases(ctx, leases, 2*poolSyncTimeout)
+	defer func() {
+		s.finishPoolReport(ctx, slices.DeleteFunc(leases, func(l store.Lease) bool { return !slices.Contains(held, l.Name) }))
 	}()
 	if err != nil {
 		return err
 	}
-	var blocked []error
-	if len(held) < len(names) {
+	if len(held) < len(leases) {
 		taken := make(map[string]bool, len(held))
 		for _, name := range held {
 			taken[name] = true
 		}
-		for _, name := range names {
-			if taken[name] {
+		for _, l := range leases {
+			if taken[l.Name] {
 				continue
 			}
 			if !wait {
 				blocked = append(blocked, store.ErrPoolUnavailable)
 				continue
 			}
-			if err := s.lockPoolReport(ctx, name, holder, true); err != nil {
+			if err := s.lockPoolReport(ctx, l.Name, holder, true); err != nil {
 				return err
 			}
-			held = append(held, name)
+			held = append(held, l.Name)
 		}
 	}
 	tenants := make([]string, len(held))
 	for i, name := range held {
-		tenants[i] = strings.TrimPrefix(name, "pool-report:")
+		tenants[i] = strings.TrimPrefix(name, poolLeaseName(""))
 	}
 	chat := s.store.Chat()
-	numbered, fenced, err := chat.NextPoolReports(ctx, tenants)
+	numbered, skipped, err := chat.NextPoolReports(ctx, tenants)
 	if err != nil {
 		return err
 	}
-	for range fenced {
+	for range skipped {
 		blocked = append(blocked, store.ErrPoolUnavailable)
 	}
 	if len(numbered) == 0 {
@@ -184,6 +358,11 @@ func (s *Server) reportPoolBatch(ctx context.Context, batch []store.PoolUsage, w
 		return err
 	}
 	var grants []store.PoolGrant
+	type staleReport struct {
+		orgID         string
+		sent, current int64
+	}
+	var stale []staleReport
 	for _, rep := range reports {
 		r, ok := results[rep.OrgID]
 		if !ok {
@@ -197,21 +376,31 @@ func (s *Server) reportPoolBatch(ctx context.Context, batch []store.PoolUsage, w
 			}
 			grants = append(grants, store.PoolGrant{TenantID: rep.OrgID, Seq: rep.Seq, ReportedBytes: rep.UsedBytes, CeilingBytes: r.CeilingBytes, ExpiresAtMs: sentAt.Add(ttl).UnixMilli()})
 		case "stale":
-			// A newer writer or restored database needs explicit operator reconciliation.
-			// Never jump past that writer automatically or keep a restored grant usable. If that
-			// fence cannot be written the error is reported, after the other orgs' grants are kept.
-			if err := chat.RecordStalePoolReport(ctx, rep.OrgID, rep.Seq, r.Seq); err != nil {
-				blocked = append(blocked, err)
-				continue
-			}
-			log.Printf("[POOL] ALERT: report sequence requires offline operator reconciliation")
+			stale = append(stale, staleReport{rep.OrgID, rep.Seq, r.Seq})
 		case "unknown_org":
 			// Not a pool member KyIdentity knows: nothing may be added until it is.
 			grants = append(grants, store.PoolGrant{TenantID: rep.OrgID, Seq: rep.Seq, ReportedBytes: rep.UsedBytes, ExpiresAtMs: sentAt.Add(15 * time.Minute).UnixMilli()})
 		}
 	}
-	if err := chat.SetPoolGrants(ctx, grants); err != nil {
-		return err
+	busy, err := chat.SetPoolGrants(ctx, grants)
+	if err != nil {
+		s.poolHeld.keep(grants, holder) // storing one again changes nothing
+		blocked = append(blocked, err)
+	}
+	if len(busy) > 0 {
+		s.poolHeld.keep(slices.DeleteFunc(grants, func(g store.PoolGrant) bool { return !slices.Contains(busy, g.TenantID) }), holder)
+		blocked = append(blocked, store.ErrPoolUnavailable)
+	}
+	// After the grants: each takes a statement of its own.
+	for _, r := range stale {
+		// A newer writer or restored database needs explicit operator reconciliation.
+		// Never jump past that writer automatically or keep a restored grant usable. If that
+		// fence cannot be written the error is reported.
+		if err := chat.RecordStalePoolReport(ctx, r.orgID, r.sent, r.current); err != nil {
+			blocked = append(blocked, err)
+			continue
+		}
+		log.Printf("[POOL] ALERT: report sequence requires offline operator reconciliation")
 	}
 	return errors.Join(blocked...)
 }
@@ -224,9 +413,10 @@ func (s *Server) RefreshPool(ctx context.Context, now time.Time) error {
 	if !s.config.Tenancy.IsMultiTenant() || s.store == nil {
 		return nil
 	}
+	heldErr := s.StoreHeldPoolGrants(ctx)
 	all, err := s.store.Chat().PoolUsages(ctx, now.UnixMilli(), "")
 	if err != nil {
-		return err
+		return errors.Join(heldErr, err)
 	}
 	var due []store.PoolUsage
 	for _, u := range all {
@@ -241,13 +431,16 @@ func (s *Server) RefreshPool(ctx context.Context, now time.Time) error {
 			due = append(due, u)
 		}
 	}
-	return s.reportPool(ctx, due)
+	return errors.Join(heldErr, s.reportPool(ctx, due))
 }
 
 // refreshOrgPool reports one org at once, for an upload that found no usable grant.
 func (s *Server) refreshOrgPool(ctx context.Context, tenantID string) error {
 	ctx, cancel := context.WithTimeout(ctx, poolSyncTimeout)
 	defer cancel()
+	if err := s.storeHeldPoolGrants(ctx, tenantID); err != nil {
+		return err
+	}
 	usage, err := s.store.Chat().PoolUsages(ctx, time.Now().UnixMilli(), tenantID)
 	if err != nil {
 		return err

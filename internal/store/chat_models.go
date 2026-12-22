@@ -360,12 +360,15 @@ type CallLease struct {
 	Generation               int64
 }
 
-// CallEviction retires an SFU room. PeerID/UserID retain its opaque erasure cause.
-type CallEviction struct{ TenantID, LiveKitRoom, PeerID, UserID string }
+// CallEviction retires an SFU room (PeerID "") or evicts a participant. PeerID/UserID retain its
+// opaque erasure cause. Server is, when read from the queue, the LiveKit server its room is on
+// (empty when nobody knows: call_server.go).
+type CallEviction struct{ TenantID, LiveKitRoom, PeerID, UserID, Server string }
 
 // CallIssuedRoom is a single-mode LiveKit room of chat room RoomID's call CallID for which join
-// tokens were handed out (call_issued_rooms).
-type CallIssuedRoom struct{ TenantID, LiveKitRoom, RoomID, CallID string }
+// tokens were handed out (call_issued_rooms), on Server (rtc.ServerID; empty from an older version
+// until a start stamps it).
+type CallIssuedRoom struct{ TenantID, LiveKitRoom, RoomID, CallID, Server string }
 
 // CallSeat binds a human to the verified originating session; guests use their lobby identity.
 type CallSeat struct {

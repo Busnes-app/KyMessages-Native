@@ -80,7 +80,7 @@ func (l *LobbyManager) holdTick() {
 	ok := l.availableNow()
 	if l.db != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), sharedLobbyTimeout)
-		if err := l.db.Touch(ctx, ids...); err != nil {
+		if err := l.touch(ctx, ids...); err != nil {
 			ok = false
 		}
 		cancel()

@@ -27,6 +27,7 @@ type GuestSession struct {
 	SeenAt           int64
 	ExpiresAt        int64
 	AdmittedAfterSeq int64
+	Revived          bool // set by BySecret only, not stored
 }
 
 // GuestSessionStore holds lobby sessions in the shared database.
@@ -121,18 +122,46 @@ func (g *GuestSessionStore) create(ctx context.Context, secret string, sess Gues
 	return replaced, tx.Commit()
 }
 
-// BySecret atomically checks and refreshes the live session a guest's secret names.
-// It shares the row lock with DeleteIfUnseen: a poll cannot succeed without extending presence.
-// present is the presence rule every read and admission applies: a session counts only while
+// present is the presence rule reads and admissions apply (BySecret: with one exception): a session counts only while
 // some replica refreshed seen_at (database clock) within live. Departure is therefore enforced
 // by the database, not by whichever replica's leave timer happens to run.
 func (g *GuestSessionStore) present() string {
 	return ` AND seen_at > ` + g.s.dbNowMillis() + ` - ? AND ` + g.s.liveGuestInviteSQL("meeting_guest_sessions")
 }
 
+// revive refreshes the waiting guests match names whose presence ran out, and returns them. No
+// reader listed them meanwhile, so the caller announces them again. The row lock lets only one
+// caller revive a guest.
+func (g *GuestSessionStore) revive(ctx context.Context, match string, nowMs int64, live time.Duration, args ...any) ([]GuestSession, error) {
+	return g.list(ctx, `UPDATE meeting_guest_sessions SET seen_at = `+g.s.dbNowMillis()+` WHERE `+match+` AND status = 'waiting' AND expires_at > ? AND seen_at <= `+
+		g.s.dbNowMillis()+` - ? AND `+g.s.liveGuestInviteSQL("meeting_guest_sessions")+` RETURNING `+guestSessionCols, append(args, nowMs, live.Milliseconds())...)
+}
+
+// BySecret atomically checks and refreshes the live session a guest's secret names.
+// It shares the row lock with DeleteIfUnseen: a poll cannot succeed without extending presence.
+// A guest still waiting needs no earlier presence (Revived reports that it had run out): the
+// request is presence, and one who was declined or has left has no row. Without it, a guest back
+// from an outage longer than live would read as declined. An admission nobody refreshed within
+// live stays ended.
 func (g *GuestSessionStore) BySecret(ctx context.Context, secret string, nowMs int64, live time.Duration) (*GuestSession, error) {
-	return scanGuestSession(g.s.db.QueryRowContext(ctx, g.s.rebind(`UPDATE meeting_guest_sessions SET seen_at = `+g.s.dbNowMillis()+` WHERE secret_hash = ? AND expires_at > ?`+g.present()+` RETURNING `+guestSessionCols),
-		crypto.SHA256Hex([]byte(secret)), nowMs, live.Milliseconds()))
+	hash := crypto.SHA256Hex([]byte(secret))
+	present := func() (*GuestSession, error) {
+		return scanGuestSession(g.s.db.QueryRowContext(ctx, g.s.rebind(`UPDATE meeting_guest_sessions SET seen_at = `+g.s.dbNowMillis()+` WHERE secret_hash = ? AND expires_at > ?`+g.present()+` RETURNING `+guestSessionCols),
+			hash, nowMs, live.Milliseconds()))
+	}
+	sess, err := present()
+	if !errors.Is(err, ErrNotFound) {
+		return sess, err
+	}
+	revived, err := g.revive(ctx, `secret_hash = ?`, nowMs, live, hash)
+	if err != nil {
+		return nil, err
+	}
+	if len(revived) > 0 {
+		revived[0].Revived = true
+		return &revived[0], nil
+	}
+	return present() // another request or a heartbeat may have revived it in between
 }
 
 // ByID resolves an unexpired session by guest ID.
@@ -173,18 +202,23 @@ func (g *GuestSessionStore) Admit(ctx context.Context, roomID, guestID, actorID 
 }
 
 // Touch records, on the database clock, that each guest has a live socket on the caller's
-// replica, so no replica's leave timer ends its session.
-func (g *GuestSessionStore) Touch(ctx context.Context, guestIDs ...string) error {
+// replica, so no replica's leave timer ends its session. It returns the waiting guests whose
+// presence had run out (revive).
+func (g *GuestSessionStore) Touch(ctx context.Context, nowMs int64, live time.Duration, guestIDs ...string) ([]GuestSession, error) {
 	if len(guestIDs) == 0 {
-		return nil
+		return nil, nil
 	}
 	args := make([]any, len(guestIDs))
 	for i, id := range guestIDs {
 		args[i] = id
 	}
-	_, err := g.s.db.ExecContext(ctx, g.s.rebind(`UPDATE meeting_guest_sessions SET seen_at = `+g.s.dbNowMillis()+
-		` WHERE guest_id IN (?`+strings.Repeat(", ?", len(guestIDs)-1)+`)`), args...)
-	return err
+	match := `guest_id IN (?` + strings.Repeat(", ?", len(guestIDs)-1) + `)`
+	revived, err := g.revive(ctx, match, nowMs, live, args...)
+	if err != nil {
+		return nil, err
+	}
+	_, err = g.s.db.ExecContext(ctx, g.s.rebind(`UPDATE meeting_guest_sessions SET seen_at = `+g.s.dbNowMillis()+` WHERE `+match), args...)
+	return revived, err
 }
 
 // Exists checks cleanup ownership without treating elapsed presence as completed departure.

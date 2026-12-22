@@ -12,8 +12,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 
 	"github.com/Busnes-app/ky_server_base/internal/crypto"
 	"github.com/Busnes-app/ky_server_base/internal/store"
@@ -227,6 +230,9 @@ func TestSharedLobbyPollingAfterDisconnect(t *testing.T) {
 		}
 	}
 	ageSharedPresence(t, dbCfg, s.GuestID)
+	if rows, err := st.GuestSessions().DeleteIfUnseen(ctx, s.GuestID, l.presence()); err != nil || len(rows) != 1 {
+		t.Fatalf("cleanup kept an idle guest: %v %v", rows, err)
+	}
 	if _, ok := l.GetBySecret(s.SessionSecret); ok {
 		t.Fatal("an idle guest kept the session")
 	}
@@ -277,6 +283,129 @@ func TestSharedLobbyConnectedGuestSurvivesAnOutage(t *testing.T) {
 	ageSharedPresence(t, dbCfg, s2.GuestID)
 	if ok, _ := l.GuestCheck(active, st.Chat())(s2.GuestID); ok {
 		t.Fatal("a guest with no socket here was kept alive by the check")
+	}
+}
+
+// A host who opens the room after an outage, before a waiting guest was heard from again, gets a
+// list without that guest, and the page does not read the list again. However the guest comes
+// back, on any replica, the host's open page gets one knock for them, and none on later
+// refreshes or for a guest who never went stale.
+func TestSharedLobbyAnnouncesAGuestBackFromAnOutage(t *testing.T) {
+	t.Parallel()
+	active := func(context.Context, string) (bool, error) { return true, nil }
+	for name, back := range map[string]func(t *testing.T, l *LobbyManager, st store.Store, s *GuestSession){
+		"request": func(t *testing.T, l *LobbyManager, _ store.Store, s *GuestSession) {
+			var wg sync.WaitGroup
+			for range 8 { // at once: one of them revives the guest, none reads as declined
+				wg.Go(func() {
+					if _, ok := l.GetBySecret(s.SessionSecret); !ok {
+						t.Error("a returning guest lost the session")
+					}
+				})
+			}
+			wg.Wait()
+		},
+		"socket check": func(t *testing.T, l *LobbyManager, st store.Store, s *GuestSession) {
+			l.mu.Lock()
+			l.live[s.GuestID] = struct{}{}
+			l.mu.Unlock()
+			if ok, err := l.GuestCheck(active, st.Chat())(s.GuestID); !ok || err != nil {
+				t.Fatalf("socket check = %v, %v", ok, err)
+			}
+		},
+		"held": func(_ *testing.T, l *LobbyManager, _ store.Store, s *GuestSession) {
+			l.HoldDisconnect(s.GuestID, 0)
+			l.holdTick()
+		},
+		"heartbeat": func(t *testing.T, l *LobbyManager, _ store.Store, s *GuestSession) {
+			l.SetLeaveGrace(4 * time.Second) // a beat every second
+			l.mu.Lock()
+			l.live[s.GuestID] = struct{}{}
+			l.mu.Unlock()
+			done := make(chan struct{})
+			go func() { l.heartbeat(); close(done) }()
+			t.Cleanup(func() { l.stopTimer(s.GuestID); <-done })
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			dbCfg := testdb.Config(t)
+			st, err := store.Open(ctx, dbCfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			res, err := st.Chat().UpsertMeeting(ctx, store.UpsertMeetingParams{ID: "m", TenantID: store.DefaultTenantID, OrganizerSub: "s", OrganizerID: "host", MemberUserIDs: []string{"host"}, Title: "T"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			room := res.Meeting.RoomID
+			bus := &podBus{}
+			hostHub, guestHub := NewHub(bus), NewHub(bus)
+			bus.pods = []*Hub{hostHub, guestHub}
+			t.Cleanup(hostHub.Close)
+			t.Cleanup(guestHub.Close)
+			lobby := func(h *Hub) *LobbyManager {
+				l := NewLobbyManager(h, nil)
+				l.UseShared(st.GuestSessions())
+				l.SetLeaveGrace(time.Hour)
+				return l
+			}
+			hostLobby, guestLobby := lobby(hostHub), lobby(guestHub)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if conn, err := websocket.Accept(w, r, nil); err == nil {
+					hostHub.ServeConn(r.Context(), conn, store.DefaultTenantID, "host", "s", []string{room})
+				}
+			}))
+			t.Cleanup(srv.Close)
+
+			s, err := guestLobby.Knock(ctx, sharedInviteFixture(t, st, res.Meeting, "k"), res.Meeting, nil, "Visitor")
+			if err != nil {
+				t.Fatal(err)
+			}
+			host := dialTestWS(t, "ws"+strings.TrimPrefix(srv.URL, "http"))
+			if ev := readEvent(t, host); ev.Type != EventHello {
+				t.Fatalf("first frame = %+v, want hello", ev)
+			}
+			// quiet checks that nothing reached the host: the next event is a marker sent now.
+			quiet := func(when string) {
+				t.Helper()
+				if err := guestHub.PublishRoom(ctx, room, Event{Type: "test.marker", RoomID: room}); err != nil {
+					t.Fatal(err)
+				}
+				if ev := readEvent(t, host); ev.Type != "test.marker" {
+					t.Fatalf("%s: host got %+v", when, ev)
+				}
+			}
+			if name != "heartbeat" { // that one keeps running
+				back(t, guestLobby, st, s)
+				quiet("a guest who never went stale")
+			}
+
+			ageSharedPresence(t, dbCfg, s.GuestID)
+			if n := len(hostLobby.ListWaiting(room)); n != 0 {
+				t.Fatalf("host opening the room sees %d guests, want none yet", n)
+			}
+			back(t, guestLobby, st, s)
+			ev := readEvent(t, host)
+			var p LobbyKnockPayload
+			if err := json.Unmarshal(ev.Data, &p); ev.Type != EventLobbyKnock || err != nil {
+				t.Fatalf("host got %+v (%v), want lobby.knock", ev, err)
+			}
+			if want := (LobbyKnockPayload{MeetingID: "m", RoomID: room, GuestID: s.GuestID, DisplayName: "Visitor", KnockedAt: s.KnockedAt, Status: "waiting"}); p != want {
+				t.Fatalf("knock = %+v, want %+v", p, want)
+			}
+			if n := len(hostLobby.ListWaiting(room)); n != 1 {
+				t.Fatalf("lobby lists %d guests, want 1", n)
+			}
+			if _, ok := hostLobby.GetBySecret(s.SessionSecret); !ok {
+				t.Fatal("guest lost the session")
+			}
+			if name != "heartbeat" { // on a stalled machine its guest may go stale again
+				quiet("a later refresh")
+			}
+		})
 	}
 }
 
