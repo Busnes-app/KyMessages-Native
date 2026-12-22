@@ -204,13 +204,11 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   (`pool_ceiling_bytes`, `pool_expires_at` in Unix ms, `pool_reported_bytes`). `NextPoolReports`
   numbers a whole batch in one transaction (tenant rows locked in id order on PostgreSQL, then
   one update and one usage read, a later statement than the update), and `SetPoolGrants` stores
-  a batch without ever waiting for one busy org. Grants that keep or raise the stored ceiling (or
-  find none) go in one statement without a lock; that statement compares with the stored ceiling
-  itself, so it never lowers one. A lower ceiling (a withdrawn grant, 0, included) is stored only
-  under the org's quota lock, so no upload admitted under the old one commits above it: on
-  PostgreSQL the locks free now are taken together (`pg_try_advisory_xact_lock`), each other org
-  is tried alone (`lock_timeout` 250 ms, 1 s for all), and those still busy are returned for the
-  API to retry (`TestPoolGrantsDoNotWaitForABusyOrg`); the single-org forms wrap them. Several
+  a batch in one statement, higher and lower ceilings alike. It takes no quota lock: uploads
+  recheck the ceiling under that lock at commit, so only a commit that already read the old
+  ceiling can land above a lower one, as it would if the write waited for it. Uploads never lock
+  the `tenants` row; for whoever does, the write waits at most 1 s (`lock_timeout`), then fails
+  with nothing stored and the API retries (`TestLowerPoolCeilingIsStoredDuringAnUpload`). Several
   quota locks are only ever taken through `lockAttachmentQuotasTx`, in the order of the lock key
   (`hashtext`), not of the org ID (`TestQuotaLocksAreTakenInKeyOrder`). `SetPoolGrant`
   applies only to the latest numbered report; a stale response records `pool_required_seq`, invalidates growth grants and pauses reports for that org. Only explicit offline operator reconciliation (`RaisePoolSeq`) releases it; the reporter never follows a newer writer automatically.

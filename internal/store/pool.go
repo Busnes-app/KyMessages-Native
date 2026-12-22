@@ -8,8 +8,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // The org storage pool (multi mode). KyIdentity holds each org's pool across every app; this
@@ -175,209 +173,48 @@ type PoolGrant struct {
 	Seq, ReportedBytes, CeilingBytes, ExpiresAtMs int64
 }
 
-// SetPoolGrant stores KyIdentity's grant for the report with seq (SetPoolGrants); a lower
-// ceiling whose org stays busy is not stored and answers ErrPoolUnavailable.
+// SetPoolGrant stores KyIdentity's grant for the report with seq (SetPoolGrants).
 func (c *chatStore) SetPoolGrant(ctx context.Context, tenantID string, seq, reportedBytes, ceilingBytes, expiresAtMs int64) error {
-	busy, err := c.SetPoolGrants(ctx, []PoolGrant{{TenantID: tenantID, Seq: seq, ReportedBytes: reportedBytes, CeilingBytes: ceilingBytes, ExpiresAtMs: expiresAtMs}})
-	if err == nil && len(busy) > 0 {
-		err = ErrPoolUnavailable
-	}
-	return err
+	return c.SetPoolGrants(ctx, []PoolGrant{{TenantID: tenantID, Seq: seq, ReportedBytes: reportedBytes, CeilingBytes: ceilingBytes, ExpiresAtMs: expiresAtMs}})
 }
 
-// A lower ceiling waits for its org's quota lock at most poolGrantLockWait, and the lower
-// ceilings of one call at most poolGrantLockBudget together.
-const (
-	poolGrantLockWait   = 250 * time.Millisecond
-	poolGrantLockBudget = time.Second
-)
+// poolGrantLockWait bounds how long SetPoolGrants waits for an org's row (PostgreSQL).
+const poolGrantLockWait = time.Second
 
-// SetPoolGrants stores KyIdentity's grants, each only while no later report was numbered for its
-// org (that report's answer, not this one, is current).
+// SetPoolGrants stores each grant in one statement, higher or lower, unless a later report was
+// numbered for its org since (that report's answer, not this one, is current).
 //
-// A grant that keeps or raises an org's ceiling, or gives one where none is stored, is stored at
-// once without a lock: no upload can commit above it. The statement itself compares with the
-// stored ceiling, so it never lowers one. A lower ceiling (a withdrawn grant, ceiling 0,
-// included) must wait for an upload that already read the old one, so it is stored under the
-// org's quota lock; a batch never waits for one. The locks free now are taken together; each
-// other org is tried alone for at most poolGrantLockWait, all within poolGrantLockBudget. The
-// lower grants whose org stayed busy are returned, with nothing of theirs stored: the caller
-// installs them first next time. SQLite's one writer takes them all in one transaction.
-func (c *chatStore) SetPoolGrants(ctx context.Context, grants []PoolGrant) ([]PoolGrant, error) {
+// It takes no quota lock: an upload checks the ceiling again under that lock when it commits, so
+// only a commit that already read the old ceiling can still land above a lower one. Waiting for
+// that commit would end in the same bytes and the same ceiling, and admit more uploads under the
+// old one meanwhile. Uploads never lock the org's row; for whoever does (a suspension, an
+// erasure) it waits at most poolGrantLockWait, then fails with nothing stored.
+func (c *chatStore) SetPoolGrants(ctx context.Context, grants []PoolGrant) error {
 	if len(grants) == 0 {
-		return nil, nil
+		return nil
 	}
-	values, args := poolGrantValues(grants)
-	rows, err := c.store.db.QueryContext(ctx, c.store.rebind(`UPDATE tenants SET pool_reported_bytes = v.column3, pool_ceiling_bytes = v.column4, pool_expires_at = v.column5
-FROM (VALUES `+values+`) AS v
-WHERE tenants.id = v.column1 AND tenants.pool_seq = v.column2 AND tenants.pool_required_seq = 0
- AND (tenants.pool_ceiling_bytes IS NULL OR v.column4 >= tenants.pool_ceiling_bytes)
-RETURNING tenants.id`), args...)
-	if err != nil {
-		return nil, err
-	}
-	stored, err := scanIDSet(rows)
-	if err != nil {
-		return nil, err
-	}
-	var rest []PoolGrant
-	for _, g := range grants {
-		if !stored[g.TenantID] {
-			rest = append(rest, g)
-		}
-	}
-	if len(rest) == 0 {
-		return nil, nil
-	}
-	// Of the rest, those still current lower their org's ceiling; the others are superseded.
-	values, args = poolGrantValues(rest)
-	rows, err = c.store.db.QueryContext(ctx, c.store.rebind(`SELECT t.id FROM tenants t JOIN (VALUES `+values+`) AS v ON t.id = v.column1
-WHERE t.pool_seq = v.column2 AND t.pool_required_seq = 0`), args...)
-	if err != nil {
-		return nil, err
-	}
-	current, err := scanIDSet(rows)
-	if err != nil {
-		return nil, err
-	}
-	var lower []PoolGrant
-	for _, g := range rest {
-		if current[g.TenantID] {
-			lower = append(lower, g)
-		}
-	}
-	if len(lower) == 0 {
-		return nil, nil
-	}
-	if c.store.driver != "postgres" {
-		return nil, c.lowerPoolGrants(ctx, lower, 0)
-	}
-	return c.lowerPoolGrantsPG(ctx, lower)
-}
-
-// lowerPoolGrantsPG stores the lower grants whose org's quota lock is free now in one
-// transaction, then tries each other org alone (lowerPoolGrants), and returns those still busy.
-func (c *chatStore) lowerPoolGrantsPG(ctx context.Context, lower []PoolGrant) ([]PoolGrant, error) {
-	deadline := time.Now().Add(poolGrantLockBudget)
-	tx, err := c.store.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	var b strings.Builder
-	args := make([]any, len(lower))
-	for i, g := range lower {
-		if i > 0 {
-			b.WriteString(", ")
-		}
-		fmt.Fprintf(&b, "($%d::text)", i+1)
-		args[i] = g.TenantID
-	}
-	// A try never waits, so the order these are taken in does not matter.
-	rows, err := tx.QueryContext(ctx, `SELECT v.k FROM (VALUES `+b.String()+`) AS v(k) WHERE pg_try_advisory_xact_lock(hashtext('kymessages:attachment-quota:' || current_schema()), hashtext(v.k))`, args...)
-	if err != nil {
-		return nil, err
-	}
-	locked, err := scanIDSet(rows)
-	if err != nil {
-		return nil, err
-	}
-	var now, busy []PoolGrant
-	for _, g := range lower {
-		if locked[g.TenantID] {
-			now = append(now, g)
-		} else {
-			busy = append(busy, g)
-		}
-	}
-	if len(now) > 0 {
-		if err := c.setPoolGrantsTx(ctx, tx, now); err != nil {
-			return nil, err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	var still []PoolGrant
-	for i, g := range busy {
-		wait := min(poolGrantLockWait, time.Until(deadline))
-		if wait < time.Millisecond {
-			still = append(still, busy[i:]...)
-			break
-		}
-		if err := c.lowerPoolGrants(ctx, []PoolGrant{g}, wait); errors.Is(err, errPoolGrantBusy) {
-			still = append(still, g)
-		} else if err != nil {
-			return nil, err
-		}
-	}
-	return still, nil
-}
-
-// errPoolGrantBusy reports an org whose quota lock stayed taken for the whole wait.
-var errPoolGrantBusy = errors.New("store: org quota lock busy")
-
-// lowerPoolGrants stores grants under their orgs' quota locks in one transaction. With wait (one
-// org, PostgreSQL) the lock is waited for at most that long, else errPoolGrantBusy.
-func (c *chatStore) lowerPoolGrants(ctx context.Context, grants []PoolGrant, wait time.Duration) error {
-	tx, err := c.store.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	ids := make([]string, len(grants))
-	for i, g := range grants {
-		ids[i] = g.TenantID
-	}
-	if wait > 0 {
-		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`SET LOCAL lock_timeout = %d`, wait.Milliseconds())); err != nil {
-			return err
-		}
-	}
-	if err := c.lockAttachmentQuotasTx(ctx, tx, ids); err != nil {
-		if pgErr := (*pgconn.PgError)(nil); wait > 0 && errors.As(err, &pgErr) && pgErr.Code == "55P03" { // lock_not_available
-			return errPoolGrantBusy
-		}
-		return err
-	}
-	if err := c.setPoolGrantsTx(ctx, tx, grants); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
-// setPoolGrantsTx stores grants whose org's quota lock tx holds.
-func (c *chatStore) setPoolGrantsTx(ctx context.Context, tx *sql.Tx, grants []PoolGrant) error {
-	values, args := poolGrantValues(grants)
-	_, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE tenants SET pool_reported_bytes = v.column3, pool_ceiling_bytes = v.column4, pool_expires_at = v.column5
-FROM (VALUES `+values+`) AS v
-WHERE tenants.id = v.column1 AND tenants.pool_seq = v.column2 AND tenants.pool_required_seq = 0`), args...)
-	return err
-}
-
-// poolGrantValues is the VALUES list of grants: (id, seq, reported, ceiling, expires).
-func poolGrantValues(grants []PoolGrant) (string, []any) {
 	rows := make([]string, len(grants))
 	args := make([]any, 0, 5*len(grants))
 	for i, g := range grants {
 		rows[i] = `(CAST(? AS TEXT), CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT))`
 		args = append(args, g.TenantID, g.Seq, g.ReportedBytes, g.CeilingBytes, g.ExpiresAtMs)
 	}
-	return strings.Join(rows, ","), args
-}
-
-// scanIDSet reads one text column into a set and closes rows.
-func scanIDSet(rows *sql.Rows) (map[string]bool, error) {
-	set := map[string]bool{}
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		set[id] = true
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
 	}
-	return set, errors.Join(rows.Err(), rows.Close())
+	defer func() { _ = tx.Rollback() }()
+	if c.store.driver == "postgres" {
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`SET LOCAL lock_timeout = %d`, poolGrantLockWait.Milliseconds())); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE tenants SET pool_reported_bytes = v.column3, pool_ceiling_bytes = v.column4, pool_expires_at = v.column5
+FROM (VALUES `+strings.Join(rows, ",")+`) AS v
+WHERE tenants.id = v.column1 AND tenants.pool_seq = v.column2 AND tenants.pool_required_seq = 0`), args...); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // RecordStalePoolReport fences growth after sequence rewind without following the newer writer.

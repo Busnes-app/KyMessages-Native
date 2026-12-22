@@ -114,9 +114,8 @@ type heldPoolGrant struct {
 	holder string
 }
 
-// heldPoolGrants are grants not stored yet, one per org: lower ceilings whose org's quota lock
-// stayed busy (store.SetPoolGrants), or all of a call that failed. A new report number would make
-// a held grant void, and lose it if that report fails, so until it is stored the org is not
+// heldPoolGrants are grants whose write failed, one per org. A new report number would make a
+// held grant void, and lose it if that report fails, so until it is stored the org is not
 // reported again: here because it stays listed until the write succeeded, on other replicas
 // because its report lease is kept and renewed (StoreHeldPoolGrants). If this replica stops or
 // cannot renew, the lease ends by itself; the org's old grant then lasts at most maxPoolTTL from
@@ -215,15 +214,12 @@ func (s *Server) storeHeldPoolGrants(ctx context.Context, tenantID string) error
 		for i, g := range batch {
 			grants[i] = g.PoolGrant
 		}
-		busy, err := s.store.Chat().SetPoolGrants(ctx, grants)
-		if err != nil {
+		if err := s.store.Chat().SetPoolGrants(ctx, grants); err != nil {
 			failed = append(failed, err)
 			continue
 		}
 		for _, g := range grants {
-			if !slices.Contains(busy, g) {
-				s.poolHeld.drop(g)
-			}
+			s.poolHeld.drop(g)
 		}
 	}
 	for holder, names := range leases {
@@ -278,7 +274,7 @@ func (s *Server) reportPool(ctx context.Context, usages []store.PoolUsage) error
 
 // reportPoolBatch reports one batch in a fixed number of database round trips, however many
 // orgs it holds: one statement takes every org's lease, one transaction numbers every report,
-// one request goes to KyIdentity, one statement stores the grants and one releases the leases.
+// one request goes to KyIdentity, one transaction stores the grants and one statement releases the leases.
 // With wait (one org's upload), a lease another exchange holds is waited for.
 func (s *Server) reportPoolBatch(ctx context.Context, batch []store.PoolUsage, wait bool) error {
 	ctx, cancel := context.WithTimeout(ctx, poolSyncTimeout)
@@ -375,12 +371,8 @@ func (s *Server) reportPoolBatch(ctx context.Context, batch []store.PoolUsage, w
 			grants = append(grants, store.PoolGrant{TenantID: rep.OrgID, Seq: rep.Seq, ReportedBytes: rep.UsedBytes, ExpiresAtMs: sentAt.Add(15 * time.Minute).UnixMilli()})
 		}
 	}
-	busy, err := chat.SetPoolGrants(ctx, grants)
-	if err != nil {
-		busy = grants // storing one again changes nothing
-	}
-	s.poolHeld.keep(busy, holder)
-	if err != nil {
+	if err := chat.SetPoolGrants(ctx, grants); err != nil {
+		s.poolHeld.keep(grants, holder) // storing one again changes nothing
 		return err
 	}
 	return errors.Join(blocked...)

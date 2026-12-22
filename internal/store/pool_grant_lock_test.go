@@ -2,23 +2,25 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/testdb"
 )
 
-// An upload holds its org's quota lock from reading the pool ceiling to its commit, so a lower
-// ceiling is stored only under that lock. A batch of grants never waits for one busy org: the
-// others are stored at once, a raise needs no lock at all, and the busy org's lower ceiling is
-// returned to be installed later, never stored under an upload admitted under the old one.
-func TestPoolGrantsDoNotWaitForABusyOrg(t *testing.T) {
+// A lower ceiling is stored at once, also while an upload holds its org's quota lock: the next
+// upload is refused, and so is the commit of one admitted before. An org's row locked by a
+// foreign-key check does not delay it; one locked for longer fails the write, with nothing stored.
+func TestLowerPoolCeilingIsStoredDuringAnUpload(t *testing.T) {
 	t.Parallel()
 	cfg := testdb.Config(t)
 	if cfg.Driver != "postgres" {
-		t.Skip("PostgreSQL only: SQLite's one writer already orders them")
+		t.Skip("PostgreSQL only: SQLite has one writer")
 	}
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
 	opened, err := Open(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -26,149 +28,98 @@ func TestPoolGrantsDoNotWaitForABusyOrg(t *testing.T) {
 	t.Cleanup(func() { opened.Close() })
 	s := opened.(*SQLStore)
 	c := s.chat
-	const (
-		held      = "00000000-0000-4000-8000-0000000000e1" // lowered while an upload is in flight
-		lowered   = "00000000-0000-4000-8000-0000000000e2"
-		withdrawn = "00000000-0000-4000-8000-0000000000e3" // unknown to KyIdentity: ceiling 0
-		raised    = "00000000-0000-4000-8000-0000000000e4" // raised while an upload is in flight
-	)
-	orgs := []string{held, lowered, withdrawn, raised}
-	for _, org := range orgs {
-		if _, err := c.EnsureTenant(ctx, org); err != nil {
+	const org, other = "00000000-0000-4000-8000-0000000000e1", "00000000-0000-4000-8000-0000000000e2"
+	for _, id := range []string{org, other} {
+		if _, err := c.EnsureTenant(ctx, id); err != nil {
 			t.Fatal(err)
 		}
-		if err := c.ApplyTenantDirectory(ctx, TenantDirectoryEntry{TenantID: org, Status: TenantStatusActive, Enabled: true, Valid: true}); err != nil {
+		if err := c.ApplyTenantDirectory(ctx, TenantDirectoryEntry{TenantID: id, Status: TenantStatusActive, Enabled: true, Valid: true}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	expires := time.Now().Add(time.Hour).UnixMilli()
-	seqs := map[string]int64{}
-	number := func(ids ...string) {
+	number := func(id string) int64 {
 		t.Helper()
-		numbered, _, err := c.NextPoolReports(ctx, ids)
-		if err != nil || len(numbered) != len(ids) {
-			t.Fatalf("numbered %v %v", numbered, err)
-		}
-		for _, n := range numbered {
-			seqs[n.TenantID] = n.Seq
-		}
-	}
-	grant := func(org string, ceiling int64) PoolGrant {
-		return PoolGrant{TenantID: org, Seq: seqs[org], CeilingBytes: ceiling, ExpiresAtMs: expires}
-	}
-	ceiling := func(org string) int64 {
-		t.Helper()
-		u, err := c.PoolUsages(ctx, time.Now().UnixMilli(), org)
-		if err != nil || len(u) != 1 || u[0].CeilingBytes == nil {
-			t.Fatalf("%s: %+v %v", org, u, err)
-		}
-		return *u[0].CeilingBytes
-	}
-	number(orgs...)
-	var first []PoolGrant
-	for _, org := range orgs {
-		first = append(first, grant(org, 1000))
-	}
-	if busy, err := c.SetPoolGrants(ctx, first); err != nil || len(busy) != 0 {
-		t.Fatalf("first grants: busy %v %v", busy, err)
-	}
-
-	// Uploads in flight in two orgs: each holds its quota lock and admitted under ceiling 1000.
-	// Neither lock is let go before the grants below return (at most 10 s).
-	uploads := map[string]interface {
-		Commit() error
-		Rollback() error
-	}{}
-	for _, org := range []string{held, raised} {
-		upload, err := s.db.BeginTx(ctx, nil)
+		seq, _, err := c.NextPoolReport(ctx, id)
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _ = upload.Rollback() })
-		time.AfterFunc(10*time.Second, func() { _ = upload.Rollback() })
-		if err := c.lockAttachmentQuotaTx(ctx, upload, org); err != nil {
+		return seq
+	}
+	grant := func(id string, seq, ceiling int64) PoolGrant {
+		return PoolGrant{TenantID: id, Seq: seq, CeilingBytes: ceiling, ExpiresAtMs: time.Now().Add(time.Hour).UnixMilli()}
+	}
+	set := func(what string, grants ...PoolGrant) {
+		t.Helper()
+		if err := c.SetPoolGrants(ctx, grants); err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+	}
+	want := func(what, id string, ceiling int64) {
+		t.Helper()
+		u, err := c.PoolUsages(ctx, time.Now().UnixMilli(), id)
+		if err != nil || len(u) != 1 || u[0].CeilingBytes == nil || *u[0].CeilingBytes != ceiling {
+			t.Fatalf("%s: %+v %v, want ceiling %d", what, u, err, ceiling)
+		}
+	}
+	hold := func(query string) *sql.Tx {
+		t.Helper()
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if got, err := c.poolCeilingTx(ctx, upload, org, time.Now().UnixMilli()); err != nil || got != 1000 {
-			t.Fatalf("%s admitted under %d %v", org, got, err)
+		t.Cleanup(func() { _ = tx.Rollback() })
+		if _, err := tx.ExecContext(ctx, query, org); err != nil {
+			t.Fatal(err)
 		}
-		uploads[org] = upload
+		return tx
 	}
-
-	number(orgs...)
-	start := time.Now()
-	busy, err := c.SetPoolGrants(ctx, []PoolGrant{grant(held, 100), grant(lowered, 100), grant(withdrawn, 0), grant(raised, 2000)})
-	if took := time.Since(start); took > time.Second {
-		t.Fatalf("the grants waited %v for an org's upload", took)
-	}
+	set("first grants", grant(org, number(org), 1000), grant(other, number(other), 1000))
+	limits := AttachmentQuotaLimits{Pool: true}
+	admitted, err := c.ReserveAttachmentQuota(ctx, org, "usr_upload", 500, limits, time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(busy) != 1 || busy[0] != grant(held, 100) {
-		t.Fatalf("busy %+v, want only the held org's lower grant", busy)
+
+	upload := hold(`SELECT pg_advisory_xact_lock(hashtext('kymessages:attachment-quota:' || current_schema()), hashtext($1))`)
+	set("lower ceiling during an upload", grant(org, number(org), 100))
+	want("lower ceiling during an upload", org, 100)
+	_ = upload.Rollback()
+	if _, err := c.ReserveAttachmentQuota(ctx, org, "usr_upload", 1, limits, time.Hour); !errors.Is(err, ErrPoolFull) {
+		t.Fatalf("next upload = %v, want ErrPoolFull", err)
 	}
-	for org, want := range map[string]int64{held: 1000, lowered: 100, withdrawn: 0, raised: 2000} {
-		if got := ceiling(org); got != want {
-			t.Fatalf("%s ceiling %d, want %d", org, got, want)
-		}
-	}
-	// The other orgs' uploads go on at once, under their new ceilings.
-	for org, want := range map[string]int64{lowered: 100, withdrawn: 0} {
-		upload, err := s.db.BeginTx(ctx, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := upload.ExecContext(ctx, `SET LOCAL lock_timeout = 1000`); err != nil {
-			t.Fatal(err)
-		}
-		if err := c.lockAttachmentQuotaTx(ctx, upload, org); err != nil {
-			t.Fatalf("%s upload: %v", org, err)
-		}
-		if got, err := c.poolCeilingTx(ctx, upload, org, time.Now().UnixMilli()); err != nil || got != want {
-			t.Fatalf("%s upload admitted under %d %v", org, got, err)
-		}
-		if err := upload.Commit(); err != nil {
-			t.Fatal(err)
-		}
+	if err := c.CommitAttachmentWithQuota(ctx, admitted.ID, &Attachment{TenantID: org, UploaderID: "usr_upload", SizeBytes: 500}, limits); !errors.Is(err, ErrPoolFull) {
+		t.Fatalf("commit of an upload admitted before = %v, want ErrPoolFull", err)
 	}
 
-	// Once the upload commits, the held lower ceiling lands.
-	if err := uploads[held].Commit(); err != nil {
-		t.Fatal(err)
-	}
-	if again, err := c.SetPoolGrants(ctx, busy); err != nil || len(again) != 0 {
-		t.Fatalf("held grant again: busy %v %v", again, err)
-	}
-	if got := ceiling(held); got != 100 {
-		t.Fatalf("held ceiling %d after the upload, want 100", got)
-	}
+	child := hold(`SELECT 1 FROM tenants WHERE id = $1 FOR KEY SHARE`)
+	set("row held by a foreign-key check", grant(org, number(org), 90))
+	want("row held by a foreign-key check", org, 90)
+	_ = child.Rollback()
 
-	// A held grant a later report superseded is dropped, never stored over the newer one.
-	number(held)
-	stale := grant(held, 50)
-	number(held)
-	if busy, err := c.SetPoolGrants(ctx, []PoolGrant{grant(held, 500)}); err != nil || len(busy) != 0 {
-		t.Fatalf("newer grant: busy %v %v", busy, err)
+	seq, otherSeq := number(org), number(other)
+	locked := hold(`SELECT 1 FROM tenants WHERE id = $1 FOR UPDATE`)
+	failed := make(chan error, 1)
+	go func() { failed <- c.SetPoolGrants(ctx, []PoolGrant{grant(org, seq, 80), grant(other, otherSeq, 80)}) }()
+	select {
+	case err := <-failed:
+		if err == nil {
+			t.Fatal("a grant for a locked row was reported as stored")
+		}
+	case <-time.After(10 * poolGrantLockWait):
+		t.Fatal("the grants wait for a locked row without a limit")
 	}
-	if busy, err := c.SetPoolGrants(ctx, []PoolGrant{stale}); err != nil || len(busy) != 0 {
-		t.Fatalf("superseded grant: busy %v %v", busy, err)
-	}
-	// The same when the newer report was numbered while the older grant waited for the lock.
-	if err := c.lowerPoolGrants(ctx, []PoolGrant{stale}, time.Second); err != nil {
-		t.Fatal(err)
-	}
-	if got := ceiling(held); got != 500 {
-		t.Fatalf("held ceiling %d after a superseded grant, want 500", got)
-	}
-	// Nor is one of a busy org handed back to be retried.
-	stale = grant(raised, 50)
-	number(raised)
-	if busy, err := c.SetPoolGrants(ctx, []PoolGrant{stale}); err != nil || len(busy) != 0 {
-		t.Fatalf("superseded grant of a busy org: busy %v %v", busy, err)
-	}
-	if err := uploads[raised].Commit(); err != nil {
-		t.Fatalf("the raised org's upload did not hold its lock throughout: %v", err)
-	}
+	want("row locked", org, 90)
+	want("row locked", other, 1000)
+	_ = locked.Rollback()
+	set("row free again", grant(org, seq, 80), grant(other, otherSeq, 80))
+	want("row free again", org, 80)
+	want("row free again", other, 80)
+
+	// An older, higher answer never replaces the newer one.
+	newer := number(org)
+	set("newer answer", grant(org, newer, 70))
+	set("older answer", grant(org, seq, 1000))
+	want("older answer", org, 70)
 }
 
 // Whoever takes several orgs' quota locks takes them in the order of the lock key (hashtext),
