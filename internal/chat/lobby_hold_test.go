@@ -250,3 +250,57 @@ func TestSharedLobbyKeepsGuestsThroughAnOutage(t *testing.T) {
 		t.Fatal("the sweep kept a session idle for ten minutes")
 	}
 }
+
+// A leave timer's callback can run after its timer was stopped or replaced (Stop does not wait
+// for one already started), and even before afterFunc has returned. It must act only while its
+// own timer is still the session's: never end or hold a guest who came back or left again.
+func TestLobbyLateLeaveTimerLeavesTheNewOneAlone(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	l := NewLobbyManager(NewHub(&captureBus{}), nil)
+	l.SetLeaveGrace(holdGrace)
+	var fired []func()
+	l.afterFunc = func(_ time.Duration, f func()) *time.Timer {
+		fired = append(fired, f)
+		timer := time.AfterFunc(24*time.Hour, func() {})
+		t.Cleanup(func() { timer.Stop() })
+		return timer
+	}
+	var answering atomic.Bool
+	answering.Store(true)
+	l.SetAvailability(func(context.Context) bool { return answering.Load() })
+	now := time.Now()
+	meeting := &store.Meeting{ID: "mtg_late", TenantID: store.DefaultTenantID, RoomID: "rm_late", Title: "Late"}
+	windows := []store.MeetingWindow{{MeetingID: meeting.ID, StartsAt: now.Add(-time.Hour).UnixMilli(), EndsAt: now.Add(time.Hour).UnixMilli()}}
+	s, err := l.Knock(ctx, &store.MeetingGuest{ID: "gst_late", TenantID: meeting.TenantID, MeetingID: meeting.ID, GuestKey: "late"}, meeting, windows, "late")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.Decide(ctx, meeting.RoomID, s.GuestID, "host", true); err != nil {
+		t.Fatal(err)
+	}
+	l.MarkConnected(s.GuestID)
+
+	l.HandleDisconnect(s.GuestID, 0)
+	l.MarkConnected(s.GuestID) // back in time: the first timer is stopped, its callback runs anyway
+	answering.Store(false)
+	fired[0]()
+	answering.Store(true)
+	if l.HeldForTest(s.GuestID) {
+		t.Fatal("a stopped timer held a connected guest")
+	}
+	fired[0]()
+	if _, ok := l.GetBySecret(s.SessionSecret); !ok {
+		t.Fatal("a stopped timer ended a connected guest")
+	}
+
+	l.HandleDisconnect(s.GuestID, 0) // gone again: a new grace, which the first timer must not end
+	fired[0]()
+	if _, ok := l.GetBySecret(s.SessionSecret); !ok {
+		t.Fatal("an earlier timer ended the guest before the new grace ran out")
+	}
+	fired[len(fired)-1]()
+	if _, ok := l.GetBySecret(s.SessionSecret); ok {
+		t.Fatal("the guest outlived the new grace")
+	}
+}

@@ -50,10 +50,7 @@ func (l *LobbyManager) HoldDisconnect(guestID string, remainingConns int) {
 	if s == nil {
 		return
 	}
-	if s.leaveTimer != nil {
-		s.leaveTimer.Stop()
-		s.leaveTimer = nil
-	}
+	l.stopLeaveLocked(s)
 	l.holdLocked(guestID)
 }
 
@@ -100,7 +97,7 @@ func (l *LobbyManager) holdTick() {
 				if _, connected := l.live[id]; !connected && l.timers[id] == nil {
 					l.armDepartureLocked(id)
 				}
-			} else if s := l.byGuestID[id]; s != nil && s.leaveTimer == nil {
+			} else if s := l.byGuestID[id]; s != nil && s.leaveGen == 0 {
 				l.armLeaveLocked(s)
 			}
 		}

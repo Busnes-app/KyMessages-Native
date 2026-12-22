@@ -159,7 +159,10 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   `isMeetingGuestsAllowed` answers `errTenancyStale` as well, which the guest check
   (`LobbyManager.GuestCheck`) passes on as undecided: guest sockets close the same way and the
   guest session stays (`TestGuestSocketRevalidatedAgainstItsSession`,
-  `TestGuestCheckFollowsOrgStatus`). No guest departs while guests cannot be answered
+  `TestGuestCheckFollowsOrgStatus`). The check answers undecided for every read that fails
+  (session, presence refresh, invite, meeting, windows, org): only a completed read ends a session
+  (`TestGuestCheckFailedReadKeepsTheSession`), and the guest routes answer 500, not "no session",
+  when `LobbyManager.SessionBySecret` fails (`TestGuestSessionSurvivesAFailedRead`). No guest departs while guests cannot be answered
   (`guest_hold.go`, `chat/lobby_hold.go`; `guestsServed`: directory fresh and database answering,
   both modes): the hub's disconnect handler gets `unavailable` for a socket closed 1013
   `unavailable`, and the lobby holds such a guest (`HoldDisconnect`) instead of starting its leave

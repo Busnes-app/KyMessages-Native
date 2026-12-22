@@ -33,7 +33,7 @@ func newReplicasWithStore(t *testing.T, decorate func(store.Store) store.Store, 
 	db := testdb.Config(t)
 	cfg = &config.Config{
 		Server:   config.ServerConfig{AppName: "KyMessages", AppURL: "https://chat.example.com"},
-		Database: config.DatabaseConfig{DataDir: t.TempDir()},
+		Database: config.DatabaseConfig{DataDir: t.TempDir(), Driver: db.Driver, DSN: db.DSN},
 		Security: config.SecurityConfig{SessionTTL: time.Hour, SessionSecret: "replica-shared-session-secret-0123456789"},
 		SSO:      config.SSOConfig{KyIdentityHMACSecret: testMultiTenantHMAC},
 		Tenancy:  config.TenancyConfig{Mode: config.TenancyMulti, StaffOrgID: testStaffOrg},

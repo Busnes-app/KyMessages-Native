@@ -307,8 +307,8 @@ func TestReconcileTenantsEmptiesInactiveOrgCalls(t *testing.T) {
 	}
 }
 
-// The guest check closes a guest whose org went inactive, and fails closed on a lookup error
-// (Daybreak DB-M6): a guest is not a member.
+// The guest check ends a guest whose org went inactive. A lookup error refuses the guest too
+// (Daybreak DB-M6: a guest is not a member), but as undecided: the session stays.
 func TestGuestCheckFollowsOrgStatus(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -357,7 +357,10 @@ func TestGuestCheckFollowsOrgStatus(t *testing.T) {
 		t.Fatal("an undecided org check ended the guest session")
 	}
 	lookupErr = errors.New("database unavailable")
-	if check(s.GuestID) {
-		t.Fatal("a lookup error kept the guest open")
+	if ok, err := guestCheck(s.GuestID); ok || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("failed org check = %v, %v; want false, ErrUnavailable", ok, err)
+	}
+	if _, ok := lobby.GetBySecret(s.SessionSecret); !ok {
+		t.Fatal("a failed org check ended the guest session")
 	}
 }

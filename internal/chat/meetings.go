@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -49,6 +50,7 @@ type GuestSession struct {
 	AdmittedAfterSeq int64  `json:"-"`
 	inviteHash       string
 	leaveTimer       *time.Timer
+	leaveGen         uint64 // the running leave timer's number (LobbyManager.leaveSeq), 0 for none
 }
 
 // LobbyManager manages external meeting guest waiting rooms, admission, and confined sessions.
@@ -60,6 +62,7 @@ type LobbyManager struct {
 	afterFunc  func(time.Duration, func()) *time.Timer
 
 	mu           sync.Mutex
+	leaveSeq     uint64                              // numbers each leave timer started (armLeaveLocked)
 	bySecret     map[string]*GuestSession            // sessionSecret -> session
 	byGuestID    map[string]*GuestSession            // guestID -> session
 	byRoom       map[string]map[string]*GuestSession // roomID -> guestID -> session
@@ -233,10 +236,11 @@ func (l *LobbyManager) publishKnock(ctx context.Context, meeting *store.Meeting,
 	}
 }
 
-// GetBySecret resolves an active guest session from its bearer/cookie secret.
-func (l *LobbyManager) GetBySecret(secret string) (*GuestSession, bool) {
+// SessionBySecret resolves an active guest session from its bearer/cookie secret:
+// store.ErrNotFound when there is none, any other error when the lookup failed.
+func (l *LobbyManager) SessionBySecret(secret string) (*GuestSession, error) {
 	if secret == "" {
-		return nil, false
+		return nil, store.ErrNotFound
 	}
 	if l.db != nil {
 		return l.bySecretShared(secret)
@@ -245,10 +249,10 @@ func (l *LobbyManager) GetBySecret(secret string) (*GuestSession, bool) {
 	defer l.mu.Unlock()
 	s := l.bySecret[secret]
 	if s == nil {
-		return nil, false
+		return nil, store.ErrNotFound
 	}
 	cp := *s
-	return &cp, true
+	return &cp, nil
 }
 
 // ListWaiting returns all currently waiting (and admitted) guests for roomID.
@@ -362,9 +366,8 @@ func (l *LobbyManager) MarkConnected(guestID string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	delete(l.held, guestID)
-	if s := l.byGuestID[guestID]; s != nil && s.leaveTimer != nil {
-		s.leaveTimer.Stop()
-		s.leaveTimer = nil
+	if s := l.byGuestID[guestID]; s != nil {
+		l.stopLeaveLocked(s)
 	}
 }
 
@@ -384,25 +387,35 @@ func (l *LobbyManager) HandleDisconnect(guestID string, remainingConns int) {
 	}
 }
 
-// armLeaveLocked (single mode) starts s's leave grace: the session ends when it runs out.
+// armLeaveLocked (single mode) starts s's leave grace: the session ends when it runs out. Each
+// timer carries its own number, from a counter of the whole lobby, so a callback that runs late,
+// or before afterFunc has even returned, acts only while its timer is still s's.
 func (l *LobbyManager) armLeaveLocked(s *GuestSession) {
-	if s.leaveTimer != nil {
-		s.leaveTimer.Stop()
-	}
+	l.stopLeaveLocked(s)
+	l.leaveSeq++
+	gen := l.leaveSeq
 	guestID, roomID, meetingID, displayName, knockedAt := s.GuestID, s.RoomID, s.MeetingID, s.DisplayName, s.KnockedAt
-	var timer *time.Timer
-	timer = l.afterFunc(l.leaveGrace, func() {
-		l.expireGuest(timer, guestID, roomID, meetingID, displayName, knockedAt)
+	s.leaveGen = gen
+	s.leaveTimer = l.afterFunc(l.leaveGrace, func() {
+		l.expireGuest(gen, guestID, roomID, meetingID, displayName, knockedAt)
 	})
-	s.leaveTimer = timer
 }
 
-func (l *LobbyManager) expireGuest(timer *time.Timer, guestID, roomID, meetingID, displayName string, knockedAt int64) {
+// stopLeaveLocked stops s's leave timer; a callback of it already running then does nothing.
+func (l *LobbyManager) stopLeaveLocked(s *GuestSession) {
+	if s.leaveTimer != nil {
+		s.leaveTimer.Stop()
+		s.leaveTimer = nil
+	}
+	s.leaveGen = 0
+}
+
+func (l *LobbyManager) expireGuest(gen uint64, guestID, roomID, meetingID, displayName string, knockedAt int64) {
 	// Nobody leaves while the server cannot answer: the guest is held instead (lobby_hold.go).
 	if !l.availableNow() {
 		l.mu.Lock()
-		if s := l.byGuestID[guestID]; s != nil && s.leaveTimer == timer {
-			s.leaveTimer = nil
+		if s := l.byGuestID[guestID]; s != nil && s.leaveGen == gen {
+			l.stopLeaveLocked(s)
 			l.holdLocked(guestID)
 		}
 		l.mu.Unlock()
@@ -410,7 +423,7 @@ func (l *LobbyManager) expireGuest(timer *time.Timer, guestID, roomID, meetingID
 	}
 	l.mu.Lock()
 	s := l.byGuestID[guestID]
-	if s == nil || s.leaveTimer != timer {
+	if s == nil || s.leaveGen != gen {
 		l.mu.Unlock()
 		return
 	}
@@ -479,7 +492,8 @@ func (l *LobbyManager) GuestFloor(guestID string) (int64, bool) {
 
 // GuestCheck revalidates the original invitation on registration and every
 // ping. Never hold the lobby lock during primary reads or evict a replacement.
-// When isActive answers ErrUnavailable, so does the check, and the session stays.
+// Only a completed read ends a session: when one fails the check answers ErrUnavailable, which
+// still closes the socket, and the session stays.
 func (l *LobbyManager) GuestCheck(isActive func(ctx context.Context, tenantID string) (bool, error), meetings store.ChatStore) func(guestID string) (bool, error) {
 	return func(guestID string) (bool, error) {
 		if l.db != nil {
@@ -493,13 +507,15 @@ func (l *LobbyManager) GuestCheck(isActive func(ctx context.Context, tenantID st
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		active, err := isActive(ctx, s.TenantID)
-		if errors.Is(err, ErrUnavailable) {
-			return false, err
+		valid, err := isActive(ctx, s.TenantID)
+		if err != nil {
+			return false, undecidedGuest(err)
 		}
-		valid := err == nil && active
 		if valid {
 			g, m, windows, err := meetings.GetMeetingGuestByTokenHash(ctx, s.inviteHash)
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return false, undecidedGuest(err)
+			}
 			valid = err == nil && g.RevokedAt == nil && g.GuestKey == s.GuestKey &&
 				m.TenantID == s.TenantID && m.ID == s.MeetingID && m.RoomID == s.RoomID &&
 				m.ClosedAt == nil && IsWithinMeetingWindows(l.now(), windows)
@@ -518,6 +534,14 @@ func (l *LobbyManager) GuestCheck(isActive func(ctx context.Context, tenantID st
 		}
 		return valid, nil
 	}
+}
+
+// undecidedGuest is a guest check's answer when a read failed with err: ErrUnavailable.
+func undecidedGuest(err error) error {
+	if errors.Is(err, ErrUnavailable) {
+		return err
+	}
+	return fmt.Errorf("%w: %v", ErrUnavailable, err)
 }
 
 // RevokeTenant evicts every guest of tenantID this pod holds, waiting or admitted, and takes
@@ -584,10 +608,7 @@ func (l *LobbyManager) evictLiveGuest(ctx context.Context, roomID, guestID strin
 }
 
 func (l *LobbyManager) deleteSessionLocked(s *GuestSession) {
-	if s.leaveTimer != nil {
-		s.leaveTimer.Stop()
-		s.leaveTimer = nil
-	}
+	l.stopLeaveLocked(s)
 	delete(l.bySecret, s.SessionSecret)
 	delete(l.byGuestID, s.GuestID)
 	if rm := l.byRoom[s.RoomID]; rm != nil {
