@@ -531,17 +531,32 @@ func (s *SQLStore) requireMemberTx(ctx context.Context, tx *sql.Tx, tenantID, ro
 // requireModeratorTx fails with ErrNotRoomModerator unless actorID is still an active, current
 // member of roomID who moderates it: a room owner or admin, or an account admin (the API's
 // isRoomModerator). Callers hold the room's row lock, so a removal of the actor either committed
-// before this check or waits for it.
+// before this check or waits for it. On PostgreSQL the actor's users row is held FOR SHARE until
+// commit, after the room (rooms, then users: no writer takes them the other way round), so a
+// change of the actor's role or status either committed before this check or waits for the
+// member change; SQLite callers took the writer lock (lockRoomWriterTx) before reading anything.
 func (s *SQLStore) requireModeratorTx(ctx context.Context, tx *sql.Tx, tenantID, roomID, actorID string) error {
+	lock := ""
+	if s.driver == "postgres" {
+		lock = ` FOR SHARE OF u`
+	}
 	var one int
 	err := tx.QueryRowContext(ctx, s.rebind(`
 		SELECT 1 FROM room_members rm JOIN users u ON u.id = rm.user_id
 		WHERE rm.tenant_id = ? AND rm.room_id = ? AND rm.user_id = ? AND u.status = 'active'
-		AND (u.role = 'admin' OR rm.role IN (?, ?)) AND `+currentMemberSQL("rm")),
+		AND (u.role = 'admin' OR rm.role IN (?, ?)) AND `+currentMemberSQL("rm")+lock),
 		tenantID, roomID, actorID, RoomRoleOwner, RoomRoleAdmin).Scan(&one)
 	if errorsIs(err, sql.ErrNoRows) {
 		return ErrNotRoomModerator
 	}
+	return err
+}
+
+// lockRoomWriterTx takes SQLite's writer lock as tx's first statement, so a moderator change
+// that reads the actor's role and then writes cannot be refused (SQLITE_BUSY) by a role change
+// committed in between: that change waits instead.
+func (s *SQLStore) lockRoomWriterTx(ctx context.Context, tx *sql.Tx, tenantID, roomID string) error {
+	_, err := tx.ExecContext(ctx, `UPDATE rooms SET id = id WHERE tenant_id = ? AND id = ?`, tenantID, roomID)
 	return err
 }
 
@@ -1016,6 +1031,11 @@ func (c *chatStore) AddRoomMember(ctx context.Context, m *RoomMember, actorID st
 			return err
 		}
 	} else {
+		if actorID != "" {
+			if err := c.store.lockRoomWriterTx(ctx, tx, m.TenantID, m.RoomID); err != nil {
+				return err
+			}
+		}
 		var roomID string
 		err := tx.QueryRowContext(ctx,
 			c.store.rebind(`SELECT id FROM rooms WHERE tenant_id = ? AND id = ?`),
@@ -1141,6 +1161,10 @@ func (c *chatStore) removeRoomMemberTx(ctx context.Context, tx *sql.Tx, tenantID
 			return RoomDeparture{}, ErrNotFound
 		}
 		if err != nil {
+			return RoomDeparture{}, err
+		}
+	} else if actorID != "" {
+		if err := c.store.lockRoomWriterTx(ctx, tx, tenantID, roomID); err != nil {
 			return RoomDeparture{}, err
 		}
 	}

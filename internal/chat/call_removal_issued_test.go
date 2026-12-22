@@ -550,10 +550,11 @@ func TestSingleRevocationRetriesQueueingEveryIssuedRoom(t *testing.T) {
 		t.Fatal("a revocation whose queueing failed reported success")
 	}
 	c.failIssued.Store(false)
+	// The retry deletes each room and then clears its record: wait for both, not only the rooms.
 	deadline := time.Now().Add(10 * time.Second)
-	for c.lk.live(c.rooms[0]) || c.lk.live(c.rooms[1]) {
+	for c.lk.live(c.rooms[0]) || c.lk.live(c.rooms[1]) || len(issuedTo(t, c.st, "gone")) != 0 {
 		if time.Now().After(deadline) {
-			t.Fatalf("rooms still live after the retry: %v %v", c.lk.live(c.rooms[0]), c.lk.live(c.rooms[1]))
+			t.Fatalf("after the retry: rooms live %v %v, still recorded %v", c.lk.live(c.rooms[0]), c.lk.live(c.rooms[1]), issuedTo(t, c.st, "gone"))
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
