@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import vectors from './call-frame-vectors.json';
 import { FrameCipher, frameKey, openFrame, sealFrame } from './frameCrypto';
 
@@ -68,6 +68,38 @@ describe('call frame encryption (LiveKit FrameCryptor format)', () => {
     // Once alice is gone, her key goes with her.
     bob.dropPeer('p_alice');
     expect(await bob.transform(recv, { data: wire.slice(0), type: 'key' })).toBeUndefined();
+  });
+
+  // The receive side of the barrier: a frame being decrypted when its sender is dropped is
+  // dropped too, while one in flight across a new key from that sender still plays.
+  it('plays nothing still being decrypted when its sender was dropped', async () => {
+    const alice = new FrameCipher();
+    const bob = new FrameCipher();
+    const send = { side: 'send', peer: 'p_bob', kind: 'audio' } as const;
+    const recv = { side: 'recv', peer: 'p_alice', kind: 'audio' } as const;
+    const k = await frameKey(raw(1));
+    alice.setSendKey(1, k);
+    const wire = (await alice.transform(send, frame([1, 2, 3, 4])))!.data;
+    const real = crypto.subtle.decrypt.bind(crypto.subtle);
+    let release: () => void = () => undefined;
+    const spy = vi.spyOn(crypto.subtle, 'decrypt').mockImplementation(async (...a: Parameters<SubtleCrypto['decrypt']>) => {
+      await new Promise<void>((r) => (release = r));
+      return real(...a);
+    });
+    try {
+      bob.setPeerKey('p_alice', 1, k);
+      const dropped = bob.transform(recv, { data: wire.slice(0) });
+      bob.dropPeer('p_alice');
+      bob.setPeerKey('p_alice', 1, k);
+      release();
+      expect(await dropped).toBeUndefined();
+      const rotated = bob.transform(recv, { data: wire.slice(0) });
+      bob.setPeerKey('p_alice', 17, await frameKey(raw(2)));
+      release();
+      expect(bytes((await rotated)!.data)).toEqual([1, 2, 3, 4]);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('refuses video in any codec but VP8, and passes empty frames as LiveKit does', async () => {

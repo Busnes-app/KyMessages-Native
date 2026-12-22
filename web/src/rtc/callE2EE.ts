@@ -106,14 +106,28 @@ export class CallFrames implements KeySink {
   private readonly worker: Worker | undefined;
   private readonly local: FrameCipher | undefined;
   private readonly attached = new WeakSet<object>();
+  private closed = false;
+  // Each attached sender or receiver by link number, until its peer connection closes (forget, or
+  // found closed) or it is retired after a broken pipe.
+  private readonly links = new Map<number, FrameLink>();
+  private lastLink = 0;
+  // Broken pipes not yet decided, by link: each cancels its timers and listener.
+  private readonly pending = new Map<number, () => void>();
 
-  /** onFailed hears each peer whose received frames do not open (stall recovery, §1.2). */
-  constructor(private readonly onFailed?: (peer: string) => void) {
+  /**
+   * onFailed hears each peer whose received frames do not open (stall recovery, §1.2); onBroken
+   * hears once if the frame encryption fails (the worker itself, or a frame pipe that broke on a
+   * link still meant to carry media: pipeBroke), after which media cannot flow and the call
+   * must end.
+   */
+  constructor(private readonly onFailed?: (peer: string) => void, private readonly onBroken?: (e: Error) => void) {
     if (scriptTransform()) {
       this.worker = frameWorker();
-      this.worker.onmessage = (e: MessageEvent<{ failed?: unknown }>) => {
+      this.worker.onmessage = (e: MessageEvent<{ failed?: unknown; pipe?: { link?: unknown } }>) => {
         if (typeof e.data?.failed === 'string') this.onFailed?.(e.data.failed);
+        if (typeof e.data?.pipe?.link === 'number') this.pipeBroke(e.data.pipe.link);
       };
+      this.worker.onerror = this.worker.onmessageerror = () => this.fail('the call encryption worker failed');
     } else if (legacyStreams()) {
       this.local = new FrameCipher();
     } else {
@@ -171,37 +185,197 @@ export class CallFrames implements KeySink {
     if (this.worker) this.worker.postMessage({ op: 'keyframe' } satisfies WorkerMessage);
   }
 
+  /** Once: the frames can no longer be encrypted, so the call ends (not after close()). */
+  private fail(why: string): void {
+    if (this.closed) return;
+    this.close();
+    this.onBroken?.(new Error(why));
+  }
+
+  /**
+   * A frame pipe ended with an error, in the worker or on the page: the same rule for both. A
+   * pipe also breaks when its link is torn down normally (a hang-up, a transceiver stopped or
+   * turned inactive in a renegotiation, a track removed), so the call ends only if that same
+   * sender or receiver is still meant to carry media: its frames can no longer be encrypted or
+   * opened, and a pipe is never made twice for one end. It is decided PIPE_GRACE later; a link
+   * neither carrying nor retired then (its connection is down, as in an ICE restart) keeps the
+   * failure pending and is decided again each time that connection is connected or closes. One
+   * that has neither come back nor been retired PIPE_PENDING_LIMIT after the break ends the call.
+   */
+  private pipeBroke(id: number): void {
+    const link = this.links.get(id);
+    if (this.closed || !link || this.pending.has(id)) return;
+    // True once decided: the call ended, or the link is retired (and forgotten).
+    const decide = (): boolean => {
+      if (link.carries()) {
+        this.fail('the call encryption failed');
+        return true;
+      }
+      if (!link.retired()) return false;
+      this.unlink(id);
+      return true;
+    };
+    const onState = () => {
+      const st = link.pc.connectionState;
+      if (st === 'connected' || st === 'closed') {
+        if (decide()) cancel();
+      }
+    };
+    const grace = setTimeout(() => {
+      if (decide()) cancel();
+      else link.pc.addEventListener('connectionstatechange', onState);
+    }, PIPE_GRACE);
+    const limit = setTimeout(() => {
+      cancel();
+      if (link.retired()) this.unlink(id);
+      else this.fail('the call encryption failed');
+    }, PIPE_PENDING_LIMIT);
+    const cancel = () => {
+      clearTimeout(grace);
+      clearTimeout(limit);
+      link.pc.removeEventListener('connectionstatechange', onState);
+      this.pending.delete(id);
+    };
+    this.pending.set(id, cancel);
+  }
+
+  /** Forgets a link and any failure pending on it. */
+  private unlink(id: number): void {
+    this.pending.get(id)?.();
+    this.links.delete(id);
+  }
+
+  /**
+   * Forgets every link of a peer connection that is closed or being closed (a peer left, or a
+   * link was replaced), with any broken pipe pending on it: the callbacks hold the connection.
+   */
+  forget(pc: RTCPeerConnection): void {
+    for (const [id, link] of this.links) if (link.pc === pc) this.unlink(id);
+  }
+
+  /** How many links are registered (each peer connection's senders and receivers). */
+  get linkCount(): number {
+    return this.links.size;
+  }
+
   /**
    * Puts every sender and receiver of pc behind the cipher. Throws when one cannot be, so the
    * caller never negotiates (and so never sends) media around it.
    */
   guard(pc: RTCPeerConnection, peer: string): void {
+    // Links of connections closed without forget() go now, so the map never outgrows the call.
+    for (const [id, link] of this.links) if (link.pc.connectionState === 'closed') this.unlink(id);
     for (const t of pc.getTransceivers()) {
       const kind = t.receiver.track.kind as MediaKind;
       if (kind === 'video' && !this.attached.has(t.sender)) onlyVP8(t);
-      this.attach(t.sender, { side: 'send', peer, kind });
-      this.attach(t.receiver, { side: 'recv', peer, kind });
+      const track = (dir: 'send' | 'recv') => (dir === 'send' ? t.sender.track : t.receiver.track);
+      // Still meant to carry media one way: the link is up, the transceiver is wanted and
+      // negotiated in that direction (not inactive, stopped or unsettled), and its track is live.
+      const carries = (dir: 'send' | 'recv') => () =>
+        pc.connectionState === 'connected' && t.direction.includes(dir) && !!t.currentDirection?.includes(dir) &&
+        track(dir)?.readyState === 'live';
+      // Never again meant to carry media that way: the connection is closed, the transceiver is
+      // not wanted or was negotiated without that direction (inactive, stopped), or its track is
+      // gone. A connection that is down, or a negotiation not yet settled, is neither.
+      const retired = (dir: 'send' | 'recv') => () =>
+        pc.connectionState === 'closed' || !t.direction.includes(dir) ||
+        (t.currentDirection != null && !t.currentDirection.includes(dir)) || track(dir)?.readyState !== 'live';
+      this.attach(t.sender, { side: 'send', peer, kind }, { pc, carries: carries('send'), retired: retired('send') });
+      this.attach(t.receiver, { side: 'recv', peer, kind }, { pc, carries: carries('recv'), retired: retired('recv') });
     }
   }
 
-  private attach(end: LegacySender | LegacyReceiver, opts: FrameOptions): void {
+  private attach(end: LegacySender | LegacyReceiver, opts: FrameOptions, link: FrameLink): void {
     if (this.attached.has(end)) return;
     const Ctor = scriptTransform();
+    const id = ++this.lastLink;
     if (this.worker && Ctor) {
-      (end as { transform: unknown }).transform = new Ctor(this.worker, opts);
+      (end as { transform: unknown }).transform = new Ctor(this.worker, { ...opts, link: id });
     } else if (this.local && end.createEncodedStreams) {
       const { readable, writable } = end.createEncodedStreams();
       const onFrame = opts.side === 'recv' ? (passed: boolean) => { if (!passed) this.onFailed?.(opts.peer); } : undefined;
-      void readable.pipeThrough(this.local.stream(opts, onFrame)).pipeTo(writable).catch(() => undefined);
+      void readable.pipeThrough(this.local.stream(opts, onFrame)).pipeTo(writable).catch(() => this.pipeBroke(id));
     } else {
       throw new Error(UNSUPPORTED_BROWSER);
     }
+    this.links.set(id, link);
     this.attached.add(end);
   }
 
   close(): void {
-    this.worker?.terminate();
+    // Ending the call is not a failure: nothing reported after this (a pipe that ends with its
+    // links, an error the worker queued before terminate) is heard.
+    this.closed = true;
+    for (const cancel of [...this.pending.values()]) cancel();
+    this.links.clear();
+    if (!this.worker) return;
+    this.worker.onmessage = this.worker.onerror = this.worker.onmessageerror = null;
+    this.worker.terminate();
   }
+}
+
+/**
+ * How long a broken frame pipe's sender or receiver may take to stop being meant to carry
+ * media before the call ends (pipeBroke): a hang-up, a renegotiation that stops a transceiver
+ * or turns it inactive, or a removed track settles within one offer and answer, well inside 2 s.
+ */
+const PIPE_GRACE = 2000;
+
+/**
+ * How long a broken pipe's link may stay down (neither carrying media nor retired) before the
+ * call ends anyway: longer than an ICE restart and the mesh's 8 s disconnect report, which closes
+ * or replaces a link that does not come back.
+ */
+const PIPE_PENDING_LIMIT = 60_000;
+
+/** One attached sender or receiver: its connection, and whether it carries or is retired. */
+interface FrameLink {
+  pc: RTCPeerConnection;
+  carries: () => boolean;
+  retired: () => boolean;
+}
+
+/** A receive key that did not reach every sink in time (installTimeout). */
+class InstallTimeout extends Error {
+  constructor() {
+    super('a call key could not be applied in time');
+  }
+}
+
+/** An install deadline ended because its install was dropped or replaced. */
+class InstallStopped extends Error {}
+
+/** How often runningDeadline counts time. */
+const DEADLINE_TICK = 250;
+
+/**
+ * Rejects with InstallTimeout once ms of time the page actually ran has passed. It counts its
+ * own ticks: a gap longer than two ticks (a suspended or throttled tab, a sleeping laptop) counts
+ * as one tick, so a key cannot time out while the page was not running to apply it. Once used
+ * up it gives the event loop one more turn, so work that was due when the page woke settles
+ * first. stop() ends it at once (rejecting with InstallStopped, which nobody waits for then).
+ */
+function runningDeadline(ms: number): { expired: Promise<never>; stop: () => void } {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let stop = () => {};
+  const expired = new Promise<never>((_, reject) => {
+    let ran = 0;
+    let last = Date.now();
+    const tick = () => {
+      const now = Date.now();
+      const gap = now - last;
+      last = now;
+      ran += gap > 2 * DEADLINE_TICK ? DEADLINE_TICK : gap;
+      timer = ran >= ms ? setTimeout(() => reject(new InstallTimeout()), 0) : setTimeout(tick, DEADLINE_TICK);
+    };
+    timer = setTimeout(tick, DEADLINE_TICK);
+    stop = () => {
+      clearTimeout(timer);
+      reject(new InstallStopped());
+    };
+  });
+  expired.catch(() => undefined);
+  return { expired, stop };
 }
 
 /** Departed peers named in our key, newest last (engine.ts caps `gone` at 64). */
@@ -229,6 +403,14 @@ export interface RotationLimits {
   jumpTotal: number;
   sealDeadline: number;
   retryMs: number;
+  /**
+   * A receive key not handed to every sink within this is a sink that no longer works: the call
+   * ends. RECOVERY_MAX (§1.2 receiver step 4, 4.5 s): an install that alone takes the whole
+   * key-mismatch recovery target is a fault, not load, and by then both resends have come.
+   * Counted in time the page ran (runningDeadline): a suspended tab or a sleeping laptop does
+   * not use it up.
+   */
+  installTimeout: number;
   ackTimeout: number;
   /** Sends per device per rotation, the first included. */
   sends: number;
@@ -264,7 +446,7 @@ export interface RotationLimits {
 export const LIMITS: RotationLimits = {
   step: KEY_RING, genMax: 2 ** 20, budgetStart: 4, budgetPerRoster: 1, budgetPerHello: 8,
   jumpMax: 256, jumpEvery: 15_000, jumpTotal: 4096,
-  sealDeadline: 1500, retryMs: 1000, ackTimeout: 1000, sends: 3, kfDeadline: 1000, kfGap: 250,
+  sealDeadline: 1500, retryMs: 1000, installTimeout: 4500, ackTimeout: 1000, sends: 3, kfDeadline: 1000, kfGap: 250,
   answerEvery: 4000, deviceBurst: 2, confirmMs: 2000, probeMs: 2000, askMax: 8,
 };
 
@@ -355,11 +537,18 @@ export class CallKeys {
   private gone: string[] = [];
   private readonly devices = new Map<string, DeviceRecord>();
   private readonly members = new Map<string, string>();
+  // A fresh marker each time a peer joins, gone when it leaves: work started before an await
+  // goes on only for the same seat, never for the same peer ID back as the same user.
+  private readonly seats = new Map<string, object>();
   // Each peer's newest accepted key, the names it has had, the generation installed, and the
   // rotations of budget left for its next key (§1.5). All cleared when the peer leaves.
   private readonly latest = new Map<string, CallKey>();
   private readonly named = new Map<string, Set<string>>();
   private readonly taken = new Map<string, number>();
+  // A key being handed to the sinks, per peer: it is taken (and acked) only if no drop or other
+  // install came meanwhile, and a failed one is not, so the same key sent again installs then.
+  // again: the same key came again during the install, so a failed install is retried once.
+  private readonly installing = new Map<string, { generation: number; again: boolean; stop: () => void }>();
   private readonly budget = new Map<string, number>();
   // Peers that left this call and are not back (-> user, '' once under two users). Every key
   // taken from anyone must name them all: a peer that has not seen one go may still send it keys.
@@ -437,6 +626,7 @@ export class CallKeys {
     for (const peer of left.size > 0 ? this.members.keys() : []) {
       this.frames.dropPeer(peer);
       this.taken.delete(peer);
+      this.stopInstall(peer);
     }
     // A peer back as the same user is entitled to any key again, so none need exclude it.
     for (const [peer, user] of joined) if (this.departed.get(peer) === user) this.departed.delete(peer);
@@ -448,7 +638,7 @@ export class CallKeys {
     let rotation: Promise<void> | undefined;
     if (changes > 0) {
       // Its key may already name the departure (it saw it first), or need not any more.
-      for (const peer of this.members.keys()) void this.check(peer);
+      for (const peer of this.members.keys()) void this.check(peer).catch((e: unknown) => this.onError(e));
       // Our next key goes to the peers in `now`, so it never names one of them.
       this.gone = [...this.gone, ...left.keys()].filter((p) => !now.has(p)).slice(-GONE);
       rotation = this.rotate(left.size > 0);
@@ -456,6 +646,7 @@ export class CallKeys {
     const hellos: Promise<void>[] = [];
     for (const [peer, user] of joined) {
       this.members.set(peer, user);
+      this.seats.set(peer, {});
       // Ask for the peer's key, and say where ours can go.
       this.signal(peer, this.hello());
       const early = this.early.get(peer);
@@ -511,9 +702,11 @@ export class CallKeys {
       return;
     }
     if (w.t === 'ack') return this.onAck(peer, w);
+    const seat = this.seats.get(peer);
     const k = await this.crypto.open(user, w.sealed);
     if (k.call_id !== this.callId || k.room_id !== this.roomId || !Number.isInteger(k.generation) || unb64(k.key).byteLength !== 32) return;
-    if (this.closed || this.members.get(peer) !== user) return;
+    // Opened for the seat it came to: a peer that left and is back meanwhile sends its key again.
+    if (this.closed || this.members.get(peer) !== user || this.seats.get(peer) !== seat) return;
     this.answered?.(peer);
     const newest = this.latest.get(peer);
     // The same key again (a resend, or an answer to an ask or a hello) adds to the names it has
@@ -775,6 +968,7 @@ export class CallKeys {
     this.closed = true;
     for (const p of this.probes.values()) clearTimeout(p.timer);
     this.probes.clear();
+    for (const peer of [...this.installing.keys()]) this.stopInstall(peer);
     this.endRotation();
     try {
       this.frames.suspendSend();
@@ -783,12 +977,20 @@ export class CallKeys {
     }
   }
 
+  /** Ends peer's install in flight, if any: its deadline stops and its result is not used. */
+  private stopInstall(peer: string): void {
+    this.installing.get(peer)?.stop();
+    this.installing.delete(peer);
+  }
+
   private forget(peer: string): void {
     this.members.delete(peer);
+    this.seats.delete(peer);
     this.devices.delete(peer);
     this.latest.delete(peer);
     this.named.delete(peer);
     this.taken.delete(peer);
+    this.stopInstall(peer);
     this.budget.delete(peer);
     this.credit.delete(peer);
     this.lastAnswer.delete(peer);
@@ -822,15 +1024,42 @@ export class CallKeys {
   private async check(peer: string): Promise<void> {
     const k = this.latest.get(peer);
     if (!k || this.taken.get(peer) === k.generation) return;
+    const pending = this.installing.get(peer);
+    if (pending?.generation === k.generation) {
+      pending.again = true;
+      return;
+    }
     const named = this.named.get(peer)!;
     const missing = [...this.departed.keys()].filter((p) => !named.has(p));
     if (missing.length > 0) {
       this.signal(peer, { v: 1, t: 'ask', gone: missing.slice(0, GONE) });
       return;
     }
+    // A newer key replaces an install still in flight: that one's deadline stops.
+    this.stopInstall(peer);
+    const deadline = runningDeadline(this.limits.installTimeout);
+    const install = { generation: k.generation, again: false, stop: deadline.stop };
+    this.installing.set(peer, install);
+    // Not ours any more if a drop or another key came while the sinks took this one.
+    const ours = () => this.installing.get(peer) === install;
+    try {
+      await Promise.race([this.frames.setPeerKey(peer, k.generation, unb64(k.key)), deadline.expired]);
+    } catch (e) {
+      if (!ours()) return;
+      this.installing.delete(peer);
+      // A sink that never answers cannot take a later key either: the call ends (§1.8 rule 4).
+      if (e instanceof InstallTimeout) return this.fatal(e);
+      // Once more if the key came again meanwhile; a later failure waits for the next copy.
+      if (install.again && this.latest.get(peer) === k) return this.check(peer);
+      throw e;
+    } finally {
+      deadline.stop();
+    }
+    if (!ours()) return;
+    this.installing.delete(peer);
+    if (this.latest.get(peer) !== k) return;
     this.taken.set(peer, k.generation);
-    await this.frames.setPeerKey(peer, k.generation, unb64(k.key));
-    if (this.latest.get(peer) === k && this.taken.get(peer) === k.generation) this.ack(peer, k.generation);
+    this.ack(peer, k.generation);
   }
 
   /** Acks generation to a peer whose current hello named rot2: old senders never get one. */

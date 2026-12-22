@@ -1,8 +1,8 @@
 import { request, expect } from '@playwright/test';
 
 export default async function setup(config) {
-  // server.mjs makes both accounts; each replaces its bootstrap password once.
-  for (const [username, initial, updated] of [['admin', 'BrowserInitial123!', 'BrowserUpdated456!'], ['callee', 'CalleeInitial123!', 'CalleeUpdated456!']]) {
+  // server.mjs makes the accounts; each replaces its bootstrap password once.
+  for (const [username, initial, updated] of [['admin', 'BrowserInitial123!', 'BrowserUpdated456!'], ['callee', 'CalleeInitial123!', 'CalleeUpdated456!'], ['third', 'ThirdInitial123!', 'ThirdUpdated456!']]) {
     await replacePassword(config.projects[0].use.baseURL, username, initial, updated);
   }
 }
