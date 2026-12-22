@@ -199,7 +199,7 @@ func tenantActive(ctx context.Context, st store.Store, tenantID string) (bool, e
 func (s *Server) isMeetingGuestsAllowed(ctx context.Context, tenantID string) (bool, error) {
 	if s.config.Tenancy.IsMultiTenant() {
 		if s.tenancyStale(ctx) {
-			return false, nil
+			return false, errTenancyStale
 		}
 		tenantID = strings.TrimSpace(tenantID)
 		if tenantID == "" {

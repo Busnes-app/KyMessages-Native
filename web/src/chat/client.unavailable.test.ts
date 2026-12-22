@@ -8,12 +8,12 @@ class FakeSocket {
   onopen: (() => void) | null = null;
   onmessage: ((ev: { data: string }) => void) | null = null;
   onerror: (() => void) | null = null;
-  onclose: ((ev: { code: number }) => void) | null = null;
+  onclose: ((ev: { code: number; reason: string }) => void) | null = null;
   constructor(readonly url: string) { FakeSocket.instances.push(this); }
   open() { this.readyState = 1; this.onopen?.(); }
   emit(v: unknown) { this.onmessage?.({ data: JSON.stringify(v) }); }
   send() {}
-  close(code = 1006) { this.readyState = 3; this.onclose?.({ code }); }
+  close(code = 1006, reason = '') { this.readyState = 3; this.onclose?.({ code, reason }); }
 }
 
 beforeEach(() => {
@@ -31,14 +31,14 @@ const start = () => {
   return { sock, statuses, last: () => statuses.at(-1) };
 };
 
-// Close code 1013 (try again later) is the meaning; the `unavailable` event before it is only a
-// hint and may be lost behind other frames. The status stays 'unavailable' through reconnect
+// Close code 1013 (try again later) with the reason "unavailable" is the meaning; the
+// `unavailable` event before it is only a hint and may be lost behind other frames. The status stays 'unavailable' through reconnect
 // attempts that fail, and is 'live' again only once a socket opens. Never 'revoked'.
-it('treats a 1013 close as unavailable, with or without the event, until a socket opens', async () => {
+it('treats a 1013 "unavailable" close as unavailable, with or without the event, until a socket opens', async () => {
   vi.spyOn(Math, 'random').mockReturnValue(0);
   const { sock, statuses, last } = start();
   expect(last()).toBe('live');
-  FakeSocket.instances[0].close(1013); // the event was lost
+  FakeSocket.instances[0].close(1013, 'unavailable'); // the event was lost
   expect(last()).toBe('unavailable');
   await vi.advanceTimersByTimeAsync(500);
   expect(FakeSocket.instances).toHaveLength(2);
@@ -58,9 +58,14 @@ it('treats a 1013 close as unavailable, with or without the event, until a socke
   sock.close();
 });
 
-it('treats any other close as reconnecting', () => {
+// 1013 also closes overloaded and slow sockets: those only reconnect.
+it.each([
+  ['an abnormal close', 1006, ''],
+  ['an overload 1013', 1013, 'call dispatch overloaded'],
+  ['a slow consumer 1013', 1013, 'slow consumer'],
+])('treats %s as reconnecting', (_name, code, reason) => {
   const { sock, last } = start();
-  FakeSocket.instances[0].close(1006);
+  FakeSocket.instances[0].close(code, reason);
   expect(last()).toBe('reconnecting');
   sock.close();
 });
@@ -72,7 +77,7 @@ it('spreads reconnects over half the backoff', async () => {
     FakeSocket.instances = [];
     random.mockReturnValue(r);
     const { sock } = start();
-    FakeSocket.instances[0].close(1013);
+    FakeSocket.instances[0].close(1013, 'unavailable');
     await vi.advanceTimersByTimeAsync(earliest - 1);
     expect(FakeSocket.instances).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(1);

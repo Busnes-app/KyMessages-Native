@@ -143,13 +143,20 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   `/api/` route answers 503 `tenancy_stale` with `Retry-After` except `/api/settings` (public tier only) and
   KyIdentity's signed `/api/sso/kyidentity/sync` and `/logout`; `isTenantActive` answers
   `errTenancyStale` (wrapping `chat.ErrUnavailable`), never a definite inactive, so the hub's sweep
-  closes member and bot sockets with close code 1013 (the meaning; the `unavailable` event
-  queued before it is only a hint and may be lost), never `auth.revoked` (clients keep their
-  session and device and reconnect), and pushes stop; the next call reconciliation
-  (`CallManager.SetUnavailableCheck(s.tenancyStale)`, every 30 s) takes every seat out of every
-  call on the replica, as a revocation does but touching no session or key, and joins get 503;
+  closes member and bot sockets with close code 1013 and the reason `unavailable`
+  (`chat.CloseReasonUnavailable`; the two together are the meaning, since 1013 alone also closes
+  overloaded and slow sockets; the `unavailable` event queued before it is only a hint and may
+  be lost), never `auth.revoked` (clients keep their session and device and reconnect), and
+  pushes stop; the next call reconciliation (`CallManager.SetUnavailableCheck(s.tenancyStale)`,
+  every 30 s) takes every seat out of every call on the replica, as a revocation does but
+  touching no session or key: room by room, 8 rooms at a time, each within 3 s, the rooms tried
+  longest ago first, logging only counts, so a slow or failing room holds up none of the others
+  (`TestUnavailableEndsEveryCallWithinBoundedPasses`); joins get 503;
   `batchTenantsActive` confirms nothing (each socket falls back to that check) and
-  `isMeetingGuestsAllowed` answers inactive (guests hold no keys); `GET /readyz` answers 503 `{"status":"tenancy_stale"}`, else 200. The age
+  `isMeetingGuestsAllowed` answers `errTenancyStale` as well, which the guest check
+  (`LobbyManager.GuestCheck`) passes on as undecided: guest sockets close the same way and the
+  guest session stays (`TestGuestSocketRevalidatedAgainstItsSession`,
+  `TestGuestCheckFollowsOrgStatus`); `GET /readyz` answers 503 `{"status":"tenancy_stale"}`, else 200. The age
   (`store.TenancySettingAge`, computed on the database) is cached with the local monotonic time
   of the read and grows by monotonic elapsed time; it is re-read at most every 10 s (2 s
   deadline; a failed read keeps aging the cached reading); a successful local `SyncTenancy`

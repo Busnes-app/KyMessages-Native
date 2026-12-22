@@ -126,6 +126,9 @@ type CallManager struct {
 	mu        sync.Mutex
 	calls     map[string]*activeCall       // roomID -> call
 	userCalls map[string]map[string]string // userID -> roomID -> peerID
+	// unavailableTried is the evictAllUnavailable pass that last tried each room.
+	unavailableTried map[string]int64
+	unavailablePass  int64
 
 	// Single mode removal state (call_removal.go): removals in progress, and removal
 	// retirements awaiting a retry.
@@ -886,15 +889,7 @@ func (m *CallManager) SetUnavailableCheck(fn func(ctx context.Context) bool) {
 // sessions, devices and keys stay and the members can call again once service is back.
 func (m *CallManager) ReconcileTenants(ctx context.Context) {
 	if m.unavailable != nil && m.unavailable(ctx) {
-		m.mu.Lock()
-		tenants := map[string]struct{}{}
-		for _, c := range m.calls {
-			tenants[c.session.TenantID] = struct{}{}
-		}
-		m.mu.Unlock()
-		for tenantID := range tenants {
-			m.RevokeTenant(ctx, tenantID)
-		}
+		m.evictAllUnavailable(ctx)
 		return
 	}
 	if m.cleanupLease != nil {
@@ -975,11 +970,14 @@ func (m *CallManager) tenantAllowsJoin(ctx context.Context, tenantID string, isG
 // Leave removes userID from the active call in roomID, ending the call if empty or
 // arming the 60s hysteretic SFU -> P2P step-down timer if conditions now fit P2P.
 func (m *CallManager) Leave(ctx context.Context, roomID, userID string) {
+	_ = m.leave(ctx, roomID, userID)
+}
+
+func (m *CallManager) leave(ctx context.Context, roomID, userID string) error {
 	if m.routing != nil {
-		_ = m.leaveOwned(ctx, roomID, userID, "", false)
-		return
+		return m.leaveOwned(ctx, roomID, userID, "", false)
 	}
-	_ = m.leaveSingle(ctx, roomID, userID, nil)
+	return m.leaveSingle(ctx, roomID, userID, nil)
 }
 
 // leaveSingle removes userID from a single-tenant call. When the call uses LiveKit, the

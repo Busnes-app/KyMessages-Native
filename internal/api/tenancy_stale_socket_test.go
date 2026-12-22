@@ -3,6 +3,7 @@ package api_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -125,8 +126,9 @@ func TestStaleTenancyClosesSocketsAsUnavailableNotRevoked(t *testing.T) {
 			case ev := <-s.events:
 				seen = append(seen, ev)
 			case err := <-s.closed:
-				if got := websocket.CloseStatus(err); got != websocket.StatusTryAgainLater {
-					t.Fatalf("%s socket closed with %v (%v), want 1013", name, got, err)
+				var ce websocket.CloseError
+				if !errors.As(err, &ce) || ce.Code != websocket.StatusTryAgainLater || ce.Reason != chat.CloseReasonUnavailable {
+					t.Fatalf("%s socket closed with %v, want 1013 %q", name, err, chat.CloseReasonUnavailable)
 				}
 				for len(s.events) > 0 { // the reader queues every frame before the close
 					seen = append(seen, <-s.events)
@@ -139,6 +141,11 @@ func TestStaleTenancyClosesSocketsAsUnavailableNotRevoked(t *testing.T) {
 		if len(seen) != 1 || seen[0] != chat.EventUnavailable {
 			t.Fatalf("%s socket got %v before closing, want only %q (never auth.revoked)", name, seen, chat.EventUnavailable)
 		}
+	}
+	// Meeting guests get the same undecided answer: their sockets close as unavailable and
+	// their sessions stay.
+	if ok, err := api.MeetingGuestsAllowedForTest(e.srv, ctx, kept); ok || !errors.Is(err, chat.ErrUnavailable) {
+		t.Fatalf("meeting guest policy while stale: %v %v, want ErrUnavailable", ok, err)
 	}
 	api.ReconcileCallsForTest(e.srv, ctx)
 	if inCall() {

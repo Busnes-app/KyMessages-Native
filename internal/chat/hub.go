@@ -74,8 +74,9 @@ type Hub struct {
 	callNoAnswer      func(noAnswer)
 	userRevoked       func(userID string)
 	// guestValid, when set, reports whether a guest still holds a lobby session. It is checked
-	// when the socket registers and periodically in the background sweep.
-	guestValid         func(guestID string) bool
+	// when the socket registers and periodically in the background sweep. An ErrUnavailable
+	// error means it cannot tell: the socket closes as unavailable and the session stays.
+	guestValid         func(guestID string) (bool, error)
 	pingInterval       time.Duration
 	resyncInterval     time.Duration
 	resyncSweepTimeout time.Duration
@@ -217,8 +218,41 @@ func (h *Hub) SetDisconnectHandler(fn DisconnectHandler) {
 }
 
 // SetGuestCheck registers the guest session lookup. Call it before serving connections.
-func (h *Hub) SetGuestCheck(fn func(guestID string) bool) {
+func (h *Hub) SetGuestCheck(fn func(guestID string) (bool, error)) {
 	h.guestValid = fn
+}
+
+// guestVerdict is a guest check's answer.
+type guestVerdict uint8
+
+const (
+	guestHeld guestVerdict = iota
+	guestEnded
+	guestUndecided
+)
+
+func (h *Hub) checkGuest(guestID string) guestVerdict {
+	ok, err := h.guestValid(guestID)
+	switch {
+	case errors.Is(err, ErrUnavailable):
+		return guestUndecided
+	case err == nil && ok:
+		return guestHeld
+	}
+	return guestEnded
+}
+
+// closeGuest closes a guest socket whose check failed: as unavailable (the session stays and
+// the guest may rejoin) when the check could not decide, else as a session that ended.
+func (c *Client) closeGuest(v guestVerdict) {
+	if v == guestUndecided {
+		if frame, err := json.Marshal(Event{Type: EventUnavailable}); err == nil {
+			c.tryEnqueue(frame)
+		}
+		c.kick(websocket.StatusTryAgainLater, CloseReasonUnavailable)
+		return
+	}
+	c.kick(websocket.StatusPolicyViolation, "guest session ended")
 }
 
 // SetGuestHistory registers the guest admission floor lookup and the message seq lookup that
@@ -836,9 +870,9 @@ func (h *Hub) broadcastRoom(ev Event, membershipGen int64, includeRoomCalls bool
 		if len(guests) == 0 {
 			return
 		}
-		var guestOK map[string]bool
+		var guestOK map[string]guestVerdict
 		if h.guestValid != nil {
-			guestOK = make(map[string]bool, len(guests))
+			guestOK = make(map[string]guestVerdict, len(guests))
 		}
 		var seq int64
 		seqLoaded := false
@@ -847,14 +881,14 @@ func (h *Hub) broadcastRoom(ev Event, membershipGen int64, includeRoomCalls bool
 				continue
 			}
 			if h.guestValid != nil {
-				valid, checked := guestOK[c.userID]
+				v, checked := guestOK[c.userID]
 				if !checked {
-					valid = h.guestValid(c.userID)
-					guestOK[c.userID] = valid
+					v = h.checkGuest(c.userID)
+					guestOK[c.userID] = v
 				}
-				if !valid {
+				if v != guestHeld {
 					h.unsubscribeClientFromRoom(c, ev.RoomID)
-					c.kick(websocket.StatusPolicyViolation, "guest session ended")
+					c.closeGuest(v)
 					continue
 				}
 			}
@@ -1783,9 +1817,9 @@ func (h *Hub) sweepSessions(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if !h.guestValid(guestID) {
+		if v := h.checkGuest(guestID); v != guestHeld {
 			for _, c := range cs {
-				c.kick(websocket.StatusPolicyViolation, "guest session ended")
+				c.closeGuest(v)
 			}
 		}
 	}
@@ -1847,7 +1881,7 @@ func (h *Hub) sweepSessions(ctx context.Context) {
 			}
 			for _, c := range cs {
 				c.tryEnqueue(unavailableFrame)
-				c.kick(websocket.StatusTryAgainLater, "unavailable")
+				c.kick(websocket.StatusTryAgainLater, CloseReasonUnavailable)
 			}
 			continue
 		}
@@ -2155,9 +2189,14 @@ func (h *Hub) serveClient(ctx context.Context, conn *websocket.Conn, tenantID, u
 	}()
 	// A guest authenticated before a revocation swept its session may register after the
 	// sweep's kick; registered first, this check or the kick always catches it.
-	if isGuest && h.guestValid != nil && !h.guestValid(userID) {
-		_ = conn.Close(websocket.StatusPolicyViolation, "guest session ended")
-		return
+	if isGuest && h.guestValid != nil {
+		if v := h.checkGuest(userID); v == guestUndecided {
+			_ = conn.Close(websocket.StatusTryAgainLater, CloseReasonUnavailable)
+			return
+		} else if v != guestHeld {
+			_ = conn.Close(websocket.StatusPolicyViolation, "guest session ended")
+			return
+		}
 	}
 	// roomIDs was listed before register, so a change between the two reached no client.
 	h.resync(ctx, c)
@@ -2418,10 +2457,12 @@ func (c *Client) readLoop(ctx context.Context) {
 
 			var liveGen int64
 			if c.isGuest {
-				if c.hub.guestValid != nil && !c.hub.guestValid(c.userID) {
-					c.hub.unsubscribeClientFromRoom(c, frame.RoomID)
-					c.kick(websocket.StatusPolicyViolation, "guest session ended")
-					return
+				if c.hub.guestValid != nil {
+					if v := c.hub.checkGuest(c.userID); v != guestHeld {
+						c.hub.unsubscribeClientFromRoom(c, frame.RoomID)
+						c.closeGuest(v)
+						return
+					}
 				}
 			} else if c.hub.hasRoomVerifier() {
 				if c.hub.roomGenLookup != nil {
@@ -2503,7 +2544,7 @@ func (h *Hub) dispatchRoomCall(parent context.Context, ev Event, sessionHash str
 		sessionOK      bool
 		sessionErr     error
 		guestChecked   bool
-		guestOK        bool
+		guestOK        guestVerdict
 		verifiedTenant map[string]callVerifyOutcome
 	)
 	for _, c := range targets {
@@ -2514,12 +2555,12 @@ func (h *Hub) dispatchRoomCall(parent context.Context, ev Event, sessionHash str
 		if c.isGuest {
 			if h.guestValid != nil {
 				if !guestChecked {
-					guestOK = h.guestValid(c.userID)
+					guestOK = h.checkGuest(c.userID)
 					guestChecked = true
 				}
-				if !guestOK {
+				if guestOK != guestHeld {
 					h.unsubscribeClientFromRoom(c, ev.RoomID)
-					c.kick(websocket.StatusPolicyViolation, "guest session ended")
+					c.closeGuest(guestOK)
 					continue
 				}
 			}
@@ -2614,7 +2655,7 @@ func (h *Hub) dispatchDirectCall(parent context.Context, ev Event, membershipGen
 	verifyEnabled := h.hasRoomVerifier()
 	var (
 		guestChecked   bool
-		guestOK        bool
+		guestOK        guestVerdict
 		verifiedTenant map[string]callVerifyOutcome
 	)
 	for _, c := range targets {
@@ -2625,12 +2666,12 @@ func (h *Hub) dispatchDirectCall(parent context.Context, ev Event, membershipGen
 		if c.isGuest {
 			if h.guestValid != nil {
 				if !guestChecked {
-					guestOK = h.guestValid(c.userID)
+					guestOK = h.checkGuest(c.userID)
 					guestChecked = true
 				}
-				if !guestOK {
+				if guestOK != guestHeld {
 					h.unsubscribeClientFromRoom(c, ev.RoomID)
-					c.kick(websocket.StatusPolicyViolation, "guest session ended")
+					c.closeGuest(guestOK)
 					continue
 				}
 			}

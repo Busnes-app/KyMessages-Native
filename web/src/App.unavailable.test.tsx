@@ -23,11 +23,11 @@ class FakeWebSocket {
   onopen: (() => void) | null = null;
   onmessage: ((ev: { data: string }) => void) | null = null;
   onerror: (() => void) | null = null;
-  onclose: ((ev: { code: number }) => void) | null = null;
+  onclose: ((ev: { code: number; reason: string }) => void) | null = null;
   constructor(readonly url: string) { FakeWebSocket.instances.push(this); }
   open() { this.readyState = 1; this.onopen?.(); }
   send() {}
-  close(code = 1000) { this.readyState = 3; this.onclose?.({ code }); }
+  close(code = 1000, reason = '') { this.readyState = 3; this.onclose?.({ code, reason }); }
 }
 
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { 'Content-Type': 'application/json' } });
@@ -61,11 +61,12 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
-// The server closes the chat socket with 1013 when it cannot serve the session for now (a stale
-// organization directory). The close code alone is enough. Every signed-in view is hidden (not
-// only the chat page), shown notifications are closed, and nothing is dropped: the views stay
-// mounted (a draft survives), the session and keys stay, and the socket reconnects by itself.
-it('hides every signed-in view on a 1013 close, keeps the draft, and comes back on reconnect', async () => {
+// The server closes the chat socket with 1013 "unavailable" when it cannot serve the session for
+// now (a stale organization directory); that close alone is enough. Every signed-in view is
+// hidden (not only the chat page), an open dialog with them, shown notifications are closed, and
+// nothing is dropped: the views and the dialog stay mounted (drafts survive), the session and
+// keys stay, and the socket reconnects by itself. A 1013 for overload only reconnects.
+it('hides every signed-in view and open dialog on an unavailable close, keeps drafts, and comes back on reconnect', async () => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
   vi.spyOn(Math, 'random').mockReturnValue(0); // the shortest reconnect delay
   vi.mocked(clearKeyring).mockClear();
@@ -76,22 +77,42 @@ it('hides every signed-in view on a 1013 close, keeps the draft, and comes back 
   fireEvent.change(screen.getByLabelText('Message input'), { target: { value: 'half-written reply' } });
   const views = screen.getByTestId('signed-in-views');
 
-  act(() => FakeWebSocket.instances[0].close(1013)); // no `unavailable` event: it may be lost
-  expect(await screen.findByText('KyMessages is temporarily unavailable. Trying again…')).toBeTruthy();
+  // An overloaded server closes with 1013 too: that is no outage, so nothing is hidden.
+  act(() => FakeWebSocket.instances[0].close(1013, 'room dispatch overloaded'));
+  expect(screen.queryByText(/temporarily unavailable/)).toBeNull();
+  expect(views.style.display).toBe('contents');
+  await act(() => vi.advanceTimersByTimeAsync(500));
+  expect(FakeWebSocket.instances).toHaveLength(2);
+  act(() => FakeWebSocket.instances[1].open());
+
+  fireEvent.click(screen.getByRole('button', { name: /Search messages/ }));
+  const dialog = await screen.findByRole('dialog');
+  const search = screen.getByLabelText('Search messages', { selector: 'input' }) as HTMLInputElement;
+  fireEvent.change(search, { target: { value: 'half-typed query' } });
+
+  act(() => FakeWebSocket.instances[1].close(1013, 'unavailable')); // no `unavailable` event: it may be lost
+  const notice = await screen.findByText('KyMessages is temporarily unavailable. Trying again…');
   expect(views.style.display).toBe('none');
   expect(views.getAttribute('aria-hidden')).toBe('true');
+  // The dialog hides with the views (display: none takes it out of view and of the tab order),
+  // and, no longer modal, leaves the notice readable and the page unlocked.
+  expect(views.contains(dialog)).toBe(true);
+  expect(notice.closest('[aria-hidden="true"], [inert]')).toBeNull();
+  expect(document.body.style.overflow).not.toBe('hidden');
   expect(closeShownNotifications).toHaveBeenCalled();
 
   // The reconnect while it lasts is refused; then the server serves again.
-  await act(() => vi.advanceTimersByTimeAsync(500));
-  expect(FakeWebSocket.instances).toHaveLength(2);
-  act(() => FakeWebSocket.instances[1].close(1006));
-  expect(views.style.display).toBe('none');
   await act(() => vi.advanceTimersByTimeAsync(1000));
   expect(FakeWebSocket.instances).toHaveLength(3);
-  act(() => FakeWebSocket.instances[2].open());
+  act(() => FakeWebSocket.instances[2].close(1006));
+  expect(views.style.display).toBe('none');
+  await act(() => vi.advanceTimersByTimeAsync(2000));
+  expect(FakeWebSocket.instances).toHaveLength(4);
+  act(() => FakeWebSocket.instances[3].open());
   await waitFor(() => expect(screen.queryByText(/temporarily unavailable/)).toBeNull());
   expect(views.style.display).toBe('contents');
+  expect(views.contains(screen.getByRole('dialog'))).toBe(true);
+  expect((screen.getByLabelText('Search messages', { selector: 'input' }) as HTMLInputElement).value).toBe('half-typed query');
   expect((screen.getByLabelText('Message input') as HTMLTextAreaElement).value).toBe('half-written reply');
   expect(clearKeyring).not.toHaveBeenCalled();
   expect(calls).not.toContain('/api/auth/logout');

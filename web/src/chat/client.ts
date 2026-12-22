@@ -637,19 +637,26 @@ export interface ChatSocketHandlers {
   onStatus: (status: WsStatus) => void;
   onEvent: (event: WsServerEvent) => void;
   onReconnect: () => void;
+  /** The server closed the socket as a policy violation (1008): for a guest, its session ended. */
+  onPolicyClose?: () => void;
 }
 
 /** The server's close code for a session it cannot serve right now (RFC 6455 1013). */
 const CLOSE_TRY_AGAIN_LATER = 1013;
+/** The close reason that, with 1013, means unavailable. 1013 alone also closes overloaded and
+ * slow sockets, which only reconnect: their calls and views stay. */
+const CLOSE_REASON_UNAVAILABLE = 'unavailable';
+/** The server's close code for a session that may no longer be served (RFC 6455 1008). */
+const CLOSE_POLICY_VIOLATION = 1008;
 
 /** Single multiplexed WebSocket connection to /api/v1/ws (or confined /api/meet/{token}/ws) with bounded exponential backoff. */
 export class ChatSocket {
   private ws: WebSocket | null = null;
   private closed = false;
   private revoked = false;
-  // The server said it cannot serve this session for now (close code 1013, try again later; an
-  // `unavailable` event before it is only a hint and may be lost): the status stays 'unavailable'
-  // through the reconnect attempts until a socket is live again.
+  // The server said it cannot serve this session for now (close code 1013 with the reason
+  // "unavailable"; an `unavailable` event before it is only a hint and may be lost): the status
+  // stays 'unavailable' through the reconnect attempts until a socket is live again.
   private unavailable = false;
   private attempt = 0;
   private hasConnectedOnce = false;
@@ -739,7 +746,8 @@ export class ChatSocket {
         this.ws = null;
       }
       if (this.closed || this.revoked) return;
-      if (ev?.code === CLOSE_TRY_AGAIN_LATER) this.unavailable = true;
+      if (ev?.code === CLOSE_TRY_AGAIN_LATER && ev.reason === CLOSE_REASON_UNAVAILABLE) this.unavailable = true;
+      if (ev?.code === CLOSE_POLICY_VIOLATION) this.handlers.onPolicyClose?.();
       this.scheduleReconnect();
     };
   }

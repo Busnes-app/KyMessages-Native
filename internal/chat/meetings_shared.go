@@ -2,6 +2,7 @@ package chat
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/store"
@@ -234,7 +235,7 @@ func (l *LobbyManager) evictShared(ctx context.Context, rows []store.GuestSessio
 	}
 }
 
-func (l *LobbyManager) guestValidShared(isActive func(ctx context.Context, tenantID string) (bool, error), guestID string) bool {
+func (l *LobbyManager) guestValidShared(isActive func(ctx context.Context, tenantID string) (bool, error), guestID string) (bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), sharedLobbyTimeout)
 	defer cancel()
 	// This check runs for a socket open on this replica, which is presence: refresh first, so a
@@ -248,11 +249,14 @@ func (l *LobbyManager) guestValidShared(isActive func(ctx context.Context, tenan
 	}
 	g, err := l.db.ByID(ctx, guestID, l.now().UnixMilli(), l.presence())
 	if err == store.ErrNotFound {
-		return false
+		return false, nil
 	}
 	if err != nil {
-		return false // fail closed: a guest is not a member (Daybreak DB-M6)
+		return false, nil // fail closed: a guest is not a member (Daybreak DB-M6)
 	}
 	active, err := isActive(ctx, g.TenantID)
-	return err == nil && active
+	if errors.Is(err, ErrUnavailable) {
+		return false, err
+	}
+	return err == nil && active, nil
 }

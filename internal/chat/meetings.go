@@ -463,8 +463,9 @@ func (l *LobbyManager) GuestFloor(guestID string) (int64, bool) {
 
 // GuestCheck revalidates the original invitation on registration and every
 // ping. Never hold the lobby lock during primary reads or evict a replacement.
-func (l *LobbyManager) GuestCheck(isActive func(ctx context.Context, tenantID string) (bool, error), meetings store.ChatStore) func(guestID string) bool {
-	return func(guestID string) bool {
+// When isActive answers ErrUnavailable, so does the check, and the session stays.
+func (l *LobbyManager) GuestCheck(isActive func(ctx context.Context, tenantID string) (bool, error), meetings store.ChatStore) func(guestID string) (bool, error) {
+	return func(guestID string) (bool, error) {
 		if l.db != nil {
 			return l.guestValidShared(isActive, guestID)
 		}
@@ -472,11 +473,14 @@ func (l *LobbyManager) GuestCheck(isActive func(ctx context.Context, tenantID st
 		s := l.byGuestID[guestID]
 		l.mu.Unlock()
 		if s == nil {
-			return false
+			return false, nil
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		active, err := isActive(ctx, s.TenantID)
+		if errors.Is(err, ErrUnavailable) {
+			return false, err
+		}
 		valid := err == nil && active
 		if valid {
 			g, m, windows, err := meetings.GetMeetingGuestByTokenHash(ctx, s.inviteHash)
@@ -487,7 +491,7 @@ func (l *LobbyManager) GuestCheck(isActive func(ctx context.Context, tenantID st
 		l.mu.Lock()
 		if l.byGuestID[guestID] != s {
 			l.mu.Unlock()
-			return false
+			return false, nil
 		}
 		if !valid {
 			l.deleteSessionLocked(s)
@@ -496,7 +500,7 @@ func (l *LobbyManager) GuestCheck(isActive func(ctx context.Context, tenantID st
 		if !valid {
 			l.evictLiveGuest(ctx, s.RoomID, guestID)
 		}
-		return valid
+		return valid, nil
 	}
 }
 

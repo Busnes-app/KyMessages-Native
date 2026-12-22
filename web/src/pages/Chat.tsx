@@ -263,6 +263,8 @@ export const Chat: React.FC<ChatProps> = ({
   const socketRef = useRef<ChatSocket | null>(null);
   const callCtrlRef = useRef<HybridCallController | null>(null);
   const callJoinRef = useRef<{ roomId: string; signals: CallSignalData[] } | null>(null);
+  // Raised each time the socket turns unavailable (endCallUnavailable).
+  const unavailableEpochRef = useRef(0);
   const callStageRef = useRef<HTMLElement | null>(null);
   const timelineRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
@@ -1844,7 +1846,10 @@ export const Chat: React.FC<ChatProps> = ({
   // The server cannot serve this session for now (a stale organization directory): App hides
   // every signed-in view, and a running call ends (the server takes its seats too). Nothing else
   // is dropped: the session, this browser's keys and drafts stay, and the socket reconnects.
+  // A join still in progress stops at its next step, before it takes media (handleJoinCall).
   const endCallUnavailable = useCallback(() => {
+    unavailableEpochRef.current += 1;
+    callJoinRef.current = null;
     if (!callCtrlRef.current) return;
     void handleLeaveCall().then(() => setBannerError(CALL_UNAVAILABLE));
   }, [handleLeaveCall]);
@@ -1912,17 +1917,30 @@ export const Chat: React.FC<ChatProps> = ({
     setJoiningCall(true);
     setBannerError('');
     const join: { roomId: string; signals: CallSignalData[] } = { roomId, signals: [] };
+    // The service turned unavailable during a step below: stop before the call takes media.
+    const epoch = unavailableEpochRef.current;
+    const stopped = () => {
+      if (unavailableEpochRef.current === epoch) return false;
+      setBannerError(CALL_UNAVAILABLE);
+      return true;
+    };
     try {
       if (callSnap && callSnap.roomId !== roomId) {
         await handleLeaveCall();
       }
       // Calls are frame-encrypted (E6): nothing weaker is offered, so check before taking a seat.
       if (!framesSupported()) throw new Error(UNSUPPORTED_BROWSER);
+      if (stopped()) return;
       const e2ee = await callCrypto();
+      if (stopped()) return;
       const revision = callRevisionsRef.current[roomId] ?? 0;
       // The roster broadcast can prompt an offer before the join response reaches this tab.
       callJoinRef.current = join;
       const joinResp = await joinRoomCall(roomId, { audio: true, video: withVideo });
+      if (stopped()) {
+        void leaveRoomCall(roomId).catch(() => undefined); // the server also takes the seat
+        return;
+      }
       if (callJoinRef.current !== join) return;
       callJoinRef.current = null;
       callCtrlRef.current?.dispose();

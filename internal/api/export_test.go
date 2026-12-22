@@ -16,6 +16,11 @@ func ChatHubForTest(s *Server) *chat.Hub { return s.chatHub }
 // ReconcileCallsForTest runs one call reconciliation tick now. Test-only.
 func ReconcileCallsForTest(s *Server, ctx context.Context) { s.calls.ReconcileTenants(ctx) }
 
+// MeetingGuestsAllowedForTest is the meeting guest policy check. Test-only.
+func MeetingGuestsAllowedForTest(s *Server, ctx context.Context, tenantID string) (bool, error) {
+	return s.isMeetingGuestsAllowed(ctx, tenantID)
+}
+
 // CallStateForTest is the call this replica holds in roomID, or nil. Test-only.
 func CallStateForTest(s *Server, roomID string) *chat.CallStatePayload {
 	return s.calls.GetState(roomID)

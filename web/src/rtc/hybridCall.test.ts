@@ -377,22 +377,25 @@ describe('HybridCallController SFU/P2P handoff', () => {
     expect(audio.readyState).toBe('ended');
   });
 
-  // The server closes a call socket with 1013 when it cannot serve the session for now (and takes
-  // the call's seats): the call ends through onUnavailable, or as ended without it. Nothing else.
-  it.each([true, false])('ends the call when its socket closes as unavailable (onUnavailable %s)', async (withHandler) => {
+  // The server closes a call socket with 1013 "unavailable" when it cannot serve the session for
+  // now (and takes the call's seats): the call ends through onUnavailable, or as ended without
+  // it. A 1013 for overload only reconnects the socket: the call and its media stay.
+  it.each([
+    [true, 'unavailable'], [false, 'unavailable'], [true, 'call dispatch overloaded'],
+  ])('ends the call only when its socket closes as unavailable (onUnavailable %s, reason %s)', async (withHandler, reason) => {
     vi.useFakeTimers();
     class WireSocket {
       static instances: WireSocket[] = [];
       readyState = 0;
       onopen: (() => void) | null = null;
-      onclose: ((ev: { code: number }) => void) | null = null;
+      onclose: ((ev: { code: number; reason: string }) => void) | null = null;
       onerror: (() => void) | null = null;
       onmessage: ((event: { data: string }) => void) | null = null;
       constructor(readonly url: string) { WireSocket.instances.push(this); }
       open() { this.readyState = 1; this.onopen?.(); }
       emit(value: unknown) { this.onmessage?.({ data: JSON.stringify(value) }); }
       send() {}
-      close(code = 1000) { this.readyState = 3; this.onclose?.({ code }); }
+      close(code = 1000, reason = '') { this.readyState = 3; this.onclose?.({ code, reason }); }
     }
     vi.stubGlobal('WebSocket', WireSocket);
     const audio = makeFakeTrack('audio');
@@ -416,8 +419,18 @@ describe('HybridCallController SFU/P2P handoff', () => {
     wire.open();
     wire.emit({ t: 'hello' });
     await started;
-    wire.close(1013); // no `unavailable` event: the close code alone carries it
+    wire.close(1013, reason); // no `unavailable` event: the close alone carries it
     await vi.advanceTimersByTimeAsync(0);
+    if (reason !== 'unavailable') {
+      expect(onUnavailable).not.toHaveBeenCalled();
+      expect(onEnded).not.toHaveBeenCalled();
+      expect(audio.readyState).toBe('live');
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(WireSocket.instances.length).toBeGreaterThan(1); // it reconnects
+      expect(onEnded).not.toHaveBeenCalled();
+      controller.dispose();
+      return;
+    }
     if (withHandler) {
       expect(onUnavailable).toHaveBeenCalledTimes(1);
       expect(onEnded).not.toHaveBeenCalled();

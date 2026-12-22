@@ -17,7 +17,7 @@ class FakeWebSocket {
   onopen: (() => void) | null = null;
   onmessage: ((ev: { data: string }) => void) | null = null;
   onerror: (() => void) | null = null;
-  onclose: ((ev: { code: number }) => void) | null = null;
+  onclose: ((ev: { code: number; reason: string }) => void) | null = null;
 
   constructor(public readonly url: string) {
     FakeWebSocket.instances.push(this);
@@ -28,9 +28,9 @@ class FakeWebSocket {
     this.sent.push(data);
   }
 
-  close(code = 1000) {
+  close(code = 1000, reason = '') {
     this.readyState = 3;
-    this.onclose?.({ code });
+    this.onclose?.({ code, reason });
   }
 
   emit(payload: unknown) {
@@ -312,8 +312,8 @@ describe('Native Chat page', () => {
     await waitFor(() => expect(onAuthRevoked).toHaveBeenCalledTimes(1));
   });
 
-  // The server closes the socket with 1013 when it cannot serve the session for now (a stale
-  // organization directory) and takes the call's seats. The page reports it (App hides every
+  // The server closes the socket with 1013 "unavailable" when it cannot serve the session for now
+  // (a stale organization directory) and takes the call's seats. The page reports it (App hides every
   // signed-in view), ends a running call saying why, and is not signed out.
   it('ends a running call and reports an unavailable socket without signing out', async () => {
     const start = vi.spyOn(HybridCallController.prototype, 'start').mockResolvedValue(undefined);
@@ -344,7 +344,7 @@ describe('Native Chat page', () => {
       await waitFor(() => expect(start).toHaveBeenCalled());
       expect(onUnavailableChange).not.toHaveBeenCalledWith(true);
 
-      act(() => FakeWebSocket.instances[0].close(1013)); // the close code alone carries it
+      act(() => FakeWebSocket.instances[0].close(1013, 'unavailable')); // the close alone carries it
       await waitFor(() => expect(onUnavailableChange).toHaveBeenLastCalledWith(true));
       expect(await screen.findByText('The call ended because the service is temporarily unavailable.')).toBeTruthy();
       expect(dispose).toHaveBeenCalled();
@@ -356,13 +356,15 @@ describe('Native Chat page', () => {
   });
 
   // Security: hiding the page must never leave media flowing that nobody here can see or stop.
-  // On an unavailable socket (the event, or a bare 1013 close) a running peer-to-peer call stops
-  // at once, before any answer from the server: every local track is stopped and every peer
-  // connection closed. The session and device stay.
+  // On an unavailable socket (the event, or a 1013 "unavailable" close) a running peer-to-peer
+  // call stops at once, before any answer from the server: every local track is stopped and
+  // every peer connection closed. The session and device stay. A 1013 for overload is no
+  // outage: the call goes on.
   it.each([
-    ['the unavailable event', (ws: FakeWebSocket) => { ws.emit({ t: 'unavailable' }); ws.close(1006); }],
-    ['a bare 1013 close', (ws: FakeWebSocket) => ws.close(1013)],
-  ])('stops a peer-to-peer call at once on %s', async (_, goUnavailable) => {
+    ['stops at once', 'the unavailable event', (ws: FakeWebSocket) => { ws.emit({ t: 'unavailable' }); ws.close(1006); }],
+    ['stops at once', 'a 1013 unavailable close', (ws: FakeWebSocket) => ws.close(1013, 'unavailable')],
+    ['keeps', 'a 1013 overload close', (ws: FakeWebSocket) => ws.close(1013, 'call dispatch overloaded')],
+  ])('%s a peer-to-peer call on %s', async (outcome, _, goUnavailable) => {
     const tracks: { kind: string; id: string; readyState: string; enabled: boolean; stop: () => void }[] = [];
     const track = (kind: string) => {
       const t = { kind, id: `${kind}-${tracks.length}`, readyState: 'live', enabled: true, stop: () => { t.readyState = 'ended'; } };
@@ -434,12 +436,65 @@ describe('Native Chat page', () => {
     expect(pc.close).not.toHaveBeenCalled();
 
     act(() => goUnavailable(FakeWebSocket.instances[0]));
-    // Synchronously with the status: no server answer is awaited.
     expect(tracks.length).toBeGreaterThan(0);
+    if (outcome === 'keeps') {
+      expect(tracks.every((t) => t.readyState === 'live')).toBe(true);
+      expect(pc.close).not.toHaveBeenCalled();
+      expect(screen.queryByText(/temporarily unavailable/)).toBeNull();
+      return;
+    }
+    // Synchronously with the status: no server answer is awaited.
     expect(tracks.every((t) => t.readyState === 'ended')).toBe(true);
     expect(pc.close).toHaveBeenCalled();
     expect(await screen.findByText('The call ended because the service is temporarily unavailable.')).toBeTruthy();
     expect(onAuthRevoked).not.toHaveBeenCalled();
+  });
+
+  // A join still waiting for its answer when the socket turns unavailable stops there: no
+  // controller starts, so no camera or microphone is taken behind the hidden page, and the seat
+  // the answer granted is given back.
+  it('stops a call join in progress when the socket turns unavailable', async () => {
+    const start = vi.spyOn(HybridCallController.prototype, 'start').mockResolvedValue(undefined);
+    let answerJoin: (r: Response) => void = () => undefined;
+    let joinAsked = false;
+    const leaves: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/v1/bootstrap') {
+        return json({
+          user: { id: 'u_alice', username: 'alice', display_name: 'Alice', role: 'user' },
+          tenant: { id: 'org_a', slug: 'org-a', display_name: 'Org A', plan: 'hosted' },
+          rooms: [{ id: 'rm_gen', tenant_id: 'org_a', kind: 'channel', name: 'general', topic: '', is_private: false, last_seq: 0,
+            created_by: 'u_alice', created_at: Date.now(), role: 'owner', last_read_seq: 0, unread_count: 0, notify_mode: 'all' }],
+        });
+      }
+      if (url.startsWith('/api/v1/rooms/rm_gen/messages')) return json({ messages: [], has_more: false });
+      if (url === '/api/v1/rooms/rm_gen/calls/join') {
+        joinAsked = true;
+        return new Promise<Response>((resolve) => { answerJoin = resolve; });
+      }
+      if (url === '/api/v1/rooms/rm_gen/calls/leave') {
+        leaves.push(url);
+        return json({ code: 'tenancy_stale' }, 503);
+      }
+      return json({ error: 'not found' }, 404);
+    }));
+    try {
+      render(<Chat />);
+      await screen.findByRole('heading', { name: 'Welcome to #general' });
+      fireEvent.click(screen.getByRole('button', { name: 'Audio call' }));
+      await waitFor(() => expect(joinAsked).toBe(true));
+
+      act(() => FakeWebSocket.instances[0].close(1013, 'unavailable'));
+      await act(async () => {
+        answerJoin(json({ call_id: 'c1', room_id: 'rm_gen', mode: 'p2p_mesh', epoch: 1, peers: [{ user_id: 'u_alice', display_name: 'Alice' }] }));
+      });
+      expect(start).not.toHaveBeenCalled();
+      expect(await screen.findByText('The call ended because the service is temporarily unavailable.')).toBeTruthy();
+      expect(leaves).toEqual(['/api/v1/rooms/rm_gen/calls/leave']);
+    } finally {
+      start.mockRestore();
+    }
   });
 
   it('offers one-click #general creation when workspace has no rooms yet', async () => {

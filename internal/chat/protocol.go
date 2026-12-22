@@ -10,6 +10,12 @@ import (
 // socket with EventUnavailable, never EventAuthRevoked.
 var ErrUnavailable = errors.New("chat: service temporarily unavailable")
 
+// CloseReasonUnavailable is the close reason sent with StatusTryAgainLater, and only then,
+// when the server cannot decide whether the session may be served. Clients read only this
+// reason (or EventUnavailable) as "temporarily unavailable": 1013 also closes overloaded and
+// slow sockets, which reconnect and keep their calls.
+const CloseReasonUnavailable = "unavailable"
+
 // Wire event types shared across the event bus and WebSocket clients.
 const (
 	EventHello         = "hello"
