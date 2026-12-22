@@ -790,39 +790,30 @@ func (s *Server) handleChatListMessages(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	roomID := r.PathValue("id")
+	q, invalid := messagePageQuery(r, tenantID, roomID)
+
+	// A poll for new messages checks membership in the statement that reads them.
+	if invalid == "" && q.AfterSeq > 0 {
+		msgs, hasMore, err := s.store.Chat().ListMemberMessagesAfter(r.Context(), q, user.ID)
+		if errors.Is(err, store.ErrNotFound) {
+			// Return 404 (not 403) so non-members cannot enumerate room IDs.
+			s.writeError(w, http.StatusNotFound, "Room not found")
+			return
+		}
+		if err != nil {
+			s.writeError(w, http.StatusInternalServerError, "Failed to list messages")
+			return
+		}
+		s.writeJSON(w, http.StatusOK, map[string]any{"messages": msgs, "has_more": hasMore})
+		return
+	}
 
 	if _, ok := s.requireRoomMember(w, r, tenantID, roomID, user.ID); !ok {
 		return
 	}
-
-	q := store.MessagePageQuery{
-		TenantID: tenantID,
-		RoomID:   roomID,
-		Limit:    50,
-	}
-	if v := r.URL.Query().Get("before"); v != "" {
-		n, err := strconv.ParseInt(v, 10, 64)
-		if err != nil || n < 0 {
-			s.writeError(w, http.StatusBadRequest, "Invalid before cursor")
-			return
-		}
-		q.BeforeSeq = n
-	}
-	if v := r.URL.Query().Get("after"); v != "" {
-		n, err := strconv.ParseInt(v, 10, 64)
-		if err != nil || n < 0 {
-			s.writeError(w, http.StatusBadRequest, "Invalid after cursor")
-			return
-		}
-		q.AfterSeq = n
-	}
-	if v := r.URL.Query().Get("limit"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 1 || n > 100 {
-			s.writeError(w, http.StatusBadRequest, "limit must be between 1 and 100")
-			return
-		}
-		q.Limit = n
+	if invalid != "" {
+		s.writeError(w, http.StatusBadRequest, invalid)
+		return
 	}
 
 	msgs, hasMore, err := s.store.Chat().ListMessages(r.Context(), q)
@@ -834,6 +825,38 @@ func (s *Server) handleChatListMessages(w http.ResponseWriter, r *http.Request) 
 		"messages": msgs,
 		"has_more": hasMore,
 	})
+}
+
+// messagePageQuery reads the before, after and limit parameters; invalid names the first one
+// that is not valid.
+func messagePageQuery(r *http.Request, tenantID, roomID string) (q store.MessagePageQuery, invalid string) {
+	q = store.MessagePageQuery{
+		TenantID: tenantID,
+		RoomID:   roomID,
+		Limit:    50,
+	}
+	if v := r.URL.Query().Get("before"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n < 0 {
+			return q, "Invalid before cursor"
+		}
+		q.BeforeSeq = n
+	}
+	if v := r.URL.Query().Get("after"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n < 0 {
+			return q, "Invalid after cursor"
+		}
+		q.AfterSeq = n
+	}
+	if v := r.URL.Query().Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 100 {
+			return q, "limit must be between 1 and 100"
+		}
+		q.Limit = n
+	}
+	return q, ""
 }
 
 type sendMessageRequest struct {
