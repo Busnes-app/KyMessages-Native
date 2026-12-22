@@ -119,12 +119,20 @@ type CallManager struct {
 	// userActive, when set, reports whether a member's account still serves; reconciliation
 	// takes out of their calls the peers whose account does not (a missed revocation).
 	userActive   func(ctx context.Context, userID string) (bool, error)
+	unavailable  func(ctx context.Context) bool
 	cleanupLease func(context.Context) (bool, error)
 	routing      *roomRouting
 
 	mu        sync.Mutex
 	calls     map[string]*activeCall       // roomID -> call
 	userCalls map[string]map[string]string // userID -> roomID -> peerID
+	// unavailableTried is the evictAllUnavailable pass that last tried each room, and
+	// unavailableFailed the rooms whose last attempt failed on their own (call_unavailable.go).
+	// unavailableRoomTimeout, when set, replaces defaultUnavailableRoomTimeout.
+	unavailableTried       map[string]int64
+	unavailableFailed      map[string]bool
+	unavailablePass        int64
+	unavailableRoomTimeout time.Duration
 
 	// Single mode removal state (call_removal.go): removals in progress, and removal
 	// retirements awaiting a retry.
@@ -871,10 +879,23 @@ func (m *CallManager) SetUserCheck(fn func(ctx context.Context, userID string) (
 	m.userActive = fn
 }
 
+// SetUnavailableCheck registers what ReconcileTenants asks first: while it reports true (multi
+// mode with a stale organization directory) no org can be served, so every call ends.
+func (m *CallManager) SetUnavailableCheck(fn func(ctx context.Context) bool) {
+	m.unavailable = fn
+}
+
 // ReconcileTenants takes the peers of every call whose org is no longer active out of their
 // calls, so a tenant.revoked notification this pod missed still takes effect, and with a user
-// check the member peers whose account no longer serves, for a missed user revocation.
-func (m *CallManager) ReconcileTenants(ctx context.Context) {
+// check the member peers whose account no longer serves, for a missed user revocation. While
+// the unavailable check reports true, it takes every peer out of every call on this pod: the
+// same seat eviction as a revocation (LiveKit participants included), and nothing else, so
+// sessions, devices and keys stay and the members can call again once service is back; more
+// then reports rooms left for the next pass, which the caller runs at once.
+func (m *CallManager) ReconcileTenants(ctx context.Context) (more bool) {
+	if m.unavailable != nil && m.unavailable(ctx) {
+		return m.evictAllUnavailable(ctx)
+	}
 	if m.cleanupLease != nil {
 		if held, err := m.cleanupLease(ctx); err == nil && held {
 			if err := m.chatStore.PruneCallSeats(ctx, DefaultGuestLeaveGrace*5/4); err != nil {
@@ -917,6 +938,7 @@ func (m *CallManager) ReconcileTenants(ctx context.Context) {
 			log.Printf("[CALL] SFU cleanup remains pending")
 		}
 	}
+	return false
 }
 
 func (m *CallManager) reconcileUsers(ctx context.Context) {
@@ -953,11 +975,14 @@ func (m *CallManager) tenantAllowsJoin(ctx context.Context, tenantID string, isG
 // Leave removes userID from the active call in roomID, ending the call if empty or
 // arming the 60s hysteretic SFU -> P2P step-down timer if conditions now fit P2P.
 func (m *CallManager) Leave(ctx context.Context, roomID, userID string) {
+	_ = m.leave(ctx, roomID, userID)
+}
+
+func (m *CallManager) leave(ctx context.Context, roomID, userID string) error {
 	if m.routing != nil {
-		_ = m.leaveOwned(ctx, roomID, userID, "", false)
-		return
+		return m.leaveOwned(ctx, roomID, userID, "", false)
 	}
-	_ = m.leaveSingle(ctx, roomID, userID, nil)
+	return m.leaveSingle(ctx, roomID, userID, nil)
 }
 
 // leaveSingle removes userID from a single-tenant call. When the call uses LiveKit, the

@@ -13,6 +13,19 @@ import (
 // ChatHubForTest is the server's live socket hub. Test-only.
 func ChatHubForTest(s *Server) *chat.Hub { return s.chatHub }
 
+// ReconcileCallsForTest runs one call reconciliation tick now. Test-only.
+func ReconcileCallsForTest(s *Server, ctx context.Context) { s.calls.ReconcileTenants(ctx) }
+
+// MeetingGuestsAllowedForTest is the meeting guest policy check. Test-only.
+func MeetingGuestsAllowedForTest(s *Server, ctx context.Context, tenantID string) (bool, error) {
+	return s.isMeetingGuestsAllowed(ctx, tenantID)
+}
+
+// CallStateForTest is the call this replica holds in roomID, or nil. Test-only.
+func CallStateForTest(s *Server, roomID string) *chat.CallStatePayload {
+	return s.calls.GetState(roomID)
+}
+
 // SetRecoveryClientForTest replaces the KyRecovery pairing client. Test-only: this file is not
 // part of the package build.
 func SetRecoveryClientForTest(s *Server, p recoveryClient) { s.recovery = p }
@@ -126,3 +139,18 @@ func TenantCellResolverForTest(st store.Store) blobs.CellFunc { return tenantCel
 
 // SetBlobEraseLimitForTest shortens the queued-delete sweep's per-object deadline.
 func SetBlobEraseLimitForTest(s *Server, d time.Duration) { s.blobEraseLimit = d }
+
+// GuestDisconnectedForTest runs the hub's disconnect handler for a guest's last socket.
+func GuestDisconnectedForTest(s *Server, guestID string, unavailable bool) {
+	s.chatDisconnected(guestID, true, 0, unavailable)
+}
+
+// GuestHeldForTest reports whether the lobby holds guestID.
+func GuestHeldForTest(s *Server, guestID string) bool { return s.lobby.HeldForTest(guestID) }
+
+// AgeGuestsUnservedForTest moves the last failed guest check back by d.
+func AgeGuestsUnservedForTest(s *Server, d time.Duration) {
+	s.freshness.guestsUnservedAt.Add(-int64(d))
+}
+
+const GuestKeepAfterOutageForTest = guestKeepAfterOutage
