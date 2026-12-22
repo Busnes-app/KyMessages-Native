@@ -391,8 +391,7 @@ describe('§1.4 acks are harmless (§5.1 test 7)', () => {
     net.rule = () => 'pass';
     expect(await b.sink.opens('a', await a.sink.encrypt())).toBe(false);
     b.keys.recover('a');
-    await flush();
-    expect(await b.sink.opens('a', await a.sink.encrypt())).toBe(true);
+    await until(async () => await b.sink.opens('a', await a.sink.encrypt()), 'b recovered by asking');
   });
 
   it('a new sender with only old receivers (no rot2) never waits on or resends for acks', async () => {
