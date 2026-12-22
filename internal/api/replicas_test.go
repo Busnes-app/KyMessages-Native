@@ -30,10 +30,15 @@ func newReplicas(t *testing.T, opts ...func(*config.Config)) (a, b *api.Server, 
 // handles without substituting their persistence or HTTP behavior.
 func newReplicasWithStore(t *testing.T, decorate func(store.Store) store.Store, opts ...func(*config.Config)) (a, b *api.Server, st store.Store, cfg *config.Config) {
 	t.Helper()
-	db := testdb.Config(t)
+	return newReplicasOn(t, testdb.Config(t), decorate, opts...)
+}
+
+// newReplicasOn is newReplicasWithStore on a database the test also opens itself.
+func newReplicasOn(t *testing.T, db config.DatabaseConfig, decorate func(store.Store) store.Store, opts ...func(*config.Config)) (a, b *api.Server, st store.Store, cfg *config.Config) {
+	t.Helper()
 	cfg = &config.Config{
 		Server:   config.ServerConfig{AppName: "KyMessages", AppURL: "https://chat.example.com"},
-		Database: config.DatabaseConfig{DataDir: t.TempDir(), Driver: db.Driver, DSN: db.DSN},
+		Database: config.DatabaseConfig{DataDir: t.TempDir()},
 		Security: config.SecurityConfig{SessionTTL: time.Hour, SessionSecret: "replica-shared-session-secret-0123456789"},
 		SSO:      config.SSOConfig{KyIdentityHMACSecret: testMultiTenantHMAC},
 		Tenancy:  config.TenancyConfig{Mode: config.TenancyMulti, StaffOrgID: testStaffOrg},

@@ -13,6 +13,8 @@ import (
 
 	"github.com/Busnes-app/ky_server_base/internal/api"
 	"github.com/Busnes-app/ky_server_base/internal/chat"
+	"github.com/Busnes-app/ky_server_base/internal/store"
+	"github.com/Busnes-app/ky_server_base/internal/testdb"
 	"github.com/coder/websocket"
 )
 
@@ -21,7 +23,8 @@ import (
 func TestGuestSessionSurvivesAFailedRead(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	srv, _, st, cfg := newReplicas(t, withKyCalendar)
+	dbCfg := testdb.Config(t)
+	srv, _, st, _ := newReplicasOn(t, dbCfg, func(st store.Store) store.Store { return st }, withKyCalendar)
 	host, hostTok := createOrgUser(t, st, "usr_gfr_host", "gfrhost", "user", replicaOrgA)
 	if _, _, err := st.Chat().SetTenantAllowMeetingGuests(ctx, replicaOrgA, true); err != nil {
 		t.Fatal(err)
@@ -62,10 +65,10 @@ func TestGuestSessionSurvivesAFailedRead(t *testing.T) {
 		return goldenWithCookie(srv, http.MethodGet, "/api/meet/"+m.token, &http.Cookie{Name: "ky_guest_session", Value: secret}, "")
 	}
 	driver := "sqlite"
-	if cfg.Database.Driver == "postgres" {
+	if dbCfg.Driver == "postgres" {
 		driver = "pgx"
 	}
-	db, err := sql.Open(driver, cfg.Database.DSN)
+	db, err := sql.Open(driver, dbCfg.DSN)
 	if err != nil {
 		t.Fatal(err)
 	}
