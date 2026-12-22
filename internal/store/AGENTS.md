@@ -204,9 +204,15 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   (`pool_ceiling_bytes`, `pool_expires_at` in Unix ms, `pool_reported_bytes`). `NextPoolReports`
   numbers a whole batch in one transaction (tenant rows locked in id order on PostgreSQL, then
   one update and one usage read, a later statement than the update), and `SetPoolGrants` stores
-  a batch in one statement after taking each org's quota lock in sorted order
-  (`lockAttachmentQuotasTx`), so a lower ceiling waits for an upload already admitted under the
-  old one (`TestPoolGrantWaitsForAnUploadInFlight`); the single-org forms wrap them. `SetPoolGrant`
+  a batch without ever waiting for one busy org. Grants that keep or raise the stored ceiling (or
+  find none) go in one statement without a lock; that statement compares with the stored ceiling
+  itself, so it never lowers one. A lower ceiling (a withdrawn grant, 0, included) is stored only
+  under the org's quota lock, so no upload admitted under the old one commits above it: on
+  PostgreSQL the locks free now are taken together (`pg_try_advisory_xact_lock`), each other org
+  is tried alone (`lock_timeout` 250 ms, 1 s for all), and those still busy are returned for the
+  API to retry (`TestPoolGrantsDoNotWaitForABusyOrg`); the single-org forms wrap them. Several
+  quota locks are only ever taken through `lockAttachmentQuotasTx`, in the order of the lock key
+  (`hashtext`), not of the org ID (`TestQuotaLocksAreTakenInKeyOrder`). `SetPoolGrant`
   applies only to the latest numbered report; a stale response records `pool_required_seq`, invalidates growth grants and pauses reports for that org. Only explicit offline operator reconciliation (`RaisePoolSeq`) releases it; the reporter never follows a newer writer automatically.
   With `AttachmentQuotaLimits.Pool`, `ReserveAttachmentQuota` and `CommitAttachmentWithQuota`
   check the org's usage plus the new bytes against the unexpired ceiling under the tenant lock:

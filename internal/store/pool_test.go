@@ -105,7 +105,7 @@ func TestPoolReportBatches(t *testing.T) {
 	for _, n := range first {
 		grants = append(grants, store.PoolGrant{TenantID: n.TenantID, Seq: n.Seq, ReportedBytes: 7, CeilingBytes: 99, ExpiresAtMs: time.Now().Add(time.Hour).UnixMilli()})
 	}
-	if err := st.Chat().SetPoolGrants(ctx, grants); err != nil {
+	if _, err := st.Chat().SetPoolGrants(ctx, grants); err != nil {
 		t.Fatal(err)
 	}
 	for org, want := range map[string]bool{a: true, b: false} {

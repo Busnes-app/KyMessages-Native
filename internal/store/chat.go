@@ -2257,8 +2257,9 @@ func (c *chatStore) lockAttachmentQuotaTx(ctx context.Context, tx *sql.Tx, tenan
 	return err
 }
 
-// lockAttachmentQuotasTx takes several orgs' quota locks in sorted order (as every holder of
-// more than one does), on PostgreSQL in one statement.
+// lockAttachmentQuotasTx takes several orgs' quota locks, on PostgreSQL in one statement in the
+// order of the lock key itself (hashtext; two orgs can share one), so every holder of more than
+// one takes them in the same order.
 func (c *chatStore) lockAttachmentQuotasTx(ctx context.Context, tx *sql.Tx, tenantIDs []string) error {
 	ids := slices.Clone(tenantIDs)
 	slices.Sort(ids)
@@ -2280,7 +2281,7 @@ func (c *chatStore) lockAttachmentQuotasTx(ctx context.Context, tx *sql.Tx, tena
 		fmt.Fprintf(&b, "($%d::text, %d)", i+1, i+1)
 		args[i] = id
 	}
-	b.WriteString(`) AS v(k, ord) ORDER BY ord) SELECT pg_advisory_xact_lock(hashtext('kymessages:attachment-quota:' || current_schema()), hashtext(k)) FROM ordered`)
+	b.WriteString(`) AS v(k, ord) ORDER BY hashtext(k), ord) SELECT pg_advisory_xact_lock(hashtext('kymessages:attachment-quota:' || current_schema()), hashtext(k)) FROM ordered`)
 	_, err := tx.ExecContext(ctx, b.String(), args...)
 	return err
 }

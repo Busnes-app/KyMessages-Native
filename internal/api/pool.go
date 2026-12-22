@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/config"
@@ -97,6 +98,65 @@ func (s *Server) lockPoolReport(ctx context.Context, name, holder string, wait b
 	}
 }
 
+// heldPoolGrants are grants not stored yet, newest per org: lower ceilings whose org's quota lock
+// stayed busy (store.SetPoolGrants), or all of a call that failed. The next tick, or an upload
+// of the org that refreshes its grant, stores them before anything else, and until then the org
+// is not reported again on this replica: a new report number would make the held grant void, and
+// lose it if that report fails. One that never lands (the replica stops) leaves its org's old
+// grant, which lasts at most maxPoolTTL from when it was given.
+type heldPoolGrants struct {
+	mu     sync.Mutex
+	grants map[string]store.PoolGrant
+}
+
+func (h *heldPoolGrants) keep(grants []store.PoolGrant) {
+	if len(grants) == 0 {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.grants == nil {
+		h.grants = make(map[string]store.PoolGrant)
+	}
+	for _, g := range grants {
+		if old, ok := h.grants[g.TenantID]; !ok || old.Seq < g.Seq {
+			h.grants[g.TenantID] = g
+		}
+	}
+	log.Printf("[POOL] %d storage grants not stored yet (retried before the next report)", len(h.grants))
+}
+
+// take removes and returns the grant held for tenantID, or every one when it is empty.
+func (h *heldPoolGrants) take(tenantID string) []store.PoolGrant {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var grants []store.PoolGrant
+	for id, g := range h.grants {
+		if tenantID == "" || id == tenantID {
+			grants = append(grants, g)
+			delete(h.grants, id)
+		}
+	}
+	return grants
+}
+
+func (h *heldPoolGrants) has(tenantID string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	_, ok := h.grants[tenantID]
+	return ok
+}
+
+// setPoolGrants stores grants and holds those that could not be stored.
+func (s *Server) setPoolGrants(ctx context.Context, grants []store.PoolGrant) error {
+	busy, err := s.store.Chat().SetPoolGrants(ctx, grants)
+	if err != nil {
+		busy = grants // storing one again changes nothing
+	}
+	s.poolHeld.keep(busy)
+	return err
+}
+
 // reportPool is the periodic reporter: contended orgs retry on a later tick without
 // holding up other orgs or later batches. A single upload may wait for its own exchange.
 func (s *Server) reportPool(ctx context.Context, usages []store.PoolUsage) error {
@@ -123,6 +183,18 @@ func (s *Server) reportPool(ctx context.Context, usages []store.PoolUsage) error
 func (s *Server) reportPoolBatch(ctx context.Context, batch []store.PoolUsage, wait bool) error {
 	ctx, cancel := context.WithTimeout(ctx, poolSyncTimeout)
 	defer cancel()
+	var blocked []error
+	ready := make([]store.PoolUsage, 0, len(batch))
+	for _, u := range batch {
+		if s.poolHeld.has(u.TenantID) {
+			blocked = append(blocked, store.ErrPoolUnavailable)
+			continue
+		}
+		ready = append(ready, u)
+	}
+	if batch = ready; len(batch) == 0 {
+		return errors.Join(blocked...)
+	}
 	holder := uuid.NewString()
 	names := make([]string, len(batch))
 	for i, u := range batch {
@@ -139,7 +211,6 @@ func (s *Server) reportPoolBatch(ctx context.Context, batch []store.PoolUsage, w
 	if err != nil {
 		return err
 	}
-	var blocked []error
 	if len(held) < len(names) {
 		taken := make(map[string]bool, len(held))
 		for _, name := range held {
@@ -210,7 +281,7 @@ func (s *Server) reportPoolBatch(ctx context.Context, batch []store.PoolUsage, w
 			grants = append(grants, store.PoolGrant{TenantID: rep.OrgID, Seq: rep.Seq, ReportedBytes: rep.UsedBytes, ExpiresAtMs: sentAt.Add(15 * time.Minute).UnixMilli()})
 		}
 	}
-	if err := chat.SetPoolGrants(ctx, grants); err != nil {
+	if err := s.setPoolGrants(ctx, grants); err != nil {
 		return err
 	}
 	return errors.Join(blocked...)
@@ -224,9 +295,10 @@ func (s *Server) RefreshPool(ctx context.Context, now time.Time) error {
 	if !s.config.Tenancy.IsMultiTenant() || s.store == nil {
 		return nil
 	}
+	heldErr := s.setPoolGrants(ctx, s.poolHeld.take(""))
 	all, err := s.store.Chat().PoolUsages(ctx, now.UnixMilli(), "")
 	if err != nil {
-		return err
+		return errors.Join(heldErr, err)
 	}
 	var due []store.PoolUsage
 	for _, u := range all {
@@ -241,13 +313,16 @@ func (s *Server) RefreshPool(ctx context.Context, now time.Time) error {
 			due = append(due, u)
 		}
 	}
-	return s.reportPool(ctx, due)
+	return errors.Join(heldErr, s.reportPool(ctx, due))
 }
 
 // refreshOrgPool reports one org at once, for an upload that found no usable grant.
 func (s *Server) refreshOrgPool(ctx context.Context, tenantID string) error {
 	ctx, cancel := context.WithTimeout(ctx, poolSyncTimeout)
 	defer cancel()
+	if err := s.setPoolGrants(ctx, s.poolHeld.take(tenantID)); err != nil {
+		return err
+	}
 	usage, err := s.store.Chat().PoolUsages(ctx, time.Now().UnixMilli(), tenantID)
 	if err != nil {
 		return err
