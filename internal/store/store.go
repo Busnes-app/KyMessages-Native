@@ -30,6 +30,8 @@ var (
 	ErrNativeFlowQuota   = errors.New("native flow quota exceeded")
 	ErrPairingExpired    = errors.New("pairing session expired")
 	ErrRoomClosed        = errors.New("room is closed")
+	// ErrNotRoomModerator: the acting user no longer moderates the room when the change commits.
+	ErrNotRoomModerator  = errors.New("room moderator role required")
 	ErrReplyNotFound     = errors.New("reply target is not a message in this room")
 	ErrAttachmentInvalid = errors.New("attachment not found, not owned by sender, or already attached")
 	// ErrAttachmentNotCommitted marks an upload failure before commit was attempted.
@@ -623,7 +625,9 @@ type ChatStore interface {
 	UpdateRoom(ctx context.Context, tenantID, roomID, name, topic string) (*Room, error)
 	CloseRoom(ctx context.Context, tenantID, roomID string) (*Room, error)
 
-	AddRoomMember(ctx context.Context, m *RoomMember) error
+	// AddRoomMember adds m. With actorID, the actor must still moderate the room under its lock
+	// (ErrNotRoomModerator otherwise); "" adds without that check.
+	AddRoomMember(ctx context.Context, m *RoomMember, actorID string) error
 	// RemoveRoomMember returns the member it promoted to owner when the room would
 	// otherwise be left without a moderator; "" when none was needed or possible.
 	// Any bots owned by userID in the room are removed atomically in the same transaction.
@@ -632,10 +636,11 @@ type ChatStore interface {
 	WithRoomMember(ctx context.Context, tenantID, roomID, userID string, fn func() error) error
 	// RemoveRoomMemberWithBots returns the source room first and any derived meeting second.
 	RemoveRoomMemberWithBots(ctx context.Context, tenantID, roomID, userID string) ([]RoomDeparture, error)
-	// RemoveRoomMemberRetiringCalls is RemoveRoomMemberWithBots for a removal by someone else: in
+	// RemoveRoomMemberRetiringCalls is RemoveRoomMemberWithBots for a removal by actorID: in
 	// the same transaction it queues the retirement of every LiveKit room each departing user
-	// was handed a token for in the affected rooms (call_removal.go).
-	RemoveRoomMemberRetiringCalls(ctx context.Context, tenantID, roomID, userID string) ([]RoomDeparture, error)
+	// was handed a token for in the affected rooms (call_removal.go). actorID must still
+	// moderate roomID under the room's lock, else ErrNotRoomModerator and nothing changes.
+	RemoveRoomMemberRetiringCalls(ctx context.Context, tenantID, roomID, actorID, userID string) ([]RoomDeparture, error)
 	GetRoomMember(ctx context.Context, tenantID, roomID, userID string) (*RoomMember, error)
 	ListRoomMembers(ctx context.Context, tenantID, roomID string) ([]*RoomMember, error)
 	ResolveDMRoomPeerNames(ctx context.Context, tenantID, selfID string, roomIDs []string) (map[string]string, error)

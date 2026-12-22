@@ -30,7 +30,7 @@ func TestConcurrentErasuresLeaveOneSharedRoomOwner(t *testing.T) {
 			t.Fatal(err)
 		}
 		for i, u := range users[1:] {
-			if err := st.Chat().AddRoomMember(ctx, &store.RoomMember{TenantID: org, RoomID: id, UserID: u.ID, Role: store.RoomRoleAdmin, JoinedAt: int64(i + 1)}); err != nil {
+			if err := st.Chat().AddRoomMember(ctx, &store.RoomMember{TenantID: org, RoomID: id, UserID: u.ID, Role: store.RoomRoleAdmin, JoinedAt: int64(i + 1)}, ""); err != nil {
 				t.Fatal(err)
 			}
 		}
