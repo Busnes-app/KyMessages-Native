@@ -5,13 +5,15 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"math/rand/v2"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
 )
 
-// pgConnectTimeout bounds each PostgreSQL dial unless the DSN sets connect_timeout. database/sql
+// pgConnectTimeout bounds each PostgreSQL dial unless the operator sets connect_timeout. database/sql
 // opens connections for waiting callers in one background goroutine with no deadline of its
 // own: without this, one dial that never completes (a router that stops accepting) holds every
 // pool slot queued behind it until TCP gives up, about two minutes, while callers wait.
@@ -26,12 +28,9 @@ const pgExpiresKey = "ky.expires_at"
 // past its time is dropped the next time it is taken (ResetSession); the pool's own lifetime
 // limit closes any left idle past lifetime.
 func openPGPool(dsn string, maxOpen, maxIdle int, lifetime time.Duration) (*sql.DB, error) {
-	cfg, err := pgx.ParseConfig(dsn)
+	cfg, err := pgConfig(dsn)
 	if err != nil {
 		return nil, err
-	}
-	if cfg.ConnectTimeout <= 0 {
-		cfg.ConnectTimeout = pgConnectTimeout
 	}
 	db := stdlib.OpenDB(*cfg,
 		stdlib.OptionAfterConnect(func(_ context.Context, c *pgx.Conn) error {
@@ -49,6 +48,49 @@ func openPGPool(dsn string, maxOpen, maxIdle int, lifetime time.Duration) (*sql.
 	db.SetMaxIdleConns(maxIdle)
 	db.SetConnMaxLifetime(lifetime)
 	return db, nil
+}
+
+// pgConfig parses dsn and bounds each dial by pgConnectTimeout unless the operator chose
+// connect_timeout, in the DSN or PGCONNECT_TIMEOUT; their 0 waits as long as the network does,
+// as in libpq.
+func pgConfig(dsn string) (*pgx.ConnConfig, error) {
+	cfg, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.ConnectTimeout <= 0 && !connectTimeoutZeroChosen(dsn) {
+		cfg.ConnectTimeout = pgConnectTimeout
+	}
+	return cfg, nil
+}
+
+// connectTimeoutZeroChosen tells an operator's connect_timeout=0 from no connect_timeout, which
+// pgx reports alike: it parses dsn again with connect_timeout=1 ahead of the operator's own
+// settings, which win over it as later keys do in pgx.
+func connectTimeoutZeroChosen(dsn string) bool {
+	if os.Getenv("PGCONNECT_TIMEOUT") != "" {
+		return true
+	}
+	probe := "connect_timeout=1 " + dsn
+	for _, scheme := range []string{"postgres://", "postgresql://"} {
+		rest, ok := strings.CutPrefix(dsn, scheme)
+		if !ok {
+			continue
+		}
+		// The query starts at the first '?' after the user information, as pgx reads it.
+		at := len(scheme)
+		if i := strings.IndexAny(rest, "@/"); i >= 0 && rest[i] == '@' {
+			at += i + 1
+		}
+		if q := strings.IndexByte(dsn[at:], '?'); q >= 0 {
+			at += q + 1
+			probe = dsn[:at] + "connect_timeout=1&" + dsn[at:]
+		} else {
+			probe = dsn + "?connect_timeout=1"
+		}
+	}
+	cfg, err := pgx.ParseConfig(probe)
+	return err == nil && cfg.ConnectTimeout == 0
 }
 
 // PoolStats is the PostgreSQL connection pool's counters (database/sql); ok is false on SQLite,

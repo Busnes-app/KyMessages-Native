@@ -156,7 +156,8 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   the master row on PostgreSQL. `ConsumePairing` is one `DELETE … RETURNING`.
   All four cascade from `users`; restore deletes pairings and keeps the rest.
 - PostgreSQL pools (`pgpool.go` `openPGPool`, primary and read replica): every dial is bounded
-  by `connect_timeout`, 5 s unless the DSN sets one, because `database/sql` opens connections
+  by `connect_timeout`, 5 s unless the operator sets one in the DSN or `PGCONNECT_TIMEOUT`
+  (`pgConfig`; their `0` means no limit, as in libpq, `TestPostgresConnectTimeoutIsTheOperators`), because `database/sql` opens connections
   for waiting callers in one background goroutine with no deadline, so a dial a router never
   answers would hold every slot queued behind it until TCP gives up (about two minutes;
   `TestPostgresPoolDialIsBounded`). Idle connections default to the open limit (no reconnect
@@ -203,7 +204,9 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   (`pool_ceiling_bytes`, `pool_expires_at` in Unix ms, `pool_reported_bytes`). `NextPoolReports`
   numbers a whole batch in one transaction (tenant rows locked in id order on PostgreSQL, then
   one update and one usage read, a later statement than the update), and `SetPoolGrants` stores
-  a batch in one statement; the single-org forms wrap them. `SetPoolGrant`
+  a batch in one statement after taking each org's quota lock in sorted order
+  (`lockAttachmentQuotasTx`), so a lower ceiling waits for an upload already admitted under the
+  old one (`TestPoolGrantWaitsForAnUploadInFlight`); the single-org forms wrap them. `SetPoolGrant`
   applies only to the latest numbered report; a stale response records `pool_required_seq`, invalidates growth grants and pauses reports for that org. Only explicit offline operator reconciliation (`RaisePoolSeq`) releases it; the reporter never follows a newer writer automatically.
   With `AttachmentQuotaLimits.Pool`, `ReserveAttachmentQuota` and `CommitAttachmentWithQuota`
   check the org's usage plus the new bytes against the unexpired ceiling under the tenant lock:

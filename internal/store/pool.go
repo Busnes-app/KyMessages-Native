@@ -177,21 +177,34 @@ func (c *chatStore) SetPoolGrant(ctx context.Context, tenantID string, seq, repo
 }
 
 // SetPoolGrants stores each grant in one statement, unless a later report was numbered for its
-// org since (that report's answer, not this one, is current).
+// org since (that report's answer, not this one, is current). It first takes each org's quota
+// lock, in sorted order, so a lower ceiling waits for an upload that already read the old one.
 func (c *chatStore) SetPoolGrants(ctx context.Context, grants []PoolGrant) error {
 	if len(grants) == 0 {
 		return nil
 	}
+	ids := make([]string, len(grants))
 	rows := make([]string, len(grants))
 	args := make([]any, 0, 5*len(grants))
 	for i, g := range grants {
+		ids[i] = g.TenantID
 		rows[i] = `(CAST(? AS TEXT), CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT))`
 		args = append(args, g.TenantID, g.Seq, g.ReportedBytes, g.CeilingBytes, g.ExpiresAtMs)
 	}
-	_, err := c.store.db.ExecContext(ctx, c.store.rebind(`UPDATE tenants SET pool_reported_bytes = v.column3, pool_ceiling_bytes = v.column4, pool_expires_at = v.column5
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := c.lockAttachmentQuotasTx(ctx, tx, ids); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE tenants SET pool_reported_bytes = v.column3, pool_ceiling_bytes = v.column4, pool_expires_at = v.column5
 FROM (VALUES `+strings.Join(rows, ",")+`) AS v
-WHERE tenants.id = v.column1 AND tenants.pool_seq = v.column2 AND tenants.pool_required_seq = 0`), args...)
-	return err
+WHERE tenants.id = v.column1 AND tenants.pool_seq = v.column2 AND tenants.pool_required_seq = 0`), args...); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // RecordStalePoolReport fences growth after sequence rewind without following the newer writer.

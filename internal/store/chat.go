@@ -2257,6 +2257,34 @@ func (c *chatStore) lockAttachmentQuotaTx(ctx context.Context, tx *sql.Tx, tenan
 	return err
 }
 
+// lockAttachmentQuotasTx takes several orgs' quota locks in sorted order (as every holder of
+// more than one does), on PostgreSQL in one statement.
+func (c *chatStore) lockAttachmentQuotasTx(ctx context.Context, tx *sql.Tx, tenantIDs []string) error {
+	ids := slices.Clone(tenantIDs)
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
+	if len(ids) == 0 {
+		return nil
+	}
+	if c.store.driver != "postgres" || len(ids) == 1 {
+		// One SQLite writer lock covers every org.
+		return c.lockAttachmentQuotaTx(ctx, tx, ids[0])
+	}
+	var b strings.Builder
+	b.WriteString(`WITH ordered AS MATERIALIZED (SELECT k FROM (VALUES `)
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		fmt.Fprintf(&b, "($%d::text, %d)", i+1, i+1)
+		args[i] = id
+	}
+	b.WriteString(`) AS v(k, ord) ORDER BY ord) SELECT pg_advisory_xact_lock(hashtext('kymessages:attachment-quota:' || current_schema()), hashtext(k)) FROM ordered`)
+	_, err := tx.ExecContext(ctx, b.String(), args...)
+	return err
+}
+
 func (c *chatStore) attachmentQuotaUsageTx(ctx context.Context, tx *sql.Tx, tenantID, uploaderID string, nowMs int64) (tenantUsed, pendingUsed int64, err error) {
 	pruneQ := c.store.rebind(`DELETE FROM attachment_upload_reservations WHERE tenant_id = ? AND expires_at <= ?`)
 	if _, err := tx.ExecContext(ctx, pruneQ, tenantID, nowMs); err != nil {

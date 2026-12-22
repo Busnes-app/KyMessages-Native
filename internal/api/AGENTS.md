@@ -168,7 +168,8 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   used half its grant, or whose grant is missing or under 10 minutes from expiry. Each batch of
   up to 500 orgs costs a fixed number of database round trips, not several per org: one
   statement takes every org's lease (`AcquireLeases`), one transaction numbers every report
-  (`NextPoolReports`), one statement stores the grants (`SetPoolGrants`) and one releases the
+  (`NextPoolReports`), one transaction stores the grants (`SetPoolGrants`: every org's quota lock in one statement,
+  then one update) and one releases the
   leases (`ReleaseLeases`); 1,200 orgs behind a 2 ms round trip report well inside one batch's
   5-second limit (`TestPoolReportScalesToAThousandOrgs`). One org's failure costs only its own
   report: a stale fence that cannot be written is reported after the batch's other grants are

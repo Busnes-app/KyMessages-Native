@@ -158,3 +158,37 @@ func TestPostgresPoolDialIsBounded(t *testing.T) {
 		t.Fatalf("pool did not recover: %v", err)
 	}
 }
+
+func TestPostgresConnectTimeoutIsTheOperators(t *testing.T) {
+	t.Setenv("PGCONNECT_TIMEOUT", "")
+	for dsn, want := range map[string]time.Duration{
+		"postgres://u:p@h/db":                                     pgConnectTimeout,
+		"postgres://u:p@h/db?sslmode=disable":                     pgConnectTimeout,
+		"postgres://u:p@h/db?connect_timeout=0":                   0,
+		"postgresql://u:p@h/db?sslmode=disable&connect_timeout=0": 0,
+		"postgres://u:p@h/db?connect_timeout=9":                   9 * time.Second,
+		"postgres://u:p?connect_timeout=0@h/db":                   pgConnectTimeout,
+		"postgres://u:p?x@h/db?connect_timeout=0":                 0,
+		"postgres://h?connect_timeout=0":                          0,
+		"host=h dbname=db":                                        pgConnectTimeout,
+		"host=h connect_timeout=0":                                0,
+		"connect_timeout = 3 host=h":                              3 * time.Second,
+		"host=h password='a connect_timeout=0'":                   pgConnectTimeout,
+	} {
+		cfg, err := pgConfig(dsn)
+		if err != nil {
+			t.Fatalf("%s: %v", dsn, err)
+		}
+		if cfg.ConnectTimeout != want {
+			t.Errorf("%s: connect timeout %v, want %v", dsn, cfg.ConnectTimeout, want)
+		}
+	}
+	t.Setenv("PGCONNECT_TIMEOUT", "0")
+	cfg, err := pgConfig("postgres://u:p@h/db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ConnectTimeout != 0 {
+		t.Fatalf("PGCONNECT_TIMEOUT=0: connect timeout %v", cfg.ConnectTimeout)
+	}
+}
