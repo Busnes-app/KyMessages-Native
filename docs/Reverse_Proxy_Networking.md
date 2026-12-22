@@ -163,6 +163,9 @@ KyMessages supports two calling modes with zero extra subdomains required for ba
         instead. It shows how many rooms and people it affects. Run it again with `-confirm` to
         drop the queued rooms, which is recorded in the audit log (`call.server_forgotten`).
         Only do this for a server that can no longer accept any token.
+   - **Going back to an older KyMessages after this upgrade** means restoring the backup taken
+     before it: an older build refuses to start on a database a newer one migrated (as after
+     every migration), and queued call rooms recorded since are lost with that restore.
    - **A crash between a removal and its room's deletion** leaves the old room reachable until
      KyMessages starts again: the removal is already queued, and every start retires queued rooms
      on the configured server before it serves.
