@@ -699,6 +699,9 @@ type ChatStore interface {
 	// in a room they are a member of. Others are left out. It returns no message content.
 	MessageStates(ctx context.Context, tenantID, userID string, ids []string) ([]MessageState, error)
 	ListMessages(ctx context.Context, q MessagePageQuery) ([]*Message, bool, error)
+	// ListMemberMessagesAfter is ListMessages for a live catch-up (AfterSeq > 0) by userID with
+	// the membership check in the same primary statement: ErrNotFound for a non-member.
+	ListMemberMessagesAfter(ctx context.Context, q MessagePageQuery, userID string) ([]*Message, bool, error)
 	EditMessage(ctx context.Context, tenantID, roomID, messageID, actorID, newBody, encoding string) (*Message, error)
 	DeleteMessage(ctx context.Context, tenantID, roomID, messageID, actorID string, allowModerator bool) (*Message, error)
 

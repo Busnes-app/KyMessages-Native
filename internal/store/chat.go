@@ -1869,6 +1869,97 @@ func (c *chatStore) ListMessages(ctx context.Context, q MessagePageQuery) ([]*Me
 	return msgs, hasMore, nil
 }
 
+// ListMemberMessagesAfter is ListMessages for a live catch-up (q.AfterSeq > 0) by userID, with
+// GetRoomMember's membership check in the same primary statement: ErrNotFound, and no message,
+// unless userID is a current member of the room; a member with nothing new gets an empty list.
+func (c *chatStore) ListMemberMessagesAfter(ctx context.Context, q MessagePageQuery, userID string) ([]*Message, bool, error) {
+	if q.AfterSeq <= 0 {
+		return nil, false, ErrInvalidInput
+	}
+	tenantID := normalizeTenant(q.TenantID)
+	limit := q.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	// The membership row carries the page: none for a non-member, one with NULL message
+	// columns for a member with nothing new. The page is limited before the join.
+	rows, err := c.store.db.QueryContext(ctx, c.store.rebind(`
+		SELECT `+messageColumnsM+`
+		FROM room_members rm
+		INNER JOIN rooms r ON r.id = rm.room_id AND r.tenant_id = rm.tenant_id
+		LEFT JOIN (
+			SELECT `+messageColumns+` FROM messages
+			WHERE tenant_id = ? AND room_id = ? AND seq > ?
+			ORDER BY seq ASC LIMIT ?
+		) m ON 1 = 1
+		WHERE rm.tenant_id = ? AND rm.room_id = ? AND rm.user_id = ? AND `+currentMemberSQL("rm")+`
+		ORDER BY m.seq ASC`),
+		tenantID, q.RoomID, q.AfterSeq, limit+1, tenantID, q.RoomID, userID)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	member := false
+	msgs := make([]*Message, 0, limit)
+	for rows.Next() {
+		member = true
+		m, err := scanMessageOrNone(rows)
+		if err != nil {
+			return nil, false, err
+		}
+		if m != nil {
+			msgs = append(msgs, m)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	if !member {
+		return nil, false, ErrNotFound
+	}
+	hasMore := len(msgs) > limit
+	if hasMore {
+		msgs = msgs[:limit]
+	}
+	if err := c.attachReactions(ctx, c.store.db, msgs); err != nil {
+		return nil, false, err
+	}
+	if err := c.attachAttachments(ctx, c.store.db, msgs); err != nil {
+		return nil, false, err
+	}
+	return msgs, hasMore, nil
+}
+
+// scanMessageOrNone is scanMessage for a row whose message columns may all be NULL (an outer
+// join that found none): then it returns nil.
+func scanMessageOrNone(row interface{ Scan(...any) error }) (*Message, error) {
+	var id, tenantID, roomID, senderID, senderName, replyTo, encoding, body, originalBody, idemKey sql.NullString
+	var seq, editedAt, deletedAt, createdAt sql.NullInt64
+	if err := row.Scan(&id, &tenantID, &roomID, &seq, &senderID, &senderName,
+		&replyTo, &encoding, &body, &originalBody, &editedAt, &deletedAt, &idemKey, &createdAt); err != nil {
+		return nil, err
+	}
+	if !id.Valid {
+		return nil, nil
+	}
+	m := &Message{ID: id.String, TenantID: tenantID.String, RoomID: roomID.String, Seq: seq.Int64,
+		SenderID: senderID.String, SenderName: senderName.String, ReplyToID: replyTo.String,
+		Encoding: encoding.String, Body: body.String, OriginalBody: originalBody.String,
+		IdempotencyKey: idemKey.String, CreatedAt: createdAt.Int64}
+	if editedAt.Valid {
+		v := editedAt.Int64
+		m.EditedAt = &v
+	}
+	if deletedAt.Valid {
+		v := deletedAt.Int64
+		m.DeletedAt = &v
+	}
+	return m, nil
+}
+
 // EditMessage replaces the sender's message body. An edit may change the encoding: a message
 // sent before encryption is edited into an e2ee_room_v1 envelope.
 func (c *chatStore) EditMessage(ctx context.Context, tenantID, roomID, messageID, actorID, newBody, encoding string) (*Message, error) {
