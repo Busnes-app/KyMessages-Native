@@ -28,13 +28,17 @@ beforeEach(() => {
   answerJoin = null;
   leaves = 0;
   vi.stubGlobal('WebSocket', FakeWebSocket);
+  Element.prototype.scrollIntoView = () => {}; // jsdom has none
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
     if (url === '/api/meet/tok_1') {
       return json({ meeting_title: 'Design sync', closed: false, in_window: true, pow_required: false, sfu_available: false,
         session: { guest_id: 'gst_1', display_name: 'Visitor', status: 'admitted', room_id: 'rm_meet' } });
     }
-    if (url === '/api/meet/tok_1/messages') return json({ messages: [], has_more: false });
+    if (url === '/api/meet/tok_1/messages') {
+      return json({ messages: [{ id: 'msg_1', tenant_id: 'default', room_id: 'rm_meet', seq: 1, sender_id: 'u_host', sender_name: 'Hosting Person',
+        encoding: 'plain_v1', body: 'Agenda for today', created_at: 1_700_000_000_000, reactions: [] }], has_more: false });
+    }
     if (url === '/api/meet/tok_1/call/join') {
       if (!holdJoin) return json(joinAnswer);
       return new Promise<Response>((resolve) => { answerJoin = resolve; });
@@ -51,19 +55,19 @@ afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 const openMeeting = async () => {
   render(<GuestMeeting token="tok_1" appName="KyMessages" />);
   expect(await screen.findByText("You're in the meeting")).toBeTruthy();
+  expect(await screen.findByText('Agenda for today')).toBeTruthy();
   await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
   act(() => FakeWebSocket.instances[0].open());
 };
 
 // A guest's media must not go on behind a page that cannot show the call: when the server cannot
 // decide whether the guest may stay (1013 "unavailable") or ends the guest's session (1008), the
-// call stops at once, before any answer from the server. On an unavailable socket the guest
-// session stays and the page offers to join again. A 1013 for overload is no outage.
+// call stops at once, before any answer from the server. A 1013 for overload is no outage.
 it.each([
-  ['stops at once', 'an unavailable close', 1013, 'unavailable', /temporarily unavailable\. You can join again/],
-  ['stops at once', 'a session-ended close', 1008, 'guest session ended', /your place in this meeting ended/],
-  ['keeps', 'an overload close', 1013, 'room dispatch overloaded', null],
-] as const)('%s a guest call on %s', async (outcome, _name, code, reason, message) => {
+  ['stops at once', 'an unavailable close', 1013, 'unavailable'],
+  ['stops at once', 'a session-ended close', 1008, 'guest session ended'],
+  ['keeps', 'an overload close', 1013, 'room dispatch overloaded'],
+] as const)('%s a guest call on %s', async (outcome, _name, code, reason) => {
   const start = vi.spyOn(HybridCallController.prototype, 'start').mockResolvedValue(undefined);
   const dispose = vi.spyOn(HybridCallController.prototype, 'dispose');
   await openMeeting();
@@ -78,8 +82,52 @@ it.each([
   }
   // Synchronously with the close: no server answer is awaited.
   expect(dispose).toHaveBeenCalledTimes(1);
-  expect(await screen.findByText(message!)).toBeTruthy();
-  expect(screen.getByRole('button', { name: 'Join Audio' })).toBeTruthy();
+});
+
+// Unavailable is no end: the meeting is hidden, not cleared, and comes back as it was, with the
+// call to join again, once the server answers.
+it('hides the meeting while the server is unavailable and shows it again after', async () => {
+  const start = vi.spyOn(HybridCallController.prototype, 'start').mockResolvedValue(undefined);
+  vi.spyOn(Math, 'random').mockReturnValue(0);
+  await openMeeting();
+  fireEvent.click(screen.getByRole('button', { name: 'Join Audio' }));
+  await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+
+  act(() => FakeWebSocket.instances[0].close(1013, 'unavailable'));
+  expect(screen.getByRole('status').textContent).toMatch(/temporarily unavailable\. Trying again/);
+  for (const name of ['Join Audio', 'Join Video', 'Toggle meeting chat']) {
+    expect(screen.queryByRole('button', { name })).toBeNull();
+  }
+  expect(screen.queryByRole('heading', { name: "You're in the meeting" })).toBeNull();
+  const shell = screen.getByText('Agenda for today').closest<HTMLElement>('.ky-guest-shell')!; // kept, only hidden
+  expect([shell.style.display, shell.getAttribute('aria-hidden')]).toEqual(['none', 'true']);
+
+  await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2), { timeout: 2000 });
+  act(() => FakeWebSocket.instances[1].open());
+  expect(await screen.findByRole('button', { name: 'Join Audio' })).toBeTruthy();
+  expect(screen.getByRole('heading', { name: "You're in the meeting" })).toBeTruthy();
+  expect(screen.getByText(/temporarily unavailable\. You can join again/)).toBeTruthy();
+  expect(screen.getByText('Agenda for today')).toBeTruthy();
+  expect([shell.style.display, shell.getAttribute('aria-hidden')]).toEqual(['', null]);
+});
+
+// A real end leaves the meeting: the meeting view, messages, names and call controls are gone,
+// and no reconnect brings them back.
+it.each([
+  ['a 1008 close', () => FakeWebSocket.instances[0].close(1008, 'guest session ended')],
+  ['auth.revoked', () => FakeWebSocket.instances[0].onmessage?.({ data: JSON.stringify({ t: 'auth.revoked' }) })],
+] as const)('leaves the meeting on %s', async (_name, end) => {
+  vi.spyOn(HybridCallController.prototype, 'start').mockResolvedValue(undefined);
+  await openMeeting();
+  act(() => end());
+  expect(await screen.findByText('Your access to this meeting has ended.')).toBeTruthy();
+  for (const text of ["You're in the meeting", 'Agenda for today', 'Hosting Person', 'Guest · Visitor']) {
+    expect(screen.queryByText(text)).toBeNull();
+  }
+  expect(screen.queryByRole('button', { name: 'Join Audio' })).toBeNull();
+  await new Promise((r) => setTimeout(r, 1200)); // past the first reconnect
+  expect(FakeWebSocket.instances).toHaveLength(1);
+  expect(screen.getByText('Your access to this meeting has ended.')).toBeTruthy();
 });
 
 // A join still waiting for its answer when the socket turns unavailable stops there: no call
