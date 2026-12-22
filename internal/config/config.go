@@ -602,13 +602,15 @@ func loadFromEnv(tenancyMode string) (*Config, error) {
 			AndroidAssetLinksJSON: assetLinks,
 		},
 		Database: DatabaseConfig{
-			Driver:          driver,
-			DSN:             dsn,
-			ReadReplicaDSN:  getEnv("KY_DB_READ_REPLICA_DSN", ""),
-			ListenDSN:       getEnv("KY_DB_LISTEN_DSN", ""),
-			DataDir:         dataDir,
-			MaxOpenConns:    getEnvInt("KY_DB_MAX_OPEN_CONNS", 25),
-			MaxIdleConns:    getEnvInt("KY_DB_MAX_IDLE_CONNS", 5),
+			Driver:         driver,
+			DSN:            dsn,
+			ReadReplicaDSN: getEnv("KY_DB_READ_REPLICA_DSN", ""),
+			ListenDSN:      getEnv("KY_DB_LISTEN_DSN", ""),
+			DataDir:        dataDir,
+			MaxOpenConns:   getEnvInt("KY_DB_MAX_OPEN_CONNS", 25),
+			// Idle connections default to the open limit: closing them after each burst made
+			// every burst reconnect (store.openPGPool).
+			MaxIdleConns:    getEnvInt("KY_DB_MAX_IDLE_CONNS", 0),
 			ConnMaxLifetime: 15 * time.Minute,
 			EncryptionKey:   encryptionKey,
 		},

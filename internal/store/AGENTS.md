@@ -156,6 +156,14 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   `PutPins` and `PutDeviceList` are compare-and-swap within the caller's org. Backup writes lock
   the master row on PostgreSQL. `ConsumePairing` is one `DELETE … RETURNING`.
   All four cascade from `users`; restore deletes pairings and keeps the rest.
+- PostgreSQL pools (`pgpool.go` `openPGPool`, primary and read replica): every dial is bounded
+  by `connect_timeout`, 5 s unless the DSN sets one, because `database/sql` opens connections
+  for waiting callers in one background goroutine with no deadline, so a dial a router never
+  answers would hold every slot queued behind it until TCP gives up (about two minutes;
+  `TestPostgresPoolDialIsBounded`). Idle connections default to the open limit (no reconnect
+  after each burst), and each connection retires at its own time between 80% and 100% of
+  `ConnMaxLifetime` (dropped when next taken, `ResetSession`). `PoolStats` feeds
+  `cmd/server` `dbPoolLoop`, which logs counts only, once a minute, when callers waited.
 - `store.Open(ctx, cfg)` initializes and auto-migrates the configured database backend. On
   PostgreSQL `migrations.Run` holds `pg_advisory_lock(hashtext('kymessages:migrate'))` on one
   connection for the whole run and reads `schema_migrations` under it, so replicas starting
@@ -165,6 +173,8 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   is one conditional upsert that wins only when the lease is free, expired or already the
   holder's; it reads the database clock (Unix ms), never a replica's (`TestJobLeaseHandover`). `ReleaseLease`
   deletes only its exact holder's row, so an expired writer cannot release a successor.
+  `AcquireLeases`/`ReleaseLeases` do the same for many names in one statement (names taken in
+  sorted order; `TestPoolReportBatches`).
   Multi-mode maintenance prunes expired lease rows, including crashed pool exchanges.
 - Migration 56 rekeys `meetings` by `(tenant_id, id)`; `meeting_windows` and `meeting_guests`
   gain `tenant_id` and reference `meetings (tenant_id, id)`. It rebuilds and renames the three
@@ -191,7 +201,10 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
 - `GetAllSettings` returns any row scan error rather than omitting the row. `SetSettingOnce` stores a value only when the key is unset and returns the stored one, so the first replica wins (`blobs.store_id`).
 - Migration 59 adds the org storage pool to `tenants`: `pool_seq` (each report's sequence,
   `NextPoolReport`, which takes it and the usage snapshot in one transaction, so it rises across replicas and a later sequence never carries an older total), and KyIdentity's latest grant
-  (`pool_ceiling_bytes`, `pool_expires_at` in Unix ms, `pool_reported_bytes`). `SetPoolGrant`
+  (`pool_ceiling_bytes`, `pool_expires_at` in Unix ms, `pool_reported_bytes`). `NextPoolReports`
+  numbers a whole batch in one transaction (tenant rows locked in id order on PostgreSQL, then
+  one update and one usage read, a later statement than the update), and `SetPoolGrants` stores
+  a batch in one statement; the single-org forms wrap them. `SetPoolGrant`
   applies only to the latest numbered report; a stale response records `pool_required_seq`, invalidates growth grants and pauses reports for that org. Only explicit offline operator reconciliation (`RaisePoolSeq`) releases it; the reporter never follows a newer writer automatically.
   With `AttachmentQuotaLimits.Pool`, `ReserveAttachmentQuota` and `CommitAttachmentWithQuota`
   check the org's usage plus the new bytes against the unexpired ceiling under the tenant lock:

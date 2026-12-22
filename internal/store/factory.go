@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/config"
-	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "modernc.org/sqlite"
 )
 
@@ -78,24 +77,19 @@ func openSQLite(ctx context.Context, dsn string, key []byte, driverName string) 
 }
 
 func openPostgres(ctx context.Context, dsn, readReplicaDSN string, maxOpen, maxIdle int, maxLifetime time.Duration, key []byte) (Store, error) {
-	db, err := sql.Open("pgx", dsn)
-	if err != nil {
-		return nil, fmt.Errorf("failed to open postgres database: %w", err)
-	}
-
 	if maxOpen <= 0 {
 		maxOpen = 25
 	}
-	if maxIdle <= 0 {
-		maxIdle = 5
+	if maxIdle <= 0 || maxIdle > maxOpen {
+		maxIdle = maxOpen
 	}
 	if maxLifetime <= 0 {
 		maxLifetime = 15 * time.Minute
 	}
-
-	db.SetMaxOpenConns(maxOpen)
-	db.SetMaxIdleConns(maxIdle)
-	db.SetConnMaxLifetime(maxLifetime)
+	db, err := openPGPool(dsn, maxOpen, maxIdle, maxLifetime)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open postgres database: %w", err)
+	}
 
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
@@ -104,14 +98,11 @@ func openPostgres(ctx context.Context, dsn, readReplicaDSN string, maxOpen, maxI
 
 	var readDB *sql.DB
 	if strings.TrimSpace(readReplicaDSN) != "" {
-		readDB, err = sql.Open("pgx", readReplicaDSN)
+		readDB, err = openPGPool(readReplicaDSN, maxOpen, maxIdle, maxLifetime)
 		if err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("failed to open postgres read replica: %w", err)
 		}
-		readDB.SetMaxOpenConns(maxOpen)
-		readDB.SetMaxIdleConns(maxIdle)
-		readDB.SetConnMaxLifetime(maxLifetime)
 		if err := readDB.PingContext(ctx); err != nil {
 			_ = readDB.Close()
 			_ = db.Close()
