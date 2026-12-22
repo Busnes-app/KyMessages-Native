@@ -413,11 +413,14 @@ type UserStore interface {
 	UpdateUser(ctx context.Context, u *User) error
 	// UpdateProfile writes username, email, display name, role and status only.
 	UpdateProfile(ctx context.Context, u *User) error
+	// UpdateProfileRevokingGrants is UpdateProfile that, when the write changes the stored role
+	// or status, deletes the user's grants in the same transaction; it reports whether it did.
+	UpdateProfileRevokingGrants(ctx context.Context, u *User) (bool, error)
 	// Directory updates are ordered per SSO provider and subject by a record that outlives
 	// the user. Each event ID is used once, whether or not it applied; an event applies only
 	// when its revision is newer than the last applied one or is -1 (the sender's
 	// post-restore resend), atomically with its write, and reports whether it applied.
-	ApplyDirectoryProfile(ctx context.Context, u *User, ev DirectoryEvent) (bool, error)
+	ApplyDirectoryProfile(ctx context.Context, u *User, ev DirectoryEvent) (applied, revoked bool, err error)
 	ResetDirectoryMFA(ctx context.Context, u *User, ev DirectoryEvent) (bool, error)
 	CreateDirectoryUser(ctx context.Context, u *User, ev DirectoryEvent) (bool, error)
 	DeleteDirectoryUser(ctx context.Context, u *User, ev DirectoryEvent) (bool, error)
@@ -490,6 +493,11 @@ type GroupStore interface {
 	UpdateGroup(ctx context.Context, g *Group) error
 	DeleteGroup(ctx context.Context, id string) error
 	ListGroups(ctx context.Context, offset, limit int) ([]*Group, int, error)
+	// WriteGroup creates (create) or replaces a group with exactly g.Members in one transaction:
+	// every member must be an account whose SSO provider is memberProvider (else a
+	// *GroupMemberError naming it), the display name must be free (ErrAlreadyExists), and a
+	// replaced group must exist (ErrNotFound). On any failure nothing is written.
+	WriteGroup(ctx context.Context, g *Group, create bool, memberProvider string) error
 	AddGroupMember(ctx context.Context, groupID, userID string) error
 	RemoveGroupMember(ctx context.Context, groupID, userID string) error
 	GetUserGroups(ctx context.Context, userID string) ([]*Group, error)

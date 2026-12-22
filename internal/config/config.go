@@ -261,6 +261,9 @@ type DatabaseConfig struct {
 	MaxIdleConns    int           `json:"max_idle_conns"`
 	ConnMaxLifetime time.Duration `json:"conn_max_lifetime"`
 	EncryptionKey   []byte        `json:"-"` // master key; seals push_subscriptions.auth_secret
+	// SQLiteDriver names the database/sql driver SQLite is opened with: empty for the built-in
+	// one. Tests only (a driver that wraps it to fail chosen statements); never read from env.
+	SQLiteDriver string `json:"-"`
 }
 
 // Hosted multi-tenant session and token lifetime ceilings.

@@ -356,14 +356,18 @@ const (
 	tombstoneExpired
 )
 
-func (s *sessionStore) tombstone(ctx context.Context, tokenHash string, now time.Time) tombstoneKind {
+// tombstone reads tokenHash's revocation record. Only "no row" is tombstoneNone: a read that
+// failed is returned, never taken for an answer (a client acts on revoked, expired or none).
+func (s *sessionStore) tombstone(ctx context.Context, tokenHash string, now time.Time) (tombstoneKind, error) {
 	var expired int
 	err := s.store.db.QueryRowContext(ctx, s.store.rebind(`SELECT expired FROM session_revocations WHERE token_hash = ? AND expires_at > ?`), tokenHash, now.UTC().Unix()).Scan(&expired)
 	switch {
+	case errorsIs(err, sql.ErrNoRows):
+		return tombstoneNone, nil
 	case err != nil:
-		return tombstoneNone
+		return tombstoneNone, err
 	case expired == 1:
-		return tombstoneExpired
+		return tombstoneExpired, nil
 	}
-	return tombstoneRevoked
+	return tombstoneRevoked, nil
 }
