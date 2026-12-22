@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,7 +14,8 @@ import (
 
 // A room poll (ListMemberMessagesAfter) answers as GetRoomMember followed by ListMessages:
 // ErrNotFound and no message for anyone who is not a current member (never a member, removed,
-// a bot whose owner is not in the room, another org), and for a member the same page, reactions included,
+// a bot whose owner is not in the room, another org), and for a member the same page, reactions,
+// edits, deletions and attachments included,
 // an empty one when nothing is new.
 func TestRoomPollAnswersAsMembershipThenList(t *testing.T) {
 	t.Parallel()
@@ -52,6 +54,30 @@ func TestRoomPollAnswersAsMembershipThenList(t *testing.T) {
 			}
 		}
 	}
+	// An edited message, a deleted one and one with an attachment, past the first.
+	edited, _, err := chat.CreateMessage(ctx, store.CreateMessageParams{TenantID: org, RoomID: room.ID, SenderID: "u_poll_alice", Body: "before"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := chat.EditMessage(ctx, org, room.ID, edited.ID, "u_poll_alice", "after", store.MessageEncodingPlainV1); err != nil {
+		t.Fatal(err)
+	}
+	deleted, _, err := chat.CreateMessage(ctx, store.CreateMessageParams{TenantID: org, RoomID: room.ID, SenderID: "u_poll_alice", Body: "gone"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := chat.DeleteMessage(ctx, org, room.ID, deleted.ID, "u_poll_alice", false); err != nil {
+		t.Fatal(err)
+	}
+	att := &store.Attachment{ID: "att_poll", TenantID: org, RoomID: room.ID, UploaderID: "u_poll_alice", BlobKey: "poll-key", Filename: "f.bin", MimeType: "application/octet-stream", SizeBytes: 3, SHA256Hex: strings.Repeat("b", 64)}
+	if err := chat.CreateAttachment(ctx, att); err != nil {
+		t.Fatal(err)
+	}
+	withFile, _, err := chat.CreateMessage(ctx, store.CreateMessageParams{TenantID: org, RoomID: room.ID, SenderID: "u_poll_alice", Body: "file", AttachmentIDs: []string{att.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	last = withFile.Seq
 	// u_poll_gone leaves. The bot's row stays, but its owner is not in the room, so it is not a
 	// current member (currentMemberSQL).
 	if _, err := chat.RemoveRoomMember(ctx, org, room.ID, "u_poll_gone"); err != nil {
@@ -96,6 +122,21 @@ func TestRoomPollAnswersAsMembershipThenList(t *testing.T) {
 		}
 		if got == nil {
 			t.Errorf("%s: nil list, want an empty one", c.name)
+		}
+		if c.name == "member, new messages" {
+			seen := map[string]*store.Message{}
+			for _, m := range got {
+				seen[m.ID] = m
+			}
+			if m := seen[edited.ID]; m == nil || m.EditedAt == nil || m.Body != "after" {
+				t.Errorf("%s: edited message %+v", c.name, m)
+			}
+			if m := seen[deleted.ID]; m == nil || m.DeletedAt == nil {
+				t.Errorf("%s: deleted message %+v", c.name, m)
+			}
+			if m := seen[withFile.ID]; m == nil || len(m.Attachments) != 1 || m.Attachments[0].ID != att.ID {
+				t.Errorf("%s: message with a file %+v", c.name, m)
+			}
 		}
 	}
 	if _, _, err := chat.ListMemberMessagesAfter(ctx, store.MessagePageQuery{TenantID: org, RoomID: room.ID}, "u_poll_bob"); !errors.Is(err, store.ErrInvalidInput) {

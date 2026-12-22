@@ -130,3 +130,80 @@ func TestRoomPollReadsInOneStatement(t *testing.T) {
 		}
 	}
 }
+
+// Every room-messages request answers exactly as membership then list did: status, headers and
+// the whole body, for a member, a removed member and an outsider, over edited and deleted
+// messages, a reaction and an attachment.
+func TestRoomPollAnswersAsBefore(t *testing.T) {
+	t.Parallel()
+	srv, st, cfg := setupTestServer(t)
+	pair := api.NewServer(cfg, pairPollStore{st})
+	t.Cleanup(pair.Close)
+	ctx := context.Background()
+	roomID, memberTok, outsiderTok, _ := pollRoomFixture(t, st)
+	const alice, tenant = "usr_poll_alice", store.DefaultTenantID
+	_, removedTok := createChatTestUser(t, st, "usr_poll_bob", "pollbob", "user")
+	if err := st.Chat().AddRoomMember(ctx, &store.RoomMember{TenantID: tenant, RoomID: roomID, UserID: "usr_poll_bob", Role: "member"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	edited, _, err := st.Chat().CreateMessage(ctx, store.CreateMessageParams{TenantID: tenant, RoomID: roomID, SenderID: alice, Body: "secret before"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Chat().EditMessage(ctx, tenant, roomID, edited.ID, alice, "secret after", store.MessageEncodingPlainV1); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Chat().AddReaction(ctx, tenant, roomID, edited.ID, "usr_poll_bob", "👍"); err != nil {
+		t.Fatal(err)
+	}
+	deleted, _, err := st.Chat().CreateMessage(ctx, store.CreateMessageParams{TenantID: tenant, RoomID: roomID, SenderID: alice, Body: "secret gone"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Chat().DeleteMessage(ctx, tenant, roomID, deleted.ID, alice, false); err != nil {
+		t.Fatal(err)
+	}
+	att := &store.Attachment{ID: "att_poll_api", TenantID: tenant, RoomID: roomID, UploaderID: alice, BlobKey: "poll-api-key", Filename: "f.bin", MimeType: "application/octet-stream", SizeBytes: 3, SHA256Hex: strings.Repeat("c", 64)}
+	if err := st.Chat().CreateAttachment(ctx, att); err != nil {
+		t.Fatal(err)
+	}
+	withFile, _, err := st.Chat().CreateMessage(ctx, store.CreateMessageParams{TenantID: tenant, RoomID: roomID, SenderID: alice, Body: "secret file", AttachmentIDs: []string{att.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Chat().RemoveRoomMember(ctx, tenant, roomID, "usr_poll_bob"); err != nil {
+		t.Fatal(err)
+	}
+	last := withFile.Seq
+
+	queries := []string{"", "?after=1", fmt.Sprintf("?after=%d", edited.Seq-1), fmt.Sprintf("?after=%d", last-1), fmt.Sprintf("?after=%d", last),
+		fmt.Sprintf("?after=%d", last+5), "?after=1&limit=2", "?after=1&limit=100", "?after=0", "?after=x", "?after=-1", "?after=1&limit=0",
+		"?after=1&limit=101", fmt.Sprintf("?before=%d", last), fmt.Sprintf("?after=1&before=%d", last)}
+	sawAll := false
+	for who, tok := range map[string]string{"member": memberTok, "removed member": removedTok, "outsider": outsiderTok} {
+		for _, q := range queries {
+			path := "/api/v1/rooms/" + roomID + "/messages" + q
+			now := doBearerJSON(t, srv, http.MethodGet, path, tok, nil, nil)
+			was := doBearerJSON(t, pair, http.MethodGet, path, tok, nil, nil)
+			if now.Code != was.Code || now.Body.String() != was.Body.String() {
+				t.Errorf("%s %s: %d %s, before %d %s", who, q, now.Code, now.Body, was.Code, was.Body)
+			}
+			for _, h := range []string{"Content-Type", "Cache-Control"} {
+				if now.Header().Get(h) != was.Header().Get(h) {
+					t.Errorf("%s %s: %s %q, before %q", who, q, h, now.Header().Get(h), was.Header().Get(h))
+				}
+			}
+			if who != "member" && (now.Code != http.StatusNotFound || strings.Contains(now.Body.String(), "secret")) {
+				t.Errorf("%s %s: %d %s, want 404 and no message", who, q, now.Code, now.Body)
+			}
+			if who == "member" && q == "?after=1" {
+				body := now.Body.String()
+				sawAll = strings.Contains(body, edited.ID) && strings.Contains(body, `"edited_at"`) && strings.Contains(body, deleted.ID) &&
+					strings.Contains(body, `"deleted_at"`) && strings.Contains(body, att.ID) && strings.Contains(body, "👍")
+			}
+		}
+	}
+	if !sawAll {
+		t.Fatal("the member's poll did not carry the edited, deleted, reacted and attached messages")
+	}
+}
