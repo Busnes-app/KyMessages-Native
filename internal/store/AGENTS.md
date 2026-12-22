@@ -193,8 +193,8 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   replica that exits or a failed delete cannot keep an admission usable. Every authenticated
   guest request atomically validates and refreshes the session with `BySecret`, so a waiting guest who only polls stays listed
   (`TestSharedLobbyAdmissionLapsesWithoutAnyReplica`). The socket check for a guest connected to this replica refreshes the session before reading it, so a database outage longer than the window does not drop a connected guest (`TestSharedLobbyConnectedGuestSurvivesAnOutage`). `PruneShared` deletes rows nobody touched
-  for 10 minutes. `PruneShared` deletes
-  expired rows; the leased maintenance loop runs it in multi mode only.
+  for 10 minutes, except with `keepIdleGuests` (guests cannot be answered: `api.Server.KeepIdleGuests`), and always deletes
+  expired rows; the leased maintenance loop runs it in multi mode only (`TestSharedLobbyKeepsGuestsThroughAnOutage`).
   `migrations.Run` refuses with `ErrNewerSchema` a database whose `schema_migrations` holds a
   version above this build's newest (image rollback, or a capsule from a newer build), before
   running anything. It takes only `sqlite` or `postgres`/`postgresql` and picks its placeholder

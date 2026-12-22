@@ -2,6 +2,7 @@ package chat
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/store"
@@ -54,14 +55,14 @@ func (l *LobbyManager) knockShared(ctx context.Context, meeting *store.Meeting, 
 	return sess, nil
 }
 
-func (l *LobbyManager) bySecretShared(secret string) (*GuestSession, bool) {
+func (l *LobbyManager) bySecretShared(secret string) (*GuestSession, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), sharedLobbyTimeout)
 	defer cancel()
 	g, err := l.db.BySecret(ctx, secret, l.now().UnixMilli(), l.presence())
 	if err != nil {
-		return nil, false
+		return nil, err
 	}
-	return fromShared(*g), true
+	return fromShared(*g), nil
 }
 
 func (l *LobbyManager) listShared(roomID string) []LobbyKnockPayload {
@@ -183,6 +184,15 @@ func (l *LobbyManager) armDepartureLocked(guestID string) {
 		if connected {
 			return
 		}
+		// Nobody leaves while the server cannot answer: the guest is held instead (lobby_hold.go).
+		if !l.availableNow() {
+			l.mu.Lock()
+			if _, connected := l.live[guestID]; !connected && l.timers[guestID] == nil {
+				l.holdLocked(guestID)
+			}
+			l.mu.Unlock()
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), sharedLobbyTimeout)
 		defer cancel()
 		rows, err := l.db.DeleteIfUnseen(ctx, guestID, live)
@@ -234,25 +244,30 @@ func (l *LobbyManager) evictShared(ctx context.Context, rows []store.GuestSessio
 	}
 }
 
-func (l *LobbyManager) guestValidShared(isActive func(ctx context.Context, tenantID string) (bool, error), guestID string) bool {
+func (l *LobbyManager) guestValidShared(isActive func(ctx context.Context, tenantID string) (bool, error), guestID string) (bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), sharedLobbyTimeout)
 	defer cancel()
 	// This check runs for a socket open on this replica, which is presence: refresh first, so a
 	// database outage longer than the window does not end a connected guest's session once the
-	// database is back. (If the refresh fails, the lookup fails too and the socket stays open.)
+	// database is back. After a failed refresh the lookup could miss a session that only looks idle.
 	l.mu.Lock()
 	_, local := l.live[guestID]
 	l.mu.Unlock()
 	if local {
-		_ = l.db.Touch(ctx, guestID)
+		if err := l.db.Touch(ctx, guestID); err != nil {
+			return false, undecidedGuest(err)
+		}
 	}
 	g, err := l.db.ByID(ctx, guestID, l.now().UnixMilli(), l.presence())
-	if err == store.ErrNotFound {
-		return false
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
 	}
 	if err != nil {
-		return false // fail closed: a guest is not a member (Daybreak DB-M6)
+		return false, undecidedGuest(err)
 	}
 	active, err := isActive(ctx, g.TenantID)
-	return err == nil && active
+	if err != nil {
+		return false, undecidedGuest(err)
+	}
+	return active, nil
 }

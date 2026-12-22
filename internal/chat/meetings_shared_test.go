@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/rtc"
 	"io"
@@ -257,8 +259,14 @@ func TestSharedLobbyConnectedGuestSurvivesAnOutage(t *testing.T) {
 	l.mu.Unlock()
 	ageSharedPresence(t, dbCfg, s.GuestID)
 	active := func(context.Context, string) (bool, error) { return true, nil }
-	if !l.GuestCheck(active, st.Chat())(s.GuestID) {
+	if ok, _ := l.GuestCheck(active, st.Chat())(s.GuestID); !ok {
 		t.Fatal("a guest still connected here was dropped after the outage")
+	}
+	undecided := func(context.Context, string) (bool, error) {
+		return false, fmt.Errorf("directory out of date: %w", ErrUnavailable)
+	}
+	if ok, err := l.GuestCheck(undecided, st.Chat())(s.GuestID); ok || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("undecided org check = %v, %v; want false, ErrUnavailable", ok, err)
 	}
 	// A guest with no socket here gets no such refresh.
 	s2, err := l.Knock(ctx, sharedInviteFixture(t, st, res.Meeting, "k2"), res.Meeting, nil, "Other")
@@ -266,7 +274,7 @@ func TestSharedLobbyConnectedGuestSurvivesAnOutage(t *testing.T) {
 		t.Fatal(err)
 	}
 	ageSharedPresence(t, dbCfg, s2.GuestID)
-	if l.GuestCheck(active, st.Chat())(s2.GuestID) {
+	if ok, _ := l.GuestCheck(active, st.Chat())(s2.GuestID); ok {
 		t.Fatal("a guest with no socket here was kept alive by the check")
 	}
 }

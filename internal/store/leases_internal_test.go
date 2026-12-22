@@ -15,7 +15,7 @@ func TestPruneSharedRemovesOnlyExpiredLeases(t *testing.T) {
 			t.Fatalf("seed %s: %v %v", name, ok, err)
 		}
 	}
-	if err := st.PruneShared(ctx); err != nil {
+	if err := st.PruneShared(ctx, false); err != nil {
 		t.Fatal(err)
 	}
 	var count int

@@ -7,7 +7,9 @@ export type RoomKind = 'dm' | 'channel' | 'meeting';
 export type RoomRole = 'owner' | 'admin' | 'member' | 'bot';
 export type NotifyMode = 'all' | 'mentions' | 'mute';
 export type MessageEncoding = 'plain_v1' | 'e2ee_room_v1' | 'system_v1';
-export type WsStatus = 'connecting' | 'live' | 'reconnecting' | 'revoked' | 'offline';
+// 'unavailable': the server closed the socket because it cannot decide right now whether this
+// session may be served. Not a sign-out: the session and device stay, and it reconnects.
+export type WsStatus = 'connecting' | 'live' | 'reconnecting' | 'revoked' | 'offline' | 'unavailable';
 
 export interface ChatPushConfig {
   available: boolean;
@@ -333,6 +335,7 @@ export type WsServerEvent =
   | { kind: 'lobby.knock'; roomId: string; guest: LobbyGuest }
   | { kind: 'lobby.decision'; roomId: string; guestId: string; decision: 'admitted' | 'denied'; meetingId: string }
   | { kind: 'auth.revoked' }
+  | { kind: 'unavailable' }
   | { kind: 'to_device' };
 
 const ROOM_KINDS: readonly RoomKind[] = ['dm', 'channel', 'meeting'];
@@ -861,6 +864,8 @@ export function parseWsEvent(raw: unknown): WsServerEvent | null {
       }
       case 'auth.revoked':
         return { kind: 'auth.revoked' };
+      case 'unavailable':
+        return { kind: 'unavailable' };
       case 'to_device':
         return { kind: 'to_device' };
       default:

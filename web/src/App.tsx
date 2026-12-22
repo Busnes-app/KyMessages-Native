@@ -1,5 +1,5 @@
 import { LoginLoader } from './LoginLoader';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2, Mic, MicOff } from 'lucide-react';
 import { AppHeader } from './components/AppHeader';
 import { Dashboard } from './pages/Dashboard';
@@ -21,12 +21,13 @@ import './ky-ui/tokens.css';
 import './ky-ui/navigation.css';
 import './ky-ui/shell.css';
 import { errorMessage, secureFetch } from './api';
-import { browserPushEndpoint, unsubscribeBrowserPush } from './chat/push';
+import { browserPushEndpoint, closeShownNotifications, unsubscribeBrowserPush } from './chat/push';
 import { announceSignOut, forgetSearchIndex, onSignOutElsewhere } from './chat/searchIndex';
 import { abandonDevice, forgetCryptoStore, retireDevice } from './chat/e2ee';
 import { parseSessionKeyring, parseSettings, parseUser, type SessionUser, type SiteSettings } from './dto';
 import { clearKeyring, initKeyring } from './chat/keyring';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { DialogLayer } from './components/chat/dialogLayer';
 import { AppRail, loadSuiteApps, type SuiteApp } from './components/AppRail';
 import { LegalFooter } from './components/LegalFooter';
 import { LicenseFooter } from './components/LicenseFooter';
@@ -75,6 +76,14 @@ export const App: React.FC = () => {
   const [settings, setSettings] = useState<SiteSettings | null>(null);
   const [suiteApps, setSuiteApps] = useState<SuiteApp[]>([]);
   const [activeCallSummary, setActiveCallSummary] = useState<ActiveCallSummary | null>(null);
+  // The chat socket was closed as unavailable (the server cannot serve this session for now):
+  // every signed-in view is hidden, but stays mounted, so drafts and keys stay in memory.
+  const [unavailable, setUnavailable] = useState(false);
+  const [dialogContainer, setDialogContainer] = useState<HTMLDivElement | null>(null);
+  const dialogLayer = useMemo(() => ({ container: dialogContainer, hidden: unavailable }), [dialogContainer, unavailable]);
+  useEffect(() => {
+    if (unavailable) void closeShownNotifications();
+  }, [unavailable]);
 
   // A notification click names a room: show Chat on it from any page. A mounted Chat also
   // switches rooms itself; one still loading picks the room up from the hash.
@@ -313,13 +322,24 @@ export const App: React.FC = () => {
 
   return (
     <>
+      {unavailable && (
+        <main className="chat-empty-stage" style={{ height: '100dvh' }} role="status">
+          <img src="/app-icon.png" width={36} height={36} alt="" />
+          <p style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem' }}>
+            <Loader2 size={15} className="ky-spin" aria-hidden="true" />
+            <span>{appName} is temporarily unavailable. Trying again…</span>
+          </p>
+        </main>
+      )}
+      <div style={{ display: unavailable ? 'none' : 'contents' }} aria-hidden={unavailable || undefined} data-testid="signed-in-views">
+      <DialogLayer.Provider value={dialogLayer}>
       <div
         className="app-shell-chat"
         hidden={!isChatView}
         style={isChatView ? undefined : { display: 'none' }}
       >
         {/* Every signed-in user: encryption setup, reset and backup deletion need a recent sign-in. */}
-        {isChatView && <ConfirmItsYou username={user.username} />}
+        {isChatView && !unavailable && <ConfirmItsYou username={user.username} />}
         {isChatView && error && (
           <div className="dr-alert dr-alert-error app-floating-alert" role="alert">
             <span>{error}</span>
@@ -335,6 +355,7 @@ export const App: React.FC = () => {
             onOpenSettings={() => setActiveTab('settings')}
             onLogout={handleLogout}
             onActiveCallChange={setActiveCallSummary}
+            onUnavailableChange={setUnavailable}
             onAuthRevoked={() => void leave('Your session ended. Sign in again to continue.', abandonDevice)}
           />
         </ErrorBoundary>
@@ -395,7 +416,7 @@ export const App: React.FC = () => {
                 </div>
               )}
 
-              {isAdmin && <ConfirmItsYou username={user.username} />}
+              {isAdmin && !unavailable && <ConfirmItsYou username={user.username} />}
               {errorAlert}
               <ErrorBoundary key={currentTab}>
                 {!isAdmin && currentTab === 'settings' && (
@@ -434,6 +455,10 @@ export const App: React.FC = () => {
             </main>
           </div>
       )}
+      {/* Chat dialogs mount here, so they hide with the views. */}
+      <div ref={setDialogContainer} />
+      </DialogLayer.Provider>
+      </div>
     </>
   );
 };

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/api"
+	"github.com/Busnes-app/ky_server_base/internal/chat"
 	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/crypto"
 	"github.com/Busnes-app/ky_server_base/internal/sso"
@@ -1230,8 +1231,8 @@ func TestTenancyStaleSyncFailsTenantTrafficClosed(t *testing.T) {
 		t.Fatalf("public settings refused while stale: %d", rec.Code)
 	}
 	// Live sockets and pushes use the same answer.
-	if ok, err := api.IsTenantActiveForTest(e.srv, ctx, kept); ok || err != nil {
-		t.Fatalf("stale sync kept an org serving its sockets: %v %v", ok, err)
+	if ok, err := api.IsTenantActiveForTest(e.srv, ctx, kept); ok || !errors.Is(err, chat.ErrUnavailable) {
+		t.Fatalf("stale sync: %v %v, want refused as unavailable (not a definite inactive)", ok, err)
 	}
 	// A failed sync changes nothing.
 	if err := e.srv.SyncTenancy(ctx, false); err == nil {
