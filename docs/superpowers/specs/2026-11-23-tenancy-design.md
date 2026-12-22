@@ -591,10 +591,10 @@ rows. A message body is bounded per message and refusing text would break chat.
   variable. Ignoring it, rather than refusing to start, means an existing multi deployment that
   sets it keeps starting after the upgrade. PR 7's notes and the README's configuration list say
   so. Single mode keeps it unchanged (§10.4).
-- **If KyIdentity is unreachable,** writes keep checking the last allowance for 15 minutes
-  after `pool_checked_at`. After that, a write that adds bytes is refused with `503
-  pool_unavailable`, and shrinking writes still pass. The 15 minutes match KyCalendar (its open
-  question 11).
+- **If KyIdentity is unreachable,** writes keep checking the last ceiling for 24 hours after the
+  last report it answered with one (`pool_answered_at`; decision of 2026-12-22, 15 minutes
+  before). After that, a write that adds bytes is refused with `503 pool_unavailable`, and
+  shrinking writes still pass. An answer without a usable ceiling is no outage: 15 minutes then.
 
 ### 10.3 Report
 
@@ -642,7 +642,7 @@ test proves the answers are byte for byte the same.
 | S3 credentials leak | Environment or file only. Never logged, returned or audited. HTTPS only. |
 | One org fills the pool or the bucket for others | The pool per org, plus the per-user staging cap and the upload limit. Bucket capacity is watched by the operator's alerts. |
 | A forged or replayed usage report | Signed with `syncauth`, whose event ID and ±5-minute timestamp window are the replay guard. The revision is `max(now_ms, last_sent + 1)`, stored per org, so it only grows across replicas and lease handovers (§10.3). Totals are absolute, so order never changes a sum. |
-| Pool overshoot while KyIdentity is down | Bounded to 15 minutes of other apps' growth. Then fail closed for adding writes. |
+| Pool overshoot while KyIdentity is down | Bounded to the headroom of the last ceiling, for at most 24 hours. Then fail closed for adding writes. |
 | Single-tenant changes by accident | Every change is gated on `IsMultiTenant()`. S3 settings refuse to start in single mode. Golden and upgrade tests. |
 
 ### Authoritative admission and per-app quota acceptance (implemented, startup still gated)
@@ -752,7 +752,8 @@ Tests each PR must add, beyond its own:
 
 - Until PR 4, a call needs both peers on one replica. The bus carries signalling, but seats are
   local.
-- A stale allowance can let the pool be overshot by other apps' growth for up to 15 minutes.
+- A stale allowance can let the pool be overshot, by at most its unused headroom, for up to
+  24 hours while KyIdentity is down.
 - Retained object versions continue to consume the org pool until explicitly removed; there is
   no automatic pruning at launch, except that on hosted cells a version's charge ends once the
   bucket's 35-day lifecycle has removed it (9.4).

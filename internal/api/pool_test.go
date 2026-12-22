@@ -24,7 +24,7 @@ import (
 type fakePool struct {
 	mu          sync.Mutex
 	headroom    int64
-	answer      string // "" (ok), "stale", "unknown_org", "down", "wrong_seq"
+	answer      string // "" (ok), "stale", "unknown_org", "wrong_seq", "omitted", "down", "refused", "garbled"
 	staleSeq    int64
 	staleOrg    string // with answer "", only this org's report answers stale
 	reports     []map[string]any
@@ -57,6 +57,14 @@ func (f *fakePool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
+	if f.answer == "refused" {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	if f.answer == "garbled" {
+		_, _ = w.Write([]byte("<html>maintenance</html>"))
+		return
+	}
 	var results []map[string]any
 	for _, rep := range body.Reports {
 		f.reports = append(f.reports, rep)
@@ -66,6 +74,7 @@ func (f *fakePool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			answer = "stale"
 		}
 		switch answer {
+		case "omitted":
 		case "stale":
 			results = append(results, map[string]any{"org_id": rep["org_id"], "result": "stale", "seq": f.staleSeq, "ceiling_bytes": used + f.headroom, "ttl_seconds": 900})
 		case "unknown_org":

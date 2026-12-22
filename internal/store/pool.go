@@ -6,18 +6,31 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"time"
 )
 
 // The org storage pool (multi mode). KyIdentity holds each org's pool across every app; this
 // app reports the bytes it stores per org and receives a grant: a ceiling it may fill until the
-// grant expires. Writes that add bytes check it under the tenant's quota lock; writes that free
+// grant expires, or, while KyIdentity gives no answer, for poolOutageGrace after the report that
+// got the grant. Writes that add bytes check it under the tenant's quota lock; writes that free
 // bytes never do.
 
-// poolCeilingTx returns tenantID's unexpired ceiling, or ErrPoolUnavailable.
+const (
+	poolOutageGrace = 24 * time.Hour
+	// poolClockSlack: an answer further in the future than this was stamped before the database
+	// clock was set back (or a failover) and counts as missing, or it would stretch the grace.
+	poolClockSlack = 5 * time.Minute
+)
+
+// poolCeilingTx returns tenantID's usable ceiling, or ErrPoolUnavailable.
 func (c *chatStore) poolCeilingTx(ctx context.Context, tx *sql.Tx, tenantID string, nowMs int64) (int64, error) {
 	var ceiling, expires sql.NullInt64
-	err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT pool_ceiling_bytes, pool_expires_at FROM tenants WHERE id = ?`), tenantID).Scan(&ceiling, &expires)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && (!ceiling.Valid || !expires.Valid || expires.Int64 <= nowMs) {
+	var grace bool
+	now := c.store.dbNowMillis()
+	err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT pool_ceiling_bytes, pool_expires_at,
+	pool_answered_at IS NOT NULL AND pool_answered_at > `+now+` - ? AND pool_answered_at <= `+now+` + ?
+FROM tenants WHERE id = ?`), poolOutageGrace.Milliseconds(), poolClockSlack.Milliseconds(), tenantID).Scan(&ceiling, &expires, &grace)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && (!ceiling.Valid || !grace && (!expires.Valid || expires.Int64 <= nowMs)) {
 		return 0, ErrPoolUnavailable
 	}
 	return ceiling.Int64, err
@@ -124,7 +137,11 @@ func (c *chatStore) NextPoolReports(ctx context.Context, tenantIDs []string) (nu
 		args[i] = id
 	}
 	in := sqlList(len(ids))
-	rows, err := tx.QueryContext(ctx, c.store.rebind(`UPDATE tenants SET pool_seq = CASE WHEN pool_required_seq = 0 THEN pool_seq + 1 ELSE pool_seq END WHERE id IN (`+in+`) RETURNING id, pool_seq, pool_required_seq`), args...)
+	// An answer stamped in the future is dropped here, once a minute in an outage, so it does not
+	// count again when the clock gets there.
+	rows, err := tx.QueryContext(ctx, c.store.rebind(`UPDATE tenants SET pool_seq = CASE WHEN pool_required_seq = 0 THEN pool_seq + 1 ELSE pool_seq END,
+	pool_answered_at = CASE WHEN pool_answered_at <= `+c.store.dbNowMillis()+` + ? THEN pool_answered_at END
+WHERE id IN (`+in+`) RETURNING id, pool_seq, pool_required_seq`), append([]any{poolClockSlack.Milliseconds()}, args...)...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -169,10 +186,12 @@ func (c *chatStore) NextPoolReports(ctx context.Context, tenantIDs []string) (nu
 	return numbered, skipped, tx.Commit()
 }
 
-// PoolGrant is KyIdentity's grant for one org's report with sequence Seq.
+// PoolGrant is KyIdentity's grant for one org's report with sequence Seq, sent at SentAt (zero:
+// no outage grace).
 type PoolGrant struct {
 	TenantID                                      string
 	Seq, ReportedBytes, CeilingBytes, ExpiresAtMs int64
+	SentAt                                        time.Time
 }
 
 // SetPoolGrant stores KyIdentity's grant for the report with seq (SetPoolGrants), or answers
@@ -214,18 +233,23 @@ func (c *chatStore) SetPoolGrants(ctx context.Context, grants []PoolGrant) (busy
 		}
 	}
 	rows := make([]string, 0, len(grants))
-	args := make([]any, 0, 5*len(grants))
+	args := make([]any, 0, 6*len(grants))
 	for _, g := range grants {
 		if slices.Contains(busy, g.TenantID) {
 			continue
 		}
-		rows = append(rows, `(CAST(? AS TEXT), CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT))`)
-		args = append(args, g.TenantID, g.Seq, g.ReportedBytes, g.CeilingBytes, g.ExpiresAtMs)
+		var age any // since the report was sent, by this replica's elapsed time; the database dates it back
+		if !g.SentAt.IsZero() {
+			age = time.Since(g.SentAt).Milliseconds()
+		}
+		rows = append(rows, `(CAST(? AS TEXT), CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT))`)
+		args = append(args, g.TenantID, g.Seq, g.ReportedBytes, g.CeilingBytes, g.ExpiresAtMs, age)
 	}
 	if len(rows) == 0 {
 		return busy, nil
 	}
-	if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE tenants SET pool_reported_bytes = v.column3, pool_ceiling_bytes = v.column4, pool_expires_at = v.column5
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE tenants SET pool_reported_bytes = v.column3, pool_ceiling_bytes = v.column4, pool_expires_at = v.column5,
+	pool_answered_at = `+c.store.dbNowMillis()+` - v.column6
 FROM (VALUES `+strings.Join(rows, ",")+`) AS v
 WHERE tenants.id = v.column1 AND tenants.pool_seq = v.column2 AND tenants.pool_required_seq = 0`), args...); err != nil {
 		return nil, err
@@ -267,6 +291,42 @@ func (c *chatStore) lockFreeTenantsTx(ctx context.Context, tx *sql.Tx, ids []str
 	return free, busy, err
 }
 
+// EndPoolOutageGrace records that KyIdentity answered these orgs' reports without a usable grant:
+// that is no outage, so their last grant counts only until it expires. An org whose row another
+// transaction holds is skipped: ErrPoolUnavailable, and the answer to its next report ends it.
+func (c *chatStore) EndPoolOutageGrace(ctx context.Context, tenantIDs []string) error {
+	if len(tenantIDs) == 0 {
+		return nil
+	}
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	ids, busy := tenantIDs, []string(nil)
+	if c.store.driver == "postgres" {
+		if ids, busy, err = c.lockFreeTenantsTx(ctx, tx, ids); err != nil {
+			return err
+		}
+	}
+	if len(ids) > 0 {
+		args := make([]any, len(ids))
+		for i, id := range ids {
+			args[i] = id
+		}
+		if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE tenants SET pool_answered_at = NULL WHERE id IN (`+sqlList(len(ids))+`)`), args...); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if len(busy) > 0 {
+		return ErrPoolUnavailable
+	}
+	return nil
+}
+
 // RecordStalePoolReport fences growth after sequence rewind without following the newer writer.
 // On PostgreSQL it answers ErrPoolUnavailable at once while another transaction holds the org's row.
 func (c *chatStore) RecordStalePoolReport(ctx context.Context, tenantID string, sentSeq, heldSeq int64) error {
@@ -278,7 +338,7 @@ func (c *chatStore) RecordStalePoolReport(ctx context.Context, tenantID string, 
 	if c.store.driver == "postgres" {
 		lock = ` FOR NO KEY UPDATE SKIP LOCKED` // as lockFreeTenantsTx: a foreign-key check does not count
 	}
-	res, err := c.store.db.ExecContext(ctx, c.store.rebind(`UPDATE tenants SET pool_required_seq = ?, pool_ceiling_bytes = NULL, pool_expires_at = NULL WHERE id IN (SELECT id`+fenced+lock+`)`), heldSeq, tenantID, sentSeq)
+	res, err := c.store.db.ExecContext(ctx, c.store.rebind(`UPDATE tenants SET pool_required_seq = ?, pool_ceiling_bytes = NULL, pool_expires_at = NULL, pool_answered_at = NULL WHERE id IN (SELECT id`+fenced+lock+`)`), heldSeq, tenantID, sentSeq)
 	if err != nil {
 		return err
 	}

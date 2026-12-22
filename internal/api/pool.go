@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/config"
+	"github.com/Busnes-app/ky_server_base/internal/sso"
 	"github.com/Busnes-app/ky_server_base/internal/store"
 	"github.com/google/uuid"
 )
@@ -119,8 +120,8 @@ type heldPoolGrant struct {
 // held grant void, and lose it if that report fails, so until it is stored the org is not
 // reported again: here because it stays listed until the write succeeded, on other replicas
 // because its report lease is kept and renewed (StoreHeldPoolGrants). If this replica stops or
-// cannot renew, the lease ends by itself; the org's old grant then lasts at most maxPoolTTL from
-// when it was given.
+// cannot renew, the lease ends by itself and another replica reports the org. Only if KyIdentity
+// gives no answer from then on does the org's old grant go on counting, for the outage grace.
 type heldPoolGrants struct {
 	mu     sync.Mutex
 	grants map[string]heldPoolGrant
@@ -354,32 +355,40 @@ func (s *Server) reportPoolBatch(ctx context.Context, batch []store.PoolUsage, w
 	}
 	sentAt := time.Now() // KyIdentity requires the grant's lifetime to start here.
 	results, err := s.postPoolReports(ctx, reports)
+	if sso.SuiteRefused(err) {
+		orgs := make([]string, len(reports))
+		for i, rep := range reports {
+			orgs[i] = rep.OrgID
+		}
+		return errors.Join(err, chat.EndPoolOutageGrace(ctx, orgs))
+	}
 	if err != nil {
-		return err
+		return err // no answer: the last grants count through the outage (store.poolCeilingTx)
 	}
 	var grants []store.PoolGrant
+	var ungranted []string // answered, but without a grant this app can use
 	type staleReport struct {
 		orgID         string
 		sent, current int64
 	}
 	var stale []staleReport
 	for _, rep := range reports {
-		r, ok := results[rep.OrgID]
-		if !ok {
-			continue
-		}
+		r := results[rep.OrgID]
 		switch r.Result {
 		case "ok":
 			ttl := time.Duration(r.TTLSeconds) * time.Second
 			if r.Seq != rep.Seq || r.CeilingBytes < 0 || ttl <= 0 || ttl > maxPoolTTL {
-				continue // not an answer to this report
+				ungranted = append(ungranted, rep.OrgID) // not an answer to this report
+				continue
 			}
-			grants = append(grants, store.PoolGrant{TenantID: rep.OrgID, Seq: rep.Seq, ReportedBytes: rep.UsedBytes, CeilingBytes: r.CeilingBytes, ExpiresAtMs: sentAt.Add(ttl).UnixMilli()})
+			grants = append(grants, store.PoolGrant{TenantID: rep.OrgID, Seq: rep.Seq, ReportedBytes: rep.UsedBytes, CeilingBytes: r.CeilingBytes, ExpiresAtMs: sentAt.Add(ttl).UnixMilli(), SentAt: sentAt})
 		case "stale":
 			stale = append(stale, staleReport{rep.OrgID, rep.Seq, r.Seq})
 		case "unknown_org":
 			// Not a pool member KyIdentity knows: nothing may be added until it is.
-			grants = append(grants, store.PoolGrant{TenantID: rep.OrgID, Seq: rep.Seq, ReportedBytes: rep.UsedBytes, ExpiresAtMs: sentAt.Add(15 * time.Minute).UnixMilli()})
+			grants = append(grants, store.PoolGrant{TenantID: rep.OrgID, Seq: rep.Seq, ReportedBytes: rep.UsedBytes, ExpiresAtMs: sentAt.Add(15 * time.Minute).UnixMilli(), SentAt: sentAt})
+		default:
+			ungranted = append(ungranted, rep.OrgID)
 		}
 	}
 	busy, err := chat.SetPoolGrants(ctx, grants)
@@ -390,6 +399,9 @@ func (s *Server) reportPoolBatch(ctx context.Context, batch []store.PoolUsage, w
 	if len(busy) > 0 {
 		s.poolHeld.keep(slices.DeleteFunc(grants, func(g store.PoolGrant) bool { return !slices.Contains(busy, g.TenantID) }), holder)
 		blocked = append(blocked, store.ErrPoolUnavailable)
+	}
+	if err := chat.EndPoolOutageGrace(ctx, ungranted); err != nil {
+		blocked = append(blocked, err)
 	}
 	// After the grants: each takes a statement of its own.
 	for _, r := range stale {

@@ -277,7 +277,7 @@ func ceilings(t *testing.T, st store.Store) map[string]int64 {
 }
 
 // Held grants are stored in batches of at most 500 orgs: PostgreSQL takes 65,535 parameters per
-// statement, five per grant.
+// statement, six per grant.
 func TestPoolHeldGrantsAreStoredInBatches(t *testing.T) {
 	t.Parallel()
 	a, st, _, fail, seen, orgs := newHeldBatch(t, testdb.Config(t))

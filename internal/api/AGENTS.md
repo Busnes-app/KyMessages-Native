@@ -193,7 +193,12 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   again. The synchronous refresh and periodic reporter share bounded per-org database
   leases through the entire sequence/snapshot, remote exchange and grant application, so
   concurrent cold uploads cannot discard their only grant. Only synchronous single-org refresh waits for contention; periodic batches skip busy orgs and retry them next tick while renewing other orgs and continuing later batches. Different orgs remain independent;
-  expiration, wrong-sequence replies and stale-restore fences still fail closed. Refusals: `413 {"code":"org_storage_full"}`, `503 {"code":"pool_unavailable"}`, never
+  stale-restore fences fail closed. While KyIdentity gives no answer (network error, timeout, 408,
+  429, 5xx, not JSON) uploads go on up to the last ceiling for 24 hours after the last report that
+  got a grant (`TestPoolUploadsGoOnForADayWithoutKyIdentity`). An answer without a usable grant
+  (`sso.SuiteRefused`, the org missing, a wrong sequence) leaves the last grant its own lifetime
+  only (`maxPoolTTL`, 15 minutes); `unknown_org` is a ceiling of 0 at once
+  (`TestPoolRefusalIsNotAnOutage`). Refusals: `413 {"code":"org_storage_full"}`, `503 {"code":"pool_unavailable"}`, never
   naming another app. Deletes, reads, text and calls never check the pool. `RefreshPool` is the
   leased `pool_report` job (every minute): absolute totals for each org whose usage changed, has
   used half its grant, or whose grant is missing or under 10 minutes from expiry. Each batch of
@@ -204,8 +209,8 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   5-second limit (`TestPoolReportScalesToAThousandOrgs`). One org's failure costs only its own
   report: stale fences are written after the batch's grants are stored, one that cannot be is reported, and a failed batch does not stop the next (`TestPoolBatchKeepsOtherGrantsWhenAStaleFenceFails`).
   No step waits for a row of one org in a batch: an org whose `tenants` or `job_leases` row another
-  transaction holds is skipped, for its lease, report number, grant and stale fence, and holds up no
-  other (`TestPoolStuckOrgHoldsUpNoOther`, `TestPoolLockedLeaseHoldsUpNoOther`). Keep it so for any
+  transaction holds is skipped, for its lease, report number, grant, stale fence and the end of its
+  outage grace, and holds up no other (`TestPoolStuckOrgHoldsUpNoOther`, `TestPoolLockedLeaseHoldsUpNoOther`). Keep it so for any
   step added. Grants whose write failed or was
   skipped are held in memory (`heldPoolGrants`) until it succeeded. Every replica retries its own every 10 s
   (`StoreHeldPoolGrants`, loop `pool_grants`, 500 orgs per statement whichever reports they came
@@ -217,9 +222,11 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   (`TestPoolHeldGrantKeepsOtherReplicasFromReporting`,
   `TestPoolHeldGrantSurvivesAnUploadDuringItsRetry`). A lower ceiling therefore
   applies as soon as it arrives, or, after a failed write, about 10 s later as a rule. If the
-  replica stops or cannot renew the lease, another replica may report the org after 30 s; the old
-  ceiling then lasts until that report is answered, at most its own lifetime (`maxPoolTTL`, 15
-  minutes) (`TestPoolHeldGrantIsStoredFirst`).
+  replica stops or cannot renew the lease, another replica may report the org after 30 s and gets
+  the lower ceiling again (`TestPoolUnstoredCeilingOfALostReplicaIsAskedForAgain`). Accepted limit:
+  if the write failed, the replica is gone and KyIdentity gives no answer from then on, the old
+  ceiling counts for the rest of the 24 hours (`TestPoolHeldGrantIsStoredFirst`,
+  `TestPoolLowerCeilingOutlivesItsReplica`).
 - KyCalendar meetings (contract B & L, KyCalendar `docs/SUITE-INTEGRATIONS.md`): `PUT`/`DELETE /api/meetings/{id}` go through `verifySuite` on the `kycalendar` pair with event types `kycalendar.meeting.put`/`.close`, then strict `decodeSuiteBody`. The body's `id` must equal the path's (the path is unsigned), else 400 `bad_body`. The PUT organizer is `sub` + `issuer` resolved by `suiteUser` (404 `no_user` otherwise; it is always a member); `member_subs` resolve the same way under that issuer and org, and misses come back in `skipped_subs` (`meeting_contract_test.go`, which signs KyCalendar's own request bytes). External meeting guests are gated by `tenants.allow_meeting_guests` (default off for every org/install; configured per-org in multi mode via `GET`/`PUT /api/admin/media-policy` with optional `org_id`, or per-install in single mode, audited `admin.meeting_guests`). While off, a PUT with non-empty `guests` (audited `meeting.refused`), `POST /api/v1/meetings`, `POST /api/v1/rooms/{id}/meeting/guest-link`, and `POST /api/v1/rooms/{id}/lobby/{gid}/admit` answer 422 `guests_off`, while member-only PUTs succeed. Turning the switch off permanently revokes all active guest invite links for that org/install, deletes guest lobby sessions, closes live guest WebSockets across replicas, and removes guest call seats. SFU calls with guests rotate to a fresh media epoch and migrate surviving members. If single-mode replacement setup fails, immediately attempt to delete the original LiveKit room even if members lose media temporarily. Retain the replacement epoch and `pending_call_evictions` entry for retry, return `503`, and block re-enabling guests until cleanup completes.
 - `lookupGuestToken`, `Hub.SetGuestCheck`, `CallManager.Join`, and `ReconcileTenants` also enforce `allow_meeting_guests` fail-closed, and `StartupDrainCallEvictions` synchronously drains all queued `pending_call_evictions` batches before HTTP readiness (`meeting_guest_switch_test.go`).
 - Guest checks compare the session's tenant, meeting and guest key with the link's. Each org has its own meeting ID space (`meetings` keyed by `(tenant_id, id)`), so a `PUT /api/meetings/{id}` for an ID another org holds creates the caller's own meeting (`TestTwoOrgsShareAMeetingIDButNothingElse`). `GET /api/meet/{token}/messages` clamps `after_seq` to `AdmittedAfterSeq` captured on lobby admission so guests cannot read pre-admission room history, and a guest WebSocket drops every `message.*` and `reaction.set` event at or below that floor (a reaction's message seq is looked up; unknown hides it). Instant (`POST /api/v1/meetings`) and channel (`POST /api/v1/rooms/{id}/meeting/guest-link`) guest links enforce per-user rate limits, full random guest keys, bounded 24-hour default windows, active guest-link caps (`maxMeetingGuests`), and at most one ad-hoc guest meeting room per channel. Authenticated room moderators or meeting organizers can list (`GET /api/v1/rooms/{id}/meeting/guest-links`, without token material), revoke one (`DELETE /api/v1/rooms/{id}/meeting/guest-links/{key}`), revoke all (`DELETE /api/v1/rooms/{id}/meeting/guest-link`), or close (`POST /api/v1/rooms/{id}/meeting/close`) a room's meeting, evicting live guest sessions and returning 404 for revoked tokens.

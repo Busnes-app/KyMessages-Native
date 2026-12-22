@@ -92,12 +92,30 @@ func (k *KyIdentityClient) SuiteRequest(ctx context.Context, method, path string
 		return fmt.Errorf("sso: suite %s: answer exceeds %d bytes", path, limit)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("sso: suite %s: status %d", path, resp.StatusCode)
+		return &suiteStatusError{path, resp.StatusCode}
 	}
 	if err := json.Unmarshal(raw, out); err != nil {
 		return fmt.Errorf("sso: suite %s: %w", path, err)
 	}
 	return nil
+}
+
+// suiteStatusError is a suite call answered with another status than 200.
+type suiteStatusError struct {
+	path   string
+	status int
+}
+
+func (e *suiteStatusError) Error() string {
+	return fmt.Sprintf("sso: suite %s: status %d", e.path, e.status)
+}
+
+// SuiteRefused reports whether err is KyIdentity's own refusal of a suite call. A network error,
+// a timeout, 408, 429, 5xx and an answer that is not the expected JSON are not: KyIdentity could
+// not answer.
+func SuiteRefused(err error) bool {
+	var e *suiteStatusError
+	return errors.As(err, &e) && e.status < 500 && e.status != http.StatusRequestTimeout && e.status != http.StatusTooManyRequests
 }
 
 func isLoopback(host string) bool {
