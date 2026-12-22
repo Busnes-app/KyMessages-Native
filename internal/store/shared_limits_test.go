@@ -38,7 +38,7 @@ func TestSharedAttemptWindow(t *testing.T) {
 	if n, err := st.BumpAttempt(ctx, "short", time.Minute); err != nil || n != 1 {
 		t.Fatalf("bump after expiry: %d %v", n, err)
 	}
-	if err := st.PruneShared(ctx); err != nil {
+	if err := st.PruneShared(ctx, false); err != nil {
 		t.Fatal(err)
 	}
 	if n, _, _ := st.AttemptState(ctx, "login:192.0.2.1"); n != 3 {
@@ -60,7 +60,7 @@ func TestSpendPoWOnce(t *testing.T) {
 	if ok, _ := st.SpendPoW(ctx, "sig-2", time.Now().Add(-time.Minute).Unix()); !ok {
 		t.Fatal("other signature")
 	}
-	if err := st.PruneShared(ctx); err != nil {
+	if err := st.PruneShared(ctx, false); err != nil {
 		t.Fatal(err)
 	}
 	if ok, _ := st.SpendPoW(ctx, "sig-1", exp); ok {

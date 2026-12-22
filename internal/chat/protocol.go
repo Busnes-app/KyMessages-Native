@@ -1,6 +1,20 @@
 package chat
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"errors"
+)
+
+// ErrUnavailable from a session check means the server cannot decide right now whether the
+// session may be served (multi mode: the org directory is out of date). The sweep closes the
+// socket with EventUnavailable, never EventAuthRevoked.
+var ErrUnavailable = errors.New("chat: service temporarily unavailable")
+
+// CloseReasonUnavailable is the close reason sent with StatusTryAgainLater, and only then,
+// when the server cannot decide whether the session may be served. Clients read only this
+// reason (or EventUnavailable) as "temporarily unavailable": 1013 also closes overloaded and
+// slow sockets, which reconnect and keep their calls.
+const CloseReasonUnavailable = "unavailable"
 
 // Wire event types shared across the event bus and WebSocket clients.
 const (
@@ -16,6 +30,10 @@ const (
 	EventTyping        = "typing"
 	EventReadSync      = "read.sync"
 	EventAuthRevoked   = "auth.revoked"
+	// EventUnavailable precedes a close (StatusTryAgainLater) when the server cannot decide
+	// whether the session may still be served. It is no sign-out: the client keeps its session
+	// and device and reconnects.
+	EventUnavailable = "unavailable"
 	// EventToDevice tells a user's sockets that end-to-end encryption mail is waiting.
 	EventToDevice = "to_device"
 	// EventTenantRevoked travels only on the bus: every pod drops that tenant's guests.

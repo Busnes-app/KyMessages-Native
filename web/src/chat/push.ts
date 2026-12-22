@@ -147,6 +147,17 @@ export async function browserPushEndpoint(): Promise<string> {
   }
 }
 
+/** Closes the notifications this app is showing (best-effort; none are sent while it is unavailable). */
+export async function closeShownNotifications(): Promise<void> {
+  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+  try {
+    const reg = await navigator.serviceWorker.getRegistration('/');
+    for (const n of (await reg?.getNotifications()) ?? []) n.close();
+  } catch {
+    // Nothing to close, or no access: notifications are only previews of what the page hides.
+  }
+}
+
 /** Unsubscribes this browser only; the server record goes with sign-out. */
 export async function unsubscribeBrowserPush(): Promise<void> {
   if (!isBrowserPushSupported()) return;

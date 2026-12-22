@@ -637,13 +637,27 @@ export interface ChatSocketHandlers {
   onStatus: (status: WsStatus) => void;
   onEvent: (event: WsServerEvent) => void;
   onReconnect: () => void;
+  /** The server closed the socket as a policy violation (1008): for a guest, its session ended. */
+  onPolicyClose?: () => void;
 }
+
+/** The server's close code for a session it cannot serve right now (RFC 6455 1013). */
+const CLOSE_TRY_AGAIN_LATER = 1013;
+/** The close reason that, with 1013, means unavailable. 1013 alone also closes overloaded and
+ * slow sockets, which only reconnect: their calls and views stay. */
+const CLOSE_REASON_UNAVAILABLE = 'unavailable';
+/** The server's close code for a session that may no longer be served (RFC 6455 1008). */
+const CLOSE_POLICY_VIOLATION = 1008;
 
 /** Single multiplexed WebSocket connection to /api/v1/ws (or confined /api/meet/{token}/ws) with bounded exponential backoff. */
 export class ChatSocket {
   private ws: WebSocket | null = null;
   private closed = false;
   private revoked = false;
+  // The server said it cannot serve this session for now (close code 1013 with the reason
+  // "unavailable"; an `unavailable` event before it is only a hint and may be lost): the status
+  // stays 'unavailable' through the reconnect attempts until a socket is live again.
+  private unavailable = false;
   private attempt = 0;
   private hasConnectedOnce = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -664,7 +678,7 @@ export class ChatSocket {
       return;
     }
 
-    this.handlers.onStatus(this.hasConnectedOnce ? 'reconnecting' : 'connecting');
+    this.handlers.onStatus(this.unavailable ? 'unavailable' : this.hasConnectedOnce ? 'reconnecting' : 'connecting');
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const url = `${proto}//${window.location.host}${this.wsPath}`;
 
@@ -685,6 +699,7 @@ export class ChatSocket {
       const isReconnect = this.hasConnectedOnce;
       this.hasConnectedOnce = true;
       this.attempt = 0;
+      this.unavailable = false;
       this.handlers.onStatus('live');
       this.startPing();
       if (isReconnect) {
@@ -705,6 +720,9 @@ export class ChatSocket {
       if (ev.kind === 'auth.revoked') {
         this.revoked = true;
         this.handlers.onStatus('revoked');
+      } else if (ev.kind === 'unavailable') {
+        this.unavailable = true;
+        this.handlers.onStatus('unavailable');
       }
       this.inbound = this.inbound
         .then(async () => {
@@ -722,12 +740,14 @@ export class ChatSocket {
       // Close event handles reconnect scheduling.
     };
 
-    socket.onclose = () => {
+    socket.onclose = (ev?: CloseEvent) => {
       this.stopPing();
       if (this.ws === socket) {
         this.ws = null;
       }
       if (this.closed || this.revoked) return;
+      if (ev?.code === CLOSE_TRY_AGAIN_LATER && ev.reason === CLOSE_REASON_UNAVAILABLE) this.unavailable = true;
+      if (ev?.code === CLOSE_POLICY_VIOLATION) this.handlers.onPolicyClose?.();
       this.scheduleReconnect();
     };
   }
@@ -836,14 +856,14 @@ export class ChatSocket {
 
   private scheduleReconnect(): void {
     if (this.closed || this.revoked) return;
-    this.handlers.onStatus('reconnecting');
+    this.handlers.onStatus(this.unavailable ? 'unavailable' : 'reconnecting');
+    // Half the backoff is random, so the sockets one outage closed together come back spread out.
     const baseMs = Math.min(1000 * 2 ** this.attempt, 15000);
-    const jitter = Math.floor(Math.random() * 400);
     this.attempt = Math.min(this.attempt + 1, 6);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.connect();
-    }, baseMs + jitter);
+    }, baseMs / 2 + Math.floor(Math.random() * (baseMs / 2)));
   }
 }
 
