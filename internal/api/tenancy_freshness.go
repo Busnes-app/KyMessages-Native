@@ -3,12 +3,14 @@ package api
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/Busnes-app/ky_server_base/internal/chat"
 	"github.com/Busnes-app/ky_server_base/internal/sso"
 	"github.com/Busnes-app/ky_server_base/internal/store"
 )
@@ -19,6 +21,10 @@ import (
 // unreachable, or every sync failing), stored org admission is too old to trust: a suspension,
 // deletion or erasure KyIdentity made since could be missing. Tenant traffic then fails closed
 // (503 tenancy_stale) until a sync succeeds.
+
+// errTenancyStale is isTenantActive's answer while stale: undecided, never "inactive", so a
+// live socket closes as unavailable and its client keeps its session and device.
+var errTenancyStale = fmt.Errorf("organization directory out of date: %w", chat.ErrUnavailable)
 
 const (
 	// tenancyFreshnessEvery is how often the shared sync age is re-read; between reads a

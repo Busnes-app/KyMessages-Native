@@ -312,6 +312,51 @@ describe('Native Chat page', () => {
     await waitFor(() => expect(onAuthRevoked).toHaveBeenCalledTimes(1));
   });
 
+  // The server closes the socket as "unavailable" when it cannot decide whether the session may
+  // be served (an organization directory gone stale): the page hides the content but is not
+  // signed out, keeps its device, reconnects, and shows everything again once the socket is live.
+  it('hides the content on an unavailable socket without signing out, and comes back on reconnect', async () => {
+    const onAuthRevoked = vi.fn();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === '/api/v1/bootstrap') {
+          return json({
+            user: { id: 'u_alice', username: 'alice', display_name: 'Alice', role: 'user' },
+            tenant: { id: 'org_a', slug: 'org-a', display_name: 'Org A', plan: 'hosted' },
+            rooms: [{ id: 'rm_gen', tenant_id: 'org_a', kind: 'channel', name: 'general', topic: '', is_private: false, last_seq: 1,
+              created_by: 'u_alice', created_at: 1_700_000_000_000, role: 'owner', last_read_seq: 1, unread_count: 0, notify_mode: 'all' }],
+          });
+        }
+        if (url === '/api/v1/users') return json({ users: [{ id: 'u_alice', username: 'alice', display_name: 'Alice' }] });
+        if (url.startsWith('/api/v1/rooms/rm_gen/messages')) {
+          return json({ messages: [{ id: 'msg_1', tenant_id: 'org_a', room_id: 'rm_gen', seq: 1, sender_id: 'u_alice', sender_name: 'Alice',
+            encoding: 'plain_v1', body: 'Still here after the outage', created_at: 1_700_000_000_000, reactions: [] }], has_more: false });
+        }
+        return json({});
+      }),
+    );
+    render(<Chat onAuthRevoked={onAuthRevoked} />);
+    expect(await screen.findByText('Still here after the outage')).toBeTruthy();
+    await waitFor(() => expect(FakeWebSocket.instances.length).toBe(1));
+    const first = FakeWebSocket.instances[0];
+
+    act(() => {
+      first.emit({ t: 'unavailable' });
+      first.close();
+    });
+    expect(await screen.findByText(/temporarily unavailable/)).toBeTruthy();
+    expect(screen.queryByText('Still here after the outage')).toBeNull();
+    expect(onAuthRevoked).not.toHaveBeenCalled();
+
+    // The socket reconnects by itself (here the server serves again): the content is back.
+    await waitFor(() => expect(FakeWebSocket.instances.length).toBe(2), { timeout: 3000 });
+    expect(await screen.findByText('Still here after the outage')).toBeTruthy();
+    expect(screen.queryByText(/temporarily unavailable/)).toBeNull();
+    expect(onAuthRevoked).not.toHaveBeenCalled();
+  });
+
   it('offers one-click #general creation when workspace has no rooms yet', async () => {
     let created = false;
     vi.stubGlobal(

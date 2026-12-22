@@ -644,6 +644,9 @@ export class ChatSocket {
   private ws: WebSocket | null = null;
   private closed = false;
   private revoked = false;
+  // The server said it cannot serve this session for now: the status stays 'unavailable' through
+  // the reconnect attempts until a socket is live again.
+  private unavailable = false;
   private attempt = 0;
   private hasConnectedOnce = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -664,7 +667,7 @@ export class ChatSocket {
       return;
     }
 
-    this.handlers.onStatus(this.hasConnectedOnce ? 'reconnecting' : 'connecting');
+    this.handlers.onStatus(this.unavailable ? 'unavailable' : this.hasConnectedOnce ? 'reconnecting' : 'connecting');
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const url = `${proto}//${window.location.host}${this.wsPath}`;
 
@@ -685,6 +688,7 @@ export class ChatSocket {
       const isReconnect = this.hasConnectedOnce;
       this.hasConnectedOnce = true;
       this.attempt = 0;
+      this.unavailable = false;
       this.handlers.onStatus('live');
       this.startPing();
       if (isReconnect) {
@@ -705,6 +709,9 @@ export class ChatSocket {
       if (ev.kind === 'auth.revoked') {
         this.revoked = true;
         this.handlers.onStatus('revoked');
+      } else if (ev.kind === 'unavailable') {
+        this.unavailable = true;
+        this.handlers.onStatus('unavailable');
       }
       this.inbound = this.inbound
         .then(async () => {
@@ -836,7 +843,7 @@ export class ChatSocket {
 
   private scheduleReconnect(): void {
     if (this.closed || this.revoked) return;
-    this.handlers.onStatus('reconnecting');
+    this.handlers.onStatus(this.unavailable ? 'unavailable' : 'reconnecting');
     const baseMs = Math.min(1000 * 2 ** this.attempt, 15000);
     const jitter = Math.floor(Math.random() * 400);
     this.attempt = Math.min(this.attempt + 1, 6);

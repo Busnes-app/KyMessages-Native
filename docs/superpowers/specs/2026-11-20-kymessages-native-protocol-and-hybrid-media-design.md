@@ -284,7 +284,7 @@ One persistent WebSocket connection per client tab/device (using `coder/websocke
 ```
 
 **Event types:**
-- **Server → Client:** `hello` (heartbeat interval + server epoch), `msg.new`, `msg.edit`, `msg.del`, `msg.react`, `room.update`, `room.member`, `read.sync`, `typing`, `presence`, `call.state`, `call.signal` (SDP/ICE/E2EE key exchange), `call.migrate`, `lobby.knock`, `lobby.admitted`, `lobby.denied`, `auth.revoked`.
+- **Server → Client:** `hello` (heartbeat interval + server epoch), `msg.new`, `msg.edit`, `msg.del`, `msg.react`, `room.update`, `room.member`, `read.sync`, `typing`, `presence`, `call.state`, `call.signal` (SDP/ICE/E2EE key exchange), `call.migrate`, `lobby.knock`, `lobby.admitted`, `lobby.denied`, `auth.revoked` (a definite sign-out), `unavailable` (followed by close code 1013: the server cannot decide for now whether the session may be served; no sign-out, the client reconnects).
 - **Client → Server:** `ping`, `typing`, `call.signal` (addressed to specific `to_peer_id`), `call.migrated` (ack after LiveKit handover), `call.ice_failed`, `lobby.decision` (`admit` | `deny`).
 
 **Reconnect catch-up:** On reconnect, the client sends `GET /api/v1/bootstrap` (or per-open-room `GET /messages?after=<last_seen_seq>`). Because `seq` is strictly monotonic per room, missed-event recovery is a single indexed range scan with zero missed gaps and no server-side sync cursors to store.

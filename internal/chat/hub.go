@@ -1824,7 +1824,7 @@ func (h *Hub) sweepSessions(ctx context.Context) {
 		}
 	}
 
-	var revokedFrame []byte
+	var revokedFrame, unavailableFrame []byte
 	for k, cs := range members {
 		if ctx.Err() != nil {
 			return
@@ -1838,6 +1838,18 @@ func (h *Hub) sweepSessions(ctx context.Context) {
 		vctx, vcancel := context.WithTimeout(ctx, clientWriteTimeout)
 		valid, err := h.sessionValid(vctx, k.userID, k.sessionHash)
 		vcancel()
+		// Access that cannot be decided is refused without a sign-out: the client keeps its
+		// device and reconnects once the server can answer.
+		if errors.Is(err, ErrUnavailable) {
+			if unavailableFrame == nil {
+				unavailableFrame, _ = json.Marshal(Event{Type: EventUnavailable})
+			}
+			for _, c := range cs {
+				c.tryEnqueue(unavailableFrame)
+				c.kick(websocket.StatusTryAgainLater, "unavailable")
+			}
+			continue
+		}
 		// A store outage must not sign everyone out: only a definite answer revokes.
 		if err == nil && !valid {
 			if revokedFrame == nil {

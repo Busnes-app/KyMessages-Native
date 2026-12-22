@@ -128,7 +128,9 @@ func (s *Server) isTenantActive(ctx context.Context, tenantID string) (bool, err
 		return true, nil
 	}
 	if s.tenancyStale(ctx) {
-		return false, nil // live sockets close, pushes stop (tenancy_freshness.go)
+		// Not a definite answer: live sockets close as unavailable (not signed out), pushes stop
+		// (tenancy_freshness.go).
+		return false, errTenancyStale
 	}
 	return tenantActive(ctx, s.store, tenantID)
 }

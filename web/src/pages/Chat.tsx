@@ -858,6 +858,8 @@ export const Chat: React.FC<ChatProps> = ({
           setBannerError('Your session has been revoked. Please sign in again.');
           onAuthRevokedRef.current?.();
           return;
+        case 'unavailable':
+          return; // the socket's status hides the content until it is live again
         case 'to_device':
           receiveRoomKeys();
           return;
@@ -2126,6 +2128,20 @@ export const Chat: React.FC<ChatProps> = ({
         <p style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem' }}>
           <Loader2 size={15} className="ky-spin" aria-hidden="true" />
           <span>Connecting to {title}…</span>
+        </p>
+      </div>
+    );
+  }
+
+  // The server cannot serve this session for now (its organization directory is out of date):
+  // nothing is shown, the session and this browser's keys stay, and the socket reconnects.
+  if (wsStatus === 'unavailable') {
+    return (
+      <div className="chat-empty-stage" style={{ height: '100dvh' }} role="status">
+        <img src="/app-icon.png" width={36} height={36} alt="" />
+        <p style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem' }}>
+          <Loader2 size={15} className="ky-spin" aria-hidden="true" />
+          <span>{title} is temporarily unavailable. Trying again…</span>
         </p>
       </div>
     );
