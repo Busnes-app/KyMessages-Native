@@ -30,6 +30,8 @@ var (
 	ErrNativeFlowQuota   = errors.New("native flow quota exceeded")
 	ErrPairingExpired    = errors.New("pairing session expired")
 	ErrRoomClosed        = errors.New("room is closed")
+	// ErrNotRoomModerator: the acting user no longer moderates the room when the change commits.
+	ErrNotRoomModerator  = errors.New("room moderator role required")
 	ErrReplyNotFound     = errors.New("reply target is not a message in this room")
 	ErrAttachmentInvalid = errors.New("attachment not found, not owned by sender, or already attached")
 	// ErrAttachmentNotCommitted marks an upload failure before commit was attempted.
@@ -82,6 +84,10 @@ type Store interface {
 	// AcquireLease takes or renews a background job's lease (multi mode); see leases.go.
 	AcquireLease(ctx context.Context, name, holder string, ttl time.Duration) (bool, error)
 	ReleaseLease(ctx context.Context, name, holder string) error
+	// AcquireLeases and ReleaseLeases do the same for many leases in one statement (storage
+	// reports take one lease per org).
+	AcquireLeases(ctx context.Context, names []string, holder string, ttl time.Duration) ([]string, error)
+	ReleaseLeases(ctx context.Context, names []string, holder string) error
 	// Multi mode's shared limits, spent proof-of-work and lobby sessions (shared_limits.go,
 	// guest_sessions.go). Single mode keeps them in process memory.
 	BumpAttempt(ctx context.Context, key string, window time.Duration) (int64, error)
@@ -627,7 +633,9 @@ type ChatStore interface {
 	UpdateRoom(ctx context.Context, tenantID, roomID, name, topic string) (*Room, error)
 	CloseRoom(ctx context.Context, tenantID, roomID string) (*Room, error)
 
-	AddRoomMember(ctx context.Context, m *RoomMember) error
+	// AddRoomMember adds m. With actorID, the actor must still moderate the room under its lock
+	// (ErrNotRoomModerator otherwise); "" adds without that check.
+	AddRoomMember(ctx context.Context, m *RoomMember, actorID string) error
 	// RemoveRoomMember returns the member it promoted to owner when the room would
 	// otherwise be left without a moderator; "" when none was needed or possible.
 	// Any bots owned by userID in the room are removed atomically in the same transaction.
@@ -636,10 +644,11 @@ type ChatStore interface {
 	WithRoomMember(ctx context.Context, tenantID, roomID, userID string, fn func() error) error
 	// RemoveRoomMemberWithBots returns the source room first and any derived meeting second.
 	RemoveRoomMemberWithBots(ctx context.Context, tenantID, roomID, userID string) ([]RoomDeparture, error)
-	// RemoveRoomMemberRetiringCalls is RemoveRoomMemberWithBots for a removal by someone else: in
+	// RemoveRoomMemberRetiringCalls is RemoveRoomMemberWithBots for a removal by actorID: in
 	// the same transaction it queues the retirement of every LiveKit room each departing user
-	// was handed a token for in the affected rooms (call_removal.go).
-	RemoveRoomMemberRetiringCalls(ctx context.Context, tenantID, roomID, userID string) ([]RoomDeparture, error)
+	// was handed a token for in the affected rooms (call_removal.go). actorID must still
+	// moderate roomID under the room's lock, else ErrNotRoomModerator and nothing changes.
+	RemoveRoomMemberRetiringCalls(ctx context.Context, tenantID, roomID, actorID, userID string) ([]RoomDeparture, error)
 	GetRoomMember(ctx context.Context, tenantID, roomID, userID string) (*RoomMember, error)
 	ListRoomMembers(ctx context.Context, tenantID, roomID string) ([]*RoomMember, error)
 	ResolveDMRoomPeerNames(ctx context.Context, tenantID, selfID string, roomIDs []string) (map[string]string, error)
@@ -714,6 +723,10 @@ type ChatStore interface {
 	PoolUsages(ctx context.Context, nowMs int64, tenantID string) ([]PoolUsage, error)
 	NextPoolReport(ctx context.Context, tenantID string) (seq, used int64, err error)
 	SetPoolGrant(ctx context.Context, tenantID string, seq, reportedBytes, ceilingBytes, expiresAtMs int64) error
+	// NextPoolReports and SetPoolGrants do the same for a batch of orgs in a fixed number of
+	// statements (the periodic report, pool.go).
+	NextPoolReports(ctx context.Context, tenantIDs []string) (numbered []PoolReportNumber, fenced []string, err error)
+	SetPoolGrants(ctx context.Context, grants []PoolGrant) error
 	RecordStalePoolReport(ctx context.Context, tenantID string, sentSeq, heldSeq int64) error
 	RaisePoolSeq(ctx context.Context, tenantID string, seq int64) error
 	// Tenancy sync and the org purge (multi mode, tenancy_sync.go).

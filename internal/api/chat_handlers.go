@@ -597,7 +597,11 @@ func (s *Server) handleChatAddMember(w http.ResponseWriter, r *http.Request) {
 		UserID:   targetID,
 		Role:     role,
 	}
-	if err := s.store.Chat().AddRoomMember(r.Context(), member); err != nil {
+	if err := s.store.Chat().AddRoomMember(r.Context(), member, user.ID); err != nil {
+		if errors.Is(err, store.ErrNotRoomModerator) {
+			s.writeError(w, http.StatusForbidden, "Room moderator role required")
+			return
+		}
 		if errors.Is(err, store.ErrNotFound) {
 			if target.Role == "bot" {
 				s.writeError(w, http.StatusBadRequest, "Bot owner must be a member of the room")
@@ -658,13 +662,20 @@ func (s *Server) handleChatRemoveMember(w http.ResponseWriter, r *http.Request) 
 	// that leave with you (RemovedIDs): the call keeps its SFU room. A removal by someone else
 	// queues the retirement of every room the departing users hold a token for in the same
 	// transaction; if that fails nothing is removed and the caller retries.
+	// A removal by someone else rechecks, under the room's lock, that the actor still moderates
+	// the room, so one demoted since the check above removes no one.
 	selfLeave := targetID == user.ID
-	remove := s.store.Chat().RemoveRoomMemberRetiringCalls
+	var changes []store.RoomDeparture
 	if selfLeave {
-		remove = s.store.Chat().RemoveRoomMemberWithBots
+		changes, err = s.store.Chat().RemoveRoomMemberWithBots(r.Context(), tenantID, roomID, targetID)
+	} else {
+		changes, err = s.store.Chat().RemoveRoomMemberRetiringCalls(r.Context(), tenantID, roomID, user.ID, targetID)
 	}
-	changes, err := remove(r.Context(), tenantID, roomID, targetID)
 	if err != nil {
+		if errors.Is(err, store.ErrNotRoomModerator) {
+			s.writeError(w, http.StatusForbidden, "Room moderator role required to remove other members")
+			return
+		}
 		if errors.Is(err, store.ErrNotFound) {
 			s.writeError(w, http.StatusNotFound, "Member not found")
 			return

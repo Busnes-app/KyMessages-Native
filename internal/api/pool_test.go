@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -24,6 +26,7 @@ type fakePool struct {
 	headroom    int64
 	answer      string // "" (ok), "stale", "unknown_org", "down", "wrong_seq"
 	staleSeq    int64
+	staleOrg    string // with answer "", only this org's report answers stale
 	reports     []map[string]any
 	calls       atomic.Int64
 	beforeReply func(int64) // optional controlled ordering of report responses
@@ -58,7 +61,11 @@ func (f *fakePool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	for _, rep := range body.Reports {
 		f.reports = append(f.reports, rep)
 		used, seq := int64(rep["used_bytes"].(float64)), int64(rep["seq"].(float64))
-		switch f.answer {
+		answer := f.answer
+		if f.staleOrg != "" && rep["org_id"] == f.staleOrg {
+			answer = "stale"
+		}
+		switch answer {
 		case "stale":
 			results = append(results, map[string]any{"org_id": rep["org_id"], "result": "stale", "seq": f.staleSeq, "ceiling_bytes": used + f.headroom, "ttl_seconds": 900})
 		case "unknown_org":
@@ -338,5 +345,52 @@ func TestPoolShortGrantIsRefreshed(t *testing.T) {
 	e.pool.set("", 1<<20) // KyIdentity now has room
 	if rec := e.upload(t, e.a, 2000); rec.Code != http.StatusCreated {
 		t.Fatalf("upload larger than the remaining grant = %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// failStaleStore fails the stale-sequence fence for one org.
+type failStaleStore struct {
+	store.Store
+	org string
+}
+
+func (s failStaleStore) Chat() store.ChatStore {
+	return failStaleChat{ChatStore: s.Store.Chat(), org: s.org}
+}
+
+type failStaleChat struct {
+	store.ChatStore
+	org string
+}
+
+func (c failStaleChat) RecordStalePoolReport(ctx context.Context, tenantID string, sentSeq, heldSeq int64) error {
+	if tenantID == c.org {
+		return errors.New("stale fence write failed")
+	}
+	return c.ChatStore.RecordStalePoolReport(ctx, tenantID, sentSeq, heldSeq)
+}
+
+// An org whose stale fence cannot be written (between two healthy orgs in one batch) costs
+// only its own report: the others' grants are stored and the error is still reported.
+func TestPoolBatchKeepsOtherGrantsWhenAStaleFenceFails(t *testing.T) {
+	t.Parallel()
+	const stale = "00000000-0000-4000-8000-0000000000a5" // sorts between replicaOrgA (…a1) and replicaOrgB (…b1)
+	pool := &fakePool{headroom: 4096, staleOrg: stale, staleSeq: 1000}
+	a, _, st, _ := newReplicasWithStore(t, func(s store.Store) store.Store { return failStaleStore{Store: s, org: stale} }, withPool(t, pool))
+	for i, org := range []string{replicaOrgA, stale, replicaOrgB} {
+		createOrgUser(t, st, fmt.Sprintf("usr_stalefence_%d", i), fmt.Sprintf("stalefence%d", i), "user", org)
+	}
+	ctx := context.Background()
+	if err := a.RefreshPool(ctx, time.Now()); err == nil || !strings.Contains(err.Error(), "stale fence write failed") {
+		t.Fatalf("refresh = %v, want the failed fence reported", err)
+	}
+	if pool.calls.Load() != 1 {
+		t.Fatalf("%d storage requests, want the three orgs in one batch", pool.calls.Load())
+	}
+	for _, org := range []string{replicaOrgA, replicaOrgB} {
+		usage, err := st.Chat().PoolUsages(ctx, time.Now().UnixMilli(), org)
+		if err != nil || len(usage) != 1 || usage[0].CeilingBytes == nil {
+			t.Fatalf("%s's grant was not stored: %+v %v", org, usage, err)
+		}
 	}
 }

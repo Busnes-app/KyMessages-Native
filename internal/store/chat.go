@@ -528,6 +528,38 @@ func (s *SQLStore) requireMemberTx(ctx context.Context, tx *sql.Tx, tenantID, ro
 	return err
 }
 
+// requireModeratorTx fails with ErrNotRoomModerator unless actorID is still an active, current
+// member of roomID who moderates it: a room owner or admin, or an account admin (the API's
+// isRoomModerator). Callers hold the room's row lock, so a removal of the actor either committed
+// before this check or waits for it. On PostgreSQL the actor's users row is held FOR SHARE until
+// commit, after the room (rooms, then users: no writer takes them the other way round), so a
+// change of the actor's role or status either committed before this check or waits for the
+// member change; SQLite callers took the writer lock (lockRoomWriterTx) before reading anything.
+func (s *SQLStore) requireModeratorTx(ctx context.Context, tx *sql.Tx, tenantID, roomID, actorID string) error {
+	lock := ""
+	if s.driver == "postgres" {
+		lock = ` FOR SHARE OF u`
+	}
+	var one int
+	err := tx.QueryRowContext(ctx, s.rebind(`
+		SELECT 1 FROM room_members rm JOIN users u ON u.id = rm.user_id
+		WHERE rm.tenant_id = ? AND rm.room_id = ? AND rm.user_id = ? AND u.status = 'active'
+		AND (u.role = 'admin' OR rm.role IN (?, ?)) AND `+currentMemberSQL("rm")+lock),
+		tenantID, roomID, actorID, RoomRoleOwner, RoomRoleAdmin).Scan(&one)
+	if errorsIs(err, sql.ErrNoRows) {
+		return ErrNotRoomModerator
+	}
+	return err
+}
+
+// lockRoomWriterTx takes SQLite's writer lock as tx's first statement, so a moderator change
+// that reads the actor's role and then writes cannot be refused (SQLITE_BUSY) by a role change
+// committed in between: that change waits instead.
+func (s *SQLStore) lockRoomWriterTx(ctx context.Context, tx *sql.Tx, tenantID, roomID string) error {
+	_, err := tx.ExecContext(ctx, `UPDATE rooms SET id = id WHERE tenant_id = ? AND id = ?`, tenantID, roomID)
+	return err
+}
+
 // WithRoomMember runs fn while userID is a member of roomID and the room's lock is held, so a
 // concurrent removal waits for fn or is seen by it. fn must not use the database.
 func (c *chatStore) WithRoomMember(ctx context.Context, tenantID, roomID, userID string, fn func() error) error {
@@ -951,7 +983,7 @@ func (c *chatStore) CloseRoom(ctx context.Context, tenantID, roomID string) (*Ro
 	return c.GetRoom(ctx, tenantID, roomID)
 }
 
-func (c *chatStore) AddRoomMember(ctx context.Context, m *RoomMember) error {
+func (c *chatStore) AddRoomMember(ctx context.Context, m *RoomMember, actorID string) error {
 	m.TenantID = normalizeTenant(m.TenantID)
 	if m.Role == "" {
 		m.Role = RoomRoleMember
@@ -999,6 +1031,11 @@ func (c *chatStore) AddRoomMember(ctx context.Context, m *RoomMember) error {
 			return err
 		}
 	} else {
+		if actorID != "" {
+			if err := c.store.lockRoomWriterTx(ctx, tx, m.TenantID, m.RoomID); err != nil {
+				return err
+			}
+		}
 		var roomID string
 		err := tx.QueryRowContext(ctx,
 			c.store.rebind(`SELECT id FROM rooms WHERE tenant_id = ? AND id = ?`),
@@ -1008,6 +1045,11 @@ func (c *chatStore) AddRoomMember(ctx context.Context, m *RoomMember) error {
 			return ErrNotFound
 		}
 		if err != nil {
+			return err
+		}
+	}
+	if actorID != "" {
+		if err := c.store.requireModeratorTx(ctx, tx, m.TenantID, m.RoomID, actorID); err != nil {
 			return err
 		}
 	}
@@ -1052,21 +1094,26 @@ func (c *chatStore) RemoveRoomMember(ctx context.Context, tenantID, roomID, user
 }
 
 func (c *chatStore) RemoveRoomMemberWithBots(ctx context.Context, tenantID, roomID, userID string) ([]RoomDeparture, error) {
-	return c.removeRoomMemberWithBots(ctx, tenantID, roomID, userID, false)
+	return c.removeRoomMemberWithBots(ctx, tenantID, roomID, "", userID, false)
 }
 
-func (c *chatStore) RemoveRoomMemberRetiringCalls(ctx context.Context, tenantID, roomID, userID string) ([]RoomDeparture, error) {
-	return c.removeRoomMemberWithBots(ctx, tenantID, roomID, userID, true)
+func (c *chatStore) RemoveRoomMemberRetiringCalls(ctx context.Context, tenantID, roomID, actorID, userID string) ([]RoomDeparture, error) {
+	if actorID == "" {
+		return nil, ErrNotRoomModerator
+	}
+	return c.removeRoomMemberWithBots(ctx, tenantID, roomID, actorID, userID, true)
 }
 
-func (c *chatStore) removeRoomMemberWithBots(ctx context.Context, tenantID, roomID, userID string, retireCalls bool) ([]RoomDeparture, error) {
+// removeRoomMemberWithBots removes userID from roomID and its derived meeting room. With actorID,
+// the actor must still moderate roomID once its lock is held.
+func (c *chatStore) removeRoomMemberWithBots(ctx context.Context, tenantID, roomID, actorID, userID string, retireCalls bool) ([]RoomDeparture, error) {
 	tenantID = normalizeTenant(tenantID)
 	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-	source, err := c.removeRoomMemberTx(ctx, tx, tenantID, roomID, userID)
+	source, err := c.removeRoomMemberTx(ctx, tx, tenantID, roomID, actorID, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -1077,7 +1124,7 @@ func (c *chatStore) removeRoomMemberWithBots(ctx context.Context, tenantID, room
 		ON rm.tenant_id=m.tenant_id AND rm.room_id=m.room_id
 		WHERE m.tenant_id=? AND m.source_room_id=? AND rm.user_id=?`), tenantID, roomID, userID).Scan(&derived)
 	if err == nil {
-		change, err := c.removeRoomMemberTx(ctx, tx, tenantID, derived, userID)
+		change, err := c.removeRoomMemberTx(ctx, tx, tenantID, derived, "", userID)
 		if err != nil {
 			return nil, err
 		}
@@ -1103,7 +1150,7 @@ func (c *chatStore) removeRoomMemberWithBots(ctx context.Context, tenantID, room
 	return changes, tx.Commit()
 }
 
-func (c *chatStore) removeRoomMemberTx(ctx context.Context, tx *sql.Tx, tenantID, roomID, userID string) (RoomDeparture, error) {
+func (c *chatStore) removeRoomMemberTx(ctx context.Context, tx *sql.Tx, tenantID, roomID, actorID, userID string) (RoomDeparture, error) {
 	// Serializes concurrent removals, so two moderators leaving at once cannot both
 	// see the other one stay. Allow foreign-key checks on concurrent inserts
 	// while waiting for a membership lock held by AddRoomMember.
@@ -1114,6 +1161,15 @@ func (c *chatStore) removeRoomMemberTx(ctx context.Context, tx *sql.Tx, tenantID
 			return RoomDeparture{}, ErrNotFound
 		}
 		if err != nil {
+			return RoomDeparture{}, err
+		}
+	} else if actorID != "" {
+		if err := c.store.lockRoomWriterTx(ctx, tx, tenantID, roomID); err != nil {
+			return RoomDeparture{}, err
+		}
+	}
+	if actorID != "" {
+		if err := c.store.requireModeratorTx(ctx, tx, tenantID, roomID, actorID); err != nil {
 			return RoomDeparture{}, err
 		}
 	}

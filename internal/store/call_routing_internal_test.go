@@ -119,7 +119,7 @@ func TestCallSeatErasureKeepsCleanupAndCompletionAtomic(t *testing.T) {
 	if err := s.Users().CreateUser(ctx, survivor); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Chat().AddRoomMember(ctx, &RoomMember{TenantID: org, RoomID: cs.RoomID, UserID: survivor.ID}); err != nil {
+	if err := s.Chat().AddRoomMember(ctx, &RoomMember{TenantID: org, RoomID: cs.RoomID, UserID: survivor.ID}, ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Sessions().CreateSession(ctx, &Session{TokenHash: "survivor-session", UserID: survivor.ID, CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(time.Hour)}, survivor.PasswordHash); err != nil {
@@ -534,7 +534,7 @@ func TestCallConcurrentErasureCausesRetainTheIssuedMediaTarget(t *testing.T) {
 	if err := s.Users().CreateUser(ctx, second); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Chat().AddRoomMember(ctx, &RoomMember{TenantID: org, RoomID: cs.RoomID, UserID: second.ID}); err != nil {
+	if err := s.Chat().AddRoomMember(ctx, &RoomMember{TenantID: org, RoomID: cs.RoomID, UserID: second.ID}, ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Sessions().CreateSession(ctx, &Session{UserID: second.ID, TokenHash: "second-session", CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Hour)}, second.PasswordHash); err != nil {

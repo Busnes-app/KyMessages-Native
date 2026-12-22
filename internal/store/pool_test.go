@@ -2,8 +2,10 @@ package store_test
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/store"
 )
@@ -49,5 +51,70 @@ func TestNextPoolReportOrdersSnapshots(t *testing.T) {
 	}
 	if _, _, err := st.Chat().NextPoolReport(ctx, "00000000-0000-4000-8000-0000000000c9"); err != store.ErrNotFound {
 		t.Fatalf("unknown org: %v", err)
+	}
+}
+
+// A batch takes only free, expired or already-held leases and releases only its own; its
+// grants land only on orgs whose sequence is still the reported one, and a fenced org is
+// numbered nothing.
+func TestPoolReportBatches(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := newTestStore(t)
+	const a, b, c = "00000000-0000-4000-8000-0000000000d1", "00000000-0000-4000-8000-0000000000d2", "00000000-0000-4000-8000-0000000000d3"
+	for _, org := range []string{a, b, c} {
+		if _, err := st.Chat().EnsureTenant(ctx, org); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Chat().ApplyTenantDirectory(ctx, store.TenantDirectoryEntry{TenantID: org, Status: store.TenantStatusActive, Enabled: true, Valid: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if ok, err := st.AcquireLease(ctx, "pool-report:"+b, "other", time.Minute); err != nil || !ok {
+		t.Fatalf("other holder: %v %v", ok, err)
+	}
+	held, err := st.AcquireLeases(ctx, []string{"pool-report:" + c, "pool-report:" + b, "pool-report:" + a}, "me", time.Minute)
+	if err != nil || len(held) != 2 || slices.Contains(held, "pool-report:"+b) {
+		t.Fatalf("held %v %v", held, err)
+	}
+	if err := st.ReleaseLeases(ctx, []string{"pool-report:" + a, "pool-report:" + b}, "me"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := st.AcquireLease(ctx, "pool-report:"+a, "next", time.Minute); !ok {
+		t.Fatal("own lease not released")
+	}
+	if ok, _ := st.AcquireLease(ctx, "pool-report:"+b, "next", time.Minute); ok {
+		t.Fatal("another holder's lease released")
+	}
+
+	first, fenced, err := st.Chat().NextPoolReports(ctx, []string{a, b, "00000000-0000-4000-8000-0000000000d9"})
+	if err != nil || len(first) != 2 || len(fenced) != 0 {
+		t.Fatalf("numbered %v fenced %v %v", first, fenced, err)
+	}
+	if err := st.Chat().RecordStalePoolReport(ctx, c, 0, 5); err != nil {
+		t.Fatal(err)
+	}
+	if n, fenced, err := st.Chat().NextPoolReports(ctx, []string{c}); err != nil || len(n) != 0 || len(fenced) != 1 {
+		t.Fatalf("fenced org numbered %v %v %v", n, fenced, err)
+	}
+	// b is numbered again before its first answer lands: that answer is no longer current.
+	if _, _, err := st.Chat().NextPoolReport(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	var grants []store.PoolGrant
+	for _, n := range first {
+		grants = append(grants, store.PoolGrant{TenantID: n.TenantID, Seq: n.Seq, ReportedBytes: 7, CeilingBytes: 99, ExpiresAtMs: time.Now().Add(time.Hour).UnixMilli()})
+	}
+	if err := st.Chat().SetPoolGrants(ctx, grants); err != nil {
+		t.Fatal(err)
+	}
+	for org, want := range map[string]bool{a: true, b: false} {
+		u, err := st.Chat().PoolUsages(ctx, time.Now().UnixMilli(), org)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := len(u) == 1 && u[0].CeilingBytes != nil && *u[0].CeilingBytes == 99; got != want {
+			t.Fatalf("%s granted %v, want %v", org, got, want)
+		}
 	}
 }
