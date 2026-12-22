@@ -89,10 +89,21 @@ func TestForgetCallServerCommand(t *testing.T) {
 	if out, err := run("-unrecorded", "-earlier-servers-shut-down", "-confirm"); err != nil || !strings.Contains(out, "Dropped 1 call rooms on no recorded server") {
 		t.Fatalf("unrecorded confirm: %q %v", out, err)
 	}
-	var help bytes.Buffer
-	_ = runForgetCallServer([]string{"-h"}, &help)
-	if !strings.Contains(help.String(), "shut down for good") || !strings.Contains(help.String(), "-earlier-servers-shut-down") {
-		t.Fatalf("help: %q", help.String())
+}
+
+// Help is no error; a mistyped flag or an extra argument is. Each shows the usage once.
+func TestForgetCallServerUsage(t *testing.T) {
+	for arg, wantErr := range map[string]bool{"-h": false, "-help": false, "-ulr": true, "extra": true} {
+		var out bytes.Buffer
+		if err := runForgetCallServer([]string{arg}, &out); (err != nil) != wantErr {
+			t.Errorf("%s: error %v, want one: %v", arg, err, wantErr)
+		}
+		if n := strings.Count(out.String(), "Usage: kymessages forget-call-server"); n != 1 {
+			t.Errorf("%s: usage shown %d times, want once", arg, n)
+		}
+		if !strings.Contains(out.String(), "shut down for good") || !strings.Contains(out.String(), "-earlier-servers-shut-down") {
+			t.Errorf("%s: usage %q", arg, out.String())
+		}
 	}
 }
 

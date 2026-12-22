@@ -694,7 +694,12 @@ func runForgetCallServer(args []string, out io.Writer) error {
 			"how many rooms and people it would affect. The change is audited (call.server_forgotten).\n\n")
 		flags.PrintDefaults()
 	}
-	if err := flags.Parse(args); err != nil || flags.NArg() > 0 {
+	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+		return nil // Parse printed the usage, as it does for a bad flag
+	} else if err != nil {
+		return errors.New("invalid arguments")
+	}
+	if flags.NArg() > 0 {
 		flags.Usage()
 		return errors.New("invalid arguments")
 	}
