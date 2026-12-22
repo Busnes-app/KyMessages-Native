@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -53,10 +54,15 @@ type CallEvictionQueue struct {
 func (q CallEvictionQueue) Held() int { return q.Other + q.Unrecorded }
 
 // PendingCallEvictionsOn is PendingCallEvictions for single mode with server configured (empty
-// for none).
-func (c *chatStore) PendingCallEvictionsOn(ctx context.Context, server, tenantID, userID string, limit int) (CallEvictionQueue, error) {
+// for none). With roomIDs it sees only the rows of those chat rooms' calls (callRoomsSQL).
+func (c *chatStore) PendingCallEvictionsOn(ctx context.Context, server, tenantID, userID string, limit int, roomIDs ...string) (CallEvictionQueue, error) {
 	var q CallEvictionQueue
 	where, args := pendingCallEvictionsScope(tenantID, userID)
+	if len(roomIDs) > 0 {
+		rooms, roomArgs := callRoomsSQL(roomIDs)
+		where += ` AND ` + rooms
+		args = append(args, roomArgs...)
+	}
 	now := c.store.dbNowMillis()
 	if server != "" {
 		var err error
@@ -70,6 +76,23 @@ func (c *chatStore) PendingCallEvictionsOn(ctx context.Context, server, tenantID
  COALESCE(SUM(CASE WHEN `+callServerSQL+`='' AND (?='' OR p.retry_at>`+now+`) THEN 1 ELSE 0 END), 0)
  FROM pending_call_evictions p WHERE `+where), append([]any{server, server}, args...)...).Scan(&q.Other, &q.Unrecorded)
 	return q, err
+}
+
+// callRoomsSQL matches a pending_call_evictions row p whose LiveKit room belongs to a call of
+// one of roomIDs: a room recorded for it, or one named for one of its call sessions (ky_<call>,
+// or ky_<call>_e<epoch>, which covers every epoch).
+func callRoomsSQL(roomIDs []string) (string, []any) {
+	in := `?` + strings.Repeat(`,?`, len(roomIDs)-1)
+	args := make([]any, 0, 2*len(roomIDs))
+	for _, id := range roomIDs {
+		args = append(args, id)
+	}
+	for _, id := range roomIDs {
+		args = append(args, id)
+	}
+	return `(EXISTS(SELECT 1 FROM call_issued_rooms i WHERE i.tenant_id=p.tenant_id AND i.livekit_room=p.livekit_room AND i.room_id IN (` + in + `))
+ OR EXISTS(SELECT 1 FROM call_sessions cs WHERE cs.tenant_id=p.tenant_id AND cs.room_id IN (` + in + `)
+ AND (p.livekit_room='ky_'||cs.id OR substr(p.livekit_room,1,length(cs.id)+5)='ky_'||cs.id||'_e')))`, args
 }
 
 // DeferUnrecordedCallRoom notes that the configured server answered "not found" for e, a queued

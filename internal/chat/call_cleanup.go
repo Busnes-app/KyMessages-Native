@@ -16,7 +16,21 @@ func (m *CallManager) SetCleanupLease(fn func(context.Context) (bool, error)) { 
 // mode a retirement only another LiveKit server can confirm is not done: once the rest is,
 // ErrCallRetirementHeld.
 func (m *CallManager) DrainCleanup(ctx context.Context, tenantID, userID string) error {
-	return m.drainCleanup(ctx, tenantID, userID, tenantID != "" || userID != "", false)
+	return m.drainCleanup(ctx, tenantID, userID, nil, tenantID != "" || userID != "", false)
+}
+
+// DrainRoomCleanup is DrainCleanup for a change to chat rooms roomIDs of tenantID (a meeting
+// closed, a guest link revoked or issued): in single mode it retires, and waits for, only the
+// queued rooms of those chat rooms' calls, so a room held elsewhere in the org does not hold it
+// up; with no rooms nothing waits. Multi mode drains the org's queue as DrainCleanup does.
+func (m *CallManager) DrainRoomCleanup(ctx context.Context, tenantID string, roomIDs ...string) error {
+	if m.routing != nil {
+		return m.DrainCleanup(ctx, tenantID, "")
+	}
+	if len(roomIDs) == 0 {
+		return nil
+	}
+	return m.drainCleanup(ctx, tenantID, "", roomIDs, true, false)
 }
 
 // DrainAllCleanup synchronously drains every queued SFU call eviction across all
@@ -29,10 +43,10 @@ func (m *CallManager) DrainCleanup(ctx context.Context, tenantID, userID string)
 // those rooms report pending. A room on the configured server that cannot be retired still fails
 // startup.
 func (m *CallManager) DrainAllCleanup(ctx context.Context) error {
-	return m.drainCleanup(ctx, "", "", true, true)
+	return m.drainCleanup(ctx, "", "", nil, true, true)
 }
 
-func (m *CallManager) drainCleanup(ctx context.Context, tenantID, userID string, drainAll, startup bool) error {
+func (m *CallManager) drainCleanup(ctx context.Context, tenantID, userID string, roomIDs []string, drainAll, startup bool) error {
 	if m.chatStore == nil {
 		return nil
 	}
@@ -42,7 +56,7 @@ func (m *CallManager) drainCleanup(ctx context.Context, tenantID, userID string,
 		if m.routing != nil {
 			queue.Work, err = m.chatStore.PendingCallEvictions(ctx, tenantID, userID, 200)
 		} else {
-			queue, err = m.chatStore.PendingCallEvictionsOn(ctx, m.sfuServer(), tenantID, userID, 200)
+			queue, err = m.chatStore.PendingCallEvictionsOn(ctx, m.sfuServer(), tenantID, userID, 200, roomIDs...)
 		}
 		if err != nil {
 			return err

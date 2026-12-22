@@ -377,3 +377,78 @@ func holdLease(t *testing.T, s *SQLStore, name, holder string) LeaseHold {
 	}
 	return LeaseHold{Name: name, Holder: holder, TTL: time.Minute}
 }
+
+// A drain for some chat rooms sees only the queued rooms of their calls: rooms recorded for
+// them, and rooms named for one of their call sessions, of any epoch (or none), never a room
+// whose name only starts like one, nor another chat room's.
+func TestPendingCallEvictionsOfChatRooms(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	opened, err := Open(ctx, testdb.Config(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = opened.Close() })
+	s := opened.(*SQLStore)
+	chat := s.Chat()
+	if _, err := chat.EnsureTenant(ctx, DefaultTenantID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Users().CreateUser(ctx, &User{ID: "host", Username: "host", Role: "user", Status: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	rooms := map[string]*Room{}
+	for _, name := range []string{"a", "b"} {
+		rooms[name] = &Room{TenantID: DefaultTenantID, Kind: RoomKindChannel, Name: name, CreatedBy: "host"}
+		if err := chat.CreateRoom(ctx, rooms[name], []string{"host"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.db.ExecContext(ctx, s.rebind(`INSERT INTO call_sessions(id,tenant_id,room_id,mode,epoch,started_by,started_at) VALUES(?,?,?,'sfu_livekit',3,'host',1)`), "call_"+name, DefaultTenantID, rooms[name].ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := chat.RecordCallIssuedRoom(ctx, CallIssuedRoom{TenantID: DefaultTenantID, LiveKitRoom: "ky_recorded", RoomID: rooms["a"].ID, CallID: "call_r"}, []string{"host"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, lk := range []string{"ky_call_a", "ky_call_a_e1", "ky_call_a_e3", "ky_recorded", "ky_call_ab_e1", "ky_call_b_e2", "ky_unknown"} {
+		if err := chat.QueueCallEviction(ctx, CallEviction{TenantID: DefaultTenantID, LiveKitRoom: lk}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const server = "https://lk.example"
+	for _, tc := range []struct {
+		rooms []string
+		want  []string
+	}{
+		{[]string{rooms["a"].ID}, []string{"ky_call_a", "ky_call_a_e1", "ky_call_a_e3", "ky_recorded"}},
+		{[]string{rooms["b"].ID}, []string{"ky_call_b_e2"}},
+		{[]string{rooms["a"].ID, rooms["b"].ID}, []string{"ky_call_a", "ky_call_a_e1", "ky_call_a_e3", "ky_recorded", "ky_call_b_e2"}},
+	} {
+		q, err := chat.PendingCallEvictionsOn(ctx, server, DefaultTenantID, "", 200, tc.rooms...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]bool{}
+		for _, e := range q.Work {
+			got[e.LiveKitRoom] = true
+		}
+		want := map[string]bool{}
+		for _, lk := range tc.want {
+			want[lk] = true
+		}
+		if !maps.Equal(got, want) {
+			t.Fatalf("rooms %v: work %v, want %v", tc.rooms, got, want)
+		}
+		// Not yet tried, so none waits; deferred, the same rows count as held, and only those.
+		db := s.db
+		if _, err := db.ExecContext(ctx, `UPDATE pending_call_evictions SET retry_at=`+s.dbNowMillis()+`+600000`); err != nil {
+			t.Fatal(err)
+		}
+		if q, err := chat.PendingCallEvictionsOn(ctx, server, DefaultTenantID, "", 200, tc.rooms...); err != nil || len(q.Work) != 0 || q.Held() != len(tc.want) {
+			t.Fatalf("rooms %v deferred: work %+v held %d %v, want %d held", tc.rooms, q.Work, q.Held(), err, len(tc.want))
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE pending_call_evictions SET retry_at=0`); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

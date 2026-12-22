@@ -572,7 +572,7 @@ type ChatStore interface {
 	PendingCallEvictions(ctx context.Context, tenantID, userID string, limit int) ([]CallEviction, error)
 	// PendingCallEvictionsOn is the single-mode drain's view with LiveKit server configured (empty
 	// for none): the rows it can retire now, and how many in scope wait (call_server.go).
-	PendingCallEvictionsOn(ctx context.Context, server, tenantID, userID string, limit int) (CallEvictionQueue, error)
+	PendingCallEvictionsOn(ctx context.Context, server, tenantID, userID string, limit int, roomIDs ...string) (CallEvictionQueue, error)
 	// DeferUnrecordedCallRoom notes a "not found" for a room whose server nobody knows: it stays
 	// queued and is tried again after a growing pause (call_server.go).
 	DeferUnrecordedCallRoom(ctx context.Context, e CallEviction) error

@@ -379,3 +379,89 @@ func TestStartupFailsWhileTheIssuingServerDoesNotAnswer(t *testing.T) {
 		})
 	}
 }
+
+// A room retirement held in one meeting's room (here one an older version recorded without its
+// server, which the configured server does not have) holds up only changes to that meeting:
+// issuing or revoking guest links and closing a meeting elsewhere are confirmed. Closing the meeting in that chat room is
+// stored and stays in force, and only its confirmation waits: until the operator drops the room
+// with forget-call-server -unrecorded, after which the repeat is confirmed.
+func TestMeetingChangesWaitOnlyForTheirOwnChatRoom(t *testing.T) {
+	t.Parallel()
+	f := newRemovalFixture(t, nil, nil)
+	ctx := context.Background()
+	allowGuests(t, f.st, store.DefaultTenantID)
+	roomA := strings.TrimPrefix(f.room, "/api/v1/rooms/")
+	roomB := roomOf(t, doBearerJSON(t, f.srv, http.MethodPost, "/api/v1/rooms", f.tok["alice"], map[string]any{"name": "elsewhere"}, nil))
+	meetingIn := func(room string) (string, string) {
+		t.Helper()
+		rec := doBearerJSON(t, f.srv, http.MethodPost, "/api/v1/rooms/"+room+"/meeting/guest-link", f.tok["alice"], nil, nil)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("guest link in %s = %d %s", room, rec.Code, rec.Body)
+		}
+		var link struct {
+			MeetingID string `json:"meeting_id"`
+			RoomID    string `json:"room_id"`
+		}
+		decodeBody(t, rec.Body.Bytes(), &link)
+		return link.MeetingID, link.RoomID
+	}
+	meetingA, meetingRoomA := meetingIn(roomA)
+	meetingB, _ := meetingIn(roomB)
+	links := func(meeting string) int {
+		t.Helper()
+		_, _, guests, err := f.st.Chat().GetMeeting(ctx, store.DefaultTenantID, meeting)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(guests)
+	}
+	closeIn := func(room string) *httptest.ResponseRecorder {
+		return doBearerJSON(t, f.srv, http.MethodPost, "/api/v1/rooms/"+room+"/meeting/close", f.tok["alice"], nil, nil)
+	}
+
+	db, rebind := f.rawDB()
+	if _, err := db.ExecContext(ctx, rebind(`INSERT INTO call_issued_rooms(tenant_id,livekit_room,user_id,room_id,call_id) VALUES(?,?,?,?,?)`), store.DefaultTenantID, "ky_stuck_e1", f.ids["alice"], meetingRoomA, "call_stuck"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id) VALUES(?,?,'','')`), store.DefaultTenantID, "ky_stuck_e1"); err != nil {
+		t.Fatal(err)
+	}
+	f.lk.missing.Store(true) // the configured server never had it
+
+	// Issuing and revoking guest links wait the same way; a refused link is not stored.
+	before := links(meetingA)
+	for room, want := range map[string]int{roomB: http.StatusCreated, roomA: http.StatusServiceUnavailable} {
+		if rec := doBearerJSON(t, f.srv, http.MethodPost, "/api/v1/rooms/"+room+"/meeting/guest-link", f.tok["alice"], nil, nil); rec.Code != want {
+			t.Fatalf("guest link in %s = %d %s, want %d", room, rec.Code, rec.Body, want)
+		}
+	}
+	if n := links(meetingA); n != before {
+		t.Fatalf("links in the held meeting: %d, want %d (a refused link was stored)", n, before)
+	}
+	for room, want := range map[string]int{roomB: http.StatusOK, roomA: http.StatusServiceUnavailable} {
+		if rec := doBearerJSON(t, f.srv, http.MethodDelete, "/api/v1/rooms/"+room+"/meeting/guest-link", f.tok["alice"], nil, nil); rec.Code != want {
+			t.Fatalf("revoking the guest links in %s = %d %s, want %d", room, rec.Code, rec.Body, want)
+		}
+	}
+	if rec := closeIn(roomB); rec.Code != http.StatusOK {
+		t.Fatalf("closing the meeting in another chat room = %d %s, want 200", rec.Code, rec.Body)
+	}
+	if rec := closeIn(roomA); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("closing the meeting in the held chat room = %d %s, want 503", rec.Code, rec.Body)
+	}
+	for _, id := range []string{meetingA, meetingB} {
+		if m, _, _, err := f.st.Chat().GetMeeting(ctx, store.DefaultTenantID, id); err != nil || m.ClosedAt == nil {
+			t.Fatalf("meeting %s after its close: %+v %v, want closed", id, m, err)
+		}
+	}
+	if !f.queuedRoom("ky_stuck_e1") {
+		t.Fatal("the held room was cleared by a not found")
+	}
+
+	if _, err := f.st.Chat().ForgetCallRooms(ctx, store.CallRoomSet{Unrecorded: true}, f.forgetLease(), "test", true); err != nil {
+		t.Fatal(err)
+	}
+	if rec := closeIn(roomA); rec.Code != http.StatusOK {
+		t.Fatalf("closing again after the room was forgotten = %d %s, want 200", rec.Code, rec.Body)
+	}
+}

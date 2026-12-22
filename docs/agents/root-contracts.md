@@ -79,7 +79,12 @@ When the user requests a durable behavior change, record it here or in the relev
       pending (`ErrCallRetirementHeld`). It holds up neither the start, nor new calls in its
       chat room, nor another member's removal (unless they held a token for it).
     - Every drain skips held rooms; a targeted one (meeting, erasure, purge) then returns that
-      error too. The startup drain logs one warning per kind with its count and the command
+      error too. Meeting changes (closing a meeting, KyCalendar's close, issuing or revoking guest
+      links) drain only the meeting room's queue (`CallManager.DrainRoomCleanup`; the store's
+      `PendingCallEvictionsOn` with `roomIDs`), after the change is stored: a room held in
+      another chat room never holds them up, and one held in that meeting's room makes only the
+      confirmation 503, the change stays (`TestMeetingChangesWaitOnlyForTheirOwnChatRoom`).
+      Erasure, purge and the org's guest switch drain the whole org. The startup drain logs one warning per kind with its count and the command
       (no room names) and serves; a room on the configured server that cannot be retired still
       fails startup.
     - Each single-mode start records its server (`store.CallServerSettingKey`).
