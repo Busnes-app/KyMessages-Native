@@ -150,7 +150,10 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   pushes stop; the next call reconciliation (`CallManager.SetUnavailableCheck(s.tenancyStale)`,
   every 30 s) takes every seat out of every call on the replica, as a revocation does but
   touching no session or key: room by room, 8 rooms at a time, each within 3 s, the rooms tried
-  longest ago first, logging only counts, so a slow or failing room holds up none of the others
+  longest ago first and rooms whose last attempt failed on their own (not cut off by the pass
+  deadline) last, logging only counts, so a slow or failing room holds up none of the others;
+  while a pass leaves any other room unfinished, `ReconcileTenants` reports more and
+  `reconcileCallsLoop` starts the next pass at once instead of after 30 s
   (`TestUnavailableEndsEveryCallWithinBoundedPasses`); joins get 503;
   `batchTenantsActive` confirms nothing (each socket falls back to that check) and
   `isMeetingGuestsAllowed` answers `errTenancyStale` as well, which the guest check
