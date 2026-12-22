@@ -45,6 +45,17 @@ func (o outageStore) InstallerUserAllowed(ctx context.Context, u *store.User) (b
 	return o.Store.InstallerUserAllowed(ctx, u)
 }
 
+// InstallerUserAllowedWith is the installer check of a request that read installer.config with
+// its session (store.SQLStore), failed the same way.
+func (o outageStore) InstallerUserAllowedWith(ctx context.Context, u *store.User, raw string, set bool) (bool, error) {
+	if o.down.Load() || o.ownerDown != nil && o.ownerDown.Load() {
+		return false, errStoreDown
+	}
+	return o.Store.(interface {
+		InstallerUserAllowedWith(context.Context, *store.User, string, bool) (bool, error)
+	}).InstallerUserAllowedWith(ctx, u, raw, set)
+}
+
 type outageSessions struct {
 	store.SessionStore
 	down, revokeDown *atomic.Bool
@@ -77,6 +88,15 @@ func (s outageSessions) GetSessionWithUser(ctx context.Context, tokenHash string
 	return s.SessionStore.(interface {
 		GetSessionWithUser(context.Context, string) (*store.Session, *store.User, error)
 	}).GetSessionWithUser(ctx, tokenHash)
+}
+
+func (s outageSessions) GetSessionForRequest(ctx context.Context, tokenHash string, withOrg bool) (*store.Session, *store.User, *store.RequestChecks, error) {
+	if s.down.Load() {
+		return nil, nil, nil, errStoreDown
+	}
+	return s.SessionStore.(interface {
+		GetSessionForRequest(context.Context, string, bool) (*store.Session, *store.User, *store.RequestChecks, error)
+	}).GetSessionForRequest(ctx, tokenHash, withOrg)
 }
 
 type outageAgents struct {

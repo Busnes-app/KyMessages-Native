@@ -273,7 +273,8 @@ func TestBatchValidateActiveSessionsAndExpireDueRingsEmpty(t *testing.T) {
 func TestBatchActiveTenantsEnforcesServingRules(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	st, err := store.Open(ctx, testdb.Config(t))
+	cfg := testdb.Config(t)
+	st, err := store.Open(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,6 +283,15 @@ func TestBatchActiveTenantsEnforcesServingRules(t *testing.T) {
 	if !ok {
 		t.Skip("not SQLStore")
 	}
+	driver := "sqlite"
+	if cfg.Driver == "postgres" || cfg.Driver == "postgresql" {
+		driver = "pgx"
+	}
+	raw, err := sql.Open(driver, cfg.DSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = raw.Close() })
 
 	const (
 		staffOrg   = "00000000-0000-4000-8000-000000000100"
@@ -351,6 +361,43 @@ func TestBatchActiveTenantsEnforcesServingRules(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// A session request reads its org in the session's own statement: the same answer as
+	// GetTenant (found, effective status active, directory ready), a missing row never active.
+	orgs := []string{staffOrg, activeOrg, suspOrg, pendingOrg, unreadyOrg, wrongCell, missingOrg, ""}
+	sameAsGetTenant := func(when string) {
+		t.Helper()
+		for i, org := range orgs {
+			// The session is issued first: only a serving org gets one.
+			u := &store.User{ID: fmt.Sprintf("u_rc_%s_%d", when, i), Username: fmt.Sprintf("rc-%s-%d", when, i), Role: "user", Status: "active", SSOProvider: "local"}
+			if err := st.Users().CreateUser(ctx, u); err != nil {
+				t.Fatal(err)
+			}
+			tok := "tok_rc_" + u.ID
+			if err := st.Sessions().CreateSession(ctx, &store.Session{TokenHash: tok, UserID: u.ID, ExpiresAt: time.Now().UTC().Add(time.Hour)}, ""); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := raw.ExecContext(ctx, "UPDATE users SET org_id = '"+org+"' WHERE id = '"+u.ID+"'"); err != nil {
+				t.Fatal(err)
+			}
+			_, _, checks, err := st.Sessions().(interface {
+				GetSessionForRequest(context.Context, string, bool) (*store.Session, *store.User, *store.RequestChecks, error)
+			}).GetSessionForRequest(ctx, tok, true)
+			if err != nil || checks.OrgServing == nil {
+				t.Fatalf("%s: GetSessionForRequest for org %q = %+v, %v", when, org, checks, err)
+			}
+			want := false
+			if tenant, err := st.Chat().GetTenant(ctx, org); err == nil {
+				want = org != "" && tenant.Status == store.TenantStatusActive && tenant.DirectoryReady
+			} else if !errors.Is(err, store.ErrNotFound) {
+				t.Fatal(err)
+			}
+			if *checks.OrgServing != want {
+				t.Errorf("%s: org %q serving = %v, GetTenant says %v", when, org, *checks.OrgServing, want)
+			}
+		}
+	}
+	sameAsGetTenant("before")
+
 	got, err := sqlSt.BatchActiveTenants(ctx, []string{staffOrg, activeOrg, suspOrg, pendingOrg, unreadyOrg, wrongCell, missingOrg, "", "   "})
 	if err != nil {
 		t.Fatal(err)
@@ -371,6 +418,12 @@ func TestBatchActiveTenantsEnforcesServingRules(t *testing.T) {
 	if err != nil || !gotAfter[pendingOrg] {
 		t.Fatalf("BatchActiveTenants after CompleteTenantRevocation = (%+v, %v), want pendingOrg active", gotAfter, err)
 	}
+	sameAsGetTenant("after")
+	// Out of multi mode the directory no longer gates the effective status.
+	if err := st.Settings().SetSetting(ctx, store.TenancyModeSettingKey, "single"); err != nil {
+		t.Fatal(err)
+	}
+	sameAsGetTenant("single")
 }
 
 func TestE2EEBatchedGetDevicesSharesRoomAndSendToDeviceCapped(t *testing.T) {
