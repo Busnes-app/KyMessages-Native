@@ -64,7 +64,8 @@ the server back up. KyQuickStart verifies the activated snapshot before reportin
 - `POST /api/installer/directory` (and `/api/sso/kyidentity/sync`) accepts signed SCIM User
   desired-state events. Canonical positive `meta.version` revisions and body/event
   digests are stored transactionally so exact retries are idempotent and stale/conflicting
-  revisions fail cleanly.
+  revisions fail cleanly (422). A temporary failure answers 503 with `Retry-After`; the same delivery
+  may be sent again.
 - Offboarding (`active: false` / deletion) and `user.mfa_reset` immediately
   revoke active sessions, MFA challenges, device pairings, Web Push subscriptions, and live
   WebSocket connections in the same revocation flow, preventing in-flight sign-ins or pairings

@@ -13,6 +13,12 @@ import (
 	"time"
 )
 
+// ErrDirectoryRefused is an event ApplyInstallerDirectory can never apply as sent. Any other error
+// is a temporary failure: the same event may apply when it is sent again.
+var ErrDirectoryRefused = errors.New("directory event refused")
+
+func refuseDirectory(why string) error { return fmt.Errorf("%w: %s", ErrDirectoryRefused, why) }
+
 // ApplyInstallerDirectory receives authenticated, narrowed directory desired state.
 // It updates only an owned subject and preserves role, local credentials and tickets.
 // It returns the user ID whose access the event revokes, so callers can end live
@@ -20,26 +26,38 @@ import (
 func (s *SQLStore) ApplyInstallerDirectory(ctx context.Context, issuer, subject, event, version, digest string, active, administrator bool, orgID string) (string, error) {
 	revision, err := strconv.ParseUint(version, 10, 64)
 	if err != nil || revision == 0 || strconv.FormatUint(revision, 10) != version {
-		return "", errors.New("invalid directory revision")
+		return "", refuseDirectory("invalid directory revision")
 	}
 	rawConfig, e := s.Settings().GetSetting(ctx, InstallerConfigKey)
 	var config applysetup.Common
+	if e != nil && !errors.Is(e, ErrNotFound) {
+		return "", e
+	}
 	if e != nil || applysetup.DecodeRaw([]byte(rawConfig), &config) != nil || config.SSO == nil || config.SSO.IssuerURL != issuer {
-		return "", errors.New("directory issuer not configured")
+		return "", refuseDirectory("directory issuer not configured")
 	}
 	managed, _, err := s.InstallerIdentity(ctx, issuer, subject)
-	if err != nil || !managed {
-		return "", errors.New("directory issuer not configured")
+	if errors.Is(err, errIdentityNotOwned) || errors.Is(err, ErrNotFound) {
+		return "", refuseDirectory("directory identity is not owned")
+	}
+	if err != nil {
+		return "", err
+	}
+	if !managed {
+		return "", refuseDirectory("directory issuer not configured")
 	}
 	hash := sha256.Sum256([]byte(issuer + "\x00" + subject))
 	key := "installer.user." + hex.EncodeToString(hash[:])
 	value, err := s.Settings().GetSetting(ctx, key)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return "", err
+	}
 	if err != nil {
-		return "", errors.New("directory identity is not assigned")
+		return "", refuseDirectory("directory identity is not assigned")
 	}
 	var owned installerIdentity
 	if json.Unmarshal([]byte(value), &owned) != nil || owned.Issuer != issuer || owned.Subject != subject {
-		return "", errors.New("directory identity binding invalid")
+		return "", refuseDirectory("directory identity binding invalid")
 	}
 	status := "inactive"
 	switch event {
@@ -51,7 +69,7 @@ func (s *SQLStore) ApplyInstallerDirectory(ctx context.Context, issuer, subject,
 		status = "deleted"
 	case "user.deactivated":
 	default:
-		return "", errors.New("unsupported directory event")
+		return "", refuseDirectory("unsupported directory event")
 	}
 	revoked := ""
 	if status != "active" || event == "user.mfa_reset" {
@@ -64,11 +82,13 @@ func (s *SQLStore) ApplyInstallerDirectory(ctx context.Context, issuer, subject,
 	defer tx.Rollback()
 	// Check binding inside the write transaction, before even accepting a duplicate.
 	var storedOrg string
-	if err := tx.QueryRowContext(ctx, s.rebind("SELECT org_id FROM users WHERE id=? AND sso_provider='kyidentity' AND sso_subject=?"), owned.UserID, subject).Scan(&storedOrg); err != nil {
+	if err := tx.QueryRowContext(ctx, s.rebind("SELECT org_id FROM users WHERE id=? AND sso_provider='kyidentity' AND sso_subject=?"), owned.UserID, subject).Scan(&storedOrg); errors.Is(err, sql.ErrNoRows) {
+		return "", refuseDirectory("directory identity drifted")
+	} else if err != nil {
 		return "", err
 	}
 	if storedOrg != orgID {
-		return "", ErrForbidden
+		return "", fmt.Errorf("%w: %w", ErrDirectoryRefused, ErrForbidden)
 	}
 	if event == "user.mfa_reset" {
 		fresh, err := recordMFAReset(ctx, s, tx, "kyidentity", subject, "revision:"+version)
@@ -95,14 +115,14 @@ func (s *SQLStore) ApplyInstallerDirectory(ctx context.Context, issuer, subject,
 			Digest   string
 		}
 		if json.Unmarshal([]byte(prior), &prev) != nil {
-			return "", errors.New("invalid retained directory state")
+			return "", refuseDirectory("invalid retained directory state")
 		}
 		if prev.Revision > revision {
-			return "", errors.New("stale directory event")
+			return "", refuseDirectory("stale directory event")
 		}
 		if prev.Revision == revision {
 			if prev.Digest != digest {
-				return "", errors.New("conflicting directory revision")
+				return "", refuseDirectory("conflicting directory revision")
 			}
 			// A replayed MFA reset must not end sessions signed in since the first
 			// delivery; the per-ping check already covers the sessions it deleted.
@@ -119,7 +139,7 @@ func (s *SQLStore) ApplyInstallerDirectory(ctx context.Context, issuer, subject,
 		return "", err
 	}
 	if previousStatus == "deleted" && status == "active" {
-		return "", errors.New("deleted directory identity cannot be reactivated")
+		return "", refuseDirectory("deleted directory identity cannot be reactivated")
 	}
 	now := time.Now().UTC()
 	result, err := tx.ExecContext(ctx, s.rebind("UPDATE users SET status=?,updated_at=? WHERE id=? AND sso_provider=? AND sso_subject=? AND role=?"), status, now, owned.UserID, "kyidentity", subject, owned.Role)
@@ -131,7 +151,7 @@ func (s *SQLStore) ApplyInstallerDirectory(ctx context.Context, issuer, subject,
 		return "", err
 	}
 	if n != 1 {
-		return "", errors.New("directory identity drifted")
+		return "", refuseDirectory("directory identity drifted")
 	}
 	if revoked != "" {
 		if err = revokeSSOGrants(ctx, s, tx, owned.UserID); err != nil {
