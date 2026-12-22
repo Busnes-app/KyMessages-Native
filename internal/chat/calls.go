@@ -119,6 +119,7 @@ type CallManager struct {
 	// userActive, when set, reports whether a member's account still serves; reconciliation
 	// takes out of their calls the peers whose account does not (a missed revocation).
 	userActive   func(ctx context.Context, userID string) (bool, error)
+	unavailable  func(ctx context.Context) bool
 	cleanupLease func(context.Context) (bool, error)
 	routing      *roomRouting
 
@@ -871,10 +872,31 @@ func (m *CallManager) SetUserCheck(fn func(ctx context.Context, userID string) (
 	m.userActive = fn
 }
 
+// SetUnavailableCheck registers what ReconcileTenants asks first: while it reports true (multi
+// mode with a stale organization directory) no org can be served, so every call ends.
+func (m *CallManager) SetUnavailableCheck(fn func(ctx context.Context) bool) {
+	m.unavailable = fn
+}
+
 // ReconcileTenants takes the peers of every call whose org is no longer active out of their
 // calls, so a tenant.revoked notification this pod missed still takes effect, and with a user
-// check the member peers whose account no longer serves, for a missed user revocation.
+// check the member peers whose account no longer serves, for a missed user revocation. While
+// the unavailable check reports true, it takes every peer out of every call on this pod: the
+// same seat eviction as a revocation (LiveKit participants included), and nothing else, so
+// sessions, devices and keys stay and the members can call again once service is back.
 func (m *CallManager) ReconcileTenants(ctx context.Context) {
+	if m.unavailable != nil && m.unavailable(ctx) {
+		m.mu.Lock()
+		tenants := map[string]struct{}{}
+		for _, c := range m.calls {
+			tenants[c.session.TenantID] = struct{}{}
+		}
+		m.mu.Unlock()
+		for tenantID := range tenants {
+			m.RevokeTenant(ctx, tenantID)
+		}
+		return
+	}
 	if m.cleanupLease != nil {
 		if held, err := m.cleanupLease(ctx); err == nil && held {
 			if err := m.chatStore.PruneCallSeats(ctx, DefaultGuestLeaveGrace*5/4); err != nil {

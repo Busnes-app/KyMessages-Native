@@ -377,6 +377,60 @@ describe('HybridCallController SFU/P2P handoff', () => {
     expect(audio.readyState).toBe('ended');
   });
 
+  // The server closes a call socket with 1013 when it cannot serve the session for now (and takes
+  // the call's seats): the call ends through onUnavailable, or as ended without it. Nothing else.
+  it.each([true, false])('ends the call when its socket closes as unavailable (onUnavailable %s)', async (withHandler) => {
+    vi.useFakeTimers();
+    class WireSocket {
+      static instances: WireSocket[] = [];
+      readyState = 0;
+      onopen: (() => void) | null = null;
+      onclose: ((ev: { code: number }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onmessage: ((event: { data: string }) => void) | null = null;
+      constructor(readonly url: string) { WireSocket.instances.push(this); }
+      open() { this.readyState = 1; this.onopen?.(); }
+      emit(value: unknown) { this.onmessage?.({ data: JSON.stringify(value) }); }
+      send() {}
+      close(code = 1000) { this.readyState = 3; this.onclose?.({ code }); }
+    }
+    vi.stubGlobal('WebSocket', WireSocket);
+    const audio = makeFakeTrack('audio');
+    Object.defineProperty(navigator, 'mediaDevices', {
+      value: { getUserMedia: vi.fn().mockResolvedValue(makeFakeStream([audio])) }, configurable: true,
+    });
+    const response: CallJoinResponse = {
+      call_id: 'call_owned', room_id: 'room_owned', peer_id: 'peer_old',
+      call_ws_path: '/api/v1/rooms/room_owned/calls/ws', mode: 'sfu_livekit', epoch: 1,
+      sfu_sticky: true, ice_servers: [], livekit_url: 'wss://lk.example.test', livekit_token: 'initial', peers: [],
+    };
+    const onEnded = vi.fn();
+    const onUnavailable = vi.fn();
+    const onKeyFailure = vi.fn();
+    const controller = new HybridCallController({ localUserId: 'alice', localDisplayName: 'Alice', isGuest: false,
+      socket: () => ({ sendCallMedia: vi.fn() }) as unknown as ChatSocket, rejoin: vi.fn().mockResolvedValue(response),
+      onEnded, onKeyFailure, ...(withHandler ? { onUnavailable } : {}), onChange: () => undefined });
+    const started = controller.start(response, { audio: true, video: false, protectIp: true });
+    await Promise.resolve();
+    const wire = WireSocket.instances[0];
+    wire.open();
+    wire.emit({ t: 'hello' });
+    await started;
+    wire.close(1013); // no `unavailable` event: the close code alone carries it
+    await vi.advanceTimersByTimeAsync(0);
+    if (withHandler) {
+      expect(onUnavailable).toHaveBeenCalledTimes(1);
+      expect(onEnded).not.toHaveBeenCalled();
+      controller.dispose();
+    } else {
+      expect(onEnded).toHaveBeenCalledTimes(1);
+      expect(audio.readyState).toBe('ended');
+    }
+    expect(onKeyFailure).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(WireSocket.instances).toHaveLength(1); // the ended call does not reconnect its socket
+  });
+
   it.each(['same-seat', 'replacement-seat', 'refused', 'unanswered-offerer', 'healthy-offerer'])('recovers P2P signaling without silently dropping media (%s)', async (scenario) => {
     vi.useFakeTimers();
     const isOfferer = scenario.endsWith('offerer');

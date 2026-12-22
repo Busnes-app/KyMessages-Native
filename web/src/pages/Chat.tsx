@@ -133,7 +133,11 @@ interface ChatProps {
   onLogout?: () => void;
   onAuthRevoked?: () => void;
   onActiveCallChange?: (summary: ActiveCallSummary | null) => void;
+  /** The socket is (or is no longer) closed as unavailable: App hides every signed-in view. */
+  onUnavailableChange?: (unavailable: boolean) => void;
 }
+
+const CALL_UNAVAILABLE = 'The call ended because the service is temporarily unavailable.';
 
 type ActiveModal = 'none' | 'new-channel' | 'new-dm' | 'search' | 'verify-device' | 'bots';
 
@@ -179,6 +183,7 @@ export const Chat: React.FC<ChatProps> = ({
   onLogout,
   onAuthRevoked,
   onActiveCallChange,
+  onUnavailableChange,
 }) => {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
@@ -284,6 +289,7 @@ export const Chat: React.FC<ChatProps> = ({
   const isActiveRef = useRef(isActive);
   const onAuthRevokedRef = useRef(onAuthRevoked);
   const onActiveCallChangeRef = useRef(onActiveCallChange);
+  const onUnavailableChangeRef = useRef(onUnavailableChange);
   const pendingJumpRef = useRef(pendingJump);
   const callRoomIdRef = useRef<string | null>(null);
 
@@ -393,6 +399,7 @@ export const Chat: React.FC<ChatProps> = ({
   isActiveRef.current = isActive;
   onAuthRevokedRef.current = onAuthRevoked;
   onActiveCallChangeRef.current = onActiveCallChange;
+  onUnavailableChangeRef.current = onUnavailableChange;
   pendingJumpRef.current = pendingJump;
   callRoomIdRef.current = callSnap?.roomId ?? null;
 
@@ -859,7 +866,7 @@ export const Chat: React.FC<ChatProps> = ({
           onAuthRevokedRef.current?.();
           return;
         case 'unavailable':
-          return; // the socket's status hides the content until it is live again
+          return; // a hint: the socket's status (set by this event or by close code 1013) acts
         case 'to_device':
           receiveRoomKeys();
           return;
@@ -1834,6 +1841,20 @@ export const Chat: React.FC<ChatProps> = ({
     }
   }, []);
 
+  // The server cannot serve this session for now (a stale organization directory): App hides
+  // every signed-in view, and a running call ends (the server takes its seats too). Nothing else
+  // is dropped: the session, this browser's keys and drafts stay, and the socket reconnects.
+  const endCallUnavailable = useCallback(() => {
+    if (!callCtrlRef.current) return;
+    void handleLeaveCall().then(() => setBannerError(CALL_UNAVAILABLE));
+  }, [handleLeaveCall]);
+  useEffect(() => {
+    const unavailable = wsStatus === 'unavailable';
+    onUnavailableChangeRef.current?.(unavailable);
+    if (unavailable) endCallUnavailable();
+  }, [wsStatus, endCallUnavailable]);
+  useEffect(() => () => onUnavailableChangeRef.current?.(false), []);
+
   // Keep in-call keyboard shortcuts (Cmd/Ctrl+Shift+M/O/E/H) working across room switches & Settings.
   useEffect(() => {
     if (!callSnap) return;
@@ -1915,6 +1936,9 @@ export const Chat: React.FC<ChatProps> = ({
         onEnded: () => { callCtrlRef.current = null; setCallSnap(null); setCallExpanded(false); },
         // Rotation v2: a key that cannot be applied ends the call; one at its generation ceiling
         // leaves and joins again, which gives a fresh peer ID and key state.
+        onUnavailable: () => {
+          if (callCtrlRef.current === ctrl) endCallUnavailable();
+        },
         onKeyFailure: (restart, message) => {
           if (callCtrlRef.current !== ctrl) return;
           void handleLeaveCall().then(() => {
@@ -2128,20 +2152,6 @@ export const Chat: React.FC<ChatProps> = ({
         <p style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem' }}>
           <Loader2 size={15} className="ky-spin" aria-hidden="true" />
           <span>Connecting to {title}…</span>
-        </p>
-      </div>
-    );
-  }
-
-  // The server cannot serve this session for now (its organization directory is out of date):
-  // nothing is shown, the session and this browser's keys stay, and the socket reconnects.
-  if (wsStatus === 'unavailable') {
-    return (
-      <div className="chat-empty-stage" style={{ height: '100dvh' }} role="status">
-        <img src="/app-icon.png" width={36} height={36} alt="" />
-        <p style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem' }}>
-          <Loader2 size={15} className="ky-spin" aria-hidden="true" />
-          <span>{title} is temporarily unavailable. Trying again…</span>
         </p>
       </div>
     );

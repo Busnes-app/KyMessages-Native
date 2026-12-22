@@ -17,7 +17,7 @@ class FakeWebSocket {
   onopen: (() => void) | null = null;
   onmessage: ((ev: { data: string }) => void) | null = null;
   onerror: (() => void) | null = null;
-  onclose: (() => void) | null = null;
+  onclose: ((ev: { code: number }) => void) | null = null;
 
   constructor(public readonly url: string) {
     FakeWebSocket.instances.push(this);
@@ -28,9 +28,9 @@ class FakeWebSocket {
     this.sent.push(data);
   }
 
-  close() {
+  close(code = 1000) {
     this.readyState = 3;
-    this.onclose?.();
+    this.onclose?.({ code });
   }
 
   emit(payload: unknown) {
@@ -312,48 +312,133 @@ describe('Native Chat page', () => {
     await waitFor(() => expect(onAuthRevoked).toHaveBeenCalledTimes(1));
   });
 
-  // The server closes the socket as "unavailable" when it cannot decide whether the session may
-  // be served (an organization directory gone stale): the page hides the content but is not
-  // signed out, keeps its device, reconnects, and shows everything again once the socket is live.
-  it('hides the content on an unavailable socket without signing out, and comes back on reconnect', async () => {
+  // The server closes the socket with 1013 when it cannot serve the session for now (a stale
+  // organization directory) and takes the call's seats. The page reports it (App hides every
+  // signed-in view), ends a running call saying why, and is not signed out.
+  it('ends a running call and reports an unavailable socket without signing out', async () => {
+    const start = vi.spyOn(HybridCallController.prototype, 'start').mockResolvedValue(undefined);
+    const dispose = vi.spyOn(HybridCallController.prototype, 'dispose');
     const onAuthRevoked = vi.fn();
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (input: RequestInfo | URL) => {
-        const url = String(input);
-        if (url === '/api/v1/bootstrap') {
-          return json({
-            user: { id: 'u_alice', username: 'alice', display_name: 'Alice', role: 'user' },
-            tenant: { id: 'org_a', slug: 'org-a', display_name: 'Org A', plan: 'hosted' },
-            rooms: [{ id: 'rm_gen', tenant_id: 'org_a', kind: 'channel', name: 'general', topic: '', is_private: false, last_seq: 1,
-              created_by: 'u_alice', created_at: 1_700_000_000_000, role: 'owner', last_read_seq: 1, unread_count: 0, notify_mode: 'all' }],
-          });
-        }
-        if (url === '/api/v1/users') return json({ users: [{ id: 'u_alice', username: 'alice', display_name: 'Alice' }] });
-        if (url.startsWith('/api/v1/rooms/rm_gen/messages')) {
-          return json({ messages: [{ id: 'msg_1', tenant_id: 'org_a', room_id: 'rm_gen', seq: 1, sender_id: 'u_alice', sender_name: 'Alice',
-            encoding: 'plain_v1', body: 'Still here after the outage', created_at: 1_700_000_000_000, reactions: [] }], has_more: false });
-        }
-        return json({});
-      }),
-    );
+    const onUnavailableChange = vi.fn();
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/v1/bootstrap') {
+        return json({
+          user: { id: 'u_alice', username: 'alice', display_name: 'Alice', role: 'user' },
+          tenant: { id: 'org_a', slug: 'org-a', display_name: 'Org A', plan: 'hosted' },
+          rooms: [{ id: 'rm_gen', tenant_id: 'org_a', kind: 'channel', name: 'general', topic: '', is_private: false, last_seq: 0,
+            created_by: 'u_alice', created_at: Date.now(), role: 'owner', last_read_seq: 0, unread_count: 0, notify_mode: 'all' }],
+        });
+      }
+      if (url.startsWith('/api/v1/rooms/rm_gen/messages')) return json({ messages: [], has_more: false });
+      if (url === '/api/v1/rooms/rm_gen/calls/join') {
+        return json({ call_id: 'c1', room_id: 'rm_gen', mode: 'p2p_mesh', epoch: 1, peers: [{ user_id: 'u_alice', display_name: 'Alice' }] });
+      }
+      if (url === '/api/v1/rooms/rm_gen/calls/leave') return json({ code: 'tenancy_stale' }, 503);
+      return json({ error: 'not found' }, 404);
+    }));
+    try {
+      render(<Chat onAuthRevoked={onAuthRevoked} onUnavailableChange={onUnavailableChange} />);
+      await screen.findByRole('heading', { name: 'Welcome to #general' });
+      fireEvent.click(screen.getByRole('button', { name: 'Audio call' }));
+      await waitFor(() => expect(start).toHaveBeenCalled());
+      expect(onUnavailableChange).not.toHaveBeenCalledWith(true);
+
+      act(() => FakeWebSocket.instances[0].close(1013)); // the close code alone carries it
+      await waitFor(() => expect(onUnavailableChange).toHaveBeenLastCalledWith(true));
+      expect(await screen.findByText('The call ended because the service is temporarily unavailable.')).toBeTruthy();
+      expect(dispose).toHaveBeenCalled();
+      expect(onAuthRevoked).not.toHaveBeenCalled(); // the reconnect: App.unavailable.test.tsx
+    } finally {
+      start.mockRestore();
+      dispose.mockRestore();
+    }
+  });
+
+  // Security: hiding the page must never leave media flowing that nobody here can see or stop.
+  // On an unavailable socket (the event, or a bare 1013 close) a running peer-to-peer call stops
+  // at once, before any answer from the server: every local track is stopped and every peer
+  // connection closed. The session and device stay.
+  it.each([
+    ['the unavailable event', (ws: FakeWebSocket) => { ws.emit({ t: 'unavailable' }); ws.close(1006); }],
+    ['a bare 1013 close', (ws: FakeWebSocket) => ws.close(1013)],
+  ])('stops a peer-to-peer call at once on %s', async (_, goUnavailable) => {
+    const tracks: { kind: string; id: string; readyState: string; enabled: boolean; stop: () => void }[] = [];
+    const track = (kind: string) => {
+      const t = { kind, id: `${kind}-${tracks.length}`, readyState: 'live', enabled: true, stop: () => { t.readyState = 'ended'; } };
+      tracks.push(t);
+      return t;
+    };
+    const stream = (ts: unknown[]) => ({ id: 's', getTracks: () => ts, getAudioTracks: () => ts, getVideoTracks: () => [], addTrack: (t: unknown) => ts.push(t), removeTrack: () => undefined });
+    class PeerConnection {
+      static instances: PeerConnection[] = [];
+      transceivers: unknown[] = [];
+      connectionState = 'new';
+      signalingState = 'stable';
+      localDescription: unknown = null;
+      remoteDescription = null;
+      onicecandidate: unknown = null;
+      ontrack: unknown = null;
+      oniceconnectionstatechange: unknown = null;
+      close = vi.fn(() => { this.connectionState = 'closed'; });
+      constructor() { PeerConnection.instances.push(this); }
+      addTrack(t: { kind: string }) {
+        const sender = { track: t, replaceTrack: async () => undefined };
+        this.transceivers.push({ direction: 'sendrecv', currentDirection: null, sender, receiver: { track: { kind: t.kind, readyState: 'live' } }, setCodecPreferences: () => undefined });
+        return sender;
+      }
+      getTransceivers() { return this.transceivers; }
+      getSenders() { return (this.transceivers as { sender: unknown }[]).map((x) => x.sender); }
+      createOffer = async () => ({ type: 'offer', sdp: 'offer' });
+      setLocalDescription = async (d: unknown) => { this.localDescription = d; };
+      setRemoteDescription = async () => undefined;
+      addIceCandidate = async () => undefined;
+      addEventListener() {}
+      removeEventListener() {}
+      getStats = async () => new Map();
+    }
+    vi.stubGlobal('RTCPeerConnection', PeerConnection);
+    vi.stubGlobal('RTCSessionDescription', class { constructor(d: object) { Object.assign(this, d); } });
+    vi.stubGlobal('RTCRtpScriptTransform', class { constructor(_w: unknown, public options: unknown) {} });
+    vi.stubGlobal('Worker', class { postMessage() {} terminate() {} onmessage = null; onerror = null; onmessageerror = null; });
+    vi.stubGlobal('MediaStream', class { getTracks() { return []; } getAudioTracks() { return []; } getVideoTracks() { return []; } addTrack() {} removeTrack() {} getTrackById() { return null; } });
+    Object.defineProperty(navigator, 'mediaDevices', { value: { getUserMedia: vi.fn(async () => stream([track('audio')])) }, configurable: true });
+    const peer = { user_id: 'u_alice', display_name: 'Alice', is_guest: false, audio: true, video: false, screen_share: false, protect_ip: false, joined_at: 1 };
+    const me = { ...peer, peer_id: 'a-alice' };
+    const bob = { ...peer, peer_id: 'z-bob', user_id: 'u_bob', display_name: 'Bob' };
+    const onAuthRevoked = vi.fn();
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/v1/bootstrap') {
+        return json({
+          user: { id: 'u_alice', username: 'alice', display_name: 'Alice', role: 'user' },
+          tenant: { id: 'org_a', slug: 'org-a', display_name: 'Org A', plan: 'hosted' },
+          rooms: [{ id: 'rm_gen', tenant_id: 'org_a', kind: 'channel', name: 'general', topic: '', is_private: false, last_seq: 0,
+            created_by: 'u_alice', created_at: Date.now(), role: 'owner', last_read_seq: 0, unread_count: 0, notify_mode: 'all' }],
+        });
+      }
+      if (url.startsWith('/api/v1/rooms/rm_gen/messages')) return json({ messages: [], has_more: false });
+      if (url === '/api/v1/rooms/rm_gen/calls/join') {
+        return json({ call_id: 'c1', room_id: 'rm_gen', peer_id: 'a-alice', mode: 'p2p_mesh', epoch: 1, sfu_sticky: false, ice_servers: [], peers: [me, bob] });
+      }
+      if (url === '/api/v1/rooms/rm_gen/calls/leave') return json({ code: 'tenancy_stale' }, 503);
+      return json({ error: 'not found' }, 404);
+    }));
     render(<Chat onAuthRevoked={onAuthRevoked} />);
-    expect(await screen.findByText('Still here after the outage')).toBeTruthy();
-    await waitFor(() => expect(FakeWebSocket.instances.length).toBe(1));
-    const first = FakeWebSocket.instances[0];
+    await screen.findByRole('heading', { name: 'Welcome to #general' });
+    fireEvent.click(screen.getByRole('button', { name: 'Audio call' }));
+    await waitFor(() => expect(PeerConnection.instances).toHaveLength(1));
+    await waitFor(() => expect(PeerConnection.instances[0].transceivers.length).toBeGreaterThan(0));
+    const pc = PeerConnection.instances[0];
+    expect(tracks.every((t) => t.readyState === 'live')).toBe(true);
+    expect(pc.close).not.toHaveBeenCalled();
 
-    act(() => {
-      first.emit({ t: 'unavailable' });
-      first.close();
-    });
-    expect(await screen.findByText(/temporarily unavailable/)).toBeTruthy();
-    expect(screen.queryByText('Still here after the outage')).toBeNull();
-    expect(onAuthRevoked).not.toHaveBeenCalled();
-
-    // The socket reconnects by itself (here the server serves again): the content is back.
-    await waitFor(() => expect(FakeWebSocket.instances.length).toBe(2), { timeout: 3000 });
-    expect(await screen.findByText('Still here after the outage')).toBeTruthy();
-    expect(screen.queryByText(/temporarily unavailable/)).toBeNull();
+    act(() => goUnavailable(FakeWebSocket.instances[0]));
+    // Synchronously with the status: no server answer is awaited.
+    expect(tracks.length).toBeGreaterThan(0);
+    expect(tracks.every((t) => t.readyState === 'ended')).toBe(true);
+    expect(pc.close).toHaveBeenCalled();
+    expect(await screen.findByText('The call ended because the service is temporarily unavailable.')).toBeTruthy();
     expect(onAuthRevoked).not.toHaveBeenCalled();
   });
 

@@ -428,6 +428,8 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		lobbyMgr.UseShared(st.GuestSessions())
 		callMgr.EnableRoomRouting()
 		chatHub.EnableRoomCalls(callMgr.HandleRoomDisconnect)
+		// A stale organization directory ends every call on its next reconciliation.
+		callMgr.SetUnavailableCheck(s.tenancyStale)
 	}
 
 	// Every step runs; any failure is returned so a pending org revocation stays pending (DB-M6).

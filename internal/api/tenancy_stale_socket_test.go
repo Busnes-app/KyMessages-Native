@@ -17,8 +17,9 @@ import (
 )
 
 // An organization directory gone stale is no sign-out. Live sockets close as unavailable (an
-// "unavailable" event, close code 1013), never with auth.revoked; the sessions stay, and new
-// sockets are refused with 503 while it lasts. Once a sync succeeds, the same session connects
+// "unavailable" event, close code 1013), never with auth.revoked; running calls end (the seats
+// go at the next call reconciliation, as for a revocation); the sessions stay, and new sockets
+// and call joins are refused with 503 while it lasts. Once a sync succeeds, the same session connects
 // again (no new sign-in, so no new device), and an org KyIdentity suspended meanwhile gets the
 // definite answer.
 func TestStaleTenancyClosesSocketsAsUnavailableNotRevoked(t *testing.T) {
@@ -36,8 +37,19 @@ func TestStaleTenancyClosesSocketsAsUnavailableNotRevoked(t *testing.T) {
 	}
 	_, suspendedTok := createOrgUser(t, e.st, "usr_stalews_susp", "stalewssusp", "user", suspended)
 	_, keptTok := createOrgUser(t, e.st, "usr_stalews_kept", "stalewskept", "user", kept)
+	room := roomOf(t, doBearerJSON(t, e.srv, http.MethodPost, "/api/v1/rooms", keptTok, map[string]any{"kind": "channel", "name": "stale call"}, nil))
+	joinCall := func() *httptest.ResponseRecorder {
+		return doBearerJSON(t, e.srv, http.MethodPost, "/api/v1/rooms/"+room+"/calls/join", keptTok, map[string]bool{"audio": true}, nil)
+	}
+	inCall := func() bool {
+		state := api.CallStateForTest(e.srv, room)
+		return state != nil && len(state.Peers) > 0
+	}
 	if err := e.srv.EnforceTenancyFreshness(ctx); err != nil {
 		t.Fatal(err)
+	}
+	if r := joinCall(); r.Code != http.StatusOK || !inCall() {
+		t.Fatalf("call join before the outage: %d %s", r.Code, r.Body)
 	}
 	hub := api.ChatHubForTest(e.srv)
 	hub.SetPingIntervalForTest(time.Hour) // only the sweeps this test runs
@@ -128,6 +140,13 @@ func TestStaleTenancyClosesSocketsAsUnavailableNotRevoked(t *testing.T) {
 			t.Fatalf("%s socket got %v before closing, want only %q (never auth.revoked)", name, seen, chat.EventUnavailable)
 		}
 	}
+	api.ReconcileCallsForTest(e.srv, ctx)
+	if inCall() {
+		t.Fatal("a call still holds its seats on a stale directory")
+	}
+	if r := joinCall(); r.Code != http.StatusServiceUnavailable || !strings.Contains(r.Body.String(), "tenancy_stale") {
+		t.Fatalf("call join while stale: %d %s, want 503 tenancy_stale", r.Code, r.Body)
+	}
 	for name, tok := range map[string]string{"suspended": suspendedTok, "kept": keptTok} {
 		if _, err := e.st.Sessions().GetSession(ctx, crypto.SHA256Hex([]byte(tok))); err != nil {
 			t.Fatalf("%s session after the stale sweep: %v, want it kept", name, err)
@@ -146,6 +165,9 @@ func TestStaleTenancyClosesSocketsAsUnavailableNotRevoked(t *testing.T) {
 	}
 	if _, _, err := dial(keptTok); err != nil {
 		t.Fatalf("the kept org's session did not reconnect after the sync: %v", err)
+	}
+	if r := joinCall(); r.Code != http.StatusOK || !inCall() {
+		t.Fatalf("call join after the sync: %d %s", r.Code, r.Body)
 	}
 	_, code, err := dial(suspendedTok)
 	if err == nil || (code != http.StatusUnauthorized && code != http.StatusForbidden) {

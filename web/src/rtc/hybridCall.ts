@@ -102,6 +102,8 @@ export interface HybridCallControllerOptions {
    * and joined again for a fresh key state (§1.5). The controller is disposed either way.
    */
   onKeyFailure?: (restart: boolean, message: string) => void;
+  /** The call socket closed as unavailable (close code 1013): the caller ends the call. */
+  onUnavailable?: () => void;
 }
 
 const PROTECT_IP_TIMEOUT_MS = 10_000;
@@ -198,6 +200,11 @@ export class HybridCallController {
       const socket = new ChatSocket({
         onStatus: (status) => {
           if (status === 'revoked') this.dispose();
+          // The server cannot serve the session for now and has taken the call's seats.
+          if (status === 'unavailable') {
+            if (this.opts.onUnavailable) this.opts.onUnavailable();
+            else { this.dispose(); this.opts.onEnded?.(); }
+          }
         },
         onEvent: (event) => {
           if (event.kind === 'hello') {

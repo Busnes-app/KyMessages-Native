@@ -13,6 +13,14 @@ import (
 // ChatHubForTest is the server's live socket hub. Test-only.
 func ChatHubForTest(s *Server) *chat.Hub { return s.chatHub }
 
+// ReconcileCallsForTest runs one call reconciliation tick now. Test-only.
+func ReconcileCallsForTest(s *Server, ctx context.Context) { s.calls.ReconcileTenants(ctx) }
+
+// CallStateForTest is the call this replica holds in roomID, or nil. Test-only.
+func CallStateForTest(s *Server, roomID string) *chat.CallStatePayload {
+	return s.calls.GetState(roomID)
+}
+
 // SetRecoveryClientForTest replaces the KyRecovery pairing client. Test-only: this file is not
 // part of the package build.
 func SetRecoveryClientForTest(s *Server, p recoveryClient) { s.recovery = p }

@@ -143,8 +143,11 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   `/api/` route answers 503 `tenancy_stale` with `Retry-After` except `/api/settings` (public tier only) and
   KyIdentity's signed `/api/sso/kyidentity/sync` and `/logout`; `isTenantActive` answers
   `errTenancyStale` (wrapping `chat.ErrUnavailable`), never a definite inactive, so the hub's sweep
-  closes member and bot sockets with an `unavailable` event and close code 1013, never
-  `auth.revoked` (clients keep their session and device and reconnect), and pushes stop;
+  closes member and bot sockets with close code 1013 (the meaning; the `unavailable` event
+  queued before it is only a hint and may be lost), never `auth.revoked` (clients keep their
+  session and device and reconnect), and pushes stop; the next call reconciliation
+  (`CallManager.SetUnavailableCheck(s.tenancyStale)`, every 30 s) takes every seat out of every
+  call on the replica, as a revocation does but touching no session or key, and joins get 503;
   `batchTenantsActive` confirms nothing (each socket falls back to that check) and
   `isMeetingGuestsAllowed` answers inactive (guests hold no keys); `GET /readyz` answers 503 `{"status":"tenancy_stale"}`, else 200. The age
   (`store.TenancySettingAge`, computed on the database) is cached with the local monotonic time

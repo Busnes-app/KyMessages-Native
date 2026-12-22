@@ -639,13 +639,17 @@ export interface ChatSocketHandlers {
   onReconnect: () => void;
 }
 
+/** The server's close code for a session it cannot serve right now (RFC 6455 1013). */
+const CLOSE_TRY_AGAIN_LATER = 1013;
+
 /** Single multiplexed WebSocket connection to /api/v1/ws (or confined /api/meet/{token}/ws) with bounded exponential backoff. */
 export class ChatSocket {
   private ws: WebSocket | null = null;
   private closed = false;
   private revoked = false;
-  // The server said it cannot serve this session for now: the status stays 'unavailable' through
-  // the reconnect attempts until a socket is live again.
+  // The server said it cannot serve this session for now (close code 1013, try again later; an
+  // `unavailable` event before it is only a hint and may be lost): the status stays 'unavailable'
+  // through the reconnect attempts until a socket is live again.
   private unavailable = false;
   private attempt = 0;
   private hasConnectedOnce = false;
@@ -729,12 +733,13 @@ export class ChatSocket {
       // Close event handles reconnect scheduling.
     };
 
-    socket.onclose = () => {
+    socket.onclose = (ev?: CloseEvent) => {
       this.stopPing();
       if (this.ws === socket) {
         this.ws = null;
       }
       if (this.closed || this.revoked) return;
+      if (ev?.code === CLOSE_TRY_AGAIN_LATER) this.unavailable = true;
       this.scheduleReconnect();
     };
   }
@@ -844,13 +849,13 @@ export class ChatSocket {
   private scheduleReconnect(): void {
     if (this.closed || this.revoked) return;
     this.handlers.onStatus(this.unavailable ? 'unavailable' : 'reconnecting');
+    // Half the backoff is random, so the sockets one outage closed together come back spread out.
     const baseMs = Math.min(1000 * 2 ** this.attempt, 15000);
-    const jitter = Math.floor(Math.random() * 400);
     this.attempt = Math.min(this.attempt + 1, 6);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.connect();
-    }, baseMs + jitter);
+    }, baseMs / 2 + Math.floor(Math.random() * (baseMs / 2)));
   }
 }
 

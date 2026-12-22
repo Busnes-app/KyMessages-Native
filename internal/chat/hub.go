@@ -1839,7 +1839,8 @@ func (h *Hub) sweepSessions(ctx context.Context) {
 		valid, err := h.sessionValid(vctx, k.userID, k.sessionHash)
 		vcancel()
 		// Access that cannot be decided is refused without a sign-out: the client keeps its
-		// device and reconnects once the server can answer.
+		// device and reconnects once the server can answer. Close code 1013 carries that; the
+		// event queued before it is only a hint (a full queue drops it).
 		if errors.Is(err, ErrUnavailable) {
 			if unavailableFrame == nil {
 				unavailableFrame, _ = json.Marshal(Event{Type: EventUnavailable})
