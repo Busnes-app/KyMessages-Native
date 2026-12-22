@@ -920,6 +920,62 @@ describe('HybridCallController call encryption (E6)', () => {
     }
   });
 
+  // A pipe that broke while its end was not meant to carry media (a camera turned off: no track;
+  // a transceiver negotiated inactive) is not forgotten: the same sender or receiver can be used
+  // again, and its frames would go nowhere. The call ends when it carries media again, and stays
+  // up while it does not; a link whose connection closed (the peer left) is forgotten.
+  for (const legacy of [false, true]) {
+    it(`ends the call when an end whose pipe broke while unused is used again (${legacy ? 'encoded streams' : 'worker'})`, async () => {
+      const make = async () => {
+        const failed = vi.fn();
+        const t = setup(false, false, legacy, failed);
+        await t.controller.start(t.response, { audio: false, video: false, protectIp: false });
+        await new Promise((r) => setTimeout(r, 0));
+        const pc = t.PeerConnection.instances[0];
+        const post = (t.workers[0] as unknown as { onmessage: ((e: { data: unknown }) => void) | null } | undefined)?.onmessage;
+        const end = (side: 'send' | 'recv') => side === 'send' ? pc.transceiver.sender : pc.transceiver.receiver;
+        const breakPipe = (side: 'send' | 'recv') => legacy
+          ? t.pipes.find((p) => p.side === side)!.c.error(new Error('pipe broke'))
+          : post!({ data: { pipe: { peer: 'z-bob', kind: 'audio', side, link: (end(side).transform as { options: { link: number } }).options.link } } });
+        return { t, pc, failed, breakPipe };
+      };
+      const cameraBack = await make();
+      const turnedActive = await make();
+      const stillOff = await make();
+      const left = await make();
+      const linksBefore = (left.t.controller as unknown as { frames: { linkCount: number } }).frames.linkCount;
+      vi.useFakeTimers();
+      try {
+        for (const c of [cameraBack, stillOff, left]) {
+          c.pc.transceiver.sender.track = null;
+          c.breakPipe('send');
+        }
+        turnedActive.pc.transceiver.currentDirection = 'inactive';
+        turnedActive.breakPipe('recv');
+        await vi.advanceTimersByTimeAsync(10_000); // past the grace: each is retired, none ends the call
+        for (const c of [cameraBack, turnedActive, stillOff, left]) expect(c.failed).not.toHaveBeenCalled();
+
+        left.t.controller.handleCallState({ call_id: 'c', room_id: 'r', mode: 'p2p_mesh', epoch: 1, sfu_sticky: false, active: true,
+          peers: left.t.response.peers.filter((p) => p.peer_id !== 'z-bob') });
+        expect(left.pc.close).toHaveBeenCalled();
+        expect((left.t.controller as unknown as { frames: { linkCount: number } }).frames.linkCount).toBeLessThan(linksBefore);
+        left.pc.transceiver.sender.track = { readyState: 'live' };
+        cameraBack.pc.transceiver.sender.track = { readyState: 'live' }; // replaceTrack on the same sender
+        turnedActive.pc.transceiver.currentDirection = 'sendrecv'; // a renegotiation made it active again
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(cameraBack.failed).toHaveBeenCalledExactlyOnceWith(false, 'Encrypted call media stopped: the call encryption failed');
+        expect(turnedActive.failed).toHaveBeenCalledExactlyOnceWith(false, 'Encrypted call media stopped: the call encryption failed');
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(stillOff.failed).not.toHaveBeenCalled();
+        expect(left.failed).not.toHaveBeenCalled();
+        expect(cameraBack.failed).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+        for (const c of [cameraBack, turnedActive, stillOff, left]) c.t.controller.dispose();
+      }
+    });
+  }
+
   // The frame cipher keeps no link of a connection that closed: many joins and leaves bring the
   // link count back to where it started.
   it('forgets the links of people who left', async () => {

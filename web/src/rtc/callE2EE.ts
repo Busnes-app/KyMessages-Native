@@ -108,11 +108,16 @@ export class CallFrames implements KeySink {
   private readonly attached = new WeakSet<object>();
   private closed = false;
   // Each attached sender or receiver by link number, until its peer connection closes (forget, or
-  // found closed) or it is retired after a broken pipe.
+  // found closed).
   private readonly links = new Map<number, FrameLink>();
   private lastLink = 0;
   // Broken pipes not yet decided, by link: each cancels its timers and listener.
   private readonly pending = new Map<number, () => void>();
+  // Links whose pipe broke while they were not meant to carry media (pipeBroke), watched every
+  // PIPE_DEAD_CHECK until their connection closes: the same sender or receiver can be used again
+  // (a camera turned back on, a transceiver turned active), and its pipe never comes back.
+  private readonly dead = new Set<number>();
+  private deadCheck: ReturnType<typeof setInterval> | undefined;
 
   /**
    * onFailed hears each peer whose received frames do not open (stall recovery, §1.2); onBroken
@@ -201,18 +206,19 @@ export class CallFrames implements KeySink {
    * neither carrying nor retired then (its connection is down, as in an ICE restart) keeps the
    * failure pending and is decided again each time that connection is connected or closes. One
    * that has neither come back nor been retired PIPE_PENDING_LIMIT after the break ends the call.
+   * A retired link is not forgotten: it stays dead, and the call ends if it is used again (bury).
    */
   private pipeBroke(id: number): void {
     const link = this.links.get(id);
     if (this.closed || !link || this.pending.has(id)) return;
-    // True once decided: the call ended, or the link is retired (and forgotten).
+    // True once decided: the call ended, or the link is retired (and dead).
     const decide = (): boolean => {
       if (link.carries()) {
         this.fail('the call encryption failed');
         return true;
       }
       if (!link.retired()) return false;
-      this.unlink(id);
+      this.bury(id);
       return true;
     };
     const onState = () => {
@@ -227,7 +233,7 @@ export class CallFrames implements KeySink {
     }, PIPE_GRACE);
     const limit = setTimeout(() => {
       cancel();
-      if (link.retired()) this.unlink(id);
+      if (link.retired()) this.bury(id);
       else this.fail('the call encryption failed');
     }, PIPE_PENDING_LIMIT);
     const cancel = () => {
@@ -239,10 +245,35 @@ export class CallFrames implements KeySink {
     this.pending.set(id, cancel);
   }
 
+  /**
+   * Keeps watching a link whose pipe broke while it was retired. Retired is not for ever: a
+   * track put back on its sender, or its transceiver turned active again, reuses the same end,
+   * whose frames then go nowhere. The call ends as soon as it carries media again, and the link
+   * is forgotten once its connection closes.
+   */
+  private bury(id: number): void {
+    this.pending.get(id)?.();
+    this.dead.add(id);
+    this.deadCheck ??= setInterval(() => {
+      for (const d of [...this.dead]) {
+        const link = this.links.get(d);
+        if (!link || link.pc.connectionState === 'closed') this.unlink(d);
+        else if (link.carries()) return this.fail('the call encryption failed');
+      }
+    }, PIPE_DEAD_CHECK);
+  }
+
   /** Forgets a link and any failure pending on it. */
   private unlink(id: number): void {
     this.pending.get(id)?.();
     this.links.delete(id);
+    this.dead.delete(id);
+    if (this.dead.size === 0) this.stopDeadCheck();
+  }
+
+  private stopDeadCheck(): void {
+    clearInterval(this.deadCheck);
+    this.deadCheck = undefined;
   }
 
   /**
@@ -274,9 +305,10 @@ export class CallFrames implements KeySink {
       const carries = (dir: 'send' | 'recv') => () =>
         pc.connectionState === 'connected' && t.direction.includes(dir) && !!t.currentDirection?.includes(dir) &&
         track(dir)?.readyState === 'live';
-      // Never again meant to carry media that way: the connection is closed, the transceiver is
-      // not wanted or was negotiated without that direction (inactive, stopped), or its track is
-      // gone. A connection that is down, or a negotiation not yet settled, is neither.
+      // Not meant to carry media that way now: the connection is closed, the transceiver is not
+      // wanted or was negotiated without that direction (inactive, stopped), or it has no live
+      // track. A connection that is down, or a negotiation not yet settled, is neither. Only a
+      // closed connection or a stopped transceiver is final; the rest can carry again (bury).
       const retired = (dir: 'send' | 'recv') => () =>
         pc.connectionState === 'closed' || !t.direction.includes(dir) ||
         (t.currentDirection != null && !t.currentDirection.includes(dir)) || track(dir)?.readyState !== 'live';
@@ -307,6 +339,8 @@ export class CallFrames implements KeySink {
     // links, an error the worker queued before terminate) is heard.
     this.closed = true;
     for (const cancel of [...this.pending.values()]) cancel();
+    this.stopDeadCheck();
+    this.dead.clear();
     this.links.clear();
     if (!this.worker) return;
     this.worker.onmessage = this.worker.onerror = this.worker.onmessageerror = null;
@@ -327,6 +361,9 @@ const PIPE_GRACE = 2000;
  * or replaces a link that does not come back.
  */
 const PIPE_PENDING_LIMIT = 60_000;
+
+/** How often a dead link (its pipe broke while retired) is checked for being used again. */
+const PIPE_DEAD_CHECK = 1000;
 
 /** One attached sender or receiver: its connection, and whether it carries or is retired. */
 interface FrameLink {
