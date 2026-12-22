@@ -275,11 +275,17 @@ jobs:
           node web/src/ky-ui/check-brand.mjs --built web/dist/index.html web/dist/manifest.json
           KY_BRAND=krotri node web/src/ky-ui/check-brand.mjs --built web/hosted/dist/index.html web/hosted/dist/manifest.json
 
-      - name: Cache Playwright Chromium
+      - name: Ubuntu release and Playwright version
+        id: playwright
+        working-directory: web
+        run: echo "key=$(. /etc/os-release; echo "$VERSION_ID")-$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
+      - name: Cache Playwright Chromium and its Ubuntu packages
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/ms-playwright
-          key: playwright-chromium-${{ runner.os }}-${{ hashFiles('web/package-lock.json') }}
+          path: |
+            ~/.cache/ms-playwright
+            ~/.cache/playwright-debs
+          key: playwright-chromium-${{ steps.playwright.outputs.key }}
 
       # The screen gallery (ky-launch#11): each build's sign-in and Preferences pages at light/dark
       # x 390/1280, checked for its own title, heading, starting theme and legal footer
@@ -287,7 +293,7 @@ jobs:
       - name: brand gallery, Ky and Krotri
         working-directory: web
         run: |
-          npx --no-install playwright install --with-deps chromium
+          ../scripts/playwright-install.sh chromium
           node browser/gallery.mjs ky "$RUNNER_TEMP/brand-gallery"
           node browser/gallery.mjs krotri "$RUNNER_TEMP/brand-gallery"
 
@@ -426,14 +432,20 @@ jobs:
           name: web-dist
           path: web/dist
       - run: go build -o .browser/server ./cmd/server
-      - name: Cache Playwright browsers
+      - name: Ubuntu release and Playwright version
+        id: playwright
+        working-directory: web
+        run: echo "key=$(. /etc/os-release; echo "$VERSION_ID")-$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
+      - name: Cache Playwright browsers and their Ubuntu packages
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/ms-playwright
-          key: playwright-all-${{ runner.os }}-${{ hashFiles('web/package-lock.json') }}
+          path: |
+            ~/.cache/ms-playwright
+            ~/.cache/playwright-debs
+          key: playwright-all-${{ steps.playwright.outputs.key }}
           restore-keys: |
-            playwright-chromium-${{ runner.os }}-${{ hashFiles('web/package-lock.json') }}
-      - run: npx playwright install --with-deps chromium firefox
+            playwright-chromium-${{ steps.playwright.outputs.key }}
+      - run: ../scripts/playwright-install.sh chromium firefox
         working-directory: web
       # calls.spec.mjs's E2EE SFU call: a real LiveKit with browser/server.mjs's fixture key.
       - name: LiveKit SFU
