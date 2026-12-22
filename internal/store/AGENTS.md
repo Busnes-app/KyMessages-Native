@@ -158,7 +158,8 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   the master row on PostgreSQL. `ConsumePairing` is one `DELETE … RETURNING`.
   All four cascade from `users`; restore deletes pairings and keeps the rest.
 - PostgreSQL pools (`pgpool.go` `openPGPool`, primary and read replica): every dial is bounded
-  by `connect_timeout`, 5 s unless the DSN sets one, because `database/sql` opens connections
+  by `connect_timeout`, 5 s unless the operator sets one in the DSN or `PGCONNECT_TIMEOUT`
+  (`pgConfig`; their `0` means no limit, as in libpq, `TestPostgresConnectTimeoutIsTheOperators`), because `database/sql` opens connections
   for waiting callers in one background goroutine with no deadline, so a dial a router never
   answers would hold every slot queued behind it until TCP gives up (about two minutes;
   `TestPostgresPoolDialIsBounded`). Idle connections default to the open limit (no reconnect
@@ -174,8 +175,11 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   is one conditional upsert that wins only when the lease is free, expired or already the
   holder's; it reads the database clock (Unix ms), never a replica's (`TestJobLeaseHandover`). `ReleaseLease`
   deletes only its exact holder's row, so an expired writer cannot release a successor.
-  `AcquireLeases`/`ReleaseLeases` do the same for many names in one statement (names taken in
-  sorted order; `TestPoolReportBatches`).
+  `AcquireLeases`/`ReleaseLeases` do the same for many leases, each with its own holder, in one
+  statement (names taken in sorted order; `TestPoolReportBatches`). On PostgreSQL they and the
+  prune below never wait for a row another transaction has locked: they leave that lease out
+  (tried again for about 100 ms, so a statement in passing costs nothing) and do the others
+  (`TestLockedLeaseHoldsUpNoOther`). `AcquireLease` waits.
   Multi-mode maintenance prunes expired lease rows, including crashed pool exchanges.
 - Migration 56 rekeys `meetings` by `(tenant_id, id)`; `meeting_windows` and `meeting_guests`
   gain `tenant_id` and reference `meetings (tenant_id, id)`. It rebuilds and renames the three
@@ -203,9 +207,20 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
 - Migration 59 adds the org storage pool to `tenants`: `pool_seq` (each report's sequence,
   `NextPoolReport`, which takes it and the usage snapshot in one transaction, so it rises across replicas and a later sequence never carries an older total), and KyIdentity's latest grant
   (`pool_ceiling_bytes`, `pool_expires_at` in Unix ms, `pool_reported_bytes`). `NextPoolReports`
-  numbers a whole batch in one transaction (tenant rows locked in id order on PostgreSQL, then
-  one update and one usage read, a later statement than the update), and `SetPoolGrants` stores
-  a batch in one statement; the single-org forms wrap them. `SetPoolGrant`
+  numbers a whole batch in one transaction (one update and one usage read, a later statement than
+  the update), and `SetPoolGrants` stores
+  a batch in one statement, higher and lower ceilings alike. It takes no quota lock: uploads
+  recheck the ceiling under that lock at commit, so only a commit that already read the old
+  ceiling can land above a lower one, as it would if the write waited for it. Uploads never lock
+  the `tenants` row. On PostgreSQL both batch calls take only the rows no other transaction holds
+  (`lockFreeTenantsTx`, `SKIP LOCKED`; a foreign-key check does not count) and return the orgs
+  they skipped, so a stuck row costs only its own org; numbering a single org, as an upload does,
+  waits for its row (`TestLowerPoolCeilingIsStoredDuringAnUpload`). `RecordStalePoolReport` answers
+  `ErrPoolUnavailable` for such a row. Lock `tenants` rows with `FOR NO KEY UPDATE`, never `FOR UPDATE`:
+  every insert that references the org would make its row look locked. Keep the pool columns free of
+  constraints: one bad value would fail its whole batch. Several
+  quota locks are only ever taken through `lockAttachmentQuotasTx`, in the order of the lock key
+  (`hashtext`), not of the org ID (`TestQuotaLocksAreTakenInKeyOrder`). `SetPoolGrant`
   applies only to the latest numbered report; a stale response records `pool_required_seq`, invalidates growth grants and pauses reports for that org. Only explicit offline operator reconciliation (`RaisePoolSeq`) releases it; the reporter never follows a newer writer automatically.
   With `AttachmentQuotaLimits.Pool`, `ReserveAttachmentQuota` and `CommitAttachmentWithQuota`
   check the org's usage plus the new bytes against the unexpired ceiling under the tenant lock:

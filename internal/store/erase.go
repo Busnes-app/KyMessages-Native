@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"sort"
 	"strings"
 	"time"
 
@@ -471,7 +470,7 @@ func (c *chatStore) ClearPendingBlobDeletes(ctx context.Context, refs []BlobRef)
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	// Cleanup and retention share quota ownership. Lock each org in stable order
+	// Cleanup and retention share quota ownership. Lock each org in the shared lock order
 	// so a multi-org sweep cannot race a newly retained charge or another sweep.
 	orgs := make(map[string]bool)
 	for _, r := range refs {
@@ -481,11 +480,8 @@ func (c *chatStore) ClearPendingBlobDeletes(ctx context.Context, refs []BlobRef)
 	for org := range orgs {
 		ordered = append(ordered, org)
 	}
-	sort.Strings(ordered)
-	for _, org := range ordered {
-		if err := c.lockAttachmentQuotaTx(ctx, tx, org); err != nil {
-			return err
-		}
+	if err := c.lockAttachmentQuotasTx(ctx, tx, ordered); err != nil {
+		return err
 	}
 	for _, r := range refs {
 		if r.sweepClaim != "" {

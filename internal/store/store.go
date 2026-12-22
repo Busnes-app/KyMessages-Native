@@ -85,9 +85,9 @@ type Store interface {
 	AcquireLease(ctx context.Context, name, holder string, ttl time.Duration) (bool, error)
 	ReleaseLease(ctx context.Context, name, holder string) error
 	// AcquireLeases and ReleaseLeases do the same for many leases in one statement (storage
-	// reports take one lease per org).
-	AcquireLeases(ctx context.Context, names []string, holder string, ttl time.Duration) ([]string, error)
-	ReleaseLeases(ctx context.Context, names []string, holder string) error
+	// reports take one lease per org), and wait for no row another transaction has locked.
+	AcquireLeases(ctx context.Context, leases []Lease, ttl time.Duration) (held []string, err error)
+	ReleaseLeases(ctx context.Context, leases []Lease) error
 	// Multi mode's shared limits, spent proof-of-work and lobby sessions (shared_limits.go,
 	// guest_sessions.go). Single mode keeps them in process memory.
 	BumpAttempt(ctx context.Context, key string, window time.Duration) (int64, error)
@@ -728,8 +728,8 @@ type ChatStore interface {
 	SetPoolGrant(ctx context.Context, tenantID string, seq, reportedBytes, ceilingBytes, expiresAtMs int64) error
 	// NextPoolReports and SetPoolGrants do the same for a batch of orgs in a fixed number of
 	// statements (the periodic report, pool.go).
-	NextPoolReports(ctx context.Context, tenantIDs []string) (numbered []PoolReportNumber, fenced []string, err error)
-	SetPoolGrants(ctx context.Context, grants []PoolGrant) error
+	NextPoolReports(ctx context.Context, tenantIDs []string) (numbered []PoolReportNumber, skipped []string, err error)
+	SetPoolGrants(ctx context.Context, grants []PoolGrant) (busy []string, err error)
 	RecordStalePoolReport(ctx context.Context, tenantID string, sentSeq, heldSeq int64) error
 	RaisePoolSeq(ctx context.Context, tenantID string, seq int64) error
 	// Tenancy sync and the org purge (multi mode, tenancy_sync.go).

@@ -62,7 +62,7 @@ func (s *SQLStore) SpendPoW(ctx context.Context, signature string, expiresAtUnix
 // keepIdleGuests (guests cannot be answered) only expired guest sessions go, not idle ones.
 func (s *SQLStore) PruneShared(ctx context.Context, keepIdleGuests bool) error {
 	now := time.Now()
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM job_leases WHERE expires_at < `+s.dbNowMillis()); err != nil {
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM job_leases WHERE name IN (SELECT name FROM job_leases WHERE expires_at < `+s.dbNowMillis()+s.skipLocked()+`)`); err != nil {
 		return err
 	}
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM attempt_counters WHERE reset_at < `+s.dbNowMillis()); err != nil {
