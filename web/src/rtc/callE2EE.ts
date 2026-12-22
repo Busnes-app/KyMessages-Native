@@ -107,10 +107,12 @@ export class CallFrames implements KeySink {
   private readonly local: FrameCipher | undefined;
   private readonly attached = new WeakSet<object>();
   private closed = false;
-  // Each attached sender or receiver by link number: whether it is still meant to carry media.
-  private readonly links = new Map<number, () => boolean>();
+  // Each attached sender or receiver by link number, until its peer connection closes (forget, or
+  // found closed) or it is retired after a broken pipe.
+  private readonly links = new Map<number, FrameLink>();
   private lastLink = 0;
-  private readonly graces = new Set<ReturnType<typeof setTimeout>>();
+  // Broken pipes not yet decided, by link: each cancels its timers and listener.
+  private readonly pending = new Map<number, () => void>();
 
   /**
    * onFailed hears each peer whose received frames do not open (stall recovery, §1.2); onBroken
@@ -193,17 +195,67 @@ export class CallFrames implements KeySink {
   /**
    * A frame pipe ended with an error, in the worker or on the page: the same rule for both. A
    * pipe also breaks when its link is torn down normally (a hang-up, a transceiver stopped or
-   * turned inactive in a renegotiation, a track removed), so the call ends only if, PIPE_GRACE
-   * later, that same sender or receiver is still meant to carry media: its frames can no longer
-   * be encrypted or opened, and a pipe is never made twice for one end.
+   * turned inactive in a renegotiation, a track removed), so the call ends only if that same
+   * sender or receiver is still meant to carry media: its frames can no longer be encrypted or
+   * opened, and a pipe is never made twice for one end. It is decided PIPE_GRACE later; a link
+   * neither carrying nor retired then (its connection is down, as in an ICE restart) keeps the
+   * failure pending and is decided again each time that connection is connected or closes. One
+   * that has neither come back nor been retired PIPE_PENDING_LIMIT after the break ends the call.
    */
-  private pipeBroke(link: number): void {
-    if (this.closed) return;
+  private pipeBroke(id: number): void {
+    const link = this.links.get(id);
+    if (this.closed || !link || this.pending.has(id)) return;
+    // True once decided: the call ended, or the link is retired (and forgotten).
+    const decide = (): boolean => {
+      if (link.carries()) {
+        this.fail('the call encryption failed');
+        return true;
+      }
+      if (!link.retired()) return false;
+      this.unlink(id);
+      return true;
+    };
+    const onState = () => {
+      const st = link.pc.connectionState;
+      if (st === 'connected' || st === 'closed') {
+        if (decide()) cancel();
+      }
+    };
     const grace = setTimeout(() => {
-      this.graces.delete(grace);
-      if (this.links.get(link)?.()) this.fail('the call encryption failed');
+      if (decide()) cancel();
+      else link.pc.addEventListener('connectionstatechange', onState);
     }, PIPE_GRACE);
-    this.graces.add(grace);
+    const limit = setTimeout(() => {
+      cancel();
+      if (link.retired()) this.unlink(id);
+      else this.fail('the call encryption failed');
+    }, PIPE_PENDING_LIMIT);
+    const cancel = () => {
+      clearTimeout(grace);
+      clearTimeout(limit);
+      link.pc.removeEventListener('connectionstatechange', onState);
+      this.pending.delete(id);
+    };
+    this.pending.set(id, cancel);
+  }
+
+  /** Forgets a link and any failure pending on it. */
+  private unlink(id: number): void {
+    this.pending.get(id)?.();
+    this.links.delete(id);
+  }
+
+  /**
+   * Forgets every link of a peer connection that is closed or being closed (a peer left, or a
+   * link was replaced), with any broken pipe pending on it: the callbacks hold the connection.
+   */
+  forget(pc: RTCPeerConnection): void {
+    for (const [id, link] of this.links) if (link.pc === pc) this.unlink(id);
+  }
+
+  /** How many links are registered (each peer connection's senders and receivers). */
+  get linkCount(): number {
+    return this.links.size;
   }
 
   /**
@@ -211,35 +263,42 @@ export class CallFrames implements KeySink {
    * caller never negotiates (and so never sends) media around it.
    */
   guard(pc: RTCPeerConnection, peer: string): void {
+    // Links of connections closed without forget() go now, so the map never outgrows the call.
+    for (const [id, link] of this.links) if (link.pc.connectionState === 'closed') this.unlink(id);
     for (const t of pc.getTransceivers()) {
       const kind = t.receiver.track.kind as MediaKind;
       if (kind === 'video' && !this.attached.has(t.sender)) onlyVP8(t);
+      const track = (dir: 'send' | 'recv') => (dir === 'send' ? t.sender.track : t.receiver.track);
       // Still meant to carry media one way: the link is up, the transceiver is wanted and
       // negotiated in that direction (not inactive, stopped or unsettled), and its track is live.
-      const carries = (dir: 'send' | 'recv') => () => {
-        const track = dir === 'send' ? t.sender.track : t.receiver.track;
-        return pc.connectionState === 'connected' && t.direction.includes(dir) && !!t.currentDirection?.includes(dir) &&
-          track?.readyState === 'live';
-      };
-      this.attach(t.sender, { side: 'send', peer, kind }, carries('send'));
-      this.attach(t.receiver, { side: 'recv', peer, kind }, carries('recv'));
+      const carries = (dir: 'send' | 'recv') => () =>
+        pc.connectionState === 'connected' && t.direction.includes(dir) && !!t.currentDirection?.includes(dir) &&
+        track(dir)?.readyState === 'live';
+      // Never again meant to carry media that way: the connection is closed, the transceiver is
+      // not wanted or was negotiated without that direction (inactive, stopped), or its track is
+      // gone. A connection that is down, or a negotiation not yet settled, is neither.
+      const retired = (dir: 'send' | 'recv') => () =>
+        pc.connectionState === 'closed' || !t.direction.includes(dir) ||
+        (t.currentDirection != null && !t.currentDirection.includes(dir)) || track(dir)?.readyState !== 'live';
+      this.attach(t.sender, { side: 'send', peer, kind }, { pc, carries: carries('send'), retired: retired('send') });
+      this.attach(t.receiver, { side: 'recv', peer, kind }, { pc, carries: carries('recv'), retired: retired('recv') });
     }
   }
 
-  private attach(end: LegacySender | LegacyReceiver, opts: FrameOptions, carries: () => boolean): void {
+  private attach(end: LegacySender | LegacyReceiver, opts: FrameOptions, link: FrameLink): void {
     if (this.attached.has(end)) return;
     const Ctor = scriptTransform();
-    const link = ++this.lastLink;
+    const id = ++this.lastLink;
     if (this.worker && Ctor) {
-      (end as { transform: unknown }).transform = new Ctor(this.worker, { ...opts, link });
+      (end as { transform: unknown }).transform = new Ctor(this.worker, { ...opts, link: id });
     } else if (this.local && end.createEncodedStreams) {
       const { readable, writable } = end.createEncodedStreams();
       const onFrame = opts.side === 'recv' ? (passed: boolean) => { if (!passed) this.onFailed?.(opts.peer); } : undefined;
-      void readable.pipeThrough(this.local.stream(opts, onFrame)).pipeTo(writable).catch(() => this.pipeBroke(link));
+      void readable.pipeThrough(this.local.stream(opts, onFrame)).pipeTo(writable).catch(() => this.pipeBroke(id));
     } else {
       throw new Error(UNSUPPORTED_BROWSER);
     }
-    this.links.set(link, carries);
+    this.links.set(id, link);
     this.attached.add(end);
   }
 
@@ -247,8 +306,7 @@ export class CallFrames implements KeySink {
     // Ending the call is not a failure: nothing reported after this (a pipe that ends with its
     // links, an error the worker queued before terminate) is heard.
     this.closed = true;
-    for (const grace of this.graces) clearTimeout(grace);
-    this.graces.clear();
+    for (const cancel of [...this.pending.values()]) cancel();
     this.links.clear();
     if (!this.worker) return;
     this.worker.onmessage = this.worker.onerror = this.worker.onmessageerror = null;
@@ -262,6 +320,20 @@ export class CallFrames implements KeySink {
  * or turns it inactive, or a removed track settles within one offer and answer, well inside 2 s.
  */
 const PIPE_GRACE = 2000;
+
+/**
+ * How long a broken pipe's link may stay down (neither carrying media nor retired) before the
+ * call ends anyway: longer than an ICE restart and the mesh's 8 s disconnect report, which closes
+ * or replaces a link that does not come back.
+ */
+const PIPE_PENDING_LIMIT = 60_000;
+
+/** One attached sender or receiver: its connection, and whether it carries or is retired. */
+interface FrameLink {
+  pc: RTCPeerConnection;
+  carries: () => boolean;
+  retired: () => boolean;
+}
 
 /** A receive key that did not reach every sink in time (installTimeout). */
 class InstallTimeout extends Error {

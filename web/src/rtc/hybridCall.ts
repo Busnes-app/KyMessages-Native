@@ -1268,6 +1268,7 @@ export class HybridCallController {
     } catch {
       // Ignore.
     }
+    this.frames?.forget(entry.pc); // a pipe broken on it is a normal end now
     this.peerConns.delete(peerId);
   }
 

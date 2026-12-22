@@ -422,14 +422,16 @@ test.describe('end-to-end encrypted calls', () => {
         const who = (p) => (p === a ? 'A' : p === b ? 'B' : 'C');
         // Runs one step with the probes of ps reset first, logs what they saw, and fails when a
         // remote camera there showed no new frame for longer than the key-recovery target.
-        const step = async (label, ps, run) => {
+        // hold: false measures and logs the step without holding it to the bound.
+        const step = async (label, ps, run, { hold = true } = {}) => {
           await Promise.all(ps.map((p) => p.page.evaluate(() => window.callProbe.reset())));
           await run();
           const seen = {};
           for (const p of ps) {
             seen[who(p)] = await p.page.evaluate(() => ({ gapMs: Math.round(window.callProbe.longest), pipes: window.callProbe.pipes, failed: window.callProbe.failed, hellos: window.callProbe.hellos }));
           }
-          log(`${label} ${JSON.stringify(seen)}`);
+          log(`${label}${hold ? '' : ' (measured, not held to the bound)'} ${JSON.stringify(seen)}`);
+          if (!hold) return;
           for (const [p, r] of Object.entries(seen)) expect(r.gapMs, `${label}: ${p}'s longest time without a new remote frame`).toBeLessThanOrEqual(4500);
         };
 
@@ -499,11 +501,12 @@ test.describe('end-to-end encrypted calls', () => {
         // page), so a suspended tab is covered by the unit tests' simulated sleep. Here the
         // caller's page runs 10 times slower while a third person joins and leaves, so it must
         // apply new call keys with little CPU: nobody's call may end, and what everyone sees
-        // afterwards is held to the bound.
+        // afterwards is held to the bound. During the slow interval the two who stay are measured
+        // and logged, not held to it: a 10x slower encoder is not what the bound is about.
         const cdp = await a.context.newCDPSession(a.page);
         await cdp.send('Emulation.setCPUThrottlingRate', { rate: 10 });
         const slowStart = Date.now();
-        await step(`caller's tab 10x slower for ${background} ms while a third person joins and leaves`, [], async () => {
+        await step(`caller's tab 10x slower for ${background} ms while a third person joins and leaves`, [a, b], async () => {
           await join(c);
           await c.page.waitForTimeout(Math.max(0, background / 2 - (Date.now() - slowStart)));
           await inCall(a, b, c);
@@ -511,7 +514,7 @@ test.describe('end-to-end encrypted calls', () => {
           await expect(errors(c)).toHaveCount(0);
           await b.page.waitForTimeout(Math.max(0, background - (Date.now() - slowStart)));
           await inCall(a, b);
-        });
+        }, { hold: false });
         await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
         await step('after the slow tab recovered', [a, b], async () => {
           await flowing(a, 1);
