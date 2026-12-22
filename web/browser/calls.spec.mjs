@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { test, expect } from '@playwright/test';
 import { ensureEncryption } from './identity.mjs';
 
-const PEOPLE = { admin: 'BrowserUpdated456!', callee: 'CalleeUpdated456!' };
+const PEOPLE = { admin: 'BrowserUpdated456!', callee: 'CalleeUpdated456!', third: 'ThirdUpdated456!' };
 
 async function login(page, username) {
   await page.goto('/');
@@ -302,4 +302,177 @@ test.describe('end-to-end encrypted calls', () => {
       await b.browser.close();
     }
   });
+
+  // A healthy call is never ended by the frame encryption: not by a hang-up from either side,
+  // the camera, a shared screen, muting, a third person coming and going, an ICE restart, a
+  // minute in a background tab, or someone dropping and coming back. Only a cipher that really
+  // fails ends it, once, with the message. Both frame paths: the worker (RTCRtpScriptTransform)
+  // and Chromium's encoded streams on the page, forced by hiding RTCRtpScriptTransform.
+  for (const path of ['worker', 'encoded streams']) {
+    test(`normal call changes never end it; a failed cipher ends it once (${path})`, async ({ playwright, browserName }) => {
+      test.skip(browserName !== 'chromium', 'Chromium has both frame paths');
+      const background = Number(process.env.KY_CALL_BACKGROUND_MS ?? 60_000);
+      test.setTimeout(420_000 + background);
+      const people = {};
+      for (const name of ['admin', 'callee', 'third']) people[name] = await person(playwright.chromium, browserName, name);
+      const { admin: a, callee: b, third: c } = people;
+      const log = (step) => console.log(`[${path}] ${step}`);
+      try {
+        for (const p of Object.values(people)) {
+          await p.context.addInitScript((legacy) => {
+            if (legacy) Object.defineProperty(window, 'RTCRtpScriptTransform', { value: undefined, configurable: true, writable: true });
+            window.callPeerConnections = [];
+            window.RTCPeerConnection = class extends RTCPeerConnection {
+              constructor(...args) {
+                super(...args);
+                window.callPeerConnections.push(this);
+              }
+            };
+          }, path === 'encoded streams');
+        }
+        const users = await (await a.page.request.get('/api/v1/users')).json();
+        const id = (name) => (users.users ?? users).find((u) => u.username === name).id;
+        const csrf = (await a.context.cookies()).find((k) => k.name === 'ky_csrf')?.value;
+        const name = `E6 resilience ${path} ${test.info().repeatEachIndex}`;
+        const created = await a.page.request.post('/api/v1/rooms', { headers: { 'X-CSRF-Token': csrf }, data: { kind: 'channel', name, member_ids: [id('callee'), id('third')] } });
+        expect(created.ok(), await created.text()).toBe(true);
+        for (const p of Object.values(people)) {
+          await p.page.reload();
+          await openRoom(p.page, name);
+          await expect(p.page.getByTitle('Connection: Live')).toBeVisible();
+        }
+        const dock = (p) => p.page.getByRole('toolbar', { name: 'Call controls' });
+        const errors = (p) => p.page.locator('.chat-banner-error');
+        const inCall = async (...ps) => {
+          for (const p of ps) {
+            await expect(p.page.locator('.ky-call-encryption')).toHaveText('End-to-end encrypted');
+            await expect(errors(p)).toHaveCount(0);
+          }
+        };
+        // Every remote camera tile is showing new frames, not a frozen last one.
+        const flowing = (p, tiles) => expect.poll(() => p.page.locator(remoteCamera).evaluateAll(async (videos, n) => {
+          if (videos.length !== n) return false;
+          const before = videos.map((v) => v.currentTime);
+          await new Promise((r) => setTimeout(r, 1200));
+          return videos.every((v, i) => v.videoWidth > 0 && v.currentTime > before[i]);
+        }, tiles), { timeout: 30_000 }).toBe(true);
+        const join = async (p) => {
+          await p.page.getByRole('button', { name: /^Join video call/ }).click();
+          await expect(p.page.locator('.ky-call-encryption')).toHaveText('End-to-end encrypted', { timeout: 15_000 });
+        };
+        const leave = (p) => dock(p).getByRole('button', { name: 'Leave', exact: true }).click();
+
+        await a.page.getByRole('button', { name: 'Video call', exact: true }).click();
+        await expect(a.page.locator('.ky-call-encryption')).toHaveText('End-to-end encrypted', { timeout: 15_000 });
+        await join(b);
+        // The path under test is the one in use.
+        expect(a.page.workers().some((w) => w.url().includes('frameWorker'))).toBe(path === 'worker');
+        await flowing(a, 1);
+        await flowing(b, 1);
+        log('call up');
+
+        await dock(b).getByRole('button', { name: 'Mic' }).click();
+        await expect(dock(b).getByRole('button', { name: 'Mic' })).toHaveAttribute('aria-pressed', 'false');
+        await dock(b).getByRole('button', { name: 'Mic' }).click();
+        await flowing(a, 1);
+        await inCall(a, b);
+        log('mute and unmute');
+
+        await dock(a).getByRole('button', { name: 'Camera' }).click();
+        await expect(dock(a).getByRole('button', { name: 'Camera' })).toHaveAttribute('aria-pressed', 'false');
+        await b.page.waitForTimeout(3000); // longer than the pipe grace
+        await inCall(a, b);
+        await dock(a).getByRole('button', { name: 'Camera' }).click();
+        await flowing(b, 1);
+        await inCall(a, b);
+        log('camera off and on');
+
+        // An ICE restart rides on the next renegotiation: the screen share's.
+        const ufrags = (p) => p.page.evaluate(() => window.callPeerConnections.filter((pc) => pc.connectionState !== 'closed')
+          .map((pc) => /a=ice-ufrag:(\S+)/.exec(pc.localDescription?.sdp ?? '')?.[1]));
+        const before = await ufrags(a);
+        await a.page.evaluate(() => { for (const pc of window.callPeerConnections) if (pc.connectionState !== 'closed') pc.restartIce(); });
+        await dock(a).getByRole('button', { name: 'Share', exact: true }).click();
+        await expect.poll(() => screenDecodes(b.page), { timeout: 30_000 }).toBe(true);
+        await expect.poll(async () => (await ufrags(a)).some((u, i) => u && u !== before[i]), { timeout: 15_000 }).toBe(true);
+        await flowing(b, 1);
+        await dock(a).getByRole('button', { name: 'Share', exact: true }).click();
+        await expect(b.page.locator(screenVideo)).toHaveCount(0, { timeout: 15_000 });
+        await b.page.waitForTimeout(3000);
+        await inCall(a, b);
+        await flowing(b, 1);
+        log('ICE restart, screen share on and off');
+
+        await join(c);
+        await flowing(c, 2);
+        await flowing(a, 2);
+        await flowing(b, 2);
+        await leave(c);
+        await expect(a.page.locator(remoteCamera)).toHaveCount(1, { timeout: 15_000 });
+        await b.page.waitForTimeout(3000);
+        await inCall(a, b);
+        await expect(errors(c)).toHaveCount(0);
+        await flowing(a, 1);
+        await flowing(b, 1);
+        log('third person joined and left');
+
+        const front = await a.context.newPage();
+        await front.goto('about:blank');
+        await front.bringToFront();
+        log(`caller's tab ${await a.page.evaluate(() => document.visibilityState)} for ${background} ms`);
+        await a.page.waitForTimeout(background);
+        await a.page.bringToFront();
+        await front.close();
+        await inCall(a, b);
+        await flowing(a, 1);
+        await flowing(b, 1);
+        log('background tab');
+
+        // The callee drops (the page goes away mid-call) and comes back.
+        await b.page.reload();
+        await openRoom(b.page, name);
+        await expect(b.page.getByTitle('Connection: Live')).toBeVisible();
+        await join(b);
+        await flowing(a, 1);
+        await flowing(b, 1);
+        await inCall(a, b);
+        log('drop and rejoin');
+
+        // Hang-ups from each side: the other stays in the call, with no error.
+        await leave(b);
+        await a.page.waitForTimeout(3000);
+        await inCall(a);
+        await expect(errors(b)).toHaveCount(0);
+        await join(b);
+        await flowing(a, 1);
+        await leave(a);
+        await b.page.waitForTimeout(3000);
+        await inCall(b);
+        await expect(errors(a)).toHaveCount(0);
+        await join(a);
+        await flowing(a, 1);
+        await flowing(b, 1);
+        log('hang-up from each side');
+
+        // Now break the callee's frame encryption on purpose: the call ends there, once, with
+        // the message; the caller stays without an error.
+        const breakCipher = () => { crypto.subtle.encrypt = () => Promise.reject(new Error('broken on purpose')); };
+        if (path === 'worker') {
+          const workers = b.page.workers().filter((w) => w.url().includes('frameWorker'));
+          expect(workers).toHaveLength(1);
+          await workers[0].evaluate(breakCipher);
+        } else {
+          await b.page.evaluate(breakCipher);
+        }
+        await expect(errors(b)).toHaveText('Encrypted call media stopped: the call encryption failed', { timeout: 15_000 });
+        await expect(b.page.locator('.ky-call-encryption')).toHaveCount(0);
+        await b.page.waitForTimeout(3000);
+        await expect(errors(b)).toHaveCount(1);
+        await inCall(a);
+        log('broken cipher ended the call once');
+      } finally {
+        for (const p of Object.values(people)) await p.browser.close();
+      }
+    });
+  }
 });

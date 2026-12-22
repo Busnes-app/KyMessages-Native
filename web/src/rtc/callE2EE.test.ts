@@ -620,14 +620,60 @@ describe('CallKeys install, review round 1', () => {
     expect(b.frames.setPeerKey).toHaveBeenCalledTimes(2);
   });
 
-  it('ends the call when an install never settles', async () => {
+  // The limit counts time the page ran: a tab suspended or a laptop asleep while the install
+  // was pending does not use it up (a long gap counts as one tick), so a key is not given up on
+  // before the page had a chance to apply it.
+  it('ends the call when an install never settles, counting only time the page ran', async () => {
     const onFatal = vi.fn();
-    const a = await withBob({ onFatal, limits: { installTimeout: 50 } });
+    const a = await withBob({ onFatal, limits: { installTimeout: 1000 } });
     a.frames.setPeerKey = vi.fn(() => new Promise<void>(() => undefined));
-    await a.keys.onSignal('p_bob', bobKey(1));
-    expect(onFatal).toHaveBeenCalledTimes(1);
-    expect(String(onFatal.mock.calls[0][0])).toBe('Error: a call key could not be applied in time');
-    expect(a.acks()).toEqual([]);
+    vi.useFakeTimers();
+    try {
+      // The clock the deadline reads, which a sleep moves without running any timer.
+      let asleep = 0;
+      const clock = Date.now;
+      vi.spyOn(Date, 'now').mockImplementation(() => clock.call(Date) + asleep);
+      const pending = a.keys.onSignal('p_bob', bobKey(1));
+      await vi.advanceTimersByTimeAsync(500);
+      asleep = 60_000; // no timer ran for a minute
+      await vi.advanceTimersByTimeAsync(250);
+      expect(onFatal).not.toHaveBeenCalled(); // 750 ms ran
+      await vi.advanceTimersByTimeAsync(250);
+      expect(onFatal).not.toHaveBeenCalled(); // 1000 ms ran: one more turn for work already due
+      await vi.advanceTimersByTimeAsync(1);
+      await pending;
+      expect(onFatal).toHaveBeenCalledTimes(1);
+      expect(String(onFatal.mock.calls[0][0])).toBe('Error: a call key could not be applied in time');
+      expect(a.acks()).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('stops an install deadline when its peer drops, a newer key replaces it or the call ends', async () => {
+    for (const end of ['drop', 'newer', 'close'] as const) {
+      const onFatal = vi.fn();
+      const a = await withBob({ onFatal, limits: { installTimeout: 1000 } });
+      let installs = 0;
+      a.frames.setPeerKey = vi.fn(() => (++installs === 1 ? new Promise<void>(() => undefined) : Promise.resolve()));
+      vi.useFakeTimers();
+      try {
+        void a.keys.onSignal('p_bob', bobKey(1));
+        await vi.advanceTimersByTimeAsync(250);
+        const ticks = vi.spyOn(globalThis, 'setTimeout');
+        if (end === 'drop') await a.keys.setMembers(new Map([['p_carol', 'u_carol']]));
+        else if (end === 'newer') await a.keys.onSignal('p_bob', bobKey(17));
+        else a.keys.close();
+        await vi.advanceTimersByTimeAsync(5000);
+        // Only the newer key's own install ticks (once, before it settles).
+        expect(ticks.mock.calls.filter(([fn]) => fn.name === 'tick').length, end).toBe(end === 'newer' ? 1 : 0);
+        expect(onFatal, end).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+        vi.restoreAllMocks();
+      }
+    }
   });
 });
 

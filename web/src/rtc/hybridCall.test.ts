@@ -696,7 +696,12 @@ describe('HybridCallController call encryption (E6)', () => {
       static instances: PeerConnection[] = [];
       localDescription: RTCSessionDescriptionInit | null = null;
       remoteDescription = null;
-      transceiver = { sender: { ...streams('send') } as { transform?: unknown }, receiver: { track: { kind: 'audio' }, ...streams('recv') } as { transform?: unknown; track: { kind: string } }, setCodecPreferences: vi.fn() };
+      // A link carrying audio both ways (CallFrames' pipe rule reads these).
+      connectionState = 'connected';
+      transceiver = { direction: 'sendrecv', currentDirection: 'sendrecv' as string | null,
+        sender: { track: { readyState: 'live' }, ...streams('send') } as { transform?: unknown; track: { readyState: string } | null },
+        receiver: { track: { kind: 'audio', readyState: 'live' }, ...streams('recv') } as { transform?: { options: { link: number } }; track: { kind: string; readyState: string } },
+        setCodecPreferences: vi.fn() };
       getTransceivers() { return [this.transceiver]; }
       createOffer = vi.fn(async () => ({ type: 'offer' as const, sdp: 'offer' }));
       setLocalDescription = vi.fn(async (d: RTCSessionDescriptionInit) => { this.localDescription = d; });
@@ -706,6 +711,7 @@ describe('HybridCallController call encryption (E6)', () => {
       setRemoteDescription = vi.fn(async () => { this.guardedAtRemote.push(!!this.transceiver.sender.transform && !!this.transceiver.receiver.transform); });
       createAnswer = vi.fn(async () => ({ type: 'answer' as const, sdp: 'answer' }));
       close = vi.fn();
+      getStats = vi.fn(async () => new Map());
       constructor(public config: Record<string, unknown>) { PeerConnection.instances.push(this); }
     }
     // Chromium's older createEncodedStreams, when the browser has no RTCRtpScriptTransform.
@@ -798,40 +804,54 @@ describe('HybridCallController call encryption (E6)', () => {
     expect(w.onmessageerror).toBeNull();
     onerror(new Event('error'));
     expect(failed).toHaveBeenCalledTimes(1);
-
-    // The worker's cipher failed (frameWorker posts it): the same end.
-    const v = setup(false, false, false, failed);
-    await v.controller.start(v.response, { audio: false, video: false, protectIp: false });
-    (v.workers[0] as unknown as { onmessage: (e: { data: unknown }) => void }).onmessage({ data: { broken: true } });
-    expect(failed).toHaveBeenLastCalledWith(false, 'Encrypted call media stopped: the call encryption failed');
   });
 
-  // Encoded streams (no worker): a frame pipe that breaks while its link is in use ends the call;
-  // one that ends with its closed link, or after the call ended, does not.
-  it('ends the call when an encoded-streams pipe breaks on a link in use, and only then', async () => {
-    const tick = () => new Promise((r) => setTimeout(r, 0));
-    const recvPipe = (t: ReturnType<typeof setup>) => t.pipes.find((p) => p.side === 'recv')!.c;
-    const failed = vi.fn();
-    const closed = setup(false, false, true, failed);
-    await closed.controller.start(closed.response, { audio: false, video: false, protectIp: false });
-    await tick();
-    closed.PeerConnection.instances[0].signalingState = 'closed';
-    recvPipe(closed).error(new Error('link closed'));
-    await tick();
-    const ended = setup(false, false, true, failed);
-    await ended.controller.start(ended.response, { audio: false, video: false, protectIp: false });
-    await tick();
-    ended.controller.dispose();
-    recvPipe(ended).error(new Error('call ended'));
-    await tick();
-    expect(failed).not.toHaveBeenCalled();
-
-    const t = setup(false, false, true, failed);
-    await t.controller.start(t.response, { audio: false, video: false, protectIp: false });
-    await tick();
-    recvPipe(t).error(new Error('pipe broke'));
-    await vi.waitFor(() => expect(failed).toHaveBeenCalledExactlyOnceWith(false, 'Encrypted call media stopped: the call encryption failed'));
-  });
+  // One rule for both frame paths: a pipe that breaks (the worker reports it with its link) ends
+  // the call only if, 2 s later, its sender or receiver is still meant to carry media: the link
+  // is connected, the transceiver is wanted and negotiated in that direction, and its track is
+  // live. A hang-up, a transceiver turned inactive, a dropped connection or an ended track is a
+  // normal end, whether before the break or within the grace.
+  for (const legacy of [false, true]) {
+    it(`ends the call when a frame pipe breaks on a link still carrying media, and only then (${legacy ? 'encoded streams' : 'worker'})`, async () => {
+      const tick = () => new Promise((r) => setTimeout(r, 0));
+      const failed = vi.fn();
+      const make = async () => {
+        const t = setup(false, false, legacy, failed);
+        await t.controller.start(t.response, { audio: false, video: false, protectIp: false });
+        await tick();
+        const pc = t.PeerConnection.instances[0];
+        const worker = t.workers[0] as unknown as { onmessage: ((e: { data: unknown }) => void) | null } | undefined;
+        const post = worker?.onmessage;
+        const breakRecv = () => legacy
+          ? t.pipes.find((p) => p.side === 'recv')!.c.error(new Error('pipe broke'))
+          : post!({ data: { pipe: { peer: 'z-bob', kind: 'audio', side: 'recv', link: pc.transceiver.receiver.transform!.options.link } } });
+        return { t, pc, breakRecv };
+      };
+      const inactive = await make();
+      inactive.pc.transceiver.currentDirection = 'inactive';
+      inactive.breakRecv();
+      const down = await make();
+      down.pc.connectionState = 'disconnected';
+      down.breakRecv();
+      const trackEnded = await make();
+      trackEnded.pc.transceiver.receiver.track.readyState = 'ended';
+      trackEnded.breakRecv();
+      const hungUp = await make();
+      hungUp.t.controller.dispose();
+      hungUp.breakRecv();
+      const settling = await make();
+      settling.breakRecv();
+      const live = await make();
+      live.breakRecv();
+      await new Promise((r) => setTimeout(r, 1000));
+      expect(failed).not.toHaveBeenCalled(); // not at once: the grace first
+      settling.pc.transceiver.direction = 'inactive'; // a renegotiation stopped it meanwhile
+      await vi.waitFor(() => expect(failed).toHaveBeenCalledExactlyOnceWith(false, 'Encrypted call media stopped: the call encryption failed'), { timeout: 3000 });
+      await new Promise((r) => setTimeout(r, 1500));
+      expect(failed).toHaveBeenCalledTimes(1);
+      for (const c of [inactive, down, trackEnded, settling, live]) c.t.controller.dispose();
+    }, 10_000);
+  }
 
   it('puts an answered member link behind the cipher before the remote offer is applied', async () => {
     // Chromium runs no transform set on an answerer's transceiver after setRemoteDescription.

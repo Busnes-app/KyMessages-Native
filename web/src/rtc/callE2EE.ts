@@ -107,18 +107,23 @@ export class CallFrames implements KeySink {
   private readonly local: FrameCipher | undefined;
   private readonly attached = new WeakSet<object>();
   private closed = false;
+  // Each attached sender or receiver by link number: whether it is still meant to carry media.
+  private readonly links = new Map<number, () => boolean>();
+  private lastLink = 0;
+  private readonly graces = new Set<ReturnType<typeof setTimeout>>();
 
   /**
    * onFailed hears each peer whose received frames do not open (stall recovery, §1.2); onBroken
-   * hears once if the frame encryption fails (the worker, a frame pipe that breaks while its
-   * link is in use, or the cipher itself), after which media cannot flow and the call must end.
+   * hears once if the frame encryption fails (the worker itself, or a frame pipe that broke on a
+   * link still meant to carry media: pipeBroke), after which media cannot flow and the call
+   * must end.
    */
   constructor(private readonly onFailed?: (peer: string) => void, private readonly onBroken?: (e: Error) => void) {
     if (scriptTransform()) {
       this.worker = frameWorker();
-      this.worker.onmessage = (e: MessageEvent<{ failed?: unknown; broken?: unknown }>) => {
+      this.worker.onmessage = (e: MessageEvent<{ failed?: unknown; pipe?: { link?: unknown } }>) => {
         if (typeof e.data?.failed === 'string') this.onFailed?.(e.data.failed);
-        if (e.data?.broken === true) this.fail('the call encryption failed');
+        if (typeof e.data?.pipe?.link === 'number') this.pipeBroke(e.data.pipe.link);
       };
       this.worker.onerror = this.worker.onmessageerror = () => this.fail('the call encryption worker failed');
     } else if (legacyStreams()) {
@@ -186,6 +191,22 @@ export class CallFrames implements KeySink {
   }
 
   /**
+   * A frame pipe ended with an error, in the worker or on the page: the same rule for both. A
+   * pipe also breaks when its link is torn down normally (a hang-up, a transceiver stopped or
+   * turned inactive in a renegotiation, a track removed), so the call ends only if, PIPE_GRACE
+   * later, that same sender or receiver is still meant to carry media: its frames can no longer
+   * be encrypted or opened, and a pipe is never made twice for one end.
+   */
+  private pipeBroke(link: number): void {
+    if (this.closed) return;
+    const grace = setTimeout(() => {
+      this.graces.delete(grace);
+      if (this.links.get(link)?.()) this.fail('the call encryption failed');
+    }, PIPE_GRACE);
+    this.graces.add(grace);
+  }
+
+  /**
    * Puts every sender and receiver of pc behind the cipher. Throws when one cannot be, so the
    * caller never negotiates (and so never sends) media around it.
    */
@@ -193,28 +214,32 @@ export class CallFrames implements KeySink {
     for (const t of pc.getTransceivers()) {
       const kind = t.receiver.track.kind as MediaKind;
       if (kind === 'video' && !this.attached.has(t.sender)) onlyVP8(t);
-      // An encoded-streams pipe may end with an error when its link closes, its transceiver
-      // stops or its track goes: only a break while all of them are still in use is a failure.
-      const inUse = () => pc.signalingState !== 'closed' && t.currentDirection !== 'stopped';
-      const live = (track: MediaStreamTrack | null) => inUse() && !!track && track.readyState !== 'ended';
-      this.attach(t.sender, { side: 'send', peer, kind }, () => live(t.sender.track));
-      this.attach(t.receiver, { side: 'recv', peer, kind }, () => live(t.receiver.track));
+      // Still meant to carry media one way: the link is up, the transceiver is wanted and
+      // negotiated in that direction (not inactive, stopped or unsettled), and its track is live.
+      const carries = (dir: 'send' | 'recv') => () => {
+        const track = dir === 'send' ? t.sender.track : t.receiver.track;
+        return pc.connectionState === 'connected' && t.direction.includes(dir) && !!t.currentDirection?.includes(dir) &&
+          track?.readyState === 'live';
+      };
+      this.attach(t.sender, { side: 'send', peer, kind }, carries('send'));
+      this.attach(t.receiver, { side: 'recv', peer, kind }, carries('recv'));
     }
   }
 
-  private attach(end: LegacySender | LegacyReceiver, opts: FrameOptions, live: () => boolean): void {
+  private attach(end: LegacySender | LegacyReceiver, opts: FrameOptions, carries: () => boolean): void {
     if (this.attached.has(end)) return;
     const Ctor = scriptTransform();
+    const link = ++this.lastLink;
     if (this.worker && Ctor) {
-      (end as { transform: unknown }).transform = new Ctor(this.worker, opts);
+      (end as { transform: unknown }).transform = new Ctor(this.worker, { ...opts, link });
     } else if (this.local && end.createEncodedStreams) {
       const { readable, writable } = end.createEncodedStreams();
       const onFrame = opts.side === 'recv' ? (passed: boolean) => { if (!passed) this.onFailed?.(opts.peer); } : undefined;
-      const broken = () => this.fail('the call encryption failed');
-      void readable.pipeThrough(this.local.stream(opts, onFrame, broken)).pipeTo(writable).catch(() => { if (live()) broken(); });
+      void readable.pipeThrough(this.local.stream(opts, onFrame)).pipeTo(writable).catch(() => this.pipeBroke(link));
     } else {
       throw new Error(UNSUPPORTED_BROWSER);
     }
+    this.links.set(link, carries);
     this.attached.add(end);
   }
 
@@ -222,17 +247,63 @@ export class CallFrames implements KeySink {
     // Ending the call is not a failure: nothing reported after this (a pipe that ends with its
     // links, an error the worker queued before terminate) is heard.
     this.closed = true;
+    for (const grace of this.graces) clearTimeout(grace);
+    this.graces.clear();
+    this.links.clear();
     if (!this.worker) return;
-    this.worker.onerror = this.worker.onmessageerror = null;
+    this.worker.onmessage = this.worker.onerror = this.worker.onmessageerror = null;
     this.worker.terminate();
   }
 }
+
+/**
+ * How long a broken frame pipe's sender or receiver may take to stop being meant to carry
+ * media before the call ends (pipeBroke): a hang-up, a renegotiation that stops a transceiver
+ * or turns it inactive, or a removed track settles within one offer and answer, well inside 2 s.
+ */
+const PIPE_GRACE = 2000;
 
 /** A receive key that did not reach every sink in time (installTimeout). */
 class InstallTimeout extends Error {
   constructor() {
     super('a call key could not be applied in time');
   }
+}
+
+/** An install deadline ended because its install was dropped or replaced. */
+class InstallStopped extends Error {}
+
+/** How often runningDeadline counts time. */
+const DEADLINE_TICK = 250;
+
+/**
+ * Rejects with InstallTimeout once ms of time the page actually ran has passed. It counts its
+ * own ticks: a gap longer than two ticks (a suspended or throttled tab, a sleeping laptop) counts
+ * as one tick, so a key cannot time out while the page was not running to apply it. Once used
+ * up it gives the event loop one more turn, so work that was due when the page woke settles
+ * first. stop() ends it at once (rejecting with InstallStopped, which nobody waits for then).
+ */
+function runningDeadline(ms: number): { expired: Promise<never>; stop: () => void } {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let stop = () => {};
+  const expired = new Promise<never>((_, reject) => {
+    let ran = 0;
+    let last = Date.now();
+    const tick = () => {
+      const now = Date.now();
+      const gap = now - last;
+      last = now;
+      ran += gap > 2 * DEADLINE_TICK ? DEADLINE_TICK : gap;
+      timer = ran >= ms ? setTimeout(() => reject(new InstallTimeout()), 0) : setTimeout(tick, DEADLINE_TICK);
+    };
+    timer = setTimeout(tick, DEADLINE_TICK);
+    stop = () => {
+      clearTimeout(timer);
+      reject(new InstallStopped());
+    };
+  });
+  expired.catch(() => undefined);
+  return { expired, stop };
 }
 
 /** Departed peers named in our key, newest last (engine.ts caps `gone` at 64). */
@@ -264,6 +335,8 @@ export interface RotationLimits {
    * A receive key not handed to every sink within this is a sink that no longer works: the call
    * ends. RECOVERY_MAX (§1.2 receiver step 4, 4.5 s): an install that alone takes the whole
    * key-mismatch recovery target is a fault, not load, and by then both resends have come.
+   * Counted in time the page ran (runningDeadline): a suspended tab or a sleeping laptop does
+   * not use it up.
    */
   installTimeout: number;
   ackTimeout: number;
@@ -403,7 +476,7 @@ export class CallKeys {
   // A key being handed to the sinks, per peer: it is taken (and acked) only if no drop or other
   // install came meanwhile, and a failed one is not, so the same key sent again installs then.
   // again: the same key came again during the install, so a failed install is retried once.
-  private readonly installing = new Map<string, { generation: number; again: boolean }>();
+  private readonly installing = new Map<string, { generation: number; again: boolean; stop: () => void }>();
   private readonly budget = new Map<string, number>();
   // Peers that left this call and are not back (-> user, '' once under two users). Every key
   // taken from anyone must name them all: a peer that has not seen one go may still send it keys.
@@ -481,7 +554,7 @@ export class CallKeys {
     for (const peer of left.size > 0 ? this.members.keys() : []) {
       this.frames.dropPeer(peer);
       this.taken.delete(peer);
-      this.installing.delete(peer);
+      this.stopInstall(peer);
     }
     // A peer back as the same user is entitled to any key again, so none need exclude it.
     for (const [peer, user] of joined) if (this.departed.get(peer) === user) this.departed.delete(peer);
@@ -823,12 +896,19 @@ export class CallKeys {
     this.closed = true;
     for (const p of this.probes.values()) clearTimeout(p.timer);
     this.probes.clear();
+    for (const peer of [...this.installing.keys()]) this.stopInstall(peer);
     this.endRotation();
     try {
       this.frames.suspendSend();
     } finally {
       for (const peer of this.members.keys()) this.frames.dropPeer(peer);
     }
+  }
+
+  /** Ends peer's install in flight, if any: its deadline stops and its result is not used. */
+  private stopInstall(peer: string): void {
+    this.installing.get(peer)?.stop();
+    this.installing.delete(peer);
   }
 
   private forget(peer: string): void {
@@ -838,7 +918,7 @@ export class CallKeys {
     this.latest.delete(peer);
     this.named.delete(peer);
     this.taken.delete(peer);
-    this.installing.delete(peer);
+    this.stopInstall(peer);
     this.budget.delete(peer);
     this.credit.delete(peer);
     this.lastAnswer.delete(peer);
@@ -883,16 +963,15 @@ export class CallKeys {
       this.signal(peer, { v: 1, t: 'ask', gone: missing.slice(0, GONE) });
       return;
     }
-    const install = { generation: k.generation, again: false };
+    // A newer key replaces an install still in flight: that one's deadline stops.
+    this.stopInstall(peer);
+    const deadline = runningDeadline(this.limits.installTimeout);
+    const install = { generation: k.generation, again: false, stop: deadline.stop };
     this.installing.set(peer, install);
     // Not ours any more if a drop or another key came while the sinks took this one.
     const ours = () => this.installing.get(peer) === install;
-    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await Promise.race([
-        this.frames.setPeerKey(peer, k.generation, unb64(k.key)),
-        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new InstallTimeout()), this.limits.installTimeout); }),
-      ]);
+      await Promise.race([this.frames.setPeerKey(peer, k.generation, unb64(k.key)), deadline.expired]);
     } catch (e) {
       if (!ours()) return;
       this.installing.delete(peer);
@@ -902,7 +981,7 @@ export class CallKeys {
       if (install.again && this.latest.get(peer) === k) return this.check(peer);
       throw e;
     } finally {
-      clearTimeout(timer);
+      deadline.stop();
     }
     if (!ours()) return;
     this.installing.delete(peer);

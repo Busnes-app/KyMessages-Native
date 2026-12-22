@@ -20,7 +20,8 @@ const KEPT = 4;
 
 export type Side = 'send' | 'recv';
 export type MediaKind = 'audio' | 'video';
-export interface FrameOptions { side: Side; peer: string; kind: MediaKind }
+/** link is the page's number for one sender or receiver, which the worker names when its pipe breaks. */
+export interface FrameOptions { side: Side; peer: string; kind: MediaKind; link?: number }
 interface EncodedFrame { data: ArrayBuffer; type?: string; getMetadata?: () => { mimeType?: string } }
 
 /**
@@ -135,20 +136,11 @@ export class FrameCipher {
     return frame;
   }
 
-  /**
-   * onFrame hears whether each frame was passed on (a dropped one leaves the decoder needing a key
-   * frame). onFault hears when the cipher itself throws: the stream then errors and passes nothing.
-   */
-  stream(opts: FrameOptions, onFrame?: (passed: boolean) => void, onFault?: () => void): TransformStream<EncodedFrame, EncodedFrame> {
+  /** onFrame hears whether each frame was passed on (a dropped one leaves the decoder needing a key frame). */
+  stream(opts: FrameOptions, onFrame?: (passed: boolean) => void): TransformStream<EncodedFrame, EncodedFrame> {
     return new TransformStream({
       transform: async (frame, out) => {
-        let done: EncodedFrame | undefined;
-        try {
-          done = await this.transform(opts, frame);
-        } catch (e) {
-          onFault?.();
-          throw e;
-        }
+        const done = await this.transform(opts, frame);
         if (done) out.enqueue(done);
         onFrame?.(done !== undefined);
       },
