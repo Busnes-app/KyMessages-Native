@@ -42,7 +42,7 @@ func TestErasureHandsSharedRoomsToTheLongestStandingSuccessor(t *testing.T) {
 				// A corrupt cross-org membership must never become an owner.
 				{TenantID: replicaOrgA, RoomID: room, UserID: outsider.ID, Role: store.RoomRoleAdmin, JoinedAt: 1},
 			} {
-				if err := st.Chat().AddRoomMember(ctx, m); err != nil {
+				if err := st.Chat().AddRoomMember(ctx, m, ""); err != nil {
 					t.Fatal(err)
 				}
 			}

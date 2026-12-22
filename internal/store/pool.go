@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
+	"strings"
 )
 
 // The org storage pool (multi mode). KyIdentity holds each org's pool across every app; this
@@ -33,10 +35,7 @@ type PoolUsage struct {
 // PoolUsages lists every active org with its usage, or only tenantID when it is set.
 func (c *chatStore) PoolUsages(ctx context.Context, nowMs int64, tenantID string) ([]PoolUsage, error) {
 	rows, err := c.store.db.QueryContext(ctx, c.store.rebind(`
-SELECT t.id,
-	COALESCE((SELECT SUM(a.size_bytes) FROM attachments a WHERE a.tenant_id = t.id), 0) +
-	COALESCE((SELECT SUM(v.size_bytes) FROM retained_attachment_versions v WHERE v.tenant_id = t.id), 0) +
-	COALESCE((SELECT SUM(r.reserved_bytes) FROM attachment_upload_reservations r WHERE r.tenant_id = t.id AND r.expires_at > ?), 0),
+SELECT t.id, `+poolUsedSQL+`,
 	t.pool_reported_bytes, t.pool_ceiling_bytes, t.pool_expires_at
 FROM tenants t WHERE t.status = 'active' AND `+directoryReady("t")+` AND (? = '' OR t.id = ?) ORDER BY t.id`), nowMs, tenantID, tenantID)
 	if err != nil {
@@ -56,6 +55,12 @@ FROM tenants t WHERE t.status = 'active' AND `+directoryReady("t")+` AND (? = ''
 	return out, rows.Err()
 }
 
+// poolUsedSQL is the bytes org t stores: posted and staged attachments, retained versions and
+// live upload reservations (one parameter: now, Unix ms).
+const poolUsedSQL = `COALESCE((SELECT SUM(a.size_bytes) FROM attachments a WHERE a.tenant_id = t.id), 0) +
+	COALESCE((SELECT SUM(v.size_bytes) FROM retained_attachment_versions v WHERE v.tenant_id = t.id), 0) +
+	COALESCE((SELECT SUM(r.reserved_bytes) FROM attachment_upload_reservations r WHERE r.tenant_id = t.id AND r.expires_at > ?), 0)`
+
 func nullPtr(n sql.NullInt64) *int64 {
 	if !n.Valid {
 		return nil
@@ -64,43 +69,128 @@ func nullPtr(n sql.NullInt64) *int64 {
 	return &v
 }
 
-// NextPoolReport takes tenantID's next report sequence from the shared database (so it rises
-// across replicas and lease handovers, whatever their clocks say) and the usage that report
-// carries, in one transaction. The sequence update holds the tenant row until commit, so a
-// later sequence always reads a later snapshot: KyIdentity, which keeps the highest sequence,
-// never keeps an older total.
-func (c *chatStore) NextPoolReport(ctx context.Context, tenantID string) (seq, used int64, err error) {
-	tx, err := c.store.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, 0, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	var required int64
-	err = tx.QueryRowContext(ctx, c.store.rebind(`UPDATE tenants SET pool_seq = CASE WHEN pool_required_seq = 0 THEN pool_seq + 1 ELSE pool_seq END WHERE id = ? RETURNING pool_seq, pool_required_seq`), tenantID).Scan(&seq, &required)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, 0, ErrNotFound
-	}
-	if err == nil && required != 0 {
-		return 0, 0, ErrPoolUnavailable
-	}
-	if err != nil {
-		return 0, 0, err
-	}
-	if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT
-	COALESCE((SELECT SUM(size_bytes) FROM attachments WHERE tenant_id = ?), 0) +
-	COALESCE((SELECT SUM(size_bytes) FROM retained_attachment_versions WHERE tenant_id = ?), 0) +
-	COALESCE((SELECT SUM(reserved_bytes) FROM attachment_upload_reservations WHERE tenant_id = ? AND expires_at > ?), 0)`),
-		tenantID, tenantID, tenantID, nowMilli()).Scan(&used); err != nil {
-		return 0, 0, err
-	}
-	return seq, used, tx.Commit()
+// PoolReportNumber is one org's numbered report: its sequence and the usage it carries.
+type PoolReportNumber struct {
+	TenantID  string
+	Seq, Used int64
 }
 
-// SetPoolGrant stores KyIdentity's grant for the report with seq, unless a later report was
-// numbered since (its answer, not this one, is current).
+// NextPoolReport numbers one report for tenantID (NextPoolReports): ErrNotFound for an unknown
+// org, ErrPoolUnavailable while its sequence awaits operator reconciliation.
+func (c *chatStore) NextPoolReport(ctx context.Context, tenantID string) (seq, used int64, err error) {
+	numbered, fenced, err := c.NextPoolReports(ctx, []string{tenantID})
+	switch {
+	case err != nil:
+		return 0, 0, err
+	case len(fenced) > 0:
+		return 0, 0, ErrPoolUnavailable
+	case len(numbered) == 0:
+		return 0, 0, ErrNotFound
+	}
+	return numbered[0].Seq, numbered[0].Used, nil
+}
+
+// NextPoolReports takes each org's next report sequence from the shared database (so it rises
+// across replicas and lease handovers, whatever their clocks say) and the usage that report
+// carries, for every org of a batch in one transaction of a few statements. The sequence update
+// holds the tenant rows until commit, and the usage is read by a later statement, so a later
+// sequence always reads a later snapshot: KyIdentity, which keeps the highest sequence, never
+// keeps an older total. An org whose sequence awaits operator reconciliation is returned in
+// fenced and numbered nothing; an unknown org is left out.
+func (c *chatStore) NextPoolReports(ctx context.Context, tenantIDs []string) (numbered []PoolReportNumber, fenced []string, err error) {
+	ids := slices.Clone(tenantIDs)
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
+	if len(ids) == 0 {
+		return nil, nil, nil
+	}
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	in := sqlList(len(ids))
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if c.store.driver == "postgres" {
+		// In id order, so two batches over the same orgs never wait on each other's rows.
+		if _, err := tx.ExecContext(ctx, c.store.rebind(`SELECT id FROM tenants WHERE id IN (`+in+`) ORDER BY id FOR NO KEY UPDATE`), args...); err != nil {
+			return nil, nil, err
+		}
+	}
+	rows, err := tx.QueryContext(ctx, c.store.rebind(`UPDATE tenants SET pool_seq = CASE WHEN pool_required_seq = 0 THEN pool_seq + 1 ELSE pool_seq END WHERE id IN (`+in+`) RETURNING id, pool_seq, pool_required_seq`), args...)
+	if err != nil {
+		return nil, nil, err
+	}
+	seqs := make(map[string]int64, len(ids))
+	for rows.Next() {
+		var id string
+		var seq, required int64
+		if err := rows.Scan(&id, &seq, &required); err != nil {
+			rows.Close()
+			return nil, nil, err
+		}
+		if required != 0 {
+			fenced = append(fenced, id)
+		} else {
+			seqs[id] = seq
+		}
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, nil, err
+	}
+	if len(seqs) == 0 {
+		return nil, fenced, tx.Commit()
+	}
+	rows, err = tx.QueryContext(ctx, c.store.rebind(`SELECT t.id, `+poolUsedSQL+` FROM tenants t WHERE t.id IN (`+in+`) ORDER BY t.id`), append([]any{nowMilli()}, args...)...)
+	if err != nil {
+		return nil, nil, err
+	}
+	for rows.Next() {
+		var n PoolReportNumber
+		if err := rows.Scan(&n.TenantID, &n.Used); err != nil {
+			rows.Close()
+			return nil, nil, err
+		}
+		if seq, ok := seqs[n.TenantID]; ok {
+			n.Seq = seq
+			numbered = append(numbered, n)
+		}
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, nil, err
+	}
+	return numbered, fenced, tx.Commit()
+}
+
+// PoolGrant is KyIdentity's grant for one org's report with sequence Seq.
+type PoolGrant struct {
+	TenantID                                      string
+	Seq, ReportedBytes, CeilingBytes, ExpiresAtMs int64
+}
+
+// SetPoolGrant stores KyIdentity's grant for the report with seq (SetPoolGrants).
 func (c *chatStore) SetPoolGrant(ctx context.Context, tenantID string, seq, reportedBytes, ceilingBytes, expiresAtMs int64) error {
-	_, err := c.store.db.ExecContext(ctx, c.store.rebind(`UPDATE tenants SET pool_reported_bytes = ?, pool_ceiling_bytes = ?, pool_expires_at = ?
-WHERE id = ? AND pool_seq = ? AND pool_required_seq = 0`), reportedBytes, ceilingBytes, expiresAtMs, tenantID, seq)
+	return c.SetPoolGrants(ctx, []PoolGrant{{TenantID: tenantID, Seq: seq, ReportedBytes: reportedBytes, CeilingBytes: ceilingBytes, ExpiresAtMs: expiresAtMs}})
+}
+
+// SetPoolGrants stores each grant in one statement, unless a later report was numbered for its
+// org since (that report's answer, not this one, is current).
+func (c *chatStore) SetPoolGrants(ctx context.Context, grants []PoolGrant) error {
+	if len(grants) == 0 {
+		return nil
+	}
+	rows := make([]string, len(grants))
+	args := make([]any, 0, 5*len(grants))
+	for i, g := range grants {
+		rows[i] = `(CAST(? AS TEXT), CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT))`
+		args = append(args, g.TenantID, g.Seq, g.ReportedBytes, g.CeilingBytes, g.ExpiresAtMs)
+	}
+	_, err := c.store.db.ExecContext(ctx, c.store.rebind(`UPDATE tenants SET pool_reported_bytes = v.column3, pool_ceiling_bytes = v.column4, pool_expires_at = v.column5
+FROM (VALUES `+strings.Join(rows, ",")+`) AS v
+WHERE tenants.id = v.column1 AND tenants.pool_seq = v.column2 AND tenants.pool_required_seq = 0`), args...)
 	return err
 }
 

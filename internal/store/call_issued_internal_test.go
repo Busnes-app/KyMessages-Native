@@ -23,6 +23,10 @@ func TestRemoveRoomMemberRetiringCallsIsAtomic(t *testing.T) {
 	if _, err := chat.EnsureTenant(ctx, DefaultTenantID); err != nil {
 		t.Fatal(err)
 	}
+	// The removing moderator: the room's owner, an active account.
+	if err := s.Users().CreateUser(ctx, &User{ID: "host", Username: "host", Role: "user", Status: "active"}); err != nil {
+		t.Fatal(err)
+	}
 	room := &Room{TenantID: DefaultTenantID, Kind: RoomKindChannel, Name: "standup", CreatedBy: "host"}
 	if err := chat.CreateRoom(ctx, room, []string{"host", "gone"}); err != nil {
 		t.Fatal(err)
@@ -37,7 +41,7 @@ func TestRemoveRoomMemberRetiringCallsIsAtomic(t *testing.T) {
 	if _, err := s.db.ExecContext(ctx, `ALTER TABLE call_issued_rooms RENAME TO call_issued_rooms_off`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := chat.RemoveRoomMemberRetiringCalls(ctx, DefaultTenantID, room.ID, "gone"); err == nil {
+	if _, err := chat.RemoveRoomMemberRetiringCalls(ctx, DefaultTenantID, room.ID, "host", "gone"); err == nil {
 		t.Fatal("a removal that could not read the issued-room record succeeded")
 	}
 	if _, err := s.db.ExecContext(ctx, `ALTER TABLE call_issued_rooms_off RENAME TO call_issued_rooms`); err != nil {
@@ -51,7 +55,7 @@ func TestRemoveRoomMemberRetiringCallsIsAtomic(t *testing.T) {
 	}
 
 	// It can: the membership goes and both rooms are queued with their blocks, in one commit.
-	if _, err := chat.RemoveRoomMemberRetiringCalls(ctx, DefaultTenantID, room.ID, "gone"); err != nil {
+	if _, err := chat.RemoveRoomMemberRetiringCalls(ctx, DefaultTenantID, room.ID, "host", "gone"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := chat.GetRoomMember(ctx, DefaultTenantID, room.ID, "gone"); err == nil {
