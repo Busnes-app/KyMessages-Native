@@ -9,7 +9,7 @@ Owns local persistence adapters and bearer authentication; the library owns `/sc
 ## Local Contracts
 - Content-Type for all SCIM endpoints must be `application/scim+json`.
 - Requests must be authenticated with the configured bearer token.
-- User de-provisioning via `PATCH` with `active: false` updates user status to `inactive`.
+- User de-provisioning via `PATCH` with `active: false` updates user status to `inactive`. A replace or patch that changes role or status writes the profile and ends the user's sessions in one transaction (`UpdateProfileRevokingGrants`): a failure answers 5xx with nothing written, and the retry ends them (`TestSCIMDeactivationRetryEndsTheSession`).
 - `GET /Users?filter=` accepts exactly one `eq` on `userName` or `emails[.value]` (case-insensitive) or `externalId` (exact `sso_subject`) and rejects anything else with `invalidFilter`. Clients link to what a lookup returns, so never widen this to substring or partial matches.
 - Replace and Patch write through `UserStore.UpdateProfile`, never the whole row.
 - Get, list, Replace, Patch and Delete act only on `sso_provider = 'scim'` rows (`UserFilter.Provider`); any other row answers 404 or is absent from the list. A SCIM write to a KyIdentity row would alter that account behind KyIdentity's back; a read leaks another directory.

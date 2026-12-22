@@ -391,16 +391,33 @@ WHERE id = ? AND NOT EXISTS (SELECT 1 FROM server_settings z WHERE z.key LIKE 'i
 // writes it back; including credential columns would let that stale copy undo a concurrent
 // password change or recovery-code redemption.
 func (u *userStore) UpdateProfile(ctx context.Context, user *User) error {
+	return u.UpdateProfileRevokingGrants(ctx, user, false)
+}
+
+// UpdateProfileRevokingGrants is UpdateProfile that, with revoke, also deletes every grant the
+// user holds (sessions, pairings, challenges: deleteGrants) in the same transaction, so a role or
+// status change never commits while the sessions it ends survive (a retry would see no change).
+func (u *userStore) UpdateProfileRevokingGrants(ctx context.Context, user *User, revoke bool) error {
 	user.UpdatedAt = time.Now().UTC()
+	tx, err := u.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	q := u.store.rebind(`UPDATE users SET username = ?, email = ?, display_name = ?, role = ?, status = ?, updated_at = ? WHERE id = ? AND NOT EXISTS (SELECT 1 FROM server_settings z WHERE z.key LIKE 'installer.user.%' AND 'usr_' || substr(z.key,16,24) = users.id)`)
-	res, err := u.store.db.ExecContext(ctx, q, user.Username, user.Email, user.DisplayName, user.Role, user.Status, user.UpdatedAt, user.ID)
+	res, err := tx.ExecContext(ctx, q, user.Username, user.Email, user.DisplayName, user.Role, user.Status, user.UpdatedAt, user.ID)
 	if err != nil {
 		return err
 	}
 	if rows, _ := res.RowsAffected(); rows == 0 {
 		return ErrNotFound
 	}
-	return nil
+	if revoke {
+		if err := deleteGrants(ctx, u.store, tx, user.ID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // directoryWrite advances the subject's directory order and runs write in one transaction.
@@ -895,7 +912,11 @@ WHERE s.token_hash = ?
 	now := s.store.now()
 	if err != nil {
 		if errorsIs(err, sql.ErrNoRows) {
-			switch s.tombstone(ctx, tokenHash, now) {
+			kind, terr := s.tombstone(ctx, tokenHash, now)
+			if terr != nil {
+				return nil, nil, terr
+			}
+			switch kind {
 			case tombstoneRevoked:
 				return nil, nil, ErrSessionRevoked
 			case tombstoneExpired:
@@ -1034,7 +1055,11 @@ FROM sessions WHERE token_hash = ?
 	now := s.store.now()
 	if err != nil {
 		if errorsIs(err, sql.ErrNoRows) {
-			switch s.tombstone(ctx, tokenHash, now) {
+			kind, terr := s.tombstone(ctx, tokenHash, now)
+			if terr != nil {
+				return nil, terr
+			}
+			switch kind {
 			case tombstoneRevoked:
 				return nil, ErrSessionRevoked
 			case tombstoneExpired:

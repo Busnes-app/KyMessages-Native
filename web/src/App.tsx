@@ -103,39 +103,59 @@ export const App: React.FC = () => {
     }
     let stopped = false;
     let retry: ReturnType<typeof setTimeout> | undefined;
+    let attempt = 0;
+    // Asks again: after the server's Retry-After or a doubling delay, at most 30 s, with jitter.
+    const askAgain = (retryAfter: number) => {
+      const seconds = Math.min(30, Math.max(retryAfter, 2 ** Math.min(attempt, 5)));
+      attempt++;
+      retry = setTimeout(() => { if (!stopped) void checkAuth(); }, seconds * (0.5 + Math.random() / 2) * 1000);
+    };
     const checkAuth = async () => {
       let again = false;
       try {
-        const [authResp, setResp] = useResponses(
-          await fetch('/api/auth/me'),
-          await fetch('/api/settings')
-        );
-
-        const loaded = setResp.ok ? parseSettings(await setResp.json()) : null;
+        // What /api/auth/me said, read only from an answer of the expected shape. Anything else
+        // (a 503 while the server cannot reach its database, another body, no answer at all)
+        // says nothing about the session: no sign-out, the keyring key stays, and we ask again.
+        let me: { authenticated: boolean; body: { user?: unknown; keyring?: unknown } } | null = null;
+        let loaded: ReturnType<typeof parseSettings> | null = null;
+        let retryAfter = 0;
+        try {
+          const [authResp, setResp] = useResponses(
+            await fetch('/api/auth/me'),
+            await fetch('/api/settings')
+          );
+          loaded = setResp.ok ? parseSettings(await setResp.json()) : null;
+          retryAfter = Number(authResp.headers.get('Retry-After')) || 0;
+          if (authResp.ok) {
+            const a: unknown = await authResp.json();
+            if (typeof a === 'object' && a !== null && 'authenticated' in a && typeof a.authenticated === 'boolean') {
+              me = { authenticated: a.authenticated, body: a as { user?: unknown; keyring?: unknown } };
+            }
+          }
+        } catch {
+          me = null;
+        }
         if (loaded) setSettings(loaded);
-
-        if (!authResp.ok) {
-          // The server could not check the session (503 while its database is unreachable):
-          // that is no sign-out. Keep the keyring key and the session, and ask again.
+        if (!me) {
           setError(UNAVAILABLE);
           again = true;
-          retry = setTimeout(() => { if (!stopped) void checkAuth(); }, (Number(authResp.headers.get('Retry-After')) || 5) * 1000);
+          askAgain(retryAfter);
           return;
         }
+        attempt = 0;
         setError((e) => (e === UNAVAILABLE ? '' : e));
-        let signedIn = false;
-        const a: unknown = await authResp.json();
-        if (typeof a === 'object' && a !== null && 'authenticated' in a && a.authenticated === true) {
-          const u = parseUser('user' in a ? a.user : undefined);
+        if (me.authenticated) {
+          const u = parseUser(me.body.user);
           // Hosted: open or fetch the keyring key before Chat mounts, so no screen starts without it.
           if (loaded?.keyring && u.org_id && u.sso_subject) {
-            await initKeyring(loaded.keyring, { orgId: u.org_id, userId: u.sso_subject }, parseSessionKeyring('keyring' in a ? a.keyring : undefined));
+            await initKeyring(loaded.keyring, { orgId: u.org_id, userId: u.sso_subject }, parseSessionKeyring(me.body.keyring));
           }
-          signedIn = true;
           setUser(u);
+        } else if (loaded?.keyring) {
+          // An explicit authenticated:false from a server that answered (signed out elsewhere,
+          // back-channel logout): the cached key goes too.
+          await clearKeyring();
         }
-        // No session (signed out elsewhere, back-channel logout): the cached key goes too.
-        if (!signedIn && loaded?.keyring) await clearKeyring();
       } catch (err) {
         setError(`Could not load the console: ${err instanceof Error ? err.message : 'unknown error'}`);
       } finally {

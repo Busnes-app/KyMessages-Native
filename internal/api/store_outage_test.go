@@ -25,12 +25,13 @@ type outageStore struct {
 	down *atomic.Bool
 	// ownerDown fails only the installer's ownership check, which runs after the session lookup.
 	ownerDown *atomic.Bool
-	// revokeDown fails only the write of a revocation record.
+	// revokeDown fails only the write of a revocation record; failHash only for that token hash.
 	revokeDown *atomic.Bool
+	failHash   *atomic.Pointer[string]
 }
 
 func (o outageStore) Sessions() store.SessionStore {
-	return outageSessions{SessionStore: o.Store.Sessions(), down: o.down, revokeDown: o.revokeDown}
+	return outageSessions{SessionStore: o.Store.Sessions(), down: o.down, revokeDown: o.revokeDown, failHash: o.failHash}
 }
 
 func (o outageStore) Agents() store.AgentStore {
@@ -47,11 +48,17 @@ func (o outageStore) InstallerUserAllowed(ctx context.Context, u *store.User) (b
 type outageSessions struct {
 	store.SessionStore
 	down, revokeDown *atomic.Bool
+	failHash         *atomic.Pointer[string]
 }
 
 func (s outageSessions) RevokeSessionToken(ctx context.Context, tokenHash string) error {
 	if s.down.Load() || s.revokeDown != nil && s.revokeDown.Load() {
 		return errStoreDown
+	}
+	if s.failHash != nil {
+		if h := s.failHash.Load(); h != nil && *h == tokenHash {
+			return errStoreDown
+		}
 	}
 	return s.SessionStore.RevokeSessionToken(ctx, tokenHash)
 }
@@ -358,6 +365,46 @@ func TestSignOutEndsBearerAndCookieSessions(t *testing.T) {
 	for name, tok := range map[string]string{"bearer": bearer, "cookie": cookie} {
 		if rec := doBearerJSON(t, srv, http.MethodGet, "/api/v1/rooms", tok, nil, nil); rec.Code != http.StatusUnauthorized {
 			t.Fatalf("%s session after sign-out = %d, want 401", name, rec.Code)
+		}
+	}
+}
+
+// A two-session sign-out where only one delete works is not done: 503, the cookies stay, the
+// session whose delete failed still works, and the retry ends it.
+func TestSignOutWithOneOfTwoDeletesFailing(t *testing.T) {
+	t.Parallel()
+	_, st, cfg := setupTestServer(t)
+	down, failHash := &atomic.Bool{}, &atomic.Pointer[string]{}
+	srv := api.NewServer(cfg, outageStore{Store: st, down: down, failHash: failHash})
+	t.Cleanup(srv.Close)
+	_, bearer := createChatTestUser(t, st, "usr_half_bearer", "halfbearer", "user")
+	_, cookie := createChatTestUser(t, st, "usr_half_cookie", "halfcookie", "user")
+	logout := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/logout", strings.NewReader(`{}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: cookie})
+		req.AddCookie(&http.Cookie{Name: auth.CSRFCookieName, Value: "csrf-half"})
+		req.Header.Set("X-CSRF-Token", "csrf-half")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+	h := crypto.SHA256Hex([]byte(cookie))
+	failHash.Store(&h)
+	if rec := logout(); rec.Code != http.StatusServiceUnavailable || len(rec.Result().Cookies()) != 0 {
+		t.Fatalf("sign-out with the cookie session's delete failing = %d, cookies %v", rec.Code, rec.Result().Cookies())
+	}
+	if rec := doBearerJSON(t, srv, http.MethodGet, "/api/v1/rooms", cookie, nil, nil); rec.Code != http.StatusOK {
+		t.Fatalf("the session whose delete failed = %d, want it still valid", rec.Code)
+	}
+	failHash.Store(nil)
+	if rec := logout(); rec.Code != http.StatusOK {
+		t.Fatalf("retried sign-out = %d %s", rec.Code, rec.Body)
+	}
+	for name, tok := range map[string]string{"bearer": bearer, "cookie": cookie} {
+		if rec := doBearerJSON(t, srv, http.MethodGet, "/api/v1/rooms", tok, nil, nil); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("%s session after the retried sign-out = %d", name, rec.Code)
 		}
 	}
 }

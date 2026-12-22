@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/scim"
@@ -141,31 +142,31 @@ func TestSCIMAuthEnforcement(t *testing.T) {
 	}
 }
 
-// failingSessions fails deleting a user's sessions while fail is set.
-type failingSessionsStore struct {
+// failingProfileStore fails the profile change that ends a user's sessions while fail is set.
+type failingProfileStore struct {
 	store.Store
 	fail *atomic.Bool
 }
 
-func (s failingSessionsStore) Sessions() store.SessionStore {
-	return failingSessions{SessionStore: s.Store.Sessions(), fail: s.fail}
+func (s failingProfileStore) Users() store.UserStore {
+	return failingProfiles{UserStore: s.Store.Users(), fail: s.fail}
 }
 
-type failingSessions struct {
-	store.SessionStore
+type failingProfiles struct {
+	store.UserStore
 	fail *atomic.Bool
 }
 
-func (s failingSessions) DeleteUserSessions(ctx context.Context, userID string) error {
-	if s.fail.Load() {
+func (u failingProfiles) UpdateProfileRevokingGrants(ctx context.Context, user *store.User, revoke bool) error {
+	if revoke && u.fail.Load() {
 		return errors.New("store unavailable")
 	}
-	return s.SessionStore.DeleteUserSessions(ctx, userID)
+	return u.UserStore.UpdateProfileRevokingGrants(ctx, user, revoke)
 }
 
-// A deactivation whose session delete fails is not answered as done: the identity provider
-// sees an error rather than a success that left the sessions in place.
-func TestSCIMDeactivationReportsAFailedSessionDelete(t *testing.T) {
+// A deactivation that cannot end the user's sessions is not answered as done, and nothing of it
+// commits: the identity provider's retry finds the change still to do and ends the live session.
+func TestSCIMDeactivationRetryEndsTheSession(t *testing.T) {
 	t.Parallel()
 	st, err := store.Open(context.Background(), testdb.Config(t))
 	if err != nil {
@@ -174,7 +175,7 @@ func TestSCIMDeactivationReportsAFailedSessionDelete(t *testing.T) {
 	t.Cleanup(func() { _ = st.Close() })
 	fail := &atomic.Bool{}
 	const token = "scim-secret-bearer-token"
-	srv := scim.NewServer(failingSessionsStore{Store: st, fail: fail}, config.SCIMConfig{Enabled: true, BearerToken: token}, "http://localhost:8080")
+	srv := scim.NewServer(failingProfileStore{Store: st, fail: fail}, config.SCIMConfig{Enabled: true, BearerToken: token}, "http://localhost:8080")
 	mux := http.NewServeMux()
 	srv.RegisterRoutes(mux)
 	handler := srv.AuthMiddleware(mux)
@@ -195,10 +196,24 @@ func TestSCIMDeactivationReportsAFailedSessionDelete(t *testing.T) {
 	if w.Code != http.StatusCreated || json.Unmarshal(w.Body.Bytes(), &created) != nil {
 		t.Fatalf("create = %d %s", w.Code, w.Body)
 	}
+	ctx := context.Background()
+	if err := st.Sessions().CreateSession(ctx, &store.Session{TokenHash: "hash_scim_bob", UserID: created.ID, ExpiresAt: time.Now().Add(time.Hour)}, ""); err != nil {
+		t.Fatal(err)
+	}
+	deactivate := map[string]any{"schemas": []string{"urn:ietf:params:scim:api:messages:2.0:PatchOp"},
+		"Operations": []map[string]any{{"op": "replace", "path": "active", "value": false}}}
 	fail.Store(true)
-	w = send("PATCH", "/scim/v2/Users/"+created.ID, map[string]any{"schemas": []string{"urn:ietf:params:scim:api:messages:2.0:PatchOp"},
-		"Operations": []map[string]any{{"op": "replace", "path": "active", "value": false}}})
-	if w.Code < 500 {
+	if w := send("PATCH", "/scim/v2/Users/"+created.ID, deactivate); w.Code < 500 {
 		t.Fatalf("deactivation with the session delete failing = %d %s, want a server error", w.Code, w.Body)
+	}
+	if u, err := st.Users().GetUserByID(ctx, created.ID); err != nil || u.Status != "active" {
+		t.Fatalf("after the failed deactivation: %+v %v, want nothing committed", u, err)
+	}
+	fail.Store(false)
+	if w := send("PATCH", "/scim/v2/Users/"+created.ID, deactivate); w.Code != http.StatusOK {
+		t.Fatalf("retried deactivation = %d %s", w.Code, w.Body)
+	}
+	if _, err := st.Sessions().GetSession(ctx, "hash_scim_bob"); !errors.Is(err, store.ErrSessionRevoked) {
+		t.Fatalf("live session after the retried deactivation: %v, want revoked", err)
 	}
 }

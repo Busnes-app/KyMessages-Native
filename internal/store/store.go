@@ -409,6 +409,9 @@ type UserStore interface {
 	UpdateUser(ctx context.Context, u *User) error
 	// UpdateProfile writes username, email, display name, role and status only.
 	UpdateProfile(ctx context.Context, u *User) error
+	// UpdateProfileRevokingGrants is UpdateProfile that, with revoke, deletes the user's grants in
+	// the same transaction.
+	UpdateProfileRevokingGrants(ctx context.Context, u *User, revoke bool) error
 	// Directory updates are ordered per SSO provider and subject by a record that outlives
 	// the user. Each event ID is used once, whether or not it applied; an event applies only
 	// when its revision is newer than the last applied one or is -1 (the sender's

@@ -176,11 +176,8 @@ func (h *userResourceHandler) Replace(r *http.Request, id string, attrs protocol
 	if !validRole(user.Role) {
 		return protocol.Resource{}, errRole
 	}
-	if err := h.store.Users().UpdateProfile(r.Context(), user); err != nil {
+	if err := h.updateProfile(r, user, oldRole, oldStatus); err != nil {
 		return protocol.Resource{}, scimStoreError(err, id)
-	}
-	if err := h.revokeIfPrivilegesChanged(r, user, oldRole, oldStatus); err != nil {
-		return protocol.Resource{}, err
 	}
 	return userResource(user), nil
 }
@@ -229,25 +226,22 @@ func (h *userResourceHandler) Patch(r *http.Request, id string, operations []pro
 	if !validRole(user.Role) {
 		return protocol.Resource{}, errRole
 	}
-	if err := h.store.Users().UpdateProfile(r.Context(), user); err != nil {
+	if err := h.updateProfile(r, user, oldRole, oldStatus); err != nil {
 		return protocol.Resource{}, scimStoreError(err, id)
-	}
-	if err := h.revokeIfPrivilegesChanged(r, user, oldRole, oldStatus); err != nil {
-		return protocol.Resource{}, err
 	}
 	return userResource(user), nil
 }
 
-// revokeIfPrivilegesChanged ends the user's sessions after a role or status change. A delete
-// that failed is returned, never reported as done: the sessions would stay valid.
-func (h *userResourceHandler) revokeIfPrivilegesChanged(r *http.Request, user *store.User, oldRole, oldStatus string) error {
-	if user.Role != oldRole || user.Status != oldStatus {
-		if err := h.store.Sessions().DeleteUserSessions(r.Context(), user.ID); err != nil {
-			return err
-		}
-		if h.onUserRevoked != nil {
-			h.onUserRevoked(r.Context(), user.ID)
-		}
+// updateProfile stores the change and, when it changes the role or status, deletes the user's
+// sessions and grants in the same transaction: a failed delete fails the whole change, so the
+// identity provider's retry finds it still to do (a change committed alone would look done).
+func (h *userResourceHandler) updateProfile(r *http.Request, user *store.User, oldRole, oldStatus string) error {
+	revoke := user.Role != oldRole || user.Status != oldStatus
+	if err := h.store.Users().UpdateProfileRevokingGrants(r.Context(), user, revoke); err != nil {
+		return err
+	}
+	if revoke && h.onUserRevoked != nil {
+		h.onUserRevoked(r.Context(), user.ID)
 	}
 	return nil
 }
