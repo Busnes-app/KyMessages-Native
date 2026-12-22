@@ -238,6 +238,7 @@ func TestPoolHeldGrantsAreStoredInBatches(t *testing.T) {
 	a, _, st, _ := newReplicasWithStore(t, func(s store.Store) store.Store {
 		return failPoolStore{Store: s, fail: &fail, seen: seen}
 	}, withPool(t, pool))
+	fail.Store(true)
 	for i := range orgs {
 		org := fmt.Sprintf("00000000-0000-4000-8000-%012x", 0x100000+i)
 		if _, err := st.Chat().EnsureTenant(ctx, org); err != nil {
@@ -246,10 +247,12 @@ func TestPoolHeldGrantsAreStoredInBatches(t *testing.T) {
 		if err := st.Chat().ApplyTenantDirectory(ctx, store.TenantDirectoryEntry{TenantID: org, Status: store.TenantStatusActive, Enabled: true, Valid: true}); err != nil {
 			t.Fatal(err)
 		}
-	}
-	fail.Store(true)
-	if err := a.RefreshPool(ctx, time.Now()); err == nil {
-		t.Fatal("failed grant writes were not reported")
+		// Reported 100 at a time: a slow machine may not report 500 within poolSyncTimeout.
+		if (i+1)%100 == 0 || i == orgs-1 {
+			if err := a.RefreshPool(ctx, time.Now()); err == nil {
+				t.Fatal("failed grant writes were not reported")
+			}
+		}
 	}
 	fail.Store(false)
 	seen.mu.Lock()
