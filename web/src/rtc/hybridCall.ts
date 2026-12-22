@@ -319,7 +319,8 @@ export class HybridCallController {
     if (this.opts.e2ee && !this.frames) {
       try {
         if (!framesSupported()) throw new Error(UNSUPPORTED_BROWSER);
-        this.frames = new CallFrames((peer) => this.stall?.failed(peer, Date.now()));
+        // A failed frame worker takes every key with it: the call ends as when a key cannot be applied.
+        this.frames = new CallFrames((peer) => this.stall?.failed(peer, Date.now()), (e) => this.keyFatal(false, e));
         this.keySinks = new KeyFanout(this.frames);
       } catch (error) {
         this.dispose();
@@ -1274,6 +1275,7 @@ export class HybridCallController {
     } catch {
       // Ignore.
     }
+    this.frames?.forget(entry.pc); // a pipe broken on it is a normal end now
     this.peerConns.delete(peerId);
   }
 

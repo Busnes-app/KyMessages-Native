@@ -404,7 +404,8 @@ jobs:
     name: Browser regressions (production server)
     needs: web
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # calls.spec.mjs's resilience test keeps a call up through a minute in a background tab, twice.
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
