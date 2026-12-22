@@ -141,14 +141,45 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   (any replica's last successful sync) is not `sso.SyncAgeFresh` by the database clock (at least
   24 h old, ahead of that clock (logged once), unset or unparseable), every
   `/api/` route answers 503 `tenancy_stale` with `Retry-After` except `/api/settings` (public tier only) and
-  KyIdentity's signed `/api/sso/kyidentity/sync` and `/logout`; `isTenantActive`,
-  `batchTenantsActive` and `isMeetingGuestsAllowed` answer inactive, so live sockets close and
-  pushes stop; `GET /readyz` answers 503 `{"status":"tenancy_stale"}`, else 200. The age
+  KyIdentity's signed `/api/sso/kyidentity/sync` and `/logout`; `isTenantActive` answers
+  `errTenancyStale` (wrapping `chat.ErrUnavailable`), never a definite inactive, so the hub's sweep
+  closes member and bot sockets with close code 1013 and the reason `unavailable`
+  (`chat.CloseReasonUnavailable`; the two together are the meaning, since 1013 alone also closes
+  overloaded and slow sockets; the `unavailable` event queued before it is only a hint and may
+  be lost), never `auth.revoked` (clients keep their session and device and reconnect), and
+  pushes stop; the next call reconciliation (`CallManager.SetUnavailableCheck(s.tenancyStale)`,
+  every 30 s) takes every seat out of every call on the replica, as a revocation does but
+  touching no session or key: room by room, 8 rooms at a time, each within 3 s, the rooms tried
+  longest ago first and rooms whose last attempt failed on their own (not cut off by the pass
+  deadline) last, logging only counts, so a slow or failing room holds up none of the others;
+  while a pass leaves any other room unfinished, `ReconcileTenants` reports more and
+  `reconcileCallsLoop` starts the next pass at once instead of after 30 s
+  (`TestUnavailableEndsEveryCallWithinBoundedPasses`); joins get 503;
+  `batchTenantsActive` confirms nothing (each socket falls back to that check) and
+  `isMeetingGuestsAllowed` answers `errTenancyStale` as well, which the guest check
+  (`LobbyManager.GuestCheck`) passes on as undecided: guest sockets close the same way and the
+  guest session stays (`TestGuestSocketRevalidatedAgainstItsSession`,
+  `TestGuestCheckFollowsOrgStatus`). The check answers undecided for every read that fails
+  (session, presence refresh, invite, meeting, windows, org): only a completed read ends a session
+  (`TestGuestCheckFailedReadKeepsTheSession`), and the guest routes answer 500, not "no session",
+  when `LobbyManager.SessionBySecret` fails (`TestGuestSessionSurvivesAFailedRead`). No guest departs while guests cannot be answered
+  (`guest_hold.go`, `chat/lobby_hold.go`; `guestsServed`: directory fresh and database answering,
+  both modes): the hub's disconnect handler gets `unavailable` for a socket closed 1013
+  `unavailable`, and the lobby holds such a guest (`HoldDisconnect`) instead of starting its leave
+  grace; a leave timer that runs out while guests cannot be answered holds the guest too. Held
+  guests are re-checked every quarter grace (multi mode: `Touch`ed, so reads still find them);
+  once guests are answered each gets a full leave grace from then. Removal, a revoked link, a
+  closed meeting or expiry still end a session at once. `KeepIdleGuests` keeps the shared sweep
+  from deleting idle guest sessions while guests cannot be answered and for 2 minutes after
+  (`TestLobbyKeepsGuestsThroughAnOutage`, `TestSharedLobbyKeepsGuestsThroughAnOutage`); `GET /readyz` answers 503 `{"status":"tenancy_stale"}`, else 200. The age
   (`store.TenancySettingAge`, computed on the database) is cached with the local monotonic time
   of the read and grows by monotonic elapsed time; it is re-read at most every 10 s (2 s
   deadline; a failed read keeps aging the cached reading); a successful local `SyncTenancy`
   forces a re-read. No wall clock enters it (`TestTenancyFreshnessUsesTheDatabaseClock`). Single mode never enables it
-  (`TestTenancyStaleSyncFailsTenantTrafficClosed`, `TestTenancyFreshnessOffInSingleMode`).
+  (`TestTenancyStaleSyncFailsTenantTrafficClosed`, `TestTenancyFreshnessOffInSingleMode`,
+  `TestStaleTenancyClosesSocketsAsUnavailableNotRevoked`: sessions kept, reconnects refused with 503
+  while stale, the same session reconnects after a sync, an org suspended meanwhile is refused).
+- A database outage is never a sign-out: `writeAuthError` answers 401 only when `auth.SignedOut(err)` (and 403 for a required password change or an inactive org); any other `AuthenticateRequest` error is `writeUnavailable`, 503 `{"code":"unavailable"}` with `Retry-After: 5`, and the handler never runs. `handleMe`, logout, `/api/settings` and `e2eeFresh` read errors with `definiteAuthAnswer` the same way, so `/me` never says `authenticated:false`; a sign-out whose session delete fails answers 503 and keeps the cookies, so the session stays usable and a retry ends it (`TestSignOutThatCannotDeleteTheSessionIsNotDone`); a sign-out carrying a bearer token and a session cookie ends both before it reports success, and is not done when only one delete works (`TestSignOutEndsBearerAndCookieSessions`, `TestSignOutWithOneOfTwoDeletesFailing`); `/api/auth/me` issues a cookie session a missing CSRF cookie (logout is never CSRF-exempt), and a password change clears the cookies only after its own transaction revoked every session; the admin wrapper answers an org lookup error with 503, not 403 (`TestStoreOutageIsUnavailableNotSignedOut`, `TestStoreOutageIsUnavailableNotSignedOutHosted`). `TestEveryFailedAuthLookupIsUnavailable` (SQLite) fails each database statement of a request in turn through the test driver `sqlite-faults` (`store_faults_test.go`, chosen by `config.DatabaseConfig.SQLiteDriver`): every answer must equal the fault-free one or be 503 `unavailable` with `Retry-After` (so `GET /api/v1/rooms` and the WebSocket upgrade answer their own failed reads with `writeUnavailable`), a live session must stay valid, and the socket check must never call a live session invalid. `TestSocketSweepStoreFaultsNeverRevoke` fails each statement of the hub's real sweep over an open member socket (batch check) and bot socket (individual check): neither gets `auth.revoked` or is closed. Clients treat 503 as transient: the web app waits and retries, the Android app ignores it. Clients delete local data on 401 `session_revoked` (and the hosted Android app drops its cached key on any other 401), so `session_revoked` is answered only for a revocation record really read or written (`AuthenticateRequest` returns the store's error when its own revocation write fails), and the socket's periodic check sends `auth.revoked` only on a definite invalid answer, never on a lookup error.
 - Suspension (multi mode): `writeAuthError` answers `auth.ErrOrgInactive` with 403
   "Organization is suspended or inactive"; `chatSessionCheck` (each socket ping, call admission)
   requires the user's org active; push already skips it (`ListPushRecipients` joins

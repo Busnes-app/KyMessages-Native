@@ -133,7 +133,11 @@ interface ChatProps {
   onLogout?: () => void;
   onAuthRevoked?: () => void;
   onActiveCallChange?: (summary: ActiveCallSummary | null) => void;
+  /** The socket is (or is no longer) closed as unavailable: App hides every signed-in view. */
+  onUnavailableChange?: (unavailable: boolean) => void;
 }
+
+const CALL_UNAVAILABLE = 'The call ended because the service is temporarily unavailable.';
 
 type ActiveModal = 'none' | 'new-channel' | 'new-dm' | 'search' | 'verify-device' | 'bots';
 
@@ -179,6 +183,7 @@ export const Chat: React.FC<ChatProps> = ({
   onLogout,
   onAuthRevoked,
   onActiveCallChange,
+  onUnavailableChange,
 }) => {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
@@ -258,6 +263,8 @@ export const Chat: React.FC<ChatProps> = ({
   const socketRef = useRef<ChatSocket | null>(null);
   const callCtrlRef = useRef<HybridCallController | null>(null);
   const callJoinRef = useRef<{ roomId: string; signals: CallSignalData[] } | null>(null);
+  // Raised each time the socket turns unavailable (endCallUnavailable).
+  const unavailableEpochRef = useRef(0);
   const callStageRef = useRef<HTMLElement | null>(null);
   const timelineRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
@@ -284,6 +291,7 @@ export const Chat: React.FC<ChatProps> = ({
   const isActiveRef = useRef(isActive);
   const onAuthRevokedRef = useRef(onAuthRevoked);
   const onActiveCallChangeRef = useRef(onActiveCallChange);
+  const onUnavailableChangeRef = useRef(onUnavailableChange);
   const pendingJumpRef = useRef(pendingJump);
   const callRoomIdRef = useRef<string | null>(null);
 
@@ -393,6 +401,7 @@ export const Chat: React.FC<ChatProps> = ({
   isActiveRef.current = isActive;
   onAuthRevokedRef.current = onAuthRevoked;
   onActiveCallChangeRef.current = onActiveCallChange;
+  onUnavailableChangeRef.current = onUnavailableChange;
   pendingJumpRef.current = pendingJump;
   callRoomIdRef.current = callSnap?.roomId ?? null;
 
@@ -858,6 +867,8 @@ export const Chat: React.FC<ChatProps> = ({
           setBannerError('Your session has been revoked. Please sign in again.');
           onAuthRevokedRef.current?.();
           return;
+        case 'unavailable':
+          return; // a hint: the socket's status (set by this event or by close code 1013) acts
         case 'to_device':
           receiveRoomKeys();
           return;
@@ -1832,6 +1843,23 @@ export const Chat: React.FC<ChatProps> = ({
     }
   }, []);
 
+  // The server cannot serve this session for now (a stale organization directory): App hides
+  // every signed-in view, and a running call ends (the server takes its seats too). Nothing else
+  // is dropped: the session, this browser's keys and drafts stay, and the socket reconnects.
+  // A join still in progress stops at its next step, before it takes media (handleJoinCall).
+  const endCallUnavailable = useCallback(() => {
+    unavailableEpochRef.current += 1;
+    callJoinRef.current = null;
+    if (!callCtrlRef.current) return;
+    void handleLeaveCall().then(() => setBannerError(CALL_UNAVAILABLE));
+  }, [handleLeaveCall]);
+  useEffect(() => {
+    const unavailable = wsStatus === 'unavailable';
+    onUnavailableChangeRef.current?.(unavailable);
+    if (unavailable) endCallUnavailable();
+  }, [wsStatus, endCallUnavailable]);
+  useEffect(() => () => onUnavailableChangeRef.current?.(false), []);
+
   // Keep in-call keyboard shortcuts (Cmd/Ctrl+Shift+M/O/E/H) working across room switches & Settings.
   useEffect(() => {
     if (!callSnap) return;
@@ -1889,17 +1917,30 @@ export const Chat: React.FC<ChatProps> = ({
     setJoiningCall(true);
     setBannerError('');
     const join: { roomId: string; signals: CallSignalData[] } = { roomId, signals: [] };
+    // The service turned unavailable during a step below: stop before the call takes media.
+    const epoch = unavailableEpochRef.current;
+    const stopped = () => {
+      if (unavailableEpochRef.current === epoch) return false;
+      setBannerError(CALL_UNAVAILABLE);
+      return true;
+    };
     try {
       if (callSnap && callSnap.roomId !== roomId) {
         await handleLeaveCall();
       }
       // Calls are frame-encrypted (E6): nothing weaker is offered, so check before taking a seat.
       if (!framesSupported()) throw new Error(UNSUPPORTED_BROWSER);
+      if (stopped()) return;
       const e2ee = await callCrypto();
+      if (stopped()) return;
       const revision = callRevisionsRef.current[roomId] ?? 0;
       // The roster broadcast can prompt an offer before the join response reaches this tab.
       callJoinRef.current = join;
       const joinResp = await joinRoomCall(roomId, { audio: true, video: withVideo });
+      if (stopped()) {
+        void leaveRoomCall(roomId).catch(() => undefined); // the server also takes the seat
+        return;
+      }
       if (callJoinRef.current !== join) return;
       callJoinRef.current = null;
       callCtrlRef.current?.dispose();
@@ -1913,6 +1954,9 @@ export const Chat: React.FC<ChatProps> = ({
         onEnded: () => { callCtrlRef.current = null; setCallSnap(null); setCallExpanded(false); },
         // Rotation v2: a key that cannot be applied ends the call; one at its generation ceiling
         // leaves and joins again, which gives a fresh peer ID and key state.
+        onUnavailable: () => {
+          if (callCtrlRef.current === ctrl) endCallUnavailable();
+        },
         onKeyFailure: (restart, message) => {
           if (callCtrlRef.current !== ctrl) return;
           void handleLeaveCall().then(() => {

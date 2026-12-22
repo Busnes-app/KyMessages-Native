@@ -557,24 +557,23 @@ func (k *KyIdentityClient) upsertDirectoryUser(ctx context.Context, in Directory
 	}
 	updated := *existing
 	updated.Username, updated.Email, updated.DisplayName, updated.Role, updated.Status = in.UserName, email, displayName, role, status
-	applied, err := k.store.Users().ApplyDirectoryProfile(ctx, &updated, ev)
+	// A role or status change ends the user's sessions in the same transaction as the profile
+	// and the event ID, so a failure leaves the event to be redelivered (store.ApplyDirectoryProfile).
+	applied, revoked, err := k.store.Users().ApplyDirectoryProfile(ctx, &updated, ev)
 	if errors.Is(err, store.ErrUsernameTaken) {
 		// Refuse only the rename: the same event may deactivate or downgrade, which must land.
 		// The failed write rolled back with its event ID, so it applies again under the old name.
 		k.auditUsernameConflict(ctx, in, existing.ID)
 		updated.Username = existing.Username
-		applied, err = k.store.Users().ApplyDirectoryProfile(ctx, &updated, ev)
+		applied, revoked, err = k.store.Users().ApplyDirectoryProfile(ctx, &updated, ev)
 	}
 	if err != nil || !applied {
 		return err
 	}
-	if existing.Role != role || existing.Status != status {
-		if err := k.store.Sessions().DeleteUserSessions(ctx, existing.ID); err != nil {
-			return err
-		}
-		if k.onUserRevoked != nil {
-			return k.onUserRevoked(ctx, existing.ID)
-		}
+	// After the commit: live sockets and calls. The sessions are already gone, so a failure here
+	// leaves nothing usable; the socket sweep closes what this missed.
+	if revoked && k.onUserRevoked != nil {
+		return k.onUserRevoked(ctx, existing.ID)
 	}
 	return nil
 }

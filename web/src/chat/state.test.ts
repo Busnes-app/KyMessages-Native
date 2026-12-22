@@ -151,6 +151,8 @@ describe('chat state helpers', () => {
 
     const revoked = parseWsEvent({ t: 'auth.revoked' });
     expect(revoked).toEqual({ kind: 'auth.revoked' });
+    // Not a sign-out: the server cannot serve the session for now (ChatSocket keeps reconnecting).
+    expect(parseWsEvent({ t: 'unavailable' })).toEqual({ kind: 'unavailable' });
 
     const invalid = parseWsEvent({ t: 'unknown.event' });
     expect(invalid).toBeNull();

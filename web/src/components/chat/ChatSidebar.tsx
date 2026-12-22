@@ -71,6 +71,8 @@ function statusLabel(status: WsStatus): string {
       return 'Signed out';
     case 'offline':
       return 'Offline';
+    case 'unavailable':
+      return 'Unavailable';
   }
 }
 

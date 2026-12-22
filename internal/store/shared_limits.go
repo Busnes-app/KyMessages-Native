@@ -58,8 +58,9 @@ func (s *SQLStore) SpendPoW(ctx context.Context, signature string, expiresAtUnix
 	return n == 1, err
 }
 
-// PruneShared deletes expired attempt windows, challenges, leases and guest sessions.
-func (s *SQLStore) PruneShared(ctx context.Context) error {
+// PruneShared deletes expired attempt windows, challenges, leases and guest sessions. With
+// keepIdleGuests (guests cannot be answered) only expired guest sessions go, not idle ones.
+func (s *SQLStore) PruneShared(ctx context.Context, keepIdleGuests bool) error {
 	now := time.Now()
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM job_leases WHERE expires_at < `+s.dbNowMillis()); err != nil {
 		return err
@@ -71,6 +72,10 @@ func (s *SQLStore) PruneShared(ctx context.Context) error {
 		return err
 	}
 	// Rows no replica refreshed for 10 minutes are long past any leave grace and unusable.
-	_, err := s.db.ExecContext(ctx, s.rebind(`DELETE FROM meeting_guest_sessions WHERE expires_at < ? OR seen_at < `+s.dbNowMillis()+` - 600000`), now.UnixMilli())
+	idle := ` OR seen_at < ` + s.dbNowMillis() + ` - 600000`
+	if keepIdleGuests {
+		idle = ""
+	}
+	_, err := s.db.ExecContext(ctx, s.rebind(`DELETE FROM meeting_guest_sessions WHERE expires_at < ?`+idle), now.UnixMilli())
 	return err
 }

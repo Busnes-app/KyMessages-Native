@@ -453,11 +453,11 @@ func TestUsernameTakenIsTyped(t *testing.T) {
 		t.Fatalf("the refused event was spent: %v %v", applied, err)
 	}
 	dir.Username = "admin"
-	if _, err := st.Users().ApplyDirectoryProfile(ctx, dir, store.DirectoryEvent{ID: uuid.NewString(), Revision: 2}); !errors.Is(err, store.ErrUsernameTaken) {
+	if _, _, err := st.Users().ApplyDirectoryProfile(ctx, dir, store.DirectoryEvent{ID: uuid.NewString(), Revision: 2}); !errors.Is(err, store.ErrUsernameTaken) {
 		t.Fatalf("ApplyDirectoryProfile: %v", err)
 	}
 	dir.Username = "kid" // its own name is not taken
-	if applied, err := st.Users().ApplyDirectoryProfile(ctx, dir, store.DirectoryEvent{ID: uuid.NewString(), Revision: 3}); err != nil || !applied {
+	if applied, _, err := st.Users().ApplyDirectoryProfile(ctx, dir, store.DirectoryEvent{ID: uuid.NewString(), Revision: 3}); err != nil || !applied {
 		t.Fatalf("same-name update: %v %v", applied, err)
 	}
 }

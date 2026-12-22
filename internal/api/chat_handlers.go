@@ -261,7 +261,7 @@ func (s *Server) handleChatListRooms(w http.ResponseWriter, r *http.Request) {
 	}
 	rooms, err := s.store.Chat().ListUserRooms(r.Context(), tenantID, user.ID)
 	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, "Failed to load rooms")
+		s.writeUnavailable(w, err)
 		return
 	}
 	s.resolveDMRoomNames(r, tenantID, user.ID, rooms)

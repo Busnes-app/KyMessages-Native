@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"log"
 	"net/http"
 	"regexp"
 	"strings"
@@ -298,7 +299,9 @@ func (s *Server) handleAgentCreate(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.Agents().CreateAgent(ctx, a); err != nil {
 		// Roll back the backing bot user so no orphan user remains.
 		botUser.Status = "deleted"
-		_ = s.store.Users().UpdateUser(ctx, botUser)
+		if uerr := s.store.Users().UpdateUser(ctx, botUser); uerr != nil {
+			log.Printf("[AGENTS] bot user %s left active after a failed agent create: %v", botUser.ID, uerr)
+		}
 		record(a.ID, "error: "+err.Error())
 		s.writeError(w, http.StatusInternalServerError, "Could not record the agent")
 		return
@@ -487,9 +490,15 @@ func (s *Server) handleAgentDelete(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, "Could not revoke the agent")
 		return
 	}
-	if botUser, err := s.store.Users().GetUserByID(ctx, a.UserID); err == nil {
+	if botUser, err := s.store.Users().GetUserByID(ctx, a.UserID); err != nil {
+		if !errors.Is(err, store.ErrNotFound) {
+			log.Printf("[AGENTS] bot user %s of deleted agent %s not marked deleted: %v", a.UserID, a.ID, err)
+		}
+	} else {
 		botUser.Status = "deleted"
-		_ = s.store.Users().UpdateUser(ctx, botUser)
+		if err := s.store.Users().UpdateUser(ctx, botUser); err != nil {
+			log.Printf("[AGENTS] bot user %s of deleted agent %s not marked deleted: %v", botUser.ID, a.ID, err)
+		}
 	}
 	if err := s.store.Agents().DeleteAgent(ctx, a.ID); err != nil {
 		record(a.ID, "error: "+err.Error())

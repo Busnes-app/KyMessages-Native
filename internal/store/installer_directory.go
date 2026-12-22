@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/Busnes-app/ky-primitives/applysetup"
 	"strconv"
 	"time"
@@ -172,15 +173,26 @@ func (s *SQLStore) InstallerUserAllowed(ctx context.Context, u *User) (bool, err
 	if json.Unmarshal([]byte(raw), &cfg) != nil {
 		return false, errors.New("invalid owned issuer")
 	}
+	// A definite "not allowed" is (false, nil): the session is revoked and clients are told so.
+	// An error is a store that did not answer (or a corrupt record), never read as a sign-out.
 	hash := sha256.Sum256([]byte(cfg.SSO.IssuerURL + "\x00" + u.SSOSubject))
 	value, err := s.Settings().GetSetting(ctx, "installer.user."+hex.EncodeToString(hash[:]))
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}
 	var owned installerIdentity
-	if json.Unmarshal([]byte(value), &owned) != nil || owned.UserID != u.ID || owned.Role != u.Role {
-		return false, errors.New("owned identity does not match session")
+	if err := json.Unmarshal([]byte(value), &owned); err != nil {
+		return false, fmt.Errorf("owned identity record: %w", err)
+	}
+	if owned.UserID != u.ID || owned.Role != u.Role {
+		return false, nil
 	}
 	_, allowed, err := s.InstallerIdentity(ctx, cfg.SSO.IssuerURL, u.SSOSubject)
+	if errors.Is(err, errIdentityNotOwned) || errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
 	return allowed, err
 }

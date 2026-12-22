@@ -894,8 +894,12 @@ func (s *Server) authenticateGuestRequest(w http.ResponseWriter, r *http.Request
 			secret = c.Value
 		}
 	}
-	sess, ok := s.lobby.GetBySecret(secret)
-	if !ok || sess.TenantID != meeting.TenantID || sess.MeetingID != meeting.ID || subtle.ConstantTimeCompare([]byte(sess.GuestKey), []byte(guestRow.GuestKey)) != 1 {
+	sess, err := s.lobby.SessionBySecret(secret)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		s.writeError(w, http.StatusInternalServerError, "Failed to verify guest session")
+		return nil, nil, false
+	}
+	if err != nil || sess.TenantID != meeting.TenantID || sess.MeetingID != meeting.ID || subtle.ConstantTimeCompare([]byte(sess.GuestKey), []byte(guestRow.GuestKey)) != 1 {
 		s.writeError(w, http.StatusUnauthorized, "Guest session expired — please knock again")
 		return nil, nil, false
 	}
@@ -936,7 +940,13 @@ func (s *Server) handleGuestMeetInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	// If guest already has a valid session cookie for this link, report their current status.
 	if c, err := r.Cookie(guestSessionCookieName); err == nil {
-		if sess, ok := s.lobby.GetBySecret(c.Value); ok && sess.TenantID == meeting.TenantID && sess.MeetingID == meeting.ID && sess.GuestKey == guestRow.GuestKey {
+		sess, err := s.lobby.SessionBySecret(c.Value)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			// Not "no session": a waiting guest's page would take that for a refusal.
+			s.writeError(w, http.StatusInternalServerError, "Failed to look up guest session")
+			return
+		}
+		if err == nil && sess.TenantID == meeting.TenantID && sess.MeetingID == meeting.ID && sess.GuestKey == guestRow.GuestKey {
 			resp["session"] = map[string]any{
 				"guest_id":     sess.GuestID,
 				"display_name": sess.DisplayName,

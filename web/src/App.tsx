@@ -1,5 +1,5 @@
 import { LoginLoader } from './LoginLoader';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2, Mic, MicOff } from 'lucide-react';
 import { AppHeader } from './components/AppHeader';
 import { Dashboard } from './pages/Dashboard';
@@ -21,16 +21,20 @@ import './ky-ui/tokens.css';
 import './ky-ui/navigation.css';
 import './ky-ui/shell.css';
 import { errorMessage, secureFetch } from './api';
-import { browserPushEndpoint, unsubscribeBrowserPush } from './chat/push';
+import { browserPushEndpoint, closeShownNotifications, unsubscribeBrowserPush } from './chat/push';
 import { announceSignOut, forgetSearchIndex, onSignOutElsewhere } from './chat/searchIndex';
 import { abandonDevice, forgetCryptoStore, retireDevice } from './chat/e2ee';
 import { parseSessionKeyring, parseSettings, parseUser, type SessionUser, type SiteSettings } from './dto';
 import { clearKeyring, initKeyring } from './chat/keyring';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { DialogLayer } from './components/chat/dialogLayer';
 import { AppRail, loadSuiteApps, type SuiteApp } from './components/AppRail';
 import { LegalFooter } from './components/LegalFooter';
 import { LicenseFooter } from './components/LicenseFooter';
 import { names, profile } from './brand';
+
+/** While the server cannot check the session: not signed out, so nothing is cleared. */
+const UNAVAILABLE = `${names.chat} is temporarily unavailable. Trying again…`;
 
 function extractMeetToken(): string | null {
   if (typeof window === 'undefined') return null;
@@ -72,6 +76,14 @@ export const App: React.FC = () => {
   const [settings, setSettings] = useState<SiteSettings | null>(null);
   const [suiteApps, setSuiteApps] = useState<SuiteApp[]>([]);
   const [activeCallSummary, setActiveCallSummary] = useState<ActiveCallSummary | null>(null);
+  // The chat socket was closed as unavailable (the server cannot serve this session for now):
+  // every signed-in view is hidden, but stays mounted, so drafts and keys stay in memory.
+  const [unavailable, setUnavailable] = useState(false);
+  const [dialogContainer, setDialogContainer] = useState<HTMLDivElement | null>(null);
+  const dialogLayer = useMemo(() => ({ container: dialogContainer, hidden: unavailable }), [dialogContainer, unavailable]);
+  useEffect(() => {
+    if (unavailable) void closeShownNotifications();
+  }, [unavailable]);
 
   // A notification click names a room: show Chat on it from any page. A mounted Chat also
   // switches rooms itself; one still loading picks the room up from the hash.
@@ -98,39 +110,81 @@ export const App: React.FC = () => {
         .catch(() => undefined);
       return;
     }
+    let stopped = false;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let attempt = 0;
+    // Asks again: after the server's Retry-After or a doubling delay, at most 30 s, with jitter.
+    const askAgain = (retryAfter: number) => {
+      const seconds = Math.min(30, Math.max(retryAfter, 2 ** Math.min(attempt, 5)));
+      attempt++;
+      retry = setTimeout(() => { if (!stopped) void checkAuth(); }, seconds * (0.5 + Math.random() / 2) * 1000);
+    };
     const checkAuth = async () => {
+      let again = false;
       try {
-        const [authResp, setResp] = useResponses(
-          await fetch('/api/auth/me'),
-          await fetch('/api/settings')
-        );
-
-        const loaded = setResp.ok ? parseSettings(await setResp.json()) : null;
-        if (loaded) setSettings(loaded);
-
-        let signedIn = false;
-        if (authResp.ok) {
-          const a: unknown = await authResp.json();
-          if (typeof a === 'object' && a !== null && 'authenticated' in a && a.authenticated === true) {
-            const u = parseUser('user' in a ? a.user : undefined);
-            // Hosted: open or fetch the keyring key before Chat mounts, so no screen starts without it.
-            if (loaded?.keyring && u.org_id && u.sso_subject) {
-              await initKeyring(loaded.keyring, { orgId: u.org_id, userId: u.sso_subject }, parseSessionKeyring('keyring' in a ? a.keyring : undefined));
+        // What /api/auth/me said, read only from an answer of the expected shape. Anything else
+        // (a 503 while the server cannot reach its database, another body, no answer at all)
+        // says nothing about the session: no sign-out, the keyring key stays, and we ask again.
+        let me: { authenticated: boolean; body: { user?: unknown; keyring?: unknown } } | null = null;
+        let loaded: ReturnType<typeof parseSettings> | null = null;
+        let retryAfter = 0;
+        try {
+          const [authResp, setResp] = useResponses(
+            await fetch('/api/auth/me'),
+            await fetch('/api/settings')
+          );
+          loaded = setResp.ok ? parseSettings(await setResp.json()) : null;
+          retryAfter = Math.max(Number(authResp.headers.get('Retry-After')) || 0, Number(setResp.headers.get('Retry-After')) || 0);
+          if (authResp.ok) {
+            const a: unknown = await authResp.json();
+            if (typeof a === 'object' && a !== null && 'authenticated' in a && typeof a.authenticated === 'boolean') {
+              me = { authenticated: a.authenticated, body: a as { user?: unknown; keyring?: unknown } };
             }
-            signedIn = true;
-            setUser(u);
           }
+        } catch {
+          me = null;
         }
-        // No session (signed out elsewhere, back-channel logout): the cached key goes too.
-        if (!signedIn && loaded?.keyring) await clearKeyring();
+        if (loaded) setSettings(loaded);
+        if (!me) {
+          setError(UNAVAILABLE);
+          again = true;
+          askAgain(retryAfter);
+          return;
+        }
+        if (!me.authenticated && (!loaded || loaded.keyring)) {
+          // An explicit authenticated:false from a server that answered (signed out elsewhere,
+          // back-channel logout): the cached key goes too, whatever /api/settings answered.
+          await clearKeyring();
+        }
+        if (!loaded) {
+          // Without the settings neither the sign-in nor the keyring can start: ask again.
+          setError(UNAVAILABLE);
+          again = true;
+          askAgain(retryAfter);
+          return;
+        }
+        attempt = 0;
+        setError((e) => (e === UNAVAILABLE ? '' : e));
+        if (me.authenticated) {
+          const u = parseUser(me.body.user);
+          // Hosted: open or fetch the keyring key before Chat mounts, so no screen starts without it.
+          if (loaded.keyring && u.org_id && u.sso_subject) {
+            await initKeyring(loaded.keyring, { orgId: u.org_id, userId: u.sso_subject }, parseSessionKeyring(me.body.keyring));
+          }
+          setUser(u);
+        }
       } catch (err) {
         setError(`Could not load the console: ${err instanceof Error ? err.message : 'unknown error'}`);
       } finally {
-        setLoading(false);
+        if (!again) setLoading(false);
       }
     };
 
-    checkAuth();
+    void checkAuth();
+    return () => {
+      stopped = true;
+      clearTimeout(retry);
+    };
   }, []);
 
   useEffect(() => {
@@ -166,11 +220,25 @@ export const App: React.FC = () => {
       // The device's keys go before the session does; its local store goes either way below.
       retirement = retireDevice();
       const retired = await retirement.wait;
-      const res = await secureFetch('/api/auth/logout', {
+      const logout = () => secureFetch('/api/auth/logout', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ push_endpoint: pushEndpoint }),
       });
+      let res = await logout();
+      if (res.status === 403) {
+        // A lost CSRF cookie refuses every write. /api/auth/me issues a new one to a live
+        // session: retry once. A session already gone means signed out.
+        const me = await fetch('/api/auth/me');
+        const state: unknown = me.ok ? await me.json() : null;
+        if (typeof state === 'object' && state !== null && 'authenticated' in state && state.authenticated === false) {
+          signedInRef.current = false;
+          announceSignOut();
+          await leave('', retired ? forgetCryptoStore : abandonDevice);
+          return;
+        }
+        if (me.ok) res = await logout();
+      }
       if (!res.ok) throw new Error(await errorMessage(res, 'Sign-out failed'));
       if (pushEndpoint) void unsubscribeBrowserPush();
       signedInRef.current = false;
@@ -191,9 +259,9 @@ export const App: React.FC = () => {
   }
 
   if (loading) {
-    if (profile !== 'ky') return <LoginLoader />;
+    if (profile !== 'ky') return <>{errorAlert}<LoginLoader /></>;
     return (
-      <div
+      <>{errorAlert}<div
         role="status"
         style={{
           minHeight: '100dvh',
@@ -211,7 +279,7 @@ export const App: React.FC = () => {
           <Loader2 size={16} className="animate-spin" aria-hidden="true" />
           <span>Loading {settings?.app_name || names.chat}…</span>
         </div>
-      </div>
+      </div></>
     );
   }
 
@@ -254,13 +322,24 @@ export const App: React.FC = () => {
 
   return (
     <>
+      {unavailable && (
+        <main className="chat-empty-stage" style={{ height: '100dvh' }} role="status">
+          <img src="/app-icon.png" width={36} height={36} alt="" />
+          <p style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem' }}>
+            <Loader2 size={15} className="ky-spin" aria-hidden="true" />
+            <span>{appName} is temporarily unavailable. Trying again…</span>
+          </p>
+        </main>
+      )}
+      <div style={{ display: unavailable ? 'none' : 'contents' }} aria-hidden={unavailable || undefined} data-testid="signed-in-views">
+      <DialogLayer.Provider value={dialogLayer}>
       <div
         className="app-shell-chat"
         hidden={!isChatView}
         style={isChatView ? undefined : { display: 'none' }}
       >
         {/* Every signed-in user: encryption setup, reset and backup deletion need a recent sign-in. */}
-        {isChatView && <ConfirmItsYou username={user.username} />}
+        {isChatView && !unavailable && <ConfirmItsYou username={user.username} />}
         {isChatView && error && (
           <div className="dr-alert dr-alert-error app-floating-alert" role="alert">
             <span>{error}</span>
@@ -276,6 +355,7 @@ export const App: React.FC = () => {
             onOpenSettings={() => setActiveTab('settings')}
             onLogout={handleLogout}
             onActiveCallChange={setActiveCallSummary}
+            onUnavailableChange={setUnavailable}
             onAuthRevoked={() => void leave('Your session ended. Sign in again to continue.', abandonDevice)}
           />
         </ErrorBoundary>
@@ -336,7 +416,7 @@ export const App: React.FC = () => {
                 </div>
               )}
 
-              {isAdmin && <ConfirmItsYou username={user.username} />}
+              {isAdmin && !unavailable && <ConfirmItsYou username={user.username} />}
               {errorAlert}
               <ErrorBoundary key={currentTab}>
                 {!isAdmin && currentTab === 'settings' && (
@@ -375,6 +455,10 @@ export const App: React.FC = () => {
             </main>
           </div>
       )}
+      {/* Chat dialogs mount here, so they hide with the views. */}
+      <div ref={setDialogContainer} />
+      </DialogLayer.Provider>
+      </div>
     </>
   );
 };
