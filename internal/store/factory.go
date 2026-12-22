@@ -19,7 +19,7 @@ func Open(ctx context.Context, cfg config.DatabaseConfig) (Store, error) {
 	driver := strings.ToLower(cfg.Driver)
 	switch driver {
 	case "sqlite", "sqlite3", "":
-		return openSQLite(ctx, cfg.DSN, cfg.EncryptionKey)
+		return openSQLite(ctx, cfg.DSN, cfg.EncryptionKey, cfg.SQLiteDriver)
 	case "postgres", "postgresql", "pgx":
 		return openPostgres(ctx, cfg.DSN, cfg.ReadReplicaDSN, cfg.MaxOpenConns, cfg.MaxIdleConns, cfg.ConnMaxLifetime, cfg.EncryptionKey)
 	default:
@@ -27,7 +27,10 @@ func Open(ctx context.Context, cfg config.DatabaseConfig) (Store, error) {
 	}
 }
 
-func openSQLite(ctx context.Context, dsn string, key []byte) (Store, error) {
+func openSQLite(ctx context.Context, dsn string, key []byte, driverName string) (Store, error) {
+	if driverName == "" {
+		driverName = "sqlite"
+	}
 	filePath := dsn
 	if strings.HasPrefix(dsn, "file:") {
 		u, err := url.Parse(dsn)
@@ -57,7 +60,7 @@ func openSQLite(ctx context.Context, dsn string, key []byte) (Store, error) {
 		dsn = fmt.Sprintf("%s%s_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)", dsn, delim)
 	}
 
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open(driverName, dsn)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open sqlite database: %w", err)
 	}

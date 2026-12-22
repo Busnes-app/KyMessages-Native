@@ -259,7 +259,7 @@ func (s *Server) handleChatWS(w http.ResponseWriter, r *http.Request) {
 	}
 	roomIDs, err := s.store.Chat().ListUserRoomIDs(r.Context(), tenantID, user.ID)
 	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, "Failed to load room memberships")
+		s.writeUnavailable(w, err)
 		return
 	}
 

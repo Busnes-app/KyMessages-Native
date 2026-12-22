@@ -69,7 +69,8 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, "Failed to change password")
 		return
 	}
-	_ = s.sessions.RevokeSession(r.Context(), w, r)
+	// CompletePasswordChange revoked every session of the account in its own transaction.
+	s.sessions.ClearSessionCookies(w)
 	if s.chatHub != nil {
 		_ = s.chatHub.RevokeUser(r.Context(), user.ID)
 	}

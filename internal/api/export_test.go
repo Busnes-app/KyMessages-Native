@@ -10,6 +10,9 @@ import (
 	"github.com/Busnes-app/ky_server_base/internal/store"
 )
 
+// ChatHubForTest is the server's live socket hub. Test-only.
+func ChatHubForTest(s *Server) *chat.Hub { return s.chatHub }
+
 // SetRecoveryClientForTest replaces the KyRecovery pairing client. Test-only: this file is not
 // part of the package build.
 func SetRecoveryClientForTest(s *Server, p recoveryClient) { s.recovery = p }
