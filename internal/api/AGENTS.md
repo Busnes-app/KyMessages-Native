@@ -204,8 +204,9 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   5-second limit (`TestPoolReportScalesToAThousandOrgs`). One org's failure costs only its own
   report: a stale fence that cannot be written is reported after the batch's other grants are
   stored, and a failed batch does not stop the next (`TestPoolBatchKeepsOtherGrantsWhenAStaleFenceFails`).
-  Grants whose write failed are held
-  in memory (`heldPoolGrants`) until it succeeded. Every replica retries its own every 10 s
+  An org whose `tenants` row another transaction holds is skipped, for its report number and for its
+  grant, and holds up no other (`TestPoolStuckOrgHoldsUpNoOther`). Grants whose write failed or was
+  skipped are held in memory (`heldPoolGrants`) until it succeeded. Every replica retries its own every 10 s
   (`StoreHeldPoolGrants`, loop `pool_grants`, 500 orgs per statement); `RefreshPool` and the org's
   own upload refresh retry them first. A new report number would void a held grant, so until it is
   stored the org gets no report: on this replica because it is listed, on others because its report

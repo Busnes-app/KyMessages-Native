@@ -4,10 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"slices"
 	"strings"
-	"time"
 )
 
 // The org storage pool (multi mode). KyIdentity holds each org's pool across every app; this
@@ -80,11 +78,11 @@ type PoolReportNumber struct {
 // NextPoolReport numbers one report for tenantID (NextPoolReports): ErrNotFound for an unknown
 // org, ErrPoolUnavailable while its sequence awaits operator reconciliation.
 func (c *chatStore) NextPoolReport(ctx context.Context, tenantID string) (seq, used int64, err error) {
-	numbered, fenced, err := c.NextPoolReports(ctx, []string{tenantID})
+	numbered, skipped, err := c.NextPoolReports(ctx, []string{tenantID})
 	switch {
 	case err != nil:
 		return 0, 0, err
-	case len(fenced) > 0:
+	case len(skipped) > 0:
 		return 0, 0, ErrPoolUnavailable
 	case len(numbered) == 0:
 		return 0, 0, ErrNotFound
@@ -98,30 +96,34 @@ func (c *chatStore) NextPoolReport(ctx context.Context, tenantID string) (seq, u
 // holds the tenant rows until commit, and the usage is read by a later statement, so a later
 // sequence always reads a later snapshot: KyIdentity, which keeps the highest sequence, never
 // keeps an older total. An org whose sequence awaits operator reconciliation is returned in
-// fenced and numbered nothing; an unknown org is left out.
-func (c *chatStore) NextPoolReports(ctx context.Context, tenantIDs []string) (numbered []PoolReportNumber, fenced []string, err error) {
+// skipped and numbered nothing; so is, on PostgreSQL, one of several whose row another transaction
+// holds, so that a stuck row costs no other org its report (a single org waits for its row). An
+// unknown org is left out.
+func (c *chatStore) NextPoolReports(ctx context.Context, tenantIDs []string) (numbered []PoolReportNumber, skipped []string, err error) {
 	ids := slices.Clone(tenantIDs)
 	slices.Sort(ids)
 	ids = slices.Compact(ids)
 	if len(ids) == 0 {
 		return nil, nil, nil
 	}
-	args := make([]any, len(ids))
-	for i, id := range ids {
-		args[i] = id
-	}
-	in := sqlList(len(ids))
 	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if c.store.driver == "postgres" {
-		// In id order, so two batches over the same orgs never wait on each other's rows.
-		if _, err := tx.ExecContext(ctx, c.store.rebind(`SELECT id FROM tenants WHERE id IN (`+in+`) ORDER BY id FOR NO KEY UPDATE`), args...); err != nil {
+	if c.store.driver == "postgres" && len(ids) > 1 {
+		if ids, skipped, err = c.lockFreeTenantsTx(ctx, tx, ids); err != nil {
 			return nil, nil, err
 		}
+		if len(ids) == 0 {
+			return nil, skipped, nil
+		}
 	}
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	in := sqlList(len(ids))
 	rows, err := tx.QueryContext(ctx, c.store.rebind(`UPDATE tenants SET pool_seq = CASE WHEN pool_required_seq = 0 THEN pool_seq + 1 ELSE pool_seq END WHERE id IN (`+in+`) RETURNING id, pool_seq, pool_required_seq`), args...)
 	if err != nil {
 		return nil, nil, err
@@ -135,7 +137,7 @@ func (c *chatStore) NextPoolReports(ctx context.Context, tenantIDs []string) (nu
 			return nil, nil, err
 		}
 		if required != 0 {
-			fenced = append(fenced, id)
+			skipped = append(skipped, id)
 		} else {
 			seqs[id] = seq
 		}
@@ -144,7 +146,7 @@ func (c *chatStore) NextPoolReports(ctx context.Context, tenantIDs []string) (nu
 		return nil, nil, err
 	}
 	if len(seqs) == 0 {
-		return nil, fenced, tx.Commit()
+		return nil, skipped, tx.Commit()
 	}
 	rows, err = tx.QueryContext(ctx, c.store.rebind(`SELECT t.id, `+poolUsedSQL+` FROM tenants t WHERE t.id IN (`+in+`) ORDER BY t.id`), append([]any{nowMilli()}, args...)...)
 	if err != nil {
@@ -164,7 +166,7 @@ func (c *chatStore) NextPoolReports(ctx context.Context, tenantIDs []string) (nu
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return nil, nil, err
 	}
-	return numbered, fenced, tx.Commit()
+	return numbered, skipped, tx.Commit()
 }
 
 // PoolGrant is KyIdentity's grant for one org's report with sequence Seq.
@@ -173,48 +175,96 @@ type PoolGrant struct {
 	Seq, ReportedBytes, CeilingBytes, ExpiresAtMs int64
 }
 
-// SetPoolGrant stores KyIdentity's grant for the report with seq (SetPoolGrants).
+// SetPoolGrant stores KyIdentity's grant for the report with seq (SetPoolGrants), or answers
+// ErrPoolUnavailable while another transaction holds the org's row.
 func (c *chatStore) SetPoolGrant(ctx context.Context, tenantID string, seq, reportedBytes, ceilingBytes, expiresAtMs int64) error {
-	return c.SetPoolGrants(ctx, []PoolGrant{{TenantID: tenantID, Seq: seq, ReportedBytes: reportedBytes, CeilingBytes: ceilingBytes, ExpiresAtMs: expiresAtMs}})
+	busy, err := c.SetPoolGrants(ctx, []PoolGrant{{TenantID: tenantID, Seq: seq, ReportedBytes: reportedBytes, CeilingBytes: ceilingBytes, ExpiresAtMs: expiresAtMs}})
+	if err == nil && len(busy) > 0 {
+		return ErrPoolUnavailable
+	}
+	return err
 }
 
-// poolGrantLockWait bounds how long SetPoolGrants waits for an org's row (PostgreSQL).
-const poolGrantLockWait = time.Second
-
 // SetPoolGrants stores each grant in one statement, higher or lower, unless a later report was
-// numbered for its org since (that report's answer, not this one, is current).
+// numbered for its org since (that report's answer, not this one, is current). On PostgreSQL it
+// skips orgs whose row another transaction holds and returns them in busy: only their grants are
+// left to store, so a stuck row costs no other org its grant. No single grant can fail the
+// statement either: it sets plain, nullable BIGINT columns with no constraint or trigger.
 //
 // It takes no quota lock: an upload checks the ceiling again under that lock when it commits, so
 // only a commit that already read the old ceiling can still land above a lower one. Waiting for
 // that commit would end in the same bytes and the same ceiling, and admit more uploads under the
-// old one meanwhile. Uploads never lock the org's row; for whoever does (a suspension, an
-// erasure) it waits at most poolGrantLockWait, then fails with nothing stored.
-func (c *chatStore) SetPoolGrants(ctx context.Context, grants []PoolGrant) error {
+// old one meanwhile. Uploads never lock the org's row.
+func (c *chatStore) SetPoolGrants(ctx context.Context, grants []PoolGrant) (busy []string, err error) {
 	if len(grants) == 0 {
-		return nil
-	}
-	rows := make([]string, len(grants))
-	args := make([]any, 0, 5*len(grants))
-	for i, g := range grants {
-		rows[i] = `(CAST(? AS TEXT), CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT))`
-		args = append(args, g.TenantID, g.Seq, g.ReportedBytes, g.CeilingBytes, g.ExpiresAtMs)
+		return nil, nil
 	}
 	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
 	if c.store.driver == "postgres" {
-		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`SET LOCAL lock_timeout = %d`, poolGrantLockWait.Milliseconds())); err != nil {
-			return err
+		ids := make([]string, len(grants))
+		for i, g := range grants {
+			ids[i] = g.TenantID
 		}
+		if _, busy, err = c.lockFreeTenantsTx(ctx, tx, ids); err != nil {
+			return nil, err
+		}
+	}
+	rows := make([]string, 0, len(grants))
+	args := make([]any, 0, 5*len(grants))
+	for _, g := range grants {
+		if slices.Contains(busy, g.TenantID) {
+			continue
+		}
+		rows = append(rows, `(CAST(? AS TEXT), CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT))`)
+		args = append(args, g.TenantID, g.Seq, g.ReportedBytes, g.CeilingBytes, g.ExpiresAtMs)
+	}
+	if len(rows) == 0 {
+		return busy, nil
 	}
 	if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE tenants SET pool_reported_bytes = v.column3, pool_ceiling_bytes = v.column4, pool_expires_at = v.column5
 FROM (VALUES `+strings.Join(rows, ",")+`) AS v
 WHERE tenants.id = v.column1 AND tenants.pool_seq = v.column2 AND tenants.pool_required_seq = 0`), args...); err != nil {
-		return err
+		return nil, err
 	}
-	return tx.Commit()
+	return busy, tx.Commit()
+}
+
+// lockFreeTenantsTx locks (PostgreSQL) the rows of ids that no other transaction holds, without
+// waiting, and returns them. busy are those another one holds; an unknown org is in neither. A
+// foreign-key check does not make a row busy.
+func (c *chatStore) lockFreeTenantsTx(ctx context.Context, tx *sql.Tx, ids []string) (free, busy []string, err error) {
+	pick := func(ids []string, lock string) ([]string, error) {
+		args := make([]any, len(ids))
+		for i, id := range ids {
+			args[i] = id
+		}
+		rows, err := tx.QueryContext(ctx, c.store.rebind(`SELECT id FROM tenants WHERE id IN (`+sqlList(len(ids))+`)`+lock), args...)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		var out []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return nil, err
+			}
+			out = append(out, id)
+		}
+		return out, rows.Err()
+	}
+	if free, err = pick(ids, ` FOR NO KEY UPDATE SKIP LOCKED`); err != nil {
+		return nil, nil, err
+	}
+	rest := slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return slices.Contains(free, id) })
+	if len(rest) > 0 {
+		busy, err = pick(rest, "")
+	}
+	return free, busy, err
 }
 
 // RecordStalePoolReport fences growth after sequence rewind without following the newer writer.

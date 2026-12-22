@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -11,8 +12,9 @@ import (
 )
 
 // A lower ceiling is stored at once, also while an upload holds its org's quota lock: the next
-// upload is refused, and so is the commit of one admitted before. An org's row locked by a
-// foreign-key check does not delay it; one locked for longer fails the write, with nothing stored.
+// upload is refused, and so is the commit of one admitted before. An org's row held by a
+// foreign-key check does not stop it; one locked otherwise is skipped without waiting, and only its
+// org is left for later, for a grant and for a batch of report numbers alike.
 func TestLowerPoolCeilingIsStoredDuringAnUpload(t *testing.T) {
 	t.Parallel()
 	cfg := testdb.Config(t)
@@ -50,8 +52,8 @@ func TestLowerPoolCeilingIsStoredDuringAnUpload(t *testing.T) {
 	}
 	set := func(what string, grants ...PoolGrant) {
 		t.Helper()
-		if err := c.SetPoolGrants(ctx, grants); err != nil {
-			t.Fatalf("%s: %v", what, err)
+		if busy, err := c.SetPoolGrants(ctx, grants); err != nil || len(busy) > 0 {
+			t.Fatalf("%s: busy %v, %v", what, busy, err)
 		}
 	}
 	want := func(what, id string, ceiling int64) {
@@ -98,22 +100,33 @@ func TestLowerPoolCeilingIsStoredDuringAnUpload(t *testing.T) {
 
 	seq, otherSeq := number(org), number(other)
 	locked := hold(`SELECT 1 FROM tenants WHERE id = $1 FOR UPDATE`)
-	failed := make(chan error, 1)
-	go func() { failed <- c.SetPoolGrants(ctx, []PoolGrant{grant(org, seq, 80), grant(other, otherSeq, 80)}) }()
-	select {
-	case err := <-failed:
-		if err == nil {
-			t.Fatal("a grant for a locked row was reported as stored")
-		}
-	case <-time.After(10 * poolGrantLockWait):
-		t.Fatal("the grants wait for a locked row without a limit")
+	if busy, err := c.SetPoolGrants(ctx, []PoolGrant{grant(org, seq, 80), grant(other, otherSeq, 80)}); err != nil || !slices.Equal(busy, []string{org}) {
+		t.Fatalf("row locked: busy %v, %v; want only the locked org", busy, err)
 	}
 	want("row locked", org, 90)
-	want("row locked", other, 1000)
+	want("row locked", other, 80)
+	numbered, skipped, err := c.NextPoolReports(ctx, []string{org, other})
+	if err != nil || len(numbered) != 1 || numbered[0].TenantID != other || !slices.Equal(skipped, []string{org}) {
+		t.Fatalf("row locked: numbered %v, skipped %v, %v; want only the locked org skipped", numbered, skipped, err)
+	}
+	// A single org's report (an upload waits for it) has no other org to hold up: it waits.
+	single := make(chan error, 1)
+	go func() {
+		var err error
+		seq, _, err = c.NextPoolReport(ctx, org)
+		single <- err
+	}()
+	select {
+	case err := <-single:
+		t.Fatalf("single report did not wait for the locked row: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
 	_ = locked.Rollback()
-	set("row free again", grant(org, seq, 80), grant(other, otherSeq, 80))
+	if err := <-single; err != nil {
+		t.Fatalf("single report once the row is free: %v", err)
+	}
+	set("row free again", grant(org, seq, 80))
 	want("row free again", org, 80)
-	want("row free again", other, 80)
 
 	// An older, higher answer never replaces the newer one.
 	newer := number(org)

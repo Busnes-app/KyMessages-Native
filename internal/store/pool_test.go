@@ -105,8 +105,10 @@ func TestPoolReportBatches(t *testing.T) {
 	for _, n := range first {
 		grants = append(grants, store.PoolGrant{TenantID: n.TenantID, Seq: n.Seq, ReportedBytes: 7, CeilingBytes: 99, ExpiresAtMs: time.Now().Add(time.Hour).UnixMilli()})
 	}
-	if err := st.Chat().SetPoolGrants(ctx, grants); err != nil {
-		t.Fatal(err)
+	// An org that is gone is not busy: there is nothing left to store for it.
+	grants = append(grants, store.PoolGrant{TenantID: "00000000-0000-4000-8000-0000000000d9", Seq: 1})
+	if busy, err := st.Chat().SetPoolGrants(ctx, grants); err != nil || len(busy) != 0 {
+		t.Fatalf("busy %v %v", busy, err)
 	}
 	for org, want := range map[string]bool{a: true, b: false} {
 		u, err := st.Chat().PoolUsages(ctx, time.Now().UnixMilli(), org)

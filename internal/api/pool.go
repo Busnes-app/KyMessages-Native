@@ -114,7 +114,7 @@ type heldPoolGrant struct {
 	holder string
 }
 
-// heldPoolGrants are grants whose write failed, one per org. A new report number would make a
+// heldPoolGrants are grants whose write failed or skipped their org's locked row, one per org. A new report number would make a
 // held grant void, and lose it if that report fails, so until it is stored the org is not
 // reported again: here because it stays listed until the write succeeded, on other replicas
 // because its report lease is kept and renewed (StoreHeldPoolGrants). If this replica stops or
@@ -214,12 +214,18 @@ func (s *Server) storeHeldPoolGrants(ctx context.Context, tenantID string) error
 		for i, g := range batch {
 			grants[i] = g.PoolGrant
 		}
-		if err := s.store.Chat().SetPoolGrants(ctx, grants); err != nil {
+		busy, err := s.store.Chat().SetPoolGrants(ctx, grants)
+		if err != nil {
 			failed = append(failed, err)
 			continue
 		}
+		if len(busy) > 0 {
+			failed = append(failed, store.ErrPoolUnavailable)
+		}
 		for _, g := range grants {
-			s.poolHeld.drop(g)
+			if !slices.Contains(busy, g.TenantID) {
+				s.poolHeld.drop(g)
+			}
 		}
 	}
 	for holder, names := range leases {
@@ -325,11 +331,11 @@ func (s *Server) reportPoolBatch(ctx context.Context, batch []store.PoolUsage, w
 		tenants[i] = strings.TrimPrefix(name, poolLeaseName(""))
 	}
 	chat := s.store.Chat()
-	numbered, fenced, err := chat.NextPoolReports(ctx, tenants)
+	numbered, skipped, err := chat.NextPoolReports(ctx, tenants)
 	if err != nil {
 		return err
 	}
-	for range fenced {
+	for range skipped {
 		blocked = append(blocked, store.ErrPoolUnavailable)
 	}
 	if len(numbered) == 0 {
@@ -371,9 +377,14 @@ func (s *Server) reportPoolBatch(ctx context.Context, batch []store.PoolUsage, w
 			grants = append(grants, store.PoolGrant{TenantID: rep.OrgID, Seq: rep.Seq, ReportedBytes: rep.UsedBytes, ExpiresAtMs: sentAt.Add(15 * time.Minute).UnixMilli()})
 		}
 	}
-	if err := chat.SetPoolGrants(ctx, grants); err != nil {
+	busy, err := chat.SetPoolGrants(ctx, grants)
+	if err != nil {
 		s.poolHeld.keep(grants, holder) // storing one again changes nothing
 		return err
+	}
+	if len(busy) > 0 {
+		s.poolHeld.keep(slices.DeleteFunc(grants, func(g store.PoolGrant) bool { return !slices.Contains(busy, g.TenantID) }), holder)
+		blocked = append(blocked, store.ErrPoolUnavailable)
 	}
 	return errors.Join(blocked...)
 }

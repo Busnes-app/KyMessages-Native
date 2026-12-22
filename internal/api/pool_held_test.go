@@ -2,9 +2,11 @@ package api_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,6 +15,7 @@ import (
 	"github.com/Busnes-app/ky_server_base/internal/api"
 	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/store"
+	"github.com/Busnes-app/ky_server_base/internal/testdb"
 )
 
 // failPoolStore fails every grant write while fail is set.
@@ -65,7 +68,7 @@ type failPoolChat struct {
 	s failPoolStore
 }
 
-func (c failPoolChat) SetPoolGrants(ctx context.Context, grants []store.PoolGrant) error {
+func (c failPoolChat) SetPoolGrants(ctx context.Context, grants []store.PoolGrant) ([]string, error) {
 	if c.s.seen != nil {
 		c.s.seen.mu.Lock()
 		hook := c.s.seen.onWrite
@@ -77,7 +80,7 @@ func (c failPoolChat) SetPoolGrants(ctx context.Context, grants []store.PoolGran
 		}
 	}
 	if c.s.fail.Load() {
-		return errors.New("grant write failed")
+		return nil, errors.New("grant write failed")
 	}
 	return c.ChatStore.SetPoolGrants(ctx, grants)
 }
@@ -226,21 +229,19 @@ func TestPoolHeldGrantKeepsOtherReplicasFromReporting(t *testing.T) {
 	wantCeiling(t, e.st, replicaOrgA, 700, "other replica's report")
 }
 
-// Held grants are stored in batches of at most 500 orgs: PostgreSQL takes 65,535 parameters per
-// statement, five per grant.
-func TestPoolHeldGrantsAreStoredInBatches(t *testing.T) {
-	t.Parallel()
+// newHeldBatch is a replica holding 501 orgs' 4096-byte grants, none of them stored: writes
+// fail until fail is cleared.
+func newHeldBatch(t *testing.T, dbCfg config.DatabaseConfig) (a *api.Server, st store.Store, pool *fakePool, fail *atomic.Bool, seen *poolCalls, orgs []string) {
+	t.Helper()
 	ctx := t.Context()
-	const orgs = 501
-	pool := &fakePool{headroom: 4096}
-	var fail atomic.Bool
-	seen := &poolCalls{}
-	a, _, st, _ := newReplicasWithStore(t, func(s store.Store) store.Store {
-		return failPoolStore{Store: s, fail: &fail, seen: seen}
+	pool, fail, seen = &fakePool{headroom: 4096}, new(atomic.Bool), &poolCalls{}
+	a, _, st, _ = newReplicasOn(t, dbCfg, func(s store.Store) store.Store {
+		return failPoolStore{Store: s, fail: fail, seen: seen}
 	}, withPool(t, pool))
 	fail.Store(true)
-	for i := range orgs {
+	for i := range 501 {
 		org := fmt.Sprintf("00000000-0000-4000-8000-%012x", 0x100000+i)
+		orgs = append(orgs, org)
 		if _, err := st.Chat().EnsureTenant(ctx, org); err != nil {
 			t.Fatal(err)
 		}
@@ -248,17 +249,41 @@ func TestPoolHeldGrantsAreStoredInBatches(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Reported 100 at a time: a slow machine may not report 500 within poolSyncTimeout.
-		if (i+1)%100 == 0 || i == orgs-1 {
+		if len(orgs)%100 == 0 || len(orgs) == 501 {
 			if err := a.RefreshPool(ctx, time.Now()); err == nil {
 				t.Fatal("failed grant writes were not reported")
 			}
 		}
 	}
+	return a, st, pool, fail, seen, orgs
+}
+
+// ceilings returns every org's stored ceiling, 0 for none.
+func ceilings(t *testing.T, st store.Store) map[string]int64 {
+	t.Helper()
+	usages, err := st.Chat().PoolUsages(t.Context(), time.Now().UnixMilli(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := make(map[string]int64, len(usages))
+	for _, u := range usages {
+		if u.CeilingBytes != nil {
+			stored[u.TenantID] = *u.CeilingBytes
+		}
+	}
+	return stored
+}
+
+// Held grants are stored in batches of at most 500 orgs: PostgreSQL takes 65,535 parameters per
+// statement, five per grant.
+func TestPoolHeldGrantsAreStoredInBatches(t *testing.T) {
+	t.Parallel()
+	a, st, _, fail, seen, orgs := newHeldBatch(t, testdb.Config(t))
 	fail.Store(false)
 	seen.mu.Lock()
 	seen.writes = nil
 	seen.mu.Unlock()
-	if err := a.StoreHeldPoolGrants(ctx); err != nil {
+	if err := a.StoreHeldPoolGrants(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	total := 0
@@ -267,20 +292,108 @@ func TestPoolHeldGrantsAreStoredInBatches(t *testing.T) {
 			t.Fatalf("one write of %d grants", n)
 		}
 	}
-	if len(seen.writes) != 2 || total != orgs {
-		t.Fatalf("writes of %v grants, want %d in two", seen.writes, orgs)
+	if len(seen.writes) != 2 || total != len(orgs) {
+		t.Fatalf("writes of %v grants, want %d in two", seen.writes, len(orgs))
 	}
-	usages, err := st.Chat().PoolUsages(ctx, time.Now().UnixMilli(), "")
+	stored := ceilings(t, st)
+	for _, org := range orgs {
+		if stored[org] != 4096 {
+			t.Fatalf("%s: held grant not stored (ceiling %d)", org, stored[org])
+		}
+	}
+}
+
+// An org whose row stays locked costs no other org anything: the grants held with its own are
+// stored by the first retry, and the others are reported again, also when the locked row is that
+// of an org due in the same batch. Its own grant is stored once the row is free.
+func TestPoolStuckOrgHoldsUpNoOther(t *testing.T) {
+	t.Parallel()
+	dbCfg := testdb.Config(t)
+	if dbCfg.Driver != "postgres" {
+		t.Skip("PostgreSQL only: SQLite has no row locks")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	t.Cleanup(cancel)
+	a, st, pool, fail, seen, orgs := newHeldBatch(t, dbCfg)
+	fail.Store(false)
+	db, err := sql.Open("pgx", dbCfg.DSN)
 	if err != nil {
 		t.Fatal(err)
 	}
-	granted := 0
-	for _, u := range usages {
-		if u.CeilingBytes != nil && *u.CeilingBytes == 4096 {
-			granted++
+	t.Cleanup(func() { _ = db.Close() })
+	lock := func(org string) (release func()) {
+		t.Helper()
+		tx, err := db.BeginTx(context.Background(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = tx.Rollback() })
+		if _, err := tx.Exec(`SELECT 1 FROM tenants WHERE id = $1 FOR UPDATE`, org); err != nil {
+			t.Fatal(err)
+		}
+		return func() { _ = tx.Rollback() }
+	}
+	held, due := orgs[250], orgs[100]
+	want := func(what string, others, heldWant, dueWant int64) {
+		t.Helper()
+		stored := ceilings(t, st)
+		for _, org := range orgs {
+			w := others
+			switch org {
+			case held:
+				w = heldWant
+			case due:
+				w = dueWant
+			}
+			if stored[org] != w {
+				t.Fatalf("%s: %s has ceiling %d, want %d", what, org, stored[org], w)
+			}
 		}
 	}
-	if granted != orgs {
-		t.Fatalf("%d of %d held grants stored", granted, orgs)
+
+	releaseHeld := lock(held)
+	if err := a.StoreHeldPoolGrants(ctx); !errors.Is(err, store.ErrPoolUnavailable) {
+		t.Fatalf("retry with a locked row = %v, want ErrPoolUnavailable", err)
 	}
+	want("first retry", 4096, 0, 4096)
+
+	releaseDue := lock(due)
+	pool.set("", 5000)
+	if err := a.RefreshPool(ctx, time.Now().Add(6*time.Minute)); !errors.Is(err, store.ErrPoolUnavailable) {
+		t.Fatalf("report with locked rows = %v, want ErrPoolUnavailable", err)
+	}
+	want("report", 5000, 0, 4096)
+
+	releaseHeld()
+	if err := a.StoreHeldPoolGrants(ctx); err != nil {
+		t.Fatal(err)
+	}
+	want("held org's row free", 5000, 4096, 4096)
+	releaseDue()
+	if err := a.RefreshPool(ctx, time.Now().Add(6*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	want("both rows free", 5000, 5000, 5000)
+
+	// Locked only after its report was numbered: that one grant is held, and no other.
+	pool.set("", 6000)
+	var release func()
+	seen.mu.Lock()
+	seen.onWrite = func() { release = lock(held) }
+	seen.mu.Unlock()
+	if err := a.RefreshPool(ctx, time.Now().Add(6*time.Minute)); !errors.Is(err, store.ErrPoolUnavailable) {
+		t.Fatalf("report whose grant met a locked row = %v, want ErrPoolUnavailable", err)
+	}
+	want("locked before the write", 6000, 5000, 6000)
+	release()
+	seen.mu.Lock()
+	seen.writes = nil
+	seen.mu.Unlock()
+	if err := a.StoreHeldPoolGrants(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(seen.writes, []int{1}) {
+		t.Fatalf("retry wrote %v grants, want the one held", seen.writes)
+	}
+	want("free again", 6000, 6000, 6000)
 }
