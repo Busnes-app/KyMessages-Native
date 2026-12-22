@@ -927,10 +927,51 @@ func (s *sessionStore) GetSession(ctx context.Context, tokenHash string) (*Sessi
 // GetSessionWithUser loads both the session and its owning user in one JOIN query, preserving
 // GetSession's expiry/tombstone and concurrent-touch retry semantics.
 func (s *sessionStore) GetSessionWithUser(ctx context.Context, tokenHash string) (*Session, *User, error) {
-	return s.getSessionWithUser(ctx, tokenHash, true)
+	sess, user, _, err := s.getSessionWithUser(ctx, tokenHash, true, nil)
+	return sess, user, err
 }
 
-func (s *sessionStore) getSessionWithUser(ctx context.Context, tokenHash string, allowRetry bool) (*Session, *User, error) {
+// RequestChecks are the inputs of a signed-in request's installer and organization checks,
+// read on the primary in the session's own statement (GetSessionForRequest).
+type RequestChecks struct {
+	// InstallerConfig is the installer.config setting, if InstallerConfigSet (see
+	// SQLStore.InstallerUserAllowedWith).
+	InstallerConfig    string
+	InstallerConfigSet bool
+	// OrgServing, when read, is GetTenant's answer for the user's org_id as the org check uses
+	// it: the row exists, its effective status is active and its directory is ready. A missing
+	// row is false, never active.
+	OrgServing *bool
+}
+
+// GetSessionForRequest is GetSessionWithUser that also reads the request's RequestChecks in the
+// same statement; withOrg adds the user's org (multi mode's org check).
+func (s *sessionStore) GetSessionForRequest(ctx context.Context, tokenHash string, withOrg bool) (*Session, *User, *RequestChecks, error) {
+	checks := &RequestChecks{}
+	if withOrg {
+		checks.OrgServing = new(bool)
+	}
+	return s.getSessionWithUser(ctx, tokenHash, true, checks)
+}
+
+func (s *sessionStore) getSessionWithUser(ctx context.Context, tokenHash string, allowRetry bool, checks *RequestChecks) (*Session, *User, *RequestChecks, error) {
+	var extraCols, extraJoins string
+	if checks != nil {
+		extraCols = `,
+       CASE WHEN ic.key IS NULL THEN 0 ELSE 1 END, COALESCE(ic.value, '')`
+		extraJoins = `
+LEFT JOIN server_settings ic ON ic.key = '` + InstallerConfigKey + `'`
+		if checks.OrgServing != nil {
+			// GetTenant's columns and joins (tenantStatusEvalColsSQL, tenantStatusFromSQL).
+			extraCols += `,
+       CASE WHEN t.id IS NULL THEN 0 ELSE 1 END, COALESCE(t.id, ''), COALESCE(t.status, ''),
+       COALESCE(t.lifecycle_revision, 0),` + tenantStatusEvalColsSQL
+			extraJoins += `
+LEFT JOIN tenants t ON t.id = u.org_id
+LEFT JOIN tenant_directory d ON d.tenant_id = t.id
+LEFT JOIN tenant_pending_revocations p ON p.tenant_id = t.id`
+		}
+	}
 	q := s.store.rebind(`
 SELECT s.token_hash, s.user_id, s.user_agent, s.ip_address, s.created_at, s.expires_at,
        s.hard_expires_at, s.idle_ttl_secs, s.last_active_at, s.session_kind,
@@ -939,9 +980,9 @@ SELECT s.token_hash, s.user_id, s.user_agent, s.ip_address, s.created_at, s.expi
        u.role, u.status, u.sso_provider, u.sso_subject, u.org_id,
        u.totp_secret_enc, u.totp_enabled, u.recovery_codes_hash,
        u.push_device_id, u.must_change_password, u.totp_last_counter,
-       u.created_at, u.updated_at, u.last_login_at
+       u.created_at, u.updated_at, u.last_login_at` + extraCols + `
 FROM sessions s
-INNER JOIN users u ON u.id = s.user_id
+INNER JOIN users u ON u.id = s.user_id` + extraJoins + `
 WHERE s.token_hash = ?
 `)
 	var sess Session
@@ -949,7 +990,7 @@ WHERE s.token_hash = ?
 	var idleSecs int64
 	var user User
 	var lastLogin sql.NullTime
-	err := s.store.db.QueryRowContext(ctx, q, tokenHash).Scan(
+	dest := []any{
 		&sess.TokenHash, &sess.UserID, &sess.UserAgent, &sess.IPAddress,
 		&sess.CreatedAt, &sess.ExpiresAt, &hardExpires, &idleSecs, &lastActive, &sess.SessionKind,
 		&sess.SID, &sess.IssuedAt, &sess.Generation, &sess.Issuer, &sess.KeyringState,
@@ -958,23 +999,42 @@ WHERE s.token_hash = ?
 		&user.TOTPSecretEnc, &user.TOTPEnabled, &user.RecoveryCodesHash,
 		&user.PushDeviceID, &user.MustChangePassword, &user.TOTPLastCounter,
 		&user.CreatedAt, &user.UpdatedAt, &lastLogin,
-	)
+	}
+	var installerSet, orgFound, pendingRev, dirEnabled, dirValid, hasDir, cellServed int
+	var orgID, orgStatus, dirStatus, tenancyMode, staffOrgID string
+	var lifecycleRev, dirRev int64
+	if checks != nil {
+		dest = append(dest, &installerSet, &checks.InstallerConfig)
+		if checks.OrgServing != nil {
+			dest = append(dest, &orgFound, &orgID, &orgStatus, &lifecycleRev,
+				&pendingRev, &dirStatus, &dirEnabled, &dirValid, &dirRev, &hasDir, &tenancyMode, &staffOrgID, &cellServed)
+		}
+	}
+	err := s.store.db.QueryRowContext(ctx, q, tokenHash).Scan(dest...)
 	now := s.store.now()
 	if err != nil {
 		if errorsIs(err, sql.ErrNoRows) {
 			kind, terr := s.tombstone(ctx, tokenHash, now)
 			if terr != nil {
-				return nil, nil, terr
+				return nil, nil, nil, terr
 			}
 			switch kind {
 			case tombstoneRevoked:
-				return nil, nil, ErrSessionRevoked
+				return nil, nil, nil, ErrSessionRevoked
 			case tombstoneExpired:
-				return nil, nil, ErrSessionExpired
+				return nil, nil, nil, ErrSessionExpired
 			}
-			return nil, nil, ErrNotFound
+			return nil, nil, nil, ErrNotFound
 		}
-		return nil, nil, err
+		return nil, nil, nil, err
+	}
+	if checks != nil {
+		checks.InstallerConfigSet = installerSet != 0
+		if checks.OrgServing != nil {
+			status, ready := evalTenantStatus(orgID, orgStatus, lifecycleRev, pendingRev != 0, hasDir != 0,
+				dirStatus, dirEnabled != 0, dirValid != 0, dirRev, tenancyMode, staffOrgID, cellServed != 0)
+			*checks.OrgServing = orgFound != 0 && status == TenantStatusActive && ready
+		}
 	}
 	if hardExpires.Valid {
 		sess.HardExpiresAt = hardExpires.Time.UTC()
@@ -996,17 +1056,17 @@ WHERE s.token_hash = ?
 	if !now.Before(effectiveExpires) {
 		expired, err := s.expireSessionIfExpired(ctx, tokenHash, sess.UserID, sess.SID, now)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if expired {
-			return nil, nil, ErrSessionExpired
+			return nil, nil, nil, ErrSessionExpired
 		}
 		if allowRetry {
-			return s.getSessionWithUser(ctx, tokenHash, false)
+			return s.getSessionWithUser(ctx, tokenHash, false, checks)
 		}
-		return nil, nil, ErrSessionExpired
+		return nil, nil, nil, ErrSessionExpired
 	}
-	return &sess, &user, nil
+	return &sess, &user, checks, nil
 }
 
 // BatchValidateActiveSessions checks regular (non-agent) sessions in batched SQL queries on
