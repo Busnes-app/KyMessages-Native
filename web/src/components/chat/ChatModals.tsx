@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState, useEffect } from 'react';
+import React, { useContext, useMemo, useRef, useState, useEffect } from 'react';
 import { Autocomplete } from '@base-ui/react/autocomplete';
 import { Combobox } from '@base-ui/react/combobox';
 import { Dialog } from '@base-ui/react/dialog';
@@ -7,6 +7,7 @@ import type { ChatDirectoryUser, ChatRoomSummary } from '../../chat/types';
 import { fetchMessageStates } from '../../chat/client';
 import { freshHits, type SearchHit, searchIndexFor } from '../../chat/searchIndex';
 import { formatTime, isBotSender, isWebhookSender } from '../../chat/state';
+import { DialogLayer } from './dialogLayer';
 
 interface ChatDialogProps {
   title: React.ReactNode;
@@ -20,7 +21,7 @@ interface ChatDialogProps {
   children: React.ReactNode;
 }
 
-// ChatDialog is a chat modal on Base UI's Dialog, portalled to body: focus moves in (an
+// ChatDialog is a chat modal on Base UI's Dialog, portalled to the DialogLayer (else body): focus moves in (an
 // autoFocus field that already holds it keeps it, otherwise the first control), Tab stays
 // inside, Escape, Close and a press on the backdrop close it, focus returns to the opener
 // and the page behind does not scroll.
@@ -29,15 +30,17 @@ export function ChatDialog({ title, titleStyle, closeLabel = 'Close', onClose, b
   // The opener, read before an autoFocus field takes focus: Base UI notes the element focused
   // when its popup mounts, which by then is that field, gone once the dialog closes.
   const [opener] = useState(() => document.activeElement);
+  const layer = useContext(DialogLayer);
   return (
     <Dialog.Root
       open
+      modal={!layer.hidden}
       disablePointerDismissal={busy}
       onOpenChange={(open) => {
         if (!open) onClose();
       }}
     >
-      <Dialog.Portal>
+      <Dialog.Portal container={layer.container ?? undefined}>
         <Dialog.Backdrop className="modal-backdrop" />
         <Dialog.Popup
           ref={popup}

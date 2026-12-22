@@ -661,6 +661,25 @@ func TestHubResyncIntervalBoundedConcurrentAndFailClosed(t *testing.T) {
 	})
 }
 
+// waitAsyncDrained waits until the hub has finished every queued dispatch task, so a test's
+// next event cannot overflow a budget the previous step filled.
+func waitAsyncDrained(t *testing.T, h *Hub) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		h.asyncMu.Lock()
+		keys := len(h.asyncKeyQueued)
+		h.asyncMu.Unlock()
+		if keys == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("dispatch tasks for %d keys never finished", keys)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestHubAsyncQueueOverflowDisconnectsAndRecovers(t *testing.T) {
 	t.Parallel()
 
@@ -753,6 +772,8 @@ func TestHubAsyncQueueOverflowDisconnectsAndRecovers(t *testing.T) {
 			time.Sleep(5 * time.Millisecond)
 		}
 		close(release)
+		// The overflow filled the per-key budget: the recovery event must not race its drain.
+		waitAsyncDrained(t, hub)
 		alice2 := dialTestWS(t, wsURL)
 		if ev := readEvent(t, alice2); ev.Type != EventHello {
 			t.Fatalf("reconnected first frame = %+v, want hello", ev)
@@ -842,6 +863,7 @@ func TestHubAsyncQueueOverflowDisconnectsAndRecovers(t *testing.T) {
 
 		// Unblock worker, reconnect, and verify subsequent room events deliver cleanly.
 		close(release)
+		waitAsyncDrained(t, hub)
 		guest2 := dialTestWS(t, wsURL)
 		if ev := readEvent(t, guest2); ev.Type != EventHello {
 			t.Fatalf("reconnected guest first frame = %+v, want hello", ev)
@@ -900,8 +922,8 @@ func TestHubGenerationFenceCoversAllRoomEventsAndGuestRevocation(t *testing.T) {
 
 	// Shared guest revocation state checked live by Pod A's guestValid.
 	var guestRevoked atomic.Bool
-	hubA.SetGuestCheck(func(guestID string) bool {
-		return guestID == "gst_fa_1" && !guestRevoked.Load()
+	hubA.SetGuestCheck(func(guestID string) (bool, error) {
+		return guestID == "gst_fa_1" && !guestRevoked.Load(), nil
 	})
 	hubA.SetGuestHistory(
 		func(guestID string) (int64, bool) { return 0, guestID == "gst_fa_1" },
@@ -1053,8 +1075,8 @@ func TestHubGenerationFenceCoversAllRoomEventsAndGuestRevocation(t *testing.T) {
 
 	// 7. Verify an admitted guest revoked AFTER connect receives NO chat message and is kicked with 1008.
 	var guest3Revoked atomic.Bool
-	hubA.SetGuestCheck(func(guestID string) bool {
-		return guestID == "gst_fa_3" && !guest3Revoked.Load()
+	hubA.SetGuestCheck(func(guestID string) (bool, error) {
+		return guestID == "gst_fa_3" && !guest3Revoked.Load(), nil
 	})
 	hubA.SetGuestHistory(
 		func(guestID string) (int64, bool) { return 0, guestID == "gst_fa_3" },
@@ -1507,8 +1529,8 @@ func TestHubDirectCallSignalAndMigrateEnforceFenceAndGuestRevocation(t *testing.
 			hub.SetRoomGenLookup(st.Chat().GetRoomMembershipGen)
 
 			var guestRevoked atomic.Bool
-			hub.SetGuestCheck(func(guestID string) bool {
-				return guestID == "gst_dc_1" && !guestRevoked.Load()
+			hub.SetGuestCheck(func(guestID string) (bool, error) {
+				return guestID == "gst_dc_1" && !guestRevoked.Load(), nil
 			})
 
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1643,8 +1665,8 @@ func TestHubDirectCallSignalAndMigrateEnforceFenceAndGuestRevocation(t *testing.
 			hub.SetRoomGenLookup(st.Chat().GetRoomMembershipGen)
 
 			var guestRevoked atomic.Bool
-			hub.SetGuestCheck(func(guestID string) bool {
-				return guestID == "gst_sc_1" && !guestRevoked.Load()
+			hub.SetGuestCheck(func(guestID string) (bool, error) {
+				return guestID == "gst_sc_1" && !guestRevoked.Load(), nil
 			})
 
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

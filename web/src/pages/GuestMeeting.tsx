@@ -32,6 +32,8 @@ interface GuestMeetingProps {
   appName: string;
 }
 
+const CALL_UNAVAILABLE = 'The call ended because the service is temporarily unavailable. You can join again once it is back.';
+
 function waitingConnectionLabel(status: WsStatus): string {
   switch (status) {
     case 'live':
@@ -56,7 +58,7 @@ export const GuestMeeting: React.FC<GuestMeetingProps> = ({ token, appName }) =>
   const [knocking, setKnocking] = useState(false);
 
   const [guestId, setGuestId] = useState('');
-  const [status, setStatus] = useState<'form' | 'waiting' | 'admitted' | 'denied' | 'closed'>('form');
+  const [status, setStatus] = useState<'form' | 'waiting' | 'admitted' | 'denied' | 'closed' | 'ended'>('form');
   const [wsStatus, setWsStatus] = useState<WsStatus>('offline');
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -81,6 +83,41 @@ export const GuestMeeting: React.FC<GuestMeetingProps> = ({ token, appName }) =>
   chatOpenRef.current = chatOpen;
   const statusRef = useRef(status);
   statusRef.current = status;
+  // Raised each time stopCall runs: a call join in progress then stops before it takes media.
+  const callEpochRef = useRef(0);
+  const callStopMessageRef = useRef('');
+
+  // Media must never outlive what the page can show: an unavailable server or an ended session
+  // stops the call at once, before any answer from the server. The guest session stays, so
+  // Join Audio and Join Video work again once the server serves again.
+  const stopCall = useCallback((message: string) => {
+    callEpochRef.current += 1;
+    callStopMessageRef.current = message;
+    if (!callCtrlRef.current) return;
+    callCtrlRef.current.dispose();
+    callCtrlRef.current = null;
+    setCallSnap(null);
+    setCallError(message);
+  }, []);
+
+  // A real end (the meeting closed, the guest removed or its link revoked) leaves the meeting:
+  // the call stops and the messages, names and session are dropped from memory. An unavailable
+  // server is no end: the page only hides them (see the admitted view).
+  const endAccess = useCallback((next: 'closed' | 'ended') => {
+    callEpochRef.current += 1;
+    callCtrlRef.current?.dispose();
+    callCtrlRef.current = null;
+    setCallSnap(null);
+    setCallError('');
+    setMessages([]);
+    setDraft('');
+    setChatError('');
+    setUnreadChat(0);
+    setGuestId('');
+    setDisplayName('');
+    setInfo((prev) => (prev ? { ...prev, session: undefined } : prev));
+    setStatus(next);
+  }, []);
 
   const loadMessages = useCallback(async () => {
     try {
@@ -94,12 +131,10 @@ export const GuestMeeting: React.FC<GuestMeetingProps> = ({ token, appName }) =>
   const reconcileGuestSession = useCallback(async () => {
     try {
       const res = await fetchGuestMeetInfo(token);
+      if (statusRef.current === 'ended') return; // nothing comes back after a real end
       setInfo(res);
       if (res.closed) {
-        callCtrlRef.current?.dispose();
-        callCtrlRef.current = null;
-        setCallSnap(null);
-        setStatus('closed');
+        endAccess('closed');
         return;
       }
       if (res.session) {
@@ -117,7 +152,7 @@ export const GuestMeeting: React.FC<GuestMeetingProps> = ({ token, appName }) =>
     } catch {
       // Ignore transient network errors during reconnect.
     }
-  }, [token, loadMessages]);
+  }, [token, loadMessages, endAccess]);
 
   useEffect(() => {
     let active = true;
@@ -158,10 +193,12 @@ export const GuestMeeting: React.FC<GuestMeetingProps> = ({ token, appName }) =>
       {
         onStatus: (nextStatus) => {
           setWsStatus(nextStatus);
+          if (nextStatus === 'unavailable') stopCall(CALL_UNAVAILABLE);
           if (nextStatus === 'reconnecting') {
             void reconcileGuestSession();
           }
         },
+        onPolicyClose: () => endAccess('ended'),
         onReconnect: () => {
           // The server removes a guest's call peer when their last WS disconnects.
           // Tear down any stale local call controller so the user can cleanly rejoin.
@@ -183,11 +220,12 @@ export const GuestMeeting: React.FC<GuestMeetingProps> = ({ token, appName }) =>
             }
             return;
           }
-          if (ev.kind === 'room.closed' || ev.kind === 'auth.revoked') {
-            callCtrlRef.current?.dispose();
-            callCtrlRef.current = null;
-            setCallSnap(null);
-            setStatus('closed');
+          if (ev.kind === 'room.closed') {
+            endAccess('closed');
+            return;
+          }
+          if (ev.kind === 'auth.revoked') {
+            endAccess('ended');
             return;
           }
           if (ev.kind === 'message.new') {
@@ -247,7 +285,7 @@ export const GuestMeeting: React.FC<GuestMeetingProps> = ({ token, appName }) =>
       sock.close();
       if (socketRef.current === sock) socketRef.current = null;
     };
-  }, [wsActive, token, loadMessages, reconcileGuestSession]);
+  }, [wsActive, token, loadMessages, reconcileGuestSession, stopCall, endAccess]);
 
   useEffect(() => {
     return () => {
@@ -312,8 +350,14 @@ export const GuestMeeting: React.FC<GuestMeetingProps> = ({ token, appName }) =>
   const handleJoinCall = async (withVideo: boolean) => {
     setCallError('');
     setJoiningCall(true);
+    const epoch = callEpochRef.current;
     try {
       const joinResp = await joinGuestCall(token, { audio: true, video: withVideo }, info?.call_room_id);
+      if (callEpochRef.current !== epoch) {
+        void leaveGuestCall(token, info?.call_room_id).catch(() => undefined); // the server also takes the seat
+        setCallError(callStopMessageRef.current);
+        return;
+      }
       callCtrlRef.current?.dispose();
       const ctrl = new HybridCallController({
         localUserId: guestId,
@@ -386,6 +430,18 @@ export const GuestMeeting: React.FC<GuestMeetingProps> = ({ token, appName }) =>
           <XCircle size={36} style={{ color: 'var(--ink)' }} aria-hidden="true" />
           <h2>{info.meeting_title}</h2>
           <p>This meeting has ended.</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (status === 'ended') {
+    return (
+      <div className="ky-guest-center">
+        <div className="ky-guest-card" role="status">
+          <XCircle size={36} style={{ color: 'var(--ink)' }} aria-hidden="true" />
+          <h2>{info.meeting_title}</h2>
+          <p>Your access to this meeting has ended.</p>
         </div>
       </div>
     );
@@ -480,9 +536,21 @@ export const GuestMeeting: React.FC<GuestMeetingProps> = ({ token, appName }) =>
     );
   }
 
-  // Admitted confined meeting room view.
+  // Admitted confined meeting room view. While the server is unavailable it is hidden but kept,
+  // so messages and the call controls come back as they were once it answers again.
+  const unavailable = wsStatus === 'unavailable';
   return (
-    <div className="ky-guest-shell">
+    <>
+    {unavailable && (
+      <div className="ky-guest-center" role="status">
+        <div className="ky-guest-card">
+          <Loader2 size={32} className="ky-spin" style={{ color: 'var(--accent)' }} aria-hidden="true" />
+          <h2>{info.meeting_title}</h2>
+          <p>The meeting is temporarily unavailable. Trying again…</p>
+        </div>
+      </div>
+    )}
+    <div className="ky-guest-shell" style={unavailable ? { display: 'none' } : undefined} aria-hidden={unavailable || undefined}>
       <header className="ky-guest-header">
         <div className="ky-guest-header-title">
           <h1>{info.meeting_title}</h1>
@@ -660,5 +728,6 @@ export const GuestMeeting: React.FC<GuestMeetingProps> = ({ token, appName }) =>
         )}
       </div>
     </div>
+    </>
   );
 };
