@@ -1,13 +1,16 @@
 package api_test
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -120,9 +123,15 @@ func TestInstallerDirectoryAnswersTemporaryFailuresWith503(t *testing.T) {
 				}
 				return u.Status
 			}
+			var logs bytes.Buffer
+			log.SetOutput(&logs)
+			t.Cleanup(func() { log.SetOutput(os.Stderr) })
 			repair := failDirectoryWrites(t, cfg, atCommit)
 			if w := deliver(credential, "daily", "5"); w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") == "" || status() != "active" {
 				t.Errorf("a removal while the database fails: %d %s, Retry-After %q, account %s", w.Code, w.Body, w.Header().Get("Retry-After"), status())
+			}
+			if got := logs.String(); !strings.Contains(got, "delivery not applied: store failed\n") {
+				t.Errorf("logged %q, want the fixed category alone", got)
 			}
 			if w := deliver("another-fixture-secret", "daily", "5"); w.Code != http.StatusUnauthorized {
 				t.Errorf("a wrong signature while the database fails: %d", w.Code)
@@ -139,6 +148,63 @@ func TestInstallerDirectoryAnswersTemporaryFailuresWith503(t *testing.T) {
 			if w := deliver("another-fixture-secret", "daily", "7"); w.Code != http.StatusUnauthorized {
 				t.Errorf("a wrong signature: %d", w.Code)
 			}
+			// This server's own records, missing or unreadable, refuse nothing: the same removal applies
+			// once they are repaired. Nor does a credential it cannot use.
+			driver := "sqlite"
+			if cfg.Database.Driver == "postgres" {
+				driver = "pgx"
+			}
+			raw, err := sql.Open(driver, cfg.Database.DSN)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			exec := func(q string) {
+				t.Helper()
+				if _, err := raw.Exec(q); err != nil {
+					t.Fatalf("%s: %v", q, err)
+				}
+			}
+			quote := func(v string) string { return "'" + strings.ReplaceAll(v, "'", "''") + "'" }
+			var last string
+			if err := raw.QueryRow(`SELECT key FROM server_settings WHERE key LIKE 'installer.directory.%'`).Scan(&last); err != nil {
+				t.Fatal(err)
+			}
+			revision := 10
+			again := func(what string, brokenBy, repairedBy func()) {
+				t.Helper()
+				revision++
+				brokenBy()
+				if w := deliver(credential, "daily", strconv.Itoa(revision)); w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") == "" {
+					t.Errorf("%s: %d %s, Retry-After %q, want 503", what, w.Code, w.Body, w.Header().Get("Retry-After"))
+				}
+				repairedBy()
+				if w := deliver(credential, "daily", strconv.Itoa(revision)); w.Code != http.StatusNoContent {
+					t.Errorf("%s, repaired: %d %s, want the same removal applied", what, w.Code, w.Body)
+				}
+			}
+			for _, record := range []string{"installer.config", "installer.user." + strings.TrimPrefix(last, "installer.directory."), last} {
+				for _, broken := range []string{"{", "{}"} {
+					var kept string
+					if err := raw.QueryRow(`SELECT value FROM server_settings WHERE key=` + quote(record)).Scan(&kept); err != nil {
+						t.Fatal(record, err)
+					}
+					set := func(v string) func() {
+						return func() { exec(`UPDATE server_settings SET value=` + quote(v) + ` WHERE key=` + quote(record)) }
+					}
+					again(record+" = "+broken, set(broken), set(kept))
+				}
+			}
+			again("no setup", func() { exec(`UPDATE server_settings SET key='kept' WHERE key='installer.config'`) }, func() { exec(`UPDATE server_settings SET key='installer.config' WHERE key='kept'`) })
+			write := func(v string) func() {
+				return func() {
+					if err := os.WriteFile(directory, []byte(v), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			again("a credential too short", write("short"), write(credential))
+			again("an empty credential", write(""), write(credential))
 		})
 	}
 }

@@ -19,6 +19,13 @@ var ErrDirectoryRefused = errors.New("directory event refused")
 
 func refuseDirectory(why string) error { return fmt.Errorf("%w: %s", ErrDirectoryRefused, why) }
 
+// ErrDirectoryState is this server's own record for the event, its configuration, an identity's
+// binding or the last event applied, missing or unreadable. The event is not at fault: once the
+// record is repaired it applies as sent.
+var ErrDirectoryState = errors.New("retained directory state unreadable")
+
+func directoryState(why string) error { return fmt.Errorf("%w: %s", ErrDirectoryState, why) }
+
 // ApplyInstallerDirectory receives authenticated, narrowed directory desired state.
 // It updates only an owned subject and preserves role, local credentials and tickets.
 // It returns the user ID whose access the event revokes, so callers can end live
@@ -34,17 +41,20 @@ func (s *SQLStore) ApplyInstallerDirectory(ctx context.Context, issuer, subject,
 		return "", e
 	}
 	if e != nil || applysetup.DecodeRaw([]byte(rawConfig), &config) != nil || config.SSO == nil || config.SSO.IssuerURL != issuer {
-		return "", refuseDirectory("directory issuer not configured")
+		return "", directoryState("configuration")
 	}
 	managed, _, err := s.InstallerIdentity(ctx, issuer, subject)
-	if errors.Is(err, errIdentityNotOwned) || errors.Is(err, ErrNotFound) {
-		return "", refuseDirectory("directory identity is not owned")
+	if errors.Is(err, errIdentityNotOwned) {
+		return "", directoryState("identity binding")
+	}
+	if errors.Is(err, ErrNotFound) {
+		return "", refuseDirectory("directory identity is gone")
 	}
 	if err != nil {
 		return "", err
 	}
 	if !managed {
-		return "", refuseDirectory("directory issuer not configured")
+		return "", directoryState("configuration")
 	}
 	hash := sha256.Sum256([]byte(issuer + "\x00" + subject))
 	key := "installer.user." + hex.EncodeToString(hash[:])
@@ -57,7 +67,7 @@ func (s *SQLStore) ApplyInstallerDirectory(ctx context.Context, issuer, subject,
 	}
 	var owned installerIdentity
 	if json.Unmarshal([]byte(value), &owned) != nil || owned.Issuer != issuer || owned.Subject != subject {
-		return "", refuseDirectory("directory identity binding invalid")
+		return "", directoryState("identity binding")
 	}
 	status := "inactive"
 	switch event {
@@ -114,8 +124,8 @@ func (s *SQLStore) ApplyInstallerDirectory(ctx context.Context, issuer, subject,
 			Revision uint64
 			Digest   string
 		}
-		if json.Unmarshal([]byte(prior), &prev) != nil {
-			return "", refuseDirectory("invalid retained directory state")
+		if json.Unmarshal([]byte(prior), &prev) != nil || prev.Revision == 0 || prev.Digest == "" {
+			return "", directoryState("last event")
 		}
 		if prev.Revision > revision {
 			return "", refuseDirectory("stale directory event")

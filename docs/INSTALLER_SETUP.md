@@ -66,6 +66,9 @@ the server back up. KyQuickStart verifies the activated snapshot before reportin
   digests are stored transactionally so exact retries are idempotent and stale/conflicting
   revisions fail cleanly (422). A temporary failure answers 503 with `Retry-After`; the same delivery
   may be sent again.
+  So does a missing or unreadable setup, directory record or credential on this server, and the
+  event applies once that is repaired. The log then names the cause: `setup missing`, `setup
+  unreadable`, `credential unavailable`, `retained state unreadable` or `store failed`.
 - Offboarding (`active: false` / deletion) and `user.mfa_reset` immediately
   revoke active sessions, MFA challenges, device pairings, Web Push subscriptions, and live
   WebSocket connections in the same revocation flow, preventing in-flight sign-ins or pairings
