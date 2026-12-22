@@ -31,6 +31,7 @@ type poolCalls struct {
 	onWrite func()                      // runs once, just before the next grant write
 	writes  []int                       // grants per write
 	leases  map[string][]poolLeaseAsked // per lease name, batch acquisitions only
+	renews  int                         // batch acquisitions
 }
 
 type poolLeaseAsked struct {
@@ -47,18 +48,19 @@ func (c *poolCalls) asked(org string) []poolLeaseAsked {
 	return asked
 }
 
-func (s failPoolStore) AcquireLeases(ctx context.Context, names []string, holder string, ttl time.Duration) ([]string, error) {
+func (s failPoolStore) AcquireLeases(ctx context.Context, leases []store.Lease, ttl time.Duration) ([]string, error) {
 	if s.seen != nil {
 		s.seen.mu.Lock()
+		s.seen.renews++
 		if s.seen.leases == nil {
 			s.seen.leases = map[string][]poolLeaseAsked{}
 		}
-		for _, name := range names {
-			s.seen.leases[name] = append(s.seen.leases[name], poolLeaseAsked{holder, ttl})
+		for _, l := range leases {
+			s.seen.leases[l.Name] = append(s.seen.leases[l.Name], poolLeaseAsked{l.Holder, ttl})
 		}
 		s.seen.mu.Unlock()
 	}
-	return s.Store.AcquireLeases(ctx, names, holder, ttl)
+	return s.Store.AcquireLeases(ctx, leases, ttl)
 }
 
 func (s failPoolStore) Chat() store.ChatStore { return failPoolChat{s.Store.Chat(), s} }
@@ -396,4 +398,97 @@ func TestPoolStuckOrgHoldsUpNoOther(t *testing.T) {
 		t.Fatalf("retry wrote %v grants, want the one held", seen.writes)
 	}
 	want("free again", 6000, 6000, 6000)
+}
+
+// Report leases are renewed together, whoever holds them, and an org whose lease row stays locked
+// costs no other org anything: every held grant is stored by the first retry (the report number
+// fences it, not the lease), and only that org's next report waits. So does an org whose own row
+// is locked while its stale answer is fenced.
+func TestPoolLockedLeaseHoldsUpNoOther(t *testing.T) {
+	t.Parallel()
+	dbCfg := testdb.Config(t)
+	if dbCfg.Driver != "postgres" {
+		t.Skip("PostgreSQL only: SQLite has no row locks")
+	}
+	a, st, pool, fail, seen, orgs := newHeldBatch(t, dbCfg)
+	fail.Store(false)
+	db, err := sql.Open("pgx", dbCfg.DSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	lock := func(query, id string) (release func()) {
+		tx, err := db.BeginTx(context.Background(), nil)
+		if err != nil {
+			t.Error(err)
+			return func() {}
+		}
+		t.Cleanup(func() { _ = tx.Rollback() })
+		if _, err := tx.Exec(query, id); err != nil {
+			t.Error(err)
+		}
+		return func() { _ = tx.Rollback() }
+	}
+	const lease = `SELECT 1 FROM job_leases WHERE name = $1 FOR UPDATE`
+	stuck := orgs[250]
+	want := func(what string, others, stuckWant int64) {
+		t.Helper()
+		stored := ceilings(t, st)
+		for _, org := range orgs {
+			w := others
+			if org == stuck {
+				w = stuckWant
+			}
+			if stored[org] != w {
+				t.Fatalf("%s: %s has ceiling %d, want %d", what, org, stored[org], w)
+			}
+		}
+	}
+
+	release := lock(lease, "pool-report:"+stuck)
+	seen.mu.Lock()
+	seen.renews = 0
+	seen.mu.Unlock()
+	// As the job runs it: one retry has 10 seconds.
+	ctx, cancel := context.WithTimeout(t.Context(), api.PoolGrantRetryEvery)
+	defer cancel()
+	if err := a.StoreHeldPoolGrants(ctx); err != nil {
+		t.Fatalf("retry with a locked lease = %v", err)
+	}
+	if seen.renews != 2 {
+		t.Fatalf("%d renewals for 501 grants held from 6 reports, want two of at most 500", seen.renews)
+	}
+	want("first retry", 4096, 4096)
+
+	pool.set("", 5000)
+	if err := a.RefreshPool(t.Context(), time.Now().Add(6*time.Minute)); !errors.Is(err, store.ErrPoolUnavailable) {
+		t.Fatalf("report with a locked lease = %v, want ErrPoolUnavailable", err)
+	}
+	want("report", 5000, 4096)
+	release()
+	if err := st.ReleaseLease(t.Context(), "pool-report:"+stuck, holderOf(t, db, "pool-report:"+stuck)); err != nil {
+		t.Fatal(err)
+	}
+
+	pool.set("", 6000)
+	pool.mu.Lock()
+	pool.staleOrg, pool.staleSeq = stuck, 1000
+	pool.mu.Unlock()
+	var once sync.Once
+	pool.beforeReply = func(int64) {
+		once.Do(func() { release = lock(`SELECT 1 FROM tenants WHERE id = $1 FOR UPDATE`, stuck) })
+	}
+	if err := a.RefreshPool(t.Context(), time.Now().Add(6*time.Minute)); !errors.Is(err, store.ErrPoolUnavailable) {
+		t.Fatalf("stale answer for a locked org = %v, want ErrPoolUnavailable", err)
+	}
+	want("stale answer for a locked org", 6000, 4096)
+	release()
+}
+
+func holderOf(t *testing.T, db *sql.DB, lease string) (holder string) {
+	t.Helper()
+	if err := db.QueryRowContext(t.Context(), `SELECT holder FROM job_leases WHERE name = $1`, lease).Scan(&holder); err != nil {
+		t.Fatal(err)
+	}
+	return holder
 }

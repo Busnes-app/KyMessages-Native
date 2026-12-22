@@ -202,12 +202,15 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   (`NextPoolReports`), one more stores the grants (`SetPoolGrants`) and one statement releases the
   leases (`ReleaseLeases`); 1,200 orgs behind a 2 ms round trip report well inside one batch's
   5-second limit (`TestPoolReportScalesToAThousandOrgs`). One org's failure costs only its own
-  report: a stale fence that cannot be written is reported after the batch's other grants are
-  stored, and a failed batch does not stop the next (`TestPoolBatchKeepsOtherGrantsWhenAStaleFenceFails`).
-  An org whose `tenants` row another transaction holds is skipped, for its report number and for its
-  grant, and holds up no other (`TestPoolStuckOrgHoldsUpNoOther`). Grants whose write failed or was
+  report: stale fences are written after the batch's grants are stored, one that cannot be is reported, and a failed batch does not stop the next (`TestPoolBatchKeepsOtherGrantsWhenAStaleFenceFails`).
+  No step waits for a row of one org in a batch: an org whose `tenants` or `job_leases` row another
+  transaction holds is skipped, for its lease, report number, grant and stale fence, and holds up no
+  other (`TestPoolStuckOrgHoldsUpNoOther`, `TestPoolLockedLeaseHoldsUpNoOther`). Keep it so for any
+  step added. Grants whose write failed or was
   skipped are held in memory (`heldPoolGrants`) until it succeeded. Every replica retries its own every 10 s
-  (`StoreHeldPoolGrants`, loop `pool_grants`, 500 orgs per statement); `RefreshPool` and the org's
+  (`StoreHeldPoolGrants`, loop `pool_grants`, 500 orgs per statement whichever reports they came
+  from; the renewals get at most 3 s of its 10, and none that fails stops a write, which the report
+  number fences); `RefreshPool` and the org's
   own upload refresh retry them first. A new report number would void a held grant, so until it is
   stored the org gets no report: on this replica because it is listed, on others because its report
   lease is kept (30 s, renewed by each retry) and released once the grant is stored

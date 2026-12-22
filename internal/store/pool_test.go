@@ -73,11 +73,11 @@ func TestPoolReportBatches(t *testing.T) {
 	if ok, err := st.AcquireLease(ctx, "pool-report:"+b, "other", time.Minute); err != nil || !ok {
 		t.Fatalf("other holder: %v %v", ok, err)
 	}
-	held, err := st.AcquireLeases(ctx, []string{"pool-report:" + c, "pool-report:" + b, "pool-report:" + a}, "me", time.Minute)
+	held, err := st.AcquireLeases(ctx, []store.Lease{{Name: "pool-report:" + c, Holder: "me"}, {Name: "pool-report:" + b, Holder: "me"}, {Name: "pool-report:" + a, Holder: "me"}}, time.Minute)
 	if err != nil || len(held) != 2 || slices.Contains(held, "pool-report:"+b) {
 		t.Fatalf("held %v %v", held, err)
 	}
-	if err := st.ReleaseLeases(ctx, []string{"pool-report:" + a, "pool-report:" + b}, "me"); err != nil {
+	if err := st.ReleaseLeases(ctx, []store.Lease{{Name: "pool-report:" + a, Holder: "me"}, {Name: "pool-report:" + b, Holder: "me"}}); err != nil {
 		t.Fatal(err)
 	}
 	if ok, _ := st.AcquireLease(ctx, "pool-report:"+a, "next", time.Minute); !ok {

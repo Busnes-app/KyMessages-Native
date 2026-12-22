@@ -268,12 +268,28 @@ func (c *chatStore) lockFreeTenantsTx(ctx context.Context, tx *sql.Tx, ids []str
 }
 
 // RecordStalePoolReport fences growth after sequence rewind without following the newer writer.
+// On PostgreSQL it answers ErrPoolUnavailable at once while another transaction holds the org's row.
 func (c *chatStore) RecordStalePoolReport(ctx context.Context, tenantID string, sentSeq, heldSeq int64) error {
 	if heldSeq < sentSeq {
 		return ErrInvalidInput
 	}
-	_, err := c.store.db.ExecContext(ctx, c.store.rebind(`UPDATE tenants SET pool_required_seq = ?, pool_ceiling_bytes = NULL, pool_expires_at = NULL WHERE id = ? AND pool_seq = ?`), heldSeq, tenantID, sentSeq)
-	return err
+	const fenced = ` FROM tenants WHERE id = ? AND pool_seq = ?`
+	res, err := c.store.db.ExecContext(ctx, c.store.rebind(`UPDATE tenants SET pool_required_seq = ?, pool_ceiling_bytes = NULL, pool_expires_at = NULL WHERE id IN (SELECT id`+fenced+c.store.skipLocked()+`)`), heldSeq, tenantID, sentSeq)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n > 0 || c.store.driver != "postgres" {
+		return err
+	}
+	// Nothing to fence once a later report is numbered; otherwise the row was locked.
+	var locked bool
+	if err := c.store.db.QueryRowContext(ctx, c.store.rebind(`SELECT EXISTS (SELECT 1`+fenced+`)`), tenantID, sentSeq).Scan(&locked); err != nil {
+		return err
+	}
+	if locked {
+		return ErrPoolUnavailable
+	}
+	return nil
 }
 
 // RaisePoolSeq is an explicit offline operator reconciliation, never an automatic reporter action.

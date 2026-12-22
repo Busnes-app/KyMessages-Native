@@ -135,6 +135,120 @@ func TestLowerPoolCeilingIsStoredDuringAnUpload(t *testing.T) {
 	want("older answer", org, 70)
 }
 
+// Lease calls for many names, the prune of ended leases and an org's stale-report fence leave out a
+// row another transaction has locked: they do not wait for it, and do the rest at once.
+func TestLockedLeaseHoldsUpNoOther(t *testing.T) {
+	t.Parallel()
+	cfg := testdb.Config(t)
+	if cfg.Driver != "postgres" {
+		t.Skip("PostgreSQL only: SQLite has no row locks")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+	opened, err := Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { opened.Close() })
+	s := opened.(*SQLStore)
+	lock := func(query, id string) (release func()) {
+		t.Helper()
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = tx.Rollback() })
+		if _, err := tx.ExecContext(ctx, query, id); err != nil {
+			t.Fatal(err)
+		}
+		return func() { _ = tx.Rollback() }
+	}
+	const lease = `SELECT 1 FROM job_leases WHERE name = $1 FOR UPDATE`
+	left := func(what string, want ...string) {
+		t.Helper()
+		var got []string
+		rows, err := s.db.QueryContext(ctx, `SELECT name FROM job_leases ORDER BY name`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, name)
+		}
+		if rows.Err() != nil || !slices.Equal(got, want) {
+			t.Fatalf("%s: leases %v %v, want %v", what, got, rows.Err(), want)
+		}
+	}
+	// step runs f with a deadline a wait for a locked row would exceed.
+	step := func(what string, f func(context.Context) error) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		if err := f(ctx); err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+	}
+	acquire := func(what string, ttl time.Duration, leases []Lease, want ...string) {
+		t.Helper()
+		step(what, func(ctx context.Context) error {
+			held, err := s.AcquireLeases(ctx, leases, ttl)
+			slices.Sort(held)
+			if err == nil && !slices.Equal(held, want) {
+				t.Fatalf("%s: held %v, want %v", what, held, want)
+			}
+			return err
+		})
+	}
+	// Each lease has a holder of its own, as grants held from different reports do.
+	leases := []Lease{{"a", "h1"}, {"b", "h2"}, {"c", "h3"}}
+	acquire("new", time.Minute, leases, "a", "b", "c")
+	acquire("another holder", time.Minute, []Lease{{"a", "h2"}, {"d", "h2"}}, "d")
+
+	release := lock(lease, "b")
+	acquire("renewal beside a locked lease", time.Minute, leases, "a", "c")
+	step("release beside a locked lease", func(ctx context.Context) error {
+		return s.ReleaseLeases(ctx, append(leases, Lease{"d", "h1"}))
+	})
+	left("released", "b", "d")
+	// A lease locked only for a moment is not left out.
+	time.AfterFunc(leaseLockWait, release)
+	acquire("briefly locked lease", time.Minute, leases[1:2], "b")
+
+	acquire("ended leases", -time.Second, leases, "a", "b", "c")
+	release = lock(lease, "b")
+	step("prune beside a locked lease", func(ctx context.Context) error { return s.PruneShared(ctx, false) })
+	left("pruned", "b", "d")
+	release()
+
+	const org = "00000000-0000-4000-8000-0000000000e3"
+	if _, err := s.chat.EnsureTenant(ctx, org); err != nil {
+		t.Fatal(err)
+	}
+	release = lock(`SELECT 1 FROM tenants WHERE id = $1 FOR UPDATE`, org)
+	step("stale fence of a locked org", func(ctx context.Context) error {
+		if err := s.chat.RecordStalePoolReport(ctx, org, 0, 7); !errors.Is(err, ErrPoolUnavailable) {
+			t.Fatalf("stale fence of a locked org = %v, want ErrPoolUnavailable", err)
+		}
+		return nil
+	})
+	release()
+	if err := s.chat.RecordStalePoolReport(ctx, org, 0, 7); err != nil {
+		t.Fatal(err)
+	}
+	// A report that is no longer the latest fences nothing.
+	if err := s.chat.RecordStalePoolReport(ctx, org, 5, 9); err != nil {
+		t.Fatal(err)
+	}
+	var required int64
+	if err := s.db.QueryRowContext(ctx, `SELECT pool_required_seq FROM tenants WHERE id = $1`, org).Scan(&required); err != nil || required != 7 {
+		t.Fatalf("fence = %d %v, want 7", required, err)
+	}
+}
+
 // Whoever takes several orgs' quota locks takes them in the order of the lock key (hashtext),
 // not of the org ID: while the first key is taken, nothing behind it is held.
 func TestQuotaLocksAreTakenInKeyOrder(t *testing.T) {

@@ -175,8 +175,11 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   is one conditional upsert that wins only when the lease is free, expired or already the
   holder's; it reads the database clock (Unix ms), never a replica's (`TestJobLeaseHandover`). `ReleaseLease`
   deletes only its exact holder's row, so an expired writer cannot release a successor.
-  `AcquireLeases`/`ReleaseLeases` do the same for many names in one statement (names taken in
-  sorted order; `TestPoolReportBatches`).
+  `AcquireLeases`/`ReleaseLeases` do the same for many leases, each with its own holder, in one
+  statement (names taken in sorted order; `TestPoolReportBatches`). On PostgreSQL they and the
+  prune below never wait for a row another transaction has locked: they leave that lease out
+  (tried again for about 100 ms, so a statement in passing costs nothing) and do the others
+  (`TestLockedLeaseHoldsUpNoOther`). `AcquireLease` waits.
   Multi-mode maintenance prunes expired lease rows, including crashed pool exchanges.
 - Migration 56 rekeys `meetings` by `(tenant_id, id)`; `meeting_windows` and `meeting_guests`
   gain `tenant_id` and reference `meetings (tenant_id, id)`. It rebuilds and renames the three
@@ -212,7 +215,8 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   the `tenants` row. On PostgreSQL both batch calls take only the rows no other transaction holds
   (`lockFreeTenantsTx`, `SKIP LOCKED`; a foreign-key check does not count) and return the orgs
   they skipped, so a stuck row costs only its own org; numbering a single org, as an upload does,
-  waits for its row (`TestLowerPoolCeilingIsStoredDuringAnUpload`). Keep the pool columns free of
+  waits for its row (`TestLowerPoolCeilingIsStoredDuringAnUpload`). `RecordStalePoolReport` answers
+  `ErrPoolUnavailable` for such a row. Keep the pool columns free of
   constraints: one bad value would fail its whole batch. Several
   quota locks are only ever taken through `lockAttachmentQuotasTx`, in the order of the lock key
   (`hashtext`), not of the org ID (`TestQuotaLocksAreTakenInKeyOrder`). `SetPoolGrant`

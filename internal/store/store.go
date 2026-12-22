@@ -85,9 +85,9 @@ type Store interface {
 	AcquireLease(ctx context.Context, name, holder string, ttl time.Duration) (bool, error)
 	ReleaseLease(ctx context.Context, name, holder string) error
 	// AcquireLeases and ReleaseLeases do the same for many leases in one statement (storage
-	// reports take one lease per org).
-	AcquireLeases(ctx context.Context, names []string, holder string, ttl time.Duration) ([]string, error)
-	ReleaseLeases(ctx context.Context, names []string, holder string) error
+	// reports take one lease per org), and wait for no row another transaction has locked.
+	AcquireLeases(ctx context.Context, leases []Lease, ttl time.Duration) (held []string, err error)
+	ReleaseLeases(ctx context.Context, leases []Lease) error
 	// Multi mode's shared limits, spent proof-of-work and lobby sessions (shared_limits.go,
 	// guest_sessions.go). Single mode keeps them in process memory.
 	BumpAttempt(ctx context.Context, key string, window time.Duration) (int64, error)
