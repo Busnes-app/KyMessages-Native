@@ -57,6 +57,10 @@ scope.onrtctransform = (e) => {
     asked = Date.now();
     void t.sendKeyFrameRequest?.().catch(() => undefined);
   } : undefined;
+  // A pipe that ends with an error is reported, whatever broke it: the worker cannot see the link,
+  // so the page decides whether it was a normal end (CallFrames.pipeBroke).
+  const { peer, kind, side, link } = t.options;
   void t.readable.pipeThrough(cipher.stream(t.options, onFrame)).pipeTo(t.writable)
-    .catch(() => undefined).finally(() => videoSenders.delete(t));
+    .catch(() => (self as unknown as { postMessage(m: unknown): void }).postMessage({ pipe: { peer, kind, side, link } }))
+    .finally(() => videoSenders.delete(t));
 };

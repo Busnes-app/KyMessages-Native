@@ -104,3 +104,21 @@ describe('frame worker send barrier (§1.3)', () => {
     expect(await opensUnder(newRaw, s.out[0])).toBe(true);
   });
 });
+
+describe('frame worker pipes', () => {
+  // The worker cannot see the link, so every pipe that breaks is reported with its link: the
+  // page decides (CallFrames.pipeBroke). Here the cipher itself throws, which breaks the pipe.
+  it('reports a broken pipe once, with its peer, kind, side and link', async () => {
+    const posted: unknown[] = [];
+    vi.spyOn(self as unknown as { postMessage: (m: unknown) => void }, 'postMessage').mockImplementation((m) => { posted.push(m); });
+    scope.onmessage!({ data: { op: 'send', index: 1, key: await frameKey(new Uint8Array(32).fill(1)) } });
+    vi.spyOn(crypto.subtle, 'encrypt').mockRejectedValue(new Error('key unusable'));
+    let push!: (f: { data: ArrayBuffer }) => void;
+    const readable = new ReadableStream<{ data: ArrayBuffer }>({ start: (c) => { push = (f) => c.enqueue(f); } });
+    scope.onrtctransform!({ transformer: { readable, writable: new WritableStream(), options: { side: 'send', peer: 'p', kind: 'video', link: 7 } } });
+    push({ data: new Uint8Array([0xf8, 1, 1, 2, 3]).buffer });
+    push({ data: new Uint8Array([0xf8, 2, 1, 2, 3]).buffer });
+    await drain();
+    expect(posted).toEqual([{ pipe: { peer: 'p', kind: 'video', side: 'send', link: 7 } }]);
+  });
+});
