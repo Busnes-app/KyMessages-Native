@@ -241,21 +241,14 @@ func (c *chatStore) EndCallSessionRetiringRooms(ctx context.Context, tenantID, c
 // call manager holds them in memory), so every call session still open is ended with its
 // rings. In the same transaction, each one's LiveKit room and every room in call_issued_rooms are
 // queued for retirement, so a token handed out before the restart reaches no live room once its
-// server has retired it. With server (the LiveKit server now configured, rtc.ServerID), records
-// an older version wrote without a server are stamped with it first (an upgrade that also
-// changes the server cannot tell them apart: upgrade first). It returns how many sessions it
-// ended. Never call it in multi mode, where other replicas own open calls.
-func (c *chatStore) EndOrphanedCallSessions(ctx context.Context, server string) (int64, error) {
+// server has retired it (call_server.go). It returns how many sessions it ended. Never call it in
+// multi mode, where other replicas own open calls.
+func (c *chatStore) EndOrphanedCallSessions(ctx context.Context) (int64, error) {
 	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if server != "" {
-		if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE call_issued_rooms SET sfu_server=? WHERE sfu_server=''`), server); err != nil {
-			return 0, err
-		}
-	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id)
  SELECT DISTINCT tenant_id,livekit_room,'','' FROM call_sessions
  WHERE ended_at IS NULL AND livekit_room IS NOT NULL AND livekit_room<>''

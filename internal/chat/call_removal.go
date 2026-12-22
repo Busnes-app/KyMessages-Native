@@ -54,6 +54,8 @@ type pendingRetirement struct {
 	fenced []string
 	delay  time.Duration
 	timer  *time.Timer
+	// unknown: nobody knows the room's server (retireRoomSingle).
+	unknown bool
 }
 
 // recordIssued durably records that userIDs are about to be handed a token for lkRoom of
@@ -421,10 +423,15 @@ func (m *CallManager) removeSingle(ctx context.Context, roomID, userID string, i
 	m.dropPeerSingle(ctx, roomID, userID)
 
 	for _, lk := range live {
-		if err := m.retireRoomSingle(ctx, tenantID, roomID, lk); err != nil {
+		unknown := servers[lk] == ""
+		if err := m.retireRoomSingle(ctx, tenantID, roomID, lk, unknown); err != nil {
 			errs = append(errs, err)
-			// Without a durable block the retry holds an in-memory fence until it succeeds.
-			m.scheduleRetirement(tenantID, roomID, lk, userID, !queued[lk])
+			// A room whose server nobody knows, gone from this server too recently, waits in the
+			// queue (drains retry it) unless its block could not be written: then the retry holds
+			// an in-memory fence until it succeeds.
+			if !errors.Is(err, ErrCallRetirementHeld) || !queued[lk] {
+				m.scheduleRetirement(tenantID, roomID, lk, userID, !queued[lk], unknown)
+			}
 		}
 	}
 	return errors.Join(errs...)
@@ -489,10 +496,18 @@ func (m *CallManager) dropPeerSingle(ctx context.Context, roomID, userID string)
 // even if that move failed, and clears its queue entry with the removal blocks waiting on it.
 // An error means the room may still be live or a block may remain: the caller retries. The
 // caller holds roomID's retirement lock.
-func (m *CallManager) retireRoomSingle(ctx context.Context, tenantID, roomID, lkRoom string) error {
+func (m *CallManager) retireRoomSingle(ctx context.Context, tenantID, roomID, lkRoom string, unknown bool) error {
 	prepErr := m.prepareSingleRoomRetirement(ctx, tenantID, lkRoom, "member_removed", roomID)
-	if err := m.livekit.DeleteRoom(ctx, lkRoom); err != nil {
+	found, err := m.livekit.DeleteRoomFound(ctx, lkRoom)
+	if err != nil {
 		return errors.Join(prepErr, err)
+	}
+	if unknown && !found && m.chatStore != nil {
+		// Recorded by an older version, with no server: "not found" may be another server's.
+		ev := store.CallEviction{TenantID: tenantID, LiveKitRoom: lkRoom}
+		if gone, err := m.chatStore.GoneFromUnknownServer(ctx, ev, unknownServerWait); err != nil || !gone {
+			return errors.Join(prepErr, err, ErrCallRetirementHeld)
+		}
 	}
 	if m.chatStore != nil {
 		if err := m.chatStore.ClearCallEviction(ctx, store.CallEviction{TenantID: tenantID, LiveKitRoom: lkRoom}); err != nil {
@@ -505,7 +520,7 @@ func (m *CallManager) retireRoomSingle(ctx context.Context, tenantID, roomID, lk
 
 // scheduleRetirement retries lkRoom's retirement after a bounded delay until it succeeds. With
 // fenced, userID's in-memory fence on roomID is held by the retry and released on success.
-func (m *CallManager) scheduleRetirement(tenantID, roomID, lkRoom, userID string, fenced bool) {
+func (m *CallManager) scheduleRetirement(tenantID, roomID, lkRoom, userID string, fenced, unknown bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.retiring == nil {
@@ -513,7 +528,7 @@ func (m *CallManager) scheduleRetirement(tenantID, roomID, lkRoom, userID string
 	}
 	p := m.retiring[lkRoom]
 	if p == nil {
-		p = &pendingRetirement{tenantID: tenantID, roomID: roomID, delay: retirementRetryMin}
+		p = &pendingRetirement{tenantID: tenantID, roomID: roomID, delay: retirementRetryMin, unknown: unknown}
 		m.retiring[lkRoom] = p
 		p.timer = time.AfterFunc(p.delay, func() { m.retryRetirement(lkRoom) })
 	}
@@ -531,12 +546,12 @@ func (m *CallManager) retryRetirement(lkRoom string) {
 		m.mu.Unlock()
 		return
 	}
-	tenantID, roomID := p.tenantID, p.roomID
+	tenantID, roomID, unknown := p.tenantID, p.roomID, p.unknown
 	m.mu.Unlock()
 
 	unlock := m.lockRetirement(roomID)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	err := m.retireRoomSingle(ctx, tenantID, roomID, lkRoom)
+	err := m.retireRoomSingle(ctx, tenantID, roomID, lkRoom, unknown)
 	cancel()
 	unlock()
 
@@ -567,7 +582,7 @@ func (m *CallManager) EndOrphanedCalls(ctx context.Context) error {
 	if !m.servingNow() {
 		return ErrNotServing // without the lease these sessions may be another instance's live calls
 	}
-	n, err := m.chatStore.EndOrphanedCallSessions(ctx, m.sfuServer())
+	n, err := m.chatStore.EndOrphanedCallSessions(ctx)
 	if err != nil {
 		return err
 	}

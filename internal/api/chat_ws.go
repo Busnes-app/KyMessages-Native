@@ -9,6 +9,7 @@ import (
 
 	"github.com/Busnes-app/ky_server_base/internal/auth"
 	"github.com/Busnes-app/ky_server_base/internal/chat"
+	"github.com/Busnes-app/ky_server_base/internal/rtc"
 	"github.com/Busnes-app/ky_server_base/internal/store"
 	"github.com/coder/websocket"
 )
@@ -41,6 +42,15 @@ func (s *Server) StartupDrainCallEvictions(ctx context.Context) error {
 		return nil
 	}
 	if !s.config.Tenancy.IsMultiTenant() {
+		// The LiveKit server this instance retires rooms on: kymessages forget-call-server
+		// refuses it, whatever its own environment says.
+		server := ""
+		if s.config.RTC.LiveKitEnabled() {
+			server = rtc.ServerID(s.config.RTC.LiveKitURL)
+		}
+		if err := s.store.Settings().SetSetting(ctx, store.CallServerSettingKey, server); err != nil {
+			return err
+		}
 		if err := s.calls.EndOrphanedCalls(ctx); err != nil {
 			return err
 		}

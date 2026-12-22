@@ -676,9 +676,9 @@ func runForgetCallServer(args []string, out io.Writer) error {
 			"Only for a LiveKit server that is shut down for good. Call rooms on it that a removal\n"+
 			"retired are still queued, and the removed people stay blocked from those calls,\n"+
 			"because only that server can confirm a room is gone. This drops those records: run\n"+
-			"it only once no token for that server can still be used. Without -confirm it only\n"+
-			"shows how many rooms and people it would affect. The change is audited\n"+
-			"(call.server_forgotten).\n\n")
+			"it only once no token for that server can still be used. Stop KyMessages first: it\n"+
+			"refuses while an instance runs. Without -confirm it only shows how many rooms and\n"+
+			"people it would affect. The change is audited (call.server_forgotten).\n\n")
 		flags.PrintDefaults()
 	}
 	if err := flags.Parse(args); err != nil || flags.NArg() > 0 {
@@ -705,9 +705,7 @@ func runForgetCallServer(args []string, out io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("DB error: %w", err)
 	}
-	// With LiveKit off no start stamps rooms an older version recorded without a server: they
-	// count as on the named one, the last one used.
-	n, err := st.Chat().ForgetCallServer(ctx, id, "system:forget-call-server", *confirm, !cfg.RTC.LiveKitEnabled())
+	n, err := forgetCallServer(ctx, st, id, *confirm)
 	if err := errors.Join(err, st.Close()); err != nil {
 		return fmt.Errorf("forgetting %s: %w", id, err)
 	}
@@ -720,6 +718,39 @@ func runForgetCallServer(args []string, out io.Writer) error {
 		fmt.Fprintf(out, "%d call rooms on %s are queued or recorded, naming %d people. Nothing changed: run again with -confirm to drop them.\n", n.Rooms, id, n.People)
 	}
 	return nil
+}
+
+// errInstanceRunning refuses forget-call-server while a KyMessages instance serves the database.
+var errInstanceRunning = errors.New("KyMessages is running against this database: stop it first, then run forget-call-server")
+
+// forgetCallServer runs ForgetCallServer for server only while no instance runs: it holds the
+// database's single_instance lease throughout (a start waits for it, a running instance holds it),
+// and refuses the server the last start recorded as its own, which may still be in use.
+func forgetCallServer(ctx context.Context, st store.Store, server string, apply bool) (store.CallServerRecords, error) {
+	var none store.CallServerRecords
+	if mode, err := st.Settings().GetSetting(ctx, "tenancy.mode"); err == nil && mode == "multi" {
+		return none, errors.New("forget-call-server is for single mode: multi mode records no rooms")
+	} else if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return none, err
+	}
+	lease, err := claimSingleInstance(ctx, st, singleInstanceTTL, 0)
+	if errors.Is(err, ErrSecondInstance) {
+		return none, errInstanceRunning
+	}
+	if err != nil {
+		return none, err
+	}
+	defer lease.release()
+	last, err := st.Settings().GetSetting(ctx, store.CallServerSettingKey)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return none, err
+	}
+	if last == server {
+		return none, fmt.Errorf("%s is the LiveKit server KyMessages last started with: it may still be in use; start KyMessages with the new KY_LIVEKIT_URL first", server)
+	}
+	// Last started without LiveKit, so no start can clear rooms an older version recorded without
+	// their server: they count as on the named one, the last one used.
+	return st.Chat().ForgetCallServer(ctx, server, "system:forget-call-server", apply, err == nil && last == "")
 }
 
 func runInitAdmin(args []string) {

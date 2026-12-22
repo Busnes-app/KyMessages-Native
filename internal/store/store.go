@@ -564,16 +564,19 @@ type ChatStore interface {
 	RetireStaleCallMedia(ctx context.Context, cs *CallSession, seat CallSeat) (bool, error)
 	PruneCallSeats(ctx context.Context, guestLive time.Duration) error
 	PendingCallEvictions(ctx context.Context, tenantID, userID string, limit int) ([]CallEviction, error)
-	// PendingCallEvictionsOn is the single-mode drain's view with LiveKit server configured ('' for
-	// none): the rows it can confirm, and how many in scope wait for another server (call_server.go).
-	PendingCallEvictionsOn(ctx context.Context, server, tenantID, userID string, limit int) (work []CallEviction, held int, err error)
+	// PendingCallEvictionsOn is the single-mode drain's view with LiveKit server configured (empty
+	// for none): the rows it can retire now, and how many in scope wait (call_server.go).
+	PendingCallEvictionsOn(ctx context.Context, server, tenantID, userID string, limit int, unknownWait time.Duration) (CallEvictionQueue, error)
+	// GoneFromUnknownServer notes a "not found" for a room whose server nobody knows and says
+	// whether it may clear the room now (call_server.go).
+	GoneFromUnknownServer(ctx context.Context, e CallEviction, wait time.Duration) (bool, error)
 	// ForgetCallServer drops what is queued and recorded for a LiveKit server shut down for good.
 	ForgetCallServer(ctx context.Context, server, actor string, apply, unrecorded bool) (CallServerRecords, error)
 	ClearCallEviction(ctx context.Context, e CallEviction) error
 	// Single-mode call removal (call_removal.go).
 	QueueCallRemoval(ctx context.Context, e CallEviction, roomID string) error
 	CallRemovalsPending(ctx context.Context, tenantID, roomID string, userIDs []string) (map[string]bool, error)
-	EndOrphanedCallSessions(ctx context.Context, server string) (int64, error)
+	EndOrphanedCallSessions(ctx context.Context) (int64, error)
 	RecordCallIssuedRoom(ctx context.Context, r CallIssuedRoom, userIDs []string) error
 	CallIssuedRooms(ctx context.Context, userID string) ([]CallIssuedRoom, error)
 	QueueUserCallRemovals(ctx context.Context, userID string) error

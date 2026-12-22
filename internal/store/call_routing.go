@@ -322,7 +322,7 @@ func (c *chatStore) pendingCallEvictions(ctx context.Context, where string, args
 	if limit < 1 || limit > 200 {
 		limit = 200
 	}
-	rows, err := c.store.db.QueryContext(ctx, c.store.rebind(`SELECT p.tenant_id,p.livekit_room,p.peer_id,p.user_id FROM pending_call_evictions p WHERE `+where+` ORDER BY random() LIMIT ?`), append(args, limit)...)
+	rows, err := c.store.db.QueryContext(ctx, c.store.rebind(`SELECT p.tenant_id,p.livekit_room,p.peer_id,p.user_id,`+callServerSQL+` FROM pending_call_evictions p WHERE `+where+` ORDER BY random() LIMIT ?`), append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}
@@ -330,7 +330,7 @@ func (c *chatStore) pendingCallEvictions(ctx context.Context, where string, args
 	var out []CallEviction
 	for rows.Next() {
 		var e CallEviction
-		if err := rows.Scan(&e.TenantID, &e.LiveKitRoom, &e.PeerID, &e.UserID); err != nil {
+		if err := rows.Scan(&e.TenantID, &e.LiveKitRoom, &e.PeerID, &e.UserID, &e.Server); err != nil {
 			return nil, err
 		}
 		out = append(out, e)

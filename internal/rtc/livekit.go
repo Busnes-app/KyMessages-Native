@@ -110,24 +110,38 @@ func (c *Client) CreateRoom(ctx context.Context, name, metadata string) error {
 
 // DeleteRoom retires every participant/token target of an old owner epoch or purged org.
 func (c *Client) DeleteRoom(ctx context.Context, room string) error {
-	err := c.twirp(ctx, "DeleteRoom", videoGrant{RoomCreate: true}, map[string]any{"room": room}, nil)
-	if err != nil && strings.Contains(err.Error(), "status 404") {
-		return nil
-	}
+	_, err := c.DeleteRoomFound(ctx, room)
 	return err
+}
+
+// DeleteRoomFound is DeleteRoom that also says whether this server had the room: false when it
+// answered 404 (already gone, or never on this server).
+func (c *Client) DeleteRoomFound(ctx context.Context, room string) (bool, error) {
+	return found(c.twirp(ctx, "DeleteRoom", videoGrant{RoomCreate: true}, map[string]any{"room": room}, nil))
 }
 
 // RemoveParticipant forcefully disconnects a participant from a LiveKit room.
 // LiveKit returns 404 when the room or participant is already gone; that is treated as success.
 func (c *Client) RemoveParticipant(ctx context.Context, room, identity string) error {
-	err := c.twirp(ctx, "RemoveParticipant", videoGrant{RoomAdmin: true, Room: room}, map[string]any{
+	_, err := c.RemoveParticipantFound(ctx, room, identity)
+	return err
+}
+
+// RemoveParticipantFound is RemoveParticipant that also says whether this server had the room
+// and participant: false when it answered 404.
+func (c *Client) RemoveParticipantFound(ctx context.Context, room, identity string) (bool, error) {
+	return found(c.twirp(ctx, "RemoveParticipant", videoGrant{RoomAdmin: true, Room: room}, map[string]any{
 		"room":     room,
 		"identity": identity,
-	}, nil)
+	}, nil))
+}
+
+// found turns LiveKit's 404 into success that found nothing.
+func found(err error) (bool, error) {
 	if err != nil && strings.Contains(err.Error(), "status 404") {
-		return nil
+		return false, nil
 	}
-	return err
+	return err == nil, err
 }
 
 func (c *Client) twirp(ctx context.Context, method string, grant videoGrant, reqBody any, dst any) error {

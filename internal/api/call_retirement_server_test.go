@@ -2,13 +2,18 @@ package api_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/api"
+	"github.com/Busnes-app/ky_server_base/internal/chat"
 	"github.com/Busnes-app/ky_server_base/internal/rtc"
 	"github.com/Busnes-app/ky_server_base/internal/store"
 )
@@ -17,11 +22,16 @@ import (
 // a server switched off or replaced by another URL leaves it queued and the removal pending,
 // never cleared by another server's 404.
 
-// deletingLiveKit is a LiveKit server that records the rooms it is asked to delete.
+// deletingLiveKit is a LiveKit server that records the rooms it is asked to delete; with missing
+// set it answers 404, as a server that never had the room does.
 func deletingLiveKit(t *testing.T) (*removalLiveKit, string) {
 	t.Helper()
 	lk := &removalLiveKit{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/DeleteRoom") && lk.missing.Load() {
+			http.Error(w, `{"code":"not_found"}`, http.StatusNotFound)
+			return
+		}
 		if strings.HasSuffix(r.URL.Path, "/DeleteRoom") {
 			var in struct {
 				Room string `json:"room"`
@@ -85,6 +95,10 @@ func TestCallRetirementWaitsForTheServerThatIssuedTheRoom(t *testing.T) {
 	other, otherURL := deletingLiveKit(t)
 
 	f.restart(otherURL)
+	// The start records the server it retires rooms on (forget-call-server refuses that one).
+	if got, err := f.st.Settings().GetSetting(context.Background(), store.CallServerSettingKey); err != nil || got != rtc.ServerID(otherURL) {
+		t.Fatalf("recorded server %q %v, want %q", got, err, rtc.ServerID(otherURL))
+	}
 	if contains(f.lk.deletedRooms(), room) || contains(other.deletedRooms(), room) {
 		t.Fatalf("room %s retired without its own server: issuer %v, other %v", room, f.lk.deletedRooms(), other.deletedRooms())
 	}
@@ -124,6 +138,9 @@ func TestCallRetirementWithLiveKitOffWaitsUntilTheServerIsForgotten(t *testing.T
 	room := f.join("bob")
 
 	f.restart("")
+	if got, err := f.st.Settings().GetSetting(context.Background(), store.CallServerSettingKey); err != nil || got != "" {
+		t.Fatalf("recorded server %q %v, want none", got, err)
+	}
 	wantRetirementPending(t, f.remove("alice", "bob"))
 	if f.queued() == 0 || contains(f.lk.deletedRooms(), room) {
 		t.Fatalf("queued %d, deleted %v", f.queued(), f.lk.deletedRooms())
@@ -152,5 +169,183 @@ func TestCallRetirementWithLiveKitOffWaitsUntilTheServerIsForgotten(t *testing.T
 	}
 	if _, err := f.st.Chat().ForgetCallServer(ctx, "", "test", true, true); err != store.ErrInvalidInput {
 		t.Fatalf("an empty server: %v", err)
+	}
+}
+
+// rawDB opens the fixture's database directly, to write what an older version wrote.
+func (f *removalFixture) rawDB() (*sql.DB, func(string) string) {
+	f.t.Helper()
+	driver := f.cfg.Database.Driver
+	if driver == "postgres" {
+		driver = "pgx"
+	}
+	db, err := sql.Open(driver, f.cfg.Database.DSN)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.t.Cleanup(func() { _ = db.Close() })
+	rebind := func(q string) string {
+		if driver != "pgx" {
+			return q
+		}
+		for i := 1; strings.Contains(q, "?"); i++ {
+			q = strings.Replace(q, "?", fmt.Sprintf("$%d", i), 1)
+		}
+		return q
+	}
+	return db, rebind
+}
+
+// olderRoom writes what the version before migration 86 left: rooms users were handed tokens
+// for, recorded with no server, and a guest room queued with no record at all.
+func (f *removalFixture) olderRoom(issued, guest string, users ...string) {
+	f.t.Helper()
+	db, rebind := f.rawDB()
+	ctx := context.Background()
+	for _, u := range users {
+		if _, err := db.ExecContext(ctx, rebind(`INSERT INTO call_issued_rooms(tenant_id,livekit_room,user_id,room_id,call_id) VALUES(?,?,?,?,?)`), store.DefaultTenantID, issued, f.ids[u], strings.TrimPrefix(f.room, "/api/v1/rooms/"), "call_older"); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id) VALUES(?,?,'','')`), store.DefaultTenantID, guest); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// age moves every "not found" answer about rooms whose server nobody knows back by d.
+func (f *removalFixture) age(d time.Duration) {
+	f.t.Helper()
+	db, rebind := f.rawDB()
+	if _, err := db.ExecContext(context.Background(), rebind(`UPDATE pending_call_evictions SET gone_since=gone_since-? WHERE gone_since>0`), d.Milliseconds()); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *removalFixture) queuedRoom(lk string) bool {
+	f.t.Helper()
+	pending, err := f.st.Chat().PendingCallEvictions(context.Background(), "", "", 200)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	for _, e := range pending {
+		if e.LiveKitRoom == lk {
+			return true
+		}
+	}
+	return false
+}
+
+// Upgraded and switched from server A to server B in one step: what the older version recorded
+// names no server, so B's "not found" (B never had those rooms) does not clear it at once, for a
+// room a member holds a token for or a guest room queued alone. The start goes on; a removal
+// stays pending; only a token lifetime after B's first answer are they cleared.
+func TestUpgradeAndServerSwitchInOneStepKeepsOlderRoomsATokenLifetime(t *testing.T) {
+	t.Parallel()
+	f := newRemovalFixture(t, map[string]string{"bob": "member"}, nil)
+	f.olderRoom("ky_older_e2", "ky_older_guest_e2", "alice", "bob")
+	other, otherURL := deletingLiveKit(t)
+	other.missing.Store(true)
+
+	f.restart(otherURL)
+	for _, lk := range []string{"ky_older_e2", "ky_older_guest_e2"} {
+		if !f.queuedRoom(lk) {
+			t.Fatalf("%s cleared by another server's not found", lk)
+		}
+	}
+	if contains(f.lk.deletedRooms(), "ky_older_e2") {
+		t.Fatal("the old server was asked though it is not configured")
+	}
+	wantRetirementPending(t, f.remove("alice", "bob"))
+	ctx := context.Background()
+	if err := api.CallsForTest(f.srv).DrainCleanup(ctx, store.DefaultTenantID, ""); !errors.Is(err, chat.ErrCallRetirementHeld) {
+		t.Fatalf("drain within a token lifetime = %v, want held", err)
+	}
+	// A token lifetime after B first said not found, no token minted before it is valid.
+	f.age(rtc.DefaultTokenTTL)
+	if err := api.CallsForTest(f.srv).DrainCleanup(ctx, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.queued(); n != 0 {
+		t.Fatalf("%d still queued after a token lifetime", n)
+	}
+	if issued, err := f.st.Chat().CallIssuedRooms(ctx, f.ids["bob"]); err != nil || len(issued) != 0 {
+		t.Fatalf("bob still recorded: %+v %v", issued, err)
+	}
+}
+
+// A normal upgrade (same server): the older version's rooms of calls that ended are gone from
+// that server too, and clear by themselves a token lifetime later; one the server still has is
+// deleted and cleared at once.
+func TestNormalUpgradeClearsOlderRoomsByItself(t *testing.T) {
+	t.Parallel()
+	f := newRemovalFixture(t, map[string]string{"bob": "member"}, nil)
+	f.olderRoom("ky_ended_e2", "ky_ended_guest_e2", "bob")
+	f.lk.missing.Store(true) // the calls ended: the server has neither room
+	f.restart(f.cfg.RTC.LiveKitURL)
+	if !f.queuedRoom("ky_ended_e2") || !f.queuedRoom("ky_ended_guest_e2") {
+		t.Fatal("cleared at the first not found")
+	}
+	f.age(rtc.DefaultTokenTTL)
+	if err := api.CallsForTest(f.srv).DrainCleanup(context.Background(), "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.queued(); n != 0 {
+		t.Fatalf("%d still queued", n)
+	}
+
+	// The server still has an older room: deleting it confirms it at once.
+	f.lk.missing.Store(false)
+	f.olderRoom("ky_live_e2", "ky_live_guest_e2", "bob")
+	f.restart(f.cfg.RTC.LiveKitURL)
+	if n := f.queued(); n != 0 || !contains(f.lk.deletedRooms(), "ky_live_e2") {
+		t.Fatalf("queued %d, deleted %v", n, f.lk.deletedRooms())
+	}
+}
+
+// The configured server that issued a room does not answer, or answers too slowly: the start
+// fails as it always has, and nothing is cleared.
+func TestStartupFailsWhileTheIssuingServerDoesNotAnswer(t *testing.T) {
+	t.Parallel()
+	for name, url := range map[string]func(t *testing.T) string{
+		"unreachable": func(t *testing.T) string {
+			srv := httptest.NewServer(http.NotFoundHandler())
+			srv.Close()
+			return srv.URL
+		},
+		"slow": func(t *testing.T) string {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case <-r.Context().Done():
+				case <-time.After(2 * time.Second):
+				}
+			}))
+			t.Cleanup(srv.Close)
+			return srv.URL
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newRemovalFixture(t, map[string]string{"bob": "member"}, nil)
+			f.join("alice")
+			room := f.join("bob")
+			f.srv.CloseChat()
+			cfg := *f.cfg
+			cfg.RTC.LiveKitURL = url(t)
+			// The room was issued by this server: record it as such.
+			db, rebind := f.rawDB()
+			if _, err := db.ExecContext(context.Background(), rebind(`UPDATE call_issued_rooms SET sfu_server=?`), rtc.ServerID(cfg.RTC.LiveKitURL)); err != nil {
+				t.Fatal(err)
+			}
+			srv := api.NewServer(&cfg, f.st)
+			t.Cleanup(srv.Close)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if err := srv.StartupDrainCallEvictions(ctx); err == nil {
+				t.Fatal("started while the issuing server did not answer")
+			}
+			if !f.queuedRoom(room) {
+				t.Fatal("the room was cleared without its server")
+			}
+		})
 	}
 }

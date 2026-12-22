@@ -148,21 +148,30 @@ KyMessages supports two calling modes with zero extra subdomains required for ba
      with the server that issued it, and only that server can confirm the room is gone. Removing
      someone from a call deletes its room, so their saved join token stops working. Plan the
      change:
-     1. Upgrade KyMessages first, with `KY_LIVEKIT_URL` unchanged, and start it once. That start
-        records the server for rooms the older version issued. An upgrade that changes the URL in
-        the same step records the new server for them by mistake.
+     1. Upgrade KyMessages first, with `KY_LIVEKIT_URL` unchanged, and start it once. Rooms the
+        older version recorded don't name their server. The configured server retires any it
+        still has at once. A room it no longer has (its call ended) is cleared 15 minutes after
+        that answer, when no join token for it can still be valid. The start says how many such
+        rooms are waiting. If the URL changes in the same step as the upgrade, the new server
+        answers "not found" for the old server's rooms too. Someone still connected to the old
+        server can then stay connected after those 15 minutes, because LiveKit renews the tokens
+        of connected participants.
      2. End the calls on the old server before switching: leave them or wait until nobody is in
         one.
      3. Change or remove `KY_LIVEKIT_URL` and restart. Rooms the old server still holds stay
         queued, and the server starts with a warning that counts them. Until they are retired,
-        removing someone from one of those calls answers 503 `call_retirement_pending` (the
-        person is removed, but their old token may still work), and the removed person cannot
+        removing someone from one of those calls answers 503 `call_retirement_pending`: the
+        person is removed, but their old token may still work. The removed person also cannot
         join that room's calls again.
      4. To retire those rooms, point `KY_LIVEKIT_URL` at the old server again for one start. If
-        that server is shut down for good, run `kymessages forget-call-server -url <old URL>`
-        instead. It shows how many rooms and people it affects. Run it again with `-confirm` to
-        drop the queued rooms, which is recorded in the audit log (`call.server_forgotten`).
-        Only do this for a server that can no longer accept any token.
+        that server is shut down for good, **stop KyMessages** and run
+        `kymessages forget-call-server -url <old URL>` instead.
+        - It refuses while KyMessages runs, because it needs the database's single-instance lease.
+        - It refuses the server KyMessages last started with, so start it once with the new
+          setting first.
+        - It shows how many rooms and people it affects. Run it again with `-confirm` to drop the
+          queued rooms, which is recorded in the audit log (`call.server_forgotten`).
+        - Only do this for a server that can no longer accept any token.
    - **Going back to an older KyMessages after this upgrade** means restoring the backup taken
      before it: an older build refuses to start on a database a newer one migrated (as after
      every migration), and queued call rooms recorded since are lost with that restore.

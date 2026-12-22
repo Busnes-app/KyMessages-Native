@@ -333,7 +333,7 @@ ALTER TABLE mfa_challenges ADD COLUMN password_hash TEXT NOT NULL DEFAULT '';`,
 	// Single-mode call removal: the LiveKit rooms each user was handed a token for.
 	{Version: 85, Name: "call_issued_rooms", SQLite: callIssuedRoomsSchema, Postgres: callIssuedRoomsSchema},
 	// Which LiveKit server each single-mode room (and queued retirement) is on.
-	{Version: 86, Name: "call_issued_server", SQLite: callIssuedServerSchema, Postgres: callIssuedServerSchema},
+	{Version: 86, Name: "call_issued_server", SQLite: callIssuedServerSchema, Postgres: callIssuedServerSchema, PostgresLockTimeout: pgOnlineLockTimeout},
 }
 
 const tenantDirectorySchema = `

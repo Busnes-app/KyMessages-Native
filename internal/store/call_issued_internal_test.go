@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/testdb"
 )
@@ -117,20 +118,20 @@ func TestErasedUsersRoomsKeepTheirServer(t *testing.T) {
 	if issued, err := chat.CallIssuedRooms(ctx, "gone"); err != nil || len(issued) != 0 {
 		t.Fatalf("records after erasure: %+v %v", issued, err)
 	}
-	if work, held, err := chat.PendingCallEvictionsOn(ctx, other, "", "", 200); err != nil || len(work) != 0 || held != 2 {
-		t.Fatalf("on another server: work %+v held %d %v", work, held, err)
+	if q, err := chat.PendingCallEvictionsOn(ctx, other, "", "", 200, time.Hour); err != nil || len(q.Work) != 0 || q.Held != 2 {
+		t.Fatalf("on another server: work %+v held %d %v", q.Work, q.Held, err)
 	}
-	if work, held, err := chat.PendingCallEvictionsOn(ctx, old, "", "", 200); err != nil || len(work) != 2 || held != 0 {
-		t.Fatalf("on the issuing server: work %+v held %d %v", work, held, err)
+	if q, err := chat.PendingCallEvictionsOn(ctx, old, "", "", 200, time.Hour); err != nil || len(q.Work) != 2 || q.Held != 0 {
+		t.Fatalf("on the issuing server: work %+v held %d %v", q.Work, q.Held, err)
 	}
-	if work, held, err := chat.PendingCallEvictionsOn(ctx, "", "", "", 200); err != nil || len(work) != 0 || held != 2 {
-		t.Fatalf("without LiveKit: work %+v held %d %v", work, held, err)
+	if q, err := chat.PendingCallEvictionsOn(ctx, "", "", "", 200, time.Hour); err != nil || len(q.Work) != 0 || q.Held != 2 {
+		t.Fatalf("without LiveKit: work %+v held %d %v", q.Work, q.Held, err)
 	}
 }
 
 // Migration 86 only adds columns with defaults: the statements the version before it runs on
 // these tables (copied from it) still work, so it can keep running against the new schema, and
-// what it writes reads as "no server recorded", which the next start stamps.
+// what it writes reads as "no server recorded", which stays unknown.
 func TestCallServerColumnsKeepTheOlderVersionWorking(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -165,10 +166,11 @@ func TestCallServerColumnsKeepTheOlderVersionWorking(t *testing.T) {
 	if err != nil || len(issued) != 1 || issued[0].Server != "" {
 		t.Fatalf("older version's record: %+v %v", issued, err)
 	}
-	if _, err := chat.EndOrphanedCallSessions(ctx, "https://lk.example"); err != nil {
+	// A start queues it and leaves its server unknown: nothing guesses it.
+	if _, err := chat.EndOrphanedCallSessions(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if issued, err := chat.CallIssuedRooms(ctx, "u1"); err != nil || len(issued) != 1 || issued[0].Server != "https://lk.example" {
+	if issued, err := chat.CallIssuedRooms(ctx, "u1"); err != nil || len(issued) != 1 || issued[0].Server != "" {
 		t.Fatalf("after a start: %+v %v", issued, err)
 	}
 }
@@ -201,7 +203,7 @@ func TestForgetCallServerTakesUnrecordedRoomsOnlyWhenAsked(t *testing.T) {
 	if n, err := chat.ForgetCallServer(ctx, old, "test", true, true); err != nil || n.Rooms != 2 || n.People != 1 {
 		t.Fatalf("with unrecorded: %+v %v", n, err)
 	}
-	if work, held, err := chat.PendingCallEvictionsOn(ctx, "", "", "", 200); err != nil || len(work) != 0 || held != 0 {
-		t.Fatalf("left: %+v %d %v", work, held, err)
+	if q, err := chat.PendingCallEvictionsOn(ctx, "", "", "", 200, time.Hour); err != nil || len(q.Work) != 0 || q.Held != 0 {
+		t.Fatalf("left: %+v %d %v", q.Work, q.Held, err)
 	}
 }

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"time"
@@ -16,23 +17,66 @@ import (
 // one its room's token record names, else empty (no token was ever recorded for the room).
 const callServerSQL = `COALESCE(NULLIF(p.sfu_server,''), (SELECT MAX(i.sfu_server) FROM call_issued_rooms i WHERE i.tenant_id=p.tenant_id AND i.livekit_room=p.livekit_room), '')`
 
+// CallEvictionQueue is the single-mode drain's view of the queue with one LiveKit server
+// configured (PendingCallEvictionsOn).
+type CallEvictionQueue struct {
+	// Work is what the configured server may retire now: its own rooms, and rooms whose server
+	// nobody knows that it has not yet answered "not found" for, or did a token lifetime ago.
+	Work []CallEviction
+	// Held counts the rows in scope that wait: rooms on another server (every room without a
+	// configured server), and Waiting.
+	Held int
+	// Waiting counts rooms whose server nobody knows that the configured server answered "not
+	// found" for less than a token lifetime ago (GoneFromUnknownServer).
+	Waiting int
+}
+
 // PendingCallEvictionsOn is PendingCallEvictions for single mode with server configured (empty
-// for none): work is the rows that server can confirm (its own rooms, and rooms no token was
-// recorded for, which a start stamps or which the configured server issued), held counts the
-// other rows in scope, which wait for their own server. Without a server everything is held.
-func (c *chatStore) PendingCallEvictionsOn(ctx context.Context, server, tenantID, userID string, limit int) (work []CallEviction, held int, err error) {
+// for none), for rooms whose server nobody knows waiting out unknownWait after the configured
+// server first reports them gone.
+func (c *chatStore) PendingCallEvictionsOn(ctx context.Context, server, tenantID, userID string, limit int, unknownWait time.Duration) (CallEvictionQueue, error) {
+	var q CallEvictionQueue
 	where, args := pendingCallEvictionsScope(tenantID, userID)
 	if server == "" {
-		err = c.store.db.QueryRowContext(ctx, c.store.rebind(`SELECT COUNT(*) FROM pending_call_evictions p WHERE `+where), args...).Scan(&held)
-		return nil, held, err
+		err := c.store.db.QueryRowContext(ctx, c.store.rebind(`SELECT COUNT(*) FROM pending_call_evictions p WHERE `+where), args...).Scan(&q.Held)
+		return q, err
 	}
-	work, err = c.pendingCallEvictions(ctx, where+` AND `+callServerSQL+` IN ('', ?)`, append(args, server), limit)
+	waiting := `(` + callServerSQL + `='' AND p.gone_since>0 AND p.gone_since>` + c.store.dbNowMillis() + `-?)`
+	var err error
+	q.Work, err = c.pendingCallEvictions(ctx, where+` AND `+callServerSQL+` IN ('', ?) AND NOT `+waiting, append(args, server, unknownWait.Milliseconds()), limit)
 	if err != nil {
-		return nil, 0, err
+		return q, err
 	}
-	err = c.store.db.QueryRowContext(ctx, c.store.rebind(`SELECT COUNT(*) FROM pending_call_evictions p WHERE `+where+` AND `+callServerSQL+` NOT IN ('', ?)`), append(args, server)...).Scan(&held)
-	return work, held, err
+	err = c.store.db.QueryRowContext(ctx, c.store.rebind(`SELECT
+ COALESCE(SUM(CASE WHEN `+callServerSQL+` NOT IN ('', ?) OR `+waiting+` THEN 1 ELSE 0 END), 0),
+ COALESCE(SUM(CASE WHEN `+waiting+` THEN 1 ELSE 0 END), 0)
+ FROM pending_call_evictions p WHERE `+where), append([]any{server, unknownWait.Milliseconds(), unknownWait.Milliseconds()}, args...)...).Scan(&q.Held, &q.Waiting)
+	return q, err
 }
+
+// GoneFromUnknownServer records that the configured server answered "not found" for e, a queued
+// room whose server nobody knows (an older version recorded it), and reports whether that answer
+// may clear it now: only once the first such answer (gone_since, database clock) is wait old.
+// "Not found" is what a server says both for a call that ended and for a room it never had, so
+// it clears the record only when no token minted for the room before that answer can still be
+// valid, whichever server issued it.
+func (c *chatStore) GoneFromUnknownServer(ctx context.Context, e CallEviction, wait time.Duration) (bool, error) {
+	now := c.store.dbNowMillis()
+	tenantID := normalizeTenant(e.TenantID)
+	if _, err := c.store.db.ExecContext(ctx, c.store.rebind(`UPDATE pending_call_evictions SET gone_since=`+now+` WHERE tenant_id=? AND livekit_room=? AND peer_id=? AND gone_since=0`), tenantID, e.LiveKitRoom, e.PeerID); err != nil {
+		return false, err
+	}
+	var aged int
+	err := c.store.db.QueryRowContext(ctx, c.store.rebind(`SELECT CASE WHEN gone_since<=`+now+`-? THEN 1 ELSE 0 END FROM pending_call_evictions WHERE tenant_id=? AND livekit_room=? AND peer_id=?`), wait.Milliseconds(), tenantID, e.LiveKitRoom, e.PeerID).Scan(&aged)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil // cleared meanwhile: nothing left to clear
+	}
+	return aged == 1, err
+}
+
+// CallServerSettingKey is the server_settings key under which each single-mode start records
+// the LiveKit server it retires rooms on (rtc.ServerID; empty without LiveKit).
+const CallServerSettingKey = "calls.sfu_server"
 
 // CallServerRecords is what ForgetCallServer would drop for server: the queued and recorded
 // rooms on it, and the people recorded or blocked on them.

@@ -26,6 +26,8 @@ type removalLiveKit struct {
 	created    []string
 	deleted    []string
 	failDelete atomic.Bool
+	// missing answers DeleteRoom with 404, as a server that does not have the room does.
+	missing atomic.Bool
 }
 
 func (f *removalLiveKit) deletedRooms() []string {
@@ -69,6 +71,10 @@ func newRemovalFixtureWith(t *testing.T, members map[string]string, accountRoles
 		if strings.HasSuffix(r.URL.Path, "/DeleteRoom") {
 			if f.lk.failDelete.Load() {
 				http.Error(w, "unavailable", http.StatusInternalServerError)
+				return
+			}
+			if f.lk.missing.Load() {
+				http.Error(w, `{"code":"not_found"}`, http.StatusNotFound)
 				return
 			}
 			var in struct {

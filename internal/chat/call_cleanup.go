@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 
+	"github.com/Busnes-app/ky_server_base/internal/rtc"
 	"github.com/Busnes-app/ky_server_base/internal/store"
 )
 
@@ -36,43 +37,48 @@ func (m *CallManager) drainCleanup(ctx context.Context, tenantID, userID string,
 		return nil
 	}
 	for {
-		var pending []store.CallEviction
-		var held int
+		var queue store.CallEvictionQueue
 		var err error
 		if m.routing != nil {
-			pending, err = m.chatStore.PendingCallEvictions(ctx, tenantID, userID, 200)
+			queue.Work, err = m.chatStore.PendingCallEvictions(ctx, tenantID, userID, 200)
 		} else {
-			pending, held, err = m.chatStore.PendingCallEvictionsOn(ctx, m.sfuServer(), tenantID, userID, 200)
+			queue, err = m.chatStore.PendingCallEvictionsOn(ctx, m.sfuServer(), tenantID, userID, 200, unknownServerWait)
 		}
 		if err != nil {
 			return err
 		}
-		if len(pending) == 0 {
+		if len(queue.Work) == 0 {
 			if m.routing != nil {
 				return m.chatStore.ClearPendingBlobDeletes(ctx, nil)
 			}
-			if held == 0 {
+			if queue.Held == 0 {
 				return nil
 			}
 			if !startup {
 				return ErrCallRetirementHeld
 			}
-			log.Printf("[CALL] WARNING: %d queued call room retirements wait for the LiveKit server that issued them (KY_LIVEKIT_URL is unset or names another server); removals from those calls report pending until it is configured again or `kymessages forget-call-server` drops a server shut down for good", held)
+			if other := queue.Held - queue.Waiting; other > 0 {
+				log.Printf("[CALL] WARNING: %d queued call room retirements wait for the LiveKit server that issued them (KY_LIVEKIT_URL is unset or names another server); removals from those calls report pending until it is configured again or `kymessages forget-call-server` drops a server shut down for good", other)
+			}
+			if queue.Waiting > 0 {
+				log.Printf("[CALL] WARNING: %d queued call rooms were recorded by an older version without their LiveKit server, and the configured server does not have them; each is cleared %s after that answer, when no token for it can still be valid. If KY_LIVEKIT_URL was changed in the same step as the upgrade, someone still connected to the old server may stay connected until then or longer", queue.Waiting, unknownServerWait)
+			}
 			return nil
 		}
 		if m.livekit == nil {
 			return ErrSFUUnavailable // multi mode: single mode without LiveKit has no work, only held rows
 		}
 		var failed []error
-		for _, e := range pending {
+		for _, e := range queue.Work {
 			if err := ctx.Err(); err != nil {
 				failed = append(failed, err)
 				break
 			}
+			var found bool
 			if m.routing == nil && e.PeerID != "" {
 				// Single-tenant participant departure: evict the departed participant
 				// without terminating surviving members' ongoing media.
-				err = m.livekit.RemoveParticipant(ctx, e.LiveKitRoom, e.PeerID)
+				found, err = m.livekit.RemoveParticipantFound(ctx, e.LiveKitRoom, e.PeerID)
 			} else {
 				if m.routing == nil {
 					// The room is deleted even when moving its survivors failed: retirement
@@ -86,9 +92,14 @@ func (m *CallManager) drainCleanup(ctx context.Context, tenantID, userID string,
 					}
 				}
 				// Revocation retires the old media epoch, not only one current connection.
-				err = m.livekit.DeleteRoom(ctx, e.LiveKitRoom)
+				found, err = m.livekit.DeleteRoomFound(ctx, e.LiveKitRoom)
 			}
-			if err == nil {
+			clear := err == nil
+			if clear && !found && m.routing == nil && e.Server == "" {
+				// Nobody knows this room's server: "not found" may be another server's answer.
+				clear, err = m.chatStore.GoneFromUnknownServer(ctx, e, unknownServerWait)
+			}
+			if clear {
 				err = m.chatStore.ClearCallEviction(ctx, e)
 			}
 			if err != nil {
@@ -106,3 +117,11 @@ func (m *CallManager) drainCleanup(ctx context.Context, tenantID, userID string,
 		}
 	}
 }
+
+// unknownServerWait is how long a room whose LiveKit server nobody knows (an older version
+// recorded it) stays queued after the configured server first answers that it does not have it:
+// every join token lasts rtc.DefaultTokenTTL, so none minted before that answer is still valid
+// then, whichever server issued it. A participant still connected to another server keeps its
+// connection (LiveKit refreshes connected participants' tokens): the operator rule "upgrade
+// first, then change the server" covers that.
+const unknownServerWait = rtc.DefaultTokenTTL
