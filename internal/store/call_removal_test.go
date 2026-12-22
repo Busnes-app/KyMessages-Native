@@ -60,7 +60,7 @@ func TestEndOrphanedCallSessions(t *testing.T) {
 	if err := chat.CreateCallSession(ctx, sfu); err != nil {
 		t.Fatal(err)
 	}
-	n, err := chat.EndOrphanedCallSessions(ctx, true)
+	n, err := chat.EndOrphanedCallSessions(ctx, "http://lk.test")
 	if err != nil || n != 1 {
 		t.Fatalf("ended %d, %v; want 1", n, err)
 	}
@@ -71,7 +71,7 @@ func TestEndOrphanedCallSessions(t *testing.T) {
 	if err != nil || len(pending) != 1 || pending[0].LiveKitRoom != "ky_orphan_e3" {
 		t.Fatalf("queued %+v, %v; want the orphan's room", pending, err)
 	}
-	if n, err := chat.EndOrphanedCallSessions(ctx, true); err != nil || n != 0 {
+	if n, err := chat.EndOrphanedCallSessions(ctx, "http://lk.test"); err != nil || n != 0 {
 		t.Fatalf("second run ended %d, %v", n, err)
 	}
 }

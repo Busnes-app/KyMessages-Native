@@ -107,12 +107,12 @@ func (c *chatStore) RecordCallIssuedRoom(ctx context.Context, r CallIssuedRoom, 
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	insert := c.store.rebind(`INSERT INTO call_issued_rooms(tenant_id,livekit_room,user_id,room_id,call_id) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING`)
+	insert := c.store.rebind(`INSERT INTO call_issued_rooms(tenant_id,livekit_room,user_id,room_id,call_id,sfu_server) VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING`)
 	for _, uid := range userIDs {
 		if uid == "" {
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, insert, tenantID, r.LiveKitRoom, uid, r.RoomID, r.CallID); err != nil {
+		if _, err := tx.ExecContext(ctx, insert, tenantID, r.LiveKitRoom, uid, r.RoomID, r.CallID, r.Server); err != nil {
 			return err
 		}
 	}
@@ -125,7 +125,7 @@ func (c *chatStore) CallIssuedRooms(ctx context.Context, userID string) ([]CallI
 	if userID == "" {
 		return nil, nil
 	}
-	rows, err := c.store.db.QueryContext(ctx, c.store.rebind(`SELECT tenant_id,livekit_room,room_id,call_id FROM call_issued_rooms WHERE user_id=? ORDER BY tenant_id,livekit_room`), userID)
+	rows, err := c.store.db.QueryContext(ctx, c.store.rebind(`SELECT tenant_id,livekit_room,room_id,call_id,sfu_server FROM call_issued_rooms WHERE user_id=? ORDER BY tenant_id,livekit_room`), userID)
 	if err != nil {
 		return nil, err
 	}
@@ -133,7 +133,7 @@ func (c *chatStore) CallIssuedRooms(ctx context.Context, userID string) ([]CallI
 	var out []CallIssuedRoom
 	for rows.Next() {
 		var r CallIssuedRoom
-		if err := rows.Scan(&r.TenantID, &r.LiveKitRoom, &r.RoomID, &r.CallID); err != nil {
+		if err := rows.Scan(&r.TenantID, &r.LiveKitRoom, &r.RoomID, &r.CallID, &r.Server); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -239,29 +239,34 @@ func (c *chatStore) EndCallSessionRetiringRooms(ctx context.Context, tenantID, c
 
 // EndOrphanedCallSessions is single mode's startup step: no call survives a restart there (the
 // call manager holds them in memory), so every call session still open is ended with its
-// rings. With queueMedia, each one's LiveKit room and every room in call_issued_rooms are
-// queued for retirement first, in the same transaction, so a token handed out before the restart reaches no live room once the startup
-// drain has run. It returns how many sessions it ended. Never call it in multi mode, where
-// other replicas own open calls.
-func (c *chatStore) EndOrphanedCallSessions(ctx context.Context, queueMedia bool) (int64, error) {
+// rings. In the same transaction, each one's LiveKit room and every room in call_issued_rooms are
+// queued for retirement, so a token handed out before the restart reaches no live room once its
+// server has retired it. With server (the LiveKit server now configured, rtc.ServerID), records
+// an older version wrote without a server are stamped with it first (an upgrade that also
+// changes the server cannot tell them apart: upgrade first). It returns how many sessions it
+// ended. Never call it in multi mode, where other replicas own open calls.
+func (c *chatStore) EndOrphanedCallSessions(ctx context.Context, server string) (int64, error) {
 	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if queueMedia {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id)
+	if server != "" {
+		if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE call_issued_rooms SET sfu_server=? WHERE sfu_server=''`), server); err != nil {
+			return 0, err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id)
  SELECT DISTINCT tenant_id,livekit_room,'','' FROM call_sessions
  WHERE ended_at IS NULL AND livekit_room IS NOT NULL AND livekit_room<>''
  ON CONFLICT DO NOTHING`); err != nil {
-			return 0, err
-		}
-		// Every room any token was handed out for, not only each session's latest one.
-		if _, err := tx.ExecContext(ctx, `INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id)
+		return 0, err
+	}
+	// Every room any token was handed out for, not only each session's latest one.
+	if _, err := tx.ExecContext(ctx, `INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id)
  SELECT DISTINCT tenant_id,livekit_room,'','' FROM call_issued_rooms WHERE livekit_room<>''
  ON CONFLICT DO NOTHING`); err != nil {
-			return 0, err
-		}
+		return 0, err
 	}
 	if err := c.store.endCallRingsTx(ctx, tx, RingCancelled,
 		`call_generation IN (SELECT id FROM call_sessions WHERE ended_at IS NULL)`); err != nil {

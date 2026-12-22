@@ -65,6 +65,18 @@ When the user requests a durable behavior change, record it here or in the relev
     `EndCallSessionRetiringRooms`) queues every room it recorded in the transaction that ends the
     session and deletes them, leaving failures to the reconciliation drain; startup queues every
     recorded room, not only each open session's latest. Multi mode records nothing.
+  - Each record and queued room names the LiveKit server it is on (migration 86, `rtc.ServerID`),
+    and only that server's answer clears it (`CallManager.sfuServer`): a removal whose room is on
+    another server, or with LiveKit unset, queues it, drops the user from the call and returns
+    `ErrCallRetirementHeld` (503 `call_retirement_pending`, `"removed": true`); every drain skips
+    such rooms, and a targeted one (meeting, erasure, purge) then returns that error too; the
+    startup drain logs a warning with their count and serves (a room on the configured server that
+    cannot be retired still fails startup). `kymessages forget-call-server -url <URL> [-confirm]`
+    drops a server shut down for good: it counts first, refuses the configured server, and is
+    audited (`TestCallRetirementWaitsForTheServerThatIssuedTheRoom`,
+    `TestCallRetirementWithLiveKitOffWaitsUntilTheServerIsForgotten`,
+    `TestForgetCallServerCommand`). Operators: docs/Reverse_Proxy_Networking.md. A crash between
+    a removal and its room's deletion leaves the room reachable until the next start retires it.
   - The call's room name and epoch persist in `call_sessions` (`livekit_room`, `epoch`), but
     single mode holds active calls only in memory and does not rebuild them, and serves one
     instance per database (`single_instance` lease, below). So startup

@@ -26,6 +26,7 @@ import (
 	"github.com/Busnes-app/ky_server_base/internal/backup"
 	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/crypto"
+	"github.com/Busnes-app/ky_server_base/internal/rtc"
 	"github.com/Busnes-app/ky_server_base/internal/store"
 	"golang.org/x/term"
 )
@@ -77,6 +78,12 @@ func main() {
 			return
 		case "restore-attachments":
 			runRestoreAttachments(os.Args[2:])
+			return
+		case "forget-call-server":
+			if err := runForgetCallServer(os.Args[2:], os.Stdout); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
 			return
 		case "healthcheck":
 			if err := healthcheck(); err != nil {
@@ -654,6 +661,65 @@ func runInvalidateGrants(args []string) {
 		log.Fatalf("Invalidating restored grants: %v", err)
 	}
 	fmt.Println("Sessions, challenges, pairings, push subscriptions, guest sessions, active calls and bot tokens invalidated.")
+}
+
+// runForgetCallServer drops what a single-mode install still queues and records for one
+// LiveKit server: rooms whose retirement only that server could confirm (store
+// ForgetCallServer). Only for a server shut down for good, never the configured one.
+func runForgetCallServer(args []string, out io.Writer) error {
+	flags := flag.NewFlagSet("forget-call-server", flag.ContinueOnError)
+	flags.SetOutput(out)
+	server := flags.String("url", "", "the LiveKit server's URL, as KY_LIVEKIT_URL named it")
+	confirm := flags.Bool("confirm", false, "drop them (without it, only count)")
+	flags.Usage = func() {
+		fmt.Fprintf(out, "Usage: kymessages forget-call-server -url <LiveKit URL> [-confirm]\n\n"+
+			"Only for a LiveKit server that is shut down for good. Call rooms on it that a removal\n"+
+			"retired are still queued, and the removed people stay blocked from those calls,\n"+
+			"because only that server can confirm a room is gone. This drops those records: run\n"+
+			"it only once no token for that server can still be used. Without -confirm it only\n"+
+			"shows how many rooms and people it would affect. The change is audited\n"+
+			"(call.server_forgotten).\n\n")
+		flags.PrintDefaults()
+	}
+	if err := flags.Parse(args); err != nil || flags.NArg() > 0 {
+		flags.Usage()
+		return errors.New("invalid arguments")
+	}
+	id := rtc.ServerID(*server)
+	if id == "" {
+		flags.Usage()
+		return errors.New("-url must be the LiveKit server's http(s) or ws(s) URL")
+	}
+	cfg, err := config.LoadForMaintenance()
+	if err != nil {
+		return fmt.Errorf("failed to load configuration: %w", err)
+	}
+	if cfg.Tenancy.IsMultiTenant() {
+		return errors.New("forget-call-server is for single mode: multi mode records no rooms")
+	}
+	if cfg.RTC.LiveKitEnabled() && rtc.ServerID(cfg.RTC.LiveKitURL) == id {
+		return fmt.Errorf("%s is the configured LiveKit server (KY_LIVEKIT_URL): it retires its own rooms", id)
+	}
+	ctx := context.Background()
+	st, err := store.Open(ctx, cfg.Database)
+	if err != nil {
+		return fmt.Errorf("DB error: %w", err)
+	}
+	// With LiveKit off no start stamps rooms an older version recorded without a server: they
+	// count as on the named one, the last one used.
+	n, err := st.Chat().ForgetCallServer(ctx, id, "system:forget-call-server", *confirm, !cfg.RTC.LiveKitEnabled())
+	if err := errors.Join(err, st.Close()); err != nil {
+		return fmt.Errorf("forgetting %s: %w", id, err)
+	}
+	switch {
+	case n.Rooms == 0:
+		fmt.Fprintf(out, "Nothing is queued or recorded for %s.\n", id)
+	case *confirm:
+		fmt.Fprintf(out, "Dropped %d call rooms on %s and their records of %d people.\n", n.Rooms, id, n.People)
+	default:
+		fmt.Fprintf(out, "%d call rooms on %s are queued or recorded, naming %d people. Nothing changed: run again with -confirm to drop them.\n", n.Rooms, id, n.People)
+	}
+	return nil
 }
 
 func runInitAdmin(args []string) {

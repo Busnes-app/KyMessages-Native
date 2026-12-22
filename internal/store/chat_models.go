@@ -364,8 +364,9 @@ type CallLease struct {
 type CallEviction struct{ TenantID, LiveKitRoom, PeerID, UserID string }
 
 // CallIssuedRoom is a single-mode LiveKit room of chat room RoomID's call CallID for which join
-// tokens were handed out (call_issued_rooms).
-type CallIssuedRoom struct{ TenantID, LiveKitRoom, RoomID, CallID string }
+// tokens were handed out (call_issued_rooms), on Server (rtc.ServerID; empty from an older version
+// until a start stamps it).
+type CallIssuedRoom struct{ TenantID, LiveKitRoom, RoomID, CallID, Server string }
 
 // CallSeat binds a human to the verified originating session; guests use their lobby identity.
 type CallSeat struct {

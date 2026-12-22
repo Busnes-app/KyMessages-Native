@@ -3,31 +3,47 @@ package chat
 import (
 	"context"
 	"errors"
+	"log"
+
+	"github.com/Busnes-app/ky_server_base/internal/store"
 )
 
 // SetCleanupLease elects one multi-mode replica to reconcile opaque call cleanup.
 func (m *CallManager) SetCleanupLease(fn func(context.Context) (bool, error)) { m.cleanupLease = fn }
 
 // DrainCleanup keeps failed SFU work durable. Targeted erasure/purge drains its complete
-// queue before acknowledging; the leased shared sweep takes one bounded fair batch.
+// queue before acknowledging; the leased shared sweep takes one bounded fair batch. In single
+// mode a retirement only another LiveKit server can confirm is not done: once the rest is,
+// ErrCallRetirementHeld.
 func (m *CallManager) DrainCleanup(ctx context.Context, tenantID, userID string) error {
-	return m.drainCleanup(ctx, tenantID, userID, tenantID != "" || userID != "")
+	return m.drainCleanup(ctx, tenantID, userID, tenantID != "" || userID != "", false)
 }
 
 // DrainAllCleanup synchronously drains every queued SFU call eviction across all
 // tenants before returning, failing closed if LiveKit is unavailable or any
 // retirement fails. Used during startup so migration-queued rooms are retired
-// before the server begins serving traffic.
+// before the server begins serving traffic. In single mode, rooms only another LiveKit server
+// can retire (LiveKit switched off, or pointed elsewhere) stay queued with a warning instead:
+// startup no longer waits for a server that may never come back, and removals touching those
+// rooms report pending. A room on the configured server that cannot be retired still fails
+// startup.
 func (m *CallManager) DrainAllCleanup(ctx context.Context) error {
-	return m.drainCleanup(ctx, "", "", true)
+	return m.drainCleanup(ctx, "", "", true, true)
 }
 
-func (m *CallManager) drainCleanup(ctx context.Context, tenantID, userID string, drainAll bool) error {
+func (m *CallManager) drainCleanup(ctx context.Context, tenantID, userID string, drainAll, startup bool) error {
 	if m.chatStore == nil {
 		return nil
 	}
 	for {
-		pending, err := m.chatStore.PendingCallEvictions(ctx, tenantID, userID, 200)
+		var pending []store.CallEviction
+		var held int
+		var err error
+		if m.routing != nil {
+			pending, err = m.chatStore.PendingCallEvictions(ctx, tenantID, userID, 200)
+		} else {
+			pending, held, err = m.chatStore.PendingCallEvictionsOn(ctx, m.sfuServer(), tenantID, userID, 200)
+		}
 		if err != nil {
 			return err
 		}
@@ -35,10 +51,17 @@ func (m *CallManager) drainCleanup(ctx context.Context, tenantID, userID string,
 			if m.routing != nil {
 				return m.chatStore.ClearPendingBlobDeletes(ctx, nil)
 			}
+			if held == 0 {
+				return nil
+			}
+			if !startup {
+				return ErrCallRetirementHeld
+			}
+			log.Printf("[CALL] WARNING: %d queued call room retirements wait for the LiveKit server that issued them (KY_LIVEKIT_URL is unset or names another server); removals from those calls report pending until it is configured again or `kymessages forget-call-server` drops a server shut down for good", held)
 			return nil
 		}
 		if m.livekit == nil {
-			return ErrSFUUnavailable
+			return ErrSFUUnavailable // multi mode: single mode without LiveKit has no work, only held rows
 		}
 		var failed []error
 		for _, e := range pending {

@@ -189,9 +189,10 @@ func (c *chatStore) eraseActorTx(ctx context.Context, tx *sql.Tx, tenantID, user
 		return nil, err
 	}
 	// Rooms the actor was handed a token for stay queued for retirement; the record naming them
-	// goes now.
-	if _, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id)
- SELECT DISTINCT tenant_id,livekit_room,'','' FROM call_issued_rooms WHERE tenant_id=? AND user_id=? ON CONFLICT DO NOTHING`), tenantID, userID); err != nil {
+	// goes now, so the queued room keeps its server.
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id,sfu_server)
+ SELECT tenant_id,livekit_room,'','',MAX(sfu_server) FROM call_issued_rooms WHERE tenant_id=? AND user_id=? GROUP BY tenant_id,livekit_room
+ ON CONFLICT (tenant_id,livekit_room,peer_id) DO UPDATE SET sfu_server=excluded.sfu_server WHERE pending_call_evictions.sfu_server=''`), tenantID, userID); err != nil {
 		return nil, err
 	}
 	if _, err := tx.ExecContext(ctx, c.store.rebind(`DELETE FROM call_issued_rooms WHERE tenant_id=? AND user_id=?`), tenantID, userID); err != nil {

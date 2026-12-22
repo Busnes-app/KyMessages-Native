@@ -1801,9 +1801,16 @@ func TestStartupDrainsMeetingGuestEvictions(t *testing.T) {
 			}
 		}
 
-		// Non-empty queue with no LiveKit configured must fail closed.
-		if err := noLK.StartupDrainCallEvictions(ctx); !errors.Is(err, chat.ErrSFUUnavailable) {
-			t.Fatalf("pending queue without LiveKit = %v, want ErrSFUUnavailable", err)
+		// Without LiveKit no server can confirm them: startup goes on (with a warning) and every
+		// room stays queued for the server that can, as the drains after it report pending.
+		if err := noLK.StartupDrainCallEvictions(ctx); err != nil {
+			t.Fatalf("pending queue without LiveKit = %v, want startup to go on", err)
+		}
+		if pending, err := st.Chat().PendingCallEvictions(ctx, "", "", 200); err != nil || len(pending) != 200 {
+			t.Fatalf("queue after a start without LiveKit: %d %v", len(pending), err)
+		}
+		if err := api.CallsForTest(noLK).DrainCleanup(ctx, store.DefaultTenantID, ""); !errors.Is(err, chat.ErrCallRetirementHeld) {
+			t.Fatalf("org drain without LiveKit = %v, want ErrCallRetirementHeld", err)
 		}
 
 		var mu sync.Mutex

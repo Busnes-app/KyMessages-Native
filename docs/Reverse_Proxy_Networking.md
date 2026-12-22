@@ -144,6 +144,28 @@ KyMessages supports two calling modes with zero extra subdomains required for ba
      as `cloudflared` cannot carry WebRTC UDP media; restrictive client firewalls require an
      external TURN/TLS relay on TCP 443 / UDP 3478 with a DNS-only hostname and trusted
      certificate.
+   - **Changing or removing the LiveKit server (single instance).** Each call room is recorded
+     with the server that issued it, and only that server can confirm the room is gone. Removing
+     someone from a call deletes its room, so their saved join token stops working. Plan the
+     change:
+     1. Upgrade KyMessages first, with `KY_LIVEKIT_URL` unchanged, and start it once. That start
+        records the server for rooms the older version issued. An upgrade that changes the URL in
+        the same step records the new server for them by mistake.
+     2. End the calls on the old server before switching: leave them or wait until nobody is in
+        one.
+     3. Change or remove `KY_LIVEKIT_URL` and restart. Rooms the old server still holds stay
+        queued, and the server starts with a warning that counts them. Until they are retired,
+        removing someone from one of those calls answers 503 `call_retirement_pending` (the
+        person is removed, but their old token may still work), and the removed person cannot
+        join that room's calls again.
+     4. To retire those rooms, point `KY_LIVEKIT_URL` at the old server again for one start. If
+        that server is shut down for good, run `kymessages forget-call-server -url <old URL>`
+        instead. It shows how many rooms and people it affects. Run it again with `-confirm` to
+        drop the queued rooms, which is recorded in the audit log (`call.server_forgotten`).
+        Only do this for a server that can no longer accept any token.
+   - **A crash between a removal and its room's deletion** leaves the old room reachable until
+     KyMessages starts again: the removal is already queued, and every start retires queued rooms
+     on the configured server before it serves.
 
 ## Outbound Web Push connectivity
 

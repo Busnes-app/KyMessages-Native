@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"github.com/Busnes-app/ky_server_base/internal/blobs"
+	"github.com/Busnes-app/ky_server_base/internal/chat"
 	"github.com/Busnes-app/ky_server_base/internal/push"
 	"time"
 
@@ -122,3 +123,6 @@ func TenantCellResolverForTest(st store.Store) blobs.CellFunc { return tenantCel
 
 // SetBlobEraseLimitForTest shortens the queued-delete sweep's per-object deadline.
 func SetBlobEraseLimitForTest(s *Server, d time.Duration) { s.blobEraseLimit = d }
+
+// CallsForTest is the server's call manager.
+func CallsForTest(s *Server) *chat.CallManager { return s.calls }
