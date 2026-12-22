@@ -287,7 +287,7 @@ jobs:
       - name: brand gallery, Ky and Krotri
         working-directory: web
         run: |
-          npx --no-install playwright install --with-deps chromium
+          ../scripts/playwright-install.sh chromium
           node browser/gallery.mjs ky "$RUNNER_TEMP/brand-gallery"
           node browser/gallery.mjs krotri "$RUNNER_TEMP/brand-gallery"
 
@@ -433,7 +433,7 @@ jobs:
           key: playwright-all-${{ runner.os }}-${{ hashFiles('web/package-lock.json') }}
           restore-keys: |
             playwright-chromium-${{ runner.os }}-${{ hashFiles('web/package-lock.json') }}
-      - run: npx playwright install --with-deps chromium firefox
+      - run: ../scripts/playwright-install.sh chromium firefox
         working-directory: web
       # calls.spec.mjs's E2EE SFU call: a real LiveKit with browser/server.mjs's fixture key.
       - name: LiveKit SFU
