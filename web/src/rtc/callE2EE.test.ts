@@ -492,6 +492,191 @@ describe('CallKeys', () => {
   });
 });
 
+describe('CallKeys install', () => {
+  const bobKey = (generation: number, gone: string[] = []) => ({ v: 1, t: 'key', sealed: JSON.stringify({ from: 'DEV_BOB_01',
+    key: { room_id: 'r1', call_id: 'call_1', generation, key: btoa(String.fromCharCode(generation).repeat(32)), gone } }) });
+
+  async function withBob() {
+    const a = participant('DEV_ALICE_1');
+    await a.keys.start();
+    await a.keys.setMembers(new Map([['p_bob', 'u_bob'], ['p_carol', 'u_carol']]));
+    await a.keys.onSignal('p_bob', { v: 1, t: 'device', device_id: 'DEV_BOB_01', caps: ['rot2'] });
+    a.wire.length = 0;
+    const install = a.frames.setPeerKey.bind(a.frames);
+    const acks = () => a.wire.filter((w) => w.peer === 'p_bob' && w.data.t === 'ack').map((w) => w.data.generation);
+    return { ...a, install, acks };
+  }
+
+  it('installs a key sent again after its first install failed, and acks it only then', async () => {
+    const a = await withBob();
+    a.frames.setPeerKey = vi.fn(a.install).mockRejectedValueOnce(new Error('sink gone'));
+    await expect(a.keys.onSignal('p_bob', bobKey(1))).rejects.toThrow('sink gone');
+    expect(a.acks()).toEqual([]);
+    // Bob resends the unacked key: this time it is installed, and acked.
+    await a.keys.onSignal('p_bob', bobKey(1));
+    expect(a.frames.peers.get('p_bob')).toEqual([1]);
+    expect(a.acks()).toEqual([1]);
+  });
+
+  it('installs a key once while it is being installed, and never counts one whose peer was dropped meanwhile', async () => {
+    const a = await withBob();
+    const held: (() => void)[] = [];
+    const setPeerKey = vi.fn((peer: string, index: number) => new Promise<void>((r) => held.push(r)).then(() => a.install(peer, index)));
+    a.frames.setPeerKey = setPeerKey;
+    const first = a.keys.onSignal('p_bob', bobKey(1));
+    await vi.waitFor(() => expect(held).toHaveLength(1));
+    // The same key again while the first install is in flight: no second install, no early ack.
+    await a.keys.onSignal('p_bob', bobKey(1));
+    expect(setPeerKey).toHaveBeenCalledTimes(1);
+    expect(a.acks()).toEqual([]);
+    held[0]();
+    await first;
+    expect(a.acks()).toEqual([1]);
+
+    // Carol leaves while bob's next key is being installed: bob's keys are dropped, so that
+    // install neither counts nor is acked, and bob is asked for a key naming carol.
+    const second = a.keys.onSignal('p_bob', bobKey(17));
+    await vi.waitFor(() => expect(held).toHaveLength(2));
+    await a.keys.setMembers(new Map([['p_bob', 'u_bob']]));
+    held[1]();
+    await second;
+    expect(a.acks()).toEqual([1]);
+    expect(a.wire.filter((w) => w.peer === 'p_bob' && w.data.t === 'ask').map((w) => w.data.gone)).toEqual([['p_carol']]);
+    // Once it names carol, the same key installs again and is acked.
+    a.frames.setPeerKey = vi.fn(a.install);
+    await a.keys.onSignal('p_bob', bobKey(17, ['p_carol']));
+    expect(a.frames.setPeerKey).toHaveBeenCalledWith('p_bob', 17, expect.any(Uint8Array));
+    expect(a.acks()).toEqual([1, 17]);
+  });
+});
+
+describe('CallKeys install, review round 1', () => {
+  const bobKey = (generation: number, gone: string[] = []) => ({ v: 1, t: 'key', sealed: JSON.stringify({ from: 'DEV_BOB_01',
+    key: { room_id: 'r1', call_id: 'call_1', generation, key: btoa(String.fromCharCode(generation).repeat(32)), gone } }) });
+  const hello = { v: 1, t: 'device', device_id: 'DEV_BOB_01', caps: ['rot2'] };
+
+  async function withBob(opts: ConstructorParameters<typeof CallKeys>[6] = {}) {
+    const { crypto } = fakeCrypto('DEV_ALICE_1', TRUSTED);
+    const frames = fakeFrames();
+    const wire: { peer: string; data: Record<string, unknown> }[] = [];
+    const errors: unknown[] = [];
+    const keys = new CallKeys('call_1', 'r1', crypto, frames, (peer, data) => wire.push({ peer, data }), (e) => errors.push(e), opts);
+    await keys.start();
+    await keys.setMembers(new Map([['p_bob', 'u_bob'], ['p_carol', 'u_carol']]));
+    await keys.onSignal('p_bob', hello);
+    wire.length = 0;
+    const install = frames.setPeerKey.bind(frames);
+    const acks = () => wire.filter((w) => w.peer === 'p_bob' && w.data.t === 'ack').map((w) => w.data.generation);
+    return { keys, frames, crypto, errors, install, acks };
+  }
+
+  it('never takes a key opened for a seat its peer left meanwhile, even back as the same user', async () => {
+    const a = await withBob();
+    let opened!: (k: CallKey) => void;
+    vi.mocked(a.crypto.open).mockImplementationOnce(() => new Promise((r) => (opened = r)));
+    const pending = a.keys.onSignal('p_bob', bobKey(1));
+    await a.keys.setMembers(new Map([['p_carol', 'u_carol']]));
+    await a.keys.setMembers(new Map([['p_bob', 'u_bob'], ['p_carol', 'u_carol']]));
+    opened({ room_id: 'r1', call_id: 'call_1', generation: 1, key: btoa(String.fromCharCode(1).repeat(32)), gone: [] });
+    await pending;
+    expect(a.frames.peers.has('p_bob')).toBe(false);
+  });
+
+  it('reports a failed install a roster change started, after cutting before any await', async () => {
+    const a = await withBob();
+    // Bob's key already names carol, so carol leaving reinstalls it at once.
+    await a.keys.onSignal('p_bob', bobKey(1, ['p_carol']));
+    expect(a.acks()).toEqual([1]);
+    a.frames.setPeerKey = vi.fn().mockRejectedValue(new Error('sink gone'));
+    const done = a.keys.setMembers(new Map([['p_bob', 'u_bob']]));
+    expect(a.frames.suspends).toBe(1);
+    await done;
+    await vi.waitFor(() => expect(a.errors.map(String)).toEqual(['Error: sink gone']));
+  });
+
+  it('retries a failed install once when the key came again during it, and only once', async () => {
+    const a = await withBob();
+    let fail!: (e: Error) => void;
+    a.frames.setPeerKey = vi.fn(a.install).mockImplementationOnce(() => new Promise<void>((_, r) => (fail = r)));
+    const first = a.keys.onSignal('p_bob', bobKey(1));
+    await vi.waitFor(() => expect(a.frames.setPeerKey).toHaveBeenCalledTimes(1));
+    await a.keys.onSignal('p_bob', bobKey(1));
+    fail(new Error('sink busy'));
+    await first;
+    expect(a.frames.setPeerKey).toHaveBeenCalledTimes(2);
+    expect(a.frames.peers.get('p_bob')).toEqual([1]);
+    expect(a.acks()).toEqual([1]);
+
+    // Failing again, it waits for the next copy instead of looping.
+    const b = await withBob();
+    b.frames.setPeerKey = vi.fn().mockRejectedValue(new Error('sink gone'));
+    let release!: () => void;
+    vi.mocked(b.frames.setPeerKey).mockImplementationOnce(() => new Promise<void>((_, r) => (release = () => r(new Error('sink gone')))));
+    const held = b.keys.onSignal('p_bob', bobKey(1));
+    await vi.waitFor(() => expect(b.frames.setPeerKey).toHaveBeenCalledTimes(1));
+    await b.keys.onSignal('p_bob', bobKey(1));
+    release();
+    await expect(held).rejects.toThrow('sink gone');
+    expect(b.frames.setPeerKey).toHaveBeenCalledTimes(2);
+  });
+
+  // The limit counts time the page ran: a tab suspended or a laptop asleep while the install
+  // was pending does not use it up (a long gap counts as one tick), so a key is not given up on
+  // before the page had a chance to apply it.
+  it('ends the call when an install never settles, counting only time the page ran', async () => {
+    const onFatal = vi.fn();
+    const a = await withBob({ onFatal, limits: { installTimeout: 1000 } });
+    a.frames.setPeerKey = vi.fn(() => new Promise<void>(() => undefined));
+    vi.useFakeTimers();
+    try {
+      // The clock the deadline reads, which a sleep moves without running any timer.
+      let asleep = 0;
+      const clock = Date.now;
+      vi.spyOn(Date, 'now').mockImplementation(() => clock.call(Date) + asleep);
+      const pending = a.keys.onSignal('p_bob', bobKey(1));
+      await vi.advanceTimersByTimeAsync(500);
+      asleep = 60_000; // no timer ran for a minute
+      await vi.advanceTimersByTimeAsync(250);
+      expect(onFatal).not.toHaveBeenCalled(); // 750 ms ran
+      await vi.advanceTimersByTimeAsync(250);
+      expect(onFatal).not.toHaveBeenCalled(); // 1000 ms ran: one more turn for work already due
+      await vi.advanceTimersByTimeAsync(1);
+      await pending;
+      expect(onFatal).toHaveBeenCalledTimes(1);
+      expect(String(onFatal.mock.calls[0][0])).toBe('Error: a call key could not be applied in time');
+      expect(a.acks()).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('stops an install deadline when its peer drops, a newer key replaces it or the call ends', async () => {
+    for (const end of ['drop', 'newer', 'close'] as const) {
+      const onFatal = vi.fn();
+      const a = await withBob({ onFatal, limits: { installTimeout: 1000 } });
+      let installs = 0;
+      a.frames.setPeerKey = vi.fn(() => (++installs === 1 ? new Promise<void>(() => undefined) : Promise.resolve()));
+      vi.useFakeTimers();
+      try {
+        void a.keys.onSignal('p_bob', bobKey(1));
+        await vi.advanceTimersByTimeAsync(250);
+        const ticks = vi.spyOn(globalThis, 'setTimeout');
+        if (end === 'drop') await a.keys.setMembers(new Map([['p_carol', 'u_carol']]));
+        else if (end === 'newer') await a.keys.onSignal('p_bob', bobKey(17));
+        else a.keys.close();
+        await vi.advanceTimersByTimeAsync(5000);
+        // Only the newer key's own install ticks (once, before it settles).
+        expect(ticks.mock.calls.filter(([fn]) => fn.name === 'tick').length, end).toBe(end === 'newer' ? 1 : 0);
+        expect(onFatal, end).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+        vi.restoreAllMocks();
+      }
+    }
+  });
+});
+
 describe('CallFrames', () => {
   it('never installs a key still being derived when sending is suspended or the peer dropped', async () => {
     const posted: { op: string }[] = [];

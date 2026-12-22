@@ -59,9 +59,9 @@ if (mode === 'suite') {
   });
   await new Promise((resolve, reject) => idp.once('error', reject).listen(issuerPort, '127.0.0.1', resolve));
 }
-// Two local accounts (the same rows the empty-database bootstrap makes), so calls.spec.mjs
-// can call between two people. Disposable passwords, replaced by globalSetup.
-for (const [username, password] of [['admin', 'BrowserInitial123!'], ['callee', 'CalleeInitial123!']]) {
+// Three local accounts (the same rows the empty-database bootstrap makes), so calls.spec.mjs
+// can call between two people and have a third join. Disposable passwords, replaced by globalSetup.
+for (const [username, password] of [['admin', 'BrowserInitial123!'], ['callee', 'CalleeInitial123!'], ['third', 'ThirdInitial123!']]) {
   const made = spawnSync(binary, ['init-admin', '-username', username], { cwd: dir, env, input: `${password}\n`, stdio: ['pipe', 'inherit', 'inherit'] });
   if (made.status !== 0) { await rm(dir, { recursive: true, force: true }); process.exit(1); }
 }
