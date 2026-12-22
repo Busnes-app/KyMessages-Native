@@ -33,8 +33,9 @@ func leasedJobs(st store.Store) jobGate {
 // maintenanceLoop deletes expired QR pairings, suite replay IDs and stale end-to-end encryption
 // mail once a minute. done closes between ticks,
 // so shutdown can wait for it before the store closes.
-// In multi mode (shared) it also prunes the shared limits, spent challenges and lobby sessions.
-func maintenanceLoop(ctx context.Context, st store.Store, gate jobGate, shared bool, done chan<- struct{}) {
+// In multi mode (shared) it also prunes the shared limits, spent challenges and lobby sessions;
+// keepIdleGuests (nil: never) says when idle lobby sessions must stay.
+func maintenanceLoop(ctx context.Context, st store.Store, gate jobGate, shared bool, keepIdleGuests func(context.Context) bool, done chan<- struct{}) {
 	defer close(done)
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
@@ -48,7 +49,7 @@ func maintenanceLoop(ctx context.Context, st store.Store, gate jobGate, shared b
 				sweepSuiteReplay(ctx, st)
 				sweepE2EEMailbox(ctx, st)
 				if shared {
-					sweepShared(ctx, st)
+					sweepShared(ctx, st, keepIdleGuests != nil && keepIdleGuests(ctx))
 				}
 			}
 		}
@@ -63,10 +64,10 @@ func sweepPairings(ctx context.Context, st store.Store) {
 	}
 }
 
-func sweepShared(ctx context.Context, st store.Store) {
+func sweepShared(ctx context.Context, st store.Store, keepIdleGuests bool) {
 	run, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if err := st.PruneShared(run); err != nil && ctx.Err() == nil {
+	if err := st.PruneShared(run, keepIdleGuests); err != nil && ctx.Err() == nil {
 		log.Printf("[JOBS] shared limit sweep failed: %v", err)
 	}
 }

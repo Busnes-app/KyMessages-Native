@@ -139,3 +139,18 @@ func TenantCellResolverForTest(st store.Store) blobs.CellFunc { return tenantCel
 
 // SetBlobEraseLimitForTest shortens the queued-delete sweep's per-object deadline.
 func SetBlobEraseLimitForTest(s *Server, d time.Duration) { s.blobEraseLimit = d }
+
+// GuestDisconnectedForTest runs the hub's disconnect handler for a guest's last socket.
+func GuestDisconnectedForTest(s *Server, guestID string, unavailable bool) {
+	s.chatDisconnected(guestID, true, 0, unavailable)
+}
+
+// GuestHeldForTest reports whether the lobby holds guestID.
+func GuestHeldForTest(s *Server, guestID string) bool { return s.lobby.HeldForTest(guestID) }
+
+// AgeGuestsUnservedForTest moves the last failed guest check back by d.
+func AgeGuestsUnservedForTest(s *Server, d time.Duration) {
+	s.freshness.guestsUnservedAt.Add(-int64(d))
+}
+
+const GuestKeepAfterOutageForTest = guestKeepAfterOutage

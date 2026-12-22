@@ -184,6 +184,15 @@ func (l *LobbyManager) armDepartureLocked(guestID string) {
 		if connected {
 			return
 		}
+		// Nobody leaves while the server cannot answer: the guest is held instead (lobby_hold.go).
+		if !l.availableNow() {
+			l.mu.Lock()
+			if _, connected := l.live[guestID]; !connected && l.timers[guestID] == nil {
+				l.holdLocked(guestID)
+			}
+			l.mu.Unlock()
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), sharedLobbyTimeout)
 		defer cancel()
 		rows, err := l.db.DeleteIfUnseen(ctx, guestID, live)

@@ -142,9 +142,11 @@ func TestRevokeTenantRemovesSocketlessCallMembersOnEveryPod(t *testing.T) {
 func TestGuestSocketRevalidatedAgainstItsSession(t *testing.T) {
 	t.Parallel()
 	var live, undecided atomic.Bool
+	left := make(chan bool, 8) // the disconnect handler's unavailable flag, per socket
 	serve := func(ping time.Duration) string {
 		hub := NewHub(&captureBus{})
 		hub.pingInterval = ping
+		hub.SetDisconnectHandler(func(_ string, _ bool, _ int, unavailable bool) { left <- unavailable })
 		hub.SetGuestCheck(func(string) (bool, error) {
 			if undecided.Load() {
 				return false, fmt.Errorf("directory out of date: %w", ErrUnavailable)
@@ -174,6 +176,15 @@ func TestGuestSocketRevalidatedAgainstItsSession(t *testing.T) {
 				}
 				if ce.Code != code || ce.Reason != reason {
 					t.Fatalf("guest socket closed with %d %q, want %d %q", ce.Code, ce.Reason, code, reason)
+				}
+				// The lobby holds a guest closed as unavailable instead of starting its departure.
+				select {
+				case unavailable := <-left:
+					if want := code == websocket.StatusTryAgainLater; unavailable != want {
+						t.Fatalf("disconnect handler unavailable = %v, want %v", unavailable, want)
+					}
+				case <-ctx.Done():
+					t.Fatal("disconnect handler not called")
 				}
 				return
 			}

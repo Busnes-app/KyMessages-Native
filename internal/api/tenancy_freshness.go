@@ -48,6 +48,8 @@ type tenancyFreshness struct {
 	force   atomic.Bool // a local sync succeeded: re-read at the next check
 	mu      sync.Mutex  // one re-read at a time; others use the cached reading
 	ahead   atomic.Bool // a sync time ahead of the database clock was logged
+
+	guestsUnservedAt atomic.Int64 // unix nanos of the last guestsServed that failed (guest_hold.go)
 }
 
 // EnforceTenancyFreshness turns the serving-time freshness limit on (multi mode; single mode is

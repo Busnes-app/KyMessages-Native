@@ -159,7 +159,16 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   `isMeetingGuestsAllowed` answers `errTenancyStale` as well, which the guest check
   (`LobbyManager.GuestCheck`) passes on as undecided: guest sockets close the same way and the
   guest session stays (`TestGuestSocketRevalidatedAgainstItsSession`,
-  `TestGuestCheckFollowsOrgStatus`); `GET /readyz` answers 503 `{"status":"tenancy_stale"}`, else 200. The age
+  `TestGuestCheckFollowsOrgStatus`). No guest departs while guests cannot be answered
+  (`guest_hold.go`, `chat/lobby_hold.go`; `guestsServed`: directory fresh and database answering,
+  both modes): the hub's disconnect handler gets `unavailable` for a socket closed 1013
+  `unavailable`, and the lobby holds such a guest (`HoldDisconnect`) instead of starting its leave
+  grace; a leave timer that runs out while guests cannot be answered holds the guest too. Held
+  guests are re-checked every quarter grace (multi mode: `Touch`ed, so reads still find them);
+  once guests are answered each gets a full leave grace from then. Removal, a revoked link, a
+  closed meeting or expiry still end a session at once. `KeepIdleGuests` keeps the shared sweep
+  from deleting idle guest sessions while guests cannot be answered and for 2 minutes after
+  (`TestLobbyKeepsGuestsThroughAnOutage`, `TestSharedLobbyKeepsGuestsThroughAnOutage`); `GET /readyz` answers 503 `{"status":"tenancy_stale"}`, else 200. The age
   (`store.TenancySettingAge`, computed on the database) is cached with the local monotonic time
   of the read and grows by monotonic elapsed time; it is re-read at most every 10 s (2 s
   deadline; a failed read keeps aging the cached reading); a successful local `SyncTenancy`

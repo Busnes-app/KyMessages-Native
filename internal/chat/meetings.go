@@ -71,6 +71,11 @@ type LobbyManager struct {
 	timers  map[string]*time.Timer
 	live    map[string]struct{} // guests with a socket on this replica
 	beating bool                // heartbeat goroutine running
+
+	// Guests whose last socket closed because the server could not answer (lobby_hold.go).
+	available func(ctx context.Context) bool
+	held      map[string]struct{}
+	holdTimer *time.Timer
 }
 
 // inviteKey names one invite: its org, meeting and guest key. Orgs share no meeting IDs.
@@ -356,6 +361,7 @@ func (l *LobbyManager) MarkConnected(guestID string) {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	delete(l.held, guestID)
 	if s := l.byGuestID[guestID]; s != nil && s.leaveTimer != nil {
 		s.leaveTimer.Stop()
 		s.leaveTimer = nil
@@ -372,29 +378,39 @@ func (l *LobbyManager) HandleDisconnect(guestID string, remainingConns int) {
 		return
 	}
 	l.mu.Lock()
-	s := l.byGuestID[guestID]
-	if s == nil {
-		l.mu.Unlock()
-		return
+	defer l.mu.Unlock()
+	if s := l.byGuestID[guestID]; s != nil {
+		l.armLeaveLocked(s)
 	}
+}
+
+// armLeaveLocked (single mode) starts s's leave grace: the session ends when it runs out.
+func (l *LobbyManager) armLeaveLocked(s *GuestSession) {
 	if s.leaveTimer != nil {
 		s.leaveTimer.Stop()
 	}
-	grace := l.leaveGrace
-	roomID := s.RoomID
-	meetingID := s.MeetingID
-	displayName := s.DisplayName
-	knockedAt := s.KnockedAt
-	s.leaveTimer = time.AfterFunc(grace, func() {
-		l.expireGuest(guestID, roomID, meetingID, displayName, knockedAt)
+	guestID, roomID, meetingID, displayName, knockedAt := s.GuestID, s.RoomID, s.MeetingID, s.DisplayName, s.KnockedAt
+	var timer *time.Timer
+	timer = l.afterFunc(l.leaveGrace, func() {
+		l.expireGuest(timer, guestID, roomID, meetingID, displayName, knockedAt)
 	})
-	l.mu.Unlock()
+	s.leaveTimer = timer
 }
 
-func (l *LobbyManager) expireGuest(guestID, roomID, meetingID, displayName string, knockedAt int64) {
+func (l *LobbyManager) expireGuest(timer *time.Timer, guestID, roomID, meetingID, displayName string, knockedAt int64) {
+	// Nobody leaves while the server cannot answer: the guest is held instead (lobby_hold.go).
+	if !l.availableNow() {
+		l.mu.Lock()
+		if s := l.byGuestID[guestID]; s != nil && s.leaveTimer == timer {
+			s.leaveTimer = nil
+			l.holdLocked(guestID)
+		}
+		l.mu.Unlock()
+		return
+	}
 	l.mu.Lock()
 	s := l.byGuestID[guestID]
-	if s == nil {
+	if s == nil || s.leaveTimer != timer {
 		l.mu.Unlock()
 		return
 	}

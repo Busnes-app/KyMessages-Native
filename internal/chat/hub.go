@@ -51,8 +51,10 @@ type callTokenBucket struct {
 // CallFrameHandler handles inbound WebRTC signaling and call control frames from WS clients.
 type CallFrameHandler func(ctx context.Context, userID string, isGuest bool, frame ClientFrame)
 
-// DisconnectHandler is invoked whenever a client disconnects, with the user's remaining socket count.
-type DisconnectHandler func(userID string, isGuest bool, remainingConns int)
+// DisconnectHandler is invoked whenever a client disconnects, with the user's remaining socket
+// count; unavailable reports that this socket was closed because the server could not answer
+// (1013 with CloseReasonUnavailable), not because the client left or its access ended.
+type DisconnectHandler func(userID string, isGuest bool, remainingConns int, unavailable bool)
 
 // Hub manages live WebSocket connections on this pod and routes EventBus frames to them.
 type Hub struct {
@@ -1326,7 +1328,10 @@ func (h *Hub) unregister(c *Client) {
 	}
 
 	if hook != nil {
-		hook(c.userID, c.isGuest, remaining)
+		c.closeMu.Lock()
+		unavailable := c.closeCode == websocket.StatusTryAgainLater && c.closeMsg == CloseReasonUnavailable
+		c.closeMu.Unlock()
+		hook(c.userID, c.isGuest, remaining, unavailable)
 	}
 }
 
@@ -2191,6 +2196,7 @@ func (h *Hub) serveClient(ctx context.Context, conn *websocket.Conn, tenantID, u
 	// sweep's kick; registered first, this check or the kick always catches it.
 	if isGuest && h.guestValid != nil {
 		if v := h.checkGuest(userID); v == guestUndecided {
+			c.kick(websocket.StatusTryAgainLater, CloseReasonUnavailable) // recorded for the disconnect handler
 			_ = conn.Close(websocket.StatusTryAgainLater, CloseReasonUnavailable)
 			return
 		} else if v != guestHeld {

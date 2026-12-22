@@ -143,9 +143,18 @@ func TestStaleTenancyClosesSocketsAsUnavailableNotRevoked(t *testing.T) {
 		}
 	}
 	// Meeting guests get the same undecided answer: their sockets close as unavailable and
-	// their sessions stay.
+	// their sessions stay. A guest closed that way is held, not departed, and the shared sweep
+	// keeps idle guest sessions.
 	if ok, err := api.MeetingGuestsAllowedForTest(e.srv, ctx, kept); ok || !errors.Is(err, chat.ErrUnavailable) {
 		t.Fatalf("meeting guest policy while stale: %v %v, want ErrUnavailable", ok, err)
+	}
+	api.GuestDisconnectedForTest(e.srv, "gst_unavailable", true)
+	api.GuestDisconnectedForTest(e.srv, "gst_left", false)
+	if !api.GuestHeldForTest(e.srv, "gst_unavailable") || api.GuestHeldForTest(e.srv, "gst_left") {
+		t.Fatal("only the guest closed as unavailable must be held")
+	}
+	if !e.srv.KeepIdleGuests(ctx) {
+		t.Fatal("the shared sweep would remove idle guest sessions while stale")
 	}
 	api.ReconcileCallsForTest(e.srv, ctx)
 	if inCall() {
@@ -172,6 +181,14 @@ func TestStaleTenancyClosesSocketsAsUnavailableNotRevoked(t *testing.T) {
 	}
 	if _, _, err := dial(keptTok); err != nil {
 		t.Fatalf("the kept org's session did not reconnect after the sync: %v", err)
+	}
+	// Idle guest sessions stay a little longer, so each replica refreshes its held guests first.
+	if !e.srv.KeepIdleGuests(ctx) {
+		t.Fatal("idle guest sessions swept right after the recovery")
+	}
+	api.AgeGuestsUnservedForTest(e.srv, api.GuestKeepAfterOutageForTest)
+	if e.srv.KeepIdleGuests(ctx) {
+		t.Fatal("idle guest sessions kept after the recovery period")
 	}
 	if r := joinCall(); r.Code != http.StatusOK || !inCall() {
 		t.Fatalf("call join after the sync: %d %s", r.Code, r.Body)
