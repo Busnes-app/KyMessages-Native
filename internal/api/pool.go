@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/config"
@@ -99,67 +100,90 @@ func (s *Server) lockPoolReport(ctx context.Context, name, holder string, wait b
 // reportPool is the periodic reporter: contended orgs retry on a later tick without
 // holding up other orgs or later batches. A single upload may wait for its own exchange.
 func (s *Server) reportPool(ctx context.Context, usages []store.PoolUsage) error {
-	var blocked []error
-	for len(usages) > 0 {
+	// Batches are independent (their own leases and time limit): one that fails does not hold
+	// up the orgs of the next, until the run itself is out of time.
+	var failed []error
+	for len(usages) > 0 && ctx.Err() == nil {
 		batch := usages[:min(len(usages), poolReportBatch)]
 		usages = usages[len(batch):]
 		if err := s.reportPoolBatch(ctx, batch, false); err != nil {
-			if !errors.Is(err, store.ErrPoolUnavailable) {
-				return err
-			}
-			blocked = append(blocked, err)
+			failed = append(failed, err)
 		}
 	}
-	return errors.Join(blocked...)
+	if len(usages) > 0 {
+		failed = append(failed, ctx.Err())
+	}
+	return errors.Join(failed...)
 }
 
+// reportPoolBatch reports one batch in a fixed number of database round trips, however many
+// orgs it holds: one statement takes every org's lease, one transaction numbers every report,
+// one request goes to KyIdentity, one statement stores the grants and one releases the leases.
+// With wait (one org's upload), a lease another exchange holds is waited for.
 func (s *Server) reportPoolBatch(ctx context.Context, batch []store.PoolUsage, wait bool) error {
 	ctx, cancel := context.WithTimeout(ctx, poolSyncTimeout)
 	defer cancel()
 	holder := uuid.NewString()
-	var held []string
+	names := make([]string, len(batch))
+	for i, u := range batch {
+		names[i] = "pool-report:" + u.TenantID
+	}
+	held, err := s.store.AcquireLeases(ctx, names, holder, 2*poolSyncTimeout)
 	defer func() {
 		releaseCtx, releaseCancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 		defer releaseCancel()
-		for _, name := range held {
-			if err := s.store.ReleaseLease(releaseCtx, name, holder); err != nil {
-				log.Printf("[POOL] report lease release failed (expires automatically): %v", err)
-			}
+		if err := s.store.ReleaseLeases(releaseCtx, held, holder); err != nil {
+			log.Printf("[POOL] report lease release failed (expires automatically): %v", err)
 		}
 	}()
-	chat := s.store.Chat()
-	reports := make([]poolReport, 0, len(batch))
-	used := make(map[string]int64, len(batch))
+	if err != nil {
+		return err
+	}
 	var blocked []error
-	for _, u := range batch {
-		name := "pool-report:" + u.TenantID
-		if err := s.lockPoolReport(ctx, name, holder, wait); err != nil {
-			if errors.Is(err, store.ErrPoolUnavailable) {
-				blocked = append(blocked, err)
+	if len(held) < len(names) {
+		taken := make(map[string]bool, len(held))
+		for _, name := range held {
+			taken[name] = true
+		}
+		for _, name := range names {
+			if taken[name] {
 				continue
 			}
-			return err
+			if !wait {
+				blocked = append(blocked, store.ErrPoolUnavailable)
+				continue
+			}
+			if err := s.lockPoolReport(ctx, name, holder, true); err != nil {
+				return err
+			}
+			held = append(held, name)
 		}
-		held = append(held, name)
-		seq, now, err := chat.NextPoolReport(ctx, u.TenantID)
-		if errors.Is(err, store.ErrPoolUnavailable) {
-			blocked = append(blocked, err)
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		reports = append(reports, poolReport{OrgID: u.TenantID, UsedBytes: now, Seq: seq, WantBytes: poolWantBytes})
-		used[u.TenantID] = now
 	}
-	if len(reports) == 0 {
+	tenants := make([]string, len(held))
+	for i, name := range held {
+		tenants[i] = strings.TrimPrefix(name, "pool-report:")
+	}
+	chat := s.store.Chat()
+	numbered, fenced, err := chat.NextPoolReports(ctx, tenants)
+	if err != nil {
+		return err
+	}
+	for range fenced {
+		blocked = append(blocked, store.ErrPoolUnavailable)
+	}
+	if len(numbered) == 0 {
 		return errors.Join(blocked...)
+	}
+	reports := make([]poolReport, len(numbered))
+	for i, n := range numbered {
+		reports[i] = poolReport{OrgID: n.TenantID, UsedBytes: n.Used, Seq: n.Seq, WantBytes: poolWantBytes}
 	}
 	sentAt := time.Now() // KyIdentity requires the grant's lifetime to start here.
 	results, err := s.postPoolReports(ctx, reports)
 	if err != nil {
 		return err
 	}
+	var grants []store.PoolGrant
 	for _, rep := range reports {
 		r, ok := results[rep.OrgID]
 		if !ok {
@@ -171,19 +195,23 @@ func (s *Server) reportPoolBatch(ctx context.Context, batch []store.PoolUsage, w
 			if r.Seq != rep.Seq || r.CeilingBytes < 0 || ttl <= 0 || ttl > maxPoolTTL {
 				continue // not an answer to this report
 			}
-			err = chat.SetPoolGrant(ctx, rep.OrgID, rep.Seq, used[rep.OrgID], r.CeilingBytes, sentAt.Add(ttl).UnixMilli())
+			grants = append(grants, store.PoolGrant{TenantID: rep.OrgID, Seq: rep.Seq, ReportedBytes: rep.UsedBytes, CeilingBytes: r.CeilingBytes, ExpiresAtMs: sentAt.Add(ttl).UnixMilli()})
 		case "stale":
 			// A newer writer or restored database needs explicit operator reconciliation.
-			// Never jump past that writer automatically or keep a restored grant usable.
-			err = chat.RecordStalePoolReport(ctx, rep.OrgID, rep.Seq, r.Seq)
+			// Never jump past that writer automatically or keep a restored grant usable. If that
+			// fence cannot be written the error is reported, after the other orgs' grants are kept.
+			if err := chat.RecordStalePoolReport(ctx, rep.OrgID, rep.Seq, r.Seq); err != nil {
+				blocked = append(blocked, err)
+				continue
+			}
 			log.Printf("[POOL] ALERT: report sequence requires offline operator reconciliation")
 		case "unknown_org":
 			// Not a pool member KyIdentity knows: nothing may be added until it is.
-			err = chat.SetPoolGrant(ctx, rep.OrgID, rep.Seq, used[rep.OrgID], 0, sentAt.Add(15*time.Minute).UnixMilli())
+			grants = append(grants, store.PoolGrant{TenantID: rep.OrgID, Seq: rep.Seq, ReportedBytes: rep.UsedBytes, ExpiresAtMs: sentAt.Add(15 * time.Minute).UnixMilli()})
 		}
-		if err != nil {
-			return err
-		}
+	}
+	if err := chat.SetPoolGrants(ctx, grants); err != nil {
+		return err
 	}
 	return errors.Join(blocked...)
 }

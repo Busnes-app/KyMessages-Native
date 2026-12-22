@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"log"
 	"time"
 
@@ -197,5 +198,36 @@ func leasedLoop(ctx context.Context, job string, every time.Duration, gate jobGa
 			return
 		case <-ticker.C:
 		}
+	}
+}
+
+// dbPoolLoop logs this replica's PostgreSQL connection pool once a minute when callers had to
+// wait for a connection in that minute: counts and times only, never a query or user data. A
+// stall then shows whether the pool was full (store.openPGPool).
+func dbPoolLoop(ctx context.Context, st store.Store, done chan<- struct{}) {
+	defer close(done)
+	pool, ok := st.(interface{ PoolStats() (sql.DBStats, bool) })
+	if !ok {
+		return
+	}
+	last, ok := pool.PoolStats()
+	if !ok {
+		return
+	}
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		s, _ := pool.PoolStats()
+		if s.WaitCount > last.WaitCount {
+			log.Printf("[DB] connection pool: %d open (%d in use, %d idle, limit %d); %d waits for a connection took %s in the last minute; closed %d over the idle limit, %d past their lifetime",
+				s.OpenConnections, s.InUse, s.Idle, s.MaxOpenConnections, s.WaitCount-last.WaitCount, (s.WaitDuration - last.WaitDuration).Round(time.Millisecond),
+				s.MaxIdleClosed-last.MaxIdleClosed, s.MaxLifetimeClosed-last.MaxLifetimeClosed)
+		}
+		last = s
 	}
 }
