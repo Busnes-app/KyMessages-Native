@@ -27,7 +27,14 @@ func TestServerIDNormalizes(t *testing.T) {
 		"https://bücher.example":                   "https://xn--bcher-kva.example",
 		"https://xn--bcher-kva.example/":           "https://xn--bcher-kva.example",
 		"https://BÜCHER.example.":                  "https://xn--bcher-kva.example",
+		"ws://my_livekit:7880":                     "http://my_livekit:7880",
+		"WS://My_LiveKit.:7880/rtc":                "http://my_livekit:7880",
+		"wss://my_livekit:443":                     "https://my_livekit",
+		"ws://10.0.0.5:7880":                       "http://10.0.0.5:7880",
+		"ws://[FD00::1]:7880":                      "http://[fd00::1]:7880",
+		"wss://Müller.example":                     "https://xn--mller-kva.example",
 		"":                                         "",
+		"ws://.:7880":                              "",
 		"livekit.example.com":                      "",
 		"ftp://livekit.example.com":                "",
 	} {
@@ -36,6 +43,9 @@ func TestServerIDNormalizes(t *testing.T) {
 		}
 	}
 	if a, b := NewClient("wss://LIVEKIT.example.com/", "k", "s").ServerID(), ServerID("https://livekit.example.com:443"); a != b || a == "" {
+		t.Fatalf("client %q, url %q", a, b)
+	}
+	if a, b := NewClient("ws://my_livekit:7880", "k", "s").ServerID(), ServerID("http://MY_LIVEKIT:7880/"); a != b || a == "" {
 		t.Fatalf("client %q, url %q", a, b)
 	}
 }

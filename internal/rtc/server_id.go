@@ -11,7 +11,7 @@ import (
 // ServerID names a LiveKit server the same way however its URL is written, so a room's record
 // can say which server it is on: its origin. ws and http are one scheme, wss and https another,
 // the host is in its lower-case ASCII form (an internationalised name as punycode, without a
-// trailing dot), a default port is dropped, and so are any path, credentials, query or fragment
+// trailing dot; a name IDNA refuses, like my_livekit, as written), a default port is dropped, and so are any path, credentials, query or fragment
 // (config keeps only the origin of KY_LIVEKIT_URL too). "" for a URL that names no server.
 func ServerID(raw string) string {
 	u, err := url.Parse(strings.TrimSpace(raw))
@@ -20,7 +20,13 @@ func ServerID(raw string) string {
 	}
 	name := u.Hostname()
 	if !strings.Contains(name, ":") { // not an IPv6 literal
-		if name, err = idna.Lookup.ToASCII(strings.TrimSuffix(name, ".")); err != nil || name == "" {
+		name = strings.TrimSuffix(name, ".")
+		// A name IDNA lookup refuses, such as a Compose service name with an underscore, still
+		// names one server: it is kept as written, lower-cased below.
+		if ascii, err := idna.Lookup.ToASCII(name); err == nil && ascii != "" {
+			name = ascii
+		}
+		if name == "" {
 			return ""
 		}
 	}
