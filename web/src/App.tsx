@@ -183,11 +183,25 @@ export const App: React.FC = () => {
       // The device's keys go before the session does; its local store goes either way below.
       retirement = retireDevice();
       const retired = await retirement.wait;
-      const res = await secureFetch('/api/auth/logout', {
+      const logout = () => secureFetch('/api/auth/logout', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ push_endpoint: pushEndpoint }),
       });
+      let res = await logout();
+      if (res.status === 403) {
+        // A lost CSRF cookie refuses every write. /api/auth/me issues a new one to a live
+        // session: retry once. A session already gone means signed out.
+        const me = await fetch('/api/auth/me');
+        const state: unknown = me.ok ? await me.json() : null;
+        if (typeof state === 'object' && state !== null && 'authenticated' in state && state.authenticated === false) {
+          signedInRef.current = false;
+          announceSignOut();
+          await leave('', retired ? forgetCryptoStore : abandonDevice);
+          return;
+        }
+        if (me.ok) res = await logout();
+      }
       if (!res.ok) throw new Error(await errorMessage(res, 'Sign-out failed'));
       if (pushEndpoint) void unsubscribeBrowserPush();
       signedInRef.current = false;

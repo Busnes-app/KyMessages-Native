@@ -271,3 +271,93 @@ func TestSignOutThatCannotDeleteTheSessionIsNotDone(t *testing.T) {
 		t.Fatalf("session after the retried sign-out = %d, want 401", rec.Code)
 	}
 }
+
+// A browser that lost its CSRF cookie is not stuck on a sign-out the CSRF check refuses: its
+// cookie session gets a new CSRF cookie from /api/auth/me, and the retried sign-out goes
+// through. Sign-out itself is never exempt from the check.
+func TestLostCSRFCookieDoesNotTrapSignOut(t *testing.T) {
+	t.Parallel()
+	srv, st, _ := setupTestServer(t)
+	_, tok := createChatTestUser(t, st, "usr_csrf_lost", "csrflost", "user")
+	session := &http.Cookie{Name: auth.SessionCookieName, Value: tok}
+	logout := func(csrf string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/logout", strings.NewReader(`{}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.AddCookie(session)
+		if csrf != "" {
+			req.AddCookie(&http.Cookie{Name: auth.CSRFCookieName, Value: csrf})
+			req.Header.Set("X-CSRF-Token", csrf)
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := logout(""); rec.Code != http.StatusForbidden {
+		t.Fatalf("sign-out without a CSRF cookie = %d, want 403 (never exempt)", rec.Code)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+	req.AddCookie(session)
+	me := httptest.NewRecorder()
+	srv.ServeHTTP(me, req)
+	var csrf string
+	for _, c := range me.Result().Cookies() {
+		if c.Name == auth.CSRFCookieName && c.Value != "" {
+			csrf = c.Value
+		}
+	}
+	if me.Code != http.StatusOK || csrf == "" {
+		t.Fatalf("/api/auth/me = %d with cookies %v, want a new CSRF cookie", me.Code, me.Result().Cookies())
+	}
+	if rec := logout(csrf); rec.Code != http.StatusOK {
+		t.Fatalf("retried sign-out = %d %s", rec.Code, rec.Body)
+	}
+	if rec := doBearerJSON(t, srv, http.MethodGet, "/api/v1/rooms", tok, nil, nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("session after sign-out = %d", rec.Code)
+	}
+	// A request with its CSRF cookie gets no new one.
+	_, tok2 := createChatTestUser(t, st, "usr_csrf_kept", "csrfkept", "user")
+	req = httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+	req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: tok2})
+	req.AddCookie(&http.Cookie{Name: auth.CSRFCookieName, Value: "kept"})
+	me = httptest.NewRecorder()
+	srv.ServeHTTP(me, req)
+	if len(me.Result().Cookies()) != 0 {
+		t.Fatalf("CSRF cookie replaced although present: %v", me.Result().Cookies())
+	}
+}
+
+// A sign-out carrying a bearer token and a session cookie ends both sessions before it clears
+// the cookies or reports success; if one cannot be deleted, neither is reported done.
+func TestSignOutEndsBearerAndCookieSessions(t *testing.T) {
+	t.Parallel()
+	_, st, cfg := setupTestServer(t)
+	down, revokeDown := &atomic.Bool{}, &atomic.Bool{}
+	srv := api.NewServer(cfg, outageStore{Store: st, down: down, revokeDown: revokeDown})
+	t.Cleanup(srv.Close)
+	_, bearer := createChatTestUser(t, st, "usr_both_bearer", "bothbearer", "user")
+	_, cookie := createChatTestUser(t, st, "usr_both_cookie", "bothcookie", "user")
+	logout := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/logout", strings.NewReader(`{}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: cookie})
+		req.AddCookie(&http.Cookie{Name: auth.CSRFCookieName, Value: "csrf-both"})
+		req.Header.Set("X-CSRF-Token", "csrf-both")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+	revokeDown.Store(true)
+	if rec := logout(); rec.Code != http.StatusServiceUnavailable || len(rec.Result().Cookies()) != 0 {
+		t.Fatalf("sign-out with deletes failing = %d, cookies %v", rec.Code, rec.Result().Cookies())
+	}
+	revokeDown.Store(false)
+	if rec := logout(); rec.Code != http.StatusOK {
+		t.Fatalf("sign-out = %d %s", rec.Code, rec.Body)
+	}
+	for name, tok := range map[string]string{"bearer": bearer, "cookie": cookie} {
+		if rec := doBearerJSON(t, srv, http.MethodGet, "/api/v1/rooms", tok, nil, nil); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("%s session after sign-out = %d, want 401", name, rec.Code)
+		}
+	}
+}

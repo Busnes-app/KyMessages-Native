@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -519,27 +520,50 @@ func (sm *SessionManager) ValidateCSRF(r *http.Request) bool {
 	return len(header) == len(cookie.Value) && subtle.ConstantTimeCompare([]byte(header), []byte(cookie.Value)) == 1
 }
 
-// RevokeSession deletes the active session and clears the browser cookies.
+// RevokeSession deletes the request's sessions and then clears the browser cookies: the bearer
+// token's and the session cookie's, when a request carries both. A session the store did not
+// delete stays valid, so then the cookies are kept (a retry ends it) and the error is returned.
 func (sm *SessionManager) RevokeSession(ctx context.Context, w http.ResponseWriter, r *http.Request) error {
-	rawToken := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
-		rawToken = ""
+	var tokens []string
+	if bearer, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && bearer != "" {
+		tokens = append(tokens, bearer)
 	}
-	if rawToken == "" {
-		if cookie, err := r.Cookie(CookieName(SessionCookieName, sm.config)); err == nil {
-			rawToken = cookie.Value
-		}
+	if cookie, err := r.Cookie(CookieName(SessionCookieName, sm.config)); err == nil && cookie.Value != "" && !slices.Contains(tokens, cookie.Value) {
+		tokens = append(tokens, cookie.Value)
 	}
-
-	if rawToken != "" {
-		tokenHash := crypto.SHA256Hex([]byte(rawToken))
-		// A session the store did not revoke stays valid: keep the cookies, so a retry ends it.
-		if err := sm.store.Sessions().RevokeSessionToken(ctx, tokenHash); err != nil {
+	for _, raw := range tokens {
+		if err := sm.store.Sessions().RevokeSessionToken(ctx, crypto.SHA256Hex([]byte(raw))); err != nil {
 			return err
 		}
 	}
 	sm.ClearSessionCookies(w)
 	return nil
+}
+
+// EnsureCSRFCookie gives a cookie session whose CSRF cookie is gone (cleared by the browser) a
+// new one, so its writes and its sign-out can go on: they all need it (ValidateCSRF). It lives as
+// long as the session cookie. A request authenticated by a bearer token gets none.
+func (sm *SessionManager) EnsureCSRFCookie(w http.ResponseWriter, r *http.Request, sess *store.Session) {
+	if sess == nil || strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") || !sm.HasSessionCookie(r) {
+		return
+	}
+	if c, err := r.Cookie(CookieName(CSRFCookieName, sm.config)); err == nil && c.Value != "" {
+		return
+	}
+	expires := sess.ExpiresAt
+	if !sess.HardExpiresAt.IsZero() {
+		expires = sess.HardExpiresAt
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     CookieName(CSRFCookieName, sm.config),
+		Value:    crypto.RandomHex(24),
+		Path:     "/",
+		Expires:  expires,
+		HttpOnly: false, // read by JS into the X-CSRF-Token header
+		Secure:   sm.config.CookieSecure,
+		SameSite: http.SameSiteLaxMode,
+		Domain:   sm.config.CookieDomain,
+	})
 }
 
 // ClearSessionCookies expires the session and CSRF cookies, for a session already gone.

@@ -67,6 +67,27 @@ it('stays signed in when sign-out cannot reach the server', async () => {
   expect(screen.getByText('Bob')).toBeTruthy();
 });
 
+it('retries a sign-out refused for a lost CSRF cookie once /api/auth/me has issued a new one', async () => {
+  const logout = vi.fn().mockResolvedValueOnce(json({ error: 'Invalid CSRF token' }, 403)).mockResolvedValueOnce(json({ logged_out: true }));
+  stubServer(logout);
+  render(<App />);
+  fireEvent.click((await screen.findAllByRole('button', { name: 'Sign out' }))[0]);
+  expect(await screen.findByLabelText('Username')).toBeTruthy();
+  expect(logout).toHaveBeenCalledTimes(2);
+});
+
+it('shows sign-in when a refused sign-out finds the session already gone', async () => {
+  let signedIn = true;
+  vi.stubGlobal('WebSocket', class { close() {} send() {} });
+  stubServer(async () => { signedIn = false; return json({ error: 'Invalid CSRF token' }, 403); });
+  const served = vi.mocked(fetch).getMockImplementation()!;
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) =>
+    String(input) === '/api/auth/me' && !signedIn ? json({ authenticated: false }) : served(input, init)));
+  render(<App />);
+  fireEvent.click((await screen.findAllByRole('button', { name: 'Sign out' }))[0]);
+  expect(await screen.findByLabelText('Username')).toBeTruthy();
+});
+
 it('returns to sign-in only after the server confirms sign-out', async () => {
   stubServer(async () => json({ logged_out: true }));
   render(<App />);

@@ -345,6 +345,8 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A browser that lost its CSRF cookie gets a new one here, so a sign-out it retries works.
+	s.sessions.EnsureCSRFCookie(w, r, sess)
 	out := map[string]any{
 		"authenticated": true,
 		"user":          user,
