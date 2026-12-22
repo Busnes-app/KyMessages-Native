@@ -89,8 +89,25 @@ func EffectiveAgentExpiry(a *store.Agent) time.Time {
 }
 
 // SetOrgCheck makes authentication refuse a user or bot whose org is not active (multi mode).
+// fn must answer as the store's org serving check (GetTenant: row found, effective status
+// active, directory ready): a session request uses the answer its own statement read
+// (store.RequestChecks.OrgServing) in its place.
 func (sm *SessionManager) SetOrgCheck(fn func(ctx context.Context, orgID string) (bool, error)) {
 	sm.orgActive = fn
+}
+
+// orgRefusalWith is orgRefusal, answered from checks when the session's statement read the org.
+func (sm *SessionManager) orgRefusalWith(ctx context.Context, u *store.User, checks *store.RequestChecks) error {
+	if sm.orgActive == nil || u.OrgID == "" {
+		return nil
+	}
+	if checks == nil || checks.OrgServing == nil || strings.TrimSpace(u.OrgID) != u.OrgID {
+		return sm.orgRefusal(ctx, u)
+	}
+	if !*checks.OrgServing {
+		return ErrOrgInactive
+	}
+	return nil
 }
 
 // orgRefusal is ErrOrgInactive when u's org stopped serving, or the lookup's error.
@@ -285,6 +302,16 @@ type sessionWithUserGetter interface {
 	GetSessionWithUser(ctx context.Context, tokenHash string) (*store.Session, *store.User, error)
 }
 
+// requestSessionGetter and installerConfigChecker let a session request read its installer and
+// org inputs in the session's own statement (one round trip instead of three).
+type requestSessionGetter interface {
+	GetSessionForRequest(ctx context.Context, tokenHash string, withOrg bool) (*store.Session, *store.User, *store.RequestChecks, error)
+}
+
+type installerConfigChecker interface {
+	InstallerUserAllowedWith(ctx context.Context, u *store.User, raw string, set bool) (bool, error)
+}
+
 // AuthenticateRequest extracts the session token from cookie or Authorization header and returns the user.
 func (sm *SessionManager) AuthenticateRequest(r *http.Request) (*store.User, *store.Session, error) {
 	var rawToken string
@@ -319,8 +346,16 @@ func (sm *SessionManager) AuthenticateRequest(r *http.Request) (*store.User, *st
 	tokenHash := crypto.SHA256Hex([]byte(rawToken))
 	var sess *store.Session
 	var user *store.User
+	var checks *store.RequestChecks
 	var err error
-	if joined, ok := sm.store.Sessions().(sessionWithUserGetter); ok {
+	fast, fastOK := sm.store.Sessions().(requestSessionGetter)
+	installer, installerOK := sm.store.(installerConfigChecker)
+	if fastOK && installerOK {
+		sess, user, checks, err = fast.GetSessionForRequest(r.Context(), tokenHash, sm.orgActive != nil)
+		if err != nil {
+			return nil, nil, err
+		}
+	} else if joined, ok := sm.store.Sessions().(sessionWithUserGetter); ok {
 		sess, user, err = joined.GetSessionWithUser(r.Context(), tokenHash)
 		if err != nil {
 			return nil, nil, err
@@ -335,7 +370,13 @@ func (sm *SessionManager) AuthenticateRequest(r *http.Request) (*store.User, *st
 			return nil, nil, err
 		}
 	}
-	allowed, ownershipErr := sm.store.InstallerUserAllowed(r.Context(), user)
+	var allowed bool
+	var ownershipErr error
+	if checks != nil {
+		allowed, ownershipErr = installer.InstallerUserAllowedWith(r.Context(), user, checks.InstallerConfig, checks.InstallerConfigSet)
+	} else {
+		allowed, ownershipErr = sm.store.InstallerUserAllowed(r.Context(), user)
+	}
 	if ownershipErr != nil {
 		// A lookup that failed is no answer: revoking here would sign people out over an outage.
 		return nil, nil, ownershipErr
@@ -358,7 +399,7 @@ func (sm *SessionManager) AuthenticateRequest(r *http.Request) (*store.User, *st
 	}
 
 	// The session is kept: tenancy sync revokes it, and a lookup error must not sign anyone out.
-	if err := sm.orgRefusal(r.Context(), user); err != nil {
+	if err := sm.orgRefusalWith(r.Context(), user, checks); err != nil {
 		return nil, nil, err
 	}
 
