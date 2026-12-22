@@ -77,3 +77,49 @@ it.each([
   expect(clearKeyring).not.toHaveBeenCalled();
   expect(calls).not.toContain('/api/sso/kyidentity/login');
 });
+
+// An explicit authenticated:false clears the cached key even when /api/settings could not be
+// read; the page then asks again until the settings load, and the sign-in goes on.
+it('clears the keyring key on authenticated:false while /api/settings is unavailable, then retries', async () => {
+  vi.spyOn(Math, 'random').mockReturnValue(0);
+  let settingsDown = true;
+  const calls: string[] = [];
+  vi.stubGlobal('location', Object.assign(new URL(window.location.href), { assign: vi.fn(), replace: vi.fn() }));
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    calls.push(url);
+    if (url === '/api/auth/me') return json({ authenticated: false });
+    if (url === '/api/settings') return settingsDown ? json({ error: 'unavailable', code: 'unavailable' }, 503, { 'Retry-After': '1' }) : json({ app_name: 'KyMessages', chat_url: '', sign_in_mode: 'hosted', keyring });
+    if (url === '/api/sso/kyidentity/login') return json({ error: 'Suite sign-in is unavailable' }, 502);
+    return json({ error: 'not stubbed' }, 404);
+  }));
+  vi.mocked(clearKeyring).mockClear();
+  render(<App />);
+  await waitFor(() => expect(clearKeyring).toHaveBeenCalled());
+  expect(await screen.findByText(/temporarily unavailable/)).toBeTruthy();
+  await waitFor(() => expect(calls.filter((u) => u === '/api/settings').length).toBeGreaterThanOrEqual(2), { timeout: 5000 });
+  expect(calls).not.toContain('/api/sso/kyidentity/login');
+  settingsDown = false;
+  await waitFor(() => expect(screen.queryByText(/temporarily unavailable/)).toBeNull(), { timeout: 10000 });
+  await waitFor(() => expect(calls).toContain('/api/sso/kyidentity/login'));
+});
+
+// A signed-in session whose settings cannot be read waits: the keyring needs them, and nothing
+// is cleared.
+it('waits with authenticated:true while /api/settings is unavailable', async () => {
+  vi.spyOn(Math, 'random').mockReturnValue(0);
+  const calls: string[] = [];
+  vi.stubGlobal('location', Object.assign(new URL(window.location.href), { assign: vi.fn(), replace: vi.fn() }));
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    calls.push(url);
+    if (url === '/api/auth/me') return json({ authenticated: true, user: { id: 'usr_a', username: 'a', role: 'user' } });
+    if (url === '/api/settings') return json({ error: 'unavailable', code: 'unavailable' }, 503, { 'Retry-After': '1' });
+    return json({ error: 'not stubbed' }, 404);
+  }));
+  vi.mocked(clearKeyring).mockClear();
+  render(<App />);
+  expect(await screen.findByText(/temporarily unavailable/)).toBeTruthy();
+  await waitFor(() => expect(calls.filter((u) => u === '/api/settings').length).toBeGreaterThanOrEqual(2), { timeout: 5000 });
+  expect(clearKeyring).not.toHaveBeenCalled();
+});

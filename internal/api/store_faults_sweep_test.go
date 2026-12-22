@@ -15,10 +15,12 @@ import (
 	"github.com/Busnes-app/ky_server_base/internal/crypto"
 	"github.com/Busnes-app/ky_server_base/internal/store"
 	"github.com/Busnes-app/ky_server_base/internal/testdb"
+	"github.com/coder/websocket"
 )
 
 // Every statement the authentication of a request makes is failed in turn (not only the first):
-// none of those failures may answer as signed out or revoked, or end the session, on any path:
+// each failure answers as the fault-free request did or 503 unavailable, never as signed out or
+// revoked or a plain 500, and never ends the session, on any path:
 // cookie and bearer sessions, a bot token, /api/auth/me, the WebSocket upgrade, /api/settings,
 // sign-out, and the live socket's periodic check.
 func TestEveryFailedAuthLookupIsUnavailable(t *testing.T) {
@@ -121,9 +123,10 @@ func TestEveryFailedAuthLookupIsUnavailable(t *testing.T) {
 			faults.arm(n)
 			rec := c.run(tok)
 			faults.disarm()
-			// A failed statement may cost the answer (5xx), never change it into another one.
-			if rec.Code < 500 && answer(rec) != clean {
-				t.Errorf("%s, statement %d of %d failing: %s, want %q or a 5xx", c.name, n, total, answer(rec), clean)
+			// A failed statement may cost the answer (503 unavailable, with Retry-After), never
+			// change it into another one.
+			if got := answer(rec); got != clean && (got != "503 unavailable" || rec.Header().Get("Retry-After") == "") {
+				t.Errorf("%s, statement %d of %d failing: %s, want %q or 503 unavailable with Retry-After", c.name, n, total, got, clean)
 				continue
 			}
 			if !c.live {
@@ -153,6 +156,124 @@ func TestEveryFailedAuthLookupIsUnavailable(t *testing.T) {
 		faults.disarm()
 		if !ok && err == nil {
 			t.Errorf("socket session check, statement %d of %d failing: (false, nil), a revocation", n, total)
+		}
+	}
+}
+
+// The hub's real periodic sweep over open sockets: a member's (checked in a batch) and a bot's
+// (checked on its own). Whichever statement of a sweep fails, neither gets auth.revoked or is
+// closed. A revocation really on record still closes the member's socket.
+func TestSocketSweepStoreFaultsNeverRevoke(t *testing.T) {
+	db := testdb.Config(t)
+	if db.Driver != "sqlite" {
+		t.Skip("statement faults wrap the SQLite driver")
+	}
+	registerFaultyDriver()
+	cfg := newTestConfig(t, db)
+	cfg.Database.SQLiteDriver = faultyDriver
+	st := openTestStore(t, cfg.Database)
+	srv := api.NewServer(cfg, st)
+	t.Cleanup(srv.Close)
+	hub := api.ChatHubForTest(srv)
+	hub.SetPingIntervalForTest(time.Hour) // only the sweeps this test runs
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+	ctx := context.Background()
+	_, tok := createChatTestUser(t, st, "usr_sweep_faults", "sweepfaults", "user")
+	owner, _ := createChatTestUser(t, st, "usr_sweep_owner", "sweepowner", "admin")
+	botTok := createChatTestBot(t, st, "usr_sweep_bot", "sweepbot", owner.ID)
+
+	type socket struct {
+		name   string
+		conn   *websocket.Conn
+		events chan string
+		closed chan error
+	}
+	readCtx, readCancel := context.WithCancel(ctx)
+	t.Cleanup(readCancel)
+	dial := func(name, bearer string) *socket {
+		dctx, dcancel := context.WithTimeout(ctx, 5*time.Second)
+		conn, _, err := websocket.Dial(dctx, "ws"+strings.TrimPrefix(ts.URL, "http")+"/api/v1/ws", &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": {"Bearer " + bearer}},
+		})
+		dcancel()
+		if err != nil {
+			t.Fatalf("dial %s: %v", name, err)
+		}
+		t.Cleanup(func() { _ = conn.CloseNow() })
+		s := &socket{name: name, conn: conn, events: make(chan string, 64), closed: make(chan error, 1)}
+		go func() {
+			for {
+				_, data, err := conn.Read(readCtx)
+				if err != nil {
+					s.closed <- err
+					return
+				}
+				var ev struct {
+					T string `json:"t"`
+				}
+				_ = json.Unmarshal(data, &ev)
+				s.events <- ev.T
+			}
+		}()
+		if got := <-s.events; got != "hello" {
+			t.Fatalf("%s: first frame %q, want hello", name, got)
+		}
+		return s
+	}
+	sockets := []*socket{dial("member", tok), dial("bot", botTok)}
+	alive := func(step string) {
+		t.Helper()
+		for _, s := range sockets {
+			pctx, pcancel := context.WithTimeout(ctx, 2*time.Second)
+			err := s.conn.Ping(pctx)
+			pcancel()
+			if err != nil {
+				t.Fatalf("%s: the %s socket closed: %v", step, s.name, err)
+			}
+			for drained := false; !drained; {
+				select {
+				case got := <-s.events:
+					if got == "auth.revoked" {
+						t.Fatalf("%s: auth.revoked sent to the %s socket", step, s.name)
+					}
+				case err := <-s.closed:
+					t.Fatalf("%s: the %s socket closed: %v", step, s.name, err)
+				default:
+					drained = true
+				}
+			}
+		}
+	}
+
+	faults.arm(0)
+	hub.SweepSessionsForTest(ctx)
+	total := faults.disarm()
+	if total < 2 {
+		t.Fatalf("the sweep ran %d statements through the faulty driver, want the batch and the bot's own check", total)
+	}
+	alive("fault-free sweep")
+	for n := 1; n <= total; n++ {
+		faults.arm(n)
+		hub.SweepSessionsForTest(ctx)
+		faults.disarm()
+		alive(fmt.Sprintf("sweep with statement %d of %d failing", n, total))
+	}
+
+	// The control: a revocation on record closes the member's socket with auth.revoked.
+	if err := st.Sessions().RevokeSessionToken(ctx, crypto.SHA256Hex([]byte(tok))); err != nil {
+		t.Fatal(err)
+	}
+	hub.SweepSessionsForTest(ctx)
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case got := <-sockets[0].events:
+			if got == "auth.revoked" {
+				return
+			}
+		case <-deadline:
+			t.Fatal("a revoked session's socket got no auth.revoked")
 		}
 	}
 }

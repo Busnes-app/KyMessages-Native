@@ -1,10 +1,12 @@
 package scim
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"regexp"
 	"strings"
@@ -55,7 +57,7 @@ func (s *Server) OnUserRevoked(fn func(ctx context.Context, userID string)) {
 }
 
 func (s *Server) RegisterRoutes(mux *http.ServeMux) {
-	h := http.StripPrefix("/scim", s.protocol)
+	h := unavailableAs503(http.StripPrefix("/scim", s.protocol))
 	mux.Handle("/scim/v2", h)
 	mux.Handle("/scim/v2/", h)
 }
@@ -141,7 +143,7 @@ func (h *userResourceHandler) GetAll(r *http.Request, params protocol.ListReques
 	}
 	users, total, err := h.store.Users().ListUsers(r.Context(), params.StartIndex-1, params.Count, filter)
 	if err != nil {
-		return protocol.Page{}, err
+		return protocol.Page{}, scimStoreError(err, "")
 	}
 	resources := make([]protocol.Resource, 0, len(users))
 	for _, user := range users {
@@ -165,7 +167,6 @@ func (h *userResourceHandler) Replace(r *http.Request, id string, attrs protocol
 	if err != nil {
 		return protocol.Resource{}, err
 	}
-	oldRole, oldStatus := user.Role, user.Status
 	user.Username, _ = attrs["userName"].(string)
 	user.Email = primaryValue(attrs["emails"])
 	user.DisplayName = stringValue(attrs, "displayName", user.Username)
@@ -176,7 +177,7 @@ func (h *userResourceHandler) Replace(r *http.Request, id string, attrs protocol
 	if !validRole(user.Role) {
 		return protocol.Resource{}, errRole
 	}
-	if err := h.updateProfile(r, user, oldRole, oldStatus); err != nil {
+	if err := h.updateProfile(r, user); err != nil {
 		return protocol.Resource{}, scimStoreError(err, id)
 	}
 	return userResource(user), nil
@@ -200,7 +201,6 @@ func (h *userResourceHandler) Patch(r *http.Request, id string, operations []pro
 	if err != nil {
 		return protocol.Resource{}, err
 	}
-	oldRole, oldStatus := user.Role, user.Status
 	for _, op := range operations {
 		if op.Op == protocol.PatchOperationRemove {
 			if op.Path == nil {
@@ -226,7 +226,7 @@ func (h *userResourceHandler) Patch(r *http.Request, id string, operations []pro
 	if !validRole(user.Role) {
 		return protocol.Resource{}, errRole
 	}
-	if err := h.updateProfile(r, user, oldRole, oldStatus); err != nil {
+	if err := h.updateProfile(r, user); err != nil {
 		return protocol.Resource{}, scimStoreError(err, id)
 	}
 	return userResource(user), nil
@@ -235,12 +235,12 @@ func (h *userResourceHandler) Patch(r *http.Request, id string, operations []pro
 // updateProfile stores the change and, when it changes the role or status, deletes the user's
 // sessions and grants in the same transaction: a failed delete fails the whole change, so the
 // identity provider's retry finds it still to do (a change committed alone would look done).
-func (h *userResourceHandler) updateProfile(r *http.Request, user *store.User, oldRole, oldStatus string) error {
-	revoke := user.Role != oldRole || user.Status != oldStatus
-	if err := h.store.Users().UpdateProfileRevokingGrants(r.Context(), user, revoke); err != nil {
+func (h *userResourceHandler) updateProfile(r *http.Request, user *store.User) error {
+	revoked, err := h.store.Users().UpdateProfileRevokingGrants(r.Context(), user)
+	if err != nil {
 		return err
 	}
-	if revoke && h.onUserRevoked != nil {
+	if revoked && h.onUserRevoked != nil {
 		h.onUserRevoked(r.Context(), user.ID)
 	}
 	return nil
@@ -320,7 +320,7 @@ func (h *groupResourceHandler) Get(r *http.Request, id string) (protocol.Resourc
 func (h *groupResourceHandler) GetAll(r *http.Request, params protocol.ListRequestParams) (protocol.Page, error) {
 	groups, total, err := h.store.Groups().ListGroups(r.Context(), params.StartIndex-1, params.Count)
 	if err != nil {
-		return protocol.Page{}, err
+		return protocol.Page{}, scimStoreError(err, "")
 	}
 	resources := make([]protocol.Resource, 0, len(groups))
 	for _, group := range groups {
@@ -374,7 +374,7 @@ func (h *groupResourceHandler) checkMembers(r *http.Request, ids []string) error
 			return protocolErrors.ScimError{ScimType: protocolErrors.ScimTypeInvalidValue, Detail: "member " + id + " is not a SCIM-provisioned user", Status: http.StatusBadRequest}
 		}
 		if err != nil {
-			return err
+			return scimStoreError(err, id)
 		}
 	}
 	return nil
@@ -383,12 +383,12 @@ func (h *groupResourceHandler) checkMembers(r *http.Request, ids []string) error
 func (h *groupResourceHandler) replaceMembers(r *http.Request, groupID string, old, next []string) error {
 	for _, id := range old {
 		if err := h.store.Groups().RemoveGroupMember(r.Context(), groupID, id); err != nil {
-			return err
+			return scimStoreError(err, id)
 		}
 	}
 	for _, id := range next {
 		if err := h.store.Groups().AddGroupMember(r.Context(), groupID, id); err != nil {
-			return err
+			return scimStoreError(err, id)
 		}
 	}
 	return nil
@@ -459,5 +459,66 @@ func scimStoreError(err error, id string) error {
 	if errors.Is(err, store.ErrAlreadyExists) {
 		return protocolErrors.ScimErrorUniqueness
 	}
-	return err
+	var scimErr protocolErrors.ScimError
+	if errors.As(err, &scimErr) {
+		return err
+	}
+	// Anything else is a store that did not answer: nothing was written, so the identity
+	// provider retries the whole change.
+	log.Printf("[SCIM] store error on %s: %v", id, err)
+	return errUnavailable
+}
+
+// errUnavailable is a 500 to the SCIM library, which allows no other server error on writes;
+// unavailableAs503 answers it as 503 with Retry-After, so the identity provider retries.
+const unavailableDetail = "The service is temporarily unavailable; try again."
+
+var errUnavailable = protocolErrors.ScimError{Detail: unavailableDetail, Status: http.StatusInternalServerError}
+
+func unavailableAs503(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hw := &holdServerError{ResponseWriter: w}
+		next.ServeHTTP(hw, r)
+		if !hw.held {
+			return
+		}
+		if bytes.Contains(hw.body.Bytes(), []byte(unavailableDetail)) {
+			body, _ := json.Marshal(map[string]any{"schemas": []string{"urn:ietf:params:scim:api:messages:2.0:Error"}, "detail": unavailableDetail, "status": "503"})
+			w.Header().Set("Retry-After", "5")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write(body)
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write(hw.body.Bytes())
+	})
+}
+
+// holdServerError passes every answer through except a 500, which it holds for unavailableAs503.
+type holdServerError struct {
+	http.ResponseWriter
+	held, wrote bool
+	body        bytes.Buffer
+}
+
+func (h *holdServerError) WriteHeader(code int) {
+	if h.wrote || h.held {
+		return
+	}
+	if code == http.StatusInternalServerError {
+		h.held = true
+		return
+	}
+	h.wrote = true
+	h.ResponseWriter.WriteHeader(code)
+}
+
+func (h *holdServerError) Write(b []byte) (int, error) {
+	if !h.wrote && !h.held {
+		h.WriteHeader(http.StatusOK)
+	}
+	if h.held {
+		return h.body.Write(b)
+	}
+	return h.ResponseWriter.Write(b)
 }

@@ -391,33 +391,61 @@ WHERE id = ? AND NOT EXISTS (SELECT 1 FROM server_settings z WHERE z.key LIKE 'i
 // writes it back; including credential columns would let that stale copy undo a concurrent
 // password change or recovery-code redemption.
 func (u *userStore) UpdateProfile(ctx context.Context, user *User) error {
-	return u.UpdateProfileRevokingGrants(ctx, user, false)
+	_, err := u.updateProfile(ctx, user, false)
+	return err
 }
 
-// UpdateProfileRevokingGrants is UpdateProfile that, with revoke, also deletes every grant the
-// user holds (sessions, pairings, challenges: deleteGrants) in the same transaction, so a role or
-// status change never commits while the sessions it ends survive (a retry would see no change).
-func (u *userStore) UpdateProfileRevokingGrants(ctx context.Context, user *User, revoke bool) error {
+// UpdateProfileRevokingGrants is UpdateProfile that, when the write changes the stored role or
+// status, also deletes every grant the user holds (sessions, pairings, challenges: deleteGrants)
+// in the same transaction, so such a change never commits while the sessions it ends survive (a
+// retry would see no change). It reports whether it revoked.
+func (u *userStore) UpdateProfileRevokingGrants(ctx context.Context, user *User) (bool, error) {
+	return u.updateProfile(ctx, user, true)
+}
+
+func (u *userStore) updateProfile(ctx context.Context, user *User, revokeOnChange bool) (bool, error) {
 	user.UpdatedAt = time.Now().UTC()
 	tx, err := u.store.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback()
+	revoke := false
+	if revokeOnChange {
+		if revoke, err = u.privilegesChange(ctx, tx, user); errors.Is(err, sql.ErrNoRows) {
+			return false, ErrNotFound
+		} else if err != nil {
+			return false, err
+		}
+	}
 	q := u.store.rebind(`UPDATE users SET username = ?, email = ?, display_name = ?, role = ?, status = ?, updated_at = ? WHERE id = ? AND NOT EXISTS (SELECT 1 FROM server_settings z WHERE z.key LIKE 'installer.user.%' AND 'usr_' || substr(z.key,16,24) = users.id)`)
 	res, err := tx.ExecContext(ctx, q, user.Username, user.Email, user.DisplayName, user.Role, user.Status, user.UpdatedAt, user.ID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if rows, _ := res.RowsAffected(); rows == 0 {
-		return ErrNotFound
+		return false, ErrNotFound
 	}
 	if revoke {
 		if err := deleteGrants(ctx, u.store, tx, user.ID); err != nil {
-			return err
+			return false, err
 		}
 	}
-	return tx.Commit()
+	return revoke, tx.Commit()
+}
+
+// privilegesChange locks the user's row (before deleteGrants touches its sessions, the order
+// every writer uses) and reports whether writing user's role and status changes either. A
+// missing row is sql.ErrNoRows.
+func (u *userStore) privilegesChange(ctx context.Context, tx *sql.Tx, user *User) (bool, error) {
+	if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE users SET id = id WHERE id = ?`), user.ID); err != nil {
+		return false, err
+	}
+	var role, status string
+	if err := tx.QueryRowContext(ctx, u.store.rebind(`SELECT role, status FROM users WHERE id = ?`), user.ID).Scan(&role, &status); err != nil {
+		return false, err
+	}
+	return role != user.Role || status != user.Status, nil
 }
 
 // directoryWrite advances the subject's directory order and runs write in one transaction.
@@ -471,16 +499,38 @@ WHERE directory_sync_state.revision < excluded.revision OR excluded.revision = -
 	return true, tx.Commit()
 }
 
-func (u *userStore) ApplyDirectoryProfile(ctx context.Context, user *User, ev DirectoryEvent) (bool, error) {
-	return u.directoryWrite(ctx, user, ev, func(tx *sql.Tx) error {
+// ApplyDirectoryProfile applies a directory profile event. When it changes the stored role or
+// status it deletes the user's grants (deleteGrants) in the same transaction as the profile, the
+// event ID and the revision, so a failure leaves the event unspent for redelivery instead of
+// spending it with the old sessions still valid. It reports whether the event applied and
+// whether it revoked; a duplicate or superseded event does neither.
+func (u *userStore) ApplyDirectoryProfile(ctx context.Context, user *User, ev DirectoryEvent) (applied, revoked bool, err error) {
+	applied, err = u.directoryWrite(ctx, user, ev, func(tx *sql.Tx) error {
+		revoked = false
 		if err := u.usernameTaken(ctx, tx, user.Username, user.ID); err != nil {
 			return err
 		}
+		change, err := u.privilegesChange(ctx, tx, user)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil // the account is gone; only the event is spent, as before
+		}
+		if err != nil {
+			return err
+		}
 		user.UpdatedAt = time.Now().UTC()
-		_, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE users SET username = ?, email = ?, display_name = ?, role = ?, status = ?, updated_at = ? WHERE id = ?`),
-			user.Username, user.Email, user.DisplayName, user.Role, user.Status, user.UpdatedAt, user.ID)
-		return uniqueError(err)
+		if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE users SET username = ?, email = ?, display_name = ?, role = ?, status = ?, updated_at = ? WHERE id = ?`),
+			user.Username, user.Email, user.DisplayName, user.Role, user.Status, user.UpdatedAt, user.ID); err != nil {
+			return uniqueError(err)
+		}
+		if change {
+			if err := deleteGrants(ctx, u.store, tx, user.ID); err != nil {
+				return err
+			}
+			revoked = true
+		}
+		return nil
 	})
+	return applied, applied && revoked, err
 }
 
 // ResetDirectoryMFA deduplicates resets independently of profile ordering. An unseen reset

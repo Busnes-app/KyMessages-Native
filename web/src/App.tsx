@@ -125,7 +125,7 @@ export const App: React.FC = () => {
             await fetch('/api/settings')
           );
           loaded = setResp.ok ? parseSettings(await setResp.json()) : null;
-          retryAfter = Number(authResp.headers.get('Retry-After')) || 0;
+          retryAfter = Math.max(Number(authResp.headers.get('Retry-After')) || 0, Number(setResp.headers.get('Retry-After')) || 0);
           if (authResp.ok) {
             const a: unknown = await authResp.json();
             if (typeof a === 'object' && a !== null && 'authenticated' in a && typeof a.authenticated === 'boolean') {
@@ -142,19 +142,27 @@ export const App: React.FC = () => {
           askAgain(retryAfter);
           return;
         }
+        if (!me.authenticated && (!loaded || loaded.keyring)) {
+          // An explicit authenticated:false from a server that answered (signed out elsewhere,
+          // back-channel logout): the cached key goes too, whatever /api/settings answered.
+          await clearKeyring();
+        }
+        if (!loaded) {
+          // Without the settings neither the sign-in nor the keyring can start: ask again.
+          setError(UNAVAILABLE);
+          again = true;
+          askAgain(retryAfter);
+          return;
+        }
         attempt = 0;
         setError((e) => (e === UNAVAILABLE ? '' : e));
         if (me.authenticated) {
           const u = parseUser(me.body.user);
           // Hosted: open or fetch the keyring key before Chat mounts, so no screen starts without it.
-          if (loaded?.keyring && u.org_id && u.sso_subject) {
+          if (loaded.keyring && u.org_id && u.sso_subject) {
             await initKeyring(loaded.keyring, { orgId: u.org_id, userId: u.sso_subject }, parseSessionKeyring(me.body.keyring));
           }
           setUser(u);
-        } else if (loaded?.keyring) {
-          // An explicit authenticated:false from a server that answered (signed out elsewhere,
-          // back-channel logout): the cached key goes too.
-          await clearKeyring();
         }
       } catch (err) {
         setError(`Could not load the console: ${err instanceof Error ? err.message : 'unknown error'}`);
