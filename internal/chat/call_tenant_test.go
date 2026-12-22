@@ -3,6 +3,7 @@ package chat
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -140,11 +141,18 @@ func TestRevokeTenantRemovesSocketlessCallMembersOnEveryPod(t *testing.T) {
 // admitted guest's socket closes on the next ping once its session is gone.
 func TestGuestSocketRevalidatedAgainstItsSession(t *testing.T) {
 	t.Parallel()
-	var live atomic.Bool
+	var live, undecided atomic.Bool
+	left := make(chan bool, 8) // the disconnect handler's unavailable flag, per socket
 	serve := func(ping time.Duration) string {
 		hub := NewHub(&captureBus{})
 		hub.pingInterval = ping
-		hub.SetGuestCheck(func(string) bool { return live.Load() })
+		hub.SetDisconnectHandler(func(_ string, _ bool, _ int, unavailable bool) { left <- unavailable })
+		hub.SetGuestCheck(func(string) (bool, error) {
+			if undecided.Load() {
+				return false, fmt.Errorf("directory out of date: %w", ErrUnavailable)
+			}
+			return live.Load(), nil
+		})
 		t.Cleanup(hub.Close)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			conn, err := websocket.Accept(w, r, nil)
@@ -156,18 +164,39 @@ func TestGuestSocketRevalidatedAgainstItsSession(t *testing.T) {
 		t.Cleanup(srv.Close)
 		return "ws" + strings.TrimPrefix(srv.URL, "http")
 	}
-	closed := func(c *websocket.Conn) {
+	closedWith := func(c *websocket.Conn, code websocket.StatusCode, reason string) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		for {
 			if _, _, err := c.Read(ctx); err != nil {
-				if websocket.CloseStatus(err) == -1 {
+				var ce websocket.CloseError
+				if !errors.As(err, &ce) {
 					t.Fatalf("guest socket ended with %v, want a close frame", err)
+				}
+				if ce.Code != code || ce.Reason != reason {
+					t.Fatalf("guest socket closed with %d %q, want %d %q", ce.Code, ce.Reason, code, reason)
+				}
+				// The lobby holds a guest closed as unavailable instead of starting its departure.
+				select {
+				case unavailable := <-left:
+					if want := code == websocket.StatusTryAgainLater; unavailable != want {
+						t.Fatalf("disconnect handler unavailable = %v, want %v", unavailable, want)
+					}
+				case <-ctx.Done():
+					t.Fatal("disconnect handler not called")
 				}
 				return
 			}
 		}
+	}
+	closed := func(c *websocket.Conn) {
+		t.Helper()
+		closedWith(c, websocket.StatusPolicyViolation, "guest session ended")
+	}
+	closedUnavailable := func(c *websocket.Conn) {
+		t.Helper()
+		closedWith(c, websocket.StatusTryAgainLater, CloseReasonUnavailable)
 	}
 
 	// Swept before it registered: refused at registration, long before any ping.
@@ -181,6 +210,19 @@ func TestGuestSocketRevalidatedAgainstItsSession(t *testing.T) {
 	}
 	live.Store(false)
 	closed(c)
+
+	// A check that cannot decide closes the socket as unavailable, at registration and on a
+	// ping, never as a session that ended.
+	live.Store(true)
+	undecided.Store(true)
+	closedUnavailable(dialTestWS(t, serve(time.Hour)))
+	undecided.Store(false)
+	c = dialTestWS(t, serve(20*time.Millisecond))
+	if ev := readEvent(t, c); ev.Type != EventHello {
+		t.Fatalf("first frame = %+v, want hello", ev)
+	}
+	undecided.Store(true)
+	closedUnavailable(c)
 }
 
 // leavesMidJoin removes the joining peer during setup, as a concurrent Leave or a replacing join
@@ -265,8 +307,8 @@ func TestReconcileTenantsEmptiesInactiveOrgCalls(t *testing.T) {
 	}
 }
 
-// The guest check closes a guest whose org went inactive, and fails closed on a lookup error
-// (Daybreak DB-M6): a guest is not a member.
+// The guest check ends a guest whose org went inactive. A lookup error refuses the guest too
+// (Daybreak DB-M6: a guest is not a member), but as undecided: the session stays.
 func TestGuestCheckFollowsOrgStatus(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -286,7 +328,8 @@ func TestGuestCheckFollowsOrgStatus(t *testing.T) {
 	}
 	status := map[string]bool{"org-a": true}
 	var lookupErr error
-	check := lobby.GuestCheck(func(_ context.Context, tenantID string) (bool, error) { return status[tenantID], lookupErr }, st.Chat())
+	guestCheck := lobby.GuestCheck(func(_ context.Context, tenantID string) (bool, error) { return status[tenantID], lookupErr }, st.Chat())
+	check := func(guestID string) bool { ok, _ := guestCheck(guestID); return ok }
 	if !check(s.GuestID) {
 		t.Fatal("guest of an active org refused")
 	}
@@ -305,8 +348,19 @@ func TestGuestCheckFollowsOrgStatus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// An org check that cannot decide keeps the session, so the guest can rejoin.
+	lookupErr = fmt.Errorf("directory out of date: %w", ErrUnavailable)
+	if ok, err := guestCheck(s.GuestID); ok || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("undecided org check = %v, %v; want false, ErrUnavailable", ok, err)
+	}
+	if _, ok := lobby.GetBySecret(s.SessionSecret); !ok {
+		t.Fatal("an undecided org check ended the guest session")
+	}
 	lookupErr = errors.New("database unavailable")
-	if check(s.GuestID) {
-		t.Fatal("a lookup error kept the guest open")
+	if ok, err := guestCheck(s.GuestID); ok || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("failed org check = %v, %v; want false, ErrUnavailable", ok, err)
+	}
+	if _, ok := lobby.GetBySecret(s.SessionSecret); !ok {
+		t.Fatal("a failed org check ended the guest session")
 	}
 }
