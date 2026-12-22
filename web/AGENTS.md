@@ -184,7 +184,7 @@ Owns user interface components, service worker caching, PWA installation manifes
 ## Verification
 - Vitest bounds jsdom/real-crypto workers to two; run heavy native and browser suites separately on a loaded shared host.
 - `npm test`, `npm run build` and `npm run dev` generate both cores from pinned Go/Rust source; install wasm-bindgen-cli 0.2.130 first (README). No `.wasm` is tracked, including under dist.
-- Browser setup: build the frontend, run `go build -o .browser/server ./cmd/server` at the repo root, then `cd web && npx playwright install chromium firefox && npm run test:browser`. CI installs browsers and their OS packages with `scripts/playwright-install.sh`: three attempts of 2, 2 and 5 minutes, so a slow Ubuntu mirror cannot use up the job's time.
+- Browser setup: build the frontend, run `go build -o .browser/server ./cmd/server` at the repo root, then `cd web && npx playwright install chromium firefox && npm run test:browser`. CI installs browsers and their OS packages with `scripts/playwright-install.sh`: three attempts of 2, 2 and 5 minutes, the later ones from archive.ubuntu.com, so a slow mirror cannot use up the job's time. Browsers and packages are in the Actions cache, keyed by Ubuntu release and Playwright version; apt checks a cached package's hash.
 - `make test-web` or `cd web && npm ci && npm test`, then `npm run build` (vitest with jsdom; `src/test-setup.ts` stubs the jsdom `<dialog>` methods; `src/pages/Backup.test.tsx` renders the recovery screen against a stubbed status route). Commit `web/dist` after a build; CI diffs it.
 
 ## Shared browser UI
