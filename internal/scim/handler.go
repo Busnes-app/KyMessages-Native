@@ -179,7 +179,9 @@ func (h *userResourceHandler) Replace(r *http.Request, id string, attrs protocol
 	if err := h.store.Users().UpdateProfile(r.Context(), user); err != nil {
 		return protocol.Resource{}, scimStoreError(err, id)
 	}
-	h.revokeIfPrivilegesChanged(r, user, oldRole, oldStatus)
+	if err := h.revokeIfPrivilegesChanged(r, user, oldRole, oldStatus); err != nil {
+		return protocol.Resource{}, err
+	}
 	return userResource(user), nil
 }
 
@@ -230,17 +232,24 @@ func (h *userResourceHandler) Patch(r *http.Request, id string, operations []pro
 	if err := h.store.Users().UpdateProfile(r.Context(), user); err != nil {
 		return protocol.Resource{}, scimStoreError(err, id)
 	}
-	h.revokeIfPrivilegesChanged(r, user, oldRole, oldStatus)
+	if err := h.revokeIfPrivilegesChanged(r, user, oldRole, oldStatus); err != nil {
+		return protocol.Resource{}, err
+	}
 	return userResource(user), nil
 }
 
-func (h *userResourceHandler) revokeIfPrivilegesChanged(r *http.Request, user *store.User, oldRole, oldStatus string) {
+// revokeIfPrivilegesChanged ends the user's sessions after a role or status change. A delete
+// that failed is returned, never reported as done: the sessions would stay valid.
+func (h *userResourceHandler) revokeIfPrivilegesChanged(r *http.Request, user *store.User, oldRole, oldStatus string) error {
 	if user.Role != oldRole || user.Status != oldStatus {
-		_ = h.store.Sessions().DeleteUserSessions(r.Context(), user.ID)
+		if err := h.store.Sessions().DeleteUserSessions(r.Context(), user.ID); err != nil {
+			return err
+		}
 		if h.onUserRevoked != nil {
 			h.onUserRevoked(r.Context(), user.ID)
 		}
 	}
+	return nil
 }
 
 // Roles are the console's two; anything else would be stored and never mean anything.

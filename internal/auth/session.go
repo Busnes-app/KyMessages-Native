@@ -36,6 +36,13 @@ var ErrPasswordChangeRequired = errors.New("password change required")
 // ErrOrgInactive refuses a credential whose org is suspended or otherwise not serving.
 var ErrOrgInactive = errors.New("organization is suspended or inactive")
 
+// SignedOut reports whether an AuthenticateRequest error means no valid credential: none sent,
+// unknown, revoked or expired. Any other error is the store failing to answer, which must never
+// read as signed out (a client would drop its session over a database outage).
+func SignedOut(err error) bool {
+	return errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrSessionExpired) || errors.Is(err, store.ErrAgentTokenExpired)
+}
+
 type SessionManager struct {
 	store  store.Store
 	config config.SecurityConfig
@@ -328,8 +335,16 @@ func (sm *SessionManager) AuthenticateRequest(r *http.Request) (*store.User, *st
 		}
 	}
 	allowed, ownershipErr := sm.store.InstallerUserAllowed(r.Context(), user)
-	if ownershipErr != nil || !allowed || user.Status != "active" {
-		_ = sm.store.Sessions().RevokeSessionToken(r.Context(), tokenHash)
+	if ownershipErr != nil {
+		// A lookup that failed is no answer: revoking here would sign people out over an outage.
+		return nil, nil, ownershipErr
+	}
+	if !allowed || user.Status != "active" {
+		// session_revoked makes clients delete local data, so it is answered only once the
+		// revocation record is written; a write that failed is the store's error, not a sign-out.
+		if err := sm.store.Sessions().RevokeSessionToken(r.Context(), tokenHash); err != nil {
+			return nil, nil, err
+		}
 		return nil, nil, store.ErrSessionRevoked
 	}
 
@@ -443,20 +458,30 @@ func (sm *SessionManager) AuthenticateRequest(r *http.Request) (*store.User, *st
 
 func (sm *SessionManager) authenticateAgent(ctx context.Context, rawToken string) (*store.User, *store.Session, error) {
 	tokenHash := crypto.SHA256Hex([]byte(rawToken))
+	// Only a definite "no such row" refuses the token; a store that does not answer is an error.
 	agent, err := sm.store.Agents().GetAgentByTokenHash(ctx, tokenHash)
 	if err != nil {
-		return nil, nil, store.ErrNotFound
+		return nil, nil, err
 	}
 	botUser, err := sm.store.Users().GetUserByID(ctx, agent.UserID)
-	if err != nil || botUser.Status != "active" || botUser.Role != "bot" {
+	if err != nil {
+		return nil, nil, err
+	}
+	if botUser.Status != "active" || botUser.Role != "bot" {
 		return nil, nil, store.ErrNotFound
 	}
 	owner, err := sm.store.Users().GetUserByID(ctx, agent.OwnerUserID)
-	if err != nil || owner.Status != "active" {
+	if err != nil {
+		return nil, nil, err
+	}
+	if owner.Status != "active" {
 		return nil, nil, store.ErrNotFound
 	}
 	allowed, ownershipErr := sm.store.InstallerUserAllowed(ctx, owner)
-	if ownershipErr != nil || !allowed {
+	if ownershipErr != nil {
+		return nil, nil, ownershipErr
+	}
+	if !allowed {
 		return nil, nil, store.ErrNotFound
 	}
 	if err := errors.Join(sm.orgRefusal(ctx, botUser), sm.orgRefusal(ctx, owner)); err != nil {
@@ -508,9 +533,17 @@ func (sm *SessionManager) RevokeSession(ctx context.Context, w http.ResponseWrit
 
 	if rawToken != "" {
 		tokenHash := crypto.SHA256Hex([]byte(rawToken))
-		_ = sm.store.Sessions().RevokeSessionToken(ctx, tokenHash)
+		// A session the store did not revoke stays valid: keep the cookies, so a retry ends it.
+		if err := sm.store.Sessions().RevokeSessionToken(ctx, tokenHash); err != nil {
+			return err
+		}
 	}
+	sm.ClearSessionCookies(w)
+	return nil
+}
 
+// ClearSessionCookies expires the session and CSRF cookies, for a session already gone.
+func (sm *SessionManager) ClearSessionCookies(w http.ResponseWriter) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     CookieName(SessionCookieName, sm.config),
 		Value:    "",
@@ -532,6 +565,4 @@ func (sm *SessionManager) RevokeSession(ctx context.Context, w http.ResponseWrit
 		SameSite: http.SameSiteLaxMode,
 		Domain:   sm.config.CookieDomain,
 	})
-
-	return nil
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/applysetup"
@@ -145,6 +146,10 @@ func (s *SQLStore) ApplyInstaller(ctx context.Context, b applysetup.Common, chec
 	return r, nil
 }
 
+// errIdentityNotOwned: an ownership record that names another setup, issuer or subject. Sign-in
+// refuses it as an error; a session check reads it as a definite "not allowed".
+var errIdentityNotOwned = errors.New("invalid identity ownership")
+
 // InstallerIdentity verifies owned exact issuer/subject against active local state.
 func (s *SQLStore) InstallerIdentity(ctx context.Context, issuer, subject string) (bool, bool, error) {
 	raw, err := s.Settings().GetSetting(ctx, InstallerConfigKey)
@@ -170,8 +175,11 @@ func (s *SQLStore) InstallerIdentity(ctx context.Context, issuer, subject string
 		return true, false, err
 	}
 	var owned installerIdentity
-	if json.Unmarshal([]byte(value), &owned) != nil || owned.SetupID != cfg.SetupID || owned.Issuer != issuer || owned.Subject != subject {
-		return true, false, errors.New("invalid identity ownership")
+	if err := json.Unmarshal([]byte(value), &owned); err != nil {
+		return true, false, fmt.Errorf("invalid identity ownership: %w", err)
+	}
+	if owned.SetupID != cfg.SetupID || owned.Issuer != issuer || owned.Subject != subject {
+		return true, false, errIdentityNotOwned
 	}
 	u, err := s.Users().GetUserByID(ctx, owned.UserID)
 	if err != nil {

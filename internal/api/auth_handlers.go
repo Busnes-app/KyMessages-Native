@@ -296,7 +296,18 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
 		return
 	}
-	user, sess, _ := s.sessions.AuthenticateRequest(r)
+	user, sess, err := s.sessions.AuthenticateRequest(r)
+	if err != nil && !definiteAuthAnswer(err) {
+		// Unknown whether the session exists: never report a sign-out that may not have happened.
+		s.writeUnavailable(w, err)
+		return
+	}
+	// A session the store could not delete stays valid: 503, cookies kept, so the browser says
+	// the sign-out is not done and a retry really ends it.
+	if err := s.sessions.RevokeSession(r.Context(), w, r); err != nil {
+		s.writeUnavailable(w, err)
+		return
+	}
 	// The browser names its push endpoint so it stops getting previews in the same request
 	// that signs it out; a refused sign-out leaves push untouched.
 	var body struct {
@@ -309,7 +320,6 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = s.store.Chat().DeletePushSubscriptionByEndpoint(r.Context(), tenantID, sess.UserID, body.PushEndpoint)
 	}
-	_ = s.sessions.RevokeSession(r.Context(), w, r)
 	if sess != nil && s.chatHub != nil {
 		_ = s.chatHub.RevokeSession(r.Context(), sess.UserID, sess.TokenHash)
 	}
@@ -319,6 +329,11 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	user, sess, err := s.sessions.AuthenticateRequest(r)
+	if err != nil && !definiteAuthAnswer(err) {
+		// The store did not answer: not "signed out", which would end the client's session.
+		s.writeUnavailable(w, err)
+		return
+	}
 	if err != nil {
 		// A native Bearer client must learn to drop its subkey; cookie answers stay unchanged.
 		if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer "+auth.NativeTokenPrefix) &&

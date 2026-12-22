@@ -32,6 +32,9 @@ import { LegalFooter } from './components/LegalFooter';
 import { LicenseFooter } from './components/LicenseFooter';
 import { names, profile } from './brand';
 
+/** While the server cannot check the session: not signed out, so nothing is cleared. */
+const UNAVAILABLE = `${names.chat} is temporarily unavailable. Trying again…`;
+
 function extractMeetToken(): string | null {
   if (typeof window === 'undefined') return null;
   const match = /^\/meet\/([A-Za-z0-9_-]{8,128})\/?$/.exec(window.location.pathname);
@@ -98,7 +101,10 @@ export const App: React.FC = () => {
         .catch(() => undefined);
       return;
     }
+    let stopped = false;
+    let retry: ReturnType<typeof setTimeout> | undefined;
     const checkAuth = async () => {
+      let again = false;
       try {
         const [authResp, setResp] = useResponses(
           await fetch('/api/auth/me'),
@@ -108,29 +114,40 @@ export const App: React.FC = () => {
         const loaded = setResp.ok ? parseSettings(await setResp.json()) : null;
         if (loaded) setSettings(loaded);
 
+        if (!authResp.ok) {
+          // The server could not check the session (503 while its database is unreachable):
+          // that is no sign-out. Keep the keyring key and the session, and ask again.
+          setError(UNAVAILABLE);
+          again = true;
+          retry = setTimeout(() => { if (!stopped) void checkAuth(); }, (Number(authResp.headers.get('Retry-After')) || 5) * 1000);
+          return;
+        }
+        setError((e) => (e === UNAVAILABLE ? '' : e));
         let signedIn = false;
-        if (authResp.ok) {
-          const a: unknown = await authResp.json();
-          if (typeof a === 'object' && a !== null && 'authenticated' in a && a.authenticated === true) {
-            const u = parseUser('user' in a ? a.user : undefined);
-            // Hosted: open or fetch the keyring key before Chat mounts, so no screen starts without it.
-            if (loaded?.keyring && u.org_id && u.sso_subject) {
-              await initKeyring(loaded.keyring, { orgId: u.org_id, userId: u.sso_subject }, parseSessionKeyring('keyring' in a ? a.keyring : undefined));
-            }
-            signedIn = true;
-            setUser(u);
+        const a: unknown = await authResp.json();
+        if (typeof a === 'object' && a !== null && 'authenticated' in a && a.authenticated === true) {
+          const u = parseUser('user' in a ? a.user : undefined);
+          // Hosted: open or fetch the keyring key before Chat mounts, so no screen starts without it.
+          if (loaded?.keyring && u.org_id && u.sso_subject) {
+            await initKeyring(loaded.keyring, { orgId: u.org_id, userId: u.sso_subject }, parseSessionKeyring('keyring' in a ? a.keyring : undefined));
           }
+          signedIn = true;
+          setUser(u);
         }
         // No session (signed out elsewhere, back-channel logout): the cached key goes too.
         if (!signedIn && loaded?.keyring) await clearKeyring();
       } catch (err) {
         setError(`Could not load the console: ${err instanceof Error ? err.message : 'unknown error'}`);
       } finally {
-        setLoading(false);
+        if (!again) setLoading(false);
       }
     };
 
-    checkAuth();
+    void checkAuth();
+    return () => {
+      stopped = true;
+      clearTimeout(retry);
+    };
   }, []);
 
   useEffect(() => {
@@ -191,9 +208,9 @@ export const App: React.FC = () => {
   }
 
   if (loading) {
-    if (profile !== 'ky') return <LoginLoader />;
+    if (profile !== 'ky') return <>{errorAlert}<LoginLoader /></>;
     return (
-      <div
+      <>{errorAlert}<div
         role="status"
         style={{
           minHeight: '100dvh',
@@ -211,7 +228,7 @@ export const App: React.FC = () => {
           <Loader2 size={16} className="animate-spin" aria-hidden="true" />
           <span>Loading {settings?.app_name || names.chat}…</span>
         </div>
-      </div>
+      </div></>
     );
   }
 
