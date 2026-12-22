@@ -196,7 +196,13 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   (`TestSharedLobbyOverlappingSocketsAcrossReplicas`, `TestSharedLobbyPollingAfterDisconnect`).
   Departure does not depend on that timer: `BySecret`, `ByID`, `InRoom` and `Admit` accept a
   session only if `seen_at` is within `live` (the lobby passes 1.25 × the leave grace), so a
-  replica that exits or a failed delete cannot keep an admission usable. Every authenticated
+  replica that exits or a failed delete cannot keep an admission usable. One exception: `BySecret`
+  finds a guest still `waiting` whatever `seen_at` says, as long as the row exists (a declined or
+  departed guest has none), so a guest back from an outage longer than the window is not shown as
+  declined (`TestWaitingGuestReturnsAfterItsPresenceRanOut`). No list held that guest meanwhile and a
+  host's open page reads the list only once, so `BySecret` (`Revived`) and `Touch` report each waiting
+  guest whose presence had run out, exactly once, and the lobby publishes a knock for them again
+  (`TestSharedLobbyAnnouncesAGuestBackFromAnOutage`). Every authenticated
   guest request atomically validates and refreshes the session with `BySecret`, so a waiting guest who only polls stays listed
   (`TestSharedLobbyAdmissionLapsesWithoutAnyReplica`). The socket check for a guest connected to this replica refreshes the session before reading it, so a database outage longer than the window does not drop a connected guest (`TestSharedLobbyConnectedGuestSurvivesAnOutage`). `PruneShared` deletes rows nobody touched
   for 10 minutes, except with `keepIdleGuests` (guests cannot be answered: `api.Server.KeepIdleGuests`), and always deletes

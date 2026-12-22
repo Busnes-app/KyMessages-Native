@@ -115,8 +115,8 @@ func TestGuestSessionStore(t *testing.T) {
 		t.Fatalf("admit: %+v %v", g, err)
 	}
 	// A session touched within the idle window stays; one left idle goes.
-	if err := gs.Touch(ctx, "ga2", "gb1"); err != nil {
-		t.Fatal(err)
+	if revived, err := gs.Touch(ctx, now, time.Hour, "ga2", "gb1"); err != nil || len(revived) != 0 {
+		t.Fatalf("touch of present guests: %v %v", revived, err)
 	}
 	if r, _ := gs.DeleteIfUnseen(ctx, "ga2", time.Minute); len(r) != 0 {
 		t.Fatal("touched session deleted")
