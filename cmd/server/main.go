@@ -222,8 +222,13 @@ func runServerWithConfig(cfg *config.Config, stop chan os.Signal, onReady func(a
 		attachmentsDone := make(chan struct{})
 		go attachmentSweepLoop(ctx, srv.SweepOrphanAttachments, gate, attachmentsDone)
 		poolDone, syncDone, purgeDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		grantsDone := make(chan struct{})
 		if cfg.Tenancy.IsMultiTenant() {
 			go poolLoop(ctx, srv.RefreshPool, gate, poolDone)
+			// Every replica: a grant not stored yet is known only to the replica that asked for it.
+			go leasedLoop(ctx, "pool_grants", api.PoolGrantRetryEvery, everyReplica, func(rctx context.Context, _ func() bool) error {
+				return srv.StoreHeldPoolGrants(rctx)
+			}, grantsDone)
 			var fullChecked time.Time // ticks run one at a time
 			go leasedLoop(ctx, "tenancy_sync", tenancyPollEvery, gate, func(rctx context.Context, _ func() bool) error {
 				if time.Since(fullChecked) >= tenancyFullSyncTimeout {
@@ -240,6 +245,7 @@ func runServerWithConfig(cfg *config.Config, stop chan os.Signal, onReady func(a
 			go leasedLoop(ctx, "org_purge", 5*time.Minute, gate, srv.PurgeDeletedOrgs, purgeDone)
 		} else {
 			close(poolDone)
+			close(grantsDone)
 			close(syncDone)
 			close(purgeDone)
 		}
@@ -251,6 +257,7 @@ func runServerWithConfig(cfg *config.Config, stop chan os.Signal, onReady func(a
 		<-agentsDone
 		<-attachmentsDone
 		<-poolDone
+		<-grantsDone
 		<-syncDone
 		<-purgeDone
 		close(maintenanceDone)
