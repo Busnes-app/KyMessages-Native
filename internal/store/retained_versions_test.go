@@ -159,7 +159,7 @@ func TestRetainedVersionIsErasedAndPurged(t *testing.T) {
 	if err := s.Users().CreateUser(ctx, other); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Chat().AddRoomMember(ctx, &RoomMember{TenantID: retainedOrg, RoomID: a.RoomID, UserID: other.ID, Role: "member"}); err != nil {
+	if err := s.Chat().AddRoomMember(ctx, &RoomMember{TenantID: retainedOrg, RoomID: a.RoomID, UserID: other.ID, Role: "member"}, ""); err != nil {
 		t.Fatal(err)
 	}
 	otherFile := *a

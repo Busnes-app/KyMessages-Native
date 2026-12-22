@@ -54,7 +54,7 @@ func TestBotAdminDoesNotBlockMeetingSuccession(t *testing.T) {
 			derived := issueChannelLink(t, srv, channel, aliceTok)
 			issueChannelLink(t, srv, channel, daveTok)
 			for _, room := range []string{channel, derived} { // a bot joins the source channel first
-				if err := st.Chat().AddRoomMember(ctx, &store.RoomMember{TenantID: store.DefaultTenantID, RoomID: room, UserID: "succ-bot", Role: store.RoomRoleAdmin}); err != nil {
+				if err := st.Chat().AddRoomMember(ctx, &store.RoomMember{TenantID: store.DefaultTenantID, RoomID: room, UserID: "succ-bot", Role: store.RoomRoleAdmin}, ""); err != nil {
 					t.Fatal(err)
 				}
 			}

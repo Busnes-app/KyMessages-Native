@@ -766,9 +766,9 @@ type beforeMemberInsert struct {
 	before func()
 }
 
-func (s beforeMemberInsert) AddRoomMember(ctx context.Context, member *store.RoomMember) error {
+func (s beforeMemberInsert) AddRoomMember(ctx context.Context, member *store.RoomMember, actorID string) error {
 	s.before()
-	return s.ChatStore.AddRoomMember(ctx, member)
+	return s.ChatStore.AddRoomMember(ctx, member, actorID)
 }
 
 type memberInsertStore struct {

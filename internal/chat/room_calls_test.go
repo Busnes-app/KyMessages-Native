@@ -819,7 +819,7 @@ func TestHostedCallP2PBudget(t *testing.T) {
 			if err := st.Sessions().CreateSession(ctx, &store.Session{TokenHash: hash, UserID: id, CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Hour)}, u.PasswordHash); err != nil {
 				t.Fatal(err)
 			}
-			if err := st.Chat().AddRoomMember(ctx, &store.RoomMember{TenantID: routedOrg, RoomID: room, UserID: id, Role: "member", NotifyMode: "all", JoinedAt: time.Now().UnixMilli()}); err != nil {
+			if err := st.Chat().AddRoomMember(ctx, &store.RoomMember{TenantID: routedOrg, RoomID: room, UserID: id, Role: "member", NotifyMode: "all", JoinedAt: time.Now().UnixMilli()}, ""); err != nil {
 				t.Fatal(err)
 			}
 			requests = append(requests, JoinCallRequest{TenantID: routedOrg, RoomID: room, UserID: id, SessionHash: hash, DisplayName: id, Audio: true})
