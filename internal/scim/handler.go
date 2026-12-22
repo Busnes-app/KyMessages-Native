@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync/atomic"
 
 	protocol "github.com/elimity-com/scim"
 	protocolErrors "github.com/elimity-com/scim/errors"
@@ -107,7 +108,7 @@ func (h *userResourceHandler) Create(r *http.Request, attrs protocol.ResourceAtt
 		return protocol.Resource{}, errRole
 	}
 	if err := h.store.Users().CreateUser(r.Context(), user); err != nil {
-		return protocol.Resource{}, scimStoreError(err, user.ID)
+		return protocol.Resource{}, scimStoreError(r, err, user.ID)
 	}
 	_ = h.store.Audit().LogAudit(r.Context(), &store.AuditRecord{UserID: user.ID, Action: "scim.user.create", Resource: user.ID})
 	return userResource(user), nil
@@ -143,7 +144,7 @@ func (h *userResourceHandler) GetAll(r *http.Request, params protocol.ListReques
 	}
 	users, total, err := h.store.Users().ListUsers(r.Context(), params.StartIndex-1, params.Count, filter)
 	if err != nil {
-		return protocol.Page{}, scimStoreError(err, "")
+		return protocol.Page{}, scimStoreError(r, err, "")
 	}
 	resources := make([]protocol.Resource, 0, len(users))
 	for _, user := range users {
@@ -159,7 +160,7 @@ func (h *userResourceHandler) ownedUser(r *http.Request, id string) (*store.User
 	if err == nil && user.SSOProvider != "scim" {
 		err = store.ErrNotFound
 	}
-	return user, scimStoreError(err, id)
+	return user, scimStoreError(r, err, id)
 }
 
 func (h *userResourceHandler) Replace(r *http.Request, id string, attrs protocol.ResourceAttributes) (protocol.Resource, error) {
@@ -178,7 +179,7 @@ func (h *userResourceHandler) Replace(r *http.Request, id string, attrs protocol
 		return protocol.Resource{}, errRole
 	}
 	if err := h.updateProfile(r, user); err != nil {
-		return protocol.Resource{}, scimStoreError(err, id)
+		return protocol.Resource{}, scimStoreError(r, err, id)
 	}
 	return userResource(user), nil
 }
@@ -188,7 +189,7 @@ func (h *userResourceHandler) Delete(r *http.Request, id string) error {
 		return err
 	}
 	if err := h.store.Users().DeleteUser(r.Context(), id); err != nil {
-		return scimStoreError(err, id)
+		return scimStoreError(r, err, id)
 	}
 	if h.onUserRevoked != nil {
 		h.onUserRevoked(r.Context(), id)
@@ -227,7 +228,7 @@ func (h *userResourceHandler) Patch(r *http.Request, id string, operations []pro
 		return protocol.Resource{}, errRole
 	}
 	if err := h.updateProfile(r, user); err != nil {
-		return protocol.Resource{}, scimStoreError(err, id)
+		return protocol.Resource{}, scimStoreError(r, err, id)
 	}
 	return userResource(user), nil
 }
@@ -297,30 +298,23 @@ func userResource(user *store.User) protocol.Resource {
 type groupResourceHandler struct{ store store.Store }
 
 func (h *groupResourceHandler) Create(r *http.Request, attrs protocol.ResourceAttributes) (protocol.Resource, error) {
-	if err := h.checkMembers(r, memberValues(attrs["members"])); err != nil {
+	group := &store.Group{ID: "grp_" + crypto.RandomHex(12), DisplayName: stringValue(attrs, "displayName", ""), ExternalID: stringValue(attrs, "externalId", ""), Members: memberValues(attrs["members"])}
+	if err := h.writeGroup(r, group, true); err != nil {
 		return protocol.Resource{}, err
 	}
-	group := &store.Group{ID: "grp_" + crypto.RandomHex(12), DisplayName: stringValue(attrs, "displayName", ""), ExternalID: stringValue(attrs, "externalId", "")}
-	if err := h.store.Groups().CreateGroup(r.Context(), group); err != nil {
-		return protocol.Resource{}, scimStoreError(err, group.ID)
-	}
-	if err := h.replaceMembers(r, group.ID, nil, memberValues(attrs["members"])); err != nil {
-		return protocol.Resource{}, err
-	}
-	group.Members = memberValues(attrs["members"])
 	return groupResource(group), nil
 }
 func (h *groupResourceHandler) Get(r *http.Request, id string) (protocol.Resource, error) {
 	group, err := h.store.Groups().GetGroupByID(r.Context(), id)
 	if err != nil {
-		return protocol.Resource{}, scimStoreError(err, id)
+		return protocol.Resource{}, scimStoreError(r, err, id)
 	}
 	return groupResource(group), nil
 }
 func (h *groupResourceHandler) GetAll(r *http.Request, params protocol.ListRequestParams) (protocol.Page, error) {
 	groups, total, err := h.store.Groups().ListGroups(r.Context(), params.StartIndex-1, params.Count)
 	if err != nil {
-		return protocol.Page{}, scimStoreError(err, "")
+		return protocol.Page{}, scimStoreError(r, err, "")
 	}
 	resources := make([]protocol.Resource, 0, len(groups))
 	for _, group := range groups {
@@ -331,30 +325,23 @@ func (h *groupResourceHandler) GetAll(r *http.Request, params protocol.ListReque
 func (h *groupResourceHandler) Replace(r *http.Request, id string, attrs protocol.ResourceAttributes) (protocol.Resource, error) {
 	group, err := h.store.Groups().GetGroupByID(r.Context(), id)
 	if err != nil {
-		return protocol.Resource{}, scimStoreError(err, id)
-	}
-	old := group.Members
-	if err := h.checkMembers(r, memberValues(attrs["members"])); err != nil {
-		return protocol.Resource{}, err
+		return protocol.Resource{}, scimStoreError(r, err, id)
 	}
 	group.DisplayName = stringValue(attrs, "displayName", group.DisplayName)
 	group.ExternalID = stringValue(attrs, "externalId", group.ExternalID)
 	group.Members = memberValues(attrs["members"])
-	if err := h.store.Groups().UpdateGroup(r.Context(), group); err != nil {
-		return protocol.Resource{}, scimStoreError(err, id)
-	}
-	if err := h.replaceMembers(r, id, old, group.Members); err != nil {
+	if err := h.writeGroup(r, group, false); err != nil {
 		return protocol.Resource{}, err
 	}
 	return groupResource(group), nil
 }
 func (h *groupResourceHandler) Delete(r *http.Request, id string) error {
-	return scimStoreError(h.store.Groups().DeleteGroup(r.Context(), id), id)
+	return scimStoreError(r, h.store.Groups().DeleteGroup(r.Context(), id), id)
 }
 func (h *groupResourceHandler) Patch(r *http.Request, id string, operations []protocol.PatchOperation) (protocol.Resource, error) {
 	group, err := h.store.Groups().GetGroupByID(r.Context(), id)
 	if err != nil {
-		return protocol.Resource{}, scimStoreError(err, id)
+		return protocol.Resource{}, scimStoreError(r, err, id)
 	}
 	attrs := protocol.ResourceAttributes{"displayName": group.DisplayName, "members": memberMaps(group.Members)}
 	for _, op := range operations {
@@ -365,33 +352,16 @@ func (h *groupResourceHandler) Patch(r *http.Request, id string, operations []pr
 	return h.Replace(r, id, attrs)
 }
 
-// checkMembers refuses any member SCIM does not own, so a group cannot reach into another
-// directory's accounts.
-func (h *groupResourceHandler) checkMembers(r *http.Request, ids []string) error {
-	for _, id := range ids {
-		user, err := h.store.Users().GetUserByID(r.Context(), id)
-		if errors.Is(err, store.ErrNotFound) || (err == nil && user.SSOProvider != "scim") {
-			return protocolErrors.ScimError{ScimType: protocolErrors.ScimTypeInvalidValue, Detail: "member " + id + " is not a SCIM-provisioned user", Status: http.StatusBadRequest}
-		}
-		if err != nil {
-			return scimStoreError(err, id)
-		}
+// writeGroup writes the group and exactly its members in one transaction (store.WriteGroup):
+// a member SCIM does not own is refused, so a group cannot reach into another directory's
+// accounts, and a failure leaves nothing written, so the identity provider's retry starts clean.
+func (h *groupResourceHandler) writeGroup(r *http.Request, group *store.Group, create bool) error {
+	err := h.store.Groups().WriteGroup(r.Context(), group, create, "scim")
+	var member *store.GroupMemberError
+	if errors.As(err, &member) {
+		return protocolErrors.ScimError{ScimType: protocolErrors.ScimTypeInvalidValue, Detail: "member " + member.ID + " is not a SCIM-provisioned user", Status: http.StatusBadRequest}
 	}
-	return nil
-}
-
-func (h *groupResourceHandler) replaceMembers(r *http.Request, groupID string, old, next []string) error {
-	for _, id := range old {
-		if err := h.store.Groups().RemoveGroupMember(r.Context(), groupID, id); err != nil {
-			return scimStoreError(err, id)
-		}
-	}
-	for _, id := range next {
-		if err := h.store.Groups().AddGroupMember(r.Context(), groupID, id); err != nil {
-			return scimStoreError(err, id)
-		}
-	}
-	return nil
+	return scimStoreError(r, err, group.ID)
 }
 
 func groupResource(group *store.Group) protocol.Resource {
@@ -449,7 +419,7 @@ func statusFromActive(attrs protocol.ResourceAttributes) string {
 	}
 	return "active"
 }
-func scimStoreError(err error, id string) error {
+func scimStoreError(r *http.Request, err error, id string) error {
 	if err == nil {
 		return nil
 	}
@@ -464,26 +434,31 @@ func scimStoreError(err error, id string) error {
 		return err
 	}
 	// Anything else is a store that did not answer: nothing was written, so the identity
-	// provider retries the whole change.
-	log.Printf("[SCIM] store error on %s: %v", id, err)
+	// provider retries the whole change. The raw error is never logged: it can quote a submitted value.
+	log.Printf("[SCIM] store unavailable on %q: category=store_error code=%s", id, store.ErrorCode(err))
+	if flag, ok := r.Context().Value(unavailableKey{}).(*atomic.Bool); ok {
+		flag.Store(true)
+	}
 	return errUnavailable
 }
 
-// errUnavailable is a 500 to the SCIM library, which allows no other server error on writes;
-// unavailableAs503 answers it as 503 with Retry-After, so the identity provider retries.
-const unavailableDetail = "The service is temporarily unavailable; try again."
+// errUnavailable is a 500 to the SCIM library, which allows no other server error on writes.
+// scimStoreError also marks the request, and unavailableAs503 answers a marked 500 as 503 with
+// Retry-After, so the identity provider retries; any other 500 stays a 500.
+var errUnavailable = protocolErrors.ScimError{Detail: "The service is temporarily unavailable; try again.", Status: http.StatusInternalServerError}
 
-var errUnavailable = protocolErrors.ScimError{Detail: unavailableDetail, Status: http.StatusInternalServerError}
+type unavailableKey struct{}
 
 func unavailableAs503(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var unavailable atomic.Bool
 		hw := &holdServerError{ResponseWriter: w}
-		next.ServeHTTP(hw, r)
+		next.ServeHTTP(hw, r.WithContext(context.WithValue(r.Context(), unavailableKey{}, &unavailable)))
 		if !hw.held {
 			return
 		}
-		if bytes.Contains(hw.body.Bytes(), []byte(unavailableDetail)) {
-			body, _ := json.Marshal(map[string]any{"schemas": []string{"urn:ietf:params:scim:api:messages:2.0:Error"}, "detail": unavailableDetail, "status": "503"})
+		if unavailable.Load() {
+			body, _ := json.Marshal(map[string]any{"schemas": []string{"urn:ietf:params:scim:api:messages:2.0:Error"}, "detail": errUnavailable.Detail, "status": "503"})
 			w.Header().Set("Retry-After", "5")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = w.Write(body)

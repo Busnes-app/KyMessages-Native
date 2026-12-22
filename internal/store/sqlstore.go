@@ -1674,6 +1674,61 @@ func (g *groupStore) ListGroups(ctx context.Context, offset, limit int) ([]*Grou
 	return groups, count, rows.Err()
 }
 
+// GroupMemberError is WriteGroup's refusal of a member that is not an account of its provider.
+type GroupMemberError struct{ ID string }
+
+func (e *GroupMemberError) Error() string { return "group member " + e.ID + " is not allowed" }
+
+func (g *groupStore) WriteGroup(ctx context.Context, group *Group, create bool, memberProvider string) error {
+	tx, err := g.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := time.Now().UTC()
+	group.UpdatedAt = now
+	if create {
+		if group.CreatedAt.IsZero() {
+			group.CreatedAt = now
+		}
+		if _, err := tx.ExecContext(ctx, g.store.rebind(`INSERT INTO groups (id, display_name, external_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`),
+			group.ID, group.DisplayName, group.ExternalID, group.CreatedAt, group.UpdatedAt); err != nil {
+			return uniqueError(err)
+		}
+	} else {
+		res, err := tx.ExecContext(ctx, g.store.rebind(`UPDATE groups SET display_name = ?, external_id = ?, updated_at = ? WHERE id = ?`),
+			group.DisplayName, group.ExternalID, group.UpdatedAt, group.ID)
+		if err != nil {
+			return uniqueError(err)
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		if _, err := tx.ExecContext(ctx, g.store.rebind(`DELETE FROM group_members WHERE group_id = ?`), group.ID); err != nil {
+			return err
+		}
+	}
+	seen := make(map[string]bool, len(group.Members))
+	for _, id := range group.Members {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		var provider string
+		err := tx.QueryRowContext(ctx, g.store.rebind(`SELECT sso_provider FROM users WHERE id = ?`), id).Scan(&provider)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && provider != memberProvider) {
+			return &GroupMemberError{ID: id}
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, g.store.rebind(`INSERT INTO group_members (group_id, user_id) VALUES (?, ?)`), group.ID, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 func (g *groupStore) AddGroupMember(ctx context.Context, groupID, userID string) error {
 	q := g.store.rebind("INSERT INTO group_members (group_id, user_id) VALUES (?, ?) ON CONFLICT DO NOTHING")
 	_, err := g.store.db.ExecContext(ctx, q, groupID, userID)

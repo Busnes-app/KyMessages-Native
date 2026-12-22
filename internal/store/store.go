@@ -493,6 +493,11 @@ type GroupStore interface {
 	UpdateGroup(ctx context.Context, g *Group) error
 	DeleteGroup(ctx context.Context, id string) error
 	ListGroups(ctx context.Context, offset, limit int) ([]*Group, int, error)
+	// WriteGroup creates (create) or replaces a group with exactly g.Members in one transaction:
+	// every member must be an account whose SSO provider is memberProvider (else a
+	// *GroupMemberError naming it), the display name must be free (ErrAlreadyExists), and a
+	// replaced group must exist (ErrNotFound). On any failure nothing is written.
+	WriteGroup(ctx context.Context, g *Group, create bool, memberProvider string) error
 	AddGroupMember(ctx context.Context, groupID, userID string) error
 	RemoveGroupMember(ctx context.Context, groupID, userID string) error
 	GetUserGroups(ctx context.Context, userID string) ([]*Group, error)
