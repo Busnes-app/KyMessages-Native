@@ -253,7 +253,7 @@ func runServerWithConfig(cfg *config.Config, stop chan os.Signal, onReady func(a
 		dbPoolDone := make(chan struct{})
 		go dbPoolLoop(ctx, st, dbPoolDone)
 		pairingsDone := make(chan struct{})
-		maintenanceLoop(ctx, st, gate, cfg.Tenancy.IsMultiTenant(), pairingsDone)
+		maintenanceLoop(ctx, st, gate, cfg.Tenancy.IsMultiTenant(), srv.KeepIdleGuests, pairingsDone)
 		<-dbPoolDone
 		<-agentsDone
 		<-attachmentsDone

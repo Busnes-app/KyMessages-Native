@@ -73,9 +73,12 @@ func (s *Server) reconcileCallsLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			s.calls.ReconcileTenants(rctx)
-			cancel()
+			// While unavailable rooms are left over, the next pass starts at once.
+			for more := true; more && ctx.Err() == nil; {
+				rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				more = s.calls.ReconcileTenants(rctx)
+				cancel()
+			}
 		}
 	}
 }

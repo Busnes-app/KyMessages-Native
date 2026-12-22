@@ -377,6 +377,73 @@ describe('HybridCallController SFU/P2P handoff', () => {
     expect(audio.readyState).toBe('ended');
   });
 
+  // The server closes a call socket with 1013 "unavailable" when it cannot serve the session for
+  // now (and takes the call's seats): the call ends through onUnavailable, or as ended without
+  // it. A 1013 for overload only reconnects the socket: the call and its media stay.
+  it.each([
+    [true, 'unavailable'], [false, 'unavailable'], [true, 'call dispatch overloaded'],
+  ])('ends the call only when its socket closes as unavailable (onUnavailable %s, reason %s)', async (withHandler, reason) => {
+    vi.useFakeTimers();
+    class WireSocket {
+      static instances: WireSocket[] = [];
+      readyState = 0;
+      onopen: (() => void) | null = null;
+      onclose: ((ev: { code: number; reason: string }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onmessage: ((event: { data: string }) => void) | null = null;
+      constructor(readonly url: string) { WireSocket.instances.push(this); }
+      open() { this.readyState = 1; this.onopen?.(); }
+      emit(value: unknown) { this.onmessage?.({ data: JSON.stringify(value) }); }
+      send() {}
+      close(code = 1000, reason = '') { this.readyState = 3; this.onclose?.({ code, reason }); }
+    }
+    vi.stubGlobal('WebSocket', WireSocket);
+    const audio = makeFakeTrack('audio');
+    Object.defineProperty(navigator, 'mediaDevices', {
+      value: { getUserMedia: vi.fn().mockResolvedValue(makeFakeStream([audio])) }, configurable: true,
+    });
+    const response: CallJoinResponse = {
+      call_id: 'call_owned', room_id: 'room_owned', peer_id: 'peer_old',
+      call_ws_path: '/api/v1/rooms/room_owned/calls/ws', mode: 'sfu_livekit', epoch: 1,
+      sfu_sticky: true, ice_servers: [], livekit_url: 'wss://lk.example.test', livekit_token: 'initial', peers: [],
+    };
+    const onEnded = vi.fn();
+    const onUnavailable = vi.fn();
+    const onKeyFailure = vi.fn();
+    const controller = new HybridCallController({ localUserId: 'alice', localDisplayName: 'Alice', isGuest: false,
+      socket: () => ({ sendCallMedia: vi.fn() }) as unknown as ChatSocket, rejoin: vi.fn().mockResolvedValue(response),
+      onEnded, onKeyFailure, ...(withHandler ? { onUnavailable } : {}), onChange: () => undefined });
+    const started = controller.start(response, { audio: true, video: false, protectIp: true });
+    await Promise.resolve();
+    const wire = WireSocket.instances[0];
+    wire.open();
+    wire.emit({ t: 'hello' });
+    await started;
+    wire.close(1013, reason); // no `unavailable` event: the close alone carries it
+    await vi.advanceTimersByTimeAsync(0);
+    if (reason !== 'unavailable') {
+      expect(onUnavailable).not.toHaveBeenCalled();
+      expect(onEnded).not.toHaveBeenCalled();
+      expect(audio.readyState).toBe('live');
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(WireSocket.instances.length).toBeGreaterThan(1); // it reconnects
+      expect(onEnded).not.toHaveBeenCalled();
+      controller.dispose();
+      return;
+    }
+    if (withHandler) {
+      expect(onUnavailable).toHaveBeenCalledTimes(1);
+      expect(onEnded).not.toHaveBeenCalled();
+      controller.dispose();
+    } else {
+      expect(onEnded).toHaveBeenCalledTimes(1);
+      expect(audio.readyState).toBe('ended');
+    }
+    expect(onKeyFailure).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(WireSocket.instances).toHaveLength(1); // the ended call does not reconnect its socket
+  });
+
   it.each(['same-seat', 'replacement-seat', 'refused', 'unanswered-offerer', 'healthy-offerer'])('recovers P2P signaling without silently dropping media (%s)', async (scenario) => {
     vi.useFakeTimers();
     const isOfferer = scenario.endsWith('offerer');
@@ -919,6 +986,62 @@ describe('HybridCallController call encryption (E6)', () => {
       t.controller.dispose();
     }
   });
+
+  // A pipe that broke while its end was not meant to carry media (a camera turned off: no track;
+  // a transceiver negotiated inactive) is not forgotten: the same sender or receiver can be used
+  // again, and its frames would go nowhere. The call ends when it carries media again, and stays
+  // up while it does not; a link whose connection closed (the peer left) is forgotten.
+  for (const legacy of [false, true]) {
+    it(`ends the call when an end whose pipe broke while unused is used again (${legacy ? 'encoded streams' : 'worker'})`, async () => {
+      const make = async () => {
+        const failed = vi.fn();
+        const t = setup(false, false, legacy, failed);
+        await t.controller.start(t.response, { audio: false, video: false, protectIp: false });
+        await new Promise((r) => setTimeout(r, 0));
+        const pc = t.PeerConnection.instances[0];
+        const post = (t.workers[0] as unknown as { onmessage: ((e: { data: unknown }) => void) | null } | undefined)?.onmessage;
+        const end = (side: 'send' | 'recv') => side === 'send' ? pc.transceiver.sender : pc.transceiver.receiver;
+        const breakPipe = (side: 'send' | 'recv') => legacy
+          ? t.pipes.find((p) => p.side === side)!.c.error(new Error('pipe broke'))
+          : post!({ data: { pipe: { peer: 'z-bob', kind: 'audio', side, link: (end(side).transform as { options: { link: number } }).options.link } } });
+        return { t, pc, failed, breakPipe };
+      };
+      const cameraBack = await make();
+      const turnedActive = await make();
+      const stillOff = await make();
+      const left = await make();
+      const linksBefore = (left.t.controller as unknown as { frames: { linkCount: number } }).frames.linkCount;
+      vi.useFakeTimers();
+      try {
+        for (const c of [cameraBack, stillOff, left]) {
+          c.pc.transceiver.sender.track = null;
+          c.breakPipe('send');
+        }
+        turnedActive.pc.transceiver.currentDirection = 'inactive';
+        turnedActive.breakPipe('recv');
+        await vi.advanceTimersByTimeAsync(10_000); // past the grace: each is retired, none ends the call
+        for (const c of [cameraBack, turnedActive, stillOff, left]) expect(c.failed).not.toHaveBeenCalled();
+
+        left.t.controller.handleCallState({ call_id: 'c', room_id: 'r', mode: 'p2p_mesh', epoch: 1, sfu_sticky: false, active: true,
+          peers: left.t.response.peers.filter((p) => p.peer_id !== 'z-bob') });
+        expect(left.pc.close).toHaveBeenCalled();
+        expect((left.t.controller as unknown as { frames: { linkCount: number } }).frames.linkCount).toBeLessThan(linksBefore);
+        left.pc.transceiver.sender.track = { readyState: 'live' };
+        cameraBack.pc.transceiver.sender.track = { readyState: 'live' }; // replaceTrack on the same sender
+        turnedActive.pc.transceiver.currentDirection = 'sendrecv'; // a renegotiation made it active again
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(cameraBack.failed).toHaveBeenCalledExactlyOnceWith(false, 'Encrypted call media stopped: the call encryption failed');
+        expect(turnedActive.failed).toHaveBeenCalledExactlyOnceWith(false, 'Encrypted call media stopped: the call encryption failed');
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(stillOff.failed).not.toHaveBeenCalled();
+        expect(left.failed).not.toHaveBeenCalled();
+        expect(cameraBack.failed).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+        for (const c of [cameraBack, turnedActive, stillOff, left]) c.t.controller.dispose();
+      }
+    });
+  }
 
   // The frame cipher keeps no link of a connection that closed: many joins and leaves bring the
   // link count back to where it started.

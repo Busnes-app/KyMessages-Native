@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/rtc"
 	"io"
@@ -161,7 +163,8 @@ func TestSharedLobbyAdmissionLapsesWithoutAnyReplica(t *testing.T) {
 func TestSharedLobbyPollingGuestStaysWaiting(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	st, err := store.Open(ctx, testdb.Config(t))
+	dbCfg := testdb.Config(t)
+	st, err := store.Open(ctx, dbCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,13 +175,13 @@ func TestSharedLobbyPollingGuestStaysWaiting(t *testing.T) {
 	}
 	l := NewLobbyManager(NewHub(&captureBus{}), nil)
 	l.UseShared(st.GuestSessions())
-	l.SetLeaveGrace(400 * time.Millisecond)
+	l.SetLeaveGrace(time.Hour) // a presence window of 75 minutes; time passes in the stored presence
 	s, err := l.Knock(ctx, sharedInviteFixture(t, st, res.Meeting, "k"), res.Meeting, nil, "Visitor")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for range 12 { // 1.2 s, well past the 500 ms presence window
-		time.Sleep(100 * time.Millisecond)
+	for range 3 { // a poll every 45 minutes: without its refresh, the second comes too late
+		setSharedPresence(t, dbCfg, s.GuestID, fmt.Sprintf("seen_at - %d", (45*time.Minute).Milliseconds()))
 		if _, ok := l.GetBySecret(s.SessionSecret); !ok {
 			t.Fatal("a polling guest lapsed")
 		}
@@ -257,8 +260,14 @@ func TestSharedLobbyConnectedGuestSurvivesAnOutage(t *testing.T) {
 	l.mu.Unlock()
 	ageSharedPresence(t, dbCfg, s.GuestID)
 	active := func(context.Context, string) (bool, error) { return true, nil }
-	if !l.GuestCheck(active, st.Chat())(s.GuestID) {
+	if ok, _ := l.GuestCheck(active, st.Chat())(s.GuestID); !ok {
 		t.Fatal("a guest still connected here was dropped after the outage")
+	}
+	undecided := func(context.Context, string) (bool, error) {
+		return false, fmt.Errorf("directory out of date: %w", ErrUnavailable)
+	}
+	if ok, err := l.GuestCheck(undecided, st.Chat())(s.GuestID); ok || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("undecided org check = %v, %v; want false, ErrUnavailable", ok, err)
 	}
 	// A guest with no socket here gets no such refresh.
 	s2, err := l.Knock(ctx, sharedInviteFixture(t, st, res.Meeting, "k2"), res.Meeting, nil, "Other")
@@ -266,7 +275,7 @@ func TestSharedLobbyConnectedGuestSurvivesAnOutage(t *testing.T) {
 		t.Fatal(err)
 	}
 	ageSharedPresence(t, dbCfg, s2.GuestID)
-	if l.GuestCheck(active, st.Chat())(s2.GuestID) {
+	if ok, _ := l.GuestCheck(active, st.Chat())(s2.GuestID); ok {
 		t.Fatal("a guest with no socket here was kept alive by the check")
 	}
 }
@@ -324,6 +333,12 @@ func TestSharedGuestRevocationRemovesRemoteCallWithoutSocket(t *testing.T) {
 // Backdate the database fixture to model elapsed presence without sleeps or scheduler margins.
 func ageSharedPresence(t *testing.T, cfg config.DatabaseConfig, id string) {
 	t.Helper()
+	setSharedPresence(t, cfg, id, "0")
+}
+
+// setSharedPresence sets a guest's stored seen_at to a SQL expression.
+func setSharedPresence(t *testing.T, cfg config.DatabaseConfig, id, seenAt string) {
+	t.Helper()
 	driver, ph := "sqlite", "?"
 	if cfg.Driver == "postgres" {
 		driver, ph = "pgx", "$1"
@@ -333,7 +348,7 @@ func ageSharedPresence(t *testing.T, cfg config.DatabaseConfig, id string) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec("UPDATE meeting_guest_sessions SET seen_at = 0 WHERE guest_id = "+ph, id); err != nil {
+	if _, err := db.Exec("UPDATE meeting_guest_sessions SET seen_at = "+seenAt+" WHERE guest_id = "+ph, id); err != nil {
 		t.Fatal(err)
 	}
 }

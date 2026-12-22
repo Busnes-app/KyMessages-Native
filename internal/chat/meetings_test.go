@@ -9,6 +9,12 @@ import (
 	"github.com/Busnes-app/ky_server_base/internal/store"
 )
 
+// GetBySecret is SessionBySecret for tests that only ask whether the session is there.
+func (l *LobbyManager) GetBySecret(secret string) (*GuestSession, bool) {
+	s, err := l.SessionBySecret(secret)
+	return s, err == nil
+}
+
 func TestLobbyKnockAdmitSingleSessionAndLeaveGrace(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

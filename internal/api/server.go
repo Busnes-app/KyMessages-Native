@@ -324,14 +324,6 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 	}
 	callMgr := chat.NewCallManager(chatStore, chatHub, nativeLK, cfg.RTC.STUNURLs)
 	lobbyMgr := chat.NewLobbyManager(chatHub, callMgr)
-	chatHub.SetDisconnectHandler(func(userID string, isGuest bool, remainingConns int) {
-		if !cfg.Tenancy.IsMultiTenant() {
-			callMgr.HandleDisconnect(userID, remainingConns)
-		}
-		if isGuest {
-			lobbyMgr.HandleDisconnect(userID, remainingConns)
-		}
-	})
 
 	var blobStore blobs.Backend
 	var blobsErr error
@@ -428,6 +420,8 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		lobbyMgr.UseShared(st.GuestSessions())
 		callMgr.EnableRoomRouting()
 		chatHub.EnableRoomCalls(callMgr.HandleRoomDisconnect)
+		// A stale organization directory ends every call on its next reconciliation.
+		callMgr.SetUnavailableCheck(s.tenancyStale)
 	}
 
 	// Every step runs; any failure is returned so a pending org revocation stays pending (DB-M6).
@@ -443,6 +437,8 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		return s.eraseUser(ctx, user, revokeUser)
 	})
 	chatHub.SetGuestCheck(lobbyMgr.GuestCheck(s.isMeetingGuestsAllowed, chatStore))
+	chatHub.SetDisconnectHandler(s.chatDisconnected)
+	lobbyMgr.SetAvailability(s.guestsServed)
 	if chatStore != nil {
 		chatHub.SetGuestHistory(lobbyMgr.GuestFloor, func(ctx context.Context, tenantID, roomID, messageID string) (int64, error) {
 			m, err := chatStore.GetMessage(ctx, tenantID, roomID, messageID)

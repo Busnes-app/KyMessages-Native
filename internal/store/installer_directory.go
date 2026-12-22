@@ -165,6 +165,15 @@ func (s *SQLStore) InstallerUserAllowed(ctx context.Context, u *User) (bool, err
 	if err != nil {
 		return false, err
 	}
+	return s.InstallerUserAllowedWith(ctx, u, raw, true)
+}
+
+// InstallerUserAllowedWith is InstallerUserAllowed with installer.config already read on the
+// primary in this request (GetSessionForRequest): raw is its value when set.
+func (s *SQLStore) InstallerUserAllowedWith(ctx context.Context, u *User, raw string, set bool) (bool, error) {
+	if u.SSOProvider != "kyidentity" || !set {
+		return true, nil
+	}
 	var cfg struct {
 		SSO struct {
 			IssuerURL string `json:"issuerUrl"`
