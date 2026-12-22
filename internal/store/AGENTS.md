@@ -216,7 +216,8 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   (`lockFreeTenantsTx`, `SKIP LOCKED`; a foreign-key check does not count) and return the orgs
   they skipped, so a stuck row costs only its own org; numbering a single org, as an upload does,
   waits for its row (`TestLowerPoolCeilingIsStoredDuringAnUpload`). `RecordStalePoolReport` answers
-  `ErrPoolUnavailable` for such a row. Keep the pool columns free of
+  `ErrPoolUnavailable` for such a row. Lock `tenants` rows with `FOR NO KEY UPDATE`, never `FOR UPDATE`:
+  every insert that references the org would make its row look locked. Keep the pool columns free of
   constraints: one bad value would fail its whole batch. Several
   quota locks are only ever taken through `lockAttachmentQuotasTx`, in the order of the lock key
   (`hashtext`), not of the org ID (`TestQuotaLocksAreTakenInKeyOrder`). `SetPoolGrant`

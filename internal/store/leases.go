@@ -134,8 +134,9 @@ func leaseTable(leases []Lease) (with string, args []any) {
 	return `WITH v (name, holder) AS (VALUES ` + strings.TrimSuffix(strings.Repeat(`(CAST(? AS TEXT), CAST(? AS TEXT)),`, len(leases)), ",") + `)`, args
 }
 
-// skipLocked ends a SELECT of rows about to be changed: on PostgreSQL it locks them and leaves out
-// those another transaction has locked. SQLite has no row locks.
+// skipLocked ends a SELECT of job_leases rows about to be changed: on PostgreSQL it locks them and
+// leaves out those another transaction has locked. Not for a table others reference: a foreign-key
+// check would make its row look locked. SQLite has no row locks.
 func (s *SQLStore) skipLocked() string {
 	if s.driver == "postgres" {
 		return ` FOR UPDATE SKIP LOCKED`

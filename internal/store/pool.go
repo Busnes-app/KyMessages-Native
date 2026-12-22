@@ -274,7 +274,11 @@ func (c *chatStore) RecordStalePoolReport(ctx context.Context, tenantID string, 
 		return ErrInvalidInput
 	}
 	const fenced = ` FROM tenants WHERE id = ? AND pool_seq = ?`
-	res, err := c.store.db.ExecContext(ctx, c.store.rebind(`UPDATE tenants SET pool_required_seq = ?, pool_ceiling_bytes = NULL, pool_expires_at = NULL WHERE id IN (SELECT id`+fenced+c.store.skipLocked()+`)`), heldSeq, tenantID, sentSeq)
+	lock := ""
+	if c.store.driver == "postgres" {
+		lock = ` FOR NO KEY UPDATE SKIP LOCKED` // as lockFreeTenantsTx: a foreign-key check does not count
+	}
+	res, err := c.store.db.ExecContext(ctx, c.store.rebind(`UPDATE tenants SET pool_required_seq = ?, pool_ceiling_bytes = NULL, pool_expires_at = NULL WHERE id IN (SELECT id`+fenced+lock+`)`), heldSeq, tenantID, sentSeq)
 	if err != nil {
 		return err
 	}

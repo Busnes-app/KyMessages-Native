@@ -236,9 +236,12 @@ func TestLockedLeaseHoldsUpNoOther(t *testing.T) {
 		return nil
 	})
 	release()
-	if err := s.chat.RecordStalePoolReport(ctx, org, 0, 7); err != nil {
-		t.Fatal(err)
-	}
+	// An open transaction that inserted a row referencing the org, as every message does, is no such lock.
+	release = lock(`INSERT INTO tenant_pending_revocations (tenant_id) VALUES ($1)`, org)
+	step("stale fence beside an insert for the org", func(ctx context.Context) error {
+		return s.chat.RecordStalePoolReport(ctx, org, 0, 7)
+	})
+	release()
 	// A report that is no longer the latest fences nothing.
 	if err := s.chat.RecordStalePoolReport(ctx, org, 5, 9); err != nil {
 		t.Fatal(err)
