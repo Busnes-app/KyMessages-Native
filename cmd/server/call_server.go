@@ -92,6 +92,12 @@ func runCallServer(args []string, in io.Reader, out io.Writer) error {
 		return fmt.Errorf("DB error: %w", err)
 	}
 	defer st.Close()
+	return applyCallServer(ctx, st, cmd, in, out)
+}
+
+// applyCallServer shows the active call server or runs cmd, asking for a confirmation where it
+// makes rooms count as gone.
+func applyCallServer(ctx context.Context, st store.Store, cmd store.CallServerCommand, in io.Reader, out io.Writer) error {
 	if cmd.Op == "status" {
 		state, err := st.Chat().CallServer(ctx)
 		if err != nil {
