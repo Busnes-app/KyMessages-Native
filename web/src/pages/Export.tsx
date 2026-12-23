@@ -1,0 +1,187 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { fetchRooms } from '../chat/client';
+import { saveBlob } from '../chat/files';
+import { keyringActive, wrapSecrets } from '../chat/keyring';
+import { sortRooms } from '../chat/state';
+import { formatBytes, type ChatRoomSummary } from '../chat/types';
+import { KeyringLocked, useKeyringStatus } from '../components/chat/EncryptionIdentity';
+import { LegalFooter } from '../components/LegalFooter';
+import { LicenseFooter } from '../components/LicenseFooter';
+import type { SessionUser } from '../dto';
+import { roomTitle } from '../export/pages';
+import { runExport, type Progress } from '../export/run';
+
+type State =
+  | { kind: 'idle' }
+  | { kind: 'running'; progress?: Progress }
+  | { kind: 'done'; problems: number; stopped?: string };
+
+const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`;
+
+/** Saves the user's own rooms as zip files, made in this browser (export/run.ts). */
+export const ExportPanel: React.FC<{ user: SessionUser; appName: string }> = ({ user, appName }) => {
+  const keyring = useKeyringStatus();
+  const [rooms, setRooms] = useState<ChatRoomSummary[] | null>(null);
+  const [left, setLeft] = useState<ReadonlySet<string>>(new Set());
+  const [state, setState] = useState<State>({ kind: 'idle' });
+  const [parts, setParts] = useState<{ zip: Blob; name: string }[]>([]);
+  const [error, setError] = useState('');
+  const run = useRef<AbortController | null>(null);
+
+  const load = useCallback(async () => {
+    setError('');
+    try {
+      setRooms(sortRooms(await fetchRooms()));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not load rooms');
+    }
+  }, []);
+  useEffect(() => {
+    void load();
+    return () => run.current?.abort();
+  }, [load]);
+
+  const running = state.kind === 'running';
+  useEffect(() => {
+    if (!running) return;
+    const stay = (e: BeforeUnloadEvent) => e.preventDefault();
+    window.addEventListener('beforeunload', stay);
+    return () => window.removeEventListener('beforeunload', stay);
+  }, [running]);
+
+  const chosen = rooms?.filter((r) => !left.has(r.id)) ?? [];
+
+  const start = async () => {
+    if (!user.id) return;
+    const mine = new AbortController();
+    run.current = mine;
+    setError('');
+    setParts([]);
+    setState({ kind: 'running' });
+    try {
+      const result = await runExport({
+        user: { id: user.id, name: user.display_name || user.username },
+        appName,
+        rooms: chosen,
+        secrets: keyringActive() ? await wrapSecrets() : undefined,
+        signal: mine.signal,
+        onProgress: (progress) => { if (run.current === mine) setState({ kind: 'running', progress }); },
+        onPart: (zip, name) => {
+          saveBlob(zip, name);
+          setParts((p) => [...p, { zip, name }]);
+        },
+      });
+      setState({ kind: 'done', ...result });
+    } catch (e) {
+      if (mine.signal.aborted) return;
+      setState({ kind: 'idle' });
+      setError(e instanceof Error ? e.message : 'The export failed');
+    }
+  };
+
+  const cancel = () => {
+    run.current?.abort();
+    setState({ kind: 'idle' });
+  };
+
+  const progress = state.kind === 'running' ? state.progress : undefined;
+  return (
+    <section className="panel" aria-labelledby="export-title" style={{ display: 'flex', flexDirection: 'column', gap: '12px', fontSize: '14px' }}>
+      <h2 id="export-title" style={{ fontSize: '15px' }}>Export your messages</h2>
+      <p style={{ color: 'var(--ink)', fontSize: '13px' }}>
+        Saves the messages and files of the rooms you are in as zip files you can read without {appName}. They are opened in
+        this browser and saved unencrypted, so keep them somewhere safe. Rooms you have left are not included.
+      </p>
+      {keyring.kind === 'locked' && (
+        <>
+          <KeyringLocked code={keyring.code} />
+          <p>Unlock first. Without it, messages whose keys are not in this browser cannot be read and are only listed.</p>
+        </>
+      )}
+      {error && (
+        <div className="dr-alert dr-alert-error" role="alert">
+          <span>{error}</span>
+          {!rooms && <button type="button" className="btn-secondary" onClick={() => void load()}>Try again</button>}
+        </div>
+      )}
+      {rooms?.length === 0 && <p>You are in no rooms, so there is nothing to export.</p>}
+      {rooms && rooms.length > 0 && (
+        <fieldset disabled={running} style={{ border: '1px solid var(--line)', borderRadius: '6px', padding: '8px 12px', maxHeight: '16rem', overflowY: 'auto', minWidth: 0 }}>
+          <legend style={{ padding: '0 4px' }}>Rooms ({chosen.length} of {rooms.length})</legend>
+          <label style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+            <input type="checkbox" checked={left.size === 0} onChange={(e) => setLeft(e.target.checked ? new Set() : new Set(rooms.map((r) => r.id)))} />
+            <strong>All rooms</strong>
+          </label>
+          {rooms.map((r) => (
+            <label key={r.id} style={{ display: 'flex', gap: '8px', alignItems: 'center', overflowWrap: 'anywhere' }}>
+              <input
+                type="checkbox"
+                checked={!left.has(r.id)}
+                onChange={(e) => {
+                  const next = new Set(left);
+                  if (e.target.checked) next.delete(r.id);
+                  else next.add(r.id);
+                  setLeft(next);
+                }}
+              />
+              {roomTitle(r)}
+            </label>
+          ))}
+        </fieldset>
+      )}
+      {rooms && rooms.length > 0 && (
+        <div style={{ display: 'flex', gap: '8px' }}>
+          {running
+            ? <button type="button" className="btn-secondary" onClick={cancel}>Cancel</button>
+            : <button type="button" disabled={chosen.length === 0 || keyring.kind === 'loading'} onClick={() => void start()}>Export</button>}
+        </div>
+      )}
+      <div role="status">
+        {running && (
+          <p>
+            {progress
+              ? `${progress.done} of ${plural(progress.rooms, 'room')} done: ${plural(progress.messages, 'message')}, ${plural(progress.files, 'file')}.${progress.room ? ` Reading ${progress.room}…` : ''}`
+              : 'Opening your keys…'}
+            {' '}Keep this page open. If your browser asks to download several files, allow it.
+          </p>
+        )}
+        {state.kind === 'done' && (
+          <p>
+            {state.stopped ?? 'The export is complete.'}
+            {state.problems > 0 && ` ${plural(state.problems, 'item')} could not be exported: index.html in the ${parts.length > 1 ? 'last part' : 'zip'} lists what and why.`}
+            {parts.length > 1 && ` It has ${parts.length} parts: unpack them all and put their contents together in one folder.`}
+          </p>
+        )}
+      </div>
+      {parts.length > 0 && (
+        <ul style={{ margin: 0, paddingLeft: '18px' }}>
+          {parts.map((p) => (
+            <li key={p.name} style={{ overflowWrap: 'anywhere' }}>
+              {p.name} ({formatBytes(p.zip.size)}){' '}
+              <button type="button" className="btn-secondary" onClick={() => saveBlob(p.zip, p.name)}>Save again</button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+};
+
+/** The whole app for a sign-in that may only export (`export_only` from /api/auth/me). */
+export const ExportOnly: React.FC<{ user: SessionUser; appName: string; version?: string; error?: React.ReactNode; onLogout: () => void }> = ({ user, appName, version, error, onLogout }) => (
+  <main className="ky-content" style={{ maxWidth: '760px', margin: '0 auto', padding: '32px 20px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
+    <header style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+      <img src="/app-icon.png" width={32} height={32} alt="" />
+      <h1 style={{ fontSize: '20px', flex: 1 }}>{appName}</h1>
+      <button type="button" className="btn-secondary" onClick={onLogout}>Sign out</button>
+    </header>
+    <p>
+      {appName} is not available to your organization at the moment, but you can still save your own messages and files.
+      This sign-in lasts one hour; you can sign in again if you need longer.
+    </p>
+    {error}
+    <ExportPanel user={user} appName={appName} />
+    <LicenseFooter version={version} className="ky-content-foot" />
+    <LegalFooter />
+  </main>
+);

@@ -168,9 +168,9 @@ export async function openDirectMessage(dmUserId: string): Promise<{ room: ChatR
   return { room: parseRoom(data.room), created: bool(data.created) };
 }
 
-export async function fetchRoomDetail(roomId: string): Promise<ChatRoomDetail> {
+export async function fetchRoomDetail(roomId: string, signal?: AbortSignal): Promise<ChatRoomDetail> {
   return parseRoomDetail(
-    await apiJSON(`/api/v1/rooms/${encodeURIComponent(roomId)}`, {}, 'Could not load room details'),
+    await apiJSON(`/api/v1/rooms/${encodeURIComponent(roomId)}`, { signal }, 'Could not load room details'),
   );
 }
 
@@ -211,15 +211,23 @@ export async function fetchMessages(
   roomId: string,
   opts: { before?: number; after?: number; limit?: number } = {},
 ): Promise<ChatMessagesPage> {
+  const page = await fetchSealedMessages(roomId, opts);
+  return { ...page, messages: await openMessages(page.messages) };
+}
+
+/** A page of messages as stored: the encrypted ones still sealed (chat/e2ee.ts openMessage). */
+export async function fetchSealedMessages(
+  roomId: string,
+  opts: { before?: number; after?: number; limit?: number; signal?: AbortSignal } = {},
+): Promise<ChatMessagesPage> {
   const qs = new URLSearchParams();
   if (opts.before && opts.before > 0) qs.set('before', String(opts.before));
   if (opts.after && opts.after > 0) qs.set('after', String(opts.after));
   if (opts.limit && opts.limit > 0) qs.set('limit', String(opts.limit));
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
-  const page = parseMessagesPage(
-    await apiJSON(`/api/v1/rooms/${encodeURIComponent(roomId)}/messages${suffix}`, {}, 'Could not load messages'),
+  return parseMessagesPage(
+    await apiJSON(`/api/v1/rooms/${encodeURIComponent(roomId)}/messages${suffix}`, { signal: opts.signal }, 'Could not load messages'),
   );
-  return { ...page, messages: await openMessages(page.messages) };
 }
 
 /** One message, read from the primary: the exact row a slim edit frame names. */

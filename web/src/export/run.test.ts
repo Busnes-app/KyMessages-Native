@@ -1,0 +1,361 @@
+import 'fake-indexeddb/auto';
+import { readFileSync } from 'node:fs';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { httpFake } from '../chat/httpFake';
+import { parseRoomSummary, type ChatRoomSummary } from '../chat/types';
+import { encryptBlob } from '../crypto/attachments';
+import { CryptoEngine } from '../crypto/engine';
+import { FakeKeyServer } from '../crypto/fakeKeyServer';
+import { loadCryptoSync } from '../crypto/index';
+import { deleteCryptoStores, openCryptoStore } from '../crypto/store';
+import { loadPQCFrom } from '../pqc/index';
+import { runExport, type ExportRequest } from './run';
+
+vi.mock('../crypto/index', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../crypto/index')>();
+  return { ...real, loadCrypto: async () => real.loadCryptoSync(readFileSync('src/crypto/pkg/kycrypto_bg.wasm')) };
+});
+vi.mock('../pqc/index', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../pqc/index')>();
+  return { ...real, loadPQC: () => real.loadPQCFrom(readFileSync('src/pqc/pqc.wasm')) };
+});
+
+beforeAll(async () => {
+  loadCryptoSync(readFileSync('src/crypto/pkg/kycrypto_bg.wasm'));
+  await loadPQCFrom(readFileSync('src/pqc/pqc.wasm'));
+});
+
+const SECRETS = { master: btoa('\x01'.repeat(32)).replace(/=/g, ''), backup: btoa('\x02'.repeat(32)).replace(/=/g, '') };
+const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { 'Content-Type': 'application/json' } });
+
+interface Row { id: string; seq: number; sender_id: string; sender_name: string; body: string; encoding: string; created_at: number; [k: string]: unknown }
+
+/** The server as one member's browser sees it: rooms, messages, files and the key routes. */
+class World {
+  readonly keys = new FakeKeyServer();
+  readonly rooms = new Map<string, { name: string; kind: string; rows: Row[] }>();
+  readonly files = new Map<string, Uint8Array>();
+  readonly calls: { method: string; path: string; at: number }[] = [];
+  readonly engines: CryptoEngine[] = [];
+  /** Answers a request instead of the server. */
+  answer: (path: string) => Response | Promise<Response> | undefined = () => undefined;
+  filesOpen = 0;
+  filesPeak = 0;
+
+  async device(user: string, store: string): Promise<CryptoEngine> {
+    const e = await CryptoEngine.open(user, this.keys.as(user), await openCryptoStore(store));
+    this.engines.push(e);
+    return e;
+  }
+
+  room(id: string, name: string, kind = 'channel'): void {
+    this.rooms.set(id, { name, kind, rows: [] });
+    this.keys.join(id, 'u_alice', 'u_bob');
+  }
+
+  post(room: string, row: Partial<Row>): Row {
+    const rows = this.rooms.get(room)!.rows;
+    const seq = rows.length + 1;
+    const full = { id: `${room}-m${seq}`, seq, room_id: room, sender_id: 'u_bob', sender_name: 'Bob', body: '', encoding: 'plain_v1', created_at: 1_700_000_000_000 + seq * 1000, ...row };
+    rows.push(full);
+    return full;
+  }
+
+  async send(room: string, from: CryptoEngine, body: string, inner: Record<string, unknown> = {}, row: Partial<Row> = {}): Promise<Row> {
+    return this.post(room, { sender_id: from.userId, sender_name: from.userId === 'u_bob' ? 'Bob' : 'Alice', encoding: 'e2ee_room_v1', body: await from.encrypt(room, { type: 'text', body, ...inner }), ...row });
+  }
+
+  summaries(): ChatRoomSummary[] {
+    return [...this.rooms].map(([id, r]) => parseRoomSummary({ id, tenant_id: 't', kind: r.kind, name: r.name, topic: '', is_private: true, last_seq: r.rows.length, created_by: 'u_bob', created_at: 1, role: 'member', last_read_seq: 0, unread_count: 0, notify_mode: 'all' }));
+  }
+
+  fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const url = new URL(String(input), 'http://x');
+    const method = init?.method ?? 'GET';
+    this.calls.push({ method, path: url.pathname, at: Date.now() });
+    const held = await this.answer(url.pathname + url.search);
+    if (held) return held;
+    if (url.pathname.startsWith('/api/v1/keys/')) return httpFake(this.keys, 'u_alice')(input, init);
+    if (url.pathname === '/api/v1/users') return json({ users: [{ id: 'u_alice', username: 'alice', display_name: 'Alice' }, { id: 'u_bob', username: 'bob', display_name: 'Bob' }] });
+    const file = /^\/api\/v1\/attachments\/(.+)$/.exec(url.pathname);
+    if (file) {
+      this.filesPeak = Math.max(this.filesPeak, ++this.filesOpen);
+      await new Promise((r) => setTimeout(r, 5));
+      this.filesOpen--;
+      const bytes = this.files.get(file[1]);
+      return bytes ? new Response(bytes as BodyInit) : json({ error: 'Attachment not found' }, 404);
+    }
+    const m = /^\/api\/v1\/rooms\/([^/]+)(\/messages)?$/.exec(url.pathname);
+    const room = m && this.rooms.get(m[1]);
+    if (!m || !room) return json({ error: 'Room not found' }, 404);
+    const member = (id: string) => ({ tenant_id: 't', room_id: m[1], user_id: id, role: 'member', last_read_seq: 0, notify_mode: 'all', joined_at: 1 });
+    if (!m[2]) return json({ room: { ...this.summaries().find((r) => r.id === m[1]) }, member: member('u_alice'), members: [member('u_alice'), member('u_bob')] });
+    const before = Number(url.searchParams.get('before'));
+    const older = room.rows.filter((r) => r.seq < before);
+    const limit = Number(url.searchParams.get('limit'));
+    return json({ messages: older.slice(-limit), has_more: older.length > limit });
+  };
+}
+
+/** The entries of a stored zip, read through its central directory. */
+async function unzip(zip: Blob): Promise<Map<string, Uint8Array>> {
+  const bytes = new Uint8Array(await zip.arrayBuffer());
+  const v = new DataView(bytes.buffer);
+  const end = bytes.length - 22;
+  expect(v.getUint32(end, true)).toBe(0x06054b50);
+  const out = new Map<string, Uint8Array>();
+  for (let i = 0, at = v.getUint32(end + 16, true); i < v.getUint16(end + 10, true); i++) {
+    expect(v.getUint32(at, true)).toBe(0x02014b50);
+    const size = v.getUint32(at + 20, true);
+    const name = v.getUint16(at + 28, true);
+    const local = v.getUint32(at + 42, true);
+    const start = local + 30 + v.getUint16(local + 26, true);
+    out.set(new TextDecoder().decode(bytes.subarray(at + 46, at + 46 + name)), bytes.slice(start, start + size));
+    at += 46 + name;
+  }
+  return out;
+}
+
+let world: World;
+let alice: CryptoEngine;
+let bob: CryptoEngine;
+beforeEach(async () => {
+  world = new World();
+  // Alice's other browser and Bob's; the browser that exports holds nothing.
+  alice = await world.device('u_alice', 'alice_other');
+  await (await alice.prepareIdentity(false, SECRETS)).commit();
+  bob = await world.device('u_bob', 'bob');
+  await (await bob.prepareIdentity()).commit();
+  vi.stubGlobal('fetch', vi.fn(world.fetch));
+});
+afterEach(async () => {
+  for (const e of world.engines) e.close();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  localStorage.clear();
+  await deleteCryptoStores();
+});
+
+/** The other browser reads its mail, so the room keys are in the key backup. */
+async function backedUp(sessions: number): Promise<void> {
+  await alice.receive();
+  await vi.waitFor(() => expect(world.keys.backups.get('u_alice')?.size).toBe(sessions));
+  world.calls.length = 0;
+}
+
+async function run(over: Partial<ExportRequest> = {}) {
+  const parts: { zip: Blob; name: string }[] = [];
+  const result = await runExport({
+    user: { id: 'u_alice', name: 'Alice' }, appName: 'KyMessages', rooms: world.summaries(), secrets: SECRETS, signal: new AbortController().signal,
+    onProgress: () => undefined, onPart: (zip, name) => parts.push({ zip, name }), ...over,
+  });
+  const files = new Map<string, Uint8Array>();
+  for (const p of parts) for (const [k, v] of await unzip(p.zip)) files.set(k, v);
+  const text = (path: string) => new TextDecoder().decode(files.get(path));
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const room = (dir: string) => JSON.parse(text(`rooms/${dir}/messages.json`)) as any;
+  return { parts, result, files, text, room };
+}
+
+async function upload(id: string, content: string): Promise<Record<string, unknown>> {
+  const { ciphertext, sealed } = await encryptBlob(new Blob([content]), 'file');
+  world.files.set(id, ciphertext);
+  return { attachment_id: id, ...sealed, name: `${id}.txt`, mime_type: 'text/plain' };
+}
+const row = (id: string, size = 1) => ({ id, room_id: 'r1', filename: 'encrypted.bin', mime_type: 'application/octet-stream', size_bytes: size });
+
+describe('export from a browser that holds nothing', () => {
+  it('opens messages and files with the account key, and only reads', async () => {
+    world.room('r1', 'General');
+    await world.send('r1', bob, 'hello <b>Alice</b>');
+    const mine = await world.send('r1', alice, 'my answer', { type: 'reply', reply_to_id: 'r1-m1' }, { reply_to_id: 'r1-m1', reactions: [{ emoji: '👍', user_ids: ['u_bob'], count: 1 }] });
+    await world.send('r1', bob, 'a file', { type: 'attachment', ref: 'client_ref_1', files: [await upload('f1', 'file content')] }, { attachments: [row('f1')] });
+    await backedUp(2);
+
+    const x = await run();
+    expect(x.result).toEqual({ problems: 0, stopped: undefined });
+    expect(x.parts.map((p) => p.name)).toEqual([expect.stringMatching(/^kymessages-export-\d{4}-\d\d-\d\d-\d{4}\.zip$/)]);
+    expect(x.room('1-General').messages.map((m: { text: string }) => m.text)).toEqual(['hello <b>Alice</b>', 'my answer', 'a file']);
+    expect(x.room('1-General').messages[1]).toMatchObject({ id: mine.id, sender: 'Alice', encrypted: true, reply_to_id: 'r1-m1', reactions: [{ emoji: '👍', user_ids: ['u_bob'] }] });
+    const [file] = x.room('1-General').messages[2].files as { path: string }[];
+    expect(file.path).toBe('rooms/1-General/files/3-1-f1.txt');
+    expect(x.text(file.path)).toBe('file content');
+    // The page escapes what people wrote and refuses to load anything.
+    const page = x.text('rooms/1-General/messages.html');
+    expect(page).toContain('hello &#60;b&#62;Alice&#60;/b&#62;');
+    expect(page).not.toContain('<b>Alice');
+    expect(page).toContain("default-src 'none'");
+    expect(page).toContain('href="files/3-1-f1.txt"');
+    expect(page).toContain('href="#m-1"');
+    expect(x.text('index.html')).toContain('Everything in these rooms was exported.');
+    // Neither the file keys nor the sealed text are in the export.
+    for (const name of x.files.keys()) if (/\.(html|json)$/.test(name)) expect(x.text(name)).not.toMatch(/nonce_prefix|ciphertext|session_id/);
+
+    expect(new Set(world.calls.map((c) => c.method))).toEqual(new Set(['GET']));
+    expect((await indexedDB.databases()).map((d) => d.name).sort()).toEqual(['kymessages-crypto-alice_other', 'kymessages-crypto-bob']);
+    expect(world.keys.devices.get('u_alice')?.size).toBe(1);
+  });
+
+  it('names every message and file it cannot read', async () => {
+    world.room('r1', 'General');
+    await world.send('r1', bob, 'readable');
+    await backedUp(1);
+    world.post('r1', { encoding: 'e2ee_room_v1', body: JSON.stringify({ alg: 'megolm.v1', sender_key: 'k', device_id: 'd', session_id: 'unknown', ciphertext: 'x' }) });
+    const damaged = await upload('f2', 'was changed');
+    world.files.get('f2')![0] ^= 1;
+    const files = [await upload('gone', 'not there'), damaged, await upload('f3', 'unattached')];
+    world.files.delete('gone');
+    await world.send('r1', bob, 'three files', { type: 'attachment', ref: 'client_ref_2', files }, { attachments: [row('gone'), row('f2'), row('extra')] });
+
+    const x = await run();
+    expect(x.result.problems).toBe(5);
+    const messages = x.room('1-General').messages as { text: string; problem?: string; files: { path?: string; problem?: string }[] }[];
+    expect(messages[1]).toMatchObject({ text: '', problem: expect.stringMatching(/its key is not in this browser/) });
+    expect(messages[2].files.map((f) => f.path)).toEqual([undefined, undefined, undefined]);
+    const index = x.text('index.html');
+    for (const what of ['gone.txt', 'f2.txt', 'f3.txt', 'no longer available', 'damaged or was changed', 'files that this message does not name', 'its key is not in this browser']) expect(index).toContain(what);
+    expect(index).toContain('messages.html#m-2');
+  });
+
+  it('says so when the account key does not open the key backup, and exports the rest', async () => {
+    world.room('r1', 'General');
+    await world.send('r1', bob, 'sealed');
+    world.post('r1', { sender_id: 'bot_1', sender_name: 'Bot', body: 'from a bot', attachments: [row('plain', 5)] });
+    world.files.set('plain', new TextEncoder().encode('plain'));
+    await backedUp(1);
+    const x = await run({ secrets: { master: SECRETS.backup, backup: SECRETS.master } });
+    expect(x.text('index.html')).toContain('Your key backup could not be read');
+    expect(x.room('1-General').messages).toMatchObject([{ problem: expect.any(String) }, { text: 'from a bot', notes: ['Not encrypted (bot)'] }]);
+    expect(x.text('rooms/1-General/files/2-1-encrypted.bin')).toBe('plain');
+  });
+});
+
+it('reads with the keys this browser holds, without changing its store', async () => {
+  world.room('r1', 'General');
+  const here = await world.device('u_alice', 'u_alice');
+  await here.restoreKeyring(SECRETS);
+  await world.send('r1', bob, 'sent to this browser');
+  await here.receive();
+  here.close();
+  const dump = async () => {
+    const store = await openCryptoStore('u_alice');
+    try { return JSON.stringify((await store.list('')).map(([k]) => k)); } finally { store.close(); }
+  };
+  const before = await dump();
+  const x = await run({ secrets: undefined });
+  expect(x.room('1-General').messages).toMatchObject([{ text: 'sent to this browser', notes: [] }]);
+  expect(await dump()).toBe(before);
+});
+
+it('keeps a deleted message as deleted, without looking for its files', async () => {
+  world.room('r1', 'General');
+  world.post('r1', { sender_id: 'bot_1', deleted_at: 1_700_000_005_000, attachments: [row('p1')] });
+  const x = await run({ secrets: undefined });
+  expect(x.result.problems).toBe(0);
+  expect(x.text('rooms/1-General/messages.html')).toContain('Message deleted');
+  expect(world.calls.some((c) => c.path.includes('/attachments/'))).toBe(false);
+});
+
+describe('pace', () => {
+  it('reads pages of 100, at most four a second, and two files at a time', async () => {
+    world.room('r1', 'General');
+    for (let i = 1; i <= 620; i++) world.post('r1', { sender_id: 'bot_1', body: `m${i}`, ...(i > 610 ? { attachments: [row(`p${i}`)] } : {}) });
+    for (let i = 611; i <= 620; i++) world.files.set(`p${i}`, new Uint8Array(1));
+    const x = await run({ secrets: undefined });
+    expect(x.room('1-General').messages.map((m: { seq: number }) => m.seq)).toEqual(Array.from({ length: 620 }, (_, i) => i + 1));
+    const pages = world.calls.filter((c) => c.path.endsWith('/messages'));
+    expect(pages).toHaveLength(7);
+    for (let i = 4; i < pages.length; i++) expect(pages[i].at - pages[i - 4].at).toBeGreaterThanOrEqual(990);
+    expect(world.filesPeak).toBe(2);
+  });
+
+  it('starts a new part before one grows past its size, and says how to put them together', async () => {
+    world.room('r1', 'General');
+    for (let i = 1; i <= 5; i++) {
+      world.post('r1', { sender_id: 'bot_1', attachments: [row(`p${i}`, 40_000)] });
+      world.files.set(`p${i}`, new Uint8Array(40_000));
+    }
+    const x = await run({ secrets: undefined, partBytes: 100_000 });
+    expect(x.parts.map((p) => p.name.replace(/^.*part/, 'part'))).toEqual(['part-1.zip', 'part-2.zip', 'part-3.zip']);
+    for (const p of x.parts) expect(p.zip.size).toBeLessThan(101_000);
+    expect([...x.files.keys()].filter((k) => k.includes('/files/'))).toHaveLength(5);
+    expect((await unzip(x.parts[2].zip)).has('index.html')).toBe(true);
+    expect(x.text('index.html')).toContain('This export has 3 parts');
+  });
+});
+
+describe('a server that is busy, away or no longer lets us in', () => {
+  // Waits run at once; the test counts them instead.
+  const waits: number[] = [];
+  beforeEach(() => {
+    waits.length = 0;
+    const real = setTimeout;
+    vi.stubGlobal('setTimeout', ((fn: () => void, ms = 0) => {
+      if (ms >= 2_000 && ms < 30_000) waits.push(ms);
+      return real(fn, ms >= 2_000 && ms <= 30_000 ? 0 : ms);
+    }) as typeof setTimeout);
+  });
+
+  it('waits and goes on where it was', async () => {
+    world.room('r1', 'General');
+    world.post('r1', { sender_id: 'bot_1', body: 'one' });
+    let refused = 0;
+    world.answer = (path) => (path.includes('/messages') && refused++ < 2 ? json({ error: 'Too many' }, 429) : undefined);
+    const x = await run({ secrets: undefined });
+    expect(waits).toEqual([2_000, 5_000]);
+    expect(x.result).toEqual({ problems: 0, stopped: undefined });
+    expect(x.room('1-General').messages).toHaveLength(1);
+  });
+
+  it('hands over what it has when the sign-in ends, and names what is missing', async () => {
+    world.room('r1', 'First');
+    world.room('r2', 'Second');
+    world.room('r3', 'Third');
+    world.post('r1', { sender_id: 'bot_1', body: 'kept' });
+    for (let i = 0; i < 150; i++) world.post('r2', { sender_id: 'bot_1', body: `s${i}` });
+    world.answer = (path) => (path.includes('/r2/messages?before=51') ? json({ error: 'Unauthorized' }, 401) : undefined);
+    const x = await run({ secrets: undefined });
+    expect(x.result).toEqual({ problems: 2, stopped: expect.stringMatching(/sign-in ended/) });
+    expect(x.room('1-First').messages).toHaveLength(1);
+    expect(x.room('2-Second').messages).toHaveLength(100);
+    expect(x.room('2-Second').room.problems).toEqual([{ what: 'Older messages of this room', reason: 'The export stopped before them.' }]);
+    expect(x.text('index.html')).toMatch(/Third<\/td><td>Not exported/);
+    expect(world.calls.some((c) => c.path.includes('/r3'))).toBe(false);
+  });
+
+  it('stops when the sign-in ends during a file, and names the file', async () => {
+    world.room('r1', 'First');
+    world.room('r2', 'Second');
+    for (let i = 0; i < 149; i++) world.post('r1', { sender_id: 'bot_1', body: 'x' });
+    world.post('r1', { sender_id: 'bot_1', attachments: [row('p1')] });
+    world.post('r2', { sender_id: 'bot_1', body: 'x' });
+    world.answer = (path) => (path.includes('/attachments/') ? json({ error: 'Unauthorized' }, 401) : undefined);
+    const x = await run({ secrets: undefined });
+    expect(x.result.stopped).toMatch(/sign-in ended/);
+    expect(x.room('1-First').messages).toHaveLength(100); // no older page is asked for
+    expect(x.room('1-First').messages[99].files).toMatchObject([{ problem: 'The export stopped before this file.' }]);
+    expect(world.calls.some((c) => c.path.includes('/r2'))).toBe(false);
+  });
+
+  it('goes on after a room it may no longer read', async () => {
+    world.room('r1', 'Left');
+    world.room('r2', 'Still here');
+    world.post('r1', { body: 'x' });
+    world.post('r2', { sender_id: 'bot_1', body: 'kept' });
+    world.answer = (path) => (path.includes('/rooms/r1') ? json({ error: 'Room not found' }, 404) : undefined);
+    const x = await run({ secrets: undefined });
+    expect(x.result).toEqual({ problems: 1, stopped: undefined });
+    expect(x.text('index.html')).toContain('This room is no longer available to you.');
+    expect(x.room('2-Still here').messages).toHaveLength(1);
+  });
+
+  it('hands over nothing once cancelled', async () => {
+    world.room('r1', 'General');
+    world.post('r1', { body: 'x' });
+    const stop = new AbortController();
+    world.answer = (path) => { if (path.includes('/messages')) stop.abort(new Error('cancelled')); return undefined; };
+    const onPart = vi.fn();
+    await expect(run({ secrets: undefined, signal: stop.signal, onPart })).rejects.toThrow('cancelled');
+    expect(onPart).not.toHaveBeenCalled();
+  });
+});

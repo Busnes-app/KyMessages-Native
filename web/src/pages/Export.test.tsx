@@ -1,0 +1,88 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { App } from '../App';
+import { ExportPanel } from './Export';
+import type { ExportRequest } from '../export/run';
+
+const started = vi.hoisted(() => ({ device: vi.fn(), retire: vi.fn(), abandon: vi.fn(async () => undefined) }));
+vi.mock('../chat/e2ee', async () => ({
+  ...await import('../chat/e2eeFake'),
+  startE2EE: started.device,
+  retireDevice: started.retire,
+  abandonDevice: started.abandon,
+}));
+const runExport = vi.hoisted(() => vi.fn());
+vi.mock('../export/run', () => ({ runExport }));
+
+const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { 'Content-Type': 'application/json' } });
+const room = (id: string, name: string) => ({ id, tenant_id: 't', kind: 'channel', name, topic: '', is_private: true, last_seq: 1, created_by: 'u', created_at: 1, role: 'member', last_read_seq: 0, unread_count: 0, notify_mode: 'all' });
+const user = { id: 'u_alice', username: 'alice', display_name: 'Alice', role: 'user', must_change_password: false };
+
+let calls: string[];
+let request: ExportRequest;
+let finish: (r: { problems: number; stopped?: string }) => void;
+beforeEach(() => {
+  calls = [];
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const call = `${init?.method ?? 'GET'} ${String(input)}`;
+    calls.push(call);
+    if (call === 'GET /api/auth/me') return json({ authenticated: true, user, export_only: true });
+    if (call === 'GET /api/settings') return json({ app_name: 'KyMessages', chat_url: '' });
+    if (call === 'GET /api/v1/rooms') return json({ rooms: [room('r1', 'General'), room('r2', 'Sales')] });
+    if (call === 'POST /api/auth/logout') return json({ status: 'ok' });
+    return json({ error: 'This sign-in can only export your data', code: 'export_only' }, 403);
+  }));
+  runExport.mockImplementation((r: ExportRequest) => {
+    request = r;
+    return new Promise((resolve, reject) => {
+      finish = resolve;
+      r.signal.addEventListener('abort', () => reject(r.signal.reason));
+    });
+  });
+});
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); runExport.mockReset(); });
+
+it('exports the chosen rooms, saves each part and says what is missing', async () => {
+  const saved = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function click(this: HTMLAnchorElement) { names.push(this.download); });
+  const names: string[] = [];
+  vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:test');
+  render(<ExportPanel user={user} appName="KyMessages" />);
+  fireEvent.click(await screen.findByLabelText('Sales'));
+  fireEvent.click(screen.getByRole('button', { name: 'Export' }));
+  await waitFor(() => expect(runExport).toHaveBeenCalledOnce());
+  expect(request.rooms.map((r) => r.id)).toEqual(['r1']);
+  expect(request.user).toEqual({ id: 'u_alice', name: 'Alice' });
+  request.onPart(new Blob(['a']), 'x-part-1.zip');
+  request.onPart(new Blob(['b']), 'x-part-2.zip');
+  request.onProgress({ room: 'General', done: 0, rooms: 1, messages: 3, files: 1 });
+  expect(await screen.findByText(/0 of 1 room done: 3 messages, 1 file. Reading General/)).toBeTruthy();
+  finish({ problems: 2 });
+  expect(await screen.findByText(/The export is complete. 2 items could not be exported: index.html in the last part lists what and why. It has 2 parts/)).toBeTruthy();
+  expect(names).toEqual(['x-part-1.zip', 'x-part-2.zip']);
+  fireEvent.click(within(screen.getByText(/x-part-1.zip/)).getByRole('button', { name: 'Save again' }));
+  expect(saved).toHaveBeenCalledTimes(3);
+});
+
+it('stops when it is cancelled or left', async () => {
+  const view = render(<ExportPanel user={user} appName="KyMessages" />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Export' }));
+  await waitFor(() => expect(runExport).toHaveBeenCalledOnce());
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+  expect(request.signal.aborted).toBe(true);
+  fireEvent.click(await screen.findByRole('button', { name: 'Export' }));
+  await waitFor(() => expect(runExport).toHaveBeenCalledTimes(2));
+  view.unmount();
+  expect(request.signal.aborted).toBe(true);
+});
+
+it('is the whole app for an export-only sign-in: no device, and only what that sign-in may ask', async () => {
+  render(<App />);
+  expect(await screen.findByLabelText('General')).toBeTruthy();
+  expect(screen.queryByRole('region', { name: 'Conversation' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+  await waitFor(() => expect(started.abandon).toHaveBeenCalledOnce());
+  expect(started.device).not.toHaveBeenCalled();
+  expect(started.retire).not.toHaveBeenCalled();
+  // What the sign-in page asks afterwards is not this sign-in's.
+  expect(new Set(calls.slice(0, calls.indexOf('POST /api/auth/logout') + 1))).toEqual(new Set(['GET /api/auth/me', 'GET /api/settings', 'GET /api/v1/rooms', 'POST /api/auth/logout']));
+});
