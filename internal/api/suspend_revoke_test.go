@@ -188,6 +188,26 @@ func TestSuspendedOrgRefusesEveryCredentialBeforeRevocation(t *testing.T) {
 	}
 }
 
+// appSession signs the member in as the Android app does and returns the bearer token.
+func (e *suspendEnv) appSession(t *testing.T, sid string) string {
+	t.Helper()
+	ctx := context.Background()
+	generation, err := e.st.Sessions().SSOGeneration(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	tok := auth.NativeTokenPrefix + uuid.NewString()
+	if err := e.st.Sessions().CreateSession(ctx, &store.Session{
+		TokenHash: crypto.SHA256Hex([]byte(tok)), UserID: e.user.ID, SessionKind: store.SessionKindNative,
+		CreatedAt: now, ExpiresAt: now.Add(time.Hour), HardExpiresAt: now.Add(time.Hour),
+		SSOSession: store.SSOSession{SID: sid, IssuedAt: now.Unix() + 1, Generation: generation, Issuer: e.idp.issuer},
+	}, e.user.PasswordHash); err != nil {
+		t.Fatal(err)
+	}
+	return tok
+}
+
 // expectAnswers checks what the member's session gets on two ordinary routes and /api/auth/me, by
 // bearer token and by cookie.
 func (e *suspendEnv) expectAnswers(t *testing.T, step, want string) {
@@ -400,6 +420,106 @@ func TestLogoutCausedByTheOrgKeepsTheSession(t *testing.T) {
 		t.Fatalf("session after a sign-out: %v, want revoked", err)
 	}
 	e.expectAnswers(t, "signed out while suspended", "401 session_revoked")
+}
+
+// After it was restored from a backup, KyIdentity ends every session with ky_reason
+// sign_in_again. Nobody was signed out: an app keeps its data only if it hears session_expired
+// and never auth.revoked. The same logout can follow without a reason (same sid, new jti), also
+// after org_not_active: then the session is revoked.
+func TestSignInAgainLogoutExpiresTheSession(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name, sid string // the logout names the session, or only the person
+	}{{"session", "sid-1"}, {"person", ""}} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			e := newSuspendEnv(t)
+			ts := httptest.NewServer(e.srv)
+			defer ts.Close()
+			logout := func(reason string) {
+				t.Helper()
+				claims := map[string]any{"sub": e.user.SSOSubject, "org_id": suspendOrg, "sid": nil}
+				if c.sid != "" {
+					claims["sid"] = c.sid
+				}
+				if reason != "" {
+					claims["ky_reason"] = reason
+				}
+				if rec := e.idp.logout(e.srv, e.idp.logoutToken(t, claims, nil)); rec.Code != http.StatusOK {
+					t.Fatalf("logout %q = %d %s, want 200", reason, rec.Code, rec.Body)
+				}
+			}
+			answers := func(step, tok, want string) {
+				t.Helper()
+				for _, path := range []string{"/api/v1/rooms", "/api/auth/me"} {
+					if got := strings.TrimSpace(requestAnswer(doBearerJSON(t, e.srv, http.MethodGet, path, tok, nil, nil))); got != want {
+						t.Errorf("%s: %s = %s, want %s", step, path, got, want)
+					}
+				}
+			}
+
+			app := e.appSession(t, c.sid)
+			ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(ts.URL, "http")+"/api/v1/ws", &websocket.DialOptions{
+				HTTPHeader: http.Header{"Authorization": []string{"Bearer " + app}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ws.CloseNow()
+			logout("sign_in_again")
+			readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			for {
+				_, raw, err := ws.Read(readCtx)
+				if err != nil {
+					if websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
+						t.Fatalf("the app's socket: %v, want close 1008", err)
+					}
+					break
+				}
+				if strings.Contains(string(raw), chat.EventAuthRevoked) {
+					t.Fatalf("the app's socket got %s", raw)
+				}
+			}
+			answers("sign in again", app, "401 session_expired")
+			logout("")
+			answers("then a logout without a reason", app, "401 session_revoked")
+
+			if c.sid != "" {
+				return // that sid is spent; a new sign-in brings another
+			}
+			app = e.appSession(t, c.sid)
+			answers("signed in again", app, "200")
+			e.list(t, listedOrg{Status: "suspended", Enabled: true, Revision: 11})
+			logout("org_not_active")
+			answers("suspended", app, "403 org_not_active")
+			logout("")
+			answers("signed out while suspended", app, "401 session_revoked")
+		})
+	}
+}
+
+// The same for a logout that names the session: org_not_active does not use up its sid.
+func TestLogoutAfterOrgNotActiveRevokesTheKeptSession(t *testing.T) {
+	t.Parallel()
+	e := newSuspendEnv(t)
+	tok := e.appSession(t, "sid-kept")
+	e.list(t, listedOrg{Status: "suspended", Enabled: true, Revision: 11})
+	for _, step := range []struct {
+		reason, want string
+	}{{"org_not_active", "403 org_not_active"}, {"", "401 session_revoked"}} {
+		claims := map[string]any{"sub": e.user.SSOSubject, "org_id": suspendOrg, "sid": "sid-kept"}
+		if step.reason != "" {
+			claims["ky_reason"] = step.reason
+		}
+		if rec := e.idp.logout(e.srv, e.idp.logoutToken(t, claims, nil)); rec.Code != http.StatusOK {
+			t.Fatalf("logout %q = %d %s, want 200", step.reason, rec.Code, rec.Body)
+		}
+		if got := strings.TrimSpace(requestAnswer(doBearerJSON(t, e.srv, http.MethodGet, "/api/v1/rooms", tok, nil, nil))); got != step.want {
+			t.Fatalf("after logout %q: %s, want %s", step.reason, got, step.want)
+		}
+	}
 }
 
 // KM-3 M11: an org whose revocation is still pending pushes nothing, even if a resume wrote its

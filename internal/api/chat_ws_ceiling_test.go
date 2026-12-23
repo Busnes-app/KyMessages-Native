@@ -2,12 +2,14 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/auth"
+	"github.com/Busnes-app/ky_server_base/internal/chat"
 	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/crypto"
 	"github.com/Busnes-app/ky_server_base/internal/store"
@@ -91,8 +93,8 @@ func TestChatSessionCheckDoesNotSlideIdleAndExpiresHostedBotAt90d(t *testing.T) 
 
 	now = t0.Add(8 * time.Hour)
 	ok, err = srv.chatSessionCheck(ctx, user.ID, sessHash)
-	if err != nil || ok {
-		t.Fatalf("chatSessionCheck +8h: ok=%v err=%v, want false", ok, err)
+	if !errors.Is(err, chat.ErrSessionExpired) || ok {
+		t.Fatalf("chatSessionCheck +8h: ok=%v err=%v, want expired", ok, err)
 	}
 
 	// 2. Hosted bot token: live WS check returns true before 90d and false at 90d exact.

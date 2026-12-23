@@ -12,7 +12,8 @@ Owns the application adapters around KyIdentity OAuth/OIDC login and the HMAC-SH
 - `VerifyLogout` accepts only RS256 `logout+jwt` for the configured issuer/client, with a
   two-minute iat/exp window, jti, subject, back-channel event and no nonce/token_use.
   Multi mode requires a canonical org_id; the database compares it with the subject's account.
-  `LogoutClaims.Reason` (`ky_reason`) is `LogoutOrgNotActive` when the org caused the logout.
+  `LogoutClaims.Reason` (`ky_reason`) is `LogoutOrgNotActive` when the org caused the logout,
+  and `LogoutSignInAgain` when KyIdentity was restored from a backup.
 - `revokeTenant` is the one sweep of an org that stopped serving (webhook and tenancy sync): a
   deleted org's members lose their sessions (`DeleteUserSessions`, `OnUserRevoked`), any other org's
   keep them (`PauseUserGrants`, `OnUserPaused`).

@@ -449,6 +449,8 @@ type UserStore interface {
 type SessionStore interface {
 	SSOGeneration(ctx context.Context) (int64, error)
 	ApplySSOLogout(ctx context.Context, issuer, subject, orgID, sid, jti string, issuedAt int64) (string, []string, error)
+	// ApplySSOSignInAgain is ApplySSOLogout with the sessions ended as expired, not as revoked.
+	ApplySSOSignInAgain(ctx context.Context, issuer, subject, orgID, sid, jti string, issuedAt int64) (string, []string, error)
 	CreateSession(ctx context.Context, s *Session, expectedPasswordHash string) error
 	GetSession(ctx context.Context, tokenHash string) (*Session, error)
 	// TouchSession slides a session's idle expiry forward (never past its hard cap) and records activity.

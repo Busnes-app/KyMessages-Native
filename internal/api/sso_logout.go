@@ -63,7 +63,11 @@ func (s *Server) handleKyIdentityLogout(w http.ResponseWriter, r *http.Request) 
 		s.writeJSON(w, 200, map[string]bool{"logged_out": false})
 		return
 	}
-	userID, hashes, err := s.store.Sessions().ApplySSOLogout(r.Context(), s.kyidentity.EffectiveIssuer(), claims.Subject, claims.OrgID, claims.SID, claims.JTI, claims.IssuedAt)
+	apply, closeSockets := s.store.Sessions().ApplySSOLogout, s.chatHub.RevokeSession
+	if claims.Reason == sso.LogoutSignInAgain {
+		apply, closeSockets = s.store.Sessions().ApplySSOSignInAgain, s.chatHub.ExpireSession
+	}
+	userID, hashes, err := apply(r.Context(), s.kyidentity.EffectiveIssuer(), claims.Subject, claims.OrgID, claims.SID, claims.JTI, claims.IssuedAt)
 	if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrAlreadyExists) {
 		s.writeError(w, 400, "Logout token refused")
 		return
@@ -73,7 +77,7 @@ func (s *Server) handleKyIdentityLogout(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	for _, hash := range hashes {
-		_ = s.chatHub.RevokeSession(r.Context(), userID, hash)
+		_ = closeSockets(r.Context(), userID, hash)
 	}
 	s.audit(r.Context(), userID, r, "sso.logout", "session", "")
 	s.writeJSON(w, 200, map[string]bool{"logged_out": true})

@@ -70,6 +70,7 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   pairings and push subscriptions on upgrade; the new binding columns default to unbound.
   Changing this upgrade policy requires owner approval. Push registrations retain the verified
   originating session's sid; a sid logout removes matching bound registrations atomically.
+- `ApplySSOSignInAgain` is `ApplySSOLogout` with expiry tombstones instead of revocations; a later `ApplySSOLogout` upgrades them.
 - `SSOGeneration` reads the primary before code exchange. `ApplySSOLogout` persists fences
   by verified issuer/subject/org even before local provisioning. It and grant issuance lock a
   shared `sso_identities` row before the user row. Existing accounts must match subject/org

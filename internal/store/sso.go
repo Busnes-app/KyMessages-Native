@@ -112,6 +112,16 @@ func revokeSSOGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID strin
 // ApplySSOLogout checks the immutable subject/org binding before spending the jti. The
 // replay record, fence and deletions commit together. Records are deliberately permanent.
 func (s *sessionStore) ApplySSOLogout(ctx context.Context, issuer, subject, orgID, sid, jti string, issuedAt int64) (string, []string, error) {
+	return s.applySSOLogout(ctx, issuer, subject, orgID, sid, jti, issuedAt, false)
+}
+
+// ApplySSOSignInAgain ends the same sessions as expired: the client keeps its data and asks for a
+// new sign-in. A later ApplySSOLogout still turns them into revocations.
+func (s *sessionStore) ApplySSOSignInAgain(ctx context.Context, issuer, subject, orgID, sid, jti string, issuedAt int64) (string, []string, error) {
+	return s.applySSOLogout(ctx, issuer, subject, orgID, sid, jti, issuedAt, true)
+}
+
+func (s *sessionStore) applySSOLogout(ctx context.Context, issuer, subject, orgID, sid, jti string, issuedAt int64, expired bool) (string, []string, error) {
 	tx, err := s.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return "", nil, err
@@ -181,12 +191,14 @@ func (s *sessionStore) ApplySSOLogout(ctx context.Context, issuer, subject, orgI
 		return "", nil, err
 	}
 	if len(hashes) > 0 {
-		if err := recordSessionRevocationsTx(ctx, s.store, tx, hashes, userID, sid, time.Now().UTC(), false); err != nil {
+		if err := recordSessionRevocationsTx(ctx, s.store, tx, hashes, userID, sid, time.Now().UTC(), expired); err != nil {
 			return "", nil, err
 		}
 	}
-	if err := upgradeExpiredTombstonesTx(ctx, s.store, tx, userID, sid, time.Now().UTC()); err != nil {
-		return "", nil, err
+	if !expired {
+		if err := upgradeExpiredTombstonesTx(ctx, s.store, tx, userID, sid, time.Now().UTC()); err != nil {
+			return "", nil, err
+		}
 	}
 	if sid != "" {
 		if _, err := tx.ExecContext(ctx, s.store.rebind("DELETE FROM device_pairings WHERE user_id = ? AND sso_sid = ?"), userID, sid); err != nil {
@@ -201,7 +213,12 @@ func (s *sessionStore) ApplySSOLogout(ctx context.Context, issuer, subject, orgI
 		}
 	}
 	if sid == "" {
-		if err := deleteGrants(ctx, s.store, tx, userID); err != nil {
+		if expired { // the sessions are gone and recorded above
+			err = errors.Join(queueCallSeatsTx(ctx, s.store, tx, `call_seats.user_id=?`, userID), deleteGrantRows(ctx, s.store, tx, userID))
+		} else {
+			err = deleteGrants(ctx, s.store, tx, userID)
+		}
+		if err != nil {
 			return "", nil, err
 		}
 	}
