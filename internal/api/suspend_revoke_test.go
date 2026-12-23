@@ -625,6 +625,24 @@ func TestSignOutWhileSuspendedEndsPush(t *testing.T) {
 	}
 }
 
+// The sign-out is the only caller that gets the person of a refused session. e2eeFresh, for one,
+// takes any session it is given for a signed-in one.
+func TestSuspendedSessionNamesItsPersonToSignOutOnly(t *testing.T) {
+	t.Parallel()
+	e := newSuspendEnv(t)
+	e.list(t, listedOrg{Status: "suspended", Enabled: true, Revision: 11})
+	manager := auth.NewSessionManager(e.st, config.SecurityConfig{})
+	manager.SetOrgCheck(func(context.Context, string) (bool, error) { return false, nil })
+	req := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
+	req.Header.Set("Authorization", "Bearer "+e.tok)
+	if user, sess, err := manager.AuthenticateRequest(req); !errors.Is(err, auth.ErrOrgInactive) || user != nil || sess != nil {
+		t.Errorf("AuthenticateRequest = %v %v %v, want only ErrOrgInactive", user, sess, err)
+	}
+	if user, sess, err := manager.AuthenticateSignOut(req); !errors.Is(err, auth.ErrOrgInactive) || user == nil || sess == nil || user.ID != e.user.ID {
+		t.Errorf("AuthenticateSignOut = %v %v %v, want the member with ErrOrgInactive", user, sess, err)
+	}
+}
+
 // KM-3 M11: an org whose revocation is still pending pushes nothing, even if a resume wrote its
 // status back to active before the cleanup finished.
 func TestPushSkipsAnOrgWithPendingRevocation(t *testing.T) {
