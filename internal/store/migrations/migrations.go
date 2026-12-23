@@ -334,6 +334,8 @@ ALTER TABLE mfa_challenges ADD COLUMN password_hash TEXT NOT NULL DEFAULT '';`,
 	{Version: 85, Name: "call_issued_rooms", SQLite: callIssuedRoomsSchema, Postgres: callIssuedRoomsSchema},
 	// Which LiveKit server each single-mode room (and queued retirement) is on.
 	{Version: 86, Name: "call_issued_server", SQLite: callIssuedServerSchema, Postgres: callIssuedServerSchema, PostgresLockTimeout: pgOnlineLockTimeout},
+	// Storage pool: when KyIdentity last answered an org's report with a grant.
+	{Version: 87, Name: "tenant_pool_answered", SQLite: tenantPoolAnsweredSchema, Postgres: tenantPoolAnsweredSchema, PostgresLockTimeout: pgOnlineLockTimeout},
 }
 
 const tenantDirectorySchema = `
@@ -389,6 +391,10 @@ ALTER TABLE tenants ADD COLUMN pool_required_seq BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE tenants ADD COLUMN pool_ceiling_bytes BIGINT;
 ALTER TABLE tenants ADD COLUMN pool_expires_at BIGINT;
 ALTER TABLE tenants ADD COLUMN pool_reported_bytes BIGINT;
+`
+
+const tenantPoolAnsweredSchema = `
+ALTER TABLE tenants ADD COLUMN pool_answered_at BIGINT;
 `
 
 const sharedLimitsSchema = `

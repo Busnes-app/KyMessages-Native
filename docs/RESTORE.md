@@ -186,7 +186,7 @@ SELECT id, pool_seq, pool_required_seq FROM tenants WHERE pool_required_seq > 0;
 ```
 
 For each verified restored org, explicitly set `pool_seq` to at least the inspected
-`pool_required_seq` and clear `pool_required_seq`; keep `pool_ceiling_bytes` and
-`pool_expires_at` NULL. Then restart every replica. Its next report has a higher sequence and
+`pool_required_seq` and clear `pool_required_seq`; keep `pool_ceiling_bytes`,
+`pool_expires_at` and `pool_answered_at` NULL. Then restart every replica. Its next report has a higher sequence and
 must obtain a fresh grant before uploads resume. A stale or isolated replica must remain
 stopped: automatic sequence advancement could overwrite a newer writer's usage.

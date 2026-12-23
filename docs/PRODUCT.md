@@ -27,7 +27,8 @@ archived under `docs/superpowers/`.
   org, and meeting guest sessions in PostgreSQL, and attachments stored per org on one shared
   volume. Room-routed calls and owner recovery are implemented under the startup gate; hosted media qualification is pending. Each org's attachments count against its
   KyIdentity storage pool; a full pool refuses new attachments only ("Your plan's storage is
-  full"), never reading, deleting, text or calls. Object storage is not built.
+  full"), never reading, deleting, text or calls. While KyIdentity cannot be reached, attachments
+  are accepted up to the last known limit for 24 hours. Object storage is not built.
 - **Invite-only:** accounts come from KyIdentity (OIDC + signed directory sync webhooks) or local
   admin provisioning in single-tenant mode. No public sign-up. External guests can join only
   scheduled or instant meeting rooms through time-bounded guest links with host-approved lobby

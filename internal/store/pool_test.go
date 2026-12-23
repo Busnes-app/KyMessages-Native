@@ -103,7 +103,7 @@ func TestPoolReportBatches(t *testing.T) {
 	}
 	var grants []store.PoolGrant
 	for _, n := range first {
-		grants = append(grants, store.PoolGrant{TenantID: n.TenantID, Seq: n.Seq, ReportedBytes: 7, CeilingBytes: 99, ExpiresAtMs: time.Now().Add(time.Hour).UnixMilli()})
+		grants = append(grants, store.PoolGrant{TenantID: n.TenantID, Seq: n.Seq, ReportedBytes: 7, CeilingBytes: 99, ExpiresAtMs: time.Now().Add(10 * time.Minute).UnixMilli()})
 	}
 	// An org that is gone is not busy: there is nothing left to store for it.
 	grants = append(grants, store.PoolGrant{TenantID: "00000000-0000-4000-8000-0000000000d9", Seq: 1})
