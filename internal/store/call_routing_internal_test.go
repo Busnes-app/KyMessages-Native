@@ -191,6 +191,9 @@ func TestCallPurgeRetainsSFUCleanupUntilTerminalMark(t *testing.T) {
 	if _, err := s.Chat().ApplyTenantLifecycle(ctx, gone, TenantStatusDeleted, 2); err != nil {
 		t.Fatal(err)
 	}
+	if err := s.Chat().CompleteTenantRevocation(ctx, gone, true); err != nil { // its sessions have ended
+		t.Fatal(err)
+	}
 	if err := s.Chat().PurgeTenantRows(ctx, gone); err != nil {
 		t.Fatal(err)
 	}

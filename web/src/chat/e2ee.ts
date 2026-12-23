@@ -25,8 +25,9 @@ export class KeyServerError extends Error {
 /** The key server could not be reached (status 0), is rate limiting (429) or failed (5xx):
  * availability, so the work is kept and retried. */
 export class KeyServerUnavailable extends Transient {
-  constructor(readonly status: number, message: string) {
+  constructor(readonly status: number, message: string, retryAfter?: string | null) {
     super(message);
+    if (Number(retryAfter) > 0) this.retryAfterMs = Number(retryAfter) * 1000;
   }
 }
 
@@ -88,7 +89,7 @@ async function call(path: string, method: string, body?: unknown, signal?: Abort
     const retry = typeof o === 'object' && o !== null && typeof (o as { retry_in_ms?: unknown }).retry_in_ms === 'number' ? (o as { retry_in_ms: number }).retry_in_ms : undefined;
     throw new Conflict(await errorMessage(res, 'The encryption identity changed'), retry);
   }
-  if (res.status === 429 || res.status >= 500) throw new KeyServerUnavailable(res.status, await errorMessage(res, 'The key server is unavailable'));
+  if (res.status === 429 || res.status >= 500) throw new KeyServerUnavailable(res.status, await errorMessage(res, 'The key server is unavailable'), res.headers.get('Retry-After'));
   if (!res.ok) throw new KeyServerError(res.status, await errorMessage(res, 'Encryption request failed'));
   return res.status === 204 ? null : res.json();
 }
@@ -138,6 +139,7 @@ const pairingPath = (id: string) => `/api/v1/keys/pairings/${encodeURIComponent(
 const both = (a: AbortSignal, b?: AbortSignal) => (b ? AbortSignal.any([a, b]) : a);
 
 const keyServer = (signal: AbortSignal): KeyServer => ({
+  within: (also) => keyServer(both(signal, also)),
   async upload(req) {
     const o = obj(await call('/api/v1/keys/upload', 'POST', req, signal));
     // Only an explicit false asks for a new fallback key.
@@ -824,8 +826,12 @@ export const changedMembers = (roomId: string): Promise<string[]> => withEngine(
 // --- Messages not confirmed yet (crypto/unsent.ts) ---
 
 export const saveUnsent = (m: UnsentMessage): Promise<void> => withEngine((e) => e.unsent.save(m));
+/** Records who a kept message is for (UnsentMessages.meantFor). */
+export const recordMembers = (m: UnsentMessage, members: string[]): Promise<void> => withEngine((e) => e.unsent.meantFor(m, members));
 export const refuseUnsent = (key: string, error: string): Promise<void> => withEngine((e) => e.unsent.refuse(key, error));
 export const dropUnsent = (key: string): Promise<void> => withEngine((e) => e.unsent.drop(key));
+/** The same value for as long as this user stays signed in here, across restarts of their device. */
+export const deviceSession = (): unknown => current?.retry;
 export const readUnsent = (key: string): Promise<UnsentMessage | undefined> => withEngine((e) => e.unsent.get(key));
 export const listUnsent = (): Promise<UnsentMessage[]> => withEngine((e) => e.unsent.list());
 
@@ -971,8 +977,8 @@ export const MAX_MESSAGE_BYTES = 16 << 10;
 // envelope's fields stays under the server's 48 KiB envelope limit (maxEnvelopeLen).
 export const MAX_INNER_BYTES = 32 << 10;
 
-/** Encrypts a room message into an e2ee_room_v1 envelope; unsent is the kept copy of the send it is for. */
-export async function sealRoomMessage(roomId: string, inner: Omit<RoomInner, 'room_id'>, unsent?: UnsentMessage): Promise<string> {
+/** Encrypts a room message into an e2ee_room_v1 envelope; unsent is the send it is for. */
+export async function sealRoomMessage(roomId: string, inner: Omit<RoomInner, 'room_id'>, unsent?: UnsentMessage, signal?: AbortSignal): Promise<string> {
   const bytes = (s: string) => new TextEncoder().encode(s).length;
   // The server takes envelopes up to 48 KiB. JSON escaping can grow text sixfold (control
   // characters), so the sealed JSON is bounded too, before a ratchet index is spent on it.
@@ -982,7 +988,7 @@ export async function sealRoomMessage(roomId: string, inner: Omit<RoomInner, 'ro
       ? 'Too much to send in one message: send fewer files, shorter file names or less text.'
       : 'Message is too long (16 KiB at most)');
   }
-  return withEngine((e) => e.encrypt(roomId, inner, unsent));
+  return withEngine((e) => e.encrypt(roomId, inner, unsent, signal));
 }
 
 /** What opens stored messages: this browser's device, or an export's copy of the keys. */

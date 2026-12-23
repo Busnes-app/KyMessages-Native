@@ -217,7 +217,7 @@ func (c *chatStore) changed(ctx context.Context, q string, args ...any) (bool, e
 
 // PurgeAttachmentBatch returns up to limit of a deleted org's attachment blobs. The caller
 // deletes the blobs, then DeleteAttachmentRows, so an interrupted purge still has a row for
-// every blob left.
+// every blob left. It returns none (ErrRevocationPending) before the org's sessions have ended.
 func (c *chatStore) PurgeAttachmentBatch(ctx context.Context, tenantID string, limit int) ([]BlobRef, error) {
 	protected, err := c.isProtectedTenant(ctx, c.store.db, tenantID)
 	if err != nil {
@@ -225,6 +225,13 @@ func (c *chatStore) PurgeAttachmentBatch(ctx context.Context, tenantID string, l
 	}
 	if protected {
 		return nil, ErrForbidden
+	}
+	var pending bool
+	if err := c.store.db.QueryRowContext(ctx, c.store.rebind(`SELECT EXISTS (SELECT 1 FROM tenant_pending_revocations WHERE tenant_id = ?)`), tenantID).Scan(&pending); err != nil {
+		return nil, err
+	}
+	if pending {
+		return nil, ErrRevocationPending
 	}
 	rows, err := c.store.db.QueryContext(ctx, c.store.rebind(`SELECT a.id, a.tenant_id, a.blob_key FROM attachments a
 JOIN tenants t ON t.id = a.tenant_id AND t.status = 'deleted' WHERE a.tenant_id = ? ORDER BY a.id LIMIT ?`), tenantID, limit)
@@ -279,12 +286,16 @@ func (c *chatStore) PurgeTenantRows(ctx context.Context, tenantID string) error 
 	if err := c.lockAttachmentQuotaTx(ctx, tx, tenantID); err != nil {
 		return err
 	}
-	var one int
-	if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT 1 FROM tenants WHERE id = ? AND status = 'deleted' AND purged_at IS NULL`), tenantID).Scan(&one); err != nil {
+	// One statement, so the deletion and the row it wrote are seen together or not at all.
+	var pending bool
+	if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT EXISTS (SELECT 1 FROM tenant_pending_revocations p WHERE p.tenant_id = tenants.id) FROM tenants WHERE id = ? AND status = 'deleted' AND purged_at IS NULL`), tenantID).Scan(&pending); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		return err
+	}
+	if pending {
+		return ErrRevocationPending
 	}
 	// Retained charges, queued blob deletes and every accepted erasure's state (actors, subject
 	// mappings, completion) stay until MarkTenantPurged, after the prefix is confirmed empty.
@@ -342,17 +353,41 @@ func (c *chatStore) PurgeTenantRows(ctx context.Context, tenantID string) error 
 	return tx.Commit()
 }
 
-// StartTenantPurge records when a deleted org's purge first ran (idempotent) and returns it; the
-// purge waits an upload settle window from then before it trusts a prefix listing.
+// StartTenantPurge records when a deleted org's purge first ran and returns it; the purge waits an
+// upload settle window from then before it trusts a prefix listing. The first run also records that
+// the org's sessions still have to end: a version that kept no such record may have deleted the
+// org. Where that version purged already, it left a start time, and no session to end.
 func (c *chatStore) StartTenantPurge(ctx context.Context, tenantID string, now time.Time) (time.Time, error) {
-	if _, err := c.store.db.ExecContext(ctx, c.store.rebind(`UPDATE tenants SET purge_started_at = ? WHERE id = ? AND status = 'deleted' AND purge_started_at = 0`), now.UnixMilli(), tenantID); err != nil {
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
 		return time.Time{}, err
 	}
-	var started int64
-	if err := c.store.db.QueryRowContext(ctx, c.store.rebind(`SELECT purge_started_at FROM tenants WHERE id = ?`), tenantID).Scan(&started); err != nil {
+	defer func() { _ = tx.Rollback() }()
+	protected, err := c.isProtectedTenant(ctx, tx, tenantID)
+	if err != nil {
 		return time.Time{}, err
 	}
-	return time.UnixMilli(started), nil
+	if protected {
+		return time.Time{}, ErrForbidden
+	}
+	res, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE tenants SET purge_started_at = ? WHERE id = ? AND status = 'deleted' AND purge_started_at = 0 AND purged_at IS NULL`), now.UnixMilli(), tenantID)
+	if err != nil {
+		return time.Time{}, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return time.Time{}, err
+	}
+	if n == 1 {
+		if _, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO tenant_pending_revocations (tenant_id) VALUES (?) ON CONFLICT (tenant_id) DO NOTHING`), tenantID); err != nil {
+			return time.Time{}, err
+		}
+	}
+	var ms int64
+	if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT purge_started_at FROM tenants WHERE id = ?`), tenantID).Scan(&ms); err != nil {
+		return time.Time{}, err
+	}
+	return time.UnixMilli(ms), tx.Commit()
 }
 
 // TenantQueuedBlobDeletes counts a tenant's queued blob deletes (intents, staged removals,
@@ -457,6 +492,10 @@ func (c *chatStore) MarkTenantPurged(ctx context.Context, tenantID string) error
 	}
 	return tx.Commit()
 }
+
+// ErrRevocationPending refuses to purge an org whose sessions have not all been ended: purged with
+// their users, they would answer as unknown, not session_revoked.
+var ErrRevocationPending = errors.New("the org's sessions have not ended yet")
 
 // PendingTenantRevocations survives missing detection, lifecycle changes and process restarts.
 func (c *chatStore) PendingTenantRevocations(ctx context.Context) ([]string, error) {

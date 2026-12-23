@@ -1,10 +1,13 @@
 package api_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,17 +15,20 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/ky_server_base/internal/api"
 	"github.com/Busnes-app/ky_server_base/internal/chat"
 	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/crypto"
 	"github.com/Busnes-app/ky_server_base/internal/sso"
 	"github.com/Busnes-app/ky_server_base/internal/store"
+	"github.com/google/uuid"
 )
 
 type listedOrg struct {
@@ -391,6 +397,13 @@ func TestTenancySyncDeletedOrgIsPurged(t *testing.T) {
 	if _, err := e.st.Users().GetUserByID(ctx, "usr_purgeme"); err != nil {
 		t.Fatal("purged without the lease")
 	}
+	// The first run has the sessions ended, the next one goes on.
+	if err := e.srv.PurgeDeletedOrgs(ctx, func() bool { return true }); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.kyid.SyncTenancy(ctx, false, false); err != nil {
+		t.Fatal(err)
+	}
 	if err := e.srv.PurgeDeletedOrgs(ctx, func() bool { return true }); err != nil {
 		t.Fatal(err)
 	}
@@ -568,7 +581,8 @@ type failOnceStore struct {
 func (f *failOnceStore) Sessions() store.SessionStore { return f.sessions }
 
 // A revocation that failed after the status committed is retried on the next read of the same
-// listing: revocation follows the resulting status, not whether this read changed it.
+// listing: revocation follows the resulting status, not whether this read changed it. The org's
+// purge waits for it, and afterwards its sessions still answer session_revoked everywhere.
 func TestTenancySyncRetriesAFailedRevocation(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -581,11 +595,263 @@ func TestTenancySyncRetriesAFailedRevocation(t *testing.T) {
 	if err := kyid.SyncTenancy(ctx, false, false); err == nil {
 		t.Fatal("a failed revocation reported success")
 	}
+	api.SetPurgeSettleForTest(e.srv, time.Nanosecond)
+	purge := func() error {
+		t.Helper()
+		if err := e.srv.PurgeDeletedOrgs(ctx, func() bool { return true }); err != nil {
+			t.Fatal(err)
+		}
+		_, err := e.st.Users().GetUserByID(ctx, "usr_rv")
+		return err
+	}
+	if err := purge(); err != nil {
+		t.Fatalf("purged before its sessions ended: %v", err)
+	}
 	if err := kyid.SyncTenancy(ctx, false, false); err != nil {
 		t.Fatal(err)
 	}
+	revoked := func(when string) {
+		t.Helper()
+		for _, path := range []string{"/api/v1/rooms", "/api/v1/keys/master"} {
+			if rec := doBearerJSON(t, e.srv, http.MethodGet, path, tok, nil, nil); requestAnswer(rec) != "401 session_revoked" {
+				t.Fatalf("%s after %s = %s, want 401 session_revoked", path, when, requestAnswer(rec))
+			}
+		}
+	}
+	revoked("the retried revocation")
+	if err := purge(); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("purge after the revocation: user lookup = %v, want not found", err)
+	}
+	revoked("the purge")
+}
+
+// An org deleted by a version that recorded no open sessions: its first purge run only records
+// them, and the purge goes on once the tenancy sync has ended them. A purge that had begun before
+// (that version purged the rows first) records nothing.
+func TestPurgeOfAnOrgDeletedWithoutARecordOfItsSessions(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	e := newSyncEnv(t)
+	org, begun := syncOrgID(0), syncOrgID(1)
+	_, tok := createOrgUser(t, e.st, "usr_old", "olduser", "user", org)
+	createOrgUser(t, e.st, "usr_begun", "begunuser", "user", begun)
+	pending := func() []string {
+		t.Helper()
+		ids, err := e.st.Chat().PendingTenantRevocations(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ids
+	}
+	for _, id := range []string{org, begun} {
+		if _, err := e.st.Chat().ApplyTenantLifecycle(ctx, id, store.TenantStatusDeleted, 20); err != nil {
+			t.Fatal(err)
+		}
+		if id == begun {
+			if _, err := e.st.Chat().StartTenantPurge(ctx, id, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := e.st.Chat().CompleteTenantRevocation(ctx, id, true); err != nil { // as that version left it
+			t.Fatal(err)
+		}
+	}
+	if _, err := e.st.Chat().StartTenantPurge(ctx, store.DefaultTenantID, time.Now()); !errors.Is(err, store.ErrForbidden) {
+		t.Fatalf("purge of a protected org = %v, want refused", err)
+	}
+	if ids := pending(); len(ids) != 0 {
+		t.Fatalf("pending = %v before the purge", ids)
+	}
+	api.SetPurgeSettleForTest(e.srv, time.Nanosecond)
+	purge := func(user string) error {
+		t.Helper()
+		if err := e.srv.PurgeDeletedOrgs(ctx, func() bool { return true }); err != nil {
+			t.Fatal(err)
+		}
+		_, err := e.st.Users().GetUserByID(ctx, user)
+		return err
+	}
+	for range 2 { // however many runs come before the sync
+		if err := purge("usr_old"); err != nil {
+			t.Fatalf("purged before its sessions ended: %v", err)
+		}
+	}
+	if _, err := e.st.Users().GetUserByID(ctx, "usr_begun"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("purge that had begun: user lookup = %v, want not found", err)
+	}
+	if ids := pending(); !slices.Equal(ids, []string{org}) {
+		t.Fatalf("pending = %v, want %s", ids, org)
+	}
+	e.dir.list(listedOrg{ID: org, Status: "deleted", Revision: 20}, listedOrg{ID: begun, Status: "deleted", Revision: 20})
+	if err := e.kyid.SyncTenancy(ctx, false, false); err != nil {
+		t.Fatal(err)
+	}
+	revoked := func(when string) {
+		t.Helper()
+		if rec := doBearerJSON(t, e.srv, http.MethodGet, "/api/v1/rooms", tok, nil, nil); requestAnswer(rec) != "401 session_revoked" {
+			t.Fatalf("session after %s = %s, want 401 session_revoked", when, requestAnswer(rec))
+		}
+	}
+	revoked("the sync")
+	if err := purge("usr_old"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("purge after its sessions ended: user lookup = %v, want not found", err)
+	}
+	revoked("the purge")
+}
+
+type failingSessions struct {
+	store.SessionStore
+	user string
+}
+
+func (f failingSessions) DeleteUserSessions(ctx context.Context, userID string) error {
+	if userID == f.user {
+		return errors.New("injected")
+	}
+	return f.SessionStore.DeleteUserSessions(ctx, userID)
+}
+
+// An org whose sessions cannot be ended does not hold up the orgs after it, and stays pending.
+func TestTenancySyncEndsTheOtherOrgsSessions(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	e := newSyncEnv(t)
+	stuck, other := syncOrgID(0), syncOrgID(1)
+	createOrgUser(t, e.st, "usr_stuck", "stuckuser", "user", stuck)
+	_, tok := createOrgUser(t, e.st, "usr_other", "otheruser", "user", other)
+	for _, org := range []string{stuck, other} {
+		if _, err := e.st.Chat().ApplyTenantLifecycle(ctx, org, store.TenantStatusDeleted, 20); err != nil {
+			t.Fatal(err)
+		}
+	}
+	kyid := sso.NewKyIdentityClient(e.cfg.SSO, stoppedStore{Store: e.st, sessions: failingSessions{e.st.Sessions(), "usr_stuck"}})
+	kyid.SetTenancy(e.cfg.Tenancy)
+	if err := kyid.SyncTenancy(ctx, false, false); err == nil {
+		t.Fatal("a failed revocation reported success")
+	}
 	if rec := doBearerJSON(t, e.srv, http.MethodGet, "/api/v1/rooms", tok, nil, nil); requestAnswer(rec) != "401 session_revoked" {
-		t.Fatalf("session after the retried revocation = %s, want 401 session_revoked", requestAnswer(rec))
+		t.Fatalf("session of the other org = %s, want 401 session_revoked", requestAnswer(rec))
+	}
+	if ids, err := e.st.Chat().PendingTenantRevocations(ctx); err != nil || !slices.Equal(ids, []string{stuck}) {
+		t.Fatalf("pending = %v, %v; want only %s", ids, err, stuck)
+	}
+}
+
+type stoppedStore struct {
+	store.Store
+	sessions store.SessionStore
+}
+
+func (s stoppedStore) Sessions() store.SessionStore { return s.sessions }
+
+type stoppedSessions struct{ store.SessionStore }
+
+func (stoppedSessions) DeleteUserSessions(context.Context, string) error {
+	return errors.New("stopped")
+}
+
+// A deletion delivered by webhook commits before its sessions end. When the server stops there,
+// another replica's purge waits, says so once that lasts, and runs after the sessions have ended.
+// Not parallel: it reads the process log.
+func TestOrgDeletedWebhookThenPurgeOnAnotherReplica(t *testing.T) {
+	ctx := context.Background()
+	replicas := 0
+	idp := httptest.NewServer(&fakeDirectory{pool: fakePool{headroom: 1 << 20}})
+	t.Cleanup(idp.Close)
+	first, second, st, cfg := newReplicasWithStore(t, func(st store.Store) store.Store {
+		if replicas++; replicas == 1 {
+			return stoppedStore{Store: st, sessions: stoppedSessions{st.Sessions()}}
+		}
+		return st
+	}, func(cfg *config.Config) {
+		cfg.SSO.Enabled, cfg.SSO.KyIdentityIssuer = true, idp.URL
+		cfg.SSO.KyIdentityClientID, cfg.SSO.KyIdentitySecret = "kymessages", "client-secret"
+	})
+	org := syncOrgID(0)
+	_, tok := createOrgUser(t, st, "usr_wh", "whuser", "user", org)
+	room := roomOf(t, doBearerJSON(t, second, http.MethodPost, "/api/v1/rooms", tok, map[string]any{"kind": store.RoomKindChannel, "name": "wh"}, nil))
+	var files []string
+	for range 2 {
+		up := doMultipartUpload(t, second, "/api/v1/rooms/"+room+"/attachments", tok, "file", "f.txt", []byte("bytes"))
+		var body struct{ Attachment struct{ ID string } }
+		if err := json.Unmarshal(up.Body.Bytes(), &body); err != nil || up.Code != http.StatusCreated {
+			t.Fatalf("upload: %d %s", up.Code, up.Body.String())
+		}
+		files = append(files, body.Attachment.ID)
+	}
+	blobsLeft := func() (n int) {
+		_ = filepath.WalkDir(filepath.Join(cfg.Database.DataDir, "attachments", "orgs", org), func(_ string, d fs.DirEntry, err error) error {
+			if err == nil && !d.IsDir() {
+				n++
+			}
+			return nil
+		})
+		return n
+	}
+	deliver := func(srv http.Handler) int {
+		t.Helper()
+		body := []byte(`{"org_id":"` + org + `","revision":20}`)
+		hdr, err := syncauth.Sign([]byte(testMultiTenantHMAC), time.Now(), "org.deleted", uuid.NewString(), body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/sso/kyidentity/sync", bytes.NewReader(body))
+		hdr.Apply(req)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	if code := deliver(first); code == http.StatusOK {
+		t.Fatal("deletion acknowledged although no session ended")
+	}
+	if tenant, err := st.Chat().GetTenant(ctx, org); err != nil || tenant.Status != store.TenantStatusDeleted {
+		t.Fatalf("org = %+v, %v; want deleted", tenant, err)
+	}
+	api.SetPurgeSettleForTest(second, time.Nanosecond)
+	var logged bytes.Buffer
+	purge := func() error {
+		t.Helper()
+		logged.Reset()
+		log.SetOutput(&logged)
+		err := second.PurgeDeletedOrgs(ctx, func() bool { return true })
+		log.SetOutput(os.Stderr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = st.Users().GetUserByID(ctx, "usr_wh")
+		return err
+	}
+	// It has waited two hours: the first run that found it so recorded when.
+	if _, err := st.Chat().StartTenantPurge(ctx, org, time.Now().Add(-2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	// And a purge had begun with the attachments.
+	if err := st.Chat().DeleteAttachmentRows(ctx, org, []store.BlobRef{{ID: files[0]}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := purge(); err != nil {
+		t.Fatalf("purged before its sessions ended: %v", err)
+	}
+	if _, err := st.Chat().GetAttachment(ctx, org, files[1]); err != nil || blobsLeft() != 2 {
+		t.Fatalf("before its sessions ended: attachment %v, %d blobs; want both kept", err, blobsLeft())
+	}
+	if want := "deleted org " + org + " has waited 2h0m0s"; !strings.Contains(logged.String(), want) {
+		t.Fatalf("log = %q, want %q", logged.String(), want)
+	}
+	if code := deliver(second); code != http.StatusOK {
+		t.Fatalf("redelivery = %d", code)
+	}
+	if err := purge(); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("purge after the sessions ended: user lookup = %v, want not found", err)
+	}
+	if n := blobsLeft(); n != 0 {
+		t.Fatalf("%d blobs left after the purge", n)
+	}
+	if strings.Contains(logged.String(), "ALERT") {
+		t.Fatalf("still alerting: %q", logged.String())
+	}
+	if rec := doBearerJSON(t, second, http.MethodGet, "/api/v1/rooms", tok, nil, nil); requestAnswer(rec) != "401 session_revoked" {
+		t.Fatalf("session after the purge = %s, want 401 session_revoked", requestAnswer(rec))
 	}
 }
 
