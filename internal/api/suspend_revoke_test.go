@@ -678,6 +678,31 @@ func TestLogoutLimitCountsInvalidTokensOnly(t *testing.T) {
 	}
 }
 
+// While KyIdentity's discovery or keys can't be read no token can be checked: that is an outage, so
+// deliveries are asked for again and none counts as invalid.
+func TestLogoutDuringAKeyOutageIsNotAnInvalidToken(t *testing.T) {
+	t.Parallel()
+	e := newSuspendEnv(t)
+	deliver := func() int {
+		return e.idp.logout(e.srv, e.idp.logoutToken(t, map[string]any{"sub": e.user.SSOSubject, "org_id": suspendOrg, "sid": uuid.NewString()}, nil)).Code
+	}
+	for _, path := range []string{"/.well-known/openid-configuration", "/keys"} {
+		e.idp.down.Store(path)
+		for i := range 40 {
+			if code := deliver(); code != http.StatusServiceUnavailable {
+				t.Fatalf("delivery %d with %s down = %d, want 503", i, path, code)
+			}
+		}
+		if rec := e.idp.logout(e.srv, "junk"); path == "/keys" && rec.Code != http.StatusBadRequest {
+			t.Fatalf("a token that is no JWT with %s down = %d, want 400", path, rec.Code)
+		}
+	}
+	e.idp.down.Store("")
+	if code := deliver(); code != http.StatusOK {
+		t.Fatalf("delivery after the outage = %d, want 200", code)
+	}
+}
+
 // The sign-out is the only caller that gets the person of a refused session. e2eeFresh, for one,
 // takes any session it is given for a signed-in one.
 func TestSuspendedSessionNamesItsPersonToSignOutOnly(t *testing.T) {

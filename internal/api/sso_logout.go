@@ -41,19 +41,20 @@ var errLogoutLimited = errors.New("too many invalid logout tokens")
 // verifyLogout checks a delivery's token. Only invalid ones count against the client, as with
 // passwords: KyIdentity sends one logout per session, very many at once when an org is suspended,
 // and gives up on a delivery refused too often. Each replica counts in its own memory: a shared count
-// that such a burst makes unreadable would refuse valid ones.
+// that such a burst makes unreadable would refuse valid ones. sso.ErrLogoutUnchecked is an outage
+// and counts nothing.
 func (s *Server) verifyLogout(ctx context.Context, key, token string) (*sso.LogoutClaims, error) {
 	select {
 	case s.logoutVerifies <- struct{}{}:
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, sso.ErrLogoutUnchecked
 	}
 	defer func() { <-s.logoutVerifies }()
 	if s.logoutFails.blocked(key, logoutFailLimit) {
 		return nil, errLogoutLimited
 	}
 	claims, err := s.kyidentity.VerifyLogout(ctx, token)
-	if err != nil {
+	if err != nil && !errors.Is(err, sso.ErrLogoutUnchecked) {
 		s.logoutFails.allow(key, logoutFailLimit, logoutFailWindow)
 	}
 	return claims, err
@@ -79,6 +80,10 @@ func (s *Server) handleKyIdentityLogout(w http.ResponseWriter, r *http.Request) 
 	claims, err := s.verifyLogout(r.Context(), "sso-logout:"+s.clientKey(r), r.PostForm.Get("logout_token"))
 	if errors.Is(err, errLogoutLimited) {
 		s.writeError(w, 429, "Try again later")
+		return
+	}
+	if errors.Is(err, sso.ErrLogoutUnchecked) {
+		s.writeError(w, 503, "Logout unavailable")
 		return
 	}
 	if err != nil {

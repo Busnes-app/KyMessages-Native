@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -67,5 +68,15 @@ func TestManagedLoginStartReusesDiscoveryButRequiresCredential(t *testing.T) {
 	}
 	if location, err := client.BuildAuthURL(t.Context(), "https://chat.example/callback", "s", "v", "n", false, ""); err == nil || location != "" {
 		t.Fatalf("started login without its credential: %q, %v", location, err)
+	}
+}
+
+func TestLogoutWithAnUnreadableSecretFileIsUnchecked(t *testing.T) {
+	t.Parallel()
+	client := NewKyIdentityClient(config.SSOConfig{Installer: &applysetup.SSO{
+		IssuerURL: "http://127.0.0.1", ClientID: "managed-client", ClientSecretFile: filepath.Join(t.TempDir(), "missing"),
+	}}, nil)
+	if _, err := client.VerifyLogout(t.Context(), "token"); !errors.Is(err, ErrLogoutUnchecked) {
+		t.Fatalf("VerifyLogout = %v, want ErrLogoutUnchecked", err)
 	}
 }

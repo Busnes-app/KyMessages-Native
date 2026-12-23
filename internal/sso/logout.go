@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -50,15 +51,25 @@ func DirectoryOrg(body []byte, tenancy config.TenancyConfig) (string, error) {
 	return payload.OrgID, nil
 }
 
+// ErrLogoutUnchecked says a logout token could not be checked, because KyIdentity's discovery or
+// keys (or the client secret file) could not be read. It says nothing about the token.
+var ErrLogoutUnchecked = errors.New("logout token could not be checked")
+
+// VerifyLogout returns ErrLogoutUnchecked for an outage; any other error is an invalid token.
 func (k *KyIdentityClient) VerifyLogout(ctx context.Context, raw string) (*LogoutClaims, error) {
 	flow, err := k.currentFlow(ctx)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrLogoutUnchecked, err)
 	}
 	if _, err := flow.getProvider(ctx); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrLogoutUnchecked, err)
 	}
-	token, err := flow.verifier.Verify(idpContext(ctx), raw)
+	// coreos/go-oidc keeps only the text of a key set's error, so a failed read is noted here.
+	var keysErr error
+	token, err := flow.verifier.Verify(context.WithValue(idpContext(ctx), keysErrKey{}, &keysErr), raw)
+	if keysErr != nil {
+		return nil, fmt.Errorf("%w: %w", ErrLogoutUnchecked, keysErr)
+	}
 	if err != nil {
 		return nil, err
 	}

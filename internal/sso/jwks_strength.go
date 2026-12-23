@@ -131,6 +131,9 @@ func newRemoteJWKSKeySet(jwksURL string, client *http.Client, algs []string) *re
 	}
 }
 
+// keysErrKey holds the *error in which VerifySignature notes that the keys could not be read.
+type keysErrKey struct{}
+
 func (r *remoteJWKSKeySet) VerifySignature(ctx context.Context, rawJWT string) ([]byte, error) {
 	jws, err := jose.ParseSigned(rawJWT, r.algs)
 	if err != nil {
@@ -153,6 +156,9 @@ func (r *remoteJWKSKeySet) VerifySignature(ctx context.Context, rawJWT string) (
 
 	freshKeys, err := r.refresh(ctx, fetchedAt)
 	if err != nil {
+		if keysErr, ok := ctx.Value(keysErrKey{}).(*error); ok {
+			*keysErr = err
+		}
 		return nil, err
 	}
 	if payload, ok := verifyWithKeys(jws, hdr, freshKeys); ok {

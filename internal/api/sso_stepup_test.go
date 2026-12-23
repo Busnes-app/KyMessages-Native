@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -92,6 +93,7 @@ type fakeIdP struct {
 	tokens     map[string]string
 	onToken    func()
 	dir        http.Handler // when set, answers the other suite routes
+	down       atomic.Value // path answered 500, "" for none
 }
 
 // newFakeIdP starts the issuer and points cfg's KyIdentity settings at it.
@@ -104,6 +106,10 @@ func makeFakeIdP(t *testing.T, cfg *config.Config, tls bool) *fakeIdP {
 	}
 	f := &fakeIdP{key: key, tokens: map[string]string{}}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if down, _ := f.down.Load().(string); down == r.URL.Path {
+			http.Error(w, "down", http.StatusInternalServerError)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/.well-known/openid-configuration":
