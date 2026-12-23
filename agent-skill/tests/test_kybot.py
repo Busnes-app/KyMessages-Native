@@ -695,6 +695,11 @@ class Trust(unittest.TestCase):
         plain = {**first, "encoding": "plain_v1", "body": "in the clear"}
         self.assertEqual([shown(m) for m in (v1, first, unnumbered, no_files, plain, v2)], [kybot.OLDER] * 5 + ["v2"])
         self.assertEqual(shown({**plain, "id": "another"}), "in the clear")
+        # Another sender's edit under the same message ID counts for nothing here.
+        self.bot.sync()
+        self.alice.send("r1", "a session")
+        theirs = {**self.post_inner(self.alice, {"room_id": "r1", "type": "edit", "message_id": sent["id"], "body": "theirs", "revision": 9}), "id": sent["id"]}
+        self.assertEqual([shown(m) for m in (theirs, v2)], ["theirs", "v2"])
         for bad in (edit("x", revision=0), edit("x", revision="3"), edit("x", revision=True)):
             self.assertEqual(shown(bad), "damaged")
 

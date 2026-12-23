@@ -23,8 +23,9 @@ export const inboundKey = (senderKey: string, sessionId: string) => `in:${sender
 export const seenKey = (senderKey: string, sessionId: string, index: number) => `seen:${senderKey}:${sessionId}:${index}`;
 /** A version older than one this device has shown (spec §4). */
 export const OLDER = 'This is an older version of this message.';
-/** The newest version of an edited message this device has shown (spec §4). */
-export const revisionKey = (messageId: string) => `rev:${messageId}`;
+/** The newest version of an edited message this device has shown (spec §4): per sender, so an edit
+ * someone else sealed for the same message ID counts for nothing here. */
+export const revisionKey = (senderId: string, messageId: string) => `rev:${senderId}:${messageId}`;
 /** revision, and the SHA-256 (hex) of that version's Megolm ciphertext: two versions with one
  * revision are ordered by it, the same way on every client. */
 export interface RevisionRecord { n: number; h: string }

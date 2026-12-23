@@ -582,7 +582,7 @@ describe('the signed-in device', () => {
     expect(await openMessage(m)).toMatchObject({ body: 'v3', revision: 3 });
     const plain = (id: string) => openMessage(parseMessage({ id, room_id: 'r1', sender_id: 'u_bob', encoding: 'plain_v1', body: 'in the clear' }));
     expect((await plain('m1')).body).toBe('in the clear');
-    vi.spyOn(e, 'wasEdited').mockImplementation(async (id) => id === 'm1');
+    vi.spyOn(e, 'wasEdited').mockImplementation(async (m) => m.id === 'm1');
     expect(await plain('m1')).toMatchObject({ body: '', e2ee: { kind: 'failed', reason: OLDER } });
     expect((await plain('m2')).body).toBe('in the clear');
     decrypt.mockReset();

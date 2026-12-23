@@ -1436,7 +1436,7 @@ export class CryptoEngine {
     if (refused) return { state: 'failed', reason: refused };
     const owner = await this.store.putIfAbsent(seenKey(env.sender_key, env.session_id, index), m.id);
     if (owner !== m.id) return { state: 'failed', reason: 'This message is a replay of another message.' };
-    if (!expect && !(await this.newestVersion(m.id, inner.revision ?? 0, env.ciphertext, via.verified === true || via.from_backup === true))) return { state: 'failed', reason: OLDER };
+    if (!expect && !(await this.newestVersion(m, inner.revision ?? 0, env.ciphertext, via.verified === true || via.from_backup === true))) return { state: 'failed', reason: OLDER };
     return { state: 'decrypted', inner, authenticated: via.verified === true && !via.from_backup, restored: via.from_backup === true };
   }
 
@@ -1444,8 +1444,8 @@ export class CryptoEngine {
    * Whether this version of a message may be shown: none newer was. One from a sender this device
    * checked (or its own key backup) is then the newest seen; an unproven one never counts as that.
    */
-  private async newestVersion(messageId: string, n: number, ciphertext: string, proven: boolean): Promise<boolean> {
-    const key = revisionKey(messageId);
+  private async newestVersion(m: { id: string; sender_id: string }, n: number, ciphertext: string, proven: boolean): Promise<boolean> {
+    const key = revisionKey(m.sender_id, m.id);
     if (n === 0) return versionAfter(await this.store.get<RevisionRecord>(key), { n, h: '' }, proven).show;
     const bytes = Uint8Array.from(atob(ciphertext), (c) => c.charCodeAt(0));
     const h = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map((b) => b.toString(16).padStart(2, '0')).join('');
@@ -1459,13 +1459,13 @@ export class CryptoEngine {
   }
 
   /** Whether a version of the message was shown that an unencrypted copy cannot replace. */
-  async wasEdited(messageId: string): Promise<boolean> {
-    return (await this.store.get(revisionKey(messageId))) !== undefined;
+  async wasEdited(m: { id: string; sender_id: string }): Promise<boolean> {
+    return (await this.store.get(revisionKey(m.sender_id, m.id))) !== undefined;
   }
 
   /** The revision of a new edit: past the version it was made from and every one shown here. */
   private async nextRevision(inner: { message_id?: string; revision?: number }): Promise<number> {
-    const seen = await this.store.get<RevisionRecord>(revisionKey(inner.message_id ?? ''));
+    const seen = await this.store.get<RevisionRecord>(revisionKey(this.userId, inner.message_id ?? ''));
     const next = Math.max(inner.revision ?? 0, (seen?.n ?? 0) + 1);
     if (!Number.isSafeInteger(next)) throw new Error('This message cannot be edited any more.');
     return next;

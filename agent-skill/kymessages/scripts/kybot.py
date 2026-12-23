@@ -764,9 +764,10 @@ class Bot:
         """One stored message, decrypted and checked as the browser checks it, with its file
         descriptors. Any failure is this message's error alone."""
         base = {"id": m.get("id"), "room_id": m.get("room_id"), "sender_id": m.get("sender_id")}
+        version = f"{m.get('sender_id')}\n{m.get('id')}"  # per sender, as in the browser
         if m.get("encoding") != "e2ee_room_v1":
             # An unencrypted copy counts as the original: it never stands in for an edit seen before.
-            if m.get("encoding") == "plain_v1" and m.get("id") in self.st["revisions"]:
+            if m.get("encoding") == "plain_v1" and version in self.st["revisions"]:
                 return {**base, "error": OLDER}, []
             return {**base, "encrypted": False, "body": m.get("body", "")}, []
         try:
@@ -791,11 +792,11 @@ class Bot:
                 return {**base, "error": "a replay of another message"}, []
             # Room keys come only from trusted devices here, so every version is proven.
             ct = json.loads(m["body"])["ciphertext"]
-            show, kept = version_after(self.st["revisions"].get(m.get("id")), n, hashlib.sha256(base64.b64decode(ct + "=" * (-len(ct) % 4))).hexdigest())
+            show, kept = version_after(self.st["revisions"].get(version), n, hashlib.sha256(base64.b64decode(ct + "=" * (-len(ct) % 4))).hexdigest())
             if not show:
                 return {**base, "error": OLDER}, []
             if kept:
-                self.st["revisions"][m.get("id")] = kept
+                self.st["revisions"][version] = kept
             named = {a.get("id") for a in m.get("attachments") or [] if isinstance(a, dict)}
             out = {**base, "encrypted": True, "type": inner.get("type"), "body": inner.get("body", ""), **missing}
             if descs:

@@ -75,14 +75,14 @@ describe('versions of an edited message', () => {
   });
 
   it('reads, counts and hashes as the shared vectors do', async () => {
-    const own = alice as unknown as { nextRevision(i: object): Promise<unknown>; store: { write(w: [string, unknown][], d?: string[]): Promise<void> }; newestVersion(id: string, n: number, c: string, p: boolean): Promise<boolean> };
+    const own = alice as unknown as { nextRevision(i: object): Promise<unknown>; store: { write(w: [string, unknown][], d?: string[]): Promise<void> }; newestVersion(m: { id: string; sender_id: string }, n: number, c: string, p: boolean): Promise<boolean> };
     for (const { kept, shown, next } of shared.next) {
-      await own.store.write(kept === null ? [] : [['rev:m1', { n: kept, h: '' }]], kept === null ? ['rev:m1'] : []);
+      await own.store.write(kept === null ? [] : [['rev:u_alice:m1', { n: kept, h: '' }]], kept === null ? ['rev:u_alice:m1'] : []);
       const got = own.nextRevision({ message_id: 'm1', revision: shown + 1 });
       if (next === null) await expect(got).rejects.toThrow(/cannot be edited any more/);
       else expect(await got).toBe(next);
     }
-    await own.store.write([], ['rev:m1']);
+    await own.store.write([], ['rev:u_alice:m1']);
     for (const { json, valid } of shared.revisions) {
       const real = own.nextRevision;
       own.nextRevision = async () => JSON.parse(json) as unknown;
@@ -91,8 +91,8 @@ describe('versions of an edited message', () => {
       expect([json, await read(alice, sealed)]).toEqual([json, valid ? 'x' : 'This message is damaged.']);
     }
     for (const [i, { ciphertext, sha256 }] of shared.hashes.entries()) {
-      expect(await own.newestVersion(`h${i}`, 1, ciphertext, true)).toBe(true);
-      expect(await (alice as unknown as { store: { get(k: string): Promise<unknown> } }).store.get(`rev:h${i}`)).toEqual({ n: 1, h: sha256 });
+      expect(await own.newestVersion({ id: `h${i}`, sender_id: 'u_bob' }, 1, ciphertext, true)).toBe(true);
+      expect(await (alice as unknown as { store: { get(k: string): Promise<unknown> } }).store.get(`rev:u_bob:h${i}`)).toEqual({ n: 1, h: sha256 });
     }
   });
 
@@ -118,13 +118,13 @@ describe('versions of an edited message', () => {
     await bob.receive();
     for (const i of [0, 1, 2]) expect(await read(bob, v[i])).toBe(`v${i}`);
     expect([await read(bob, v[1]), await read(bob, v[0]), await read(bob, v[2])]).toEqual([OLDER, OLDER, 'v2']);
-    expect(await bob.wasEdited('m1')).toBe(true);
+    expect(await bob.wasEdited(at(v[0]))).toBe(true);
     bob.close();
     bob = await open('u_bob');
     expect([await read(bob, v[1]), await read(bob, v[0]), await read(bob, v[2])]).toEqual([OLDER, OLDER, 'v2']);
     // The first envelope still opens as what holds the files, and another message is not affected.
     expect(await bob.decrypt(at(v[0]), () => undefined)).toMatchObject({ state: 'decrypted' });
-    expect(await bob.wasEdited('m2')).toBe(false);
+    expect(await bob.wasEdited({ ...at(v[0]), id: 'm2' })).toBe(false);
   });
 
   it('picks the same one of two edits with one number, in whichever order they come', async () => {
@@ -157,6 +157,21 @@ describe('versions of an edited message', () => {
     const v1 = await edit(alice, 'v1');
     expect(await revision(bob, v1)).toBe(1);
     expect(await read(bob, old2)).toBe(OLDER);
+  });
+
+  it('counts only its own sender\'s versions of a message', async () => {
+    const carol = await open('u_carol');
+    await (await carol.prepareIdentity()).commit();
+    server.join('r1', 'u_carol');
+    const v1 = await edit(alice, 'v1', 1);
+    const other = { ...at(await edit(carol, 'c', 9)), sender_id: 'u_carol' }; // the same message ID
+    await Promise.all([bob.receive(), alice.receive()]);
+    for (const e of [alice, bob]) {
+      expect(await e.decrypt(other)).toMatchObject({ inner: { body: 'c', revision: 9 } });
+      expect(await read(e, v1)).toBe('v1');
+    }
+    expect(await revision(alice, await edit(alice, 'v2', 1))).toBe(2);
+    expect(await bob.wasEdited({ ...at(v1), sender_id: 'u_dora' })).toBe(false);
   });
 
   it('refuses a number on a message that is no edit, and none past the last', async () => {

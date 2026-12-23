@@ -996,7 +996,7 @@ export async function openMessage(m: ChatMessage): Promise<ChatMessage> {
   const e = current?.ready;
   // An unencrypted copy counts as the original: it never stands in for an edit shown before.
   if (m.encoding !== 'e2ee_room_v1' || !m.envelope) {
-    return m.encoding === 'plain_v1' && (await e?.wasEdited(m.id).catch(() => false)) ? shut({ kind: 'failed', reason: OLDER }) : m;
+    return m.encoding === 'plain_v1' && (await e?.wasEdited(m).catch(() => false)) ? shut({ kind: 'failed', reason: OLDER }) : m;
   }
   if (!e) return shut({ kind: 'failed', reason: UNAVAILABLE, gen });
   try {
