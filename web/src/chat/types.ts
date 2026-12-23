@@ -9,7 +9,7 @@ export type NotifyMode = 'all' | 'mentions' | 'mute';
 export type MessageEncoding = 'plain_v1' | 'e2ee_room_v1' | 'system_v1';
 // 'unavailable': the server closed the socket because it cannot decide right now whether this
 // session may be served. Not a sign-out: the session and device stay, and it reconnects.
-export type WsStatus = 'connecting' | 'live' | 'reconnecting' | 'revoked' | 'offline' | 'unavailable';
+export type WsStatus = 'connecting' | 'live' | 'reconnecting' | 'revoked' | 'offline' | 'unavailable' | 'org_not_active';
 
 export interface ChatPushConfig {
   available: boolean;

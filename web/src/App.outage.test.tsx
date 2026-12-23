@@ -1,7 +1,7 @@
 import 'fake-indexeddb/auto';
 import { readFileSync } from 'node:fs';
 import { afterEach, beforeAll, expect, it, vi } from 'vitest';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import { App } from './App';
 import { loadPQCFrom } from './pqc/index';
 import { clearKeyring } from './chat/keyring';
@@ -55,11 +55,11 @@ it('waits out a 503 from /api/auth/me without signing out or dropping the keyrin
 });
 
 // Only an explicit authenticated:false is a sign-out. A 200 of another shape, or no answer at all
-// (the network failed), or a 403 (the organization is suspended, the session stays) is treated like a 503: the key stays and the app asks again.
+// (the network failed) is treated like a 503: the key stays and the app asks again.
 it.each([
   ['a 200 without authenticated', () => json({ ok: true })],
   ['a network failure', () => { throw new TypeError('Failed to fetch'); }],
-  ['a 403 for an organization that is not active', () => json({ error: 'Organization is suspended or inactive', code: 'org_not_active' }, 403)],
+  ['a 403 for another reason', () => json({ error: 'Forbidden', code: 'forbidden' }, 403)],
 ])('treats %s from /api/auth/me as unavailable', async (_, me) => {
   vi.spyOn(Math, 'random').mockReturnValue(0);
   const calls: string[] = [];
@@ -123,4 +123,59 @@ it('waits with authenticated:true while /api/settings is unavailable', async () 
   expect(await screen.findByText(/temporarily unavailable/)).toBeTruthy();
   await waitFor(() => expect(calls.filter((u) => u === '/api/settings').length).toBeGreaterThanOrEqual(2), { timeout: 5000 });
   expect(clearKeyring).not.toHaveBeenCalled();
+});
+
+// A 403 org_not_active is no sign-out either: the page says what is wrong and whom to ask, keeps
+// the key, shows no sign-in, asks again only every 30 to 60 seconds, and goes on by itself.
+it('says that the organization is not active, asks again slowly, and goes on once it is', async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  vi.spyOn(Math, 'random').mockReturnValue(0); // the shortest delay
+  let active = false;
+  let down = false;
+  const calls: string[] = [];
+  vi.stubGlobal('location', Object.assign(new URL(window.location.href), { assign: vi.fn(), replace: vi.fn() }));
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    calls.push(url);
+    if (url === '/api/auth/me') {
+      if (down) return json({ error: 'unavailable', code: 'unavailable' }, 503);
+      return active
+        ? json({ authenticated: true, user: { id: 'usr_a', username: 'a', role: 'user', must_change_password: true } })
+        : json({ error: 'Organization is suspended or inactive', code: 'org_not_active' }, 403);
+    }
+    if (url === '/api/settings') return json({ app_name: 'KyMessages', chat_url: '', sign_in_mode: 'hosted', keyring });
+    return json({ error: 'not stubbed' }, 404);
+  }));
+  const asked = () => calls.filter((u) => u === '/api/auth/me').length;
+  vi.mocked(clearKeyring).mockClear();
+  try {
+    render(<App />);
+    expect(await screen.findByText('Your organization isn’t active in KyMessages')).toBeTruthy();
+    expect(screen.getByText(/Ask your organization’s administrator/)).toBeTruthy();
+    expect(screen.queryByText(/temporarily unavailable|Checking your session|Loading/)).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(25_000));
+    expect(asked()).toBe(1);
+    await act(() => vi.advanceTimersByTimeAsync(6_000));
+    expect(asked()).toBe(2);
+    expect(screen.getByText('Your organization isn’t active in KyMessages')).toBeTruthy();
+    expect(clearKeyring).not.toHaveBeenCalled();
+    expect(calls).not.toContain('/api/sso/kyidentity/login');
+    // Another answer replaces the notice, and it comes back with the next one.
+    down = true;
+    await act(() => vi.advanceTimersByTimeAsync(31_000));
+    expect(screen.queryByText(/isn’t active/)).toBeNull();
+    expect(screen.getByText(/temporarily unavailable/)).toBeTruthy();
+    down = false;
+    await act(() => vi.advanceTimersByTimeAsync(31_000));
+    expect(screen.getByText('Your organization isn’t active in KyMessages')).toBeTruthy();
+    expect(screen.queryByText(/temporarily unavailable/)).toBeNull();
+    expect(clearKeyring).not.toHaveBeenCalled();
+    active = true;
+    await act(() => vi.advanceTimersByTimeAsync(31_000));
+    await waitFor(() => expect(screen.queryByText(/isn’t active/)).toBeNull());
+    expect(await screen.findByRole('button', { name: 'Sign out' })).toBeTruthy();
+    expect(clearKeyring).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
 });
