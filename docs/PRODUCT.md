@@ -137,7 +137,11 @@ archived under `docs/superpowers/`.
   push, guest meeting links), but its members' sessions stay: they work again, within their normal
   lifetime, once the org is active. Bot tokens end with the suspension; owners issue new ones
   after a resume.
-  No new session, MFA challenge or pairing is issued to an inactive org, including one in flight
+- Turning KyMessages off in KyIdentity, for an org or for everyone (`ky_reason: "org_not_active"` on
+  each person's directory update, either mode), blocks each person the same way and keeps their
+  sessions and bot tokens until it is on again. Turning it off for one org also makes the org not
+  active, which ends its bot tokens. Losing access for the person's own reasons still revokes.
+- No new session, MFA challenge or pairing is issued to an inactive org, including one in flight
   when the suspension lands. Org suspension or deletion also ejects that org's meeting guests, waiting or admitted, from the
   lobby, their sockets and their calls on every server instance.
 - In `KY_TENANCY_MODE=multi`, KyIdentity's org list is the authority for each org's status: every

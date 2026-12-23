@@ -184,6 +184,10 @@ func (s *Server) handleCallJoin(w http.ResponseWriter, r *http.Request) {
 	if s.config.Tenancy.IsMultiTenant() {
 		if fresh, err := s.store.Users().GetUserByID(r.Context(), user.ID); err != nil || fresh.Status != "active" {
 			s.calls.Leave(context.WithoutCancel(r.Context()), roomID, user.ID)
+			if err == nil && fresh.Status == store.UserPaused {
+				s.writeOrgInactive(w)
+				return
+			}
 			s.writeError(w, http.StatusUnauthorized, "Authentication required")
 			return
 		}

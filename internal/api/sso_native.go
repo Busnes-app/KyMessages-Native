@@ -305,6 +305,10 @@ func (s *Server) handleNativeKeyringExchange(w http.ResponseWriter, r *http.Requ
 	}
 	if user.Status != "active" {
 		s.auditFailure(r.Context(), user.ID, r, "sso.login_refused", "session", fmt.Sprintf("status=%q", user.Status))
+		if user.Status == store.UserPaused {
+			s.writeOrgInactive(w)
+			return
+		}
 		s.writeError(w, http.StatusForbidden, "Account is disabled or inactive")
 		return
 	}

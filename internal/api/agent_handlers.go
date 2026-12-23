@@ -557,9 +557,23 @@ func (s *Server) revokeAgentsForOwner(ctx context.Context, ownerUserID string) e
 	return errors.Join(failed...)
 }
 
+// pauseAgentsForOwner closes the sockets of the owner's bots. The tokens stay, refused until the
+// owner is active again.
+func (s *Server) pauseAgentsForOwner(ctx context.Context, ownerUserID string) error {
+	agents, err := s.store.Agents().ListAgentsByOwner(ctx, ownerUserID)
+	if err != nil {
+		return err
+	}
+	var failed []error
+	for _, a := range agents {
+		failed = append(failed, s.chatHub.PauseUser(ctx, a.UserID))
+	}
+	return errors.Join(failed...)
+}
+
 // ExpireIdleAgents revokes every active agent token unused for agentIdle (90 days), and
-// revokes any active agent whose owner is no longer active. cmd/server's maintenance loop
-// runs it hourly.
+// revokes any active agent whose owner is no longer active (a store.UserPaused owner's stay,
+// refused). cmd/server's maintenance loop runs it hourly.
 func (s *Server) ExpireIdleAgents(ctx context.Context, now time.Time) error {
 	if s.store == nil {
 		return nil
@@ -575,7 +589,7 @@ func (s *Server) ExpireIdleAgents(ctx context.Context, now time.Time) error {
 		}
 		// Check owner status first: offboarded owners must never keep active bots.
 		owner, oerr := s.store.Users().GetUserByID(ctx, a.OwnerUserID)
-		if errors.Is(oerr, store.ErrNotFound) || (oerr == nil && owner.Status != "active") {
+		if errors.Is(oerr, store.ErrNotFound) || (oerr == nil && owner.Status != "active" && owner.Status != store.UserPaused) {
 			outcome := "revoked"
 			if err := s.revokeAgent(ctx, a, store.AgentTokenRevoked); err != nil && !errors.Is(err, store.ErrNotFound) {
 				errs = append(errs, err)

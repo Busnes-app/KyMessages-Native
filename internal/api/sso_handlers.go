@@ -310,6 +310,10 @@ func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request
 	}
 	if user.Status != "active" {
 		s.auditFailure(r.Context(), user.ID, r, "sso.login_refused", "session", fmt.Sprintf("status=%q", user.Status))
+		if user.Status == store.UserPaused {
+			fail(http.StatusForbidden, "Organization is suspended or inactive")
+			return
+		}
 		fail(http.StatusForbidden, "Account is disabled or inactive")
 		return
 	}

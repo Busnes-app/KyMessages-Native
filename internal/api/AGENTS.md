@@ -35,8 +35,8 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
 - `POST /api/sso/kyidentity/logout` is public and CSRF-exempt: its credential is the verified
   logout_token form field (64 KiB maximum, exactly one). Refused tokens/replays return 400;
   unavailable storage returns 503. Accepted logout publishes session-specific WS revocations
-  across pods. In multi mode a logout with `ky_reason: "org_not_active"` (KyIdentity ended the
-  sign-ins because of the org, not the person) revokes nothing. The subject must belong to the token's org (400 otherwise, as
+  across pods. A logout with `ky_reason: "org_not_active"` (KyIdentity ended the
+  sign-ins because of the org, not the person) revokes nothing, also in single mode, where no org is read and only `store.UserPaused` refuses. The subject must belong to the token's org (400 otherwise, as
   for a sign-out); an unknown one is answered 200 and reads nothing (`SSOLogoutAccount`). `refreshOrgStatus` applies
   KyIdentity's current org list, or answers 503 so it is redelivered; an org already refused is
   not read again, waiting deliveries share one read (`joinedRead`: one at a time, never one that
@@ -206,7 +206,10 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   `auth.revoked`; push skips the org (`ListPushRecipients` joins `tenants.status = 'active'`).
   `OnUserPaused` ends calls, sockets and bot tokens (owners issue new ones after a resume). The
   same sessions work again once the org is active. A deleted org, and a disabled or removed
-  account even while its org is suspended, answers `session_revoked`
+  account even while its org is suspended, answers `session_revoked`. A person KyIdentity turned the
+  app off for (`store.UserPaused`, either mode, whatever the org's status) gets the same answers;
+  `pauseUser` closes their sockets and their bots', whose tokens stay, refused, also through
+  `ExpireIdleAgents` (`TestAppTurnedOffKeepsSessionsUntilAccessEnds`, `TestCallJoinWhileTheAppIsTurnedOff`)
   (`TestSuspendedOrgRefusesEveryCredentialBeforeRevocation`,
   `TestSuspendThroughSyncClosesSocketAndResumeRestores`, `TestOrgStatesKeepOrEndSessions`,
   `TestMemberDisabledWhileSuspendedIsRevoked`).

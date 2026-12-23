@@ -76,6 +76,7 @@ type Server struct {
 	kyidentity       *sso.KyIdentityClient
 	orgStatus        joinedRead // KyIdentity's org list, read for logouts (refreshOrgStatus)
 	directoryChanged func()
+	pauseUser        func(ctx context.Context, userID string) error // ends calls and sockets of a new store.UserPaused
 	scim             *scim.Server
 	chatHub          *chat.Hub
 	calls            *chat.CallManager
@@ -438,6 +439,10 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 	kyidentity.OnUserPaused(func(ctx context.Context, userID string) error {
 		return errors.Join(callMgr.RemoveUser(ctx, userID), chatHub.PauseUser(ctx, userID), s.revokeAgentsForOwner(ctx, userID))
 	})
+	s.pauseUser = func(ctx context.Context, userID string) error {
+		return errors.Join(callMgr.RemoveUser(ctx, userID), chatHub.PauseUser(ctx, userID), s.pauseAgentsForOwner(ctx, userID))
+	}
+	kyidentity.OnUserAppOff(s.pauseUser)
 	kyidentity.OnUserErased(func(ctx context.Context, user *store.User) error {
 		return s.eraseUser(ctx, user, revokeUser)
 	})
@@ -924,8 +929,9 @@ func (s *Server) writeStepUp(w http.ResponseWriter, user *store.User) {
 	s.writeJSON(w, http.StatusForbidden, body)
 }
 
-// writeOrgInactive refuses an account whose org is not serving. The code tells clients to keep the
-// session and their local data: the same session works again once the org is active.
+// writeOrgInactive refuses an account whose org is not serving, or that is store.UserPaused. The
+// code tells clients to keep the session and their local data: the same session works again once
+// the org, or the person, is active.
 func (s *Server) writeOrgInactive(w http.ResponseWriter) {
 	s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "Organization is suspended or inactive", "code": "org_not_active"})
 }

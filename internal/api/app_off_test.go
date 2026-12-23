@@ -1,0 +1,321 @@
+package api_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/ky-primitives/applysetup"
+	"github.com/Busnes-app/ky-primitives/syncauth"
+	"github.com/Busnes-app/ky_server_base/internal/api"
+	"github.com/Busnes-app/ky_server_base/internal/auth"
+	"github.com/Busnes-app/ky_server_base/internal/chat"
+	"github.com/Busnes-app/ky_server_base/internal/config"
+	"github.com/Busnes-app/ky_server_base/internal/crypto"
+	"github.com/Busnes-app/ky_server_base/internal/store"
+	"github.com/coder/websocket"
+	"github.com/google/uuid"
+)
+
+// directoryUpdate delivers one signed user.updated for sub. reason is ky_reason, "" for none.
+func directoryUpdate(t *testing.T, srv *api.Server, path, secret, sub, name, org, role string, active bool, reason string, revision int) {
+	t.Helper()
+	fields := ""
+	if org != "" {
+		fields += fmt.Sprintf(`,"org_id":%q`, org)
+	}
+	if role != "" {
+		fields += fmt.Sprintf(`,"roles":[{"value":%q,"primary":true}]`, role)
+	}
+	if reason != "" {
+		fields += fmt.Sprintf(`,"ky_reason":%q`, reason)
+	}
+	body := []byte(fmt.Sprintf(`{"id":%q,"userName":%q,"active":%t%s,"meta":{"version":"W/\"%d\""}}`, sub, name, active, fields, revision))
+	h, err := syncauth.Sign([]byte(secret), time.Now(), "user.updated", uuid.NewString(), body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+	h.Apply(req)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code/100 != 2 {
+		t.Fatalf("user.updated revision %d = %d %s", revision, rec.Code, rec.Body.String())
+	}
+}
+
+// dialChat opens a chat socket with a bearer token and reads its hello.
+func dialChat(t *testing.T, ts *httptest.Server, origin, tok string) *websocket.Conn {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(ts.URL, "http")+"/api/v1/ws", &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + tok}, "Origin": {origin}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ws.CloseNow() })
+	if ev := readWSEvent(t, ws); ev.Type != chat.EventHello {
+		t.Fatalf("first frame = %+v", ev)
+	}
+	return ws
+}
+
+// expectUnavailableClose reads until the server closes the socket, which must be a pause (1013)
+// and never auth.revoked.
+func expectUnavailableClose(t *testing.T, who string, ws *websocket.Conn) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for {
+		_, raw, err := ws.Read(ctx)
+		if err == nil {
+			if strings.Contains(string(raw), chat.EventAuthRevoked) {
+				t.Fatalf("%s: a kept sign-in's socket got %s", who, raw)
+			}
+			continue
+		}
+		var ce websocket.CloseError
+		if !errors.As(err, &ce) || ce.Code != websocket.StatusTryAgainLater || ce.Reason != chat.CloseReasonUnavailable {
+			t.Fatalf("%s: socket ended with %v, want close 1013 %q", who, err, chat.CloseReasonUnavailable)
+		}
+		return
+	}
+}
+
+// KyIdentity turning the app off for an org or for everyone sends each member active:false with
+// ky_reason org_not_active, while the org itself stays active. The person is refused everywhere
+// and nothing is revoked; active:true lifts it. An update for the person's own reasons that
+// follows still revokes.
+func TestAppTurnedOffKeepsSessionsUntilAccessEnds(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	e := newSuspendEnv(t)
+	ts := httptest.NewServer(e.srv)
+	defer ts.Close()
+	revision := 1
+	update := func(active bool, reason string) {
+		t.Helper()
+		revision++
+		directoryUpdate(t, e.srv, "/api/sso/kyidentity/sync", testMultiTenantHMAC, e.user.SSOSubject, e.user.Username, suspendOrg, "", active, reason, revision)
+	}
+	bot := func() string {
+		return strings.TrimSpace(requestAnswer(doBearerJSON(t, e.srv, http.MethodGet, "/api/v1/rooms", e.botTok, nil, nil)))
+	}
+	sessHash := crypto.SHA256Hex([]byte(e.tok))
+
+	member, botSocket := dialChat(t, ts, "https://chat.example.com", e.tok), dialChat(t, ts, "https://chat.example.com", e.botTok)
+	update(false, "org_not_active")
+	expectUnavailableClose(t, "member", member)
+	expectUnavailableClose(t, "bot", botSocket)
+	e.expectAnswers(t, "app off", "403 org_not_active")
+	if got := bot(); got != "403 org_not_active" {
+		t.Errorf("bot of a paused owner = %s, want 403 org_not_active", got)
+	}
+	if e.socketValid(t, e.user.ID, sessHash) || e.socketValid(t, e.botID, e.botHash()) {
+		t.Error("a socket passes its ping check while the app is off")
+	}
+	if e.pushed(t) {
+		t.Error("Web Push while the app is off")
+	}
+	if err := e.srv.ExpireIdleAgents(ctx, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	update(true, "")
+	e.expectAnswers(t, "app on again", "200")
+	if got := bot(); got != "200" {
+		t.Errorf("bot after the app came back = %s, want 200", got)
+	}
+	if !e.pushed(t) {
+		t.Error("the push subscription is gone after the app came back")
+	}
+
+	// The cause changes while the person is already inactive.
+	update(false, "org_not_active")
+	e.expectAnswers(t, "app off again", "403 org_not_active")
+	update(false, "access_ended")
+	e.expectAnswers(t, "access ended while the app is off", "401 session_revoked")
+	if got := bot(); !strings.HasPrefix(got, "401") {
+		t.Errorf("bot of a removed owner = %s, want 401", got)
+	}
+	update(true, "")
+	e.expectAnswers(t, "a new start after access ended", "401 session_revoked")
+}
+
+// Any other reason, known or not, ends access as an update without one does.
+func TestInactiveUpdateForAnotherReasonRevokes(t *testing.T) {
+	t.Parallel()
+	for _, reason := range []string{"", "access_ended", "something_else"} {
+		t.Run("reason="+reason, func(t *testing.T) {
+			t.Parallel()
+			e := newSuspendEnv(t)
+			directoryUpdate(t, e.srv, "/api/sso/kyidentity/sync", testMultiTenantHMAC, e.user.SSOSubject, e.user.Username, suspendOrg, "", false, reason, 2)
+			e.expectAnswers(t, "inactive", "401 session_revoked")
+		})
+	}
+}
+
+// Single mode has no org status, so the person's status is the only sign of an app that is off.
+// The logout KyIdentity sends with it revokes nothing, and a role that is only missing while the
+// app is off is no role change. A role that really changed still ends the sessions.
+func TestAppTurnedOffInSingleMode(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	_, st, cfg := setupTestServer(t)
+	idp := newFakeIdP(t, cfg)
+	cfg.SSO.KyIdentityHMACSecret = testMultiTenantHMAC
+	srv := api.NewServer(cfg, st)
+	t.Cleanup(srv.Close)
+	for _, sub := range []string{"sub-admin", "sub-new"} {
+		role := "admin"
+		if sub == "sub-new" {
+			role = "" // first heard of while the app is off
+		}
+		directoryUpdate(t, srv, "/api/sso/kyidentity/sync", testMultiTenantHMAC, sub, sub, "", role, role == "admin", "org_not_active", 1)
+	}
+	signIn := func(sub string) *httptest.ResponseRecorder { return idp.signIn(srv, map[string]any{"sub": sub}) }
+	cookie := sessionCookie(signIn("sub-admin"))
+	if cookie == nil {
+		t.Fatal("sign-in refused")
+	}
+	expect := func(step, want string) {
+		t.Helper()
+		if got := strings.TrimSpace(requestAnswer(do(t, srv, http.MethodGet, "/api/admin/health", cookie))); got != want {
+			t.Errorf("%s: %s, want %s", step, got, want)
+		}
+	}
+	expect("signed in", "200")
+
+	if w := idp.logout(srv, idp.logoutToken(t, map[string]any{"sub": "sub-admin", "org_id": nil, "sid": nil, "ky_reason": "org_not_active"}, nil)); w.Code != http.StatusOK {
+		t.Fatalf("logout = %d %s", w.Code, w.Body.String())
+	}
+	expect("logout caused by the org", "200")
+	directoryUpdate(t, srv, "/api/sso/kyidentity/sync", testMultiTenantHMAC, "sub-admin", "sub-admin", "", "", false, "org_not_active", 2)
+	expect("app off", "403 org_not_active")
+	for _, sub := range []string{"sub-admin", "sub-new"} {
+		if w := signIn(sub); w.Code != http.StatusForbidden || sessionCookie(w) != nil || !strings.Contains(w.Body.String(), "Organization is suspended or inactive") {
+			t.Errorf("sign-in of %s while the app is off = %d %s", sub, w.Code, w.Body.String())
+		}
+	}
+	directoryUpdate(t, srv, "/api/sso/kyidentity/sync", testMultiTenantHMAC, "sub-admin", "sub-admin", "", "admin", true, "", 3)
+	expect("app on again", "200")
+
+	directoryUpdate(t, srv, "/api/sso/kyidentity/sync", testMultiTenantHMAC, "sub-admin", "sub-admin", "", "", false, "org_not_active", 4)
+	directoryUpdate(t, srv, "/api/sso/kyidentity/sync", testMultiTenantHMAC, "sub-admin", "sub-admin", "", "user", true, "", 5)
+	expect("back with another role", "401 session_revoked")
+	if u, err := st.Users().GetUserBySSO(ctx, "kyidentity", "sub-admin"); err != nil || u.Role != "user" {
+		t.Fatalf("role after the app came back: %+v %v", u, err)
+	}
+}
+
+// The Android app's sign-in is refused with the code it keeps its data on.
+func TestNativeSignInWhileAppIsOff(t *testing.T) {
+	t.Parallel()
+	e := newKeyringEnv(t)
+	if err := e.st.Users().CreateUser(context.Background(), &store.User{ID: "usr_off", Username: "off", Role: "user", Status: store.UserPaused, SSOProvider: "kyidentity", SSOSubject: "kr-off", OrgID: keyringOrg}); err != nil {
+		t.Fatal(err)
+	}
+	ex, tok := e.nativeToken(t, "203.0.113.61:1", "kr-off", "sid-off", nil)
+	if got := strings.TrimSpace(requestAnswer(ex)); got != "403 org_not_active" || tok != "" {
+		t.Fatalf("native sign-in = %s, want 403 org_not_active", got)
+	}
+}
+
+// pausedUsers reports id as paused, as a read does once the pause has committed.
+type pausedUsers struct {
+	store.UserStore
+	id string
+}
+
+func (u *pausedUsers) GetUserByID(ctx context.Context, id string) (*store.User, error) {
+	got, err := u.UserStore.GetUserByID(ctx, id)
+	if err == nil && id == u.id {
+		got.Status = store.UserPaused
+	}
+	return got, err
+}
+
+// A pause that lands while a call join is in flight gets no seat, and says why.
+func TestCallJoinWhileTheAppIsTurnedOff(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	e := newKeyringEnv(t)
+	user, tok := createOrgUser(t, e.st, "usr_join_off", "joinoff", "user", keyringOrg)
+	rm := &store.Room{TenantID: keyringOrg, Kind: store.RoomKindChannel, Name: "off", CreatedBy: user.ID}
+	if err := e.st.Chat().CreateRoom(ctx, rm, []string{user.ID}); err != nil {
+		t.Fatal(err)
+	}
+	// The request's own sign-in check reads the session and the user together, not this store.
+	srv := api.NewServer(e.cfg, &resetDuringReadStore{Store: e.st, users: &pausedUsers{UserStore: e.st.Users(), id: user.ID}})
+	t.Cleanup(srv.Close)
+	startChatBus(t, srv)
+	rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+rm.ID+"/calls/join", tok, map[string]any{"audio": true}, nil)
+	if got := strings.TrimSpace(requestAnswer(rec)); got != "403 org_not_active" {
+		t.Fatalf("join = %s (%s), want 403 org_not_active", got, rec.Body.String())
+	}
+}
+
+// A setup managed by the installer follows the same rules on its own directory route.
+func TestInstallerAppTurnedOffKeepsSession(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	_, st, cfg := setupTestServer(t)
+	cfg.Server.AppURL = "https://message.example.test"
+	secret := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(secret, []byte("private-fixture-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const issuer = "https://identity.example.test"
+	b := applysetup.Common{Schema: applysetup.Schema, Service: "kymessage", SetupID: "271333e2-c221-4601-b249-563b3d828530",
+		SSO:      &applysetup.SSO{IssuerURL: issuer, ClientID: "message", ClientSecretFile: secret, DirectorySecretFile: secret, RedirectURI: cfg.Server.AppURL + "/api/sso/kyidentity/callback"},
+		Admins:   []applysetup.Identity{{Issuer: issuer, Subject: "owner-sub", Username: "owner-admin"}},
+		Everyday: []applysetup.Identity{{Issuer: issuer, Subject: "daily-sub", Username: "everyday"}}}
+	if _, err := st.ApplyInstaller(ctx, b, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.ApplyInstallerConfiguration(cfg, b); err != nil {
+		t.Fatal(err)
+	}
+	srv := api.NewServer(cfg, st)
+	defer srv.CloseChat()
+	startChatBus(t, srv)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	user, err := st.Users().GetUserBySSO(ctx, "kyidentity", "daily-sub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, tok, err := auth.NewSessionManager(st, cfg.Security).IssueSession(ctx, httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil), user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	update := func(active bool, reason string, revision int) {
+		t.Helper()
+		directoryUpdate(t, srv, "/api/installer/directory", cfg.SSO.KyIdentityHMACSecret, "daily-sub", "everyday", "", "", active, reason, revision)
+	}
+	expect := func(step, want string) {
+		t.Helper()
+		if got := strings.TrimSpace(requestAnswer(doBearerJSON(t, srv, http.MethodGet, "/api/v1/rooms", tok, nil, nil))); got != want {
+			t.Errorf("%s: %s, want %s", step, got, want)
+		}
+	}
+	ws := dialChat(t, ts, cfg.Server.AppURL, tok)
+	update(false, "org_not_active", 2)
+	expectUnavailableClose(t, "installer member", ws)
+	expect("app off", "403 org_not_active")
+	update(true, "", 3)
+	expect("app on again", "200")
+	update(false, "org_not_active", 4)
+	update(false, "access_ended", 5)
+	expect("access ended while the app is off", "401 session_revoked")
+}

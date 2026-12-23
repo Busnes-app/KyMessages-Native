@@ -15,9 +15,10 @@ import (
 
 // ApplyInstallerDirectory receives authenticated, narrowed directory desired state.
 // It updates only an owned subject and preserves role, local credentials and tickets.
-// It returns the user ID whose access the event revokes, so callers can end live
-// connections; "" when access stays, including a replayed MFA reset.
-func (s *SQLStore) ApplyInstallerDirectory(ctx context.Context, issuer, subject, event, version, digest string, active, administrator bool, orgID string) (string, error) {
+// It returns the user ID whose access the event ends, so callers can end live
+// connections; "" when access stays, including a replayed MFA reset. paused is an inactive
+// profile that revokes nothing (UserPaused).
+func (s *SQLStore) ApplyInstallerDirectory(ctx context.Context, issuer, subject, event, version, digest string, active, paused, administrator bool, orgID string) (string, error) {
 	revision, err := strconv.ParseUint(version, 10, 64)
 	if err != nil || revision == 0 || strconv.FormatUint(revision, 10) != version {
 		return "", errors.New("invalid directory revision")
@@ -46,6 +47,8 @@ func (s *SQLStore) ApplyInstallerDirectory(ctx context.Context, issuer, subject,
 	case "user.created", "user.updated", "user.mfa_reset":
 		if active && (owned.Role != "admin" || administrator) {
 			status = "active"
+		} else if paused {
+			status = UserPaused
 		}
 	case "user.deleted":
 		status = "deleted"
@@ -53,9 +56,9 @@ func (s *SQLStore) ApplyInstallerDirectory(ctx context.Context, issuer, subject,
 	default:
 		return "", errors.New("unsupported directory event")
 	}
-	revoked := ""
+	ended := ""
 	if status != "active" || event == "user.mfa_reset" {
-		revoked = owned.UserID
+		ended = owned.UserID
 	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
 	if err != nil {
@@ -109,7 +112,7 @@ func (s *SQLStore) ApplyInstallerDirectory(ctx context.Context, issuer, subject,
 			if status == "active" {
 				return "", nil
 			}
-			return revoked, nil
+			return ended, nil
 		}
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return "", err
@@ -133,7 +136,11 @@ func (s *SQLStore) ApplyInstallerDirectory(ctx context.Context, issuer, subject,
 	if n != 1 {
 		return "", errors.New("directory identity drifted")
 	}
-	if revoked != "" {
+	if status == UserPaused {
+		if err = pauseGrants(ctx, s, tx, owned.UserID); err != nil {
+			return "", err
+		}
+	} else if ended != "" {
 		if err = revokeSSOGrants(ctx, s, tx, owned.UserID); err != nil {
 			return "", err
 		}
@@ -151,7 +158,7 @@ func (s *SQLStore) ApplyInstallerDirectory(ctx context.Context, issuer, subject,
 	if err = tx.Commit(); err != nil {
 		return "", err
 	}
-	return revoked, nil
+	return ended, nil
 }
 
 func (s *SQLStore) InstallerUserAllowed(ctx context.Context, u *User) (bool, error) {

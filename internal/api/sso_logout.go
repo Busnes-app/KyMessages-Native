@@ -53,8 +53,9 @@ func (s *Server) handleKyIdentityLogout(w http.ResponseWriter, r *http.Request) 
 		s.writeError(w, 400, "Invalid logout token")
 		return
 	}
-	if claims.Reason == sso.LogoutOrgNotActive && s.config.Tenancy.IsMultiTenant() {
-		// Nobody signed out: the sessions stay, refused while the org is not active. A delivery
+	if claims.Reason == sso.LogoutOrgNotActive {
+		// Nobody signed out: the sessions stay, refused while the org is not active, or while the
+		// person is store.UserPaused (the only sign in single mode, which has no org). A delivery
 		// that comes after the org was resumed finds it active and changes nothing. The subject must
 		// belong to the token's org, as for a sign-out; one unknown here has nothing to keep.
 		userID, err := s.store.Sessions().SSOLogoutAccount(r.Context(), claims.Subject, claims.OrgID)
