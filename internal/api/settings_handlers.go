@@ -56,19 +56,21 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, http.StatusOK, out)
 		return
 	}
-	user, _, err := s.sessions.AuthenticateRequest(r)
+	user, sess, err := s.sessions.AuthenticateRequest(r)
 	if err != nil && !definiteAuthAnswer(err) {
 		s.writeUnavailable(w, err)
 		return
 	}
-	if err != nil {
+	if err == nil {
+		out["version"] = config.AppVersion
+	}
+	if err != nil || (sess != nil && sess.ExportOnly) { // an export needs no more, whoever runs it
 		s.writeJSON(w, http.StatusOK, out)
 		return
 	}
 
 	out["scim_enabled"] = s.config.SCIM.Enabled
 	out["db_driver"] = s.config.Database.Driver
-	out["version"] = config.AppVersion
 
 	// extra_settings holds secrets such as the SCIM bearer token. The KyRecovery pairing
 	// token is sealed at rest and never leaves the process in either form: an admin can see

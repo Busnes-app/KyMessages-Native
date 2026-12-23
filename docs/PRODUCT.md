@@ -162,8 +162,9 @@ archived under `docs/superpowers/`.
   rooms others still use stay as "deleted message" tombstones with no text, name or files.
   An opaque subject tombstone permanently prevents reprovisioning, including a subject this
   install never held. Restore reconciliation applies erasures before admitting listed orgs. A
-  sign-in with an `export_only` token (the org is scheduled for deletion) is refused like a
-  suspended org's: KyMessages has no export, and encrypted rooms are exported on the device.
+  sign-in with an `export_only` token (the org is scheduled for deletion) signs an existing member
+  in for one hour, only to read their own rooms, files and key backup for an export in the browser.
+  The export page itself is not built yet.
 - In `KY_TENANCY_MODE=multi`, every user account is bound immutably to `(sub, org_id)`, tokens or
   webhooks without `org_id` are refused, cross-org `org_id` reassignment is rejected with HTTP 409
   and audited (`sso.org_mismatch`), and inbound SCIM (`/scim/v2/*`) is forced off (404).

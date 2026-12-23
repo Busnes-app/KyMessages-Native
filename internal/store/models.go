@@ -40,7 +40,13 @@ type SSOSession struct {
 	SID        string `json:"-"`
 	IssuedAt   int64  `json:"-"`
 	Generation int64  `json:"-"`
+	// ExportOnly marks a session that reaches only auth.ExportRoutes. No other session derives from
+	// it. It is stored as the token hash's ExportSessionPrefix, not in a column.
+	ExportOnly bool `json:"-"`
 }
+
+// ExportSessionPrefix starts Session.TokenHash of every export-only session and of no other.
+const ExportSessionPrefix = "export:"
 
 // Session kinds distinguish browser cookie sessions from native Bearer sessions.
 // Pre-migration rows have an empty SessionKind until first authenticated use.

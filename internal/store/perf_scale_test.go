@@ -330,7 +330,7 @@ func TestBatchActiveTenantsEnforcesServingRules(t *testing.T) {
 	}
 	// Suspended org.
 	if err := st.Chat().ApplyTenantDirectory(ctx, store.TenantDirectoryEntry{
-		TenantID: suspOrg, Revision: 1, Status: store.TenantStatusActive, Enabled: true, Valid: true, HomeRegion: "cell-a",
+		TenantID: suspOrg, Revision: 1, Status: store.TenantStatusActive, Enabled: true, Valid: true, Export: true, HomeRegion: "cell-a",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -385,14 +385,18 @@ func TestBatchActiveTenantsEnforcesServingRules(t *testing.T) {
 			if err != nil || checks.OrgServing == nil {
 				t.Fatalf("%s: GetSessionForRequest for org %q = %+v, %v", when, org, checks, err)
 			}
-			want := false
+			want, export := false, false
 			if tenant, err := st.Chat().GetTenant(ctx, org); err == nil {
+				export = tenant.ExportOpen
 				want = org != "" && tenant.Status == store.TenantStatusActive && tenant.DirectoryReady
 			} else if !errors.Is(err, store.ErrNotFound) {
 				t.Fatal(err)
 			}
 			if *checks.OrgServing != want {
 				t.Errorf("%s: org %q serving = %v, GetTenant says %v", when, org, *checks.OrgServing, want)
+			}
+			if checks.OrgExportOpen != export || export != (org == suspOrg) {
+				t.Errorf("%s: org %q open for export = %v, GetTenant says %v", when, org, checks.OrgExportOpen, export)
 			}
 		}
 	}

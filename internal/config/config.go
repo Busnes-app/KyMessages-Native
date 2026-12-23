@@ -276,6 +276,7 @@ const (
 	HostedNativeSessionIdleTTL    = 14 * 24 * time.Hour
 	HostedNativeSessionMaxTTL     = 30 * 24 * time.Hour
 	HostedAgentTokenMaxTTL        = 90 * 24 * time.Hour
+	ExportOnlySessionTTL          = time.Hour
 )
 
 // SecurityConfig holds encryption keys, cookie secrets, and session settings.

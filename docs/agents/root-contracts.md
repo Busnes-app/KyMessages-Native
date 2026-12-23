@@ -217,7 +217,7 @@ When the user requests a durable behavior change, record it here or in the relev
   per-org meeting IDs, guest sessions in PostgreSQL) PR 5 (the blob interface, the org
   layout on a shared volume, its store-ID check and the flat-blob relocation) PR 7 (the org
   storage pool, to KyIdentity's `POST /api/suite/storage` grant contract) PR 1a (`export_only`
-  tokens refused, `user.erased` deletes a person's data) and PR 1b (tenancy sync from KyIdentity's
+  tokens limited to the export routes, `user.erased` deletes a person's data) and PR 1b (tenancy sync from KyIdentity's
   org and erased lists, the start-up check, the leased org purge) are built. PR 4 room-call
   runtime is implemented under the startup gate; hosted media qualification remains. Not built:
   PR 6 (S3), PR 8 (multi-region). It extends the 2026-11-22

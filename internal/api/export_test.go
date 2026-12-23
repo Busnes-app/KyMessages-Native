@@ -20,6 +20,9 @@ func SetChatHubForTest(s *Server, h *chat.Hub) *chat.Hub {
 	return before
 }
 
+// RoutePatternsForTest is every pattern the server registered. Test-only.
+func RoutePatternsForTest(s *Server) []string { return s.mux.patterns }
+
 // ReconcileCallsForTest runs one call reconciliation tick now. Test-only.
 func ReconcileCallsForTest(s *Server, ctx context.Context) { s.calls.ReconcileTenants(ctx) }
 
