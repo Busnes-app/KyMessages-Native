@@ -577,8 +577,9 @@ type ChatStore interface {
 	CallSeats(ctx context.Context, tenantID, roomID string) ([]CallSeat, error)
 	AcquireCallRoom(ctx context.Context, tenantID, roomID, holder string, ttl time.Duration) (CallLease, error)
 	CallRoomHeld(ctx context.Context, lease CallLease) (bool, error)
-	// RenewCallRooms extends the leases holder still has on roomIDs and returns those rooms.
-	RenewCallRooms(ctx context.Context, holder string, roomIDs []string, ttl time.Duration) ([]string, error)
+	// RenewCallRooms extends those of leases that still stand and returns their rooms, also
+	// beside an error.
+	RenewCallRooms(ctx context.Context, leases []CallLease, ttl time.Duration) ([]string, error)
 	ReleaseCallRoom(ctx context.Context, lease CallLease) error
 	PutCallSeat(ctx context.Context, cs *CallSession, seat CallSeat) error
 	QueueCallSeatRemoval(ctx context.Context, roomID, userID string) error

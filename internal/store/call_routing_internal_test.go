@@ -581,7 +581,7 @@ func TestRenewCallRoomsKeepsOnlyLiveLeasesOfTheHolder(t *testing.T) {
 	ctx := context.Background()
 	s, _ := callRoutingStore(t)
 	const org = "00000000-0000-4000-8000-000000000066"
-	rooms := []string{"renew-live", "renew-expired", "renew-other", "renew-unasked", "renew-locked"}
+	rooms := []string{"renew-live", "renew-expired", "renew-other", "renew-newer", "renew-org", "renew-unasked", "renew-locked"}
 	for _, room := range rooms {
 		seedCallRoom(t, s, org, room, "user-"+room)
 	}
@@ -593,6 +593,7 @@ func TestRenewCallRoomsKeepsOnlyLiveLeasesOfTheHolder(t *testing.T) {
 	}
 	exec(`UPDATE call_room_owners SET expires_at=1 WHERE room_id=?`, "renew-expired")
 	exec(`UPDATE call_room_owners SET holder='owner-b' WHERE room_id=?`, "renew-other")
+	exec(`UPDATE call_room_owners SET generation=2 WHERE room_id=?`, "renew-newer") // taken again since
 	lease := func(room string) (expires, generation int64) {
 		t.Helper()
 		if err := s.db.QueryRowContext(ctx, s.rebind(`SELECT expires_at,generation FROM call_room_owners WHERE room_id=?`), room).Scan(&expires, &generation); err != nil {
@@ -618,18 +619,67 @@ func TestRenewCallRoomsKeepsOnlyLiveLeasesOfTheHolder(t *testing.T) {
 	}
 	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	kept, err := s.Chat().RenewCallRooms(rctx, "owner-a", []string{"renew-live", "renew-expired", "renew-other", "renew-locked"}, 5*time.Minute)
+	var leases []CallLease
+	for _, room := range rooms {
+		l := CallLease{TenantID: org, RoomID: room, Holder: "owner-a", Generation: 1}
+		switch room {
+		case "renew-unasked":
+			continue
+		case "renew-org":
+			l.TenantID = "00000000-0000-4000-8000-000000000067"
+		}
+		leases = append(leases, l)
+	}
+	kept, err := s.Chat().RenewCallRooms(rctx, leases, 5*time.Minute)
 	slices.Sort(kept)
 	if err != nil || !slices.Equal(kept, want) {
 		t.Fatalf("renewed %v, %v, want %v", kept, err, want)
 	}
 	for _, room := range rooms {
 		expires, generation := lease(room)
-		if generation != 1 || (expires > before[room]) != slices.Contains(want, room) {
+		if (generation != 1) != (room == "renew-newer") || (expires > before[room]) != slices.Contains(want, room) {
 			t.Fatalf("%s: expiry %d -> %d, generation %d", room, before[room], expires, generation)
 		}
 	}
-	if none, err := s.Chat().RenewCallRooms(ctx, "owner-a", nil, time.Minute); err != nil || len(none) != 0 {
+	if none, err := s.Chat().RenewCallRooms(ctx, nil, time.Minute); err != nil || len(none) != 0 {
 		t.Fatalf("no rooms: %v %v", none, err)
+	}
+}
+
+// More leases than one statement takes parameters for are renewed in portions, and a portion
+// that fails stops none of the others.
+func TestRenewCallRoomsInPortions(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, _ := callRoutingStore(t)
+	const org = "00000000-0000-4000-8000-000000000066"
+	many := make([]CallLease, 17_000)
+	for i := range many {
+		many[i] = CallLease{TenantID: org, RoomID: fmt.Sprintf("none-%d", i), Holder: "owner-a", Generation: 1}
+	}
+	var some []CallLease
+	for i := range 6 {
+		room := fmt.Sprintf("portion-%d", i)
+		seedCallRoom(t, s, org, room, "user-"+room)
+		some = append(some, CallLease{TenantID: org, RoomID: room, Holder: "owner-a", Generation: 1})
+	}
+	many[0], many[len(many)-1] = some[0], some[5]
+	if kept, err := s.Chat().RenewCallRooms(ctx, many, time.Minute); err != nil || !slices.Equal(kept, []string{"portion-0", "portion-5"}) {
+		t.Fatalf("renewed %v, %v", kept, err)
+	}
+	refuse := []string{`CREATE TRIGGER refuse_renewal BEFORE UPDATE ON call_room_owners WHEN OLD.room_id='portion-2' BEGIN SELECT RAISE(ABORT,'injected'); END`}
+	if s.driver == "postgres" {
+		refuse = []string{`CREATE FUNCTION refuse_renewal() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected'; END $$`,
+			`CREATE TRIGGER refuse_renewal BEFORE UPDATE ON call_room_owners FOR EACH ROW WHEN (OLD.room_id='portion-2') EXECUTE FUNCTION refuse_renewal()`}
+	}
+	for _, q := range refuse {
+		if _, err := s.db.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	kept, err := s.Chat().(*chatStore).renewCallRooms(ctx, some, time.Minute, 2)
+	slices.Sort(kept)
+	if err == nil || !slices.Equal(kept, []string{"portion-0", "portion-1", "portion-4", "portion-5"}) {
+		t.Fatalf("renewed %v, %v, want all but the second portion and an error", kept, err)
 	}
 }

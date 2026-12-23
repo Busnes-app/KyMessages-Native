@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -50,20 +51,33 @@ func (c *chatStore) CallRoomHeld(ctx context.Context, l CallLease) (bool, error)
 	return held, err
 }
 
-// RenewCallRooms extends, in one statement, every lease on roomIDs that holder still has, and
-// returns those rooms. One that ran out or went to another holder is left alone: only
-// AcquireCallRoom takes a lease, in a new generation. A room locked by another transaction is
-// skipped (PostgreSQL), so the renewal waits for nobody; its lease has two more passes.
-func (c *chatStore) RenewCallRooms(ctx context.Context, holder string, roomIDs []string, ttl time.Duration) ([]string, error) {
-	if holder == "" || ttl < time.Millisecond || ttl > 5*time.Minute {
+// renewPortion bounds one renewal statement: each lease takes four of its parameters.
+const renewPortion = 1000
+
+// RenewCallRooms extends, in one statement per renewPortion leases, those of leases that still
+// stand, and returns their rooms. One that ran out, went to another holder or has another
+// generation is left alone: only AcquireCallRoom takes a lease, in a new generation. A room
+// locked by another transaction is skipped (PostgreSQL), so the renewal waits for nobody; its
+// lease has two more passes. A portion that fails is reported and does not stop the others.
+func (c *chatStore) RenewCallRooms(ctx context.Context, leases []CallLease, ttl time.Duration) ([]string, error) {
+	return c.renewCallRooms(ctx, leases, ttl, renewPortion)
+}
+
+func (c *chatStore) renewCallRooms(ctx context.Context, leases []CallLease, ttl time.Duration, portion int) (kept []string, err error) {
+	if ttl < time.Millisecond || ttl > 5*time.Minute {
 		return nil, ErrInvalidInput
 	}
-	if len(roomIDs) == 0 {
-		return nil, nil
+	for some := range slices.Chunk(leases, portion) {
+		rooms, perr := c.renewCallPortion(ctx, some, ttl)
+		kept, err = append(kept, rooms...), errors.Join(err, perr)
 	}
-	args := []any{ttl.Milliseconds(), holder}
-	for _, id := range roomIDs {
-		args = append(args, id)
+	return kept, err
+}
+
+func (c *chatStore) renewCallPortion(ctx context.Context, leases []CallLease, ttl time.Duration) ([]string, error) {
+	args := []any{ttl.Milliseconds()}
+	for _, l := range leases {
+		args = append(args, l.TenantID, l.RoomID, l.Holder, l.Generation)
 	}
 	lock := ""
 	if c.store.driver == "postgres" {
@@ -71,7 +85,7 @@ func (c *chatStore) RenewCallRooms(ctx context.Context, holder string, roomIDs [
 	}
 	now := c.store.dbNowMillis()
 	rows, err := c.store.db.QueryContext(ctx, c.store.rebind(`UPDATE call_room_owners SET expires_at=`+now+`+? WHERE room_id IN (
- SELECT room_id FROM call_room_owners WHERE holder=? AND expires_at>`+now+` AND room_id IN (?`+strings.Repeat(",?", len(roomIDs)-1)+`)`+lock+`)
+ SELECT room_id FROM call_room_owners WHERE expires_at>`+now+` AND (tenant_id,room_id,holder,generation) IN (VALUES (?,?,?,CAST(? AS BIGINT))`+strings.Repeat(",(?,?,?,CAST(? AS BIGINT))", len(leases)-1)+`)`+lock+`)
  RETURNING room_id`), args...)
 	if err != nil {
 		return nil, err
@@ -81,7 +95,7 @@ func (c *chatStore) RenewCallRooms(ctx context.Context, holder string, roomIDs [
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
-			return nil, err
+			return kept, err
 		}
 		kept = append(kept, id)
 	}

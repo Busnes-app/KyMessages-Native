@@ -98,10 +98,27 @@ func (f *ownershipFixture) age(t *testing.T, d time.Duration) {
 	}
 }
 
+// ageChecks lets d go by for m's checks: each was d longer ago.
+func ageChecks(m *CallManager, d time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, c := range m.calls {
+		if !c.checked.IsZero() {
+			c.checked = c.checked.Add(-d)
+		}
+	}
+}
+
+// shortPass is a pass whose clean-up and whose checks each have budget.
 func shortPass(m *CallManager, budget time.Duration) {
-	ctx, cancel := context.WithTimeout(context.Background(), budget)
-	defer cancel()
-	m.ReconcileTenants(ctx)
+	m.reconcileTimeout = budget
+	m.ReconcileTenants(context.Background())
+}
+
+func holds(m *CallManager, room string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.calls[room] != nil
 }
 
 // 300 quiet calls outlast passes that each have time to check only a few of them: no call loses
@@ -129,6 +146,7 @@ func TestOwnerKeepsAllCallsWhenPassesAreCutShort(t *testing.T) {
 	seen := map[string]bool{}
 	for pass := range 6 { // three minutes: twice as long as an ownership lasts
 		f.age(t, 30*time.Second)
+		ageChecks(m, 30*time.Second)
 		shortPass(m, 300*time.Millisecond)
 		checked := slow.reset(10 * time.Millisecond)
 		if len(checked) >= calls/6 {
@@ -171,28 +189,33 @@ func TestOwnershipPassesOnOnlyWhenItRanOut(t *testing.T) {
 		}
 	}
 	lost := f.reqs[3]
-	holds := func(m *CallManager, room string) bool {
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		return m.calls[room] != nil
-	}
 	refused := func(when string) {
 		t.Helper()
 		if _, err := b.Join(ctx, lost); !errors.Is(err, store.ErrCallOwnerLost) {
 			t.Fatalf("second owner %s: %v", when, err)
 		}
 	}
-	// Clean-up uses up every pass, so no call is checked at all.
+	// Clean-up uses up all its time in every pass; the checks have their own.
 	a.SetCleanupLease(func(ctx context.Context) (bool, error) { <-ctx.Done(); return false, ctx.Err() })
 	for range 3 {
 		f.age(t, 60*time.Second)
+		slow.reset(0)
 		shortPass(a, time.Second)
-		refused("after a pass that renewed and checked nothing")
+		if got := slow.reset(0); len(got) != len(f.reqs) {
+			t.Fatalf("%d calls checked beside a clean-up that never ends, want %d", len(got), len(f.reqs))
+		}
+		refused("after a pass")
 	}
 	// The first replica dies: nothing renews.
 	f.age(t, 85*time.Second)
 	refused("85 s after the last renewal")
-	kept, err := f.st.Chat().RenewCallRooms(ctx, a.routing.holder, []string{f.reqs[0].RoomID, f.reqs[1].RoomID, f.reqs[2].RoomID, f.reqs[4].RoomID, f.reqs[5].RoomID}, roomOwnerTTL)
+	var others []store.CallLease
+	for i, r := range f.reqs {
+		if i != 3 {
+			others = append(others, store.CallLease{TenantID: routedOrg, RoomID: r.RoomID, Holder: a.routing.holder, Generation: 1})
+		}
+	}
+	kept, err := f.st.Chat().RenewCallRooms(ctx, others, roomOwnerTTL)
 	if err != nil || len(kept) != 5 {
 		t.Fatalf("renewed %d, %v", len(kept), err)
 	}
@@ -218,5 +241,166 @@ func TestOwnershipPassesOnOnlyWhenItRanOut(t *testing.T) {
 	b.ReconcileTenants(ctx)
 	if state := b.GetState(lost.RoomID); state == nil || len(state.Peers) != 1 {
 		t.Fatalf("the new owner lost the call: %+v", state)
+	}
+}
+
+// A replica whose SFU connection is broken while its database works still notices a removal, and
+// keeps the calls that need no SFU. A call that does is not held forever: its ownership runs out
+// after callCheckLimit, and a replica that can look after it takes over.
+func TestBrokenMediaPassesTheCallOn(t *testing.T) {
+	t.Parallel()
+	for _, answers := range []bool{true, false} {
+		t.Run(map[bool]string{true: "SFU refuses", false: "SFU does not answer"}[answers], func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			f := newOwnershipFixture(t, 9)
+			broken, working := newFakeLiveKit(t), newFakeLiveKit(t)
+			a, _ := f.replica()
+			b, _ := f.replica()
+			a.livekit, b.livekit = broken.client, working.client
+			sfu, direct := f.reqs[0], f.reqs[1]
+			sfu.ProtectIP = true
+			f.reqs[2].ProtectIP = true
+			for _, r := range append([]JoinCallRequest{sfu, direct}, f.reqs[2:]...) {
+				if _, err := a.Join(ctx, r); err != nil {
+					t.Fatal(err)
+				}
+			}
+			gone := make(chan struct{})
+			t.Cleanup(func() { close(gone) })
+			broken.mu.Lock()
+			broken.fail = func(string, string) bool {
+				if !answers {
+					<-gone
+				}
+				return true
+			}
+			broken.mu.Unlock()
+			// Media of the org waits to be retired, and seven removals went unnoticed here.
+			if err := f.st.Chat().QueueCallEviction(ctx, store.CallEviction{TenantID: routedOrg, LiveKitRoom: "ky_old"}); err != nil {
+				t.Fatal(err)
+			}
+			for _, r := range f.reqs[2:] {
+				if err := f.st.Chat().QueueCallSeatRemoval(ctx, r.RoomID, r.UserID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pass := func() {
+				f.age(t, 30*time.Second)
+				ageChecks(a, 30*time.Second)
+				shortPass(a, 400*time.Millisecond)
+			}
+			took := time.Duration(0)
+			for ; took < 10*time.Minute; took += 30 * time.Second {
+				pass()
+				if took == 0 {
+					for i, r := range f.reqs[2:] {
+						if state := a.GetState(r.RoomID); state != nil && len(state.Peers) != 0 {
+							t.Fatalf("removal %d not noticed: %+v", i, state)
+						}
+					}
+				}
+				if err := b.ClaimRoom(ctx, routedOrg, sfu.RoomID); err == nil {
+					break
+				} else if !errors.Is(err, store.ErrCallOwnerLost) {
+					t.Fatal(err)
+				}
+				if took < callCheckLimit-time.Minute && !holds(a, sfu.RoomID) {
+					t.Fatalf("call let go after %v", took)
+				}
+			}
+			if took < callCheckLimit-time.Minute || took > callCheckLimit+roomOwnerTTL+time.Minute {
+				t.Fatalf("taken over after %v, want about %v", took, callCheckLimit+roomOwnerTTL)
+			}
+			pass()
+			if holds(a, sfu.RoomID) {
+				t.Fatal("still held here after the takeover")
+			}
+			if err := b.ClaimRoom(ctx, routedOrg, direct.RoomID); !errors.Is(err, store.ErrCallOwnerLost) {
+				t.Fatalf("a call that needs no SFU changed hands: %v", err)
+			}
+			if state := a.GetState(direct.RoomID); state == nil || len(state.Peers) != 1 {
+				t.Fatalf("a call that needs no SFU lost people: %+v", state)
+			}
+		})
+	}
+}
+
+// A call whose checks succeed stays for good, however long it lasts. One that was out of reach
+// for longer than callCheckLimit stays too when its next check succeeds in time, and is renewed
+// with the others again.
+func TestCheckedCallStaysWithItsOwner(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newOwnershipFixture(t, 1)
+	a, _ := f.replica()
+	b, _ := f.replica()
+	call := f.reqs[0]
+	if _, err := a.Join(ctx, call); err != nil {
+		t.Fatal(err)
+	}
+	pass := func(when string, lease, check time.Duration) {
+		t.Helper()
+		f.age(t, lease)
+		ageChecks(a, check)
+		a.ReconcileTenants(ctx)
+		if err := b.ClaimRoom(ctx, routedOrg, call.RoomID); !errors.Is(err, store.ErrCallOwnerLost) {
+			t.Fatalf("%s: the call changed hands: %v", when, err)
+		}
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if c := a.calls[call.RoomID]; c == nil || time.Since(c.checked) > time.Minute {
+			t.Fatalf("%s: the check was not recorded", when)
+		}
+	}
+	for i := range 15 {
+		pass(fmt.Sprintf("pass %d", i), 60*time.Second, 60*time.Second)
+	}
+	pass("checked again after the limit", 60*time.Second, callCheckLimit+time.Minute)
+	pass("a pass later", 60*time.Second, 60*time.Second)
+	if state := a.GetState(call.RoomID); state == nil || len(state.Peers) != 1 {
+		t.Fatalf("the call lost people: %+v", state)
+	}
+}
+
+// failRecovery cannot rebuild a call.
+type failRecovery struct{ store.ChatStore }
+
+func (failRecovery) RecoverCallSession(context.Context, store.CallLease) (*store.CallSession, error) {
+	return nil, errors.New("injected recovery failure")
+}
+
+// A replica that comes back after its ownership ran out, takes it again and then cannot rebuild
+// the call does not hold the new ownership: it runs out and another replica takes over.
+func TestFailedRecoveryLetsTheOwnershipRunOut(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newOwnershipFixture(t, 2)
+	a, _ := f.replica()
+	b, _ := f.replica()
+	for _, r := range f.reqs {
+		if _, err := a.Join(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lost, kept := f.reqs[0], f.reqs[1]
+	if _, err := f.raw.Exec(`UPDATE call_room_owners SET expires_at=1 WHERE room_id=`+f.quote, lost.RoomID); err != nil {
+		t.Fatal(err)
+	}
+	a.chatStore = failRecovery{a.chatStore}
+	a.ReconcileTenants(ctx)
+	if err := b.ClaimRoom(ctx, routedOrg, lost.RoomID); !errors.Is(err, store.ErrCallOwnerLost) {
+		t.Fatalf("claim after the failed recovery: %v, want the first replica to have taken it again", err)
+	}
+	for range 3 {
+		f.age(t, 30*time.Second)
+		ageChecks(a, 30*time.Second)
+		a.ReconcileTenants(ctx)
+	}
+	if err := b.ClaimRoom(ctx, routedOrg, lost.RoomID); err != nil {
+		t.Fatalf("takeover 90 s after the failed recovery: %v", err)
+	}
+	if holds(a, lost.RoomID) || !holds(a, kept.RoomID) {
+		t.Fatal("want the first replica to let go of the lost call only")
 	}
 }
