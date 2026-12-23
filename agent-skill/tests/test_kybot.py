@@ -231,6 +231,11 @@ class Env:
     def mail_to(self, d):
         return len(self.server.mail.get((d.user_id, d.device_id), []))
 
+    def witness(self, room):
+        """Someone else in the room who can always read, so a send goes out though the one under test is blocked."""
+        self.person("u_witness")
+        self.server.rooms[room].append("u_witness")
+
     def close(self):
         shutil.rmtree(self.dir)
 
@@ -351,6 +356,7 @@ class Trust(unittest.TestCase):
         self.assertEqual(self.bot.open(reply)["body"], "still reachable")
 
     def test_an_unvouched_bot_gets_no_keys_and_its_keys_are_refused(self):
+        self.env.witness("r1")
         self.alice.send("r1", "secret")
         self.assertEqual(self.env.mail_to(self.bot), 0)
         # The server takes no mail from an unvouched bot device.
@@ -364,12 +370,14 @@ class Trust(unittest.TestCase):
         self.assertIn("error", self.alice.open(sent))
 
     def test_a_list_not_signed_by_the_owner_vouches_for_nothing(self):
+        self.env.witness("r1")
         self.env.vouch("u_alice", "bot_helper", self.bot)
         self.env.server.bot_lists["bot_helper"]["signature"] = Master().sign(kybot.DOMAIN_BOT_DEVICES, b"x")
         self.alice.send("r1", "secret")
         self.assertEqual(self.env.mail_to(self.bot), 0)
 
     def test_a_revoked_bot_gets_no_new_keys_even_after_a_rollback(self):
+        self.env.witness("r1")
         self.env.vouch("u_alice", "bot_helper", self.bot)
         self.alice.send("r1", "while trusted")
         self.assertEqual(self.env.mail_to(self.bot), 1)
@@ -382,6 +390,7 @@ class Trust(unittest.TestCase):
         self.assertEqual(self.env.mail_to(self.bot), 1)
 
     def test_the_server_cannot_add_a_device_or_swap_keys(self):
+        self.env.witness("r1")
         self.env.vouch("u_alice", "bot_helper", self.bot)
         # A device the server made for Alice, self-signed but neither cross-signed nor listed.
         evil = self.env.device("u_alice")
@@ -408,6 +417,7 @@ class Trust(unittest.TestCase):
         self.assertEqual(self.env.mail_to(second), 1)
 
     def test_a_bot_device_with_swapped_keys_gets_nothing(self):
+        self.env.witness("r1")
         import vodozemac as vz
         self.env.vouch("u_alice", "bot_helper", self.bot)
         # The server keeps the vouched device ID but serves keys of its own, self-signed.
@@ -438,6 +448,7 @@ class Trust(unittest.TestCase):
         self.assertEqual(self.bot.sync(), [])
 
     def test_a_changed_identity_stops_sharing_until_accepted(self):
+        self.env.witness("r1")
         self.env.vouch("u_alice", "bot_helper", self.bot)
         self.bot.send("r1", "first")  # pins Alice
         self.env.server.mail.clear()
@@ -675,6 +686,40 @@ class Trust(unittest.TestCase):
         self.bot.sync()
         self.assertEqual(self.bot.open(sent)["body"], "retried")
 
+    def test_a_message_nobody_else_could_read_is_not_sent(self):
+        # The bot's own second device gets the key, which does not count.
+        second = self.env.device("bot_helper")
+        self.env.vouch("u_alice", "bot_helper", self.bot, second)
+        k = ("u_alice", self.alice.device_id)
+        keys, fallback = self.env.server.otks.pop(k), self.env.server.fallbacks.pop(k)
+        path = os.path.join(self.env.dir, "void.txt")
+        with open(path, "wb") as f:
+            f.write(b"kept here")
+        with self.assertRaises(SystemExit) as cm:  # the caller sees a failure, not a message
+            self.bot.send("r1", "into the void", path)
+        self.assertRegex(str(cm.exception), "not sent: .* try again later")
+        self.assertEqual(self.env.server.blobs, {})  # and nothing was uploaded for it
+        self.assertEqual((self.env.mail_to(second), self.env.server.messages), (1, {}))
+        self.env.server.otks[k], self.env.server.fallbacks[k] = keys, fallback
+        sent = self.bot.send("r1", "now it goes")
+        self.alice.sync()
+        self.assertEqual(self.alice.open(sent)["body"], "now it goes")
+        # A room with only the bot in it is not affected.
+        self.env.server.rooms["r_own"] = ["bot_helper"]
+        self.assertEqual(self.bot.send("r_own", "a note")["room_id"], "r_own")
+
+    def test_a_message_not_sent_says_why(self):
+        self.env.server.rooms["r_new"] = ["bot_helper", "u_newcomer"]
+        with self.assertRaises(SystemExit) as cm:
+            self.bot.send("r_new", "anyone?")
+        self.assertIn("not sent: nobody else in this room has opened the chat app yet", str(cm.exception))
+        self.change_identity()
+        with self.assertRaises(SystemExit) as cm:
+            self.bot.send("r1", "who are you?")
+        self.assertRegex(str(cm.exception), "not sent: .*identity of u_alice changed.*accept u_alice")
+        self.bot.accept("u_alice")
+        self.bot.send("r1", "hello again")
+
     def test_more_than_100_devices_get_keys_through_bounded_claims(self):
         # A room's members choose how many devices they have; the server claims 100 at most.
         self.env.vouch("u_alice", "bot_helper", self.bot)
@@ -812,6 +857,7 @@ class Scenarios(unittest.TestCase):
         other = env.device("bot_other")
         env.vouch("a_dana", "bot_other", other)
         env.server.rooms["r"] = ["a_dana", *FILLERS, "bot_helper", "bot_other"]
+        env.witness("r")
         bot.send("r", "pins Dana")
         env.server.mail.clear()
         del bot.st["outbound"]["r"]
@@ -995,7 +1041,7 @@ class Scenarios(unittest.TestCase):
         env = Env()
         self.addCleanup(env.close)
         self.assertEqual(self.sc_identity_conflict_across_batches(env), {"d1_gets_key": False, "bot_gets_key": False})
-        self.assertEqual({k: v for k, v in env.server.mail.items() if v}, {})  # no room key to anyone
+        self.assertEqual({k[0] for k, v in env.server.mail.items() if v}, {"u_witness"})  # no room key to anyone blocked
 
     def test_fresh_mail_from_a_cross_signed_delisted_device_is_refused(self):
         env = Env()

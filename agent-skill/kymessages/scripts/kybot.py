@@ -485,8 +485,9 @@ class Bot:
         staged[k] = [d["curve25519"], d["ed25519"]]
         return {"user_id": user, "device_id": d["device_id"], "curve25519": d["curve25519"], "ed25519": d["ed25519"]}
 
-    def trusted_devices(self, users: list[str], masters: dict | None = None) -> list[dict]:
-        """Devices of users this bot trusts; masters, if given, gets each person's final master key.
+    def trusted_devices(self, users: list[str], masters: dict | None = None, known: set | None = None) -> list[dict]:
+        """Devices of users this bot trusts; masters, if given, gets each person's final master key,
+        and known everyone with any device or identity.
 
         One stage-then-commit decision, the same rules as engine.ts `verifiedDevices` (spec §8):
         1. Every lookup batch is collected before anything is decided.
@@ -520,6 +521,8 @@ class Bot:
                 records.setdefault(u, []).append(rec)
         if tenant is None:
             return []
+        if known is not None:
+            known.update(u for u in users if devices[u] or u in records)
 
         # 2-3. Resolve each needed identity once, from every record seen.
         sights: dict[str, str] = {}
@@ -610,9 +613,11 @@ class Bot:
 
     def awaiting_accept(self, u) -> bool:
         """u (or the owner vouching for bot u) has a changed identity waiting for `accept`."""
-        t = self.st.d.get("tenant_id")
-        owner = self.st["bot_owners"].get(f"{t}:{u}") if isinstance(u, str) and u.startswith("bot_") else u
-        return f"{t}:{owner}" in self.st["changed"]
+        return f"{self.st.d.get('tenant_id')}:{self.voucher(u)}" in self.st["changed"]
+
+    def voucher(self, u):
+        """Whose identity vouches for u: a bot's owner, or u."""
+        return self.st["bot_owners"].get(f"{self.st.d.get('tenant_id')}:{u}") if isinstance(u, str) and u.startswith("bot_") else u
 
     def sync(self) -> list[str]:
         """Acknowledges only mail that was read or can never be: mail from a sender awaiting
@@ -845,19 +850,33 @@ class Bot:
             with open(file, "rb") as f:
                 data = f.read()
             ct, desc = encrypt_blob(data)
-            att = self.upload_ciphertext(room, ct)
-            desc.update(attachment_id=att, name=os.path.basename(file), mime_type="application/octet-stream")
+            # An ID as long as the server's, so the size below is right; replaced after the upload.
+            desc.update(attachment_id="att_" + str(uuid.uuid4()), name=os.path.basename(file), mime_type="application/octet-stream")
             files.append(desc)
-            att_ids.append(att)
         inner = {"room_id": room, "type": "attachment" if files else "text", "body": text, "files": files, "ref": ref}
         # The server takes envelopes up to 48 KiB; checked before any key is shared or ratchet spent.
         plain = json.dumps(inner, ensure_ascii=False).encode()  # UTF-8, as the browser measures it
         if len(plain) > MAX_INNER_BYTES:
             raise SystemExit("too much to send in one message")
         members = [m["user_id"] for m in self.s.call("GET", f"/api/v1/rooms/{urllib.parse.quote(room)}").get("members", [])]
-        targets = self.trusted_devices(sorted(set(members) | {self.user_id}))
+        known: set[str] = set()
+        targets = self.trusted_devices(sorted(set(members) | {self.user_id}), known=known)
         g = self.outbound(room, members, targets)
         self.share(room, g, targets)
+        # Without the key now, nobody else could ever read it: a later key does not open it.
+        others = {u for u in members if u != self.user_id}
+        if others and not any(k.split("\n")[0] in others for k in self.st["outbound"][room]["shared"]):
+            changed = [u for u in sorted(others) if self.awaiting_accept(u)]
+            if changed:
+                u = self.voucher(changed[0])
+                raise SystemExit(f"not sent: the encryption identity of {u} changed; once the change is confirmed with them, run `kybot.py accept {u}` and send again")
+            if not known & others and not all(u.startswith("bot_") for u in others):
+                raise SystemExit("not sent: nobody else in this room has opened the chat app yet; send it again when someone has")
+            raise SystemExit("not sent: nobody else in this room has a device that can receive encrypted messages right now; try again later")
+        if file:  # only now, so a refused message leaves no upload behind
+            files[0]["attachment_id"] = self.upload_ciphertext(room, ct)
+            att_ids.append(files[0]["attachment_id"])
+            plain = json.dumps(inner, ensure_ascii=False).encode()
         ciphertext = g.encrypt(plain).to_base64()
         self.st["outbound"][room]["pickle"] = g.pickle(self.st.key)
         self.st.save()

@@ -333,6 +333,29 @@ describe('a kept message waits for the person', () => {
     expect(posts).toHaveLength(1);
   });
 
+  it('names whose changed identity keeps a message from going, and where to accept it', async () => {
+    fakeUnsent.noRecipient = ['changed', 'u_bob'];
+    const page = await open();
+    say(page, 'hello');
+    await page.in.findByText(/identity of Bob changed. Accept the new identity at the top/);
+    expect(posts).toEqual([]);
+  });
+
+  it('when nobody else could read it: nothing is posted, and Retry sends it once someone can', async () => {
+    fakeUnsent.noRecipient = ['later'];
+    const first = await open();
+    say(first, 'hello');
+    await first.in.findByText(/Nobody else here has a device that can receive/);
+    await waitFor(() => expect([...fakeUnsent.kept.values()].map((m) => m.error)).toEqual([expect.stringMatching(/Nobody else here/)]));
+    leave(first);
+    const page = await waits(/Nobody else here has a device that can receive/); // kept over a reload
+    expect(posts).toEqual([]);
+    fakeUnsent.noRecipient = undefined;
+    fireEvent.click(page.in.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(fakeUnsent.kept.size).toBe(0));
+    expect(posts).toHaveLength(1);
+  });
+
   it('when nothing says who it was for', async () => {
     keep({ members: undefined });
     await waits(/closed before it was encrypted/);

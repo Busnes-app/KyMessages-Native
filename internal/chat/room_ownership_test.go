@@ -38,6 +38,13 @@ func (s *slowCheckStore) AcquireCallRoom(ctx context.Context, tenant, room, hold
 	return lease, err
 }
 
+// RenewCallRooms is given all the time it needs: the short passes of these tests cut off the
+// checks, and on a busy machine would cut off the renewal too. What it may take in service is
+// checked by TestRenewalOfAllCallsFitsItsTime.
+func (s *slowCheckStore) RenewCallRooms(ctx context.Context, leases []store.CallLease, ttl time.Duration) ([]string, error) {
+	return s.ChatStore.RenewCallRooms(context.WithoutCancel(ctx), leases, ttl)
+}
+
 func (s *slowCheckStore) reset(delay time.Duration) (checked []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -187,6 +194,62 @@ func TestOwnerKeepsAllCallsWhenPassesAreCutShort(t *testing.T) {
 	}
 	if len(seen) == 0 {
 		t.Fatal("no pass checked any call")
+	}
+}
+
+// timedRenewalStore delays each renewal by hop, as a database that far away does, and notes how
+// much time it had and how many calls it renewed.
+type timedRenewalStore struct {
+	store.ChatStore
+	hop    time.Duration
+	budget time.Duration
+	err    error
+	kept   int
+}
+
+func (s *timedRenewalStore) RenewCallRooms(ctx context.Context, leases []store.CallLease, ttl time.Duration) ([]string, error) {
+	if end, ok := ctx.Deadline(); ok {
+		s.budget = time.Until(end)
+	}
+	select {
+	case <-time.After(s.hop):
+	case <-ctx.Done():
+		s.err = ctx.Err()
+		return nil, s.err
+	}
+	kept, err := s.ChatStore.RenewCallRooms(ctx, leases, ttl)
+	s.err, s.kept = err, len(kept)
+	return kept, err
+}
+
+// All calls of a busy replica are renewed within the time a pass gives it: the 10 seconds it has
+// in service, and also a tenth of them.
+func TestRenewalOfAllCallsFitsItsTime(t *testing.T) {
+	t.Parallel()
+	const calls = 120
+	f := newOwnershipFixture(t, calls)
+	s := &timedRenewalStore{ChatStore: f.st.Chat(), hop: 25 * time.Millisecond}
+	m := NewCallManager(s, NewHub(&captureBus{}), nil, nil)
+	m.EnableRoomRouting()
+	for _, r := range f.reqs {
+		if _, err := m.Join(context.Background(), r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.fresh(t, m)
+	for _, budget := range []time.Duration{m.reconcileTimeout, m.reconcileTimeout / 10} {
+		m.reconcileTimeout = budget
+		s.budget, s.kept = 0, 0
+		m.ReconcileTenants(context.Background())
+		if s.err != nil || s.kept != calls {
+			t.Fatalf("with %s, %d of %d calls renewed: %v", budget, s.kept, calls, s.err)
+		}
+		if s.budget > budget || s.budget < budget/2 {
+			t.Fatalf("the renewal had %s of the pass's %s", s.budget, budget)
+		}
+	}
+	if m.reconcileTimeout*10 != 10*time.Second {
+		t.Fatalf("a pass has %s in service, want 10 s", m.reconcileTimeout*10)
 	}
 }
 
