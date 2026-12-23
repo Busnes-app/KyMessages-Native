@@ -131,8 +131,9 @@ func SetRetainedExpiryLimitsForTest(s *Server, read, budget time.Duration) {
 	s.retainedReadLimit, s.retainedBudget = read, budget
 }
 
-// SetPurgeSettleForTest shortens the org purge's upload settle window.
-func SetPurgeSettleForTest(s *Server, d time.Duration) { s.purgeSettle = d }
+// SetPurgeSettleForTest shortens the org purge's upload settle window. It takes a millisecond off:
+// the purge's start is stored in whole milliseconds, so a purge at that very instant would still wait.
+func SetPurgeSettleForTest(s *Server, d time.Duration) { s.purgeSettle = d - time.Millisecond }
 
 // TenantCellResolverForTest is the object store's real org-to-cell lookup.
 func TenantCellResolverForTest(st store.Store) blobs.CellFunc { return tenantCellResolver(st) }
