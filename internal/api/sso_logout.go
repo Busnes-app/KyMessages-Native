@@ -27,10 +27,9 @@ func (s *Server) refreshOrgStatus(ctx context.Context, orgID string) error {
 	return s.orgStatus.do(ctx, orgStatusReadTimeout, func(ctx context.Context) error { return s.SyncTenancy(ctx, false) })
 }
 
-// A client that sent logoutFailLimit invalid tokens within logoutFailWindow waits for the rest of
-// it. logoutVerifySlots tokens are checked at a time, so invalid ones that arrive together cannot
-// all pass before the first count. logoutKeysInterval is the least time between two reads of
-// KyIdentity's keys; KyIdentity repeats a delivery after a minute.
+// A client gets 429 for its invalid tokens after logoutFailLimit of them within logoutFailWindow.
+// logoutVerifySlots tokens are checked at a time. logoutKeysInterval is the least time between two
+// reads of KyIdentity's keys; KyIdentity repeats a delivery after a minute.
 const (
 	logoutFailLimit    = 60
 	logoutFailWindow   = time.Minute
@@ -53,10 +52,9 @@ func (s *Server) verifyLogout(ctx context.Context, key, token string) (*sso.Logo
 	return claims, err
 }
 
-// checkLogout counts only invalid tokens against the client, as with passwords: KyIdentity sends one
-// logout per session, very many at once when an org is suspended, and gives up on a delivery refused
-// too often. Each replica counts in its own memory: a shared count that such a burst makes unreadable
-// would refuse valid ones.
+// checkLogout limits only invalid tokens. A valid one always passes, whatever else came from the same
+// address (a proxy's, say): KyIdentity sends one logout per session, very many at once when an org is
+// suspended, and gives up on a delivery refused too often. Each replica counts in its own memory.
 func (s *Server) checkLogout(ctx context.Context, key, token string, arrived time.Time) (*sso.LogoutClaims, error) {
 	select {
 	case s.logoutVerifies <- struct{}{}:
@@ -64,12 +62,9 @@ func (s *Server) checkLogout(ctx context.Context, key, token string, arrived tim
 		return nil, sso.ErrLogoutUnchecked
 	}
 	defer func() { <-s.logoutVerifies }()
-	if s.logoutFails.blocked(key, logoutFailLimit) {
-		return nil, errLogoutLimited
-	}
 	claims, err := s.kyidentity.VerifyLogout(ctx, token, arrived)
-	if err != nil && !errors.Is(err, sso.ErrLogoutUnchecked) {
-		s.logoutFails.allow(key, logoutFailLimit, logoutFailWindow)
+	if err != nil && !errors.Is(err, sso.ErrLogoutUnchecked) && !s.logoutFails.allow(key, logoutFailLimit, logoutFailWindow) {
+		return nil, errLogoutLimited
 	}
 	return claims, err
 }

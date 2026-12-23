@@ -18,6 +18,7 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/applysetup"
 	"github.com/Busnes-app/ky_server_base/internal/config"
+	jose "github.com/go-jose/go-jose/v4"
 )
 
 func TestManagedLoginStartReusesDiscoveryButRequiresCredential(t *testing.T) {
@@ -117,5 +118,25 @@ func TestLogoutKeysAreReadWithoutTheSecretAndExpire(t *testing.T) {
 	client.logoutKeys.read = client.logoutKeys.read.Add(-maxJWKSCacheTTL)
 	if _, err := client.logoutVerifier("RS256", "k", time.Now()); !errors.Is(err, ErrLogoutUnchecked) {
 		t.Fatalf("a key read five minutes ago = %v, want ErrLogoutUnchecked", err)
+	}
+}
+
+func TestUsableLogoutKeys(t *testing.T) {
+	t.Parallel()
+	keys := newRemoteJWKSKeySet("", nil, []string{"RS256"})
+	for name, c := range map[string]struct {
+		key  jose.JSONWebKey
+		want bool
+	}{
+		"signing key":            {jose.JSONWebKey{KeyID: "k", Use: "sig", Algorithm: "RS256"}, true},
+		"no use, no algorithm":   {jose.JSONWebKey{KeyID: "k"}, true},
+		"no key ID":              {jose.JSONWebKey{Use: "sig", Algorithm: "RS256"}, false},
+		"encryption key":         {jose.JSONWebKey{KeyID: "k", Use: "enc", Algorithm: "RS256"}, false},
+		"unadvertised algorithm": {jose.JSONWebKey{KeyID: "k", Use: "sig", Algorithm: "ES256"}, false},
+	} {
+		keys.cachedKeys = []jose.JSONWebKey{c.key}
+		if got := keys.usable(); got != c.want {
+			t.Errorf("%s: usable = %v, want %v", name, got, c.want)
+		}
 	}
 }
