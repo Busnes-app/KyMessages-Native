@@ -1987,7 +1987,7 @@ func scanMessageOrNone(row interface{ Scan(...any) error }) (*Message, error) {
 
 // EditMessage replaces the sender's message body. An edit may change the encoding: a message
 // sent before encryption is edited into an e2ee_room_v1 envelope.
-func (c *chatStore) EditMessage(ctx context.Context, tenantID, roomID, messageID, actorID, newBody, encoding string) (*Message, error) {
+func (c *chatStore) EditMessage(ctx context.Context, tenantID, roomID, messageID, actorID, newBody, encoding string, expected *int64) (*Message, error) {
 	tenantID = normalizeTenant(tenantID)
 	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -2017,18 +2017,32 @@ func (c *chatStore) EditMessage(ctx context.Context, tenantID, roomID, messageID
 	// the text, so they are never sealed again for later room members). Only a genuine first
 	// envelope is kept: never one of a message edited before, whose body is already an edit.
 	// edited_at only moves forward, even for two edits in one millisecond, so clients can order
-	// every version; the sender is checked in the same statement.
+	// every version; the sender and the expected version are checked in the same statement.
 	now := nowMilli()
 	var editedAt int64
+	args := []any{newBody, encoding, now, now, MessageEncodingE2EERoomV1, tenantID, roomID, messageID, actorID}
+	unchanged := ""
+	if expected != nil {
+		unchanged = ` AND COALESCE(edited_at, 0) = ?`
+		args = append(args, *expected)
+	}
 	err = tx.QueryRowContext(ctx, c.store.rebind(`UPDATE messages SET body = ?, encoding = ?,
 		edited_at = CASE WHEN edited_at IS NOT NULL AND edited_at >= ? THEN edited_at + 1 ELSE ? END,
 		original_body = CASE WHEN original_body = '' AND edited_at IS NULL AND encoding = ?
 			AND EXISTS (SELECT 1 FROM attachments a WHERE a.tenant_id = messages.tenant_id AND a.room_id = messages.room_id AND a.message_id = messages.id)
 			THEN body ELSE original_body END
-		WHERE tenant_id = ? AND room_id = ? AND id = ? AND sender_id = ? AND deleted_at IS NULL
+		WHERE tenant_id = ? AND room_id = ? AND id = ? AND sender_id = ? AND deleted_at IS NULL`+unchanged+`
 		RETURNING original_body, edited_at`),
-		newBody, encoding, now, now, MessageEncodingE2EERoomV1, tenantID, roomID, messageID, actorID,
+		args...,
 	).Scan(&m.OriginalBody, &editedAt)
+	if errorsIs(err, sql.ErrNoRows) && expected != nil {
+		// Edited meanwhile, or deleted: only a message still there can be another version.
+		err = tx.QueryRowContext(ctx, c.store.rebind(`SELECT id FROM messages WHERE tenant_id = ? AND room_id = ? AND id = ? AND deleted_at IS NULL`),
+			tenantID, roomID, messageID).Scan(new(string))
+		if err == nil {
+			return nil, ErrMessageChanged
+		}
+	}
 	if errorsIs(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}

@@ -1104,3 +1104,74 @@ func TestE2EEDeviceXWingKey(t *testing.T) {
 		t.Fatalf("after a reset the device lists %v", d)
 	}
 }
+
+// A device off its user's signed list starts no pairing and sends no keys into one it started.
+func TestE2EEPairingNeedsAListedDevice(t *testing.T) {
+	t.Parallel()
+	srv, st, _ := newMultiTenantTestServer(t)
+	alice, tok := createOrgUser(t, st, "usr_e3l_alice", "e3lalice", "user", orgA)
+	id := newIdentity(t, orgA, alice.ID)
+	if rec := doBearerJSON(t, srv, http.MethodPut, "/api/v1/keys/master", tok, id.put(t, 0), nil); rec.Code != http.StatusOK {
+		t.Fatal(rec.Body.String())
+	}
+	old, fresh, other := newTestDevice(t, alice.ID, "DEVICE_E3L_OLD"), newTestDevice(t, alice.ID, "DEVICE_E3L_NEW"), newTestDevice(t, alice.ID, "DEVICE_E3L_OTHER")
+	for _, d := range []*testDevice{old, fresh, other} {
+		registerDevice(t, srv, tok, d)
+	}
+	for _, d := range []*testDevice{old, other} {
+		if c := doBearerJSON(t, srv, http.MethodPost, "/api/v1/keys/devices/"+d.id+"/signature", tok, id.deviceSig(t, d, 1), nil).Code; c != http.StatusNoContent {
+			t.Fatal(c)
+		}
+	}
+	start := func() (int, string) {
+		rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/keys/pairings", tok, map[string]string{"device_id": old.id}, nil)
+		var b struct {
+			PairingID string `json:"pairing_id"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &b)
+		return rec.Code, "/api/v1/keys/pairings/" + b.PairingID
+	}
+	eph, _ := xwing.Generate()
+	join := func(path string) {
+		t.Helper()
+		body := map[string]string{"device_id": fresh.id, "ephemeral_key": b64.EncodeToString(eph.Public().Bytes())}
+		if c := doBearerJSON(t, srv, http.MethodPost, path+"/join", tok, body, nil).Code; c != http.StatusNoContent {
+			t.Fatalf("join = %d", c)
+		}
+	}
+	seal := func(path string) int {
+		body := map[string]string{"device_id": old.id, "sealed": b64.EncodeToString(make([]byte, xwing.Overhead+64))}
+		return doBearerJSON(t, srv, http.MethodPut, path+"/sealed", tok, body, nil).Code
+	}
+
+	// Signed, with no list yet (its first list may still be on its way): the signature counts.
+	if c, _ := start(); c != http.StatusCreated {
+		t.Fatalf("start before any list = %d", c)
+	}
+	id.listDevices(t, srv, tok, 1, old.id, other.id)
+	c, path := start()
+	if c != http.StatusCreated {
+		t.Fatalf("start by a listed device = %d", c)
+	}
+	join(path)
+	// Taken off while its window is open: no keys go out, and the pairing stays without them.
+	id.listDevices(t, srv, tok, 2, other.id)
+	if c := seal(path); c != http.StatusForbidden {
+		t.Fatalf("seal by a device off the list = %d", c)
+	}
+	if body := doBearerJSON(t, srv, http.MethodGet, path, tok, nil, nil).Body.String(); !strings.Contains(body, `"sealed":false`) {
+		t.Fatalf("pairing = %s", body)
+	}
+	if c, _ := start(); c != http.StatusForbidden {
+		t.Fatalf("start by a device off the list = %d", c)
+	}
+	// Off a list that names nobody is off the list too; back on it, everything works again.
+	id.listDevices(t, srv, tok, 3)
+	if c, _ := start(); c != http.StatusForbidden {
+		t.Fatalf("start with an empty list = %d", c)
+	}
+	id.listDevices(t, srv, tok, 4, old.id, other.id)
+	if c := seal(path); c != http.StatusNoContent {
+		t.Fatalf("seal once listed again = %d", c)
+	}
+}

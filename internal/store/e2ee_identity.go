@@ -3,7 +3,9 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 )
@@ -129,6 +131,30 @@ func (s *e2eeStore) lockMaster(ctx context.Context, tx *sql.Tx, tenantID, userID
 		return "", ErrE2EEVersion
 	}
 	return key, err
+}
+
+// deviceListed fails with ErrE2EEVersion unless the device is cross-signed at version and on the
+// user's signed device list; before an identity has a list, the signature alone counts. The caller
+// holds the master row.
+func (s *e2eeStore) deviceListed(ctx context.Context, tx *sql.Tx, tenantID, userID, deviceID string, version int64) error {
+	var list string
+	err := tx.QueryRowContext(ctx, s.store.rebind(`SELECT m.device_list FROM e2ee_master_keys m JOIN e2ee_devices d ON d.user_id = m.user_id AND d.tenant_id = m.tenant_id
+		WHERE m.user_id = ? AND m.tenant_id = ? AND m.version = ? AND d.device_id = ? AND d.master_version = m.version AND d.master_signature <> ''`),
+		userID, tenantID, version, deviceID).Scan(&list)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrE2EEVersion
+	}
+	if err != nil || list == "" {
+		return err
+	}
+	var ids []string
+	if err := json.Unmarshal([]byte(list), &ids); err != nil {
+		return err
+	}
+	if !slices.Contains(ids, deviceID) {
+		return ErrE2EEVersion
+	}
+	return nil
 }
 
 // fenced runs fn in a transaction holding the master row at version, after proof verifies.
@@ -385,13 +411,7 @@ func (s *e2eeStore) CreatePairing(ctx context.Context, p *E2EEPairing) error {
 	if _, err := s.lockMaster(ctx, tx, p.TenantID, p.UserID, p.MasterVersion); err != nil {
 		return err
 	}
-	var signed int64
-	err = tx.QueryRowContext(ctx, s.store.rebind(`SELECT master_version FROM e2ee_devices WHERE user_id = ? AND device_id = ? AND tenant_id = ? AND master_signature <> ''`),
-		p.UserID, p.InitiatorDevice, p.TenantID).Scan(&signed)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && signed != p.MasterVersion) {
-		return ErrE2EEVersion
-	}
-	if err != nil {
+	if err := s.deviceListed(ctx, tx, p.TenantID, p.UserID, p.InitiatorDevice, p.MasterVersion); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM e2ee_pairings WHERE user_id = ?`), p.UserID); err != nil {
@@ -416,9 +436,34 @@ func (s *e2eeStore) JoinPairing(ctx context.Context, tenantID, userID, id, newDe
 }
 
 func (s *e2eeStore) SealPairing(ctx context.Context, tenantID, userID, id, initiator, sealed string, now time.Time) error {
-	return oneRow(s.store.db.ExecContext(ctx, s.store.rebind(`UPDATE e2ee_pairings SET sealed = ?
+	tx, err := s.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var version int64
+	err = tx.QueryRowContext(ctx, s.store.rebind(`SELECT master_version FROM e2ee_pairings WHERE id = ? AND tenant_id = ? AND user_id = ? AND initiator_device = ?`),
+		id, tenantID, userID, initiator).Scan(&version)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	// The initiator may have left the device list since it started: checked holding the master
+	// row, so a list that commits first is the one that counts.
+	if _, err := s.lockMaster(ctx, tx, tenantID, userID, version); err != nil {
+		return err
+	}
+	if err := s.deviceListed(ctx, tx, tenantID, userID, initiator, version); err != nil {
+		return err
+	}
+	if err := oneRow(tx.ExecContext(ctx, s.store.rebind(`UPDATE e2ee_pairings SET sealed = ?
 		WHERE id = ? AND tenant_id = ? AND user_id = ? AND initiator_device = ? AND new_device <> '' AND sealed = '' AND expires_at > ?`),
-		sealed, id, tenantID, userID, initiator, now.Unix()))
+		sealed, id, tenantID, userID, initiator, now.Unix())); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *e2eeStore) ConsumePairing(ctx context.Context, tenantID, userID, id, newDevice string, now time.Time) (*E2EEPairing, error) {

@@ -150,7 +150,7 @@ func TestRoomPollAnswersAsBefore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.Chat().EditMessage(ctx, tenant, roomID, edited.ID, alice, "secret after", store.MessageEncodingPlainV1); err != nil {
+	if _, err := st.Chat().EditMessage(ctx, tenant, roomID, edited.ID, alice, "secret after", store.MessageEncodingPlainV1, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.Chat().AddReaction(ctx, tenant, roomID, edited.ID, "usr_poll_bob", "👍"); err != nil {

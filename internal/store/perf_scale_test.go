@@ -726,7 +726,7 @@ func TestRoomMembershipGenAndVerifyRoomMembers(t *testing.T) {
 	if err != nil || !created || msg.RoomMembershipGen != 3 {
 		t.Fatalf("CreateMessage = (%+v, %v, %v), want RoomMembershipGen=3", msg, created, err)
 	}
-	edited, err := st.Chat().EditMessage(ctx, store.DefaultTenantID, rm.ID, msg.ID, "u_mg_a", "edited", store.MessageEncodingPlainV1)
+	edited, err := st.Chat().EditMessage(ctx, store.DefaultTenantID, rm.ID, msg.ID, "u_mg_a", "edited", store.MessageEncodingPlainV1, nil)
 	if err != nil || edited.RoomMembershipGen != 3 {
 		t.Fatalf("EditMessage = (%+v, %v), want RoomMembershipGen=3", edited, err)
 	}

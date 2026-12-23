@@ -171,7 +171,7 @@ describe('MessageRow', () => {
     fireEvent.change(editor, { target: { value: 'Updated text' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
 
-    await waitFor(() => expect(onEdit).toHaveBeenCalledWith('m1', 'Updated text'));
+    await waitFor(() => expect(onEdit).toHaveBeenCalledWith('m1', 'Updated text', 0));
     // Simulate parent updating message.body even while editTrigger prop is still the same value
     rerender(
       <MessageRow

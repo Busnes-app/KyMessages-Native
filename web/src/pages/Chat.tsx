@@ -83,6 +83,7 @@ import {
   LOCAL_SEND_PREFIX,
   attachmentUrl,
   formatBytes,
+  withOpened,
   type CallSignalData,
   type CallState,
   type ChatAttachmentLimits,
@@ -391,7 +392,7 @@ export const Chat: React.FC<ChatProps> = ({
               const filesSig = (x: ChatMessage) => (x.files ? 'files' : `${x.filesState?.reason ?? ''}\u0000${x.filesState?.gen ?? ''}`);
               if (e2eeLabel(m) === e2eeLabel(o) && gen(m.e2ee) === gen(o.e2ee) && filesSig(m) === filesSig(o)) return m;
               changed = true;
-              return { ...m, body: o.body, reply_to_id: o.reply_to_id, e2ee: o.e2ee, files: o.files, filesState: o.filesState, plainIds: o.plainIds, provenance: o.provenance, ref: o.ref };
+              return withOpened(m, o);
             })),
           };
         }
@@ -1919,24 +1920,26 @@ export const Chat: React.FC<ChatProps> = ({
     });
   };
 
-  const handleEditMessage = async (messageId: string, newBody: string) => {
+  const handleEditMessage = async (messageId: string, newBody: string, base: number) => {
     if (!activeRoomId) return;
+    const show = (row: ChatMessage) => setBuckets((prev) => {
+      const current = prev[activeRoomId];
+      return current ? { ...prev, [activeRoomId]: { ...current, messages: upsertMessage(current.messages, row) } } : prev;
+    });
     const original = bucketsRef.current[activeRoomId]?.messages.find((m) => m.id === messageId);
     // What the message's files are comes from its own (or latest edit's) envelope, never from the
     // server's kept original; a message sent before encryption is from before E5.
     const provenance = original && editProvenance(original);
-    const updated = await editMessage({ roomId: activeRoomId, messageId, body: newBody, replyToId: original?.reply_to_id, provenance });
-    setBuckets((prev) => {
-      const current = prev[activeRoomId];
-      if (!current) return prev;
-      return {
-        ...prev,
-        [activeRoomId]: {
-          ...current,
-          messages: upsertMessage(current.messages, updated),
-        },
-      };
-    });
+    try {
+      show(await editMessage({ roomId: activeRoomId, messageId, body: newBody, replyToId: original?.reply_to_id, provenance, base: { editedAt: base, revision: original?.revision } }));
+    } catch (e) {
+      if (!(e instanceof ChatRequestError && e.status === 409)) throw e;
+      // Changed on another device since the editor opened: show what it says now, and let the person decide.
+      const row = await fetchMessage(activeRoomId, messageId);
+      show(row);
+      if (row.e2ee?.kind === 'decrypted' && row.body === newBody) return; // saved before, and only its answer was lost
+      throw new Error(row.body ? `This message was changed on another device. It now says: “${row.body.slice(0, 200)}”. Save again to replace that.` : 'This message was changed on another device. Close the editor and look at it.');
+    }
   };
 
   const handleDeleteMessage = async (messageId: string) => {

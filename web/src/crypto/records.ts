@@ -21,6 +21,32 @@ export interface InboundRecord {
 // entry, and can neither displace the real sender's key nor claim its message indexes.
 export const inboundKey = (senderKey: string, sessionId: string) => `in:${senderKey}:${sessionId}`;
 export const seenKey = (senderKey: string, sessionId: string, index: number) => `seen:${senderKey}:${sessionId}:${index}`;
+/** Its message index was already another message's (spec §4). */
+export const REPLAY = 'This message is a replay of another message.';
+/** A version older than one this device has shown (spec §4). */
+export const OLDER = 'This is an older version of this message.';
+/** The newest version of an edited message this device has shown (spec §4): per room and sender,
+ * so an edit someone else sealed for the same message ID counts for nothing here. */
+export const revisionKey = (m: { room_id: string; sender_id: string; id: string }) => `rev:${m.room_id}:${m.sender_id}:${m.id}`;
+/** revision, and the SHA-256 (hex) of that version's Megolm ciphertext: two versions with one
+ * revision are ordered by it, the same way on every client. */
+export interface RevisionRecord { n: number; h: string }
+/** A version's place among a message's: its number, and the SHA-256 (hex) of its ciphertext ("" for number 0). */
+export async function versionOf(n: number, ciphertext: string): Promise<RevisionRecord> {
+  if (n === 0) return { n, h: '' };
+  const bytes = Uint8Array.from(atob(ciphertext), (c) => c.charCodeAt(0));
+  return { n, h: [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map((b) => b.toString(16).padStart(2, '0')).join('') };
+}
+/**
+ * Whether version v of a message may be shown after kept, and what is kept then. v.n is 0 for the
+ * original and for an edit without a number. One this device could not prove (proven false) may
+ * be shown, but never counts as the newest seen. agent-skill/tests/edit_versions.json fixes it.
+ */
+export function versionAfter(kept: RevisionRecord | undefined, v: RevisionRecord, proven: boolean): { show: boolean; kept: RevisionRecord | undefined } {
+  if (kept && (v.n < kept.n || (v.n === kept.n && v.h < kept.h))) return { show: false, kept };
+  if (v.n === 0 || !proven || (kept?.n === v.n && kept.h === v.h)) return { show: true, kept };
+  return { show: true, kept: { n: v.n, h: v.h } };
+}
 /** A key-backup copy of a session that reaches earlier than the verified one this device holds:
  * used only for messages before that one's first index, and never as authenticated. */
 export const backupCoverKey = (senderKey: string, sessionId: string) => `inb:${senderKey}:${sessionId}`;
@@ -30,7 +56,10 @@ export const backupQueueKey = (inbound: string) => `bq:${inbound}`;
 export const backupRefusedKey = (inbound: string) => `bqf:${inbound}`;
 
 /** A failure worth retrying later (the network, the server), as opposed to bad data. */
-export class Transient extends Error {}
+export class Transient extends Error {
+  /** When the server said to ask again, if it did. */
+  retryAfterMs?: number;
+}
 
 /** The identity this device holds is no longer the one the server publishes (a reset or
  * restore elsewhere): a verdict, not unavailability; the device must be verified again. */
