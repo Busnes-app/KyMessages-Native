@@ -670,13 +670,57 @@ func TestLogoutLimitCountsInvalidTokensOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	invalid := func() string { return e.idp.logoutToken(t, map[string]any{"org_id": suspendOrg}, foreign) }
-	// 60 a minute, and at most the 7 others that were being checked with the last of them.
-	if got := deliver(100, invalid); got[http.StatusBadRequest] < 60 || got[http.StatusBadRequest] > 67 || got[http.StatusBadRequest]+got[http.StatusTooManyRequests] != 100 {
-		t.Fatalf("100 invalid tokens at once = %v, want 400 for 60 to 67 and 429 for the rest", got)
+	if got := deliver(200, invalid); got[http.StatusBadRequest] != 60 || got[http.StatusTooManyRequests] != 140 {
+		t.Fatalf("200 invalid tokens at once = %v, want 400 for 60 and 429 for the rest", got)
 	}
-	if got := deliver(1, invalid); got[http.StatusTooManyRequests] != 1 {
-		t.Fatalf("an invalid token over the limit = %v, want 429", got)
+	// The same address may be a proxy's: what others send through it holds up no valid delivery.
+	if got := deliver(20, valid(nil)); got[http.StatusOK] != 20 {
+		t.Fatalf("valid deliveries over the limit of invalid ones = %v, want 200 for each", got)
 	}
+}
+
+func TestLogoutTokensAreCheckedEightAtATime(t *testing.T) {
+	t.Parallel()
+	e := newSuspendEnv(t)
+	slots := api.LogoutSlotsForTest(e.srv)
+	if cap(slots) != 8 {
+		t.Fatalf("%d places, want 8", cap(slots))
+	}
+	for range cap(slots) {
+		slots <- struct{}{}
+	}
+	code := make(chan int, 1)
+	go func() { code <- e.logout(t, "k") }()
+	select {
+	case got := <-code:
+		t.Fatalf("a ninth token was answered %d while eight were being checked", got)
+	case <-time.After(200 * time.Millisecond):
+	}
+	<-slots
+	if got := <-code; got != http.StatusOK {
+		t.Fatalf("delivery once a place was free = %d, want 200", got)
+	}
+}
+
+// An answer without a usable key is no key set: deliveries wait for a good one, and the last good
+// one stays in use.
+func TestLogoutKeepsTheLastUsableKeys(t *testing.T) {
+	t.Parallel()
+	e := newSuspendEnv(t)
+	api.SetLogoutKeysIntervalForTest(e.srv, 0)
+	want := func(when, kid string, want int) {
+		t.Helper()
+		if code := e.logout(t, kid); code != want {
+			t.Fatalf("%s = %d, want %d", when, code, want)
+		}
+	}
+	e.idp.noKeys.Store(true)
+	want("no keys at first", "k", http.StatusServiceUnavailable)
+	e.idp.noKeys.Store(false)
+	want("the keys", "k", http.StatusOK)
+	e.idp.noKeys.Store(true)
+	want("another key, read as no keys", uuid.NewString(), http.StatusServiceUnavailable)
+	want("the key of the last good read", "k", http.StatusOK)
 }
 
 // While KyIdentity's discovery or keys can't be read no token can be checked: that is an outage, so

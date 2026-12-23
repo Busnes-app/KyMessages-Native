@@ -174,6 +174,14 @@ func (r *remoteJWKSKeySet) has(alg, kid string) bool {
 	})
 }
 
+// usable reports whether a cached key can verify a token that names it.
+func (r *remoteJWKSKeySet) usable() bool {
+	return slices.ContainsFunc(r.cachedKeys, func(key jose.JSONWebKey) bool {
+		return key.KeyID != "" && (key.Use == "" || key.Use == "sig") &&
+			(key.Algorithm == "" || slices.Contains(r.algs, jose.SignatureAlgorithm(key.Algorithm)))
+	})
+}
+
 func verifyWithKeys(jws *jose.JSONWebSignature, hdr jose.Header, keys []jose.JSONWebKey) ([]byte, bool) {
 	for i := range keys {
 		key := &keys[i]

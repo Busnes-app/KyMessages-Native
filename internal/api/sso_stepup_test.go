@@ -95,6 +95,7 @@ type fakeIdP struct {
 	dir        http.Handler // when set, answers the other suite routes
 	down       atomic.Value // path answered 500, "" for none
 	kid        atomic.Value // the key's ID, "k" unless set
+	noKeys     atomic.Bool  // answer with an empty key set
 	onKeys     atomic.Value // func() run by a read of the keys, before it is answered
 }
 
@@ -136,6 +137,10 @@ func makeFakeIdP(t *testing.T, cfg *config.Config, tls bool) *fakeIdP {
 			kid := f.keyID()
 			if hook, _ := f.onKeys.Load().(func()); hook != nil {
 				hook()
+			}
+			if f.noKeys.Load() {
+				_, _ = w.Write([]byte(`{"keys":[]}`))
+				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]string{{"kty": "RSA", "kid": kid, "alg": "RS256", "use": "sig", "n": base64.RawURLEncoding.EncodeToString(key.N.Bytes()), "e": "AQAB"}}})
 		case "/token":
