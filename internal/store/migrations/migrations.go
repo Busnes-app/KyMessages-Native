@@ -338,6 +338,8 @@ ALTER TABLE mfa_challenges ADD COLUMN password_hash TEXT NOT NULL DEFAULT '';`,
 	{Version: 87, Name: "tenant_pool_answered", SQLite: tenantPoolAnsweredSchema, Postgres: tenantPoolAnsweredSchema, PostgresLockTimeout: pgOnlineLockTimeout},
 	// Signing out everywhere at KyIdentity: when each bot token was renewed, and up to when they ended.
 	{Version: 88, Name: "agent_token_issued", SQLite: agentTokenIssuedSchema, Postgres: agentTokenIssuedSchema, PostgresLockTimeout: pgOnlineLockTimeout},
+	// Stored bytes per org from an index (on PostgreSQL built after the start).
+	{Version: 89, Name: "pool_usage_indexes", SQLite: poolUsageIndexesSQLite, Postgres: poolUsageIndexesPostgres},
 }
 
 const tenantDirectorySchema = `

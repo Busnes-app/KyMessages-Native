@@ -258,9 +258,18 @@ func runServerWithConfig(cfg *config.Config, stop chan os.Signal, onReady func(a
 		}
 		dbPoolDone := make(chan struct{})
 		go dbPoolLoop(ctx, st, dbPoolDone)
+		indexesDone := make(chan struct{})
+		if b, ok := st.(interface {
+			BuildBackgroundIndexes(context.Context) ([]string, error)
+		}); ok {
+			go indexLoop(ctx, b.BuildBackgroundIndexes, indexRetryEvery, indexesDone)
+		} else {
+			close(indexesDone)
+		}
 		pairingsDone := make(chan struct{})
 		maintenanceLoop(ctx, st, gate, cfg.Tenancy.IsMultiTenant(), srv.KeepIdleGuests, pairingsDone)
 		<-dbPoolDone
+		<-indexesDone
 		<-agentsDone
 		<-attachmentsDone
 		<-poolDone

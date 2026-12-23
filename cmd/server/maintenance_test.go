@@ -9,6 +9,7 @@ import (
 
 	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/store"
+	"github.com/Busnes-app/ky_server_base/internal/store/migrations"
 )
 
 // A sweep deletes expired pairings and leaves live ones.
@@ -167,4 +168,30 @@ func TestLeasedLoopHeldRenewsTheLease(t *testing.T) {
 	}
 	cancel()
 	<-done
+}
+
+// The index build is tried again after a failure and while another replica builds, and ends once
+// every index is there; stopping the server ends it too.
+func TestIndexLoopRetriesUntilBuilt(t *testing.T) {
+	results := []error{errors.New("connection lost"), migrations.ErrIndexBuildBusy, nil}
+	calls := 0
+	done := make(chan struct{})
+	indexLoop(t.Context(), func(context.Context) ([]string, error) {
+		calls++
+		return nil, results[calls-1]
+	}, time.Millisecond, done)
+	<-done
+	if calls != len(results) {
+		t.Fatalf("%d builds, want %d", calls, len(results))
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done = make(chan struct{})
+	go indexLoop(ctx, func(context.Context) ([]string, error) { return nil, migrations.ErrIndexBuildBusy }, time.Hour, done)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the loop outlived the server")
+	}
 }

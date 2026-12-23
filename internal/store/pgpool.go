@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Busnes-app/ky_server_base/internal/store/migrations"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
 )
@@ -120,6 +121,15 @@ func connectTimeoutZeroChosen(dsn string) bool {
 	}
 	cfg, err := pgx.ParseConfig(probe)
 	return err == nil && cfg.ConnectTimeout == 0
+}
+
+// BuildBackgroundIndexes builds the PostgreSQL indexes a start does not wait for
+// (migrations.BuildPostgresBackgroundIndexes); nothing on SQLite, whose migrations build them.
+func (s *SQLStore) BuildBackgroundIndexes(ctx context.Context) (built []string, err error) {
+	if s.driver != "postgres" {
+		return nil, nil
+	}
+	return migrations.BuildPostgresBackgroundIndexes(ctx, s.db)
 }
 
 // PoolStats is the PostgreSQL connection pool's counters (database/sql); ok is false on SQLite,

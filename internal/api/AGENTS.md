@@ -252,6 +252,10 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   leases (`ReleaseLeases`); about 50 for 1,200 orgs
   (`TestPoolReportScalesToAThousandOrgs` counts them; it has no time limit but for a hang). One org's failure costs only its own
   report: stale fences are written after the batch's grants are stored, one that cannot be is reported, and a failed batch does not stop the next (`TestPoolBatchKeepsOtherGrantsWhenAStaleFenceFails`).
+  A run that had an org due, or failed, logs one line (`poolRun`): how many were due, stored, skipped (by
+  reason) and failed, and the time for listing, numbering, KyIdentity and storing; a second line names
+  each distinct failure once. Counts and times only, never an org ID or a line per org
+  (`TestPoolRunLogsOneLineOfCounts`).
   No step waits for a row of one org in a batch: an org whose `tenants` or `job_leases` row another
   transaction holds is skipped, for its lease, report number, grant, stale fence and the end of its
   outage grace, and holds up no other (`TestPoolStuckOrgHoldsUpNoOther`, `TestPoolLockedLeaseHoldsUpNoOther`). Keep it so for any

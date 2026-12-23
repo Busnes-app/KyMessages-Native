@@ -49,10 +49,7 @@ type PoolUsage struct {
 
 // PoolUsages lists every active org with its usage, or only tenantID when it is set.
 func (c *chatStore) PoolUsages(ctx context.Context, nowMs int64, tenantID string) ([]PoolUsage, error) {
-	rows, err := c.store.db.QueryContext(ctx, c.store.rebind(`
-SELECT t.id, `+poolUsedSQL+`,
-	t.pool_reported_bytes, t.pool_ceiling_bytes, t.pool_expires_at - `+c.store.dbNowMillis()+`
-FROM tenants t WHERE t.status = 'active' AND `+directoryReady("t")+` AND (? = '' OR t.id = ?) ORDER BY t.id`), nowMs, tenantID, tenantID)
+	rows, err := c.store.db.QueryContext(ctx, c.poolUsagesSQL(), nowMs, tenantID, tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -70,8 +67,20 @@ FROM tenants t WHERE t.status = 'active' AND `+directoryReady("t")+` AND (? = ''
 	return out, rows.Err()
 }
 
+func (c *chatStore) poolUsagesSQL() string {
+	return c.store.rebind(`
+SELECT t.id, ` + poolUsedSQL + `,
+	t.pool_reported_bytes, t.pool_ceiling_bytes, t.pool_expires_at - ` + c.store.dbNowMillis() + `
+FROM tenants t WHERE t.status = 'active' AND ` + directoryReady("t") + ` AND (? = '' OR t.id = ?) ORDER BY t.id`)
+}
+
+// numberedUsagesSQL is the usage of orgs just numbered (NextPoolReports).
+func (c *chatStore) numberedUsagesSQL(orgs int) string {
+	return c.store.rebind(`SELECT t.id, ` + poolUsedSQL + ` FROM tenants t WHERE t.id IN (` + sqlList(orgs) + `) ORDER BY t.id`)
+}
+
 // poolUsedSQL is the bytes org t stores: posted and staged attachments, retained versions and
-// live upload reservations (one parameter: now, Unix ms).
+// live upload reservations (one parameter: now, Unix ms). Migration 89's indexes answer the first two.
 const poolUsedSQL = `COALESCE((SELECT SUM(a.size_bytes) FROM attachments a WHERE a.tenant_id = t.id), 0) +
 	COALESCE((SELECT SUM(v.size_bytes) FROM retained_attachment_versions v WHERE v.tenant_id = t.id), 0) +
 	COALESCE((SELECT SUM(r.reserved_bytes) FROM attachment_upload_reservations r WHERE r.tenant_id = t.id AND r.expires_at > ?), 0)`
@@ -171,7 +180,7 @@ WHERE id IN (`+in+`) RETURNING id, pool_seq, pool_required_seq, `+now), append([
 	if len(seqs) == 0 {
 		return nil, skipped, tx.Commit()
 	}
-	rows, err = tx.QueryContext(ctx, c.store.rebind(`SELECT t.id, `+poolUsedSQL+` FROM tenants t WHERE t.id IN (`+in+`) ORDER BY t.id`), append([]any{nowMilli()}, args...)...)
+	rows, err = tx.QueryContext(ctx, c.numberedUsagesSQL(len(ids)), append([]any{nowMilli()}, args...)...)
 	if err != nil {
 		return nil, nil, err
 	}

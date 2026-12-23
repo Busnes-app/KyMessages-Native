@@ -3,12 +3,15 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/api"
 	"github.com/Busnes-app/ky_server_base/internal/crypto"
 	"github.com/Busnes-app/ky_server_base/internal/store"
+	"github.com/Busnes-app/ky_server_base/internal/store/migrations"
 )
 
 // jobGate reports whether this replica runs one tick of job, which runs every interval.
@@ -148,11 +151,8 @@ func poolLoop(ctx context.Context, refresh func(context.Context, time.Time) erro
 	for {
 		if gate(ctx, "pool_report", time.Minute) {
 			run, cancel := context.WithTimeout(ctx, 50*time.Second)
-			err := refresh(run, time.Now())
+			_ = refresh(run, time.Now()) // logs its own outcome, and the next run retries
 			cancel()
-			if err != nil && ctx.Err() == nil {
-				log.Printf("[POOL] storage report incomplete (retrying in a minute): %v", err)
-			}
 		}
 		select {
 		case <-ctx.Done():
@@ -198,6 +198,34 @@ func leasedLoop(ctx context.Context, job string, every time.Duration, gate jobGa
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+		}
+	}
+}
+
+// indexRetryEvery is how long a replica waits before it looks at the background indexes again,
+// after a failed build or while another replica builds them.
+const indexRetryEvery = time.Minute
+
+// indexLoop builds the indexes no start waits for (PostgreSQL; store.BuildBackgroundIndexes),
+// tries again until they are all there, and ends. Every replica runs it: one builds at a time.
+func indexLoop(ctx context.Context, build func(context.Context) ([]string, error), every time.Duration, done chan<- struct{}) {
+	defer close(done)
+	for {
+		start := time.Now()
+		built, err := build(ctx)
+		if len(built) > 0 {
+			log.Printf("[DB] built %s in %s", strings.Join(built, ", "), time.Since(start).Round(time.Millisecond))
+		}
+		if err == nil || ctx.Err() != nil {
+			return
+		}
+		if !errors.Is(err, migrations.ErrIndexBuildBusy) {
+			log.Printf("[DB] index build failed (retrying; everything works without it, more slowly): %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(every):
 		}
 	}
 }
