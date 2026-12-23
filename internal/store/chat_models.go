@@ -83,7 +83,10 @@ const (
 
 // Tenant represents an isolated organization or personal space on a hosted or self-hosted instance.
 type Tenant struct {
-	DirectoryReady     bool   `json:"-"`
+	DirectoryReady bool `json:"-"`
+	// ExportOpen: KyIdentity's current snapshot lets the org's members sign in to export, whether
+	// or not the org is serving. Never of a deleted org.
+	ExportOpen         bool   `json:"-"`
 	ID                 string `json:"id"`
 	Slug               string `json:"slug"`
 	DisplayName        string `json:"display_name"`
@@ -218,6 +221,7 @@ type MessagePageQuery struct {
 	BeforeSeq int64 // If > 0, return messages with seq < BeforeSeq (history scrollback; uses read replica)
 	AfterSeq  int64 // If > 0, return messages with seq > AfterSeq (live catch-up; uses primary)
 	Limit     int   // Clamped to [1, 100], default 50
+	Primary   bool  // Read from the primary, never the replica: for a reader that must miss nothing (an export)
 }
 
 // CreateMessageParams carries validated inputs for atomic message creation.
