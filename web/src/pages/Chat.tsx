@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import '../styles/chat.css';
 import type { SessionUser } from '../dto';
+import { orgNotActive, type Unavailable } from '../orgActive';
 import {
   ChatRequestError,
   ChatSocket,
@@ -134,7 +135,7 @@ interface ChatProps {
   onAuthRevoked?: () => void;
   onActiveCallChange?: (summary: ActiveCallSummary | null) => void;
   /** The socket is (or is no longer) closed as unavailable: App hides every signed-in view. */
-  onUnavailableChange?: (unavailable: boolean) => void;
+  onUnavailableChange?: (unavailable: Unavailable) => void;
 }
 
 const CALL_UNAVAILABLE = 'The call ended because the service is temporarily unavailable.';
@@ -1212,6 +1213,7 @@ export const Chat: React.FC<ChatProps> = ({
     void init();
 
     const sock = new ChatSocket({
+      orgNotActive,
       onStatus: (status) => {
         if (!cancelled) setWsStatus(status);
       },
@@ -1854,7 +1856,7 @@ export const Chat: React.FC<ChatProps> = ({
     void handleLeaveCall().then(() => setBannerError(CALL_UNAVAILABLE));
   }, [handleLeaveCall]);
   useEffect(() => {
-    const unavailable = wsStatus === 'unavailable';
+    const unavailable = wsStatus === 'unavailable' || wsStatus === 'org_not_active' ? wsStatus : false;
     onUnavailableChangeRef.current?.(unavailable);
     if (unavailable) endCallUnavailable();
   }, [wsStatus, endCallUnavailable]);

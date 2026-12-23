@@ -49,10 +49,7 @@ type PoolUsage struct {
 
 // PoolUsages lists every active org with its usage, or only tenantID when it is set.
 func (c *chatStore) PoolUsages(ctx context.Context, nowMs int64, tenantID string) ([]PoolUsage, error) {
-	rows, err := c.store.db.QueryContext(ctx, c.store.rebind(`
-SELECT t.id, `+poolUsedSQL+`,
-	t.pool_reported_bytes, t.pool_ceiling_bytes, t.pool_expires_at - `+c.store.dbNowMillis()+`
-FROM tenants t WHERE t.status = 'active' AND `+directoryReady("t")+` AND (? = '' OR t.id = ?) ORDER BY t.id`), nowMs, tenantID, tenantID)
+	rows, err := c.store.db.QueryContext(ctx, c.poolUsagesSQL(), nowMs, tenantID, tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -70,8 +67,20 @@ FROM tenants t WHERE t.status = 'active' AND `+directoryReady("t")+` AND (? = ''
 	return out, rows.Err()
 }
 
+func (c *chatStore) poolUsagesSQL() string {
+	return c.store.rebind(`
+SELECT t.id, ` + poolUsedSQL + `,
+	t.pool_reported_bytes, t.pool_ceiling_bytes, t.pool_expires_at - ` + c.store.dbNowMillis() + `
+FROM tenants t WHERE t.status = 'active' AND ` + directoryReady("t") + ` AND (? = '' OR t.id = ?) ORDER BY t.id`)
+}
+
+// numberedUsagesSQL is the usage of orgs just numbered (NextPoolReports).
+func (c *chatStore) numberedUsagesSQL(orgs int) string {
+	return c.store.rebind(`SELECT t.id, ` + poolUsedSQL + ` FROM tenants t WHERE t.id IN (` + sqlList(orgs) + `) ORDER BY t.id`)
+}
+
 // poolUsedSQL is the bytes org t stores: posted and staged attachments, retained versions and
-// live upload reservations (one parameter: now, Unix ms).
+// live upload reservations (one parameter: now, Unix ms). The background indexes answer the first two.
 const poolUsedSQL = `COALESCE((SELECT SUM(a.size_bytes) FROM attachments a WHERE a.tenant_id = t.id), 0) +
 	COALESCE((SELECT SUM(v.size_bytes) FROM retained_attachment_versions v WHERE v.tenant_id = t.id), 0) +
 	COALESCE((SELECT SUM(r.reserved_bytes) FROM attachment_upload_reservations r WHERE r.tenant_id = t.id AND r.expires_at > ?), 0)`
@@ -171,7 +180,7 @@ WHERE id IN (`+in+`) RETURNING id, pool_seq, pool_required_seq, `+now), append([
 	if len(seqs) == 0 {
 		return nil, skipped, tx.Commit()
 	}
-	rows, err = tx.QueryContext(ctx, c.store.rebind(`SELECT t.id, `+poolUsedSQL+` FROM tenants t WHERE t.id IN (`+in+`) ORDER BY t.id`), append([]any{nowMilli()}, args...)...)
+	rows, err = tx.QueryContext(ctx, c.numberedUsagesSQL(len(ids)), append([]any{nowMilli()}, args...)...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -203,7 +212,7 @@ type PoolGrant struct {
 // SetPoolGrant stores KyIdentity's grant for the report with seq (SetPoolGrants), or answers
 // ErrPoolUnavailable while another transaction holds the org's row.
 func (c *chatStore) SetPoolGrant(ctx context.Context, tenantID string, seq, reportedBytes, ceilingBytes, expiresAtMs int64) error {
-	busy, err := c.SetPoolGrants(ctx, []PoolGrant{{TenantID: tenantID, Seq: seq, ReportedBytes: reportedBytes, CeilingBytes: ceilingBytes, ExpiresAtMs: expiresAtMs}})
+	_, busy, err := c.SetPoolGrants(ctx, []PoolGrant{{TenantID: tenantID, Seq: seq, ReportedBytes: reportedBytes, CeilingBytes: ceilingBytes, ExpiresAtMs: expiresAtMs}})
 	if err == nil && len(busy) > 0 {
 		return ErrPoolUnavailable
 	}
@@ -211,22 +220,23 @@ func (c *chatStore) SetPoolGrant(ctx context.Context, tenantID string, seq, repo
 }
 
 // SetPoolGrants stores each grant in one statement, higher or lower, unless a later report was
-// numbered for its org since (that report's answer, not this one, is current). On PostgreSQL it
-// skips orgs whose row another transaction holds and returns them in busy: only their grants are
-// left to store, so a stuck row costs no other org its grant. No single grant can fail the
-// statement either: it sets plain, nullable BIGINT columns with no constraint or trigger.
+// numbered for its org since (that report's answer, not this one, is current); stored counts
+// the grants written. On PostgreSQL it skips orgs whose row another transaction holds and returns
+// them in busy: only their grants are left to store, so a stuck row costs no other org its grant.
+// No single grant can fail the statement either: it sets plain, nullable BIGINT columns with no
+// constraint or trigger.
 //
 // It takes no quota lock: an upload checks the ceiling again under that lock when it commits, so
 // only a commit that already read the old ceiling can still land above a lower one. Waiting for
 // that commit would end in the same bytes and the same ceiling, and admit more uploads under the
 // old one meanwhile. Uploads never lock the org's row.
-func (c *chatStore) SetPoolGrants(ctx context.Context, grants []PoolGrant) (busy []string, err error) {
+func (c *chatStore) SetPoolGrants(ctx context.Context, grants []PoolGrant) (stored int, busy []string, err error) {
 	if len(grants) == 0 {
-		return nil, nil
+		return 0, nil, nil
 	}
 	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
 	if c.store.driver == "postgres" {
@@ -235,7 +245,7 @@ func (c *chatStore) SetPoolGrants(ctx context.Context, grants []PoolGrant) (busy
 			ids[i] = g.TenantID
 		}
 		if _, busy, err = c.lockFreeTenantsTx(ctx, tx, ids); err != nil {
-			return nil, err
+			return 0, nil, err
 		}
 	}
 	rows := make([]string, 0, len(grants))
@@ -252,15 +262,23 @@ func (c *chatStore) SetPoolGrants(ctx context.Context, grants []PoolGrant) (busy
 		args = append(args, g.TenantID, g.Seq, g.ReportedBytes, g.CeilingBytes, g.ExpiresAtMs, answered)
 	}
 	if len(rows) == 0 {
-		return busy, nil
+		return 0, busy, nil
 	}
-	if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE tenants SET pool_reported_bytes = v.column3, pool_ceiling_bytes = v.column4, pool_expires_at = v.column5,
+	res, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE tenants SET pool_reported_bytes = v.column3, pool_ceiling_bytes = v.column4, pool_expires_at = v.column5,
 	pool_answered_at = v.column6
 FROM (VALUES `+strings.Join(rows, ",")+`) AS v
-WHERE tenants.id = v.column1 AND tenants.pool_seq = v.column2 AND tenants.pool_required_seq = 0`), args...); err != nil {
-		return nil, err
+WHERE tenants.id = v.column1 AND tenants.pool_seq = v.column2 AND tenants.pool_required_seq = 0`), args...)
+	if err != nil {
+		return 0, nil, err
 	}
-	return busy, tx.Commit()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, nil, err
+	}
+	return int(n), busy, nil
 }
 
 // lockFreeTenantsTx locks (PostgreSQL) the rows of ids that no other transaction holds, without

@@ -75,9 +75,7 @@ func (s *Server) reconcileCallsLoop(ctx context.Context) {
 		case <-t.C:
 			// While unavailable rooms are left over, the next pass starts at once.
 			for more := true; more && ctx.Err() == nil; {
-				rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-				more = s.calls.ReconcileTenants(rctx)
-				cancel()
+				more = s.calls.ReconcileTenants(ctx)
 			}
 		}
 	}
@@ -154,9 +152,9 @@ func (s *Server) chatBatchSessionCheck(ctx context.Context, sessions map[string]
 // chatSessionValid repeats AuthenticateRequest's checks for a live socket: the session
 // still exists and is unexpired, and its user is active, allowed and not restricted.
 // A lookup failure is returned as an error, never as a revocation. orgActive (multi mode,
-// else nil) also requires the user's org to be serving; a valid session of an org that is not is
-// chat.ErrUnavailable, so the socket closes without a sign-out. An expired one is
-// chat.ErrSessionExpired.
+// else nil) also requires the user's org to be serving; a valid session of an org that is not, or
+// of a person who is store.UserPaused, is chat.ErrUnavailable, so the socket closes without a
+// sign-out. An expired one is chat.ErrSessionExpired.
 func chatSessionValid(ctx context.Context, st store.Store, orgActive func(context.Context, string) (bool, error), hosted bool, now time.Time, userID, sessionHash string) (bool, error) {
 	orgID, ok, err := chatCredentialValid(ctx, st, hosted, now, userID, sessionHash)
 	if !ok || err != nil || orgActive == nil || orgID == "" {
@@ -204,6 +202,9 @@ func chatCredentialValid(ctx context.Context, st store.Store, hosted bool, now t
 		if err != nil {
 			return "", false, err
 		}
+		if owner.Status == store.UserPaused {
+			return "", false, chat.ErrUnavailable
+		}
 		if owner.Status != "active" {
 			return "", false, nil
 		}
@@ -229,6 +230,9 @@ func chatCredentialValid(ctx context.Context, st store.Store, hosted bool, now t
 	}
 	if err != nil {
 		return "", false, err
+	}
+	if user.Status == store.UserPaused {
+		return "", false, chat.ErrUnavailable
 	}
 	if user.Status != "active" || user.MustChangePassword {
 		return "", false, nil

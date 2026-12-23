@@ -284,7 +284,7 @@ func TestRestoreInvalidatesTenancySyncAndPoolGrants(t *testing.T) {
 		t.Fatal(numbered, err)
 	}
 	seq, at := numbered[0].Seq, numbered[0].AtMs
-	if busy, err := st.Chat().SetPoolGrants(ctx, []store.PoolGrant{{TenantID: customerOrg, Seq: seq, ReportedBytes: 128, CeilingBytes: 1 << 20, ExpiresAtMs: at + (10 * time.Minute).Milliseconds(), NumberedAtMs: at}}); err != nil || len(busy) > 0 {
+	if _, busy, err := st.Chat().SetPoolGrants(ctx, []store.PoolGrant{{TenantID: customerOrg, Seq: seq, ReportedBytes: 128, CeilingBytes: 1 << 20, ExpiresAtMs: at + (10 * time.Minute).Milliseconds(), NumberedAtMs: at}}); err != nil || len(busy) > 0 {
 		t.Fatal(busy, err)
 	}
 	if err := st.Chat().RememberErasedSubject(ctx, "sub-erased-before-backup", customerOrg); err != nil {

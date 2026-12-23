@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/store"
 )
@@ -45,6 +46,10 @@ func (m *CallManager) DrainRoomCleanup(ctx context.Context, tenantID string, roo
 func (m *CallManager) DrainAllCleanup(ctx context.Context) error {
 	return m.drainCleanup(ctx, "", "", nil, true, true)
 }
+
+// errSFUNoAnswer marks a clean-up that ran out of time while it waited for one answer of the SFU,
+// as opposed to one with a long queue or a slow database.
+var errSFUNoAnswer = errors.New("the SFU does not answer")
 
 func (m *CallManager) drainCleanup(ctx context.Context, tenantID, userID string, roomIDs []string, drainAll, startup bool) error {
 	if m.chatStore == nil {
@@ -89,6 +94,7 @@ func (m *CallManager) drainCleanup(ctx context.Context, tenantID, userID string,
 				break
 			}
 			var found bool
+			asked := time.Now()
 			if m.routing == nil && e.PeerID != "" {
 				// Single-tenant participant departure: evict the departed participant
 				// without terminating surviving members' ongoing media.
@@ -107,6 +113,9 @@ func (m *CallManager) drainCleanup(ctx context.Context, tenantID, userID string,
 				}
 				// Revocation retires the old media epoch, not only one current connection.
 				found, err = m.livekit.DeleteRoomFound(ctx, e.LiveKitRoom)
+			}
+			if err != nil && ctx.Err() != nil && time.Since(asked) > m.reconcileTimeout/8 {
+				err = errors.Join(errSFUNoAnswer, err)
 			}
 			clear := err == nil
 			if clear && !found && m.routing == nil && e.Server == "" {

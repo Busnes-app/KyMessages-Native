@@ -92,11 +92,13 @@ type activeCall struct {
 	tenant        store.Tenant
 	peers         map[string]*callPeer // peerID -> peer
 	stepDownTimer *time.Timer
-	ending        bool   // routed owner must retry durable end before admitting another join
-	hadGuest      bool   // true once a guest held a token for the current single-tenant media room
-	retiringRoom  string // original SFU room while its replacement needs setup and migration
-	noAnswer      bool   // every ring ended unanswered (store.NoAnswerCall)
-	othersJoined  bool   // someone besides the caller has joined: never "No answer"
+	ending        bool      // routed owner must retry durable end before admitting another join
+	hadGuest      bool      // true once a guest held a token for the current single-tenant media room
+	retiringRoom  string    // original SFU room while its replacement needs setup and migration
+	noAnswer      bool      // every ring ended unanswered (store.NoAnswerCall)
+	othersJoined  bool      // someone besides the caller has joined: never "No answer"
+	reconciled    int64     // routed: the last reconciliation pass that reached this call, also in vain
+	checked       time.Time // routed: when ownedRoom last succeeded (callCheckLimit)
 }
 
 type callPeer struct {
@@ -124,6 +126,9 @@ type CallManager struct {
 	unavailable  func(ctx context.Context) bool
 	cleanupLease func(context.Context) (bool, error)
 	routing      *roomRouting
+	// reconcileTimeout bounds the clean-up of a reconciliation pass and, on their own, its
+	// checks of the calls.
+	reconcileTimeout time.Duration
 
 	mu        sync.Mutex
 	calls     map[string]*activeCall       // roomID -> call
@@ -149,13 +154,14 @@ type CallManager struct {
 // NewCallManager constructs a CallManager and wires it into Hub for signaling & cleanup.
 func NewCallManager(chatStore store.ChatStore, hub *Hub, livekit *rtc.Client, stunURLs []string) *CallManager {
 	m := &CallManager{
-		chatStore:     chatStore,
-		hub:           hub,
-		livekit:       livekit,
-		stunURLs:      append([]string(nil), stunURLs...),
-		stepDownDelay: DefaultStepDownDelay,
-		calls:         make(map[string]*activeCall),
-		userCalls:     make(map[string]map[string]string),
+		chatStore:        chatStore,
+		hub:              hub,
+		livekit:          livekit,
+		stunURLs:         append([]string(nil), stunURLs...),
+		stepDownDelay:    DefaultStepDownDelay,
+		reconcileTimeout: 10 * time.Second,
+		calls:            make(map[string]*activeCall),
+		userCalls:        make(map[string]map[string]string),
 	}
 	if hub != nil {
 		hub.SetCallFrameHandler(m.HandleClientFrame)
@@ -894,7 +900,13 @@ func (m *CallManager) SetUnavailableCheck(fn func(ctx context.Context) bool) {
 // same seat eviction as a revocation (LiveKit participants included), and nothing else, so
 // sessions, devices and keys stay and the members can call again once service is back; more
 // then reports rooms left for the next pass, which the caller runs at once.
-func (m *CallManager) ReconcileTenants(ctx context.Context) (more bool) {
+func (m *CallManager) ReconcileTenants(parent context.Context) (more bool) {
+	ctx, cancel := context.WithTimeout(parent, m.reconcileTimeout)
+	defer cancel()
+	var kept []string
+	if m.routing != nil {
+		kept = m.renewOwned(ctx) // before anything that may use up ctx
+	}
 	if m.unavailable != nil && m.unavailable(ctx) {
 		return m.evictAllUnavailable(ctx)
 	}
@@ -908,7 +920,9 @@ func (m *CallManager) ReconcileTenants(ctx context.Context) (more bool) {
 		}
 	}
 	if m.routing != nil {
-		m.reconcileOwned(ctx)
+		checks, cancel := context.WithTimeout(parent, m.reconcileTimeout) // whatever clean-up took
+		defer cancel()
+		m.reconcileOwned(checks, kept)
 		return
 	}
 	defer m.reconcileUsers(ctx)

@@ -1114,7 +1114,7 @@ func TestHostedMigratedIdleBotExpiresOnStartupSweep(t *testing.T) {
 		TokenHash: beforeRot.TokenHash,
 		State:     beforeRot.TokenState,
 		Revision:  beforeRot.TokenRevision,
-	}, crypto.SHA256Hex([]byte("kybot_rotated")), store.AgentTokenActive, &newExp, true); err != nil {
+	}, crypto.SHA256Hex([]byte("kybot_rotated")), store.AgentTokenActive, &newExp, true, store.AgentIssuer{}); err != nil {
 		t.Fatalf("SetAgentToken rotate: %v", err)
 	}
 	if err := srv.ExpireIdleAgents(ctx, now); err != nil {
@@ -1635,7 +1635,7 @@ func TestExpireIdleAgentsSkipsConcurrentlyRenewedToken(t *testing.T) {
 			onList: func() {
 				_ = st.Agents().SetAgentToken(ctx, "agt_sweep_ren", store.AgentTokenExpect{
 					TokenHash: oldHash, State: store.AgentTokenActive, Revision: 0,
-				}, newHash, store.AgentTokenActive, &freshExp, true)
+				}, newHash, store.AgentTokenActive, &freshExp, true, store.AgentIssuer{})
 			},
 		},
 	}

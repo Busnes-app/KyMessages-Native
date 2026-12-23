@@ -32,14 +32,17 @@ class FakeWebSocket {
 
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { 'Content-Type': 'application/json' } });
 const calls: string[] = [];
+let orgActive = true;
 
 beforeEach(() => {
   FakeWebSocket.instances = [];
   calls.length = 0;
+  orgActive = true;
   vi.stubGlobal('WebSocket', FakeWebSocket);
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
     calls.push(url);
+    if (url === '/api/auth/me' && !orgActive) return json({ error: 'Organization is suspended or inactive', code: 'org_not_active' }, 403);
     if (url === '/api/auth/me') return json({ authenticated: true, user: { username: 'alice', display_name: 'Alice', role: 'user', must_change_password: false } });
     if (url === '/api/settings') return json({ app_name: 'KyMessages', chat_url: '' });
     if (url === '/api/v1/bootstrap') {
@@ -113,6 +116,37 @@ it('hides every signed-in view and open dialog on an unavailable close, keeps dr
   expect(views.style.display).toBe('contents');
   expect(views.contains(screen.getByRole('dialog'))).toBe(true);
   expect((screen.getByLabelText('Search messages', { selector: 'input' }) as HTMLInputElement).value).toBe('half-typed query');
+  expect((screen.getByLabelText('Message input') as HTMLTextAreaElement).value).toBe('half-written reply');
+  expect(clearKeyring).not.toHaveBeenCalled();
+  expect(calls).not.toContain('/api/auth/logout');
+});
+
+// An organization suspended while the app is open: the same hidden, still mounted views, with the
+// reason instead of "temporarily unavailable".
+it('says that the organization is not active over the hidden views, and comes back', async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  vi.spyOn(Math, 'random').mockReturnValue(0);
+  vi.mocked(clearKeyring).mockClear();
+  render(<App />);
+  expect(await screen.findByText('Room content')).toBeTruthy();
+  await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+  act(() => FakeWebSocket.instances[0].open());
+  fireEvent.change(screen.getByLabelText('Message input'), { target: { value: 'half-written reply' } });
+  const views = screen.getByTestId('signed-in-views');
+
+  orgActive = false;
+  act(() => FakeWebSocket.instances[0].close(1013, 'unavailable'));
+  expect(await screen.findByText('Your organization isn’t active in KyMessages')).toBeTruthy();
+  expect(screen.queryByText(/temporarily unavailable/)).toBeNull();
+  expect(views.style.display).toBe('none');
+  expect(views.getAttribute('aria-hidden')).toBe('true');
+
+  orgActive = true;
+  await act(() => vi.advanceTimersByTimeAsync(31_000));
+  expect(FakeWebSocket.instances).toHaveLength(2);
+  act(() => FakeWebSocket.instances[1].open());
+  await waitFor(() => expect(screen.queryByText(/isn’t active/)).toBeNull());
+  expect(views.style.display).toBe('contents');
   expect((screen.getByLabelText('Message input') as HTMLTextAreaElement).value).toBe('half-written reply');
   expect(clearKeyring).not.toHaveBeenCalled();
   expect(calls).not.toContain('/api/auth/logout');
