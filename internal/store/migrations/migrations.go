@@ -338,6 +338,8 @@ ALTER TABLE mfa_challenges ADD COLUMN password_hash TEXT NOT NULL DEFAULT '';`,
 	{Version: 87, Name: "tenant_pool_answered", SQLite: tenantPoolAnsweredSchema, Postgres: tenantPoolAnsweredSchema, PostgresLockTimeout: pgOnlineLockTimeout},
 	// Signing out everywhere at KyIdentity: which sign-in issued each bot token, and up to when they ended.
 	{Version: 88, Name: "agent_token_sign_in", SQLite: agentTokenSignInSchema, Postgres: agentTokenSignInSchema, PostgresLockTimeout: pgOnlineLockTimeout},
+	// Export-only sign-ins: which sessions may only export, and which org snapshots permit them.
+	{Version: 89, Name: "export_only", SQLite: exportOnlySchema, Postgres: exportOnlySchema, PostgresLockTimeout: pgOnlineLockTimeout},
 }
 
 const tenantDirectorySchema = `

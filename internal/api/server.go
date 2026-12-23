@@ -91,7 +91,7 @@ type Server struct {
 	kycal            *suitePair
 	suiteApps        suiteAppsCache
 	probeHTTP        *http.Client
-	mux              *http.ServeMux
+	mux              *routeMux
 	cspHeader        string
 	appURLRaw        string
 	appURLParsed     *url.URL
@@ -400,7 +400,7 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		kypost:            newSuitePair("kypost", cfg.KyPost),
 		kycal:             newSuitePair("kycalendar", cfg.KyCalendar),
 		probeHTTP:         health.NewHTTPClient(),
-		mux:               http.NewServeMux(),
+		mux:               &routeMux{ServeMux: http.NewServeMux()},
 		cspHeader:         buildCSP(cfg),
 		appURLRaw:         cfg.Server.AppURL,
 		appURLParsed:      parsedAppURL,
@@ -655,6 +655,22 @@ func (s *Server) hashRequestIP(r *http.Request) string {
 	return s.ipHasher.Hash(s.requestIP(r))
 }
 
+// routeMux keeps the registered patterns, so a test can hold every route to a rule
+// (TestExportOnlySessionReachesOnlyTheExportRoutes).
+type routeMux struct {
+	*http.ServeMux
+	patterns []string
+}
+
+func (m *routeMux) Handle(pattern string, h http.Handler) {
+	m.patterns = append(m.patterns, pattern)
+	m.ServeMux.Handle(pattern, h)
+}
+
+func (m *routeMux) HandleFunc(pattern string, h func(http.ResponseWriter, *http.Request)) {
+	m.Handle(pattern, http.HandlerFunc(h))
+}
+
 func (s *Server) routes() {
 	// Deliberate public, narrow forwarded-header self-check. Directory verifies HMAC itself.
 	s.mux.HandleFunc("GET /api/installer/network", s.handleInstallerNetwork)
@@ -779,10 +795,10 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PUT /api/v1/keys/bots/{id}/devices", s.handleE2EEPutBotDevices)
 	s.mux.HandleFunc("GET /api/v1/bots", s.handleOwnBots)
 	s.mux.HandleFunc("POST /api/v1/keys/devices/list/reserve", s.handleE2EEReserveDeviceList)
-	s.mux.HandleFunc("GET /api/v1/keys/master", s.handleE2EEGetMaster)
+	s.mux.HandleFunc("GET /api/v1/keys/master", s.requireAuthenticated(s.handleE2EEGetMaster))
 	s.mux.HandleFunc("PUT /api/v1/keys/master", s.handleE2EEPutMaster)
 	s.mux.HandleFunc("PUT /api/v1/keys/pins", s.handleE2EEPutPins)
-	s.mux.HandleFunc("GET /api/v1/keys/backup", s.handleE2EEGetBackup)
+	s.mux.HandleFunc("GET /api/v1/keys/backup", s.requireAuthenticated(s.handleE2EEGetBackup))
 	s.mux.HandleFunc("PUT /api/v1/keys/backup", s.handleE2EEPutBackup)
 	s.mux.HandleFunc("DELETE /api/v1/keys/backup", s.handleE2EEDeleteBackup)
 	s.mux.HandleFunc("POST /api/v1/keys/pairings", s.handleE2EEPairingStart)
@@ -840,7 +856,7 @@ func (s *Server) routes() {
 
 	// SCIM 2.0 routes (disabled in multi-tenant mode; provisioning arrives via signed KyIdentity webhooks).
 	if !s.config.Tenancy.IsMultiTenant() {
-		s.scim.RegisterRoutes(s.mux)
+		s.scim.RegisterRoutes(s.mux.ServeMux)
 	}
 
 	// Unmatched API paths fail instead of falling through to the SPA's 200: a webhook sender
@@ -883,7 +899,8 @@ func (s *Server) withAuthContext(r *http.Request, user *store.User, sess *store.
 		ac.tenantID = store.DefaultTenantID
 		ac.tenantChecked = true
 	} else if orgID := strings.TrimSpace(user.OrgID); orgID != "" {
-		// AuthenticateRequest already verified tenantActive for non-empty user.OrgID.
+		// AuthenticateRequest already verified tenantActive for non-empty user.OrgID, or for an
+		// export-only session that its org is open for export.
 		ac.tenantID = orgID
 		ac.tenantChecked = true
 	}
@@ -967,6 +984,8 @@ func (s *Server) writeAuthError(w http.ResponseWriter, err error) {
 		s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "Change your password before continuing", "code": "password_change_required"})
 	case errors.Is(err, auth.ErrOrgInactive):
 		s.writeOrgInactive(w)
+	case errors.Is(err, auth.ErrExportOnly):
+		s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "This sign-in can only export your data", "code": "export_only"})
 	case errors.Is(err, store.ErrSessionRevoked):
 		s.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Session revoked", "code": "session_revoked"})
 	case errors.Is(err, store.ErrSessionExpired):
@@ -981,9 +1000,9 @@ func (s *Server) writeAuthError(w http.ResponseWriter, err error) {
 }
 
 // definiteAuthAnswer reports whether an AuthenticateRequest error is an answer about the
-// credential (signed out, password change required, org inactive) rather than the store failing.
+// credential (signed out, password change required, org inactive, export only) rather than the store failing.
 func definiteAuthAnswer(err error) bool {
-	return auth.SignedOut(err) || errors.Is(err, auth.ErrPasswordChangeRequired) || errors.Is(err, auth.ErrOrgInactive)
+	return auth.SignedOut(err) || errors.Is(err, auth.ErrPasswordChangeRequired) || errors.Is(err, auth.ErrOrgInactive) || errors.Is(err, auth.ErrExportOnly)
 }
 
 // writeUnavailable answers a request the store could not serve: 503, never 401, so a browser

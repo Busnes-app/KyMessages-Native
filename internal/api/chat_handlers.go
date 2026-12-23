@@ -841,7 +841,8 @@ func (s *Server) handleChatListMessages(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
-// messagePageQuery reads the before, after and limit parameters; invalid names the first one
+// messagePageQuery reads the before, after, limit and source parameters (source=primary: not from
+// the read replica, for an export); invalid names the first one
 // that is not valid.
 func messagePageQuery(r *http.Request, tenantID, roomID string) (q store.MessagePageQuery, invalid string) {
 	q = store.MessagePageQuery{
@@ -869,6 +870,13 @@ func messagePageQuery(r *http.Request, tenantID, roomID string) (q store.Message
 			return q, "limit must be between 1 and 100"
 		}
 		q.Limit = n
+	}
+	switch r.URL.Query().Get("source") {
+	case "":
+	case "primary":
+		q.Primary = true
+	default:
+		return q, "source must be primary"
 	}
 	return q, ""
 }

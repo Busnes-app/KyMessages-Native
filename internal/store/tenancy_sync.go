@@ -509,6 +509,7 @@ func (c *chatStore) TenantSyncSnapshot(ctx context.Context) (map[string]TenantSy
  CASE WHEN t.missing_since IS NULL THEN 0 ELSE 1 END, CASE WHEN p.tenant_id IS NULL THEN 0 ELSE 1 END,
  CASE WHEN d.tenant_id IS NULL THEN 0 ELSE 1 END, COALESCE(d.revision, 0), COALESCE(d.status, ''), COALESCE(d.enabled, 0), COALESCE(d.valid, 0),
  COALESCE(d.max_upload_bytes, 0), COALESCE(d.max_pending_user_bytes, 0), COALESCE(d.home_region, ''),
+ CASE WHEN d.export_revision > 0 AND d.export_revision = d.revision THEN 1 ELSE 0 END,
  CASE WHEN d.tenant_id IS NOT NULL AND `+cellServedSQL+` THEN 1 ELSE 0 END
  FROM tenants t
  LEFT JOIN tenant_directory d ON d.tenant_id = t.id
@@ -521,14 +522,15 @@ func (c *chatStore) TenantSyncSnapshot(ctx context.Context) (map[string]TenantSy
 	for rows.Next() {
 		var id string
 		var r TenantSyncRow
-		var missing, pending, hasDir, enabled, valid, served int
+		var missing, pending, hasDir, enabled, valid, export, served int
 		if err := rows.Scan(&id, &r.Status, &r.LifecycleRevision, &missing, &pending, &hasDir,
 			&r.Directory.Revision, &r.Directory.Status, &enabled, &valid,
-			&r.Directory.Quotas.MaxUploadBytes, &r.Directory.Quotas.MaxPendingUserBytes, &r.Directory.HomeRegion, &served); err != nil {
+			&r.Directory.Quotas.MaxUploadBytes, &r.Directory.Quotas.MaxPendingUserBytes, &r.Directory.HomeRegion, &export, &served); err != nil {
 			return nil, err
 		}
 		r.Missing, r.PendingRevocation, r.HasDirectory, r.Served = missing == 1, pending == 1, hasDir == 1, served == 1
 		r.Directory.TenantID, r.Directory.Enabled, r.Directory.Valid = id, enabled == 1, valid == 1
+		r.Directory.Export = export == 1
 		out[id] = r
 	}
 	return out, rows.Err()
