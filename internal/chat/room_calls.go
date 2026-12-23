@@ -15,16 +15,25 @@ import (
 
 const roomOwnerTTL = 90 * time.Second
 
+// Departures after a lost connection wait for a turn, so many at once (a router or a proxy
+// restarting) leave database connections for everything else. Each has its time limit from its
+// turn on: one that ran out while waiting would only come back after another grace.
+const (
+	maxRoomDepartures    = 3
+	roomDepartureTimeout = 5 * time.Second
+)
+
 // Room affinity keeps each room's latency-sensitive seats and SDP on one process. The
 // database holds a fenced recovery record, not a second distributed signaling engine.
 type roomRouting struct {
 	holder    string
 	afterFunc func(time.Duration, func()) *time.Timer
+	turns     chan struct{}  // departures running now; process-local, never durable
 	locks     [64]sync.Mutex // bounded stripes; colliding rooms only serialize control operations
 }
 
 func (m *CallManager) EnableRoomRouting() {
-	m.routing = &roomRouting{holder: uuid.NewString(), afterFunc: time.AfterFunc}
+	m.routing = &roomRouting{holder: uuid.NewString(), afterFunc: time.AfterFunc, turns: make(chan struct{}, maxRoomDepartures)}
 }
 
 func (m *CallManager) lockRoom(room string) func() {
@@ -476,16 +485,24 @@ func (m *CallManager) scheduleRoomDisconnectLocked(user, room, hash string, peer
 	if peer.disconnectTimer != nil {
 		peer.disconnectTimer.Stop()
 	}
-	peer.disconnectTimer = m.routing.afterFunc(DefaultGuestLeaveGrace, func() { m.expireRoomDisconnect(user, room, hash, peer) })
+	peer.disconnects++
+	loss := peer.disconnects
+	peer.disconnectTimer = m.routing.afterFunc(DefaultGuestLeaveGrace, func() { m.expireRoomDisconnect(user, room, hash, peer, loss) })
 }
 
-func (m *CallManager) expireRoomDisconnect(user, room, hash string, expected *callPeer) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+// expireRoomDisconnect removes the seat of connection loss number loss. Until its turn it holds
+// no lock and no connection, and nothing waits for it: at a shutdown the seat goes with the
+// room's owner record (PruneCallSeats).
+func (m *CallManager) expireRoomDisconnect(user, room, hash string, expected *callPeer, loss int) {
+	m.routing.turns <- struct{}{}
+	defer func() { <-m.routing.turns }()
 	defer m.lockRoom(room)()
+	ctx, cancel := context.WithTimeout(context.Background(), roomDepartureTimeout)
+	defer cancel()
 	m.mu.Lock()
 	c := m.calls[room]
-	current := c != nil && c.peers[expected.PeerID] == expected
+	// A later loss of the same seat has its own grace.
+	current := c != nil && c.peers[expected.PeerID] == expected && expected.disconnects == loss
 	if current {
 		expected.disconnectTimer = nil
 	}

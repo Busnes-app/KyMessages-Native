@@ -106,6 +106,7 @@ type callPeer struct {
 	issuedEpoch     int
 	migratedEpoch   int
 	disconnectTimer *time.Timer
+	disconnects     int // connection losses so far: which one a running disconnectTimer is for
 }
 
 // CallManager coordinates hybrid P2P-first / LiveKit SFU voice and video calls.
