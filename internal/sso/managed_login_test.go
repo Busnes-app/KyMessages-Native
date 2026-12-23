@@ -84,12 +84,15 @@ func TestLogoutKeysAreReadWithoutTheSecretAndExpire(t *testing.T) {
 	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		issuer := "http://" + r.Host
 		if r.URL.Path == "/keys" {
-			_ = json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]string{{"kty": "RSA", "kid": "k", "alg": "RS256", "n": base64.RawURLEncoding.EncodeToString(key.N.Bytes()), "e": "AQAB"}}})
+			n := base64.RawURLEncoding.EncodeToString(key.N.Bytes())
+			_ = json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]string{
+				{"kty": "RSA", "kid": "k", "alg": "RS256", "n": n, "e": "AQAB"}, {"kty": "RSA", "kid": "any", "n": n, "e": "AQAB"}}})
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]string{
+		_ = json.NewEncoder(w).Encode(map[string]any{
 			"issuer": issuer, "authorization_endpoint": issuer + "/authorize",
 			"token_endpoint": issuer + "/token", "jwks_uri": issuer + "/keys",
+			"id_token_signing_alg_values_supported": []string{"RS256", "PS256"},
 		})
 	}))
 	defer idp.Close()
@@ -97,11 +100,19 @@ func TestLogoutKeysAreReadWithoutTheSecretAndExpire(t *testing.T) {
 		IssuerURL: idp.URL, ClientID: "managed-client", ClientSecretFile: filepath.Join(t.TempDir(), "missing"),
 	}}, nil)
 	client.ReadLogoutKeys(t.Context(), time.Hour)
-	if _, err := client.logoutVerifier("RS256", "k", time.Now()); err != nil {
-		t.Fatalf("a key just read: %v", err)
-	}
-	if _, err := client.logoutVerifier("ES256", "k", time.Now()); !errors.Is(err, ErrLogoutUnchecked) {
-		t.Fatalf("the key ID with another algorithm = %v, want ErrLogoutUnchecked", err)
+	for _, c := range []struct {
+		alg, kid string
+		want     error
+	}{
+		{"RS256", "k", nil},
+		{"RS256", "any", nil},
+		{"PS256", "any", nil},
+		{"PS256", "k", ErrLogoutUnchecked},   // the key is for another algorithm
+		{"RS512", "any", ErrLogoutUnchecked}, // KyIdentity did not name the algorithm
+	} {
+		if _, err := client.logoutVerifier(c.alg, c.kid, time.Now()); !errors.Is(err, c.want) {
+			t.Errorf("%s with key %q just read = %v, want %v", c.alg, c.kid, err, c.want)
+		}
 	}
 	client.logoutKeys.read = client.logoutKeys.read.Add(-maxJWKSCacheTTL)
 	if _, err := client.logoutVerifier("RS256", "k", time.Now()); !errors.Is(err, ErrLogoutUnchecked) {

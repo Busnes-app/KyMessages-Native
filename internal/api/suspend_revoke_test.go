@@ -771,6 +771,13 @@ func TestLogoutAfterAKeyRotationIsAcceptedOnRetry(t *testing.T) {
 		}
 	}
 	want("first delivery", "k", http.StatusOK, 1)
+	foreign, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := e.idp.logout(e.srv, e.idp.logoutToken(t, map[string]any{"org_id": suspendOrg}, foreign)).Code; code != http.StatusBadRequest || reads.Load() != 1 {
+		t.Fatalf("wrong signature for a known key = %d after %d reads of the keys, want 400 after 1", code, reads.Load())
+	}
 	e.idp.kid.Store("k2")
 	for range 70 { // over the limit of invalid tokens
 		want("invented key within the interval", uuid.NewString(), http.StatusServiceUnavailable, 1)
