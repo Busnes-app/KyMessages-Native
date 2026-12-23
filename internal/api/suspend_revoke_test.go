@@ -69,7 +69,7 @@ func newSuspendEnv(t *testing.T) *suspendEnv {
 		t.Fatal(err)
 	}
 	botTok := auth.AgentTokenPrefix + crypto.RandomHex(32)
-	if err := st.Agents().CreateAgent(ctx, &store.Agent{ID: "agt_s6", UserID: botID, Username: "s6bot", OwnerUserID: user.ID, TokenHash: crypto.SHA256Hex([]byte(botTok)), TokenState: store.AgentTokenActive, CreatedBy: user.ID, CreatedAt: time.Now()}); err != nil {
+	if err := st.Agents().CreateAgent(ctx, &store.Agent{ID: "agt_s6", UserID: botID, Username: "s6bot", OwnerUserID: user.ID, TokenHash: crypto.SHA256Hex([]byte(botTok)), TokenState: store.AgentTokenActive, CreatedBy: user.ID, CreatedAt: time.Now(), SignedInAt: time.Now().Unix()}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -217,6 +217,24 @@ func newAppSession(t *testing.T, st store.Store, idp *fakeIdP, user *store.User,
 		t.Fatal(err)
 	}
 	return tok
+}
+
+// signInAgain gives the member a new browser session.
+func (e *suspendEnv) signInAgain(t *testing.T) {
+	t.Helper()
+	ctx := context.Background()
+	generation, err := e.st.Sessions().SSOGeneration(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	e.tok = "tok_" + uuid.NewString()
+	if err := e.st.Sessions().CreateSession(ctx, &store.Session{
+		TokenHash: crypto.SHA256Hex([]byte(e.tok)), UserID: e.user.ID, CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+		SSOSession: store.SSOSession{SID: "sid-again", IssuedAt: now.Unix() + 1, Generation: generation, Issuer: e.idp.issuer},
+	}, e.user.PasswordHash); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // expectAnswers checks what the member's session gets on two ordinary routes and /api/auth/me, by
@@ -380,7 +398,8 @@ func TestMemberDisabledWhileSuspendedIsRevoked(t *testing.T) {
 // KyIdentity ends every member's sign-in when it suspends an org, and says so in the logout token
 // (ky_reason). Such a logout revokes nothing: it applies the org's current status, which may not
 // have been synced yet, and asks for redelivery when KyIdentity cannot be read. One that comes
-// after the resume changes nothing. Without the reason it is a sign-out, as before.
+// after the resume finds nothing that refuses the person, so it asks for a new sign-in. Without
+// the reason it is a sign-out, as before.
 func TestLogoutCausedByTheOrgKeepsTheSession(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -420,11 +439,13 @@ func TestLogoutCausedByTheOrgKeepsTheSession(t *testing.T) {
 	if code := logout(orgReason); code != http.StatusOK {
 		t.Fatalf("late logout = %d, want 200", code)
 	}
-	e.expectAnswers(t, "late logout after the resume", "200")
+	e.expectAnswers(t, "late logout after the resume", "401 session_expired")
 
 	// A person's own sign-out while the org is suspended, and an unknown reason, still revoke.
+	e.signInAgain(t)
+	e.expectAnswers(t, "signed in again", "200")
 	e.list(t, listedOrg{Status: "suspended", Enabled: true, Revision: 13})
-	if code := logout(map[string]any{"ky_reason": "something_else"}); code != http.StatusOK {
+	if code := logout(map[string]any{"ky_reason": "something_else", "sid": nil}); code != http.StatusOK {
 		t.Fatalf("logout = %d, want 200", code)
 	}
 	if _, err := e.st.Sessions().GetSession(ctx, crypto.SHA256Hex([]byte(e.tok))); !errors.Is(err, store.ErrSessionRevoked) {
@@ -541,7 +562,7 @@ func TestLogoutAfterOrgNotActiveRevokesTheKeptSession(t *testing.T) {
 }
 
 // A logout caused by the org reads KyIdentity only for a member of that org: a subject of another
-// org is refused as a sign-out is, and an unknown one changes nothing.
+// org is refused as a sign-out is, and an unknown one only has a sign-in under way refused.
 func TestLogoutCausedByTheOrgIsForItsMembersOnly(t *testing.T) {
 	t.Parallel()
 	e := newSuspendEnv(t)
@@ -565,8 +586,7 @@ func TestLogoutCausedByTheOrgIsForItsMembersOnly(t *testing.T) {
 }
 
 // Suspending an org sends one logout per member. Those that arrive before its status is applied
-// share a read instead of starting one each. A read that still shows the org active keeps the
-// session and revokes nothing.
+// share a read instead of starting one each.
 func TestLogoutsCausedByTheOrgShareOneRead(t *testing.T) {
 	t.Parallel()
 	e := newSuspendEnv(t)
@@ -578,10 +598,8 @@ func TestLogoutsCausedByTheOrgShareOneRead(t *testing.T) {
 	if n := e.dir.orgReads.Load() - before; n != 1 {
 		t.Fatalf("%d reads of the org list, want 1", n)
 	}
-	e.expectAnswers(t, "the read shows the org active", "200")
-	if !e.pushed(t) {
-		t.Fatal("the push subscription is gone")
-	}
+	e.expectAnswers(t, "the read shows the org active", "401 session_expired")
+	e.signInAgain(t)
 
 	slow := make(chan struct{})
 	e.dir.mu.Lock()

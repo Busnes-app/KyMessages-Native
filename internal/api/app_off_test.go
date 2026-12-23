@@ -393,6 +393,71 @@ func TestSingleModeLogoutBeforeTheAppIsTurnedOff(t *testing.T) {
 	}
 }
 
+// The same with an org: turning the app off for everyone leaves the org active, so only the person's
+// own update refuses them. A logout that finds both still active ends the sessions it names as expired
+// before it is answered. Once the person is paused it keeps them.
+func TestLogoutBeforeThePersonIsPausedExpiresTheSession(t *testing.T) {
+	t.Parallel()
+	e := newSuspendEnv(t)
+	startChatBus(t, e.srv)
+	ts := httptest.NewServer(e.srv)
+	defer ts.Close()
+	app, other := e.appSession(t, "sid-1"), e.appSession(t, "sid-2")
+	logout := func(step, sub string, sid any, want int) {
+		t.Helper()
+		if rec := e.idp.logout(e.srv, e.idp.logoutToken(t, map[string]any{"sub": sub, "org_id": suspendOrg, "sid": sid, "ky_reason": "org_not_active"}, nil)); rec.Code != want {
+			t.Fatalf("%s: logout = %d %s, want %d", step, rec.Code, rec.Body, want)
+		}
+	}
+	expect := func(step, tok, want string) {
+		t.Helper()
+		for _, path := range []string{"/api/v1/rooms", "/api/auth/me"} {
+			if got := strings.TrimSpace(requestAnswer(doBearerJSON(t, e.srv, http.MethodGet, path, tok, nil, nil))); got != want {
+				t.Errorf("%s: %s = %s, want %s", step, path, got, want)
+			}
+		}
+	}
+	update := func(active bool, reason string, revision int) {
+		t.Helper()
+		directoryUpdate(t, e.srv, "/api/sso/kyidentity/sync", testMultiTenantHMAC, e.user.SSOSubject, e.user.Username, suspendOrg, "", active, reason, revision)
+	}
+	if rec := doBearerJSON(t, e.srv, http.MethodPost, "/api/v1/rooms/"+e.roomID+"/calls/join", app, map[string]any{"audio": true}, nil); rec.Code != http.StatusOK {
+		t.Fatalf("join = %d (%s)", rec.Code, rec.Body)
+	}
+	ws, otherSocket := dialChat(t, ts, "https://chat.example.com", app), dialChat(t, ts, "https://chat.example.com", other)
+
+	users := &failingUsers{UserStore: e.st.Users()}
+	users.fail.Store(true)
+	api.SetStoreForTest(e.srv, &resetDuringReadStore{Store: e.st, users: users})
+	logout("status not readable", e.user.SSOSubject, "sid-1", http.StatusServiceUnavailable)
+	users.fail.Store(false)
+	expect("status not readable", app, "200")
+
+	logout("before the update", e.user.SSOSubject, "sid-1", http.StatusOK)
+	expect("before the update", app, "401 session_expired")
+	expectExpiredClose(t, ws)
+	if api.CallStateForTest(e.srv, e.roomID) != nil {
+		t.Error("the person is still in the call")
+	}
+	expect("a session it does not name", other, "200")
+
+	update(false, "org_not_active", 2)
+	expectUnavailableClose(t, "the session the logout did not name", otherSocket)
+	logout("after the update", e.user.SSOSubject, "sid-2", http.StatusOK)
+	expect("after the update", other, "403 org_not_active")
+	update(true, "", 3)
+	expect("app on again", other, "200")
+	expect("app on again, ended session", app, "401 session_expired")
+
+	// A first sign-in already under way when the logout comes is refused as well.
+	login := httptest.NewRecorder()
+	e.srv.ServeHTTP(login, httptest.NewRequest(http.MethodGet, "/api/sso/kyidentity/login", nil))
+	logout("first sign-in", "sub-first", nil, http.StatusOK)
+	if w := e.idp.completeSignIn(e.srv, login, map[string]any{"sub": "sub-first", "org_id": suspendOrg}); sessionCookie(w) != nil {
+		t.Errorf("first sign-in started before the logout = %d, want no session", w.Code)
+	}
+}
+
 // The Android app's sign-in is refused with the code it keeps its data on.
 func TestNativeSignInWhileAppIsOff(t *testing.T) {
 	t.Parallel()

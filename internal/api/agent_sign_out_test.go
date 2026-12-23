@@ -19,15 +19,15 @@ import (
 	"github.com/coder/websocket"
 )
 
-// agentsSID is the sid KyIdentity sends for the bot tokens issued up to at.
+// agentsSID is the sid KyIdentity sends for the bot tokens issued with a sign-in up to at.
 func agentsSID(at time.Time) string {
 	return "agents." + strconv.FormatInt(at.Unix(), 10) + "." + crypto.RandomHex(32)
 }
 
-// agentAt gives the member one more bot whose token was issued at at.
+// agentAt gives the member one more bot whose token was issued with a sign-in at at.
 func (e *suspendEnv) agentAt(t *testing.T, id string, at time.Time) {
 	t.Helper()
-	if err := e.st.Agents().CreateAgent(context.Background(), &store.Agent{ID: id, UserID: "bot_" + id, Username: "agent-" + id, OwnerUserID: e.user.ID, TokenHash: "hash-" + id, TokenState: store.AgentTokenActive, CreatedBy: "admin", CreatedAt: at}); err != nil {
+	if err := e.st.Agents().CreateAgent(context.Background(), &store.Agent{ID: id, UserID: "bot_" + id, Username: "agent-" + id, OwnerUserID: e.user.ID, TokenHash: "hash-" + id, TokenState: store.AgentTokenActive, CreatedBy: e.user.ID, CreatedAt: time.Now(), SignedInAt: at.Unix()}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -201,7 +201,7 @@ func TestSignOutEverywhereRepeatsTheNotice(t *testing.T) {
 	signOut("repeat", first, http.StatusOK)
 	closes("repeat", closed)
 
-	for time.Now().Unix() <= at.Unix() { // a token is newer from the next second on
+	for time.Now().Unix() <= at.Unix() { // the next sign-out is at least a second later
 		time.Sleep(10 * time.Millisecond)
 	}
 	a, err := e.st.Agents().GetAgent(ctx, "agt_s6")
@@ -209,7 +209,7 @@ func TestSignOutEverywhereRepeatsTheNotice(t *testing.T) {
 		t.Fatal(err)
 	}
 	renewed := auth.AgentTokenPrefix + crypto.RandomHex(32)
-	if err := e.st.Agents().SetAgentToken(ctx, a.ID, store.AgentTokenExpect{TokenHash: a.TokenHash, State: a.TokenState, Revision: a.TokenRevision}, crypto.SHA256Hex([]byte(renewed)), store.AgentTokenActive, nil, true); err != nil {
+	if err := e.st.Agents().SetAgentToken(ctx, a.ID, store.AgentTokenExpect{TokenHash: a.TokenHash, State: a.TokenState, Revision: a.TokenRevision}, crypto.SHA256Hex([]byte(renewed)), store.AgentTokenActive, nil, true, store.AgentIssuer{}); err != nil {
 		t.Fatal(err)
 	}
 	bot, closed = connect(renewed)
@@ -232,28 +232,34 @@ func (failingAgents) EndOwnerAgentTokens(context.Context, string, string, int64,
 	return "", nil, errors.New("database down")
 }
 
-// Self-hosted: the same, and an admin's create or renewal that the sign-out overtook is refused.
-func TestSignOutEverywhereRefusesABotTokenInProgress(t *testing.T) {
+// Self-hosted, on a server whose clock runs fast: only KyIdentity's clock counts. A token issued
+// before the sign-out ends, and an owner who signs their own bot in again needs a newer sign-in.
+func TestSignOutEverywhereGoesByTheSignIn(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
 	var idp *fakeIdP
 	srv, st, _ := setupTestServer(t, func(cfg *config.Config) {
 		idp = newFakeIdP(t, cfg)
 		cfg.SSO.Enabled = true
 		cfg.SSO.KyIdentitySecret = "client-secret"
 	})
-	admin := loginAs(t, srv, st, "root", "admin")
-	root, err := st.Users().GetLocalUserByUsername(ctx, "root")
-	if err != nil {
+	srv.SetClock(func() time.Time { return time.Now().Add(2 * time.Minute) })
+	local := loginAs(t, srv, st, "root", "admin")
+	owner := &store.User{ID: "usr_owner", Username: "owner", Role: "admin", Status: "active", SSOProvider: "kyidentity", SSOSubject: "sub-owner"}
+	if err := st.Users().CreateUser(t.Context(), owner); err != nil {
 		t.Fatal(err)
 	}
-	owner := &store.User{ID: "usr_owner", Username: "owner", Role: "user", Status: "active", SSOProvider: "kyidentity", SSOSubject: "sub-owner"}
-	if err := st.Users().CreateUser(ctx, owner); err != nil {
-		t.Fatal(err)
-	}
-	create := func(name, ownerID string, want int) agentTokenBody {
+	signIn := func(at time.Time) *http.Cookie {
 		t.Helper()
-		w := adminDo(t, srv, admin, "POST", "/api/admin/agents", map[string]string{"name": name, "owner": ownerID})
+		w := idp.signIn(srv, map[string]any{"sub": owner.SSOSubject, "preferred_username": "owner", "role": "admin", "iat": at.Unix(), "auth_time": at.Unix()})
+		c := sessionCookie(w)
+		if c == nil {
+			t.Fatalf("sign-in = %d %s", w.Code, w.Body.String())
+		}
+		return c
+	}
+	create := func(by *http.Cookie, name, ownerID string, want int) agentTokenBody {
+		t.Helper()
+		w := adminDo(t, srv, by, "POST", "/api/admin/agents", map[string]string{"name": name, "owner": ownerID})
 		if w.Code != want {
 			t.Fatalf("create %s = %d %s, want %d", name, w.Code, w.Body.String(), want)
 		}
@@ -262,27 +268,63 @@ func TestSignOutEverywhereRefusesABotTokenInProgress(t *testing.T) {
 		}
 		return decode[agentTokenBody](t, w)
 	}
-	bot, local := create("agent-owned", owner.ID, http.StatusOK), create("agent-local", root.ID, http.StatusOK)
-	if rec := idp.logout(srv, idp.logoutToken(t, map[string]any{"sub": owner.SSOSubject, "org_id": nil, "sid": agentsSID(time.Now().Add(time.Hour))}, nil)); rec.Code != http.StatusOK {
-		t.Fatalf("sign-out = %d %s", rec.Code, rec.Body.String())
+	rotate := func(by *http.Cookie, bot agentTokenBody, want int) agentTokenBody {
+		t.Helper()
+		w := adminDo(t, srv, by, "POST", "/api/admin/agents/"+bot.Agent.ID+"/rotate", nil)
+		if w.Code != want {
+			t.Fatalf("renewal = %d %s, want %d", w.Code, w.Body.String(), want)
+		}
+		if want != http.StatusOK {
+			return agentTokenBody{}
+		}
+		return decode[agentTokenBody](t, w)
 	}
-	if w := botDo(t, srv, bot.Token, "GET", "/api/v1/rooms", nil); w.Code != http.StatusUnauthorized {
-		t.Errorf("the owner's bot = %d, want 401", w.Code)
+	signOut := func(at time.Time) {
+		t.Helper()
+		if rec := idp.logout(srv, idp.logoutToken(t, map[string]any{"sub": owner.SSOSubject, "org_id": nil, "sid": agentsSID(at)}, nil)); rec.Code != http.StatusOK {
+			t.Fatalf("sign-out = %d %s", rec.Code, rec.Body.String())
+		}
 	}
-	if w := botDo(t, srv, local.Token, "GET", "/api/v1/rooms", nil); w.Code != http.StatusOK {
-		t.Errorf("a local admin's bot = %d, want 200", w.Code)
+	works := func(step string, bot agentTokenBody, want int) {
+		t.Helper()
+		if w := botDo(t, srv, bot.Token, "GET", "/api/v1/rooms", nil); w.Code != want {
+			t.Fatalf("%s: the bot = %d, want %d", step, w.Code, want)
+		}
 	}
-	if w := adminDo(t, srv, admin, "GET", "/api/admin/audit?kind=agents", nil); !strings.Contains(w.Body.String(), "agent.owner_signed_out") {
+
+	now := time.Now()
+	old := signIn(now.Add(-20 * time.Second))
+	bot, renewed := create(old, "agent-owned", owner.ID, http.StatusOK), create(old, "agent-renewed", owner.ID, http.StatusOK)
+	renewed = rotate(old, renewed, http.StatusOK)
+	other := create(local, "agent-local", "usr_root", http.StatusOK)
+	signOut(now.Add(-30 * time.Second)) // before the sign-in
+	works("created after an earlier sign-out", bot, http.StatusOK)
+	works("renewed after an earlier sign-out", renewed, http.StatusOK)
+
+	signOut(now.Add(-10 * time.Second))
+	works("created before the sign-out", bot, http.StatusUnauthorized)
+	works("renewed before the sign-out", renewed, http.StatusUnauthorized)
+	works("another person's", other, http.StatusOK)
+	if w := adminDo(t, srv, local, "GET", "/api/admin/audit?kind=agents", nil); !strings.Contains(w.Body.String(), "agent.owner_signed_out") {
 		t.Errorf("audit = %s, want agent.owner_signed_out", w.Body.String())
 	}
 
-	// A sign-out from a moment that a token being issued now does not pass.
-	if _, _, err := st.Agents().EndOwnerAgentTokens(ctx, owner.SSOSubject, "", time.Now().Add(time.Hour).Unix(), false); err != nil {
-		t.Fatal(err)
-	}
-	if w := adminDo(t, srv, admin, "POST", "/api/admin/agents/"+bot.Agent.ID+"/rotate", nil); w.Code != http.StatusConflict {
-		t.Errorf("renewal = %d %s, want 409", w.Code, w.Body.String())
-	}
-	create("agent-second", owner.ID, http.StatusConflict)
-	create("agent-second", root.ID, http.StatusOK) // the refused attempt did not use up the name
+	// The owner's old sign-in, where it was kept, issues no token for their bots any more.
+	rotate(old, bot, http.StatusConflict)
+	create(old, "agent-second", owner.ID, http.StatusConflict)
+	second := create(old, "agent-second", "usr_root", http.StatusOK) // the refused attempt did not use up the name
+	works("for another owner", second, http.StatusOK)
+
+	again := signIn(now)
+	bot = rotate(again, bot, http.StatusOK)
+	renewed = rotate(local, renewed, http.StatusOK) // another admin did not sign out
+	third := create(local, "agent-third", owner.ID, http.StatusOK)
+	signOut(now.Add(-10 * time.Second)) // the same sign-out once more
+	works("renewed after signing in again", bot, http.StatusOK)
+	works("renewed by another admin", renewed, http.StatusOK)
+	works("created by another admin", third, http.StatusOK)
+	signOut(now)
+	works("renewed before the next sign-out", bot, http.StatusUnauthorized)
+	works("renewed by another admin before it", renewed, http.StatusUnauthorized)
+	works("created by another admin before it", third, http.StatusUnauthorized)
 }

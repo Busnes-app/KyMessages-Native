@@ -42,24 +42,24 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   the answer is 503 and nothing counts (`sso.ErrLogoutUnchecked`, `TestLogoutDuringAKeyOutageIsNotAnInvalidToken`,
   `TestLogoutAfterAKeyRotationIsAcceptedOnRetry`). Accepted logout publishes session-specific WS revocations
   across pods. A logout with `ky_reason: "org_not_active"` (KyIdentity ended the
-  sign-ins because of the org, not the person) revokes nothing. In single mode, where no org is read and the directory update that pauses the person may be late or lost, it ends the sessions it names as expired
-  while the person is still active (as `sign_in_again` below), takes them out of their calls, and does nothing once they are paused; bots have no session and stop with the pause (`TestSingleModeLogoutBeforeTheAppIsTurnedOff`). The subject must belong to the token's org (400 otherwise, as
-  for a sign-out); an unknown one is answered 200 and reads nothing (`SSOLogoutAccount`; in single mode it records the fence for a first sign-in under way). `refreshOrgStatus` applies
+  sign-ins because of the org, not the person) revokes nothing. If the org (multi mode) or the person is not active, the sessions stay, refused. If both still are,
+  the directory update that pauses the person may be late or lost: it ends the sessions it names as expired (as `sign_in_again` below) before it answers, and takes the person out of their calls; bots have no session and stop with the pause
+  (`refusedMeanwhile`, `TestLogoutBeforeThePersonIsPausedExpiresTheSession`, `TestSingleModeLogoutBeforeTheAppIsTurnedOff`). The subject must belong to the token's org (400 otherwise, as
+  for a sign-out); an unknown one is answered 200 and reads nothing (`SSOLogoutAccount`), but records the fence for a first sign-in under way. `refreshOrgStatus` applies
   KyIdentity's current org list, or answers 503 so it is redelivered; an org already refused is
   not read again, waiting deliveries share one read (`joinedRead`: one at a time, never one that
-  began before the delivery came; `TestLogoutsCausedByTheOrgShareOneRead`), and an active one is left as it is (`TestLogoutCausedByTheOrgKeepsTheSession`).
-  In multi mode it spends neither jti nor sid, so the same logout sent again without a reason still revokes the
+  began before the delivery came; `TestLogoutsCausedByTheOrgShareOneRead`, `TestLogoutCausedByTheOrgKeepsTheSession`).
+  A logout that keeps the sessions spends neither jti nor sid, so the same logout sent again without a reason still revokes the
   kept session (`TestLogoutAfterOrgNotActiveRevokesTheKeptSession`). `ky_reason: "sign_in_again"`
   (KyIdentity was restored from a backup), in either mode, ends the sessions as expired
   (`ApplySSOSignInAgain`, `Hub.ExpireSession`): 401 `session_expired`, on which apps keep their data;
   a later logout without a reason makes it `session_revoked`
   (`TestSignInAgainLogoutExpiresTheSession`). Any other reason, or none, is a sign-out. A sid
   `agents.<unix seconds>.<64 hex>` (`sso.LogoutAgents`: the person signed out everywhere or got a new password) ends only the tokens of the bots they own,
-  issued up to the smaller of that time and `iat`, with the bots' sockets and devices (`endOwnerAgentTokens`, audit `agent.owner_signed_out`);
+  issued with a sign-in up to the smaller of that time and `iat` (KyIdentity's clock on both sides; an owner still using such a sign-in gets 409 for their own bots, `TestSignOutEverywhereGoesByTheSignIn`), with the bots' sockets and devices (`endOwnerAgentTokens`, audit `agent.owner_signed_out`);
   sessions, push and calls stay, and a `ky_reason` on it means nothing. It spends no jti: repeated deliveries get 200 and end nothing newer.
   If the live connections cannot be told, 503; each delivery tells the owner's bots that have no active token, so its repeat reaches them and leaves a renewed one alone (`TestSignOutEverywhereRepeatsTheNotice`).
-  A malformed one is 400, another word in that form 200 without effect (`TestSignOutEverywhereEndsBotTokensOnly`). A bot created or renewed at
-  that moment is refused with 409 (`TestSignOutEverywhereRefusesABotTokenInProgress`). A replica
+  A malformed one is 400, another word in that form 200 without effect (`TestSignOutEverywhereEndsBotTokensOnly`). A replica
   older than these reasons takes both for a sign-out and closes an expired session's sockets with `auth.revoked`: every
   replica is updated, and connections to old ones have ended, before KyIdentity sends a reason. Verified logouts for an unprovisioned subject retain an identity fence for
   the first callback; they do not create an account. Register this URI on the KyIdentity OAuth client.

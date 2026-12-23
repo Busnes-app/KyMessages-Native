@@ -28,6 +28,24 @@ func (s *Server) refreshOrgStatus(ctx context.Context, orgID string) error {
 	return s.orgStatus.do(ctx, orgStatusReadTimeout, func(ctx context.Context) error { return s.SyncTenancy(ctx, false) })
 }
 
+// refusedMeanwhile reports whether the person's requests are refused although their sessions stay:
+// the org is not active by KyIdentity's current list, or the person is not (single mode has no org).
+func (s *Server) refusedMeanwhile(ctx context.Context, userID, orgID string) (bool, error) {
+	if s.config.Tenancy.IsMultiTenant() {
+		if err := s.refreshOrgStatus(ctx, orgID); err != nil {
+			return false, err
+		}
+		if active, err := tenantActive(ctx, s.store, orgID); err != nil || !active {
+			return !active, err
+		}
+	}
+	user, err := s.store.Users().GetUserByID(ctx, userID)
+	if err != nil {
+		return false, err
+	}
+	return user.Status != "active", nil
+}
+
 // A client gets 429 for its invalid tokens after logoutFailLimit of them within logoutFailWindow.
 // logoutVerifySlots tokens are checked at a time. logoutKeysInterval is the least time between two
 // reads of KyIdentity's keys; KyIdentity repeats a delivery after a minute.
@@ -113,44 +131,28 @@ func (s *Server) handleKyIdentityLogout(w http.ResponseWriter, r *http.Request) 
 	}
 	reason := claims.Reason
 	if reason == sso.LogoutOrgNotActive {
-		// Nobody signed out: the sessions stay, refused while the org is not active, or while the
-		// person is store.UserPaused. A delivery that comes after the org was resumed finds it active
-		// and changes nothing. The subject must belong to the token's org, as for a sign-out; one
-		// unknown here has nothing to keep.
+		// Nobody signed out: the sessions stay, refused while the org is not active or the person is
+		// store.UserPaused. The subject must belong to the token's org, as for a sign-out.
 		userID, err := s.store.Sessions().SSOLogoutAccount(r.Context(), claims.Subject, claims.OrgID)
 		if errors.Is(err, store.ErrNotFound) {
 			s.writeError(w, 400, "Logout token refused")
 			return
 		}
+		refused := false
+		if err == nil && userID != "" {
+			refused, err = s.refusedMeanwhile(r.Context(), userID, claims.OrgID)
+		}
 		if err != nil {
 			s.writeError(w, 503, "Logout unavailable")
 			return
 		}
-		if s.config.Tenancy.IsMultiTenant() {
-			if userID != "" {
-				if err := s.refreshOrgStatus(r.Context(), claims.OrgID); err != nil {
-					s.writeError(w, 503, "Logout unavailable")
-					return
-				}
-			}
+		if refused {
 			s.writeJSON(w, 200, map[string]bool{"logged_out": false})
 			return
 		}
-		// Single mode has no org to read, and the directory update that pauses the person may be late
-		// or lost. Until it comes only the end of the sessions refuses them: as expired, so the apps
-		// keep their data. A person unknown here gets the fence that refuses a first sign-in already
-		// under way.
-		if userID != "" {
-			user, err := s.store.Users().GetUserByID(r.Context(), userID)
-			if err != nil {
-				s.writeError(w, 503, "Logout unavailable")
-				return
-			}
-			if user.Status != "active" {
-				s.writeJSON(w, 200, map[string]bool{"logged_out": false})
-				return
-			}
-		}
+		// Nothing refuses the person yet: the directory update that pauses them may be late or lost.
+		// Until it comes only the end of the sessions does: as expired, so the apps keep their data. A
+		// person unknown here gets the fence that refuses a first sign-in already under way.
 		reason = sso.LogoutSignInAgain
 	}
 	apply, closeSockets := s.store.Sessions().ApplySSOLogout, s.chatHub.RevokeSession
