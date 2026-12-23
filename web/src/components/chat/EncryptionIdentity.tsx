@@ -338,6 +338,9 @@ export function VerifyAnotherDevice({ onClose }: { onClose: () => void }) {
 
 export type GateState = { state: 'loading' } | { state: 'error'; message: string } | IdentityStatus;
 
+/** This device holds the identity, whatever the server shows of it now. */
+const holds = (g: GateState): g is Extract<GateState, { backupFull: boolean }> => 'backupFull' in g;
+
 /** This device's identity status, kept current once encryption is ready. */
 export function useIdentityStatus(ready: boolean): [GateState, () => void] {
   const [gate, setGate] = useState<GateState>({ state: 'loading' });
@@ -354,7 +357,7 @@ export function useIdentityStatus(ready: boolean): [GateState, () => void] {
     const offIdentity = onIdentityChanged(refresh);
     // A change in what the backup refused updates the notice alone: no status check, which
     // would start the backup and restore work again.
-    const offBackup = onBackupStateChanged((full) => setGate((g) => (g.state === 'verified' && g.backupFull !== full ? { ...g, backupFull: full } : g)));
+    const offBackup = onBackupStateChanged((full) => setGate((g) => (holds(g) && g.backupFull !== full ? { ...g, backupFull: full } : g)));
     return () => { offIdentity(); offBackup(); };
   }, [ready, refresh]);
   return [gate, refresh];
@@ -399,9 +402,12 @@ function NoIdentity({ known, onNew, refresh }: { known: boolean; onNew: () => vo
     return (
       <div className="chat-banner chat-banner-info" role="status">
         <ShieldAlert size={16} aria-hidden="true" />
-        <span>Is this your first time using {names.chat}? No {names.chat} identity was found for this account.</span>
-        <button type="button" className="btn-secondary" onClick={onNew}>Yes, set up encryption</button>
-        <button type="button" className="btn-secondary" onClick={() => setUsedBefore(true)}>No</button>
+        <span>
+          <strong>Is this your first time using {names.chat}?</strong> If it is, {names.chat} will create the key that keeps your messages
+          private. If you've used {names.chat} before, don't set it up again: a new key can't open your earlier messages.
+        </span>
+        <button type="button" className="btn-secondary" onClick={onNew}>Yes, set up {names.chat}</button>
+        <button type="button" className="btn-secondary" onClick={() => setUsedBefore(true)}>No, I've used it before</button>
       </div>
     );
   }
@@ -411,9 +417,8 @@ function NoIdentity({ known, onNew, refresh }: { known: boolean; onNew: () => vo
         <ShieldAlert size={16} aria-hidden="true" />
         <span>
           {known
-            ? 'The server no longer lists the encryption keys this browser has for your account. Nothing was changed here. '
-            : `You have used ${names.chat} before, so nothing new was created: a new identity could not open your earlier messages. `}
-          Try again later, or ask your administrator.
+            ? 'The server no longer lists the encryption keys this browser has for your account. Nothing was changed here. Try again later, or ask your administrator.'
+            : `Nothing was changed. ${names.chat} couldn't find the key for your earlier messages. Open ${names.chat} in another browser or on a phone where it still works, then try again here. If it doesn't work anywhere, ask your administrator or support.`}
         </span>
         <button type="button" className="btn-secondary" onClick={() => { setUsedBefore(false); refresh(); }}>Check again</button>
         <button type="button" className="btn-secondary" onClick={() => setReset(true)}>Reset identity</button>
@@ -462,6 +467,9 @@ function KeyringGate({ keyring, gate, refresh }: { keyring: Exclude<KeyringStatu
         return;
       }
       setFailure(needs === 'none' ? errText(e, 'Encryption could not be set up.') : LOCK_TEXT.decrypt_failed);
+      // The answer was for this attempt: another one asks again.
+      setIsNew(false);
+      setBusy(false);
     }).finally(() => live && setBusy(false));
     return () => { live = false; };
   }, [needs, attempt, refresh]);
@@ -479,14 +487,14 @@ function KeyringGate({ keyring, gate, refresh }: { keyring: Exclude<KeyringStatu
       </div>
     );
   }
-  if (ask) return <NoIdentity known={none.quarantined} onNew={() => setIsNew(true)} refresh={refresh} />;
+  if (ask && (none.quarantined || !failure)) return <NoIdentity known={none.quarantined} onNew={() => setIsNew(true)} refresh={refresh} />;
   if (failure) {
     return (
       <>
         <div className="chat-banner chat-banner-error" role="alert">
           <ShieldAlert size={16} aria-hidden="true" />
           <span>{failure}</span>
-          <button type="button" className="btn-secondary" onClick={() => { refresh(); setAttempt((n) => n + 1); }} disabled={busy}>Retry</button>
+          <button type="button" className="btn-secondary" onClick={() => { setFailure(''); refresh(); setAttempt((n) => n + 1); }} disabled={busy}>Retry</button>
           {gate.state === 'unverified' && <button type="button" className="btn-secondary" onClick={() => setReset(true)}>Reset identity</button>}
         </div>
         {reset && <SetUpEncryption reset onClose={() => setReset(false)} onDone={() => { setReset(false); refresh(); }} />}
@@ -494,8 +502,8 @@ function KeyringGate({ keyring, gate, refresh }: { keyring: Exclude<KeyringStatu
     );
   }
   if (needs && busy) return <div className="chat-banner chat-banner-info" role="status"><ShieldAlert size={16} aria-hidden="true" /><span>Unlocking encryption…</span></div>;
-  // Verified, still loading, or a session that owes no key: the usual notices (backup, identity change).
-  return keyring.kind === 'ready' && gate.state === 'verified' ? <RecoveryKeyGate gate={gate} refresh={refresh} /> : null;
+  // Nothing to unlock: the usual notices of a device that holds the identity.
+  return keyring.kind === 'ready' && holds(gate) ? <RecoveryKeyGate gate={gate} refresh={refresh} /> : null;
 }
 
 function useKeyringStatus(): KeyringStatus {
@@ -513,22 +521,29 @@ function RecoveryKeyGate({ gate, refresh }: { gate: GateState; refresh: () => vo
   const retry = useEncryptionRetry();
   // Encryption could not start yet (the module or the server unavailable): say so, with a retry.
   if (gate.state === 'loading') return retry.pending ? <PendingBanner exhausted={retry.exhausted} /> : null;
-  if (gate.state === 'verified') {
+  if (holds(gate)) {
     const done = () => { setOpen(false); refresh(); };
     return (
       <>
-        {gate.problem === 'unlisted' && (
+        {gate.state === 'unchecked' && (
+          <div className="chat-banner chat-banner-info" role="status">
+            <ShieldAlert size={16} aria-hidden="true" />
+            <span>Whether this device is still verified could not be checked just now. Nothing was changed.</span>
+            <button type="button" className="btn-secondary" onClick={refresh}>Check again</button>
+          </div>
+        )}
+        {gate.state === 'unlisted' && (
           <div className="chat-banner chat-banner-error" role="alert">
             <ShieldAlert size={16} aria-hidden="true" />
             <span>The server does not show this device as verified, so nothing can be sent from here. Try again later, or ask your administrator.</span>
             <button type="button" className="btn-secondary" onClick={refresh}>Check again</button>
           </div>
         )}
-        {gate.problem && gate.problem !== 'unlisted' && (
+        {(gate.state === 'rollback' || gate.state === 'fork') && (
           <div className="chat-banner chat-banner-error" role="alert">
             <ShieldAlert size={16} aria-hidden="true" />
             <span>
-              {gate.problem === 'fork'
+              {gate.state === 'fork'
                 ? 'The server showed two different lists of your devices. '
                 : 'The server showed an older list of your devices, or older pinned identities, than this device has seen. '}
               Nothing is shared or signed over it. Resetting your identity starts a new one: messages on this device stay readable, and everyone you share rooms with will see that your identity changed.
@@ -542,7 +557,7 @@ function RecoveryKeyGate({ gate, refresh }: { gate: GateState; refresh: () => vo
             <span>Your key backup is full: some messages are readable on this device but not backed up for a new one. They stay queued here.</span>
           </div>
         )}
-        {retry.pending && <PendingBanner exhausted={retry.exhausted} />}
+        {retry.pending && gate.state !== 'unchecked' && <PendingBanner exhausted={retry.exhausted} />}
         {open && <SetUpEncryption reset onClose={() => setOpen(false)} onDone={done} />}
       </>
     );

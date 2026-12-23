@@ -15,13 +15,18 @@ type View = { kind: 'loading' } | { kind: 'none' } | { kind: 'failed' } | { kind
  * records the answer on this device. A key that changes later reads as not verified again.
  */
 export const VerifyIdentity: React.FC<Props> = ({ userId, label }) => {
-  const [view, setView] = useState<View>({ kind: 'loading' });
-  const [err, setErr] = useState('');
+  const [checked, setChecked] = useState<{ check: string; view: View }>();
+  const [failed, setFailed] = useState<{ userId: string; text: string }>();
   const [tick, setTick] = useState(0);
+  // An answer counts only for the person and the check it was asked for: nothing of an earlier one
+  // stays on screen while the next runs.
+  const check = `${tick}:${userId}`;
+  const view: View = checked?.check === check ? checked.view : { kind: 'loading' };
 
   useEffect(() => onIdentityChanged(() => setTick((t) => t + 1)), []);
   useEffect(() => {
     let live = true;
+    const setView = (v: View) => setChecked({ check, view: v });
     void (async () => {
       try {
         const c = await colleagueIdentity(userId);
@@ -35,7 +40,7 @@ export const VerifyIdentity: React.FC<Props> = ({ userId, label }) => {
     return () => {
       live = false;
     };
-  }, [userId, tick]);
+  }, [userId, check]);
 
   if (view.kind === 'loading') return <p className="chat-drawer-muted">Checking keys…</p>;
   if (view.kind === 'none') {
@@ -49,12 +54,12 @@ export const VerifyIdentity: React.FC<Props> = ({ userId, label }) => {
     );
   }
   const mark = async (verified: boolean) => {
-    setErr('');
+    setFailed(undefined);
     try {
       await markColleagueVerified(userId, view.theirs, verified);
       setTick((t) => t + 1);
     } catch (e) {
-      setErr(e instanceof Error ? e.message : 'Could not save');
+      setFailed({ userId, text: e instanceof Error ? e.message : 'Could not save' });
     }
   };
   return (
@@ -75,7 +80,7 @@ export const VerifyIdentity: React.FC<Props> = ({ userId, label }) => {
       <button type="button" className="btn-secondary" onClick={() => void mark(!view.verified)}>
         {view.verified ? 'Mark as not verified' : 'Mark as verified'}
       </button>
-      {err && <p role="alert">{err}</p>}
+      {failed?.userId === userId && <p role="alert">{failed.text}</p>}
     </div>
   );
 };

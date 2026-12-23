@@ -1178,7 +1178,7 @@ describe('Round 6', () => {
     expect(encryptionRetry().pending).toBe(true);
     // The verdict reaches the gate, whose status now carries the reset action's problem.
     expect(announced).toHaveBeenCalled();
-    expect(await identityStatus()).toMatchObject({ state: 'verified', problem: 'rollback' });
+    expect(await identityStatus()).toMatchObject({ state: 'rollback' });
   });
 
   it('stops waiting for a starting device when its own-device check is aborted, leaving the start-up alone', async () => {

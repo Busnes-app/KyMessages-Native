@@ -13,7 +13,7 @@ export async function newIdentity(page) {
   // answers 429, which the screen shows. Wait and try again, as login does.
   let key;
   for (let attempt = 0; ; attempt++) {
-    await banner(page).getByRole('button', { name: /set up encryption|Verify this device/ }).click();
+    await banner(page).getByRole('button', { name: /^Yes, set up|Verify this device/ }).click();
     const dialog = page.getByRole('dialog');
     if (await dialog.getByRole('heading', { name: 'Verify this device' }).isVisible()) {
       await dialog.getByRole('button', { name: 'I lost my recovery key and every other device' }).click();

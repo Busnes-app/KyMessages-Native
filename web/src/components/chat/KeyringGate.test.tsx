@@ -49,7 +49,7 @@ describe('hosted gate: the keyring key opens Chat with no prompt (§7 item 1)', 
     const create = vi.spyOn(fake, 'createKeyringIdentity');
     const prepare = vi.spyOn(fake, 'prepareIdentity');
     const { container } = render(<Gate />);
-    const isNew = await screen.findByRole('button', { name: 'Yes, set up encryption' });
+    const isNew = await screen.findByRole('button', { name: /^Yes, set up/ });
     expect(create).not.toHaveBeenCalled();
     fireEvent.click(isNew);
     await waitFor(() => expect(create).toHaveBeenCalledWith({ master: 'm', backup: 'b' }));
@@ -68,8 +68,8 @@ describe('hosted gate: the keyring key opens Chat with no prompt (§7 item 1)', 
     const create = vi.spyOn(fake, 'createKeyringIdentity');
     fake.setFakeIdentity({ state: 'none', quarantined: false });
     const { unmount } = render(<Gate />);
-    fireEvent.click(await screen.findByRole('button', { name: 'No' }));
-    expect((await screen.findByRole('alert')).textContent).toContain('nothing new was created');
+    fireEvent.click(await screen.findByRole('button', { name: /^No, I've used/ }));
+    expect((await screen.findByRole('alert')).textContent).toContain('Nothing was changed. ');
     unmount();
     fake.setFakeIdentity({ state: 'none', quarantined: true });
     render(<Gate />);
@@ -103,14 +103,23 @@ describe('hosted gate: the keyring key opens Chat with no prompt (§7 item 1)', 
     fake.setFakeIdentity({ state: 'none', quarantined: false });
     vi.spyOn(fake, 'createKeyringIdentity').mockRejectedValue(new Error('403'));
     render(<Gate />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Yes, set up encryption' }));
+    fireEvent.click(await screen.findByRole('button', { name: /^Yes, set up/ }));
     await waitFor(() => expect(kr.restartKeyringSignIn).toHaveBeenCalledTimes(1));
     cleanup();
     render(<Gate />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Yes, set up encryption' }));
+    fireEvent.click(await screen.findByRole('button', { name: /^Yes, set up/ }));
     expect(await screen.findByRole('alert')).toBeTruthy();
     expect(kr.restartKeyringSignIn).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
+    // The answer was for that attempt: Retry asks again and creates nothing by itself.
+    const create = vi.mocked(fake.createKeyringIdentity);
+    create.mockClear();
+    act(() => fake.setFakeIdentity({ state: 'none', quarantined: false }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Retry' }));
+    const again = await screen.findByRole('button', { name: /^Yes, set up/ });
+    await act(async () => undefined);
+    expect(create).not.toHaveBeenCalled();
+    fireEvent.click(again);
+    await waitFor(() => expect(create).toHaveBeenCalledOnce());
   });
 
   it.each([

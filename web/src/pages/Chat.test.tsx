@@ -630,12 +630,20 @@ describe('Native Chat page', () => {
     );
     setFakeIdentity({ state: 'none', quarantined: false });
     const { unmount } = render(<Chat />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Yes, set up encryption' }));
+    fireEvent.click(await screen.findByRole('button', { name: /^Yes, set up/ }));
     expect(await screen.findByText('Save your recovery key')).toBeTruthy();
     unmount();
-    setFakeIdentity({ state: 'verified', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false });
+    const now = (state: 'verified' | 'unchecked' | 'unlisted' | 'rollback' | 'fork') => setFakeIdentity({ state, fingerprint: 'f'.repeat(64), restoring: false, backupFull: false });
+    now('verified');
     render(<Chat />);
     expect(await screen.findByRole('button', { name: 'Verify a device' })).toBeTruthy();
+    // Only a device that is verified, and was checked, offers to vouch for others.
+    for (const state of ['unchecked', 'unlisted', 'rollback', 'fork'] as const) {
+      act(() => now(state));
+      await waitFor(() => expect(screen.queryByRole('button', { name: 'Verify a device' })).toBeNull());
+      act(() => now('verified'));
+      expect(await screen.findByRole('button', { name: 'Verify a device' })).toBeTruthy();
+    }
   });
 
   it('makes a mounted page usable once a failed encryption start-up recovers, clearing only its error', async () => {
@@ -659,10 +667,10 @@ describe('Native Chat page', () => {
     setFakeStarted(false);
     render(<Chat />);
     expect(await screen.findByText(/Encryption could not start in this browser/)).toBeTruthy();
-    expect(screen.queryByRole('button', { name: 'Yes, set up encryption' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Yes, set up/ })).toBeNull();
     // The retry brings the device up without a reload.
     act(() => setFakeStarted(true));
-    expect(await screen.findByRole('button', { name: 'Yes, set up encryption' })).toBeTruthy();
+    expect(await screen.findByRole('button', { name: /^Yes, set up/ })).toBeTruthy();
     await waitFor(() => expect(screen.queryByText(/Encryption could not start in this browser/)).toBeNull());
   });
 

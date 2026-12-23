@@ -71,10 +71,41 @@ describe('VerifyIdentity (KM-2 H3)', () => {
     const [c] = cases;
     e2ee.state.view = { own: c.a, theirs: c.b, verified: false };
     e2ee.state.refuse = true;
-    render(<VerifyIdentity userId="u_bob" label="Bob" />);
+    const { rerender } = render(<VerifyIdentity userId="u_bob" label="Bob" />);
     fireEvent.click(await screen.findByRole('button', { name: 'Mark as verified' }));
     expect((await screen.findByRole('alert')).textContent).toBe('This key changed; compare it again.');
     expect(screen.getByText(/^Not verified\./)).toBeTruthy();
+    // It is about Bob only.
+    rerender(<VerifyIdentity userId="u_carol" label="Carol" />);
+    expect(await screen.findByText(/^Not verified\. Compare this number with Carol/)).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('shows nothing of an earlier answer while a check runs or for another person', async () => {
+    const [c] = cases;
+    e2ee.state.view = { own: c.a, theirs: c.b, verified: true };
+    const { rerender } = render(<VerifyIdentity userId="u_bob" label="Bob" />);
+    await screen.findByText("You verified Bob's key.");
+    let answer: (v: undefined) => void = () => undefined;
+    const pending = () => e2ee.colleagueIdentity.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
+    const cleared = () => {
+      expect(screen.getByText('Checking keys…')).toBeTruthy();
+      expect(screen.queryByTestId('safety-number')).toBeNull();
+      expect(screen.queryByText(/verified/)).toBeNull();
+    };
+    // The same person, checked again.
+    pending();
+    act(() => e2ee.changed());
+    cleared();
+    const late = answer;
+    // Another person, before that answer came.
+    pending();
+    rerender(<VerifyIdentity userId="u_carol" label="Carol" />);
+    cleared();
+    await act(async () => late(undefined));
+    cleared();
+    await act(async () => answer(undefined));
+    expect(screen.getByText(/^No key to compare yet\. Carol/)).toBeTruthy();
   });
 
   it('has nothing to compare without a pinned key, and says when the key cannot be checked', async () => {

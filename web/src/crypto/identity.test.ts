@@ -414,7 +414,7 @@ describe('Round 1 hardening', () => {
     // The signature is gone from the server: this device signs itself again.
     delete mine().master_signature;
     expect(await alice.identityStatus()).toMatchObject({ state: 'verified' });
-    expect((await alice.identityStatus() as { problem?: string }).problem).toBeUndefined();
+    expect(await alice.identityStatus()).toMatchObject({ state: 'verified' });
     expect(mine().master_signature).toBeDefined();
     await send('r1', alice, 'works');
     // The server keeps leaving it out: no send works, and the status says so.
@@ -425,10 +425,52 @@ describe('Round 1 hardening', () => {
       return r;
     };
     await expect(send('r1', alice, 'refused')).rejects.toThrow();
-    expect(await alice.identityStatus()).toMatchObject({ state: 'verified', problem: 'unlisted' });
+    expect(await alice.identityStatus()).toMatchObject({ state: 'unlisted' });
     api.query = query;
-    expect((await alice.identityStatus() as { problem?: string }).problem).toBeUndefined();
+    expect(await alice.identityStatus()).toMatchObject({ state: 'verified' });
     await send('r1', alice, 'works again');
+  });
+
+  it('reads as neither verified nor not while its own check cannot be finished', async () => {
+    const server = new FakeKeyServer();
+    const api = server.as('u_alice');
+    const alice = await open(server, 'u_alice', 'u_alice', api);
+    await (await alice.prepareIdentity()).commit();
+    const query = api.query;
+    const sign = vi.spyOn(api, 'signDevice');
+    api.query = async () => { throw new Transient('busy'); };
+    expect(await alice.identityStatus()).toMatchObject({ state: 'unchecked', fingerprint: expect.any(String) });
+    expect(sign).not.toHaveBeenCalled();
+    api.query = query;
+    expect(await alice.identityStatus()).toMatchObject({ state: 'verified' });
+  });
+
+  it('sends a lost signature again once, in whichever tab, until the server shows it', async () => {
+    const server = new FakeKeyServer();
+    const api = server.as('u_alice');
+    const alice = await open(server, 'u_alice', 'u_alice', api);
+    await (await alice.prepareIdentity()).commit();
+    const tab = await open(server, 'u_alice', 'u_alice', api);
+    expect(tab.deviceId).toBe(alice.deviceId);
+    const mine = () => server.devices.get('u_alice')!.get(alice.deviceId)!;
+    const sign = api.signDevice;
+    let sent = 0;
+    // The server takes the signature and does not show it.
+    let taken: Parameters<typeof sign>[2] | undefined;
+    api.signDevice = async (...a) => { sent++; await sign(...a); taken = a[2]; delete mine().master_signature; };
+    delete mine().master_signature;
+    for (const e of [alice, alice, tab, tab, alice]) expect(await e.identityStatus()).toMatchObject({ state: 'unlisted' });
+    expect(sent).toBe(1);
+    mine().master_signature = taken;
+    expect(await tab.identityStatus()).toMatchObject({ state: 'verified' });
+    expect(sent).toBe(1);
+    // It was seen, so one that is lost later is sent again; an outage is no attempt.
+    delete mine().master_signature;
+    api.signDevice = async () => { throw new Transient('busy'); };
+    expect(await alice.identityStatus()).toMatchObject({ state: 'unchecked' });
+    api.signDevice = async (...a) => { sent++; await sign(...a); };
+    expect(await alice.identityStatus()).toMatchObject({ state: 'verified' });
+    expect(sent).toBe(2);
   });
 
   it('makes no new identity where one was known, unless the user resets it', async () => {
@@ -864,13 +906,12 @@ describe('Round 3: device list reservations', () => {
     await bob.identityStatus(); // sees the newer list
     m.device_list = old;
     const signs = vi.spyOn(pqc, 'signDeviceList');
-    expect(await bob.identityStatus()).toMatchObject({ state: 'verified', problem: 'rollback' });
+    expect(await bob.identityStatus()).toMatchObject({ state: 'rollback' });
     expect(signs).not.toHaveBeenCalled();
     const reset = await bob.prepareIdentity(true);
     await reset.commit();
     const after = await bob.identityStatus();
     expect(after).toMatchObject({ state: 'verified' });
-    expect(after).not.toHaveProperty('problem');
   });
 
   it('never re-lists a device whose sign-out started while its own enrollment was in flight', async () => {
@@ -1297,7 +1338,7 @@ describe('Round 5: device list leases and the lock', () => {
     const retry = vi.fn();
     laptop.onTransient(retry);
     const t0 = Date.now();
-    expect(await laptop.identityStatus()).toMatchObject({ state: 'verified' });
+    expect(await laptop.identityStatus()).toMatchObject({ state: 'unchecked' });
     expect(Date.now() - t0).toBeLessThan(3_000);
     expect(retry).toHaveBeenCalled();
     // The lock is free meanwhile (a room check takes it; a send would be refused: the laptop is
@@ -1830,7 +1871,7 @@ describe('Round 7: from a consumed transfer to adoption', () => {
     const s = await openCryptoStore('alice_laptop');
     expect(await s.get('identity:enrolling')).toMatchObject({ version: 1 });
     s.close();
-    expect(await laptop.identityStatus()).toMatchObject({ state: 'verified', problem: 'fork' });
+    expect(await laptop.identityStatus()).toMatchObject({ state: 'fork' });
   });
 
   it('never reports a failure for an enrollment that landed, when only its confirmation failed', async () => {
@@ -2040,7 +2081,7 @@ describe('Round 8: confirming enrollment against every authenticated list', () =
     await expect(c.laptop.resumeWork()).rejects.toThrow(/two device lists/);
     expect(c.adopted).not.toHaveBeenCalled();
     expect(await enrolling()).toMatchObject({ version: 1 });
-    expect(await c.laptop.identityStatus()).toMatchObject({ state: 'verified', problem: 'fork' });
+    expect(await c.laptop.identityStatus()).toMatchObject({ state: 'fork' });
   });
 
   it('ignores a list that does not verify, and confirms on the authentic one', async () => {
@@ -2081,7 +2122,7 @@ describe('Round 8: trust verdicts and this device\'s own keys', () => {
     expect(err).toBeInstanceOf(Rollback);
     expect(isTransient(err)).toBe(false);
     expect(waiting()).toBe(before); // nothing acknowledged
-    expect(await alice.identityStatus()).toMatchObject({ state: 'verified', problem: 'rollback' });
+    expect(await alice.identityStatus()).toMatchObject({ state: 'rollback' });
   });
 
   it('reads an identity reset while first sights are committed as this device not verified', async () => {
@@ -2220,7 +2261,7 @@ describe('Round 9: transfer PQC retry, post-commit availability, atomic enrollme
     s.close();
     // status() already holds the per-user lock; enrolled(true, l) must not re-lock/deadlock
     // and must report the missing-list rollback verdict.
-    expect(await laptop.identityStatus()).toMatchObject({ state: 'verified', problem: 'rollback' });
+    expect(await laptop.identityStatus()).toMatchObject({ state: 'rollback' });
   });
 
   it('does not let an older enrollment confirmation remove a newer enrollment marker', async () => {

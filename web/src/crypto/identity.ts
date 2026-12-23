@@ -103,12 +103,15 @@ export type IdentityStatus =
   /** quarantined: this device set aside the seeds of an identity the server no longer lists. */
   | { state: 'none'; quarantined: boolean }
   | { state: 'unverified'; fingerprint: string; quarantined: boolean }
-  /** restoring: sessions from the key backup are still being read in. backupFull: the server's
-   * cap refused sessions, which stay queued here. problem: the server showed this identity's
-   * device list or pin set older than this device has seen (rollback) or two lists at one epoch
-   * (fork); nothing is trusted or signed over it, and resetting the identity is the way out.
-   * unlisted: the server does not show this device as its identity signed it, so no send works. */
-  | { state: 'verified'; fingerprint: string; restoring: boolean; backupFull: boolean; problem?: 'rollback' | 'fork' | 'unlisted' };
+  /** This device holds the identity; one state says how it stands, so nothing reads as verified
+   * next to a problem. verified: the server shows it as its identity signed it, checked just now.
+   * unchecked: that check could not be finished (an outage), which says nothing either way.
+   * unlisted: the server does not show it so, and no send works. rollback, fork: the server showed
+   * this identity's device list or pin set older than this device has seen, or two lists at one
+   * epoch; nothing is trusted or signed over it, and resetting the identity is the way out.
+   * restoring: sessions from the key backup are still being read in. backupFull: the server's cap
+   * refused sessions, which stay queued here. */
+  | { state: 'verified' | 'unchecked' | 'unlisted' | Rollback['kind']; fingerprint: string; restoring: boolean; backupFull: boolean };
 
 /** A colleague whose master key changed since it was pinned. */
 export interface IdentityChange {
@@ -179,6 +182,8 @@ const IDENTITY = 'identity';
 const SIGNED = 'identity:signed';
 /** The newest pin set counter seen for one identity: scoped to org, fingerprint and version. */
 const pinsMark = (l: { tenant_id: string; fingerprint: string; version: number }) => `pins:hwm:${l.tenant_id}:${l.fingerprint}:${l.version}`;
+/** The device keys the signature was sent again for (signAgain), until the server shows one. */
+const RESIGNED = 'identity:resigned';
 const RESTORE = 'backup:restore';
 interface EnrollingRecord {
   tenant_id: string;
@@ -697,24 +702,27 @@ export class Identity {
       }
       if (l && current(l)) {
         this.backupGen = { version: master.version, generation: master.backup_generation };
+        let state: 'verified' | 'unchecked' | Rollback['kind'] = 'verified';
         // A cross-signature that cannot be stored now (the network) is retried, not fatal.
         await this.signOwnDevice(l).catch((e: unknown) => {
           if (!isTransient(e)) throw e;
+          state = 'unchecked';
           this.later(e);
         });
         // A rolled-back or forked list or pin set is reported, never signed over: re-signing an
         // old roster, or an empty pin set, to get past the mark would bring back what the newer
         // state removed. Resetting the identity is the way out (the UI offers it).
-        let problem: Rollback['kind'] | undefined;
         try {
           if (master.pins.counter < ((await this.ctx.store.get<number>(pinsMark(l))) ?? 0)) throw new Rollback('rollback', 'pin set rolled back');
           // Under the lock: a list another device holds is not waited for here, but retried.
           await this.ensureListed(l, false);
           await this.enrolled(true, l);
         } catch (e) {
-          if (isTransient(e)) this.later(e);
-          else if (!(e instanceof Rollback)) throw e;
-          else problem = e.kind;
+          if (isTransient(e)) {
+            state = 'unchecked';
+            this.later(e);
+          } else if (!(e instanceof Rollback)) throw e;
+          else state = e.kind;
         }
         // A failed resume keeps its cursor, shows as restoring, and is retried.
         void this.resumeRestore().catch((e: unknown) => this.later(e));
@@ -722,7 +730,7 @@ export class Identity {
         const restoring = (await this.ctx.store.get(RESTORE)) !== undefined;
         const backupFull = (await this.ctx.store.list('bqf:')).length > 0;
         this.backupFull = backupFull;
-        return { state: 'verified', fingerprint: fp, restoring, backupFull, ...(problem ? { problem } : {}) };
+        return { state, fingerprint: fp, restoring, backupFull };
       }
       if (l) {
         await this.quarantine(l);
@@ -815,14 +823,27 @@ export class Identity {
     if (isTransient(e)) this.ctx.onTransient?.();
   }
 
-  /** Signs this device once more: the server does not show the signature this device sent it. */
-  signAgain(): Promise<void> {
+  /**
+   * Signs this device once more: the server does not show the signature this device sent it. Once
+   * for these device keys, in whichever tab, until signatureSeen; answers whether it did.
+   */
+  signAgain(): Promise<boolean> {
     return this.ctx.locked(async () => {
       const l = await this.local();
-      if (!l) return;
+      if (!l) return false;
+      const { deviceId, curve25519, ed25519, xwing } = this.ctx;
+      const keys = JSON.stringify([l.fingerprint, l.version, deviceId, curve25519, ed25519, xwing]);
+      if ((await this.ctx.store.get<string>(RESIGNED)) === keys) return false;
       await this.ctx.store.write([], [SIGNED]);
       await this.signOwnDevice(l);
+      await this.ctx.store.write([[RESIGNED, keys]]);
+      return true;
     });
+  }
+
+  /** The server shows this device as signed: a signature lost later is sent again. */
+  async signatureSeen(): Promise<void> {
+    if ((await this.ctx.store.get(RESIGNED)) !== undefined) await this.ctx.store.write([], [RESIGNED]);
   }
 
   private async signOwnDevice(l: LocalIdentity): Promise<void> {

@@ -691,7 +691,7 @@ export class CryptoEngine {
         if (userId === this.userId && isObj(d) && d.device_id === this.deviceId) {
           // This device itself, with exactly its own keys, checked like any other (self
           // reports it), never a target. Other keys under its ID are not this device.
-          if (self && d.curve25519 === this.curve25519 && d.ed25519 === this.ed25519 && (d.xwing_key === undefined || d.xwing_key === this.xwing) &&
+          if (self && this.isThisDevice(d) &&
             (await this.checkDevice(userId, d)) && this.identity.deviceTrusted(master, tenantId, userId, d)) self.trusted = true;
           continue;
         }
@@ -880,23 +880,33 @@ export class CryptoEngine {
   }
 
   /**
-   * Whether the user has an encryption identity and this device is verified by it: verified
-   * without a problem only when this device passes the check its own sends make of it. A
-   * signature the server lost is sent again once.
+   * Whether the user has an encryption identity and this device is verified by it: verified only
+   * when this device passed the check its own sends make of it just now, unchecked when that
+   * check could not be finished. A signature the server lost is sent again once.
    */
   async identityStatus(): Promise<IdentityStatus> {
     const st = await this.identity.status();
-    if (st.state !== 'verified' || st.problem) return st;
-    const mine = () => this.ownDeviceVerified(this.deviceId, undefined, (d) => d.curve25519 === this.curve25519 && d.ed25519 === this.ed25519);
+    if (st.state !== 'verified' && st.state !== 'unchecked') return st;
+    const mine = async () => {
+      const ok = await this.ownDeviceVerified(this.deviceId, undefined, (d) => this.isThisDevice(d));
+      if (ok) await this.identity.signatureSeen();
+      return ok;
+    };
     try {
-      if (await mine()) return st;
-      await this.identity.signAgain();
-      return (await mine()) ? st : { ...st, problem: 'unlisted' };
+      if (await mine()) return { ...st, state: 'verified' };
+      // Its signature or its place on the list could not be sent yet: that is retried, no verdict.
+      if (st.state === 'unchecked') return st;
+      return (await this.identity.signAgain()) && (await mine()) ? st : { ...st, state: 'unlisted' };
     } catch (e) {
       if (!isTransient(e)) throw e;
       this.reportTransient();
-      return st;
+      return { ...st, state: 'unchecked' };
     }
+  }
+
+  /** Whether d, listed under this device's ID, has exactly this device's three keys. */
+  private isThisDevice(d: { curve25519?: unknown; ed25519?: unknown; xwing_key?: unknown }): boolean {
+    return d.curve25519 === this.curve25519 && d.ed25519 === this.ed25519 && d.xwing_key === this.xwing;
   }
 
   /** A new identity (the first device, or a reset); upload happens on commit. */
