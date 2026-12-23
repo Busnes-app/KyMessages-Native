@@ -11,6 +11,7 @@ import { Agents } from './pages/Agents';
 import { Settings } from './pages/Settings';
 import { Health } from './pages/Health';
 import { Audit } from './pages/Audit';
+import { ExportOnly, ExportPanel } from './pages/Export';
 import { ConfirmItsYou } from './components/ConfirmItsYou';
 import { TwoFactorSetup } from './components/TwoFactorSetup';
 import { ThemeSwitcher } from './components/ThemeSwitcher';
@@ -58,6 +59,8 @@ export const App: React.FC = () => {
   const [user, setUser] = useState<SessionUser | null>(null);
   const [notice, setNotice] = useState('');
   const [manualHostedSignIn, setManualHostedSignIn] = useState(false);
+  // This sign-in may only export the user's own data: the app is the export page, and no device starts.
+  const [exportOnly, setExportOnly] = useState(false);
   const signedInRef = useRef(false);
   signedInRef.current = user !== null;
 
@@ -70,6 +73,7 @@ export const App: React.FC = () => {
     setSuiteApps([]);
     setManualHostedSignIn(true);
     setUser(null);
+    setExportOnly(false);
     void clearKeyring();
     // Both local stores go: the search index (readable history) and the device's keys.
     const results = await Promise.allSettled([forgetSearchIndex(), device()]);
@@ -137,7 +141,7 @@ export const App: React.FC = () => {
         // What /api/auth/me said, read only from an answer of the expected shape. Anything else
         // (a 503 while the server cannot reach its database, another body, no answer at all)
         // says nothing about the session: no sign-out, the keyring key stays, and we ask again.
-        let me: { authenticated: boolean; body: { user?: unknown; keyring?: unknown } } | null = null;
+        let me: { authenticated: boolean; body: { user?: unknown; keyring?: unknown; export_only?: unknown } } | null = null;
         let loaded: ReturnType<typeof parseSettings> | null = null;
         let retryAfter = 0;
         let inactive = false;
@@ -152,7 +156,7 @@ export const App: React.FC = () => {
           if (authResp.ok) {
             const a: unknown = await authResp.json();
             if (typeof a === 'object' && a !== null && 'authenticated' in a && typeof a.authenticated === 'boolean') {
-              me = { authenticated: a.authenticated, body: a as { user?: unknown; keyring?: unknown } };
+              me = { authenticated: a.authenticated, body: a as { user?: unknown; keyring?: unknown; export_only?: unknown } };
             }
           }
         } catch {
@@ -191,6 +195,7 @@ export const App: React.FC = () => {
           if (loaded.keyring && u.org_id && u.sso_subject) {
             await initKeyring(loaded.keyring, { orgId: u.org_id, userId: u.sso_subject }, parseSessionKeyring(me.body.keyring));
           }
+          setExportOnly(me.body.export_only === true);
           setUser(u);
         }
       } catch (err) {
@@ -208,7 +213,7 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (!user || user.must_change_password) {
+    if (!user || user.must_change_password || exportOnly) {
       setSuiteApps([]);
       return;
     }
@@ -217,7 +222,7 @@ export const App: React.FC = () => {
       if (live) setSuiteApps(apps);
     });
     return () => { live = false; };
-  }, [user]);
+  }, [user, exportOnly]);
 
   // /api/settings returns more fields once authenticated, so re-read it after login.
   const loadSettings = async () => {
@@ -238,8 +243,9 @@ export const App: React.FC = () => {
       // sign-out leaves notifications as they were.
       const pushEndpoint = await browserPushEndpoint();
       // The device's keys go before the session does; its local store goes either way below.
-      retirement = retireDevice();
-      const retired = await retirement.wait;
+      // An export-only sign-in cannot delete a device: it is retired after the next full sign-in.
+      retirement = exportOnly ? undefined : retireDevice();
+      const retired = await retirement?.wait;
       const logout = () => secureFetch('/api/auth/logout', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -335,6 +341,10 @@ export const App: React.FC = () => {
       setUser(null);
       setNotice('Password changed. Sign in with your new password.');
     }} /></>;
+  }
+
+  if (exportOnly) {
+    return <ExportOnly user={user} appName={settings?.app_name || names.chat} version={settings?.version} error={errorAlert} onLogout={() => void handleLogout()} />;
   }
 
   const isAdmin = user.role === 'admin';
@@ -460,6 +470,7 @@ export const App: React.FC = () => {
                         Signed in as <strong style={{ color: 'var(--ink-strong)' }}>{user.display_name || user.username}</strong> (@{user.username})
                       </div>
                     </div>
+                    <div style={{ marginTop: '20px' }}><ExportPanel user={user} appName={appName} /></div>
                   </div>
                 )}
                 {isAdmin && activeTab === 'dashboard' && <Dashboard settings={settings} user={user} onNavigate={(t) => setActiveTab(t)} />}
@@ -470,6 +481,9 @@ export const App: React.FC = () => {
                 {isAdmin && activeTab === 'backup' && <Backup />}
                 {isAdmin && activeTab === 'settings' && <Settings settings={settings} onBrandingChanged={() => void loadSettings()} />}
                 {isAdmin && activeTab === 'settings' && <TwoFactorSetup />}
+                {isAdmin && activeTab === 'settings' && (
+                  <div style={{ boxSizing: 'border-box', width: '100%', maxWidth: '1080px', margin: '0 auto', padding: '0 20px 32px' }}><ExportPanel user={user} appName={appName} /></div>
+                )}
               </ErrorBoundary>
               <LicenseFooter version={settings?.version} className="ky-content-foot">
                 <AppRail apps={suiteApps} />
