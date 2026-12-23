@@ -286,7 +286,7 @@ func TestPoolReporter(t *testing.T) {
 	}
 	// A report answered for another sequence is not this report's grant.
 	e.pool.set("wrong_seq", 1<<30)
-	if err := e.b.RefreshPool(ctx, time.Now().Add(6*time.Minute)); err != nil {
+	if err := e.b.RefreshPoolEarly(ctx); err != nil {
 		t.Fatal(err)
 	}
 	wantPool(t, e.upload(t, e.a, 8000), http.StatusRequestEntityTooLarge, "org_storage_full", "upload after a mismatched answer")
@@ -294,13 +294,13 @@ func TestPoolReporter(t *testing.T) {
 	e.pool.mu.Lock()
 	e.pool.answer, e.pool.staleSeq = "stale", 1000
 	e.pool.mu.Unlock()
-	if err := e.a.RefreshPool(ctx, time.Now().Add(6*time.Minute)); err != nil {
+	if err := e.a.RefreshPoolEarly(ctx); err != nil {
 		t.Fatal(err)
 	}
 	n = len(e.pool.reports)
 	e.pool.set("", 4096)
 	for range 3 {
-		if err := e.a.RefreshPool(ctx, time.Now().Add(6*time.Minute)); !errors.Is(err, store.ErrPoolUnavailable) {
+		if err := e.a.RefreshPoolEarly(ctx); !errors.Is(err, store.ErrPoolUnavailable) {
 			t.Fatalf("stale sequence did not pause reporting: %v", err)
 		}
 	}
@@ -312,7 +312,7 @@ func TestPoolReporter(t *testing.T) {
 	if err := e.st.Chat().RaisePoolSeq(ctx, replicaOrgA, 1000); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.a.RefreshPool(ctx, time.Now().Add(6*time.Minute)); err != nil {
+	if err := e.a.RefreshPoolEarly(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if seq := e.pool.reports[len(e.pool.reports)-1]["seq"].(float64); seq <= 1000 {
@@ -320,7 +320,7 @@ func TestPoolReporter(t *testing.T) {
 	}
 	// unknown_org: nothing may be added.
 	e.pool.set("unknown_org", 0)
-	if err := e.a.RefreshPool(ctx, time.Now().Add(6*time.Minute)); err != nil {
+	if err := e.a.RefreshPoolEarly(ctx); err != nil {
 		t.Fatal(err)
 	}
 	wantPool(t, e.upload(t, e.a, 10), http.StatusRequestEntityTooLarge, "org_storage_full", "upload for an org KyIdentity does not know")

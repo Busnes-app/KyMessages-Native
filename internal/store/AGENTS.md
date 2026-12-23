@@ -245,7 +245,8 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   minutes ahead, or `pool_expires_at` more than 20 (`PoolGrantAhead`), was dated by a wrong clock:
   it counts as missing, and `NextPoolReports` clears it. `EndPoolOutageGrace` clears
   `pool_answered_at` when KyIdentity answered without a usable grant, but only for an org whose
-  latest report is the one answered (`TestPoolCeilingOutlastsAnOutageByADay`). Single mode never sets
+  latest report is the one answered (`TestPoolCeilingOutlastsAnOutageByADay`). A version before
+  migration 87 neither sets nor clears it, so the rule holds once the last such replica is gone. Single mode never sets
   `Pool` and never reads the columns.
 - `StampTenancySynced` and `FinishTenancyFullSync` write `tenancy.kyidentity_synced_at` (and
   `tenancy.full_sync_at`) from the database clock (`clock_timestamp()` on PostgreSQL,

@@ -424,6 +424,10 @@ func (s *Server) reportPoolBatch(ctx context.Context, batch []store.PoolUsage, w
 // so a lost or repeated report never drifts, and a restored database's true total goes out
 // within one grant lifetime.
 func (s *Server) RefreshPool(ctx context.Context, now time.Time) error {
+	return s.refreshPool(ctx, now, poolRefreshBefore)
+}
+
+func (s *Server) refreshPool(ctx context.Context, now time.Time, before time.Duration) error {
 	if !s.config.Tenancy.IsMultiTenant() || s.store == nil {
 		return nil
 	}
@@ -438,9 +442,9 @@ func (s *Server) RefreshPool(ctx context.Context, now time.Time) error {
 			continue
 		}
 		switch {
-		case u.CeilingBytes == nil || u.ExpiresAt == nil || u.ReportedBytes == nil,
-			*u.ExpiresAt-now.UnixMilli() < poolRefreshBefore.Milliseconds(),
-			*u.ExpiresAt-now.UnixMilli() > store.PoolGrantAhead.Milliseconds(), // dated by a wrong clock, or this one is
+		case u.CeilingBytes == nil || u.ExpiresInMs == nil || u.ReportedBytes == nil,
+			*u.ExpiresInMs < before.Milliseconds(),
+			*u.ExpiresInMs > store.PoolGrantAhead.Milliseconds(), // dated by a wrong clock
 			u.UsedBytes != *u.ReportedBytes,
 			u.UsedBytes-*u.ReportedBytes >= (*u.CeilingBytes-*u.ReportedBytes)/2:
 			due = append(due, u)

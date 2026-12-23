@@ -141,13 +141,13 @@ func TestPoolLowerCeilingOutlivesItsReplica(t *testing.T) {
 			t.Fatal(err)
 		}
 		e.pool.set("", 1000)
-		if err := e.a.RefreshPool(t.Context(), time.Now().Add(6*time.Minute)); err != nil {
+		if err := e.a.RefreshPoolEarly(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		_ = upload.Rollback()
 	} else {
 		e.pool.set("", 1000)
-		if err := e.a.RefreshPool(t.Context(), time.Now().Add(6*time.Minute)); err != nil {
+		if err := e.a.RefreshPoolEarly(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -165,8 +165,7 @@ func TestPoolUnstoredCeilingOfALostReplicaIsAskedForAgain(t *testing.T) {
 	e := newOutageEnv(t)
 	e.pool.set("", 1000)
 	e.fail.Store(true)
-	due := time.Now().Add(6 * time.Minute)
-	if err := e.a.RefreshPool(t.Context(), due); err == nil {
+	if err := e.a.RefreshPoolEarly(t.Context()); err == nil {
 		t.Fatal("the failed write was not reported")
 	}
 	e.fail.Store(false)
@@ -174,7 +173,7 @@ func TestPoolUnstoredCeilingOfALostReplicaIsAskedForAgain(t *testing.T) {
 	if _, err := e.db.Exec(`UPDATE job_leases SET expires_at = 0`); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.b.RefreshPool(t.Context(), due); err != nil {
+	if err := e.b.RefreshPoolEarly(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	wantCeiling(t, e.st, replicaOrgA, 1000, "the other replica's report")
@@ -190,12 +189,11 @@ func TestPoolGrantStoredADayLateIsNotFresh(t *testing.T) {
 		e.pool.set("down", 0)
 		wantPool(t, e.upload(t, e.b, 10), http.StatusServiceUnavailable, "pool_unavailable", "upload")
 	}
-	due := func() time.Time { return time.Now().Add(6 * time.Minute) }
 	t.Run("answered late", func(t *testing.T) {
 		t.Parallel()
 		e := newOutageEnv(t)
 		e.late.Store(day.Milliseconds())
-		if err := e.a.RefreshPool(t.Context(), due()); err != nil {
+		if err := e.a.RefreshPoolEarly(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		refused(t, e)
@@ -205,7 +203,7 @@ func TestPoolGrantStoredADayLateIsNotFresh(t *testing.T) {
 		e := newOutageEnv(t)
 		e.late.Store(day.Milliseconds())
 		e.fail.Store(true)
-		if err := e.a.RefreshPool(t.Context(), due()); err == nil {
+		if err := e.a.RefreshPoolEarly(t.Context()); err == nil {
 			t.Fatal("the failed write was not reported")
 		}
 		e.fail.Store(false)
@@ -224,11 +222,37 @@ func TestPoolGrantStoredADayLateIsNotFresh(t *testing.T) {
 		e := newOutageEnvOn(t, dbCfg)
 		var once sync.Once
 		e.pool.beforeReply = func(int64) { once.Do(func() { advance(day) }) }
-		if err := e.a.RefreshPool(t.Context(), due()); err != nil {
+		if err := e.a.RefreshPoolEarly(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		refused(t, e)
 	})
+}
+
+// Whether a grant is due depends on the database clock only: a replica whose clock is six minutes
+// off does not report a fresh grant again each minute.
+func TestPoolFreshGrantIsNotReportedAgainByAWrongClock(t *testing.T) {
+	t.Parallel()
+	for name, off := range map[string]time.Duration{"behind": 6 * time.Minute, "ahead": -6 * time.Minute} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dbCfg := testdb.Config(t)
+			if dbCfg.Driver != "postgres" {
+				t.Skip("PostgreSQL only: SQLite's clock is the replica's")
+			}
+			advance := testdb.MovableClock(t, dbCfg)
+			advance(off)
+			e := newOutageEnvOn(t, dbCfg)
+			calls := e.pool.calls.Load()
+			if err := e.a.RefreshPool(t.Context(), time.Now()); err != nil || e.pool.calls.Load() != calls {
+				t.Fatalf("a fresh grant was reported again (%v)", err)
+			}
+			advance(6 * time.Minute)
+			if err := e.a.RefreshPool(t.Context(), time.Now()); err != nil || e.pool.calls.Load() != calls+1 {
+				t.Fatalf("a grant with 9 minutes left was not reported again (%v)", err)
+			}
+		})
+	}
 }
 
 // A grant that expires later than any grant can was dated by a wrong clock: its org is reported

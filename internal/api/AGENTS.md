@@ -198,11 +198,13 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   got a grant (`TestPoolUploadsGoOnForADayWithoutKyIdentity`), counted from when that report was
   numbered, by the database clock (`TestPoolGrantStoredADayLateIsNotFresh`). An answer without a usable grant
   (`sso.SuiteRefused`: a 4xx with KyIdentity's `{"error"}` body; the org missing from `results`, a wrong sequence) leaves the last grant its own lifetime
-  only (`maxPoolTTL`, 15 minutes); `unknown_org` is a ceiling of 0 at once
+  only (`maxPoolTTL`, 15 minutes), from the next answered report if the org's row is locked at that
+  moment (accepted: growth stays within a ceiling KyIdentity holds reserved); `unknown_org` is a ceiling of 0 at once
   (`TestPoolRefusalIsNotAnOutage`). Refusals: `413 {"code":"org_storage_full"}`, `503 {"code":"pool_unavailable"}`, never
   naming another app. Deletes, reads, text and calls never check the pool. `RefreshPool` is the
   leased `pool_report` job (every minute): absolute totals for each org whose usage changed, has
-  used half its grant, or whose grant is missing, under 10 minutes from expiry or expires later than a grant can. Each batch of
+  used half its grant, or whose grant is missing, under 10 minutes from expiry or expires later than a grant can, all by the database clock
+  (`TestPoolFreshGrantIsNotReportedAgainByAWrongClock`). Each batch of
   up to 500 orgs costs a fixed number of database round trips, not several per org: one
   statement takes every org's lease (`AcquireLeases`), one transaction numbers every report
   (`NextPoolReports`), one more stores the grants (`SetPoolGrants`) and one statement releases the

@@ -44,14 +44,14 @@ type PoolUsage struct {
 	UsedBytes     int64  // posted/staged attachments, retained versions and live upload reservations
 	ReportedBytes *int64 // last reported usage
 	CeilingBytes  *int64
-	ExpiresAt     *int64 // Unix ms
+	ExpiresInMs   *int64 // until the grant expires, by the database clock
 }
 
 // PoolUsages lists every active org with its usage, or only tenantID when it is set.
 func (c *chatStore) PoolUsages(ctx context.Context, nowMs int64, tenantID string) ([]PoolUsage, error) {
 	rows, err := c.store.db.QueryContext(ctx, c.store.rebind(`
 SELECT t.id, `+poolUsedSQL+`,
-	t.pool_reported_bytes, t.pool_ceiling_bytes, t.pool_expires_at
+	t.pool_reported_bytes, t.pool_ceiling_bytes, t.pool_expires_at - `+c.store.dbNowMillis()+`
 FROM tenants t WHERE t.status = 'active' AND `+directoryReady("t")+` AND (? = '' OR t.id = ?) ORDER BY t.id`), nowMs, tenantID, tenantID)
 	if err != nil {
 		return nil, err
@@ -64,7 +64,7 @@ FROM tenants t WHERE t.status = 'active' AND `+directoryReady("t")+` AND (? = ''
 		if err := rows.Scan(&u.TenantID, &u.UsedBytes, &rep, &ceil, &exp); err != nil {
 			return nil, err
 		}
-		u.ReportedBytes, u.CeilingBytes, u.ExpiresAt = nullPtr(rep), nullPtr(ceil), nullPtr(exp)
+		u.ReportedBytes, u.CeilingBytes, u.ExpiresInMs = nullPtr(rep), nullPtr(ceil), nullPtr(exp)
 		out = append(out, u)
 	}
 	return out, rows.Err()
