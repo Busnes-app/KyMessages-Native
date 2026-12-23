@@ -48,7 +48,8 @@ func BuildBackgroundIndexes(ctx context.Context, db *sql.DB, driverName string) 
 // INVALID. Reads and writes go on meanwhile. Its advisory lock is not the one a start takes
 // (EnsurePostgresOnlineIndexes), so a replica that starts during a build does not wait for it. A
 // build first waits for every older transaction to end, a long backup included: that wait has no
-// limit, because it blocks no reads or writes and giving up would throw the work away.
+// limit, also when the role or database sets one, because it blocks no reads or writes and giving
+// up would throw the work away.
 func buildPostgresBackgroundIndexes(ctx context.Context, db *sql.DB) (built []string, err error) {
 	conn, err := db.Conn(ctx)
 	if err != nil {
@@ -62,11 +63,12 @@ func buildPostgresBackgroundIndexes(ctx context.Context, db *sql.DB) (built []st
 	if !acquired {
 		return nil, ErrIndexBuildBusy
 	}
-	// The connection is closed, not given back: that ends the lock and the setting below without
-	// a statement that could hang or guess the setting's old value.
+	// The connection is closed, not given back: that ends the lock and the settings below without
+	// a statement that could hang or guess their old values.
 	defer func() { _ = conn.Raw(func(any) error { return driver.ErrBadConn }) }()
-	if _, err := conn.ExecContext(ctx, `SET lock_timeout = 0`); err != nil {
-		return nil, fmt.Errorf("background index lock_timeout: %w", err)
+	// transaction_timeout exists from PostgreSQL 17 on.
+	if _, err := conn.ExecContext(ctx, `SELECT set_config(name, '0', false) FROM pg_settings WHERE name IN ('lock_timeout', 'statement_timeout', 'transaction_timeout')`); err != nil {
+		return nil, fmt.Errorf("background index time limits: %w", err)
 	}
 	for _, ix := range backgroundIndexes {
 		_, valid, err := pgIndexState(ctx, conn, ix.name)

@@ -44,15 +44,15 @@ func TestBackgroundIndexesAreBuiltAfterTheStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	// The first build's connections have an operator's short lock_timeout, which must not make it
-	// start over and over.
+	// The first build's connections have an operator's short time limits, which must not make it
+	// start over and over. (Of the last two, PostgreSQL applies only the shorter one.)
 	impatient, err := sql.Open("pgx", cfg.DSN)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer impatient.Close()
 	impatient.SetMaxOpenConns(1)
-	if _, err := impatient.ExecContext(ctx, `SET lock_timeout = 20`); err != nil {
+	if _, err := impatient.ExecContext(ctx, `SELECT set_config(s.name, l.ms, false) FROM (VALUES ('lock_timeout', '20'), ('statement_timeout', '1000'), ('transaction_timeout', '900')) AS l(name, ms) JOIN pg_settings s ON s.name = l.name`); err != nil {
 		t.Fatal(err)
 	}
 	if err := migrations.Run(ctx, db, cfg.Driver); err != nil {
@@ -122,7 +122,7 @@ WHERE n.nspname = current_schema() AND c.relname = $1`, name).Scan(&oid, &valid)
 	if _, err := migrations.BuildBackgroundIndexes(ctx, db, cfg.Driver); !errors.Is(err, migrations.ErrIndexBuildBusy) {
 		t.Fatalf("second replica during a build = %v, want ErrIndexBuildBusy", err)
 	}
-	time.Sleep(300 * time.Millisecond)
+	time.Sleep(1200 * time.Millisecond) // past every limit above
 	if !creating() {
 		t.Fatal("the build gave up on the upload")
 	}

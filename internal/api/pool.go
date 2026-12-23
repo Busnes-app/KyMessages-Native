@@ -226,7 +226,7 @@ func (s *Server) storeHeldPoolGrants(ctx context.Context, tenantID string) error
 		for i, g := range batch {
 			grants[i] = g.PoolGrant
 		}
-		busy, err := s.store.Chat().SetPoolGrants(ctx, grants)
+		_, busy, err := s.store.Chat().SetPoolGrants(ctx, grants)
 		if err != nil {
 			failed = append(failed, err)
 			continue
@@ -272,7 +272,7 @@ func (s *Server) finishPoolReport(ctx context.Context, leases []store.Lease) {
 }
 
 // poolRun counts one periodic run for its log line: every due org is stored, skipped (one of the
-// three reasons) or failed.
+// three reasons) or failed. An org whose answer was no longer current when it arrived counts as failed.
 type poolRun struct {
 	due, stored                     int
 	held                            int // its last grant is not stored yet
@@ -443,13 +443,12 @@ func (s *Server) reportPoolBatch(ctx context.Context, batch []store.PoolUsage, w
 			ungranted = append(ungranted, n)
 		}
 	}
-	busy, err := chat.SetPoolGrants(ctx, grants)
+	stored, busy, err := chat.SetPoolGrants(ctx, grants)
 	if err != nil {
 		s.poolHeld.keep(grants, holder) // storing one again changes nothing
 		blocked = append(blocked, err)
-	} else {
-		run.stored += len(grants) - len(busy)
 	}
+	run.stored += stored
 	if len(busy) > 0 {
 		s.poolHeld.keep(slices.DeleteFunc(grants, func(g store.PoolGrant) bool { return !slices.Contains(busy, g.TenantID) }), holder)
 		skip(&run.held, len(busy))

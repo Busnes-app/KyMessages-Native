@@ -92,6 +92,9 @@ func TestPoolRunLogsOneLineOfCounts(t *testing.T) {
 	pool.mu.Lock()
 	pool.staleOrg = ""
 	pool.mu.Unlock()
+	pool.beforeReply = func(int64) { _ = st.Chat().RaisePoolSeq(ctx, stale, 2000) }
+	want("reconciled again during the report", refresh(), ": due=1 stored=0 skipped=0 (held=0 leased=0 unnumbered=0) failed=1"+times)
+	pool.beforeReply = nil
 	want("reconciled", refresh(), ": due=1 stored=1 skipped=0 (held=0 leased=0 unnumbered=0) failed=0"+times)
 	want("nothing due", refresh())
 }
