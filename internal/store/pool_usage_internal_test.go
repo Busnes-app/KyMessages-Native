@@ -15,7 +15,7 @@ func TestPoolUsageIsReadFromTheIndexes(t *testing.T) {
 	s := openRevokeTestStore(t)
 	c := s.Chat().(*chatStore)
 	built, err := s.BuildBackgroundIndexes(ctx)
-	if err != nil || (s.driver == "postgres") != (len(built) == 2) {
+	if err != nil || len(built) != 2 {
 		t.Fatalf("built %v, %v", built, err)
 	}
 	explain := "EXPLAIN QUERY PLAN "

@@ -12,11 +12,12 @@ import (
 	"github.com/Busnes-app/ky_server_base/internal/testdb"
 )
 
-var poolUsageIndexes = []string{"idx_attachments_tenant_size", "idx_retained_versions_tenant_size"}
+var backgroundIndexes = []string{"idx_attachments_tenant_size", "idx_retained_versions_tenant_size"}
 
-// On PostgreSQL no start waits for migration 89's indexes, writes go on while they are built, one
-// replica builds at a time, and a build that was cut off is found and done again.
-func TestPoolUsageIndexesAreBuiltAfterTheStart(t *testing.T) {
+// No start builds the background indexes or needs them. On PostgreSQL writes go on while they are
+// built, one replica builds at a time, a build that was cut off is found and done again, and the
+// pool gets no connection back with the build's settings or lock.
+func TestBackgroundIndexesAreBuiltAfterTheStart(t *testing.T) {
 	t.Parallel()
 	cfg := testdb.Config(t)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
@@ -30,10 +31,9 @@ func TestPoolUsageIndexesAreBuiltAfterTheStart(t *testing.T) {
 		if err := migrations.Run(ctx, db, cfg.Driver); err != nil {
 			t.Fatal(err)
 		}
-		for _, name := range poolUsageIndexes {
-			var n int
-			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?`, name).Scan(&n); err != nil || n != 1 {
-				t.Fatalf("%s: %d, %v", name, n, err)
+		for _, want := range [][]string{backgroundIndexes, nil} {
+			if built, err := migrations.BuildBackgroundIndexes(ctx, db, cfg.Driver); err != nil || !slices.Equal(built, want) {
+				t.Fatalf("built %v, %v, want %v", built, err, want)
 			}
 		}
 		return
@@ -55,7 +55,7 @@ func TestPoolUsageIndexesAreBuiltAfterTheStart(t *testing.T) {
 	if _, err := impatient.ExecContext(ctx, `SET lock_timeout = 20`); err != nil {
 		t.Fatal(err)
 	}
-	if err := migrations.RunThrough(ctx, db, cfg.Driver, 88); err != nil {
+	if err := migrations.Run(ctx, db, cfg.Driver); err != nil {
 		t.Fatal(err)
 	}
 	// index returns an index's identity (0: absent) and whether it is complete.
@@ -98,7 +98,7 @@ WHERE n.nspname = current_schema() AND c.relname = $1`, name).Scan(&oid, &valid)
 	upload := write()
 	defer func() { _ = upload.Rollback() }()
 	start("during an upload")
-	if oid, _ := index(poolUsageIndexes[0]); oid != 0 {
+	if oid, _ := index(backgroundIndexes[0]); oid != 0 {
 		t.Fatal("the start built the index")
 	}
 
@@ -106,7 +106,7 @@ WHERE n.nspname = current_schema() AND c.relname = $1`, name).Scan(&oid, &valid)
 	defer stop()
 	stopped := make(chan error, 1)
 	go func() {
-		_, err := migrations.BuildPostgresBackgroundIndexes(bctx, impatient)
+		_, err := migrations.BuildBackgroundIndexes(bctx, impatient, cfg.Driver)
 		stopped <- err
 	}()
 	var building int64
@@ -115,11 +115,11 @@ WHERE n.nspname = current_schema() AND c.relname = $1`, name).Scan(&oid, &valid)
 			t.Fatal("the build did not begin")
 		}
 		time.Sleep(10 * time.Millisecond)
-		building, _ = index(poolUsageIndexes[0])
+		building, _ = index(backgroundIndexes[0])
 	}
 	start("during a build")
 	_ = write().Rollback()
-	if _, err := migrations.BuildPostgresBackgroundIndexes(ctx, db); !errors.Is(err, migrations.ErrIndexBuildBusy) {
+	if _, err := migrations.BuildBackgroundIndexes(ctx, db, cfg.Driver); !errors.Is(err, migrations.ErrIndexBuildBusy) {
 		t.Fatalf("second replica during a build = %v, want ErrIndexBuildBusy", err)
 	}
 	time.Sleep(300 * time.Millisecond)
@@ -134,27 +134,44 @@ WHERE n.nspname = current_schema() AND c.relname = $1`, name).Scan(&oid, &valid)
 	for creating() { // until PostgreSQL has ended its session
 		time.Sleep(10 * time.Millisecond)
 	}
-	if oid, valid := index(poolUsageIndexes[0]); oid != building || valid {
+	if oid, valid := index(backgroundIndexes[0]); oid != building || valid {
 		t.Fatalf("after the replica stopped: index %d valid=%v, want the half-built %d", oid, valid, building)
 	}
 	_ = upload.Rollback()
-	var built []string
-	for {
-		built, err = migrations.BuildPostgresBackgroundIndexes(ctx, db)
-		if !errors.Is(err, migrations.ErrIndexBuildBusy) { // until PostgreSQL ended the stopped replica's session
-			break
+	build := func(db *sql.DB) (built []string) { // once PostgreSQL has ended the last builder's session
+		t.Helper()
+		for {
+			built, err := migrations.BuildBackgroundIndexes(ctx, db, cfg.Driver)
+			if err == nil {
+				return built
+			}
+			if !errors.Is(err, migrations.ErrIndexBuildBusy) {
+				t.Fatal(err)
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
-	if err != nil || !slices.Equal(built, poolUsageIndexes) {
-		t.Fatalf("next build = %v, %v, want both", built, err)
+	if built := build(db); !slices.Equal(built, backgroundIndexes) {
+		t.Fatalf("next build = %v, want both", built)
 	}
-	for _, name := range poolUsageIndexes {
+	for _, name := range backgroundIndexes {
 		if _, valid := index(name); !valid {
 			t.Fatalf("%s is not complete", name)
 		}
 	}
-	if built, err := migrations.BuildPostgresBackgroundIndexes(ctx, db); err != nil || len(built) != 0 {
-		t.Fatalf("build with nothing to do = %v, %v", built, err)
+
+	session := func() (pid int) {
+		t.Helper()
+		if err := impatient.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+			t.Fatal(err)
+		}
+		return pid
+	}
+	before := session()
+	if built := build(impatient); len(built) != 0 {
+		t.Fatalf("build with nothing to do = %v", built)
+	}
+	if session() == before {
+		t.Fatal("the pool got the build's connection back")
 	}
 }

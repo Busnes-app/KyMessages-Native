@@ -262,7 +262,7 @@ func runServerWithConfig(cfg *config.Config, stop chan os.Signal, onReady func(a
 		if b, ok := st.(interface {
 			BuildBackgroundIndexes(context.Context) ([]string, error)
 		}); ok {
-			go indexLoop(ctx, b.BuildBackgroundIndexes, indexRetryEvery, indexesDone)
+			go indexLoop(ctx, b.BuildBackgroundIndexes, indexesDone)
 		} else {
 			close(indexesDone)
 		}

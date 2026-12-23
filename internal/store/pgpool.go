@@ -123,13 +123,10 @@ func connectTimeoutZeroChosen(dsn string) bool {
 	return err == nil && cfg.ConnectTimeout == 0
 }
 
-// BuildBackgroundIndexes builds the PostgreSQL indexes a start does not wait for
-// (migrations.BuildPostgresBackgroundIndexes); nothing on SQLite, whose migrations build them.
+// BuildBackgroundIndexes builds the indexes a start does not wait for
+// (migrations.BuildBackgroundIndexes).
 func (s *SQLStore) BuildBackgroundIndexes(ctx context.Context) (built []string, err error) {
-	if s.driver != "postgres" {
-		return nil, nil
-	}
-	return migrations.BuildPostgresBackgroundIndexes(ctx, s.db)
+	return migrations.BuildBackgroundIndexes(ctx, s.db, s.driver)
 }
 
 // PoolStats is the PostgreSQL connection pool's counters (database/sql); ok is false on SQLite,

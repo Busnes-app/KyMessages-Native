@@ -202,14 +202,18 @@ func leasedLoop(ctx context.Context, job string, every time.Duration, gate jobGa
 	}
 }
 
-// indexRetryEvery is how long a replica waits before it looks at the background indexes again,
-// after a failed build or while another replica builds them.
-const indexRetryEvery = time.Minute
+// A replica looks at the background indexes again after indexRetryEvery while another one builds
+// them. After a failed build, which reads the whole table, it doubles the wait up to indexRetryMax.
+const (
+	indexRetryEvery = time.Minute
+	indexRetryMax   = time.Hour
+)
 
-// indexLoop builds the indexes no start waits for (PostgreSQL; store.BuildBackgroundIndexes),
-// tries again until they are all there, and ends. Every replica runs it: one builds at a time.
-func indexLoop(ctx context.Context, build func(context.Context) ([]string, error), every time.Duration, done chan<- struct{}) {
+// indexLoop builds the indexes no start waits for (store.BuildBackgroundIndexes), tries again
+// until they are all there, and ends. Every replica runs it: one builds at a time.
+func indexLoop(ctx context.Context, build func(context.Context) ([]string, error), done chan<- struct{}) {
 	defer close(done)
+	retry := indexRetryEvery
 	for {
 		start := time.Now()
 		built, err := build(ctx)
@@ -219,13 +223,15 @@ func indexLoop(ctx context.Context, build func(context.Context) ([]string, error
 		if err == nil || ctx.Err() != nil {
 			return
 		}
+		wait := indexRetryEvery
 		if !errors.Is(err, migrations.ErrIndexBuildBusy) {
-			log.Printf("[DB] index build failed (retrying; everything works without it, more slowly): %v", err)
+			wait, retry = retry, min(2*retry, indexRetryMax)
+			log.Printf("[DB] index build failed (next try in %s; everything works without it, more slowly): %v", wait, err)
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(every):
+		case <-time.After(wait):
 		}
 	}
 }
