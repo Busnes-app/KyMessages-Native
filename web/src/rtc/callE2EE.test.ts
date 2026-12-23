@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CallKey } from '../crypto/engine';
 import { CallFrames, CallKeys, type CallCrypto } from './callE2EE';
 import { FrameCipher, frameKey } from './frameCrypto';
@@ -700,42 +700,65 @@ describe('CallFrames', () => {
 
   // Chromium has no generateKeyFrame in the worker, and none at all for encoded streams: without
   // this every picture stands still for 3 s after a key change.
-  it.each(['worker', 'encoded streams'])('asks video senders for a key frame with a new send key and when told to (%s)', async (path) => {
-    vi.stubGlobal('RTCRtpReceiver', class {});
-    if (path === 'worker') {
-      vi.stubGlobal('RTCRtpScriptTransform', class {});
-      vi.stubGlobal('Worker', class { postMessage() {} terminate() {} });
-    } else {
-      vi.stubGlobal('RTCRtpSender', class { createEncodedStreams() {} });
-    }
-    try {
-      const asked: string[] = [];
-      const end = (name: string) => ({
-        track: { kind: name, readyState: 'live' },
-        createEncodedStreams: () => ({ readable: new ReadableStream(), writable: new WritableStream() }),
-        getParameters: () => ({ encodings: [{}, {}] }),
-        setParameters: (_: unknown, o: unknown) => {
-          asked.push(`${name} ${JSON.stringify(o)}`);
-          return Promise.reject(new Error('not now')); // never the call's problem
-        },
-      });
-      const pc = {
-        connectionState: 'connected',
-        getTransceivers: () => ['audio', 'video'].map((kind) => ({ direction: 'sendrecv', sender: end(kind), receiver: end(kind) })),
-      };
+  describe.each(['worker', 'encoded streams'])('key frames asked from the page (%s)', (path) => {
+    beforeEach(() => {
+      vi.stubGlobal('RTCRtpReceiver', class {});
+      if (path === 'worker') {
+        vi.stubGlobal('RTCRtpScriptTransform', class {});
+        vi.stubGlobal('Worker', class { postMessage() {} terminate() {} });
+      } else {
+        vi.stubGlobal('RTCRtpSender', class { createEncodedStreams() {} });
+      }
+    });
+    afterEach(() => vi.unstubAllGlobals());
+
+    /** Frames of one link per name, whose senders answer setParameters as given. */
+    const linked = (names: string[], setParameters: (name: string, o: { encodingOptions: { keyFrame: boolean }[] }) => unknown) => {
       const frames = new CallFrames();
-      frames.guard(pc as unknown as RTCPeerConnection, 'p_bob');
-      const video = 'video {"encodingOptions":[{"keyFrame":true},{"keyFrame":true}]}';
-      await frames.setSendKey(1, new Uint8Array(32).fill(1));
-      expect(asked).toEqual([video]);
-      frames.keyframe();
-      expect(asked).toEqual([video, video]);
-      frames.forget(pc as unknown as RTCPeerConnection);
-      frames.keyframe();
-      expect(asked).toHaveLength(2);
-    } finally {
-      vi.unstubAllGlobals();
-    }
+      const pcs = names.map((peer) => {
+        const end = (kind: string) => ({
+          track: { kind, readyState: 'live' },
+          createEncodedStreams: () => ({ readable: new ReadableStream(), writable: new WritableStream() }),
+          getParameters: () => ({ encodings: [{}, {}] }),
+          setParameters: (_: unknown, o: { encodingOptions: { keyFrame: boolean }[] }) => setParameters(`${peer} ${kind}`, o),
+        });
+        const pc = {
+          connectionState: 'connected',
+          getTransceivers: () => ['audio', 'video'].map((kind) => ({ direction: 'sendrecv', sender: end(kind), receiver: end(kind) })),
+        } as unknown as RTCPeerConnection;
+        frames.guard(pc, peer);
+        return pc;
+      });
+      return { frames, pcs };
+    };
+    it('asks each video sender, until its connection is gone', () => {
+      const asked: string[] = [];
+      const { frames, pcs } = linked(['bob', 'carol'], (name, o) => {
+        asked.push(`${name} ${JSON.stringify(o)}`);
+        return Promise.reject(new Error('not now')); // never the call's problem
+      });
+      const each = ['bob', 'carol'].map((p) => `${p} video {"encodingOptions":[{"keyFrame":true},{"keyFrame":true}]}`);
+      frames.askSenders();
+      expect(asked).toEqual(each);
+      frames.forget(pcs[0]);
+      frames.askSenders();
+      expect(asked).toEqual([...each, each[1]]);
+    });
+
+    it('stops asking a browser that does not know the option', () => {
+      let calls = 0;
+      const { frames } = linked(['bob', 'carol'], () => { calls++; return Promise.resolve(); });
+      frames.askSenders();
+      frames.askSenders();
+      expect(calls).toBe(1);
+    });
+
+    it('goes on when the browser refuses the request at once', () => {
+      const asked: string[] = [];
+      const { frames } = linked(['bob', 'carol'], (name) => { asked.push(name); throw new TypeError('no'); });
+      expect(() => frames.askSenders()).not.toThrow();
+      expect(asked).toEqual(['bob video', 'carol video']);
+    });
   });
 
   // M10 (Daybreak DB-L1): two join rotations whose derivations finish out of order install the

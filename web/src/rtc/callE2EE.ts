@@ -49,6 +49,8 @@ export interface KeySink {
   dropPeer(peer: string): void;
   /** Asks the sender for a key frame now, where the platform can force one (web P2P only). */
   keyframe?(): void;
+  /** The same through the page's own video senders, once per key (Chromium has only this way). */
+  askSenders?(): void;
 }
 
 /**
@@ -98,6 +100,10 @@ export class KeyFanout implements KeySink {
 
   keyframe(): void {
     for (const s of this.sinks) s.keyframe?.();
+  }
+
+  askSenders(): void {
+    for (const s of this.sinks) s.askSenders?.();
   }
 }
 
@@ -168,10 +174,8 @@ export class CallFrames implements KeySink {
     this.post(m);
   }
 
-  /** Asks for a key frame too: peers that already have the key go on with it at once. */
-  async setSendKey(index: number, raw: Uint8Array): Promise<void> {
-    await this.install('', raw, (key) => ({ op: 'send', index, key }));
-    this.askKeyFrames();
+  setSendKey(index: number, raw: Uint8Array): Promise<void> {
+    return this.install('', raw, (key) => ({ op: 'send', index, key }));
   }
 
   /** Nothing is sent until the next setSendKey. */
@@ -187,20 +191,32 @@ export class CallFrames implements KeySink {
     this.cut(peer, { op: 'drop', peer });
   }
 
-  /** Asks every video sender for a key frame: in the worker, and here as Chromium takes it. */
+  /** The worker asks its video senders for a key frame, where the browser has a call for it. */
   keyframe(): void {
     if (this.worker) this.worker.postMessage({ op: 'keyframe' } satisfies WorkerMessage);
-    this.askKeyFrames();
   }
 
-  // Chromium's worker transformer has no generateKeyFrame, and encoded streams have no worker: its
-  // senders take the request with their parameters. Other browsers ignore the option.
-  private askKeyFrames(): void {
-    for (const { video } of this.links.values()) {
-      const p = video?.getParameters?.();
-      if (!video || !p?.encodings?.length) continue;
-      const set = video.setParameters as (p: RTCRtpSendParameters, o: { encodingOptions: { keyFrame: boolean }[] }) => Promise<void>;
-      void set.call(video, p, { encodingOptions: p.encodings.map(() => ({ keyFrame: true })) }).catch(() => undefined);
+  // Whether this browser knows the option: one that does reads it during the call. One that does
+  // not is asked once, which changes nothing there.
+  private keyFrameOption: boolean | undefined;
+
+  /** Asks each video sender itself: Chromium's worker transformer has no generateKeyFrame, and
+   * encoded streams have no worker; its senders take the request with their parameters. */
+  askSenders(): void {
+    for (const { video } of this.links.values()) if (video && this.keyFrameOption !== false) this.requestKeyFrame(video);
+  }
+
+  private requestKeyFrame(sender: RTCRtpSender): void {
+    try {
+      const p = sender.getParameters();
+      if (!p.encodings?.length) return;
+      let read = false;
+      const encodingOptions = p.encodings.map(() => ({ get keyFrame() { read = true; return true; } }));
+      const set = sender.setParameters as (p: RTCRtpSendParameters, o: object) => Promise<void> | undefined;
+      set.call(sender, p, { encodingOptions })?.catch(() => undefined);
+      this.keyFrameOption = read;
+    } catch {
+      // Refused: the receivers ask for a key frame themselves, a little later.
     }
   }
 
@@ -562,6 +578,9 @@ interface Rotation {
   keyframes: number;
   firstKeyframe: number;
   kfTimer?: ReturnType<typeof setTimeout>;
+  /** The one request to the page's senders is made (askSenders), or due at KF_DEADLINE. */
+  asked: boolean;
+  askTimer?: ReturnType<typeof setTimeout>;
 }
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -1125,6 +1144,7 @@ export class CallKeys {
     const rot = this.rot;
     if (!rot) return;
     clearTimeout(rot.kfTimer);
+    clearTimeout(rot.askTimer);
     for (const a of rot.acks.values()) clearTimeout(a.timer);
     rot.acks.clear();
   }
@@ -1165,7 +1185,7 @@ export class CallKeys {
     this.generation = next;
     const rot: Rotation = {
       generation: next, raw: crypto.getRandomValues(new Uint8Array(32)), open: true, ready: [],
-      switched: false, acks: new Map(), keyframes: 0, firstKeyframe: 0,
+      switched: false, acks: new Map(), keyframes: 0, firstKeyframe: 0, asked: false,
     };
     this.rot = rot;
     // Seal for every device in parallel; the batch closes when every first attempt has settled
@@ -1189,6 +1209,8 @@ export class CallKeys {
     // A key frame at the first valid ack, else at KF_DEADLINE (§1.4).
     if ([...rot.acks.values()].some((a) => a.state === 'ACKED')) this.keyframe(rot);
     else rot.kfTimer = setTimeout(() => this.keyframe(rot), this.limits.kfDeadline);
+    rot.askTimer = setTimeout(() => this.askSenders(rot, true), this.limits.kfDeadline);
+    this.askSenders(rot);
   }
 
   /**
@@ -1337,11 +1359,27 @@ export class CallKeys {
   }
 
   /**
+   * One request per key to the page's senders, however many people come and go: when every member
+   * in the call has the key or is given up on, at the latest KF_DEADLINE after the switch. A key
+   * frame before that is lost on whoever cannot open it yet, also a peer that has not named its
+   * device, and Chromium's encoded streams then stand still for 3 s.
+   */
+  private askSenders(rot: Rotation, due = false): void {
+    if (rot !== this.rot || this.closed || !rot.switched || rot.asked) return;
+    const done = (s?: AckState) => s === 'ACKED' || s === 'UNACKED' || s === 'FAILED';
+    if (!due && ![...this.members.keys()].every((p) => done(rot.acks.get(p)?.state))) return;
+    clearTimeout(rot.askTimer);
+    rot.asked = true;
+    this.frames.askSenders?.();
+  }
+
+  /**
    * The second and last: once every ack-capable device is final (ACKED, UNACKED or FAILED) and
    * at least one acked, if that is more than kfGap after the first. With no ack at all there is
    * exactly one, at the deadline.
    */
   private maybeSecondKeyframe(rot: Rotation): void {
+    this.askSenders(rot);
     if (rot !== this.rot || this.closed || rot.keyframes !== 1) return;
     const acks = [...rot.acks.values()];
     if (!acks.some((a) => a.state === 'ACKED') || acks.some((a) => a.state === 'SEALING' || a.state === 'SENT')) return;
