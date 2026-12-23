@@ -1,7 +1,7 @@
 // The signed-in user's encrypted-room device (crypto/engine.ts) wired to the real key server, and
 // the message-level helpers the chat client uses: messages are sealed before they are posted and
 // opened as they arrive, so the rest of the app only ever sees decrypted text in `body`.
-import { adminFetch, errorMessage } from '../api';
+import { adminFetch, errorMessage, secureFetch } from '../api';
 import { arr, bool, obj, str } from '../dto';
 import { keepStorage } from '../persist';
 import type { CallCrypto } from '../rtc/callE2EE';
@@ -24,8 +24,45 @@ export class KeyServerError extends Error {
 /** The key server could not be reached (status 0), is rate limiting (429) or failed (5xx):
  * availability, so the work is kept and retried. */
 export class KeyServerUnavailable extends Transient {
-  constructor(readonly status: number, message: string) {
+  constructor(readonly status: number, message: string, retryAfter?: string | null) {
     super(message);
+    if (Number(retryAfter) > 0) this.retryAfterMs = Number(retryAfter) * 1000;
+  }
+}
+
+/** How long the key server may be silent before a request is given up. */
+export const KEY_SILENCE_MS = 60_000;
+
+/**
+ * One request, read to its end. Most hold the user's encryption lock, which all their tabs share,
+ * so one the server never answers must end: after KEY_SILENCE_MS without a byte, besides the time
+ * its body takes to leave at 16 KiB/s. A slow answer that keeps coming is never cut. Whether the
+ * server took a request that was cut is unknown, exactly as when the connection drops.
+ */
+async function answered(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
+  const silent = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const allow = (ms: number) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => silent.abort(), ms);
+  };
+  allow(KEY_SILENCE_MS + (typeof init.body === 'string' ? init.body.length / 16 : 0));
+  try {
+    const res = await secureFetch(input, { ...init, signal: both(silent.signal, init.signal ?? undefined) });
+    const body = res.body?.getReader();
+    const text = new TextDecoder();
+    let read = '';
+    while (body) {
+      allow(KEY_SILENCE_MS);
+      const { done, value } = await body.read();
+      if (done) break;
+      read += text.decode(value, { stream: true });
+    }
+    return new Response(read || null, res);
+  } catch (e) {
+    throw silent.signal.aborted && !init.signal?.aborted ? new KeyServerUnavailable(0, 'The key server did not answer in time') : e;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -40,10 +77,10 @@ async function call(path: string, method: string, body?: unknown, signal?: Abort
       credentials: 'same-origin',
       headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
-    });
+    }, answered);
   } catch (e) {
     // An abort keeps its meaning; anything else fetch throws is the network.
-    if (signal?.aborted || (e instanceof DOMException && e.name === 'AbortError')) throw e;
+    if (e instanceof KeyServerUnavailable || signal?.aborted || (e instanceof DOMException && e.name === 'AbortError')) throw e;
     throw new KeyServerUnavailable(0, 'The key server could not be reached');
   }
   if (res.status === 409) {
@@ -51,7 +88,7 @@ async function call(path: string, method: string, body?: unknown, signal?: Abort
     const retry = typeof o === 'object' && o !== null && typeof (o as { retry_in_ms?: unknown }).retry_in_ms === 'number' ? (o as { retry_in_ms: number }).retry_in_ms : undefined;
     throw new Conflict(await errorMessage(res, 'The encryption identity changed'), retry);
   }
-  if (res.status === 429 || res.status >= 500) throw new KeyServerUnavailable(res.status, await errorMessage(res, 'The key server is unavailable'));
+  if (res.status === 429 || res.status >= 500) throw new KeyServerUnavailable(res.status, await errorMessage(res, 'The key server is unavailable'), res.headers.get('Retry-After'));
   if (!res.ok) throw new KeyServerError(res.status, await errorMessage(res, 'Encryption request failed'));
   return res.status === 204 ? null : res.json();
 }
@@ -101,6 +138,7 @@ const pairingPath = (id: string) => `/api/v1/keys/pairings/${encodeURIComponent(
 const both = (a: AbortSignal, b?: AbortSignal) => (b ? AbortSignal.any([a, b]) : a);
 
 const keyServer = (signal: AbortSignal): KeyServer => ({
+  within: (also) => keyServer(both(signal, also)),
   async upload(req) {
     const o = obj(await call('/api/v1/keys/upload', 'POST', req, signal));
     // Only an explicit false asks for a new fallback key.
@@ -787,6 +825,8 @@ export const changedMembers = (roomId: string): Promise<string[]> => withEngine(
 // --- Messages not confirmed yet (crypto/unsent.ts) ---
 
 export const saveUnsent = (m: UnsentMessage): Promise<void> => withEngine((e) => e.unsent.save(m));
+/** Records who a kept message is for (UnsentMessages.meantFor). */
+export const recordMembers = (m: UnsentMessage, members: string[]): Promise<void> => withEngine((e) => e.unsent.meantFor(m, members));
 export const refuseUnsent = (key: string, error: string): Promise<void> => withEngine((e) => e.unsent.refuse(key, error));
 export const dropUnsent = (key: string): Promise<void> => withEngine((e) => e.unsent.drop(key));
 /** The same value for as long as this user stays signed in here, across restarts of their device. */
@@ -936,8 +976,8 @@ export const MAX_MESSAGE_BYTES = 16 << 10;
 // envelope's fields stays under the server's 48 KiB envelope limit (maxEnvelopeLen).
 export const MAX_INNER_BYTES = 32 << 10;
 
-/** Encrypts a room message into an e2ee_room_v1 envelope; unsent is the kept copy of the send it is for. */
-export async function sealRoomMessage(roomId: string, inner: Omit<RoomInner, 'room_id'>, unsent?: UnsentMessage): Promise<string> {
+/** Encrypts a room message into an e2ee_room_v1 envelope; unsent is the send it is for. */
+export async function sealRoomMessage(roomId: string, inner: Omit<RoomInner, 'room_id'>, unsent?: UnsentMessage, signal?: AbortSignal): Promise<string> {
   const bytes = (s: string) => new TextEncoder().encode(s).length;
   // The server takes envelopes up to 48 KiB. JSON escaping can grow text sixfold (control
   // characters), so the sealed JSON is bounded too, before a ratchet index is spent on it.
@@ -947,7 +987,7 @@ export async function sealRoomMessage(roomId: string, inner: Omit<RoomInner, 'ro
       ? 'Too much to send in one message: send fewer files, shorter file names or less text.'
       : 'Message is too long (16 KiB at most)');
   }
-  return withEngine((e) => e.encrypt(roomId, inner, unsent));
+  return withEngine((e) => e.encrypt(roomId, inner, unsent, signal));
 }
 
 /**

@@ -3,7 +3,7 @@ import { orgRetryMs } from '../orgActive';
 import { arr, bool, count, obj, opt, str } from '../dto';
 import { sealedIds, type FileDescriptor, type Provenance } from '../crypto/attachments';
 import type { UnsentMessage } from '../crypto/unsent';
-import { deviceSession, openMessage, openMessages, readUnsent, sealRoomMessage } from './e2ee';
+import { deviceSession, openMessage, openMessages, recordMembers, sealRoomMessage } from './e2ee';
 import { sealInOrder } from './unsentSends';
 import type { MessageState } from './searchIndex';
 import {
@@ -268,13 +268,18 @@ export async function sendMessage(params: {
   // name travel sealed. The server keeps reply_to_id and the attachment IDs as pointers. `files`
   // is always present, even empty: the message vouches for every file it has. `ref` (the
   // idempotency key, the same on a retry) is the ID its edits name.
-  const envelope = await sealInOrder(params.roomId, params.unsent, (unsent) => sealRoomMessage(params.roomId, {
-    type: params.replyToId ? 'reply' : files.length > 0 ? 'attachment' : 'text',
-    body: params.body,
-    ...(params.replyToId ? { reply_to_id: params.replyToId } : {}),
-    ref: params.idempotencyKey,
-    files,
-  }, unsent), readUnsent, deviceSession, params.signal);
+  const envelope = await sealInOrder(params.roomId, params.unsent, {
+    seal: (unsent, signal) => sealRoomMessage(params.roomId, {
+      type: params.replyToId ? 'reply' : files.length > 0 ? 'attachment' : 'text',
+      body: params.body,
+      ...(params.replyToId ? { reply_to_id: params.replyToId } : {}),
+      ref: params.idempotencyKey,
+      files,
+    }, unsent, signal),
+    members: async () => (await fetchRoomDetail(params.roomId)).members.map((m) => m.user_id),
+    record: recordMembers,
+    session: deviceSession,
+  }, params.signal);
   params.signal?.throwIfAborted();
   const data = obj(
     await apiJSON(

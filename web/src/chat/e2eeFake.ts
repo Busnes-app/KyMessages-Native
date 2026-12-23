@@ -2,7 +2,7 @@
 // base64-encodes the inner JSON under a session name, and a message opens once its session's key
 // has "arrived". Use with vi.mock('../chat/e2ee', () => import('../chat/e2eeFake')).
 import { expectOriginal, messageFiles, needsOriginal, type OpenedEnvelope } from '../crypto/attachments';
-import type { RoomInner } from '../crypto/engine';
+import { NoRecipient, type RoomInner } from '../crypto/engine';
 import { Transient } from '../crypto/records';
 import { AddedSince, type UnsentMessage } from '../crypto/unsent';
 import type { ChatMessage } from './types';
@@ -61,6 +61,7 @@ export function resetFakeE2EE(): void {
   fakePending = { pending: false, exhausted: false };
   fakeUnsent.kept.clear();
   fakeUnsent.full = false;
+  fakeUnsent.noRecipient = undefined;
   fakeUnsent.delay = 0;
   fakeUnsent.changed = [];
   fakeUnsent.lists = 0;
@@ -110,6 +111,7 @@ export async function sealRoomMessage(roomId: string, inner: Omit<RoomInner, 'ro
   }
   const added = unsent?.members && fakeUnsent.members.find((id) => !unsent.members!.includes(id));
   if (added) throw new AddedSince(added);
+  if (unsent && fakeUnsent.noRecipient) throw new NoRecipient(...fakeUnsent.noRecipient);
   const kept = unsent && fakeUnsent.kept.get(unsent.key);
   if (kept && !kept.members) fakeUnsent.kept.set(kept.key, { ...kept, members: [...fakeUnsent.members] });
   return fakeEnvelope({ ...inner, room_id: roomId });
@@ -146,10 +148,11 @@ function openNow(m: ChatMessage): ChatMessage {
 
 // Survives an unmount, as the browser's store survives a reload. fakeUnsent.full refuses new ones, delay (ms) holds the
 // list back, lists counts its reads, failReads fails the next ones, sealing holds a seal back,
-// busy fails that many seals as a 429 from the key server does, session changes at a sign-out, and members are the room's.
+// busy fails that many seals as a 429 from the key server does, session changes at a sign-out, members are the room's and
+// noRecipient says why none of the others gets the key.
 export const fakeUnsent = {
   kept: new Map<string, UnsentMessage>(), full: false, changed: [] as string[], delay: 0, lists: 0, failReads: 0,
-  sealing: undefined as Promise<void> | undefined, members: ['u_alice'], busy: 0, session: 1,
+  sealing: undefined as Promise<void> | undefined, members: ['u_alice'], busy: 0, session: 1, noRecipient: undefined as ConstructorParameters<typeof NoRecipient> | undefined,
 };
 const readable = () => {
   if (fakeUnsent.failReads > 0) {
@@ -160,6 +163,10 @@ const readable = () => {
 export const saveUnsent = async (m: UnsentMessage) => {
   if (fakeUnsent.full) throw new Error('Too many unsent messages');
   fakeUnsent.kept.set(m.key, m);
+};
+export const recordMembers = async (m: UnsentMessage, members: string[]) => {
+  const old = fakeUnsent.kept.get(m.key);
+  if (old) fakeUnsent.kept.set(m.key, { ...old, members });
 };
 export const refuseUnsent = async (key: string, error: string) => {
   const m = fakeUnsent.kept.get(key);

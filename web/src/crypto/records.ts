@@ -30,7 +30,10 @@ export const backupQueueKey = (inbound: string) => `bq:${inbound}`;
 export const backupRefusedKey = (inbound: string) => `bqf:${inbound}`;
 
 /** A failure worth retrying later (the network, the server), as opposed to bad data. */
-export class Transient extends Error {}
+export class Transient extends Error {
+  /** When the server said to ask again, if it did. */
+  retryAfterMs?: number;
+}
 
 /** The identity this device holds is no longer the one the server publishes (a reset or
  * restore elsewhere): a verdict, not unavailability; the device must be verified again. */
