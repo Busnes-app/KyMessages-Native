@@ -261,6 +261,9 @@ func TestRetainedVersionIsErasedAndPurged(t *testing.T) {
 	if _, err := s.Chat().ApplyTenantLifecycle(ctx, retainedOrg, TenantStatusDeleted, 1); err != nil {
 		t.Fatal(err)
 	}
+	if err := s.Chat().CompleteTenantRevocation(ctx, retainedOrg, true); err != nil { // its sessions have ended
+		t.Fatal(err)
+	}
 	if err := s.Chat().PurgeTenantRows(ctx, retainedOrg); err != nil {
 		t.Fatal(err)
 	}

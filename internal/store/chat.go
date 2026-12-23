@@ -335,7 +335,8 @@ func (c *chatStore) OrgIDs(ctx context.Context) ([]string, error) {
 
 // ApplyTenantLifecycle sets an org's status from a KyIdentity lifecycle event carrying the org's
 // revision. Only a revision above the last applied one changes status, so a delayed event never
-// undoes a newer one; deletion applies whatever its revision and is never undone. It reports
+// undoes a newer one; deletion applies whatever its revision and is never undone. A deletion also
+// records that the org's sessions still have to end, and its purge waits for that. It reports
 // whether the status changed.
 func (c *chatStore) ApplyTenantLifecycle(ctx context.Context, tenantID, status string, revision int64) (bool, error) {
 	var q string
@@ -357,12 +358,25 @@ func (c *chatStore) ApplyTenantLifecycle(ctx context.Context, tenantID, status s
 	default:
 		return false, fmt.Errorf("invalid tenant status %q", status)
 	}
-	res, err := c.store.db.ExecContext(ctx, c.store.rebind(q), args...)
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, c.store.rebind(q), args...)
 	if err != nil {
 		return false, err
 	}
 	n, err := res.RowsAffected()
-	return n == 1, err
+	if err != nil {
+		return false, err
+	}
+	if n == 1 && status == TenantStatusDeleted {
+		if _, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO tenant_pending_revocations (tenant_id) VALUES (?) ON CONFLICT (tenant_id) DO NOTHING`), strings.TrimSpace(tenantID)); err != nil {
+			return false, err
+		}
+	}
+	return n == 1, tx.Commit()
 }
 
 // ---------------------------------------------------------------------

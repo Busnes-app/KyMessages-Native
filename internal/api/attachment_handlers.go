@@ -812,7 +812,8 @@ const purgeRetryEvery = 15 * time.Minute
 
 // PurgeDeletedOrgs deletes the data of every due deleted org not purged yet (multi mode), one org
 // at a time; held re-checks the job's lease before each step, and a lost renewal ends that org's
-// attempt, so two replicas never purge the same org. Per org (purgeTenant): its rows, then, once
+// attempt, so two replicas never purge the same org. Per org (purgeTenant): a first run that only has its
+// sessions ended (StartTenantPurge), then its rows, then, once
 // uploads begun before the deletion have settled, its whole prefix (orphans and late uploads
 // included) on every attempt, then, once that prefix is confirmed empty and every queued blob
 // delete of the org has finished on its own, its SFU cleanup and MarkTenantPurged, which
@@ -869,12 +870,21 @@ func (s *Server) PurgeDeletedOrgs(ctx context.Context, held func() bool) error {
 // confirmation. MarkTenantPurged re-checks the queue in its own transaction.
 func (s *Server) purgeTenant(ctx context.Context, id string, held func() bool) (time.Duration, string, error) {
 	chat := s.store.Chat()
+	now := time.Now()
+	// The first run goes no further: the org's sessions have to end first (ErrRevocationPending).
+	started, err := chat.StartTenantPurge(ctx, id, now)
+	if err != nil {
+		return 0, "", err
+	}
 	for {
 		if !held() {
 			return 0, "", nil
 		}
 		refs, err := chat.PurgeAttachmentBatch(ctx, id, 200)
-		if err != nil {
+		if errors.Is(err, store.ErrRevocationPending) {
+			awaitRevocation(id, now.Sub(started))
+			return 0, "", nil
+		} else if err != nil {
 			return 0, "", err
 		}
 		if len(refs) == 0 {
@@ -888,12 +898,10 @@ func (s *Server) purgeTenant(ctx context.Context, id string, held func() bool) (
 	if !held() {
 		return 0, "", nil
 	}
-	if err := chat.PurgeTenantRows(ctx, id); err != nil {
-		return 0, "", err
-	}
-	now := time.Now()
-	started, err := chat.StartTenantPurge(ctx, id, now)
-	if err != nil {
+	if err := chat.PurgeTenantRows(ctx, id); errors.Is(err, store.ErrRevocationPending) {
+		awaitRevocation(id, now.Sub(started))
+		return 0, "", nil
+	} else if err != nil {
 		return 0, "", err
 	}
 	settle := uploadSettle
@@ -952,6 +960,18 @@ func (s *Server) purgeTenant(ctx context.Context, id string, held func() bool) (
 		return 0, "", err
 	}
 	return 0, "", nil
+}
+
+// revocationAlertAfter is how long a deleted org may wait for its sessions to end before each purge
+// run names it in the log. Every tenancy sync (10 s) retries that.
+const revocationAlertAfter = time.Hour
+
+// awaitRevocation reports an org whose sessions have not all been ended age after its purge's
+// first run: the purge is left to the next run.
+func awaitRevocation(id string, age time.Duration) {
+	if age >= revocationAlertAfter {
+		log.Printf("[TENANCY] ALERT: deleted org %s has waited %s for its sessions to end; none of its data is purged before that", id, age.Round(time.Minute))
+	}
 }
 
 // SyncTenancy is the leased tenancy-sync job's tick: incremental, or the daily full read.

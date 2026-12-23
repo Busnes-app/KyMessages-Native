@@ -566,15 +566,18 @@ func (k *KyIdentityClient) finishPendingRevocations(ctx context.Context) error {
 	return k.revokePendingTenants(ctx, ids)
 }
 
+// revokePendingTenants sweeps each org and drops its pending row once the sweep succeeded. One org
+// that fails keeps its row and does not hold up the others.
 func (k *KyIdentityClient) revokePendingTenants(ctx context.Context, ids []string) error {
+	var failed []error
 	for _, id := range ids {
 		ended, err := k.revokeTenant(ctx, id)
-		if err != nil {
-			return err
+		if err == nil {
+			err = k.store.Chat().CompleteTenantRevocation(ctx, id, ended)
 		}
-		if err := k.store.Chat().CompleteTenantRevocation(ctx, id, ended); err != nil {
-			return err
+		if err != nil {
+			failed = append(failed, err)
 		}
 	}
-	return nil
+	return errors.Join(failed...)
 }
