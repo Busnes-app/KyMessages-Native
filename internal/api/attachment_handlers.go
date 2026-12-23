@@ -897,7 +897,7 @@ func (s *Server) purgeTenant(ctx context.Context, id string, held func() bool) (
 		return 0, "", err
 	}
 	settle := uploadSettle
-	if s.purgeSettle > 0 {
+	if s.purgeSettle != 0 {
 		settle = s.purgeSettle
 	}
 	if settled := started.Add(settle); now.Before(settled) {

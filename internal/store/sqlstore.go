@@ -412,11 +412,13 @@ func (u *userStore) updateProfile(ctx context.Context, user *User, revokeOnChang
 	defer tx.Rollback()
 	revoke := false
 	if revokeOnChange {
-		if revoke, err = u.privilegesChange(ctx, tx, user); errors.Is(err, sql.ErrNoRows) {
+		role, status, err := u.lockPrivileges(ctx, tx, user.ID)
+		if errors.Is(err, sql.ErrNoRows) {
 			return false, ErrNotFound
 		} else if err != nil {
 			return false, err
 		}
+		revoke = privilegesChange(role, status, user)
 	}
 	q := u.store.rebind(`UPDATE users SET username = ?, email = ?, display_name = ?, role = ?, status = ?, updated_at = ? WHERE id = ? AND NOT EXISTS (SELECT 1 FROM server_settings z WHERE z.key LIKE 'installer.user.%' AND 'usr_' || substr(z.key,16,24) = users.id)`)
 	res, err := tx.ExecContext(ctx, q, user.Username, user.Email, user.DisplayName, user.Role, user.Status, user.UpdatedAt, user.ID)
@@ -434,18 +436,23 @@ func (u *userStore) updateProfile(ctx context.Context, user *User, revokeOnChang
 	return revoke, tx.Commit()
 }
 
-// privilegesChange locks the user's row (before deleteGrants touches its sessions, the order
-// every writer uses) and reports whether writing user's role and status changes either. A
-// missing row is sql.ErrNoRows.
-func (u *userStore) privilegesChange(ctx context.Context, tx *sql.Tx, user *User) (bool, error) {
-	if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE users SET id = id WHERE id = ?`), user.ID); err != nil {
-		return false, err
+// lockPrivileges locks the user's row (before deleteGrants touches its sessions, the order every
+// writer uses) and returns its role and status. A missing row is sql.ErrNoRows.
+func (u *userStore) lockPrivileges(ctx context.Context, tx *sql.Tx, userID string) (role, status string, err error) {
+	if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE users SET id = id WHERE id = ?`), userID); err != nil {
+		return "", "", err
 	}
-	var role, status string
-	if err := tx.QueryRowContext(ctx, u.store.rebind(`SELECT role, status FROM users WHERE id = ?`), user.ID).Scan(&role, &status); err != nil {
-		return false, err
+	err = tx.QueryRowContext(ctx, u.store.rebind(`SELECT role, status FROM users WHERE id = ?`), userID).Scan(&role, &status)
+	return role, status, err
+}
+
+// privilegesChange reports whether writing user changes the stored role or status. Going back
+// from UserPaused to active is no change: the kept sessions work again.
+func privilegesChange(role, status string, user *User) bool {
+	if status == UserPaused && user.Status == "active" {
+		status = "active"
 	}
-	return role != user.Role || status != user.Status, nil
+	return role != user.Role || status != user.Status
 }
 
 // directoryWrite advances the subject's directory order and runs write in one transaction.
@@ -502,25 +509,32 @@ WHERE directory_sync_state.revision < excluded.revision OR excluded.revision = -
 // ApplyDirectoryProfile applies a directory profile event. When it changes the stored role or
 // status it deletes the user's grants (deleteGrants) in the same transaction as the profile, the
 // event ID and the revision, so a failure leaves the event unspent for redelivery instead of
-// spending it with the old sessions still valid. It reports whether the event applied and
-// whether it revoked; a duplicate or superseded event does neither.
+// spending it with the old sessions still valid. A profile that is UserPaused revokes nothing:
+// it ends what PauseUserGrants ends, and only an active person becomes it (directoryStatus: user
+// then holds the status that stayed). It reports whether the event applied and whether it
+// revoked; a duplicate or superseded event does neither.
 func (u *userStore) ApplyDirectoryProfile(ctx context.Context, user *User, ev DirectoryEvent) (applied, revoked bool, err error) {
 	applied, err = u.directoryWrite(ctx, user, ev, func(tx *sql.Tx) error {
 		revoked = false
 		if err := u.usernameTaken(ctx, tx, user.Username, user.ID); err != nil {
 			return err
 		}
-		change, err := u.privilegesChange(ctx, tx, user)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil // the account is gone; only the event is spent, as before
+		role, status, err := u.lockPrivileges(ctx, tx, user.ID)
+		if errors.Is(err, sql.ErrNoRows) || status == "deleted" {
+			return nil // the account is gone; only the event is spent
 		}
 		if err != nil {
 			return err
 		}
+		user.Status = directoryStatus(status, user.Status)
+		change := privilegesChange(role, status, user)
 		user.UpdatedAt = time.Now().UTC()
 		if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE users SET username = ?, email = ?, display_name = ?, role = ?, status = ?, updated_at = ? WHERE id = ?`),
 			user.Username, user.Email, user.DisplayName, user.Role, user.Status, user.UpdatedAt, user.ID); err != nil {
 			return uniqueError(err)
+		}
+		if user.Status == UserPaused {
+			return pauseGrants(ctx, u.store, tx, user.ID)
 		}
 		if change {
 			if err := deleteGrants(ctx, u.store, tx, user.ID); err != nil {
@@ -1395,20 +1409,27 @@ func (s *sessionStore) PauseUserGrants(ctx context.Context, userID string) error
 		return err
 	}
 	defer tx.Rollback()
-	// The delivery snapshot lets a ring_end still reach a ringing device: a send through the live
-	// target needs a serving org.
-	if err := s.store.finalizeSessionRingsTx(ctx, tx, true, `user_id = ?`, userID); err != nil {
+	if err := pauseGrants(ctx, s.store, tx, userID); err != nil {
 		return err
 	}
-	if err := queueCallSeatsTx(ctx, s.store, tx, `call_seats.user_id=?`, userID); err != nil {
+	return tx.Commit()
+}
+
+func pauseGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string) error {
+	// The delivery snapshot lets a ring_end still reach a ringing device: a send through the live
+	// target needs an active person in a serving org.
+	if err := st.finalizeSessionRingsTx(ctx, tx, true, `user_id = ?`, userID); err != nil {
+		return err
+	}
+	if err := queueCallSeatsTx(ctx, st, tx, `call_seats.user_id=?`, userID); err != nil {
 		return err
 	}
 	for _, table := range []string{"mfa_challenges", "device_pairings", "e2ee_pairings"} {
-		if _, err := tx.ExecContext(ctx, s.store.rebind("DELETE FROM "+table+" WHERE user_id = ?"), userID); err != nil {
+		if _, err := tx.ExecContext(ctx, st.rebind("DELETE FROM "+table+" WHERE user_id = ?"), userID); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 func deleteGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string) error {

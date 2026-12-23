@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"log"
 	"mime"
 	"net/http"
 	"time"
@@ -25,6 +26,24 @@ func (s *Server) refreshOrgStatus(ctx context.Context, orgID string) error {
 	ctx, cancel := context.WithTimeout(ctx, orgStatusReadTimeout)
 	defer cancel()
 	return s.orgStatus.do(ctx, orgStatusReadTimeout, func(ctx context.Context) error { return s.SyncTenancy(ctx, false) })
+}
+
+// refusedMeanwhile reports whether the person's requests are refused although their sessions stay:
+// the org is not active by KyIdentity's current list, or the person is not (single mode has no org).
+func (s *Server) refusedMeanwhile(ctx context.Context, userID, orgID string) (bool, error) {
+	if s.config.Tenancy.IsMultiTenant() {
+		if err := s.refreshOrgStatus(ctx, orgID); err != nil {
+			return false, err
+		}
+		if active, err := tenantActive(ctx, s.store, orgID); err != nil || !active {
+			return !active, err
+		}
+	}
+	user, err := s.store.Users().GetUserByID(ctx, userID)
+	if err != nil {
+		return false, err
+	}
+	return user.Status != "active", nil
 }
 
 // A client gets 429 for its invalid tokens after logoutFailLimit of them within logoutFailWindow.
@@ -99,32 +118,45 @@ func (s *Server) handleKyIdentityLogout(w http.ResponseWriter, r *http.Request) 
 		s.writeError(w, 400, "Invalid logout token")
 		return
 	}
-	if claims.Reason == sso.LogoutOrgNotActive && s.config.Tenancy.IsMultiTenant() {
-		// Nobody signed out: the sessions stay, refused while the org is not active. A delivery
-		// that comes after the org was resumed finds it active and changes nothing. The subject must
-		// belong to the token's org, as for a sign-out; one unknown here has nothing to keep.
+	switch marker, before, err := claims.Marker(); {
+	case err != nil:
+		s.writeError(w, 400, "Logout token refused")
+		return
+	case marker == sso.LogoutAgents:
+		s.endOwnerAgentTokens(w, r, claims, before)
+		return
+	case marker == sso.LogoutUnknownMarker: // never a logout of the person
+		s.writeJSON(w, 200, map[string]bool{"logged_out": false})
+		return
+	}
+	reason := claims.Reason
+	if reason == sso.LogoutOrgNotActive {
+		// Nobody signed out: the sessions stay, refused while the org is not active or the person is
+		// store.UserPaused. The subject must belong to the token's org, as for a sign-out.
 		userID, err := s.store.Sessions().SSOLogoutAccount(r.Context(), claims.Subject, claims.OrgID)
 		if errors.Is(err, store.ErrNotFound) {
 			s.writeError(w, 400, "Logout token refused")
 			return
 		}
+		refused := false
+		if err == nil && userID != "" {
+			refused, err = s.refusedMeanwhile(r.Context(), userID, claims.OrgID)
+		}
 		if err != nil {
 			s.writeError(w, 503, "Logout unavailable")
 			return
 		}
-		if userID == "" {
+		if refused {
 			s.writeJSON(w, 200, map[string]bool{"logged_out": false})
 			return
 		}
-		if err := s.refreshOrgStatus(r.Context(), claims.OrgID); err != nil {
-			s.writeError(w, 503, "Logout unavailable")
-			return
-		}
-		s.writeJSON(w, 200, map[string]bool{"logged_out": false})
-		return
+		// Nothing refuses the person yet: the directory update that pauses them may be late or lost.
+		// Until it comes only the end of the sessions does: as expired, so the apps keep their data. A
+		// person unknown here gets the fence that refuses a first sign-in already under way.
+		reason = sso.LogoutSignInAgain
 	}
 	apply, closeSockets := s.store.Sessions().ApplySSOLogout, s.chatHub.RevokeSession
-	if claims.Reason == sso.LogoutSignInAgain {
+	if reason == sso.LogoutSignInAgain {
 		apply, closeSockets = s.store.Sessions().ApplySSOSignInAgain, s.chatHub.ExpireSession
 	}
 	userID, hashes, err := apply(r.Context(), s.kyidentity.EffectiveIssuer(), claims.Subject, claims.OrgID, claims.SID, claims.JTI, claims.IssuedAt)
@@ -135,6 +167,11 @@ func (s *Server) handleKyIdentityLogout(w http.ResponseWriter, r *http.Request) 
 	if err != nil {
 		s.writeError(w, 503, "Logout unavailable")
 		return
+	}
+	if claims.Reason == sso.LogoutOrgNotActive && len(hashes) > 0 {
+		if err := s.calls.RemoveUser(r.Context(), userID); err != nil {
+			log.Printf("[CALL] SFU room retirement after a logout remains pending")
+		}
 	}
 	for _, hash := range hashes {
 		_ = closeSockets(r.Context(), userID, hash)

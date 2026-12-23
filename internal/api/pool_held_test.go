@@ -81,7 +81,7 @@ func (c failPoolChat) NextPoolReports(ctx context.Context, ids []string) ([]stor
 	return numbered, skipped, err
 }
 
-func (c failPoolChat) SetPoolGrants(ctx context.Context, grants []store.PoolGrant) ([]string, error) {
+func (c failPoolChat) SetPoolGrants(ctx context.Context, grants []store.PoolGrant) (int, []string, error) {
 	if c.s.seen != nil {
 		c.s.seen.mu.Lock()
 		hook := c.s.seen.onWrite
@@ -93,7 +93,7 @@ func (c failPoolChat) SetPoolGrants(ctx context.Context, grants []store.PoolGran
 		}
 	}
 	if c.s.fail.Load() {
-		return nil, errors.New("grant write failed")
+		return 0, nil, errors.New("grant write failed")
 	}
 	return c.ChatStore.SetPoolGrants(ctx, grants)
 }

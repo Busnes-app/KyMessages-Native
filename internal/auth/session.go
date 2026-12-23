@@ -34,7 +34,8 @@ func CookieName(base string, cfg config.SecurityConfig) string {
 
 var ErrPasswordChangeRequired = errors.New("password change required")
 
-// ErrOrgInactive refuses a credential whose org is suspended or otherwise not serving.
+// ErrOrgInactive refuses a credential whose org is suspended or otherwise not serving, or whose
+// person or bot owner is store.UserPaused.
 var ErrOrgInactive = errors.New("organization is suspended or inactive")
 
 // SignedOut reports whether an AuthenticateRequest error means no valid credential: none sent,
@@ -395,6 +396,9 @@ func (sm *SessionManager) authenticate(r *http.Request) (*store.User, *store.Ses
 		// A lookup that failed is no answer: revoking here would sign people out over an outage.
 		return nil, nil, ownershipErr
 	}
+	if user.Status == store.UserPaused {
+		return user, sess, ErrOrgInactive // the session is kept, as for an org below
+	}
 	if !allowed || user.Status != "active" {
 		// session_revoked makes clients delete local data, so it is answered only once the
 		// revocation record is written; a write that failed is the store's error, not a sign-out.
@@ -533,6 +537,9 @@ func (sm *SessionManager) authenticateAgent(ctx context.Context, rawToken string
 	owner, err := sm.store.Users().GetUserByID(ctx, agent.OwnerUserID)
 	if err != nil {
 		return nil, nil, err
+	}
+	if owner.Status == store.UserPaused {
+		return nil, nil, ErrOrgInactive
 	}
 	if owner.Status != "active" {
 		return nil, nil, store.ErrNotFound

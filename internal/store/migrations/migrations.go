@@ -336,6 +336,8 @@ ALTER TABLE mfa_challenges ADD COLUMN password_hash TEXT NOT NULL DEFAULT '';`,
 	{Version: 86, Name: "call_issued_server", SQLite: callIssuedServerSchema, Postgres: callIssuedServerSchema, PostgresLockTimeout: pgOnlineLockTimeout},
 	// Storage pool: when KyIdentity last answered an org's report with a grant.
 	{Version: 87, Name: "tenant_pool_answered", SQLite: tenantPoolAnsweredSchema, Postgres: tenantPoolAnsweredSchema, PostgresLockTimeout: pgOnlineLockTimeout},
+	// Signing out everywhere at KyIdentity: which sign-in issued each bot token, and up to when they ended.
+	{Version: 88, Name: "agent_token_sign_in", SQLite: agentTokenSignInSchema, Postgres: agentTokenSignInSchema, PostgresLockTimeout: pgOnlineLockTimeout},
 }
 
 const tenantDirectorySchema = `
@@ -395,6 +397,13 @@ ALTER TABLE tenants ADD COLUMN pool_reported_bytes BIGINT;
 
 const tenantPoolAnsweredSchema = `
 ALTER TABLE tenants ADD COLUMN pool_answered_at BIGINT;
+`
+
+// Unix seconds by KyIdentity's clock. token_signed_in_at is the sign-in that issued the token: 0 when it
+// is not known (an older version, or a local account), so any sign-out everywhere ends that token.
+const agentTokenSignInSchema = `
+ALTER TABLE agents ADD COLUMN token_signed_in_at BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE sso_identities ADD COLUMN agents_ended_before BIGINT NOT NULL DEFAULT 0;
 `
 
 const sharedLimitsSchema = `

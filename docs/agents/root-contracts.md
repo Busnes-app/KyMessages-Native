@@ -161,7 +161,8 @@ When the user requests a durable behavior change, record it here or in the relev
   session or bot token of an org that is not active (`auth.ErrOrgInactive`, 403 `org_not_active`), a live
   socket's per-ping check closes it, and push skips the org (`ListPushRecipients`); the sync then ends its
   sockets, calls and bot tokens but keeps its sessions. Resume: the same sessions work again; owners
-  reissue bot tokens. Only a deleted org's sessions end (`session_revoked`).
+  reissue bot tokens. Only a deleted org's sessions end (`session_revoked`). A person the app was
+  turned off for (`store.UserPaused`, both modes) is refused the same way.
 - Only `KY_TENANCY_MODE=single` (default) can start until the final tenancy build phase.
   Preserve the first-boot `tenancy.mode` database lock, including on refused startup.
   Exercise the multi-tenant contracts below through internal constructors. Product contract: [docs/PRODUCT.md](../PRODUCT.md).
