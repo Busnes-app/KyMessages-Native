@@ -149,6 +149,48 @@ func TestMessageDeleteRetainsVersionQuotaAndProvenance(t *testing.T) {
 	}
 }
 
+// A deletion moves a file's bytes from the live rows to the retained ones without the quota lock.
+// Admission counts them once also when it commits while admission reads the usage.
+func TestQuotaAdmissionCountsAFileDeletedMeanwhile(t *testing.T) {
+	t.Parallel()
+	s, _, u, a := retainedFixture(t)
+	if s.driver != "postgres" {
+		t.Skip("PostgreSQL only: SQLite has one writer")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `LOCK TABLE attachments IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	admitted := make(chan error, 1)
+	go func() {
+		_, err := s.chat.ReserveAttachmentQuota(ctx, retainedOrg, u.ID, 1, AttachmentQuotaLimits{MaxTotalBytes: a.SizeBytes}, time.Minute)
+		admitted <- err
+	}()
+	for waiting := false; !waiting; time.Sleep(10 * time.Millisecond) { // until admission reaches the live rows
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation = 'attachments'::regclass AND NOT granted)`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.chat.retainVersionsTx(ctx, tx, `a.id = ?`, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM attachments WHERE id = $1`, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-admitted; !errors.Is(err, ErrAttachmentTenantQuotaExceeded) {
+		t.Fatalf("one more byte in a full org = %v, want ErrAttachmentTenantQuotaExceeded", err)
+	}
+}
+
 // A retained file stays findable by erasure after its message and the account are gone, and
 // erasure or purge (which erase every version first) clear its charge.
 func TestRetainedVersionIsErasedAndPurged(t *testing.T) {
