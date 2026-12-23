@@ -20,14 +20,15 @@ var ErrDirectoryRefused = errors.New("directory event refused")
 func refuseDirectory(why string) error { return fmt.Errorf("%w: %s", ErrDirectoryRefused, why) }
 
 // ErrDirectoryState is this server's own record for the event, its configuration, an identity's
-// binding or the last event applied, missing or unreadable. The event is not at fault: once the
-// record is repaired it applies as sent.
+// binding or account or the last event applied, missing, unreadable or changed here. The event is
+// not at fault: once the record is repaired it applies as sent.
 var ErrDirectoryState = errors.New("retained directory state unreadable")
 
 func directoryState(why string) error { return fmt.Errorf("%w: %s", ErrDirectoryState, why) }
 
 // ApplyInstallerDirectory receives authenticated, narrowed directory desired state.
-// It updates only an owned subject and preserves role, local credentials and tickets.
+// It updates only an owned subject and preserves role, local credentials and tickets. Taking access
+// away needs that subject alone; giving it also needs the role setup assigned.
 // It returns the user ID whose access the event revokes, so callers can end live
 // connections; "" when access stays, including a replayed MFA reset.
 func (s *SQLStore) ApplyInstallerDirectory(ctx context.Context, issuer, subject, event, version, digest string, active, administrator bool, orgID string) (string, error) {
@@ -48,7 +49,7 @@ func (s *SQLStore) ApplyInstallerDirectory(ctx context.Context, issuer, subject,
 		return "", directoryState("identity binding")
 	}
 	if errors.Is(err, ErrNotFound) {
-		return "", refuseDirectory("directory identity is gone")
+		return "", directoryState("assigned account")
 	}
 	if err != nil {
 		return "", err
@@ -101,7 +102,7 @@ func (s *SQLStore) ApplyInstallerDirectory(ctx context.Context, issuer, subject,
 	// Check binding inside the write transaction, before even accepting a duplicate.
 	var storedOrg string
 	if err := tx.QueryRowContext(ctx, s.rebind("SELECT org_id FROM users WHERE id=? AND sso_provider='kyidentity' AND sso_subject=?"), owned.UserID, subject).Scan(&storedOrg); errors.Is(err, sql.ErrNoRows) {
-		return "", refuseDirectory("directory identity drifted")
+		return "", directoryState("assigned account")
 	} else if err != nil {
 		return "", err
 	}
@@ -160,7 +161,7 @@ func (s *SQLStore) ApplyInstallerDirectory(ctx context.Context, issuer, subject,
 		return "", refuseDirectory("deleted directory identity cannot be reactivated")
 	}
 	now := time.Now().UTC()
-	result, err := tx.ExecContext(ctx, s.rebind("UPDATE users SET status=?,updated_at=? WHERE id=? AND sso_provider=? AND sso_subject=? AND role=?"), status, now, owned.UserID, "kyidentity", subject, owned.Role)
+	result, err := tx.ExecContext(ctx, s.rebind("UPDATE users SET status=?,updated_at=? WHERE id=? AND sso_provider=? AND sso_subject=? AND (? <> 'active' OR role=?)"), status, now, owned.UserID, "kyidentity", subject, status, owned.Role)
 	if err != nil {
 		return "", err
 	}
@@ -168,8 +169,8 @@ func (s *SQLStore) ApplyInstallerDirectory(ctx context.Context, issuer, subject,
 	if err != nil {
 		return "", err
 	}
-	if n != 1 {
-		return "", refuseDirectory("directory identity drifted")
+	if n != 1 { // its role was changed here
+		return "", directoryState("assigned account")
 	}
 	if revoked != "" {
 		if err = revokeSSOGrants(ctx, s, tx, owned.UserID); err != nil {

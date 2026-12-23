@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +20,7 @@ import (
 	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/ky_server_base/internal/api"
 	"github.com/Busnes-app/ky_server_base/internal/config"
+	"github.com/Busnes-app/ky_server_base/internal/store"
 )
 
 // failDirectoryWrites makes every directory update fail in the database: inside its transaction, or
@@ -99,9 +101,10 @@ func TestInstallerDirectoryAnswersTemporaryFailuresWith503(t *testing.T) {
 			}
 			srv := api.NewServer(cfg, st)
 			t.Cleanup(srv.Close)
+			active := false
 			deliver := func(secret, subject, revision string) *httptest.ResponseRecorder {
 				t.Helper()
-				body, err := json.Marshal(map[string]any{"id": subject, "active": false, "roles": []any{}, "meta": map[string]any{"version": `W/"` + revision + `"`}})
+				body, err := json.Marshal(map[string]any{"id": subject, "active": active, "roles": []any{}, "meta": map[string]any{"version": `W/"` + revision + `"`}})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -208,6 +211,60 @@ func TestInstallerDirectoryAnswersTemporaryFailuresWith503(t *testing.T) {
 			}, func() { exec(`UPDATE server_settings SET key=` + assigned + ` WHERE key='kept'`) })
 			if status() != "inactive" {
 				t.Error("the account is active after its record came back and the removal was sent again")
+			}
+			// Their account, gone or no longer the installer's, is this server's record too.
+			exec(`UPDATE users SET status='active' WHERE sso_subject='daily'`)
+			daily, err := st.Users().GetUserBySSO(ctx, "kyidentity", "daily")
+			if err != nil {
+				t.Fatal(err)
+			}
+			names := func(from, to string) func() {
+				return func() {
+					exec(`UPDATE server_settings SET value=REPLACE(value,` + quote(from) + `,` + quote(to) + `) WHERE key=` + assigned)
+				}
+			}
+			again("an account that is gone", names(daily.ID, "gone"), names("gone", daily.ID))
+			exec(`UPDATE users SET status='active' WHERE sso_subject='daily'`)
+			again("an account of another provider", func() { exec(`UPDATE users SET sso_provider='other' WHERE sso_subject='daily'`) }, func() { exec(`UPDATE users SET sso_provider='kyidentity' WHERE sso_subject='daily'`) })
+			if status() != "inactive" {
+				t.Error("the account is active after it was repaired and the removal was sent again")
+			}
+			// Taking access away needs only the person: whatever was changed on their account here, the
+			// removal applies at once and ends their sessions. Giving it back needs the account as assigned.
+			for i, c := range []struct{ what, change, repair string }{
+				{"their role was changed here", `role='admin'`, `role='user'`},
+			} {
+				exec(`UPDATE users SET status='active' WHERE sso_subject='daily'`)
+				u, err := st.Users().GetUserBySSO(ctx, "kyidentity", "daily")
+				if err != nil {
+					t.Fatal(err)
+				}
+				token := "session" + strconv.Itoa(i)
+				generation, err := st.Sessions().SSOGeneration(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := st.Sessions().CreateSession(ctx, &store.Session{TokenHash: token, UserID: u.ID, CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Hour),
+					SSOSession: store.SSOSession{Issuer: issuer, SID: token, IssuedAt: time.Now().Unix() + 1, Generation: generation}}, u.PasswordHash); err != nil {
+					t.Fatal(err)
+				}
+				exec(`UPDATE users SET ` + c.change + ` WHERE sso_subject='daily'`)
+				revision++
+				if w := deliver(credential, "daily", strconv.Itoa(revision)); w.Code != http.StatusNoContent || status() != "inactive" {
+					t.Errorf("%s: %d %s, account %s, want it removed", c.what, w.Code, w.Body, status())
+				}
+				if _, err := st.Sessions().GetSession(ctx, token); !errors.Is(err, store.ErrNotFound) {
+					t.Errorf("%s: the session after the removal: %v", c.what, err)
+				}
+				active = true
+				again(c.what+", access given back", func() {}, func() {
+					if status() != "inactive" {
+						t.Errorf("%s: active again while changed", c.what)
+					}
+					exec(`UPDATE users SET ` + c.repair + ` WHERE sso_subject='daily'`)
+				})
+				active = false
+				exec(`UPDATE users SET ` + c.repair + ` WHERE sso_subject='daily'`)
 			}
 			write := func(v string) func() {
 				return func() {
