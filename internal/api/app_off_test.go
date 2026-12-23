@@ -187,9 +187,19 @@ func TestAppTurnedOffRepeatsTheNotice(t *testing.T) {
 	expectUnavailableClose(t, "member", ws)
 
 	expect("app on", delivery(true, "", 3), http.StatusOK, 3)
-	expect("late repeat", off, http.StatusOK, 3)
-
 	ws = dialChat(t, ts, "https://chat.example.com", e.tok)
+	expect("late repeat", off, http.StatusOK, 3)
+	// The person came back between a delivery's commit and its notice.
+	if err := api.PauseUserForTest(e.srv, t.Context(), e.user.ID); err != nil || told != 3 {
+		t.Fatalf("late notice: %v, %d notices, want 3", err, told)
+	}
+	if err := api.PauseUserForTest(e.srv, t.Context(), "nobody"); err != nil {
+		t.Fatalf("notice about an account that is gone: %v", err)
+	}
+	if !e.authenticated(t, e.tok) {
+		t.Fatal("the session ended")
+	}
+
 	fail = errors.New("bus down")
 	expect("app off, no repeat", delivery(false, "org_not_active", 4), http.StatusInternalServerError, 4)
 	api.ChatHubForTest(e.srv).SweepSessionsForTest(context.Background())

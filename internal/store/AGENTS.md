@@ -90,7 +90,9 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   are recorded and acknowledged without recreating the user. Managed MFA resets share the
   ledger and do not rewrite a profile or advance its revision. `ApplyInstallerDirectory` requires the narrowed org_id and
   compares it even on a duplicate before changing authority or accepting the event; with `paused` it sets
-  `UserPaused` (`TestInstallerAppTurnedOffKeepsSession`).
+  `UserPaused` (`TestInstallerAppTurnedOffKeepsSession`). On both routes (`directoryStatus`) only an active person becomes
+  `UserPaused`, so lifting a pause never brings back someone disabled before it, and `deleted` is final
+  (`TestDirectoryStatusTransitions`).
 
 - `AuditStore.ListAuditRecords(offset, limit, prefixes...)` pages newest first by `id`; prefixes match the
   literal action start (`substr`, not LIKE) and the count covers only matching rows.
