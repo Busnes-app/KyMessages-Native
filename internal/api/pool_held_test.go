@@ -22,7 +22,8 @@ import (
 type failPoolStore struct {
 	store.Store
 	fail *atomic.Bool
-	seen *poolCalls // optional
+	seen *poolCalls    // optional
+	late *atomic.Int64 // optional: ms by which each report counts as numbered earlier
 }
 
 // poolCalls observes a store's grant writes and lease calls.
@@ -68,6 +69,16 @@ func (s failPoolStore) Chat() store.ChatStore { return failPoolChat{s.Store.Chat
 type failPoolChat struct {
 	store.ChatStore
 	s failPoolStore
+}
+
+func (c failPoolChat) NextPoolReports(ctx context.Context, ids []string) ([]store.PoolReportNumber, []string, error) {
+	numbered, skipped, err := c.ChatStore.NextPoolReports(ctx, ids)
+	if c.s.late != nil {
+		for i := range numbered {
+			numbered[i].AtMs -= c.s.late.Load()
+		}
+	}
+	return numbered, skipped, err
 }
 
 func (c failPoolChat) SetPoolGrants(ctx context.Context, grants []store.PoolGrant) ([]string, error) {

@@ -24,7 +24,7 @@ import (
 type fakePool struct {
 	mu          sync.Mutex
 	headroom    int64
-	answer      string // "" (ok), "stale", "unknown_org", "wrong_seq", "omitted", "down", "refused", "garbled"
+	answer      string // "" (ok), "stale", "unknown_org", "wrong_seq", "omitted", "down", "refused", "proxy_page", "redirect", "garbled", "null", "no_results"
 	staleSeq    int64
 	staleOrg    string // with answer "", only this org's report answers stale
 	reports     []map[string]any
@@ -57,15 +57,24 @@ func (f *fakePool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	if f.answer == "refused" {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
+	for answer, reply := range map[string]struct {
+		status int
+		body   string
+	}{
+		"refused":    {http.StatusUnauthorized, `{"error":"invalid_client"}`}, // as KyIdentity answers a wrong secret
+		"proxy_page": {http.StatusForbidden, "<html>forbidden</html>"},
+		"redirect":   {http.StatusFound, ""}, // without Location
+		"garbled":    {http.StatusOK, "<html>maintenance</html>"},
+		"null":       {http.StatusOK, "null"},
+		"no_results": {http.StatusOK, `{"results":null}`},
+	} {
+		if f.answer == answer {
+			w.WriteHeader(reply.status)
+			_, _ = w.Write([]byte(reply.body))
+			return
+		}
 	}
-	if f.answer == "garbled" {
-		_, _ = w.Write([]byte("<html>maintenance</html>"))
-		return
-	}
-	var results []map[string]any
+	results := []map[string]any{} // never null: an org left out is missing from a real list
 	for _, rep := range body.Reports {
 		f.reports = append(f.reports, rep)
 		used, seq := int64(rep["used_bytes"].(float64)), int64(rep["seq"].(float64))

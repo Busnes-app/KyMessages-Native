@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,17 +17,19 @@ import (
 // outageEnv is two replicas whose org has a stored grant, and pass, which lets time go by for it.
 type outageEnv struct {
 	*poolEnv
-	fail *atomic.Bool // grant writes fail
+	fail *atomic.Bool  // grant writes fail
+	late *atomic.Int64 // failPoolStore.late
 	db   *sql.DB
 	pg   bool
 }
 
-func newOutageEnv(t *testing.T) *outageEnv {
+func newOutageEnv(t *testing.T) *outageEnv { return newOutageEnvOn(t, testdb.Config(t)) }
+
+func newOutageEnvOn(t *testing.T, dbCfg config.DatabaseConfig) *outageEnv {
 	t.Helper()
-	dbCfg := testdb.Config(t)
-	e := &outageEnv{fail: new(atomic.Bool), pg: dbCfg.Driver == "postgres"}
+	e := &outageEnv{fail: new(atomic.Bool), late: new(atomic.Int64), pg: dbCfg.Driver == "postgres"}
 	pool := &fakePool{headroom: 4000}
-	a, b, st, cfg := newReplicasOn(t, dbCfg, func(s store.Store) store.Store { return failPoolStore{Store: s, fail: e.fail} }, withPool(t, pool), func(cfg *config.Config) {
+	a, b, st, cfg := newReplicasOn(t, dbCfg, func(s store.Store) store.Store { return failPoolStore{Store: s, fail: e.fail, late: e.late} }, withPool(t, pool), func(cfg *config.Config) {
 		cfg.Attachments.MaxUploadBytes = 8192
 		cfg.Attachments.MaxPendingUserBytes = 1 << 20
 		cfg.Attachments.PendingTTL = time.Hour
@@ -102,6 +105,10 @@ func TestPoolRefusalIsNotAnOutage(t *testing.T) {
 	}{
 		"down":        {http.StatusCreated, ""},
 		"garbled":     {http.StatusCreated, ""},
+		"null":        {http.StatusCreated, ""},
+		"no_results":  {http.StatusCreated, ""},
+		"proxy_page":  {http.StatusCreated, ""},
+		"redirect":    {http.StatusCreated, ""},
 		"refused":     {http.StatusServiceUnavailable, "pool_unavailable"},
 		"omitted":     {http.StatusServiceUnavailable, "pool_unavailable"},
 		"wrong_seq":   {http.StatusServiceUnavailable, "pool_unavailable"},
@@ -171,4 +178,75 @@ func TestPoolUnstoredCeilingOfALostReplicaIsAskedForAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantCeiling(t, e.st, replicaOrgA, 1000, "the other replica's report")
+}
+
+// A grant counts from when its report was numbered, by the database clock: one stored a day later,
+// by a replica that was suspended meanwhile and whose own clock stood still, is not fresh.
+func TestPoolGrantStoredADayLateIsNotFresh(t *testing.T) {
+	t.Parallel()
+	const day = 25 * time.Hour
+	refused := func(t *testing.T, e *outageEnv) {
+		t.Helper()
+		e.pool.set("down", 0)
+		wantPool(t, e.upload(t, e.b, 10), http.StatusServiceUnavailable, "pool_unavailable", "upload")
+	}
+	due := func() time.Time { return time.Now().Add(6 * time.Minute) }
+	t.Run("answered late", func(t *testing.T) {
+		t.Parallel()
+		e := newOutageEnv(t)
+		e.late.Store(day.Milliseconds())
+		if err := e.a.RefreshPool(t.Context(), due()); err != nil {
+			t.Fatal(err)
+		}
+		refused(t, e)
+	})
+	t.Run("held and stored late", func(t *testing.T) {
+		t.Parallel()
+		e := newOutageEnv(t)
+		e.late.Store(day.Milliseconds())
+		e.fail.Store(true)
+		if err := e.a.RefreshPool(t.Context(), due()); err == nil {
+			t.Fatal("the failed write was not reported")
+		}
+		e.fail.Store(false)
+		if err := e.a.StoreHeldPoolGrants(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		refused(t, e)
+	})
+	t.Run("database clock moves on", func(t *testing.T) {
+		t.Parallel()
+		dbCfg := testdb.Config(t)
+		if dbCfg.Driver != "postgres" {
+			t.Skip("PostgreSQL only: SQLite's clock is the replica's")
+		}
+		advance := testdb.MovableClock(t, dbCfg)
+		e := newOutageEnvOn(t, dbCfg)
+		var once sync.Once
+		e.pool.beforeReply = func(int64) { once.Do(func() { advance(day) }) }
+		if err := e.a.RefreshPool(t.Context(), due()); err != nil {
+			t.Fatal(err)
+		}
+		refused(t, e)
+	})
+}
+
+// A grant that expires later than any grant can was dated by a wrong clock: its org is reported
+// again at the next tick, not when that time comes.
+func TestPoolGrantWithAFarExpiryIsReportedAgain(t *testing.T) {
+	t.Parallel()
+	e := newOutageEnv(t)
+	calls := e.pool.calls.Load()
+	if err := e.a.RefreshPool(t.Context(), time.Now()); err != nil || e.pool.calls.Load() != calls {
+		t.Fatalf("a fresh grant was reported again (%v)", err)
+	}
+	e.pass(t, -24*time.Hour)
+	if err := e.a.RefreshPool(t.Context(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if e.pool.calls.Load() != calls+1 {
+		t.Fatal("the grant with a far expiry was not reported again")
+	}
+	e.pool.set("down", 0)
+	wantPool(t, e.upload(t, e.b, 100), http.StatusCreated, "", "upload on the new grant")
 }

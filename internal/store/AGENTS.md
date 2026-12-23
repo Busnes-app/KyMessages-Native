@@ -237,11 +237,15 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   With `AttachmentQuotaLimits.Pool`, `ReserveAttachmentQuota` and `CommitAttachmentWithQuota`
   check the org's usage plus the new bytes against the usable ceiling under the tenant lock:
   `ErrPoolFull`, or `ErrPoolUnavailable` with no usable grant. A grant is usable until it expires,
-  and while KyIdentity gives no answer for 24 hours (`poolOutageGrace`) after
-  `pool_answered_at` (migration 87): the database clock's time of the last report that got a grant,
-  dated back to when it was sent. `EndPoolOutageGrace` clears it when KyIdentity answered without a
-  usable grant. A value more than 5 minutes ahead (the clock was set back, a failover) counts as
-  missing, and `NextPoolReports` clears it (`TestPoolCeilingOutlastsAnOutageByADay`). Single mode never sets
+  and while KyIdentity gives no answer for 24 hours (`poolOutageGrace`) after `pool_answered_at`
+  (migration 87). Only the database clock counts, never a replica's, which can be wrong or stand
+  still while its machine sleeps: `NextPoolReports` returns the time it numbered each report
+  (`PoolReportNumber.AtMs`), both columns count from that time, and `poolCeilingTx` compares them
+  with the database's now (`TestPoolCeilingEndsByTheDatabaseClock`). `pool_answered_at` more than 5
+  minutes ahead, or `pool_expires_at` more than 20 (`PoolGrantAhead`), was dated by a wrong clock:
+  it counts as missing, and `NextPoolReports` clears it. `EndPoolOutageGrace` clears
+  `pool_answered_at` when KyIdentity answered without a usable grant, but only for an org whose
+  latest report is the one answered (`TestPoolCeilingOutlastsAnOutageByADay`). Single mode never sets
   `Pool` and never reads the columns.
 - `StampTenancySynced` and `FinishTenancyFullSync` write `tenancy.kyidentity_synced_at` (and
   `tenancy.full_sync_at`) from the database clock (`clock_timestamp()` on PostgreSQL,

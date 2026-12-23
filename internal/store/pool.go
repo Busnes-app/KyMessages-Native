@@ -20,20 +20,22 @@ const (
 	// poolClockSlack: an answer further in the future than this was stamped before the database
 	// clock was set back (or a failover) and counts as missing, or it would stretch the grace.
 	poolClockSlack = 5 * time.Minute
+	// PoolGrantAhead: a grant lasts 15 minutes at most, so one expiring later than this was dated by
+	// a wrong clock and counts as expired.
+	PoolGrantAhead = 15*time.Minute + poolClockSlack
 )
 
-// poolCeilingTx returns tenantID's usable ceiling, or ErrPoolUnavailable.
-func (c *chatStore) poolCeilingTx(ctx context.Context, tx *sql.Tx, tenantID string, nowMs int64) (int64, error) {
-	var ceiling, expires sql.NullInt64
-	var grace bool
+// poolCeilingTx returns tenantID's usable ceiling, by the database clock, or ErrPoolUnavailable.
+func (c *chatStore) poolCeilingTx(ctx context.Context, tx *sql.Tx, tenantID string) (ceiling int64, err error) {
 	now := c.store.dbNowMillis()
-	err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT pool_ceiling_bytes, pool_expires_at,
-	pool_answered_at IS NOT NULL AND pool_answered_at > `+now+` - ? AND pool_answered_at <= `+now+` + ?
-FROM tenants WHERE id = ?`), poolOutageGrace.Milliseconds(), poolClockSlack.Milliseconds(), tenantID).Scan(&ceiling, &expires, &grace)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && (!ceiling.Valid || !grace && (!expires.Valid || expires.Int64 <= nowMs)) {
+	err = tx.QueryRowContext(ctx, c.store.rebind(`SELECT pool_ceiling_bytes FROM tenants WHERE id = ? AND pool_ceiling_bytes IS NOT NULL AND (
+	pool_expires_at > `+now+` AND pool_expires_at <= `+now+` + ? OR
+	pool_answered_at > `+now+` - ? AND pool_answered_at <= `+now+` + ?)`),
+		tenantID, PoolGrantAhead.Milliseconds(), poolOutageGrace.Milliseconds(), poolClockSlack.Milliseconds()).Scan(&ceiling)
+	if errors.Is(err, sql.ErrNoRows) {
 		return 0, ErrPoolUnavailable
 	}
-	return ceiling.Int64, err
+	return ceiling, err
 }
 
 // PoolUsage is one org's storage figure for a pool report.
@@ -82,10 +84,12 @@ func nullPtr(n sql.NullInt64) *int64 {
 	return &v
 }
 
-// PoolReportNumber is one org's numbered report: its sequence and the usage it carries.
+// PoolReportNumber is one org's numbered report: its sequence, the usage it carries and when it
+// was numbered (Unix ms, the database clock). Its answer is dated by that time, so neither a
+// replica's clock nor how long the answer took to arrive or to be stored matters.
 type PoolReportNumber struct {
-	TenantID  string
-	Seq, Used int64
+	TenantID        string
+	Seq, Used, AtMs int64
 }
 
 // NextPoolReport numbers one report for tenantID (NextPoolReports): ErrNotFound for an unknown
@@ -137,26 +141,28 @@ func (c *chatStore) NextPoolReports(ctx context.Context, tenantIDs []string) (nu
 		args[i] = id
 	}
 	in := sqlList(len(ids))
-	// An answer stamped in the future is dropped here, once a minute in an outage, so it does not
+	// A time too far in the future is dropped here, once a minute in an outage, so it does not
 	// count again when the clock gets there.
+	now := c.store.dbNowMillis()
 	rows, err := tx.QueryContext(ctx, c.store.rebind(`UPDATE tenants SET pool_seq = CASE WHEN pool_required_seq = 0 THEN pool_seq + 1 ELSE pool_seq END,
-	pool_answered_at = CASE WHEN pool_answered_at <= `+c.store.dbNowMillis()+` + ? THEN pool_answered_at END
-WHERE id IN (`+in+`) RETURNING id, pool_seq, pool_required_seq`), append([]any{poolClockSlack.Milliseconds()}, args...)...)
+	pool_answered_at = CASE WHEN pool_answered_at <= `+now+` + ? THEN pool_answered_at END,
+	pool_expires_at = CASE WHEN pool_expires_at <= `+now+` + ? THEN pool_expires_at END
+WHERE id IN (`+in+`) RETURNING id, pool_seq, pool_required_seq, `+now), append([]any{poolClockSlack.Milliseconds(), PoolGrantAhead.Milliseconds()}, args...)...)
 	if err != nil {
 		return nil, nil, err
 	}
-	seqs := make(map[string]int64, len(ids))
+	seqs := make(map[string]PoolReportNumber, len(ids))
 	for rows.Next() {
-		var id string
-		var seq, required int64
-		if err := rows.Scan(&id, &seq, &required); err != nil {
+		var n PoolReportNumber
+		var required int64
+		if err := rows.Scan(&n.TenantID, &n.Seq, &required, &n.AtMs); err != nil {
 			rows.Close()
 			return nil, nil, err
 		}
 		if required != 0 {
-			skipped = append(skipped, id)
+			skipped = append(skipped, n.TenantID)
 		} else {
-			seqs[id] = seq
+			seqs[n.TenantID] = n
 		}
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
@@ -170,13 +176,14 @@ WHERE id IN (`+in+`) RETURNING id, pool_seq, pool_required_seq`), append([]any{p
 		return nil, nil, err
 	}
 	for rows.Next() {
-		var n PoolReportNumber
-		if err := rows.Scan(&n.TenantID, &n.Used); err != nil {
+		var id string
+		var used int64
+		if err := rows.Scan(&id, &used); err != nil {
 			rows.Close()
 			return nil, nil, err
 		}
-		if seq, ok := seqs[n.TenantID]; ok {
-			n.Seq = seq
+		if n, ok := seqs[id]; ok {
+			n.Used = used
 			numbered = append(numbered, n)
 		}
 	}
@@ -186,12 +193,11 @@ WHERE id IN (`+in+`) RETURNING id, pool_seq, pool_required_seq`), append([]any{p
 	return numbered, skipped, tx.Commit()
 }
 
-// PoolGrant is KyIdentity's grant for one org's report with sequence Seq, sent at SentAt (zero:
-// no outage grace).
+// PoolGrant is KyIdentity's grant for one org's report with sequence Seq, numbered at
+// NumberedAtMs (PoolReportNumber.AtMs; 0: no outage grace). ExpiresAtMs counts from there too.
 type PoolGrant struct {
-	TenantID                                      string
-	Seq, ReportedBytes, CeilingBytes, ExpiresAtMs int64
-	SentAt                                        time.Time
+	TenantID                                                    string
+	Seq, ReportedBytes, CeilingBytes, ExpiresAtMs, NumberedAtMs int64
 }
 
 // SetPoolGrant stores KyIdentity's grant for the report with seq (SetPoolGrants), or answers
@@ -238,18 +244,18 @@ func (c *chatStore) SetPoolGrants(ctx context.Context, grants []PoolGrant) (busy
 		if slices.Contains(busy, g.TenantID) {
 			continue
 		}
-		var age any // since the report was sent, by this replica's elapsed time; the database dates it back
-		if !g.SentAt.IsZero() {
-			age = time.Since(g.SentAt).Milliseconds()
+		var answered any
+		if g.NumberedAtMs != 0 {
+			answered = g.NumberedAtMs
 		}
 		rows = append(rows, `(CAST(? AS TEXT), CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT))`)
-		args = append(args, g.TenantID, g.Seq, g.ReportedBytes, g.CeilingBytes, g.ExpiresAtMs, age)
+		args = append(args, g.TenantID, g.Seq, g.ReportedBytes, g.CeilingBytes, g.ExpiresAtMs, answered)
 	}
 	if len(rows) == 0 {
 		return busy, nil
 	}
 	if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE tenants SET pool_reported_bytes = v.column3, pool_ceiling_bytes = v.column4, pool_expires_at = v.column5,
-	pool_answered_at = `+c.store.dbNowMillis()+` - v.column6
+	pool_answered_at = v.column6
 FROM (VALUES `+strings.Join(rows, ",")+`) AS v
 WHERE tenants.id = v.column1 AND tenants.pool_seq = v.column2 AND tenants.pool_required_seq = 0`), args...); err != nil {
 		return nil, err
@@ -292,10 +298,11 @@ func (c *chatStore) lockFreeTenantsTx(ctx context.Context, tx *sql.Tx, ids []str
 }
 
 // EndPoolOutageGrace records that KyIdentity answered these orgs' reports without a usable grant:
-// that is no outage, so their last grant counts only until it expires. An org whose row another
+// that is no outage, so their last grant counts only until it expires. A report that is no longer
+// its org's latest ends nothing: a grant may have come since. An org whose row another
 // transaction holds is skipped: ErrPoolUnavailable, and the answer to its next report ends it.
-func (c *chatStore) EndPoolOutageGrace(ctx context.Context, tenantIDs []string) error {
-	if len(tenantIDs) == 0 {
+func (c *chatStore) EndPoolOutageGrace(ctx context.Context, reports []PoolReportNumber) error {
+	if len(reports) == 0 {
 		return nil
 	}
 	tx, err := c.store.db.BeginTx(ctx, nil)
@@ -303,18 +310,26 @@ func (c *chatStore) EndPoolOutageGrace(ctx context.Context, tenantIDs []string) 
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	ids, busy := tenantIDs, []string(nil)
+	var busy []string
 	if c.store.driver == "postgres" {
-		if ids, busy, err = c.lockFreeTenantsTx(ctx, tx, ids); err != nil {
+		ids := make([]string, len(reports))
+		for i, r := range reports {
+			ids[i] = r.TenantID
+		}
+		if _, busy, err = c.lockFreeTenantsTx(ctx, tx, ids); err != nil {
 			return err
 		}
 	}
-	if len(ids) > 0 {
-		args := make([]any, len(ids))
-		for i, id := range ids {
-			args[i] = id
+	var rows []string
+	var args []any
+	for _, r := range reports {
+		if !slices.Contains(busy, r.TenantID) {
+			rows = append(rows, `(CAST(? AS TEXT), CAST(? AS BIGINT))`)
+			args = append(args, r.TenantID, r.Seq)
 		}
-		if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE tenants SET pool_answered_at = NULL WHERE id IN (`+sqlList(len(ids))+`)`), args...); err != nil {
+	}
+	if len(rows) > 0 {
+		if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE tenants SET pool_answered_at = NULL WHERE (id, pool_seq) IN (VALUES `+strings.Join(rows, ",")+`)`), args...); err != nil {
 			return err
 		}
 	}

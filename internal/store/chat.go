@@ -2470,7 +2470,7 @@ func (c *chatStore) ReserveAttachmentQuota(ctx context.Context, tenantID, upload
 		}
 	}
 	if limits.Pool {
-		ceiling, err := c.poolCeilingTx(ctx, tx, tenantID, now)
+		ceiling, err := c.poolCeilingTx(ctx, tx, tenantID)
 		if err != nil {
 			return nil, err
 		}
@@ -2572,7 +2572,7 @@ func (c *chatStore) CommitAttachmentWithQuota(ctx context.Context, reservationID
 		}
 	}
 	if limits.Pool {
-		ceiling, err := c.poolCeilingTx(ctx, tx, a.TenantID, nowMilli())
+		ceiling, err := c.poolCeilingTx(ctx, tx, a.TenantID)
 		if err != nil {
 			return err
 		}

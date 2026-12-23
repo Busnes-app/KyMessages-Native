@@ -60,17 +60,20 @@ func (s *Server) poolActive(tenantID string) bool {
 // postPoolReports sends one batch to KyIdentity and returns the results by org.
 func (s *Server) postPoolReports(ctx context.Context, reports []poolReport) (map[string]poolResult, error) {
 	var out struct {
-		Results []poolResult `json:"results"`
+		Results *[]poolResult `json:"results"`
 	}
 	if err := s.kyidentity.SuiteRequest(ctx, http.MethodPost, "storage", nil, map[string]any{"reports": reports}, &out, 1<<20); err != nil {
 		return nil, err
+	}
+	if out.Results == nil { // null, {} or another object: not KyIdentity's answer
+		return nil, errors.New("storage report: the answer has no results")
 	}
 	sent := make(map[string]bool, len(reports))
 	for _, r := range reports {
 		sent[r.OrgID] = true
 	}
-	byOrg := make(map[string]poolResult, len(out.Results))
-	for _, r := range out.Results {
+	byOrg := make(map[string]poolResult, len(*out.Results))
+	for _, r := range *out.Results {
 		if sent[r.OrgID] { // an answer about an org we did not report is ignored
 			byOrg[r.OrgID] = r
 		}
@@ -353,42 +356,41 @@ func (s *Server) reportPoolBatch(ctx context.Context, batch []store.PoolUsage, w
 	for i, n := range numbered {
 		reports[i] = poolReport{OrgID: n.TenantID, UsedBytes: n.Used, Seq: n.Seq, WantBytes: poolWantBytes}
 	}
-	sentAt := time.Now() // KyIdentity requires the grant's lifetime to start here.
 	results, err := s.postPoolReports(ctx, reports)
 	if sso.SuiteRefused(err) {
-		orgs := make([]string, len(reports))
-		for i, rep := range reports {
-			orgs[i] = rep.OrgID
-		}
-		return errors.Join(err, chat.EndPoolOutageGrace(ctx, orgs))
+		return errors.Join(err, chat.EndPoolOutageGrace(ctx, numbered))
 	}
 	if err != nil {
 		return err // no answer: the last grants count through the outage (store.poolCeilingTx)
 	}
 	var grants []store.PoolGrant
-	var ungranted []string // answered, but without a grant this app can use
+	var ungranted []store.PoolReportNumber // answered, but without a grant this app can use
 	type staleReport struct {
 		orgID         string
 		sent, current int64
 	}
 	var stale []staleReport
-	for _, rep := range reports {
-		r := results[rep.OrgID]
+	for _, n := range numbered {
+		r := results[n.TenantID]
+		// KyIdentity requires a grant's lifetime to start no later than its report was sent.
+		grant := store.PoolGrant{TenantID: n.TenantID, Seq: n.Seq, ReportedBytes: n.Used, NumberedAtMs: n.AtMs}
 		switch r.Result {
 		case "ok":
 			ttl := time.Duration(r.TTLSeconds) * time.Second
-			if r.Seq != rep.Seq || r.CeilingBytes < 0 || ttl <= 0 || ttl > maxPoolTTL {
-				ungranted = append(ungranted, rep.OrgID) // not an answer to this report
+			if r.Seq != n.Seq || r.CeilingBytes < 0 || ttl <= 0 || ttl > maxPoolTTL {
+				ungranted = append(ungranted, n) // not an answer to this report
 				continue
 			}
-			grants = append(grants, store.PoolGrant{TenantID: rep.OrgID, Seq: rep.Seq, ReportedBytes: rep.UsedBytes, CeilingBytes: r.CeilingBytes, ExpiresAtMs: sentAt.Add(ttl).UnixMilli(), SentAt: sentAt})
+			grant.CeilingBytes, grant.ExpiresAtMs = r.CeilingBytes, n.AtMs+ttl.Milliseconds()
+			grants = append(grants, grant)
 		case "stale":
-			stale = append(stale, staleReport{rep.OrgID, rep.Seq, r.Seq})
+			stale = append(stale, staleReport{n.TenantID, n.Seq, r.Seq})
 		case "unknown_org":
 			// Not a pool member KyIdentity knows: nothing may be added until it is.
-			grants = append(grants, store.PoolGrant{TenantID: rep.OrgID, Seq: rep.Seq, ReportedBytes: rep.UsedBytes, ExpiresAtMs: sentAt.Add(15 * time.Minute).UnixMilli(), SentAt: sentAt})
+			grant.ExpiresAtMs = n.AtMs + maxPoolTTL.Milliseconds()
+			grants = append(grants, grant)
 		default:
-			ungranted = append(ungranted, rep.OrgID)
+			ungranted = append(ungranted, n)
 		}
 	}
 	busy, err := chat.SetPoolGrants(ctx, grants)
@@ -438,6 +440,7 @@ func (s *Server) RefreshPool(ctx context.Context, now time.Time) error {
 		switch {
 		case u.CeilingBytes == nil || u.ExpiresAt == nil || u.ReportedBytes == nil,
 			*u.ExpiresAt-now.UnixMilli() < poolRefreshBefore.Milliseconds(),
+			*u.ExpiresAt-now.UnixMilli() > store.PoolGrantAhead.Milliseconds(), // dated by a wrong clock, or this one is
 			u.UsedBytes != *u.ReportedBytes,
 			u.UsedBytes-*u.ReportedBytes >= (*u.CeilingBytes-*u.ReportedBytes)/2:
 			due = append(due, u)
