@@ -881,6 +881,11 @@ export class CryptoEngine {
     return this.identity.status();
   }
 
+  /** Whether room keys are held only here because the key backup is full. */
+  holdsRefusedKeys(): Promise<boolean> {
+    return this.identity.holdsRefusedKeys();
+  }
+
   /** A new identity (the first device, or a reset); upload happens on commit. */
   prepareIdentity(reset = false, keyring?: KeyringWrapSecrets): Promise<{ recoveryKey: string; commit(): Promise<void> }> {
     return this.identity.prepare(reset, keyring);

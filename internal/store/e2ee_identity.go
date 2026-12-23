@@ -273,12 +273,19 @@ func (s *e2eeStore) PutBackupSessions(ctx context.Context, tenantID, userID stri
 		if gen != generation {
 			return ErrE2EEVersion
 		}
+		// Without a byte cap only the primary key is read, never the sealed text. (A user has
+		// rows of one org only: PutMasterKey deletes any other's.)
+		sum := `0`
+		if maxBytes > 0 {
+			sum = `COALESCE(SUM(LENGTH(sealed)), 0)`
+		}
 		var n int
 		var bytes int64
-		if err := tx.QueryRowContext(ctx, s.store.rebind(`SELECT COUNT(*), COALESCE(SUM(LENGTH(sealed)), 0) FROM e2ee_key_backup WHERE user_id = ? AND tenant_id = ? AND version = ?`),
-			userID, tenantID, version).Scan(&n, &bytes); err != nil {
+		if err := tx.QueryRowContext(ctx, s.store.rebind(`SELECT COUNT(*), `+sum+` FROM e2ee_key_backup WHERE user_id = ? AND version = ?`),
+			userID, version).Scan(&n, &bytes); err != nil {
 			return err
 		}
+		fits := func(more int64) bool { return maxBytes == 0 || bytes+more <= maxBytes }
 		now := time.Now().Unix()
 		for i, b := range sessions {
 			// A copy reaching further back replaces the stored one without taking a new row,
@@ -289,7 +296,7 @@ func (s *e2eeStore) PutBackupSessions(ctx context.Context, tenantID, userID stri
 				userID, tenantID, version, b.RoomID, b.SenderKey, b.SessionID).Scan(&cur, &curLen)
 			switch {
 			case err == nil && b.FirstIndex < cur:
-				if bytes-curLen+int64(len(b.Sealed)) > maxBytes {
+				if !fits(int64(len(b.Sealed)) - curLen) {
 					out.Refused = append(out.Refused, i)
 					continue
 				}
@@ -302,7 +309,7 @@ func (s *e2eeStore) PutBackupSessions(ctx context.Context, tenantID, userID stri
 			case err == nil:
 				out.Kept++
 			case errors.Is(err, sql.ErrNoRows):
-				if n+1 > maxSessions || bytes+int64(len(b.Sealed)) > maxBytes {
+				if n+1 > maxSessions || !fits(int64(len(b.Sealed))) {
 					out.Refused = append(out.Refused, i)
 					continue
 				}

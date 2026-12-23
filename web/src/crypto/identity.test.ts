@@ -938,6 +938,27 @@ describe('Round 3: key backup caps and generations', () => {
     expect(await alice.identityStatus()).toMatchObject({ backupFull: false });
   });
 
+  it('reads the whole backup in, however many keys come before the last', async () => {
+    const server = new FakeKeyServer();
+    const [alice, rk] = await firstDevice(server, 'u_alice');
+    const [bob] = await firstDevice(server, 'u_bob');
+    server.join('r1', 'u_alice', 'u_bob');
+    const m = await send('r1', bob, 'the last key');
+    expect(await read(alice, m)).toBe('the last key');
+    await vi.waitFor(() => expect(server.backups.get('u_alice')?.size).toBe(1));
+    // More than a self-hosted backup holds, ahead of it in paging order.
+    const many = Array.from({ length: 2100 }, (_, i) => ({ room_id: 'a', sender_key: 'k', session_id: String(i).padStart(4, '0'), first_index: 0, sealed: 'x' }));
+    const api = server.as('u_alice');
+    const real = api.getBackup;
+    api.getBackup = async (version, after) => {
+      const rest = after.room_id > 'a' ? [] : many.filter((e) => e.session_id > after.session_id);
+      return rest.length > 0 ? { sessions: rest.slice(0, 200), more: true } : real(version, after);
+    };
+    const laptop = await open(server, 'u_alice', 'alice_laptop', api);
+    expect(await laptop.restoreIdentity(rk)).toBe(1);
+    expect(await read(laptop, m)).toBe('the last key');
+  });
+
   it('signs backup writes for the current generation, so one from before a deletion cannot land', async () => {
     const server = new FakeKeyServer();
     const api = server.as('u_alice');

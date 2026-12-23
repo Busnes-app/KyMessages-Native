@@ -396,9 +396,10 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   `?unsealed=1`, which keeps a sealed one. Pin, backup and device-list writes and device
   cross-signatures carry master-key signatures that the store checks (`proofOf`, a
   `store.Proof`) against the master row it locks in the write's transaction. Backup rows carry
-  `sender_key`, a uint32 `first_index`, and are capped by `E2EEBackupMaxSessions` and
+  `sender_key`, a uint32 `first_index`, and are capped (`e2eeBackupCaps`) by `E2EEBackupMaxSessions` and
   `E2EEBackupMaxBytes` (2 MiB; the database is one 64 MiB capsule member), checked for inserts and
-  replacements alike; a write is signed for the backup generation (bumped by `DELETE`, which
+  replacements alike, or in multi mode by `E2EEHostedBackupMaxSessions` alone (no capsule there;
+  the count reads only the primary key, never the sealed text); a write is signed for the backup generation (bumped by `DELETE`, which
   answers it) and answers `{stored, kept, full, refused}`. Bodies are
   decoded strictly (`decodeIdentity`) and carry no secret field; every hybrid signature is
   verified for the caller's org and user before it is stored; versions are compare-and-swap

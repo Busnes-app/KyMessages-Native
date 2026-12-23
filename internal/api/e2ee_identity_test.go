@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ import (
 	"github.com/Busnes-app/ky-primitives/hybridsig"
 	"github.com/Busnes-app/ky-primitives/xwing"
 	"github.com/Busnes-app/ky_server_base/internal/api"
+	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/crypto"
 	"github.com/Busnes-app/ky_server_base/internal/e2eeid"
 	"github.com/Busnes-app/ky_server_base/internal/store"
@@ -448,6 +450,54 @@ func TestE2EEDeviceCrossSignatureAndQuery(t *testing.T) {
 	decodeBody(t, doBearerJSON(t, srv, http.MethodGet, "/api/v1/to-device?device_id="+b1.id, bobTok, nil, nil).Body.Bytes(), &mail)
 	if len(mail.Messages) != 1 || crossSig == nil || mail.Messages[0].SenderKeys["master_signature"] != crossSig {
 		t.Fatalf("mail from a signed-out cross-signed device = %+v, want master_signature %v", mail.Messages, crossSig)
+	}
+}
+
+// Hosted, a key backup is capped by its number of sessions alone; a single-tenant one also by
+// the bytes its recovery capsule has room for.
+func TestE2EEKeyBackupCaps(t *testing.T) {
+	t.Parallel()
+	hosted, st, cfg := newMultiTenantTestServer(t)
+	selfHosted := *cfg
+	selfHosted.Tenancy = config.TenancyConfig{Mode: config.TenancySingle}
+	single := api.NewServer(&selfHosted, st)
+	t.Cleanup(single.Close)
+	sealed := b64.EncodeToString(make([]byte, e2eeid.MaxSealedSession))
+	const batch = 100
+	for _, c := range []struct {
+		name, tenant string
+		srv          *api.Server
+		full         bool
+	}{{"hosted", orgA, hosted, false}, {"single", store.DefaultTenantID, single, true}} {
+		alice, tok := createOrgUser(t, st, "usr_e3c_"+c.name, "e3c"+c.name, "user", c.tenant)
+		id := newIdentity(t, c.tenant, alice.ID)
+		if rec := doBearerJSON(t, c.srv, http.MethodPut, "/api/v1/keys/master", tok, id.put(t, 0), nil); rec.Code != http.StatusOK {
+			t.Fatal(c.name, rec.Body.String())
+		}
+		var got struct {
+			Stored int
+			Full   bool
+		}
+		stored, batches := 0, api.E2EEBackupMaxBytes/(batch*len(sealed))+1
+		for b := range batches {
+			var rows []map[string]any
+			for i := range batch {
+				rows = append(rows, map[string]any{"room_id": "rm_1", "sender_key": b64.EncodeToString(bytes.Repeat([]byte{0xA}, 32)), "session_id": fmt.Sprintf("s%dx%d", b, i), "first_index": 0, "sealed": sealed})
+			}
+			rec := doBearerJSON(t, c.srv, http.MethodPut, "/api/v1/keys/backup", tok, id.backupWrite(t, 1, rows...), nil)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s: backup = %d %s", c.name, rec.Code, rec.Body.String())
+			}
+			decodeBody(t, rec.Body.Bytes(), &got)
+			stored += got.Stored
+		}
+		want := batches * batch
+		if c.full {
+			want = api.E2EEBackupMaxBytes / len(sealed)
+		}
+		if stored != want || got.Full != c.full {
+			t.Fatalf("%s: stored %d, full %v; want %d, %v", c.name, stored, got.Full, want, c.full)
+		}
 	}
 }
 

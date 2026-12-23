@@ -491,7 +491,7 @@ function RecoveryKeyGate({ gate, refresh }: { gate: GateState; refresh: () => vo
         {gate.backupFull && (
           <div className="chat-banner chat-banner-info" role="status">
             <ShieldAlert size={16} aria-hidden="true" />
-            <span>Your key backup is full: some messages are readable on this device but not backed up for a new one. They stay queued here.</span>
+            <span>Your key backup is full. Newer messages can only be read where you already use {names.chat}, not in a new browser or app. If you sign out here, this session ends or this browser’s data is cleared, you may not be able to read them again.</span>
           </div>
         )}
         {retry.pending && <PendingBanner exhausted={retry.exhausted} />}
