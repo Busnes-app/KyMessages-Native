@@ -3,15 +3,18 @@ package api_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/api"
 	"github.com/Busnes-app/ky_server_base/internal/auth"
+	"github.com/Busnes-app/ky_server_base/internal/crypto"
 	"github.com/Busnes-app/ky_server_base/internal/store"
 )
 
@@ -158,7 +161,7 @@ func TestExportOnlySignIn(t *testing.T) {
 	}
 }
 
-// An export-only session gets the public settings only, also an administrator's.
+// An export-only session gets the public settings and the version only, also an administrator's.
 func TestExportOnlySessionGetsPublicSettings(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -190,7 +193,10 @@ func TestExportOnlySessionGetsPublicSettings(t *testing.T) {
 		t.Fatalf("role %v %v", u, err)
 	}
 	out := settings(tok)
-	for _, k := range []string{"extra_settings", "db_driver", "scim_enabled", "version"} {
+	if out["version"] == nil { // the export page names it in the export
+		t.Errorf("settings without the version: %v", out)
+	}
+	for _, k := range []string{"extra_settings", "db_driver", "scim_enabled"} {
 		if _, found := out[k]; found {
 			t.Errorf("an export-only session read %s: %v", k, out[k])
 		}
@@ -220,6 +226,24 @@ func TestExportPermissionIsStoredForAnUnchangedOrg(t *testing.T) {
 	}
 }
 
+// A server version from before export-only sessions looks every session up by the SHA-256 of its
+// token and would treat one it finds as a full session. It must find none.
+func TestExportOnlySessionIsUnknownToAnOlderVersion(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	e := newSuspendEnv(t)
+	e.list(t, closing)
+	export := sessionCookie(e.exportSignIn(e.user.SSOSubject)).Value
+	for tok, want := range map[string]error{e.tok: nil, export: store.ErrNotFound} {
+		if _, err := e.st.Sessions().GetSession(ctx, crypto.SHA256Hex([]byte(tok))); !errors.Is(err, want) {
+			t.Errorf("the older lookup of %.4s = %v, want %v", tok, err, want)
+		}
+	}
+	if got, err := e.st.Sessions().GetSession(ctx, auth.SessionTokenHash(export)); err != nil || !got.ExportOnly {
+		t.Errorf("this version's lookup = %+v %v", got, err)
+	}
+}
+
 // An export-only session ends an hour after the sign-in, however much it is used.
 func TestExportOnlySessionLastsAnHour(t *testing.T) {
 	t.Parallel()
@@ -241,7 +265,7 @@ func TestExportOnlySessionLastsAnHour(t *testing.T) {
 }
 
 // noSessionRoutes never act for the session of the request: they are public, or check a credential
-// of their own (a signature, a guest or ring token, a pairing secret, an authorization code).
+// of their own (a signature, a guest token, a pairing secret, an authorization code).
 var noSessionRoutes = map[string]bool{
 	"GET /api/installer/network": true, "POST /api/installer/directory": true,
 	"POST /api/auth/sign-in-route": true, "GET /api/sso/kyidentity/login": true, "POST /api/sso/kyidentity/login": true,
@@ -249,7 +273,7 @@ var noSessionRoutes = map[string]bool{
 	"GET /auth/android/callback": true, "GET /.well-known/assetlinks.json": true,
 	"/api/sso/kyidentity/callback": true, "/api/sso/kyidentity/sync": true, "POST /api/sso/kyidentity/logout": true,
 	"/api/devices/pair/verify": true, "POST /api/devices/pair/poll": true, "GET /api/devices/pair/poll": true,
-	"GET /readyz": true, "POST /api/v1/webhooks/in/{id}": true, "POST /api/v1/wakes/{w}/claim": true, "POST /api/v1/rings/{ring_id}/decline": true,
+	"GET /readyz": true, "POST /api/v1/webhooks/in/{id}": true,
 	"GET /api/v1/rooms/{id}/calls/guest/{token}/ws": true, "POST /api/v1/rooms/{id}/calls/guest/{token}/join": true, "POST /api/v1/rooms/{id}/calls/guest/{token}/leave": true,
 	"PUT /api/meetings/{id}": true, "DELETE /api/meetings/{id}": true, "POST /api/suite/chat": true, "POST /api/suite/presence/lookup": true,
 	"POST /api/suite/presence/out-of-office": true, "POST /api/suite/presence/calendar": true, "POST /api/suite/presence/me": true,
@@ -258,41 +282,96 @@ var noSessionRoutes = map[string]bool{
 	"/api/": true, "GET /app-icon.png": true, "/": true,
 }
 
+// sessionReads counts the lookups of a session by its token.
+type sessionReads struct {
+	store.Store
+	n *atomic.Int64
+}
+
+func (s sessionReads) Sessions() store.SessionStore {
+	return sessionReadsStore{s.Store.Sessions(), s.n}
+}
+
+type sessionReadsStore struct {
+	store.SessionStore
+	n *atomic.Int64
+}
+
+func (s sessionReadsStore) GetSession(ctx context.Context, tokenHash string) (*store.Session, error) {
+	s.n.Add(1)
+	return s.SessionStore.GetSession(ctx, tokenHash)
+}
+
 // Every route the server registers, live connections included, refuses an export-only session,
 // unless it is one of auth.ExportRoutes or listed above as never acting for a session. A new route
-// has to be refused or listed.
+// has to be refused or listed. Each is tried as a browser calls it (cookies), with a JSON body, as
+// a WebSocket upgrade and as a multipart upload.
 func TestExportOnlySessionReachesOnlyTheExportRoutes(t *testing.T) {
 	t.Parallel()
 	e := newSuspendEnv(t)
 	e.list(t, closing)
 	tok := sessionCookie(e.exportSignIn(e.user.SSOSubject)).Value
+	var reads atomic.Int64
+	counting := api.NewServer(e.cfg, sessionReads{e.st, &reads})
+	t.Cleanup(counting.WaitDetached)
+	call := func(srv *api.Server, method, path, shape string) string {
+		body, header := "", map[string]string{}
+		switch shape {
+		case "json":
+			body, header["Content-Type"] = "{}", "application/json"
+		case "websocket":
+			header = map[string]string{"Connection": "Upgrade", "Upgrade": "websocket", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": "AAAAAAAAAAAAAAAAAAAAAA=="}
+		case "multipart":
+			body = "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"f.bin\"\r\n\r\nx\r\n--b--\r\n"
+			header["Content-Type"] = "multipart/form-data; boundary=b"
+		}
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		for k, v := range header {
+			req.Header.Set(k, v)
+		}
+		req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: tok})
+		req.AddCookie(&http.Cookie{Name: auth.CSRFCookieName, Value: "csrf"})
+		req.Header.Set(auth.HeaderCSRF, "csrf")
+		req.Header.Set("Origin", e.cfg.Server.AppURL)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return requestAnswer(rec)
+	}
+	if call(counting, http.MethodGet, "/api/auth/me", "json"); reads.Load() == 0 {
+		t.Fatal("the lookup of a session is not counted")
+	}
 	wild := regexp.MustCompile(`\{[^}]*\}`)
 	seen := map[string]bool{}
 	for _, pattern := range api.RoutePatternsForTest(e.srv) {
 		seen[pattern] = true
-		if noSessionRoutes[pattern] {
-			if auth.ExportRoutes[pattern] {
-				t.Errorf("%s is listed twice", pattern)
-			}
-			continue
+		if noSessionRoutes[pattern] && auth.ExportRoutes[pattern] {
+			t.Errorf("%s is listed twice", pattern)
 		}
 		method, path, ok := strings.Cut(pattern, " ")
 		methods := []string{method}
 		if !ok {
 			path, methods = pattern, []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete}
 		}
+		path = wild.ReplaceAllString(path, "x")
 		if auth.ExportRoutes[pattern] {
 			if pattern == "/api/auth/logout" {
 				continue // ends the session; TestExportOnlySignIn
 			}
-			if got := e.answer(t, methods[0], wild.ReplaceAllString(path, "x"), tok, nil); strings.HasPrefix(got, "403") {
+			if got := call(e.srv, methods[0], path, "json"); strings.HasPrefix(got, "403") {
 				t.Errorf("%s = %s, want it allowed", pattern, got)
 			}
 			continue
 		}
 		for _, m := range methods {
-			if got := e.answer(t, m, wild.ReplaceAllString(path, "x"), tok, map[string]any{}); got != "403 export_only" {
-				t.Errorf("%s %s = %s, want 403 export_only", m, path, got)
+			for _, shape := range []string{"json", "websocket", "multipart"} {
+				if noSessionRoutes[pattern] {
+					before := reads.Load()
+					if got := call(counting, m, path, shape); reads.Load() != before {
+						t.Errorf("%s %s (%s) = %s and looked the session up", m, path, shape, got)
+					}
+				} else if got := call(e.srv, m, path, shape); got != "403 export_only" {
+					t.Errorf("%s %s (%s) = %s, want 403 export_only", m, path, shape, got)
+				}
 			}
 		}
 	}

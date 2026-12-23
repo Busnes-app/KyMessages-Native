@@ -25,7 +25,7 @@ func TestExportOpenFollowsTheCurrentSnapshot(t *testing.T) {
 			t.Errorf("%s: open for export = %v, want %v", step, tenant.ExportOpen, want)
 		}
 		n++
-		tok := "export-" + string(rune('a'+n))
+		tok := ExportSessionPrefix + string(rune('a'+n))
 		err = f.s.Sessions().CreateSession(f.ctx, &Session{TokenHash: tok, UserID: "usr_a", ExpiresAt: time.Now().Add(time.Hour), SSOSession: SSOSession{ExportOnly: true}}, "")
 		if (err == nil) != want {
 			t.Errorf("%s: export-only session: %v, want one: %v", step, err, want)
@@ -43,6 +43,12 @@ func TestExportOpenFollowsTheCurrentSnapshot(t *testing.T) {
 	expect("the same snapshot, first read by this version", true)
 	if err := f.s.Sessions().CreateSession(f.ctx, &Session{TokenHash: "full", UserID: "usr_a", ExpiresAt: time.Now().Add(time.Hour)}, ""); err == nil {
 		t.Error("a full session was issued while only the export is open")
+	}
+	for _, sess := range []Session{{TokenHash: "plain", SSOSession: SSOSession{ExportOnly: true}}, {TokenHash: ExportSessionPrefix + "full"}} {
+		sess.UserID, sess.ExpiresAt = "usr_a", time.Now().Add(time.Hour)
+		if err := f.s.Sessions().CreateSession(f.ctx, &sess, ""); err == nil {
+			t.Errorf("a session was stored under a hash of the other form: %+v", sess)
+		}
 	}
 	if _, err := f.s.Chat().ApplyTenantLifecycle(f.ctx, "org-a", TenantStatusSuspended, 21); err != nil {
 		t.Fatal(err)
