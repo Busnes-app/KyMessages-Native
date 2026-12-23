@@ -50,12 +50,30 @@ describe('crypto store deletion', () => {
       });
       return r;
     });
-    await expect(deleteCryptoStores()).rejects.toThrow('disk failure');
+    await expect(deleteCryptoStores('u-c')).rejects.toThrow('disk failure');
   });
 
   it('rejects when the browser cannot list its databases', async () => {
     vi.spyOn(indexedDB, 'databases').mockRejectedValue(new DOMException('listing refused', 'UnknownError'));
     await expect(deleteCryptoStores()).rejects.toThrow('listing refused');
+  });
+
+  it.each([
+    ['leaves it out', () => Promise.resolve([]), undefined],
+    ['fails', () => Promise.reject(new DOMException('listing refused', 'UnknownError')), 'listing refused'],
+  ])("deletes the signed-in user's store by name when the list %s", async (_, list, error) => {
+    (await openCryptoStore('u-own')).close();
+    const spy = vi.spyOn(indexedDB, 'databases').mockImplementation(list);
+    const failed = await deleteCryptoStores('u-own').then(() => undefined, (e: Error) => e.message);
+    spy.mockRestore();
+    expect(await names()).not.toContain('kymessages-crypto-u-own');
+    expect(failed).toBe(error); // others may remain, so sign-out still warns
+  });
+
+  it("deletes the other users' stores with the signed-in user's", async () => {
+    for (const u of ['u-own', 'u-other']) (await openCryptoStore(u)).close();
+    await deleteCryptoStores('u-own');
+    expect(await names()).toEqual([]);
   });
 });
 

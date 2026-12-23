@@ -1160,13 +1160,14 @@ export async function abandonDevice(): Promise<void> {
 const DEVICE_READ_MS = 1000;
 
 export async function forgetCryptoStore(): Promise<void> {
+  const own = session?.userId;
   stopE2EE();
   endSession();
   deletedElsewhere = false;
   // Best effort: a device read that fails or stalls must never stop the wipe.
   const devices = await Promise.race([storedDevices().catch(() => []), new Promise<[]>((r) => setTimeout(r, DEVICE_READ_MS, []))]);
   for (const d of devices) if (!settled.has(retireKey(d))) saveAbandoned(d);
-  await deleteCryptoStores();
+  await deleteCryptoStores(own);
 }
 
 /**

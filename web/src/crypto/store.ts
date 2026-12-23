@@ -202,11 +202,19 @@ export function deleteCryptoStore(userId: string): Promise<void> {
   return typeof indexedDB === 'undefined' ? Promise.resolve() : deleteDb(DB_PREFIX + userId);
 }
 
-/** Deletes every KyMessages crypto store in this browser, for sign-out; rejects if any remains. */
-export async function deleteCryptoStores(): Promise<void> {
+/**
+ * Deletes every KyMessages crypto store in this browser, for sign-out; rejects if any remains.
+ * The signed-in user's goes by name too: Firefox's list can leave out one just being created.
+ */
+export async function deleteCryptoStores(ownUserId?: string): Promise<void> {
   if (typeof indexedDB === 'undefined') return;
-  const dbs = await indexedDB.databases();
-  const results = await Promise.allSettled(dbs.filter((d) => d.name?.startsWith(DB_PREFIX)).map((d) => deleteDb(d.name!)));
+  const own = ownUserId === undefined ? undefined : DB_PREFIX + ownUserId;
+  const listed = async () => {
+    const dbs = await indexedDB.databases();
+    return Promise.allSettled(dbs.filter((d) => d.name?.startsWith(DB_PREFIX) && d.name !== own).map((d) => deleteDb(d.name!)));
+  };
+  const [mine, others] = await Promise.allSettled([own === undefined ? undefined : deleteDb(own), listed()]);
+  const results = [mine, others, ...(others.status === 'fulfilled' ? others.value : [])];
   const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
   if (failed) throw failed.reason;
 }

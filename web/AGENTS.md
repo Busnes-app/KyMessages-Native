@@ -112,7 +112,8 @@ Owns user interface components, service worker caching, PWA installation manifes
   replaces the device retirement touched (`replaceDevice(expected)`), once `RETIRE_MS` passed
   even if the `DELETE` hangs, and fences an attempt that had not reached a device yet; late
   confirmations only update a record still pending (`markAbandoned`); a stored device found pending at start is reset into a new one before it runs;
-  a clean sign-out's wipe skips devices this tab settled.
+  a clean sign-out's wipe skips devices this tab settled. The wipe deletes the signed-in user's
+  store by name besides those `indexedDB.databases()` lists.
   `pqc/index.ts` reloads a module that is not running, bounds a whole start (fetch, compile,
   hand-over) by `PQC_START_MS`, and starts Go with its generation in `argv`, which Go hands back
   to `kyPQCReady` with its call, so only the newest start installs one (a timeout is

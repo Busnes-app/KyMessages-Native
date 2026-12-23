@@ -229,6 +229,17 @@ describe('the signed-in device', () => {
     expect((await indexedDB.databases()).filter((d) => d.name?.startsWith('kymessages-crypto-'))).toEqual([]);
   });
 
+  it('deletes the store by name when the browser leaves it out of its list', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => json({ error: 'down' }, 503)));
+    void startE2EE('u_alice').catch(() => undefined); // still starting
+    const stores = async () => (await indexedDB.databases()).filter((d) => d.name?.startsWith('kymessages-crypto-'));
+    await vi.waitFor(async () => expect(await stores()).toHaveLength(1));
+    const spy = vi.spyOn(indexedDB, 'databases').mockResolvedValue([]);
+    await forgetCryptoStore();
+    spy.mockRestore();
+    expect(await stores()).toEqual([]);
+  });
+
   it.each(['upload', 'mailbox'])('signs back in as the same user while the old %s remains stalled', async (stalledPath) => {
     let stalledSignal: AbortSignal | null | undefined;
     let release = () => {};
