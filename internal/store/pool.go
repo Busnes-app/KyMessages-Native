@@ -80,7 +80,7 @@ func (c *chatStore) numberedUsagesSQL(orgs int) string {
 }
 
 // poolUsedSQL is the bytes org t stores: posted and staged attachments, retained versions and
-// live upload reservations (one parameter: now, Unix ms). Migration 89's indexes answer the first two.
+// live upload reservations (one parameter: now, Unix ms). The background indexes answer the first two.
 const poolUsedSQL = `COALESCE((SELECT SUM(a.size_bytes) FROM attachments a WHERE a.tenant_id = t.id), 0) +
 	COALESCE((SELECT SUM(v.size_bytes) FROM retained_attachment_versions v WHERE v.tenant_id = t.id), 0) +
 	COALESCE((SELECT SUM(r.reserved_bytes) FROM attachment_upload_reservations r WHERE r.tenant_id = t.id AND r.expires_at > ?), 0)`
