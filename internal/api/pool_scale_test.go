@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,9 +16,9 @@ import (
 	"github.com/Busnes-app/ky_server_base/internal/testdb"
 )
 
-// slowLink forwards TCP to target, delaying every chunk by delay each way: a database reached
-// through a router, where each round trip costs about 2*delay whatever the query.
-func slowLink(t *testing.T, target string, delay time.Duration) string {
+// countingLink forwards TCP to target and counts the round trips: each time the client sends
+// after the server did. How often a message is split does not matter.
+func countingLink(t *testing.T, target string) (addr string, roundTrips *atomic.Int64) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -25,35 +26,23 @@ func slowLink(t *testing.T, target string, delay time.Duration) string {
 	}
 	var wg sync.WaitGroup
 	t.Cleanup(func() { _ = ln.Close(); wg.Wait() })
-	pipe := func(dst, src net.Conn) {
+	roundTrips = new(atomic.Int64)
+	pipe := func(dst, src net.Conn, saw func()) {
 		defer wg.Done()
-		type chunk struct {
-			at time.Time
-			b  []byte
-		}
-		ch := make(chan chunk, 1024)
-		go func() {
-			defer close(ch)
-			for {
-				buf := make([]byte, 32<<10)
-				n, err := src.Read(buf)
-				if n > 0 {
-					ch <- chunk{time.Now().Add(delay), buf[:n]}
-				}
-				if err != nil {
+		defer dst.Close()
+		defer src.Close()
+		buf := make([]byte, 32<<10)
+		for {
+			n, err := src.Read(buf)
+			if n > 0 {
+				saw()
+				if _, err := dst.Write(buf[:n]); err != nil {
 					return
 				}
 			}
-		}()
-		for c := range ch {
-			time.Sleep(time.Until(c.at))
-			if _, err := dst.Write(c.b); err != nil {
-				break
+			if err != nil {
+				return
 			}
-		}
-		_ = dst.Close()
-		_ = src.Close()
-		for range ch {
 		}
 	}
 	wg.Add(1)
@@ -69,18 +58,24 @@ func slowLink(t *testing.T, target string, delay time.Duration) string {
 				_ = c.Close()
 				continue
 			}
+			var answered atomic.Bool
+			answered.Store(true)
 			wg.Add(2)
-			go pipe(s, c)
-			go pipe(c, s)
+			go pipe(s, c, func() {
+				if answered.Swap(false) {
+					roundTrips.Add(1)
+				}
+			})
+			go pipe(c, s, func() { answered.Store(true) })
 		}
 	}()
-	return ln.Addr().String()
+	return ln.Addr().String(), roundTrips
 }
 
-// At about 1,000 orgs the periodic storage report must finish within its one-minute tick with
-// every org granted, also when each database round trip costs a few milliseconds (UAT reaches
-// PostgreSQL through a router). Reporting used to take several round trips per org inside each
-// 500-org batch's 5-second limit, so every batch timed out and no org was ever granted.
+// The periodic storage report costs a fixed number of database round trips per batch of 500 orgs.
+// Reporting used to take several per org inside each batch's 5-second limit, so with about 1,000
+// orgs and a database behind a router every batch timed out and no org was ever granted. The round
+// trips are the proof, not the time: a busy machine can take longer than the limit.
 func TestPoolReportScalesToAThousandOrgs(t *testing.T) {
 	t.Parallel()
 	const orgs = 1200
@@ -96,12 +91,13 @@ func TestPoolReportScalesToAThousandOrgs(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	var roundTrips *atomic.Int64 // PostgreSQL only
 	if db.Driver == "postgres" {
 		u, err := url.Parse(db.DSN)
 		if err != nil {
 			t.Fatal(err)
 		}
-		u.Host = slowLink(t, u.Host, time.Millisecond)
+		u.Host, roundTrips = countingLink(t, u.Host)
 		db.DSN = u.String()
 		db.MaxOpenConns, db.MaxIdleConns = 25, 5 // production's pool (factory.go)
 	}
@@ -118,13 +114,25 @@ func TestPoolReportScalesToAThousandOrgs(t *testing.T) {
 	srv := api.NewServer(cfg, st)
 	t.Cleanup(func() { srv.WaitDetached() })
 
-	run, cancel := context.WithTimeout(ctx, 50*time.Second) // poolLoop's limit
+	const hang = 5 * time.Minute
+	api.SetPoolBatchLimitForTest(srv, hang)
+	run, cancel := context.WithTimeout(ctx, hang)
 	defer cancel()
-	start := time.Now()
-	if err := srv.RefreshPool(run, time.Now()); err != nil {
-		t.Fatalf("storage report after %s: %v", time.Since(start), err)
+	var before int64
+	if roundTrips != nil {
+		before = roundTrips.Load()
 	}
-	t.Logf("%d orgs reported in %s over %d requests", orgs, time.Since(start), pool.calls.Load())
+	if err := srv.RefreshPool(run, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if roundTrips != nil {
+		// About 50 for the 3 batches. One more per org would add 1,200.
+		n := roundTrips.Load() - before
+		t.Logf("%d round trips for %d orgs", n, orgs)
+		if n > 100 {
+			t.Fatalf("%d database round trips for %d orgs, want a fixed number per batch", n, orgs)
+		}
+	}
 	usages, err := seed.Chat().PoolUsages(ctx, time.Now().UnixMilli(), "")
 	if err != nil {
 		t.Fatal(err)

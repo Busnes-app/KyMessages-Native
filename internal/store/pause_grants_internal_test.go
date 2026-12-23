@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"testing"
 	"time"
 )
@@ -86,5 +87,73 @@ func TestDeletionDuringAPausingSweepStaysPending(t *testing.T) {
 	complete(true)
 	if pending() != 0 {
 		t.Fatal("still pending after the sessions ended")
+	}
+}
+
+// The same on PostgreSQL with the two really at once: the deletion has done everything but commit
+// when the sweep that kept the sessions completes. The sweep waits for it on the tenant row and
+// then sees it; without the row lock it would drop the pending revocation the deletion relies on.
+func TestDeletionCommittingDuringAPausingSweepStaysPending(t *testing.T) {
+	t.Parallel()
+	s, _ := callRoutingStore(t)
+	if s.driver != "postgres" {
+		t.Skip("PostgreSQL only: SQLite runs one transaction at a time")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	const org = "org-late-delete"
+	if _, err := s.Chat().EnsureTenant(ctx, org); err != nil {
+		t.Fatal(err)
+	}
+	apply := func(status string, rev int64) error {
+		return s.Chat().ApplyTenantDirectory(ctx, TenantDirectoryEntry{TenantID: org, Status: status, Enabled: true, Valid: true, Revision: rev})
+	}
+	if err := apply(TenantStatusSuspended, 1); err != nil {
+		t.Fatal(err)
+	}
+	// A deletion stops at its commit until the gate opens.
+	for _, stmt := range []string{
+		`CREATE FUNCTION gate() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock_shared(4242); RETURN NULL; END $$`,
+		`CREATE CONSTRAINT TRIGGER gate AFTER UPDATE ON tenants DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.status = 'deleted') EXECUTE FUNCTION gate()`,
+	} {
+		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gate, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = gate.Rollback() }()
+	if _, err := gate.ExecContext(ctx, `SELECT pg_advisory_xact_lock(4242)`); err != nil {
+		t.Fatal(err)
+	}
+	blocked := func(want int, done <-chan error) { // until want statements wait, or done answers
+		for len(done) == 0 {
+			var n int
+			if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			if n >= want {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	deleted, completed := make(chan error, 1), make(chan error, 1)
+	go func() { deleted <- apply(TenantStatusDeleted, 2) }()
+	blocked(1, deleted)
+	go func() { completed <- s.Chat().CompleteTenantRevocation(ctx, org, false) }()
+	blocked(2, completed)
+	if err := gate.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	for _, done := range []<-chan error{deleted, completed} {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if ids, err := s.Chat().PendingTenantRevocations(ctx); err != nil || len(ids) != 1 {
+		t.Fatalf("pending revocations %v (%v), want the deletion's", ids, err)
 	}
 }

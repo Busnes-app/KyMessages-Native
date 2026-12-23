@@ -25,14 +25,36 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
 
 - Hosted keyring handoff (multi mode only; self-hosted never runs it, golden tests unchanged): `POST /api/sso/kyidentity/login` with `{keyring_pk, return_to, retry}` returns the authorize URL; `keyring_pk` is validated by `keyringhandoff.ValidatePublicKey` (X-Wing only), `return_to` must be a same-origin path with no fragment, and a GET carrying `keyring_pk` is a 400. A keyring flow's `ky_kpk_`, `ky_pkce_`, `ky_nonce_` and `ky_return_` cookies live `keyringFlowTTL` (600 s, the handoff's ten minutes) instead of 300 s. The callback refuses an ID token whose `keyring_handoff.org_id` differs from `org_id`, then stores a `keyringhandoff.Binding` in `session_keyring_bindings` (60 s, `SetKeyringBinding`) and sets `sessions.keyring_expected` (1 token carried `keyring_handoff`, 2 it did not: administrators, staff and export-only sessions); `POST /api/auth/sso/keyring-binding` (session and CSRF for cookies, Bearer-safe for native, `no-store`, 10 per minute per session) deletes and returns it once, 404 on replay or expiry. `/api/auth/me` adds `keyring: "expected"|"declined"` and `/api/settings` adds `keyring: {issuer, client_id, redirect_uri}` in multi mode only. Never log the binding (it holds the spent code and nonce), `keyring_pk`, or any `#kh=` value. Chat's first write stays gated by session age (`e2eeFresh`), not by `delivered`. Tests: `sso_keyring_test.go`, `e2ee_keyring_wrap_test.go`.
 - Native Android keyring handoff (Wave 3 `1a`, multi mode only; 404 in single mode): `POST /api/sso/kyidentity/native/start` accepts `{keyring_pk, code_challenge, code_challenge_method:"S256", fresh?}` (per-leaf `/32`/`/64` 20/min rate limit, hierarchical `/64`+`/56`+`/48` and `/32`+`/24` row quotas with 60 s-floored fair eviction, stores `SHA-256(keyring_pk)` for 18 min, adds `prompt=login&max_age=0` when `fresh: true`). `POST /api/sso/kyidentity/native/exchange` (`mintsSession`, JSON-only) atomically consumes the flow, verifies PKCE `S256` and `SHA-256(keyring_pk)`, maps KyIdentity `invalid_grant` to `400 code_expired`, mints a Bearer-only session (`IssueNativeSession`; its `kyn_` token is refused as a cookie), and records the 60 s binding. `GET /auth/android/callback` serves a fail-closed strict-CSP fallback page clearing `#kh=`; `GET /.well-known/assetlinks.json` serves configured `KY_ANDROID_ASSETLINKS_JSON` with 200 JSON and no redirects (404 when unset). `writeAuthError` distinguishes `401 session_revoked` (100-day `session_revocations` tombstone; a revocation upgrades an expiry tombstone) vs `401 session_expired` vs generic `401` for unknown tokens. `currentUser`, the WebSocket upgrade and every `/api/v1` route answer through it; an expired session is deleted on first sight (its triggers retire call seats) and tombstoned as expired, so `session_expired` is stable. Tests: `sso_native_test.go`.
+- `handleLogout` uses `AuthenticateSignOut`, the only call that gets the user and session of an org that
+  is not active: that sign-out deletes the named push endpoint too. `AuthenticateRequest` returns neither
+  with an error (`TestSignOutWhileSuspendedEndsPush`).
+- A live socket whose session only expired (`chat.ErrSessionExpired`, from the hub's sweep or
+  `ExpireSession`) closes with 1008. An app's socket (`chat.NativeApp`, `SessionKindNative`) gets no
+  `auth.revoked` first, because apps delete their local data on it; its reconnect is answered 401
+  `session_expired`. A browser still gets `auth.revoked` (`TestHubExpiredSessionClosesAnAppWithoutAuthRevoked`).
 - `POST /api/sso/kyidentity/logout` is public and CSRF-exempt: its credential is the verified
   logout_token form field (64 KiB maximum, exactly one). Refused tokens/replays return 400;
-  unavailable storage returns 503. Accepted logout publishes session-specific WS revocations
+  unavailable storage returns 503. Tokens are checked first, 8 at a time, and only invalid ones are limited: 400, then 429 after 60 a minute from
+  one client address, counted per replica in memory (`checkLogout`). A valid one always passes: KyIdentity sends very many at once, and others may
+  share its address (`TestLogoutLimitCountsInvalidTokensOnly`). A token is checked with the keys already read. One that names
+  another key waits, without holding one of the 8 places, for one shared read of KyIdentity's keys, at most one every
+  5 seconds (`TestLogoutsWithUnknownKeysHoldUpNoOther`). If they can't be read, hold no usable key (`TestLogoutKeepsTheLastUsableKeys`; the last good ones stay in use), or the read began before the token came,
+  the answer is 503 and nothing counts (`sso.ErrLogoutUnchecked`, `TestLogoutDuringAKeyOutageIsNotAnInvalidToken`,
+  `TestLogoutAfterAKeyRotationIsAcceptedOnRetry`). Accepted logout publishes session-specific WS revocations
   across pods. In multi mode a logout with `ky_reason: "org_not_active"` (KyIdentity ended the
-  sign-ins because of the org, not the person) revokes nothing: `refreshOrgStatus` applies
+  sign-ins because of the org, not the person) revokes nothing. The subject must belong to the token's org (400 otherwise, as
+  for a sign-out); an unknown one is answered 200 and reads nothing (`SSOLogoutAccount`). `refreshOrgStatus` applies
   KyIdentity's current org list, or answers 503 so it is redelivered; an org already refused is
-  not read again, and an active one is left as it is (`TestLogoutCausedByTheOrgKeepsTheSession`).
-  Any other reason, or none, is a sign-out. Verified logouts for an unprovisioned subject retain an identity fence for
+  not read again, waiting deliveries share one read (`joinedRead`: one at a time, never one that
+  began before the delivery came; `TestLogoutsCausedByTheOrgShareOneRead`), and an active one is left as it is (`TestLogoutCausedByTheOrgKeepsTheSession`).
+  It spends neither jti nor sid, so the same logout sent again without a reason still revokes the
+  kept session (`TestLogoutAfterOrgNotActiveRevokesTheKeptSession`). `ky_reason: "sign_in_again"`
+  (KyIdentity was restored from a backup), in either mode, ends the sessions as expired
+  (`ApplySSOSignInAgain`, `Hub.ExpireSession`): 401 `session_expired`, on which apps keep their data;
+  a later logout without a reason makes it `session_revoked`
+  (`TestSignInAgainLogoutExpiresTheSession`). Any other reason, or none, is a sign-out. A replica
+  older than these reasons takes both for a sign-out and closes an expired session's sockets with `auth.revoked`: every
+  replica is updated, and connections to old ones have ended, before KyIdentity sends a reason. Verified logouts for an unprovisioned subject retain an identity fence for
   the first callback; they do not create an account. Register this URI on the KyIdentity OAuth client.
 - The SSO callback reads the database revocation generation before exchange and carries the
   verified IdP issuer/sid/iat into session issuance. Both device pairing steps inherit that binding.
@@ -219,8 +241,8 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   up to 500 orgs costs a fixed number of database round trips, not several per org: one
   statement takes every org's lease (`AcquireLeases`), one transaction numbers every report
   (`NextPoolReports`), one more stores the grants (`SetPoolGrants`) and one statement releases the
-  leases (`ReleaseLeases`); 1,200 orgs behind a 2 ms round trip report well inside one batch's
-  5-second limit (`TestPoolReportScalesToAThousandOrgs`). One org's failure costs only its own
+  leases (`ReleaseLeases`); about 50 for 1,200 orgs
+  (`TestPoolReportScalesToAThousandOrgs` counts them; it has no time limit but for a hang). One org's failure costs only its own
   report: stale fences are written after the batch's grants are stored, one that cannot be is reported, and a failed batch does not stop the next (`TestPoolBatchKeepsOtherGrantsWhenAStaleFenceFails`).
   No step waits for a row of one org in a batch: an org whose `tenants` or `job_leases` row another
   transaction holds is skipped, for its lease, report number, grant, stale fence and the end of its
@@ -308,7 +330,12 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   (`TestInstallerRefusalReasonIsLogged`); bundles carry file references, so no reason holds a secret. `GET /api/installer/network` deliberately exposes only
   `clientIp`, `proxyHeadersTrusted`, `scheme`, with `no-store`, using native peer trust.
 - `POST /api/installer/directory` and the managed suite sync alias verify the protected
-  HMAC credential before owned, revision-fenced authority updates.
+  HMAC credential before owned, revision-fenced authority updates. 422 means the delivery can never
+  apply (`store.ErrDirectoryRefused`); any other store error is 503 with `Retry-After`
+  (`TestInstallerDirectoryAnswersTemporaryFailuresWith503`).
+  So is this server's own setup, record (`store.ErrDirectoryState`) or credential missing or
+  unreadable. Every 503 of the route goes through `directoryUnavailable`, which logs a fixed
+  category, never the cause.
 - Installer ownership settings (`installer.*`) are omitted from `extra_settings`.
 - `POST /api/v1/messages/state {ids}` (1–50) answers which messages the caller can still read (a member of the room, in their org), with `deleted` and `edited_at` and never the text; on-device search checks its hits with it. It reads the primary.
 - Attachment uploads (`attachment_handlers.go`, E5): `?encrypted=1` (exactly once, a well-formed query, no other parameter) is client ciphertext. It must be the only multipart part (anything else is 400, so no key or name rides along), and that is checked as the part is read (`soleFile`), so a refused body never becomes a blob; it is stored as `encrypted.bin`, `application/octet-stream`, never sniffed (`blobs.PutOptions{Opaque: true}`), and serves only as an attachment download. Without it every session, a bot's too (E4), gets 400 `e2ee_required`. Before the blob is written the upload queues its key in `pending_blob_deletes` (`QueueUploadIntent`, due after the upload's deadline); the upload commit consumes the unclaimed intent with the attachment insert. A blob write failure can erase immediately (`abandonUpload`). After a metadata commit error the persisted intent decides cleanup because the transaction may already have committed. Any failure explicitly reported before commit was attempted queues the published blob for cleanup (`TestChatLatePublicationQueuesCleanupAfterIntentWasSwept`). The write deadline covers body transfer and storage for upload, and opening and streaming for download (`TestChatAttachmentTransfersExtendHTTPWriteDeadline`). Staged deletion and expiry queue the key with the row; the attachment sweep drains due entries in every mode, leasing unattributed ones first, so a commit arriving after its lease refuses (408). A read error while looking for another part (an overflowing body) stays that error (`TestChatAttachmentBlobRemovalsAreDurable`). Quotas count ciphertext; uploads allow 60 a minute (a file and its thumbnail are two). An encrypted message takes up to 20 attachment IDs (10 files and their thumbnails); bootstrap reports `max_per_message` 10 (`TestChatAttachmentsEncryptedUploadsAreOpaque`, `TestChatAttachmentsRefusedUploadsReleaseEverything`). Editing an e2ee message with attachments keeps its first envelope as `original_body` (store migration 69), which holds the file keys; deletion clears it (`TestChatEncryptedEditKeepsTheFirstEnvelopeOfAMessageWithFiles`). `GET /api/v1/rooms/{id}/messages/{mid}` serves one message to a member from the primary (membership too), for clients refetching the row a slim bus frame names. `GET /api/v1/rooms/{id}/messages?after=N` (a poll) checks membership and reads the page in one primary statement (`ListMemberMessagesAfter`): a non-member gets 404 before any cursor check, a member with nothing new gets 200 and an empty list; the newest page and `before` pages keep the membership check on the primary and the list on the replica (`room_poll_test.go`, which also counts the statements).

@@ -51,6 +51,8 @@ type Server struct {
 	blobsErr  error
 	// Tests shorten the retained-version expiry limits; zero keeps the defaults.
 	retainedReadLimit, retainedBudget time.Duration
+	// Tests lengthen a storage report batch's limit; zero keeps poolSyncTimeout.
+	poolBatchLimit time.Duration
 	// Tests shorten the org purge's upload settle window; zero keeps uploadSettle.
 	purgeSettle time.Duration
 	// Tests shorten the queued-delete sweep's per-object deadline; zero keeps blobEraseTimeout.
@@ -74,6 +76,10 @@ type Server struct {
 	sessions         *auth.SessionManager
 	pairing          *devices.PairingService
 	kyidentity       *sso.KyIdentityClient
+	orgStatus        joinedRead     // KyIdentity's org list, read for logouts (refreshOrgStatus)
+	logoutVerifies   chan struct{}  // slots for checkLogout
+	logoutFails      attemptLimiter // invalid logout tokens by address, never shared (checkLogout)
+	logoutKeysEvery  time.Duration  // logoutKeysInterval, set by tests
 	directoryChanged func()
 	scim             *scim.Server
 	chatHub          *chat.Hub
@@ -433,6 +439,8 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		// report success.
 		return errors.Join(callMgr.RemoveUser(ctx, userID), chatHub.RevokeUser(ctx, userID), s.revokeAgentsForOwner(ctx, userID))
 	}
+	s.logoutVerifies = make(chan struct{}, logoutVerifySlots)
+	s.logoutKeysEvery = logoutKeysInterval
 	kyidentity.OnUserRevoked(revokeUser)
 	kyidentity.OnUserPaused(func(ctx context.Context, userID string) error {
 		return errors.Join(callMgr.RemoveUser(ctx, userID), chatHub.PauseUser(ctx, userID), s.revokeAgentsForOwner(ctx, userID))

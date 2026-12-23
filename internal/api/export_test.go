@@ -26,6 +26,12 @@ func CallStateForTest(s *Server, roomID string) *chat.CallStatePayload {
 	return s.calls.GetState(roomID)
 }
 
+// LogoutSlotsForTest are the places in which logout tokens are checked.
+func LogoutSlotsForTest(s *Server) chan struct{} { return s.logoutVerifies }
+
+// SetLogoutKeysIntervalForTest sets the least time between two reads of KyIdentity's keys.
+func SetLogoutKeysIntervalForTest(s *Server, d time.Duration) { s.logoutKeysEvery = d }
+
 // SetRecoveryClientForTest replaces the KyRecovery pairing client. Test-only: this file is not
 // part of the package build.
 func SetRecoveryClientForTest(s *Server, p recoveryClient) { s.recovery = p }
@@ -157,6 +163,9 @@ func AgeGuestsUnservedForTest(s *Server, d time.Duration) {
 }
 
 const GuestKeepAfterOutageForTest = guestKeepAfterOutage
+
+// SetPoolBatchLimitForTest replaces the time limit of a storage report batch. Test-only.
+func SetPoolBatchLimitForTest(s *Server, d time.Duration) { s.poolBatchLimit = d }
 
 // RefreshPoolEarly is RefreshPool six minutes before a fresh grant would be due.
 func (s *Server) RefreshPoolEarly(ctx context.Context) error {

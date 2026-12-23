@@ -1444,6 +1444,11 @@ func deleteGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string) 
 	if err := upgradeExpiredTombstonesTx(ctx, st, tx, userID, "", time.Now().UTC()); err != nil {
 		return err
 	}
+	return deleteGrantRows(ctx, st, tx, userID)
+}
+
+// deleteGrantRows deletes the user's grants without recording anything about their sessions.
+func deleteGrantRows(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string) error {
 	// e2ee_pairings: a pending QR offer is a short-lived grant of the account's encryption keys.
 	for _, table := range []string{"sessions", "mfa_challenges", "device_pairings", "push_subscriptions", "e2ee_pairings"} {
 		if _, err := tx.ExecContext(ctx, st.rebind("DELETE FROM "+table+" WHERE user_id = ?"), userID); err != nil {

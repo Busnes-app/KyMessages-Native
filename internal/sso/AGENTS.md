@@ -12,7 +12,11 @@ Owns the application adapters around KyIdentity OAuth/OIDC login and the HMAC-SH
 - `VerifyLogout` accepts only RS256 `logout+jwt` for the configured issuer/client, with a
   two-minute iat/exp window, jti, subject, back-channel event and no nonce/token_use.
   Multi mode requires a canonical org_id; the database compares it with the subject's account.
-  `LogoutClaims.Reason` (`ky_reason`) is `LogoutOrgNotActive` when the org caused the logout.
+  `LogoutClaims.Reason` (`ky_reason`) is `LogoutOrgNotActive` when the org caused the logout,
+  and `LogoutSignInAgain` when KyIdentity was restored from a backup. It checks with
+  the discovery and keys `ReadLogoutKeys` read last (its own copy, used for five minutes, no client secret) and
+  never waits for the network. `ErrLogoutUnchecked` says nothing about the token: read the keys and check
+  again. A token naming an unknown key is invalid only if the keys were read after it arrived.
 - `revokeTenant` is the one sweep of an org that stopped serving (webhook and tenancy sync): a
   deleted org's members lose their sessions (`DeleteUserSessions`, `OnUserRevoked`), any other org's
   keep them (`PauseUserGrants`, `OnUserPaused`).
@@ -53,7 +57,8 @@ Owns the application adapters around KyIdentity OAuth/OIDC login and the HMAC-SH
 
 - Managed setup requires verified issuer/sub ownership and reads the client credential
   from its protected reference per flow. Login redirects can reuse the configured issuer's
-  discovery metadata after this check; the exchange and logout still use current discovery.
+  discovery metadata after this check; the exchange still uses current discovery, and logout
+  one at most five minutes old.
   Native global roles, email and usernames do not authorize managed account creation or
   administration.
 - In managed mode the suite sync route uses the installer directory handler: positive
