@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { Chat } from './Chat';
-import { HybridCallController } from '../rtc/hybridCall';
+import { CALL_BLOCKED, CALL_LOST, HybridCallController } from '../rtc/hybridCall';
 import { deliverKey, fakeEnvelope, heldOpenCount, holdFakeOpens, resetFakeE2EE, setFakeIdentity, setFakeStarted, setFakeUnavailable, storeKeySilently } from '../chat/e2eeFake';
 
 // Pages run without the WebAssembly core; crypto/engine.test.ts covers the real one.
@@ -312,8 +312,8 @@ describe('Native Chat page', () => {
     await waitFor(() => expect(onAuthRevoked).toHaveBeenCalledTimes(1));
   });
 
-  it('says that a call was lost and joins it again on request', async () => {
-    let ctrl: { opts: { onLost(video: boolean): void } } | undefined;
+  it.each([CALL_LOST, CALL_BLOCKED])('says that a call was lost and joins it again on request: %s', async (why) => {
+    let ctrl: { opts: { onLost(video: boolean, why: string): void } } | undefined;
     const start = vi.spyOn(HybridCallController.prototype, 'start').mockImplementation(async function (this: unknown) { ctrl = this as typeof ctrl; });
     const joins: unknown[] = [];
     let left: (() => void) | undefined;
@@ -340,8 +340,8 @@ describe('Native Chat page', () => {
       await screen.findByRole('heading', { name: 'Welcome to #general' });
       fireEvent.click(screen.getByRole('button', { name: 'Audio call' }));
       await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
-      act(() => ctrl!.opts.onLost(true));
-      expect((await screen.findByText(/connection to the call was lost/)).closest('[role="alert"]')).toBeTruthy();
+      act(() => ctrl!.opts.onLost(true, why));
+      expect((await screen.findByText(why)).closest('[role="alert"]')).toBeTruthy();
       const again = screen.getByRole('button', { name: 'Join again' });
       expect(again).toHaveProperty('disabled', true); // the old seat is not given back yet
       left!();
@@ -349,7 +349,7 @@ describe('Native Chat page', () => {
       fireEvent.click(again);
       await waitFor(() => expect(start).toHaveBeenCalledTimes(2));
       expect(joins.at(-1)).toMatchObject({ video: true });
-      expect(screen.queryByText(/connection to the call was lost/)).toBeNull();
+      expect(screen.queryByText(why)).toBeNull();
     } finally {
       start.mockRestore();
     }

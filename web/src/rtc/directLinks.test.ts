@@ -1,0 +1,149 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ChatSocket } from '../chat/client';
+import type { CallJoinResponse, CallPeer } from '../chat/types';
+import { CALL_BLOCKED, CALL_LOST, HybridCallController, LINK_GRACE_MS, LINK_LIMIT_MS, type HybridCallSnapshot } from './hybridCall';
+
+// Direct links that do not connect, or stop working: the call never looks as if it were running.
+
+class Link {
+  static all: Link[] = [];
+  signalingState = 'stable';
+  iceConnectionState = 'new';
+  localDescription: RTCSessionDescriptionInit | null = null;
+  remoteDescription: RTCSessionDescriptionInit | null = null;
+  oniceconnectionstatechange: (() => void) | null = null;
+  close = vi.fn();
+  constructor() { Link.all.push(this); }
+  async createOffer() { return { type: 'offer' as const, sdp: 'o' }; }
+  async createAnswer() { return { type: 'answer' as const, sdp: 'a' }; }
+  async setLocalDescription(d: RTCSessionDescriptionInit) { this.localDescription = d; this.signalingState = d.type === 'offer' ? 'have-local-offer' : 'stable'; }
+  async setRemoteDescription(d: RTCSessionDescriptionInit) { this.remoteDescription = d; this.signalingState = d.type === 'offer' ? 'have-remote-offer' : 'stable'; }
+  ice(state: string) { this.iceConnectionState = state; this.oniceconnectionstatechange?.(); }
+}
+class EmptyStream { getTracks() { return []; } getAudioTracks() { return []; } getVideoTracks() { return []; } }
+
+const person = (id: string): CallPeer => ({ peer_id: id, user_id: `u_${id}`, display_name: id, is_guest: false, audio: false, video: false, screen_share: false, protect_ip: false, joined_at: 1 });
+
+describe('direct links', () => {
+  let failed = vi.fn<(room: string, call: string) => void>();
+  let lost = vi.fn<(video: boolean, why: string) => void>();
+  let snap: HybridCallSnapshot;
+  let ctrl: HybridCallController;
+
+  const start = async (...others: string[]) => {
+    const response: CallJoinResponse = { call_id: 'c', room_id: 'r', peer_id: 'a', mode: 'p2p_mesh', epoch: 1, sfu_sticky: false, ice_servers: [], peers: ['a', ...others].map(person) };
+    ctrl = new HybridCallController({
+      localUserId: 'u_a', localDisplayName: 'a', isGuest: true, onLost: lost, onChange: (s) => { snap = s; },
+      socket: () => ({ sendCallSignal: vi.fn(), sendCallMigrated: vi.fn(), sendCallICEFailed: failed }) as unknown as ChatSocket,
+    });
+    await ctrl.start(response, { audio: false, video: false, protectIp: false });
+    await vi.advanceTimersByTimeAsync(0);
+  };
+  const answer = (from: string) => ctrl.handleSignal({ room_id: 'r', call_id: 'c', from, to: 'a', kind: 'answer', payload: { type: 'answer', sdp: 'a' } } as never);
+  const state = (...ids: string[]) => ctrl.handleCallState({ call_id: 'c', room_id: 'r', mode: 'p2p_mesh', epoch: 1, sfu_sticky: false, peers: ids.map(person) });
+  const wait = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+  const links = () => snap.tiles.slice(1).map((t) => t.link);
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    Link.all = [];
+    failed = vi.fn();
+    lost = vi.fn();
+    vi.stubGlobal('RTCPeerConnection', Link);
+    vi.stubGlobal('RTCSessionDescription', class { constructor(d: object) { Object.assign(this, d); } });
+    vi.stubGlobal('MediaStream', EmptyStream);
+  });
+  afterEach(() => { ctrl.dispose(); vi.unstubAllGlobals(); vi.useRealTimers(); });
+
+  it('ends a call that never connects, and says why', async () => {
+    await start('b');
+    await answer('b');
+    expect(links()).toEqual(['connecting']);
+    await wait(LINK_LIMIT_MS - 1);
+    expect(failed).not.toHaveBeenCalled();
+    await wait(1);
+    expect(failed).toHaveBeenCalledExactlyOnceWith('r', 'c'); // the server may have a call server
+    await wait(LINK_GRACE_MS - 1);
+    expect(lost).not.toHaveBeenCalled();
+    await wait(1);
+    expect(lost).toHaveBeenCalledExactlyOnceWith(false, CALL_BLOCKED);
+  });
+
+  it('does the same for the side that answered, and sooner once the browser gave up', async () => {
+    for (const soon of [false, true]) {
+      failed.mockClear();
+      lost.mockClear();
+      Link.all = [];
+      await start('0'); // it makes the offer
+      await ctrl.handleSignal({ room_id: 'r', call_id: 'c', from: '0', to: 'a', kind: 'offer', payload: { type: 'offer', sdp: 'o' } } as never);
+      if (soon) Link.all[0].ice('failed');
+      else await wait(LINK_LIMIT_MS);
+      expect(failed).toHaveBeenCalledOnce();
+      await wait(LINK_GRACE_MS);
+      expect(lost).toHaveBeenCalledExactlyOnceWith(false, CALL_BLOCKED);
+    }
+  });
+
+  it('waits for an answer without a limit: the other person may still be deciding', async () => {
+    await start('b');
+    await wait(10 * LINK_LIMIT_MS);
+    expect(failed).not.toHaveBeenCalled();
+    expect(lost).not.toHaveBeenCalled();
+  });
+
+  it('leaves a link that connects alone, and ends the call once it fails for good', async () => {
+    await start('b');
+    await answer('b');
+    await wait(LINK_LIMIT_MS);
+    Link.all[0].ice('connected'); // within the grace
+    expect(links()).toEqual([undefined]);
+    await wait(10 * LINK_LIMIT_MS);
+    expect(lost).not.toHaveBeenCalled();
+    Link.all[0].ice('failed');
+    await wait(LINK_GRACE_MS);
+    expect(lost).toHaveBeenCalledExactlyOnceWith(false, CALL_LOST);
+  });
+
+  it('keeps a call with one link that works and names the one that does not', async () => {
+    await start('b', 'd');
+    await answer('b');
+    await answer('d');
+    Link.all[0].ice('connected');
+    await wait(LINK_LIMIT_MS + LINK_GRACE_MS);
+    expect(lost).not.toHaveBeenCalled();
+    expect(links()).toEqual([undefined, 'failed']);
+    Link.all[1].ice('connected');
+    expect(links()).toEqual([undefined, undefined]);
+    Link.all[1].ice('failed');
+    await wait(LINK_GRACE_MS);
+    expect(links()).toEqual([undefined, 'failed']);
+    state('a', 'd'); // the one that worked leaves
+    expect(lost).toHaveBeenCalledExactlyOnceWith(false, CALL_LOST);
+  });
+
+  it('says so too when the other side gave up first, not when it only left', async () => {
+    await start('b');
+    await answer('b');
+    await wait(1_000);
+    state('a');
+    expect(lost).not.toHaveBeenCalled();
+    state('a', 'b');
+    await wait(0);
+    await answer('b');
+    await wait(LINK_GRACE_MS - 100); // its browser may give up at once
+    state('a');
+    expect(lost).toHaveBeenCalledExactlyOnceWith(false, CALL_BLOCKED);
+  });
+
+  it('does not give up while the call moves to the call server', async () => {
+    await start('b');
+    await answer('b');
+    Link.all[0].ice('failed');
+    (ctrl as unknown as { migrating: boolean }).migrating = true;
+    await wait(4 * LINK_GRACE_MS);
+    expect(lost).not.toHaveBeenCalled();
+    (ctrl as unknown as { migrating: boolean }).migrating = false; // it could not
+    await wait(LINK_GRACE_MS);
+    expect(lost).toHaveBeenCalledExactlyOnceWith(false, CALL_BLOCKED);
+  });
+});

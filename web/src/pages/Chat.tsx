@@ -111,7 +111,7 @@ import { canResend, isFresh, limitSend, lockSend, refused } from '../chat/unsent
 import { NoRecipient } from '../crypto/engine';
 import { AddedSince, type UnsentMessage } from '../crypto/unsent';
 import { CallAudioLayer, CallStage } from '../components/chat/CallStage';
-import { CALL_LOST, HybridCallController, type HybridCallSnapshot } from '../rtc/hybridCall';
+import { HybridCallController, type HybridCallSnapshot } from '../rtc/hybridCall';
 import { framesSupported, UNSUPPORTED_BROWSER } from '../rtc/callE2EE';
 import { workspaceTitle } from '../brand';
 import { AppRail, type SuiteApp } from '../components/AppRail';
@@ -252,7 +252,7 @@ export const Chat: React.FC<ChatProps> = ({
   const [sfuAvailable, setSfuAvailable] = useState(false);
   const [lobbyByRoom, setLobbyByRoom] = useState<Record<string, LobbyGuest[]>>({});
   const [callSnap, setCallSnap] = useState<HybridCallSnapshot | null>(null);
-  const [lostCall, setLostCall] = useState<{ roomId: string; video: boolean; left: boolean } | null>(null);
+  const [lostCall, setLostCall] = useState<{ roomId: string; video: boolean; why: string; left: boolean } | null>(null);
   const [callExpanded, setCallExpanded] = useState(false);
   const [joiningCall, setJoiningCall] = useState(false);
   const [guestLinkBanner, setGuestLinkBanner] = useState<{ roomId: string; url: string; copied: boolean } | null>(null);
@@ -1833,7 +1833,7 @@ export const Chat: React.FC<ChatProps> = ({
   const lostCallRoom = lostCall && rooms.find((r) => r.id === lostCall.roomId && !r.closed_at);
   const lostCallNotice = lostCall && lostCallRoom && !callSnap && (
               <div className="chat-banner chat-banner-error" role="alert">
-                <span>{CALL_LOST}{lostCallRoom.id !== activeRoomId && ` (${lostCallRoom.name || 'another conversation'})`}</span>
+                <span>{lostCall.why}{lostCallRoom.id !== activeRoomId && ` (${lostCallRoom.name || 'another conversation'})`}</span>
                 <button type="button" disabled={joiningCall || !lostCall.left} onClick={() => void handleJoinCall(lostCall.roomId, lostCall.video)}>Join again</button>
                 <button type="button" className="chat-icon-btn" onClick={() => setLostCall(null)} aria-label="Dismiss lost call">
                   <X size={14} />
@@ -2119,9 +2119,9 @@ export const Chat: React.FC<ChatProps> = ({
         onUnavailable: () => {
           if (callCtrlRef.current === ctrl) endCallUnavailable();
         },
-        onLost: (video) => {
+        onLost: (video, why) => {
           if (callCtrlRef.current !== ctrl) return;
-          const lost = { roomId, video, left: false };
+          const lost = { roomId, video, why, left: false };
           setLostCall(lost);
           // The old seat is given back first: a late leave would take the new one.
           void handleLeaveCall(roomId).then(() => setLostCall((c) => (c === lost ? { ...lost, left: true } : c)));

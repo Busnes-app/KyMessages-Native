@@ -164,6 +164,7 @@ const MediaTile: React.FC<{
           {isScreen ? ' · Screen' : ''}
         </span>
         {tile.isGuest && <span className="ky-call-guest-pill">Guest</span>}
+        {!isScreen && tile.link && <span className="ky-call-guest-pill">{tile.link === 'failed' ? 'Not connected' : 'Connecting…'}</span>}
         {!isScreen && (
           <span
             className={`ky-call-mic-dot ${tile.audio ? 'is-on' : 'is-off'}`}
@@ -203,6 +204,7 @@ export const CallStage: React.FC<CallStageProps> = ({
 
   const fallbackStartRef = useRef<number>(Date.now());
   const startedAt = snapshot.startedAt ?? fallbackStartRef.current;
+  const unlinked = snapshot.tiles.filter((t) => t.link === 'failed').map((t) => t.displayName).join(', ');
   const [elapsedSec, setElapsedSec] = useState(() => Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
 
   useEffect(() => {
@@ -300,6 +302,11 @@ export const CallStage: React.FC<CallStageProps> = ({
           {snapshot.notice && (
             <span className="ky-call-notice" role="status">
               {snapshot.notice}
+            </span>
+          )}
+          {unlinked && (
+            <span className="ky-call-notice" role="status">
+              {`You are not connected with ${unlinked}: a network blocks the direct link between you.`}
             </span>
           )}
           {snapshot.unrostered && snapshot.unrostered.length > 0 && (

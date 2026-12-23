@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { GuestMeeting } from './GuestMeeting';
-import { HybridCallController } from '../rtc/hybridCall';
+import { CALL_BLOCKED, CALL_LOST, HybridCallController } from '../rtc/hybridCall';
 
 class FakeWebSocket {
   static instances: FakeWebSocket[] = [];
@@ -84,20 +84,20 @@ it.each([
   expect(dispose).toHaveBeenCalledTimes(1);
 });
 
-it('says that a guest call was lost and joins it again on request', async () => {
-  let ctrl: { opts: { onLost(video: boolean): void } } | undefined;
+it.each([CALL_LOST, CALL_BLOCKED])('says that a guest call was lost and joins it again on request: %s', async (why) => {
+  let ctrl: { opts: { onLost(video: boolean, why: string): void } } | undefined;
   const start = vi.spyOn(HybridCallController.prototype, 'start').mockImplementation(async function (this: unknown) { ctrl = this as typeof ctrl; });
   await openMeeting();
   fireEvent.click(screen.getByRole('button', { name: 'Join Audio' }));
   await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
-  act(() => ctrl!.opts.onLost(true));
-  expect(await screen.findByText(/connection to the call was lost/)).toBeTruthy();
+  act(() => ctrl!.opts.onLost(true, why));
+  expect(await screen.findByText(why)).toBeTruthy();
   const again = screen.getByRole('button', { name: 'Join again' });
   await waitFor(() => expect(again).toHaveProperty('disabled', false));
   fireEvent.click(again);
   await waitFor(() => expect(start).toHaveBeenCalledTimes(2));
   expect(start.mock.lastCall![1]).toMatchObject({ video: true });
-  expect(screen.queryByText(/connection to the call was lost/)).toBeNull();
+  expect(screen.queryByText(why)).toBeNull();
 });
 
 // Unavailable is no end: the meeting is hidden, not cleared, and comes back as it was, with the

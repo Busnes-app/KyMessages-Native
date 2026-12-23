@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChatSocket } from '../chat/client';
 import { parseCallJoinResponse, parseWsEvent, type CallJoinResponse } from '../chat/types';
-import { HybridCallController, LOST_GRACE_MS } from './hybridCall';
+import { HybridCallController, CALL_LOST, LOST_GRACE_MS } from './hybridCall';
 
 const { mockRoomInstances, mockDisconnect, mockPublishTrack, mockConnect, mockSetE2EE } = vi.hoisted(() => ({
   mockRoomInstances: [] as Array<{ on: ReturnType<typeof vi.fn>; opts: { encryption?: { keyProvider: { set: Array<[unknown, string, number]> } } } }>,
@@ -126,7 +126,7 @@ describe('HybridCallController SFU/P2P handoff', () => {
       await vi.advanceTimersByTimeAsync(LOST_GRACE_MS - 1);
       expect(lost).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(1);
-      expect(lost).toHaveBeenCalledExactlyOnceWith(true); // the camera was on
+      expect(lost).toHaveBeenCalledExactlyOnceWith(true, CALL_LOST); // the camera was on
       onChange.mockClear();
       await vi.advanceTimersByTimeAsync(60_000);
       expect(onChange).not.toHaveBeenCalled();
@@ -141,6 +141,19 @@ describe('HybridCallController SFU/P2P handoff', () => {
       await vi.advanceTimersByTimeAsync(LOST_GRACE_MS);
       expect(direct.lost).not.toHaveBeenCalled();
       direct.ctrl.dispose();
+      vi.useRealTimers();
+      const again = call();
+      await again.started;
+      // A hosted call takes a new connection from its room socket's migration.
+      (again.ctrl as unknown as { roomSocket: unknown }).roomSocket = { sendCallMigrated: vi.fn(), sendCallMedia: vi.fn(), close: vi.fn() };
+      vi.useFakeTimers();
+      dropped();
+      await again.ctrl.handleMigrate({ call_id: 'c', room_id: 'r', epoch: 2, target_mode: 'sfu_livekit', livekit_url: 'wss://lk.example.test', livekit_token: 'tok2' });
+      expect(mockConnect).toHaveBeenLastCalledWith('wss://lk.example.test', 'tok2');
+      await vi.advanceTimersByTimeAsync(LOST_GRACE_MS);
+      expect(again.lost).not.toHaveBeenCalled();
+      expect(again.onChange.mock.lastCall![0]).toMatchObject({ mode: 'sfu_livekit' });
+      again.ctrl.dispose();
     });
 
     it('ends a call whose first connection fails, instead of showing it as running', async () => {
@@ -571,7 +584,7 @@ describe('HybridCallController SFU/P2P handoff', () => {
       if (scenario === 'unanswered-offerer') expect(recovered.sent.map((raw) => JSON.parse(raw))).toContainEqual(expect.objectContaining({ t: 'call.signal', kind: 'offer' }));
     } else {
       expect(connection.close).toHaveBeenCalledTimes(1);
-      if (scenario === 'refused') expect(lost).toHaveBeenCalledExactlyOnceWith(false); // not shown as running
+      if (scenario === 'refused') expect(lost).toHaveBeenCalledExactlyOnceWith(false, CALL_LOST); // not shown as running
       else expect(PeerConnection.instances).toHaveLength(2);
     }
     controller.dispose();

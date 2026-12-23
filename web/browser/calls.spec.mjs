@@ -108,11 +108,26 @@ const videoPackets = (page, selector) => page.locator(selector).evaluateAll(asyn
   return packets;
 });
 
-async function call(browserType, browserName, dropKeys, join = 'video', paint = false) {
+async function call(browserType, browserName, dropKeys, join = 'video', paint = false, blocked = false) {
   const a = await person(browserType, browserName, 'admin');
   const b = await person(browserType, browserName, 'callee');
   try {
     if (paint) await paintCamera(a.context);
+    if (blocked) {
+      // A network that lets no direct link through, and a server that cannot take over.
+      await a.context.addInitScript(() => {
+        window.RTCPeerConnection = class extends RTCPeerConnection {
+          constructor(config) { super({ ...config, iceTransportPolicy: 'relay' }); }
+          addIceCandidate() { return Promise.resolve(); }
+        };
+      });
+      for (const context of [a.context, b.context]) {
+        await context.addInitScript(() => {
+          const send = WebSocket.prototype.send;
+          WebSocket.prototype.send = function (data) { if (typeof data !== 'string' || !data.includes('"call.ice_failed"')) send.call(this, data); };
+        });
+      }
+    }
     if (dropKeys) {
       for (const context of [a.context, b.context]) {
         await context.addInitScript(() => {
@@ -148,7 +163,7 @@ async function call(browserType, browserName, dropKeys, join = 'video', paint = 
     const users = await (await a.page.request.get('/api/v1/users')).json();
     const callee = (users.users ?? users).find((u) => u.username === 'callee');
     const csrf = (await a.context.cookies()).find((c) => c.name === 'ky_csrf')?.value;
-    const name = `E6 call ${test.info().project.name} ${dropKeys ? 'withheld' : 'keyed'} ${join} ${test.info().repeatEachIndex}`;
+    const name = `E6 call ${test.info().project.name} ${dropKeys ? 'withheld' : blocked ? 'blocked' : 'keyed'} ${join} ${test.info().repeatEachIndex}`;
     const created = await a.page.request.post('/api/v1/rooms', { headers: { 'X-CSRF-Token': csrf }, data: { kind: 'channel', name, member_ids: [callee.id] } });
     expect(created.ok(), await created.text()).toBe(true);
 
@@ -193,6 +208,21 @@ test.describe('end-to-end encrypted calls', () => {
       // A shared screen adds a transceiver the callee only meets in a renegotiation offer.
       await a.page.getByRole('button', { name: 'Share', exact: true }).click();
       await expect.poll(() => screenDecodes(b.page), { timeout: 30_000 }).toBe(true);
+    } finally {
+      await a.browser.close();
+      await b.browser.close();
+    }
+  });
+
+  test('a call that cannot connect ends on both sides and says why', async ({ playwright, browserName }) => {
+    const { a, b } = await call(playwright[browserName], browserName, false, 'audio', false, true);
+    try {
+      await expect(b.page.getByText('Connecting…')).toBeVisible();
+      for (const p of [a.page, b.page]) {
+        await expect(p.getByRole('alert').filter({ hasText: 'The call could not connect.' })).toBeVisible({ timeout: 40_000 });
+        await expect(p.getByRole('button', { name: 'Join again' })).toBeEnabled({ timeout: 15_000 });
+        await expect(p.locator('.ky-call-encryption')).toHaveCount(0);
+      }
     } finally {
       await a.browser.close();
       await b.browser.close();

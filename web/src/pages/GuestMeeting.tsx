@@ -24,7 +24,7 @@ import {
 import { holdPage, releasePage } from '../chat/leaveGuard';
 import { formatTime } from '../chat/state';
 import type { ChatMessage, GuestMeetInfo, WsServerEvent, WsStatus } from '../chat/types';
-import { CALL_LOST, HybridCallController, type HybridCallSnapshot } from '../rtc/hybridCall';
+import { CALL_BLOCKED, CALL_LOST, HybridCallController, type HybridCallSnapshot } from '../rtc/hybridCall';
 import { CallStage } from '../components/chat/CallStage';
 import { CaptchaWidget } from '../components/CaptchaWidget';
 
@@ -368,10 +368,10 @@ export const GuestMeeting: React.FC<GuestMeetingProps> = ({ token, appName }) =>
         socket: () => socketRef.current,
         rejoin: (media) => joinGuestCall(token,media,info?.call_room_id),
         onEnded: () => { callCtrlRef.current = null; setCallSnap(null); },
-        onLost: (video) => {
+        onLost: (video, why) => {
           if (callCtrlRef.current !== ctrl) return;
           setLost({ video, left: false });
-          setCallError(CALL_LOST);
+          setCallError(why);
           void handleLeaveCall().then(() => setLost({ video, left: true })); // a late leave would take the new seat
         },
         onChange: setCallSnap,
@@ -623,7 +623,7 @@ export const GuestMeeting: React.FC<GuestMeetingProps> = ({ token, appName }) =>
       {callError && (
         <div className="dr-alert dr-alert-error" role="alert" style={{ margin: '10px 16px 0' }}>
           <span>{callError}</span>
-          {callError === CALL_LOST && (
+          {(callError === CALL_LOST || callError === CALL_BLOCKED) && (
             <button type="button" className="btn-secondary" disabled={joiningCall || !lost.left} onClick={() => void handleJoinCall(lost.video)}>Join again</button>
           )}
           <button

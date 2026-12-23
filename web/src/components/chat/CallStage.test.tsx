@@ -170,6 +170,19 @@ describe('CallStage', () => {
   };
 
   // KM-1: the user chooses, per call, to go on without end-to-end encryption, or leaves.
+  it('says who is still connecting and who is not connected', () => {
+    const props = { sfuAvailable: false, onToggleAudio: vi.fn(), onToggleVideo: vi.fn(), onToggleScreenShare: vi.fn(), onLeave: vi.fn() };
+    const other = baseSnapshot.tiles.find((t) => !t.isLocal)!;
+    const withLink = (link?: 'connecting' | 'failed') => ({ ...baseSnapshot, tiles: baseSnapshot.tiles.map((t) => (t === other ? { ...t, ...(link ? { link } : {}) } : t)) });
+    const { rerender } = render(<CallStage snapshot={withLink()} {...props} />);
+    expect(screen.queryByText(/onnecting…|Not connected|not connected/)).toBeNull();
+    rerender(<CallStage snapshot={withLink('connecting')} {...props} />);
+    expect(screen.getByText('Connecting…')).toBeTruthy();
+    rerender(<CallStage snapshot={withLink('failed')} {...props} />);
+    expect(screen.getByText('Not connected')).toBeTruthy();
+    expect(screen.getByText(`You are not connected with ${other.displayName}: a network blocks the direct link between you.`)).toBeTruthy();
+  });
+
   it('asks before a call goes on without end-to-end encryption, naming the guests', () => {
     const onAllow = vi.fn();
     const onLeave = vi.fn();

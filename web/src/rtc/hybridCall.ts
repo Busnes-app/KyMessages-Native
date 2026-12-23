@@ -23,6 +23,8 @@ export interface CallParticipantTile {
   screenShare: boolean;
   stream: MediaStream | null;
   screenStream: MediaStream | null;
+  /** Its direct link to us is still connecting, or gave up; absent while it works. */
+  link?: 'connecting' | 'failed';
 }
 
 /**
@@ -84,6 +86,13 @@ interface PeerConnEntry {
   framed: boolean;
   /** Every sender and receiver is behind the cipher now. */
   guarded: boolean;
+  /** It has worked at least once. */
+  connected: boolean;
+  /** When both sides knew each other's description, so connecting began. */
+  since: number | null;
+  /** Runs while it connects, then while the call server may still take over. */
+  linkTimer: ReturnType<typeof setTimeout> | null;
+  failed: boolean;
 }
 
 export interface HybridCallControllerOptions {
@@ -103,10 +112,11 @@ export interface HybridCallControllerOptions {
    */
   onKeyFailure?: (restart: boolean, message: string) => void;
   /**
-   * The call server or our seat in the call is gone for good, so the call is over; video says
-   * whether the camera was on, for joining again. The controller is disposed.
+   * The call server, our seat in the call or every direct link is gone for good, so the call is
+   * over; video says whether the camera was on, for joining again, and why (CALL_LOST or
+   * CALL_BLOCKED) what to show. The controller is disposed.
    */
-  onLost?: (video: boolean) => void;
+  onLost?: (video: boolean, why: string) => void;
   /** The call socket closed as unavailable (close code 1013): the caller ends the call. */
   onUnavailable?: () => void;
 }
@@ -115,6 +125,13 @@ const PROTECT_IP_TIMEOUT_MS = 10_000;
 /** After the call server ended our connection: time for the server's word that the call moved. */
 export const LOST_GRACE_MS = 3_000;
 export const CALL_LOST = 'The connection to the call was lost, so the call ended.';
+/** A direct link that has not connected after this long is reported to the server. */
+export const LINK_LIMIT_MS = 15_000;
+/** After that report: time for the server to move the call to its call server, if it has one. */
+export const LINK_GRACE_MS = 5_000;
+/** A link that works is up long before this. The other side gives up after LINK_GRACE_MS at the earliest. */
+const LINK_USUAL_MS = 4_000;
+export const CALL_BLOCKED = 'The call could not connect. The network of one of you blocks direct calls. Try mobile data or another network, or write a message.';
 
 function peerKey(peer: CallPeer): string {
   return peer.peer_id || peer.user_id;
@@ -258,11 +275,11 @@ export class HybridCallController {
   }
 
   /** Ends the call here: shown as running, it would be silent for good. */
-  private lost(): void {
+  private lost(why = CALL_LOST): void {
     if (this.disposed) return;
     const video = this.videoEnabled;
     this.dispose();
-    if (this.opts.onLost) this.opts.onLost(video);
+    if (this.opts.onLost) this.opts.onLost(video, why);
     else this.opts.onEnded?.();
   }
 
@@ -570,10 +587,12 @@ export class HybridCallController {
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
         this.signalSocket()?.sendCallSignal(this.roomId, this.callId, sig.from, 'answer', pc.localDescription);
+        this.watchLink(entry);
       } else if (sig.kind === 'answer') {
         if (pc.signalingState === 'have-local-offer') {
           const desc = sig.payload as RTCSessionDescriptionInit;
           await pc.setRemoteDescription(new RTCSessionDescription(desc));
+          this.watchLink(entry);
           await this.flushCandidates(entry);
         }
       } else if (sig.kind === 'ice') {
@@ -1092,14 +1111,55 @@ export class HybridCallController {
         void this.renegotiatePeer(pid, entry);
       }
     }
+    let blocked = false;
     for (const [pid, entry] of this.peerConns) {
       if (!activeIds.has(pid)) {
+        // The other side gave up on this link first: it leaves with the same reason.
+        blocked ||= !entry.connected && entry.since !== null && Date.now() - entry.since >= LINK_USUAL_MS;
         this.closePeerEntry(pid, entry);
       }
     }
     for (const pid of this.heldGuests) {
       if (!activeIds.has(pid) || !this.peersMeta.get(pid)?.is_guest) this.heldGuests.delete(pid);
     }
+    if (blocked && activeIds.size === 0) this.lost(CALL_BLOCKED);
+    else this.checkLinks();
+  }
+
+  /**
+   * Gives a direct link its time to connect. It starts once both sides answered, not before: until
+   * then the other person may still be deciding whether to go on without end-to-end encryption.
+   */
+  private watchLink(entry: PeerConnEntry): void {
+    if (entry.since !== null || entry.connected) return;
+    entry.since = Date.now();
+    entry.linkTimer ??= setTimeout(() => this.linkFailed(entry), LINK_LIMIT_MS);
+  }
+
+  /** Tells the server, which may move the call to its call server; if nothing comes, gives up. */
+  private linkFailed(entry: PeerConnEntry): void {
+    if (this.disposed || entry.failed) return;
+    this.signalSocket()?.sendCallICEFailed(this.roomId, this.callId);
+    const giveUp = () => {
+      if (this.disposed) return;
+      if (this.migrating || this.heldRelay) { // it is moving, or waits for the user's answer
+        entry.linkTimer = setTimeout(giveUp, LINK_GRACE_MS);
+        return;
+      }
+      entry.linkTimer = null;
+      entry.failed = true;
+      this.checkLinks();
+      this.emit();
+    };
+    if (entry.linkTimer) clearTimeout(entry.linkTimer);
+    entry.linkTimer = setTimeout(giveUp, LINK_GRACE_MS);
+  }
+
+  /** Ends the call when none of its direct links works; one that works keeps it. */
+  private checkLinks(): void {
+    const links = [...this.peerConns.values()];
+    if (this.mode !== 'p2p_mesh' || links.length === 0 || this.heldGuests.size > 0 || links.some((l) => !l.failed)) return;
+    this.lost(links.some((l) => l.connected) ? CALL_LOST : CALL_BLOCKED);
   }
 
   private ensurePeerConnection(peerId: string): PeerConnEntry | null {
@@ -1140,6 +1200,10 @@ export class HybridCallController {
       disconnectTimer: null,
       framed,
       guarded: false,
+      connected: false,
+      since: null,
+      linkTimer: null,
+      failed: false,
     };
     this.peerConns.set(peerId, entry);
 
@@ -1231,8 +1295,13 @@ export class HybridCallController {
           clearTimeout(entry.disconnectTimer);
           entry.disconnectTimer = null;
         }
+        if (entry.linkTimer) clearTimeout(entry.linkTimer);
+        entry.linkTimer = null;
+        entry.connected = true;
+        entry.failed = false;
+        this.emit();
       } else if (st === 'failed') {
-        this.signalSocket()?.sendCallICEFailed(this.roomId, this.callId);
+        this.linkFailed(entry);
       } else if (st === 'disconnected' && !entry.disconnectTimer) {
         entry.disconnectTimer = setTimeout(() => {
           entry.disconnectTimer = null;
@@ -1293,6 +1362,8 @@ export class HybridCallController {
       clearTimeout(entry.disconnectTimer);
       entry.disconnectTimer = null;
     }
+    if (entry.linkTimer) clearTimeout(entry.linkTimer);
+    entry.linkTimer = null;
     try {
       entry.pc.ontrack = null;
       entry.pc.onicecandidate = null;
@@ -1674,6 +1745,7 @@ export class HybridCallController {
       const pid = peerKey(peer);
       let stream: MediaStream | null = null;
       let screenStream: MediaStream | null = null;
+      let link: CallParticipantTile['link'];
       if (this.mode === 'sfu_livekit') {
         const lk = this.livekitStreams.get(pid) ?? this.livekitStreams.get(peer.user_id);
         stream = lk && lk.cam.getTracks().length > 0 ? lk.cam : null;
@@ -1681,6 +1753,8 @@ export class HybridCallController {
       } else {
         const conn = this.peerConns.get(pid) ?? this.peerConns.get(peer.user_id);
         stream = conn?.remoteStream ?? null;
+        if (conn?.failed) link = 'failed';
+        else if (conn && !conn.connected) link = 'connecting';
         screenStream =
           conn && conn.remoteScreenStream.getVideoTracks().some((t) => t.readyState === 'live')
             ? conn.remoteScreenStream
@@ -1696,6 +1770,7 @@ export class HybridCallController {
         screenShare: peer.screen_share,
         stream,
         screenStream,
+        ...(link ? { link } : {}),
       });
     }
 
