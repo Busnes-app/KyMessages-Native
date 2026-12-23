@@ -2383,35 +2383,16 @@ func (c *chatStore) attachmentQuotaUsageTx(ctx context.Context, tx *sql.Tx, tena
 		return 0, 0, err
 	}
 
-	var tenantAtts, tenantRetained, tenantRes, pendingAtts, pendingRes int64
-	if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT COALESCE(SUM(size_bytes), 0) FROM retained_attachment_versions WHERE tenant_id = ?`), tenantID).Scan(&tenantRetained); err != nil {
-		return 0, 0, err
-	}
-	if err := tx.QueryRowContext(ctx,
-		c.store.rebind(`SELECT COALESCE(SUM(size_bytes), 0) FROM attachments WHERE tenant_id = ?`),
-		tenantID,
-	).Scan(&tenantAtts); err != nil {
-		return 0, 0, err
-	}
-	if err := tx.QueryRowContext(ctx,
-		c.store.rebind(`SELECT COALESCE(SUM(reserved_bytes), 0) FROM attachment_upload_reservations WHERE tenant_id = ?`),
-		tenantID,
-	).Scan(&tenantRes); err != nil {
-		return 0, 0, err
-	}
-	if err := tx.QueryRowContext(ctx,
-		c.store.rebind(`SELECT COALESCE(SUM(size_bytes), 0) FROM attachments WHERE tenant_id = ? AND uploader_id = ? AND message_id IS NULL`),
-		tenantID, uploaderID,
-	).Scan(&pendingAtts); err != nil {
-		return 0, 0, err
-	}
-	if err := tx.QueryRowContext(ctx,
-		c.store.rebind(`SELECT COALESCE(SUM(reserved_bytes), 0) FROM attachment_upload_reservations WHERE tenant_id = ? AND uploader_id = ?`),
-		tenantID, uploaderID,
-	).Scan(&pendingRes); err != nil {
-		return 0, 0, err
-	}
-	return tenantAtts + tenantRetained + tenantRes, pendingAtts + pendingRes, nil
+	// One statement, so one snapshot: a deletion moves bytes from attachments to retained versions
+	// without the quota lock, and between two statements both sums would miss them.
+	err = tx.QueryRowContext(ctx, c.store.rebind(`SELECT
+	COALESCE((SELECT SUM(size_bytes) FROM retained_attachment_versions WHERE tenant_id = ?), 0) +
+	COALESCE((SELECT SUM(size_bytes) FROM attachments WHERE tenant_id = ?), 0) +
+	COALESCE((SELECT SUM(reserved_bytes) FROM attachment_upload_reservations WHERE tenant_id = ?), 0),
+	COALESCE((SELECT SUM(size_bytes) FROM attachments WHERE tenant_id = ? AND uploader_id = ? AND message_id IS NULL), 0) +
+	COALESCE((SELECT SUM(reserved_bytes) FROM attachment_upload_reservations WHERE tenant_id = ? AND uploader_id = ?), 0)`),
+		tenantID, tenantID, tenantID, tenantID, uploaderID, tenantID, uploaderID).Scan(&tenantUsed, &pendingUsed)
+	return tenantUsed, pendingUsed, err
 }
 
 func (c *chatStore) ReserveAttachmentQuota(ctx context.Context, tenantID, uploaderID string, requestedBytes int64, limits AttachmentQuotaLimits, ttl time.Duration) (*AttachmentQuotaReservation, error) {
