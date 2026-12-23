@@ -1793,6 +1793,7 @@ describe('Round 9: correlated reset holds, direct restart, live verdicts & hygie
     bob.close();
     expect(await changedMembers('r1')).toEqual(['u_bob']); // from a fresh query, not a cached one
     expect(await changedMembers('r2')).toEqual([]);
+    await expect(alice.encrypt('r1', { type: 'text', body: 'to bob' })).rejects.toMatchObject({ userId: 'u_bob', message: expect.stringMatching(/Accept the new identity/) });
     await acceptIdentity('u_bob', before, after);
     expect(await changedMembers('r1')).toEqual([]);
   });

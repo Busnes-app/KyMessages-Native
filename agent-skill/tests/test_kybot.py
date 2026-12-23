@@ -652,9 +652,13 @@ class Trust(unittest.TestCase):
         self.env.vouch("u_alice", "bot_helper", self.bot, second)
         k = ("u_alice", self.alice.device_id)
         keys, fallback = self.env.server.otks.pop(k), self.env.server.fallbacks.pop(k)
+        path = os.path.join(self.env.dir, "void.txt")
+        with open(path, "wb") as f:
+            f.write(b"kept here")
         with self.assertRaises(SystemExit) as cm:  # the caller sees a failure, not a message
-            self.bot.send("r1", "into the void")
-        self.assertIn("not sent", str(cm.exception))
+            self.bot.send("r1", "into the void", path)
+        self.assertRegex(str(cm.exception), "not sent: .* try again later")
+        self.assertEqual(self.env.server.blobs, {})  # and nothing was uploaded for it
         self.assertEqual((self.env.mail_to(second), self.env.server.messages), (1, {}))
         self.env.server.otks[k], self.env.server.fallbacks[k] = keys, fallback
         sent = self.bot.send("r1", "now it goes")
@@ -663,6 +667,18 @@ class Trust(unittest.TestCase):
         # A room with only the bot in it is not affected.
         self.env.server.rooms["r_own"] = ["bot_helper"]
         self.assertEqual(self.bot.send("r_own", "a note")["room_id"], "r_own")
+
+    def test_a_message_not_sent_says_why(self):
+        self.env.server.rooms["r_new"] = ["bot_helper", "u_newcomer"]
+        with self.assertRaises(SystemExit) as cm:
+            self.bot.send("r_new", "anyone?")
+        self.assertIn("not sent: nobody else in this room has opened the chat app yet", str(cm.exception))
+        self.change_identity()
+        with self.assertRaises(SystemExit) as cm:
+            self.bot.send("r1", "who are you?")
+        self.assertRegex(str(cm.exception), "not sent: .*identity of u_alice changed.*accept u_alice")
+        self.bot.accept("u_alice")
+        self.bot.send("r1", "hello again")
 
     def test_more_than_100_devices_get_keys_through_bounded_claims(self):
         # A room's members choose how many devices they have; the server claims 100 at most.

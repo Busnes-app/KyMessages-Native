@@ -601,6 +601,31 @@ describe('encrypted rooms between two client engines', () => {
     expect(await read(alice, await send('own', alice, 'a note'))).toBe('a note');
   });
 
+  it('says why nobody else could read a message', async () => {
+    const server = new FakeKeyServer();
+    const alice = await device(server, 'u_alice');
+    server.join('dm', 'u_alice', 'u_bob');
+    const why = () => send('dm', alice, 'x').then(() => 'sent', (e: unknown) => {
+      expect(e).toBeInstanceOf(NoRecipient);
+      return [(e as NoRecipient).message, (e as NoRecipient).userId];
+    });
+    expect(await why()).toEqual([expect.stringMatching(/has opened KyMessages yet/), '']);
+    // A bot that is not set up is nobody who could open the app.
+    server.join('own bot', 'u_alice', 'bot_helper');
+    await expect(send('own bot', alice, 'x')).rejects.toThrow(/Try again later/);
+
+    const bob = await device(server, 'u_bob');
+    const id = `u_bob\n${bob.deviceId}`;
+    const keys = server.oneTimeKeys.get(id)!;
+    server.oneTimeKeys.delete(id);
+    const fallback = server.fallbackKeys.get(id)!;
+    server.fallbackKeys.delete(id);
+    expect(await why()).toEqual([expect.stringMatching(/Try again later/), '']);
+    server.oneTimeKeys.set(id, keys);
+    server.fallbackKeys.set(id, fallback);
+    expect(await why()).toBe('sent');
+  });
+
   it('drops a device whose keys changed after they were pinned', async () => {
     const server = new FakeKeyServer();
     const alice = await device(server, 'u_alice');
