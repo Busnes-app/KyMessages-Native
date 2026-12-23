@@ -108,6 +108,7 @@ import { searchIndexFor } from '../chat/searchIndex';
 import { callCrypto, changedMembers, checkRoomIdentities, dropUnsent, encryptionReadyFor, keyGeneration, keysArrivedFor, listUnsent, onEncryptionPending, onRoomKeys, openMessages, readUnsent, receiveRoomKeys, refuseUnsent, retryable, roomMemberLeft, saveUnsent, startE2EE } from '../chat/e2ee';
 import { holdPage, releasePage } from '../chat/leaveGuard';
 import { canResend, isFresh, limitSend, lockSend, refused } from '../chat/unsentSends';
+import { NoRecipient } from '../crypto/engine';
 import { AddedSince, type UnsentMessage } from '../crypto/unsent';
 import { CallAudioLayer, CallStage } from '../components/chat/CallStage';
 import { CALL_LOST, HybridCallController, type HybridCallSnapshot } from '../rtc/hybridCall';
@@ -1721,6 +1722,8 @@ export const Chat: React.FC<ChatProps> = ({
     } catch (e) {
       const error = e instanceof AddedSince
         ? `Since you wrote this, ${memberName(e.userId)} was added to this conversation. Check who is in it before you send this.`
+        : e instanceof NoRecipient && e.userId
+        ? `The encryption identity of ${memberName(e.userId)} changed. Accept the new identity at the top of this conversation, then send this again.`
         : e instanceof Error ? e.message : 'Send failed';
       failSend(m, error);
       // Refused is an answer: after a reload it waits for Retry. Anything else (the page going
