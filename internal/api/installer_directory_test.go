@@ -1,0 +1,223 @@
+package api_test
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/ky-primitives/applysetup"
+	"github.com/Busnes-app/ky-primitives/syncauth"
+	"github.com/Busnes-app/ky_server_base/internal/api"
+	"github.com/Busnes-app/ky_server_base/internal/config"
+)
+
+// failDirectoryWrites makes every directory update fail in the database: inside its transaction, or
+// only when that commits (a deferred foreign key). It returns the repair.
+func failDirectoryWrites(t *testing.T, cfg *config.Config, atCommit bool) (repair func()) {
+	t.Helper()
+	pg := cfg.Database.Driver == "postgres"
+	driver := "sqlite"
+	if pg {
+		driver = "pgx"
+	}
+	db, err := sql.Open(driver, cfg.Database.DSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := func(statements ...string) {
+		t.Helper()
+		for _, q := range statements {
+			if _, err := db.Exec(q); err != nil {
+				t.Fatalf("%s: %v", q, err)
+			}
+		}
+	}
+	const orphans = `CREATE TABLE directory_down (user_id TEXT REFERENCES users(id) DEFERRABLE INITIALLY DEFERRED)`
+	switch {
+	case pg && atCommit:
+		exec(orphans, `CREATE FUNCTION directory_down() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO directory_down VALUES ('nobody'); RETURN NEW; END $$`,
+			`CREATE TRIGGER directory_down BEFORE INSERT ON audit_records FOR EACH ROW EXECUTE FUNCTION directory_down()`)
+	case pg:
+		exec(`ALTER TABLE audit_records ADD CONSTRAINT directory_down CHECK (false) NOT VALID`)
+	case atCommit:
+		exec(orphans, `CREATE TRIGGER directory_down AFTER INSERT ON audit_records BEGIN INSERT INTO directory_down VALUES ('nobody'); END`)
+	default:
+		exec(`CREATE TRIGGER directory_down BEFORE INSERT ON audit_records BEGIN SELECT RAISE(ABORT, 'injected failure'); END`)
+	}
+	return func() {
+		t.Helper()
+		switch {
+		case pg && !atCommit:
+			exec(`ALTER TABLE audit_records DROP CONSTRAINT directory_down`)
+		case pg:
+			exec(`DROP TRIGGER directory_down ON audit_records`, `DROP FUNCTION directory_down()`, `DROP TABLE directory_down`)
+		case atCommit:
+			exec(`DROP TRIGGER directory_down`, `DROP TABLE directory_down`)
+		default:
+			exec(`DROP TRIGGER directory_down`)
+		}
+		_ = db.Close()
+	}
+}
+
+// A directory delivery the database could not apply is 503 with Retry-After and changes nothing, and
+// the same delivery applies once the database works. One that can never apply (an older revision, a
+// person who was not assigned) is 422, and a wrong signature 401, whether or not the database works.
+func TestInstallerDirectoryAnswersTemporaryFailuresWith503(t *testing.T) {
+	const credential = "private-fixture-secret"
+	for _, atCommit := range []bool{false, true} {
+		t.Run(map[bool]string{false: "inside the transaction", true: "at commit"}[atCommit], func(t *testing.T) {
+			ctx := context.Background()
+			_, st, cfg := setupTestServer(t, func(c *config.Config) { c.Server.AppURL = "https://message.example.test" })
+			dir := t.TempDir()
+			client, directory := filepath.Join(dir, "client"), filepath.Join(dir, "directory")
+			for _, p := range []string{client, directory} {
+				if err := os.WriteFile(p, []byte(credential), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			const issuer = "https://identity.example.test"
+			b := applysetup.Common{Schema: applysetup.Schema, Service: "kymessage", SetupID: "271333e2-c221-4601-b249-563b3d828530",
+				SSO:      &applysetup.SSO{IssuerURL: issuer, ClientID: "client", ClientSecretFile: client, DirectorySecretFile: directory, RedirectURI: cfg.Server.AppURL + "/api/sso/kyidentity/callback"},
+				Admins:   []applysetup.Identity{{Issuer: issuer, Subject: "owner", Username: "owner-admin"}},
+				Everyday: []applysetup.Identity{{Issuer: issuer, Subject: "daily", Username: "daily-user"}}}
+			if _, err := st.ApplyInstaller(ctx, b, false); err != nil {
+				t.Fatal(err)
+			}
+			if err := config.ApplyInstallerConfiguration(cfg, b); err != nil {
+				t.Fatal(err)
+			}
+			srv := api.NewServer(cfg, st)
+			t.Cleanup(srv.Close)
+			deliver := func(secret, subject, revision string) *httptest.ResponseRecorder {
+				t.Helper()
+				body, err := json.Marshal(map[string]any{"id": subject, "active": false, "roles": []any{}, "meta": map[string]any{"version": `W/"` + revision + `"`}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				headers, err := syncauth.Sign([]byte(secret), time.Now(), "user.updated", "delivery-"+subject+revision, body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r := httptest.NewRequest(http.MethodPost, "/api/installer/directory", strings.NewReader(string(body)))
+				headers.Apply(r)
+				w := httptest.NewRecorder()
+				srv.ServeHTTP(w, r)
+				return w
+			}
+			status := func() string {
+				t.Helper()
+				u, err := st.Users().GetUserBySSO(ctx, "kyidentity", "daily")
+				if err != nil {
+					t.Fatal(err)
+				}
+				return u.Status
+			}
+			var logs bytes.Buffer
+			log.SetOutput(&logs)
+			t.Cleanup(func() { log.SetOutput(os.Stderr) })
+			repair := failDirectoryWrites(t, cfg, atCommit)
+			if w := deliver(credential, "daily", "5"); w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") == "" || status() != "active" {
+				t.Errorf("a removal while the database fails: %d %s, Retry-After %q, account %s", w.Code, w.Body, w.Header().Get("Retry-After"), status())
+			}
+			if got := logs.String(); !strings.Contains(got, "delivery not applied: store failed\n") {
+				t.Errorf("logged %q, want the fixed category alone", got)
+			}
+			if w := deliver("another-fixture-secret", "daily", "5"); w.Code != http.StatusUnauthorized {
+				t.Errorf("a wrong signature while the database fails: %d", w.Code)
+			}
+			repair()
+			if w := deliver(credential, "daily", "5"); w.Code != http.StatusNoContent || status() != "inactive" {
+				t.Errorf("the same removal again: %d %s, account %s", w.Code, w.Body, status())
+			}
+			for what, w := range map[string]*httptest.ResponseRecorder{"an older revision": deliver(credential, "daily", "4"), "an unassigned person": deliver(credential, "stranger", "6")} {
+				if w.Code != http.StatusUnprocessableEntity {
+					t.Errorf("%s: %d %s, want 422", what, w.Code, w.Body)
+				}
+			}
+			if w := deliver("another-fixture-secret", "daily", "7"); w.Code != http.StatusUnauthorized {
+				t.Errorf("a wrong signature: %d", w.Code)
+			}
+			// This server's own records, missing or unreadable, refuse nothing: the same removal applies
+			// once they are repaired. Nor does a credential it cannot use.
+			driver := "sqlite"
+			if cfg.Database.Driver == "postgres" {
+				driver = "pgx"
+			}
+			raw, err := sql.Open(driver, cfg.Database.DSN)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			exec := func(q string) {
+				t.Helper()
+				if _, err := raw.Exec(q); err != nil {
+					t.Fatalf("%s: %v", q, err)
+				}
+			}
+			quote := func(v string) string { return "'" + strings.ReplaceAll(v, "'", "''") + "'" }
+			var last string
+			if err := raw.QueryRow(`SELECT key FROM server_settings WHERE key LIKE 'installer.directory.%'`).Scan(&last); err != nil {
+				t.Fatal(err)
+			}
+			revision := 10
+			again := func(what string, brokenBy, repairedBy func()) {
+				t.Helper()
+				revision++
+				brokenBy()
+				if w := deliver(credential, "daily", strconv.Itoa(revision)); w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") == "" {
+					t.Errorf("%s: %d %s, Retry-After %q, want 503", what, w.Code, w.Body, w.Header().Get("Retry-After"))
+				}
+				repairedBy()
+				if w := deliver(credential, "daily", strconv.Itoa(revision)); w.Code != http.StatusNoContent {
+					t.Errorf("%s, repaired: %d %s, want the same removal applied", what, w.Code, w.Body)
+				}
+			}
+			for _, record := range []string{"installer.config", "installer.user." + strings.TrimPrefix(last, "installer.directory."), last} {
+				for _, broken := range []string{"{", "{}"} {
+					var kept string
+					if err := raw.QueryRow(`SELECT value FROM server_settings WHERE key=` + quote(record)).Scan(&kept); err != nil {
+						t.Fatal(record, err)
+					}
+					set := func(v string) func() {
+						return func() { exec(`UPDATE server_settings SET value=` + quote(v) + ` WHERE key=` + quote(record)) }
+					}
+					again(record+" = "+broken, set(broken), set(kept))
+				}
+			}
+			again("no setup", func() { exec(`UPDATE server_settings SET key='kept' WHERE key='installer.config'`) }, func() { exec(`UPDATE server_settings SET key='installer.config' WHERE key='kept'`) })
+			// The record that assigns the person is gone while they still have access. Someone never
+			// assigned is refused all the same.
+			assigned := quote("installer.user." + strings.TrimPrefix(last, "installer.directory."))
+			exec(`UPDATE users SET status='active' WHERE sso_subject='daily'`)
+			again("no record of the person", func() {
+				exec(`UPDATE server_settings SET key='kept' WHERE key=` + assigned)
+				if w := deliver(credential, "stranger", "6"); w.Code != http.StatusUnprocessableEntity {
+					t.Errorf("an unassigned person: %d %s, want 422", w.Code, w.Body)
+				}
+			}, func() { exec(`UPDATE server_settings SET key=` + assigned + ` WHERE key='kept'`) })
+			if status() != "inactive" {
+				t.Error("the account is active after its record came back and the removal was sent again")
+			}
+			write := func(v string) func() {
+				return func() {
+					if err := os.WriteFile(directory, []byte(v), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			again("a credential too short", write("short"), write(credential))
+			again("an empty credential", write(""), write(credential))
+		})
+	}
+}
