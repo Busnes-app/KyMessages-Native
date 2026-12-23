@@ -1253,7 +1253,7 @@ func (s *Server) handleGuestSendMessage(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if created {
-		_ = s.chatHub.PublishRoom(r.Context(), meeting.RoomID, chat.Event{
+		s.publishStored(r.Context(), meeting.RoomID, chat.Event{
 			MembershipGen: msg.RoomMembershipGen,
 			Type:          chat.EventMessageNew,
 			RoomID:        meeting.RoomID,

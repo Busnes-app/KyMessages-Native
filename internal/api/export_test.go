@@ -13,6 +13,9 @@ import (
 // ChatHubForTest is the server's live socket hub. Test-only.
 func ChatHubForTest(s *Server) *chat.Hub { return s.chatHub }
 
+// SetChatBusForTest sends the handlers' live notices to bus instead of the server's own. Test-only.
+func SetChatBusForTest(s *Server, bus chat.EventBus) { s.chatHub = chat.NewHub(bus) }
+
 // ReconcileCallsForTest runs one call reconciliation tick now. Test-only.
 func ReconcileCallsForTest(s *Server, ctx context.Context) { s.calls.ReconcileTenants(ctx) }
 

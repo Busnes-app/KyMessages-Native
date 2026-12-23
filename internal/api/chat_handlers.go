@@ -750,6 +750,20 @@ func (s *Server) publishRoomMemberRemoved(ctx context.Context, roomID, userID st
 	s.chatHub.UnsubscribeUserFromRoom(userID, roomID)
 }
 
+// messageNoticeTimeout bounds the live notice of a change that is already stored.
+const messageNoticeTimeout = 5 * time.Second
+
+// publishStored sends the live notice of a message change that is already stored. The sender's
+// request no longer decides whether the others hear of it: a sender who hangs up right after a
+// message is stored must not cancel its notice, as the repeated send finds it and sends none. It runs
+// in the request, within messageNoticeTimeout, so an outage piles up no goroutines and notices keep
+// their order. One that fails is not retried: clients catch up from history when they reconnect.
+func (s *Server) publishStored(ctx context.Context, roomID string, ev chat.Event) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), messageNoticeTimeout)
+	defer cancel()
+	_ = s.chatHub.PublishRoom(ctx, roomID, ev)
+}
+
 // GET /api/v1/rooms/{id}/messages?before=&after=&limit=
 // POST /api/v1/messages/state {ids} answers, for up to 50 message IDs, which ones the caller
 // can still read and when each was last edited. On-device search checks its hits with it, so a
@@ -955,7 +969,7 @@ func (s *Server) handleChatSendMessage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if created {
-		_ = s.chatHub.PublishRoom(r.Context(), roomID, chat.Event{
+		s.publishStored(r.Context(), roomID, chat.Event{
 			MembershipGen: msg.RoomMembershipGen,
 			Type:          chat.EventMessageNew,
 			RoomID:        roomID,
@@ -1053,7 +1067,7 @@ func (s *Server) handleChatEditMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_ = s.chatHub.PublishRoom(r.Context(), roomID, chat.Event{
+	s.publishStored(r.Context(), roomID, chat.Event{
 		MembershipGen: msg.RoomMembershipGen,
 		Type:          chat.EventMessageEdit,
 		RoomID:        roomID,
@@ -1106,7 +1120,7 @@ func (s *Server) handleChatDeleteMessage(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
-	_ = s.chatHub.PublishRoom(r.Context(), roomID, chat.Event{
+	s.publishStored(r.Context(), roomID, chat.Event{
 		MembershipGen: msg.RoomMembershipGen,
 		Type:          chat.EventMessageDelete,
 		RoomID:        roomID,
@@ -1169,7 +1183,7 @@ func (s *Server) handleChatReaction(w http.ResponseWriter, r *http.Request, add 
 		return
 	}
 
-	_ = s.chatHub.PublishRoom(r.Context(), roomID, chat.Event{
+	s.publishStored(r.Context(), roomID, chat.Event{
 		MembershipGen: member.RoomMembershipGen,
 		Type:          chat.EventReactionSet,
 		RoomID:        roomID,
