@@ -122,7 +122,10 @@ Owns user interface components, service worker caching, PWA installation manifes
   IndexedDB failure or abort as `StorageUnavailable` (`Transient`); a mailbox drain acks only the
   prefix handled before such a failure and then throws it. `chat/e2ee.ts` `call` maps an
   unreachable server, `429` and `5xx` to `KeyServerUnavailable` (`Transient`), keeps aborts as
-  aborts, and carries a `409`'s `retry_in_ms` on `Conflict`. Work that failed for availability
+  aborts, and carries a `409`'s `retry_in_ms` on `Conflict`. A server silent for `KEY_SILENCE_MS`
+  (60 s, plus the time the body takes to leave) counts as unreachable, as most requests hold the
+  lock all of the user's tabs share; an answer that keeps coming is never cut, and a request that
+  was cut may have been taken, so every caller must cope with a lost answer. Work that failed for availability
   (`engine.onTransient`, a failed start-up) is retried on a bounded schedule owned by the user's
   `RetrySession` (kept across that user's start-ups, ended at sign-out or a user switch) that
   awaits `engine.resumeWork()` (mailbox, then `identity.drain()`: unlocked listing, the restore
