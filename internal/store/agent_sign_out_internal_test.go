@@ -101,20 +101,24 @@ func TestEndOwnerAgentTokensGoesByTheSignIn(t *testing.T) {
 	if err := signOutAgent(s, "i-new", "owner", "owner", at+1); err != nil {
 		t.Fatalf("a token of a sign-in after the sign-out: %v", err)
 	}
-	// Another admin did not sign out, whenever they signed in: their new tokens stay when the same
-	// sign-out comes again, and end with the next.
+	// Another admin did not sign out, whenever they signed in, and may issue tokens. An older sign-out
+	// that comes late leaves those. One more in the same second, which may be another, ends them.
 	if err := signOutAgent(s, "k-admin", "owner", "admin", at-900); err != nil {
 		t.Fatalf("a token issued by another admin after the sign-out: %v", err)
 	}
 	if err := s.Agents().SetAgentToken(ctx, "a-before", AgentTokenExpect{State: AgentTokenRevoked, Revision: 1}, "hash-again", AgentTokenActive, nil, false, AgentIssuer{UserID: "admin"}); err != nil {
 		t.Fatalf("a renewal by another admin after the sign-out: %v", err)
 	}
-	if _, ended, err := s.Agents().EndOwnerAgentTokens(ctx, "sub", "", at, false); err != nil || len(ended) != 0 {
-		t.Fatalf("repeated = %d agents %v, want none", len(ended), err)
+	if _, ended, err := s.Agents().EndOwnerAgentTokens(ctx, "sub", "", at-1, false); err != nil || len(ended) != 0 {
+		t.Fatalf("an older sign-out = %d agents %v, want none", len(ended), err)
 	}
 	wantAgents(t, s, "a-before", "c-after", "d-renewed", "f-other", "g-local", "i-new", "k-admin")
-	if _, ended, err := s.Agents().EndOwnerAgentTokens(ctx, "sub", "", at+1, false); err != nil || len(ended) != 5 {
-		t.Fatalf("the next sign-out = %d agents %v, want 5", len(ended), err)
+	if _, ended, err := s.Agents().EndOwnerAgentTokens(ctx, "sub", "", at, false); err != nil || len(ended) != 2 {
+		t.Fatalf("another sign-out in the same second = %d agents %v, want 2", len(ended), err)
+	}
+	wantAgents(t, s, "c-after", "d-renewed", "f-other", "g-local", "i-new")
+	if _, ended, err := s.Agents().EndOwnerAgentTokens(ctx, "sub", "", at+1, false); err != nil || len(ended) != 3 {
+		t.Fatalf("the next sign-out = %d agents %v, want 3", len(ended), err)
 	}
 	wantAgents(t, s, "f-other", "g-local")
 

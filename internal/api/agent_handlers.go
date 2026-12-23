@@ -581,7 +581,7 @@ func (s *Server) revokeAgentsForOwner(ctx context.Context, ownerUserID string) e
 
 // endOwnerAgentTokens answers KyIdentity's logout for the bot tokens of a person who signed out
 // everywhere: those issued with a sign-in up to before end, and nothing else. It spends no jti: a repeated
-// delivery ends nothing newer, and tells the live connections again.
+// delivery ends no token of a newer sign-in, and tells the live connections again.
 func (s *Server) endOwnerAgentTokens(w http.ResponseWriter, r *http.Request, claims *sso.LogoutClaims, before int64) {
 	owner, ended, err := s.store.Agents().EndOwnerAgentTokens(r.Context(), claims.Subject, claims.OrgID, before, s.config.Tenancy.IsMultiTenant())
 	if errors.Is(err, store.ErrNotFound) {

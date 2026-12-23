@@ -91,9 +91,10 @@ func (s *agentStore) agentOwner(ctx context.Context, userID string) (ssoIdentity
 }
 
 // tokenSignIn returns the sign-in time a new token is recorded with. An owner whose sign-in is no
-// newer than their last sign-out everywhere is refused. Anyone else did not sign out: their token
-// counts as issued after it. It holds the identity row through the commit, as EndOwnerAgentTokens
-// does: either that finds the new token, or this finds its record.
+// newer than their last sign-out everywhere is refused. Anyone else did not sign out: their token is
+// recorded as of that sign-out, so another one in the same second ends it, and so does the same one
+// delivered again. It holds the identity row through the commit, as EndOwnerAgentTokens does: either
+// that finds the new token, or this finds its record.
 func (s *agentStore) tokenSignIn(ctx context.Context, tx *sql.Tx, owner ssoIdentity, byOwner bool, signedIn int64) (int64, error) {
 	if owner.subject == "" {
 		return signedIn, nil
@@ -111,7 +112,7 @@ func (s *agentStore) tokenSignIn(ctx context.Context, tx *sql.Tx, owner ssoIdent
 	case byOwner:
 		return 0, ErrAgentTokenEnded
 	}
-	return ended + 1, nil
+	return ended, nil
 }
 
 func (s *agentStore) EndOwnerAgentTokens(ctx context.Context, subject, orgID string, before int64, invalidateDevices bool) (string, []*Agent, error) {
