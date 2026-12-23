@@ -48,7 +48,7 @@ func TestLowerPoolCeilingIsStoredDuringAnUpload(t *testing.T) {
 		return seq
 	}
 	grant := func(id string, seq, ceiling int64) PoolGrant {
-		return PoolGrant{TenantID: id, Seq: seq, CeilingBytes: ceiling, ExpiresAtMs: time.Now().Add(time.Hour).UnixMilli()}
+		return PoolGrant{TenantID: id, Seq: seq, CeilingBytes: ceiling, ExpiresAtMs: time.Now().Add(10 * time.Minute).UnixMilli()}
 	}
 	set := func(what string, grants ...PoolGrant) {
 		t.Helper()

@@ -738,6 +738,7 @@ type ChatStore interface {
 	// statements (the periodic report, pool.go).
 	NextPoolReports(ctx context.Context, tenantIDs []string) (numbered []PoolReportNumber, skipped []string, err error)
 	SetPoolGrants(ctx context.Context, grants []PoolGrant) (busy []string, err error)
+	EndPoolOutageGrace(ctx context.Context, reports []PoolReportNumber) error
 	RecordStalePoolReport(ctx context.Context, tenantID string, sentSeq, heldSeq int64) error
 	RaisePoolSeq(ctx context.Context, tenantID string, seq int64) error
 	// Tenancy sync and the org purge (multi mode, tenancy_sync.go).

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/google/uuid"
@@ -154,5 +155,31 @@ func postgresConfig(t *testing.T, dsn string) config.DatabaseConfig {
 		DSN:           u.String(),
 		MaxOpenConns:  5,
 		MaxIdleConns:  1,
+	}
+}
+
+// MovableClock lets a test move the clock of cfg's PostgreSQL database, and only that: call it
+// before the store opens. The store reads its database clock through an unqualified
+// clock_timestamp(), which then finds the one made here first.
+func MovableClock(t *testing.T, cfg config.DatabaseConfig) (advance func(time.Duration)) {
+	t.Helper()
+	db, err := sql.Open("pgx", cfg.DSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(query, args...); err != nil {
+			t.Fatalf("testdb: movable clock: %v", err)
+		}
+	}
+	exec(`CREATE TABLE test_clock (ahead INTERVAL NOT NULL)`)
+	exec(`INSERT INTO test_clock VALUES ('0')`)
+	exec(`CREATE FUNCTION public.clock_timestamp() RETURNS timestamptz LANGUAGE sql VOLATILE AS 'SELECT pg_catalog.clock_timestamp() + (SELECT ahead FROM public.test_clock)'`)
+	exec(`DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET search_path = public, pg_catalog', current_database()); END $$`)
+	return func(d time.Duration) {
+		t.Helper()
+		exec(`UPDATE test_clock SET ahead = ahead + $1 * INTERVAL '1 millisecond'`, d.Milliseconds())
 	}
 }

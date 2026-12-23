@@ -131,7 +131,7 @@ func TestPoolReportScalesToAThousandOrgs(t *testing.T) {
 	}
 	granted := 0
 	for _, u := range usages {
-		if u.CeilingBytes != nil && *u.CeilingBytes == 4096 && u.ExpiresAt != nil && u.ReportedBytes != nil {
+		if u.CeilingBytes != nil && *u.CeilingBytes == 4096 && u.ExpiresInMs != nil && u.ReportedBytes != nil {
 			granted++
 		}
 	}
