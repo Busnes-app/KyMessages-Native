@@ -1,7 +1,7 @@
 // The signed-in user's encrypted-room device (crypto/engine.ts) wired to the real key server, and
 // the message-level helpers the chat client uses: messages are sealed before they are posted and
 // opened as they arrive, so the rest of the app only ever sees decrypted text in `body`.
-import { adminFetch, errorMessage } from '../api';
+import { adminFetch, errorMessage, secureFetch } from '../api';
 import { arr, bool, obj, str } from '../dto';
 import { keepStorage } from '../persist';
 import type { CallCrypto } from '../rtc/callE2EE';
@@ -29,6 +29,42 @@ export class KeyServerUnavailable extends Transient {
   }
 }
 
+/** How long the key server may be silent before a request is given up. */
+export const KEY_SILENCE_MS = 60_000;
+
+/**
+ * One request, read to its end. Most hold the user's encryption lock, which all their tabs share,
+ * so one the server never answers must end: after KEY_SILENCE_MS without a byte, besides the time
+ * its body takes to leave at 16 KiB/s. A slow answer that keeps coming is never cut. Whether the
+ * server took a request that was cut is unknown, exactly as when the connection drops.
+ */
+async function answered(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
+  const silent = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const allow = (ms: number) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => silent.abort(), ms);
+  };
+  allow(KEY_SILENCE_MS + (typeof init.body === 'string' ? init.body.length / 16 : 0));
+  try {
+    const res = await secureFetch(input, { ...init, signal: both(silent.signal, init.signal ?? undefined) });
+    const body = res.body?.getReader();
+    const text = new TextDecoder();
+    let read = '';
+    while (body) {
+      allow(KEY_SILENCE_MS);
+      const { done, value } = await body.read();
+      if (done) break;
+      read += text.decode(value, { stream: true });
+    }
+    return new Response(read || null, res);
+  } catch (e) {
+    throw silent.signal.aborted && !init.signal?.aborted ? new KeyServerUnavailable(0, 'The key server did not answer in time') : e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // Through adminFetch: a step-up refusal (identity setup, reset, backup deletion) opens
 // "Confirm it's you" and retries once the user signed in again in place.
 async function call(path: string, method: string, body?: unknown, signal?: AbortSignal): Promise<unknown> {
@@ -40,10 +76,10 @@ async function call(path: string, method: string, body?: unknown, signal?: Abort
       credentials: 'same-origin',
       headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
-    });
+    }, answered);
   } catch (e) {
     // An abort keeps its meaning; anything else fetch throws is the network.
-    if (signal?.aborted || (e instanceof DOMException && e.name === 'AbortError')) throw e;
+    if (e instanceof KeyServerUnavailable || signal?.aborted || (e instanceof DOMException && e.name === 'AbortError')) throw e;
     throw new KeyServerUnavailable(0, 'The key server could not be reached');
   }
   if (res.status === 409) {

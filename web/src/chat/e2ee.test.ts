@@ -1,7 +1,8 @@
 import 'fake-indexeddb/auto';
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { abandonDevice, acceptIdentity, changedMembers, checkRoomIdentities, encryptionReadyFor, encryptionRetry, identityStatus, listUnsent, onIdentityChanged, StaleStatus, ownDeviceVerified, prepareIdentity, restoreIdentity, forgetCryptoStore, keyGeneration, keysArrivedFor, NOT_YET, onRoomKeys, openMessage, receiveRoomKeys, replaceDevice, RETIRE_MS, retireDevice, retryable, retryEncryptionNow, saveUnsent, sealRoomMessage, startE2EE, UNAVAILABLE } from './e2ee';
+import { abandonDevice, acceptIdentity, changedMembers, checkRoomIdentities, encryptionReadyFor, encryptionRetry, identityStatus, KEY_SILENCE_MS, listUnsent, onIdentityChanged, StaleStatus, ownBots, ownDeviceVerified, prepareIdentity, restoreIdentity, forgetCryptoStore, keyGeneration, keysArrivedFor, NOT_YET, onRoomKeys, openMessage, receiveRoomKeys, replaceDevice, RETIRE_MS, retireDevice, retryable, retryEncryptionNow, saveUnsent, sealRoomMessage, startE2EE, UNAVAILABLE } from './e2ee';
+import { onReauthRequired } from '../api';
 import { CryptoEngine, EARLY, NotVerified } from '../crypto/engine';
 import { FakeKeyServer, TENANT } from '../crypto/fakeKeyServer';
 import { pqc } from '../pqc/index';
@@ -1821,5 +1822,127 @@ describe('Round 9: correlated reset holds, direct restart, live verdicts & hygie
     await sealRoomMessage('r1', { type: 'text', body: 'secret' }, m); // a new Send, or Retry
     expect(server.sent.length).toBeGreaterThan(sent);
     bob.close();
+  });
+});
+
+describe('a key server that falls silent', () => {
+  const never = () => new Promise<undefined>(() => undefined);
+  /** Holds back the time limits on silence; runOut ends the ones running, limits lists them. */
+  const holdSilence = () => {
+    const limits = new Map<number, { f: () => void; ms: number }>();
+    const { setTimeout: start, clearTimeout: stop } = globalThis;
+    let id = -1;
+    vi.spyOn(globalThis, 'setTimeout').mockImplementation(((f: () => void, ms?: number, ...a: unknown[]) => {
+      if (ms === undefined || ms < KEY_SILENCE_MS) return start(f, ms, ...a);
+      limits.set(--id, { f, ms });
+      return id;
+    }) as typeof setTimeout);
+    vi.spyOn(globalThis, 'clearTimeout').mockImplementation(((t: number) => { if (!limits.delete(t)) stop(t); }) as typeof clearTimeout);
+    const runOut = () => { for (const [k, { f }] of [...limits]) { limits.delete(k); f(); } };
+    return { limits, runOut };
+  };
+
+  it.each([['the members', 'GET /api/v1/rooms/r1'], ['the devices', 'POST /api/v1/keys/query'], ['a one-time key', 'POST /api/v1/keys/claim'], ['the room key it took', 'PUT /api/v1/to-device']])(
+    'holds up no later message once it was cut off while asked for %s', async (_, route) => {
+      const server = new FakeKeyServer();
+      const alices = httpFake(server, 'u_alice');
+      let silent = false;
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (!silent || `${init?.method} ${String(input)}` !== route) return alices(input, init);
+        if (init?.method === 'PUT') await alices(input, init); // taken, but the answer is lost
+        return httpFake(server, 'u_alice', { fn: never })(input, init);
+      }));
+      const alice = await startE2EE('u_alice');
+      await (await prepareIdentity()).commit();
+      const bob = await CryptoEngine.open('u_bob', server.as('u_bob'), await openCryptoStore('u_bob_silent'));
+      await (await bob.prepareIdentity()).commit();
+      server.join('r1', 'u_alice', 'u_bob');
+
+      const { limits, runOut } = holdSilence();
+      silent = true;
+      const first = sealRoomMessage('r1', { type: 'text', body: 'first' }).catch((e: unknown) => e);
+      let sealed = false;
+      const second = sealRoomMessage('r1', { type: 'text', body: 'second' }).finally(() => { sealed = true; });
+      await vi.waitFor(() => expect(limits.size).toBe(1));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(sealed).toBe(false); // it waits for the lock
+      silent = false;
+      runOut();
+      const e = await first;
+      expect(String(e)).toContain('did not answer in time');
+      expect(isTransient(e)).toBe(true);
+      const body = await second;
+      expect(limits.size).toBe(0);
+      await bob.receive();
+      expect(await bob.decrypt({ id: 'm1', room_id: 'r1', sender_id: 'u_alice', body })).toMatchObject({ state: 'decrypted', inner: { body: 'second' } });
+      expect(alice.deviceId).toBeTruthy();
+      bob.close();
+    });
+
+  /** Answers with a body that sends each chunk when told to, and ends as fetch does on an abort. */
+  const dripping = () => {
+    let body!: ReadableStreamDefaultController<Uint8Array>;
+    const fetched = vi.fn(async (_: RequestInfo | URL, init?: RequestInit) => {
+      const res = new Response(new ReadableStream<Uint8Array>({ start: (c) => { body = c; } }));
+      init?.signal?.addEventListener('abort', () => body.error(init.signal!.reason));
+      return res;
+    });
+    vi.stubGlobal('fetch', fetched);
+    return { send: (s: string) => body.enqueue(new TextEncoder().encode(s)), end: () => body.close(), fetched };
+  };
+
+  it('lets a slow answer finish and cuts off one that stops halfway', async () => {
+    vi.useFakeTimers();
+    try {
+      let server = dripping();
+      const slow = ownBots();
+      for (const part of ['{"bo', 'ts":', '[]}']) {
+        await vi.advanceTimersByTimeAsync(KEY_SILENCE_MS - 1);
+        server.send(part);
+      }
+      await vi.advanceTimersByTimeAsync(0);
+      server.end();
+      expect(await slow).toEqual([]);
+      expect(vi.getTimerCount()).toBe(0);
+
+      server = dripping();
+      const stalled = ownBots().catch((e: unknown) => e);
+      await vi.advanceTimersByTimeAsync(0);
+      server.send('{"bo');
+      await vi.advanceTimersByTimeAsync(KEY_SILENCE_MS);
+      expect(isTransient(await stalled)).toBe(true);
+      expect(server.fetched).toHaveBeenCalledTimes(1); // it is not asked again by itself
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('gives a large body time to leave, and a person time to confirm it is them', async () => {
+    const { limits } = holdSilence();
+    let confirm!: (ok: boolean) => void;
+    const off = onReauthRequired(() => new Promise((r) => { confirm = r; }));
+    const during: number[] = [];
+    let asked = 0;
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      during.push(...[...limits.values()].map((l) => l.ms));
+      return asked++ === 0 ? json({ code: 'reauthentication_required', error: 'Confirm' }, 403) : json({ bots: [] });
+    }));
+    const bots = ownBots();
+    await vi.waitFor(() => expect(confirm).toBeTruthy());
+    expect(limits.size).toBe(0); // nothing runs out while they read the prompt
+    confirm(true);
+    expect(await bots).toEqual([]);
+    expect(during).toEqual([KEY_SILENCE_MS, KEY_SILENCE_MS]);
+    off();
+    vi.unstubAllGlobals();
+
+    const server = new FakeKeyServer();
+    const uploads: number[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith('/keys/upload')) uploads.push(Math.max(...[...limits.values()].map((l) => l.ms)) - KEY_SILENCE_MS - String(init?.body).length / 16);
+      return httpFake(server, 'u_alice')(input, init);
+    }));
+    await startE2EE('u_alice');
+    expect(uploads[0]).toBe(0);
   });
 });
