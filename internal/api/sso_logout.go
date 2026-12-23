@@ -40,7 +40,8 @@ var errLogoutLimited = errors.New("too many invalid logout tokens")
 
 // verifyLogout checks a delivery's token. Only invalid ones count against the client, as with
 // passwords: KyIdentity sends one logout per session, very many at once when an org is suspended,
-// and gives up on a delivery refused too often.
+// and gives up on a delivery refused too often. Each replica counts in its own memory: a shared count
+// that such a burst makes unreadable would refuse valid ones.
 func (s *Server) verifyLogout(ctx context.Context, key, token string) (*sso.LogoutClaims, error) {
 	select {
 	case s.logoutVerifies <- struct{}{}:
@@ -48,12 +49,12 @@ func (s *Server) verifyLogout(ctx context.Context, key, token string) (*sso.Logo
 		return nil, ctx.Err()
 	}
 	defer func() { <-s.logoutVerifies }()
-	if s.clientAttempts.blocked(key, logoutFailLimit) {
+	if s.logoutFails.blocked(key, logoutFailLimit) {
 		return nil, errLogoutLimited
 	}
 	claims, err := s.kyidentity.VerifyLogout(ctx, token)
 	if err != nil {
-		s.clientAttempts.allow(key, logoutFailLimit, logoutFailWindow)
+		s.logoutFails.allow(key, logoutFailLimit, logoutFailWindow)
 	}
 	return claims, err
 }

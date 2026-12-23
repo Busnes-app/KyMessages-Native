@@ -185,6 +185,32 @@ func TestSSOLogoutContractAcrossReplicas(t *testing.T) {
 	}
 }
 
+// noAttemptCounts is a store too busy to answer for the shared attempt counts.
+type noAttemptCounts struct{ store.Store }
+
+func (noAttemptCounts) AttemptState(context.Context, string) (int64, time.Duration, error) {
+	return 0, 0, context.DeadlineExceeded
+}
+
+func (noAttemptCounts) BumpAttempt(context.Context, string, time.Duration) (int64, error) {
+	return 0, context.DeadlineExceeded
+}
+
+// A burst of logouts can keep the database too busy to count attempts. A valid one still passes.
+func TestLogoutPassesWithoutTheSharedCounts(t *testing.T) {
+	t.Parallel()
+	_, st, cfg := setupTestServer(t)
+	cfg.SSO.Enabled = true
+	cfg.Tenancy = config.TenancyConfig{Mode: config.TenancyMulti, StaffOrgID: testStaffOrg}
+	idp := makeFakeIdP(t, cfg, true)
+	admitOrg(t, st, testStaffOrg)
+	srv := api.NewServer(cfg, noAttemptCounts{st})
+	defer srv.CloseChat()
+	if w := idp.logout(srv, idp.logoutToken(t, nil, nil)); w.Code != http.StatusOK {
+		t.Fatalf("valid logout = %d %s, want 200", w.Code, w.Body.String())
+	}
+}
+
 func TestSSOLogoutFencesInFlightCallback(t *testing.T) {
 	t.Parallel()
 	for _, fixture := range []struct {
