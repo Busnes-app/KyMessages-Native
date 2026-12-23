@@ -1385,6 +1385,32 @@ func (s *sessionStore) DeleteUserSessions(ctx context.Context, userID string) er
 	return tx.Commit()
 }
 
+// PauseUserGrants is DeleteUserSessions for a member of an org that stopped serving but is not
+// deleted: open rings, call seats and pending sign-in steps end, while sessions stay (the org
+// check refuses them) with no revocation on record, because clients delete their local data on
+// session_revoked. Push registrations stay too: every send checks the org.
+func (s *sessionStore) PauseUserGrants(ctx context.Context, userID string) error {
+	tx, err := s.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// The delivery snapshot lets a ring_end still reach a ringing device: a send through the live
+	// target needs a serving org.
+	if err := s.store.finalizeSessionRingsTx(ctx, tx, true, `user_id = ?`, userID); err != nil {
+		return err
+	}
+	if err := queueCallSeatsTx(ctx, s.store, tx, `call_seats.user_id=?`, userID); err != nil {
+		return err
+	}
+	for _, table := range []string{"mfa_challenges", "device_pairings", "e2ee_pairings"} {
+		if _, err := tx.ExecContext(ctx, s.store.rebind("DELETE FROM "+table+" WHERE user_id = ?"), userID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 func deleteGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string) error {
 	if err := st.finalizeSessionRingsTx(ctx, tx, true, `user_id = ?`, userID); err != nil {
 		return err
@@ -1418,6 +1444,11 @@ func deleteGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string) 
 	if err := upgradeExpiredTombstonesTx(ctx, st, tx, userID, "", time.Now().UTC()); err != nil {
 		return err
 	}
+	return deleteGrantRows(ctx, st, tx, userID)
+}
+
+// deleteGrantRows deletes the user's grants without recording anything about their sessions.
+func deleteGrantRows(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string) error {
 	// e2ee_pairings: a pending QR offer is a short-lived grant of the account's encryption keys.
 	for _, table := range []string{"sessions", "mfa_challenges", "device_pairings", "push_subscriptions", "e2ee_pairings"} {
 		if _, err := tx.ExecContext(ctx, st.rebind("DELETE FROM "+table+" WHERE user_id = ?"), userID); err != nil {

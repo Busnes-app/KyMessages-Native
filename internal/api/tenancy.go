@@ -116,7 +116,7 @@ func (s *Server) requireUserTenant(w http.ResponseWriter, r *http.Request, user 
 		return "", false
 	}
 	if tenant.Status != store.TenantStatusActive || !tenant.DirectoryReady {
-		s.writeError(w, http.StatusForbidden, "Organization is suspended or inactive")
+		s.writeOrgInactive(w)
 		return "", false
 	}
 	return orgID, true

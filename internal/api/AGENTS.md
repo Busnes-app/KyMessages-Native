@@ -25,10 +25,36 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
 
 - Hosted keyring handoff (multi mode only; self-hosted never runs it, golden tests unchanged): `POST /api/sso/kyidentity/login` with `{keyring_pk, return_to, retry}` returns the authorize URL; `keyring_pk` is validated by `keyringhandoff.ValidatePublicKey` (X-Wing only), `return_to` must be a same-origin path with no fragment, and a GET carrying `keyring_pk` is a 400. A keyring flow's `ky_kpk_`, `ky_pkce_`, `ky_nonce_` and `ky_return_` cookies live `keyringFlowTTL` (600 s, the handoff's ten minutes) instead of 300 s. The callback refuses an ID token whose `keyring_handoff.org_id` differs from `org_id`, then stores a `keyringhandoff.Binding` in `session_keyring_bindings` (60 s, `SetKeyringBinding`) and sets `sessions.keyring_expected` (1 token carried `keyring_handoff`, 2 it did not: administrators, staff and export-only sessions); `POST /api/auth/sso/keyring-binding` (session and CSRF for cookies, Bearer-safe for native, `no-store`, 10 per minute per session) deletes and returns it once, 404 on replay or expiry. `/api/auth/me` adds `keyring: "expected"|"declined"` and `/api/settings` adds `keyring: {issuer, client_id, redirect_uri}` in multi mode only. Never log the binding (it holds the spent code and nonce), `keyring_pk`, or any `#kh=` value. Chat's first write stays gated by session age (`e2eeFresh`), not by `delivered`. Tests: `sso_keyring_test.go`, `e2ee_keyring_wrap_test.go`.
 - Native Android keyring handoff (Wave 3 `1a`, multi mode only; 404 in single mode): `POST /api/sso/kyidentity/native/start` accepts `{keyring_pk, code_challenge, code_challenge_method:"S256", fresh?}` (per-leaf `/32`/`/64` 20/min rate limit, hierarchical `/64`+`/56`+`/48` and `/32`+`/24` row quotas with 60 s-floored fair eviction, stores `SHA-256(keyring_pk)` for 18 min, adds `prompt=login&max_age=0` when `fresh: true`). `POST /api/sso/kyidentity/native/exchange` (`mintsSession`, JSON-only) atomically consumes the flow, verifies PKCE `S256` and `SHA-256(keyring_pk)`, maps KyIdentity `invalid_grant` to `400 code_expired`, mints a Bearer-only session (`IssueNativeSession`; its `kyn_` token is refused as a cookie), and records the 60 s binding. `GET /auth/android/callback` serves a fail-closed strict-CSP fallback page clearing `#kh=`; `GET /.well-known/assetlinks.json` serves configured `KY_ANDROID_ASSETLINKS_JSON` with 200 JSON and no redirects (404 when unset). `writeAuthError` distinguishes `401 session_revoked` (100-day `session_revocations` tombstone; a revocation upgrades an expiry tombstone) vs `401 session_expired` vs generic `401` for unknown tokens. `currentUser`, the WebSocket upgrade and every `/api/v1` route answer through it; an expired session is deleted on first sight (its triggers retire call seats) and tombstoned as expired, so `session_expired` is stable. Tests: `sso_native_test.go`.
+- `handleLogout` uses `AuthenticateSignOut`, the only call that gets the user and session of an org that
+  is not active: that sign-out deletes the named push endpoint too. `AuthenticateRequest` returns neither
+  with an error (`TestSignOutWhileSuspendedEndsPush`).
+- A live socket whose session only expired (`chat.ErrSessionExpired`, from the hub's sweep or
+  `ExpireSession`) closes with 1008. An app's socket (`chat.NativeApp`, `SessionKindNative`) gets no
+  `auth.revoked` first, because apps delete their local data on it; its reconnect is answered 401
+  `session_expired`. A browser still gets `auth.revoked` (`TestHubExpiredSessionClosesAnAppWithoutAuthRevoked`).
 - `POST /api/sso/kyidentity/logout` is public and CSRF-exempt: its credential is the verified
   logout_token form field (64 KiB maximum, exactly one). Refused tokens/replays return 400;
-  unavailable storage returns 503. Accepted logout publishes session-specific WS revocations
-  across pods. Verified logouts for an unprovisioned subject retain an identity fence for
+  unavailable storage returns 503. Tokens are checked first, 8 at a time, and only invalid ones are limited: 400, then 429 after 60 a minute from
+  one client address, counted per replica in memory (`checkLogout`). A valid one always passes: KyIdentity sends very many at once, and others may
+  share its address (`TestLogoutLimitCountsInvalidTokensOnly`). A token is checked with the keys already read. One that names
+  another key waits, without holding one of the 8 places, for one shared read of KyIdentity's keys, at most one every
+  5 seconds (`TestLogoutsWithUnknownKeysHoldUpNoOther`). If they can't be read, hold no usable key (`TestLogoutKeepsTheLastUsableKeys`; the last good ones stay in use), or the read began before the token came,
+  the answer is 503 and nothing counts (`sso.ErrLogoutUnchecked`, `TestLogoutDuringAKeyOutageIsNotAnInvalidToken`,
+  `TestLogoutAfterAKeyRotationIsAcceptedOnRetry`). Accepted logout publishes session-specific WS revocations
+  across pods. In multi mode a logout with `ky_reason: "org_not_active"` (KyIdentity ended the
+  sign-ins because of the org, not the person) revokes nothing. The subject must belong to the token's org (400 otherwise, as
+  for a sign-out); an unknown one is answered 200 and reads nothing (`SSOLogoutAccount`). `refreshOrgStatus` applies
+  KyIdentity's current org list, or answers 503 so it is redelivered; an org already refused is
+  not read again, waiting deliveries share one read (`joinedRead`: one at a time, never one that
+  began before the delivery came; `TestLogoutsCausedByTheOrgShareOneRead`), and an active one is left as it is (`TestLogoutCausedByTheOrgKeepsTheSession`).
+  It spends neither jti nor sid, so the same logout sent again without a reason still revokes the
+  kept session (`TestLogoutAfterOrgNotActiveRevokesTheKeptSession`). `ky_reason: "sign_in_again"`
+  (KyIdentity was restored from a backup), in either mode, ends the sessions as expired
+  (`ApplySSOSignInAgain`, `Hub.ExpireSession`): 401 `session_expired`, on which apps keep their data;
+  a later logout without a reason makes it `session_revoked`
+  (`TestSignInAgainLogoutExpiresTheSession`). Any other reason, or none, is a sign-out. A replica
+  older than these reasons takes both for a sign-out and closes an expired session's sockets with `auth.revoked`: every
+  replica is updated, and connections to old ones have ended, before KyIdentity sends a reason. Verified logouts for an unprovisioned subject retain an identity fence for
   the first callback; they do not create an account. Register this URI on the KyIdentity OAuth client.
 - The SSO callback reads the database revocation generation before exchange and carries the
   verified IdP issuer/sid/iat into session issuance. Both device pairing steps inherit that binding.
@@ -180,11 +206,18 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   `TestStaleTenancyClosesSocketsAsUnavailableNotRevoked`: sessions kept, reconnects refused with 503
   while stale, the same session reconnects after a sync, an org suspended meanwhile is refused).
 - A database outage is never a sign-out: `writeAuthError` answers 401 only when `auth.SignedOut(err)` (and 403 for a required password change or an inactive org); any other `AuthenticateRequest` error is `writeUnavailable`, 503 `{"code":"unavailable"}` with `Retry-After: 5`, and the handler never runs. `handleMe`, logout, `/api/settings` and `e2eeFresh` read errors with `definiteAuthAnswer` the same way, so `/me` never says `authenticated:false`; a sign-out whose session delete fails answers 503 and keeps the cookies, so the session stays usable and a retry ends it (`TestSignOutThatCannotDeleteTheSessionIsNotDone`); a sign-out carrying a bearer token and a session cookie ends both before it reports success, and is not done when only one delete works (`TestSignOutEndsBearerAndCookieSessions`, `TestSignOutWithOneOfTwoDeletesFailing`); `/api/auth/me` issues a cookie session a missing CSRF cookie (logout is never CSRF-exempt), and a password change clears the cookies only after its own transaction revoked every session; the admin wrapper answers an org lookup error with 503, not 403 (`TestStoreOutageIsUnavailableNotSignedOut`, `TestStoreOutageIsUnavailableNotSignedOutHosted`). `TestEveryFailedAuthLookupIsUnavailable` (SQLite) fails each database statement of a request in turn through the test driver `sqlite-faults` (`store_faults_test.go`, chosen by `config.DatabaseConfig.SQLiteDriver`): every answer must equal the fault-free one or be 503 `unavailable` with `Retry-After` (so `GET /api/v1/rooms` and the WebSocket upgrade answer their own failed reads with `writeUnavailable`), a live session must stay valid, and the socket check must never call a live session invalid. `TestSocketSweepStoreFaultsNeverRevoke` fails each statement of the hub's real sweep over an open member socket (batch check) and bot socket (individual check): neither gets `auth.revoked` or is closed. Clients treat 503 as transient: the web app waits and retries, the Android app ignores it. Clients delete local data on 401 `session_revoked` (and the hosted Android app drops its cached key on any other 401), so `session_revoked` is answered only for a revocation record really read or written (`AuthenticateRequest` returns the store's error when its own revocation write fails), and the socket's periodic check sends `auth.revoked` only on a definite invalid answer, never on a lookup error.
-- Suspension (multi mode): `writeAuthError` answers `auth.ErrOrgInactive` with 403
-  "Organization is suspended or inactive"; `chatSessionCheck` (each socket ping, call admission)
-  requires the user's org active; push already skips it (`ListPushRecipients` joins
-  `tenants.status = 'active'`) (`TestSuspendedOrgRefusesEveryCredentialBeforeRevocation`,
-  `TestSuspendThroughSyncClosesSocketAndResumeRestores`).
+- An org that is not active (multi mode: suspended, deletion scheduled, missing from the list,
+  limits refused, app turned off, region not served here) never ends a session, because apps delete
+  their local data on `session_revoked`. `writeOrgInactive` answers 403 `org_not_active`, also from
+  `/api/auth/me` (never `authenticated:false`, on which clients drop their keys); `chatSessionCheck`
+  answers `chat.ErrUnavailable` for a valid session, so sockets close 1013 `unavailable`, never
+  `auth.revoked`; push skips the org (`ListPushRecipients` joins `tenants.status = 'active'`).
+  `OnUserPaused` ends calls, sockets and bot tokens (owners issue new ones after a resume). The
+  same sessions work again once the org is active. A deleted org, and a disabled or removed
+  account even while its org is suspended, answers `session_revoked`
+  (`TestSuspendedOrgRefusesEveryCredentialBeforeRevocation`,
+  `TestSuspendThroughSyncClosesSocketAndResumeRestores`, `TestOrgStatesKeepOrEndSessions`,
+  `TestMemberDisabledWhileSuspendedIsRevoked`).
 - The org storage pool (`pool.go`, multi mode, customer orgs only; the staff org and org-less
   operators are exempt). Uploads check KyIdentity's grant (`AttachmentQuotaLimits.Pool`), and
   `KY_ATTACHMENTS_MAX_TOTAL_BYTES` does not apply (startup warns when it is set). An upload with

@@ -32,6 +32,7 @@ type oauthFlow struct {
 	mu           sync.Mutex
 	provider     *oidc.Provider
 	verifier     *oidc.IDTokenVerifier
+	keys         *remoteJWKSKeySet // the verifier's
 }
 
 func newOAuthFlow(issuer, clientID, clientSecret string) *oauthFlow {
@@ -80,8 +81,8 @@ func (f *oauthFlow) getProvider(ctx context.Context) (*oidc.Provider, error) {
 	if issuer == "" {
 		issuer = f.issuer
 	}
-	keySet := newRemoteJWKSKeySet(metadata.JWKSURI, &jwksClient, algs)
-	f.verifier = oidc.NewVerifier(issuer, keySet, &oidc.Config{
+	f.keys = newRemoteJWKSKeySet(metadata.JWKSURI, &jwksClient, algs)
+	f.verifier = oidc.NewVerifier(issuer, f.keys, &oidc.Config{
 		ClientID:             f.clientID,
 		SupportedSigningAlgs: algs,
 	})

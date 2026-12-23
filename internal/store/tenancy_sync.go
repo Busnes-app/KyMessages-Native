@@ -462,9 +462,24 @@ func (c *chatStore) MarkTenantPurged(ctx context.Context, tenantID string) error
 func (c *chatStore) PendingTenantRevocations(ctx context.Context) ([]string, error) {
 	return c.ids(ctx, `SELECT tenant_id FROM tenant_pending_revocations ORDER BY tenant_id`)
 }
-func (c *chatStore) CompleteTenantRevocation(ctx context.Context, id string) error {
-	_, err := c.store.db.ExecContext(ctx, c.store.rebind(`DELETE FROM tenant_pending_revocations WHERE tenant_id = ?`), id)
-	return err
+
+// CompleteTenantRevocation takes the tenant row first, as ApplyTenantDirectory does: a deletion
+// applied during a sweep that kept the sessions found the pending row already there, so it must
+// still be there for the sweep that ends them.
+func (c *chatStore) CompleteTenantRevocation(ctx context.Context, id string, ended bool) error {
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE tenants SET id = id WHERE id = ?`), id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`DELETE FROM tenant_pending_revocations WHERE tenant_id = ?
+ AND (? = 1 OR NOT EXISTS (SELECT 1 FROM tenants t WHERE t.id = tenant_pending_revocations.tenant_id AND t.status = 'deleted'))`), id, boolToInt(ended)); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // TenantSyncRow is what a full tenancy read compares a listed org with: the stored tenant row,

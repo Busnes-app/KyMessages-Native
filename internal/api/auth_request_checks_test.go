@@ -151,7 +151,7 @@ func TestSessionRequestAnswersAsItsSeparateChecks(t *testing.T) {
 		}
 	}
 	want := map[string]string{ // with installer.config absent, so the test cannot pass vacuously
-		"active org": "200 ", "suspended org": "403 ", "org directory not ready": "403 ", "org row missing": "403 ", "disabled user": "401 session_revoked", "local user": "200 ",
+		"active org": "200 ", "suspended org": "403 org_not_active", "org directory not ready": "403 org_not_active", "org row missing": "403 org_not_active", "disabled user": "401 session_revoked", "local user": "200 ",
 	}
 	for _, phase := range []struct{ name, installer string }{
 		{"installer.config absent", ""},

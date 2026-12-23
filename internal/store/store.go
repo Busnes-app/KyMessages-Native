@@ -449,6 +449,11 @@ type UserStore interface {
 type SessionStore interface {
 	SSOGeneration(ctx context.Context) (int64, error)
 	ApplySSOLogout(ctx context.Context, issuer, subject, orgID, sid, jti string, issuedAt int64) (string, []string, error)
+	// SSOLogoutAccount is the account a verified logout of subject in orgID is for: "" when there is
+	// none, ErrNotFound when the subject belongs to another org.
+	SSOLogoutAccount(ctx context.Context, subject, orgID string) (string, error)
+	// ApplySSOSignInAgain is ApplySSOLogout with the sessions ended as expired, not as revoked.
+	ApplySSOSignInAgain(ctx context.Context, issuer, subject, orgID, sid, jti string, issuedAt int64) (string, []string, error)
 	CreateSession(ctx context.Context, s *Session, expectedPasswordHash string) error
 	GetSession(ctx context.Context, tokenHash string) (*Session, error)
 	// TouchSession slides a session's idle expiry forward (never past its hard cap) and records activity.
@@ -472,6 +477,9 @@ type SessionStore interface {
 	RevokeSessionToken(ctx context.Context, tokenHash string) error
 	DeleteSession(ctx context.Context, tokenHash string) error
 	DeleteUserSessions(ctx context.Context, userID string) error
+	// PauseUserGrants ends what a member of an org that stopped serving still has running, but
+	// keeps their sessions and push registrations, which the org check refuses until it serves.
+	PauseUserGrants(ctx context.Context, userID string) error
 	CleanExpiredSessions(ctx context.Context) error
 	CreateMFAChallenge(ctx context.Context, challenge *MFAChallenge, expectedPasswordHash string) error
 	ConsumeMFAChallenge(ctx context.Context, tokenHash string) (userID, passwordHash string, err error)
@@ -755,7 +763,9 @@ type ChatStore interface {
 	StartTenantPurge(ctx context.Context, tenantID string, now time.Time) (time.Time, error)
 	TenantQueuedBlobDeletes(ctx context.Context, tenantID string) (int, error)
 	PendingTenantRevocations(ctx context.Context) ([]string, error)
-	CompleteTenantRevocation(ctx context.Context, tenantID string) error
+	// CompleteTenantRevocation drops the org's pending revocation after its sweep. ended says the
+	// sweep also ended the members' sessions; without it, an org deleted meanwhile stays pending.
+	CompleteTenantRevocation(ctx context.Context, tenantID string, ended bool) error
 	MarkTenantMissing(ctx context.Context, tenantID string, nowMs int64) (bool, error)
 	ClearTenantMissing(ctx context.Context, tenantID string, revision int64) (bool, error)
 	TenantMissing(ctx context.Context, tenantID string) (bool, error)

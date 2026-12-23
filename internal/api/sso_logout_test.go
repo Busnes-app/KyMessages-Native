@@ -25,6 +25,11 @@ import (
 
 func (f *fakeIdP) logoutToken(t *testing.T, changes map[string]any, key *rsa.PrivateKey) string {
 	t.Helper()
+	return f.logoutTokenKeyID(t, changes, key, f.keyID())
+}
+
+func (f *fakeIdP) logoutTokenKeyID(t *testing.T, changes map[string]any, key *rsa.PrivateKey, kid string) string {
+	t.Helper()
 	claims := map[string]any{"iss": f.issuer, "aud": "client", "sub": "logout-sub", "sid": "sid-a", "org_id": testStaffOrg,
 		"iat": time.Now().Unix(), "exp": time.Now().Add(2 * time.Minute).Unix(), "jti": crypto.RandomHex(16),
 		"events": map[string]any{"http://schemas.openid.net/event/backchannel-logout": map[string]any{}}}
@@ -38,7 +43,7 @@ func (f *fakeIdP) logoutToken(t *testing.T, changes map[string]any, key *rsa.Pri
 	if err != nil {
 		t.Fatal(err)
 	}
-	input := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","kid":"k","typ":"logout+jwt"}`)) + "." + base64.RawURLEncoding.EncodeToString(body)
+	input := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","kid":"`+kid+`","typ":"logout+jwt"}`)) + "." + base64.RawURLEncoding.EncodeToString(body)
 	digest := sha256.Sum256([]byte(input))
 	if key == nil {
 		key = f.key
@@ -182,6 +187,32 @@ func TestSSOLogoutContractAcrossReplicas(t *testing.T) {
 	}
 	if w := idp.logout(first, idp.logoutToken(t, map[string]any{"sid": nil}, nil)); w.Code != 200 || live("sid-b") {
 		t.Fatalf("subject logout: %d %s", w.Code, w.Body.String())
+	}
+}
+
+// noAttemptCounts is a store too busy to answer for the shared attempt counts.
+type noAttemptCounts struct{ store.Store }
+
+func (noAttemptCounts) AttemptState(context.Context, string) (int64, time.Duration, error) {
+	return 0, 0, context.DeadlineExceeded
+}
+
+func (noAttemptCounts) BumpAttempt(context.Context, string, time.Duration) (int64, error) {
+	return 0, context.DeadlineExceeded
+}
+
+// A burst of logouts can keep the database too busy to count attempts. A valid one still passes.
+func TestLogoutPassesWithoutTheSharedCounts(t *testing.T) {
+	t.Parallel()
+	_, st, cfg := setupTestServer(t)
+	cfg.SSO.Enabled = true
+	cfg.Tenancy = config.TenancyConfig{Mode: config.TenancyMulti, StaffOrgID: testStaffOrg}
+	idp := makeFakeIdP(t, cfg, true)
+	admitOrg(t, st, testStaffOrg)
+	srv := api.NewServer(cfg, noAttemptCounts{st})
+	defer srv.CloseChat()
+	if w := idp.logout(srv, idp.logoutToken(t, nil, nil)); w.Code != http.StatusOK {
+		t.Fatalf("valid logout = %d %s, want 200", w.Code, w.Body.String())
 	}
 }
 

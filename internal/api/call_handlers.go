@@ -160,7 +160,7 @@ func (s *Server) handleCallJoin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if errors.Is(err, chat.ErrTenantInactive) {
-		s.writeError(w, http.StatusForbidden, "Organization is suspended or inactive")
+		s.writeOrgInactive(w)
 		return
 	}
 	if errors.Is(err, chat.ErrCallFull) {

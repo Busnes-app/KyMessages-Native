@@ -41,6 +41,11 @@ var ringRevocationPaths = map[string]func(f *ringFix, sess string) error{
 		_, _, err := f.s.Sessions().ApplySSOLogout(f.ctx, "https://id.example", "sub-b", "", "", "jti-b", time.Now().Unix())
 		return err
 	},
+	"ApplySSOSignInAgain": func(f *ringFix, _ string) error {
+		f.exec(`UPDATE users SET sso_provider = 'kyidentity', sso_subject = 'sub-b' WHERE id = 'usr_b'`)
+		_, _, err := f.s.Sessions().ApplySSOSignInAgain(f.ctx, "https://id.example", "sub-b", "", "", "jti-b", time.Now().Unix())
+		return err
+	},
 	"DeleteUser":             func(f *ringFix, _ string) error { return f.s.Users().DeleteUser(f.ctx, "usr_b") },
 	"DeleteNativePushTarget": func(f *ringFix, sess string) error { return f.s.Chat().DeleteNativePushTarget(f.ctx, sess) },
 	"evicted by a newer target": func(f *ringFix, _ string) error {

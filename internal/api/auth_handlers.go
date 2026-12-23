@@ -296,7 +296,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
 		return
 	}
-	user, sess, err := s.sessions.AuthenticateRequest(r)
+	user, sess, err := s.sessions.AuthenticateSignOut(r)
 	if err != nil && !definiteAuthAnswer(err) {
 		// Unknown whether the session exists: never report a sign-out that may not have happened.
 		s.writeUnavailable(w, err)
@@ -332,6 +332,11 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	if err != nil && !definiteAuthAnswer(err) {
 		// The store did not answer: not "signed out", which would end the client's session.
 		s.writeUnavailable(w, err)
+		return
+	}
+	if errors.Is(err, auth.ErrOrgInactive) {
+		// Not "signed out", on which clients drop their keys: the session works again with the org.
+		s.writeAuthError(w, err)
 		return
 	}
 	if err != nil {
