@@ -25,6 +25,11 @@ import (
 
 func (f *fakeIdP) logoutToken(t *testing.T, changes map[string]any, key *rsa.PrivateKey) string {
 	t.Helper()
+	return f.logoutTokenKeyID(t, changes, key, f.keyID())
+}
+
+func (f *fakeIdP) logoutTokenKeyID(t *testing.T, changes map[string]any, key *rsa.PrivateKey, kid string) string {
+	t.Helper()
 	claims := map[string]any{"iss": f.issuer, "aud": "client", "sub": "logout-sub", "sid": "sid-a", "org_id": testStaffOrg,
 		"iat": time.Now().Unix(), "exp": time.Now().Add(2 * time.Minute).Unix(), "jti": crypto.RandomHex(16),
 		"events": map[string]any{"http://schemas.openid.net/event/backchannel-logout": map[string]any{}}}
@@ -38,7 +43,7 @@ func (f *fakeIdP) logoutToken(t *testing.T, changes map[string]any, key *rsa.Pri
 	if err != nil {
 		t.Fatal(err)
 	}
-	input := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","kid":"k","typ":"logout+jwt"}`)) + "." + base64.RawURLEncoding.EncodeToString(body)
+	input := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","kid":"`+kid+`","typ":"logout+jwt"}`)) + "." + base64.RawURLEncoding.EncodeToString(body)
 	digest := sha256.Sum256([]byte(input))
 	if key == nil {
 		key = f.key

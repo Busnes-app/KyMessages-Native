@@ -1,9 +1,12 @@
 package sso
 
 import (
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -11,6 +14,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/ky-primitives/applysetup"
 	"github.com/Busnes-app/ky_server_base/internal/config"
@@ -67,5 +71,51 @@ func TestManagedLoginStartReusesDiscoveryButRequiresCredential(t *testing.T) {
 	}
 	if location, err := client.BuildAuthURL(t.Context(), "https://chat.example/callback", "s", "v", "n", false, ""); err == nil || location != "" {
 		t.Fatalf("started login without its credential: %q, %v", location, err)
+	}
+}
+
+// Checking a logout needs no client secret, and keys that were read are used for five minutes.
+func TestLogoutKeysAreReadWithoutTheSecretAndExpire(t *testing.T) {
+	t.Parallel()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		issuer := "http://" + r.Host
+		if r.URL.Path == "/keys" {
+			n := base64.RawURLEncoding.EncodeToString(key.N.Bytes())
+			_ = json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]string{
+				{"kty": "RSA", "kid": "k", "alg": "RS256", "n": n, "e": "AQAB"}, {"kty": "RSA", "kid": "any", "n": n, "e": "AQAB"}}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issuer": issuer, "authorization_endpoint": issuer + "/authorize",
+			"token_endpoint": issuer + "/token", "jwks_uri": issuer + "/keys",
+			"id_token_signing_alg_values_supported": []string{"RS256", "PS256"},
+		})
+	}))
+	defer idp.Close()
+	client := NewKyIdentityClient(config.SSOConfig{Installer: &applysetup.SSO{
+		IssuerURL: idp.URL, ClientID: "managed-client", ClientSecretFile: filepath.Join(t.TempDir(), "missing"),
+	}}, nil)
+	client.ReadLogoutKeys(t.Context(), time.Hour)
+	for _, c := range []struct {
+		alg, kid string
+		want     error
+	}{
+		{"RS256", "k", nil},
+		{"RS256", "any", nil},
+		{"PS256", "any", nil},
+		{"PS256", "k", ErrLogoutUnchecked},   // the key is for another algorithm
+		{"RS512", "any", ErrLogoutUnchecked}, // KyIdentity did not name the algorithm
+	} {
+		if _, err := client.logoutVerifier(c.alg, c.kid, time.Now()); !errors.Is(err, c.want) {
+			t.Errorf("%s with key %q just read = %v, want %v", c.alg, c.kid, err, c.want)
+		}
+	}
+	client.logoutKeys.read = client.logoutKeys.read.Add(-maxJWKSCacheTTL)
+	if _, err := client.logoutVerifier("RS256", "k", time.Now()); !errors.Is(err, ErrLogoutUnchecked) {
+		t.Fatalf("a key read five minutes ago = %v, want ErrLogoutUnchecked", err)
 	}
 }

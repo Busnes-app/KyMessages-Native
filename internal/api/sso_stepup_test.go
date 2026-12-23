@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -92,6 +93,16 @@ type fakeIdP struct {
 	tokens     map[string]string
 	onToken    func()
 	dir        http.Handler // when set, answers the other suite routes
+	down       atomic.Value // path answered 500, "" for none
+	kid        atomic.Value // the key's ID, "k" unless set
+	onKeys     atomic.Value // func() run by a read of the keys, before it is answered
+}
+
+func (f *fakeIdP) keyID() string {
+	if kid, _ := f.kid.Load().(string); kid != "" {
+		return kid
+	}
+	return "k"
 }
 
 // newFakeIdP starts the issuer and points cfg's KyIdentity settings at it.
@@ -104,6 +115,10 @@ func makeFakeIdP(t *testing.T, cfg *config.Config, tls bool) *fakeIdP {
 	}
 	f := &fakeIdP{key: key, tokens: map[string]string{}}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if down, _ := f.down.Load().(string); down == r.URL.Path {
+			http.Error(w, "down", http.StatusInternalServerError)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/.well-known/openid-configuration":
@@ -118,7 +133,11 @@ func makeFakeIdP(t *testing.T, cfg *config.Config, tls bool) *fakeIdP {
 		case "/api/suite/apps": // every member may still open the app
 			_, _ = w.Write([]byte(`{"apps":[{"id":"client","name":"Chat","url":"https://chat.example.test/"}]}`))
 		case "/keys":
-			_ = json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]string{{"kty": "RSA", "kid": "k", "alg": "RS256", "use": "sig", "n": base64.RawURLEncoding.EncodeToString(key.N.Bytes()), "e": "AQAB"}}})
+			kid := f.keyID()
+			if hook, _ := f.onKeys.Load().(func()); hook != nil {
+				hook()
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]string{{"kty": "RSA", "kid": kid, "alg": "RS256", "use": "sig", "n": base64.RawURLEncoding.EncodeToString(key.N.Bytes()), "e": "AQAB"}}})
 		case "/token":
 			_ = r.ParseForm()
 			f.mu.Lock()

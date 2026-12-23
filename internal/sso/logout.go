@@ -5,10 +5,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"log"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/config"
+	"github.com/coreos/go-oidc/v3/oidc"
 )
 
 const logoutEvent = "http://schemas.openid.net/event/backchannel-logout"
@@ -50,31 +53,105 @@ func DirectoryOrg(body []byte, tenancy config.TenancyConfig) (string, error) {
 	return payload.OrgID, nil
 }
 
-func (k *KyIdentityClient) VerifyLogout(ctx context.Context, raw string) (*LogoutClaims, error) {
-	flow, err := k.currentFlow(ctx)
+// ErrLogoutUnchecked says a logout token could not be checked with the keys read so far. It says
+// nothing about the token: read the keys (ReadLogoutKeys), check again, else ask for it again later.
+var ErrLogoutUnchecked = errors.New("logout token could not be checked")
+
+// logoutKeys is what logout tokens are checked with: KyIdentity's discovery and keys as last read.
+type logoutKeys struct {
+	mu    sync.Mutex
+	flow  *oauthFlow    // from the last successful read, nil before it; not changed afterwards
+	read  time.Time     // when that read began
+	tried time.Time     // when the last read began, successful or not
+	done  chan struct{} // closed when the running read ends, nil without one
+}
+
+// ReadLogoutKeys reads KyIdentity's discovery and keys for VerifyLogout. One read runs at a time and
+// callers share it. None begins sooner than interval after the one before it, so tokens that name
+// invented keys cannot cause a read each.
+func (k *KyIdentityClient) ReadLogoutKeys(ctx context.Context, interval time.Duration) {
+	l := &k.logoutKeys
+	l.mu.Lock()
+	if l.done == nil {
+		if time.Since(l.tried) < interval {
+			l.mu.Unlock()
+			return
+		}
+		l.tried, l.done = time.Now(), make(chan struct{})
+		go k.readLogoutKeys(context.WithoutCancel(ctx), l.tried, l.done)
+	}
+	done := l.done
+	l.mu.Unlock()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+}
+
+func (k *KyIdentityClient) readLogoutKeys(ctx context.Context, began time.Time, done chan struct{}) {
+	ctx, cancel := context.WithTimeout(ctx, idpTimeout)
+	defer cancel()
+	flow := newOAuthFlow(k.flow.issuer, k.flow.clientID, "")
+	_, err := flow.getProvider(ctx)
+	if err == nil {
+		flow.keys.cachedKeys, err = flow.keys.fetchKeys(ctx)
+		flow.keys.fixed = true
+	}
 	if err != nil {
-		return nil, err
+		log.Printf("[SSO] KyIdentity's signing keys could not be read for a logout: %v", err)
 	}
-	if _, err := flow.getProvider(ctx); err != nil {
-		return nil, err
+	l := &k.logoutKeys
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err == nil {
+		l.flow, l.read = flow, began
 	}
-	token, err := flow.verifier.Verify(idpContext(ctx), raw)
-	if err != nil {
-		return nil, err
+	l.done = nil
+	close(done)
+}
+
+// logoutVerifier returns the verifier for a token signed with alg and kid that arrived at arrived.
+// Only keys read since then can say that no such key exists: it may be newer than those read before.
+func (k *KyIdentityClient) logoutVerifier(alg, kid string, arrived time.Time) (*oidc.IDTokenVerifier, error) {
+	k.logoutKeys.mu.Lock()
+	flow, read := k.logoutKeys.flow, k.logoutKeys.read
+	k.logoutKeys.mu.Unlock()
+	if flow != nil && time.Since(read) < maxJWKSCacheTTL && flow.keys.has(alg, kid) {
+		return flow.verifier, nil
 	}
-	// coreos verifies the signature/issuer/audience/expiry; the security-event profile
-	// additionally requires an explicit type, event, bounded iat/exp and no login claims.
+	if flow != nil && !read.Before(arrived) {
+		return nil, ErrInvalidIDToken
+	}
+	return nil, ErrLogoutUnchecked
+}
+
+// VerifyLogout checks a token that arrived at arrived with the keys already read; it never waits for
+// KyIdentity. ErrLogoutUnchecked is no answer about the token, any other error is an invalid token.
+func (k *KyIdentityClient) VerifyLogout(ctx context.Context, raw string, arrived time.Time) (*LogoutClaims, error) {
 	parts := strings.Split(raw, ".")
 	if len(parts) != 3 {
 		return nil, ErrInvalidIDToken
 	}
 	headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
 	var header struct {
-		Type string `json:"typ"`
+		Type  string `json:"typ"`
+		Alg   string `json:"alg"`
+		KeyID string `json:"kid"`
 	}
-	if err != nil || json.Unmarshal(headerBytes, &header) != nil || header.Type != "logout+jwt" {
+	if err != nil || json.Unmarshal(headerBytes, &header) != nil || header.Type != "logout+jwt" ||
+		header.KeyID == "" || !allowedOIDCSigningAlgs[header.Alg] {
 		return nil, ErrInvalidIDToken
 	}
+	verifier, err := k.logoutVerifier(header.Alg, header.KeyID, arrived)
+	if err != nil {
+		return nil, err
+	}
+	token, err := verifier.Verify(ctx, raw)
+	if err != nil {
+		return nil, err
+	}
+	// coreos verifies the signature/issuer/audience/expiry; the security-event profile
+	// additionally requires an explicit type, event, bounded iat/exp and no login claims.
 	var fields map[string]json.RawMessage
 	if err := token.Claims(&fields); err != nil {
 		return nil, err

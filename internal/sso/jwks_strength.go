@@ -10,6 +10,7 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -105,6 +106,7 @@ type remoteJWKSKeySet struct {
 	jwksURL string
 	client  *http.Client
 	algs    []jose.SignatureAlgorithm
+	fixed   bool // cachedKeys are all there is: verify with them only, never fetch
 
 	mu          sync.RWMutex
 	cachedKeys  []jose.JSONWebKey
@@ -145,10 +147,14 @@ func (r *remoteJWKSKeySet) VerifySignature(ctx context.Context, rawJWT string) (
 	}
 
 	keys, fetchedAt, expired := r.snapshot()
-	if !expired {
+	if !expired || r.fixed {
 		if payload, ok := verifyWithKeys(jws, hdr, keys); ok {
 			return payload, nil
 		}
+	}
+
+	if r.fixed {
+		return nil, errors.New("failed to verify OIDC token signature")
 	}
 
 	freshKeys, err := r.refresh(ctx, fetchedAt)
@@ -159,6 +165,13 @@ func (r *remoteJWKSKeySet) VerifySignature(ctx context.Context, rawJWT string) (
 		return payload, nil
 	}
 	return nil, errors.New("failed to verify OIDC token signature")
+}
+
+// has reports whether a key that alg and kid name is cached.
+func (r *remoteJWKSKeySet) has(alg, kid string) bool {
+	return slices.Contains(r.algs, jose.SignatureAlgorithm(alg)) && slices.ContainsFunc(r.cachedKeys, func(key jose.JSONWebKey) bool {
+		return key.KeyID == kid && (key.Algorithm == "" || key.Algorithm == alg)
+	})
 }
 
 func verifyWithKeys(jws *jose.JSONWebSignature, hdr jose.Header, keys []jose.JSONWebKey) ([]byte, bool) {

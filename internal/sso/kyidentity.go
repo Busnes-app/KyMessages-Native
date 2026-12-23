@@ -32,6 +32,8 @@ type KyIdentityClient struct {
 	flow    *oauthFlow
 	tenancy config.TenancyConfig
 
+	logoutKeys logoutKeys
+
 	// syncMu applies directory updates one at a time, so a read and its conditional write
 	// see the same row. Ordering itself is persisted per subject (directory_sync_state).
 	syncMu sync.Mutex

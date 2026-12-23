@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -663,7 +664,7 @@ func TestLogoutLimitCountsInvalidTokensOnly(t *testing.T) {
 	if got := deliver(200, valid(nil)); got[http.StatusOK] != 200 {
 		t.Fatalf("200 deliveries at once = %v, want 200 for each", got)
 	}
-	// Signed with another key, so each check also reads KyIdentity's keys again.
+	// Named like KyIdentity's key, but signed with another.
 	foreign, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
@@ -675,6 +676,135 @@ func TestLogoutLimitCountsInvalidTokensOnly(t *testing.T) {
 	}
 	if got := deliver(1, invalid); got[http.StatusTooManyRequests] != 1 {
 		t.Fatalf("an invalid token over the limit = %v, want 429", got)
+	}
+}
+
+// While KyIdentity's discovery or keys can't be read no token can be checked: that is an outage, so
+// deliveries are asked for again and none counts as invalid.
+func TestLogoutDuringAKeyOutageIsNotAnInvalidToken(t *testing.T) {
+	t.Parallel()
+	e := newSuspendEnv(t)
+	api.SetLogoutKeysIntervalForTest(e.srv, 0)
+	for _, path := range []string{"/.well-known/openid-configuration", "/keys"} {
+		e.idp.down.Store(path)
+		for i := range 40 {
+			if code := e.logout(t, e.idp.keyID()); code != http.StatusServiceUnavailable {
+				t.Fatalf("delivery %d with %s down = %d, want 503", i, path, code)
+			}
+		}
+		if rec := e.idp.logout(e.srv, "junk"); rec.Code != http.StatusBadRequest {
+			t.Fatalf("a token that is no JWT with %s down = %d, want 400", path, rec.Code)
+		}
+	}
+	e.idp.down.Store("")
+	if code := e.logout(t, e.idp.keyID()); code != http.StatusOK {
+		t.Fatalf("delivery after the outage = %d, want 200", code)
+	}
+}
+
+// logout delivers a valid sign-out of a session nobody has, signed as the key kid.
+func (e *suspendEnv) logout(t *testing.T, kid string) int {
+	t.Helper()
+	return e.idp.logout(e.srv, e.idp.logoutTokenKeyID(t, map[string]any{"sub": e.user.SSOSubject, "org_id": suspendOrg, "sid": uuid.NewString()}, nil, kid)).Code
+}
+
+// Tokens that name unknown keys wait for one shared read of a slow KyIdentity, and hold up no
+// delivery signed with a key already read.
+func TestLogoutsWithUnknownKeysHoldUpNoOther(t *testing.T) {
+	t.Parallel()
+	e := newSuspendEnv(t)
+	api.SetLogoutKeysIntervalForTest(e.srv, 0)
+	if code := e.logout(t, "k"); code != http.StatusOK {
+		t.Fatalf("setup: delivery = %d", code)
+	}
+	reading, release := make(chan struct{}, 100), make(chan struct{})
+	e.idp.onKeys.Store(func() { reading <- struct{}{}; <-release })
+	const stuck = 20 // more than are checked at a time
+	tokens := make([]string, stuck)
+	for i := range tokens {
+		tokens[i] = e.idp.logoutTokenKeyID(t, map[string]any{"org_id": suspendOrg}, nil, uuid.NewString())
+	}
+	codes := make(chan int, stuck)
+	for _, token := range tokens {
+		go func() { codes <- e.idp.logout(e.srv, token).Code }()
+	}
+	<-reading
+	time.Sleep(200 * time.Millisecond) // the others join it
+	valid := make(chan int, 1)
+	go func() { valid <- e.logout(t, "k") }()
+	select {
+	case code := <-valid:
+		if code != http.StatusOK {
+			t.Errorf("valid delivery beside %d stuck ones = %d, want 200", stuck, code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Errorf("a valid delivery waited for the stuck ones")
+	}
+	if n := len(reading); n != 0 {
+		t.Errorf("%d more reads of the keys ran at the same time, want one shared", n)
+	}
+	select {
+	case code := <-codes:
+		t.Errorf("a token with an unknown key was answered %d before the keys were read", code)
+	default:
+	}
+	close(release)
+	for range stuck {
+		if code := <-codes; code != http.StatusBadRequest && code != http.StatusServiceUnavailable {
+			t.Errorf("a token with an unknown key = %d, want 400 or 503", code)
+		}
+	}
+}
+
+// A key newer than the last read is no invalid token: the delivery is asked for again and accepted
+// once the keys may be read again. Invented key IDs cause no read in between.
+func TestLogoutAfterAKeyRotationIsAcceptedOnRetry(t *testing.T) {
+	t.Parallel()
+	e := newSuspendEnv(t)
+	var reads atomic.Int32
+	e.idp.onKeys.Store(func() { reads.Add(1) })
+	api.SetLogoutKeysIntervalForTest(e.srv, time.Hour)
+	want := func(when, kid string, code int, read int32) {
+		t.Helper()
+		if got := e.logout(t, kid); got != code || reads.Load() != read {
+			t.Fatalf("%s: %d after %d reads of the keys, want %d after %d", when, got, reads.Load(), code, read)
+		}
+	}
+	want("first delivery", "k", http.StatusOK, 1)
+	foreign, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := e.idp.logout(e.srv, e.idp.logoutToken(t, map[string]any{"org_id": suspendOrg}, foreign)).Code; code != http.StatusBadRequest || reads.Load() != 1 {
+		t.Fatalf("wrong signature for a known key = %d after %d reads of the keys, want 400 after 1", code, reads.Load())
+	}
+	e.idp.kid.Store("k2")
+	for range 70 { // over the limit of invalid tokens
+		want("invented key within the interval", uuid.NewString(), http.StatusServiceUnavailable, 1)
+	}
+	want("new key within the interval", "k2", http.StatusServiceUnavailable, 1)
+	want("old key within the interval", "k", http.StatusOK, 1)
+	api.SetLogoutKeysIntervalForTest(e.srv, 0)
+	want("new key on retry", "k2", http.StatusOK, 2)
+	want("invented key just looked for", uuid.NewString(), http.StatusBadRequest, 3)
+
+	// A read that began before the token arrived may have missed its key.
+	reading, release := make(chan struct{}), make(chan struct{})
+	e.idp.onKeys.Store(func() { reading <- struct{}{}; <-release })
+	codes := make(chan int, 2)
+	go func() { codes <- e.logout(t, uuid.NewString()) }()
+	<-reading
+	e.idp.kid.Store("k3")
+	joined := make(chan int, 1)
+	go func() { joined <- e.logout(t, "k3") }()
+	time.Sleep(200 * time.Millisecond)
+	close(release)
+	if code := <-joined; code != http.StatusServiceUnavailable {
+		t.Fatalf("new key during a read that began earlier = %d, want 503", code)
+	}
+	e.idp.onKeys.Store(func() {})
+	if code := e.logout(t, "k3"); code != http.StatusOK {
+		t.Fatalf("new key on retry = %d, want 200", code)
 	}
 }
 
