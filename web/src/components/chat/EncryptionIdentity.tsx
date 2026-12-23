@@ -275,6 +275,7 @@ export function VerifyAnotherDevice({ onClose }: { onClose: () => void }) {
   const approve = async () => {
     const signal = stop.current.signal;
     setBusy(true);
+    setErr('');
     try {
       await offer!.approve(signal);
       setSent(true);

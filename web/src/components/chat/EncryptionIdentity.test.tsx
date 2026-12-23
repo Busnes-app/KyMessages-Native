@@ -179,6 +179,19 @@ describe('identity screens', () => {
     expect(confirmed).toHaveBeenCalledWith('NEWDEVICE', expect.any(AbortSignal));
   });
 
+  it('says why the keys were not sent, and drops that once they are', async () => {
+    const approve = vi.fn(async () => undefined).mockRejectedValueOnce(new Error('This device is not on your list'));
+    vi.spyOn(fake, 'offerVerification').mockResolvedValue({ text: 'QRTEXT', expiresInMs: 60_000, poll: async () => ({ code: '111222', device: 'NEWDEVICE' }), approve, cancel: async () => undefined });
+    vi.spyOn(fake, 'ownDeviceVerified').mockResolvedValue(false);
+    render(<VerifyAnotherDevice onClose={() => undefined} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'The codes match' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('This device is not on your list');
+    expect(screen.queryByText(/Keys sent/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'The codes match' }));
+    expect(await screen.findByText(/Keys sent/)).toBeTruthy();
+    expect(screen.queryByText(/not on your list/)).toBeNull();
+  });
+
   it('offers a reset when the server rolled back or forked this identity, and says what it does', async () => {
     fake.setFakeIdentity({ state: 'rollback', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false });
     render(<Gate />);

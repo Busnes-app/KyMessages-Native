@@ -171,7 +171,9 @@ Owns user interface components, service worker caching, PWA installation manifes
   identity is not asked but told, and a failed attempt asks again; `IdentityStatus` is one state,
   and only `verified` (checked just now by `CryptoEngine.identityStatus`, as a send checks it) shows
   what is for verified devices: a device its own sends would refuse is `unlisted` (after signing
-  again once), a check that could not be finished `unchecked`, each with its notice; the header's shield opens verify-a-device,
+  again once), a check that could not be finished `unchecked`, each with its notice; `CryptoEngine.requireListed` makes
+  that check again right before each action the master key signs or seals (start and approve a pairing,
+  a bot's list, a colleague's mark, an accepted change), so a new one must call it too; the header's shield opens verify-a-device,
   and the room banner shows the full new fingerprint. The banner, and "Verify a device", also
   show with no room open; a verified device with a full backup, a rolled-back identity (with
   Reset identity) or encryption work waiting (with Retry now) gets a notice. QR screens poll for a

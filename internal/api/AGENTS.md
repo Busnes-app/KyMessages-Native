@@ -383,7 +383,8 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
 
 - E3 identity routes (`e2ee_identity_handlers.go`, spec §9.1): `GET/PUT /api/v1/keys/master`,
   `PUT /api/v1/keys/pins`, `POST /api/v1/keys/devices/list/reserve`, `PUT /api/v1/keys/devices/list`, `POST /api/v1/keys/devices/{id}/signature` (optional `xwing_key`, E7: then the signature must be `kymessages.device.v3` over it; set once, so another key or a later v2 signature is `409`; `/keys/query` and mail `sender_keys` carry it with the cross-signature only), `GET/PUT/DELETE
-  /api/v1/keys/backup` and `/api/v1/keys/pairings[/{id}[/join|/sealed|/consume]]`. Every
+  /api/v1/keys/backup` and `/api/v1/keys/pairings[/{id}[/join|/sealed|/consume]]`. Starting a pairing and
+  sealing into it take only a device on the signed device list (403; `TestE2EEPairingNeedsAListedDevice`). Every
   `PUT master` and `DELETE backup` needs a session younger than `stepUpWindow` (`e2eeFresh`);
   each recovery wrap must be exactly its own length (93/61 bytes) with version 1; bodies are
   decoded by `encoding/json/v2` (case-sensitive names; an unknown or repeated name or trailing

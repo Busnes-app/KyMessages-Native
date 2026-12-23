@@ -81,6 +81,49 @@ describe('VerifyIdentity (KM-2 H3)', () => {
     expect(screen.queryByRole('alert')).toBeNull();
   });
 
+  it('drops a refused mark with the next check, a changed key, or another person in between', async () => {
+    const [c, other] = cases;
+    const refuse = async () => {
+      e2ee.state.refuse = true;
+      fireEvent.click(await screen.findByRole('button', { name: 'Mark as verified' }));
+      expect((await screen.findByRole('alert')).textContent).toBe('This key changed; compare it again.');
+      e2ee.state.refuse = false;
+    };
+    e2ee.state.view = { own: c.a, theirs: c.b, verified: false };
+    const { rerender } = render(<VerifyIdentity userId="u_bob" label="Bob" />);
+    await refuse();
+    act(() => e2ee.changed());
+    expect(await screen.findByTestId('safety-number')).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    await refuse();
+    e2ee.state.view = { own: other.a, theirs: other.b, verified: false };
+    act(() => e2ee.changed());
+    expect((await screen.findByTestId('safety-number')).textContent).toBe(other.digits);
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    await refuse();
+    rerender(<VerifyIdentity userId="u_carol" label="Carol" />);
+    await screen.findByText(/with Carol/);
+    rerender(<VerifyIdentity userId="u_bob" label="Bob" />);
+    await screen.findByText(/with Bob/);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('keeps a refused mark on screen when the refusal itself announced a change', async () => {
+    const [c] = cases;
+    e2ee.state.view = { own: c.a, theirs: c.b, verified: false };
+    e2ee.markColleagueVerified.mockImplementationOnce(async () => {
+      e2ee.changed();
+      throw new Error('This key changed; compare it again.');
+    });
+    render(<VerifyIdentity userId="u_bob" label="Bob" />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Mark as verified' }));
+    expect((await screen.findByRole('alert')).textContent).toBe('This key changed; compare it again.');
+    expect(await screen.findByTestId('safety-number')).toBeTruthy();
+    expect(screen.getByRole('alert')).toBeTruthy();
+  });
+
   it('shows nothing of an earlier answer while a check runs or for another person', async () => {
     const [c] = cases;
     e2ee.state.view = { own: c.a, theirs: c.b, verified: true };

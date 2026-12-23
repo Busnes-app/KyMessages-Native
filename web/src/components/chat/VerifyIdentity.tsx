@@ -16,14 +16,17 @@ type View = { kind: 'loading' } | { kind: 'none' } | { kind: 'failed' } | { kind
  */
 export const VerifyIdentity: React.FC<Props> = ({ userId, label }) => {
   const [checked, setChecked] = useState<{ check: string; view: View }>();
-  const [failed, setFailed] = useState<{ userId: string; text: string }>();
-  const [tick, setTick] = useState(0);
+  // failed: why the last mark was refused. It belongs to the check that follows it, and goes with
+  // the next one: every other new check, and every other person, starts without it.
+  const [{ tick, failed }, setRun] = useState<{ tick: number; failed?: { userId: string; text: string } }>({ tick: 0 });
+  const recheck = (why?: { userId: string; text: string }) => setRun((r) => ({ tick: r.tick + 1, failed: why }));
   // An answer counts only for the person and the check it was asked for: nothing of an earlier one
   // stays on screen while the next runs.
   const check = `${tick}:${userId}`;
   const view: View = checked?.check === check ? checked.view : { kind: 'loading' };
 
-  useEffect(() => onIdentityChanged(() => setTick((t) => t + 1)), []);
+  useEffect(() => onIdentityChanged(() => recheck()), []);
+  useEffect(() => () => setRun((r) => ({ tick: r.tick })), [userId]);
   useEffect(() => {
     let live = true;
     const setView = (v: View) => setChecked({ check, view: v });
@@ -49,17 +52,16 @@ export const VerifyIdentity: React.FC<Props> = ({ userId, label }) => {
   if (view.kind === 'failed') {
     return (
       <p className="chat-drawer-muted" role="alert">
-        {label}'s key could not be checked, so nothing is shown as verified. <button type="button" className="btn-link" onClick={() => setTick((t) => t + 1)}>Try again</button>
+        {label}'s key could not be checked, so nothing is shown as verified. <button type="button" className="btn-link" onClick={() => recheck()}>Try again</button>
       </p>
     );
   }
   const mark = async (verified: boolean) => {
-    setFailed(undefined);
     try {
       await markColleagueVerified(userId, view.theirs, verified);
-      setTick((t) => t + 1);
+      recheck();
     } catch (e) {
-      setFailed({ userId, text: e instanceof Error ? e.message : 'Could not save' });
+      recheck({ userId, text: e instanceof Error ? e.message : 'Could not save' });
     }
   };
   return (

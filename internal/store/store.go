@@ -197,14 +197,15 @@ type E2EEStore interface {
 	DeleteBackup(ctx context.Context, tenantID, userID string, version int64) (int64, error)
 
 	// CreatePairing opens a QR pairing, cancelling the user's other pairings, only while
-	// p.MasterVersion is the user's identity version and the initiator is cross-signed by it
-	// (ErrE2EEVersion otherwise).
+	// p.MasterVersion is the user's identity version and the initiator is cross-signed by it and
+	// on the user's signed device list, if there is one (ErrE2EEVersion otherwise).
 	CreatePairing(ctx context.Context, p *E2EEPairing) error
 	// GetPairing reads an unexpired pairing of the user in the tenant, else ErrNotFound.
 	GetPairing(ctx context.Context, tenantID, userID, id string, now time.Time) (*E2EEPairing, error)
 	// JoinPairing records the new device and its ephemeral key, once; ErrNotFound otherwise.
 	JoinPairing(ctx context.Context, tenantID, userID, id, newDevice, ephemeralKey string, now time.Time) error
-	// SealPairing stores the sealed keys from the initiator, once, after a join.
+	// SealPairing stores the sealed keys from the initiator, once, after a join; ErrE2EEVersion
+	// when the initiator is no longer what CreatePairing asks for.
 	SealPairing(ctx context.Context, tenantID, userID, id, initiator, sealed string, now time.Time) error
 	// ConsumePairing deletes a sealed pairing for its new device and returns it, exactly once.
 	ConsumePairing(ctx context.Context, tenantID, userID, id, newDevice string, now time.Time) (*E2EEPairing, error)

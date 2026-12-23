@@ -485,6 +485,48 @@ describe('Round 1 hardening', () => {
     expect(sent).toBe(2);
   });
 
+  it('starts and confirms no pairing, and marks nobody, once another device took this one off the list', async () => {
+    const server = new FakeKeyServer();
+    const api = server.as('u_alice');
+    const alice = await open(server, 'u_alice', 'u_alice', api);
+    const p = await alice.prepareIdentity();
+    await p.commit();
+    const laptop = await open(server, 'u_alice', 'alice_laptop');
+    await laptop.restoreIdentity(p.recoveryKey);
+    await firstDevice(server, 'u_bob');
+    server.join('r1', 'u_alice', 'u_bob');
+    await send('r1', alice, 'pins bob');
+    const bob = (await alice.colleagueIdentity('u_bob'))!;
+    const start = vi.spyOn(api, 'pairingStart');
+    const seal = vi.spyOn(api, 'pairingSeal');
+    const pins = vi.spyOn(api, 'putPins');
+
+    // The window is open and the new device has joined; then this device is taken off.
+    const offer = await alice.offerVerification();
+    const tablet = await open(server, 'u_alice', 'alice_tablet');
+    const join = await tablet.joinVerification(offer.text);
+    expect((await offer.poll())?.code).toBe(join.code);
+    await laptop.delistDevices([alice.deviceId]);
+    await expect(offer.approve()).rejects.toBeInstanceOf(NotVerified);
+    await expect(alice.offerVerification()).rejects.toBeInstanceOf(NotVerified);
+    await expect(alice.markColleagueVerified('u_bob', bob.theirs, true)).rejects.toBeInstanceOf(NotVerified);
+    await expect(alice.acceptIdentity('u_bob', bob.theirs, 'ef'.repeat(32))).rejects.toBeInstanceOf(NotVerified);
+    expect([start.mock.calls.length, seal.mock.calls.length, pins.mock.calls.length]).toEqual([1, 0, 0]);
+
+    // On the list again. A check that cannot be finished sends nothing, and the next try works.
+    await alice.identityStatus();
+    const query = api.query;
+    api.query = async () => { throw new Transient('busy'); };
+    await expect(offer.approve()).rejects.toThrow(/could not be checked just now.*Try again/);
+    expect(seal).not.toHaveBeenCalled();
+    api.query = query;
+    await offer.approve();
+    await join.finish();
+    expect(await tablet.identityStatus()).toMatchObject({ state: 'verified' });
+    await alice.markColleagueVerified('u_bob', bob.theirs, true);
+    expect(await alice.colleagueIdentity('u_bob')).toMatchObject({ verified: true });
+  });
+
   it('makes no new identity where one was known, unless the user resets it', async () => {
     const server = new FakeKeyServer();
     const [alice] = await firstDevice(server, 'u_alice');

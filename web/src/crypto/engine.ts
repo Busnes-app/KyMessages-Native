@@ -340,8 +340,8 @@ function withLock<T>(name: string, fn: () => Promise<T>, signal?: AbortSignal): 
 
 /** An encrypted send from a device that is not verified (or an account with no identity yet). */
 export class NotVerified extends Error {
-  constructor() {
-    super('Set up encryption or verify this device to send encrypted messages.');
+  constructor(message = 'Set up encryption or verify this device to send encrypted messages.') {
+    super(message);
   }
 }
 
@@ -906,7 +906,7 @@ export class CryptoEngine {
     const st = await this.identity.status();
     if (st.state !== 'verified' && st.state !== 'unchecked') return st;
     const mine = async () => {
-      const ok = await this.ownDeviceVerified(this.deviceId, undefined, (d) => this.isThisDevice(d));
+      const ok = await this.locked(() => this.thisDeviceListed());
       if (ok) await this.identity.signatureSeen();
       return ok;
     };
@@ -942,9 +942,33 @@ export class CryptoEngine {
     return this.identity.restore(recoveryKey);
   }
 
-  /** On a verified device: a QR pairing to verify a new one. */
-  offerVerification(): Promise<PairingOffer> {
-    return this.identity.offer();
+  /**
+   * Before an action this device's keys sign or seal: the check its own sends make of it, made
+   * now, since a window may stay open long after the device left the signed list. NotVerified
+   * when it is not on it; Transient when the check could not be finished. Lock held.
+   */
+  private async requireListed(signal?: AbortSignal): Promise<void> {
+    try {
+      if ((await this.identity.isVerified()) && (await this.thisDeviceListed(signal))) return;
+      throw new NotVerified('This device is not on your list of verified devices now, so nothing was changed.');
+    } catch (e) {
+      this.reportVerdict(e);
+      if (isTransient(e)) throw new Transient('This device could not be checked just now, so nothing was changed. Try again.');
+      throw e;
+    }
+  }
+
+  /**
+   * On a verified device: a QR pairing to verify a new one. This device is checked when it
+   * starts, and again before its keys go to the new device.
+   */
+  async offerVerification(): Promise<PairingOffer> {
+    await this.locked(() => this.requireListed());
+    const o = await this.identity.offer();
+    return { ...o, approve: async (signal) => {
+      await this.locked(() => this.requireListed(signal), signal);
+      return o.approve(signal);
+    } };
   }
 
   /**
@@ -952,14 +976,21 @@ export class CryptoEngine {
    * device's master key and on its newest list. Only the user's own entry is read (no pin sync,
    * no colleague), and signal ends the wait for the lock and the request.
    */
-  ownDeviceVerified(deviceId: string, signal?: AbortSignal, same: (d: DeviceKeys) => boolean = () => true): Promise<boolean> {
-    return this.locked(async () => {
-      const listed = await this.server.query([this.userId], signal);
-      const master = await this.identity.trustedMaster(this.userId, listed.master_keys?.[this.userId], listed.tenant_id, [], new Map());
-      if (!master) return false;
-      const d = (listed.devices?.[this.userId] ?? []).find((x) => isObj(x) && x.device_id === deviceId);
-      return !!d && same(d) && (await this.checkDevice(this.userId, d)) !== undefined && this.identity.deviceTrusted(master, listed.tenant_id, this.userId, d);
-    }, signal);
+  ownDeviceVerified(deviceId: string, signal?: AbortSignal): Promise<boolean> {
+    return this.locked(() => this.ownListed(deviceId, signal), signal);
+  }
+
+  /** This very device, with exactly its three keys. Lock held. */
+  private thisDeviceListed(signal?: AbortSignal): Promise<boolean> {
+    return this.ownListed(this.deviceId, signal, (d) => this.isThisDevice(d));
+  }
+
+  private async ownListed(deviceId: string, signal?: AbortSignal, same: (d: DeviceKeys) => boolean = () => true): Promise<boolean> {
+    const listed = await this.server.query([this.userId], signal);
+    const master = await this.identity.trustedMaster(this.userId, listed.master_keys?.[this.userId], listed.tenant_id, [], new Map());
+    if (!master) return false;
+    const d = (listed.devices?.[this.userId] ?? []).find((x) => isObj(x) && x.device_id === deviceId);
+    return !!d && same(d) && (await this.checkDevice(this.userId, d)) !== undefined && this.identity.deviceTrusted(master, listed.tenant_id, this.userId, d);
   }
 
   /** On a new device: joins a pairing from the code a verified device shows. */
@@ -996,12 +1027,14 @@ export class CryptoEngine {
     });
   }
 
-  markColleagueVerified(userId: string, fingerprint: string, verified: boolean): Promise<void> {
+  async markColleagueVerified(userId: string, fingerprint: string, verified: boolean): Promise<void> {
+    await this.locked(() => this.requireListed());
     return this.identity.markVerified(userId, fingerprint, verified);
   }
 
   /** Accepts exactly the change shown (previous to fingerprint), or nothing. */
-  acceptIdentity(userId: string, previous: string, fingerprint: string): Promise<void> {
+  async acceptIdentity(userId: string, previous: string, fingerprint: string): Promise<void> {
+    await this.locked(() => this.requireListed());
     return this.identity.acceptChange(userId, previous, fingerprint);
   }
 
@@ -1066,11 +1099,13 @@ export class CryptoEngine {
    * key at the epoch after expectedEpoch: add (named with the code the owner compared, so keys the
    * server swapped in since are refused) replaces any entry under its ID; remove drops one. Every
    * other entry is copied from the newest list this device verifies, never from uploaded keys.
+   * Only while this device is on the user's own signed list.
    */
   async vouchForBot(botId: string, expectedEpoch: number, change: { add?: BotDevice & { code: string }; remove?: string }): Promise<void> {
     const { add, remove } = change;
     if (add && botDeviceCode(add, botId) !== add.code) throw new Error('A device does not match its code.');
     await this.locked(async () => {
+      await this.requireListed();
       const listed = await this.server.query([botId]);
       const rec = listed.bot_devices?.[botId];
       const mine = validBotList(rec) && rec.owner_id === this.userId ? rec : undefined;

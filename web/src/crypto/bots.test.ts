@@ -1,9 +1,10 @@
 import 'fake-indexeddb/auto';
 import { readFileSync } from 'node:fs';
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { botDeviceCode, CryptoEngine, deviceSigned, IdentityConflict, type KeyServer } from './engine';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { botDeviceCode, CryptoEngine, deviceSigned, IdentityConflict, NotVerified, type KeyServer } from './engine';
 import { Account } from './index';
 import { FakeKeyServer, TENANT } from './fakeKeyServer';
+import { Transient } from './records';
 import { loadCryptoSync } from './index';
 import { loadPQCFrom, pqc } from '../pqc/index';
 import { deleteCryptoStores, openCryptoStore } from './store';
@@ -91,6 +92,41 @@ describe('bots as devices (E4)', () => {
     server.botLists.delete(BOT);
     await alice.vouchForBot(BOT, 0, { add: up });
     expect(server.botLists.get(BOT)!.epoch).toBe(1);
+  });
+
+  it('changes no bot list from a device taken off the signed list while the window was open', async () => {
+    const server = new FakeKeyServer();
+    const api = server.as('u_alice');
+    const alice = await CryptoEngine.open('u_alice', api, await openCryptoStore('u_alice'));
+    opened.push(alice);
+    const p = await alice.prepareIdentity();
+    await p.commit();
+    const laptop = await CryptoEngine.open('u_alice', server.as('u_alice'), await openCryptoStore('alice_laptop'));
+    opened.push(laptop);
+    await laptop.restoreIdentity(p.recoveryKey);
+    const bot = await botDevice(server, BOT);
+    server.botOwners.set(BOT, 'u_alice');
+    const add = (await alice.botDevices(BOT)).uploaded[0];
+    const put = vi.spyOn(api, 'putBotDevices');
+
+    await laptop.delistDevices([alice.deviceId]);
+    await expect(alice.vouchForBot(BOT, 0, { add })).rejects.toBeInstanceOf(NotVerified);
+    expect(put).not.toHaveBeenCalled();
+    // Listed again, but the check cannot be finished: it says so, and a later try works.
+    await alice.identityStatus();
+    const query = api.query;
+    api.query = async (ids) => { if (ids.includes('u_alice')) throw new Transient('busy'); return query(ids); };
+    await expect(alice.vouchForBot(BOT, 0, { add })).rejects.toThrow(/could not be checked just now.*Try again/);
+    expect(put).not.toHaveBeenCalled();
+    api.query = query;
+    await alice.vouchForBot(BOT, 0, { add });
+    expect((await alice.botDevices(BOT)).vouched).toEqual([keysOf(bot)]);
+
+    // Taking it back is a change of the list like any other.
+    await laptop.delistDevices([alice.deviceId]);
+    await expect(alice.vouchForBot(BOT, 1, { remove: bot.deviceId })).rejects.toBeInstanceOf(NotVerified);
+    expect(put).toHaveBeenCalledTimes(1);
+    expect((await laptop.botDevices(BOT)).vouched).toEqual([keysOf(bot)]);
   });
 
   it('refuses a bot device not signed by the owner’s master key', async () => {
