@@ -6,6 +6,7 @@ import { Hash, Lock, MessageSquare, Search, Video, X } from 'lucide-react';
 import type { ChatDirectoryUser, ChatRoomSummary } from '../../chat/types';
 import { fetchMessageStates } from '../../chat/client';
 import { freshHits, type SearchHit, searchIndexFor } from '../../chat/searchIndex';
+import { ADDRESS_NOTE } from '../../rtc/hybridCall';
 import { formatTime, isBotSender, isWebhookSender } from '../../chat/state';
 import { DialogLayer } from './dialogLayer';
 
@@ -328,6 +329,30 @@ export const StartDMModal: React.FC<StartDMModalProps> = ({
     </ChatDialog>
   );
 };
+
+/** Set once someone read FirstCallModal in this browser. */
+export const ADDRESS_TOLD_KEY = 'kymessages-call-address-told';
+
+export function addressTold(): boolean {
+  try {
+    return localStorage.getItem(ADDRESS_TOLD_KEY) !== null;
+  } catch {
+    return false;
+  }
+}
+
+/** Asked once per browser, before a member's first call: a direct call shows the others their address. */
+export const FirstCallModal: React.FC<{ onJoin: () => void; onClose: () => void }> = ({ onJoin, onClose }) => (
+  <ChatDialog title="Before your first call" onClose={onClose}>
+    <div className="chat-modal-body">
+      <p style={{ margin: 0 }}>{ADDRESS_NOTE.member}</p>
+    </div>
+    <div className="chat-modal-foot">
+      <button type="button" className="btn-secondary" onClick={onClose}>Cancel</button>
+      <button type="button" onClick={onJoin} autoFocus>Join call</button>
+    </div>
+  </ChatDialog>
+);
 
 interface SearchModalProps {
   userId: string;

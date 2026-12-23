@@ -24,7 +24,7 @@ import {
 import { holdPage, releasePage } from '../chat/leaveGuard';
 import { formatTime } from '../chat/state';
 import type { ChatMessage, GuestMeetInfo, WsServerEvent, WsStatus } from '../chat/types';
-import { CALL_BLOCKED, CALL_LOST, HybridCallController, type HybridCallSnapshot } from '../rtc/hybridCall';
+import { ADDRESS_NOTE, CALL_BLOCKED, CALL_LOST, HybridCallController, type HybridCallSnapshot } from '../rtc/hybridCall';
 import { CallStage } from '../components/chat/CallStage';
 import { CaptchaWidget } from '../components/CaptchaWidget';
 
@@ -575,6 +575,7 @@ export const GuestMeeting: React.FC<GuestMeetingProps> = ({ token, appName }) =>
             <span>{wsStatus === 'live' ? 'Live' : wsStatus}</span>
           </span>
         </div>
+        {!callSnap && <p className="ky-guest-address-note">{ADDRESS_NOTE.guest}</p>}
         <div className="ky-guest-header-actions">
           {!callSnap && (
             <>

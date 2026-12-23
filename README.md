@@ -123,6 +123,7 @@ Key environment variables (see `internal/config/config.go` and `docker-compose.y
 | `KY_FCM_SERVICE_ACCOUNT_FILE` | Hosted cell only: Google service-account key file (≤ 16 KiB, mode `0400` or `0440`) for direct FCM Android wakes; a bad file stops startup |
 | `PUSH_RELAY_URL` | Reserved; there is no relay client. Refused together with `KY_FCM_SERVICE_ACCOUNT_FILE`, and by the hosted build whenever set |
 | `KY_STUN_URLS` | Comma-separated `stun:`/`stuns:` URIs for WebRTC calls. Default: Google's public server (`stun:stun.l.google.com:19302`); `none` asks no STUN server. In multi-tenant mode the default is `none` |
+| `KY_CALL_DIRECT_MAX_VIDEO`, `KY_CALL_DIRECT_MAX_VOICE` | Multi-tenant mode only: how many people a call without a call server takes when anyone has a camera or shared screen on (default `4`), and with voice only (default `6`, not below the video limit) |
 | `KY_LIVEKIT_URL`, `KY_LIVEKIT_API_KEY`, `KY_LIVEKIT_API_SECRET` | Optional LiveKit SFU origin and credentials (`*_FILE` variants supported). The secret needs at least 32 bytes after trimming whitespace |
 | `KY_KYCALENDAR_URL`, `KY_KYCALENDAR_SECRET_FILE` | Explicit KyCalendar pair (both or neither; default: KyIdentity's suite directory). Signs meeting sync (`/api/meetings/{id}`) and calendar chat/status |
 | `KY_BACKUP_DIR`, `KY_BACKUP_KEEP`, `KY_BACKUP_DEPOSIT_INTERVAL` | Local sealed capsule copies (keep newest 7, interval `24h` by default) |

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { GuestMeeting } from './GuestMeeting';
-import { CALL_BLOCKED, CALL_LOST, HybridCallController } from '../rtc/hybridCall';
+import { ADDRESS_NOTE, CALL_BLOCKED, CALL_LOST, HybridCallController } from '../rtc/hybridCall';
 
 class FakeWebSocket {
   static instances: FakeWebSocket[] = [];
@@ -85,6 +85,14 @@ it.each([
   }
   // Synchronously with the close: no server answer is awaited.
   expect(dispose).toHaveBeenCalledTimes(1);
+});
+
+it('says above the join buttons that a direct call shows the address', async () => {
+  vi.spyOn(HybridCallController.prototype, 'start').mockResolvedValue(undefined);
+  await openMeeting();
+  const note = screen.getByText(ADDRESS_NOTE.guest);
+  const join = screen.getByRole('button', { name: 'Join Audio' });
+  expect(note.compareDocumentPosition(join) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 });
 
 it.each([CALL_LOST, CALL_BLOCKED])('says that a guest call was lost and joins it again on request: %s', async (why) => {

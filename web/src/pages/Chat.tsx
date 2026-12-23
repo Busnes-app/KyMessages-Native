@@ -100,7 +100,7 @@ import {
 import { ChatSidebar } from '../components/chat/ChatSidebar';
 import { MessageRow, attachmentSummary, attachmentView, editProvenance } from '../components/chat/MessageRow';
 import { RoomDetailsDrawer, type DrawerTab } from '../components/chat/RoomDetailsDrawer';
-import { CreateChannelModal, SearchModal, StartDMModal } from '../components/chat/ChatModals';
+import { addressTold, ADDRESS_TOLD_KEY, CreateChannelModal, FirstCallModal, SearchModal, StartDMModal } from '../components/chat/ChatModals';
 import { encryptionOff } from '../chat/keyring';
 import { EncryptionIdentityGate, IdentityChangedBanner, useIdentityStatus, VerifyAnotherDevice } from '../components/chat/EncryptionIdentity';
 import { BotDevices } from '../components/chat/BotDevices';
@@ -255,6 +255,9 @@ export const Chat: React.FC<ChatProps> = ({
   const [lostCall, setLostCall] = useState<{ roomId: string; video: boolean; why: string; left: boolean } | null>(null);
   const [callExpanded, setCallExpanded] = useState(false);
   const [joiningCall, setJoiningCall] = useState(false);
+  // Before the first call in this browser: what a direct call shows the others (FirstCallModal).
+  const [firstCall, setFirstCall] = useState<{ roomId: string; withVideo: boolean } | null>(null);
+  const addressToldRef = useRef(addressTold());
   const [guestLinkBanner, setGuestLinkBanner] = useState<{ roomId: string; url: string; copied: boolean } | null>(null);
   const [pushConfig, setPushConfig] = useState<ChatPushConfig>({ available: false, vapid_public_key: '' });
   const [pushState, setPushState] = useState<PushState>({ kind: 'unavailable' });
@@ -2075,6 +2078,10 @@ export const Chat: React.FC<ChatProps> = ({
   const handleJoinCall = async (roomId: string, withVideo: boolean) => {
     const me = currentUserRef.current;
     if (!me || joiningCall) return;
+    if (!addressToldRef.current) {
+      setFirstCall({ roomId, withVideo }); // comes back here once the note was read
+      return;
+    }
     setJoiningCall(true);
     setBannerError('');
     setLostCall(null);
@@ -3171,6 +3178,18 @@ export const Chat: React.FC<ChatProps> = ({
           currentUserId={currentUser?.id ?? ''}
           onClose={() => setModal('none')}
           onSelectUser={handleStartDM}
+        />
+      )}
+
+      {firstCall && (
+        <FirstCallModal
+          onClose={() => setFirstCall(null)}
+          onJoin={() => {
+            addressToldRef.current = true;
+            try { localStorage.setItem(ADDRESS_TOLD_KEY, '1'); } catch { /* storage off: told again after a reload */ }
+            setFirstCall(null);
+            void handleJoinCall(firstCall.roomId, firstCall.withVideo);
+          }}
         />
       )}
 

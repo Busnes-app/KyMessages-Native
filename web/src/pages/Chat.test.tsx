@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { Chat } from './Chat';
-import { CALL_BLOCKED, CALL_LOST, HybridCallController } from '../rtc/hybridCall';
+import { ADDRESS_TOLD_KEY } from '../components/chat/ChatModals';
+import { ADDRESS_NOTE, CALL_BLOCKED, CALL_LOST, HybridCallController } from '../rtc/hybridCall';
 import { deliverKey, fakeEnvelope, heldOpenCount, holdFakeOpens, resetFakeE2EE, setFakeIdentity, setFakeStarted, setFakeUnavailable, storeKeySilently } from '../chat/e2eeFake';
 
 // Pages run without the WebAssembly core; crypto/engine.test.ts covers the real one.
@@ -39,6 +40,7 @@ class FakeWebSocket {
 }
 
 beforeEach(() => {
+  localStorage.setItem(ADDRESS_TOLD_KEY, '1'); // FirstCallModal was read
   FakeWebSocket.instances = [];
   vi.stubGlobal('WebSocket', FakeWebSocket);
   // Calls need encoded-frame transforms (E6); jsdom has none.
@@ -363,6 +365,51 @@ describe('Native Chat page', () => {
       left!();
       expect(await screen.findByText('broken')).toBeTruthy();
       expect(leaves).toEqual([{ lost: true }, { lost: true }, { lost: false }]);
+    } finally {
+      start.mockRestore();
+    }
+  });
+
+  it('says before the first call in a browser that the others can see the address', async () => {
+    localStorage.removeItem(ADDRESS_TOLD_KEY);
+    const start = vi.spyOn(HybridCallController.prototype, 'start').mockResolvedValue(undefined);
+    const joins: unknown[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/v1/bootstrap') {
+        return json({
+          user: { id: 'u_alice', username: 'alice', display_name: 'Alice', role: 'user' },
+          tenant: { id: 'default', slug: 'default', display_name: 'HQ', plan: 'self_hosted' },
+          rooms: [{ id: 'rm_gen', tenant_id: 'default', kind: 'channel', name: 'general', topic: '', is_private: false, last_seq: 0,
+            created_by: 'u_alice', created_at: Date.now(), role: 'owner', last_read_seq: 0, unread_count: 0, notify_mode: 'all' }],
+        });
+      }
+      if (url.startsWith('/api/v1/rooms/rm_gen/messages')) return json({ messages: [], has_more: false });
+      if (url === '/api/v1/rooms/rm_gen/calls/join') {
+        joins.push(JSON.parse(String(init?.body)));
+        return json({ call_id: 'c1', room_id: 'rm_gen', mode: 'p2p_mesh', epoch: 1, peers: [{ user_id: 'u_alice', display_name: 'Alice' }] });
+      }
+      return json({ error: 'not found' }, 404);
+    }));
+    try {
+      const page = render(<Chat />);
+      await screen.findByRole('heading', { name: 'Welcome to #general' });
+      const video = () => fireEvent.click(screen.getByRole('button', { name: 'Video call' }));
+      video();
+      const note = await screen.findByRole('dialog', { name: 'Before your first call' });
+      expect(note.textContent).toContain(ADDRESS_NOTE.member);
+      fireEvent.click(within(note).getByRole('button', { name: 'Cancel' }));
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      expect(joins).toEqual([]); // nothing was joined, and it is said again
+      video();
+      fireEvent.click(await screen.findByRole('button', { name: 'Join call' }));
+      await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+      expect(joins).toMatchObject([{ video: true }]);
+      page.unmount();
+      render(<Chat />);
+      await screen.findByRole('heading', { name: 'Welcome to #general' });
+      video();
+      await waitFor(() => expect(start).toHaveBeenCalledTimes(2)); // said once per browser
     } finally {
       start.mockRestore();
     }

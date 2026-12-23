@@ -44,6 +44,7 @@ async function person(browserType, browserName, username) {
       return c.captureStream(15);
     };
   });
+  await context.addInitScript(() => localStorage.setItem('kymessages-call-address-told', '1')); // the note before a first call was read
   const page = await context.newPage();
   if (process.env.KY_DEBUG_CALL) page.on('console', (m) => console.log(`[${username}] ${m.type()} ${m.text()}`.slice(0, 400)));
   await login(page, username);

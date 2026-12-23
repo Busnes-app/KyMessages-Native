@@ -16,7 +16,7 @@ import {
   VideoOff,
   Wifi,
 } from 'lucide-react';
-import type { CallEncryption, CallParticipantTile, HybridCallSnapshot } from '../../rtc/hybridCall';
+import { ADDRESS_NOTE, type CallEncryption, type CallParticipantTile, type HybridCallSnapshot } from '../../rtc/hybridCall';
 
 /** What the call screen says about media protection (spec §7, §11): [label, detail]. */
 const CALL_ENCRYPTION: Record<CallEncryption, [string, string]> = {
@@ -337,7 +337,7 @@ export const CallStage: React.FC<CallStageProps> = ({
       </div>
 
       {snapshot.consent && onAllowWithoutE2EE && (
-        <div className="ky-call-consent" role="alertdialog" aria-labelledby="ky-call-consent-title" aria-describedby="ky-call-consent-detail">
+        <div className="ky-call-consent" role="alertdialog" aria-labelledby="ky-call-consent-title" aria-describedby="ky-call-consent-detail ky-call-consent-address">
           <strong id="ky-call-consent-title">Continue without end-to-end encryption?</strong>
           <p id="ky-call-consent-detail">
             {`${snapshot.tiles.filter((t) => t.isGuest && !t.isLocal).map((t) => t.displayName).join(', ') || 'Someone'} joined as a guest. `}
@@ -346,6 +346,7 @@ export const CallStage: React.FC<CallStageProps> = ({
               : 'Guests\' audio and video are encrypted in transit only, so the server could read them. '}
             The server decides who counts as a guest: if this is a colleague, leave the call.
           </p>
+          <p id="ky-call-consent-address">{ADDRESS_NOTE.guests}</p>
           <div className="ky-call-consent-actions">
             <button type="button" className="ky-call-ctrl" onClick={onAllowWithoutE2EE}>Continue without end-to-end encryption</button>
             <button type="button" className="ky-call-ctrl is-leave" onClick={onLeave} autoFocus>Leave call</button>

@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { CallStage } from './CallStage';
 import { parseWsEvent } from '../../chat/types';
 import { GuestMeeting } from '../../pages/GuestMeeting';
-import type { HybridCallSnapshot } from '../../rtc/hybridCall';
+import { ADDRESS_NOTE, type HybridCallSnapshot } from '../../rtc/hybridCall';
 
 afterEach(() => {
   cleanup();
@@ -198,6 +198,7 @@ describe('CallStage', () => {
     );
     const dialog = screen.getByRole('alertdialog', { name: 'Continue without end-to-end encryption?' });
     expect(dialog.textContent).toContain('Client Bob joined as a guest');
+    expect(dialog.textContent).toContain(ADDRESS_NOTE.guests);
     expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Leave call' }));
     fireEvent.click(screen.getByRole('button', { name: 'Leave call' }));
     expect(onLeave).toHaveBeenCalledTimes(1);
@@ -209,6 +210,7 @@ describe('CallStage', () => {
       <CallStage snapshot={{ ...baseSnapshot, consent: 'relay' }} sfuAvailable={false} onToggleAudio={vi.fn()} onToggleVideo={vi.fn()}
         onToggleScreenShare={vi.fn()} onLeave={onLeave} onAllowWithoutE2EE={onAllow} />,
     );
+    expect(screen.getByRole('alertdialog').textContent).toContain(ADDRESS_NOTE.guests); // a relay that fails falls back to direct links
     expect(screen.getByRole('alertdialog').textContent).toContain('Client Bob joined as a guest. Guests cannot be end-to-end encrypted yet, so on the relay server everyone');
   });
 

@@ -131,6 +131,12 @@ export const LINK_LIMIT_MS = 15_000;
 export const LINK_GRACE_MS = 5_000;
 /** A link that works is up long before this. The other side gives up after LINK_GRACE_MS at the earliest. */
 const LINK_USUAL_MS = 4_000;
+/** What a direct call shows of its people to each other: to a guest, to a member before their first call, and to a member with guests in the call. */
+export const ADDRESS_NOTE = {
+  guest: 'In a direct call, the other people in the meeting can see your internet address (IP address), and you can see theirs.',
+  member: 'In a direct call, the other people in the call can see your internet address (IP address), and you can see theirs.',
+  guests: 'Guests take part in this call. In a direct call, guests and members can see each other\'s internet address (IP address).',
+};
 export const CALL_BLOCKED = 'The call could not connect. The network of one of you blocks direct calls. Try mobile data or another network, or write a message.';
 
 export const videoFullText = (max: number) => `Video works with up to ${max} people. Continue with voice, or make the group smaller.`;
