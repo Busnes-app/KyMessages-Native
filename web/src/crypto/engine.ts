@@ -14,7 +14,7 @@
 // State lives in a CryptoStore and is re-read inside a lock for every operation, so several tabs
 // of one user can share a device without overwriting each other's ratchets.
 import { Account, GroupSession, InboundGroupSession, Session, verifyEd25519 } from './index';
-import { Identity, Rollback, validBotList, type BotDeviceList, type TrustedMaster, type IdentityChange, type IdentityServer, type IdentityStatus, type KeyringWrapSecrets, type MasterKeyRecord, type PairingJoin, type PairingOffer } from './identity';
+import { Identity, Rollback, signableCount, validBotList, type BotDeviceList, type TrustedMaster, type IdentityChange, type IdentityServer, type IdentityStatus, type KeyringWrapSecrets, type MasterKeyRecord, type PairingJoin, type PairingOffer } from './identity';
 import { pqc, type BotDevice, type CallKeyRef, type Hybrid, type RoomKeyRef } from '../pqc/index';
 import { backupCoverKey, backupQueueKey, IdentityMoved, inboundKey, isObj, isStr, isTransient, parseJSON, seenKey, Transient, type InboundRecord } from './records';
 import type { CryptoStore } from './store';
@@ -190,9 +190,12 @@ interface OlmRecord {
   used: number;
 }
 
+/** `pin:` a device's keys. Kept for good once its user's identity signed them (signed); a record
+ * without the mark, from an earlier version, decides nothing and is replaced by a signed one. */
 interface PinRecord {
   curve25519: string;
   ed25519: string;
+  signed?: true;
 }
 
 /** `pqk:` the X-Wing key a device was once seen vouched for with: it gets no room key without it. */
@@ -741,8 +744,8 @@ export class CryptoEngine {
   }
 
   /**
-   * A device of userId whose self-signature verifies and whose keys match its pin, with the pin
-   * to store when it is new; undefined otherwise.
+   * A device of userId whose self-signature verifies and whose keys match its signed pin, with
+   * the pin to store, once its user's identity vouched for it, when it has none; undefined otherwise.
    */
   private async checkDevice(userId: string, d: unknown): Promise<{ target: Target; pin?: [string, unknown] } | undefined> {
     if (!isObj(d) || !isStr(d.device_id, 64) || !DEVICE_ID.test(d.device_id)) return undefined;
@@ -751,8 +754,8 @@ export class CryptoEngine {
     const target: Target = { user_id: userId, device_id: d.device_id, curve25519: d.curve25519, ed25519: d.ed25519 };
     const pinKey = `pin:${devKey(target)}`;
     const pin = await this.store.get<PinRecord>(pinKey);
-    if (pin && (pin.curve25519 !== d.curve25519 || pin.ed25519 !== d.ed25519)) return undefined;
-    return { target, pin: pin ? undefined : [pinKey, { curve25519: d.curve25519, ed25519: d.ed25519 } satisfies PinRecord] };
+    if (pin?.signed && (pin.curve25519 !== d.curve25519 || pin.ed25519 !== d.ed25519)) return undefined;
+    return { target, pin: pin?.signed ? undefined : [pinKey, { curve25519: d.curve25519, ed25519: d.ed25519, signed: true } satisfies PinRecord] };
   }
 
   /**
@@ -927,13 +930,26 @@ export class CryptoEngine {
 
   /**
    * KM-2 H3: the fingerprints to compare with userId, and whether they were verified, after a
-   * pin sync so a mark made on another of the user's devices shows. A failed sync shows this
-   * device's view (the mark itself syncs, or fails, when changed).
+   * pin sync so a mark made on another of the user's devices shows, and after the check of the
+   * key the server lists now that every send makes. Throws when either cannot be done: a mark is
+   * never shown for a key this device could not check. Undefined with no pin, or a change to accept.
    */
   colleagueIdentity(userId: string): Promise<{ own: string; theirs: string; verified: boolean } | undefined> {
     return this.locked(async () => {
-      await this.identity.beforeTrust().catch((e: unknown) => this.reportVerdict(e));
-      return this.identity.colleague(userId);
+      try {
+        await this.identity.beforeTrust();
+      } catch (e) {
+        this.reportVerdict(e);
+        throw e;
+      }
+      const listed = await this.server.query([userId]);
+      const pins: [string, unknown][] = [];
+      const master = await this.identity.trustedMaster(userId, listed.master_keys?.[userId], listed.tenant_id, pins, new Map());
+      await this.store.write(pins);
+      this.identity.afterWrites();
+      const c = await this.identity.colleague(userId);
+      if (c && !master) throw new Error('The key could not be checked.');
+      return c;
     });
   }
 
@@ -1021,6 +1037,7 @@ export class CryptoEngine {
       const kept = master ? await this.identity.trustedBot(botId, this.userId, master, listed.tenant_id, mine) : new Map<string, BotDevice>();
       // M2: a list at epoch > 0 that does not verify is never treated as empty, which would sign
       // away every device on it; nothing is signed.
+      if (kept.size === 0) signableCount(expectedEpoch, 0); // nothing this device checked vouches for it
       if (mine && expectedEpoch > 0 && kept.size !== mine.devices.length) throw new Error('The bot device list does not verify; nothing was signed.');
       if (remove !== undefined) kept.delete(remove);
       if (add) kept.set(add.device_id, { device_id: add.device_id, curve25519: add.curve25519, ed25519: add.ed25519, ...(add.xwing_key ? { xwing_key: add.xwing_key } : {}) });

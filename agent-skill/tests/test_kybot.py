@@ -501,7 +501,23 @@ class Trust(unittest.TestCase):
                 self.assertEqual(self.env.mail_to(self.bot), 0)
                 srv.query_hook = None
                 self.assertEqual([t["device_id"] for t in self.bot.trusted_devices(["u_alice"])], [dev])
-                self.bot.st["device_pins"].clear()
+                self.bot.st["signed_device_pins"].clear()
+
+    def test_only_signed_device_keys_are_kept_for_good(self):
+        """Keys an earlier version kept, signed or not, give way to signed ones, which nothing replaces."""
+        import vodozemac as vz
+        srv, dev = self.env.server, self.alice.device_id
+        k = f"u_alice\n{dev}"
+        self.bot.st["device_pins"][k] = ["A" * 43, "B" * 43]
+        listed = srv.devices["u_alice"][dev]
+        self.assertEqual([t["curve25519"] for t in self.bot.trusted_devices(["u_alice"])], [listed["curve25519"]])
+        self.assertEqual(self.bot.st["signed_device_pins"][k], [listed["curve25519"], listed["ed25519"]])
+        acct = vz.Account()
+        curve, ed = acct.curve25519_key.to_base64(), acct.ed25519_key.to_base64()
+        listed.update(curve25519=curve, ed25519=ed, signature=acct.sign(kybot.device_signed("u_alice", dev, curve, ed)).to_base64(),
+                      master_signature=self.env.identities["u_alice"].sign(kybot.DOMAIN_DEVICE, kybot.device_msg(TENANT, "u_alice", dev, curve, ed)))
+        self.assertEqual(self.bot.trusted_devices(["u_alice"]), [])
+        self.assertNotEqual(self.bot.st["signed_device_pins"][k], [curve, ed])
 
     def test_a_page_of_kept_mail_neither_loops_nor_blocks_later_mail(self):
         newer = self.change_identity()

@@ -630,7 +630,7 @@ describe('Native Chat page', () => {
     );
     setFakeIdentity({ state: 'none', quarantined: false });
     const { unmount } = render(<Chat />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Set up encryption' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'No, set up encryption' }));
     expect(await screen.findByText('Save your recovery key')).toBeTruthy();
     unmount();
     setFakeIdentity({ state: 'verified', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false });
@@ -659,10 +659,10 @@ describe('Native Chat page', () => {
     setFakeStarted(false);
     render(<Chat />);
     expect(await screen.findByText(/Encryption could not start in this browser/)).toBeTruthy();
-    expect(screen.queryByRole('button', { name: 'Set up encryption' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'No, set up encryption' })).toBeNull();
     // The retry brings the device up without a reload.
     act(() => setFakeStarted(true));
-    expect(await screen.findByRole('button', { name: 'Set up encryption' })).toBeTruthy();
+    expect(await screen.findByRole('button', { name: 'No, set up encryption' })).toBeTruthy();
     await waitFor(() => expect(screen.queryByText(/Encryption could not start in this browser/)).toBeNull());
   });
 

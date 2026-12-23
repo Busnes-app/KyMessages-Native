@@ -3,9 +3,9 @@ import { readFileSync } from 'node:fs';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { CryptoEngine, DeviceChanged, deviceSigned, oneTimeKeySigned, parseEnvelope, ROTATE_AFTER_MESSAGES, ROTATE_AFTER_MS, type SealedMessage } from './engine';
 import { StorageUnavailable } from './records';
-import { FakeKeyServer } from './fakeKeyServer';
+import { FakeKeyServer, TENANT } from './fakeKeyServer';
 import { Account, GroupSession, loadCryptoSync } from './index';
-import { loadPQCFrom } from '../pqc/index';
+import { loadPQCFrom, pqc } from '../pqc/index';
 import { deleteCryptoStores, openCryptoStore } from './store';
 import { FILES_REPLACED, expectOriginal, messageFiles, type OpenedEnvelope } from './attachments';
 import { editInner } from '../chat/client';
@@ -419,6 +419,39 @@ describe('encrypted rooms between two client engines', () => {
     const m = await send('r1', bob, 'to the real device');
     await alice.receive();
     expect(await read(alice, m)).toBe('to the real device');
+  });
+
+  it('replaces device keys kept without the identity\'s signature by signed ones, and signed ones by nothing', async () => {
+    const server = new FakeKeyServer();
+    const alice = await device(server, 'u_alice');
+    const bob = await device(server, 'u_bob');
+    server.join('r1', 'u_alice', 'u_bob');
+    // As an earlier version stored them: no mark, and not the keys Alice's identity signed.
+    const store = await openCryptoStore('u_bob');
+    const key = `pin:u_alice\n${alice.deviceId}`;
+    await store.write([[key, { curve25519: 'A'.repeat(43), ed25519: 'B'.repeat(43) }]]);
+    const m = await send('r1', bob, 'to the signed device');
+    await alice.receive();
+    expect(await read(alice, m)).toBe('to the signed device');
+    const signed = { curve25519: alice.curve25519, ed25519: alice.ed25519, signed: true };
+    expect(await store.get(key)).toEqual(signed);
+
+    // Other keys under that device ID, signed by Alice's identity as well, change nothing.
+    const other = new Account();
+    const rec = server.devices.get('u_alice')!.get(alice.deviceId)!;
+    const seed = pqc.recoveryUnwrap(pqc.recoveryParse(recoveryKeys.get(server)!.get('u_alice')!), 'master-key', TENANT, 'u_alice', server.masters.get('u_alice')!.recovery.wrapped_master_key);
+    Object.assign(rec, {
+      curve25519: other.curve25519, ed25519: other.ed25519,
+      signature: other.sign(deviceSigned('u_alice', alice.deviceId, other.curve25519, other.ed25519)),
+      master_signature: pqc.signDeviceV3(seed, TENANT, 'u_alice', alice.deviceId, other.curve25519, other.ed25519, rec.xwing_key!),
+    });
+    other.free();
+    // A new room: Bob's device would have to share a key again.
+    server.join('r2', 'u_alice', 'u_bob');
+    await send('r2', bob, 'not for the other keys');
+    expect(server.mail.get(`u_alice\n${alice.deviceId}`) ?? []).toEqual([]);
+    expect(await store.get(key)).toEqual(signed);
+    store.close();
   });
 
   it('keeps sharing with healthy devices when a member publishes a key the crypto core refuses', async () => {

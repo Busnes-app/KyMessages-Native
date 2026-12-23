@@ -44,17 +44,34 @@ afterEach(() => {
 const ASK = /recovery key|Set up encryption|Verify this device|Save your recovery key|I saved/;
 
 describe('hosted gate: the keyring key opens Chat with no prompt (§7 item 1)', () => {
-  it('creates the first identity silently: no banner, modal, checkbox or recovery key', async () => {
+  it('creates the first identity after one question: no modal, checkbox or recovery key', async () => {
     fake.setFakeIdentity({ state: 'none', quarantined: false });
     const create = vi.spyOn(fake, 'createKeyringIdentity');
     const prepare = vi.spyOn(fake, 'prepareIdentity');
     const { container } = render(<Gate />);
+    const isNew = await screen.findByRole('button', { name: 'No, set up encryption' });
+    expect(create).not.toHaveBeenCalled();
+    fireEvent.click(isNew);
     await waitFor(() => expect(create).toHaveBeenCalledWith({ master: 'm', backup: 'b' }));
     await waitFor(() => expect(container.textContent).toBe(''));
     expect(screen.queryByText(ASK)).toBeNull();
     expect(screen.queryByTestId('recovery-key')).toBeNull();
     expect(prepare).not.toHaveBeenCalled(); // the 56-character key flow never starts
     expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it('creates nothing for someone who used Chat before, or in a browser that held an identity', async () => {
+    const create = vi.spyOn(fake, 'createKeyringIdentity');
+    fake.setFakeIdentity({ state: 'none', quarantined: false });
+    const { unmount } = render(<Gate />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Yes' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('Nothing was set up or changed');
+    unmount();
+    fake.setFakeIdentity({ state: 'none', quarantined: true });
+    render(<Gate />);
+    expect((await screen.findByRole('alert')).textContent).toContain('the server says there are none');
+    await act(async () => undefined);
+    expect(create).not.toHaveBeenCalled();
   });
 
   it('verifies a new browser silently with the keyring secrets, never asking for a recovery key', async () => {
@@ -82,9 +99,11 @@ describe('hosted gate: the keyring key opens Chat with no prompt (§7 item 1)', 
     fake.setFakeIdentity({ state: 'none', quarantined: false });
     vi.spyOn(fake, 'createKeyringIdentity').mockRejectedValue(new Error('403'));
     render(<Gate />);
+    fireEvent.click(await screen.findByRole('button', { name: 'No, set up encryption' }));
     await waitFor(() => expect(kr.restartKeyringSignIn).toHaveBeenCalledTimes(1));
     cleanup();
     render(<Gate />);
+    fireEvent.click(await screen.findByRole('button', { name: 'No, set up encryption' }));
     expect(await screen.findByRole('alert')).toBeTruthy();
     expect(kr.restartKeyringSignIn).toHaveBeenCalledTimes(1);
     expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();

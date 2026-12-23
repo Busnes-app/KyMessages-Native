@@ -77,13 +77,15 @@ describe('VerifyIdentity (KM-2 H3)', () => {
     expect(screen.getByText(/^Not verified\./)).toBeTruthy();
   });
 
-  it('has nothing to compare without a pinned key, or when the engine fails', async () => {
+  it('has nothing to compare without a pinned key, and says when the key cannot be checked', async () => {
     const { unmount } = render(<VerifyIdentity userId="u_bob" label="Bob" />);
     expect(await screen.findByText(/^No key to compare yet\. Bob needs encryption set up/)).toBeTruthy();
     unmount();
     e2ee.colleagueIdentity.mockRejectedValueOnce(new Error('offline'));
     render(<VerifyIdentity userId="u_bob" label="Bob" />);
-    expect(await screen.findByText(/^No key to compare yet/)).toBeTruthy();
+    expect((await screen.findByRole('alert')).textContent).toContain("Bob's key could not be checked");
     expect(screen.queryByTestId('safety-number')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByText(/^No key to compare yet/)).toBeTruthy();
   });
 });

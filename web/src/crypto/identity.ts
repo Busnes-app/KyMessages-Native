@@ -268,6 +268,19 @@ export interface BotDeviceList {
   signature: Hybrid;
 }
 
+/** The furthest a number only the server names may lie past the newest one this device can check. */
+const COUNT_STEP_MAX = 1_000_000;
+
+/**
+ * Throws unless n, which the server names without a signature, may be signed: a count at or a
+ * little past known. A signature over an absurd one would be the last this account could give.
+ */
+export function signableCount(n: unknown, known: number): void {
+  if (!Number.isSafeInteger(n) || (n as number) < known || (n as number) > known + COUNT_STEP_MAX) {
+    throw new Error('The server named an impossible number; nothing was signed.');
+  }
+}
+
 const DEVICE_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const isKey = (v: unknown) => isStr(v, 64) && /^[A-Za-z0-9+/]{43}$/.test(v);
 
@@ -866,6 +879,7 @@ export class Identity {
         // Signed only once reserved, for the epoch reserved, and never under a reservation known
         // to have lapsed; a lost reservation discards this signature unsent.
         if (performance.now() >= until) throw new Conflict('The reservation lapsed');
+        signableCount(r.epoch, expected + 1);
         const signature = pqc.signDeviceList(seeds.master, l.tenant_id, user, l.version, r.epoch, next);
         if (performance.now() >= until) throw new Conflict('The reservation lapsed');
         await this.ctx.server.putDeviceList(l.version, expected, r.epoch, next, signature);
@@ -917,11 +931,17 @@ export class Identity {
    * A new identity for the user's first device (or a reset, which colleagues see as an identity
    * change). The version it replaces is read now, so commit never replaces an identity made
    * meanwhile. Nothing is uploaded until commit, which the UI calls only after the user confirms
-   * they saved the recovery key; a commit retried after a lost answer is harmless.
+   * they saved the recovery key; a commit retried after a lost answer is harmless. Where the
+   * server lists no identity but this browser held one, only a reset makes another.
    */
   async prepare(reset: boolean, keyring?: KeyringWrapSecrets): Promise<{ recoveryKey: string; commit(): Promise<void> }> {
     const { tenant_id, master: current } = await this.ctx.server.getMaster();
     if (current && !reset) throw new Conflict('This account already has an encryption identity');
+    const l = await this.local();
+    const held = [...(l ? [l] : []), ...(await this.ctx.store.list<LocalIdentity>('identity:previous:')).map(([, v]) => v)];
+    if (!reset && held.length > 0) throw new Error('This account had an encryption identity in this browser; nothing was changed.');
+    // Its version is not signed for this device to check, unless this browser held that identity.
+    if (current) signableCount(current.version, Math.max(1, ...held.filter((h) => h.version <= current.version).map((h) => h.version)));
     const expected = current?.version ?? 0;
     const version = expected + 1;
     const user = this.ctx.userId;

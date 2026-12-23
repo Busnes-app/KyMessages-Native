@@ -388,8 +388,45 @@ const LOCK_ACTION: Record<string, string> = {
 };
 
 /**
+ * The server says this account has no identity. That is true of a new account only, and the
+ * server's word is all there is for it: a browser that held an identity (known) makes no other,
+ * and one that never did asks once. onNew makes the first identity.
+ */
+function NoIdentity({ known, onNew, refresh }: { known: boolean; onNew: () => void; refresh: () => void }) {
+  const [usedBefore, setUsedBefore] = useState(false);
+  const [reset, setReset] = useState(false);
+  if (!known && !usedBefore) {
+    return (
+      <div className="chat-banner chat-banner-info" role="status">
+        <ShieldAlert size={16} aria-hidden="true" />
+        <span>No {names.chat} identity was found for this account. Have you used {names.chat} before?</span>
+        <button type="button" className="btn-secondary" onClick={onNew}>No, set up encryption</button>
+        <button type="button" className="btn-secondary" onClick={() => setUsedBefore(true)}>Yes</button>
+      </div>
+    );
+  }
+  return (
+    <>
+      <div className="chat-banner chat-banner-error" role="alert">
+        <ShieldAlert size={16} aria-hidden="true" />
+        <span>
+          {known
+            ? 'This browser has encryption keys for this account, but the server says there are none. Nothing was changed, and the keys here are kept. '
+            : 'Then the server should have found your identity. Nothing was set up or changed. '}
+          Try again later, and ask the person who runs your server if this stays. A new identity would leave your earlier messages unreadable on new devices, and everyone you share rooms with would see that your identity changed.
+        </span>
+        <button type="button" className="btn-secondary" onClick={() => { setUsedBefore(false); refresh(); }}>Check again</button>
+        <button type="button" className="btn-secondary" onClick={() => setReset(true)}>Reset identity</button>
+      </div>
+      {reset && <SetUpEncryption reset onClose={() => setReset(false)} onDone={() => { setReset(false); refresh(); }} />}
+    </>
+  );
+}
+
+/**
  * Hosted: the keyring key opens the identity with no prompt and no recovery key. A first
- * device creates it, a new browser verifies with it; nothing here writes without that key.
+ * device creates it once its user said the account is new, a new browser verifies with it;
+ * nothing here writes without that key.
  */
 // One unlock at a time: a remounted gate (or a second effect run) joins it, never writes twice.
 let unlocking: Promise<void> | undefined;
@@ -407,7 +444,10 @@ function KeyringGate({ keyring, gate, refresh }: { keyring: Exclude<KeyringStatu
   const [busy, setBusy] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [reset, setReset] = useState(false);
-  const needs = keyring.kind === 'ready' && (gate.state === 'none' || gate.state === 'unverified') ? gate.state : null;
+  const [isNew, setIsNew] = useState(false);
+  const none = keyring.kind === 'ready' && gate.state === 'none' ? gate : null;
+  const ask = none !== null && (none.quarantined || !isNew);
+  const needs = keyring.kind === 'ready' && !ask && (gate.state === 'none' || gate.state === 'unverified') ? gate.state : null;
   useEffect(() => {
     if (!needs) return;
     let live = true;
@@ -439,6 +479,7 @@ function KeyringGate({ keyring, gate, refresh }: { keyring: Exclude<KeyringStatu
       </div>
     );
   }
+  if (ask) return <NoIdentity known={none.quarantined} onNew={() => setIsNew(true)} refresh={refresh} />;
   if (failure) {
     return (
       <>
@@ -510,22 +551,26 @@ function RecoveryKeyGate({ gate, refresh }: { gate: GateState; refresh: () => vo
   }
   const close = () => { setOpen(false); setReset(false); };
   const done = () => { close(); refresh(); };
+  if (gate.state === 'none') {
+    return (
+      <>
+        <NoIdentity known={gate.quarantined} onNew={() => setOpen(true)} refresh={refresh} />
+        {open && <SetUpEncryption onClose={close} onDone={done} />}
+      </>
+    );
+  }
   return (
     <>
       <div className="chat-banner chat-banner-info" role="status">
         <ShieldAlert size={16} aria-hidden="true" />
         <span>
-          {gate.state === 'none'
-            ? 'Set up encryption to read messages sent to you.'
-            : 'Verify this device to read messages sent to you. Until then nothing you send here can be read.'}
+          Verify this device to read messages sent to you. Until then nothing you send here can be read.
           {gate.quarantined && ' This browser set aside the keys of an identity the server no longer lists; they are kept, not deleted.'}
         </span>
-        <button type="button" className="btn-secondary" onClick={() => setOpen(true)}>
-          {gate.state === 'none' ? 'Set up encryption' : 'Verify this device'}
-        </button>
+        <button type="button" className="btn-secondary" onClick={() => setOpen(true)}>Verify this device</button>
       </div>
-      {open && (gate.state === 'none' || reset
-        ? <SetUpEncryption reset={reset} onClose={close} onDone={done} />
+      {open && (reset
+        ? <SetUpEncryption reset onClose={close} onDone={done} />
         : <VerifyThisDevice fingerprint={gate.fingerprint} onClose={close} onReset={() => setReset(true)} onDone={done} />)}
     </>
   );

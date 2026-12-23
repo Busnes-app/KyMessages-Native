@@ -471,14 +471,15 @@ class Bot:
         return {d["device_id"]: d for d in devs}
 
     def check_device(self, user: str, d, staged: dict) -> dict | None:
-        """d's self-signature verifies and its keys match what this bot saw before (never re-pinned).
-        A new pin goes into staged; only trusted_devices keeps it, once the user's identity vouches for d."""
+        """d's self-signature verifies and its keys match the signed ones this bot kept (never re-pinned).
+        A new pin goes into staged; only trusted_devices keeps it, once the user's identity vouches for d.
+        `device_pins`, from earlier versions, also held keys nobody had signed: it is not read."""
         if not isinstance(d, dict) or not all(isinstance(d.get(k), str) for k in ("device_id", "curve25519", "ed25519", "signature")):
             return None
         if not ed_verify(d["ed25519"], device_signed(user, d["device_id"], d["curve25519"], d["ed25519"]), d["signature"]):
             return None
         k = f"{user}\n{d['device_id']}"
-        pin = self.st["device_pins"].get(k)
+        pin = self.st["signed_device_pins"].get(k)
         if pin is not None and pin != [d["curve25519"], d["ed25519"]]:
             return None
         staged[k] = [d["curve25519"], d["ed25519"]]
@@ -581,7 +582,7 @@ class Bot:
         for u, fp in sights.items():
             self.st["pins"][f"{tenant}:{u}"] = fp
         self.st["bot_owners"].update(owner_pins)
-        self.st["device_pins"].update(device_pins)
+        self.st["signed_device_pins"].update(device_pins)
         self.st["pq_keys"].update(pq_marks)
         self.st.save()
         return out

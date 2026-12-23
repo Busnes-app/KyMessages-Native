@@ -79,6 +79,20 @@ describe('bots as devices (E4)', () => {
     expect(mailTo(server, bot)).toBe(1);
   });
 
+  it('signs no list number far past the ones it can check', async () => {
+    const { server, alice, bot } = await setup();
+    const up = (await alice.botDevices(BOT)).uploaded.find((u) => u.device_id === bot.deviceId)!;
+    server.botEpochs.set(BOT, { owner_id: 'u_alice', version: 1, epoch: 2 ** 52 });
+    await expect(alice.vouchForBot(BOT, 2 ** 52, { add: up })).rejects.toThrow(/impossible number/);
+    server.botEpochs.delete(BOT);
+    // An empty list whose signature is not Alice's names no number either.
+    server.botLists.set(BOT, { owner_id: 'u_alice', version: 1, epoch: 2 ** 52, devices: [], signature: server.masters.get('u_bob')!.self_signature });
+    await expect(alice.vouchForBot(BOT, 2 ** 52, { add: up })).rejects.toThrow(/impossible number/);
+    server.botLists.delete(BOT);
+    await alice.vouchForBot(BOT, 0, { add: up });
+    expect(server.botLists.get(BOT)!.epoch).toBe(1);
+  });
+
   it('refuses a bot device not signed by the owner’s master key', async () => {
     const { server, alice, bob, bot } = await setup();
     // The server forges the owner's list with another master key, then with Bob's, the owner of nothing.

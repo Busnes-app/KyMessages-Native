@@ -8,7 +8,7 @@ interface Props {
   label: string;
 }
 
-type View = { kind: 'loading' } | { kind: 'none' } | { kind: 'ready'; theirs: string; own: string; number: string; verified: boolean };
+type View = { kind: 'loading' } | { kind: 'none' } | { kind: 'failed' } | { kind: 'ready'; theirs: string; own: string; number: string; verified: boolean };
 
 /**
  * KM-2 H3: compares a colleague's master key out of band, by safety number or fingerprint, and
@@ -29,7 +29,7 @@ export const VerifyIdentity: React.FC<Props> = ({ userId, label }) => {
         const number = await safetyNumber(c.own, c.theirs);
         if (live) setView({ kind: 'ready', theirs: c.theirs, own: c.own, number, verified: c.verified });
       } catch {
-        if (live) setView({ kind: 'none' });
+        if (live) setView({ kind: 'failed' });
       }
     })();
     return () => {
@@ -40,6 +40,13 @@ export const VerifyIdentity: React.FC<Props> = ({ userId, label }) => {
   if (view.kind === 'loading') return <p className="chat-drawer-muted">Checking keys…</p>;
   if (view.kind === 'none') {
     return <p className="chat-drawer-muted">No key to compare yet. {label} needs encryption set up, and this device must be verified.</p>;
+  }
+  if (view.kind === 'failed') {
+    return (
+      <p className="chat-drawer-muted" role="alert">
+        {label}'s key could not be checked, so nothing is shown as verified. <button type="button" className="btn-link" onClick={() => setTick((t) => t + 1)}>Try again</button>
+      </p>
+    );
   }
   const mark = async (verified: boolean) => {
     setErr('');

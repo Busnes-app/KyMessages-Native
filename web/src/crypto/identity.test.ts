@@ -404,6 +404,44 @@ describe('Round 1 hardening', () => {
     expect(await alice.identityStatus()).toMatchObject({ state: 'none', quarantined: true });
   });
 
+  it('makes no new identity where one was known, unless the user resets it', async () => {
+    const server = new FakeKeyServer();
+    const [alice] = await firstDevice(server, 'u_alice');
+    const kept = server.masters.get('u_alice')!;
+    server.masters.delete('u_alice');
+    // Asked before and after this browser set its seeds aside.
+    await expect(alice.prepareIdentity()).rejects.toThrow(/had an encryption identity/);
+    expect(await alice.identityStatus()).toEqual({ state: 'none', quarantined: true });
+    await expect(alice.prepareIdentity()).rejects.toThrow(/had an encryption identity/);
+    expect(server.masters.has('u_alice')).toBe(false);
+    // The server lists it again: nothing was lost.
+    server.masters.set('u_alice', kept);
+    expect(await alice.identityStatus()).toMatchObject({ state: 'verified' });
+    server.masters.delete('u_alice');
+    expect(await alice.identityStatus()).toMatchObject({ state: 'none' });
+    await (await alice.prepareIdentity(true)).commit();
+    expect(await alice.identityStatus()).toMatchObject({ state: 'verified' });
+  });
+
+  it('signs no version or list number far past the ones it can check', async () => {
+    const server = new FakeKeyServer();
+    const api = server.as('u_alice');
+    const alice = await open(server, 'u_alice', 'u_alice', api);
+    await (await alice.prepareIdentity()).commit();
+    const m = server.masters.get('u_alice')!;
+    m.version = 2 ** 52;
+    await expect(alice.prepareIdentity(true)).rejects.toThrow(/impossible number/);
+    m.version = 1;
+    await (await alice.prepareIdentity(true)).commit();
+    expect(server.masters.get('u_alice')!.version).toBe(2);
+
+    const reserve = api.reserveDeviceList;
+    api.reserveDeviceList = async (...a) => ({ ...(await reserve(...a)), epoch: 2 ** 52 });
+    const put = vi.spyOn(api, 'putDeviceList');
+    await expect(alice.delistDevices(['OTHERDEVICE'])).rejects.toThrow(/impossible number/);
+    expect(put).not.toHaveBeenCalled();
+  });
+
   it('stops a restore whose backup pages do not move forward, and keeps the device verified', async () => {
     const server = new FakeKeyServer();
     const [alice, rk] = await firstDevice(server, 'u_alice');
@@ -899,6 +937,36 @@ describe('KM-2 H3: verified marks sync across the user\'s devices', () => {
     await laptop.acceptIdentity('u_bob', c.previous, c.fingerprint);
     expect(await laptop.colleagueIdentity('u_bob')).toMatchObject({ theirs: c.fingerprint, verified: false });
     expect(await alice.colleagueIdentity('u_bob')).toMatchObject({ theirs: c.fingerprint, verified: false });
+  });
+
+  it('calls a colleague verified only after checking the key the server lists now', async () => {
+    const server = new FakeKeyServer();
+    const api = server.as('u_alice');
+    const alice = await open(server, 'u_alice', 'u_alice', api);
+    await (await alice.prepareIdentity()).commit();
+    const [bob] = await firstDevice(server, 'u_bob');
+    server.join('r1', 'u_alice', 'u_bob');
+    await send('r1', alice, 'pins bob');
+    const fp = (await alice.colleagueIdentity('u_bob'))!.theirs;
+    await alice.markColleagueVerified('u_bob', fp, true);
+    const kept = server.masters.get('u_bob')!;
+
+    // No key, or one that does not verify, is no answer: neither verified nor "not verified".
+    server.masters.delete('u_bob');
+    await expect(alice.colleagueIdentity('u_bob')).rejects.toThrow(/could not be checked/);
+    server.masters.set('u_bob', { ...kept, self_signature: server.masters.get('u_alice')!.self_signature });
+    await expect(alice.colleagueIdentity('u_bob')).rejects.toThrow(/could not be checked/);
+    server.masters.set('u_bob', kept);
+    const query = api.query;
+    api.query = async () => { throw new Error('offline'); };
+    await expect(alice.colleagueIdentity('u_bob')).rejects.toThrow();
+    api.query = query;
+    expect(await alice.colleagueIdentity('u_bob')).toMatchObject({ theirs: fp, verified: true });
+
+    // Another key, before any send noticed it: a change to accept, and nothing to compare.
+    await (await bob.prepareIdentity(true)).commit();
+    expect(await alice.colleagueIdentity('u_bob')).toBeUndefined();
+    expect((await alice.identityChanges()).map((c) => c.user_id)).toEqual(['u_bob']);
   });
 
   it('moves a device-local mark from before marks synced into the shared pin', async () => {
