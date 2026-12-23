@@ -157,3 +157,8 @@ func AgeGuestsUnservedForTest(s *Server, d time.Duration) {
 }
 
 const GuestKeepAfterOutageForTest = guestKeepAfterOutage
+
+// RefreshPoolEarly is RefreshPool six minutes before a fresh grant would be due.
+func (s *Server) RefreshPoolEarly(ctx context.Context) error {
+	return s.refreshPool(ctx, time.Now(), poolRefreshBefore+6*time.Minute)
+}

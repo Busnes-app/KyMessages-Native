@@ -22,7 +22,8 @@ import (
 type failPoolStore struct {
 	store.Store
 	fail *atomic.Bool
-	seen *poolCalls // optional
+	seen *poolCalls    // optional
+	late *atomic.Int64 // optional: ms by which each report counts as numbered earlier
 }
 
 // poolCalls observes a store's grant writes and lease calls.
@@ -70,6 +71,16 @@ type failPoolChat struct {
 	s failPoolStore
 }
 
+func (c failPoolChat) NextPoolReports(ctx context.Context, ids []string) ([]store.PoolReportNumber, []string, error) {
+	numbered, skipped, err := c.ChatStore.NextPoolReports(ctx, ids)
+	if c.s.late != nil {
+		for i := range numbered {
+			numbered[i].AtMs -= c.s.late.Load()
+		}
+	}
+	return numbered, skipped, err
+}
+
 func (c failPoolChat) SetPoolGrants(ctx context.Context, grants []store.PoolGrant) ([]string, error) {
 	if c.s.seen != nil {
 		c.s.seen.mu.Lock()
@@ -96,7 +107,7 @@ func TestPoolHeldGrantIsStoredFirst(t *testing.T) {
 	ctx := t.Context()
 	calls := e.pool.calls.Load()
 	reported := func() bool { return e.pool.calls.Load() != calls }
-	if err := e.a.RefreshPool(ctx, time.Now().Add(6*time.Minute)); !errors.Is(err, store.ErrPoolUnavailable) || reported() {
+	if err := e.a.RefreshPoolEarly(ctx); !errors.Is(err, store.ErrPoolUnavailable) || reported() {
 		t.Fatalf("tick with a held grant = %v (reported: %v), want ErrPoolUnavailable and no report", err, reported())
 	}
 	fail.Store(false)
@@ -111,7 +122,7 @@ func TestPoolHeldGrantIsStoredFirst(t *testing.T) {
 	// Held again; the org's own upload stores it before it reports (that report gets no answer).
 	e.pool.set("", 500)
 	fail.Store(true)
-	if err := e.a.RefreshPool(ctx, time.Now().Add(6*time.Minute)); err == nil {
+	if err := e.a.RefreshPoolEarly(ctx); err == nil {
 		t.Fatal("a failed grant write was not reported")
 	}
 	wantCeiling(t, e.st, replicaOrgA, 1000, "held again")
@@ -143,7 +154,7 @@ func newHeldPoolEnv(t *testing.T) (e *poolEnv, fail *atomic.Bool, seen *poolCall
 	}
 	pool.set("", 1000)
 	fail.Store(true)
-	if err := a.RefreshPool(t.Context(), time.Now().Add(6*time.Minute)); err == nil {
+	if err := a.RefreshPoolEarly(t.Context()); err == nil {
 		t.Fatal("a failed grant write was not reported")
 	}
 	wantCeiling(t, st, replicaOrgA, 4096, "write failed")
@@ -194,7 +205,6 @@ func TestPoolHeldGrantKeepsOtherReplicasFromReporting(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	e, fail, seen := newHeldPoolEnv(t)
-	due := time.Now().Add(6 * time.Minute)
 	asked := seen.asked(replicaOrgA)
 	held := asked[len(asked)-1]
 	if held.ttl != 3*api.PoolGrantRetryEvery {
@@ -203,7 +213,7 @@ func TestPoolHeldGrantKeepsOtherReplicasFromReporting(t *testing.T) {
 	calls := e.pool.calls.Load()
 	notReported := func(srv *api.Server, what string) {
 		t.Helper()
-		if err := srv.RefreshPool(ctx, due); !errors.Is(err, store.ErrPoolUnavailable) {
+		if err := srv.RefreshPoolEarly(ctx); !errors.Is(err, store.ErrPoolUnavailable) {
 			t.Fatalf("%s = %v, want ErrPoolUnavailable for the held org", what, err)
 		}
 		if e.pool.calls.Load() != calls {
@@ -225,7 +235,7 @@ func TestPoolHeldGrantKeepsOtherReplicasFromReporting(t *testing.T) {
 	}
 	wantCeiling(t, e.st, replicaOrgA, 1000, "writes work again")
 	e.pool.set("", 700)
-	if err := e.b.RefreshPool(ctx, due); err != nil {
+	if err := e.b.RefreshPoolEarly(ctx); err != nil {
 		t.Fatalf("other replica once the grant is stored: %v", err)
 	}
 	wantCeiling(t, e.st, replicaOrgA, 700, "other replica's report")
@@ -277,7 +287,7 @@ func ceilings(t *testing.T, st store.Store) map[string]int64 {
 }
 
 // Held grants are stored in batches of at most 500 orgs: PostgreSQL takes 65,535 parameters per
-// statement, five per grant.
+// statement, six per grant.
 func TestPoolHeldGrantsAreStoredInBatches(t *testing.T) {
 	t.Parallel()
 	a, st, _, fail, seen, orgs := newHeldBatch(t, testdb.Config(t))
@@ -362,7 +372,7 @@ func TestPoolStuckOrgHoldsUpNoOther(t *testing.T) {
 	releaseDue := lock(due)
 	pool.set("", 5000)
 	endLeases(t, db)
-	if err := a.RefreshPool(ctx, time.Now().Add(6*time.Minute)); !errors.Is(err, store.ErrPoolUnavailable) {
+	if err := a.RefreshPoolEarly(ctx); !errors.Is(err, store.ErrPoolUnavailable) {
 		t.Fatalf("report with locked rows = %v, want ErrPoolUnavailable", err)
 	}
 	want("report", 5000, 0, 4096)
@@ -374,7 +384,7 @@ func TestPoolStuckOrgHoldsUpNoOther(t *testing.T) {
 	want("held org's row free", 5000, 4096, 4096)
 	releaseDue()
 	endLeases(t, db)
-	if err := a.RefreshPool(ctx, time.Now().Add(6*time.Minute)); err != nil {
+	if err := a.RefreshPoolEarly(ctx); err != nil {
 		t.Fatal(err)
 	}
 	want("both rows free", 5000, 5000, 5000)
@@ -386,7 +396,7 @@ func TestPoolStuckOrgHoldsUpNoOther(t *testing.T) {
 	seen.onWrite = func() { release = lock(held) }
 	seen.mu.Unlock()
 	endLeases(t, db)
-	if err := a.RefreshPool(ctx, time.Now().Add(6*time.Minute)); !errors.Is(err, store.ErrPoolUnavailable) {
+	if err := a.RefreshPoolEarly(ctx); !errors.Is(err, store.ErrPoolUnavailable) {
 		t.Fatalf("report whose grant met a locked row = %v, want ErrPoolUnavailable", err)
 	}
 	want("locked before the write", 6000, 5000, 6000)
@@ -465,7 +475,7 @@ func TestPoolLockedLeaseHoldsUpNoOther(t *testing.T) {
 
 	pool.set("", 5000)
 	endLeases(t, db)
-	if err := a.RefreshPool(t.Context(), time.Now().Add(6*time.Minute)); !errors.Is(err, store.ErrPoolUnavailable) {
+	if err := a.RefreshPoolEarly(t.Context()); !errors.Is(err, store.ErrPoolUnavailable) {
 		t.Fatalf("report with a locked lease = %v, want ErrPoolUnavailable", err)
 	}
 	want("report", 5000, 4096)
@@ -480,7 +490,7 @@ func TestPoolLockedLeaseHoldsUpNoOther(t *testing.T) {
 		once.Do(func() { release = lock(`SELECT 1 FROM tenants WHERE id = $1 FOR UPDATE`, stuck) })
 	}
 	endLeases(t, db)
-	if err := a.RefreshPool(t.Context(), time.Now().Add(6*time.Minute)); !errors.Is(err, store.ErrPoolUnavailable) {
+	if err := a.RefreshPoolEarly(t.Context()); !errors.Is(err, store.ErrPoolUnavailable) {
 		t.Fatalf("stale answer for a locked org = %v, want ErrPoolUnavailable", err)
 	}
 	want("stale answer for a locked org", 6000, 4096)

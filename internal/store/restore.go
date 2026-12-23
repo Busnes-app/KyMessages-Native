@@ -84,7 +84,7 @@ func (s *SQLStore) InvalidateRestoredGrants(ctx context.Context) error {
 	// Clear cached storage pool grants so pre-restore ceilings/expiry cannot be spent before
 	// a fresh KyIdentity report, while preserving pool_seq and pool_required_seq fences.
 	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE tenants
-		SET pool_ceiling_bytes = NULL, pool_expires_at = NULL, pool_reported_bytes = NULL
+		SET pool_ceiling_bytes = NULL, pool_expires_at = NULL, pool_answered_at = NULL, pool_reported_bytes = NULL
 		WHERE id <> ?`), DefaultTenantID); err != nil {
 		return err
 	}
