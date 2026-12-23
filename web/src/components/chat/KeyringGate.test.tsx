@@ -49,7 +49,7 @@ describe('hosted gate: the keyring key opens Chat with no prompt (§7 item 1)', 
     const create = vi.spyOn(fake, 'createKeyringIdentity');
     const prepare = vi.spyOn(fake, 'prepareIdentity');
     const { container } = render(<Gate />);
-    const isNew = await screen.findByRole('button', { name: 'No, set up encryption' });
+    const isNew = await screen.findByRole('button', { name: 'Yes, set up encryption' });
     expect(create).not.toHaveBeenCalled();
     fireEvent.click(isNew);
     await waitFor(() => expect(create).toHaveBeenCalledWith({ master: 'm', backup: 'b' }));
@@ -60,7 +60,7 @@ describe('hosted gate: the keyring key opens Chat with no prompt (§7 item 1)', 
     expect(create).toHaveBeenCalledTimes(1);
     // Gone from the server later, the answer given then makes no second one.
     act(() => fake.setFakeIdentity({ state: 'none', quarantined: true }));
-    expect((await screen.findByRole('alert')).textContent).toContain('the server says there are none');
+    expect((await screen.findByRole('alert')).textContent).toContain('no longer lists the encryption keys');
     expect(create).toHaveBeenCalledTimes(1);
   });
 
@@ -68,12 +68,12 @@ describe('hosted gate: the keyring key opens Chat with no prompt (§7 item 1)', 
     const create = vi.spyOn(fake, 'createKeyringIdentity');
     fake.setFakeIdentity({ state: 'none', quarantined: false });
     const { unmount } = render(<Gate />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Yes' }));
-    expect((await screen.findByRole('alert')).textContent).toContain('Nothing was set up or changed');
+    fireEvent.click(await screen.findByRole('button', { name: 'No' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('nothing new was created');
     unmount();
     fake.setFakeIdentity({ state: 'none', quarantined: true });
     render(<Gate />);
-    expect((await screen.findByRole('alert')).textContent).toContain('the server says there are none');
+    expect((await screen.findByRole('alert')).textContent).toContain('no longer lists the encryption keys');
     await act(async () => undefined);
     expect(create).not.toHaveBeenCalled();
   });
@@ -103,11 +103,11 @@ describe('hosted gate: the keyring key opens Chat with no prompt (§7 item 1)', 
     fake.setFakeIdentity({ state: 'none', quarantined: false });
     vi.spyOn(fake, 'createKeyringIdentity').mockRejectedValue(new Error('403'));
     render(<Gate />);
-    fireEvent.click(await screen.findByRole('button', { name: 'No, set up encryption' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Yes, set up encryption' }));
     await waitFor(() => expect(kr.restartKeyringSignIn).toHaveBeenCalledTimes(1));
     cleanup();
     render(<Gate />);
-    fireEvent.click(await screen.findByRole('button', { name: 'No, set up encryption' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Yes, set up encryption' }));
     expect(await screen.findByRole('alert')).toBeTruthy();
     expect(kr.restartKeyringSignIn).toHaveBeenCalledTimes(1);
     expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();

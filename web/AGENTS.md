@@ -167,8 +167,9 @@ Owns user interface components, service worker caching, PWA installation manifes
   `components/chat/EncryptionIdentity.tsx` holds the screens: a non-blocking banner (with an
   error state and Retry) opens verify-this-device (the joiner confirms the comparison
   code before taking keys) or, with no identity on the server (`NoIdentity`, both gates), asks
-  whether the user used Chat before: only "No" opens setup, and a browser that held an identity
-  is not asked but told; the header's shield (verified devices only) opens verify-a-device,
+  whether the user uses Chat for the first time: only "Yes" opens setup, and a browser that held an
+  identity is not asked but told; a verified device its own sends would refuse gets a notice
+  (`problem: 'unlisted'`, from `CryptoEngine.identityStatus`, which first signs again); the header's shield (verified devices only) opens verify-a-device,
   and the room banner shows the full new fingerprint. The banner, and "Verify a device", also
   show with no room open; a verified device with a full backup, a rolled-back identity (with
   Reset identity) or encryption work waiting (with Retry now) gets a notice. QR screens poll for a

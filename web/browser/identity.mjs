@@ -2,7 +2,7 @@
 // needs a verified device (an unverified one shares a room key with no one, so it is refused).
 import { expect, test } from '@playwright/test';
 
-const banner = (page) => page.getByRole('status').filter({ hasText: /Have you used .* before|Verify this device/ });
+const banner = (page) => page.getByRole('status').filter({ hasText: /first time using|Verify this device/ });
 
 /**
  * Sets up a fresh identity (resetting an earlier test's: the account is shared, and its key is

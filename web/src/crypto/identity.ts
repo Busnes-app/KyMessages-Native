@@ -106,8 +106,9 @@ export type IdentityStatus =
   /** restoring: sessions from the key backup are still being read in. backupFull: the server's
    * cap refused sessions, which stay queued here. problem: the server showed this identity's
    * device list or pin set older than this device has seen (rollback) or two lists at one epoch
-   * (fork); nothing is trusted or signed over it, and resetting the identity is the way out. */
-  | { state: 'verified'; fingerprint: string; restoring: boolean; backupFull: boolean; problem?: 'rollback' | 'fork' };
+   * (fork); nothing is trusted or signed over it, and resetting the identity is the way out.
+   * unlisted: the server does not show this device as its identity signed it, so no send works. */
+  | { state: 'verified'; fingerprint: string; restoring: boolean; backupFull: boolean; problem?: 'rollback' | 'fork' | 'unlisted' };
 
 /** A colleague whose master key changed since it was pinned. */
 export interface IdentityChange {
@@ -812,6 +813,16 @@ export class Identity {
   /** Background work that failed for availability asks for a retry. */
   private later(e: unknown): void {
     if (isTransient(e)) this.ctx.onTransient?.();
+  }
+
+  /** Signs this device once more: the server does not show the signature this device sent it. */
+  signAgain(): Promise<void> {
+    return this.ctx.locked(async () => {
+      const l = await this.local();
+      if (!l) return;
+      await this.ctx.store.write([], [SIGNED]);
+      await this.signOwnDevice(l);
+    });
   }
 
   private async signOwnDevice(l: LocalIdentity): Promise<void> {

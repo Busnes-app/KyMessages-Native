@@ -879,9 +879,24 @@ export class CryptoEngine {
     }), 0);
   }
 
-  /** Whether the user has an encryption identity and this device is verified by it. */
-  identityStatus(): Promise<IdentityStatus> {
-    return this.identity.status();
+  /**
+   * Whether the user has an encryption identity and this device is verified by it: verified
+   * without a problem only when this device passes the check its own sends make of it. A
+   * signature the server lost is sent again once.
+   */
+  async identityStatus(): Promise<IdentityStatus> {
+    const st = await this.identity.status();
+    if (st.state !== 'verified' || st.problem) return st;
+    const mine = () => this.ownDeviceVerified(this.deviceId, undefined, (d) => d.curve25519 === this.curve25519 && d.ed25519 === this.ed25519);
+    try {
+      if (await mine()) return st;
+      await this.identity.signAgain();
+      return (await mine()) ? st : { ...st, problem: 'unlisted' };
+    } catch (e) {
+      if (!isTransient(e)) throw e;
+      this.reportTransient();
+      return st;
+    }
   }
 
   /** A new identity (the first device, or a reset); upload happens on commit. */
@@ -909,13 +924,13 @@ export class CryptoEngine {
    * device's master key and on its newest list. Only the user's own entry is read (no pin sync,
    * no colleague), and signal ends the wait for the lock and the request.
    */
-  ownDeviceVerified(deviceId: string, signal?: AbortSignal): Promise<boolean> {
+  ownDeviceVerified(deviceId: string, signal?: AbortSignal, same: (d: DeviceKeys) => boolean = () => true): Promise<boolean> {
     return this.locked(async () => {
       const listed = await this.server.query([this.userId], signal);
       const master = await this.identity.trustedMaster(this.userId, listed.master_keys?.[this.userId], listed.tenant_id, [], new Map());
       if (!master) return false;
       const d = (listed.devices?.[this.userId] ?? []).find((x) => isObj(x) && x.device_id === deviceId);
-      return !!d && (await this.checkDevice(this.userId, d)) !== undefined && this.identity.deviceTrusted(master, listed.tenant_id, this.userId, d);
+      return !!d && same(d) && (await this.checkDevice(this.userId, d)) !== undefined && this.identity.deviceTrusted(master, listed.tenant_id, this.userId, d);
     }, signal);
   }
 

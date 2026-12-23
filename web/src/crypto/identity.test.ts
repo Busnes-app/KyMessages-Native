@@ -404,6 +404,33 @@ describe('Round 1 hardening', () => {
     expect(await alice.identityStatus()).toMatchObject({ state: 'none', quarantined: true });
   });
 
+  it('says when the server does not show this device as its identity signed it, and signs it again', async () => {
+    const server = new FakeKeyServer();
+    const api = server.as('u_alice');
+    const alice = await open(server, 'u_alice', 'u_alice', api);
+    await (await alice.prepareIdentity()).commit();
+    server.join('r1', 'u_alice');
+    const mine = () => server.devices.get('u_alice')!.get(alice.deviceId)!;
+    // The signature is gone from the server: this device signs itself again.
+    delete mine().master_signature;
+    expect(await alice.identityStatus()).toMatchObject({ state: 'verified' });
+    expect((await alice.identityStatus() as { problem?: string }).problem).toBeUndefined();
+    expect(mine().master_signature).toBeDefined();
+    await send('r1', alice, 'works');
+    // The server keeps leaving it out: no send works, and the status says so.
+    const query = api.query;
+    api.query = async (ids) => {
+      const r = structuredClone(await query(ids));
+      for (const d of r.devices.u_alice ?? []) delete d.master_signature;
+      return r;
+    };
+    await expect(send('r1', alice, 'refused')).rejects.toThrow();
+    expect(await alice.identityStatus()).toMatchObject({ state: 'verified', problem: 'unlisted' });
+    api.query = query;
+    expect((await alice.identityStatus() as { problem?: string }).problem).toBeUndefined();
+    await send('r1', alice, 'works again');
+  });
+
   it('makes no new identity where one was known, unless the user resets it', async () => {
     const server = new FakeKeyServer();
     const [alice] = await firstDevice(server, 'u_alice');
@@ -629,6 +656,7 @@ describe('Round 2: availability is not a verdict', () => {
     expect(await laptop.restoreIdentity(rk)).toBe(0);
     expect(await laptop.identityStatus()).toMatchObject({ state: 'verified', restoring: true });
     openSpy.mockRestore();
+    await laptop.identityStatus(); // the retry
     // The entry the module could not open is read now, not skipped: the cursor never moved.
     await vi.waitFor(() => expect(restored).toHaveBeenCalled());
     expect(await laptop.identityStatus()).toMatchObject({ state: 'verified', restoring: false });

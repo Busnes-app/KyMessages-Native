@@ -399,9 +399,9 @@ function NoIdentity({ known, onNew, refresh }: { known: boolean; onNew: () => vo
     return (
       <div className="chat-banner chat-banner-info" role="status">
         <ShieldAlert size={16} aria-hidden="true" />
-        <span>No {names.chat} identity was found for this account. Have you used {names.chat} before?</span>
-        <button type="button" className="btn-secondary" onClick={onNew}>No, set up encryption</button>
-        <button type="button" className="btn-secondary" onClick={() => setUsedBefore(true)}>Yes</button>
+        <span>Is this your first time using {names.chat}? No {names.chat} identity was found for this account.</span>
+        <button type="button" className="btn-secondary" onClick={onNew}>Yes, set up encryption</button>
+        <button type="button" className="btn-secondary" onClick={() => setUsedBefore(true)}>No</button>
       </div>
     );
   }
@@ -411,9 +411,9 @@ function NoIdentity({ known, onNew, refresh }: { known: boolean; onNew: () => vo
         <ShieldAlert size={16} aria-hidden="true" />
         <span>
           {known
-            ? 'This browser has encryption keys for this account, but the server says there are none. Nothing was changed, and the keys here are kept. '
-            : 'Then the server should have found your identity. Nothing was set up or changed. '}
-          Try again later, and ask the person who runs your server if this stays. A new identity would leave your earlier messages unreadable on new devices, and everyone you share rooms with would see that your identity changed.
+            ? 'The server no longer lists the encryption keys this browser has for your account. Nothing was changed here. '
+            : `You have used ${names.chat} before, so nothing new was created: a new identity could not open your earlier messages. `}
+          Try again later, or ask your administrator.
         </span>
         <button type="button" className="btn-secondary" onClick={() => { setUsedBefore(false); refresh(); }}>Check again</button>
         <button type="button" className="btn-secondary" onClick={() => setReset(true)}>Reset identity</button>
@@ -517,7 +517,14 @@ function RecoveryKeyGate({ gate, refresh }: { gate: GateState; refresh: () => vo
     const done = () => { setOpen(false); refresh(); };
     return (
       <>
-        {gate.problem && (
+        {gate.problem === 'unlisted' && (
+          <div className="chat-banner chat-banner-error" role="alert">
+            <ShieldAlert size={16} aria-hidden="true" />
+            <span>The server does not show this device as verified, so nothing can be sent from here. Try again later, or ask your administrator.</span>
+            <button type="button" className="btn-secondary" onClick={refresh}>Check again</button>
+          </div>
+        )}
+        {gate.problem && gate.problem !== 'unlisted' && (
           <div className="chat-banner chat-banner-error" role="alert">
             <ShieldAlert size={16} aria-hidden="true" />
             <span>
