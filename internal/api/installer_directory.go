@@ -91,8 +91,9 @@ func (s *Server) handleInstallerDirectory(w http.ResponseWriter, r *http.Request
 		}
 		return
 	}
+	var told error
 	if ended != "" && paused {
-		_ = s.pauseUser(r.Context(), ended)
+		told = s.pauseUser(r.Context(), ended)
 	} else if ended != "" {
 		if s.chatHub != nil {
 			_ = s.chatHub.RevokeUser(r.Context(), ended)
@@ -101,6 +102,10 @@ func (s *Server) handleInstallerDirectory(w http.ResponseWriter, r *http.Request
 	}
 	if s.directoryChanged != nil {
 		s.directoryChanged()
+	}
+	if told != nil {
+		s.directoryUnavailable(w, "live connections not told") // the repeat tells them again
+		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

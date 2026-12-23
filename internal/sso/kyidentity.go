@@ -571,6 +571,18 @@ func (k *KyIdentityClient) upsertDirectoryUser(ctx context.Context, in Directory
 		updated.Username = existing.Username
 		applied, revoked, err = k.store.Users().ApplyDirectoryProfile(ctx, &updated, ev)
 	}
+	if err == nil && !applied && status == store.UserPaused {
+		// A repeat of a delivery that failed after its commit: tell sockets and calls again, unless
+		// the person is no longer paused.
+		current, err := k.store.Users().GetUserByID(ctx, existing.ID)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		applied = current.Status == store.UserPaused
+	}
 	if err != nil || !applied {
 		return err
 	}
