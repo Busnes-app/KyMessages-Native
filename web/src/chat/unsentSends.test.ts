@@ -91,6 +91,43 @@ describe('sealing while the key server is busy', () => {
     expect(await sealInOrder(r, msg('e', ['u_z']), how({ seal }))).toBe('u_z');
   });
 
+  it.each([
+    ['joined', 'u_a,u_b', 'u_a,u_b,u_d'],
+    ['left', 'u_a,u_b', 'u_a'],
+  ])('falls back to those seen before the message, not to a later one\'s answer (somebody %s)', async (_, then, now) => {
+    const seal = async (m?: UnsentMessage) => m!.members!.join();
+    const asks = () => {
+      const settle = {} as { answer: (ids: string) => void; fail: () => void };
+      const members = () => new Promise<string[]>((resolve, reject) => {
+        settle.answer = (ids) => resolve(ids.split(','));
+        settle.fail = () => reject(new ChatRequestError(503, 'down'));
+      });
+      return { settle, how: how({ seal, members }) };
+    };
+    for (const known of [true, false]) {
+      const r = room();
+      if (known) await sealInOrder(r, msg('before'), how({ seal, members: async () => then.split(',') }));
+      const [one, two, three, four] = [asks(), asks(), asks(), asks()];
+      const first = caught(sealInOrder(r, msg('first'), one.how));
+      const second = sealInOrder(r, msg('second'), two.how);
+      two.settle.answer(now);
+      await new Promise((done) => setTimeout(done));
+      one.settle.fail();
+      if (known) expect(await first).toBe(then);
+      else expect((await first as Error).message).toBe('down');
+      expect(await second).toBe(now);
+      // An answer that comes after a later question's does not replace it.
+      const third = sealInOrder(r, msg('third'), three.how);
+      const fourth = sealInOrder(r, msg('fourth'), four.how);
+      four.settle.answer(now);
+      await new Promise((done) => setTimeout(done));
+      three.settle.answer(then);
+      expect([await third, await fourth]).toEqual([then, now]);
+      const down = async () => { throw new ChatRequestError(503, 'down'); };
+      expect(await sealInOrder(r, msg('fifth'), how({ seal, members: down }))).toBe(now);
+    }
+  });
+
   it('gives up with the last reason, before the send itself runs out of time', async () => {
     vi.useFakeTimers();
     const seal = vi.fn(async () => { throw busy(); });

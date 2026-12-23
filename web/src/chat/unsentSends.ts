@@ -45,7 +45,8 @@ export async function limitSend<T>(attempt: (signal: AbortSignal) => Promise<T>)
  * the last reason is what shows. */
 export const SEAL_WAIT_MS = 90_000;
 const lines = new Map<string, Promise<unknown>>();
-const lastMembers = new Map<string, string[]>();
+const lastMembers = new Map<string, { asked: number; ids: string[] }>();
+let questions = 0;
 
 export interface Sealing {
   seal(unsent: UnsentMessage | undefined, signal: AbortSignal): Promise<string>;
@@ -63,7 +64,7 @@ export interface Sealing {
  *
  * Who is in the room is asked at once, before anything is asked of the key server and before the
  * message waits its turn, so nobody added meanwhile gets it (AddedSince). When that can't be
- * asked, those last seen in the room count. While the key server or this device is unavailable
+ * asked, those last seen in the room before this message count. While the key server or this device is unavailable
  * (a 429 or 503) sealing is tried again: nothing has left this browser yet. After SEAL_WAIT_MS
  * the message fails and its requests end, so the next one has its turn.
  */
@@ -74,13 +75,14 @@ export function sealInOrder(roomId: string, unsent: UnsentMessage | undefined, h
   const stop = signal ? AbortSignal.any([signal, limit.signal]) : limit.signal;
   const mine = how.session();
   const meantFor = async (m: UnsentMessage): Promise<UnsentMessage> => {
+    const last = lastMembers.get(roomId); // taken now: a later message's answer is not for this one
+    const asked = ++questions;
     const members = await how.members().then((ids) => {
-      lastMembers.set(roomId, ids);
+      if (asked > (lastMembers.get(roomId)?.asked ?? 0)) lastMembers.set(roomId, { asked, ids });
       return ids;
     }, (e: unknown) => {
-      const last = refused(e) ? undefined : lastMembers.get(roomId);
-      if (!last) throw e;
-      return last;
+      if (!last || refused(e)) throw e;
+      return last.ids;
     });
     await how.record(m, members).catch(() => undefined); // then it waits for the person after a reload
     return { ...m, members };
