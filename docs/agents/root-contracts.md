@@ -158,9 +158,10 @@ When the user requests a durable behavior change, record it here or in the relev
 - Org suspension (fsn1 S6): KyIdentity sends apps no `org.*` webhook, so the leased
   `tenancy_sync` job reads the org list every 10 s (`tenancyPollEvery`; the daily full read
   gets its own 5-minute lease and deadline). In multi mode `AuthenticateRequest` refuses a
-  session or bot token of an org that is not active (`auth.ErrOrgInactive`, 403), a live
-  socket's per-ping check closes it, and push skips the org (`ListPushRecipients`); the sync then ends its sessions,
-  sockets, calls and bot tokens. Resume: members sign in again; owners reissue bot tokens.
+  session or bot token of an org that is not active (`auth.ErrOrgInactive`, 403 `org_not_active`), a live
+  socket's per-ping check closes it, and push skips the org (`ListPushRecipients`); the sync then ends its
+  sockets, calls and bot tokens but keeps its sessions. Resume: the same sessions work again; owners
+  reissue bot tokens. Only a deleted org's sessions end (`session_revoked`).
 - Only `KY_TENANCY_MODE=single` (default) can start until the final tenancy build phase.
   Preserve the first-boot `tenancy.mode` database lock, including on refused startup.
   Exercise the multi-tenant contracts below through internal constructors. Product contract: [docs/PRODUCT.md](../PRODUCT.md).

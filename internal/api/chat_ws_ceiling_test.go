@@ -2,12 +2,14 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/auth"
+	"github.com/Busnes-app/ky_server_base/internal/chat"
 	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/crypto"
 	"github.com/Busnes-app/ky_server_base/internal/store"
@@ -91,8 +93,8 @@ func TestChatSessionCheckDoesNotSlideIdleAndExpiresHostedBotAt90d(t *testing.T) 
 
 	now = t0.Add(8 * time.Hour)
 	ok, err = srv.chatSessionCheck(ctx, user.ID, sessHash)
-	if err != nil || ok {
-		t.Fatalf("chatSessionCheck +8h: ok=%v err=%v, want false", ok, err)
+	if !errors.Is(err, chat.ErrSessionExpired) || ok {
+		t.Fatalf("chatSessionCheck +8h: ok=%v err=%v, want expired", ok, err)
 	}
 
 	// 2. Hosted bot token: live WS check returns true before 90d and false at 90d exact.
@@ -262,11 +264,11 @@ func TestLegacyHostedSessionUpgradeAndWS(t *testing.T) {
 	if rec := cookieCall(rawUntouched); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("legacy untouched browser HTTP at +8h = %d, want 401", rec.Code)
 	}
-	if ok, err := srv.chatSessionCheck(ctx, user.ID, hashUntouched); err != nil || ok {
-		t.Fatalf("legacy untouched browser WS after +8h expiry: ok=%v err=%v, want false", ok, err)
+	if ok, err := srv.chatSessionCheck(ctx, user.ID, hashUntouched); !errors.Is(err, chat.ErrSessionExpired) || ok {
+		t.Fatalf("legacy untouched browser WS after +8h expiry: ok=%v err=%v, want expired", ok, err)
 	}
-	if ok, err := srv.chatSessionCheck(ctx, user.ID, hashIdle); err != nil || ok {
-		t.Fatalf("legacy idle WS at +8h: ok=%v err=%v, want false", ok, err)
+	if ok, err := srv.chatSessionCheck(ctx, user.ID, hashIdle); !errors.Is(err, chat.ErrSessionExpired) || ok {
+		t.Fatalf("legacy idle WS at +8h: ok=%v err=%v, want expired", ok, err)
 	}
 	if rec := cookieCall(rawIdle); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("legacy idle HTTP at +8h = %d, want 401", rec.Code)
@@ -286,8 +288,8 @@ func TestLegacyHostedSessionUpgradeAndWS(t *testing.T) {
 
 	// At +24h exact, the already-open WebSocket is terminated even though HTTP was active 1 minute ago.
 	now = t0.Add(24 * time.Hour)
-	if ok, err := srv.chatSessionCheck(ctx, user.ID, hashWS); err != nil || ok {
-		t.Fatalf("legacy active WS at +24h: ok=%v err=%v, want false", ok, err)
+	if ok, err := srv.chatSessionCheck(ctx, user.ID, hashWS); !errors.Is(err, chat.ErrSessionExpired) || ok {
+		t.Fatalf("legacy active WS at +24h: ok=%v err=%v, want expired", ok, err)
 	}
 	if rec := cookieCall(rawWS); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("legacy active HTTP at +24h = %d, want 401", rec.Code)
@@ -315,8 +317,8 @@ func TestLegacyHostedSessionUpgradeAndWS(t *testing.T) {
 		t.Fatalf("legacy native WS at +6d: ok=%v err=%v, want true", ok, err)
 	}
 	now = t0.Add(7 * 24 * time.Hour)
-	if ok, err := srv.chatSessionCheck(ctx, user.ID, hashNative); err != nil || ok {
-		t.Fatalf("legacy native WS at +7d: ok=%v err=%v, want false", ok, err)
+	if ok, err := srv.chatSessionCheck(ctx, user.ID, hashNative); !errors.Is(err, chat.ErrSessionExpired) || ok {
+		t.Fatalf("legacy native WS at +7d: ok=%v err=%v, want expired", ok, err)
 	}
 	if rec := bearerCall(rawNative); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("legacy native HTTP at +7d = %d, want 401", rec.Code)

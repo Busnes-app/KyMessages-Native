@@ -32,6 +32,8 @@ type KyIdentityClient struct {
 	flow    *oauthFlow
 	tenancy config.TenancyConfig
 
+	logoutKeys logoutKeys
+
 	// syncMu applies directory updates one at a time, so a read and its conditional write
 	// see the same row. Ordering itself is persisted per subject (directory_sync_state).
 	syncMu sync.Mutex
@@ -39,6 +41,9 @@ type KyIdentityClient struct {
 	rejects rejectCounter
 	// onUserRevoked fires after a user's sessions are revoked (deactivation, role change, deletion).
 	onUserRevoked func(ctx context.Context, userID string) error
+	// onUserPaused fires for each member of an org that stopped serving but is not deleted: live
+	// sockets and calls end, sessions stay.
+	onUserPaused func(ctx context.Context, userID string) error
 	// onTenantRevoked fires when an org is suspended or deleted, before its members are revoked.
 	onTenantRevoked func(ctx context.Context, orgID string) error
 	// onUserErased deletes one person's data (user.erased, multi mode); its error fails the
@@ -73,6 +78,12 @@ func (k *KyIdentityClient) OnUserErased(fn func(ctx context.Context, user *store
 // OnUserRevoked registers a callback invoked immediately when directory sync revokes or deletes a user.
 func (k *KyIdentityClient) OnUserRevoked(fn func(ctx context.Context, userID string) error) {
 	k.onUserRevoked = fn
+}
+
+// OnUserPaused registers what ends a member's live state when their org stops serving without
+// being deleted.
+func (k *KyIdentityClient) OnUserPaused(fn func(ctx context.Context, userID string) error) {
+	k.onUserPaused = fn
 }
 
 // BuildAuthURL generates the authorization code URL with PKCE for KyIdentity.
@@ -450,41 +461,16 @@ func (k *KyIdentityClient) applyOrgLifecycle(ctx context.Context, eventType stri
 		return err
 	}
 	// Revoke from the resulting state, so a retry of a delivery that died mid-revocation, or a
-	// stale event, still leaves an inactive org with no grants.
+	// stale event, still leaves an inactive org with nothing running.
 	tenant, err := k.store.Chat().GetTenant(ctx, orgID)
 	if err != nil {
 		return err
 	}
 	if tenant.Status != store.TenantStatusActive {
-		// Revoke every member, then fail the delivery if any revocation failed, so KyIdentity
+		// Every member is swept, then the delivery fails if anything did, so KyIdentity
 		// redelivers and the retry sweeps what is left.
-		var failed []error
-		if k.onTenantRevoked != nil {
-			if err := k.onTenantRevoked(ctx, orgID); err != nil {
-				failed = append(failed, fmt.Errorf("publish tenant revocation: %w", err))
-			}
-		}
-		const pageSize = 1000
-		for offset := 0; ; offset += pageSize {
-			users, total, err := k.store.Users().ListUsers(ctx, offset, pageSize, store.UserFilter{OrgID: orgID})
-			if err != nil {
-				return err
-			}
-			for _, u := range users {
-				if err := k.store.Sessions().DeleteUserSessions(ctx, u.ID); err != nil {
-					failed = append(failed, fmt.Errorf("revoke %s: %w", u.ID, err))
-				}
-				if k.onUserRevoked != nil {
-					if err := k.onUserRevoked(ctx, u.ID); err != nil {
-						failed = append(failed, fmt.Errorf("revoke %s live state: %w", u.ID, err))
-					}
-				}
-			}
-			if len(users) == 0 || offset+len(users) >= total {
-				break
-			}
-		}
-		return errors.Join(failed...)
+		_, err := k.revokeTenant(ctx, orgID)
+		return err
 	}
 	return nil
 }

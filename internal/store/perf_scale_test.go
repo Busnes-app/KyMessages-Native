@@ -411,7 +411,7 @@ func TestBatchActiveTenantsEnforcesServingRules(t *testing.T) {
 		}
 	}
 	// Clearing pending revocation makes pendingOrg active again.
-	if err := st.Chat().CompleteTenantRevocation(ctx, pendingOrg); err != nil {
+	if err := st.Chat().CompleteTenantRevocation(ctx, pendingOrg, true); err != nil {
 		t.Fatal(err)
 	}
 	gotAfter, err := sqlSt.BatchActiveTenants(ctx, []string{pendingOrg})

@@ -138,6 +138,7 @@ type Client struct {
 	userID      string
 	tenantID    string
 	sessionHash string
+	nativeApp   bool // set by NativeApp
 	callRoomID  string
 	isGuest     bool
 
@@ -248,13 +249,30 @@ func (h *Hub) checkGuest(guestID string) guestVerdict {
 // the guest may rejoin) when the check could not decide, else as a session that ended.
 func (c *Client) closeGuest(v guestVerdict) {
 	if v == guestUndecided {
-		if frame, err := json.Marshal(Event{Type: EventUnavailable}); err == nil {
-			c.tryEnqueue(frame)
-		}
-		c.kick(websocket.StatusTryAgainLater, CloseReasonUnavailable)
+		c.closeUnavailable()
 		return
 	}
 	c.kick(websocket.StatusPolicyViolation, "guest session ended")
+}
+
+// endSession closes the socket of a session that ended, after revokedFrame (EventAuthRevoked)
+// unless it only expired and the client is an app.
+func (c *Client) endSession(revokedFrame []byte, expired bool) {
+	if expired && c.nativeApp {
+		c.kick(websocket.StatusPolicyViolation, "session expired")
+		return
+	}
+	c.tryEnqueue(revokedFrame)
+	c.kick(websocket.StatusPolicyViolation, "session revoked")
+}
+
+// closeUnavailable closes a socket whose session cannot be served for now. Close code 1013
+// carries that; the event queued before it is only a hint (a full queue drops it).
+func (c *Client) closeUnavailable() {
+	if frame, err := json.Marshal(Event{Type: EventUnavailable}); err == nil {
+		c.tryEnqueue(frame)
+	}
+	c.kick(websocket.StatusTryAgainLater, CloseReasonUnavailable)
 }
 
 // SetGuestHistory registers the guest admission floor lookup and the message seq lookup that
@@ -408,6 +426,15 @@ func (h *Hub) RevokeUser(ctx context.Context, userID string) error {
 	})
 }
 
+// PauseUser is RevokeUser for a user whose org stopped serving: every pod closes the user's
+// sockets as unavailable, which is no sign-out, and ends their calls.
+func (h *Hub) PauseUser(ctx context.Context, userID string) error {
+	if userID == "" {
+		return nil
+	}
+	return h.bus.PublishUser(ctx, userID, Event{Type: EventUserPaused, UserID: userID})
+}
+
 // RevokeTenant tells every pod that tenantID lost access, so each drops its guests.
 func (h *Hub) RevokeTenant(ctx context.Context, tenantID string) error {
 	if tenantID == "" {
@@ -431,19 +458,30 @@ type noAnswer struct {
 
 // RevokeSession disconnects the user's WebSockets bound to sessionHash across all pods.
 func (h *Hub) RevokeSession(ctx context.Context, userID, sessionHash string) error {
-	if userID == "" || sessionHash == "" {
+	return h.endSession(ctx, userID, sessionRevoke{Session: sessionHash})
+}
+
+// ExpireSession is RevokeSession for a session that ended without being revoked: see
+// ErrSessionExpired.
+func (h *Hub) ExpireSession(ctx context.Context, userID, sessionHash string) error {
+	return h.endSession(ctx, userID, sessionRevoke{Session: sessionHash, Expired: true})
+}
+
+func (h *Hub) endSession(ctx context.Context, userID string, end sessionRevoke) error {
+	if userID == "" || end.Session == "" {
 		return nil
 	}
 	return h.bus.PublishUser(ctx, userID, Event{
 		Type:   EventAuthRevoked,
 		UserID: userID,
-		Data:   MustMarshalData(sessionRevoke{Session: sessionHash}),
+		Data:   MustMarshalData(end),
 	})
 }
 
 // sessionRevoke narrows an EventAuthRevoked to one session. It travels only on the bus.
 type sessionRevoke struct {
 	Session string `json:"session"`
+	Expired bool   `json:"expired,omitempty"`
 }
 
 // Close terminates all active WebSocket connections on shutdown.
@@ -641,6 +679,21 @@ func (h *Hub) Dispatch(ev Event) {
 		}
 		return
 
+	case EventUserPaused:
+		if ev.UserID == "" {
+			return
+		}
+		if h.userRevoked != nil {
+			go h.userRevoked(ev.UserID) // may call LiveKit; never block the bus
+		}
+		h.mu.RLock()
+		paused := copyClients(h.byUser[ev.UserID])
+		h.mu.RUnlock()
+		for _, c := range paused {
+			c.closeUnavailable()
+		}
+		return
+
 	case EventAuthRevoked:
 		if ev.UserID == "" {
 			return
@@ -669,8 +722,7 @@ func (h *Hub) Dispatch(ev Event) {
 			if only.Session != "" && c.sessionHash != only.Session {
 				continue
 			}
-			c.tryEnqueue(raw)
-			c.kick(websocket.StatusPolicyViolation, "session revoked")
+			c.endSession(raw, only.Expired)
 		}
 		return
 
@@ -1863,7 +1915,7 @@ func (h *Hub) sweepSessions(ctx context.Context) {
 		}
 	}
 
-	var revokedFrame, unavailableFrame []byte
+	var revokedFrame []byte
 	for k, cs := range members {
 		if ctx.Err() != nil {
 			return
@@ -1877,27 +1929,22 @@ func (h *Hub) sweepSessions(ctx context.Context) {
 		vctx, vcancel := context.WithTimeout(ctx, clientWriteTimeout)
 		valid, err := h.sessionValid(vctx, k.userID, k.sessionHash)
 		vcancel()
-		// Access that cannot be decided is refused without a sign-out: the client keeps its
-		// device and reconnects once the server can answer. Close code 1013 carries that; the
-		// event queued before it is only a hint (a full queue drops it).
+		// Access that cannot be decided, or that the org lost for now, is refused without a
+		// sign-out: the client keeps its device and reconnects once the server can serve it.
 		if errors.Is(err, ErrUnavailable) {
-			if unavailableFrame == nil {
-				unavailableFrame, _ = json.Marshal(Event{Type: EventUnavailable})
-			}
 			for _, c := range cs {
-				c.tryEnqueue(unavailableFrame)
-				c.kick(websocket.StatusTryAgainLater, CloseReasonUnavailable)
+				c.closeUnavailable()
 			}
 			continue
 		}
 		// A store outage must not sign everyone out: only a definite answer revokes.
-		if err == nil && !valid {
+		expired := errors.Is(err, ErrSessionExpired)
+		if expired || (err == nil && !valid) {
 			if revokedFrame == nil {
 				revokedFrame, _ = json.Marshal(Event{Type: EventAuthRevoked})
 			}
 			for _, c := range cs {
-				c.tryEnqueue(revokedFrame)
-				c.kick(websocket.StatusPolicyViolation, "session revoked")
+				c.endSession(revokedFrame, expired)
 			}
 		}
 	}
@@ -2143,9 +2190,15 @@ func (h *Hub) resyncAll(ctx context.Context) {
 	wg.Wait()
 }
 
+// ConnOption describes the client behind a member's socket.
+type ConnOption func(*Client)
+
+// NativeApp marks the socket of an app session (store.SessionKindNative).
+func NativeApp(c *Client) { c.nativeApp = true }
+
 // ServeConn registers conn, sends the hello frame, and runs its read/write pumps until closed.
-func (h *Hub) ServeConn(ctx context.Context, conn *websocket.Conn, tenantID, userID, sessionHash string, roomIDs []string) {
-	h.serveClient(ctx, conn, tenantID, userID, sessionHash, false, roomIDs, "")
+func (h *Hub) ServeConn(ctx context.Context, conn *websocket.Conn, tenantID, userID, sessionHash string, roomIDs []string, opts ...ConnOption) {
+	h.serveClient(ctx, conn, tenantID, userID, sessionHash, false, roomIDs, "", opts...)
 }
 
 // ServeGuestConn serves a strictly confined WebSocket for an external meeting guest.
@@ -2155,8 +2208,8 @@ func (h *Hub) ServeGuestConn(ctx context.Context, conn *websocket.Conn, tenantID
 }
 
 // ServeRoomCallConn is a member's room-affine signaling socket; chat stays on ServeConn.
-func (h *Hub) ServeRoomCallConn(ctx context.Context, conn *websocket.Conn, tenantID, userID, sessionHash, roomID string) {
-	h.serveClient(ctx, conn, tenantID, userID, sessionHash, false, []string{roomID}, roomID)
+func (h *Hub) ServeRoomCallConn(ctx context.Context, conn *websocket.Conn, tenantID, userID, sessionHash, roomID string, opts ...ConnOption) {
+	h.serveClient(ctx, conn, tenantID, userID, sessionHash, false, []string{roomID}, roomID, opts...)
 }
 
 // ServeGuestRoomCallConn requires an already-admitted guest of this exact room.
@@ -2164,7 +2217,7 @@ func (h *Hub) ServeGuestRoomCallConn(ctx context.Context, conn *websocket.Conn, 
 	h.serveClient(ctx, conn, tenantID, guestID, "", true, []string{roomID}, roomID)
 }
 
-func (h *Hub) serveClient(ctx context.Context, conn *websocket.Conn, tenantID, userID, sessionHash string, isGuest bool, roomIDs []string, callRoomID string) {
+func (h *Hub) serveClient(ctx context.Context, conn *websocket.Conn, tenantID, userID, sessionHash string, isGuest bool, roomIDs []string, callRoomID string, opts ...ConnOption) {
 	conn.SetReadLimit(clientMaxReadBytes)
 
 	c := &Client{
@@ -2181,6 +2234,9 @@ func (h *Hub) serveClient(ctx context.Context, conn *websocket.Conn, tenantID, u
 		stop:        make(chan struct{}),
 		closeCode:   websocket.StatusNormalClosure,
 		lastTyping:  make(map[string]time.Time),
+	}
+	for _, opt := range opts {
+		opt(c)
 	}
 	c.lastRoomSyncAt.Store(time.Now().UnixNano())
 
@@ -2579,7 +2635,7 @@ func (h *Hub) dispatchRoomCall(parent context.Context, ev Event, sessionHash str
 					sessionOK, sessionErr = h.sessionValid(ctx, c.userID, c.sessionHash)
 					sessionChecked = true
 				}
-				if sessionErr != nil {
+				if sessionErr != nil && !errors.Is(sessionErr, ErrSessionExpired) {
 					continue
 				}
 				if !sessionOK {

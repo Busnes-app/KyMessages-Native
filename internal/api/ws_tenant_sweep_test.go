@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -21,10 +22,10 @@ import (
 // TestChatSweepSessionsClosesSocketsForSuspendedAndPendingRevocationOrgs verifies end-to-end
 // that the batched WebSocket session sweep (chatBatchSessionCheck -> BatchValidateActiveSessions +
 // batchTenantsActive) enforces the exact same tenant-serving rules as chatSessionCheck:
-//   - Org A suspended -> receives auth.revoked and closes with 1008 Policy Violation.
-//   - Org B pending revocation (even with tenants.status=active and active directory) -> auth.revoked + 1008.
-//   - Org D directory not ready (disabled) -> auth.revoked + 1008.
-//   - Org E cell no longer in served_cells -> auth.revoked + 1008.
+//   - Org A suspended -> closes with 1013 "unavailable", never auth.revoked (the session stays).
+//   - Org B pending revocation (even with tenants.status=active and active directory) -> the same.
+//   - Org D directory not ready (disabled) -> the same.
+//   - Org E cell no longer in served_cells -> the same.
 //   - Org C active and serving -> confirmed by batch sweep, stays open and healthy.
 func TestChatSweepSessionsClosesSocketsForSuspendedAndPendingRevocationOrgs(t *testing.T) {
 	t.Parallel()
@@ -256,7 +257,7 @@ func TestChatSweepSessionsClosesSocketsForSuspendedAndPendingRevocationOrgs(t *t
 	// 4. Run live sweepSessions through the Hub (exercising chatBatchSessionCheck + fallback).
 	srv.chatHub.SweepSessionsForTest(ctx)
 
-	assertRevokedAndClosed1008 := func(label string, c *orgClient) {
+	assertPausedAndClosed1013 := func(label string, c *orgClient) {
 		t.Helper()
 		deadline := time.After(3 * time.Second)
 		var sawAuthRevoked bool
@@ -279,11 +280,12 @@ func TestChatSweepSessionsClosesSocketsForSuspendedAndPendingRevocationOrgs(t *t
 					}
 				}
 			drained:
-				if !sawAuthRevoked {
-					t.Fatalf("%s (%s): closed without receiving auth.revoked frame (err=%v)", label, c.orgID, err)
+				if sawAuthRevoked {
+					t.Fatalf("%s (%s): auth.revoked sent to a kept session (err=%v)", label, c.orgID, err)
 				}
-				if got := websocket.CloseStatus(err); got != websocket.StatusPolicyViolation {
-					t.Fatalf("%s (%s): close status = %v, want %v (1008 Policy Violation); err=%v", label, c.orgID, got, websocket.StatusPolicyViolation, err)
+				var ce websocket.CloseError
+				if !errors.As(err, &ce) || ce.Code != websocket.StatusTryAgainLater || ce.Reason != chat.CloseReasonUnavailable {
+					t.Fatalf("%s (%s): closed with %v, want 1013 %q", label, c.orgID, err, chat.CloseReasonUnavailable)
 				}
 				return
 			case <-deadline:
@@ -292,10 +294,10 @@ func TestChatSweepSessionsClosesSocketsForSuspendedAndPendingRevocationOrgs(t *t
 		}
 	}
 
-	assertRevokedAndClosed1008("orgA suspended", &cA)
-	assertRevokedAndClosed1008("orgB pending-revocation", &cB)
-	assertRevokedAndClosed1008("orgD directory-not-ready", &cD)
-	assertRevokedAndClosed1008("orgE unserved-cell", &cE)
+	assertPausedAndClosed1013("orgA suspended", &cA)
+	assertPausedAndClosed1013("orgB pending-revocation", &cB)
+	assertPausedAndClosed1013("orgD directory-not-ready", &cD)
+	assertPausedAndClosed1013("orgE unserved-cell", &cE)
 
 	// 5. Org C's socket MUST remain open and healthy after the sweep.
 	pctx, pcancel := context.WithTimeout(ctx, 2*time.Second)

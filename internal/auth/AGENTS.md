@@ -18,7 +18,7 @@ Owns session issuance and verification, TOTP token generation/validation, recove
 - `GenerateTOTPSecret`, `GenerateTOTPURL` and `GenerateRecoveryCodes` back the console's TOTP enrolment (`internal/api` `totp_handlers.go`).
 - Session authentication rejects inactive accounts and deletes their presented session.
 - With `SetOrgCheck` (multi mode only), a session or bot token whose user's org is not active
-  fails with `ErrOrgInactive`; the session is kept (tenancy sync revokes it). A lookup error
+  fails with `ErrOrgInactive`; the session is kept (it works again once the org is active; only a deleted org's sessions are revoked). A lookup error
   refuses with that error, never with `ErrOrgInactive`. The check must answer as `GetTenant`
   does (row found, effective status active, directory ready): a session request uses the
   answer its own statement read in its place (`RequestChecks.OrgServing`, a missing row never

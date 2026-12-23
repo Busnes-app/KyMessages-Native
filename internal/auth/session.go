@@ -314,6 +314,20 @@ type installerConfigChecker interface {
 
 // AuthenticateRequest extracts the session token from cookie or Authorization header and returns the user.
 func (sm *SessionManager) AuthenticateRequest(r *http.Request) (*store.User, *store.Session, error) {
+	user, sess, err := sm.authenticate(r)
+	if err != nil {
+		return nil, nil, err
+	}
+	return user, sess, nil
+}
+
+// AuthenticateSignOut is AuthenticateRequest for a sign-out: with ErrOrgInactive it also returns
+// the user and the session, which are valid and must end as completely as any other.
+func (sm *SessionManager) AuthenticateSignOut(r *http.Request) (*store.User, *store.Session, error) {
+	return sm.authenticate(r)
+}
+
+func (sm *SessionManager) authenticate(r *http.Request) (*store.User, *store.Session, error) {
 	var rawToken string
 	fromBearer := false
 
@@ -398,8 +412,12 @@ func (sm *SessionManager) AuthenticateRequest(r *http.Request) (*store.User, *st
 		}
 	}
 
-	// The session is kept: tenancy sync revokes it, and a lookup error must not sign anyone out.
+	// The session is kept: it works again once the org is active, and a lookup error must not
+	// sign anyone out.
 	if err := sm.orgRefusalWith(r.Context(), user, checks); err != nil {
+		if errors.Is(err, ErrOrgInactive) {
+			return user, sess, err // only AuthenticateSignOut passes them on
+		}
 		return nil, nil, err
 	}
 

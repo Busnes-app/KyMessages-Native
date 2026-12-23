@@ -5,13 +5,18 @@ import (
 	"errors"
 )
 
-// ErrUnavailable from a session check means the server cannot decide right now whether the
-// session may be served (multi mode: the org directory is out of date). The sweep closes the
-// socket with EventUnavailable, never EventAuthRevoked.
+// ErrUnavailable from a session check means the session cannot be served right now but is not
+// revoked (multi mode: the org directory is out of date, or the user's org stopped serving). The
+// sweep closes the socket with EventUnavailable, never EventAuthRevoked.
 var ErrUnavailable = errors.New("chat: service temporarily unavailable")
 
+// ErrSessionExpired from a session check means the session has ended, but nobody revoked it. An
+// app's socket is then closed without EventAuthRevoked, on which apps delete their local data:
+// the refused reconnect tells it 401 session_expired. A browser is told as before.
+var ErrSessionExpired = errors.New("chat: session expired")
+
 // CloseReasonUnavailable is the close reason sent with StatusTryAgainLater, and only then,
-// when the server cannot decide whether the session may be served. Clients read only this
+// when the session cannot be served for now but is not revoked. Clients read only this
 // reason (or EventUnavailable) as "temporarily unavailable": 1013 also closes overloaded and
 // slow sockets, which reconnect and keep their calls.
 const CloseReasonUnavailable = "unavailable"
@@ -30,12 +35,14 @@ const (
 	EventTyping        = "typing"
 	EventReadSync      = "read.sync"
 	EventAuthRevoked   = "auth.revoked"
-	// EventUnavailable precedes a close (StatusTryAgainLater) when the server cannot decide
-	// whether the session may still be served. It is no sign-out: the client keeps its session
-	// and device and reconnects.
+	// EventUnavailable precedes a close (StatusTryAgainLater) when the session cannot be served
+	// for now. It is no sign-out: the client keeps its session and device and reconnects.
 	EventUnavailable = "unavailable"
 	// EventToDevice tells a user's sockets that end-to-end encryption mail is waiting.
 	EventToDevice = "to_device"
+	// EventUserPaused travels only on the bus: every pod closes that user's sockets as unavailable
+	// and ends their calls. Their sessions stay.
+	EventUserPaused = "user.paused"
 	// EventTenantRevoked travels only on the bus: every pod drops that tenant's guests.
 	EventTenantRevoked = "tenant.revoked"
 	// EventCallNoAnswer travels only on the bus: the room's call owner re-sends call.state.

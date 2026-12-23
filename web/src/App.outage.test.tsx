@@ -55,10 +55,11 @@ it('waits out a 503 from /api/auth/me without signing out or dropping the keyrin
 });
 
 // Only an explicit authenticated:false is a sign-out. A 200 of another shape, or no answer at all
-// (the network failed), is treated like a 503: the key stays and the app asks again.
+// (the network failed), or a 403 (the organization is suspended, the session stays) is treated like a 503: the key stays and the app asks again.
 it.each([
   ['a 200 without authenticated', () => json({ ok: true })],
   ['a network failure', () => { throw new TypeError('Failed to fetch'); }],
+  ['a 403 for an organization that is not active', () => json({ error: 'Organization is suspended or inactive', code: 'org_not_active' }, 403)],
 ])('treats %s from /api/auth/me as unavailable', async (_, me) => {
   vi.spyOn(Math, 'random').mockReturnValue(0);
   const calls: string[] = [];

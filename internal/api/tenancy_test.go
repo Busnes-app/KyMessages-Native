@@ -624,7 +624,7 @@ func TestMultiTenantDirectoryWebhookAndOrgLifecycle(t *testing.T) {
 		t.Fatalf("guest hello: %v", err)
 	}
 
-	// 5. org.suspended revokes sessions and blocks API and guest link for org-alpha.
+	// 5. org.suspended blocks API and guest link for org-alpha; the session stays.
 	suspendBody := []byte(`{"org_id":"00000000-0000-4000-8000-00000000000a","revision":1}`)
 	if rec := postSync("org.suspended", suspendBody); rec.Code != http.StatusOK {
 		t.Fatalf("org.suspended = %d: %s", rec.Code, rec.Body.String())
@@ -638,9 +638,9 @@ func TestMultiTenantDirectoryWebhookAndOrgLifecycle(t *testing.T) {
 		}
 	}
 
-	// Eva's old session was revoked (401), and no new one can be issued while the org is suspended.
-	if rec := doBearerJSON(t, srv, http.MethodGet, "/api/v1/rooms", evaTok, nil, nil); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("revoked session after org.suspended = %d, want 401", rec.Code)
+	// Eva's session is refused, and no new one can be issued while the org is suspended.
+	if rec := doBearerJSON(t, srv, http.MethodGet, "/api/v1/rooms", evaTok, nil, nil); requestAnswer(rec) != "403 org_not_active" {
+		t.Fatalf("session after org.suspended = %s, want 403 org_not_active", requestAnswer(rec))
 	}
 	evaTok2 := "tok_eva2_" + uuid.NewString()
 	mint := func() error {
@@ -842,8 +842,8 @@ func TestMultiTenantOrgResumed(t *testing.T) {
 		return tenant.Status
 	}
 	post("org.suspended", `{"org_id":"`+org+`","revision":1}`)
-	if rec := doBearerJSON(t, srv, http.MethodGet, "/api/v1/rooms", tok, nil, nil); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("rooms while suspended = %d, want 401 (sessions revoked)", rec.Code)
+	if rec := doBearerJSON(t, srv, http.MethodGet, "/api/v1/rooms", tok, nil, nil); requestAnswer(rec) != "403 org_not_active" {
+		t.Fatalf("rooms while suspended = %s, want 403 org_not_active", requestAnswer(rec))
 	}
 	post("org.resumed", `{"org_id":"`+org+`","revision":1}`)
 	if status() != store.TenantStatusSuspended {
@@ -863,7 +863,13 @@ func TestMultiTenantOrgResumed(t *testing.T) {
 	if status() != store.TenantStatusActive {
 		t.Fatalf("legacy org.unsuspended left status %q, want active", status())
 	}
+	if rec := doBearerJSON(t, srv, http.MethodGet, "/api/v1/rooms", tok, nil, nil); rec.Code != http.StatusOK {
+		t.Fatalf("the same session after the resume = %s, want 200", requestAnswer(rec))
+	}
 	post("org.deleted", `{"org_id":"`+org+`","revision":5}`)
+	if rec := doBearerJSON(t, srv, http.MethodGet, "/api/v1/rooms", tok, nil, nil); requestAnswer(rec) != "401 session_revoked" {
+		t.Fatalf("session of a deleted org = %s, want 401 session_revoked", requestAnswer(rec))
+	}
 	post("org.resumed", `{"org_id":"`+org+`","revision":6}`)
 	if status() != store.TenantStatusDeleted {
 		t.Fatalf("org.resumed after deletion = %q, want deleted", status())

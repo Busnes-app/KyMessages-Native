@@ -66,7 +66,7 @@ func TestTenantDirectoryAdmissionAndOrdering(t *testing.T) {
 	if err := st.Sessions().DeleteUserSessions(ctx, u.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Chat().CompleteTenantRevocation(ctx, org); err != nil {
+	if err := st.Chat().CompleteTenantRevocation(ctx, org, true); err != nil {
 		t.Fatal(err)
 	}
 	if err := issue("recovered"); err != nil {

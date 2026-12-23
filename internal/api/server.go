@@ -76,6 +76,10 @@ type Server struct {
 	sessions         *auth.SessionManager
 	pairing          *devices.PairingService
 	kyidentity       *sso.KyIdentityClient
+	orgStatus        joinedRead     // KyIdentity's org list, read for logouts (refreshOrgStatus)
+	logoutVerifies   chan struct{}  // slots for checkLogout
+	logoutFails      attemptLimiter // invalid logout tokens by address, never shared (checkLogout)
+	logoutKeysEvery  time.Duration  // logoutKeysInterval, set by tests
 	directoryChanged func()
 	scim             *scim.Server
 	chatHub          *chat.Hub
@@ -435,7 +439,12 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		// report success.
 		return errors.Join(callMgr.RemoveUser(ctx, userID), chatHub.RevokeUser(ctx, userID), s.revokeAgentsForOwner(ctx, userID))
 	}
+	s.logoutVerifies = make(chan struct{}, logoutVerifySlots)
+	s.logoutKeysEvery = logoutKeysInterval
 	kyidentity.OnUserRevoked(revokeUser)
+	kyidentity.OnUserPaused(func(ctx context.Context, userID string) error {
+		return errors.Join(callMgr.RemoveUser(ctx, userID), chatHub.PauseUser(ctx, userID), s.revokeAgentsForOwner(ctx, userID))
+	})
 	kyidentity.OnUserErased(func(ctx context.Context, user *store.User) error {
 		return s.eraseUser(ctx, user, revokeUser)
 	})
@@ -900,7 +909,7 @@ func (s *Server) admin(h http.HandlerFunc, fresh bool) http.HandlerFunc {
 				return
 			}
 			if !active {
-				s.writeError(w, http.StatusForbidden, "Organization is suspended or inactive")
+				s.writeOrgInactive(w)
 				return
 			}
 		}
@@ -922,6 +931,12 @@ func (s *Server) writeStepUp(w http.ResponseWriter, user *store.User) {
 	s.writeJSON(w, http.StatusForbidden, body)
 }
 
+// writeOrgInactive refuses an account whose org is not serving. The code tells clients to keep the
+// session and their local data: the same session works again once the org is active.
+func (s *Server) writeOrgInactive(w http.ResponseWriter) {
+	s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "Organization is suspended or inactive", "code": "org_not_active"})
+}
+
 // writeAuthError is the refusal for a failed AuthenticateRequest. Clients act on these answers:
 // the apps delete local data (encryption keys, decrypted stores) on 401 session_revoked, and the
 // hosted Android app drops its cached key on any other 401. So session_revoked is sent only for a
@@ -932,7 +947,7 @@ func (s *Server) writeAuthError(w http.ResponseWriter, err error) {
 	case errors.Is(err, auth.ErrPasswordChangeRequired):
 		s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "Change your password before continuing", "code": "password_change_required"})
 	case errors.Is(err, auth.ErrOrgInactive):
-		s.writeError(w, http.StatusForbidden, "Organization is suspended or inactive")
+		s.writeOrgInactive(w)
 	case errors.Is(err, store.ErrSessionRevoked):
 		s.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Session revoked", "code": "session_revoked"})
 	case errors.Is(err, store.ErrSessionExpired):

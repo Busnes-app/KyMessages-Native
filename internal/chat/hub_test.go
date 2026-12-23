@@ -375,6 +375,76 @@ func TestHubSessionCheckClosesRevokedSocket(t *testing.T) {
 	}
 }
 
+// A session that only expired is not a sign-out for an app, which deletes its data on
+// auth.revoked: its socket just closes, whether another pod or the sweep finds out. A browser is
+// told auth.revoked, and so is an app whose session was revoked.
+func TestHubExpiredSessionClosesAnAppWithoutAuthRevoked(t *testing.T) {
+	t.Parallel()
+	hub := NewHub(NewMemoryBus())
+	defer hub.Close()
+	hub.pingInterval = 20 * time.Millisecond
+	var expired sync.Map
+	hub.SetSessionCheck(func(_ context.Context, _, sessionHash string) (bool, error) {
+		if _, gone := expired.Load(sessionHash); gone {
+			return false, ErrSessionExpired
+		}
+		return true, nil
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		session := r.URL.Query().Get("s")
+		var opts []ConnOption
+		if strings.HasPrefix(session, "app") {
+			opts = append(opts, NativeApp)
+		}
+		if strings.HasSuffix(session, "call") {
+			hub.ServeRoomCallConn(r.Context(), conn, "default", "alice", session, "room", opts...)
+			return
+		}
+		hub.ServeConn(r.Context(), conn, "default", "alice", session, nil, opts...)
+	}))
+	defer srv.Close()
+	ctx := context.Background()
+	event := func(session string) error { return hub.ExpireSession(ctx, "alice", session) }
+	sweep := func(session string) error { expired.Store(session, true); return nil }
+	revoke := func(session string) error { return hub.RevokeSession(ctx, "alice", session) }
+	for _, c := range []struct {
+		session string
+		end     func(string) error
+		told    bool
+	}{
+		{"app-event", event, false}, {"app-event-call", event, false}, {"app-sweep", sweep, false},
+		{"web-event", event, true}, {"web-sweep", sweep, true}, {"app-revoked", revoke, true},
+	} {
+		ws := dialTestWS(t, "ws"+strings.TrimPrefix(srv.URL, "http")+"?s="+c.session)
+		if ev := readEvent(t, ws); ev.Type != EventHello {
+			t.Fatalf("%s: first frame = %+v, want hello", c.session, ev)
+		}
+		if err := c.end(c.session); err != nil {
+			t.Fatal(err)
+		}
+		told := false
+		for {
+			rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			_, raw, err := ws.Read(rctx)
+			cancel()
+			if err != nil {
+				if websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
+					t.Fatalf("%s: %v, want close 1008", c.session, err)
+				}
+				break
+			}
+			told = told || strings.Contains(string(raw), EventAuthRevoked)
+		}
+		if told != c.told {
+			t.Errorf("%s: told auth.revoked = %v, want %v", c.session, told, c.told)
+		}
+	}
+}
+
 // podBus stands in for Postgres LISTEN/NOTIFY: every publish reaches every pod's hub.
 type podBus struct{ pods []*Hub }
 
