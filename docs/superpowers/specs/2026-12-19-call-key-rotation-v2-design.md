@@ -751,6 +751,9 @@ Frames sent between *S* and *I_r* − *m_r* fail, whichever order those two come
   - P2P receivers already ask for a keyframe at the first frame that opens after a drop, and at
     most once a second while frames do not open (`frameWorker.ts:31-45`).
   - The ack-driven keyframes in §1.4 add a worker message (`{op:"keyframe"}`) on top of these.
+- **Chromium, both frame paths:** its transformer has no `generateKeyFrame()`. The page asks each
+  video sender with `setParameters(p, {encodingOptions: [{keyFrame: true}]})`, at the same moments.
+  Without a request Chromium's receivers ask only after 3 s without a decodable frame.
 - **livekit-client SFU:** no public call. Rely on the receivers' PLI.
 - **Android:** no public sender call in livekit-android. Rely on PLI.
 

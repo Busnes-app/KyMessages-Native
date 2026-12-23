@@ -698,6 +698,46 @@ describe('CallFrames', () => {
     }
   });
 
+  // Chromium has no generateKeyFrame in the worker, and none at all for encoded streams: without
+  // this every picture stands still for 3 s after a key change.
+  it.each(['worker', 'encoded streams'])('asks video senders for a key frame with a new send key and when told to (%s)', async (path) => {
+    vi.stubGlobal('RTCRtpReceiver', class {});
+    if (path === 'worker') {
+      vi.stubGlobal('RTCRtpScriptTransform', class {});
+      vi.stubGlobal('Worker', class { postMessage() {} terminate() {} });
+    } else {
+      vi.stubGlobal('RTCRtpSender', class { createEncodedStreams() {} });
+    }
+    try {
+      const asked: string[] = [];
+      const end = (name: string) => ({
+        track: { kind: name, readyState: 'live' },
+        createEncodedStreams: () => ({ readable: new ReadableStream(), writable: new WritableStream() }),
+        getParameters: () => ({ encodings: [{}, {}] }),
+        setParameters: (_: unknown, o: unknown) => {
+          asked.push(`${name} ${JSON.stringify(o)}`);
+          return Promise.reject(new Error('not now')); // never the call's problem
+        },
+      });
+      const pc = {
+        connectionState: 'connected',
+        getTransceivers: () => ['audio', 'video'].map((kind) => ({ direction: 'sendrecv', sender: end(kind), receiver: end(kind) })),
+      };
+      const frames = new CallFrames();
+      frames.guard(pc as unknown as RTCPeerConnection, 'p_bob');
+      const video = 'video {"encodingOptions":[{"keyFrame":true},{"keyFrame":true}]}';
+      await frames.setSendKey(1, new Uint8Array(32).fill(1));
+      expect(asked).toEqual([video]);
+      frames.keyframe();
+      expect(asked).toEqual([video, video]);
+      frames.forget(pc as unknown as RTCPeerConnection);
+      frames.keyframe();
+      expect(asked).toHaveLength(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   // M10 (Daybreak DB-L1): two join rotations whose derivations finish out of order install the
   // later key, never the older one.
   it('installs the later of two keys whose derivations finish out of order', async () => {

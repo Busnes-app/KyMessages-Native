@@ -168,8 +168,10 @@ export class CallFrames implements KeySink {
     this.post(m);
   }
 
-  setSendKey(index: number, raw: Uint8Array): Promise<void> {
-    return this.install('', raw, (key) => ({ op: 'send', index, key }));
+  /** Asks for a key frame too: peers that already have the key go on with it at once. */
+  async setSendKey(index: number, raw: Uint8Array): Promise<void> {
+    await this.install('', raw, (key) => ({ op: 'send', index, key }));
+    this.askKeyFrames();
   }
 
   /** Nothing is sent until the next setSendKey. */
@@ -185,9 +187,21 @@ export class CallFrames implements KeySink {
     this.cut(peer, { op: 'drop', peer });
   }
 
-  /** The worker asks its video senders for a key frame; encoded streams have no way to. */
+  /** Asks every video sender for a key frame: in the worker, and here as Chromium takes it. */
   keyframe(): void {
     if (this.worker) this.worker.postMessage({ op: 'keyframe' } satisfies WorkerMessage);
+    this.askKeyFrames();
+  }
+
+  // Chromium's worker transformer has no generateKeyFrame, and encoded streams have no worker: its
+  // senders take the request with their parameters. Other browsers ignore the option.
+  private askKeyFrames(): void {
+    for (const { video } of this.links.values()) {
+      const p = video?.getParameters?.();
+      if (!video || !p?.encodings?.length) continue;
+      const set = video.setParameters as (p: RTCRtpSendParameters, o: { encodingOptions: { keyFrame: boolean }[] }) => Promise<void>;
+      void set.call(video, p, { encodingOptions: p.encodings.map(() => ({ keyFrame: true })) }).catch(() => undefined);
+    }
   }
 
   /** Once: the frames can no longer be encrypted, so the call ends (not after close()). */
@@ -312,7 +326,7 @@ export class CallFrames implements KeySink {
       const retired = (dir: 'send' | 'recv') => () =>
         pc.connectionState === 'closed' || !t.direction.includes(dir) ||
         (t.currentDirection != null && !t.currentDirection.includes(dir)) || track(dir)?.readyState !== 'live';
-      this.attach(t.sender, { side: 'send', peer, kind }, { pc, carries: carries('send'), retired: retired('send') });
+      this.attach(t.sender, { side: 'send', peer, kind }, { pc, carries: carries('send'), retired: retired('send'), video: kind === 'video' ? t.sender : undefined });
       this.attach(t.receiver, { side: 'recv', peer, kind }, { pc, carries: carries('recv'), retired: retired('recv') });
     }
   }
@@ -370,6 +384,8 @@ interface FrameLink {
   pc: RTCPeerConnection;
   carries: () => boolean;
   retired: () => boolean;
+  /** A video sender, to ask for key frames. */
+  video?: RTCRtpSender;
 }
 
 /** A receive key that did not reach every sink in time (installTimeout). */

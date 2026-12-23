@@ -382,7 +382,8 @@ test.describe('end-to-end encrypted calls', () => {
                   probe.videos.set(id, { t: v.currentTime, at: now });
                   continue;
                 }
-                if (v.currentTime > was.t) Object.assign(was, { t: v.currentTime, at: now });
+                // A new tile's clock can start high and jump back: any change is a new frame.
+                if (v.currentTime !== was.t) Object.assign(was, { t: v.currentTime, at: now });
                 probe.longest = Math.max(probe.longest, now - was.at);
               }
               for (const id of [...probe.videos.keys()]) if (!seen.has(id)) probe.videos.delete(id);
