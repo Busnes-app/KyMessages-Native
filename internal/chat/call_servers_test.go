@@ -156,6 +156,11 @@ func TestSwitchToTheOtherCallServer(t *testing.T) {
 	}
 
 	c.command(store.CallServerCommand{Op: "prepare", Server: "b", Fenced: "a", From: 3})
+	// Also a room that is written down only now, by a replica that opened it before the fence.
+	late := store.CallSession{ID: "gone", TenantID: routedOrg, RoomID: c.room, LiveKitRoom: "late", SFUServer: "a", SFUGeneration: 2}
+	if stale, err := c.st.Chat().RetireStaleCallMedia(ctx, &late, store.CallSeat{}); err != nil || !stale {
+		t.Fatal(stale, err)
+	}
 	if err := m.DrainCleanup(ctx, routedOrg, ""); err != nil {
 		t.Errorf("the old server is fenced: %v", err)
 	}
@@ -338,5 +343,32 @@ func TestSilentCallServerIsAskedOnce(t *testing.T) {
 	left, err := c.st.Chat().PendingCallEvictions(ctx, routedOrg, "", 9)
 	if err != nil || len(left) != 3 || c.a.live("a1") || c.a.live("a2") || c.a.live("a3") {
 		t.Errorf("left: %+v %v", left, err)
+	}
+}
+
+// While no call server takes people, a direct call keeps its limit, can't move to a server and
+// goes on as it is.
+func TestDirectCallWhileTheCallServerIsClosed(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	l := newLimitedCall(t, nil)
+	c := &callCell{T: t, st: l.st, a: newFakeLiveKit(t), b: newFakeLiveKit(t)}
+	c.serve(l.CallManager)
+	c.command(store.CallServerCommand{Op: "prepare", Server: "a"})
+	l.mustJoin(true, 0, 1, 2, 3)
+	l.mustBeFull(4, true)
+	call := l.GetState(l.room)
+	if st, err := l.ForceEscalate(ctx, l.room, l.people[0].UserID, "ice_failed"); !errors.Is(err, ErrSFUUnavailable) {
+		t.Errorf("moved to a closed server: %+v %v", st, err)
+	}
+	if st := l.GetState(l.room); st.Mode != store.CallModeP2PMesh || st.Epoch != call.Epoch || len(st.Peers) != 4 {
+		t.Errorf("after it: %+v, before: %+v", st, call)
+	}
+	c.open("a", 1)
+	j, err := l.join(4, true)
+	c.on("a", j, err)
+	l.ReconcileTenants(ctx) // nothing to end on the open server
+	if st := l.GetState(l.room); st == nil || len(st.Peers) != 5 {
+		t.Errorf("the call on the open server: %+v", st)
 	}
 }
