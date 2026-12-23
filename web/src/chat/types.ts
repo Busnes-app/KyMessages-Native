@@ -210,6 +210,9 @@ export interface CallJoinResponse {
   livekit_token?: string;
   livekit_room?: string;
   peers: CallPeer[];
+  sfu_available?: boolean;
+  /** Hosted: how many people a direct call takes once anyone has a camera or screen on. */
+  direct_max_video?: number;
 }
 
 export interface CallMigratePayload {
@@ -565,6 +568,8 @@ export function parseCallJoinResponse(v: unknown): CallJoinResponse {
     livekit_token: opt(o.livekit_token, (s) => str(s, 4096)),
     livekit_room: opt(o.livekit_room, (s) => str(s, 256)),
     peers: opt(o.peers, (list) => arr(list).map(parseCallPeer)) ?? [],
+    sfu_available: opt(o.sfu_available, bool),
+    direct_max_video: opt(o.direct_max_video, count),
   };
 }
 

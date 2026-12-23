@@ -133,6 +133,8 @@ export const LINK_GRACE_MS = 5_000;
 const LINK_USUAL_MS = 4_000;
 export const CALL_BLOCKED = 'The call could not connect. The network of one of you blocks direct calls. Try mobile data or another network, or write a message.';
 
+export const videoFullText = (max: number) => `Video works with up to ${max} people. Continue with voice, or make the group smaller.`;
+
 function peerKey(peer: CallPeer): string {
   return peer.peer_id || peer.user_id;
 }
@@ -151,6 +153,9 @@ export class HybridCallController {
   private migrating = false;
   private migrationReason = '';
   private notice = '';
+  /** Hosted: how many people a direct call takes with video; 0 means no limit. */
+  private directMaxVideo = 0;
+  private relayAvailable = false;
   private startedAt = Date.now();
 
   private audioEnabled = true;
@@ -324,6 +329,7 @@ export class HybridCallController {
         if (sameP2PSeat) await this.resendUnansweredOffers(response.peers);
       }
       this.notice = '';
+      if (this.videoRefused(response, this.videoEnabled || this.screenShareEnabled)) await this.stopVideo();
     } catch {
       this.lost();
     } finally {
@@ -395,10 +401,15 @@ export class HybridCallController {
     this.protectIp = initialMedia.protectIp && joinResp.mode === 'sfu_livekit';
     this.protectIpPending = initialMedia.protectIp && joinResp.mode !== 'sfu_livekit';
     this.startedAt = Date.now();
+    this.directMaxVideo = joinResp.direct_max_video ?? 0;
+    this.relayAvailable = joinResp.sfu_available ?? false;
+    const refused = this.videoRefused(joinResp, initialMedia.video);
+    if (refused) this.videoEnabled = false;
 
     this.syncPeersMeta(joinResp.peers);
-    await this.acquireLocalMedia(initialMedia.audio, initialMedia.video);
+    await this.acquireLocalMedia(initialMedia.audio, this.videoEnabled);
     if (this.disposed) return;
+    if (refused) this.notice = videoFullText(this.directMaxVideo);
     this.mediaReady = true;
     this.emit();
 
@@ -617,6 +628,10 @@ export class HybridCallController {
 
   private async applyMigration(mig: CallMigratePayload): Promise<void> {
     if (this.disposed || mig.room_id !== this.roomId || (this.roomSocket && (mig.call_id !== this.callId || (mig.epoch !== undefined && mig.epoch < this.epoch)))) return;
+    if (mig.reason === 'video_limit') {
+      await this.stopVideo();
+      return;
+    }
     if (mig.ice_servers && mig.ice_servers.length > 0) {
       this.iceServers = mig.ice_servers;
     }
@@ -738,9 +753,36 @@ export class HybridCallController {
     this.emit();
   }
 
+  /** The server also counts who lost the connection and may come back, so it can still refuse. */
+  private videoFull(): boolean {
+    if (this.mode !== 'p2p_mesh' || this.directMaxVideo === 0) return false;
+    const others = [...this.peersMeta.values()].filter((p) => !this.isSelfPeer(p));
+    // Members alone move to the call server instead.
+    if (this.relayAvailable && !this.opts.isGuest && !others.some((p) => p.is_guest)) return false;
+    return others.length + 1 > this.directMaxVideo;
+  }
+
+  /** The server seated us without the camera or screen we asked for. */
+  private videoRefused(response: CallJoinResponse, asked: boolean): boolean {
+    const seat = response.peers.find((p) => p.peer_id === response.peer_id);
+    return asked && this.directMaxVideo > 0 && !!seat && !seat.video && !seat.screen_share;
+  }
+
+  private async stopVideo(): Promise<void> {
+    if (this.videoEnabled) await this.toggleVideo();
+    this.stopScreenShare();
+    this.notice = videoFullText(this.directMaxVideo);
+    this.emit();
+  }
+
   async toggleVideo(): Promise<void> {
     if (this.disposed) return;
     const next = !this.videoEnabled;
+    if (next && this.videoFull()) {
+      this.notice = videoFullText(this.directMaxVideo);
+      this.emit();
+      return;
+    }
     if (next) {
       const track = await this.enableCameraTrack();
       if (this.disposed) return;
@@ -775,6 +817,11 @@ export class HybridCallController {
     if (this.disposed) return;
     if (this.screenShareEnabled) {
       this.stopScreenShare();
+      return;
+    }
+    if (this.videoFull()) {
+      this.notice = videoFullText(this.directMaxVideo);
+      this.emit();
       return;
     }
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getDisplayMedia) {

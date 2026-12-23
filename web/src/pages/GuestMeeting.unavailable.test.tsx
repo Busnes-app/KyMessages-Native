@@ -21,15 +21,17 @@ const joinAnswer = { call_id: 'c1', room_id: 'rm_meet', peer_id: 'p-guest', mode
 let holdJoin = false;
 let answerJoin: ((r: Response) => void) | null = null;
 let leaves = 0;
+let lastLeave: unknown = null;
 
 beforeEach(() => {
   FakeWebSocket.instances = [];
   holdJoin = false;
   answerJoin = null;
   leaves = 0;
+  lastLeave = null;
   vi.stubGlobal('WebSocket', FakeWebSocket);
   Element.prototype.scrollIntoView = () => {}; // jsdom has none
-  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url === '/api/meet/tok_1') {
       return json({ meeting_title: 'Design sync', closed: false, in_window: true, pow_required: false, sfu_available: false,
@@ -45,6 +47,7 @@ beforeEach(() => {
     }
     if (url === '/api/meet/tok_1/call/leave') {
       leaves++;
+      lastLeave = JSON.parse(String(init?.body));
       return json({ code: 'tenancy_stale' }, 503);
     }
     return json({ error: 'not found' }, 404);
@@ -98,6 +101,7 @@ it.each([CALL_LOST, CALL_BLOCKED])('says that a guest call was lost and joins it
   await waitFor(() => expect(start).toHaveBeenCalledTimes(2));
   expect(start.mock.lastCall![1]).toMatchObject({ video: true });
   expect(screen.queryByText(why)).toBeNull();
+  expect(lastLeave).toEqual({ lost: true }); // a full call keeps the place
 });
 
 // Unavailable is no end: the meeting is hidden, not cleared, and comes back as it was, with the

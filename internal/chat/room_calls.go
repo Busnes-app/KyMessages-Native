@@ -42,6 +42,8 @@ type roomRouting struct {
 	turns     chan struct{}  // departures running now; process-local, never durable
 	locks     [64]sync.Mutex // bounded stripes; colliding rooms only serialize control operations
 	passes    atomic.Int64   // reconciliation passes so far
+
+	maxVideo, maxVoice int // people in a direct call (SetDirectLimits); 0: no limit
 }
 
 func (m *CallManager) EnableRoomRouting() {
@@ -316,10 +318,12 @@ func (m *CallManager) joinOwned(ctx context.Context, req JoinCallRequest) (respo
 	}
 	m.mu.Lock()
 	var previous *callPeer
+	returning := false // the person has a place in this call already
 	if c != nil {
+		returning = time.Now().Before(c.held[req.UserID].until)
 		for _, p := range c.peers {
 			if p.UserID == req.UserID {
-				previous = p
+				previous, returning = p, true
 				break
 			}
 		}
@@ -363,12 +367,9 @@ func (m *CallManager) joinOwned(ctx context.Context, req JoinCallRequest) (respo
 	}
 	candidate[peerID] = peer
 	mode, reason, strict := m.callMode(*tenant, c.session.SFUSticky, candidate)
-	full := previous == nil && hasGuest(candidate) && overP2PBudget(*tenant, candidate) != ""
+	full := (mode == store.CallModeP2PMesh || m.livekit == nil) && m.overDirectLimit(c, candidate)
 	session := c.session
 	m.mu.Unlock()
-	if full {
-		return nil, ErrCallFull
-	}
 	if !created && session.Mode == store.CallModeSFULiveKit && mode == store.CallModeP2PMesh {
 		// Only stepDownOwned may lower privacy after its delay and durable retirement.
 		mode = store.CallModeSFULiveKit
@@ -379,6 +380,13 @@ func (m *CallManager) joinOwned(ctx context.Context, req JoinCallRequest) (respo
 			return nil, ErrSFUUnavailable
 		}
 		mode = store.CallModeP2PMesh
+	}
+	if full {
+		if !returning {
+			return nil, ErrCallFull
+		}
+		// Their place was within the limit, so it is a camera or screen they did not have on.
+		peer.Video, peer.ScreenShare = false, false
 	}
 	changed := session.Mode != mode
 	if changed {
@@ -459,7 +467,8 @@ func (m *CallManager) joinOwned(ctx context.Context, req JoinCallRequest) (respo
 	if err := m.chatStore.PutCallSeat(ctx, &session, store.CallSeat{UserID: req.UserID, PeerID: peerID, SessionHash: req.SessionHash, Guest: req.IsGuest}); err != nil {
 		return nil, err
 	}
-	response = &JoinCallResponse{CallID: session.ID, RoomID: req.RoomID, PeerID: peerID, Mode: mode, Epoch: session.Epoch, SFUSticky: session.SFUSticky, SFUAvailable: m.SFUAvailable(), ICEServers: m.ICEServers(), Peers: state.Peers, Started: created}
+	response = &JoinCallResponse{CallID: session.ID, RoomID: req.RoomID, PeerID: peerID, Mode: mode, Epoch: session.Epoch, SFUSticky: session.SFUSticky, SFUAvailable: m.SFUAvailable(), ICEServers: m.ICEServers(), Peers: state.Peers, Started: created,
+		DirectMaxVideo: m.routing.maxVideo, DirectMaxVoice: m.routing.maxVoice}
 	if mode == store.CallModeSFULiveKit {
 		response.LiveKitURL = m.LiveKitURL()
 		response.LiveKitToken = m.livekit.JoinToken(session.LiveKitRoom, peerID, req.DisplayName, "", rtc.DefaultTokenTTL)
@@ -610,8 +619,10 @@ func (m *CallManager) expireRoomDisconnect(room string, expected *callPeer, loss
 	ctx, cancel := context.WithTimeout(context.Background(), roomDepartureTimeout)
 	defer cancel()
 	var lost []*callPeer
+	call := ""
 	m.mu.Lock()
 	if c := m.calls[room]; c != nil {
+		call = c.session.ID
 		for _, p := range c.peers { // Rejoin replaces a peer, even if its socket is still opening.
 			if p.graceOver {
 				p.graceOver, p.disconnectTimer = false, nil
@@ -637,11 +648,31 @@ func (m *CallManager) expireRoomDisconnect(room string, expected *callPeer, loss
 		}
 		m.mu.Unlock()
 	}
+	m.keepPlaces(room, call, lost, placeKept-DefaultGuestLeaveGrace)
 }
 
-func (m *CallManager) leaveOwned(ctx context.Context, room, user string) error {
+// leaveOwned takes user out of the call. lost says that their app lost the call and may come back:
+// then their place is kept for a while.
+func (m *CallManager) leaveOwned(ctx context.Context, room, user string, lost bool) error {
 	defer m.lockRoom(room)()
-	return m.leaveOwnedLocked(ctx, room, user, nil)
+	call := ""
+	var seat []*callPeer
+	m.mu.Lock()
+	if c := m.calls[room]; c != nil {
+		call = c.session.ID
+		if !lost {
+			delete(c.held, user)
+		}
+		for _, p := range c.peers {
+			if lost && p.UserID == user {
+				seat = append(seat, p)
+			}
+		}
+	}
+	m.mu.Unlock()
+	err := m.leaveOwnedLocked(ctx, room, user, nil)
+	m.keepPlaces(room, call, seat, placeKept)
+	return err
 }
 
 // leaveOwnedLocked removes user, who left or lost access, or the peers whose connection was lost.
@@ -839,6 +870,7 @@ func (m *CallManager) handleOwnedFrame(ctx context.Context, user string, frame C
 	case ClientFrameCallMedia:
 		m.mu.Lock()
 		p := c.peers[from.PeerID]
+		video, screen := p.Video, p.ScreenShare
 		if frame.Audio != nil {
 			p.Audio = *frame.Audio
 		}
@@ -852,6 +884,10 @@ func (m *CallManager) handleOwnedFrame(ctx context.Context, user string, frame C
 			p.ProtectIP = *frame.ProtectIP
 		}
 		mode, reason, _ := m.callMode(c.tenant, c.session.SFUSticky, c.peers)
+		refused := (p.Video && !video || p.ScreenShare && !screen) && (mode == store.CallModeP2PMesh || m.livekit == nil) && m.overDirectLimit(c, c.peers)
+		if refused {
+			p.Video, p.ScreenShare = p.Video && video, p.ScreenShare && screen
+		}
 		escalate := c.session.Mode == store.CallModeP2PMesh && mode == store.CallModeSFULiveKit && m.livekit != nil
 		if !escalate {
 			m.maybeScheduleStepDownLocked(frame.RoomID, c)
@@ -864,6 +900,10 @@ func (m *CallManager) handleOwnedFrame(ctx context.Context, user string, frame C
 			_, _ = m.escalateOwned(ctx, frame.RoomID, user, reason)
 		} else {
 			m.broadcastState(ctx, frame.RoomID, state)
+		}
+		if refused {
+			// Same epoch, no peers: an app that does not know this reason changes nothing.
+			_ = m.hub.PublishUser(ctx, user, Event{MembershipGen: m.roomMembershipGen(ctx, frame.RoomID), Type: EventCallMigrate, RoomID: frame.RoomID, UserID: user, SessionHash: from.sessionHash, Data: MustMarshalData(CallMigratePayload{CallID: state.CallID, RoomID: frame.RoomID, Epoch: state.Epoch, TargetMode: state.Mode, Reason: CallReasonVideoLimit, Peers: []CallPeerState{}})})
 		}
 	}
 }
@@ -1015,7 +1055,16 @@ func (m *CallManager) reconcileOwned(ctx context.Context, kept []string) {
 // incomplete SFU departure. Lobby and revocation callbacks retain their retryable queue.
 func (m *CallManager) LeaveCall(ctx context.Context, room, user string) error {
 	if m.routing != nil {
-		return m.leaveOwned(ctx, room, user)
+		return m.leaveOwned(ctx, room, user, false)
+	}
+	return m.leaveSingle(ctx, room, user, nil)
+}
+
+// LeaveLostCall is LeaveCall for an app that lost the call: a hosted direct call keeps the
+// person's place for a while.
+func (m *CallManager) LeaveLostCall(ctx context.Context, room, user string) error {
+	if m.routing != nil {
+		return m.leaveOwned(ctx, room, user, true)
 	}
 	return m.leaveSingle(ctx, room, user, nil)
 }

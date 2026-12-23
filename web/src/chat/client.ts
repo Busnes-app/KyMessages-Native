@@ -459,10 +459,11 @@ export async function joinRoomCall(
 /** A lost call is joined again only after this, so an unreachable server can't hold it up for long. */
 const LEAVE_TIMEOUT_MS = 10_000;
 
-export async function leaveRoomCall(roomId: string): Promise<void> {
+/** lost: this page lost the call and may join again, so a full call keeps the person's place for a while. */
+export async function leaveRoomCall(roomId: string, lost = false): Promise<void> {
   await apiJSON(
     `/api/v1/rooms/${encodeURIComponent(roomId)}/calls/leave`,
-    { method: 'POST', signal: AbortSignal.timeout(LEAVE_TIMEOUT_MS), body: '{}' },
+    { method: 'POST', signal: AbortSignal.timeout(LEAVE_TIMEOUT_MS), body: JSON.stringify({ lost }) },
     'Could not leave call',
   );
 }
@@ -625,10 +626,10 @@ export async function joinGuestCall(
   );
 }
 
-export async function leaveGuestCall(token: string, roomId?: string): Promise<void> {
+export async function leaveGuestCall(token: string, roomId?: string, lost = false): Promise<void> {
   await guestJSON(
     roomId ? `/api/v1/rooms/${encodeURIComponent(roomId)}/calls/guest/${encodeURIComponent(token)}/leave` : `/api/meet/${encodeURIComponent(token)}/call/leave`,
-    { method: 'POST', signal: AbortSignal.timeout(LEAVE_TIMEOUT_MS), body: '{}' },
+    { method: 'POST', signal: AbortSignal.timeout(LEAVE_TIMEOUT_MS), body: JSON.stringify({ lost }) },
     'Could not leave meeting call',
   );
 }

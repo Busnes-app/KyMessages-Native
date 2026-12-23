@@ -1993,14 +1993,14 @@ export const Chat: React.FC<ChatProps> = ({
     setActiveRoomId(room.id);
   };
 
-  const handleLeaveCall = useCallback(async (roomId?: string) => {
+  const handleLeaveCall = useCallback(async (roomId?: string, lost = false) => {
     const leavingRoomId = roomId ?? callRoomIdRef.current;
     callCtrlRef.current?.dispose();
     callCtrlRef.current = null;
     setCallSnap(null);
     setCallExpanded(false);
     if (leavingRoomId) {
-      await leaveRoomCall(leavingRoomId).catch(() => undefined);
+      await leaveRoomCall(leavingRoomId, lost).catch(() => undefined);
     }
   }, []);
 
@@ -2124,11 +2124,11 @@ export const Chat: React.FC<ChatProps> = ({
           const lost = { roomId, video, why, left: false };
           setLostCall(lost);
           // The old seat is given back first: a late leave would take the new one.
-          void handleLeaveCall(roomId).then(() => setLostCall((c) => (c === lost ? { ...lost, left: true } : c)));
+          void handleLeaveCall(roomId, true).then(() => setLostCall((c) => (c === lost ? { ...lost, left: true } : c)));
         },
         onKeyFailure: (restart, message) => {
           if (callCtrlRef.current !== ctrl) return;
-          void handleLeaveCall().then(() => {
+          void handleLeaveCall(roomId, restart).then(() => {
             if (restart) void joinCallRef.current(roomId, withVideo);
             else setBannerError(message);
           });

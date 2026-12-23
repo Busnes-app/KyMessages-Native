@@ -372,7 +372,7 @@ export const GuestMeeting: React.FC<GuestMeetingProps> = ({ token, appName }) =>
           if (callCtrlRef.current !== ctrl) return;
           setLost({ video, left: false });
           setCallError(why);
-          void handleLeaveCall().then(() => setLost({ video, left: true })); // a late leave would take the new seat
+          void handleLeaveCall(true).then(() => setLost({ video, left: true })); // a late leave would take the new seat
         },
         onChange: setCallSnap,
       });
@@ -385,11 +385,11 @@ export const GuestMeeting: React.FC<GuestMeetingProps> = ({ token, appName }) =>
     }
   };
 
-  const handleLeaveCall = async () => {
+  const handleLeaveCall = async (lost = false) => {
     callCtrlRef.current?.dispose();
     callCtrlRef.current = null;
     setCallSnap(null);
-    await leaveGuestCall(token, info?.call_room_id).catch(() => undefined);
+    await leaveGuestCall(token, info?.call_room_id, lost).catch(() => undefined);
   };
 
   // A guest's browser keeps nothing, so leaving mid-send would lose the message.

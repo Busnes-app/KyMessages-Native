@@ -338,6 +338,31 @@ func TestSTUNServers(t *testing.T) {
 	}
 }
 
+// A hosted call that runs directly between its people takes four with video or six with voice only,
+// unless the operator says otherwise. A value that makes no sense stops the start.
+func TestDirectCallLimits(t *testing.T) {
+	for _, c := range []struct{ video, voice, want string }{
+		{"", "", "4 6"}, {"3", "", "3 6"}, {" 5 ", "8", "5 8"}, {"2", "2", "2 2"},
+		{"7", "", "error"}, {"", "3", "error"}, {"1", "", "error"}, {"four", "", "error"}, {"", "-1", "error"},
+	} {
+		t.Run(c.video+"/"+c.voice, func(t *testing.T) {
+			t.Setenv("KY_DATA_DIR", t.TempDir())
+			t.Setenv("KY_CALL_DIRECT_MAX_VIDEO", c.video)
+			t.Setenv("KY_CALL_DIRECT_MAX_VOICE", c.voice)
+			got := "error"
+			cfg, err := config.LoadFromEnv()
+			if err == nil {
+				got = fmt.Sprint(cfg.RTC.DirectMaxVideo, cfg.RTC.DirectMaxVoice)
+			} else if !strings.Contains(err.Error(), "KY_CALL_DIRECT_MAX_V") {
+				t.Fatal(err)
+			}
+			if got != c.want {
+				t.Fatalf("limits %s (%v), want %s", got, err, c.want)
+			}
+		})
+	}
+}
+
 func TestLiveKitSecretMinimumLength(t *testing.T) {
 	t.Setenv("KY_DATA_DIR", t.TempDir())
 	t.Setenv("KY_LIVEKIT_URL", "wss://sfu.example.com")

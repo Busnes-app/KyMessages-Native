@@ -164,7 +164,7 @@ func (s *Server) handleCallJoin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if errors.Is(err, chat.ErrCallFull) {
-		s.writeJSON(w, http.StatusConflict, map[string]string{"error": "This call is full", "code": "call_full"})
+		s.writeCallFull(w)
 		return
 	}
 	if errors.Is(err, chat.ErrSFUUnavailable) {
@@ -229,6 +229,29 @@ func (s *Server) handleCallJoin(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, resp)
 }
 
+func (s *Server) writeCallFull(w http.ResponseWriter) {
+	s.writeJSON(w, http.StatusConflict, map[string]any{
+		"error":     s.calls.CallFullText(),
+		"code":      "call_full",
+		"max_video": s.config.RTC.DirectMaxVideo,
+		"max_voice": s.config.RTC.DirectMaxVoice,
+	})
+}
+
+// callLeave is how a call is left: {"lost": true} means the app lost the call and may come back.
+func (s *Server) callLeave(r *http.Request) func(ctx context.Context, room, user string) error {
+	var body struct {
+		Lost bool `json:"lost"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+	}
+	if body.Lost {
+		return s.calls.LeaveLostCall
+	}
+	return s.calls.LeaveCall
+}
+
 // POST /api/v1/rooms/{id}/calls/leave
 func (s *Server) handleCallLeave(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
@@ -247,7 +270,7 @@ func (s *Server) handleCallLeave(w http.ResponseWriter, r *http.Request) {
 	if !s.requireCallOwner(w, r, tenantID, roomID) {
 		return
 	}
-	if err := s.calls.LeaveCall(r.Context(), roomID, user.ID); err != nil {
+	if err := s.callLeave(r)(r.Context(), roomID, user.ID); err != nil {
 		s.writeError(w, http.StatusServiceUnavailable, "Call departure cleanup is pending; retry")
 		return
 	}

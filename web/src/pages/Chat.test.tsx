@@ -313,9 +313,10 @@ describe('Native Chat page', () => {
   });
 
   it.each([CALL_LOST, CALL_BLOCKED])('says that a call was lost and joins it again on request: %s', async (why) => {
-    let ctrl: { opts: { onLost(video: boolean, why: string): void } } | undefined;
+    let ctrl: { opts: { onLost(video: boolean, why: string): void; onKeyFailure(restart: boolean, message: string): void } } | undefined;
     const start = vi.spyOn(HybridCallController.prototype, 'start').mockImplementation(async function (this: unknown) { ctrl = this as typeof ctrl; });
     const joins: unknown[] = [];
+    const leaves: unknown[] = [];
     let left: (() => void) | undefined;
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -332,7 +333,10 @@ describe('Native Chat page', () => {
         joins.push(JSON.parse(String(init?.body)));
         return json({ call_id: 'c1', room_id: 'rm_gen', mode: 'p2p_mesh', epoch: 1, peers: [{ user_id: 'u_alice', display_name: 'Alice' }] });
       }
-      if (url === '/api/v1/rooms/rm_gen/calls/leave') return new Promise<Response>((resolve) => { left = () => resolve(json({})); });
+      if (url === '/api/v1/rooms/rm_gen/calls/leave') {
+        leaves.push(JSON.parse(String(init?.body)));
+        return new Promise<Response>((resolve) => { left = () => resolve(json({})); });
+      }
       return json({ error: 'not found' }, 404);
     }));
     try {
@@ -350,6 +354,15 @@ describe('Native Chat page', () => {
       await waitFor(() => expect(start).toHaveBeenCalledTimes(2));
       expect(joins.at(-1)).toMatchObject({ video: true });
       expect(screen.queryByText(why)).toBeNull();
+      expect(leaves).toEqual([{ lost: true }]); // a full call keeps the place
+      // Leaving to restart the keys keeps it as well; giving up on a broken key does not.
+      act(() => ctrl!.opts.onKeyFailure(true, ''));
+      left!();
+      await waitFor(() => expect(start).toHaveBeenCalledTimes(3));
+      act(() => ctrl!.opts.onKeyFailure(false, 'broken'));
+      left!();
+      expect(await screen.findByText('broken')).toBeTruthy();
+      expect(leaves).toEqual([{ lost: true }, { lost: true }, { lost: false }]);
     } finally {
       start.mockRestore();
     }

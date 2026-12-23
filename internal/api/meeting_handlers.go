@@ -1136,7 +1136,7 @@ func (s *Server) handleGuestCallJoin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if errors.Is(err, chat.ErrCallFull) {
-		s.writeJSON(w, http.StatusConflict, map[string]string{"error": "This call is full", "code": "call_full"})
+		s.writeCallFull(w)
 		return
 	}
 	if errors.Is(err, chat.ErrSFUUnavailable) {
@@ -1173,7 +1173,7 @@ func (s *Server) handleGuestCallLeave(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := s.calls.LeaveCall(r.Context(), meeting.RoomID, sess.GuestID); err != nil {
+	if err := s.callLeave(r)(r.Context(), meeting.RoomID, sess.GuestID); err != nil {
 		s.writeError(w, http.StatusServiceUnavailable, "Call departure cleanup is pending; retry")
 		return
 	}

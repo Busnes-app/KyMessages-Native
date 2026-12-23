@@ -1,0 +1,75 @@
+package api_test
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/ky_server_base/internal/config"
+	"github.com/Busnes-app/ky_server_base/internal/store"
+)
+
+// Hosted: a member and a guest whom a full direct call refuses read why, with the numbers of this
+// server. Leaving frees the place at once, unless the app says it lost the call.
+func TestHostedCallFull(t *testing.T) {
+	t.Parallel()
+	srv, _, st, _ := newReplicas(t, withKyCalendar, func(c *config.Config) { c.RTC.DirectMaxVideo, c.RTC.DirectMaxVoice = 2, 3 })
+	host, hostTok := createOrgUser(t, st, "full-host", "fullhost", "user", replicaOrgA)
+	bob, bobTok := createOrgUser(t, st, "full-bob", "fullbob", "user", replicaOrgA)
+	if _, _, err := st.Chat().SetTenantAllowMeetingGuests(context.Background(), replicaOrgA, true); err != nil {
+		t.Fatal(err)
+	}
+	meeting := putMeeting(t, srv, "full-call", replicaOrgA, host.SSOSubject)
+	if err := st.Chat().AddRoomMember(context.Background(), &store.RoomMember{TenantID: replicaOrgA, RoomID: meeting.roomID, UserID: bob.ID, Role: "member", NotifyMode: "all", JoinedAt: time.Now().UnixMilli()}, ""); err != nil {
+		t.Fatal(err)
+	}
+	gid, secret := guestKnock(t, srv, meeting.token)
+	calls := "/api/v1/rooms/" + meeting.roomID + "/calls/"
+	member := func(tok, step, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, calls+step, strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer "+tok)
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, r)
+		return w
+	}
+	guest := func(step, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, calls+"guest/"+meeting.token+"/"+step, strings.NewReader(body))
+		r.Header.Set("X-Guest-Session", secret)
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, r)
+		return w
+	}
+	ok := func(step string, w *httptest.ResponseRecorder) {
+		t.Helper()
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s = %d %s", step, w.Code, w.Body)
+		}
+	}
+	full := func(step string, w *httptest.ResponseRecorder) {
+		t.Helper()
+		const want = `{"code":"call_full","error":"This call is full. Up to 2 people can join with video, or 3 with voice only.","max_video":2,"max_voice":3}`
+		if w.Code != http.StatusConflict || strings.TrimSpace(w.Body.String()) != want {
+			t.Fatalf("%s = %d %s, want 409 %s", step, w.Code, w.Body, want)
+		}
+	}
+	ok("admit", doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+meeting.roomID+"/lobby/"+gid+"/admit", hostTok, nil, nil))
+	first := member(hostTok, "join", `{"video":true}`)
+	ok("host joins", first)
+	if !strings.Contains(first.Body.String(), `"direct_max_video":2,"direct_max_voice":3`) {
+		t.Errorf("the answer does not name the limits: %s", first.Body)
+	}
+	ok("guest joins", guest("join", `{}`))
+	full("a member", member(bobTok, "join", `{}`))
+	ok("the guest's app lost the call", guest("leave", `{"lost":true}`))
+	full("a member, while the guest may come back", member(bobTok, "join", `{}`))
+	ok("the guest leaves", guest("leave", `{}`))
+	ok("a member, after the guest left", member(bobTok, "join", `{}`))
+	full("the guest", guest("join", `{}`))
+	ok("the member's app lost the call", member(bobTok, "leave", `{"lost":true}`))
+	full("the guest, while the member may come back", guest("join", `{}`))
+	ok("the member leaves", member(bobTok, "leave", ``))
+	ok("the guest, after the member left", guest("join", `{}`))
+}

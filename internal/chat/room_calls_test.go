@@ -838,6 +838,7 @@ func TestHostedCallP2PBudget(t *testing.T) {
 		}
 		m := NewCallManager(st.Chat(), NewHub(&captureBus{}), fakeLiveKitClient(t), nil)
 		m.EnableRoomRouting()
+		m.SetDirectLimits(2, 4)
 		m.SetStepDownDelay(time.Hour)
 		t.Cleanup(func() {
 			m.mu.Lock()
