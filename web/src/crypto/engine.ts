@@ -4,7 +4,7 @@
 // inbound sessions that read everyone else's messages.
 //
 // Nothing the server says is trusted: device and one-time-key signatures are checked here, a
-// device's keys are pinned the first time they are seen, a room key is accepted only from the
+// device's keys are pinned once its member's signed identity vouches for them, a room key is accepted only from the
 // device whose Olm identity sent it, and a decrypted message must name the room it arrived in
 // and may not reuse another message's ratchet index. Room keys go only to devices that the
 // member's pinned post-quantum master key signed (E3, identity.ts): an unverified device can
@@ -1430,11 +1430,11 @@ export class CryptoEngine {
     }
     // The Olm identity must be the verified key of the device the server says sent the mail. The
     // mail carries that device's self-signed keys from when it was sent, so it stays readable
-    // after the sender signs out; they are checked like listed keys, against the same pins.
+    // after the sender signs out; they are checked like listed keys, against the same pins. Mail
+    // never pins: only verifiedDevices does, once the member's signed identity vouches for the device.
     const checked = isObj(m.sender_keys) && m.sender_keys.device_id === m.sender_device_id ? await this.checkDevice(m.sender_user_id, m.sender_keys) : undefined;
     if (!checked || checked.target.curve25519 !== c.sender_key) throw new Error('Mail from an unverified device');
     const sender = checked.target;
-    const pin: [string, unknown][] = checked.pin ? [checked.pin] : [];
     const { plaintext, preKey, writes } = await this.olmDecrypt(sender.curve25519, c.type, c.body);
     // The Olm step succeeded, so its state is kept even if what it carried is refused below.
     let bad: unknown;
@@ -1451,7 +1451,7 @@ export class CryptoEngine {
     const backup: [string, unknown][] = room?.record?.verified ? [[backupQueueKey(room.key), room.key]] : [];
     const primary: [string, unknown][] = room?.record ? [[room.key, room.record]] : [];
     const cover: [string, unknown][] = room?.cover ? [[backupCoverKey(room.cover.sender_key, room.sessionId), room.cover]] : [];
-    await this.store.write([...pin, ...writes, ...primary, ...cover, ...backup]);
+    await this.store.write([...writes, ...primary, ...cover, ...backup]);
     if (backup.length > 0) this.backupSoon();
     if (bad !== undefined) throw bad;
     return room ? { sessionId: room.sessionId, preKey } : undefined;

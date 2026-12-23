@@ -470,9 +470,9 @@ class Bot:
             return None
         return {d["device_id"]: d for d in devs}
 
-    def check_device(self, user: str, d, staged: dict | None = None) -> dict | None:
+    def check_device(self, user: str, d, staged: dict) -> dict | None:
         """d's self-signature verifies and its keys match what this bot saw before (never re-pinned).
-        A new pin goes into staged when given, else is kept at once."""
+        A new pin goes into staged; only trusted_devices keeps it, once the user's identity vouches for d."""
         if not isinstance(d, dict) or not all(isinstance(d.get(k), str) for k in ("device_id", "curve25519", "ed25519", "signature")):
             return None
         if not ed_verify(d["ed25519"], device_signed(user, d["device_id"], d["curve25519"], d["ed25519"]), d["signature"]):
@@ -481,7 +481,7 @@ class Bot:
         pin = self.st["device_pins"].get(k)
         if pin is not None and pin != [d["curve25519"], d["ed25519"]]:
             return None
-        (self.st["device_pins"] if staged is None else staged)[k] = [d["curve25519"], d["ed25519"]]
+        staged[k] = [d["curve25519"], d["ed25519"]]
         return {"user_id": user, "device_id": d["device_id"], "curve25519": d["curve25519"], "ed25519": d["ed25519"]}
 
     def trusted_devices(self, users: list[str], masters: dict | None = None) -> list[dict]:
@@ -657,7 +657,7 @@ class Bot:
             raise ValueError("unknown mail type")
         c = json.loads(m["content"])
         sk = m.get("sender_keys") or {}
-        sender = self.check_device(m["sender_user_id"], sk) if sk.get("device_id") == m.get("sender_device_id") else None
+        sender = self.check_device(m["sender_user_id"], sk, {}) if sk.get("device_id") == m.get("sender_device_id") else None
         if not sender or c.get("algorithm") != "olm.v1" or c.get("sender_key") != sender["curve25519"] or c.get("type") not in (0, 1):
             raise ValueError("mail from an unverified device")
         p = json.loads(self.olm_decrypt(sender["curve25519"], c["type"], c["body"]))

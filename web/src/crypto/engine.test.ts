@@ -394,6 +394,33 @@ describe('encrypted rooms between two client engines', () => {
     expect(server.mail.get(`u_bob\n${bob.deviceId}`)).toEqual([]);
   });
 
+  it.each([['opens', true], ['does not open', false]])('keeps no device keys from mail that %s: the lookup decides them', async (_, opens) => {
+    const server = new FakeKeyServer();
+    const alice = await device(server, 'u_alice');
+    const bob = await device(server, 'u_bob');
+    server.join('r1', 'u_alice', 'u_bob');
+    // Mail under Alice's device ID with other keys, while Bob has not seen that device listed.
+    const listed = server.devices.get('u_alice')!;
+    server.devices.set('u_alice', new Map());
+    const acct = new Account();
+    const [otk] = (await server.as('u_alice').claim([{ user_id: 'u_bob', device_id: bob.deviceId }]));
+    const olm = acct.createOutboundSession(bob.curve25519, otk.key);
+    const sealed = olm.encrypt('{}');
+    server.mail.set(`u_bob\n${bob.deviceId}`, [{
+      id: 1000, sender_user_id: 'u_alice', sender_device_id: alice.deviceId, type: 'kymessages.room_key.v1',
+      sender_keys: { device_id: alice.deviceId, curve25519: acct.curve25519, ed25519: acct.ed25519, signature: acct.sign(deviceSigned('u_alice', alice.deviceId, acct.curve25519, acct.ed25519)) },
+      content: JSON.stringify({ algorithm: 'olm.v1', sender_key: acct.curve25519, type: sealed.type, body: opens ? sealed.ciphertext : btoa('nothing') }),
+    }]);
+    for (const o of [sealed, olm, acct]) o.free();
+    await bob.receive();
+    expect(server.mail.get(`u_bob\n${bob.deviceId}`)).toEqual([]);
+
+    server.devices.set('u_alice', listed);
+    const m = await send('r1', bob, 'to the real device');
+    await alice.receive();
+    expect(await read(alice, m)).toBe('to the real device');
+  });
+
   it('keeps sharing with healthy devices when a member publishes a key the crypto core refuses', async () => {
     const server = new FakeKeyServer();
     const alice = await device(server, 'u_alice');

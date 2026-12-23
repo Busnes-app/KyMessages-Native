@@ -432,7 +432,7 @@ class Trust(unittest.TestCase):
         # key and cannot read it.
         self.env.server.honest = False
         q = mallory.s.call("POST", "/api/v1/keys/query", {"user_ids": ["bot_helper"]})
-        targets = [mallory.check_device("bot_helper", d) for d in q["devices"]["bot_helper"]]
+        targets = [mallory.check_device("bot_helper", d, {}) for d in q["devices"]["bot_helper"]]
         g = mallory.outbound("r1", ["bot_helper"], targets)
         mallory.share("r1", g, targets)
         self.assertEqual(self.bot.sync(), [])
@@ -478,6 +478,30 @@ class Trust(unittest.TestCase):
         self.assertEqual(len(self.bot.sync()), 1)
         self.assertEqual(self.env.mail_to(self.bot), 0)
         self.assertEqual(self.bot.open(sent)["body"], "after my reset")
+
+    def test_mail_decides_no_device_keys(self):
+        """Whether it opens or not, mail under a device ID this bot has not seen listed pins nothing."""
+        import vodozemac as vz
+        srv, dev = self.env.server, self.alice.device_id
+        self.env.vouch("u_alice", "bot_helper", self.bot)
+        for opens in (True, False):
+            with self.subTest(opens=opens):
+                acct = vz.Account()
+                curve, ed = acct.curve25519_key.to_base64(), acct.ed25519_key.to_base64()
+                keys = {"device_id": dev, "curve25519": curve, "ed25519": ed, "signature": acct.sign(kybot.device_signed("u_alice", dev, curve, ed)).to_base64()}
+                otk = srv.handle("u_alice", "POST", "/api/v1/keys/claim", {"devices": [{"user_id": "bot_helper", "device_id": self.bot.device_id}]}, None)["keys"][0]["key"]
+                mine = self.bot.account().curve25519_key
+                typ, ct = acct.create_outbound_session(mine, vz.Curve25519PublicKey.from_base64(otk)).encrypt(b"{}").to_parts()
+                srv.mail.setdefault(("bot_helper", self.bot.device_id), []).append({
+                    "id": srv.next, "sender_user_id": "u_alice", "sender_device_id": dev, "sender_keys": keys, "type": kybot.ROOM_KEY_TYPE,
+                    "content": json.dumps({"algorithm": "olm.v1", "sender_key": curve, "type": typ, "body": kybot.b64(ct if opens else b"nothing")})})
+                srv.next += 1
+                srv.query_hook = lambda users, out: out["devices"].update(u_alice=[])
+                self.bot.sync()
+                self.assertEqual(self.env.mail_to(self.bot), 0)
+                srv.query_hook = None
+                self.assertEqual([t["device_id"] for t in self.bot.trusted_devices(["u_alice"])], [dev])
+                self.bot.st["device_pins"].clear()
 
     def test_a_page_of_kept_mail_neither_loops_nor_blocks_later_mail(self):
         newer = self.change_identity()
