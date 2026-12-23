@@ -345,7 +345,7 @@ describe('Native Chat page', () => {
       expect(onUnavailableChange).not.toHaveBeenCalledWith(true);
 
       act(() => FakeWebSocket.instances[0].close(1013, 'unavailable')); // the close alone carries it
-      await waitFor(() => expect(onUnavailableChange).toHaveBeenLastCalledWith(true));
+      await waitFor(() => expect(onUnavailableChange).toHaveBeenLastCalledWith('unavailable'));
       expect(await screen.findByText('The call ended because the service is temporarily unavailable.')).toBeTruthy();
       expect(dispose).toHaveBeenCalled();
       expect(onAuthRevoked).not.toHaveBeenCalled(); // the reconnect: App.unavailable.test.tsx

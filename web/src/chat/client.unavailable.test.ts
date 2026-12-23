@@ -85,3 +85,73 @@ it('spreads reconnects over half the backoff', async () => {
     sock.close();
   }
 });
+
+// A refused upgrade does not say why, so the socket asks. While the organization is not active
+// it says so and tries again only every 30 to 60 seconds, also when no close said "unavailable"
+// (a laptop that slept through the suspension); an answer that comes too late is dropped.
+it.each([
+  ['after an unavailable close', 1013, 'unavailable'],
+  ['after a lost connection', 1006, ''],
+])('reports an organization that is not active %s, and retries slowly', async (_name, code, reason) => {
+  vi.spyOn(Math, 'random').mockReturnValue(0);
+  const statuses: WsStatus[] = [];
+  let inactive = false; // the first answer comes from a server that does not know yet
+  const orgNotActive = vi.fn(async () => inactive);
+  const sock = new ChatSocket({ onStatus: (s) => statuses.push(s), onEvent: () => undefined, onReconnect: () => undefined, orgNotActive });
+  sock.connect();
+  FakeSocket.instances[0].open();
+  FakeSocket.instances[0].close(code, reason);
+  await vi.advanceTimersByTimeAsync(500);
+  expect(FakeSocket.instances).toHaveLength(2);
+  expect(statuses).not.toContain('org_not_active');
+  inactive = true;
+  FakeSocket.instances[1].close(1006); // refused with 403
+  await vi.advanceTimersByTimeAsync(0);
+  expect(statuses.at(-1)).toBe('org_not_active');
+
+  await vi.advanceTimersByTimeAsync(29_000);
+  expect(FakeSocket.instances).toHaveLength(2);
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(FakeSocket.instances).toHaveLength(3);
+  expect(statuses.at(-1)).toBe('org_not_active');
+  FakeSocket.instances[2].close(1006); // still refused
+  await vi.advanceTimersByTimeAsync(29_000);
+  expect(FakeSocket.instances).toHaveLength(3);
+  await vi.advanceTimersByTimeAsync(1_000);
+  FakeSocket.instances[3].open();
+  expect(statuses.at(-1)).toBe('live');
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(FakeSocket.instances).toHaveLength(4);
+
+  // Unavailable for another reason next time: the ordinary status and backoff.
+  inactive = false;
+  FakeSocket.instances[3].close(1013, 'unavailable');
+  expect(statuses.at(-1)).toBe('unavailable');
+  await vi.advanceTimersByTimeAsync(500);
+  expect(statuses.at(-1)).toBe('unavailable');
+  expect(FakeSocket.instances).toHaveLength(5);
+  sock.close();
+  await vi.advanceTimersByTimeAsync(120_000);
+  expect(FakeSocket.instances).toHaveLength(5);
+});
+
+it('drops an answer that comes after the next attempt began or the socket was closed', async () => {
+  vi.spyOn(Math, 'random').mockReturnValue(0);
+  const statuses: WsStatus[] = [];
+  const answers: ((v: boolean) => void)[] = [];
+  const sock = new ChatSocket({ onStatus: (s) => statuses.push(s), onEvent: () => undefined, onReconnect: () => undefined,
+    orgNotActive: () => new Promise((r) => { answers.push(r); }) });
+  sock.connect();
+  FakeSocket.instances[0].close(1006);
+  await vi.advanceTimersByTimeAsync(500);
+  FakeSocket.instances[1].open();
+  answers[0](true);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(statuses.at(-1)).toBe('live');
+  FakeSocket.instances[1].close(1013, 'unavailable');
+  sock.close();
+  answers[1](true);
+  await vi.advanceTimersByTimeAsync(120_000);
+  expect(FakeSocket.instances).toHaveLength(2);
+  expect(statuses).not.toContain('org_not_active');
+});

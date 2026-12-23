@@ -32,9 +32,20 @@ import { AppRail, loadSuiteApps, type SuiteApp } from './components/AppRail';
 import { LegalFooter } from './components/LegalFooter';
 import { LicenseFooter } from './components/LicenseFooter';
 import { names, profile } from './brand';
+import { isOrgNotActive, orgRetryMs, type Unavailable } from './orgActive';
 
 /** While the server cannot check the session: not signed out, so nothing is cleared. */
 const UNAVAILABLE = `${names.chat} is temporarily unavailable. Trying again…`;
+
+/** Instead of the app, while the organization is not active: the session and everything kept in
+ * this browser stay, and the page goes on by itself once it is active again. */
+const OrgNotActive: React.FC<{ appName: string }> = ({ appName }) => (
+  <main className="chat-empty-stage" style={{ height: '100dvh' }} role="status">
+    <img src="/app-icon.png" width={36} height={36} alt="" />
+    <h2>Your organization isn’t active in {appName}</h2>
+    <p>Ask your organization’s administrator. You stay signed in, and this page continues by itself once the organization is active again.</p>
+  </main>
+);
 
 function extractMeetToken(): string | null {
   if (typeof window === 'undefined') return null;
@@ -78,9 +89,10 @@ export const App: React.FC = () => {
   const [activeCallSummary, setActiveCallSummary] = useState<ActiveCallSummary | null>(null);
   // The chat socket was closed as unavailable (the server cannot serve this session for now):
   // every signed-in view is hidden, but stays mounted, so drafts and keys stay in memory.
-  const [unavailable, setUnavailable] = useState(false);
+  const [unavailable, setUnavailable] = useState<Unavailable>(false);
+  const [orgInactive, setOrgInactive] = useState(false); // found while loading
   const [dialogContainer, setDialogContainer] = useState<HTMLDivElement | null>(null);
-  const dialogLayer = useMemo(() => ({ container: dialogContainer, hidden: unavailable }), [dialogContainer, unavailable]);
+  const dialogLayer = useMemo(() => ({ container: dialogContainer, hidden: unavailable !== false }), [dialogContainer, unavailable]);
   useEffect(() => {
     if (unavailable) void closeShownNotifications();
   }, [unavailable]);
@@ -128,6 +140,7 @@ export const App: React.FC = () => {
         let me: { authenticated: boolean; body: { user?: unknown; keyring?: unknown } } | null = null;
         let loaded: ReturnType<typeof parseSettings> | null = null;
         let retryAfter = 0;
+        let inactive = false;
         try {
           const [authResp, setResp] = useResponses(
             await fetch('/api/auth/me'),
@@ -135,6 +148,7 @@ export const App: React.FC = () => {
           );
           loaded = setResp.ok ? parseSettings(await setResp.json()) : null;
           retryAfter = Math.max(Number(authResp.headers.get('Retry-After')) || 0, Number(setResp.headers.get('Retry-After')) || 0);
+          inactive = await isOrgNotActive(authResp);
           if (authResp.ok) {
             const a: unknown = await authResp.json();
             if (typeof a === 'object' && a !== null && 'authenticated' in a && typeof a.authenticated === 'boolean') {
@@ -145,6 +159,13 @@ export const App: React.FC = () => {
           me = null;
         }
         if (loaded) setSettings(loaded);
+        setOrgInactive(inactive);
+        if (inactive) {
+          setError((e) => (e === UNAVAILABLE ? '' : e));
+          again = true;
+          retry = setTimeout(() => { if (!stopped) void checkAuth(); }, orgRetryMs());
+          return;
+        }
         if (!me) {
           setError(UNAVAILABLE);
           again = true;
@@ -258,6 +279,8 @@ export const App: React.FC = () => {
     return <GuestMeeting token={meetToken} appName={settings?.app_name || names.chat} />;
   }
 
+  if (loading && orgInactive) return <OrgNotActive appName={settings?.app_name || names.chat} />;
+
   if (loading) {
     if (profile !== 'ky') return <>{errorAlert}<LoginLoader /></>;
     return (
@@ -322,7 +345,8 @@ export const App: React.FC = () => {
 
   return (
     <>
-      {unavailable && (
+      {unavailable === 'org_not_active' && <OrgNotActive appName={appName} />}
+      {unavailable === 'unavailable' && (
         <main className="chat-empty-stage" style={{ height: '100dvh' }} role="status">
           <img src="/app-icon.png" width={36} height={36} alt="" />
           <p style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem' }}>
@@ -331,7 +355,7 @@ export const App: React.FC = () => {
           </p>
         </main>
       )}
-      <div style={{ display: unavailable ? 'none' : 'contents' }} aria-hidden={unavailable || undefined} data-testid="signed-in-views">
+      <div style={{ display: unavailable ? 'none' : 'contents' }} aria-hidden={unavailable !== false || undefined} data-testid="signed-in-views">
       <DialogLayer.Provider value={dialogLayer}>
       <div
         className="app-shell-chat"
