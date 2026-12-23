@@ -3,6 +3,7 @@
 // has "arrived". Use with vi.mock('../chat/e2ee', () => import('../chat/e2eeFake')).
 import { expectOriginal, messageFiles, needsOriginal, type OpenedEnvelope } from '../crypto/attachments';
 import type { RoomInner } from '../crypto/engine';
+import type { UnsentMessage } from '../crypto/unsent';
 import type { ChatMessage } from './types';
 
 export const UNAVAILABLE = 'Encryption is not available in this browser yet.';
@@ -57,6 +58,9 @@ export function resetFakeE2EE(): void {
   fakeIdentity = { state: 'verified', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false };
   fakeChanges = [];
   fakePending = { pending: false, exhausted: false };
+  fakeUnsent.kept.clear();
+  fakeUnsent.full = false;
+  fakeUnsent.changed = [];
 }
 
 // The device starts unless a test says it failed; a later retry can bring it up (setFakeStarted).
@@ -123,6 +127,21 @@ function openNow(m: ChatMessage): ChatMessage {
   if (!files) return { ...m, body: '', e2ee: { kind: 'failed', reason: 'This message is damaged.' } };
   return { ...m, body: inner.body, reply_to_id: inner.reply_to_id, e2ee: { kind: 'decrypted' }, files: undefined, filesState: undefined, plainIds: undefined, provenance: undefined, ref: undefined, ...files };
 }
+
+// Survives an unmount, as the browser's store survives a reload. fakeUnsent.full refuses new ones.
+export const fakeUnsent = { kept: new Map<string, UnsentMessage>(), full: false, changed: [] as string[] };
+export const saveUnsent = async (m: UnsentMessage) => {
+  if (fakeUnsent.full) throw new Error('Too many unsent messages');
+  fakeUnsent.kept.set(m.key, m);
+};
+export const refuseUnsent = async (key: string, error: string) => {
+  const m = fakeUnsent.kept.get(key);
+  if (m) fakeUnsent.kept.set(key, { ...m, error });
+};
+export const dropUnsent = async (key: string) => void fakeUnsent.kept.delete(key);
+export const readUnsent = async (key: string) => fakeUnsent.kept.get(key);
+export const listUnsent = async () => [...fakeUnsent.kept.values()].sort((a, b) => a.sent_at - b.sent_at);
+export const changedMembers = async (_roomId: string) => fakeUnsent.changed;
 
 let held: Promise<void> | undefined;
 let heldOpens = 0;

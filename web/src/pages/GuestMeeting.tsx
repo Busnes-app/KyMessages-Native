@@ -21,6 +21,7 @@ import {
   sendGuestMessage,
   GuestChatOff,
 } from '../chat/client';
+import { holdPage, releasePage } from '../chat/leaveGuard';
 import { formatTime } from '../chat/state';
 import type { ChatMessage, GuestMeetInfo, WsServerEvent, WsStatus } from '../chat/types';
 import { HybridCallController, type HybridCallSnapshot } from '../rtc/hybridCall';
@@ -383,6 +384,13 @@ export const GuestMeeting: React.FC<GuestMeetingProps> = ({ token, appName }) =>
     setCallSnap(null);
     await leaveGuestCall(token, info?.call_room_id).catch(() => undefined);
   };
+
+  // A guest's browser keeps nothing, so leaving mid-send would lose the message.
+  useEffect(() => {
+    if (!sendingMsg) return;
+    holdPage('guest-send');
+    return () => releasePage('guest-send');
+  }, [sendingMsg]);
 
   const handleSendMessage = async (e: React.FormEvent) => {
     e.preventDefault();

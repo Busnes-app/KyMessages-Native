@@ -18,6 +18,7 @@ import { Identity, Rollback, validBotList, type BotDeviceList, type TrustedMaste
 import { pqc, type BotDevice, type CallKeyRef, type Hybrid, type RoomKeyRef } from '../pqc/index';
 import { backupCoverKey, backupQueueKey, IdentityMoved, inboundKey, isObj, isStr, isTransient, parseJSON, seenKey, Transient, type InboundRecord } from './records';
 import type { CryptoStore } from './store';
+import { UnsentMessages } from './unsent';
 
 export { Conflict } from './records';
 
@@ -363,6 +364,8 @@ export class CryptoEngine {
   private readonly adopted = new Set<() => void>();
   private readonly verdicts = new Set<(e: Rollback | NotVerified) => void>();
   private readonly identity: Identity;
+  /** Messages whose send is not confirmed yet, kept in this device's store. */
+  readonly unsent: UnsentMessages;
 
   private constructor(
     readonly userId: string,
@@ -375,6 +378,7 @@ export class CryptoEngine {
     private readonly store: CryptoStore,
     private readonly key: Uint8Array,
   ) {
+    this.unsent = new UnsentMessages(store, key, userId);
     this.identity = new Identity({
       userId, deviceId, curve25519, ed25519, xwing, server, store, pickleKey: key, locked: (fn, signal) => this.locked(fn, signal),
       onRestored: (ids) => { for (const fn of this.listeners) fn(ids); },
@@ -947,6 +951,20 @@ export class CryptoEngine {
     return this.locked(async () => {
       try {
         await this.devicesInRoom(roomId);
+      } catch (e) {
+        this.reportVerdict(e);
+        throw e;
+      }
+    });
+  }
+
+  /** The room's members, by a fresh query, whose changed identity this user has not accepted. */
+  changedMembers(roomId: string): Promise<string[]> {
+    return this.locked(async () => {
+      try {
+        const { members } = await this.devicesInRoom(roomId);
+        const changed = new Set((await this.identity.changes()).map((c) => c.user_id));
+        return members.filter((id) => changed.has(id));
       } catch (e) {
         this.reportVerdict(e);
         throw e;

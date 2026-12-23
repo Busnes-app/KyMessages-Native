@@ -12,6 +12,7 @@ import { expectOriginal, messageFiles, needsOriginal, type OpenedEnvelope } from
 import { ensurePQC, loadPQC, type BotDevice, type Hybrid } from '../pqc/index';
 import { isTransient, Transient } from '../crypto/records';
 import { type CryptoStore, deleteCryptoStores, openCryptoStore, storedDevices } from '../crypto/store';
+import type { UnsentMessage } from '../crypto/unsent';
 import { parseRoomDetail, type ChatMessage, type E2EEState } from './types';
 
 export class KeyServerError extends Error {
@@ -779,6 +780,17 @@ export async function acceptIdentity(userId: string, previous: string, fingerpri
 export function checkRoomIdentities(roomId: string): void {
   void withEngine((e) => e.checkRoom(roomId)).catch(() => undefined);
 }
+
+/** The members of a room whose changed identity waits for this user's decision. */
+export const changedMembers = (roomId: string): Promise<string[]> => withEngine((e) => e.changedMembers(roomId));
+
+// --- Messages not confirmed yet (crypto/unsent.ts) ---
+
+export const saveUnsent = (m: UnsentMessage): Promise<void> => withEngine((e) => e.unsent.save(m));
+export const refuseUnsent = (key: string, error: string): Promise<void> => withEngine((e) => e.unsent.refuse(key, error));
+export const dropUnsent = (key: string): Promise<void> => withEngine((e) => e.unsent.drop(key));
+export const readUnsent = (key: string): Promise<UnsentMessage | undefined> => withEngine((e) => e.unsent.get(key));
+export const listUnsent = (): Promise<UnsentMessage[]> => withEngine((e) => e.unsent.list());
 
 /** Reads the device mailbox: on start, on a `to_device` wake and after a reconnect. */
 export function receiveRoomKeys(): void {
