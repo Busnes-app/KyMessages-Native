@@ -74,7 +74,8 @@ type Server struct {
 	sessions         *auth.SessionManager
 	pairing          *devices.PairingService
 	kyidentity       *sso.KyIdentityClient
-	orgStatus        joinedRead // KyIdentity's org list, read for logouts (refreshOrgStatus)
+	orgStatus        joinedRead    // KyIdentity's org list, read for logouts (refreshOrgStatus)
+	logoutVerifies   chan struct{} // slots for verifyLogout
 	directoryChanged func()
 	pauseUser        func(ctx context.Context, userID string) error // ends calls and sockets of a new store.UserPaused
 	scim             *scim.Server
@@ -435,6 +436,7 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		// report success.
 		return errors.Join(callMgr.RemoveUser(ctx, userID), chatHub.RevokeUser(ctx, userID), s.revokeAgentsForOwner(ctx, userID))
 	}
+	s.logoutVerifies = make(chan struct{}, logoutVerifySlots)
 	kyidentity.OnUserRevoked(revokeUser)
 	kyidentity.OnUserPaused(func(ctx context.Context, userID string) error {
 		return errors.Join(callMgr.RemoveUser(ctx, userID), chatHub.PauseUser(ctx, userID), s.revokeAgentsForOwner(ctx, userID))

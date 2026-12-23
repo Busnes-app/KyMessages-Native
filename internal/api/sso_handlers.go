@@ -360,7 +360,7 @@ func (s *Server) handleKyIdentitySyncWebhook(w http.ResponseWriter, r *http.Requ
 		s.handleInstallerDirectory(w, r)
 		return
 	} else if !errors.Is(err, store.ErrNotFound) {
-		s.writeError(w, 503, "Directory unavailable")
+		s.directoryUnavailable(w, "setup unreadable")
 		return
 	}
 	body, err := io.ReadAll(r.Body)

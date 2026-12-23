@@ -3,6 +3,8 @@ package api_test
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"encoding/json"
 	"errors"
 	"maps"
@@ -622,6 +624,57 @@ func TestSignOutWhileSuspendedEndsPush(t *testing.T) {
 	}
 	if target, err := e.st.Chat().GetNativePushTarget(ctx, appHash); !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("a signed-out app's registration: %+v %v, want none", target, err)
+	}
+}
+
+// KyIdentity sends every member's logout from one address, very many at once. Valid deliveries
+// never count against it, also when they are answered 503; only invalid tokens are limited.
+func TestLogoutLimitCountsInvalidTokensOnly(t *testing.T) {
+	t.Parallel()
+	e := newSuspendEnv(t)
+	// deliver sends n deliveries at once and counts the answers.
+	deliver := func(n int, token func() string) map[int]int {
+		t.Helper()
+		tokens := make([]string, n)
+		for i := range tokens {
+			tokens[i] = token()
+		}
+		codes := make(chan int, n)
+		for _, tok := range tokens {
+			go func() { codes <- e.idp.logout(e.srv, tok).Code }()
+		}
+		got := map[int]int{}
+		for range n {
+			got[<-codes]++
+		}
+		return got
+	}
+	valid := func(reason any) func() string {
+		return func() string {
+			return e.idp.logoutToken(t, map[string]any{"sub": e.user.SSOSubject, "org_id": suspendOrg, "sid": uuid.NewString(), "ky_reason": reason}, nil)
+		}
+	}
+	e.dir.mu.Lock()
+	e.dir.down = true
+	e.dir.mu.Unlock()
+	if got := deliver(80, valid("org_not_active")); got[http.StatusServiceUnavailable] != 80 {
+		t.Fatalf("80 deliveries with KyIdentity's list unreadable = %v, want 503 for each", got)
+	}
+	if got := deliver(200, valid(nil)); got[http.StatusOK] != 200 {
+		t.Fatalf("200 deliveries at once = %v, want 200 for each", got)
+	}
+	// Signed with another key, so each check also reads KyIdentity's keys again.
+	foreign, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	invalid := func() string { return e.idp.logoutToken(t, map[string]any{"org_id": suspendOrg}, foreign) }
+	// 60 a minute, and at most the 7 others that were being checked with the last of them.
+	if got := deliver(100, invalid); got[http.StatusBadRequest] < 60 || got[http.StatusBadRequest] > 67 || got[http.StatusBadRequest]+got[http.StatusTooManyRequests] != 100 {
+		t.Fatalf("100 invalid tokens at once = %v, want 400 for 60 to 67 and 429 for the rest", got)
+	}
+	if got := deliver(1, invalid); got[http.StatusTooManyRequests] != 1 {
+		t.Fatalf("an invalid token over the limit = %v, want 429", got)
 	}
 }
 
