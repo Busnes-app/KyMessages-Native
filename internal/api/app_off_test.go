@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -317,6 +318,76 @@ func TestCallJoinWhileTheAppIsTurnedOff(t *testing.T) {
 	if got := strings.TrimSpace(requestAnswer(rec)); got != "403 org_not_active" {
 		t.Fatalf("join = %s (%s), want 403 org_not_active", got, rec.Body.String())
 	}
+}
+
+// The same in single mode, with a real directory update between the join's sign-in check and its
+// seat: the pause finds no seat to end, so the join takes its own back out and sends no token. A
+// status that cannot be read refuses the join as unavailable, never as signed out.
+func TestSingleModeCallJoinWhileTheAppIsTurnedOff(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name, want string
+		during     func(t *testing.T, f *removalFixture, users *failingUsers)
+	}{
+		{"app off", "403 org_not_active", func(t *testing.T, f *removalFixture, _ *failingUsers) {
+			directoryUpdate(t, f.srv, "/api/sso/kyidentity/sync", testMultiTenantHMAC, "sub-dana", "dana", "", "", false, "org_not_active", 2)
+		}},
+		{"access ended", "401", func(t *testing.T, f *removalFixture, _ *failingUsers) {
+			directoryUpdate(t, f.srv, "/api/sso/kyidentity/sync", testMultiTenantHMAC, "sub-dana", "dana", "", "", false, "access_ended", 2)
+		}},
+		{"status unknown", "503 unavailable", func(_ *testing.T, _ *removalFixture, users *failingUsers) { users.fail.Store(true) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			rc, users := &raceChat{}, &failingUsers{}
+			f := newRemovalFixtureWith(t, nil, nil, func(st store.Store) store.Store {
+				rc.ChatStore, users.UserStore = st.Chat(), st.Users()
+				return &raceStore{Store: &resetDuringReadStore{Store: st, users: users}, chat: rc}
+			})
+			directoryUpdate(t, f.srv, "/api/sso/kyidentity/sync", testMultiTenantHMAC, "sub-dana", "dana", "", "user", true, "", 1)
+			dana, err := f.st.Users().GetUserBySSO(ctx, "kyidentity", "sub-dana")
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, tok, err := auth.NewSessionManager(f.st, f.cfg.Security).IssueSession(ctx, httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil), dana)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rec := doBearerJSON(t, f.srv, http.MethodPost, f.room+"/members", f.tok["alice"], map[string]any{"user_id": dana.ID}, nil); rec.Code != http.StatusCreated {
+				t.Fatalf("add dana = %d (%s)", rec.Code, rec.Body)
+			}
+			f.join("alice")
+			rc.target = dana.ID
+			rc.hook = func() { tc.during(t, f, users) }
+			rc.armed.Store(true)
+			rec := doBearerJSON(t, f.srv, http.MethodPost, f.room+"/calls/join", tok, map[string]any{"audio": true, "protect_ip": true}, nil)
+			users.fail.Store(false)
+			if rc.armed.Load() {
+				t.Fatal("test setup: nothing happened during the join")
+			}
+			if got := strings.TrimSpace(requestAnswer(rec)); got != tc.want || strings.Contains(rec.Body.String(), "livekit_token") {
+				t.Fatalf("join = %s (%s), want %s without a token", got, rec.Body, tc.want)
+			}
+			state := doBearerJSON(t, f.srv, http.MethodGet, f.room+"/calls/state", f.tok["alice"], nil, nil)
+			if state.Code != http.StatusOK || !strings.Contains(state.Body.String(), f.ids["alice"]) || strings.Contains(state.Body.String(), dana.ID) {
+				t.Fatalf("call state after the refused join = %d (%s), want alice only", state.Code, state.Body)
+			}
+		})
+	}
+}
+
+// failingUsers fails every read of one user while fail is set.
+type failingUsers struct {
+	store.UserStore
+	fail atomic.Bool
+}
+
+func (u *failingUsers) GetUserByID(ctx context.Context, id string) (*store.User, error) {
+	if u.fail.Load() {
+		return nil, errors.New("database is down")
+	}
+	return u.UserStore.GetUserByID(ctx, id)
 }
 
 // A setup managed by the installer follows the same rules on its own directory route.
