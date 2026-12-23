@@ -563,6 +563,9 @@ func TestSingleModeCallJoinWhileTheAppIsTurnedOff(t *testing.T) {
 			if state.Code != http.StatusOK || !strings.Contains(state.Body.String(), f.ids["alice"]) || strings.Contains(state.Body.String(), dana.ID) {
 				t.Fatalf("call state after the refused join = %d (%s), want alice only", state.Code, state.Body)
 			}
+			if left, err := f.st.Chat().PendingCallEvictions(ctx, "", "", 10); err != nil || len(left) != 0 {
+				t.Fatalf("media rooms still to be ended after the refused join: %+v, %v", left, err)
+			}
 		})
 	}
 }

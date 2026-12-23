@@ -13,6 +13,13 @@ import (
 // ChatHubForTest is the server's live socket hub. Test-only.
 func ChatHubForTest(s *Server) *chat.Hub { return s.chatHub }
 
+// SetChatHubForTest replaces the hub the handlers publish on, and returns the one before.
+func SetChatHubForTest(s *Server, h *chat.Hub) *chat.Hub {
+	before := s.chatHub
+	s.chatHub = h
+	return before
+}
+
 // ReconcileCallsForTest runs one call reconciliation tick now. Test-only.
 func ReconcileCallsForTest(s *Server, ctx context.Context) { s.calls.ReconcileTenants(ctx) }
 
@@ -186,5 +193,6 @@ func SetPoolBatchLimitForTest(s *Server, d time.Duration) { s.poolBatchLimit = d
 
 // RefreshPoolEarly is RefreshPool six minutes before a fresh grant would be due.
 func (s *Server) RefreshPoolEarly(ctx context.Context) error {
-	return s.refreshPool(ctx, time.Now(), poolRefreshBefore+6*time.Minute)
+	_, err := s.refreshPool(ctx, time.Now(), poolRefreshBefore+6*time.Minute)
+	return err
 }
