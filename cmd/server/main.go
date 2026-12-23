@@ -267,7 +267,7 @@ func runServerWithConfig(cfg *config.Config, stop chan os.Signal, onReady func(a
 			close(indexesDone)
 		}
 		pairingsDone := make(chan struct{})
-		maintenanceLoop(ctx, st, gate, cfg.Tenancy.IsMultiTenant(), srv.KeepIdleGuests, pairingsDone)
+		maintenanceLoop(ctx, st, gate, cfg.Tenancy.IsMultiTenant(), cfg.AuditRetentionDays, srv.KeepIdleGuests, pairingsDone)
 		<-dbPoolDone
 		<-indexesDone
 		<-agentsDone

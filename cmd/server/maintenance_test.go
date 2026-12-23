@@ -45,7 +45,7 @@ func TestMaintenanceLoopClosesDoneOnCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	done := make(chan struct{})
-	go maintenanceLoop(ctx, nil, everyReplica, false, nil, done)
+	go maintenanceLoop(ctx, nil, everyReplica, false, 0, nil, done)
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
@@ -203,4 +203,23 @@ func TestIndexLoopRetriesUntilBuilt(t *testing.T) {
 			t.Fatal("the loop outlived the server")
 		}
 	})
+}
+
+func TestSweepAudit(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, config.DatabaseConfig{Driver: "sqlite", DSN: filepath.Join(t.TempDir(), "t.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	now := time.Now().UTC()
+	if err := st.Audit().LogAudit(ctx, &store.AuditRecord{Action: "test.old", CreatedAt: now.AddDate(0, 0, -31)}); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ days, left int }{{0, 1}, {32, 1}, {30, 0}} {
+		sweepAudit(ctx, st, c.days, now)
+		if _, n, err := st.Audit().ListAuditRecords(ctx, 0, 1, "test.old"); err != nil || n != c.left {
+			t.Fatalf("with %d days %d rows are left: %v, want %d", c.days, n, err, c.left)
+		}
+	}
 }
