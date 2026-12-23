@@ -175,7 +175,10 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   that vanished are freed then and not when TCP keepalive gives up, unless the operator chose a value in the DSN or, other than 0,
   on the server, database or role (`TestPostgresIdleTransactionTimeout`). It is a statement because PgBouncer refuses
   unknown startup parameters, and has the dial's time limit (`TestPostgresConnectionSetupIsBounded`).
-  Never wait for the network or a timer with a transaction open. `PoolStats` feeds
+  Known limit: it does not free the session locks
+  of `migrations.Run` and `EnsurePostgresOnlineIndexes`, held outside a transaction. If a replica vanishes while it migrates or builds
+  indexes, the others wait at start until PostgreSQL drops its connection (TCP keepalive, about two hours by default) or an
+  operator ends that session (`pg_terminate_backend`). Never wait for the network or a timer with a transaction open. `PoolStats` feeds
   `cmd/server` `dbPoolLoop`, which logs counts only, once a minute, when callers waited.
 - `store.Open(ctx, cfg)` initializes and auto-migrates the configured database backend. On
   PostgreSQL `migrations.Run` holds `pg_advisory_lock(hashtext('kymessages:migrate'))` on one
