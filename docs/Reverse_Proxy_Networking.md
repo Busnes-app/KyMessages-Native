@@ -140,6 +140,9 @@ KyMessages supports two calling modes with zero extra subdomains required for ba
      }
      ```
 
+   - LiveKit gives browsers its own STUN list; `KY_STUN_URLS` covers direct calls only. Without
+     `rtc.stun_servers`, `rtc.turn_servers` or its embedded TURN server on UDP (`turn.udp_port`),
+     LiveKit names public ones. Set one of them in LiveKit's configuration to avoid that.
    - Run LiveKit with `room: {auto_create: false}`. KyMessages creates each room before it issues a
      token, and retires the room when the call's guest seat or the outside-guest switch goes away. With
      auto-create on, a guest's cached 15-minute token would bring a deleted room back.
