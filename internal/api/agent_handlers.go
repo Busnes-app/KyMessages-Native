@@ -15,6 +15,7 @@ import (
 	agentskill "github.com/Busnes-app/ky_server_base/agent-skill"
 	"github.com/Busnes-app/ky_server_base/internal/auth"
 	"github.com/Busnes-app/ky_server_base/internal/config"
+	"github.com/Busnes-app/ky_server_base/internal/sso"
 	"github.com/Busnes-app/ky_server_base/internal/store"
 	"github.com/google/uuid"
 )
@@ -209,8 +210,12 @@ func (s *Server) agentAction(r *http.Request, action string) (ctx context.Contex
 	return ctx, cancel, record
 }
 
+// agentOwnerSignedOut refuses a token for the caller's own bot when their sign-out everywhere already
+// covers the sign-in they use.
+const agentOwnerSignedOut = "You signed out everywhere after this sign-in. Sign in again, then retry."
+
 func (s *Server) handleAgentCreate(w http.ResponseWriter, r *http.Request) {
-	actorUser, _, ok := s.currentUser(w, r)
+	actorUser, sess, ok := s.currentUser(w, r)
 	if !ok {
 		return
 	}
@@ -293,10 +298,18 @@ func (s *Server) handleAgentCreate(w http.ResponseWriter, r *http.Request) {
 		TokenHash:   tokenHash,
 		TokenState:  store.AgentTokenActive,
 		ExpiresAt:   expiresAt,
-		CreatedBy:   s.actorID(r),
+		CreatedBy:   actorUser.ID,
 		CreatedAt:   now,
+		SignedInAt:  sess.IssuedAt,
 	}
-	if err := s.store.Agents().CreateAgent(ctx, a); err != nil {
+	if err := s.store.Agents().CreateAgent(ctx, a); errors.Is(err, store.ErrAgentTokenEnded) {
+		// The account was never used: without it the name can be used in the next attempt.
+		if err := s.store.Users().DeleteUser(ctx, botUser.ID); err != nil {
+			log.Printf("[AGENTS] bot user %s left after a refused agent create: %v", botUser.ID, err)
+		}
+		refuse(http.StatusConflict, agentOwnerSignedOut)
+		return
+	} else if err != nil {
 		// Roll back the backing bot user so no orphan user remains.
 		botUser.Status = "deleted"
 		if uerr := s.store.Users().UpdateUser(ctx, botUser); uerr != nil {
@@ -355,6 +368,10 @@ func (s *Server) disconnectBot(ctx context.Context, botUserID string) {
 }
 
 func (s *Server) handleAgentRotate(w http.ResponseWriter, r *http.Request) {
+	actor, sess, ok := s.currentUser(w, r)
+	if !ok {
+		return
+	}
 	ctx, cancel, record := s.agentAction(r, "agent.rotate")
 	defer cancel()
 	a, ok := s.agentFor(w, r, ctx)
@@ -388,7 +405,12 @@ func (s *Server) handleAgentRotate(w http.ResponseWriter, r *http.Request) {
 	// In hosted multi-tenant mode, renewing a bot token atomically invalidates its uploaded
 	// devices and owner-vouched device list so an admin cannot extend encrypted access
 	// indefinitely without the owner vouching again.
-	if err := s.store.Agents().SetAgentToken(ctx, a.ID, expect, tokenHash, store.AgentTokenActive, expiresAt, hosted); err != nil {
+	if err := s.store.Agents().SetAgentToken(ctx, a.ID, expect, tokenHash, store.AgentTokenActive, expiresAt, hosted, store.AgentIssuer{UserID: actor.ID, SignedInAt: sess.IssuedAt}); err != nil {
+		if errors.Is(err, store.ErrAgentTokenEnded) {
+			record(a.ID, "refused: "+agentOwnerSignedOut)
+			s.writeError(w, http.StatusConflict, agentOwnerSignedOut)
+			return
+		}
 		record(a.ID, "error: "+err.Error())
 		if errors.Is(err, store.ErrNotFound) {
 			s.writeError(w, http.StatusConflict, "The agent changed meanwhile; retry rotation")
@@ -430,7 +452,7 @@ func (s *Server) revokeAgentIf(ctx context.Context, a *store.Agent, state string
 			State:     a.TokenState,
 			Revision:  a.TokenRevision,
 		}
-		err := s.store.Agents().SetAgentToken(ctx, a.ID, expect, "", state, nil, hosted)
+		err := s.store.Agents().SetAgentToken(ctx, a.ID, expect, "", state, nil, hosted, store.AgentIssuer{})
 		if err == nil {
 			a.TokenHash, a.TokenState, a.ExpiresAt = "", state, nil
 			a.TokenRevision++
@@ -553,6 +575,52 @@ func (s *Server) revokeAgentsForOwner(ctx context.Context, ownerUserID string) e
 			Details:  auditFields(outcome, "owner", ownerUserID),
 		})
 		acancel()
+	}
+	return errors.Join(failed...)
+}
+
+// endOwnerAgentTokens answers KyIdentity's logout for the bot tokens of a person who signed out
+// everywhere: those issued with a sign-in up to before end, and nothing else. It spends no jti: a repeated
+// delivery ends no token of a newer sign-in, and tells the live connections again.
+func (s *Server) endOwnerAgentTokens(w http.ResponseWriter, r *http.Request, claims *sso.LogoutClaims, before int64) {
+	owner, ended, err := s.store.Agents().EndOwnerAgentTokens(r.Context(), claims.Subject, claims.OrgID, before, s.config.Tenancy.IsMultiTenant())
+	if errors.Is(err, store.ErrNotFound) {
+		s.writeError(w, 400, "Logout token refused")
+		return
+	}
+	if err != nil {
+		s.writeError(w, 503, "Logout unavailable")
+		return
+	}
+	ctx := context.WithoutCancel(r.Context())
+	told := s.disconnectEndedBots(ctx, owner)
+	for _, a := range ended {
+		s.audit(ctx, "", r, "agent.owner_signed_out", a.ID, auditFields("revoked", "owner", owner))
+	}
+	if told != nil {
+		log.Printf("[AGENTS] live connections of ended bot tokens not told (KyIdentity sends the sign-out again): %v", told)
+		s.writeError(w, 503, "Logout unavailable")
+		return
+	}
+	s.writeJSON(w, 200, map[string]bool{"logged_out": len(ended) > 0})
+}
+
+// disconnectEndedBots closes the sockets of the owner's bots that have no token, on every
+// replica, whenever it ended: a repeated sign-out reaches those an earlier, failed notice left
+// open. A bot whose token was renewed since stays connected.
+func (s *Server) disconnectEndedBots(ctx context.Context, ownerUserID string) error {
+	if ownerUserID == "" {
+		return nil
+	}
+	agents, err := s.store.Agents().ListAgentsByOwner(ctx, ownerUserID)
+	if err != nil {
+		return err
+	}
+	var failed []error
+	for _, a := range agents {
+		if a.TokenState != store.AgentTokenActive {
+			failed = append(failed, s.chatHub.RevokeUser(ctx, a.UserID))
+		}
 	}
 	return errors.Join(failed...)
 }

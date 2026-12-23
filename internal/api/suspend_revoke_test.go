@@ -69,7 +69,7 @@ func newSuspendEnv(t *testing.T) *suspendEnv {
 		t.Fatal(err)
 	}
 	botTok := auth.AgentTokenPrefix + crypto.RandomHex(32)
-	if err := st.Agents().CreateAgent(ctx, &store.Agent{ID: "agt_s6", UserID: botID, Username: "s6bot", OwnerUserID: user.ID, TokenHash: crypto.SHA256Hex([]byte(botTok)), TokenState: store.AgentTokenActive, CreatedBy: user.ID, CreatedAt: time.Now()}); err != nil {
+	if err := st.Agents().CreateAgent(ctx, &store.Agent{ID: "agt_s6", UserID: botID, Username: "s6bot", OwnerUserID: user.ID, TokenHash: crypto.SHA256Hex([]byte(botTok)), TokenState: store.AgentTokenActive, CreatedBy: user.ID, CreatedAt: time.Now(), SignedInAt: time.Now().Unix()}); err != nil {
 		t.Fatal(err)
 	}
 
