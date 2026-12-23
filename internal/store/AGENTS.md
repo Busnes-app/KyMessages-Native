@@ -170,7 +170,12 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   answers would hold every slot queued behind it until TCP gives up (about two minutes;
   `TestPostgresPoolDialIsBounded`). Idle connections default to the open limit (no reconnect
   after each burst), and each connection retires at its own time between 80% and 100% of
-  `ConnMaxLifetime` (dropped when next taken, `ResetSession`). `PoolStats` feeds
+  `ConnMaxLifetime` (dropped when next taken, `ResetSession`). Each new connection sets
+  `idle_in_transaction_session_timeout` to 1 minute (`setIdleTxTimeout`), so the row locks of a replica
+  that vanished are freed then and not when TCP keepalive gives up, unless the operator chose a value in the DSN or, other than 0,
+  on the server, database or role (`TestPostgresIdleTransactionTimeout`). It is a statement because PgBouncer refuses
+  unknown startup parameters, and has the dial's time limit (`TestPostgresConnectionSetupIsBounded`).
+  Never wait for the network or a timer with a transaction open. `PoolStats` feeds
   `cmd/server` `dbPoolLoop`, which logs counts only, once a minute, when callers waited.
 - `store.Open(ctx, cfg)` initializes and auto-migrates the configured database backend. On
   PostgreSQL `migrations.Run` holds `pg_advisory_lock(hashtext('kymessages:migrate'))` on one
