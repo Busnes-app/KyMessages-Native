@@ -1,11 +1,15 @@
 package chat
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"hash/fnv"
+	"log"
+	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/rtc"
@@ -15,12 +19,20 @@ import (
 
 const roomOwnerTTL = 90 * time.Second
 
+// callCheckLimit is how long a call may go without a completed ownedRoom before this replica
+// stops extending its ownership, which then runs out unless a check succeeds first: a replica
+// that can hold its calls but no longer look after them passes them on. Measured with a database
+// 5 ms away and 5 connections: a pass checks about 160 calls, and none of 300 waited longer than
+// 90 seconds. About 1,500 calls would reach the limit.
+const callCheckLimit = 5 * time.Minute
+
 // Room affinity keeps each room's latency-sensitive seats and SDP on one process. The
 // database holds a fenced recovery record, not a second distributed signaling engine.
 type roomRouting struct {
 	holder    string
 	afterFunc func(time.Duration, func()) *time.Timer
 	locks     [64]sync.Mutex // bounded stripes; colliding rooms only serialize control operations
+	passes    atomic.Int64   // reconciliation passes so far
 }
 
 func (m *CallManager) EnableRoomRouting() {
@@ -45,24 +57,87 @@ func (m *CallManager) ClaimRoom(ctx context.Context, tenant, room string) error 
 	return err
 }
 
+// leaseLocked is this replica's ownership of c as it knows it.
+func (m *CallManager) leaseLocked(c *activeCall) store.CallLease {
+	return store.CallLease{TenantID: c.session.TenantID, RoomID: c.session.RoomID, Holder: m.routing.holder, Generation: c.session.OwnerGeneration}
+}
+
 // ownedRoom is serialized by the room stripe. A new generation recovers the persisted
 // call identity/policy, retires old media and requires peers to rejoin with fresh credentials.
 func (m *CallManager) ownedRoom(ctx context.Context, tenant, room string) (*activeCall, error) {
-	lease, err := m.chatStore.AcquireCallRoom(ctx, tenant, room, m.routing.holder, roomOwnerTTL)
-	if err != nil {
-		return nil, err
-	}
+	return m.ownedRoomDraining(ctx, tenant, room, m.drainOrg(tenant))
+}
+
+func (m *CallManager) drainOrg(tenant string) func(context.Context) error {
+	return func(ctx context.Context) error { return m.DrainCleanup(ctx, tenant, "") }
+}
+
+func (m *CallManager) ownedRoomDraining(ctx context.Context, tenant, room string, drain func(context.Context) error) (*activeCall, error) {
 	m.mu.Lock()
 	cached := m.calls[room]
+	var lease store.CallLease
+	overdue := false
+	if cached != nil {
+		lease, overdue = m.leaseLocked(cached), time.Since(cached.checked) > callCheckLimit
+	}
 	m.mu.Unlock()
+	if overdue {
+		// Extended only once this check has succeeded.
+		if held, err := m.chatStore.CallRoomHeld(ctx, lease); err != nil {
+			return nil, err
+		} else if !held {
+			return nil, store.ErrCallOwnerLost
+		}
+	} else {
+		var err error
+		if lease, err = m.chatStore.AcquireCallRoom(ctx, tenant, room, m.routing.holder, roomOwnerTTL); err != nil {
+			return nil, err
+		}
+	}
+	c, err := m.checkOwned(ctx, lease, cached, drain)
+	if err != nil || c == nil {
+		return nil, err
+	}
+	if overdue {
+		kept, err := m.chatStore.RenewCallRooms(ctx, []store.CallLease{lease}, roomOwnerTTL)
+		if err != nil {
+			return nil, err
+		}
+		if len(kept) == 0 { // ran out during the check, or only locked just now: then the next pass extends it
+			if held, err := m.chatStore.CallRoomHeld(ctx, lease); err != nil {
+				return nil, err
+			} else if !held {
+				return nil, store.ErrCallOwnerLost
+			}
+		}
+	}
+	m.mu.Lock()
+	c.checked = time.Now()
+	m.mu.Unlock()
+	return c, nil
+}
+
+// checkOwned brings the cached call in line with the database under lease.
+func (m *CallManager) checkOwned(ctx context.Context, lease store.CallLease, cached *activeCall, drain func(context.Context) error) (_ *activeCall, err error) {
+	tenant, room := lease.TenantID, lease.RoomID
 	if cached == nil || cached.session.OwnerGeneration != lease.Generation {
 		previousOwner := cached != nil
+		if previousOwner {
+			// Its ownership ran out. Unless the recovery succeeds, don't extend the new one.
+			defer func(old *activeCall) {
+				if err != nil {
+					m.mu.Lock()
+					old.checked = time.Time{}
+					m.mu.Unlock()
+				}
+			}(cached)
+		}
 		session, err := m.chatStore.RecoverCallSession(ctx, lease)
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			return nil, err
 		}
 		if errors.Is(err, store.ErrNotFound) {
-			return nil, m.DrainCleanup(ctx, tenant, "")
+			return nil, drain(ctx)
 		}
 		policy, err := m.chatStore.GetTenant(ctx, tenant)
 		if err != nil {
@@ -84,7 +159,7 @@ func (m *CallManager) ownedRoom(ctx context.Context, tenant, room string) (*acti
 		}
 	}
 	if cached.ending {
-		return nil, m.endOwnedRoom(ctx, cached)
+		return nil, m.endOwnedRoom(ctx, cached, drain)
 	}
 	fresh, err := m.chatStore.GetActiveCallSession(ctx, tenant, room)
 	if err != nil {
@@ -131,13 +206,18 @@ func (m *CallManager) ownedRoom(ctx context.Context, tenant, room string) (*acti
 	m.mu.Unlock()
 	if empty {
 		// A newly recovered owner has no cached peers and still permits a fresh rejoin.
-		return nil, m.endOwnedRoom(ctx, cached)
+		return nil, m.endOwnedRoom(ctx, cached, drain)
 	}
 	if len(removed) > 0 {
 		// Roster revocation must not wait for media cleanup or an epoch change.
 		m.broadcastState(ctx, room, roster)
 	}
-	if err := m.DrainCleanup(ctx, tenant, ""); err != nil {
+	if err := drain(ctx); err != nil {
+		if !changed && fresh.Mode != store.CallModeSFULiveKit {
+			m.mu.Lock()
+			cached.checked = time.Now() // this call needs nothing from the SFU
+			m.mu.Unlock()
+		}
 		return nil, err
 	}
 	if changed {
@@ -150,7 +230,7 @@ func (m *CallManager) ownedRoom(ctx context.Context, tenant, room string) (*acti
 
 // endOwnedRoom retains explicit end intent across a failed durable write. Empty recovery
 // caches remain distinct: only a failed start or a previously populated call enters here.
-func (m *CallManager) endOwnedRoom(ctx context.Context, c *activeCall) error {
+func (m *CallManager) endOwnedRoom(ctx context.Context, c *activeCall, drain func(context.Context) error) error {
 	m.mu.Lock()
 	c.ending = true
 	state := m.buildStateLocked(c, false)
@@ -163,7 +243,7 @@ func (m *CallManager) endOwnedRoom(ctx context.Context, c *activeCall) error {
 	m.mu.Lock()
 	m.forgetRoomLocked(c.session.RoomID)
 	m.mu.Unlock()
-	return m.DrainCleanup(ctx, c.session.TenantID, "")
+	return drain(ctx)
 }
 
 func (m *CallManager) forgetRoomLocked(room string) {
@@ -235,7 +315,7 @@ func (m *CallManager) joinOwned(ctx context.Context, req JoinCallRequest) (respo
 		if err != nil {
 			return nil, err
 		}
-		c = &activeCall{session: store.CallSession{ID: "call_" + uuid.Must(uuid.NewV7()).String(), TenantID: req.TenantID, RoomID: req.RoomID, Mode: store.CallModeP2PMesh, Epoch: 1, StartedBy: req.UserID, OwnerID: lease.Holder, OwnerGeneration: lease.Generation}, tenant: *tenant, peers: make(map[string]*callPeer)}
+		c = &activeCall{session: store.CallSession{ID: "call_" + uuid.Must(uuid.NewV7()).String(), TenantID: req.TenantID, RoomID: req.RoomID, Mode: store.CallModeP2PMesh, Epoch: 1, StartedBy: req.UserID, OwnerID: lease.Holder, OwnerGeneration: lease.Generation}, tenant: *tenant, peers: make(map[string]*callPeer), checked: time.Now()}
 	}
 	peerID := "peer_" + uuid.Must(uuid.NewV7()).String()
 	if previous != nil {
@@ -301,7 +381,7 @@ func (m *CallManager) joinOwned(ctx context.Context, req JoinCallRequest) (respo
 				c.session = session
 				m.calls[req.RoomID] = c
 				m.mu.Unlock()
-				err = errors.Join(err, m.endOwnedRoom(cleanupCtx, c))
+				err = errors.Join(err, m.endOwnedRoom(cleanupCtx, c, m.drainOrg(req.TenantID)))
 			} else {
 				err = errors.Join(err, m.chatStore.QueueOwnedCallSeatRemoval(cleanupCtx, &session, seat))
 			}
@@ -771,16 +851,95 @@ func (m *CallManager) stepDownOwned(room, call string) {
 	_ = m.migrateOwnedPeers(ctx, c, reason)
 }
 
-func (m *CallManager) reconcileOwned(ctx context.Context) {
+// renewOwned keeps this replica's hold on its calls in one statement, however many there are,
+// and returns the rooms it still holds. Checking the calls one by one (reconcileOwned) may take
+// longer than a pass has. A call past callCheckLimit is left to its own check.
+func (m *CallManager) renewOwned(ctx context.Context) []string {
 	m.mu.Lock()
-	rooms := make(map[string]string, len(m.calls))
-	for room, c := range m.calls {
-		rooms[room] = c.session.TenantID
+	leases, overdue := make([]store.CallLease, 0, len(m.calls)), 0
+	for _, c := range m.calls {
+		if time.Since(c.checked) > callCheckLimit {
+			overdue++
+			continue
+		}
+		leases = append(leases, m.leaseLocked(c))
 	}
 	m.mu.Unlock()
-	for room, tenant := range rooms {
+	if overdue > 0 {
+		log.Printf("[CALL] %d calls could not be checked for %s; their ownership runs out unless a check succeeds", overdue, callCheckLimit)
+	}
+	kept, err := m.chatStore.RenewCallRooms(ctx, leases, roomOwnerTTL)
+	if err != nil {
+		log.Printf("[CALL] ownership renewal failed; tried again next pass: %v", err)
+	}
+	return kept
+}
+
+// reconcileOwned checks this replica's calls against the database until ctx ends: first those
+// renewOwned did not renew, which another replica may own by now, then those checked longest ago,
+// so every call has its turn. Only an answer of the database ends a call here, never a pass that
+// ran out of time.
+func (m *CallManager) reconcileOwned(ctx context.Context, kept []string) {
+	type owned struct {
+		room, tenant string
+		unsure       bool
+		reconciled   int64
+	}
+	held := make(map[string]bool, len(kept))
+	for _, room := range kept {
+		held[room] = true
+	}
+	m.mu.Lock()
+	rooms := make([]owned, 0, len(m.calls))
+	for room, c := range m.calls {
+		rooms = append(rooms, owned{room, c.session.TenantID, !held[room], c.reconciled})
+	}
+	m.mu.Unlock()
+	slices.SortFunc(rooms, func(a, b owned) int {
+		if a.unsure != b.unsure {
+			if a.unsure {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(a.reconciled, b.reconciled)
+	})
+	pass := m.routing.passes.Add(1)
+	// In one pass, an SFU that doesn't answer is waited for once, and so is an org whose clean-up
+	// takes too long for another reason: neither holds up the checks of every other call.
+	var mediaDown error
+	slow := map[string]error{}
+	drain := func(tenant string) func(context.Context) error {
+		return func(ctx context.Context) error {
+			if mediaDown != nil {
+				return mediaDown
+			}
+			if slow[tenant] != nil {
+				return slow[tenant]
+			}
+			dctx, cancel := context.WithTimeout(ctx, m.reconcileTimeout/4)
+			defer cancel()
+			err := m.DrainCleanup(dctx, tenant, "")
+			if errors.Is(err, errSFUNoAnswer) {
+				mediaDown = err
+			} else if err != nil && dctx.Err() != nil {
+				slow[tenant] = err
+			}
+			return err
+		}
+	}
+	for _, r := range rooms {
+		if ctx.Err() != nil {
+			return
+		}
+		room := r.room
 		unlock := m.lockRoom(room)
-		_, err := m.ownedRoom(ctx, tenant, room)
+		m.mu.Lock()
+		if c := m.calls[room]; c != nil {
+			c.reconciled = pass // even if it fails, so it cannot hold back the others
+		}
+		m.mu.Unlock()
+		_, err := m.ownedRoomDraining(ctx, r.tenant, room, drain(r.tenant))
 		if errors.Is(err, store.ErrCallOwnerLost) || errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrForbidden) {
 			m.mu.Lock()
 			m.forgetRoomLocked(room)
