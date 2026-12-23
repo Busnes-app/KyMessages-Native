@@ -188,7 +188,7 @@ interface EnrollingRecord {
 /** Set while this device took on an identity but is not yet both signed and listed. */
 const ENROLLING = 'identity:enrolling';
 
-function abortable<T>(p: Promise<T>, signal?: AbortSignal, late?: () => Error | undefined): Promise<T> {
+export function abortable<T>(p: Promise<T>, signal?: AbortSignal, late?: () => Error | undefined): Promise<T> {
   if (!signal) return p;
   const timedOut = late?.();
   if (timedOut) return Promise.reject(timedOut);
@@ -553,10 +553,10 @@ export class Identity {
    * evaluates the winner) and answers the members whose pin is now exactly the key proposed,
    * with no pending change. A failure commits nothing and throws. Lock held.
    */
-  async commitFirstSights(sights: Map<string, string>): Promise<Set<string>> {
+  async commitFirstSights(sights: Map<string, string>, server = this.ctx.server): Promise<Set<string>> {
     const ok = new Set<string>();
     if (sights.size === 0) return ok;
-    await this.syncPins(sights);
+    await this.syncPins(sights, undefined, undefined, server);
     for (const [user, fp] of sights) {
       const pin = await this.ctx.store.get<PinRecord>(pinKey(user));
       if (pin?.fingerprint === fp && !(await this.ctx.store.get(changeKey(user)))) ok.add(user);
@@ -630,8 +630,8 @@ export class Identity {
    * verified device syncs the pin set first, so no first sight is decided against a stale set.
    * A failed sync fails the check; it never decides trust by itself.
    */
-  async beforeTrust(): Promise<void> {
-    if (await this.local()) await this.syncPins();
+  async beforeTrust(server = this.ctx.server): Promise<void> {
+    if (await this.local()) await this.syncPins(undefined, undefined, undefined, server);
   }
 
   /**
@@ -1198,7 +1198,7 @@ export class Identity {
    * pinned first wins (this device's key for that member becomes a pending change). Lock held.
    */
   async syncPins(sights: ReadonlyMap<string, string> = new Map(), accept?: { user: string; previous: string; fingerprint: string },
-    verify?: { user: string; fingerprint: string; verified: boolean }): Promise<void> {
+    verify?: { user: string; fingerprint: string; verified: boolean }, server = this.ctx.server): Promise<void> {
     const l = await this.local();
     if (!l) {
       if (accept) throw new Error('Only a verified device can accept an identity change.');
@@ -1207,7 +1207,7 @@ export class Identity {
     const seeds = await this.seeds(l);
     const mark = pinsMark(l);
     for (let attempt = 0; attempt < 3; attempt++) {
-      const { tenant_id, master } = await this.ctx.server.getMaster();
+      const { tenant_id, master } = await server.getMaster();
       if (!master || !validMaster(master) || tenant_id !== l.tenant_id || master.version !== l.version ||
         pqc.fingerprint(master.master_key) !== l.fingerprint ||
         !pqc.verifyMaster(master.master_key, tenant_id, this.ctx.userId, master.self_signature)) {
@@ -1353,7 +1353,7 @@ export class Identity {
         const sealed = pqc.pinsSeal(seeds.master, l.tenant_id, this.ctx.userId, counter + 1, b64(JSON.stringify(merged)));
         const signature = pqc.signPinsWrite(seeds.master, l.tenant_id, this.ctx.userId, l.version, counter + 1, sealed);
         try {
-          await this.ctx.server.putPins(l.version, counter, sealed, signature);
+          await server.putPins(l.version, counter, sealed, signature);
         } catch (e) {
           if (!(e instanceof Conflict)) throw e;
           continue; // refetch: the winner's set is merged (and an accept checked) again

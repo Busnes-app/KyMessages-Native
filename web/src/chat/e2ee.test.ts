@@ -7,7 +7,9 @@ import { CryptoEngine, EARLY, NotVerified } from '../crypto/engine';
 import { FakeKeyServer, TENANT } from '../crypto/fakeKeyServer';
 import { pqc } from '../pqc/index';
 import { isTransient } from '../crypto/records';
+import { sendMessage } from './client';
 import { httpFake, type Block } from './httpFake';
+import { SEAL_WAIT_MS } from './unsentSends';
 import { openCryptoStore } from '../crypto/store';
 import { parseMessage } from './types';
 
@@ -792,7 +794,7 @@ describe('Round 4: the retry pipeline over the real key routes', () => {
       backup = 'down';
       await sealRoomMessage('r1', { type: 'text', body: 'backed up later' });
       await vi.waitFor(() => expect(puts).toBe(1));
-      expect(encryptionRetry()).toEqual({ pending: true, exhausted: false });
+      await vi.waitFor(() => expect(encryptionRetry()).toEqual({ pending: true, exhausted: false }), { interval: 1 });
       // Five scheduled retries, each awaiting a drain that fails, then no more by itself.
       // Each retry fires once the previous one finished (real async work) and scheduled it.
       for (let i = 0; i < 5; i++) await until(() => puts === i + 2);
@@ -1823,6 +1825,94 @@ describe('Round 9: correlated reset holds, direct restart, live verdicts & hygie
     await sealRoomMessage('r1', { type: 'text', body: 'secret' }, m); // a new Send, or Retry
     expect(server.sent.length).toBeGreaterThan(sent);
     bob.close();
+  });
+});
+
+describe('sending while the key server is busy', () => {
+  const people = async (block: (route: string) => Response | Promise<undefined> | undefined) => {
+    const server = new FakeKeyServer();
+    const posts: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(httpFake(server, 'u_alice', { fn: (method, path, body) => {
+      if (`${method} ${path}` !== 'POST /api/v1/rooms/r1/messages') return block(`${method} ${path}`);
+      posts.push(body.idempotency_key);
+      return json({ message: { id: `m_${posts.length}`, room_id: 'r1', sender_id: 'u_alice', encoding: 'e2ee_room_v1', body: body.body } });
+    } })));
+    const open = async (user: string) => {
+      const e = await CryptoEngine.open(user, server.as(user), await openCryptoStore(`${user}_busy_${crypto.randomUUID()}`));
+      await (await e.prepareIdentity()).commit();
+      return e;
+    };
+    await startE2EE('u_alice');
+    await (await prepareIdentity()).commit();
+    const [bob, dora] = [await open('u_bob'), await open('u_dora')];
+    server.join('r1', 'u_alice', 'u_bob');
+    const send = async (key: string) => {
+      const unsent = { key, room_id: 'r1', room_name: '', body: key, files: [], sent_at: Date.now() };
+      await saveUnsent(unsent);
+      return sendMessage({ roomId: 'r1', body: key, files: [], idempotencyKey: key, unsent });
+    };
+    return { server, posts, send, close: () => { bob.close(); dora.close(); } };
+  };
+
+  it.each(['the first try stopped at the devices', 'it waited behind another message'])('gives nobody added since a message, although %s', async (what) => {
+    let busy = 0;
+    let turnedAway = 0;
+    const { server, posts, send, close } = await people((route) => (route === 'POST /api/v1/keys/query' && busy-- > 0 ? (turnedAway++, json({ error: 'busy' }, 429)) : undefined));
+    busy = 1;
+    const sends = (what.includes('behind') ? ['msg_first', 'msg_second'] : ['msg_only']).map((k) => send(k).catch((e: unknown) => e));
+    await vi.waitFor(() => expect(turnedAway).toBe(1));
+    await vi.waitFor(async () => expect((await listUnsent()).every((m) => m.members?.join() === 'u_alice,u_bob')).toBe(true));
+    server.join('r1', 'u_dora');
+    for (const e of await Promise.all(sends)) expect(e).toMatchObject({ userId: 'u_dora' });
+    expect(server.sent.filter((m) => m.to === 'u_dora')).toEqual([]);
+    expect(posts).toEqual([]);
+    close();
+  });
+
+  it.each(['GET /api/v1/keys/master', 'POST /api/v1/keys/query', 'POST /api/v1/keys/claim', 'PUT /api/v1/to-device'])('says when the server wants to be asked again: %s', async (route) => {
+    let busy = false;
+    const { close } = await people((r) => (busy && r === route ? new Response('{}', { status: 429, headers: { 'Retry-After': '60' } }) : undefined));
+    busy = true;
+    await expect(sealRoomMessage('r1', { type: 'text', body: 'x' })).rejects.toMatchObject({ status: 429, retryAfterMs: 60_000 });
+    close();
+  });
+
+  it('stops waiting for the encryption lock when told to', async () => {
+    let silent = false;
+    let held = 0;
+    const { close } = await people((r) => (silent && r === 'POST /api/v1/keys/query' ? (held++, new Promise<undefined>(() => undefined)) : undefined));
+    silent = true;
+    const [holder, waiting] = [new AbortController(), new AbortController()];
+    const first = sealRoomMessage('r1', { type: 'text', body: 'holds the lock' }, undefined, holder.signal).catch((e: unknown) => e);
+    await vi.waitFor(() => expect(held).toBe(1));
+    const second = sealRoomMessage('r1', { type: 'text', body: 'waits' }, undefined, waiting.signal).catch((e: unknown) => e);
+    waiting.abort(new Error('time is up'));
+    expect(String(await second)).toContain('time is up');
+    holder.abort(new Error('done'));
+    expect(String(await first)).toContain('done');
+    close();
+  });
+
+  it.each(['GET /api/v1/keys/master', 'GET /api/v1/rooms/r1', 'POST /api/v1/keys/query', 'POST /api/v1/keys/claim', 'PUT /api/v1/to-device'])('ends a message held up at %s, and the next one goes out', async (route) => {
+    let asked = 0;
+    let silent = false;
+    // The member list is asked for once as Send is pressed; the second time is the encryption's.
+    const at = route === 'GET /api/v1/rooms/r1' ? 2 : 1;
+    const { posts, send, close } = await people((r) => (silent && r === route && ++asked === at ? new Promise<undefined>(() => undefined) : undefined));
+    const limits: (() => void)[] = [];
+    const start = globalThis.setTimeout;
+    vi.spyOn(globalThis, 'setTimeout').mockImplementation(((f: () => void, ms?: number, ...a: unknown[]) =>
+      (ms === SEAL_WAIT_MS ? limits.push(f) : start(f, ms, ...a))) as typeof setTimeout);
+    silent = true;
+    const first = send('msg_first').catch((e: unknown) => e);
+    await vi.waitFor(() => expect(asked).toBe(at));
+    const second = send('msg_second');
+    await vi.waitFor(() => expect(limits).toHaveLength(2));
+    limits[0](); // the first one's time is up
+    expect(String(await first)).toContain('did not answer in time');
+    expect((await second).id).toBe('m_1');
+    expect(posts).toEqual(['msg_second']);
+    close();
   });
 });
 

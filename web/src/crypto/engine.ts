@@ -123,6 +123,8 @@ export interface Mail {
 }
 
 export interface KeyServer extends IdentityServer {
+  /** The same server, whose requests also end with signal. */
+  within(signal: AbortSignal): KeyServer;
   /** POST /api/v1/keys/upload; answers the stored one-time key count and whether a fallback key is live. */
   upload(req: UploadRequest): Promise<{ count: number; fallback: boolean }>;
   query(userIds: string[], signal?: AbortSignal): Promise<QueryResult>;
@@ -673,17 +675,17 @@ export class CryptoEngine {
    *    final key (a bot: on the owner's final bot list with the same keys), and matches its pin.
    * 5. Nothing is pinned or shared before 1–4; first sights wait for the synced pin set.
    */
-  async verifiedDevices(userIds: string[], self?: OwnView): Promise<Target[]> {
+  async verifiedDevices(userIds: string[], self?: OwnView, server = this.server): Promise<Target[]> {
     // A pin sync that fails: seeds of an identity the server no longer publishes mean this device
     // must verify again; a rolled-back pin set is the verdict the gate shows; anything else is
     // retried.
     function pinSyncFailed(e: unknown): never {
       if (e instanceof IdentityMoved) throw new NotVerified();
       if (e instanceof Rollback) throw e;
-      throw new Transient(e instanceof Error ? e.message : 'Could not sync pinned identities');
+      throw e instanceof Transient ? e : new Transient(e instanceof Error ? e.message : 'Could not sync pinned identities');
     }
     // One authenticated pin sync before the whole check; a failure fails the check.
-    await this.identity.beforeTrust().catch(pinSyncFailed);
+    await this.identity.beforeTrust(server).catch(pinSyncFailed);
 
     // 1. Collect every batch: each user's devices and bot list from the batch that named them,
     // and every master key record any batch showed (a bot's owner comes with its list).
@@ -696,9 +698,9 @@ export class CryptoEngine {
       const batch = ids.slice(i, i + BATCH);
       let listed: QueryResult;
       try {
-        listed = await this.server.query(batch);
+        listed = await server.query(batch);
       } catch (e) {
-        throw new Transient(e instanceof Error ? e.message : 'Could not list devices');
+        throw e instanceof Transient ? e : new Transient(e instanceof Error ? e.message : 'Could not list devices');
       }
       if (tenant !== undefined && listed.tenant_id !== tenant) throw new Transient('The key server answered for another organization');
       tenant = listed.tenant_id;
@@ -795,7 +797,7 @@ export class CryptoEngine {
     // peer device pin is persisted: if the own identity moved, nothing new is pinned.
     let committed: Set<string>;
     try {
-      committed = await this.identity.commitFirstSights(sights);
+      committed = await this.identity.commitFirstSights(sights, server);
     } catch (e) {
       this.identity.afterWrites();
       pinSyncFailed(e);
@@ -833,11 +835,11 @@ export class CryptoEngine {
    * and could outlive a removal (whose member would keep getting keys). Two small requests per
    * send buy both.
    */
-  private async devicesInRoom(roomId: string, self?: OwnView): Promise<{ members: string[]; devices: Target[] }> {
-    const members = [...new Set(await this.server.roomMembers(roomId))];
+  private async devicesInRoom(roomId: string, self?: OwnView, server = this.server): Promise<{ members: string[]; devices: Target[] }> {
+    const members = [...new Set(await server.roomMembers(roomId))];
     // The user's own entry is always read, so self can be answered from the same query.
     const ids = self && !members.includes(this.userId) ? [...members, this.userId] : members;
-    return { members, devices: await this.verifiedDevices(ids, self) };
+    return { members, devices: await this.verifiedDevices(ids, self, server) };
   }
 
   /**
@@ -1125,7 +1127,7 @@ export class CryptoEngine {
   }
 
   /** Claims one-time keys for targets with no Olm session and opens sessions to them. */
-  private async openOlmSessions(targets: Target[]): Promise<void> {
+  private async openOlmSessions(targets: Target[], server = this.server): Promise<void> {
     const missing: Target[] = [];
     for (const t of targets) {
       if ((await this.store.list<OlmRecord>(`olm:${t.curve25519}:`)).length === 0) missing.push(t);
@@ -1135,7 +1137,7 @@ export class CryptoEngine {
       for (let i = 0; i < missing.length; i += BATCH) {
         const batch = missing.slice(i, i + BATCH);
         const byDevice = new Map(batch.map((t) => [devKey(t), t]));
-        const claimed = await this.server.claim(batch.map((t) => ({ user_id: t.user_id, device_id: t.device_id })));
+        const claimed = await server.claim(batch.map((t) => ({ user_id: t.user_id, device_id: t.device_id })));
         const puts: [string, unknown][] = [];
         for (const c of claimed) {
           const t = byDevice.get(devKey(c));
@@ -1214,8 +1216,8 @@ export class CryptoEngine {
   }
 
   /** Sends the session's key, from its current index, to targets over Olm. */
-  private async shareRoomKey(roomId: string, session: GroupSession, targets: Target[]): Promise<Target[]> {
-    await this.openOlmSessions(targets);
+  private async shareRoomKey(roomId: string, session: GroupSession, targets: Target[], server = this.server): Promise<Target[]> {
+    await this.openOlmSessions(targets, server);
     const sessionKey = session.sessionKey();
     const content = { room_id: roomId, session_id: session.sessionId, session_key: sessionKey, device_id: this.deviceId };
     const messages: ToDeviceMessage[] = [];
@@ -1260,16 +1262,18 @@ export class CryptoEngine {
     // Ratchets are saved before anything leaves, so a crash never reuses a message key.
     await this.store.write(puts);
     for (let i = 0; i < messages.length; i += BATCH) {
-      await this.server.sendToDevice(this.deviceId, messages.slice(i, i + BATCH));
+      await server.sendToDevice(this.deviceId, messages.slice(i, i + BATCH));
     }
     return sent;
   }
 
   /**
    * Encrypts a room message into an e2ee_room_v1 envelope (a JSON string), sharing or rotating
-   * the room's Megolm session first as needed.
+   * the room's Megolm session first as needed. signal ends the wait for the lock and every
+   * request, as a lost connection would.
    */
-  encrypt(roomId: string, inner: Omit<RoomInner, 'room_id'>, unsent?: UnsentMessage): Promise<string> {
+  encrypt(roomId: string, inner: Omit<RoomInner, 'room_id'>, unsent?: UnsentMessage, signal?: AbortSignal): Promise<string> {
+    const server = signal ? this.server.within(signal) : this.server;
     return this.locked(async () => {
       try {
         // An unverified device trusts no one, so its message would reach no one, silently: it is
@@ -1280,7 +1284,7 @@ export class CryptoEngine {
         if (!(await this.identity.isVerified())) throw new NotVerified();
         // devicesInRoom refuses (NotVerified) unless this device is trusted by the send's own query.
         const known = new Set<string>();
-        const { members, devices } = await this.devicesInRoom(roomId, { trusted: false, known });
+        const { members, devices } = await this.devicesInRoom(roomId, { trusted: false, known }, server);
         // Judged by the very members the keys go to below, so nobody can join in between.
         if (unsent) await this.unsent.meantFor(unsent, members);
         const outKey = `out:${roomId}`;
@@ -1311,7 +1315,7 @@ export class CryptoEngine {
           }
           const need = devices.filter((d) => out!.shared[devKey(d)] !== sharedTag(d));
           if (need.length > 0) {
-            for (const t of await this.shareRoomKey(roomId, session, need)) out.shared[devKey(t)] = sharedTag(t);
+            for (const t of await this.shareRoomKey(roomId, session, need, server)) out.shared[devKey(t)] = sharedTag(t);
           }
           const others = members.filter((id) => id !== this.userId);
           if (others.length > 0 && !Object.keys(out.shared).some((k) => k.split('\n')[0] !== this.userId)) {
@@ -1339,7 +1343,7 @@ export class CryptoEngine {
         this.reportVerdict(e);
         throw e;
       }
-    });
+    }, signal);
   }
 
   private roomKeyRef(to: { user_id: string; device_id: string }, roomId: string, sessionId: string): RoomKeyRef {

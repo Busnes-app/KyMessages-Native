@@ -87,6 +87,8 @@ beforeEach(() => {
       if (!m) stored.push(m = { id: `msg_${stored.length + 1}`, seq: stored.length + 2, room_id: id, body: b.body, key: b.idempotency_key });
       return answer(m);
     }
+    const detail = url.match(/\/rooms\/([^/]+)$/)?.[1];
+    if (detail) return json({ room: room(detail, detail), member: { room_id: detail, user_id: 'u_alice' }, members: fakeUnsent.members.map((u) => ({ room_id: detail, user_id: u })) });
     if (url.includes('/messages')) return json({ messages: stored.filter((m) => m.room_id === id).map(wire), has_more: false });
     return json({});
   }));
@@ -461,4 +463,17 @@ describe('keeping messages', () => {
     expect(page.in.queryByText('kept.bin')).toBeNull();
     expect(posts).toEqual([]);
   });
+});
+
+it('goes out by itself, once and in order, when the key server was busy for a moment', async () => {
+  fakeUnsent.busy = 1;
+  const page = await open();
+  say(page, 'first');
+  say(page, 'second');
+  await settle();
+  expect(posts).toEqual([]);
+  expect(page.in.queryByRole('button', { name: 'Retry' })).toBeNull();
+  const written = [...fakeUnsent.kept.values()].sort((a, b) => a.body.localeCompare(b.body)).map((m) => m.key);
+  await waitFor(() => expect(fakeUnsent.kept.size).toBe(0), { timeout: 4000 });
+  expect(posts).toEqual(written);
 });

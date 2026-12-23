@@ -53,6 +53,8 @@ afterEach(() => {
   window.history.replaceState(null, '', '/');
 });
 
+const roomDetail = { room: { id: 'rm_gen', kind: 'channel' }, member: { room_id: 'rm_gen', user_id: 'u_alice' }, members: [{ room_id: 'rm_gen', user_id: 'u_alice' }] };
+
 describe('Native Chat page', () => {
   it('loads bootstrap rooms, renders messages, sends with Idempotency-Key, and streams live WS events', async () => {
     const sentRequests: { url: string; headers: Headers; body: string }[] = [];
@@ -139,6 +141,7 @@ describe('Native Chat page', () => {
         if (url === '/api/v1/rooms/rm_gen/read' && method === 'POST') {
           return json({ room_id: 'rm_gen', last_read_seq: 2 });
         }
+        if (url === '/api/v1/rooms/rm_gen') return json(roomDetail);
         return json({ error: `unexpected ${method} ${url}` }, 404);
       }),
     );
@@ -688,6 +691,7 @@ describe('Native Chat page', () => {
           return json({ message: { id: 'msg_1', tenant_id: 'default', room_id: 'rm_gen', seq: 1, sender_id: 'u_alice', sender_name: 'Alice', encoding: sent.encoding, body: sent.body, created_at: 1_700_000_010_000, reactions: [] } }, 201);
         }
         if (url === '/api/v1/rooms/rm_gen/read' && method === 'POST') return json({ room_id: 'rm_gen', last_read_seq: 1 });
+        if (url === '/api/v1/rooms/rm_gen') return json(roomDetail);
         return json({ error: `unexpected ${method} ${url}` }, 404);
       }),
     );
@@ -962,6 +966,7 @@ describe('Native Chat page', () => {
         }
         if (url.startsWith('/api/v1/rooms/rm_gen/messages')) return json({ messages: [], has_more: false });
         if (url === '/api/v1/attachments/att_enc1' && method === 'GET') return new Response(uploads[0].bytes);
+        if (url === '/api/v1/rooms/rm_gen') return json(roomDetail);
         return json({ error: 'not found' }, 404);
       }),
     );
@@ -1094,6 +1099,7 @@ describe('Native Chat page', () => {
             body: fakeEnvelope({ room_id, type: 'text', body: 'an unrelated message', ref, files: [] }) } }, 201);
         }
         if (url.startsWith('/api/v1/rooms/rm_gen/messages')) return json({ messages: [], has_more: false });
+        if (url === '/api/v1/rooms/rm_gen') return json(roomDetail);
         return json({ error: 'not found' }, 404);
       }),
     );
@@ -1444,6 +1450,7 @@ describe('Native Chat page', () => {
           readSeqs.push(parsed.seq);
           return json({ room_id: 'rm_gen', last_read_seq: parsed.seq });
         }
+        if (url === '/api/v1/rooms/rm_gen') return json(roomDetail);
         return json({ error: `unexpected ${method} ${url}` }, 404);
       }),
     );
