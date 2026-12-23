@@ -15,8 +15,8 @@ import (
 const orgStatusReadTimeout = 10 * time.Second
 
 // refreshOrgStatus applies KyIdentity's current org list when this server still serves orgID: the
-// logout can arrive before the next tenancy sync. An org already refused needs no read, so one
-// delivery per member costs one read per org.
+// logout can arrive before the next tenancy sync. KyIdentity sends one logout per member: an org
+// already refused needs no read, and deliveries that wait share one.
 func (s *Server) refreshOrgStatus(ctx context.Context, orgID string) error {
 	active, err := tenantActive(ctx, s.store, orgID)
 	if err != nil || !active {
@@ -24,7 +24,7 @@ func (s *Server) refreshOrgStatus(ctx context.Context, orgID string) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, orgStatusReadTimeout)
 	defer cancel()
-	return s.SyncTenancy(ctx, false)
+	return s.orgStatus.do(ctx, orgStatusReadTimeout, func(ctx context.Context) error { return s.SyncTenancy(ctx, false) })
 }
 
 // The token is this public route's only credential. All state changes are transactional.
@@ -55,7 +55,21 @@ func (s *Server) handleKyIdentityLogout(w http.ResponseWriter, r *http.Request) 
 	}
 	if claims.Reason == sso.LogoutOrgNotActive && s.config.Tenancy.IsMultiTenant() {
 		// Nobody signed out: the sessions stay, refused while the org is not active. A delivery
-		// that comes after the org was resumed finds it active and changes nothing.
+		// that comes after the org was resumed finds it active and changes nothing. The subject must
+		// belong to the token's org, as for a sign-out; one unknown here has nothing to keep.
+		userID, err := s.store.Sessions().SSOLogoutAccount(r.Context(), claims.Subject, claims.OrgID)
+		if errors.Is(err, store.ErrNotFound) {
+			s.writeError(w, 400, "Logout token refused")
+			return
+		}
+		if err != nil {
+			s.writeError(w, 503, "Logout unavailable")
+			return
+		}
+		if userID == "" {
+			s.writeJSON(w, 200, map[string]bool{"logged_out": false})
+			return
+		}
 		if err := s.refreshOrgStatus(r.Context(), claims.OrgID); err != nil {
 			s.writeError(w, 503, "Logout unavailable")
 			return

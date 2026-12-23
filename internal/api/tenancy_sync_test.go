@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -50,6 +51,7 @@ type fakeDirectory struct {
 	erasedDown bool
 	page       int           // entries per page when set: answers carry next, and a cursor resumes
 	slow       chan struct{} // when set, the org list answers only once it is closed
+	orgReads   atomic.Int32  // requests for the org list
 }
 
 func (f *fakeDirectory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -58,6 +60,7 @@ func (f *fakeDirectory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == "/api/suite/orgs" {
+		f.orgReads.Add(1)
 		f.mu.Lock()
 		slow := f.slow
 		f.mu.Unlock()

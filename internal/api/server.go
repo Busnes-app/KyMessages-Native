@@ -74,6 +74,7 @@ type Server struct {
 	sessions         *auth.SessionManager
 	pairing          *devices.PairingService
 	kyidentity       *sso.KyIdentityClient
+	orgStatus        joinedRead // KyIdentity's org list, read for logouts (refreshOrgStatus)
 	directoryChanged func()
 	scim             *scim.Server
 	chatHub          *chat.Hub

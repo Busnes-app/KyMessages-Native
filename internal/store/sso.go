@@ -109,6 +109,24 @@ func revokeSSOGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID strin
 	return deleteGrants(ctx, st, tx, userID)
 }
 
+func (s *sessionStore) SSOLogoutAccount(ctx context.Context, subject, orgID string) (string, error) {
+	return ssoLogoutAccount(ctx, s.store, s.store.db, subject, orgID)
+}
+
+func ssoLogoutAccount(ctx context.Context, st *SQLStore, q interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}, subject, orgID string) (string, error) {
+	var userID, accountOrg string
+	var count int
+	if err := q.QueryRowContext(ctx, st.rebind(`SELECT COUNT(*),COALESCE(MAX(id),''),COALESCE(MAX(org_id),'') FROM users WHERE sso_provider='kyidentity' AND sso_subject=?`), subject).Scan(&count, &userID, &accountOrg); err != nil {
+		return "", err
+	}
+	if count > 1 || (count == 1 && accountOrg != orgID) {
+		return "", ErrNotFound
+	}
+	return userID, nil
+}
+
 // ApplySSOLogout checks the immutable subject/org binding before spending the jti. The
 // replay record, fence and deletions commit together. Records are deliberately permanent.
 func (s *sessionStore) ApplySSOLogout(ctx context.Context, issuer, subject, orgID, sid, jti string, issuedAt int64) (string, []string, error) {
@@ -132,15 +150,11 @@ func (s *sessionStore) applySSOLogout(ctx context.Context, issuer, subject, orgI
 	}
 	// Compare every existing binding before spending the jti or retaining any fence.
 	// An absent account is allowed: the verified identity still owns a durable logout.
-	var userID, accountOrg string
-	var count int
-	if err := tx.QueryRowContext(ctx, s.store.rebind(`SELECT COUNT(*),COALESCE(MAX(id),''),COALESCE(MAX(org_id),'') FROM users WHERE sso_provider='kyidentity' AND sso_subject=?`), subject).Scan(&count, &userID, &accountOrg); err != nil {
+	userID, err := ssoLogoutAccount(ctx, s.store, tx, subject, orgID)
+	if err != nil {
 		return "", nil, err
 	}
-	if count > 1 || (count == 1 && accountOrg != orgID) {
-		return "", nil, ErrNotFound
-	}
-	if count == 1 {
+	if userID != "" {
 		if err := oneRow(tx.ExecContext(ctx, s.store.rebind(`UPDATE users SET id=id WHERE id=? AND sso_provider='kyidentity' AND sso_subject=? AND org_id=?`), userID, subject, orgID)); err != nil {
 			return "", nil, err
 		}

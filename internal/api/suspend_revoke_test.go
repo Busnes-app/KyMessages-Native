@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -37,6 +38,8 @@ type suspendEnv struct {
 	botTok string
 	pushes chan string
 	roomID string
+	// pushEndpoint is the member's Web Push subscription.
+	pushEndpoint string
 }
 
 // newSuspendEnv is one multi-mode replica with an active org holding a member (session, push
@@ -90,7 +93,7 @@ func newSuspendEnv(t *testing.T) *suspendEnv {
 	if _, err := st.Chat().UpsertPushSubscription(ctx, crypto.SHA256Hex([]byte(tok)), &store.PushSubscription{TenantID: suspendOrg, UserID: user.ID, Endpoint: pushSrv.URL + "/s6", P256DH: p256dh, AuthSecret: authKey}, 10); err != nil {
 		t.Fatal(err)
 	}
-	return &suspendEnv{srv: srv, st: st, dir: dir, idp: idp, user: user, tok: tok, botID: botID, botTok: botTok, pushes: pushes, roomID: rm.ID}
+	return &suspendEnv{srv: srv, st: st, dir: dir, idp: idp, user: user, tok: tok, botID: botID, botTok: botTok, pushes: pushes, roomID: rm.ID, pushEndpoint: pushSrv.URL + "/s6"}
 }
 
 // authenticated reports whether a bearer credential (session or bot token) still signs in.
@@ -519,6 +522,106 @@ func TestLogoutAfterOrgNotActiveRevokesTheKeptSession(t *testing.T) {
 		if got := strings.TrimSpace(requestAnswer(doBearerJSON(t, e.srv, http.MethodGet, "/api/v1/rooms", tok, nil, nil))); got != step.want {
 			t.Fatalf("after logout %q: %s, want %s", step.reason, got, step.want)
 		}
+	}
+}
+
+// A logout caused by the org reads KyIdentity only for a member of that org: a subject of another
+// org is refused as a sign-out is, and an unknown one changes nothing.
+func TestLogoutCausedByTheOrgIsForItsMembersOnly(t *testing.T) {
+	t.Parallel()
+	e := newSuspendEnv(t)
+	other := uuid.NewString()
+	createOrgUser(t, e.st, "usr_other", "otheruser", "user", other)
+	e.dir.list(listedOrg{ID: suspendOrg, Status: "suspended", Enabled: true, Revision: 11})
+	before := e.dir.orgReads.Load()
+	for _, c := range []struct {
+		sub, org string
+		want     int
+	}{{e.user.SSOSubject, other, http.StatusBadRequest}, {"sub-nobody", suspendOrg, http.StatusOK}} {
+		claims := map[string]any{"sub": c.sub, "org_id": c.org, "ky_reason": "org_not_active"}
+		if rec := e.idp.logout(e.srv, e.idp.logoutToken(t, claims, nil)); rec.Code != c.want {
+			t.Errorf("logout of %s in %s = %d, want %d", c.sub, c.org, rec.Code, c.want)
+		}
+	}
+	if n := e.dir.orgReads.Load() - before; n != 0 {
+		t.Errorf("%d reads of the org list, want none", n)
+	}
+	e.expectAnswers(t, "after refused logouts", "200")
+}
+
+// Suspending an org sends one logout per member. Those that arrive before its status is applied
+// share a read instead of starting one each. A read that still shows the org active keeps the
+// session and revokes nothing.
+func TestLogoutsCausedByTheOrgShareOneRead(t *testing.T) {
+	t.Parallel()
+	e := newSuspendEnv(t)
+	claims := map[string]any{"sub": e.user.SSOSubject, "org_id": suspendOrg, "ky_reason": "org_not_active"}
+	before := e.dir.orgReads.Load()
+	if rec := e.idp.logout(e.srv, e.idp.logoutToken(t, claims, nil)); rec.Code != http.StatusOK {
+		t.Fatalf("logout = %d, want 200", rec.Code)
+	}
+	if n := e.dir.orgReads.Load() - before; n != 1 {
+		t.Fatalf("%d reads of the org list, want 1", n)
+	}
+	e.expectAnswers(t, "the read shows the org active", "200")
+	if !e.pushed(t) {
+		t.Fatal("the push subscription is gone")
+	}
+
+	slow := make(chan struct{})
+	e.dir.mu.Lock()
+	e.dir.slow = slow
+	e.dir.mu.Unlock()
+	e.dir.list(listedOrg{ID: suspendOrg, Status: "suspended", Enabled: true, Revision: 11})
+	before = e.dir.orgReads.Load()
+	const members = 30
+	var wg sync.WaitGroup
+	for range members {
+		token := e.idp.logoutToken(t, claims, nil)
+		wg.Go(func() {
+			if rec := e.idp.logout(e.srv, token); rec.Code != http.StatusOK {
+				t.Errorf("logout = %d, want 200", rec.Code)
+			}
+		})
+	}
+	time.Sleep(500 * time.Millisecond) // every delivery is waiting by now
+	close(slow)
+	wg.Wait()
+	// One for the first, one for those that came while it ran; a straggler may add one.
+	if n := e.dir.orgReads.Load() - before; n < 1 || n > 3 {
+		t.Errorf("%d reads of the org list for %d logouts", n, members)
+	}
+	e.expectAnswers(t, "suspended", "403 org_not_active")
+}
+
+// Signing out while the org is suspended is a complete sign-out: once the org is active again,
+// this browser gets no more push and this app's push registration is gone.
+func TestSignOutWhileSuspendedEndsPush(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	e := newSuspendEnv(t)
+	app := e.appSession(t, "")
+	appHash := crypto.SHA256Hex([]byte(app))
+	if _, err := e.st.Chat().UpsertNativePushTarget(ctx, &store.NativePushTarget{TenantID: suspendOrg, UserID: e.user.ID, SessionHash: appHash,
+		Transport: store.NativeTransportFCM, Token: "fcm-token-s6", Capabilities: store.NativeCapabilityRing}, 5); err != nil {
+		t.Fatal(err)
+	}
+	e.list(t, listedOrg{Status: "suspended", Enabled: true, Revision: 11})
+	if _, err := e.st.Chat().GetNativePushTarget(ctx, appHash); err != nil {
+		t.Fatalf("app registration while suspended: %v", err)
+	}
+	for tok, body := range map[string]any{e.tok: map[string]any{"push_endpoint": e.pushEndpoint}, app: map[string]any{}} {
+		if rec := doBearerJSON(t, e.srv, http.MethodPost, "/api/auth/logout", tok, body, nil); rec.Code != http.StatusOK {
+			t.Fatalf("sign-out while suspended = %d %s", rec.Code, rec.Body)
+		}
+	}
+	e.expectAnswers(t, "signed out while suspended", "401 session_revoked")
+	e.list(t, listedOrg{Status: "active", Enabled: true, Revision: 12})
+	if e.pushed(t) {
+		t.Error("a signed-out browser still gets push")
+	}
+	if target, err := e.st.Chat().GetNativePushTarget(ctx, appHash); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("a signed-out app's registration: %+v %v, want none", target, err)
 	}
 }
 
