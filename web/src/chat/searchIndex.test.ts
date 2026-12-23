@@ -1,5 +1,5 @@
 import 'fake-indexeddb/auto';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { forgetSearchIndex, freshHits, type MessageState, SearchIndex, type SearchHit, searchIndexFor } from './searchIndex';
 import type { ChatMessage } from './types';
 
@@ -81,6 +81,18 @@ describe('on-device search index', () => {
     const names = (await indexedDB.databases()).map((d) => d.name);
     expect(names.filter((n) => n?.startsWith('kymessages-search-'))).toEqual([]);
     expect(await (await searchIndexFor('u-alice')).search('private')).toEqual([]);
+  });
+
+  it.each([
+    ['leaves it out', () => Promise.resolve([]), undefined],
+    ['fails', () => Promise.reject(new DOMException('listing refused', 'UnknownError')), 'listing refused'],
+  ])("is deleted by name on sign-out when the browser's list %s", async (_, list, error) => {
+    await (await searchIndexFor('u-alice')).put([msg('m1', 'r1', 'keep me private', 1)]);
+    const spy = vi.spyOn(indexedDB, 'databases').mockImplementation(list);
+    const failed = await forgetSearchIndex().then(() => undefined, (e: Error) => e.message);
+    spy.mockRestore();
+    expect((await indexedDB.databases()).map((d) => d.name)).not.toContain('kymessages-search-u-alice');
+    expect(failed).toBe(error); // others may remain, so sign-out still warns
   });
 
   it('pages newest first across many entries, scopes by room, and stops when aborted', async () => {

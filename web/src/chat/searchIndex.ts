@@ -368,19 +368,23 @@ export function searchIndexFor(userId: string): Promise<SearchIndex> {
 
 /**
  * Closes the open index and deletes every KyMessages search index in this browser, for sign-out.
- * It rejects if any index could not be deleted, so the caller can tell the user.
+ * It rejects if any index could not be deleted, so the caller can tell the user. The signed-in
+ * user's goes by name too: Firefox's list can leave out one just being created.
  */
 export async function forgetSearchIndex(): Promise<void> {
   const opening = current;
+  const own = currentUser;
   current = undefined;
   currentIndex = undefined;
   currentUser = '';
   await opening?.then((i) => i.close()).catch(() => undefined);
   if (typeof indexedDB === 'undefined') return;
-  const dbs = await indexedDB.databases();
-  const results = await Promise.allSettled(
-    dbs.filter((d) => d.name?.startsWith(PREFIX)).map((d) => deleteSearchIndex(d.name!.slice(PREFIX.length))),
-  );
+  const listed = async () => {
+    const users = (await indexedDB.databases()).filter((d) => d.name?.startsWith(PREFIX)).map((d) => d.name!.slice(PREFIX.length));
+    return Promise.allSettled(users.filter((u) => u !== own).map(deleteSearchIndex));
+  };
+  const [mine, others] = await Promise.allSettled([own ? deleteSearchIndex(own) : undefined, listed()]);
+  const results = [mine, others, ...(others.status === 'fulfilled' ? others.value : [])];
   const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
   if (failed) throw failed.reason;
 }

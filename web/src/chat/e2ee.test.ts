@@ -1,7 +1,7 @@
 import 'fake-indexeddb/auto';
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { abandonDevice, acceptIdentity, checkRoomIdentities, encryptionReadyFor, encryptionRetry, identityStatus, onIdentityChanged, StaleStatus, ownDeviceVerified, prepareIdentity, restoreIdentity, forgetCryptoStore, keyGeneration, keysArrivedFor, NOT_YET, onRoomKeys, openMessage, receiveRoomKeys, replaceDevice, RETIRE_MS, retireDevice, retryable, retryEncryptionNow, sealRoomMessage, startE2EE, UNAVAILABLE } from './e2ee';
+import { abandonDevice, acceptIdentity, changedMembers, checkRoomIdentities, encryptionReadyFor, encryptionRetry, identityStatus, listUnsent, onIdentityChanged, StaleStatus, ownDeviceVerified, prepareIdentity, restoreIdentity, forgetCryptoStore, keyGeneration, keysArrivedFor, NOT_YET, onRoomKeys, openMessage, receiveRoomKeys, replaceDevice, RETIRE_MS, retireDevice, retryable, retryEncryptionNow, saveUnsent, sealRoomMessage, startE2EE, UNAVAILABLE } from './e2ee';
 import { CryptoEngine, EARLY, NotVerified } from '../crypto/engine';
 import { FakeKeyServer, TENANT } from '../crypto/fakeKeyServer';
 import { pqc } from '../pqc/index';
@@ -39,6 +39,35 @@ afterEach(async () => {
   localStorage.clear();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+describe('messages kept until the server confirms them', () => {
+  const m = { key: 'msg_key_0001', room_id: 'r1', room_name: 'general', body: 'not sent yet', files: [], sent_at: 1 };
+
+  it('belong to the account that wrote them, outlive its device, and go with its sign-out', async () => {
+    const server = new FakeKeyServer();
+    server.join('r1', 'u_alice');
+    const removed = new Set<string>();
+    const as = (user: string) => vi.stubGlobal('fetch', vi.fn(httpFake(server, user, { fn: (_method, path, body) =>
+      (path === '/api/v1/keys/upload' && removed.has(body.device_id) ? json({ error: 'Unknown device' }, 404) : undefined) })));
+    as('u_alice');
+    const first = await startE2EE('u_alice');
+    await saveUnsent(m);
+
+    as('u_bob'); // the same browser, another account
+    await startE2EE('u_bob');
+    expect(await listUnsent()).toEqual([]);
+
+    as('u_alice');
+    removed.add(first.deviceId); // removed from another session: this browser starts a new device
+    server.devices.get('u_alice')?.delete(first.deviceId);
+    expect((await startE2EE('u_alice')).deviceId).not.toBe(first.deviceId);
+    expect(await listUnsent()).toEqual([m]);
+
+    await forgetCryptoStore();
+    await startE2EE('u_alice');
+    expect(await listUnsent()).toEqual([]);
+  });
 });
 
 describe('the signed-in device', () => {
@@ -198,6 +227,17 @@ describe('the signed-in device', () => {
     deviceRead.replace = read;
     await forgetCryptoStore();
     expect((await indexedDB.databases()).filter((d) => d.name?.startsWith('kymessages-crypto-'))).toEqual([]);
+  });
+
+  it('deletes the store by name when the browser leaves it out of its list', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => json({ error: 'down' }, 503)));
+    void startE2EE('u_alice').catch(() => undefined); // still starting
+    const stores = async () => (await indexedDB.databases()).filter((d) => d.name?.startsWith('kymessages-crypto-'));
+    await vi.waitFor(async () => expect(await stores()).toHaveLength(1));
+    const spy = vi.spyOn(indexedDB, 'databases').mockResolvedValue([]);
+    await forgetCryptoStore();
+    spy.mockRestore();
+    expect(await stores()).toEqual([]);
   });
 
   it.each(['upload', 'mailbox'])('signs back in as the same user while the old %s remains stalled', async (stalledPath) => {
@@ -1735,5 +1775,51 @@ describe('Round 9: correlated reset holds, direct restart, live verdicts & hygie
     await acceptIdentity('u_bob', prevFp, nextFp);
     expect(announced).toHaveBeenCalledTimes(1);
     off();
+  });
+
+  it('names the members whose identity changed, until the change is accepted', async () => {
+    const server = new FakeKeyServer();
+    serveUser(server, { current: 'u_alice' }, {});
+    const alice = await startE2EE('u_alice');
+    await (await prepareIdentity()).commit();
+    const bob = await CryptoEngine.open('u_bob', server.as('u_bob'), await openCryptoStore('u_bob_unsent'));
+    await (await bob.prepareIdentity()).commit();
+    server.join('r1', 'u_alice', 'u_bob');
+    server.join('r2', 'u_alice');
+    await alice.encrypt('r1', { type: 'text', body: 'pin bob' });
+    expect(await changedMembers('r1')).toEqual([]);
+    const before = pqc.fingerprint(server.masters.get('u_bob')!.master_key);
+    const after = await resetMasterOnServer(server, 'u_bob');
+    bob.close();
+    expect(await changedMembers('r1')).toEqual(['u_bob']); // from a fresh query, not a cached one
+    expect(await changedMembers('r2')).toEqual([]);
+    await acceptIdentity('u_bob', before, after);
+    expect(await changedMembers('r1')).toEqual([]);
+  });
+
+  it('refuses a kept message a new member would read, by the members it encrypts for', async () => {
+    const server = new FakeKeyServer();
+    serveUser(server, { current: 'u_alice' }, {});
+    await startE2EE('u_alice');
+    await (await prepareIdentity()).commit();
+    const bob = await CryptoEngine.open('u_bob', server.as('u_bob'), await openCryptoStore('u_bob_unsent'));
+    await (await bob.prepareIdentity()).commit();
+    server.join('r1', 'u_alice');
+    const m = { key: 'k1', room_id: 'r1', room_name: 'r', body: 'secret', files: [], sent_at: 1 };
+    await saveUnsent(m);
+    await sealRoomMessage('r1', { type: 'text', body: 'secret' }, m);
+    const [kept] = await listUnsent();
+    expect(kept.members).toEqual(['u_alice']);
+
+    server.join('r1', 'u_bob');
+    const sent = server.sent.length;
+    const reads = vi.mocked(fetch).mock.calls.length;
+    await expect(sealRoomMessage('r1', { type: 'text', body: 'secret' }, kept)).rejects.toMatchObject({ userId: 'u_bob' });
+    expect(server.sent.length).toBe(sent); // bob got no key
+    const roomReads = vi.mocked(fetch).mock.calls.slice(reads).filter(([u]) => String(u).endsWith('/api/v1/rooms/r1'));
+    expect(roomReads).toHaveLength(1); // judged by the one list the keys would go to
+    await sealRoomMessage('r1', { type: 'text', body: 'secret' }, m); // a new Send, or Retry
+    expect(server.sent.length).toBeGreaterThan(sent);
+    bob.close();
   });
 });

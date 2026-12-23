@@ -12,6 +12,7 @@ import { expectOriginal, messageFiles, needsOriginal, type OpenedEnvelope } from
 import { ensurePQC, loadPQC, type BotDevice, type Hybrid } from '../pqc/index';
 import { isTransient, Transient } from '../crypto/records';
 import { type CryptoStore, deleteCryptoStores, openCryptoStore, storedDevices } from '../crypto/store';
+import type { UnsentMessage } from '../crypto/unsent';
 import { parseRoomDetail, type ChatMessage, type E2EEState } from './types';
 
 export class KeyServerError extends Error {
@@ -780,6 +781,17 @@ export function checkRoomIdentities(roomId: string): void {
   void withEngine((e) => e.checkRoom(roomId)).catch(() => undefined);
 }
 
+/** The members of a room whose changed identity waits for this user's decision. */
+export const changedMembers = (roomId: string): Promise<string[]> => withEngine((e) => e.changedMembers(roomId));
+
+// --- Messages not confirmed yet (crypto/unsent.ts) ---
+
+export const saveUnsent = (m: UnsentMessage): Promise<void> => withEngine((e) => e.unsent.save(m));
+export const refuseUnsent = (key: string, error: string): Promise<void> => withEngine((e) => e.unsent.refuse(key, error));
+export const dropUnsent = (key: string): Promise<void> => withEngine((e) => e.unsent.drop(key));
+export const readUnsent = (key: string): Promise<UnsentMessage | undefined> => withEngine((e) => e.unsent.get(key));
+export const listUnsent = (): Promise<UnsentMessage[]> => withEngine((e) => e.unsent.list());
+
 /** Reads the device mailbox: on start, on a `to_device` wake and after a reconnect. */
 export function receiveRoomKeys(): void {
   const s = session;
@@ -922,8 +934,8 @@ export const MAX_MESSAGE_BYTES = 16 << 10;
 // envelope's fields stays under the server's 48 KiB envelope limit (maxEnvelopeLen).
 export const MAX_INNER_BYTES = 32 << 10;
 
-/** Encrypts a room message into an e2ee_room_v1 envelope. */
-export async function sealRoomMessage(roomId: string, inner: Omit<RoomInner, 'room_id'>): Promise<string> {
+/** Encrypts a room message into an e2ee_room_v1 envelope; unsent is the kept copy of the send it is for. */
+export async function sealRoomMessage(roomId: string, inner: Omit<RoomInner, 'room_id'>, unsent?: UnsentMessage): Promise<string> {
   const bytes = (s: string) => new TextEncoder().encode(s).length;
   // The server takes envelopes up to 48 KiB. JSON escaping can grow text sixfold (control
   // characters), so the sealed JSON is bounded too, before a ratchet index is spent on it.
@@ -933,7 +945,7 @@ export async function sealRoomMessage(roomId: string, inner: Omit<RoomInner, 'ro
       ? 'Too much to send in one message: send fewer files, shorter file names or less text.'
       : 'Message is too long (16 KiB at most)');
   }
-  return withEngine((e) => e.encrypt(roomId, inner));
+  return withEngine((e) => e.encrypt(roomId, inner, unsent));
 }
 
 /**
@@ -1148,13 +1160,14 @@ export async function abandonDevice(): Promise<void> {
 const DEVICE_READ_MS = 1000;
 
 export async function forgetCryptoStore(): Promise<void> {
+  const own = session?.userId;
   stopE2EE();
   endSession();
   deletedElsewhere = false;
   // Best effort: a device read that fails or stalls must never stop the wipe.
   const devices = await Promise.race([storedDevices().catch(() => []), new Promise<[]>((r) => setTimeout(r, DEVICE_READ_MS, []))]);
   for (const d of devices) if (!settled.has(retireKey(d))) saveAbandoned(d);
-  await deleteCryptoStores();
+  await deleteCryptoStores(own);
 }
 
 /**

@@ -2,6 +2,7 @@ import { errorMessage, secureFetch } from '../api';
 import { orgRetryMs } from '../orgActive';
 import { arr, bool, count, obj, opt, str } from '../dto';
 import { sealedIds, type FileDescriptor, type Provenance } from '../crypto/attachments';
+import type { UnsentMessage } from '../crypto/unsent';
 import { openMessage, openMessages, sealRoomMessage } from './e2ee';
 import type { MessageState } from './searchIndex';
 import {
@@ -255,6 +256,10 @@ export async function sendMessage(params: {
   replyToId?: string;
   files?: FileDescriptor[];
   idempotencyKey: string;
+  /** The kept copy, which says who the message is for. */
+  unsent?: UnsentMessage;
+  /** Once aborted, no request leaves. */
+  signal?: AbortSignal;
 }): Promise<ChatMessage> {
   const files = params.files ?? [];
   const attachmentIds = sealedIds(files);
@@ -268,12 +273,14 @@ export async function sendMessage(params: {
     ...(params.replyToId ? { reply_to_id: params.replyToId } : {}),
     ref: params.idempotencyKey,
     files,
-  });
+  }, params.unsent);
+  params.signal?.throwIfAborted();
   const data = obj(
     await apiJSON(
       `/api/v1/rooms/${encodeURIComponent(params.roomId)}/messages`,
       {
         method: 'POST',
+        signal: params.signal,
         headers: { 'Idempotency-Key': params.idempotencyKey },
         body: JSON.stringify({
           body: envelope,

@@ -145,3 +145,23 @@ it('stops a guest call join in progress when the socket turns unavailable', asyn
   expect(await screen.findByText(/temporarily unavailable\. You can join again/)).toBeTruthy();
   expect(leaves).toBe(1);
 });
+
+// Nothing of a guest is kept in the browser, so the page asks before it is left mid-send.
+it('asks before leaving only while a guest message is being sent', async () => {
+  const asks = () => {
+    const e = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(e);
+    return e.defaultPrevented;
+  };
+  await openMeeting();
+  const served = vi.mocked(fetch).getMockImplementation()!;
+  let answer: (r: Response) => void = () => undefined;
+  vi.mocked(fetch).mockImplementation((input, init) =>
+    (init?.method === 'POST' && String(input) === '/api/meet/tok_1/messages' ? new Promise((r) => { answer = r; }) : served(input, init)));
+  expect(asks()).toBe(false);
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: 'hello' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+  await waitFor(() => expect(asks()).toBe(true));
+  await act(async () => answer(json({ error: 'Try later' }, 503)));
+  await waitFor(() => expect(asks()).toBe(false));
+});

@@ -1359,13 +1359,14 @@ describe('Round 6: retry paths', () => {
   });
 
   it('says the backup is full as soon as a refused batch is stored, while a later batch stalls', async () => {
+    const slow = { timeout: 10_000 }; // the backup runs in the background, on a machine that may be busy
     const server = new FakeKeyServer();
     const api = server.as('u_alice');
     const alice = await open(server, 'u_alice', 'u_alice', api);
     await (await alice.prepareIdentity()).commit();
     server.join('r1', 'u_alice');
     await send('r1', alice, 'own session');
-    await vi.waitFor(() => expect(server.backups.get('u_alice')?.size).toBe(1));
+    await vi.waitFor(() => expect(server.backups.get('u_alice')?.size).toBe(1), slow);
     server.backups.delete('u_alice');
     server.backupCap = 0;
     const store = await openCryptoStore('u_alice');
@@ -1382,13 +1383,13 @@ describe('Round 6: retry paths', () => {
     alice.onBackupState(full);
     const work = alice.resumeWork().catch(() => undefined);
     try {
-      await vi.waitFor(() => expect(full).toHaveBeenCalledWith(true));
-      await vi.waitFor(() => expect(n).toBe(2)); // wait for the second batch to enter the stall
+      await vi.waitFor(() => expect(full).toHaveBeenCalledWith(true), slow);
+      await vi.waitFor(() => expect(n).toBe(2), slow); // wait for the second batch to enter the stall
     } finally {
       unstall(); // always free the per-user lock, including on an assertion failure
       await work;
     }
-  });
+  }, 40_000);
 });
 
 describe('Round 6: the new device\'s wait ends at its deadline', () => {

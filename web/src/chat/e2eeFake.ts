@@ -3,6 +3,7 @@
 // has "arrived". Use with vi.mock('../chat/e2ee', () => import('../chat/e2eeFake')).
 import { expectOriginal, messageFiles, needsOriginal, type OpenedEnvelope } from '../crypto/attachments';
 import type { RoomInner } from '../crypto/engine';
+import { AddedSince, type UnsentMessage } from '../crypto/unsent';
 import type { ChatMessage } from './types';
 
 export const UNAVAILABLE = 'Encryption is not available in this browser yet.';
@@ -57,6 +58,14 @@ export function resetFakeE2EE(): void {
   fakeIdentity = { state: 'verified', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false };
   fakeChanges = [];
   fakePending = { pending: false, exhausted: false };
+  fakeUnsent.kept.clear();
+  fakeUnsent.full = false;
+  fakeUnsent.delay = 0;
+  fakeUnsent.changed = [];
+  fakeUnsent.lists = 0;
+  fakeUnsent.failReads = 0;
+  fakeUnsent.sealing = undefined;
+  fakeUnsent.members = ['u_alice'];
 }
 
 // The device starts unless a test says it failed; a later retry can bring it up (setFakeStarted).
@@ -89,9 +98,14 @@ export function onRoomKeys(fn: () => void): () => void {
   return () => listeners.delete(fn);
 }
 
-export async function sealRoomMessage(roomId: string, inner: Omit<RoomInner, 'room_id'>): Promise<string> {
+export async function sealRoomMessage(roomId: string, inner: Omit<RoomInner, 'room_id'>, unsent?: UnsentMessage): Promise<string> {
   // As the engine: a device that is not verified does not send.
   if (fakeIdentity.state !== 'verified') throw new Error('Set up encryption or verify this device to send encrypted messages.');
+  if (fakeUnsent.sealing) await fakeUnsent.sealing;
+  const added = unsent?.members && fakeUnsent.members.find((id) => !unsent.members!.includes(id));
+  if (added) throw new AddedSince(added);
+  const kept = unsent && fakeUnsent.kept.get(unsent.key);
+  if (kept && !kept.members) fakeUnsent.kept.set(kept.key, { ...kept, members: [...fakeUnsent.members] });
   return fakeEnvelope({ ...inner, room_id: roomId });
 }
 
@@ -123,6 +137,42 @@ function openNow(m: ChatMessage): ChatMessage {
   if (!files) return { ...m, body: '', e2ee: { kind: 'failed', reason: 'This message is damaged.' } };
   return { ...m, body: inner.body, reply_to_id: inner.reply_to_id, e2ee: { kind: 'decrypted' }, files: undefined, filesState: undefined, plainIds: undefined, provenance: undefined, ref: undefined, ...files };
 }
+
+// Survives an unmount, as the browser's store survives a reload. fakeUnsent.full refuses new ones, delay (ms) holds the
+// list back, lists counts its reads, failReads fails the next ones, sealing holds a seal back and members are the room's.
+export const fakeUnsent = {
+  kept: new Map<string, UnsentMessage>(), full: false, changed: [] as string[], delay: 0, lists: 0, failReads: 0,
+  sealing: undefined as Promise<void> | undefined, members: ['u_alice'],
+};
+const readable = () => {
+  if (fakeUnsent.failReads > 0) {
+    fakeUnsent.failReads--;
+    throw new Error('The browser storage did not answer');
+  }
+};
+export const saveUnsent = async (m: UnsentMessage) => {
+  if (fakeUnsent.full) throw new Error('Too many unsent messages');
+  fakeUnsent.kept.set(m.key, m);
+};
+export const refuseUnsent = async (key: string, error: string) => {
+  const m = fakeUnsent.kept.get(key);
+  if (m) fakeUnsent.kept.set(key, { ...m, error });
+};
+export const dropUnsent = async (key: string) => {
+  await new Promise((r) => setTimeout(r, 5)); // a write takes a moment
+  fakeUnsent.kept.delete(key);
+};
+export const readUnsent = async (key: string) => {
+  readable();
+  return fakeUnsent.kept.get(key);
+};
+export const listUnsent = async () => {
+  fakeUnsent.lists++;
+  if (fakeUnsent.delay) await new Promise((r) => setTimeout(r, fakeUnsent.delay));
+  readable();
+  return [...fakeUnsent.kept.values()].sort((a, b) => a.sent_at - b.sent_at);
+};
+export const changedMembers = async (_roomId: string) => fakeUnsent.changed;
 
 let held: Promise<void> | undefined;
 let heldOpens = 0;

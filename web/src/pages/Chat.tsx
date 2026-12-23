@@ -105,7 +105,10 @@ import { encryptionOff } from '../chat/keyring';
 import { EncryptionIdentityGate, IdentityChangedBanner, useIdentityStatus, VerifyAnotherDevice } from '../components/chat/EncryptionIdentity';
 import { BotDevices } from '../components/chat/BotDevices';
 import { searchIndexFor } from '../chat/searchIndex';
-import { callCrypto, checkRoomIdentities, encryptionReadyFor, keyGeneration, keysArrivedFor, onEncryptionPending, onRoomKeys, openMessages, receiveRoomKeys, retryable, roomMemberLeft, startE2EE } from '../chat/e2ee';
+import { callCrypto, changedMembers, checkRoomIdentities, dropUnsent, encryptionReadyFor, keyGeneration, keysArrivedFor, listUnsent, onEncryptionPending, onRoomKeys, openMessages, readUnsent, receiveRoomKeys, refuseUnsent, retryable, roomMemberLeft, saveUnsent, startE2EE } from '../chat/e2ee';
+import { holdPage, releasePage } from '../chat/leaveGuard';
+import { canResend, isFresh, limitSend, lockSend, refused } from '../chat/unsentSends';
+import { AddedSince, type UnsentMessage } from '../crypto/unsent';
 import { CallAudioLayer, CallStage } from '../components/chat/CallStage';
 import { HybridCallController, type HybridCallSnapshot } from '../rtc/hybridCall';
 import { framesSupported, UNSUPPORTED_BROWSER } from '../rtc/callE2EE';
@@ -287,6 +290,29 @@ export const Chat: React.FC<ChatProps> = ({
     return () => ctrl.abort();
   }, []);
   const roomsRef = useRef<ChatRoomSummary[]>([]);
+  // This tab's sends the server has not confirmed, each kept in this browser if it could be.
+  const openSendsRef = useRef(new Set<string>());
+  useEffect(() => {
+    const open = openSendsRef.current;
+    return () => { for (const key of open) releasePage(key); };
+  }, []);
+  /** The send is confirmed or dismissed: nothing is kept of it any more. */
+  const settleSend = useCallback((key: string) => {
+    if (!openSendsRef.current.delete(key)) return;
+    releasePage(key);
+    void dropUnsent(key).catch(() => undefined); // sent again at the next start, and taken once
+  }, []);
+  useEffect(() => {
+    // Whichever way the message arrives (the answer, the socket, a page of history).
+    if (openSendsRef.current.size === 0) return;
+    for (const b of Object.values(buckets)) {
+      for (const m of b.messages) {
+        if (m.ref && m.delivery.kind === 'synced' && m.sender_id === currentUserRef.current?.id) settleSend(m.ref);
+      }
+    }
+  }, [buckets, settleSend]);
+  // Kept messages for conversations this person is no longer in.
+  const [strandedSends, setStrandedSends] = useState<UnsentMessage[]>([]);
   const drawerOpenRef = useRef(false);
   const highlightTimerRef = useRef<number | null>(null);
   const isActiveRef = useRef(isActive);
@@ -428,6 +454,8 @@ export const Chat: React.FC<ChatProps> = ({
   // staged uploads that still count against the pending quota. Their keys never left the tab that
   // encrypted them, so here they can only be removed.
   const stagedFetchedRef = useRef<Set<string>>(new Set());
+  // Uploads of messages this browser kept, whichever tab sends them.
+  const keptUploadsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     if (!activeRoomId || stagedFetchedRef.current.has(activeRoomId)) return;
     const roomId = activeRoomId;
@@ -440,6 +468,7 @@ export const Chat: React.FC<ChatProps> = ({
           const unsent = (bucketsRef.current[roomId]?.messages ?? []).flatMap((m) => (m.delivery.kind !== 'synced' ? sealedIds(m.files ?? []) : []));
           const known = new Set([
             ...unsent,
+            ...keptUploadsRef.current,
             ...current.flatMap((item) => (item.kind === 'ready' ? sealedIds([item.file]) : item.kind === 'error' && item.attachmentId ? [item.attachmentId] : [])),
           ]);
           const restored: StagedAttachment[] = list
@@ -1595,79 +1624,85 @@ export const Chat: React.FC<ChatProps> = ({
     [attachmentLimits, releasePreviewUrl],
   );
 
-  const dispatchSend = async (
-    roomId: string,
-    body: string,
-    replyToId: string | undefined,
-    clientKey: string,
-    files: FileDescriptor[] = [],
-  ) => {
+  /** Shows an unsent message in its room, replacing the copy of an earlier attempt. */
+  const showUnsent = (m: UnsentMessage, delivery: ChatMessage['delivery']): ChatMessage | undefined => {
     const me = currentUserRef.current;
-    if (!me) return;
-
-    const optimistic: ChatMessage = {
-      id: `${LOCAL_SEND_PREFIX}${clientKey}`,
+    if (!me) return undefined;
+    const row: ChatMessage = {
+      id: `${LOCAL_SEND_PREFIX}${m.key}`,
       tenant_id: 'default',
-      room_id: roomId,
+      room_id: m.room_id,
       seq: Number.MAX_SAFE_INTEGER,
       sender_id: me.id,
       sender_name: me.display_name || me.username,
-      reply_to_id: replyToId,
+      reply_to_id: m.reply_to_id,
       encoding: 'e2ee_room_v1',
       e2ee: { kind: 'decrypted' },
-      body,
-      created_at: Date.now(),
+      body: m.body,
+      created_at: m.sent_at,
       reactions: [],
       attachments: [],
-      ...(files.length > 0 ? { files } : {}),
-      delivery: { kind: 'sending', idempotencyKey: clientKey },
+      ...(m.files.length > 0 ? { files: m.files } : {}),
+      delivery,
     };
-
     setBuckets((prev) => {
-      const current = prev[roomId] ?? { messages: [], hasMore: false, loaded: true };
+      const current = prev[m.room_id] ?? { messages: [], hasMore: false, loaded: false };
       const cleaned = current.messages.filter(
-        (m) => !(m.delivery.kind !== 'synced' && m.delivery.idempotencyKey === clientKey),
+        (x) => !(x.delivery.kind !== 'synced' && x.delivery.idempotencyKey === m.key),
       );
+      // Its message may have arrived already.
+      return { ...prev, [m.room_id]: { ...current, messages: resolvePending([...cleaned, row]) } };
+    });
+    return row;
+  };
+
+  const failSend = (m: UnsentMessage, error: string) => {
+    setBuckets((prev) => {
+      const current = prev[m.room_id];
+      if (!current) return prev;
       return {
         ...prev,
-        [roomId]: {
+        [m.room_id]: {
           ...current,
-          messages: [...cleaned, optimistic],
-          loaded: true,
+          messages: current.messages.map((x) =>
+            x.delivery.kind !== 'synced' && x.delivery.idempotencyKey === m.key
+              ? { ...x, delivery: { kind: 'failed', idempotencyKey: m.key, error } }
+              : x,
+          ),
         },
       };
     });
-    requestAnimationFrame(scrollToBottom);
+  };
 
+  const memberName = (id: string) => {
+    const u = directory.find((d) => d.id === id);
+    return u?.display_name || u?.username || 'a member';
+  };
+
+  const deliver = async (m: UnsentMessage, row: ChatMessage) => {
+    const { key, room_id: roomId } = m;
     try {
-      const confirmed = await sendMessage({
+      const confirmed = await limitSend((signal) => sendMessage({
         roomId,
-        body,
-        replyToId,
-        files,
-        idempotencyKey: clientKey,
-      });
+        body: m.body,
+        replyToId: m.reply_to_id,
+        files: m.files,
+        idempotencyKey: key,
+        unsent: m,
+        signal,
+      }));
       // Only the message sealing this send's key confirms it; any other answer leaves it failed.
-      const ours = confirmsSend(optimistic, confirmed);
+      if (!confirmsSend(row, confirmed)) {
+        const error = 'The server did not confirm this message.';
+        failSend(m, error);
+        await refuseUnsent(key, error).catch(() => undefined);
+        return;
+      }
+      settleSend(key);
       setBuckets((prev) => {
-        const current = prev[roomId] ?? { messages: [], hasMore: false, loaded: true };
-        const next = ours ? upsertMessage(current.messages, confirmed) : current.messages;
-        return {
-          ...prev,
-          [roomId]: {
-            ...current,
-            messages: ours
-              ? next
-              : next.map((m) =>
-                  m.delivery.kind !== 'synced' && m.delivery.idempotencyKey === clientKey
-                    ? { ...m, delivery: { kind: 'failed', idempotencyKey: clientKey, error: 'The server did not confirm this message.' } }
-                    : m,
-                ),
-            loaded: true,
-          },
-        };
+        const current = prev[roomId] ?? { messages: [], hasMore: false, loaded: false };
+        return { ...prev, [roomId]: { ...current, messages: upsertMessage(current.messages, confirmed) } };
       });
-      if (!ours) return;
       setRooms((prev) =>
         prev.map((r) =>
           r.id === roomId
@@ -1681,25 +1716,135 @@ export const Chat: React.FC<ChatProps> = ({
         ),
       );
       noteReadCursorSynced(roomId, confirmed.seq);
+      await dropUnsent(key).catch(() => undefined); // before a tab waiting for the lock looks
     } catch (e) {
-      const msg = e instanceof Error ? e.message : 'Send failed';
-      setBuckets((prev) => {
-        const current = prev[roomId];
-        if (!current) return prev;
-        return {
-          ...prev,
-          [roomId]: {
-            ...current,
-            messages: current.messages.map((m) =>
-              m.delivery.kind !== 'synced' && m.delivery.idempotencyKey === clientKey
-                ? { ...m, delivery: { kind: 'failed', idempotencyKey: clientKey, error: msg } }
-                : m,
-            ),
-          },
-        };
-      });
+      const error = e instanceof AddedSince
+        ? `Since you wrote this, ${memberName(e.userId)} was added to this conversation. Check who is in it before you send this.`
+        : e instanceof Error ? e.message : 'Send failed';
+      failSend(m, error);
+      // Refused is an answer: after a reload it waits for Retry. Anything else (the page going
+      // away included) leaves the message as it was kept.
+      if (refused(e)) await refuseUnsent(key, error).catch(() => undefined);
     }
   };
+
+  const dispatchSend = async (
+    roomId: string,
+    body: string,
+    replyToId: string | undefined,
+    clientKey: string,
+    files: FileDescriptor[] = [],
+  ) => {
+    const me = currentUserRef.current;
+    if (!me) return;
+    const m: UnsentMessage = {
+      key: clientKey,
+      room_id: roomId,
+      room_name: roomsRef.current.find((r) => r.id === roomId)?.name ?? '',
+      body,
+      ...(replyToId ? { reply_to_id: replyToId } : {}),
+      files,
+      sent_at: Date.now(),
+    };
+    const row = showUnsent(m, { kind: 'sending', idempotencyKey: clientKey });
+    if (!row) return;
+    requestAnimationFrame(scrollToBottom);
+    openSendsRef.current.add(clientKey);
+    // Until a copy is kept (or for good, if it can't be) leaving the page would lose the message.
+    holdPage(clientKey);
+    await lockSend(me.id, clientKey, async () => {
+      await saveUnsent(m).then(() => releasePage(clientKey), () => undefined);
+      await deliver(m, row);
+    });
+  };
+
+  /** Why a message from before a reload must not go out by itself now. */
+  const resendBlocked = async (m: UnsentMessage): Promise<string | undefined> => {
+    const room = roomsRef.current.find((r) => r.id === m.room_id);
+    if (!room) return 'You are no longer in this conversation.';
+    if (room.closed_at) return 'This conversation is closed.';
+    if (m.error) return m.error;
+    if (!isFresh(m.sent_at) || !canResend()) return 'The page was closed before it was sent.';
+    // Whether anyone was added since is judged as it is encrypted (UnsentMessages.meantFor).
+    if (!m.members) return 'The page was closed before it was encrypted. Check who is in this conversation before you send this.';
+    try {
+      const changed = await changedMembers(m.room_id);
+      if (changed.length === 0) return undefined;
+      return `The encryption identity of ${memberName(changed[0])} changed. Check it before you send this.`;
+    } catch (e) {
+      return e instanceof Error ? e.message : 'Send failed';
+    }
+  };
+
+  // Messages this browser kept because an earlier page never saw them confirmed.
+  const restoredFor = useRef<string | undefined>(undefined); // set while they are being read, too
+  const [restoreFailed, setRestoreFailed] = useState(false);
+  useEffect(() => {
+    const me = currentUser?.id;
+    if (!me || loading || !e2eeReady || restoreFailed || restoredFor.current === me) return;
+    restoredFor.current = me;
+    const unread = () => { // they stay kept; the person can have them read again
+      if (restoredFor.current !== me) return;
+      restoredFor.current = undefined;
+      setRestoreFailed(true);
+    };
+    void (async () => {
+      const kept = await listUnsent();
+      const inRooms = kept.filter((m) => roomsRef.current.some((r) => r.id === m.room_id) && !openSendsRef.current.has(m.key));
+      setStrandedSends(kept.filter((m) => !roomsRef.current.some((r) => r.id === m.room_id)));
+      // Their uploads belong to them, so the tray does not offer them for removal.
+      const theirs = new Set(kept.flatMap((m) => sealedIds(m.files)));
+      keptUploadsRef.current = theirs;
+      setStagedByRoom((prev) => Object.fromEntries(Object.entries(prev).map(([id, list]) =>
+        [id, list.filter((i) => !(i.kind === 'error' && i.attachmentId && theirs.has(i.attachmentId)))])));
+      let before: Promise<unknown> = Promise.resolve();
+      for (const m of inRooms) {
+        if (m.error || !isFresh(m.sent_at) || !canResend()) {
+          openSendsRef.current.add(m.key);
+          showUnsent(m, { kind: 'failed', idempotencyKey: m.key, error: (await resendBlocked(m)) ?? '' });
+          continue;
+        }
+        const earlier = before;
+        before = lockSend(me, m.key, async () => {
+          // Another tab may have finished it since the list was read, or been refused.
+          const now = await readUnsent(m.key);
+          if (!now) return;
+          openSendsRef.current.add(now.key);
+          const row = showUnsent(now, { kind: 'sending', idempotencyKey: now.key });
+          await earlier; // in the order they were written
+          const blocked = await resendBlocked(now);
+          if (blocked) failSend(now, blocked);
+          else if (row) await deliver(now, row);
+        }).catch(unread);
+      }
+    })().catch(unread);
+  }, [currentUser?.id, loading, e2eeReady, restoreFailed]);
+
+  const restoreNotice = restoreFailed && (
+              <div className="chat-banner chat-banner-error" role="alert">
+                <span>This browser could not check for messages that were still being sent. They are kept.</span>
+                <button type="button" onClick={() => setRestoreFailed(false)}>Try again</button>
+              </div>
+  );
+  const strandedNotices = strandedSends.map((m) => (
+              <div key={m.key} className="chat-banner chat-banner-error" role="alert">
+                <span>
+                  Not sent{m.room_name ? ` to ${m.room_name}` : ''}, because you are no longer in this conversation: “{m.body || m.files.map((f) => f.name).join(', ')}”
+                </span>
+                <button
+                  type="button"
+                  className="chat-icon-btn"
+                  onClick={() => {
+                    discardUploads(m.files);
+                    void dropUnsent(m.key).catch(() => undefined);
+                    setStrandedSends((prev) => prev.filter((x) => x.key !== m.key));
+                  }}
+                  aria-label="Dismiss unsent message"
+                >
+                  <X size={14} />
+                </button>
+              </div>
+  ));
 
   const handleComposerSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -2418,6 +2563,8 @@ export const Chat: React.FC<ChatProps> = ({
                 nameOf={(id) => directory.find((u) => u.id === id)?.display_name || directory.find((u) => u.id === id)?.username || 'A member'}
               />
             )}
+            {restoreNotice}
+            {strandedNotices}
             {bannerError && (
               <div className="chat-banner chat-banner-error" role="alert">
                 <span>{bannerError}</span>
@@ -2672,6 +2819,7 @@ export const Chat: React.FC<ChatProps> = ({
                               (m) => m.delivery.kind === 'failed' && m.delivery.idempotencyKey === key,
                             );
                             discardUploads(dismissed?.files ?? []);
+                            settleSend(key);
                             setBuckets((prevBuckets) => {
                               const current = prevBuckets[activeRoom.id];
                               if (!current) return prevBuckets;
@@ -2907,6 +3055,8 @@ export const Chat: React.FC<ChatProps> = ({
               </div>
             </header>
 
+            {restoreNotice}
+            {strandedNotices}
             {bannerError && (
               <div className="chat-banner chat-banner-error" role="alert">
                 <span>{bannerError}</span>

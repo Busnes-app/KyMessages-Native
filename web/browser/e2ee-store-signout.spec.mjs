@@ -18,8 +18,10 @@ async function signInAndOpenChat(page, context) {
   await page.goto('/');
   await expect(page.getByRole('region', { name: 'Conversation' })).toBeVisible();
   // The device starts with the chat; its store exists once the device is set up.
-  await expect.poll(() => stores(page)).toHaveLength(1);
-  return context;
+  // Its name comes from this one look: Firefox can leave a store it is just creating out of the next.
+  let names;
+  await expect.poll(async () => (names = await stores(page))).toHaveLength(1);
+  return names[0];
 }
 
 async function signOut(page) {
@@ -66,8 +68,7 @@ test('sign-out deletes the encryption store while another tab holds it open', as
 });
 
 test('sign-out reports a store it cannot delete, which goes once the holder lets go', async ({ page, context }) => {
-  await signInAndOpenChat(page, context);
-  const [name] = await stores(page);
+  const name = await signInAndOpenChat(page, context);
   // A connection that never closes on versionchange, as an old tab's would. It is held in this
   // same foreground page, so no browser drops it or throttles the sign-out's timers.
   await page.evaluate((n) => new Promise((resolve) => {

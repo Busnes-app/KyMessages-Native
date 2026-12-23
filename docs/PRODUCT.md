@@ -43,6 +43,10 @@ archived under `docs/superpowers/`.
   typing indicators, read receipts, unread badges, and message search that runs on the device: each
   browser indexes the messages it has read in IndexedDB, encrypted at rest, and deletes the index
   on sign-out. A browser finds only what it has read. The server has no search endpoint.
+- The web app keeps a message, encrypted in the browser, until the server confirms it. After a
+  reload it goes out by itself within 5 minutes of pressing Send; later, when it was refused or not
+  encrypted yet, or when someone was added to the conversation since, it waits for Retry or Dismiss. Sign-out deletes what is kept. Edits, the Android app and
+  guests in a meeting keep nothing; a guest is asked before leaving mid-send.
 - Room messages and edits are end-to-end encrypted by the web client (Olm + Megolm, E2 of
   `docs/superpowers/specs/2026-11-22-e2ee-design.md`): each browser is a device with its own
   keys, members' sessions may post only `e2ee_room_v1` envelopes, and the server stores
