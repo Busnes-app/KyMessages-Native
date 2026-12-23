@@ -123,7 +123,9 @@ describe('identity screens', () => {
     render(<VerifyAnotherDevice onClose={() => undefined} />);
     expect((await screen.findByTestId('verification-code')).textContent).toBe('QRTEXT');
     expect(approve).not.toHaveBeenCalled();
+    expect(screen.getByText(/^Lost a device\?/).textContent).toContain('under “Where you are signed in”');
     expect((await screen.findByTestId('comparison-code', {}, { timeout: 3000 })).textContent).toBe('424242');
+    expect(screen.queryByText(/^Lost a device\?/)).toBeNull(); // the code to compare stands alone
     fireEvent.click(screen.getByRole('button', { name: 'The codes match' }));
     await waitFor(() => expect(approve).toHaveBeenCalledTimes(1));
     expect(await screen.findByText(/new device is verified/)).toBeTruthy();
