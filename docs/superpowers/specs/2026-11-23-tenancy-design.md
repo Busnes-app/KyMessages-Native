@@ -71,7 +71,7 @@ What is left for a shared, multi-server launch:
 | M6 | The S3 client comes from ky-primitives, so KyMessages adds no dependency. | It is the same request KyNotes makes (PR #176 open question 1). One signed-request implementation in the suite, not one per app. |
 | M7 | The org's storage figure is its attachment bytes (§10). Message text is not counted. | Text is small and bounded per message. Refusing text when the pool is full would break chat for a full KyDrive. Open question 1. |
 | M8 | Over the pool, KyMessages refuses only a new attachment upload. Reading, downloading, deleting, sending text and calls keep working. | A full pool must never lock anyone out of their messages. |
-| M9 | A token carrying `export_only: true` is refused at sign-in, the same way as a suspended org. | KyMessages has no export route yet, and under E2EE the server holds only ciphertext. Admitting the token would give full access during `deletion_scheduled`. Open question 3. |
+| M9 | A token carrying `export_only: true` signs an existing, active member in for one hour, to an allowlist of read routes (`auth.ExportRoutes`), while KyIdentity lets the org's members export. Until migration 89 it was refused like a suspended org's. | The browser decrypts and writes the export; the server only hands out what the member can already read. Every other route answers 403 `export_only`. |
 
 ## 4. Current state, verified
 
@@ -187,7 +187,8 @@ Multi mode, `origin/main` plus PR #27. Every row has a cross-org test in
    T lists `org.deletion_scheduled` only among billing's platform events. Today such a token
    signs in with full access. **Fix (M9):** in multi mode, refuse a token whose `export_only` is
    true, with the suspended-org answer, and audit `sso.export_only_refused` with no subject.
-   Single mode never sees the claim, so it does not change.
+   Single mode never sees the claim, so it does not change. Since migration 89 the token is
+   admitted to the export routes only (M9).
 2. **`user.erased` is acknowledged and dropped.** Unknown types return nil
    (`internal/sso/kyidentity.go:249`). T means it as "delete this person's data" (T, "A member
    deletes only themselves", step 3). **Fix:** delete the user row and everything derived from
@@ -631,7 +632,7 @@ test proves the answers are byte for byte the same.
 |---|---|
 | Org A lists, resolves, invites or messages org B's users | §6. Every path is tenant-scoped, and cross-org answers match unknown ones. |
 | A user-targeted event reaches room members | PR #27: `Dispatch` sends `user_id` events to that user only. |
-| A member signs in with full access during `deletion_scheduled` | M9: refuse `export_only` tokens. |
+| A member signs in with full access during `deletion_scheduled` | M9: an `export_only` token reaches the export routes only. |
 | An erased person's or deleted org's data stays, or a restore brings it back | §7.2, §7.3, §7.4: purge every object version, tombstone, and re-read KyIdentity's erased and org lists after a restore. |
 | A short or wrong org list from KyIdentity purges or suspends live orgs | §7.4: purge only on an explicit `deleted` status or `org.deleted`. A missing org is suspended, never purged, never on a start-up read, and not at all past the guard (more than max(5%, 3) orgs missing). Incomplete reads change nothing. |
 | N replicas give an attacker N sign-in budgets, or N uses of one PoW | §8.2: shared counters and a shared spent table. |

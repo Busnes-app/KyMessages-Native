@@ -57,6 +57,8 @@ func newSuspendEnv(t *testing.T) *suspendEnv {
 		idp.dir = dir
 		cfg.SSO.Enabled = true
 		cfg.SSO.KyIdentitySecret = "client-secret"
+		cfg.SSO.AutoProvision = true // so that only the export-only rule keeps an account from being created
+		cfg.Security.SessionTTL = 12 * time.Hour
 	})
 	dir.list(listedOrg{ID: suspendOrg, Status: "active", Enabled: true, Revision: 10})
 	if err := srv.SyncTenancy(ctx, true); err != nil {

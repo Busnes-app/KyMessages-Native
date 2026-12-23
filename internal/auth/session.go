@@ -38,6 +38,18 @@ var ErrPasswordChangeRequired = errors.New("password change required")
 // person or bot owner is store.UserPaused.
 var ErrOrgInactive = errors.New("organization is suspended or inactive")
 
+// ErrExportOnly refuses an export-only session (store.SSOSession.ExportOnly) anything but ExportRoutes.
+var ErrExportOnly = errors.New("this sign-in can only export data")
+
+// ExportRoutes are the route patterns an export-only session reaches: its own session and sign-out,
+// the key handoff, and what the browser reads for an export. None writes anything of the
+// organization's.
+var ExportRoutes = map[string]bool{
+	"/api/auth/me": true, "/api/auth/logout": true, "POST /api/auth/sso/keyring-binding": true, "/api/settings": true,
+	"GET /api/v1/users": true, "GET /api/v1/rooms": true, "GET /api/v1/rooms/{id}": true, "GET /api/v1/rooms/{id}/messages": true,
+	"GET /api/v1/attachments/{id}": true, "GET /api/v1/keys/master": true, "GET /api/v1/keys/backup": true,
+}
+
 // SignedOut reports whether an AuthenticateRequest error means no valid credential: none sent,
 // unknown, revoked or expired. Any other error is the store failing to answer, which must never
 // read as signed out (a client would drop its session over a database outage).
@@ -98,14 +110,14 @@ func (sm *SessionManager) SetOrgCheck(fn func(ctx context.Context, orgID string)
 }
 
 // orgRefusalWith is orgRefusal, answered from checks when the session's statement read the org.
-func (sm *SessionManager) orgRefusalWith(ctx context.Context, u *store.User, checks *store.RequestChecks) error {
+func (sm *SessionManager) orgRefusalWith(ctx context.Context, u *store.User, exportOnly bool, checks *store.RequestChecks) error {
 	if sm.orgActive == nil || u.OrgID == "" {
 		return nil
 	}
 	if checks == nil || checks.OrgServing == nil || strings.TrimSpace(u.OrgID) != u.OrgID {
 		return sm.orgRefusal(ctx, u)
 	}
-	if !*checks.OrgServing {
+	if !*checks.OrgServing && !(exportOnly && checks.OrgExportOpen) {
 		return ErrOrgInactive
 	}
 	return nil
@@ -167,12 +179,18 @@ func (sm *SessionManager) issueWebSession(ctx context.Context, w http.ResponseWr
 		CreatedAt:   authenticatedAt,
 		SessionKind: store.SessionKindWeb,
 	}
+	if len(binding) > 0 {
+		sess.SSOSession = binding[0]
+	}
 
 	var cookieExpires time.Time
 	var cookieMaxAge int
 	if sm.hosted {
 		eff := sm.config.EffectiveForTenancy(config.TenancyConfig{Mode: config.TenancyMulti})
 		absTTL := eff.SessionTTL
+		if sess.ExportOnly {
+			absTTL = min(absTTL, config.ExportOnlySessionTTL)
+		}
 		idleTTL := eff.SessionIdleTTL
 		hardExpires := now.Add(absTTL)
 		if !parentHardExpiresAt.IsZero() {
@@ -207,9 +225,6 @@ func (sm *SessionManager) issueWebSession(ctx context.Context, w http.ResponseWr
 		cookieExpires = sess.ExpiresAt
 	}
 
-	if len(binding) > 0 {
-		sess.SSOSession = binding[0]
-	}
 	if err := sm.store.Sessions().CreateSession(ctx, sess, user.PasswordHash); err != nil {
 		return nil, "", err
 	}
@@ -418,11 +433,15 @@ func (sm *SessionManager) authenticate(r *http.Request) (*store.User, *store.Ses
 
 	// The session is kept: it works again once the org is active, and a lookup error must not
 	// sign anyone out.
-	if err := sm.orgRefusalWith(r.Context(), user, checks); err != nil {
+	if err := sm.orgRefusalWith(r.Context(), user, sess.ExportOnly, checks); err != nil {
 		if errors.Is(err, ErrOrgInactive) {
 			return user, sess, err // only AuthenticateSignOut passes them on
 		}
 		return nil, nil, err
+	}
+
+	if sess.ExportOnly && !ExportRoutes[r.Pattern] {
+		return nil, nil, ErrExportOnly
 	}
 
 	// A restricted session never authorizes product operations or private settings.

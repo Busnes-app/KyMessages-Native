@@ -40,6 +40,8 @@ type SSOSession struct {
 	SID        string `json:"-"`
 	IssuedAt   int64  `json:"-"`
 	Generation int64  `json:"-"`
+	// ExportOnly marks a session that reaches only auth.ExportRoutes. No other session derives from it.
+	ExportOnly bool `json:"-"`
 }
 
 // Session kinds distinguish browser cookie sessions from native Bearer sessions.
