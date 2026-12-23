@@ -69,10 +69,15 @@ archived under `docs/superpowers/`.
   is vouched for by the master key, and room keys sent to it are sealed to that key inside Olm,
   so recorded key mail stays closed to someone who later breaks X25519. Bots verify these
   devices; a bot's own X-Wing key is still to come (spec §3.2).
+- Export: a member can save the messages and files of the rooms they are in as zip files with pages
+  to read and JSON for other programs, opened in their browser (Preferences; administrators:
+  Settings). A new browser reads the history with the hosted account's key, without becoming a
+  device. What cannot be read is listed; rooms the member has left are not included.
 - Native WebSocket fan-out (`/api/v1/ws`) with presence and immediate revocation disconnects.
 - File and image attachments stored on local disk (`KY_ATTACHMENTS_DIR`) with SHA-256 content
   hashing, per-upload/per-user/per-tenant quotas, inline image thumbnails, and encrypted backup
-  mirroring.
+  mirroring. Known limit: if deleting a message is interrupted right after its rows are removed,
+  its files can no longer be downloaded but can stay on the server's disk (#177).
 - Incoming room webhooks are removed: rooms are becoming end-to-end encrypted, and the server cannot
   encrypt for a webhook. `/api/v1/webhooks/in/{id}` answers `410 gone` to every sender; integrations
   post through a bot (Bots & Agents). Migration 52 left an audit row (`webhook.removed`) per live
@@ -161,8 +166,8 @@ archived under `docs/superpowers/`.
   rooms others still use stay as "deleted message" tombstones with no text, name or files.
   An opaque subject tombstone permanently prevents reprovisioning, including a subject this
   install never held. Restore reconciliation applies erasures before admitting listed orgs. A
-  sign-in with an `export_only` token (the org is scheduled for deletion) is refused like a
-  suspended org's: KyMessages has no export, and encrypted rooms are exported on the device.
+  sign-in with an `export_only` token (the org is scheduled for deletion) signs an existing member
+  in for one hour, only to read their own rooms, files and key backup for an export in the browser.
 - In `KY_TENANCY_MODE=multi`, every user account is bound immutably to `(sub, org_id)`, tokens or
   webhooks without `org_id` are refused, cross-org `org_id` reassignment is rejected with HTTP 409
   and audited (`sso.org_mismatch`), and inbound SCIM (`/scim/v2/*`) is forced off (404).

@@ -1,0 +1,176 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { App } from '../App';
+import { ExportPanel } from './Export';
+import { parseRoomSummary } from '../chat/types';
+import { RoomsJoined, type ExportRequest } from '../export/run';
+
+const started = vi.hoisted(() => ({ device: vi.fn(), retire: vi.fn(), abandon: vi.fn(async () => undefined) }));
+vi.mock('../chat/e2ee', async () => ({
+  ...await import('../chat/e2eeFake'),
+  startE2EE: started.device,
+  retireDevice: started.retire,
+  abandonDevice: started.abandon,
+}));
+const runExport = vi.hoisted(() => vi.fn());
+vi.mock('../export/run', async (importOriginal) => ({ ...await importOriginal<typeof import('../export/run')>(), runExport }));
+
+const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { 'Content-Type': 'application/json' } });
+const room = (id: string, name: string) => ({ id, tenant_id: 't', kind: 'channel', name, topic: '', is_private: true, last_seq: 1, created_by: 'u', created_at: 1, role: 'member', last_read_seq: 0, unread_count: 0, notify_mode: 'all' });
+const user = { id: 'u_alice', username: 'alice', display_name: 'Alice', role: 'user', must_change_password: false };
+
+let calls: string[];
+let me: { authenticated: boolean; user?: { id: string } };
+let request: ExportRequest;
+let finish: (r: { upTo: Date; problems: number; stopped?: string }) => void;
+beforeEach(() => {
+  calls = [];
+  me = { authenticated: true, user };
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const call = `${init?.method ?? 'GET'} ${String(input)}`;
+    calls.push(call);
+    if (call === 'GET /api/auth/me') return json({ ...me, export_only: true });
+    if (call === 'GET /api/settings') return json({ app_name: 'KyMessages', chat_url: '' });
+    if (call === 'GET /api/v1/rooms') return json({ rooms: [room('r1', 'General'), room('r2', 'Sales')] });
+    if (call === 'POST /api/auth/logout') return json({ status: 'ok' });
+    return json({ error: 'This sign-in can only export your data', code: 'export_only' }, 403);
+  }));
+  runExport.mockImplementation((r: ExportRequest) => {
+    request = r;
+    return new Promise((resolve, reject) => {
+      finish = resolve;
+      r.signal.addEventListener('abort', () => reject(r.signal.reason));
+    });
+  });
+});
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); runExport.mockReset(); });
+
+it('exports the chosen rooms, saves each part and says what is missing', async () => {
+  const saved = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function click(this: HTMLAnchorElement) { names.push(this.download); });
+  const names: string[] = [];
+  vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:test');
+  render(<ExportPanel user={user} appName="KyMessages" />);
+  fireEvent.click(await screen.findByLabelText('Sales'));
+  fireEvent.click(screen.getByRole('button', { name: 'Export' }));
+  await waitFor(() => expect(runExport).toHaveBeenCalledOnce());
+  expect(request.rooms.map((r) => r.id)).toEqual(['r1']);
+  expect(request.shown.map((r) => r.id).sort()).toEqual(['r1', 'r2']);
+  expect(request.user).toEqual({ id: 'u_alice', name: 'Alice' });
+  // The first part stays until the person says that it was saved, and the export waits for that.
+  let goesOn = false;
+  void Promise.resolve(request.onPart(new Blob(['a']), 'x-part-1.zip', false)).then(() => { goesOn = true; });
+  const first = await screen.findByText(/x-part-1.zip/);
+  fireEvent.click(within(first).getByRole('button', { name: 'Save again' }));
+  expect(names).toEqual(['x-part-1.zip', 'x-part-1.zip']);
+  expect(goesOn).toBe(false);
+  fireEvent.click(screen.getByRole('button', { name: 'It is saved, go on' }));
+  await waitFor(() => expect(goesOn).toBe(true));
+  expect(within(first).queryByRole('button')).toBeNull();
+  expect(screen.queryByRole('button', { name: 'It is saved, go on' })).toBeNull();
+  // The last one waits for nothing and stays.
+  expect(request.onPart(new Blob(['b']), 'x-part-2.zip', true)).toBeUndefined();
+  request.onProgress({ room: 'General', done: 0, rooms: 1, messages: 3, files: 1 });
+  expect(await screen.findByText(/0 of 1 room done: 3 messages, 1 file. Reading General/)).toBeTruthy();
+  const upTo = new Date(2026, 0, 2, 3, 4);
+  finish({ upTo, problems: 2 });
+  expect(await screen.findByText((t) => t.includes(`It goes up to ${upTo.toLocaleString()}: messages sent after that are not included.`))).toBeTruthy();
+  expect(screen.getByText(/2 items could not be exported: index.html in the last part lists what and why. It has 2 parts/)).toBeTruthy();
+  expect(names).toEqual(['x-part-1.zip', 'x-part-1.zip', 'x-part-2.zip']);
+  fireEvent.click(within(screen.getByText(/x-part-2.zip/)).getByRole('button', { name: 'Save again' }));
+  expect(saved).toHaveBeenCalledTimes(4);
+});
+
+it('starts nothing when a room was joined since the list was shown, and shows it first', async () => {
+  render(<ExportPanel user={user} appName="KyMessages" />);
+  fireEvent.click(await screen.findByLabelText('Sales'));
+  const now = [room('r1', 'General'), room('r2', 'Sales'), room('r3', 'Brand new')].map(parseRoomSummary);
+  runExport.mockRejectedValueOnce(new RoomsJoined(now, now.slice(2)));
+  fireEvent.click(screen.getByRole('button', { name: 'Export' }));
+  expect((await screen.findByRole('alert')).textContent).toContain('you joined Brand new');
+  // It can be chosen or not; what was chosen before stays.
+  expect((screen.getByLabelText('Brand new') as HTMLInputElement).checked).toBe(true);
+  expect((screen.getByLabelText('Sales') as HTMLInputElement).checked).toBe(false);
+  fireEvent.click(screen.getByRole('button', { name: 'Export' }));
+  await waitFor(() => expect(runExport).toHaveBeenCalledTimes(2));
+  expect(request.rooms.map((r) => r.id).sort()).toEqual(['r1', 'r3']);
+  expect(request.shown).toHaveLength(3);
+  expect(screen.queryByText(/you joined/)).toBeNull();
+});
+
+it('stays idle whatever a cancelled export still says', async () => {
+  render(<ExportPanel user={user} appName="KyMessages" />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Export' }));
+  await waitFor(() => expect(runExport).toHaveBeenCalledOnce());
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+  await act(async () => {
+    request.onProgress({ room: 'General', done: 0, rooms: 1, messages: 3, files: 1 });
+    finish({ upTo: new Date(), problems: 0 });
+  });
+  expect(screen.getByRole('button', { name: 'Export' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull();
+  expect(screen.getByRole('status').textContent).toBe('');
+  // Leaving the page asks nothing.
+  const leave = new Event('beforeunload', { cancelable: true });
+  window.dispatchEvent(leave);
+  expect(leave.defaultPrevented).toBe(false);
+});
+
+it('stops when it is cancelled or left', async () => {
+  const view = render(<ExportPanel user={user} appName="KyMessages" />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Export' }));
+  await waitFor(() => expect(runExport).toHaveBeenCalledOnce());
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+  expect(request.signal.aborted).toBe(true);
+  fireEvent.click(await screen.findByRole('button', { name: 'Export' }));
+  await waitFor(() => expect(runExport).toHaveBeenCalledTimes(2));
+  // Also while a finished part waits.
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+  vi.stubGlobal('URL', Object.assign(URL, { createObjectURL: () => 'blob:test' }));
+  const waiting = request.onPart(new Blob(['a']), 'x-part-1.zip', false);
+  await screen.findByRole('button', { name: 'It is saved, go on' });
+  view.unmount();
+  await waiting;
+  expect(request.signal.aborted).toBe(true);
+});
+
+it('waits for a new sign-in by the same person, made in another tab, and then goes on', async () => {
+  render(<ExportPanel user={user} appName="KyMessages" />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Export' }));
+  await waitFor(() => expect(runExport).toHaveBeenCalledOnce());
+  let answer: boolean | undefined;
+  void request.onSignedOut().then((a) => { answer = a; });
+  expect((await screen.findByRole('link', { name: 'Sign in again' })).getAttribute('target')).toBe('_blank');
+  const goOn = screen.getByRole('button', { name: 'Go on' });
+  me = { authenticated: false };
+  fireEvent.click(goOn);
+  expect(await screen.findByText(/You are not signed in yet/)).toBeTruthy();
+  me = { authenticated: true, user: { id: 'u_bob' } };
+  fireEvent.click(goOn);
+  expect(await screen.findByText(/another account/)).toBeTruthy();
+  expect(answer).toBeUndefined();
+  me = { authenticated: true, user };
+  fireEvent.click(goOn);
+  await waitFor(() => expect(answer).toBe(true));
+  expect(screen.queryByRole('link', { name: 'Sign in again' })).toBeNull();
+  // The next time the person stops instead, and then cancels while it waits.
+  void request.onSignedOut().then((a) => { answer = a; });
+  fireEvent.click(await screen.findByRole('button', { name: /Stop here/ }));
+  await waitFor(() => expect(answer).toBe(false));
+  answer = undefined;
+  void request.onSignedOut().then((a) => { answer = a; });
+  await screen.findByRole('link', { name: 'Sign in again' });
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+  await waitFor(() => expect(answer).toBe(false));
+});
+
+it('is the whole app for an export-only sign-in: no device, and only what that sign-in may ask', async () => {
+  render(<App />);
+  expect(await screen.findByLabelText('General')).toBeTruthy();
+  expect(screen.queryByRole('region', { name: 'Conversation' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+  await waitFor(() => expect(started.abandon).toHaveBeenCalledOnce());
+  expect(started.device).not.toHaveBeenCalled();
+  expect(started.retire).not.toHaveBeenCalled();
+  // What the sign-in page asks afterwards is not this sign-in's.
+  expect(new Set(calls.slice(0, calls.indexOf('POST /api/auth/logout') + 1))).toEqual(new Set(['GET /api/auth/me', 'GET /api/settings', 'GET /api/v1/rooms', 'POST /api/auth/logout']));
+});

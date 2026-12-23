@@ -551,10 +551,14 @@ describe('§1.9 requests from a member are bounded', () => {
     // A flood under b's peer ID names other devices (rot2 or not) and spends every device-change
     // seal of this window: each probe it causes is answered, so the next can start.
     const attempts = countSeals(net, a);
-    for (let i = 0; i < 20; i++) {
-      for (let j = 0; j < 3; j++) net.send('b', 'a', { v: 1, t: 'device', device_id: `DEV_B_${i}_${j}X`, ...(j > 0 ? { caps: ['rot2'] } : {}) });
+    let n = 0;
+    const flood = async () => {
+      for (let j = 0; j < 3; j++) net.send('b', 'a', { v: 1, t: 'device', device_id: `DEV_B_${n}_${j}X`, ...(j > 0 ? { caps: ['rot2'] } : {}) });
+      n++;
       await flush();
-    }
+    };
+    await until(async () => { await flood(); return attempts.length >= LIMITS.deviceBurst; }, 'the device budget is spent');
+    for (let i = 0; i < 20; i++) await flood();
     const spent = attempts.length;
     expect(spent).toBe(LIMITS.deviceBurst);
     // b's own recovery hello: answered at once with the current key, and b's frames open.

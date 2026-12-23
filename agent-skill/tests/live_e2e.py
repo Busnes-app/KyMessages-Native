@@ -32,6 +32,16 @@ def login(user, password):
     return tok, body
 
 
+def not_sent(b, room, text):
+    """Nobody else in the room can read it, so send must fail."""
+    try:
+        b.send(room, text)
+    except SystemExit as e:
+        assert "not sent" in str(e), e
+        return
+    raise AssertionError(f"sent though nobody else could read it: {text}")
+
+
 def expect_refused(srv, method, path, body, code):
     try:
         srv.call(method, path, body)
@@ -82,16 +92,16 @@ room = admin.call("POST", "/api/v1/rooms", {"kind": "channel", "name": "live-" +
 expect_refused(bot_srv, "POST", f"/api/v1/rooms/{room}/messages", {"body": "plain"}, 400)
 
 # Before vouching: the owner's device shares nothing with the bot.
-owner.send(room, "before vouching")
+not_sent(owner, room, "before vouching")
 assert bot.sync() == [], "an unvouched bot got a room key"
 
 # The owner checks the code and vouches (what "Your bots" signs).
 view = admin.call("POST", "/api/v1/keys/query", {"user_ids": [info["user_id"]]})["devices"][info["user_id"]]
 d = next(x for x in view if x["device_id"] == info["device_id"])
-assert kybot.device_code(info["user_id"], d["device_id"], d["curve25519"], d["ed25519"]) == info["code"]
-devs = [{k: d[k] for k in ("device_id", "curve25519", "ed25519")}]
+assert kybot.device_code(info["user_id"], d["device_id"], d["curve25519"], d["ed25519"], d.get("xwing_key")) == info["code"]
+devs = [{k: d[k] for k in ("device_id", "curve25519", "ed25519", "xwing_key") if k in d}]
 admin.call("PUT", f"/api/v1/keys/bots/{info['user_id']}/devices", {"version": 1, "expected_epoch": 0, "epoch": 1, "devices": devs,
-           "signature": m.sign(kybot.DOMAIN_BOT_DEVICES, kybot.bot_devices_msg(tenant, uid, 1, info["user_id"], 1, devs))})
+           "signature": m.sign(kybot.bot_devices_domain(devs), kybot.bot_devices_msg(tenant, uid, 1, info["user_id"], 1, devs))})
 
 sent = bot.send(room, "hello from the bot")
 assert owner.sync(), "the owner got no room key from the vouched bot"
@@ -111,7 +121,7 @@ assert owner.download(room, withfile["id"], att) == Path(f).read_bytes()
 # Revoked by the owner: the bot gets no new room key.
 admin.call("PUT", f"/api/v1/keys/bots/{info['user_id']}/devices", {"version": 1, "expected_epoch": 1, "epoch": 2, "devices": [],
            "signature": m.sign(kybot.DOMAIN_BOT_DEVICES, kybot.bot_devices_msg(tenant, uid, 1, info["user_id"], 2, []))})
-owner.send(room, "after revocation")
+not_sent(owner, room, "after revocation")
 assert bot.sync() == [], "a revoked bot got a room key"
 # And it sends no new mail: the server takes none from a device off its signed list.
 expect_refused(bot_srv, "PUT", "/api/v1/to-device", {"device_id": info["device_id"], "messages": [
@@ -120,7 +130,7 @@ expect_refused(bot_srv, "PUT", "/api/v1/to-device", {"device_id": info["device_i
 # Vouched again; the owner sends, then signs out (delists, then deletes its device) before the
 # bot syncs: the mail kept the device's cross-signature, so the bot still reads the message.
 admin.call("PUT", f"/api/v1/keys/bots/{info['user_id']}/devices", {"version": 1, "expected_epoch": 2, "epoch": 3, "devices": devs,
-           "signature": m.sign(kybot.DOMAIN_BOT_DEVICES, kybot.bot_devices_msg(tenant, uid, 1, info["user_id"], 3, devs))})
+           "signature": m.sign(kybot.bot_devices_domain(devs), kybot.bot_devices_msg(tenant, uid, 1, info["user_id"], 3, devs))})
 late = owner.send(room, "sent before sign-out")
 digest = kybot.phash("kymessages.device-list")
 r2 = admin.call("POST", "/api/v1/keys/devices/list/reserve", {"version": 1, "expected_epoch": r["epoch"], "digest": digest,

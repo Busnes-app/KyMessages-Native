@@ -83,6 +83,7 @@ import {
   LOCAL_SEND_PREFIX,
   attachmentUrl,
   formatBytes,
+  withOpened,
   type CallSignalData,
   type CallState,
   type ChatAttachmentLimits,
@@ -108,9 +109,10 @@ import { searchIndexFor } from '../chat/searchIndex';
 import { callCrypto, changedMembers, checkRoomIdentities, dropUnsent, encryptionReadyFor, keyGeneration, keysArrivedFor, listUnsent, onEncryptionPending, onRoomKeys, openMessages, readUnsent, receiveRoomKeys, refuseUnsent, retryable, roomMemberLeft, saveUnsent, startE2EE } from '../chat/e2ee';
 import { holdPage, releasePage } from '../chat/leaveGuard';
 import { canResend, isFresh, limitSend, lockSend, refused } from '../chat/unsentSends';
+import { NoRecipient } from '../crypto/engine';
 import { AddedSince, type UnsentMessage } from '../crypto/unsent';
 import { CallAudioLayer, CallStage } from '../components/chat/CallStage';
-import { HybridCallController, type HybridCallSnapshot } from '../rtc/hybridCall';
+import { CALL_LOST, HybridCallController, type HybridCallSnapshot } from '../rtc/hybridCall';
 import { framesSupported, UNSUPPORTED_BROWSER } from '../rtc/callE2EE';
 import { workspaceTitle } from '../brand';
 import { AppRail, type SuiteApp } from '../components/AppRail';
@@ -251,6 +253,7 @@ export const Chat: React.FC<ChatProps> = ({
   const [sfuAvailable, setSfuAvailable] = useState(false);
   const [lobbyByRoom, setLobbyByRoom] = useState<Record<string, LobbyGuest[]>>({});
   const [callSnap, setCallSnap] = useState<HybridCallSnapshot | null>(null);
+  const [lostCall, setLostCall] = useState<{ roomId: string; video: boolean; left: boolean } | null>(null);
   const [callExpanded, setCallExpanded] = useState(false);
   const [joiningCall, setJoiningCall] = useState(false);
   const [guestLinkBanner, setGuestLinkBanner] = useState<{ roomId: string; url: string; copied: boolean } | null>(null);
@@ -389,7 +392,7 @@ export const Chat: React.FC<ChatProps> = ({
               const filesSig = (x: ChatMessage) => (x.files ? 'files' : `${x.filesState?.reason ?? ''}\u0000${x.filesState?.gen ?? ''}`);
               if (e2eeLabel(m) === e2eeLabel(o) && gen(m.e2ee) === gen(o.e2ee) && filesSig(m) === filesSig(o)) return m;
               changed = true;
-              return { ...m, body: o.body, reply_to_id: o.reply_to_id, e2ee: o.e2ee, files: o.files, filesState: o.filesState, plainIds: o.plainIds, provenance: o.provenance, ref: o.ref };
+              return withOpened(m, o);
             })),
           };
         }
@@ -1720,6 +1723,8 @@ export const Chat: React.FC<ChatProps> = ({
     } catch (e) {
       const error = e instanceof AddedSince
         ? `Since you wrote this, ${memberName(e.userId)} was added to this conversation. Check who is in it before you send this.`
+        : e instanceof NoRecipient && e.userId
+        ? `The encryption identity of ${memberName(e.userId)} changed. Accept the new identity at the top of this conversation, then send this again.`
         : e instanceof Error ? e.message : 'Send failed';
       failSend(m, error);
       // Refused is an answer: after a reload it waits for Retry. Anything else (the page going
@@ -1826,6 +1831,16 @@ export const Chat: React.FC<ChatProps> = ({
                 <button type="button" onClick={() => setRestoreFailed(false)}>Try again</button>
               </div>
   );
+  const lostCallRoom = lostCall && rooms.find((r) => r.id === lostCall.roomId && !r.closed_at);
+  const lostCallNotice = lostCall && lostCallRoom && !callSnap && (
+              <div className="chat-banner chat-banner-error" role="alert">
+                <span>{CALL_LOST}{lostCallRoom.id !== activeRoomId && ` (${lostCallRoom.name || 'another conversation'})`}</span>
+                <button type="button" disabled={joiningCall || !lostCall.left} onClick={() => void handleJoinCall(lostCall.roomId, lostCall.video)}>Join again</button>
+                <button type="button" className="chat-icon-btn" onClick={() => setLostCall(null)} aria-label="Dismiss lost call">
+                  <X size={14} />
+                </button>
+              </div>
+  );
   const strandedNotices = strandedSends.map((m) => (
               <div key={m.key} className="chat-banner chat-banner-error" role="alert">
                 <span>
@@ -1905,24 +1920,26 @@ export const Chat: React.FC<ChatProps> = ({
     });
   };
 
-  const handleEditMessage = async (messageId: string, newBody: string) => {
+  const handleEditMessage = async (messageId: string, newBody: string, base: number) => {
     if (!activeRoomId) return;
+    const show = (row: ChatMessage) => setBuckets((prev) => {
+      const current = prev[activeRoomId];
+      return current ? { ...prev, [activeRoomId]: { ...current, messages: upsertMessage(current.messages, row) } } : prev;
+    });
     const original = bucketsRef.current[activeRoomId]?.messages.find((m) => m.id === messageId);
     // What the message's files are comes from its own (or latest edit's) envelope, never from the
     // server's kept original; a message sent before encryption is from before E5.
     const provenance = original && editProvenance(original);
-    const updated = await editMessage({ roomId: activeRoomId, messageId, body: newBody, replyToId: original?.reply_to_id, provenance });
-    setBuckets((prev) => {
-      const current = prev[activeRoomId];
-      if (!current) return prev;
-      return {
-        ...prev,
-        [activeRoomId]: {
-          ...current,
-          messages: upsertMessage(current.messages, updated),
-        },
-      };
-    });
+    try {
+      show(await editMessage({ roomId: activeRoomId, messageId, body: newBody, replyToId: original?.reply_to_id, provenance, base: { editedAt: base, revision: original?.revision } }));
+    } catch (e) {
+      if (!(e instanceof ChatRequestError && e.status === 409)) throw e;
+      // Changed on another device since the editor opened: show what it says now, and let the person decide.
+      const row = await fetchMessage(activeRoomId, messageId);
+      show(row);
+      if (row.e2ee?.kind === 'decrypted' && row.body === newBody) return; // saved before, and only its answer was lost
+      throw new Error(row.body ? `This message was changed on another device. It now says: “${row.body.slice(0, 200)}”. Save again to replace that.` : 'This message was changed on another device. Close the editor and look at it.');
+    }
   };
 
   const handleDeleteMessage = async (messageId: string) => {
@@ -1979,8 +1996,8 @@ export const Chat: React.FC<ChatProps> = ({
     setActiveRoomId(room.id);
   };
 
-  const handleLeaveCall = useCallback(async () => {
-    const leavingRoomId = callRoomIdRef.current;
+  const handleLeaveCall = useCallback(async (roomId?: string) => {
+    const leavingRoomId = roomId ?? callRoomIdRef.current;
     callCtrlRef.current?.dispose();
     callCtrlRef.current = null;
     setCallSnap(null);
@@ -2063,6 +2080,7 @@ export const Chat: React.FC<ChatProps> = ({
     if (!me || joiningCall) return;
     setJoiningCall(true);
     setBannerError('');
+    setLostCall(null);
     const join: { roomId: string; signals: CallSignalData[] } = { roomId, signals: [] };
     // The service turned unavailable during a step below: stop before the call takes media.
     const epoch = unavailableEpochRef.current;
@@ -2104,6 +2122,13 @@ export const Chat: React.FC<ChatProps> = ({
         onUnavailable: () => {
           if (callCtrlRef.current === ctrl) endCallUnavailable();
         },
+        onLost: (video) => {
+          if (callCtrlRef.current !== ctrl) return;
+          const lost = { roomId, video, left: false };
+          setLostCall(lost);
+          // The old seat is given back first: a late leave would take the new one.
+          void handleLeaveCall(roomId).then(() => setLostCall((c) => (c === lost ? { ...lost, left: true } : c)));
+        },
         onKeyFailure: (restart, message) => {
           if (callCtrlRef.current !== ctrl) return;
           void handleLeaveCall().then(() => {
@@ -2121,6 +2146,7 @@ export const Chat: React.FC<ChatProps> = ({
         }
       }
       await started;
+      if (callCtrlRef.current !== ctrl) return; // it ended while it started
       // A call.state received during startup is newer than this join response.
       if ((callRevisionsRef.current[roomId] ?? 0) === revision) updateCallState(roomId, {
         call_id: joinResp.call_id, room_id: roomId, mode: joinResp.mode,
@@ -2563,6 +2589,7 @@ export const Chat: React.FC<ChatProps> = ({
                 nameOf={(id) => directory.find((u) => u.id === id)?.display_name || directory.find((u) => u.id === id)?.username || 'A member'}
               />
             )}
+            {lostCallNotice}
             {restoreNotice}
             {strandedNotices}
             {bannerError && (
@@ -3055,6 +3082,7 @@ export const Chat: React.FC<ChatProps> = ({
               </div>
             </header>
 
+            {lostCallNotice}
             {restoreNotice}
             {strandedNotices}
             {bannerError && (

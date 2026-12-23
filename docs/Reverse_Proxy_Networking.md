@@ -113,8 +113,11 @@ KyMessages supports two calling modes with zero extra subdomains required for ba
 1. **Direct P2P WebRTC (default, zero extra services):**
    - Signaling runs over the existing `/api/v1/ws` (and `/api/meet/{token}/ws` for guests)
      WebSocket connection through your normal HTTPS reverse proxy.
-   - Configure `KY_STUN_URLS` (comma-separated `stun:`/`stuns:` URIs) if you operate your own
-     STUN server.
+   - To connect directly, each browser asks a STUN server for its public address, so that server
+     sees the address. The default is Google's public server, `stun:stun.l.google.com:19302`
+     (none in multi-tenant mode). Set `KY_STUN_URLS` (comma-separated `stun:`/`stuns:` URIs) to
+     use your own, or `KY_STUN_URLS=none` to ask none: direct calls then connect only where the
+     browsers reach each other without one, for example in the same network.
 2. **Optional LiveKit SFU (`KY_LIVEKIT_URL`, `KY_LIVEKIT_API_KEY`, `KY_LIVEKIT_API_SECRET`):**
    - Enables multi-party SFU routing and automatic escalation from P2P calls.
    - Proxy LiveKit's signaling port (`http://livekit:7880`) over HTTPS/WSS on a dedicated hostname
@@ -137,6 +140,9 @@ KyMessages supports two calling modes with zero extra subdomains required for ba
      }
      ```
 
+   - LiveKit gives browsers its own STUN list; `KY_STUN_URLS` covers direct calls only. Without
+     `rtc.stun_servers`, `rtc.turn_servers` or its embedded TURN server on UDP (`turn.udp_port`),
+     LiveKit names public ones. Set one of them in LiveKit's configuration to avoid that.
    - Run LiveKit with `room: {auto_create: false}`. KyMessages creates each room before it issues a
      token, and retires the room when the call's guest seat or the outside-guest switch goes away. With
      auto-create on, a guest's cached 15-minute token would bring a deleted room back.

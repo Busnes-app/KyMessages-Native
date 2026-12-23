@@ -8,6 +8,7 @@ const searchIndexFor = vi.fn();
 vi.mock('../../chat/searchIndex', () => ({
   searchIndexFor: (userId: string) => searchIndexFor(userId),
   freshHits: (index: unknown, hits: unknown[]) => freshHits(index, hits),
+  outdated: () => false,
 }));
 const freshHits = vi.fn((_index: unknown, hits: unknown[]) => Promise.resolve(hits));
 
@@ -141,7 +142,7 @@ describe('SearchModal', () => {
     searchMessages.mockResolvedValue([hit('m1', 4, 'Budget review moves'), hit('m2', 7, 'Check the budget sheet')]);
     const onSelectHit = vi.fn();
     const onClose = vi.fn();
-    searchIndexFor.mockResolvedValue({ search: searchMessages });
+    searchIndexFor.mockResolvedValue({ search: searchMessages, older: async () => [] });
     render(<SearchModal userId="me" rooms={rooms} activeRoomId="r1" onClose={onClose} onSelectHit={onSelectHit} />);
     const box = await screen.findByRole('combobox', { name: 'Search messages' });
     await waitFor(() => expect(document.activeElement).toBe(box));
@@ -168,7 +169,7 @@ describe('SearchModal', () => {
       verify([hit('m1', 4, 'Budget review'), { ...hit('m9', 9, 'Budget from a left room'), room_id: 'r_left' }]));
     freshHits.mockClear();
     freshHits.mockImplementation(() => Promise.resolve([]));
-    searchIndexFor.mockResolvedValue({ search: searchMessages });
+    searchIndexFor.mockResolvedValue({ search: searchMessages, older: async () => [] });
     const onSelectHit = vi.fn();
     render(<SearchModal userId="me" rooms={rooms} activeRoomId="r1" onClose={vi.fn()} onSelectHit={onSelectHit} />);
     const box = await screen.findByRole('combobox', { name: 'Search messages' });

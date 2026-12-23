@@ -807,6 +807,12 @@ type sessionStore struct {
 // withPassword serializes credential-derived grants with password replacement.
 // Updating the same user row takes a write lock on both supported databases.
 func (s *SQLStore) withPassword(ctx context.Context, userID, expectedHash string, apply func(*sql.Tx) error) error {
+	return s.withGrant(ctx, userID, expectedHash, false, apply)
+}
+
+// withGrant is withPassword; exportOnly asks the org whether its members may export instead of
+// whether it is serving.
+func (s *SQLStore) withGrant(ctx context.Context, userID, expectedHash string, exportOnly bool, apply func(*sql.Tx) error) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -842,11 +848,16 @@ func (s *SQLStore) withPassword(ctx context.Context, userID, expectedHash string
 	if n != 1 {
 		return ErrNotFound
 	}
-	// An org-bound account gets a grant only while its org is active. Locking the org row
-	// orders this against a suspension: one that committed first refuses the grant, and one
-	// that waits for it then deletes it with the org's other grants.
+	// An org-bound account gets a grant only while its org is active, an export-only one while
+	// its org is open for export. Locking the org row orders this against a suspension: one that
+	// committed first refuses the grant, and one that waits for it then deletes it with the
+	// org's other grants.
 	if orgID != "" {
-		org, err := tx.ExecContext(ctx, s.rebind("UPDATE tenants SET id = id WHERE id = ? AND status = ? AND NOT EXISTS (SELECT 1 FROM tenant_pending_revocations p WHERE p.tenant_id = tenants.id) AND (NOT EXISTS (SELECT 1 FROM server_settings WHERE key = 'tenancy.mode' AND value = 'multi') OR "+directoryReadySQL+")"), orgID, TenantStatusActive)
+		q, args := "UPDATE tenants SET id = id WHERE id = ? AND status = ? AND NOT EXISTS (SELECT 1 FROM tenant_pending_revocations p WHERE p.tenant_id = tenants.id) AND (NOT EXISTS (SELECT 1 FROM server_settings WHERE key = 'tenancy.mode' AND value = 'multi') OR "+directoryReadySQL+")", []any{orgID, TenantStatusActive}
+		if exportOnly {
+			q, args = "UPDATE tenants SET id = id WHERE id = ? AND "+exportOpenSQL, []any{orgID}
+		}
+		org, err := tx.ExecContext(ctx, s.rebind(q), args...)
 		if err != nil {
 			return err
 		}
@@ -863,7 +874,10 @@ func (s *SQLStore) withPassword(ctx context.Context, userID, expectedHash string
 }
 
 func (s *sessionStore) CreateSession(ctx context.Context, sess *Session, expectedPasswordHash string) error {
-	return s.store.withPassword(ctx, sess.UserID, expectedPasswordHash, func(tx *sql.Tx) error {
+	if sess.ExportOnly != strings.HasPrefix(sess.TokenHash, ExportSessionPrefix) {
+		return errors.New("an export-only session needs a token hash of its own form")
+	}
+	return s.store.withGrant(ctx, sess.UserID, expectedPasswordHash, sess.ExportOnly, func(tx *sql.Tx) error {
 		if err := checkSSOFence(ctx, s.store, tx, sess.UserID, sess.SSOSession); err != nil {
 			return err
 		}
@@ -956,6 +970,8 @@ type RequestChecks struct {
 	// it: the row exists, its effective status is active and its directory is ready. A missing
 	// row is false, never active.
 	OrgServing *bool
+	// OrgExportOpen is read with OrgServing: GetTenant's ExportOpen.
+	OrgExportOpen bool
 }
 
 // GetSessionForRequest is GetSessionWithUser that also reads the request's RequestChecks in the
@@ -1016,12 +1032,12 @@ WHERE s.token_hash = ?
 	}
 	var installerSet, orgFound, pendingRev, dirEnabled, dirValid, hasDir, cellServed int
 	var orgID, orgStatus, dirStatus, tenancyMode, staffOrgID string
-	var lifecycleRev, dirRev int64
+	var lifecycleRev, dirRev, exportRev int64
 	if checks != nil {
 		dest = append(dest, &installerSet, &checks.InstallerConfig)
 		if checks.OrgServing != nil {
 			dest = append(dest, &orgFound, &orgID, &orgStatus, &lifecycleRev,
-				&pendingRev, &dirStatus, &dirEnabled, &dirValid, &dirRev, &hasDir, &tenancyMode, &staffOrgID, &cellServed)
+				&pendingRev, &dirStatus, &dirEnabled, &dirValid, &dirRev, &exportRev, &hasDir, &tenancyMode, &staffOrgID, &cellServed)
 		}
 	}
 	err := s.store.db.QueryRowContext(ctx, q, tokenHash).Scan(dest...)
@@ -1042,12 +1058,14 @@ WHERE s.token_hash = ?
 		}
 		return nil, nil, nil, err
 	}
+	sess.ExportOnly = strings.HasPrefix(sess.TokenHash, ExportSessionPrefix)
 	if checks != nil {
 		checks.InstallerConfigSet = installerSet != 0
 		if checks.OrgServing != nil {
 			status, ready := evalTenantStatus(orgID, orgStatus, lifecycleRev, pendingRev != 0, hasDir != 0,
 				dirStatus, dirEnabled != 0, dirValid != 0, dirRev, tenancyMode, staffOrgID, cellServed != 0)
 			*checks.OrgServing = orgFound != 0 && status == TenantStatusActive && ready
+			checks.OrgExportOpen = orgFound != 0 && evalExportOpen(orgStatus, lifecycleRev, dirRev, exportRev, cellServed != 0)
 		}
 	}
 	if hardExpires.Valid {
@@ -1176,6 +1194,7 @@ FROM sessions WHERE token_hash = ?
 		&sess.CreatedAt, &sess.ExpiresAt, &hardExpires, &idleSecs, &lastActive, &sess.SessionKind,
 		&sess.SID, &sess.IssuedAt, &sess.Generation, &sess.Issuer, &sess.KeyringState,
 	)
+	sess.ExportOnly = strings.HasPrefix(sess.TokenHash, ExportSessionPrefix)
 	now := s.store.now()
 	if err != nil {
 		if errorsIs(err, sql.ErrNoRows) {

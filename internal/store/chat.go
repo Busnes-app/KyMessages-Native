@@ -127,11 +127,16 @@ func evalTenantStatus(id, status string, lifecycleRev int64, pendingRev, hasDir 
 	return effStatus, dirReady
 }
 
+// evalExportOpen answers Tenant.ExportOpen from the same row; exportOpenSQL is its SQL form.
+func evalExportOpen(status string, lifecycleRev, dirRev, exportRev int64, cellServed bool) bool {
+	return status != TenantStatusDeleted && exportRev > 0 && exportRev == dirRev && dirRev >= lifecycleRev && cellServed
+}
+
 // tenantStatusEvalColsSQL and tenantStatusFromSQL are shared by GetTenant and BatchActiveTenants
 // so single-tenant and batched tenant-serving checks always evaluate the exact same primary state.
 const tenantStatusEvalColsSQL = `
 		       CASE WHEN p.tenant_id IS NOT NULL THEN 1 ELSE 0 END,
-		       COALESCE(d.status, ''), COALESCE(d.enabled, 0), COALESCE(d.valid, 0), COALESCE(d.revision, 0),
+		       COALESCE(d.status, ''), COALESCE(d.enabled, 0), COALESCE(d.valid, 0), COALESCE(d.revision, 0), COALESCE(d.export_revision, 0),
 		       CASE WHEN d.tenant_id IS NOT NULL THEN 1 ELSE 0 END,
 		       COALESCE((SELECT value FROM server_settings WHERE key = 'tenancy.mode'), ''),
 		       COALESCE((SELECT value FROM server_settings WHERE key = 'tenancy.staff_org_id'), ''),
@@ -156,14 +161,14 @@ func (c *chatStore) GetTenant(ctx context.Context, tenantID string) (*Tenant, er
 		WHERE t.id = ?`)
 	var t Tenant
 	var guestForce, allowGuests int
-	var lifecycleRev, dirRev int64
+	var lifecycleRev, dirRev, exportRev int64
 	var pendingRev, dirEnabled, dirValid, hasDir, cellServedInt int
 	var dirStatus, tenancyMode, staffOrgID string
 	// Tenant status gates access, so it is read from the primary, never a lagging replica.
 	err := c.store.db.QueryRowContext(ctx, q, tenantID).Scan(
 		&t.ID, &t.Slug, &t.DisplayName, &t.Plan, &t.Status, &lifecycleRev,
 		&t.P2PPolicy, &t.P2PMaxVideo, &t.P2PMaxAudio, &guestForce, &allowGuests, &t.CreatedAt,
-		&pendingRev, &dirStatus, &dirEnabled, &dirValid, &dirRev, &hasDir, &tenancyMode, &staffOrgID, &cellServedInt,
+		&pendingRev, &dirStatus, &dirEnabled, &dirValid, &dirRev, &exportRev, &hasDir, &tenancyMode, &staffOrgID, &cellServedInt,
 	)
 	if errorsIs(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -171,6 +176,7 @@ func (c *chatStore) GetTenant(ctx context.Context, tenantID string) (*Tenant, er
 	if err != nil {
 		return nil, err
 	}
+	t.ExportOpen = evalExportOpen(t.Status, lifecycleRev, dirRev, exportRev, cellServedInt != 0)
 	t.Status, t.DirectoryReady = evalTenantStatus(
 		t.ID, t.Status, lifecycleRev, pendingRev != 0, hasDir != 0,
 		dirStatus, dirEnabled != 0, dirValid != 0, dirRev,
@@ -222,9 +228,9 @@ func (s *SQLStore) BatchActiveTenants(ctx context.Context, tenantIDs []string) (
 		}
 		for rows.Next() {
 			var id, status, dirStatus, tenancyMode, staffOrgID string
-			var lifecycleRev, dirRev int64
+			var lifecycleRev, dirRev, exportRev int64
 			var pendingRev, dirEnabled, dirValid, hasDir, cellServedInt int
-			if err := rows.Scan(&id, &status, &lifecycleRev, &pendingRev, &dirStatus, &dirEnabled, &dirValid, &dirRev, &hasDir, &tenancyMode, &staffOrgID, &cellServedInt); err != nil {
+			if err := rows.Scan(&id, &status, &lifecycleRev, &pendingRev, &dirStatus, &dirEnabled, &dirValid, &dirRev, &exportRev, &hasDir, &tenancyMode, &staffOrgID, &cellServedInt); err != nil {
 				_ = rows.Close()
 				return nil, err
 			}
@@ -1833,6 +1839,9 @@ func (c *chatStore) ListMessages(ctx context.Context, q MessagePageQuery) ([]*Me
 		args = []any{tenantID, q.RoomID, fetchLimit}
 		reverse = true
 	}
+	if q.Primary {
+		db = c.store.db
+	}
 
 	rows, err := db.QueryContext(ctx, c.store.rebind(sqlText), args...)
 	if err != nil {
@@ -1962,7 +1971,7 @@ func scanMessageOrNone(row interface{ Scan(...any) error }) (*Message, error) {
 
 // EditMessage replaces the sender's message body. An edit may change the encoding: a message
 // sent before encryption is edited into an e2ee_room_v1 envelope.
-func (c *chatStore) EditMessage(ctx context.Context, tenantID, roomID, messageID, actorID, newBody, encoding string) (*Message, error) {
+func (c *chatStore) EditMessage(ctx context.Context, tenantID, roomID, messageID, actorID, newBody, encoding string, expected *int64) (*Message, error) {
 	tenantID = normalizeTenant(tenantID)
 	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1992,18 +2001,32 @@ func (c *chatStore) EditMessage(ctx context.Context, tenantID, roomID, messageID
 	// the text, so they are never sealed again for later room members). Only a genuine first
 	// envelope is kept: never one of a message edited before, whose body is already an edit.
 	// edited_at only moves forward, even for two edits in one millisecond, so clients can order
-	// every version; the sender is checked in the same statement.
+	// every version; the sender and the expected version are checked in the same statement.
 	now := nowMilli()
 	var editedAt int64
+	args := []any{newBody, encoding, now, now, MessageEncodingE2EERoomV1, tenantID, roomID, messageID, actorID}
+	unchanged := ""
+	if expected != nil {
+		unchanged = ` AND COALESCE(edited_at, 0) = ?`
+		args = append(args, *expected)
+	}
 	err = tx.QueryRowContext(ctx, c.store.rebind(`UPDATE messages SET body = ?, encoding = ?,
 		edited_at = CASE WHEN edited_at IS NOT NULL AND edited_at >= ? THEN edited_at + 1 ELSE ? END,
 		original_body = CASE WHEN original_body = '' AND edited_at IS NULL AND encoding = ?
 			AND EXISTS (SELECT 1 FROM attachments a WHERE a.tenant_id = messages.tenant_id AND a.room_id = messages.room_id AND a.message_id = messages.id)
 			THEN body ELSE original_body END
-		WHERE tenant_id = ? AND room_id = ? AND id = ? AND sender_id = ? AND deleted_at IS NULL
+		WHERE tenant_id = ? AND room_id = ? AND id = ? AND sender_id = ? AND deleted_at IS NULL`+unchanged+`
 		RETURNING original_body, edited_at`),
-		newBody, encoding, now, now, MessageEncodingE2EERoomV1, tenantID, roomID, messageID, actorID,
+		args...,
 	).Scan(&m.OriginalBody, &editedAt)
+	if errorsIs(err, sql.ErrNoRows) && expected != nil {
+		// Edited meanwhile, or deleted: only a message still there can be another version.
+		err = tx.QueryRowContext(ctx, c.store.rebind(`SELECT id FROM messages WHERE tenant_id = ? AND room_id = ? AND id = ? AND deleted_at IS NULL`),
+			tenantID, roomID, messageID).Scan(new(string))
+		if err == nil {
+			return nil, ErrMessageChanged
+		}
+	}
 	if errorsIs(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}

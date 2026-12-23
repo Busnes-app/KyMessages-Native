@@ -60,6 +60,12 @@ func listedStatus(s string) string {
 	}
 }
 
+// listedExport reports whether KyIdentity lets the org's members sign in to export while they may
+// not sign in otherwise: from every app the org still has.
+func listedExport(o suitedir.Org) bool {
+	return o.Status == suitedir.OrgDeletionScheduled && o.Enabled
+}
+
 // SyncTenancy reads both lists and applies them. full reads from zero and holds offline any
 // active org a complete read does not list (within the guard); startup never holds one offline.
 func (k *KyIdentityClient) SyncTenancy(ctx context.Context, full, startup bool) error {
@@ -251,7 +257,7 @@ func (k *KyIdentityClient) listedOrgUnchanged(stored map[string]store.TenantSync
 	}
 	d := r.Directory
 	return d.Revision == o.Revision && r.LifecycleRevision == o.Revision && d.Status == status &&
-		d.Enabled == o.Enabled && d.Valid && d.Quotas == quotas && d.HomeRegion == o.HomeRegion &&
+		d.Enabled == o.Enabled && d.Valid && d.Quotas == quotas && d.HomeRegion == o.HomeRegion && d.Export == listedExport(o) &&
 		r.Status == effective
 }
 
@@ -289,7 +295,7 @@ func (k *KyIdentityClient) applyListedOrg(ctx context.Context, o suitedir.Org) e
 		return err
 	}
 	quotas, qerr := parseTenantQuotas(o.Quotas)
-	if err := chat.ApplyTenantDirectory(ctx, store.TenantDirectoryEntry{TenantID: o.ID, Revision: o.Revision, Status: listedStatus(o.Status), Enabled: o.Enabled, Valid: qerr == nil, Quotas: quotas, HomeRegion: home}); err != nil {
+	if err := chat.ApplyTenantDirectory(ctx, store.TenantDirectoryEntry{TenantID: o.ID, Revision: o.Revision, Status: listedStatus(o.Status), Enabled: o.Enabled, Valid: qerr == nil, Quotas: quotas, HomeRegion: home, Export: listedExport(o)}); err != nil {
 		return err
 	}
 	if qerr != nil {

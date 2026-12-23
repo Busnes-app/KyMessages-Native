@@ -243,7 +243,7 @@ func (s *Server) handleNativeKeyringExchange(w http.ResponseWriter, r *http.Requ
 		s.writeError(w, http.StatusForbidden, "Valid organization claim (org_id) is required")
 		return
 	}
-	if claims.ExportOnly {
+	if claims.ExportOnly { // the export runs in the browser only
 		s.auditFailure(r.Context(), "", r, "sso.export_only_refused", "tenant:"+orgID, "")
 		s.writeOrgInactive(w)
 		return

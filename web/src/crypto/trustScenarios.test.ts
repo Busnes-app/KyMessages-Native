@@ -160,7 +160,9 @@ const scenarios: Record<string, () => Promise<Record<string, boolean>>> = {
   },
   async identity_conflict_across_batches() {
     const { server, d1, bot, erin, mailTo, setHook } = await world();
-    server.join('r', 'a_dana', ...FILLERS, BOT, 'a_erin');
+    const frank = await engine('a_frank', server.as('a_frank'), 'a_frank'); // can always read, so the sends go out
+    await (await frank.prepareIdentity()).commit();
+    server.join('r', 'a_dana', ...FILLERS, BOT, 'a_erin', 'a_frank');
     await erin.encrypt('r', { type: 'text', body: 'pins Dana' });
     server.mail.clear();
     await erin.memberLeft('r');

@@ -23,6 +23,8 @@ export interface CryptoStore {
    * next must be synchronous.
    */
   update<T>(key: string, next: (current: T | undefined) => T | undefined): Promise<T | undefined>;
+  /** Reads keys and writes what next(their values) returns, in one transaction; next must be synchronous. */
+  transact(keys: string[], next: (current: unknown[]) => [string, unknown][]): Promise<void>;
   /** The 32-byte key vodozemac encrypts pickles under. */
   pickleKey(): Promise<Uint8Array>;
   close(): void;
@@ -114,6 +116,14 @@ class IdbCryptoStore implements CryptoStore {
     return value ?? current;
   }
 
+  async transact(keys: string[], next: (current: unknown[]) => [string, unknown][]): Promise<void> {
+    const tx = this.db.transaction(KV, 'readwrite');
+    const store = tx.objectStore(KV);
+    const current = await Promise.all(keys.map((k) => req<unknown>(store.get(k))));
+    for (const [k, v] of next(current)) store.put(v, k);
+    await done(tx);
+  }
+
   pickleKey(): Promise<Uint8Array> {
     this.key ??= this.loadPickleKey().catch((e: unknown) => {
       this.key = undefined;
@@ -160,6 +170,61 @@ export async function openCryptoStore(userId: string): Promise<CryptoStore> {
   return new IdbCryptoStore(await req(r));
 }
 
+/** Opens a user's crypto store if this browser has one; makes none. */
+export async function openExistingStore(userId: string): Promise<CryptoStore | undefined> {
+  if (typeof indexedDB === 'undefined' || !(await indexedDB.databases()).some((d) => d.name === DB_PREFIX + userId)) return undefined;
+  return openCryptoStore(userId);
+}
+
+/** What reading history needs of a store: room sessions, their replay log, the newest versions shown and the pickle key. */
+export type HistoryStore = Pick<CryptoStore, 'get' | 'write' | 'putIfAbsent' | 'transact' | 'pickleKey'>;
+
+/** Room sessions kept in memory only: an export reads into one, so it never changes this browser's device. */
+export class MemoryHistory implements HistoryStore {
+  private readonly kv = new Map<string, unknown>();
+
+  constructor(private readonly key: Uint8Array = crypto.getRandomValues(new Uint8Array(32))) {}
+
+  get<T>(key: string): Promise<T | undefined> {
+    return Promise.resolve(this.kv.get(key) as T | undefined);
+  }
+
+  write(puts: [string, unknown][], deletes: string[] = []): Promise<void> {
+    for (const [k, v] of puts) this.kv.set(k, v);
+    for (const k of deletes) this.kv.delete(k);
+    return Promise.resolve();
+  }
+
+  putIfAbsent<T>(key: string, value: T): Promise<T> {
+    if (!this.kv.has(key)) this.kv.set(key, value);
+    return Promise.resolve(this.kv.get(key) as T);
+  }
+
+  transact(keys: string[], next: (current: unknown[]) => [string, unknown][]): Promise<void> {
+    return this.write(next(keys.map((k) => this.kv.get(k))));
+  }
+
+  pickleKey(): Promise<Uint8Array> {
+    return Promise.resolve(this.key);
+  }
+}
+
+/** The room sessions this browser holds for a user and the newest versions it has shown, copied into memory; empty when it has no store
+ * for them (none is made). */
+export async function copyHistory(userId: string): Promise<HistoryStore> {
+  const store = await openExistingStore(userId);
+  if (!store) return new MemoryHistory();
+  try {
+    const held = (await Promise.all(['in:', 'inb:', 'seen:', 'rev:'].map((prefix) => store.list<unknown>(prefix)))).flat();
+    if (held.length === 0) return new MemoryHistory();
+    const copy = new MemoryHistory(await store.pickleKey());
+    await copy.write(held);
+    return copy;
+  } finally {
+    store.close();
+  }
+}
+
 // Resolves only once the database is gone. Other tabs close on versionchange; one that still
 // holds it past the timeout (an old tab) makes this reject. The delete itself stays queued and
 // completes when that connection closes.
@@ -178,14 +243,17 @@ function deleteDb(name: string): Promise<void> {
   });
 }
 
+/** The users this browser has a crypto store for. */
+export async function storedUsers(): Promise<string[]> {
+  if (typeof indexedDB === 'undefined') return [];
+  return (await indexedDB.databases()).flatMap((d) => (d.name?.startsWith(DB_PREFIX) ? [d.name.slice(DB_PREFIX.length)] : []));
+}
+
 /** The device in every crypto store in this browser, read before they are wiped. A device whose
  * registration may still be in flight is included: retiring one the server never saw is a 404. */
 export async function storedDevices(): Promise<{ user_id: string; device_id: string }[]> {
-  if (typeof indexedDB === 'undefined') return [];
   const out: { user_id: string; device_id: string }[] = [];
-  for (const d of await indexedDB.databases()) {
-    if (!d.name?.startsWith(DB_PREFIX)) continue;
-    const userId = d.name.slice(DB_PREFIX.length);
+  for (const userId of await storedUsers()) {
     const store = await openCryptoStore(userId);
     try {
       const rec = await store.get<{ device_id?: unknown; registered?: unknown }>('device');

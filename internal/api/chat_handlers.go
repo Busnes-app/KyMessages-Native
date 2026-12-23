@@ -841,7 +841,8 @@ func (s *Server) handleChatListMessages(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
-// messagePageQuery reads the before, after and limit parameters; invalid names the first one
+// messagePageQuery reads the before, after, limit and source parameters (source=primary: not from
+// the read replica, for an export); invalid names the first one
 // that is not valid.
 func messagePageQuery(r *http.Request, tenantID, roomID string) (q store.MessagePageQuery, invalid string) {
 	q = store.MessagePageQuery{
@@ -869,6 +870,13 @@ func messagePageQuery(r *http.Request, tenantID, roomID string) (q store.Message
 			return q, "limit must be between 1 and 100"
 		}
 		q.Limit = n
+	}
+	switch r.URL.Query().Get("source") {
+	case "":
+	case "primary":
+		q.Primary = true
+	default:
+		return q, "source must be primary"
 	}
 	return q, ""
 }
@@ -988,6 +996,8 @@ func (s *Server) handleChatSendMessage(w http.ResponseWriter, r *http.Request) {
 type editMessageRequest struct {
 	Body     string `json:"body"`
 	Encoding string `json:"encoding"`
+	// The edited_at of the version the edit was made from (0: never edited); optional.
+	ExpectedEditedAt *int64 `json:"expected_edited_at"`
 }
 
 // GET /api/v1/rooms/{id}/messages/{mid}
@@ -1053,9 +1063,13 @@ func (s *Server) handleChatEditMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	msg, err := s.store.Chat().EditMessage(r.Context(), tenantID, roomID, msgID, user.ID, body, encoding)
+	msg, err := s.store.Chat().EditMessage(r.Context(), tenantID, roomID, msgID, user.ID, body, encoding, req.ExpectedEditedAt)
 	if errors.Is(err, store.ErrNotFound) {
 		s.writeError(w, http.StatusNotFound, "Message not found")
+		return
+	}
+	if errors.Is(err, store.ErrMessageChanged) {
+		s.writeError(w, http.StatusConflict, "The message was edited meanwhile; reload it")
 		return
 	}
 	if errors.Is(err, store.ErrForbidden) {

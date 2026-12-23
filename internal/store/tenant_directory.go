@@ -23,6 +23,8 @@ type TenantDirectoryEntry struct {
 	Quotas   TenantQuotas
 	// HomeRegion is the org's cell (KyIdentity home_region), fixed at provisioning.
 	HomeRegion string
+	// Export: this snapshot lets the org's members sign in to export their data.
+	Export bool
 }
 
 // ApplyTenantDirectory commits enablement, safety limits and lifecycle together. The tenant
@@ -87,9 +89,14 @@ func (c *chatStore) ApplyTenantDirectory(ctx context.Context, e TenantDirectoryE
 			return ErrInvalidInput
 		}
 	}
-	if _, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO tenant_directory (tenant_id, revision, status, enabled, valid, max_upload_bytes, max_pending_user_bytes, home_region) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
- ON CONFLICT (tenant_id) DO UPDATE SET revision = excluded.revision, status = excluded.status, enabled = excluded.enabled, valid = excluded.valid, max_upload_bytes = excluded.max_upload_bytes, max_pending_user_bytes = excluded.max_pending_user_bytes,
- home_region = CASE WHEN tenant_directory.home_region <> '' THEN tenant_directory.home_region ELSE excluded.home_region END`), e.TenantID, max(revision, e.Revision), e.Status, boolToInt(e.Enabled), boolToInt(e.Valid), e.Quotas.MaxUploadBytes, e.Quotas.MaxPendingUserBytes, e.HomeRegion); err != nil {
+	// Export is stored at an unchanged revision too: a snapshot from before migration 89 has none.
+	var exportRevision int64
+	if e.Export && e.Status != TenantStatusDeleted {
+		exportRevision = max(revision, e.Revision)
+	}
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO tenant_directory (tenant_id, revision, status, enabled, valid, max_upload_bytes, max_pending_user_bytes, home_region, export_revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+ ON CONFLICT (tenant_id) DO UPDATE SET revision = excluded.revision, status = excluded.status, enabled = excluded.enabled, valid = excluded.valid, max_upload_bytes = excluded.max_upload_bytes, max_pending_user_bytes = excluded.max_pending_user_bytes, export_revision = excluded.export_revision,
+ home_region = CASE WHEN tenant_directory.home_region <> '' THEN tenant_directory.home_region ELSE excluded.home_region END`), e.TenantID, max(revision, e.Revision), e.Status, boolToInt(e.Enabled), boolToInt(e.Valid), e.Quotas.MaxUploadBytes, e.Quotas.MaxPendingUserBytes, e.HomeRegion, exportRevision); err != nil {
 		return err
 	}
 	var served bool
@@ -127,6 +134,10 @@ func directoryReady(tenants string) string {
 }
 
 var directoryReadySQL = directoryReady("tenants")
+
+// exportOpenSQL is Tenant.ExportOpen (evalExportOpen) for a row of tenants. A newer lifecycle event
+// or snapshot closes it until a snapshot that permits the export is stored.
+const exportOpenSQL = `(tenants.status <> 'deleted' AND EXISTS (SELECT 1 FROM tenant_directory d WHERE d.tenant_id = tenants.id AND d.export_revision > 0 AND d.export_revision = d.revision AND d.revision >= tenants.lifecycle_revision AND ` + cellServedSQL + `))`
 
 func (c *chatStore) directoryQuotaTx(ctx context.Context, tx *sql.Tx, tenantID string, limits AttachmentQuotaLimits) (AttachmentQuotaLimits, error) {
 	var q TenantQuotas

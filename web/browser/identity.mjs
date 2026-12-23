@@ -2,7 +2,7 @@
 // needs a verified device (an unverified one shares a room key with no one, so it is refused).
 import { expect, test } from '@playwright/test';
 
-const banner = (page) => page.getByRole('status').filter({ hasText: /Set up encryption|Verify this device/ });
+const banner = (page) => page.getByRole('status').filter({ hasText: /first time using|Verify this device/ });
 
 /**
  * Sets up a fresh identity (resetting an earlier test's: the account is shared, and its key is
@@ -13,7 +13,7 @@ export async function newIdentity(page) {
   // answers 429, which the screen shows. Wait and try again, as login does.
   let key;
   for (let attempt = 0; ; attempt++) {
-    await banner(page).getByRole('button').click();
+    await banner(page).getByRole('button', { name: /^(Yes, set up|Verify this device)/ }).click();
     const dialog = page.getByRole('dialog');
     if (await dialog.getByRole('heading', { name: 'Verify this device' }).isVisible()) {
       await dialog.getByRole('button', { name: 'I lost my recovery key and every other device' }).click();

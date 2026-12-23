@@ -12,7 +12,7 @@
 // Nothing the server says can delete this device's copy of the master and backup seeds.
 import { InboundGroupSession } from './index';
 import { b64, ensurePQC, pqc, PQCUnavailable, unb64, type BackupRef, type BotDevice, type Hybrid } from '../pqc/index';
-import type { CryptoStore } from './store';
+import type { CryptoStore, HistoryStore } from './store';
 import { backupCoverKey, backupQueueKey, backupRefusedKey, Conflict, IdentityMoved, inboundKey, isObj, isStr, isTransient, parseJSON, sleep, Transient, type InboundRecord } from './records';
 import { names } from '../brand';
 
@@ -103,11 +103,15 @@ export type IdentityStatus =
   /** quarantined: this device set aside the seeds of an identity the server no longer lists. */
   | { state: 'none'; quarantined: boolean }
   | { state: 'unverified'; fingerprint: string; quarantined: boolean }
-  /** restoring: sessions from the key backup are still being read in. backupFull: the server's
-   * cap refused sessions, which stay queued here. problem: the server showed this identity's
-   * device list or pin set older than this device has seen (rollback) or two lists at one epoch
-   * (fork); nothing is trusted or signed over it, and resetting the identity is the way out. */
-  | { state: 'verified'; fingerprint: string; restoring: boolean; backupFull: boolean; problem?: 'rollback' | 'fork' };
+  /** This device holds the identity; one state says how it stands, so nothing reads as verified
+   * next to a problem. verified: the server shows it as its identity signed it, checked just now.
+   * unchecked: that check could not be finished (an outage), which says nothing either way.
+   * unlisted: the server does not show it so, and no send works. rollback, fork: the server showed
+   * this identity's device list or pin set older than this device has seen, or two lists at one
+   * epoch; nothing is trusted or signed over it, and resetting the identity is the way out.
+   * restoring: sessions from the key backup are still being read in. backupFull: the server's cap
+   * refused sessions, which stay queued here. */
+  | { state: 'verified' | 'unchecked' | 'unlisted' | Rollback['kind']; fingerprint: string; restoring: boolean; backupFull: boolean };
 
 /** A colleague whose master key changed since it was pinned. */
 export interface IdentityChange {
@@ -178,7 +182,16 @@ const IDENTITY = 'identity';
 const SIGNED = 'identity:signed';
 /** The newest pin set counter seen for one identity: scoped to org, fingerprint and version. */
 const pinsMark = (l: { tenant_id: string; fingerprint: string; version: number }) => `pins:hwm:${l.tenant_id}:${l.fingerprint}:${l.version}`;
+/** The device keys the signature was sent again for (signAgain), until the server shows one. */
+const RESIGNED = 'identity:resigned';
 const RESTORE = 'backup:restore';
+/** The identity whose key backup this browser reads, or has read, to its end (`wholeMark`). */
+const WHOLE = 'backup:whole';
+const wholeMark = (l: { tenant_id: string; fingerprint: string; version: number }) => `${l.tenant_id}:${l.fingerprint}:${l.version}`;
+const BACKUP_START: BackupCursor = { room_id: '', sender_key: '', session_id: '' };
+/** Earlier versions stopped reading a backup in at 2,000 keys. A browser that did holds about as
+ * many (a few may not have opened); one with fewer has read it all. */
+const MAYBE_CUT = 1800;
 interface EnrollingRecord {
   tenant_id: string;
   version: number;
@@ -269,6 +282,19 @@ export interface BotDeviceList {
   signature: Hybrid;
 }
 
+/** The furthest a number only the server names may lie past the newest one this device can check. */
+const COUNT_STEP_MAX = 1_000_000;
+
+/**
+ * Throws unless n, which the server names without a signature, may be signed: a count at or a
+ * little past known. A signature over an absurd one would be the last this account could give.
+ */
+export function signableCount(n: unknown, known: number): void {
+  if (!Number.isSafeInteger(n) || (n as number) < known || (n as number) > known + COUNT_STEP_MAX) {
+    throw new Error('The server named an impossible number; nothing was signed.');
+  }
+}
+
 const DEVICE_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const isKey = (v: unknown) => isStr(v, 64) && /^[A-Za-z0-9+/]{43}$/.test(v);
 
@@ -310,6 +336,120 @@ export function formatFingerprint(fp: string): string {
 
 const cursorAfter = (a: BackupCursor, b: BackupCursor) =>
   a.room_id !== b.room_id ? a.room_id > b.room_id : a.sender_key !== b.sender_key ? a.sender_key > b.sender_key : a.session_id > b.session_id;
+
+const unlockRefusal = () => `Your ${names.account} key does not unlock this encryption identity.`;
+
+/** The master and backup seeds, as unpadded base64. */
+interface Seeds { master: string; backup: string }
+
+/** The seeds must be exactly the published identity, whose statements must verify. */
+function checkOwn(user: string, tenantId: string, master: OwnMaster, masterSeed: string, backupSeed: string, fingerprint: string): void {
+  const ok = validMaster(master) &&
+    pqc.masterPublic(masterSeed).fingerprint === fingerprint && pqc.fingerprint(master.master_key) === fingerprint &&
+    pqc.verifyMaster(master.master_key, tenantId, user, master.self_signature) &&
+    pqc.xwingPublic(backupSeed) === master.backup_key.public_key &&
+    pqc.verifyBackupKey(master.master_key, tenantId, user, master.version, master.backup_key.public_key, master.backup_key.signature);
+  if (!ok) throw new Error('The keys do not match this account’s published identity.');
+}
+
+/** The seeds the wraps in master open to under secrets: exactly the published identity's, or an
+ * error (refusal when the secrets do not open them). */
+function openOwnSeeds(user: string, tenantId: string, master: OwnMaster, secrets: KeyringWrapSecrets, refusal: string): Seeds {
+  let seeds: Seeds;
+  try {
+    seeds = {
+      master: pqc.recoveryUnwrap(secrets.master, 'master-key', tenantId, user, master.recovery.wrapped_master_key),
+      backup: pqc.recoveryUnwrap(secrets.backup, 'backup-key', tenantId, user, master.recovery.wrapped_backup_key),
+    };
+  } catch {
+    throw new Error(refusal);
+  }
+  checkOwn(user, tenantId, master, seeds.master, seeds.backup, pqc.fingerprint(master.master_key));
+  return seeds;
+}
+
+/** Whether room keys are held only here because the key backup is full. */
+export async function holdsRefusedKeys(store: Pick<CryptoStore, 'list'>): Promise<boolean> {
+  return (await store.list('bqf:')).length > 0;
+}
+
+/** Opens one page of the key backup that follows `from`: what to write to store, the sessions it
+ * brings and where the page ends. */
+async function openBackupPage(store: Pick<CryptoStore, 'get'>, pickleKey: Uint8Array, seeds: Seeds, sessions: BackupEntry[], from: BackupCursor):
+  Promise<{ writes: [string, unknown][]; restored: string[]; after: BackupCursor }> {
+  if (sessions.length > BACKUP_PAGE_MAX) throw new Error('The key backup sent an oversized page');
+  const writes: [string, unknown][] = [];
+  const restored: string[] = [];
+  let after = from;
+  for (const e of sessions) {
+    // The server pages in a fixed order; going back (a loop) or sideways ends the restore.
+    if (!cursorAfter(e, after)) throw new Error('The key backup did not page forward');
+    after = { room_id: e.room_id, sender_key: e.sender_key, session_id: e.session_id };
+    const key = inboundKey(e.sender_key, e.session_id);
+    const known = await store.get<InboundRecord>(key);
+    // What this device can read already is not opened again.
+    if (known && known.room_id === e.room_id && known.first_index <= e.first_index) continue;
+    const rec = openEntry(seeds, pickleKey, e);
+    if (!rec) continue;
+    if (known && (known.room_id !== rec.room_id || known.sender_user !== rec.sender_user || known.sender_device !== rec.sender_device || known.first_index <= rec.first_index)) continue;
+    if (known?.verified && !known.from_backup) {
+      // The verified copy stays in charge of what it covers; the backup's earlier reach is
+      // kept beside it, for older messages only.
+      const cover = await store.get<InboundRecord>(backupCoverKey(rec.sender_key, e.session_id));
+      if (cover && cover.first_index <= rec.first_index) continue;
+      writes.push([backupCoverKey(rec.sender_key, e.session_id), rec]);
+    } else {
+      writes.push([key, rec]);
+    }
+    restored.push(e.session_id);
+  }
+  return { writes, restored, after };
+}
+
+function openEntry(seeds: Seeds, pickleKey: Uint8Array, e: BackupEntry): InboundRecord | undefined {
+  let s: InboundGroupSession | undefined;
+  try {
+    const p = parseJSON(unb64(pqc.backupOpen(seeds.backup, seeds.master, e, e.sealed)));
+    if (!isObj(p) || p.v !== 1 || p.room_id !== e.room_id || p.session_id !== e.session_id || p.sender_key !== e.sender_key ||
+      p.first_index !== e.first_index || !isStr(p.session_key) || !isStr(p.sender_user, 128) || !isStr(p.sender_device, 64)) return undefined;
+    s = InboundGroupSession.import(p.session_key);
+    if (s.sessionId !== e.session_id || s.firstKnownIndex !== e.first_index) return undefined;
+    return { pickle: s.pickle(pickleKey), room_id: e.room_id, sender_user: p.sender_user, sender_device: p.sender_device,
+      sender_key: e.sender_key, first_index: s.firstKnownIndex, from_backup: true, verified: true };
+  } catch (err) {
+    // An entry that does not open is skipped; a module that is not running stops the page,
+    // so the cursor does not move past entries never tried.
+    if (isTransient(err)) throw err;
+    return undefined;
+  } finally {
+    s?.free();
+  }
+}
+
+/**
+ * Reads the whole key backup into store with the secrets that open this account's identity, and
+ * nothing else: no device is made, signed or listed, and nothing is written to the server. For
+ * reading history without setting this browser up (export/). `patient` runs each request,
+ * so the caller can wait out a busy server. False when the account has no identity.
+ */
+export async function readKeyBackup(userId: string, server: Pick<IdentityServer, 'getMaster' | 'getBackup'>, store: HistoryStore, secrets: KeyringWrapSecrets,
+  patient: <T>(ask: () => Promise<T>) => Promise<T>): Promise<boolean> {
+  const { tenant_id, master } = await patient(() => server.getMaster());
+  if (!master) return false;
+  const seeds = openOwnSeeds(userId, tenant_id, master, secrets, unlockRefusal());
+  const pickleKey = await store.pickleKey();
+  let after: BackupCursor = { room_id: '', sender_key: '', session_id: '' };
+  for (let seen = 0; seen < BACKUP_MAX_SESSIONS;) {
+    const from = after;
+    const page = await patient(() => server.getBackup(master.version, from));
+    const opened = await openBackupPage(store, pickleKey, seeds, page.sessions, from);
+    await store.write(opened.writes);
+    after = opened.after;
+    seen += page.sessions.length;
+    if (!page.more || page.sessions.length === 0) break;
+  }
+  return true;
+}
 
 export interface IdentityContext {
   userId: string;
@@ -368,9 +508,9 @@ export class Identity {
     return { tenant_id: tenantId, version: master.version, fingerprint: pqc.fingerprint(master.master_key), master_key: master.master_key, backup_key: master.backup_key.public_key, seeds: { iv, ct } };
   }
 
-  private async seeds(l: LocalIdentity): Promise<{ master: string; backup: string }> {
+  private async seeds(l: LocalIdentity): Promise<Seeds> {
     const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: l.seeds.iv as BufferSource }, await this.seedKey(), l.seeds.ct);
-    return JSON.parse(new TextDecoder().decode(pt)) as { master: string; backup: string };
+    return JSON.parse(new TextDecoder().decode(pt)) as Seeds;
   }
 
   private local(): Promise<LocalIdentity | undefined> {
@@ -684,32 +824,36 @@ export class Identity {
       }
       if (l && current(l)) {
         this.backupGen = { version: master.version, generation: master.backup_generation };
+        let state: 'verified' | 'unchecked' | Rollback['kind'] = 'verified';
         // A cross-signature that cannot be stored now (the network) is retried, not fatal.
         await this.signOwnDevice(l).catch((e: unknown) => {
           if (!isTransient(e)) throw e;
+          state = 'unchecked';
           this.later(e);
         });
         // A rolled-back or forked list or pin set is reported, never signed over: re-signing an
         // old roster, or an empty pin set, to get past the mark would bring back what the newer
         // state removed. Resetting the identity is the way out (the UI offers it).
-        let problem: Rollback['kind'] | undefined;
         try {
           if (master.pins.counter < ((await this.ctx.store.get<number>(pinsMark(l))) ?? 0)) throw new Rollback('rollback', 'pin set rolled back');
           // Under the lock: a list another device holds is not waited for here, but retried.
           await this.ensureListed(l, false);
           await this.enrolled(true, l);
         } catch (e) {
-          if (isTransient(e)) this.later(e);
-          else if (!(e instanceof Rollback)) throw e;
-          else problem = e.kind;
+          if (isTransient(e)) {
+            state = 'unchecked';
+            this.later(e);
+          } else if (!(e instanceof Rollback)) throw e;
+          else state = e.kind;
         }
+        await this.catchUp(l);
         // A failed resume keeps its cursor, shows as restoring, and is retried.
         void this.resumeRestore().catch((e: unknown) => this.later(e));
         void this.ctx.locked(() => this.flushBackup(true)).catch((e: unknown) => this.later(e));
         const restoring = (await this.ctx.store.get(RESTORE)) !== undefined;
         const backupFull = await this.holdsRefusedKeys();
         this.backupFull = backupFull;
-        return { state: 'verified', fingerprint: fp, restoring, backupFull, ...(problem ? { problem } : {}) };
+        return { state, fingerprint: fp, restoring, backupFull };
       }
       if (l) {
         await this.quarantine(l);
@@ -743,9 +887,8 @@ export class Identity {
     if (verdict) throw verdict;
   }
 
-  /** Whether room keys are held only here because the key backup is full. */
-  async holdsRefusedKeys(): Promise<boolean> {
-    return (await this.ctx.store.list('bqf:')).length > 0;
+  private holdsRefusedKeys(): Promise<boolean> {
+    return holdsRefusedKeys(this.ctx.store);
   }
 
   /** Tells the UI when whether refused sessions wait changes; nothing is redone. */
@@ -805,6 +948,29 @@ export class Identity {
   /** Background work that failed for availability asks for a retry. */
   private later(e: unknown): void {
     if (isTransient(e)) this.ctx.onTransient?.();
+  }
+
+  /**
+   * Signs this device once more: the server does not show the signature this device sent it. Once
+   * for these device keys, in whichever tab, until signatureSeen; answers whether it did.
+   */
+  signAgain(): Promise<boolean> {
+    return this.ctx.locked(async () => {
+      const l = await this.local();
+      if (!l) return false;
+      const { deviceId, curve25519, ed25519, xwing } = this.ctx;
+      const keys = JSON.stringify([l.fingerprint, l.version, deviceId, curve25519, ed25519, xwing]);
+      if ((await this.ctx.store.get<string>(RESIGNED)) === keys) return false;
+      await this.ctx.store.write([], [SIGNED]);
+      await this.signOwnDevice(l);
+      await this.ctx.store.write([[RESIGNED, keys]]);
+      return true;
+    });
+  }
+
+  /** The server shows this device as signed: a signature lost later is sent again. */
+  async signatureSeen(): Promise<void> {
+    if ((await this.ctx.store.get(RESIGNED)) !== undefined) await this.ctx.store.write([], [RESIGNED]);
   }
 
   private async signOwnDevice(l: LocalIdentity): Promise<void> {
@@ -872,6 +1038,7 @@ export class Identity {
         // Signed only once reserved, for the epoch reserved, and never under a reservation known
         // to have lapsed; a lost reservation discards this signature unsent.
         if (performance.now() >= until) throw new Conflict('The reservation lapsed');
+        signableCount(r.epoch, expected + 1);
         const signature = pqc.signDeviceList(seeds.master, l.tenant_id, user, l.version, r.epoch, next);
         if (performance.now() >= until) throw new Conflict('The reservation lapsed');
         await this.ctx.server.putDeviceList(l.version, expected, r.epoch, next, signature);
@@ -923,11 +1090,17 @@ export class Identity {
    * A new identity for the user's first device (or a reset, which colleagues see as an identity
    * change). The version it replaces is read now, so commit never replaces an identity made
    * meanwhile. Nothing is uploaded until commit, which the UI calls only after the user confirms
-   * they saved the recovery key; a commit retried after a lost answer is harmless.
+   * they saved the recovery key; a commit retried after a lost answer is harmless. Where the
+   * server lists no identity but this browser held one, only a reset makes another.
    */
   async prepare(reset: boolean, keyring?: KeyringWrapSecrets): Promise<{ recoveryKey: string; commit(): Promise<void> }> {
     const { tenant_id, master: current } = await this.ctx.server.getMaster();
     if (current && !reset) throw new Conflict('This account already has an encryption identity');
+    const l = await this.local();
+    const held = [...(l ? [l] : []), ...(await this.ctx.store.list<LocalIdentity>('identity:previous:')).map(([, v]) => v)];
+    if (!reset && held.length > 0) throw new Error('This account had an encryption identity in this browser; nothing was changed.');
+    // Its version is not signed for this device to check, unless this browser held that identity.
+    if (current) signableCount(current.version, Math.max(1, ...held.filter((h) => h.version <= current.version).map((h) => h.version)));
     const expected = current?.version ?? 0;
     const version = expected + 1;
     const user = this.ctx.userId;
@@ -949,7 +1122,7 @@ export class Identity {
       pins: { counter: 0, sealed: '' },
     };
     // What is uploaded must restore with the key the user is about to save.
-    this.checkOwn(tenant_id, own,
+    checkOwn(user, tenant_id, own,
       pqc.recoveryUnwrap(recovery.key, 'master-key', tenant_id, user, own.recovery.wrapped_master_key),
       pqc.recoveryUnwrap(backupSecret, 'backup-key', tenant_id, user, own.recovery.wrapped_backup_key),
       master.fingerprint);
@@ -984,34 +1157,14 @@ export class Identity {
   /** Verifies this device with the keyring's derived secrets (hosted): the master wrap opens
    * under one, the backup wrap under the other, and both must match the published identity. */
   restoreKeyring(secrets: KeyringWrapSecrets): Promise<number> {
-    return this.restoreWith(secrets, `Your ${names.account} key does not unlock this encryption identity.`);
+    return this.restoreWith(secrets, unlockRefusal());
   }
 
   private async restoreWith(secrets: KeyringWrapSecrets, refusal: string): Promise<number> {
     const { tenant_id, master } = await this.ctx.server.getMaster();
     if (!master) throw new Error('This account has no encryption identity to restore.');
-    let masterSeed: string;
-    let backupSeed: string;
-    try {
-      masterSeed = pqc.recoveryUnwrap(secrets.master, 'master-key', tenant_id, this.ctx.userId, master.recovery.wrapped_master_key);
-      backupSeed = pqc.recoveryUnwrap(secrets.backup, 'backup-key', tenant_id, this.ctx.userId, master.recovery.wrapped_backup_key);
-    } catch {
-      throw new Error(refusal);
-    }
-    const fingerprint = pqc.fingerprint(master.master_key);
-    this.checkOwn(tenant_id, master, masterSeed, backupSeed, fingerprint);
-    return this.adopt(tenant_id, fingerprint, masterSeed, backupSeed);
-  }
-
-  /** The seeds must be exactly the published identity, whose statements must verify. */
-  private checkOwn(tenantId: string, master: OwnMaster, masterSeed: string, backupSeed: string, fingerprint: string): void {
-    const user = this.ctx.userId;
-    const ok = validMaster(master) &&
-      pqc.masterPublic(masterSeed).fingerprint === fingerprint && pqc.fingerprint(master.master_key) === fingerprint &&
-      pqc.verifyMaster(master.master_key, tenantId, user, master.self_signature) &&
-      pqc.xwingPublic(backupSeed) === master.backup_key.public_key &&
-      pqc.verifyBackupKey(master.master_key, tenantId, user, master.version, master.backup_key.public_key, master.backup_key.signature);
-    if (!ok) throw new Error('The keys do not match this account’s published identity.');
+    const seeds = openOwnSeeds(this.ctx.userId, tenant_id, master, secrets, refusal);
+    return this.adopt(tenant_id, pqc.fingerprint(master.master_key), seeds.master, seeds.backup);
   }
 
   /**
@@ -1044,7 +1197,7 @@ export class Identity {
           if (!now || tenantNow !== tenantId || pqc.fingerprint(now.master_key) !== fingerprint) {
             throw new Error('This account’s encryption identity changed meanwhile. Start again.');
           }
-          this.checkOwn(tenantId, now, masterSeed, backupSeed, fingerprint);
+          checkOwn(this.ctx.userId, tenantId, now, masterSeed, backupSeed, fingerprint);
           // This browser's own baseline, checked on every try: another tab may have taken on a
           // newer identity, or another at the same version, which this one never overwrites;
           // an older one (a reset) is replaced as intended. The very same identity (another
@@ -1055,13 +1208,13 @@ export class Identity {
             throw new Error('This browser took on another encryption identity meanwhile. Start again.');
           }
           const next = same ? held : await this.sealLocal(tenantId, now, masterSeed, backupSeed);
-          const restore: RestoreCursor = { version: next.version, after: { room_id: '', sender_key: '', session_id: '' }, count: 0 };
+          const restore: RestoreCursor = { version: next.version, after: BACKUP_START, count: 0 };
           // The last point the screen or its deadline can still call this off.
           stop();
           // The seeds are durable from here: enrollment (signing and listing this device) and
           // the backup read that then fail for availability are finished by the bounded retry.
           const enrolling: EnrollingRecord = { tenant_id: next.tenant_id, version: next.version, fingerprint: next.fingerprint };
-          if (!same) await this.ctx.store.write([[IDENTITY, next], [RESTORE, restore], [ENROLLING, enrolling], ...queue], [SIGNED, ...refused]);
+          if (!same) await this.ctx.store.write([[IDENTITY, next], [RESTORE, restore], [WHOLE, wholeMark(next)], [ENROLLING, enrolling], ...queue], [SIGNED, ...refused]);
           this.backupGen = { version: now.version, generation: now.backup_generation };
           return next;
         }, abort?.signal);
@@ -1384,6 +1537,15 @@ export class Identity {
     }
   }
 
+  /** Once per identity: a browser that may have stopped at the earlier limit reads the backup in
+   * again. The mark and the cursor are stored together, so a reload goes on where it was. */
+  private async catchUp(l: LocalIdentity): Promise<void> {
+    const { store } = this.ctx;
+    if ((await store.get(WHOLE)) === wholeMark(l)) return;
+    const cut = (await store.list('in:')).length >= MAYBE_CUT;
+    await store.write([[WHOLE, wholeMark(l)], ...(cut ? [[RESTORE, { version: l.version, after: BACKUP_START, count: 0 } satisfies RestoreCursor] as [string, unknown]] : [])]);
+  }
+
   /** Reads the rest of the key backup in, if a restore is pending; one restore at a time. */
   private resumeRestore(): Promise<number> {
     this.restoring ??= this.restoreAll().finally(() => {
@@ -1417,58 +1579,13 @@ export class Identity {
     }
     const seeds = await this.seeds(l);
     const page = await this.ctx.server.getBackup(l.version, cur.after);
-    if (page.sessions.length > BACKUP_PAGE_MAX) throw new Error('The key backup sent an oversized page');
-    const writes: [string, unknown][] = [];
-    const restored: string[] = [];
-    let after = cur.after;
-    let count = 0;
-    for (const e of page.sessions) {
-      // The server pages in a fixed order; going back (a loop) or sideways ends the restore.
-      if (!cursorAfter(e, after)) throw new Error('The key backup did not page forward');
-      after = { room_id: e.room_id, sender_key: e.sender_key, session_id: e.session_id };
-      const rec = this.openEntry(seeds, e);
-      if (!rec) continue;
-      const key = inboundKey(rec.sender_key, e.session_id);
-      const known = await this.ctx.store.get<InboundRecord>(key);
-      if (known && (known.room_id !== rec.room_id || known.sender_user !== rec.sender_user || known.sender_device !== rec.sender_device || known.first_index <= rec.first_index)) continue;
-      if (known?.verified && !known.from_backup) {
-        // The verified copy stays in charge of what it covers; the backup's earlier reach is
-        // kept beside it, for older messages only.
-        const cover = await this.ctx.store.get<InboundRecord>(backupCoverKey(rec.sender_key, e.session_id));
-        if (cover && cover.first_index <= rec.first_index) continue;
-        writes.push([backupCoverKey(rec.sender_key, e.session_id), rec]);
-      } else {
-        writes.push([key, rec]);
-      }
-      restored.push(e.session_id);
-      count++;
-    }
+    const { writes, restored, after } = await openBackupPage(this.ctx.store, this.ctx.pickleKey, seeds, page.sessions, cur.after);
     const seen = cur.count + page.sessions.length;
     const done = !page.more || page.sessions.length === 0 || seen >= BACKUP_MAX_SESSIONS;
     writes.push([RESTORE, { version: cur.version, after, count: seen } satisfies RestoreCursor]);
     await this.ctx.store.write(done ? writes.slice(0, -1) : writes, done ? [RESTORE] : []);
     if (restored.length > 0) this.ctx.onRestored?.(restored);
-    return { count, done };
-  }
-
-  private openEntry(seeds: { master: string; backup: string }, e: BackupEntry): InboundRecord | undefined {
-    let s: InboundGroupSession | undefined;
-    try {
-      const p = parseJSON(unb64(pqc.backupOpen(seeds.backup, seeds.master, e, e.sealed)));
-      if (!isObj(p) || p.v !== 1 || p.room_id !== e.room_id || p.session_id !== e.session_id || p.sender_key !== e.sender_key ||
-        p.first_index !== e.first_index || !isStr(p.session_key) || !isStr(p.sender_user, 128) || !isStr(p.sender_device, 64)) return undefined;
-      s = InboundGroupSession.import(p.session_key);
-      if (s.sessionId !== e.session_id || s.firstKnownIndex !== e.first_index) return undefined;
-      return { pickle: s.pickle(this.ctx.pickleKey), room_id: e.room_id, sender_user: p.sender_user, sender_device: p.sender_device,
-        sender_key: e.sender_key, first_index: s.firstKnownIndex, from_backup: true, verified: true };
-    } catch (err) {
-      // An entry that does not open is skipped; a module that is not running stops the page,
-      // so the cursor does not move past entries never tried.
-      if (isTransient(err)) throw err;
-      return undefined;
-    } finally {
-      s?.free();
-    }
+    return { count: restored.length, done };
   }
 
   // --- QR verification ---

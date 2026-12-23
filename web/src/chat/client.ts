@@ -168,9 +168,9 @@ export async function openDirectMessage(dmUserId: string): Promise<{ room: ChatR
   return { room: parseRoom(data.room), created: bool(data.created) };
 }
 
-export async function fetchRoomDetail(roomId: string): Promise<ChatRoomDetail> {
+export async function fetchRoomDetail(roomId: string, signal?: AbortSignal): Promise<ChatRoomDetail> {
   return parseRoomDetail(
-    await apiJSON(`/api/v1/rooms/${encodeURIComponent(roomId)}`, {}, 'Could not load room details'),
+    await apiJSON(`/api/v1/rooms/${encodeURIComponent(roomId)}`, { signal }, 'Could not load room details'),
   );
 }
 
@@ -211,15 +211,28 @@ export async function fetchMessages(
   roomId: string,
   opts: { before?: number; after?: number; limit?: number } = {},
 ): Promise<ChatMessagesPage> {
+  const page = await fetchSealedMessages(roomId, opts);
+  return { ...page, messages: await openMessages(page.messages) };
+}
+
+/**
+ * A page of messages as stored: the encrypted ones still sealed (chat/e2ee.ts openMessage).
+ * `primary` is for a reader that needs every message: the server reads no copy that may lag, and an
+ * answer that does not say whether there is more is refused.
+ */
+export async function fetchSealedMessages(
+  roomId: string,
+  opts: { before?: number; after?: number; limit?: number; primary?: boolean; signal?: AbortSignal } = {},
+): Promise<ChatMessagesPage> {
   const qs = new URLSearchParams();
   if (opts.before && opts.before > 0) qs.set('before', String(opts.before));
   if (opts.after && opts.after > 0) qs.set('after', String(opts.after));
   if (opts.limit && opts.limit > 0) qs.set('limit', String(opts.limit));
+  if (opts.primary) qs.set('source', 'primary');
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
-  const page = parseMessagesPage(
-    await apiJSON(`/api/v1/rooms/${encodeURIComponent(roomId)}/messages${suffix}`, {}, 'Could not load messages'),
-  );
-  return { ...page, messages: await openMessages(page.messages) };
+  const answer = await apiJSON(`/api/v1/rooms/${encodeURIComponent(roomId)}/messages${suffix}`, { signal: opts.signal }, 'Could not load messages');
+  if (opts.primary && typeof obj(answer).has_more !== 'boolean') throw new Error('The server did not say whether there are older messages.');
+  return parseMessagesPage(answer);
 }
 
 /** One message, read from the primary: the exact row a slim edit frame names. */
@@ -304,19 +317,21 @@ export async function editMessage(params: {
   body: string;
   replyToId?: string;
   provenance: Provenance | undefined;
+  /** The version it was made from: its edited_at (0: never edited) and its revision. */
+  base: { editedAt: number; revision?: number };
 }): Promise<ChatMessage> {
-  const { roomId, messageId, body, replyToId, provenance } = params;
+  const { roomId, messageId, body, replyToId, provenance, base } = params;
   // An edit is sealed too, names the message it replaces and keeps the reply it was. It never
   // carries file keys: it goes to whoever is in the room now, and the server keeps the envelope the
   // files were sent in (original_body). It names what that envelope must hold instead.
   if (!provenance) throw new Error('This message cannot be edited here.');
-  const envelope = await sealRoomMessage(roomId, editInner(messageId, body, provenance, replyToId));
+  const envelope = await sealRoomMessage(roomId, editInner(messageId, body, provenance, replyToId, base.revision));
   const data = obj(
     await apiJSON(
       `/api/v1/rooms/${encodeURIComponent(roomId)}/messages/${encodeURIComponent(messageId)}`,
       {
         method: 'PATCH',
-        body: JSON.stringify({ body: envelope, encoding: 'e2ee_room_v1' }),
+        body: JSON.stringify({ body: envelope, encoding: 'e2ee_room_v1', expected_edited_at: base.editedAt }),
       },
       'Could not edit message',
     ),
@@ -328,10 +343,11 @@ export async function editMessage(params: {
 
 /**
  * The sealed content of an edit: new text, and what the message's files are (its sender's ID and
- * how many, or that it is from before E5), never their keys.
+ * how many, or that it is from before E5), never their keys. revision is the edited version's; the
+ * engine raises it past any newer one it has shown.
  */
-export function editInner(messageId: string, body: string, original: Provenance, replyToId?: string) {
-  return { type: 'edit' as const, body, message_id: messageId, ...(replyToId ? { reply_to_id: replyToId } : {}), original };
+export function editInner(messageId: string, body: string, original: Provenance, replyToId?: string, revision = 0) {
+  return { type: 'edit' as const, body, message_id: messageId, ...(replyToId ? { reply_to_id: replyToId } : {}), original, revision: revision + 1 };
 }
 
 export async function deleteMessage(roomId: string, messageId: string): Promise<ChatMessage> {
@@ -443,10 +459,13 @@ export async function joinRoomCall(
   );
 }
 
+/** A lost call is joined again only after this, so an unreachable server can't hold it up for long. */
+const LEAVE_TIMEOUT_MS = 10_000;
+
 export async function leaveRoomCall(roomId: string): Promise<void> {
   await apiJSON(
     `/api/v1/rooms/${encodeURIComponent(roomId)}/calls/leave`,
-    { method: 'POST', body: '{}' },
+    { method: 'POST', signal: AbortSignal.timeout(LEAVE_TIMEOUT_MS), body: '{}' },
     'Could not leave call',
   );
 }
@@ -612,7 +631,7 @@ export async function joinGuestCall(
 export async function leaveGuestCall(token: string, roomId?: string): Promise<void> {
   await guestJSON(
     roomId ? `/api/v1/rooms/${encodeURIComponent(roomId)}/calls/guest/${encodeURIComponent(token)}/leave` : `/api/meet/${encodeURIComponent(token)}/call/leave`,
-    { method: 'POST', body: '{}' },
+    { method: 'POST', signal: AbortSignal.timeout(LEAVE_TIMEOUT_MS), body: '{}' },
     'Could not leave meeting call',
   );
 }

@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChatSocket } from '../chat/client';
 import { parseCallJoinResponse, parseWsEvent, type CallJoinResponse } from '../chat/types';
-import { HybridCallController } from './hybridCall';
+import { HybridCallController, LOST_GRACE_MS } from './hybridCall';
 
 const { mockRoomInstances, mockDisconnect, mockPublishTrack, mockConnect, mockSetE2EE } = vi.hoisted(() => ({
-  mockRoomInstances: [] as Array<{ opts: { encryption?: { keyProvider: { set: Array<[unknown, string, number]> } } } }>,
+  mockRoomInstances: [] as Array<{ on: ReturnType<typeof vi.fn>; opts: { encryption?: { keyProvider: { set: Array<[unknown, string, number]> } } } }>,
   mockDisconnect: vi.fn(),
   mockPublishTrack: vi.fn(),
   mockConnect: vi.fn(),
@@ -20,7 +20,7 @@ vi.mock('livekit-client', () => {
       trackPublications: new Map(),
     };
     constructor(opts: (typeof mockRoomInstances)[number]['opts']) {
-      mockRoomInstances.push({ opts });
+      mockRoomInstances.push({ opts, on: this.on });
     }
     on = vi.fn();
     connect = mockConnect;
@@ -41,6 +41,7 @@ vi.mock('livekit-client', () => {
       TrackSubscribed: 'trackSubscribed',
       TrackUnsubscribed: 'trackUnsubscribed',
       ParticipantDisconnected: 'participantDisconnected',
+      Disconnected: 'disconnected',
     },
     Track: {
       Source: {
@@ -103,6 +104,62 @@ describe('HybridCallController SFU/P2P handoff', () => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     vi.useRealTimers();
+  });
+
+  describe('a call server that is gone', () => {
+    const relayed: CallJoinResponse = { call_id: 'c', room_id: 'r', peer_id: 'p1', mode: 'sfu_livekit', epoch: 1, sfu_sticky: false,
+      ice_servers: [], livekit_url: 'wss://lk.example.test', livekit_token: 'tok', peers: [] };
+    const call = () => {
+      Object.defineProperty(navigator, 'mediaDevices', { value: { getUserMedia: vi.fn().mockResolvedValue(makeFakeStream([makeFakeTrack('audio'), makeFakeTrack('video')])) }, configurable: true });
+      const lost = vi.fn();
+      const onChange = vi.fn();
+      const ctrl = new HybridCallController({ localUserId: 'u1', localDisplayName: 'Alice', isGuest: true, socket: () => null, onLost: lost, onChange });
+      return { ctrl, lost, onChange, started: ctrl.start(relayed, { audio: true, video: true, protectIp: false }) };
+    };
+    const dropped = () => (mockRoomInstances.at(-1)!.on.mock.calls.find(([e]) => e === 'disconnected')![1] as () => void)();
+
+    it('ends the call once LiveKit gives up on the connection', async () => {
+      const { lost, onChange, started } = call();
+      await started;
+      vi.useFakeTimers();
+      dropped();
+      await vi.advanceTimersByTimeAsync(LOST_GRACE_MS - 1);
+      expect(lost).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(lost).toHaveBeenCalledExactlyOnceWith(true); // the camera was on
+      onChange.mockClear();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(onChange).not.toHaveBeenCalled();
+    });
+
+    it('keeps a call that moves on to direct links or a new connection', async () => {
+      const direct = call();
+      await direct.started;
+      vi.useFakeTimers();
+      dropped();
+      await direct.ctrl.handleMigrate({ call_id: 'c', room_id: 'r', epoch: 2, target_mode: 'p2p_mesh' });
+      await vi.advanceTimersByTimeAsync(LOST_GRACE_MS);
+      expect(direct.lost).not.toHaveBeenCalled();
+      direct.ctrl.dispose();
+    });
+
+    it('ends a call whose first connection fails, instead of showing it as running', async () => {
+      mockConnect.mockRejectedValueOnce(new Error('could not establish signal connection'));
+      const { lost, started } = call();
+      await started;
+      expect(lost).toHaveBeenCalledOnce();
+    });
+
+    it('keeps the direct links when moving to the call server fails', async () => {
+      const { ctrl, lost, onChange, started } = call();
+      await started;
+      await ctrl.handleMigrate({ call_id: 'c', room_id: 'r', epoch: 2, target_mode: 'p2p_mesh' });
+      mockConnect.mockRejectedValueOnce(new Error('no route'));
+      await ctrl.handleMigrate({ call_id: 'c', room_id: 'r', epoch: 3, target_mode: 'sfu_livekit', livekit_url: 'wss://lk.example.test', livekit_token: 'tok' });
+      expect(lost).not.toHaveBeenCalled();
+      expect(onChange.mock.lastCall![0]).toMatchObject({ mode: 'p2p_mesh', notice: 'Relay handoff failed: no route' });
+      ctrl.dispose();
+    });
   });
 
   it('keeps local mic/camera tracks live when stepping down from LiveKit SFU to P2P', async () => {
@@ -486,8 +543,9 @@ describe('HybridCallController SFU/P2P handoff', () => {
       call_ws_path: '/api/v1/rooms/r/calls/ws', epoch: 1, sfu_sticky: false, ice_servers: [], peers: [self, remote] };
     const rejoin = vi.fn().mockResolvedValue(response);
     const snapshots: Array<{ notice: string }> = [];
+    const lost = vi.fn();
     const controller = new HybridCallController({ localUserId: 'local', localDisplayName: 'Local', isGuest: false,
-      socket: () => null, rejoin, onChange: (snapshot) => snapshots.push(snapshot) });
+      socket: () => null, rejoin, onLost: lost, onChange: (snapshot) => snapshots.push(snapshot) });
     const started = controller.start(response, { audio: false, video: false, protectIp: false });
     await Promise.resolve();
     const first = WireSocket.instances[0];
@@ -513,7 +571,7 @@ describe('HybridCallController SFU/P2P handoff', () => {
       if (scenario === 'unanswered-offerer') expect(recovered.sent.map((raw) => JSON.parse(raw))).toContainEqual(expect.objectContaining({ t: 'call.signal', kind: 'offer' }));
     } else {
       expect(connection.close).toHaveBeenCalledTimes(1);
-      if (scenario === 'refused') expect(snapshots.at(-1)?.notice).toContain('interrupted');
+      if (scenario === 'refused') expect(lost).toHaveBeenCalledExactlyOnceWith(false); // not shown as running
       else expect(PeerConnection.instances).toHaveLength(2);
     }
     controller.dispose();
@@ -1117,6 +1175,7 @@ describe('HybridCallController call encryption (E6)', () => {
     await new Promise((r) => setTimeout(r, 0));
     const [toBob, toGuest] = t.PeerConnection.instances;
     expect(toBob.config.encodedInsertableStreams).toBe(true);
+    expect([toBob, toGuest].map((c) => c.config.iceServers)).toEqual([[], []]); // the server named none: no other is asked
     expect(toGuest.config.encodedInsertableStreams).toBeUndefined();
     expect(t.sendCallSignal.mock.calls.filter((c) => c[3] === 'offer').map((c) => c[2]).sort()).toEqual(['z-bob', 'z-guest']);
     t.controller.dispose();

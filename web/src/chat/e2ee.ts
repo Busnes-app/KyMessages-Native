@@ -1,19 +1,20 @@
 // The signed-in user's encrypted-room device (crypto/engine.ts) wired to the real key server, and
 // the message-level helpers the chat client uses: messages are sealed before they are posted and
 // opened as they arrive, so the rest of the app only ever sees decrypted text in `body`.
-import { adminFetch, errorMessage } from '../api';
+import { adminFetch, errorMessage, secureFetch } from '../api';
 import { arr, bool, obj, str } from '../dto';
 import { keepStorage } from '../persist';
 import type { CallCrypto } from '../rtc/callE2EE';
-import { Conflict, CryptoEngine, DeviceChanged, EARLY, type ClaimedKey, type DeviceKeys, type KeyServer, type Mail, type QueryResult, type RoomInner } from '../crypto/engine';
+import { Conflict, CryptoEngine, DeviceChanged, EARLY, openStored, wasEdited, type ClaimedKey, type DeviceKeys, type KeyServer, type Mail, type QueryResult, type RoomInner } from '../crypto/engine';
 import type { BackupEntry, DeviceList, IdentityChange, IdentityStatus, KeyringWrapSecrets, MasterKeyRecord, OwnMaster, PairingJoin, PairingOffer } from '../crypto/identity';
+import { holdsRefusedKeys, readKeyBackup } from '../crypto/identity';
 import { loadCrypto } from '../crypto/index';
-import { expectOriginal, messageFiles, needsOriginal, type OpenedEnvelope } from '../crypto/attachments';
+import { expectOriginal, messageFiles, needsOriginal, type MessageFiles, type OpenedEnvelope } from '../crypto/attachments';
 import { ensurePQC, loadPQC, type BotDevice, type Hybrid } from '../pqc/index';
-import { isTransient, Transient } from '../crypto/records';
-import { type CryptoStore, deleteCryptoStores, openCryptoStore, storedDevices } from '../crypto/store';
+import { isTransient, OLDER, Transient, type RevisionRecord } from '../crypto/records';
+import { copyHistory, type CryptoStore, deleteCryptoStores, openCryptoStore, openExistingStore, storedDevices, storedUsers } from '../crypto/store';
 import type { UnsentMessage } from '../crypto/unsent';
-import { parseRoomDetail, type ChatMessage, type E2EEState } from './types';
+import { parseRoomDetail, withOpened, type ChatMessage, type E2EEState, type OpenedCopy } from './types';
 
 export class KeyServerError extends Error {
   constructor(readonly status: number, message: string) {
@@ -29,6 +30,42 @@ export class KeyServerUnavailable extends Transient {
   }
 }
 
+/** How long the key server may be silent before a request is given up. */
+export const KEY_SILENCE_MS = 60_000;
+
+/**
+ * One request, read to its end. Most hold the user's encryption lock, which all their tabs share,
+ * so one the server never answers must end: after KEY_SILENCE_MS without a byte, besides the time
+ * its body takes to leave at 16 KiB/s. A slow answer that keeps coming is never cut. Whether the
+ * server took a request that was cut is unknown, exactly as when the connection drops.
+ */
+async function answered(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
+  const silent = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const allow = (ms: number) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => silent.abort(), ms);
+  };
+  allow(KEY_SILENCE_MS + (typeof init.body === 'string' ? init.body.length / 16 : 0));
+  try {
+    const res = await secureFetch(input, { ...init, signal: both(silent.signal, init.signal ?? undefined) });
+    const body = res.body?.getReader();
+    const text = new TextDecoder();
+    let read = '';
+    while (body) {
+      allow(KEY_SILENCE_MS);
+      const { done, value } = await body.read();
+      if (done) break;
+      read += text.decode(value, { stream: true });
+    }
+    return new Response(read || null, res);
+  } catch (e) {
+    throw silent.signal.aborted && !init.signal?.aborted ? new KeyServerUnavailable(0, 'The key server did not answer in time') : e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // Through adminFetch: a step-up refusal (identity setup, reset, backup deletion) opens
 // "Confirm it's you" and retries once the user signed in again in place.
 async function call(path: string, method: string, body?: unknown, signal?: AbortSignal): Promise<unknown> {
@@ -40,10 +77,10 @@ async function call(path: string, method: string, body?: unknown, signal?: Abort
       credentials: 'same-origin',
       headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
-    });
+    }, answered);
   } catch (e) {
     // An abort keeps its meaning; anything else fetch throws is the network.
-    if (signal?.aborted || (e instanceof DOMException && e.name === 'AbortError')) throw e;
+    if (e instanceof KeyServerUnavailable || signal?.aborted || (e instanceof DOMException && e.name === 'AbortError')) throw e;
     throw new KeyServerUnavailable(0, 'The key server could not be reached');
   }
   if (res.status === 409) {
@@ -597,10 +634,29 @@ export function onBackupStateChanged(fn: (full: boolean) => void): () => void {
   return () => backupListeners.delete(fn);
 }
 
-/** Whether signing out would delete room keys that the full key backup did not take. */
-export async function signOutLosesKeys(): Promise<boolean> {
-  const e = await Promise.race([current?.engine.catch(() => undefined), new Promise<undefined>((r) => setTimeout(r, DELIST_MS))]);
-  return (await e?.holdsRefusedKeys()) ?? false;
+/**
+ * Whether signing out would delete room keys that a full key backup did not take. A sign-out
+ * deletes every store in this browser, so it reads those, not this tab's device, which may not
+ * have started. `unknown`: it could not find out within SIGN_OUT_CHECK_MS.
+ */
+export async function signOutLosesKeys(): Promise<'yes' | 'no' | 'unknown'> {
+  const look = async () => {
+    for (const userId of await storedUsers()) {
+      const store = await openExistingStore(userId);
+      try {
+        if (store && await holdsRefusedKeys(store)) return 'yes';
+      } finally {
+        store?.close();
+      }
+    }
+    return 'no';
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([look().catch(() => 'unknown' as const), new Promise<'unknown'>((r) => { timer = setTimeout(() => r('unknown'), SIGN_OUT_CHECK_MS); })]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** Calls fn when this device's identity state or a member's pinned identity changes. */
@@ -954,27 +1010,72 @@ export async function sealRoomMessage(roomId: string, inner: Omit<RoomInner, 'ro
   return withEngine((e) => e.encrypt(roomId, inner, unsent));
 }
 
+/** What opens stored messages: this browser's device, or an export's copy of the keys. */
+export type Opener = Pick<CryptoEngine, 'decrypt' | 'wasEdited'>;
+
+/**
+ * Opens history without a device: with the room keys this browser holds and, given the secrets
+ * from the account's key, those in the key backup. All of it stays in memory; no device is made and
+ * nothing is written here or on the server. `backupProblem`: why the key backup was not read.
+ */
+export async function openHistory(userId: string, secrets: KeyringWrapSecrets | undefined, signal: AbortSignal, patient: <T>(ask: () => Promise<T>) => Promise<T>):
+  Promise<{ opener: Opener; backupProblem?: unknown }> {
+  await Promise.all([loadCrypto(), loadPQC()]);
+  const store = await copyHistory(userId);
+  const key = await store.pickleKey();
+  const opener: Opener = { decrypt: (m, expect, whole) => openStored(store, key, m, expect, whole), wasEdited: (m) => wasEdited(store, m) };
+  if (!secrets) return { opener };
+  try {
+    await readKeyBackup(userId, keyServer(signal), store, secrets, patient);
+    return { opener };
+  } catch (backupProblem) {
+    signal.throwIfAborted();
+    return { opener, backupProblem };
+  }
+}
+
+/**
+ * The newest version of each edited message this browser has shown, by revisionKey, for what keeps
+ * text of its own (the search index). Read from the store, so it needs no started device.
+ */
+export async function versionsShown(userId: string): Promise<Map<string, RevisionRecord>> {
+  const store = await openExistingStore(userId);
+  try {
+    return new Map(await store?.list<RevisionRecord>('rev:'));
+  } finally {
+    store?.close();
+  }
+}
+
 /**
  * Decrypts an e2ee_room_v1 message; any other message is returned as it is. A device that is
  * still starting is never awaited, so neither live events nor history wait on key uploads: the
  * message reads as unavailable and is opened again once the device is up (onRoomKeys).
  */
-export async function openMessage(m: ChatMessage): Promise<ChatMessage> {
-  if (m.encoding !== 'e2ee_room_v1' || !m.envelope || m.deleted_at) return m;
+export async function openMessage(m: ChatMessage, e: Opener | undefined = current?.ready): Promise<ChatMessage> {
+  if (m.deleted_at) return m;
   const shut = (e2ee: E2EEState): ChatMessage => ({ ...m, body: '', e2ee });
   const gen = keyGen;
-  const e = current?.ready;
+  // An unencrypted copy counts as the original: it never stands in for an edit shown before.
+  if (m.encoding !== 'e2ee_room_v1' || !m.envelope) {
+    return m.encoding === 'plain_v1' && (await e?.wasEdited(m).catch(() => false)) ? shut({ kind: 'failed', reason: OLDER }) : m;
+  }
   if (!e) return shut({ kind: 'failed', reason: UNAVAILABLE, gen });
   try {
-    const r = await e.decrypt({ id: m.id, room_id: m.room_id, sender_id: m.sender_id, body: m.envelope });
+    let files: MessageFiles | undefined;
+    const r = await e.decrypt({ id: m.id, room_id: m.room_id, sender_id: m.sender_id, body: m.envelope }, undefined, async (inner) => {
+      // The edit is its sender's own; the first envelope is what the server sent along. One that is
+      // missing or does not fit leaves the files "not available" but the edit counts all the same,
+      // so an older version is not shown after it (spec §4).
+      const original = needsOriginal(inner) && m.original ? await openOriginal(e, m, m.original, expectOriginal(inner)) : undefined;
+      files = messageFiles(inner, original, m.attachments, gen);
+      return files !== undefined;
+    });
     if (r.state === 'waiting') return shut({ kind: 'waiting', gen });
     if (r.state === 'failed') return shut({ kind: 'failed', reason: r.reason, ...(retryable(r.reason) ? { gen } : {}) });
-    const original = needsOriginal(r.inner) && m.original ? await openOriginal(e, m, m.original, expectOriginal(r.inner)) : undefined;
-    const files = messageFiles(r.inner, original, m.attachments, gen);
-    if (!files) return shut({ kind: 'failed', reason: 'This message is damaged.' });
     // The encrypted reply target is the true one; the server's copy is only a hint.
     const e2ee: E2EEState = r.authenticated ? { kind: 'decrypted' } : { kind: 'decrypted', trust: r.restored ? 'backup' : 'unverified' };
-    return { ...m, body: r.inner.body, reply_to_id: r.inner.reply_to_id, e2ee, files: undefined, filesState: undefined, plainIds: undefined, provenance: undefined, ref: undefined, ...files };
+    return withOpened(m, { body: r.inner.body, reply_to_id: r.inner.reply_to_id, e2ee, files: undefined, filesState: undefined, plainIds: undefined, provenance: undefined, ref: undefined, revision: r.inner.revision, revisionHash: r.version.h || undefined, ...files } satisfies OpenedCopy);
   } catch {
     // Not a verdict on the message: the engine's own checks return 'failed' without throwing.
     return shut({ kind: 'failed', reason: NOT_YET, gen });
@@ -984,7 +1085,7 @@ export async function openMessage(m: ChatMessage): Promise<ChatMessage> {
 // The envelope an edited message was first sent in, which describes its files; `expect` refuses a
 // substitute before it can claim the index. An open that throws (local storage) is not a verdict:
 // it reads as waiting, and is tried again when keys arrive.
-async function openOriginal(e: CryptoEngine, m: ChatMessage, body: string, expect: ReturnType<typeof expectOriginal>): Promise<OpenedEnvelope> {
+async function openOriginal(e: Opener, m: ChatMessage, body: string, expect: ReturnType<typeof expectOriginal>): Promise<OpenedEnvelope> {
   try {
     return await e.decrypt({ id: m.id, room_id: m.room_id, sender_id: m.sender_id, body }, expect);
   } catch {
@@ -993,12 +1094,14 @@ async function openOriginal(e: CryptoEngine, m: ChatMessage, body: string, expec
 }
 
 export function openMessages(list: ChatMessage[]): Promise<ChatMessage[]> {
-  return Promise.all(list.map(openMessage));
+  return Promise.all(list.map((m) => openMessage(m)));
 }
 
 export const RETIRE_MS = 5000;
 // The part of RETIRE_MS sign-out spends taking the device off its signed list.
 const DELIST_MS = 2000;
+/** The longest a sign-out waits to learn whether it would delete keys (signOutLosesKeys). */
+export const SIGN_OUT_CHECK_MS = 2000;
 
 /**
  * Removes this browser's device from the key server, for sign-out: members stop sending it keys

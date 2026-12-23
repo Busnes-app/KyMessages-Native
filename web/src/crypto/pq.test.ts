@@ -1,7 +1,7 @@
 import 'fake-indexeddb/auto';
 import { readFileSync } from 'node:fs';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { CryptoEngine, parseEnvelope, type SealedMessage } from './engine';
+import { CryptoEngine, NotVerified, parseEnvelope, type SealedMessage } from './engine';
 import { FakeKeyServer, TENANT } from './fakeKeyServer';
 import { loadCryptoSync } from './index';
 import { loadPQCFrom, pqc } from '../pqc/index';
@@ -63,6 +63,19 @@ describe('post-quantum room keys (E7)', () => {
     expect(pqc.verifyDeviceV3(server.masters.get('u_alice')!.master_key, TENANT, 'u_alice', alice.deviceId, alice.curve25519, alice.ed25519, alice.xwing, d.master_signature!)).toBe(true);
   });
 
+  it('is not verified while the server lists it without its X-Wing key', async () => {
+    const server = new FakeKeyServer();
+    const { e: alice, seed } = await person(server, 'u_alice');
+    server.join('r', 'u_alice');
+    const full = structuredClone(record(server, alice));
+    // An older signed record of this device, which every check but the one of all its keys takes.
+    legacy(server, alice, seed);
+    await expect(alice.encrypt('r', { type: 'text', body: 'refused' })).rejects.toBeInstanceOf(NotVerified);
+    expect(await alice.identityStatus()).toMatchObject({ state: 'verified' }); // signed again, with it
+    expect(record(server, alice).xwing_key).toBe(full.xwing_key);
+    await alice.encrypt('r', { type: 'text', body: 'works' });
+  });
+
   it('seals the room key to the recipient’s X-Wing key: its Olm keys alone do not open it', async () => {
     const server = new FakeKeyServer();
     const { e: alice } = await person(server, 'u_alice');
@@ -85,7 +98,8 @@ describe('post-quantum room keys (E7)', () => {
     const server = new FakeKeyServer();
     const { e: alice } = await person(server, 'u_alice');
     const { e: bob } = await person(server, 'u_bob');
-    server.join('r', 'u_alice', 'u_bob');
+    await person(server, 'u_carol'); // can always read, so the sends go out
+    server.join('r', 'u_alice', 'u_bob', 'u_carol');
     delete record(server, bob).xwing_key;
     await alice.encrypt('r', { type: 'text', body: 'stripped' });
     expect(mailTo(server, bob)).toBe(0);
@@ -141,7 +155,8 @@ describe('post-quantum room keys (E7)', () => {
     const server = new FakeKeyServer();
     const { e: alice } = await person(server, 'u_alice');
     const { e: bob, seed } = await person(server, 'u_bob');
-    server.join('r', 'u_alice', 'u_bob');
+    await person(server, 'u_carol'); // can always read, so the sends go out
+    server.join('r', 'u_alice', 'u_bob', 'u_carol');
     await alice.encrypt('r', { type: 'text', body: 'sealed' });
     expect(mailTo(server, bob)).toBe(1);
     legacy(server, bob, seed);

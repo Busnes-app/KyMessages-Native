@@ -36,11 +36,12 @@ export function opt<T>(v: unknown, f: (v: unknown) => T): T | undefined {
   return v === undefined || v === null ? undefined : f(v);
 }
 
-export interface SessionUser { username: string; display_name: string; role: string; must_change_password: boolean; org_id?: string; sso_subject?: string }
+export interface SessionUser { id?: string; username: string; display_name: string; role: string; must_change_password: boolean; org_id?: string; sso_subject?: string }
 /** The `user` of /api/auth/me and the sign-in replies. */
 export function parseUser(v: unknown): SessionUser {
   const o = obj(v);
   return {
+    id: opt(o.id, (v) => str(v, 128)),
     username: str(o.username, 255),
     display_name: opt(o.display_name, str) ?? '',
     role: str(o.role, 32),

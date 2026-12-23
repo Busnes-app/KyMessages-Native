@@ -2,7 +2,7 @@
 // base64-encodes the inner JSON under a session name, and a message opens once its session's key
 // has "arrived". Use with vi.mock('../chat/e2ee', () => import('../chat/e2eeFake')).
 import { expectOriginal, messageFiles, needsOriginal, type OpenedEnvelope } from '../crypto/attachments';
-import type { RoomInner } from '../crypto/engine';
+import { NoRecipient, type RoomInner } from '../crypto/engine';
 import { AddedSince, type UnsentMessage } from '../crypto/unsent';
 import type { ChatMessage } from './types';
 
@@ -60,6 +60,7 @@ export function resetFakeE2EE(): void {
   fakePending = { pending: false, exhausted: false };
   fakeUnsent.kept.clear();
   fakeUnsent.full = false;
+  fakeUnsent.noRecipient = undefined;
   fakeUnsent.delay = 0;
   fakeUnsent.changed = [];
   fakeUnsent.lists = 0;
@@ -104,10 +105,13 @@ export async function sealRoomMessage(roomId: string, inner: Omit<RoomInner, 'ro
   if (fakeUnsent.sealing) await fakeUnsent.sealing;
   const added = unsent?.members && fakeUnsent.members.find((id) => !unsent.members!.includes(id));
   if (added) throw new AddedSince(added);
+  if (unsent && fakeUnsent.noRecipient) throw new NoRecipient(...fakeUnsent.noRecipient);
   const kept = unsent && fakeUnsent.kept.get(unsent.key);
   if (kept && !kept.members) fakeUnsent.kept.set(kept.key, { ...kept, members: [...fakeUnsent.members] });
   return fakeEnvelope({ ...inner, room_id: roomId });
 }
+
+export const versionsShown = async () => new Map<string, never>();
 
 export async function openMessage(m: ChatMessage): Promise<ChatMessage> {
   const out = openNow(m);
@@ -135,14 +139,15 @@ function openNow(m: ChatMessage): ChatMessage {
   }
   const files = messageFiles(inner, original, m.attachments, keyGen);
   if (!files) return { ...m, body: '', e2ee: { kind: 'failed', reason: 'This message is damaged.' } };
-  return { ...m, body: inner.body, reply_to_id: inner.reply_to_id, e2ee: { kind: 'decrypted' }, files: undefined, filesState: undefined, plainIds: undefined, provenance: undefined, ref: undefined, ...files };
+  return { ...m, body: inner.body, reply_to_id: inner.reply_to_id, e2ee: { kind: 'decrypted' }, files: undefined, filesState: undefined, plainIds: undefined, provenance: undefined, ref: undefined, revision: inner.revision, revisionHash: inner.revision ? env.ciphertext : undefined, ...files };
 }
 
 // Survives an unmount, as the browser's store survives a reload. fakeUnsent.full refuses new ones, delay (ms) holds the
-// list back, lists counts its reads, failReads fails the next ones, sealing holds a seal back and members are the room's.
+// list back, lists counts its reads, failReads fails the next ones, sealing holds a seal back, members are the room's and
+// noRecipient says why none of the others gets the key.
 export const fakeUnsent = {
   kept: new Map<string, UnsentMessage>(), full: false, changed: [] as string[], delay: 0, lists: 0, failReads: 0,
-  sealing: undefined as Promise<void> | undefined, members: ['u_alice'],
+  sealing: undefined as Promise<void> | undefined, members: ['u_alice'], noRecipient: undefined as ConstructorParameters<typeof NoRecipient> | undefined,
 };
 const readable = () => {
   if (fakeUnsent.failReads > 0) {
@@ -196,7 +201,7 @@ export function openMessages(list: ChatMessage[]): Promise<ChatMessage[]> {
 
 // Identity (E3): page tests see a verified device with no identity changes unless they say so.
 type FakeIdentity = { state: 'none'; quarantined: boolean } | { state: 'unverified'; fingerprint: string; quarantined: boolean } |
-  { state: 'verified'; fingerprint: string; restoring: boolean; backupFull: boolean; problem?: 'rollback' | 'fork' };
+  { state: 'verified' | 'unchecked' | 'unlisted' | 'rollback' | 'fork'; fingerprint: string; restoring: boolean; backupFull: boolean };
 let fakeIdentity: FakeIdentity = { state: 'verified', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false };
 let fakeChanges: { user_id: string; fingerprint: string; previous: string }[] = [];
 const identityListeners = new Set<() => void>();
@@ -229,7 +234,7 @@ export const onBackupStateChanged = (fn: (full: boolean) => void) => {
   backupListeners.add(fn);
   return () => backupListeners.delete(fn);
 };
-export const signOutLosesKeys = async () => false;
+export const signOutLosesKeys = async () => 'no' as const;
 const backupListeners = new Set<(full: boolean) => void>();
 /** Says the backup started or stopped refusing sessions, as the engine does. */
 export function setFakeBackupFull(full: boolean): void {

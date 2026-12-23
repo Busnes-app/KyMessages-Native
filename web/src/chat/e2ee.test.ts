@@ -1,11 +1,12 @@
 import 'fake-indexeddb/auto';
 import { readFileSync } from 'node:fs';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { abandonDevice, acceptIdentity, changedMembers, checkRoomIdentities, encryptionReadyFor, encryptionRetry, identityStatus, listUnsent, onIdentityChanged, StaleStatus, ownDeviceVerified, prepareIdentity, restoreIdentity, forgetCryptoStore, keyGeneration, keysArrivedFor, NOT_YET, onRoomKeys, openMessage, receiveRoomKeys, replaceDevice, RETIRE_MS, retireDevice, retryable, retryEncryptionNow, saveUnsent, sealRoomMessage, signOutLosesKeys, startE2EE, UNAVAILABLE } from './e2ee';
-import { CryptoEngine, EARLY, NotVerified } from '../crypto/engine';
+import { afterEach, describe, expect, it, vi, type MockInstance } from 'vitest';
+import { abandonDevice, acceptIdentity, changedMembers, checkRoomIdentities, encryptionReadyFor, encryptionRetry, identityStatus, KEY_SILENCE_MS, listUnsent, onIdentityChanged, StaleStatus, ownBots, ownDeviceVerified, prepareIdentity, restoreIdentity, forgetCryptoStore, keyGeneration, keysArrivedFor, NOT_YET, onRoomKeys, openMessage, receiveRoomKeys, replaceDevice, RETIRE_MS, retireDevice, retryable, retryEncryptionNow, saveUnsent, sealRoomMessage, SIGN_OUT_CHECK_MS, signOutLosesKeys, startE2EE, UNAVAILABLE } from './e2ee';
+import { onReauthRequired } from '../api';
+import { CryptoEngine, EARLY, NotVerified, type Opened, type RoomInner, type SealedMessage } from '../crypto/engine';
 import { FakeKeyServer, TENANT } from '../crypto/fakeKeyServer';
 import { pqc } from '../pqc/index';
-import { isTransient } from '../crypto/records';
+import { isTransient, OLDER, REPLAY } from '../crypto/records';
 import { httpFake, type Block } from './httpFake';
 import { openCryptoStore } from '../crypto/store';
 import { parseMessage } from './types';
@@ -30,6 +31,14 @@ vi.mock('../pqc/index', async (importOriginal) => {
 // Pending retirements, one localStorage key per device.
 const pendingRetirements = () => Object.keys(localStorage).filter((k) => k.startsWith('kymessages-e2ee-retire:'))
   .map((k) => JSON.parse(localStorage.getItem(k) ?? 'null') as { user_id: string; device_id: string; deleted: boolean; delisted: boolean });
+
+const decrypted = (inner: RoomInner): Opened => ({ state: 'decrypted', authenticated: true, restored: false, inner, version: { n: inner.revision ?? 0, h: inner.revision ? `hash-${inner.revision}` : '' } });
+/** Makes a spied decrypt open each envelope as given, asking its caller about the whole of it as the engine does. */
+const opensAs = (decrypt: MockInstance<CryptoEngine['decrypt']>) => (open: (sealed: SealedMessage) => Opened) =>
+  decrypt.mockImplementation(async (sealed, _expect, whole) => {
+    const r = open(sealed);
+    return r.state === 'decrypted' && whole && !(await whole(r.inner)) ? { state: 'failed', reason: 'This message is damaged.' } : r;
+  });
 
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { 'Content-Type': 'application/json' } });
 
@@ -557,28 +566,68 @@ describe('the signed-in device', () => {
       body: '{"alg":"megolm.v1","sender_key":"k","device_id":"DEVICE0001","session_id":"s","ciphertext":"AAAA"}',
     });
     const decrypt = vi.spyOn(e, 'decrypt');
-    decrypt.mockResolvedValue({ state: 'decrypted', authenticated: true, restored: false, inner: { room_id: 'r1', type: 'attachment', body: '', ref: 'ref-m1-000001', files: [desc('att_a'), desc('att_elsewhere')] } });
+    const opens = opensAs(decrypt);
+    opens(() => decrypted({ room_id: 'r1', type: 'attachment', body: '', ref: 'ref-m1-000001', files: [desc('att_a'), desc('att_elsewhere')] }));
     const opened = await openMessage(m);
     expect(opened.files?.map((f) => [f.attachment_id, f.missing ?? false])).toEqual([['att_a', false], ['att_elsewhere', true]]);
     expect(opened.files?.[0].name).toBe('att_a.txt');
     // An edit's files come from the envelope the message was first sent in, never from the edit.
     const edited = { ...m, original: '{"alg":"megolm.v1","sender_key":"k","device_id":"DEVICE0001","session_id":"s0","ciphertext":"BBBB"}' };
-    decrypt.mockImplementation(async (sealed) => sealed.body === edited.original
-      ? { state: 'decrypted', authenticated: true, restored: false, inner: { room_id: 'r1', type: 'attachment', body: 'see file', ref: 'ref-m1-000001', files: [desc('att_a')] } }
-      : { state: 'decrypted', authenticated: true, restored: false, inner: { room_id: 'r1', type: 'edit', body: 'new caption', message_id: 'm1', original: { kind: 'e5', ref: 'ref-m1-000001', files: 1 } } });
+    opens((sealed) => sealed.body === edited.original
+      ? decrypted({ room_id: 'r1', type: 'attachment', body: 'see file', ref: 'ref-m1-000001', files: [desc('att_a')] })
+      : decrypted({ room_id: 'r1', type: 'edit', body: 'new caption', message_id: 'm1', original: { kind: 'e5', ref: 'ref-m1-000001', files: 1 } }));
     const openedEdit = await openMessage(edited);
     expect(openedEdit.body).toBe('new caption');
     expect(openedEdit.files?.map((f) => f.attachment_id)).toEqual(['att_a']);
-    decrypt.mockImplementation(async (sealed) => sealed.body === edited.original
+    opens((sealed) => sealed.body === edited.original
       ? { state: 'failed', reason: 'This message was sent before this device could read the room.' }
-      : { state: 'decrypted', authenticated: true, restored: false, inner: { room_id: 'r1', type: 'edit', body: 'new caption', message_id: 'm1', original: { kind: 'e5', ref: 'ref-m1-000001', files: 1 } } });
+      : decrypted({ room_id: 'r1', type: 'edit', body: 'new caption', message_id: 'm1', original: { kind: 'e5', ref: 'ref-m1-000001', files: 1 } }));
     const joiner = await openMessage(edited);
     expect(joiner.body).toBe('new caption');
     expect(joiner.files).toBeUndefined();
     expect(joiner.filesState?.reason).toMatch(/before this device/);
+    // Its number is kept with it, and an unencrypted copy does not stand in for it.
+    opens(() => decrypted({ room_id: 'r1', type: 'edit', body: 'v3', message_id: 'm1', revision: 3, original: { kind: 'e5', ref: 'ref-m1-000001', files: 0 } }));
+    expect(await openMessage(m)).toMatchObject({ body: 'v3', revision: 3, revisionHash: 'hash-3' });
+    const plain = (id: string) => openMessage(parseMessage({ id, room_id: 'r1', sender_id: 'u_bob', encoding: 'plain_v1', body: 'in the clear' }));
+    expect((await plain('m1')).body).toBe('in the clear');
+    vi.spyOn(e, 'wasEdited').mockImplementation(async (m) => m.id === 'm1');
+    expect(await plain('m1')).toMatchObject({ body: '', e2ee: { kind: 'failed', reason: OLDER } });
+    expect((await plain('m2')).body).toBe('in the clear');
     decrypt.mockReset();
-    decrypt.mockResolvedValue({ state: 'decrypted', authenticated: true, restored: false, inner: { room_id: 'r1', type: 'attachment', body: '', ref: 'ref-m1-000001', files: [{ ...desc('att_a'), chunk_size: 1 }] } });
+    opens(() => decrypted({ room_id: 'r1', type: 'attachment', body: '', ref: 'ref-m1-000001', files: [{ ...desc('att_a'), chunk_size: 1 }] }));
     expect((await openMessage(m)).e2ee).toEqual({ kind: 'failed', reason: 'This message is damaged.' });
+  });
+
+  interface Envelope { type: RoomInner['type']; ref?: string; files?: number; message?: string; revision?: number; original?: unknown }
+  interface OpenStep { message: string; envelope: string; first?: string | null; result: string; files?: string }
+  const vectors = JSON.parse(readFileSync('../agent-skill/tests/edit_versions.json', 'utf8')) as { opens: { name: string; envelopes: Record<string, Envelope>; steps: OpenStep[] }[] };
+  it.each(vectors.opens)('follows the shared vectors: $name', async ({ envelopes, steps }) => {
+    const server = new FakeKeyServer();
+    vi.stubGlobal('fetch', vi.fn(httpFake(server, 'u_alice')));
+    await startE2EE('u_alice');
+    await (await prepareIdentity()).commit();
+    server.join('r1', 'u_alice');
+    const row = (name: string) => `att_${name.replaceAll(' ', '_')}`;
+    const file = (name: string) => ({
+      attachment_id: row(name), v: 1, alg: 'A256GCM-STREAM', key: 'A'.repeat(43), nonce_prefix: 'A'.repeat(10),
+      chunk_size: 65536, sha256: 'a'.repeat(64), ciphertext_size: 26, size: 10, name, mime_type: 'text/plain',
+    });
+    const sealed: Record<string, string> = {};
+    for (const [body, v] of Object.entries(envelopes)) {
+      sealed[body] = await sealRoomMessage('r1', { type: v.type, body, ref: v.ref, message_id: v.message, revision: v.revision, original: v.original,
+        files: v.type === 'edit' ? undefined : Array.from({ length: v.files ?? 0 }, () => file(body)) } as Parameters<typeof sealRoomMessage>[1]);
+    }
+    for (const s of steps) {
+      const m = await openMessage(parseMessage({
+        id: s.message, room_id: 'r1', sender_id: 'u_alice', encoding: 'e2ee_room_v1', body: sealed[s.envelope],
+        ...(s.first ? { original_body: sealed[s.first] } : {}), attachments: Object.keys(envelopes).map((n) => ({ id: row(n), room_id: 'r1', filename: 'encrypted.bin' })),
+      }));
+      const read = m.e2ee?.kind === 'decrypted' ? { result: 'shown', files: m.files?.length ? 'available' : m.filesState ? 'not available' : undefined }
+        : { result: m.e2ee?.kind === 'failed' && m.e2ee.reason === OLDER ? 'older' : m.e2ee?.kind === 'failed' && m.e2ee.reason === REPLAY ? 'replay' : m.e2ee, files: undefined };
+      expect({ step: s, ...read }).toEqual({ step: s, result: s.result, files: s.files });
+      if (read.result === 'shown') expect(m.body).toBe(s.envelope);
+    }
   });
 
   it('never opens (or claims) a kept original for a legacy, file-less or older edit', async () => {
@@ -599,18 +648,19 @@ describe('the signed-in device', () => {
       body: '{"alg":"megolm.v1","sender_key":"k","device_id":"DEVICE0001","session_id":"s","ciphertext":"AAAA"}',
     });
     const decrypt = vi.spyOn(e, 'decrypt');
+    const opens = opensAs(decrypt);
     for (const original of [{ kind: 'legacy', rows: ['att_old'] }, { kind: 'e5', ref: 'ref-m1-000001', files: 0 }, undefined]) {
       decrypt.mockReset();
-      decrypt.mockResolvedValue({ state: 'decrypted', authenticated: true, restored: false, inner: { room_id: 'r1', type: 'edit', body: 'caption', message_id: 'm1', ...(original ? { original } : {}) } });
+      opens(() => decrypted({ room_id: 'r1', type: 'edit', body: 'caption', message_id: 'm1', ...(original ? { original } : {}) }));
       const opened = await openMessage(m);
       expect(opened.body).toBe('caption');
       expect(decrypt).toHaveBeenCalledTimes(1);
       expect(decrypt.mock.calls.some(([sealed]) => sealed.body === elsewhere)).toBe(false);
     }
     // Legacy: only its named row is plaintext; older edit: its rows are unavailable.
-    decrypt.mockResolvedValue({ state: 'decrypted', authenticated: true, restored: false, inner: { room_id: 'r1', type: 'edit', body: 'caption', message_id: 'm1', original: { kind: 'legacy', rows: ['att_old'] } } });
+    opens(() => decrypted({ room_id: 'r1', type: 'edit', body: 'caption', message_id: 'm1', original: { kind: 'legacy', rows: ['att_old'] } }));
     expect((await openMessage(m)).plainIds).toEqual(['att_old']);
-    decrypt.mockResolvedValue({ state: 'decrypted', authenticated: true, restored: false, inner: { room_id: 'r1', type: 'edit', body: 'caption', message_id: 'm1' } });
+    opens(() => decrypted({ room_id: 'r1', type: 'edit', body: 'caption', message_id: 'm1' }));
     expect((await openMessage(m)).filesState).toBeDefined();
     decrypt.mockReset();
   });
@@ -1177,7 +1227,7 @@ describe('Round 6', () => {
     expect(encryptionRetry().pending).toBe(true);
     // The verdict reaches the gate, whose status now carries the reset action's problem.
     expect(announced).toHaveBeenCalled();
-    expect(await identityStatus()).toMatchObject({ state: 'verified', problem: 'rollback' });
+    expect(await identityStatus()).toMatchObject({ state: 'rollback' });
   });
 
   it('stops waiting for a starting device when its own-device check is aborted, leaving the start-up alone', async () => {
@@ -1780,19 +1830,42 @@ describe('Round 9: correlated reset holds, direct restart, live verdicts & hygie
   it('knows when signing out would delete keys the full backup did not take', async () => {
     const server = new FakeKeyServer();
     serveUser(server, { current: 'u_alice' }, {});
-    expect(await signOutLosesKeys()).toBe(false); // no device
+    expect(await signOutLosesKeys()).toBe('no'); // no device
     const alice = await startE2EE('u_alice');
     await (await prepareIdentity()).commit();
     server.join('r1', 'u_alice');
     await alice.encrypt('r1', { type: 'text', body: 'backed up' });
     await vi.waitFor(() => expect(server.backups.get('u_alice')?.size).toBe(1));
-    expect(await signOutLosesKeys()).toBe(false);
+    expect(await signOutLosesKeys()).toBe('no');
     server.backupCap = 1;
     server.join('r2', 'u_alice');
     await alice.encrypt('r2', { type: 'text', body: 'refused' });
-    await vi.waitFor(async () => expect(await signOutLosesKeys()).toBe(true));
+    await vi.waitFor(async () => expect(await signOutLosesKeys()).toBe('yes'));
     await new Promise((r) => setTimeout(r, 100)); // refused by now, not just queued
-    expect(await signOutLosesKeys()).toBe(true);
+    expect(await signOutLosesKeys()).toBe('yes');
+  });
+
+  it('knows it for a store whose device this tab has not started', async () => {
+    const store = await openCryptoStore('u_carol');
+    expect(await signOutLosesKeys()).toBe('no');
+    await store.write([['bqf:in:k', 'in:k']]);
+    store.close();
+    expect(await signOutLosesKeys()).toBe('yes');
+  });
+
+  it('does not wait for a store that does not answer, and says that it does not know', async () => {
+    const databases = vi.spyOn(indexedDB, 'databases').mockReturnValue(new Promise(() => undefined));
+    vi.useFakeTimers();
+    try {
+      const answer = signOutLosesKeys();
+      await vi.advanceTimersByTimeAsync(SIGN_OUT_CHECK_MS);
+      expect(await answer).toBe('unknown');
+      databases.mockRejectedValue(new DOMException('broken', 'UnknownError'));
+      expect(await signOutLosesKeys()).toBe('unknown');
+    } finally {
+      vi.useRealTimers();
+      databases.mockRestore();
+    }
   });
 
   it('names the members whose identity changed, until the change is accepted', async () => {
@@ -1811,6 +1884,7 @@ describe('Round 9: correlated reset holds, direct restart, live verdicts & hygie
     bob.close();
     expect(await changedMembers('r1')).toEqual(['u_bob']); // from a fresh query, not a cached one
     expect(await changedMembers('r2')).toEqual([]);
+    await expect(alice.encrypt('r1', { type: 'text', body: 'to bob' })).rejects.toMatchObject({ userId: 'u_bob', message: expect.stringMatching(/Accept the new identity/) });
     await acceptIdentity('u_bob', before, after);
     expect(await changedMembers('r1')).toEqual([]);
   });
@@ -1839,5 +1913,127 @@ describe('Round 9: correlated reset holds, direct restart, live verdicts & hygie
     await sealRoomMessage('r1', { type: 'text', body: 'secret' }, m); // a new Send, or Retry
     expect(server.sent.length).toBeGreaterThan(sent);
     bob.close();
+  });
+});
+
+describe('a key server that falls silent', () => {
+  const never = () => new Promise<undefined>(() => undefined);
+  /** Holds back the time limits on silence; runOut ends the ones running, limits lists them. */
+  const holdSilence = () => {
+    const limits = new Map<number, { f: () => void; ms: number }>();
+    const { setTimeout: start, clearTimeout: stop } = globalThis;
+    let id = -1;
+    vi.spyOn(globalThis, 'setTimeout').mockImplementation(((f: () => void, ms?: number, ...a: unknown[]) => {
+      if (ms === undefined || ms < KEY_SILENCE_MS) return start(f, ms, ...a);
+      limits.set(--id, { f, ms });
+      return id;
+    }) as typeof setTimeout);
+    vi.spyOn(globalThis, 'clearTimeout').mockImplementation(((t: number) => { if (!limits.delete(t)) stop(t); }) as typeof clearTimeout);
+    const runOut = () => { for (const [k, { f }] of [...limits]) { limits.delete(k); f(); } };
+    return { limits, runOut };
+  };
+
+  it.each([['the members', 'GET /api/v1/rooms/r1'], ['the devices', 'POST /api/v1/keys/query'], ['a one-time key', 'POST /api/v1/keys/claim'], ['the room key it took', 'PUT /api/v1/to-device']])(
+    'holds up no later message once it was cut off while asked for %s', async (_, route) => {
+      const server = new FakeKeyServer();
+      const alices = httpFake(server, 'u_alice');
+      let silent = false;
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (!silent || `${init?.method} ${String(input)}` !== route) return alices(input, init);
+        if (init?.method === 'PUT') await alices(input, init); // taken, but the answer is lost
+        return httpFake(server, 'u_alice', { fn: never })(input, init);
+      }));
+      const alice = await startE2EE('u_alice');
+      await (await prepareIdentity()).commit();
+      const bob = await CryptoEngine.open('u_bob', server.as('u_bob'), await openCryptoStore('u_bob_silent'));
+      await (await bob.prepareIdentity()).commit();
+      server.join('r1', 'u_alice', 'u_bob');
+
+      const { limits, runOut } = holdSilence();
+      silent = true;
+      const first = sealRoomMessage('r1', { type: 'text', body: 'first' }).catch((e: unknown) => e);
+      let sealed = false;
+      const second = sealRoomMessage('r1', { type: 'text', body: 'second' }).finally(() => { sealed = true; });
+      await vi.waitFor(() => expect(limits.size).toBe(1));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(sealed).toBe(false); // it waits for the lock
+      silent = false;
+      runOut();
+      const e = await first;
+      expect(String(e)).toContain('did not answer in time');
+      expect(isTransient(e)).toBe(true);
+      const body = await second;
+      expect(limits.size).toBe(0);
+      await bob.receive();
+      expect(await bob.decrypt({ id: 'm1', room_id: 'r1', sender_id: 'u_alice', body })).toMatchObject({ state: 'decrypted', inner: { body: 'second' } });
+      expect(alice.deviceId).toBeTruthy();
+      bob.close();
+    });
+
+  /** Answers with a body that sends each chunk when told to, and ends as fetch does on an abort. */
+  const dripping = () => {
+    let body!: ReadableStreamDefaultController<Uint8Array>;
+    const fetched = vi.fn(async (_: RequestInfo | URL, init?: RequestInit) => {
+      const res = new Response(new ReadableStream<Uint8Array>({ start: (c) => { body = c; } }));
+      init?.signal?.addEventListener('abort', () => body.error(init.signal!.reason));
+      return res;
+    });
+    vi.stubGlobal('fetch', fetched);
+    return { send: (s: string) => body.enqueue(new TextEncoder().encode(s)), end: () => body.close(), fetched };
+  };
+
+  it('lets a slow answer finish and cuts off one that stops halfway', async () => {
+    vi.useFakeTimers();
+    try {
+      let server = dripping();
+      const slow = ownBots();
+      for (const part of ['{"bo', 'ts":', '[]}']) {
+        await vi.advanceTimersByTimeAsync(KEY_SILENCE_MS - 1);
+        server.send(part);
+      }
+      await vi.advanceTimersByTimeAsync(0);
+      server.end();
+      expect(await slow).toEqual([]);
+      expect(vi.getTimerCount()).toBe(0);
+
+      server = dripping();
+      const stalled = ownBots().catch((e: unknown) => e);
+      await vi.advanceTimersByTimeAsync(0);
+      server.send('{"bo');
+      await vi.advanceTimersByTimeAsync(KEY_SILENCE_MS);
+      expect(isTransient(await stalled)).toBe(true);
+      expect(server.fetched).toHaveBeenCalledTimes(1); // it is not asked again by itself
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('gives a large body time to leave, and a person time to confirm it is them', async () => {
+    const { limits } = holdSilence();
+    let confirm!: (ok: boolean) => void;
+    const off = onReauthRequired(() => new Promise((r) => { confirm = r; }));
+    const during: number[] = [];
+    let asked = 0;
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      during.push(...[...limits.values()].map((l) => l.ms));
+      return asked++ === 0 ? json({ code: 'reauthentication_required', error: 'Confirm' }, 403) : json({ bots: [] });
+    }));
+    const bots = ownBots();
+    await vi.waitFor(() => expect(confirm).toBeTruthy());
+    expect(limits.size).toBe(0); // nothing runs out while they read the prompt
+    confirm(true);
+    expect(await bots).toEqual([]);
+    expect(during).toEqual([KEY_SILENCE_MS, KEY_SILENCE_MS]);
+    off();
+    vi.unstubAllGlobals();
+
+    const server = new FakeKeyServer();
+    const uploads: number[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith('/keys/upload')) uploads.push(Math.max(...[...limits.values()].map((l) => l.ms)) - KEY_SILENCE_MS - String(init?.body).length / 16);
+      return httpFake(server, 'u_alice')(input, init);
+    }));
+    await startE2EE('u_alice');
+    expect(uploads[0]).toBe(0);
   });
 });

@@ -57,9 +57,19 @@ test('sign-out deletes the encryption store while another tab holds it open', as
   // handler can let the delete through.
   const other = await context.newPage();
   await other.routeWebSocket(/\/api\/v1\/ws/, () => {});
-  await other.addInitScript(() => { delete window.BroadcastChannel; });
+  await other.addInitScript(() => {
+    delete window.BroadcastChannel;
+    const open = IDBFactory.prototype.open;
+    IDBFactory.prototype.open = function (name, ...rest) {
+      const request = open.call(this, name, ...rest);
+      if (String(name).startsWith('kymessages-crypto-')) request.addEventListener('success', () => { window.storeOpen = true; });
+      return request;
+    };
+  });
   await other.goto('/');
   await expect(other.getByRole('region', { name: 'Conversation' })).toBeVisible();
+  // Its device starts after the chat shows; opened after the sign-out, it would make a new store.
+  await other.waitForFunction(() => window.storeOpen);
 
   await signOut(page);
   await expect(page.getByText('could not delete')).toHaveCount(0);

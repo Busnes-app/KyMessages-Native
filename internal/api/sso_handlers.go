@@ -230,21 +230,25 @@ func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request
 		return
 	}
 	orgID := strings.TrimSpace(claims.OrgID)
+	// An export-only token signs an existing person of an org that KyIdentity opened for export in
+	// to auth.ExportRoutes. Any refusal is a suspended org's answer, and its audit row names the
+	// org, never the person.
+	exportOnly := claims.ExportOnly && s.config.Tenancy.IsMultiTenant()
+	refuseExport := func() {
+		s.auditFailure(r.Context(), "", r, "sso.export_only_refused", "tenant:"+orgID, "")
+		fail(http.StatusForbidden, "Organization is suspended or inactive")
+	}
 	if s.config.Tenancy.IsMultiTenant() {
 		if !config.IsCanonicalUUID(orgID) {
 			s.auditFailure(r.Context(), "", r, "sso.missing_org_id", "session", fmt.Sprintf("subject=%q", claims.Subject))
 			fail(http.StatusForbidden, "Valid organization claim (org_id) is required")
 			return
 		}
-		// An export-only token (the org is deletion_scheduled) gets no session: KyMessages has no
-		// export route, and the server holds only ciphertext of encrypted rooms. Same answer as
-		// a suspended org; the audit row names the org, never the person.
-		if claims.ExportOnly {
-			s.auditFailure(r.Context(), "", r, "sso.export_only_refused", "tenant:"+orgID, "")
-			fail(http.StatusForbidden, "Organization is suspended or inactive")
+		tenant, err := s.store.Chat().GetTenant(r.Context(), orgID)
+		if exportOnly && (errors.Is(err, store.ErrNotFound) || err == nil && !tenant.ExportOpen) {
+			refuseExport()
 			return
 		}
-		tenant, err := s.store.Chat().GetTenant(r.Context(), orgID)
 		if errors.Is(err, store.ErrNotFound) {
 			fail(http.StatusForbidden, "Organization is suspended or inactive")
 			return
@@ -253,12 +257,12 @@ func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request
 			fail(http.StatusInternalServerError, "Failed to verify organization")
 			return
 		}
-		if tenant.Status != store.TenantStatusActive || !tenant.DirectoryReady {
+		if !exportOnly && (tenant.Status != store.TenantStatusActive || !tenant.DirectoryReady) {
 			s.auditFailure(r.Context(), "", r, "sso.tenant_inactive", "tenant:"+orgID, fmt.Sprintf("status=%q", tenant.Status))
 			fail(http.StatusForbidden, "Organization is suspended or inactive")
 			return
 		}
-		if orgName := humanOrgName(claims.OrgName, orgID); orgName != "" && orgName != tenant.DisplayName {
+		if orgName := humanOrgName(claims.OrgName, orgID); orgName != "" && orgName != tenant.DisplayName && !exportOnly {
 			if err := s.store.Chat().SetTenantDisplayName(r.Context(), orgID, orgName); err != nil {
 				log.Printf("[SSO] failed to store org display name for %s: %v", orgID, err)
 			}
@@ -267,6 +271,10 @@ func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request
 	// Accounts are matched by subject only; a username never links to an existing account.
 	user, err := s.store.Users().GetUserBySSO(r.Context(), "kyidentity", claims.Subject)
 	if errors.Is(err, store.ErrNotFound) {
+		if exportOnly {
+			refuseExport() // nobody without an account has anything to export
+			return
+		}
 		if !s.config.SSO.AutoProvision {
 			fail(http.StatusForbidden, "User account not provisioned")
 			return
@@ -326,12 +334,16 @@ func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request
 	}
 
 	// The session is as fresh as the IdP's signed auth_time; a missing one never passes step-up.
-	sess, _, err := s.sessions.IssueFreshSession(r.Context(), w, r, user, claims.AuthenticatedAt, store.SSOSession{Issuer: claims.Issuer, SID: claims.SessionID, IssuedAt: claims.IssuedAt, Generation: generation})
+	sess, _, err := s.sessions.IssueFreshSession(r.Context(), w, r, user, claims.AuthenticatedAt, store.SSOSession{Issuer: claims.Issuer, SID: claims.SessionID, IssuedAt: claims.IssuedAt, Generation: generation, ExportOnly: exportOnly})
 	if err != nil {
 		fail(http.StatusInternalServerError, "Session creation failed")
 		return
 	}
-	s.audit(r.Context(), user.ID, r, "sso.login", "session", "")
+	details := ""
+	if exportOnly {
+		details = "export_only=true"
+	}
+	s.audit(r.Context(), user.ID, r, "sso.login", "session", details)
 	if keyringPK != "" && s.config.Tenancy.IsMultiTenant() {
 		// Without a stored binding the browser stays locked and restarts sign-in; never a plaintext write.
 		if err := s.recordKeyringBinding(r.Context(), sess.TokenHash, claims, orgID, code, redirectURI, nonceCookie.Value, keyringPK); err != nil {

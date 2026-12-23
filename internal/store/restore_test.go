@@ -268,7 +268,7 @@ func TestRestoreInvalidatesTenancySyncAndPoolGrants(t *testing.T) {
 	}
 	for _, entry := range []store.TenantDirectoryEntry{
 		{TenantID: staffOrg, Revision: 5, Status: store.TenantStatusActive, Enabled: true, Valid: true},
-		{TenantID: customerOrg, Revision: 10, Status: store.TenantStatusActive, Enabled: true, Valid: true,
+		{TenantID: customerOrg, Revision: 10, Status: store.TenantStatusActive, Enabled: true, Valid: true, Export: true,
 			Quotas: store.TenantQuotas{MaxUploadBytes: 4096, MaxPendingUserBytes: 8192}},
 		{TenantID: deletedOrg, Revision: 12, Status: store.TenantStatusDeleted, Enabled: false, Valid: true},
 	} {
@@ -331,6 +331,9 @@ func TestRestoreInvalidatesTenancySyncAndPoolGrants(t *testing.T) {
 		}
 		if got.Status != tc.want {
 			t.Fatalf("tenant %s status = %q, want %q", tc.id, got.Status, tc.want)
+		}
+		if got.ExportOpen {
+			t.Fatalf("tenant %s is open for export on the backup's word", tc.id)
 		}
 	}
 

@@ -361,5 +361,8 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	if s.config.Tenancy.IsMultiTenant() && sess != nil && sess.KeyringState != keyringNone {
 		out["keyring"] = map[int]string{keyringExpected: "expected", keyringDeclined: "declined"}[sess.KeyringState]
 	}
+	if sess != nil && sess.ExportOnly {
+		out["export_only"] = true
+	}
 	s.writeJSON(w, http.StatusOK, out)
 }

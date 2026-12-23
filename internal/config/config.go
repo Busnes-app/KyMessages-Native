@@ -276,6 +276,7 @@ const (
 	HostedNativeSessionIdleTTL    = 14 * 24 * time.Hour
 	HostedNativeSessionMaxTTL     = 30 * 24 * time.Hour
 	HostedAgentTokenMaxTTL        = 90 * 24 * time.Hour
+	ExportOnlySessionTTL          = time.Hour
 )
 
 // SecurityConfig holds encryption keys, cookie secrets, and session settings.
@@ -532,7 +533,7 @@ func loadFromEnv(tenancyMode string) (*Config, error) {
 	}
 
 	kyIdentityHMAC := getEnv("KY_KYIDENTITY_HMAC_SECRET", "")
-	rtcCfg, err := rtcFromEnv()
+	rtcCfg, err := rtcFromEnv(multi)
 	if err != nil {
 		return nil, err
 	}
@@ -716,8 +717,9 @@ func loadFromEnv(tenancyMode string) (*Config, error) {
 	return cfg, nil
 }
 
-// rtcFromEnv parses native hybrid P2P + LiveKit SFU settings.
-func rtcFromEnv() (RTCConfig, error) {
+// rtcFromEnv parses native hybrid P2P + LiveKit SFU settings. In multi mode no STUN server is
+// asked that KY_STUN_URLS does not name.
+func rtcFromEnv(multi bool) (RTCConfig, error) {
 	rawURL := strings.TrimSpace(getEnv("KY_LIVEKIT_URL", ""))
 	apiKey := strings.TrimSpace(getEnv("KY_LIVEKIT_API_KEY", ""))
 	apiSecret := strings.TrimSpace(getEnv("KY_LIVEKIT_API_SECRET", ""))
@@ -763,7 +765,11 @@ func rtcFromEnv() (RTCConfig, error) {
 	}
 
 	var stunURLs []string
-	rawStun := strings.TrimSpace(getEnv("KY_STUN_URLS", "stun:stun.l.google.com:19302"))
+	defaultStun := "stun:stun.l.google.com:19302"
+	if multi {
+		defaultStun = "none"
+	}
+	rawStun := strings.TrimSpace(getEnv("KY_STUN_URLS", defaultStun))
 	if rawStun != "" && strings.ToLower(rawStun) != "none" {
 		for _, part := range strings.Split(rawStun, ",") {
 			s := strings.TrimSpace(part)

@@ -1,6 +1,8 @@
 import 'fake-indexeddb/auto';
+import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { forgetSearchIndex, freshHits, type MessageState, SearchIndex, type SearchHit, searchIndexFor } from './searchIndex';
+import { OLDER, type RevisionRecord } from '../crypto/records';
+import { forgetSearchIndex, freshHits, type MessageState, outdated, readAgain, SearchIndex, type SearchHit, searchIndexFor } from './searchIndex';
 import type { ChatMessage } from './types';
 
 const msg = (id: string, room: string, body: string, created: number, extra: Partial<ChatMessage> = {}): ChatMessage => ({
@@ -235,5 +237,95 @@ describe('on-device search index', () => {
       msg('m3', 'r1', 'third secret', 3, { delivery: { kind: 'sending' } as ChatMessage['delivery'] }),
     ]);
     expect(await index.search('secret')).toEqual([]);
+  });
+
+  // Versions of an edited message (spec §4): what the server says of an edit's time decides nothing.
+  const version = (id: string, n: number, body: string, extra: Partial<ChatMessage> = {}) =>
+    msg(id, 'r1', body, 1, { encoding: 'e2ee_room_v1', e2ee: { kind: 'decrypted' }, ...(n ? { revision: n, revisionHash: `h${n}` } : {}), ...extra });
+  const shown = (...list: [string, number, string?][]) => new Map<string, RevisionRecord>(list.map(([id, n, sender = 'u1']) => [`rev:r1:${sender}:${id}`, { n, h: `h${n}` }]));
+  const text = async (index: SearchIndex) => (await index.search('plan')).map((h) => h.body);
+
+  it('keeps the newest version, whatever time the server gives an older one', async () => {
+    const index = await searchIndexFor('u-alice');
+    await index.put([version('x', 2, 'plan two', { edited_at: 5 })]);
+    await index.put([version('x', 1, 'plan one', { edited_at: 9 }), version('x', 0, 'plan zero', { edited_at: 9 })]);
+    expect(await text(index)).toEqual(['plan two']);
+    await index.put([version('x', 3, 'plan three', { edited_at: 1 })]);
+    expect(await text(index)).toEqual(['plan three']);
+    // One whose sender could not be checked never takes the place of one that was, however new.
+    const unverified = { e2ee: { kind: 'decrypted', trust: 'unverified' } } as const;
+    await index.put([version('x', 9, 'plan nine', unverified)]);
+    expect(await text(index)).toEqual(['plan three']);
+    await index.put([version('y', 9, 'plan of y nine', unverified)]);
+    await index.put([version('y', 1, 'plan of y')]);
+    expect(await text(index)).toEqual(['plan of y', 'plan three']);
+    // The refused older version the server sends says nothing about the copy here.
+    await index.put([version('x', 0, '', { edited_at: 99, e2ee: { kind: 'failed', reason: OLDER } })]);
+    expect(await text(index)).toEqual(['plan of y', 'plan three']);
+  });
+
+  it('knows which texts are older than what this device has shown, also from before versions', async () => {
+    const index = await searchIndexFor('u-alice');
+    await index.put([version('x', 1, 'plan one'), version('y', 2, 'plan two'), version('z', 0, 'plan zero'), version('old', 0, 'plan of old', { edited_at: 3 })]);
+    // An entry as the version before this one stored it.
+    const db = (index as unknown as { db: IDBDatabase }).db;
+    const store = db.transaction('messages', 'readwrite').objectStore('messages');
+    const get = store.get('old');
+    await new Promise<void>((resolve) => { get.onsuccess = () => { const { n: _n, h: _h, proven: _p, ...before } = get.result as Record<string, unknown>; store.put(before).onsuccess = () => resolve(); }; });
+    const older = async (s: Map<string, RevisionRecord>) => (await index.older(s)).map((h) => h.id).sort();
+    expect(await older(shown())).toEqual([]);
+    expect(await older(shown(['x', 1], ['y', 1], ['gone', 4]))).toEqual([]);
+    expect(await older(shown(['x', 2], ['y', 3], ['z', 1], ['old', 1]))).toEqual(['old', 'x', 'y', 'z']);
+    // Two edits with one number: the hash decides. Someone else's edit of the message counts for nothing.
+    expect(await older(new Map([['rev:r1:u1:x', { n: 1, h: 'h0' }], ['rev:r1:u1:y', { n: 2, h: 'h3' }]]))).toEqual(['y']);
+    expect(await older(shown(['x', 2, 'u2']))).toEqual([]);
+    const hits = await index.search('plan');
+    expect(hits.filter((h) => outdated(h, shown(['y', 3], ['old', 1]))).map((h) => h.id).sort()).toEqual(['old', 'y']);
+    // An old entry takes a newer text as before, by its time.
+    await index.put([version('old', 0, 'plan of old, stale copy')]);
+    expect(await index.search('stale copy')).toEqual([]);
+    await index.put([version('old', 0, 'plan of old, edited', { edited_at: 4 })]);
+    expect((await index.search('edited')).map((h) => h.id)).toEqual(['old']);
+  });
+
+  const vectors = JSON.parse(readFileSync('../agent-skill/tests/edit_versions.json', 'utf8')) as { index: { name: string; held: { revision: number; hash: string } | null; kept: { revision: number; hash: string } | null; shown: boolean }[] };
+  it.each(vectors.index)('follows the shared vectors: $name', ({ held, kept, shown: may }) => {
+    const hit = { ...version('x', 0, 'plan'), files: undefined, ...(held ? { version: { n: held.revision, h: held.hash } } : {}) };
+    expect(!outdated(hit, new Map(kept ? [['rev:r1:u1:x', { n: kept.revision, h: kept.hash }]] : []))).toBe(may);
+  });
+
+  it('reads an older text again, and says when it could not', async () => {
+    const index = await searchIndexFor('u-alice');
+    const again = async (read: (h: SearchHit) => Promise<ChatMessage | undefined>, signal = new AbortController().signal) => {
+      const s = shown(['x', 2]);
+      return readAgain(index, await index.older(s), s, read, signal);
+    };
+    await index.put([version('x', 1, 'plan one'), version('y', 1, 'plan of y')]);
+    expect(await again(async () => { throw new Error('offline'); })).toBe(false);
+    // The server still sends the old version, which does not open any more.
+    expect(await again(async () => version('x', 0, '', { e2ee: { kind: 'failed', reason: OLDER } }))).toBe(false);
+    const stop = new AbortController();
+    await expect(again(async () => { stop.abort(new Error('closed')); throw new Error('aborted'); }, stop.signal)).rejects.toThrow('closed');
+    const asked: string[] = [];
+    expect(await again(async (h) => { asked.push(h.room_id, h.id); return version('x', 2, 'plan two'); })).toBe(true);
+    expect(asked).toEqual(['r1', 'x']);
+    expect((await text(index)).sort()).toEqual(['plan of y', 'plan two']);
+    expect(await again(async () => { throw new Error('nothing left to read'); })).toBe(true);
+    // Deleted meanwhile, or no longer readable for this user.
+    await index.remove(['x']);
+    await index.put([version('x', 1, 'plan one')]);
+    expect(await again(async () => undefined)).toBe(true);
+    expect(await text(index)).toEqual(['plan of y']);
+  });
+
+  it('drops only the very version a hit was', async () => {
+    const index = await searchIndexFor('u-alice');
+    await index.put([version('x', 1, 'plan one', { edited_at: 5 })]);
+    const [old] = await index.search('plan');
+    await index.put([version('x', 2, 'plan two', { edited_at: 5 })]);
+    await index.removeStale([old]);
+    expect(await text(index)).toEqual(['plan two']);
+    await index.removeStale(await index.search('plan'));
+    expect(await text(index)).toEqual([]);
   });
 });

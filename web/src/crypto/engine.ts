@@ -4,7 +4,7 @@
 // inbound sessions that read everyone else's messages.
 //
 // Nothing the server says is trusted: device and one-time-key signatures are checked here, a
-// device's keys are pinned the first time they are seen, a room key is accepted only from the
+// device's keys are pinned once its member's signed identity vouches for them, a room key is accepted only from the
 // device whose Olm identity sent it, and a decrypted message must name the room it arrived in
 // and may not reuse another message's ratchet index. Room keys go only to devices that the
 // member's pinned post-quantum master key signed (E3, identity.ts): an unverified device can
@@ -14,9 +14,10 @@
 // State lives in a CryptoStore and is re-read inside a lock for every operation, so several tabs
 // of one user can share a device without overwriting each other's ratchets.
 import { Account, GroupSession, InboundGroupSession, Session, verifyEd25519 } from './index';
-import { Identity, Rollback, validBotList, type BotDeviceList, type TrustedMaster, type IdentityChange, type IdentityServer, type IdentityStatus, type KeyringWrapSecrets, type MasterKeyRecord, type PairingJoin, type PairingOffer } from './identity';
+import { Identity, Rollback, signableCount, validBotList, type BotDeviceList, type TrustedMaster, type IdentityChange, type IdentityServer, type IdentityStatus, type KeyringWrapSecrets, type MasterKeyRecord, type PairingJoin, type PairingOffer } from './identity';
+import { names } from '../brand';
 import { pqc, type BotDevice, type CallKeyRef, type Hybrid, type RoomKeyRef } from '../pqc/index';
-import { backupCoverKey, backupQueueKey, IdentityMoved, inboundKey, isObj, isStr, isTransient, parseJSON, seenKey, Transient, type InboundRecord } from './records';
+import { backupCoverKey, backupQueueKey, IdentityMoved, inboundKey, isObj, isStr, isTransient, OLDER, parseJSON, REPLAY, revisionKey, seenKey, Transient, versionAfter, versionOf, type InboundRecord, type RevisionRecord } from './records';
 import type { CryptoStore } from './store';
 import { UnsentMessages, type UnsentMessage } from './unsent';
 
@@ -153,6 +154,8 @@ export interface RoomInner {
   ref?: string;
   /** For an edit: what the edited message's files are, checked by crypto/attachments.ts. */
   original?: unknown;
+  /** For an edit: its version, one past the newest this device has seen; the original is 0. */
+  revision?: number;
 }
 
 export interface RoomEnvelope {
@@ -174,7 +177,8 @@ export interface SealedMessage {
 export type Opened =
   /** authenticated: the session came over Olm from a device its member's master key vouches
    * for; false for one from an unverified device or restored from the key backup. */
-  | { state: 'decrypted'; inner: RoomInner; authenticated: boolean; restored: boolean }
+  /** version: which one of an edited message this is; its hash is "" for number 0. */
+  | { state: 'decrypted'; inner: RoomInner; authenticated: boolean; restored: boolean; version: RevisionRecord }
   | { state: 'waiting'; sessionId: string }
   | { state: 'failed'; reason: string };
 
@@ -190,9 +194,12 @@ interface OlmRecord {
   used: number;
 }
 
+/** `pin:` a device's keys. Kept for good once its user's identity signed them (signed); a record
+ * without the mark, from an earlier version, decides nothing and is replaced by a signed one. */
 interface PinRecord {
   curve25519: string;
   ed25519: string;
+  signed?: true;
 }
 
 /** `pqk:` the X-Wing key a device was once seen vouched for with: it gets no room key without it. */
@@ -296,6 +303,7 @@ function parseInner(s: string): RoomInner | undefined {
   if (i.message_id !== undefined && !isStr(i.message_id, 128)) return undefined;
   if (i.files !== undefined && !Array.isArray(i.files)) return undefined;
   if (i.ref !== undefined && !isStr(i.ref, 128)) return undefined;
+  if (i.revision !== undefined && (i.type !== 'edit' || !Number.isSafeInteger(i.revision) || (i.revision as number) < 1)) return undefined;
   return {
     room_id: i.room_id,
     type: i.type as RoomMessageType,
@@ -305,6 +313,7 @@ function parseInner(s: string): RoomInner | undefined {
     ...(i.files ? { files: i.files as unknown[] } : {}),
     ...(i.ref ? { ref: i.ref as string } : {}),
     ...(i.original !== undefined ? { original: i.original } : {}),
+    ...(i.revision !== undefined ? { revision: i.revision as number } : {}),
   };
 }
 
@@ -336,8 +345,8 @@ function withLock<T>(name: string, fn: () => Promise<T>, signal?: AbortSignal): 
 
 /** An encrypted send from a device that is not verified (or an account with no identity yet). */
 export class NotVerified extends Error {
-  constructor() {
-    super('Set up encryption or verify this device to send encrypted messages.');
+  constructor(message = 'Set up encryption or verify this device to send encrypted messages.') {
+    super(message);
   }
 }
 
@@ -353,6 +362,104 @@ export class DeviceChanged extends Error {
 /** A message from before the session this device holds starts: a key backup page (restored
  * later) or a re-shared session may still cover it, so it is worth opening again. */
 export const EARLY = 'This message was sent before this device could read the room.';
+
+/**
+ * Opens a stored e2ee_room_v1 message. The session must have come from the device that sent
+ * it, for the room it is in; the plaintext must name that room; and its ratchet index may
+ * belong to no other message. `expect` refuses an inner this message cannot be (its reason),
+ * checked before the index is claimed for this message, so a substitute never takes it; it is
+ * given only for the first envelope an edited message keeps, which is not a version to show.
+ * A version older than one shown before is refused (OLDER). `whole` checks the rest of what the
+ * message holds, for its caller: one it refuses is damaged, and never counts as shown.
+ */
+export async function openStored(store: Pick<CryptoStore, 'get' | 'putIfAbsent' | 'transact'>, key: Uint8Array, m: SealedMessage, expect?: (inner: RoomInner) => string | undefined, whole?: (inner: RoomInner) => Promise<boolean>): Promise<Opened> {
+  const env = parseEnvelope(m.body);
+  if (!env) return { state: 'failed', reason: 'This message is damaged.' };
+  const rec = await store.get<InboundRecord>(inboundKey(env.sender_key, env.session_id));
+  if (!rec) return { state: 'waiting', sessionId: env.session_id };
+  if (rec.sender_key !== env.sender_key || rec.sender_device !== env.device_id || rec.sender_user !== m.sender_id) {
+    return { state: 'failed', reason: 'This message did not come from the device it names.' };
+  }
+  if (rec.room_id !== m.room_id) return { state: 'failed', reason: 'This message was encrypted for another room.' };
+  // An earlier-reaching copy from the key backup, bound to the same sender and room, reads only
+  // what the verified copy cannot, and never as authenticated.
+  const cover = await store.get<InboundRecord>(backupCoverKey(env.sender_key, env.session_id));
+  const usable = cover && cover.room_id === rec.room_id && cover.sender_user === rec.sender_user && cover.sender_device === rec.sender_device ? cover : undefined;
+  let opened = openWith(key, rec, env.ciphertext);
+  let via = rec;
+  if (!opened && usable) {
+    opened = openWith(key, usable, env.ciphertext);
+    via = usable;
+  }
+  if (!opened) return { state: 'failed', reason: EARLY };
+  const { plaintext, index } = opened;
+  const inner = parseInner(plaintext);
+  if (!inner) return { state: 'failed', reason: 'This message is damaged.' };
+  if (inner.room_id !== m.room_id) return { state: 'failed', reason: 'This message was encrypted for another room.' };
+  if (inner.type === 'edit' && inner.message_id !== m.id) return { state: 'failed', reason: 'This edit belongs to another message.' };
+  const refused = expect?.(inner);
+  if (refused) return { state: 'failed', reason: refused };
+  const seen = seenKey(env.sender_key, env.session_id, index);
+  const version = await versionOf(inner.revision ?? 0, env.ciphertext);
+  if (expect) {
+    if ((await store.putIfAbsent(seen, m.id)) !== m.id) return { state: 'failed', reason: REPLAY };
+  } else {
+    // Only a version that is shown takes the index and counts, both in one step: a refused or
+    // damaged one leaves the index to the message it belongs to. So look first, then decide again.
+    const proven = via.verified === true || via.from_backup === true;
+    const refusal = (owner: unknown, kept: unknown) => (owner !== undefined && owner !== m.id ? REPLAY
+      : versionAfter(kept as RevisionRecord | undefined, version, proven).show ? undefined : OLDER);
+    const early = refusal(await store.get(seen), await store.get(revisionKey(m)));
+    if (early) return { state: 'failed', reason: early };
+    if (whole && !(await whole(inner))) return { state: 'failed', reason: 'This message is damaged.' };
+    let late: string | undefined;
+    await store.transact([seen, revisionKey(m)], ([owner, current]) => {
+      late = refusal(owner, current);
+      if (late) return [];
+      const { kept } = versionAfter(current as RevisionRecord | undefined, version, proven);
+      return [[seen, m.id], ...(kept && kept !== current ? [[revisionKey(m), kept] as [string, unknown]] : [])];
+    });
+    if (late) return { state: 'failed', reason: late };
+  }
+  return { state: 'decrypted', inner, authenticated: via.verified === true && !via.from_backup, restored: via.from_backup === true, version };
+}
+
+/** Whether a version of the message was shown that an unencrypted copy cannot replace. */
+export async function wasEdited(store: Pick<CryptoStore, 'get'>, m: Omit<SealedMessage, 'body'>): Promise<boolean> {
+  return (await store.get(revisionKey(m))) !== undefined;
+}
+
+function openWith(key: Uint8Array, rec: InboundRecord, ciphertext: string): { plaintext: string; index: number } | undefined {
+  const session = InboundGroupSession.fromPickle(rec.pickle, key);
+  try {
+    const d = session.decrypt(ciphertext);
+    try {
+      return { plaintext: d.plaintext, index: d.messageIndex };
+    } finally {
+      d.free();
+    }
+  } catch {
+    return undefined;
+  } finally {
+    session.free();
+  }
+}
+
+/** No device of anyone else in the room has the room key, so nobody else could ever read the message. */
+export class NoRecipient extends Error {
+  /** why: nobody else ever set encryption up (`new`), the changed identity of a member waits to
+   * be accepted (`changed`), or there are devices and none can get the key now (`later`). */
+  constructor(why: 'new' | 'changed' | 'later', readonly userId = '') {
+    super({
+      new: `Nobody else here has opened ${names.chat} yet. Your message stays here. Send it again when someone has joined.`,
+      changed: 'An encryption identity here changed. Accept the new identity at the top of this conversation, then send this again.',
+      later: 'Nobody else here has a device that can receive encrypted messages right now. Try again later.',
+    }[why]);
+  }
+}
+
+/** A lookup's view of its own device (trusted), and which users have any device or identity (known). */
+interface OwnView { trusted: boolean; known?: Set<string> }
 
 export class CryptoEngine {
   private readonly listeners = new Set<(sessionIds: string[]) => void>();
@@ -602,7 +709,7 @@ export class CryptoEngine {
    *    final key (a bot: on the owner's final bot list with the same keys), and matches its pin.
    * 5. Nothing is pinned or shared before 1–4; first sights wait for the synced pin set.
    */
-  async verifiedDevices(userIds: string[], self?: { trusted: boolean }): Promise<Target[]> {
+  async verifiedDevices(userIds: string[], self?: OwnView): Promise<Target[]> {
     // A pin sync that fails: seeds of an identity the server no longer publishes mean this device
     // must verify again; a rolled-back pin set is the verdict the gate shows; anything else is
     // retried.
@@ -639,6 +746,7 @@ export class CryptoEngine {
     }
     if (tenant === undefined) return [];
     const tenantId = tenant;
+    for (const u of ids) if (devices.get(u)!.length > 0 || records.has(u)) self?.known?.add(u);
 
     // 2–3. Resolve each needed identity once, from every record seen. Warnings go into pins;
     // first sights into sights.
@@ -688,7 +796,7 @@ export class CryptoEngine {
         if (userId === this.userId && isObj(d) && d.device_id === this.deviceId) {
           // This device itself, with exactly its own keys, checked like any other (self
           // reports it), never a target. Other keys under its ID are not this device.
-          if (self && d.curve25519 === this.curve25519 && d.ed25519 === this.ed25519 && (d.xwing_key === undefined || d.xwing_key === this.xwing) &&
+          if (self && this.isThisDevice(d) &&
             (await this.checkDevice(userId, d)) && this.identity.deviceTrusted(master, tenantId, userId, d)) self.trusted = true;
           continue;
         }
@@ -741,8 +849,8 @@ export class CryptoEngine {
   }
 
   /**
-   * A device of userId whose self-signature verifies and whose keys match its pin, with the pin
-   * to store when it is new; undefined otherwise.
+   * A device of userId whose self-signature verifies and whose keys match its signed pin, with
+   * the pin to store, once its user's identity vouched for it, when it has none; undefined otherwise.
    */
   private async checkDevice(userId: string, d: unknown): Promise<{ target: Target; pin?: [string, unknown] } | undefined> {
     if (!isObj(d) || !isStr(d.device_id, 64) || !DEVICE_ID.test(d.device_id)) return undefined;
@@ -751,8 +859,8 @@ export class CryptoEngine {
     const target: Target = { user_id: userId, device_id: d.device_id, curve25519: d.curve25519, ed25519: d.ed25519 };
     const pinKey = `pin:${devKey(target)}`;
     const pin = await this.store.get<PinRecord>(pinKey);
-    if (pin && (pin.curve25519 !== d.curve25519 || pin.ed25519 !== d.ed25519)) return undefined;
-    return { target, pin: pin ? undefined : [pinKey, { curve25519: d.curve25519, ed25519: d.ed25519 } satisfies PinRecord] };
+    if (pin?.signed && (pin.curve25519 !== d.curve25519 || pin.ed25519 !== d.ed25519)) return undefined;
+    return { target, pin: pin?.signed ? undefined : [pinKey, { curve25519: d.curve25519, ed25519: d.ed25519, signed: true } satisfies PinRecord] };
   }
 
   /**
@@ -761,7 +869,7 @@ export class CryptoEngine {
    * and could outlive a removal (whose member would keep getting keys). Two small requests per
    * send buy both.
    */
-  private async devicesInRoom(roomId: string, self?: { trusted: boolean }): Promise<{ members: string[]; devices: Target[] }> {
+  private async devicesInRoom(roomId: string, self?: OwnView): Promise<{ members: string[]; devices: Target[] }> {
     const members = [...new Set(await this.server.roomMembers(roomId))];
     // The user's own entry is always read, so self can be answered from the same query.
     const ids = self && !members.includes(this.userId) ? [...members, this.userId] : members;
@@ -876,14 +984,34 @@ export class CryptoEngine {
     }), 0);
   }
 
-  /** Whether the user has an encryption identity and this device is verified by it. */
-  identityStatus(): Promise<IdentityStatus> {
-    return this.identity.status();
+  /**
+   * Whether the user has an encryption identity and this device is verified by it: verified only
+   * when this device passed the check its own sends make of it just now, unchecked when that
+   * check could not be finished. A signature the server lost is sent again once.
+   */
+  async identityStatus(): Promise<IdentityStatus> {
+    const st = await this.identity.status();
+    if (st.state !== 'verified' && st.state !== 'unchecked') return st;
+    const mine = async () => {
+      const ok = await this.locked(() => this.thisDeviceListed());
+      if (ok) await this.identity.signatureSeen();
+      return ok;
+    };
+    try {
+      if (await mine()) return { ...st, state: 'verified' };
+      // Its signature or its place on the list could not be sent yet: that is retried, no verdict.
+      if (st.state === 'unchecked') return st;
+      return (await this.identity.signAgain()) && (await mine()) ? st : { ...st, state: 'unlisted' };
+    } catch (e) {
+      if (!isTransient(e)) throw e;
+      this.reportTransient();
+      return { ...st, state: 'unchecked' };
+    }
   }
 
-  /** Whether room keys are held only here because the key backup is full. */
-  holdsRefusedKeys(): Promise<boolean> {
-    return this.identity.holdsRefusedKeys();
+  /** Whether d, listed under this device's ID, has exactly this device's three keys. */
+  private isThisDevice(d: { curve25519?: unknown; ed25519?: unknown; xwing_key?: unknown }): boolean {
+    return d.curve25519 === this.curve25519 && d.ed25519 === this.ed25519 && d.xwing_key === this.xwing;
   }
 
   /** A new identity (the first device, or a reset); upload happens on commit. */
@@ -901,9 +1029,33 @@ export class CryptoEngine {
     return this.identity.restore(recoveryKey);
   }
 
-  /** On a verified device: a QR pairing to verify a new one. */
-  offerVerification(): Promise<PairingOffer> {
-    return this.identity.offer();
+  /**
+   * Before an action this device's keys sign or seal: the check its own sends make of it, made
+   * now, since a window may stay open long after the device left the signed list. NotVerified
+   * when it is not on it; Transient when the check could not be finished. Lock held.
+   */
+  private async requireListed(signal?: AbortSignal): Promise<void> {
+    try {
+      if ((await this.identity.isVerified()) && (await this.thisDeviceListed(signal))) return;
+      throw new NotVerified('This device is not on your list of verified devices now, so nothing was changed.');
+    } catch (e) {
+      this.reportVerdict(e);
+      if (isTransient(e)) throw new Transient('This device could not be checked just now, so nothing was changed. Try again.');
+      throw e;
+    }
+  }
+
+  /**
+   * On a verified device: a QR pairing to verify a new one. This device is checked when it
+   * starts, and again before its keys go to the new device.
+   */
+  async offerVerification(): Promise<PairingOffer> {
+    await this.locked(() => this.requireListed());
+    const o = await this.identity.offer();
+    return { ...o, approve: async (signal) => {
+      await this.locked(() => this.requireListed(signal), signal);
+      return o.approve(signal);
+    } };
   }
 
   /**
@@ -912,13 +1064,20 @@ export class CryptoEngine {
    * no colleague), and signal ends the wait for the lock and the request.
    */
   ownDeviceVerified(deviceId: string, signal?: AbortSignal): Promise<boolean> {
-    return this.locked(async () => {
-      const listed = await this.server.query([this.userId], signal);
-      const master = await this.identity.trustedMaster(this.userId, listed.master_keys?.[this.userId], listed.tenant_id, [], new Map());
-      if (!master) return false;
-      const d = (listed.devices?.[this.userId] ?? []).find((x) => isObj(x) && x.device_id === deviceId);
-      return !!d && (await this.checkDevice(this.userId, d)) !== undefined && this.identity.deviceTrusted(master, listed.tenant_id, this.userId, d);
-    }, signal);
+    return this.locked(() => this.ownListed(deviceId, signal), signal);
+  }
+
+  /** This very device, with exactly its three keys. Lock held. */
+  private thisDeviceListed(signal?: AbortSignal): Promise<boolean> {
+    return this.ownListed(this.deviceId, signal, (d) => this.isThisDevice(d));
+  }
+
+  private async ownListed(deviceId: string, signal?: AbortSignal, same: (d: DeviceKeys) => boolean = () => true): Promise<boolean> {
+    const listed = await this.server.query([this.userId], signal);
+    const master = await this.identity.trustedMaster(this.userId, listed.master_keys?.[this.userId], listed.tenant_id, [], new Map());
+    if (!master) return false;
+    const d = (listed.devices?.[this.userId] ?? []).find((x) => isObj(x) && x.device_id === deviceId);
+    return !!d && same(d) && (await this.checkDevice(this.userId, d)) !== undefined && this.identity.deviceTrusted(master, listed.tenant_id, this.userId, d);
   }
 
   /** On a new device: joins a pairing from the code a verified device shows. */
@@ -932,22 +1091,37 @@ export class CryptoEngine {
 
   /**
    * KM-2 H3: the fingerprints to compare with userId, and whether they were verified, after a
-   * pin sync so a mark made on another of the user's devices shows. A failed sync shows this
-   * device's view (the mark itself syncs, or fails, when changed).
+   * pin sync so a mark made on another of the user's devices shows, and after the check of the
+   * key the server lists now that every send makes. Throws when either cannot be done: a mark is
+   * never shown for a key this device could not check. Undefined with no pin, or a change to accept.
    */
   colleagueIdentity(userId: string): Promise<{ own: string; theirs: string; verified: boolean } | undefined> {
     return this.locked(async () => {
-      await this.identity.beforeTrust().catch((e: unknown) => this.reportVerdict(e));
-      return this.identity.colleague(userId);
+      try {
+        await this.identity.beforeTrust();
+      } catch (e) {
+        this.reportVerdict(e);
+        throw e;
+      }
+      const listed = await this.server.query([userId]);
+      const pins: [string, unknown][] = [];
+      const master = await this.identity.trustedMaster(userId, listed.master_keys?.[userId], listed.tenant_id, pins, new Map());
+      await this.store.write(pins);
+      this.identity.afterWrites();
+      const c = await this.identity.colleague(userId);
+      if (c && !master) throw new Error('The key could not be checked.');
+      return c;
     });
   }
 
-  markColleagueVerified(userId: string, fingerprint: string, verified: boolean): Promise<void> {
+  async markColleagueVerified(userId: string, fingerprint: string, verified: boolean): Promise<void> {
+    await this.locked(() => this.requireListed());
     return this.identity.markVerified(userId, fingerprint, verified);
   }
 
   /** Accepts exactly the change shown (previous to fingerprint), or nothing. */
-  acceptIdentity(userId: string, previous: string, fingerprint: string): Promise<void> {
+  async acceptIdentity(userId: string, previous: string, fingerprint: string): Promise<void> {
+    await this.locked(() => this.requireListed());
     return this.identity.acceptChange(userId, previous, fingerprint);
   }
 
@@ -1012,11 +1186,13 @@ export class CryptoEngine {
    * key at the epoch after expectedEpoch: add (named with the code the owner compared, so keys the
    * server swapped in since are refused) replaces any entry under its ID; remove drops one. Every
    * other entry is copied from the newest list this device verifies, never from uploaded keys.
+   * Only while this device is on the user's own signed list.
    */
   async vouchForBot(botId: string, expectedEpoch: number, change: { add?: BotDevice & { code: string }; remove?: string }): Promise<void> {
     const { add, remove } = change;
     if (add && botDeviceCode(add, botId) !== add.code) throw new Error('A device does not match its code.');
     await this.locked(async () => {
+      await this.requireListed();
       const listed = await this.server.query([botId]);
       const rec = listed.bot_devices?.[botId];
       const mine = validBotList(rec) && rec.owner_id === this.userId ? rec : undefined;
@@ -1026,6 +1202,7 @@ export class CryptoEngine {
       const kept = master ? await this.identity.trustedBot(botId, this.userId, master, listed.tenant_id, mine) : new Map<string, BotDevice>();
       // M2: a list at epoch > 0 that does not verify is never treated as empty, which would sign
       // away every device on it; nothing is signed.
+      if (kept.size === 0) signableCount(expectedEpoch, 0); // nothing this device checked vouches for it
       if (mine && expectedEpoch > 0 && kept.size !== mine.devices.length) throw new Error('The bot device list does not verify; nothing was signed.');
       if (remove !== undefined) kept.delete(remove);
       if (add) kept.set(add.device_id, { device_id: add.device_id, curve25519: add.curve25519, ed25519: add.ed25519, ...(add.xwing_key ? { xwing_key: add.xwing_key } : {}) });
@@ -1212,7 +1389,8 @@ export class CryptoEngine {
         // a replacement still enrolling, not a retired device), judged from the send's own query.
         if (!(await this.identity.isVerified())) throw new NotVerified();
         // devicesInRoom refuses (NotVerified) unless this device is trusted by the send's own query.
-        const { members, devices } = await this.devicesInRoom(roomId, { trusted: false });
+        const known = new Set<string>();
+        const { members, devices } = await this.devicesInRoom(roomId, { trusted: false, known });
         // Judged by the very members the keys go to below, so nobody can join in between.
         if (unsent) await this.unsent.meantFor(unsent, members);
         const outKey = `out:${roomId}`;
@@ -1245,7 +1423,15 @@ export class CryptoEngine {
           if (need.length > 0) {
             for (const t of await this.shareRoomKey(roomId, session, need)) out.shared[devKey(t)] = sharedTag(t);
           }
-          const full: RoomInner = { ...inner, room_id: roomId };
+          const others = members.filter((id) => id !== this.userId);
+          if (others.length > 0 && !Object.keys(out.shared).some((k) => k.split('\n')[0] !== this.userId)) {
+            // Kept, so the next try sends the key only to devices that still lack it.
+            await this.store.write([[outKey, { ...out, pickle: session.pickle(this.key) } satisfies OutboundRecord]]);
+            const changed = (await this.identity.changes()).find((c) => others.includes(c.user_id));
+            if (changed) throw new NoRecipient('changed', changed.user_id);
+            throw new NoRecipient(others.some((id) => known.has(id)) || others.every(isBotUser) ? 'later' : 'new');
+          }
+          const full: RoomInner = { ...inner, room_id: roomId, ...(inner.type === 'edit' ? { revision: await this.nextRevision(roomId, inner) } : {}) };
           const ciphertext = session.encrypt(JSON.stringify(full));
           await this.store.write([[outKey, { ...out, pickle: session.pickle(this.key) } satisfies OutboundRecord]]);
           const envelope: RoomEnvelope = {
@@ -1296,58 +1482,21 @@ export class CryptoEngine {
 
   // --- Receiving ---
 
-  /**
-   * Opens a stored e2ee_room_v1 message. The session must have come from the device that sent
-   * it, for the room it is in; the plaintext must name that room; and its ratchet index may
-   * belong to no other message. `expect` refuses an inner this message cannot be (its reason),
-   * checked before the index is claimed for this message, so a substitute never takes it.
-   */
-  async decrypt(m: SealedMessage, expect?: (inner: RoomInner) => string | undefined): Promise<Opened> {
-    const env = parseEnvelope(m.body);
-    if (!env) return { state: 'failed', reason: 'This message is damaged.' };
-    const rec = await this.store.get<InboundRecord>(inboundKey(env.sender_key, env.session_id));
-    if (!rec) return { state: 'waiting', sessionId: env.session_id };
-    if (rec.sender_key !== env.sender_key || rec.sender_device !== env.device_id || rec.sender_user !== m.sender_id) {
-      return { state: 'failed', reason: 'This message did not come from the device it names.' };
-    }
-    if (rec.room_id !== m.room_id) return { state: 'failed', reason: 'This message was encrypted for another room.' };
-    // An earlier-reaching copy from the key backup, bound to the same sender and room, reads only
-    // what the verified copy cannot, and never as authenticated.
-    const cover = await this.store.get<InboundRecord>(backupCoverKey(env.sender_key, env.session_id));
-    const usable = cover && cover.room_id === rec.room_id && cover.sender_user === rec.sender_user && cover.sender_device === rec.sender_device ? cover : undefined;
-    let opened = this.openWith(rec, env.ciphertext);
-    let via = rec;
-    if (!opened && usable) {
-      opened = this.openWith(usable, env.ciphertext);
-      via = usable;
-    }
-    if (!opened) return { state: 'failed', reason: EARLY };
-    const { plaintext, index } = opened;
-    const inner = parseInner(plaintext);
-    if (!inner) return { state: 'failed', reason: 'This message is damaged.' };
-    if (inner.room_id !== m.room_id) return { state: 'failed', reason: 'This message was encrypted for another room.' };
-    if (inner.type === 'edit' && inner.message_id !== m.id) return { state: 'failed', reason: 'This edit belongs to another message.' };
-    const refused = expect?.(inner);
-    if (refused) return { state: 'failed', reason: refused };
-    const owner = await this.store.putIfAbsent(seenKey(env.sender_key, env.session_id, index), m.id);
-    if (owner !== m.id) return { state: 'failed', reason: 'This message is a replay of another message.' };
-    return { state: 'decrypted', inner, authenticated: via.verified === true && !via.from_backup, restored: via.from_backup === true };
+  /** Opens a stored e2ee_room_v1 message with the room keys this device holds (openStored). */
+  decrypt(m: SealedMessage, expect?: (inner: RoomInner) => string | undefined, whole?: (inner: RoomInner) => Promise<boolean>): Promise<Opened> {
+    return openStored(this.store, this.key, m, expect, whole);
   }
 
-  private openWith(rec: InboundRecord, ciphertext: string): { plaintext: string; index: number } | undefined {
-    const session = InboundGroupSession.fromPickle(rec.pickle, this.key);
-    try {
-      const d = session.decrypt(ciphertext);
-      try {
-        return { plaintext: d.plaintext, index: d.messageIndex };
-      } finally {
-        d.free();
-      }
-    } catch {
-      return undefined;
-    } finally {
-      session.free();
-    }
+  wasEdited(m: Omit<SealedMessage, 'body'>): Promise<boolean> {
+    return wasEdited(this.store, m);
+  }
+
+  /** The revision of a new edit: past the version it was made from and every one shown here. */
+  private async nextRevision(roomId: string, inner: { message_id?: string; revision?: number }): Promise<number> {
+    const seen = await this.store.get<RevisionRecord>(revisionKey({ room_id: roomId, sender_id: this.userId, id: inner.message_id ?? '' }));
+    const next = Math.max(inner.revision ?? 0, (seen?.n ?? 0) + 1);
+    if (!Number.isSafeInteger(next)) throw new Error('This message cannot be edited any more.');
+    return next;
   }
 
   /**
@@ -1435,11 +1584,11 @@ export class CryptoEngine {
     }
     // The Olm identity must be the verified key of the device the server says sent the mail. The
     // mail carries that device's self-signed keys from when it was sent, so it stays readable
-    // after the sender signs out; they are checked like listed keys, against the same pins.
+    // after the sender signs out; they are checked like listed keys, against the same pins. Mail
+    // never pins: only verifiedDevices does, once the member's signed identity vouches for the device.
     const checked = isObj(m.sender_keys) && m.sender_keys.device_id === m.sender_device_id ? await this.checkDevice(m.sender_user_id, m.sender_keys) : undefined;
     if (!checked || checked.target.curve25519 !== c.sender_key) throw new Error('Mail from an unverified device');
     const sender = checked.target;
-    const pin: [string, unknown][] = checked.pin ? [checked.pin] : [];
     const { plaintext, preKey, writes } = await this.olmDecrypt(sender.curve25519, c.type, c.body);
     // The Olm step succeeded, so its state is kept even if what it carried is refused below.
     let bad: unknown;
@@ -1456,7 +1605,7 @@ export class CryptoEngine {
     const backup: [string, unknown][] = room?.record?.verified ? [[backupQueueKey(room.key), room.key]] : [];
     const primary: [string, unknown][] = room?.record ? [[room.key, room.record]] : [];
     const cover: [string, unknown][] = room?.cover ? [[backupCoverKey(room.cover.sender_key, room.sessionId), room.cover]] : [];
-    await this.store.write([...pin, ...writes, ...primary, ...cover, ...backup]);
+    await this.store.write([...writes, ...primary, ...cover, ...backup]);
     if (backup.length > 0) this.backupSoon();
     if (bad !== undefined) throw bad;
     return room ? { sessionId: room.sessionId, preKey } : undefined;

@@ -23,7 +23,7 @@ type IdentityClaims struct {
 	Name              string `json:"name"`
 	PreferredUsername string `json:"preferred_username"`
 	Role              string `json:"role,omitempty"`
-	// ExportOnly is KyIdentity's export_only claim, issued while an org is deletion_scheduled.
+	// ExportOnly is KyIdentity's export_only claim: the person may only take their data out.
 	ExportOnly bool   `json:"-"`
 	Provider   string `json:"provider"` // "kyidentity"
 	// AuthenticatedAt is the signed auth_time, or zero when absent or implausible. The IdP

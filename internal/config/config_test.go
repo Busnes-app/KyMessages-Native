@@ -305,6 +305,39 @@ func TestRTCConfigFromEnv(t *testing.T) {
 	}
 }
 
+// "none" is an empty list, and so is no setting at all in multi mode: a hosted install asks no
+// STUN server it did not name. A single-tenant one keeps its default.
+func TestSTUNServers(t *testing.T) {
+	for _, c := range []struct{ mode, set, want string }{
+		{"single", "", "[stun:stun.l.google.com:19302]"},
+		{"single", "none", "[]"},
+		{"multi", "", "[]"},
+		{"multi", "stun:stun.example.com:3478", "[stun:stun.example.com:3478]"},
+	} {
+		t.Run(c.mode+" "+c.set, func(t *testing.T) {
+			t.Setenv("KY_DATA_DIR", t.TempDir())
+			t.Setenv("KY_TENANCY_MODE", c.mode)
+			if c.mode == "multi" {
+				t.Setenv("KY_DB_DRIVER", "postgres")
+				t.Setenv("KY_DB_DSN", "postgres://unused/stun")
+				t.Setenv("KY_STAFF_ORG_ID", "00000000-0000-4000-8000-000000000001")
+				t.Setenv("KY_SESSION_SECRET", "stun-test-session-secret-0123456789")
+				t.Setenv("KY_ENCRYPTION_KEY", strings.Repeat("ab", 32))
+				t.Setenv("KY_PUSH_ENABLED", "false")
+				t.Setenv("KY_CELLS", "us-east-2")
+			}
+			t.Setenv("KY_STUN_URLS", c.set)
+			cfg, err := config.LoadForMaintenance()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := fmt.Sprint(cfg.RTC.STUNURLs); got != c.want {
+				t.Fatalf("STUN servers %s, want %s", got, c.want)
+			}
+		})
+	}
+}
+
 func TestLiveKitSecretMinimumLength(t *testing.T) {
 	t.Setenv("KY_DATA_DIR", t.TempDir())
 	t.Setenv("KY_LIVEKIT_URL", "wss://sfu.example.com")

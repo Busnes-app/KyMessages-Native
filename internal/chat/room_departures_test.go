@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -335,13 +336,18 @@ func TestBusyRoomHoldsUpNoOtherDeparture(t *testing.T) {
 	m := NewCallManager(removing, NewHub(&captureBus{}), nil, nil)
 	m.EnableRoomRouting()
 	var expire func()
+	var wg sync.WaitGroup
+	var again atomic.Bool // a departure the database failed gets another grace, which ends at once
 	m.routing.afterFunc = func(_ time.Duration, f func()) *time.Timer {
-		expire = f
+		if again.Load() {
+			wg.Go(f)
+		} else {
+			expire = f
+		}
 		timer := time.NewTimer(time.Hour)
 		t.Cleanup(func() { timer.Stop() })
 		return timer
 	}
-	var wg sync.WaitGroup
 	lose := func(room, user, hash string) func() {
 		m.HandleRoomDisconnect(user, room, hash)
 		return expire
@@ -396,6 +402,7 @@ func TestBusyRoomHoldsUpNoOtherDeparture(t *testing.T) {
 	}
 	until("the busy room's graces did not end", func() bool { return graces() == last })
 	time.Sleep(50 * time.Millisecond) // for its departures to find the room busy
+	again.Store(true)
 	wg.Go(otherEnds)
 	select {
 	case d := <-held.entered:
@@ -405,6 +412,7 @@ func TestBusyRoomHoldsUpNoOtherDeparture(t *testing.T) {
 	case <-time.After(20 * time.Second):
 		t.Fatal("a busy room held up another room's departure")
 	}
+	again.Store(false)
 	held.release <- struct{}{}
 	until("the other room's call went on", func() bool { return m.GetState(other.ID) == nil })
 

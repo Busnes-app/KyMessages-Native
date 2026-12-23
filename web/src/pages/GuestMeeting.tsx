@@ -24,7 +24,7 @@ import {
 import { holdPage, releasePage } from '../chat/leaveGuard';
 import { formatTime } from '../chat/state';
 import type { ChatMessage, GuestMeetInfo, WsServerEvent, WsStatus } from '../chat/types';
-import { HybridCallController, type HybridCallSnapshot } from '../rtc/hybridCall';
+import { CALL_LOST, HybridCallController, type HybridCallSnapshot } from '../rtc/hybridCall';
 import { CallStage } from '../components/chat/CallStage';
 import { CaptchaWidget } from '../components/CaptchaWidget';
 
@@ -74,6 +74,7 @@ export const GuestMeeting: React.FC<GuestMeetingProps> = ({ token, appName }) =>
 
   const [callSnap, setCallSnap] = useState<HybridCallSnapshot | null>(null);
   const [callError, setCallError] = useState('');
+  const [lost, setLost] = useState({ video: false, left: false }); // the lost call: was the camera on, is the seat given back
   const [joiningCall, setJoiningCall] = useState(false);
 
   const socketRef = useRef<ChatSocket | null>(null);
@@ -367,6 +368,12 @@ export const GuestMeeting: React.FC<GuestMeetingProps> = ({ token, appName }) =>
         socket: () => socketRef.current,
         rejoin: (media) => joinGuestCall(token,media,info?.call_room_id),
         onEnded: () => { callCtrlRef.current = null; setCallSnap(null); },
+        onLost: (video) => {
+          if (callCtrlRef.current !== ctrl) return;
+          setLost({ video, left: false });
+          setCallError(CALL_LOST);
+          void handleLeaveCall().then(() => setLost({ video, left: true })); // a late leave would take the new seat
+        },
         onChange: setCallSnap,
       });
       callCtrlRef.current = ctrl;
@@ -616,6 +623,9 @@ export const GuestMeeting: React.FC<GuestMeetingProps> = ({ token, appName }) =>
       {callError && (
         <div className="dr-alert dr-alert-error" role="alert" style={{ margin: '10px 16px 0' }}>
           <span>{callError}</span>
+          {callError === CALL_LOST && (
+            <button type="button" className="btn-secondary" disabled={joiningCall || !lost.left} onClick={() => void handleJoinCall(lost.video)}>Join again</button>
+          )}
           <button
             type="button"
             className="chat-icon-btn"

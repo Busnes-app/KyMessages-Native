@@ -81,6 +81,10 @@ func (s *SQLStore) InvalidateRestoredGrants(ctx context.Context) error {
 		TenantStatusSuspended, TenantStatusActive, DefaultTenantID, TenancyStaffOrgSettingKey); err != nil {
 		return err
 	}
+	// Whether members may export is KyIdentity's current word too, never the backup's.
+	if _, err := tx.ExecContext(ctx, `UPDATE tenant_directory SET export_revision = 0`); err != nil {
+		return err
+	}
 	// Clear cached storage pool grants so pre-restore ceilings/expiry cannot be spent before
 	// a fresh KyIdentity report, while preserving pool_seq and pool_required_seq fences.
 	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE tenants

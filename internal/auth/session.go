@@ -38,6 +38,18 @@ var ErrPasswordChangeRequired = errors.New("password change required")
 // person or bot owner is store.UserPaused.
 var ErrOrgInactive = errors.New("organization is suspended or inactive")
 
+// ErrExportOnly refuses an export-only session (store.SSOSession.ExportOnly) anything but ExportRoutes.
+var ErrExportOnly = errors.New("this sign-in can only export data")
+
+// ExportRoutes are the route patterns an export-only session reaches: its own session and sign-out,
+// the key handoff, and what the browser reads for an export. None writes anything of the
+// organization's.
+var ExportRoutes = map[string]bool{
+	"/api/auth/me": true, "/api/auth/logout": true, "POST /api/auth/sso/keyring-binding": true, "/api/settings": true,
+	"GET /api/v1/users": true, "GET /api/v1/rooms": true, "GET /api/v1/rooms/{id}": true, "GET /api/v1/rooms/{id}/messages": true,
+	"GET /api/v1/attachments/{id}": true, "GET /api/v1/keys/master": true, "GET /api/v1/keys/backup": true,
+}
+
 // SignedOut reports whether an AuthenticateRequest error means no valid credential: none sent,
 // unknown, revoked or expired. Any other error is the store failing to answer, which must never
 // read as signed out (a client would drop its session over a database outage).
@@ -98,7 +110,19 @@ func (sm *SessionManager) SetOrgCheck(fn func(ctx context.Context, orgID string)
 }
 
 // orgRefusalWith is orgRefusal, answered from checks when the session's statement read the org.
-func (sm *SessionManager) orgRefusalWith(ctx context.Context, u *store.User, checks *store.RequestChecks) error {
+// An export-only session needs the org to be open for export on every request, whether it serves
+// or not: once it serves without that, the session has ended (ErrSessionExpired) and its user
+// signs in as usual.
+func (sm *SessionManager) orgRefusalWith(ctx context.Context, u *store.User, exportOnly bool, checks *store.RequestChecks) error {
+	if exportOnly {
+		if checks != nil && checks.OrgExportOpen {
+			return nil
+		}
+		if err := sm.orgRefusalWith(ctx, u, false, checks); err != nil {
+			return err
+		}
+		return store.ErrSessionExpired
+	}
 	if sm.orgActive == nil || u.OrgID == "" {
 		return nil
 	}
@@ -156,16 +180,21 @@ func (sm *SessionManager) IssueDerivedSession(ctx context.Context, w http.Respon
 
 func (sm *SessionManager) issueWebSession(ctx context.Context, w http.ResponseWriter, r *http.Request, user *store.User, authenticatedAt, parentHardExpiresAt time.Time, binding ...store.SSOSession) (*store.Session, string, error) {
 	rawToken := crypto.RandomHex(32)
-	tokenHash := crypto.SHA256Hex([]byte(rawToken))
+	if len(binding) > 0 && binding[0].ExportOnly {
+		rawToken = ExportTokenPrefix + rawToken
+	}
 	now := sm.now()
 
 	sess := &store.Session{
-		TokenHash:   tokenHash,
+		TokenHash:   SessionTokenHash(rawToken),
 		UserID:      user.ID,
 		UserAgent:   "",
 		IPAddress:   "",
 		CreatedAt:   authenticatedAt,
 		SessionKind: store.SessionKindWeb,
+	}
+	if len(binding) > 0 {
+		sess.SSOSession = binding[0]
 	}
 
 	var cookieExpires time.Time
@@ -173,6 +202,9 @@ func (sm *SessionManager) issueWebSession(ctx context.Context, w http.ResponseWr
 	if sm.hosted {
 		eff := sm.config.EffectiveForTenancy(config.TenancyConfig{Mode: config.TenancyMulti})
 		absTTL := eff.SessionTTL
+		if sess.ExportOnly {
+			absTTL = min(absTTL, config.ExportOnlySessionTTL)
+		}
 		idleTTL := eff.SessionIdleTTL
 		hardExpires := now.Add(absTTL)
 		if !parentHardExpiresAt.IsZero() {
@@ -207,9 +239,6 @@ func (sm *SessionManager) issueWebSession(ctx context.Context, w http.ResponseWr
 		cookieExpires = sess.ExpiresAt
 	}
 
-	if len(binding) > 0 {
-		sess.SSOSession = binding[0]
-	}
 	if err := sm.store.Sessions().CreateSession(ctx, sess, user.PasswordHash); err != nil {
 		return nil, "", err
 	}
@@ -293,6 +322,20 @@ func (sm *SessionManager) IssueNativeSession(ctx context.Context, r *http.Reques
 // NativeTokenPrefix marks a native app session token: Authorization: Bearer only, never a cookie.
 const NativeTokenPrefix = "kyn_"
 
+// ExportTokenPrefix marks the token of an export-only session.
+const ExportTokenPrefix = "kyx_"
+
+// SessionTokenHash is the key a session token is stored under. An export-only session's has a form
+// of its own, so a server version that does not know such sessions never finds one. It is cut to the
+// column's 64 characters, which leaves 228 bits of the hash.
+func SessionTokenHash(rawToken string) string {
+	hash := crypto.SHA256Hex([]byte(rawToken))
+	if strings.HasPrefix(rawToken, ExportTokenPrefix) {
+		return store.ExportSessionPrefix + hash[len(store.ExportSessionPrefix):]
+	}
+	return hash
+}
+
 // AgentTokenPrefix identifies native KyMessages bot bearer tokens.
 const AgentTokenPrefix = "kybot_"
 
@@ -358,7 +401,7 @@ func (sm *SessionManager) authenticate(r *http.Request) (*store.User, *store.Ses
 		return nil, nil, store.ErrNotFound
 	}
 
-	tokenHash := crypto.SHA256Hex([]byte(rawToken))
+	tokenHash := SessionTokenHash(rawToken)
 	var sess *store.Session
 	var user *store.User
 	var checks *store.RequestChecks
@@ -418,11 +461,15 @@ func (sm *SessionManager) authenticate(r *http.Request) (*store.User, *store.Ses
 
 	// The session is kept: it works again once the org is active, and a lookup error must not
 	// sign anyone out.
-	if err := sm.orgRefusalWith(r.Context(), user, checks); err != nil {
+	if err := sm.orgRefusalWith(r.Context(), user, sess.ExportOnly, checks); err != nil {
 		if errors.Is(err, ErrOrgInactive) {
 			return user, sess, err // only AuthenticateSignOut passes them on
 		}
 		return nil, nil, err
+	}
+
+	if sess.ExportOnly && !ExportRoutes[r.Pattern] {
+		return nil, nil, ErrExportOnly
 	}
 
 	// A restricted session never authorizes product operations or private settings.
@@ -598,7 +645,7 @@ func (sm *SessionManager) RevokeSession(ctx context.Context, w http.ResponseWrit
 		tokens = append(tokens, cookie.Value)
 	}
 	for _, raw := range tokens {
-		if err := sm.store.Sessions().RevokeSessionToken(ctx, crypto.SHA256Hex([]byte(raw))); err != nil {
+		if err := sm.store.Sessions().RevokeSessionToken(ctx, SessionTokenHash(raw)); err != nil {
 			return err
 		}
 	}

@@ -2,6 +2,8 @@
 // cannot read encrypted rooms, so each browser keeps an index of the messages it has read, in
 // IndexedDB, with every entry encrypted at rest under a non-extractable AES-GCM key that never
 // leaves this database. Signing out deletes the index in every tab.
+import { OLDER, revisionKey, versionAfter, type RevisionRecord } from '../crypto/records';
+import { copyVersion, replaces, type CopyVersion } from './state';
 import type { ChatMessage } from './types';
 
 const STORE = 'messages';
@@ -20,13 +22,28 @@ interface Entry {
   created_at: number;
   // In the clear like created_at, so a stale copy can be told from a newer one without decrypting.
   edited_at: number;
+  // The version this text is, for the same reason. An entry from before versions has none: it
+  // counts as the original, so any version this device has shown since hides it.
+  n?: number;
+  h?: string;
+  proven?: boolean;
   iv: Uint8Array;
   ct: ArrayBuffer;
 }
 
 // The fields kept for a hit: enough to show it and jump to it. `files` holds decrypted file
 // names only, never their keys.
-export type SearchHit = Pick<ChatMessage, 'id' | 'room_id' | 'seq' | 'sender_id' | 'sender_name' | 'body' | 'created_at' | 'edited_at'> & { files?: string[] };
+export type SearchHit = Pick<ChatMessage, 'id' | 'room_id' | 'seq' | 'sender_id' | 'sender_name' | 'body' | 'created_at' | 'edited_at' | 'e2ee'> & {
+  files?: string[];
+  version?: RevisionRecord;
+};
+
+const replacesEntry = (e: CopyVersion, old: Entry) => replaces(e, { n: old.n ?? 0, h: old.h ?? '', proven: old.proven ?? e.proven, edited_at: old.edited_at ?? 0 });
+
+/** Whether this device has shown a newer version of the message than the text h was indexed from. */
+export function outdated(h: SearchHit, shown: Map<string, RevisionRecord>): boolean {
+  return !versionAfter(shown.get(revisionKey(h)), h.version ?? { n: 0, h: '' }, false).show;
+}
 
 const dbName = (userId: string) => PREFIX + userId;
 
@@ -126,7 +143,7 @@ export class SearchIndex {
 
   private async write(messages: ChatMessage[]): Promise<void> {
     this.live();
-    const keep: Entry[] = [];
+    const keep: { version: CopyVersion; entry: Entry }[] = [];
     // A deletion always drops the copy; other unindexable states only drop a copy no newer than them.
     const drop: { id: string; edited_at?: number }[] = [];
     for (const m of messages) {
@@ -136,25 +153,28 @@ export class SearchIndex {
       // device never keeps old text it would not index now.
       const unread = m.encoding === 'e2ee_room_v1' && m.e2ee?.kind !== 'decrypted';
       const files = m.files?.map((f) => f.name) ?? [];
+      // An older version than one shown says nothing about the copy here, which may be that one.
+      if (m.e2ee?.kind === 'failed' && m.e2ee.reason === OLDER && !m.deleted_at) continue;
       if (m.deleted_at || unread || (!m.body.trim() && files.length === 0) || m.encoding === 'system_v1' || m.delivery.kind !== 'synced') {
         drop.push(m.deleted_at ? { id: m.id } : { id: m.id, edited_at: m.edited_at ?? 0 });
         continue;
       }
-      const plain: SearchHit = { id: m.id, room_id: m.room_id, seq: m.seq, sender_id: m.sender_id, sender_name: m.sender_name, body: m.body, created_at: m.created_at, edited_at: m.edited_at, ...(files.length ? { files } : {}) };
+      const plain: SearchHit = { id: m.id, room_id: m.room_id, seq: m.seq, sender_id: m.sender_id, sender_name: m.sender_name, body: m.body, created_at: m.created_at, edited_at: m.edited_at, ...(m.e2ee ? { e2ee: m.e2ee } : {}), ...(files.length ? { files } : {}) };
       const iv = crypto.getRandomValues(new Uint8Array(12));
       const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, this.key, new TextEncoder().encode(JSON.stringify(plain)));
-      keep.push({ id: m.id, room_id: m.room_id, created_at: m.created_at, edited_at: m.edited_at ?? 0, iv, ct });
+      const version = copyVersion(m);
+      keep.push({ version, entry: { id: m.id, room_id: m.room_id, created_at: m.created_at, ...version, iv, ct } });
     }
     if (keep.length === 0 && drop.length === 0) return;
     this.live();
     const tx = this.db.transaction(STORE, 'readwrite');
     const store = tx.objectStore(STORE);
     // Tabs share the database: never replace a copy with an older version of the message.
-    for (const e of keep) {
-      const get = store.get(e.id);
+    for (const { version, entry } of keep) {
+      const get = store.get(entry.id);
       get.onsuccess = () => {
         const old = get.result as Entry | undefined;
-        if (!old || (old.edited_at ?? 0) <= e.edited_at) store.put(e);
+        if (!old || replacesEntry(version, old)) store.put(entry);
       };
     }
     for (const d of drop) {
@@ -193,11 +213,25 @@ export class SearchIndex {
         get.onsuccess = () => {
           const e = get.result as Entry | undefined;
           // An entry from before edited_at was stored has no version to compare: drop it.
-          if (e && (e.edited_at === undefined || e.edited_at === (h.edited_at ?? 0))) store.delete(h.id);
+          if (e && (e.edited_at === undefined || (e.edited_at === (h.edited_at ?? 0) && (e.n ?? 0) === (h.version?.n ?? 0) && (e.h ?? '') === (h.version?.h ?? '')))) store.delete(h.id);
         };
       }
       await done(tx);
     });
+  }
+
+  private async open(e: Entry): Promise<SearchHit> {
+    const bytes = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: e.iv }, this.key, e.ct);
+    return { ...(JSON.parse(new TextDecoder().decode(bytes)) as SearchHit), version: { n: e.n ?? 0, h: e.h ?? '' } };
+  }
+
+  /** What is indexed of the messages this device has since shown a newer version of. */
+  async older(shown: Map<string, RevisionRecord>): Promise<SearchHit[]> {
+    this.live();
+    const store = this.db.transaction(STORE).objectStore(STORE);
+    const entries = await Promise.all([...shown.keys()].map((k) => req<Entry | undefined>(store.get(k.slice(k.lastIndexOf(':') + 1)))));
+    const hits = await Promise.all(entries.filter((e) => e !== undefined).map((e) => this.open(e)));
+    return hits.filter((h) => outdated(h, shown));
   }
 
   private async drop(ids: string[]): Promise<void> {
@@ -277,12 +311,7 @@ export class SearchIndex {
       }
       const last = entries[entries.length - 1];
       before = roomId ? [roomId, last.created_at, last.id] : [last.created_at, last.id];
-      const plain = await Promise.all(
-        entries.map(async (e) => {
-          const bytes = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: e.iv }, this.key, e.ct);
-          return JSON.parse(new TextDecoder().decode(bytes)) as SearchHit;
-        }),
-      );
+      const plain = await Promise.all(entries.map((e) => this.open(e)));
       for (const m of plain) {
         const text = [m.body, m.sender_name, ...(m.files ?? [])].join('\n').toLowerCase();
         if (!words.every((w) => text.includes(w))) continue;
@@ -295,6 +324,24 @@ export class SearchIndex {
       }
     }
   }
+}
+
+/**
+ * Reads the messages in stale again, whose indexed text is older than a version this device has
+ * shown, and indexes what it gets; answers whether none is left. Which ones those are has
+ * nothing to do with what is searched for, so the server learns nothing about a search.
+ */
+export async function readAgain(index: SearchIndex, stale: SearchHit[], shown: Map<string, RevisionRecord>, read: (h: SearchHit) => Promise<ChatMessage | undefined>, signal: AbortSignal): Promise<boolean> {
+  for (const h of stale) {
+    signal.throwIfAborted();
+    try {
+      const m = await read(h);
+      await (m ? index.put([m]) : index.removeStale([h]));
+    } catch {
+      signal.throwIfAborted();
+    }
+  }
+  return (await index.older(shown)).length === 0;
 }
 
 /** The server's word on a message: still readable by this user, deleted, or edited since. */
