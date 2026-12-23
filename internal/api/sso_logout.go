@@ -104,6 +104,17 @@ func (s *Server) handleKyIdentityLogout(w http.ResponseWriter, r *http.Request) 
 		s.writeError(w, 400, "Invalid logout token")
 		return
 	}
+	switch marker, before, err := claims.Marker(); {
+	case err != nil:
+		s.writeError(w, 400, "Logout token refused")
+		return
+	case marker == sso.LogoutAgents:
+		s.endOwnerAgentTokens(w, r, claims, before)
+		return
+	case marker == sso.LogoutUnknownMarker: // never a logout of the person
+		s.writeJSON(w, 200, map[string]bool{"logged_out": false})
+		return
+	}
 	if claims.Reason == sso.LogoutOrgNotActive {
 		// Nobody signed out: the sessions stay, refused while the org is not active, or while the
 		// person is store.UserPaused (the only sign in single mode, which has no org). A delivery
