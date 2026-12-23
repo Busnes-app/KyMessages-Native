@@ -168,11 +168,13 @@ func (sm *SessionManager) IssueDerivedSession(ctx context.Context, w http.Respon
 
 func (sm *SessionManager) issueWebSession(ctx context.Context, w http.ResponseWriter, r *http.Request, user *store.User, authenticatedAt, parentHardExpiresAt time.Time, binding ...store.SSOSession) (*store.Session, string, error) {
 	rawToken := crypto.RandomHex(32)
-	tokenHash := crypto.SHA256Hex([]byte(rawToken))
+	if len(binding) > 0 && binding[0].ExportOnly {
+		rawToken = ExportTokenPrefix + rawToken
+	}
 	now := sm.now()
 
 	sess := &store.Session{
-		TokenHash:   tokenHash,
+		TokenHash:   SessionTokenHash(rawToken),
 		UserID:      user.ID,
 		UserAgent:   "",
 		IPAddress:   "",
@@ -308,6 +310,20 @@ func (sm *SessionManager) IssueNativeSession(ctx context.Context, r *http.Reques
 // NativeTokenPrefix marks a native app session token: Authorization: Bearer only, never a cookie.
 const NativeTokenPrefix = "kyn_"
 
+// ExportTokenPrefix marks the token of an export-only session.
+const ExportTokenPrefix = "kyx_"
+
+// SessionTokenHash is the key a session token is stored under. An export-only session's has a form
+// of its own, so a server version that does not know such sessions never finds one. It is cut to the
+// column's 64 characters, which leaves 228 bits of the hash.
+func SessionTokenHash(rawToken string) string {
+	hash := crypto.SHA256Hex([]byte(rawToken))
+	if strings.HasPrefix(rawToken, ExportTokenPrefix) {
+		return store.ExportSessionPrefix + hash[len(store.ExportSessionPrefix):]
+	}
+	return hash
+}
+
 // AgentTokenPrefix identifies native KyMessages bot bearer tokens.
 const AgentTokenPrefix = "kybot_"
 
@@ -373,7 +389,7 @@ func (sm *SessionManager) authenticate(r *http.Request) (*store.User, *store.Ses
 		return nil, nil, store.ErrNotFound
 	}
 
-	tokenHash := crypto.SHA256Hex([]byte(rawToken))
+	tokenHash := SessionTokenHash(rawToken)
 	var sess *store.Session
 	var user *store.User
 	var checks *store.RequestChecks
@@ -617,7 +633,7 @@ func (sm *SessionManager) RevokeSession(ctx context.Context, w http.ResponseWrit
 		tokens = append(tokens, cookie.Value)
 	}
 	for _, raw := range tokens {
-		if err := sm.store.Sessions().RevokeSessionToken(ctx, crypto.SHA256Hex([]byte(raw))); err != nil {
+		if err := sm.store.Sessions().RevokeSessionToken(ctx, SessionTokenHash(raw)); err != nil {
 			return err
 		}
 	}

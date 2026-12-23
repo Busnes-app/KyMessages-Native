@@ -874,6 +874,9 @@ func (s *SQLStore) withGrant(ctx context.Context, userID, expectedHash string, e
 }
 
 func (s *sessionStore) CreateSession(ctx context.Context, sess *Session, expectedPasswordHash string) error {
+	if sess.ExportOnly != strings.HasPrefix(sess.TokenHash, ExportSessionPrefix) {
+		return errors.New("an export-only session needs a token hash of its own form")
+	}
 	return s.store.withGrant(ctx, sess.UserID, expectedPasswordHash, sess.ExportOnly, func(tx *sql.Tx) error {
 		if err := checkSSOFence(ctx, s.store, tx, sess.UserID, sess.SSOSession); err != nil {
 			return err
@@ -889,7 +892,7 @@ func (s *sessionStore) CreateSession(ctx context.Context, sess *Session, expecte
 		if idleSecs < 0 {
 			idleSecs = 0
 		}
-		_, err := tx.ExecContext(ctx, s.store.rebind(`INSERT INTO sessions (token_hash, user_id, user_agent, ip_address, created_at, expires_at, hard_expires_at, idle_ttl_secs, last_active_at, session_kind, sso_sid, sso_issued_at, sso_generation, sso_issuer, export_only) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`), sess.TokenHash, sess.UserID, sess.UserAgent, sess.IPAddress, sess.CreatedAt, sess.ExpiresAt, hardExpires, idleSecs, lastActive, sess.SessionKind, sess.SID, sess.IssuedAt, sess.Generation, sess.Issuer, boolToInt(sess.ExportOnly))
+		_, err := tx.ExecContext(ctx, s.store.rebind(`INSERT INTO sessions (token_hash, user_id, user_agent, ip_address, created_at, expires_at, hard_expires_at, idle_ttl_secs, last_active_at, session_kind, sso_sid, sso_issued_at, sso_generation, sso_issuer) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`), sess.TokenHash, sess.UserID, sess.UserAgent, sess.IPAddress, sess.CreatedAt, sess.ExpiresAt, hardExpires, idleSecs, lastActive, sess.SessionKind, sess.SID, sess.IssuedAt, sess.Generation, sess.Issuer)
 		return err
 	})
 }
@@ -1002,7 +1005,7 @@ LEFT JOIN tenant_pending_revocations p ON p.tenant_id = t.id`
 	q := s.store.rebind(`
 SELECT s.token_hash, s.user_id, s.user_agent, s.ip_address, s.created_at, s.expires_at,
        s.hard_expires_at, s.idle_ttl_secs, s.last_active_at, s.session_kind,
-       s.sso_sid, s.sso_issued_at, s.sso_generation, s.sso_issuer, s.keyring_expected, s.export_only,
+       s.sso_sid, s.sso_issued_at, s.sso_generation, s.sso_issuer, s.keyring_expected,
        u.id, u.username, u.email, u.display_name, u.password_hash,
        u.role, u.status, u.sso_provider, u.sso_subject, u.org_id,
        u.totp_secret_enc, u.totp_enabled, u.recovery_codes_hash,
@@ -1015,13 +1018,12 @@ WHERE s.token_hash = ?
 	var sess Session
 	var hardExpires, lastActive sql.NullTime
 	var idleSecs int64
-	var exportOnly int
 	var user User
 	var lastLogin sql.NullTime
 	dest := []any{
 		&sess.TokenHash, &sess.UserID, &sess.UserAgent, &sess.IPAddress,
 		&sess.CreatedAt, &sess.ExpiresAt, &hardExpires, &idleSecs, &lastActive, &sess.SessionKind,
-		&sess.SID, &sess.IssuedAt, &sess.Generation, &sess.Issuer, &sess.KeyringState, &exportOnly,
+		&sess.SID, &sess.IssuedAt, &sess.Generation, &sess.Issuer, &sess.KeyringState,
 		&user.ID, &user.Username, &user.Email, &user.DisplayName, &user.PasswordHash,
 		&user.Role, &user.Status, &user.SSOProvider, &user.SSOSubject, &user.OrgID,
 		&user.TOTPSecretEnc, &user.TOTPEnabled, &user.RecoveryCodesHash,
@@ -1056,7 +1058,7 @@ WHERE s.token_hash = ?
 		}
 		return nil, nil, nil, err
 	}
-	sess.ExportOnly = exportOnly != 0
+	sess.ExportOnly = strings.HasPrefix(sess.TokenHash, ExportSessionPrefix)
 	if checks != nil {
 		checks.InstallerConfigSet = installerSet != 0
 		if checks.OrgServing != nil {
@@ -1181,19 +1183,18 @@ WHERE s.token_hash IN (` + placeholders + `)
 
 func (s *sessionStore) getSession(ctx context.Context, tokenHash string, allowRetry bool) (*Session, error) {
 	q := s.store.rebind(`
-SELECT token_hash, user_id, user_agent, ip_address, created_at, expires_at, hard_expires_at, idle_ttl_secs, last_active_at, session_kind, sso_sid, sso_issued_at, sso_generation, sso_issuer, keyring_expected, export_only
+SELECT token_hash, user_id, user_agent, ip_address, created_at, expires_at, hard_expires_at, idle_ttl_secs, last_active_at, session_kind, sso_sid, sso_issued_at, sso_generation, sso_issuer, keyring_expected
 FROM sessions WHERE token_hash = ?
 `)
 	var sess Session
 	var hardExpires, lastActive sql.NullTime
 	var idleSecs int64
-	var exportOnly int
 	err := s.store.db.QueryRowContext(ctx, q, tokenHash).Scan(
 		&sess.TokenHash, &sess.UserID, &sess.UserAgent, &sess.IPAddress,
 		&sess.CreatedAt, &sess.ExpiresAt, &hardExpires, &idleSecs, &lastActive, &sess.SessionKind,
-		&sess.SID, &sess.IssuedAt, &sess.Generation, &sess.Issuer, &sess.KeyringState, &exportOnly,
+		&sess.SID, &sess.IssuedAt, &sess.Generation, &sess.Issuer, &sess.KeyringState,
 	)
-	sess.ExportOnly = exportOnly != 0
+	sess.ExportOnly = strings.HasPrefix(sess.TokenHash, ExportSessionPrefix)
 	now := s.store.now()
 	if err != nil {
 		if errorsIs(err, sql.ErrNoRows) {
