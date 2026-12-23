@@ -42,8 +42,9 @@ export function searchSignature(m: ChatMessage): string {
  * Which of two copies of one message to keep: a deletion always wins, and a copy older than the
  * one held (an earlier edit, a stale page or response) never replaces it. The server orders a
  * message's edits strictly (edited_at), so equal times are the same version. What the versions say
- * of themselves goes first (versionAfter): a refused or an older one never replaces what is
- * shown. Nor does a copy under another sender, or one that is no longer encrypted.
+ * of themselves goes first: a proven copy (its sender checked, or this user's own backup) always
+ * stands before an unproven one, and else versionAfter decides; a refused one never replaces what
+ * is shown. Nor does a copy under another sender, or one that is no longer encrypted.
  */
 function keep(held: ChatMessage, incoming: ChatMessage): ChatMessage {
   if (held.deleted_at && !incoming.deleted_at) return held;
@@ -51,6 +52,8 @@ function keep(held: ChatMessage, incoming: ChatMessage): ChatMessage {
   if (!incoming.deleted_at && held.e2ee?.kind === 'decrypted') {
     if (incoming.encoding !== held.encoding || (incoming.e2ee?.kind === 'failed' && incoming.e2ee.reason === OLDER)) return held;
     if (incoming.e2ee?.kind === 'decrypted') {
+      const proven = held.e2ee.trust !== 'unverified';
+      if (proven !== (incoming.e2ee.trust !== 'unverified')) return proven ? held : incoming;
       const [a, b] = [held, incoming].map((m) => ({ n: m.revision ?? 0, h: m.revisionHash ?? '' }));
       if (a.n !== b.n || a.h !== b.h) return versionAfter(a, b, true).show ? incoming : held;
     }

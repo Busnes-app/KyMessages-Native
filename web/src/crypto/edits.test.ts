@@ -5,7 +5,7 @@ import { CryptoEngine, type RoomInner } from './engine';
 import { FakeKeyServer } from './fakeKeyServer';
 import { loadCryptoSync } from './index';
 import { messageFiles } from './attachments';
-import { OLDER, versionAfter, versionOf, type RevisionRecord } from './records';
+import { OLDER, REPLAY, versionAfter, versionOf, type RevisionRecord } from './records';
 import { loadPQCFrom } from '../pqc/index';
 import { deleteCryptoStores, openCryptoStore } from './store';
 
@@ -185,6 +185,24 @@ describe('versions of an edited message', () => {
     const during = (newer: string) => async () => (await read(bob, newer)) !== OLDER;
     expect(await bob.decrypt(at(v0), undefined, during(v1))).toEqual({ state: 'failed', reason: OLDER });
     expect(await bob.decrypt(at(v1), undefined, during(v2))).toEqual({ state: 'failed', reason: OLDER });
+  });
+
+  it('takes the index only for a version it shows, and for one message', async () => {
+    const [t2, v1] = [await seal(alice, { type: 'text', body: 't2' }), await edit(alice, 'v1', 1)];
+    await bob.receive();
+    const as = (id: string, e = bob, whole?: () => Promise<boolean>) => e.decrypt({ ...at(t2), id }, undefined, whole);
+    expect(await read(bob, v1)).toBe('v1');
+    expect(await read(bob, t2)).toBe(OLDER);
+    expect(await as('m3', bob, async () => false)).toEqual({ state: 'failed', reason: 'This message is damaged.' });
+    // Another tab opens it as another message while this one is still checking: one of them has it.
+    const tab = await open('u_bob');
+    expect(await as('m4', bob, async () => (await as('m2', tab)).state === 'decrypted')).toEqual({ state: 'failed', reason: REPLAY });
+    expect([(await as('m2')).state, await as('m4', tab)]).toEqual(['decrypted', { state: 'failed', reason: REPLAY }]);
+    // Both at once.
+    const t5 = await seal(alice, { type: 'text', body: 't5' });
+    const both = await Promise.all([bob, tab].map((e, i) => e.decrypt({ ...at(t5), id: `m${5 + i}` })));
+    expect(both.filter((r) => r.state === 'decrypted')).toHaveLength(1);
+    expect(both.filter((r) => r.state === 'failed' && r.reason === REPLAY)).toHaveLength(1);
   });
 
   it('counts only its own room\'s and sender\'s versions of a message', async () => {

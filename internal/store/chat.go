@@ -2011,7 +2011,12 @@ func (c *chatStore) EditMessage(ctx context.Context, tenantID, roomID, messageID
 		args...,
 	).Scan(&m.OriginalBody, &editedAt)
 	if errorsIs(err, sql.ErrNoRows) && expected != nil {
-		return nil, ErrMessageChanged
+		// Edited meanwhile, or deleted: only a message still there can be another version.
+		err = tx.QueryRowContext(ctx, c.store.rebind(`SELECT id FROM messages WHERE tenant_id = ? AND room_id = ? AND id = ? AND deleted_at IS NULL`),
+			tenantID, roomID, messageID).Scan(new(string))
+		if err == nil {
+			return nil, ErrMessageChanged
+		}
 	}
 	if errorsIs(err, sql.ErrNoRows) {
 		return nil, ErrNotFound

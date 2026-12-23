@@ -794,7 +794,9 @@ class Bot:
                 return {**base, "error": "damaged"}, []
             if inner.get("type") == "edit" and orig and orig["kind"] == "e5" and orig["files"]:
                 # An E5 edit seals no file keys: they are in the message's first envelope, which
-                # must be this sender's message with the ref and file count the edit names.
+                # must be this sender's message with the ref and file count the edit names. The server
+                # sent it along: one missing or not fitting costs the files, but the edit, its
+                # sender's own, counts all the same, so no older version is shown after it.
                 first, _, err = self._inner(m, m.get("original_body") or "null")
                 if err or first.get("type") == "edit" or first.get("ref") != orig.get("ref") or not isinstance(first.get("files"), list) or len(first["files"]) != orig["files"]:
                     files, missing = None, {"error": "this message's files are not available"}
@@ -803,7 +805,7 @@ class Bot:
             if files is not None and not isinstance(files, list):
                 return {**base, "error": "damaged"}, []
             descs = [f for f in files or [] if isinstance(f, dict) and isinstance(f.get("attachment_id"), str)]
-            if self.st["seen"].setdefault(slot, m.get("id")) != m.get("id"):
+            if self.st["seen"].get(slot, m.get("id")) != m.get("id"):
                 return {**base, "error": "a replay of another message"}, []
             # Room keys come only from trusted devices here, so every version is proven.
             ct = json.loads(m["body"])["ciphertext"]
@@ -815,7 +817,9 @@ class Bot:
             if descs:
                 out["files"] = [{"attachment_id": f["attachment_id"], "name": f.get("name"), "mime_type": f.get("mime_type"),
                                  "size": f.get("size"), "available": f["attachment_id"] in named} for f in descs]
-            if kept:  # last: a damaged version counts for nothing
+            # Last, and together: a damaged or refused version counts for nothing and takes no index.
+            self.st["seen"][slot] = m.get("id")
+            if kept:
                 self.st["revisions"][version] = kept
             return out, descs
         except (KeyError, ValueError, TypeError, AttributeError, RecursionError):  # RecursionError: deeply nested JSON

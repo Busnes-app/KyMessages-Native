@@ -6,7 +6,7 @@ import { onReauthRequired } from '../api';
 import { CryptoEngine, EARLY, NotVerified, type Opened, type RoomInner, type SealedMessage } from '../crypto/engine';
 import { FakeKeyServer, TENANT } from '../crypto/fakeKeyServer';
 import { pqc } from '../pqc/index';
-import { isTransient, OLDER } from '../crypto/records';
+import { isTransient, OLDER, REPLAY } from '../crypto/records';
 import { httpFake, type Block } from './httpFake';
 import { openCryptoStore } from '../crypto/store';
 import { parseMessage } from './types';
@@ -597,6 +597,37 @@ describe('the signed-in device', () => {
     decrypt.mockReset();
     opens(() => decrypted({ room_id: 'r1', type: 'attachment', body: '', ref: 'ref-m1-000001', files: [{ ...desc('att_a'), chunk_size: 1 }] }));
     expect((await openMessage(m)).e2ee).toEqual({ kind: 'failed', reason: 'This message is damaged.' });
+  });
+
+  interface Envelope { type: RoomInner['type']; ref?: string; files?: number; message?: string; revision?: number; original?: unknown }
+  interface OpenStep { message: string; envelope: string; first?: string | null; result: string; files?: string }
+  const vectors = JSON.parse(readFileSync('../agent-skill/tests/edit_versions.json', 'utf8')) as { opens: { name: string; envelopes: Record<string, Envelope>; steps: OpenStep[] }[] };
+  it.each(vectors.opens)('follows the shared vectors: $name', async ({ envelopes, steps }) => {
+    const server = new FakeKeyServer();
+    vi.stubGlobal('fetch', vi.fn(httpFake(server, 'u_alice')));
+    await startE2EE('u_alice');
+    await (await prepareIdentity()).commit();
+    server.join('r1', 'u_alice');
+    const row = (name: string) => `att_${name.replaceAll(' ', '_')}`;
+    const file = (name: string) => ({
+      attachment_id: row(name), v: 1, alg: 'A256GCM-STREAM', key: 'A'.repeat(43), nonce_prefix: 'A'.repeat(10),
+      chunk_size: 65536, sha256: 'a'.repeat(64), ciphertext_size: 26, size: 10, name, mime_type: 'text/plain',
+    });
+    const sealed: Record<string, string> = {};
+    for (const [body, v] of Object.entries(envelopes)) {
+      sealed[body] = await sealRoomMessage('r1', { type: v.type, body, ref: v.ref, message_id: v.message, revision: v.revision, original: v.original,
+        files: v.type === 'edit' ? undefined : Array.from({ length: v.files ?? 0 }, () => file(body)) } as Parameters<typeof sealRoomMessage>[1]);
+    }
+    for (const s of steps) {
+      const m = await openMessage(parseMessage({
+        id: s.message, room_id: 'r1', sender_id: 'u_alice', encoding: 'e2ee_room_v1', body: sealed[s.envelope],
+        ...(s.first ? { original_body: sealed[s.first] } : {}), attachments: Object.keys(envelopes).map((n) => ({ id: row(n), room_id: 'r1', filename: 'encrypted.bin' })),
+      }));
+      const read = m.e2ee?.kind === 'decrypted' ? { result: 'shown', files: m.files?.length ? 'available' : m.filesState ? 'not available' : undefined }
+        : { result: m.e2ee?.kind === 'failed' && m.e2ee.reason === OLDER ? 'older' : m.e2ee?.kind === 'failed' && m.e2ee.reason === REPLAY ? 'replay' : m.e2ee, files: undefined };
+      expect({ step: s, ...read }).toEqual({ step: s, result: s.result, files: s.files });
+      if (read.result === 'shown') expect(m.body).toBe(s.envelope);
+    }
   });
 
   it('never opens (or claims) a kept original for a legacy, file-less or older edit', async () => {

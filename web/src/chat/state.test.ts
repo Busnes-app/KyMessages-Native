@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { applyReactionDelta, forgetDeleted, isGroupedWithPrevious, mergeMessageBatch, rememberDeleted, replaceMessageHistory, resolvePending, searchSignature, sortRooms, upsertMessage } from './state';
 import { OLDER } from '../crypto/records';
@@ -229,6 +230,18 @@ describe('encrypted files', () => {
     for (const m of [...both(a, b), ...both(b, a), ...both({ ...a, edited_at: 30 }, b), ...both(b, { ...a, edited_at: 30 })]) expect(m.body).toBe('b');
     // Not readable yet says nothing about the version: the newer time goes on.
     for (const m of both(v2, { ...v2, body: '', revision: undefined, edited_at: 30, e2ee: { kind: 'waiting', gen: 0 } })) expect(m.e2ee?.kind).toBe('waiting');
+  });
+
+  interface Copy { revision: number; hash: string; proven: boolean }
+  const vectors = JSON.parse(readFileSync('../agent-skill/tests/edit_versions.json', 'utf8')) as { list: { name: string; held: Copy; incoming: Copy; stays: string }[] };
+  it.each(vectors.list)('follows the shared vectors: $name', ({ held, incoming, stays }) => {
+    const copy = (body: string, c: Copy, trust: 'backup' | undefined, edited_at: number): ChatMessage =>
+      ({ ...base, body, edited_at, revision: c.revision || undefined, revisionHash: c.hash || undefined, e2ee: { kind: 'decrypted', trust: c.proven ? trust : 'unverified' } });
+    // The user's own backup proves a copy as a checked sender does; the server's times decide nothing.
+    for (const trust of [undefined, 'backup'] as const) for (const [a, b] of [[10, 20], [20, 10]]) {
+      const [x, y] = [copy('held', held, trust, a), copy('incoming', incoming, trust, b)];
+      expect([upsertMessage([x], y)[0].body, mergeMessageBatch([x], [y])[0].body]).toEqual([stays, stays]);
+    }
   });
 
   it('never gives a known message to another sender', () => {

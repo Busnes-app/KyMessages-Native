@@ -730,6 +730,37 @@ class Trust(unittest.TestCase):
                     show, kept = kybot.version_after(kept, s.get("revision", 0), s["hash"], s["proven"]) if s.get("complete", True) else (False, kept)
                     self.assertEqual((show, kept and {"revision": kept[0], "hash": kept[1]}), (s["shown"], s["kept"]))
 
+        self.env.vouch("u_alice", "bot_helper", self.bot)
+        self.alice.send("r1", "a session")
+        self.bot.sync()
+        reads = {kybot.OLDER: "older", "a replay of another message": "replay"}
+        for seq in table["opens"]:
+            with self.subTest(seq["name"]):
+                self.bot.st["seen"].clear()
+                self.bot.st["revisions"].clear()
+                att = lambda name: {"attachment_id": f"att_{name}", "name": name}
+                sealed = {}
+                for name, v in seq["envelopes"].items():
+                    inner = {"room_id": "r1", "body": name, **{k: v[k] for k in ("type", "ref", "revision", "original") if k in v}}
+                    inner.update({"message_id": v["message"]} if v["type"] == "edit" else {"files": [att(name)] * v["files"]})
+                    sealed[name] = self.post_inner(self.alice, inner)["body"]
+                for s in seq["steps"]:
+                    m = {"id": s["message"], "room_id": "r1", "sender_id": "u_alice", "encoding": "e2ee_room_v1", "body": sealed[s["envelope"]],
+                         "original_body": sealed[s["first"]] if s.get("first") else "", "attachments": [{"id": f"att_{n}"} for n in sealed]}
+                    got = self.bot.open(m)
+                    if "body" in got:
+                        self.assertEqual(got["body"], s["envelope"])
+                    files = "available" if got.get("files") else "not available" if "body" in got and "error" in got else None
+                    self.assertEqual(("shown" if "body" in got else reads.get(got["error"], got["error"]), files), (s["result"], s.get("files")), s)
+
+    def test_a_damaged_version_takes_no_index(self):
+        self.env.vouch("u_alice", "bot_helper", self.bot)
+        sent = dict(self.alice.send("r1", "once"))
+        self.bot.sync()
+        self.assertEqual(self.bot.open({**sent, "id": "m_other", "attachments": 5})["error"], "damaged")
+        self.assertEqual(self.bot.open(sent)["body"], "once")
+        self.assertEqual(self.bot.open({**sent, "id": "m_other"})["error"], "a replay of another message")
+
     def test_a_failed_delivery_is_sent_again(self):
         self.env.vouch("u_alice", "bot_helper", self.bot)
         self.env.server.fail_to_device = 1

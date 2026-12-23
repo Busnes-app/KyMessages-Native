@@ -21,6 +21,8 @@ export interface InboundRecord {
 // entry, and can neither displace the real sender's key nor claim its message indexes.
 export const inboundKey = (senderKey: string, sessionId: string) => `in:${senderKey}:${sessionId}`;
 export const seenKey = (senderKey: string, sessionId: string, index: number) => `seen:${senderKey}:${sessionId}:${index}`;
+/** Its message index was already another message's (spec §4). */
+export const REPLAY = 'This message is a replay of another message.';
 /** A version older than one this device has shown (spec §4). */
 export const OLDER = 'This is an older version of this message.';
 /** The newest version of an edited message this device has shown (spec §4): per room and sender,

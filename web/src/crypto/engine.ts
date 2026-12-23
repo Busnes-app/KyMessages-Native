@@ -17,7 +17,7 @@ import { Account, GroupSession, InboundGroupSession, Session, verifyEd25519 } fr
 import { Identity, Rollback, signableCount, validBotList, type BotDeviceList, type TrustedMaster, type IdentityChange, type IdentityServer, type IdentityStatus, type KeyringWrapSecrets, type MasterKeyRecord, type PairingJoin, type PairingOffer } from './identity';
 import { names } from '../brand';
 import { pqc, type BotDevice, type CallKeyRef, type Hybrid, type RoomKeyRef } from '../pqc/index';
-import { backupCoverKey, backupQueueKey, IdentityMoved, inboundKey, isObj, isStr, isTransient, OLDER, parseJSON, revisionKey, seenKey, Transient, versionAfter, versionOf, type InboundRecord, type RevisionRecord } from './records';
+import { backupCoverKey, backupQueueKey, IdentityMoved, inboundKey, isObj, isStr, isTransient, OLDER, parseJSON, REPLAY, revisionKey, seenKey, Transient, versionAfter, versionOf, type InboundRecord, type RevisionRecord } from './records';
 import type { CryptoStore } from './store';
 import { UnsentMessages, type UnsentMessage } from './unsent';
 
@@ -1436,31 +1436,29 @@ export class CryptoEngine {
     if (inner.type === 'edit' && inner.message_id !== m.id) return { state: 'failed', reason: 'This edit belongs to another message.' };
     const refused = expect?.(inner);
     if (refused) return { state: 'failed', reason: refused };
-    const owner = await this.store.putIfAbsent(seenKey(env.sender_key, env.session_id, index), m.id);
-    if (owner !== m.id) return { state: 'failed', reason: 'This message is a replay of another message.' };
+    const seen = seenKey(env.sender_key, env.session_id, index);
     const version = await versionOf(inner.revision ?? 0, env.ciphertext);
-    const proven = via.verified === true || via.from_backup === true;
-    if (!expect) {
-      if (!versionAfter(await this.store.get<RevisionRecord>(revisionKey(m)), version, proven).show) return { state: 'failed', reason: OLDER };
+    if (expect) {
+      if ((await this.store.putIfAbsent(seen, m.id)) !== m.id) return { state: 'failed', reason: REPLAY };
+    } else {
+      // Only a version that is shown takes the index and counts, both in one step: a refused or
+      // damaged one leaves the index to the message it belongs to. So look first, then decide again.
+      const proven = via.verified === true || via.from_backup === true;
+      const refusal = (owner: unknown, kept: unknown) => (owner !== undefined && owner !== m.id ? REPLAY
+        : versionAfter(kept as RevisionRecord | undefined, version, proven).show ? undefined : OLDER);
+      const early = refusal(await this.store.get(seen), await this.store.get(revisionKey(m)));
+      if (early) return { state: 'failed', reason: early };
       if (whole && !(await whole(inner))) return { state: 'failed', reason: 'This message is damaged.' };
-      if (!(await this.shown(m, version, proven))) return { state: 'failed', reason: OLDER };
+      let late: string | undefined;
+      await this.store.transact([seen, revisionKey(m)], ([owner, current]) => {
+        late = refusal(owner, current);
+        if (late) return [];
+        const { kept } = versionAfter(current as RevisionRecord | undefined, version, proven);
+        return [[seen, m.id], ...(kept && kept !== current ? [[revisionKey(m), kept] as [string, unknown]] : [])];
+      });
+      if (late) return { state: 'failed', reason: late };
     }
     return { state: 'decrypted', inner, authenticated: via.verified === true && !via.from_backup, restored: via.from_backup === true, version };
-  }
-
-  /**
-   * Whether this version of a message may be shown: none newer was. One from a sender this device
-   * checked (or its own key backup) is then the newest seen; an unproven one never counts as that.
-   */
-  private async shown(m: Omit<SealedMessage, 'body'>, v: RevisionRecord, proven: boolean): Promise<boolean> {
-    if (v.n === 0) return versionAfter(await this.store.get<RevisionRecord>(revisionKey(m)), v, proven).show;
-    let show = false;
-    await this.store.update<RevisionRecord>(revisionKey(m), (cur) => {
-      const r = versionAfter(cur, v, proven);
-      show = r.show;
-      return r.kept;
-    });
-    return show;
   }
 
   /** Whether a version of the message was shown that an unencrypted copy cannot replace. */

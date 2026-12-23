@@ -23,6 +23,8 @@ export interface CryptoStore {
    * next must be synchronous.
    */
   update<T>(key: string, next: (current: T | undefined) => T | undefined): Promise<T | undefined>;
+  /** Reads keys and writes what next(their values) returns, in one transaction; next must be synchronous. */
+  transact(keys: string[], next: (current: unknown[]) => [string, unknown][]): Promise<void>;
   /** The 32-byte key vodozemac encrypts pickles under. */
   pickleKey(): Promise<Uint8Array>;
   close(): void;
@@ -112,6 +114,14 @@ class IdbCryptoStore implements CryptoStore {
     if (value !== current && value !== undefined) store.put(value, key);
     await done(tx);
     return value ?? current;
+  }
+
+  async transact(keys: string[], next: (current: unknown[]) => [string, unknown][]): Promise<void> {
+    const tx = this.db.transaction(KV, 'readwrite');
+    const store = tx.objectStore(KV);
+    const current = await Promise.all(keys.map((k) => req<unknown>(store.get(k))));
+    for (const [k, v] of next(current)) store.put(v, k);
+    await done(tx);
   }
 
   pickleKey(): Promise<Uint8Array> {

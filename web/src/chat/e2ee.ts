@@ -1002,6 +1002,9 @@ export async function openMessage(m: ChatMessage): Promise<ChatMessage> {
   try {
     let files: MessageFiles | undefined;
     const r = await e.decrypt({ id: m.id, room_id: m.room_id, sender_id: m.sender_id, body: m.envelope }, undefined, async (inner) => {
+      // The edit is its sender's own; the first envelope is what the server sent along. One that is
+      // missing or does not fit leaves the files "not available" but the edit counts all the same,
+      // so an older version is not shown after it (spec §4).
       const original = needsOriginal(inner) && m.original ? await openOriginal(e, m, m.original, expectOriginal(inner)) : undefined;
       files = messageFiles(inner, original, m.attachments, gen);
       return files !== undefined;
