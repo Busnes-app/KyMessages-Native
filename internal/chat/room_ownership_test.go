@@ -63,11 +63,11 @@ func newOwnershipFixture(t *testing.T, n int) *ownershipFixture {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	f := &ownershipFixture{st: st, quote: "?"}
-	driver := "sqlite"
+	driver, dsn := "sqlite", cfg.DSN+"?_pragma=busy_timeout(5000)" // a write of the replicas may be going on
 	if cfg.Driver == "postgres" {
-		driver, f.quote = "pgx", "$1"
+		driver, dsn, f.quote = "pgx", cfg.DSN, "$1"
 	}
-	if f.raw, err = sql.Open(driver, cfg.DSN); err != nil {
+	if f.raw, err = sql.Open(driver, dsn); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = f.raw.Close() })
