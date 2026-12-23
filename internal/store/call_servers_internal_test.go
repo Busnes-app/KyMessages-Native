@@ -96,7 +96,7 @@ func TestCallServerSwitch(t *testing.T) {
 	f.refused(CallServerCommand{Op: "prepare", Server: "b", From: 3}, "was the active call server")
 	f.refused(CallServerCommand{Op: "prepare", Server: "b", Restarted: true, From: 3}, "was the active call server")
 	f.refused(CallServerCommand{Op: "prepare", Server: "b", Fenced: "b", From: 3}, "was the active call server")
-	f.refused(CallServerCommand{Op: "prepare", Server: "a", Fenced: "a", From: 3}, "use -restarted")
+	f.refused(CallServerCommand{Op: "prepare", Server: "a", Fenced: "a", From: 3}, "use --restarted")
 	f.run(prepareB, true)
 	f.run(prepareB, false)
 	f.run(CallServerCommand{Op: "prepare", Server: "b", Fenced: "a", From: 3}, false)

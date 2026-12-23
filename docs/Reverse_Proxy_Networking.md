@@ -125,6 +125,7 @@ KyMessages supports two calling modes with zero extra subdomains required for ba
      minute; a server restart forgets kept places.
 2. **Optional LiveKit SFU (`KY_LIVEKIT_URL`, `KY_LIVEKIT_API_KEY`, `KY_LIVEKIT_API_SECRET`):**
    - Enables multi-party SFU routing and automatic escalation from P2P calls.
+   - A hosted cell can have several servers with one active: [Call_Servers.md](Call_Servers.md).
    - Proxy LiveKit's signaling port (`http://livekit:7880`) over HTTPS/WSS on a dedicated hostname
      (e.g. `https://sfu.example.com`), blocking `/twirp/` externally (`return 404;`) so LiveKit's
      admin RPC API stays internal only:

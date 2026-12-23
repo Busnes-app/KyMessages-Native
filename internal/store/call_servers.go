@@ -170,11 +170,11 @@ func (c *chatStore) SwitchCallServer(ctx context.Context, cmd CallServerCommand)
 		}
 		switch {
 		case gone != st.Server && st.Server == "":
-			return st, false, callServerRefused("no call server was active yet: prepare the first one without -fenced or -restarted")
+			return st, false, callServerRefused("no call server was active yet: prepare the first one without --fenced or --restarted")
 		case gone != st.Server:
-			return st, false, callServerRefused("%s was the active call server: name it with -fenced once it is powered off, or -restarted if you restarted it", st.Server)
+			return st, false, callServerRefused("%s was the active call server: name it with --fenced once it is powered off, or --restarted if you restarted it", st.Server)
 		case cmd.Fenced == cmd.Server && gone != "":
-			return st, false, callServerRefused("a call server cannot be fenced and prepared: use -restarted")
+			return st, false, callServerRefused("a call server cannot be fenced and prepared: use --restarted")
 		}
 		if gone != "" {
 			if details, err = c.fenceCallServerTx(ctx, tx, gone, cmd); err != nil {
