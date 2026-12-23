@@ -15,7 +15,7 @@ const keyringBindingPath = "/api/auth/sso/keyring-binding"
 
 // Keyring state on a session (sessions.keyring_expected): none (sign-in did not carry a key),
 // expected (KyIdentity's ID token carried keyring_handoff) or declined (a keyring_pk flow whose
-// token carried none: administrators, staff and export-only sessions bypass the handoff).
+// token carried none: administrators and staff bypass the handoff).
 const (
 	keyringNone = iota
 	keyringExpected

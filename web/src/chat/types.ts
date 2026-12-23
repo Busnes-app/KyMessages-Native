@@ -175,6 +175,15 @@ export interface ChatMessage {
   unlabelled?: true;
 }
 
+/** What opening an encrypted message sets; everything else is the server's. */
+const OPENED = ['body', 'reply_to_id', 'e2ee', 'files', 'filesState', 'plainIds', 'provenance', 'ref', 'revision', 'revisionHash'] as const;
+export type OpenedCopy = { [K in (typeof OPENED)[number]]: ChatMessage[K] };
+
+/** m with everything opening set in the opened copy, and nothing else of it. */
+export function withOpened(m: ChatMessage, opened: Pick<ChatMessage, (typeof OPENED)[number]>): ChatMessage {
+  return { ...m, ...Object.fromEntries(OPENED.map((k) => [k, opened[k]])) };
+}
+
 export type CallMode = 'p2p_mesh' | 'sfu_livekit';
 
 export interface CallPeer {

@@ -1086,6 +1086,39 @@ describe('Native Chat page', () => {
     expect(uploads.every((u) => u.url.endsWith('?encrypted=1') && u.name === 'encrypted.bin')).toBe(true);
   });
 
+  // Opened by a late key, a message keeps its version: an older one that comes afterwards, however
+  // new the server says it is, does not take its place.
+  it('keeps the version of a message that a late key opened', async () => {
+    const sealed = (n: number, body: string, session: string, edited: number) => ({
+      id: 'm_v', room_id: 'rm_gen', seq: 1, sender_id: 'u_bob', sender_name: 'Bob', encoding: 'e2ee_room_v1', created_at: 1, edited_at: edited, reactions: [], attachments: [],
+      body: fakeEnvelope({ room_id: 'rm_gen', type: 'edit', body, message_id: 'm_v', revision: n }, session),
+    });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/v1/bootstrap') {
+        return json({
+          user: { id: 'u_alice', username: 'alice', display_name: 'Alice', role: 'user' },
+          tenant: { id: 'default', slug: 'default', display_name: 'Busnes HQ', plan: 'self_hosted' },
+          rooms: [{ id: 'rm_gen', tenant_id: 'default', kind: 'channel', name: 'general', topic: '', is_private: false, last_seq: 1, created_by: 'u_alice', created_at: Date.now(), role: 'owner', last_read_seq: 1, unread_count: 0, notify_mode: 'all' }],
+        });
+      }
+      if (url.startsWith('/api/v1/rooms/rm_gen/messages')) return json({ messages: [sealed(9, 'ninth version', 's_nine', 10)], has_more: false });
+      return json({ error: 'not found' }, 404);
+    }));
+    render(<Chat />);
+    expect(await screen.findByText("Waiting for this message's key")).toBeTruthy();
+    act(() => { deliverKey('s_nine'); deliverKey('s_two'); });
+    expect(await screen.findByText('ninth version')).toBeTruthy();
+    const edit = (d: object) => act(async () => FakeWebSocket.instances[0].emit({ t: 'message.edit', room: 'rm_gen', seq: 1, d }));
+    await edit(sealed(2, 'second version', 's_two', 20));
+    act(() => FakeWebSocket.instances[0].emit({ t: 'message.new', room: 'rm_gen', seq: 2, d: { ...sealed(1, '', 's_two', 0), id: 'm_next', seq: 2, edited_at: undefined, body: fakeEnvelope({ room_id: 'rm_gen', type: 'text', body: 'the next message' }, 's_two') } }));
+    expect(await screen.findByText('the next message')).toBeTruthy(); // so the edit before it was applied
+    expect(screen.queryByText('second version')).toBeNull();
+    expect(screen.getByText('ninth version')).toBeTruthy();
+    await edit(sealed(10, 'tenth version', 's_two', 5));
+    expect(await screen.findByText('tenth version')).toBeTruthy();
+  });
+
   it.each([false, true])('refetches a slim edit of seq 1 when its history is still in flight: %s', async (early) => {
     const fetched: string[] = [];
     let releaseHistory = () => {};

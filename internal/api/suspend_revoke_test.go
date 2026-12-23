@@ -31,6 +31,7 @@ import (
 const suspendOrg = "00000000-0000-4000-8000-0000000005e6"
 
 type suspendEnv struct {
+	cfg    *config.Config
 	srv    *api.Server
 	st     store.Store
 	dir    *fakeDirectory
@@ -52,11 +53,13 @@ func newSuspendEnv(t *testing.T) *suspendEnv {
 	ctx := context.Background()
 	dir := &fakeDirectory{pool: fakePool{headroom: 1 << 20}}
 	var idp *fakeIdP
-	srv, _, st, _ := newReplicas(t, func(cfg *config.Config) {
+	srv, _, st, cfg := newReplicas(t, func(cfg *config.Config) {
 		idp = newFakeIdP(t, cfg)
 		idp.dir = dir
 		cfg.SSO.Enabled = true
 		cfg.SSO.KyIdentitySecret = "client-secret"
+		cfg.SSO.AutoProvision = true // so that only the export-only rule keeps an account from being created
+		cfg.Security.SessionTTL = 12 * time.Hour
 	})
 	dir.list(listedOrg{ID: suspendOrg, Status: "active", Enabled: true, Revision: 10})
 	if err := srv.SyncTenancy(ctx, true); err != nil {
@@ -96,7 +99,7 @@ func newSuspendEnv(t *testing.T) *suspendEnv {
 	if _, err := st.Chat().UpsertPushSubscription(ctx, crypto.SHA256Hex([]byte(tok)), &store.PushSubscription{TenantID: suspendOrg, UserID: user.ID, Endpoint: pushSrv.URL + "/s6", P256DH: p256dh, AuthSecret: authKey}, 10); err != nil {
 		t.Fatal(err)
 	}
-	return &suspendEnv{srv: srv, st: st, dir: dir, idp: idp, user: user, tok: tok, botID: botID, botTok: botTok, pushes: pushes, roomID: rm.ID, pushEndpoint: pushSrv.URL + "/s6"}
+	return &suspendEnv{cfg: cfg, srv: srv, st: st, dir: dir, idp: idp, user: user, tok: tok, botID: botID, botTok: botTok, pushes: pushes, roomID: rm.ID, pushEndpoint: pushSrv.URL + "/s6"}
 }
 
 // authenticated reports whether a bearer credential (session or bot token) still signs in.

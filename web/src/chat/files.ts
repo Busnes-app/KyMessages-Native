@@ -233,6 +233,40 @@ async function checkImage(plain: Blob, want: ImageCheck): Promise<void> {
   }
 }
 
+/** A download that did not arrive: the server's status, or 0 when it stalled or took too long. */
+export class DownloadFailed extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
+// Downloads exactly `size` bytes and hands them to use, all under the deadline: nothing is
+// returned after it, nor after the caller left.
+async function download<T>(id: string, size: number, signal: AbortSignal | undefined, use: (bytes: Uint8Array<ArrayBuffer>, done: AbortSignal) => Promise<T>): Promise<T> {
+  const stall = new AbortController();
+  const late = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const progress = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => stall.abort(new DownloadFailed(0, 'The download stalled.')), STALL_MS);
+  };
+  const deadline = setTimeout(() => late.abort(new DownloadFailed(0, 'The download took too long.')), deadlineMs(size));
+  const done = AbortSignal.any(signal ? [signal, stall.signal, late.signal] : [stall.signal, late.signal]);
+  try {
+    progress();
+    const res = await fetch(attachmentUrl(id), { credentials: 'same-origin', cache: 'no-store', signal: done });
+    if (!res.ok) throw new DownloadFailed(res.status, res.status === 404 ? 'This file is no longer available.' : 'Could not download this file.');
+    const bytes = await readExactly(res, size, progress, done);
+    clearTimeout(timer);
+    const out = await use(bytes, done);
+    done.throwIfAborted();
+    return out;
+  } finally {
+    clearTimeout(timer);
+    clearTimeout(deadline);
+  }
+}
+
 /**
  * Downloads a blob and opens it; nothing is returned unless all of it is authentic, and an image
  * to be shown (`image`) is refused unless its header declares an acceptable still image.
@@ -245,30 +279,16 @@ export async function openSealed(
   image?: ImageCheck,
 ): Promise<Blob> {
   const { ciphertext_size } = checkBlob(blob, kind);
-  const stall = new AbortController();
-  const late = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const progress = () => {
-    clearTimeout(timer);
-    timer = setTimeout(() => stall.abort(new Error('The download stalled.')), STALL_MS);
-  };
-  const deadline = setTimeout(() => late.abort(new Error('The download took too long.')), deadlineMs(ciphertext_size));
-  const done = AbortSignal.any(signal ? [signal, stall.signal, late.signal] : [stall.signal, late.signal]);
-  try {
-    progress();
-    const res = await fetch(attachmentUrl(blob.attachment_id), { credentials: 'same-origin', cache: 'no-store', signal: done });
-    if (!res.ok) throw new Error(res.status === 404 ? 'This file is no longer available.' : 'Could not download this file.');
-    // The deadline and the caller bound decryption too: nothing decrypted is returned after either.
-    const ciphertext = await readExactly(res, ciphertext_size, progress, done);
-    clearTimeout(timer);
+  return download(blob.attachment_id, ciphertext_size, signal, async (ciphertext, done) => {
     const plain = new Blob(await decryptBlob(ciphertext, blob, kind, done), { type });
     if (image) await checkImage(plain, image);
-    done.throwIfAborted();
     return plain;
-  } finally {
-    clearTimeout(timer);
-    clearTimeout(deadline);
-  }
+  });
+}
+
+/** Downloads an upload that is not encrypted (a bot's, or from before encryption). */
+export function openPlain(att: ChatAttachment, signal?: AbortSignal): Promise<Blob> {
+  return download(att.id, att.size_bytes, signal, (bytes) => Promise.resolve(new Blob([bytes])));
 }
 
 /** A thumbnail, decrypted a few at a time and only if it declares exactly its descriptor's size. */

@@ -8,6 +8,7 @@ import { messageFiles } from './attachments';
 import { OLDER, REPLAY, versionAfter, versionOf, type RevisionRecord } from './records';
 import { loadPQCFrom } from '../pqc/index';
 import { deleteCryptoStores, openCryptoStore } from './store';
+import { openHistory, versionsShown } from '../chat/e2ee';
 
 // Spec §4, versions of an edited message.
 beforeAll(async () => {
@@ -128,6 +129,27 @@ describe('versions of an edited message', () => {
     // The first envelope still opens as what holds the files, and another message is not affected.
     expect(await bob.decrypt(at(v[0]), () => undefined)).toMatchObject({ state: 'decrypted' });
     expect(await bob.wasEdited({ ...at(v[0]), id: 'm2' })).toBe(false);
+  });
+
+  // What reads messages past the device: an export's copy of the keys, and the search index.
+  it('holds for an export and tells the search index the newest version shown', async () => {
+    const [v0, v1, v2] = [await seal(alice, { type: 'text', body: 'v0' }), await edit(alice, 'v1', 1), await edit(alice, 'v2', 2)];
+    await bob.receive();
+    expect([...await versionsShown('u_bob')]).toEqual([]);
+    expect(await read(bob, v1)).toBe('v1');
+    const { opener } = await openHistory('u_bob', undefined, new AbortController().signal, (ask) => ask());
+    const exported = async (body: string) => {
+      const r = await opener.decrypt(at(body));
+      return r.state === 'decrypted' ? r.inner.body : r.state === 'failed' ? r.reason : r.state;
+    };
+    expect([await exported(v0), await exported(v1)]).toEqual([OLDER, 'v1']);
+    expect(await opener.wasEdited(at(v0))).toBe(true);
+    expect([await exported(v2), await exported(v1)]).toEqual(['v2', OLDER]); // within the export too
+    expect(await opener.wasEdited({ ...at(v0), id: 'm2' })).toBe(false);
+    // The export's copy is its own.
+    expect([...await versionsShown('u_bob')]).toEqual([['rev:r1:u_alice:m1', { n: 1, h: expect.any(String) }]]);
+    expect(await versionsShown('u_nobody')).toEqual(new Map());
+    expect((await indexedDB.databases()).some((d) => d.name?.includes('nobody'))).toBe(false);
   });
 
   it('picks the same one of two edits with one number, in whichever order they come', async () => {

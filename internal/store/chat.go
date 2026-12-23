@@ -127,11 +127,16 @@ func evalTenantStatus(id, status string, lifecycleRev int64, pendingRev, hasDir 
 	return effStatus, dirReady
 }
 
+// evalExportOpen answers Tenant.ExportOpen from the same row; exportOpenSQL is its SQL form.
+func evalExportOpen(status string, lifecycleRev, dirRev, exportRev int64, cellServed bool) bool {
+	return status != TenantStatusDeleted && exportRev > 0 && exportRev == dirRev && dirRev >= lifecycleRev && cellServed
+}
+
 // tenantStatusEvalColsSQL and tenantStatusFromSQL are shared by GetTenant and BatchActiveTenants
 // so single-tenant and batched tenant-serving checks always evaluate the exact same primary state.
 const tenantStatusEvalColsSQL = `
 		       CASE WHEN p.tenant_id IS NOT NULL THEN 1 ELSE 0 END,
-		       COALESCE(d.status, ''), COALESCE(d.enabled, 0), COALESCE(d.valid, 0), COALESCE(d.revision, 0),
+		       COALESCE(d.status, ''), COALESCE(d.enabled, 0), COALESCE(d.valid, 0), COALESCE(d.revision, 0), COALESCE(d.export_revision, 0),
 		       CASE WHEN d.tenant_id IS NOT NULL THEN 1 ELSE 0 END,
 		       COALESCE((SELECT value FROM server_settings WHERE key = 'tenancy.mode'), ''),
 		       COALESCE((SELECT value FROM server_settings WHERE key = 'tenancy.staff_org_id'), ''),
@@ -156,14 +161,14 @@ func (c *chatStore) GetTenant(ctx context.Context, tenantID string) (*Tenant, er
 		WHERE t.id = ?`)
 	var t Tenant
 	var guestForce, allowGuests int
-	var lifecycleRev, dirRev int64
+	var lifecycleRev, dirRev, exportRev int64
 	var pendingRev, dirEnabled, dirValid, hasDir, cellServedInt int
 	var dirStatus, tenancyMode, staffOrgID string
 	// Tenant status gates access, so it is read from the primary, never a lagging replica.
 	err := c.store.db.QueryRowContext(ctx, q, tenantID).Scan(
 		&t.ID, &t.Slug, &t.DisplayName, &t.Plan, &t.Status, &lifecycleRev,
 		&t.P2PPolicy, &t.P2PMaxVideo, &t.P2PMaxAudio, &guestForce, &allowGuests, &t.CreatedAt,
-		&pendingRev, &dirStatus, &dirEnabled, &dirValid, &dirRev, &hasDir, &tenancyMode, &staffOrgID, &cellServedInt,
+		&pendingRev, &dirStatus, &dirEnabled, &dirValid, &dirRev, &exportRev, &hasDir, &tenancyMode, &staffOrgID, &cellServedInt,
 	)
 	if errorsIs(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -171,6 +176,7 @@ func (c *chatStore) GetTenant(ctx context.Context, tenantID string) (*Tenant, er
 	if err != nil {
 		return nil, err
 	}
+	t.ExportOpen = evalExportOpen(t.Status, lifecycleRev, dirRev, exportRev, cellServedInt != 0)
 	t.Status, t.DirectoryReady = evalTenantStatus(
 		t.ID, t.Status, lifecycleRev, pendingRev != 0, hasDir != 0,
 		dirStatus, dirEnabled != 0, dirValid != 0, dirRev,
@@ -222,9 +228,9 @@ func (s *SQLStore) BatchActiveTenants(ctx context.Context, tenantIDs []string) (
 		}
 		for rows.Next() {
 			var id, status, dirStatus, tenancyMode, staffOrgID string
-			var lifecycleRev, dirRev int64
+			var lifecycleRev, dirRev, exportRev int64
 			var pendingRev, dirEnabled, dirValid, hasDir, cellServedInt int
-			if err := rows.Scan(&id, &status, &lifecycleRev, &pendingRev, &dirStatus, &dirEnabled, &dirValid, &dirRev, &hasDir, &tenancyMode, &staffOrgID, &cellServedInt); err != nil {
+			if err := rows.Scan(&id, &status, &lifecycleRev, &pendingRev, &dirStatus, &dirEnabled, &dirValid, &dirRev, &exportRev, &hasDir, &tenancyMode, &staffOrgID, &cellServedInt); err != nil {
 				_ = rows.Close()
 				return nil, err
 			}
@@ -1832,6 +1838,9 @@ func (c *chatStore) ListMessages(ctx context.Context, q MessagePageQuery) ([]*Me
 		sqlText = `SELECT ` + messageColumns + ` FROM messages WHERE tenant_id = ? AND room_id = ? ORDER BY seq DESC LIMIT ?`
 		args = []any{tenantID, q.RoomID, fetchLimit}
 		reverse = true
+	}
+	if q.Primary {
+		db = c.store.db
 	}
 
 	rows, err := db.QueryContext(ctx, c.store.rebind(sqlText), args...)

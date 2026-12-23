@@ -111,6 +111,8 @@ export async function sealRoomMessage(roomId: string, inner: Omit<RoomInner, 'ro
   return fakeEnvelope({ ...inner, room_id: roomId });
 }
 
+export const versionsShown = async () => new Map<string, never>();
+
 export async function openMessage(m: ChatMessage): Promise<ChatMessage> {
   const out = openNow(m);
   // A held open has already read the key store, as a slow decrypt would have.

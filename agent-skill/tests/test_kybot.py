@@ -8,6 +8,7 @@ key that signs their devices.
 """
 import base64
 import hashlib
+import itertools
 import json
 import os
 import secrets
@@ -192,9 +193,10 @@ class Env:
         self.dir = tempfile.mkdtemp()
         self.server = FakeServer()
         self.identities = {}
+        self.serial = itertools.count()
 
     def device(self, user):
-        b = kybot.Bot(self.server.as_(user), kybot.State(os.path.join(self.dir, f"{user}-{secrets.token_hex(3)}.json")))
+        b = kybot.Bot(self.server.as_(user), kybot.State(os.path.join(self.dir, f"{user}-{next(self.serial)}.json")))
         b.init()
         return b
 

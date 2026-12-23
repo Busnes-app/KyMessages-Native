@@ -17,7 +17,7 @@ import { formatFingerprint, type IdentityChange, type IdentityStatus, type Pairi
 import { sleep } from '../../crypto/records';
 import { ChatDialog } from './ChatModals';
 import { names } from '../../brand';
-import { keyringActive, keyringStatus, onKeyringStatus, restartKeyringSignIn, takeRestart, wrapSecrets, type KeyringStatus } from '../../chat/keyring';
+import { keyringActive, keyringStatus, onKeyringStatus, restartKeyringSignIn, takeRestart, wrapSecrets, type KeyringLock, type KeyringStatus } from '../../chat/keyring';
 
 const errText = (e: unknown, fallback: string) => (e instanceof Error && e.message ? e.message : fallback);
 
@@ -445,6 +445,23 @@ function unlock(needs: 'none' | 'unverified'): Promise<void> {
   return unlocking;
 }
 
+/** Why this sign-in's encryption key is not open, with the way to open it. */
+export function KeyringLocked({ code }: { code: KeyringLock }) {
+  const [failure, setFailure] = useState('');
+  const [busy, setBusy] = useState(false);
+  const restart = () => {
+    setBusy(true);
+    void restartKeyringSignIn().catch(() => { setFailure(LOCK_TEXT.unavailable); setBusy(false); });
+  };
+  return (
+    <div className="chat-banner chat-banner-info" role="status" data-testid="keyring-locked">
+      <ShieldAlert size={16} aria-hidden="true" />
+      <span>{failure || LOCK_TEXT[code] || LOCK_TEXT.decrypt_failed}</span>
+      <button type="button" className="btn-secondary" onClick={restart} disabled={busy}>{LOCK_ACTION[code] ?? 'Restart sign-in'}</button>
+    </div>
+  );
+}
+
 function KeyringGate({ keyring, gate, refresh }: { keyring: Exclude<KeyringStatus, { kind: 'off' }>; gate: GateState; refresh: () => void }) {
   const [failure, setFailure] = useState('');
   const [busy, setBusy] = useState(false);
@@ -475,19 +492,7 @@ function KeyringGate({ keyring, gate, refresh }: { keyring: Exclude<KeyringStatu
     return () => { live = false; };
   }, [needs, attempt, refresh]);
 
-  const restart = () => {
-    setBusy(true);
-    void restartKeyringSignIn().catch(() => { setFailure(LOCK_TEXT.unavailable); setBusy(false); });
-  };
-  if (keyring.kind === 'locked') {
-    return (
-      <div className="chat-banner chat-banner-info" role="status" data-testid="keyring-locked">
-        <ShieldAlert size={16} aria-hidden="true" />
-        <span>{failure || LOCK_TEXT[keyring.code] || LOCK_TEXT.decrypt_failed}</span>
-        <button type="button" className="btn-secondary" onClick={restart} disabled={busy}>{LOCK_ACTION[keyring.code] ?? 'Restart sign-in'}</button>
-      </div>
-    );
-  }
+  if (keyring.kind === 'locked') return <KeyringLocked code={keyring.code} />;
   if (ask && (none.quarantined || !failure)) return <NoIdentity known={none.quarantined} onNew={() => setIsNew(true)} refresh={refresh} />;
   if (failure) {
     return (
@@ -507,7 +512,7 @@ function KeyringGate({ keyring, gate, refresh }: { keyring: Exclude<KeyringStatu
   return keyring.kind === 'ready' && holds(gate) ? <RecoveryKeyGate gate={gate} refresh={refresh} /> : null;
 }
 
-function useKeyringStatus(): KeyringStatus {
+export function useKeyringStatus(): KeyringStatus {
   const [s, setS] = useState(keyringStatus);
   useEffect(() => {
     setS(keyringStatus());

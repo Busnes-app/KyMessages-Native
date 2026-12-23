@@ -32,31 +32,38 @@ const settle = (m: ChatMessage): ChatMessage => {
   return at === undefined ? m : tombstone(m, at);
 };
 
+/** A copy of a message as versions are compared; proven: its sender checked, or this user's own backup. */
+export interface CopyVersion { n: number; h: string; proven: boolean; edited_at: number }
+export const copyVersion = (m: Pick<ChatMessage, 'revision' | 'revisionHash' | 'e2ee' | 'edited_at'>): CopyVersion => ({
+  n: m.revision ?? 0, h: m.revisionHash ?? '', proven: !(m.e2ee?.kind === 'decrypted' && m.e2ee.trust === 'unverified'), edited_at: m.edited_at ?? 0,
+});
+
+/** Whether an opened copy takes the place of another: proven before unproven, else by version, and by edited_at within one. */
+export function replaces(incoming: CopyVersion, held: CopyVersion): boolean {
+  if (incoming.proven !== held.proven) return incoming.proven;
+  if (incoming.n !== held.n || incoming.h !== held.h) return versionAfter(held, incoming, true).show;
+  return incoming.edited_at >= held.edited_at;
+}
+
 /** What the on-device search index holds of a message: a change means it is indexed again. */
 export function searchSignature(m: ChatMessage): string {
   const names = (m.files ?? []).map((f) => f.name).join('\u0001');
-  return [m.body, m.edited_at ?? '', m.deleted_at ?? '', m.delivery.kind, m.e2ee?.kind ?? '', names].join('\u0000');
+  const v = copyVersion(m);
+  return [m.body, v.edited_at, v.n, v.h, v.proven, m.deleted_at ?? '', m.delivery.kind, m.e2ee?.kind ?? '', names].join('\u0000');
 }
 
 /**
  * Which of two copies of one message to keep: a deletion always wins, and a copy older than the
  * one held (an earlier edit, a stale page or response) never replaces it. The server orders a
  * message's edits strictly (edited_at), so equal times are the same version. What the versions say
- * of themselves goes first: a proven copy (its sender checked, or this user's own backup) always
- * stands before an unproven one, and else versionAfter decides; a refused one never replaces what
- * is shown. Nor does a copy under another sender, or one that is no longer encrypted.
+ * of themselves goes first (replaces); a refused one never replaces what is shown. Nor does a copy under another sender, or one that is no longer encrypted.
  */
 function keep(held: ChatMessage, incoming: ChatMessage): ChatMessage {
   if (held.deleted_at && !incoming.deleted_at) return held;
   if (incoming.sender_id !== held.sender_id) return incoming.deleted_at ? tombstone(held, incoming.deleted_at) : held;
   if (!incoming.deleted_at && held.e2ee?.kind === 'decrypted') {
     if (incoming.encoding !== held.encoding || (incoming.e2ee?.kind === 'failed' && incoming.e2ee.reason === OLDER)) return held;
-    if (incoming.e2ee?.kind === 'decrypted') {
-      const proven = held.e2ee.trust !== 'unverified';
-      if (proven !== (incoming.e2ee.trust !== 'unverified')) return proven ? held : incoming;
-      const [a, b] = [held, incoming].map((m) => ({ n: m.revision ?? 0, h: m.revisionHash ?? '' }));
-      if (a.n !== b.n || a.h !== b.h) return versionAfter(a, b, true).show ? incoming : held;
-    }
+    if (incoming.e2ee?.kind === 'decrypted') return replaces(copyVersion(incoming), copyVersion(held)) ? incoming : held;
   }
   if (!incoming.deleted_at && (held.edited_at ?? 0) > (incoming.edited_at ?? 0)) return held;
   return incoming;

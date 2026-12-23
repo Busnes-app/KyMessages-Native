@@ -83,6 +83,7 @@ import {
   LOCAL_SEND_PREFIX,
   attachmentUrl,
   formatBytes,
+  withOpened,
   type CallSignalData,
   type CallState,
   type ChatAttachmentLimits,
@@ -391,7 +392,7 @@ export const Chat: React.FC<ChatProps> = ({
               const filesSig = (x: ChatMessage) => (x.files ? 'files' : `${x.filesState?.reason ?? ''}\u0000${x.filesState?.gen ?? ''}`);
               if (e2eeLabel(m) === e2eeLabel(o) && gen(m.e2ee) === gen(o.e2ee) && filesSig(m) === filesSig(o)) return m;
               changed = true;
-              return { ...m, body: o.body, reply_to_id: o.reply_to_id, e2ee: o.e2ee, files: o.files, filesState: o.filesState, plainIds: o.plainIds, provenance: o.provenance, ref: o.ref };
+              return withOpened(m, o);
             })),
           };
         }

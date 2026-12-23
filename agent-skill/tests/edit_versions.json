@@ -1,5 +1,5 @@
 {
- "about": "Versions of an edited message (docs/superpowers/specs/2026-11-22-e2ee-design.md, section 4). Run by edits.test.ts (web/src/crypto), e2ee.test.ts and state.test.ts (web/src/chat) and agent-skill/tests/test_kybot.py; other clients run the same file. A step with complete false is a version that fails any other check (its original, its files): it is damaged and leaves nothing behind. originals: what an edit may say about the envelope the message was first sent in. opens: whole messages, opened one after the other by one device that holds the sender's session (a verified one); each envelope has its own message index. message is the ID the server shows the envelope under, first the envelope it sends along as the first one (null: none). An edit with files names the ref and number of files of its message's first envelope. A replay reads as another message's; only a version that is shown takes its index. list: which of two opened copies of one message stays on screen.",
+ "about": "Versions of an edited message (docs/superpowers/specs/2026-11-22-e2ee-design.md, section 4). Run by edits.test.ts (web/src/crypto), e2ee.test.ts and state.test.ts (web/src/chat) and agent-skill/tests/test_kybot.py; other clients run the same file. A step with complete false is a version that fails any other check (its original, its files): it is damaged and leaves nothing behind. originals: what an edit may say about the envelope the message was first sent in. opens: whole messages, opened one after the other by one device that holds the sender's session (a verified one); each envelope has its own message index. message is the ID the server shows the envelope under, first the envelope it sends along as the first one (null: none). An edit with files names the ref and number of files of its message's first envelope. A replay reads as another message's; only a version that is shown takes its index. list: which of two opened copies of one message stays on screen. late: the same for a message that waited for its key: opened later, it carries its version like any other (held is what it turned out to be). index: whether a text a client keeps outside the message list, as in its search index, may still be shown: held is the version it was taken from (null: kept by a client from before versions), kept what the client has kept of the message (null: nothing). One that may not is read again.",
  "hashes": [
   {
    "ciphertext": "A2NpcGhlcnRleHQgYQ",
@@ -955,6 +955,136 @@
     "proven": false
    },
    "stays": "incoming"
+  }
+ ],
+ "late": [
+  {
+   "name": "an unproven version opened late stands before an older unproven one",
+   "held": {
+    "revision": 9,
+    "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f",
+    "proven": false
+   },
+   "incoming": {
+    "revision": 2,
+    "hash": "c07f173c35cb889b88144584dcbfe9c93c48fc81ed5dd3cab682dc4acf54c262",
+    "proven": false
+   },
+   "stays": "held"
+  },
+  {
+   "name": "a version opened late gives way to a newer one",
+   "held": {
+    "revision": 2,
+    "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f",
+    "proven": true
+   },
+   "incoming": {
+    "revision": 3,
+    "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f",
+    "proven": true
+   },
+   "stays": "incoming"
+  },
+  {
+   "name": "with one number the hash of the one opened late counts",
+   "held": {
+    "revision": 2,
+    "hash": "c07f173c35cb889b88144584dcbfe9c93c48fc81ed5dd3cab682dc4acf54c262",
+    "proven": true
+   },
+   "incoming": {
+    "revision": 2,
+    "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f",
+    "proven": true
+   },
+   "stays": "held"
+  }
+ ],
+ "index": [
+  {
+   "name": "the version kept",
+   "held": {
+    "revision": 2,
+    "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f"
+   },
+   "kept": {
+    "revision": 2,
+    "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f"
+   },
+   "shown": true
+  },
+  {
+   "name": "an older version",
+   "held": {
+    "revision": 1,
+    "hash": "c07f173c35cb889b88144584dcbfe9c93c48fc81ed5dd3cab682dc4acf54c262"
+   },
+   "kept": {
+    "revision": 2,
+    "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f"
+   },
+   "shown": false
+  },
+  {
+   "name": "the original, after an edit was shown",
+   "held": {
+    "revision": 0,
+    "hash": ""
+   },
+   "kept": {
+    "revision": 1,
+    "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f"
+   },
+   "shown": false
+  },
+  {
+   "name": "the lower of two hashes with one number",
+   "held": {
+    "revision": 2,
+    "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f"
+   },
+   "kept": {
+    "revision": 2,
+    "hash": "c07f173c35cb889b88144584dcbfe9c93c48fc81ed5dd3cab682dc4acf54c262"
+   },
+   "shown": false
+  },
+  {
+   "name": "a newer version, which could not be proven and so was not kept",
+   "held": {
+    "revision": 9,
+    "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f"
+   },
+   "kept": {
+    "revision": 2,
+    "hash": "c07f173c35cb889b88144584dcbfe9c93c48fc81ed5dd3cab682dc4acf54c262"
+   },
+   "shown": true
+  },
+  {
+   "name": "nothing kept",
+   "held": {
+    "revision": 0,
+    "hash": ""
+   },
+   "kept": null,
+   "shown": true
+  },
+  {
+   "name": "a text from before versions, nothing kept",
+   "held": null,
+   "kept": null,
+   "shown": true
+  },
+  {
+   "name": "a text from before versions, after an edit was shown",
+   "held": null,
+   "kept": {
+    "revision": 1,
+    "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f"
+   },
+   "shown": false
   }
  ]
 }

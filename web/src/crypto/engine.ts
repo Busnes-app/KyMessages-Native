@@ -363,6 +363,88 @@ export class DeviceChanged extends Error {
  * later) or a re-shared session may still cover it, so it is worth opening again. */
 export const EARLY = 'This message was sent before this device could read the room.';
 
+/**
+ * Opens a stored e2ee_room_v1 message. The session must have come from the device that sent
+ * it, for the room it is in; the plaintext must name that room; and its ratchet index may
+ * belong to no other message. `expect` refuses an inner this message cannot be (its reason),
+ * checked before the index is claimed for this message, so a substitute never takes it; it is
+ * given only for the first envelope an edited message keeps, which is not a version to show.
+ * A version older than one shown before is refused (OLDER). `whole` checks the rest of what the
+ * message holds, for its caller: one it refuses is damaged, and never counts as shown.
+ */
+export async function openStored(store: Pick<CryptoStore, 'get' | 'putIfAbsent' | 'transact'>, key: Uint8Array, m: SealedMessage, expect?: (inner: RoomInner) => string | undefined, whole?: (inner: RoomInner) => Promise<boolean>): Promise<Opened> {
+  const env = parseEnvelope(m.body);
+  if (!env) return { state: 'failed', reason: 'This message is damaged.' };
+  const rec = await store.get<InboundRecord>(inboundKey(env.sender_key, env.session_id));
+  if (!rec) return { state: 'waiting', sessionId: env.session_id };
+  if (rec.sender_key !== env.sender_key || rec.sender_device !== env.device_id || rec.sender_user !== m.sender_id) {
+    return { state: 'failed', reason: 'This message did not come from the device it names.' };
+  }
+  if (rec.room_id !== m.room_id) return { state: 'failed', reason: 'This message was encrypted for another room.' };
+  // An earlier-reaching copy from the key backup, bound to the same sender and room, reads only
+  // what the verified copy cannot, and never as authenticated.
+  const cover = await store.get<InboundRecord>(backupCoverKey(env.sender_key, env.session_id));
+  const usable = cover && cover.room_id === rec.room_id && cover.sender_user === rec.sender_user && cover.sender_device === rec.sender_device ? cover : undefined;
+  let opened = openWith(key, rec, env.ciphertext);
+  let via = rec;
+  if (!opened && usable) {
+    opened = openWith(key, usable, env.ciphertext);
+    via = usable;
+  }
+  if (!opened) return { state: 'failed', reason: EARLY };
+  const { plaintext, index } = opened;
+  const inner = parseInner(plaintext);
+  if (!inner) return { state: 'failed', reason: 'This message is damaged.' };
+  if (inner.room_id !== m.room_id) return { state: 'failed', reason: 'This message was encrypted for another room.' };
+  if (inner.type === 'edit' && inner.message_id !== m.id) return { state: 'failed', reason: 'This edit belongs to another message.' };
+  const refused = expect?.(inner);
+  if (refused) return { state: 'failed', reason: refused };
+  const seen = seenKey(env.sender_key, env.session_id, index);
+  const version = await versionOf(inner.revision ?? 0, env.ciphertext);
+  if (expect) {
+    if ((await store.putIfAbsent(seen, m.id)) !== m.id) return { state: 'failed', reason: REPLAY };
+  } else {
+    // Only a version that is shown takes the index and counts, both in one step: a refused or
+    // damaged one leaves the index to the message it belongs to. So look first, then decide again.
+    const proven = via.verified === true || via.from_backup === true;
+    const refusal = (owner: unknown, kept: unknown) => (owner !== undefined && owner !== m.id ? REPLAY
+      : versionAfter(kept as RevisionRecord | undefined, version, proven).show ? undefined : OLDER);
+    const early = refusal(await store.get(seen), await store.get(revisionKey(m)));
+    if (early) return { state: 'failed', reason: early };
+    if (whole && !(await whole(inner))) return { state: 'failed', reason: 'This message is damaged.' };
+    let late: string | undefined;
+    await store.transact([seen, revisionKey(m)], ([owner, current]) => {
+      late = refusal(owner, current);
+      if (late) return [];
+      const { kept } = versionAfter(current as RevisionRecord | undefined, version, proven);
+      return [[seen, m.id], ...(kept && kept !== current ? [[revisionKey(m), kept] as [string, unknown]] : [])];
+    });
+    if (late) return { state: 'failed', reason: late };
+  }
+  return { state: 'decrypted', inner, authenticated: via.verified === true && !via.from_backup, restored: via.from_backup === true, version };
+}
+
+/** Whether a version of the message was shown that an unencrypted copy cannot replace. */
+export async function wasEdited(store: Pick<CryptoStore, 'get'>, m: Omit<SealedMessage, 'body'>): Promise<boolean> {
+  return (await store.get(revisionKey(m))) !== undefined;
+}
+
+function openWith(key: Uint8Array, rec: InboundRecord, ciphertext: string): { plaintext: string; index: number } | undefined {
+  const session = InboundGroupSession.fromPickle(rec.pickle, key);
+  try {
+    const d = session.decrypt(ciphertext);
+    try {
+      return { plaintext: d.plaintext, index: d.messageIndex };
+    } finally {
+      d.free();
+    }
+  } catch {
+    return undefined;
+  } finally {
+    session.free();
+  }
+}
+
 /** No device of anyone else in the room has the room key, so nobody else could ever read the message. */
 export class NoRecipient extends Error {
   /** why: nobody else ever set encryption up (`new`), the changed identity of a member waits to
@@ -1400,70 +1482,13 @@ export class CryptoEngine {
 
   // --- Receiving ---
 
-  /**
-   * Opens a stored e2ee_room_v1 message. The session must have come from the device that sent
-   * it, for the room it is in; the plaintext must name that room; and its ratchet index may
-   * belong to no other message. `expect` refuses an inner this message cannot be (its reason),
-   * checked before the index is claimed for this message, so a substitute never takes it; it is
-   * given only for the first envelope an edited message keeps, which is not a version to show.
-   * A version older than one shown before is refused (OLDER). `whole` checks the rest of what the
-   * message holds, for its caller: one it refuses is damaged, and never counts as shown.
-   */
-  async decrypt(m: SealedMessage, expect?: (inner: RoomInner) => string | undefined, whole?: (inner: RoomInner) => Promise<boolean>): Promise<Opened> {
-    const env = parseEnvelope(m.body);
-    if (!env) return { state: 'failed', reason: 'This message is damaged.' };
-    const rec = await this.store.get<InboundRecord>(inboundKey(env.sender_key, env.session_id));
-    if (!rec) return { state: 'waiting', sessionId: env.session_id };
-    if (rec.sender_key !== env.sender_key || rec.sender_device !== env.device_id || rec.sender_user !== m.sender_id) {
-      return { state: 'failed', reason: 'This message did not come from the device it names.' };
-    }
-    if (rec.room_id !== m.room_id) return { state: 'failed', reason: 'This message was encrypted for another room.' };
-    // An earlier-reaching copy from the key backup, bound to the same sender and room, reads only
-    // what the verified copy cannot, and never as authenticated.
-    const cover = await this.store.get<InboundRecord>(backupCoverKey(env.sender_key, env.session_id));
-    const usable = cover && cover.room_id === rec.room_id && cover.sender_user === rec.sender_user && cover.sender_device === rec.sender_device ? cover : undefined;
-    let opened = this.openWith(rec, env.ciphertext);
-    let via = rec;
-    if (!opened && usable) {
-      opened = this.openWith(usable, env.ciphertext);
-      via = usable;
-    }
-    if (!opened) return { state: 'failed', reason: EARLY };
-    const { plaintext, index } = opened;
-    const inner = parseInner(plaintext);
-    if (!inner) return { state: 'failed', reason: 'This message is damaged.' };
-    if (inner.room_id !== m.room_id) return { state: 'failed', reason: 'This message was encrypted for another room.' };
-    if (inner.type === 'edit' && inner.message_id !== m.id) return { state: 'failed', reason: 'This edit belongs to another message.' };
-    const refused = expect?.(inner);
-    if (refused) return { state: 'failed', reason: refused };
-    const seen = seenKey(env.sender_key, env.session_id, index);
-    const version = await versionOf(inner.revision ?? 0, env.ciphertext);
-    if (expect) {
-      if ((await this.store.putIfAbsent(seen, m.id)) !== m.id) return { state: 'failed', reason: REPLAY };
-    } else {
-      // Only a version that is shown takes the index and counts, both in one step: a refused or
-      // damaged one leaves the index to the message it belongs to. So look first, then decide again.
-      const proven = via.verified === true || via.from_backup === true;
-      const refusal = (owner: unknown, kept: unknown) => (owner !== undefined && owner !== m.id ? REPLAY
-        : versionAfter(kept as RevisionRecord | undefined, version, proven).show ? undefined : OLDER);
-      const early = refusal(await this.store.get(seen), await this.store.get(revisionKey(m)));
-      if (early) return { state: 'failed', reason: early };
-      if (whole && !(await whole(inner))) return { state: 'failed', reason: 'This message is damaged.' };
-      let late: string | undefined;
-      await this.store.transact([seen, revisionKey(m)], ([owner, current]) => {
-        late = refusal(owner, current);
-        if (late) return [];
-        const { kept } = versionAfter(current as RevisionRecord | undefined, version, proven);
-        return [[seen, m.id], ...(kept && kept !== current ? [[revisionKey(m), kept] as [string, unknown]] : [])];
-      });
-      if (late) return { state: 'failed', reason: late };
-    }
-    return { state: 'decrypted', inner, authenticated: via.verified === true && !via.from_backup, restored: via.from_backup === true, version };
+  /** Opens a stored e2ee_room_v1 message with the room keys this device holds (openStored). */
+  decrypt(m: SealedMessage, expect?: (inner: RoomInner) => string | undefined, whole?: (inner: RoomInner) => Promise<boolean>): Promise<Opened> {
+    return openStored(this.store, this.key, m, expect, whole);
   }
 
-  /** Whether a version of the message was shown that an unencrypted copy cannot replace. */
-  async wasEdited(m: Omit<SealedMessage, 'body'>): Promise<boolean> {
-    return (await this.store.get(revisionKey(m))) !== undefined;
+  wasEdited(m: Omit<SealedMessage, 'body'>): Promise<boolean> {
+    return wasEdited(this.store, m);
   }
 
   /** The revision of a new edit: past the version it was made from and every one shown here. */
@@ -1472,22 +1497,6 @@ export class CryptoEngine {
     const next = Math.max(inner.revision ?? 0, (seen?.n ?? 0) + 1);
     if (!Number.isSafeInteger(next)) throw new Error('This message cannot be edited any more.');
     return next;
-  }
-
-  private openWith(rec: InboundRecord, ciphertext: string): { plaintext: string; index: number } | undefined {
-    const session = InboundGroupSession.fromPickle(rec.pickle, this.key);
-    try {
-      const d = session.decrypt(ciphertext);
-      try {
-        return { plaintext: d.plaintext, index: d.messageIndex };
-      } finally {
-        d.free();
-      }
-    } catch {
-      return undefined;
-    } finally {
-      session.free();
-    }
   }
 
   /**
