@@ -1280,7 +1280,9 @@ func (c *chatStore) ListRoomMembers(ctx context.Context, tenantID, roomID string
 		SELECT tenant_id, room_id, user_id, role, last_read_seq, notify_mode, joined_at
 		FROM room_members WHERE tenant_id = ? AND room_id = ?
 		ORDER BY joined_at ASC, user_id ASC`)
-	rows, err := c.store.read().QueryContext(ctx, q, tenantID, roomID)
+	// The primary: the list decides whose devices get a room's keys, so a lagging replica must not
+	// leave out someone just added or name someone just removed.
+	rows, err := c.store.db.QueryContext(ctx, q, tenantID, roomID)
 	if err != nil {
 		return nil, err
 	}
