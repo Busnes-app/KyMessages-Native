@@ -143,6 +143,8 @@ func TestOwnerKeepsAllCallsWhenPassesAreCutShort(t *testing.T) {
 		return out
 	}
 	slow.reset(10 * time.Millisecond)
+	// Clean-up uses up all its time in every pass.
+	m.SetCleanupLease(func(ctx context.Context) (bool, error) { <-ctx.Done(); return false, ctx.Err() })
 	seen := map[string]bool{}
 	for pass := range 6 { // three minutes: twice as long as an ownership lasts
 		f.age(t, 30*time.Second)
@@ -225,6 +227,9 @@ func TestOwnershipPassesOnOnlyWhenItRanOut(t *testing.T) {
 	}
 	// It comes back, with time for one check.
 	a.SetCleanupLease(nil)
+	a.mu.Lock()
+	a.calls[lost.RoomID].reconciled = 1 << 40 // checked last of all: by age it would come last
+	a.mu.Unlock()
 	slow.reset(1500 * time.Millisecond)
 	shortPass(a, 2500*time.Millisecond)
 	if holds(a, lost.RoomID) {
