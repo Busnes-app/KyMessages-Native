@@ -28,6 +28,14 @@ import (
 // directoryUpdate delivers one signed user.updated for sub. reason is ky_reason, "" for none.
 func directoryUpdate(t *testing.T, srv *api.Server, path, secret, sub, name, org, role string, active bool, reason string, revision int) {
 	t.Helper()
+	if rec := directoryDelivery(t, path, secret, sub, name, org, role, active, reason, revision)(srv); rec.Code/100 != 2 {
+		t.Fatalf("user.updated revision %d = %d %s", revision, rec.Code, rec.Body.String())
+	}
+}
+
+// directoryDelivery is directoryUpdate's event, sent each time the result is called.
+func directoryDelivery(t *testing.T, path, secret, sub, name, org, role string, active bool, reason string, revision int) func(*api.Server) *httptest.ResponseRecorder {
+	t.Helper()
 	fields := ""
 	if org != "" {
 		fields += fmt.Sprintf(`,"org_id":%q`, org)
@@ -43,12 +51,12 @@ func directoryUpdate(t *testing.T, srv *api.Server, path, secret, sub, name, org
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
-	h.Apply(req)
-	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
-	if rec.Code/100 != 2 {
-		t.Fatalf("user.updated revision %d = %d %s", revision, rec.Code, rec.Body.String())
+	return func(srv *api.Server) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+		h.Apply(req)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
 	}
 }
 
@@ -150,6 +158,42 @@ func TestAppTurnedOffKeepsSessionsUntilAccessEnds(t *testing.T) {
 	}
 	update(true, "")
 	e.expectAnswers(t, "a new start after access ended", "401 session_revoked")
+}
+
+// A delivery that commits but cannot tell the live connections fails, and its repeat tells them
+// for as long as the person is paused. Without a repeat the regular session check closes them.
+func TestAppTurnedOffRepeatsTheNotice(t *testing.T) {
+	t.Parallel()
+	e := newSuspendEnv(t)
+	ts := httptest.NewServer(e.srv)
+	defer ts.Close()
+	fail, told := errors.New("bus down"), 0
+	api.OnPauseForTest(e.srv, func() error { told++; return fail })
+	delivery := func(active bool, reason string, revision int) func(*api.Server) *httptest.ResponseRecorder {
+		return directoryDelivery(t, "/api/sso/kyidentity/sync", testMultiTenantHMAC, e.user.SSOSubject, e.user.Username, suspendOrg, "", active, reason, revision)
+	}
+	expect := func(step string, send func(*api.Server) *httptest.ResponseRecorder, code, calls int) {
+		t.Helper()
+		if rec := send(e.srv); rec.Code != code || told != calls {
+			t.Fatalf("%s = %d %s after %d notices, want %d after %d", step, rec.Code, rec.Body.String(), told, code, calls)
+		}
+	}
+	ws := dialChat(t, ts, "https://chat.example.com", e.tok)
+	off := delivery(false, "org_not_active", 2)
+	expect("app off, notice lost", off, http.StatusInternalServerError, 1)
+	expect("repeat, notice lost again", off, http.StatusInternalServerError, 2)
+	fail = nil
+	expect("repeat", off, http.StatusOK, 3)
+	expectUnavailableClose(t, "member", ws)
+
+	expect("app on", delivery(true, "", 3), http.StatusOK, 3)
+	expect("late repeat", off, http.StatusOK, 3)
+
+	ws = dialChat(t, ts, "https://chat.example.com", e.tok)
+	fail = errors.New("bus down")
+	expect("app off, no repeat", delivery(false, "org_not_active", 4), http.StatusInternalServerError, 4)
+	api.ChatHubForTest(e.srv).SweepSessionsForTest(context.Background())
+	expectUnavailableClose(t, "member without a notice", ws)
 }
 
 // Any other reason, known or not, ends access as an update without one does.
@@ -310,7 +354,16 @@ func TestInstallerAppTurnedOffKeepsSession(t *testing.T) {
 		}
 	}
 	ws := dialChat(t, ts, cfg.Server.AppURL, tok)
-	update(false, "org_not_active", 2)
+	fail := errors.New("bus down")
+	api.OnPauseForTest(srv, func() error { return fail })
+	off := directoryDelivery(t, "/api/installer/directory", cfg.SSO.KyIdentityHMACSecret, "daily-sub", "everyday", "", "", false, "org_not_active", 2)
+	if rec := off(srv); rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("app off, notice lost = %d %s", rec.Code, rec.Body.String())
+	}
+	fail = nil
+	if rec := off(srv); rec.Code != http.StatusNoContent {
+		t.Fatalf("repeat = %d %s", rec.Code, rec.Body.String())
+	}
 	expectUnavailableClose(t, "installer member", ws)
 	expect("app off", "403 org_not_active")
 	update(true, "", 3)

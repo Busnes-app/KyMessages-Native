@@ -24,8 +24,9 @@ Owns the application adapters around KyIdentity OAuth/OIDC login and the HMAC-SH
   keep them (`PauseUserGrants`, `OnUserPaused`).
 - An inactive `user.created` or `user.updated` with `ky_reason: "org_not_active"` (KyIdentity turned
   this app off for the person's org or for everyone, in either mode; the org itself stays active) makes
-  the person `store.UserPaused` and revokes nothing; `OnUserAppOff` then ends sockets and calls. The
-  stored role stays until an active update brings one. That update lifts the pause; any other
+  the person `store.UserPaused` and revokes nothing; `OnUserAppOff` then ends sockets and calls. If that
+  fails the delivery fails, and its repeat, although already applied, runs it again while the person is
+  still paused (`TestAppTurnedOffRepeatsTheNotice`). The stored role stays until an active update brings one. That update lifts the pause; any other
   reason, or none, revokes as usual, also after a pause (`TestAppTurnedOffKeepsSessionsUntilAccessEnds`,
   `TestInactiveUpdateForAnotherReasonRevokes`, `TestAppTurnedOffInSingleMode`).
 - `user.mfa_reset` uses `ResetDirectoryMFA`: independent reset replay record, credential fence

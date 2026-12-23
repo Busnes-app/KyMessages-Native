@@ -340,7 +340,8 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
 - `POST /api/installer/directory` and the managed suite sync alias verify the protected
   HMAC credential before owned, revision-fenced authority updates. 422 means the delivery can never
   apply (`store.ErrDirectoryRefused`); any other store error is 503 with `Retry-After`
-  (`TestInstallerDirectoryAnswersTemporaryFailuresWith503`).
+  (`TestInstallerDirectoryAnswersTemporaryFailuresWith503`), and so is a pause that live connections
+  could not be told of: the repeat tells them (`TestInstallerAppTurnedOffKeepsSession`).
   So is this server's own setup, record (`store.ErrDirectoryState`) or credential missing or
   unreadable. Every 503 of the route goes through `directoryUnavailable`, which logs a fixed
   category, never the cause.
