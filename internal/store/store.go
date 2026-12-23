@@ -82,6 +82,7 @@ type Store interface {
 	Notify(ctx context.Context, channel, payload string) error
 
 	InvalidateRestoredGrants(context.Context) error
+	ResumePoolReports(context.Context) error
 	// AcquireLease takes or renews a background job's lease (multi mode); see leases.go.
 	AcquireLease(ctx context.Context, name, holder string, ttl time.Duration) (bool, error)
 	ReleaseLease(ctx context.Context, name, holder string) error

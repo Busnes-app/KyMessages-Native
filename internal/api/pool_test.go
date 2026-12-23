@@ -326,6 +326,45 @@ func TestPoolReporter(t *testing.T) {
 	wantPool(t, e.upload(t, e.a, 10), http.StatusRequestEntityTooLarge, "org_storage_full", "upload for an org KyIdentity does not know")
 }
 
+// After a restore every org's sequence lies below the one KyIdentity holds: its report is stale and
+// uploads stop. One offline step (`resume-storage-reports`) starts them all again.
+func TestPoolReportsResumeAfterARestore(t *testing.T) {
+	t.Parallel()
+	e := newPoolEnv(t)
+	ctx := context.Background()
+	held := time.Now().Add(-time.Minute).UnixMilli() // KyIdentity's sequence, from an earlier resume
+	e.pool.mu.Lock()
+	e.pool.answer, e.pool.staleSeq = "stale", held
+	e.pool.mu.Unlock()
+	if err := e.a.RefreshPool(ctx, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	e.pool.set("", 4096)
+	wantPool(t, e.upload(t, e.a, 10), http.StatusServiceUnavailable, "pool_unavailable", "upload after a stale report")
+	// An org that has not reported since the restore isn't marked, but lies below as well.
+	createOrgUser(t, e.st, "usr_pool_b", "poolb", "user", replicaOrgB)
+	if err := e.st.ResumePoolReports(ctx); err != nil {
+		t.Fatal(err)
+	}
+	n := len(e.pool.reports)
+	if err := e.b.RefreshPool(ctx, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	resumed := map[string]bool{}
+	for _, rep := range e.pool.reports[n:] {
+		if seq := int64(rep["seq"].(float64)); seq <= held {
+			t.Errorf("report %v is not above KyIdentity's sequence %d", rep, held)
+		}
+		resumed[rep["org_id"].(string)] = true
+	}
+	if !resumed[replicaOrgA] || !resumed[replicaOrgB] {
+		t.Errorf("orgs reported after the resume: %v, want every one", resumed)
+	}
+	if rec := e.upload(t, e.a, 10); rec.Code != http.StatusCreated {
+		t.Errorf("upload after the resume = %d %s", rec.Code, rec.Body.String())
+	}
+}
+
 // The staff org is in no pool: it is never reported and its uploads are not checked.
 func TestPoolSkipsTheStaffOrg(t *testing.T) {
 	t.Parallel()

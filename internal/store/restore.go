@@ -104,3 +104,32 @@ func (s *SQLStore) InvalidateRestoredGrants(ctx context.Context) error {
 	}
 	return tx.Commit()
 }
+
+// ResumePoolReports is the offline operator step after a restore that lets every org's storage
+// reports start again (`kymessages resume-storage-reports`): KyIdentity keeps the highest sequence
+// it has seen, which a restored pool_seq lies below. Each org's sequence becomes the largest of its
+// own, the one KyIdentity answered (pool_required_seq) and the database's time in Unix ms, and what
+// is left of an older grant goes, so uploads wait for a fresh one. Never automatic: a stale or
+// isolated replica that advanced itself would overwrite a newer writer's usage.
+func (s *SQLStore) ResumePoolReports(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	largest := "GREATEST"
+	if s.driver != "postgres" {
+		largest = "MAX"
+	}
+	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE tenants
+		SET pool_seq = `+largest+`(pool_seq, pool_required_seq, `+s.dbNowMillis()+`), pool_required_seq = 0,
+			pool_ceiling_bytes = NULL, pool_expires_at = NULL, pool_answered_at = NULL, pool_reported_bytes = NULL
+		WHERE id <> ?`), DefaultTenantID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, s.rebind(`INSERT INTO audit_records (action, details, created_at) VALUES (?, ?, ?)`),
+		"restore.storage_reports_resumed", "Storage report sequences advanced and cached storage pool grants cleared for every organization.", time.Now().UTC()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}

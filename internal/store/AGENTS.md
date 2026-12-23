@@ -251,7 +251,7 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   constraints: one bad value would fail its whole batch. Several
   quota locks are only ever taken through `lockAttachmentQuotasTx`, in the order of the lock key
   (`hashtext`), not of the org ID (`TestQuotaLocksAreTakenInKeyOrder`). `SetPoolGrant`
-  applies only to the latest numbered report; a stale response records `pool_required_seq`, invalidates growth grants and pauses reports for that org. Only explicit offline operator reconciliation (`RaisePoolSeq`) releases it; the reporter never follows a newer writer automatically.
+  applies only to the latest numbered report; a stale response records `pool_required_seq`, invalidates growth grants and pauses reports for that org. Only explicit offline operator reconciliation releases it (`kymessages resume-storage-reports`: `ResumePoolReports`, every org at once, `TestResumePoolReports`; `RaisePoolSeq` is the same for one org and a given sequence, used by tests); the reporter never follows a newer writer automatically.
   With `AttachmentQuotaLimits.Pool`, `ReserveAttachmentQuota` and `CommitAttachmentWithQuota`
   check the org's usage plus the new bytes against the usable ceiling under the tenant lock:
   `ErrPoolFull`, or `ErrPoolUnavailable` with no usable grant. A grant is usable until it expires,
