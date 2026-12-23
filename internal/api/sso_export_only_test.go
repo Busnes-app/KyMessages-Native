@@ -123,6 +123,18 @@ func TestExportOnlySignIn(t *testing.T) {
 	again := closing
 	again.Revision = 14
 	e.list(t, again)
+	if got := e.answer(t, http.MethodGet, "/api/v1/rooms", tok, nil); got != "200 " {
+		t.Errorf("read once the export is open again = %s", got)
+	}
+	// The plan turned this app off: the export ends too.
+	again.Enabled, again.Revision = false, 15
+	e.list(t, again)
+	refused("app turned off", e.user.SSOSubject)
+	if got := e.answer(t, http.MethodGet, "/api/v1/rooms/"+e.roomID+"/messages", tok, nil); got != "403 org_not_active" {
+		t.Errorf("read with the app turned off = %s, want 403 org_not_active", got)
+	}
+	again.Enabled, again.Revision = true, 16
+	e.list(t, again)
 	if got := e.answer(t, http.MethodPost, "/api/auth/logout", tok, map[string]any{}); got != "200 " {
 		t.Errorf("sign-out = %s", got)
 	}
@@ -142,6 +154,45 @@ func TestExportOnlySignIn(t *testing.T) {
 		}
 		if w := e.exportSignIn(e.user.SSOSubject); w.Code != http.StatusForbidden || sessionCookie(w) != nil {
 			t.Errorf("%s person: export-only sign-in = %d %s", status, w.Code, w.Body.String())
+		}
+	}
+}
+
+// An export-only session gets the public settings only, also an administrator's.
+func TestExportOnlySessionGetsPublicSettings(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	e := newSuspendEnv(t)
+	u, err := e.st.Users().GetUserByID(ctx, e.user.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.Role = "admin"
+	if err := e.st.Users().UpdateUser(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+	settings := func(tok string) map[string]any {
+		t.Helper()
+		var out map[string]any
+		w := doBearerJSON(t, e.srv, http.MethodGet, "/api/settings", tok, nil, nil)
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code != http.StatusOK || out["app_name"] == nil || out["keyring"] == nil {
+			t.Fatalf("settings = %d %s", w.Code, w.Body.String())
+		}
+		return out
+	}
+	w := e.idp.signIn(e.srv, map[string]any{"sub": e.user.SSOSubject, "preferred_username": e.user.Username, "org_id": suspendOrg, "role": "admin"})
+	if full := settings(sessionCookie(w).Value); full["extra_settings"] == nil {
+		t.Fatalf("an administrator's full session: %v", full)
+	}
+	e.list(t, closing)
+	tok := sessionCookie(e.idp.signIn(e.srv, map[string]any{"sub": e.user.SSOSubject, "preferred_username": e.user.Username, "org_id": suspendOrg, "role": "admin", "export_only": true})).Value
+	if u, err = e.st.Users().GetUserByID(ctx, e.user.ID); err != nil || u.Role != "admin" {
+		t.Fatalf("role %v %v", u, err)
+	}
+	out := settings(tok)
+	for _, k := range []string{"extra_settings", "db_driver", "scim_enabled", "version"} {
+		if _, found := out[k]; found {
+			t.Errorf("an export-only session read %s: %v", k, out[k])
 		}
 	}
 }
