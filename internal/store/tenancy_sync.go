@@ -293,8 +293,8 @@ func (c *chatStore) PurgeTenantRows(ctx context.Context, tenantID string) error 
 	}
 	// Retain every SFU room before its call/room rows disappear. Cleanup must finish before
 	// MarkTenantPurged may hide this org from later attempts.
-	if _, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id)
- SELECT DISTINCT tenant_id,livekit_room,'','' FROM call_sessions WHERE tenant_id=? AND livekit_room IS NOT NULL AND livekit_room<>'' ON CONFLICT DO NOTHING`), tenantID); err != nil {
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id,sfu_server,sfu_generation)
+ SELECT DISTINCT tenant_id,livekit_room,'','',sfu_server,sfu_generation FROM call_sessions WHERE tenant_id=? AND livekit_room IS NOT NULL AND livekit_room<>'' ON CONFLICT DO NOTHING`), tenantID); err != nil {
 		return err
 	}
 	// And every room a token was handed out for (single-mode call_issued_rooms): its record goes

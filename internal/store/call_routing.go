@@ -183,9 +183,17 @@ func (c *chatStore) putCallSeat(ctx context.Context, cs *CallSession, seat CallS
 	if err := c.callLeaseTx(ctx, tx, cs); err != nil {
 		return err
 	}
+	if err := c.callServerOpenTx(ctx, tx, cs); err != nil {
+		return err
+	}
 	if cs.Mode == CallModeSFULiveKit {
+		// With several call servers, only rooms this call's own server still has to end matter.
+		q, args := `SELECT COUNT(*) FROM pending_call_evictions p WHERE p.tenant_id=?`, []any{cs.TenantID}
+		if cs.SFUServer != "" {
+			q, args = q+` AND p.sfu_server=? AND NOT `+callRoomGoneSQL, append(args, cs.SFUServer)
+		}
 		var pending int
-		if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT COUNT(*) FROM pending_call_evictions WHERE tenant_id=?`), cs.TenantID).Scan(&pending); err != nil {
+		if err := tx.QueryRowContext(ctx, c.store.rebind(q), args...).Scan(&pending); err != nil {
 			return err
 		}
 		if pending != 0 {
@@ -264,7 +272,8 @@ func queueCallSeatsTx(ctx context.Context, st *SQLStore, tx *sql.Tx, where strin
 	lastCall := ""
 	for _, p := range seats {
 		if p.media != "" {
-			if _, err := tx.ExecContext(ctx, st.rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id) VALUES(?,?,?,?) ON CONFLICT DO NOTHING`), p.tenant, p.media, p.peer, p.user); err != nil {
+			if _, err := tx.ExecContext(ctx, st.rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id,sfu_server,sfu_generation)
+ SELECT ?,?,?,?,COALESCE(MAX(sfu_server),''),COALESCE(MAX(sfu_generation),0) FROM call_sessions WHERE id=? ON CONFLICT DO NOTHING`), p.tenant, p.media, p.peer, p.user, p.call); err != nil {
 				return err
 			}
 		}
@@ -294,8 +303,8 @@ func (c *chatStore) QueueCallSeatRemoval(ctx context.Context, roomID, userID str
 }
 
 func (c *chatStore) QueueCallRoomRemoval(ctx context.Context, tenantID, livekitRoom string) error {
-	_, err := c.store.db.ExecContext(ctx, c.store.rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id)
- SELECT DISTINCT c.tenant_id,c.livekit_room,'','' FROM call_sessions c JOIN tenants t ON t.id=c.tenant_id
+	_, err := c.store.db.ExecContext(ctx, c.store.rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id,sfu_server,sfu_generation)
+ SELECT DISTINCT c.tenant_id,c.livekit_room,'','',c.sfu_server,c.sfu_generation FROM call_sessions c JOIN tenants t ON t.id=c.tenant_id
  WHERE c.tenant_id=? AND c.livekit_room=? AND t.purged_at IS NULL ON CONFLICT DO NOTHING`), tenantID, livekitRoom)
 	return err
 }
@@ -325,7 +334,8 @@ func (c *chatStore) RetireStaleCallMedia(ctx context.Context, cs *CallSession, s
 		return false, err
 	}
 	defer tx.Rollback()
-	q := `SELECT COUNT(*) FROM call_sessions cs WHERE cs.id=? AND cs.tenant_id=? AND cs.room_id=? AND cs.ended_at IS NULL AND cs.epoch=? AND cs.livekit_room=?`
+	q := `SELECT COUNT(*) FROM call_sessions cs WHERE cs.id=? AND cs.tenant_id=? AND cs.room_id=? AND cs.ended_at IS NULL AND cs.epoch=? AND cs.livekit_room=?
+ AND (cs.sfu_server='' OR EXISTS(SELECT 1 FROM call_server_state o WHERE o.state='open' AND o.server=cs.sfu_server AND o.generation=cs.sfu_generation))`
 	args := []any{cs.ID, cs.TenantID, cs.RoomID, cs.Epoch, cs.LiveKitRoom}
 	if seat.UserID != "" {
 		q += ` AND EXISTS(SELECT 1 FROM call_seats s WHERE s.call_id=cs.id AND s.user_id=? AND s.peer_id=? AND s.session_hash=? AND s.media_epoch=?)`
@@ -341,8 +351,8 @@ func (c *chatStore) RetireStaleCallMedia(ctx context.Context, cs *CallSession, s
 	if live != 0 {
 		return false, nil
 	}
-	if _, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id)
- VALUES(?,?,'','') ON CONFLICT DO NOTHING`), cs.TenantID, cs.LiveKitRoom); err != nil {
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id,sfu_server,sfu_generation)
+ VALUES(?,?,'','',?,?) ON CONFLICT DO NOTHING`), cs.TenantID, cs.LiveKitRoom, cs.SFUServer, cs.SFUGeneration); err != nil {
 		return false, err
 	}
 	return true, tx.Commit()
@@ -375,7 +385,7 @@ func (c *chatStore) pendingCallEvictions(ctx context.Context, where string, args
 	if limit < 1 || limit > 200 {
 		limit = 200
 	}
-	rows, err := c.store.db.QueryContext(ctx, c.store.rebind(`SELECT p.tenant_id,p.livekit_room,p.peer_id,p.user_id,`+callServerSQL+` FROM pending_call_evictions p WHERE `+where+` ORDER BY random() LIMIT ?`), append(args, limit)...)
+	rows, err := c.store.db.QueryContext(ctx, c.store.rebind(`SELECT p.tenant_id,p.livekit_room,p.peer_id,p.user_id,`+callServerSQL+`,CASE WHEN `+callRoomGoneSQL+` THEN 1 ELSE 0 END FROM pending_call_evictions p WHERE `+where+` ORDER BY random() LIMIT ?`), append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}
@@ -383,7 +393,7 @@ func (c *chatStore) pendingCallEvictions(ctx context.Context, where string, args
 	var out []CallEviction
 	for rows.Next() {
 		var e CallEviction
-		if err := rows.Scan(&e.TenantID, &e.LiveKitRoom, &e.PeerID, &e.UserID, &e.Server); err != nil {
+		if err := rows.Scan(&e.TenantID, &e.LiveKitRoom, &e.PeerID, &e.UserID, &e.Server, &e.Gone); err != nil {
 			return nil, err
 		}
 		out = append(out, e)
@@ -461,6 +471,9 @@ func (c *chatStore) withCallLease(ctx context.Context, cs *CallSession, write fu
 		return err
 	}
 	if err := c.callLeaseTx(ctx, tx, cs); err != nil {
+		return err
+	}
+	if err := c.callServerOpenTx(ctx, tx, cs); err != nil {
 		return err
 	}
 	if err := write(tx); err != nil {

@@ -35,9 +35,9 @@ import (
 const appVersion = config.AppVersion
 
 // hostedCommands are the subcommands a hosted build runs besides the server. invalidate-grants
-// loads through config.LoadForMaintenance, which there refuses every mode but multi; version and
-// healthcheck open nothing. The others open, create or set up a single-tenant install.
-var hostedCommands = []string{"invalidate-grants", "version", "healthcheck", "blocked-calls"}
+// and call-server load through config.LoadForMaintenance, which there refuses every mode but multi;
+// version and healthcheck open nothing. The others open, create or set up a single-tenant install.
+var hostedCommands = []string{"invalidate-grants", "call-server", "version", "healthcheck", "blocked-calls"}
 
 func checkHostedCommand(args []string) error {
 	if config.HostedBuild && len(args) > 0 && !slices.Contains(hostedCommands, args[0]) {
@@ -75,6 +75,12 @@ func main() {
 			return
 		case "invalidate-grants":
 			runInvalidateGrants(os.Args[2:])
+			return
+		case "call-server":
+			if err := runCallServer(os.Args[2:], os.Stdin, os.Stdout); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
 			return
 		case "restore-attachments":
 			runRestoreAttachments(os.Args[2:])
