@@ -54,15 +54,26 @@ it('exports the chosen rooms, saves each part and says what is missing', async (
   await waitFor(() => expect(runExport).toHaveBeenCalledOnce());
   expect(request.rooms.map((r) => r.id)).toEqual(['r1']);
   expect(request.user).toEqual({ id: 'u_alice', name: 'Alice' });
-  request.onPart(new Blob(['a']), 'x-part-1.zip');
-  request.onPart(new Blob(['b']), 'x-part-2.zip');
+  // The first part stays until the person says that it was saved, and the export waits for that.
+  let goesOn = false;
+  void Promise.resolve(request.onPart(new Blob(['a']), 'x-part-1.zip', false)).then(() => { goesOn = true; });
+  const first = await screen.findByText(/x-part-1.zip/);
+  fireEvent.click(within(first).getByRole('button', { name: 'Save again' }));
+  expect(names).toEqual(['x-part-1.zip', 'x-part-1.zip']);
+  expect(goesOn).toBe(false);
+  fireEvent.click(screen.getByRole('button', { name: 'It is saved, go on' }));
+  await waitFor(() => expect(goesOn).toBe(true));
+  expect(within(first).queryByRole('button')).toBeNull();
+  expect(screen.queryByRole('button', { name: 'It is saved, go on' })).toBeNull();
+  // The last one waits for nothing and stays.
+  expect(request.onPart(new Blob(['b']), 'x-part-2.zip', true)).toBeUndefined();
   request.onProgress({ room: 'General', done: 0, rooms: 1, messages: 3, files: 1 });
   expect(await screen.findByText(/0 of 1 room done: 3 messages, 1 file. Reading General/)).toBeTruthy();
   finish({ problems: 2 });
   expect(await screen.findByText(/The export is complete. 2 items could not be exported: index.html in the last part lists what and why. It has 2 parts/)).toBeTruthy();
-  expect(names).toEqual(['x-part-1.zip', 'x-part-2.zip']);
-  fireEvent.click(within(screen.getByText(/x-part-1.zip/)).getByRole('button', { name: 'Save again' }));
-  expect(saved).toHaveBeenCalledTimes(3);
+  expect(names).toEqual(['x-part-1.zip', 'x-part-1.zip', 'x-part-2.zip']);
+  fireEvent.click(within(screen.getByText(/x-part-2.zip/)).getByRole('button', { name: 'Save again' }));
+  expect(saved).toHaveBeenCalledTimes(4);
 });
 
 it('stops when it is cancelled or left', async () => {
@@ -73,7 +84,13 @@ it('stops when it is cancelled or left', async () => {
   expect(request.signal.aborted).toBe(true);
   fireEvent.click(await screen.findByRole('button', { name: 'Export' }));
   await waitFor(() => expect(runExport).toHaveBeenCalledTimes(2));
+  // Also while a finished part waits.
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+  vi.stubGlobal('URL', Object.assign(URL, { createObjectURL: () => 'blob:test' }));
+  const waiting = request.onPart(new Blob(['a']), 'x-part-1.zip', false);
+  await screen.findByRole('button', { name: 'It is saved, go on' });
   view.unmount();
+  await waiting;
   expect(request.signal.aborted).toBe(true);
 });
 

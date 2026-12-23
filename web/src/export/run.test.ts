@@ -35,7 +35,7 @@ class World {
   readonly keys = new FakeKeyServer();
   readonly rooms = new Map<string, { name: string; kind: string; rows: Row[] }>();
   readonly files = new Map<string, Uint8Array>();
-  readonly calls: { method: string; path: string; at: number }[] = [];
+  readonly calls: { method: string; path: string; query: URLSearchParams; at: number }[] = [];
   readonly engines: CryptoEngine[] = [];
   /** Answers a request instead of the server. */
   answer: (path: string) => Response | Promise<Response> | undefined = () => undefined;
@@ -72,7 +72,7 @@ class World {
   fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const url = new URL(String(input), 'http://x');
     const method = init?.method ?? 'GET';
-    this.calls.push({ method, path: url.pathname, at: Date.now() });
+    this.calls.push({ method, path: url.pathname, query: url.searchParams, at: Date.now() });
     const held = await this.answer(url.pathname + url.search);
     if (held) return held;
     if (url.pathname.startsWith('/api/v1/keys/')) return httpFake(this.keys, 'u_alice')(input, init);
@@ -147,7 +147,7 @@ async function run(over: Partial<ExportRequest> = {}) {
   const parts: { zip: Blob; name: string }[] = [];
   const result = await runExport({
     user: { id: 'u_alice', name: 'Alice' }, appName: 'KyMessages', rooms: world.summaries(), secrets: SECRETS, signal: new AbortController().signal,
-    onProgress: () => undefined, onSignedOut: async () => false, onPart: (zip, name) => parts.push({ zip, name }), ...over,
+    onProgress: () => undefined, onSignedOut: async () => false, onPart: (zip, name) => { parts.push({ zip, name }); }, ...over,
   });
   const files = new Map<string, Uint8Array>();
   for (const p of parts) for (const [k, v] of await unzip(p.zip)) files.set(k, v);
@@ -186,7 +186,9 @@ describe('export from a browser that holds nothing', () => {
     expect(page).not.toContain('<b>Alice');
     expect(page).toContain("default-src 'none'");
     expect(page).toContain('href="files/3-1-f1.txt"');
-    expect(page).toContain('href="#m-1"');
+    expect(page).toContain('href="#m-r1-m1"');
+    expect(page).toContain('<article id="m-r1-m1">');
+    expect(page).not.toContain('not in this export');
     expect(x.text('index.html')).toContain('Everything in these rooms was exported.');
     // Neither the file keys nor the sealed text are in the export.
     for (const name of x.files.keys()) if (/\.(html|json)$/.test(name)) expect(x.text(name)).not.toMatch(/nonce_prefix|ciphertext|session_id/);
@@ -214,7 +216,7 @@ describe('export from a browser that holds nothing', () => {
     expect(messages[2].files.map((f) => f.path)).toEqual([undefined, undefined, undefined]);
     const index = x.text('index.html');
     for (const what of ['gone.txt', 'f2.txt', 'f3.txt', 'no longer available', 'damaged or was changed', 'files that this message does not name', 'its key is not in this browser']) expect(index).toContain(what);
-    expect(index).toContain('messages.html#m-2');
+    expect(index).toContain('messages.html#m-r1-m2');
   });
 
   it('says so when the account key does not open the key backup, and exports the rest', async () => {
@@ -256,15 +258,45 @@ it('keeps a deleted message as deleted, without looking for its files', async ()
   expect(world.calls.some((c) => c.path.includes('/attachments/'))).toBe(false);
 });
 
+it('hands over one part at a time, and goes on once it was taken', async () => {
+  world.room('r1', 'General');
+  for (let i = 1; i <= 6; i++) {
+    world.post('r1', { sender_id: 'bot_1', attachments: [row(`p${i}`, 40_000)] });
+    world.files.set(`p${i}`, new Uint8Array(40_000));
+  }
+  let open = 0;
+  const lasts: boolean[] = [];
+  const parts: Blob[] = [];
+  const onPart = async (zip: Blob, _: string, last: boolean) => {
+    expect(++open).toBe(1);
+    parts.push(zip);
+    lasts.push(last);
+    const asked = world.calls.length;
+    await new Promise((r) => setTimeout(r, 50));
+    // At most the two files that were under way; nothing else is read meanwhile.
+    expect(world.calls.length - asked).toBeLessThanOrEqual(2);
+    open--;
+  };
+  await run({ secrets: undefined, partBytes: 100_000, onPart });
+  expect(lasts).toEqual([false, false, true]);
+  const names = (await Promise.all(parts.map(unzip))).flatMap((p) => [...p.keys()]);
+  expect(names.filter((n) => n.includes('/files/'))).toHaveLength(6);
+  expect(new Set(names).size).toBe(names.length);
+});
+
 describe('pace', () => {
   it('reads pages of 100, at most four a second, and two files at a time', async () => {
     world.room('r1', 'General');
-    for (let i = 1; i <= 620; i++) world.post('r1', { sender_id: 'bot_1', body: `m${i}`, ...(i > 610 ? { attachments: [row(`p${i}`)] } : {}) });
+    for (let i = 1; i <= 620; i++) world.post('r1', { sender_id: 'bot_1', body: `m${i}`, ...(i > 610 ? { attachments: [row(`p${i}`)] } : [5, 6, 305, 605].includes(i) ? { attachments: [{ ...row(`none${i}`), filename: `gone${i}` }] } : {}) });
     for (let i = 611; i <= 620; i++) world.files.set(`p${i}`, new Uint8Array(1));
     const x = await run({ secrets: undefined });
     expect(x.room('1-General').messages.map((m: { seq: number }) => m.seq)).toEqual(Array.from({ length: 620 }, (_, i) => i + 1));
+    expect([...x.text('rooms/1-General/messages.html').matchAll(/<p>m(\d+)<\/p>/g)].map((m) => Number(m[1]))).toEqual(Array.from({ length: 620 }, (_, i) => i + 1));
+    // What is missing is listed in the same order, although the last pages are read first.
+    expect([...x.text('index.html').matchAll(/File: gone(\d+)/g)].map((m) => Number(m[1]))).toEqual([5, 6, 305, 605]);
     const pages = world.calls.filter((c) => c.path.endsWith('/messages'));
     expect(pages).toHaveLength(7);
+    expect(pages.every((c) => c.query.get('source') === 'primary')).toBe(true);
     for (let i = 4; i < pages.length; i++) expect(pages[i].at - pages[i - 4].at).toBeGreaterThanOrEqual(990);
     expect(world.filesPeak).toBe(2);
   });
@@ -348,16 +380,16 @@ describe('a server that is busy, away or no longer lets us in', () => {
   });
 
   it.each([
-    ['an empty page', []],
-    ['the same page again', [{ id: 'r1-m51', seq: 51, sender_id: 'bot_1', sender_name: 'Bot', body: 'x', encoding: 'plain_v1', created_at: 1, room_id: 'r1' }]],
-  ])('names the older messages when the server says there are more and lists %s', async (_, messages) => {
+    ['an empty page', 'The server did not list older messages.', []],
+    ['the same page again', 'The server sent other messages than the ones asked for.', [{ id: 'r1-m51', seq: 51, sender_id: 'bot_1', sender_name: 'Bot', body: 'x', encoding: 'plain_v1', created_at: 1, room_id: 'r1' }]],
+  ])('names the older messages when the server says there are more and lists %s', async (_, reason, messages) => {
     world.room('r1', 'First');
     for (let i = 0; i < 150; i++) world.post('r1', { sender_id: 'bot_1', body: `s${i}` });
     let asked = 0;
     world.answer = (path) => (path.includes('/r1/messages?before=51') && asked++ < 5 ? json({ messages, has_more: true }) : undefined);
     const x = await run({ secrets: undefined });
     expect(x.result).toEqual({ problems: 1, stopped: undefined });
-    expect(x.room('1-First').room.problems).toEqual([{ what: 'Older messages of this room', reason: 'The server did not list older messages.' }]);
+    expect(x.room('1-First').room.problems).toEqual([{ what: 'Older messages of this room', reason }]);
     expect(asked).toBe(1);
   });
 
@@ -367,6 +399,47 @@ describe('a server that is busy, away or no longer lets us in', () => {
     world.answer = (path) => (path.includes('/r1/messages') ? json({ messages: [], has_more: true }) : undefined);
     const x = await run({ secrets: undefined });
     expect(x.room('1-First').room.problems).toEqual([{ what: 'The messages of this room', reason: 'The server did not list older messages.' }]);
+  });
+
+  const plain = (seq: number) => ({ id: `r1-m${seq}`, seq, sender_id: 'bot_1', sender_name: 'Bot', body: 'x', encoding: 'plain_v1', created_at: 1_700_000_000_000 + seq, room_id: 'r1' });
+  const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => plain(from + i));
+  const NOT_SENT = 'The server did not send them.';
+  const OTHERS = { what: 'Older messages of this room', reason: 'The server sent other messages than the ones asked for.' };
+  it.each<[string, string, object, object[], number]>([
+    ['ends before the newest message', 'before=151', { messages: range(1, 90), has_more: false }, [{ what: 'Messages number 91 to 150', reason: NOT_SENT }], 90],
+    ['is empty', 'before=151', { messages: [], has_more: false }, [{ what: 'Messages number 1 to 150', reason: NOT_SENT }], 0],
+    ['ends before the oldest message', 'before=151', { messages: range(51, 150), has_more: false }, [{ what: 'Messages number 1 to 50', reason: NOT_SENT }], 100],
+    ['leaves messages out in the middle', 'before=151', { messages: [...range(51, 60), ...range(62, 100), ...range(111, 150)], has_more: true }, [{ what: 'Messages number 101 to 110', reason: NOT_SENT }, { what: 'Message number 61', reason: NOT_SENT }], 139],
+    ['leaves out the newest of the older messages', 'before=51', { messages: range(1, 49), has_more: false }, [{ what: 'Message number 50', reason: NOT_SENT }], 149],
+    ['does not say whether there is more', 'before=51', { messages: range(1, 50) }, [{ what: 'Older messages of this room', reason: 'The server did not say whether there are older messages.' }], 100],
+    ['is in the wrong order', 'before=51', { messages: range(1, 50).reverse(), has_more: false }, [OTHERS], 100],
+    ['lists a message twice', 'before=51', { messages: [...range(1, 50), plain(50)], has_more: false }, [OTHERS], 100],
+    ['lists newer messages', 'before=51', { messages: range(1, 51), has_more: false }, [OTHERS], 100],
+    ['is of another room', 'before=51', { messages: range(1, 50).map((m) => ({ ...m, room_id: 'r2' })), has_more: false }, [OTHERS], 100],
+  ])('names the messages that are missing when a page %s', async (_, page, answer, problems, count) => {
+    world.room('r1', 'First');
+    for (let i = 0; i < 150; i++) world.post('r1', { sender_id: 'bot_1', body: 'x' });
+    world.answer = (path) => (path.includes(`/r1/messages?${page}&`) ? json(answer) : undefined);
+    const x = await run({ secrets: undefined });
+    expect(x.room('1-First').room.problems).toEqual(problems);
+    expect(x.result.problems).toBe(problems.length);
+    const seqs = x.room('1-First').messages.map((m: { seq: number }) => m.seq) as number[];
+    expect(seqs).toHaveLength(count);
+    expect(seqs).toEqual([...seqs].sort((a, b) => a - b));
+    // Said where the reader looks: in the index, at the top of the room, and where they are missing.
+    const { what } = problems[0] as { what: string };
+    expect(x.text('index.html')).toContain(what);
+    expect(x.text('rooms/1-First/messages.html').split(what)).toHaveLength(what.startsWith('Message') ? 3 : 2);
+  });
+
+  it('leads a reply whose message is missing to a note, and any other to its message', async () => {
+    world.room('r1', 'First');
+    for (let i = 0; i < 150; i++) world.post('r1', { sender_id: 'bot_1', body: 'x', ...(i === 120 ? { reply_to_id: 'r1-m2' } : i === 121 ? { reply_to_id: 'r1-m60' } : {}) });
+    world.answer = (path) => (path.includes('/r1/messages?before=51&') ? json({ messages: range(10, 50), has_more: false }) : undefined);
+    const page = (await run({ secrets: undefined })).text('rooms/1-First/messages.html');
+    expect(page).toContain('<span id="m-r1-m2"></span>Some messages here are replies to messages that are not in this export.');
+    expect(page).toContain('href="#m-r1-m60"');
+    expect(page.match(/id="m-r1-m60"/g)).toHaveLength(1);
   });
 
   it('asks only once when the answer is no', async () => {

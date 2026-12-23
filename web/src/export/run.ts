@@ -9,7 +9,7 @@ import { attachmentView } from '../components/chat/MessageRow';
 import { cleanName } from '../crypto/attachments';
 import type { KeyringWrapSecrets } from '../crypto/identity';
 import { sleep } from '../crypto/records';
-import { indexHTML, roomHTML, roomJSON, roomTitle, senderName, type Entry, type ExportedFile, type RoomExport } from './pages';
+import { indexHTML, roomTitle, RoomWriter, senderName, type Entry, type ExportedFile, type RoomExport } from './pages';
 import { crc32, ZipWriter } from './zip';
 
 /** A part is closed once the next file would take it past this. */
@@ -47,8 +47,8 @@ export interface ExportRequest {
   onProgress: (p: Progress) => void;
   /** The sign-in ended. Answers true once the same person is signed in again, false to stop here (also when cancelled). */
   onSignedOut: () => Promise<boolean>;
-  /** Takes each finished zip. */
-  onPart: (zip: Blob, name: string) => void;
+  /** Takes each finished zip. The export goes on once it answers, and keeps nothing of a part it handed over. */
+  onPart: (zip: Blob, name: string, last: boolean) => Promise<void> | void;
   partBytes?: number;
 }
 
@@ -111,18 +111,22 @@ export async function runExport(req: ExportRequest): Promise<{ problems: number;
 
   let zip = new ZipWriter(at);
   let parts = 0;
-  const closePart = (last: boolean) => {
+  const closePart = async (last: boolean) => {
     parts++;
-    req.onPart(zip.finish(), last && parts === 1 ? `${base}.zip` : `${base}-part-${parts}.zip`);
+    const done = zip.finish();
     zip = new ZipWriter(at);
+    await req.onPart(done, last && parts === 1 ? `${base}.zip` : `${base}-part-${parts}.zip`, last);
+    signal.throwIfAborted();
   };
   const full = (next: number) => zip.count > 0 && (zip.size + next > partBytes || zip.count >= PART_FILES);
+  // One at a time: files that finish together never share a place, and wait while a part is handed over.
+  const writing = limiter(1);
   const add = async (path: string, data: Blob) => {
     const crc = await crc32(data);
-    signal.throwIfAborted(); // a cancelled export hands over nothing more
-    // From here on nothing waits, so files that finish together never share a place.
-    if (full(data.size)) closePart(false);
-    zip.add(path, data, crc);
+    await writing(async () => { // refuses once cancelled, so nothing more is handed over
+      if (full(data.size)) await closePart(false);
+      zip.add(path, data, crc);
+    }, signal);
   };
 
   // --- Reading ---
@@ -170,8 +174,17 @@ export async function runExport(req: ExportRequest): Promise<{ problems: number;
     return { msg: { ...m, envelope: undefined, original: undefined, files: undefined, attachments: [] }, files, problem };
   };
 
+  // Decides whether a room is complete. The server numbers a room's messages 1, 2, 3 … and a deleted
+  // message keeps its number, so every number below `before` has to arrive: what does not is a problem
+  // of the room, whatever the server says about having more.
   const readRoom = async (r: RoomExport, dir: string): Promise<void> => {
-    const entries: Entry[] = [];
+    const out = new RoomWriter(dir, names);
+    r.dir = dir;
+    const missing = (from: number, to: number) => {
+      const p = { what: from === to ? `Message number ${from}` : `Messages number ${from} to ${to}`, reason: 'The server did not send them.' };
+      r.problems.push(p);
+      out.gap(p);
+    };
     // The messages below this one are still to be read; 1 when there are none.
     let before = r.room.last_seq + 1;
     try {
@@ -179,36 +192,55 @@ export async function runExport(req: ExportRequest): Promise<{ problems: number;
       // Newest first, from where the room stood when the list was read.
       while (before > 1) {
         if (stopped) throw stopped;
-        const page = await paced(() => fetchSealedMessages(r.room.id, { before, limit: PAGE, signal }));
+        const page = await paced(() => fetchSealedMessages(r.room.id, { before, limit: PAGE, primary: true, signal }));
+        const [oldest, newest] = [page.messages[0], page.messages.at(-1)];
+        if (page.messages.some((m, i) => m.room_id !== r.room.id || m.seq < 1 || (i > 0 && m.seq <= page.messages[i - 1].seq)) || (newest && newest.seq >= before)) {
+          throw new Error('The server sent other messages than the ones asked for.');
+        }
+        if (page.has_more && !oldest) throw new Error('The server did not list older messages.');
         const read = await Promise.all(page.messages.map((m) => readMessage(dir, m)));
-        read.sort((a, b) => b.msg.seq - a.msg.seq);
-        entries.push(...read);
+        // Newest first, as the whole room is read: each run without a gap is written at once.
+        let end = read.length;
+        for (let i = read.length - 1; i >= 0; i--) {
+          const next = i + 1 < read.length ? read[i + 1].msg.seq : before;
+          if (read[i].msg.seq === next - 1) continue;
+          out.add(read.slice(i + 1, end));
+          missing(read[i].msg.seq + 1, next - 1);
+          end = i + 1;
+        }
+        out.add(read.slice(0, end));
+        for (const e of read) note(r, e);
+        r.messages += read.length;
         total.messages += read.length;
         report(roomTitle(r.room));
-        const oldest = page.has_more ? read.at(-1)?.msg.seq ?? before : 1;
-        if (oldest >= before) throw new Error('The server did not list older messages.');
-        before = oldest;
+        before = oldest?.seq ?? before;
+        if (!page.has_more) {
+          if (before > 1) missing(1, before - 1);
+          before = 1;
+        }
       }
     } catch (e) {
       if (e instanceof Stopped) stopped = e;
       r.problems.push({
-        what: entries.length > 0 ? 'Older messages of this room' : 'The messages of this room',
+        what: r.messages > 0 ? 'Older messages of this room' : 'The messages of this room',
         reason: e instanceof Stopped ? 'The export stopped before them.' : statusOf(e) === 404 ? 'This room is no longer available to you.' : text(e),
       });
     }
-    entries.reverse();
-    r.dir = dir;
-    r.messages = entries.length;
-    for (const e of entries) {
-      const about = { seq: e.msg.seq, at: e.msg.created_at, sender: senderName(e.msg) };
-      if (e.problem) r.problems.push({ ...about, what: 'Message', reason: e.problem });
-      for (const f of e.files) {
-        if (f.problem) r.problems.push({ ...about, what: `File: ${f.name}`, reason: f.problem });
-        else r.files++;
-      }
+    r.problems.sort((a, b) => (a.at ?? 0) - (b.at ?? 0)); // the room itself, then its messages, oldest first
+    const { html, json } = out.finish(r);
+    r.detail = undefined; // written; the index needs only the counts and the problems
+    await add(`${dir}/messages.html`, html);
+    await add(`${dir}/messages.json`, json);
+  };
+
+  /** Counts a message's files, and lists what could not be read of it. */
+  const note = (r: RoomExport, e: Entry) => {
+    const about = { id: e.msg.id, at: e.msg.created_at, sender: senderName(e.msg) };
+    if (e.problem) r.problems.push({ ...about, what: 'Message', reason: e.problem });
+    for (const f of e.files) {
+      if (f.problem) r.problems.push({ ...about, what: `File: ${f.name}`, reason: f.problem });
+      else r.files++;
     }
-    await add(`${dir}/messages.html`, roomHTML(r, dir, entries, names));
-    await add(`${dir}/messages.json`, roomJSON(r, entries, names));
   };
 
   const width = String(rooms.length).length;
@@ -225,9 +257,9 @@ export async function runExport(req: ExportRequest): Promise<{ problems: number;
   if (stopped) notes.unshift(stopped.message);
   // Counted before it is added: the index can itself open the last part.
   const index = (n: number) => indexHTML({ title: `${req.appName} export`, account: req.user.name, at, parts: n, rooms: results, notes });
-  if (full(index(parts + 1).size)) closePart(false);
+  if (full(index(parts + 1).size)) await closePart(false);
   await add('index.html', index(parts + 1));
-  closePart(true);
+  await closePart(true);
   report('');
   return { problems: results.reduce((n, r) => n + r.problems.length, 0), stopped: (stopped as Stopped | undefined)?.message };
 }

@@ -24,7 +24,7 @@ export interface Entry {
 /** Something of the user's that the export does not hold. */
 export interface Problem {
   /** The message it belongs to; absent for the room itself. */
-  seq?: number;
+  id?: string;
   at?: number;
   sender?: string;
   what: string;
@@ -67,25 +67,18 @@ table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:.3rem .5
 `;
 const TAIL = '</body></html>\n';
 
-// Built a few hundred messages at a time, so a long room never needs one huge string.
-const CHUNK = 500;
-function chunked(entries: Entry[], one: (e: Entry, i: number) => string): string[] {
-  const out: string[] = [];
-  for (let i = 0; i < entries.length; i += CHUNK) out.push(entries.slice(i, i + CHUNK).map((e, k) => one(e, i + k)).join(''));
-  return out;
-}
+const anchor = (id: string) => `m-${id}`;
 
 function fileHTML(f: ExportedFile, dir: string): string {
   if (f.path === undefined) return `<p class="problem">File: ${esc(f.name)} (not in this export: ${esc(f.problem ?? '')})</p>`;
   return `<p>File: <a href="${href(f.path.slice(dir.length + 1))}" download>${esc(f.name)}</a> <small>${f.size} bytes</small></p>`;
 }
 
-function messageHTML(e: Entry, dir: string, names: ReadonlyMap<string, string>, seqs: ReadonlyMap<string, number>): string {
+function messageHTML(e: Entry, dir: string, names: ReadonlyMap<string, string>): string {
   const m = e.msg;
   const notes = [plaintextLabel(m), trustLabel(m)].filter((n): n is string => n !== null);
-  const replied = m.reply_to_id && !m.deleted_at ? seqs.get(m.reply_to_id) : undefined;
-  return `<article id="m-${m.seq}"><strong>${esc(senderName(m))}</strong> ${when(m.created_at)}${m.edited_at && !m.deleted_at ? ' <small>(edited)</small>' : ''}` +
-    (m.reply_to_id && !m.deleted_at ? `<br><small>${replied === undefined ? 'Reply to a message that is not in this export' : `<a href="#m-${replied}">Reply to an earlier message</a>`}</small>` : '') +
+  return `<article id="${esc(anchor(m.id))}"><strong>${esc(senderName(m))}</strong> ${when(m.created_at)}${m.edited_at && !m.deleted_at ? ' <small>(edited)</small>' : ''}` +
+    (m.reply_to_id && !m.deleted_at ? `<br><small><a href="#${href(anchor(m.reply_to_id))}">Reply to an earlier message</a></small>` : '') +
     (m.deleted_at ? '<p><em>Message deleted</em></p>' : m.body ? `<p>${esc(m.body)}</p>` : '') +
     (e.problem ? `<p class="problem">${esc(e.problem)}</p>` : '') +
     e.files.map((f) => fileHTML(f, dir)).join('') +
@@ -94,43 +87,68 @@ function messageHTML(e: Entry, dir: string, names: ReadonlyMap<string, string>, 
     '</article>\n';
 }
 
-/** messages.html of a room; entries oldest first. */
-export function roomHTML(r: RoomExport, dir: string, entries: Entry[], names: ReadonlyMap<string, string>): Blob {
-  const seqs = new Map(entries.map((e) => [e.msg.id, e.msg.seq]));
-  const members = r.detail?.members.map((m) => names.get(m.user_id) ?? m.user_id) ?? [];
-  const whole = r.problems.filter((p) => p.seq === undefined);
-  return new Blob([
-    head(roomTitle(r.room)),
-    `<p><a href="../../index.html">All rooms</a></p><h1>${esc(roomTitle(r.room))}</h1>`,
-    r.room.topic ? `<p>${esc(r.room.topic)}</p>` : '',
-    members.length > 0 ? `<p><small>Members: ${esc(members.join(', '))}</small></p>` : '',
-    ...whole.map((p) => `<p class="problem">${esc(p.what)}: ${esc(p.reason)}</p>`),
-    ...chunked(entries, (e) => messageHTML(e, dir, names, seqs)),
-    TAIL,
-  ], { type: 'text/html' });
-}
-
 const iso = (ms: number | undefined) => (ms === undefined ? undefined : new Date(ms).toISOString());
 
-/** messages.json of a room: the same, for another program to read. */
-export function roomJSON(r: RoomExport, entries: Entry[], names: ReadonlyMap<string, string>): Blob {
-  const { room } = r;
-  const about = {
-    id: room.id, kind: room.kind, name: room.name, topic: room.topic, created_at: iso(room.created_at), closed_at: iso(room.closed_at),
-    members: r.detail?.members.map((m) => ({ id: m.user_id, name: names.get(m.user_id), role: m.role, joined_at: iso(m.joined_at) })),
-    problems: r.problems.filter((p) => p.seq === undefined).map((p) => ({ what: p.what, reason: p.reason })),
-  };
-  const message = ({ msg: m, files, problem }: Entry) => JSON.stringify({
+function messageJSON({ msg: m, files, problem }: Entry): string {
+  return JSON.stringify({
     id: m.id, seq: m.seq, sent_at: iso(m.created_at), edited_at: iso(m.edited_at), deleted_at: iso(m.deleted_at),
     sender_id: m.sender_id, sender: senderName(m), reply_to_id: m.reply_to_id, text: m.body, encrypted: m.encoding === 'e2ee_room_v1',
     problem, notes: [plaintextLabel(m), trustLabel(m)].filter((n) => n !== null),
     files, reactions: m.reactions.map((x) => ({ emoji: x.emoji, user_ids: x.user_ids })),
   });
-  return new Blob([
-    `{"room":${JSON.stringify(about)},"messages":[\n`,
-    ...chunked(entries, (e, i) => `${i > 0 ? ',\n' : ''}${message(e)}`),
-    '\n]}\n',
-  ], { type: 'application/json' });
+}
+
+/**
+ * messages.html and messages.json of a room (the same, for another program to read), written as its
+ * pages arrive, newest page first. Each page becomes two Blobs at once, so of a long room only these
+ * are held and none of its messages.
+ */
+export class RoomWriter {
+  private readonly html: Blob[] = [];
+  private readonly json: Blob[] = [];
+  /** Messages that were replied to and not written yet. */
+  private readonly awaited = new Set<string>();
+
+  constructor(private readonly dir: string, private readonly names: ReadonlyMap<string, string>) {}
+
+  /** Adds messages, oldest first, that are all older than those added before. */
+  add(entries: Entry[]): void {
+    if (entries.length === 0) return;
+    for (const { msg } of entries) if (msg.reply_to_id && !msg.deleted_at) this.awaited.add(msg.reply_to_id);
+    for (const { msg } of entries) this.awaited.delete(msg.id);
+    this.html.push(new Blob([entries.map((e) => messageHTML(e, this.dir, this.names)).join('')]));
+    this.json.push(new Blob([(this.json.length > 0 ? [...entries.map(messageJSON), ''] : entries.map(messageJSON)).join(',\n')]));
+  }
+
+  /** Marks where messages are missing: older than those added before, newer than the next ones. */
+  gap(problem: Problem): void {
+    this.html.push(new Blob([`<p class="problem">${esc(problem.what)}: ${esc(problem.reason)}</p>`]));
+  }
+
+  finish(r: RoomExport): { html: Blob; json: Blob } {
+    const { room } = r;
+    const members = r.detail?.members.map((m) => this.names.get(m.user_id) ?? m.user_id) ?? [];
+    const whole = r.problems.filter((p) => p.id === undefined);
+    const about = {
+      id: room.id, kind: room.kind, name: room.name, topic: room.topic, created_at: iso(room.created_at), closed_at: iso(room.closed_at),
+      members: r.detail?.members.map((m) => ({ id: m.user_id, name: this.names.get(m.user_id), role: m.role, joined_at: iso(m.joined_at) })),
+      problems: whole.map((p) => ({ what: p.what, reason: p.reason })),
+    };
+    return {
+      html: new Blob([
+        head(roomTitle(room)),
+        `<p><a href="../../index.html">All rooms</a></p><h1>${esc(roomTitle(room))}</h1>`,
+        room.topic ? `<p>${esc(room.topic)}</p>` : '',
+        members.length > 0 ? `<p><small>Members: ${esc(members.join(', '))}</small></p>` : '',
+        ...whole.map((p) => `<p class="problem">${esc(p.what)}: ${esc(p.reason)}</p>`),
+        // Where the links of replies to messages that are missing lead.
+        this.awaited.size > 0 ? `<p class="problem">${[...this.awaited].map((id) => `<span id="${esc(anchor(id))}"></span>`).join('')}Some messages here are replies to messages that are not in this export.</p>` : '',
+        ...this.html.reverse(),
+        TAIL,
+      ], { type: 'text/html' }),
+      json: new Blob([`{"room":${JSON.stringify(about)},"messages":[\n`, ...this.json.reverse(), '\n]}\n'], { type: 'application/json' }),
+    };
+  }
 }
 
 /** index.html: the rooms, and everything of the user's that is not in the export. */
@@ -146,7 +164,7 @@ export function indexHTML(x: { title: string; account: string; at: Date; parts: 
     ...x.rooms.map((r) => `<tr><td>${r.dir === undefined ? esc(roomTitle(r.room)) : `<a href="${href(`${r.dir}/messages.html`)}">${esc(roomTitle(r.room))}</a>`}</td><td>${r.dir === undefined ? 'Not exported' : `${count(r.messages, 'message')}, ${count(r.files, 'file')}`}</td></tr>`),
     `</table><h2>Not in this export</h2>`,
     problems.length === 0 ? '<p>Everything in these rooms was exported.</p>' : '<table><tr><th>Room</th><th>Sent</th><th>What</th><th>Why</th></tr>',
-    ...problems.map(({ r, p }) => `<tr><td>${esc(roomTitle(r.room))}</td><td>${p.at === undefined ? '' : when(p.at)}${p.sender === undefined ? '' : ` ${esc(p.sender)}`}</td><td>${r.dir !== undefined && p.seq !== undefined ? `<a href="${href(`${r.dir}/messages.html`)}#m-${p.seq}">${esc(p.what)}</a>` : esc(p.what)}</td><td>${esc(p.reason)}</td></tr>`),
+    ...problems.map(({ r, p }) => `<tr><td>${esc(roomTitle(r.room))}</td><td>${p.at === undefined ? '' : when(p.at)}${p.sender === undefined ? '' : ` ${esc(p.sender)}`}</td><td>${r.dir !== undefined && p.id !== undefined ? `<a href="${href(`${r.dir}/messages.html`)}#${href(anchor(p.id))}">${esc(p.what)}</a>` : esc(p.what)}</td><td>${esc(p.reason)}</td></tr>`),
     problems.length === 0 ? '' : '</table>',
     TAIL,
   ], { type: 'text/html' });

@@ -215,19 +215,24 @@ export async function fetchMessages(
   return { ...page, messages: await openMessages(page.messages) };
 }
 
-/** A page of messages as stored: the encrypted ones still sealed (chat/e2ee.ts openMessage). */
+/**
+ * A page of messages as stored: the encrypted ones still sealed (chat/e2ee.ts openMessage).
+ * `primary` is for a reader that needs every message: the server reads no copy that may lag, and an
+ * answer that does not say whether there is more is refused.
+ */
 export async function fetchSealedMessages(
   roomId: string,
-  opts: { before?: number; after?: number; limit?: number; signal?: AbortSignal } = {},
+  opts: { before?: number; after?: number; limit?: number; primary?: boolean; signal?: AbortSignal } = {},
 ): Promise<ChatMessagesPage> {
   const qs = new URLSearchParams();
   if (opts.before && opts.before > 0) qs.set('before', String(opts.before));
   if (opts.after && opts.after > 0) qs.set('after', String(opts.after));
   if (opts.limit && opts.limit > 0) qs.set('limit', String(opts.limit));
+  if (opts.primary) qs.set('source', 'primary');
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
-  return parseMessagesPage(
-    await apiJSON(`/api/v1/rooms/${encodeURIComponent(roomId)}/messages${suffix}`, { signal: opts.signal }, 'Could not load messages'),
-  );
+  const answer = await apiJSON(`/api/v1/rooms/${encodeURIComponent(roomId)}/messages${suffix}`, { signal: opts.signal }, 'Could not load messages');
+  if (opts.primary && typeof obj(answer).has_more !== 'boolean') throw new Error('The server did not say whether there are older messages.');
+  return parseMessagesPage(answer);
 }
 
 /** One message, read from the primary: the exact row a slim edit frame names. */

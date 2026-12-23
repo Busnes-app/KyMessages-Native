@@ -13,7 +13,7 @@ import { runExport, type Progress } from '../export/run';
 
 type State =
   | { kind: 'idle' }
-  | { kind: 'running'; progress?: Progress; signedOut?: (again: boolean) => void }
+  | { kind: 'running'; progress?: Progress; signedOut?: (again: boolean) => void; saved?: () => void }
   | { kind: 'done'; problems: number; stopped?: string };
 
 const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`;
@@ -24,7 +24,8 @@ export const ExportPanel: React.FC<{ user: SessionUser; appName: string }> = ({ 
   const [rooms, setRooms] = useState<ChatRoomSummary[] | null>(null);
   const [left, setLeft] = useState<ReadonlySet<string>>(new Set());
   const [state, setState] = useState<State>({ kind: 'idle' });
-  const [parts, setParts] = useState<{ zip: Blob; name: string }[]>([]);
+  // Only the newest part still has its zip: a large export would fill the memory otherwise.
+  const [parts, setParts] = useState<{ zip?: Blob; name: string; size: number }[]>([]);
   const [error, setError] = useState('');
   const run = useRef<AbortController | null>(null);
 
@@ -74,9 +75,19 @@ export const ExportPanel: React.FC<{ user: SessionUser; appName: string }> = ({ 
           } }));
           mine.signal.addEventListener('abort', () => resolve(false), { once: true });
         }),
-        onPart: (zip, name) => {
+        onPart: (zip, name, last) => {
           saveBlob(zip, name);
-          setParts((p) => [...p, { zip, name }]);
+          setParts((p) => [...p, { zip, name, size: zip.size }]);
+          if (last) return;
+          // A browser may refuse a download without a word, so the person says when it is there.
+          return new Promise<void>((resolve) => {
+            setState((s) => ({ ...s, kind: 'running', saved: () => {
+              setParts((p) => p.map(({ name: n, size }) => ({ name: n, size })));
+              setState((now) => ({ ...now, saved: undefined }));
+              resolve();
+            } }));
+            mine.signal.addEventListener('abort', () => resolve(), { once: true });
+          });
         },
       });
       setState({ kind: 'done', ...result });
@@ -106,7 +117,7 @@ export const ExportPanel: React.FC<{ user: SessionUser; appName: string }> = ({ 
     setState({ kind: 'idle' });
   };
 
-  const { progress, signedOut } = state.kind === 'running' ? state : {};
+  const { progress, signedOut, saved } = state.kind === 'running' ? state : {};
   return (
     <section className="panel" aria-labelledby="export-title" style={{ display: 'flex', flexDirection: 'column', gap: '12px', fontSize: '14px', overflowWrap: 'anywhere' }}>
       <h2 id="export-title" style={{ fontSize: '15px' }}>Export your messages</h2>
@@ -159,12 +170,12 @@ export const ExportPanel: React.FC<{ user: SessionUser; appName: string }> = ({ 
         </div>
       )}
       <div role="status">
-        {running && !signedOut && (
+        {running && !signedOut && !saved && (
           <p>
             {progress
               ? `${progress.done} of ${plural(progress.rooms, 'room')} done: ${plural(progress.messages, 'message')}, ${plural(progress.files, 'file')}.${progress.room ? ` Reading ${progress.room}…` : ''}`
               : 'Opening your keys…'}
-            {' '}Keep this page open. If your browser asks to download several files, allow it.
+            {' '}Keep this page open. A large export comes in parts, and after each part you are asked whether it was saved.
           </p>
         )}
         {state.kind === 'done' && (
@@ -183,12 +194,21 @@ export const ExportPanel: React.FC<{ user: SessionUser; appName: string }> = ({ 
           <button type="button" className="btn-secondary" onClick={() => signedOut(false)}>Stop here and save what was read</button>
         </div>
       )}
+      {saved && !signedOut && (
+        <div className="dr-alert dr-alert-warn" role="alert" style={{ flexWrap: 'wrap' }}>
+          <span>
+            Part {parts.length} is finished, and the export is waiting. This page keeps only the newest part: check that the
+            file is in your downloads and save it again if it is not. Then go on.
+          </span>
+          <button type="button" onClick={saved}>It is saved, go on</button>
+        </div>
+      )}
       {parts.length > 0 && (
         <ul style={{ margin: 0, paddingLeft: '18px' }}>
           {parts.map((p) => (
             <li key={p.name} style={{ overflowWrap: 'anywhere' }}>
-              {p.name} ({formatBytes(p.zip.size)}){' '}
-              <button type="button" className="btn-secondary" onClick={() => saveBlob(p.zip, p.name)}>Save again</button>
+              {p.name} ({formatBytes(p.size)}){' '}
+              {p.zip && <button type="button" className="btn-secondary" onClick={() => p.zip && saveBlob(p.zip, p.name)}>Save again</button>}
             </li>
           ))}
         </ul>
