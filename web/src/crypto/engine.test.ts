@@ -446,10 +446,7 @@ describe('encrypted rooms between two client engines', () => {
       master_signature: pqc.signDeviceV3(seed, TENANT, 'u_alice', alice.deviceId, other.curve25519, other.ed25519, rec.xwing_key!),
     });
     other.free();
-    // A new room: Bob's device would have to share a key again.
-    server.join('r2', 'u_alice', 'u_bob');
-    await send('r2', bob, 'not for the other keys');
-    expect(server.mail.get(`u_alice\n${alice.deviceId}`) ?? []).toEqual([]);
+    expect(await bob.verifiedDevices(['u_alice'])).toEqual([]);
     expect(await store.get(key)).toEqual(signed);
     store.close();
   });

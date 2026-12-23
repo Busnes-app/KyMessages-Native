@@ -58,6 +58,10 @@ describe('hosted gate: the keyring key opens Chat with no prompt (§7 item 1)', 
     expect(screen.queryByTestId('recovery-key')).toBeNull();
     expect(prepare).not.toHaveBeenCalled(); // the 56-character key flow never starts
     expect(create).toHaveBeenCalledTimes(1);
+    // Gone from the server later, the answer given then makes no second one.
+    act(() => fake.setFakeIdentity({ state: 'none', quarantined: true }));
+    expect((await screen.findByRole('alert')).textContent).toContain('the server says there are none');
+    expect(create).toHaveBeenCalledTimes(1);
   });
 
   it('creates nothing for someone who used Chat before, or in a browser that held an identity', async () => {
