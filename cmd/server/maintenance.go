@@ -37,8 +37,9 @@ func leasedJobs(st store.Store) jobGate {
 // mail once a minute. done closes between ticks,
 // so shutdown can wait for it before the store closes.
 // In multi mode (shared) it also prunes the shared limits, spent challenges and lobby sessions;
-// keepIdleGuests (nil: never) says when idle lobby sessions must stay.
-func maintenanceLoop(ctx context.Context, st store.Store, gate jobGate, shared bool, keepIdleGuests func(context.Context) bool, done chan<- struct{}) {
+// keepIdleGuests (nil: never) says when idle lobby sessions must stay. Audit rows go after
+// auditDays (0: never).
+func maintenanceLoop(ctx context.Context, st store.Store, gate jobGate, shared bool, auditDays int, keepIdleGuests func(context.Context) bool, done chan<- struct{}) {
 	defer close(done)
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
@@ -51,6 +52,7 @@ func maintenanceLoop(ctx context.Context, st store.Store, gate jobGate, shared b
 				sweepPairings(ctx, st)
 				sweepSuiteReplay(ctx, st)
 				sweepE2EEMailbox(ctx, st)
+				sweepAudit(ctx, st, auditDays, time.Now())
 				if shared {
 					sweepShared(ctx, st, keepIdleGuests != nil && keepIdleGuests(ctx))
 				}
@@ -80,6 +82,17 @@ func sweepSuiteReplay(ctx context.Context, st store.Store) {
 	defer cancel()
 	if err := st.SuiteReplay().Prune(run, time.Now().Unix()); err != nil && ctx.Err() == nil {
 		log.Printf("[SUITE] replay ledger sweep failed: %v", err)
+	}
+}
+
+func sweepAudit(ctx context.Context, st store.Store, days int, now time.Time) {
+	if days == 0 {
+		return
+	}
+	run, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if _, err := st.Audit().PruneAudit(run, now.AddDate(0, 0, -days)); err != nil && ctx.Err() == nil {
+		log.Printf("[AUDIT] sweep of old audit rows failed: %v", err)
 	}
 }
 
