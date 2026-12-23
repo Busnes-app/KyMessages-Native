@@ -1,4 +1,5 @@
 import { errorMessage, secureFetch } from '../api';
+import { orgRetryMs } from '../orgActive';
 import { arr, bool, count, obj, opt, str } from '../dto';
 import { sealedIds, type FileDescriptor, type Provenance } from '../crypto/attachments';
 import { openMessage, openMessages, sealRoomMessage } from './e2ee';
@@ -639,6 +640,9 @@ export interface ChatSocketHandlers {
   onReconnect: () => void;
   /** The server closed the socket as a policy violation (1008): for a guest, its session ended. */
   onPolicyClose?: () => void;
+  /** Asked when the server refuses a connection, or closes it as unavailable: is it because the
+   * organization is not active? A refused upgrade does not say why. */
+  orgNotActive?: () => Promise<boolean>;
 }
 
 /** The server's close code for a session it cannot serve right now (RFC 6455 1013). */
@@ -658,6 +662,9 @@ export class ChatSocket {
   // "unavailable"; an `unavailable` event before it is only a hint and may be lost): the status
   // stays 'unavailable' through the reconnect attempts until a socket is live again.
   private unavailable = false;
+  // It is unavailable because the organization is not active: the status says so, and it tries
+  // again only every 30 to 60 seconds.
+  private orgInactive = false;
   private attempt = 0;
   private hasConnectedOnce = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -678,7 +685,7 @@ export class ChatSocket {
       return;
     }
 
-    this.handlers.onStatus(this.unavailable ? 'unavailable' : this.hasConnectedOnce ? 'reconnecting' : 'connecting');
+    this.handlers.onStatus(this.downStatus(this.hasConnectedOnce ? 'reconnecting' : 'connecting'));
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const url = `${proto}//${window.location.host}${this.wsPath}`;
 
@@ -690,8 +697,10 @@ export class ChatSocket {
       return;
     }
     this.ws = socket;
+    let opened = false;
 
     socket.onopen = () => {
+      opened = true;
       if (this.closed || this.ws !== socket) {
         socket.close();
         return;
@@ -700,6 +709,7 @@ export class ChatSocket {
       this.hasConnectedOnce = true;
       this.attempt = 0;
       this.unavailable = false;
+      this.orgInactive = false;
       this.handlers.onStatus('live');
       this.startPing();
       if (isReconnect) {
@@ -749,6 +759,7 @@ export class ChatSocket {
       if (ev?.code === CLOSE_TRY_AGAIN_LATER && ev.reason === CLOSE_REASON_UNAVAILABLE) this.unavailable = true;
       if (ev?.code === CLOSE_POLICY_VIOLATION) this.handlers.onPolicyClose?.();
       this.scheduleReconnect();
+      if (this.unavailable || !opened) void this.askWhy();
     };
   }
 
@@ -856,7 +867,7 @@ export class ChatSocket {
 
   private scheduleReconnect(): void {
     if (this.closed || this.revoked) return;
-    this.handlers.onStatus(this.unavailable ? 'unavailable' : 'reconnecting');
+    this.handlers.onStatus(this.downStatus('reconnecting'));
     // Half the backoff is random, so the sockets one outage closed together come back spread out.
     const baseMs = Math.min(1000 * 2 ** this.attempt, 15000);
     this.attempt = Math.min(this.attempt + 1, 6);
@@ -864,6 +875,28 @@ export class ChatSocket {
       this.reconnectTimer = null;
       this.connect();
     }, baseMs / 2 + Math.floor(Math.random() * (baseMs / 2)));
+  }
+
+  private downStatus(otherwise: WsStatus): WsStatus {
+    return this.orgInactive ? 'org_not_active' : this.unavailable ? 'unavailable' : otherwise;
+  }
+
+  private async askWhy(): Promise<void> {
+    const timer = this.reconnectTimer;
+    if (!this.handlers.orgNotActive || timer === null) return;
+    const inactive = await this.handlers.orgNotActive();
+    if (this.reconnectTimer !== timer) return; // the next attempt has begun, or the socket was closed
+    if (inactive) {
+      this.unavailable = true;
+      clearTimeout(timer);
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null;
+        this.connect();
+      }, orgRetryMs());
+    }
+    if (inactive === this.orgInactive) return;
+    this.orgInactive = inactive;
+    this.handlers.onStatus(this.downStatus('reconnecting'));
   }
 }
 
