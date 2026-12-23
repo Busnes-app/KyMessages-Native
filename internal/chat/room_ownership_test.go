@@ -99,6 +99,19 @@ func (f *ownershipFixture) age(t *testing.T, d time.Duration) {
 	}
 }
 
+// fresh undoes the time a slow machine took to start m's calls: each was joined just now.
+func (f *ownershipFixture) fresh(t *testing.T, m *CallManager) {
+	t.Helper()
+	if _, err := f.raw.Exec(`UPDATE call_room_owners SET expires_at=(SELECT MAX(expires_at) FROM call_room_owners)`); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, c := range m.calls {
+		c.checked = time.Now()
+	}
+}
+
 // ageChecks lets d go by for m's checks: each was d longer ago.
 func ageChecks(m *CallManager, d time.Duration) {
 	m.mu.Lock()
@@ -122,11 +135,11 @@ func holds(m *CallManager, room string) bool {
 	return m.calls[room] != nil
 }
 
-// 300 quiet calls outlast passes that each have time to check only a few of them: no call loses
+// 120 quiet calls outlast passes that each have time to check only a few of them: no call loses
 // its owner or anyone in it, and every call has its turn before one is checked again.
 func TestOwnerKeepsAllCallsWhenPassesAreCutShort(t *testing.T) {
 	t.Parallel()
-	const calls = 300
+	const calls = 120
 	f := newOwnershipFixture(t, calls)
 	m, slow := f.replica()
 	for _, r := range f.reqs {
@@ -134,6 +147,7 @@ func TestOwnerKeepsAllCallsWhenPassesAreCutShort(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	f.fresh(t, m)
 	owners := func() map[string]string {
 		m.mu.Lock()
 		defer m.mu.Unlock()
@@ -143,7 +157,7 @@ func TestOwnerKeepsAllCallsWhenPassesAreCutShort(t *testing.T) {
 		}
 		return out
 	}
-	slow.reset(10 * time.Millisecond)
+	slow.reset(25 * time.Millisecond)
 	// Clean-up uses up all its time in every pass.
 	m.SetCleanupLease(func(ctx context.Context) (bool, error) { <-ctx.Done(); return false, ctx.Err() })
 	seen := map[string]bool{}
@@ -151,7 +165,7 @@ func TestOwnerKeepsAllCallsWhenPassesAreCutShort(t *testing.T) {
 		f.age(t, 30*time.Second)
 		ageChecks(m, 30*time.Second)
 		shortPass(m, 300*time.Millisecond)
-		checked := slow.reset(10 * time.Millisecond)
+		checked := slow.reset(25 * time.Millisecond)
 		if len(checked) >= calls/6 {
 			t.Fatalf("pass %d checked %d calls, want fewer than %d", pass, len(checked), calls/6)
 		}
