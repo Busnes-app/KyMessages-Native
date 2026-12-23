@@ -37,10 +37,11 @@ async function reauthNeeded(res: Response): Promise<Reauth | null> {
 }
 
 /** secureFetch for admin calls: a step-up refusal opens "Confirm it's you" and, once the
- * admin has signed in again, retries the same request. Cancelling returns the refusal. */
-export async function adminFetch(input: string, init: RequestInit = {}): Promise<Response> {
+ * admin has signed in again, retries the same request. Cancelling returns the refusal. send makes
+ * one attempt. */
+export async function adminFetch(input: string, init: RequestInit = {}, send = secureFetch): Promise<Response> {
   for (;;) {
-    const res = await secureFetch(input, { credentials: 'same-origin', ...init });
+    const res = await send(input, { credentials: 'same-origin', ...init });
     const reauth = await reauthNeeded(res);
     if (!reauth || !confirmItsYou || !(await confirmItsYou(reauth))) return res;
   }
