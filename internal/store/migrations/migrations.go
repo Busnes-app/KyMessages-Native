@@ -336,7 +336,7 @@ ALTER TABLE mfa_challenges ADD COLUMN password_hash TEXT NOT NULL DEFAULT '';`,
 	{Version: 86, Name: "call_issued_server", SQLite: callIssuedServerSchema, Postgres: callIssuedServerSchema, PostgresLockTimeout: pgOnlineLockTimeout},
 	// Storage pool: when KyIdentity last answered an org's report with a grant.
 	{Version: 87, Name: "tenant_pool_answered", SQLite: tenantPoolAnsweredSchema, Postgres: tenantPoolAnsweredSchema, PostgresLockTimeout: pgOnlineLockTimeout},
-	// Signing out everywhere at KyIdentity: when each bot token was issued, and up to when they ended.
+	// Signing out everywhere at KyIdentity: when each bot token was renewed, and up to when they ended.
 	{Version: 88, Name: "agent_token_issued", SQLite: agentTokenIssuedSchema, Postgres: agentTokenIssuedSchema, PostgresLockTimeout: pgOnlineLockTimeout},
 }
 
@@ -399,7 +399,8 @@ const tenantPoolAnsweredSchema = `
 ALTER TABLE tenants ADD COLUMN pool_answered_at BIGINT;
 `
 
-// Unix seconds. token_issued_at is NULL for agents an older version wrote.
+// Unix seconds. token_issued_at is the token's last renewal: NULL without one (created_at counts then),
+// or when only an older version renewed it.
 const agentTokenIssuedSchema = `
 ALTER TABLE agents ADD COLUMN token_issued_at BIGINT;
 ALTER TABLE sso_identities ADD COLUMN agents_ended_before BIGINT NOT NULL DEFAULT 0;

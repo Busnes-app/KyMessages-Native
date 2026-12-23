@@ -180,7 +180,7 @@ func TestAgentTokenIssuedDuringASignOutDoesNotSurvive(t *testing.T) {
 				t.Fatal(err)
 			}
 			if name == "create" {
-				_, err = tx.ExecContext(ctx, s.rebind(`INSERT INTO agents (`+agentColumns+`, token_issued_at) VALUES ('new','bot_new','agent-new','','owner','hash-new','active',0,NULL,NULL,'admin',?,?)`), time.Unix(at, 0).UTC(), at)
+				_, err = tx.ExecContext(ctx, s.rebind(`INSERT INTO agents (`+agentColumns+`) VALUES ('new','bot_new','agent-new','','owner','hash-new','active',0,NULL,NULL,'admin',?)`), time.Unix(at, 0).UTC())
 			} else {
 				err = agents.setTokenTx(ctx, tx, "old", AgentTokenExpect{TokenHash: "hash-old", State: AgentTokenActive}, "hash-new", AgentTokenActive, nil, time.Unix(at, 0), false)
 			}

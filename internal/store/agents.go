@@ -66,12 +66,11 @@ func (s *agentStore) CreateAgent(ctx context.Context, a *Agent) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	issued := a.CreatedAt.Unix()
-	if err := s.refuseEndedToken(ctx, tx, owner, issued); err != nil {
+	if err := s.refuseEndedToken(ctx, tx, owner, a.CreatedAt.Unix()); err != nil {
 		return err
 	}
-	q := s.store.rebind(`INSERT INTO agents (` + agentColumns + `, token_issued_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-	if _, err := tx.ExecContext(ctx, q, a.ID, a.UserID, a.Username, a.DisplayName, a.OwnerUserID, a.TokenHash, a.TokenState, a.TokenRevision, lastUsed, expiresAt, a.CreatedBy, a.CreatedAt, issued); err != nil {
+	q := s.store.rebind(`INSERT INTO agents (` + agentColumns + `) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	if _, err := tx.ExecContext(ctx, q, a.ID, a.UserID, a.Username, a.DisplayName, a.OwnerUserID, a.TokenHash, a.TokenState, a.TokenRevision, lastUsed, expiresAt, a.CreatedBy, a.CreatedAt); err != nil {
 		return uniqueError(err)
 	}
 	return tx.Commit()
@@ -142,7 +141,7 @@ func (s *agentStore) EndOwnerAgentTokens(ctx context.Context, subject, orgID str
 			rows.Close()
 			return "", nil, err
 		}
-		if !issued.Valid { // written by a version that did not record it
+		if !issued.Valid { // never renewed, or only by a version that did not record it
 			issued.Int64 = a.CreatedAt.Unix()
 		}
 		if issued.Int64 <= before {
