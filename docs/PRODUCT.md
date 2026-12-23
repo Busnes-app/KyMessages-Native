@@ -68,7 +68,8 @@ archived under `docs/superpowers/`.
 - Native WebSocket fan-out (`/api/v1/ws`) with presence and immediate revocation disconnects.
 - File and image attachments stored on local disk (`KY_ATTACHMENTS_DIR`) with SHA-256 content
   hashing, per-upload/per-user/per-tenant quotas, inline image thumbnails, and encrypted backup
-  mirroring.
+  mirroring. Known limit: if deleting a message is interrupted right after its rows are removed,
+  its files can no longer be downloaded but can stay on the server's disk (#177).
 - Incoming room webhooks are removed: rooms are becoming end-to-end encrypted, and the server cannot
   encrypt for a webhook. `/api/v1/webhooks/in/{id}` answers `410 gone` to every sender; integrations
   post through a bot (Bots & Agents). Migration 52 left an audit row (`webhook.removed`) per live
