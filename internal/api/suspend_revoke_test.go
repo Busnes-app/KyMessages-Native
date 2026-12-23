@@ -1,14 +1,18 @@
 package api_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/ky_server_base/internal/api"
 	"github.com/Busnes-app/ky_server_base/internal/auth"
 	"github.com/Busnes-app/ky_server_base/internal/chat"
@@ -17,6 +21,7 @@ import (
 	"github.com/Busnes-app/ky_server_base/internal/push"
 	"github.com/Busnes-app/ky_server_base/internal/store"
 	"github.com/coder/websocket"
+	"github.com/google/uuid"
 )
 
 const suspendOrg = "00000000-0000-4000-8000-0000000005e6"
@@ -25,6 +30,7 @@ type suspendEnv struct {
 	srv    *api.Server
 	st     store.Store
 	dir    *fakeDirectory
+	idp    *fakeIdP
 	user   *store.User
 	tok    string
 	botID  string
@@ -39,12 +45,11 @@ func newSuspendEnv(t *testing.T) *suspendEnv {
 	t.Helper()
 	ctx := context.Background()
 	dir := &fakeDirectory{pool: fakePool{headroom: 1 << 20}}
-	idp := httptest.NewServer(dir)
-	t.Cleanup(idp.Close)
+	var idp *fakeIdP
 	srv, _, st, _ := newReplicas(t, func(cfg *config.Config) {
+		idp = newFakeIdP(t, cfg)
+		idp.dir = dir
 		cfg.SSO.Enabled = true
-		cfg.SSO.KyIdentityIssuer = idp.URL
-		cfg.SSO.KyIdentityClientID = "kymessages"
 		cfg.SSO.KyIdentitySecret = "client-secret"
 	})
 	dir.list(listedOrg{ID: suspendOrg, Status: "active", Enabled: true, Revision: 10})
@@ -85,7 +90,7 @@ func newSuspendEnv(t *testing.T) *suspendEnv {
 	if _, err := st.Chat().UpsertPushSubscription(ctx, crypto.SHA256Hex([]byte(tok)), &store.PushSubscription{TenantID: suspendOrg, UserID: user.ID, Endpoint: pushSrv.URL + "/s6", P256DH: p256dh, AuthSecret: authKey}, 10); err != nil {
 		t.Fatal(err)
 	}
-	return &suspendEnv{srv: srv, st: st, dir: dir, user: user, tok: tok, botID: botID, botTok: botTok, pushes: pushes, roomID: rm.ID}
+	return &suspendEnv{srv: srv, st: st, dir: dir, idp: idp, user: user, tok: tok, botID: botID, botTok: botTok, pushes: pushes, roomID: rm.ID}
 }
 
 // authenticated reports whether a bearer credential (session or bot token) still signs in.
@@ -101,12 +106,19 @@ func (e *suspendEnv) authenticated(t *testing.T, tok string) bool {
 	return body.Authenticated
 }
 
-// socketValid is the check every live socket repeats on each ping.
+// socketValid is the check every live socket repeats on each ping. A suspended org's socket is
+// refused as unavailable, never as revoked.
 func (e *suspendEnv) socketValid(t *testing.T, userID, tokenHash string) bool {
 	t.Helper()
 	ok, err := api.ChatSessionCheckForTest(e.srv, context.Background(), userID, tokenHash)
+	if errors.Is(err, chat.ErrUnavailable) {
+		return false
+	}
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !ok {
+		t.Error("a suspended org's socket is refused as revoked")
 	}
 	return ok
 }
@@ -168,7 +180,7 @@ func TestSuspendedOrgRefusesEveryCredentialBeforeRevocation(t *testing.T) {
 	if err := e.st.Chat().ApplyTenantDirectory(ctx, store.TenantDirectoryEntry{TenantID: suspendOrg, Revision: 12, Status: store.TenantStatusActive, Enabled: true, Valid: true}); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.st.Chat().CompleteTenantRevocation(ctx, suspendOrg); err != nil {
+	if err := e.st.Chat().CompleteTenantRevocation(ctx, suspendOrg, false); err != nil {
 		t.Fatal(err)
 	}
 	if !e.authenticated(t, e.tok) || !e.authenticated(t, e.botTok) || !e.socketValid(t, e.user.ID, sessHash) || !e.socketValid(t, e.botID, e.botHash()) || !e.pushed(t) {
@@ -176,20 +188,55 @@ func TestSuspendedOrgRefusesEveryCredentialBeforeRevocation(t *testing.T) {
 	}
 }
 
-// The real path: KyIdentity sends apps no org webhook, so one tenancy-sync tick that reads the
-// suspension closes the member's open socket, ends the session and the bot token. After resume
-// the member signs in again (a new session) and the org serves; the old session stays ended.
+// expectAnswers checks what the member's session gets on two ordinary routes and /api/auth/me, by
+// bearer token and by cookie.
+func (e *suspendEnv) expectAnswers(t *testing.T, step, want string) {
+	t.Helper()
+	for _, path := range []string{"/api/v1/rooms", "/api/v1/suite/apps", "/api/auth/me"} {
+		if path == "/api/auth/me" && strings.HasPrefix(want, "401") {
+			continue // answers a session that is gone with 200, signed out (native tokens apart)
+		}
+		if got := strings.TrimSpace(requestAnswer(doBearerJSON(t, e.srv, http.MethodGet, path, e.tok, nil, nil))); got != want {
+			t.Errorf("%s: %s = %s, want %s", step, path, got, want)
+		}
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: e.tok})
+		rec := httptest.NewRecorder()
+		e.srv.ServeHTTP(rec, req)
+		if got := strings.TrimSpace(requestAnswer(rec)); got != want {
+			t.Errorf("%s: %s by cookie = %s, want %s", step, path, got, want)
+		}
+	}
+}
+
+// list applies one listing of the org through a tenancy-sync tick.
+func (e *suspendEnv) list(t *testing.T, o listedOrg) {
+	t.Helper()
+	o.ID = suspendOrg
+	e.dir.list(o)
+	if err := e.srv.SyncTenancy(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// KyIdentity sends apps no org webhook: one tenancy-sync tick that reads the suspension closes
+// the member's open socket as unavailable (never auth.revoked, on which apps delete their local
+// data), refuses every request with org_not_active, stops push and ends the bot's token. After
+// the resume the same session and push subscription work again; the bot needs a new token.
 func TestSuspendThroughSyncClosesSocketAndResumeRestores(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	e := newSuspendEnv(t)
 	ts := httptest.NewServer(e.srv)
 	defer ts.Close()
-	wsCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	ws, _, err := websocket.Dial(wsCtx, "ws"+strings.TrimPrefix(ts.URL, "http")+"/api/v1/ws", &websocket.DialOptions{
-		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + e.tok}, "Origin": []string{"https://chat.example.com"}},
-	})
+	dial := func() (*websocket.Conn, *http.Response, error) {
+		wsCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		return websocket.Dial(wsCtx, "ws"+strings.TrimPrefix(ts.URL, "http")+"/api/v1/ws", &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": []string{"Bearer " + e.tok}, "Origin": []string{"https://chat.example.com"}},
+		})
+	}
+	ws, _, err := dial()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,41 +245,161 @@ func TestSuspendThroughSyncClosesSocketAndResumeRestores(t *testing.T) {
 		t.Fatalf("first frame = %+v", ev)
 	}
 
-	e.dir.list(listedOrg{ID: suspendOrg, Status: "suspended", Enabled: true, Revision: 11})
-	if err := e.srv.SyncTenancy(ctx, false); err != nil {
-		t.Fatal(err)
-	}
-	readCtx, readCancel := context.WithTimeout(ctx, 2*time.Second)
+	e.list(t, listedOrg{Status: "suspended", Enabled: true, Revision: 11})
+	readCtx, readCancel := context.WithTimeout(ctx, 5*time.Second)
 	defer readCancel()
 	for {
-		if _, _, err := ws.Read(readCtx); err != nil {
-			if readCtx.Err() != nil {
-				t.Fatal("socket still open 2 s after the suspension was read")
+		_, raw, err := ws.Read(readCtx)
+		if err == nil {
+			if strings.Contains(string(raw), chat.EventAuthRevoked) {
+				t.Fatalf("a kept session's socket got %s", raw)
 			}
-			break
+			continue
 		}
+		var ce websocket.CloseError
+		if !errors.As(err, &ce) || ce.Code != websocket.StatusTryAgainLater || ce.Reason != chat.CloseReasonUnavailable {
+			t.Fatalf("socket after the suspension was read: %v, want close 1013 %q", err, chat.CloseReasonUnavailable)
+		}
+		break
 	}
-	if e.authenticated(t, e.tok) || e.authenticated(t, e.botTok) {
-		t.Fatal("a credential survives the sync that read the suspension")
+	if _, resp, err := dial(); err == nil || resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("reconnect while suspended: %v %v, want 403", resp, err)
 	}
-	if rec := doBearerJSON(t, e.srv, http.MethodGet, "/api/v1/rooms", e.tok, nil, nil); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("rooms after suspension = %d", rec.Code)
+	e.expectAnswers(t, "suspended", "403 org_not_active")
+	if e.pushed(t) {
+		t.Fatal("a suspended org still gets Web Push")
+	}
+	if e.authenticated(t, e.botTok) {
+		t.Fatal("a bot token survives the suspension")
+	}
+	if pending, err := e.st.Chat().PendingTenantRevocations(ctx); err != nil || len(pending) != 0 {
+		t.Fatalf("revocation left pending: %v %v", pending, err)
 	}
 
-	e.dir.list(listedOrg{ID: suspendOrg, Status: "active", Enabled: true, Revision: 12})
-	if err := e.srv.SyncTenancy(ctx, false); err != nil {
+	e.list(t, listedOrg{Status: "active", Enabled: true, Revision: 12})
+	e.expectAnswers(t, "resumed", "200")
+	if !e.pushed(t) {
+		t.Fatal("the member's push subscription is gone after the resume")
+	}
+	if e.authenticated(t, e.botTok) {
+		t.Fatal("the bot token ended by the suspension came back")
+	}
+}
+
+// Every org state but a deletion keeps the sessions and answers org_not_active; a deletion ends
+// them, also after a suspension.
+func TestOrgStatesKeepOrEndSessions(t *testing.T) {
+	t.Parallel()
+	for name, o := range map[string]listedOrg{
+		"deletion scheduled":     {Status: "deletion_scheduled", Enabled: true, Revision: 11},
+		"app turned off":         {Status: "active", Enabled: false, Revision: 11},
+		"limits refused":         {Status: "active", Enabled: true, Revision: 11, Quotas: map[string]any{"max_upload_bytes": "lots"}},
+		"region not served here": {Status: "active", Enabled: true, Revision: 11, HomeRegion: "elsewhere"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			e := newSuspendEnv(t)
+			if o.HomeRegion != "" {
+				if err := e.st.Chat().SetServedCells(ctx, []string{"here"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			e.list(t, o)
+			e.expectAnswers(t, name, "403 org_not_active")
+			if _, err := e.st.Sessions().GetSession(ctx, crypto.SHA256Hex([]byte(e.tok))); err != nil {
+				t.Fatalf("session: %v, want kept", err)
+			}
+			e.list(t, listedOrg{Status: "deleted", Revision: 12, HomeRegion: o.HomeRegion})
+			e.expectAnswers(t, "deleted", "401 session_revoked")
+		})
+	}
+}
+
+// A member disabled while the org is suspended loses the account, not only the org: the session
+// answers session_revoked at once, and still does after the org is back.
+func TestMemberDisabledWhileSuspendedIsRevoked(t *testing.T) {
+	t.Parallel()
+	e := newSuspendEnv(t)
+	e.list(t, listedOrg{Status: "suspended", Enabled: true, Revision: 11})
+	e.expectAnswers(t, "suspended", "403 org_not_active")
+	body := []byte(`{"schemas":["urn:ietf:params:scim:schemas:core:2.0:User"],"id":"` + e.user.SSOSubject + `","userName":"` + e.user.Username + `","org_id":"` + suspendOrg + `","roles":[],"active":false,"meta":{"resourceType":"User","version":"W/\"2\""}}`)
+	h, err := syncauth.Sign([]byte(testMultiTenantHMAC), time.Now(), "user.updated", uuid.NewString(), body)
+	if err != nil {
 		t.Fatal(err)
 	}
-	fresh := "tok_s6_fresh"
-	if err := e.st.Sessions().CreateSession(ctx, &store.Session{UserID: e.user.ID, TokenHash: crypto.SHA256Hex([]byte(fresh)), CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}, ""); err != nil {
-		t.Fatal(err)
+	req := httptest.NewRequest(http.MethodPost, "/api/sso/kyidentity/sync", bytes.NewReader(body))
+	h.Apply(req)
+	rec := httptest.NewRecorder()
+	e.srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("user.updated = %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := doBearerJSON(t, e.srv, http.MethodGet, "/api/v1/rooms", fresh, nil, nil); rec.Code != http.StatusOK {
-		t.Fatalf("rooms after resume and a new sign-in = %d %s", rec.Code, rec.Body.String())
+	for _, path := range []string{"/api/v1/rooms", "/api/v1/suite/apps"} {
+		if got := requestAnswer(doBearerJSON(t, e.srv, http.MethodGet, path, e.tok, nil, nil)); got != "401 session_revoked" {
+			t.Errorf("disabled while suspended: %s = %s, want 401 session_revoked", path, got)
+		}
 	}
-	if e.authenticated(t, e.tok) {
-		t.Fatal("the session ended by the suspension came back")
+	e.list(t, listedOrg{Status: "active", Enabled: true, Revision: 12})
+	if got := requestAnswer(doBearerJSON(t, e.srv, http.MethodGet, "/api/v1/rooms", e.tok, nil, nil)); got != "401 session_revoked" {
+		t.Errorf("disabled, org resumed: %s, want 401 session_revoked", got)
 	}
+}
+
+// KyIdentity ends every member's sign-in when it suspends an org, and says so in the logout token
+// (ky_reason). Such a logout revokes nothing: it applies the org's current status, which may not
+// have been synced yet, and asks for redelivery when KyIdentity cannot be read. One that comes
+// after the resume changes nothing. Without the reason it is a sign-out, as before.
+func TestLogoutCausedByTheOrgKeepsTheSession(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	e := newSuspendEnv(t)
+	logout := func(changes map[string]any) int {
+		claims := map[string]any{"sub": e.user.SSOSubject, "org_id": suspendOrg}
+		maps.Copy(claims, changes)
+		return e.idp.logout(e.srv, e.idp.logoutToken(t, claims, nil)).Code
+	}
+	orgReason := map[string]any{"ky_reason": "org_not_active"}
+	setDown := func(down bool) {
+		e.dir.mu.Lock()
+		e.dir.down = down
+		e.dir.mu.Unlock()
+	}
+
+	// The logout arrives before any sync read the suspension.
+	e.dir.list(listedOrg{ID: suspendOrg, Status: "suspended", Enabled: true, Revision: 11})
+	setDown(true)
+	if code := logout(orgReason); code != http.StatusServiceUnavailable {
+		t.Fatalf("logout with KyIdentity down = %d, want 503", code)
+	}
+	e.expectAnswers(t, "status not readable", "200")
+	setDown(false)
+	if code := logout(orgReason); code != http.StatusOK {
+		t.Fatalf("redelivered logout = %d, want 200", code)
+	}
+	e.expectAnswers(t, "logout applied the suspension", "403 org_not_active")
+	// The other members' deliveries need no further read.
+	setDown(true)
+	if code := logout(orgReason); code != http.StatusOK {
+		t.Fatalf("logout for an org already refused = %d, want 200", code)
+	}
+	setDown(false)
+
+	e.list(t, listedOrg{Status: "active", Enabled: true, Revision: 12})
+	if code := logout(orgReason); code != http.StatusOK {
+		t.Fatalf("late logout = %d, want 200", code)
+	}
+	e.expectAnswers(t, "late logout after the resume", "200")
+
+	// A person's own sign-out while the org is suspended, and an unknown reason, still revoke.
+	e.list(t, listedOrg{Status: "suspended", Enabled: true, Revision: 13})
+	if code := logout(map[string]any{"ky_reason": "something_else"}); code != http.StatusOK {
+		t.Fatalf("logout = %d, want 200", code)
+	}
+	if _, err := e.st.Sessions().GetSession(ctx, crypto.SHA256Hex([]byte(e.tok))); !errors.Is(err, store.ErrSessionRevoked) {
+		t.Fatalf("session after a sign-out: %v, want revoked", err)
+	}
+	e.expectAnswers(t, "signed out while suspended", "401 session_revoked")
 }
 
 // KM-3 M11: an org whose revocation is still pending pushes nothing, even if a resume wrote its

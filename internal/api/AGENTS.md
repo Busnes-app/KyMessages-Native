@@ -28,7 +28,11 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
 - `POST /api/sso/kyidentity/logout` is public and CSRF-exempt: its credential is the verified
   logout_token form field (64 KiB maximum, exactly one). Refused tokens/replays return 400;
   unavailable storage returns 503. Accepted logout publishes session-specific WS revocations
-  across pods. Verified logouts for an unprovisioned subject retain an identity fence for
+  across pods. In multi mode a logout with `ky_reason: "org_not_active"` (KyIdentity ended the
+  sign-ins because of the org, not the person) revokes nothing: `refreshOrgStatus` applies
+  KyIdentity's current org list, or answers 503 so it is redelivered; an org already refused is
+  not read again, and an active one is left as it is (`TestLogoutCausedByTheOrgKeepsTheSession`).
+  Any other reason, or none, is a sign-out. Verified logouts for an unprovisioned subject retain an identity fence for
   the first callback; they do not create an account. Register this URI on the KyIdentity OAuth client.
 - The SSO callback reads the database revocation generation before exchange and carries the
   verified IdP issuer/sid/iat into session issuance. Both device pairing steps inherit that binding.
@@ -180,11 +184,18 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   `TestStaleTenancyClosesSocketsAsUnavailableNotRevoked`: sessions kept, reconnects refused with 503
   while stale, the same session reconnects after a sync, an org suspended meanwhile is refused).
 - A database outage is never a sign-out: `writeAuthError` answers 401 only when `auth.SignedOut(err)` (and 403 for a required password change or an inactive org); any other `AuthenticateRequest` error is `writeUnavailable`, 503 `{"code":"unavailable"}` with `Retry-After: 5`, and the handler never runs. `handleMe`, logout, `/api/settings` and `e2eeFresh` read errors with `definiteAuthAnswer` the same way, so `/me` never says `authenticated:false`; a sign-out whose session delete fails answers 503 and keeps the cookies, so the session stays usable and a retry ends it (`TestSignOutThatCannotDeleteTheSessionIsNotDone`); a sign-out carrying a bearer token and a session cookie ends both before it reports success, and is not done when only one delete works (`TestSignOutEndsBearerAndCookieSessions`, `TestSignOutWithOneOfTwoDeletesFailing`); `/api/auth/me` issues a cookie session a missing CSRF cookie (logout is never CSRF-exempt), and a password change clears the cookies only after its own transaction revoked every session; the admin wrapper answers an org lookup error with 503, not 403 (`TestStoreOutageIsUnavailableNotSignedOut`, `TestStoreOutageIsUnavailableNotSignedOutHosted`). `TestEveryFailedAuthLookupIsUnavailable` (SQLite) fails each database statement of a request in turn through the test driver `sqlite-faults` (`store_faults_test.go`, chosen by `config.DatabaseConfig.SQLiteDriver`): every answer must equal the fault-free one or be 503 `unavailable` with `Retry-After` (so `GET /api/v1/rooms` and the WebSocket upgrade answer their own failed reads with `writeUnavailable`), a live session must stay valid, and the socket check must never call a live session invalid. `TestSocketSweepStoreFaultsNeverRevoke` fails each statement of the hub's real sweep over an open member socket (batch check) and bot socket (individual check): neither gets `auth.revoked` or is closed. Clients treat 503 as transient: the web app waits and retries, the Android app ignores it. Clients delete local data on 401 `session_revoked` (and the hosted Android app drops its cached key on any other 401), so `session_revoked` is answered only for a revocation record really read or written (`AuthenticateRequest` returns the store's error when its own revocation write fails), and the socket's periodic check sends `auth.revoked` only on a definite invalid answer, never on a lookup error.
-- Suspension (multi mode): `writeAuthError` answers `auth.ErrOrgInactive` with 403
-  "Organization is suspended or inactive"; `chatSessionCheck` (each socket ping, call admission)
-  requires the user's org active; push already skips it (`ListPushRecipients` joins
-  `tenants.status = 'active'`) (`TestSuspendedOrgRefusesEveryCredentialBeforeRevocation`,
-  `TestSuspendThroughSyncClosesSocketAndResumeRestores`).
+- An org that is not active (multi mode: suspended, deletion scheduled, missing from the list,
+  limits refused, app turned off, region not served here) never ends a session, because apps delete
+  their local data on `session_revoked`. `writeOrgInactive` answers 403 `org_not_active`, also from
+  `/api/auth/me` (never `authenticated:false`, on which clients drop their keys); `chatSessionCheck`
+  answers `chat.ErrUnavailable` for a valid session, so sockets close 1013 `unavailable`, never
+  `auth.revoked`; push skips the org (`ListPushRecipients` joins `tenants.status = 'active'`).
+  `OnUserPaused` ends calls, sockets and bot tokens (owners issue new ones after a resume). The
+  same sessions work again once the org is active. A deleted org, and a disabled or removed
+  account even while its org is suspended, answers `session_revoked`
+  (`TestSuspendedOrgRefusesEveryCredentialBeforeRevocation`,
+  `TestSuspendThroughSyncClosesSocketAndResumeRestores`, `TestOrgStatesKeepOrEndSessions`,
+  `TestMemberDisabledWhileSuspendedIsRevoked`).
 - The org storage pool (`pool.go`, multi mode, customer orgs only; the staff org and org-less
   operators are exempt). Uploads check KyIdentity's grant (`AttachmentQuotaLimits.Pool`), and
   `KY_ATTACHMENTS_MAX_TOTAL_BYTES` does not apply (startup warns when it is set). An upload with

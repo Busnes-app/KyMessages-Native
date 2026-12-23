@@ -398,7 +398,8 @@ func (sm *SessionManager) AuthenticateRequest(r *http.Request) (*store.User, *st
 		}
 	}
 
-	// The session is kept: tenancy sync revokes it, and a lookup error must not sign anyone out.
+	// The session is kept: it works again once the org is active, and a lookup error must not
+	// sign anyone out.
 	if err := sm.orgRefusalWith(r.Context(), user, checks); err != nil {
 		return nil, nil, err
 	}

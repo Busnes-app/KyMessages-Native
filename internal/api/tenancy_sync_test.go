@@ -324,8 +324,8 @@ func TestTenancySyncMissingOrgGuards(t *testing.T) {
 	if e.status(t, syncOrgID(3)) != store.TenantStatusSuspended || e.activeCount(t) != 9 {
 		t.Fatalf("one missing of ten: status %q, active %d", e.status(t, syncOrgID(3)), e.activeCount(t))
 	}
-	if rec := doBearerJSON(t, e.srv, http.MethodGet, "/api/v1/rooms", victimTok, nil, nil); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("missing org's session = %d, want 401", rec.Code)
+	if rec := doBearerJSON(t, e.srv, http.MethodGet, "/api/v1/rooms", victimTok, nil, nil); requestAnswer(rec) != "403 org_not_active" {
+		t.Fatalf("missing org's session = %s, want 403 org_not_active", requestAnswer(rec))
 	}
 	if _, err := e.st.Users().GetUserByID(ctx, "usr_sync_v"); err != nil {
 		t.Fatal("a missing org lost data")
@@ -337,6 +337,9 @@ func TestTenancySyncMissingOrgGuards(t *testing.T) {
 	}
 	if e.status(t, syncOrgID(3)) != store.TenantStatusActive {
 		t.Fatal("found org not serving")
+	}
+	if rec := doBearerJSON(t, e.srv, http.MethodGet, "/api/v1/rooms", victimTok, nil, nil); rec.Code != http.StatusOK {
+		t.Fatalf("found org's session = %s, want 200", requestAnswer(rec))
 	}
 	if changed, _ := e.st.Chat().ApplyTenantLifecycle(ctx, syncOrgID(3), store.TenantStatusSuspended, 13); changed {
 		t.Fatal("the missing flag rewound the org's lifecycle revision")
@@ -532,7 +535,7 @@ func TestTenancySyncStaleListingCannotUndoANewerSuspension(t *testing.T) {
 	}
 }
 
-// failOnceSessions fails the first session revocation.
+// failOnceSessions fails the first member sweep, whichever kind it is.
 type failOnceSessions struct {
 	store.SessionStore
 	failed bool
@@ -544,6 +547,14 @@ func (f *failOnceSessions) DeleteUserSessions(ctx context.Context, userID string
 		return errors.New("injected")
 	}
 	return f.SessionStore.DeleteUserSessions(ctx, userID)
+}
+
+func (f *failOnceSessions) PauseUserGrants(ctx context.Context, userID string) error {
+	if !f.failed {
+		f.failed = true
+		return errors.New("injected")
+	}
+	return f.SessionStore.PauseUserGrants(ctx, userID)
 }
 
 type failOnceStore struct {
@@ -563,21 +574,15 @@ func TestTenancySyncRetriesAFailedRevocation(t *testing.T) {
 	_, tok := createOrgUser(t, e.st, "usr_rv", "rvuser", "user", org)
 	kyid := sso.NewKyIdentityClient(e.cfg.SSO, &failOnceStore{Store: e.st, sessions: &failOnceSessions{SessionStore: e.st.Sessions()}})
 	kyid.SetTenancy(e.cfg.Tenancy)
-	e.dir.list(listedOrg{ID: org, Status: "suspended", Revision: 20})
+	e.dir.list(listedOrg{ID: org, Status: "deleted", Revision: 20})
 	if err := kyid.SyncTenancy(ctx, false, false); err == nil {
 		t.Fatal("a failed revocation reported success")
 	}
 	if err := kyid.SyncTenancy(ctx, false, false); err != nil {
 		t.Fatal(err)
 	}
-	if rec := doBearerJSON(t, e.srv, http.MethodGet, "/api/v1/rooms", tok, nil, nil); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("session after the retried revocation = %d, want 401", rec.Code)
-	}
-	if err := e.st.Chat().SetTenantStatus(ctx, org, store.TenantStatusActive); err != nil {
-		t.Fatal(err)
-	}
-	if rec := doBearerJSON(t, e.srv, http.MethodGet, "/api/v1/rooms", tok, nil, nil); rec.Code != http.StatusUnauthorized {
-		t.Fatal("the surviving session came back when the org resumed")
+	if rec := doBearerJSON(t, e.srv, http.MethodGet, "/api/v1/rooms", tok, nil, nil); requestAnswer(rec) != "401 session_revoked" {
+		t.Fatalf("session after the retried revocation = %s, want 401 session_revoked", requestAnswer(rec))
 	}
 }
 
@@ -732,8 +737,8 @@ func TestTenancySyncRetriesMissingOrgRevocationBeforeRecovery(t *testing.T) {
 	if pending, err := e.st.Chat().PendingTenantRevocations(ctx); err != nil || len(pending) != 0 {
 		t.Fatalf("pending after retry: %v %v", pending, err)
 	}
-	if rec := doBearerJSON(t, e.srv, http.MethodGet, "/api/v1/rooms", tok, nil, nil); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("surviving session after recovery: %d", rec.Code)
+	if rec := doBearerJSON(t, e.srv, http.MethodGet, "/api/v1/rooms", tok, nil, nil); rec.Code != http.StatusOK {
+		t.Fatalf("the member's session after recovery: %s, want 200", requestAnswer(rec))
 	}
 }
 
@@ -750,6 +755,9 @@ func TestTenancySyncStopsServingADisabledApp(t *testing.T) {
 	if e.status(t, org) != store.TenantStatusSuspended {
 		t.Fatal("disabled app stayed active")
 	}
+	if rec := doBearerJSON(t, e.srv, http.MethodGet, "/api/v1/rooms", tok, nil, nil); requestAnswer(rec) != "403 org_not_active" {
+		t.Fatalf("session while the app is off: %s, want 403 org_not_active", requestAnswer(rec))
+	}
 	e.dir.list(listedOrg{ID: org, Status: "active", Revision: 11, Enabled: true})
 	if err := e.kyid.SyncTenancy(ctx, true, false); err != nil {
 		t.Fatal(err)
@@ -757,8 +765,8 @@ func TestTenancySyncStopsServingADisabledApp(t *testing.T) {
 	if e.status(t, org) != store.TenantStatusActive {
 		t.Fatal("re-enabled app did not recover")
 	}
-	if rec := doBearerJSON(t, e.srv, http.MethodGet, "/api/v1/rooms", tok, nil, nil); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("disabled app revived prior session: %d", rec.Code)
+	if rec := doBearerJSON(t, e.srv, http.MethodGet, "/api/v1/rooms", tok, nil, nil); rec.Code != http.StatusOK {
+		t.Fatalf("session after the app is on again: %s, want 200", requestAnswer(rec))
 	}
 }
 
@@ -981,7 +989,7 @@ func TestTenancySyncKeepsPendingWhenUserRevocationFails(t *testing.T) {
 	kyid := sso.NewKyIdentityClient(e.cfg.SSO, e.st)
 	kyid.SetTenancy(e.cfg.Tenancy)
 	fail := true
-	kyid.OnUserRevoked(func(context.Context, string) error {
+	kyid.OnUserPaused(func(context.Context, string) error {
 		if fail {
 			return errors.New("injected hub failure")
 		}
@@ -1252,8 +1260,7 @@ func TestTenancyStaleSyncFailsTenantTrafficClosed(t *testing.T) {
 	if rec := e.get(t, "/api/v1/rooms", keptTok); rec.Code != http.StatusOK {
 		t.Fatalf("successful sync did not restore service: %d %s", rec.Code, rec.Body.String())
 	}
-	// The suspension ended the org's sessions (401 session_revoked) and its org check refuses (403).
-	if rec := e.get(t, "/api/v1/rooms", revokedTok); rec.Code != http.StatusUnauthorized && rec.Code != http.StatusForbidden {
+	if rec := e.get(t, "/api/v1/rooms", revokedTok); requestAnswer(rec) != "403 org_not_active" {
 		t.Fatalf("org suspended upstream served after the sync: %d %s", rec.Code, rec.Body.String())
 	}
 	if got := e.status(t, revoked); got != store.TenantStatusSuspended {

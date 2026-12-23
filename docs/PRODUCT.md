@@ -131,8 +131,12 @@ archived under `docs/superpowers/`.
   per-org `revision`; one at or below the last applied revision changes nothing, so a delayed
   event never undoes a newer one, and deletion is never undone. Tenant status is read from the
   primary database, never a read replica.
-- Deactivation, deletion, or org suspension immediately revokes sessions, push subscriptions, and
-  active WebSocket connections, and blocks API calls and guest meeting links.
+- Deactivating or deleting an account, or deleting an org, immediately revokes sessions, push
+  subscriptions and active WebSocket connections. An org that is only suspended, scheduled for
+  deletion or otherwise not active is blocked just as completely (API calls, WebSockets, calls,
+  push, guest meeting links), but its members' sessions stay: they work again, within their normal
+  lifetime, once the org is active, and apps keep their local data meanwhile. Bot tokens end with
+  the suspension; owners issue new ones after a resume.
   No new session, MFA challenge or pairing is issued to an inactive org, including one in flight
   when the suspension lands. Org suspension or deletion also ejects that org's meeting guests, waiting or admitted, from the
   lobby, their sockets and their calls on every server instance.

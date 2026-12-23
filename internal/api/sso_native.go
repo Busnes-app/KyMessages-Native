@@ -245,12 +245,12 @@ func (s *Server) handleNativeKeyringExchange(w http.ResponseWriter, r *http.Requ
 	}
 	if claims.ExportOnly {
 		s.auditFailure(r.Context(), "", r, "sso.export_only_refused", "tenant:"+orgID, "")
-		s.writeError(w, http.StatusForbidden, "Organization is suspended or inactive")
+		s.writeOrgInactive(w)
 		return
 	}
 	tenant, err := s.store.Chat().GetTenant(r.Context(), orgID)
 	if errors.Is(err, store.ErrNotFound) {
-		s.writeError(w, http.StatusForbidden, "Organization is suspended or inactive")
+		s.writeOrgInactive(w)
 		return
 	}
 	if err != nil {
@@ -259,7 +259,7 @@ func (s *Server) handleNativeKeyringExchange(w http.ResponseWriter, r *http.Requ
 	}
 	if tenant.Status != store.TenantStatusActive || !tenant.DirectoryReady {
 		s.auditFailure(r.Context(), "", r, "sso.tenant_inactive", "tenant:"+orgID, fmt.Sprintf("status=%q", tenant.Status))
-		s.writeError(w, http.StatusForbidden, "Organization is suspended or inactive")
+		s.writeOrgInactive(w)
 		return
 	}
 

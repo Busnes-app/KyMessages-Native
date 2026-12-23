@@ -110,7 +110,7 @@ type batchSessionValidator interface {
 // as chatSessionCheck / s.isTenantActive once per distinct tenant_id. Sessions not confirmed
 // valid (including org-less/blank-org accounts or any suspended, pending-revocation,
 // directory-not-ready, or unserved-cell org) fall back to chatSessionCheck individually so
-// expiry tombstones, installer rules, and auth.revoked socket closes run identically.
+// expiry tombstones, installer rules, and socket closes run identically.
 func (s *Server) chatBatchSessionCheck(ctx context.Context, sessions map[string]string) (map[string]bool, error) {
 	v, ok := s.store.(batchSessionValidator)
 	if !ok {
@@ -154,13 +154,17 @@ func (s *Server) chatBatchSessionCheck(ctx context.Context, sessions map[string]
 // chatSessionValid repeats AuthenticateRequest's checks for a live socket: the session
 // still exists and is unexpired, and its user is active, allowed and not restricted.
 // A lookup failure is returned as an error, never as a revocation. orgActive (multi mode,
-// else nil) also requires the user's org to be serving.
+// else nil) also requires the user's org to be serving; a valid session of an org that is not is
+// chat.ErrUnavailable, so the socket closes without a sign-out.
 func chatSessionValid(ctx context.Context, st store.Store, orgActive func(context.Context, string) (bool, error), hosted bool, now time.Time, userID, sessionHash string) (bool, error) {
 	orgID, ok, err := chatCredentialValid(ctx, st, hosted, now, userID, sessionHash)
 	if !ok || err != nil || orgActive == nil || orgID == "" {
 		return ok, err
 	}
-	return orgActive(ctx, orgID)
+	if active, err := orgActive(ctx, orgID); err != nil || active {
+		return active, err
+	}
+	return false, chat.ErrUnavailable
 }
 
 func chatCredentialValid(ctx context.Context, st store.Store, hosted bool, now time.Time, userID, sessionHash string) (string, bool, error) {

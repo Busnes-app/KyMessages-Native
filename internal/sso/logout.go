@@ -13,6 +13,10 @@ import (
 
 const logoutEvent = "http://schemas.openid.net/event/backchannel-logout"
 
+// LogoutOrgNotActive is KyIdentity's ky_reason for a logout caused by the organization
+// (suspended, deletion scheduled, app turned off for it), not by the person or their account.
+const LogoutOrgNotActive = "org_not_active"
+
 // LogoutClaims has passed the issuer's asymmetric signature (ML-DSA-65 or RS256) and the logout-only profile.
 type LogoutClaims struct {
 	Subject   string                     `json:"sub"`
@@ -22,6 +26,8 @@ type LogoutClaims struct {
 	IssuedAt  int64                      `json:"iat"`
 	ExpiresAt int64                      `json:"exp"`
 	Events    map[string]json.RawMessage `json:"events"`
+	// Reason is absent for a sign-out, a disabled or removed account and a deleted organization.
+	Reason string `json:"ky_reason"`
 }
 
 // DirectoryOrg narrows the signed top-level org_id before directory authority is used.

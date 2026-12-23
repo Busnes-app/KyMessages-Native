@@ -248,13 +248,19 @@ func (h *Hub) checkGuest(guestID string) guestVerdict {
 // the guest may rejoin) when the check could not decide, else as a session that ended.
 func (c *Client) closeGuest(v guestVerdict) {
 	if v == guestUndecided {
-		if frame, err := json.Marshal(Event{Type: EventUnavailable}); err == nil {
-			c.tryEnqueue(frame)
-		}
-		c.kick(websocket.StatusTryAgainLater, CloseReasonUnavailable)
+		c.closeUnavailable()
 		return
 	}
 	c.kick(websocket.StatusPolicyViolation, "guest session ended")
+}
+
+// closeUnavailable closes a socket whose session cannot be served for now. Close code 1013
+// carries that; the event queued before it is only a hint (a full queue drops it).
+func (c *Client) closeUnavailable() {
+	if frame, err := json.Marshal(Event{Type: EventUnavailable}); err == nil {
+		c.tryEnqueue(frame)
+	}
+	c.kick(websocket.StatusTryAgainLater, CloseReasonUnavailable)
 }
 
 // SetGuestHistory registers the guest admission floor lookup and the message seq lookup that
@@ -406,6 +412,15 @@ func (h *Hub) RevokeUser(ctx context.Context, userID string) error {
 		Type:   EventAuthRevoked,
 		UserID: userID,
 	})
+}
+
+// PauseUser is RevokeUser for a user whose org stopped serving: every pod closes the user's
+// sockets as unavailable, which is no sign-out, and ends their calls.
+func (h *Hub) PauseUser(ctx context.Context, userID string) error {
+	if userID == "" {
+		return nil
+	}
+	return h.bus.PublishUser(ctx, userID, Event{Type: EventUserPaused, UserID: userID})
 }
 
 // RevokeTenant tells every pod that tenantID lost access, so each drops its guests.
@@ -638,6 +653,21 @@ func (h *Hub) Dispatch(ev Event) {
 		var n noAnswer
 		if json.Unmarshal(ev.Data, &n) == nil && n.CallID != "" && h.callNoAnswer != nil {
 			h.callNoAnswer(n)
+		}
+		return
+
+	case EventUserPaused:
+		if ev.UserID == "" {
+			return
+		}
+		if h.userRevoked != nil {
+			go h.userRevoked(ev.UserID) // may call LiveKit; never block the bus
+		}
+		h.mu.RLock()
+		paused := copyClients(h.byUser[ev.UserID])
+		h.mu.RUnlock()
+		for _, c := range paused {
+			c.closeUnavailable()
 		}
 		return
 
@@ -1863,7 +1893,7 @@ func (h *Hub) sweepSessions(ctx context.Context) {
 		}
 	}
 
-	var revokedFrame, unavailableFrame []byte
+	var revokedFrame []byte
 	for k, cs := range members {
 		if ctx.Err() != nil {
 			return
@@ -1877,16 +1907,11 @@ func (h *Hub) sweepSessions(ctx context.Context) {
 		vctx, vcancel := context.WithTimeout(ctx, clientWriteTimeout)
 		valid, err := h.sessionValid(vctx, k.userID, k.sessionHash)
 		vcancel()
-		// Access that cannot be decided is refused without a sign-out: the client keeps its
-		// device and reconnects once the server can answer. Close code 1013 carries that; the
-		// event queued before it is only a hint (a full queue drops it).
+		// Access that cannot be decided, or that the org lost for now, is refused without a
+		// sign-out: the client keeps its device and reconnects once the server can serve it.
 		if errors.Is(err, ErrUnavailable) {
-			if unavailableFrame == nil {
-				unavailableFrame, _ = json.Marshal(Event{Type: EventUnavailable})
-			}
 			for _, c := range cs {
-				c.tryEnqueue(unavailableFrame)
-				c.kick(websocket.StatusTryAgainLater, CloseReasonUnavailable)
+				c.closeUnavailable()
 			}
 			continue
 		}

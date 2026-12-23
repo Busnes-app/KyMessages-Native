@@ -334,6 +334,11 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		s.writeUnavailable(w, err)
 		return
 	}
+	if errors.Is(err, auth.ErrOrgInactive) {
+		// Not "signed out", on which clients drop their keys: the session works again with the org.
+		s.writeAuthError(w, err)
+		return
+	}
 	if err != nil {
 		// A native Bearer client must learn to drop its subkey; cookie answers stay unchanged.
 		if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer "+auth.NativeTokenPrefix) &&

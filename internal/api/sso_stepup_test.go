@@ -91,6 +91,7 @@ type fakeIdP struct {
 	mu         sync.Mutex
 	tokens     map[string]string
 	onToken    func()
+	dir        http.Handler // when set, answers the other suite routes
 }
 
 // newFakeIdP starts the issuer and points cfg's KyIdentity settings at it.
@@ -129,6 +130,10 @@ func makeFakeIdP(t *testing.T, cfg *config.Config, tls bool) *fakeIdP {
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "unused", "token_type": "Bearer", "id_token": token})
 		default:
+			if f.dir != nil {
+				f.dir.ServeHTTP(w, r)
+				return
+			}
 			http.NotFound(w, r)
 		}
 	})

@@ -407,27 +407,38 @@ func (k *KyIdentityClient) syncErased(ctx context.Context, since int64, key stri
 	}
 }
 
-// revokeTenant ends every grant of an org that stopped serving.
-func (k *KyIdentityClient) revokeTenant(ctx context.Context, orgID string) error {
+// revokeTenant ends everything live in an org that stopped serving. A deleted org's sessions end
+// with it (session_revoked: clients delete their local data). Any other org may serve again, so
+// its sessions stay and are refused as org_not_active meanwhile. ended reports which was done.
+func (k *KyIdentityClient) revokeTenant(ctx context.Context, orgID string) (ended bool, err error) {
+	tenant, err := k.store.Chat().GetTenant(ctx, orgID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return false, err
+	}
+	ended = err == nil && tenant.Status == store.TenantStatusDeleted
+	endGrants, endLive := k.store.Sessions().PauseUserGrants, k.onUserPaused
+	if ended {
+		endGrants, endLive = k.store.Sessions().DeleteUserSessions, k.onUserRevoked
+	}
 	var failed []error
 	if k.onTenantRevoked != nil {
 		if err := k.onTenantRevoked(ctx, orgID); err != nil {
-			failed = append(failed, err)
+			failed = append(failed, fmt.Errorf("publish tenant revocation: %w", err))
 		}
 	}
 	const pageSize = 1000
 	for offset := 0; ; offset += pageSize {
 		users, total, err := k.store.Users().ListUsers(ctx, offset, pageSize, store.UserFilter{OrgID: orgID})
 		if err != nil {
-			return err
+			return ended, err
 		}
 		for _, u := range users {
-			if err := k.store.Sessions().DeleteUserSessions(ctx, u.ID); err != nil {
-				failed = append(failed, err)
+			if err := endGrants(ctx, u.ID); err != nil {
+				failed = append(failed, fmt.Errorf("revoke %s: %w", u.ID, err))
 			}
-			if k.onUserRevoked != nil {
-				if err := k.onUserRevoked(ctx, u.ID); err != nil {
-					failed = append(failed, err)
+			if endLive != nil {
+				if err := endLive(ctx, u.ID); err != nil {
+					failed = append(failed, fmt.Errorf("revoke %s live state: %w", u.ID, err))
 				}
 			}
 		}
@@ -435,7 +446,7 @@ func (k *KyIdentityClient) revokeTenant(ctx context.Context, orgID string) error
 			break
 		}
 	}
-	return errors.Join(failed...)
+	return ended, errors.Join(failed...)
 }
 
 func (k *KyIdentityClient) auditSync(ctx context.Context, action, orgID, details string) {
@@ -550,10 +561,11 @@ func (k *KyIdentityClient) finishPendingRevocations(ctx context.Context) error {
 
 func (k *KyIdentityClient) revokePendingTenants(ctx context.Context, ids []string) error {
 	for _, id := range ids {
-		if err := k.revokeTenant(ctx, id); err != nil {
+		ended, err := k.revokeTenant(ctx, id)
+		if err != nil {
 			return err
 		}
-		if err := k.store.Chat().CompleteTenantRevocation(ctx, id); err != nil {
+		if err := k.store.Chat().CompleteTenantRevocation(ctx, id, ended); err != nil {
 			return err
 		}
 	}

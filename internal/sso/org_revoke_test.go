@@ -24,6 +24,13 @@ func (f *flakySessions) DeleteUserSessions(ctx context.Context, userID string) e
 	return f.SessionStore.DeleteUserSessions(ctx, userID)
 }
 
+func (f *flakySessions) PauseUserGrants(ctx context.Context, userID string) error {
+	if f.fail.Load() {
+		return errors.New("database unavailable")
+	}
+	return f.SessionStore.PauseUserGrants(ctx, userID)
+}
+
 type flakyStore struct {
 	store.Store
 	sessions *flakySessions
@@ -31,8 +38,8 @@ type flakyStore struct {
 
 func (s flakyStore) Sessions() store.SessionStore { return s.sessions }
 
-// A suspension whose member revocation fails is not acknowledged, so KyIdentity redelivers it,
-// and the retry sweeps the sessions the first attempt left.
+// A suspension or deletion whose member sweep fails is not acknowledged, so KyIdentity redelivers
+// it. The retried suspension keeps the session; the retried deletion ends it.
 func TestOrgSuspensionRetriesFailedRevocation(t *testing.T) {
 	t.Parallel()
 	d := newDirectory(t)
@@ -59,8 +66,20 @@ func TestOrgSuspensionRetriesFailedRevocation(t *testing.T) {
 	if err := d.sendID("evt-suspend", "org.suspended", body); err != nil {
 		t.Fatalf("redelivery: %v", err)
 	}
+	if _, err := d.st.Sessions().GetSession(ctx, "sess-x"); err != nil {
+		t.Fatalf("session after the retried suspension: %v, want kept", err)
+	}
+	body = []byte(`{"org_id":"00000000-0000-4000-8000-0000000000f1","revision":2}`)
+	sessions.fail.Store(true)
+	if err := d.sendID("evt-delete", "org.deleted", body); err == nil {
+		t.Fatal("deletion acknowledged although a member's sessions were not revoked")
+	}
+	sessions.fail.Store(false)
+	if err := d.sendID("evt-delete", "org.deleted", body); err != nil {
+		t.Fatalf("redelivery: %v", err)
+	}
 	if _, err := d.st.Sessions().GetSession(ctx, "sess-x"); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("session after the retried suspension: %v, want gone", err)
+		t.Fatalf("session after the retried deletion: %v, want gone", err)
 	}
 }
 
