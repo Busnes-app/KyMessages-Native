@@ -5,16 +5,16 @@ import { adminFetch, errorMessage, secureFetch } from '../api';
 import { arr, bool, obj, str } from '../dto';
 import { keepStorage } from '../persist';
 import type { CallCrypto } from '../rtc/callE2EE';
-import { Conflict, CryptoEngine, DeviceChanged, EARLY, openStored, type ClaimedKey, type DeviceKeys, type KeyServer, type Mail, type QueryResult, type RoomInner } from '../crypto/engine';
+import { Conflict, CryptoEngine, DeviceChanged, EARLY, openStored, wasEdited, type ClaimedKey, type DeviceKeys, type KeyServer, type Mail, type QueryResult, type RoomInner } from '../crypto/engine';
 import type { BackupEntry, DeviceList, IdentityChange, IdentityStatus, KeyringWrapSecrets, MasterKeyRecord, OwnMaster, PairingJoin, PairingOffer } from '../crypto/identity';
 import { readKeyBackup } from '../crypto/identity';
 import { loadCrypto } from '../crypto/index';
-import { expectOriginal, messageFiles, needsOriginal, type OpenedEnvelope } from '../crypto/attachments';
+import { expectOriginal, messageFiles, needsOriginal, type MessageFiles, type OpenedEnvelope } from '../crypto/attachments';
 import { ensurePQC, loadPQC, type BotDevice, type Hybrid } from '../pqc/index';
-import { isTransient, Transient } from '../crypto/records';
-import { copyHistory, type CryptoStore, deleteCryptoStores, openCryptoStore, storedDevices } from '../crypto/store';
+import { isTransient, OLDER, Transient, type RevisionRecord } from '../crypto/records';
+import { copyHistory, type CryptoStore, deleteCryptoStores, openCryptoStore, openExistingStore, storedDevices } from '../crypto/store';
 import type { UnsentMessage } from '../crypto/unsent';
-import { parseRoomDetail, type ChatMessage, type E2EEState } from './types';
+import { parseRoomDetail, withOpened, type ChatMessage, type E2EEState, type OpenedCopy } from './types';
 
 export class KeyServerError extends Error {
   constructor(readonly status: number, message: string) {
@@ -25,8 +25,9 @@ export class KeyServerError extends Error {
 /** The key server could not be reached (status 0), is rate limiting (429) or failed (5xx):
  * availability, so the work is kept and retried. */
 export class KeyServerUnavailable extends Transient {
-  constructor(readonly status: number, message: string) {
+  constructor(readonly status: number, message: string, retryAfter?: string | null) {
     super(message);
+    if (Number(retryAfter) > 0) this.retryAfterMs = Number(retryAfter) * 1000;
   }
 }
 
@@ -88,7 +89,7 @@ async function call(path: string, method: string, body?: unknown, signal?: Abort
     const retry = typeof o === 'object' && o !== null && typeof (o as { retry_in_ms?: unknown }).retry_in_ms === 'number' ? (o as { retry_in_ms: number }).retry_in_ms : undefined;
     throw new Conflict(await errorMessage(res, 'The encryption identity changed'), retry);
   }
-  if (res.status === 429 || res.status >= 500) throw new KeyServerUnavailable(res.status, await errorMessage(res, 'The key server is unavailable'));
+  if (res.status === 429 || res.status >= 500) throw new KeyServerUnavailable(res.status, await errorMessage(res, 'The key server is unavailable'), res.headers.get('Retry-After'));
   if (!res.ok) throw new KeyServerError(res.status, await errorMessage(res, 'Encryption request failed'));
   return res.status === 204 ? null : res.json();
 }
@@ -138,6 +139,7 @@ const pairingPath = (id: string) => `/api/v1/keys/pairings/${encodeURIComponent(
 const both = (a: AbortSignal, b?: AbortSignal) => (b ? AbortSignal.any([a, b]) : a);
 
 const keyServer = (signal: AbortSignal): KeyServer => ({
+  within: (also) => keyServer(both(signal, also)),
   async upload(req) {
     const o = obj(await call('/api/v1/keys/upload', 'POST', req, signal));
     // Only an explicit false asks for a new fallback key.
@@ -824,8 +826,12 @@ export const changedMembers = (roomId: string): Promise<string[]> => withEngine(
 // --- Messages not confirmed yet (crypto/unsent.ts) ---
 
 export const saveUnsent = (m: UnsentMessage): Promise<void> => withEngine((e) => e.unsent.save(m));
+/** Records who a kept message is for (UnsentMessages.meantFor). */
+export const recordMembers = (m: UnsentMessage, members: string[]): Promise<void> => withEngine((e) => e.unsent.meantFor(m, members));
 export const refuseUnsent = (key: string, error: string): Promise<void> => withEngine((e) => e.unsent.refuse(key, error));
 export const dropUnsent = (key: string): Promise<void> => withEngine((e) => e.unsent.drop(key));
+/** The same value for as long as this user stays signed in here, across restarts of their device. */
+export const deviceSession = (): unknown => current?.retry;
 export const readUnsent = (key: string): Promise<UnsentMessage | undefined> => withEngine((e) => e.unsent.get(key));
 export const listUnsent = (): Promise<UnsentMessage[]> => withEngine((e) => e.unsent.list());
 
@@ -971,8 +977,8 @@ export const MAX_MESSAGE_BYTES = 16 << 10;
 // envelope's fields stays under the server's 48 KiB envelope limit (maxEnvelopeLen).
 export const MAX_INNER_BYTES = 32 << 10;
 
-/** Encrypts a room message into an e2ee_room_v1 envelope; unsent is the kept copy of the send it is for. */
-export async function sealRoomMessage(roomId: string, inner: Omit<RoomInner, 'room_id'>, unsent?: UnsentMessage): Promise<string> {
+/** Encrypts a room message into an e2ee_room_v1 envelope; unsent is the send it is for. */
+export async function sealRoomMessage(roomId: string, inner: Omit<RoomInner, 'room_id'>, unsent?: UnsentMessage, signal?: AbortSignal): Promise<string> {
   const bytes = (s: string) => new TextEncoder().encode(s).length;
   // The server takes envelopes up to 48 KiB. JSON escaping can grow text sixfold (control
   // characters), so the sealed JSON is bounded too, before a ratchet index is spent on it.
@@ -982,11 +988,11 @@ export async function sealRoomMessage(roomId: string, inner: Omit<RoomInner, 'ro
       ? 'Too much to send in one message: send fewer files, shorter file names or less text.'
       : 'Message is too long (16 KiB at most)');
   }
-  return withEngine((e) => e.encrypt(roomId, inner, unsent));
+  return withEngine((e) => e.encrypt(roomId, inner, unsent, signal));
 }
 
 /** What opens stored messages: this browser's device, or an export's copy of the keys. */
-export type Opener = Pick<CryptoEngine, 'decrypt'>;
+export type Opener = Pick<CryptoEngine, 'decrypt' | 'wasEdited'>;
 
 /**
  * Opens history without a device: with the room keys this browser holds and, given the secrets
@@ -998,7 +1004,7 @@ export async function openHistory(userId: string, secrets: KeyringWrapSecrets | 
   await Promise.all([loadCrypto(), loadPQC()]);
   const store = await copyHistory(userId);
   const key = await store.pickleKey();
-  const opener: Opener = { decrypt: (m, expect) => openStored(store, key, m, expect) };
+  const opener: Opener = { decrypt: (m, expect, whole) => openStored(store, key, m, expect, whole), wasEdited: (m) => wasEdited(store, m) };
   if (!secrets) return { opener };
   try {
     await readKeyBackup(userId, keyServer(signal), store, secrets, patient);
@@ -1010,25 +1016,47 @@ export async function openHistory(userId: string, secrets: KeyringWrapSecrets | 
 }
 
 /**
+ * The newest version of each edited message this browser has shown, by revisionKey, for what keeps
+ * text of its own (the search index). Read from the store, so it needs no started device.
+ */
+export async function versionsShown(userId: string): Promise<Map<string, RevisionRecord>> {
+  const store = await openExistingStore(userId);
+  try {
+    return new Map(await store?.list<RevisionRecord>('rev:'));
+  } finally {
+    store?.close();
+  }
+}
+
+/**
  * Decrypts an e2ee_room_v1 message; any other message is returned as it is. A device that is
  * still starting is never awaited, so neither live events nor history wait on key uploads: the
  * message reads as unavailable and is opened again once the device is up (onRoomKeys).
  */
 export async function openMessage(m: ChatMessage, e: Opener | undefined = current?.ready): Promise<ChatMessage> {
-  if (m.encoding !== 'e2ee_room_v1' || !m.envelope || m.deleted_at) return m;
+  if (m.deleted_at) return m;
   const shut = (e2ee: E2EEState): ChatMessage => ({ ...m, body: '', e2ee });
   const gen = keyGen;
+  // An unencrypted copy counts as the original: it never stands in for an edit shown before.
+  if (m.encoding !== 'e2ee_room_v1' || !m.envelope) {
+    return m.encoding === 'plain_v1' && (await e?.wasEdited(m).catch(() => false)) ? shut({ kind: 'failed', reason: OLDER }) : m;
+  }
   if (!e) return shut({ kind: 'failed', reason: UNAVAILABLE, gen });
   try {
-    const r = await e.decrypt({ id: m.id, room_id: m.room_id, sender_id: m.sender_id, body: m.envelope });
+    let files: MessageFiles | undefined;
+    const r = await e.decrypt({ id: m.id, room_id: m.room_id, sender_id: m.sender_id, body: m.envelope }, undefined, async (inner) => {
+      // The edit is its sender's own; the first envelope is what the server sent along. One that is
+      // missing or does not fit leaves the files "not available" but the edit counts all the same,
+      // so an older version is not shown after it (spec §4).
+      const original = needsOriginal(inner) && m.original ? await openOriginal(e, m, m.original, expectOriginal(inner)) : undefined;
+      files = messageFiles(inner, original, m.attachments, gen);
+      return files !== undefined;
+    });
     if (r.state === 'waiting') return shut({ kind: 'waiting', gen });
     if (r.state === 'failed') return shut({ kind: 'failed', reason: r.reason, ...(retryable(r.reason) ? { gen } : {}) });
-    const original = needsOriginal(r.inner) && m.original ? await openOriginal(e, m, m.original, expectOriginal(r.inner)) : undefined;
-    const files = messageFiles(r.inner, original, m.attachments, gen);
-    if (!files) return shut({ kind: 'failed', reason: 'This message is damaged.' });
     // The encrypted reply target is the true one; the server's copy is only a hint.
     const e2ee: E2EEState = r.authenticated ? { kind: 'decrypted' } : { kind: 'decrypted', trust: r.restored ? 'backup' : 'unverified' };
-    return { ...m, body: r.inner.body, reply_to_id: r.inner.reply_to_id, e2ee, files: undefined, filesState: undefined, plainIds: undefined, provenance: undefined, ref: undefined, ...files };
+    return withOpened(m, { body: r.inner.body, reply_to_id: r.inner.reply_to_id, e2ee, files: undefined, filesState: undefined, plainIds: undefined, provenance: undefined, ref: undefined, revision: r.inner.revision, revisionHash: r.version.h || undefined, ...files } satisfies OpenedCopy);
   } catch {
     // Not a verdict on the message: the engine's own checks return 'failed' without throwing.
     return shut({ kind: 'failed', reason: NOT_YET, gen });

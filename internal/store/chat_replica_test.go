@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/Busnes-app/ky_server_base/internal/store"
@@ -87,7 +88,7 @@ func TestChatGetMessageIgnoresLaggingReplica(t *testing.T) {
 	}
 	defer st.Close()
 	seed(st)
-	if _, err := st.Chat().EditMessage(ctx, store.DefaultTenantID, "rm_lag_get", "msg_lag_get", "u_alice", "edited", store.MessageEncodingPlainV1); err != nil {
+	if _, err := st.Chat().EditMessage(ctx, store.DefaultTenantID, "rm_lag_get", "msg_lag_get", "u_alice", "edited", store.MessageEncodingPlainV1, nil); err != nil {
 		t.Fatal(err)
 	}
 	if page, _, err := st.Chat().ListMessages(ctx, store.MessagePageQuery{RoomID: "rm_lag_get", Limit: 10}); err != nil || len(page) != 1 || page[0].Body != "first" {
@@ -143,5 +144,50 @@ func TestChatListMessagesFromPrimaryIgnoresLaggingReplica(t *testing.T) {
 		if page, more, err := st.Chat().ListMessages(ctx, q); err != nil || len(page) != 4 || !more {
 			t.Fatalf("before %d: primary read = %d more=%v %v, want 4 and more", before, len(page), more, err)
 		}
+	}
+}
+
+// A room's member list decides whose devices get its keys: a lagging replica must not name
+// someone who was removed, nor leave out someone who was added.
+func TestChatListRoomMembersIgnoresLaggingReplica(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	primaryCfg := testdb.Config(t)
+	if primaryCfg.Driver != "postgres" {
+		t.Skip("read replicas exist only on Postgres; set KY_TEST_POSTGRES_DSN")
+	}
+	replicaCfg := testdb.Config(t)
+	seed := func(s store.Store, member string) {
+		t.Helper()
+		room := &store.Room{ID: "rm_lag_members", Kind: store.RoomKindChannel, Name: "ops", CreatedBy: "u_alice"}
+		if err := s.Chat().CreateRoom(ctx, room, []string{member}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replica, err := store.Open(ctx, replicaCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replica.Close()
+	seed(replica, "u_removed")
+	withReplica := primaryCfg
+	withReplica.ReadReplicaDSN = replicaCfg.DSN
+	st, err := store.Open(ctx, withReplica)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	seed(st, "u_added")
+	members, err := st.Chat().ListRoomMembers(ctx, store.DefaultTenantID, "rm_lag_members")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, m := range members {
+		ids = append(ids, m.UserID)
+	}
+	slices.Sort(ids)
+	if !slices.Equal(ids, []string{"u_added", "u_alice"}) {
+		t.Fatalf("members = %v, want the primary's", ids)
 	}
 }

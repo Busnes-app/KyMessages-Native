@@ -6,7 +6,9 @@ attachment format's (web/src/crypto/attachments.test.ts). FakeServer plays the k
 honest or hostile; people are modelled with the same trust code as the browser's, plus a master
 key that signs their devices.
 """
+import base64
 import hashlib
+import itertools
 import json
 import os
 import secrets
@@ -191,9 +193,10 @@ class Env:
         self.dir = tempfile.mkdtemp()
         self.server = FakeServer()
         self.identities = {}
+        self.serial = itertools.count()
 
     def device(self, user):
-        b = kybot.Bot(self.server.as_(user), kybot.State(os.path.join(self.dir, f"{user}-{secrets.token_hex(3)}.json")))
+        b = kybot.Bot(self.server.as_(user), kybot.State(os.path.join(self.dir, f"{user}-{next(self.serial)}.json")))
         b.init()
         return b
 
@@ -442,7 +445,7 @@ class Trust(unittest.TestCase):
         # key and cannot read it.
         self.env.server.honest = False
         q = mallory.s.call("POST", "/api/v1/keys/query", {"user_ids": ["bot_helper"]})
-        targets = [mallory.check_device("bot_helper", d) for d in q["devices"]["bot_helper"]]
+        targets = [mallory.check_device("bot_helper", d, {}) for d in q["devices"]["bot_helper"]]
         g = mallory.outbound("r1", ["bot_helper"], targets)
         mallory.share("r1", g, targets)
         self.assertEqual(self.bot.sync(), [])
@@ -489,6 +492,46 @@ class Trust(unittest.TestCase):
         self.assertEqual(len(self.bot.sync()), 1)
         self.assertEqual(self.env.mail_to(self.bot), 0)
         self.assertEqual(self.bot.open(sent)["body"], "after my reset")
+
+    def test_mail_decides_no_device_keys(self):
+        """Whether it opens or not, mail under a device ID this bot has not seen listed pins nothing."""
+        import vodozemac as vz
+        srv, dev = self.env.server, self.alice.device_id
+        self.env.vouch("u_alice", "bot_helper", self.bot)
+        for opens in (True, False):
+            with self.subTest(opens=opens):
+                acct = vz.Account()
+                curve, ed = acct.curve25519_key.to_base64(), acct.ed25519_key.to_base64()
+                keys = {"device_id": dev, "curve25519": curve, "ed25519": ed, "signature": acct.sign(kybot.device_signed("u_alice", dev, curve, ed)).to_base64()}
+                otk = srv.handle("u_alice", "POST", "/api/v1/keys/claim", {"devices": [{"user_id": "bot_helper", "device_id": self.bot.device_id}]}, None)["keys"][0]["key"]
+                mine = self.bot.account().curve25519_key
+                typ, ct = acct.create_outbound_session(mine, vz.Curve25519PublicKey.from_base64(otk)).encrypt(b"{}").to_parts()
+                srv.mail.setdefault(("bot_helper", self.bot.device_id), []).append({
+                    "id": srv.next, "sender_user_id": "u_alice", "sender_device_id": dev, "sender_keys": keys, "type": kybot.ROOM_KEY_TYPE,
+                    "content": json.dumps({"algorithm": "olm.v1", "sender_key": curve, "type": typ, "body": kybot.b64(ct if opens else b"nothing")})})
+                srv.next += 1
+                srv.query_hook = lambda users, out: out["devices"].update(u_alice=[])
+                self.bot.sync()
+                self.assertEqual(self.env.mail_to(self.bot), 0)
+                srv.query_hook = None
+                self.assertEqual([t["device_id"] for t in self.bot.trusted_devices(["u_alice"])], [dev])
+                self.bot.st["signed_device_pins"].clear()
+
+    def test_only_signed_device_keys_are_kept_for_good(self):
+        """Keys an earlier version kept, signed or not, give way to signed ones, which nothing replaces."""
+        import vodozemac as vz
+        srv, dev = self.env.server, self.alice.device_id
+        k = f"u_alice\n{dev}"
+        self.bot.st["device_pins"][k] = ["A" * 43, "B" * 43]
+        listed = srv.devices["u_alice"][dev]
+        self.assertEqual([t["curve25519"] for t in self.bot.trusted_devices(["u_alice"])], [listed["curve25519"]])
+        self.assertEqual(self.bot.st["signed_device_pins"][k], [listed["curve25519"], listed["ed25519"]])
+        acct = vz.Account()
+        curve, ed = acct.curve25519_key.to_base64(), acct.ed25519_key.to_base64()
+        listed.update(curve25519=curve, ed25519=ed, signature=acct.sign(kybot.device_signed("u_alice", dev, curve, ed)).to_base64(),
+                      master_signature=self.env.identities["u_alice"].sign(kybot.DOMAIN_DEVICE, kybot.device_msg(TENANT, "u_alice", dev, curve, ed)))
+        self.assertEqual(self.bot.trusted_devices(["u_alice"]), [])
+        self.assertNotEqual(self.bot.st["signed_device_pins"][k], [curve, ed])
 
     def test_a_page_of_kept_mail_neither_loops_nor_blocks_later_mail(self):
         newer = self.change_identity()
@@ -635,6 +678,90 @@ class Trust(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.alice.download("r1", sent["id"], att)
         self.assertTrue(own[1])
+
+    def test_an_older_version_of_a_message_is_not_shown_again(self):
+        self.env.vouch("u_alice", "bot_helper", self.bot)
+        sent = self.bot.send("r1", "v0")
+        self.alice.sync()
+        first = dict(sent)
+
+        def edit(body, **more):
+            return dict(self.post_inner(self.bot, {"room_id": "r1", "type": "edit", "message_id": sent["id"], "body": body, "original": {"kind": "e5", "ref": "ref_v0_0001", "files": 0}, **more},
+                                        method="PATCH", mid=sent["id"]))
+        v1, v2 = edit("v1", revision=1), edit("v2", revision=2)
+        unnumbered, no_files = edit("old client"), edit("v1, files gone", revision=1, original={"kind": "e5", "ref": "ref_other", "files": 1})
+        shown = lambda m: (lambda r: r.get("body", r.get("error")))(self.alice.open(m))
+        self.assertEqual([shown(m) for m in (first, unnumbered, v1, v2)], ["v0", "old client", "v1", "v2"])
+        self.alice.st.save()
+        self.alice.st = kybot.State(self.alice.st.path)  # the next command
+        plain = {**first, "encoding": "plain_v1", "body": "in the clear"}
+        self.assertEqual([shown(m) for m in (v1, first, unnumbered, no_files, plain, v2)], [kybot.OLDER] * 5 + ["v2"])
+        self.assertEqual(shown({**plain, "id": "another"}), "in the clear")
+        # Another sender's edit under the same message ID counts for nothing here.
+        self.bot.sync()
+        self.alice.send("r1", "a session")
+        theirs = {**self.post_inner(self.alice, {"room_id": "r1", "type": "edit", "message_id": sent["id"], "body": "theirs", "revision": 9}), "id": sent["id"]}
+        self.assertEqual([shown(m) for m in (theirs, v2)], ["theirs", "v2"])
+        # The same ID in another room is another message.
+        self.assertEqual(shown({**plain, "room_id": "r2"}), "in the clear")
+        # A damaged version counts for nothing, whichever check it fails.
+        v3 = edit("v3", revision=3)
+        self.assertEqual([shown(m) for m in (edit("v9", revision=9, original={"kind": "e5", "ref": "r", "files": 0}), edit("v9", revision=9, files="nope"),
+                                             {**edit("v9", revision=9), "attachments": [{"id": []}]}, v3)], ["damaged"] * 3 + ["v3"])
+        for bad in (edit("x", revision=0), edit("x", revision="3"), edit("x", revision=True)):
+            self.assertEqual(shown(bad), "damaged")
+
+    def test_the_shared_versions_table(self):
+        table = json.loads((ROOT / "agent-skill" / "tests" / "edit_versions.json").read_text())
+        for h in table["hashes"]:
+            self.assertEqual(hashlib.sha256(base64.b64decode(h["ciphertext"] + "=" * (-len(h["ciphertext"]) % 4))).hexdigest(), h["sha256"])
+        for r in table["revisions"]:
+            with self.subTest(r["json"]):
+                inner = {"type": "edit", "revision": json.loads(r["json"])}
+                if r["valid"]:
+                    self.assertEqual(kybot.revision_of(inner), inner["revision"])
+                else:
+                    self.assertRaises(ValueError, kybot.revision_of, inner)
+        for o in table["originals"]:
+            with self.subTest(json.dumps(o["original"])):
+                self.assertEqual(kybot.original_ok(o["original"]), o["valid"])
+        for seq in table["sequences"]:
+            with self.subTest(seq["name"]):
+                kept = None
+                for s in seq["steps"]:
+                    show, kept = kybot.version_after(kept, s.get("revision", 0), s["hash"], s["proven"]) if s.get("complete", True) else (False, kept)
+                    self.assertEqual((show, kept and {"revision": kept[0], "hash": kept[1]}), (s["shown"], s["kept"]))
+
+        self.env.vouch("u_alice", "bot_helper", self.bot)
+        self.alice.send("r1", "a session")
+        self.bot.sync()
+        reads = {kybot.OLDER: "older", "a replay of another message": "replay"}
+        for seq in table["opens"]:
+            with self.subTest(seq["name"]):
+                self.bot.st["seen"].clear()
+                self.bot.st["revisions"].clear()
+                att = lambda name: {"attachment_id": f"att_{name}", "name": name}
+                sealed = {}
+                for name, v in seq["envelopes"].items():
+                    inner = {"room_id": "r1", "body": name, **{k: v[k] for k in ("type", "ref", "revision", "original") if k in v}}
+                    inner.update({"message_id": v["message"]} if v["type"] == "edit" else {"files": [att(name)] * v["files"]})
+                    sealed[name] = self.post_inner(self.alice, inner)["body"]
+                for s in seq["steps"]:
+                    m = {"id": s["message"], "room_id": "r1", "sender_id": "u_alice", "encoding": "e2ee_room_v1", "body": sealed[s["envelope"]],
+                         "original_body": sealed[s["first"]] if s.get("first") else "", "attachments": [{"id": f"att_{n}"} for n in sealed]}
+                    got = self.bot.open(m)
+                    if "body" in got:
+                        self.assertEqual(got["body"], s["envelope"])
+                    files = "available" if got.get("files") else "not available" if "body" in got and "error" in got else None
+                    self.assertEqual(("shown" if "body" in got else reads.get(got["error"], got["error"]), files), (s["result"], s.get("files")), s)
+
+    def test_a_damaged_version_takes_no_index(self):
+        self.env.vouch("u_alice", "bot_helper", self.bot)
+        sent = dict(self.alice.send("r1", "once"))
+        self.bot.sync()
+        self.assertEqual(self.bot.open({**sent, "id": "m_other", "attachments": 5})["error"], "damaged")
+        self.assertEqual(self.bot.open(sent)["body"], "once")
+        self.assertEqual(self.bot.open({**sent, "id": "m_other"})["error"], "a replay of another message")
 
     def test_a_failed_delivery_is_sent_again(self):
         self.env.vouch("u_alice", "bot_helper", self.bot)

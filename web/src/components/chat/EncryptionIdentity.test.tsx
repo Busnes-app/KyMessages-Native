@@ -38,17 +38,59 @@ describe('identity screens', () => {
   it('offers a device without an identity the setup, without blocking the page, and a verified device nothing', async () => {
     fake.setFakeIdentity({ state: 'none', quarantined: false });
     const { unmount } = render(<Gate />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Set up encryption' }));
+    fireEvent.click(await screen.findByRole('button', { name: /^Yes, set up/ }));
     expect(await screen.findByText('Save your recovery key')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Not now' }));
     expect(screen.queryByText('Save your recovery key')).toBeNull();
-    expect(screen.getByRole('button', { name: 'Set up encryption' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /^Yes, set up/ })).toBeTruthy();
     unmount();
     fake.setFakeIdentity({ state: 'verified', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false });
     const { container } = render(<Gate />);
     await act(async () => undefined);
     expect(container.textContent).toBe('');
     expect(screen.queryByText('Verify this device')).toBeNull();
+  });
+
+  it('sets nothing up for someone who used Chat before, or in a browser that held an identity', async () => {
+    const prepare = vi.spyOn(fake, 'prepareIdentity');
+    fake.setFakeIdentity({ state: 'none', quarantined: false });
+    const { unmount } = render(<Gate />);
+    expect(await screen.findByText(/first time using/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /^No, I've used/ }));
+    expect((await screen.findByRole('alert')).textContent).toContain('Nothing was changed. ');
+    expect(screen.queryByRole('button', { name: /^Yes, set up/ })).toBeNull();
+    // Checking again asks again: a wrong click is no trap.
+    fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
+    expect(await screen.findByRole('button', { name: /^Yes, set up/ })).toBeTruthy();
+    unmount();
+
+    fake.setFakeIdentity({ state: 'none', quarantined: true });
+    render(<Gate />);
+    expect((await screen.findByRole('alert')).textContent).toContain('no longer lists the encryption keys');
+    expect(screen.queryByRole('button', { name: /^Yes, set up/ })).toBeNull();
+    expect(prepare).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Reset identity' }));
+    await waitFor(() => expect(prepare).toHaveBeenCalledWith(true, undefined));
+  });
+
+  it('says when the server does not show this device as verified', async () => {
+    fake.setFakeIdentity({ state: 'unlisted', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false });
+    render(<Gate />);
+    expect((await screen.findByRole('alert')).textContent).toContain('nothing can be sent from here');
+    expect(screen.queryByRole('button', { name: 'Reset identity' })).toBeNull();
+    fake.setFakeIdentity({ state: 'verified', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false });
+    fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+  });
+
+  it('says that the check could not be finished, neither verified nor not', async () => {
+    fake.setFakeIdentity({ state: 'unchecked', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false });
+    render(<Gate />);
+    expect((await screen.findByRole('status')).textContent).toContain('could not be checked just now');
+    expect(screen.queryByRole('alert')).toBeNull();
+    fake.setFakeIdentity({ state: 'verified', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false });
+    fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
+    await waitFor(() => expect(screen.queryByRole('status')).toBeNull());
   });
 
   it('verifies a new device with a recovery key', async () => {
@@ -107,7 +149,7 @@ describe('identity screens', () => {
     expect((await screen.findByRole('alert')).textContent).toContain('offline');
     fake.setFakeIdentity({ state: 'none', quarantined: false });
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
-    expect(await screen.findByRole('button', { name: 'Set up encryption' })).toBeTruthy();
+    expect(await screen.findByRole('button', { name: /^Yes, set up/ })).toBeTruthy();
     expect(status).toHaveBeenCalled();
   });
 
@@ -137,8 +179,21 @@ describe('identity screens', () => {
     expect(confirmed).toHaveBeenCalledWith('NEWDEVICE', expect.any(AbortSignal));
   });
 
+  it('says why the keys were not sent, and drops that once they are', async () => {
+    const approve = vi.fn(async () => undefined).mockRejectedValueOnce(new Error('This device is not on your list'));
+    vi.spyOn(fake, 'offerVerification').mockResolvedValue({ text: 'QRTEXT', expiresInMs: 60_000, poll: async () => ({ code: '111222', device: 'NEWDEVICE' }), approve, cancel: async () => undefined });
+    vi.spyOn(fake, 'ownDeviceVerified').mockResolvedValue(false);
+    render(<VerifyAnotherDevice onClose={() => undefined} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'The codes match' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('This device is not on your list');
+    expect(screen.queryByText(/Keys sent/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'The codes match' }));
+    expect(await screen.findByText(/Keys sent/)).toBeTruthy();
+    expect(screen.queryByText(/not on your list/)).toBeNull();
+  });
+
   it('offers a reset when the server rolled back or forked this identity, and says what it does', async () => {
-    fake.setFakeIdentity({ state: 'verified', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false, problem: 'rollback' });
+    fake.setFakeIdentity({ state: 'rollback', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false });
     render(<Gate />);
     const alert = await screen.findByRole('alert');
     expect(alert.textContent).toMatch(/older list of your devices/);

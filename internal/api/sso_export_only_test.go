@@ -169,6 +169,41 @@ func TestExportOnlySignIn(t *testing.T) {
 	}
 }
 
+// KyIdentity's `export` opens the export of a suspended org too, only from an app the org still has.
+func TestExportOnlySignInWhenKyIdentitySaysExport(t *testing.T) {
+	t.Parallel()
+	e := newSuspendEnv(t)
+	for i, tc := range []struct {
+		org  listedOrg
+		open bool
+	}{
+		{listedOrg{Status: "suspended", Enabled: true}, false},
+		{listedOrg{Status: "suspended", Enabled: true, Export: true}, true},
+		{listedOrg{Status: "suspended", Export: true}, false},
+		{listedOrg{Status: "active", Export: true}, false}, // this app is off
+		{listedOrg{Status: "deletion_scheduled", Enabled: true}, true},
+		{listedOrg{Status: "deletion_scheduled", Enabled: true, Export: true}, true},
+		{listedOrg{Status: "deletion_scheduled", Export: true}, false},
+		{listedOrg{Status: "deleted", Enabled: true, Export: true}, false},
+	} {
+		tc.org.Revision = int64(11 + i)
+		e.list(t, tc.org)
+		c := sessionCookie(e.exportSignIn(e.user.SSOSubject))
+		if (c != nil) != tc.open {
+			t.Errorf("%+v: signed in = %v, want %v", tc.org, c != nil, tc.open)
+		}
+		if c == nil {
+			continue
+		}
+		if got := e.answer(t, http.MethodGet, "/api/v1/rooms", c.Value, nil); got != "200 " {
+			t.Errorf("%+v: read = %s", tc.org, got)
+		}
+		if got := e.answer(t, http.MethodGet, "/api/v1/rooms", e.tok, nil); got != "403 org_not_active" {
+			t.Errorf("%+v: full session = %s, want 403 org_not_active", tc.org, got)
+		}
+	}
+}
+
 // An export-only session gets the public settings and the version only, also an administrator's.
 func TestExportOnlySessionGetsPublicSettings(t *testing.T) {
 	t.Parallel()

@@ -38,8 +38,10 @@ device `scripts/kybot.py` with `scripts/requirements.txt`), `skill.go` (`go:embe
   two keys for a first-seen user in one lookup refuse it. Room keys come only from such devices,
   or from mail a device sent while listed (its send-time cross-signature under the final key,
   owner decision 28 Nov 2026). `tests/trust_scenarios.json` is run by both `test_kybot.py` and
-  `web/src/crypto/trustScenarios.test.ts`. It also pins its org and each bot's owner on first sight;
-  room-key mail counts as shared only once delivered. It keeps the browser's server limits (100
+  `web/src/crypto/trustScenarios.test.ts`. It shows no version of a message older than one it has shown
+  (`version_after`, state key `revisions` by room, sender and message, stored after every other check together with the replay claim `seen`; a missing first envelope costs only the files; `tests/edit_versions.json`, also run by `web/src/crypto/edits.test.ts`). It also pins its org and each bot's owner on first sight;
+  room-key mail counts as shared only once delivered. Only `trusted_devices` pins a device's keys; the keys
+  a mail carries never become a pin (`test_mail_decides_no_device_keys`). It keeps the browser's server limits (100
   per claim, query, send and mailbox page; 16 KiB text, 32 KiB sealed JSON) and its order: keys
   are saved before they are published, and mail is acknowledged only after what it delivered is
   saved. Like a browser it keeps a fallback key on the server, and `send` fails (exit 1, nothing

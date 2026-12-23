@@ -47,6 +47,16 @@ func TestOrgPurgeClearsEveryErasureWorkflowTable(t *testing.T) {
 	if _, err := s.Chat().ApplyTenantLifecycle(ctx, target, TenantStatusDeleted, 1); err != nil {
 		t.Fatal(err)
 	}
+	// Refused inside its own transaction too: the caller's check may be older than the deletion.
+	if err := s.Chat().PurgeTenantRows(ctx, target); !errors.Is(err, ErrRevocationPending) {
+		t.Fatalf("purge before the sessions ended: %v, want ErrRevocationPending", err)
+	}
+	if _, err := s.Chat().GetRoom(ctx, target, target+"-room"); err != nil {
+		t.Fatalf("the refused purge removed rows: %v", err)
+	}
+	if err := s.Chat().CompleteTenantRevocation(ctx, target, true); err != nil { // its sessions have ended
+		t.Fatal(err)
+	}
 	// These are prior-erasure records: no account/agent row remains from which to discover them.
 	// Assert the whole explicit inventory after the terminal mark and again after replay.
 	for replay := range 2 {

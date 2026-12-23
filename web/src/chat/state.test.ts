@@ -1,6 +1,8 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { applyReactionDelta, forgetDeleted, isGroupedWithPrevious, mergeMessageBatch, rememberDeleted, replaceMessageHistory, resolvePending, searchSignature, sortRooms, upsertMessage } from './state';
-import { parseMessagesPage, parseWsEvent, type ChatMessage, type ChatRoomSummary } from './types';
+import { OLDER } from '../crypto/records';
+import { parseMessagesPage, parseWsEvent, withOpened, type ChatMessage, type ChatRoomSummary } from './types';
 
 function makeMsg(overrides: Partial<ChatMessage> = {}): ChatMessage {
   return {
@@ -168,6 +170,8 @@ describe('encrypted files', () => {
     const opened: ChatMessage = { ...base, e2ee: { kind: 'decrypted' }, files: [file] };
     expect(searchSignature(waiting)).not.toBe(searchSignature(opened));
     expect(searchSignature(opened)).not.toBe(searchSignature({ ...opened, files: [{ ...file, name: 'q4.xlsx' }] }));
+    // The same text as another version, or from a sender who is checked by now.
+    for (const other of [{ revision: 2 }, { revisionHash: 'aa' }, { e2ee: { kind: 'decrypted', trust: 'unverified' } as const }]) expect(searchSignature(opened)).not.toBe(searchSignature({ ...opened, ...other }));
   });
 
   it('matches an unsent copy to the server copy by the idempotency key it seals, not by its rows', () => {
@@ -211,6 +215,53 @@ describe('encrypted files', () => {
     expect(mergeMessageBatch([live], [{ ...live, body: 'v1', edited_at: 10 }])[0].body).toBe('v2');
     // A deletion always lands.
     expect(upsertMessage([live], tomb)[0].deleted_at).toBe(30);
+    forgetDeleted();
+  });
+
+  it('goes by what the versions say of themselves before the server’s times', () => {
+    const v2: ChatMessage = { ...base, body: 'v2', edited_at: 20, revision: 2, e2ee: { kind: 'decrypted' } };
+    const both = (held: ChatMessage, incoming: ChatMessage) => [upsertMessage([held], incoming)[0], mergeMessageBatch([held], [incoming])[0]];
+    for (const m of [
+      ...both(v2, { ...v2, body: 'v1', revision: 1, edited_at: 30 }),
+      ...both({ ...v2, body: 'v1', revision: 1, edited_at: 30 }, v2),
+      ...both(v2, { ...v2, body: '', revision: undefined, edited_at: 30, e2ee: { kind: 'failed', reason: OLDER } }),
+      ...both(v2, { ...v2, body: 'in the clear', encoding: 'plain_v1', revision: undefined, edited_at: 30, e2ee: undefined }),
+    ]) expect(m.body).toBe('v2');
+    // One number twice: the greater hash, in either order, as every device picks it.
+    const [a, b] = [{ ...v2, body: 'a', revisionHash: 'aa' }, { ...v2, body: 'b', revisionHash: 'bb' }];
+    for (const m of [...both(a, b), ...both(b, a), ...both({ ...a, edited_at: 30 }, b), ...both(b, { ...a, edited_at: 30 })]) expect(m.body).toBe('b');
+    // Not readable yet says nothing about the version: the newer time goes on.
+    for (const m of both(v2, { ...v2, body: '', revision: undefined, edited_at: 30, e2ee: { kind: 'waiting', gen: 0 } })) expect(m.e2ee?.kind).toBe('waiting');
+  });
+
+  interface Copy { revision: number; hash: string; proven: boolean }
+  const vectors = JSON.parse(readFileSync('../agent-skill/tests/edit_versions.json', 'utf8')) as Record<'list' | 'late', { name: string; held: Copy; incoming: Copy; stays: string }[]>;
+  const copy = (body: string, c: Copy, trust: 'backup' | undefined, edited_at: number): ChatMessage =>
+    ({ ...base, body, edited_at, revision: c.revision || undefined, revisionHash: c.hash || undefined, e2ee: { kind: 'decrypted', trust: c.proven ? trust : 'unverified' } });
+  it.each(vectors.late)('follows the shared vectors for a message opened late: $name', ({ held, incoming, stays }) => {
+    const waiting: ChatMessage = { ...base, edited_at: 10, reactions: [{ emoji: '👍', user_ids: ['u'], count: 1 }], e2ee: { kind: 'waiting', gen: 0 } };
+    const row = withOpened(waiting, copy('held', held, undefined, 99));
+    expect(row).toMatchObject({ edited_at: 10, reactions: waiting.reactions }); // only what opening sets
+    expect(upsertMessage([row], copy('incoming', incoming, undefined, 20))[0].body).toBe(stays);
+  });
+  it.each(vectors.list)('follows the shared vectors: $name', ({ held, incoming, stays }) => {
+    // The user's own backup proves a copy as a checked sender does; the server's times decide nothing.
+    for (const trust of [undefined, 'backup'] as const) for (const [a, b] of [[10, 20], [20, 10]]) {
+      const [x, y] = [copy('held', held, trust, a), copy('incoming', incoming, trust, b)];
+      expect([upsertMessage([x], y)[0].body, mergeMessageBatch([x], [y])[0].body]).toEqual([stays, stays]);
+    }
+  });
+
+  it('never gives a known message to another sender', () => {
+    const held: ChatMessage = { ...base, body: 'hers', e2ee: { kind: 'decrypted' } };
+    const other: ChatMessage = { ...held, sender_id: 'mallory', sender_name: 'M', body: 'not hers', edited_at: 30 };
+    for (const m of [upsertMessage([held], other)[0], mergeMessageBatch([held], [other])[0]]) expect(m).toMatchObject({ sender_id: 'u', sender_name: 'U', body: 'hers' });
+    // A deletion still lands, on the message as it was known.
+    try {
+      expect(upsertMessage([held], { ...other, body: '', deleted_at: 40 })[0]).toMatchObject({ sender_id: 'u', body: '', deleted_at: 40 });
+    } finally {
+      forgetDeleted();
+    }
   });
 });
 
