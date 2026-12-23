@@ -157,3 +157,6 @@ func AgeGuestsUnservedForTest(s *Server, d time.Duration) {
 }
 
 const GuestKeepAfterOutageForTest = guestKeepAfterOutage
+
+// SetPoolBatchLimitForTest replaces the time limit of a storage report batch. Test-only.
+func SetPoolBatchLimitForTest(s *Server, d time.Duration) { s.poolBatchLimit = d }

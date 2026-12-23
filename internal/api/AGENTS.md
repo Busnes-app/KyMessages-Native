@@ -200,8 +200,8 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   up to 500 orgs costs a fixed number of database round trips, not several per org: one
   statement takes every org's lease (`AcquireLeases`), one transaction numbers every report
   (`NextPoolReports`), one more stores the grants (`SetPoolGrants`) and one statement releases the
-  leases (`ReleaseLeases`); 1,200 orgs behind a 2 ms round trip report well inside one batch's
-  5-second limit (`TestPoolReportScalesToAThousandOrgs`). One org's failure costs only its own
+  leases (`ReleaseLeases`); about 50 for 1,200 orgs
+  (`TestPoolReportScalesToAThousandOrgs` counts them; it has no time limit but for a hang). One org's failure costs only its own
   report: stale fences are written after the batch's grants are stored, one that cannot be is reported, and a failed batch does not stop the next (`TestPoolBatchKeepsOtherGrantsWhenAStaleFenceFails`).
   No step waits for a row of one org in a batch: an org whose `tenants` or `job_leases` row another
   transaction holds is skipped, for its lease, report number, grant and stale fence, and holds up no
