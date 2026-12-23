@@ -115,8 +115,10 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
 - Export-only sign-in (multi mode, browser callback): an ID token with `export_only: true` signs an
   existing, active person in while their org is `Tenant.ExportOpen`. It never creates an account or
   changes the org. The session lasts one hour (`config.ExportOnlySessionTTL`)
-  and reaches only `auth.ExportRoutes`; everything else, sockets included, answers 403 `export_only`,
-  also once the org is active again. When the permission ends it answers `org_not_active`.
+  and reaches only `auth.ExportRoutes`; everything else, sockets included, answers 403 `export_only`.
+  Every request needs the permission: without it a serving org's session has ended (401
+  `session_expired`, so its user signs in as usual) and another's waits (`org_not_active`).
+  Message pages take `source=primary`, which an export sends: a lagging replica would end a room early.
   `/api/auth/me` says `export_only: true`. Any refused sign-in gets the suspended-org answer (403
   "Organization is suspended or inactive") and audits `sso.export_only_refused` naming only the org.
   The native exchange always refuses such a token (`TestExportOnlySignIn`,

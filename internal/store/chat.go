@@ -1839,6 +1839,9 @@ func (c *chatStore) ListMessages(ctx context.Context, q MessagePageQuery) ([]*Me
 		args = []any{tenantID, q.RoomID, fetchLimit}
 		reverse = true
 	}
+	if q.Primary {
+		db = c.store.db
+	}
 
 	rows, err := db.QueryContext(ctx, c.store.rebind(sqlText), args...)
 	if err != nil {
