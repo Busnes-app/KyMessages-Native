@@ -42,13 +42,14 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   the answer is 503 and nothing counts (`sso.ErrLogoutUnchecked`, `TestLogoutDuringAKeyOutageIsNotAnInvalidToken`,
   `TestLogoutAfterAKeyRotationIsAcceptedOnRetry`). Accepted logout publishes session-specific WS revocations
   across pods. A logout with `ky_reason: "org_not_active"` (KyIdentity ended the
-  sign-ins because of the org, not the person) revokes nothing. In single mode, where no org is read and the directory update that pauses the person may be late or lost, it ends the sessions it names as expired
-  while the person is still active (as `sign_in_again` below), takes them out of their calls, and does nothing once they are paused; bots have no session and stop with the pause (`TestSingleModeLogoutBeforeTheAppIsTurnedOff`). The subject must belong to the token's org (400 otherwise, as
-  for a sign-out); an unknown one is answered 200 and reads nothing (`SSOLogoutAccount`; in single mode it records the fence for a first sign-in under way). `refreshOrgStatus` applies
+  sign-ins because of the org, not the person) revokes nothing. If the org (multi mode) or the person is not active, the sessions stay, refused. If both still are,
+  the directory update that pauses the person may be late or lost: it ends the sessions it names as expired (as `sign_in_again` below) before it answers, and takes the person out of their calls; bots have no session and stop with the pause
+  (`refusedMeanwhile`, `TestLogoutBeforeThePersonIsPausedExpiresTheSession`, `TestSingleModeLogoutBeforeTheAppIsTurnedOff`). The subject must belong to the token's org (400 otherwise, as
+  for a sign-out); an unknown one is answered 200 and reads nothing (`SSOLogoutAccount`), but records the fence for a first sign-in under way. `refreshOrgStatus` applies
   KyIdentity's current org list, or answers 503 so it is redelivered; an org already refused is
   not read again, waiting deliveries share one read (`joinedRead`: one at a time, never one that
-  began before the delivery came; `TestLogoutsCausedByTheOrgShareOneRead`), and an active one is left as it is (`TestLogoutCausedByTheOrgKeepsTheSession`).
-  In multi mode it spends neither jti nor sid, so the same logout sent again without a reason still revokes the
+  began before the delivery came; `TestLogoutsCausedByTheOrgShareOneRead`, `TestLogoutCausedByTheOrgKeepsTheSession`).
+  A logout that keeps the sessions spends neither jti nor sid, so the same logout sent again without a reason still revokes the
   kept session (`TestLogoutAfterOrgNotActiveRevokesTheKeptSession`). `ky_reason: "sign_in_again"`
   (KyIdentity was restored from a backup), in either mode, ends the sessions as expired
   (`ApplySSOSignInAgain`, `Hub.ExpireSession`): 401 `session_expired`, on which apps keep their data;

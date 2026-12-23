@@ -139,7 +139,7 @@ archived under `docs/superpowers/`.
   after a resume.
 - Turning KyMessages off in KyIdentity, for an org or for everyone (`ky_reason: "org_not_active"` on
   each person's directory update, either mode), blocks each person the same way and keeps their
-  sessions until it is on again. In single mode a logout with that reason that finds the person not
+  sessions until it is on again. A logout with that reason that finds neither the org nor the person
   blocked yet ends the sessions it names as expired, so they are refused even if the update is late or lost. Bots differ: turning it off for one org also makes the org not active,
   which ends its bot tokens, while turning it off for everyone only pauses them. Losing access for the person's own reasons still revokes.
 - No new session, MFA challenge or pairing is issued to an inactive org, including one in flight
