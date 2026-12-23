@@ -587,12 +587,12 @@ export class HybridCallController {
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
         this.signalSocket()?.sendCallSignal(this.roomId, this.callId, sig.from, 'answer', pc.localDescription);
-        this.watchLink(entry);
+        this.watchLink(sig.from, entry);
       } else if (sig.kind === 'answer') {
         if (pc.signalingState === 'have-local-offer') {
           const desc = sig.payload as RTCSessionDescriptionInit;
           await pc.setRemoteDescription(new RTCSessionDescription(desc));
-          this.watchLink(entry);
+          this.watchLink(sig.from, entry);
           await this.flushCandidates(entry);
         }
       } else if (sig.kind === 'ice') {
@@ -1130,14 +1130,14 @@ export class HybridCallController {
    * Gives a direct link its time to connect. It starts once both sides answered, not before: until
    * then the other person may still be deciding whether to go on without end-to-end encryption.
    */
-  private watchLink(entry: PeerConnEntry): void {
+  private watchLink(peerId: string, entry: PeerConnEntry): void {
     if (entry.since !== null || entry.connected) return;
     entry.since = Date.now();
-    entry.linkTimer ??= setTimeout(() => this.linkFailed(entry), LINK_LIMIT_MS);
+    entry.linkTimer ??= setTimeout(() => this.linkFailed(peerId, entry), LINK_LIMIT_MS);
   }
 
   /** Tells the server, which may move the call to its call server; if nothing comes, gives up. */
-  private linkFailed(entry: PeerConnEntry): void {
+  private linkFailed(peerId: string, entry: PeerConnEntry): void {
     if (this.disposed || entry.failed) return;
     this.signalSocket()?.sendCallICEFailed(this.roomId, this.callId);
     const giveUp = () => {
@@ -1148,6 +1148,7 @@ export class HybridCallController {
       }
       entry.linkTimer = null;
       entry.failed = true;
+      if (!entry.connected) this.signalSocket()?.sendCallLinkFailed(this.roomId, this.callId, peerId);
       this.checkLinks();
       this.emit();
     };
@@ -1301,7 +1302,7 @@ export class HybridCallController {
         entry.failed = false;
         this.emit();
       } else if (st === 'failed') {
-        this.linkFailed(entry);
+        this.linkFailed(peerId, entry);
       } else if (st === 'disconnected' && !entry.disconnectTimer) {
         entry.disconnectTimer = setTimeout(() => {
           entry.disconnectTimer = null;

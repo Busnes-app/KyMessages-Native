@@ -26,6 +26,7 @@ const person = (id: string): CallPeer => ({ peer_id: id, user_id: `u_${id}`, dis
 
 describe('direct links', () => {
   let failed = vi.fn<(room: string, call: string) => void>();
+  let counted = vi.fn<(room: string, call: string, peer: string) => void>();
   let lost = vi.fn<(video: boolean, why: string) => void>();
   let snap: HybridCallSnapshot;
   let ctrl: HybridCallController;
@@ -34,7 +35,7 @@ describe('direct links', () => {
     const response: CallJoinResponse = { call_id: 'c', room_id: 'r', peer_id: 'a', mode: 'p2p_mesh', epoch: 1, sfu_sticky: false, ice_servers: [], peers: ['a', ...others].map(person) };
     ctrl = new HybridCallController({
       localUserId: 'u_a', localDisplayName: 'a', isGuest: true, onLost: lost, onChange: (s) => { snap = s; },
-      socket: () => ({ sendCallSignal: vi.fn(), sendCallMigrated: vi.fn(), sendCallICEFailed: failed }) as unknown as ChatSocket,
+      socket: () => ({ sendCallSignal: vi.fn(), sendCallMigrated: vi.fn(), sendCallICEFailed: failed, sendCallLinkFailed: counted }) as unknown as ChatSocket,
     });
     await ctrl.start(response, { audio: false, video: false, protectIp: false });
     await vi.advanceTimersByTimeAsync(0);
@@ -48,6 +49,7 @@ describe('direct links', () => {
     vi.useFakeTimers();
     Link.all = [];
     failed = vi.fn();
+    counted = vi.fn();
     lost = vi.fn();
     vi.stubGlobal('RTCPeerConnection', Link);
     vi.stubGlobal('RTCSessionDescription', class { constructor(d: object) { Object.assign(this, d); } });
@@ -65,8 +67,10 @@ describe('direct links', () => {
     expect(failed).toHaveBeenCalledExactlyOnceWith('r', 'c'); // the server may have a call server
     await wait(LINK_GRACE_MS - 1);
     expect(lost).not.toHaveBeenCalled();
+    expect(counted).not.toHaveBeenCalled();
     await wait(1);
     expect(lost).toHaveBeenCalledExactlyOnceWith(false, CALL_BLOCKED);
+    expect(counted).toHaveBeenCalledExactlyOnceWith('r', 'c', 'b');
   });
 
   it('does the same for the side that answered, and sooner once the browser gave up', async () => {
@@ -102,6 +106,7 @@ describe('direct links', () => {
     Link.all[0].ice('failed');
     await wait(LINK_GRACE_MS);
     expect(lost).toHaveBeenCalledExactlyOnceWith(false, CALL_LOST);
+    expect(counted).not.toHaveBeenCalled(); // it did connect
   });
 
   it('keeps a call with one link that works and names the one that does not', async () => {

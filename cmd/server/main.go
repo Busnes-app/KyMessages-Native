@@ -37,7 +37,7 @@ const appVersion = config.AppVersion
 // hostedCommands are the subcommands a hosted build runs besides the server. invalidate-grants
 // loads through config.LoadForMaintenance, which there refuses every mode but multi; version and
 // healthcheck open nothing. The others open, create or set up a single-tenant install.
-var hostedCommands = []string{"invalidate-grants", "version", "healthcheck"}
+var hostedCommands = []string{"invalidate-grants", "version", "healthcheck", "blocked-calls"}
 
 func checkHostedCommand(args []string) error {
 	if config.HostedBuild && len(args) > 0 && !slices.Contains(hostedCommands, args[0]) {
@@ -81,6 +81,12 @@ func main() {
 			return
 		case "forget-call-server":
 			if err := runForgetCallServer(os.Args[2:], os.Stdout); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			return
+		case "blocked-calls":
+			if err := runBlockedCalls(os.Args[2:], os.Stdout); err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)
 			}

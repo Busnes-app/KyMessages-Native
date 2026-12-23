@@ -834,6 +834,8 @@ func (m *CallManager) handleOwnedFrame(ctx context.Context, user string, frame C
 			p.migratedEpoch = frame.Epoch
 		}
 		m.mu.Unlock()
+	case ClientFrameCallLinkFailed:
+		m.countBlockedPair(ctx, user, frame)
 	case ClientFrameCallMedia:
 		m.mu.Lock()
 		p := c.peers[from.PeerID]

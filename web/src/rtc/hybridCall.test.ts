@@ -191,6 +191,7 @@ describe('HybridCallController SFU/P2P handoff', () => {
       sendCallMedia: vi.fn(),
       sendCallSignal: vi.fn(),
       sendCallICEFailed: vi.fn(),
+      sendCallLinkFailed: vi.fn(),
     } as unknown as ChatSocket;
 
     const ctrl = new HybridCallController({
@@ -270,6 +271,7 @@ describe('HybridCallController SFU/P2P handoff', () => {
       sendCallMedia: vi.fn(),
       sendCallSignal: vi.fn(),
       sendCallICEFailed: vi.fn(),
+      sendCallLinkFailed: vi.fn(),
     } as unknown as ChatSocket;
 
     const snapshots: Array<{ mode: string; notice: string }> = [];

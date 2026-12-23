@@ -64,6 +64,8 @@ const (
 	ClientFrameCallMedia     = "call.media"
 	ClientFrameCallMigrated  = "call.migrated"
 	ClientFrameCallICEFailed = "call.ice_failed"
+	// ClientFrameCallLinkFailed says that the direct link to ToPeerID never worked: only counted.
+	ClientFrameCallLinkFailed = "call.link_failed"
 )
 
 // Event is the single envelope used on both the internal event bus (in-memory or

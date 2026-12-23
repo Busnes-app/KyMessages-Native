@@ -82,7 +82,9 @@ archived under `docs/superpowers/`.
 **Voice, video & KyCalendar meetings.**
 - Hybrid calling: direct peer-to-peer WebRTC (signaled over `/api/v1/ws`) for 1:1 / small calls,
   with optional LiveKit SFU (`KY_LIVEKIT_URL`, `KY_LIVEKIT_API_KEY`, `KY_LIVEKIT_API_SECRET`) for
-  larger group calls and automatic escalation.
+  larger group calls and automatic escalation. A direct call that a network blocks ends after about
+  20 seconds and says why; `kymessages blocked-calls` shows how many calls and pairs of people
+  that were per day, without names.
 - KyCalendar meeting sync (`PUT`/`DELETE /api/meetings/{id}`, signed with the KyCalendar pair secret, contract B: organizer as `sub` + `issuer`)
   creates meeting-scoped rooms with scheduled time windows, attendee resolution, and external
   guest links (`/api/meet/{token}`) gated by an interactive waiting-room lobby.

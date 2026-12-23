@@ -99,6 +99,8 @@ type activeCall struct {
 	othersJoined  bool      // someone besides the caller has joined: never "No answer"
 	reconciled    int64     // routed: the last reconciliation pass that reached this call, also in vain
 	checked       time.Time // routed: when ownedRoom last succeeded (callCheckLimit)
+
+	blockedPairs map[[2]string]bool // users whose direct link never worked, each pair counted once
 }
 
 type callPeer struct {
@@ -1218,6 +1220,8 @@ func (m *CallManager) HandleClientFrame(ctx context.Context, userID string, _ bo
 		}
 	case ClientFrameCallMigrated:
 		m.handleMigratedAck(userID, frame)
+	case ClientFrameCallLinkFailed:
+		m.countBlockedPair(ctx, userID, frame)
 	}
 }
 
@@ -1361,6 +1365,40 @@ func (m *CallManager) handleMediaUpdate(ctx context.Context, userID string, fram
 	m.broadcastState(ctx, frame.RoomID, statePayload)
 	if escalated {
 		m.sendMigrations(ctx, frame.RoomID, sessionCopy, reason, statePayload.Peers, targets)
+	}
+}
+
+// countBlockedPair adds a pair of people whose direct link never worked to the day's count, once
+// per call. The count is all that is stored: no names, addresses, rooms or orgs.
+func (m *CallManager) countBlockedPair(ctx context.Context, userID string, frame ClientFrame) {
+	m.mu.Lock()
+	c := m.calls[frame.RoomID]
+	if c == nil || c.session.ID != frame.CallID || c.session.Mode != store.CallModeP2PMesh {
+		m.mu.Unlock()
+		return
+	}
+	to := c.peers[frame.ToPeerID]
+	inCall := false
+	for _, p := range c.peers {
+		inCall = inCall || p.UserID == userID
+	}
+	if !inCall || to == nil || to.UserID == userID {
+		m.mu.Unlock()
+		return
+	}
+	pair := [2]string{min(userID, to.UserID), max(userID, to.UserID)}
+	if c.blockedPairs[pair] {
+		m.mu.Unlock()
+		return
+	}
+	first := len(c.blockedPairs) == 0
+	if first {
+		c.blockedPairs = make(map[[2]string]bool)
+	}
+	c.blockedPairs[pair] = true
+	m.mu.Unlock()
+	if err := m.chatStore.CountBlockedPair(ctx, time.Now(), first); err != nil {
+		log.Printf("[CALL] a pair without a direct link was not counted: %v", err)
 	}
 }
 

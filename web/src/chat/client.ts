@@ -842,6 +842,11 @@ export class ChatSocket {
     this.sendRaw({ t: 'call.ice_failed', room: roomId, call_id: callId });
   }
 
+  /** The direct link to that peer never worked and will not: the server only counts it. */
+  sendCallLinkFailed(roomId: string, callId: string, peerId: string): void {
+    this.sendRaw({ t: 'call.link_failed', room: roomId, call_id: callId, to_peer_id: peerId });
+  }
+
   close(): void {
     this.closed = true;
     this.stopPing();

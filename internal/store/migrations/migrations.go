@@ -340,6 +340,8 @@ ALTER TABLE mfa_challenges ADD COLUMN password_hash TEXT NOT NULL DEFAULT '';`,
 	{Version: 88, Name: "agent_token_sign_in", SQLite: agentTokenSignInSchema, Postgres: agentTokenSignInSchema, PostgresLockTimeout: pgOnlineLockTimeout},
 	// Export-only sign-ins: which sessions may only export, and which org snapshots permit them.
 	{Version: 89, Name: "export_only", SQLite: exportOnlySchema, Postgres: exportOnlySchema, PostgresLockTimeout: pgOnlineLockTimeout},
+	// Direct calls: how many per day could not connect, without names.
+	{Version: 90, Name: "blocked_calls", SQLite: blockedCallsSchema, Postgres: blockedCallsSchema},
 }
 
 const tenantDirectorySchema = `
