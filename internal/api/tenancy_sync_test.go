@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -674,14 +675,38 @@ func (stoppedSessions) DeleteUserSessions(context.Context, string) error {
 func TestOrgDeletedWebhookThenPurgeOnAnotherReplica(t *testing.T) {
 	ctx := context.Background()
 	replicas := 0
-	first, second, st, _ := newReplicasWithStore(t, func(st store.Store) store.Store {
+	idp := httptest.NewServer(&fakeDirectory{pool: fakePool{headroom: 1 << 20}})
+	t.Cleanup(idp.Close)
+	first, second, st, cfg := newReplicasWithStore(t, func(st store.Store) store.Store {
 		if replicas++; replicas == 1 {
 			return stoppedStore{Store: st, sessions: stoppedSessions{st.Sessions()}}
 		}
 		return st
+	}, func(cfg *config.Config) {
+		cfg.SSO.Enabled, cfg.SSO.KyIdentityIssuer = true, idp.URL
+		cfg.SSO.KyIdentityClientID, cfg.SSO.KyIdentitySecret = "kymessages", "client-secret"
 	})
 	org := syncOrgID(0)
 	_, tok := createOrgUser(t, st, "usr_wh", "whuser", "user", org)
+	room := roomOf(t, doBearerJSON(t, second, http.MethodPost, "/api/v1/rooms", tok, map[string]any{"kind": store.RoomKindChannel, "name": "wh"}, nil))
+	var files []string
+	for range 2 {
+		up := doMultipartUpload(t, second, "/api/v1/rooms/"+room+"/attachments", tok, "file", "f.txt", []byte("bytes"))
+		var body struct{ Attachment struct{ ID string } }
+		if err := json.Unmarshal(up.Body.Bytes(), &body); err != nil || up.Code != http.StatusCreated {
+			t.Fatalf("upload: %d %s", up.Code, up.Body.String())
+		}
+		files = append(files, body.Attachment.ID)
+	}
+	blobsLeft := func() (n int) {
+		_ = filepath.WalkDir(filepath.Join(cfg.Database.DataDir, "attachments", "orgs", org), func(_ string, d fs.DirEntry, err error) error {
+			if err == nil && !d.IsDir() {
+				n++
+			}
+			return nil
+		})
+		return n
+	}
 	deliver := func(srv http.Handler) int {
 		t.Helper()
 		body := []byte(`{"org_id":"` + org + `","revision":20}`)
@@ -719,8 +744,15 @@ func TestOrgDeletedWebhookThenPurgeOnAnotherReplica(t *testing.T) {
 	if _, err := st.Chat().StartTenantPurge(ctx, org, time.Now().Add(-2*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
+	// And a purge had begun with the attachments.
+	if err := st.Chat().DeleteAttachmentRows(ctx, org, []store.BlobRef{{ID: files[0]}}); err != nil {
+		t.Fatal(err)
+	}
 	if err := purge(); err != nil {
 		t.Fatalf("purged before its sessions ended: %v", err)
+	}
+	if _, err := st.Chat().GetAttachment(ctx, org, files[1]); err != nil || blobsLeft() != 2 {
+		t.Fatalf("before its sessions ended: attachment %v, %d blobs; want both kept", err, blobsLeft())
 	}
 	if want := "deleted org " + org + " has waited 2h0m0s"; !strings.Contains(logged.String(), want) {
 		t.Fatalf("log = %q, want %q", logged.String(), want)
@@ -730,6 +762,9 @@ func TestOrgDeletedWebhookThenPurgeOnAnotherReplica(t *testing.T) {
 	}
 	if err := purge(); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("purge after the sessions ended: user lookup = %v, want not found", err)
+	}
+	if n := blobsLeft(); n != 0 {
+		t.Fatalf("%d blobs left after the purge", n)
 	}
 	if strings.Contains(logged.String(), "ALERT") {
 		t.Fatalf("still alerting: %q", logged.String())
