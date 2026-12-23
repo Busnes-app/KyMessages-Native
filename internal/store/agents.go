@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -55,9 +56,111 @@ func (s *agentStore) CreateAgent(ctx context.Context, a *Agent) error {
 	if a.ExpiresAt != nil && a.TokenState == AgentTokenActive {
 		expiresAt = a.ExpiresAt.UTC()
 	}
-	q := s.store.rebind(`INSERT INTO agents (` + agentColumns + `) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-	_, err := s.store.db.ExecContext(ctx, q, a.ID, a.UserID, a.Username, a.DisplayName, a.OwnerUserID, a.TokenHash, a.TokenState, a.TokenRevision, lastUsed, expiresAt, a.CreatedBy, a.CreatedAt)
-	return uniqueError(err)
+	owner, err := s.agentOwner(ctx, a.OwnerUserID)
+	if err != nil {
+		return err
+	}
+	tx, err := s.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	signedIn, err := s.tokenSignIn(ctx, tx, owner, a.CreatedBy == a.OwnerUserID, a.SignedInAt)
+	if err != nil {
+		return err
+	}
+	q := s.store.rebind(`INSERT INTO agents (` + agentColumns + `, token_signed_in_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	if _, err := tx.ExecContext(ctx, q, a.ID, a.UserID, a.Username, a.DisplayName, a.OwnerUserID, a.TokenHash, a.TokenState, a.TokenRevision, lastUsed, expiresAt, a.CreatedBy, a.CreatedAt, signedIn); err != nil {
+		return uniqueError(err)
+	}
+	return tx.Commit()
+}
+
+// ssoIdentity is a KyIdentity sign-in; the zero value is an owner without one.
+type ssoIdentity struct{ subject, orgID string }
+
+// agentOwner reads the KyIdentity sign-in of an agent's owner. It never changes, so it is read
+// before the transaction, which on SQLite must begin with a write.
+func (s *agentStore) agentOwner(ctx context.Context, userID string) (ssoIdentity, error) {
+	var owner ssoIdentity
+	err := s.store.db.QueryRowContext(ctx, s.store.rebind(`SELECT sso_subject, org_id FROM users WHERE sso_provider = 'kyidentity' AND id = ?`), userID).Scan(&owner.subject, &owner.orgID)
+	if errorsIs(err, sql.ErrNoRows) {
+		return ssoIdentity{}, nil
+	}
+	return owner, err
+}
+
+// tokenSignIn returns the sign-in time a new token is recorded with. An owner whose sign-in is no
+// newer than their last sign-out everywhere is refused. Anyone else did not sign out: their token is
+// recorded as of that sign-out, so another one in the same second ends it, and so does the same one
+// delivered again. It holds the identity row through the commit, as EndOwnerAgentTokens does: either
+// that finds the new token, or this finds its record.
+func (s *agentStore) tokenSignIn(ctx context.Context, tx *sql.Tx, owner ssoIdentity, byOwner bool, signedIn int64) (int64, error) {
+	if owner.subject == "" {
+		return signedIn, nil
+	}
+	if err := lockSSOIdentity(ctx, s.store, tx, owner.subject, owner.orgID); err != nil {
+		return 0, err
+	}
+	var ended int64
+	if err := tx.QueryRowContext(ctx, s.store.rebind(`SELECT agents_ended_before FROM sso_identities WHERE subject = ? AND org_id = ?`), owner.subject, owner.orgID).Scan(&ended); err != nil {
+		return 0, err
+	}
+	switch {
+	case ended == 0 || signedIn > ended:
+		return signedIn, nil
+	case byOwner:
+		return 0, ErrAgentTokenEnded
+	}
+	return ended, nil
+}
+
+func (s *agentStore) EndOwnerAgentTokens(ctx context.Context, subject, orgID string, before int64, invalidateDevices bool) (string, []*Agent, error) {
+	tx, err := s.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := lockSSOIdentity(ctx, s.store, tx, subject, orgID); err != nil {
+		return "", nil, err
+	}
+	ownerID, err := ssoLogoutAccount(ctx, s.store, tx, subject, orgID)
+	if err != nil {
+		return "", nil, err
+	}
+	if _, err := tx.ExecContext(ctx, s.store.rebind(`UPDATE sso_identities SET agents_ended_before = ? WHERE subject = ? AND org_id = ? AND agents_ended_before < ?`), before, subject, orgID, before); err != nil {
+		return "", nil, err
+	}
+	if ownerID == "" {
+		return "", nil, tx.Commit()
+	}
+	rows, err := tx.QueryContext(ctx, s.store.rebind(`SELECT `+agentColumns+` FROM agents WHERE owner_user_id = ? AND token_state = ? AND token_signed_in_at <= ? ORDER BY id`), ownerID, AgentTokenActive, before)
+	if err != nil {
+		return "", nil, err
+	}
+	var ended []*Agent
+	for rows.Next() {
+		a, err := scanAgent(rows)
+		if err != nil {
+			rows.Close()
+			return "", nil, err
+		}
+		ended = append(ended, a)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return "", nil, err
+	}
+	for _, a := range ended {
+		// A token changed meanwhile fails the sign-out, which is then sent again.
+		from := AgentTokenExpect{TokenHash: a.TokenHash, State: a.TokenState, Revision: a.TokenRevision}
+		if err := s.setTokenTx(ctx, tx, a.ID, from, "", AgentTokenRevoked, nil, s.store.now(), 0, invalidateDevices); err != nil {
+			return "", nil, fmt.Errorf("end the token of agent %s: %v", a.ID, err)
+		}
+		if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM e2ee_devices WHERE user_id = ?`), a.UserID); err != nil {
+			return "", nil, err
+		}
+	}
+	return ownerID, ended, tx.Commit()
 }
 
 func (s *agentStore) GetAgent(ctx context.Context, id string) (*Agent, error) {
@@ -134,36 +237,54 @@ func (s *agentStore) ListAgentsByOwner(ctx context.Context, ownerUserID string) 
 	return out, rows.Err()
 }
 
-func (s *agentStore) SetAgentToken(ctx context.Context, id string, from AgentTokenExpect, newTokenHash, state string, expiresAt *time.Time, invalidateDevices bool) error {
+func (s *agentStore) SetAgentToken(ctx context.Context, id string, from AgentTokenExpect, newTokenHash, state string, expiresAt *time.Time, invalidateDevices bool, by AgentIssuer) error {
 	if err := validAgentToken(newTokenHash, state); err != nil {
 		return err
 	}
 	now := s.store.now()
-	apply := func(q interface {
-		ExecContext(context.Context, string, ...any) (sql.Result, error)
-	}) error {
-		if state == AgentTokenActive {
-			var exp any
-			if expiresAt != nil {
-				exp = expiresAt.UTC()
-			}
-			stmt := s.store.rebind(`UPDATE agents SET token_hash = ?, token_state = ?, token_revision = token_revision + 1, expires_at = ?, last_used_at = ? WHERE id = ? AND token_hash = ? AND token_state = ? AND token_revision = ?`)
-			res, err := q.ExecContext(ctx, stmt, newTokenHash, state, exp, now, id, from.TokenHash, from.State, from.Revision)
-			return oneRow(uniqueResult(res, err))
+	var owner ssoIdentity
+	var byOwner bool
+	if state == AgentTokenActive {
+		var ownerID string
+		err := s.store.db.QueryRowContext(ctx, s.store.rebind(`SELECT owner_user_id FROM agents WHERE id = ?`), id).Scan(&ownerID)
+		if errorsIs(err, sql.ErrNoRows) {
+			return ErrNotFound
 		}
-		stmt := s.store.rebind(`UPDATE agents SET token_hash = ?, token_state = ?, token_revision = token_revision + 1, expires_at = NULL WHERE id = ? AND token_hash = ? AND token_state = ? AND token_revision = ?`)
-		res, err := q.ExecContext(ctx, stmt, newTokenHash, state, id, from.TokenHash, from.State, from.Revision)
-		return oneRow(uniqueResult(res, err))
-	}
-	if !invalidateDevices {
-		return apply(s.store.db)
+		if err != nil {
+			return err
+		}
+		byOwner = by.UserID == ownerID
+		if owner, err = s.agentOwner(ctx, ownerID); err != nil {
+			return err
+		}
 	}
 	tx, err := s.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := apply(tx); err != nil {
+	signedIn, err := s.tokenSignIn(ctx, tx, owner, byOwner, by.SignedInAt)
+	if err != nil {
+		return err
+	}
+	if err := s.setTokenTx(ctx, tx, id, from, newTokenHash, state, expiresAt, now, signedIn, invalidateDevices); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *agentStore) setTokenTx(ctx context.Context, tx *sql.Tx, id string, from AgentTokenExpect, newTokenHash, state string, expiresAt *time.Time, now time.Time, signedIn int64, invalidateDevices bool) error {
+	set, args := `expires_at = NULL`, []any{newTokenHash, state}
+	if state == AgentTokenActive {
+		var exp any
+		if expiresAt != nil {
+			exp = expiresAt.UTC()
+		}
+		set, args = `expires_at = ?, last_used_at = ?, token_signed_in_at = ?`, append(args, exp, now, signedIn)
+	}
+	res, err := tx.ExecContext(ctx, s.store.rebind(`UPDATE agents SET token_hash = ?, token_state = ?, token_revision = token_revision + 1, `+set+` WHERE id = ? AND token_hash = ? AND token_state = ? AND token_revision = ?`),
+		append(args, id, from.TokenHash, from.State, from.Revision)...)
+	if err := oneRow(uniqueResult(res, err)); err != nil || !invalidateDevices {
 		return err
 	}
 	var botUserID string
@@ -199,7 +320,7 @@ func (s *agentStore) SetAgentToken(ctx context.Context, id string, from AgentTok
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // maxEpochSQL is the largest BIGINT, and advanceEpochSQL raises an epoch column by one without

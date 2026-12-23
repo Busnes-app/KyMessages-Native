@@ -137,7 +137,12 @@ archived under `docs/superpowers/`.
   push, guest meeting links), but its members' sessions stay: they work again, within their normal
   lifetime, once the org is active. Bot tokens end with the suspension; owners issue new ones
   after a resume.
-  No new session, MFA challenge or pairing is issued to an inactive org, including one in flight
+- Turning KyMessages off in KyIdentity, for an org or for everyone (`ky_reason: "org_not_active"` on
+  each person's directory update, either mode), blocks each person the same way and keeps their
+  sessions until it is on again. A logout with that reason that finds neither the org nor the person
+  blocked yet ends the sessions it names as expired, so they are refused even if the update is late or lost. Bots differ: turning it off for one org also makes the org not active,
+  which ends its bot tokens, while turning it off for everyone only pauses them. Losing access for the person's own reasons still revokes.
+- No new session, MFA challenge or pairing is issued to an inactive org, including one in flight
   when the suspension lands. Org suspension or deletion also ejects that org's meeting guests, waiting or admitted, from the
   lobby, their sockets and their calls on every server instance.
 - In `KY_TENANCY_MODE=multi`, KyIdentity's org list is the authority for each org's status: every
@@ -178,6 +183,9 @@ archived under `docs/superpowers/`.
   for each device with their master key, and revoking the bot removes its devices.
 - Agents inherit their owner's organization (`org_id`), follow their owner's offboarding state,
   auto-expire after 90 days of inactivity, and cannot join voice/video calls.
+- A bot's token also ends when its owner signs out their other sessions, has their sessions revoked by an
+  administrator, or changes or resets their password in KyIdentity. The bot account, its rooms and its messages stay; an
+  admin issues a new token; an owner who is an admin signs in again first. An ordinary sign-out ends no bot token, and neither does anything of an owner with a local account.
 
 **Backups & disaster recovery.**
 - Sealed server capsules to KyRecovery and/or `KY_BACKUP_DIR` on schedule or on demand: SQLite

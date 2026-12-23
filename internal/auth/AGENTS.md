@@ -16,7 +16,9 @@ Owns session issuance and verification, TOTP token generation/validation, recove
 - Active sessions are stored with SHA-256 hashed tokens and verified against secure HttpOnly / SameSite cookies or Bearer headers.
 - `CookieName(base, cfg)` adds the `__Host-` prefix when `CookieSecure` is on and `CookieDomain` is empty (browsers accept it only on a Secure, host-only, `Path=/` cookie); the session manager sets, reads and clears the session and CSRF cookies only under that name (`SessionManager.HasSessionCookie`, `SessionManager.ValidateCSRF`).
 - `GenerateTOTPSecret`, `GenerateTOTPURL` and `GenerateRecoveryCodes` back the console's TOTP enrolment (`internal/api` `totp_handlers.go`).
-- Session authentication rejects inactive accounts and deletes their presented session.
+- Session authentication rejects inactive accounts and deletes their presented session. A
+  `store.UserPaused` person, and the bots of a paused owner, get `ErrOrgInactive` instead, in either
+  mode, and keep their session or token.
 - With `SetOrgCheck` (multi mode only), a session or bot token whose user's org is not active
   fails with `ErrOrgInactive`; the session is kept (it works again once the org is active; only a deleted org's sessions are revoked). A lookup error
   refuses with that error, never with `ErrOrgInactive`. The check must answer as `GetTenant`

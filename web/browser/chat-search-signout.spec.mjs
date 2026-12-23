@@ -64,12 +64,13 @@ async function run({ page, context }, testInfo, { broadcast }) {
   }
   await signOut.first().click();
   await expect(page.locator('#login-username')).toBeVisible();
+  // The sign-in screen shows before the index is deleted: wait for that before tab B searches again.
+  await expect.poll(() => indexes(page)).toEqual([]);
 
   if (broadcast) {
     // Tab B is signed out too, and the browser holds no search index at all.
     await expect(other.locator('#login-username')).toBeVisible();
     await expect.poll(() => indexes(other)).toEqual([]);
-    await expect.poll(() => indexes(page)).toEqual([]);
   } else {
     // Tab B heard nothing, but its connection let go: the sign-out deleted the index (tab A shows
     // no failure notice), and B can no longer find the message it had read.

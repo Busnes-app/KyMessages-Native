@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -36,6 +38,34 @@ type LogoutClaims struct {
 	// Reason is absent for a sign-out, a disabled or removed account and a deleted organization.
 	// Such a logout can follow one with a reason for the same sid (a new jti).
 	Reason string `json:"ky_reason"`
+}
+
+// LogoutMarker is what a sid that names no session asks for. A real KyIdentity sid is 64 hex digits.
+type LogoutMarker int
+
+const (
+	LogoutSession       LogoutMarker = iota // an ordinary logout
+	LogoutAgents                            // "agents.<unix seconds>.<64 hex>": the person's bot tokens
+	LogoutUnknownMarker                     // another "<word>.<unix seconds>.<64 hex>", from a newer KyIdentity
+)
+
+var logoutMarkerSID = regexp.MustCompile(`^([a-z][a-z0-9_-]*)\.([1-9][0-9]{0,17})\.[0-9a-f]{64}$`)
+
+// Marker reads the sid. For LogoutAgents, before is the time (Unix seconds) up to which tokens end:
+// the marker's, but not after the token's own. Any other sid that begins with "agents." is
+// ErrInvalidIDToken; every other sid is an ordinary one, whatever it contains.
+func (c *LogoutClaims) Marker() (marker LogoutMarker, before int64, err error) {
+	m := logoutMarkerSID.FindStringSubmatch(c.SID)
+	switch {
+	case m == nil && strings.HasPrefix(c.SID, "agents."):
+		return 0, 0, ErrInvalidIDToken
+	case m == nil:
+		return LogoutSession, 0, nil
+	case m[1] != "agents":
+		return LogoutUnknownMarker, 0, nil
+	}
+	before, err = strconv.ParseInt(m[2], 10, 64)
+	return LogoutAgents, min(before, c.IssuedAt), err
 }
 
 // DirectoryOrg narrows the signed top-level org_id before directory authority is used.

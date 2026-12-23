@@ -70,6 +70,7 @@ describe('Agents', () => {
     vi.spyOn(window, 'confirm').mockReturnValue(true);
 
     render(<Agents />);
+    expect(await screen.findByText(/They also end when the owner signs out everywhere in .+ or gets a new password there\./)).toBeTruthy();
 
     expect(await screen.findByText('Triage Bot')).toBeTruthy();
     expect(screen.getByRole('link', { name: /Download skill/i }).getAttribute('href')).toBe('/api/admin/agents/skill');
@@ -126,6 +127,7 @@ describe('Agents', () => {
     vi.spyOn(window, 'confirm').mockReturnValue(true);
 
     render(<Agents />);
+    expect(await screen.findByText(/They also end when the owner signs out everywhere in .+ or gets a new password there\./)).toBeTruthy();
 
     expect(await screen.findByText('Expires')).toBeTruthy();
     expect(screen.getByText(/Expires in 5 days/i)).toBeTruthy();

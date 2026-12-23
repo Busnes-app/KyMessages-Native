@@ -41,18 +41,25 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   5 seconds (`TestLogoutsWithUnknownKeysHoldUpNoOther`). If they can't be read, hold no usable key (`TestLogoutKeepsTheLastUsableKeys`; the last good ones stay in use), or the read began before the token came,
   the answer is 503 and nothing counts (`sso.ErrLogoutUnchecked`, `TestLogoutDuringAKeyOutageIsNotAnInvalidToken`,
   `TestLogoutAfterAKeyRotationIsAcceptedOnRetry`). Accepted logout publishes session-specific WS revocations
-  across pods. In multi mode a logout with `ky_reason: "org_not_active"` (KyIdentity ended the
-  sign-ins because of the org, not the person) revokes nothing. The subject must belong to the token's org (400 otherwise, as
-  for a sign-out); an unknown one is answered 200 and reads nothing (`SSOLogoutAccount`). `refreshOrgStatus` applies
+  across pods. A logout with `ky_reason: "org_not_active"` (KyIdentity ended the
+  sign-ins because of the org, not the person) revokes nothing. If the org (multi mode) or the person is not active, the sessions stay, refused. If both still are,
+  the directory update that pauses the person may be late or lost: it ends the sessions it names as expired (as `sign_in_again` below) before it answers, and takes the person out of their calls; bots have no session and stop with the pause
+  (`refusedMeanwhile`, `TestLogoutBeforeThePersonIsPausedExpiresTheSession`, `TestSingleModeLogoutBeforeTheAppIsTurnedOff`). The subject must belong to the token's org (400 otherwise, as
+  for a sign-out); an unknown one is answered 200 and reads nothing (`SSOLogoutAccount`), but records the fence for a first sign-in under way. `refreshOrgStatus` applies
   KyIdentity's current org list, or answers 503 so it is redelivered; an org already refused is
   not read again, waiting deliveries share one read (`joinedRead`: one at a time, never one that
-  began before the delivery came; `TestLogoutsCausedByTheOrgShareOneRead`), and an active one is left as it is (`TestLogoutCausedByTheOrgKeepsTheSession`).
-  It spends neither jti nor sid, so the same logout sent again without a reason still revokes the
+  began before the delivery came; `TestLogoutsCausedByTheOrgShareOneRead`, `TestLogoutCausedByTheOrgKeepsTheSession`).
+  A logout that keeps the sessions spends neither jti nor sid, so the same logout sent again without a reason still revokes the
   kept session (`TestLogoutAfterOrgNotActiveRevokesTheKeptSession`). `ky_reason: "sign_in_again"`
   (KyIdentity was restored from a backup), in either mode, ends the sessions as expired
   (`ApplySSOSignInAgain`, `Hub.ExpireSession`): 401 `session_expired`, on which apps keep their data;
   a later logout without a reason makes it `session_revoked`
-  (`TestSignInAgainLogoutExpiresTheSession`). Any other reason, or none, is a sign-out. A replica
+  (`TestSignInAgainLogoutExpiresTheSession`). Any other reason, or none, is a sign-out. A sid
+  `agents.<unix seconds>.<64 hex>` (`sso.LogoutAgents`: the person signed out everywhere or got a new password) ends only the tokens of the bots they own,
+  issued with a sign-in up to the smaller of that time and `iat` (KyIdentity's clock on both sides; an owner still using such a sign-in gets 409 for their own bots, `TestSignOutEverywhereGoesByTheSignIn`), with the bots' sockets and devices (`endOwnerAgentTokens`, audit `agent.owner_signed_out`);
+  sessions, push and calls stay, and a `ky_reason` on it means nothing. It spends no jti: repeated deliveries get 200 and end no token of a newer sign-in, but do end one another admin issued since (`TestSignOutEverywhereGoesByTheSignIn`).
+  If the live connections cannot be told, 503; each delivery tells the owner's bots that have no active token, so its repeat reaches them and leaves one renewed with a newer sign-in alone (`TestSignOutEverywhereRepeatsTheNotice`).
+  A malformed one is 400, another word in that form 200 without effect (`TestSignOutEverywhereEndsBotTokensOnly`). A replica
   older than these reasons takes both for a sign-out and closes an expired session's sockets with `auth.revoked`: every
   replica is updated, and connections to old ones have ended, before KyIdentity sends a reason. Verified logouts for an unprovisioned subject retain an identity fence for
   the first callback; they do not create an account. Register this URI on the KyIdentity OAuth client.
@@ -214,7 +221,10 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   `auth.revoked`; push skips the org (`ListPushRecipients` joins `tenants.status = 'active'`).
   `OnUserPaused` ends calls, sockets and bot tokens (owners issue new ones after a resume). The
   same sessions work again once the org is active. A deleted org, and a disabled or removed
-  account even while its org is suspended, answers `session_revoked`
+  account even while its org is suspended, answers `session_revoked`. A person KyIdentity turned the
+  app off for (`store.UserPaused`, either mode, whatever the org's status) gets the same answers;
+  `pauseUser` reads the status first, so a late notice does nothing to someone active again, then closes their sockets and their bots', whose tokens stay, refused, also through
+  `ExpireIdleAgents`; turning the app off for one org still ends its bot tokens (the org sweep), for everyone it does not (`TestAppTurnedOffKeepsSessionsUntilAccessEnds`). A call join checks the person and its own session again after it is seated, in both modes, and gives the seat back unless both still serve (`TestCallJoinWhileTheAppIsTurnedOff`, `TestSingleModeCallJoinWhileTheAppIsTurnedOff`)
   (`TestSuspendedOrgRefusesEveryCredentialBeforeRevocation`,
   `TestSuspendThroughSyncClosesSocketAndResumeRestores`, `TestOrgStatesKeepOrEndSessions`,
   `TestMemberDisabledWhileSuspendedIsRevoked`).
@@ -244,6 +254,10 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   leases (`ReleaseLeases`); about 50 for 1,200 orgs
   (`TestPoolReportScalesToAThousandOrgs` counts them; it has no time limit but for a hang). One org's failure costs only its own
   report: stale fences are written after the batch's grants are stored, one that cannot be is reported, and a failed batch does not stop the next (`TestPoolBatchKeepsOtherGrantsWhenAStaleFenceFails`).
+  A run that had an org due, or failed, logs one line (`poolRun`): how many were due, stored, skipped (by
+  reason) and failed (an answer no longer current when it arrives included), and the time for listing, numbering, KyIdentity and storing; a second line names
+  each distinct failure once. Counts and times only, never an org ID or a line per org
+  (`TestPoolRunLogsOneLineOfCounts`).
   No step waits for a row of one org in a batch: an org whose `tenants` or `job_leases` row another
   transaction holds is skipped, for its lease, report number, grant, stale fence and the end of its
   outage grace, and holds up no other (`TestPoolStuckOrgHoldsUpNoOther`, `TestPoolLockedLeaseHoldsUpNoOther`). Keep it so for any
@@ -312,7 +326,7 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
 | DELETE | `/api/admin/branding/logo` | `handleBrandLogoReset` | fresh | the branding view |
 
 - Branding (`branding_handlers.go`): `GET /api/admin/branding` (admin, `no-store`) answers `{name, stored_name, default_name, logo:{custom, sha256, size}}`. `PUT /api/admin/branding/name` (`{"name"}`, strict; blank resets to `web.ProductName`; 400 when `branding.ValidateName` refuses), `PUT /api/admin/branding/logo` (raw body: 415 unless `image/png`, 413 over 1 MiB through the handler's own `MaxBytesReader`, 400 when `branding.NormalizePNG` refuses) and `DELETE /api/admin/branding/logo` are `requireFreshAdmin`, `tracked`, run on a detached 10 s context and answer the same view. Settings: `brand_name`, and `brand_logo` (base64 of the normalised PNG); both travel in the capsule. The effective name is display only: capsules, pairing, local copies and backup status keep `KY_APP_NAME` (`TestBrandNameNeverRenamesTheService`). Audit `admin.brand_name` (`outcome old new`, names clipped to 40 bytes) and `admin.brand_logo` (`outcome sha256 size`, or `outcome="reset"`), success and failure after authentication and input parsing; refusals are `refused: <reason>`, never the bytes. A malformed name body is not audited.
-- Agents (`agent_handlers.go`): native chat bot/agent accounts in `store.Agents()`, scoped to the caller's tenant in multi-tenant mode. Create takes `{name, owner}` strictly: `name` matches `^agent-[a-z0-9-]{1,32}$`; `owner` is the ID of an active non-bot user in the same org. Tokens have the `kybot_` prefix; only the SHA-256 hash is stored. Create and rotate are the only replies with a plaintext token (`no-store`, with `agentskill.Config` blocks per runtime for `KY_APP_URL` and the owner's username); it is never stored, logged or audited. All changes are `tracked`, run detached (`agentTimeout`) and audit `agent.create|rotate|revoke|delete`. `ExpireIdleAgents` (hourly from `cmd/server`) revokes active tokens unused for 90 days (`agentIdle`), exceeding 90 d absolute in multi mode (`reason="max_lifetime"`), or whose owner is no longer active, auditing `agent.expire`. In multi mode `GET /api/admin/agents` returns `max_days: 90` and each bot's `expires_at` (reporting overdue active tokens as `expired` immediately), `rotate` renews for 90 d and atomically invalidates the bot's devices and owner-vouched device list while advancing its epoch floor (returned in `bot_epochs` to the owner so pre-renewal writes fail CAS and the owner must vouch again at the next epoch), live WebSocket checks drop expired hosted bots, and `writeAuthError` maps `store.ErrAgentTokenExpired` to `401 token_expired`. Single mode keeps 90 d idle only.
+- Agents (`agent_handlers.go`): native chat bot/agent accounts in `store.Agents()`, scoped to the caller's tenant in multi-tenant mode. Create takes `{name, owner}` strictly: `name` matches `^agent-[a-z0-9-]{1,32}$`; `owner` is the ID of an active non-bot user in the same org. Tokens have the `kybot_` prefix; only the SHA-256 hash is stored. Create and rotate are the only replies with a plaintext token (`no-store`, with `agentskill.Config` blocks per runtime for `KY_APP_URL` and the owner's username); it is never stored, logged or audited. All changes are `tracked`, run detached (`agentTimeout`) and audit `agent.create|rotate|revoke|delete`. `ExpireIdleAgents` (hourly from `cmd/server`) revokes active tokens unused for 90 days (`agentIdle`), exceeding 90 d absolute in multi mode (`reason="max_lifetime"`), or whose owner is no longer active, auditing `agent.expire`. A KyIdentity owner who signs out everywhere ends them too (the logout route above). In multi mode `GET /api/admin/agents` returns `max_days: 90` and each bot's `expires_at` (reporting overdue active tokens as `expired` immediately), `rotate` renews for 90 d and atomically invalidates the bot's devices and owner-vouched device list while advancing its epoch floor (returned in `bot_epochs` to the owner so pre-renewal writes fail CAS and the owner must vouch again at the next epoch), live WebSocket checks drop expired hosted bots, and `writeAuthError` maps `store.ErrAgentTokenExpired` to `401 token_expired`. Single mode keeps 90 d idle only.
 
 | Method | Path | Handler | Guard | Response |
 |---|---|---|---|---|
@@ -332,7 +346,8 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
 - `POST /api/installer/directory` and the managed suite sync alias verify the protected
   HMAC credential before owned, revision-fenced authority updates. 422 means the delivery can never
   apply (`store.ErrDirectoryRefused`); any other store error is 503 with `Retry-After`
-  (`TestInstallerDirectoryAnswersTemporaryFailuresWith503`).
+  (`TestInstallerDirectoryAnswersTemporaryFailuresWith503`), and so is a pause that live connections
+  could not be told of: the repeat tells them (`TestInstallerAppTurnedOffKeepsSession`).
   So is this server's own setup, record (`store.ErrDirectoryState`) or credential missing or
   unreadable. Every 503 of the route goes through `directoryUnavailable`, which logs a fixed
   category, never the cause.
