@@ -113,8 +113,11 @@ KyMessages supports two calling modes with zero extra subdomains required for ba
 1. **Direct P2P WebRTC (default, zero extra services):**
    - Signaling runs over the existing `/api/v1/ws` (and `/api/meet/{token}/ws` for guests)
      WebSocket connection through your normal HTTPS reverse proxy.
-   - Configure `KY_STUN_URLS` (comma-separated `stun:`/`stuns:` URIs) if you operate your own
-     STUN server.
+   - To connect directly, each browser asks a STUN server for its public address, so that server
+     sees the address. The default is Google's public server, `stun:stun.l.google.com:19302`
+     (none in multi-tenant mode). Set `KY_STUN_URLS` (comma-separated `stun:`/`stuns:` URIs) to
+     use your own, or `KY_STUN_URLS=none` to ask none: direct calls then connect only where the
+     browsers reach each other without one, for example in the same network.
 2. **Optional LiveKit SFU (`KY_LIVEKIT_URL`, `KY_LIVEKIT_API_KEY`, `KY_LIVEKIT_API_SECRET`):**
    - Enables multi-party SFU routing and automatic escalation from P2P calls.
    - Proxy LiveKit's signaling port (`http://livekit:7880`) over HTTPS/WSS on a dedicated hostname

@@ -102,11 +102,19 @@ export interface HybridCallControllerOptions {
    * and joined again for a fresh key state (§1.5). The controller is disposed either way.
    */
   onKeyFailure?: (restart: boolean, message: string) => void;
+  /**
+   * The call server or our seat in the call is gone for good, so the call is over; video says
+   * whether the camera was on, for joining again. The controller is disposed.
+   */
+  onLost?: (video: boolean) => void;
   /** The call socket closed as unavailable (close code 1013): the caller ends the call. */
   onUnavailable?: () => void;
 }
 
 const PROTECT_IP_TIMEOUT_MS = 10_000;
+/** After the call server ended our connection: time for the server's word that the call moved. */
+export const LOST_GRACE_MS = 3_000;
+export const CALL_LOST = 'The connection to the call was lost, so the call ended.';
 
 function peerKey(peer: CallPeer): string {
   return peer.peer_id || peer.user_id;
@@ -231,11 +239,31 @@ export class HybridCallController {
   // One controller owns one media connection and epoch. Start, recovery and migrations
   // share that writer so an older async disconnect cannot replace newer credentials.
   private runMediaTransition(operation: () => Promise<void>): Promise<void> {
-    const next = this.mediaTransition.then(() => {
-      if (!this.disposed) return operation();
+    const next = this.mediaTransition.then(async () => {
+      if (this.disposed) return;
+      try {
+        await operation();
+      } catch (e) {
+        if (!this.relayGone()) throw e;
+      }
+      if (this.relayGone()) this.lost();
     });
     this.mediaTransition = next.catch(() => undefined);
     return next;
+  }
+
+  /** The call runs over the call server, but nothing connects us to it or waits for an answer. */
+  private relayGone(): boolean {
+    return !this.disposed && this.mode === 'sfu_livekit' && !this.livekitRoom && !this.heldRelay;
+  }
+
+  /** Ends the call here: shown as running, it would be silent for good. */
+  private lost(): void {
+    if (this.disposed) return;
+    const video = this.videoEnabled;
+    this.dispose();
+    if (this.opts.onLost) this.opts.onLost(video);
+    else this.opts.onEnded?.();
   }
 
   private recoverRoom(): Promise<void> {
@@ -280,12 +308,10 @@ export class HybridCallController {
       }
       this.notice = '';
     } catch {
-      this.closeAllPeerConnections();
-      await this.disconnectLiveKit();
-      this.notice = 'Call connection interrupted — leave and join again to reconnect.';
+      this.lost();
     } finally {
       this.recovering = false;
-      this.emit();
+      if (!this.disposed) this.emit();
     }
   }
 
@@ -1095,7 +1121,7 @@ export class HybridCallController {
     }
 
     const pc = new RTCPeerConnection({
-      iceServers: this.iceServers.length > 0 ? this.iceServers : [{ urls: 'stun:stun.l.google.com:19302' }],
+      iceServers: this.iceServers, // the server's list, which may be empty: no other server is ever asked
       // Legacy encoded streams stall unless drained: only links behind the cipher ask for them.
       ...(framed ? this.frames?.rtcConfig() : {}),
     } as RTCConfiguration);
@@ -1294,6 +1320,9 @@ export class HybridCallController {
     this.relayCall = callId;
     try {
       await this.connectLiveKitFor(callId, url, token);
+    } catch (e) {
+      await this.disconnectLiveKit();
+      throw e;
     } finally {
       if (this.relayCall === callId) this.relayCall = '';
     }
@@ -1408,6 +1437,14 @@ export class HybridCallController {
       await room.disconnect(false);
       return;
     }
+
+    // LiveKit gave up reconnecting, or the server ended this connection. It does that too when
+    // the call moves on, which another step here then carries out.
+    room.on(RoomEvent.Disconnected, () => {
+      setTimeout(() => void this.runMediaTransition(async () => {
+        if (this.livekitRoom === room) await this.disconnectLiveKit();
+      }), LOST_GRACE_MS);
+    });
 
     for (const participant of room.remoteParticipants.values()) {
       syncParticipantStreams(participant);

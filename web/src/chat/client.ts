@@ -443,10 +443,13 @@ export async function joinRoomCall(
   );
 }
 
+/** A lost call is joined again only after this, so an unreachable server can't hold it up for long. */
+const LEAVE_TIMEOUT_MS = 10_000;
+
 export async function leaveRoomCall(roomId: string): Promise<void> {
   await apiJSON(
     `/api/v1/rooms/${encodeURIComponent(roomId)}/calls/leave`,
-    { method: 'POST', body: '{}' },
+    { method: 'POST', signal: AbortSignal.timeout(LEAVE_TIMEOUT_MS), body: '{}' },
     'Could not leave call',
   );
 }
@@ -612,7 +615,7 @@ export async function joinGuestCall(
 export async function leaveGuestCall(token: string, roomId?: string): Promise<void> {
   await guestJSON(
     roomId ? `/api/v1/rooms/${encodeURIComponent(roomId)}/calls/guest/${encodeURIComponent(token)}/leave` : `/api/meet/${encodeURIComponent(token)}/call/leave`,
-    { method: 'POST', body: '{}' },
+    { method: 'POST', signal: AbortSignal.timeout(LEAVE_TIMEOUT_MS), body: '{}' },
     'Could not leave meeting call',
   );
 }
