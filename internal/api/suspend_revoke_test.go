@@ -542,25 +542,39 @@ func TestSignInAgainLogoutExpiresTheSession(t *testing.T) {
 	}
 }
 
-// The same for a logout that names the session: org_not_active does not use up its sid.
-func TestLogoutAfterOrgNotActiveRevokesTheKeptSession(t *testing.T) {
+// The same for a logout that names the session: org_not_active does not use up its sid. A sign-out
+// still revokes the kept session, and sign_in_again, after KyIdentity was restored, expires it.
+func TestLogoutAfterOrgNotActiveEndsTheKeptSession(t *testing.T) {
 	t.Parallel()
-	e := newSuspendEnv(t)
-	tok := e.appSession(t, "sid-kept")
-	e.list(t, listedOrg{Status: "suspended", Enabled: true, Revision: 11})
-	for _, step := range []struct {
-		reason, want string
-	}{{"org_not_active", "403 org_not_active"}, {"", "401 session_revoked"}} {
-		claims := map[string]any{"sub": e.user.SSOSubject, "org_id": suspendOrg, "sid": "sid-kept"}
-		if step.reason != "" {
-			claims["ky_reason"] = step.reason
-		}
-		if rec := e.idp.logout(e.srv, e.idp.logoutToken(t, claims, nil)); rec.Code != http.StatusOK {
-			t.Fatalf("logout %q = %d %s, want 200", step.reason, rec.Code, rec.Body)
-		}
-		if got := strings.TrimSpace(requestAnswer(doBearerJSON(t, e.srv, http.MethodGet, "/api/v1/rooms", tok, nil, nil))); got != step.want {
-			t.Fatalf("after logout %q: %s, want %s", step.reason, got, step.want)
-		}
+	for _, c := range []struct{ reason, want string }{{"", "401 session_revoked"}, {"sign_in_again", "401 session_expired"}} {
+		t.Run(c.want, func(t *testing.T) {
+			t.Parallel()
+			e := newSuspendEnv(t)
+			tok := e.appSession(t, "sid-kept")
+			e.list(t, listedOrg{Status: "suspended", Enabled: true, Revision: 11})
+			expect := func(step, want string) {
+				t.Helper()
+				if got := strings.TrimSpace(requestAnswer(doBearerJSON(t, e.srv, http.MethodGet, "/api/v1/rooms", tok, nil, nil))); got != want {
+					t.Fatalf("%s: %s, want %s", step, got, want)
+				}
+			}
+			logout := func(reason string) {
+				t.Helper()
+				claims := map[string]any{"sub": e.user.SSOSubject, "org_id": suspendOrg, "sid": "sid-kept"}
+				if reason != "" {
+					claims["ky_reason"] = reason
+				}
+				if rec := e.idp.logout(e.srv, e.idp.logoutToken(t, claims, nil)); rec.Code != http.StatusOK {
+					t.Fatalf("logout %q = %d %s, want 200", reason, rec.Code, rec.Body)
+				}
+			}
+			logout("org_not_active")
+			expect("kept", "403 org_not_active")
+			logout(c.reason)
+			expect("ended while suspended", c.want)
+			e.list(t, listedOrg{Status: "active", Enabled: true, Revision: 12})
+			expect("active again", c.want)
+		})
 	}
 }
 
