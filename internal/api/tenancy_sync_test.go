@@ -584,8 +584,11 @@ func TestTenancySyncRetriesAFailedRevocation(t *testing.T) {
 	kyid := sso.NewKyIdentityClient(e.cfg.SSO, &failOnceStore{Store: e.st, sessions: &failOnceSessions{SessionStore: e.st.Sessions()}})
 	kyid.SetTenancy(e.cfg.Tenancy)
 	e.dir.list(listedOrg{ID: org, Status: "deleted", Revision: 20})
-	if err := kyid.SyncTenancy(ctx, false, false); err == nil {
-		t.Fatal("a failed revocation reported success")
+	if err := kyid.SyncTenancy(ctx, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if ids, err := e.st.Chat().PendingTenantRevocations(ctx); err != nil || !slices.Equal(ids, []string{org}) {
+		t.Fatalf("pending after a failed revocation = %v, %v; want %s", ids, err, org)
 	}
 	api.SetPurgeSettleForTest(e.srv, time.Nanosecond)
 	purge := func() error {
@@ -617,41 +620,135 @@ func TestTenancySyncRetriesAFailedRevocation(t *testing.T) {
 	revoked("the purge")
 }
 
-type failingSessions struct {
+// stuckSessions cannot end the sessions of one user while stuck: it fails, or hangs until its
+// caller gives up.
+type stuckSessions struct {
 	store.SessionStore
-	user string
+	user        string
+	hang, stuck bool
 }
 
-func (f failingSessions) DeleteUserSessions(ctx context.Context, userID string) error {
-	if userID == f.user {
-		return errors.New("injected")
+func (f *stuckSessions) try(ctx context.Context, userID string) error {
+	if !f.stuck || userID != f.user {
+		return nil
+	}
+	if f.hang {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return errors.New("injected")
+}
+
+func (f *stuckSessions) DeleteUserSessions(ctx context.Context, userID string) error {
+	if err := f.try(ctx, userID); err != nil {
+		return err
 	}
 	return f.SessionStore.DeleteUserSessions(ctx, userID)
 }
 
-// An org whose sessions cannot be ended does not hold up the orgs after it, and stays pending.
-func TestTenancySyncEndsTheOtherOrgsSessions(t *testing.T) {
+func (f *stuckSessions) PauseUserGrants(ctx context.Context, userID string) error {
+	if err := f.try(ctx, userID); err != nil {
+		return err
+	}
+	return f.SessionStore.PauseUserGrants(ctx, userID)
+}
+
+// An org whose sessions cannot be ended, for longer than the freshness limit, stops nobody else:
+// the lists still apply, the sync counts as done and the orgs behind it end. It stays refused,
+// also when it is listed as active again, and finishes once the fault is gone.
+func TestTenancySyncGoesOnPastAStuckOrg(t *testing.T) {
 	t.Parallel()
+	for _, hang := range []bool{false, true} {
+		t.Run(fmt.Sprintf("hangs=%v", hang), func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			e := newSyncEnv(t)
+			stuck, gone, late, kept := syncOrgID(0), syncOrgID(1), syncOrgID(2), syncOrgID(3)
+			e.dir.list(listedAll(4)...)
+			if err := e.kyid.StartupSync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			toks := map[string]string{}
+			for i, org := range []string{stuck, gone, late, kept} {
+				_, toks[org] = createOrgUser(t, e.st, fmt.Sprintf("usr_%d", i), fmt.Sprintf("user%d", i), "user", org)
+			}
+			sessions := &stuckSessions{SessionStore: e.st.Sessions(), user: "usr_0", hang: hang, stuck: true}
+			kyid := sso.NewKyIdentityClient(e.cfg.SSO, stoppedStore{Store: e.st, sessions: sessions})
+			kyid.SetTenancy(e.cfg.Tenancy)
+			if err := e.srv.EnforceTenancyFreshness(ctx); err != nil {
+				t.Fatal(err)
+			}
+			tick := func(orgs ...listedOrg) {
+				t.Helper()
+				e.dir.list(append([]listedOrg{{ID: kept, Status: "active", Enabled: true, Revision: 13}}, orgs...)...)
+				// The last sync is a day old before each one.
+				e.setSyncedAt(t, time.Now().Add(-sso.StartupSyncMaxAge-time.Minute))
+				tctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+				defer cancel()
+				if err := kyid.SyncTenancy(tctx, false, false); err != nil {
+					t.Fatal(err)
+				}
+				api.ExpireTenancyFreshnessCacheForTest(e.srv)
+			}
+			want := func(org, answer string) {
+				t.Helper()
+				if rec := e.get(t, "/api/v1/rooms", toks[org]); requestAnswer(rec) != answer {
+					t.Fatalf("org %s: %s, want %s", org, requestAnswer(rec), answer)
+				}
+			}
+			pending := func(orgs ...string) {
+				t.Helper()
+				if ids, err := e.st.Chat().PendingTenantRevocations(ctx); err != nil || !slices.Equal(ids, orgs) {
+					t.Fatalf("pending = %v, %v; want %v", ids, err, orgs)
+				}
+			}
+			suspended := listedOrg{ID: stuck, Status: "suspended", Enabled: true, Revision: 20}
+			// Both go offline in one sync, the stuck one first.
+			tick(suspended, listedOrg{ID: gone, Status: "deleted", Revision: 21})
+			pending(stuck)
+			want(kept, "200 ")
+			want(gone, "401 session_revoked")
+			want(stuck, "403 org_not_active")
+			// The next sync still applies the lists.
+			tick(suspended, listedOrg{ID: gone, Status: "deleted", Revision: 21}, listedOrg{ID: late, Status: "deleted", Revision: 22})
+			pending(stuck)
+			want(kept, "200 ")
+			want(late, "401 session_revoked")
+			// Listed as active again: refused until its sessions were ended.
+			active := listedOrg{ID: stuck, Status: "active", Enabled: true, Revision: 23}
+			tick(active)
+			pending(stuck)
+			want(stuck, "403 org_not_active")
+			sessions.stuck = false
+			tick(active)
+			pending()
+			want(stuck, "200 ")
+			want(kept, "200 ")
+		})
+	}
+}
+
+// The log names a stuck org in one line, however many members it has.
+func TestTenancySyncNamesAStuckOrgInTheLog(t *testing.T) {
 	ctx := context.Background()
 	e := newSyncEnv(t)
-	stuck, other := syncOrgID(0), syncOrgID(1)
-	createOrgUser(t, e.st, "usr_stuck", "stuckuser", "user", stuck)
-	_, tok := createOrgUser(t, e.st, "usr_other", "otheruser", "user", other)
-	for _, org := range []string{stuck, other} {
-		if _, err := e.st.Chat().ApplyTenantLifecycle(ctx, org, store.TenantStatusDeleted, 20); err != nil {
-			t.Fatal(err)
-		}
+	org := syncOrgID(0)
+	createOrgUser(t, e.st, "usr_a", "usera", "user", org)
+	createOrgUser(t, e.st, "usr_b", "userb", "user", org)
+	if _, err := e.st.Chat().ApplyTenantLifecycle(ctx, org, store.TenantStatusDeleted, 20); err != nil {
+		t.Fatal(err)
 	}
-	kyid := sso.NewKyIdentityClient(e.cfg.SSO, stoppedStore{Store: e.st, sessions: failingSessions{e.st.Sessions(), "usr_stuck"}})
+	kyid := sso.NewKyIdentityClient(e.cfg.SSO, stoppedStore{Store: e.st, sessions: stoppedSessions{e.st.Sessions()}})
 	kyid.SetTenancy(e.cfg.Tenancy)
-	if err := kyid.SyncTenancy(ctx, false, false); err == nil {
-		t.Fatal("a failed revocation reported success")
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	err := kyid.SyncTenancy(ctx, false, false)
+	log.SetOutput(os.Stderr)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if rec := doBearerJSON(t, e.srv, http.MethodGet, "/api/v1/rooms", tok, nil, nil); requestAnswer(rec) != "401 session_revoked" {
-		t.Fatalf("session of the other org = %s, want 401 session_revoked", requestAnswer(rec))
-	}
-	if ids, err := e.st.Chat().PendingTenantRevocations(ctx); err != nil || !slices.Equal(ids, []string{stuck}) {
-		t.Fatalf("pending = %v, %v; want only %s", ids, err, stuck)
+	if out := logged.String(); strings.Count(out, "ALERT: org "+org) != 1 || !strings.Contains(out, "stopped (and 1 more)") || strings.Count(out, "\n") != 1 {
+		t.Fatalf("log = %q, want one line naming %s", out, org)
 	}
 }
 
@@ -865,8 +962,8 @@ func TestTenancySyncRetriesMissingOrgRevocationBeforeRecovery(t *testing.T) {
 	kyid := sso.NewKyIdentityClient(e.cfg.SSO, &failOnceStore{Store: e.st, sessions: &failOnceSessions{SessionStore: e.st.Sessions()}})
 	kyid.SetTenancy(e.cfg.Tenancy)
 	e.dir.list(listedAll(10, 0)...)
-	if err := kyid.SyncTenancy(ctx, true, false); err == nil {
-		t.Fatal("failed missing revocation reported success")
+	if err := kyid.SyncTenancy(ctx, true, false); err != nil {
+		t.Fatal(err)
 	}
 	pending, err := e.st.Chat().PendingTenantRevocations(ctx)
 	if err != nil || len(pending) != 1 || pending[0] != org {
@@ -1149,8 +1246,8 @@ func TestTenancySyncKeepsPendingWhenUserRevocationFails(t *testing.T) {
 		return nil
 	})
 	e.dir.list(listedAll(10, 0)...)
-	if err := kyid.SyncTenancy(ctx, true, false); err == nil {
-		t.Fatal("a failed live-state revocation reported success")
+	if err := kyid.SyncTenancy(ctx, true, false); err != nil {
+		t.Fatal(err)
 	}
 	if pending, err := e.st.Chat().PendingTenantRevocations(ctx); err != nil || len(pending) != 1 || pending[0] != org {
 		t.Fatalf("revocation not kept pending: %v %v", pending, err)
