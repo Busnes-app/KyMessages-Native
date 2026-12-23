@@ -214,7 +214,8 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   while stale, the same session reconnects after a sync, an org suspended meanwhile is refused).
 - A chat socket's room check (at connect, then every 10 s in the hub's sweep) that the store does
   not answer changes nothing: the socket stays for the next sweep, and closes with 1013 only when
-  25 s pass without a completed check (`TestHubKeepsSocketsWhenTheRoomLookupIsNotAnswered`). Room
+  25 s pass without a completed check (`TestHubKeepsSocketsWhenTheRoomLookupIsNotAnswered`), also when
+  its first lookup never returns (`TestSocketWithAStuckFirstRoomLookupIsClosed`). Room
   events, and typing from the socket, are still checked against the membership in the database when
   the room changed since the socket's last check or that can't be told; without an answer nothing
   passes (`TestRemovedPersonGetsNothingWhileTheRoomCheckIsNotAnswered`).

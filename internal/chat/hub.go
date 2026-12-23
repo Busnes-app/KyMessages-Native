@@ -2248,8 +2248,15 @@ func (h *Hub) serveClient(ctx context.Context, conn *websocket.Conn, tenantID, u
 			return
 		}
 	}
-	// roomIDs was listed before register, so a change between the two reached no client.
-	h.resync(ctx, c)
+	h.ensureSweep() // first, so its time limit also covers the check below
+	// roomIDs was listed before register, so a change between the two reached no client. A lookup
+	// that never returns, even after its deadline, holds up neither the close nor unregister.
+	checked := make(chan struct{})
+	go func() { defer close(checked); h.resync(ctx, c) }()
+	select {
+	case <-checked:
+	case <-c.stop:
+	}
 	select {
 	case <-c.stop:
 		c.closeMu.Lock()
@@ -2259,7 +2266,6 @@ func (h *Hub) serveClient(ctx context.Context, conn *websocket.Conn, tenantID, u
 		return
 	default:
 	}
-	h.ensureSweep()
 
 	hello, _ := json.Marshal(Event{
 		Type: EventHello,

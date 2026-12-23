@@ -735,6 +735,43 @@ func TestHubKeepsSocketsWhenTheRoomLookupIsNotAnswered(t *testing.T) {
 	}
 }
 
+// The time limit also closes, and stops counting, a new socket whose first lookup never returns,
+// not even after its deadline, on a server that has no other sockets yet.
+func TestSocketWithAStuckFirstRoomLookupIsClosed(t *testing.T) {
+	t.Parallel()
+	hub := NewHub(NewMemoryBus())
+	defer hub.Close()
+	hub.maxResyncAge = 250 * time.Millisecond
+	stuck := make(chan struct{})
+	defer close(stuck)
+	hub.SetRoomGenSource(func(context.Context, string, string) (map[string]int64, error) {
+		<-stuck // whatever its context says
+		return nil, context.DeadlineExceeded
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if conn, err := websocket.Accept(w, r, nil); err == nil {
+			hub.ServeConn(r.Context(), conn, "org", "alice", "sess", []string{"rm_a"})
+		}
+	}))
+	defer srv.Close()
+	conn := dialTestWS(t, "ws"+strings.TrimPrefix(srv.URL, "http"))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, frame, err := conn.Read(ctx); websocket.CloseStatus(err) != websocket.StatusTryAgainLater {
+		t.Fatalf("frame %s, error %v, want close 1013", frame, err)
+	}
+	for {
+		clients, users, rooms := hub.Stats()
+		if clients+users+rooms == 0 {
+			return
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("still counted: %d sockets, %d users, %d rooms", clients, users, rooms)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 // While no room check is answered, a socket still lists a room its person was removed from. It
 // gets nothing of that room and puts nothing into it: the database is asked first, and without
 // an answer the socket closes. checked says whether the socket's rooms were ever confirmed.
