@@ -874,7 +874,9 @@ func (s *Server) purgeTenant(ctx context.Context, id string, held func() bool) (
 			return 0, "", nil
 		}
 		refs, err := chat.PurgeAttachmentBatch(ctx, id, 200)
-		if err != nil {
+		if errors.Is(err, store.ErrRevocationPending) {
+			return 0, "", s.awaitRevocation(ctx, id)
+		} else if err != nil {
 			return 0, "", err
 		}
 		if len(refs) == 0 {

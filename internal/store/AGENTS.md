@@ -280,7 +280,7 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   `DeleteAttachmentRows`), then every other row child first (`PurgeTenantRows`, under the upload
   commit's tenant lock). Every way an org becomes deleted (`ApplyTenantDirectory`,
   `ApplyTenantLifecycle`) writes its `tenant_pending_revocations` row in the same transaction, and
-  `PurgeTenantRows` refuses it with `ErrRevocationPending` until `CompleteTenantRevocation` says
+  `PurgeAttachmentBatch` and `PurgeTenantRows` refuse it with `ErrRevocationPending` until `CompleteTenantRevocation` says
   every session was ended: purged first, they would answer as unknown, not `session_revoked`. Retained charges, `pending_blob_deletes` and every accepted erasure's
   state (`user_erasure_state`, `user_erasure_actors`, `user_subjects`) outlive it. The last step,
   `MarkTenantPurged`, is called only after the caller confirmed the org's whole blob prefix empty;

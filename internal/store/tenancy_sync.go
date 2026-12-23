@@ -217,7 +217,7 @@ func (c *chatStore) changed(ctx context.Context, q string, args ...any) (bool, e
 
 // PurgeAttachmentBatch returns up to limit of a deleted org's attachment blobs. The caller
 // deletes the blobs, then DeleteAttachmentRows, so an interrupted purge still has a row for
-// every blob left.
+// every blob left. It returns none (ErrRevocationPending) before the org's sessions have ended.
 func (c *chatStore) PurgeAttachmentBatch(ctx context.Context, tenantID string, limit int) ([]BlobRef, error) {
 	protected, err := c.isProtectedTenant(ctx, c.store.db, tenantID)
 	if err != nil {
@@ -225,6 +225,13 @@ func (c *chatStore) PurgeAttachmentBatch(ctx context.Context, tenantID string, l
 	}
 	if protected {
 		return nil, ErrForbidden
+	}
+	var pending bool
+	if err := c.store.db.QueryRowContext(ctx, c.store.rebind(`SELECT EXISTS (SELECT 1 FROM tenant_pending_revocations WHERE tenant_id = ?)`), tenantID).Scan(&pending); err != nil {
+		return nil, err
+	}
+	if pending {
+		return nil, ErrRevocationPending
 	}
 	rows, err := c.store.db.QueryContext(ctx, c.store.rebind(`SELECT a.id, a.tenant_id, a.blob_key FROM attachments a
 JOIN tenants t ON t.id = a.tenant_id AND t.status = 'deleted' WHERE a.tenant_id = ? ORDER BY a.id LIMIT ?`), tenantID, limit)
