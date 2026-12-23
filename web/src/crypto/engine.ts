@@ -15,6 +15,7 @@
 // of one user can share a device without overwriting each other's ratchets.
 import { Account, GroupSession, InboundGroupSession, Session, verifyEd25519 } from './index';
 import { Identity, Rollback, validBotList, type BotDeviceList, type TrustedMaster, type IdentityChange, type IdentityServer, type IdentityStatus, type KeyringWrapSecrets, type MasterKeyRecord, type PairingJoin, type PairingOffer } from './identity';
+import { names } from '../brand';
 import { pqc, type BotDevice, type CallKeyRef, type Hybrid, type RoomKeyRef } from '../pqc/index';
 import { backupCoverKey, backupQueueKey, IdentityMoved, inboundKey, isObj, isStr, isTransient, parseJSON, seenKey, Transient, type InboundRecord } from './records';
 import type { CryptoStore } from './store';
@@ -408,6 +409,22 @@ function openWith(key: Uint8Array, rec: InboundRecord, ciphertext: string): { pl
   }
 }
 
+/** No device of anyone else in the room has the room key, so nobody else could ever read the message. */
+export class NoRecipient extends Error {
+  /** why: nobody else ever set encryption up (`new`), the changed identity of a member waits to
+   * be accepted (`changed`), or there are devices and none can get the key now (`later`). */
+  constructor(why: 'new' | 'changed' | 'later', readonly userId = '') {
+    super({
+      new: `Nobody else here has opened ${names.chat} yet. Your message stays here. Send it again when someone has joined.`,
+      changed: 'An encryption identity here changed. Accept the new identity at the top of this conversation, then send this again.',
+      later: 'Nobody else here has a device that can receive encrypted messages right now. Try again later.',
+    }[why]);
+  }
+}
+
+/** A lookup's view of its own device (trusted), and which users have any device or identity (known). */
+interface OwnView { trusted: boolean; known?: Set<string> }
+
 export class CryptoEngine {
   private readonly listeners = new Set<(sessionIds: string[]) => void>();
   private readonly transient = new Set<() => void>();
@@ -656,7 +673,7 @@ export class CryptoEngine {
    *    final key (a bot: on the owner's final bot list with the same keys), and matches its pin.
    * 5. Nothing is pinned or shared before 1–4; first sights wait for the synced pin set.
    */
-  async verifiedDevices(userIds: string[], self?: { trusted: boolean }): Promise<Target[]> {
+  async verifiedDevices(userIds: string[], self?: OwnView): Promise<Target[]> {
     // A pin sync that fails: seeds of an identity the server no longer publishes mean this device
     // must verify again; a rolled-back pin set is the verdict the gate shows; anything else is
     // retried.
@@ -693,6 +710,7 @@ export class CryptoEngine {
     }
     if (tenant === undefined) return [];
     const tenantId = tenant;
+    for (const u of ids) if (devices.get(u)!.length > 0 || records.has(u)) self?.known?.add(u);
 
     // 2–3. Resolve each needed identity once, from every record seen. Warnings go into pins;
     // first sights into sights.
@@ -815,7 +833,7 @@ export class CryptoEngine {
    * and could outlive a removal (whose member would keep getting keys). Two small requests per
    * send buy both.
    */
-  private async devicesInRoom(roomId: string, self?: { trusted: boolean }): Promise<{ members: string[]; devices: Target[] }> {
+  private async devicesInRoom(roomId: string, self?: OwnView): Promise<{ members: string[]; devices: Target[] }> {
     const members = [...new Set(await this.server.roomMembers(roomId))];
     // The user's own entry is always read, so self can be answered from the same query.
     const ids = self && !members.includes(this.userId) ? [...members, this.userId] : members;
@@ -1261,7 +1279,8 @@ export class CryptoEngine {
         // a replacement still enrolling, not a retired device), judged from the send's own query.
         if (!(await this.identity.isVerified())) throw new NotVerified();
         // devicesInRoom refuses (NotVerified) unless this device is trusted by the send's own query.
-        const { members, devices } = await this.devicesInRoom(roomId, { trusted: false });
+        const known = new Set<string>();
+        const { members, devices } = await this.devicesInRoom(roomId, { trusted: false, known });
         // Judged by the very members the keys go to below, so nobody can join in between.
         if (unsent) await this.unsent.meantFor(unsent, members);
         const outKey = `out:${roomId}`;
@@ -1293,6 +1312,14 @@ export class CryptoEngine {
           const need = devices.filter((d) => out!.shared[devKey(d)] !== sharedTag(d));
           if (need.length > 0) {
             for (const t of await this.shareRoomKey(roomId, session, need)) out.shared[devKey(t)] = sharedTag(t);
+          }
+          const others = members.filter((id) => id !== this.userId);
+          if (others.length > 0 && !Object.keys(out.shared).some((k) => k.split('\n')[0] !== this.userId)) {
+            // Kept, so the next try sends the key only to devices that still lack it.
+            await this.store.write([[outKey, { ...out, pickle: session.pickle(this.key) } satisfies OutboundRecord]]);
+            const changed = (await this.identity.changes()).find((c) => others.includes(c.user_id));
+            if (changed) throw new NoRecipient('changed', changed.user_id);
+            throw new NoRecipient(others.some((id) => known.has(id)) || others.every(isBotUser) ? 'later' : 'new');
           }
           const full: RoomInner = { ...inner, room_id: roomId };
           const ciphertext = session.encrypt(JSON.stringify(full));
