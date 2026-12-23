@@ -197,18 +197,23 @@ func TestSuspendedOrgRefusesEveryCredentialBeforeRevocation(t *testing.T) {
 // appSession signs the member in as the Android app does and returns the bearer token.
 func (e *suspendEnv) appSession(t *testing.T, sid string) string {
 	t.Helper()
+	return newAppSession(t, e.st, e.idp, e.user, sid)
+}
+
+func newAppSession(t *testing.T, st store.Store, idp *fakeIdP, user *store.User, sid string) string {
+	t.Helper()
 	ctx := context.Background()
-	generation, err := e.st.Sessions().SSOGeneration(ctx)
+	generation, err := st.Sessions().SSOGeneration(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
 	tok := auth.NativeTokenPrefix + uuid.NewString()
-	if err := e.st.Sessions().CreateSession(ctx, &store.Session{
-		TokenHash: crypto.SHA256Hex([]byte(tok)), UserID: e.user.ID, SessionKind: store.SessionKindNative,
+	if err := st.Sessions().CreateSession(ctx, &store.Session{
+		TokenHash: crypto.SHA256Hex([]byte(tok)), UserID: user.ID, SessionKind: store.SessionKindNative,
 		CreatedAt: now, ExpiresAt: now.Add(time.Hour), HardExpiresAt: now.Add(time.Hour),
-		SSOSession: store.SSOSession{SID: sid, IssuedAt: now.Unix() + 1, Generation: generation, Issuer: e.idp.issuer},
-	}, e.user.PasswordHash); err != nil {
+		SSOSession: store.SSOSession{SID: sid, IssuedAt: now.Unix() + 1, Generation: generation, Issuer: idp.issuer},
+	}, user.PasswordHash); err != nil {
 		t.Fatal(err)
 	}
 	return tok
@@ -428,6 +433,26 @@ func TestLogoutCausedByTheOrgKeepsTheSession(t *testing.T) {
 	e.expectAnswers(t, "signed out while suspended", "401 session_revoked")
 }
 
+// expectExpiredClose reads until the server closes an app's socket, which must be 1008 for an
+// expired session and never auth.revoked, on which apps delete their data.
+func expectExpiredClose(t *testing.T, ws *websocket.Conn) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for {
+		_, raw, err := ws.Read(ctx)
+		if err != nil {
+			if websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
+				t.Fatalf("the app's socket: %v, want close 1008", err)
+			}
+			return
+		}
+		if strings.Contains(string(raw), chat.EventAuthRevoked) {
+			t.Fatalf("the app's socket got %s", raw)
+		}
+	}
+}
+
 // After it was restored from a backup, KyIdentity ends every session with ky_reason
 // sign_in_again. Nobody was signed out: an app keeps its data only if it hears session_expired
 // and never auth.revoked. The same logout can follow without a reason (same sid, new jti), also
@@ -474,20 +499,7 @@ func TestSignInAgainLogoutExpiresTheSession(t *testing.T) {
 			}
 			defer ws.CloseNow()
 			logout("sign_in_again")
-			readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			defer cancel()
-			for {
-				_, raw, err := ws.Read(readCtx)
-				if err != nil {
-					if websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
-						t.Fatalf("the app's socket: %v, want close 1008", err)
-					}
-					break
-				}
-				if strings.Contains(string(raw), chat.EventAuthRevoked) {
-					t.Fatalf("the app's socket got %s", raw)
-				}
-			}
+			expectExpiredClose(t, ws)
 			answers("sign in again", app, "401 session_expired")
 			logout("")
 			answers("then a logout without a reason", app, "401 session_revoked")
