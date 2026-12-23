@@ -49,11 +49,36 @@ func (m *CallManager) EnableRoomRouting() {
 }
 
 func (m *CallManager) lockRoom(room string) func() {
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(room))
-	lock := &m.routing.locks[h.Sum64()%uint64(len(m.routing.locks))]
+	lock := m.routing.stripe(room)
 	lock.Lock()
 	return lock.Unlock
+}
+
+func (r *roomRouting) stripe(room string) *sync.Mutex {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(room))
+	return &r.locks[h.Sum64()%uint64(len(r.locks))]
+}
+
+// takeTurn answers with both a departure's turn and the room's lock, and never keeps one while it
+// waits for the other: a room that is busy for long holds up no other room's departure.
+func (r *roomRouting) takeTurn(room string) (done func()) {
+	lock := r.stripe(room)
+	done = func() { lock.Unlock(); <-r.turns }
+	for {
+		r.turns <- struct{}{}
+		if lock.TryLock() {
+			return done
+		}
+		<-r.turns
+		lock.Lock() // sleeps until whoever has the room is done
+		select {
+		case r.turns <- struct{}{}:
+			return done
+		default:
+			lock.Unlock()
+		}
+	}
 }
 
 // ClaimRoom is called only after HTTP/WS authentication and exact room authorization.
@@ -573,23 +598,15 @@ func (m *CallManager) scheduleRoomDisconnectLocked(room string, peer *callPeer) 
 
 // expireRoomDisconnect ends the grace of connection loss number loss. At its turn it removes
 // everyone in the room whose grace is over by then, so those behind it find nothing left to do.
-// While it waits it holds no lock and no connection, and nothing waits for it: at a shutdown the
-// seats go with the room's owner record (PruneCallSeats).
+// While it waits it holds no lock, no turn and no connection, and nothing waits for it: at a
+// shutdown the seats go with the room's owner record (PruneCallSeats).
 func (m *CallManager) expireRoomDisconnect(room string, expected *callPeer, loss int) {
 	m.mu.Lock()
 	if expected.disconnects == loss {
 		expected.graceOver = true
 	}
 	m.mu.Unlock()
-	m.routing.turns <- struct{}{}
-	defer func() { <-m.routing.turns }()
-	m.mu.Lock()
-	waiting := expected.graceOver
-	m.mu.Unlock()
-	if !waiting {
-		return
-	}
-	defer m.lockRoom(room)()
+	defer m.routing.takeTurn(room)()
 	ctx, cancel := context.WithTimeout(context.Background(), roomDepartureTimeout)
 	defer cancel()
 	var lost []*callPeer

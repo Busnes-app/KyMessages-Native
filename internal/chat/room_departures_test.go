@@ -4,8 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"hash/fnv"
 	"slices"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -40,12 +40,8 @@ func TestRoomDeparturesTakeTurns(t *testing.T) {
 	st, first, requests := seedRoutedCall(t)
 	alice := requests[0]
 	// Rooms on different lock stripes, so that only the turns can hold a departure back.
-	stripe := func(room string) uint64 {
-		h := fnv.New64a()
-		_, _ = h.Write([]byte(room))
-		return h.Sum64() % uint64(len(roomRouting{}.locks))
-	}
-	rooms, used := []string{first}, map[uint64]bool{stripe(first): true}
+	stripe := (&roomRouting{}).stripe
+	rooms, used := []string{first}, map[*sync.Mutex]bool{stripe(first): true}
 	for len(rooms) < maxRoomDepartures+4 {
 		r := &store.Room{TenantID: routedOrg, Kind: store.RoomKindChannel, CreatedBy: alice.UserID, Name: "Room"}
 		if err := st.Chat().CreateRoom(ctx, r, nil); err != nil {
@@ -318,4 +314,139 @@ func TestLostConnectionsOfOneRoomGoTogether(t *testing.T) {
 	if last.Active || last.Peers == nil || len(last.Peers) != 0 {
 		t.Fatalf("the room was told: active %v, people %v; want an ended call without people", last.Active, last.Peers)
 	}
+}
+
+// A room that is busy for long, as in a join or a clean-up that hangs, takes no turn from the
+// others. Its people go once it is free, and so does one whose grace ends while they are going.
+func TestBusyRoomHoldsUpNoOtherDeparture(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, busy, requests := seedRoutedCall(t)
+	alice := requests[0]
+	other := &store.Room{TenantID: routedOrg, Kind: store.RoomKindChannel, CreatedBy: alice.UserID, Name: "Other"}
+	for other.ID == "" || (&roomRouting{}).stripe(other.ID) == (&roomRouting{}).stripe(busy) {
+		other.ID = ""
+		if err := st.Chat().CreateRoom(ctx, other, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	held := &heldDepartures{ChatStore: st.Chat(), entered: make(chan heldDeparture, 4), release: make(chan struct{})}
+	removing := &pausedRemoval{ChatStore: held, entered: make(chan struct{}), release: make(chan struct{})}
+	m := NewCallManager(removing, NewHub(&captureBus{}), nil, nil)
+	m.EnableRoomRouting()
+	var expire func()
+	m.routing.afterFunc = func(_ time.Duration, f func()) *time.Timer {
+		expire = f
+		timer := time.NewTimer(time.Hour)
+		t.Cleanup(func() { timer.Stop() })
+		return timer
+	}
+	var wg sync.WaitGroup
+	lose := func(room, user, hash string) func() {
+		m.HandleRoomDisconnect(user, room, hash)
+		return expire
+	}
+	req := alice
+	req.RoomID = other.ID
+	if _, err := m.Join(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	var graceEnds []func()
+	for i := range maxRoomDepartures + 2 {
+		id := "busy-" + strconv.Itoa(i)
+		if err := st.Users().CreateUser(ctx, &store.User{ID: id, Username: id, SSOProvider: "kyidentity", SSOSubject: id, OrgID: routedOrg, Role: "user", Status: "active"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Sessions().CreateSession(ctx, &store.Session{TokenHash: "s-" + id, UserID: id, CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Hour)}, ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Chat().AddRoomMember(ctx, &store.RoomMember{TenantID: routedOrg, RoomID: busy, UserID: id, Role: store.RoomRoleMember}, ""); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.Join(ctx, JoinCallRequest{TenantID: routedOrg, RoomID: busy, UserID: id, SessionHash: "s-" + id, DisplayName: id, Audio: true}); err != nil {
+			t.Fatal(err)
+		}
+		graceEnds = append(graceEnds, lose(busy, id, "s-"+id))
+	}
+	otherEnds := lose(other.ID, alice.UserID, alice.SessionHash)
+	until := func(what string, ok func() bool) {
+		t.Helper()
+		for end := time.Now().Add(20 * time.Second); !ok(); time.Sleep(time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatal(what)
+			}
+		}
+	}
+	graces := func() (n int) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		for _, p := range m.calls[busy].peers {
+			if p.graceOver {
+				n++
+			}
+		}
+		return
+	}
+
+	// The grace of all but one in the busy room ends while its lock is taken.
+	free := m.lockRoom(busy)
+	last := len(graceEnds) - 1
+	for _, end := range graceEnds[:last] {
+		wg.Go(end)
+	}
+	until("the busy room's graces did not end", func() bool { return graces() == last })
+	time.Sleep(50 * time.Millisecond) // for its departures to find the room busy
+	wg.Go(otherEnds)
+	select {
+	case d := <-held.entered:
+		if d.room != other.ID {
+			t.Fatalf("departure from %s, want %s", d.room, other.ID)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("a busy room held up another room's departure")
+	}
+	held.release <- struct{}{}
+	until("the other room's call went on", func() bool { return m.GetState(other.ID) == nil })
+
+	// The departure's time starts once the room is free.
+	freed := time.Now()
+	free()
+	select {
+	case <-removing.entered:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the freed room's people did not go")
+	}
+	if removing.deadline.Before(freed.Add(roomDepartureTimeout)) {
+		t.Fatalf("the departure had %s left when the room was free, want %s", removing.deadline.Sub(freed), roomDepartureTimeout)
+	}
+	// Its people are collected and going; the last one's grace ends now.
+	wg.Go(graceEnds[last])
+	until("the last grace did not end", func() bool { return graces() == 1 })
+	close(removing.release)
+	close(held.release)
+	wg.Wait()
+	if m.GetState(busy) != nil {
+		t.Fatal("someone whose grace ended during a departure stayed")
+	}
+	if n := len(m.routing.turns); n != 0 {
+		t.Fatalf("%d turns never given back", n)
+	}
+}
+
+// pausedRemoval stops the first removal of seats inside its database work.
+type pausedRemoval struct {
+	store.ChatStore
+	once     sync.Once
+	entered  chan struct{}
+	release  chan struct{}
+	deadline time.Time
+}
+
+func (s *pausedRemoval) QueueOwnedCallSeatRemoval(ctx context.Context, cs *store.CallSession, seats ...store.CallSeat) error {
+	s.once.Do(func() {
+		s.deadline, _ = ctx.Deadline()
+		close(s.entered)
+		<-s.release
+	})
+	return s.ChatStore.QueueOwnedCallSeatRemoval(ctx, cs, seats...)
 }
