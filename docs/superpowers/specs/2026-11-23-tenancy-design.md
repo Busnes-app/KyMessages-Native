@@ -71,7 +71,7 @@ What is left for a shared, multi-server launch:
 | M6 | The S3 client comes from ky-primitives, so KyMessages adds no dependency. | It is the same request KyNotes makes (PR #176 open question 1). One signed-request implementation in the suite, not one per app. |
 | M7 | The org's storage figure is its attachment bytes (§10). Message text is not counted. | Text is small and bounded per message. Refusing text when the pool is full would break chat for a full KyDrive. Open question 1. |
 | M8 | Over the pool, KyMessages refuses only a new attachment upload. Reading, downloading, deleting, sending text and calls keep working. | A full pool must never lock anyone out of their messages. |
-| M9 | A token carrying `export_only: true` signs an existing, active member in for one hour, to an allowlist of read routes (`auth.ExportRoutes`), while KyIdentity lets the org's members export. Until migration 89 it was refused like a suspended org's. | The browser decrypts and writes the export; the server only hands out what the member can already read. Every other route answers 403 `export_only`. |
+| M9 | A token carrying `export_only: true` signs an existing, active member in for one hour, to an allowlist of read routes (`auth.ExportRoutes`), while KyIdentity lets the org's members export. Until migration 89 it was refused like a suspended org's. | The browser decrypts and writes the export; the server only hands out what the member can already read. Every other route answers 403 `export_only`. Once the org serves again without the permission, such a session has ended (401) and its member signs in as usual. |
 
 ## 4. Current state, verified
 

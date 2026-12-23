@@ -110,14 +110,26 @@ func (sm *SessionManager) SetOrgCheck(fn func(ctx context.Context, orgID string)
 }
 
 // orgRefusalWith is orgRefusal, answered from checks when the session's statement read the org.
+// An export-only session needs the org to be open for export on every request, whether it serves
+// or not: once it serves without that, the session has ended (ErrSessionExpired) and its user
+// signs in as usual.
 func (sm *SessionManager) orgRefusalWith(ctx context.Context, u *store.User, exportOnly bool, checks *store.RequestChecks) error {
+	if exportOnly {
+		if checks != nil && checks.OrgExportOpen {
+			return nil
+		}
+		if err := sm.orgRefusalWith(ctx, u, false, checks); err != nil {
+			return err
+		}
+		return store.ErrSessionExpired
+	}
 	if sm.orgActive == nil || u.OrgID == "" {
 		return nil
 	}
 	if checks == nil || checks.OrgServing == nil || strings.TrimSpace(u.OrgID) != u.OrgID {
 		return sm.orgRefusal(ctx, u)
 	}
-	if !*checks.OrgServing && !(exportOnly && checks.OrgExportOpen) {
+	if !*checks.OrgServing {
 		return ErrOrgInactive
 	}
 	return nil

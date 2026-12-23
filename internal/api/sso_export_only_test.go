@@ -88,7 +88,7 @@ func TestExportOnlySignIn(t *testing.T) {
 	if err := json.Unmarshal(doBearerJSON(t, e.srv, http.MethodGet, "/api/auth/me", tok, nil, nil).Body.Bytes(), &me); err != nil || !me.Authenticated || !me.ExportOnly {
 		t.Fatalf("me = %+v %v", me, err)
 	}
-	reads := []string{"/api/v1/users", "/api/v1/rooms", "/api/v1/rooms/" + e.roomID, "/api/v1/rooms/" + e.roomID + "/messages", "/api/v1/attachments/" + file.Attachment.ID, "/api/v1/keys/master"}
+	reads := []string{"/api/v1/users", "/api/v1/rooms", "/api/v1/rooms/" + e.roomID, "/api/v1/rooms/" + e.roomID + "/messages?before=9&source=primary", "/api/v1/attachments/" + file.Attachment.ID, "/api/v1/keys/master"}
 	for _, path := range reads {
 		if got := e.answer(t, http.MethodGet, path, tok, nil); got != "200 " {
 			t.Errorf("GET %s = %s, want 200", path, got)
@@ -107,13 +107,21 @@ func TestExportOnlySignIn(t *testing.T) {
 		t.Errorf("full session = %s, want 403 org_not_active", got)
 	}
 
-	// The org is back: the session is no more than it was.
+	// The org is back: the export is over, and its user signs in as usual.
 	e.list(t, listedOrg{Status: "active", Enabled: true, Revision: 12})
-	if got := e.answer(t, http.MethodGet, "/api/v1/rooms", tok, nil); got != "200 " {
-		t.Errorf("read after the org is back = %s", got)
+	for _, path := range reads {
+		if got := e.answer(t, http.MethodGet, path, tok, nil); got != "401 session_expired" {
+			t.Errorf("GET %s after the org is back = %s, want 401 session_expired", path, got)
+		}
 	}
-	if got := e.answer(t, http.MethodPost, "/api/v1/rooms/"+e.roomID+"/messages", tok, send); got != "403 export_only" {
-		t.Errorf("send after the org is back = %s, want 403 export_only", got)
+	if got := e.answer(t, http.MethodPost, "/api/v1/rooms/"+e.roomID+"/messages", tok, send); got != "401 session_expired" {
+		t.Errorf("send after the org is back = %s, want 401 session_expired", got)
+	}
+	if w := doBearerJSON(t, e.srv, http.MethodGet, "/api/auth/me", tok, nil, nil); w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != `{"authenticated":false}` {
+		t.Errorf("me after the org is back = %d %s", w.Code, w.Body.String())
+	}
+	if w := e.idp.signIn(e.srv, map[string]any{"sub": e.user.SSOSubject, "preferred_username": e.user.Username, "org_id": suspendOrg}); sessionCookie(w) == nil {
+		t.Errorf("ordinary sign-in after the org is back = %d %s", w.Code, w.Body.String())
 	}
 
 	// Suspended without the permission: running sessions stop with it.
