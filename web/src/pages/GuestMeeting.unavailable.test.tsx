@@ -84,6 +84,22 @@ it.each([
   expect(dispose).toHaveBeenCalledTimes(1);
 });
 
+it('says that a guest call was lost and joins it again on request', async () => {
+  let ctrl: { opts: { onLost(video: boolean): void } } | undefined;
+  const start = vi.spyOn(HybridCallController.prototype, 'start').mockImplementation(async function (this: unknown) { ctrl = this as typeof ctrl; });
+  await openMeeting();
+  fireEvent.click(screen.getByRole('button', { name: 'Join Audio' }));
+  await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+  act(() => ctrl!.opts.onLost(true));
+  expect(await screen.findByText(/connection to the call was lost/)).toBeTruthy();
+  const again = screen.getByRole('button', { name: 'Join again' });
+  await waitFor(() => expect(again).toHaveProperty('disabled', false));
+  fireEvent.click(again);
+  await waitFor(() => expect(start).toHaveBeenCalledTimes(2));
+  expect(start.mock.lastCall![1]).toMatchObject({ video: true });
+  expect(screen.queryByText(/connection to the call was lost/)).toBeNull();
+});
+
 // Unavailable is no end: the meeting is hidden, not cleared, and comes back as it was, with the
 // call to join again, once the server answers.
 it('hides the meeting while the server is unavailable and shows it again after', async () => {
