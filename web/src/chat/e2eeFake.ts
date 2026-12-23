@@ -60,6 +60,7 @@ export function resetFakeE2EE(): void {
   fakePending = { pending: false, exhausted: false };
   fakeUnsent.kept.clear();
   fakeUnsent.full = false;
+  fakeUnsent.delay = 0;
   fakeUnsent.changed = [];
 }
 
@@ -128,8 +129,8 @@ function openNow(m: ChatMessage): ChatMessage {
   return { ...m, body: inner.body, reply_to_id: inner.reply_to_id, e2ee: { kind: 'decrypted' }, files: undefined, filesState: undefined, plainIds: undefined, provenance: undefined, ref: undefined, ...files };
 }
 
-// Survives an unmount, as the browser's store survives a reload. fakeUnsent.full refuses new ones.
-export const fakeUnsent = { kept: new Map<string, UnsentMessage>(), full: false, changed: [] as string[] };
+// Survives an unmount, as the browser's store survives a reload. fakeUnsent.full refuses new ones, delay (ms) holds the list back.
+export const fakeUnsent = { kept: new Map<string, UnsentMessage>(), full: false, changed: [] as string[], delay: 0 };
 export const saveUnsent = async (m: UnsentMessage) => {
   if (fakeUnsent.full) throw new Error('Too many unsent messages');
   fakeUnsent.kept.set(m.key, m);
@@ -140,7 +141,10 @@ export const refuseUnsent = async (key: string, error: string) => {
 };
 export const dropUnsent = async (key: string) => void fakeUnsent.kept.delete(key);
 export const readUnsent = async (key: string) => fakeUnsent.kept.get(key);
-export const listUnsent = async () => [...fakeUnsent.kept.values()].sort((a, b) => a.sent_at - b.sent_at);
+export const listUnsent = async () => {
+  if (fakeUnsent.delay) await new Promise((r) => setTimeout(r, fakeUnsent.delay));
+  return [...fakeUnsent.kept.values()].sort((a, b) => a.sent_at - b.sent_at);
+};
 export const changedMembers = async (_roomId: string) => fakeUnsent.changed;
 
 let held: Promise<void> | undefined;

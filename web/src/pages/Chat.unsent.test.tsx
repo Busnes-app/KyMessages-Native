@@ -51,6 +51,7 @@ let stored: Stored[] = [];
 let posts: string[] = [];
 let answer: (m: Stored) => Response | Promise<Response>;
 let refuse = false;
+let offline = false;
 let staged: { id: string; filename: string }[] = [];
 let locks: ReturnType<typeof fakeLocks>;
 
@@ -69,6 +70,7 @@ beforeEach(() => {
   staged = [];
   answer = accept;
   refuse = false;
+  offline = false;
   locks = fakeLocks();
   vi.stubGlobal('WebSocket', FakeSocket);
   vi.stubGlobal('navigator', Object.assign(Object.create(navigator), { locks }));
@@ -77,10 +79,11 @@ beforeEach(() => {
     const id = url.match(/\/rooms\/([^/]+)\//)?.[1] ?? '';
     if (url === '/api/v1/bootstrap') return json({ user: { id: 'u_alice', username: 'alice', display_name: 'Alice', role: 'user' }, tenant: { id: 'default', slug: 'default', display_name: 'HQ', plan: 'self_hosted' }, rooms });
     if (url === '/api/v1/users') return json({ users: [{ id: 'u_bob', username: 'bob', display_name: 'Bob' }] });
-    if (url.endsWith('/attachments')) return json({ attachments: staged.map((a) => ({ ...a, mime_type: 'application/octet-stream', size_bytes: 3 })) });
+    if (url.endsWith('/attachments')) return json({ attachments: staged.map((a) => ({ ...a, room_id: id, mime_type: 'application/octet-stream', size_bytes: 3 })) });
     if (init?.method === 'POST' && url.endsWith('/messages')) {
       const b = JSON.parse(String(init.body)) as { body: string; idempotency_key: string };
       posts.push(b.idempotency_key);
+      if (offline) throw new TypeError('Failed to fetch');
       if (refuse) return json({ error: 'You cannot post here' }, 403);
       // As the server: one message per send key, whatever the envelope of the repeat.
       let m = stored.find((x) => x.key === b.idempotency_key);
@@ -129,7 +132,13 @@ describe('a message still sending when the page is reloaded', () => {
   it('is sent when the request never went out, in the order written', async () => {
     keep({ key: 'msg_key_0002', body: 'second', sent_at: Date.now() - 500 });
     keep({ key: 'msg_key_0001', body: 'first', sent_at: Date.now() - 1000 });
+    let first = () => undefined as void;
+    answer = (m) => (m.key === 'msg_key_0001' ? new Promise((r) => { first = () => r(accept(m)); }) : accept(m));
     const page = await open();
+    await waitFor(() => expect(posts).toHaveLength(1));
+    await settle();
+    expect(posts).toEqual(['msg_key_0001']); // the second waits for the first
+    act(() => first());
     await waitFor(() => expect(stored.map((m) => m.key)).toEqual(['msg_key_0001', 'msg_key_0002']));
     await waitFor(() => expect(fakeUnsent.kept.size).toBe(0));
     expect(page.in.getAllByText(/^(first|second)$/).map((e) => e.textContent)).toEqual(['first', 'second']);
@@ -156,6 +165,17 @@ describe('a message still sending when the page is reloaded', () => {
     expect(stored).toHaveLength(1);
     expect(second.in.getAllByText('hello')).toHaveLength(1);
     expect(second.in.queryByText('Sending…')).toBeNull();
+  });
+
+  it.each(['before', 'after'])('is not shown as unsent when it had arrived after all, %s the history', async (when) => {
+    if (when === 'after') fakeUnsent.delay = 50;
+    keep({ sent_at: Date.now() - 6 * 60_000 }); // too old to go out by itself
+    stored = [{ id: 'msg_1', seq: 2, room_id: 'rm_gen', key: 'msg_key_0001', body: fakeEnvelope({ type: 'text', body: 'hello', room_id: 'rm_gen', files: [], ref: 'msg_key_0001' }) }];
+    const page = await open();
+    await waitFor(() => expect(fakeUnsent.kept.size).toBe(0));
+    expect(page.in.getAllByText('hello')).toHaveLength(1);
+    expect(page.in.queryByText(/Failed to send/)).toBeNull();
+    expect(posts).toEqual([]);
   });
 
   it('is sent by one of two tabs', async () => {
@@ -217,11 +237,11 @@ describe('a kept message waits for the person', () => {
     await waitFor(() => expect(fakeUnsent.kept.size).toBe(0));
 
     refuse = false;
-    answer = () => Promise.reject(new TypeError('Failed to fetch'));
+    offline = true;
     say(second, 'offline');
     await second.in.findByText(/Failed to fetch/);
     leave(second);
-    answer = accept;
+    offline = false;
     await open();
     await waitFor(() => expect(fakeUnsent.kept.size).toBe(0));
     expect(new Set(posts).size).toBe(1);
@@ -288,16 +308,33 @@ describe('keeping messages', () => {
     expect(page.in.getAllByText('hello')).toHaveLength(1);
   });
 
-  it("shows in a room not open yet beside that room's history, and keeps its files out of the tray", async () => {
+  it("shows in a room not open yet beside that room's history", async () => {
     rooms = [room('rm_gen', 'general'), room('rm_two', 'second')];
     stored = [{ id: 'msg_old', seq: 1, room_id: 'rm_two', key: 'old', body: fakeEnvelope({ type: 'text', body: 'history', room_id: 'rm_two' }) }];
-    staged = [{ id: 'att_1', filename: 'encrypted.bin' }];
-    keep({ room_id: 'rm_two', error: 'You cannot post here', files: [{ v: 1, attachment_id: 'att_1', alg: 'A256GCM', key: 'k', nonce_prefix: 'n', chunk_size: 65536, sha256: 's', ciphertext_size: 19, size: 3, name: 'plan.txt', mime_type: 'text/plain' } as never] });
+    keep({ room_id: 'rm_two', error: 'You cannot post here' });
     const page = await open();
     await settle();
     fireEvent.click(page.in.getAllByRole('button', { name: /second/ })[0]);
     expect(await page.in.findByText('history')).toBeTruthy();
     expect(await page.in.findByText(/You cannot post here/)).toBeTruthy();
-    expect(page.in.queryByText(/before a reload; remove it/)).toBeNull();
+  });
+
+  it.each(['before', 'after'])('keep their files out of the tray, listed %s them, in a tab that does not send them', async (when) => {
+    const file = (id: string) => ({ v: 1, attachment_id: id, alg: 'A256GCM', key: 'k', nonce_prefix: 'n', chunk_size: 65536, sha256: 's', ciphertext_size: 19, size: 3, name: 'plan.txt', mime_type: 'text/plain' }) as never;
+    staged = [{ id: 'att_1', filename: 'kept.bin' }, { id: 'att_2', filename: 'other.bin' }];
+    keep({ files: [file('att_1')] });
+    locks.held.set('kymessages-send-u_alice-msg_key_0001', never()); // another tab is at it
+    const served = vi.mocked(fetch).getMockImplementation()!;
+    let list = () => undefined as void;
+    if (when === 'before') fakeUnsent.delay = 50;
+    vi.mocked(fetch).mockImplementation((input, init) => (String(input).endsWith('/attachments') && when === 'after'
+      ? new Promise((r) => { list = () => r(served(input, init)); }) : served(input, init)));
+    const page = await open();
+    await settle();
+    await act(async () => list());
+    expect(await page.in.findByText('other.bin')).toBeTruthy();
+    await settle();
+    expect(page.in.queryByText('kept.bin')).toBeNull();
+    expect(posts).toEqual([]);
   });
 });

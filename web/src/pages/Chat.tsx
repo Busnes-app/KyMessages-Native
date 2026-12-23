@@ -454,6 +454,8 @@ export const Chat: React.FC<ChatProps> = ({
   // staged uploads that still count against the pending quota. Their keys never left the tab that
   // encrypted them, so here they can only be removed.
   const stagedFetchedRef = useRef<Set<string>>(new Set());
+  // Uploads of messages this browser kept, whichever tab sends them.
+  const keptUploadsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     if (!activeRoomId || stagedFetchedRef.current.has(activeRoomId)) return;
     const roomId = activeRoomId;
@@ -466,6 +468,7 @@ export const Chat: React.FC<ChatProps> = ({
           const unsent = (bucketsRef.current[roomId]?.messages ?? []).flatMap((m) => (m.delivery.kind !== 'synced' ? sealedIds(m.files ?? []) : []));
           const known = new Set([
             ...unsent,
+            ...keptUploadsRef.current,
             ...current.flatMap((item) => (item.kind === 'ready' ? sealedIds([item.file]) : item.kind === 'error' && item.attachmentId ? [item.attachmentId] : [])),
           ]);
           const restored: StagedAttachment[] = list
@@ -1774,6 +1777,7 @@ export const Chat: React.FC<ChatProps> = ({
       setStrandedSends(kept.filter((m) => !roomsRef.current.some((r) => r.id === m.room_id)));
       // Their uploads belong to them, so the tray does not offer them for removal.
       const theirs = new Set(kept.flatMap((m) => sealedIds(m.files)));
+      keptUploadsRef.current = theirs;
       setStagedByRoom((prev) => Object.fromEntries(Object.entries(prev).map(([id, list]) =>
         [id, list.filter((i) => !(i.kind === 'error' && i.attachmentId && theirs.has(i.attachmentId)))])));
       let before: Promise<unknown> = Promise.resolve();
