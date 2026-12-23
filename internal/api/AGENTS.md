@@ -56,6 +56,7 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   `agents.<unix seconds>.<64 hex>` (`sso.LogoutAgents`: the person signed out everywhere or got a new password) ends only the tokens of the bots they own,
   issued up to the smaller of that time and `iat`, with the bots' sockets and devices (`endOwnerAgentTokens`, audit `agent.owner_signed_out`);
   sessions, push and calls stay, and a `ky_reason` on it means nothing. It spends no jti: repeated deliveries get 200 and end nothing newer.
+  If the live connections cannot be told, 503; each delivery tells the owner's bots that have no active token, so its repeat reaches them and leaves a renewed one alone (`TestSignOutEverywhereRepeatsTheNotice`).
   A malformed one is 400, another word in that form 200 without effect (`TestSignOutEverywhereEndsBotTokensOnly`). A bot created or renewed at
   that moment is refused with 409 (`TestSignOutEverywhereRefusesABotTokenInProgress`). A replica
   older than these reasons takes both for a sign-out and closes an expired session's sockets with `auth.revoked`: every
@@ -221,7 +222,7 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   same sessions work again once the org is active. A deleted org, and a disabled or removed
   account even while its org is suspended, answers `session_revoked`. A person KyIdentity turned the
   app off for (`store.UserPaused`, either mode, whatever the org's status) gets the same answers;
-  `pauseUser` closes their sockets and their bots', whose tokens stay, refused, also through
+  `pauseUser` reads the status first, so a late notice does nothing to someone active again, then closes their sockets and their bots', whose tokens stay, refused, also through
   `ExpireIdleAgents`; turning the app off for one org still ends its bot tokens (the org sweep), for everyone it does not (`TestAppTurnedOffKeepsSessionsUntilAccessEnds`, `TestCallJoinWhileTheAppIsTurnedOff`)
   (`TestSuspendedOrgRefusesEveryCredentialBeforeRevocation`,
   `TestSuspendThroughSyncClosesSocketAndResumeRestores`, `TestOrgStatesKeepOrEndSessions`,

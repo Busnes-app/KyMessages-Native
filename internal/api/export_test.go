@@ -13,6 +13,13 @@ import (
 // ChatHubForTest is the server's live socket hub. Test-only.
 func ChatHubForTest(s *Server) *chat.Hub { return s.chatHub }
 
+// SetChatHubForTest replaces the hub the handlers publish on, and returns the one before.
+func SetChatHubForTest(s *Server, h *chat.Hub) *chat.Hub {
+	before := s.chatHub
+	s.chatHub = h
+	return before
+}
+
 // ReconcileCallsForTest runs one call reconciliation tick now. Test-only.
 func ReconcileCallsForTest(s *Server, ctx context.Context) { s.calls.ReconcileTenants(ctx) }
 
@@ -34,14 +41,18 @@ func SetLogoutKeysIntervalForTest(s *Server, d time.Duration) { s.logoutKeysEver
 
 // OnPauseForTest runs before ahead of every pause of a person's live state; its error is the pause's.
 func OnPauseForTest(s *Server, before func() error) {
-	pause := s.pauseUser
-	s.pauseUser = func(ctx context.Context, userID string) error {
+	pause := s.pauseLive
+	s.pauseLive = func(ctx context.Context, userID string) error {
 		if err := before(); err != nil {
 			return err
 		}
 		return pause(ctx, userID)
 	}
-	s.kyidentity.OnUserAppOff(s.pauseUser)
+}
+
+// PauseUserForTest is the notice every route sends about a person the app was turned off for.
+func PauseUserForTest(s *Server, ctx context.Context, userID string) error {
+	return s.pauseUser(ctx, userID)
 }
 
 // SetRecoveryClientForTest replaces the KyRecovery pairing client. Test-only: this file is not

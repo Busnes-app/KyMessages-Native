@@ -81,7 +81,7 @@ type Server struct {
 	logoutFails      attemptLimiter // invalid logout tokens by address, never shared (checkLogout)
 	logoutKeysEvery  time.Duration  // logoutKeysInterval, set by tests
 	directoryChanged func()
-	pauseUser        func(ctx context.Context, userID string) error // ends calls and sockets of a new store.UserPaused
+	pauseLive        func(ctx context.Context, userID string) error // pauseUser without its check
 	scim             *scim.Server
 	chatHub          *chat.Hub
 	calls            *chat.CallManager
@@ -446,7 +446,7 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 	kyidentity.OnUserPaused(func(ctx context.Context, userID string) error {
 		return errors.Join(callMgr.RemoveUser(ctx, userID), chatHub.PauseUser(ctx, userID), s.revokeAgentsForOwner(ctx, userID))
 	})
-	s.pauseUser = func(ctx context.Context, userID string) error {
+	s.pauseLive = func(ctx context.Context, userID string) error {
 		return errors.Join(callMgr.RemoveUser(ctx, userID), chatHub.PauseUser(ctx, userID), s.pauseAgentsForOwner(ctx, userID))
 	}
 	kyidentity.OnUserAppOff(s.pauseUser)
@@ -934,6 +934,19 @@ func (s *Server) writeStepUp(w http.ResponseWriter, user *store.User) {
 		body["reauth_url"] = reauthURL
 	}
 	s.writeJSON(w, http.StatusForbidden, body)
+}
+
+// pauseUser ends the calls and sockets of a person who is store.UserPaused. It reads the status
+// itself, so a late or repeated notice does nothing to someone who is active again.
+func (s *Server) pauseUser(ctx context.Context, userID string) error {
+	user, err := s.store.Users().GetUserByID(ctx, userID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil || user.Status != store.UserPaused {
+		return err
+	}
+	return s.pauseLive(ctx, userID)
 }
 
 // writeOrgInactive refuses an account whose org is not serving, or that is store.UserPaused. The

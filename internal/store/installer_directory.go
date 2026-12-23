@@ -26,6 +26,16 @@ var ErrDirectoryState = errors.New("retained directory state unreadable")
 
 func directoryState(why string) error { return fmt.Errorf("%w: %s", ErrDirectoryState, why) }
 
+// directoryStatus is the status a directory update to next leaves a person in whose status is
+// current. Deleted is final, and only an active person is paused: lifting a pause must not bring
+// back someone who was deleted or disabled before it.
+func directoryStatus(current, next string) string {
+	if current == "deleted" || next == UserPaused && current != "active" {
+		return current
+	}
+	return next
+}
+
 // ApplyInstallerDirectory receives authenticated, narrowed directory desired state.
 // It updates only an owned subject and preserves role, local credentials and tickets.
 // It returns the user ID whose access the event ends, so callers can end live
@@ -162,6 +172,7 @@ func (s *SQLStore) ApplyInstallerDirectory(ctx context.Context, issuer, subject,
 	if previousStatus == "deleted" && status == "active" {
 		return "", refuseDirectory("deleted directory identity cannot be reactivated")
 	}
+	status = directoryStatus(previousStatus, status)
 	now := time.Now().UTC()
 	result, err := tx.ExecContext(ctx, s.rebind("UPDATE users SET status=?,updated_at=? WHERE id=? AND sso_provider=? AND sso_subject=? AND role=?"), status, now, owned.UserID, "kyidentity", subject, owned.Role)
 	if err != nil {
