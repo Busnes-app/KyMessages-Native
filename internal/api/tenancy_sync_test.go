@@ -648,15 +648,15 @@ func TestPurgeOfAnOrgDeletedWithoutARecordOfItsSessions(t *testing.T) {
 			t.Fatal(err)
 		}
 		if id == begun {
-			if _, first, err := e.st.Chat().StartTenantPurge(ctx, id, time.Now()); err != nil || !first {
-				t.Fatalf("first purge run = %v, %v", first, err)
+			if _, err := e.st.Chat().StartTenantPurge(ctx, id, time.Now()); err != nil {
+				t.Fatal(err)
 			}
 		}
 		if err := e.st.Chat().CompleteTenantRevocation(ctx, id, true); err != nil { // as that version left it
 			t.Fatal(err)
 		}
 	}
-	if _, _, err := e.st.Chat().StartTenantPurge(ctx, store.DefaultTenantID, time.Now()); !errors.Is(err, store.ErrForbidden) {
+	if _, err := e.st.Chat().StartTenantPurge(ctx, store.DefaultTenantID, time.Now()); !errors.Is(err, store.ErrForbidden) {
 		t.Fatalf("purge of a protected org = %v, want refused", err)
 	}
 	if ids := pending(); len(ids) != 0 {
@@ -822,7 +822,7 @@ func TestOrgDeletedWebhookThenPurgeOnAnotherReplica(t *testing.T) {
 		return err
 	}
 	// It has waited two hours: the first run that found it so recorded when.
-	if _, _, err := st.Chat().StartTenantPurge(ctx, org, time.Now().Add(-2*time.Hour)); err != nil {
+	if _, err := st.Chat().StartTenantPurge(ctx, org, time.Now().Add(-2*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	// And a purge had begun with the attachments.

@@ -871,9 +871,10 @@ func (s *Server) PurgeDeletedOrgs(ctx context.Context, held func() bool) error {
 func (s *Server) purgeTenant(ctx context.Context, id string, held func() bool) (time.Duration, string, error) {
 	chat := s.store.Chat()
 	now := time.Now()
-	started, first, err := chat.StartTenantPurge(ctx, id, now)
-	if err != nil || first {
-		return 0, "", err // the next run goes on, once the tenancy sync has ended the org's sessions
+	// The first run goes no further: the org's sessions have to end first (ErrRevocationPending).
+	started, err := chat.StartTenantPurge(ctx, id, now)
+	if err != nil {
+		return 0, "", err
 	}
 	for {
 		if !held() {

@@ -780,7 +780,7 @@ type ChatStore interface {
 	DeletedUnpurgedTenants(ctx context.Context) ([]string, error)
 	DuePurgeTenants(ctx context.Context, now time.Time) ([]string, error)
 	DeferTenantPurge(ctx context.Context, tenantID string, until time.Time) error
-	StartTenantPurge(ctx context.Context, tenantID string, now time.Time) (started time.Time, first bool, err error)
+	StartTenantPurge(ctx context.Context, tenantID string, now time.Time) (time.Time, error)
 	TenantQueuedBlobDeletes(ctx context.Context, tenantID string) (int, error)
 	PendingTenantRevocations(ctx context.Context) ([]string, error)
 	// CompleteTenantRevocation drops the org's pending revocation after its sweep. ended says the
