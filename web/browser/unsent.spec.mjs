@@ -89,4 +89,21 @@ test('a message still sending when its page goes arrives once', async ({ page, c
   }
   expect(sends).toEqual([sends[0], sends[0]]); // the held one, and one more
   await other.close();
+
+  // The key server is busy for a moment: both messages go out by themselves, in order.
+  let busy = 2;
+  await context.route('**/api/v1/keys/query', (route) => (busy-- > 0
+    ? route.fulfill({ status: 429, contentType: 'application/json', body: '{"error":"Too many chat actions; try again shortly"}' })
+    : route.fallback()));
+  sends.length = 0;
+  await say(page, 'first while busy');
+  await say(page, 'second while busy');
+  await expect.poll(stored, { timeout: 15_000 }).toBe(5);
+  await shows(page, 'first while busy');
+  await shows(page, 'second while busy');
+  expect(busy).toBeLessThan(0);
+  expect(new Set(sends).size).toBe(2);
+  expect(sends).toHaveLength(2);
+  const at = async (text) => (await page.getByRole('region', { name: 'Conversation' }).getByText(text).boundingBox()).y;
+  expect(await at('first while busy')).toBeLessThan(await at('second while busy'));
 });

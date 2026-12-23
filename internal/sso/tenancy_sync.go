@@ -61,13 +61,15 @@ func listedStatus(s string) string {
 }
 
 // listedExport reports whether KyIdentity lets the org's members sign in to export while they may
-// not sign in otherwise: from every app the org still has.
+// not sign in otherwise, from every app the org still has: while it is closing, and while it is
+// suspended when KyIdentity says so (`export`). An app that is off for the org stays closed.
 func listedExport(o suitedir.Org) bool {
-	return o.Status == suitedir.OrgDeletionScheduled && o.Enabled
+	return o.Enabled && (o.Status == suitedir.OrgDeletionScheduled || o.Status == suitedir.OrgSuspended && bool(o.Export))
 }
 
 // SyncTenancy reads both lists and applies them. full reads from zero and holds offline any
 // active org a complete read does not list (within the guard); startup never holds one offline.
+// An org whose sessions cannot be ended does not fail the sync: see sweepPending.
 func (k *KyIdentityClient) SyncTenancy(ctx context.Context, full, startup bool) error {
 	if !k.tenancy.IsMultiTenant() {
 		return nil
@@ -76,9 +78,24 @@ func (k *KyIdentityClient) SyncTenancy(ctx context.Context, full, startup bool) 
 	if err != nil {
 		return err
 	}
-	if err := k.revokePendingTenants(ctx, pending); err != nil {
+	// At most half of the time, so the lists are read whatever happens here.
+	sctx, cancel := halfOf(ctx)
+	k.sweepPending(sctx, k.rotated(pending))
+	cancel()
+	if err := k.syncLists(ctx, settings, full, startup); err != nil {
 		return err
 	}
+	// The orgs these lists took offline. One that failed above waits for the next sync.
+	queued, err := k.store.Chat().PendingTenantRevocations(ctx)
+	if err != nil {
+		return err
+	}
+	k.sweepPending(ctx, slices.DeleteFunc(queued, func(id string) bool { return slices.Contains(pending, id) }))
+	return nil
+}
+
+// syncLists applies both lists and records the sync.
+func (k *KyIdentityClient) syncLists(ctx context.Context, settings map[string]string, full, startup bool) error {
 	dir, err := k.SuiteDirectory()
 	if err != nil {
 		return err
@@ -308,16 +325,6 @@ func (k *KyIdentityClient) applyListedOrg(ctx context.Context, o suitedir.Org) e
 			k.auditSync(ctx, "tenancy.org_found", o.ID, "")
 		}
 	}
-	// Revoke from the resulting state, not from whether this read changed it: a revocation that
-	// failed last time (the revision then stays unstored) is retried. Revoking an org with no
-	// grants is a no-op.
-	tenant, err := chat.GetTenant(ctx, o.ID)
-	if err != nil {
-		return err
-	}
-	if tenant.Status != store.TenantStatusActive {
-		return k.finishPendingRevocations(ctx)
-	}
 	return nil
 }
 
@@ -367,9 +374,6 @@ func (k *KyIdentityClient) checkMissing(ctx context.Context, listed []suitedir.O
 		if marked {
 			log.Printf("[TENANCY] ALERT: an org is missing from KyIdentity's list and is held offline")
 			k.auditSync(ctx, "tenancy.org_missing", id, "")
-			if err := k.finishPendingRevocations(ctx); err != nil {
-				return err
-			}
 		}
 	}
 	return nil
@@ -426,7 +430,30 @@ func (k *KyIdentityClient) revokeTenant(ctx context.Context, orgID string) (ende
 	if ended {
 		endGrants, endLive = k.store.Sessions().DeleteUserSessions, k.onUserRevoked
 	}
+	sweep := k.takeSweep(orgID, ended)
+	defer func() { k.keepSweep(orgID, sweep, err == nil) }()
 	var failed []error
+	end := func(id string) {
+		err := endGrants(ctx, id)
+		if err != nil {
+			err = fmt.Errorf("revoke %s: %w", id, err)
+		}
+		if endLive != nil {
+			if lerr := endLive(ctx, id); lerr != nil {
+				err = errors.Join(err, fmt.Errorf("revoke %s live state: %w", id, lerr))
+			}
+		}
+		sweep.members[id] = err == nil
+		if err != nil {
+			failed = append(failed, err)
+		}
+	}
+	var again []string // failed in an earlier try: last, so that one that hangs holds up nobody else
+	for id, done := range sweep.members {
+		if !done {
+			again = append(again, id)
+		}
+	}
 	if k.onTenantRevoked != nil {
 		if err := k.onTenantRevoked(ctx, orgID); err != nil {
 			failed = append(failed, fmt.Errorf("publish tenant revocation: %w", err))
@@ -439,20 +466,61 @@ func (k *KyIdentityClient) revokeTenant(ctx context.Context, orgID string) (ende
 			return ended, err
 		}
 		for _, u := range users {
-			if err := endGrants(ctx, u.ID); err != nil {
-				failed = append(failed, fmt.Errorf("revoke %s: %w", u.ID, err))
+			if _, tried := sweep.members[u.ID]; tried {
+				continue
 			}
-			if endLive != nil {
-				if err := endLive(ctx, u.ID); err != nil {
-					failed = append(failed, fmt.Errorf("revoke %s live state: %w", u.ID, err))
-				}
+			if err := ctx.Err(); err != nil {
+				return ended, errors.Join(append(failed, err)...)
 			}
+			end(u.ID)
 		}
 		if len(users) == 0 || offset+len(users) >= total {
 			break
 		}
 	}
+	for _, id := range again {
+		if err := ctx.Err(); err != nil {
+			return ended, errors.Join(append(failed, err)...)
+		}
+		end(id)
+	}
 	return ended, errors.Join(failed...)
+}
+
+// tenantSweep is how far the sweep of an org came when its time ran out: each member tried, and
+// whether that member is done. The next try goes on from there, so an org of any size gets done.
+type tenantSweep struct {
+	ended   bool
+	at      time.Time
+	members map[string]bool
+}
+
+// sweepKeptFor is how long an unfinished sweep counts. The syncs of the one replica that runs them
+// are 10 s apart; after a longer pause another replica may have finished the org and reopened it.
+const sweepKeptFor = time.Minute
+
+func (k *KyIdentityClient) takeSweep(orgID string, ended bool) *tenantSweep {
+	k.sweepMu.Lock()
+	defer k.sweepMu.Unlock()
+	s := k.tenantSweeps[orgID]
+	delete(k.tenantSweeps, orgID)
+	if s == nil || s.ended != ended || time.Since(s.at) > sweepKeptFor {
+		return &tenantSweep{ended: ended, members: map[string]bool{}}
+	}
+	return s
+}
+
+func (k *KyIdentityClient) keepSweep(orgID string, s *tenantSweep, done bool) {
+	if done {
+		return
+	}
+	k.sweepMu.Lock()
+	defer k.sweepMu.Unlock()
+	if k.tenantSweeps == nil {
+		k.tenantSweeps = map[string]*tenantSweep{}
+	}
+	s.at = time.Now()
+	k.tenantSweeps[orgID] = s
 }
 
 func (k *KyIdentityClient) auditSync(ctx context.Context, action, orgID, details string) {
@@ -557,26 +625,62 @@ func (k *KyIdentityClient) FullSyncDue(ctx context.Context) bool {
 	return err != nil || !SyncAgeFresh(age) // a time ahead of the database clock never postpones it
 }
 
-func (k *KyIdentityClient) finishPendingRevocations(ctx context.Context) error {
-	ids, err := k.store.Chat().PendingTenantRevocations(ctx)
+// sweepPending ends the sessions of each org waiting for it, on its own: one that fails is logged,
+// keeps its pending row (which refuses it whatever its status) and is tried again by the next sync.
+// Each gets half of the time left, the last one all of it, so one that hangs does not hold up the
+// others.
+func (k *KyIdentityClient) sweepPending(ctx context.Context, ids []string) {
+	for i, id := range ids {
+		if ctx.Err() != nil {
+			return
+		}
+		octx, cancel := ctx, context.CancelFunc(func() {})
+		if i < len(ids)-1 {
+			octx, cancel = halfOf(ctx)
+		}
+		err := k.finishRevocation(octx, id)
+		cancel()
+		if err != nil {
+			log.Printf("[TENANCY] ALERT: org %s stays offline, its sessions could not be ended (the next sync tries again): %v", id, firstOf(err))
+		}
+	}
+}
+
+// rotated starts ids at another one each time: the first gets the most time.
+func (k *KyIdentityClient) rotated(ids []string) []string {
+	if len(ids) == 0 {
+		return ids
+	}
+	k.sweepMu.Lock()
+	defer k.sweepMu.Unlock()
+	k.sweepStart++
+	i := k.sweepStart % len(ids)
+	return slices.Concat(ids[i:], ids[:i])
+}
+
+func halfOf(ctx context.Context) (context.Context, context.CancelFunc) {
+	if d, ok := ctx.Deadline(); ok {
+		return context.WithTimeout(ctx, time.Until(d)/2)
+	}
+	return context.WithCancel(ctx)
+}
+
+// firstOf is err, or the first of several joined ones and their number: an org may have thousands
+// of members, and each of them failed.
+func firstOf(err error) error {
+	if j, ok := err.(interface{ Unwrap() []error }); ok {
+		if all := j.Unwrap(); len(all) > 1 {
+			return fmt.Errorf("%w (and %d more)", all[0], len(all)-1)
+		}
+	}
+	return err
+}
+
+// finishRevocation sweeps an org and drops its pending row once the sweep succeeded.
+func (k *KyIdentityClient) finishRevocation(ctx context.Context, id string) error {
+	ended, err := k.revokeTenant(ctx, id)
 	if err != nil {
 		return err
 	}
-	return k.revokePendingTenants(ctx, ids)
-}
-
-// revokePendingTenants sweeps each org and drops its pending row once the sweep succeeded. One org
-// that fails keeps its row and does not hold up the others.
-func (k *KyIdentityClient) revokePendingTenants(ctx context.Context, ids []string) error {
-	var failed []error
-	for _, id := range ids {
-		ended, err := k.revokeTenant(ctx, id)
-		if err == nil {
-			err = k.store.Chat().CompleteTenantRevocation(ctx, id, ended)
-		}
-		if err != nil {
-			failed = append(failed, err)
-		}
-	}
-	return errors.Join(failed...)
+	return k.store.Chat().CompleteTenantRevocation(ctx, id, ended)
 }

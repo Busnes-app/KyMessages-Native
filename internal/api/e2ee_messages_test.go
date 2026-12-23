@@ -95,6 +95,23 @@ func TestMembersMustSendEncryptedMessages(t *testing.T) {
 	if sent.Message.Body != env2 || sent.Message.Encoding != store.MessageEncodingE2EERoomV1 || sent.Message.EditedAt == nil {
 		t.Fatalf("edited message = %+v", sent.Message)
 	}
+
+	// An edit that names the version it was made from replaces no other one.
+	at, env3 := *sent.Message.EditedAt, testEnvelope("again, sealed")
+	named := func(body string, expected any) int {
+		return adminDo(t, srv, alice, "PATCH", edit, map[string]any{"body": body, "encoding": "e2ee_room_v1", "expected_edited_at": expected}).Code
+	}
+	for _, stale := range []any{0, at - 1} {
+		if c := named(env3, stale); c != http.StatusConflict {
+			t.Fatalf("edit of version %v = %d, want 409", stale, c)
+		}
+	}
+	if c := named(env3, "now"); c != http.StatusBadRequest {
+		t.Fatalf("edit of no version = %d, want 400", c)
+	}
+	if c := named(env3, at); c != http.StatusOK {
+		t.Fatalf("edit of the current version = %d", c)
+	}
 }
 
 func TestEnvelopeShapeIsChecked(t *testing.T) {
