@@ -183,6 +183,9 @@ archived under `docs/superpowers/`.
   for each device with their master key, and revoking the bot removes its devices.
 - Agents inherit their owner's organization (`org_id`), follow their owner's offboarding state,
   auto-expire after 90 days of inactivity, and cannot join voice/video calls.
+- A bot's token also ends when its owner signs out their other sessions, has their sessions revoked by an
+  administrator, or changes or resets their password in KyIdentity. The bot account, its rooms and its messages stay; an
+  admin issues a new token; an owner who is an admin signs in again first. An ordinary sign-out ends no bot token, and neither does anything of an owner with a local account.
 
 **Backups & disaster recovery.**
 - Sealed server capsules to KyRecovery and/or `KY_BACKUP_DIR` on schedule or on demand: SQLite

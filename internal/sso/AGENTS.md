@@ -13,7 +13,9 @@ Owns the application adapters around KyIdentity OAuth/OIDC login and the HMAC-SH
   two-minute iat/exp window, jti, subject, back-channel event and no nonce/token_use.
   Multi mode requires a canonical org_id; the database compares it with the subject's account.
   `LogoutClaims.Reason` (`ky_reason`) is `LogoutOrgNotActive` when the org caused the logout,
-  and `LogoutSignInAgain` when KyIdentity was restored from a backup. It checks with
+  and `LogoutSignInAgain` when KyIdentity was restored from a backup. `LogoutClaims.Marker` reads a sid that names no session:
+  `agents.<unix seconds>.<64 hex>` is the person's bot tokens; another word in that form is a newer KyIdentity's and ends
+  nothing. A real KyIdentity sid is 64 hex digits, and any other sid (another provider's may contain a dot) is an ordinary one. It checks with
   the discovery and keys `ReadLogoutKeys` read last (its own copy, used for five minutes, no client secret) and
   never waits for the network. `ErrLogoutUnchecked` says nothing about the token: read the keys and check
   again. A token naming an unknown key is invalid only if the keys were read after it arrived.
