@@ -328,6 +328,10 @@ export function VerifyAnotherDevice({ onClose }: { onClose: () => void }) {
             <CopyButton text={offer.text} label="Copy code" />
           </>
         ) : !err && <p>Starting…</p>}
+        {!joined && (
+          <p><small>Lost a device? Sign it out in your {names.account} under “Where you are signed in”. It can then no longer read or send
+            anything new in {names.chat}. Signing out that one device is enough.</small></p>
+        )}
       </div>
       <div className="chat-modal-foot">
         <button type="button" className="btn-secondary" onClick={close} disabled={busy}>{done || sent ? 'Close' : joined ? 'It does not match' : 'Cancel'}</button>
