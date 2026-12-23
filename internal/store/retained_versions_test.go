@@ -137,7 +137,7 @@ func TestMessageDeleteRetainsVersionQuotaAndProvenance(t *testing.T) {
 	if err != nil || len(usages) != 1 || usages[0].UsedBytes != used {
 		t.Fatalf("reporter disagrees: %+v %v", usages, err)
 	}
-	if err := s.Chat().SetPoolGrant(ctx, retainedOrg, seq, used, used, time.Now().Add(time.Hour).UnixMilli()); err != nil {
+	if err := s.Chat().SetPoolGrant(ctx, retainedOrg, seq, used, used, time.Now().Add(10*time.Minute).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := replica.Chat().ReserveAttachmentQuota(ctx, retainedOrg, u.ID, 1, AttachmentQuotaLimits{Pool: true}, time.Minute); !errors.Is(err, ErrPoolFull) {

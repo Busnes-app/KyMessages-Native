@@ -283,7 +283,7 @@ func TestRestoreInvalidatesTenancySyncAndPoolGrants(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Chat().SetPoolGrant(ctx, customerOrg, seq, 128, 1<<20, time.Now().Add(time.Hour).UnixMilli()); err != nil {
+	if err := st.Chat().SetPoolGrant(ctx, customerOrg, seq, 128, 1<<20, time.Now().Add(10*time.Minute).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.Chat().RememberErasedSubject(ctx, "sub-erased-before-backup", customerOrg); err != nil {

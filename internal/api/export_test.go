@@ -160,3 +160,8 @@ const GuestKeepAfterOutageForTest = guestKeepAfterOutage
 
 // SetPoolBatchLimitForTest replaces the time limit of a storage report batch. Test-only.
 func SetPoolBatchLimitForTest(s *Server, d time.Duration) { s.poolBatchLimit = d }
+
+// RefreshPoolEarly is RefreshPool six minutes before a fresh grant would be due.
+func (s *Server) RefreshPoolEarly(ctx context.Context) error {
+	return s.refreshPool(ctx, time.Now(), poolRefreshBefore+6*time.Minute)
+}

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/config"
+	"github.com/Busnes-app/ky_server_base/internal/sso"
 	"github.com/Busnes-app/ky_server_base/internal/store"
 	"github.com/google/uuid"
 )
@@ -61,17 +62,20 @@ func (s *Server) poolActive(tenantID string) bool {
 // postPoolReports sends one batch to KyIdentity and returns the results by org.
 func (s *Server) postPoolReports(ctx context.Context, reports []poolReport) (map[string]poolResult, error) {
 	var out struct {
-		Results []poolResult `json:"results"`
+		Results *[]poolResult `json:"results"`
 	}
 	if err := s.kyidentity.SuiteRequest(ctx, http.MethodPost, "storage", nil, map[string]any{"reports": reports}, &out, 1<<20); err != nil {
 		return nil, err
+	}
+	if out.Results == nil { // null, {} or another object: not KyIdentity's answer
+		return nil, errors.New("storage report: the answer has no results")
 	}
 	sent := make(map[string]bool, len(reports))
 	for _, r := range reports {
 		sent[r.OrgID] = true
 	}
-	byOrg := make(map[string]poolResult, len(out.Results))
-	for _, r := range out.Results {
+	byOrg := make(map[string]poolResult, len(*out.Results))
+	for _, r := range *out.Results {
 		if sent[r.OrgID] { // an answer about an org we did not report is ignored
 			byOrg[r.OrgID] = r
 		}
@@ -121,8 +125,8 @@ type heldPoolGrant struct {
 // held grant void, and lose it if that report fails, so until it is stored the org is not
 // reported again: here because it stays listed until the write succeeded, on other replicas
 // because its report lease is kept and renewed (StoreHeldPoolGrants). If this replica stops or
-// cannot renew, the lease ends by itself; the org's old grant then lasts at most maxPoolTTL from
-// when it was given.
+// cannot renew, the lease ends by itself and another replica reports the org. Only if KyIdentity
+// gives no answer from then on does the org's old grant go on counting, for the outage grace.
 type heldPoolGrants struct {
 	mu     sync.Mutex
 	grants map[string]heldPoolGrant
@@ -354,34 +358,41 @@ func (s *Server) reportPoolBatch(ctx context.Context, batch []store.PoolUsage, w
 	for i, n := range numbered {
 		reports[i] = poolReport{OrgID: n.TenantID, UsedBytes: n.Used, Seq: n.Seq, WantBytes: poolWantBytes}
 	}
-	sentAt := time.Now() // KyIdentity requires the grant's lifetime to start here.
 	results, err := s.postPoolReports(ctx, reports)
+	if sso.SuiteRefused(err) {
+		return errors.Join(err, chat.EndPoolOutageGrace(ctx, numbered))
+	}
 	if err != nil {
-		return err
+		return err // no answer: the last grants count through the outage (store.poolCeilingTx)
 	}
 	var grants []store.PoolGrant
+	var ungranted []store.PoolReportNumber // answered, but without a grant this app can use
 	type staleReport struct {
 		orgID         string
 		sent, current int64
 	}
 	var stale []staleReport
-	for _, rep := range reports {
-		r, ok := results[rep.OrgID]
-		if !ok {
-			continue
-		}
+	for _, n := range numbered {
+		r := results[n.TenantID]
+		// KyIdentity requires a grant's lifetime to start no later than its report was sent.
+		grant := store.PoolGrant{TenantID: n.TenantID, Seq: n.Seq, ReportedBytes: n.Used, NumberedAtMs: n.AtMs}
 		switch r.Result {
 		case "ok":
 			ttl := time.Duration(r.TTLSeconds) * time.Second
-			if r.Seq != rep.Seq || r.CeilingBytes < 0 || ttl <= 0 || ttl > maxPoolTTL {
-				continue // not an answer to this report
+			if r.Seq != n.Seq || r.CeilingBytes < 0 || ttl <= 0 || ttl > maxPoolTTL {
+				ungranted = append(ungranted, n) // not an answer to this report
+				continue
 			}
-			grants = append(grants, store.PoolGrant{TenantID: rep.OrgID, Seq: rep.Seq, ReportedBytes: rep.UsedBytes, CeilingBytes: r.CeilingBytes, ExpiresAtMs: sentAt.Add(ttl).UnixMilli()})
+			grant.CeilingBytes, grant.ExpiresAtMs = r.CeilingBytes, n.AtMs+ttl.Milliseconds()
+			grants = append(grants, grant)
 		case "stale":
-			stale = append(stale, staleReport{rep.OrgID, rep.Seq, r.Seq})
+			stale = append(stale, staleReport{n.TenantID, n.Seq, r.Seq})
 		case "unknown_org":
 			// Not a pool member KyIdentity knows: nothing may be added until it is.
-			grants = append(grants, store.PoolGrant{TenantID: rep.OrgID, Seq: rep.Seq, ReportedBytes: rep.UsedBytes, ExpiresAtMs: sentAt.Add(15 * time.Minute).UnixMilli()})
+			grant.ExpiresAtMs = n.AtMs + maxPoolTTL.Milliseconds()
+			grants = append(grants, grant)
+		default:
+			ungranted = append(ungranted, n)
 		}
 	}
 	busy, err := chat.SetPoolGrants(ctx, grants)
@@ -392,6 +403,9 @@ func (s *Server) reportPoolBatch(ctx context.Context, batch []store.PoolUsage, w
 	if len(busy) > 0 {
 		s.poolHeld.keep(slices.DeleteFunc(grants, func(g store.PoolGrant) bool { return !slices.Contains(busy, g.TenantID) }), holder)
 		blocked = append(blocked, store.ErrPoolUnavailable)
+	}
+	if err := chat.EndPoolOutageGrace(ctx, ungranted); err != nil {
+		blocked = append(blocked, err)
 	}
 	// After the grants: each takes a statement of its own.
 	for _, r := range stale {
@@ -412,6 +426,10 @@ func (s *Server) reportPoolBatch(ctx context.Context, batch []store.PoolUsage, w
 // so a lost or repeated report never drifts, and a restored database's true total goes out
 // within one grant lifetime.
 func (s *Server) RefreshPool(ctx context.Context, now time.Time) error {
+	return s.refreshPool(ctx, now, poolRefreshBefore)
+}
+
+func (s *Server) refreshPool(ctx context.Context, now time.Time, before time.Duration) error {
 	if !s.config.Tenancy.IsMultiTenant() || s.store == nil {
 		return nil
 	}
@@ -426,8 +444,9 @@ func (s *Server) RefreshPool(ctx context.Context, now time.Time) error {
 			continue
 		}
 		switch {
-		case u.CeilingBytes == nil || u.ExpiresAt == nil || u.ReportedBytes == nil,
-			*u.ExpiresAt-now.UnixMilli() < poolRefreshBefore.Milliseconds(),
+		case u.CeilingBytes == nil || u.ExpiresInMs == nil || u.ReportedBytes == nil,
+			*u.ExpiresInMs < before.Milliseconds(),
+			*u.ExpiresInMs > store.PoolGrantAhead.Milliseconds(), // dated by a wrong clock
 			u.UsedBytes != *u.ReportedBytes,
 			u.UsedBytes-*u.ReportedBytes >= (*u.CeilingBytes-*u.ReportedBytes)/2:
 			due = append(due, u)

@@ -863,7 +863,7 @@ func TestTenancyRestoreFailsClosedOfflineAndRecovers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.st.Chat().SetPoolGrant(ctx, orgKeep, seq, 0, 1<<20, time.Now().Add(time.Hour).UnixMilli()); err != nil {
+	if err := e.st.Chat().SetPoolGrant(ctx, orgKeep, seq, 0, 1<<20, time.Now().Add(10*time.Minute).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
 

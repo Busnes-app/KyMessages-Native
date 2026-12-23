@@ -105,7 +105,7 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   customer `tenants` `suspended` until a fresh KyIdentity sync re-admits them (leaving
   `default`, `tenancy.staff_org_id`, terminal `deleted` rows, and immutable `erased_subjects`
   tombstones intact), clear cached storage pool grants (`pool_ceiling_bytes`,
-  `pool_expires_at`, `pool_reported_bytes`, preserving `pool_seq` and `pool_required_seq`),
+  `pool_expires_at`, `pool_answered_at`, `pool_reported_bytes`, preserving `pool_seq` and `pool_required_seq`),
   and audit `restore.grants_invalidated`. Users sign in again.
 - Migrations 5–12 and 17–19 built the retired messaging stack; migration 21 drops its tables
   (children first), `messaging.*` audit rows and the three `messages_*` backup settings, and
@@ -235,8 +235,18 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   (`hashtext`), not of the org ID (`TestQuotaLocksAreTakenInKeyOrder`). `SetPoolGrant`
   applies only to the latest numbered report; a stale response records `pool_required_seq`, invalidates growth grants and pauses reports for that org. Only explicit offline operator reconciliation (`RaisePoolSeq`) releases it; the reporter never follows a newer writer automatically.
   With `AttachmentQuotaLimits.Pool`, `ReserveAttachmentQuota` and `CommitAttachmentWithQuota`
-  check the org's usage plus the new bytes against the unexpired ceiling under the tenant lock:
-  `ErrPoolFull`, or `ErrPoolUnavailable` with no grant or an expired one. Single mode never sets
+  check the org's usage plus the new bytes against the usable ceiling under the tenant lock:
+  `ErrPoolFull`, or `ErrPoolUnavailable` with no usable grant. A grant is usable until it expires,
+  and while KyIdentity gives no answer for 24 hours (`poolOutageGrace`) after `pool_answered_at`
+  (migration 87). Only the database clock counts, never a replica's, which can be wrong or stand
+  still while its machine sleeps: `NextPoolReports` returns the time it numbered each report
+  (`PoolReportNumber.AtMs`), both columns count from that time, and `poolCeilingTx` compares them
+  with the database's now (`TestPoolCeilingEndsByTheDatabaseClock`). `pool_answered_at` more than 5
+  minutes ahead, or `pool_expires_at` more than 20 (`PoolGrantAhead`), was dated by a wrong clock:
+  it counts as missing, and `NextPoolReports` clears it. `EndPoolOutageGrace` clears
+  `pool_answered_at` when KyIdentity answered without a usable grant, but only for an org whose
+  latest report is the one answered (`TestPoolCeilingOutlastsAnOutageByADay`). A version before
+  migration 87 neither sets nor clears it, so the rule holds once the last such replica is gone. Single mode never sets
   `Pool` and never reads the columns.
 - `StampTenancySynced` and `FinishTenancyFullSync` write `tenancy.kyidentity_synced_at` (and
   `tenancy.full_sync_at`) from the database clock (`clock_timestamp()` on PostgreSQL,

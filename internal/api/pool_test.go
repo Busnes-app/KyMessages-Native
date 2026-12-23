@@ -24,7 +24,7 @@ import (
 type fakePool struct {
 	mu          sync.Mutex
 	headroom    int64
-	answer      string // "" (ok), "stale", "unknown_org", "down", "wrong_seq"
+	answer      string // "" (ok), "stale", "unknown_org", "wrong_seq", "omitted", "down", "refused", "proxy_page", "redirect", "garbled", "null", "no_results"
 	staleSeq    int64
 	staleOrg    string // with answer "", only this org's report answers stale
 	reports     []map[string]any
@@ -57,7 +57,24 @@ func (f *fakePool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	var results []map[string]any
+	for answer, reply := range map[string]struct {
+		status int
+		body   string
+	}{
+		"refused":    {http.StatusUnauthorized, `{"error":"invalid_client"}`}, // as KyIdentity answers a wrong secret
+		"proxy_page": {http.StatusForbidden, "<html>forbidden</html>"},
+		"redirect":   {http.StatusFound, ""}, // without Location
+		"garbled":    {http.StatusOK, "<html>maintenance</html>"},
+		"null":       {http.StatusOK, "null"},
+		"no_results": {http.StatusOK, `{"results":null}`},
+	} {
+		if f.answer == answer {
+			w.WriteHeader(reply.status)
+			_, _ = w.Write([]byte(reply.body))
+			return
+		}
+	}
+	results := []map[string]any{} // never null: an org left out is missing from a real list
 	for _, rep := range body.Reports {
 		f.reports = append(f.reports, rep)
 		used, seq := int64(rep["used_bytes"].(float64)), int64(rep["seq"].(float64))
@@ -66,6 +83,7 @@ func (f *fakePool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			answer = "stale"
 		}
 		switch answer {
+		case "omitted":
 		case "stale":
 			results = append(results, map[string]any{"org_id": rep["org_id"], "result": "stale", "seq": f.staleSeq, "ceiling_bytes": used + f.headroom, "ttl_seconds": 900})
 		case "unknown_org":
@@ -268,7 +286,7 @@ func TestPoolReporter(t *testing.T) {
 	}
 	// A report answered for another sequence is not this report's grant.
 	e.pool.set("wrong_seq", 1<<30)
-	if err := e.b.RefreshPool(ctx, time.Now().Add(6*time.Minute)); err != nil {
+	if err := e.b.RefreshPoolEarly(ctx); err != nil {
 		t.Fatal(err)
 	}
 	wantPool(t, e.upload(t, e.a, 8000), http.StatusRequestEntityTooLarge, "org_storage_full", "upload after a mismatched answer")
@@ -276,13 +294,13 @@ func TestPoolReporter(t *testing.T) {
 	e.pool.mu.Lock()
 	e.pool.answer, e.pool.staleSeq = "stale", 1000
 	e.pool.mu.Unlock()
-	if err := e.a.RefreshPool(ctx, time.Now().Add(6*time.Minute)); err != nil {
+	if err := e.a.RefreshPoolEarly(ctx); err != nil {
 		t.Fatal(err)
 	}
 	n = len(e.pool.reports)
 	e.pool.set("", 4096)
 	for range 3 {
-		if err := e.a.RefreshPool(ctx, time.Now().Add(6*time.Minute)); !errors.Is(err, store.ErrPoolUnavailable) {
+		if err := e.a.RefreshPoolEarly(ctx); !errors.Is(err, store.ErrPoolUnavailable) {
 			t.Fatalf("stale sequence did not pause reporting: %v", err)
 		}
 	}
@@ -294,7 +312,7 @@ func TestPoolReporter(t *testing.T) {
 	if err := e.st.Chat().RaisePoolSeq(ctx, replicaOrgA, 1000); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.a.RefreshPool(ctx, time.Now().Add(6*time.Minute)); err != nil {
+	if err := e.a.RefreshPoolEarly(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if seq := e.pool.reports[len(e.pool.reports)-1]["seq"].(float64); seq <= 1000 {
@@ -302,7 +320,7 @@ func TestPoolReporter(t *testing.T) {
 	}
 	// unknown_org: nothing may be added.
 	e.pool.set("unknown_org", 0)
-	if err := e.a.RefreshPool(ctx, time.Now().Add(6*time.Minute)); err != nil {
+	if err := e.a.RefreshPoolEarly(ctx); err != nil {
 		t.Fatal(err)
 	}
 	wantPool(t, e.upload(t, e.a, 10), http.StatusRequestEntityTooLarge, "org_storage_full", "upload for an org KyIdentity does not know")
