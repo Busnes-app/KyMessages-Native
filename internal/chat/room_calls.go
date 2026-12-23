@@ -1,11 +1,16 @@
 package chat
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"hash/fnv"
+	"log"
+	"maps"
+	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/rtc"
@@ -21,6 +26,7 @@ type roomRouting struct {
 	holder    string
 	afterFunc func(time.Duration, func()) *time.Timer
 	locks     [64]sync.Mutex // bounded stripes; colliding rooms only serialize control operations
+	passes    atomic.Int64   // reconciliation passes so far
 }
 
 func (m *CallManager) EnableRoomRouting() {
@@ -771,16 +777,62 @@ func (m *CallManager) stepDownOwned(room, call string) {
 	_ = m.migrateOwnedPeers(ctx, c, reason)
 }
 
-func (m *CallManager) reconcileOwned(ctx context.Context) {
+// renewOwned keeps this replica's hold on all its calls in one statement, however many there
+// are, and returns the rooms it still holds. Checking the calls one by one (reconcileOwned) may
+// take longer than a pass has.
+func (m *CallManager) renewOwned(ctx context.Context) []string {
 	m.mu.Lock()
-	rooms := make(map[string]string, len(m.calls))
+	rooms := slices.Collect(maps.Keys(m.calls))
+	m.mu.Unlock()
+	kept, err := m.chatStore.RenewCallRooms(ctx, m.routing.holder, rooms, roomOwnerTTL)
+	if err != nil {
+		log.Printf("[CALL] ownership renewal failed; tried again next pass: %v", err)
+	}
+	return kept
+}
+
+// reconcileOwned checks this replica's calls against the database until ctx ends: first those
+// renewOwned did not renew, which another replica may own by now, then those checked longest ago,
+// so every call has its turn. Only an answer of the database ends a call here, never a pass that
+// ran out of time.
+func (m *CallManager) reconcileOwned(ctx context.Context, kept []string) {
+	type owned struct {
+		room, tenant string
+		unsure       bool
+		reconciled   int64
+	}
+	held := make(map[string]bool, len(kept))
+	for _, room := range kept {
+		held[room] = true
+	}
+	m.mu.Lock()
+	rooms := make([]owned, 0, len(m.calls))
 	for room, c := range m.calls {
-		rooms[room] = c.session.TenantID
+		rooms = append(rooms, owned{room, c.session.TenantID, !held[room], c.reconciled})
 	}
 	m.mu.Unlock()
-	for room, tenant := range rooms {
+	slices.SortFunc(rooms, func(a, b owned) int {
+		if a.unsure != b.unsure {
+			if a.unsure {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(a.reconciled, b.reconciled)
+	})
+	pass := m.routing.passes.Add(1)
+	for _, r := range rooms {
+		if ctx.Err() != nil {
+			return
+		}
+		room := r.room
 		unlock := m.lockRoom(room)
-		_, err := m.ownedRoom(ctx, tenant, room)
+		m.mu.Lock()
+		if c := m.calls[room]; c != nil {
+			c.reconciled = pass // even if it fails, so it cannot hold back the others
+		}
+		m.mu.Unlock()
+		_, err := m.ownedRoom(ctx, r.tenant, room)
 		if errors.Is(err, store.ErrCallOwnerLost) || errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrForbidden) {
 			m.mu.Lock()
 			m.forgetRoomLocked(room)

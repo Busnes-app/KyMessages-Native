@@ -97,6 +97,7 @@ type activeCall struct {
 	retiringRoom  string // original SFU room while its replacement needs setup and migration
 	noAnswer      bool   // every ring ended unanswered (store.NoAnswerCall)
 	othersJoined  bool   // someone besides the caller has joined: never "No answer"
+	reconciled    int64  // routed: the last reconciliation pass that reached this call
 }
 
 type callPeer struct {
@@ -893,6 +894,10 @@ func (m *CallManager) SetUnavailableCheck(fn func(ctx context.Context) bool) {
 // sessions, devices and keys stay and the members can call again once service is back; more
 // then reports rooms left for the next pass, which the caller runs at once.
 func (m *CallManager) ReconcileTenants(ctx context.Context) (more bool) {
+	var kept []string
+	if m.routing != nil {
+		kept = m.renewOwned(ctx) // before anything that may use up ctx
+	}
 	if m.unavailable != nil && m.unavailable(ctx) {
 		return m.evictAllUnavailable(ctx)
 	}
@@ -906,7 +911,7 @@ func (m *CallManager) ReconcileTenants(ctx context.Context) (more bool) {
 		}
 	}
 	if m.routing != nil {
-		m.reconcileOwned(ctx)
+		m.reconcileOwned(ctx, kept)
 		return
 	}
 	defer m.reconcileUsers(ctx)

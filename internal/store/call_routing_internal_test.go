@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -570,5 +571,65 @@ func TestCallConcurrentErasureCausesRetainTheIssuedMediaTarget(t *testing.T) {
 	}
 	if _, n, err := s.Audit().ListAuditRecords(ctx, 0, 100, "sso.user_erased"); err != nil || n != 2 {
 		t.Fatalf("missing completion: %d %v", n, err)
+	}
+}
+
+// The renewal keeps what the holder still has and nothing else, in the same generation; on
+// PostgreSQL it waits for no other transaction.
+func TestRenewCallRoomsKeepsOnlyLiveLeasesOfTheHolder(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, _ := callRoutingStore(t)
+	const org = "00000000-0000-4000-8000-000000000066"
+	rooms := []string{"renew-live", "renew-expired", "renew-other", "renew-unasked", "renew-locked"}
+	for _, room := range rooms {
+		seedCallRoom(t, s, org, room, "user-"+room)
+	}
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := s.db.ExecContext(ctx, s.rebind(q), args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`UPDATE call_room_owners SET expires_at=1 WHERE room_id=?`, "renew-expired")
+	exec(`UPDATE call_room_owners SET holder='owner-b' WHERE room_id=?`, "renew-other")
+	lease := func(room string) (expires, generation int64) {
+		t.Helper()
+		if err := s.db.QueryRowContext(ctx, s.rebind(`SELECT expires_at,generation FROM call_room_owners WHERE room_id=?`), room).Scan(&expires, &generation); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	before := map[string]int64{}
+	for _, room := range rooms {
+		before[room], _ = lease(room)
+	}
+	want := []string{"renew-live", "renew-locked"}
+	if s.driver == "postgres" {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		if _, err := tx.ExecContext(ctx, `UPDATE call_room_owners SET holder=holder WHERE room_id='renew-locked'`); err != nil {
+			t.Fatal(err)
+		}
+		want = want[:1]
+	}
+	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	kept, err := s.Chat().RenewCallRooms(rctx, "owner-a", []string{"renew-live", "renew-expired", "renew-other", "renew-locked"}, 5*time.Minute)
+	slices.Sort(kept)
+	if err != nil || !slices.Equal(kept, want) {
+		t.Fatalf("renewed %v, %v, want %v", kept, err, want)
+	}
+	for _, room := range rooms {
+		expires, generation := lease(room)
+		if generation != 1 || (expires > before[room]) != slices.Contains(want, room) {
+			t.Fatalf("%s: expiry %d -> %d, generation %d", room, before[room], expires, generation)
+		}
+	}
+	if none, err := s.Chat().RenewCallRooms(ctx, "owner-a", nil, time.Minute); err != nil || len(none) != 0 {
+		t.Fatalf("no rooms: %v %v", none, err)
 	}
 }

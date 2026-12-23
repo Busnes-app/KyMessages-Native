@@ -20,8 +20,14 @@ const routedOrg = "00000000-0000-4000-8000-000000000081"
 
 func seedRoutedCall(t *testing.T) (store.Store, string, []JoinCallRequest) {
 	t.Helper()
-	ctx := context.Background()
 	st := openChatTestStore(t)
+	room, requests := seedRoutedRoom(t, st)
+	return st, room, requests
+}
+
+func seedRoutedRoom(t *testing.T, st store.Store) (string, []JoinCallRequest) {
+	t.Helper()
+	ctx := context.Background()
 	if err := st.Settings().SetSetting(ctx, "tenancy.mode", "multi"); err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +56,7 @@ func seedRoutedCall(t *testing.T) (store.Store, string, []JoinCallRequest) {
 	for i := range requests {
 		requests[i].RoomID = room.ID
 	}
-	return st, room.ID, requests
+	return room.ID, requests
 }
 
 func TestRoomOwnerRecoveryRetiresOldMediaBeforeFreshCredentials(t *testing.T) {
