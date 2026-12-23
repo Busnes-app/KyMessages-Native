@@ -169,8 +169,7 @@ func TestExportOnlySignIn(t *testing.T) {
 	}
 }
 
-// KyIdentity's `export` opens the export too, whatever keeps the org or this app off, and not once
-// the org is deleted.
+// KyIdentity's `export` opens the export of a suspended org too, only from an app the org still has.
 func TestExportOnlySignInWhenKyIdentitySaysExport(t *testing.T) {
 	t.Parallel()
 	e := newSuspendEnv(t)
@@ -180,12 +179,12 @@ func TestExportOnlySignInWhenKyIdentitySaysExport(t *testing.T) {
 	}{
 		{listedOrg{Status: "suspended", Enabled: true}, false},
 		{listedOrg{Status: "suspended", Enabled: true, Export: true}, true},
-		{listedOrg{Status: "suspended", Export: true}, true},
-		{listedOrg{Status: "active", Export: true}, true},
-		{listedOrg{Status: "active"}, false},
-		{listedOrg{Status: "deletion_scheduled", Export: true}, true},
-		{listedOrg{Status: "deletion_scheduled"}, false},
-		{listedOrg{Status: "deleted", Export: true}, false},
+		{listedOrg{Status: "suspended", Export: true}, false},
+		{listedOrg{Status: "active", Export: true}, false}, // this app is off
+		{listedOrg{Status: "deletion_scheduled", Enabled: true}, true},
+		{listedOrg{Status: "deletion_scheduled", Enabled: true, Export: true}, true},
+		{listedOrg{Status: "deletion_scheduled", Export: true}, false},
+		{listedOrg{Status: "deleted", Enabled: true, Export: true}, false},
 	} {
 		tc.org.Revision = int64(11 + i)
 		e.list(t, tc.org)

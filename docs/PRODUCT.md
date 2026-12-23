@@ -168,8 +168,8 @@ archived under `docs/superpowers/`.
   rooms others still use stay as "deleted message" tombstones with no text, name or files.
   An opaque subject tombstone permanently prevents reprovisioning, including a subject this
   install never held. Restore reconciliation applies erasures before admitting listed orgs. A
-  sign-in with an `export_only` token (the org is scheduled for deletion, or KyIdentity's directory
-  says `export: true` for it) signs an existing member
+  sign-in with an `export_only` token (the org is scheduled for deletion, or suspended while
+  KyIdentity's directory says `export: true` for it; KyMessages still on for it either way) signs an existing member
   in for one hour, only to read their own rooms, files and key backup for an export in the browser.
 - In `KY_TENANCY_MODE=multi`, every user account is bound immutably to `(sub, org_id)`, tokens or
   webhooks without `org_id` are refused, cross-org `org_id` reassignment is rejected with HTTP 409
