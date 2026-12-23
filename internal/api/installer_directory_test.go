@@ -101,10 +101,10 @@ func TestInstallerDirectoryAnswersTemporaryFailuresWith503(t *testing.T) {
 			}
 			srv := api.NewServer(cfg, st)
 			t.Cleanup(srv.Close)
-			active := false
+			active, reason := false, ""
 			deliver := func(secret, subject, revision string) *httptest.ResponseRecorder {
 				t.Helper()
-				body, err := json.Marshal(map[string]any{"id": subject, "active": active, "roles": []any{}, "meta": map[string]any{"version": `W/"` + revision + `"`}})
+				body, err := json.Marshal(map[string]any{"id": subject, "active": active, "ky_reason": reason, "roles": []any{}, "meta": map[string]any{"version": `W/"` + revision + `"`}})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -230,9 +230,11 @@ func TestInstallerDirectoryAnswersTemporaryFailuresWith503(t *testing.T) {
 				t.Error("the account is active after it was repaired and the removal was sent again")
 			}
 			// Taking access away needs only the person: whatever was changed on their account here, the
-			// removal applies at once and ends their sessions. Giving it back needs the account as assigned.
-			for i, c := range []struct{ what, change, repair string }{
-				{"their role was changed here", `role='admin'`, `role='user'`},
+			// removal applies at once and ends their sessions, and a pause applies and keeps them. Giving
+			// access back needs the account as assigned.
+			for i, c := range []struct{ what, change, repair, reason, want string }{
+				{"their role was changed here", `role='admin'`, `role='user'`, "", "inactive"},
+				{"paused, their role was changed here", `role='admin'`, `role='user'`, "org_not_active", store.UserPaused},
 			} {
 				exec(`UPDATE users SET status='active' WHERE sso_subject='daily'`)
 				u, err := st.Users().GetUserBySSO(ctx, "kyidentity", "daily")
@@ -250,15 +252,16 @@ func TestInstallerDirectoryAnswersTemporaryFailuresWith503(t *testing.T) {
 				}
 				exec(`UPDATE users SET ` + c.change + ` WHERE sso_subject='daily'`)
 				revision++
-				if w := deliver(credential, "daily", strconv.Itoa(revision)); w.Code != http.StatusNoContent || status() != "inactive" {
-					t.Errorf("%s: %d %s, account %s, want it removed", c.what, w.Code, w.Body, status())
+				reason = c.reason
+				if w := deliver(credential, "daily", strconv.Itoa(revision)); w.Code != http.StatusNoContent || status() != c.want {
+					t.Errorf("%s: %d %s, account %s, want %s", c.what, w.Code, w.Body, status(), c.want)
 				}
-				if _, err := st.Sessions().GetSession(ctx, token); !errors.Is(err, store.ErrNotFound) {
-					t.Errorf("%s: the session after the removal: %v", c.what, err)
+				if _, err := st.Sessions().GetSession(ctx, token); errors.Is(err, store.ErrNotFound) != (c.want == "inactive") {
+					t.Errorf("%s: the session afterwards: %v", c.what, err)
 				}
-				active = true
+				active, reason = true, ""
 				again(c.what+", access given back", func() {}, func() {
-					if status() != "inactive" {
+					if status() != c.want {
 						t.Errorf("%s: active again while changed", c.what)
 					}
 					exec(`UPDATE users SET ` + c.repair + ` WHERE sso_subject='daily'`)
