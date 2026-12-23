@@ -45,6 +45,8 @@ export interface ExportRequest {
   secrets?: KeyringWrapSecrets;
   signal: AbortSignal;
   onProgress: (p: Progress) => void;
+  /** The sign-in ended. Answers true once the same person is signed in again, false to stop here (also when cancelled). */
+  onSignedOut: () => Promise<boolean>;
   /** Takes each finished zip. */
   onPart: (zip: Blob, name: string) => void;
   partBytes?: number;
@@ -69,18 +71,30 @@ export async function runExport(req: ExportRequest): Promise<{ problems: number;
 
   // --- Asking the server ---
 
-  // Waits out a server that is busy or away; a sign-in that ended, or a server that stays away, stops the export.
+  // Waits out a server that is busy or away, and a sign-in that ended (one question for all requests
+  // it stopped); one that is not renewed or may not export, or a server that stays away, stops the export.
+  let renewing: Promise<boolean> | undefined;
   const patient = async <T>(ask: () => Promise<T>): Promise<T> => {
-    for (let i = 0; ; i++) {
+    for (let i = 0; ;) {
       signal.throwIfAborted();
       try {
         return await ask();
       } catch (e) {
         signal.throwIfAborted();
         const status = statusOf(e);
+        if (status === 401) {
+          // A "no" stays: the requests still running when the export stops do not ask again.
+          renewing ??= req.onSignedOut().then((again) => {
+            if (again) renewing = undefined;
+            return again;
+          });
+          const again = await renewing;
+          signal.throwIfAborted();
+          if (again) continue;
+        }
         if (status === 401 || status === 403) throw new Stopped(SIGNED_OUT);
         if (!busy(status)) throw e;
-        if (i < WAITS_MS.length) await sleep(WAITS_MS[i], signal);
+        if (i < WAITS_MS.length) await sleep(WAITS_MS[i++], signal);
         // A 500 is about what was asked for; anything else is the server as a whole.
         else throw status === 500 ? e : new Stopped(AWAY);
       }
@@ -159,25 +173,29 @@ export async function runExport(req: ExportRequest): Promise<{ problems: number;
 
   const readRoom = async (r: RoomExport, dir: string): Promise<void> => {
     const entries: Entry[] = [];
-    const incomplete = (reason: string) => r.problems.push({ what: entries.length > 0 ? 'Older messages of this room' : 'The messages of this room', reason });
+    // The messages below this one are still to be read; 1 when there are none.
+    let before = r.room.last_seq + 1;
     try {
       r.detail = await patient(() => fetchRoomDetail(r.room.id, signal));
       // Newest first, from where the room stood when the list was read.
-      for (let before = r.room.last_seq + 1; before > 1 && !stopped;) {
-        const from = before;
-        const page = await paced(() => fetchSealedMessages(r.room.id, { before: from, limit: PAGE, signal }));
+      while (before > 1) {
+        if (stopped) throw stopped;
+        const page = await paced(() => fetchSealedMessages(r.room.id, { before, limit: PAGE, signal }));
         const read = await Promise.all(page.messages.map((m) => readMessage(dir, m)));
         read.sort((a, b) => b.msg.seq - a.msg.seq);
         entries.push(...read);
         total.messages += read.length;
         report(roomTitle(r.room));
-        if (!page.has_more || read.length === 0) before = 0;
-        else if ((before = read[read.length - 1].msg.seq) >= from) throw new Error('The server did not list older messages.');
+        const oldest = page.has_more ? read.at(-1)?.msg.seq ?? before : 1;
+        if (oldest >= before) throw new Error('The server did not list older messages.');
+        before = oldest;
       }
-      if (stopped) incomplete('The export stopped before them.');
     } catch (e) {
       if (e instanceof Stopped) stopped = e;
-      incomplete(e instanceof Stopped ? 'The export stopped before them.' : statusOf(e) === 404 ? 'This room is no longer available to you.' : text(e));
+      r.problems.push({
+        what: entries.length > 0 ? 'Older messages of this room' : 'The messages of this room',
+        reason: e instanceof Stopped ? 'The export stopped before them.' : statusOf(e) === 404 ? 'This room is no longer available to you.' : text(e),
+      });
     }
     entries.reverse();
     r.dir = dir;

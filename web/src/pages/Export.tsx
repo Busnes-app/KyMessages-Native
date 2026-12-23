@@ -13,7 +13,7 @@ import { runExport, type Progress } from '../export/run';
 
 type State =
   | { kind: 'idle' }
-  | { kind: 'running'; progress?: Progress }
+  | { kind: 'running'; progress?: Progress; signedOut?: (again: boolean) => void }
   | { kind: 'done'; problems: number; stopped?: string };
 
 const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`;
@@ -65,7 +65,15 @@ export const ExportPanel: React.FC<{ user: SessionUser; appName: string }> = ({ 
         rooms: chosen,
         secrets: keyringActive() ? await wrapSecrets() : undefined,
         signal: mine.signal,
-        onProgress: (progress) => { if (run.current === mine) setState({ kind: 'running', progress }); },
+        onProgress: (progress) => { if (run.current === mine) setState((s) => ({ ...s, kind: 'running', progress })); },
+        onSignedOut: () => new Promise<boolean>((resolve) => {
+          setNotYet('');
+          setState((s) => ({ ...s, kind: 'running', signedOut: (again) => {
+            setState((now) => ({ ...now, signedOut: undefined }));
+            resolve(again);
+          } }));
+          mine.signal.addEventListener('abort', () => resolve(false), { once: true });
+        }),
         onPart: (zip, name) => {
           saveBlob(zip, name);
           setParts((p) => [...p, { zip, name }]);
@@ -79,14 +87,28 @@ export const ExportPanel: React.FC<{ user: SessionUser; appName: string }> = ({ 
     }
   };
 
+  // Signing in again happens in another tab, because this one holds what was read so far.
+  const [notYet, setNotYet] = useState('');
+  const goOn = async (resume: (again: boolean) => void) => {
+    setNotYet('');
+    try {
+      const res = await fetch('/api/auth/me', { signal: run.current?.signal });
+      const me = await res.json() as { authenticated?: boolean; user?: { id?: string } };
+      if (me.authenticated && me.user?.id === user.id) return resume(true);
+      setNotYet(me.authenticated ? 'You signed in with another account. Sign in with the account this export belongs to.' : 'You are not signed in yet.');
+    } catch {
+      setNotYet('The server could not be reached. Try again.');
+    }
+  };
+
   const cancel = () => {
     run.current?.abort();
     setState({ kind: 'idle' });
   };
 
-  const progress = state.kind === 'running' ? state.progress : undefined;
+  const { progress, signedOut } = state.kind === 'running' ? state : {};
   return (
-    <section className="panel" aria-labelledby="export-title" style={{ display: 'flex', flexDirection: 'column', gap: '12px', fontSize: '14px' }}>
+    <section className="panel" aria-labelledby="export-title" style={{ display: 'flex', flexDirection: 'column', gap: '12px', fontSize: '14px', overflowWrap: 'anywhere' }}>
       <h2 id="export-title" style={{ fontSize: '15px' }}>Export your messages</h2>
       <p style={{ color: 'var(--ink)', fontSize: '13px' }}>
         Saves the messages and files of the rooms you are in as zip files you can read without {appName}. They are opened in
@@ -137,7 +159,7 @@ export const ExportPanel: React.FC<{ user: SessionUser; appName: string }> = ({ 
         </div>
       )}
       <div role="status">
-        {running && (
+        {running && !signedOut && (
           <p>
             {progress
               ? `${progress.done} of ${plural(progress.rooms, 'room')} done: ${plural(progress.messages, 'message')}, ${plural(progress.files, 'file')}.${progress.room ? ` Reading ${progress.room}…` : ''}`
@@ -153,6 +175,14 @@ export const ExportPanel: React.FC<{ user: SessionUser; appName: string }> = ({ 
           </p>
         )}
       </div>
+      {signedOut && (
+        <div className="dr-alert dr-alert-warn" role="alert" style={{ flexWrap: 'wrap' }}>
+          <span>Your sign-in ended, so the export is waiting. Sign in again in a new tab, then come back here and go on. {notYet}</span>
+          <a href="/" target="_blank" rel="noopener">Sign in again</a>
+          <button type="button" onClick={() => void goOn(signedOut)}>Go on</button>
+          <button type="button" className="btn-secondary" onClick={() => signedOut(false)}>Stop here and save what was read</button>
+        </div>
+      )}
       {parts.length > 0 && (
         <ul style={{ margin: 0, paddingLeft: '18px' }}>
           {parts.map((p) => (
@@ -172,12 +202,12 @@ export const ExportOnly: React.FC<{ user: SessionUser; appName: string; version?
   <main className="ky-content" style={{ maxWidth: '760px', margin: '0 auto', padding: '32px 20px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
     <header style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
       <img src="/app-icon.png" width={32} height={32} alt="" />
-      <h1 style={{ fontSize: '20px', flex: 1 }}>{appName}</h1>
+      <h1 style={{ fontSize: '20px', flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>{appName}</h1>
       <button type="button" className="btn-secondary" onClick={onLogout}>Sign out</button>
     </header>
     <p>
       {appName} is not available to your organization at the moment, but you can still save your own messages and files.
-      This sign-in lasts one hour; you can sign in again if you need longer.
+      This sign-in lasts one hour. An export that takes longer waits until you have signed in again.
     </p>
     {error}
     <ExportPanel user={user} appName={appName} />

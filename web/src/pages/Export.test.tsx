@@ -19,14 +19,16 @@ const room = (id: string, name: string) => ({ id, tenant_id: 't', kind: 'channel
 const user = { id: 'u_alice', username: 'alice', display_name: 'Alice', role: 'user', must_change_password: false };
 
 let calls: string[];
+let me: { authenticated: boolean; user?: { id: string } };
 let request: ExportRequest;
 let finish: (r: { problems: number; stopped?: string }) => void;
 beforeEach(() => {
   calls = [];
+  me = { authenticated: true, user };
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const call = `${init?.method ?? 'GET'} ${String(input)}`;
     calls.push(call);
-    if (call === 'GET /api/auth/me') return json({ authenticated: true, user, export_only: true });
+    if (call === 'GET /api/auth/me') return json({ ...me, export_only: true });
     if (call === 'GET /api/settings') return json({ app_name: 'KyMessages', chat_url: '' });
     if (call === 'GET /api/v1/rooms') return json({ rooms: [room('r1', 'General'), room('r2', 'Sales')] });
     if (call === 'POST /api/auth/logout') return json({ status: 'ok' });
@@ -73,6 +75,36 @@ it('stops when it is cancelled or left', async () => {
   await waitFor(() => expect(runExport).toHaveBeenCalledTimes(2));
   view.unmount();
   expect(request.signal.aborted).toBe(true);
+});
+
+it('waits for a new sign-in by the same person, made in another tab, and then goes on', async () => {
+  render(<ExportPanel user={user} appName="KyMessages" />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Export' }));
+  await waitFor(() => expect(runExport).toHaveBeenCalledOnce());
+  let answer: boolean | undefined;
+  void request.onSignedOut().then((a) => { answer = a; });
+  expect((await screen.findByRole('link', { name: 'Sign in again' })).getAttribute('target')).toBe('_blank');
+  const goOn = screen.getByRole('button', { name: 'Go on' });
+  me = { authenticated: false };
+  fireEvent.click(goOn);
+  expect(await screen.findByText(/You are not signed in yet/)).toBeTruthy();
+  me = { authenticated: true, user: { id: 'u_bob' } };
+  fireEvent.click(goOn);
+  expect(await screen.findByText(/another account/)).toBeTruthy();
+  expect(answer).toBeUndefined();
+  me = { authenticated: true, user };
+  fireEvent.click(goOn);
+  await waitFor(() => expect(answer).toBe(true));
+  expect(screen.queryByRole('link', { name: 'Sign in again' })).toBeNull();
+  // The next time the person stops instead, and then cancels while it waits.
+  void request.onSignedOut().then((a) => { answer = a; });
+  fireEvent.click(await screen.findByRole('button', { name: /Stop here/ }));
+  await waitFor(() => expect(answer).toBe(false));
+  answer = undefined;
+  void request.onSignedOut().then((a) => { answer = a; });
+  await screen.findByRole('link', { name: 'Sign in again' });
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+  await waitFor(() => expect(answer).toBe(false));
 });
 
 it('is the whole app for an export-only sign-in: no device, and only what that sign-in may ask', async () => {

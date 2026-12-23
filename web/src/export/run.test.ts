@@ -147,7 +147,7 @@ async function run(over: Partial<ExportRequest> = {}) {
   const parts: { zip: Blob; name: string }[] = [];
   const result = await runExport({
     user: { id: 'u_alice', name: 'Alice' }, appName: 'KyMessages', rooms: world.summaries(), secrets: SECRETS, signal: new AbortController().signal,
-    onProgress: () => undefined, onPart: (zip, name) => parts.push({ zip, name }), ...over,
+    onProgress: () => undefined, onSignedOut: async () => false, onPart: (zip, name) => parts.push({ zip, name }), ...over,
   });
   const files = new Map<string, Uint8Array>();
   for (const p of parts) for (const [k, v] of await unzip(p.zip)) files.set(k, v);
@@ -337,6 +337,69 @@ describe('a server that is busy, away or no longer lets us in', () => {
     expect(world.calls.some((c) => c.path.includes('/r2'))).toBe(false);
   });
 
+  it('names no older messages when the sign-in ends during a file on the last page', async () => {
+    world.room('r1', 'First');
+    world.post('r1', { sender_id: 'bot_1', attachments: [row('p1')] });
+    world.answer = (path) => (path.includes('/attachments/') ? json({ error: 'Unauthorized' }, 401) : undefined);
+    const x = await run({ secrets: undefined });
+    expect(x.result).toEqual({ problems: 1, stopped: expect.stringMatching(/sign-in ended/) });
+    expect(x.room('1-First').room.problems).toEqual([]); // nothing about the room itself
+    expect(x.room('1-First').messages[0].files).toMatchObject([{ problem: 'The export stopped before this file.' }]);
+  });
+
+  it.each([
+    ['an empty page', []],
+    ['the same page again', [{ id: 'r1-m51', seq: 51, sender_id: 'bot_1', sender_name: 'Bot', body: 'x', encoding: 'plain_v1', created_at: 1, room_id: 'r1' }]],
+  ])('names the older messages when the server says there are more and lists %s', async (_, messages) => {
+    world.room('r1', 'First');
+    for (let i = 0; i < 150; i++) world.post('r1', { sender_id: 'bot_1', body: `s${i}` });
+    let asked = 0;
+    world.answer = (path) => (path.includes('/r1/messages?before=51') && asked++ < 5 ? json({ messages, has_more: true }) : undefined);
+    const x = await run({ secrets: undefined });
+    expect(x.result).toEqual({ problems: 1, stopped: undefined });
+    expect(x.room('1-First').room.problems).toEqual([{ what: 'Older messages of this room', reason: 'The server did not list older messages.' }]);
+    expect(asked).toBe(1);
+  });
+
+  it('names the messages of a room whose first page is empty although there are more', async () => {
+    world.room('r1', 'First');
+    world.post('r1', { sender_id: 'bot_1', body: 'x' });
+    world.answer = (path) => (path.includes('/r1/messages') ? json({ messages: [], has_more: true }) : undefined);
+    const x = await run({ secrets: undefined });
+    expect(x.room('1-First').room.problems).toEqual([{ what: 'The messages of this room', reason: 'The server did not list older messages.' }]);
+  });
+
+  it('asks only once when the answer is no', async () => {
+    world.room('r1', 'First');
+    for (let i = 0; i < 6; i++) world.post('r1', { sender_id: 'bot_1', attachments: [row(`p${i}`)] });
+    world.answer = (path) => (path.includes('/attachments/') ? json({ error: 'Unauthorized' }, 401) : undefined);
+    const onSignedOut = vi.fn(async () => false);
+    const x = await run({ secrets: undefined, onSignedOut });
+    expect(onSignedOut).toHaveBeenCalledOnce();
+    expect(x.result.problems).toBe(6);
+  });
+
+  it('hands over nothing when it is cancelled while it waits for a new sign-in', async () => {
+    world.room('r1', 'First');
+    world.post('r1', { sender_id: 'bot_1', body: 'x' });
+    world.answer = (path) => (path.includes('/messages') ? json({ error: 'Unauthorized' }, 401) : undefined);
+    const stop = new AbortController();
+    const onPart = vi.fn();
+    const onSignedOut = async () => { stop.abort(new Error('cancelled')); return false; };
+    await expect(run({ secrets: undefined, signal: stop.signal, onPart, onSignedOut })).rejects.toThrow('cancelled');
+    expect(onPart).not.toHaveBeenCalled();
+  });
+
+  it('does not ask for a new sign-in when this one may not export any more', async () => {
+    world.room('r1', 'First');
+    world.post('r1', { sender_id: 'bot_1', body: 'x' });
+    world.answer = (path) => (path.includes('/messages') ? json({ error: 'x', code: 'org_not_active' }, 403) : undefined);
+    const onSignedOut = vi.fn(async () => true);
+    const x = await run({ secrets: undefined, onSignedOut });
+    expect(onSignedOut).not.toHaveBeenCalled();
+    expect(x.result.stopped).toMatch(/sign-in ended/);
+  });
+
   it('goes on after a room it may no longer read', async () => {
     world.room('r1', 'Left');
     world.room('r2', 'Still here');
@@ -358,4 +421,31 @@ describe('a server that is busy, away or no longer lets us in', () => {
     await expect(run({ secrets: undefined, signal: stop.signal, onPart })).rejects.toThrow('cancelled');
     expect(onPart).not.toHaveBeenCalled();
   });
+});
+
+it('waits for a new sign-in and goes on where it was, asking once for all requests it stopped', async () => {
+  world.room('r1', 'First');
+  for (let i = 0; i < 148; i++) world.post('r1', { sender_id: 'bot_1', body: 'x' });
+  for (const id of ['p1', 'p2']) {
+    world.post('r1', { sender_id: 'bot_1', attachments: [row(id)] });
+    world.files.set(id, new Uint8Array(1));
+  }
+  // It ends twice: with both files under way, and later at a page.
+  const asked: number[] = [];
+  let ended = true;
+  world.answer = (path) => {
+    if (path.includes('before=51') && asked.length === 1) ended = true;
+    return ended && /attachments|messages/.test(path) && !path.includes('before=151') ? json({ error: 'Session expired', code: 'session_expired' }, 401) : undefined;
+  };
+  const onSignedOut = async () => {
+    asked.push(world.calls.length);
+    await new Promise((r) => setTimeout(r, 20));
+    ended = false;
+    return true;
+  };
+  const x = await run({ secrets: undefined, onSignedOut });
+  expect(asked).toHaveLength(2);
+  expect(x.result).toEqual({ problems: 0, stopped: undefined });
+  expect(x.room('1-First').messages).toHaveLength(150);
+  expect(world.calls.filter((c) => c.path.endsWith('/messages'))).toHaveLength(3); // no page is read twice
 });

@@ -58,12 +58,15 @@ test('a fresh browser exports messages and files with the account key, and only 
   const made = await writer.request.post('/api/v1/rooms', { headers: { 'X-CSRF-Token': csrf }, data: { kind: 'channel', name, topic: '', is_private: false, member_ids: [] } });
   expect(made.ok()).toBe(true);
   const { room } = await made.json();
+  // The other projects' browsers of this account are listed already; this one has to be as well.
+  const devices = async () => (await (await writer.request.get('/api/v1/keys/master')).json()).master?.device_list?.device_ids.length ?? 0;
+  const others = await devices();
   await writer.goto(`/#room=${room.id}`);
   const input = writer.getByLabel('Message input');
   await expect(input).toHaveAttribute('placeholder', `Message #${room.name}`);
   const chat = writer.getByRole('region', { name: 'Conversation' });
   // The account key sets encryption up by itself; until then a send is refused.
-  await expect.poll(async () => (await (await writer.request.get('/api/v1/keys/master')).json()).master?.device_list?.device_ids.length ?? 0, { timeout: 20_000 }).toBeGreaterThan(0);
+  await expect.poll(devices, { timeout: 20_000 }).toBeGreaterThan(others);
   await input.fill('written <b>before</b> the export');
   await input.press('Enter');
   await expect(chat.getByText('written <b>before</b> the export')).toBeVisible();
