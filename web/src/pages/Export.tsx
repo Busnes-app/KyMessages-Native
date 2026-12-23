@@ -9,12 +9,12 @@ import { LegalFooter } from '../components/LegalFooter';
 import { LicenseFooter } from '../components/LicenseFooter';
 import type { SessionUser } from '../dto';
 import { roomTitle } from '../export/pages';
-import { runExport, type Progress } from '../export/run';
+import { RoomsJoined, runExport, type Progress } from '../export/run';
 
 type State =
   | { kind: 'idle' }
   | { kind: 'running'; progress?: Progress; signedOut?: (again: boolean) => void; saved?: () => void }
-  | { kind: 'done'; problems: number; stopped?: string };
+  | { kind: 'done'; upTo: Date; problems: number; stopped?: string };
 
 const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`;
 
@@ -27,6 +27,7 @@ export const ExportPanel: React.FC<{ user: SessionUser; appName: string }> = ({ 
   // Only the newest part still has its zip: a large export would fill the memory otherwise.
   const [parts, setParts] = useState<{ zip?: Blob; name: string; size: number }[]>([]);
   const [error, setError] = useState('');
+  const [joined, setJoined] = useState<ChatRoomSummary[]>([]);
   const run = useRef<AbortController | null>(null);
 
   const load = useCallback(async () => {
@@ -53,10 +54,13 @@ export const ExportPanel: React.FC<{ user: SessionUser; appName: string }> = ({ 
   const chosen = rooms?.filter((r) => !left.has(r.id)) ?? [];
 
   const start = async () => {
-    if (!user.id) return;
+    if (!user.id || !rooms) return;
     const mine = new AbortController();
     run.current = mine;
+    // Whatever the run still says once it was cancelled changes nothing here.
+    const show = (next: (s: State) => State) => { if (!mine.signal.aborted) setState(next); };
     setError('');
+    setJoined([]);
     setParts([]);
     setState({ kind: 'running' });
     try {
@@ -64,12 +68,13 @@ export const ExportPanel: React.FC<{ user: SessionUser; appName: string }> = ({ 
         user: { id: user.id, name: user.display_name || user.username },
         appName,
         rooms: chosen,
+        shown: rooms,
         secrets: keyringActive() ? await wrapSecrets() : undefined,
         signal: mine.signal,
-        onProgress: (progress) => { if (run.current === mine) setState((s) => ({ ...s, kind: 'running', progress })); },
+        onProgress: (progress) => show((s) => ({ ...s, kind: 'running', progress })),
         onSignedOut: () => new Promise<boolean>((resolve) => {
           setNotYet('');
-          setState((s) => ({ ...s, kind: 'running', signedOut: (again) => {
+          show((s) => ({ ...s, kind: 'running', signedOut: (again) => {
             setState((now) => ({ ...now, signedOut: undefined }));
             resolve(again);
           } }));
@@ -81,7 +86,7 @@ export const ExportPanel: React.FC<{ user: SessionUser; appName: string }> = ({ 
           if (last) return;
           // A browser may refuse a download without a word, so the person says when it is there.
           return new Promise<void>((resolve) => {
-            setState((s) => ({ ...s, kind: 'running', saved: () => {
+            show((s) => ({ ...s, kind: 'running', saved: () => {
               setParts((p) => p.map(({ name: n, size }) => ({ name: n, size })));
               setState((now) => ({ ...now, saved: undefined }));
               resolve();
@@ -90,10 +95,15 @@ export const ExportPanel: React.FC<{ user: SessionUser; appName: string }> = ({ 
           });
         },
       });
-      setState({ kind: 'done', ...result });
+      show(() => ({ kind: 'done', ...result }));
     } catch (e) {
       if (mine.signal.aborted) return;
       setState({ kind: 'idle' });
+      if (e instanceof RoomsJoined) {
+        setRooms(sortRooms(e.rooms));
+        setJoined(e.joined);
+        return;
+      }
       setError(e instanceof Error ? e.message : 'The export failed');
     }
   };
@@ -135,6 +145,14 @@ export const ExportPanel: React.FC<{ user: SessionUser; appName: string }> = ({ 
         <div className="dr-alert dr-alert-error" role="alert">
           <span>{error}</span>
           {!rooms && <button type="button" className="btn-secondary" onClick={() => void load()}>Try again</button>}
+        </div>
+      )}
+      {joined.length > 0 && (
+        <div className="dr-alert dr-alert-warn" role="alert">
+          <span>
+            Nothing was exported yet. Since this page was opened you joined {joined.map(roomTitle).join(', ')}. The list below is up to
+            date now, and new rooms are selected: change it if you like, then press Export again.
+          </span>
         </div>
       )}
       {rooms?.length === 0 && <p>You are in no rooms, so there is nothing to export.</p>}
@@ -180,7 +198,7 @@ export const ExportPanel: React.FC<{ user: SessionUser; appName: string }> = ({ 
         )}
         {state.kind === 'done' && (
           <p>
-            {state.stopped ?? 'The export is complete.'}
+            {state.stopped ?? 'The export is complete.'} It goes up to {state.upTo.toLocaleString()}: messages sent after that are not included.
             {state.problems > 0 && ` ${plural(state.problems, 'item')} could not be exported: index.html in the ${parts.length > 1 ? 'last part' : 'zip'} lists what and why.`}
             {parts.length > 1 && ` It has ${parts.length} parts: unpack them all and put their contents together in one folder.`}
           </p>

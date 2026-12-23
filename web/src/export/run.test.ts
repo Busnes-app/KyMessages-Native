@@ -9,7 +9,7 @@ import { FakeKeyServer } from '../crypto/fakeKeyServer';
 import { loadCryptoSync } from '../crypto/index';
 import { deleteCryptoStores, openCryptoStore } from '../crypto/store';
 import { loadPQCFrom } from '../pqc/index';
-import { runExport, type ExportRequest } from './run';
+import { RoomsJoined, runExport, type ExportRequest } from './run';
 
 vi.mock('../crypto/index', async (importOriginal) => {
   const real = await importOriginal<typeof import('../crypto/index')>();
@@ -33,7 +33,7 @@ interface Row { id: string; seq: number; sender_id: string; sender_name: string;
 /** The server as one member's browser sees it: rooms, messages, files and the key routes. */
 class World {
   readonly keys = new FakeKeyServer();
-  readonly rooms = new Map<string, { name: string; kind: string; rows: Row[] }>();
+  readonly rooms = new Map<string, { name: string; kind: string; rows: Row[]; last?: number }>();
   readonly files = new Map<string, Uint8Array>();
   readonly calls: { method: string; path: string; query: URLSearchParams; at: number }[] = [];
   readonly engines: CryptoEngine[] = [];
@@ -66,7 +66,7 @@ class World {
   }
 
   summaries(): ChatRoomSummary[] {
-    return [...this.rooms].map(([id, r]) => parseRoomSummary({ id, tenant_id: 't', kind: r.kind, name: r.name, topic: '', is_private: true, last_seq: r.rows.length, created_by: 'u_bob', created_at: 1, role: 'member', last_read_seq: 0, unread_count: 0, notify_mode: 'all' }));
+    return [...this.rooms].map(([id, r]) => parseRoomSummary({ id, tenant_id: 't', kind: r.kind, name: r.name, topic: '', is_private: true, last_seq: r.last ?? r.rows.length, created_by: 'u_bob', created_at: 1, role: 'member', last_read_seq: 0, unread_count: 0, notify_mode: 'all' }));
   }
 
   fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
@@ -76,6 +76,7 @@ class World {
     const held = await this.answer(url.pathname + url.search);
     if (held) return held;
     if (url.pathname.startsWith('/api/v1/keys/')) return httpFake(this.keys, 'u_alice')(input, init);
+    if (url.pathname === '/api/v1/rooms') return json({ rooms: this.summaries().map((r) => ({ ...r, tenant_id: 't' })) });
     if (url.pathname === '/api/v1/users') return json({ users: [{ id: 'u_alice', username: 'alice', display_name: 'Alice' }, { id: 'u_bob', username: 'bob', display_name: 'Bob' }] });
     const file = /^\/api\/v1\/attachments\/(.+)$/.exec(url.pathname);
     if (file) {
@@ -144,9 +145,10 @@ async function backedUp(sessions: number): Promise<void> {
 }
 
 async function run(over: Partial<ExportRequest> = {}) {
+  const rooms = over.rooms ?? world.summaries();
   const parts: { zip: Blob; name: string }[] = [];
   const result = await runExport({
-    user: { id: 'u_alice', name: 'Alice' }, appName: 'KyMessages', rooms: world.summaries(), secrets: SECRETS, signal: new AbortController().signal,
+    user: { id: 'u_alice', name: 'Alice' }, appName: 'KyMessages', rooms, shown: rooms, secrets: SECRETS, signal: new AbortController().signal,
     onProgress: () => undefined, onSignedOut: async () => false, onPart: (zip, name) => { parts.push({ zip, name }); }, ...over,
   });
   const files = new Map<string, Uint8Array>();
@@ -173,7 +175,7 @@ describe('export from a browser that holds nothing', () => {
     await backedUp(2);
 
     const x = await run();
-    expect(x.result).toEqual({ problems: 0, stopped: undefined });
+    expect(x.result).toEqual({ upTo: expect.any(Date), problems: 0, stopped: undefined });
     expect(x.parts.map((p) => p.name)).toEqual([expect.stringMatching(/^kymessages-export-\d{4}-\d\d-\d\d-\d{4}\.zip$/)]);
     expect(x.room('1-General').messages.map((m: { text: string }) => m.text)).toEqual(['hello <b>Alice</b>', 'my answer', 'a file']);
     expect(x.room('1-General').messages[1]).toMatchObject({ id: mine.id, sender: 'Alice', encrypted: true, reply_to_id: 'r1-m1', reactions: [{ emoji: '👍', user_ids: ['u_bob'] }] });
@@ -258,6 +260,105 @@ it('keeps a deleted message as deleted, without looking for its files', async ()
   expect(world.calls.some((c) => c.path.includes('/attachments/'))).toBe(false);
 });
 
+it('takes the rooms as they are when it starts, not as they were when the list was shown', async () => {
+  world.room('r1', 'General');
+  world.room('r2', 'Left since');
+  world.post('r1', { sender_id: 'bot_1', body: 'old' });
+  const rooms = world.summaries();
+  world.post('r1', { sender_id: 'bot_1', body: 'sent since' });
+  world.rooms.delete('r2');
+  const before = Date.now();
+  const x = await run({ secrets: undefined, rooms });
+  expect(x.room('1-General').messages.map((m: { text: string }) => m.text)).toEqual(['old', 'sent since']);
+  expect(x.text('index.html')).toContain('This room is no longer available to you.');
+  // The index names the time the rooms were read.
+  expect(x.result.upTo.getTime()).toBeGreaterThanOrEqual(before);
+  expect(x.text('index.html')).toContain(`It goes up to <time datetime="${x.result.upTo.toISOString()}">`);
+
+  // A room joined since is neither added nor left out: nothing starts.
+  const shown = world.summaries();
+  world.room('r3', 'Joined since');
+  world.calls.length = 0;
+  const onPart = vi.fn();
+  const refused = await run({ secrets: undefined, rooms: shown, onPart }).catch((e: unknown) => e);
+  expect(refused).toBeInstanceOf(RoomsJoined);
+  expect((refused as RoomsJoined).joined.map((r) => r.name)).toEqual(['Joined since']);
+  expect((refused as RoomsJoined).rooms.map((r) => r.id)).toEqual(['r1', 'r3']);
+  expect(world.calls.map((c) => c.path)).toEqual(['/api/v1/rooms']);
+  expect(onPart).not.toHaveBeenCalled();
+});
+
+describe('a long room', () => {
+  const body = 'x'.repeat(200);
+  const link = (page: string, to: string) => new RegExp(`href="${to}"`).test(page);
+
+  it('is written in ranges that are handed over as parts, linked from the index on', async () => {
+    world.room('r1', 'Long');
+    // A reply in the same range, one to an earlier range, and one to a message that is missing.
+    const replies: Record<number, string> = { 45: 'r1-m44', 41: 'r1-m12', 25: 'r1-m12', 30: 'r1-m3' };
+    for (let i = 1; i <= 45; i++) world.post('r1', { sender_id: 'bot_1', sender_name: `Bot ${i}`, body: `${i} ${body}`, ...(replies[i] ? { reply_to_id: replies[i] } : {}) });
+    world.post('r1', { sender_id: 'bot_1', attachments: [row('none')] });
+    world.rooms.get('r1')!.rows.splice(2, 1); // number 3 does not arrive
+    world.rooms.get('r1')!.last = 46;
+    const x = await run({ secrets: undefined, rangeSize: 10, partBytes: 12_000 });
+    expect(x.parts.length).toBeGreaterThan(3);
+    for (const p of x.parts) expect(p.zip.size).toBeLessThan(14_000);
+    const dir = 'rooms/1-Long';
+    const ranges = ['1-10', '11-20', '21-30', '31-40', '41-50'];
+    expect([...x.files.keys()].filter((f) => f.startsWith(dir)).sort()).toEqual([...ranges.flatMap((r) => [`${dir}/messages-${r}.html`, `${dir}/messages-${r}.json`]), `${dir}/messages.html`, `${dir}/messages.json`].sort());
+
+    // Every message once, in order, by the names messages.json lists.
+    const about = x.room('1-Long');
+    expect(about.message_files.map((f: { file: string }) => f.file)).toEqual(ranges.map((r) => `messages-${r}.json`));
+    const all = about.message_files.flatMap((f: { file: string }) => JSON.parse(x.text(`${dir}/${f.file}`)).messages) as { seq: number; text: string }[];
+    expect(all.map((m) => m.seq)).toEqual(Array.from({ length: 46 }, (_, i) => i + 1).filter((n) => n !== 3));
+    expect(about.room.problems).toEqual([{ what: 'Message number 3', reason: 'The server did not send them.' }]);
+
+    // Pages: from the index to the room, to each range, and from range to range.
+    const page = (r: string) => x.text(`${dir}/messages-${r}.html`);
+    expect(link(x.text('index.html'), 'rooms/1-Long/messages.html')).toBe(true);
+    ranges.forEach((r, i) => {
+      expect(link(x.text(`${dir}/messages.html`), `messages-${r}.html`)).toBe(true);
+      expect(link(page(r), 'messages.html')).toBe(true);
+      expect(/Older messages/.test(page(r))).toBe(i > 0);
+      expect(/Newer messages/.test(page(r))).toBe(i < 4);
+      if (i > 0) expect(link(page(r), `messages-${ranges[i - 1]}.html`)).toBe(true);
+      if (i < 4) expect(link(page(r), `messages-${ranges[i + 1]}.html`)).toBe(true);
+    });
+    expect(page('1-10')).toContain('Message number 3: The server did not send them.');
+    // The index leads a problem to the page of its message.
+    expect(link(x.text('index.html'), 'rooms/1-Long/messages-41-50.html#m-r1-m46')).toBe(true);
+
+    // Replies: in the same page at once, to another page by way of the room's own page.
+    expect(link(page('41-50'), '#m-r1-m44')).toBe(true);
+    for (const r of ['41-50', '21-30']) expect(link(page(r), 'messages.html#m-r1-m12')).toBe(true);
+    const own = x.text(`${dir}/messages.html`);
+    expect(own).toMatch(/<p id="m-r1-m12"><a href="messages-11-20\.html#m-r1-m12">Message by Bot 12/);
+    expect(page('11-20')).toContain('<article id="m-r1-m12">');
+    expect(own).toContain('<span id="m-r1-m3"></span>Some messages here are replies to messages that are not in this export.');
+    // Nothing leads nowhere: every link of every page opens a file, and the place it names is in it.
+    for (const [file, bytes] of x.files) {
+      if (!file.endsWith('.html')) continue;
+      for (const [, to] of new TextDecoder().decode(bytes).matchAll(/href="([^"]+)"/g)) {
+        const url = new URL(to, `http://x/${file}`);
+        const target = decodeURIComponent(url.pathname.slice(1));
+        expect(x.files.has(target), `${file} -> ${to}`).toBe(true);
+        if (url.hash) expect(x.text(target), `${file} -> ${to}`).toContain(`id="${decodeURIComponent(url.hash.slice(1))}"`);
+      }
+    }
+  });
+
+  it('has no link to pages that were never written when the export stops', async () => {
+    world.room('r1', 'Long');
+    for (let i = 1; i <= 250; i++) world.post('r1', { sender_id: 'bot_1', body: `${i}` });
+    world.answer = (path) => (path.includes('before=51') ? json({ error: 'Unauthorized' }, 401) : undefined);
+    const x = await run({ secrets: undefined, rangeSize: 100 });
+    expect(x.room('1-Long').message_files.map((f: { from_seq: number }) => f.from_seq)).toEqual([51, 101, 201]);
+    expect(x.text('rooms/1-Long/messages-1-100.html')).not.toContain('Older messages');
+    expect(x.text('rooms/1-Long/messages.html')).toContain('Older messages of this room: The export stopped before them.');
+  });
+});
+
 it('hands over one part at a time, and goes on once it was taken', async () => {
   world.room('r1', 'General');
   for (let i = 1; i <= 6; i++) {
@@ -335,7 +436,7 @@ describe('a server that is busy, away or no longer lets us in', () => {
     world.answer = (path) => (path.includes('/messages') && refused++ < 2 ? json({ error: 'Too many' }, 429) : undefined);
     const x = await run({ secrets: undefined });
     expect(waits).toEqual([2_000, 5_000]);
-    expect(x.result).toEqual({ problems: 0, stopped: undefined });
+    expect(x.result).toEqual({ upTo: expect.any(Date), problems: 0, stopped: undefined });
     expect(x.room('1-General').messages).toHaveLength(1);
   });
 
@@ -347,7 +448,7 @@ describe('a server that is busy, away or no longer lets us in', () => {
     for (let i = 0; i < 150; i++) world.post('r2', { sender_id: 'bot_1', body: `s${i}` });
     world.answer = (path) => (path.includes('/r2/messages?before=51') ? json({ error: 'Unauthorized' }, 401) : undefined);
     const x = await run({ secrets: undefined });
-    expect(x.result).toEqual({ problems: 2, stopped: expect.stringMatching(/sign-in ended/) });
+    expect(x.result).toEqual({ upTo: expect.any(Date), problems: 2, stopped: expect.stringMatching(/sign-in ended/) });
     expect(x.room('1-First').messages).toHaveLength(1);
     expect(x.room('2-Second').messages).toHaveLength(100);
     expect(x.room('2-Second').room.problems).toEqual([{ what: 'Older messages of this room', reason: 'The export stopped before them.' }]);
@@ -374,7 +475,7 @@ describe('a server that is busy, away or no longer lets us in', () => {
     world.post('r1', { sender_id: 'bot_1', attachments: [row('p1')] });
     world.answer = (path) => (path.includes('/attachments/') ? json({ error: 'Unauthorized' }, 401) : undefined);
     const x = await run({ secrets: undefined });
-    expect(x.result).toEqual({ problems: 1, stopped: expect.stringMatching(/sign-in ended/) });
+    expect(x.result).toEqual({ upTo: expect.any(Date), problems: 1, stopped: expect.stringMatching(/sign-in ended/) });
     expect(x.room('1-First').room.problems).toEqual([]); // nothing about the room itself
     expect(x.room('1-First').messages[0].files).toMatchObject([{ problem: 'The export stopped before this file.' }]);
   });
@@ -388,7 +489,7 @@ describe('a server that is busy, away or no longer lets us in', () => {
     let asked = 0;
     world.answer = (path) => (path.includes('/r1/messages?before=51') && asked++ < 5 ? json({ messages, has_more: true }) : undefined);
     const x = await run({ secrets: undefined });
-    expect(x.result).toEqual({ problems: 1, stopped: undefined });
+    expect(x.result).toEqual({ upTo: expect.any(Date), problems: 1, stopped: undefined });
     expect(x.room('1-First').room.problems).toEqual([{ what: 'Older messages of this room', reason }]);
     expect(asked).toBe(1);
   });
@@ -480,7 +581,7 @@ describe('a server that is busy, away or no longer lets us in', () => {
     world.post('r2', { sender_id: 'bot_1', body: 'kept' });
     world.answer = (path) => (path.includes('/rooms/r1') ? json({ error: 'Room not found' }, 404) : undefined);
     const x = await run({ secrets: undefined });
-    expect(x.result).toEqual({ problems: 1, stopped: undefined });
+    expect(x.result).toEqual({ upTo: expect.any(Date), problems: 1, stopped: undefined });
     expect(x.text('index.html')).toContain('This room is no longer available to you.');
     expect(x.room('2-Still here').messages).toHaveLength(1);
   });
@@ -491,8 +592,11 @@ describe('a server that is busy, away or no longer lets us in', () => {
     const stop = new AbortController();
     world.answer = (path) => { if (path.includes('/messages')) stop.abort(new Error('cancelled')); return undefined; };
     const onPart = vi.fn();
-    await expect(run({ secrets: undefined, signal: stop.signal, onPart })).rejects.toThrow('cancelled');
+    const onProgress = vi.fn();
+    await expect(run({ secrets: undefined, signal: stop.signal, onPart, onProgress })).rejects.toThrow('cancelled');
     expect(onPart).not.toHaveBeenCalled();
+    // The page that arrived meanwhile is not read on.
+    expect(onProgress.mock.calls.every(([p]) => p.messages === 0)).toBe(true);
   });
 });
 
@@ -518,7 +622,7 @@ it('waits for a new sign-in and goes on where it was, asking once for all reques
   };
   const x = await run({ secrets: undefined, onSignedOut });
   expect(asked).toHaveLength(2);
-  expect(x.result).toEqual({ problems: 0, stopped: undefined });
+  expect(x.result).toEqual({ upTo: expect.any(Date), problems: 0, stopped: undefined });
   expect(x.room('1-First').messages).toHaveLength(150);
   expect(world.calls.filter((c) => c.path.endsWith('/messages'))).toHaveLength(3); // no page is read twice
 });

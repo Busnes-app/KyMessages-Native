@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { App } from '../App';
 import { ExportPanel } from './Export';
-import type { ExportRequest } from '../export/run';
+import { parseRoomSummary } from '../chat/types';
+import { RoomsJoined, type ExportRequest } from '../export/run';
 
 const started = vi.hoisted(() => ({ device: vi.fn(), retire: vi.fn(), abandon: vi.fn(async () => undefined) }));
 vi.mock('../chat/e2ee', async () => ({
@@ -12,7 +13,7 @@ vi.mock('../chat/e2ee', async () => ({
   abandonDevice: started.abandon,
 }));
 const runExport = vi.hoisted(() => vi.fn());
-vi.mock('../export/run', () => ({ runExport }));
+vi.mock('../export/run', async (importOriginal) => ({ ...await importOriginal<typeof import('../export/run')>(), runExport }));
 
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { 'Content-Type': 'application/json' } });
 const room = (id: string, name: string) => ({ id, tenant_id: 't', kind: 'channel', name, topic: '', is_private: true, last_seq: 1, created_by: 'u', created_at: 1, role: 'member', last_read_seq: 0, unread_count: 0, notify_mode: 'all' });
@@ -21,7 +22,7 @@ const user = { id: 'u_alice', username: 'alice', display_name: 'Alice', role: 'u
 let calls: string[];
 let me: { authenticated: boolean; user?: { id: string } };
 let request: ExportRequest;
-let finish: (r: { problems: number; stopped?: string }) => void;
+let finish: (r: { upTo: Date; problems: number; stopped?: string }) => void;
 beforeEach(() => {
   calls = [];
   me = { authenticated: true, user };
@@ -53,6 +54,7 @@ it('exports the chosen rooms, saves each part and says what is missing', async (
   fireEvent.click(screen.getByRole('button', { name: 'Export' }));
   await waitFor(() => expect(runExport).toHaveBeenCalledOnce());
   expect(request.rooms.map((r) => r.id)).toEqual(['r1']);
+  expect(request.shown.map((r) => r.id).sort()).toEqual(['r1', 'r2']);
   expect(request.user).toEqual({ id: 'u_alice', name: 'Alice' });
   // The first part stays until the person says that it was saved, and the export waits for that.
   let goesOn = false;
@@ -69,11 +71,48 @@ it('exports the chosen rooms, saves each part and says what is missing', async (
   expect(request.onPart(new Blob(['b']), 'x-part-2.zip', true)).toBeUndefined();
   request.onProgress({ room: 'General', done: 0, rooms: 1, messages: 3, files: 1 });
   expect(await screen.findByText(/0 of 1 room done: 3 messages, 1 file. Reading General/)).toBeTruthy();
-  finish({ problems: 2 });
-  expect(await screen.findByText(/The export is complete. 2 items could not be exported: index.html in the last part lists what and why. It has 2 parts/)).toBeTruthy();
+  const upTo = new Date(2026, 0, 2, 3, 4);
+  finish({ upTo, problems: 2 });
+  expect(await screen.findByText((t) => t.includes(`It goes up to ${upTo.toLocaleString()}: messages sent after that are not included.`))).toBeTruthy();
+  expect(screen.getByText(/2 items could not be exported: index.html in the last part lists what and why. It has 2 parts/)).toBeTruthy();
   expect(names).toEqual(['x-part-1.zip', 'x-part-1.zip', 'x-part-2.zip']);
   fireEvent.click(within(screen.getByText(/x-part-2.zip/)).getByRole('button', { name: 'Save again' }));
   expect(saved).toHaveBeenCalledTimes(4);
+});
+
+it('starts nothing when a room was joined since the list was shown, and shows it first', async () => {
+  render(<ExportPanel user={user} appName="KyMessages" />);
+  fireEvent.click(await screen.findByLabelText('Sales'));
+  const now = [room('r1', 'General'), room('r2', 'Sales'), room('r3', 'Brand new')].map(parseRoomSummary);
+  runExport.mockRejectedValueOnce(new RoomsJoined(now, now.slice(2)));
+  fireEvent.click(screen.getByRole('button', { name: 'Export' }));
+  expect((await screen.findByRole('alert')).textContent).toContain('you joined Brand new');
+  // It can be chosen or not; what was chosen before stays.
+  expect((screen.getByLabelText('Brand new') as HTMLInputElement).checked).toBe(true);
+  expect((screen.getByLabelText('Sales') as HTMLInputElement).checked).toBe(false);
+  fireEvent.click(screen.getByRole('button', { name: 'Export' }));
+  await waitFor(() => expect(runExport).toHaveBeenCalledTimes(2));
+  expect(request.rooms.map((r) => r.id).sort()).toEqual(['r1', 'r3']);
+  expect(request.shown).toHaveLength(3);
+  expect(screen.queryByText(/you joined/)).toBeNull();
+});
+
+it('stays idle whatever a cancelled export still says', async () => {
+  render(<ExportPanel user={user} appName="KyMessages" />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Export' }));
+  await waitFor(() => expect(runExport).toHaveBeenCalledOnce());
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+  await act(async () => {
+    request.onProgress({ room: 'General', done: 0, rooms: 1, messages: 3, files: 1 });
+    finish({ upTo: new Date(), problems: 0 });
+  });
+  expect(screen.getByRole('button', { name: 'Export' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull();
+  expect(screen.getByRole('status').textContent).toBe('');
+  // Leaving the page asks nothing.
+  const leave = new Event('beforeunload', { cancelable: true });
+  window.dispatchEvent(leave);
+  expect(leave.defaultPrevented).toBe(false);
 });
 
 it('stops when it is cancelled or left', async () => {

@@ -101,7 +101,7 @@ test('a fresh browser exports messages and files with the account key, and only 
   await reader.screenshot({ path: testInfo.outputPath('waiting.png'), fullPage: true });
   await reader.getByRole('button', { name: 'Go on' }).click();
   const download = await saving;
-  await expect(reader.getByText('The export is complete.', { exact: true })).toBeVisible();
+  await expect(reader.getByText(/^The export is complete\. It goes up to /)).toBeVisible();
   await reader.screenshot({ path: testInfo.outputPath('export.png'), fullPage: true });
   expect(download.suggestedFilename()).toMatch(/-export-[\d-]+\.zip$/);
 

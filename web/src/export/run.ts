@@ -1,7 +1,7 @@
 // Exports the signed-in user's rooms: messages and files are read page by page, opened in this
 // browser and handed over as zip files. It only reads: no device is made and the server gets
 // nothing. Whatever cannot be read is named in the export, never left out silently.
-import { ChatRequestError, fetchDirectoryUsers, fetchRoomDetail, fetchSealedMessages } from '../chat/client';
+import { ChatRequestError, fetchDirectoryUsers, fetchRoomDetail, fetchRooms, fetchSealedMessages } from '../chat/client';
 import { KeyServerError, KeyServerUnavailable, openHistory, openMessage } from '../chat/e2ee';
 import { DownloadFailed, limiter, openPlain, openSealed } from '../chat/files';
 import type { ChatMessage, ChatRoomSummary } from '../chat/types';
@@ -16,6 +16,8 @@ import { crc32, ZipWriter } from './zip';
 const PART_BYTES = 200 << 20;
 const PART_FILES = 60_000;
 const PAGE = 100;
+/** The messages of one file of a room; a longer room is several. */
+const RANGE = 1_000;
 /** At most four pages a second and two files at once, so an export leaves the server room for others. */
 const PAGE_GAP_MS = 250;
 const FILES_AT_ONCE = 2;
@@ -40,7 +42,9 @@ export interface Progress { room: string; done: number; rooms: number; messages:
 export interface ExportRequest {
   user: { id: string; name: string };
   appName: string;
+  /** The rooms chosen from the ones that were shown. */
   rooms: ChatRoomSummary[];
+  shown: ChatRoomSummary[];
   /** The secrets from the account's key, which open the key backup. */
   secrets?: KeyringWrapSecrets;
   signal: AbortSignal;
@@ -50,6 +54,14 @@ export interface ExportRequest {
   /** Takes each finished zip. The export goes on once it answers, and keeps nothing of a part it handed over. */
   onPart: (zip: Blob, name: string, last: boolean) => Promise<void> | void;
   partBytes?: number;
+  rangeSize?: number;
+}
+
+/** Nothing was started: the user is in rooms now that were not shown when they chose. */
+export class RoomsJoined extends Error {
+  constructor(readonly rooms: ChatRoomSummary[], readonly joined: ChatRoomSummary[]) {
+    super('You joined rooms since this list was loaded.');
+  }
 }
 
 const two = (n: number) => String(n).padStart(2, '0');
@@ -63,11 +75,9 @@ function diskName(name: string): string {
   return short.join('').replace(/[. ]+$/, '_');
 }
 
-/** Runs the export; answers how much is missing and, when it had to stop early, why. */
-export async function runExport(req: ExportRequest): Promise<{ problems: number; stopped?: string }> {
-  const { signal, rooms, partBytes = PART_BYTES } = req;
-  const at = new Date();
-  const base = `${diskName(req.appName).replace(/\s+/g, '-').toLowerCase()}-export-${at.getFullYear()}-${two(at.getMonth() + 1)}-${two(at.getDate())}-${two(at.getHours())}${two(at.getMinutes())}`;
+/** Runs the export; answers up to when it goes, how much is missing and, when it had to stop early, why. */
+export async function runExport(req: ExportRequest): Promise<{ upTo: Date; problems: number; stopped?: string }> {
+  const { signal, partBytes = PART_BYTES, rangeSize = RANGE } = req;
 
   // --- Asking the server ---
 
@@ -106,6 +116,19 @@ export async function runExport(req: ExportRequest): Promise<{ problems: number;
     nextPage = Math.max(nextPage, Date.now() + PAGE_GAP_MS); // a late start moves the next one too
     return ask();
   });
+
+  // --- What to export: the rooms as they stand now, not as they were when the list was shown ---
+
+  let at = new Date();
+  const now = await patient(() => {
+    at = new Date();
+    return fetchRooms();
+  });
+  const joined = now.filter((n) => !req.shown.some((s) => s.id === n.id));
+  if (joined.length > 0) throw new RoomsJoined(now, joined);
+  // A chosen room that is gone stays in, and is listed as no longer available.
+  const rooms = req.rooms.map((r) => now.find((n) => n.id === r.id) ?? r);
+  const base = `${diskName(req.appName).replace(/\s+/g, '-').toLowerCase()}-export-${at.getFullYear()}-${two(at.getMonth() + 1)}-${two(at.getDate())}-${two(at.getHours())}${two(at.getMinutes())}`;
 
   // --- The zip files ---
 
@@ -178,7 +201,7 @@ export async function runExport(req: ExportRequest): Promise<{ problems: number;
   // message keeps its number, so every number below `before` has to arrive: what does not is a problem
   // of the room, whatever the server says about having more.
   const readRoom = async (r: RoomExport, dir: string): Promise<void> => {
-    const out = new RoomWriter(dir, names);
+    const out = new RoomWriter(r, dir, names, add, rangeSize);
     r.dir = dir;
     const missing = (from: number, to: number) => {
       const p = { what: from === to ? `Message number ${from}` : `Messages number ${from} to ${to}`, reason: 'The server did not send them.' };
@@ -193,33 +216,28 @@ export async function runExport(req: ExportRequest): Promise<{ problems: number;
       while (before > 1) {
         if (stopped) throw stopped;
         const page = await paced(() => fetchSealedMessages(r.room.id, { before, limit: PAGE, primary: true, signal }));
-        const [oldest, newest] = [page.messages[0], page.messages.at(-1)];
+        const newest = page.messages.at(-1);
         if (page.messages.some((m, i) => m.room_id !== r.room.id || m.seq < 1 || (i > 0 && m.seq <= page.messages[i - 1].seq)) || (newest && newest.seq >= before)) {
           throw new Error('The server sent other messages than the ones asked for.');
         }
-        if (page.has_more && !oldest) throw new Error('The server did not list older messages.');
+        if (page.has_more && !newest) throw new Error('The server did not list older messages.');
         const read = await Promise.all(page.messages.map((m) => readMessage(dir, m)));
-        // Newest first, as the whole room is read: each run without a gap is written at once.
-        let end = read.length;
-        for (let i = read.length - 1; i >= 0; i--) {
-          const next = i + 1 < read.length ? read[i + 1].msg.seq : before;
-          if (read[i].msg.seq === next - 1) continue;
-          out.add(read.slice(i + 1, end));
-          missing(read[i].msg.seq + 1, next - 1);
-          end = i + 1;
+        signal.throwIfAborted();
+        for (const e of read.reverse()) {
+          if (e.msg.seq < before - 1) missing(e.msg.seq + 1, before - 1);
+          note(r, e, await out.add(e));
+          before = e.msg.seq;
+          r.messages++;
+          total.messages++;
         }
-        out.add(read.slice(0, end));
-        for (const e of read) note(r, e);
-        r.messages += read.length;
-        total.messages += read.length;
         report(roomTitle(r.room));
-        before = oldest?.seq ?? before;
         if (!page.has_more) {
           if (before > 1) missing(1, before - 1);
           before = 1;
         }
       }
     } catch (e) {
+      signal.throwIfAborted();
       if (e instanceof Stopped) stopped = e;
       r.problems.push({
         what: r.messages > 0 ? 'Older messages of this room' : 'The messages of this room',
@@ -227,15 +245,13 @@ export async function runExport(req: ExportRequest): Promise<{ problems: number;
       });
     }
     r.problems.sort((a, b) => (a.at ?? 0) - (b.at ?? 0)); // the room itself, then its messages, oldest first
-    const { html, json } = out.finish(r);
+    await out.finish();
     r.detail = undefined; // written; the index needs only the counts and the problems
-    await add(`${dir}/messages.html`, html);
-    await add(`${dir}/messages.json`, json);
   };
 
   /** Counts a message's files, and lists what could not be read of it. */
-  const note = (r: RoomExport, e: Entry) => {
-    const about = { id: e.msg.id, at: e.msg.created_at, sender: senderName(e.msg) };
+  const note = (r: RoomExport, e: Entry, page: string) => {
+    const about = { id: e.msg.id, page, at: e.msg.created_at, sender: senderName(e.msg) };
     if (e.problem) r.problems.push({ ...about, what: 'Message', reason: e.problem });
     for (const f of e.files) {
       if (f.problem) r.problems.push({ ...about, what: `File: ${f.name}`, reason: f.problem });
@@ -261,5 +277,5 @@ export async function runExport(req: ExportRequest): Promise<{ problems: number;
   await add('index.html', index(parts + 1));
   await closePart(true);
   report('');
-  return { problems: results.reduce((n, r) => n + r.problems.length, 0), stopped: (stopped as Stopped | undefined)?.message };
+  return { upTo: at, problems: results.reduce((n, r) => n + r.problems.length, 0), stopped: (stopped as Stopped | undefined)?.message };
 }
