@@ -73,6 +73,8 @@ function statusLabel(status: WsStatus): string {
       return 'Offline';
     case 'unavailable':
       return 'Unavailable';
+    case 'org_not_active':
+      return 'Organization not active';
   }
 }
 

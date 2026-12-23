@@ -342,10 +342,11 @@ describe('Native Chat page', () => {
       await screen.findByRole('heading', { name: 'Welcome to #general' });
       fireEvent.click(screen.getByRole('button', { name: 'Audio call' }));
       await waitFor(() => expect(start).toHaveBeenCalled());
-      expect(onUnavailableChange).not.toHaveBeenCalledWith(true);
+      expect(onUnavailableChange).not.toHaveBeenCalledWith('unavailable');
+      expect(onUnavailableChange).not.toHaveBeenCalledWith('org_not_active');
 
       act(() => FakeWebSocket.instances[0].close(1013, 'unavailable')); // the close alone carries it
-      await waitFor(() => expect(onUnavailableChange).toHaveBeenLastCalledWith(true));
+      await waitFor(() => expect(onUnavailableChange).toHaveBeenLastCalledWith('unavailable'));
       expect(await screen.findByText('The call ended because the service is temporarily unavailable.')).toBeTruthy();
       expect(dispose).toHaveBeenCalled();
       expect(onAuthRevoked).not.toHaveBeenCalled(); // the reconnect: App.unavailable.test.tsx
