@@ -387,8 +387,9 @@ func TestSingleModeLogoutBeforeTheAppIsTurnedOff(t *testing.T) {
 	// A first sign-in already under way when the logout comes is refused as well.
 	login := httptest.NewRecorder()
 	f.srv.ServeHTTP(login, httptest.NewRequest(http.MethodGet, "/api/sso/kyidentity/login", nil))
+	issued := time.Now().Unix() // the token is older than the logout, however slow the steps are
 	logout("sub-first", nil)
-	if w := idp.completeSignIn(f.srv, login, map[string]any{"sub": "sub-first"}); sessionCookie(w) != nil {
+	if w := idp.completeSignIn(f.srv, login, map[string]any{"sub": "sub-first", "iat": issued}); sessionCookie(w) != nil {
 		t.Errorf("first sign-in started before the logout = %d, want no session", w.Code)
 	}
 }
@@ -452,8 +453,10 @@ func TestLogoutBeforeThePersonIsPausedExpiresTheSession(t *testing.T) {
 	// A first sign-in already under way when the logout comes is refused as well.
 	login := httptest.NewRecorder()
 	e.srv.ServeHTTP(login, httptest.NewRequest(http.MethodGet, "/api/sso/kyidentity/login", nil))
+	issued := time.Now().Unix() // the token is older than the logout, however slow the steps are
 	logout("first sign-in", "sub-first", nil, http.StatusOK)
-	if w := e.idp.completeSignIn(e.srv, login, map[string]any{"sub": "sub-first", "org_id": suspendOrg}); sessionCookie(w) != nil {
+	directoryUpdate(t, e.srv, "/api/sso/kyidentity/sync", testMultiTenantHMAC, "sub-first", "first", suspendOrg, "user", true, "", 1)
+	if w := e.idp.completeSignIn(e.srv, login, map[string]any{"sub": "sub-first", "org_id": suspendOrg, "iat": issued}); sessionCookie(w) != nil {
 		t.Errorf("first sign-in started before the logout = %d, want no session", w.Code)
 	}
 }
