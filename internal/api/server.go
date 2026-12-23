@@ -74,8 +74,9 @@ type Server struct {
 	sessions         *auth.SessionManager
 	pairing          *devices.PairingService
 	kyidentity       *sso.KyIdentityClient
-	orgStatus        joinedRead    // KyIdentity's org list, read for logouts (refreshOrgStatus)
-	logoutVerifies   chan struct{} // slots for verifyLogout
+	orgStatus        joinedRead     // KyIdentity's org list, read for logouts (refreshOrgStatus)
+	logoutVerifies   chan struct{}  // slots for verifyLogout
+	logoutFails      attemptLimiter // invalid logout tokens by address, never shared (verifyLogout)
 	directoryChanged func()
 	pauseUser        func(ctx context.Context, userID string) error // ends calls and sockets of a new store.UserPaused
 	scim             *scim.Server
