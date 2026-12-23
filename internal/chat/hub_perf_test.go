@@ -2,6 +2,7 @@ package chat
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/Busnes-app/ky_server_base/internal/store"
@@ -731,6 +732,123 @@ func TestHubKeepsSocketsWhenTheRoomLookupIsNotAnswered(t *testing.T) {
 				t.Fatalf("past the time limit: frame %s, error %v, want close 1013", frame, err)
 			}
 		})
+	}
+}
+
+// While no room check is answered, a socket still lists a room its person was removed from. It
+// gets nothing of that room and puts nothing into it: the database is asked first, and without
+// an answer the socket closes. checked says whether the socket's rooms were ever confirmed.
+func TestRemovedPersonGetsNothingWhileTheRoomCheckIsNotAnswered(t *testing.T) {
+	t.Parallel()
+	events := map[string]Event{
+		"message":       {Type: EventMessageNew, RoomID: "rm_secret", Seq: 2},
+		"edit":          {Type: EventMessageEdit, RoomID: "rm_secret", Seq: 2},
+		"deletion":      {Type: EventMessageDelete, RoomID: "rm_secret", Seq: 2},
+		"reaction":      {Type: EventReactionSet, RoomID: "rm_secret", Seq: 2},
+		"typing":        {Type: EventTyping, RoomID: "rm_secret"},
+		"room update":   {Type: EventRoomUpdated, RoomID: "rm_secret"},
+		"new member":    {Type: EventRoomMember, RoomID: "rm_secret", Data: MustMarshalData(RoomMemberDelta{UserID: "carol", Action: "added"})},
+		"call state":    {Type: EventCallState, RoomID: "rm_secret"},
+		"call signal":   {Type: EventCallSignal, RoomID: "rm_secret", UserID: "alice"},
+		"call transfer": {Type: EventCallMigrate, RoomID: "rm_secret", UserID: "alice"},
+		"own typing":    {},
+	}
+	for name, ev := range events {
+		for _, checked := range []bool{true, false} {
+			for _, answers := range []bool{true, false} {
+				for _, gen := range []int64{2, 0} { // 0: the sender could not read the room's generation
+					t.Run(fmt.Sprintf("%s/checked=%v/answers=%v/gen=%d", name, checked, answers, gen), func(t *testing.T) {
+						t.Parallel()
+						hub := NewHub(NewMemoryBus())
+						defer hub.Close()
+						hub.resyncInterval, hub.pingInterval = time.Hour, time.Hour
+						var roomsAnswer, removed atomic.Bool
+						roomsAnswer.Store(checked)
+						hub.SetRoomGenSource(func(context.Context, string, string) (map[string]int64, error) {
+							if !roomsAnswer.Load() {
+								return nil, context.DeadlineExceeded
+							}
+							return map[string]int64{"rm_secret": 1, "rm_other": 1}, nil
+						})
+						hub.SetRoomGenLookup(func(_ context.Context, room string) (int64, error) {
+							if room == "rm_secret" && gen == 0 {
+								return 0, context.DeadlineExceeded
+							}
+							return 1 + min(gen, 1), nil
+						})
+						hub.SetRoomMemberVerifier(func(_ context.Context, _, room string, users []string) (int64, map[string]bool, error) {
+							if room == "rm_secret" && !answers {
+								return 0, nil, context.DeadlineExceeded
+							}
+							in := map[string]bool{}
+							for _, u := range users {
+								in[u] = room == "rm_other" || u != "alice" || !removed.Load()
+							}
+							return 2, in, nil
+						})
+						srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+							if conn, err := websocket.Accept(w, r, nil); err == nil {
+								u := r.URL.Query().Get("u")
+								hub.ServeConn(r.Context(), conn, "org", u, "sess_"+u, []string{"rm_secret", "rm_other"})
+							}
+						}))
+						defer srv.Close()
+						dial := func(user string) *websocket.Conn {
+							c := dialTestWS(t, "ws"+strings.TrimPrefix(srv.URL, "http")+"?u="+user)
+							if ev := readEvent(t, c); ev.Type != EventHello {
+								t.Fatalf("first frame = %+v, want hello", ev)
+							}
+							pingPong(t, c) // its check at connect is over
+							return c
+						}
+						alice, bob := dial("alice"), dial("bob")
+
+						removed.Store(true) // the notice about it is lost
+						roomsAnswer.Store(false)
+						hub.resyncAll(context.Background())
+
+						watch := alice
+						if name == "own typing" {
+							watch = bob // nobody in the room may see it
+							if err := alice.Write(context.Background(), websocket.MessageText, []byte(`{"t":"typing","room":"rm_secret","active":true}`)); err != nil {
+								t.Fatal(err)
+							}
+							pingPong(t, alice)
+						} else {
+							sent := ev
+							sent.MembershipGen = gen
+							hub.Dispatch(sent)
+						}
+						waitAsyncDrained(t, hub)
+						hub.Dispatch(Event{Type: EventRoomUpdated, RoomID: "rm_other", MembershipGen: 2})
+						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+						defer cancel()
+						_, frame, err := watch.Read(ctx)
+						if err != nil {
+							if websocket.CloseStatus(err) == -1 || watch == bob {
+								t.Fatalf("read: %v, want the other room's event or a close by the server", err)
+							}
+							return
+						}
+						var got Event
+						if err := json.Unmarshal(frame, &got); err != nil || got.RoomID != "rm_other" {
+							t.Fatalf("after the removal: %s, want nothing of that room", frame)
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+// pingPong returns once the server has handled everything conn sent before.
+func pingPong(t *testing.T, conn *websocket.Conn) {
+	t.Helper()
+	if err := conn.Write(context.Background(), websocket.MessageText, []byte(`{"t":"ping"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if ev := readEvent(t, conn); ev.Type != EventPong {
+		t.Fatalf("got %+v, want pong", ev)
 	}
 }
 
