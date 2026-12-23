@@ -52,7 +52,7 @@ func TestLowerPoolCeilingIsStoredDuringAnUpload(t *testing.T) {
 	}
 	set := func(what string, grants ...PoolGrant) {
 		t.Helper()
-		if busy, err := c.SetPoolGrants(ctx, grants); err != nil || len(busy) > 0 {
+		if _, busy, err := c.SetPoolGrants(ctx, grants); err != nil || len(busy) > 0 {
 			t.Fatalf("%s: busy %v, %v", what, busy, err)
 		}
 	}
@@ -100,7 +100,7 @@ func TestLowerPoolCeilingIsStoredDuringAnUpload(t *testing.T) {
 
 	seq, otherSeq := number(org), number(other)
 	locked := hold(`SELECT 1 FROM tenants WHERE id = $1 FOR UPDATE`)
-	if busy, err := c.SetPoolGrants(ctx, []PoolGrant{grant(org, seq, 80), grant(other, otherSeq, 80)}); err != nil || !slices.Equal(busy, []string{org}) {
+	if _, busy, err := c.SetPoolGrants(ctx, []PoolGrant{grant(org, seq, 80), grant(other, otherSeq, 80)}); err != nil || !slices.Equal(busy, []string{org}) {
 		t.Fatalf("row locked: busy %v, %v; want only the locked org", busy, err)
 	}
 	want("row locked", org, 90)
