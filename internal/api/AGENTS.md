@@ -34,7 +34,9 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   `session_expired`. A browser still gets `auth.revoked` (`TestHubExpiredSessionClosesAnAppWithoutAuthRevoked`).
 - `POST /api/sso/kyidentity/logout` is public and CSRF-exempt: its credential is the verified
   logout_token form field (64 KiB maximum, exactly one). Refused tokens/replays return 400;
-  unavailable storage returns 503. Accepted logout publishes session-specific WS revocations
+  unavailable storage returns 503. Only invalid tokens count against the client address (60 a minute,
+  8 checked at a time; `verifyLogout`), never a valid one: KyIdentity sends very many at once from one address
+  (`TestLogoutLimitCountsInvalidTokensOnly`). Accepted logout publishes session-specific WS revocations
   across pods. In multi mode a logout with `ky_reason: "org_not_active"` (KyIdentity ended the
   sign-ins because of the org, not the person) revokes nothing. The subject must belong to the token's org (400 otherwise, as
   for a sign-out); an unknown one is answered 200 and reads nothing (`SSOLogoutAccount`). `refreshOrgStatus` applies

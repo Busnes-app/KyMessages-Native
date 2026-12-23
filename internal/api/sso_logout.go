@@ -27,15 +27,42 @@ func (s *Server) refreshOrgStatus(ctx context.Context, orgID string) error {
 	return s.orgStatus.do(ctx, orgStatusReadTimeout, func(ctx context.Context) error { return s.SyncTenancy(ctx, false) })
 }
 
+// A client that sent logoutFailLimit invalid tokens within logoutFailWindow waits for the rest of
+// it. logoutVerifySlots tokens are checked at a time, so invalid ones that arrive together cannot
+// all pass before the first count.
+const (
+	logoutFailLimit   = 60
+	logoutFailWindow  = time.Minute
+	logoutVerifySlots = 8
+)
+
+var errLogoutLimited = errors.New("too many invalid logout tokens")
+
+// verifyLogout checks a delivery's token. Only invalid ones count against the client, as with
+// passwords: KyIdentity sends one logout per session, very many at once when an org is suspended,
+// and gives up on a delivery refused too often.
+func (s *Server) verifyLogout(ctx context.Context, key, token string) (*sso.LogoutClaims, error) {
+	select {
+	case s.logoutVerifies <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer func() { <-s.logoutVerifies }()
+	if s.clientAttempts.blocked(key, logoutFailLimit) {
+		return nil, errLogoutLimited
+	}
+	claims, err := s.kyidentity.VerifyLogout(ctx, token)
+	if err != nil {
+		s.clientAttempts.allow(key, logoutFailLimit, logoutFailWindow)
+	}
+	return claims, err
+}
+
 // The token is this public route's only credential. All state changes are transactional.
 func (s *Server) handleKyIdentityLogout(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if !s.config.SSO.Enabled {
 		s.writeError(w, 404, "Unknown API endpoint")
-		return
-	}
-	if !s.allowClientAttempt("sso-logout", r, 60, time.Minute) {
-		s.writeError(w, 429, "Try again later")
 		return
 	}
 	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
@@ -48,7 +75,11 @@ func (s *Server) handleKyIdentityLogout(w http.ResponseWriter, r *http.Request) 
 		s.writeError(w, 400, "Expected one logout token")
 		return
 	}
-	claims, err := s.kyidentity.VerifyLogout(r.Context(), r.PostForm.Get("logout_token"))
+	claims, err := s.verifyLogout(r.Context(), "sso-logout:"+s.clientKey(r), r.PostForm.Get("logout_token"))
+	if errors.Is(err, errLogoutLimited) {
+		s.writeError(w, 429, "Try again later")
+		return
+	}
 	if err != nil {
 		s.writeError(w, 400, "Invalid logout token")
 		return
