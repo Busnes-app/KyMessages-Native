@@ -107,8 +107,8 @@ import { BotDevices } from '../components/chat/BotDevices';
 import { searchIndexFor } from '../chat/searchIndex';
 import { callCrypto, changedMembers, checkRoomIdentities, dropUnsent, encryptionReadyFor, keyGeneration, keysArrivedFor, listUnsent, onEncryptionPending, onRoomKeys, openMessages, readUnsent, receiveRoomKeys, refuseUnsent, retryable, roomMemberLeft, saveUnsent, startE2EE } from '../chat/e2ee';
 import { holdPage, releasePage } from '../chat/leaveGuard';
-import { canResend, isFresh, lockFreeSend, lockSend, refused } from '../chat/unsentSends';
-import type { UnsentMessage } from '../crypto/unsent';
+import { canResend, isFresh, limitSend, lockSend, refused } from '../chat/unsentSends';
+import { AddedSince, type UnsentMessage } from '../crypto/unsent';
 import { CallAudioLayer, CallStage } from '../components/chat/CallStage';
 import { HybridCallController, type HybridCallSnapshot } from '../rtc/hybridCall';
 import { framesSupported, UNSUPPORTED_BROWSER } from '../rtc/callE2EE';
@@ -1674,16 +1674,23 @@ export const Chat: React.FC<ChatProps> = ({
     });
   };
 
+  const memberName = (id: string) => {
+    const u = directory.find((d) => d.id === id);
+    return u?.display_name || u?.username || 'a member';
+  };
+
   const deliver = async (m: UnsentMessage, row: ChatMessage) => {
     const { key, room_id: roomId } = m;
     try {
-      const confirmed = await sendMessage({
+      const confirmed = await limitSend((signal) => sendMessage({
         roomId,
         body: m.body,
         replyToId: m.reply_to_id,
         files: m.files,
         idempotencyKey: key,
-      });
+        unsent: m,
+        signal,
+      }));
       // Only the message sealing this send's key confirms it; any other answer leaves it failed.
       if (!confirmsSend(row, confirmed)) {
         const error = 'The server did not confirm this message.';
@@ -1709,8 +1716,11 @@ export const Chat: React.FC<ChatProps> = ({
         ),
       );
       noteReadCursorSynced(roomId, confirmed.seq);
+      await dropUnsent(key).catch(() => undefined); // before a tab waiting for the lock looks
     } catch (e) {
-      const error = e instanceof Error ? e.message : 'Send failed';
+      const error = e instanceof AddedSince
+        ? `Since you wrote this, ${memberName(e.userId)} was added to this conversation. Check who is in it before you send this.`
+        : e instanceof Error ? e.message : 'Send failed';
       failSend(m, error);
       // Refused is an answer: after a reload it waits for Retry. Anything else (the page going
       // away included) leaves the message as it was kept.
@@ -1755,22 +1765,29 @@ export const Chat: React.FC<ChatProps> = ({
     if (room.closed_at) return 'This conversation is closed.';
     if (m.error) return m.error;
     if (!isFresh(m.sent_at) || !canResend()) return 'The page was closed before it was sent.';
+    // Whether anyone was added since is judged as it is encrypted (UnsentMessages.meantFor).
+    if (!m.members) return 'The page was closed before it was encrypted. Check who is in this conversation before you send this.';
     try {
       const changed = await changedMembers(m.room_id);
       if (changed.length === 0) return undefined;
-      const u = directory.find((d) => d.id === changed[0]);
-      return `The encryption identity of ${u?.display_name || u?.username || 'a member'} changed. Check it before you send this.`;
+      return `The encryption identity of ${memberName(changed[0])} changed. Check it before you send this.`;
     } catch (e) {
       return e instanceof Error ? e.message : 'Send failed';
     }
   };
 
   // Messages this browser kept because an earlier page never saw them confirmed.
-  const restoredFor = useRef<string | undefined>(undefined);
+  const restoredFor = useRef<string | undefined>(undefined); // set while they are being read, too
+  const [restoreFailed, setRestoreFailed] = useState(false);
   useEffect(() => {
     const me = currentUser?.id;
-    if (!me || loading || !e2eeReady || restoredFor.current === me) return;
+    if (!me || loading || !e2eeReady || restoreFailed || restoredFor.current === me) return;
     restoredFor.current = me;
+    const unread = () => { // they stay kept; the person can have them read again
+      if (restoredFor.current !== me) return;
+      restoredFor.current = undefined;
+      setRestoreFailed(true);
+    };
     void (async () => {
       const kept = await listUnsent();
       const inRooms = kept.filter((m) => roomsRef.current.some((r) => r.id === m.room_id) && !openSendsRef.current.has(m.key));
@@ -1788,20 +1805,27 @@ export const Chat: React.FC<ChatProps> = ({
           continue;
         }
         const earlier = before;
-        before = lockFreeSend(me, m.key, async () => {
-          // Another tab may have finished it since the list was read.
-          if (!(await readUnsent(m.key))) return;
-          openSendsRef.current.add(m.key);
-          const row = showUnsent(m, { kind: 'sending', idempotencyKey: m.key });
+        before = lockSend(me, m.key, async () => {
+          // Another tab may have finished it since the list was read, or been refused.
+          const now = await readUnsent(m.key);
+          if (!now) return;
+          openSendsRef.current.add(now.key);
+          const row = showUnsent(now, { kind: 'sending', idempotencyKey: now.key });
           await earlier; // in the order they were written
-          const blocked = await resendBlocked(m);
-          if (blocked) failSend(m, blocked);
-          else if (row) await deliver(m, row);
-        }).catch(() => undefined);
+          const blocked = await resendBlocked(now);
+          if (blocked) failSend(now, blocked);
+          else if (row) await deliver(now, row);
+        }).catch(unread);
       }
-    })().catch(() => undefined); // they stay kept for the next start
-  }, [currentUser?.id, loading, e2eeReady]);
+    })().catch(unread);
+  }, [currentUser?.id, loading, e2eeReady, restoreFailed]);
 
+  const restoreNotice = restoreFailed && (
+              <div className="chat-banner chat-banner-error" role="alert">
+                <span>This browser could not check for messages that were still being sent. They are kept.</span>
+                <button type="button" onClick={() => setRestoreFailed(false)}>Try again</button>
+              </div>
+  );
   const strandedNotices = strandedSends.map((m) => (
               <div key={m.key} className="chat-banner chat-banner-error" role="alert">
                 <span>
@@ -2539,6 +2563,7 @@ export const Chat: React.FC<ChatProps> = ({
                 nameOf={(id) => directory.find((u) => u.id === id)?.display_name || directory.find((u) => u.id === id)?.username || 'A member'}
               />
             )}
+            {restoreNotice}
             {strandedNotices}
             {bannerError && (
               <div className="chat-banner chat-banner-error" role="alert">
@@ -3030,6 +3055,7 @@ export const Chat: React.FC<ChatProps> = ({
               </div>
             </header>
 
+            {restoreNotice}
             {strandedNotices}
             {bannerError && (
               <div className="chat-banner chat-banner-error" role="alert">

@@ -18,7 +18,7 @@ import { Identity, Rollback, validBotList, type BotDeviceList, type TrustedMaste
 import { pqc, type BotDevice, type CallKeyRef, type Hybrid, type RoomKeyRef } from '../pqc/index';
 import { backupCoverKey, backupQueueKey, IdentityMoved, inboundKey, isObj, isStr, isTransient, parseJSON, seenKey, Transient, type InboundRecord } from './records';
 import type { CryptoStore } from './store';
-import { UnsentMessages } from './unsent';
+import { UnsentMessages, type UnsentMessage } from './unsent';
 
 export { Conflict } from './records';
 
@@ -1197,7 +1197,7 @@ export class CryptoEngine {
    * Encrypts a room message into an e2ee_room_v1 envelope (a JSON string), sharing or rotating
    * the room's Megolm session first as needed.
    */
-  encrypt(roomId: string, inner: Omit<RoomInner, 'room_id'>): Promise<string> {
+  encrypt(roomId: string, inner: Omit<RoomInner, 'room_id'>, unsent?: UnsentMessage): Promise<string> {
     return this.locked(async () => {
       try {
         // An unverified device trusts no one, so its message would reach no one, silently: it is
@@ -1208,6 +1208,8 @@ export class CryptoEngine {
         if (!(await this.identity.isVerified())) throw new NotVerified();
         // devicesInRoom refuses (NotVerified) unless this device is trusted by the send's own query.
         const { members, devices } = await this.devicesInRoom(roomId, { trusted: false });
+        // Judged by the very members the keys go to below, so nobody can join in between.
+        if (unsent) await this.unsent.meantFor(unsent, members);
         const outKey = `out:${roomId}`;
         let out = await this.store.get<OutboundRecord>(outKey);
         let session = out ? GroupSession.fromPickle(out.pickle, this.key) : undefined;

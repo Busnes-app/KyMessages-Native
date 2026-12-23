@@ -21,12 +21,21 @@ export interface UnsentMessage {
   files: FileDescriptor[];
   /** When Send was pressed, by this browser's clock. */
   sent_at: number;
+  /** The room's members when it was first encrypted: who it is for. Absent until then. */
+  members?: string[];
   /** Why the server or this device refused it. Such a message waits for the person's Retry. */
   error?: string;
 }
 
 // `error` is no message content and stays readable, so it can be set without opening the rest.
 interface UnsentRecord { iv: Uint8Array; ct: ArrayBuffer; error?: string }
+
+/** A message would reach someone who was not in the room when it was first encrypted. */
+export class AddedSince extends Error {
+  constructor(readonly userId: string) {
+    super('Someone was added to this conversation after you wrote this. Check who is in it before you send this.');
+  }
+}
 
 export class UnsentMessages {
   private wrap?: Promise<CryptoKey>;
@@ -37,10 +46,21 @@ export class UnsentMessages {
   async save(m: UnsentMessage): Promise<void> {
     const kept = await this.store.list<UnsentRecord>(PREFIX);
     if (kept.length >= MAX_UNSENT && !kept.some(([k]) => k === PREFIX + m.key)) throw new Error('Too many unsent messages');
-    const { key, error, ...content } = m;
-    const iv = crypto.getRandomValues(new Uint8Array(12));
-    const ct = await crypto.subtle.encrypt(this.params(key, iv), await this.wrapKey(), new TextEncoder().encode(JSON.stringify(content)));
-    await this.store.write([[PREFIX + key, { iv, ct, ...(error === undefined ? {} : { error }) } satisfies UnsentRecord]]);
+    await this.store.write([[PREFIX + m.key, await this.seal(m)]]);
+  }
+
+  /**
+   * Called with the members m is about to be encrypted for. The first attempt records them, if m
+   * is kept; a later one is refused (AddedSince) when anyone else is among them.
+   */
+  async meantFor(m: UnsentMessage, members: string[]): Promise<void> {
+    if (m.members) {
+      const added = members.find((id) => !m.members!.includes(id));
+      if (added !== undefined) throw new AddedSince(added);
+      return;
+    }
+    // Not recorded, it waits for the person after a reload; this attempt can go on.
+    await this.seal({ ...m, members }).then((r) => this.store.update<UnsentRecord>(PREFIX + m.key, (old) => (old ? r : old))).catch(() => undefined);
   }
 
   /** Records why a kept message was refused; nothing when it is no longer kept. */
@@ -64,10 +84,17 @@ export class UnsentMessages {
     return all.filter((m) => m !== undefined).sort((a, b) => a.sent_at - b.sent_at);
   }
 
+  private async seal({ key, error, ...content }: UnsentMessage): Promise<UnsentRecord> {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = await crypto.subtle.encrypt(this.params(key, iv), await this.wrapKey(), new TextEncoder().encode(JSON.stringify(content)));
+    return { iv, ct, ...(error === undefined ? {} : { error }) };
+  }
+
   private async open(key: string, r: UnsentRecord): Promise<UnsentMessage | undefined> {
     try {
       const c: unknown = JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt(this.params(key, r.iv), await this.wrapKey(), r.ct)));
       if (!isObj(c) || !isStr(c.room_id) || !isStr(c.body) || typeof c.sent_at !== 'number' || !Array.isArray(c.files)) return undefined;
+      if (c.members !== undefined && !(Array.isArray(c.members) && c.members.every((id) => isStr(id)))) return undefined;
       return { ...(c as Omit<UnsentMessage, 'key' | 'error'>), key, ...(r.error === undefined ? {} : { error: r.error }) };
     } catch {
       return undefined; // not this device's to read

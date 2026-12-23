@@ -1,7 +1,7 @@
 import 'fake-indexeddb/auto';
 import { afterEach, describe, expect, it } from 'vitest';
 import { deleteCryptoStores, openCryptoStore, type CryptoStore } from './store';
-import { MAX_UNSENT, UnsentMessages, type UnsentMessage } from './unsent';
+import { AddedSince, MAX_UNSENT, UnsentMessages, type UnsentMessage } from './unsent';
 
 afterEach(() => deleteCryptoStores());
 
@@ -30,6 +30,23 @@ describe('messages kept until their send is confirmed', () => {
     await reopened.drop('k1');
     expect(await reopened.get('k1')).toBeUndefined();
     again.close();
+  });
+
+  it('remember who they were first encrypted for, and go to no one else', async () => {
+    const [store, unsent] = await open('u-a');
+    await unsent.save(message('k1'));
+    await unsent.meantFor(message('k1'), ['u-a', 'u-b']);
+    const kept = (await unsent.get('k1'))!;
+    expect(kept).toEqual({ ...message('k1'), members: ['u-a', 'u-b'] });
+    expect(JSON.stringify(Object.keys((await store.get<object>('unsent:k1'))!))).toBe('["iv","ct"]'); // sealed too
+    await unsent.meantFor(kept, ['u-a', 'u-b']);
+    await unsent.meantFor(kept, ['u-a']); // someone left
+    await expect(unsent.meantFor(kept, ['u-a', 'u-b', 'u-c'])).rejects.toEqual(new AddedSince('u-c'));
+    expect((await unsent.get('k1'))!.members).toEqual(['u-a', 'u-b']);
+    await unsent.meantFor(message('gone'), ['u-a']); // dismissed meanwhile: not kept again
+    expect(await unsent.get('gone')).toBeUndefined();
+    store.close();
+    await unsent.meantFor(message('k1'), ['u-a']); // the attempt goes on when it can't be recorded
   });
 
   it('belong to one account and one send', async () => {

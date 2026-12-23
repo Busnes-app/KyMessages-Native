@@ -1796,4 +1796,30 @@ describe('Round 9: correlated reset holds, direct restart, live verdicts & hygie
     await acceptIdentity('u_bob', before, after);
     expect(await changedMembers('r1')).toEqual([]);
   });
+
+  it('refuses a kept message a new member would read, by the members it encrypts for', async () => {
+    const server = new FakeKeyServer();
+    serveUser(server, { current: 'u_alice' }, {});
+    await startE2EE('u_alice');
+    await (await prepareIdentity()).commit();
+    const bob = await CryptoEngine.open('u_bob', server.as('u_bob'), await openCryptoStore('u_bob_unsent'));
+    await (await bob.prepareIdentity()).commit();
+    server.join('r1', 'u_alice');
+    const m = { key: 'k1', room_id: 'r1', room_name: 'r', body: 'secret', files: [], sent_at: 1 };
+    await saveUnsent(m);
+    await sealRoomMessage('r1', { type: 'text', body: 'secret' }, m);
+    const [kept] = await listUnsent();
+    expect(kept.members).toEqual(['u_alice']);
+
+    server.join('r1', 'u_bob');
+    const sent = server.sent.length;
+    const reads = vi.mocked(fetch).mock.calls.length;
+    await expect(sealRoomMessage('r1', { type: 'text', body: 'secret' }, kept)).rejects.toMatchObject({ userId: 'u_bob' });
+    expect(server.sent.length).toBe(sent); // bob got no key
+    const roomReads = vi.mocked(fetch).mock.calls.slice(reads).filter(([u]) => String(u).endsWith('/api/v1/rooms/r1'));
+    expect(roomReads).toHaveLength(1); // judged by the one list the keys would go to
+    await sealRoomMessage('r1', { type: 'text', body: 'secret' }, m); // a new Send, or Retry
+    expect(server.sent.length).toBeGreaterThan(sent);
+    bob.close();
+  });
 });

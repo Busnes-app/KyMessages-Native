@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, waitFor, within } from '@testing-library/react';
 import { Chat } from './Chat';
 import { fakeEnvelope, fakeUnsent, resetFakeE2EE } from '../chat/e2eeFake';
+import { SEND_LIMIT_MS } from '../chat/unsentSends';
 import type { UnsentMessage } from '../crypto/unsent';
 
 vi.mock('../chat/e2ee', () => import('../chat/e2eeFake'));
@@ -27,13 +28,9 @@ function fakeLocks() {
   const held = new Map<string, Promise<unknown>>();
   return {
     held,
-    request: async (name: string, a: unknown, b?: unknown) => {
-      const fn = (b ?? a) as (lock: object | null) => Promise<unknown>;
-      if (held.has(name)) {
-        if (b && (a as { ifAvailable?: boolean }).ifAvailable) return fn(null);
-        await held.get(name);
-      }
-      const run = fn({});
+    request: async (name: string, fn: () => Promise<unknown>) => {
+      while (held.has(name)) await held.get(name)!.catch(() => undefined);
+      const run = fn();
       held.set(name, run);
       try { return await run; } finally { if (held.get(name) === run) held.delete(name); }
     },
@@ -118,10 +115,18 @@ const say = (page: Awaited<ReturnType<typeof open>>, text: string) => {
   fireEvent.click(page.in.getByRole('button', { name: 'Send message' }));
 };
 const keep = (m: Partial<UnsentMessage> = {}) => {
-  const full: UnsentMessage = { key: 'msg_key_0001', room_id: 'rm_gen', room_name: 'general', body: 'hello', files: [], sent_at: Date.now() - 1000, ...m };
+  const full: UnsentMessage = { key: 'msg_key_0001', room_id: 'rm_gen', room_name: 'general', body: 'hello', files: [], sent_at: Date.now() - 1000, members: ['u_alice'], ...m };
   fakeUnsent.kept.set(full.key, full);
 };
 const settle = () => act(() => new Promise((r) => setTimeout(r, 60)));
+/** Holds back the time limit of every send; the answer runs it out for those begun so far. */
+const holdLimits = () => {
+  const limits: (() => void)[] = [];
+  const real = globalThis.setTimeout;
+  vi.spyOn(globalThis, 'setTimeout').mockImplementation(((f: () => void, ms?: number, ...a: unknown[]) =>
+    (ms === SEND_LIMIT_MS ? limits.push(f) : real(f, ms, ...a))) as typeof setTimeout);
+  return () => act(async () => limits.splice(0).forEach((f) => f()));
+};
 const asksToStay = () => {
   const e = new Event('beforeunload', { cancelable: true });
   window.dispatchEvent(e);
@@ -193,6 +198,70 @@ describe('a message still sending when the page is reloaded', () => {
     expect(tabs.flatMap((t) => t.in.queryAllByText(/Failed to send/))).toEqual([]);
   });
 
+  it('goes to another tab when an attempt never ends, with the same ID', async () => {
+    const runOut = holdLimits();
+    keep();
+    answer = never;
+    const tabs = await Promise.all([open(), open()]);
+    await waitFor(() => expect(posts).toEqual(['msg_key_0001']));
+    answer = accept;
+    await runOut();
+    await waitFor(() => expect(posts).toEqual(['msg_key_0001', 'msg_key_0001']));
+    await waitFor(() => expect(fakeUnsent.kept.size).toBe(0));
+    expect(stored).toHaveLength(1);
+    // Uncertain, not refused: the first tab says so and offers Retry.
+    expect(tabs.flatMap((t) => t.in.queryAllByText(/did not answer in time/))).toHaveLength(1);
+  });
+
+  it('sends nothing any more once its time is up while it is being encrypted', async () => {
+    const runOut = holdLimits();
+    let sealed = () => undefined as void;
+    fakeUnsent.sealing = new Promise((r) => { sealed = r; });
+    const page = await open();
+    say(page, 'hello');
+    await settle();
+    await runOut();
+    await page.in.findByText(/did not answer in time/);
+    await act(async () => sealed());
+    await settle();
+    expect(posts).toEqual([]);
+    expect([...fakeUnsent.kept.values()].map((m) => m.error)).toEqual([undefined]);
+  });
+
+  it('is looked for again when the browser could not read what it kept', async () => {
+    keep();
+    fakeUnsent.failReads = 1;
+    const page = await open();
+    const again = await page.in.findByRole('button', { name: 'Try again' });
+    await settle();
+    expect(posts).toEqual([]);
+    expect(fakeUnsent.lists).toBe(1); // it does not try on its own
+    fakeUnsent.failReads = 1;
+    fireEvent.click(again);
+    await waitFor(() => expect(fakeUnsent.lists).toBe(2));
+    fireEvent.click(await page.in.findByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(fakeUnsent.kept.size).toBe(0));
+    await settle();
+    expect(posts).toEqual(['msg_key_0001']);
+    expect(fakeUnsent.lists).toBe(3);
+    expect(page.in.queryByRole('button', { name: 'Try again' })).toBeNull();
+  });
+
+  it('is looked for again when only its own copy could not be read', async () => {
+    keep();
+    const request = locks.request;
+    let failed = false;
+    locks.request = async (...a: Parameters<typeof request>) => {
+      if (!failed) fakeUnsent.failReads = 1;
+      failed = true;
+      return request(...a);
+    };
+    const page = await open();
+    fireEvent.click(await page.in.findByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(fakeUnsent.kept.size).toBe(0));
+    expect(posts).toEqual(['msg_key_0001']);
+  });
+
   it('is not sent by a tab that read the list before another one finished it', async () => {
     keep();
     const request = locks.request;
@@ -245,6 +314,38 @@ describe('a kept message waits for the person', () => {
     await open();
     await waitFor(() => expect(fakeUnsent.kept.size).toBe(0));
     expect(new Set(posts).size).toBe(1);
+  });
+
+  it('when someone was added since it was first encrypted, until Retry', async () => {
+    answer = never;
+    const first = await open();
+    say(first, 'hello');
+    await waitFor(() => expect(posts).toHaveLength(1));
+    leave(first);
+    stored = []; // it never arrived
+    posts = [];
+    answer = accept;
+    fakeUnsent.members = ['u_alice', 'u_bob'];
+    leave(await waits(/Bob was added to this conversation/));
+    const page = await waits(/Bob was added to this conversation/); // still, after another reload
+    fireEvent.click(page.in.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(fakeUnsent.kept.size).toBe(0));
+    expect(posts).toHaveLength(1);
+  });
+
+  it('when nothing says who it was for', async () => {
+    keep({ members: undefined });
+    await waits(/closed before it was encrypted/);
+  });
+
+  it('when another tab was refused after this one read the list', async () => {
+    keep();
+    const request = locks.request;
+    locks.request = async (...a: Parameters<typeof request>) => {
+      keep({ error: 'You cannot post here' });
+      return request(...a);
+    };
+    await waits(/You cannot post here/);
   });
 
   it("when a member's identity changed", async () => {

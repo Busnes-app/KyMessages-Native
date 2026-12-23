@@ -934,8 +934,8 @@ export const MAX_MESSAGE_BYTES = 16 << 10;
 // envelope's fields stays under the server's 48 KiB envelope limit (maxEnvelopeLen).
 export const MAX_INNER_BYTES = 32 << 10;
 
-/** Encrypts a room message into an e2ee_room_v1 envelope. */
-export async function sealRoomMessage(roomId: string, inner: Omit<RoomInner, 'room_id'>): Promise<string> {
+/** Encrypts a room message into an e2ee_room_v1 envelope; unsent is the kept copy of the send it is for. */
+export async function sealRoomMessage(roomId: string, inner: Omit<RoomInner, 'room_id'>, unsent?: UnsentMessage): Promise<string> {
   const bytes = (s: string) => new TextEncoder().encode(s).length;
   // The server takes envelopes up to 48 KiB. JSON escaping can grow text sixfold (control
   // characters), so the sealed JSON is bounded too, before a ratchet index is spent on it.
@@ -945,7 +945,7 @@ export async function sealRoomMessage(roomId: string, inner: Omit<RoomInner, 'ro
       ? 'Too much to send in one message: send fewer files, shorter file names or less text.'
       : 'Message is too long (16 KiB at most)');
   }
-  return withEngine((e) => e.encrypt(roomId, inner));
+  return withEngine((e) => e.encrypt(roomId, inner, unsent));
 }
 
 /**

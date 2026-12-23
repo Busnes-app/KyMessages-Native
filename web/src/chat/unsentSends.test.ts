@@ -1,7 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { StorageUnavailable } from '../crypto/records';
 import { ChatRequestError } from './client';
-import { isFresh, RESEND_MS, refused } from './unsentSends';
+import { isFresh, limitSend, RESEND_MS, refused, SEND_LIMIT_MS } from './unsentSends';
+
+afterEach(() => vi.useRealTimers());
 
 describe('sending again after a reload', () => {
   it('counts five minutes from Send, and a clock that went back as old', () => {
@@ -17,5 +19,18 @@ describe('sending again after a reload', () => {
     for (const e of [new ChatRequestError(429, 'x'), new ChatRequestError(503, 'x'), new TypeError('Failed to fetch'), new DOMException('', 'AbortError'), new StorageUnavailable('x')]) {
       expect(refused(e)).toBe(false);
     }
+  });
+
+  it('gives an attempt two minutes, then stops it and calls it uncertain', async () => {
+    vi.useFakeTimers();
+    expect(await limitSend(async () => 'sent')).toBe('sent');
+    expect(vi.getTimerCount()).toBe(0);
+    let signal: AbortSignal | undefined;
+    const attempt = limitSend((s) => new Promise<never>(() => { signal = s; })).catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(SEND_LIMIT_MS - 1);
+    expect(signal!.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(signal!.aborted).toBe(true);
+    expect(refused(await attempt)).toBe(false);
   });
 });
