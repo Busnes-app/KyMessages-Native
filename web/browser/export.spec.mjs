@@ -93,7 +93,13 @@ test('a fresh browser exports messages and files with the account key, and only 
   await reader.getByLabel(room.name, { exact: true }).check();
   expect(await reader.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
   const saving = reader.waitForEvent('download');
+  // The sign-in ends while the messages are read; the export waits for a new one and goes on.
+  await reader.route('**/api/v1/rooms/*/messages*', (route) => route.fulfill({ status: 401, json: { error: 'Session expired', code: 'session_expired' } }), { times: 1 });
   await reader.getByRole('button', { name: 'Export', exact: true }).click();
+  await expect(reader.getByRole('link', { name: 'Sign in again' })).toBeVisible();
+  expect(await reader.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+  await reader.screenshot({ path: testInfo.outputPath('waiting.png'), fullPage: true });
+  await reader.getByRole('button', { name: 'Go on' }).click();
   const download = await saving;
   await expect(reader.getByText('The export is complete.', { exact: true })).toBeVisible();
   await reader.screenshot({ path: testInfo.outputPath('export.png'), fullPage: true });

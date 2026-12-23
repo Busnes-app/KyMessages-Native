@@ -88,9 +88,7 @@ export async function runExport(req: ExportRequest): Promise<{ problems: number;
             if (again) renewing = undefined;
             return again;
           });
-          const again = await renewing;
-          signal.throwIfAborted();
-          if (again) continue;
+          if (await renewing) continue;
         }
         if (status === 401 || status === 403) throw new Stopped(SIGNED_OUT);
         if (!busy(status)) throw e;
@@ -105,6 +103,7 @@ export async function runExport(req: ExportRequest): Promise<{ problems: number;
     const wait = nextPage - Date.now();
     nextPage = Math.max(nextPage, Date.now()) + PAGE_GAP_MS;
     if (wait > 0) await sleep(wait, signal);
+    nextPage = Math.max(nextPage, Date.now() + PAGE_GAP_MS); // a late start moves the next one too
     return ask();
   });
 
