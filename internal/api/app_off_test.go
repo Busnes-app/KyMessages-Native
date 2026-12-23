@@ -221,7 +221,7 @@ func TestInactiveUpdateForAnotherReasonRevokes(t *testing.T) {
 }
 
 // Single mode has no org status, so the person's status is the only sign of an app that is off.
-// The logout KyIdentity sends with it revokes nothing, and a role that is only missing while the
+// The logout KyIdentity sends after it changes nothing, and a role that is only missing while the
 // app is off is no role change. A role that really changed still ends the sessions.
 func TestAppTurnedOffInSingleMode(t *testing.T) {
 	t.Parallel()
@@ -251,12 +251,12 @@ func TestAppTurnedOffInSingleMode(t *testing.T) {
 	}
 	expect("signed in", "200")
 
+	directoryUpdate(t, srv, "/api/sso/kyidentity/sync", testMultiTenantHMAC, "sub-admin", "sub-admin", "", "", false, "org_not_active", 2)
+	expect("app off", "403 org_not_active")
 	if w := idp.logout(srv, idp.logoutToken(t, map[string]any{"sub": "sub-admin", "org_id": nil, "sid": nil, "ky_reason": "org_not_active"}, nil)); w.Code != http.StatusOK {
 		t.Fatalf("logout = %d %s", w.Code, w.Body.String())
 	}
-	expect("logout caused by the org", "200")
-	directoryUpdate(t, srv, "/api/sso/kyidentity/sync", testMultiTenantHMAC, "sub-admin", "sub-admin", "", "", false, "org_not_active", 2)
-	expect("app off", "403 org_not_active")
+	expect("logout after the update", "403 org_not_active")
 	for _, sub := range []string{"sub-admin", "sub-new"} {
 		if w := signIn(sub); w.Code != http.StatusForbidden || sessionCookie(w) != nil || !strings.Contains(w.Body.String(), "Organization is suspended or inactive") {
 			t.Errorf("sign-in of %s while the app is off = %d %s", sub, w.Code, w.Body.String())
@@ -270,6 +270,126 @@ func TestAppTurnedOffInSingleMode(t *testing.T) {
 	expect("back with another role", "401 session_revoked")
 	if u, err := st.Users().GetUserBySSO(ctx, "kyidentity", "sub-admin"); err != nil || u.Role != "user" {
 		t.Fatalf("role after the app came back: %+v %v", u, err)
+	}
+}
+
+// In single mode the logout can come before the directory update, or without it. It then ends the
+// sessions it names at once, as expired, so that apps keep their data: requests, the live socket
+// and the seat in a call, whose LiveKit room is retired. The update still pauses the person. A late
+// logout, after the person is active again, costs a new sign-in and nothing else.
+func TestSingleModeLogoutBeforeTheAppIsTurnedOff(t *testing.T) {
+	t.Parallel()
+	f := newRemovalFixture(t, nil, nil)
+	idp := newFakeIdP(t, f.cfg)
+	users := &failingUsers{UserStore: f.st.Users()}
+	f.srv = api.NewServer(f.cfg, &resetDuringReadStore{Store: f.st, users: users})
+	t.Cleanup(f.srv.Close)
+	startChatBus(t, f.srv)
+	t.Cleanup(f.srv.CloseChat)
+	ts := httptest.NewServer(f.srv)
+	defer ts.Close()
+	revision := 0
+	update := func(active bool, reason string) {
+		t.Helper()
+		revision++
+		role := ""
+		if active {
+			role = "user"
+		}
+		directoryUpdate(t, f.srv, "/api/sso/kyidentity/sync", testMultiTenantHMAC, "sub-dana", "dana", "", role, active, reason, revision)
+	}
+	deliver := func(sub string, sid any) int {
+		t.Helper()
+		return idp.logout(f.srv, idp.logoutToken(t, map[string]any{"sub": sub, "org_id": nil, "sid": sid, "ky_reason": "org_not_active"}, nil)).Code
+	}
+	logout := func(sub string, sid any) {
+		t.Helper()
+		if code := deliver(sub, sid); code != http.StatusOK {
+			t.Fatalf("logout = %d", code)
+		}
+	}
+	expect := func(step, tok, want string) {
+		t.Helper()
+		for _, path := range []string{"/api/v1/rooms", "/api/auth/me"} {
+			if got := strings.TrimSpace(requestAnswer(doBearerJSON(t, f.srv, http.MethodGet, path, tok, nil, nil))); got != want {
+				t.Errorf("%s: %s = %s, want %s", step, path, got, want)
+			}
+		}
+	}
+	update(true, "")
+	dana, err := f.st.Users().GetUserBySSO(t.Context(), "kyidentity", "sub-dana")
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, other := newAppSession(t, f.st, idp, dana, "sid-1"), newAppSession(t, f.st, idp, dana, "sid-2")
+	expect("signed in", app, "200")
+	if rec := doBearerJSON(t, f.srv, http.MethodPost, f.room+"/members", f.tok["alice"], map[string]any{"user_id": dana.ID}, nil); rec.Code != http.StatusCreated {
+		t.Fatalf("add dana = %d (%s)", rec.Code, rec.Body)
+	}
+	f.join("alice")
+	join := func(tok string) {
+		t.Helper()
+		if rec := doBearerJSON(t, f.srv, http.MethodPost, f.room+"/calls/join", tok, map[string]any{"audio": true, "protect_ip": true}, nil); rec.Code != http.StatusOK {
+			t.Fatalf("dana's join = %d (%s)", rec.Code, rec.Body)
+		}
+	}
+	inCall := func(step string, want bool) {
+		t.Helper()
+		if state := doBearerJSON(t, f.srv, http.MethodGet, f.room+"/calls/state", f.tok["alice"], nil, nil); state.Code != http.StatusOK || !strings.Contains(state.Body.String(), f.ids["alice"]) || strings.Contains(state.Body.String(), dana.ID) != want {
+			t.Fatalf("%s: call = %d (%s), want alice, and dana: %v", step, state.Code, state.Body, want)
+		}
+	}
+	join(app)
+	retired := len(f.lk.deletedRooms())
+	ws, otherSocket := dialChat(t, ts, f.cfg.Server.AppURL, app), dialChat(t, ts, f.cfg.Server.AppURL, other)
+
+	users.fail.Store(true)
+	code := deliver("sub-dana", "sid-1")
+	users.fail.Store(false)
+	if code != http.StatusServiceUnavailable {
+		t.Fatalf("logout while the status cannot be read = %d, want 503 so that it is sent again", code)
+	}
+	expect("a logout not applied yet", app, "200")
+	inCall("a logout not applied yet", true)
+	logout("sub-dana", "sid-1")
+	expect("logout before the update", app, "401 session_expired")
+	expectExpiredClose(t, ws)
+	expect("a session it does not name", other, "200")
+	inCall("logout before the update", false)
+	if len(f.lk.deletedRooms()) == retired {
+		t.Fatal("the LiveKit room dana holds a token for is still in use")
+	}
+	join(other)
+	logout("sub-dana", "sid-1")
+	inCall("a logout for a session that is gone", true)
+
+	update(false, "org_not_active")
+	expect("the update", other, "403 org_not_active")
+	expectUnavailableClose(t, "the session the logout did not name", otherSocket)
+	inCall("the update", false)
+	if w := idp.signIn(f.srv, map[string]any{"sub": "sub-dana"}); w.Code != http.StatusForbidden || sessionCookie(w) != nil {
+		t.Errorf("sign-in while the app is off = %d %s", w.Code, w.Body.String())
+	}
+	logout("sub-dana", "sid-2")
+	expect("a logout after the update", other, "403 org_not_active")
+
+	update(true, "")
+	expect("app on again", other, "200")
+	logout("sub-dana", "sid-2")
+	expect("a late logout", other, "401 session_expired")
+	app = newAppSession(t, f.st, idp, dana, "sid-3")
+	expect("signed in again", app, "200")
+	logout("sub-dana", nil)
+	expect("a late logout for the whole person", app, "401 session_expired")
+	update(false, "access_ended")
+	expect("access ended", app, "401 session_revoked")
+
+	// A first sign-in already under way when the logout comes is refused as well.
+	login := httptest.NewRecorder()
+	f.srv.ServeHTTP(login, httptest.NewRequest(http.MethodGet, "/api/sso/kyidentity/login", nil))
+	logout("sub-first", nil)
+	if w := idp.completeSignIn(f.srv, login, map[string]any{"sub": "sub-first"}); sessionCookie(w) != nil {
+		t.Errorf("first sign-in started before the logout = %d, want no session", w.Code)
 	}
 }
 
@@ -320,7 +440,7 @@ func TestCallJoinWhileTheAppIsTurnedOff(t *testing.T) {
 	}
 }
 
-// The same in single mode, with a real directory update between the join's sign-in check and its
+// The same in single mode, with a real directory update or logout between the join's sign-in check and its
 // seat: the pause finds no seat to end, so the join takes its own back out and sends no token. A
 // status that cannot be read refuses the join as unavailable, never as signed out.
 func TestSingleModeCallJoinWhileTheAppIsTurnedOff(t *testing.T) {
@@ -335,6 +455,11 @@ func TestSingleModeCallJoinWhileTheAppIsTurnedOff(t *testing.T) {
 		}},
 		{"access ended", "401", func(t *testing.T, f *removalFixture, _ *failingUsers) {
 			directoryUpdate(t, f.srv, "/api/sso/kyidentity/sync", testMultiTenantHMAC, "sub-dana", "dana", "", "", false, "access_ended", 2)
+		}},
+		{"session ended by a logout", "401 session_expired", func(t *testing.T, f *removalFixture, _ *failingUsers) {
+			if _, ended, err := f.st.Sessions().ApplySSOSignInAgain(ctx, "https://id.example.test", "sub-dana", "", "", uuid.NewString(), time.Now().Unix()); err != nil || len(ended) != 1 {
+				t.Errorf("logout ended %v, %v", ended, err)
+			}
 		}},
 		{"status unknown", "503 unavailable", func(_ *testing.T, _ *removalFixture, users *failingUsers) { users.fail.Store(true) }},
 	} {
