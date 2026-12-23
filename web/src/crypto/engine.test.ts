@@ -1,7 +1,7 @@
 import 'fake-indexeddb/auto';
 import { readFileSync } from 'node:fs';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { CryptoEngine, DeviceChanged, deviceSigned, oneTimeKeySigned, parseEnvelope, ROTATE_AFTER_MESSAGES, ROTATE_AFTER_MS, type SealedMessage } from './engine';
+import { CryptoEngine, DeviceChanged, deviceSigned, NoRecipient, oneTimeKeySigned, parseEnvelope, ROTATE_AFTER_MESSAGES, ROTATE_AFTER_MS, type SealedMessage } from './engine';
 import { StorageUnavailable } from './records';
 import { FakeKeyServer } from './fakeKeyServer';
 import { Account, GroupSession, loadCryptoSync } from './index';
@@ -557,13 +557,48 @@ describe('encrypted rooms between two client engines', () => {
     real.free();
     other.free();
 
-    await send('r1', alice, 'not for mallory');
     // Bob's forged key was refused, so he gets nothing this time; mallory never does.
+    await expect(send('r1', alice, 'not for mallory')).rejects.toBeInstanceOf(NoRecipient);
     expect(server.sent).toEqual([]);
     const m2 = await send('r1', alice, 'second try');
     expect(server.sent.map((s) => s.to)).toEqual(['u_bob']);
     await bob.receive();
     expect(await read(bob, m2)).toBe('second try');
+  });
+
+  it('does not encrypt what no device of anyone else could read, until one can get the key', async () => {
+    const server = new FakeKeyServer();
+    const alice = await device(server, 'u_alice');
+    const laptop = await device(server, 'u_alice', 'u_alice_laptop');
+    const bob = await device(server, 'u_bob');
+    server.join('dm', 'u_alice', 'u_bob');
+    const id = `u_bob\n${bob.deviceId}`;
+    const keys = server.oneTimeKeys.get(id)!;
+    const fallback = server.fallbackKeys.get(id)!;
+    server.oneTimeKeys.delete(id);
+    server.fallbackKeys.delete(id);
+
+    for (let i = 0; i < 2; i++) await expect(send('dm', alice, 'nobody could read it')).rejects.toBeInstanceOf(NoRecipient);
+    // Alice's own other device has the key, which does not count, and gets it once.
+    expect(server.sent.map((s) => s.to)).toEqual(['u_alice']);
+
+    server.oneTimeKeys.set(id, keys);
+    server.fallbackKeys.set(id, fallback);
+    const m = await send('dm', alice, 'now');
+    expect(server.sent.map((s) => s.to)).toEqual(['u_alice', 'u_bob']);
+    await bob.receive();
+    await laptop.receive();
+    expect([await read(bob, m), await read(laptop, m)]).toEqual(['now', 'now']);
+
+    // Someone who joins without a usable key is skipped: Bob can read it.
+    const carol = await device(server, 'u_carol');
+    server.oneTimeKeys.delete(`u_carol\n${carol.deviceId}`);
+    server.fallbackKeys.delete(`u_carol\n${carol.deviceId}`);
+    server.join('dm', 'u_carol');
+    expect(await read(bob, await send('dm', alice, 'for bob'))).toBe('for bob');
+    // Alone in a room there is nobody else to reach.
+    server.join('own', 'u_alice');
+    expect(await read(alice, await send('own', alice, 'a note'))).toBe('a note');
   });
 
   it('drops a device whose keys changed after they were pinned', async () => {

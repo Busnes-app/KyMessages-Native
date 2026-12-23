@@ -85,7 +85,8 @@ describe('post-quantum room keys (E7)', () => {
     const server = new FakeKeyServer();
     const { e: alice } = await person(server, 'u_alice');
     const { e: bob } = await person(server, 'u_bob');
-    server.join('r', 'u_alice', 'u_bob');
+    await person(server, 'u_carol'); // can always read, so the sends go out
+    server.join('r', 'u_alice', 'u_bob', 'u_carol');
     delete record(server, bob).xwing_key;
     await alice.encrypt('r', { type: 'text', body: 'stripped' });
     expect(mailTo(server, bob)).toBe(0);
@@ -141,7 +142,8 @@ describe('post-quantum room keys (E7)', () => {
     const server = new FakeKeyServer();
     const { e: alice } = await person(server, 'u_alice');
     const { e: bob, seed } = await person(server, 'u_bob');
-    server.join('r', 'u_alice', 'u_bob');
+    await person(server, 'u_carol'); // can always read, so the sends go out
+    server.join('r', 'u_alice', 'u_bob', 'u_carol');
     await alice.encrypt('r', { type: 'text', body: 'sealed' });
     expect(mailTo(server, bob)).toBe(1);
     legacy(server, bob, seed);

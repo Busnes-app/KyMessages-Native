@@ -36,6 +36,12 @@ async function firstDevice(server: FakeKeyServer, userId: string, storeName = us
   return [e, p.recoveryKey];
 }
 
+/** Someone else in the room who can always read, so a send goes out though the person under test is blocked. */
+async function witness(server: FakeKeyServer, roomId: string): Promise<void> {
+  await firstDevice(server, 'u_witness');
+  server.join(roomId, 'u_witness');
+}
+
 let nextId = 1;
 async function send(roomId: string, sender: CryptoEngine, body: string): Promise<SealedMessage> {
   return { id: `msg_${nextId++}`, room_id: roomId, sender_id: sender.userId, body: await sender.encrypt(roomId, { type: 'text', body }) };
@@ -54,6 +60,7 @@ describe('device trust (master-key cross-signing)', () => {
     const [alice] = await firstDevice(server, 'u_alice');
     const bob = await open(server, 'u_bob'); // signed in, no identity yet
     server.join('r1', 'u_alice', 'u_bob');
+    await witness(server, 'r1');
     const before = await send('r1', alice, 'before bob verified');
     expect(await read(bob, before)).toBe('waiting');
     expect(server.sent.filter((s) => s.to === 'u_bob')).toHaveLength(0);
@@ -96,6 +103,7 @@ describe('device trust (master-key cross-signing)', () => {
     const [alice] = await firstDevice(server, 'u_alice');
     const [bob] = await firstDevice(server, 'u_bob');
     server.join('r1', 'u_alice', 'u_bob');
+    await witness(server, 'r1');
     expect(await read(bob, await send('r1', alice, 'pinned'))).toBe('pinned');
     const changed = vi.fn();
     alice.onIdentityChange(changed);
@@ -124,6 +132,7 @@ describe('device trust (master-key cross-signing)', () => {
     const [alice] = await firstDevice(server, 'u_alice');
     const [bob] = await firstDevice(server, 'u_bob');
     server.join('r1', 'u_alice', 'u_bob');
+    await witness(server, 'r1');
     expect(await alice.colleagueIdentity('u_bob')).toBeUndefined(); // not seen yet
     await send('r1', alice, 'pins bob');
     const c = (await alice.colleagueIdentity('u_bob'))!;
@@ -151,6 +160,7 @@ describe('device trust (master-key cross-signing)', () => {
     const [alice, rk] = await firstDevice(server, 'u_alice');
     await firstDevice(server, 'u_bob');
     server.join('r1', 'u_alice', 'u_bob');
+    await witness(server, 'r1');
     await send('r1', alice, 'pins bob');
     await vi.waitFor(() => expect(server.masters.get('u_alice')!.pins.counter).toBeGreaterThan(0));
 
@@ -306,6 +316,7 @@ describe('Round 1 hardening', () => {
     const [alice] = await firstDevice(server, 'u_alice');
     const [bob] = await firstDevice(server, 'u_bob');
     server.join('r1', 'u_alice', 'u_bob');
+    await witness(server, 'r1');
     await send('r1', alice, 'pins bob');
     const original = structuredClone(server.masters.get('u_bob')!);
     const origSigs = new Map([...server.devices.get('u_bob')!].map(([k, d]) => [k, d.master_signature]));
@@ -372,6 +383,7 @@ describe('Round 1 hardening', () => {
     const laptop = await open(server, 'u_bob', 'bob_laptop');
     await laptop.restoreIdentity(rk);
     server.join('r1', 'u_alice', 'u_bob');
+    await witness(server, 'r1');
     expect(await read(laptop, await send('r1', alice, 'to both'))).toBe('to both');
     const oldList = structuredClone(server.masters.get('u_bob')!.device_list!);
     const oldRow = structuredClone(server.devices.get('u_bob')!.get(laptop.deviceId)!);
@@ -481,6 +493,7 @@ describe('Round 2: device-list authority', () => {
     const [alice] = await firstDevice(server, 'u_alice');
     const [bob, rk] = await firstDevice(server, 'u_bob');
     server.join('r1', 'u_alice', 'u_bob');
+    await witness(server, 'r1');
     expect(await read(bob, await send('r1', alice, 'seen the list'))).toBe('seen the list');
     const m = server.masters.get('u_bob')!;
     const fork = [...m.device_list!.device_ids, 'FORKED_DEVICE_1'].sort();
@@ -545,6 +558,7 @@ describe('Round 2: pin sync ordering', () => {
     const [alice, rk] = await firstDevice(server, 'u_alice');
     const [bob] = await firstDevice(server, 'u_bob');
     server.join('r1', 'u_alice', 'u_bob');
+    await witness(server, 'r1');
     await send('r1', alice, 'pins bob');
     await vi.waitFor(() => expect(server.masters.get('u_alice')!.pins.counter).toBeGreaterThan(0));
     const laptop = await open(server, 'u_alice', 'alice_laptop');
@@ -704,6 +718,7 @@ describe('Round 3: first sight is committed before any key leaves', () => {
     const laptop = await open(server, 'u_alice', 'alice_laptop', api);
     await laptop.restoreIdentity(rk);
     server.join('r1', 'u_alice', 'u_bob');
+    await witness(server, 'r1');
     server.sent.length = 0;
     await send('r1', laptop, 'not for the forged device');
     expect(server.sent.filter((s) => s.to === 'u_bob')).toEqual([]);
@@ -833,6 +848,7 @@ describe('Round 3: pins and prompts', () => {
     const [alice, rk] = await firstDevice(server, 'u_alice');
     const [bob] = await firstDevice(server, 'u_bob');
     server.join('r1', 'u_alice', 'u_bob');
+    await witness(server, 'r1');
     expect(await read(bob, await send('r1', alice, 'pinned'))).toBe('pinned');
     const pinned = pqc.fingerprint(server.masters.get('u_bob')!.master_key);
     const original = structuredClone(server.masters.get('u_bob')!);
@@ -875,6 +891,7 @@ describe('KM-2 H3: verified marks sync across the user\'s devices', () => {
     const [alice, rk] = await firstDevice(server, 'u_alice');
     const [bob] = await firstDevice(server, 'u_bob');
     server.join('r1', 'u_alice', 'u_bob');
+    await witness(server, 'r1');
     await send('r1', alice, 'pins bob');
     const laptop = await open(server, 'u_alice', 'alice_laptop');
     await laptop.restoreIdentity(rk);
@@ -1029,6 +1046,7 @@ describe('Round 4: forks stay forks', () => {
     const laptop = await open(server, 'u_bob', 'bob_laptop');
     await laptop.restoreIdentity(rk);
     server.join('r1', 'u_alice', 'u_bob');
+    await witness(server, 'r1');
     expect(await read(bob, await send('r1', alice, 'seen the list'))).toBe('seen the list');
     const m = server.masters.get('u_bob')!;
     const good = structuredClone(m.device_list!);
@@ -1051,6 +1069,7 @@ describe('Round 4: an accept goes through the shared pin set', () => {
     const [alice, rk] = await firstDevice(server, 'u_alice');
     const [bob] = await firstDevice(server, 'u_bob');
     server.join('r1', 'u_alice', 'u_bob');
+    await witness(server, 'r1');
     expect(await read(bob, await send('r1', alice, 'pinned'))).toBe('pinned');
     const pinned = pqc.fingerprint(server.masters.get('u_bob')!.master_key);
     const laptop = await open(server, 'u_alice', 'alice_laptop');
@@ -1093,6 +1112,7 @@ describe('Round 4: an accept goes through the shared pin set', () => {
     await (await alice.prepareIdentity()).commit();
     const [bob] = await firstDevice(server, 'u_bob');
     server.join('r1', 'u_alice', 'u_bob');
+    await witness(server, 'r1');
     await send('r1', alice, 'pinned');
     await (await bob.prepareIdentity(true)).commit();
     await bob.identityStatus();
@@ -1135,6 +1155,7 @@ describe('Round 5: accepting needs the shared pin', () => {
     const [alice, rk] = await firstDevice(server, 'u_alice');
     const [bob] = await firstDevice(server, 'u_bob');
     server.join('r1', 'u_alice', 'u_bob');
+    await witness(server, 'r1');
     await send('r1', alice, 'pinned');
     await (await bob.prepareIdentity(true)).commit();
     await bob.identityStatus();
@@ -1160,6 +1181,7 @@ describe('Round 5: accepting needs the shared pin', () => {
       const [alice, rk] = await firstDevice(server, 'u_alice');
       const [bob] = await firstDevice(server, 'u_bob');
       server.join('r1', 'u_alice', 'u_bob');
+      await witness(server, 'r1');
       await send('r1', alice, 'pinned');
       const laptop = await open(server, 'u_alice', 'alice_laptop');
       await laptop.restoreIdentity(rk);
@@ -1268,6 +1290,7 @@ describe('Round 6: an accept acts only on what the user saw', () => {
     const [alice, rk] = await firstDevice(server, 'u_alice');
     const [bob] = await firstDevice(server, 'u_bob');
     server.join('r1', 'u_alice', 'u_bob');
+    await witness(server, 'r1');
     await send('r1', alice, 'pinned');
     const p0 = pqc.fingerprint(server.masters.get('u_bob')!.master_key);
     const laptop = await open(server, 'u_alice', 'alice_laptop');
@@ -2243,6 +2266,7 @@ describe('keyring-wrapped recovery (hosted, §7 items 5 and 11)', () => {
     expect(p.recoveryKey).toBe('');
     await p.commit();
     server.join('r1', 'u_alice', 'u_bob');
+    await witness(server, 'r1');
     const sent = await send('r1', alice, 'written before browser B existed');
     await firstDevice(server, 'u_bob');
     // Browser B: empty storage, same secrets (the same keyring key), no recovery key anywhere.

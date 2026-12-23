@@ -857,6 +857,10 @@ class Bot:
         targets = self.trusted_devices(sorted(set(members) | {self.user_id}))
         g = self.outbound(room, members, targets)
         self.share(room, g, targets)
+        # Without the key now, nobody else could ever read it: a later key does not open it.
+        others = {u for u in members if u != self.user_id}
+        if others and not any(k.split("\n")[0] in others for k in self.st["outbound"][room]["shared"]):
+            raise SystemExit("not sent: nobody else in this room has a device that can receive encrypted messages right now; try again later")
         ciphertext = g.encrypt(plain).to_base64()
         self.st["outbound"][room]["pickle"] = g.pickle(self.st.key)
         self.st.save()

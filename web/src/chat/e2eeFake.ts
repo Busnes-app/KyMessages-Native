@@ -2,7 +2,7 @@
 // base64-encodes the inner JSON under a session name, and a message opens once its session's key
 // has "arrived". Use with vi.mock('../chat/e2ee', () => import('../chat/e2eeFake')).
 import { expectOriginal, messageFiles, needsOriginal, type OpenedEnvelope } from '../crypto/attachments';
-import type { RoomInner } from '../crypto/engine';
+import { NoRecipient, type RoomInner } from '../crypto/engine';
 import { AddedSince, type UnsentMessage } from '../crypto/unsent';
 import type { ChatMessage } from './types';
 
@@ -60,6 +60,7 @@ export function resetFakeE2EE(): void {
   fakePending = { pending: false, exhausted: false };
   fakeUnsent.kept.clear();
   fakeUnsent.full = false;
+  fakeUnsent.noRecipient = false;
   fakeUnsent.delay = 0;
   fakeUnsent.changed = [];
   fakeUnsent.lists = 0;
@@ -104,6 +105,7 @@ export async function sealRoomMessage(roomId: string, inner: Omit<RoomInner, 'ro
   if (fakeUnsent.sealing) await fakeUnsent.sealing;
   const added = unsent?.members && fakeUnsent.members.find((id) => !unsent.members!.includes(id));
   if (added) throw new AddedSince(added);
+  if (unsent && fakeUnsent.noRecipient) throw new NoRecipient();
   const kept = unsent && fakeUnsent.kept.get(unsent.key);
   if (kept && !kept.members) fakeUnsent.kept.set(kept.key, { ...kept, members: [...fakeUnsent.members] });
   return fakeEnvelope({ ...inner, room_id: roomId });
@@ -139,10 +141,11 @@ function openNow(m: ChatMessage): ChatMessage {
 }
 
 // Survives an unmount, as the browser's store survives a reload. fakeUnsent.full refuses new ones, delay (ms) holds the
-// list back, lists counts its reads, failReads fails the next ones, sealing holds a seal back and members are the room's.
+// list back, lists counts its reads, failReads fails the next ones, sealing holds a seal back, members are the room's and
+// noRecipient leaves none of the others a device that can get the key.
 export const fakeUnsent = {
   kept: new Map<string, UnsentMessage>(), full: false, changed: [] as string[], delay: 0, lists: 0, failReads: 0,
-  sealing: undefined as Promise<void> | undefined, members: ['u_alice'],
+  sealing: undefined as Promise<void> | undefined, members: ['u_alice'], noRecipient: false,
 };
 const readable = () => {
   if (fakeUnsent.failReads > 0) {

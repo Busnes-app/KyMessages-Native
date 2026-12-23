@@ -354,6 +354,13 @@ export class DeviceChanged extends Error {
  * later) or a re-shared session may still cover it, so it is worth opening again. */
 export const EARLY = 'This message was sent before this device could read the room.';
 
+/** No device of anyone else in the room has the room key, so nobody else could ever read the message. */
+export class NoRecipient extends Error {
+  constructor() {
+    super('Nobody else here has a device that can receive encrypted messages right now. Try again later.');
+  }
+}
+
 export class CryptoEngine {
   private readonly listeners = new Set<(sessionIds: string[]) => void>();
   private readonly transient = new Set<() => void>();
@@ -1239,6 +1246,12 @@ export class CryptoEngine {
           const need = devices.filter((d) => out!.shared[devKey(d)] !== sharedTag(d));
           if (need.length > 0) {
             for (const t of await this.shareRoomKey(roomId, session, need)) out.shared[devKey(t)] = sharedTag(t);
+          }
+          const other = (id: string) => id !== this.userId;
+          if (members.some(other) && !Object.keys(out.shared).some((k) => other(k.split('\n')[0]))) {
+            // Kept, so the next try sends the key only to devices that still lack it.
+            await this.store.write([[outKey, { ...out, pickle: session.pickle(this.key) } satisfies OutboundRecord]]);
+            throw new NoRecipient();
           }
           const full: RoomInner = { ...inner, room_id: roomId };
           const ciphertext = session.encrypt(JSON.stringify(full));
