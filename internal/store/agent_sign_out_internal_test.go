@@ -15,9 +15,16 @@ func signOutOwner(t *testing.T, s *SQLStore, id, provider, subject string) {
 	}
 }
 
-func signOutAgent(s *SQLStore, id, owner string, at int64) error {
+// signOutAgent creates an agent for owner. by signed in at signedIn, by KyIdentity's clock. This
+// server's own runs an hour fast throughout.
+func signOutAgent(s *SQLStore, id, owner, by string, signedIn int64) error {
 	return s.Agents().CreateAgent(context.Background(), &Agent{ID: id, UserID: "bot_" + id, Username: "agent-" + id, OwnerUserID: owner,
-		TokenHash: "hash-" + id, TokenState: AgentTokenActive, CreatedBy: "admin", CreatedAt: time.Unix(at, 999_000_000)})
+		TokenHash: "hash-" + id, TokenState: AgentTokenActive, CreatedBy: by, CreatedAt: time.Unix(signedIn+3600, 0), SignedInAt: signedIn})
+}
+
+func renewAgent(s *SQLStore, id string, revision int64, by string, signedIn int64) error {
+	s.SetClock(func() time.Time { return time.Unix(signedIn+3600, 0) })
+	return s.Agents().SetAgentToken(context.Background(), id, AgentTokenExpect{TokenHash: "hash-" + id, State: AgentTokenActive, Revision: revision}, "hash-"+id, AgentTokenActive, nil, false, AgentIssuer{UserID: by, SignedInAt: signedIn})
 }
 
 func wantAgents(t *testing.T, s *SQLStore, active ...string) {
@@ -38,7 +45,9 @@ func wantAgents(t *testing.T, s *SQLStore, active ...string) {
 	}
 }
 
-func TestEndOwnerAgentTokensGoesByTheTimeOfIssue(t *testing.T) {
+// Only KyIdentity's clock counts: the time of the sign-in that issued the token against the time of the
+// sign-out. Compared by this server's fast clock, every one of these tokens would survive.
+func TestEndOwnerAgentTokensGoesByTheSignIn(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	s := openRevokeTestStore(t)
@@ -47,28 +56,17 @@ func TestEndOwnerAgentTokensGoesByTheTimeOfIssue(t *testing.T) {
 	signOutOwner(t, s, "other", "kyidentity", "sub2")
 	signOutOwner(t, s, "local", "local", "")
 	for id, a := range map[string]struct {
-		owner string
-		at    int64
+		owner, by string
+		at        int64
 	}{
-		"a-before": {"owner", at - 5}, "b-same": {"owner", at}, "c-after": {"owner", at + 1}, "d-renewed": {"owner", at - 5}, "e-unknown": {"owner", at - 5},
-		"f-other": {"other", at - 5}, "g-local": {"local", at - 5},
+		"a-before": {"owner", "owner", at - 5}, "b-same": {"owner", "owner", at}, "c-after": {"owner", "owner", at + 1}, "d-renewed": {"owner", "owner", at - 5},
+		"e-unknown": {"owner", "admin", 0}, "f-other": {"other", "other", at - 5}, "g-local": {"local", "local", 0},
 	} {
-		if err := signOutAgent(s, id, a.owner, a.at); err != nil {
+		if err := signOutAgent(s, id, a.owner, a.by, a.at); err != nil {
 			t.Fatal(err)
 		}
 	}
-	renew := func(id string, revision, at int64) error {
-		s.SetClock(func() time.Time { return time.Unix(at, 0) })
-		defer s.SetClock(nil)
-		return s.Agents().SetAgentToken(ctx, id, AgentTokenExpect{TokenHash: "hash-" + id, State: AgentTokenActive, Revision: revision}, "hash-"+id, AgentTokenActive, nil, false)
-	}
-	for _, id := range []string{"d-renewed", "e-unknown"} {
-		if err := renew(id, 0, at+1); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// As an older version writes it: it renewed the token and did not say when.
-	if _, err := s.db.ExecContext(ctx, `UPDATE agents SET token_issued_at = NULL WHERE id = 'e-unknown'`); err != nil {
+	if err := renewAgent(s, "d-renewed", 0, "owner", at+1); err != nil {
 		t.Fatal(err)
 	}
 	signOutOwner(t, s, "bot_b-same", "bot", "")
@@ -91,16 +89,34 @@ func TestEndOwnerAgentTokensGoesByTheTimeOfIssue(t *testing.T) {
 			t.Fatalf("repeated for %d = %d agents %v, want none", before, len(ended), err)
 		}
 	}
-	if err := signOutAgent(s, "h-late", "owner", at); !errors.Is(err, ErrAgentTokenEnded) {
-		t.Fatalf("a token issued in the second of the sign-out = %v, want ErrAgentTokenEnded", err)
+	// The owner's sign-in that the sign-out covers issues nothing more; a newer one does.
+	for _, signedIn := range []int64{0, at - 5, at} {
+		if err := signOutAgent(s, "h-late", "owner", "owner", signedIn); !errors.Is(err, ErrAgentTokenEnded) {
+			t.Fatalf("a token of the owner's sign-in at %d = %v, want ErrAgentTokenEnded", signedIn, err)
+		}
+		if err := renewAgent(s, "d-renewed", 1, "owner", signedIn); !errors.Is(err, ErrAgentTokenEnded) {
+			t.Fatalf("a renewal by the owner's sign-in at %d = %v, want ErrAgentTokenEnded", signedIn, err)
+		}
 	}
-	if err := renew("d-renewed", 1, at); !errors.Is(err, ErrAgentTokenEnded) {
-		t.Fatalf("a renewal in the second of the sign-out = %v, want ErrAgentTokenEnded", err)
+	if err := signOutAgent(s, "i-new", "owner", "owner", at+1); err != nil {
+		t.Fatalf("a token of a sign-in after the sign-out: %v", err)
 	}
-	if err := signOutAgent(s, "i-new", "owner", at+1); err != nil {
-		t.Fatalf("a token issued after the sign-out: %v", err)
+	// Another admin did not sign out, whenever they signed in: their new tokens stay when the same
+	// sign-out comes again, and end with the next.
+	if err := signOutAgent(s, "k-admin", "owner", "admin", at-900); err != nil {
+		t.Fatalf("a token issued by another admin after the sign-out: %v", err)
 	}
-	wantAgents(t, s, "c-after", "d-renewed", "f-other", "g-local", "i-new")
+	if err := s.Agents().SetAgentToken(ctx, "a-before", AgentTokenExpect{State: AgentTokenRevoked, Revision: 1}, "hash-again", AgentTokenActive, nil, false, AgentIssuer{UserID: "admin"}); err != nil {
+		t.Fatalf("a renewal by another admin after the sign-out: %v", err)
+	}
+	if _, ended, err := s.Agents().EndOwnerAgentTokens(ctx, "sub", "", at, false); err != nil || len(ended) != 0 {
+		t.Fatalf("repeated = %d agents %v, want none", len(ended), err)
+	}
+	wantAgents(t, s, "a-before", "c-after", "d-renewed", "f-other", "g-local", "i-new", "k-admin")
+	if _, ended, err := s.Agents().EndOwnerAgentTokens(ctx, "sub", "", at+1, false); err != nil || len(ended) != 5 {
+		t.Fatalf("the next sign-out = %d agents %v, want 5", len(ended), err)
+	}
+	wantAgents(t, s, "f-other", "g-local")
 
 	// The subject of another org, and one without an account, whose record waits for it.
 	if _, _, err := s.Agents().EndOwnerAgentTokens(ctx, "sub", "org", at+9, false); !errors.Is(err, ErrNotFound) {
@@ -110,7 +126,7 @@ func TestEndOwnerAgentTokensGoesByTheTimeOfIssue(t *testing.T) {
 		t.Fatalf("no account = %q %v %v", owner, ended, err)
 	}
 	signOutOwner(t, s, "late", "kyidentity", "nobody")
-	if err := signOutAgent(s, "j-late", "late", at); !errors.Is(err, ErrAgentTokenEnded) {
+	if err := signOutAgent(s, "j-late", "late", "late", at); !errors.Is(err, ErrAgentTokenEnded) {
 		t.Fatalf("a token of an account made after its sign-out = %v, want ErrAgentTokenEnded", err)
 	}
 }
@@ -121,16 +137,15 @@ func TestAgentTokenIssuedDuringASignOutDoesNotSurvive(t *testing.T) {
 	t.Parallel()
 	const at = int64(1_800_000_000)
 	issue := map[string]func(s *SQLStore) error{
-		"create": func(s *SQLStore) error { return signOutAgent(s, "new", "owner", at) },
+		"create": func(s *SQLStore) error { return signOutAgent(s, "new", "owner", "owner", at) },
 		"renew": func(s *SQLStore) error {
-			return s.Agents().SetAgentToken(context.Background(), "old", AgentTokenExpect{TokenHash: "hash-old", State: AgentTokenActive}, "hash-new", AgentTokenActive, nil, false)
+			return renewAgent(s, "old", 0, "owner", at)
 		},
 	}
 	setup := func(t *testing.T) *SQLStore {
 		s := openRevokeTestStore(t)
-		s.SetClock(func() time.Time { return time.Unix(at, 0) })
 		signOutOwner(t, s, "owner", "kyidentity", "sub")
-		if err := signOutAgent(s, "old", "owner", at-5); err != nil {
+		if err := signOutAgent(s, "old", "owner", "owner", at-5); err != nil {
 			t.Fatal(err)
 		}
 		return s
@@ -176,13 +191,13 @@ func TestAgentTokenIssuedDuringASignOutDoesNotSurvive(t *testing.T) {
 			}
 			defer tx.Rollback()
 			agents := s.Agents().(*agentStore)
-			if err := agents.refuseEndedToken(ctx, tx, ssoIdentity{subject: "sub"}, at); err != nil {
+			if _, err := agents.tokenSignIn(ctx, tx, ssoIdentity{subject: "sub"}, true, at); err != nil {
 				t.Fatal(err)
 			}
 			if name == "create" {
-				_, err = tx.ExecContext(ctx, s.rebind(`INSERT INTO agents (`+agentColumns+`) VALUES ('new','bot_new','agent-new','','owner','hash-new','active',0,NULL,NULL,'admin',?)`), time.Unix(at, 0).UTC())
+				_, err = tx.ExecContext(ctx, s.rebind(`INSERT INTO agents (`+agentColumns+`,token_signed_in_at) VALUES ('new','bot_new','agent-new','','owner','hash-new','active',0,NULL,NULL,'owner',?,?)`), time.Unix(at+3600, 0).UTC(), at)
 			} else {
-				err = agents.setTokenTx(ctx, tx, "old", AgentTokenExpect{TokenHash: "hash-old", State: AgentTokenActive}, "hash-new", AgentTokenActive, nil, time.Unix(at, 0), false)
+				err = agents.setTokenTx(ctx, tx, "old", AgentTokenExpect{TokenHash: "hash-old", State: AgentTokenActive}, "hash-new", AgentTokenActive, nil, time.Unix(at+3600, 0), at, false)
 			}
 			if err != nil {
 				t.Fatal(err)

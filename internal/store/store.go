@@ -25,7 +25,7 @@ var (
 	// ErrUsernameTaken: another account holds the username (exact case, as the column is unique).
 	ErrUsernameTaken     = fmt.Errorf("username is taken: %w", ErrAlreadyExists)
 	ErrSessionExpired    = errors.New("session expired")
-	ErrAgentTokenEnded   = errors.New("the agent's owner signed out everywhere after this token was issued")
+	ErrAgentTokenEnded   = errors.New("the agent's owner signed out everywhere after the sign-in that issues this token")
 	ErrSessionRevoked    = fmt.Errorf("session revoked: %w", ErrNotFound)
 	ErrAgentTokenExpired = errors.New("agent token expired")
 	ErrNativeFlowQuota   = errors.New("native flow quota exceeded")
@@ -539,10 +539,19 @@ type AgentTokenExpect struct {
 	Revision  int64
 }
 
+// AgentIssuer is who issues a token: the signed-in account, and the time KyIdentity signed into that
+// sign-in's ID token (Unix seconds, Session.IssuedAt; 0 without one). A sign-out everywhere is told by
+// the same clock, so this server's own never decides which tokens it ends.
+type AgentIssuer struct {
+	UserID     string
+	SignedInAt int64
+}
+
 // AgentStore is the registry of native chat bot/agent accounts.
 type AgentStore interface {
 	// CreateAgent returns ErrAlreadyExists when the username or backing user_id is taken, and
-	// ErrAgentTokenEnded unless the token is newer than the owner's last sign-out everywhere.
+	// ErrAgentTokenEnded when the owner issues it with a sign-in no newer than their last sign-out
+	// everywhere.
 	CreateAgent(ctx context.Context, a *Agent) error
 	GetAgent(ctx context.Context, id string) (*Agent, error)
 	// GetAgentByUserID returns the agent record for a bot user ID, or ErrNotFound.
@@ -561,10 +570,10 @@ type AgentStore interface {
 	// bot's E2EE devices and clears its owner-signed bot device list while advancing its epoch
 	// in the same transaction so concurrent pre-renewal vouches cannot commit. A new token can be
 	// refused with ErrAgentTokenEnded, as in CreateAgent.
-	SetAgentToken(ctx context.Context, id string, from AgentTokenExpect, newTokenHash, state string, expiresAt *time.Time, invalidateDevices bool) error
+	SetAgentToken(ctx context.Context, id string, from AgentTokenExpect, newTokenHash, state string, expiresAt *time.Time, invalidateDevices bool, by AgentIssuer) error
 	// EndOwnerAgentTokens records that the KyIdentity person signed out everywhere at before (Unix
-	// seconds; only ever moved forward) and revokes the tokens of their agents issued at or before
-	// it, deleting the bots' devices, in one transaction; invalidateDevices is SetAgentToken's. It returns the owner's account ID ("" when
+	// seconds; only ever moved forward) and revokes the tokens of their agents issued with a sign-in at
+	// or before it, deleting the bots' devices, in one transaction; invalidateDevices is SetAgentToken's. It returns the owner's account ID ("" when
 	// there is none) and the agents as they were; ErrNotFound when the subject belongs to another org.
 	EndOwnerAgentTokens(ctx context.Context, subject, orgID string, before int64, invalidateDevices bool) (ownerID string, ended []*Agent, err error)
 	// TouchAgentLastUsed records the most recent authenticated API/WS use of the agent.
