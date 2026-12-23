@@ -1,6 +1,7 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"log"
@@ -29,7 +30,8 @@ const (
 	// poolRefreshBefore reports again while this much of a grant's lifetime is left, so a
 	// grant (15 minutes) is renewed about every 5 minutes even for an idle org.
 	poolRefreshBefore = 10 * time.Minute
-	// poolSyncTimeout bounds the report an upload makes when its org has no usable grant.
+	// poolSyncTimeout bounds each batch of reports, and the one an upload makes when its org has no
+	// usable grant.
 	poolSyncTimeout = 5 * time.Second
 	// maxPoolTTL caps the grant lifetime this app accepts.
 	maxPoolTTL = 15 * time.Minute
@@ -292,7 +294,7 @@ func (s *Server) reportPool(ctx context.Context, usages []store.PoolUsage) error
 // one request goes to KyIdentity, one transaction stores the grants and one statement releases the leases.
 // With wait (one org's upload), a lease another exchange holds is waited for.
 func (s *Server) reportPoolBatch(ctx context.Context, batch []store.PoolUsage, wait bool) error {
-	ctx, cancel := context.WithTimeout(ctx, poolSyncTimeout)
+	ctx, cancel := context.WithTimeout(ctx, cmp.Or(s.poolBatchLimit, poolSyncTimeout))
 	defer cancel()
 	var blocked []error
 	ready := make([]store.PoolUsage, 0, len(batch))
