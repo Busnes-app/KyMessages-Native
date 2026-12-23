@@ -23,6 +23,8 @@ export interface CryptoStore {
    * next must be synchronous.
    */
   update<T>(key: string, next: (current: T | undefined) => T | undefined): Promise<T | undefined>;
+  /** Reads keys and writes what next(their values) returns, in one transaction; next must be synchronous. */
+  transact(keys: string[], next: (current: unknown[]) => [string, unknown][]): Promise<void>;
   /** The 32-byte key vodozemac encrypts pickles under. */
   pickleKey(): Promise<Uint8Array>;
   close(): void;
@@ -114,6 +116,14 @@ class IdbCryptoStore implements CryptoStore {
     return value ?? current;
   }
 
+  async transact(keys: string[], next: (current: unknown[]) => [string, unknown][]): Promise<void> {
+    const tx = this.db.transaction(KV, 'readwrite');
+    const store = tx.objectStore(KV);
+    const current = await Promise.all(keys.map((k) => req<unknown>(store.get(k))));
+    for (const [k, v] of next(current)) store.put(v, k);
+    await done(tx);
+  }
+
   pickleKey(): Promise<Uint8Array> {
     this.key ??= this.loadPickleKey().catch((e: unknown) => {
       this.key = undefined;
@@ -160,8 +170,14 @@ export async function openCryptoStore(userId: string): Promise<CryptoStore> {
   return new IdbCryptoStore(await req(r));
 }
 
-/** What reading history needs of a store: room sessions, their replay log and the pickle key. */
-export type HistoryStore = Pick<CryptoStore, 'get' | 'write' | 'putIfAbsent' | 'pickleKey'>;
+/** Opens a user's crypto store if this browser has one; makes none. */
+export async function openExistingStore(userId: string): Promise<CryptoStore | undefined> {
+  if (typeof indexedDB === 'undefined' || !(await indexedDB.databases()).some((d) => d.name === DB_PREFIX + userId)) return undefined;
+  return openCryptoStore(userId);
+}
+
+/** What reading history needs of a store: room sessions, their replay log, the newest versions shown and the pickle key. */
+export type HistoryStore = Pick<CryptoStore, 'get' | 'write' | 'putIfAbsent' | 'transact' | 'pickleKey'>;
 
 /** Room sessions kept in memory only: an export reads into one, so it never changes this browser's device. */
 export class MemoryHistory implements HistoryStore {
@@ -184,19 +200,22 @@ export class MemoryHistory implements HistoryStore {
     return Promise.resolve(this.kv.get(key) as T);
   }
 
+  transact(keys: string[], next: (current: unknown[]) => [string, unknown][]): Promise<void> {
+    return this.write(next(keys.map((k) => this.kv.get(k))));
+  }
+
   pickleKey(): Promise<Uint8Array> {
     return Promise.resolve(this.key);
   }
 }
 
-/** The room sessions this browser holds for a user, copied into memory; empty when it has no store
+/** The room sessions this browser holds for a user and the newest versions it has shown, copied into memory; empty when it has no store
  * for them (none is made). */
 export async function copyHistory(userId: string): Promise<HistoryStore> {
-  const name = DB_PREFIX + userId;
-  if (typeof indexedDB === 'undefined' || !(await indexedDB.databases()).some((d) => d.name === name)) return new MemoryHistory();
-  const store = await openCryptoStore(userId);
+  const store = await openExistingStore(userId);
+  if (!store) return new MemoryHistory();
   try {
-    const held = (await Promise.all(['in:', 'inb:', 'seen:'].map((prefix) => store.list<unknown>(prefix)))).flat();
+    const held = (await Promise.all(['in:', 'inb:', 'seen:', 'rev:'].map((prefix) => store.list<unknown>(prefix)))).flat();
     if (held.length === 0) return new MemoryHistory();
     const copy = new MemoryHistory(await store.pickleKey());
     await copy.write(held);

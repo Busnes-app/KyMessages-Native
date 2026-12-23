@@ -158,8 +158,11 @@ archived under `docs/superpowers/`.
   replica re-reads it in full at start and daily, and incrementally every 5 minutes. An org listed
   as `deleted` has all its data purged (blobs, then rows); the org record stays so it cannot come
   back. The purge waits until all the org's sessions have ended. If that takes over an hour, the
-  log says `[TENANCY] ALERT: deleted org <id> has waited <time>` every 5 minutes: look for the
-  tenancy sync's error next to it, since none of that org's data is removed until it is solved. An org the list stops naming is held offline with its data kept, never purged, and a
+  log says `[TENANCY] ALERT: deleted org <id> has waited <time>` every 5 minutes: look for
+  `[TENANCY] ALERT: org <id> stays offline`, which gives the cause, since none of that org's data is
+  removed until it is solved. The other orgs are not affected. When the sync itself has failed for
+  5 minutes, `/readyz` says `"tenancy_sync":"failing"` (still 200; at 24 hours it answers 503): watch
+  for that text. An org the list stops naming is held offline with its data kept, never purged, and a
   sanity guard stops a short or empty list from taking many orgs offline.
 - In `KY_TENANCY_MODE=multi`, KyIdentity's `user.erased` (a member used Delete everything) deletes
   that person's data: account, bots, attachments, and owned rooms or DMs nobody else uses.
@@ -168,7 +171,8 @@ archived under `docs/superpowers/`.
   rooms others still use stay as "deleted message" tombstones with no text, name or files.
   An opaque subject tombstone permanently prevents reprovisioning, including a subject this
   install never held. Restore reconciliation applies erasures before admitting listed orgs. A
-  sign-in with an `export_only` token (the org is scheduled for deletion) signs an existing member
+  sign-in with an `export_only` token (the org is scheduled for deletion, or suspended while
+  KyIdentity's directory says `export: true` for it; KyMessages still on for it either way) signs an existing member
   in for one hour, only to read their own rooms, files and key backup for an export in the browser.
 - In `KY_TENANCY_MODE=multi`, every user account is bound immutably to `(sub, org_id)`, tokens or
   webhooks without `org_id` are refused, cross-org `org_id` reassignment is rejected with HTTP 409

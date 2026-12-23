@@ -728,6 +728,9 @@ func (s *Server) handleE2EEPairingSeal(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, store.ErrNotFound):
 		s.writeError(w, http.StatusConflict, "This pairing is not waiting for keys from this device")
 		return
+	case errors.Is(err, store.ErrE2EEVersion):
+		s.writeError(w, http.StatusForbidden, "Only a verified device can verify another")
+		return
 	case err != nil:
 		s.writeError(w, http.StatusInternalServerError, "Failed to store the keys")
 		return
