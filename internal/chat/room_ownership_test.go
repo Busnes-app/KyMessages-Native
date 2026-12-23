@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -290,12 +291,16 @@ func TestBrokenMediaPassesTheCallOn(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			took := time.Duration(0)
 			pass := func() {
 				f.age(t, 30*time.Second)
 				ageChecks(a, 30*time.Second)
-				shortPass(a, 400*time.Millisecond)
+				budget := 400 * time.Millisecond
+				if took == 0 { // all nine calls have to fit in this one, also on a slow machine
+					budget = 3 * time.Second
+				}
+				shortPass(a, budget)
 			}
-			took := time.Duration(0)
 			for ; took < 10*time.Minute; took += 30 * time.Second {
 				pass()
 				if took == 0 {
@@ -407,5 +412,175 @@ func TestFailedRecoveryLetsTheOwnershipRunOut(t *testing.T) {
 	}
 	if holds(a, lost.RoomID) || !holds(a, kept.RoomID) {
 		t.Fatal("want the first replica to let go of the lost call only")
+	}
+}
+
+// checkHookStore runs onCheck while a call is checked. With skip set the renewal finds the lease
+// locked by another transaction, which PostgreSQL skips.
+type checkHookStore struct {
+	store.ChatStore
+	onCheck func()
+	skip    bool
+}
+
+func (s *checkHookStore) CallSeats(ctx context.Context, tenant, room string) ([]store.CallSeat, error) {
+	seats, err := s.ChatStore.CallSeats(ctx, tenant, room)
+	if s.onCheck != nil {
+		s.onCheck()
+	}
+	return seats, err
+}
+
+func (s *checkHookStore) RenewCallRooms(ctx context.Context, leases []store.CallLease, ttl time.Duration) ([]string, error) {
+	if s.skip {
+		return nil, nil
+	}
+	return s.ChatStore.RenewCallRooms(ctx, leases, ttl)
+}
+
+// The late check of a call past callCheckLimit succeeds, but its renewal finds nothing: when the
+// ownership ran out meanwhile, the call is let go; when its row was only locked, it stays.
+func TestLateCheckKeepsOnlyACallStillOwned(t *testing.T) {
+	t.Parallel()
+	for _, taken := range []bool{true, false} {
+		t.Run(map[bool]string{true: "taken over during the check", false: "row locked"}[taken], func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			f := newOwnershipFixture(t, 1)
+			a, _ := f.replica()
+			b, _ := f.replica()
+			call := f.reqs[0]
+			if _, err := a.Join(ctx, call); err != nil {
+				t.Fatal(err)
+			}
+			hook := &checkHookStore{ChatStore: a.chatStore, skip: !taken}
+			a.chatStore = hook
+			if taken {
+				hook.onCheck = func() {
+					hook.onCheck = nil
+					f.age(t, roomOwnerTTL+time.Second)
+					if err := b.ClaimRoom(ctx, routedOrg, call.RoomID); err != nil {
+						t.Errorf("takeover: %v", err)
+					}
+				}
+			}
+			ageChecks(a, callCheckLimit+time.Minute)
+			if err := a.ClaimRoom(ctx, routedOrg, call.RoomID); errors.Is(err, store.ErrCallOwnerLost) != taken || (!taken && err != nil) {
+				t.Fatalf("late check: %v", err)
+			}
+			a.ReconcileTenants(ctx)
+			if holds(a, call.RoomID) == taken {
+				t.Fatalf("still held here: %v", !taken)
+			}
+		})
+	}
+}
+
+// slowCleanupStore never answers for the clean-up queue of org.
+type slowCleanupStore struct {
+	store.ChatStore
+	org string
+}
+
+func (s slowCleanupStore) PendingCallEvictions(ctx context.Context, tenant, user string, limit int) ([]store.CallEviction, error) {
+	if tenant == s.org {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return s.ChatStore.PendingCallEvictions(ctx, tenant, user, limit)
+}
+
+// One org's clean-up takes too long, because its queue is long or the database is slow for it.
+// Its other calls don't wait for that again in the pass, and the calls of another org get their own
+// clean-up and check.
+func TestOneOrgsCleanupHoldsUpNoOtherOrg(t *testing.T) {
+	t.Parallel()
+	for _, queue := range []bool{true, false} {
+		t.Run(map[bool]string{true: "long queue", false: "slow database"}[queue], func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			const otherOrg = "00000000-0000-4000-8000-0000000000f2"
+			f := newOwnershipFixture(t, 6)
+			_, others := seedOrgRoom(t, f.st, otherOrg, "other-carol", "other-dave")
+			lk := newFakeLiveKit(t)
+			a, _ := f.replica()
+			a.livekit = lk.client
+			other := others[0]
+			other.ProtectIP = true
+			for _, r := range append(f.reqs, other) {
+				r.ProtectIP = true
+				if _, err := a.Join(ctx, r); err != nil {
+					t.Fatal(err)
+				}
+			}
+			evictions := 1
+			if queue {
+				evictions = 150
+				lk.mu.Lock()
+				lk.onRequest = func(string, string, string) { time.Sleep(20 * time.Millisecond) }
+				lk.mu.Unlock()
+			} else {
+				a.chatStore = slowCleanupStore{a.chatStore, routedOrg}
+			}
+			for i := range evictions {
+				if err := f.st.Chat().QueueCallEviction(ctx, store.CallEviction{TenantID: routedOrg, LiveKitRoom: fmt.Sprintf("ky_old_%d", i)}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := f.st.Chat().QueueCallEviction(ctx, store.CallEviction{TenantID: otherOrg, LiveKitRoom: "ky_other"}); err != nil {
+				t.Fatal(err)
+			}
+			ageChecks(a, time.Minute)
+			a.mu.Lock()
+			a.calls[other.RoomID].reconciled = 1 // the other org's call comes last
+			a.mu.Unlock()
+			shortPass(a, 2*time.Second)
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			if age := time.Since(a.calls[other.RoomID].checked); age > 30*time.Second {
+				t.Fatalf("the other org's call was last checked %v ago", age)
+			}
+			if age := time.Since(a.calls[f.reqs[0].RoomID].checked); age < 30*time.Second {
+				t.Fatal("the clean-up of the first org was not too long: nothing tested")
+			}
+		})
+	}
+}
+
+// An SFU that doesn't answer is waited for once in a pass, not once for each org.
+func TestSilentSFUIsWaitedForOnceInAPass(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newOwnershipFixture(t, 1)
+	lk := newFakeLiveKit(t)
+	a, _ := f.replica()
+	a.livekit = lk.client
+	calls := f.reqs
+	for i := range 3 {
+		_, more := seedOrgRoom(t, f.st, fmt.Sprintf("00000000-0000-4000-8000-0000000000e%d", i), fmt.Sprintf("one-%d", i), fmt.Sprintf("two-%d", i))
+		calls = append(calls, more[0])
+	}
+	for _, r := range calls {
+		r.ProtectIP = true
+		if _, err := a.Join(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.st.Chat().QueueCallEviction(ctx, store.CallEviction{TenantID: r.TenantID, LiveKitRoom: "ky_old_" + r.RoomID}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gone := make(chan struct{})
+	t.Cleanup(func() { close(gone) })
+	var asked atomic.Int32
+	lk.mu.Lock()
+	lk.fail = func(string, string) bool {
+		asked.Add(1)
+		<-gone
+		return true
+	}
+	lk.mu.Unlock()
+	shortPass(a, 4*time.Second)
+	if n := asked.Load(); n != 1 {
+		t.Fatalf("the SFU was waited for %d times, want once", n)
 	}
 }

@@ -99,8 +99,16 @@ func (m *CallManager) ownedRoomDraining(ctx context.Context, tenant, room string
 		return nil, err
 	}
 	if overdue {
-		if _, err := m.chatStore.RenewCallRooms(ctx, []store.CallLease{lease}, roomOwnerTTL); err != nil {
+		kept, err := m.chatStore.RenewCallRooms(ctx, []store.CallLease{lease}, roomOwnerTTL)
+		if err != nil {
 			return nil, err
+		}
+		if len(kept) == 0 { // ran out during the check, or only locked just now: then the next pass extends it
+			if held, err := m.chatStore.CallRoomHeld(ctx, lease); err != nil {
+				return nil, err
+			} else if !held {
+				return nil, store.ErrCallOwnerLost
+			}
 		}
 	}
 	m.mu.Lock()
@@ -897,17 +905,25 @@ func (m *CallManager) reconcileOwned(ctx context.Context, kept []string) {
 		return cmp.Compare(a.reconciled, b.reconciled)
 	})
 	pass := m.routing.passes.Add(1)
-	var mediaDown error // an SFU that doesn't answer is waited for once in a pass, not once per call
+	// In one pass, an SFU that doesn't answer is waited for once, and so is an org whose clean-up
+	// takes too long for another reason: neither holds up the checks of every other call.
+	var mediaDown error
+	slow := map[string]error{}
 	drain := func(tenant string) func(context.Context) error {
 		return func(ctx context.Context) error {
 			if mediaDown != nil {
 				return mediaDown
 			}
+			if slow[tenant] != nil {
+				return slow[tenant]
+			}
 			dctx, cancel := context.WithTimeout(ctx, m.reconcileTimeout/4)
 			defer cancel()
 			err := m.DrainCleanup(dctx, tenant, "")
-			if err != nil && dctx.Err() != nil {
+			if errors.Is(err, errSFUNoAnswer) {
 				mediaDown = err
+			} else if err != nil && dctx.Err() != nil {
+				slow[tenant] = err
 			}
 			return err
 		}

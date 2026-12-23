@@ -27,19 +27,25 @@ func seedRoutedCall(t *testing.T) (store.Store, string, []JoinCallRequest) {
 
 func seedRoutedRoom(t *testing.T, st store.Store) (string, []JoinCallRequest) {
 	t.Helper()
+	return seedOrgRoom(t, st, routedOrg, "routed-alice", "routed-bob")
+}
+
+// seedOrgRoom adds an active org with a chat room of the two people.
+func seedOrgRoom(t *testing.T, st store.Store, org string, people ...string) (string, []JoinCallRequest) {
+	t.Helper()
 	ctx := context.Background()
 	if err := st.Settings().SetSetting(ctx, "tenancy.mode", "multi"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.Chat().EnsureTenant(ctx, routedOrg); err != nil {
+	if _, err := st.Chat().EnsureTenant(ctx, org); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Chat().ApplyTenantDirectory(ctx, store.TenantDirectoryEntry{TenantID: routedOrg, Status: store.TenantStatusActive, Enabled: true, Valid: true, Revision: 1}); err != nil {
+	if err := st.Chat().ApplyTenantDirectory(ctx, store.TenantDirectoryEntry{TenantID: org, Status: store.TenantStatusActive, Enabled: true, Valid: true, Revision: 1}); err != nil {
 		t.Fatal(err)
 	}
 	var requests []JoinCallRequest
-	for _, id := range []string{"routed-alice", "routed-bob"} {
-		u := &store.User{ID: id, Username: id, SSOProvider: "kyidentity", SSOSubject: id, OrgID: routedOrg, Role: "user", Status: "active"}
+	for _, id := range people {
+		u := &store.User{ID: id, Username: id, SSOProvider: "kyidentity", SSOSubject: id, OrgID: org, Role: "user", Status: "active"}
 		if err := st.Users().CreateUser(ctx, u); err != nil {
 			t.Fatal(err)
 		}
@@ -47,9 +53,9 @@ func seedRoutedRoom(t *testing.T, st store.Store) (string, []JoinCallRequest) {
 		if err := st.Sessions().CreateSession(ctx, &store.Session{TokenHash: hash, UserID: id, CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Hour)}, u.PasswordHash); err != nil {
 			t.Fatal(err)
 		}
-		requests = append(requests, JoinCallRequest{TenantID: routedOrg, UserID: id, SessionHash: hash, DisplayName: id, Audio: true})
+		requests = append(requests, JoinCallRequest{TenantID: org, UserID: id, SessionHash: hash, DisplayName: id, Audio: true})
 	}
-	room := &store.Room{TenantID: routedOrg, Kind: store.RoomKindChannel, CreatedBy: requests[0].UserID, Name: "Room routed"}
+	room := &store.Room{TenantID: org, Kind: store.RoomKindChannel, CreatedBy: requests[0].UserID, Name: "Room routed"}
 	if err := st.Chat().CreateRoom(ctx, room, []string{requests[1].UserID}); err != nil {
 		t.Fatal(err)
 	}
