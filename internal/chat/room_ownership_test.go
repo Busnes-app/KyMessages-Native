@@ -38,6 +38,12 @@ func (s *slowCheckStore) AcquireCallRoom(ctx context.Context, tenant, room, hold
 	return lease, err
 }
 
+// RenewCallRooms is given all the time it needs: the short passes of these tests cut off the
+// checks, and on a busy machine would cut off the renewal too, which has 10 seconds in service.
+func (s *slowCheckStore) RenewCallRooms(ctx context.Context, leases []store.CallLease, ttl time.Duration) ([]string, error) {
+	return s.ChatStore.RenewCallRooms(context.WithoutCancel(ctx), leases, ttl)
+}
+
 func (s *slowCheckStore) reset(delay time.Duration) (checked []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

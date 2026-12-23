@@ -789,6 +789,8 @@ export const changedMembers = (roomId: string): Promise<string[]> => withEngine(
 export const saveUnsent = (m: UnsentMessage): Promise<void> => withEngine((e) => e.unsent.save(m));
 export const refuseUnsent = (key: string, error: string): Promise<void> => withEngine((e) => e.unsent.refuse(key, error));
 export const dropUnsent = (key: string): Promise<void> => withEngine((e) => e.unsent.drop(key));
+/** The same value for as long as this user stays signed in here, across restarts of their device. */
+export const deviceSession = (): unknown => current?.retry;
 export const readUnsent = (key: string): Promise<UnsentMessage | undefined> => withEngine((e) => e.unsent.get(key));
 export const listUnsent = (): Promise<UnsentMessage[]> => withEngine((e) => e.unsent.list());
 

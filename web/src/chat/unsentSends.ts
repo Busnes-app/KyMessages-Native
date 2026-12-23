@@ -1,4 +1,5 @@
-import { isTransient, Transient } from '../crypto/records';
+import { isTransient, sleep, Transient } from '../crypto/records';
+import type { UnsentMessage } from '../crypto/unsent';
 
 // When a message kept from before a reload is sent again by itself, and by which tab.
 
@@ -36,6 +37,51 @@ export async function limitSend<T>(attempt: (signal: AbortSignal) => Promise<T>)
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** How long a send waits for the key server or this device to be available again: longer than the
+ * key server's one-minute limit, shorter than SEND_LIMIT_MS, so the last reason is what shows. */
+export const SEAL_WAIT_MS = 90_000;
+const sealing = new Map<string, Promise<unknown>>();
+
+/**
+ * Seals one message once the room's earlier ones are sealed or failed, which keeps their order.
+ * While the key server or this device is unavailable (a 429 or 503) it tries again: nothing has
+ * left this browser yet. A repeat goes by the kept copy (kept), which says who the message was
+ * for; a message that is not kept is not repeated. After a wait nothing goes out for a user who
+ * signed out meanwhile (session answers another value then).
+ */
+export function sealInOrder(
+  roomId: string,
+  unsent: UnsentMessage | undefined,
+  seal: (unsent: UnsentMessage | undefined) => Promise<string>,
+  kept: (key: string) => Promise<UnsentMessage | undefined>,
+  session: () => unknown,
+  signal?: AbortSignal,
+): Promise<string> {
+  const until = Date.now() + SEAL_WAIT_MS;
+  const mine = session();
+  const before = sealing.get(roomId);
+  const run = (async () => {
+    await before?.catch(() => undefined);
+    let m = unsent;
+    for (let wait = 1000; ; wait = Math.min(2 * wait, 15_000)) {
+      signal?.throwIfAborted();
+      if (session() !== mine) throw new Transient('You signed out before this was sent.');
+      try {
+        return await seal(m);
+      } catch (e) {
+        if (!m || !isTransient(e) || Date.now() + wait > until) throw e;
+        await sleep(wait, signal);
+        m = await kept(m.key).catch(() => undefined);
+        if (!m) throw e;
+      }
+    }
+  })();
+  sealing.set(roomId, run);
+  const done = () => { if (sealing.get(roomId) === run) sealing.delete(roomId); };
+  run.then(done, done);
+  return run;
 }
 
 /** Without browser locks two tabs could both resend, so none does. */

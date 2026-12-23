@@ -439,3 +439,16 @@ describe('keeping messages', () => {
     expect(posts).toEqual([]);
   });
 });
+
+it('goes out by itself, once and in order, when the key server was busy for a moment', async () => {
+  fakeUnsent.busy = 1;
+  const page = await open();
+  say(page, 'first');
+  say(page, 'second');
+  await settle();
+  expect(posts).toEqual([]);
+  expect(page.in.queryByRole('button', { name: 'Retry' })).toBeNull();
+  const written = [...fakeUnsent.kept.values()].sort((a, b) => a.body.localeCompare(b.body)).map((m) => m.key);
+  await waitFor(() => expect(fakeUnsent.kept.size).toBe(0), { timeout: 4000 });
+  expect(posts).toEqual(written);
+});
