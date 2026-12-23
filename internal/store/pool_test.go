@@ -107,8 +107,8 @@ func TestPoolReportBatches(t *testing.T) {
 	}
 	// An org that is gone is not busy: there is nothing left to store for it.
 	grants = append(grants, store.PoolGrant{TenantID: "00000000-0000-4000-8000-0000000000d9", Seq: 1})
-	if busy, err := st.Chat().SetPoolGrants(ctx, grants); err != nil || len(busy) != 0 {
-		t.Fatalf("busy %v %v", busy, err)
+	if stored, busy, err := st.Chat().SetPoolGrants(ctx, grants); err != nil || stored != 1 || len(busy) != 0 {
+		t.Fatalf("stored %d, busy %v, %v, want only a's", stored, busy, err)
 	}
 	for org, want := range map[string]bool{a: true, b: false} {
 		u, err := st.Chat().PoolUsages(ctx, time.Now().UnixMilli(), org)

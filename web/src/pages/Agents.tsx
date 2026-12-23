@@ -129,6 +129,9 @@ const RUNTIME_LABELS: Record<string, string> = {
   hermes: 'Hermes',
 };
 
+// KyIdentity's sign-out of everything (sso.LogoutAgents); it covers no local account.
+const OWNER_SIGNED_OUT = `They also end when the owner signs out everywhere in ${names.account} or gets a new password there.`;
+
 const STATE_BADGE: Record<TokenState, { label: string; className: string }> = {
   active: { label: 'Active', className: 'badge badge-success' },
   revoked: { label: 'Revoked', className: 'badge badge-danger' },
@@ -347,8 +350,8 @@ export const Agents: React.FC = () => {
         Create native bot accounts that connect over HTTPS and WebSockets with a bearer token. Invite a bot into any channel
         from Room Details &rarr; Members.{' '}
         {maxDays !== null
-          ? `Tokens expire after ${maxDays} days (or ${idleDays} days without use), or immediately if the owning user is deactivated. Renew a token before it expires to issue a new one.`
-          : `Tokens expire automatically after ${idleDays} days without use, or immediately if the owning user is deactivated.`}
+          ? `Tokens expire after ${maxDays} days (or ${idleDays} days without use), or immediately if the owning user is deactivated. ${OWNER_SIGNED_OUT} Renew a token before it expires to issue a new one.`
+          : `Tokens expire automatically after ${idleDays} days without use, or immediately if the owning user is deactivated. ${OWNER_SIGNED_OUT}`}
       </p>
 
       {loadError && (

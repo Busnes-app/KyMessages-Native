@@ -66,6 +66,8 @@ func (s *Server) handleInstallerDirectory(w http.ResponseWriter, r *http.Request
 		s.writeError(w, 400, "Invalid directory identity or revision")
 		return
 	}
+	reason, _ := attrs["ky_reason"].(string)
+	paused := !active && reason == sso.LogoutOrgNotActive && (event.Type == "user.created" || event.Type == "user.updated")
 	admin := false
 	if roles, ok := attrs["roles"].([]any); ok {
 		for _, item := range roles {
@@ -77,7 +79,7 @@ func (s *Server) handleInstallerDirectory(w http.ResponseWriter, r *http.Request
 	}
 	sum := sha256.Sum256(append([]byte(event.Type+"\x00"), raw...))
 	digest := hex.EncodeToString(sum[:])
-	revoked, err := s.store.ApplyInstallerDirectory(r.Context(), s.config.SSO.KyIdentityIssuer, subject, event.Type, revision, digest, active, admin, orgID)
+	ended, err := s.store.ApplyInstallerDirectory(r.Context(), s.config.SSO.KyIdentityIssuer, subject, event.Type, revision, digest, active, paused, admin, orgID)
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrDirectoryRefused):
@@ -89,14 +91,21 @@ func (s *Server) handleInstallerDirectory(w http.ResponseWriter, r *http.Request
 		}
 		return
 	}
-	if revoked != "" {
+	var told error
+	if ended != "" && paused {
+		told = s.pauseUser(r.Context(), ended)
+	} else if ended != "" {
 		if s.chatHub != nil {
-			_ = s.chatHub.RevokeUser(r.Context(), revoked)
+			_ = s.chatHub.RevokeUser(r.Context(), ended)
 		}
-		s.revokeAgentsForOwner(r.Context(), revoked)
+		s.revokeAgentsForOwner(r.Context(), ended)
 	}
 	if s.directoryChanged != nil {
 		s.directoryChanged()
+	}
+	if told != nil {
+		s.directoryUnavailable(w, "live connections not told") // the repeat tells them again
+		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

@@ -74,7 +74,7 @@ func TestStoredMessageNoticeOutlivesTheRequest(t *testing.T) {
 	}
 
 	bus := &hangUpBus{}
-	api.SetChatBusForTest(srv, bus)
+	api.SetChatHubForTest(srv, chat.NewHub(bus))
 	send := func(method, path, body, want string, asGuest bool) *httptest.ResponseRecorder {
 		t.Helper()
 		ctx, cancel := context.WithCancel(context.Background())

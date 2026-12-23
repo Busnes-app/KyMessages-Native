@@ -13,13 +13,22 @@ Owns the application adapters around KyIdentity OAuth/OIDC login and the HMAC-SH
   two-minute iat/exp window, jti, subject, back-channel event and no nonce/token_use.
   Multi mode requires a canonical org_id; the database compares it with the subject's account.
   `LogoutClaims.Reason` (`ky_reason`) is `LogoutOrgNotActive` when the org caused the logout,
-  and `LogoutSignInAgain` when KyIdentity was restored from a backup. It checks with
+  and `LogoutSignInAgain` when KyIdentity was restored from a backup. `LogoutClaims.Marker` reads a sid that names no session:
+  `agents.<unix seconds>.<64 hex>` is the person's bot tokens; another word in that form is a newer KyIdentity's and ends
+  nothing. A real KyIdentity sid is 64 hex digits, and any other sid (another provider's may contain a dot) is an ordinary one. It checks with
   the discovery and keys `ReadLogoutKeys` read last (its own copy, used for five minutes, no client secret) and
   never waits for the network. `ErrLogoutUnchecked` says nothing about the token: read the keys and check
   again. A token naming an unknown key is invalid only if the keys were read after it arrived.
 - `revokeTenant` is the one sweep of an org that stopped serving (webhook and tenancy sync): a
   deleted org's members lose their sessions (`DeleteUserSessions`, `OnUserRevoked`), any other org's
   keep them (`PauseUserGrants`, `OnUserPaused`).
+- An inactive `user.created` or `user.updated` with `ky_reason: "org_not_active"` (KyIdentity turned
+  this app off for the person's org or for everyone, in either mode; the org itself stays active) makes
+  an active person `store.UserPaused` (a disabled one stays disabled) and revokes nothing; `OnUserAppOff` then ends sockets and calls. If that
+  fails the delivery fails, and its repeat, although already applied, runs it again while the person is
+  still paused (`TestAppTurnedOffRepeatsTheNotice`). The stored role stays until an active update brings one. That update lifts the pause; any other
+  reason, or none, revokes as usual, also after a pause (`TestAppTurnedOffKeepsSessionsUntilAccessEnds`,
+  `TestInactiveUpdateForAnotherReasonRevokes`, `TestAppTurnedOffInSingleMode`).
 - `user.mfa_reset` uses `ResetDirectoryMFA`: independent reset replay record, credential fence
   and all grant/push deletion commit together without a profile upsert. Newer profile events
   cannot suppress an unseen reset; duplicate reset delivery preserves a later sign-in. Restore
