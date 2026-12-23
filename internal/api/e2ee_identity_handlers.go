@@ -24,13 +24,17 @@ import (
 // The server checks every signature to refuse garbage early; clients verify again. It stores
 // only public keys, signatures and ciphertext it cannot open.
 const (
-	// E2EEBackupMaxSessions and E2EEBackupMaxBytes cap one user's key backup. The whole
-	// database is one capsule member, which ky-primitives caps at 64 MiB, so each user may take
-	// 2 MiB of sealed text (about 1,000 sessions).
+	// E2EEBackupMaxSessions and E2EEBackupMaxBytes cap one user's key backup on a single-tenant
+	// install. The whole database is one capsule member, which ky-primitives caps at 64 MiB, so
+	// each user may take 2 MiB of sealed text (about 930 sessions of 2.2 KiB).
 	E2EEBackupMaxSessions = 2000
 	E2EEBackupMaxBytes    = 2 << 20
-	e2eeBackupPage        = 200
-	e2eeBackupBatch       = 100
+	// E2EEHostedBackupMaxSessions caps it in multi mode, which has no capsule. Only sessions are
+	// counted there (about 45 MB of sealed text): adding up the text of a large backup on every
+	// write would read all of it.
+	E2EEHostedBackupMaxSessions = 20_000
+	e2eeBackupPage              = 200
+	e2eeBackupBatch             = 100
 	// A recovery wrap is version 1 ‖ nonce (12) ‖ AES-256-GCM of the seed (+16): 93 bytes for
 	// the 64-byte master seed and 61 for the 32-byte backup seed. Anything else (a raw seed
 	// uploaded by mistake) is refused.
@@ -513,6 +517,15 @@ func (s *Server) handleE2EEGetBackup(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, map[string]any{"version": version, "generation": m.BackupGeneration, "sessions": out, "more": len(rows) == e2eeBackupPage})
 }
 
+// e2eeBackupCaps answers how many sessions, and how many bytes of them, one key backup may hold;
+// 0 bytes is no byte cap.
+func (s *Server) e2eeBackupCaps() (int, int64) {
+	if s.config.Tenancy.IsMultiTenant() {
+		return E2EEHostedBackupMaxSessions, 0
+	}
+	return E2EEBackupMaxSessions, E2EEBackupMaxBytes
+}
+
 // PUT /api/v1/keys/backup adds sealed sessions; a session already backed up is replaced only
 // by a copy reaching further back.
 func (s *Server) handleE2EEPutBackup(w http.ResponseWriter, r *http.Request) {
@@ -546,7 +559,8 @@ func (s *Server) handleE2EEPutBackup(w http.ResponseWriter, r *http.Request) {
 	// Only a device holding the master key writes the backup: the batch is signed, and checked
 	// against the master key of the version it names inside the write's transaction. The
 	// generation fences it from a deletion signed later.
-	res, err := s.store.E2EE().PutBackupSessions(r.Context(), tenantID, user.ID, req.Version, req.Generation, rows, E2EEBackupMaxSessions, E2EEBackupMaxBytes, proofOf(e2eeid.DomainBackupWrite, msg, req.Signature))
+	maxSessions, maxBytes := s.e2eeBackupCaps()
+	res, err := s.store.E2EE().PutBackupSessions(r.Context(), tenantID, user.ID, req.Version, req.Generation, rows, maxSessions, maxBytes, proofOf(e2eeid.DomainBackupWrite, msg, req.Signature))
 	switch {
 	case errors.Is(err, errProof):
 		s.writeError(w, http.StatusBadRequest, "The backup write is not signed by the current master key")

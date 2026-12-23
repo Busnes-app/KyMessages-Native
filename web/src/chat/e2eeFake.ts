@@ -229,6 +229,7 @@ export const onBackupStateChanged = (fn: (full: boolean) => void) => {
   backupListeners.add(fn);
   return () => backupListeners.delete(fn);
 };
+export const signOutLosesKeys = async () => false;
 const backupListeners = new Set<(full: boolean) => void>();
 /** Says the backup started or stopped refusing sessions, as the engine does. */
 export function setFakeBackupFull(full: boolean): void {

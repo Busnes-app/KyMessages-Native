@@ -1,7 +1,7 @@
 import 'fake-indexeddb/auto';
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { abandonDevice, acceptIdentity, changedMembers, checkRoomIdentities, encryptionReadyFor, encryptionRetry, identityStatus, listUnsent, onIdentityChanged, StaleStatus, ownDeviceVerified, prepareIdentity, restoreIdentity, forgetCryptoStore, keyGeneration, keysArrivedFor, NOT_YET, onRoomKeys, openMessage, receiveRoomKeys, replaceDevice, RETIRE_MS, retireDevice, retryable, retryEncryptionNow, saveUnsent, sealRoomMessage, startE2EE, UNAVAILABLE } from './e2ee';
+import { abandonDevice, acceptIdentity, changedMembers, checkRoomIdentities, encryptionReadyFor, encryptionRetry, identityStatus, listUnsent, onIdentityChanged, StaleStatus, ownDeviceVerified, prepareIdentity, restoreIdentity, forgetCryptoStore, keyGeneration, keysArrivedFor, NOT_YET, onRoomKeys, openMessage, receiveRoomKeys, replaceDevice, RETIRE_MS, retireDevice, retryable, retryEncryptionNow, saveUnsent, sealRoomMessage, signOutLosesKeys, startE2EE, UNAVAILABLE } from './e2ee';
 import { CryptoEngine, EARLY, NotVerified } from '../crypto/engine';
 import { FakeKeyServer, TENANT } from '../crypto/fakeKeyServer';
 import { pqc } from '../pqc/index';
@@ -1775,6 +1775,24 @@ describe('Round 9: correlated reset holds, direct restart, live verdicts & hygie
     await acceptIdentity('u_bob', prevFp, nextFp);
     expect(announced).toHaveBeenCalledTimes(1);
     off();
+  });
+
+  it('knows when signing out would delete keys the full backup did not take', async () => {
+    const server = new FakeKeyServer();
+    serveUser(server, { current: 'u_alice' }, {});
+    expect(await signOutLosesKeys()).toBe(false); // no device
+    const alice = await startE2EE('u_alice');
+    await (await prepareIdentity()).commit();
+    server.join('r1', 'u_alice');
+    await alice.encrypt('r1', { type: 'text', body: 'backed up' });
+    await vi.waitFor(() => expect(server.backups.get('u_alice')?.size).toBe(1));
+    expect(await signOutLosesKeys()).toBe(false);
+    server.backupCap = 1;
+    server.join('r2', 'u_alice');
+    await alice.encrypt('r2', { type: 'text', body: 'refused' });
+    await vi.waitFor(async () => expect(await signOutLosesKeys()).toBe(true));
+    await new Promise((r) => setTimeout(r, 100)); // refused by now, not just queued
+    expect(await signOutLosesKeys()).toBe(true);
   });
 
   it('names the members whose identity changed, until the change is accepted', async () => {

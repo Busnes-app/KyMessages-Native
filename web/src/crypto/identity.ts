@@ -210,7 +210,8 @@ const botOwnerKey = (tenantId: string, botId: string) => `bown:${tenantId}:${bot
 const RETIRING = 'identity:retiring';
 const BACKUP_BATCH = 100;
 const BACKUP_PAGE_MAX = 200;
-const BACKUP_MAX_SESSIONS = 2000;
+/** Ends a restore from a server that never stops paging; well above any server's own cap. */
+const BACKUP_MAX_SESSIONS = 100_000;
 const PAIRING_POLL_MS = 1500;
 /** How long a new device waits for approval: a little past the server's pairing lifetime. */
 const PAIRING_WAIT_MS = 4 * 60_000;
@@ -706,7 +707,7 @@ export class Identity {
         void this.resumeRestore().catch((e: unknown) => this.later(e));
         void this.ctx.locked(() => this.flushBackup(true)).catch((e: unknown) => this.later(e));
         const restoring = (await this.ctx.store.get(RESTORE)) !== undefined;
-        const backupFull = (await this.ctx.store.list('bqf:')).length > 0;
+        const backupFull = await this.holdsRefusedKeys();
         this.backupFull = backupFull;
         return { state: 'verified', fingerprint: fp, restoring, backupFull, ...(problem ? { problem } : {}) };
       }
@@ -742,9 +743,14 @@ export class Identity {
     if (verdict) throw verdict;
   }
 
+  /** Whether room keys are held only here because the key backup is full. */
+  async holdsRefusedKeys(): Promise<boolean> {
+    return (await this.ctx.store.list('bqf:')).length > 0;
+  }
+
   /** Tells the UI when whether refused sessions wait changes; nothing is redone. */
   private async backupStateChanged(): Promise<void> {
-    const full = (await this.ctx.store.list('bqf:')).length > 0;
+    const full = await this.holdsRefusedKeys();
     if (full === this.backupFull) return;
     this.backupFull = full;
     this.ctx.onBackupState?.(full);

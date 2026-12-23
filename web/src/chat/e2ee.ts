@@ -597,6 +597,12 @@ export function onBackupStateChanged(fn: (full: boolean) => void): () => void {
   return () => backupListeners.delete(fn);
 }
 
+/** Whether signing out would delete room keys that the full key backup did not take. */
+export async function signOutLosesKeys(): Promise<boolean> {
+  const e = await Promise.race([current?.engine.catch(() => undefined), new Promise<undefined>((r) => setTimeout(r, DELIST_MS))]);
+  return (await e?.holdsRefusedKeys()) ?? false;
+}
+
 /** Calls fn when this device's identity state or a member's pinned identity changes. */
 export function onIdentityChanged(fn: () => void): () => void {
   identityListeners.add(fn);

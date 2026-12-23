@@ -23,7 +23,7 @@ import './ky-ui/shell.css';
 import { errorMessage, secureFetch } from './api';
 import { browserPushEndpoint, closeShownNotifications, unsubscribeBrowserPush } from './chat/push';
 import { announceSignOut, forgetSearchIndex, onSignOutElsewhere } from './chat/searchIndex';
-import { abandonDevice, forgetCryptoStore, retireDevice } from './chat/e2ee';
+import { abandonDevice, forgetCryptoStore, retireDevice, signOutLosesKeys } from './chat/e2ee';
 import { parseSessionKeyring, parseSettings, parseUser, type SessionUser, type SiteSettings } from './dto';
 import { clearKeyring, initKeyring } from './chat/keyring';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -233,6 +233,9 @@ export const App: React.FC = () => {
   const handleLogout = async () => {
     setError('');
     let retirement: ReturnType<typeof retireDevice> | undefined;
+    if (await signOutLosesKeys().catch(() => false) && !window.confirm(
+      'Your key backup is full, so some messages may only be readable in this browser. If you sign out, you may not be able to read them again. Sign out anyway?',
+    )) return;
     try {
       // The server drops this browser's push subscription with the session, so a refused
       // sign-out leaves notifications as they were.

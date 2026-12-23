@@ -3,12 +3,13 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { App } from './App';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { retireDevice } from './chat/e2ee';
+import { retireDevice, signOutLosesKeys } from './chat/e2ee';
 import { browserPushEndpoint, unsubscribeBrowserPush } from './chat/push';
 
 vi.mock('./chat/e2ee', async () => ({
   ...await import('./chat/e2eeFake'),
   retireDevice: vi.fn(() => ({ wait: Promise.resolve(true), replaceIfRetired: async () => undefined })),
+  signOutLosesKeys: vi.fn(async () => false),
 }));
 vi.mock('./chat/push', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./chat/push')>()),
@@ -124,6 +125,25 @@ it.each([
       expect(container.querySelector('form')).toBeNull();
     } finally { observer.disconnect(); }
   } finally { window.history.replaceState(null, '', '/'); }
+});
+
+it('asks before a sign-out that would delete keys the full backup did not take', async () => {
+  vi.mocked(retireDevice).mockClear();
+  vi.mocked(signOutLosesKeys).mockResolvedValue(true);
+  const logout = vi.fn(async () => json({}));
+  stubServer(logout);
+  const ask = vi.spyOn(window, 'confirm').mockReturnValue(false);
+  render(<App />);
+  fireEvent.click((await screen.findAllByRole('button', { name: 'Sign out' }))[0]);
+  await waitFor(() => expect(ask).toHaveBeenCalledWith(expect.stringMatching(/key backup is full/)));
+  await new Promise((r) => setTimeout(r, 20));
+  expect(retireDevice).not.toHaveBeenCalled();
+  expect(logout).not.toHaveBeenCalled();
+  ask.mockReturnValue(true);
+  fireEvent.click(screen.getAllByRole('button', { name: 'Sign out' })[0]);
+  await waitFor(() => expect(logout).toHaveBeenCalledOnce());
+  vi.mocked(signOutLosesKeys).mockResolvedValue(false);
+  ask.mockRestore();
 });
 
 it('does not automatically start hosted SSO after deliberate sign-out', async () => {
