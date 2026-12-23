@@ -193,7 +193,7 @@ func (m *CallManager) admitSeat(roomID, peerID, userID, tokenRoom string) (seate
 // and the caller should report it rather than claim success.
 func (m *CallManager) Remove(ctx context.Context, roomID, userID string) error {
 	if m.routing != nil {
-		return m.leaveOwned(ctx, roomID, userID, "", false)
+		return m.leaveOwned(ctx, roomID, userID)
 	}
 	return m.removeSingle(ctx, roomID, userID, nil)
 }

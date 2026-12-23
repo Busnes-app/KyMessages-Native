@@ -669,17 +669,17 @@ func TestRoomCallFailedInitialMediaCreationEndsAndRetries(t *testing.T) {
 	}
 }
 
-type failCallDeparture struct {
+type failCallDeparture struct { // the last person's departure: it ends the call
 	store.ChatStore
 	fail bool
 }
 
-func (s *failCallDeparture) QueueOwnedCallSeatRemoval(ctx context.Context, cs *store.CallSession, seat store.CallSeat) error {
+func (s *failCallDeparture) EndOwnedCallSession(ctx context.Context, cs *store.CallSession, endedAt int64) error {
 	if s.fail {
 		s.fail = false
 		return errors.New("injected departure storage failure")
 	}
-	return s.ChatStore.QueueOwnedCallSeatRemoval(ctx, cs, seat)
+	return s.ChatStore.EndOwnedCallSession(ctx, cs, endedAt)
 }
 
 func TestRoomCallTransientDisconnectPreservesCallForRecovery(t *testing.T) {

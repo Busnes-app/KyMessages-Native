@@ -589,7 +589,7 @@ type TenantUser struct {
 }
 
 type ChatStore interface {
-	QueueOwnedCallSeatRemoval(ctx context.Context, cs *CallSession, seat CallSeat) error
+	QueueOwnedCallSeatRemoval(ctx context.Context, cs *CallSession, seats ...CallSeat) error
 	RecoverCallSession(ctx context.Context, lease CallLease) (*CallSession, error)
 	CallSeats(ctx context.Context, tenantID, roomID string) ([]CallSeat, error)
 	AcquireCallRoom(ctx context.Context, tenantID, roomID, holder string, ttl time.Duration) (CallLease, error)
