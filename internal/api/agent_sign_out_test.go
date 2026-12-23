@@ -201,7 +201,7 @@ func TestSignOutEverywhereRepeatsTheNotice(t *testing.T) {
 	signOut("repeat", first, http.StatusOK)
 	closes("repeat", closed)
 
-	for time.Now().Unix() <= at.Unix() { // the next sign-out is at least a second later
+	for time.Now().Unix() <= at.Unix() { // a sign-in is newer from the next second on
 		time.Sleep(10 * time.Millisecond)
 	}
 	a, err := e.st.Agents().GetAgent(ctx, "agt_s6")
@@ -209,7 +209,7 @@ func TestSignOutEverywhereRepeatsTheNotice(t *testing.T) {
 		t.Fatal(err)
 	}
 	renewed := auth.AgentTokenPrefix + crypto.RandomHex(32)
-	if err := e.st.Agents().SetAgentToken(ctx, a.ID, store.AgentTokenExpect{TokenHash: a.TokenHash, State: a.TokenState, Revision: a.TokenRevision}, crypto.SHA256Hex([]byte(renewed)), store.AgentTokenActive, nil, true, store.AgentIssuer{}); err != nil {
+	if err := e.st.Agents().SetAgentToken(ctx, a.ID, store.AgentTokenExpect{TokenHash: a.TokenHash, State: a.TokenState, Revision: a.TokenRevision}, crypto.SHA256Hex([]byte(renewed)), store.AgentTokenActive, nil, true, store.AgentIssuer{UserID: e.user.ID, SignedInAt: time.Now().Unix()}); err != nil {
 		t.Fatal(err)
 	}
 	bot, closed = connect(renewed)
@@ -279,12 +279,13 @@ func TestSignOutEverywhereGoesByTheSignIn(t *testing.T) {
 		}
 		return decode[agentTokenBody](t, w)
 	}
-	signOut := func(at time.Time) {
+	deliver := func(sid string) {
 		t.Helper()
-		if rec := idp.logout(srv, idp.logoutToken(t, map[string]any{"sub": owner.SSOSubject, "org_id": nil, "sid": agentsSID(at)}, nil)); rec.Code != http.StatusOK {
+		if rec := idp.logout(srv, idp.logoutToken(t, map[string]any{"sub": owner.SSOSubject, "org_id": nil, "sid": sid}, nil)); rec.Code != http.StatusOK {
 			t.Fatalf("sign-out = %d %s", rec.Code, rec.Body.String())
 		}
 	}
+	signOut := func(at time.Time) { t.Helper(); deliver(agentsSID(at)) }
 	works := func(step string, bot agentTokenBody, want int) {
 		t.Helper()
 		if w := botDo(t, srv, bot.Token, "GET", "/api/v1/rooms", nil); w.Code != want {
@@ -319,10 +320,20 @@ func TestSignOutEverywhereGoesByTheSignIn(t *testing.T) {
 	bot = rotate(again, bot, http.StatusOK)
 	renewed = rotate(local, renewed, http.StatusOK) // another admin did not sign out
 	third := create(local, "agent-third", owner.ID, http.StatusOK)
-	signOut(now.Add(-10 * time.Second)) // the same sign-out once more
-	works("renewed after signing in again", bot, http.StatusOK)
 	works("renewed by another admin", renewed, http.StatusOK)
 	works("created by another admin", third, http.StatusOK)
+
+	// Another sign-out in the same second can't be told from the first one delivered again. Both end
+	// what another admin issued since; that admin can issue once more.
+	same := agentsSID(now.Add(-10 * time.Second))
+	for _, step := range []string{"another sign-out in the same second", "the same sign-out again"} {
+		deliver(same)
+		works("renewed by another admin, then "+step, renewed, http.StatusUnauthorized)
+		works("created by another admin, then "+step, third, http.StatusUnauthorized)
+		works("renewed after signing in again, then "+step, bot, http.StatusOK)
+		renewed, third = rotate(local, renewed, http.StatusOK), rotate(local, third, http.StatusOK)
+		works("renewed once more after "+step, renewed, http.StatusOK)
+	}
 	signOut(now)
 	works("renewed before the next sign-out", bot, http.StatusUnauthorized)
 	works("renewed by another admin before it", renewed, http.StatusUnauthorized)

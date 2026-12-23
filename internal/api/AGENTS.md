@@ -57,8 +57,8 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   (`TestSignInAgainLogoutExpiresTheSession`). Any other reason, or none, is a sign-out. A sid
   `agents.<unix seconds>.<64 hex>` (`sso.LogoutAgents`: the person signed out everywhere or got a new password) ends only the tokens of the bots they own,
   issued with a sign-in up to the smaller of that time and `iat` (KyIdentity's clock on both sides; an owner still using such a sign-in gets 409 for their own bots, `TestSignOutEverywhereGoesByTheSignIn`), with the bots' sockets and devices (`endOwnerAgentTokens`, audit `agent.owner_signed_out`);
-  sessions, push and calls stay, and a `ky_reason` on it means nothing. It spends no jti: repeated deliveries get 200 and end nothing newer.
-  If the live connections cannot be told, 503; each delivery tells the owner's bots that have no active token, so its repeat reaches them and leaves a renewed one alone (`TestSignOutEverywhereRepeatsTheNotice`).
+  sessions, push and calls stay, and a `ky_reason` on it means nothing. It spends no jti: repeated deliveries get 200 and end no token of a newer sign-in, but do end one another admin issued since (`TestSignOutEverywhereGoesByTheSignIn`).
+  If the live connections cannot be told, 503; each delivery tells the owner's bots that have no active token, so its repeat reaches them and leaves one renewed with a newer sign-in alone (`TestSignOutEverywhereRepeatsTheNotice`).
   A malformed one is 400, another word in that form 200 without effect (`TestSignOutEverywhereEndsBotTokensOnly`). A replica
   older than these reasons takes both for a sign-out and closes an expired session's sockets with `auth.revoked`: every
   replica is updated, and connections to old ones have ended, before KyIdentity sends a reason. Verified logouts for an unprovisioned subject retain an identity fence for
