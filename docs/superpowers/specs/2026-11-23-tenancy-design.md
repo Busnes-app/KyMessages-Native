@@ -772,9 +772,9 @@ Tests each PR must add, beyond its own:
    messages, and still never refuse text.
 2. **Keep server sealing of S3 objects after E5?** *Default:* yes. It costs one AES pass, and it
    keeps pre-E5 files sealed.
-3. **What may an `export_only` session do in KyMessages?** *Default:* nothing; the token is
-   refused (M9). Under E2EE the export is done on the user's own device, before the deletion
-   date. A server export of plaintext rooms from before E2 would be a later feature.
+3. **What may an `export_only` session do in KyMessages?** Read what the
+   browser needs for an export, for one hour (M9). Under E2EE the browser decrypts and writes the
+   files, with the member's own keys.
 4. **A `user.erased` person's messages in shared rooms.** *Default:* tombstone them (body and
    attachments removed, "deleted message" shown). The other choice is to drop the rows, which
    breaks reply chains.
