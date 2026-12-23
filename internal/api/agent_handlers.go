@@ -576,7 +576,7 @@ func (s *Server) revokeAgentsForOwner(ctx context.Context, ownerUserID string) e
 
 // endOwnerAgentTokens answers KyIdentity's logout for the bot tokens of a person who signed out
 // everywhere: those issued up to before end, and nothing else. It spends no jti: a repeated
-// delivery ends nothing newer.
+// delivery ends nothing newer, and tells the live connections again.
 func (s *Server) endOwnerAgentTokens(w http.ResponseWriter, r *http.Request, claims *sso.LogoutClaims, before int64) {
 	owner, ended, err := s.store.Agents().EndOwnerAgentTokens(r.Context(), claims.Subject, claims.OrgID, before, s.config.Tenancy.IsMultiTenant())
 	if errors.Is(err, store.ErrNotFound) {
@@ -588,11 +588,36 @@ func (s *Server) endOwnerAgentTokens(w http.ResponseWriter, r *http.Request, cla
 		return
 	}
 	ctx := context.WithoutCancel(r.Context())
+	told := s.disconnectEndedBots(ctx, owner)
 	for _, a := range ended {
-		s.disconnectBot(ctx, a.UserID)
 		s.audit(ctx, "", r, "agent.owner_signed_out", a.ID, auditFields("revoked", "owner", owner))
 	}
+	if told != nil {
+		log.Printf("[AGENTS] live connections of ended bot tokens not told (KyIdentity sends the sign-out again): %v", told)
+		s.writeError(w, 503, "Logout unavailable")
+		return
+	}
 	s.writeJSON(w, 200, map[string]bool{"logged_out": len(ended) > 0})
+}
+
+// disconnectEndedBots closes the sockets of the owner's bots that have no token, on every
+// replica, whenever it ended: a repeated sign-out reaches those an earlier, failed notice left
+// open. A bot whose token was renewed since stays connected.
+func (s *Server) disconnectEndedBots(ctx context.Context, ownerUserID string) error {
+	if ownerUserID == "" {
+		return nil
+	}
+	agents, err := s.store.Agents().ListAgentsByOwner(ctx, ownerUserID)
+	if err != nil {
+		return err
+	}
+	var failed []error
+	for _, a := range agents {
+		if a.TokenState != store.AgentTokenActive {
+			failed = append(failed, s.chatHub.RevokeUser(ctx, a.UserID))
+		}
+	}
+	return errors.Join(failed...)
 }
 
 // pauseAgentsForOwner closes the sockets of the owner's bots. The tokens stay, refused until the

@@ -11,9 +11,12 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/api"
+	"github.com/Busnes-app/ky_server_base/internal/auth"
+	"github.com/Busnes-app/ky_server_base/internal/chat"
 	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/crypto"
 	"github.com/Busnes-app/ky_server_base/internal/store"
+	"github.com/coder/websocket"
 )
 
 // agentsSID is the sid KyIdentity sends for the bot tokens issued up to at.
@@ -129,6 +132,94 @@ func TestSignOutEverywhereEndsBotTokensOnly(t *testing.T) {
 			t.Fatalf("the same sign-out again = %d, or it ended a newer token", rec.Code)
 		}
 	}
+}
+
+// deafBus loses every notice.
+type deafBus struct{ *chat.MemoryBus }
+
+func (deafBus) PublishUser(context.Context, string, chat.Event) error { return errors.New("bus down") }
+
+// A sign-out that ends the tokens but cannot tell the live connections fails, and its repeat
+// closes them, except a bot whose token was renewed since. Without a repeat the regular session
+// check closes them.
+func TestSignOutEverywhereRepeatsTheNotice(t *testing.T) {
+	t.Parallel()
+	e := newSuspendEnv(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	ts := httptest.NewServer(e.srv)
+	defer ts.Close()
+	signOut := func(step, sid string, want int) {
+		t.Helper()
+		if rec := e.idp.logout(e.srv, e.idp.logoutToken(t, map[string]any{"sub": e.user.SSOSubject, "org_id": suspendOrg, "sid": sid}, nil)); rec.Code != want {
+			t.Fatalf("%s = %d %s, want %d", step, rec.Code, rec.Body.String(), want)
+		}
+	}
+	lost := func(notices func()) {
+		hub := api.SetChatHubForTest(e.srv, chat.NewHub(deafBus{chat.NewMemoryBus()}))
+		notices()
+		api.SetChatHubForTest(e.srv, hub)
+	}
+	// connect returns a live bot connection and a channel that closes with it.
+	connect := func(tok string) (*websocket.Conn, chan struct{}) {
+		t.Helper()
+		ws, closed := dialChat(t, ts, "", tok), make(chan struct{})
+		go func() {
+			defer close(closed)
+			for {
+				if _, _, err := ws.Read(ctx); err != nil {
+					return
+				}
+			}
+		}()
+		return ws, closed
+	}
+	open := func(step string, ws *websocket.Conn) {
+		t.Helper()
+		if err := ws.Ping(ctx); err != nil {
+			t.Fatalf("%s: the bot's connection closed: %v", step, err)
+		}
+	}
+	closes := func(step string, closed chan struct{}) {
+		t.Helper()
+		if <-closed; ctx.Err() != nil {
+			t.Fatalf("%s: the bot's connection stayed open", step)
+		}
+	}
+
+	at := time.Now()
+	first := agentsSID(at)
+	bot, closed := connect(e.botTok)
+	lost(func() {
+		signOut("sign-out, notice lost", first, http.StatusServiceUnavailable)
+		signOut("repeat, notice lost again", first, http.StatusServiceUnavailable)
+	})
+	open("before the notice", bot)
+	if e.authenticated(t, e.botTok) {
+		t.Fatal("the ended token still signs in")
+	}
+	signOut("repeat", first, http.StatusOK)
+	closes("repeat", closed)
+
+	for time.Now().Unix() <= at.Unix() { // a token is newer from the next second on
+		time.Sleep(10 * time.Millisecond)
+	}
+	a, err := e.st.Agents().GetAgent(ctx, "agt_s6")
+	if err != nil {
+		t.Fatal(err)
+	}
+	renewed := auth.AgentTokenPrefix + crypto.RandomHex(32)
+	if err := e.st.Agents().SetAgentToken(ctx, a.ID, store.AgentTokenExpect{TokenHash: a.TokenHash, State: a.TokenState, Revision: a.TokenRevision}, crypto.SHA256Hex([]byte(renewed)), store.AgentTokenActive, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	bot, closed = connect(renewed)
+	signOut("late repeat", first, http.StatusOK)
+	open("renewed since", bot)
+
+	lost(func() { signOut("next sign-out, no repeat", agentsSID(time.Now()), http.StatusServiceUnavailable) })
+	open("before the regular check", bot)
+	api.ChatHubForTest(e.srv).SweepSessionsForTest(ctx)
+	closes("regular check", closed)
 }
 
 type failingAgentStore struct{ store.Store }

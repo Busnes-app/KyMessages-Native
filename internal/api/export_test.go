@@ -13,6 +13,13 @@ import (
 // ChatHubForTest is the server's live socket hub. Test-only.
 func ChatHubForTest(s *Server) *chat.Hub { return s.chatHub }
 
+// SetChatHubForTest replaces the hub the handlers publish on, and returns the one before.
+func SetChatHubForTest(s *Server, h *chat.Hub) *chat.Hub {
+	before := s.chatHub
+	s.chatHub = h
+	return before
+}
+
 // ReconcileCallsForTest runs one call reconciliation tick now. Test-only.
 func ReconcileCallsForTest(s *Server, ctx context.Context) { s.calls.ReconcileTenants(ctx) }
 
