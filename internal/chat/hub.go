@@ -1632,8 +1632,9 @@ func (h *Hub) applyResyncResult(c *Client, seen uint64, want map[string]int64, h
 // resync replaces c's rooms with the store's list. A membership event that lands while
 // the list is loading makes it stale, so it retries; after three races the next sweep does.
 // Unchanged rooms return under read locks without taking Hub.mu.Lock().
-// On store lookup failure (while parent ctx is still active), resync fails closed by closing
-// the socket with 1013 Try Again Later so uncertain memberships never linger.
+// A lookup the store doesn't answer changes nothing: the socket stays for the next sweep, and
+// enforceResyncAge closes it with 1013 once its last completed check is effectiveMaxResyncAge old,
+// so uncertain memberships never linger. Closing at once would add a reconnect to a busy store.
 // Guests have no store membership: the lobby admits them, so they are left alone.
 func (h *Hub) resync(ctx context.Context, c *Client) {
 	if (h.roomGenSource == nil && h.roomSource == nil) || c.isGuest {
@@ -1671,9 +1672,6 @@ func (h *Hub) resync(ctx context.Context, c *Client) {
 		}
 		rcancel()
 		if err != nil {
-			if ctx.Err() == nil {
-				c.kick(websocket.StatusTryAgainLater, "membership resync failed")
-			}
 			return
 		}
 		want := filterWantRooms(c, raw)
@@ -2040,12 +2038,7 @@ func (h *Hub) resyncAll(ctx context.Context) {
 					byTenantUser, err := h.multiTenantBatchRoomGenSource(rctx, job.users)
 					rcancel()
 					if err != nil {
-						if ctx.Err() == nil && sweepCtx.Err() == nil {
-							for _, c := range job.clients {
-								c.kick(websocket.StatusTryAgainLater, "membership resync failed")
-							}
-						}
-						continue
+						continue // unanswered, not refused: see resync
 					}
 					for _, c := range job.clients {
 						k := store.TenantUser{TenantID: normTenant(c.tenantID), UserID: c.userID}
@@ -2147,12 +2140,7 @@ func (h *Hub) resyncAll(ctx context.Context) {
 					byUser, err := h.batchRoomGenSource(rctx, job.tenantID, job.userIDs)
 					rcancel()
 					if err != nil {
-						if ctx.Err() == nil && sweepCtx.Err() == nil {
-							for _, c := range job.clients {
-								c.kick(websocket.StatusTryAgainLater, "membership resync failed")
-							}
-						}
-						continue
+						continue // unanswered, not refused: see resync
 					}
 					for _, c := range job.clients {
 						want := filterWantRooms(c, byUser[c.userID])

@@ -569,14 +569,14 @@ func TestHubDroppedRemovalNotificationBlocksLaterMessageAndEvicts(t *testing.T) 
 	})
 }
 
-func TestHubResyncIntervalBoundedConcurrentAndFailClosed(t *testing.T) {
+func TestHubResyncIntervalBoundedAndConcurrent(t *testing.T) {
 	t.Parallel()
 
 	if defaultResyncInterval > 30*time.Second {
 		t.Fatalf("defaultResyncInterval = %s, want <= 30s", defaultResyncInterval)
 	}
 
-	t.Run("concurrent_batched_resync_and_fail_closed_on_error", func(t *testing.T) {
+	t.Run("concurrent_batched_resync", func(t *testing.T) {
 		t.Parallel()
 		hub := NewHub(NewMemoryBus())
 		defer hub.Close()
@@ -585,12 +585,8 @@ func TestHubResyncIntervalBoundedConcurrentAndFailClosed(t *testing.T) {
 		var inFlight atomic.Int32
 		var maxInFlight atomic.Int32
 		bothEntered := make(chan struct{})
-		var failLookup atomic.Bool
 
 		hub.SetBatchRoomGenSource(func(_ context.Context, tenantID string, userIDs []string) (map[string]map[string]int64, error) {
-			if failLookup.Load() {
-				return nil, errors.New("db timeout")
-			}
 			cur := inFlight.Add(1)
 			defer inFlight.Add(-1)
 			for {
@@ -643,22 +639,99 @@ func TestHubResyncIntervalBoundedConcurrentAndFailClosed(t *testing.T) {
 		if got := maxInFlight.Load(); got < 2 {
 			t.Fatalf("max concurrent batch resync workers = %d, want >= 2", got)
 		}
-
-		// On store lookup failure, resyncAll fails closed by disconnecting uncertain sockets with 1013.
-		failLookup.Store(true)
-		hub.resyncAll(context.Background())
-		for i, c := range []*websocket.Conn{c1, c2} {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_, data, err := c.Read(ctx)
-			cancel()
-			if err == nil {
-				t.Fatalf("client %d expected fail-closed disconnect, got frame: %s", i, data)
-			}
-			if got := websocket.CloseStatus(err); got != websocket.StatusTryAgainLater {
-				t.Fatalf("client %d close status = %v, want StatusTryAgainLater (1013)", i, got)
-			}
-		}
 	})
+}
+
+// A room lookup the store doesn't answer, at connect or in any sweep, is no answer about
+// membership: the socket stays and works, a later answer applies, and only a socket without a
+// completed check for the whole time limit is closed, with 1013.
+func TestHubKeepsSocketsWhenTheRoomLookupIsNotAnswered(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"single", "tenant batch", "multi-tenant batch"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			hub := NewHub(NewMemoryBus())
+			defer hub.Close()
+			hub.resyncInterval, hub.pingInterval = time.Hour, time.Hour // the test runs the sweeps
+			hub.maxResyncAge = time.Hour
+
+			var rooms atomic.Pointer[map[string]int64] // nil: the store does not answer
+			var asked atomic.Int32
+			lookup := func() (map[string]int64, error) {
+				asked.Add(1)
+				if r := rooms.Load(); r != nil {
+					return *r, nil
+				}
+				return nil, context.DeadlineExceeded
+			}
+			hub.SetRoomGenSource(func(context.Context, string, string) (map[string]int64, error) { return lookup() })
+			hub.SetRoomMemberVerifier(func(_ context.Context, _, _ string, users []string) (int64, map[string]bool, error) {
+				return 1, map[string]bool{users[0]: true}, nil // each event is checked by itself before it is sent
+			})
+			switch kind {
+			case "tenant batch":
+				hub.SetBatchRoomGenSource(func(_ context.Context, _ string, users []string) (map[string]map[string]int64, error) {
+					r, err := lookup()
+					return map[string]map[string]int64{users[0]: r}, err
+				})
+			case "multi-tenant batch":
+				hub.SetMultiTenantBatchRoomGenSource(func(_ context.Context, users []store.TenantUser) (map[store.TenantUser]map[string]int64, error) {
+					r, err := lookup()
+					return map[store.TenantUser]map[string]int64{users[0]: r}, err
+				})
+			}
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if conn, err := websocket.Accept(w, r, nil); err == nil {
+					hub.ServeConn(r.Context(), conn, "org", "alice", "sess", []string{"rm_a", "rm_b"})
+				}
+			}))
+			defer srv.Close()
+			conn := dialTestWS(t, "ws"+strings.TrimPrefix(srv.URL, "http"))
+			if ev := readEvent(t, conn); ev.Type != EventHello {
+				t.Fatalf("first frame = %+v, want hello", ev)
+			}
+			gets := func(room, when string) {
+				t.Helper()
+				hub.Dispatch(Event{Type: EventRoomUpdated, RoomID: room, MembershipGen: 1})
+				if ev := readEvent(t, conn); ev.Type != EventRoomUpdated || ev.RoomID != room {
+					t.Fatalf("%s: got %+v, want the update of %s", when, ev, room)
+				}
+			}
+
+			for deadline := time.Now().Add(3 * time.Second); asked.Load() == 0; time.Sleep(time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("no check at connect")
+				}
+			}
+			for range 2 {
+				hub.resyncAll(context.Background())
+			}
+			if asked.Load() < 3 {
+				t.Fatalf("%d lookups, want the one at connect and two sweeps", asked.Load())
+			}
+			gets("rm_a", "after unanswered lookups")
+			gets("rm_b", "after unanswered lookups")
+
+			rooms.Store(&map[string]int64{"rm_b": 1})
+			hub.resyncAll(context.Background())
+			hub.Dispatch(Event{Type: EventRoomUpdated, RoomID: "rm_a", MembershipGen: 1})
+			gets("rm_b", "after an answer without rm_a")
+
+			rooms.Store(nil)
+			hub.mu.RLock()
+			for c := range hub.clients {
+				c.lastRoomSyncAt.Store(time.Now().Add(-hub.maxResyncAge).UnixNano())
+			}
+			hub.mu.RUnlock()
+			hub.resyncAll(context.Background())
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if _, frame, err := conn.Read(ctx); websocket.CloseStatus(err) != websocket.StatusTryAgainLater {
+				t.Fatalf("past the time limit: frame %s, error %v, want close 1013", frame, err)
+			}
+		})
+	}
 }
 
 // waitAsyncDrained waits until the hub has finished every queued dispatch task, so a test's
