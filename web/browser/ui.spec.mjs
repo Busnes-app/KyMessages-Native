@@ -75,8 +75,8 @@ test('production CSP, worker, themes, keyboard, dialog and responsive shell', as
   const csrf = (await context.cookies()).find((c) => c.name === 'ky_csrf').value;
   const made = await page.request.post('/api/v1/rooms', { headers: { 'X-CSRF-Token': csrf }, data: { kind: 'channel', name: `ui-${testInfo.project.name}`, topic: '', is_private: false, member_ids: [] } });
   expect(made.ok()).toBe(true);
+  await page.goto('about:blank'); // the open page would put its own room back into the address
   await page.goto(`/#room=${(await made.json()).room.id}`);
-  await page.reload();
   await expect(page.getByRole('region', { name: 'Conversation' })).toContainText(`ui-${testInfo.project.name}`);
   const uploadInput = page.getByLabel('Upload files');
   await expect(uploadInput).toBeAttached();
