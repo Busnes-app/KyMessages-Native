@@ -156,7 +156,8 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
 - `PurgeDeletedOrgs` is the leased `org_purge` job: per due deleted org, least recently deferred
   first (skipping and auditing `tenancy.staff_org_purge_refused` for `DefaultTenantID` and
   `StaffOrgID`), `purgeTenant` deletes its attachment rows in batches of 200, then
-  the others with `store.PurgeTenantRows`, with no storage request. While the org's sessions have not all ended
+  the others with `store.PurgeTenantRows`, with no storage request. An org's first run only records that its sessions
+  still have to end (`StartTenantPurge`), whatever version deleted it (`TestPurgeOfAnOrgDeletedWithoutARecordOfItsSessions`); a later one goes on. While the org's sessions have not all ended
   both refuse, so nothing of the org goes before that (`awaitRevocation`: the tenancy sync retries that every 10 s, and after an hour
   each run logs `ALERT: deleted org … has waited …`; `TestOrgDeletedWebhookThenPurgeOnAnotherReplica`). After `uploadSettle` (about 20 min from the
   purge's start, so no upload admitted before the deletion can still publish) every attempt deletes

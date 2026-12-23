@@ -397,6 +397,13 @@ func TestTenancySyncDeletedOrgIsPurged(t *testing.T) {
 	if _, err := e.st.Users().GetUserByID(ctx, "usr_purgeme"); err != nil {
 		t.Fatal("purged without the lease")
 	}
+	// The first run has the sessions ended, the next one goes on.
+	if err := e.srv.PurgeDeletedOrgs(ctx, func() bool { return true }); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.kyid.SyncTenancy(ctx, false, false); err != nil {
+		t.Fatal(err)
+	}
 	if err := e.srv.PurgeDeletedOrgs(ctx, func() bool { return true }); err != nil {
 		t.Fatal(err)
 	}
@@ -618,6 +625,80 @@ func TestTenancySyncRetriesAFailedRevocation(t *testing.T) {
 	revoked("the purge")
 }
 
+// An org deleted by a version that recorded no open sessions: its first purge run only records
+// them, and the purge goes on once the tenancy sync has ended them. A purge that had begun before
+// (that version purged the rows first) records nothing.
+func TestPurgeOfAnOrgDeletedWithoutARecordOfItsSessions(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	e := newSyncEnv(t)
+	org, begun := syncOrgID(0), syncOrgID(1)
+	_, tok := createOrgUser(t, e.st, "usr_old", "olduser", "user", org)
+	createOrgUser(t, e.st, "usr_begun", "begunuser", "user", begun)
+	pending := func() []string {
+		t.Helper()
+		ids, err := e.st.Chat().PendingTenantRevocations(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ids
+	}
+	for _, id := range []string{org, begun} {
+		if _, err := e.st.Chat().ApplyTenantLifecycle(ctx, id, store.TenantStatusDeleted, 20); err != nil {
+			t.Fatal(err)
+		}
+		if id == begun {
+			if _, first, err := e.st.Chat().StartTenantPurge(ctx, id, time.Now()); err != nil || !first {
+				t.Fatalf("first purge run = %v, %v", first, err)
+			}
+		}
+		if err := e.st.Chat().CompleteTenantRevocation(ctx, id, true); err != nil { // as that version left it
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := e.st.Chat().StartTenantPurge(ctx, store.DefaultTenantID, time.Now()); !errors.Is(err, store.ErrForbidden) {
+		t.Fatalf("purge of a protected org = %v, want refused", err)
+	}
+	if ids := pending(); len(ids) != 0 {
+		t.Fatalf("pending = %v before the purge", ids)
+	}
+	api.SetPurgeSettleForTest(e.srv, time.Nanosecond)
+	purge := func(user string) error {
+		t.Helper()
+		if err := e.srv.PurgeDeletedOrgs(ctx, func() bool { return true }); err != nil {
+			t.Fatal(err)
+		}
+		_, err := e.st.Users().GetUserByID(ctx, user)
+		return err
+	}
+	for range 2 { // however many runs come before the sync
+		if err := purge("usr_old"); err != nil {
+			t.Fatalf("purged before its sessions ended: %v", err)
+		}
+	}
+	if _, err := e.st.Users().GetUserByID(ctx, "usr_begun"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("purge that had begun: user lookup = %v, want not found", err)
+	}
+	if ids := pending(); !slices.Equal(ids, []string{org}) {
+		t.Fatalf("pending = %v, want %s", ids, org)
+	}
+	e.dir.list(listedOrg{ID: org, Status: "deleted", Revision: 20}, listedOrg{ID: begun, Status: "deleted", Revision: 20})
+	if err := e.kyid.SyncTenancy(ctx, false, false); err != nil {
+		t.Fatal(err)
+	}
+	revoked := func(when string) {
+		t.Helper()
+		if rec := doBearerJSON(t, e.srv, http.MethodGet, "/api/v1/rooms", tok, nil, nil); requestAnswer(rec) != "401 session_revoked" {
+			t.Fatalf("session after %s = %s, want 401 session_revoked", when, requestAnswer(rec))
+		}
+	}
+	revoked("the sync")
+	if err := purge("usr_old"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("purge after its sessions ended: user lookup = %v, want not found", err)
+	}
+	revoked("the purge")
+}
+
 type failingSessions struct {
 	store.SessionStore
 	user string
@@ -741,7 +822,7 @@ func TestOrgDeletedWebhookThenPurgeOnAnotherReplica(t *testing.T) {
 		return err
 	}
 	// It has waited two hours: the first run that found it so recorded when.
-	if _, err := st.Chat().StartTenantPurge(ctx, org, time.Now().Add(-2*time.Hour)); err != nil {
+	if _, _, err := st.Chat().StartTenantPurge(ctx, org, time.Now().Add(-2*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	// And a purge had begun with the attachments.
