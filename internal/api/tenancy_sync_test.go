@@ -1,10 +1,12 @@
 package api_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,17 +14,20 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/ky_server_base/internal/api"
 	"github.com/Busnes-app/ky_server_base/internal/chat"
 	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/crypto"
 	"github.com/Busnes-app/ky_server_base/internal/sso"
 	"github.com/Busnes-app/ky_server_base/internal/store"
+	"github.com/google/uuid"
 )
 
 type listedOrg struct {
@@ -610,6 +615,128 @@ func TestTenancySyncRetriesAFailedRevocation(t *testing.T) {
 		t.Fatalf("purge after the revocation: user lookup = %v, want not found", err)
 	}
 	revoked("the purge")
+}
+
+type failingSessions struct {
+	store.SessionStore
+	user string
+}
+
+func (f failingSessions) DeleteUserSessions(ctx context.Context, userID string) error {
+	if userID == f.user {
+		return errors.New("injected")
+	}
+	return f.SessionStore.DeleteUserSessions(ctx, userID)
+}
+
+// An org whose sessions cannot be ended does not hold up the orgs after it, and stays pending.
+func TestTenancySyncEndsTheOtherOrgsSessions(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	e := newSyncEnv(t)
+	stuck, other := syncOrgID(0), syncOrgID(1)
+	createOrgUser(t, e.st, "usr_stuck", "stuckuser", "user", stuck)
+	_, tok := createOrgUser(t, e.st, "usr_other", "otheruser", "user", other)
+	for _, org := range []string{stuck, other} {
+		if _, err := e.st.Chat().ApplyTenantLifecycle(ctx, org, store.TenantStatusDeleted, 20); err != nil {
+			t.Fatal(err)
+		}
+	}
+	kyid := sso.NewKyIdentityClient(e.cfg.SSO, stoppedStore{Store: e.st, sessions: failingSessions{e.st.Sessions(), "usr_stuck"}})
+	kyid.SetTenancy(e.cfg.Tenancy)
+	if err := kyid.SyncTenancy(ctx, false, false); err == nil {
+		t.Fatal("a failed revocation reported success")
+	}
+	if rec := doBearerJSON(t, e.srv, http.MethodGet, "/api/v1/rooms", tok, nil, nil); requestAnswer(rec) != "401 session_revoked" {
+		t.Fatalf("session of the other org = %s, want 401 session_revoked", requestAnswer(rec))
+	}
+	if ids, err := e.st.Chat().PendingTenantRevocations(ctx); err != nil || !slices.Equal(ids, []string{stuck}) {
+		t.Fatalf("pending = %v, %v; want only %s", ids, err, stuck)
+	}
+}
+
+type stoppedStore struct {
+	store.Store
+	sessions store.SessionStore
+}
+
+func (s stoppedStore) Sessions() store.SessionStore { return s.sessions }
+
+type stoppedSessions struct{ store.SessionStore }
+
+func (stoppedSessions) DeleteUserSessions(context.Context, string) error {
+	return errors.New("stopped")
+}
+
+// A deletion delivered by webhook commits before its sessions end. When the server stops there,
+// another replica's purge waits, says so once that lasts, and runs after the sessions have ended.
+// Not parallel: it reads the process log.
+func TestOrgDeletedWebhookThenPurgeOnAnotherReplica(t *testing.T) {
+	ctx := context.Background()
+	replicas := 0
+	first, second, st, _ := newReplicasWithStore(t, func(st store.Store) store.Store {
+		if replicas++; replicas == 1 {
+			return stoppedStore{Store: st, sessions: stoppedSessions{st.Sessions()}}
+		}
+		return st
+	})
+	org := syncOrgID(0)
+	_, tok := createOrgUser(t, st, "usr_wh", "whuser", "user", org)
+	deliver := func(srv http.Handler) int {
+		t.Helper()
+		body := []byte(`{"org_id":"` + org + `","revision":20}`)
+		hdr, err := syncauth.Sign([]byte(testMultiTenantHMAC), time.Now(), "org.deleted", uuid.NewString(), body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/sso/kyidentity/sync", bytes.NewReader(body))
+		hdr.Apply(req)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	if code := deliver(first); code == http.StatusOK {
+		t.Fatal("deletion acknowledged although no session ended")
+	}
+	if tenant, err := st.Chat().GetTenant(ctx, org); err != nil || tenant.Status != store.TenantStatusDeleted {
+		t.Fatalf("org = %+v, %v; want deleted", tenant, err)
+	}
+	api.SetPurgeSettleForTest(second, time.Nanosecond)
+	var logged bytes.Buffer
+	purge := func() error {
+		t.Helper()
+		logged.Reset()
+		log.SetOutput(&logged)
+		err := second.PurgeDeletedOrgs(ctx, func() bool { return true })
+		log.SetOutput(os.Stderr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = st.Users().GetUserByID(ctx, "usr_wh")
+		return err
+	}
+	// It has waited two hours: the first run that found it so recorded when.
+	if _, err := st.Chat().StartTenantPurge(ctx, org, time.Now().Add(-2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := purge(); err != nil {
+		t.Fatalf("purged before its sessions ended: %v", err)
+	}
+	if want := "deleted org " + org + " has waited 2h0m0s"; !strings.Contains(logged.String(), want) {
+		t.Fatalf("log = %q, want %q", logged.String(), want)
+	}
+	if code := deliver(second); code != http.StatusOK {
+		t.Fatalf("redelivery = %d", code)
+	}
+	if err := purge(); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("purge after the sessions ended: user lookup = %v, want not found", err)
+	}
+	if strings.Contains(logged.String(), "ALERT") {
+		t.Fatalf("still alerting: %q", logged.String())
+	}
+	if rec := doBearerJSON(t, second, http.MethodGet, "/api/v1/rooms", tok, nil, nil); requestAnswer(rec) != "401 session_revoked" {
+		t.Fatalf("session after the purge = %s, want 401 session_revoked", requestAnswer(rec))
+	}
 }
 
 // Both lists are read to their end, however many pages: a person on the 101st page of the erased

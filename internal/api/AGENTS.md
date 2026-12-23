@@ -145,7 +145,9 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
 - `PurgeDeletedOrgs` is the leased `org_purge` job: per due deleted org, least recently deferred
   first (skipping and auditing `tenancy.staff_org_purge_refused` for `DefaultTenantID` and
   `StaffOrgID`), `purgeTenant` deletes its attachment rows in batches of 200 and
-  `store.PurgeTenantRows`, with no storage request. After `uploadSettle` (about 20 min from the
+  `store.PurgeTenantRows`, with no storage request. While the org's sessions have not all ended
+  the latter refuses (`awaitRevocation`: the tenancy sync retries that every 10 s, and after an hour
+  each run logs `ALERT: deleted org … has waited …`; `TestOrgDeletedWebhookThenPurgeOnAnotherReplica`). After `uploadSettle` (about 20 min from the
   purge's start, so no upload admitted before the deletion can still publish) every attempt deletes
   or hides the whole prefix within the job's context, even while queued deletes drain
   (`TestHostedPurgeHidesWhileQueuedDeletesDrain`); it finishes (SFU cleanup, `MarkTenantPurged`) only

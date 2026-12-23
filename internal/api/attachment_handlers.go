@@ -888,7 +888,9 @@ func (s *Server) purgeTenant(ctx context.Context, id string, held func() bool) (
 	if !held() {
 		return 0, "", nil
 	}
-	if err := chat.PurgeTenantRows(ctx, id); err != nil {
+	if err := chat.PurgeTenantRows(ctx, id); errors.Is(err, store.ErrRevocationPending) {
+		return 0, "", s.awaitRevocation(ctx, id)
+	} else if err != nil {
 		return 0, "", err
 	}
 	now := time.Now()
@@ -952,6 +954,24 @@ func (s *Server) purgeTenant(ctx context.Context, id string, held func() bool) (
 		return 0, "", err
 	}
 	return 0, "", nil
+}
+
+// revocationAlertAfter is how long a deleted org may wait for its sessions to end before each purge
+// run names it in the log. Every tenancy sync (10 s) retries that.
+const revocationAlertAfter = time.Hour
+
+// awaitRevocation leaves a purge to the next run while the org's sessions have not all been
+// ended. The first run that finds it so starts the purge's clock, which gives the wait its age.
+func (s *Server) awaitRevocation(ctx context.Context, id string) error {
+	now := time.Now()
+	started, err := s.store.Chat().StartTenantPurge(ctx, id, now)
+	if err != nil {
+		return err
+	}
+	if age := now.Sub(started); age >= revocationAlertAfter {
+		log.Printf("[TENANCY] ALERT: deleted org %s has waited %s for its sessions to end; none of its data is purged before that", id, age.Round(time.Minute))
+	}
+	return nil
 }
 
 // SyncTenancy is the leased tenancy-sync job's tick: incremental, or the daily full read.

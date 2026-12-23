@@ -277,7 +277,10 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
 - Migration 61 adds `tenants.missing_since` and `tenants.purged_at` (`tenancy_sync.go`). The org
   purge deletes a deleted org's attachment rows in batches (`PurgeAttachmentBatch`,
   `DeleteAttachmentRows`), then every other row child first (`PurgeTenantRows`, under the upload
-  commit's tenant lock). Retained charges, `pending_blob_deletes` and every accepted erasure's
+  commit's tenant lock). Every way an org becomes deleted (`ApplyTenantDirectory`,
+  `ApplyTenantLifecycle`) writes its `tenant_pending_revocations` row in the same transaction, and
+  `PurgeTenantRows` refuses it with `ErrRevocationPending` until `CompleteTenantRevocation` says
+  every session was ended: purged first, they would answer as unknown, not `session_revoked`. Retained charges, `pending_blob_deletes` and every accepted erasure's
   state (`user_erasure_state`, `user_erasure_actors`, `user_subjects`) outlive it. The last step,
   `MarkTenantPurged`, is called only after the caller confirmed the org's whole blob prefix empty;
   in one transaction under the tenant lock it refuses while any queued blob delete
@@ -287,8 +290,7 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   and marks the org purged (audited `tenancy.org_purged`). `EraseUser` and `DeactivateForErasure`
   take the same lock and do nothing for a purged org, so a stale erasure cannot recreate state.
   Migration 83 (`hosted_erasure_state`) adds `tenants.purge_check_after` (`DuePurgeTenants(now)`,
-  least recently deferred first, never while the org is in `tenant_pending_revocations`, so its
-  sessions answer `session_revoked` before their users go; `DeferTenantPurge`), `tenants.purge_started_at`
+  least recently deferred first; `DeferTenantPurge`), `tenants.purge_started_at`
   (`StartTenantPurge`, for the upload settle window) and `pending_blob_deletes.uploader_id`.
   `QueueUploadIntent` refuses a deleted org (`ErrForbidden`); `TenantQueuedBlobDeletes` counts an
   org's queued deletes. `DeferPendingBlobDeletes(refs, until)` makes queued deletes due again only

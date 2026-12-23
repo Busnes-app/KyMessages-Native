@@ -101,6 +101,9 @@ func (f *hostedFixture) deleteOrg(t *testing.T, org string) {
 	if _, err := f.st.Chat().ApplyTenantLifecycle(context.Background(), org, store.TenantStatusDeleted, 99); err != nil {
 		t.Fatal(err)
 	}
+	if err := f.st.Chat().CompleteTenantRevocation(context.Background(), org, true); err != nil { // its sessions have ended
+		t.Fatal(err)
+	}
 }
 
 // postErasedCtx is postErased within ctx (a request whose caller gives up).

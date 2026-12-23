@@ -153,7 +153,9 @@ archived under `docs/superpowers/`.
 - In `KY_TENANCY_MODE=multi`, KyIdentity's org list is the authority for each org's status: every
   replica re-reads it in full at start and daily, and incrementally every 5 minutes. An org listed
   as `deleted` has all its data purged (blobs, then rows); the org record stays so it cannot come
-  back. An org the list stops naming is held offline with its data kept, never purged, and a
+  back. The purge waits until all the org's sessions have ended. If that takes over an hour, the
+  log says `[TENANCY] ALERT: deleted org <id> has waited <time>` every 5 minutes: look for the
+  tenancy sync's error next to it, since none of that org's data is removed until it is solved. An org the list stops naming is held offline with its data kept, never purged, and a
   sanity guard stops a short or empty list from taking many orgs offline.
 - In `KY_TENANCY_MODE=multi`, KyIdentity's `user.erased` (a member used Delete everything) deletes
   that person's data: account, bots, attachments, and owned rooms or DMs nobody else uses.

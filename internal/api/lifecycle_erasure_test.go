@@ -104,6 +104,9 @@ func TestLifecycleOrgPurgeWaitsForTheBucket(t *testing.T) {
 	if _, err := f.st.Chat().ApplyTenantLifecycle(ctx, replicaOrgA, store.TenantStatusDeleted, 99); err != nil {
 		t.Fatal(err)
 	}
+	if err := f.st.Chat().CompleteTenantRevocation(ctx, replicaOrgA, true); err != nil { // its sessions have ended
+		t.Fatal(err)
+	}
 	api.SetPurgeSettleForTest(f.srv, time.Nanosecond)
 	purge := func() {
 		t.Helper()

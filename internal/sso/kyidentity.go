@@ -480,8 +480,7 @@ func (k *KyIdentityClient) applyOrgLifecycle(ctx context.Context, eventType stri
 	if tenant.Status != store.TenantStatusActive {
 		// Every member is swept, then the delivery fails if anything did, so KyIdentity
 		// redelivers and the retry sweeps what is left.
-		_, err := k.revokeTenant(ctx, orgID)
-		return err
+		return k.revokePendingTenants(ctx, []string{orgID})
 	}
 	return nil
 }
