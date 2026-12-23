@@ -163,3 +163,37 @@ func TestDirectoryProfileChangeAndRevocationCommitTogether(t *testing.T) {
 	}
 	wantProfile(t, s, u.ID, "user", "active", "hash_dir_rename", true)
 }
+
+// A profile that is UserPaused revokes nothing: the session and the push subscription stay while
+// a pending pairing ends in the same transaction. Going back to active keeps them, also when a
+// second pause came first; inactive after a pause revokes.
+func TestPausedDirectoryProfileKeepsSession(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openRevokeTestStore(t)
+	const hash = "hash_dir_pause"
+	u := &User{ID: "usr_dir_pause", Username: "dirpause", Role: "user", Status: "active", SSOProvider: "kyidentity", SSOSubject: "sub-dir-pause"}
+	revokeTestUser(t, s, u, hash)
+	if _, err := s.db.ExecContext(ctx, s.rebind(`INSERT INTO device_pairings (secret, user_id, expires_at, created_at, authenticated_at) VALUES ('pair', ?, ?, ?, ?)`),
+		u.ID, time.Now().Add(time.Hour).UTC(), time.Now().UTC(), time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	apply := func(status string, revision int64, wantRevoked bool) {
+		t.Helper()
+		changed := *u
+		changed.Status = status
+		if applied, revoked, err := s.Users().ApplyDirectoryProfile(ctx, &changed, DirectoryEvent{ID: uuid.NewString(), Revision: revision}); err != nil || !applied || revoked != wantRevoked {
+			t.Fatalf("%s: applied %v revoked %v, %v", status, applied, revoked, err)
+		}
+		wantProfile(t, s, u.ID, "user", status, hash, !wantRevoked)
+	}
+	apply(UserPaused, 2, false)
+	var pairings int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM device_pairings`).Scan(&pairings); err != nil || pairings != 0 {
+		t.Fatalf("pairings after the pause = %d, %v", pairings, err)
+	}
+	apply(UserPaused, 3, false)
+	apply("active", 4, false)
+	apply(UserPaused, 5, false)
+	apply("inactive", 6, true)
+}

@@ -89,6 +89,7 @@ func newRemovalFixtureWith(t *testing.T, members map[string]string, accountRoles
 	}))
 	t.Cleanup(lk.Close)
 	cfg := newTestConfig(t, testdb.Config(t))
+	cfg.SSO.KyIdentityHMACSecret = testMultiTenantHMAC
 	cfg.RTC.LiveKitURL = lk.URL
 	cfg.RTC.LiveKitAPIKey = "testkey"
 	cfg.RTC.LiveKitAPISecret = "testsecret1234567890"

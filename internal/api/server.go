@@ -81,6 +81,7 @@ type Server struct {
 	logoutFails      attemptLimiter // invalid logout tokens by address, never shared (checkLogout)
 	logoutKeysEvery  time.Duration  // logoutKeysInterval, set by tests
 	directoryChanged func()
+	pauseLive        func(ctx context.Context, userID string) error // pauseUser without its check
 	scim             *scim.Server
 	chatHub          *chat.Hub
 	calls            *chat.CallManager
@@ -445,6 +446,10 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 	kyidentity.OnUserPaused(func(ctx context.Context, userID string) error {
 		return errors.Join(callMgr.RemoveUser(ctx, userID), chatHub.PauseUser(ctx, userID), s.revokeAgentsForOwner(ctx, userID))
 	})
+	s.pauseLive = func(ctx context.Context, userID string) error {
+		return errors.Join(callMgr.RemoveUser(ctx, userID), chatHub.PauseUser(ctx, userID), s.pauseAgentsForOwner(ctx, userID))
+	}
+	kyidentity.OnUserAppOff(s.pauseUser)
 	kyidentity.OnUserErased(func(ctx context.Context, user *store.User) error {
 		return s.eraseUser(ctx, user, revokeUser)
 	})
@@ -931,8 +936,22 @@ func (s *Server) writeStepUp(w http.ResponseWriter, user *store.User) {
 	s.writeJSON(w, http.StatusForbidden, body)
 }
 
-// writeOrgInactive refuses an account whose org is not serving. The code tells clients to keep the
-// session and their local data: the same session works again once the org is active.
+// pauseUser ends the calls and sockets of a person who is store.UserPaused. It reads the status
+// itself, so a late or repeated notice does nothing to someone who is active again.
+func (s *Server) pauseUser(ctx context.Context, userID string) error {
+	user, err := s.store.Users().GetUserByID(ctx, userID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil || user.Status != store.UserPaused {
+		return err
+	}
+	return s.pauseLive(ctx, userID)
+}
+
+// writeOrgInactive refuses an account whose org is not serving, or that is store.UserPaused. The
+// code tells clients to keep the session and their local data: the same session works again once
+// the org, or the person, is active.
 func (s *Server) writeOrgInactive(w http.ResponseWriter) {
 	s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "Organization is suspended or inactive", "code": "org_not_active"})
 }

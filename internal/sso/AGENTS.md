@@ -20,6 +20,13 @@ Owns the application adapters around KyIdentity OAuth/OIDC login and the HMAC-SH
 - `revokeTenant` is the one sweep of an org that stopped serving (webhook and tenancy sync): a
   deleted org's members lose their sessions (`DeleteUserSessions`, `OnUserRevoked`), any other org's
   keep them (`PauseUserGrants`, `OnUserPaused`).
+- An inactive `user.created` or `user.updated` with `ky_reason: "org_not_active"` (KyIdentity turned
+  this app off for the person's org or for everyone, in either mode; the org itself stays active) makes
+  an active person `store.UserPaused` (a disabled one stays disabled) and revokes nothing; `OnUserAppOff` then ends sockets and calls. If that
+  fails the delivery fails, and its repeat, although already applied, runs it again while the person is
+  still paused (`TestAppTurnedOffRepeatsTheNotice`). The stored role stays until an active update brings one. That update lifts the pause; any other
+  reason, or none, revokes as usual, also after a pause (`TestAppTurnedOffKeepsSessionsUntilAccessEnds`,
+  `TestInactiveUpdateForAnotherReasonRevokes`, `TestAppTurnedOffInSingleMode`).
 - `user.mfa_reset` uses `ResetDirectoryMFA`: independent reset replay record, credential fence
   and all grant/push deletion commit together without a profile upsert. Newer profile events
   cannot suppress an unseen reset; duplicate reset delivery preserves a later sign-in. Restore

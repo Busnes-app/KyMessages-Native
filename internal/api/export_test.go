@@ -32,6 +32,22 @@ func LogoutSlotsForTest(s *Server) chan struct{} { return s.logoutVerifies }
 // SetLogoutKeysIntervalForTest sets the least time between two reads of KyIdentity's keys.
 func SetLogoutKeysIntervalForTest(s *Server, d time.Duration) { s.logoutKeysEvery = d }
 
+// OnPauseForTest runs before ahead of every pause of a person's live state; its error is the pause's.
+func OnPauseForTest(s *Server, before func() error) {
+	pause := s.pauseLive
+	s.pauseLive = func(ctx context.Context, userID string) error {
+		if err := before(); err != nil {
+			return err
+		}
+		return pause(ctx, userID)
+	}
+}
+
+// PauseUserForTest is the notice every route sends about a person the app was turned off for.
+func PauseUserForTest(s *Server, ctx context.Context, userID string) error {
+	return s.pauseUser(ctx, userID)
+}
+
 // SetRecoveryClientForTest replaces the KyRecovery pairing client. Test-only: this file is not
 // part of the package build.
 func SetRecoveryClientForTest(s *Server, p recoveryClient) { s.recovery = p }
