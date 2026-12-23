@@ -5,13 +5,14 @@ import { adminFetch, errorMessage, secureFetch } from '../api';
 import { arr, bool, obj, str } from '../dto';
 import { keepStorage } from '../persist';
 import type { CallCrypto } from '../rtc/callE2EE';
-import { Conflict, CryptoEngine, DeviceChanged, EARLY, type ClaimedKey, type DeviceKeys, type KeyServer, type Mail, type QueryResult, type RoomInner } from '../crypto/engine';
+import { Conflict, CryptoEngine, DeviceChanged, EARLY, openStored, type ClaimedKey, type DeviceKeys, type KeyServer, type Mail, type QueryResult, type RoomInner } from '../crypto/engine';
 import type { BackupEntry, DeviceList, IdentityChange, IdentityStatus, KeyringWrapSecrets, MasterKeyRecord, OwnMaster, PairingJoin, PairingOffer } from '../crypto/identity';
+import { readKeyBackup } from '../crypto/identity';
 import { loadCrypto } from '../crypto/index';
 import { expectOriginal, messageFiles, needsOriginal, type OpenedEnvelope } from '../crypto/attachments';
 import { ensurePQC, loadPQC, type BotDevice, type Hybrid } from '../pqc/index';
 import { isTransient, Transient } from '../crypto/records';
-import { type CryptoStore, deleteCryptoStores, openCryptoStore, storedDevices } from '../crypto/store';
+import { copyHistory, type CryptoStore, deleteCryptoStores, openCryptoStore, storedDevices } from '../crypto/store';
 import type { UnsentMessage } from '../crypto/unsent';
 import { parseRoomDetail, type ChatMessage, type E2EEState } from './types';
 
@@ -990,16 +991,39 @@ export async function sealRoomMessage(roomId: string, inner: Omit<RoomInner, 'ro
   return withEngine((e) => e.encrypt(roomId, inner, unsent, signal));
 }
 
+/** What opens stored messages: this browser's device, or an export's copy of the keys. */
+export type Opener = Pick<CryptoEngine, 'decrypt'>;
+
+/**
+ * Opens history without a device: with the room keys this browser holds and, given the secrets
+ * from the account's key, those in the key backup. All of it stays in memory; no device is made and
+ * nothing is written here or on the server. `backupProblem`: why the key backup was not read.
+ */
+export async function openHistory(userId: string, secrets: KeyringWrapSecrets | undefined, signal: AbortSignal, patient: <T>(ask: () => Promise<T>) => Promise<T>):
+  Promise<{ opener: Opener; backupProblem?: unknown }> {
+  await Promise.all([loadCrypto(), loadPQC()]);
+  const store = await copyHistory(userId);
+  const key = await store.pickleKey();
+  const opener: Opener = { decrypt: (m, expect) => openStored(store, key, m, expect) };
+  if (!secrets) return { opener };
+  try {
+    await readKeyBackup(userId, keyServer(signal), store, secrets, patient);
+    return { opener };
+  } catch (backupProblem) {
+    signal.throwIfAborted();
+    return { opener, backupProblem };
+  }
+}
+
 /**
  * Decrypts an e2ee_room_v1 message; any other message is returned as it is. A device that is
  * still starting is never awaited, so neither live events nor history wait on key uploads: the
  * message reads as unavailable and is opened again once the device is up (onRoomKeys).
  */
-export async function openMessage(m: ChatMessage): Promise<ChatMessage> {
+export async function openMessage(m: ChatMessage, e: Opener | undefined = current?.ready): Promise<ChatMessage> {
   if (m.encoding !== 'e2ee_room_v1' || !m.envelope || m.deleted_at) return m;
   const shut = (e2ee: E2EEState): ChatMessage => ({ ...m, body: '', e2ee });
   const gen = keyGen;
-  const e = current?.ready;
   if (!e) return shut({ kind: 'failed', reason: UNAVAILABLE, gen });
   try {
     const r = await e.decrypt({ id: m.id, room_id: m.room_id, sender_id: m.sender_id, body: m.envelope });
@@ -1020,7 +1044,7 @@ export async function openMessage(m: ChatMessage): Promise<ChatMessage> {
 // The envelope an edited message was first sent in, which describes its files; `expect` refuses a
 // substitute before it can claim the index. An open that throws (local storage) is not a verdict:
 // it reads as waiting, and is tried again when keys arrive.
-async function openOriginal(e: CryptoEngine, m: ChatMessage, body: string, expect: ReturnType<typeof expectOriginal>): Promise<OpenedEnvelope> {
+async function openOriginal(e: Opener, m: ChatMessage, body: string, expect: ReturnType<typeof expectOriginal>): Promise<OpenedEnvelope> {
   try {
     return await e.decrypt({ id: m.id, room_id: m.room_id, sender_id: m.sender_id, body }, expect);
   } catch {
@@ -1029,7 +1053,7 @@ async function openOriginal(e: CryptoEngine, m: ChatMessage, body: string, expec
 }
 
 export function openMessages(list: ChatMessage[]): Promise<ChatMessage[]> {
-  return Promise.all(list.map(openMessage));
+  return Promise.all(list.map((m) => openMessage(m)));
 }
 
 export const RETIRE_MS = 5000;

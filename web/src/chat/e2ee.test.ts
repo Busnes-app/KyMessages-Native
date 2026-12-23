@@ -794,7 +794,7 @@ describe('Round 4: the retry pipeline over the real key routes', () => {
       backup = 'down';
       await sealRoomMessage('r1', { type: 'text', body: 'backed up later' });
       await vi.waitFor(() => expect(puts).toBe(1));
-      expect(encryptionRetry()).toEqual({ pending: true, exhausted: false });
+      await vi.waitFor(() => expect(encryptionRetry()).toEqual({ pending: true, exhausted: false }), { interval: 1 });
       // Five scheduled retries, each awaiting a drain that fails, then no more by itself.
       // Each retry fires once the previous one finished (real async work) and scheduled it.
       for (let i = 0; i < 5; i++) await until(() => puts === i + 2);
