@@ -4,6 +4,11 @@ import (
 	"time"
 )
 
+// UserPaused is the status of a person KyIdentity turned the app off for, through no act of their
+// own: refused everywhere as org_not_active, with nothing revoked. Every check for "active"
+// refuses it too.
+const UserPaused = "paused"
+
 // User represents an identity within the system.
 type User struct {
 	ID                 string     `json:"id"`
@@ -12,7 +17,7 @@ type User struct {
 	DisplayName        string     `json:"display_name"`
 	PasswordHash       string     `json:"-"`            // Never serialized to JSON
 	Role               string     `json:"role"`         // "admin", "user", "manager"
-	Status             string     `json:"status"`       // "active", "suspended", "inactive"
+	Status             string     `json:"status"`       // "active", "suspended", "inactive", UserPaused
 	SSOProvider        string     `json:"sso_provider"` // "local", "kyidentity", "scim"
 	SSOSubject         string     `json:"sso_subject,omitempty"`
 	OrgID              string     `json:"org_id,omitempty"`

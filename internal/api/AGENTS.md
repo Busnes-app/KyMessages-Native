@@ -41,13 +41,15 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   5 seconds (`TestLogoutsWithUnknownKeysHoldUpNoOther`). If they can't be read, hold no usable key (`TestLogoutKeepsTheLastUsableKeys`; the last good ones stay in use), or the read began before the token came,
   the answer is 503 and nothing counts (`sso.ErrLogoutUnchecked`, `TestLogoutDuringAKeyOutageIsNotAnInvalidToken`,
   `TestLogoutAfterAKeyRotationIsAcceptedOnRetry`). Accepted logout publishes session-specific WS revocations
-  across pods. In multi mode a logout with `ky_reason: "org_not_active"` (KyIdentity ended the
-  sign-ins because of the org, not the person) revokes nothing. The subject must belong to the token's org (400 otherwise, as
-  for a sign-out); an unknown one is answered 200 and reads nothing (`SSOLogoutAccount`). `refreshOrgStatus` applies
+  across pods. A logout with `ky_reason: "org_not_active"` (KyIdentity ended the
+  sign-ins because of the org, not the person) revokes nothing. If the org (multi mode) or the person is not active, the sessions stay, refused. If both still are,
+  the directory update that pauses the person may be late or lost: it ends the sessions it names as expired (as `sign_in_again` below) before it answers, and takes the person out of their calls; bots have no session and stop with the pause
+  (`refusedMeanwhile`, `TestLogoutBeforeThePersonIsPausedExpiresTheSession`, `TestSingleModeLogoutBeforeTheAppIsTurnedOff`). The subject must belong to the token's org (400 otherwise, as
+  for a sign-out); an unknown one is answered 200 and reads nothing (`SSOLogoutAccount`), but records the fence for a first sign-in under way. `refreshOrgStatus` applies
   KyIdentity's current org list, or answers 503 so it is redelivered; an org already refused is
   not read again, waiting deliveries share one read (`joinedRead`: one at a time, never one that
-  began before the delivery came; `TestLogoutsCausedByTheOrgShareOneRead`), and an active one is left as it is (`TestLogoutCausedByTheOrgKeepsTheSession`).
-  It spends neither jti nor sid, so the same logout sent again without a reason still revokes the
+  began before the delivery came; `TestLogoutsCausedByTheOrgShareOneRead`, `TestLogoutCausedByTheOrgKeepsTheSession`).
+  A logout that keeps the sessions spends neither jti nor sid, so the same logout sent again without a reason still revokes the
   kept session (`TestLogoutAfterOrgNotActiveRevokesTheKeptSession`). `ky_reason: "sign_in_again"`
   (KyIdentity was restored from a backup), in either mode, ends the sessions as expired
   (`ApplySSOSignInAgain`, `Hub.ExpireSession`): 401 `session_expired`, on which apps keep their data;
@@ -214,7 +216,10 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   `auth.revoked`; push skips the org (`ListPushRecipients` joins `tenants.status = 'active'`).
   `OnUserPaused` ends calls, sockets and bot tokens (owners issue new ones after a resume). The
   same sessions work again once the org is active. A deleted org, and a disabled or removed
-  account even while its org is suspended, answers `session_revoked`
+  account even while its org is suspended, answers `session_revoked`. A person KyIdentity turned the
+  app off for (`store.UserPaused`, either mode, whatever the org's status) gets the same answers;
+  `pauseUser` reads the status first, so a late notice does nothing to someone active again, then closes their sockets and their bots', whose tokens stay, refused, also through
+  `ExpireIdleAgents`; turning the app off for one org still ends its bot tokens (the org sweep), for everyone it does not (`TestAppTurnedOffKeepsSessionsUntilAccessEnds`). A call join checks the person and its own session again after it is seated, in both modes, and gives the seat back unless both still serve (`TestCallJoinWhileTheAppIsTurnedOff`, `TestSingleModeCallJoinWhileTheAppIsTurnedOff`)
   (`TestSuspendedOrgRefusesEveryCredentialBeforeRevocation`,
   `TestSuspendThroughSyncClosesSocketAndResumeRestores`, `TestOrgStatesKeepOrEndSessions`,
   `TestMemberDisabledWhileSuspendedIsRevoked`).
@@ -332,7 +337,8 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
 - `POST /api/installer/directory` and the managed suite sync alias verify the protected
   HMAC credential before owned, revision-fenced authority updates. 422 means the delivery can never
   apply (`store.ErrDirectoryRefused`); any other store error is 503 with `Retry-After`
-  (`TestInstallerDirectoryAnswersTemporaryFailuresWith503`).
+  (`TestInstallerDirectoryAnswersTemporaryFailuresWith503`), and so is a pause that live connections
+  could not be told of: the repeat tells them (`TestInstallerAppTurnedOffKeepsSession`).
   So is this server's own setup, record (`store.ErrDirectoryState`) or credential missing or
   unreadable. Every 503 of the route goes through `directoryUnavailable`, which logs a fixed
   category, never the cause.

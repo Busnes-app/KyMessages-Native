@@ -44,6 +44,9 @@ type KyIdentityClient struct {
 	// onUserPaused fires for each member of an org that stopped serving but is not deleted: live
 	// sockets and calls end, sessions stay.
 	onUserPaused func(ctx context.Context, userID string) error
+	// onUserAppOff fires for one person the app was turned off for: if still store.UserPaused, live sockets
+	// and calls end, sessions and bot tokens stay.
+	onUserAppOff func(ctx context.Context, userID string) error
 	// onTenantRevoked fires when an org is suspended or deleted, before its members are revoked.
 	onTenantRevoked func(ctx context.Context, orgID string) error
 	// onUserErased deletes one person's data (user.erased, multi mode); its error fails the
@@ -84,6 +87,11 @@ func (k *KyIdentityClient) OnUserRevoked(fn func(ctx context.Context, userID str
 // being deleted.
 func (k *KyIdentityClient) OnUserPaused(fn func(ctx context.Context, userID string) error) {
 	k.onUserPaused = fn
+}
+
+// OnUserAppOff registers the callback for a person the app was turned off for.
+func (k *KyIdentityClient) OnUserAppOff(fn func(ctx context.Context, userID string) error) {
+	k.onUserAppOff = fn
 }
 
 // BuildAuthURL generates the authorization code URL with PKCE for KyIdentity.
@@ -181,6 +189,9 @@ type DirectoryUser struct {
 	Emails []scimValue `json:"emails"`
 	Roles  []scimValue `json:"roles"`
 	Active bool        `json:"active"`
+	// Reason says why Active is false: LogoutOrgNotActive when the app is off for the person's org
+	// or for everyone. Anything else, or none, means the person's own access ended.
+	Reason string `json:"ky_reason"`
 	Meta   *struct {
 		Version string `json:"version"`
 	} `json:"meta"`
@@ -511,6 +522,8 @@ func (k *KyIdentityClient) upsertDirectoryUser(ctx context.Context, in Directory
 	status := "inactive"
 	if in.Active {
 		status = "active"
+	} else if in.Reason == LogoutOrgNotActive {
+		status = store.UserPaused
 	}
 	email := primaryValue(in.Emails)
 	displayName := in.DisplayName
@@ -543,6 +556,11 @@ func (k *KyIdentityClient) upsertDirectoryUser(ctx context.Context, in Directory
 	}
 	updated := *existing
 	updated.Username, updated.Email, updated.DisplayName, updated.Role, updated.Status = in.UserName, email, displayName, role, status
+	if status == store.UserPaused {
+		// The role waits for the update that lifts the pause, where a change revokes as usual: one
+		// that only comes and goes with the app must not.
+		updated.Role = existing.Role
+	}
 	// A role or status change ends the user's sessions in the same transaction as the profile
 	// and the event ID, so a failure leaves the event to be redelivered (store.ApplyDirectoryProfile).
 	applied, revoked, err := k.store.Users().ApplyDirectoryProfile(ctx, &updated, ev)
@@ -553,6 +571,9 @@ func (k *KyIdentityClient) upsertDirectoryUser(ctx context.Context, in Directory
 		updated.Username = existing.Username
 		applied, revoked, err = k.store.Users().ApplyDirectoryProfile(ctx, &updated, ev)
 	}
+	if err == nil && !applied && status == store.UserPaused {
+		applied = true // maybe a repeat of a delivery that failed after its commit: tell sockets and calls again
+	}
 	if err != nil || !applied {
 		return err
 	}
@@ -560,6 +581,9 @@ func (k *KyIdentityClient) upsertDirectoryUser(ctx context.Context, in Directory
 	// leaves nothing usable; the socket sweep closes what this missed.
 	if revoked && k.onUserRevoked != nil {
 		return k.onUserRevoked(ctx, existing.ID)
+	}
+	if status == store.UserPaused && k.onUserAppOff != nil {
+		return k.onUserAppOff(ctx, existing.ID)
 	}
 	return nil
 }
