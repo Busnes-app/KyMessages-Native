@@ -340,8 +340,9 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   (`TestInstallerDirectoryAnswersTemporaryFailuresWith503`), and so is a pause that live connections
   could not be told of: the repeat tells them (`TestInstallerAppTurnedOffKeepsSession`).
   So is this server's own setup, record (`store.ErrDirectoryState`) or credential missing or
-  unreadable, or the assigned account gone or changed here; a removal applies whatever role the
-  account has here. Every 503 of the route goes through `directoryUnavailable`, which logs a fixed
+  unreadable, or the assigned account another sign-in's here; a removal applies whatever role the
+  account has here, and to one that is gone, while
+  giving access needs the account and its assigned role. Every 503 of the route goes through `directoryUnavailable`, which logs a fixed
   category, never the cause.
 - Installer ownership settings (`installer.*`) are omitted from `extra_settings`.
 - `POST /api/v1/messages/state {ids}` (1–50) answers which messages the caller can still read (a member of the room, in their org), with `deleted` and `edited_at` and never the text; on-device search checks its hits with it. It reads the primary.
