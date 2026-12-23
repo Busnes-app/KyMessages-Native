@@ -97,6 +97,9 @@ func (k *KyIdentityClient) readLogoutKeys(ctx context.Context, began time.Time, 
 		flow.keys.cachedKeys, err = flow.keys.fetchKeys(ctx)
 		flow.keys.fixed = true
 	}
+	if err == nil && !flow.keys.usable() {
+		err = errors.New("no usable signing key among them")
+	}
 	if err != nil {
 		log.Printf("[SSO] KyIdentity's signing keys could not be read for a logout: %v", err)
 	}

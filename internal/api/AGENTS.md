@@ -34,11 +34,11 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   `session_expired`. A browser still gets `auth.revoked` (`TestHubExpiredSessionClosesAnAppWithoutAuthRevoked`).
 - `POST /api/sso/kyidentity/logout` is public and CSRF-exempt: its credential is the verified
   logout_token form field (64 KiB maximum, exactly one). Refused tokens/replays return 400;
-  unavailable storage returns 503. Only invalid tokens count against the client address (60 a minute,
-  8 checked at a time, counted per replica in memory; `checkLogout`), never a valid one: KyIdentity sends very many at once from one address
-  (`TestLogoutLimitCountsInvalidTokensOnly`). A token is checked with the keys already read. One that names
+  unavailable storage returns 503. Tokens are checked first, 8 at a time, and only invalid ones are limited: 400, then 429 after 60 a minute from
+  one client address, counted per replica in memory (`checkLogout`). A valid one always passes: KyIdentity sends very many at once, and others may
+  share its address (`TestLogoutLimitCountsInvalidTokensOnly`). A token is checked with the keys already read. One that names
   another key waits, without holding one of the 8 places, for one shared read of KyIdentity's keys, at most one every
-  5 seconds (`TestLogoutsWithUnknownKeysHoldUpNoOther`). If they can't be read, or the read began before the token came,
+  5 seconds (`TestLogoutsWithUnknownKeysHoldUpNoOther`). If they can't be read, hold no usable key (`TestLogoutKeepsTheLastUsableKeys`; the last good ones stay in use), or the read began before the token came,
   the answer is 503 and nothing counts (`sso.ErrLogoutUnchecked`, `TestLogoutDuringAKeyOutageIsNotAnInvalidToken`,
   `TestLogoutAfterAKeyRotationIsAcceptedOnRetry`). Accepted logout publishes session-specific WS revocations
   across pods. A logout with `ky_reason: "org_not_active"` (KyIdentity ended the
