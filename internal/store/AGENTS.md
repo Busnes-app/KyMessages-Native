@@ -287,7 +287,8 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   and marks the org purged (audited `tenancy.org_purged`). `EraseUser` and `DeactivateForErasure`
   take the same lock and do nothing for a purged org, so a stale erasure cannot recreate state.
   Migration 83 (`hosted_erasure_state`) adds `tenants.purge_check_after` (`DuePurgeTenants(now)`,
-  least recently deferred first; `DeferTenantPurge`), `tenants.purge_started_at`
+  least recently deferred first, never while the org is in `tenant_pending_revocations`, so its
+  sessions answer `session_revoked` before their users go; `DeferTenantPurge`), `tenants.purge_started_at`
   (`StartTenantPurge`, for the upload settle window) and `pending_blob_deletes.uploader_id`.
   `QueueUploadIntent` refuses a deleted org (`ErrForbidden`); `TenantQueuedBlobDeletes` counts an
   org's queued deletes. `DeferPendingBlobDeletes(refs, until)` makes queued deletes due again only

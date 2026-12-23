@@ -568,7 +568,8 @@ type failOnceStore struct {
 func (f *failOnceStore) Sessions() store.SessionStore { return f.sessions }
 
 // A revocation that failed after the status committed is retried on the next read of the same
-// listing: revocation follows the resulting status, not whether this read changed it.
+// listing: revocation follows the resulting status, not whether this read changed it. The org's
+// purge waits for it, and afterwards its sessions still answer session_revoked everywhere.
 func TestTenancySyncRetriesAFailedRevocation(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -581,12 +582,34 @@ func TestTenancySyncRetriesAFailedRevocation(t *testing.T) {
 	if err := kyid.SyncTenancy(ctx, false, false); err == nil {
 		t.Fatal("a failed revocation reported success")
 	}
+	api.SetPurgeSettleForTest(e.srv, time.Nanosecond)
+	purge := func() error {
+		t.Helper()
+		if err := e.srv.PurgeDeletedOrgs(ctx, func() bool { return true }); err != nil {
+			t.Fatal(err)
+		}
+		_, err := e.st.Users().GetUserByID(ctx, "usr_rv")
+		return err
+	}
+	if err := purge(); err != nil {
+		t.Fatalf("purged before its sessions ended: %v", err)
+	}
 	if err := kyid.SyncTenancy(ctx, false, false); err != nil {
 		t.Fatal(err)
 	}
-	if rec := doBearerJSON(t, e.srv, http.MethodGet, "/api/v1/rooms", tok, nil, nil); requestAnswer(rec) != "401 session_revoked" {
-		t.Fatalf("session after the retried revocation = %s, want 401 session_revoked", requestAnswer(rec))
+	revoked := func(when string) {
+		t.Helper()
+		for _, path := range []string{"/api/v1/rooms", "/api/v1/keys/master"} {
+			if rec := doBearerJSON(t, e.srv, http.MethodGet, path, tok, nil, nil); requestAnswer(rec) != "401 session_revoked" {
+				t.Fatalf("%s after %s = %s, want 401 session_revoked", path, when, requestAnswer(rec))
+			}
+		}
 	}
+	revoked("the retried revocation")
+	if err := purge(); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("purge after the revocation: user lookup = %v, want not found", err)
+	}
+	revoked("the purge")
 }
 
 // Both lists are read to their end, however many pages: a person on the 101st page of the erased

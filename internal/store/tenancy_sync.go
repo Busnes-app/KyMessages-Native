@@ -137,9 +137,11 @@ func (c *chatStore) DeletedUnpurgedTenants(ctx context.Context) ([]string, error
 	return c.ids(ctx, `SELECT id FROM tenants WHERE status = 'deleted' AND purged_at IS NULL AND id <> ? AND id NOT IN (SELECT value FROM server_settings WHERE key = ? AND value <> '') ORDER BY id`, DefaultTenantID, TenancyStaffOrgSettingKey)
 }
 
-// DuePurgeTenants lists deleted, unpurged orgs whose next purge check is due at now.
+// DuePurgeTenants lists deleted, unpurged orgs whose next purge check is due at now. An org still
+// waiting for its sessions to end is not due: the purge deletes its users and their sessions, and a
+// session gone before it was ended would answer as unknown, not session_revoked.
 func (c *chatStore) DuePurgeTenants(ctx context.Context, now time.Time) ([]string, error) {
-	return c.ids(ctx, `SELECT id FROM tenants WHERE status = 'deleted' AND purged_at IS NULL AND purge_check_after <= ? AND id <> ? AND id NOT IN (SELECT value FROM server_settings WHERE key = ? AND value <> '') ORDER BY purge_check_after, id`, now.UnixMilli(), DefaultTenantID, TenancyStaffOrgSettingKey)
+	return c.ids(ctx, `SELECT id FROM tenants WHERE status = 'deleted' AND purged_at IS NULL AND purge_check_after <= ? AND NOT EXISTS (SELECT 1 FROM tenant_pending_revocations p WHERE p.tenant_id = tenants.id) AND id <> ? AND id NOT IN (SELECT value FROM server_settings WHERE key = ? AND value <> '') ORDER BY purge_check_after, id`, now.UnixMilli(), DefaultTenantID, TenancyStaffOrgSettingKey)
 }
 
 // DeferTenantPurge postpones a deleted org's next purge check (its objects still await the
