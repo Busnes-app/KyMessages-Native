@@ -29,21 +29,35 @@ func (s *Server) refreshOrgStatus(ctx context.Context, orgID string) error {
 
 // A client that sent logoutFailLimit invalid tokens within logoutFailWindow waits for the rest of
 // it. logoutVerifySlots tokens are checked at a time, so invalid ones that arrive together cannot
-// all pass before the first count.
+// all pass before the first count. logoutKeysInterval is the least time between two reads of
+// KyIdentity's keys; KyIdentity repeats a delivery after a minute.
 const (
-	logoutFailLimit   = 60
-	logoutFailWindow  = time.Minute
-	logoutVerifySlots = 8
+	logoutFailLimit    = 60
+	logoutFailWindow   = time.Minute
+	logoutVerifySlots  = 8
+	logoutKeysInterval = 5 * time.Second
 )
 
 var errLogoutLimited = errors.New("too many invalid logout tokens")
 
-// verifyLogout checks a delivery's token. Only invalid ones count against the client, as with
-// passwords: KyIdentity sends one logout per session, very many at once when an org is suspended,
-// and gives up on a delivery refused too often. Each replica counts in its own memory: a shared count
-// that such a burst makes unreadable would refuse valid ones. sso.ErrLogoutUnchecked is an outage
-// and counts nothing.
+// verifyLogout checks a delivery's token, if need be after reading KyIdentity's keys: without a slot,
+// so tokens that wait for a slow KyIdentity hold up no other. sso.ErrLogoutUnchecked is an outage, or
+// a key newer than the ones just read; it counts nothing.
 func (s *Server) verifyLogout(ctx context.Context, key, token string) (*sso.LogoutClaims, error) {
+	arrived := time.Now()
+	claims, err := s.checkLogout(ctx, key, token, arrived)
+	if errors.Is(err, sso.ErrLogoutUnchecked) {
+		s.kyidentity.ReadLogoutKeys(ctx, s.logoutKeysEvery)
+		claims, err = s.checkLogout(ctx, key, token, arrived)
+	}
+	return claims, err
+}
+
+// checkLogout counts only invalid tokens against the client, as with passwords: KyIdentity sends one
+// logout per session, very many at once when an org is suspended, and gives up on a delivery refused
+// too often. Each replica counts in its own memory: a shared count that such a burst makes unreadable
+// would refuse valid ones.
+func (s *Server) checkLogout(ctx context.Context, key, token string, arrived time.Time) (*sso.LogoutClaims, error) {
 	select {
 	case s.logoutVerifies <- struct{}{}:
 	case <-ctx.Done():
@@ -53,7 +67,7 @@ func (s *Server) verifyLogout(ctx context.Context, key, token string) (*sso.Logo
 	if s.logoutFails.blocked(key, logoutFailLimit) {
 		return nil, errLogoutLimited
 	}
-	claims, err := s.kyidentity.VerifyLogout(ctx, token)
+	claims, err := s.kyidentity.VerifyLogout(ctx, token, arrived)
 	if err != nil && !errors.Is(err, sso.ErrLogoutUnchecked) {
 		s.logoutFails.allow(key, logoutFailLimit, logoutFailWindow)
 	}

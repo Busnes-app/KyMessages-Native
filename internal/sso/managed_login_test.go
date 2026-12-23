@@ -1,6 +1,8 @@
 package sso
 
 import (
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -12,6 +14,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/ky-primitives/applysetup"
 	"github.com/Busnes-app/ky_server_base/internal/config"
@@ -71,12 +74,37 @@ func TestManagedLoginStartReusesDiscoveryButRequiresCredential(t *testing.T) {
 	}
 }
 
-func TestLogoutWithAnUnreadableSecretFileIsUnchecked(t *testing.T) {
+// Checking a logout needs no client secret, and keys that were read are used for five minutes.
+func TestLogoutKeysAreReadWithoutTheSecretAndExpire(t *testing.T) {
 	t.Parallel()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		issuer := "http://" + r.Host
+		if r.URL.Path == "/keys" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]string{{"kty": "RSA", "kid": "k", "alg": "RS256", "n": base64.RawURLEncoding.EncodeToString(key.N.Bytes()), "e": "AQAB"}}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"issuer": issuer, "authorization_endpoint": issuer + "/authorize",
+			"token_endpoint": issuer + "/token", "jwks_uri": issuer + "/keys",
+		})
+	}))
+	defer idp.Close()
 	client := NewKyIdentityClient(config.SSOConfig{Installer: &applysetup.SSO{
-		IssuerURL: "http://127.0.0.1", ClientID: "managed-client", ClientSecretFile: filepath.Join(t.TempDir(), "missing"),
+		IssuerURL: idp.URL, ClientID: "managed-client", ClientSecretFile: filepath.Join(t.TempDir(), "missing"),
 	}}, nil)
-	if _, err := client.VerifyLogout(t.Context(), "token"); !errors.Is(err, ErrLogoutUnchecked) {
-		t.Fatalf("VerifyLogout = %v, want ErrLogoutUnchecked", err)
+	client.ReadLogoutKeys(t.Context(), time.Hour)
+	if _, err := client.logoutVerifier("RS256", "k", time.Now()); err != nil {
+		t.Fatalf("a key just read: %v", err)
+	}
+	if _, err := client.logoutVerifier("ES256", "k", time.Now()); !errors.Is(err, ErrLogoutUnchecked) {
+		t.Fatalf("the key ID with another algorithm = %v, want ErrLogoutUnchecked", err)
+	}
+	client.logoutKeys.read = client.logoutKeys.read.Add(-maxJWKSCacheTTL)
+	if _, err := client.logoutVerifier("RS256", "k", time.Now()); !errors.Is(err, ErrLogoutUnchecked) {
+		t.Fatalf("a key read five minutes ago = %v, want ErrLogoutUnchecked", err)
 	}
 }

@@ -34,10 +34,13 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   `session_expired`. A browser still gets `auth.revoked` (`TestHubExpiredSessionClosesAnAppWithoutAuthRevoked`).
 - `POST /api/sso/kyidentity/logout` is public and CSRF-exempt: its credential is the verified
   logout_token form field (64 KiB maximum, exactly one). Refused tokens/replays return 400;
-  unavailable storage, or KyIdentity keys that can't be read, returns 503 (`sso.ErrLogoutUnchecked`,
-  counted as nothing: `TestLogoutDuringAKeyOutageIsNotAnInvalidToken`). Only invalid tokens count against the client address (60 a minute,
-  8 checked at a time, counted per replica in memory; `verifyLogout`), never a valid one: KyIdentity sends very many at once from one address
-  (`TestLogoutLimitCountsInvalidTokensOnly`). Accepted logout publishes session-specific WS revocations
+  unavailable storage returns 503. Only invalid tokens count against the client address (60 a minute,
+  8 checked at a time, counted per replica in memory; `checkLogout`), never a valid one: KyIdentity sends very many at once from one address
+  (`TestLogoutLimitCountsInvalidTokensOnly`). A token is checked with the keys already read. One that names
+  another key waits, without holding one of the 8 places, for one shared read of KyIdentity's keys, at most one every
+  5 seconds (`TestLogoutsWithUnknownKeysHoldUpNoOther`). If they can't be read, or the read began before the token came,
+  the answer is 503 and nothing counts (`sso.ErrLogoutUnchecked`, `TestLogoutDuringAKeyOutageIsNotAnInvalidToken`,
+  `TestLogoutAfterAKeyRotationIsAcceptedOnRetry`). Accepted logout publishes session-specific WS revocations
   across pods. In multi mode a logout with `ky_reason: "org_not_active"` (KyIdentity ended the
   sign-ins because of the org, not the person) revokes nothing. The subject must belong to the token's org (400 otherwise, as
   for a sign-out); an unknown one is answered 200 and reads nothing (`SSOLogoutAccount`). `refreshOrgStatus` applies
@@ -49,7 +52,9 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   (KyIdentity was restored from a backup), in either mode, ends the sessions as expired
   (`ApplySSOSignInAgain`, `Hub.ExpireSession`): 401 `session_expired`, on which apps keep their data;
   a later logout without a reason makes it `session_revoked`
-  (`TestSignInAgainLogoutExpiresTheSession`). Any other reason, or none, is a sign-out. Verified logouts for an unprovisioned subject retain an identity fence for
+  (`TestSignInAgainLogoutExpiresTheSession`). Any other reason, or none, is a sign-out. A replica
+  older than these reasons takes both for a sign-out and closes an expired session's sockets with `auth.revoked`: every
+  replica is updated, and connections to old ones have ended, before KyIdentity sends a reason. Verified logouts for an unprovisioned subject retain an identity fence for
   the first callback; they do not create an account. Register this URI on the KyIdentity OAuth client.
 - The SSO callback reads the database revocation generation before exchange and carries the
   verified IdP issuer/sid/iat into session issuance. Both device pairing steps inherit that binding.

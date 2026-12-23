@@ -77,8 +77,9 @@ type Server struct {
 	pairing          *devices.PairingService
 	kyidentity       *sso.KyIdentityClient
 	orgStatus        joinedRead     // KyIdentity's org list, read for logouts (refreshOrgStatus)
-	logoutVerifies   chan struct{}  // slots for verifyLogout
-	logoutFails      attemptLimiter // invalid logout tokens by address, never shared (verifyLogout)
+	logoutVerifies   chan struct{}  // slots for checkLogout
+	logoutFails      attemptLimiter // invalid logout tokens by address, never shared (checkLogout)
+	logoutKeysEvery  time.Duration  // logoutKeysInterval, set by tests
 	directoryChanged func()
 	scim             *scim.Server
 	chatHub          *chat.Hub
@@ -439,6 +440,7 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		return errors.Join(callMgr.RemoveUser(ctx, userID), chatHub.RevokeUser(ctx, userID), s.revokeAgentsForOwner(ctx, userID))
 	}
 	s.logoutVerifies = make(chan struct{}, logoutVerifySlots)
+	s.logoutKeysEvery = logoutKeysInterval
 	kyidentity.OnUserRevoked(revokeUser)
 	kyidentity.OnUserPaused(func(ctx context.Context, userID string) error {
 		return errors.Join(callMgr.RemoveUser(ctx, userID), chatHub.PauseUser(ctx, userID), s.revokeAgentsForOwner(ctx, userID))
