@@ -135,8 +135,8 @@ archived under `docs/superpowers/`.
   subscriptions and active WebSocket connections. An org that is only suspended, scheduled for
   deletion or otherwise not active is blocked just as completely (API calls, WebSockets, calls,
   push, guest meeting links), but its members' sessions stay: they work again, within their normal
-  lifetime, once the org is active, and apps keep their local data meanwhile. Bot tokens end with
-  the suspension; owners issue new ones after a resume.
+  lifetime, once the org is active. Bot tokens end with the suspension; owners issue new ones
+  after a resume.
   No new session, MFA challenge or pairing is issued to an inactive org, including one in flight
   when the suspension lands. Org suspension or deletion also ejects that org's meeting guests, waiting or admitted, from the
   lobby, their sockets and their calls on every server instance.
