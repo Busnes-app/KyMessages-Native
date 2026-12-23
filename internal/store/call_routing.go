@@ -334,9 +334,9 @@ func (c *chatStore) RetireStaleCallMedia(ctx context.Context, cs *CallSession, s
 		return false, err
 	}
 	defer tx.Rollback()
-	q := `SELECT COUNT(*) FROM call_sessions cs WHERE cs.id=? AND cs.tenant_id=? AND cs.room_id=? AND cs.ended_at IS NULL AND cs.epoch=? AND cs.livekit_room=?
+	q := `SELECT COUNT(*) FROM call_sessions cs WHERE cs.id=? AND cs.tenant_id=? AND cs.room_id=? AND cs.ended_at IS NULL AND cs.epoch=? AND cs.livekit_room=? AND cs.sfu_server=? AND cs.sfu_generation=?
  AND (cs.sfu_server='' OR EXISTS(SELECT 1 FROM call_server_state o WHERE o.state='open' AND o.server=cs.sfu_server AND o.generation=cs.sfu_generation))`
-	args := []any{cs.ID, cs.TenantID, cs.RoomID, cs.Epoch, cs.LiveKitRoom}
+	args := []any{cs.ID, cs.TenantID, cs.RoomID, cs.Epoch, cs.LiveKitRoom, cs.SFUServer, cs.SFUGeneration}
 	if seat.UserID != "" {
 		q += ` AND EXISTS(SELECT 1 FROM call_seats s WHERE s.call_id=cs.id AND s.user_id=? AND s.peer_id=? AND s.session_hash=? AND s.media_epoch=?)`
 		args = append(args, seat.UserID, seat.PeerID, seat.SessionHash, cs.Epoch)
