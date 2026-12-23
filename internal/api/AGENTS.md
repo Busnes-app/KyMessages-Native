@@ -42,12 +42,13 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   the answer is 503 and nothing counts (`sso.ErrLogoutUnchecked`, `TestLogoutDuringAKeyOutageIsNotAnInvalidToken`,
   `TestLogoutAfterAKeyRotationIsAcceptedOnRetry`). Accepted logout publishes session-specific WS revocations
   across pods. A logout with `ky_reason: "org_not_active"` (KyIdentity ended the
-  sign-ins because of the org, not the person) revokes nothing, also in single mode, where no org is read and only `store.UserPaused` refuses. The subject must belong to the token's org (400 otherwise, as
-  for a sign-out); an unknown one is answered 200 and reads nothing (`SSOLogoutAccount`). `refreshOrgStatus` applies
+  sign-ins because of the org, not the person) revokes nothing. In single mode, where no org is read and the directory update that pauses the person may be late or lost, it ends the sessions it names as expired
+  while the person is still active (as `sign_in_again` below), takes them out of their calls, and does nothing once they are paused; bots have no session and stop with the pause (`TestSingleModeLogoutBeforeTheAppIsTurnedOff`). The subject must belong to the token's org (400 otherwise, as
+  for a sign-out); an unknown one is answered 200 and reads nothing (`SSOLogoutAccount`; in single mode it records the fence for a first sign-in under way). `refreshOrgStatus` applies
   KyIdentity's current org list, or answers 503 so it is redelivered; an org already refused is
   not read again, waiting deliveries share one read (`joinedRead`: one at a time, never one that
   began before the delivery came; `TestLogoutsCausedByTheOrgShareOneRead`), and an active one is left as it is (`TestLogoutCausedByTheOrgKeepsTheSession`).
-  It spends neither jti nor sid, so the same logout sent again without a reason still revokes the
+  In multi mode it spends neither jti nor sid, so the same logout sent again without a reason still revokes the
   kept session (`TestLogoutAfterOrgNotActiveRevokesTheKeptSession`). `ky_reason: "sign_in_again"`
   (KyIdentity was restored from a backup), in either mode, ends the sessions as expired
   (`ApplySSOSignInAgain`, `Hub.ExpireSession`): 401 `session_expired`, on which apps keep their data;
@@ -223,7 +224,7 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   account even while its org is suspended, answers `session_revoked`. A person KyIdentity turned the
   app off for (`store.UserPaused`, either mode, whatever the org's status) gets the same answers;
   `pauseUser` reads the status first, so a late notice does nothing to someone active again, then closes their sockets and their bots', whose tokens stay, refused, also through
-  `ExpireIdleAgents`; turning the app off for one org still ends its bot tokens (the org sweep), for everyone it does not (`TestAppTurnedOffKeepsSessionsUntilAccessEnds`). A call join re-reads the status after it is seated, in both modes, and gives the seat back unless the person is active (`TestCallJoinWhileTheAppIsTurnedOff`, `TestSingleModeCallJoinWhileTheAppIsTurnedOff`)
+  `ExpireIdleAgents`; turning the app off for one org still ends its bot tokens (the org sweep), for everyone it does not (`TestAppTurnedOffKeepsSessionsUntilAccessEnds`). A call join checks the person and its own session again after it is seated, in both modes, and gives the seat back unless both still serve (`TestCallJoinWhileTheAppIsTurnedOff`, `TestSingleModeCallJoinWhileTheAppIsTurnedOff`)
   (`TestSuspendedOrgRefusesEveryCredentialBeforeRevocation`,
   `TestSuspendThroughSyncClosesSocketAndResumeRestores`, `TestOrgStatesKeepOrEndSessions`,
   `TestMemberDisabledWhileSuspendedIsRevoked`).
