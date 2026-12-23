@@ -217,7 +217,7 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   account even while its org is suspended, answers `session_revoked`. A person KyIdentity turned the
   app off for (`store.UserPaused`, either mode, whatever the org's status) gets the same answers;
   `pauseUser` reads the status first, so a late notice does nothing to someone active again, then closes their sockets and their bots', whose tokens stay, refused, also through
-  `ExpireIdleAgents`; turning the app off for one org still ends its bot tokens (the org sweep), for everyone it does not (`TestAppTurnedOffKeepsSessionsUntilAccessEnds`, `TestCallJoinWhileTheAppIsTurnedOff`)
+  `ExpireIdleAgents`; turning the app off for one org still ends its bot tokens (the org sweep), for everyone it does not (`TestAppTurnedOffKeepsSessionsUntilAccessEnds`). A call join re-reads the status after it is seated, in both modes, and gives the seat back unless the person is active (`TestCallJoinWhileTheAppIsTurnedOff`, `TestSingleModeCallJoinWhileTheAppIsTurnedOff`)
   (`TestSuspendedOrgRefusesEveryCredentialBeforeRevocation`,
   `TestSuspendThroughSyncClosesSocketAndResumeRestores`, `TestOrgStatesKeepOrEndSessions`,
   `TestMemberDisabledWhileSuspendedIsRevoked`).

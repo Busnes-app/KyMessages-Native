@@ -178,19 +178,25 @@ func (s *Server) handleCallJoin(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, "Failed to join call")
 		return
 	}
-	// Multi mode: an erasure (or any deactivation) that landed while this join was in flight
-	// gets no seat and no credentials. Erasure deactivates before its final disconnect, so a
-	// join either sees the deactivation here or registered early enough for that disconnect.
-	if s.config.Tenancy.IsMultiTenant() {
-		if fresh, err := s.store.Users().GetUserByID(r.Context(), user.ID); err != nil || fresh.Status != "active" {
-			s.calls.Leave(context.WithoutCancel(r.Context()), roomID, user.ID)
-			if err == nil && fresh.Status == store.UserPaused {
-				s.writeOrgInactive(w)
-				return
-			}
-			s.writeError(w, http.StatusUnauthorized, "Authentication required")
+	// A deactivation (an erasure, a pause) that landed while this join was in flight gets no seat
+	// and no credentials. It changes the status before its final disconnect, so a join either sees
+	// it here or registered early enough for that disconnect.
+	if fresh, err := s.store.Users().GetUserByID(r.Context(), user.ID); err != nil || fresh.Status != "active" {
+		ctx := context.WithoutCancel(r.Context())
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			s.calls.Leave(ctx, roomID, user.ID)
+			s.writeUnavailable(w, err)
 			return
 		}
+		if rmErr := s.calls.Remove(ctx, roomID, user.ID); rmErr != nil {
+			log.Printf("[CALL] SFU room retirement after a refused join remains pending")
+		}
+		if err == nil && fresh.Status == store.UserPaused {
+			s.writeOrgInactive(w)
+			return
+		}
+		s.writeError(w, http.StatusUnauthorized, "Authentication required")
+		return
 	}
 	// A removal from the room that committed while this join was in flight: the seat comes back
 	// out as a removal (retiring any LiveKit room it reached) and its token is never sent.
