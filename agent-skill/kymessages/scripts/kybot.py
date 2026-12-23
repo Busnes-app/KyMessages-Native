@@ -25,6 +25,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import secrets
 import struct
 import sys
@@ -285,6 +286,18 @@ def revision_of(inner: dict) -> int:
     if inner.get("type") != "edit" or type(n) is not int or not 1 <= n <= MAX_REVISION:
         raise ValueError("malformed revision")
     return n
+
+
+def original_ok(o) -> bool:
+    """What an edit says about its message's first envelope is well formed: the browser's
+    parseProvenance, fixed by tests/edit_versions.json."""
+    if not isinstance(o, dict):
+        return False
+    if o.get("kind") == "legacy":
+        rows = o.get("rows", [])
+        return isinstance(rows, list) and len(rows) <= 10 and all(isinstance(r, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", r) for r in rows) and len(set(rows)) == len(rows)
+    return o.get("kind") == "e5" and isinstance(o.get("ref"), str) and re.fullmatch(r"[A-Za-z0-9_-]{8,128}", o["ref"]) is not None \
+        and type(o.get("files")) is int and 0 <= o["files"] <= 10
 
 
 def version_after(kept: list | None, n: int, h: str, proven: bool = True) -> tuple[bool, list | None]:
@@ -764,7 +777,7 @@ class Bot:
         """One stored message, decrypted and checked as the browser checks it, with its file
         descriptors. Any failure is this message's error alone."""
         base = {"id": m.get("id"), "room_id": m.get("room_id"), "sender_id": m.get("sender_id")}
-        version = f"{m.get('sender_id')}\n{m.get('id')}"  # per sender, as in the browser
+        version = f"{m.get('room_id')}\n{m.get('sender_id')}\n{m.get('id')}"  # as in the browser
         if m.get("encoding") != "e2ee_room_v1":
             # An unencrypted copy counts as the original: it never stands in for an edit seen before.
             if m.get("encoding") == "plain_v1" and version in self.st["revisions"]:
@@ -777,7 +790,9 @@ class Bot:
             n = revision_of(inner)
             files, missing = inner.get("files"), {}
             orig = inner.get("original")
-            if inner.get("type") == "edit" and isinstance(orig, dict) and orig.get("kind") == "e5" and orig.get("files"):
+            if inner.get("type") == "edit" and "original" in inner and not original_ok(orig):
+                return {**base, "error": "damaged"}, []
+            if inner.get("type") == "edit" and orig and orig["kind"] == "e5" and orig["files"]:
                 # An E5 edit seals no file keys: they are in the message's first envelope, which
                 # must be this sender's message with the ref and file count the edit names.
                 first, _, err = self._inner(m, m.get("original_body") or "null")
@@ -795,13 +810,13 @@ class Bot:
             show, kept = version_after(self.st["revisions"].get(version), n, hashlib.sha256(base64.b64decode(ct + "=" * (-len(ct) % 4))).hexdigest())
             if not show:
                 return {**base, "error": OLDER}, []
-            if kept:
-                self.st["revisions"][version] = kept
             named = {a.get("id") for a in m.get("attachments") or [] if isinstance(a, dict)}
             out = {**base, "encrypted": True, "type": inner.get("type"), "body": inner.get("body", ""), **missing}
             if descs:
                 out["files"] = [{"attachment_id": f["attachment_id"], "name": f.get("name"), "mime_type": f.get("mime_type"),
                                  "size": f.get("size"), "available": f["attachment_id"] in named} for f in descs]
+            if kept:  # last: a damaged version counts for nothing
+                self.st["revisions"][version] = kept
             return out, descs
         except (KeyError, ValueError, TypeError, AttributeError, RecursionError):  # RecursionError: deeply nested JSON
             return {**base, "error": "damaged"}, []

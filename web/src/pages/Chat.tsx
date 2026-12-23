@@ -1936,6 +1936,7 @@ export const Chat: React.FC<ChatProps> = ({
       // Changed on another device since the editor opened: show what it says now, and let the person decide.
       const row = await fetchMessage(activeRoomId, messageId);
       show(row);
+      if (row.e2ee?.kind === 'decrypted' && row.body === newBody) return; // saved before, and only its answer was lost
       throw new Error(row.body ? `This message was changed on another device. It now says: “${row.body.slice(0, 200)}”. Save again to replace that.` : 'This message was changed on another device. Close the editor and look at it.');
     }
   };

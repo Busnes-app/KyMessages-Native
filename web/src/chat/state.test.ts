@@ -224,6 +224,9 @@ describe('encrypted files', () => {
       ...both(v2, { ...v2, body: '', revision: undefined, edited_at: 30, e2ee: { kind: 'failed', reason: OLDER } }),
       ...both(v2, { ...v2, body: 'in the clear', encoding: 'plain_v1', revision: undefined, edited_at: 30, e2ee: undefined }),
     ]) expect(m.body).toBe('v2');
+    // One number twice: the greater hash, in either order, as every device picks it.
+    const [a, b] = [{ ...v2, body: 'a', revisionHash: 'aa' }, { ...v2, body: 'b', revisionHash: 'bb' }];
+    for (const m of [...both(a, b), ...both(b, a), ...both({ ...a, edited_at: 30 }, b), ...both(b, { ...a, edited_at: 30 })]) expect(m.body).toBe('b');
     // Not readable yet says nothing about the version: the newer time goes on.
     for (const m of both(v2, { ...v2, body: '', revision: undefined, edited_at: 30, e2ee: { kind: 'waiting', gen: 0 } })) expect(m.e2ee?.kind).toBe('waiting');
   });

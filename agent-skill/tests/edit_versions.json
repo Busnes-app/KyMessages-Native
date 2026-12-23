@@ -1,5 +1,5 @@
 {
- "about": "Versions of an edited message (docs/superpowers/specs/2026-11-22-e2ee-design.md, section 4). Run by web/src/crypto/edits.test.ts and agent-skill/tests/test_kybot.py; other clients run the same file.",
+ "about": "Versions of an edited message (docs/superpowers/specs/2026-11-22-e2ee-design.md, section 4). Run by web/src/crypto/edits.test.ts and agent-skill/tests/test_kybot.py; other clients run the same file. A step with complete false is a version that fails any other check (its original, its files): it is damaged and leaves nothing behind. originals: what an edit may say about the envelope the message was first sent in.",
  "hashes": [
   {
    "ciphertext": "A2NpcGhlcnRleHQgYQ",
@@ -57,6 +57,226 @@
   },
   {
    "json": "[1]",
+   "valid": false
+  }
+ ],
+ "originals": [
+  {
+   "original": {
+    "kind": "e5",
+    "ref": "ref-m1-000001",
+    "files": 0
+   },
+   "valid": true
+  },
+  {
+   "original": {
+    "kind": "e5",
+    "ref": "abcdefgh",
+    "files": 10
+   },
+   "valid": true
+  },
+  {
+   "original": {
+    "kind": "e5",
+    "ref": "abcdefg",
+    "files": 0
+   },
+   "valid": false
+  },
+  {
+   "original": {
+    "kind": "e5",
+    "ref": "ref m1 000001",
+    "files": 0
+   },
+   "valid": false
+  },
+  {
+   "original": {
+    "kind": "e5",
+    "ref": "ref-m1-000001\n",
+    "files": 0
+   },
+   "valid": false
+  },
+  {
+   "original": {
+    "kind": "e5",
+    "ref": 5,
+    "files": 0
+   },
+   "valid": false
+  },
+  {
+   "original": {
+    "kind": "e5",
+    "files": 0
+   },
+   "valid": false
+  },
+  {
+   "original": {
+    "kind": "e5",
+    "ref": "ref-m1-000001"
+   },
+   "valid": false
+  },
+  {
+   "original": {
+    "kind": "e5",
+    "ref": "ref-m1-000001",
+    "files": 11
+   },
+   "valid": false
+  },
+  {
+   "original": {
+    "kind": "e5",
+    "ref": "ref-m1-000001",
+    "files": -1
+   },
+   "valid": false
+  },
+  {
+   "original": {
+    "kind": "e5",
+    "ref": "ref-m1-000001",
+    "files": "1"
+   },
+   "valid": false
+  },
+  {
+   "original": {
+    "kind": "e5",
+    "ref": "ref-m1-000001",
+    "files": true
+   },
+   "valid": false
+  },
+  {
+   "original": {
+    "kind": "e5",
+    "ref": "ref-m1-000001",
+    "files": 1.5
+   },
+   "valid": false
+  },
+  {
+   "original": {
+    "kind": "legacy"
+   },
+   "valid": true
+  },
+  {
+   "original": {
+    "kind": "legacy",
+    "rows": []
+   },
+   "valid": true
+  },
+  {
+   "original": {
+    "kind": "legacy",
+    "rows": [
+     "att_0",
+     "att_1",
+     "att_2",
+     "att_3",
+     "att_4",
+     "att_5",
+     "att_6",
+     "att_7",
+     "att_8",
+     "att_9"
+    ]
+   },
+   "valid": true
+  },
+  {
+   "original": {
+    "kind": "legacy",
+    "rows": [
+     "att_0",
+     "att_1",
+     "att_2",
+     "att_3",
+     "att_4",
+     "att_5",
+     "att_6",
+     "att_7",
+     "att_8",
+     "att_9",
+     "att_10"
+    ]
+   },
+   "valid": false
+  },
+  {
+   "original": {
+    "kind": "legacy",
+    "rows": [
+     "att_1",
+     "att_1"
+    ]
+   },
+   "valid": false
+  },
+  {
+   "original": {
+    "kind": "legacy",
+    "rows": [
+     5
+    ]
+   },
+   "valid": false
+  },
+  {
+   "original": {
+    "kind": "legacy",
+    "rows": [
+     [
+      "att_1"
+     ]
+    ]
+   },
+   "valid": false
+  },
+  {
+   "original": {
+    "kind": "legacy",
+    "rows": "att_1"
+   },
+   "valid": false
+  },
+  {
+   "original": {
+    "kind": "legacy",
+    "rows": null
+   },
+   "valid": false
+  },
+  {
+   "original": {
+    "kind": "other"
+   },
+   "valid": false
+  },
+  {
+   "original": {},
+   "valid": false
+  },
+  {
+   "original": [],
+   "valid": false
+  },
+  {
+   "original": "e5",
+   "valid": false
+  },
+  {
+   "original": null,
    "valid": false
   }
  ],
@@ -427,6 +647,52 @@
      "kept": {
       "revision": 9007199254740991,
       "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f"
+     }
+    }
+   ]
+  },
+  {
+   "name": "a damaged version raises nothing",
+   "steps": [
+    {
+     "revision": 1,
+     "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f",
+     "proven": true,
+     "shown": true,
+     "kept": {
+      "revision": 1,
+      "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f"
+     }
+    },
+    {
+     "revision": 7,
+     "hash": "c07f173c35cb889b88144584dcbfe9c93c48fc81ed5dd3cab682dc4acf54c262",
+     "proven": true,
+     "complete": false,
+     "shown": false,
+     "kept": {
+      "revision": 1,
+      "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f"
+     }
+    },
+    {
+     "revision": 1,
+     "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f",
+     "proven": true,
+     "shown": true,
+     "kept": {
+      "revision": 1,
+      "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f"
+     }
+    },
+    {
+     "revision": 2,
+     "hash": "469831fcb0e84fec73522160bf5147e6018838449edca4076b5ffb0005874ca4",
+     "proven": true,
+     "shown": true,
+     "kept": {
+      "revision": 2,
+      "hash": "469831fcb0e84fec73522160bf5147e6018838449edca4076b5ffb0005874ca4"
      }
     }
    ]

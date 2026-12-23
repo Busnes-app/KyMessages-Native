@@ -939,6 +939,7 @@ describe('Native Chat page', () => {
     // jsdom cannot navigate to a download.
     vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
     let failUploads = false;
+    let loseAnswer = false;
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -969,6 +970,10 @@ describe('Native Chat page', () => {
           if (req.expected_edited_at !== lateVersion.edited_at) return json({ error: 'The message was edited meanwhile; reload it' }, 409);
           // As the server does: the edit replaces the body and the first envelope is kept.
           lateVersion = { body: req.body as string, original_body: lateMessage().body, edited_at: lateVersion.edited_at + 10 };
+          if (loseAnswer) {
+            loseAnswer = false;
+            throw new TypeError('network');
+          }
           return json({ message: { ...lateMessage(), ...lateVersion } });
         }
         if (url === '/api/v1/rooms/rm_gen/messages/m_late') return json({ message: { ...lateMessage(), ...lateVersion } });
@@ -1059,6 +1064,19 @@ describe('Native Chat page', () => {
     expect(await screen.findByText('from here')).toBeTruthy();
     expect(patched[2].expected_edited_at).toBe(50);
     expect(JSON.parse(atob((JSON.parse(String(patched[2].body)) as { ciphertext: string }).ciphertext))).toMatchObject({ body: 'from here', revision: 3 });
+
+    // Saved, but the answer was lost: saving again finds its own text there and is done.
+    const mine = screen.getByText('from here').closest('article') as HTMLElement;
+    fireEvent.click(within(mine).getByRole('button', { name: 'Edit message' }));
+    fireEvent.change(within(mine).getByRole('textbox', { name: 'Edit message' }), { target: { value: 'saved once' } });
+    loseAnswer = true;
+    fireEvent.click(within(mine).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(patched).toHaveLength(4));
+    expect(await within(mine).findByRole('alert')).toBeTruthy();
+    fireEvent.click(within(mine).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(within(mine).queryByRole('textbox', { name: 'Edit message' })).toBeNull());
+    expect(screen.getByText('saved once')).toBeTruthy();
+    expect(patched).toHaveLength(5);
 
     // A refused upload is an error on its chip; there is no plaintext retry.
     failUploads = true;

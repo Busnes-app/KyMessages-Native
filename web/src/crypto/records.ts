@@ -23,12 +23,18 @@ export const inboundKey = (senderKey: string, sessionId: string) => `in:${sender
 export const seenKey = (senderKey: string, sessionId: string, index: number) => `seen:${senderKey}:${sessionId}:${index}`;
 /** A version older than one this device has shown (spec §4). */
 export const OLDER = 'This is an older version of this message.';
-/** The newest version of an edited message this device has shown (spec §4): per sender, so an edit
- * someone else sealed for the same message ID counts for nothing here. */
-export const revisionKey = (senderId: string, messageId: string) => `rev:${senderId}:${messageId}`;
+/** The newest version of an edited message this device has shown (spec §4): per room and sender,
+ * so an edit someone else sealed for the same message ID counts for nothing here. */
+export const revisionKey = (m: { room_id: string; sender_id: string; id: string }) => `rev:${m.room_id}:${m.sender_id}:${m.id}`;
 /** revision, and the SHA-256 (hex) of that version's Megolm ciphertext: two versions with one
  * revision are ordered by it, the same way on every client. */
 export interface RevisionRecord { n: number; h: string }
+/** A version's place among a message's: its number, and the SHA-256 (hex) of its ciphertext ("" for number 0). */
+export async function versionOf(n: number, ciphertext: string): Promise<RevisionRecord> {
+  if (n === 0) return { n, h: '' };
+  const bytes = Uint8Array.from(atob(ciphertext), (c) => c.charCodeAt(0));
+  return { n, h: [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map((b) => b.toString(16).padStart(2, '0')).join('') };
+}
 /**
  * Whether version v of a message may be shown after kept, and what is kept then. v.n is 0 for the
  * original and for an edit without a number. One this device could not prove (proven false) may

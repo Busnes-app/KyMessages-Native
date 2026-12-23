@@ -4,7 +4,8 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { CryptoEngine, type RoomInner } from './engine';
 import { FakeKeyServer } from './fakeKeyServer';
 import { loadCryptoSync } from './index';
-import { OLDER, versionAfter, type RevisionRecord } from './records';
+import { messageFiles } from './attachments';
+import { OLDER, versionAfter, versionOf, type RevisionRecord } from './records';
 import { loadPQCFrom } from '../pqc/index';
 import { deleteCryptoStores, openCryptoStore } from './store';
 
@@ -60,29 +61,30 @@ interface Kept { revision: number; hash: string }
 const shared = JSON.parse(readFileSync('../agent-skill/tests/edit_versions.json', 'utf8')) as {
   hashes: { ciphertext: string; sha256: string }[];
   revisions: { json: string; valid: boolean }[];
+  originals: { original: unknown; valid: boolean }[];
   next: { kept: number | null; shown: number; next: number | null }[];
-  sequences: { name: string; steps: { revision?: number; hash: string; proven: boolean; shown: boolean; kept: Kept | null }[] }[];
+  sequences: { name: string; steps: { revision?: number; hash: string; proven: boolean; complete?: boolean; shown: boolean; kept: Kept | null }[] }[];
 };
 
 describe('versions of an edited message', () => {
   it.each(shared.sequences)('follows the shared vectors: $name', ({ steps }) => {
     let kept: RevisionRecord | undefined;
     for (const s of steps) {
-      const r = versionAfter(kept, { n: s.revision ?? 0, h: s.hash }, s.proven);
+      const r = s.complete === false ? { show: false, kept } : versionAfter(kept, { n: s.revision ?? 0, h: s.hash }, s.proven);
       expect({ shown: r.show, kept: r.kept ? { revision: r.kept.n, hash: r.kept.h } : null }).toEqual({ shown: s.shown, kept: s.kept });
       kept = r.kept;
     }
   });
 
   it('reads, counts and hashes as the shared vectors do', async () => {
-    const own = alice as unknown as { nextRevision(i: object): Promise<unknown>; store: { write(w: [string, unknown][], d?: string[]): Promise<void> }; newestVersion(m: { id: string; sender_id: string }, n: number, c: string, p: boolean): Promise<boolean> };
+    const own = alice as unknown as { nextRevision(room: string, i: object): Promise<unknown>; store: { write(w: [string, unknown][], d?: string[]): Promise<void> } };
     for (const { kept, shown, next } of shared.next) {
-      await own.store.write(kept === null ? [] : [['rev:u_alice:m1', { n: kept, h: '' }]], kept === null ? ['rev:u_alice:m1'] : []);
-      const got = own.nextRevision({ message_id: 'm1', revision: shown + 1 });
+      await own.store.write(kept === null ? [] : [['rev:r1:u_alice:m1', { n: kept, h: '' }]], kept === null ? ['rev:r1:u_alice:m1'] : []);
+      const got = own.nextRevision('r1', { message_id: 'm1', revision: shown + 1 });
       if (next === null) await expect(got).rejects.toThrow(/cannot be edited any more/);
       else expect(await got).toBe(next);
     }
-    await own.store.write([], ['rev:u_alice:m1']);
+    await own.store.write([], ['rev:r1:u_alice:m1']);
     for (const { json, valid } of shared.revisions) {
       const real = own.nextRevision;
       own.nextRevision = async () => JSON.parse(json) as unknown;
@@ -90,10 +92,11 @@ describe('versions of an edited message', () => {
       own.nextRevision = real;
       expect([json, await read(alice, sealed)]).toEqual([json, valid ? 'x' : 'This message is damaged.']);
     }
-    for (const [i, { ciphertext, sha256 }] of shared.hashes.entries()) {
-      expect(await own.newestVersion({ id: `h${i}`, sender_id: 'u_bob' }, 1, ciphertext, true)).toBe(true);
-      expect(await (alice as unknown as { store: { get(k: string): Promise<unknown> } }).store.get(`rev:u_bob:h${i}`)).toEqual({ n: 1, h: sha256 });
+    for (const { original, valid } of shared.originals) {
+      expect([original, messageFiles({ type: 'edit', original }, undefined, [], 0) !== undefined]).toEqual([original, valid]);
     }
+    for (const { ciphertext, sha256 } of shared.hashes) expect(await versionOf(1, ciphertext)).toEqual({ n: 1, h: sha256 });
+    expect(await versionOf(0, shared.hashes[0].ciphertext)).toEqual({ n: 0, h: '' });
   });
 
   it('numbers each edit past the newest version its device has shown', async () => {
@@ -159,7 +162,32 @@ describe('versions of an edited message', () => {
     expect(await read(bob, old2)).toBe(OLDER);
   });
 
-  it('counts only its own sender\'s versions of a message', async () => {
+  it('counts nothing of a version that turns out damaged', async () => {
+    const [v1, v9, v2] = [await edit(alice, 'v1', 1), await edit(alice, 'v9', 9), await edit(alice, 'v2', 2)];
+    await bob.receive();
+    expect(await read(bob, v1)).toBe('v1');
+    let asked = 0;
+    const damaged = await bob.decrypt(at(v9), undefined, async (inner) => { asked++; return inner.body !== 'v9'; });
+    expect([damaged, asked]).toEqual([{ state: 'failed', reason: 'This message is damaged.' }, 1]);
+    bob.close();
+    bob = await open('u_bob');
+    expect(await read(bob, v1)).toBe('v1');
+    expect(await bob.decrypt(at(v2), undefined, async () => true)).toMatchObject({ inner: { body: 'v2' }, version: { n: 2 } });
+    // An older one is refused before anything else of it is looked at.
+    expect(await bob.decrypt(at(v1), undefined, async () => { asked++; return true; })).toEqual({ state: 'failed', reason: OLDER });
+    expect(asked).toBe(1);
+  });
+
+  it('refuses a version when a newer one was shown while it was being checked', async () => {
+    const [v0, v1, v2] = [await seal(alice, { type: 'text', body: 'v0' }), await edit(alice, 'v1', 1), await edit(alice, 'v2', 2)];
+    await bob.receive();
+    // As another tab of this browser does.
+    const during = (newer: string) => async () => (await read(bob, newer)) !== OLDER;
+    expect(await bob.decrypt(at(v0), undefined, during(v1))).toEqual({ state: 'failed', reason: OLDER });
+    expect(await bob.decrypt(at(v1), undefined, during(v2))).toEqual({ state: 'failed', reason: OLDER });
+  });
+
+  it('counts only its own room\'s and sender\'s versions of a message', async () => {
     const carol = await open('u_carol');
     await (await carol.prepareIdentity()).commit();
     server.join('r1', 'u_carol');
@@ -172,6 +200,13 @@ describe('versions of an edited message', () => {
     }
     expect(await revision(alice, await edit(alice, 'v2', 1))).toBe(2);
     expect(await bob.wasEdited({ ...at(v1), sender_id: 'u_dora' })).toBe(false);
+    // The same ID in another room is another message too.
+    server.join('r2', 'u_alice', 'u_bob');
+    const there = { ...at(await alice.encrypt('r2', { type: 'edit', body: 'there', message_id: 'm1', revision: 9 })), room_id: 'r2' };
+    await bob.receive();
+    for (const e of [alice, bob]) expect(await e.decrypt(there)).toMatchObject({ inner: { body: 'there', revision: 9 } });
+    const v3 = await edit(alice, 'v3', 1);
+    expect([await revision(alice, v3), await read(bob, v3)]).toEqual([3, 'v3']);
   });
 
   it('refuses a number on a message that is no edit, and none past the last', async () => {

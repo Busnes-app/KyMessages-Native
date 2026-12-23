@@ -684,10 +684,10 @@ class Trust(unittest.TestCase):
         first = dict(sent)
 
         def edit(body, **more):
-            return dict(self.post_inner(self.bot, {"room_id": "r1", "type": "edit", "message_id": sent["id"], "body": body, "original": {"kind": "e5", "ref": "r", "files": 0}, **more},
+            return dict(self.post_inner(self.bot, {"room_id": "r1", "type": "edit", "message_id": sent["id"], "body": body, "original": {"kind": "e5", "ref": "ref_v0_0001", "files": 0}, **more},
                                         method="PATCH", mid=sent["id"]))
         v1, v2 = edit("v1", revision=1), edit("v2", revision=2)
-        unnumbered, no_files = edit("old client"), edit("v1, files gone", revision=1, original={"kind": "e5", "ref": "other", "files": 1})
+        unnumbered, no_files = edit("old client"), edit("v1, files gone", revision=1, original={"kind": "e5", "ref": "ref_other", "files": 1})
         shown = lambda m: (lambda r: r.get("body", r.get("error")))(self.alice.open(m))
         self.assertEqual([shown(m) for m in (first, unnumbered, v1, v2)], ["v0", "old client", "v1", "v2"])
         self.alice.st.save()
@@ -700,6 +700,12 @@ class Trust(unittest.TestCase):
         self.alice.send("r1", "a session")
         theirs = {**self.post_inner(self.alice, {"room_id": "r1", "type": "edit", "message_id": sent["id"], "body": "theirs", "revision": 9}), "id": sent["id"]}
         self.assertEqual([shown(m) for m in (theirs, v2)], ["theirs", "v2"])
+        # The same ID in another room is another message.
+        self.assertEqual(shown({**plain, "room_id": "r2"}), "in the clear")
+        # A damaged version counts for nothing, whichever check it fails.
+        v3 = edit("v3", revision=3)
+        self.assertEqual([shown(m) for m in (edit("v9", revision=9, original={"kind": "e5", "ref": "r", "files": 0}), edit("v9", revision=9, files="nope"),
+                                             {**edit("v9", revision=9), "attachments": [{"id": []}]}, v3)], ["damaged"] * 3 + ["v3"])
         for bad in (edit("x", revision=0), edit("x", revision="3"), edit("x", revision=True)):
             self.assertEqual(shown(bad), "damaged")
 
@@ -714,11 +720,14 @@ class Trust(unittest.TestCase):
                     self.assertEqual(kybot.revision_of(inner), inner["revision"])
                 else:
                     self.assertRaises(ValueError, kybot.revision_of, inner)
+        for o in table["originals"]:
+            with self.subTest(json.dumps(o["original"])):
+                self.assertEqual(kybot.original_ok(o["original"]), o["valid"])
         for seq in table["sequences"]:
             with self.subTest(seq["name"]):
                 kept = None
                 for s in seq["steps"]:
-                    show, kept = kybot.version_after(kept, s.get("revision", 0), s["hash"], s["proven"])
+                    show, kept = kybot.version_after(kept, s.get("revision", 0), s["hash"], s["proven"]) if s.get("complete", True) else (False, kept)
                     self.assertEqual((show, kept and {"revision": kept[0], "hash": kept[1]}), (s["shown"], s["kept"]))
 
     def test_a_failed_delivery_is_sent_again(self):

@@ -1,4 +1,4 @@
-import { OLDER } from '../crypto/records';
+import { OLDER, versionAfter } from '../crypto/records';
 import type { ChatMessage, ChatReactionSummary, ChatRoomSummary } from './types';
 
 // Messages known deleted, newest few thousand: a deletion that arrives before its message, or
@@ -42,7 +42,7 @@ export function searchSignature(m: ChatMessage): string {
  * Which of two copies of one message to keep: a deletion always wins, and a copy older than the
  * one held (an earlier edit, a stale page or response) never replaces it. The server orders a
  * message's edits strictly (edited_at), so equal times are the same version. What the versions say
- * of themselves goes first: a refused older one, or a lower revision, never replaces what is
+ * of themselves goes first (versionAfter): a refused or an older one never replaces what is
  * shown. Nor does a copy under another sender, or one that is no longer encrypted.
  */
 function keep(held: ChatMessage, incoming: ChatMessage): ChatMessage {
@@ -50,8 +50,9 @@ function keep(held: ChatMessage, incoming: ChatMessage): ChatMessage {
   if (incoming.sender_id !== held.sender_id) return incoming.deleted_at ? tombstone(held, incoming.deleted_at) : held;
   if (!incoming.deleted_at && held.e2ee?.kind === 'decrypted') {
     if (incoming.encoding !== held.encoding || (incoming.e2ee?.kind === 'failed' && incoming.e2ee.reason === OLDER)) return held;
-    if (incoming.e2ee?.kind === 'decrypted' && (held.revision ?? 0) !== (incoming.revision ?? 0)) {
-      return (held.revision ?? 0) > (incoming.revision ?? 0) ? held : incoming;
+    if (incoming.e2ee?.kind === 'decrypted') {
+      const [a, b] = [held, incoming].map((m) => ({ n: m.revision ?? 0, h: m.revisionHash ?? '' }));
+      if (a.n !== b.n || a.h !== b.h) return versionAfter(a, b, true).show ? incoming : held;
     }
   }
   if (!incoming.deleted_at && (held.edited_at ?? 0) > (incoming.edited_at ?? 0)) return held;

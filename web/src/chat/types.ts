@@ -169,6 +169,8 @@ export interface ChatMessage {
   ref?: string;
   /** For an opened edit: its version (the original has none). */
   revision?: number;
+  /** Orders two edits with one number, as every device does (spec §4). */
+  revisionHash?: string;
   /** The relay sent no encoding at all: shown as inserted by the server (KM-2 H2). */
   unlabelled?: true;
 }
