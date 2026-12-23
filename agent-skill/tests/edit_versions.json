@@ -1,0 +1,435 @@
+{
+ "about": "Versions of an edited message (docs/superpowers/specs/2026-11-22-e2ee-design.md, section 4). Run by web/src/crypto/edits.test.ts and agent-skill/tests/test_kybot.py; other clients run the same file.",
+ "hashes": [
+  {
+   "ciphertext": "A2NpcGhlcnRleHQgYQ",
+   "sha256": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f"
+  },
+  {
+   "ciphertext": "A2NpcGhlcnRleHQgYg",
+   "sha256": "c07f173c35cb889b88144584dcbfe9c93c48fc81ed5dd3cab682dc4acf54c262"
+  },
+  {
+   "ciphertext": "A2NpcGhlcnRleHQgYw",
+   "sha256": "469831fcb0e84fec73522160bf5147e6018838449edca4076b5ffb0005874ca4"
+  },
+  {
+   "ciphertext": "A2NpcGhlcnRleHQgZA",
+   "sha256": "31f75eaa7ce60d98f0c0a9b473a709e9f5bd899d082b1aa0550cff63e94ee0d1"
+  }
+ ],
+ "revisions": [
+  {
+   "json": "1",
+   "valid": true
+  },
+  {
+   "json": "9007199254740991",
+   "valid": true
+  },
+  {
+   "json": "0",
+   "valid": false
+  },
+  {
+   "json": "-1",
+   "valid": false
+  },
+  {
+   "json": "1.5",
+   "valid": false
+  },
+  {
+   "json": "9007199254740992",
+   "valid": false
+  },
+  {
+   "json": "\"2\"",
+   "valid": false
+  },
+  {
+   "json": "true",
+   "valid": false
+  },
+  {
+   "json": "null",
+   "valid": false
+  },
+  {
+   "json": "[1]",
+   "valid": false
+  }
+ ],
+ "next": [
+  {
+   "kept": null,
+   "shown": 0,
+   "next": 1
+  },
+  {
+   "kept": 1,
+   "shown": 1,
+   "next": 2
+  },
+  {
+   "kept": 4,
+   "shown": 1,
+   "next": 5
+  },
+  {
+   "kept": null,
+   "shown": 3,
+   "next": 4
+  },
+  {
+   "kept": 9007199254740990,
+   "shown": 0,
+   "next": 9007199254740991
+  },
+  {
+   "kept": 9007199254740991,
+   "shown": 9007199254740991,
+   "next": null
+  }
+ ],
+ "sequences": [
+  {
+   "name": "in order",
+   "steps": [
+    {
+     "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f",
+     "proven": true,
+     "shown": true,
+     "kept": null
+    },
+    {
+     "revision": 1,
+     "hash": "c07f173c35cb889b88144584dcbfe9c93c48fc81ed5dd3cab682dc4acf54c262",
+     "proven": true,
+     "shown": true,
+     "kept": {
+      "revision": 1,
+      "hash": "c07f173c35cb889b88144584dcbfe9c93c48fc81ed5dd3cab682dc4acf54c262"
+     }
+    },
+    {
+     "revision": 2,
+     "hash": "31f75eaa7ce60d98f0c0a9b473a709e9f5bd899d082b1aa0550cff63e94ee0d1",
+     "proven": true,
+     "shown": true,
+     "kept": {
+      "revision": 2,
+      "hash": "31f75eaa7ce60d98f0c0a9b473a709e9f5bd899d082b1aa0550cff63e94ee0d1"
+     }
+    }
+   ]
+  },
+  {
+   "name": "an older version after a newer one",
+   "steps": [
+    {
+     "revision": 2,
+     "hash": "31f75eaa7ce60d98f0c0a9b473a709e9f5bd899d082b1aa0550cff63e94ee0d1",
+     "proven": true,
+     "shown": true,
+     "kept": {
+      "revision": 2,
+      "hash": "31f75eaa7ce60d98f0c0a9b473a709e9f5bd899d082b1aa0550cff63e94ee0d1"
+     }
+    },
+    {
+     "revision": 1,
+     "hash": "c07f173c35cb889b88144584dcbfe9c93c48fc81ed5dd3cab682dc4acf54c262",
+     "proven": true,
+     "shown": false,
+     "kept": {
+      "revision": 2,
+      "hash": "31f75eaa7ce60d98f0c0a9b473a709e9f5bd899d082b1aa0550cff63e94ee0d1"
+     }
+    },
+    {
+     "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f",
+     "proven": true,
+     "shown": false,
+     "kept": {
+      "revision": 2,
+      "hash": "31f75eaa7ce60d98f0c0a9b473a709e9f5bd899d082b1aa0550cff63e94ee0d1"
+     }
+    },
+    {
+     "revision": 2,
+     "hash": "31f75eaa7ce60d98f0c0a9b473a709e9f5bd899d082b1aa0550cff63e94ee0d1",
+     "proven": true,
+     "shown": true,
+     "kept": {
+      "revision": 2,
+      "hash": "31f75eaa7ce60d98f0c0a9b473a709e9f5bd899d082b1aa0550cff63e94ee0d1"
+     }
+    }
+   ]
+  },
+  {
+   "name": "a gap in the numbers",
+   "steps": [
+    {
+     "revision": 1,
+     "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f",
+     "proven": true,
+     "shown": true,
+     "kept": {
+      "revision": 1,
+      "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f"
+     }
+    },
+    {
+     "revision": 7,
+     "hash": "c07f173c35cb889b88144584dcbfe9c93c48fc81ed5dd3cab682dc4acf54c262",
+     "proven": true,
+     "shown": true,
+     "kept": {
+      "revision": 7,
+      "hash": "c07f173c35cb889b88144584dcbfe9c93c48fc81ed5dd3cab682dc4acf54c262"
+     }
+    },
+    {
+     "revision": 6,
+     "hash": "469831fcb0e84fec73522160bf5147e6018838449edca4076b5ffb0005874ca4",
+     "proven": true,
+     "shown": false,
+     "kept": {
+      "revision": 7,
+      "hash": "c07f173c35cb889b88144584dcbfe9c93c48fc81ed5dd3cab682dc4acf54c262"
+     }
+    }
+   ]
+  },
+  {
+   "name": "one number, the greater hash second",
+   "steps": [
+    {
+     "revision": 1,
+     "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f",
+     "proven": true,
+     "shown": true,
+     "kept": {
+      "revision": 1,
+      "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f"
+     }
+    },
+    {
+     "revision": 1,
+     "hash": "c07f173c35cb889b88144584dcbfe9c93c48fc81ed5dd3cab682dc4acf54c262",
+     "proven": true,
+     "shown": true,
+     "kept": {
+      "revision": 1,
+      "hash": "c07f173c35cb889b88144584dcbfe9c93c48fc81ed5dd3cab682dc4acf54c262"
+     }
+    },
+    {
+     "revision": 1,
+     "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f",
+     "proven": true,
+     "shown": false,
+     "kept": {
+      "revision": 1,
+      "hash": "c07f173c35cb889b88144584dcbfe9c93c48fc81ed5dd3cab682dc4acf54c262"
+     }
+    }
+   ]
+  },
+  {
+   "name": "one number, the greater hash first",
+   "steps": [
+    {
+     "revision": 1,
+     "hash": "c07f173c35cb889b88144584dcbfe9c93c48fc81ed5dd3cab682dc4acf54c262",
+     "proven": true,
+     "shown": true,
+     "kept": {
+      "revision": 1,
+      "hash": "c07f173c35cb889b88144584dcbfe9c93c48fc81ed5dd3cab682dc4acf54c262"
+     }
+    },
+    {
+     "revision": 1,
+     "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f",
+     "proven": true,
+     "shown": false,
+     "kept": {
+      "revision": 1,
+      "hash": "c07f173c35cb889b88144584dcbfe9c93c48fc81ed5dd3cab682dc4acf54c262"
+     }
+    },
+    {
+     "revision": 1,
+     "hash": "c07f173c35cb889b88144584dcbfe9c93c48fc81ed5dd3cab682dc4acf54c262",
+     "proven": true,
+     "shown": true,
+     "kept": {
+      "revision": 1,
+      "hash": "c07f173c35cb889b88144584dcbfe9c93c48fc81ed5dd3cab682dc4acf54c262"
+     }
+    }
+   ]
+  },
+  {
+   "name": "without numbers, everything as before",
+   "steps": [
+    {
+     "hash": "c07f173c35cb889b88144584dcbfe9c93c48fc81ed5dd3cab682dc4acf54c262",
+     "proven": true,
+     "shown": true,
+     "kept": null
+    },
+    {
+     "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f",
+     "proven": true,
+     "shown": true,
+     "kept": null
+    },
+    {
+     "hash": "c07f173c35cb889b88144584dcbfe9c93c48fc81ed5dd3cab682dc4acf54c262",
+     "proven": true,
+     "shown": true,
+     "kept": null
+    }
+   ]
+  },
+  {
+   "name": "without a number after a numbered one",
+   "steps": [
+    {
+     "revision": 1,
+     "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f",
+     "proven": true,
+     "shown": true,
+     "kept": {
+      "revision": 1,
+      "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f"
+     }
+    },
+    {
+     "hash": "c07f173c35cb889b88144584dcbfe9c93c48fc81ed5dd3cab682dc4acf54c262",
+     "proven": true,
+     "shown": false,
+     "kept": {
+      "revision": 1,
+      "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f"
+     }
+    },
+    {
+     "revision": 2,
+     "hash": "469831fcb0e84fec73522160bf5147e6018838449edca4076b5ffb0005874ca4",
+     "proven": true,
+     "shown": true,
+     "kept": {
+      "revision": 2,
+      "hash": "469831fcb0e84fec73522160bf5147e6018838449edca4076b5ffb0005874ca4"
+     }
+    }
+   ]
+  },
+  {
+   "name": "an unproven version raises nothing",
+   "steps": [
+    {
+     "revision": 1,
+     "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f",
+     "proven": true,
+     "shown": true,
+     "kept": {
+      "revision": 1,
+      "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f"
+     }
+    },
+    {
+     "revision": 5,
+     "hash": "c07f173c35cb889b88144584dcbfe9c93c48fc81ed5dd3cab682dc4acf54c262",
+     "proven": false,
+     "shown": true,
+     "kept": {
+      "revision": 1,
+      "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f"
+     }
+    },
+    {
+     "revision": 1,
+     "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f",
+     "proven": true,
+     "shown": true,
+     "kept": {
+      "revision": 1,
+      "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f"
+     }
+    },
+    {
+     "hash": "c07f173c35cb889b88144584dcbfe9c93c48fc81ed5dd3cab682dc4acf54c262",
+     "proven": false,
+     "shown": false,
+     "kept": {
+      "revision": 1,
+      "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f"
+     }
+    }
+   ]
+  },
+  {
+   "name": "an unproven version first",
+   "steps": [
+    {
+     "revision": 5,
+     "hash": "c07f173c35cb889b88144584dcbfe9c93c48fc81ed5dd3cab682dc4acf54c262",
+     "proven": false,
+     "shown": true,
+     "kept": null
+    },
+    {
+     "revision": 1,
+     "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f",
+     "proven": true,
+     "shown": true,
+     "kept": {
+      "revision": 1,
+      "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f"
+     }
+    },
+    {
+     "revision": 1,
+     "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f",
+     "proven": false,
+     "shown": true,
+     "kept": {
+      "revision": 1,
+      "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f"
+     }
+    }
+   ]
+  },
+  {
+   "name": "the greatest number",
+   "steps": [
+    {
+     "revision": 9007199254740991,
+     "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f",
+     "proven": true,
+     "shown": true,
+     "kept": {
+      "revision": 9007199254740991,
+      "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f"
+     }
+    },
+    {
+     "revision": 9007199254740990,
+     "hash": "c07f173c35cb889b88144584dcbfe9c93c48fc81ed5dd3cab682dc4acf54c262",
+     "proven": true,
+     "shown": false,
+     "kept": {
+      "revision": 9007199254740991,
+      "hash": "23ff12b532d25c18ff3cfdbb1f4d6be5ed917c1020789a5b347904fb7924208f"
+     }
+    }
+   ]
+  }
+ ]
+}

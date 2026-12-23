@@ -6,7 +6,7 @@ import { onReauthRequired } from '../api';
 import { CryptoEngine, EARLY, NotVerified } from '../crypto/engine';
 import { FakeKeyServer, TENANT } from '../crypto/fakeKeyServer';
 import { pqc } from '../pqc/index';
-import { isTransient } from '../crypto/records';
+import { isTransient, OLDER } from '../crypto/records';
 import { httpFake, type Block } from './httpFake';
 import { openCryptoStore } from '../crypto/store';
 import { parseMessage } from './types';
@@ -577,6 +577,14 @@ describe('the signed-in device', () => {
     expect(joiner.body).toBe('new caption');
     expect(joiner.files).toBeUndefined();
     expect(joiner.filesState?.reason).toMatch(/before this device/);
+    // Its number is kept with it, and an unencrypted copy does not stand in for it.
+    decrypt.mockResolvedValue({ state: 'decrypted', authenticated: true, restored: false, inner: { room_id: 'r1', type: 'edit', body: 'v3', message_id: 'm1', revision: 3, original: { kind: 'e5', ref: 'ref-m1-000001', files: 0 } } });
+    expect(await openMessage(m)).toMatchObject({ body: 'v3', revision: 3 });
+    const plain = (id: string) => openMessage(parseMessage({ id, room_id: 'r1', sender_id: 'u_bob', encoding: 'plain_v1', body: 'in the clear' }));
+    expect((await plain('m1')).body).toBe('in the clear');
+    vi.spyOn(e, 'wasEdited').mockImplementation(async (id) => id === 'm1');
+    expect(await plain('m1')).toMatchObject({ body: '', e2ee: { kind: 'failed', reason: OLDER } });
+    expect((await plain('m2')).body).toBe('in the clear');
     decrypt.mockReset();
     decrypt.mockResolvedValue({ state: 'decrypted', authenticated: true, restored: false, inner: { room_id: 'r1', type: 'attachment', body: '', ref: 'ref-m1-000001', files: [{ ...desc('att_a'), chunk_size: 1 }] } });
     expect((await openMessage(m)).e2ee).toEqual({ kind: 'failed', reason: 'This message is damaged.' });

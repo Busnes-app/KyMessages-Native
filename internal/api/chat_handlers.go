@@ -988,6 +988,8 @@ func (s *Server) handleChatSendMessage(w http.ResponseWriter, r *http.Request) {
 type editMessageRequest struct {
 	Body     string `json:"body"`
 	Encoding string `json:"encoding"`
+	// The edited_at of the version the edit was made from (0: never edited); optional.
+	ExpectedEditedAt *int64 `json:"expected_edited_at"`
 }
 
 // GET /api/v1/rooms/{id}/messages/{mid}
@@ -1053,9 +1055,13 @@ func (s *Server) handleChatEditMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	msg, err := s.store.Chat().EditMessage(r.Context(), tenantID, roomID, msgID, user.ID, body, encoding)
+	msg, err := s.store.Chat().EditMessage(r.Context(), tenantID, roomID, msgID, user.ID, body, encoding, req.ExpectedEditedAt)
 	if errors.Is(err, store.ErrNotFound) {
 		s.writeError(w, http.StatusNotFound, "Message not found")
+		return
+	}
+	if errors.Is(err, store.ErrMessageChanged) {
+		s.writeError(w, http.StatusConflict, "The message was edited meanwhile; reload it")
 		return
 	}
 	if errors.Is(err, store.ErrForbidden) {

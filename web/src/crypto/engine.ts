@@ -17,7 +17,7 @@ import { Account, GroupSession, InboundGroupSession, Session, verifyEd25519 } fr
 import { Identity, Rollback, signableCount, validBotList, type BotDeviceList, type TrustedMaster, type IdentityChange, type IdentityServer, type IdentityStatus, type KeyringWrapSecrets, type MasterKeyRecord, type PairingJoin, type PairingOffer } from './identity';
 import { names } from '../brand';
 import { pqc, type BotDevice, type CallKeyRef, type Hybrid, type RoomKeyRef } from '../pqc/index';
-import { backupCoverKey, backupQueueKey, IdentityMoved, inboundKey, isObj, isStr, isTransient, parseJSON, seenKey, Transient, type InboundRecord } from './records';
+import { backupCoverKey, backupQueueKey, IdentityMoved, inboundKey, isObj, isStr, isTransient, OLDER, parseJSON, revisionKey, seenKey, Transient, versionAfter, type InboundRecord, type RevisionRecord } from './records';
 import type { CryptoStore } from './store';
 import { UnsentMessages, type UnsentMessage } from './unsent';
 
@@ -154,6 +154,8 @@ export interface RoomInner {
   ref?: string;
   /** For an edit: what the edited message's files are, checked by crypto/attachments.ts. */
   original?: unknown;
+  /** For an edit: its version, one past the newest this device has seen; the original is 0. */
+  revision?: number;
 }
 
 export interface RoomEnvelope {
@@ -300,6 +302,7 @@ function parseInner(s: string): RoomInner | undefined {
   if (i.message_id !== undefined && !isStr(i.message_id, 128)) return undefined;
   if (i.files !== undefined && !Array.isArray(i.files)) return undefined;
   if (i.ref !== undefined && !isStr(i.ref, 128)) return undefined;
+  if (i.revision !== undefined && (i.type !== 'edit' || !Number.isSafeInteger(i.revision) || (i.revision as number) < 1)) return undefined;
   return {
     room_id: i.room_id,
     type: i.type as RoomMessageType,
@@ -309,6 +312,7 @@ function parseInner(s: string): RoomInner | undefined {
     ...(i.files ? { files: i.files as unknown[] } : {}),
     ...(i.ref ? { ref: i.ref as string } : {}),
     ...(i.original !== undefined ? { original: i.original } : {}),
+    ...(i.revision !== undefined ? { revision: i.revision as number } : {}),
   };
 }
 
@@ -1344,7 +1348,7 @@ export class CryptoEngine {
             if (changed) throw new NoRecipient('changed', changed.user_id);
             throw new NoRecipient(others.some((id) => known.has(id)) || others.every(isBotUser) ? 'later' : 'new');
           }
-          const full: RoomInner = { ...inner, room_id: roomId };
+          const full: RoomInner = { ...inner, room_id: roomId, ...(inner.type === 'edit' ? { revision: await this.nextRevision(inner) } : {}) };
           const ciphertext = session.encrypt(JSON.stringify(full));
           await this.store.write([[outKey, { ...out, pickle: session.pickle(this.key) } satisfies OutboundRecord]]);
           const envelope: RoomEnvelope = {
@@ -1399,7 +1403,9 @@ export class CryptoEngine {
    * Opens a stored e2ee_room_v1 message. The session must have come from the device that sent
    * it, for the room it is in; the plaintext must name that room; and its ratchet index may
    * belong to no other message. `expect` refuses an inner this message cannot be (its reason),
-   * checked before the index is claimed for this message, so a substitute never takes it.
+   * checked before the index is claimed for this message, so a substitute never takes it; it is
+   * given only for the first envelope an edited message keeps, which is not a version to show.
+   * A version older than one shown before is refused (OLDER).
    */
   async decrypt(m: SealedMessage, expect?: (inner: RoomInner) => string | undefined): Promise<Opened> {
     const env = parseEnvelope(m.body);
@@ -1430,7 +1436,39 @@ export class CryptoEngine {
     if (refused) return { state: 'failed', reason: refused };
     const owner = await this.store.putIfAbsent(seenKey(env.sender_key, env.session_id, index), m.id);
     if (owner !== m.id) return { state: 'failed', reason: 'This message is a replay of another message.' };
+    if (!expect && !(await this.newestVersion(m.id, inner.revision ?? 0, env.ciphertext, via.verified === true || via.from_backup === true))) return { state: 'failed', reason: OLDER };
     return { state: 'decrypted', inner, authenticated: via.verified === true && !via.from_backup, restored: via.from_backup === true };
+  }
+
+  /**
+   * Whether this version of a message may be shown: none newer was. One from a sender this device
+   * checked (or its own key backup) is then the newest seen; an unproven one never counts as that.
+   */
+  private async newestVersion(messageId: string, n: number, ciphertext: string, proven: boolean): Promise<boolean> {
+    const key = revisionKey(messageId);
+    if (n === 0) return versionAfter(await this.store.get<RevisionRecord>(key), { n, h: '' }, proven).show;
+    const bytes = Uint8Array.from(atob(ciphertext), (c) => c.charCodeAt(0));
+    const h = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map((b) => b.toString(16).padStart(2, '0')).join('');
+    let show = false;
+    await this.store.update<RevisionRecord>(key, (cur) => {
+      const r = versionAfter(cur, { n, h }, proven);
+      show = r.show;
+      return r.kept;
+    });
+    return show;
+  }
+
+  /** Whether a version of the message was shown that an unencrypted copy cannot replace. */
+  async wasEdited(messageId: string): Promise<boolean> {
+    return (await this.store.get(revisionKey(messageId))) !== undefined;
+  }
+
+  /** The revision of a new edit: past the version it was made from and every one shown here. */
+  private async nextRevision(inner: { message_id?: string; revision?: number }): Promise<number> {
+    const seen = await this.store.get<RevisionRecord>(revisionKey(inner.message_id ?? ''));
+    const next = Math.max(inner.revision ?? 0, (seen?.n ?? 0) + 1);
+    if (!Number.isSafeInteger(next)) throw new Error('This message cannot be edited any more.');
+    return next;
   }
 
   private openWith(rec: InboundRecord, ciphertext: string): { plaintext: string; index: number } | undefined {

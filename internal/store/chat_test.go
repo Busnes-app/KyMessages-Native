@@ -198,10 +198,10 @@ func TestChatStoreMessagesSeqIdempotencyPaginationAndReadCursor(t *testing.T) {
 	}
 
 	// Edit/delete ownership checks.
-	if _, err := chat.EditMessage(ctx, store.DefaultTenantID, room.ID, firstMsg.ID, "u_bob", "hijack", store.MessageEncodingPlainV1); !errors.Is(err, store.ErrForbidden) {
+	if _, err := chat.EditMessage(ctx, store.DefaultTenantID, room.ID, firstMsg.ID, "u_bob", "hijack", store.MessageEncodingPlainV1, nil); !errors.Is(err, store.ErrForbidden) {
 		t.Fatalf("non-sender EditMessage = %v, want ErrForbidden", err)
 	}
-	edited, err := chat.EditMessage(ctx, store.DefaultTenantID, room.ID, firstMsg.ID, "u_alice", "edited text", store.MessageEncodingPlainV1)
+	edited, err := chat.EditMessage(ctx, store.DefaultTenantID, room.ID, firstMsg.ID, "u_alice", "edited text", store.MessageEncodingPlainV1, nil)
 	if err != nil || edited.Body != "edited text" || edited.EditedAt == nil {
 		t.Fatalf("EditMessage = (%+v, %v)", edited, err)
 	}
@@ -363,7 +363,7 @@ func TestChatStoreAttachments(t *testing.T) {
 	if err != nil || len(fetched.Attachments) != 1 {
 		t.Fatalf("GetMessage = (%+v, %v)", fetched, err)
 	}
-	edited, err := chat.EditMessage(ctx, store.DefaultTenantID, roomA.ID, msg.ID, "u_alice", "updated sketch caption", store.MessageEncodingPlainV1)
+	edited, err := chat.EditMessage(ctx, store.DefaultTenantID, roomA.ID, msg.ID, "u_alice", "updated sketch caption", store.MessageEncodingPlainV1, nil)
 	if err != nil || len(edited.Attachments) != 1 {
 		t.Fatalf("EditMessage = (%+v, %v)", edited, err)
 	}
@@ -573,7 +573,7 @@ func TestChatStoreEditNeverRevivesATombstone(t *testing.T) {
 	if _, err := chat.DeleteMessage(ctx, "", room.ID, gone.ID, "u_alice", false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := chat.EditMessage(ctx, "", room.ID, gone.ID, "u_alice", "late edit", store.MessageEncodingE2EERoomV1); !errors.Is(err, store.ErrNotFound) {
+	if _, err := chat.EditMessage(ctx, "", room.ID, gone.ID, "u_alice", "late edit", store.MessageEncodingE2EERoomV1, nil); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("edit of a deleted message = %v, want ErrNotFound", err)
 	}
 	for i := 1; i <= 20; i++ {
@@ -586,7 +586,7 @@ func TestChatStoreEditNeverRevivesATombstone(t *testing.T) {
 		}()
 		go func() {
 			defer wg.Done()
-			if _, err := chat.EditMessage(ctx, "", room.ID, m.ID, "u_alice", "racing edit", store.MessageEncodingE2EERoomV1); err != nil && !errors.Is(err, store.ErrNotFound) {
+			if _, err := chat.EditMessage(ctx, "", room.ID, m.ID, "u_alice", "racing edit", store.MessageEncodingE2EERoomV1, nil); err != nil && !errors.Is(err, store.ErrNotFound) {
 				t.Errorf("racing edit: %v", err)
 			}
 		}()
@@ -619,14 +619,53 @@ func TestChatStoreEditsAreStrictlyOrdered(t *testing.T) {
 	}
 	var last int64
 	for i := 1; i <= 5; i++ {
-		e, err := chat.EditMessage(ctx, "", room.ID, m.ID, "u_alice", fmt.Sprintf("v%d", i), store.MessageEncodingE2EERoomV1)
+		e, err := chat.EditMessage(ctx, "", room.ID, m.ID, "u_alice", fmt.Sprintf("v%d", i), store.MessageEncodingE2EERoomV1, nil)
 		if err != nil || e.EditedAt == nil || *e.EditedAt <= last {
 			t.Fatalf("edit %d: %v, edited_at %v after %d", i, err, e, last)
 		}
 		last = *e.EditedAt
 	}
-	if _, err := chat.EditMessage(ctx, "", room.ID, m.ID, "u_bob", "not mine", store.MessageEncodingE2EERoomV1); !errors.Is(err, store.ErrForbidden) {
+	if _, err := chat.EditMessage(ctx, "", room.ID, m.ID, "u_bob", "not mine", store.MessageEncodingE2EERoomV1, nil); !errors.Is(err, store.ErrForbidden) {
 		t.Fatalf("edit by another member = %v, want ErrForbidden", err)
+	}
+}
+
+// An edit that names the version it was made from replaces only that version, whatever else runs.
+func TestChatStoreEditReplacesOnlyTheExpectedVersion(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := openTestStore(t)
+	chat := st.Chat()
+	room := &store.Room{Kind: store.RoomKindChannel, Name: "expected", CreatedBy: "u_alice"}
+	if err := chat.CreateRoom(ctx, room, []string{"u_bob"}); err != nil {
+		t.Fatal(err)
+	}
+	m, _, err := chat.CreateMessage(ctx, store.CreateMessageParams{RoomID: room.ID, SenderID: "u_alice", Encoding: store.MessageEncodingE2EERoomV1, Body: "v0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	edit := func(body string, expected int64) (*store.Message, error) {
+		return chat.EditMessage(ctx, "", room.ID, m.ID, "u_alice", body, store.MessageEncodingE2EERoomV1, &expected)
+	}
+	if _, err := edit("early", 5); !errors.Is(err, store.ErrMessageChanged) {
+		t.Fatalf("an edit of a version there never was = %v", err)
+	}
+	// Two devices edit the original at once: exactly one of them does.
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i := range errs {
+		wg.Go(func() { _, errs[i] = edit(fmt.Sprintf("v1-%d", i), 0) })
+	}
+	wg.Wait()
+	if (errs[0] == nil) == (errs[1] == nil) || !errors.Is(errors.Join(errs...), store.ErrMessageChanged) {
+		t.Fatalf("two edits of one version = %v", errs)
+	}
+	now, err := chat.GetMessage(ctx, "", room.ID, m.ID)
+	if err != nil || now.EditedAt == nil {
+		t.Fatalf("message = %+v, %v", now, err)
+	}
+	if e, err := edit("v2", *now.EditedAt); err != nil || e.Body != "v2" {
+		t.Fatalf("an edit of the current version = %+v, %v", e, err)
 	}
 }
 

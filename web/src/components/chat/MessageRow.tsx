@@ -184,7 +184,8 @@ interface MessageRowProps {
   onPreviewImage?: (attachment: ChatAttachment) => void;
   onPreviewFile?: (file: FileDescriptor) => void;
   onToggleReaction: (messageId: string, emoji: string, currentlyReacted: boolean) => void;
-  onEdit: (messageId: string, newBody: string) => Promise<void>;
+  /** base is the edited_at of the version the editor was opened on (0: never edited). */
+  onEdit: (messageId: string, newBody: string, base: number) => Promise<void>;
   onDelete: (messageId: string) => Promise<void>;
   onRetryFailed: (message: ChatMessage) => void;
   onDismissFailed: (idempotencyKey: string) => void;
@@ -219,6 +220,11 @@ export const MessageRow: React.FC<MessageRowProps> = ({
   const lastHandledTriggerRef = useRef(0);
   const bodyRef = useRef(message.body);
   bodyRef.current = message.body;
+  // The version being edited. A refused save has shown the person what it is now: the next one is of that.
+  const version = message.edited_at ?? 0;
+  const versionRef = useRef(version);
+  versionRef.current = version;
+  const baseRef = useRef<number | undefined>(undefined);
 
   const isDeleted = Boolean(message.deleted_at);
   const isSynced = message.delivery.kind === 'synced';
@@ -241,6 +247,7 @@ export const MessageRow: React.FC<MessageRowProps> = ({
     if (editTrigger > 0 && editTrigger !== lastHandledTriggerRef.current && canEdit) {
       lastHandledTriggerRef.current = editTrigger;
       setDraft(bodyRef.current);
+      baseRef.current = versionRef.current;
       setActionError('');
       setEditing(true);
       onEditTriggerConsumed?.();
@@ -259,10 +266,11 @@ export const MessageRow: React.FC<MessageRowProps> = ({
     setSaving(true);
     setActionError('');
     try {
-      await onEdit(message.id, trimmed);
+      await onEdit(message.id, trimmed, baseRef.current ?? version);
       setEditing(false);
       onEditEnd?.();
     } catch (err) {
+      baseRef.current = undefined;
       setActionError(err instanceof Error ? err.message : 'Could not save edit');
     } finally {
       setSaving(false);
@@ -607,6 +615,7 @@ export const MessageRow: React.FC<MessageRowProps> = ({
                 onClick={() => {
                   setActionsPinned(false);
                   setDraft(message.body);
+                  baseRef.current = version;
                   setEditing(true);
                 }}
               >

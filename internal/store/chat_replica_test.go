@@ -86,7 +86,7 @@ func TestChatGetMessageIgnoresLaggingReplica(t *testing.T) {
 	}
 	defer st.Close()
 	seed(st)
-	if _, err := st.Chat().EditMessage(ctx, store.DefaultTenantID, "rm_lag_get", "msg_lag_get", "u_alice", "edited", store.MessageEncodingPlainV1); err != nil {
+	if _, err := st.Chat().EditMessage(ctx, store.DefaultTenantID, "rm_lag_get", "msg_lag_get", "u_alice", "edited", store.MessageEncodingPlainV1, nil); err != nil {
 		t.Fatal(err)
 	}
 	if page, _, err := st.Chat().ListMessages(ctx, store.MessagePageQuery{RoomID: "rm_lag_get", Limit: 10}); err != nil || len(page) != 1 || page[0].Body != "first" {

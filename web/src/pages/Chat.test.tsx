@@ -930,6 +930,7 @@ describe('Native Chat page', () => {
     const uploads: { url: string; name: string; type: string; bytes: Uint8Array }[] = [];
     const posted: Record<string, unknown>[] = [];
     const patched: Record<string, unknown>[] = [];
+    let lateVersion: { body?: string; original_body?: string; edited_at: number } = { edited_at: 0 };
     const saved: Blob[] = [];
     vi.spyOn(URL, 'createObjectURL').mockImplementation((b) => {
       saved.push(b as Blob);
@@ -965,9 +966,12 @@ describe('Native Chat page', () => {
         if (url === '/api/v1/rooms/rm_gen/messages/m_late' && method === 'PATCH') {
           const req = JSON.parse(String(init?.body)) as Record<string, unknown>;
           patched.push(req);
+          if (req.expected_edited_at !== lateVersion.edited_at) return json({ error: 'The message was edited meanwhile; reload it' }, 409);
           // As the server does: the edit replaces the body and the first envelope is kept.
-          return json({ message: { ...lateMessage(), body: req.body, original_body: lateMessage().body, edited_at: Date.now() } });
+          lateVersion = { body: req.body as string, original_body: lateMessage().body, edited_at: lateVersion.edited_at + 10 };
+          return json({ message: { ...lateMessage(), ...lateVersion } });
         }
+        if (url === '/api/v1/rooms/rm_gen/messages/m_late') return json({ message: { ...lateMessage(), ...lateVersion } });
         if (url.startsWith('/api/v1/rooms/rm_gen/messages')) return json({ messages: [], has_more: false });
         if (url === '/api/v1/attachments/att_enc1' && method === 'GET') return new Response(uploads[0].bytes);
         return json({ error: 'not found' }, 404);
@@ -1023,6 +1027,7 @@ describe('Native Chat page', () => {
     expect(await screen.findByText('late note')).toBeTruthy();
     expect(screen.getAllByRole('button', { name: 'Download report.txt' })).toHaveLength(2);
     expect(screen.queryByText('File not encrypted')).toBeNull();
+    lateVersion = { ...lateVersion, body: lateMessage().body };
     const lateRow = screen.getByText('late note').closest('article') as HTMLElement;
     fireEvent.click(within(lateRow).getByRole('button', { name: 'Edit message' }));
     const editBox = within(lateRow).getByRole('textbox', { name: 'Edit message' });
@@ -1036,6 +1041,24 @@ describe('Native Chat page', () => {
     expect(String(patched[0].body)).not.toContain(inner.files[0].key);
     expect(await screen.findByText('late note, edited')).toBeTruthy();
     expect(screen.getAllByRole('button', { name: 'Download report.txt' })).toHaveLength(2);
+    expect(patched[0].expected_edited_at).toBe(0);
+    expect(editInner).toMatchObject({ revision: 1 });
+
+    // Edited on another device while the editor is open, and that notice arrived: nothing is
+    // replaced until the person has seen what the message says now and saves again.
+    const row = screen.getByText('late note, edited').closest('article') as HTMLElement;
+    fireEvent.click(within(row).getByRole('button', { name: 'Edit message' }));
+    fireEvent.change(within(row).getByRole('textbox', { name: 'Edit message' }), { target: { value: 'from here' } });
+    lateVersion = { ...lateVersion, edited_at: 50, body: fakeEnvelope({ room_id: 'rm_gen', type: 'edit', body: 'from my phone', message_id: 'm_late', revision: 2, original: editInner.original }, 's_late') };
+    act(() => FakeWebSocket.instances[0].emit({ t: 'message.edit', room: 'rm_gen', seq: 2, d: { ...lateMessage(), ...lateVersion } }));
+    await act(async () => undefined);
+    fireEvent.click(within(row).getByRole('button', { name: 'Save' }));
+    expect(await within(row).findByText(/changed on another device\. It now says: “from my phone”\. Save again/)).toBeTruthy();
+    expect(patched[1].expected_edited_at).toBe(10);
+    fireEvent.click(within(row).getByRole('button', { name: 'Save' }));
+    expect(await screen.findByText('from here')).toBeTruthy();
+    expect(patched[2].expected_edited_at).toBe(50);
+    expect(JSON.parse(atob((JSON.parse(String(patched[2].body)) as { ciphertext: string }).ciphertext))).toMatchObject({ body: 'from here', revision: 3 });
 
     // A refused upload is an error on its chip; there is no plaintext retry.
     failUploads = true;

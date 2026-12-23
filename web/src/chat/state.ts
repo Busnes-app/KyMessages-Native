@@ -1,3 +1,4 @@
+import { OLDER } from '../crypto/records';
 import type { ChatMessage, ChatReactionSummary, ChatRoomSummary } from './types';
 
 // Messages known deleted, newest few thousand: a deletion that arrives before its message, or
@@ -40,10 +41,19 @@ export function searchSignature(m: ChatMessage): string {
 /**
  * Which of two copies of one message to keep: a deletion always wins, and a copy older than the
  * one held (an earlier edit, a stale page or response) never replaces it. The server orders a
- * message's edits strictly (edited_at), so equal times are the same version.
+ * message's edits strictly (edited_at), so equal times are the same version. What the versions say
+ * of themselves goes first: a refused older one, or a lower revision, never replaces what is
+ * shown. Nor does a copy under another sender, or one that is no longer encrypted.
  */
 function keep(held: ChatMessage, incoming: ChatMessage): ChatMessage {
   if (held.deleted_at && !incoming.deleted_at) return held;
+  if (incoming.sender_id !== held.sender_id) return incoming.deleted_at ? tombstone(held, incoming.deleted_at) : held;
+  if (!incoming.deleted_at && held.e2ee?.kind === 'decrypted') {
+    if (incoming.encoding !== held.encoding || (incoming.e2ee?.kind === 'failed' && incoming.e2ee.reason === OLDER)) return held;
+    if (incoming.e2ee?.kind === 'decrypted' && (held.revision ?? 0) !== (incoming.revision ?? 0)) {
+      return (held.revision ?? 0) > (incoming.revision ?? 0) ? held : incoming;
+    }
+  }
   if (!incoming.deleted_at && (held.edited_at ?? 0) > (incoming.edited_at ?? 0)) return held;
   return incoming;
 }
@@ -83,7 +93,8 @@ export function upsertMessage(list: ChatMessage[], incoming: ChatMessage): ChatM
   if (idx >= 0) {
     const held = list[idx];
     next = [...list];
-    next[idx] = keep(held, arrived) === held ? held : { ...arrived, reactions: arrived.reactions.length > 0 ? arrived.reactions : held.reactions };
+    const kept = keep(held, arrived);
+    next[idx] = kept === held ? held : { ...kept, reactions: kept.reactions.length > 0 ? kept.reactions : held.reactions };
   } else {
     next = [...list, arrived];
   }

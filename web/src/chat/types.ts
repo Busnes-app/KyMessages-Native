@@ -167,6 +167,8 @@ export interface ChatMessage {
   provenance?: MessageFiles['provenance'];
   /** The sender's ID for this message, its idempotency key, sealed in the message. */
   ref?: string;
+  /** For an opened edit: its version (the original has none). */
+  revision?: number;
   /** The relay sent no encoding at all: shown as inserted by the server (KM-2 H2). */
   unlabelled?: true;
 }

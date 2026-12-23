@@ -10,7 +10,7 @@ import type { BackupEntry, DeviceList, IdentityChange, IdentityStatus, KeyringWr
 import { loadCrypto } from '../crypto/index';
 import { expectOriginal, messageFiles, needsOriginal, type OpenedEnvelope } from '../crypto/attachments';
 import { ensurePQC, loadPQC, type BotDevice, type Hybrid } from '../pqc/index';
-import { isTransient, Transient } from '../crypto/records';
+import { isTransient, OLDER, Transient } from '../crypto/records';
 import { type CryptoStore, deleteCryptoStores, openCryptoStore, storedDevices } from '../crypto/store';
 import type { UnsentMessage } from '../crypto/unsent';
 import { parseRoomDetail, type ChatMessage, type E2EEState } from './types';
@@ -990,10 +990,14 @@ export async function sealRoomMessage(roomId: string, inner: Omit<RoomInner, 'ro
  * message reads as unavailable and is opened again once the device is up (onRoomKeys).
  */
 export async function openMessage(m: ChatMessage): Promise<ChatMessage> {
-  if (m.encoding !== 'e2ee_room_v1' || !m.envelope || m.deleted_at) return m;
+  if (m.deleted_at) return m;
   const shut = (e2ee: E2EEState): ChatMessage => ({ ...m, body: '', e2ee });
   const gen = keyGen;
   const e = current?.ready;
+  // An unencrypted copy counts as the original: it never stands in for an edit shown before.
+  if (m.encoding !== 'e2ee_room_v1' || !m.envelope) {
+    return m.encoding === 'plain_v1' && (await e?.wasEdited(m.id).catch(() => false)) ? shut({ kind: 'failed', reason: OLDER }) : m;
+  }
   if (!e) return shut({ kind: 'failed', reason: UNAVAILABLE, gen });
   try {
     const r = await e.decrypt({ id: m.id, room_id: m.room_id, sender_id: m.sender_id, body: m.envelope });
@@ -1004,7 +1008,7 @@ export async function openMessage(m: ChatMessage): Promise<ChatMessage> {
     if (!files) return shut({ kind: 'failed', reason: 'This message is damaged.' });
     // The encrypted reply target is the true one; the server's copy is only a hint.
     const e2ee: E2EEState = r.authenticated ? { kind: 'decrypted' } : { kind: 'decrypted', trust: r.restored ? 'backup' : 'unverified' };
-    return { ...m, body: r.inner.body, reply_to_id: r.inner.reply_to_id, e2ee, files: undefined, filesState: undefined, plainIds: undefined, provenance: undefined, ref: undefined, ...files };
+    return { ...m, body: r.inner.body, reply_to_id: r.inner.reply_to_id, e2ee, files: undefined, filesState: undefined, plainIds: undefined, provenance: undefined, ref: undefined, revision: r.inner.revision, ...files };
   } catch {
     // Not a verdict on the message: the engine's own checks return 'failed' without throwing.
     return shut({ kind: 'failed', reason: NOT_YET, gen });

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { applyReactionDelta, forgetDeleted, isGroupedWithPrevious, mergeMessageBatch, rememberDeleted, replaceMessageHistory, resolvePending, searchSignature, sortRooms, upsertMessage } from './state';
+import { OLDER } from '../crypto/records';
 import { parseMessagesPage, parseWsEvent, type ChatMessage, type ChatRoomSummary } from './types';
 
 function makeMsg(overrides: Partial<ChatMessage> = {}): ChatMessage {
@@ -211,6 +212,32 @@ describe('encrypted files', () => {
     expect(mergeMessageBatch([live], [{ ...live, body: 'v1', edited_at: 10 }])[0].body).toBe('v2');
     // A deletion always lands.
     expect(upsertMessage([live], tomb)[0].deleted_at).toBe(30);
+    forgetDeleted();
+  });
+
+  it('goes by what the versions say of themselves before the server’s times', () => {
+    const v2: ChatMessage = { ...base, body: 'v2', edited_at: 20, revision: 2, e2ee: { kind: 'decrypted' } };
+    const both = (held: ChatMessage, incoming: ChatMessage) => [upsertMessage([held], incoming)[0], mergeMessageBatch([held], [incoming])[0]];
+    for (const m of [
+      ...both(v2, { ...v2, body: 'v1', revision: 1, edited_at: 30 }),
+      ...both({ ...v2, body: 'v1', revision: 1, edited_at: 30 }, v2),
+      ...both(v2, { ...v2, body: '', revision: undefined, edited_at: 30, e2ee: { kind: 'failed', reason: OLDER } }),
+      ...both(v2, { ...v2, body: 'in the clear', encoding: 'plain_v1', revision: undefined, edited_at: 30, e2ee: undefined }),
+    ]) expect(m.body).toBe('v2');
+    // Not readable yet says nothing about the version: the newer time goes on.
+    for (const m of both(v2, { ...v2, body: '', revision: undefined, edited_at: 30, e2ee: { kind: 'waiting', gen: 0 } })) expect(m.e2ee?.kind).toBe('waiting');
+  });
+
+  it('never gives a known message to another sender', () => {
+    const held: ChatMessage = { ...base, body: 'hers', e2ee: { kind: 'decrypted' } };
+    const other: ChatMessage = { ...held, sender_id: 'mallory', sender_name: 'M', body: 'not hers', edited_at: 30 };
+    for (const m of [upsertMessage([held], other)[0], mergeMessageBatch([held], [other])[0]]) expect(m).toMatchObject({ sender_id: 'u', sender_name: 'U', body: 'hers' });
+    // A deletion still lands, on the message as it was known.
+    try {
+      expect(upsertMessage([held], { ...other, body: '', deleted_at: 40 })[0]).toMatchObject({ sender_id: 'u', body: '', deleted_at: 40 });
+    } finally {
+      forgetDeleted();
+    }
   });
 });
 

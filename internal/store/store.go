@@ -47,6 +47,7 @@ var (
 	// ErrPoolUnavailable: the org holds no unexpired storage-pool grant.
 	ErrPoolUnavailable = errors.New("org storage pool grant unknown or expired")
 	ErrForbidden       = errors.New("forbidden")
+	ErrMessageChanged  = errors.New("the message was edited meanwhile")
 	// ErrMailboxFull: a sender's unread to-device mail for one device is at its cap.
 	ErrMailboxFull = errors.New("mailbox full")
 	// ErrMeetingExpired indicates that the final invitation window has ended.
@@ -739,7 +740,9 @@ type ChatStore interface {
 	// ListMemberMessagesAfter is ListMessages for a live catch-up (AfterSeq > 0) by userID with
 	// the membership check in the same primary statement: ErrNotFound for a non-member.
 	ListMemberMessagesAfter(ctx context.Context, q MessagePageQuery, userID string) ([]*Message, bool, error)
-	EditMessage(ctx context.Context, tenantID, roomID, messageID, actorID, newBody, encoding string) (*Message, error)
+	// EditMessage replaces the sender's own message. expected, when given, is the edited_at the edit
+	// was made from (0: never edited): ErrMessageChanged when the message is no longer that version.
+	EditMessage(ctx context.Context, tenantID, roomID, messageID, actorID, newBody, encoding string, expected *int64) (*Message, error)
 	DeleteMessage(ctx context.Context, tenantID, roomID, messageID, actorID string, allowModerator bool) (*Message, error)
 
 	AddReaction(ctx context.Context, tenantID, roomID, messageID, userID, emoji string) error

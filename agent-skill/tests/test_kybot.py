@@ -6,6 +6,7 @@ attachment format's (web/src/crypto/attachments.test.ts). FakeServer plays the k
 honest or hostile; people are modelled with the same trust code as the browser's, plus a master
 key that signs their devices.
 """
+import base64
 import hashlib
 import json
 import os
@@ -675,6 +676,45 @@ class Trust(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.alice.download("r1", sent["id"], att)
         self.assertTrue(own[1])
+
+    def test_an_older_version_of_a_message_is_not_shown_again(self):
+        self.env.vouch("u_alice", "bot_helper", self.bot)
+        sent = self.bot.send("r1", "v0")
+        self.alice.sync()
+        first = dict(sent)
+
+        def edit(body, **more):
+            return dict(self.post_inner(self.bot, {"room_id": "r1", "type": "edit", "message_id": sent["id"], "body": body, "original": {"kind": "e5", "ref": "r", "files": 0}, **more},
+                                        method="PATCH", mid=sent["id"]))
+        v1, v2 = edit("v1", revision=1), edit("v2", revision=2)
+        unnumbered, no_files = edit("old client"), edit("v1, files gone", revision=1, original={"kind": "e5", "ref": "other", "files": 1})
+        shown = lambda m: (lambda r: r.get("body", r.get("error")))(self.alice.open(m))
+        self.assertEqual([shown(m) for m in (first, unnumbered, v1, v2)], ["v0", "old client", "v1", "v2"])
+        self.alice.st.save()
+        self.alice.st = kybot.State(self.alice.st.path)  # the next command
+        plain = {**first, "encoding": "plain_v1", "body": "in the clear"}
+        self.assertEqual([shown(m) for m in (v1, first, unnumbered, no_files, plain, v2)], [kybot.OLDER] * 5 + ["v2"])
+        self.assertEqual(shown({**plain, "id": "another"}), "in the clear")
+        for bad in (edit("x", revision=0), edit("x", revision="3"), edit("x", revision=True)):
+            self.assertEqual(shown(bad), "damaged")
+
+    def test_the_shared_versions_table(self):
+        table = json.loads((ROOT / "agent-skill" / "tests" / "edit_versions.json").read_text())
+        for h in table["hashes"]:
+            self.assertEqual(hashlib.sha256(base64.b64decode(h["ciphertext"] + "=" * (-len(h["ciphertext"]) % 4))).hexdigest(), h["sha256"])
+        for r in table["revisions"]:
+            with self.subTest(r["json"]):
+                inner = {"type": "edit", "revision": json.loads(r["json"])}
+                if r["valid"]:
+                    self.assertEqual(kybot.revision_of(inner), inner["revision"])
+                else:
+                    self.assertRaises(ValueError, kybot.revision_of, inner)
+        for seq in table["sequences"]:
+            with self.subTest(seq["name"]):
+                kept = None
+                for s in seq["steps"]:
+                    show, kept = kybot.version_after(kept, s.get("revision", 0), s["hash"], s["proven"])
+                    self.assertEqual((show, kept and {"revision": kept[0], "hash": kept[1]}), (s["shown"], s["kept"]))
 
     def test_a_failed_delivery_is_sent_again(self):
         self.env.vouch("u_alice", "bot_helper", self.bot)
