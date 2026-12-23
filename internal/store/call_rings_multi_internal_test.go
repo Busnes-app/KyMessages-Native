@@ -147,7 +147,8 @@ func TestRingMultiCallerLeaveAndCallEndCancel(t *testing.T) {
 		f.sendAllDB()
 		switch end {
 		case "caller leaves":
-			f.must(f.s.Chat().QueueOwnedCallSeatRemoval(f.ctx, cs, seat))
+			// Someone else's seat in the same transaction changes nothing for the caller's rings.
+			f.must(f.s.Chat().QueueOwnedCallSeatRemoval(f.ctx, cs, CallSeat{UserID: "usr_b", PeerID: "gone", SessionHash: "gone"}, seat))
 		case "call ends":
 			f.must(f.s.Chat().EndOwnedCallSession(f.ctx, cs, 0))
 		case "stale owner":

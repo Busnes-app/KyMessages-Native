@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"strconv"
+	"strings"
 )
 
 // RecoverCallSession preserves call identity and sticky policy while retiring media and
@@ -77,8 +78,16 @@ func (c *chatStore) CallSeats(ctx context.Context, tenantID, roomID string) ([]C
 
 // QueueOwnedCallSeatRemoval is rollback/departure by an ephemeral owner, rather than an
 // authoritative principal revocation. Fence both ownership and the exact issued seat so
-// late external work cannot retire a replacement session, peer or media epoch.
-func (c *chatStore) QueueOwnedCallSeatRemoval(ctx context.Context, cs *CallSession, seat CallSeat) error {
+// late external work cannot retire a replacement session, peer or media epoch. All seats of
+// one call go in one transaction.
+func (c *chatStore) QueueOwnedCallSeatRemoval(ctx context.Context, cs *CallSession, seats ...CallSeat) error {
+	if len(seats) == 0 {
+		return nil
+	}
+	named, users := make([]any, 0, 3*len(seats)), make([]any, 0, len(seats))
+	for _, s := range seats {
+		named, users = append(named, s.UserID, s.PeerID, s.SessionHash), append(users, s.UserID)
+	}
 	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -87,12 +96,14 @@ func (c *chatStore) QueueOwnedCallSeatRemoval(ctx context.Context, cs *CallSessi
 	if err := c.callLeaseTx(ctx, tx, cs); err != nil {
 		return err
 	}
-	if err := queueCallSeatsTx(ctx, c.store, tx, `call_seats.tenant_id=? AND call_seats.room_id=? AND call_seats.call_id=? AND call_seats.user_id=? AND call_seats.peer_id=? AND call_seats.session_hash=? AND call_seats.media_epoch=?`, cs.TenantID, cs.RoomID, cs.ID, seat.UserID, seat.PeerID, seat.SessionHash, cs.Epoch); err != nil {
+	if err := queueCallSeatsTx(ctx, c.store, tx, `call_seats.tenant_id=? AND call_seats.room_id=? AND call_seats.call_id=? AND call_seats.media_epoch=? AND (call_seats.user_id,call_seats.peer_id,call_seats.session_hash) IN (VALUES (?,?,?)`+strings.Repeat(",(?,?,?)", len(seats)-1)+`)`,
+		append([]any{cs.TenantID, cs.RoomID, cs.ID, cs.Epoch}, named...)...); err != nil {
 		return err
 	}
 	// A caller who leaves takes their rings with them.
-	if err := c.store.endCallRingsTx(ctx, tx, RingCancelled, `call_generation = ? AND caller_user_id = ?
-		AND NOT EXISTS (SELECT 1 FROM call_seats p WHERE p.call_id = call_rings.call_generation AND p.user_id = call_rings.caller_user_id)`, cs.ID, seat.UserID); err != nil {
+	if err := c.store.endCallRingsTx(ctx, tx, RingCancelled, `call_generation = ? AND caller_user_id IN (?`+strings.Repeat(",?", len(seats)-1)+`)
+		AND NOT EXISTS (SELECT 1 FROM call_seats p WHERE p.call_id = call_rings.call_generation AND p.user_id = call_rings.caller_user_id)`,
+		append([]any{cs.ID}, users...)...); err != nil {
 		return err
 	}
 	return tx.Commit()

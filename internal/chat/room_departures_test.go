@@ -2,6 +2,8 @@ package chat
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"hash/fnv"
 	"slices"
 	"sync"
@@ -23,11 +25,11 @@ type heldDeparture struct {
 	deadline time.Time
 }
 
-func (s *heldDepartures) QueueOwnedCallSeatRemoval(ctx context.Context, cs *store.CallSession, seat store.CallSeat) error {
+func (s *heldDepartures) EndOwnedCallSession(ctx context.Context, cs *store.CallSession, endedAt int64) error {
 	deadline, _ := ctx.Deadline()
 	s.entered <- heldDeparture{cs.RoomID, deadline}
 	<-s.release
-	return s.ChatStore.QueueOwnedCallSeatRemoval(ctx, cs, seat)
+	return s.ChatStore.EndOwnedCallSession(ctx, cs, endedAt)
 }
 
 // Many lost connections at once: at most maxRoomDepartures use the database, and one that waits
@@ -132,7 +134,12 @@ func TestRoomDeparturesTakeTurns(t *testing.T) {
 
 	released := time.Now()
 	held.release <- struct{}{}
-	if d := next(); d.room != ordinary {
+	d := next()
+	if d.room == ownerGone { // ends the call its next owner took over, if its turn comes first
+		held.release <- struct{}{}
+		d = next()
+	}
+	if d.room != ordinary {
 		t.Fatalf("departure from %s, want %s", d.room, ordinary)
 	} else if d.deadline.Before(released.Add(roomDepartureTimeout)) {
 		t.Fatalf("a departure that waited had %s left at its turn, want %s", d.deadline.Sub(released), roomDepartureTimeout)
@@ -149,8 +156,166 @@ func TestRoomDeparturesTakeTurns(t *testing.T) {
 			t.Fatalf("an earlier loss ended the call in %s", room)
 		}
 	}
+	late := again // the earlier loss's timer fires after the seat was lost once more
+	again = lose(lostAgain)
+	late()
+	if m.GetState(lostAgain) == nil {
+		t.Fatal("a stale timer ended the call")
+	}
 	again()
 	if m.GetState(lostAgain) != nil {
 		t.Fatal("the later loss did not end its call")
+	}
+}
+
+// countedDepartures records the seats each transaction removes, and fails the next ends.
+type countedDepartures struct {
+	store.ChatStore
+	removals [][]string
+	ends     int
+	failEnds int
+}
+
+func (s *countedDepartures) QueueOwnedCallSeatRemoval(ctx context.Context, cs *store.CallSession, seats ...store.CallSeat) error {
+	var users []string
+	for _, seat := range seats {
+		users = append(users, seat.UserID)
+	}
+	slices.Sort(users)
+	s.removals = append(s.removals, users)
+	return s.ChatStore.QueueOwnedCallSeatRemoval(ctx, cs, seats...)
+}
+
+func (s *countedDepartures) EndOwnedCallSession(ctx context.Context, cs *store.CallSession, endedAt int64) error {
+	s.ends++
+	if s.failEnds > 0 {
+		s.failEnds--
+		return errors.New("injected storage failure")
+	}
+	return s.ChatStore.EndOwnedCallSession(ctx, cs, endedAt)
+}
+
+// Everyone lost from one room by its turn goes in one transaction; who stays, or is back, stays.
+func TestLostConnectionsOfOneRoomGoTogether(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, room, _ := seedRoutedCall(t)
+	bus := &captureBus{}
+	hub := NewHub(bus)
+	counted := &countedDepartures{ChatStore: st.Chat()}
+	m := NewCallManager(counted, hub, nil, nil)
+	m.EnableRoomRouting()
+	var expire []func()
+	m.routing.afterFunc = func(_ time.Duration, f func()) *time.Timer {
+		expire = append(expire, f)
+		timer := time.NewTimer(time.Hour)
+		t.Cleanup(func() { timer.Stop() })
+		return timer
+	}
+	for _, id := range []string{"lost-1", "lost-2", "back", "stays"} {
+		if err := st.Users().CreateUser(ctx, &store.User{ID: id, Username: id, SSOProvider: "kyidentity", SSOSubject: id, OrgID: routedOrg, Role: "user", Status: "active"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Sessions().CreateSession(ctx, &store.Session{TokenHash: "s-" + id, UserID: id, CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Hour)}, ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Chat().AddRoomMember(ctx, &store.RoomMember{TenantID: routedOrg, RoomID: room, UserID: id, Role: store.RoomRoleMember}, ""); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.Join(ctx, JoinCallRequest{TenantID: routedOrg, RoomID: room, UserID: id, SessionHash: "s-" + id, DisplayName: id, Audio: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// lose ends the grace of every user while all turns are taken, then lets the turns go.
+	lose := func(users ...string) {
+		t.Helper()
+		if len(users) > 0 {
+			expire = nil
+			for _, id := range users {
+				m.HandleRoomDisconnect(id, room, "s-"+id)
+			}
+		}
+		for range maxRoomDepartures {
+			m.routing.turns <- struct{}{}
+		}
+		callbacks := expire
+		expire = nil
+		var wg sync.WaitGroup
+		for _, f := range callbacks {
+			wg.Go(f)
+		}
+		over := func() (n int) {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			for _, p := range m.calls[room].peers {
+				if p.graceOver {
+					n++
+				}
+			}
+			return
+		}
+		for end := time.Now().Add(20 * time.Second); over() < len(callbacks); time.Sleep(time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatalf("%d of %d losses wait for a turn", over(), len(callbacks))
+			}
+		}
+		if id := "back"; slices.Contains(users, id) && len(users) > 2 {
+			socket := &Client{hub: hub, userID: id, tenantID: routedOrg, sessionHash: "s-" + id, callRoomID: room, rooms: map[string]struct{}{}, stop: make(chan struct{})}
+			if !hub.register(socket, []string{room}) {
+				t.Fatal("socket refused")
+			}
+			defer hub.unregister(socket)
+		}
+		for range maxRoomDepartures {
+			<-m.routing.turns
+		}
+		wg.Wait()
+	}
+	seated := func() (users []string) {
+		t.Helper()
+		seats, err := st.Chat().CallSeats(ctx, routedOrg, room)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range seats {
+			users = append(users, s.UserID)
+		}
+		slices.Sort(users)
+		return
+	}
+
+	lose("lost-1", "lost-2", "back")
+	if len(counted.removals) != 1 || !slices.Equal(counted.removals[0], []string{"lost-1", "lost-2"}) || counted.ends != 0 {
+		t.Fatalf("removals %v, ends %d; want both lost people in one removal", counted.removals, counted.ends)
+	}
+	if got := seated(); !slices.Equal(got, []string{"back", "stays"}) {
+		t.Fatalf("seats left: %v", got)
+	}
+
+	// Nobody stays: one transaction ends the call with its seats. If it fails, the call goes on
+	// and everyone gets another grace.
+	counted.removals, counted.failEnds = nil, 1
+	lose("back", "stays")
+	if m.GetState(room) == nil || len(seated()) != 2 || len(expire) != 2 {
+		t.Fatalf("after a failed end: seats %v, %d new graces", seated(), len(expire))
+	}
+	lose()
+	if m.GetState(room) != nil || len(seated()) != 0 || len(counted.removals) != 0 || counted.ends != 2 {
+		t.Fatalf("call %v, seats %v, removals %v, ends %d", m.GetState(room), seated(), counted.removals, counted.ends)
+	}
+	if _, err := st.Chat().GetActiveCallSession(ctx, routedOrg, room); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("the call was not ended: %v", err)
+	}
+	var last CallStatePayload
+	for _, ev := range bus.events {
+		if ev.Type == EventCallState {
+			last = CallStatePayload{}
+			if err := json.Unmarshal(ev.Data, &last); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if last.Active || last.Peers == nil || len(last.Peers) != 0 {
+		t.Fatalf("the room was told: active %v, people %v; want an ended call without people", last.Active, last.Peers)
 	}
 }

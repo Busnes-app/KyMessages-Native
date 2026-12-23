@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"hash/fnv"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -19,7 +20,7 @@ const roomOwnerTTL = 90 * time.Second
 // restarting) leave database connections for everything else. Each has its time limit from its
 // turn on: one that ran out while waiting would only come back after another grace.
 const (
-	maxRoomDepartures    = 3
+	maxRoomDepartures    = 3 // rooms: everyone lost from one room by then goes together
 	roomDepartureTimeout = 5 * time.Second
 )
 
@@ -476,63 +477,84 @@ func (m *CallManager) HandleRoomDisconnect(user, room, hash string) {
 		if peer.UserID != user || peer.sessionHash != hash {
 			continue
 		}
-		m.scheduleRoomDisconnectLocked(user, room, hash, peer)
+		m.scheduleRoomDisconnectLocked(room, peer)
 		return
 	}
 }
 
-func (m *CallManager) scheduleRoomDisconnectLocked(user, room, hash string, peer *callPeer) {
+func (m *CallManager) scheduleRoomDisconnectLocked(room string, peer *callPeer) {
 	if peer.disconnectTimer != nil {
 		peer.disconnectTimer.Stop()
 	}
 	peer.disconnects++
+	peer.graceOver = false // a later loss has its own grace
 	loss := peer.disconnects
-	peer.disconnectTimer = m.routing.afterFunc(DefaultGuestLeaveGrace, func() { m.expireRoomDisconnect(user, room, hash, peer, loss) })
+	peer.disconnectTimer = m.routing.afterFunc(DefaultGuestLeaveGrace, func() { m.expireRoomDisconnect(room, peer, loss) })
 }
 
-// expireRoomDisconnect removes the seat of connection loss number loss. Until its turn it holds
-// no lock and no connection, and nothing waits for it: at a shutdown the seat goes with the
-// room's owner record (PruneCallSeats).
-func (m *CallManager) expireRoomDisconnect(user, room, hash string, expected *callPeer, loss int) {
+// expireRoomDisconnect ends the grace of connection loss number loss. At its turn it removes
+// everyone in the room whose grace is over by then, so those behind it find nothing left to do.
+// While it waits it holds no lock and no connection, and nothing waits for it: at a shutdown the
+// seats go with the room's owner record (PruneCallSeats).
+func (m *CallManager) expireRoomDisconnect(room string, expected *callPeer, loss int) {
+	m.mu.Lock()
+	if expected.disconnects == loss {
+		expected.graceOver = true
+	}
+	m.mu.Unlock()
 	m.routing.turns <- struct{}{}
 	defer func() { <-m.routing.turns }()
+	m.mu.Lock()
+	waiting := expected.graceOver
+	m.mu.Unlock()
+	if !waiting {
+		return
+	}
 	defer m.lockRoom(room)()
 	ctx, cancel := context.WithTimeout(context.Background(), roomDepartureTimeout)
 	defer cancel()
+	var lost []*callPeer
 	m.mu.Lock()
-	c := m.calls[room]
-	// A later loss of the same seat has its own grace.
-	current := c != nil && c.peers[expected.PeerID] == expected && expected.disconnects == loss
-	if current {
-		expected.disconnectTimer = nil
+	if c := m.calls[room]; c != nil {
+		for _, p := range c.peers { // Rejoin replaces a peer, even if its socket is still opening.
+			if p.graceOver {
+				p.graceOver, p.disconnectTimer = false, nil
+				lost = append(lost, p)
+			}
+		}
 	}
 	m.mu.Unlock()
-	if !current {
+	lost = slices.DeleteFunc(lost, func(p *callPeer) bool {
+		return m.hub != nil && m.hub.HasRoomCallSocket(p.UserID, room, p.sessionHash)
+	})
+	if len(lost) == 0 {
 		return
-	} // Rejoin replaced the peer, even if its socket is still opening.
-	if err := m.leaveOwnedLocked(ctx, room, user, hash, true); err != nil {
+	}
+	if err := m.leaveOwnedLocked(ctx, room, "", lost); err != nil {
 		m.mu.Lock()
-		if c := m.calls[room]; c != nil && c.peers[expected.PeerID] == expected {
-			m.scheduleRoomDisconnectLocked(user, room, hash, expected)
+		if c := m.calls[room]; c != nil {
+			for _, p := range lost {
+				if c.peers[p.PeerID] == p {
+					m.scheduleRoomDisconnectLocked(room, p)
+				}
+			}
 		}
 		m.mu.Unlock()
 	}
 }
 
-func (m *CallManager) leaveOwned(ctx context.Context, room, user, hash string, disconnected bool) error {
+func (m *CallManager) leaveOwned(ctx context.Context, room, user string) error {
 	defer m.lockRoom(room)()
-	return m.leaveOwnedLocked(ctx, room, user, hash, disconnected)
+	return m.leaveOwnedLocked(ctx, room, user, nil)
 }
 
-func (m *CallManager) leaveOwnedLocked(ctx context.Context, room, user, hash string, disconnected bool) error {
-	if disconnected && m.hub != nil && m.hub.HasRoomCallSocket(user, room, hash) {
-		return nil
-	}
+// leaveOwnedLocked removes user, who left or lost access, or the peers whose connection was lost.
+func (m *CallManager) leaveOwnedLocked(ctx context.Context, room, user string, lost []*callPeer) error {
 	m.mu.Lock()
 	c := m.calls[room]
 	m.mu.Unlock()
 	if c == nil {
-		if !disconnected && hash == "" {
+		if user != "" {
 			return m.chatStore.QueueCallSeatRemoval(ctx, room, user)
 		}
 		return nil
@@ -545,17 +567,17 @@ func (m *CallManager) leaveOwnedLocked(ctx context.Context, room, user, hash str
 		return nil
 	}
 	m.mu.Lock()
-	var removed *callPeer
+	var removed []store.CallSeat
 	for _, p := range c.peers {
-		if p.UserID == user && (hash == "" || hash == p.sessionHash) {
-			copy := *p
-			removed = &copy
-			break
+		if (user != "" && p.UserID == user) || slices.Contains(lost, p) {
+			removed = append(removed, store.CallSeat{UserID: p.UserID, PeerID: p.PeerID, SessionHash: p.sessionHash, Guest: p.IsGuest})
 		}
 	}
+	// Nobody stays: ending the call below takes the seats with it, in one transaction.
+	endsCall := len(lost) > 0 && len(removed) == len(c.peers)
 	m.mu.Unlock()
-	if removed != nil {
-		if err := m.chatStore.QueueOwnedCallSeatRemoval(ctx, &c.session, store.CallSeat{UserID: user, PeerID: removed.PeerID, SessionHash: removed.sessionHash, Guest: removed.IsGuest}); err != nil {
+	if len(removed) > 0 && !endsCall {
+		if err := m.chatStore.QueueOwnedCallSeatRemoval(ctx, &c.session, removed...); err != nil {
 			return err
 		}
 		c, err = m.ownedRoom(ctx, c.session.TenantID, room)
@@ -567,9 +589,11 @@ func (m *CallManager) leaveOwnedLocked(ctx context.Context, room, user, hash str
 		}
 	}
 	m.mu.Lock()
-	empty := len(c.peers) == 0
+	empty := endsCall || len(c.peers) == 0
 	state := m.buildStateLocked(c, !empty)
-	if !empty {
+	if empty {
+		state.Peers = []CallPeerState{}
+	} else {
 		m.maybeScheduleStepDownLocked(room, c)
 	}
 	m.mu.Unlock()
@@ -814,7 +838,7 @@ func (m *CallManager) reconcileOwned(ctx context.Context) {
 // incomplete SFU departure. Lobby and revocation callbacks retain their retryable queue.
 func (m *CallManager) LeaveCall(ctx context.Context, room, user string) error {
 	if m.routing != nil {
-		return m.leaveOwned(ctx, room, user, "", false)
+		return m.leaveOwned(ctx, room, user)
 	}
 	return m.leaveSingle(ctx, room, user, nil)
 }

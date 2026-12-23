@@ -106,7 +106,8 @@ type callPeer struct {
 	issuedEpoch     int
 	migratedEpoch   int
 	disconnectTimer *time.Timer
-	disconnects     int // connection losses so far: which one a running disconnectTimer is for
+	disconnects     int  // connection losses so far: which one a running disconnectTimer is for
+	graceOver       bool // the last loss's grace is over; the seat goes at its room's next turn
 }
 
 // CallManager coordinates hybrid P2P-first / LiveKit SFU voice and video calls.
@@ -637,7 +638,7 @@ func (m *CallManager) RevokeTenantGuests(ctx context.Context, tenantID string) e
 		m.mu.Unlock()
 		var errs []error
 		for _, s := range seats {
-			if err := m.leaveOwned(ctx, s.roomID, s.userID, "", false); err != nil {
+			if err := m.leaveOwned(ctx, s.roomID, s.userID); err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -981,7 +982,7 @@ func (m *CallManager) Leave(ctx context.Context, roomID, userID string) {
 
 func (m *CallManager) leave(ctx context.Context, roomID, userID string) error {
 	if m.routing != nil {
-		return m.leaveOwned(ctx, roomID, userID, "", false)
+		return m.leaveOwned(ctx, roomID, userID)
 	}
 	return m.leaveSingle(ctx, roomID, userID, nil)
 }
