@@ -51,6 +51,8 @@ type Server struct {
 	blobsErr  error
 	// Tests shorten the retained-version expiry limits; zero keeps the defaults.
 	retainedReadLimit, retainedBudget time.Duration
+	// Tests lengthen a storage report batch's limit; zero keeps poolSyncTimeout.
+	poolBatchLimit time.Duration
 	// Tests shorten the org purge's upload settle window; zero keeps uploadSettle.
 	purgeSettle time.Duration
 	// Tests shorten the queued-delete sweep's per-object deadline; zero keeps blobEraseTimeout.

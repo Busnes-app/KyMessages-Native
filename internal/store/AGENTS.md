@@ -172,7 +172,17 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   answers would hold every slot queued behind it until TCP gives up (about two minutes;
   `TestPostgresPoolDialIsBounded`). Idle connections default to the open limit (no reconnect
   after each burst), and each connection retires at its own time between 80% and 100% of
-  `ConnMaxLifetime` (dropped when next taken, `ResetSession`). `PoolStats` feeds
+  `ConnMaxLifetime` (dropped when next taken, `ResetSession`). Each new connection sets
+  `idle_in_transaction_session_timeout` to 1 minute (`setIdleTxTimeout`), so the row locks of a replica
+  that vanished are freed then and not when TCP keepalive gives up, unless the operator chose a value, 0 included,
+  in the DSN or `PGOPTIONS`, or on the server, database or role (`pg_settings.source`, `TestPostgresIdleTransactionTimeoutIsTheOperators`).
+  A process paused for longer than that loses its open transaction: its caller gets an error and the pool drops the connection
+  (`TestPostgresIdleTransactionTimeout`). It is a statement because PgBouncer refuses
+  unknown startup parameters, and has the dial's time limit (`TestPostgresConnectionSetupIsBounded`).
+  Known limit: it does not free the session locks
+  of `migrations.Run` and `EnsurePostgresOnlineIndexes`, held outside a transaction. If a replica vanishes while it migrates or builds
+  indexes, the others wait at start until PostgreSQL drops its connection (TCP keepalive, about two hours by default) or an
+  operator ends that session (`pg_terminate_backend`). Never wait for the network or a timer with a transaction open. `PoolStats` feeds
   `cmd/server` `dbPoolLoop`, which logs counts only, once a minute, when callers waited.
 - `store.Open(ctx, cfg)` initializes and auto-migrates the configured database backend. On
   PostgreSQL `migrations.Run` holds `pg_advisory_lock(hashtext('kymessages:migrate'))` on one

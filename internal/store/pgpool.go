@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"fmt"
 	"math/rand/v2"
 	"os"
 	"strings"
@@ -19,6 +20,13 @@ import (
 // pool slot queued behind it until TCP gives up, about two minutes, while callers wait.
 const pgConnectTimeout = 5 * time.Second
 
+// pgIdleTxTimeout ends a transaction whose client has sent nothing for this long, and with it the
+// row locks it holds. A replica that vanished (its machine suspended, the network cut) closes no
+// connection: PostgreSQL would keep its locks until TCP keepalive gives up, by default after two
+// hours. No transaction here waits for the network or a timer, so a live one never comes near it; a
+// process paused for longer loses its open transaction, whose caller gets an error.
+const pgIdleTxTimeout = "1min"
+
 // pgExpiresKey keys a connection's own end of life in its pgconn CustomData.
 const pgExpiresKey = "ky.expires_at"
 
@@ -33,7 +41,11 @@ func openPGPool(dsn string, maxOpen, maxIdle int, lifetime time.Duration) (*sql.
 		return nil, err
 	}
 	db := stdlib.OpenDB(*cfg,
-		stdlib.OptionAfterConnect(func(_ context.Context, c *pgx.Conn) error {
+		stdlib.OptionAfterConnect(func(ctx context.Context, c *pgx.Conn) error {
+			if err := setIdleTxTimeout(ctx, c); err != nil {
+				_ = c.Close(ctx)
+				return err
+			}
 			c.PgConn().CustomData()[pgExpiresKey] = time.Now().Add(lifetime - rand.N(lifetime/5+1))
 			return nil
 		}),
@@ -48,6 +60,23 @@ func openPGPool(dsn string, maxOpen, maxIdle int, lifetime time.Duration) (*sql.
 	db.SetMaxIdleConns(maxIdle)
 	db.SetConnMaxLifetime(lifetime)
 	return db, nil
+}
+
+// setIdleTxTimeout applies pgIdleTxTimeout to c, unless the operator chose a value, 0 included: in
+// the DSN or PGOPTIONS, or for the server, database or role. It is a statement, not a startup
+// parameter, because PgBouncer refuses a connection with a startup parameter it does not know. It is
+// bounded like the dial, which its caller may leave without a deadline.
+func setIdleTxTimeout(ctx context.Context, c *pgx.Conn) error {
+	const name = "idle_in_transaction_session_timeout"
+	if limit := c.Config().ConnectTimeout; limit > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, limit)
+		defer cancel()
+	}
+	if _, err := c.Exec(ctx, `SELECT set_config('`+name+`', '`+pgIdleTxTimeout+`', false) FROM pg_settings WHERE name = '`+name+`' AND source = 'default'`); err != nil {
+		return fmt.Errorf("set %s: %w", name, err)
+	}
+	return nil
 }
 
 // pgConfig parses dsn and bounds each dial by pgConnectTimeout unless the operator chose

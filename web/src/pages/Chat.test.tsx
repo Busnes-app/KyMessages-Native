@@ -1214,9 +1214,10 @@ describe('Native Chat page', () => {
 
     render(<Chat />);
     await screen.findByRole('heading', { name: 'Welcome to #general' });
+    // Loading the room's history clears the error banner when it starts, just after the room shows.
+    await waitFor(() => expect(calls.some((u) => u.startsWith('/api/v1/rooms/rm_gen/messages'))).toBe(true));
     fireEvent.click(screen.getByRole('button', { name: 'Audio call' }));
-    // The refusal waits on the encryption check, which is slower than 1 s on a loaded runner.
-    expect(await screen.findByText(/cannot encrypt calls end to end/, {}, { timeout: 4000 })).toBeTruthy();
+    expect(screen.getByText(/cannot encrypt calls end to end/)).toBeTruthy(); // at once: nothing to wait for
     expect(calls.some((u) => u.includes('/calls/join'))).toBe(false);
     expect(start).not.toHaveBeenCalled();
   });

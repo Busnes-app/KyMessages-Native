@@ -1,7 +1,9 @@
 package store
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"net"
 	"net/url"
 	"sync"
@@ -190,5 +192,238 @@ func TestPostgresConnectTimeoutIsTheOperators(t *testing.T) {
 	}
 	if cfg.ConnectTimeout != 0 {
 		t.Fatalf("PGCONNECT_TIMEOUT=0: connect timeout %v", cfg.ConnectTimeout)
+	}
+}
+
+// Every connection of both pools ends a transaction its replica abandoned.
+func TestPostgresIdleTransactionTimeout(t *testing.T) {
+	t.Parallel()
+	cfg := testdb.Config(t)
+	if cfg.Driver != "postgres" {
+		t.Skip("PostgreSQL only")
+	}
+	ctx := context.Background()
+	timeouts := func(db *sql.DB, want string) {
+		t.Helper()
+		for range 3 { // a new connection each time
+			c, err := db.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			var got string
+			if err := c.QueryRowContext(ctx, `SHOW idle_in_transaction_session_timeout`).Scan(&got); err != nil || got != want {
+				t.Fatalf("idle_in_transaction_session_timeout = %q (%v), want %q", got, err, want)
+			}
+		}
+	}
+	cfg.ReadReplicaDSN = cfg.DSN
+	st, err := Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	s := st.(*SQLStore)
+	timeouts(s.db, pgIdleTxTimeout)
+	timeouts(s.readDB, pgIdleTxTimeout)
+
+	u, err := url.Parse(cfg.DSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := u.Query()
+	q.Set("idle_in_transaction_session_timeout", "300ms")
+	u.RawQuery = q.Encode()
+
+	// What it is for: the row a vanished replica had locked is free again.
+	db, err := openPGPool(u.String(), 5, 5, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err := db.ExecContext(ctx, `CREATE TABLE abandoned (id INT PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO abandoned VALUES (1)`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `UPDATE abandoned SET id = 2`); err != nil {
+		t.Fatal(err)
+	}
+	wait, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	if _, err := db.ExecContext(wait, `UPDATE abandoned SET id = 3 WHERE id = 1`); err != nil {
+		t.Fatalf("the abandoned transaction still holds the row: %v", err)
+	}
+	if err := tx.Commit(); err == nil {
+		t.Fatal("the abandoned transaction committed")
+	}
+
+	// The connection PostgreSQL ended is not used again, not even by a pool that has no other.
+	one, err := openPGPool(u.String(), 1, 1, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = one.Close() })
+	paused, err := one.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ended, next int
+	if err := paused.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&ended); err != nil {
+		t.Fatal(err)
+	}
+	for alive := true; alive; time.Sleep(20 * time.Millisecond) {
+		if err := db.QueryRowContext(wait, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)`, ended).Scan(&alive); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := paused.ExecContext(ctx, `SELECT 1`); err == nil {
+		t.Fatal("a statement succeeded in a transaction PostgreSQL had ended")
+	}
+	_ = paused.Rollback()
+	if err := one.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&next); err != nil || next == ended {
+		t.Fatalf("the pool kept the ended connection: backend %d, then %d (%v)", ended, next, err)
+	}
+}
+
+// The operator's own timeout is kept wherever it is set, and so is a 0 (no timeout).
+func TestPostgresIdleTransactionTimeoutIsTheOperators(t *testing.T) {
+	cfg := testdb.Config(t)
+	if cfg.Driver != "postgres" {
+		t.Skip("PostgreSQL only")
+	}
+	t.Setenv("PGOPTIONS", "")
+	ctx := context.Background()
+	const name = "idle_in_transaction_session_timeout"
+	admin, err := sql.Open("pgx", cfg.DSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = admin.Close() })
+	exec := func(stmt string) {
+		t.Helper()
+		if _, err := admin.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	var database string
+	if err := admin.QueryRowContext(ctx, `SELECT current_database()`).Scan(&database); err != nil {
+		t.Fatal(err)
+	}
+	role := database + "_role"
+	exec(`CREATE ROLE "` + role + `" LOGIN PASSWORD 'pw'`)
+	t.Cleanup(func() { _, _ = admin.ExecContext(ctx, `DROP ROLE "`+role+`"`) })
+	u, err := url.Parse(cfg.DSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.User = url.UserPassword(role, "pw")
+	check := func(where, dsn, want string) {
+		t.Helper()
+		db, err := openPGPool(dsn, 1, 1, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		var got string
+		if err := db.QueryRowContext(ctx, `SHOW `+name).Scan(&got); err != nil || got != want {
+			t.Errorf("%s: %s = %q (%v), want %q", where, name, got, err, want)
+		}
+	}
+	check("nowhere", u.String(), pgIdleTxTimeout)
+	for _, v := range []string{"0", "5min"} {
+		withDSN := *u
+		q := withDSN.Query()
+		q.Set(name, v)
+		withDSN.RawQuery = q.Encode()
+		check("DSN", withDSN.String(), v)
+
+		t.Setenv("PGOPTIONS", "-c "+name+"="+v)
+		check("PGOPTIONS", u.String(), v)
+		t.Setenv("PGOPTIONS", "")
+
+		for where, target := range map[string]string{
+			"database":         `DATABASE "` + database + `"`,
+			"role":             `ROLE "` + role + `"`,
+			"role in database": `ROLE "` + role + `" IN DATABASE "` + database + `"`,
+		} {
+			exec(`ALTER ` + target + ` SET ` + name + ` = '` + v + `'`)
+			check(where, u.String(), v)
+			exec(`ALTER ` + target + ` RESET ` + name)
+		}
+	}
+	check("nowhere again", u.String(), pgIdleTxTimeout)
+}
+
+// The timeout's statement is part of opening a connection, so it is bounded like the dial: a
+// server that lets the connection in and then stops answering must not hold the pool's opener.
+func TestPostgresConnectionSetupIsBounded(t *testing.T) {
+	t.Parallel()
+	cfg := testdb.Config(t)
+	if cfg.Driver != "postgres" {
+		t.Skip("PostgreSQL only")
+	}
+	u, err := url.Parse(cfg.DSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	target := u.Host
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			s, err := net.Dial("tcp", target)
+			if err != nil {
+				_ = c.Close()
+				continue
+			}
+			go func() { _, _ = copyAndClose(c, s) }()
+			go func() { // forwards the login, then drops the first statement and all after it
+				defer s.Close()
+				buf := make([]byte, 32<<10)
+				for stalled := false; ; {
+					n, err := c.Read(buf)
+					stalled = stalled || bytes.Contains(buf[:n], []byte("set_config"))
+					if err != nil {
+						return
+					}
+					if !stalled {
+						_, _ = s.Write(buf[:n])
+					}
+				}
+			}()
+		}
+	}()
+	u.Host = ln.Addr().String()
+	q := u.Query()
+	q.Set("connect_timeout", "1")
+	u.RawQuery = q.Encode()
+	db, err := openPGPool(u.String(), 1, 1, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	done := make(chan error, 1)
+	go func() { done <- db.PingContext(context.Background()) }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("the connection was used without its timeout")
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("opening a connection hung on a server that stopped answering")
 	}
 }
