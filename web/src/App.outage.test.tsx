@@ -131,12 +131,14 @@ it('says that the organization is not active, asks again slowly, and goes on onc
   vi.useFakeTimers({ shouldAdvanceTime: true });
   vi.spyOn(Math, 'random').mockReturnValue(0); // the shortest delay
   let active = false;
+  let down = false;
   const calls: string[] = [];
   vi.stubGlobal('location', Object.assign(new URL(window.location.href), { assign: vi.fn(), replace: vi.fn() }));
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
     calls.push(url);
     if (url === '/api/auth/me') {
+      if (down) return json({ error: 'unavailable', code: 'unavailable' }, 503);
       return active
         ? json({ authenticated: true, user: { id: 'usr_a', username: 'a', role: 'user', must_change_password: true } })
         : json({ error: 'Organization is suspended or inactive', code: 'org_not_active' }, 403);
@@ -158,6 +160,16 @@ it('says that the organization is not active, asks again slowly, and goes on onc
     expect(screen.getByText('Your organization isn’t active in KyMessages')).toBeTruthy();
     expect(clearKeyring).not.toHaveBeenCalled();
     expect(calls).not.toContain('/api/sso/kyidentity/login');
+    // Another answer replaces the notice, and it comes back with the next one.
+    down = true;
+    await act(() => vi.advanceTimersByTimeAsync(31_000));
+    expect(screen.queryByText(/isn’t active/)).toBeNull();
+    expect(screen.getByText(/temporarily unavailable/)).toBeTruthy();
+    down = false;
+    await act(() => vi.advanceTimersByTimeAsync(31_000));
+    expect(screen.getByText('Your organization isn’t active in KyMessages')).toBeTruthy();
+    expect(screen.queryByText(/temporarily unavailable/)).toBeNull();
+    expect(clearKeyring).not.toHaveBeenCalled();
     active = true;
     await act(() => vi.advanceTimersByTimeAsync(31_000));
     await waitFor(() => expect(screen.queryByText(/isn’t active/)).toBeNull());

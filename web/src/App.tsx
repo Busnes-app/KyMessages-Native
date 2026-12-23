@@ -161,7 +161,6 @@ export const App: React.FC = () => {
         if (loaded) setSettings(loaded);
         setOrgInactive(inactive);
         if (inactive) {
-          setError((e) => (e === UNAVAILABLE ? '' : e));
           again = true;
           retry = setTimeout(() => { if (!stopped) void checkAuth(); }, orgRetryMs());
           return;

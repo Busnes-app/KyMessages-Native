@@ -104,6 +104,7 @@ it.each([
   await vi.advanceTimersByTimeAsync(500);
   expect(FakeSocket.instances).toHaveLength(2);
   expect(statuses).not.toContain('org_not_active');
+  expect(orgNotActive).toHaveBeenCalledTimes(code === 1013 ? 1 : 0); // an ordinary drop asks nothing
   inactive = true;
   FakeSocket.instances[1].close(1006); // refused with 403
   await vi.advanceTimersByTimeAsync(0);
