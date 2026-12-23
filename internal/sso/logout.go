@@ -121,6 +121,8 @@ func (k *KyIdentityClient) ReadLogoutKeys(ctx context.Context, interval time.Dur
 func (k *KyIdentityClient) readLogoutKeys(ctx context.Context, began time.Time, done chan struct{}) {
 	ctx, cancel := context.WithTimeout(ctx, idpTimeout)
 	defer cancel()
+	// k.flow is set once, in NewKyIdentityClient, also for a managed setup (issuer and client ID
+	// from config.Installer); currentFlow only reads the secret file anew, which a logout doesn't need.
 	flow := newOAuthFlow(k.flow.issuer, k.flow.clientID, "")
 	_, err := flow.getProvider(ctx)
 	if err == nil {
