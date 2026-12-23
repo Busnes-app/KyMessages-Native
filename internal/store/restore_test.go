@@ -279,12 +279,13 @@ func TestRestoreInvalidatesTenancySyncAndPoolGrants(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	seq, _, err := st.Chat().NextPoolReport(ctx, customerOrg)
-	if err != nil {
-		t.Fatal(err)
+	numbered, _, err := st.Chat().NextPoolReports(ctx, []string{customerOrg})
+	if err != nil || len(numbered) != 1 {
+		t.Fatal(numbered, err)
 	}
-	if err := st.Chat().SetPoolGrant(ctx, customerOrg, seq, 128, 1<<20, time.Now().Add(10*time.Minute).UnixMilli()); err != nil {
-		t.Fatal(err)
+	seq, at := numbered[0].Seq, numbered[0].AtMs
+	if busy, err := st.Chat().SetPoolGrants(ctx, []store.PoolGrant{{TenantID: customerOrg, Seq: seq, ReportedBytes: 128, CeilingBytes: 1 << 20, ExpiresAtMs: at + (10 * time.Minute).Milliseconds(), NumberedAtMs: at}}); err != nil || len(busy) > 0 {
+		t.Fatal(busy, err)
 	}
 	if err := st.Chat().RememberErasedSubject(ctx, "sub-erased-before-backup", customerOrg); err != nil {
 		t.Fatal(err)
@@ -355,16 +356,16 @@ func TestRestoreInvalidatesTenancySyncAndPoolGrants(t *testing.T) {
 		t.Fatalf("default tenant stored status = %q, want active", defaultStatus)
 	}
 	var poolSeq int64
-	var ceiling, expires, reported sql.NullInt64
-	if err := db.QueryRow(`SELECT pool_seq, pool_ceiling_bytes, pool_expires_at, pool_reported_bytes FROM tenants WHERE id = ?`, customerOrg).
-		Scan(&poolSeq, &ceiling, &expires, &reported); err != nil {
+	var ceiling, expires, answered, reported sql.NullInt64
+	if err := db.QueryRow(`SELECT pool_seq, pool_ceiling_bytes, pool_expires_at, pool_answered_at, pool_reported_bytes FROM tenants WHERE id = ?`, customerOrg).
+		Scan(&poolSeq, &ceiling, &expires, &answered, &reported); err != nil {
 		t.Fatal(err)
 	}
 	if poolSeq != seq {
 		t.Fatalf("pool_seq = %d, want preserved %d", poolSeq, seq)
 	}
-	if ceiling.Valid || expires.Valid || reported.Valid {
-		t.Fatalf("cached pool grant survived restore: ceiling=%v expires=%v reported=%v", ceiling, expires, reported)
+	if ceiling.Valid || expires.Valid || answered.Valid || reported.Valid {
+		t.Fatalf("cached pool grant survived restore: ceiling=%v expires=%v answered=%v reported=%v", ceiling, expires, answered, reported)
 	}
 
 	// Permanent erasure tombstone must remain intact and continue blocking re-provisioning.

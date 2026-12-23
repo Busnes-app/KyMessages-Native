@@ -111,7 +111,7 @@ Key environment variables (see `internal/config/config.go` and `docker-compose.y
 | `KY_SESSION_SECRET` | Proof-of-work signing secret. Use at least 32 bytes (generate with `openssl rand -hex 32`) |
 | `KY_COOKIE_SECURE` | Defaults to `true` in production or for `https://` `KY_APP_URL`; enables HSTS and `__Host-` cookie prefixes when `KY_COOKIE_DOMAIN` is unset |
 | `KY_TRUSTED_PROXIES` | Comma-separated `/32` IP addresses of the reverse proxy only (never a whole bridge subnet) |
-| `KY_DB_DRIVER` | `sqlite` (default, supported single-instance release target) or `postgres` (with PostgreSQL DSN) |
+| `KY_DB_DRIVER` | `sqlite` (default, supported single-instance release target) or `postgres` (with PostgreSQL DSN in `KY_DB_DSN`; PgBouncer in front of it must run in session mode) |
 | `KY_DATA_DIR` | Runtime state directory (default `./data`; `/app/data` in Compose) |
 | `KY_TENANCY_MODE` | `single` (default). `multi` startup remains gated until the hosted multi-tenant build is complete |
 | `KY_SSO_ENABLED` | Default `true`; set `false` to disable KyIdentity OIDC routes |
