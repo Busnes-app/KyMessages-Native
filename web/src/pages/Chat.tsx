@@ -110,7 +110,7 @@ import { holdPage, releasePage } from '../chat/leaveGuard';
 import { canResend, isFresh, limitSend, lockSend, refused } from '../chat/unsentSends';
 import { AddedSince, type UnsentMessage } from '../crypto/unsent';
 import { CallAudioLayer, CallStage } from '../components/chat/CallStage';
-import { HybridCallController, type HybridCallSnapshot } from '../rtc/hybridCall';
+import { CALL_LOST, HybridCallController, type HybridCallSnapshot } from '../rtc/hybridCall';
 import { framesSupported, UNSUPPORTED_BROWSER } from '../rtc/callE2EE';
 import { workspaceTitle } from '../brand';
 import { AppRail, type SuiteApp } from '../components/AppRail';
@@ -251,6 +251,7 @@ export const Chat: React.FC<ChatProps> = ({
   const [sfuAvailable, setSfuAvailable] = useState(false);
   const [lobbyByRoom, setLobbyByRoom] = useState<Record<string, LobbyGuest[]>>({});
   const [callSnap, setCallSnap] = useState<HybridCallSnapshot | null>(null);
+  const [lostCall, setLostCall] = useState<{ roomId: string; video: boolean; left: boolean } | null>(null);
   const [callExpanded, setCallExpanded] = useState(false);
   const [joiningCall, setJoiningCall] = useState(false);
   const [guestLinkBanner, setGuestLinkBanner] = useState<{ roomId: string; url: string; copied: boolean } | null>(null);
@@ -1826,6 +1827,16 @@ export const Chat: React.FC<ChatProps> = ({
                 <button type="button" onClick={() => setRestoreFailed(false)}>Try again</button>
               </div>
   );
+  const lostCallRoom = lostCall && rooms.find((r) => r.id === lostCall.roomId && !r.closed_at);
+  const lostCallNotice = lostCall && lostCallRoom && !callSnap && (
+              <div className="chat-banner chat-banner-error" role="alert">
+                <span>{CALL_LOST}{lostCallRoom.id !== activeRoomId && ` (${lostCallRoom.name || 'another conversation'})`}</span>
+                <button type="button" disabled={joiningCall || !lostCall.left} onClick={() => void handleJoinCall(lostCall.roomId, lostCall.video)}>Join again</button>
+                <button type="button" className="chat-icon-btn" onClick={() => setLostCall(null)} aria-label="Dismiss lost call">
+                  <X size={14} />
+                </button>
+              </div>
+  );
   const strandedNotices = strandedSends.map((m) => (
               <div key={m.key} className="chat-banner chat-banner-error" role="alert">
                 <span>
@@ -1979,8 +1990,8 @@ export const Chat: React.FC<ChatProps> = ({
     setActiveRoomId(room.id);
   };
 
-  const handleLeaveCall = useCallback(async () => {
-    const leavingRoomId = callRoomIdRef.current;
+  const handleLeaveCall = useCallback(async (roomId?: string) => {
+    const leavingRoomId = roomId ?? callRoomIdRef.current;
     callCtrlRef.current?.dispose();
     callCtrlRef.current = null;
     setCallSnap(null);
@@ -2063,6 +2074,7 @@ export const Chat: React.FC<ChatProps> = ({
     if (!me || joiningCall) return;
     setJoiningCall(true);
     setBannerError('');
+    setLostCall(null);
     const join: { roomId: string; signals: CallSignalData[] } = { roomId, signals: [] };
     // The service turned unavailable during a step below: stop before the call takes media.
     const epoch = unavailableEpochRef.current;
@@ -2104,6 +2116,13 @@ export const Chat: React.FC<ChatProps> = ({
         onUnavailable: () => {
           if (callCtrlRef.current === ctrl) endCallUnavailable();
         },
+        onLost: (video) => {
+          if (callCtrlRef.current !== ctrl) return;
+          const lost = { roomId, video, left: false };
+          setLostCall(lost);
+          // The old seat is given back first: a late leave would take the new one.
+          void handleLeaveCall(roomId).then(() => setLostCall((c) => (c === lost ? { ...lost, left: true } : c)));
+        },
         onKeyFailure: (restart, message) => {
           if (callCtrlRef.current !== ctrl) return;
           void handleLeaveCall().then(() => {
@@ -2121,6 +2140,7 @@ export const Chat: React.FC<ChatProps> = ({
         }
       }
       await started;
+      if (callCtrlRef.current !== ctrl) return; // it ended while it started
       // A call.state received during startup is newer than this join response.
       if ((callRevisionsRef.current[roomId] ?? 0) === revision) updateCallState(roomId, {
         call_id: joinResp.call_id, room_id: roomId, mode: joinResp.mode,
@@ -2563,6 +2583,7 @@ export const Chat: React.FC<ChatProps> = ({
                 nameOf={(id) => directory.find((u) => u.id === id)?.display_name || directory.find((u) => u.id === id)?.username || 'A member'}
               />
             )}
+            {lostCallNotice}
             {restoreNotice}
             {strandedNotices}
             {bannerError && (
@@ -3055,6 +3076,7 @@ export const Chat: React.FC<ChatProps> = ({
               </div>
             </header>
 
+            {lostCallNotice}
             {restoreNotice}
             {strandedNotices}
             {bannerError && (
