@@ -79,7 +79,7 @@ func (k *KyIdentityClient) SyncTenancy(ctx context.Context, full, startup bool) 
 	}
 	// At most half of the time, so the lists are read whatever happens here.
 	sctx, cancel := halfOf(ctx)
-	k.sweepPending(sctx, pending)
+	k.sweepPending(sctx, k.rotated(pending))
 	cancel()
 	if err := k.syncLists(ctx, settings, full, startup); err != nil {
 		return err
@@ -429,7 +429,30 @@ func (k *KyIdentityClient) revokeTenant(ctx context.Context, orgID string) (ende
 	if ended {
 		endGrants, endLive = k.store.Sessions().DeleteUserSessions, k.onUserRevoked
 	}
+	sweep := k.takeSweep(orgID, ended)
+	defer func() { k.keepSweep(orgID, sweep, err == nil) }()
 	var failed []error
+	end := func(id string) {
+		err := endGrants(ctx, id)
+		if err != nil {
+			err = fmt.Errorf("revoke %s: %w", id, err)
+		}
+		if endLive != nil {
+			if lerr := endLive(ctx, id); lerr != nil {
+				err = errors.Join(err, fmt.Errorf("revoke %s live state: %w", id, lerr))
+			}
+		}
+		sweep.members[id] = err == nil
+		if err != nil {
+			failed = append(failed, err)
+		}
+	}
+	var again []string // failed in an earlier try: last, so that one that hangs holds up nobody else
+	for id, done := range sweep.members {
+		if !done {
+			again = append(again, id)
+		}
+	}
 	if k.onTenantRevoked != nil {
 		if err := k.onTenantRevoked(ctx, orgID); err != nil {
 			failed = append(failed, fmt.Errorf("publish tenant revocation: %w", err))
@@ -442,20 +465,61 @@ func (k *KyIdentityClient) revokeTenant(ctx context.Context, orgID string) (ende
 			return ended, err
 		}
 		for _, u := range users {
-			if err := endGrants(ctx, u.ID); err != nil {
-				failed = append(failed, fmt.Errorf("revoke %s: %w", u.ID, err))
+			if _, tried := sweep.members[u.ID]; tried {
+				continue
 			}
-			if endLive != nil {
-				if err := endLive(ctx, u.ID); err != nil {
-					failed = append(failed, fmt.Errorf("revoke %s live state: %w", u.ID, err))
-				}
+			if err := ctx.Err(); err != nil {
+				return ended, errors.Join(append(failed, err)...)
 			}
+			end(u.ID)
 		}
 		if len(users) == 0 || offset+len(users) >= total {
 			break
 		}
 	}
+	for _, id := range again {
+		if err := ctx.Err(); err != nil {
+			return ended, errors.Join(append(failed, err)...)
+		}
+		end(id)
+	}
 	return ended, errors.Join(failed...)
+}
+
+// tenantSweep is how far the sweep of an org came when its time ran out: each member tried, and
+// whether that member is done. The next try goes on from there, so an org of any size gets done.
+type tenantSweep struct {
+	ended   bool
+	at      time.Time
+	members map[string]bool
+}
+
+// sweepKeptFor is how long an unfinished sweep counts. The syncs of the one replica that runs them
+// are 10 s apart; after a longer pause another replica may have finished the org and reopened it.
+const sweepKeptFor = time.Minute
+
+func (k *KyIdentityClient) takeSweep(orgID string, ended bool) *tenantSweep {
+	k.sweepMu.Lock()
+	defer k.sweepMu.Unlock()
+	s := k.tenantSweeps[orgID]
+	delete(k.tenantSweeps, orgID)
+	if s == nil || s.ended != ended || time.Since(s.at) > sweepKeptFor {
+		return &tenantSweep{ended: ended, members: map[string]bool{}}
+	}
+	return s
+}
+
+func (k *KyIdentityClient) keepSweep(orgID string, s *tenantSweep, done bool) {
+	if done {
+		return
+	}
+	k.sweepMu.Lock()
+	defer k.sweepMu.Unlock()
+	if k.tenantSweeps == nil {
+		k.tenantSweeps = map[string]*tenantSweep{}
+	}
+	s.at = time.Now()
+	k.tenantSweeps[orgID] = s
 }
 
 func (k *KyIdentityClient) auditSync(ctx context.Context, action, orgID, details string) {
@@ -579,6 +643,18 @@ func (k *KyIdentityClient) sweepPending(ctx context.Context, ids []string) {
 			log.Printf("[TENANCY] ALERT: org %s stays offline, its sessions could not be ended (the next sync tries again): %v", id, firstOf(err))
 		}
 	}
+}
+
+// rotated starts ids at another one each time: the first gets the most time.
+func (k *KyIdentityClient) rotated(ids []string) []string {
+	if len(ids) == 0 {
+		return ids
+	}
+	k.sweepMu.Lock()
+	defer k.sweepMu.Unlock()
+	k.sweepStart++
+	i := k.sweepStart % len(ids)
+	return slices.Concat(ids[i:], ids[:i])
 }
 
 func halfOf(ctx context.Context) (context.Context, context.CancelFunc) {

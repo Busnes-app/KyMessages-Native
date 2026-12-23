@@ -52,6 +52,12 @@ type KyIdentityClient struct {
 	// onUserErased deletes one person's data (user.erased, multi mode); its error fails the
 	// delivery so KyIdentity retries.
 	onUserErased func(ctx context.Context, user *store.User) error
+
+	// tenantSweeps are the unfinished sweeps of orgs (revokeTenant), guarded by sweepMu; sweepStart
+	// counts the syncs, each of which begins at another waiting org.
+	sweepMu      sync.Mutex
+	tenantSweeps map[string]*tenantSweep
+	sweepStart   int
 }
 
 func NewKyIdentityClient(cfg config.SSOConfig, st store.Store) *KyIdentityClient {

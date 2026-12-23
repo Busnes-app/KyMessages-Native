@@ -353,17 +353,41 @@ func (c *chatStore) PurgeTenantRows(ctx context.Context, tenantID string) error 
 	return tx.Commit()
 }
 
-// StartTenantPurge records when a deleted org's purge first ran (idempotent) and returns it; the
-// purge waits an upload settle window from then before it trusts a prefix listing.
+// StartTenantPurge records when a deleted org's purge first ran and returns it; the purge waits an
+// upload settle window from then before it trusts a prefix listing. The first run also records that
+// the org's sessions still have to end: a version that kept no such record may have deleted the
+// org. Where that version purged already, it left a start time, and no session to end.
 func (c *chatStore) StartTenantPurge(ctx context.Context, tenantID string, now time.Time) (time.Time, error) {
-	if _, err := c.store.db.ExecContext(ctx, c.store.rebind(`UPDATE tenants SET purge_started_at = ? WHERE id = ? AND status = 'deleted' AND purge_started_at = 0`), now.UnixMilli(), tenantID); err != nil {
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
 		return time.Time{}, err
 	}
-	var started int64
-	if err := c.store.db.QueryRowContext(ctx, c.store.rebind(`SELECT purge_started_at FROM tenants WHERE id = ?`), tenantID).Scan(&started); err != nil {
+	defer func() { _ = tx.Rollback() }()
+	protected, err := c.isProtectedTenant(ctx, tx, tenantID)
+	if err != nil {
 		return time.Time{}, err
 	}
-	return time.UnixMilli(started), nil
+	if protected {
+		return time.Time{}, ErrForbidden
+	}
+	res, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE tenants SET purge_started_at = ? WHERE id = ? AND status = 'deleted' AND purge_started_at = 0 AND purged_at IS NULL`), now.UnixMilli(), tenantID)
+	if err != nil {
+		return time.Time{}, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return time.Time{}, err
+	}
+	if n == 1 {
+		if _, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO tenant_pending_revocations (tenant_id) VALUES (?) ON CONFLICT (tenant_id) DO NOTHING`), tenantID); err != nil {
+			return time.Time{}, err
+		}
+	}
+	var ms int64
+	if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT purge_started_at FROM tenants WHERE id = ?`), tenantID).Scan(&ms); err != nil {
+		return time.Time{}, err
+	}
+	return time.UnixMilli(ms), tx.Commit()
 }
 
 // TenantQueuedBlobDeletes counts a tenant's queued blob deletes (intents, staged removals,

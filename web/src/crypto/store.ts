@@ -160,6 +160,52 @@ export async function openCryptoStore(userId: string): Promise<CryptoStore> {
   return new IdbCryptoStore(await req(r));
 }
 
+/** What reading history needs of a store: room sessions, their replay log and the pickle key. */
+export type HistoryStore = Pick<CryptoStore, 'get' | 'write' | 'putIfAbsent' | 'pickleKey'>;
+
+/** Room sessions kept in memory only: an export reads into one, so it never changes this browser's device. */
+export class MemoryHistory implements HistoryStore {
+  private readonly kv = new Map<string, unknown>();
+
+  constructor(private readonly key: Uint8Array = crypto.getRandomValues(new Uint8Array(32))) {}
+
+  get<T>(key: string): Promise<T | undefined> {
+    return Promise.resolve(this.kv.get(key) as T | undefined);
+  }
+
+  write(puts: [string, unknown][], deletes: string[] = []): Promise<void> {
+    for (const [k, v] of puts) this.kv.set(k, v);
+    for (const k of deletes) this.kv.delete(k);
+    return Promise.resolve();
+  }
+
+  putIfAbsent<T>(key: string, value: T): Promise<T> {
+    if (!this.kv.has(key)) this.kv.set(key, value);
+    return Promise.resolve(this.kv.get(key) as T);
+  }
+
+  pickleKey(): Promise<Uint8Array> {
+    return Promise.resolve(this.key);
+  }
+}
+
+/** The room sessions this browser holds for a user, copied into memory; empty when it has no store
+ * for them (none is made). */
+export async function copyHistory(userId: string): Promise<HistoryStore> {
+  const name = DB_PREFIX + userId;
+  if (typeof indexedDB === 'undefined' || !(await indexedDB.databases()).some((d) => d.name === name)) return new MemoryHistory();
+  const store = await openCryptoStore(userId);
+  try {
+    const held = (await Promise.all(['in:', 'inb:', 'seen:'].map((prefix) => store.list<unknown>(prefix)))).flat();
+    if (held.length === 0) return new MemoryHistory();
+    const copy = new MemoryHistory(await store.pickleKey());
+    await copy.write(held);
+    return copy;
+  } finally {
+    store.close();
+  }
+}
+
 // Resolves only once the database is gone. Other tabs close on versionchange; one that still
 // holds it past the timeout (an old tab) makes this reject. The delete itself stays queued and
 // completes when that connection closes.

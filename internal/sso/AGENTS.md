@@ -21,7 +21,9 @@ Owns the application adapters around KyIdentity OAuth/OIDC login and the HMAC-SH
   again. A token naming an unknown key is invalid only if the keys were read after it arrived.
 - `revokeTenant` is the one sweep of an org that stopped serving (webhook and tenancy sync): a
   deleted org's members lose their sessions (`DeleteUserSessions`, `OnUserRevoked`), any other org's
-  keep them (`PauseUserGrants`, `OnUserPaused`).
+  keep them (`PauseUserGrants`, `OnUserPaused`). One that runs out of time is kept in memory for a
+  minute (`tenantSweep`), so the next sync goes on with the members not tried yet, then those that
+  failed (`TestTenancySyncFinishesALargeOrgOverSeveralTries`).
 - An inactive `user.created` or `user.updated` with `ky_reason: "org_not_active"` (KyIdentity turned
   this app off for the person's org or for everyone, in either mode; the org itself stays active) makes
   an active person `store.UserPaused` (a disabled one stays disabled) and revokes nothing; `OnUserAppOff` then ends sockets and calls. If that
@@ -74,7 +76,7 @@ Owns the application adapters around KyIdentity OAuth/OIDC login and the HMAC-SH
   canonical revisions, exact duplicate digest acceptance, stale/conflicting refusal and
   app claim `kymessage.admin`. Native unmanaged webhook behavior remains independent.
 
-- Every tenancy sync sweeps the orgs in `tenant_pending_revocations`: those waiting before it reads the lists, within half of its time, and those the lists (or missing detection) took offline after them. One that fails or hangs does not fail the sync: it logs `ALERT: org … stays offline`, keeps its row, which refuses the org even when it is listed as active again, and is tried again by the next sync (`sweepPending`, `TestTenancySyncGoesOnPastAStuckOrg`). Only the `org.deleted`/lifecycle webhook answers with the failure, so KyIdentity sends it again.
+- Every tenancy sync sweeps the orgs in `tenant_pending_revocations`: those waiting before it reads the lists, within half of its time, and those the lists (or missing detection) took offline after them. One that fails or hangs does not fail the sync: it logs `ALERT: org … stays offline`, keeps its row, which refuses the org even when it is listed as active again, and is tried again by the next sync, which begins at another waiting org (`rotated`; `sweepPending`, `TestTenancySyncGoesOnPastAStuckOrg`). Only the `org.deleted`/lifecycle webhook answers with the failure, so KyIdentity sends it again.
 
 ## Verification
 - `go test -v ./internal/sso/...`

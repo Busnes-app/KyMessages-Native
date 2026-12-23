@@ -292,7 +292,8 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   take the same lock and do nothing for a purged org, so a stale erasure cannot recreate state.
   Migration 83 (`hosted_erasure_state`) adds `tenants.purge_check_after` (`DuePurgeTenants(now)`,
   least recently deferred first; `DeferTenantPurge`), `tenants.purge_started_at`
-  (`StartTenantPurge`, for the upload settle window) and `pending_blob_deletes.uploader_id`.
+  (`StartTenantPurge`, for the upload settle window; in the same transaction the first call writes the
+  org's `tenant_pending_revocations` row, which the purge waits for) and `pending_blob_deletes.uploader_id`.
   `QueueUploadIntent` refuses a deleted org (`ErrForbidden`); `TenantQueuedBlobDeletes` counts an
   org's queued deletes. `DeferPendingBlobDeletes(refs, until)` makes queued deletes due again only
   at `until`, keeping each entry's owner (an erasure's person, or a sweep's claim). The `tenants`
