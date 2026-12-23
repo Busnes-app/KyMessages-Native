@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/store"
+	"github.com/Busnes-app/ky_server_base/internal/store/migrations"
 )
 
 // A sweep deletes expired pairings and leaves live ones.
@@ -167,4 +170,37 @@ func TestLeasedLoopHeldRenewsTheLease(t *testing.T) {
 	}
 	cancel()
 	<-done
+}
+
+// The index build is tried again until every index is there: each minute while another replica
+// builds, after a failure with a wait that doubles up to an hour. Stopping the server ends it too.
+func TestIndexLoopRetriesUntilBuilt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		broken, busy := errors.New("disk full"), migrations.ErrIndexBuildBusy
+		results := []error{broken, busy, broken, busy, broken, broken, broken, broken, broken, broken, broken, nil}
+		want := []time.Duration{1, 1, 2, 1, 4, 8, 16, 32, 60, 60, 60}
+		var waits []time.Duration
+		last := time.Now()
+		indexLoop(t.Context(), func(context.Context) ([]string, error) {
+			if waited := time.Since(last); waited > 0 {
+				waits = append(waits, waited/time.Minute)
+			}
+			last = time.Now()
+			return nil, results[len(waits)]
+		}, make(chan struct{}))
+		if !slices.Equal(waits, want) {
+			t.Fatalf("minutes between builds: %d, want %d", waits, want)
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		stopped := time.Now()
+		go indexLoop(ctx, func(context.Context) ([]string, error) { return nil, busy }, done)
+		synctest.Wait()
+		cancel()
+		<-done
+		if time.Since(stopped) != 0 {
+			t.Fatal("the loop outlived the server")
+		}
+	})
 }

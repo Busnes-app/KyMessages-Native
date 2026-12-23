@@ -762,7 +762,7 @@ type ChatStore interface {
 	// NextPoolReports and SetPoolGrants do the same for a batch of orgs in a fixed number of
 	// statements (the periodic report, pool.go).
 	NextPoolReports(ctx context.Context, tenantIDs []string) (numbered []PoolReportNumber, skipped []string, err error)
-	SetPoolGrants(ctx context.Context, grants []PoolGrant) (busy []string, err error)
+	SetPoolGrants(ctx context.Context, grants []PoolGrant) (stored int, busy []string, err error)
 	EndPoolOutageGrace(ctx context.Context, reports []PoolReportNumber) error
 	RecordStalePoolReport(ctx context.Context, tenantID string, sentSeq, heldSeq int64) error
 	RaisePoolSeq(ctx context.Context, tenantID string, seq int64) error

@@ -43,7 +43,7 @@ func TestPoolCeilingOutlastsAnOutageByADay(t *testing.T) {
 			t.Fatalf("numbered %+v %v", n, err)
 		}
 		at := n[0].AtMs - before.Milliseconds()
-		if busy, err := c.SetPoolGrants(ctx, []PoolGrant{{TenantID: org, Seq: n[0].Seq, CeilingBytes: 1000, ExpiresAtMs: at + (15 * time.Minute).Milliseconds(), NumberedAtMs: at}}); err != nil || len(busy) > 0 {
+		if _, busy, err := c.SetPoolGrants(ctx, []PoolGrant{{TenantID: org, Seq: n[0].Seq, CeilingBytes: 1000, ExpiresAtMs: at + (15 * time.Minute).Milliseconds(), NumberedAtMs: at}}); err != nil || len(busy) > 0 {
 			t.Fatal(busy, err)
 		}
 		if _, err := s.db.ExecContext(ctx, s.rebind(`UPDATE tenants SET pool_answered_at = pool_answered_at - ?, pool_expires_at = pool_expires_at - ? WHERE id = ?`), passed.Milliseconds(), passed.Milliseconds(), org); err != nil {
@@ -195,7 +195,7 @@ func TestPoolCeilingEndsByTheDatabaseClock(t *testing.T) {
 		if grace {
 			g.NumberedAtMs = n[0].AtMs
 		}
-		if busy, err := c.SetPoolGrants(ctx, []PoolGrant{g}); err != nil || len(busy) > 0 {
+		if _, busy, err := c.SetPoolGrants(ctx, []PoolGrant{g}); err != nil || len(busy) > 0 {
 			t.Fatal(busy, err)
 		}
 	}

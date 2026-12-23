@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -24,6 +25,15 @@ func TestMigration77BackfillsAgentExpiry(t *testing.T) {
 	driver := "sqlite"
 	if cfg.Driver == "postgres" {
 		driver = "pgx"
+		// 90 days are 90 times 24 hours only where the clocks do not change meanwhile.
+		u, err := url.Parse(cfg.DSN)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := u.Query()
+		q.Set("timezone", "UTC")
+		u.RawQuery = q.Encode()
+		cfg.DSN = u.String()
 	}
 	db, err := sql.Open(driver, cfg.DSN)
 	if err != nil {

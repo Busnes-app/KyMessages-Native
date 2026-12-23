@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"slices"
@@ -225,7 +226,7 @@ func (s *Server) storeHeldPoolGrants(ctx context.Context, tenantID string) error
 		for i, g := range batch {
 			grants[i] = g.PoolGrant
 		}
-		busy, err := s.store.Chat().SetPoolGrants(ctx, grants)
+		_, busy, err := s.store.Chat().SetPoolGrants(ctx, grants)
 		if err != nil {
 			failed = append(failed, err)
 			continue
@@ -270,16 +271,49 @@ func (s *Server) finishPoolReport(ctx context.Context, leases []store.Lease) {
 	s.releasePoolLeases(ctx, done)
 }
 
+// poolRun counts one periodic run for its log line: every due org is stored, skipped (one of the
+// three reasons) or failed. An org whose answer was no longer current when it arrived counts as failed.
+type poolRun struct {
+	due, stored                     int
+	held                            int // its last grant is not stored yet
+	leased                          int // another replica or an upload is reporting it
+	unnumbered                      int // its row is locked, or its sequence awaits reconciliation
+	list, number, kyidentity, store time.Duration
+}
+
+// String is counts and times only, never an org ID.
+func (r poolRun) String() string {
+	skipped := r.held + r.leased + r.unnumbered
+	ms := func(d time.Duration) time.Duration { return d.Round(time.Millisecond) }
+	return fmt.Sprintf("due=%d stored=%d skipped=%d (held=%d leased=%d unnumbered=%d) failed=%d list=%s number=%s kyidentity=%s store=%s",
+		r.due, r.stored, skipped, r.held, r.leased, r.unnumbered, r.due-r.stored-skipped, ms(r.list), ms(r.number), ms(r.kyidentity), ms(r.store))
+}
+
+// poolFailures is the distinct failures in err on one line, without the orgs skipped (poolRun
+// counts those).
+func poolFailures(err error) string {
+	if err == nil {
+		return ""
+	}
+	var out []string
+	for line := range strings.Lines(err.Error()) {
+		if line = strings.TrimSpace(line); line != store.ErrPoolUnavailable.Error() && !slices.Contains(out, line) {
+			out = append(out, line)
+		}
+	}
+	return strings.Join(out, "; ")
+}
+
 // reportPool is the periodic reporter: contended orgs retry on a later tick without
 // holding up other orgs or later batches. A single upload may wait for its own exchange.
-func (s *Server) reportPool(ctx context.Context, usages []store.PoolUsage) error {
+func (s *Server) reportPool(ctx context.Context, usages []store.PoolUsage, run *poolRun) error {
 	// Batches are independent (their own leases and time limit): one that fails does not hold
 	// up the orgs of the next, until the run itself is out of time.
 	var failed []error
 	for len(usages) > 0 && ctx.Err() == nil {
 		batch := usages[:min(len(usages), poolReportBatch)]
 		usages = usages[len(batch):]
-		if err := s.reportPoolBatch(ctx, batch, false); err != nil {
+		if err := s.reportPoolBatch(ctx, batch, false, run); err != nil {
 			failed = append(failed, err)
 		}
 	}
@@ -292,15 +326,27 @@ func (s *Server) reportPool(ctx context.Context, usages []store.PoolUsage) error
 // reportPoolBatch reports one batch in a fixed number of database round trips, however many
 // orgs it holds: one statement takes every org's lease, one transaction numbers every report,
 // one request goes to KyIdentity, one transaction stores the grants and one statement releases the leases.
-// With wait (one org's upload), a lease another exchange holds is waited for.
-func (s *Server) reportPoolBatch(ctx context.Context, batch []store.PoolUsage, wait bool) error {
+// With wait (one org's upload), a lease another exchange holds is waited for. It adds its counts
+// and times to run.
+func (s *Server) reportPoolBatch(ctx context.Context, batch []store.PoolUsage, wait bool, run *poolRun) error {
 	ctx, cancel := context.WithTimeout(ctx, cmp.Or(s.poolBatchLimit, poolSyncTimeout))
 	defer cancel()
 	var blocked []error
+	skip := func(reason *int, orgs int) {
+		*reason += orgs
+		if orgs > 0 {
+			blocked = append(blocked, store.ErrPoolUnavailable)
+		}
+	}
+	at := time.Now()
+	lap := func(step *time.Duration) { // the time since the last step ended
+		now := time.Now()
+		*step, at = *step+now.Sub(at), now
+	}
 	ready := make([]store.PoolUsage, 0, len(batch))
 	for _, u := range batch {
 		if s.poolHeld.has(u.TenantID) {
-			blocked = append(blocked, store.ErrPoolUnavailable)
+			skip(&run.held, 1)
 			continue
 		}
 		ready = append(ready, u)
@@ -316,8 +362,10 @@ func (s *Server) reportPoolBatch(ctx context.Context, batch []store.PoolUsage, w
 	held, err := s.store.AcquireLeases(ctx, leases, 2*poolSyncTimeout)
 	defer func() {
 		s.finishPoolReport(ctx, slices.DeleteFunc(leases, func(l store.Lease) bool { return !slices.Contains(held, l.Name) }))
+		lap(&run.store)
 	}()
 	if err != nil {
+		lap(&run.number)
 		return err
 	}
 	if len(held) < len(leases) {
@@ -330,7 +378,7 @@ func (s *Server) reportPoolBatch(ctx context.Context, batch []store.PoolUsage, w
 				continue
 			}
 			if !wait {
-				blocked = append(blocked, store.ErrPoolUnavailable)
+				skip(&run.leased, 1)
 				continue
 			}
 			if err := s.lockPoolReport(ctx, l.Name, holder, true); err != nil {
@@ -345,12 +393,11 @@ func (s *Server) reportPoolBatch(ctx context.Context, batch []store.PoolUsage, w
 	}
 	chat := s.store.Chat()
 	numbered, skipped, err := chat.NextPoolReports(ctx, tenants)
+	lap(&run.number)
 	if err != nil {
 		return err
 	}
-	for range skipped {
-		blocked = append(blocked, store.ErrPoolUnavailable)
-	}
+	skip(&run.unnumbered, len(skipped))
 	if len(numbered) == 0 {
 		return errors.Join(blocked...)
 	}
@@ -359,6 +406,7 @@ func (s *Server) reportPoolBatch(ctx context.Context, batch []store.PoolUsage, w
 		reports[i] = poolReport{OrgID: n.TenantID, UsedBytes: n.Used, Seq: n.Seq, WantBytes: poolWantBytes}
 	}
 	results, err := s.postPoolReports(ctx, reports)
+	lap(&run.kyidentity)
 	if sso.SuiteRefused(err) {
 		return errors.Join(err, chat.EndPoolOutageGrace(ctx, numbered))
 	}
@@ -395,14 +443,15 @@ func (s *Server) reportPoolBatch(ctx context.Context, batch []store.PoolUsage, w
 			ungranted = append(ungranted, n)
 		}
 	}
-	busy, err := chat.SetPoolGrants(ctx, grants)
+	stored, busy, err := chat.SetPoolGrants(ctx, grants)
 	if err != nil {
 		s.poolHeld.keep(grants, holder) // storing one again changes nothing
 		blocked = append(blocked, err)
 	}
+	run.stored += stored
 	if len(busy) > 0 {
 		s.poolHeld.keep(slices.DeleteFunc(grants, func(g store.PoolGrant) bool { return !slices.Contains(busy, g.TenantID) }), holder)
-		blocked = append(blocked, store.ErrPoolUnavailable)
+		skip(&run.held, len(busy))
 	}
 	if err := chat.EndPoolOutageGrace(ctx, ungranted); err != nil {
 		blocked = append(blocked, err)
@@ -424,19 +473,34 @@ func (s *Server) reportPoolBatch(ctx context.Context, batch []store.PoolUsage, w
 // RefreshPool is the leased reporter's tick: it reports each customer org whose usage changed,
 // which has used half its grant, or whose grant is missing or nears expiry. Totals are absolute,
 // so a lost or repeated report never drifts, and a restored database's true total goes out
-// within one grant lifetime.
+// within one grant lifetime. It logs its own outcome: one line of counts and times for a run that
+// had an org to report or failed, and one more naming what failed.
 func (s *Server) RefreshPool(ctx context.Context, now time.Time) error {
-	return s.refreshPool(ctx, now, poolRefreshBefore)
+	run, err := s.refreshPool(ctx, now, poolRefreshBefore)
+	if errors.Is(ctx.Err(), context.Canceled) { // the server is stopping
+		return err
+	}
+	if run.due > 0 || err != nil {
+		log.Printf("[POOL] storage report: %s", run)
+	}
+	if failures := poolFailures(err); failures != "" {
+		log.Printf("[POOL] storage report incomplete (retrying in a minute): %s", failures)
+	}
+	return err
 }
 
-func (s *Server) refreshPool(ctx context.Context, now time.Time, before time.Duration) error {
+func (s *Server) refreshPool(ctx context.Context, now time.Time, before time.Duration) (run poolRun, err error) {
 	if !s.config.Tenancy.IsMultiTenant() || s.store == nil {
-		return nil
+		return run, nil
 	}
+	start := time.Now()
 	heldErr := s.StoreHeldPoolGrants(ctx)
+	run.store = time.Since(start)
+	start = time.Now()
 	all, err := s.store.Chat().PoolUsages(ctx, now.UnixMilli(), "")
+	run.list = time.Since(start)
 	if err != nil {
-		return errors.Join(heldErr, err)
+		return run, errors.Join(heldErr, err)
 	}
 	var due []store.PoolUsage
 	for _, u := range all {
@@ -452,7 +516,9 @@ func (s *Server) refreshPool(ctx context.Context, now time.Time, before time.Dur
 			due = append(due, u)
 		}
 	}
-	return errors.Join(heldErr, s.reportPool(ctx, due))
+	run.due = len(due)
+	err = s.reportPool(ctx, due, &run)
+	return run, errors.Join(heldErr, err)
 }
 
 // refreshOrgPool reports one org at once, for an upload that found no usable grant.
@@ -466,7 +532,7 @@ func (s *Server) refreshOrgPool(ctx context.Context, tenantID string) error {
 	if err != nil {
 		return err
 	}
-	if err := s.reportPoolBatch(ctx, usage, true); err != nil {
+	if err := s.reportPoolBatch(ctx, usage, true, new(poolRun)); err != nil {
 		log.Printf("[POOL] storage report failed: %v", err)
 		return err
 	}
