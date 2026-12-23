@@ -1,12 +1,12 @@
 import 'fake-indexeddb/auto';
 import { readFileSync } from 'node:fs';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import { abandonDevice, acceptIdentity, changedMembers, checkRoomIdentities, encryptionReadyFor, encryptionRetry, identityStatus, KEY_SILENCE_MS, listUnsent, onIdentityChanged, StaleStatus, ownBots, ownDeviceVerified, prepareIdentity, restoreIdentity, forgetCryptoStore, keyGeneration, keysArrivedFor, NOT_YET, onRoomKeys, openMessage, receiveRoomKeys, replaceDevice, RETIRE_MS, retireDevice, retryable, retryEncryptionNow, saveUnsent, sealRoomMessage, startE2EE, UNAVAILABLE } from './e2ee';
 import { onReauthRequired } from '../api';
-import { CryptoEngine, EARLY, NotVerified } from '../crypto/engine';
+import { CryptoEngine, EARLY, NotVerified, type Opened, type RoomInner, type SealedMessage } from '../crypto/engine';
 import { FakeKeyServer, TENANT } from '../crypto/fakeKeyServer';
 import { pqc } from '../pqc/index';
-import { isTransient } from '../crypto/records';
+import { isTransient, OLDER, REPLAY } from '../crypto/records';
 import { sendMessage } from './client';
 import { httpFake, type Block } from './httpFake';
 import { SEAL_WAIT_MS } from './unsentSends';
@@ -33,6 +33,14 @@ vi.mock('../pqc/index', async (importOriginal) => {
 // Pending retirements, one localStorage key per device.
 const pendingRetirements = () => Object.keys(localStorage).filter((k) => k.startsWith('kymessages-e2ee-retire:'))
   .map((k) => JSON.parse(localStorage.getItem(k) ?? 'null') as { user_id: string; device_id: string; deleted: boolean; delisted: boolean });
+
+const decrypted = (inner: RoomInner): Opened => ({ state: 'decrypted', authenticated: true, restored: false, inner, version: { n: inner.revision ?? 0, h: inner.revision ? `hash-${inner.revision}` : '' } });
+/** Makes a spied decrypt open each envelope as given, asking its caller about the whole of it as the engine does. */
+const opensAs = (decrypt: MockInstance<CryptoEngine['decrypt']>) => (open: (sealed: SealedMessage) => Opened) =>
+  decrypt.mockImplementation(async (sealed, _expect, whole) => {
+    const r = open(sealed);
+    return r.state === 'decrypted' && whole && !(await whole(r.inner)) ? { state: 'failed', reason: 'This message is damaged.' } : r;
+  });
 
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { 'Content-Type': 'application/json' } });
 
@@ -560,28 +568,68 @@ describe('the signed-in device', () => {
       body: '{"alg":"megolm.v1","sender_key":"k","device_id":"DEVICE0001","session_id":"s","ciphertext":"AAAA"}',
     });
     const decrypt = vi.spyOn(e, 'decrypt');
-    decrypt.mockResolvedValue({ state: 'decrypted', authenticated: true, restored: false, inner: { room_id: 'r1', type: 'attachment', body: '', ref: 'ref-m1-000001', files: [desc('att_a'), desc('att_elsewhere')] } });
+    const opens = opensAs(decrypt);
+    opens(() => decrypted({ room_id: 'r1', type: 'attachment', body: '', ref: 'ref-m1-000001', files: [desc('att_a'), desc('att_elsewhere')] }));
     const opened = await openMessage(m);
     expect(opened.files?.map((f) => [f.attachment_id, f.missing ?? false])).toEqual([['att_a', false], ['att_elsewhere', true]]);
     expect(opened.files?.[0].name).toBe('att_a.txt');
     // An edit's files come from the envelope the message was first sent in, never from the edit.
     const edited = { ...m, original: '{"alg":"megolm.v1","sender_key":"k","device_id":"DEVICE0001","session_id":"s0","ciphertext":"BBBB"}' };
-    decrypt.mockImplementation(async (sealed) => sealed.body === edited.original
-      ? { state: 'decrypted', authenticated: true, restored: false, inner: { room_id: 'r1', type: 'attachment', body: 'see file', ref: 'ref-m1-000001', files: [desc('att_a')] } }
-      : { state: 'decrypted', authenticated: true, restored: false, inner: { room_id: 'r1', type: 'edit', body: 'new caption', message_id: 'm1', original: { kind: 'e5', ref: 'ref-m1-000001', files: 1 } } });
+    opens((sealed) => sealed.body === edited.original
+      ? decrypted({ room_id: 'r1', type: 'attachment', body: 'see file', ref: 'ref-m1-000001', files: [desc('att_a')] })
+      : decrypted({ room_id: 'r1', type: 'edit', body: 'new caption', message_id: 'm1', original: { kind: 'e5', ref: 'ref-m1-000001', files: 1 } }));
     const openedEdit = await openMessage(edited);
     expect(openedEdit.body).toBe('new caption');
     expect(openedEdit.files?.map((f) => f.attachment_id)).toEqual(['att_a']);
-    decrypt.mockImplementation(async (sealed) => sealed.body === edited.original
+    opens((sealed) => sealed.body === edited.original
       ? { state: 'failed', reason: 'This message was sent before this device could read the room.' }
-      : { state: 'decrypted', authenticated: true, restored: false, inner: { room_id: 'r1', type: 'edit', body: 'new caption', message_id: 'm1', original: { kind: 'e5', ref: 'ref-m1-000001', files: 1 } } });
+      : decrypted({ room_id: 'r1', type: 'edit', body: 'new caption', message_id: 'm1', original: { kind: 'e5', ref: 'ref-m1-000001', files: 1 } }));
     const joiner = await openMessage(edited);
     expect(joiner.body).toBe('new caption');
     expect(joiner.files).toBeUndefined();
     expect(joiner.filesState?.reason).toMatch(/before this device/);
+    // Its number is kept with it, and an unencrypted copy does not stand in for it.
+    opens(() => decrypted({ room_id: 'r1', type: 'edit', body: 'v3', message_id: 'm1', revision: 3, original: { kind: 'e5', ref: 'ref-m1-000001', files: 0 } }));
+    expect(await openMessage(m)).toMatchObject({ body: 'v3', revision: 3, revisionHash: 'hash-3' });
+    const plain = (id: string) => openMessage(parseMessage({ id, room_id: 'r1', sender_id: 'u_bob', encoding: 'plain_v1', body: 'in the clear' }));
+    expect((await plain('m1')).body).toBe('in the clear');
+    vi.spyOn(e, 'wasEdited').mockImplementation(async (m) => m.id === 'm1');
+    expect(await plain('m1')).toMatchObject({ body: '', e2ee: { kind: 'failed', reason: OLDER } });
+    expect((await plain('m2')).body).toBe('in the clear');
     decrypt.mockReset();
-    decrypt.mockResolvedValue({ state: 'decrypted', authenticated: true, restored: false, inner: { room_id: 'r1', type: 'attachment', body: '', ref: 'ref-m1-000001', files: [{ ...desc('att_a'), chunk_size: 1 }] } });
+    opens(() => decrypted({ room_id: 'r1', type: 'attachment', body: '', ref: 'ref-m1-000001', files: [{ ...desc('att_a'), chunk_size: 1 }] }));
     expect((await openMessage(m)).e2ee).toEqual({ kind: 'failed', reason: 'This message is damaged.' });
+  });
+
+  interface Envelope { type: RoomInner['type']; ref?: string; files?: number; message?: string; revision?: number; original?: unknown }
+  interface OpenStep { message: string; envelope: string; first?: string | null; result: string; files?: string }
+  const vectors = JSON.parse(readFileSync('../agent-skill/tests/edit_versions.json', 'utf8')) as { opens: { name: string; envelopes: Record<string, Envelope>; steps: OpenStep[] }[] };
+  it.each(vectors.opens)('follows the shared vectors: $name', async ({ envelopes, steps }) => {
+    const server = new FakeKeyServer();
+    vi.stubGlobal('fetch', vi.fn(httpFake(server, 'u_alice')));
+    await startE2EE('u_alice');
+    await (await prepareIdentity()).commit();
+    server.join('r1', 'u_alice');
+    const row = (name: string) => `att_${name.replaceAll(' ', '_')}`;
+    const file = (name: string) => ({
+      attachment_id: row(name), v: 1, alg: 'A256GCM-STREAM', key: 'A'.repeat(43), nonce_prefix: 'A'.repeat(10),
+      chunk_size: 65536, sha256: 'a'.repeat(64), ciphertext_size: 26, size: 10, name, mime_type: 'text/plain',
+    });
+    const sealed: Record<string, string> = {};
+    for (const [body, v] of Object.entries(envelopes)) {
+      sealed[body] = await sealRoomMessage('r1', { type: v.type, body, ref: v.ref, message_id: v.message, revision: v.revision, original: v.original,
+        files: v.type === 'edit' ? undefined : Array.from({ length: v.files ?? 0 }, () => file(body)) } as Parameters<typeof sealRoomMessage>[1]);
+    }
+    for (const s of steps) {
+      const m = await openMessage(parseMessage({
+        id: s.message, room_id: 'r1', sender_id: 'u_alice', encoding: 'e2ee_room_v1', body: sealed[s.envelope],
+        ...(s.first ? { original_body: sealed[s.first] } : {}), attachments: Object.keys(envelopes).map((n) => ({ id: row(n), room_id: 'r1', filename: 'encrypted.bin' })),
+      }));
+      const read = m.e2ee?.kind === 'decrypted' ? { result: 'shown', files: m.files?.length ? 'available' : m.filesState ? 'not available' : undefined }
+        : { result: m.e2ee?.kind === 'failed' && m.e2ee.reason === OLDER ? 'older' : m.e2ee?.kind === 'failed' && m.e2ee.reason === REPLAY ? 'replay' : m.e2ee, files: undefined };
+      expect({ step: s, ...read }).toEqual({ step: s, result: s.result, files: s.files });
+      if (read.result === 'shown') expect(m.body).toBe(s.envelope);
+    }
   });
 
   it('never opens (or claims) a kept original for a legacy, file-less or older edit', async () => {
@@ -602,18 +650,19 @@ describe('the signed-in device', () => {
       body: '{"alg":"megolm.v1","sender_key":"k","device_id":"DEVICE0001","session_id":"s","ciphertext":"AAAA"}',
     });
     const decrypt = vi.spyOn(e, 'decrypt');
+    const opens = opensAs(decrypt);
     for (const original of [{ kind: 'legacy', rows: ['att_old'] }, { kind: 'e5', ref: 'ref-m1-000001', files: 0 }, undefined]) {
       decrypt.mockReset();
-      decrypt.mockResolvedValue({ state: 'decrypted', authenticated: true, restored: false, inner: { room_id: 'r1', type: 'edit', body: 'caption', message_id: 'm1', ...(original ? { original } : {}) } });
+      opens(() => decrypted({ room_id: 'r1', type: 'edit', body: 'caption', message_id: 'm1', ...(original ? { original } : {}) }));
       const opened = await openMessage(m);
       expect(opened.body).toBe('caption');
       expect(decrypt).toHaveBeenCalledTimes(1);
       expect(decrypt.mock.calls.some(([sealed]) => sealed.body === elsewhere)).toBe(false);
     }
     // Legacy: only its named row is plaintext; older edit: its rows are unavailable.
-    decrypt.mockResolvedValue({ state: 'decrypted', authenticated: true, restored: false, inner: { room_id: 'r1', type: 'edit', body: 'caption', message_id: 'm1', original: { kind: 'legacy', rows: ['att_old'] } } });
+    opens(() => decrypted({ room_id: 'r1', type: 'edit', body: 'caption', message_id: 'm1', original: { kind: 'legacy', rows: ['att_old'] } }));
     expect((await openMessage(m)).plainIds).toEqual(['att_old']);
-    decrypt.mockResolvedValue({ state: 'decrypted', authenticated: true, restored: false, inner: { room_id: 'r1', type: 'edit', body: 'caption', message_id: 'm1' } });
+    opens(() => decrypted({ room_id: 'r1', type: 'edit', body: 'caption', message_id: 'm1' }));
     expect((await openMessage(m)).filesState).toBeDefined();
     decrypt.mockReset();
   });
@@ -1180,7 +1229,7 @@ describe('Round 6', () => {
     expect(encryptionRetry().pending).toBe(true);
     // The verdict reaches the gate, whose status now carries the reset action's problem.
     expect(announced).toHaveBeenCalled();
-    expect(await identityStatus()).toMatchObject({ state: 'verified', problem: 'rollback' });
+    expect(await identityStatus()).toMatchObject({ state: 'rollback' });
   });
 
   it('stops waiting for a starting device when its own-device check is aborted, leaving the start-up alone', async () => {

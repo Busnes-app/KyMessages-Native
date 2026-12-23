@@ -323,19 +323,21 @@ export async function editMessage(params: {
   body: string;
   replyToId?: string;
   provenance: Provenance | undefined;
+  /** The version it was made from: its edited_at (0: never edited) and its revision. */
+  base: { editedAt: number; revision?: number };
 }): Promise<ChatMessage> {
-  const { roomId, messageId, body, replyToId, provenance } = params;
+  const { roomId, messageId, body, replyToId, provenance, base } = params;
   // An edit is sealed too, names the message it replaces and keeps the reply it was. It never
   // carries file keys: it goes to whoever is in the room now, and the server keeps the envelope the
   // files were sent in (original_body). It names what that envelope must hold instead.
   if (!provenance) throw new Error('This message cannot be edited here.');
-  const envelope = await sealRoomMessage(roomId, editInner(messageId, body, provenance, replyToId));
+  const envelope = await sealRoomMessage(roomId, editInner(messageId, body, provenance, replyToId, base.revision));
   const data = obj(
     await apiJSON(
       `/api/v1/rooms/${encodeURIComponent(roomId)}/messages/${encodeURIComponent(messageId)}`,
       {
         method: 'PATCH',
-        body: JSON.stringify({ body: envelope, encoding: 'e2ee_room_v1' }),
+        body: JSON.stringify({ body: envelope, encoding: 'e2ee_room_v1', expected_edited_at: base.editedAt }),
       },
       'Could not edit message',
     ),
@@ -347,10 +349,11 @@ export async function editMessage(params: {
 
 /**
  * The sealed content of an edit: new text, and what the message's files are (its sender's ID and
- * how many, or that it is from before E5), never their keys.
+ * how many, or that it is from before E5), never their keys. revision is the edited version's; the
+ * engine raises it past any newer one it has shown.
  */
-export function editInner(messageId: string, body: string, original: Provenance, replyToId?: string) {
-  return { type: 'edit' as const, body, message_id: messageId, ...(replyToId ? { reply_to_id: replyToId } : {}), original };
+export function editInner(messageId: string, body: string, original: Provenance, replyToId?: string, revision = 0) {
+  return { type: 'edit' as const, body, message_id: messageId, ...(replyToId ? { reply_to_id: replyToId } : {}), original, revision: revision + 1 };
 }
 
 export async function deleteMessage(roomId: string, messageId: string): Promise<ChatMessage> {

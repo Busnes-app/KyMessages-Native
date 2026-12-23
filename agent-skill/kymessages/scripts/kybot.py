@@ -25,6 +25,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import secrets
 import struct
 import sys
@@ -61,6 +62,8 @@ OTK_TARGET = 50
 CHUNK = 64 << 10
 ATT_LABEL = b"kymessages.attachment.v1"
 MAX_CIPHERTEXT = 100 << 20
+MAX_REVISION = 2**53 - 1  # the largest whole number every client reads exactly
+OLDER = "an older version of this message"
 MAX_MESSAGE_BYTES, MAX_INNER_BYTES = 16 << 10, 32 << 10  # web/src/chat/e2ee.ts
 
 
@@ -273,6 +276,38 @@ def decrypt_blob(ct: bytes, d: dict, kind: str = "file") -> bytes:
     return b"".join(out)
 
 
+# --- Versions of an edited message (docs/superpowers/specs/2026-11-22-e2ee-design.md §4) ---
+
+def revision_of(inner: dict) -> int:
+    """An edit's version number; 0 for the original and for an edit without one."""
+    if "revision" not in inner:
+        return 0
+    n = inner["revision"]
+    if inner.get("type") != "edit" or type(n) is not int or not 1 <= n <= MAX_REVISION:
+        raise ValueError("malformed revision")
+    return n
+
+
+def original_ok(o) -> bool:
+    """What an edit says about its message's first envelope is well formed: the browser's
+    parseProvenance, fixed by tests/edit_versions.json."""
+    if not isinstance(o, dict):
+        return False
+    if o.get("kind") == "legacy":
+        rows = o.get("rows", [])
+        return isinstance(rows, list) and len(rows) <= 10 and all(isinstance(r, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", r) for r in rows) and len(set(rows)) == len(rows)
+    return o.get("kind") == "e5" and isinstance(o.get("ref"), str) and re.fullmatch(r"[A-Za-z0-9_-]{8,128}", o["ref"]) is not None \
+        and type(o.get("files")) is int and 0 <= o["files"] <= 10
+
+
+def version_after(kept: list | None, n: int, h: str, proven: bool = True) -> tuple[bool, list | None]:
+    """Whether version (n, h) of a message may be shown after kept, and what is kept then: the
+    browser's versionAfter, fixed by tests/edit_versions.json."""
+    if kept and (n, h) < tuple(kept):
+        return False, kept
+    return True, kept if n == 0 or not proven else [n, h]
+
+
 # --- Local state: the bot's keys, pins and sessions. Keep it private (0600). ---
 
 class State:
@@ -470,18 +505,19 @@ class Bot:
             return None
         return {d["device_id"]: d for d in devs}
 
-    def check_device(self, user: str, d, staged: dict | None = None) -> dict | None:
-        """d's self-signature verifies and its keys match what this bot saw before (never re-pinned).
-        A new pin goes into staged when given, else is kept at once."""
+    def check_device(self, user: str, d, staged: dict) -> dict | None:
+        """d's self-signature verifies and its keys match the signed ones this bot kept (never re-pinned).
+        A new pin goes into staged; only trusted_devices keeps it, once the user's identity vouches for d.
+        `device_pins`, from earlier versions, also held keys nobody had signed: it is not read."""
         if not isinstance(d, dict) or not all(isinstance(d.get(k), str) for k in ("device_id", "curve25519", "ed25519", "signature")):
             return None
         if not ed_verify(d["ed25519"], device_signed(user, d["device_id"], d["curve25519"], d["ed25519"]), d["signature"]):
             return None
         k = f"{user}\n{d['device_id']}"
-        pin = self.st["device_pins"].get(k)
+        pin = self.st["signed_device_pins"].get(k)
         if pin is not None and pin != [d["curve25519"], d["ed25519"]]:
             return None
-        (self.st["device_pins"] if staged is None else staged)[k] = [d["curve25519"], d["ed25519"]]
+        staged[k] = [d["curve25519"], d["ed25519"]]
         return {"user_id": user, "device_id": d["device_id"], "curve25519": d["curve25519"], "ed25519": d["ed25519"]}
 
     def trusted_devices(self, users: list[str], masters: dict | None = None, known: set | None = None) -> list[dict]:
@@ -584,7 +620,7 @@ class Bot:
         for u, fp in sights.items():
             self.st["pins"][f"{tenant}:{u}"] = fp
         self.st["bot_owners"].update(owner_pins)
-        self.st["device_pins"].update(device_pins)
+        self.st["signed_device_pins"].update(device_pins)
         self.st["pq_keys"].update(pq_marks)
         self.st.save()
         return out
@@ -662,7 +698,7 @@ class Bot:
             raise ValueError("unknown mail type")
         c = json.loads(m["content"])
         sk = m.get("sender_keys") or {}
-        sender = self.check_device(m["sender_user_id"], sk) if sk.get("device_id") == m.get("sender_device_id") else None
+        sender = self.check_device(m["sender_user_id"], sk, {}) if sk.get("device_id") == m.get("sender_device_id") else None
         if not sender or c.get("algorithm") != "olm.v1" or c.get("sender_key") != sender["curve25519"] or c.get("type") not in (0, 1):
             raise ValueError("mail from an unverified device")
         p = json.loads(self.olm_decrypt(sender["curve25519"], c["type"], c["body"]))
@@ -741,31 +777,50 @@ class Bot:
         """One stored message, decrypted and checked as the browser checks it, with its file
         descriptors. Any failure is this message's error alone."""
         base = {"id": m.get("id"), "room_id": m.get("room_id"), "sender_id": m.get("sender_id")}
+        version = f"{m.get('room_id')}\n{m.get('sender_id')}\n{m.get('id')}"  # as in the browser
         if m.get("encoding") != "e2ee_room_v1":
+            # An unencrypted copy counts as the original: it never stands in for an edit seen before.
+            if m.get("encoding") == "plain_v1" and version in self.st["revisions"]:
+                return {**base, "error": OLDER}, []
             return {**base, "encrypted": False, "body": m.get("body", "")}, []
         try:
             inner, slot, err = self._inner(m, m["body"])
             if err:
                 return {**base, "error": err}, []
-            files = inner.get("files")
+            n = revision_of(inner)
+            files, missing = inner.get("files"), {}
             orig = inner.get("original")
-            if inner.get("type") == "edit" and isinstance(orig, dict) and orig.get("kind") == "e5" and orig.get("files"):
+            if inner.get("type") == "edit" and "original" in inner and not original_ok(orig):
+                return {**base, "error": "damaged"}, []
+            if inner.get("type") == "edit" and orig and orig["kind"] == "e5" and orig["files"]:
                 # An E5 edit seals no file keys: they are in the message's first envelope, which
-                # must be this sender's message with the ref and file count the edit names.
+                # must be this sender's message with the ref and file count the edit names. The server
+                # sent it along: one missing or not fitting costs the files, but the edit, its
+                # sender's own, counts all the same, so no older version is shown after it.
                 first, _, err = self._inner(m, m.get("original_body") or "null")
                 if err or first.get("type") == "edit" or first.get("ref") != orig.get("ref") or not isinstance(first.get("files"), list) or len(first["files"]) != orig["files"]:
-                    return {**base, "encrypted": True, "type": "edit", "body": inner.get("body", ""), "error": "this message's files are not available"}, []
-                files = first["files"]
+                    files, missing = None, {"error": "this message's files are not available"}
+                else:
+                    files = first["files"]
             if files is not None and not isinstance(files, list):
                 return {**base, "error": "damaged"}, []
             descs = [f for f in files or [] if isinstance(f, dict) and isinstance(f.get("attachment_id"), str)]
-            if self.st["seen"].setdefault(slot, m.get("id")) != m.get("id"):
+            if self.st["seen"].get(slot, m.get("id")) != m.get("id"):
                 return {**base, "error": "a replay of another message"}, []
+            # Room keys come only from trusted devices here, so every version is proven.
+            ct = json.loads(m["body"])["ciphertext"]
+            show, kept = version_after(self.st["revisions"].get(version), n, hashlib.sha256(base64.b64decode(ct + "=" * (-len(ct) % 4))).hexdigest())
+            if not show:
+                return {**base, "error": OLDER}, []
             named = {a.get("id") for a in m.get("attachments") or [] if isinstance(a, dict)}
-            out = {**base, "encrypted": True, "type": inner.get("type"), "body": inner.get("body", "")}
+            out = {**base, "encrypted": True, "type": inner.get("type"), "body": inner.get("body", ""), **missing}
             if descs:
                 out["files"] = [{"attachment_id": f["attachment_id"], "name": f.get("name"), "mime_type": f.get("mime_type"),
                                  "size": f.get("size"), "available": f["attachment_id"] in named} for f in descs]
+            # Last, and together: a damaged or refused version counts for nothing and takes no index.
+            self.st["seen"][slot] = m.get("id")
+            if kept:
+                self.st["revisions"][version] = kept
             return out, descs
         except (KeyError, ValueError, TypeError, AttributeError, RecursionError):  # RecursionError: deeply nested JSON
             return {**base, "error": "damaged"}, []

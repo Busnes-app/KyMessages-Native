@@ -117,6 +117,8 @@ export async function sealRoomMessage(roomId: string, inner: Omit<RoomInner, 'ro
   return fakeEnvelope({ ...inner, room_id: roomId });
 }
 
+export const versionsShown = async () => new Map<string, never>();
+
 export async function openMessage(m: ChatMessage): Promise<ChatMessage> {
   const out = openNow(m);
   // A held open has already read the key store, as a slow decrypt would have.
@@ -143,7 +145,7 @@ function openNow(m: ChatMessage): ChatMessage {
   }
   const files = messageFiles(inner, original, m.attachments, keyGen);
   if (!files) return { ...m, body: '', e2ee: { kind: 'failed', reason: 'This message is damaged.' } };
-  return { ...m, body: inner.body, reply_to_id: inner.reply_to_id, e2ee: { kind: 'decrypted' }, files: undefined, filesState: undefined, plainIds: undefined, provenance: undefined, ref: undefined, ...files };
+  return { ...m, body: inner.body, reply_to_id: inner.reply_to_id, e2ee: { kind: 'decrypted' }, files: undefined, filesState: undefined, plainIds: undefined, provenance: undefined, ref: undefined, revision: inner.revision, revisionHash: inner.revision ? env.ciphertext : undefined, ...files };
 }
 
 // Survives an unmount, as the browser's store survives a reload. fakeUnsent.full refuses new ones, delay (ms) holds the
@@ -211,7 +213,7 @@ export function openMessages(list: ChatMessage[]): Promise<ChatMessage[]> {
 
 // Identity (E3): page tests see a verified device with no identity changes unless they say so.
 type FakeIdentity = { state: 'none'; quarantined: boolean } | { state: 'unverified'; fingerprint: string; quarantined: boolean } |
-  { state: 'verified'; fingerprint: string; restoring: boolean; backupFull: boolean; problem?: 'rollback' | 'fork' };
+  { state: 'verified' | 'unchecked' | 'unlisted' | 'rollback' | 'fork'; fingerprint: string; restoring: boolean; backupFull: boolean };
 let fakeIdentity: FakeIdentity = { state: 'verified', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false };
 let fakeChanges: { user_id: string; fingerprint: string; previous: string }[] = [];
 const identityListeners = new Set<() => void>();

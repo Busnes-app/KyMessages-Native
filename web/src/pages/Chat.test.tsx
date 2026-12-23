@@ -633,12 +633,20 @@ describe('Native Chat page', () => {
     );
     setFakeIdentity({ state: 'none', quarantined: false });
     const { unmount } = render(<Chat />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Set up encryption' }));
+    fireEvent.click(await screen.findByRole('button', { name: /^Yes, set up/ }));
     expect(await screen.findByText('Save your recovery key')).toBeTruthy();
     unmount();
-    setFakeIdentity({ state: 'verified', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false });
+    const now = (state: 'verified' | 'unchecked' | 'unlisted' | 'rollback' | 'fork') => setFakeIdentity({ state, fingerprint: 'f'.repeat(64), restoring: false, backupFull: false });
+    now('verified');
     render(<Chat />);
     expect(await screen.findByRole('button', { name: 'Verify a device' })).toBeTruthy();
+    // Only a device that is verified, and was checked, offers to vouch for others.
+    for (const state of ['unchecked', 'unlisted', 'rollback', 'fork'] as const) {
+      act(() => now(state));
+      await waitFor(() => expect(screen.queryByRole('button', { name: 'Verify a device' })).toBeNull());
+      act(() => now('verified'));
+      expect(await screen.findByRole('button', { name: 'Verify a device' })).toBeTruthy();
+    }
   });
 
   it('makes a mounted page usable once a failed encryption start-up recovers, clearing only its error', async () => {
@@ -662,10 +670,10 @@ describe('Native Chat page', () => {
     setFakeStarted(false);
     render(<Chat />);
     expect(await screen.findByText(/Encryption could not start in this browser/)).toBeTruthy();
-    expect(screen.queryByRole('button', { name: 'Set up encryption' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Yes, set up/ })).toBeNull();
     // The retry brings the device up without a reload.
     act(() => setFakeStarted(true));
-    expect(await screen.findByRole('button', { name: 'Set up encryption' })).toBeTruthy();
+    expect(await screen.findByRole('button', { name: /^Yes, set up/ })).toBeTruthy();
     await waitFor(() => expect(screen.queryByText(/Encryption could not start in this browser/)).toBeNull());
   });
 
@@ -926,6 +934,7 @@ describe('Native Chat page', () => {
     const uploads: { url: string; name: string; type: string; bytes: Uint8Array }[] = [];
     const posted: Record<string, unknown>[] = [];
     const patched: Record<string, unknown>[] = [];
+    let lateVersion: { body?: string; original_body?: string; edited_at: number } = { edited_at: 0 };
     const saved: Blob[] = [];
     vi.spyOn(URL, 'createObjectURL').mockImplementation((b) => {
       saved.push(b as Blob);
@@ -934,6 +943,7 @@ describe('Native Chat page', () => {
     // jsdom cannot navigate to a download.
     vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
     let failUploads = false;
+    let loseAnswer = false;
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -961,9 +971,16 @@ describe('Native Chat page', () => {
         if (url === '/api/v1/rooms/rm_gen/messages/m_late' && method === 'PATCH') {
           const req = JSON.parse(String(init?.body)) as Record<string, unknown>;
           patched.push(req);
+          if (req.expected_edited_at !== lateVersion.edited_at) return json({ error: 'The message was edited meanwhile; reload it' }, 409);
           // As the server does: the edit replaces the body and the first envelope is kept.
-          return json({ message: { ...lateMessage(), body: req.body, original_body: lateMessage().body, edited_at: Date.now() } });
+          lateVersion = { body: req.body as string, original_body: lateMessage().body, edited_at: lateVersion.edited_at + 10 };
+          if (loseAnswer) {
+            loseAnswer = false;
+            throw new TypeError('network');
+          }
+          return json({ message: { ...lateMessage(), ...lateVersion } });
         }
+        if (url === '/api/v1/rooms/rm_gen/messages/m_late') return json({ message: { ...lateMessage(), ...lateVersion } });
         if (url.startsWith('/api/v1/rooms/rm_gen/messages')) return json({ messages: [], has_more: false });
         if (url === '/api/v1/attachments/att_enc1' && method === 'GET') return new Response(uploads[0].bytes);
         if (url === '/api/v1/rooms/rm_gen') return json(roomDetail);
@@ -1020,6 +1037,7 @@ describe('Native Chat page', () => {
     expect(await screen.findByText('late note')).toBeTruthy();
     expect(screen.getAllByRole('button', { name: 'Download report.txt' })).toHaveLength(2);
     expect(screen.queryByText('File not encrypted')).toBeNull();
+    lateVersion = { ...lateVersion, body: lateMessage().body };
     const lateRow = screen.getByText('late note').closest('article') as HTMLElement;
     fireEvent.click(within(lateRow).getByRole('button', { name: 'Edit message' }));
     const editBox = within(lateRow).getByRole('textbox', { name: 'Edit message' });
@@ -1033,6 +1051,37 @@ describe('Native Chat page', () => {
     expect(String(patched[0].body)).not.toContain(inner.files[0].key);
     expect(await screen.findByText('late note, edited')).toBeTruthy();
     expect(screen.getAllByRole('button', { name: 'Download report.txt' })).toHaveLength(2);
+    expect(patched[0].expected_edited_at).toBe(0);
+    expect(editInner).toMatchObject({ revision: 1 });
+
+    // Edited on another device while the editor is open, and that notice arrived: nothing is
+    // replaced until the person has seen what the message says now and saves again.
+    const row = screen.getByText('late note, edited').closest('article') as HTMLElement;
+    fireEvent.click(within(row).getByRole('button', { name: 'Edit message' }));
+    fireEvent.change(within(row).getByRole('textbox', { name: 'Edit message' }), { target: { value: 'from here' } });
+    lateVersion = { ...lateVersion, edited_at: 50, body: fakeEnvelope({ room_id: 'rm_gen', type: 'edit', body: 'from my phone', message_id: 'm_late', revision: 2, original: editInner.original }, 's_late') };
+    act(() => FakeWebSocket.instances[0].emit({ t: 'message.edit', room: 'rm_gen', seq: 2, d: { ...lateMessage(), ...lateVersion } }));
+    await act(async () => undefined);
+    fireEvent.click(within(row).getByRole('button', { name: 'Save' }));
+    expect(await within(row).findByText(/changed on another device\. It now says: “from my phone”\. Save again/)).toBeTruthy();
+    expect(patched[1].expected_edited_at).toBe(10);
+    fireEvent.click(within(row).getByRole('button', { name: 'Save' }));
+    expect(await screen.findByText('from here')).toBeTruthy();
+    expect(patched[2].expected_edited_at).toBe(50);
+    expect(JSON.parse(atob((JSON.parse(String(patched[2].body)) as { ciphertext: string }).ciphertext))).toMatchObject({ body: 'from here', revision: 3 });
+
+    // Saved, but the answer was lost: saving again finds its own text there and is done.
+    const mine = screen.getByText('from here').closest('article') as HTMLElement;
+    fireEvent.click(within(mine).getByRole('button', { name: 'Edit message' }));
+    fireEvent.change(within(mine).getByRole('textbox', { name: 'Edit message' }), { target: { value: 'saved once' } });
+    loseAnswer = true;
+    fireEvent.click(within(mine).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(patched).toHaveLength(4));
+    expect(await within(mine).findByRole('alert')).toBeTruthy();
+    fireEvent.click(within(mine).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(within(mine).queryByRole('textbox', { name: 'Edit message' })).toBeNull());
+    expect(screen.getByText('saved once')).toBeTruthy();
+    expect(patched).toHaveLength(5);
 
     // A refused upload is an error on its chip; there is no plaintext retry.
     failUploads = true;
@@ -1040,6 +1089,39 @@ describe('Native Chat page', () => {
     await screen.findByText('storage full');
     expect(uploads).toHaveLength(2);
     expect(uploads.every((u) => u.url.endsWith('?encrypted=1') && u.name === 'encrypted.bin')).toBe(true);
+  });
+
+  // Opened by a late key, a message keeps its version: an older one that comes afterwards, however
+  // new the server says it is, does not take its place.
+  it('keeps the version of a message that a late key opened', async () => {
+    const sealed = (n: number, body: string, session: string, edited: number) => ({
+      id: 'm_v', room_id: 'rm_gen', seq: 1, sender_id: 'u_bob', sender_name: 'Bob', encoding: 'e2ee_room_v1', created_at: 1, edited_at: edited, reactions: [], attachments: [],
+      body: fakeEnvelope({ room_id: 'rm_gen', type: 'edit', body, message_id: 'm_v', revision: n }, session),
+    });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/v1/bootstrap') {
+        return json({
+          user: { id: 'u_alice', username: 'alice', display_name: 'Alice', role: 'user' },
+          tenant: { id: 'default', slug: 'default', display_name: 'Busnes HQ', plan: 'self_hosted' },
+          rooms: [{ id: 'rm_gen', tenant_id: 'default', kind: 'channel', name: 'general', topic: '', is_private: false, last_seq: 1, created_by: 'u_alice', created_at: Date.now(), role: 'owner', last_read_seq: 1, unread_count: 0, notify_mode: 'all' }],
+        });
+      }
+      if (url.startsWith('/api/v1/rooms/rm_gen/messages')) return json({ messages: [sealed(9, 'ninth version', 's_nine', 10)], has_more: false });
+      return json({ error: 'not found' }, 404);
+    }));
+    render(<Chat />);
+    expect(await screen.findByText("Waiting for this message's key")).toBeTruthy();
+    act(() => { deliverKey('s_nine'); deliverKey('s_two'); });
+    expect(await screen.findByText('ninth version')).toBeTruthy();
+    const edit = (d: object) => act(async () => FakeWebSocket.instances[0].emit({ t: 'message.edit', room: 'rm_gen', seq: 1, d }));
+    await edit(sealed(2, 'second version', 's_two', 20));
+    act(() => FakeWebSocket.instances[0].emit({ t: 'message.new', room: 'rm_gen', seq: 2, d: { ...sealed(1, '', 's_two', 0), id: 'm_next', seq: 2, edited_at: undefined, body: fakeEnvelope({ room_id: 'rm_gen', type: 'text', body: 'the next message' }, 's_two') } }));
+    expect(await screen.findByText('the next message')).toBeTruthy(); // so the edit before it was applied
+    expect(screen.queryByText('second version')).toBeNull();
+    expect(screen.getByText('ninth version')).toBeTruthy();
+    await edit(sealed(10, 'tenth version', 's_two', 5));
+    expect(await screen.findByText('tenth version')).toBeTruthy();
   });
 
   it.each([false, true])('refetches a slim edit of seq 1 when its history is still in flight: %s', async (early) => {

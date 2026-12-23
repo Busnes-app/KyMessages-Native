@@ -59,7 +59,7 @@ func TestRoomPollAnswersAsMembershipThenList(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := chat.EditMessage(ctx, org, room.ID, edited.ID, "u_poll_alice", "after", store.MessageEncodingPlainV1); err != nil {
+	if _, err := chat.EditMessage(ctx, org, room.ID, edited.ID, "u_poll_alice", "after", store.MessageEncodingPlainV1, nil); err != nil {
 		t.Fatal(err)
 	}
 	deleted, _, err := chat.CreateMessage(ctx, store.CreateMessageParams{TenantID: org, RoomID: room.ID, SenderID: "u_poll_alice", Body: "gone"})
