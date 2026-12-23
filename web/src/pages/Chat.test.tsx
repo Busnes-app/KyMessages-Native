@@ -312,6 +312,49 @@ describe('Native Chat page', () => {
     await waitFor(() => expect(onAuthRevoked).toHaveBeenCalledTimes(1));
   });
 
+  it('says that a call was lost and joins it again on request', async () => {
+    let ctrl: { opts: { onLost(video: boolean): void } } | undefined;
+    const start = vi.spyOn(HybridCallController.prototype, 'start').mockImplementation(async function (this: unknown) { ctrl = this as typeof ctrl; });
+    const joins: unknown[] = [];
+    let left: (() => void) | undefined;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/v1/bootstrap') {
+        return json({
+          user: { id: 'u_alice', username: 'alice', display_name: 'Alice', role: 'user' },
+          tenant: { id: 'default', slug: 'default', display_name: 'HQ', plan: 'self_hosted' },
+          rooms: [{ id: 'rm_gen', tenant_id: 'default', kind: 'channel', name: 'general', topic: '', is_private: false, last_seq: 0,
+            created_by: 'u_alice', created_at: Date.now(), role: 'owner', last_read_seq: 0, unread_count: 0, notify_mode: 'all' }],
+        });
+      }
+      if (url.startsWith('/api/v1/rooms/rm_gen/messages')) return json({ messages: [], has_more: false });
+      if (url === '/api/v1/rooms/rm_gen/calls/join') {
+        joins.push(JSON.parse(String(init?.body)));
+        return json({ call_id: 'c1', room_id: 'rm_gen', mode: 'p2p_mesh', epoch: 1, peers: [{ user_id: 'u_alice', display_name: 'Alice' }] });
+      }
+      if (url === '/api/v1/rooms/rm_gen/calls/leave') return new Promise<Response>((resolve) => { left = () => resolve(json({})); });
+      return json({ error: 'not found' }, 404);
+    }));
+    try {
+      render(<Chat />);
+      await screen.findByRole('heading', { name: 'Welcome to #general' });
+      fireEvent.click(screen.getByRole('button', { name: 'Audio call' }));
+      await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+      act(() => ctrl!.opts.onLost(true));
+      expect((await screen.findByText(/connection to the call was lost/)).closest('[role="alert"]')).toBeTruthy();
+      const again = screen.getByRole('button', { name: 'Join again' });
+      expect(again).toHaveProperty('disabled', true); // the old seat is not given back yet
+      left!();
+      await waitFor(() => expect(again).toHaveProperty('disabled', false));
+      fireEvent.click(again);
+      await waitFor(() => expect(start).toHaveBeenCalledTimes(2));
+      expect(joins.at(-1)).toMatchObject({ video: true });
+      expect(screen.queryByText(/connection to the call was lost/)).toBeNull();
+    } finally {
+      start.mockRestore();
+    }
+  });
+
   // The server closes the socket with 1013 "unavailable" when it cannot serve the session for now
   // (a stale organization directory) and takes the call's seats. The page reports it (App hides every
   // signed-in view), ends a running call saying why, and is not signed out.
