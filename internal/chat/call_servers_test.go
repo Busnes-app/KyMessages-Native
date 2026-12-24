@@ -342,10 +342,10 @@ func TestSilentCallServerIsAskedOnce(t *testing.T) {
 	ctx := context.Background()
 	c := newCallCell(t)
 	var asked atomic.Int32
-	var answer http.HandlerFunc
+	var answer atomic.Pointer[http.HandlerFunc] // a cut-off request may still read it
 	silent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		asked.Add(1)
-		answer(w, r)
+		(*answer.Load())(w, r)
 	}))
 	defer silent.Close()
 	m, _ := c.replica()
@@ -367,7 +367,7 @@ func TestSilentCallServerIsAskedOnce(t *testing.T) {
 			<-r.Context().Done()
 		},
 	} {
-		answer = handler
+		answer.Store(&handler)
 		asked.Store(0)
 		begun := time.Now()
 		if err := m.DrainCleanup(ctx, routedOrg, ""); !errors.Is(err, errSFUNoAnswer) {
