@@ -368,7 +368,7 @@ func (m *CallManager) joinOwned(ctx context.Context, req JoinCallRequest) (respo
 	}
 	candidate[peerID] = peer
 	mode, reason, strict := m.callMode(*tenant, c.session.SFUSticky, candidate)
-	full := (mode == store.CallModeP2PMesh || m.livekit == nil) && m.overDirectLimit(c, candidate)
+	full := m.staysDirect(c, mode) && m.overDirectLimit(c, candidate)
 	session := c.session
 	m.mu.Unlock()
 	if !created && session.Mode == store.CallModeSFULiveKit && mode == store.CallModeP2PMesh {
@@ -880,7 +880,7 @@ func (m *CallManager) handleOwnedFrame(ctx context.Context, user string, frame C
 		}
 		mode, reason, _ := m.callMode(c.tenant, c.session.SFUSticky, c.peers)
 		over := (p.Video && !video || p.ScreenShare && !screen) && m.overDirectLimit(c, c.peers)
-		refused := over && (mode == store.CallModeP2PMesh || m.livekit == nil)
+		refused := over && m.staysDirect(c, mode)
 		if refused {
 			p.Video, p.ScreenShare = p.Video && video, p.ScreenShare && screen
 		}
@@ -922,6 +922,11 @@ func (m *CallManager) stepDownOwned(room, call string) {
 	mode, reason, _ := m.callMode(c.tenant, c.session.SFUSticky, c.peers)
 	session := c.session
 	empty := len(c.peers) == 0
+	if !empty && m.overDirectLimit(c, c.peers) {
+		m.maybeScheduleStepDownLocked(room, c) // on the relay until everybody fits a direct call
+		m.mu.Unlock()
+		return
+	}
 	m.mu.Unlock()
 	if empty || mode != store.CallModeP2PMesh || session.Mode != store.CallModeSFULiveKit {
 		return

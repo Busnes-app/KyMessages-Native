@@ -55,6 +55,12 @@ func (m *CallManager) overDirectLimit(c *activeCall, peers map[string]*callPeer)
 	return n > m.routing.maxVoice || video && n > m.routing.maxVideo
 }
 
+// staysDirect reports whether a call that should have mode runs directly, so that its limits hold.
+// One on the relay stays there until it fits (stepDownOwned). The caller holds m.mu.
+func (m *CallManager) staysDirect(c *activeCall, mode string) bool {
+	return m.livekit == nil || mode == store.CallModeP2PMesh && c.session.Mode != store.CallModeSFULiveKit
+}
+
 // keepPlaces keeps the places of gone, who left the call because their connection was lost.
 func (m *CallManager) keepPlaces(room, call string, gone []*callPeer, d time.Duration) {
 	m.mu.Lock()

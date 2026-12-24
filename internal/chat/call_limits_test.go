@@ -202,6 +202,61 @@ func TestDirectCallLimitsWithRelay(t *testing.T) {
 	}
 }
 
+// A call with a guest that is on the relay for another reason has no limits there. Once that reason
+// is gone, it goes back to direct links only when it fits them.
+func TestRelayCallGoesDirectOnlyWithinTheLimit(t *testing.T) {
+	t.Parallel()
+	c := newLimitedCall(t, fakeLiveKitClient(t))
+	c.SetStepDownDelay(10 * time.Millisecond)
+	guest := admitGuest(t, c.st, c.CallManager, c.people[0].UserID)
+	c.room, c.people[7] = guest.RoomID, guest
+	for i, p := range c.people[:7] {
+		c.people[i].RoomID = c.room
+		if i == 0 {
+			continue // the host is in the room
+		}
+		if err := c.st.Chat().AddRoomMember(context.Background(), &store.RoomMember{TenantID: routedOrg, RoomID: c.room, UserID: p.UserID, Role: "member", NotifyMode: "all", JoinedAt: time.Now().UnixMilli()}, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stays := func(why string) {
+		t.Helper()
+		time.Sleep(100 * time.Millisecond)
+		if state := c.GetState(c.room); state.Mode != store.CallModeSFULiveKit {
+			t.Fatalf("%s: %d people went to %s", why, len(state.Peers), state.Mode)
+		}
+	}
+	on, off := true, false
+	c.mustJoin(false, 0, 7) // the guest protects their address
+	c.mustJoin(true, 1, 2, 3, 4)
+	c.media(7, ClientFrame{ProtectIP: &off})
+	stays("too many for video")
+	if c.media(0, ClientFrame{Video: &on}) || !c.peer(0).Video {
+		t.Fatal("a camera over the relay was refused")
+	}
+	c.mustJoin(true, 5)
+	if !c.peer(5).Video {
+		t.Fatal("somebody joined over the relay without their camera")
+	}
+	for i := 5; i > 2; i-- {
+		stays("still too many")
+		if i == 3 { // then only the kept place of somebody who never comes back is one too many
+			c.mu.Lock()
+			c.calls[c.room].held = map[string]heldPlace{"gone": {until: time.Now().Add(300 * time.Millisecond)}}
+			c.mu.Unlock()
+		}
+		if err := c.LeaveCall(context.Background(), c.room, c.people[i].UserID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for deadline := time.Now().Add(10 * time.Second); c.GetState(c.room).Mode != store.CallModeP2PMesh; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("four people never went back to direct links")
+		}
+	}
+	c.mustBeFull(4, false)
+}
+
 // The camera a direct call has no room for comes with the move to the relay. When that fails, the
 // call goes on as it was, without the camera, and a later try can still work.
 func TestVideoStaysOffWhenTheRelayFails(t *testing.T) {
