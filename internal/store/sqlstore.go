@@ -1920,6 +1920,22 @@ FROM audit_records WHERE action = ? ORDER BY id DESC LIMIT 1`)
 	return &r, nil
 }
 
+// AuditPruneBatch keeps one prune short; the maintenance loop runs one a minute while they are full.
+const AuditPruneBatch = 1000
+
+// PruneAudit deletes the oldest rows written before the given time. Without an index on the time
+// it reads on until it has a batch, the whole table when there is little to delete. The latest
+// backup run stays: the console reads it (LatestAuditRecord).
+func (a *auditStore) PruneAudit(ctx context.Context, before time.Time) (int64, error) {
+	res, err := a.store.db.ExecContext(ctx, a.store.rebind(`DELETE FROM audit_records WHERE id IN (
+ SELECT id FROM audit_records WHERE created_at < ? AND id <> COALESCE((SELECT MAX(id) FROM audit_records WHERE action = 'admin.backup_run'), 0)
+ ORDER BY id LIMIT ?)`), before.UTC(), AuditPruneBatch)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 func (a *auditStore) LogAudit(ctx context.Context, r *AuditRecord) error {
 	if r.CreatedAt.IsZero() {
 		r.CreatedAt = time.Now().UTC()

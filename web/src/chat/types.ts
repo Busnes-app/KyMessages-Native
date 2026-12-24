@@ -167,8 +167,21 @@ export interface ChatMessage {
   provenance?: MessageFiles['provenance'];
   /** The sender's ID for this message, its idempotency key, sealed in the message. */
   ref?: string;
+  /** For an opened edit: its version (the original has none). */
+  revision?: number;
+  /** Orders two edits with one number, as every device does (spec §4). */
+  revisionHash?: string;
   /** The relay sent no encoding at all: shown as inserted by the server (KM-2 H2). */
   unlabelled?: true;
+}
+
+/** What opening an encrypted message sets; everything else is the server's. */
+const OPENED = ['body', 'reply_to_id', 'e2ee', 'files', 'filesState', 'plainIds', 'provenance', 'ref', 'revision', 'revisionHash'] as const;
+export type OpenedCopy = { [K in (typeof OPENED)[number]]: ChatMessage[K] };
+
+/** m with everything opening set in the opened copy, and nothing else of it. */
+export function withOpened(m: ChatMessage, opened: Pick<ChatMessage, (typeof OPENED)[number]>): ChatMessage {
+  return { ...m, ...Object.fromEntries(OPENED.map((k) => [k, opened[k]])) };
 }
 
 export type CallMode = 'p2p_mesh' | 'sfu_livekit';

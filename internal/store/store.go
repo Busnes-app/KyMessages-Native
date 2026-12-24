@@ -47,6 +47,7 @@ var (
 	// ErrPoolUnavailable: the org holds no unexpired storage-pool grant.
 	ErrPoolUnavailable = errors.New("org storage pool grant unknown or expired")
 	ErrForbidden       = errors.New("forbidden")
+	ErrMessageChanged  = errors.New("the message was edited meanwhile")
 	// ErrMailboxFull: a sender's unread to-device mail for one device is at its cap.
 	ErrMailboxFull = errors.New("mailbox full")
 	// ErrMeetingExpired indicates that the final invitation window has ended.
@@ -82,6 +83,7 @@ type Store interface {
 	Notify(ctx context.Context, channel, payload string) error
 
 	InvalidateRestoredGrants(context.Context) error
+	ResumePoolReports(context.Context) error
 	// AcquireLease takes or renews a background job's lease (multi mode); see leases.go.
 	AcquireLease(ctx context.Context, name, holder string, ttl time.Duration) (bool, error)
 	ReleaseLease(ctx context.Context, name, holder string) error
@@ -197,14 +199,15 @@ type E2EEStore interface {
 	DeleteBackup(ctx context.Context, tenantID, userID string, version int64) (int64, error)
 
 	// CreatePairing opens a QR pairing, cancelling the user's other pairings, only while
-	// p.MasterVersion is the user's identity version and the initiator is cross-signed by it
-	// (ErrE2EEVersion otherwise).
+	// p.MasterVersion is the user's identity version and the initiator is cross-signed by it and
+	// on the user's signed device list, if there is one (ErrE2EEVersion otherwise).
 	CreatePairing(ctx context.Context, p *E2EEPairing) error
 	// GetPairing reads an unexpired pairing of the user in the tenant, else ErrNotFound.
 	GetPairing(ctx context.Context, tenantID, userID, id string, now time.Time) (*E2EEPairing, error)
 	// JoinPairing records the new device and its ephemeral key, once; ErrNotFound otherwise.
 	JoinPairing(ctx context.Context, tenantID, userID, id, newDevice, ephemeralKey string, now time.Time) error
-	// SealPairing stores the sealed keys from the initiator, once, after a join.
+	// SealPairing stores the sealed keys from the initiator, once, after a join; ErrE2EEVersion
+	// when the initiator is no longer what CreatePairing asks for.
 	SealPairing(ctx context.Context, tenantID, userID, id, initiator, sealed string, now time.Time) error
 	// ConsumePairing deletes a sealed pairing for its new device and returns it, exactly once.
 	ConsumePairing(ctx context.Context, tenantID, userID, id, newDevice string, now time.Time) (*E2EEPairing, error)
@@ -519,6 +522,8 @@ type AuditStore interface {
 	// whose action starts with one of them; the count is of those rows.
 	ListAuditRecords(ctx context.Context, offset, limit int, prefixes ...string) ([]*AuditRecord, int, error)
 	LatestAuditRecord(ctx context.Context, action string) (*AuditRecord, error)
+	// PruneAudit deletes rows written before the given time, a batch from the oldest at a time.
+	PruneAudit(ctx context.Context, before time.Time) (int64, error)
 }
 
 // SettingsStore handles persistent key-value configuration.
@@ -749,7 +754,9 @@ type ChatStore interface {
 	// ListMemberMessagesAfter is ListMessages for a live catch-up (AfterSeq > 0) by userID with
 	// the membership check in the same primary statement: ErrNotFound for a non-member.
 	ListMemberMessagesAfter(ctx context.Context, q MessagePageQuery, userID string) ([]*Message, bool, error)
-	EditMessage(ctx context.Context, tenantID, roomID, messageID, actorID, newBody, encoding string) (*Message, error)
+	// EditMessage replaces the sender's own message. expected, when given, is the edited_at the edit
+	// was made from (0: never edited): ErrMessageChanged when the message is no longer that version.
+	EditMessage(ctx context.Context, tenantID, roomID, messageID, actorID, newBody, encoding string, expected *int64) (*Message, error)
 	DeleteMessage(ctx context.Context, tenantID, roomID, messageID, actorID string, allowModerator bool) (*Message, error)
 
 	AddReaction(ctx context.Context, tenantID, roomID, messageID, userID, emoji string) error

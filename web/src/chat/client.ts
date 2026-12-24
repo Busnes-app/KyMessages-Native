@@ -3,7 +3,8 @@ import { orgRetryMs } from '../orgActive';
 import { arr, bool, count, obj, opt, str } from '../dto';
 import { sealedIds, type FileDescriptor, type Provenance } from '../crypto/attachments';
 import type { UnsentMessage } from '../crypto/unsent';
-import { openMessage, openMessages, sealRoomMessage } from './e2ee';
+import { deviceSession, openMessage, openMessages, recordMembers, sealRoomMessage } from './e2ee';
+import { sealInOrder } from './unsentSends';
 import type { MessageState } from './searchIndex';
 import {
   parseAdminMediaPolicy,
@@ -280,13 +281,18 @@ export async function sendMessage(params: {
   // name travel sealed. The server keeps reply_to_id and the attachment IDs as pointers. `files`
   // is always present, even empty: the message vouches for every file it has. `ref` (the
   // idempotency key, the same on a retry) is the ID its edits name.
-  const envelope = await sealRoomMessage(params.roomId, {
-    type: params.replyToId ? 'reply' : files.length > 0 ? 'attachment' : 'text',
-    body: params.body,
-    ...(params.replyToId ? { reply_to_id: params.replyToId } : {}),
-    ref: params.idempotencyKey,
-    files,
-  }, params.unsent);
+  const envelope = await sealInOrder(params.roomId, params.unsent, {
+    seal: (unsent, signal) => sealRoomMessage(params.roomId, {
+      type: params.replyToId ? 'reply' : files.length > 0 ? 'attachment' : 'text',
+      body: params.body,
+      ...(params.replyToId ? { reply_to_id: params.replyToId } : {}),
+      ref: params.idempotencyKey,
+      files,
+    }, unsent, signal),
+    members: async () => (await fetchRoomDetail(params.roomId)).members.map((m) => m.user_id),
+    record: recordMembers,
+    session: deviceSession,
+  }, params.signal);
   params.signal?.throwIfAborted();
   const data = obj(
     await apiJSON(
@@ -317,19 +323,21 @@ export async function editMessage(params: {
   body: string;
   replyToId?: string;
   provenance: Provenance | undefined;
+  /** The version it was made from: its edited_at (0: never edited) and its revision. */
+  base: { editedAt: number; revision?: number };
 }): Promise<ChatMessage> {
-  const { roomId, messageId, body, replyToId, provenance } = params;
+  const { roomId, messageId, body, replyToId, provenance, base } = params;
   // An edit is sealed too, names the message it replaces and keeps the reply it was. It never
   // carries file keys: it goes to whoever is in the room now, and the server keeps the envelope the
   // files were sent in (original_body). It names what that envelope must hold instead.
   if (!provenance) throw new Error('This message cannot be edited here.');
-  const envelope = await sealRoomMessage(roomId, editInner(messageId, body, provenance, replyToId));
+  const envelope = await sealRoomMessage(roomId, editInner(messageId, body, provenance, replyToId, base.revision));
   const data = obj(
     await apiJSON(
       `/api/v1/rooms/${encodeURIComponent(roomId)}/messages/${encodeURIComponent(messageId)}`,
       {
         method: 'PATCH',
-        body: JSON.stringify({ body: envelope, encoding: 'e2ee_room_v1' }),
+        body: JSON.stringify({ body: envelope, encoding: 'e2ee_room_v1', expected_edited_at: base.editedAt }),
       },
       'Could not edit message',
     ),
@@ -341,10 +349,11 @@ export async function editMessage(params: {
 
 /**
  * The sealed content of an edit: new text, and what the message's files are (its sender's ID and
- * how many, or that it is from before E5), never their keys.
+ * how many, or that it is from before E5), never their keys. revision is the edited version's; the
+ * engine raises it past any newer one it has shown.
  */
-export function editInner(messageId: string, body: string, original: Provenance, replyToId?: string) {
-  return { type: 'edit' as const, body, message_id: messageId, ...(replyToId ? { reply_to_id: replyToId } : {}), original };
+export function editInner(messageId: string, body: string, original: Provenance, replyToId?: string, revision = 0) {
+  return { type: 'edit' as const, body, message_id: messageId, ...(replyToId ? { reply_to_id: replyToId } : {}), original, revision: revision + 1 };
 }
 
 export async function deleteMessage(roomId: string, messageId: string): Promise<ChatMessage> {

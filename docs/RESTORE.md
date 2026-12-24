@@ -159,8 +159,26 @@ Multi mode runs several replicas on one PostgreSQL database. The capsule schedul
   hours therefore fails closed offline until KyIdentity answers. Users sign in again.
   It also closes the active call server (`KY_CALL_SERVERS_FILE`): before you open one, restart
   LiveKit on every server that may still run calls ([Call_Servers.md](Call_Servers.md)).
-  Then review the audit trail and KyIdentity for offboarding and org changes after the restore
+  Run the next step too, still with every replica stopped. Then review the audit trail and KyIdentity for offboarding and org changes after the restore
   point, as above.
+- **Storage reports.** Each org's storage reports to KyIdentity are numbered, and KyIdentity keeps
+  the highest number. A restored database counts from an older one, so KyIdentity answers that its
+  reports are out of date: the log says `[POOL] ALERT: report sequence requires offline operator
+  reconciliation`, and that org's uploads stop with 503 `pool_unavailable`. With every replica
+  stopped, including any that still uses the database this one replaces, run
+
+  ```sh
+  kymessages resume-storage-reports -replicas-stopped
+  ```
+
+  once with the same environment. For every org at once it raises the number to the current time in
+  milliseconds (or keeps a higher one), clears the mark and what was left of the old storage grant,
+  and audits `restore.storage_reports_resumed`. Then start the replicas: an org's uploads
+  resume once KyIdentity accepts a report. If KyIdentity holds a number above the database's clock
+  (that clock is behind, or was ahead before the restore), it refuses the first report once more, the
+  same log line returns, and the number it holds is now recorded. Stop every replica, run the command
+  again, which starts from that number, and start them. It is safe to repeat. No replica does this by itself, because one left
+  running on an old database would then overwrite the current usage: keep such a replica stopped.
 
 ## Installer-managed console
 
@@ -176,19 +194,3 @@ round trip, wrong-service/key/threshold refusals, restored-grant invalidation, a
 restoration, and cleanup on failed preparation. `backup-drill` validates capsule sealing and
 restore readiness with a disposable key; a periodic controlled restore using real custodian cards
 remains an operator responsibility.
-
-### Hosted storage-report sequence reconciliation
-
-After restoring PostgreSQL, a stale KyIdentity storage response records `pool_required_seq`
-and fences new attachment uploads. Stop every replica and reconcile the restored attachment
-usage against the intended database before advancing any sequence. Inspect:
-
-```sql
-SELECT id, pool_seq, pool_required_seq FROM tenants WHERE pool_required_seq > 0;
-```
-
-For each verified restored org, explicitly set `pool_seq` to at least the inspected
-`pool_required_seq` and clear `pool_required_seq`; keep `pool_ceiling_bytes`,
-`pool_expires_at` and `pool_answered_at` NULL. Then restart every replica. Its next report has a higher sequence and
-must obtain a fresh grant before uploads resume. A stale or isolated replica must remain
-stopped: automatic sequence advancement could overwrite a newer writer's usage.

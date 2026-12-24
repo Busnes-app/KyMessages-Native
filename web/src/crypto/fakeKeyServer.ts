@@ -79,6 +79,7 @@ export class FakeKeyServer {
   /** The API as userId's session sees it. */
   as(userId: string): KeyServer {
     return {
+      within() { return this; },
       upload: async (req) => {
         let dev = this.devices.get(userId)?.get(req.device_id);
         if (req.device_keys) {

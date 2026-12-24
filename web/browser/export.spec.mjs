@@ -65,7 +65,9 @@ test('a fresh browser exports messages and files with the account key, and only 
   const input = writer.getByLabel('Message input');
   await expect(input).toHaveAttribute('placeholder', `Message #${room.name}`);
   const chat = writer.getByRole('region', { name: 'Conversation' });
-  // The account key sets encryption up by itself; until then a send is refused.
+  // The account's first browser is asked before it makes an encryption identity; the account key
+  // sets up the next ones by itself. Until then a send is refused.
+  if (others === 0) await writer.getByRole('button', { name: /^Yes, set up/ }).click();
   await expect.poll(devices, { timeout: 20_000 }).toBeGreaterThan(others);
   await input.fill('written <b>before</b> the export');
   await input.press('Enter');

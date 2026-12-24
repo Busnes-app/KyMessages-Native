@@ -39,8 +39,10 @@ type Config struct {
 	RTC          RTCConfig         `json:"rtc"`
 	Attachments  AttachmentsConfig `json:"attachments"`
 	Push         PushConfig        `json:"push"`
-	KyPost       PairConfig        `json:"kypost"`
-	KyCalendar   PairConfig        `json:"kycalendar"`
+	// AuditRetentionDays is how long audit rows are kept; 0 keeps them for good.
+	AuditRetentionDays int        `json:"audit_retention_days"`
+	KyPost             PairConfig `json:"kypost"`
+	KyCalendar         PairConfig `json:"kycalendar"`
 }
 
 // PairConfig holds an explicit suite peer configuration (KY_<PEER>_URL and _SECRET_FILE).
@@ -593,7 +595,13 @@ func loadFromEnv(tenancyMode string) (*Config, error) {
 		return nil, err
 	}
 
+	auditDays, err := auditRetentionDays(multi)
+	if err != nil {
+		return nil, err
+	}
+
 	cfg := &Config{
+		AuditRetentionDays: auditDays,
 		Tenancy: TenancyConfig{
 			Mode:       tenancyMode,
 			StaffOrgID: staffOrgID,
@@ -849,6 +857,19 @@ func rejectLegacyEnvironment() error {
 		}
 	}
 	return nil
+}
+
+// auditRetentionDays reads KY_AUDIT_RETENTION_DAYS: 365 unless set in multi mode, else no limit.
+func auditRetentionDays(multi bool) (int, error) {
+	unset := "0"
+	if multi {
+		unset = "365"
+	}
+	n, err := strconv.Atoi(getEnv("KY_AUDIT_RETENTION_DAYS", unset))
+	if err != nil || n < 0 || n > 36500 {
+		return 0, errors.New("KY_AUDIT_RETENTION_DAYS must be a number of days, or 0 to keep audit records for good")
+	}
+	return n, nil
 }
 
 func getEnv(key, defaultVal string) string {

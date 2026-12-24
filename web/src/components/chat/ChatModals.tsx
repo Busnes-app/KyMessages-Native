@@ -4,11 +4,13 @@ import { Combobox } from '@base-ui/react/combobox';
 import { Dialog } from '@base-ui/react/dialog';
 import { Hash, Lock, MessageSquare, Search, Video, X } from 'lucide-react';
 import type { ChatDirectoryUser, ChatRoomSummary } from '../../chat/types';
-import { fetchMessageStates } from '../../chat/client';
-import { freshHits, type SearchHit, searchIndexFor } from '../../chat/searchIndex';
-import { ADDRESS_NOTE } from '../../rtc/hybridCall';
+import { ChatRequestError, fetchMessage, fetchMessageStates } from '../../chat/client';
+import { versionsShown } from '../../chat/e2ee';
+import { freshHits, outdated, readAgain, type SearchHit, searchIndexFor } from '../../chat/searchIndex';
 import { formatTime, isBotSender, isWebhookSender } from '../../chat/state';
+import { ADDRESS_NOTE } from '../../rtc/hybridCall';
 import { DialogLayer } from './dialogLayer';
+import { trustLabel } from './MessageRow';
 
 interface ChatDialogProps {
   title: React.ReactNode;
@@ -354,6 +356,12 @@ export const FirstCallModal: React.FC<{ onJoin: () => void; onClose: () => void 
   </ChatDialog>
 );
 
+/** What search leaves out: a message this device indexed from a version older than one it has shown since. */
+const LEFT_OUT = {
+  reading: 'Some messages were edited. This device is reading them again, so a result may be missing for a moment.',
+  unread: 'Some edited messages could not be read again, so a result may be missing. Open their conversation to find them.',
+};
+
 interface SearchModalProps {
   userId: string;
   rooms: ChatRoomSummary[];
@@ -368,6 +376,26 @@ export const SearchModal: React.FC<SearchModalProps> = ({ userId, rooms, activeR
   const [hits, setHits] = useState<SearchHit[]>([]);
   const [searching, setSearching] = useState(false);
   const [err, setErr] = useState('');
+  const [leftOut, setLeftOut] = useState<keyof typeof LEFT_OUT | null>(null);
+  const [rounds, setRounds] = useState(0); // searches again once messages were read again
+
+  // On opening, whatever is searched for: replaces indexed text older than what this device has shown.
+  useEffect(() => {
+    const abort = new AbortController();
+    void (async () => {
+      const [index, shown] = await Promise.all([searchIndexFor(userId), versionsShown(userId)]);
+      const stale = await index.older(shown);
+      if (stale.length === 0 || abort.signal.aborted) return;
+      setLeftOut('reading');
+      const all = await readAgain(index, stale, shown, (h) => fetchMessage(h.room_id, h.id, abort.signal).catch((e: unknown) => {
+        if (e instanceof ChatRequestError && e.status === 404) return undefined; // deleted, or this user left the room
+        throw e;
+      }), abort.signal);
+      setLeftOut(all ? null : 'unread');
+      setRounds((n) => n + 1);
+    })().catch(() => undefined); // a search compares every hit itself
+    return () => abort.abort();
+  }, [userId]);
 
   const roomById = useMemo(() => new Map(rooms.map((r) => [r.id, r])), [rooms]);
 
@@ -385,10 +413,15 @@ export const SearchModal: React.FC<SearchModalProps> = ({ userId, rooms, activeR
     setHits([]);
     setErr('');
     const timer = setTimeout(() => {
-      void searchIndexFor(userId)
+      void Promise.all([searchIndexFor(userId), versionsShown(userId)])
         // KM-2 H5: typing asks the server nothing, so it never learns which messages match. Hits
-        // from rooms this user has left are dropped here; the opened hit is checked on select.
-        .then((index) => index.search(trimmed, scopeCurrent && activeRoomId ? activeRoomId : undefined, 50, abort.signal, async (h) => h.filter((x) => roomById.has(x.room_id))))
+        // from rooms this user has left, and texts older than a version this device has shown, are
+        // dropped here; the opened hit is checked on select.
+        .then(([index, shown]) => index.search(trimmed, scopeCurrent && activeRoomId ? activeRoomId : undefined, 50, abort.signal, async (h) => {
+          const current = h.filter((x) => !outdated(x, shown));
+          if (current.length < h.length && !cancelled) setLeftOut((was) => was ?? 'unread');
+          return current.filter((x) => roomById.has(x.room_id));
+        }))
         .then((res) => {
           if (!cancelled) setHits(res);
         })
@@ -405,7 +438,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({ userId, rooms, activeR
       abort.abort();
       clearTimeout(timer);
     };
-  }, [query, scopeCurrent, activeRoomId, userId, roomById]);
+  }, [query, scopeCurrent, activeRoomId, userId, roomById, rounds]);
 
   // Only the hit the user opens is checked with the server: still readable, not deleted, and
   // not edited since it was indexed (fails closed if the server cannot be asked).
@@ -472,6 +505,8 @@ export const SearchModal: React.FC<SearchModalProps> = ({ userId, rooms, activeR
             </div>
           )}
 
+          {leftOut && <p role="status" style={{ fontSize: '0.82rem', color: 'var(--ink)' }}>{LEFT_OUT[leftOut]}</p>}
+
           {searching ? (
             <p style={{ fontSize: '0.82rem', color: 'var(--ink)' }}>Searching…</p>
           ) : query.trim() && hits.length === 0 ? (
@@ -505,6 +540,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({ userId, rooms, activeR
                       <span>·</span>
                       <span>{formatTime(hit.created_at)}</span>
                     </div>
+                    {trustLabel(hit) && <p className="chat-msg-e2ee-note is-unverified">{trustLabel(hit)}</p>}
                     <div className="chat-search-hit-body">{highlightQuery(hit.body || (hit.files ?? []).join(', '), query)}</div>
                   </Autocomplete.Item>
                 );

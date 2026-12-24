@@ -59,7 +59,7 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
 - Native user INSERT/reactivation triggers refuse fenced org-bound subjects, including installer and delayed directory writes. PostgreSQL user creation and erasure share an identity advisory lock; updates serialize on the existing account row. SQLite acquires its writer before erasure binding reads. Single-mode org-less accounts keep their existing behavior. A stale directory event is acknowledged without provisioning; tombstones survive revision resets and event replay.
 
 - Migration 62 adds `tenant_directory`, the verified per-app org snapshot. `ApplyTenantDirectory` serializes with upload admission and grant issuance, rejects conflicting same-revision snapshots, ignores older revisions and keeps deletion terminal. Non-active snapshots queue durable grant cleanup; a newer active snapshot cannot restore access before cleanup completes. Org-bound multi-mode grants and uploads need an active, enabled, valid snapshot at least as new as the tenant lifecycle revision. ID-token/user-event tenant creation alone confers no access.
-- Migration 69 adds `messages.original_body`. `EditMessage` is one `UPDATE … WHERE deleted_at IS NULL RETURNING original_body`, so a concurrent delete or erasure always wins (no row: `ErrNotFound`). The update keeps the current body as `original_body` only for an `e2ee_room_v1` message with attachments that was never edited: a genuine first envelope, which holds the files' keys, since edits never repeat them. Plaintext and already-edited rows (pre-E5) keep none. `DeleteMessage` and erasure clear it (`TestChatStoreEditNeverRevivesATombstone`). The update also names the sender, and `edited_at` only moves forward (one more than the last when within a millisecond), so every version is ordered (`TestChatStoreEditsAreStrictlyOrdered`).
+- Migration 69 adds `messages.original_body`. `EditMessage` is one `UPDATE … WHERE deleted_at IS NULL RETURNING original_body`, so a concurrent delete or erasure always wins (no row: `ErrNotFound`). With an expected version the same statement checks it (no row: `ErrMessageChanged`). The update keeps the current body as `original_body` only for an `e2ee_room_v1` message with attachments that was never edited: a genuine first envelope, which holds the files' keys, since edits never repeat them. Plaintext and already-edited rows (pre-E5) keep none. `DeleteMessage` and erasure clear it (`TestChatStoreEditNeverRevivesATombstone`). The update also names the sender, and `edited_at` only moves forward (one more than the last when within a millisecond), so every version is ordered (`TestChatStoreEditsAreStrictlyOrdered`).
 - Migration 70 adds `pending_blob_deletes.not_before`. Unattributed entries (`user_id` empty) are upload intents (`QueueUploadIntent`, exactly one unclaimed intent consumed in the same transaction as `CommitAttachmentWithQuota` inserts the attachment) and staged removals (`DeleteStagedAttachment`, `PurgeOrphanAttachments`, queued with the row). `DuePendingBlobDeletes` returns due entries, leasing unattributed ones (`user_id` holds a unique `~sweep:` claim, `not_before` the lease end). Only the matching claim can clear a leased entry. A commit whose intent is leased or gone refuses with `ErrAttachmentInvalid`. `ErrAttachmentNotCommitted` identifies failures before the transaction attempted commit, including quota and authorization refusals. `QueueLateUploadCleanup` makes those published blobs eligible for a fresh sweep. Erasure entries keep their person and are never leased (`TestChatStoreUploadIntentsAndQueuedRemovals`, `TestChatUploadCommitWaitsForSweepClaim`).
 - Migration 71 adds `e2ee_bot_devices` (E4): per bot, the device list its owner's master key signed (`devices` JSON, `owner_user_id`, `owner_version`, `epoch`, `signature`). `PutBotDevices` checks the proof against the owner's master row at that version, held in the write's transaction, and only raises the epoch within one owner identity (compare-and-swap); expected 0 inserts, or replaces a list another owner or master version signed, so an owner who reset their identity can vouch again. `DeleteUserDevices` removes a user's devices with their keys and mail (agent revocation).
 - Migration 67 adds `tenant_directory.home_region` and `served_cells` (`SetServedCells`, replaced at each multi start). `directoryReady`/`cellServedSQL` add the C5 cell check to readiness, upload admission and `ApplyTenantDirectory` (an unserved cell is effective `suspended`, with a pending revocation); `served_cells` empty means no cells configured (single mode, tests); the staff org (`tenancy.staff_org_id`) is served by every cell under its own stored region. `home_region` is immutable once set: a differing value is `ErrInvalidInput` at any revision, while an empty one (a pre-67 snapshot) is filled in even at the same revision. `PoolUsages` reports only ready orgs. `TenantHomeRegion` feeds the S3 key prefix.
@@ -108,7 +108,9 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
 - `AuditStore.LatestAuditRecord(action)` reads the latest inserted row for one
   exact action, returning `ErrNotFound` when absent. Migration 13 indexes `(action,
   id)`; insertion order handles timestamp ties/backwards clocks without scanning
-  unrelated activity. Backup status reads this append-only source, not a second
+  unrelated activity. `PruneAudit` (`KY_AUDIT_RETENTION_DAYS`) never deletes the latest
+  `admin.backup_run`; age and that row are part of choosing the batch, so rows with a wrong date
+  block no older ones (`TestPruneAudit`). Backup status reads this source, not a second
   shared last-result setting.
 - `CompletePasswordChange` atomically compares the old password, updates a flagged local account, clears the flag, deletes sessions/MFA challenges/device pairings and records `auth.password_changed`. Session/MFA/pairing issuance locks the same user row against the verified hash and, for an org-bound account, the `tenants` row while it is active, so a suspension either refuses the grant or sweeps it; MFA challenges persist the creation-time password hash, and consumption returns that snapshot to reject stale completions. Migration 4 discards preexisting challenges because their credential snapshot is unknown.
 - `ResetAdminPassword` reactivates a local administrator with the replacement flag set and shares the atomic grant purge and audit path with `CompletePasswordChange`; it also works for disabled accounts.
@@ -258,7 +260,7 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   constraints: one bad value would fail its whole batch. Several
   quota locks are only ever taken through `lockAttachmentQuotasTx`, in the order of the lock key
   (`hashtext`), not of the org ID (`TestQuotaLocksAreTakenInKeyOrder`). `SetPoolGrant`
-  applies only to the latest numbered report; a stale response records `pool_required_seq`, invalidates growth grants and pauses reports for that org. Only explicit offline operator reconciliation (`RaisePoolSeq`) releases it; the reporter never follows a newer writer automatically.
+  applies only to the latest numbered report; a stale response records `pool_required_seq`, invalidates growth grants and pauses reports for that org. Only explicit offline operator reconciliation releases it (`kymessages resume-storage-reports`: `ResumePoolReports`, every org at once, `TestResumePoolReports`; `RaisePoolSeq` is the same for one org and a given sequence, used by tests); the reporter never follows a newer writer automatically.
   With `AttachmentQuotaLimits.Pool`, `ReserveAttachmentQuota` and `CommitAttachmentWithQuota`
   check the org's usage plus the new bytes against the usable ceiling under the tenant lock:
   `ErrPoolFull`, or `ErrPoolUnavailable` with no usable grant. A grant is usable until it expires,
@@ -285,7 +287,10 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
 - Migration 61 adds `tenants.missing_since` and `tenants.purged_at` (`tenancy_sync.go`). The org
   purge deletes a deleted org's attachment rows in batches (`PurgeAttachmentBatch`,
   `DeleteAttachmentRows`), then every other row child first (`PurgeTenantRows`, under the upload
-  commit's tenant lock). Retained charges, `pending_blob_deletes` and every accepted erasure's
+  commit's tenant lock). Every way an org becomes deleted (`ApplyTenantDirectory`,
+  `ApplyTenantLifecycle`) writes its `tenant_pending_revocations` row in the same transaction, and
+  `PurgeAttachmentBatch` and `PurgeTenantRows` refuse it with `ErrRevocationPending` until `CompleteTenantRevocation` says
+  every session was ended: purged first, they would answer as unknown, not `session_revoked`. Retained charges, `pending_blob_deletes` and every accepted erasure's
   state (`user_erasure_state`, `user_erasure_actors`, `user_subjects`) outlive it. The last step,
   `MarkTenantPurged`, is called only after the caller confirmed the org's whole blob prefix empty;
   in one transaction under the tenant lock it refuses while any queued blob delete
@@ -296,7 +301,8 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   take the same lock and do nothing for a purged org, so a stale erasure cannot recreate state.
   Migration 83 (`hosted_erasure_state`) adds `tenants.purge_check_after` (`DuePurgeTenants(now)`,
   least recently deferred first; `DeferTenantPurge`), `tenants.purge_started_at`
-  (`StartTenantPurge`, for the upload settle window) and `pending_blob_deletes.uploader_id`.
+  (`StartTenantPurge`, for the upload settle window; in the same transaction the first call writes the
+  org's `tenant_pending_revocations` row, which the purge waits for) and `pending_blob_deletes.uploader_id`.
   `QueueUploadIntent` refuses a deleted org (`ErrForbidden`); `TenantQueuedBlobDeletes` counts an
   org's queued deletes. `DeferPendingBlobDeletes(refs, until)` makes queued deletes due again only
   at `until`, keeping each entry's owner (an erasure's person, or a sweep's claim). The `tenants`
