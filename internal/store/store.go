@@ -410,6 +410,9 @@ const (
 // UserStore defines repository operations for accounts.
 type UserStore interface {
 	CreateUser(ctx context.Context, u *User) error
+	// CreateSSOUser creates the account of a first sign-in, or returns ErrNotFound when a logout or
+	// directory event has ended that sign-in meanwhile.
+	CreateSSOUser(ctx context.Context, u *User, signIn SSOSession) error
 	GetUserByID(ctx context.Context, id string) (*User, error)
 	GetLocalUserByUsername(ctx context.Context, username string) (*User, error)
 	GetUserByEmail(ctx context.Context, email string) (*User, error)
@@ -425,9 +428,15 @@ type UserStore interface {
 	// when its revision is newer than the last applied one or is -1 (the sender's
 	// post-restore resend), atomically with its write, and reports whether it applied.
 	ApplyDirectoryProfile(ctx context.Context, u *User, ev DirectoryEvent) (applied, revoked bool, err error)
-	ResetDirectoryMFA(ctx context.Context, u *User, ev DirectoryEvent) (bool, error)
+	// ResetDirectoryMFA also takes a person without an account (u.ID empty): sign-ins from issuer
+	// that began before the reset then end without an account or session.
+	ResetDirectoryMFA(ctx context.Context, u *User, issuer string, ev DirectoryEvent) (bool, error)
 	CreateDirectoryUser(ctx context.Context, u *User, ev DirectoryEvent) (bool, error)
-	DeleteDirectoryUser(ctx context.Context, u *User, ev DirectoryEvent) (bool, error)
+	// FenceDirectorySubject records an event that takes access from a person without an account. It
+	// creates none, and ends sign-ins as ResetDirectoryMFA does.
+	FenceDirectorySubject(ctx context.Context, u *User, issuer string, ev DirectoryEvent) (bool, error)
+	// DeleteDirectoryUser deletes the account and ends sign-ins as ResetDirectoryMFA does.
+	DeleteDirectoryUser(ctx context.Context, u *User, issuer string, ev DirectoryEvent) (bool, error)
 	// DirectoryStatuses maps each subject of provider to its user's status, or to "deleted"
 	// when the directory deleted it (an order row with no user). Of several rows for one
 	// subject, a non-active status wins.

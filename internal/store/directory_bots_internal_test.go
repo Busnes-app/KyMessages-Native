@@ -10,7 +10,7 @@ import (
 	"github.com/google/uuid"
 )
 
-// Every way in which the directory or SCIM takes a person's access ends their bots' tokens in the
+// Every way in which the directory, SCIM or the operator takes a person's access ends their bots' tokens in the
 // same transaction. A token still being issued from a session that ended is refused, also when its
 // sign-in time is unknown or a logout ended the session just before; one from a new sign-in is not, even
 // in the same second and although this server's clock runs an hour fast.
@@ -25,7 +25,7 @@ func TestTakingAccessEndsBotTokensInItsTransaction(t *testing.T) {
 		take     func(s *SQLStore, u *User) error
 	}{
 		"MFA reset": {"kyidentity", true, func(s *SQLStore, u *User) error {
-			_, err := s.Users().ResetDirectoryMFA(ctx, u, event())
+			_, err := s.Users().ResetDirectoryMFA(ctx, u, "https://id.example", event())
 			return err
 		}},
 		"another role": {"kyidentity", true, func(s *SQLStore, u *User) error {
@@ -34,7 +34,7 @@ func TestTakingAccessEndsBotTokensInItsTransaction(t *testing.T) {
 			return err
 		}},
 		"deletion": {"kyidentity", false, func(s *SQLStore, u *User) error {
-			_, err := s.Users().DeleteDirectoryUser(ctx, u, event())
+			_, err := s.Users().DeleteDirectoryUser(ctx, u, "https://id.example", event())
 			return err
 		}},
 		"SCIM, another role": {"scim", false, func(s *SQLStore, u *User) error {
@@ -43,6 +43,9 @@ func TestTakingAccessEndsBotTokensInItsTransaction(t *testing.T) {
 			return err
 		}},
 		"SCIM, deletion": {"scim", false, func(s *SQLStore, u *User) error { return s.Users().DeleteUser(ctx, u.ID) }},
+		"password recovery": {"local", true, func(s *SQLStore, u *User) error {
+			return s.Users().ResetAdminPassword(ctx, u.ID, "new-hash")
+		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -96,7 +99,7 @@ var takeAccess = map[string]struct {
 	take     func(s *SQLStore, u *User) error
 }{
 	"MFA reset": {"kyidentity", false, func(s *SQLStore, u *User) error {
-		_, err := s.Users().ResetDirectoryMFA(context.Background(), u, DirectoryEvent{ID: "event", Revision: 2})
+		_, err := s.Users().ResetDirectoryMFA(context.Background(), u, "https://id.example", DirectoryEvent{ID: "event", Revision: 2})
 		return err
 	}},
 	"another role": {"kyidentity", false, func(s *SQLStore, u *User) error {
@@ -105,7 +108,7 @@ var takeAccess = map[string]struct {
 		return err
 	}},
 	"deletion": {"kyidentity", false, func(s *SQLStore, u *User) error {
-		_, err := s.Users().DeleteDirectoryUser(context.Background(), u, DirectoryEvent{ID: "event", Revision: 2})
+		_, err := s.Users().DeleteDirectoryUser(context.Background(), u, "https://id.example", DirectoryEvent{ID: "event", Revision: 2})
 		return err
 	}},
 	"installer, MFA reset": {"kyidentity", true, func(s *SQLStore, u *User) error {
@@ -115,6 +118,9 @@ var takeAccess = map[string]struct {
 	"SCIM, another role":  {"scim", false, anotherRole},
 	"SCIM, deletion":      {"scim", false, func(s *SQLStore, u *User) error { return s.Users().DeleteUser(context.Background(), u.ID) }},
 	"local, another role": {"local", false, anotherRole},
+	"password recovery": {"local", false, func(s *SQLStore, u *User) error {
+		return s.Users().ResetAdminPassword(context.Background(), u.ID, "new-hash")
+	}},
 }
 
 const managedIssuer = "https://identity.example.test"

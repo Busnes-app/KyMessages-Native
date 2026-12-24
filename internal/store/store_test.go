@@ -491,7 +491,7 @@ func TestDirectoryStatuses(t *testing.T) {
 	mk("on", "active", 1)
 	mk("off", "inactive", 1)
 	gone := mk("gone", "active", 1)
-	if _, err := st.Users().DeleteDirectoryUser(ctx, gone, store.DirectoryEvent{ID: "d-gone", Revision: 2}); err != nil {
+	if _, err := st.Users().DeleteDirectoryUser(ctx, gone, "https://id.example", store.DirectoryEvent{ID: "d-gone", Revision: 2}); err != nil {
 		t.Fatal(err)
 	}
 	// A suite sign-in with no webhook yet: a user row and no order row.

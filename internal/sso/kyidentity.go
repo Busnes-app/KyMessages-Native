@@ -387,7 +387,7 @@ func (k *KyIdentityClient) applySyncWebhook(ctx context.Context, headers syncaut
 	case "user.mfa_reset":
 		existing, err := k.store.Users().GetUserBySSO(ctx, "kyidentity", user.ID)
 		if errors.Is(err, store.ErrNotFound) {
-			existing, err = &store.User{SSOProvider: "kyidentity", SSOSubject: user.ID}, nil
+			existing, err = &store.User{SSOProvider: "kyidentity", SSOSubject: user.ID, OrgID: orgID}, nil
 		}
 		if err != nil {
 			return event.Type, err
@@ -396,7 +396,7 @@ func (k *KyIdentityClient) applySyncWebhook(ctx context.Context, headers syncaut
 			k.auditOrgMismatch(ctx, user.ID, existing.OrgID, orgID)
 			return event.Type, ErrSyncOrgMismatch
 		}
-		applied, err := k.store.Users().ResetDirectoryMFA(ctx, existing, ev)
+		applied, err := k.store.Users().ResetDirectoryMFA(ctx, existing, k.EffectiveIssuer(), ev)
 		if err != nil {
 			return event.Type, err
 		}
@@ -404,9 +404,7 @@ func (k *KyIdentityClient) applySyncWebhook(ctx context.Context, headers syncaut
 	case "user.deleted":
 		existing, err := k.store.Users().GetUserBySSO(ctx, "kyidentity", user.ID)
 		if errors.Is(err, store.ErrNotFound) {
-			// Record the deletion anyway, so an older creation delivered later cannot
-			// bring the account into existence. The delete matches no row.
-			existing, err = &store.User{SSOProvider: "kyidentity", SSOSubject: user.ID}, nil
+			return event.Type, k.recordWithoutAccount(ctx, user.ID, orgID, ev)
 		}
 		if err != nil {
 			return event.Type, err
@@ -415,13 +413,24 @@ func (k *KyIdentityClient) applySyncWebhook(ctx context.Context, headers syncaut
 			k.auditOrgMismatch(ctx, user.ID, existing.OrgID, orgID)
 			return event.Type, ErrSyncOrgMismatch
 		}
-		applied, err := k.store.Users().DeleteDirectoryUser(ctx, existing, ev)
+		applied, err := k.store.Users().DeleteDirectoryUser(ctx, existing, k.EffectiveIssuer(), ev)
 		if err != nil {
 			return event.Type, err
 		}
 		return event.Type, k.endLive(ctx, existing.ID, applied)
 	}
 	return event.Type, nil // other event types (groups) are not for this product
+}
+
+// recordWithoutAccount records an event that takes access from a person without an account: an older
+// creation delivered later cannot bring the account into existence, and neither can a sign-in under
+// way.
+func (k *KyIdentityClient) recordWithoutAccount(ctx context.Context, subject, orgID string, ev store.DirectoryEvent) error {
+	if !k.tenancy.IsMultiTenant() {
+		orgID = "" // as single-mode accounts
+	}
+	_, err := k.store.Users().FenceDirectorySubject(ctx, &store.User{SSOProvider: "kyidentity", SSOSubject: subject, OrgID: orgID}, k.EffectiveIssuer(), ev)
+	return err
 }
 
 // endLive ends a user's live connections after the commit that ended their access, or only checks
@@ -611,6 +620,9 @@ func (k *KyIdentityClient) upsertDirectoryUser(ctx context.Context, in Directory
 
 	existing, err := k.store.Users().GetUserBySSO(ctx, "kyidentity", in.ID)
 	if errors.Is(err, store.ErrNotFound) {
+		if status != "active" { // whoever has the name here, a removal is not refused for it
+			return k.recordWithoutAccount(ctx, in.ID, orgID, ev)
+		}
 		newUser := &store.User{
 			ID: fmt.Sprintf("usr_%s", crypto.RandomHex(12)), Username: in.UserName, Email: email,
 			DisplayName: displayName, Role: role, Status: status, SSOProvider: "kyidentity", SSOSubject: in.ID,

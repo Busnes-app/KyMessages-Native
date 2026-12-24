@@ -144,7 +144,7 @@ func TestRemovedAgentRetainsOffboardedOwnerForErasure(t *testing.T) {
 	if err := st.Agents().CreateAgent(ctx, a); err != nil {
 		t.Fatal(err)
 	}
-	if applied, err := st.Users().DeleteDirectoryUser(ctx, owner, store.DirectoryEvent{ID: "history-offboard", Revision: 1}); err != nil || !applied {
+	if applied, err := st.Users().DeleteDirectoryUser(ctx, owner, "https://id.example", store.DirectoryEvent{ID: "history-offboard", Revision: 1}); err != nil || !applied {
 		t.Fatalf("offboard: %v %v", applied, err)
 	}
 	if err := st.Agents().DeleteAgent(ctx, a.ID); err != nil {
