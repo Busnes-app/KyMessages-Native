@@ -743,7 +743,7 @@ func (u *userStore) SetPendingTOTP(ctx context.Context, userID, secretEnc string
 }
 
 // EnableTOTP turns on the pending secret, still secretEnc, with fresh recovery codes, and
-// revokes every grant issued before the second factor existed.
+// ends every grant issued before the second factor existed, the sessions as expired.
 func (u *userStore) EnableTOTP(ctx context.Context, userID, secretEnc, recoveryHashes string) error {
 	tx, err := u.store.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -754,7 +754,7 @@ func (u *userStore) EnableTOTP(ctx context.Context, userID, secretEnc, recoveryH
 	if err := oneRow(tx.ExecContext(ctx, q, true, recoveryHashes, time.Now().UTC(), userID, false, secretEnc)); err != nil {
 		return err
 	}
-	if err := deleteGrants(ctx, u.store, tx, userID); err != nil {
+	if err := endGrants(ctx, u.store, tx, userID, true); err != nil {
 		return err
 	}
 	return tx.Commit()

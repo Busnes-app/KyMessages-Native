@@ -75,7 +75,7 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   Changing this upgrade policy requires owner approval. Push registrations retain the verified
   originating session's sid; a sid logout removes matching bound registrations atomically.
 - `ApplySSOSignInAgain` is `ApplySSOLogout` with expiry tombstones instead of revocations; a later `ApplySSOLogout` upgrades them. An MFA reset (both
-  directory routes), a changed or reset local password (`revokePasswordGrants`) and a change that leaves the person active, as another role does (directory, SCIM), do the same (`endGrants`): apps delete
+  directory routes), a changed or reset local password (`revokePasswordGrants`), turning on local TOTP (`EnableTOTP`) and a change that leaves the person active, as another role does (directory, SCIM), do the same (`endGrants`): apps delete
   their data on `session_revoked`, and the person only signs in again. A later
   sign-out, disabling, deletion or erasure upgrades these too; nothing turns a revocation into an expiry. Each tombstone keeps
   its session's own sid (`recordSessionEndsTx`), so a logout of another session leaves it alone (`TestMFAResetOrAnotherRoleAsksForANewSignIn`).
