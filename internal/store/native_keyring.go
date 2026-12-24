@@ -19,7 +19,8 @@ const (
 
 	// RevocationTombstoneTTL retains session tombstones so native clients distinguish
 	// revocation from expiry without an unknown-token oracle. It must outlive the 90-day
-	// native credential cap (spec #422 §4).
+	// native credential cap (spec #422 §4), and KyIdentity's sign-out for a session that first only
+	// expired, which may come about 97 days later.
 	RevocationTombstoneTTL = 100 * 24 * time.Hour
 
 	nativeLeafQuota  = 100

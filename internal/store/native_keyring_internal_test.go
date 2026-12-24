@@ -127,3 +127,80 @@ func TestSweepTombstonesExpiredSessions(t *testing.T) {
 		t.Fatalf("revoked after sweep: %v, want ErrSessionRevoked", err)
 	}
 }
+
+// KyIdentity may send the same sign-out once more without a reason, up to about 97 days after the one
+// that only asked for a new sign-in. The ended session is still known then, whatever cleaned up in
+// between, and is revoked, by that sign-out or by a disabling; a session of a newer sign-in stays.
+func TestEndedSessionIsStillRevokedWeeksLater(t *testing.T) {
+	t.Parallel()
+	const issuer, org, later = "https://id.example", "00000000-0000-4000-8000-000000000064", 97 * 24 * time.Hour
+	ctx := context.Background()
+	logout := func(apply func(context.Context, string, string, string, string, string, int64) (string, []string, error), id, jti string) error {
+		_, _, err := apply(ctx, issuer, id, org, "sid", jti, time.Now().Unix())
+		return err
+	}
+	ends := map[string]func(s *SQLStore, u *User) error{
+		"sign in again": func(s *SQLStore, u *User) error { return logout(s.Sessions().ApplySSOSignInAgain, u.ID, "first") },
+		"MFA reset": func(s *SQLStore, u *User) error {
+			_, err := s.Users().ResetDirectoryMFA(ctx, u, issuer, DirectoryEvent{ID: "reset", Revision: 2})
+			return err
+		},
+	}
+	revokes := map[string]func(s *SQLStore, u *User) error{
+		"the same sign-out": func(s *SQLStore, u *User) error { return logout(s.Sessions().ApplySSOLogout, u.ID, "second") },
+		"a disabling": func(s *SQLStore, u *User) error {
+			disabled := *u
+			disabled.Status = "inactive"
+			_, _, err := s.Users().ApplyDirectoryProfile(ctx, &disabled, DirectoryEvent{ID: "disabled", Revision: 3})
+			return err
+		},
+	}
+	for endName, end := range ends {
+		for revokeName, revoke := range revokes {
+			t.Run(endName+", then "+revokeName, func(t *testing.T) {
+				t.Parallel()
+				s, _ := callRoutingStore(t)
+				hash := tombstoneUser(t, s, "weeks", "sid", time.Hour)
+				person := func() *User {
+					t.Helper()
+					u, err := s.Users().GetUserByID(ctx, "weeks")
+					if err != nil {
+						t.Fatal(err)
+					}
+					return u
+				}
+				// pass lets the weeks go by for the record, with every clean-up behind them.
+				pass := func(want error) {
+					t.Helper()
+					if _, err := s.db.ExecContext(ctx, s.rebind(`UPDATE session_revocations SET revoked_at = revoked_at - ?, expires_at = expires_at - ?`), int64(later.Seconds()), int64(later.Seconds())); err != nil {
+						t.Fatal(err)
+					}
+					if err := s.Sessions().CleanExpiredSessions(ctx); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := s.Sessions().GetSession(ctx, hash); !errors.Is(err, want) {
+						t.Fatalf("weeks later: %v, want %v", err, want)
+					}
+				}
+				if err := end(s, person()); err != nil {
+					t.Fatal(err)
+				}
+				pass(ErrSessionExpired)
+				generation, err := s.Sessions().SSOGeneration(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := s.Sessions().CreateSession(ctx, &Session{TokenHash: "newer", UserID: "weeks", CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour), SSOSession: SSOSession{Issuer: issuer, SID: "sid-newer", IssuedAt: time.Now().Unix() + 1, Generation: generation}}, person().PasswordHash); err != nil {
+					t.Fatal(err)
+				}
+				if err := revoke(s, person()); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := s.Sessions().GetSession(ctx, "newer"); revokeName == "the same sign-out" && err != nil || revokeName == "a disabling" && !errors.Is(err, ErrSessionRevoked) {
+					t.Fatalf("the newer session: %v", err)
+				}
+				pass(ErrSessionRevoked) // the record begins anew with the revocation
+			})
+		}
+	}
+}
