@@ -437,6 +437,7 @@ type UserStore interface {
 	ResetDirectoryMFA(ctx context.Context, u *User, issuer string, ev DirectoryEvent) (bool, error)
 	// CreateDirectoryUser, FenceDirectorySubject and ResetDirectoryMFA without an account answer
 	// ErrSubjectHasAccount, with nothing written, when the person has one by now.
+	// In a deleted org CreateDirectoryUser records the event, creates nobody and reports false.
 	CreateDirectoryUser(ctx context.Context, u *User, ev DirectoryEvent) (bool, error)
 	// FenceDirectorySubject records an event that takes access from a person without an account. It
 	// creates none, and ends sign-ins as ResetDirectoryMFA does.

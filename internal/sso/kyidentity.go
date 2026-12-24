@@ -608,12 +608,12 @@ func (k *KyIdentityClient) upsertDirectoryUser(ctx context.Context, in Directory
 			return err
 		}
 	}
-	role := "user"
+	role, adminIgnored := "user", false
 	if primaryValue(in.Roles) == "admin" {
 		if k.tenancy.MayAdminister(orgID) {
 			role = "admin"
 		} else if k.tenancy.IsMultiTenant() {
-			k.auditCustomerAdminIgnored(ctx, in.ID, orgID)
+			adminIgnored = true // recorded after the write that applies the event, so once
 		}
 	}
 	status := "inactive"
@@ -640,10 +640,13 @@ func (k *KyIdentityClient) upsertDirectoryUser(ctx context.Context, in Directory
 		if k.tenancy.IsMultiTenant() {
 			newUser.OrgID = orgID
 		}
-		_, err = k.store.Users().CreateDirectoryUser(ctx, newUser, ev)
+		created, err := k.store.Users().CreateDirectoryUser(ctx, newUser, ev)
 		if errors.Is(err, store.ErrUsernameTaken) {
 			k.auditUsernameConflict(ctx, in, "")
 			return fmt.Errorf("%w: %q", ErrSyncUsernameConflict, in.UserName)
+		}
+		if created && adminIgnored {
+			k.auditCustomerAdminIgnored(ctx, in.ID, orgID)
 		}
 		return err
 	}
@@ -673,6 +676,9 @@ func (k *KyIdentityClient) upsertDirectoryUser(ctx context.Context, in Directory
 	}
 	if err != nil {
 		return err
+	}
+	if applied && adminIgnored {
+		k.auditCustomerAdminIgnored(ctx, in.ID, orgID)
 	}
 	if status == store.UserPaused && !revoked && k.onUserAppOff != nil {
 		return Within(ctx, func() error { return k.onUserAppOff(ctx, existing.ID) }) // a repeat too

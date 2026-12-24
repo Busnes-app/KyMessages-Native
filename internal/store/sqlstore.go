@@ -632,12 +632,26 @@ func (u *userStore) ResetDirectoryMFA(ctx context.Context, user *User, issuer st
 }
 
 func (u *userStore) CreateDirectoryUser(ctx context.Context, user *User, ev DirectoryEvent) (bool, error) {
-	return u.directoryWrite(ctx, user, ev, func(tx *sql.Tx) error {
+	created := false
+	applied, err := u.directoryWrite(ctx, user, ev, func(tx *sql.Tx) error {
 		if err := lockMissingPerson(ctx, u.store, tx, user); err != nil {
 			return err
 		}
+		if user.OrgID != "" {
+			// Nothing would ever delete an account created after its org's purge: the event is spent
+			// without one. The org row's lock orders this against the deletion.
+			err := oneRow(tx.ExecContext(ctx, u.store.rebind(`UPDATE tenants SET id = id WHERE id = ? AND status <> ?`), user.OrgID, TenantStatusDeleted))
+			if errors.Is(err, ErrNotFound) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+		}
+		created = true
 		return u.insertUser(ctx, tx, user)
 	})
+	return applied && created, err
 }
 
 func (u *userStore) FenceDirectorySubject(ctx context.Context, user *User, issuer string, ev DirectoryEvent) (bool, error) {
@@ -653,6 +667,11 @@ func (u *userStore) DeleteDirectoryUser(ctx context.Context, user *User, issuer 
 		if _, err := tx.ExecContext(ctx, u.store.rebind("UPDATE users SET id = id WHERE id = ?"), user.ID); err != nil {
 			return err
 		}
+		// The account's own fence goes with its row; this one refuses a sign-in under way.
+		// Before the grants, as a logout and a reset: all three then lock the fences before any call.
+		if err := recordSubjectFence(ctx, u.store, tx, issuer, user.SSOSubject, user.OrgID, "", time.Now().Unix()); err != nil {
+			return err
+		}
 		if err := revokeOwnerAgents(ctx, u.store, tx, user.ID); err != nil {
 			return err
 		}
@@ -660,10 +679,6 @@ func (u *userStore) DeleteDirectoryUser(ctx context.Context, user *User, issuer 
 			return err
 		}
 		if err := rememberSubject(ctx, u.store, tx, user); err != nil {
-			return err
-		}
-		// The account's own fence goes with its row; this one refuses a sign-in under way.
-		if err := recordSubjectFence(ctx, u.store, tx, issuer, user.SSOSubject, user.OrgID, "", time.Now().Unix()); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE session_revocations SET user_id = '', sso_sid = '' WHERE user_id = ?`), user.ID); err != nil {

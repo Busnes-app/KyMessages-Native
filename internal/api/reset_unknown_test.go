@@ -433,6 +433,41 @@ func TestCreationBesideTheFirstSignInLeavesOneAccount(t *testing.T) {
 	}
 }
 
+// The admin role KyIdentity sends for a customer's person is recorded as ignored once, also when the
+// event is applied again, and not for one that failed.
+func TestCustomerAdminIsRecordedOnce(t *testing.T) {
+	t.Parallel()
+	p := newUnknownPerson(t, true)
+	org := uuid.NewString()
+	admitOrg(t, p.st, org)
+	p.body["org_id"], p.body["roles"] = org, []any{map[string]any{"value": "admin", "primary": true}}
+	recorded := func() int {
+		t.Helper()
+		_, n, err := p.st.Audit().ListAuditRecords(context.Background(), 0, 10, "sso.customer_admin_ignored")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if err := p.st.Users().CreateUser(context.Background(), &store.User{ID: "usr_first", Username: "reset-sub", Role: "user", Status: "active", OrgID: org, SSOProvider: "kyidentity", SSOSubject: "reset-sub"}); err != nil {
+		t.Fatal(err)
+	}
+	p.eventLooks.blind = 2
+	if code := p.deliver(t, "user.created", "twice", 1); code != http.StatusServiceUnavailable || recorded() != 0 {
+		t.Fatalf("missed twice = %d, %d records, want 503 and none", code, recorded())
+	}
+	p.eventLooks.blind = 1
+	if code := p.deliver(t, "user.created", "twice", 1); code != http.StatusOK || recorded() != 1 {
+		t.Fatalf("missed once = %d, %d records, want 200 and one", code, recorded())
+	}
+	if code := p.deliver(t, "user.created", "twice", 1); code != http.StatusOK || recorded() != 1 {
+		t.Fatalf("sent again = %d, %d records, want 200 and one", code, recorded())
+	}
+	if u := p.onlyAccount(t); u.Role != "user" {
+		t.Fatalf("the account: %+v", u)
+	}
+}
+
 // An account that appears while its person's first sign-in is under way is checked like any other.
 func TestFirstSignInChecksAnAccountThatAppeared(t *testing.T) {
 	t.Parallel()
