@@ -40,6 +40,28 @@ function onlyVP8(t: RTCRtpTransceiver): void {
   if (keep.some((c) => /vp8$/i.test(c.mimeType))) t.setCodecPreferences(keep);
 }
 
+/** Asks video senders for a key frame through their parameters, where the browser knows the option:
+ * one that does reads it during the call. One that does not is asked once, which changes nothing there. */
+export function keyFrameAsker(): (senders: RTCRtpSender[]) => void {
+  let known: boolean | undefined;
+  return (senders) => {
+    for (const sender of senders) {
+      if (known === false) return;
+      try {
+        const p = sender.getParameters();
+        if (!p.encodings?.length) continue;
+        let read = false;
+        const encodingOptions = p.encodings.map(() => ({ get keyFrame() { read = true; return true; } }));
+        const set = sender.setParameters as (p: RTCRtpSendParameters, o: object) => Promise<void> | undefined;
+        set.call(sender, p, { encodingOptions })?.catch(() => undefined);
+        known = read;
+      } catch {
+        // Refused: the receivers ask for a key frame themselves, a little later.
+      }
+    }
+  };
+}
+
 /** Where a call's keys in force go: the P2P frame worker, and LiveKit's while on the SFU. */
 export interface KeySink {
   setSendKey(index: number, raw: Uint8Array): Promise<void>;
@@ -196,29 +218,13 @@ export class CallFrames implements KeySink {
     if (this.worker) this.worker.postMessage({ op: 'keyframe' } satisfies WorkerMessage);
   }
 
-  // Whether this browser knows the option: one that does reads it during the call. One that does
-  // not is asked once, which changes nothing there.
-  private keyFrameOption: boolean | undefined;
-
   /** Asks each video sender itself: Chromium's worker transformer has no generateKeyFrame, and
    * encoded streams have no worker; its senders take the request with their parameters. */
   askSenders(): void {
-    for (const { video } of this.links.values()) if (video && this.keyFrameOption !== false) this.requestKeyFrame(video);
+    this.ask([...this.links.values()].flatMap(({ video }) => video ?? []));
   }
 
-  private requestKeyFrame(sender: RTCRtpSender): void {
-    try {
-      const p = sender.getParameters();
-      if (!p.encodings?.length) return;
-      let read = false;
-      const encodingOptions = p.encodings.map(() => ({ get keyFrame() { read = true; return true; } }));
-      const set = sender.setParameters as (p: RTCRtpSendParameters, o: object) => Promise<void> | undefined;
-      set.call(sender, p, { encodingOptions })?.catch(() => undefined);
-      this.keyFrameOption = read;
-    } catch {
-      // Refused: the receivers ask for a key frame themselves, a little later.
-    }
-  }
+  private readonly ask = keyFrameAsker();
 
   /** Once: the frames can no longer be encrypted, so the call ends (not after close()). */
   private fail(why: string): void {

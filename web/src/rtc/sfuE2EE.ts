@@ -2,7 +2,7 @@
 // one per participant (LiveKit identity = our peer ID). Loaded only with livekit-client.
 import { BaseKeyProvider, type KeyInfo, type KeyProviderOptions } from 'livekit-client';
 
-import type { KeySink } from './callE2EE';
+import { keyFrameAsker, type KeySink } from './callE2EE';
 import { FRAME_SALT, KEY_RING } from './frameCrypto';
 
 /** frameCrypto.ts's format: HKDF key bytes, AES-256-GCM, no ratchet, a key never written off. */
@@ -22,6 +22,9 @@ const material = (raw: Uint8Array) => crypto.subtle.importKey('raw', raw as Buff
 export class SfuKeys extends BaseKeyProvider implements KeySink {
   private readonly cuts = new Map<string, number>();
   private sendIndex = 0;
+  private readonly ask = keyFrameAsker();
+  /** What we send video with on the SFU (hybridCall.ts), for askSenders. */
+  videoSenders: () => RTCRtpSender[] = () => [];
 
   private constructor(private readonly self: string, private readonly junk: CryptoKey) {
     super(SFU_KEY_OPTIONS);
@@ -62,6 +65,10 @@ export class SfuKeys extends BaseKeyProvider implements KeySink {
 
   setPeerKey(peer: string, index: number, raw: Uint8Array): Promise<void> {
     return this.install(peer, index, raw);
+  }
+
+  askSenders(): void {
+    this.ask(this.videoSenders());
   }
 
   dropPeer(peer: string): void {
