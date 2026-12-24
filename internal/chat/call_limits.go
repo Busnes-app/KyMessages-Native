@@ -9,9 +9,9 @@ import (
 // call, counted from the loss.
 const placeKept = time.Minute
 
-// CallReasonVideoLimit is the call.migrate reason that tells one session its camera or shared
+// CallReasonVideoRefused is the call.migrate reason that tells one session its camera or shared
 // screen stays off: the direct call has too many people for video.
-const CallReasonVideoLimit = "video_limit"
+const CallReasonVideoRefused = "video_refused"
 
 // heldPlace is the place of someone who lost their connection; it counts until then.
 type heldPlace struct {

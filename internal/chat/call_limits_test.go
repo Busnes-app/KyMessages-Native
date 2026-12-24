@@ -89,7 +89,7 @@ func (c *limitedCall) media(who int, frame ClientFrame) bool {
 			c.t.Fatal(err)
 		}
 		state := c.GetState(c.room)
-		if notice.Reason != CallReasonVideoLimit || ev.UserID != c.people[who].UserID || ev.SessionHash != c.people[who].SessionHash || notice.Epoch != state.Epoch || notice.TargetMode != state.Mode || len(notice.Peers) != 0 {
+		if notice.Reason != "video_refused" || ev.UserID != c.people[who].UserID || ev.SessionHash != c.people[who].SessionHash || notice.Epoch != state.Epoch || notice.TargetMode != state.Mode || len(notice.Peers) != 0 {
 			c.t.Fatalf("notice = %+v for %s/%s", notice, ev.UserID, ev.SessionHash)
 		}
 		refused = true

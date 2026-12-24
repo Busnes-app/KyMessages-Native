@@ -105,7 +105,7 @@ describe('a direct call with a limit for video', () => {
     await ctrl.toggleVideo();
     await ctrl.toggleScreenShare();
     media.mockClear();
-    await ctrl.handleMigrate({ call_id: 'c', room_id: 'r', epoch: 1, target_mode: 'p2p_mesh', reason: 'video_limit', peers: [] });
+    await ctrl.handleMigrate({ call_id: 'c', room_id: 'r', epoch: 1, target_mode: 'p2p_mesh', reason: 'video_refused', peers: [] });
     expect([cameras[0].readyState, screens[0].readyState]).toEqual(['ended', 'ended']);
     expect(snap).toMatchObject({ video: false, screenShare: false, audio: true, notice: videoFullText(4), mode: 'p2p_mesh' });
     expect(media).toHaveBeenLastCalledWith('r', 'c', expect.objectContaining({ audio: true, video: false, screenShare: false }));

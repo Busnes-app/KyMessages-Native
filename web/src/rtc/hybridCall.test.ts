@@ -1203,7 +1203,7 @@ describe('HybridCallController call encryption (E6)', () => {
     await t.controller.start({ ...t.response, peers }, { audio: false, video: false, protectIp: false });
     await new Promise((r) => setTimeout(r, 0));
     expect(t.snapshots.at(-1)?.encryption).toBe('e2ee');
-    await t.controller.handleMigrate({ call_id: 'c', room_id: 'r', epoch: 2, target_mode: 'sfu_livekit', livekit_url: 'wss://lk.example.test', livekit_token: 'tok' });
+    await t.controller.handleMigrate({ call_id: 'c', room_id: 'r', epoch: 2, target_mode: 'sfu_livekit', reason: 'video_limit', livekit_url: 'wss://lk.example.test', livekit_token: 'tok' });
     await new Promise((r) => setTimeout(r, 0));
     expect(mockConnect).toHaveBeenCalledWith('wss://lk.example.test', 'tok');
     const provider = mockRoomInstances[0].opts.encryption!.keyProvider;

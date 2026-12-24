@@ -898,7 +898,7 @@ func (m *CallManager) handleOwnedFrame(ctx context.Context, user string, frame C
 		}
 		if refused {
 			// Same epoch, no peers: an app that does not know this reason changes nothing.
-			_ = m.hub.PublishUser(ctx, user, Event{MembershipGen: m.roomMembershipGen(ctx, frame.RoomID), Type: EventCallMigrate, RoomID: frame.RoomID, UserID: user, SessionHash: from.sessionHash, Data: MustMarshalData(CallMigratePayload{CallID: state.CallID, RoomID: frame.RoomID, Epoch: state.Epoch, TargetMode: state.Mode, Reason: CallReasonVideoLimit, Peers: []CallPeerState{}})})
+			_ = m.hub.PublishUser(ctx, user, Event{MembershipGen: m.roomMembershipGen(ctx, frame.RoomID), Type: EventCallMigrate, RoomID: frame.RoomID, UserID: user, SessionHash: from.sessionHash, Data: MustMarshalData(CallMigratePayload{CallID: state.CallID, RoomID: frame.RoomID, Epoch: state.Epoch, TargetMode: state.Mode, Reason: CallReasonVideoRefused, Peers: []CallPeerState{}})})
 		}
 	}
 }

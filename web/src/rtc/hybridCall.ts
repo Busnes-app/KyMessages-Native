@@ -641,7 +641,7 @@ export class HybridCallController {
 
   private async applyMigration(mig: CallMigratePayload): Promise<void> {
     if (this.disposed || mig.room_id !== this.roomId || (this.roomSocket && (mig.call_id !== this.callId || (mig.epoch !== undefined && mig.epoch < this.epoch)))) return;
-    if (mig.reason === 'video_limit') {
+    if (mig.reason === 'video_refused') {
       await this.stopVideo();
       return;
     }
