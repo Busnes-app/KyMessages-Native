@@ -39,6 +39,7 @@ type listedOrg struct {
 	Quotas   any    `json:"quotas"`
 	// HomeRegion is the org's cell; empty is left out, like an install without cells.
 	HomeRegion string `json:"home_region,omitempty"`
+	Export     bool   `json:"export,omitempty"`
 }
 
 type erasedSubject struct {

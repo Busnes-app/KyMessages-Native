@@ -61,9 +61,10 @@ func listedStatus(s string) string {
 }
 
 // listedExport reports whether KyIdentity lets the org's members sign in to export while they may
-// not sign in otherwise: from every app the org still has.
+// not sign in otherwise, from every app the org still has: while it is closing, and while it is
+// suspended when KyIdentity says so (`export`). An app that is off for the org stays closed.
 func listedExport(o suitedir.Org) bool {
-	return o.Status == suitedir.OrgDeletionScheduled && o.Enabled
+	return o.Enabled && (o.Status == suitedir.OrgDeletionScheduled || o.Status == suitedir.OrgSuspended && bool(o.Export))
 }
 
 // SyncTenancy reads both lists and applies them. full reads from zero and holds offline any
