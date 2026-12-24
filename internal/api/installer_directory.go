@@ -33,9 +33,12 @@ func (s *Server) directoryUnavailable(w http.ResponseWriter, why string) {
 // takes no answer as a write that may still come: it then holds back everything about the person.
 const directoryAnswerTime = 4 * time.Second
 
-// directoryTime limits r, its body included, to directoryAnswerTime.
+// directoryTime limits r, its body included, to directoryAnswerTime, counted from the first call.
 func directoryTime(w http.ResponseWriter, r *http.Request) (*http.Request, context.CancelFunc) {
 	end := time.Now().Add(directoryAnswerTime)
+	if d, ok := r.Context().Deadline(); ok && d.Before(end) {
+		end = d
+	}
 	_ = http.NewResponseController(w).SetReadDeadline(end) // a test's recorder has none
 	ctx, cancel := context.WithDeadline(r.Context(), end)
 	return r.WithContext(ctx), cancel
@@ -122,7 +125,7 @@ func (s *Server) handleInstallerDirectory(w http.ResponseWriter, r *http.Request
 	}
 	var told error
 	if userID != "" {
-		tell := s.revokeLive
+		tell := s.endLive
 		if paused {
 			tell = s.pauseUser
 		} else if again {

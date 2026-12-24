@@ -39,7 +39,11 @@ type KyIdentityClient struct {
 	syncSlot chan struct{}
 	// rejects counts refused deliveries since start, in memory only.
 	rejects rejectCounter
-	// onUserRevoked fires after a user's sessions are revoked (deactivation, role change, deletion).
+	// onUserEnded fires after the commit that ended a user's access (role change, MFA reset,
+	// deactivation, deletion). They may have signed in again since: it must leave that alone.
+	onUserEnded func(ctx context.Context, userID string) error
+	// onUserRevoked fires for each member of a deleted org, whose sessions are gone and who cannot
+	// sign in again: everything of theirs ends.
 	onUserRevoked func(ctx context.Context, userID string) error
 	// onUserCheck fires for an event that applied nothing: maybe a repeat of one whose live connections
 	// could not be told. It closes those without a valid session, never a newer sign-in's.
@@ -89,7 +93,12 @@ func (k *KyIdentityClient) OnUserErased(fn func(ctx context.Context, user *store
 	k.onUserErased, k.finishErasure = fn, finish
 }
 
-// OnUserRevoked registers a callback invoked immediately when directory sync revokes or deletes a user.
+// OnUserEnded registers what ends the live state of a user whose access a delivery took.
+func (k *KyIdentityClient) OnUserEnded(fn func(ctx context.Context, userID string) error) {
+	k.onUserEnded = fn
+}
+
+// OnUserRevoked registers what ends the live state of a member of a deleted org.
 func (k *KyIdentityClient) OnUserRevoked(fn func(ctx context.Context, userID string) error) {
 	k.onUserRevoked = fn
 }
@@ -432,7 +441,7 @@ func (k *KyIdentityClient) recordWithoutAccount(ctx context.Context, subject, or
 func (k *KyIdentityClient) endLive(ctx context.Context, userID string, applied bool) error {
 	end := k.onUserCheck
 	if applied {
-		end = k.onUserRevoked
+		end = k.onUserEnded
 	}
 	if userID == "" || end == nil {
 		return nil

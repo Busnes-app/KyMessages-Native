@@ -868,7 +868,7 @@ func TestSingleTenantMigratedIdleAgent(t *testing.T) {
 		TokenState:  store.AgentTokenActive,
 		LastUsedAt:  &lastUsed,
 		ExpiresAt:   &migratedExp,
-		CreatedBy:   owner.ID,
+		CreatedBy:   "admin",
 		CreatedAt:   now.Add(-120 * 24 * time.Hour),
 	}); err != nil {
 		t.Fatal(err)
@@ -1063,19 +1063,19 @@ func TestHostedMigratedIdleBotExpiresOnStartupSweep(t *testing.T) {
 			ID: "agt_hmig_idle_used", UserID: "bot_hmig_idle_used", Username: "agent-hmig-idle-used",
 			DisplayName: "Dormant Used", OwnerUserID: owner.ID, TokenHash: crypto.SHA256Hex([]byte("kybot_dormant_used")),
 			TokenState: store.AgentTokenActive, LastUsedAt: &usedOld, ExpiresAt: &backfilledExp,
-			CreatedBy: owner.ID, CreatedAt: now.Add(-120 * 24 * time.Hour),
+			CreatedBy: "admin", CreatedAt: now.Add(-120 * 24 * time.Hour),
 		},
 		{
 			ID: "agt_hmig_idle_never", UserID: "bot_hmig_idle_never", Username: "agent-hmig-idle-never",
 			DisplayName: "Dormant Never", OwnerUserID: owner.ID, TokenHash: crypto.SHA256Hex([]byte("kybot_dormant_never")),
 			TokenState: store.AgentTokenActive, LastUsedAt: nil, ExpiresAt: &backfilledExp,
-			CreatedBy: owner.ID, CreatedAt: now.Add(-100 * 24 * time.Hour),
+			CreatedBy: "admin", CreatedAt: now.Add(-100 * 24 * time.Hour),
 		},
 		{
 			ID: "agt_hmig_recent", UserID: "bot_hmig_recent", Username: "agent-hmig-recent",
 			DisplayName: "Recent Active", OwnerUserID: owner.ID, TokenHash: crypto.SHA256Hex([]byte("kybot_recent_active")),
 			TokenState: store.AgentTokenActive, LastUsedAt: &usedRecent, ExpiresAt: &backfilledExp,
-			CreatedBy: owner.ID, CreatedAt: now.Add(-120 * 24 * time.Hour),
+			CreatedBy: "admin", CreatedAt: now.Add(-120 * 24 * time.Hour),
 		},
 	} {
 		if err := st.Agents().CreateAgent(ctx, a); err != nil {
@@ -1621,7 +1621,7 @@ func TestExpireIdleAgentsSkipsConcurrentlyRenewedToken(t *testing.T) {
 	if err := st.Agents().CreateAgent(ctx, &store.Agent{
 		ID: "agt_sweep_ren", UserID: bot.ID, Username: bot.Username, DisplayName: "Sweep Renew Bot",
 		OwnerUserID: owner.ID, TokenHash: oldHash, TokenState: store.AgentTokenActive,
-		ExpiresAt: &expiredAt, CreatedBy: owner.ID, CreatedAt: now.Add(-91 * 24 * time.Hour),
+		ExpiresAt: &expiredAt, CreatedBy: "admin", CreatedAt: now.Add(-91 * 24 * time.Hour),
 	}); err != nil {
 		t.Fatal(err)
 	}

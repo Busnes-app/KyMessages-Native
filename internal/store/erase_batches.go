@@ -183,6 +183,16 @@ var erasureBatch int64 = 1000
 // so a stopped erasure goes on where it was, on any replica; two at once do no harm. It returns
 // the blobs it queued.
 func (c *chatStore) EraseNext(ctx context.Context, ownerID string) (refs []BlobRef, open bool, err error) {
+	refs, open, err = c.eraseNextTx(ctx, ownerID)
+	if ErrorCode(err) == "40P01" {
+		// A deadlock, for example with another person's erasure in the same room: that one goes on, and
+		// the next call does this batch.
+		return nil, true, nil
+	}
+	return refs, open, err
+}
+
+func (c *chatStore) eraseNextTx(ctx context.Context, ownerID string) (refs []BlobRef, open bool, err error) {
 	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, true, err

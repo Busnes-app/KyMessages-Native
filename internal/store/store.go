@@ -25,7 +25,7 @@ var (
 	// ErrUsernameTaken: another account holds the username (exact case, as the column is unique).
 	ErrUsernameTaken     = fmt.Errorf("username is taken: %w", ErrAlreadyExists)
 	ErrSessionExpired    = errors.New("session expired")
-	ErrAgentTokenEnded   = errors.New("the agent's owner signed out everywhere after the sign-in that issues this token")
+	ErrAgentTokenEnded   = errors.New("the sign-in with which the agent's owner issues this token has ended")
 	ErrSessionRevoked    = fmt.Errorf("session revoked: %w", ErrNotFound)
 	ErrAgentTokenExpired = errors.New("agent token expired")
 	ErrNativeFlowQuota   = errors.New("native flow quota exceeded")
@@ -552,19 +552,21 @@ type AgentTokenExpect struct {
 	Revision  int64
 }
 
-// AgentIssuer is who issues a token: the signed-in account, and the time KyIdentity signed into that
-// sign-in's ID token (Unix seconds, Session.IssuedAt; 0 without one). A sign-out everywhere is told by
-// the same clock, so this server's own never decides which tokens it ends.
+// AgentIssuer is who issues a token: the signed-in account, its session (Session.TokenHash), and the
+// time KyIdentity signed into that sign-in's ID token (Unix seconds, Session.IssuedAt; 0 without one).
+// A sign-out everywhere is told by the same clock, so this server's own never decides which tokens it
+// ends.
 type AgentIssuer struct {
-	UserID     string
-	SignedInAt int64
+	UserID      string
+	SessionHash string
+	SignedInAt  int64
 }
 
 // AgentStore is the registry of native chat bot/agent accounts.
 type AgentStore interface {
 	// CreateAgent returns ErrAlreadyExists when the username or backing user_id is taken, and
 	// ErrAgentTokenEnded when the owner issues it with a sign-in no newer than their last sign-out
-	// everywhere.
+	// everywhere, or from a session that ended meanwhile.
 	CreateAgent(ctx context.Context, a *Agent) error
 	GetAgent(ctx context.Context, id string) (*Agent, error)
 	// GetAgentByUserID returns the agent record for a bot user ID, or ErrNotFound.

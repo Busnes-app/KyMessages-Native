@@ -881,7 +881,7 @@ func TestPushFanoutTenantActiveAndUserFilters(t *testing.T) {
 		if err := st.Agents().CreateAgent(ctx, &store.Agent{
 			ID: "agt_pf_bot", UserID: botUser.ID, Username: botUser.Username,
 			OwnerUserID: sender.ID, TokenHash: crypto.SHA256Hex([]byte("pf-bot-tok")),
-			TokenState: store.AgentTokenActive, CreatedBy: sender.ID, CreatedAt: time.Now(),
+			TokenState: store.AgentTokenActive, CreatedBy: "admin", CreatedAt: time.Now(),
 		}); err != nil {
 			t.Fatal(err)
 		}

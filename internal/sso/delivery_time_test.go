@@ -17,7 +17,7 @@ func TestDeliveryStopsWaitingForAnother(t *testing.T) {
 	d := newDirectory(t)
 	d.must("user.created", scimUser("first", "user", true, 1))
 	started, release := make(chan struct{}), make(chan struct{})
-	d.client.OnUserRevoked(func(context.Context, string) error { close(started); <-release; return nil })
+	d.client.OnUserEnded(func(context.Context, string) error { close(started); <-release; return nil })
 	first := make(chan error, 1)
 	go func() { first <- d.send("user.deleted", scimUser("first", "user", false, 2)) }()
 	<-started

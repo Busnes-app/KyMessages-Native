@@ -87,7 +87,7 @@ func installerBotsEnv(t *testing.T) *botsEnv {
 	if err := st.Users().CreateUser(ctx, &store.User{ID: "usr_bot", Username: "agent-bot", Role: "bot", Status: "active", SSOProvider: "bot"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Agents().CreateAgent(ctx, &store.Agent{ID: e.bot, UserID: "usr_bot", Username: "agent-bot", OwnerUserID: user.ID, TokenHash: crypto.SHA256Hex([]byte(e.botTok)), TokenState: store.AgentTokenActive, CreatedBy: user.ID, CreatedAt: time.Now(), SignedInAt: time.Now().Unix()}); err != nil {
+	if err := st.Agents().CreateAgent(ctx, &store.Agent{ID: e.bot, UserID: "usr_bot", Username: "agent-bot", OwnerUserID: user.ID, TokenHash: crypto.SHA256Hex([]byte(e.botTok)), TokenState: store.AgentTokenActive, CreatedBy: "admin", CreatedAt: time.Now(), SignedInAt: time.Now().Unix()}); err != nil {
 		t.Fatal(err)
 	}
 	e.tok = e.signIn(t)
@@ -115,18 +115,22 @@ func (e *botsEnv) delivery(t *testing.T, kind string, active bool) func() *httpt
 	}
 }
 
-// expectRevokedClose reads until the server closes the socket, which must be the end of its session.
+// expectRevokedClose reads until the server closes the socket, which must be the end of its session:
+// auth.revoked, then 1008.
 func expectRevokedClose(t *testing.T, who string, ws *websocket.Conn) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	told := false
 	for {
-		if _, _, err := ws.Read(ctx); err != nil {
-			if websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
-				t.Fatalf("%s: socket ended with %v, want close 1008", who, err)
+		_, raw, err := ws.Read(ctx)
+		if err != nil {
+			if !told || websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
+				t.Fatalf("%s: socket ended with %v, told auth.revoked: %v; want that and close 1008", who, err, told)
 			}
 			return
 		}
+		told = told || strings.Contains(string(raw), chat.EventAuthRevoked)
 	}
 }
 
@@ -204,7 +208,7 @@ func TestDirectoryDeliveryEndsBotTokensWithTheAccess(t *testing.T) {
 			hang.Store(true)
 			release := make(chan struct{})
 			defer close(release)
-			api.OnRevokeForTest(e.srv, func() error {
+			api.OnEndForTest(e.srv, func() error {
 				if hang.Load() {
 					select {
 					case <-release:
@@ -245,30 +249,121 @@ func TestDirectoryDeliveryEndsBotTokensWithTheAccess(t *testing.T) {
 	}
 }
 
-// A delivery in time closes the sockets of the person and of their bots at once. One whose time is
-// up closes none: the person may have signed in again since it was answered.
-func TestDirectoryDeliveryClosesSocketsOnlyInTime(t *testing.T) {
+// scimBotsEnv is a self-hosted server with a person from SCIM.
+func scimBotsEnv(t *testing.T) *botsEnv {
+	t.Helper()
+	ctx := context.Background()
+	srv, st, cfg := setupTestServer(t, func(cfg *config.Config) {
+		cfg.SCIM.Enabled = true
+		cfg.SCIM.BearerToken = "scim-bots-bearer"
+	})
+	startChatBus(t, srv)
+	e := &botsEnv{srv: srv, st: st, bot: "agt", botTok: auth.AgentTokenPrefix + crypto.RandomHex(32), secret: cfg.SCIM.BearerToken,
+		user: &store.User{ID: "usr_scim", Username: "scim-person", Role: "user", Status: "active", SSOProvider: "scim"}}
+	for _, u := range []*store.User{e.user, {ID: "usr_bot", Username: "agent-bot", Role: "bot", Status: "active", SSOProvider: "bot"}} {
+		if err := st.Users().CreateUser(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.Agents().CreateAgent(ctx, &store.Agent{ID: e.bot, UserID: "usr_bot", Username: "agent-bot", OwnerUserID: e.user.ID, TokenHash: crypto.SHA256Hex([]byte(e.botTok)), TokenState: store.AgentTokenActive, CreatedBy: "admin"}); err != nil {
+		t.Fatal(err)
+	}
+	e.tok = e.signIn(t)
+	return e
+}
+
+// newBotToken is a token the person issues for their bot from the session tok.
+func (e *botsEnv) newBotToken(t *testing.T, tok string) string {
+	t.Helper()
+	ctx := context.Background()
+	a, err := e.st.Agents().GetAgent(ctx, e.bot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expires, renewed := time.Now().Add(time.Hour), auth.AgentTokenPrefix+crypto.RandomHex(32)
+	if err := e.st.Agents().SetAgentToken(ctx, a.ID, store.AgentTokenExpect{TokenHash: a.TokenHash, State: a.TokenState, Revision: a.TokenRevision}, crypto.SHA256Hex([]byte(renewed)),
+		store.AgentTokenActive, &expires, true, store.AgentIssuer{UserID: e.user.ID, SessionHash: crypto.SHA256Hex([]byte(tok)), SignedInAt: time.Now().Unix()}); err != nil {
+		t.Fatal(err)
+	}
+	return renewed
+}
+
+// Between the commit that takes a person's access and the notice to their live connections they may
+// sign in again and give their bot a new token. The notice ends the old ones at once and
+// leaves the new ones alone: an app deletes its data on auth.revoked. The person's call ends with the
+// session that was in it. Other replicas do the same
+// (chat's TestHubCheckUserReachesOtherPods).
+func TestTakingAccessLeavesANewerSignInAlone(t *testing.T) {
 	t.Parallel()
-	for name, env := range map[string]func(*testing.T) *botsEnv{"webhook": hostedBotsEnv, "installer": installerBotsEnv} {
+	signed := func(kind string) func(*testing.T, *botsEnv) int {
+		return func(t *testing.T, e *botsEnv) int { return e.delivery(t, kind, true)().Code }
+	}
+	for name, c := range map[string]struct {
+		env  func(*testing.T) *botsEnv
+		role string // stored before
+		send func(*testing.T, *botsEnv) int
+	}{
+		"webhook, MFA reset":    {hostedBotsEnv, "user", signed("user.mfa_reset")},
+		"webhook, another role": {hostedBotsEnv, "admin", signed("user.updated")},
+		"installer, MFA reset":  {installerBotsEnv, "user", signed("user.mfa_reset")},
+		"SCIM, another role": {scimBotsEnv, "user", func(t *testing.T, e *botsEnv) int {
+			req := httptest.NewRequest(http.MethodPatch, "/scim/v2/Users/"+e.user.ID, strings.NewReader(`{"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],"Operations":[{"op":"replace","path":"roles","value":[{"value":"admin","primary":true}]}]}`))
+			req.Header.Set("Authorization", "Bearer "+e.secret)
+			req.Header.Set("Content-Type", "application/scim+json")
+			rec := httptest.NewRecorder()
+			e.srv.ServeHTTP(rec, req)
+			return rec.Code
+		}},
+	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			e := env(t)
+			ctx := context.Background()
+			e := c.env(t)
+			u, err := e.st.Users().GetUserByID(ctx, e.user.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if u.Role = c.role; c.role == "admin" {
+				if err := e.st.Users().UpdateUser(ctx, u); err != nil {
+					t.Fatal(err)
+				}
+			}
 			ts := httptest.NewServer(e.srv)
 			defer ts.Close()
-			late, cancel := context.WithCancel(context.Background())
-			cancel()
-			open := dialChat(t, ts, "", e.tok)
-			if err := api.RevokeLiveForTest(e.srv, late, e.user.ID); !errors.Is(err, context.Canceled) {
-				t.Fatalf("late notice = %v, want context.Canceled", err)
+			old := map[string]*websocket.Conn{"person": dialChat(t, ts, "", e.tok), "bot": dialChat(t, ts, "", e.botTok)}
+			room := roomOf(t, doBearerJSON(t, e.srv, http.MethodPost, "/api/v1/rooms", e.tok, map[string]any{"kind": "channel", "name": "call"}, nil))
+			want := http.StatusOK
+			if c.role == "admin" {
+				want = http.StatusForbidden // a hosted call is for members
 			}
-			expectOpen(t, "after a late notice", open)
-
-			person, bot := dialChat(t, ts, "", e.tok), dialChat(t, ts, "", e.botTok)
-			if rec := e.delivery(t, "user.mfa_reset", true)(); rec.Code/100 != 2 {
-				t.Fatalf("delivery = %d %s", rec.Code, rec.Body)
+			if rec := doBearerJSON(t, e.srv, http.MethodPost, "/api/v1/rooms/"+room+"/calls/join", e.tok, map[string]any{"direct_rules": 1, "audio": true}, nil); rec.Code != want {
+				t.Fatalf("join = %d %s, want %d", rec.Code, rec.Body, want)
 			}
-			expectRevokedClose(t, "person", person)
-			expectRevokedClose(t, "bot", bot)
+			var newer map[string]*websocket.Conn
+			api.OnEndForTest(e.srv, func() error {
+				tok := e.signIn(t)
+				newer = map[string]*websocket.Conn{"person, signed in again": dialChat(t, ts, "", tok), "bot, new token": dialChat(t, ts, "", e.newBotToken(t, tok))}
+				return nil
+			})
+			if code := c.send(t, e); code/100 != 2 || newer == nil {
+				t.Fatalf("change = %d, notice sent: %v", code, newer != nil)
+			}
+			for who, ws := range old {
+				expectRevokedClose(t, who, ws)
+			}
+			for end := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+				if state := api.CallStateForTest(e.srv, room); state == nil || len(state.Peers) == 0 {
+					break
+				} else if time.Now().After(end) {
+					t.Fatalf("the ended session is still in the call: %+v", state.Peers)
+				}
+			}
+			for who, ws := range newer {
+				expectOpen(t, who, ws)
+			}
+			if a, err := e.st.Agents().GetAgent(ctx, e.bot); err != nil || a.TokenState != store.AgentTokenActive {
+				t.Fatalf("the bot's new token: %+v %v, want it active", a, err)
+			}
 		})
 	}
 }

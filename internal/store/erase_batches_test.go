@@ -56,7 +56,7 @@ func newErasureFixture(t *testing.T) *erasureFixture {
 	}
 	f.alice, f.bob = user("alice", "kyidentity", batchOrg), user("bob", "kyidentity", batchOrg)
 	bot := user("robot", "bot", "")
-	must(f.st.Agents().CreateAgent(ctx, &store.Agent{ID: "agt", UserID: bot.ID, Username: bot.ID, OwnerUserID: f.alice.ID, TokenHash: "h", TokenState: store.AgentTokenActive, CreatedBy: f.alice.ID, CreatedAt: time.Now()}))
+	must(f.st.Agents().CreateAgent(ctx, &store.Agent{ID: "agt", UserID: bot.ID, Username: bot.ID, OwnerUserID: f.alice.ID, TokenHash: "h", TokenState: store.AgentTokenActive, CreatedBy: "admin", CreatedAt: time.Now()}))
 	room := func(id string, owner *store.User, members ...*store.User) {
 		must(f.st.Chat().CreateRoom(ctx, &store.Room{ID: id, TenantID: batchOrg, Kind: store.RoomKindChannel, Name: "Name of " + id, CreatedBy: owner.ID}, nil))
 		for i, u := range members {
@@ -325,6 +325,63 @@ func TestTwoErasuresOfOneRoomAtOnce(t *testing.T) {
 	if n := f.count(t, `SELECT COUNT(*) FROM pending_blob_deletes`); n != len(f.files)+1 {
 		t.Errorf("%d files queued, want %d", n, len(f.files)+1)
 	}
+}
+
+// A batch that PostgreSQL ends because of a deadlock is done again by the next call.
+func TestErasureGoesOnAfterADeadlock(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newErasureFixture(t)
+	if f.q("?") == "?" {
+		t.Skip("SQLite has one writer")
+	}
+	f.begin(t, f.st)
+	for f.count(t, `SELECT COUNT(*) FROM user_erasure_rooms WHERE room_id <> ''`) > 0 {
+		if _, _, err := f.st.Chat().EraseNext(ctx, f.alice.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Next are her staged files, then her reactions. The other transaction locks them the other way
+	// round, and waits longer before it looks for a deadlock.
+	tx, err := f.raw.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	lock := func(q string) {
+		t.Helper()
+		if _, err := tx.Exec(q); err != nil {
+			t.Error(err)
+		}
+	}
+	lock(`SET LOCAL deadlock_timeout = '1min'`)
+	lock(`SELECT 1 FROM message_reactions WHERE user_id = 'alice' FOR UPDATE`)
+	type answer struct {
+		open bool
+		err  error
+	}
+	done := make(chan answer, 1)
+	go func() {
+		_, open, err := f.st.Chat().EraseNext(ctx, f.alice.ID)
+		done <- answer{open, err}
+	}()
+	for f.count(t, `SELECT COUNT(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`) == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	lock(`SELECT 1 FROM attachments WHERE uploader_id = 'alice' FOR UPDATE`)
+	if a := <-done; a.err != nil || !a.open {
+		t.Fatalf("after the deadlock: %+v, want no error and the erasure open", a)
+	}
+	if n := f.count(t, `SELECT COUNT(*) FROM attachments WHERE uploader_id = 'alice'`); n != 4 {
+		t.Fatalf("%d staged files, want all 4: the batch was undone", n)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.st.Chat().EraseUser(ctx, batchOrg, f.alice); err != nil {
+		t.Fatal(err)
+	}
+	f.expectGone(t)
 }
 
 // What somebody else deletes during an erasure is no obstacle: a room, or the organization.
