@@ -286,6 +286,9 @@ func (s *SQLStore) liveGuestInviteSQL(alias string) string {
  AND ` + s.meetingWindowSQL("m") + `)`
 }
 
+// meetingWindowSQL is chat.IsWithinMeetingWindows by the database clock.
 func (s *SQLStore) meetingWindowSQL(alias string) string {
-	return `(NOT EXISTS(SELECT 1 FROM meeting_windows w WHERE w.tenant_id=` + alias + `.tenant_id AND w.meeting_id=` + alias + `.id) OR EXISTS(SELECT 1 FROM meeting_windows w WHERE w.tenant_id=` + alias + `.tenant_id AND w.meeting_id=` + alias + `.id AND w.starts_at<=` + s.dbNowMillis() + ` AND w.ends_at>=` + s.dbNowMillis() + `))`
+	of := `SELECT 1 FROM meeting_windows w WHERE w.tenant_id=` + alias + `.tenant_id AND w.meeting_id=` + alias + `.id`
+	return fmt.Sprintf(`(NOT EXISTS(%s) OR EXISTS(%s AND w.starts_at-%d<=%s AND w.ends_at+%d>=%s))`,
+		of, of, MeetingWindowGrace.Milliseconds(), s.dbNowMillis(), MeetingWindowGrace.Milliseconds(), s.dbNowMillis())
 }

@@ -1,5 +1,7 @@
 package store
 
+import "time"
+
 // DefaultTenantID is used by single-tenant self-hosted deployments and default hosted contexts.
 const DefaultTenantID = "default"
 
@@ -277,6 +279,9 @@ type Meeting struct {
 	ClosedAt        *int64   `json:"closed_at,omitempty"`
 	UpdatedAt       int64    `json:"updated_at"`
 }
+
+// MeetingWindowGrace is how long before and after each window guests are let in.
+const MeetingWindowGrace = 15 * time.Minute
 
 // MeetingWindow is one active time window [StartsAt, EndsAt] in Unix milliseconds.
 type MeetingWindow struct {

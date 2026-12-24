@@ -262,7 +262,7 @@ func TestSharedGuestRequiresCurrentInvitationAfterMissedRevocation(t *testing.T)
 	if _, err := st.GuestSessions().Create(ctx, "wrong-secret", wrong); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("wrong org created a principal:%v", err)
 	}
-	params.Windows = []store.MeetingWindow{{StartsAt: now - 3600000, EndsAt: now - 1000}}
+	params.Windows = []store.MeetingWindow{{StartsAt: now - 3600000, EndsAt: now - store.MeetingWindowGrace.Milliseconds() - 1000}}
 	if _, err := st.Chat().UpsertMeeting(ctx, params); err != nil {
 		t.Fatal(err)
 	}
