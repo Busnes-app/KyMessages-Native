@@ -258,6 +258,8 @@ func TestErasureIsHiddenFromItsFirstStep(t *testing.T) {
 		}
 	}
 	f.expectGone(t)
+	f.begin(t, f.st) // a late repeat finds it done and lists nothing again
+	f.expectGone(t)
 	refs, err := f.st.Chat().PendingBlobDeletes(ctx, 100)
 	if err != nil {
 		t.Fatal(err)

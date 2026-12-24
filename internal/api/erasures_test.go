@@ -1,0 +1,192 @@
+package api_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/ky-primitives/syncauth"
+	"github.com/Busnes-app/ky_server_base/internal/api"
+	"github.com/Busnes-app/ky_server_base/internal/sso"
+	"github.com/Busnes-app/ky_server_base/internal/store"
+	"github.com/Busnes-app/ky_server_base/internal/testdb"
+	"github.com/google/uuid"
+)
+
+// batchStore answers EraseNext for some people itself.
+type batchStore struct {
+	store.Store
+	mu   sync.Mutex
+	next map[string]func(context.Context) error // by owner; nil runs the batch
+}
+
+type batchChat struct {
+	store.ChatStore
+	s *batchStore
+}
+
+func (s *batchStore) Chat() store.ChatStore { return batchChat{s.Store.Chat(), s} }
+
+func (s *batchStore) set(owner string, fn func(context.Context) error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.next[owner] = fn
+}
+
+func (c batchChat) EraseNext(ctx context.Context, owner string) ([]store.BlobRef, bool, error) {
+	c.s.mu.Lock()
+	fn := c.s.next[owner]
+	c.s.mu.Unlock()
+	if fn != nil {
+		return nil, true, fn(ctx)
+	}
+	return c.ChatStore.EraseNext(ctx, owner)
+}
+
+// batchEnv is an org with alice and carol, to be erased, and bob, who shares a room with both.
+func batchEnv(t *testing.T) (srv, other *api.Server, bs *batchStore, room, bobTok string, alice, carol *store.User) {
+	t.Helper()
+	bs = &batchStore{next: map[string]func(context.Context) error{}}
+	srv, other, st, _ := newReplicasWithStore(t, func(st store.Store) store.Store {
+		if bs.Store == nil {
+			bs.Store = st
+			return bs
+		}
+		return st
+	})
+	alice, aliceTok := createOrgUser(t, st, "usr_ba_alice", "baalice", "user", replicaOrgA)
+	carol, carolTok := createOrgUser(t, st, "usr_ba_carol", "bacarol", "user", replicaOrgA)
+	_, bobTok = createOrgUser(t, st, "usr_ba_bob", "babob", "user", replicaOrgA)
+	room = roomOf(t, doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms", bobTok, map[string]any{"kind": store.RoomKindChannel, "name": "shared", "member_ids": []string{alice.ID, carol.ID}}, nil))
+	for _, tok := range []string{aliceTok, carolTok, bobTok} {
+		if rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+room+"/messages", tok, sealed("text", nil), nil); rec.Code != http.StatusCreated {
+			t.Fatalf("send: %d %s", rec.Code, rec.Body)
+		}
+	}
+	return srv, other, bs, room, bobTok, alice, carol
+}
+
+// textsLeft counts the messages of the room that bob still reads a text of.
+func textsLeft(t *testing.T, srv http.Handler, room, tok string) int {
+	t.Helper()
+	rec := doBearerJSON(t, srv, http.MethodGet, "/api/v1/rooms/"+room+"/messages", tok, nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("read: %d %s", rec.Code, rec.Body)
+	}
+	return strings.Count(rec.Body.String(), "TESTDEVICE01")
+}
+
+// An erasure too large for one delivery is answered 503 in time, with everything hidden already.
+// It goes on by itself on another replica, and only then a repeat is 200.
+func TestErasureGoesOnAfterItsDelivery(t *testing.T) {
+	t.Parallel()
+	srv, other, bs, room, bobTok, alice, carol := batchEnv(t)
+	batches := make(chan struct{}, 1)
+	bs.set(alice.ID, func(ctx context.Context) error { batches <- struct{}{}; <-ctx.Done(); return ctx.Err() })
+	before := textsLeft(t, other, room, bobTok)
+
+	start := time.Now()
+	meanwhile := make(chan error, 1)
+	go func() { // the batches hold up no other directory change
+		<-batches
+		body := personBody(carol.SSOSubject, replicaOrgA, false, 2)
+		h, err := syncauth.Sign([]byte(testMultiTenantHMAC), time.Now(), "user.updated", uuid.NewString(), body)
+		if err != nil {
+			meanwhile <- err
+			return
+		}
+		req := httptest.NewRequest(http.MethodPost, directoryRoute, bytes.NewReader(body))
+		h.Apply(req)
+		rec, sent := httptest.NewRecorder(), time.Now()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || time.Since(sent) > 2*time.Second {
+			err = fmt.Errorf("another person's update = %d after %v", rec.Code, time.Since(sent))
+		}
+		meanwhile <- err
+	}()
+	rec := postErasedOnly(t, srv, alice.SSOSubject, replicaOrgA)
+	if err := <-meanwhile; err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" || time.Since(start) >= senderWaits {
+		t.Fatalf("delivery = %d after %v: %s", rec.Code, time.Since(start), rec.Body)
+	}
+	if left := textsLeft(t, other, room, bobTok); left != before-1 {
+		t.Fatalf("bob reads %d texts after the first step, want %d", left, before-1)
+	}
+	if err := other.ContinueErasures(t.Context(), func() bool { return true }); err != nil {
+		t.Fatal(err)
+	}
+	if open, err := bs.Store.Chat().OpenErasures(t.Context()); err != nil || len(open) != 0 {
+		t.Fatalf("open after the worker: %+v %v", open, err)
+	}
+	bs.set(alice.ID, nil)
+	if rec := postErasedOnly(t, srv, alice.SSOSubject, replicaOrgA); rec.Code != http.StatusOK {
+		t.Fatalf("repeat = %d %s", rec.Code, rec.Body)
+	}
+}
+
+// An erasure that keeps failing holds up no other, and /readyz names it once it is late.
+func TestFailingErasureIsReportedAndHoldsUpNoOther(t *testing.T) {
+	t.Parallel()
+	db := testdb.Config(t)
+	bs := &batchStore{next: map[string]func(context.Context) error{}}
+	srv, _, st, _ := newReplicasOn(t, db, func(st store.Store) store.Store {
+		if bs.Store == nil {
+			bs.Store = st
+			return bs
+		}
+		return st
+	})
+	raw := rawDB(t, db)
+	broken := errors.New("batch failed")
+	bs.set("usr_fe_a", func(context.Context) error { return broken })
+	for _, id := range []string{"usr_fe_a", "usr_fe_b"} {
+		u, _ := createOrgUser(t, st, id, strings.ReplaceAll(id, "_", ""), "user", replicaOrgA)
+		if err := st.Chat().DeactivateForErasure(t.Context(), replicaOrgA, id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.Chat().BeginErasure(t.Context(), replicaOrgA, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readyz := func(want string) {
+		t.Helper()
+		api.ExpireTenancyFreshnessCacheForTest(srv)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+		if got := strings.TrimSpace(rec.Body.String()); got != want {
+			t.Fatalf("readyz: %d %s, want %s", rec.Code, got, want)
+		}
+	}
+	if err := st.Settings().SetSetting(t.Context(), sso.SettingSyncedAt, strconv.FormatInt(time.Now().Unix(), 10)); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.EnforceTenancyFreshness(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.ContinueErasures(t.Context(), func() bool { return true }); !errors.Is(err, broken) {
+		t.Fatalf("run = %v, want the failure", err)
+	}
+	if open, err := st.Chat().OpenErasures(t.Context()); err != nil || len(open) != 1 || open[0].OwnerID != "usr_fe_a" {
+		t.Fatalf("open: %+v %v, want only the failing one", open, err)
+	}
+	readyz(`{"status":"ok"}`)
+	if _, err := raw.Exec(`UPDATE user_erasure_rooms SET created_at = created_at - 2 * 3600 * 1000`); err != nil {
+		t.Fatal(err)
+	}
+	readyz(`{"erasures":"overdue","status":"ok"}`)
+	bs.set("usr_fe_a", nil)
+	if err := srv.ContinueErasures(t.Context(), func() bool { return true }); err != nil {
+		t.Fatal(err)
+	}
+	readyz(`{"status":"ok"}`)
+}
