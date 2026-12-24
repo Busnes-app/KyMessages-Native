@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChatSocket } from '../chat/client';
-import type { CallJoinResponse, CallPeer } from '../chat/types';
-import { CALL_BLOCKED, CALL_LOST, HybridCallController, LINK_GRACE_MS, LINK_LIMIT_MS, OTHER_LEFT, type HybridCallSnapshot } from './hybridCall';
+import { parseWsEvent, type CallJoinResponse, type CallPeer } from '../chat/types';
+import { CALL_BLOCKED, CALL_LOST, CALL_NO_ANSWER, HybridCallController, LINK_ANSWER_MS, LINK_GRACE_MS, LINK_LIMIT_MS, OTHER_LEFT, type HybridCallSnapshot } from './hybridCall';
 
 // Direct links that do not connect, or stop working: the call never looks as if it were running.
 
@@ -23,6 +23,12 @@ class Link {
 class EmptyStream { getTracks() { return []; } getAudioTracks() { return []; } getVideoTracks() { return []; } }
 
 const person = (id: string): CallPeer => ({ peer_id: id, user_id: `u_${id}`, display_name: id, is_guest: false, audio: false, video: false, screen_share: false, protect_ip: false, joined_at: 1 });
+
+it('reads both words about a link that carries nothing yet', () => {
+  for (const kind of ['link_failed', 'asking']) {
+    expect(parseWsEvent({ t: 'call.signal', room: 'r', d: { call_id: 'c', from_peer_id: 'b', to_peer_id: 'a', kind, data: {} } })).toMatchObject({ signal: { kind } });
+  }
+});
 
 describe('direct links', () => {
   let failed = vi.fn<(room: string, call: string) => void>();
@@ -90,11 +96,45 @@ describe('direct links', () => {
     }
   });
 
-  it('waits for an answer without a limit: the other person may still be deciding', async () => {
+  it('gives up a link nobody answers, and says so', async () => {
+    for (const other of ['b', '0']) { // we make the offer, or wait for theirs
+      failed.mockClear();
+      lost.mockClear();
+      signals = [];
+      await start(other);
+      await wait(LINK_ANSWER_MS - 1);
+      expect(failed).not.toHaveBeenCalled();
+      await wait(1);
+      expect(failed).toHaveBeenCalledOnce();
+      await wait(LINK_GRACE_MS);
+      expect(lost).toHaveBeenCalledExactlyOnceWith(false, CALL_NO_ANSWER);
+      expect(counted).not.toHaveBeenCalled(); // no word about their network
+      expect(signals.filter((s) => s[3] === 'link_failed')).toEqual([]);
+    }
+  });
+
+  it('gives an answer that comes late its own time to connect', async () => {
     await start('b');
-    await wait(10 * LINK_LIMIT_MS);
+    await wait(LINK_ANSWER_MS - 1);
+    await answer('b');
+    await wait(LINK_LIMIT_MS - 1);
+    expect(failed).not.toHaveBeenCalled();
+    await wait(1);
+    expect(failed).toHaveBeenCalledOnce();
+  });
+
+  it('waits as long as a member is being asked about us', async () => {
+    await start('b');
+    const asking = () => ctrl.handleSignal({ room_id: 'r', call_id: 'c', from: 'b', to: 'a', kind: 'asking', payload: {} } as never);
+    await wait(LINK_ANSWER_MS - 1);
+    await asking();
+    await wait(10 * LINK_ANSWER_MS);
     expect(failed).not.toHaveBeenCalled();
     expect(lost).not.toHaveBeenCalled();
+    await answer('b'); // they agreed: from here the usual time runs, whatever they say
+    await asking();
+    await wait(LINK_LIMIT_MS);
+    expect(failed).toHaveBeenCalledOnce();
   });
 
   it('leaves a link that connects alone, and ends the call once it fails for good', async () => {

@@ -444,6 +444,9 @@ export async function deletePushSubscription(endpoint: string): Promise<void> {
 // Hybrid P2P / SFU Calls, Meeting Waiting Rooms & Admin Media Policy
 // ---------------------------------------------------------------------
 
+/** The rules for direct calls this page follows; the server refuses a page from before them. */
+const DIRECT_RULES = 1;
+
 export async function joinRoomCall(
   roomId: string,
   opts: { audio: boolean; video: boolean; screenShare?: boolean; protectIp?: boolean },
@@ -458,6 +461,7 @@ export async function joinRoomCall(
           video: opts.video,
           screen_share: Boolean(opts.screenShare),
           protect_ip: Boolean(opts.protectIp),
+          direct_rules: DIRECT_RULES,
         }),
       },
       'Could not join call',
@@ -628,6 +632,7 @@ export async function joinGuestCall(
           video: opts.video,
           screen_share: Boolean(opts.screenShare),
           protect_ip: Boolean(opts.protectIp),
+          direct_rules: DIRECT_RULES,
         }),
       },
       'Could not join meeting call',
@@ -828,7 +833,7 @@ export class ChatSocket {
     roomId: string,
     callId: string,
     toPeerId: string,
-    kind: 'offer' | 'answer' | 'ice' | 'e2ee_key' | 'link_failed',
+    kind: 'offer' | 'answer' | 'ice' | 'e2ee_key' | 'link_failed' | 'asking',
     data: unknown,
   ): void {
     this.sendRaw({

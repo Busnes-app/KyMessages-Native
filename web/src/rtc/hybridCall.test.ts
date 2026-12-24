@@ -1414,11 +1414,18 @@ describe('HybridCallController call encryption (E6)', () => {
     expect(t.PeerConnection.instances).toHaveLength(0);
     expect(t.sendCallSignal.mock.calls.filter((c) => c[3] === 'answer' || c[3] === 'offer')).toEqual([]);
     expect(t.snapshots.at(-1)?.consent).toBe('guests');
+    // The guest hears that we are being asked: at first, for each offer, and once their socket is there.
+    const asking = () => t.sendCallSignal.mock.calls.filter((c) => c[3] === 'asking');
+    expect(asking()).toEqual([['r', 'c', '0-carol', 'asking', {}], ['r', 'c', '0-carol', 'asking', {}]]);
+    await t.controller.handleMigrate({ call_id: 'c', room_id: 'r', epoch: 1, target_mode: 'p2p_mesh', reason: 'peer_signaling_ready', peers: [guest] });
+    expect(asking()).toHaveLength(3);
     await t.controller.allowWithoutE2EE();
     await new Promise((r) => setTimeout(r, 0));
     // Its offer was dropped, so this side offers although glare order says it answers.
     expect(t.sendCallSignal.mock.calls.filter((c) => c[3] === 'offer').map((c) => c[2])).toEqual(['0-carol']);
     expect(t.PeerConnection.instances[0].config.encodedInsertableStreams).toBeUndefined();
+    await t.controller.handleSignal({ call_id: 'c', from: '0-carol', to: 'a-self', kind: 'offer', payload: { type: 'offer', sdp: 'offer' } });
+    expect(asking()).toHaveLength(3);
     t.controller.dispose();
   });
 

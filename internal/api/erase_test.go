@@ -230,7 +230,7 @@ func TestUserErasedRevokesAccessFirst(t *testing.T) {
 	}
 	during := 0
 	api.SetBlobsForTest(srv, &spyBlobs{Backend: api.BlobsForTest(srv), check: func() {
-		during = doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+room+"/calls/join", aliceTok, map[string]any{"audio": true}, nil).Code
+		during = doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+room+"/calls/join", aliceTok, map[string]any{"direct_rules": 1, "audio": true}, nil).Code
 	}})
 	if rec := postErased(t, srv, alice.SSOSubject, replicaOrgA); rec.Code != http.StatusOK {
 		t.Fatalf("user.erased = %d", rec.Code)
@@ -319,7 +319,7 @@ func TestCallJoinOverlappingErasureIsRefused(t *testing.T) {
 			t.Errorf("user.erased = %d", rec.Code)
 		}
 	}})
-	rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+room+"/calls/join", aliceTok, map[string]any{"audio": true}, nil)
+	rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+room+"/calls/join", aliceTok, map[string]any{"direct_rules": 1, "audio": true}, nil)
 	if rec.Code != http.StatusUnauthorized || bytes.Contains(rec.Body.Bytes(), []byte("token")) {
 		t.Fatalf("join overlapping erasure = %d %s", rec.Code, rec.Body.String())
 	}

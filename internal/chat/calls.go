@@ -105,7 +105,7 @@ type activeCall struct {
 
 	held map[string]heldPlace // userID -> their place in a direct call after a lost connection
 
-	blockedPairs map[[2]string]bool // users whose direct link never worked, each pair counted once
+	pairs map[[2]string]*directPair // users of a direct link, in order
 }
 
 type callPeer struct {
@@ -140,6 +140,7 @@ type CallManager struct {
 	mu        sync.Mutex
 	calls     map[string]*activeCall       // roomID -> call
 	userCalls map[string]map[string]string // userID -> roomID -> peerID
+	blocked   blockedToday                 // what countBlockedPair counted today
 	// unavailableTried is the evictAllUnavailable pass that last tried each room, and
 	// unavailableFailed the rooms whose last attempt failed on their own (call_unavailable.go).
 	// unavailableRoomTimeout, when set, replaces defaultUnavailableRoomTimeout.
@@ -1254,8 +1255,9 @@ func (m *CallManager) HandleDisconnect(userID string, remainingConns int) {
 }
 
 // callSignalKinds are what one side of a direct link sends the other through the server. link_failed
-// says that the sender's side of the link failed, so that its leave is not taken for a hang-up.
-var callSignalKinds = map[string]bool{"offer": true, "answer": true, "ice": true, "e2ee_key": true, "link_failed": true}
+// says that the sender's side of the link failed, so that its leave is not taken for a hang-up;
+// asking, that its user is deciding about a guest, so that the missing answer is not taken for one.
+var callSignalKinds = map[string]bool{"offer": true, "answer": true, "ice": true, "e2ee_key": true, "link_failed": true, "asking": true}
 
 func (m *CallManager) handleSignal(ctx context.Context, userID string, frame ClientFrame) {
 	if frame.RoomID == "" || frame.ToPeerID == "" || len(frame.Data) == 0 {
@@ -1286,6 +1288,7 @@ func (m *CallManager) handleSignal(ctx context.Context, userID string, frame Cli
 	callID := c.session.ID
 	targetUserID := toPeer.UserID
 	fromPeerID := fromPeer.PeerID
+	c.noteSignalLocked(userID, targetUserID, frame.Kind)
 	m.mu.Unlock()
 
 	ev := Event{
@@ -1372,40 +1375,6 @@ func (m *CallManager) handleMediaUpdate(ctx context.Context, userID string, fram
 	m.broadcastState(ctx, frame.RoomID, statePayload)
 	if escalated {
 		m.sendMigrations(ctx, frame.RoomID, sessionCopy, reason, statePayload.Peers, targets)
-	}
-}
-
-// countBlockedPair adds a pair of people whose direct link never worked to the day's count, once
-// per call. The count is all that is stored: no names, addresses, rooms or orgs.
-func (m *CallManager) countBlockedPair(ctx context.Context, userID string, frame ClientFrame) {
-	m.mu.Lock()
-	c := m.calls[frame.RoomID]
-	if c == nil || c.session.ID != frame.CallID || c.session.Mode != store.CallModeP2PMesh {
-		m.mu.Unlock()
-		return
-	}
-	to := c.peers[frame.ToPeerID]
-	inCall := false
-	for _, p := range c.peers {
-		inCall = inCall || p.UserID == userID
-	}
-	if !inCall || to == nil || to.UserID == userID {
-		m.mu.Unlock()
-		return
-	}
-	pair := [2]string{min(userID, to.UserID), max(userID, to.UserID)}
-	if c.blockedPairs[pair] {
-		m.mu.Unlock()
-		return
-	}
-	first := len(c.blockedPairs) == 0
-	if first {
-		c.blockedPairs = make(map[[2]string]bool)
-	}
-	c.blockedPairs[pair] = true
-	m.mu.Unlock()
-	if err := m.chatStore.CountBlockedPair(ctx, time.Now(), first); err != nil {
-		log.Printf("[CALL] a pair without a direct link was not counted: %v", err)
 	}
 }
 

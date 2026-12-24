@@ -5,7 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -195,6 +199,70 @@ func TestDirectCallLimitsWithRelay(t *testing.T) {
 	on := true
 	if members.media(4, ClientFrame{ScreenShare: &on}) {
 		t.Fatal("a shared screen over the relay was refused")
+	}
+}
+
+// The camera a direct call has no room for comes with the move to the relay. When that fails, the
+// call goes on as it was, without the camera, and a later try can still work.
+func TestVideoStaysOffWhenTheRelayFails(t *testing.T) {
+	t.Parallel()
+	on := true
+	for name, frame := range map[string]ClientFrame{"camera": {Video: &on}, "screen": {ScreenShare: &on}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var broken atomic.Bool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if broken.Load() {
+					w.WriteHeader(http.StatusInternalServerError)
+				}
+				_, _ = w.Write([]byte(`{}`))
+			}))
+			t.Cleanup(srv.Close)
+			c := newLimitedCall(t, rtc.NewClient(srv.URL, "testkey", "testsecret1234567890"))
+			if _, _, err := c.st.Chat().UpdateTenantPolicy(context.Background(), routedOrg, store.P2PPolicyHybrid, 6, 8, false, nil); err != nil {
+				t.Fatal(err)
+			}
+			c.mustJoin(false, 0, 1, 2, 3, 4)
+			ask := func() (reasons []string) {
+				before := len(c.bus.snapshot())
+				frame.Type, frame.RoomID, frame.CallID, frame.SessionHash = ClientFrameCallMedia, c.room, c.GetState(c.room).CallID, c.people[0].SessionHash
+				c.HandleClientFrame(context.Background(), c.people[0].UserID, false, frame)
+				for _, ev := range c.bus.snapshot()[before:] {
+					var got CallMigratePayload
+					if ev.Type != EventCallMigrate || ev.UserID != c.people[0].UserID {
+						continue
+					}
+					if err := json.Unmarshal(ev.Data, &got); err != nil {
+						t.Fatal(err)
+					}
+					if (got.TargetMode == store.CallModeP2PMesh) == (got.LiveKitToken != "") {
+						t.Fatalf("migration = %+v", got)
+					}
+					reasons = append(reasons, got.Reason)
+				}
+				return reasons
+			}
+			broken.Store(true)
+			for range 2 {
+				if got := ask(); len(got) == 0 || got[len(got)-1] != CallReasonVideoRefused || slices.Contains(got, "video_limit") || slices.Contains(got, "screen_share") {
+					t.Fatalf("told %v; want only that the camera stays off", got)
+				}
+				state := c.GetState(c.room)
+				if p := c.peer(0); state.Mode != store.CallModeP2PMesh || len(state.Peers) != 5 || p.Video || p.ScreenShare {
+					t.Fatalf("after the failed move: %s, %+v", state.Mode, p)
+				}
+				session, err := c.st.Chat().GetActiveCallSession(context.Background(), routedOrg, c.room)
+				if err != nil || session.Mode != store.CallModeP2PMesh || session.Epoch != state.Epoch {
+					t.Fatalf("stored call = %+v, %v", session, err)
+				}
+			}
+			// Signaling still works while the relay is down.
+			relaysKinds(t, c.CallManager, c.bus, c.people[0].UserID, ClientFrame{RoomID: c.room, CallID: c.GetState(c.room).CallID, SessionHash: c.people[0].SessionHash, ToPeerID: c.peer(1).PeerID})
+			broken.Store(false)
+			if got := ask(); len(got) != 1 || got[0] == CallReasonVideoRefused || c.GetState(c.room).Mode != store.CallModeSFULiveKit || !c.peer(0).Video && !c.peer(0).ScreenShare {
+				t.Fatalf("with the relay back: %v, %s, %+v", got, c.GetState(c.room).Mode, c.peer(0))
+			}
+		})
 	}
 }
 

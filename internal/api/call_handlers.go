@@ -97,9 +97,13 @@ func (s *Server) handleCallJoin(w http.ResponseWriter, r *http.Request) {
 		ProtectIP   bool            `json:"protect_ip"`
 		ECDHPubJWK  json.RawMessage `json:"ecdh_pub_jwk"`
 		RingID      string          `json:"ring_id"` // answering a push ring (§4.6)
+		DirectRules int             `json:"direct_rules"`
 	}
 	if r.Body != nil {
 		_ = json.NewDecoder(r.Body).Decode(&body)
+	}
+	if !s.knowsDirectRules(w, body.DirectRules) {
+		return
 	}
 	audio := true
 	if body.Audio != nil {
@@ -227,6 +231,23 @@ func (s *Server) handleCallJoin(w http.ResponseWriter, r *http.Request) {
 		resp.CallWSPath = "/api/v1/rooms/" + url.PathEscape(roomID) + "/calls/ws"
 	}
 	s.writeJSON(w, http.StatusOK, resp)
+}
+
+// directRules is the version of the rules for direct calls that an app must state when it joins a
+// hosted call: it says before the first call that the others see one's address, keeps camera and
+// screen off until the server allows them, and gives up a link that does not connect.
+const directRules = 1
+
+// knowsDirectRules refuses an app from before those rules, or answers true.
+func (s *Server) knowsDirectRules(w http.ResponseWriter, version int) bool {
+	if !s.config.Tenancy.IsMultiTenant() || version >= directRules {
+		return true
+	}
+	s.writeJSON(w, http.StatusConflict, map[string]string{
+		"error": "This version is too old for calls. Reload the page, or update the app, and join again.",
+		"code":  "call_app_outdated",
+	})
+	return false
 }
 
 func (s *Server) writeCallFull(w http.ResponseWriter) {

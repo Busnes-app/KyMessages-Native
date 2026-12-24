@@ -42,6 +42,7 @@ beforeEach(() => {
         encoding: 'plain_v1', body: 'Agenda for today', created_at: 1_700_000_000_000, reactions: [] }], has_more: false });
     }
     if (url === '/api/meet/tok_1/call/join') {
+      expect(JSON.parse(String(init?.body))).toMatchObject({ direct_rules: 1 });
       if (!holdJoin) return json(joinAnswer);
       return new Promise<Response>((resolve) => { answerJoin = resolve; });
     }

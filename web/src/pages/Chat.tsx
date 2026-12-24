@@ -101,7 +101,7 @@ import {
 import { ChatSidebar } from '../components/chat/ChatSidebar';
 import { MessageRow, attachmentSummary, attachmentView, editProvenance } from '../components/chat/MessageRow';
 import { RoomDetailsDrawer, type DrawerTab } from '../components/chat/RoomDetailsDrawer';
-import { addressTold, ADDRESS_TOLD_KEY, CreateChannelModal, FirstCallModal, SearchModal, StartDMModal } from '../components/chat/ChatModals';
+import { addressTold, CreateChannelModal, FirstCallModal, rememberAddressTold, SearchModal, StartDMModal } from '../components/chat/ChatModals';
 import { encryptionOff } from '../chat/keyring';
 import { EncryptionIdentityGate, IdentityChangedBanner, useIdentityStatus, VerifyAnotherDevice } from '../components/chat/EncryptionIdentity';
 import { BotDevices } from '../components/chat/BotDevices';
@@ -258,7 +258,6 @@ export const Chat: React.FC<ChatProps> = ({
   const [joiningCall, setJoiningCall] = useState(false);
   // Before the first call in this browser: what a direct call shows the others (FirstCallModal).
   const [firstCall, setFirstCall] = useState<{ roomId: string; withVideo: boolean } | null>(null);
-  const addressToldRef = useRef(addressTold());
   const [guestLinkBanner, setGuestLinkBanner] = useState<{ roomId: string; url: string; copied: boolean } | null>(null);
   const [pushConfig, setPushConfig] = useState<ChatPushConfig>({ available: false, vapid_public_key: '' });
   const [pushState, setPushState] = useState<PushState>({ kind: 'unavailable' });
@@ -2081,7 +2080,7 @@ export const Chat: React.FC<ChatProps> = ({
   const handleJoinCall = async (roomId: string, withVideo: boolean) => {
     const me = currentUserRef.current;
     if (!me || joiningCall) return;
-    if (!addressToldRef.current) {
+    if (!addressTold(me.id)) {
       setFirstCall({ roomId, withVideo }); // comes back here once the note was read
       return;
     }
@@ -3188,8 +3187,7 @@ export const Chat: React.FC<ChatProps> = ({
         <FirstCallModal
           onClose={() => setFirstCall(null)}
           onJoin={() => {
-            addressToldRef.current = true;
-            try { localStorage.setItem(ADDRESS_TOLD_KEY, '1'); } catch { /* storage off: told again after a reload */ }
+            if (currentUserRef.current) rememberAddressTold(currentUserRef.current.id);
             setFirstCall(null);
             void handleJoinCall(firstCall.roomId, firstCall.withVideo);
           }}

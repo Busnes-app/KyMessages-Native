@@ -44,11 +44,14 @@ async function person(browserType, browserName, username) {
       return c.captureStream(15);
     };
   });
-  await context.addInitScript(() => localStorage.setItem('kymessages-call-address-told', '1')); // the note before a first call was read
   const page = await context.newPage();
   if (process.env.KY_DEBUG_CALL) page.on('console', (m) => console.log(`[${username}] ${m.type()} ${m.text()}`.slice(0, 400)));
   await login(page, username);
   await ensureEncryption(page);
+  await page.evaluate(async () => { // the note before a first call was read
+    const { user } = await (await fetch('/api/auth/me')).json();
+    localStorage.setItem(`kymessages-call-address-told:${user.id}`, '1');
+  });
   return { browser, context, page };
 }
 

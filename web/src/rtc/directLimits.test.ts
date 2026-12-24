@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChatSocket } from '../chat/client';
 import { parseCallJoinResponse, type CallJoinResponse, type CallPeer } from '../chat/types';
-import { HybridCallController, videoFullText, type HybridCallSnapshot } from './hybridCall';
+import { HybridCallController, VIDEO_MOVE_LIMIT_MS, VIDEO_STAYS_OFF, videoFullText, videoWaitsText, type HybridCallSnapshot } from './hybridCall';
 
 // Hosted: a direct call takes only so many people with video. The server decides; the page follows
 // it, and asks for no camera it knows to be refused.
@@ -51,7 +51,7 @@ describe('a direct call with a limit for video', () => {
   const start = async (response: CallJoinResponse, video = false, isGuest = false) => {
     ctrl = new HybridCallController({
       localUserId: 'u_a', localDisplayName: 'a', isGuest, rejoin, onChange: (s) => { snap = s; },
-      socket: () => ({ sendCallSignal: vi.fn(), sendCallMedia: media }) as unknown as ChatSocket,
+      socket: () => ({ sendCallSignal: vi.fn(), sendCallMigrated: vi.fn(), sendCallMedia: media }) as unknown as ChatSocket,
     });
     await ctrl.start(response, { audio: true, video, protectIp: false });
   };
@@ -59,7 +59,7 @@ describe('a direct call with a limit for video', () => {
   beforeEach(() => {
     cameras = [];
     screens = [];
-    media.mockClear();
+    media.mockReset().mockReturnValue(true);
     vi.stubGlobal('RTCPeerConnection', Link);
     vi.stubGlobal('MediaStream', Stream);
     vi.stubGlobal('navigator', { mediaDevices: {
@@ -71,7 +71,7 @@ describe('a direct call with a limit for video', () => {
       getDisplayMedia: async () => { screens.push(new Track('video')); return new Stream([screens.at(-1)!]); },
     } });
   });
-  afterEach(() => { ctrl?.dispose(); vi.unstubAllGlobals(); });
+  afterEach(() => { ctrl?.dispose(); vi.unstubAllGlobals(); vi.useRealTimers(); });
 
   it('reads the limit from the join answer', () => {
     expect(parseCallJoinResponse({ ...answer([]), sfu_available: true })).toMatchObject({ direct_max_video: 4, sfu_available: true });
@@ -81,7 +81,7 @@ describe('a direct call with a limit for video', () => {
   it.each([
     ['five people', five, {}, false, true],
     ['four people', five.slice(0, 4), {}, false, false],
-    ['five members with a call server to move to', five, { sfu_available: true }, false, false],
+    ['four members with a call server to move to', five.slice(0, 4), { sfu_available: true }, false, false],
     ['a guest, who keeps the call direct', five, { sfu_available: true }, true, true],
     ['no limit', five, { direct_max_video: undefined }, false, false],
   ])('camera and screen with %s', async (_name, ids, more, isGuest, refused) => {
@@ -131,5 +131,92 @@ describe('a direct call with a limit for video', () => {
     await recover();
     expect(cameras[0].readyState).toBe('ended');
     expect(snap).toMatchObject({ audio: true, video: false, notice: videoFullText(4) });
+  });
+
+  // Five members with a call server: the camera or screen waits, off, for the move.
+  describe.each(['camera', 'screen'])('a %s that needs the call server', (what) => {
+    const published = vi.fn(async (_track: Track, _opts: { source: string }) => undefined);
+    let connects: boolean;
+    const press = () => (what === 'camera' ? ctrl.toggleVideo() : ctrl.toggleScreenShare());
+    const move = () => ctrl.handleMigrate({ call_id: 'c', room_id: 'r', epoch: 2, target_mode: 'sfu_livekit', reason: 'video_limit', livekit_url: 'wss://lk.example.test', livekit_token: 't', peers: [] });
+    const wanted = (on: boolean) => ['r', 'c', expect.objectContaining({ audio: true, video: on && what === 'camera', screenShare: on && what === 'screen' })];
+    const off = () => {
+      expect(snap).toMatchObject({ video: false, screenShare: false, audio: true });
+      expect([...cameras, ...screens].filter((t) => t.readyState === 'live')).toEqual([]);
+      expect(media).toHaveBeenLastCalledWith(...wanted(false));
+      expect(sent).toEqual([]);
+    };
+    let sent: Track[];
+
+    beforeEach(async () => {
+      vi.useFakeTimers();
+      published.mockClear();
+      connects = true;
+      sent = [];
+      vi.stubGlobal('RTCPeerConnection', class extends Link { addTrack(track: Track) { if (track.kind === 'video') sent.push(track); return super.addTrack(track); } });
+      await start(answer(five.map((id) => person(id)), { sfu_available: true }));
+      Object.assign(ctrl, { connectLiveKitFor: async () => {
+        if (!connects) throw new Error('no');
+        Object.assign(ctrl, { livekitRoom: { remoteParticipants: new Map(), localParticipant: { publishTrack: published, unpublishTrack: async () => undefined }, disconnect: async () => undefined } });
+      } });
+      await press();
+    });
+
+    it('turns on once the call has moved', async () => {
+      expect(snap).toMatchObject({ video: false, screenShare: false, notice: videoWaitsText(what === 'screen') });
+      expect(cameras).toEqual([]);
+      expect(sent).toEqual([]);
+      expect(media).toHaveBeenLastCalledWith(...wanted(true));
+      await ctrl.toggleAudio(); // another change while it waits asks for the same
+      expect(media).toHaveBeenLastCalledWith('r', 'c', expect.objectContaining({ audio: false, video: what === 'camera', screenShare: what === 'screen' }));
+      await move();
+      expect(published).toHaveBeenCalledExactlyOnceWith((what === 'camera' ? cameras : screens)[0], { source: what === 'camera' ? 'camera' : 'screen_share' });
+      expect(snap).toMatchObject({ mode: 'sfu_livekit', video: what === 'camera', screenShare: what === 'screen', notice: '' });
+      expect(sent).toEqual([]);
+      await vi.advanceTimersByTimeAsync(2 * VIDEO_MOVE_LIMIT_MS);
+      expect(snap).toMatchObject({ video: what === 'camera', screenShare: what === 'screen', notice: '' });
+    });
+
+    it.each(['the server says no', 'nothing comes', 'the connection fails', 'the connection was lost meanwhile'])('stays off when %s', async (how) => {
+      if (how === 'the server says no') {
+        await ctrl.handleMigrate({ call_id: 'c', room_id: 'r', epoch: 3, target_mode: 'p2p_mesh', reason: 'video_refused', peers: [] });
+      } else if (how === 'nothing comes') {
+        await vi.advanceTimersByTimeAsync(VIDEO_MOVE_LIMIT_MS);
+      } else if (how === 'the connection fails') {
+        connects = false;
+        await move();
+      } else {
+        rejoin.mockResolvedValue(answer(five.map((id) => person(id)), { sfu_available: true }));
+        await (ctrl as unknown as { recoverRoom(): Promise<void> }).recoverRoom();
+        expect(rejoin).toHaveBeenLastCalledWith(expect.objectContaining({ video: false, screenShare: false }));
+        media(...wanted(false)); // the join said it
+      }
+      expect(snap.notice).toBe(how === 'the connection fails' ? 'Relay handoff failed: no' : VIDEO_STAYS_OFF);
+      off();
+      await press(); // it can be tried again
+      expect(media).toHaveBeenLastCalledWith(...wanted(true));
+    });
+
+    it('is taken back with a second press, or by ending the share', async () => {
+      if (what === 'screen') screens[0].onended!();
+      else await press();
+      expect(snap.notice).toBe('');
+      off();
+      await press();
+      await press();
+      off();
+    });
+
+    it('stays off when the request cannot be sent, and ends with the call', async () => {
+      await press();
+      media.mockReturnValue(false);
+      await press();
+      expect(snap.notice).toBe(VIDEO_STAYS_OFF);
+      off();
+      media.mockReturnValue(true);
+      await press();
+      ctrl.dispose();
+      expect([...cameras, ...screens].filter((t) => t.readyState === 'live')).toEqual([]);
+    });
   });
 });

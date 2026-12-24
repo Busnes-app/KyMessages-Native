@@ -1,8 +1,11 @@
 package chat
 
 import (
+	"context"
 	"fmt"
 	"time"
+
+	"github.com/Busnes-app/ky_server_base/internal/store"
 )
 
 // placeKept is how long someone who lost their connection keeps their place in a full direct
@@ -69,4 +72,53 @@ func (m *CallManager) keepPlaces(room, call string, gone []*callPeer, d time.Dur
 		}
 		c.held[p.UserID] = heldPlace{video: p.Video || p.ScreenShare, until: time.Now().Add(d)}
 	}
+}
+
+// sendVideoRefused tells one session that its camera or shared screen stays off. Same epoch, no
+// peers: an app that does not know the reason changes nothing.
+func (m *CallManager) sendVideoRefused(ctx context.Context, to callPeer, state CallStatePayload) {
+	_ = m.hub.PublishUser(ctx, to.UserID, Event{MembershipGen: m.roomMembershipGen(ctx, state.RoomID), Type: EventCallMigrate, RoomID: state.RoomID, UserID: to.UserID, SessionHash: to.sessionHash, Data: MustMarshalData(CallMigratePayload{CallID: state.CallID, RoomID: state.RoomID, Epoch: state.Epoch, TargetMode: state.Mode, Reason: CallReasonVideoRefused, Peers: []CallPeerState{}})})
+}
+
+// undoVideoMove leaves the call direct when the move to the relay failed that one person's camera
+// or shared screen needed, and puts these back to video and screen. A move that already reached
+// someone is not undone: the next reconciliation finishes it.
+func (m *CallManager) undoVideoMove(ctx context.Context, room, call, peerID string, video, screen bool) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	defer m.lockRoom(room)()
+	m.mu.Lock()
+	c := m.calls[room]
+	if c == nil || c.session.ID != call || c.peers[peerID] == nil {
+		m.mu.Unlock()
+		return
+	}
+	session, p := c.session, c.peers[peerID]
+	for _, other := range c.peers {
+		if session.Mode == store.CallModeSFULiveKit && other.issuedEpoch >= session.Epoch {
+			m.mu.Unlock()
+			return
+		}
+	}
+	p.Video, p.ScreenShare = p.Video && video, p.ScreenShare && screen
+	to := *p
+	m.mu.Unlock()
+	if session.Mode == store.CallModeSFULiveKit {
+		// If the relay did make the room, it closes it by itself: nobody got a token for it. Queued
+		// for removal, it would hold up this call's signaling until the relay is back.
+		session.Mode, session.LiveKitRoom = store.CallModeP2PMesh, ""
+		session.Epoch++
+		if err := m.chatStore.UpdateCallSession(ctx, &session); err != nil {
+			return
+		}
+		m.mu.Lock()
+		c.session = session
+		m.mu.Unlock()
+		_ = m.migrateOwnedPeers(ctx, c, "within_p2p_budget")
+	}
+	m.mu.Lock()
+	state := m.buildStateLocked(c, true)
+	m.mu.Unlock()
+	m.broadcastState(ctx, room, state)
+	m.sendVideoRefused(ctx, to, state)
 }

@@ -115,8 +115,8 @@ export interface HybridCallControllerOptions {
   onKeyFailure?: (restart: boolean, message: string) => void;
   /**
    * The call server, our seat in the call or every direct link is gone for good, so the call is
-   * over; video says whether the camera was on, for joining again, and why (CALL_LOST or
-   * CALL_BLOCKED) what to show. The controller is disposed.
+   * over; video says whether the camera was on, for joining again, and why (CALL_LOST,
+   * CALL_BLOCKED or CALL_NO_ANSWER) what to show. The controller is disposed.
    */
   onLost?: (video: boolean, why: string) => void;
   /** The call socket closed as unavailable (close code 1013): the caller ends the call. */
@@ -124,12 +124,16 @@ export interface HybridCallControllerOptions {
 }
 
 const PROTECT_IP_TIMEOUT_MS = 10_000;
+/** How long a camera or shared screen waits for the call to move to its call server. */
+export const VIDEO_MOVE_LIMIT_MS = 10_000;
 /** After the call server ended our connection: time for the server's word that the call moved. */
 export const LOST_GRACE_MS = 3_000;
 export const CALL_LOST = 'The connection to the call was lost, so the call ended.';
-/** A direct link that has not connected after this long is reported to the server. */
+/** Without an answer for this long, a direct link is given up; the other side may first be asked for its microphone. */
+export const LINK_ANSWER_MS = 45_000;
+/** Once answered, a direct link that has not connected after this long is reported to the server. */
 export const LINK_LIMIT_MS = 15_000;
-/** After that report: time for the server to move the call to its call server, if it has one. */
+/** After either: time for the server to move the call to its call server, if it has one. */
 export const LINK_GRACE_MS = 5_000;
 /** What a direct call shows of its people to each other: to a guest, to a member before their first call, and to a member with guests in the call. */
 export const ADDRESS_NOTE = {
@@ -138,10 +142,12 @@ export const ADDRESS_NOTE = {
   guests: 'Guests take part in this call. In a direct call, guests and members can see each other\'s internet address (IP address).',
 };
 export const CALL_BLOCKED = 'The call could not connect. The network of one of you blocks direct calls. Try mobile data or another network, or write a message.';
-
+export const CALL_NO_ANSWER = 'The call could not connect, because the other side did not answer. Try again, or write a message.';
 export const OTHER_LEFT = 'The other person left before the call was connected.';
 
 export const videoFullText = (max: number) => `Video works with up to ${max} people. Continue with voice, or make the group smaller.`;
+export const videoWaitsText = (screen: boolean) => `The call moves to the call server first. Then ${screen ? 'your screen is shared' : 'your camera turns on'}.`;
+export const VIDEO_STAYS_OFF = 'The call could not move to the call server, so your camera and screen stay off. The call goes on.';
 
 function peerKey(peer: CallPeer): string {
   return peer.peer_id || peer.user_id;
@@ -164,6 +170,8 @@ export class HybridCallController {
   /** Hosted: how many people a direct call takes with video; 0 means no limit. */
   private directMaxVideo = 0;
   private relayAvailable = false;
+  /** A camera (no screen) or shared screen that is off until the call has moved to its call server. */
+  private waiting: { screen: MediaStream | null; timer: ReturnType<typeof setTimeout> } | null = null;
   private startedAt = Date.now();
 
   private audioEnabled = true;
@@ -303,6 +311,7 @@ export class HybridCallController {
   private async recoverMedia(): Promise<void> {
     if (this.disposed || this.recovering || !this.opts.rejoin) return;
     this.recovering = true;
+    const waited = this.dropWaiting();
     try {
       // A signaling-only reconnect must not destroy a still-live P2P answerer's link.
       // Keep it until the authoritative rejoin tells us whether the call/seat changed.
@@ -336,7 +345,7 @@ export class HybridCallController {
         this.reconcileP2PPeers();
         if (sameP2PSeat) await this.resendUnansweredOffers(response.peers);
       }
-      this.notice = '';
+      this.notice = waited ? VIDEO_STAYS_OFF : '';
       if (this.videoRefused(response, this.videoEnabled || this.screenShareEnabled)) await this.stopVideo();
     } catch {
       this.lost();
@@ -592,6 +601,16 @@ export class HybridCallController {
       if (link) link.reported = true;
       return;
     }
+    if (sig.kind === 'asking') {
+      // A member is being asked about us: their answer has no limit. Leaving ends the wait.
+      const link = this.peerConns.get(sig.from);
+      if (this.opts.isGuest && link?.linkTimer && !link.answered) {
+        clearTimeout(link.linkTimer);
+        link.linkTimer = null;
+      }
+      return;
+    }
+    if (sig.kind === 'offer' && this.heldGuests.has(sig.from)) this.sayAsking(sig.from);
 
     const entry = this.ensurePeerConnection(sig.from);
     if (!entry) return;
@@ -642,7 +661,8 @@ export class HybridCallController {
   private async applyMigration(mig: CallMigratePayload): Promise<void> {
     if (this.disposed || mig.room_id !== this.roomId || (this.roomSocket && (mig.call_id !== this.callId || (mig.epoch !== undefined && mig.epoch < this.epoch)))) return;
     if (mig.reason === 'video_refused') {
-      await this.stopVideo();
+      if (this.waiting) this.videoStaysOff();
+      else await this.stopVideo();
       return;
     }
     if (mig.ice_servers && mig.ice_servers.length > 0) {
@@ -685,6 +705,7 @@ export class HybridCallController {
         }
         this.notice = '';
         this.signalSocket()?.sendCallMigrated(this.roomId, this.callId, mig.epoch);
+        await this.startWaiting();
       } catch (err) {
         await this.disconnectLiveKit();
         if (this.protectIpPending) {
@@ -692,6 +713,7 @@ export class HybridCallController {
           this.protectIpPending = false;
           this.sendMediaUpdate();
         }
+        this.videoStaysOff();
         this.notice = err instanceof Error ? `Relay handoff failed: ${err.message}` : 'Relay handoff failed';
       } finally {
         this.migrating = false;
@@ -766,13 +788,65 @@ export class HybridCallController {
     this.emit();
   }
 
-  /** The server also counts who lost the connection and may come back, so it can still refuse. */
-  private videoFull(): boolean {
-    if (this.mode !== 'p2p_mesh' || this.directMaxVideo === 0) return false;
+  /**
+   * Whether a camera or shared screen more fits this direct call, needs the call moved to its call
+   * server first, or has no room at all. The server also counts who lost the connection and may
+   * come back, so it can still refuse.
+   */
+  private videoRoom(): 'here' | 'relay' | 'none' {
+    if (this.mode !== 'p2p_mesh' || this.directMaxVideo === 0) return 'here';
     const others = [...this.peersMeta.values()].filter((p) => !this.isSelfPeer(p));
+    if (others.length + 1 <= this.directMaxVideo) return 'here';
     // Members alone move to the call server instead.
-    if (this.relayAvailable && !this.opts.isGuest && !others.some((p) => p.is_guest)) return false;
-    return others.length + 1 > this.directMaxVideo;
+    return this.relayAvailable && !this.opts.isGuest && !others.some((p) => p.is_guest) ? 'relay' : 'none';
+  }
+
+  /** Asks for the move that a camera, or this shared screen, needs. Nothing is sent before it worked. */
+  private waitForRelay(screen: MediaStream | null): void {
+    this.dropWaiting();
+    const limit = () => {
+      if (!this.waiting) return;
+      if (this.migrating) this.waiting.timer = setTimeout(limit, VIDEO_MOVE_LIMIT_MS);
+      else this.videoStaysOff();
+    };
+    this.waiting = { screen, timer: setTimeout(limit, VIDEO_MOVE_LIMIT_MS) };
+    for (const t of screen?.getTracks() ?? []) t.onended = () => this.videoStaysOff('');
+    if (!this.sendMediaUpdate()) {
+      this.videoStaysOff();
+      return;
+    }
+    this.notice = videoWaitsText(!!screen);
+    this.emit();
+  }
+
+  private dropWaiting(): boolean {
+    const { waiting } = this;
+    if (!waiting) return false;
+    this.waiting = null;
+    clearTimeout(waiting.timer);
+    for (const t of waiting.screen?.getTracks() ?? []) {
+      t.onended = null;
+      t.stop();
+    }
+    return true;
+  }
+
+  private videoStaysOff(notice = VIDEO_STAYS_OFF): void {
+    if (!this.dropWaiting() || this.disposed) return;
+    this.sendMediaUpdate();
+    this.notice = notice;
+    this.emit();
+  }
+
+  /** The call has moved: what waited for it starts now. */
+  private async startWaiting(): Promise<void> {
+    const { waiting } = this;
+    if (!waiting) return;
+    this.waiting = null;
+    clearTimeout(waiting.timer);
+    if (waiting.screen) await this.shareScreen(waiting.screen);
+    else if (!this.videoEnabled) await this.toggleVideo();
+    if (!this.videoEnabled && !this.screenShareEnabled) this.sendMediaUpdate(); // it could not start after all
   }
 
   /** The server seated us without the camera or screen we asked for. */
@@ -790,10 +864,19 @@ export class HybridCallController {
 
   async toggleVideo(): Promise<void> {
     if (this.disposed) return;
+    if (this.waiting && !this.waiting.screen) {
+      this.videoStaysOff('');
+      return;
+    }
     const next = !this.videoEnabled;
-    if (next && this.videoFull()) {
+    const room = next ? this.videoRoom() : 'here';
+    if (room === 'none') {
       this.notice = videoFullText(this.directMaxVideo);
       this.emit();
+      return;
+    }
+    if (room === 'relay') {
+      this.waitForRelay(null);
       return;
     }
     if (next) {
@@ -832,7 +915,11 @@ export class HybridCallController {
       this.stopScreenShare();
       return;
     }
-    if (this.videoFull()) {
+    if (this.waiting?.screen) {
+      this.videoStaysOff('');
+      return;
+    }
+    if (this.videoRoom() === 'none') {
       this.notice = videoFullText(this.directMaxVideo);
       this.emit();
       return;
@@ -848,8 +935,17 @@ export class HybridCallController {
         for (const t of stream.getTracks()) t.stop();
         return;
       }
-      const track = stream.getVideoTracks()[0];
-      if (!track) return;
+      if (this.videoRoom() === 'relay') this.waitForRelay(stream);
+      else await this.shareScreen(stream);
+    } catch {
+      // User cancelled screen share prompt.
+    }
+  }
+
+  private async shareScreen(stream: MediaStream): Promise<void> {
+    const track = stream.getVideoTracks()[0];
+    if (!track) return;
+    try {
       if (this.livekitRoom) {
         const { Track } = await import('livekit-client');
         if (this.disposed) {
@@ -882,7 +978,7 @@ export class HybridCallController {
       this.sendMediaUpdate();
       this.emit();
     } catch {
-      // User cancelled screen share prompt.
+      for (const t of stream.getTracks()) t.stop();
     }
   }
 
@@ -952,13 +1048,7 @@ export class HybridCallController {
         // Stay pending until the SFU relay actually connects and P2P connections close.
         this.protectIpPending = true;
       }
-      const sent = sock.sendCallMedia(this.roomId, this.callId, {
-        audio: this.audioEnabled,
-        video: this.videoEnabled,
-        screenShare: this.screenShareEnabled,
-        protectIp: true,
-      });
-      if (!sent) {
+      if (!this.sendMediaUpdate()) {
         this.protectIp = false;
         this.protectIpPending = false;
         this.notice = 'Could not request relay switch while offline';
@@ -976,12 +1066,7 @@ export class HybridCallController {
     } else {
       this.protectIp = false;
       this.protectIpPending = false;
-      sock.sendCallMedia(this.roomId, this.callId, {
-        audio: this.audioEnabled,
-        video: this.videoEnabled,
-        screenShare: this.screenShareEnabled,
-        protectIp: false,
-      });
+      this.sendMediaUpdate();
     }
     this.emit();
   }
@@ -995,6 +1080,7 @@ export class HybridCallController {
     this.roomSocket?.close();
     this.roomSocket = null;
     this.clearProtectIpTimer();
+    this.dropWaiting();
     this.stopScreenShare();
     this.closeAllPeerConnections();
     void this.disconnectLiveKit();
@@ -1194,21 +1280,24 @@ export class HybridCallController {
   }
 
   /**
-   * Gives a direct link its time to connect. It starts once both sides answered, not before: until
-   * then the other person may still be deciding whether to go on without end-to-end encryption.
+   * Gives a direct link its time to connect, once it is answered. Until then LINK_ANSWER_MS runs, or,
+   * for a guest, no limit while a member decides whether to go on without end-to-end encryption.
    */
   private watchLink(peerId: string, entry: PeerConnEntry): void {
     if (entry.answered || entry.connected) return;
     entry.answered = true;
-    entry.linkTimer ??= setTimeout(() => this.linkFailed(peerId, entry), LINK_LIMIT_MS);
+    if (entry.linkTimer) clearTimeout(entry.linkTimer);
+    entry.linkTimer = setTimeout(() => this.linkFailed(peerId, entry), LINK_LIMIT_MS);
   }
 
   /** Tells the server, which may move the call to its call server, and the other side; if nothing comes, gives up. */
   private linkFailed(peerId: string, entry: PeerConnEntry): void {
     if (this.disposed || entry.failed) return;
-    entry.reported = true;
     this.signalSocket()?.sendCallICEFailed(this.roomId, this.callId);
-    this.signalSocket()?.sendCallSignal(this.roomId, this.callId, peerId, 'link_failed', {});
+    if (entry.answered) {
+      entry.reported = true;
+      this.signalSocket()?.sendCallSignal(this.roomId, this.callId, peerId, 'link_failed', {});
+    }
     const giveUp = () => {
       if (this.disposed) return;
       if (this.migrating || this.heldRelay) { // it is moving, or waits for the user's answer
@@ -1217,7 +1306,7 @@ export class HybridCallController {
       }
       entry.linkTimer = null;
       entry.failed = true;
-      if (!entry.connected) this.signalSocket()?.sendCallLinkFailed(this.roomId, this.callId, peerId);
+      if (entry.answered && !entry.connected) this.signalSocket()?.sendCallLinkFailed(this.roomId, this.callId, peerId);
       this.checkLinks();
       this.emit();
     };
@@ -1229,7 +1318,12 @@ export class HybridCallController {
   private checkLinks(): void {
     const links = [...this.peerConns.values()];
     if (this.mode !== 'p2p_mesh' || links.length === 0 || this.heldGuests.size > 0 || links.some((l) => !l.failed)) return;
-    this.lost(links.some((l) => l.connected) ? CALL_LOST : CALL_BLOCKED);
+    this.lost(links.some((l) => l.connected) ? CALL_LOST : links.some((l) => l.answered) ? CALL_BLOCKED : CALL_NO_ANSWER);
+  }
+
+  /** Tells a guest that our user is being asked about them, so that the missing answer is no failure. */
+  private sayAsking(peerId: string): void {
+    this.signalSocket()?.sendCallSignal(this.roomId, this.callId, peerId, 'asking', {});
   }
 
   private ensurePeerConnection(peerId: string): PeerConnEntry | null {
@@ -1245,6 +1339,7 @@ export class HybridCallController {
     if (!framed && !this.mayDropE2EE()) {
       if (!this.heldGuests.has(peerId)) {
         this.heldGuests.add(peerId);
+        this.sayAsking(peerId);
         this.emit();
       }
       return null;
@@ -1383,12 +1478,14 @@ export class HybridCallController {
       }
     };
 
+    entry.linkTimer = setTimeout(() => this.linkFailed(peerId, entry), LINK_ANSWER_MS);
     return entry;
   }
 
   private async resendUnansweredOffers(peers: CallPeer[]): Promise<void> {
     for (const peer of peers) {
       const id = peerKey(peer);
+      if (this.heldGuests.has(id)) this.sayAsking(id); // the first time, their socket may not have been there
       const entry = !this.isSelfPeer(peer) && this.myPeerId < id && this.peersMeta.has(id) ? this.ensurePeerConnection(id) : null;
       if (entry) await this.renegotiatePeer(id, entry, true);
     }
@@ -1785,13 +1882,13 @@ export class HybridCallController {
     return 'e2ee';
   }
 
-  private sendMediaUpdate(): void {
-    this.signalSocket()?.sendCallMedia(this.roomId, this.callId, {
+  private sendMediaUpdate(): boolean {
+    return this.signalSocket()?.sendCallMedia(this.roomId, this.callId, {
       audio: this.audioEnabled,
-      video: this.videoEnabled,
-      screenShare: this.screenShareEnabled,
+      video: this.videoEnabled || (!!this.waiting && !this.waiting.screen),
+      screenShare: this.screenShareEnabled || !!this.waiting?.screen,
       protectIp: this.protectIp || this.protectIpPending,
-    });
+    }) ?? false;
   }
 
   private emit(): void {

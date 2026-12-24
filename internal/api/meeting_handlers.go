@@ -1094,9 +1094,13 @@ func (s *Server) handleGuestCallJoin(w http.ResponseWriter, r *http.Request) {
 		ScreenShare bool            `json:"screen_share"`
 		ProtectIP   bool            `json:"protect_ip"`
 		ECDHPubJWK  json.RawMessage `json:"ecdh_pub_jwk"`
+		DirectRules int             `json:"direct_rules"`
 	}
 	if r.Body != nil {
 		_ = json.NewDecoder(r.Body).Decode(&body)
+	}
+	if !s.knowsDirectRules(w, body.DirectRules) {
+		return
 	}
 	audio := true
 	if body.Audio != nil {
