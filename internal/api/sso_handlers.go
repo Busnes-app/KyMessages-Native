@@ -401,7 +401,7 @@ func (s *Server) handleKyIdentitySyncWebhook(w http.ResponseWriter, r *http.Requ
 		s.writeError(w, http.StatusForbidden, err.Error())
 		return
 	case errors.Is(err, store.ErrCommitUnknown):
-		log.Printf("[SSO] directory delivery: outcome of the write unknown (%s)", store.ErrorCode(err))
+		log.Printf("[SSO] directory delivery: outcome of the write unknown (%q)", store.ErrorCode(err))
 		s.writeError(w, http.StatusInternalServerError, "Directory update outcome unknown")
 		return
 	case err != nil:

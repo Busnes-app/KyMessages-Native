@@ -24,7 +24,7 @@ import (
 // its own: 503, so KyIdentity sends the same one again. why is logged: fixed text, since the cause
 // may name the person.
 func (s *Server) directoryUnavailable(w http.ResponseWriter, why string) {
-	log.Printf("directory delivery not applied: %s", why)
+	log.Printf("directory delivery not applied: %q", why)
 	w.Header().Set("Retry-After", "5")
 	s.writeError(w, http.StatusServiceUnavailable, "Directory temporarily unavailable")
 }
