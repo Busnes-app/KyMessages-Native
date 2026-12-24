@@ -102,7 +102,8 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   exact action, returning `ErrNotFound` when absent. Migration 13 indexes `(action,
   id)`; insertion order handles timestamp ties/backwards clocks without scanning
   unrelated activity. `PruneAudit` (`KY_AUDIT_RETENTION_DAYS`) never deletes the latest
-  `admin.backup_run`. Backup status reads this source, not a second
+  `admin.backup_run`; age and that row are part of choosing the batch, so rows with a wrong date
+  block no older ones (`TestPruneAudit`). Backup status reads this source, not a second
   shared last-result setting.
 - `CompletePasswordChange` atomically compares the old password, updates a flagged local account, clears the flag, deletes sessions/MFA challenges/device pairings and records `auth.password_changed`. Session/MFA/pairing issuance locks the same user row against the verified hash and, for an org-bound account, the `tenants` row while it is active, so a suspension either refuses the grant or sweeps it; MFA challenges persist the creation-time password hash, and consumption returns that snapshot to reject stale completions. Migration 4 discards preexisting challenges because their credential snapshot is unknown.
 - `ResetAdminPassword` reactivates a local administrator with the replacement flag set and shares the atomic grant purge and audit path with `CompletePasswordChange`; it also works for disabled accounts.
@@ -289,9 +290,7 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   (`ErrObjectCleanupPending`) or SFU cleanup (`ErrCallCleanupPending`) remains, then drops the
   retained charges, records every still-pending erasure of the org complete (audited
   `sso.user_erased`, once), deletes the erasure workflow rows (the `erased_subjects` fence stays)
-  and marks the org purged (audited `tenancy.org_purged`). An org's audit rows go with it:
-  `PurgeTenantRows` deletes those of its people (members, erased members, bots) and those that name
-  them, `MarkTenantPurged` those that name the org, before it writes its own (`TestOrgPurgeDeletesItsAuditRows`). `EraseUser` and `DeactivateForErasure`
+  and marks the org purged (audited `tenancy.org_purged`). `EraseUser` and `DeactivateForErasure`
   take the same lock and do nothing for a purged org, so a stale erasure cannot recreate state.
   Migration 83 (`hosted_erasure_state`) adds `tenants.purge_check_after` (`DuePurgeTenants(now)`,
   least recently deferred first; `DeferTenantPurge`), `tenants.purge_started_at`

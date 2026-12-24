@@ -217,7 +217,7 @@ archived under `docs/superpowers/`.
   overview metrics, user/session management, agent management, media/call policy, branding
   (product name, logo, accent), KyIdentity sync health, backup schedules/drills, and read-only
   audit logs. Audit records are kept 365 days in multi mode and without a limit in single mode
-  (`KY_AUDIT_RETENTION_DAYS`); a deleted organization's go with its data.
+  (`KY_AUDIT_RETENTION_DAYS`).
 
 ## Out of scope
 

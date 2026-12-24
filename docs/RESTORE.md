@@ -171,8 +171,11 @@ Multi mode runs several replicas on one PostgreSQL database. The capsule schedul
 
   once with the same environment. For every org at once it raises the number to the current time in
   milliseconds (or keeps a higher one), clears the mark and what was left of the old storage grant,
-  and audits `restore.storage_reports_resumed`. Then start the replicas: uploads resume with
-  KyIdentity's first answer. It is safe to repeat. No replica does this by itself, because one left
+  and audits `restore.storage_reports_resumed`. Then start the replicas: an org's uploads
+  resume once KyIdentity accepts a report. If KyIdentity holds a number above the database's clock
+  (that clock is behind, or was ahead before the restore), it refuses the first report once more, the
+  same log line returns, and the number it holds is now recorded. Stop every replica, run the command
+  again, which starts from that number, and start them. It is safe to repeat. No replica does this by itself, because one left
   running on an old database would then overwrite the current usage: keep such a replica stopped.
 
 ## Installer-managed console

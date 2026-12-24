@@ -24,7 +24,7 @@ import (
 type fakePool struct {
 	mu          sync.Mutex
 	headroom    int64
-	answer      string // "" (ok), "stale", "unknown_org", "wrong_seq", "omitted", "down", "refused", "proxy_page", "redirect", "garbled", "null", "no_results"
+	answer      string // "" (ok), "stale", "held" (stale up to staleSeq), "unknown_org", "wrong_seq", "omitted", "down", "refused", "proxy_page", "redirect", "garbled", "null", "no_results"
 	staleSeq    int64
 	staleOrg    string // with answer "", only this org's report answers stale
 	reports     []map[string]any
@@ -84,6 +84,12 @@ func (f *fakePool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		switch answer {
 		case "omitted":
+		case "held":
+			res := map[string]any{"org_id": rep["org_id"], "result": "ok", "seq": seq, "ceiling_bytes": used + f.headroom, "ttl_seconds": 900}
+			if seq <= f.staleSeq {
+				res["result"], res["seq"] = "stale", f.staleSeq
+			}
+			results = append(results, res)
 		case "stale":
 			results = append(results, map[string]any{"org_id": rep["org_id"], "result": "stale", "seq": f.staleSeq, "ceiling_bytes": used + f.headroom, "ttl_seconds": 900})
 		case "unknown_org":
@@ -362,6 +368,31 @@ func TestPoolReportsResumeAfterARestore(t *testing.T) {
 	}
 	if rec := e.upload(t, e.a, 10); rec.Code != http.StatusCreated {
 		t.Errorf("upload after the resume = %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// KyIdentity can hold a number above the database's clock. The first report after the command is then
+// refused once more, which records that number, and the command run again goes above it.
+func TestPoolReportsResumeAboveTheClock(t *testing.T) {
+	t.Parallel()
+	e := newPoolEnv(t)
+	ctx := context.Background()
+	e.pool.mu.Lock()
+	e.pool.answer, e.pool.staleSeq, e.pool.headroom = "held", time.Now().Add(time.Hour).UnixMilli(), 4096
+	e.pool.mu.Unlock()
+	for _, run := range []struct {
+		name string
+		want int
+	}{{"first", http.StatusServiceUnavailable}, {"second", http.StatusCreated}} {
+		if err := e.st.ResumePoolReports(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.a.RefreshPool(ctx, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if rec := e.upload(t, e.a, 10); rec.Code != run.want {
+			t.Fatalf("upload after the %s run = %d %s, want %d", run.name, rec.Code, rec.Body.String(), run.want)
+		}
 	}
 }
 

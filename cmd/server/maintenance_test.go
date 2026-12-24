@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -205,7 +206,7 @@ func TestIndexLoopRetriesUntilBuilt(t *testing.T) {
 	})
 }
 
-func TestSweepAudit(t *testing.T) {
+func TestAuditSweep(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(ctx, config.DatabaseConfig{Driver: "sqlite", DSN: filepath.Join(t.TempDir(), "t.db")})
 	if err != nil {
@@ -213,13 +214,33 @@ func TestSweepAudit(t *testing.T) {
 	}
 	defer st.Close()
 	now := time.Now().UTC()
-	if err := st.Audit().LogAudit(ctx, &store.AuditRecord{Action: "test.old", CreatedAt: now.AddDate(0, 0, -31)}); err != nil {
-		t.Fatal(err)
-	}
-	for _, c := range []struct{ days, left int }{{0, 1}, {32, 1}, {30, 0}} {
-		sweepAudit(ctx, st, c.days, now)
-		if _, n, err := st.Audit().ListAuditRecords(ctx, 0, 1, "test.old"); err != nil || n != c.left {
-			t.Fatalf("with %d days %d rows are left: %v, want %d", c.days, n, err, c.left)
+	add := func(n int) {
+		t.Helper()
+		for range n {
+			if err := st.Audit().LogAudit(ctx, &store.AuditRecord{Action: "test.old", CreatedAt: now.AddDate(0, 0, -31)}); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
+	left := func(want int, when string) {
+		t.Helper()
+		if _, n, err := st.Audit().ListAuditRecords(ctx, 0, 1, "test.old"); err != nil || n != want {
+			t.Fatalf("%s: %d rows are left: %v, want %d", when, n, err, want)
+		}
+	}
+	add(store.AuditPruneBatch + 1)
+	for _, days := range []int{0, 32} {
+		(&auditSweep{days: days}).run(ctx, st, now)
+		left(store.AuditPruneBatch+1, fmt.Sprint(days, " days"))
+	}
+	a := auditSweep{days: 30}
+	a.run(ctx, st, now)
+	left(1, "first run")
+	a.run(ctx, st, now.Add(time.Minute))
+	left(0, "a minute after a full batch")
+	add(1)
+	a.run(ctx, st, now.Add(time.Hour))
+	left(1, "within an hour of a batch that was not full")
+	a.run(ctx, st, now.Add(time.Hour+time.Minute))
+	left(0, "an hour after it")
 }

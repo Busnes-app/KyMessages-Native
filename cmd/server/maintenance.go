@@ -41,6 +41,7 @@ func leasedJobs(st store.Store) jobGate {
 // auditDays (0: never).
 func maintenanceLoop(ctx context.Context, st store.Store, gate jobGate, shared bool, auditDays int, keepIdleGuests func(context.Context) bool, done chan<- struct{}) {
 	defer close(done)
+	audit := auditSweep{days: auditDays}
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for {
@@ -52,7 +53,7 @@ func maintenanceLoop(ctx context.Context, st store.Store, gate jobGate, shared b
 				sweepPairings(ctx, st)
 				sweepSuiteReplay(ctx, st)
 				sweepE2EEMailbox(ctx, st)
-				sweepAudit(ctx, st, auditDays, time.Now())
+				audit.run(ctx, st, time.Now())
 				if shared {
 					sweepShared(ctx, st, keepIdleGuests != nil && keepIdleGuests(ctx))
 				}
@@ -85,14 +86,25 @@ func sweepSuiteReplay(ctx context.Context, st store.Store) {
 	}
 }
 
-func sweepAudit(ctx context.Context, st store.Store, days int, now time.Time) {
-	if days == 0 {
+// auditSweep deletes audit rows older than days (0: never), a batch per run. Once a batch is not
+// full (or failed) the next run is due only after an hour: it reads the whole table then.
+type auditSweep struct {
+	days int
+	next time.Time
+}
+
+func (a *auditSweep) run(ctx context.Context, st store.Store, now time.Time) {
+	if a.days == 0 || now.Before(a.next) {
 		return
 	}
 	run, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if _, err := st.Audit().PruneAudit(run, now.AddDate(0, 0, -days)); err != nil && ctx.Err() == nil {
+	n, err := st.Audit().PruneAudit(run, now.AddDate(0, 0, -a.days))
+	if err != nil && ctx.Err() == nil {
 		log.Printf("[AUDIT] sweep of old audit rows failed: %v", err)
+	}
+	if n < store.AuditPruneBatch {
+		a.next = now.Add(time.Hour)
 	}
 }
 

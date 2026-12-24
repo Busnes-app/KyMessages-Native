@@ -712,7 +712,7 @@ func runResumeStorageReports(args []string, out io.Writer) error {
 	if err := errors.Join(st.ResumePoolReports(ctx), st.Close()); err != nil {
 		return fmt.Errorf("resuming storage reports: %w", err)
 	}
-	fmt.Fprintln(out, "Storage reports resume for every organization once the replicas start; uploads wait for KyIdentity's first answer.")
+	fmt.Fprintln(out, "Storage reports resume for every organization once the replicas start; uploads wait until KyIdentity accepts one. If the log then still names this command, stop every replica and run it once more.")
 	return nil
 }
 

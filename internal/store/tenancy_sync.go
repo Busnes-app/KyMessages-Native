@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -319,17 +318,10 @@ func (c *chatStore) PurgeTenantRows(ctx context.Context, tenantID string) error 
 		return err
 	}
 	members := `SELECT id FROM users WHERE org_id = ?`
-	// Its people, erased ones and bots included, by what an audit row may name them.
-	people := `SELECT id FROM users WHERE org_id = ? UNION SELECT user_id FROM agents WHERE owner_user_id IN (` + members + `) UNION SELECT user_id FROM user_erasure_actors WHERE tenant_id = ?`
 	for _, s := range []struct {
 		q    string
 		args []any
 	}{
-		{`DELETE FROM audit_records WHERE user_id IN (` + people + `) OR resource IN (` + people + `
- UNION SELECT 'user:' || id FROM (` + people + `) p
- UNION SELECT subject FROM user_subjects WHERE org_id = ?
- UNION SELECT id FROM agents WHERE owner_user_id IN (` + members + `)
- UNION SELECT id FROM meetings WHERE tenant_id = ?)`, slices.Repeat([]any{tenantID}, 12)},
 		{`DELETE FROM attachments WHERE tenant_id = ?`, []any{tenantID}},
 		{`DELETE FROM message_reactions WHERE message_id IN (SELECT id FROM messages WHERE tenant_id = ?)`, []any{tenantID}},
 		{`DELETE FROM messages WHERE tenant_id = ?`, []any{tenantID}},
@@ -477,11 +469,6 @@ func (c *chatStore) MarkTenantPurged(ctx context.Context, tenantID string) error
 		completed = append(completed, id)
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return err
-	}
-	// Its people's rows went with them (PurgeTenantRows); these name the org itself. What stays is
-	// written below: that it was purged, and whose erasure that finished.
-	if _, err := tx.ExecContext(ctx, c.store.rebind(`DELETE FROM audit_records WHERE resource = ?`), "tenant:"+tenantID); err != nil {
 		return err
 	}
 	for _, id := range completed {
