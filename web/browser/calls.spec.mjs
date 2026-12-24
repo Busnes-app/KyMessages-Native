@@ -327,6 +327,7 @@ test.describe('end-to-end encrypted calls', () => {
       const sfu = process.env.KY_BROWSER_LIVEKIT_URL;
       if (!sfu && process.env.CI) throw new Error('CI runs this with a LiveKit server (KY_BROWSER_LIVEKIT_URL)');
       test.skip(!sfu, 'set KY_BROWSER_LIVEKIT_URL to a livekit-server with the fixture key (server.mjs)');
+      test.setTimeout(300_000); // three browsers
       const people = [];
       try {
         for (const name of ['admin', 'callee', 'third']) {
