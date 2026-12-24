@@ -92,7 +92,10 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   global event IDs remain spent across generations. Resets for a person without an account
   are recorded with a subject fence (`fenceMissingPerson`: `sso_subject_revocations`, under `lockSSOIdentity`) and create no
   user, and so are removals (`FenceDirectorySubject`); `DeleteDirectoryUser` leaves the same fence, since the account's own goes with its row. `CreateSSOUser` creates a first sign-in's account under the same lock and refuses a
-  fenced sign-in (`TestDirectoryEventAndFirstSignInWaitForEachOther`). Managed MFA resets share the
+  fenced sign-in (`TestDirectoryEventAndFirstSignInWaitForEachOther`, PostgreSQL) and one of an org that is not active
+  (`lockOpenOrg`, as `withGrant`; identity, then tenant). `idx_users_sso` is not unique: whatever creates an account for a
+  KyIdentity person does so after `lockMissingPerson` (`CreateDirectoryUser` too), and one that finds an account by then is
+  `ErrSubjectHasAccount` with nothing written. Managed MFA resets share the
   ledger and do not rewrite a profile or advance its revision. `ApplyInstallerDirectory` requires the narrowed org_id and
   compares it even on a duplicate before changing authority or accepting the event; with `paused` it sets
   `UserPaused` (`TestInstallerAppTurnedOffKeepsSession`). On both routes (`directoryStatus`) only an active person becomes

@@ -36,9 +36,12 @@ var (
 	ErrReplyNotFound     = errors.New("reply target is not a message in this room")
 	ErrAttachmentInvalid = errors.New("attachment not found, not owned by sender, or already attached")
 	// ErrAttachmentNotCommitted marks an upload failure before commit was attempted.
-	ErrAttachmentNotCommitted         = errors.New("attachment commit was not attempted")
-	ErrErasureOrgMismatch             = errors.New("erasure org mismatch")
-	ErrSubjectErased                  = errors.New("subject erased")
+	ErrAttachmentNotCommitted = errors.New("attachment commit was not attempted")
+	ErrErasureOrgMismatch     = errors.New("erasure org mismatch")
+	ErrSubjectErased          = errors.New("subject erased")
+	// ErrSubjectHasAccount: the person got their account after the caller looked for it. Nothing was
+	// written; look again.
+	ErrSubjectHasAccount              = errors.New("the person has an account by now")
 	ErrAttachmentUploadQuotaExceeded  = errors.New("organization upload quota exceeded")
 	ErrAttachmentTenantQuotaExceeded  = errors.New("workspace attachment storage quota exceeded")
 	ErrAttachmentPendingQuotaExceeded = errors.New("pending attachment quota exceeded")
@@ -410,8 +413,9 @@ const (
 // UserStore defines repository operations for accounts.
 type UserStore interface {
 	CreateUser(ctx context.Context, u *User) error
-	// CreateSSOUser creates the account of a first sign-in, or returns ErrNotFound when a logout or
-	// directory event has ended that sign-in meanwhile.
+	// CreateSSOUser creates the account of a first sign-in. It returns ErrNotFound when a logout or
+	// directory event has ended that sign-in meanwhile or the person's org is not active, and
+	// ErrSubjectHasAccount when the person has an account by now.
 	CreateSSOUser(ctx context.Context, u *User, signIn SSOSession) error
 	GetUserByID(ctx context.Context, id string) (*User, error)
 	GetLocalUserByUsername(ctx context.Context, username string) (*User, error)
@@ -431,6 +435,8 @@ type UserStore interface {
 	// ResetDirectoryMFA also takes a person without an account (u.ID empty): sign-ins from issuer
 	// that began before the reset then end without an account or session.
 	ResetDirectoryMFA(ctx context.Context, u *User, issuer string, ev DirectoryEvent) (bool, error)
+	// CreateDirectoryUser, FenceDirectorySubject and ResetDirectoryMFA without an account answer
+	// ErrSubjectHasAccount, with nothing written, when the person has one by now.
 	CreateDirectoryUser(ctx context.Context, u *User, ev DirectoryEvent) (bool, error)
 	// FenceDirectorySubject records an event that takes access from a person without an account. It
 	// creates none, and ends sign-ins as ResetDirectoryMFA does.

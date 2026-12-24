@@ -328,7 +328,7 @@ func TestDirectoryWebhookRefusesUsernameHeldByLocalAccount(t *testing.T) {
 		t.Fatal("a refused delivery was recorded as accepted")
 	}
 
-	// KyIdentity takes a 409 on user.created as delivered and never retries it. The operator
+	// KyIdentity does not repeat an event refused with 409. The operator
 	// renames the local account and presses Resync, which sends the user again as a new event;
 	// the refused create advanced no revision, so it applies.
 	local.Username = "kymessages-admin"

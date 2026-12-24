@@ -81,11 +81,10 @@ func recordSubjectFence(ctx context.Context, st *SQLStore, tx *sql.Tx, issuer, s
 	return err
 }
 
-// fenceMissingPerson leaves the fence a logout leaves for a person without an account: a sign-in
-// under way gets neither an account nor a session. Every sign-in holds the identity's lock for
-// both, so it either comes after the fence, or its account is there by now: that is an error, for
-// the repeat to find it.
-func fenceMissingPerson(ctx context.Context, st *SQLStore, tx *sql.Tx, issuer string, user *User) error {
+// lockMissingPerson takes the identity's lock for a person the caller found no account for, and is
+// ErrSubjectHasAccount if they have one by now. Every account of a person is created under this
+// lock, so there is never a second one.
+func lockMissingPerson(ctx context.Context, st *SQLStore, tx *sql.Tx, user *User) error {
 	if err := lockSSOIdentity(ctx, st, tx, user.SSOSubject, user.OrgID); err != nil {
 		return err
 	}
@@ -94,7 +93,17 @@ func fenceMissingPerson(ctx context.Context, st *SQLStore, tx *sql.Tx, issuer st
 		return err
 	}
 	if accounts != 0 {
-		return errors.New("the account was created during its directory event")
+		return ErrSubjectHasAccount
+	}
+	return nil
+}
+
+// fenceMissingPerson leaves the fence a logout leaves for a person without an account: a sign-in
+// under way gets neither an account nor a session. Every sign-in holds the identity's lock for
+// both, so it either comes after the fence, or its account is there by now (ErrSubjectHasAccount).
+func fenceMissingPerson(ctx context.Context, st *SQLStore, tx *sql.Tx, issuer string, user *User) error {
+	if err := lockMissingPerson(ctx, st, tx, user); err != nil {
+		return err
 	}
 	return recordSubjectFence(ctx, st, tx, issuer, user.SSOSubject, user.OrgID, "", time.Now().Unix())
 }

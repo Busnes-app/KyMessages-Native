@@ -200,7 +200,10 @@ func (u *userStore) CreateSSOUser(ctx context.Context, user *User, signIn SSOSes
 		return err
 	}
 	defer tx.Rollback()
-	if err := lockSSOIdentity(ctx, u.store, tx, user.SSOSubject, user.OrgID); err != nil {
+	if err := lockMissingPerson(ctx, u.store, tx, user); err != nil {
+		return err
+	}
+	if err := lockOpenOrg(ctx, u.store, tx, user.OrgID, false); err != nil {
 		return err
 	}
 	var fences int
@@ -629,7 +632,12 @@ func (u *userStore) ResetDirectoryMFA(ctx context.Context, user *User, issuer st
 }
 
 func (u *userStore) CreateDirectoryUser(ctx context.Context, user *User, ev DirectoryEvent) (bool, error) {
-	return u.directoryWrite(ctx, user, ev, func(tx *sql.Tx) error { return u.insertUser(ctx, tx, user) })
+	return u.directoryWrite(ctx, user, ev, func(tx *sql.Tx) error {
+		if err := lockMissingPerson(ctx, u.store, tx, user); err != nil {
+			return err
+		}
+		return u.insertUser(ctx, tx, user)
+	})
 }
 
 func (u *userStore) FenceDirectorySubject(ctx context.Context, user *User, issuer string, ev DirectoryEvent) (bool, error) {
@@ -897,29 +905,28 @@ func (s *SQLStore) withGrant(ctx context.Context, userID, expectedHash string, e
 	if n != 1 {
 		return ErrNotFound
 	}
-	// An org-bound account gets a grant only while its org is active, an export-only one while
-	// its org is open for export. Locking the org row orders this against a suspension: one that
-	// committed first refuses the grant, and one that waits for it then deletes it with the
-	// org's other grants.
-	if orgID != "" {
-		q, args := "UPDATE tenants SET id = id WHERE id = ? AND status = ? AND NOT EXISTS (SELECT 1 FROM tenant_pending_revocations p WHERE p.tenant_id = tenants.id) AND (NOT EXISTS (SELECT 1 FROM server_settings WHERE key = 'tenancy.mode' AND value = 'multi') OR "+directoryReadySQL+")", []any{orgID, TenantStatusActive}
-		if exportOnly {
-			q, args = "UPDATE tenants SET id = id WHERE id = ? AND "+exportOpenSQL, []any{orgID}
-		}
-		org, err := tx.ExecContext(ctx, s.rebind(q), args...)
-		if err != nil {
-			return err
-		}
-		if n, err := org.RowsAffected(); err != nil {
-			return err
-		} else if n != 1 {
-			return ErrNotFound
-		}
+	if err := lockOpenOrg(ctx, s, tx, orgID, exportOnly); err != nil {
+		return err
 	}
 	if err := apply(tx); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// lockOpenOrg: an org-bound person gets an account at sign-in or a grant only while their org is
+// active, an export-only grant while it is open for export; otherwise ErrNotFound. Locking the org
+// row orders this against a suspension: one that committed first refuses, and one that waits for it
+// then ends it with everything else of the org.
+func lockOpenOrg(ctx context.Context, s *SQLStore, tx *sql.Tx, orgID string, exportOnly bool) error {
+	if orgID == "" {
+		return nil
+	}
+	q, args := "UPDATE tenants SET id = id WHERE id = ? AND status = ? AND NOT EXISTS (SELECT 1 FROM tenant_pending_revocations p WHERE p.tenant_id = tenants.id) AND (NOT EXISTS (SELECT 1 FROM server_settings WHERE key = 'tenancy.mode' AND value = 'multi') OR "+directoryReadySQL+")", []any{orgID, TenantStatusActive}
+	if exportOnly {
+		q, args = "UPDATE tenants SET id = id WHERE id = ? AND "+exportOpenSQL, []any{orgID}
+	}
+	return oneRow(tx.ExecContext(ctx, s.rebind(q), args...))
 }
 
 func (s *sessionStore) CreateSession(ctx context.Context, sess *Session, expectedPasswordHash string) error {
