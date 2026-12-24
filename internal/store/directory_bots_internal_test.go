@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -294,6 +295,107 @@ func TestTakingAccessLocksTheSignInFirst(t *testing.T) {
 				}
 			} else if err != nil {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// A logout and every such change lock the fences (sso_generation) before a call of the person, so two people of
+// one call never wait for each other in a circle.
+func TestTakingAccessLocksTheFencesBeforeACall(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for _, name := range []string{"MFA reset", "deletion", "installer, MFA reset"} {
+		c := takeAccess[name]
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := openRevokeTestStore(t)
+			if s.driver != "postgres" {
+				t.Skip("row locks need PostgreSQL")
+			}
+			u := accessOwner(t, s, c.provider, c.managed)
+			for _, q := range []string{
+				`INSERT INTO rooms(id,tenant_id,kind,name,created_by,created_at) VALUES ('room','default','channel','room','` + u.ID + `',1)`,
+				`INSERT INTO call_sessions(id,tenant_id,room_id,mode,epoch,livekit_room,started_by,started_at) VALUES ('call','default','room','sfu_livekit',1,'ky_call_e1','` + u.ID + `',1)`,
+				`INSERT INTO call_seats(room_id,tenant_id,user_id,peer_id,call_id,livekit_room) VALUES ('room','default','` + u.ID + `','peer','call','ky_call_e1')`,
+			} {
+				if _, err := s.db.ExecContext(ctx, q); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tx, err := s.db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			if _, err := nextSSOGeneration(ctx, tx); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- c.take(s, u) }()
+			waits(t, "the change", done)
+			if _, err := tx.ExecContext(ctx, `UPDATE call_sessions SET epoch = epoch WHERE id = 'call'`); err != nil {
+				t.Fatalf("the other person's logout, on their call: %v", err)
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; c.managed && ErrorCode(err) == "40001" {
+				err = c.take(s, u) // serializable: refused with nothing written (503), and sent again
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			var epoch int
+			if err := s.db.QueryRowContext(ctx, `SELECT epoch FROM call_sessions WHERE id = 'call'`).Scan(&epoch); err != nil || epoch != 2 {
+				t.Fatalf("the call's epoch = %d, %v, want 2: the person was in it", epoch, err)
+			}
+		})
+	}
+}
+
+// A creation waits for the deletion of its org and then creates nobody: the purge would never come back
+// for them. The event is spent. A suspended org's people are still created.
+func TestCreationInADeletedOrgCreatesNobody(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for _, status := range []string{TenantStatusDeleted, TenantStatusSuspended} {
+		t.Run(status, func(t *testing.T) {
+			t.Parallel()
+			s := openRevokeTestStore(t)
+			org := uuid.NewString()
+			if _, err := s.Chat().EnsureTenant(ctx, org); err != nil {
+				t.Fatal(err)
+			}
+			tx, err := s.db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE tenants SET status = ? WHERE id = ?`), status, org); err != nil {
+				t.Fatal(err)
+			}
+			u := &User{ID: "usr_late", Username: "late", Role: "user", Status: "active", SSOProvider: "kyidentity", SSOSubject: "late-sub", OrgID: org}
+			done := make(chan error, 1)
+			go func() {
+				created, err := s.Users().CreateDirectoryUser(ctx, u, DirectoryEvent{ID: "event", Revision: 1})
+				if err == nil && created != (status != TenantStatusDeleted) {
+					err = fmt.Errorf("created: %v", created)
+				}
+				done <- err
+			}()
+			waits(t, "the creation", done)
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			var accounts int
+			if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE sso_subject = 'late-sub'`).Scan(&accounts); err != nil || (accounts == 0) != (status == TenantStatusDeleted) {
+				t.Fatalf("%d accounts in an org that is %s, %v", accounts, status, err)
 			}
 		})
 	}
