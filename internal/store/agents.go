@@ -109,12 +109,17 @@ func (s *agentStore) tokenSignIn(ctx context.Context, tx *sql.Tx, owner ssoIdent
 		return 0, err
 	}
 	if byOwner {
-		var live int
-		now := s.store.now().UTC()
-		if err := tx.QueryRowContext(ctx, s.store.rebind(`SELECT COUNT(*) FROM sessions WHERE token_hash = ? AND user_id = ? AND expires_at > ? AND (hard_expires_at IS NULL OR hard_expires_at > ?)`), by.SessionHash, by.UserID, now, now).Scan(&live); err != nil {
+		var expires time.Time
+		var hard sql.NullTime
+		err := tx.QueryRowContext(ctx, s.store.rebind(`SELECT expires_at, hard_expires_at FROM sessions WHERE token_hash = ? AND user_id = ?`), by.SessionHash, by.UserID).Scan(&expires, &hard)
+		if errorsIs(err, sql.ErrNoRows) {
+			return 0, ErrAgentTokenEnded
+		}
+		if err != nil {
 			return 0, err
 		}
-		if live == 0 {
+		// Compared here: SQLite compares stored times as text, whatever their zone.
+		if now := s.store.now(); !now.Before(expires) || hard.Valid && !now.Before(hard.Time) {
 			return 0, ErrAgentTokenEnded
 		}
 	}
