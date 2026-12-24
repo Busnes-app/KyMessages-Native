@@ -528,7 +528,7 @@ func (k *KyIdentityClient) auditSync(ctx context.Context, action, orgID, details
 	if orgID != "" {
 		resource = "tenant:" + orgID
 	}
-	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	actx, cancel := aside(ctx)
 	defer cancel()
 	if err := k.store.Audit().LogAudit(actx, &store.AuditRecord{UserID: "system", Action: action, Resource: resource, Details: details}); err != nil {
 		log.Printf("[AUDIT] %s not recorded: %v", action, err)

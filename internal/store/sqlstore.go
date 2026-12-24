@@ -493,7 +493,7 @@ WHERE directory_sync_state.revision < excluded.revision OR excluded.revision = -
 	}
 	if rows, err := res.RowsAffected(); err != nil || rows == 0 {
 		// Superseded: keep only the event ID, so this event stays spent.
-		return false, errors.Join(err, tx.Commit())
+		return false, errors.Join(err, commitKnown(ctx, tx))
 	}
 	if err := write(tx); err != nil {
 		// A delayed directory delivery cannot recreate an erased subject. Roll back its
@@ -503,7 +503,7 @@ WHERE directory_sync_state.revision < excluded.revision OR excluded.revision = -
 		}
 		return false, err
 	}
-	return true, tx.Commit()
+	return true, commitKnown(ctx, tx)
 }
 
 // ApplyDirectoryProfile applies a directory profile event. When it changes the stored role or
@@ -588,12 +588,12 @@ func (u *userStore) ResetDirectoryMFA(ctx context.Context, user *User, ev Direct
 	}
 	if !fresh || user.ID == "" {
 		// A known deletion is terminal for this delivery; acknowledge without recreation.
-		return false, tx.Commit()
+		return false, commitKnown(ctx, tx)
 	}
 	if err := revokeSSOGrants(ctx, u.store, tx, user.ID); err != nil {
 		return false, err
 	}
-	return true, tx.Commit()
+	return true, commitKnown(ctx, tx)
 }
 
 func (u *userStore) CreateDirectoryUser(ctx context.Context, user *User, ev DirectoryEvent) (bool, error) {

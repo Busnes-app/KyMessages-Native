@@ -19,6 +19,7 @@ type statementFaults struct {
 	mu            sync.Mutex
 	armed         bool
 	count, failAt int
+	inCommit      bool // the statement that failed was a commit
 }
 
 var faults = &statementFaults{}
@@ -27,7 +28,7 @@ var faults = &statementFaults{}
 func (f *statementFaults) arm(n int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.armed, f.count, f.failAt = true, 0, n
+	f.armed, f.count, f.failAt, f.inCommit = true, 0, n, false
 }
 
 // disarm stops counting and returns how many statements ran since arm.
@@ -173,6 +174,9 @@ type faultTx struct{ driver.Tx }
 
 func (t faultTx) Commit() error {
 	if err := faults.hit(); err != nil {
+		faults.mu.Lock()
+		faults.inCommit = true
+		faults.mu.Unlock()
 		_ = t.Tx.Rollback()
 		return err
 	}

@@ -4,7 +4,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"strings"
@@ -368,6 +367,8 @@ func (s *Server) handleKyIdentitySyncWebhook(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	r, cancel := directoryTime(w, r)
+	defer cancel()
 	if _, err := s.store.Settings().GetSetting(r.Context(), store.InstallerConfigKey); err == nil {
 		s.handleInstallerDirectory(w, r)
 		return
@@ -375,12 +376,14 @@ func (s *Server) handleKyIdentitySyncWebhook(w http.ResponseWriter, r *http.Requ
 		s.directoryUnavailable(w, "setup unreadable")
 		return
 	}
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		s.writeError(w, http.StatusBadRequest, "Failed to read request body")
+	body, ok := s.directoryBody(w, r, 1<<20)
+	if !ok {
 		return
 	}
 
+	// 503 says that nothing is under way any more, so KyIdentity sends the event again and goes on. A
+	// 500 makes it hold back everything about the person until an operator looks: only for a write
+	// whose outcome the database did not tell.
 	switch err := s.kyidentity.HandleSyncWebhook(r.Context(), syncauth.FromRequest(r), body); {
 	case errors.Is(err, sso.ErrSyncUnauthorized):
 		// The reason is derived from request headers; keep it on one log line.
@@ -397,8 +400,16 @@ func (s *Server) handleKyIdentitySyncWebhook(w http.ResponseWriter, r *http.Requ
 	case errors.Is(err, sso.ErrSyncStaffOrgProtected):
 		s.writeError(w, http.StatusForbidden, err.Error())
 		return
+	case errors.Is(err, store.ErrCommitUnknown):
+		log.Printf("[SSO] directory delivery: outcome of the write unknown (%s)", store.ErrorCode(err))
+		s.writeError(w, http.StatusInternalServerError, "Directory update outcome unknown")
+		return
 	case err != nil:
-		s.writeError(w, http.StatusInternalServerError, "Directory update failed")
+		why := "database error " + store.ErrorCode(err)
+		if r.Context().Err() != nil {
+			why = "out of time"
+		}
+		s.directoryUnavailable(w, why)
 		return
 	}
 

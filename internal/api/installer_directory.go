@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/Busnes-app/ky-primitives/applysetup"
 	"github.com/Busnes-app/ky-primitives/syncauth"
@@ -22,15 +24,42 @@ import (
 // its own: 503, so KyIdentity sends the same one again. why is logged: fixed text, since the cause
 // may name the person.
 func (s *Server) directoryUnavailable(w http.ResponseWriter, why string) {
-	log.Printf("installer directory delivery not applied: %s", why)
+	log.Printf("directory delivery not applied: %s", why)
 	w.Header().Set("Retry-After", "5")
 	s.writeError(w, http.StatusServiceUnavailable, "Directory temporarily unavailable")
 }
 
+// directoryAnswerTime is how long a directory delivery may take. KyIdentity waits 5 seconds, and
+// takes no answer as a write that may still come: it then holds back everything about the person.
+const directoryAnswerTime = 4 * time.Second
+
+// directoryTime limits r, its body included, to directoryAnswerTime.
+func directoryTime(w http.ResponseWriter, r *http.Request) (*http.Request, context.CancelFunc) {
+	end := time.Now().Add(directoryAnswerTime)
+	_ = http.NewResponseController(w).SetReadDeadline(end) // a test's recorder has none
+	ctx, cancel := context.WithDeadline(r.Context(), end)
+	return r.WithContext(ctx), cancel
+}
+
+// directoryBody reads a delivery of at most limit bytes, or answers. A body that did not arrive is
+// 503: a 400 is final for KyIdentity.
+func (s *Server) directoryBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, bool) {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	var tooLarge *http.MaxBytesError
+	switch {
+	case errors.As(err, &tooLarge):
+		s.writeError(w, http.StatusBadRequest, "Directory body too large")
+	case err != nil:
+		s.directoryUnavailable(w, "body not received")
+	}
+	return raw, err == nil
+}
+
 func (s *Server) handleInstallerDirectory(w http.ResponseWriter, r *http.Request) {
-	raw, err := io.ReadAll(io.LimitReader(r.Body, (64<<10)+1))
-	if err != nil || len(raw) > 64<<10 {
-		s.writeError(w, 400, "Invalid directory body")
+	r, cancel := directoryTime(w, r)
+	defer cancel()
+	raw, ok := s.directoryBody(w, r, 64<<10)
+	if !ok {
 		return
 	}
 	if !s.config.SSO.Enabled || s.config.SSO.KyIdentityIssuer == "" || s.config.InstallerSSO == nil {
@@ -93,12 +122,14 @@ func (s *Server) handleInstallerDirectory(w http.ResponseWriter, r *http.Request
 	}
 	var told error
 	if ended != "" && paused {
-		told = s.pauseUser(r.Context(), ended)
+		told = sso.Within(r.Context(), func() error { return s.pauseUser(r.Context(), ended) })
 	} else if ended != "" {
-		if s.chatHub != nil {
-			_ = s.chatHub.RevokeUser(r.Context(), ended)
-		}
-		s.revokeAgentsForOwner(r.Context(), ended)
+		_ = sso.Within(r.Context(), func() error {
+			if s.chatHub != nil {
+				_ = s.chatHub.RevokeUser(r.Context(), ended)
+			}
+			return s.revokeAgentsForOwner(r.Context(), ended)
+		})
 	}
 	if s.directoryChanged != nil {
 		s.directoryChanged()
