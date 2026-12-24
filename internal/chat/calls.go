@@ -1253,13 +1253,15 @@ func (m *CallManager) HandleDisconnect(userID string, remainingConns int) {
 	}
 }
 
+// callSignalKinds are what one side of a direct link sends the other through the server. link_failed
+// says that the sender's side of the link failed, so that its leave is not taken for a hang-up.
+var callSignalKinds = map[string]bool{"offer": true, "answer": true, "ice": true, "e2ee_key": true, "link_failed": true}
+
 func (m *CallManager) handleSignal(ctx context.Context, userID string, frame ClientFrame) {
 	if frame.RoomID == "" || frame.ToPeerID == "" || len(frame.Data) == 0 {
 		return
 	}
-	switch frame.Kind {
-	case "offer", "answer", "ice", "e2ee_key":
-	default:
+	if !callSignalKinds[frame.Kind] {
 		return
 	}
 

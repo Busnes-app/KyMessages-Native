@@ -828,7 +828,7 @@ export class ChatSocket {
     roomId: string,
     callId: string,
     toPeerId: string,
-    kind: 'offer' | 'answer' | 'ice' | 'e2ee_key',
+    kind: 'offer' | 'answer' | 'ice' | 'e2ee_key' | 'link_failed',
     data: unknown,
   ): void {
     this.sendRaw({

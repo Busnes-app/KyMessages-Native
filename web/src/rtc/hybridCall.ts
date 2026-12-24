@@ -88,8 +88,10 @@ interface PeerConnEntry {
   guarded: boolean;
   /** It has worked at least once. */
   connected: boolean;
-  /** When both sides knew each other's description, so connecting began. */
-  since: number | null;
+  /** Both sides know each other's description, so connecting began. */
+  answered: boolean;
+  /** Our side or the other's said that this link failed. */
+  reported: boolean;
   /** Runs while it connects, then while the call server may still take over. */
   linkTimer: ReturnType<typeof setTimeout> | null;
   failed: boolean;
@@ -129,8 +131,6 @@ export const CALL_LOST = 'The connection to the call was lost, so the call ended
 export const LINK_LIMIT_MS = 15_000;
 /** After that report: time for the server to move the call to its call server, if it has one. */
 export const LINK_GRACE_MS = 5_000;
-/** A link that works is up long before this. The other side gives up after LINK_GRACE_MS at the earliest. */
-const LINK_USUAL_MS = 4_000;
 /** What a direct call shows of its people to each other: to a guest, to a member before their first call, and to a member with guests in the call. */
 export const ADDRESS_NOTE = {
   guest: 'In a direct call, the other people in the meeting can see your internet address (IP address), and you can see theirs.',
@@ -138,6 +138,8 @@ export const ADDRESS_NOTE = {
   guests: 'Guests take part in this call. In a direct call, guests and members can see each other\'s internet address (IP address).',
 };
 export const CALL_BLOCKED = 'The call could not connect. The network of one of you blocks direct calls. Try mobile data or another network, or write a message.';
+
+export const OTHER_LEFT = 'The other person left before the call was connected.';
 
 export const videoFullText = (max: number) => `Video works with up to ${max} people. Continue with voice, or make the group smaller.`;
 
@@ -585,6 +587,11 @@ export class HybridCallController {
       return;
     }
     if (this.mode !== 'p2p_mesh') return;
+    if (sig.kind === 'link_failed') {
+      const link = this.peerConns.get(sig.from);
+      if (link) link.reported = true;
+      return;
+    }
 
     const entry = this.ensurePeerConnection(sig.from);
     if (!entry) return;
@@ -1164,19 +1171,26 @@ export class HybridCallController {
         void this.renegotiatePeer(pid, entry);
       }
     }
-    let blocked = false;
+    const gone: PeerConnEntry[] = [];
     for (const [pid, entry] of this.peerConns) {
       if (!activeIds.has(pid)) {
-        // The other side gave up on this link first: it leaves with the same reason.
-        blocked ||= !entry.connected && entry.since !== null && Date.now() - entry.since >= LINK_USUAL_MS;
+        gone.push(entry);
         this.closePeerEntry(pid, entry);
       }
     }
     for (const pid of this.heldGuests) {
       if (!activeIds.has(pid) || !this.peersMeta.get(pid)?.is_guest) this.heldGuests.delete(pid);
     }
-    if (blocked && activeIds.size === 0) this.lost(CALL_BLOCKED);
-    else this.checkLinks();
+    if (activeIds.size > 0) {
+      if (this.notice === OTHER_LEFT) this.notice = '';
+    } else if (gone.length > 0 && gone.every((l) => !l.connected)) {
+      if (gone.some((l) => l.reported)) { // the other side gave up on this link first
+        this.lost(CALL_BLOCKED);
+        return;
+      }
+      this.notice = OTHER_LEFT;
+    }
+    this.checkLinks();
   }
 
   /**
@@ -1184,15 +1198,17 @@ export class HybridCallController {
    * then the other person may still be deciding whether to go on without end-to-end encryption.
    */
   private watchLink(peerId: string, entry: PeerConnEntry): void {
-    if (entry.since !== null || entry.connected) return;
-    entry.since = Date.now();
+    if (entry.answered || entry.connected) return;
+    entry.answered = true;
     entry.linkTimer ??= setTimeout(() => this.linkFailed(peerId, entry), LINK_LIMIT_MS);
   }
 
-  /** Tells the server, which may move the call to its call server; if nothing comes, gives up. */
+  /** Tells the server, which may move the call to its call server, and the other side; if nothing comes, gives up. */
   private linkFailed(peerId: string, entry: PeerConnEntry): void {
     if (this.disposed || entry.failed) return;
+    entry.reported = true;
     this.signalSocket()?.sendCallICEFailed(this.roomId, this.callId);
+    this.signalSocket()?.sendCallSignal(this.roomId, this.callId, peerId, 'link_failed', {});
     const giveUp = () => {
       if (this.disposed) return;
       if (this.migrating || this.heldRelay) { // it is moving, or waits for the user's answer
@@ -1255,7 +1271,8 @@ export class HybridCallController {
       framed,
       guarded: false,
       connected: false,
-      since: null,
+      answered: false,
+      reported: false,
       linkTimer: null,
       failed: false,
     };

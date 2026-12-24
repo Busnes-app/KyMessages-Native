@@ -826,12 +826,7 @@ func (m *CallManager) handleOwnedFrame(ctx context.Context, user string, frame C
 	}
 	switch frame.Type {
 	case ClientFrameCallSignal:
-		switch frame.Kind {
-		case "offer", "answer", "ice", "e2ee_key":
-		default:
-			return
-		}
-		if len(frame.Data) == 0 {
+		if !callSignalKinds[frame.Kind] || len(frame.Data) == 0 {
 			return
 		}
 		m.mu.Lock()
