@@ -65,7 +65,7 @@ type Store interface {
 	ApplyInstaller(context.Context, applysetup.Common, bool) (applysetup.Report, error)
 	InstallerIdentity(context.Context, string, string) (bool, bool, error)
 	InstallerUserAllowed(context.Context, *User) (bool, error)
-	ApplyInstallerDirectory(ctx context.Context, issuer, subject, event, version, digest string, active, paused, administrator bool, orgID string) (string, error)
+	ApplyInstallerDirectory(ctx context.Context, issuer, subject, event, version, digest string, active, paused, administrator bool, orgID string) (userID string, again bool, err error)
 
 	Users() UserStore
 	Sessions() SessionStore
@@ -410,6 +410,9 @@ const (
 // UserStore defines repository operations for accounts.
 type UserStore interface {
 	CreateUser(ctx context.Context, u *User) error
+	// CreateSSOUser creates the account of a first sign-in, or returns ErrNotFound when a logout or
+	// directory event has ended that sign-in meanwhile.
+	CreateSSOUser(ctx context.Context, u *User, signIn SSOSession) error
 	GetUserByID(ctx context.Context, id string) (*User, error)
 	GetLocalUserByUsername(ctx context.Context, username string) (*User, error)
 	GetUserByEmail(ctx context.Context, email string) (*User, error)
@@ -426,9 +429,12 @@ type UserStore interface {
 	// post-restore resend), atomically with its write, and reports whether it applied.
 	ApplyDirectoryProfile(ctx context.Context, u *User, ev DirectoryEvent) (applied, revoked bool, err error)
 	// ResetDirectoryMFA also takes a person without an account (u.ID empty): sign-ins from issuer
-	// that began before the reset then end without a session.
+	// that began before the reset then end without an account or session.
 	ResetDirectoryMFA(ctx context.Context, u *User, issuer string, ev DirectoryEvent) (bool, error)
 	CreateDirectoryUser(ctx context.Context, u *User, ev DirectoryEvent) (bool, error)
+	// FenceDirectorySubject records an event that takes access from a person without an account. It
+	// creates none, and ends sign-ins as ResetDirectoryMFA does.
+	FenceDirectorySubject(ctx context.Context, u *User, issuer string, ev DirectoryEvent) (bool, error)
 	DeleteDirectoryUser(ctx context.Context, u *User, ev DirectoryEvent) (bool, error)
 	// DirectoryStatuses maps each subject of provider to its user's status, or to "deleted"
 	// when the directory deleted it (an order row with no user). Of several rows for one

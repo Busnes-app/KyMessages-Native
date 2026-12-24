@@ -548,8 +548,8 @@ func (s *Server) handleAgentSkill(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(data)
 }
 
-// revokeAgentsForOwner immediately revokes all active bots owned by ownerUserID and closes
-// their live WebSockets. Called whenever an owner is disabled or deleted via SSO/SCIM/directory.
+// revokeAgentsForOwner immediately revokes all active bots owned by ownerUserID and closes the
+// live WebSockets of all their bots. Called whenever an owner is disabled or deleted via SSO/SCIM/directory.
 func (s *Server) revokeAgentsForOwner(ctx context.Context, ownerUserID string) error {
 	if s.store == nil || ownerUserID == "" {
 		return nil
@@ -561,6 +561,8 @@ func (s *Server) revokeAgentsForOwner(ctx context.Context, ownerUserID string) e
 	var failed []error
 	for _, a := range agents {
 		if a.TokenState != store.AgentTokenActive {
+			// Ended with the owner's access (store.revokeOwnerAgents), or before: only sockets are left.
+			failed = append(failed, s.chatHub.RevokeUser(ctx, a.UserID))
 			continue
 		}
 		outcome := "revoked"
@@ -623,6 +625,13 @@ func (s *Server) disconnectEndedBots(ctx context.Context, ownerUserID string) er
 		}
 	}
 	return errors.Join(failed...)
+}
+
+// checkUser closes what live connections of a person and their bots are left without a valid session
+// or token, on every replica. A directory delivery that comes again uses it: the first one may have
+// run out of time before it told them, and the person may have signed in since.
+func (s *Server) checkUser(ctx context.Context, userID string) error {
+	return errors.Join(s.chatHub.CheckUser(ctx, userID), s.disconnectEndedBots(ctx, userID))
 }
 
 // pauseAgentsForOwner closes the sockets of the owner's bots. The tokens stay, refused until the

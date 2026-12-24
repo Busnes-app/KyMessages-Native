@@ -82,6 +82,7 @@ type Server struct {
 	logoutKeysEvery  time.Duration  // logoutKeysInterval, set by tests
 	directoryChanged func()
 	pauseLive        func(ctx context.Context, userID string) error // pauseUser without its check
+	revokeLive       func(ctx context.Context, userID string) error // ends a person's calls, sockets and bots after their grants
 	scim             *scim.Server
 	chatHub          *chat.Hub
 	calls            *chat.CallManager
@@ -434,16 +435,24 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 	}
 
 	// Every step runs; any failure is returned so a pending org revocation stays pending (DB-M6).
-	revokeUser := func(ctx context.Context, userID string) error {
+	s.revokeLive = func(ctx context.Context, userID string) error {
 		// A revocation is a removal: in single mode the current LiveKit room of every active call
 		// in the user's rooms is retired (RemoveUser). A failed retirement is retried, the user
 		// stays blocked from those calls meanwhile, and it is returned, so the caller does not
 		// report success.
-		return errors.Join(callMgr.RemoveUser(ctx, userID), chatHub.RevokeUser(ctx, userID), s.revokeAgentsForOwner(ctx, userID))
+		calls := callMgr.RemoveUser(ctx, userID)
+		if ctx.Err() != nil {
+			// Too late to close every socket of the person: they may have signed in again since a
+			// delivery was answered. Its repeat and the socket sweep check each session.
+			return errors.Join(calls, ctx.Err())
+		}
+		return errors.Join(calls, chatHub.RevokeUser(ctx, userID), s.revokeAgentsForOwner(ctx, userID))
 	}
+	revokeUser := func(ctx context.Context, userID string) error { return s.revokeLive(ctx, userID) }
 	s.logoutVerifies = make(chan struct{}, logoutVerifySlots)
 	s.logoutKeysEvery = logoutKeysInterval
 	kyidentity.OnUserRevoked(revokeUser)
+	kyidentity.OnUserCheck(s.checkUser)
 	kyidentity.OnUserPaused(func(ctx context.Context, userID string) error {
 		return errors.Join(callMgr.RemoveUser(ctx, userID), chatHub.PauseUser(ctx, userID), s.revokeAgentsForOwner(ctx, userID))
 	})

@@ -14,6 +14,9 @@ func (s *sessionStore) SSOGeneration(ctx context.Context) (int64, error) {
 	return generation, err
 }
 
+// subjectFenced holds for a sign-in (sid, sid, issued at, generation) that a subject fence r ends.
+const subjectFenced = `((r.sid <> '' AND (r.sid = ? OR ? = '')) OR (r.sid = '' AND (r.issued_before >= ? OR r.generation > ?)))`
+
 // Every issuance holds the user row through its fence check and commit. Logout takes the
 // same row, so either the new grant is swept or it observes the committed revocation.
 func checkSSOFence(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string, binding SSOSession) error {
@@ -29,7 +32,7 @@ func checkSSOFence(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string,
 	}
 	err = tx.QueryRowContext(ctx, st.rebind(`SELECT COUNT(*) FROM sso_subject_revocations r JOIN users u ON u.id = ?
         WHERE u.sso_provider = 'kyidentity' AND r.subject = u.sso_subject AND r.org_id = u.org_id AND (r.issuer = ? OR ? = '')
-        AND ((r.sid <> '' AND (r.sid = ? OR ? = '')) OR (r.sid = '' AND (r.issued_before >= ? OR r.generation > ?)))`),
+        AND `+subjectFenced),
 		userID, binding.Issuer, binding.Issuer, binding.SID, binding.SID, binding.IssuedAt, binding.Generation).Scan(&count)
 	if err == nil && count > 0 {
 		return ErrNotFound
@@ -78,6 +81,24 @@ func recordSubjectFence(ctx context.Context, st *SQLStore, tx *sql.Tx, issuer, s
 	return err
 }
 
+// fenceMissingPerson leaves the fence a logout leaves for a person without an account: a sign-in
+// under way gets neither an account nor a session. Every sign-in holds the identity's lock for
+// both, so it either comes after the fence, or its account is there by now: that is an error, for
+// the repeat to find it.
+func fenceMissingPerson(ctx context.Context, st *SQLStore, tx *sql.Tx, issuer string, user *User) error {
+	if err := lockSSOIdentity(ctx, st, tx, user.SSOSubject, user.OrgID); err != nil {
+		return err
+	}
+	var accounts int
+	if err := tx.QueryRowContext(ctx, st.rebind(`SELECT COUNT(*) FROM users WHERE sso_provider = ? AND sso_subject = ?`), user.SSOProvider, user.SSOSubject).Scan(&accounts); err != nil {
+		return err
+	}
+	if accounts != 0 {
+		return errors.New("the account was created during its directory event")
+	}
+	return recordSubjectFence(ctx, st, tx, issuer, user.SSOSubject, user.OrgID, "", time.Now().Unix())
+}
+
 // Reset revisions have their own replay set; profile revisions cannot supersede them.
 func recordMFAReset(ctx context.Context, st *SQLStore, tx *sql.Tx, provider, subject, key string) (bool, error) {
 	// Serialize reset admission with a restore resend's generation change. SQLite's
@@ -98,12 +119,16 @@ func recordMFAReset(ctx context.Context, st *SQLStore, tx *sql.Tx, provider, sub
 	return n == 1, err
 }
 
-// revokeSSOGrants runs inside the directory revision transaction, including its fence.
+// revokeSSOGrants runs inside the directory revision transaction, including its fence and the
+// person's bot tokens (revokeOwnerAgents, whose lock the caller holds).
 func revokeSSOGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string) error {
 	if _, err := tx.ExecContext(ctx, st.rebind("UPDATE users SET password_hash = ? WHERE id = ?"), "revoked:"+rand.Text(), userID); err != nil {
 		return err
 	}
 	if err := recordSSOFence(ctx, st, tx, userID, "", time.Now().Unix()); err != nil {
+		return err
+	}
+	if err := revokeOwnerAgents(ctx, st, tx, userID); err != nil {
 		return err
 	}
 	return deleteGrants(ctx, st, tx, userID)

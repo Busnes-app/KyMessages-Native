@@ -291,7 +291,11 @@ func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request
 		if s.config.Tenancy.IsMultiTenant() {
 			user.OrgID = orgID
 		}
-		err = s.store.Users().CreateUser(r.Context(), user)
+		err = s.store.Users().CreateSSOUser(r.Context(), user, store.SSOSession{Issuer: claims.Issuer, SID: claims.SessionID, IssuedAt: claims.IssuedAt, Generation: generation})
+		if errors.Is(err, store.ErrNotFound) {
+			fail(http.StatusUnauthorized, "Suite sign-in failed; try again")
+			return
+		}
 		if errors.Is(err, store.ErrSubjectErased) {
 			fail(http.StatusForbidden, "Identity is not assigned")
 			return
@@ -401,7 +405,7 @@ func (s *Server) handleKyIdentitySyncWebhook(w http.ResponseWriter, r *http.Requ
 		s.writeError(w, http.StatusForbidden, err.Error())
 		return
 	case errors.Is(err, store.ErrCommitUnknown):
-		log.Printf("[SSO] directory delivery: outcome of the write unknown (%s)", store.ErrorCode(err))
+		log.Printf("[SSO] directory delivery: outcome of the write unknown (%q)", store.ErrorCode(err))
 		s.writeError(w, http.StatusInternalServerError, "Directory update outcome unknown")
 		return
 	case err != nil:

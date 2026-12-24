@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 )
 
@@ -134,33 +135,75 @@ func (s *agentStore) EndOwnerAgentTokens(ctx context.Context, subject, orgID str
 	if ownerID == "" {
 		return "", nil, tx.Commit()
 	}
-	rows, err := tx.QueryContext(ctx, s.store.rebind(`SELECT `+agentColumns+` FROM agents WHERE owner_user_id = ? AND token_state = ? AND token_signed_in_at <= ? ORDER BY id`), ownerID, AgentTokenActive, before)
+	ended, err := s.endTokensTx(ctx, tx, ownerID, before, invalidateDevices)
 	if err != nil {
 		return "", nil, err
+	}
+	return ownerID, ended, tx.Commit()
+}
+
+// endTokensTx ends the active tokens of ownerID's bots that were issued with a sign-in up to before.
+func (s *agentStore) endTokensTx(ctx context.Context, tx *sql.Tx, ownerID string, before int64, invalidateDevices bool) ([]*Agent, error) {
+	rows, err := tx.QueryContext(ctx, s.store.rebind(`SELECT `+agentColumns+` FROM agents WHERE owner_user_id = ? AND token_state = ? AND token_signed_in_at <= ? ORDER BY id`), ownerID, AgentTokenActive, before)
+	if err != nil {
+		return nil, err
 	}
 	var ended []*Agent
 	for rows.Next() {
 		a, err := scanAgent(rows)
 		if err != nil {
 			rows.Close()
-			return "", nil, err
+			return nil, err
 		}
 		ended = append(ended, a)
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return "", nil, err
+		return nil, err
 	}
 	for _, a := range ended {
-		// A token changed meanwhile fails the sign-out, which is then sent again.
+		// A token changed meanwhile fails the whole step, which is then sent again.
 		from := AgentTokenExpect{TokenHash: a.TokenHash, State: a.TokenState, Revision: a.TokenRevision}
 		if err := s.setTokenTx(ctx, tx, a.ID, from, "", AgentTokenRevoked, nil, s.store.now(), 0, invalidateDevices); err != nil {
-			return "", nil, fmt.Errorf("end the token of agent %s: %v", a.ID, err)
+			return nil, fmt.Errorf("end the token of agent %s: %v", a.ID, err)
 		}
 		if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM e2ee_devices WHERE user_id = ?`), a.UserID); err != nil {
-			return "", nil, err
+			return nil, err
 		}
 	}
-	return ownerID, ended, tx.Commit()
+	return ended, nil
+}
+
+// revokeOwnerAgents ends every bot token of a person whose access an administrator or the directory
+// takes away, in the transaction that takes it: a directory event is spent then, and an owner who
+// stays active is not found by ExpireIdleAgents. A token still being issued from one of the person's
+// KyIdentity sessions is refused, as after a sign-out everywhere (tokenSignIn). For that the caller
+// locked the sign-in (lockSSOIdentity) before the user's row, and deletes the sessions after this.
+func revokeOwnerAgents(ctx context.Context, st *SQLStore, tx *sql.Tx, ownerID string) error {
+	var provider, subject, orgID string
+	err := tx.QueryRowContext(ctx, st.rebind(`SELECT sso_provider, sso_subject, org_id FROM users WHERE id = ?`), ownerID).Scan(&provider, &subject, &orgID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if provider == "kyidentity" {
+		var last int64 // the newest sign-in that ends, by KyIdentity's clock
+		if err := tx.QueryRowContext(ctx, st.rebind(`SELECT COALESCE(MAX(sso_issued_at), 0) FROM sessions WHERE user_id = ?`), ownerID).Scan(&last); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, st.rebind(`UPDATE sso_identities SET agents_ended_before = ? WHERE subject = ? AND org_id = ? AND agents_ended_before < ?`), last, subject, orgID, last); err != nil {
+			return err
+		}
+	}
+	// Only hosted accounts carry an org (invalidateDevices is for hosted servers).
+	ended, err := (&agentStore{store: st}).endTokensTx(ctx, tx, ownerID, math.MaxInt64, orgID != "")
+	if err != nil {
+		return err
+	}
+	for _, a := range ended {
+		if _, err := tx.ExecContext(ctx, st.rebind(`INSERT INTO audit_records (user_id, action, resource, details, ip_address, created_at) VALUES ('', 'agent.owner_inactive', ?, ?, '', ?)`), a.ID, fmt.Sprintf("outcome=%q owner=%q", "revoked", ownerID), time.Now().UTC()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *agentStore) GetAgent(ctx context.Context, id string) (*Agent, error) {

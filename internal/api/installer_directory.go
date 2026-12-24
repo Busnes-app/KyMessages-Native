@@ -24,7 +24,7 @@ import (
 // its own: 503, so KyIdentity sends the same one again. why is logged: fixed text, since the cause
 // may name the person.
 func (s *Server) directoryUnavailable(w http.ResponseWriter, why string) {
-	log.Printf("directory delivery not applied: %s", why)
+	log.Printf("directory delivery not applied: %q", why)
 	w.Header().Set("Retry-After", "5")
 	s.writeError(w, http.StatusServiceUnavailable, "Directory temporarily unavailable")
 }
@@ -108,7 +108,7 @@ func (s *Server) handleInstallerDirectory(w http.ResponseWriter, r *http.Request
 	}
 	sum := sha256.Sum256(append([]byte(event.Type+"\x00"), raw...))
 	digest := hex.EncodeToString(sum[:])
-	ended, err := s.store.ApplyInstallerDirectory(r.Context(), s.config.SSO.KyIdentityIssuer, subject, event.Type, revision, digest, active, paused, admin, orgID)
+	userID, again, err := s.store.ApplyInstallerDirectory(r.Context(), s.config.SSO.KyIdentityIssuer, subject, event.Type, revision, digest, active, paused, admin, orgID)
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrDirectoryRefused):
@@ -121,15 +121,14 @@ func (s *Server) handleInstallerDirectory(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var told error
-	if ended != "" && paused {
-		told = sso.Within(r.Context(), func() error { return s.pauseUser(r.Context(), ended) })
-	} else if ended != "" {
-		_ = sso.Within(r.Context(), func() error {
-			if s.chatHub != nil {
-				_ = s.chatHub.RevokeUser(r.Context(), ended)
-			}
-			return s.revokeAgentsForOwner(r.Context(), ended)
-		})
+	if userID != "" {
+		tell := s.revokeLive
+		if paused {
+			tell = s.pauseUser
+		} else if again {
+			tell = s.checkUser
+		}
+		told = sso.Within(r.Context(), func() error { return tell(r.Context(), userID) })
 	}
 	if s.directoryChanged != nil {
 		s.directoryChanged()

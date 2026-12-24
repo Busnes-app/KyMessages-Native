@@ -194,6 +194,29 @@ func (u *userStore) CreateUser(ctx context.Context, user *User) error {
 	return u.insertUser(ctx, u.store.db, user)
 }
 
+func (u *userStore) CreateSSOUser(ctx context.Context, user *User, signIn SSOSession) error {
+	tx, err := u.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := lockSSOIdentity(ctx, u.store, tx, user.SSOSubject, user.OrgID); err != nil {
+		return err
+	}
+	var fences int
+	if err := tx.QueryRowContext(ctx, u.store.rebind(`SELECT COUNT(*) FROM sso_subject_revocations r WHERE r.issuer = ? AND r.subject = ? AND r.org_id = ? AND `+subjectFenced),
+		signIn.Issuer, user.SSOSubject, user.OrgID, signIn.SID, signIn.SID, signIn.IssuedAt, signIn.Generation).Scan(&fences); err != nil {
+		return err
+	}
+	if fences > 0 {
+		return ErrNotFound
+	}
+	if err := u.insertUser(ctx, tx, user); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // execQuerier is *sql.DB or *sql.Tx.
 type execQuerier interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
@@ -396,9 +419,9 @@ func (u *userStore) UpdateProfile(ctx context.Context, user *User) error {
 }
 
 // UpdateProfileRevokingGrants is UpdateProfile that, when the write changes the stored role or
-// status, also deletes every grant the user holds (sessions, pairings, challenges: deleteGrants)
-// in the same transaction, so such a change never commits while the sessions it ends survive (a
-// retry would see no change). It reports whether it revoked.
+// status, also deletes every grant the user holds (sessions, pairings, challenges: deleteGrants) and
+// ends their bots' tokens (revokeOwnerAgents) in the same transaction, so such a change never commits
+// while what it ends survives (a retry would see no change). It reports whether it revoked.
 func (u *userStore) UpdateProfileRevokingGrants(ctx context.Context, user *User) (bool, error) {
 	return u.updateProfile(ctx, user, true)
 }
@@ -429,6 +452,9 @@ func (u *userStore) updateProfile(ctx context.Context, user *User, revokeOnChang
 		return false, ErrNotFound
 	}
 	if revoke {
+		if err := revokeOwnerAgents(ctx, u.store, tx, user.ID); err != nil {
+			return false, err
+		}
 		if err := deleteGrants(ctx, u.store, tx, user.ID); err != nil {
 			return false, err
 		}
@@ -507,9 +533,10 @@ WHERE directory_sync_state.revision < excluded.revision OR excluded.revision = -
 }
 
 // ApplyDirectoryProfile applies a directory profile event. When it changes the stored role or
-// status it deletes the user's grants (deleteGrants) in the same transaction as the profile, the
-// event ID and the revision, so a failure leaves the event unspent for redelivery instead of
-// spending it with the old sessions still valid. A profile that is UserPaused revokes nothing:
+// status it deletes the user's grants (deleteGrants) and ends their bots' tokens
+// (revokeOwnerAgents) in the same transaction as the profile, the event ID and the revision, so a
+// failure leaves the event unspent for redelivery instead of spending it with the old sessions still
+// valid. A profile that is UserPaused revokes nothing:
 // it ends what PauseUserGrants ends, and only an active person becomes it (directoryStatus: user
 // then holds the status that stayed). It reports whether the event applied and whether it
 // revoked; a duplicate or superseded event does neither.
@@ -517,6 +544,9 @@ func (u *userStore) ApplyDirectoryProfile(ctx context.Context, user *User, ev Di
 	applied, err = u.directoryWrite(ctx, user, ev, func(tx *sql.Tx) error {
 		revoked = false
 		if err := u.usernameTaken(ctx, tx, user.Username, user.ID); err != nil {
+			return err
+		}
+		if err := lockSSOIdentity(ctx, u.store, tx, user.SSOSubject, user.OrgID); err != nil {
 			return err
 		}
 		role, status, err := u.lockPrivileges(ctx, tx, user.ID)
@@ -537,6 +567,9 @@ func (u *userStore) ApplyDirectoryProfile(ctx context.Context, user *User, ev Di
 			return pauseGrants(ctx, u.store, tx, user.ID)
 		}
 		if change {
+			if err := revokeOwnerAgents(ctx, u.store, tx, user.ID); err != nil {
+				return err
+			}
 			if err := deleteGrants(ctx, u.store, tx, user.ID); err != nil {
 				return err
 			}
@@ -549,8 +582,7 @@ func (u *userStore) ApplyDirectoryProfile(ctx context.Context, user *User, ev Di
 
 // ResetDirectoryMFA deduplicates resets independently of profile ordering. An unseen reset
 // still revokes grants after a newer profile delivery, without rewriting that profile. For a person
-// without an account it leaves the fence a logout leaves (recordSubjectFence): a sign-in under way
-// may create the account, but gets no session.
+// without an account it only leaves a fence (fenceMissingPerson).
 func (u *userStore) ResetDirectoryMFA(ctx context.Context, user *User, issuer string, ev DirectoryEvent) (bool, error) {
 	tx, err := u.store.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -563,20 +595,6 @@ func (u *userStore) ResetDirectoryMFA(ctx context.Context, user *User, issuer st
 	}
 	if managed != 0 {
 		return false, errors.New("managed directory requires installer authority")
-	}
-	if user.ID == "" {
-		// Every sign-in takes this lock for its session, so one either comes after the fence below, or
-		// its account is there by now and the repeat ends it.
-		if err := lockSSOIdentity(ctx, u.store, tx, user.SSOSubject, user.OrgID); err != nil {
-			return false, err
-		}
-		var accounts int
-		if err := tx.QueryRowContext(ctx, u.store.rebind(`SELECT COUNT(*) FROM users WHERE sso_provider = ? AND sso_subject = ?`), user.SSOProvider, user.SSOSubject).Scan(&accounts); err != nil {
-			return false, err
-		}
-		if accounts != 0 {
-			return false, errors.New("the account was created during its reset")
-		}
 	}
 	res, err := tx.ExecContext(ctx, u.store.rebind(`INSERT INTO directory_sync_events (provider, event_id) VALUES (?, ?) ON CONFLICT (provider, event_id) DO NOTHING`), user.SSOProvider, ev.ID)
 	if err != nil {
@@ -594,12 +612,15 @@ func (u *userStore) ResetDirectoryMFA(ctx context.Context, user *User, issuer st
 		return false, err
 	}
 	if fresh && user.ID == "" {
-		if err := recordSubjectFence(ctx, u.store, tx, issuer, user.SSOSubject, user.OrgID, "", time.Now().Unix()); err != nil {
+		if err := fenceMissingPerson(ctx, u.store, tx, issuer, user); err != nil {
 			return false, err
 		}
 	}
 	if !fresh || user.ID == "" {
 		return false, commitKnown(ctx, tx)
+	}
+	if err := lockSSOIdentity(ctx, u.store, tx, user.SSOSubject, user.OrgID); err != nil {
+		return false, err
 	}
 	if err := revokeSSOGrants(ctx, u.store, tx, user.ID); err != nil {
 		return false, err
@@ -611,10 +632,20 @@ func (u *userStore) CreateDirectoryUser(ctx context.Context, user *User, ev Dire
 	return u.directoryWrite(ctx, user, ev, func(tx *sql.Tx) error { return u.insertUser(ctx, tx, user) })
 }
 
+func (u *userStore) FenceDirectorySubject(ctx context.Context, user *User, issuer string, ev DirectoryEvent) (bool, error) {
+	return u.directoryWrite(ctx, user, ev, func(tx *sql.Tx) error { return fenceMissingPerson(ctx, u.store, tx, issuer, user) })
+}
+
 func (u *userStore) DeleteDirectoryUser(ctx context.Context, user *User, ev DirectoryEvent) (bool, error) {
 	return u.directoryWrite(ctx, user, ev, func(tx *sql.Tx) error {
+		if err := lockSSOIdentity(ctx, u.store, tx, user.SSOSubject, user.OrgID); err != nil {
+			return err
+		}
 		// Pairing creation locks this row too; it cannot land behind the grant sweep.
 		if _, err := tx.ExecContext(ctx, u.store.rebind("UPDATE users SET id = id WHERE id = ?"), user.ID); err != nil {
+			return err
+		}
+		if err := revokeOwnerAgents(ctx, u.store, tx, user.ID); err != nil {
 			return err
 		}
 		if err := deleteGrants(ctx, u.store, tx, user.ID); err != nil {
@@ -726,6 +757,9 @@ func (u *userStore) DeleteUser(ctx context.Context, id string) error {
 	// Sessions cascade with the account; their rings end first (§4.2). The user row is
 	// locked before its sessions, the order every other writer (push registration) uses.
 	if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE users SET id = id WHERE id = ?`), id); err != nil {
+		return err
+	}
+	if err := revokeOwnerAgents(ctx, u.store, tx, id); err != nil {
 		return err
 	}
 	if err := u.store.finalizeSessionRingsTx(ctx, tx, true, `user_id = ?`, id); err != nil {

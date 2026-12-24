@@ -280,7 +280,11 @@ func (s *Server) handleNativeKeyringExchange(w http.ResponseWriter, r *http.Requ
 			SSOSubject:  claims.Subject,
 			OrgID:       orgID,
 		}
-		err = s.store.Users().CreateUser(r.Context(), user)
+		err = s.store.Users().CreateSSOUser(r.Context(), user, store.SSOSession{Issuer: claims.Issuer, SID: claims.SessionID, IssuedAt: claims.IssuedAt, Generation: generation})
+		if errors.Is(err, store.ErrNotFound) {
+			s.writeError(w, http.StatusUnauthorized, "Suite sign-in failed; try again")
+			return
+		}
 		if errors.Is(err, store.ErrSubjectErased) {
 			s.writeError(w, http.StatusForbidden, "Identity is not assigned")
 			return

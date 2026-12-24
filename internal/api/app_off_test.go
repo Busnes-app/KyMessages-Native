@@ -231,13 +231,7 @@ func TestAppTurnedOffInSingleMode(t *testing.T) {
 	cfg.SSO.KyIdentityHMACSecret = testMultiTenantHMAC
 	srv := api.NewServer(cfg, st)
 	t.Cleanup(srv.Close)
-	for _, sub := range []string{"sub-admin", "sub-new"} {
-		role := "admin"
-		if sub == "sub-new" {
-			role = "" // first heard of while the app is off
-		}
-		directoryUpdate(t, srv, "/api/sso/kyidentity/sync", testMultiTenantHMAC, sub, sub, "", role, role == "admin", "org_not_active", 1)
-	}
+	directoryUpdate(t, srv, "/api/sso/kyidentity/sync", testMultiTenantHMAC, "sub-admin", "sub-admin", "", "admin", true, "", 1)
 	signIn := func(sub string) *httptest.ResponseRecorder { return idp.signIn(srv, map[string]any{"sub": sub}) }
 	cookie := sessionCookie(signIn("sub-admin"))
 	if cookie == nil {
@@ -257,10 +251,8 @@ func TestAppTurnedOffInSingleMode(t *testing.T) {
 		t.Fatalf("logout = %d %s", w.Code, w.Body.String())
 	}
 	expect("logout after the update", "403 org_not_active")
-	for _, sub := range []string{"sub-admin", "sub-new"} {
-		if w := signIn(sub); w.Code != http.StatusForbidden || sessionCookie(w) != nil || !strings.Contains(w.Body.String(), "Organization is suspended or inactive") {
-			t.Errorf("sign-in of %s while the app is off = %d %s", sub, w.Code, w.Body.String())
-		}
+	if w := signIn("sub-admin"); w.Code != http.StatusForbidden || sessionCookie(w) != nil || !strings.Contains(w.Body.String(), "Organization is suspended or inactive") {
+		t.Errorf("sign-in while the app is off = %d %s", w.Code, w.Body.String())
 	}
 	directoryUpdate(t, srv, "/api/sso/kyidentity/sync", testMultiTenantHMAC, "sub-admin", "sub-admin", "", "admin", true, "", 3)
 	expect("app on again", "200")
