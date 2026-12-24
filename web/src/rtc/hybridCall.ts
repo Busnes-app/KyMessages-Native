@@ -146,6 +146,7 @@ export const ADDRESS_NOTE = {
 };
 export const CALL_BLOCKED = 'The call could not connect. The network of one of you blocks direct calls. Try mobile data or another network, or write a message.';
 export const CALL_NO_ANSWER = 'The call could not connect, because the other side did not answer. Try again, or write a message.';
+const notSentText = (what: string, err: unknown) => `Could not turn on the ${what}${err instanceof Error ? `: ${err.message}` : ''}`;
 export const OTHER_LEFT = 'The other person left before the call was connected.';
 
 export const videoFullText = (max: number) => `Video works with up to ${max} people. Continue with voice, or make the group smaller.`;
@@ -773,7 +774,16 @@ export class HybridCallController {
           return;
         }
         this.audioEnabled = true;
-        await this.publishLocalAudioTrack(track);
+        try {
+          await this.publishLocalAudioTrack(track);
+        } catch (err) {
+          if (this.disposed) return;
+          await this.livekitRoom?.localParticipant.unpublishTrack(track).catch(() => undefined);
+          track.stop();
+          this.localStream?.removeTrack(track);
+          this.audioEnabled = false;
+          this.notice = notSentText('microphone', err);
+        }
       } else {
         this.audioEnabled = true;
         for (const track of liveAudio) {
@@ -894,7 +904,10 @@ export class HybridCallController {
     if (next) {
       if (!this.videoMayStart(null)) return;
       const track = await this.enableCameraTrack();
-      if (this.disposed) return;
+      if (this.disposed) {
+        track?.stop();
+        return;
+      }
       if (!track) {
         this.emit();
         return;
@@ -906,7 +919,16 @@ export class HybridCallController {
       this.localStream ??= new MediaStream();
       this.localStream.addTrack(track);
       this.videoEnabled = true;
-      await this.publishLocalCameraTrack(track);
+      try {
+        await this.publishLocalCameraTrack(track);
+      } catch (err) {
+        // Nobody sees it, so it goes off again, unless it already did.
+        if (this.disposed || !this.localStream.getVideoTracks().includes(track)) return;
+        await this.toggleVideo();
+        this.notice = notSentText('camera', err);
+        this.emit();
+        return;
+      }
     } else {
       this.videoEnabled = false;
       const oldTracks = this.localStream?.getVideoTracks() ?? [];
@@ -1214,15 +1236,16 @@ export class HybridCallController {
     }
   }
 
+  /** Throws when the track did not get there: the caller turns it off again. */
+  private async publishToRelay(track: MediaStreamTrack, source: 'Camera' | 'Microphone'): Promise<void> {
+    const { Track } = await import('livekit-client');
+    if (this.disposed) return;
+    if (!this.livekitRoom) throw new Error('the connection to the call has changed');
+    await this.livekitRoom.localParticipant.publishTrack(track, { source: Track.Source[source] });
+  }
+
   private async publishLocalAudioTrack(track: MediaStreamTrack): Promise<void> {
-    if (this.livekitRoom) {
-      const { Track } = await import('livekit-client');
-      if (this.disposed || !this.livekitRoom) return;
-      await this.livekitRoom.localParticipant
-        .publishTrack(track, { source: Track.Source.Microphone })
-        .catch(() => undefined);
-      return;
-    }
+    if (this.livekitRoom) return this.publishToRelay(track, 'Microphone');
     if (this.mode === 'p2p_mesh' && this.localStream) {
       for (const [peerId, entry] of this.peerConns) {
         if (entry.audioSender) {
@@ -1236,14 +1259,7 @@ export class HybridCallController {
   }
 
   private async publishLocalCameraTrack(track: MediaStreamTrack): Promise<void> {
-    if (this.livekitRoom) {
-      const { Track } = await import('livekit-client');
-      if (this.disposed || !this.livekitRoom) return;
-      await this.livekitRoom.localParticipant
-        .publishTrack(track, { source: Track.Source.Camera })
-        .catch(() => undefined);
-      return;
-    }
+    if (this.livekitRoom) return this.publishToRelay(track, 'Camera');
     if (this.mode === 'p2p_mesh' && this.localStream) {
       for (const [peerId, entry] of this.peerConns) {
         if (this.videoRoom() !== 'here') return; // somebody joined meanwhile
