@@ -130,6 +130,17 @@ describe('identity screens', () => {
     await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
   });
 
+  it('does not say that the others can read when more than one changed', async () => {
+    fake.setFakeIdentity({ state: 'verified', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false }, [
+      { user_id: 'u_bob', fingerprint: 'cd'.repeat(32), previous: 'ef'.repeat(32) },
+      { user_id: 'u_carol', fingerprint: 'ab'.repeat(32), previous: 'ef'.repeat(32) },
+    ]);
+    render(<IdentityChangedBanner memberIds={['u_dan', 'u_carol', 'u_bob']} nameOf={(id) => id} />);
+    const alerts = await screen.findAllByRole('alert');
+    expect(alerts.map((a) => a.textContent?.split(' Check')[0])).toEqual(['u_bob', 'u_carol'].map((id) =>
+      `${id}’s identity changed. ${id} can’t read the messages you send here until you accept the new identity.`));
+  });
+
   it('takes keys on a new device only after the user confirms the codes match', async () => {
     const finish = vi.fn(async () => 2);
     vi.spyOn(fake, 'joinVerification').mockResolvedValue({ code: '135790', finish, cancel: async () => undefined });

@@ -655,7 +655,7 @@ export function IdentityChangedBanner({ memberIds, nameOf }: { memberIds: string
           <ShieldAlert size={16} aria-hidden="true" />
           <span>
             {nameOf(c.user_id)}’s identity changed. {someRead
-              ? `${nameOf(c.user_id)} can’t read the messages you send here until you accept the new identity; the others can.`
+              ? `${nameOf(c.user_id)} can’t read the messages you send here until you accept the new identity${here.length === 1 ? '; the others can' : ''}.`
               : 'Messages you send here are not shared with their devices until you accept the new identity.'}
             {' '}Check the whole fingerprint with them first: <code data-testid="new-fingerprint">{formatFingerprint(c.fingerprint)}</code>
           </span>
