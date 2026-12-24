@@ -240,7 +240,7 @@ func runServerWithConfig(cfg *config.Config, stop chan os.Signal, onReady func(a
 		go agentExpiryLoop(ctx, srv.ExpireIdleAgents, gate, agentsDone)
 		attachmentsDone := make(chan struct{})
 		go attachmentSweepLoop(ctx, srv.SweepOrphanAttachments, gate, attachmentsDone)
-		poolDone, syncDone, purgeDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		poolDone, syncDone, purgeDone, erasuresDone := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
 		grantsDone := make(chan struct{})
 		if cfg.Tenancy.IsMultiTenant() {
 			go poolLoop(ctx, srv.RefreshPool, gate, poolDone)
@@ -261,12 +261,14 @@ func runServerWithConfig(cfg *config.Config, stop chan os.Signal, onReady func(a
 				}
 				return srv.SyncTenancy(rctx, false)
 			}, syncDone)
+			go leasedLoop(ctx, "erasures", 10*time.Second, gate, srv.ContinueErasures, erasuresDone)
 			go leasedLoop(ctx, "org_purge", 5*time.Minute, gate, srv.PurgeDeletedOrgs, purgeDone)
 		} else {
 			close(poolDone)
 			close(grantsDone)
 			close(syncDone)
 			close(purgeDone)
+			close(erasuresDone)
 		}
 		dbPoolDone := make(chan struct{})
 		go dbPoolLoop(ctx, st, dbPoolDone)
@@ -288,6 +290,7 @@ func runServerWithConfig(cfg *config.Config, stop chan os.Signal, onReady func(a
 		<-grantsDone
 		<-syncDone
 		<-purgeDone
+		<-erasuresDone
 		close(maintenanceDone)
 	}()
 	backgroundDone := make(chan struct{})

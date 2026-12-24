@@ -322,6 +322,7 @@ func (c *chatStore) PurgeTenantRows(ctx context.Context, tenantID string) error 
 		q    string
 		args []any
 	}{
+		{`DELETE FROM user_erasure_rooms WHERE tenant_id = ?`, []any{tenantID}},
 		{`DELETE FROM attachments WHERE tenant_id = ?`, []any{tenantID}},
 		{`DELETE FROM message_reactions WHERE message_id IN (SELECT id FROM messages WHERE tenant_id = ?)`, []any{tenantID}},
 		{`DELETE FROM messages WHERE tenant_id = ?`, []any{tenantID}},

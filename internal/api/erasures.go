@@ -1,0 +1,61 @@
+package api
+
+import (
+	"context"
+	"log"
+	"time"
+
+	"github.com/Busnes-app/ky_server_base/internal/store"
+)
+
+// erasureLate is how long an erasure may have rows left before the log and /readyz say so. Without
+// failures even a very large one takes minutes.
+const erasureLate = time.Hour
+
+const erasureAlertEvery = 5 * time.Minute
+
+// finishErasure works through the batches of one erasure until nothing is left or ctx ends. What
+// is left then stays recorded, and ContinueErasures goes on.
+func (s *Server) finishErasure(ctx context.Context, userID string) error {
+	for {
+		_, open, err := s.store.Chat().EraseNext(ctx, userID)
+		if err != nil {
+			return err
+		}
+		if !open {
+			// Records the erasure complete at once when no file is left to wait for.
+			return s.store.Chat().ClearPendingBlobDeletes(ctx, nil)
+		}
+	}
+}
+
+// ContinueErasures goes on with every open erasure, one batch of each in turn, while held. An
+// erasure whose batch fails is left alone until the next run, so it holds up no other.
+func (s *Server) ContinueErasures(ctx context.Context, held func() bool) error {
+	open, err := s.store.Chat().OpenErasures(ctx)
+	if err != nil || len(open) == 0 {
+		return err
+	}
+	oldest, total := open[0], len(open)
+	var failed error
+	for len(open) > 0 && held() {
+		var left []store.OpenErasure
+		for _, e := range open {
+			_, more, err := s.store.Chat().EraseNext(ctx, e.OwnerID)
+			if err == nil && !more {
+				err = s.store.Chat().ClearPendingBlobDeletes(ctx, nil)
+			}
+			if err != nil && ctx.Err() == nil {
+				failed = err
+			} else if more {
+				left = append(left, e)
+			}
+		}
+		open = left
+	}
+	if age := time.Since(oldest.Since); age >= erasureLate && time.Since(s.erasureAlert) >= erasureAlertEvery {
+		s.erasureAlert = time.Now()
+		log.Printf("[ERASURE] ALERT: the erasure of user %s has waited %s (%d open): %v", oldest.OwnerID, age.Round(time.Minute), total, errOrEmpty(failed))
+	}
+	return failed
+}

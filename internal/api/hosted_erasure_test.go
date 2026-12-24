@@ -409,6 +409,10 @@ func TestErasedFeedDoesNoStorageWork(t *testing.T) {
 	if e.status(t, other) != store.TenantStatusActive {
 		t.Fatal("the org list behind the erasures was not applied")
 	}
+	// The feed only began them; the batches queue the files.
+	if err := e.srv.ContinueErasures(ctx, func() bool { return true }); err != nil {
+		t.Fatal(err)
+	}
 	if n := pendingDeletes(t, e.st); n != 2 {
 		t.Fatalf("%d queued blob deletes, want both files", n)
 	}

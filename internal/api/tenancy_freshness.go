@@ -40,6 +40,8 @@ type freshnessReading struct {
 	age    time.Duration
 	synced bool // a sync is on record
 	at     time.Time
+
+	oldestErasure time.Time // zero: none open
 }
 
 type tenancyFreshness struct {
@@ -72,6 +74,11 @@ func (s *Server) readTenancyFreshness(ctx context.Context) error {
 	r := &freshnessReading{age: age, synced: err == nil, at: time.Now()} // monotonic
 	if err != nil && !errors.Is(err, store.ErrNotFound) && !errors.Is(err, store.ErrInvalidInput) {
 		return err // unreadable: the caller keeps aging the cached reading
+	}
+	if open, err := s.store.Chat().OpenErasures(rctx); err != nil {
+		log.Printf("[ERASURE] open erasures unreadable: %v", err)
+	} else if len(open) > 0 {
+		r.oldestErasure = open[0].Since
 	}
 	s.freshness.reading.Store(r)
 	return nil
@@ -145,7 +152,7 @@ func (s *Server) tenancySyncFailing() bool {
 
 // handleReadyz is the replica's readiness: 503 tenancy_stale while the freshness limit refuses
 // tenant traffic, else 200. A failing tenancy sync is named in the 200 long before that limit, for
-// monitoring: the replica itself still serves.
+// monitoring: the replica itself still serves. So is an erasure that does not finish.
 func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	if s.tenancyStale(r.Context()) {
 		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "tenancy_stale"})
@@ -154,6 +161,9 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	out := map[string]string{"status": "ok"}
 	if s.tenancySyncFailing() {
 		out["tenancy_sync"] = "failing"
+	}
+	if r := s.freshness.reading.Load(); r != nil && !r.oldestErasure.IsZero() && time.Since(r.oldestErasure) >= erasureLate {
+		out["erasures"] = "overdue"
 	}
 	s.writeJSON(w, http.StatusOK, out)
 }
