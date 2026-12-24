@@ -1018,8 +1018,10 @@ func (u *userStore) ResetAdminPassword(ctx context.Context, userID, newHash stri
 	return tx.Commit()
 }
 
+// revokePasswordGrants ends every grant after a changed or reset password, the sessions as expired:
+// the person only signs in again.
 func (u *userStore) revokePasswordGrants(ctx context.Context, tx *sql.Tx, userID, details, ip string, now time.Time) error {
-	if err := deleteGrants(ctx, u.store, tx, userID); err != nil {
+	if err := endGrants(ctx, u.store, tx, userID, true); err != nil {
 		return err
 	}
 	_, err := tx.ExecContext(ctx, u.store.rebind(`INSERT INTO audit_records (user_id, action, resource, details, ip_address, created_at) VALUES (?, ?, ?, ?, ?, ?)`), userID, "auth.password_changed", "user", details, ip, now)

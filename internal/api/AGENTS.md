@@ -75,7 +75,7 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   its transaction compares the subject/account binding before revision or authority changes.
 
 - `GET /api/admin/network-check` (`requireAdmin`, `no-store`) reports how the request arrived: `peer_ip`, `client_ip`, `forwarded_trusted`, `forwarded_proto`, `app_url_https`, `host_matches`, `trusted_proxies_narrow` (true only when every `KY_TRUSTED_PROXIES` prefix is a single address, /32 or /128; false when empty). Admin-only because it describes the deployment's wiring. `forwarded_proto` is reported only when the direct peer is in `KY_TRUSTED_PROXIES`; otherwise forwarded headers are ignored and it is empty.
-- POST `/api/auth/change-password` accepts a restricted local session, current password and a different policy-valid new password. Browser CSRF and per-IP/account limits apply. Success revokes all sessions and requires sign-in again; flagged sessions get `password_change_required` on protected routes and public-only settings.
+- POST `/api/auth/change-password` accepts a restricted local session, current password and a different policy-valid new password. Browser CSRF and per-IP/account limits apply. Success ends all sessions as expired (apps keep their data) and requires sign-in again; flagged sessions get `password_change_required` on protected routes and public-only settings.
 - All JSON API endpoints return structured errors `{"error": "message"}` upon failure.
 - `/api/auth/me` returns `Cache-Control: no-store` for both signed-in and anonymous
   responses so browser device setup never uses cached account status.

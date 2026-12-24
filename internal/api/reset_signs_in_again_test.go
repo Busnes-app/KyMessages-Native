@@ -9,7 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/password"
 	"github.com/Busnes-app/ky-primitives/syncauth"
+	"github.com/Busnes-app/ky_server_base/internal/auth"
+	"github.com/Busnes-app/ky_server_base/internal/store"
 	"github.com/google/uuid"
 )
 
@@ -174,4 +177,91 @@ func TestAnotherRoleOverSCIMAsksForANewSignIn(t *testing.T) {
 			}
 		})
 	}
+}
+
+// KyIdentity announces a changed or reset password like an MFA reset, and ends the bots' tokens
+// beside it. The app only signs in again, in either order; "Revoke sessions" still signs it out.
+func TestPasswordChangeAtKyIdentityAsksForANewSignIn(t *testing.T) {
+	t.Parallel()
+	for name, order := range map[string][]string{"sessions first": {"person", "bots"}, "bots first": {"bots", "person"}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newSuspendEnv(t)
+			ts := httptest.NewServer(e.srv)
+			defer ts.Close()
+			offline, online := e.appSession(t, "sid-offline"), e.appSession(t, "sid-online")
+			ws := dialChat(t, ts, "", online)
+			logout := func(claims map[string]any) {
+				t.Helper()
+				claims["sub"], claims["org_id"] = e.user.SSOSubject, suspendOrg
+				if rec := e.idp.logout(e.srv, e.idp.logoutToken(t, claims, nil)); rec.Code != http.StatusOK {
+					t.Fatalf("logout %v = %d %s", claims, rec.Code, rec.Body)
+				}
+			}
+			expect := func(step, want string) {
+				t.Helper()
+				for _, tok := range []string{offline, online} {
+					if got := strings.TrimSpace(requestAnswer(doBearerJSON(t, e.srv, http.MethodGet, "/api/v1/rooms", tok, nil, nil))); got != want {
+						t.Errorf("%s: %s, want %s", step, got, want)
+					}
+				}
+			}
+			for _, what := range order {
+				if what == "bots" {
+					logout(map[string]any{"sid": agentsSID(time.Now())})
+				} else {
+					logout(map[string]any{"sid": nil, "ky_reason": "sign_in_again"})
+				}
+			}
+			expectExpiredClose(t, ws)
+			expect("password changed", "401 session_expired")
+			if e.authenticated(t, e.botTok) {
+				t.Error("the bot token survived")
+			}
+			logout(map[string]any{"sid": nil})
+			expect("sessions revoked", "401 session_revoked")
+		})
+	}
+}
+
+// The same for a local account: `kymessages init-admin` and the replacement it asks for.
+func TestLocalPasswordChangeAsksForANewSignIn(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, st, cfg := setupTestServer(t)
+	startChatBus(t, srv)
+	hash, err := password.Hash("TemporaryPassword123!")
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := &store.User{ID: "usr_admin", Username: "admin", PasswordHash: hash, Role: "admin", Status: "active", SSOProvider: "local"}
+	if err := st.Users().CreateUser(ctx, user); err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	app := newAppSession(t, st, &fakeIdP{}, user, "")
+	ws := dialChat(t, ts, "", app)
+	expect := func(step string) {
+		t.Helper()
+		if got := strings.TrimSpace(requestAnswer(doBearerJSON(t, srv, http.MethodGet, "/api/v1/rooms", app, nil, nil))); got != "401 session_expired" {
+			t.Errorf("%s: %s, want 401 session_expired", step, got)
+		}
+	}
+	if err := st.Users().ResetAdminPassword(ctx, user.ID, hash); err != nil {
+		t.Fatal(err)
+	}
+	expect("reset")
+	if user, err = st.Users().GetUserByID(ctx, user.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, tok, err := auth.NewSessionManager(st, cfg.Security).IssueSession(ctx, httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/api/auth/login", nil), user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := doBearerJSON(t, srv, http.MethodPost, "/api/auth/change-password", tok, map[string]any{"current_password": "TemporaryPassword123!", "new_password": "ReplacementPassword456!"}, nil); rec.Code != http.StatusOK {
+		t.Fatalf("change = %d %s", rec.Code, rec.Body)
+	}
+	expectExpiredClose(t, ws)
+	expect("replaced")
 }
