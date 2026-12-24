@@ -337,6 +337,8 @@ export const Chat: React.FC<ChatProps> = ({
   const [strandedSends, setStrandedSends] = useState<UnsentMessage[]>([]);
   const drawerOpenRef = useRef(false);
   const highlightTimerRef = useRef<number | null>(null);
+  // The room whose list is on its way to a message: until it is there, nothing else scrolls it.
+  const jumpingRef = useRef<string | null>(null);
   const isActiveRef = useRef(isActive);
   const onAuthRevokedRef = useRef(onAuthRevoked);
   const onActiveCallChangeRef = useRef(onActiveCallChange);
@@ -682,6 +684,7 @@ export const Chat: React.FC<ChatProps> = ({
       el.scrollTop = el.scrollHeight;
     }
     nearBottomRef.current = true;
+    jumpingRef.current = null;
     setShowJumpLatest(false);
     setMissedCount(0);
     const rid = activeRoomIdRef.current;
@@ -698,12 +701,18 @@ export const Chat: React.FC<ChatProps> = ({
     target.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'center' });
     setHighlightedSeq(seq);
     if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
-    highlightTimerRef.current = window.setTimeout(() => setHighlightedSeq(null), 1900);
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedSeq(null);
+      jumpingRef.current = null; // where the reader is now, the scroll position says
+    }, 1900);
     return true;
   }, []);
 
   const jumpToMessageSeq = useCallback(
     async (roomId: string, seq: number) => {
+      jumpingRef.current = roomId;
+      const run = catchingUpRef.current.get(roomId);
+      if (run) run.divider = false;
       if (highlightAndScrollSeq(seq)) return;
       try {
         const page = await fetchMessages(roomId, { before: seq + 25, limit: 50 });
@@ -742,11 +751,13 @@ export const Chat: React.FC<ChatProps> = ({
         requestAnimationFrame(() => {
           requestAnimationFrame(() => {
             if (!highlightAndScrollSeq(seq)) {
+              jumpingRef.current = null;
               setBannerError('Referenced message is no longer available.');
             }
           });
         });
       } catch {
+        jumpingRef.current = null;
         setBannerError('Could not load referenced message.');
       }
     },
@@ -802,7 +813,7 @@ export const Chat: React.FC<ChatProps> = ({
   const showNewest = useCallback(
     (roomId: string, divider: boolean) => {
       const el = timelineRef.current;
-      if (!el || activeRoomIdRef.current !== roomId || pendingJumpRef.current?.roomId === roomId) return;
+      if (!el || activeRoomIdRef.current !== roomId || pendingJumpRef.current?.roomId === roomId || jumpingRef.current === roomId) return;
       const first = divider ? el.querySelector<HTMLElement>('.chat-unread-divider') : null;
       if (first) {
         first.scrollIntoView({ behavior: 'auto', block: 'center' });
@@ -822,6 +833,7 @@ export const Chat: React.FC<ChatProps> = ({
 
   /** From here on a loaded room may miss messages; it stays so until catchUpRoom has run. */
   const markBehind = useCallback((roomId: string) => {
+    for (const load of historyLoadsRef.current) if (load.roomId === roomId) load.missed = true;
     const bucket = bucketsRef.current[roomId];
     if (!bucket?.loaded || bucket.hasGapAfter) return;
     const known = behindRef.current[roomId];
@@ -829,13 +841,14 @@ export const Chat: React.FC<ChatProps> = ({
     else behindRef.current[roomId] = { after: newestSeq(bucket), mark: 0 };
   }, []);
 
-  /** Loads what a room behind missed, in order; it is current again once nothing newer is left. */
+  /** Loads what a room behind missed, in order; it is current again once nothing newer is left. Returns what it read. */
   const catchUpRoom = useCallback(
-    async (roomId: string, divider = false) => {
+    async (roomId: string, divider = false): Promise<ChatMessage[]> => {
+      const read: ChatMessage[] = [];
       const running = catchingUpRef.current.get(roomId);
       if (running) {
         running.divider ||= divider;
-        return;
+        return read;
       }
       const run = { divider };
       catchingUpRef.current.set(roomId, run);
@@ -851,11 +864,11 @@ export const Chat: React.FC<ChatProps> = ({
           try {
             page = await fetchMessages(roomId, restart ? { limit: 50, primary: true } : { after, limit: 100 });
           } catch (e) {
-            if (signal?.aborted || (e instanceof ChatRequestError && (e.status === 403 || e.status === 404))) return;
+            if (signal?.aborted || (e instanceof ChatRequestError && (e.status === 403 || e.status === 404))) return read;
             if (++failures >= 3) {
               // Still behind: the next connection, message or visit tries again.
               if (activeRoomIdRef.current === roomId) setBannerError('Could not load the newest messages');
-              return;
+              return read;
             }
             await new Promise((r) => setTimeout(r, 1000 * 2 ** (failures - 1)));
             continue;
@@ -863,6 +876,7 @@ export const Chat: React.FC<ChatProps> = ({
           // The history was loaded again, or a jump left it, meanwhile.
           if (behindRef.current[roomId] !== behind) continue;
           failures = 0;
+          read.push(...page.messages);
           const newest = page.messages.at(-1)?.seq ?? 0;
           found ||= newest > after;
           setBuckets((prev) => {
@@ -888,12 +902,13 @@ export const Chat: React.FC<ChatProps> = ({
         catchingUpRef.current.delete(roomId);
       }
       onceDrawn(() => {
-        if (activeRoomIdRef.current !== roomId) return;
+        if (activeRoomIdRef.current !== roomId || bucketsRef.current[roomId]?.hasGapAfter) return;
         if (run.divider) showNewest(roomId, true);
-        else if (nearBottomRef.current) {
+        else if (nearBottomRef.current && jumpingRef.current !== roomId) {
           if (isActiveRef.current && document.visibilityState === 'visible') scrollToBottom();
         } else if (found) setShowJumpLatest(true);
       });
+      return read;
     },
     [scrollToBottom, showNewest],
   );
@@ -925,7 +940,7 @@ export const Chat: React.FC<ChatProps> = ({
         // A message came, or the socket went, while the page was on its way: ask for what followed it.
         if (load.missed || !socketLiveRef.current) {
           behindRef.current[roomId] = { after: page.messages.at(-1)?.seq ?? 0, mark: 0 };
-          if (activeRoomIdRef.current === roomId) void catchUpRoom(roomId);
+          if (activeRoomIdRef.current === roomId) void catchUpRoom(roomId, hasUnreadDivider);
         }
         onceDrawn(() => showNewest(roomId, hasUnreadDivider));
       } catch (e) {
@@ -1109,8 +1124,8 @@ export const Chat: React.FC<ChatProps> = ({
           const { roomId, messageId } = event;
           markBehind(roomId);
           void (async () => {
-            if (activeRoomIdRef.current === roomId) await catchUpRoom(roomId);
-            const row = messageId ? await readRow(roomId, messageId) : undefined;
+            const read = activeRoomIdRef.current === roomId ? await catchUpRoom(roomId) : [];
+            const row = read.find((m) => m.id === messageId) ?? (messageId ? await readRow(roomId, messageId) : undefined);
             if (row) messageArrived(roomId, row);
             else void refreshRoomsList();
           })();
@@ -1494,6 +1509,7 @@ export const Chat: React.FC<ChatProps> = ({
     if (!activeRoomId) return;
     setShowJumpLatest(false);
     setMissedCount(0);
+    jumpingRef.current = null;
 
     const entering = roomsRef.current.find((r) => r.id === activeRoomId);
     const hasUnreadDivider = Boolean(entering && entering.unread_count > 0 && entering.last_read_seq > 0);
@@ -1555,6 +1571,7 @@ export const Chat: React.FC<ChatProps> = ({
     if (!activeBucket?.loaded) return;
     const { roomId, seq } = pendingJump;
     setPendingJump(null);
+    jumpingRef.current = roomId;
     requestAnimationFrame(() => {
       void jumpToMessageSeq(roomId, seq);
     });
@@ -1826,6 +1843,12 @@ export const Chat: React.FC<ChatProps> = ({
         return;
       }
       settleSend(key);
+      if (confirmed.seq > newestSeq(bucketsRef.current[roomId]) + 1) {
+        // Others wrote before it, and none of that is here yet: should the connection go now, only
+        // this place in the list says so.
+        markBehind(roomId);
+        if (activeRoomIdRef.current === roomId && behindRef.current[roomId]) void catchUpRoom(roomId);
+      }
       setBuckets((prev) => {
         const current = prev[roomId] ?? { messages: [], hasMore: false, loaded: false };
         return { ...prev, [roomId]: { ...current, messages: upsertMessage(current.messages, confirmed) } };

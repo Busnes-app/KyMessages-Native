@@ -162,10 +162,13 @@ func TestGuestCallFormsIgnoreAccountCookies(t *testing.T) {
 	if r := doBearerJSON(t, a, http.MethodPost, "/api/v1/rooms/"+meeting.roomID+"/lobby/"+gid+"/admit", token, nil, nil); r.Code != http.StatusOK {
 		t.Fatalf("admit:%d %s", r.Code, r.Body.String())
 	}
-	post := func(path, account, guest string) *httptest.ResponseRecorder {
+	post := func(path, account, guest string, origin ...string) *httptest.ResponseRecorder {
 		t.Helper()
 		r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"direct_rules":1,"audio":true,"protect_ip":true}`))
 		r.Header.Set("Content-Type", "application/json")
+		if len(origin) > 0 {
+			r.Header.Set("Origin", origin[0])
+		}
 		if account != "" {
 			r.AddCookie(&http.Cookie{Name: auth.CookieName(auth.SessionCookieName, cfg.Security), Value: account})
 		}
@@ -178,9 +181,19 @@ func TestGuestCallFormsIgnoreAccountCookies(t *testing.T) {
 	}
 	// The cookie is a working one: without a CSRF token it is refused elsewhere, in look-alikes too.
 	calls := "/api/v1/rooms/" + meeting.roomID + "/calls/"
-	for _, path := range []string{calls + "join", calls + "guest/" + meeting.token + "/ws", "/api/v1/rooms/x%2Fcalls%2Fguest%2Fy/join", "/api/v1/rooms/" + meeting.roomID + "/lobby/" + gid + "/deny"} {
+	for _, path := range []string{calls + "join", calls + "guest/" + meeting.token + "/ws", "/api/v1/rooms/x%2Fcalls%2Fguest%2Fy/join",
+		calls + "guest//join", calls + "guest/../join", calls + "guest/%2E%2e/join", calls + "guest/./leave", "/api/v1/rooms//calls/guest/x/join", "/api/v1/rooms/%2e/calls/guest/x/join",
+		"/api/v1/rooms/" + meeting.roomID + "/lobby/" + gid + "/deny"} {
 		if r := post(path, token, secret); r.Code != http.StatusForbidden || !strings.Contains(r.Body.String(), "CSRF") {
 			t.Fatalf("%s without a CSRF token:%d %s", path, r.Code, r.Body.String())
+		}
+	}
+	for _, account := range []string{"", token} { // another site's page has no business there, with either cookie
+		if r := post(calls+"guest/"+meeting.token+"/join", account, secret, "https://elsewhere.example"); r.Code != http.StatusForbidden || !strings.Contains(r.Body.String(), "Origin") {
+			t.Fatalf("from another origin:%d %s", r.Code, r.Body.String())
+		}
+		if r := post(calls+"guest/"+meeting.token+"/join", account, secret, cfg.Server.AppURL); r.Code != http.StatusOK {
+			t.Fatalf("from the app's own origin:%d %s", r.Code, r.Body.String())
 		}
 	}
 	for name, account := range map[string]string{"none": "", "over": "tok_long_over", "live": token} {

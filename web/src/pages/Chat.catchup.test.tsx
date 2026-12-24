@@ -16,6 +16,7 @@ vi.mock('../components/chat/ChatModals', async (real) => ({
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { 'Content-Type': 'application/json' } });
 
 let sockets: FakeSocket[] = [];
+let greeting: Promise<void> | undefined; // a socket that opened says hello only after this
 class FakeSocket {
   static OPEN = 1;
   readyState = 1;
@@ -24,7 +25,12 @@ class FakeSocket {
   onclose: ((ev: { code: number; reason: string }) => void) | null = null;
   constructor() {
     sockets.push(this);
-    queueMicrotask(() => { this.onopen?.(); this.emit({ t: 'hello', d: { user_id: 'u_alice' } }); });
+    queueMicrotask(() => {
+      this.onopen?.();
+      const hello = () => this.emit({ t: 'hello', d: { user_id: 'u_alice' } });
+      if (greeting) void greeting.then(hello);
+      else hello();
+    });
   }
   send() {}
   close() { this.readyState = 3; }
@@ -39,6 +45,7 @@ let asked: string[];
 let reads: string[];
 let hold: ((url: string) => Promise<void> | undefined) | undefined;
 let failing: ((url: string) => boolean) | undefined;
+let lagging: number | undefined; // a first page knows nothing after this message
 
 const ROOMS = { rm_a: 'alpha', rm_b: 'beta' };
 const store = (roomId: string, text: string, sender = 'u_bob', replyTo?: string): Stored => {
@@ -91,7 +98,8 @@ async function answer(url: string, init?: RequestInit): Promise<Response> {
   if (rest.startsWith('/messages')) {
     const q = new URLSearchParams(rest.split('?')[1]);
     const [after, before, limit] = ['after', 'before', 'limit'].map((k) => Number(q.get(k) ?? 0));
-    const all = r.messages.filter((m) => m.seq > after && (!before || m.seq < before));
+    const copy = !after && lagging !== undefined ? lagging : Infinity;
+    const all = r.messages.filter((m) => m.seq > after && m.seq <= copy && (!before || m.seq < before));
     const list = after ? all.slice(0, limit) : all.slice(-limit);
     return json({ messages: list.map(wire), has_more: all.length > list.length });
   }
@@ -100,11 +108,13 @@ async function answer(url: string, init?: RequestInit): Promise<Response> {
 
 beforeEach(() => {
   sockets = [];
+  greeting = undefined;
   rooms = new Map();
   asked = [];
   reads = [];
   hold = undefined;
   failing = undefined;
+  lagging = undefined;
   for (const [id, name] of Object.entries(ROOMS)) addRoom(id, name);
   deliverKey('s_bob');
   vi.stubGlobal('WebSocket', FakeSocket);
@@ -128,10 +138,16 @@ afterEach(() => {
   window.history.replaceState(null, '', '/');
 });
 
-/** Time passes as in a browser: outside act, so that state is drawn before the next frame. */
+/** Time passes as in a browser: outside act, so that state is drawn before the next frame. On a busy machine it is as many frames. */
 const settle = (ms = 80) => {
   const end = Date.now() + ms;
-  return waitFor(() => expect(Date.now()).toBeGreaterThanOrEqual(end), { interval: 5, timeout: ms + 1000 });
+  let frames = Math.ceil(ms / 16);
+  const next = () => { if (--frames > 0) requestAnimationFrame(next); };
+  requestAnimationFrame(next);
+  return waitFor(() => {
+    expect(frames).toBeLessThanOrEqual(0);
+    expect(Date.now()).toBeGreaterThanOrEqual(end);
+  }, { interval: 5, timeout: ms + 5000 });
 };
 const open = async () => {
   const page = render(<Chat appName="KyMessages" appVersion="dev" user={{ username: 'alice', role: 'user' } as never} onOpenSettings={() => undefined} onLogout={() => undefined} />);
@@ -153,12 +169,17 @@ const emit = async (v: unknown) => {
 };
 const live = (m: Stored) => emit({ t: 'message.new', room: m.room_id, seq: m.seq, d: wire(m) });
 const long = (m: Stored) => emit({ t: 'message.new', room: m.room_id, seq: m.seq, d: { refetch: true, id: m.id } });
-/** The connection goes, `meanwhile` happens unseen, and it comes back. */
+/** The connection goes, `meanwhile` happens unseen, however long it takes, and it comes back. */
 const lose = async (meanwhile: () => void | Promise<void>) => {
+  const held = greeting;
+  let hello = () => undefined as void;
+  greeting ??= new Promise<void>((r) => { hello = r; });
   const gone = sockets.length;
   sockets.at(-1)!.readyState = 3;
   sockets.at(-1)!.onclose?.({ code: 1006, reason: '' });
   await meanwhile();
+  hello();
+  greeting = held;
   await waitFor(() => expect(sockets.length).toBeGreaterThan(gone), { timeout: 3000 });
   await settle();
 };
@@ -166,6 +187,20 @@ const lose = async (meanwhile: () => void | Promise<void>) => {
 const flush = async () => {
   window.dispatchEvent(new Event('pagehide'));
   await settle();
+};
+/** Sends a message; the socket says nothing of it. */
+const sendMine = async (page: Page, roomId: string) => {
+  const n = rooms.get(roomId)!.messages.length;
+  fireEvent.change(page.in.getByRole('textbox', { name: 'Message input' }), { target: { value: 'mine' } });
+  fireEvent.click(page.in.getByRole('button', { name: 'Send message' }));
+  await waitFor(() => expect(rooms.get(roomId)!.messages).toHaveLength(n + 1));
+  await settle(20);
+};
+/** A list longer than its window, at its end; going to an element of it takes the list up to there. */
+const tall = (page: Page) => {
+  Object.defineProperty(page.timeline, 'scrollHeight', { value: 5000, configurable: true });
+  page.timeline.scrollTop = 5000;
+  window.HTMLElement.prototype.scrollIntoView = () => { page.timeline.scrollTop = 1000; };
 };
 /** The reader has scrolled up; scrollHeight is 0 in jsdom otherwise. */
 const scrollUp = (page: Page) => {
@@ -232,12 +267,94 @@ describe('after a lost connection', () => {
     const page = await open();
     await lose(async () => {
       store('rm_a', 'a two');
-      fireEvent.change(page.in.getByRole('textbox', { name: 'Message input' }), { target: { value: 'mine' } });
-      fireEvent.click(page.in.getByRole('button', { name: 'Send message' }));
-      await waitFor(() => expect(rooms.get('rm_a')!.messages).toHaveLength(3));
-      await settle(20);
+      await sendMine(page, 'rm_a');
     });
     expect(texts(page)).toEqual(['a one', 'a two', 'mine']);
+  });
+
+  it('finds what came before an own message when the connection goes right after it', async () => {
+    store('rm_a', 'a one');
+    const page = await open();
+    store('rm_a', 'a two'); // stored, but the socket never gets to say so
+    const release = gate((u) => u.includes('after='));
+    await sendMine(page, 'rm_a');
+    expect(texts(page)).toEqual(['a one', 'mine']);
+    await lose(() => undefined);
+    await release();
+    expect(texts(page)).toEqual(['a one', 'a two', 'mine']);
+  });
+
+  it('finds what came before an own message sent while the first page is on its way', async () => {
+    store('rm_b', 'b one');
+    const page = await open();
+    const release = gate((u) => u.includes('/rm_b/messages?'));
+    await go(page, 'beta');
+    store('rm_b', 'b two');
+    await sendMine(page, 'rm_b');
+    await release();
+    expect(texts(page)).toEqual(['b one', 'b two', 'mine']);
+  });
+
+  it('asks again for what was stored before the new connection said hello', async () => {
+    store('rm_a', 'a one');
+    const page = await open();
+    await go(page, 'beta');
+    let hello = () => undefined as void;
+    greeting = new Promise<void>((r) => { hello = r; });
+    await lose(() => { store('rm_a', 'a two'); });
+    const release = gate((u) => u.includes('after='));
+    await go(page, 'alpha');
+    store('rm_a', 'a three'); // the answer on its way was made before it, and no event will tell
+    hello();
+    await settle();
+    await release();
+    expect(texts(page)).toEqual(['a one', 'a two', 'a three']);
+  });
+
+  it('stays at a message the reader went to while it was catching up', async () => {
+    for (let i = 1; i <= 40; i++) store('rm_a', `a ${i}`);
+    rooms.get('rm_a')!.read = 40;
+    const page = await open();
+    tall(page);
+    let release = async () => undefined as void;
+    await lose(() => { store('rm_a', 'a 41'); release = gate((u) => u.includes('after=')); });
+    await jumpTo(page, 20); // smoothly: the list may still be near its end when the answer comes
+    await release();
+    expect(texts(page).at(-1)).toBe('a 41');
+    expect(page.timeline.scrollTop).toBe(1000);
+    expect(page.in.getByRole('button', { name: 'Jump to latest' })).toBeTruthy();
+    await flush();
+    expect(rooms.get('rm_a')!.read).toBe(40);
+  });
+
+  it('keeps counting new messages for a reader who went to an old page while it was catching up', async () => {
+    for (let i = 1; i <= 200; i++) store('rm_a', `a ${i}`);
+    rooms.get('rm_a')!.read = 200;
+    const page = await open();
+    let release = async () => undefined as void;
+    await lose(() => { store('rm_a', 'a 201'); release = gate((u) => u.includes('after=')); });
+    await jumpTo(page, 50);
+    await live(store('rm_a', 'a 202'));
+    expect(page.in.getByRole('button', { name: 'Jump to latest (1 new)' })).toBeTruthy();
+    await release();
+    expect(page.in.getByRole('button', { name: 'Jump to latest (1 new)' })).toBeTruthy();
+  });
+
+  it('shows the first unread message when only catching up brings it', async () => {
+    store('rm_b', 'b one');
+    rooms.get('rm_b')!.read = 1;
+    const page = await open();
+    tall(page);
+    await live(store('rm_b', 'b two'));
+    lagging = 1;
+    await lose(async () => {
+      await go(page, 'beta');
+      await settle(100);
+    });
+    expect(texts(page)).toEqual(['b one', 'b two']);
+    expect(page.timeline.scrollTop).toBe(1000); // at the line above it, not past it
+    await flush();
+    expect(rooms.get('rm_b')!.read).toBe(1);
   });
 
   it('keeps a message that was not sent', async () => {
@@ -330,6 +447,7 @@ describe('after a lost connection', () => {
       for (let i = 2; i <= 700; i++) store('rm_a', `a ${i}`);
       release = gate((u) => u.includes('source=primary'));
     });
+    await waitFor(() => expect(asked.some((u) => u.includes('source=primary'))).toBe(true), { timeout: 10_000 });
     await live(store('rm_a', 'a 701'));
     await release();
     expect(texts(page)).toHaveLength(51);
@@ -394,6 +512,7 @@ describe('a message too long for the socket', () => {
     await long(store('rm_a', 'a long'));
     await settle();
     expect(texts(page)).toEqual(['a one', 'a long']);
+    expect(asked.filter((u) => u.endsWith('/messages/rm_a_m2'))).toEqual([]); // catching up brought it
     await flush();
     expect(rooms.get('rm_a')!.read).toBe(2);
     scrollUp(page);
