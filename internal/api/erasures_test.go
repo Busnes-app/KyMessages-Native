@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -84,6 +86,16 @@ func textsLeft(t *testing.T, srv http.Handler, room, tok string) int {
 	return strings.Count(rec.Body.String(), "TESTDEVICE01")
 }
 
+// recorded counts the erasures recorded complete.
+func recorded(t *testing.T, st store.Store) int {
+	t.Helper()
+	_, n, err := st.Audit().ListAuditRecords(t.Context(), 0, 100, "sso.user_erased")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
 // An erasure too large for one delivery is answered 503 in time, with everything hidden already.
 // It goes on by itself on another replica, and only then a repeat is 200.
 func TestErasureGoesOnAfterItsDelivery(t *testing.T) {
@@ -133,15 +145,22 @@ func TestErasureGoesOnAfterItsDelivery(t *testing.T) {
 	if open, err := bs.Store.Chat().OpenErasures(t.Context()); err != nil || len(open) != 0 {
 		t.Fatalf("open after the worker: %+v %v", open, err)
 	}
+	// Without files, both ways record it at once and leave nothing to the file sweep.
+	if n := recorded(t, bs.Store); n != 1 {
+		t.Fatalf("%d erasures recorded complete after the worker, want 1", n)
+	}
+	if rec := postErasedOnly(t, srv, carol.SSOSubject, replicaOrgA); rec.Code != http.StatusOK || recorded(t, bs.Store) != 2 {
+		t.Fatalf("carol's delivery = %d %s, %d recorded complete, want 2", rec.Code, rec.Body, recorded(t, bs.Store))
+	}
 	bs.set(alice.ID, nil)
 	if rec := postErasedOnly(t, srv, alice.SSOSubject, replicaOrgA); rec.Code != http.StatusOK {
 		t.Fatalf("repeat = %d %s", rec.Code, rec.Body)
 	}
 }
 
-// An erasure that keeps failing holds up no other, and /readyz names it once it is late.
+// An erasure that keeps failing holds up no other, and the log and /readyz name it once it is late.
+// Not parallel: it reads the log.
 func TestFailingErasureIsReportedAndHoldsUpNoOther(t *testing.T) {
-	t.Parallel()
 	db := testdb.Config(t)
 	bs := &batchStore{next: map[string]func(context.Context) error{}}
 	srv, _, st, _ := newReplicasOn(t, db, func(st store.Store) store.Store {
@@ -178,9 +197,17 @@ func TestFailingErasureIsReportedAndHoldsUpNoOther(t *testing.T) {
 	if err := srv.EnforceTenancyFreshness(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if err := srv.ContinueErasures(t.Context(), func() bool { return true }); !errors.Is(err, broken) {
-		t.Fatalf("run = %v, want the failure", err)
+	run := func(alerts int) {
+		t.Helper()
+		var logged bytes.Buffer
+		log.SetOutput(&logged)
+		err := srv.ContinueErasures(t.Context(), func() bool { return true })
+		log.SetOutput(os.Stderr)
+		if out := logged.String(); !errors.Is(err, broken) || strings.Count(out, "[ERASURE] ALERT: the erasure of user usr_fe_a") != alerts {
+			t.Fatalf("run = %v with the log %q, want the failure and %d alerts", err, out, alerts)
+		}
 	}
+	run(0)
 	if open, err := st.Chat().OpenErasures(t.Context()); err != nil || len(open) != 1 || open[0].OwnerID != "usr_fe_a" {
 		t.Fatalf("open: %+v %v, want only the failing one", open, err)
 	}
@@ -189,6 +216,8 @@ func TestFailingErasureIsReportedAndHoldsUpNoOther(t *testing.T) {
 		t.Fatal(err)
 	}
 	readyz(`{"erasures":"overdue","status":"ok"}`)
+	run(1)
+	run(0) // not again within erasureAlertEvery
 	bs.set("usr_fe_a", nil)
 	if err := srv.ContinueErasures(t.Context(), func() bool { return true }); err != nil {
 		t.Fatal(err)
