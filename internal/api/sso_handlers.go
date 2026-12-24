@@ -338,6 +338,10 @@ func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request
 
 	// The session is as fresh as the IdP's signed auth_time; a missing one never passes step-up.
 	sess, _, err := s.sessions.IssueFreshSession(r.Context(), w, r, user, claims.AuthenticatedAt, store.SSOSession{Issuer: claims.Issuer, SID: claims.SessionID, IssuedAt: claims.IssuedAt, Generation: generation, ExportOnly: exportOnly})
+	if errors.Is(err, store.ErrNotFound) { // their access ended meanwhile
+		fail(http.StatusUnauthorized, "Suite sign-in failed; try again")
+		return
+	}
 	if err != nil {
 		fail(http.StatusInternalServerError, "Session creation failed")
 		return

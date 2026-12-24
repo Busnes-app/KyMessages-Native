@@ -217,6 +217,103 @@ func TestRemovalOfAPersonWithoutAnAccountCreatesNone(t *testing.T) {
 	}
 }
 
+// A sign-in that is under way when the account is removed is refused. Somebody new with that name gets
+// in afterwards.
+func TestDeletionRefusesASignInUnderWay(t *testing.T) {
+	t.Parallel()
+	for _, multi := range []bool{false, true} {
+		t.Run(fmt.Sprintf("multi=%t", multi), func(t *testing.T) {
+			t.Parallel()
+			p := newUnknownPerson(t, multi)
+			if code := p.deliver(t, "user.created", uuid.NewString(), 1); code != http.StatusOK {
+				t.Fatalf("creation = %d", code)
+			}
+			w := p.duringSignIn(t, func() {
+				if code := p.deliver(t, "user.deleted", uuid.NewString(), 2); code != http.StatusOK {
+					t.Errorf("deletion = %d, want 200", code)
+				}
+			})
+			if sessionCookie(w) != nil || w.Code != http.StatusUnauthorized {
+				t.Fatalf("the sign-in under way = %d, want 401 without a session", w.Code)
+			}
+			p.expectNoAccount(t, "the deletion")
+
+			p.claims["sub"], p.claims["iat"] = "new-sub", time.Now().Unix()+2
+			if w := p.idp.signIn(p.first, p.claims); sessionCookie(w) == nil {
+				t.Fatalf("somebody new with that name = %d %s", w.Code, w.Body)
+			}
+		})
+	}
+}
+
+// The same for the apps' sign-in, and after an erasure or a reset, which leaves the account.
+func TestRemovalRefusesAnAppSignInUnderWay(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	event := store.DirectoryEvent{ID: "event", Revision: 5}
+	for name, c := range map[string]struct {
+		account bool
+		stays   bool
+		want    int
+		remove  func(e *keyringEnv, u *store.User) error
+	}{
+		"deletion": {account: true, want: http.StatusUnauthorized, remove: func(e *keyringEnv, u *store.User) error {
+			_, err := e.st.Users().DeleteDirectoryUser(ctx, u, e.idp.issuer, event)
+			return err
+		}},
+		"reset": {account: true, stays: true, want: http.StatusUnauthorized, remove: func(e *keyringEnv, u *store.User) error {
+			_, err := e.st.Users().ResetDirectoryMFA(ctx, u, e.idp.issuer, event)
+			return err
+		}},
+		"deletion before the first sign-in": {want: http.StatusUnauthorized, remove: func(e *keyringEnv, u *store.User) error {
+			_, err := e.st.Users().FenceDirectorySubject(ctx, u, e.idp.issuer, event)
+			return err
+		}},
+		"erasure before the first sign-in": {want: http.StatusForbidden, remove: func(e *keyringEnv, u *store.User) error {
+			return e.st.Chat().RememberErasedSubject(ctx, u.SSOSubject, u.OrgID)
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newKeyringEnv(t)
+			u := &store.User{SSOProvider: "kyidentity", SSOSubject: "app-sub", OrgID: keyringOrg}
+			if c.account {
+				u.ID, u.Username, u.Role, u.Status = "usr_app", "app-sub", "user", "active"
+				if err := e.st.Users().CreateUser(ctx, u); err != nil {
+					t.Fatal(err)
+				}
+			}
+			e.idp.mu.Lock()
+			e.idp.onToken = func() {
+				if err := c.remove(e, u); err != nil {
+					t.Error(err)
+				}
+			}
+			e.idp.mu.Unlock()
+			claims := keyringClaims("app-sub", true)
+			claims["iat"] = time.Now().Unix() + 30
+			w, token := e.nativeToken(t, "203.0.113.9:1", "app-sub", "sid", claims)
+			if w.Code != c.want || token != "" {
+				t.Fatalf("the sign-in under way = %d %s, want %d", w.Code, w.Body, c.want)
+			}
+			if u, err := e.st.Users().GetUserBySSO(ctx, "kyidentity", "app-sub"); c.stays && err != nil || !c.stays && !errors.Is(err, store.ErrNotFound) {
+				t.Fatalf("account after it: %+v, %v", u, err)
+			}
+
+			e.idp.mu.Lock()
+			e.idp.onToken = nil
+			e.idp.mu.Unlock()
+			claims = keyringClaims("new-sub", true)
+			if !c.stays {
+				claims["preferred_username"] = "app-sub"
+			}
+			if w, token := e.nativeToken(t, "203.0.113.9:1", "new-sub", "sid2", claims); token == "" {
+				t.Fatalf("somebody new with that name = %d %s", w.Code, w.Body)
+			}
+		})
+	}
+}
+
 // An account created between the reset's look-up and its write is not taken for a missing one:
 // nothing is spent, so the repeat ends that account's sessions.
 func TestResetDoesNotMissAnAccountCreatedMeanwhile(t *testing.T) {

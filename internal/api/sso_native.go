@@ -328,6 +328,10 @@ func (s *Server) handleNativeKeyringExchange(w http.ResponseWriter, r *http.Requ
 		IssuedAt:   claims.IssuedAt,
 		Generation: generation,
 	})
+	if errors.Is(err, store.ErrNotFound) { // their access ended meanwhile
+		s.writeError(w, http.StatusUnauthorized, "Suite sign-in failed; try again")
+		return
+	}
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, "Session creation failed")
 		return

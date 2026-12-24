@@ -91,7 +91,7 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   An accepted profile/deletion resend at revision -1 advances that generation atomically;
   global event IDs remain spent across generations. Resets for a person without an account
   are recorded with a subject fence (`fenceMissingPerson`: `sso_subject_revocations`, under `lockSSOIdentity`) and create no
-  user, and so are removals (`FenceDirectorySubject`). `CreateSSOUser` creates a first sign-in's account under the same lock and refuses a
+  user, and so are removals (`FenceDirectorySubject`); `DeleteDirectoryUser` leaves the same fence, since the account's own goes with its row. `CreateSSOUser` creates a first sign-in's account under the same lock and refuses a
   fenced sign-in (`TestDirectoryEventAndFirstSignInWaitForEachOther`). Managed MFA resets share the
   ledger and do not rewrite a profile or advance its revision. `ApplyInstallerDirectory` requires the narrowed org_id and
   compares it even on a duplicate before changing authority or accepting the event; with `paused` it sets

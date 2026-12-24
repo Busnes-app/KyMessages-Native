@@ -34,7 +34,7 @@ func TestTakingAccessEndsBotTokensInItsTransaction(t *testing.T) {
 			return err
 		}},
 		"deletion": {"kyidentity", false, func(s *SQLStore, u *User) error {
-			_, err := s.Users().DeleteDirectoryUser(ctx, u, event())
+			_, err := s.Users().DeleteDirectoryUser(ctx, u, "https://id.example", event())
 			return err
 		}},
 		"SCIM, another role": {"scim", false, func(s *SQLStore, u *User) error {
@@ -108,7 +108,7 @@ var takeAccess = map[string]struct {
 		return err
 	}},
 	"deletion": {"kyidentity", false, func(s *SQLStore, u *User) error {
-		_, err := s.Users().DeleteDirectoryUser(context.Background(), u, DirectoryEvent{ID: "event", Revision: 2})
+		_, err := s.Users().DeleteDirectoryUser(context.Background(), u, "https://id.example", DirectoryEvent{ID: "event", Revision: 2})
 		return err
 	}},
 	"installer, MFA reset": {"kyidentity", true, func(s *SQLStore, u *User) error {
