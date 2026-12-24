@@ -124,11 +124,7 @@ func (m *CallManager) leaseLocked(c *activeCall) store.CallLease {
 // ownedRoom is serialized by the room stripe. A new generation recovers the persisted
 // call identity/policy, retires old media and requires peers to rejoin with fresh credentials.
 func (m *CallManager) ownedRoom(ctx context.Context, tenant, room string) (*activeCall, error) {
-	return m.ownedRoomDraining(ctx, tenant, room, m.drainOrg(tenant))
-}
-
-func (m *CallManager) drainOrg(tenant string) func(context.Context) error {
-	return func(ctx context.Context) error { return m.drainOpenCleanup(ctx, tenant) }
+	return m.ownedRoomDraining(ctx, tenant, room, m.drainOrg(tenant, nil))
 }
 
 func (m *CallManager) ownedRoomDraining(ctx context.Context, tenant, room string, drain func(context.Context) error) (*activeCall, error) {
@@ -401,6 +397,7 @@ func (m *CallManager) joinOwned(ctx context.Context, req JoinCallRequest) (respo
 	full := m.staysDirect(c, mode, place.ok) && m.overDirectLimit(c, candidate)
 	session := c.session
 	m.mu.Unlock()
+	before := session
 	if !created && session.Mode == store.CallModeSFULiveKit && mode == store.CallModeP2PMesh {
 		// Only stepDownOwned may lower privacy after its delay and durable retirement.
 		mode = store.CallModeSFULiveKit
@@ -438,7 +435,11 @@ func (m *CallManager) joinOwned(ctx context.Context, req JoinCallRequest) (respo
 			// to the ring's exact generation; a retry must name its seat's peer.
 			_, err = m.chatStore.PutCallSeatForRing(ctx, &session, seat, m.ringAnswer(req))
 		} else {
-			err = m.chatStore.UpdateCallForSeat(ctx, &session, seat)
+			put := m.chatStore.PutCallSeat // most joins leave the call as it is
+			if session != before {
+				put = m.chatStore.UpdateCallForSeat
+			}
+			err = put(ctx, &session, seat)
 		}
 	}
 	if err != nil {
@@ -455,7 +456,7 @@ func (m *CallManager) joinOwned(ctx context.Context, req JoinCallRequest) (respo
 				c.session = session
 				m.calls[req.RoomID] = c
 				m.mu.Unlock()
-				err = errors.Join(err, m.endOwnedRoom(cleanupCtx, c, m.drainOrg(req.TenantID)))
+				err = errors.Join(err, m.endOwnedRoom(cleanupCtx, c, m.drainOrg(req.TenantID, nil)))
 			} else {
 				err = errors.Join(err, m.chatStore.QueueOwnedCallSeatRemoval(cleanupCtx, &session, seat))
 			}
@@ -548,13 +549,13 @@ func (m *CallManager) retireStaleMedia(ctx context.Context, session store.CallSe
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	stale, err := m.chatStore.RetireStaleCallMedia(ctx, &session, seat, opened)
-	if err != nil || !stale {
+	if err != nil || stale == nil {
 		return false, err
 	}
 	if m.servers != nil && opened {
 		if err := m.media(session).DeleteRoom(ctx, session.LiveKitRoom); err != nil {
 			log.Printf("[CALL] a room opened during a change on call server %s stays queued: %v", session.SFUServer, err)
-		} else if err := m.chatStore.ClearCallEviction(ctx, store.CallEviction{TenantID: session.TenantID, LiveKitRoom: session.LiveKitRoom}); err != nil {
+		} else if err := m.chatStore.ClearCallEviction(ctx, *stale); err != nil {
 			return true, err
 		}
 	}
@@ -680,7 +681,7 @@ func (m *CallManager) expireRoomDisconnect(room string, expected *callPeer, loss
 	if len(lost) == 0 {
 		return
 	}
-	if err := m.leaveOwnedLocked(ctx, room, "", lost); err != nil {
+	if err := m.leaveOwnedLocked(ctx, room, "", lost, nil); err != nil {
 		m.mu.Lock()
 		if c := m.calls[room]; c != nil {
 			for _, p := range lost {
@@ -695,8 +696,8 @@ func (m *CallManager) expireRoomDisconnect(room string, expected *callPeer, loss
 }
 
 // leaveOwned takes user out of the call. lost says that their app lost the call and may come back:
-// then their place is kept for a while.
-func (m *CallManager) leaveOwned(ctx context.Context, room, user string, lost bool) error {
+// then their place is kept for a while. silent is drainCleanup's.
+func (m *CallManager) leaveOwned(ctx context.Context, room, user string, lost bool, silent map[string]bool) error {
 	defer m.lockRoom(room)()
 	call := ""
 	var seat []*callPeer
@@ -713,13 +714,13 @@ func (m *CallManager) leaveOwned(ctx context.Context, room, user string, lost bo
 		}
 	}
 	m.mu.Unlock()
-	err := m.leaveOwnedLocked(ctx, room, user, nil)
+	err := m.leaveOwnedLocked(ctx, room, user, nil, silent)
 	m.keepPlaces(room, call, seat, placeKept)
 	return err
 }
 
 // leaveOwnedLocked removes user, who left or lost access, or the peers whose connection was lost.
-func (m *CallManager) leaveOwnedLocked(ctx context.Context, room, user string, lost []*callPeer) error {
+func (m *CallManager) leaveOwnedLocked(ctx context.Context, room, user string, lost []*callPeer, silent map[string]bool) error {
 	m.mu.Lock()
 	c := m.calls[room]
 	m.mu.Unlock()
@@ -729,7 +730,8 @@ func (m *CallManager) leaveOwnedLocked(ctx context.Context, room, user string, l
 		}
 		return nil
 	}
-	c, err := m.ownedRoom(ctx, c.session.TenantID, room)
+	drain := m.drainOrg(c.session.TenantID, silent)
+	c, err := m.ownedRoomDraining(ctx, c.session.TenantID, room, drain)
 	if err != nil {
 		return err
 	}
@@ -750,7 +752,7 @@ func (m *CallManager) leaveOwnedLocked(ctx context.Context, room, user string, l
 		if err := m.chatStore.QueueOwnedCallSeatRemoval(ctx, &c.session, removed...); err != nil {
 			return err
 		}
-		c, err = m.ownedRoom(ctx, c.session.TenantID, room)
+		c, err = m.ownedRoomDraining(ctx, c.session.TenantID, room, drain)
 		if err != nil {
 			return err
 		}
@@ -776,7 +778,7 @@ func (m *CallManager) leaveOwnedLocked(ctx context.Context, room, user string, l
 		m.mu.Unlock()
 	}
 	m.broadcastState(ctx, room, state)
-	return m.drainOpenCleanup(ctx, c.session.TenantID)
+	return drain(ctx)
 }
 
 func (m *CallManager) escalateOwned(ctx context.Context, room, user, reason string) (*CallStatePayload, error) {
@@ -1105,7 +1107,7 @@ func (m *CallManager) reconcileOwned(ctx context.Context, kept []string) {
 // incomplete SFU departure. Lobby and revocation callbacks retain their retryable queue.
 func (m *CallManager) LeaveCall(ctx context.Context, room, user string) error {
 	if m.routing != nil {
-		return m.leaveOwned(ctx, room, user, false)
+		return m.leaveOwned(ctx, room, user, false, nil)
 	}
 	return m.leaveSingle(ctx, room, user, nil)
 }
@@ -1114,7 +1116,7 @@ func (m *CallManager) LeaveCall(ctx context.Context, room, user string) error {
 // person's place for a while.
 func (m *CallManager) LeaveLostCall(ctx context.Context, room, user string) error {
 	if m.routing != nil {
-		return m.leaveOwned(ctx, room, user, true)
+		return m.leaveOwned(ctx, room, user, true, nil)
 	}
 	return m.leaveSingle(ctx, room, user, nil)
 }

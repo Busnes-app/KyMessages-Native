@@ -39,6 +39,9 @@ the file ends those rooms, and they hold up the same things as a lost server's (
 changes over to the file, run `status` with the file while KyMessages still runs with `KY_LIVEKIT_URL`, and
 wait until that line is gone.
 
+Go back from the file to `KY_LIVEKIT_URL` only when `status` shows no rooms still to be ended for any server of
+the file. The one server would be asked about the others' rooms too, and its "not found" would count as their end.
+
 | State | Meaning |
 |---|---|
 | `closed` | Nobody gets in. Calls that need a call server read "Calls are interrupted. Please try again shortly." Direct calls go on. |

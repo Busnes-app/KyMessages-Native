@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -161,7 +162,7 @@ func TestSwitchToTheOtherCallServer(t *testing.T) {
 	c.command(store.CallServerCommand{Op: "prepare", Server: "b", Fenced: "a", From: 3})
 	// Also a room that is written down only now, by a replica that opened it before the fence.
 	late := store.CallSession{ID: "gone", TenantID: routedOrg, RoomID: c.room, LiveKitRoom: "late", SFUServer: "a", SFUGeneration: 2}
-	if stale, err := c.st.Chat().RetireStaleCallMedia(ctx, &late, store.CallSeat{}, false); err != nil || !stale {
+	if stale, err := c.st.Chat().RetireStaleCallMedia(ctx, &late, store.CallSeat{}, false); err != nil || stale == nil {
 		t.Fatal(stale, err)
 	}
 	if err := m.DrainCleanup(ctx, routedOrg, ""); err != nil {
@@ -240,6 +241,10 @@ func switchWhileARoomIsOpened(t *testing.T, prepare *store.CallServerCommand, do
 	}
 	if c.a.live(room) != down {
 		t.Errorf("prepared %v, server down %v: the room opened during the switch stays %v", prepare, down, c.a.live(room))
+	}
+	queued, err := c.st.Chat().PendingCallEvictions(ctx, routedOrg, "", 9)
+	if waits := slices.ContainsFunc(queued, func(e store.CallEviction) bool { return e.PeerID == "" }); err != nil || waits != down {
+		t.Errorf("prepared %v, server down %v: still queued: %+v %v", prepare, down, queued, err)
 	}
 	if err := m.DrainCleanup(ctx, routedOrg, ""); down && err == nil {
 		t.Errorf("prepared %v: the room opened during the switch counts as gone", prepare)
@@ -342,10 +347,10 @@ func TestSilentCallServerIsAskedOnce(t *testing.T) {
 	ctx := context.Background()
 	c := newCallCell(t)
 	var asked atomic.Int32
-	var answer http.HandlerFunc
+	var answer atomic.Pointer[http.HandlerFunc] // a cut-off request may still read it
 	silent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		asked.Add(1)
-		answer(w, r)
+		(*answer.Load())(w, r)
 	}))
 	defer silent.Close()
 	m, _ := c.replica()
@@ -354,7 +359,7 @@ func TestSilentCallServerIsAskedOnce(t *testing.T) {
 		for _, room := range []string{"1", "2", "3"} {
 			c.a.rooms[server+room] = true
 			s := store.CallSession{ID: "gone", TenantID: routedOrg, RoomID: c.room, LiveKitRoom: server + room, SFUServer: server, SFUGeneration: 2}
-			if stale, err := c.st.Chat().RetireStaleCallMedia(ctx, &s, store.CallSeat{}, true); err != nil || !stale {
+			if stale, err := c.st.Chat().RetireStaleCallMedia(ctx, &s, store.CallSeat{}, true); err != nil || stale == nil {
 				t.Fatal(stale, err)
 			}
 		}
@@ -367,7 +372,7 @@ func TestSilentCallServerIsAskedOnce(t *testing.T) {
 			<-r.Context().Done()
 		},
 	} {
-		answer = handler
+		answer.Store(&handler)
 		asked.Store(0)
 		begun := time.Now()
 		if err := m.DrainCleanup(ctx, routedOrg, ""); !errors.Is(err, errSFUNoAnswer) {
@@ -553,5 +558,161 @@ func TestRemovalWaitsForAClosedCallServer(t *testing.T) {
 	}
 	if err := owner.Remove(ctx, c.room, bob.UserID); err != nil {
 		t.Errorf("once more: %v", err)
+	}
+}
+
+// watchedChat counts what calls write, and runs beforeClear once before a retirement is cleared.
+type watchedChat struct {
+	store.ChatStore
+	callsWritten, erasuresChecked atomic.Int32
+	beforeClear                   func()
+}
+
+func watch(m *CallManager) *watchedChat {
+	w := &watchedChat{ChatStore: m.chatStore}
+	m.chatStore = w
+	return w
+}
+
+func (w *watchedChat) UpdateCallForSeat(ctx context.Context, cs *store.CallSession, seat store.CallSeat) error {
+	w.callsWritten.Add(1)
+	return w.ChatStore.UpdateCallForSeat(ctx, cs, seat)
+}
+
+func (w *watchedChat) ClearPendingBlobDeletes(ctx context.Context, refs []store.BlobRef) error {
+	w.erasuresChecked.Add(1)
+	return w.ChatStore.ClearPendingBlobDeletes(ctx, refs)
+}
+
+func (w *watchedChat) ClearCallEviction(ctx context.Context, e store.CallEviction) error {
+	if run := w.beforeClear; run != nil {
+		w.beforeClear = nil
+		run()
+	}
+	return w.ChatStore.ClearCallEviction(ctx, e)
+}
+
+// One replica has deleted a room, and before it writes that down another one opens the room again and
+// queues it: the reopened room goes too.
+func TestRoomReopenedWhileItsRetirementIsCleared(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	c := newCallCell(t)
+	m, _ := c.replica()
+	gone := store.CallSession{ID: "gone", TenantID: routedOrg, RoomID: c.room, LiveKitRoom: "again", SFUServer: "a", SFUGeneration: 2}
+	if e, err := c.st.Chat().RetireStaleCallMedia(ctx, &gone, store.CallSeat{}, false); err != nil || e == nil {
+		t.Fatal(e, err)
+	}
+	c.command(store.CallServerCommand{Op: "close", Server: "a", From: 2})
+	watch(m).beforeClear = func() {
+		if err := c.a.client.CreateRoom(ctx, gone.LiveKitRoom, c.room); err != nil {
+			t.Error(err)
+		}
+		if e, err := c.st.Chat().RetireStaleCallMedia(ctx, &gone, store.CallSeat{}, true); err != nil || e == nil || e.Generation != 3 {
+			t.Errorf("%+v %v", e, err)
+		}
+	}
+	if err := m.DrainCleanup(ctx, routedOrg, ""); err != nil {
+		t.Fatal(err)
+	}
+	if c.a.live(gone.LiveKitRoom) {
+		t.Error("the reopened room stays, and nothing is queued for it")
+	}
+}
+
+// An erasure with nothing left to wait for is complete although another org's room can't be ended.
+func TestErasureCompletesBesideAFailingRetirement(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	c := newCallCell(t)
+	m, _ := c.replica()
+	const other = "00000000-0000-4000-8000-0000000000d1"
+	seedOrgRoom(t, c.st, other, "other-one", "other-two")
+	stuck := store.CallSession{ID: "gone", TenantID: other, RoomID: "gone", LiveKitRoom: "stuck", SFUServer: "a", SFUGeneration: 2}
+	if e, err := c.st.Chat().RetireStaleCallMedia(ctx, &stuck, store.CallSeat{}, false); err != nil || e == nil {
+		t.Fatal(e, err)
+	}
+	bob, err := c.st.Users().GetUserByID(ctx, c.bob.UserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.st.Chat().EraseUser(ctx, routedOrg, bob); err != nil {
+		t.Fatal(err)
+	}
+	c.a.off(true)
+	if err := m.DrainCleanup(ctx, "", ""); !errors.Is(err, errSFUNoAnswer) {
+		t.Fatalf("%v, want the failure of the other org's room", err)
+	}
+	if _, n, err := c.st.Audit().ListAuditRecords(ctx, 0, 9, "sso.user_erased"); err != nil || n != 1 {
+		t.Errorf("%d erasures recorded complete, want 1: %v", n, err)
+	}
+}
+
+// Taking someone out of a call asks a LiveKit that doesn't answer once, with one configured LiveKit
+// and with several, and of someone who was in no call it writes nothing about erasures.
+func TestRemovalAsksASilentLiveKitOnce(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for _, several := range []bool{false, true} {
+		for _, last := range []bool{false, true} {
+			c := newCallCell(t)
+			m, _ := c.replica()
+			if !several {
+				m = NewCallManager(c.st.Chat(), NewHub(&captureBus{}), c.a.client, nil)
+				m.EnableRoomRouting()
+			}
+			w := watch(m)
+			if err := m.Remove(ctx, c.room, c.bob.UserID); err != nil || w.erasuresChecked.Load() != 0 {
+				t.Errorf("several %v: a removal without a call: %d writes, %v", several, w.erasuresChecked.Load(), err)
+			}
+			people := []JoinCallRequest{c.alice, c.bob}
+			if last {
+				people = people[:1]
+			}
+			for _, who := range people {
+				if j, err := m.Join(ctx, who); err != nil || j.Mode != store.CallModeSFULiveKit {
+					t.Fatalf("%+v %v", j, err)
+				}
+			}
+			var asked atomic.Int32
+			c.a.mu.Lock()
+			c.a.fail = func(method, _ string) bool {
+				if method == "DeleteRoom" {
+					asked.Add(1)
+				}
+				return true
+			}
+			c.a.mu.Unlock()
+			if err := m.Remove(ctx, c.room, c.alice.UserID); err == nil {
+				t.Errorf("several %v, last %v: the room counts as gone", several, last)
+			}
+			if n := asked.Load(); n != 1 {
+				t.Errorf("several %v, last %v: asked %d times", several, last, n)
+			}
+		}
+	}
+}
+
+// Joining writes the call only when it changes it.
+func TestJoinWritesTheCallOnlyWhenItChanges(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	c := newCallCell(t)
+	m, _ := c.replica()
+	w := watch(m)
+	for i, step := range []struct {
+		who     JoinCallRequest
+		mode    string
+		written int32
+	}{
+		{c.bob, store.CallModeP2PMesh, 0}, // starts it
+		{c.bob, store.CallModeP2PMesh, 0},
+		{c.alice, store.CallModeSFULiveKit, 1}, // wants the relay
+		{c.alice, store.CallModeSFULiveKit, 1},
+		{c.bob, store.CallModeSFULiveKit, 1},
+	} {
+		if j, err := m.Join(ctx, step.who); err != nil || string(j.Mode) != string(step.mode) || w.callsWritten.Load() != step.written {
+			t.Errorf("join %d: %+v %v, the call written %d times, want %d", i, j, err, w.callsWritten.Load(), step.written)
+		}
 	}
 }
