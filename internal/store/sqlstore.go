@@ -960,7 +960,8 @@ func (u *userStore) CompletePasswordChange(ctx context.Context, userID, oldHash,
 	})
 }
 
-// ResetAdminPassword is the operator recovery path, including disabled local accounts.
+// ResetAdminPassword is the operator recovery path, including disabled local accounts. The account's
+// bot tokens end with its sessions: whoever had it may have made them.
 func (u *userStore) ResetAdminPassword(ctx context.Context, userID, newHash string) error {
 	tx, err := u.store.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -980,6 +981,9 @@ func (u *userStore) ResetAdminPassword(ctx context.Context, userID, newHash stri
 		return ErrNotFound
 	}
 	if err := u.revokePasswordGrants(ctx, tx, userID, "operator reset; sessions revoked", "", now); err != nil {
+		return err
+	}
+	if err := revokeOwnerAgents(ctx, u.store, tx, userID); err != nil {
 		return err
 	}
 	return tx.Commit()

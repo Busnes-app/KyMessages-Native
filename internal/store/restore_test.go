@@ -45,7 +45,7 @@ func seedGrants(t *testing.T, st store.Store) (roomID, callID, agentID string) {
 		OwnerUserID: "u",
 		TokenHash:   "agent-token-hash",
 		TokenState:  store.AgentTokenActive,
-		CreatedBy:   "u",
+		CreatedBy:   "admin",
 		CreatedAt:   now,
 	}
 	if err := st.Agents().CreateAgent(ctx, agent); err != nil {
