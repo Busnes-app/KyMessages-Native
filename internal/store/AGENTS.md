@@ -344,7 +344,7 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   emptied, `deleted_at` set, row kept). KyIdentity first records `RememberErasedSubject`; the API then runs `DeactivateForErasure` (status
   `deleted`) and drops every grant, then `BeginErasure` removes the few rows and lists what can be many in `user_erasure_rooms`
   (migration 92): each room with messages of the person or a bot, and one row with an empty `room_id` for reactions and uploads.
-  `EraseNext` does one batch (`erasureBatch`, 1,000) per transaction without the org's quota lock (a deadlock undoes it, and the next call does it again) and queues the blobs of the rows it
+  `EraseNext` does one batch per transaction (it goes through at most 1,000 messages of a room, `erasureBatch`, and changes at most 250 rows of a kind, `erasureRows`) without the org's quota lock (a deadlock undoes it, and the next call does it again) and queues the blobs of the rows it
   deletes (and every retained copy) in `pending_blob_deletes`; a row leaves the list with its last batch. **While a row is there, every
   read must treat what it names as deleted**: `messageColumns` (`hideErasing`), `MessageStates`, `AddReaction`, reactions and attachments
   (`notErasingUploader`). A new read of these tables does the same (`TestErasureIsHiddenFromItsFirstStep`). `EraseUser` is all of it in one call.

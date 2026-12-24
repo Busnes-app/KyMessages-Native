@@ -269,6 +269,39 @@ func TestErasureIsHiddenFromItsFirstStep(t *testing.T) {
 	}
 }
 
+// A batch changes at most erasureRows messages (2 in these tests), also where every one is the
+// person's, and the next one goes on right behind it.
+func TestErasureBatchIsLimitedByTheRowsItChanges(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newErasureFixture(t)
+	for n := range 7 {
+		if _, _, err := f.st.Chat().CreateMessage(ctx, store.CreateMessageParams{TenantID: batchOrg, RoomID: "bobs", SenderID: f.alice.ID, SenderName: f.alice.DisplayName, Body: fmt.Sprintf("in a row %d", n), Encoding: store.MessageEncodingPlainV1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.begin(t, f.st)
+	left := func() int {
+		t.Helper()
+		return f.count(t, `SELECT COUNT(*) FROM messages WHERE sender_id IN ('alice', 'robot') AND body <> ''`)
+	}
+	for before, open := left(), true; open; {
+		var err error
+		if _, open, err = f.st.Chat().EraseNext(ctx, f.alice.ID); err != nil {
+			t.Fatal(err)
+		}
+		now := left()
+		if before-now > 2 {
+			t.Fatalf("one batch changed %d messages, want 2 at most", before-now)
+		}
+		before = now
+	}
+	if n := left(); n != 0 {
+		t.Fatalf("%d messages were left out", n)
+	}
+	f.expectGone(t)
+}
+
 // With no file to wait for, only the open rows keep an erasure from being recorded complete.
 func TestOpenErasureIsNotRecordedComplete(t *testing.T) {
 	t.Parallel()

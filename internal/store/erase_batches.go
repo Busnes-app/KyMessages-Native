@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"time"
 )
 
@@ -174,9 +175,13 @@ func (c *chatStore) listErasureRoomsTx(ctx context.Context, tx *sql.Tx, tenantID
 	return nil
 }
 
-// erasureBatch is how much of a room, counted in messages of anybody, one EraseNext goes through,
-// and how many reactions or uploads it deletes. The store's tests set it lower.
+// erasureBatch is how much of a room, counted in messages of anybody, one EraseNext goes through at
+// most. The store's tests set it and erasureRows lower.
 var erasureBatch int64 = 1000
+
+// erasureRows is how many messages, or reactions and uploads, one EraseNext changes at most: in a
+// direct message all of a batch may be the actor's, and its row locks last as long as the batch.
+var erasureRows int64 = 250
 
 // EraseNext does the next batch of the erasure of ownerID in its own transaction and reports
 // whether anything is left. A row leaves the list with the batch that finds nothing more under it,
@@ -224,7 +229,7 @@ func (c *chatStore) eraseNextTx(ctx context.Context, ownerID string) (refs []Blo
 	if w.room == "" {
 		refs, uploaders, done, err = c.eraseUploadsTx(ctx, tx, w.tenant, w.actor)
 	} else {
-		refs, uploaders, done, err = c.eraseRoomTx(ctx, tx, w.tenant, w.room, w.actor, w.whole != 0, w.next, w.since)
+		refs, uploaders, w.next, done, err = c.eraseRoomTx(ctx, tx, w.tenant, w.room, w.actor, w.whole != 0, w.next, w.since)
 	}
 	if err != nil {
 		return nil, true, err
@@ -235,7 +240,7 @@ func (c *chatStore) eraseNextTx(ctx context.Context, ownerID string) (refs []Blo
 	if done {
 		_, err = tx.ExecContext(ctx, c.store.rebind(`DELETE FROM user_erasure_rooms WHERE actor_id = ? AND room_id = ?`), w.actor, w.room)
 	} else if w.room != "" {
-		_, err = tx.ExecContext(ctx, c.store.rebind(`UPDATE user_erasure_rooms SET next_seq = ? WHERE actor_id = ? AND room_id = ?`), w.next+erasureBatch, w.actor, w.room)
+		_, err = tx.ExecContext(ctx, c.store.rebind(`UPDATE user_erasure_rooms SET next_seq = ? WHERE actor_id = ? AND room_id = ?`), w.next, w.actor, w.room)
 	}
 	if err != nil {
 		return nil, true, err
@@ -269,62 +274,72 @@ func (c *chatStore) OpenErasures(ctx context.Context) ([]OpenErasure, error) {
 	return out, rows.Err()
 }
 
-// eraseRoomTx goes through the next erasureBatch messages of a room: the actor's become tombstones,
-// or, in a room that goes whole, everybody's go, and at the end the room itself.
-func (c *chatStore) eraseRoomTx(ctx context.Context, tx *sql.Tx, tenantID, roomID, actorID string, whole bool, next, since int64) (refs []BlobRef, uploaders map[BlobRef]string, done bool, err error) {
+// eraseRoomTx goes through the next erasureBatch messages of a room, or fewer once erasureRows of
+// them change: the actor's become tombstones, or, in a room that goes whole, everybody's go, and at the
+// end the room itself. end is where the next batch begins.
+func (c *chatStore) eraseRoomTx(ctx context.Context, tx *sql.Tx, tenantID, roomID, actorID string, whole bool, next, since int64) (refs []BlobRef, uploaders map[BlobRef]string, end int64, done bool, err error) {
 	var last int64
 	err = tx.QueryRowContext(ctx, c.store.rebind(`SELECT last_seq FROM rooms WHERE tenant_id = ? AND id = ?`), tenantID, roomID).Scan(&last)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil, true, nil // deleted meanwhile, with everything in it
+		return nil, nil, next, true, nil // deleted meanwhile, with everything in it
 	}
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, next, false, err
 	}
-	window, args := `room_id = ? AND seq >= ? AND seq < ?`, []any{roomID, next, next + erasureBatch}
+	end = next + erasureBatch
+	window, args := `room_id = ? AND seq >= ? AND seq < ?`, []any{roomID, next, end}
 	if !whole {
 		window, args = window+` AND sender_id = ?`, append(args, actorID)
 	}
+	var full int64
+	err = tx.QueryRowContext(ctx, c.store.rebind(`SELECT seq FROM messages WHERE `+window+` ORDER BY seq LIMIT 1 OFFSET ?`), append(slices.Clone(args), erasureRows-1)...).Scan(&full)
+	if err == nil {
+		end = full + 1
+		args[2] = end
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, next, false, err
+	}
 	refs, uploaders, err = blobRefs(tx.QueryContext(ctx, c.store.rebind(`DELETE FROM attachments WHERE message_id IN (SELECT id FROM messages WHERE `+window+`) RETURNING id, tenant_id, blob_key, uploader_id`), args...))
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, next, false, err
 	}
-	done = next+erasureBatch > last
+	done = end > last
 	if !whole {
 		_, err = tx.ExecContext(ctx, c.store.rebind(`UPDATE messages SET body = '', original_body = '', sender_name = '', deleted_at = COALESCE(deleted_at, ?) WHERE `+window), append([]any{since}, args...)...)
-		return refs, uploaders, done, err
+		return refs, uploaders, end, done, err
 	}
 	for _, q := range []string{`DELETE FROM message_reactions WHERE message_id IN (SELECT id FROM messages WHERE ` + window + `)`, `DELETE FROM messages WHERE ` + window} {
 		if _, err := tx.ExecContext(ctx, c.store.rebind(q), args...); err != nil {
-			return nil, nil, false, err
+			return nil, nil, next, false, err
 		}
 	}
 	if !done {
-		return refs, uploaders, false, nil
+		return refs, uploaders, end, false, nil
 	}
 	staged, by, err := blobRefs(tx.QueryContext(ctx, c.store.rebind(`DELETE FROM attachments WHERE room_id = ? RETURNING id, tenant_id, blob_key, uploader_id`), roomID))
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, next, false, err
 	}
 	for ref, uploader := range by {
 		uploaders[ref] = uploader
 	}
 	_, err = tx.ExecContext(ctx, c.store.rebind(`DELETE FROM rooms WHERE tenant_id = ? AND id = ?`), tenantID, roomID)
-	return append(refs, staged...), uploaders, true, err
+	return append(refs, staged...), uploaders, end, true, err
 }
 
-// eraseUploadsTx deletes the next erasureBatch reactions of the actor and as many of their uploads
+// eraseUploadsTx deletes the next erasureRows reactions of the actor and as many of their uploads
 // that no message of theirs led to.
 func (c *chatStore) eraseUploadsTx(ctx context.Context, tx *sql.Tx, tenantID, actorID string) (refs []BlobRef, uploaders map[BlobRef]string, done bool, err error) {
-	refs, uploaders, err = blobRefs(tx.QueryContext(ctx, c.store.rebind(`DELETE FROM attachments WHERE id IN (SELECT id FROM attachments WHERE tenant_id = ? AND uploader_id = ? LIMIT ?) RETURNING id, tenant_id, blob_key, uploader_id`), tenantID, actorID, erasureBatch))
+	refs, uploaders, err = blobRefs(tx.QueryContext(ctx, c.store.rebind(`DELETE FROM attachments WHERE id IN (SELECT id FROM attachments WHERE tenant_id = ? AND uploader_id = ? LIMIT ?) RETURNING id, tenant_id, blob_key, uploader_id`), tenantID, actorID, erasureRows))
 	if err != nil {
 		return nil, nil, false, err
 	}
-	res, err := tx.ExecContext(ctx, c.store.rebind(`DELETE FROM message_reactions WHERE (message_id, user_id, emoji) IN (SELECT message_id, user_id, emoji FROM message_reactions WHERE user_id = ? LIMIT ?)`), actorID, erasureBatch)
+	res, err := tx.ExecContext(ctx, c.store.rebind(`DELETE FROM message_reactions WHERE (message_id, user_id, emoji) IN (SELECT message_id, user_id, emoji FROM message_reactions WHERE user_id = ? LIMIT ?)`), actorID, erasureRows)
 	if err != nil {
 		return nil, nil, false, err
 	}
 	n, err := res.RowsAffected()
-	return refs, uploaders, n < erasureBatch && int64(len(refs)) < erasureBatch, err
+	return refs, uploaders, n < erasureRows && int64(len(refs)) < erasureRows, err
 }
 
 // blobRefs reads (id, tenant_id, blob_key, uploader_id) rows, the uploaders by blob.
