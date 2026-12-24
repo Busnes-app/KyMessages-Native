@@ -99,7 +99,7 @@ func (e *answersEnv) delivery(t *testing.T, kind string) *delivery {
 	case "user.updated":
 		d.body, d.after = personBody(d.sub, d.org, false, 2), "inactive, signed out, org active"
 	case "user.mfa_reset":
-		d.body, d.after = personBody(d.sub, d.org, true, 2), "active, signed out, org active"
+		d.body, d.after = personBody(d.sub, d.org, true, 2), "active, to sign in again, org active"
 	case "user.deleted":
 		d.body, d.after = personBody(d.sub, d.org, false, 2), "none, signed out, org active"
 	case "user.erased":
@@ -136,12 +136,14 @@ func (d *delivery) state(t *testing.T) string {
 	}
 	if _, err := d.e.st.Sessions().GetSession(ctx, d.sess); err == nil {
 		signedIn = "signed in"
+	} else if errors.Is(err, store.ErrSessionExpired) {
+		signedIn = "to sign in again"
 	} else if !errors.Is(err, store.ErrNotFound) {
 		t.Fatal(err)
 	}
 	// The bot's token never outlives its owner's session.
-	if _, err := d.e.st.Agents().GetAgentByTokenHash(ctx, "bot-"+d.sess); signedIn == "signed out" && !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("%s: the person is signed out, their bot's token: %v, want it gone", d.kind, err)
+	if _, err := d.e.st.Agents().GetAgentByTokenHash(ctx, "bot-"+d.sess); signedIn != "signed in" && !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("%s: the person's session ended, their bot's token: %v, want it gone", d.kind, err)
 	}
 	if d.kind == "org.suspended" {
 		tenant, err := d.e.st.Chat().GetTenant(ctx, d.org)

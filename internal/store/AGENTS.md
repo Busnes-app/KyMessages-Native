@@ -74,7 +74,10 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   pairings and push subscriptions on upgrade; the new binding columns default to unbound.
   Changing this upgrade policy requires owner approval. Push registrations retain the verified
   originating session's sid; a sid logout removes matching bound registrations atomically.
-- `ApplySSOSignInAgain` is `ApplySSOLogout` with expiry tombstones instead of revocations; a later `ApplySSOLogout` upgrades them.
+- `ApplySSOSignInAgain` is `ApplySSOLogout` with expiry tombstones instead of revocations; a later `ApplySSOLogout` upgrades them. An MFA reset (`endGrants`, both
+  directory routes) does the same: apps delete their data on `session_revoked`, and the person only signs in again. A later
+  sign-out, disabling, deletion or erasure upgrades these too; nothing turns a revocation into an expiry. Each tombstone keeps
+  its session's own sid (`recordSessionEndsTx`), so a logout of another session leaves it alone (`TestMFAResetAsksForANewSignIn`).
 - `SSOGeneration` reads the primary before code exchange. `ApplySSOLogout` persists fences
   by verified issuer/subject/org even before local provisioning. It and grant issuance lock a
   shared `sso_identities` row before the user row. Existing accounts must match subject/org

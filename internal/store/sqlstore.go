@@ -625,7 +625,8 @@ func (u *userStore) ResetDirectoryMFA(ctx context.Context, user *User, issuer st
 	if err := lockSSOIdentity(ctx, u.store, tx, user.SSOSubject, user.OrgID); err != nil {
 		return false, err
 	}
-	if err := revokeSSOGrants(ctx, u.store, tx, user.ID); err != nil {
+	// As expired: the person stays and only signs in again.
+	if err := revokeSSOGrants(ctx, u.store, tx, user.ID, true); err != nil {
 		return false, err
 	}
 	return true, commitKnown(ctx, tx)
@@ -1526,44 +1527,29 @@ func pauseGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string) e
 	return nil
 }
 
+// deleteGrants revokes every grant the user holds, including sessions that had only expired.
 func deleteGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string) error {
+	return endGrants(ctx, st, tx, userID, false)
+}
+
+// endGrants is deleteGrants; expired ends the sessions as expired instead (the app keeps its data
+// and asks for a new sign-in) and leaves every earlier record as it is.
+func endGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string, expired bool) error {
 	if err := st.finalizeSessionRingsTx(ctx, tx, true, `user_id = ?`, userID); err != nil {
 		return err
 	}
 	if err := queueCallSeatsTx(ctx, st, tx, `call_seats.user_id=?`, userID); err != nil {
 		return err
 	}
-	var revokedHashes []string
-	rows, err := tx.QueryContext(ctx, st.rebind(`SELECT token_hash FROM sessions WHERE user_id = ?`), userID)
-	if err != nil {
+	now := time.Now()
+	if err := recordSessionEndsTx(ctx, st, tx, now, expired, `user_id = ?`, userID); err != nil {
 		return err
 	}
-	for rows.Next() {
-		var h string
-		if err := rows.Scan(&h); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		revokedHashes = append(revokedHashes, h)
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return err
-	}
-	_ = rows.Close()
-	if len(revokedHashes) > 0 {
-		if err := recordSessionRevocationsTx(ctx, st, tx, revokedHashes, userID, "", time.Now().UTC(), false); err != nil {
+	if !expired {
+		if err := upgradeExpiredTombstonesTx(ctx, st, tx, userID, "", now); err != nil {
 			return err
 		}
 	}
-	if err := upgradeExpiredTombstonesTx(ctx, st, tx, userID, "", time.Now().UTC()); err != nil {
-		return err
-	}
-	return deleteGrantRows(ctx, st, tx, userID)
-}
-
-// deleteGrantRows deletes the user's grants without recording anything about their sessions.
-func deleteGrantRows(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string) error {
 	// e2ee_pairings: a pending QR offer is a short-lived grant of the account's encryption keys.
 	for _, table := range []string{"sessions", "mfa_challenges", "device_pairings", "push_subscriptions", "e2ee_pairings"} {
 		if _, err := tx.ExecContext(ctx, st.rebind("DELETE FROM "+table+" WHERE user_id = ?"), userID); err != nil {

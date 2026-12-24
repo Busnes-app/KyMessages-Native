@@ -143,7 +143,7 @@ func (s *SQLStore) ApplyInstallerDirectory(ctx context.Context, issuer, subject,
 		if !fresh {
 			return owned.UserID, true, nil
 		}
-		if err := revokeSSOGrants(ctx, s, tx, owned.UserID); err != nil {
+		if err := revokeSSOGrants(ctx, s, tx, owned.UserID, true); err != nil {
 			return "", false, err
 		}
 		if _, err := tx.ExecContext(ctx, s.rebind("INSERT INTO audit_records(user_id,action,resource,details,ip_address,created_at) VALUES(?,?,?,?,?,?)"), owned.UserID, "installer.directory_applied", subject, version, "kyidentity", time.Now().UTC()); err != nil {
@@ -204,7 +204,7 @@ func (s *SQLStore) ApplyInstallerDirectory(ctx context.Context, issuer, subject,
 			return "", false, err
 		}
 	} else if ended != "" {
-		if err = revokeSSOGrants(ctx, s, tx, owned.UserID); err != nil {
+		if err = revokeSSOGrants(ctx, s, tx, owned.UserID, false); err != nil {
 			return "", false, err
 		}
 	}

@@ -32,7 +32,8 @@ Owns the application adapters around KyIdentity OAuth/OIDC login and the HMAC-SH
   reason, or none, revokes as usual, also after a pause (`TestAppTurnedOffKeepsSessionsUntilAccessEnds`,
   `TestInactiveUpdateForAnotherReasonRevokes`, `TestAppTurnedOffInSingleMode`).
 - `user.mfa_reset` uses `ResetDirectoryMFA`: independent reset replay record, credential fence
-  and all grant/push deletion commit together without a profile upsert. Newer profile events
+  and all grant/push deletion commit together without a profile upsert. The sessions end as expired (401
+  `session_expired`), so apps keep their data. Newer profile events
   cannot suppress an unseen reset; duplicate reset delivery preserves a later sign-in. Restore
   generations permit newly reused revisions while keeping old event IDs spent. A reset for a
   person without an account (never held, or deleted) is acknowledged, so that it holds nothing up in KyIdentity; sign-ins that

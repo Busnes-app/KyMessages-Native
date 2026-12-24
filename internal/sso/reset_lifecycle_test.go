@@ -31,7 +31,7 @@ func TestMFAResetRevisionReuseAfterDirectoryRestore(t *testing.T) {
 	if err := d.sendID("restored-reset-event", "user.mfa_reset", scimUser("restored-reset", "user", true, 2)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.st.Sessions().GetSession(ctx, "after-restore"); !errors.Is(err, store.ErrNotFound) {
+	if _, err := d.st.Sessions().GetSession(ctx, "after-restore"); !errors.Is(err, store.ErrSessionExpired) {
 		t.Fatal("reused reset revision retained session", err)
 	}
 	freshSession("after-new-reset")
