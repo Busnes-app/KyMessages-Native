@@ -134,7 +134,7 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
 - `revokeOwnerAgents` ends every bot token of a person whose access the directory or SCIM takes, in that transaction, with the audit record
   `agent.owner_inactive`: `ResetDirectoryMFA`, `ApplyDirectoryProfile` and `UpdateProfileRevokingGrants` on a role or status change, `DeleteDirectoryUser`,
   `DeleteUser`, `ApplyInstallerDirectory`. A pause (`UserPaused`) ends none. Such a change deletes the sessions too, and `tokenSignIn` refuses an
-  owner whose issuing session (`AgentIssuer.SessionHash`) is gone, so a token still being issued never outlives it. Callers for a KyIdentity account take `lockSSOIdentity` before the user row, as a logout does
+  owner whose issuing session (`AgentIssuer.SessionHash`) is gone or expired, so a token still being issued never outlives it. Callers for a KyIdentity account take `lockSSOIdentity` before the user row, as a logout does; `UpdateProfileRevokingGrants` and `DeleteUser` do not, so never give them one
   (`directory_bots_internal_test.go`).
 - `commitKnown` (`commit.go`) ends the writes a KyIdentity delivery makes (`directoryWrite`, `ResetDirectoryMFA`, `ApplyTenantLifecycle`, `RememberErasedSubject`): an error that does not prove a rollback is `ErrCommitUnknown`, which the webhook answers with 500 (`TestFailedCommitIsARollbackOnlyWhenProven`, `TestDirectoryDeliveryWhoseCommitAnswerIsLost`).
 - `DirectoryStatuses(provider)` maps each subject to its user status, or `deleted` for a tombstone row with no user. Subjects are not unique: of several rows, a non-active status wins (fail closed). Owned dedicated administrators project as inactive without changing their console role or independent local operators.

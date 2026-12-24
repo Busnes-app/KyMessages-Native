@@ -19,7 +19,7 @@ func signOutOwner(t *testing.T, s *SQLStore, id, provider, subject string) {
 
 func signOutSession(t *testing.T, s *SQLStore, owner, hash string, signedIn int64) {
 	t.Helper()
-	if _, err := s.db.Exec(s.rebind(`INSERT INTO sessions (token_hash, user_id, user_agent, ip_address, created_at, expires_at, sso_sid, sso_issued_at) VALUES (?, ?, '', '', ?, ?, ?, ?)`), hash, owner, time.Now().UTC(), time.Now().Add(time.Hour).UTC(), "sid-"+hash, signedIn); err != nil {
+	if _, err := s.db.Exec(s.rebind(`INSERT INTO sessions (token_hash, user_id, user_agent, ip_address, created_at, expires_at, sso_sid, sso_issued_at) VALUES (?, ?, '', '', ?, ?, ?, ?)`), hash, owner, time.Now().UTC(), time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC), "sid-"+hash, signedIn); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -232,6 +232,47 @@ func TestAgentTokenIssuedDuringASignOutDoesNotSurvive(t *testing.T) {
 				t.Fatal(err)
 			}
 			wantAgents(t, s)
+		})
+	}
+}
+
+// An owner's session that a "sign in again" logout ended, or that has run out, issues no more tokens.
+func TestAgentTokenNeedsALiveSession(t *testing.T) {
+	t.Parallel()
+	const at = int64(1_800_000_000)
+	ctx := context.Background()
+	past := time.Unix(at, 0).UTC()
+	for name, end := range map[string]func(s *SQLStore) error{
+		"sign in again": func(s *SQLStore) error {
+			_, _, err := s.Sessions().ApplySSOSignInAgain(ctx, "issuer", "sub", "", "sid-sess-owner", "jti", at)
+			return err
+		},
+		"idle": func(s *SQLStore) error {
+			_, err := s.db.ExecContext(ctx, s.rebind(`UPDATE sessions SET expires_at = ? WHERE token_hash = 'sess-owner'`), past)
+			return err
+		},
+		"absolute limit": func(s *SQLStore) error {
+			_, err := s.db.ExecContext(ctx, s.rebind(`UPDATE sessions SET hard_expires_at = ? WHERE token_hash = 'sess-owner'`), past)
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := openRevokeTestStore(t)
+			s.SetClock(func() time.Time { return time.Unix(at+3600, 0) })
+			signOutOwner(t, s, "owner", "kyidentity", "sub")
+			if err := signOutAgent(s, "before", "owner", "owner", at); err != nil {
+				t.Fatal(err)
+			}
+			if err := end(s); err != nil {
+				t.Fatal(err)
+			}
+			if err := signOutAgent(s, "after", "owner", "owner", at); !errors.Is(err, ErrAgentTokenEnded) {
+				t.Fatalf("create = %v, want ErrAgentTokenEnded", err)
+			}
+			if err := renewAgent(s, "before", 0, "owner", at); !errors.Is(err, ErrAgentTokenEnded) {
+				t.Fatalf("renew = %v, want ErrAgentTokenEnded", err)
+			}
 		})
 	}
 }

@@ -92,8 +92,8 @@ func (s *agentStore) agentOwner(ctx context.Context, userID string) (ssoIdentity
 }
 
 // tokenSignIn returns the sign-in time a new token is recorded with. An owner whose sign-in is no
-// newer than their last sign-out everywhere is refused, and so is one whose session is gone: the
-// change that took their access (revokeOwnerAgents) or a logout deleted it. Anyone else did not sign out: their token is
+// newer than their last sign-out everywhere is refused, and so is one whose session is gone or
+// has expired: the change that took their access (revokeOwnerAgents) or a logout deletes it. Anyone else did not sign out: their token is
 // recorded as of that sign-out, so another one in the same second ends it, and so does the same one
 // delivered again. It holds the identity row through the commit, as EndOwnerAgentTokens does: either
 // that finds the new token, or this finds its record.
@@ -110,7 +110,8 @@ func (s *agentStore) tokenSignIn(ctx context.Context, tx *sql.Tx, owner ssoIdent
 	}
 	if byOwner {
 		var live int
-		if err := tx.QueryRowContext(ctx, s.store.rebind(`SELECT COUNT(*) FROM sessions WHERE token_hash = ? AND user_id = ?`), by.SessionHash, by.UserID).Scan(&live); err != nil {
+		now := s.store.now().UTC()
+		if err := tx.QueryRowContext(ctx, s.store.rebind(`SELECT COUNT(*) FROM sessions WHERE token_hash = ? AND user_id = ? AND expires_at > ? AND (hard_expires_at IS NULL OR hard_expires_at > ?)`), by.SessionHash, by.UserID, now, now).Scan(&live); err != nil {
 			return 0, err
 		}
 		if live == 0 {
@@ -188,6 +189,8 @@ func (s *agentStore) endTokensTx(ctx context.Context, tx *sql.Tx, ownerID string
 // stays active is not found by ExpireIdleAgents. A token still being issued from one of the person's
 // sessions is refused (tokenSignIn). For that the caller locked a KyIdentity account's sign-in
 // (lockSSOIdentity) before the user's row, and deletes the sessions in the same transaction.
+// UpdateProfileRevokingGrants and DeleteUser lock the user's row alone: they never get a KyIdentity
+// account, only SCIM's own (scim's ownedUser) or a bot's.
 func revokeOwnerAgents(ctx context.Context, st *SQLStore, tx *sql.Tx, ownerID string) error {
 	var orgID string
 	err := tx.QueryRowContext(ctx, st.rebind(`SELECT org_id FROM users WHERE id = ?`), ownerID).Scan(&orgID)
