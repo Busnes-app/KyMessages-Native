@@ -140,7 +140,8 @@ type Client struct {
 	userID      string
 	tenantID    string
 	sessionHash string
-	nativeApp   bool // set by NativeApp
+	nativeApp   bool        // set by NativeApp
+	renewed     atomic.Bool // set by RenewSession
 	callRoomID  string
 	isGuest     bool
 
@@ -259,9 +260,9 @@ func (c *Client) closeGuest(v guestVerdict) {
 }
 
 // endSession closes the socket of a session that ended, after revokedFrame (EventAuthRevoked)
-// unless it only expired and the client is an app.
+// unless it only expired and the client is an app, or a browser that got a new session (RenewSession).
 func (c *Client) endSession(revokedFrame []byte, expired bool) {
-	if expired && c.nativeApp {
+	if expired && (c.nativeApp || c.renewed.Load()) {
 		c.kick(websocket.StatusPolicyViolation, "session expired")
 		return
 	}
@@ -486,6 +487,12 @@ func (h *Hub) ExpireSession(ctx context.Context, userID, sessionHash string) err
 	return h.endSession(ctx, userID, sessionRevoke{Session: sessionHash, Expired: true})
 }
 
+// RenewSession closes the sockets of a session whose browser is given a new one in its place: it
+// reconnects with that one. auth.revoked would sign it out and delete its device.
+func (h *Hub) RenewSession(ctx context.Context, userID, sessionHash string) error {
+	return h.endSession(ctx, userID, sessionRevoke{Session: sessionHash, Expired: true, Renewed: true})
+}
+
 func (h *Hub) endSession(ctx context.Context, userID string, end sessionRevoke) error {
 	if userID == "" || end.Session == "" {
 		return nil
@@ -501,6 +508,7 @@ func (h *Hub) endSession(ctx context.Context, userID string, end sessionRevoke) 
 type sessionRevoke struct {
 	Session string `json:"session"`
 	Expired bool   `json:"expired,omitempty"`
+	Renewed bool   `json:"renewed,omitempty"`
 }
 
 // Close terminates all active WebSocket connections on shutdown.
@@ -779,6 +787,9 @@ func (h *Hub) Dispatch(ev Event) {
 		for _, c := range targets {
 			if only.Session != "" && c.sessionHash != only.Session {
 				continue
+			}
+			if only.Renewed {
+				c.renewed.Store(true)
 			}
 			c.endSession(raw, only.Expired)
 		}
@@ -2245,7 +2256,7 @@ func (h *Hub) resyncAll(ctx context.Context) {
 // ConnOption describes the client behind a member's socket.
 type ConnOption func(*Client)
 
-// NativeApp marks the socket of an app session (store.SessionKindNative).
+// NativeApp marks the socket of an app: one opened with a Bearer token, which no browser can.
 func NativeApp(c *Client) { c.nativeApp = true }
 
 // ServeConn registers conn, sends the hello frame, and runs its read/write pumps until closed.

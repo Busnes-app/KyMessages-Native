@@ -402,8 +402,8 @@ func TestDirectoryWebhookRenameOntoLocalAccountKeepsUsernameAppliesTheRest(t *te
 	if u := d.user("kid-ann"); u.Username != "ann" || u.Role != "user" || u.Status != "active" {
 		t.Fatalf("want username kept and role applied: %+v", u)
 	}
-	if !sessionGone("kid-ann") {
-		t.Fatal("downgrade did not revoke the session")
+	if _, err := d.st.Sessions().GetSession(ctx, "tok-kid-ann"); !errors.Is(err, store.ErrSessionExpired) {
+		t.Fatalf("session after the downgrade: %v, want it expired", err)
 	}
 	if got, _ := d.st.Users().GetUserByID(ctx, "usr_local_ops"); got.SSOProvider != "local" || got.Role != "admin" {
 		t.Fatalf("local account changed: %+v", got)

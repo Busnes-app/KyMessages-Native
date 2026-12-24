@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"net/netip"
 	"strings"
 	"sync/atomic"
@@ -18,7 +19,8 @@ const (
 
 	// RevocationTombstoneTTL retains session tombstones so native clients distinguish
 	// revocation from expiry without an unknown-token oracle. It must outlive the 90-day
-	// native credential cap (spec #422 §4).
+	// native credential cap (spec #422 §4), and KyIdentity's sign-out for a session that first only
+	// expired, which may come about 97 days later.
 	RevocationTombstoneTTL = 100 * 24 * time.Hour
 
 	nativeLeafQuota  = 100
@@ -176,18 +178,39 @@ RETURNING state, nonce, code_challenge, keyring_pk_hash, redirect_uri, prefix_le
 	return &f, nil
 }
 
-// recordSessionRevocationsTx tombstones session hashes. A revocation replaces an expiry
-// tombstone; an expiry never replaces a revocation.
+// tombstoneConflict is what a new tombstone does to an earlier one, and its expired column. A
+// revocation replaces an expiry tombstone; an expiry never replaces a revocation.
+func tombstoneConflict(expired bool) (onConflict string, flag int) {
+	if expired {
+		return `DO NOTHING`, 1
+	}
+	return `DO UPDATE SET revoked_at = excluded.revoked_at, expires_at = excluded.expires_at, expired = 0`, 0
+}
+
+// recordSessionEndsTx tombstones the sessions that predicate selects, before the caller deletes them.
+// Each keeps its own sid: a later logout of another session of the person must not turn an expired
+// one into a revocation (upgradeExpiredTombstonesTx).
+func recordSessionEndsTx(ctx context.Context, st *SQLStore, tx *sql.Tx, now time.Time, expired bool, predicate string, args ...any) error {
+	now = now.UTC()
+	if _, err := tx.ExecContext(ctx, st.rebind(`DELETE FROM session_revocations WHERE expires_at <= ?`), now.Unix()); err != nil {
+		return err
+	}
+	onConflict, flag := tombstoneConflict(expired)
+	_, err := tx.ExecContext(ctx, st.rebind(fmt.Sprintf(`
+INSERT INTO session_revocations (token_hash, revoked_at, expires_at, expired, user_id, sso_sid)
+SELECT token_hash, ?, ?, %d, user_id, sso_sid FROM sessions WHERE %s
+ON CONFLICT (token_hash) %s`, flag, predicate, onConflict)), append([]any{now.Unix(), now.Add(RevocationTombstoneTTL).Unix()}, args...)...)
+	return err
+}
+
+// recordSessionRevocationsTx tombstones session hashes.
 func recordSessionRevocationsTx(ctx context.Context, st *SQLStore, tx *sql.Tx, hashes []string, userID, sid string, now time.Time, expired bool) error {
 	nowUnix := now.UTC().Unix()
 	if _, err := tx.ExecContext(ctx, st.rebind(`DELETE FROM session_revocations WHERE expires_at <= ?`), nowUnix); err != nil {
 		return err
 	}
 	expUnix := now.UTC().Add(RevocationTombstoneTTL).Unix()
-	onConflict, flag := `DO UPDATE SET revoked_at = excluded.revoked_at, expires_at = excluded.expires_at, expired = 0`, 0
-	if expired {
-		onConflict, flag = `DO NOTHING`, 1
-	}
+	onConflict, flag := tombstoneConflict(expired)
 	for _, h := range hashes {
 		if h == "" {
 			continue
@@ -201,14 +224,14 @@ ON CONFLICT (token_hash) `+onConflict), h, nowUnix, expUnix, flag, userID, sid);
 	return nil
 }
 
-// upgradeExpiredTombstonesTx turns the user's expiry tombstones (all of them, or one sid's plus
-// unbound ones, as ApplySSOLogout selects sessions) into revocations: the row is gone, so
-// the session sweep cannot reach them.
+// upgradeExpiredTombstonesTx turns the user's expiry tombstones, all of them or one sid's, into
+// revocations: the row is gone, so the session sweep cannot reach them. Unlike live sessions
+// (ApplySSOLogout) a record without a sid is left alone by a logout that names another session.
 func upgradeExpiredTombstonesTx(ctx context.Context, st *SQLStore, tx *sql.Tx, userID, sid string, now time.Time) error {
 	q := `UPDATE session_revocations SET expired = 0, revoked_at = ?, expires_at = ? WHERE expired = 1 AND user_id = ?`
 	args := []any{now.UTC().Unix(), now.UTC().Add(RevocationTombstoneTTL).Unix(), userID}
 	if sid != "" {
-		q += ` AND (sso_sid = ? OR sso_sid = '')`
+		q += ` AND sso_sid = ?`
 		args = append(args, sid)
 	}
 	_, err := tx.ExecContext(ctx, st.rebind(q), args...)

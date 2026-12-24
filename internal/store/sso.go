@@ -129,8 +129,8 @@ func recordMFAReset(ctx context.Context, st *SQLStore, tx *sql.Tx, provider, sub
 }
 
 // revokeSSOGrants runs inside the directory revision transaction, including its fence and the
-// person's bot tokens (revokeOwnerAgents, whose lock the caller holds).
-func revokeSSOGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string) error {
+// person's bot tokens (revokeOwnerAgents, whose lock the caller holds). expired is endGrants'.
+func revokeSSOGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string, expired bool) error {
 	if _, err := tx.ExecContext(ctx, st.rebind("UPDATE users SET password_hash = ? WHERE id = ?"), "revoked:"+rand.Text(), userID); err != nil {
 		return err
 	}
@@ -140,7 +140,7 @@ func revokeSSOGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID strin
 	if err := revokeOwnerAgents(ctx, st, tx, userID); err != nil {
 		return err
 	}
-	return deleteGrants(ctx, st, tx, userID)
+	return endGrants(ctx, st, tx, userID, expired)
 }
 
 func (s *sessionStore) SSOLogoutAccount(ctx context.Context, subject, orgID string) (string, error) {
@@ -235,13 +235,11 @@ func (s *sessionStore) applySSOLogout(ctx context.Context, issuer, subject, orgI
 	if err := s.store.finalizeSessionRingsTx(ctx, tx, true, predicate, args...); err != nil {
 		return "", nil, err
 	}
-	if _, err := tx.ExecContext(ctx, s.store.rebind("DELETE FROM sessions WHERE "+predicate), args...); err != nil {
+	if err := recordSessionEndsTx(ctx, s.store, tx, time.Now(), expired, predicate, args...); err != nil {
 		return "", nil, err
 	}
-	if len(hashes) > 0 {
-		if err := recordSessionRevocationsTx(ctx, s.store, tx, hashes, userID, sid, time.Now().UTC(), expired); err != nil {
-			return "", nil, err
-		}
+	if _, err := tx.ExecContext(ctx, s.store.rebind("DELETE FROM sessions WHERE "+predicate), args...); err != nil {
+		return "", nil, err
 	}
 	if !expired {
 		if err := upgradeExpiredTombstonesTx(ctx, s.store, tx, userID, sid, time.Now().UTC()); err != nil {
@@ -261,12 +259,7 @@ func (s *sessionStore) applySSOLogout(ctx context.Context, issuer, subject, orgI
 		}
 	}
 	if sid == "" {
-		if expired { // the sessions are gone and recorded above
-			err = errors.Join(queueCallSeatsTx(ctx, s.store, tx, `call_seats.user_id=?`, userID), deleteGrantRows(ctx, s.store, tx, userID))
-		} else {
-			err = deleteGrants(ctx, s.store, tx, userID)
-		}
-		if err != nil {
+		if err := endGrants(ctx, s.store, tx, userID, expired); err != nil {
 			return "", nil, err
 		}
 	}
