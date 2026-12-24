@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChatSocket } from '../chat/client';
 import { parseCallJoinResponse, parseWsEvent, type CallJoinResponse } from '../chat/types';
-import { HybridCallController, CALL_LOST, LOST_GRACE_MS } from './hybridCall';
+import { ASKING_AGAIN_MS, ASKING_LIMIT_MS, HybridCallController, CALL_LOST, LOST_GRACE_MS } from './hybridCall';
 
 const { mockRoomInstances, mockDisconnect, mockPublishTrack, mockConnect, mockSetE2EE } = vi.hoisted(() => ({
   mockRoomInstances: [] as Array<{ on: ReturnType<typeof vi.fn>; opts: { encryption?: { keyProvider: { set: Array<[unknown, string, number]> } } } }>,
@@ -1427,6 +1427,30 @@ describe('HybridCallController call encryption (E6)', () => {
     await t.controller.handleSignal({ call_id: 'c', from: '0-carol', to: 'a-self', kind: 'offer', payload: { type: 'offer', sdp: 'offer' } });
     expect(asking()).toHaveLength(3);
     t.controller.dispose();
+  });
+
+  it.each(['the user agrees', 'the guest leaves', 'the call ends'])('says again that the user is being asked, until %s', async (how) => {
+    vi.useFakeTimers();
+    try {
+      const t = setup(false, true);
+      const [self, carol] = t.response.peers;
+      const peers = [self, { ...carol, is_guest: true }];
+      await t.controller.start({ ...t.response, peers }, { audio: false, video: false, protectIp: false });
+      const asking = () => t.sendCallSignal.mock.calls.filter((c) => c[3] === 'asking' && c[2] === '0-carol').length;
+      expect(asking()).toBe(1);
+      await vi.advanceTimersByTimeAsync(ASKING_LIMIT_MS);
+      expect(asking()).toBe(1 + Math.floor(ASKING_LIMIT_MS / ASKING_AGAIN_MS));
+      const before = asking();
+      if (how === 'the user agrees') await t.controller.allowWithoutE2EE();
+      else if (how === 'the guest leaves') t.controller.handleCallState({ call_id: 'c', room_id: 'r', mode: 'p2p_mesh', epoch: 1, sfu_sticky: false, peers: [self] });
+      else t.controller.dispose();
+      await vi.advanceTimersByTimeAsync(ASKING_AGAIN_MS);
+      expect(asking()).toBe(before);
+      expect((t.controller as unknown as { askingTimer: unknown }).askingTimer).toBeNull();
+      t.controller.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('refuses to start in a browser without encoded transforms', async () => {

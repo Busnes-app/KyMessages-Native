@@ -105,7 +105,8 @@ type activeCall struct {
 
 	held map[string]heldPlace // userID -> their place in a direct call after a lost connection
 
-	pairs map[[2]string]*directPair // users of a direct link, in order
+	pairs   map[[2]string]*directPair // the direct links between people who are here, by their users in order
+	blocked bool                      // a pair of this call was counted (countBlockedPair)
 }
 
 type callPeer struct {
@@ -794,6 +795,7 @@ func (m *CallManager) revokeRoomGuestsSingleLocked(ctx context.Context, roomID, 
 				continue
 			}
 			delete(c.peers, pid)
+			c.forgetPairsLocked(p.UserID)
 			if rooms := m.userCalls[p.UserID]; rooms != nil {
 				delete(rooms, roomID)
 				if len(rooms) == 0 {
@@ -1074,6 +1076,7 @@ func (m *CallManager) leaveSingle(ctx context.Context, roomID, userID string, on
 		}
 
 		delete(c.peers, peerID)
+		c.forgetPairsLocked(userID)
 		if rooms := m.userCalls[userID]; rooms != nil {
 			delete(rooms, roomID)
 			if len(rooms) == 0 {

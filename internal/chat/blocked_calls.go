@@ -3,6 +3,8 @@ package chat
 import (
 	"context"
 	"log"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/store"
@@ -40,10 +42,32 @@ func (c *activeCall) noteSignalLocked(from, to, kind string) {
 	}
 }
 
+// forgetPairsLocked drops the links of someone who left. The caller holds the manager's mu.
+func (c *activeCall) forgetPairsLocked(user string) {
+	maps.DeleteFunc(c.pairs, func(pair [2]string, _ *directPair) bool { return slices.Contains(pair[:], user) })
+}
+
 // blockedToday counts a day's blocked pairs per person and room, in memory only.
 type blockedToday struct {
 	day string
 	n   map[string]int
+}
+
+// takeBlockedLocked is blocked.take, and drops the day's counts once the day is over, whether or
+// not another report comes. The caller holds m.mu.
+func (m *CallManager) takeBlockedLocked(now time.Time, ids ...string) bool {
+	day := m.blocked.day
+	ok := m.blocked.take(now, ids...)
+	if m.blocked.day != day {
+		time.AfterFunc(now.Truncate(24*time.Hour).Add(24*time.Hour).Sub(now), func() {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			if m.blocked.day != time.Now().UTC().Format(time.DateOnly) {
+				m.blocked = blockedToday{}
+			}
+		})
+	}
+	return ok
 }
 
 // take reports whether every one of ids has a count left today, and then uses one of each.
@@ -63,8 +87,9 @@ func (b *blockedToday) take(now time.Time, ids ...string) bool {
 }
 
 // countBlockedPair adds a pair of people whose direct link never worked to the day's count, once
-// per call. It counts only a link both sides negotiated through this server, and only so many a
-// day per person and room. The count is all that is stored: no names, addresses, rooms or orgs.
+// for as long as both stay in the call. It counts only a link both sides negotiated through this
+// server, and only so many a day per person and room. The count is all that is stored: no names,
+// addresses, rooms or orgs.
 func (m *CallManager) countBlockedPair(ctx context.Context, userID string, frame ClientFrame) {
 	now := time.Now()
 	m.mu.Lock()
@@ -83,15 +108,12 @@ func (m *CallManager) countBlockedPair(ctx context.Context, userID string, frame
 		return
 	}
 	pair := c.pairs[pairOf(userID, to.UserID)]
-	if pair == nil || pair.blocked || pair.answered.IsZero() || now.Sub(pair.answered) < blockedAfter || !m.blocked.take(now, frame.RoomID, userID, to.UserID) {
+	if pair == nil || pair.blocked || pair.answered.IsZero() || now.Sub(pair.answered) < blockedAfter || !m.takeBlockedLocked(now, frame.RoomID, userID, to.UserID) {
 		m.mu.Unlock()
 		return
 	}
-	first := true
-	for _, other := range c.pairs {
-		first = first && !other.blocked
-	}
-	pair.blocked = true
+	first := !c.blocked
+	pair.blocked, c.blocked = true, true
 	m.mu.Unlock()
 	if err := m.chatStore.CountBlockedPair(ctx, now, first); err != nil {
 		log.Printf("[CALL] a pair without a direct link was not counted: %v", err)

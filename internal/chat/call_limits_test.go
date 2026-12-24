@@ -266,6 +266,106 @@ func TestVideoStaysOffWhenTheRelayFails(t *testing.T) {
 	}
 }
 
+// failingRelay is a call of five members, without video, whose call server answers slowly and fails.
+func failingRelay(t *testing.T) *limitedCall {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(10 * time.Millisecond)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv.Close)
+	c := newLimitedCall(t, rtc.NewClient(srv.URL, "testkey", "testsecret1234567890"))
+	if _, _, err := c.st.Chat().UpdateTenantPolicy(context.Background(), routedOrg, store.P2PPolicyHybrid, 6, 8, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	c.mustJoin(false, 0, 1, 2, 3, 4)
+	return c
+}
+
+// refusals counts per person how often the server said that their video stays off.
+func (c *limitedCall) refusals(events []Event) map[string]int {
+	c.t.Helper()
+	got := map[string]int{}
+	for _, ev := range events {
+		var notice CallMigratePayload
+		if ev.Type != EventCallMigrate {
+			continue
+		}
+		if err := json.Unmarshal(ev.Data, &notice); err != nil {
+			c.t.Fatal(err)
+		}
+		if notice.Reason == CallReasonVideoRefused {
+			got[ev.UserID]++
+		}
+	}
+	return got
+}
+
+// When everybody asks for video while the call server fails, the call never goes on directly with
+// anybody's video on, and everybody hears that theirs stays off.
+func TestVideoOfManyWhenTheRelayFails(t *testing.T) {
+	t.Parallel()
+	c := failingRelay(t)
+	before, on := len(c.bus.snapshot()), true
+	var wg sync.WaitGroup
+	for _, p := range c.people[:5] {
+		wg.Go(func() {
+			c.HandleClientFrame(context.Background(), p.UserID, false, ClientFrame{Type: ClientFrameCallMedia, RoomID: c.room, CallID: c.GetState(c.room).CallID, SessionHash: p.SessionHash, Video: &on})
+		})
+	}
+	wg.Wait()
+	events := c.bus.snapshot()[before:]
+	for _, ev := range events {
+		var state CallStatePayload
+		if ev.Type != EventCallState {
+			continue
+		}
+		if err := json.Unmarshal(ev.Data, &state); err != nil {
+			t.Fatal(err)
+		}
+		if state.Mode == store.CallModeP2PMesh && slices.ContainsFunc(state.Peers, func(p CallPeerState) bool { return p.Video }) {
+			t.Fatalf("a direct call of five with video: %+v", state.Peers)
+		}
+	}
+	if state := c.GetState(c.room); state.Mode != store.CallModeP2PMesh || len(state.Peers) != 5 {
+		t.Fatalf("after the failed moves: %s with %d people", state.Mode, len(state.Peers))
+	}
+	for i, p := range c.people[:5] {
+		if got := c.refusals(events)[p.UserID]; got != 1 || c.peer(i).Video {
+			t.Fatalf("person %d: refused %d times, %+v", i, got, c.peer(i))
+		}
+	}
+}
+
+// Before the call goes back to direct links, everybody's video is judged, not only that of the one
+// who asked; and with another reason for the call server it does not go back.
+func TestFailedMoveJudgesEverybody(t *testing.T) {
+	t.Parallel()
+	c := failingRelay(t)
+	on := true
+	ask := func(frame ClientFrame) map[string]int {
+		before := len(c.bus.snapshot())
+		frame.Type, frame.RoomID, frame.CallID, frame.SessionHash = ClientFrameCallMedia, c.room, c.GetState(c.room).CallID, c.people[0].SessionHash
+		c.HandleClientFrame(context.Background(), c.people[0].UserID, false, frame)
+		return c.refusals(c.bus.snapshot()[before:])
+	}
+	setScreen := func(who int) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		for _, p := range c.calls[c.room].peers {
+			p.ScreenShare = p.UserID == c.people[who].UserID
+		}
+	}
+	setScreen(1)
+	refused := ask(ClientFrame{Video: &on})
+	if state := c.GetState(c.room); state.Mode != store.CallModeP2PMesh || c.peer(0).Video || c.peer(1).ScreenShare || refused[c.people[0].UserID] != 1 || refused[c.people[1].UserID] != 1 || len(refused) != 2 {
+		t.Fatalf("%s, %+v, %+v, refused %v", state.Mode, c.peer(0), c.peer(1), refused)
+	}
+	refused = ask(ClientFrame{Video: &on, ProtectIP: &on})
+	if state := c.GetState(c.room); state.Mode != store.CallModeSFULiveKit || c.peer(0).Video || !c.peer(0).ProtectIP || refused[c.people[0].UserID] != 1 {
+		t.Fatalf("a protected address: %s, %+v, refused %v", state.Mode, c.peer(0), refused)
+	}
+}
+
 // Two people who join at the same moment never both take the last place.
 func TestDirectCallLimitAtTheSameMoment(t *testing.T) {
 	t.Parallel()

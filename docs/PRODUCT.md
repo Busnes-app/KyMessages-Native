@@ -88,7 +88,7 @@ archived under `docs/superpowers/`.
   with optional LiveKit SFU (`KY_LIVEKIT_URL`, `KY_LIVEKIT_API_KEY`, `KY_LIVEKIT_API_SECRET`) for
   larger group calls and automatic escalation. A direct call that a network blocks ends after about
   20 seconds, or after 50 when nobody answers it, and says why; `kymessages blocked-calls` shows how many calls and pairs of people
-  that were per day, without names. In multi mode a direct call takes 4 people with video or 6
+  that were per day, without names (both in single mode too). In multi mode a direct call takes 4 people with video or 6
   with voice only (`KY_CALL_DIRECT_MAX_VIDEO`, `KY_CALL_DIRECT_MAX_VOICE`); LiveKit calls are not
   limited by this, and a camera that needs the move there stays off until it worked. In multi mode
   an app must state that it knows these rules, or it is told to reload or update. The web app says

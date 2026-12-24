@@ -298,6 +298,7 @@ func (m *CallManager) removePeerLocked(room string, c *activeCall, id string) {
 		p.disconnectTimer.Stop()
 	}
 	delete(c.peers, id)
+	c.forgetPairsLocked(p.UserID)
 	if calls := m.userCalls[p.UserID]; calls != nil {
 		delete(calls, room)
 		if len(calls) == 0 {
@@ -738,6 +739,11 @@ func (m *CallManager) leaveOwnedLocked(ctx context.Context, room, user string, l
 
 func (m *CallManager) escalateOwned(ctx context.Context, room, user, reason string) (*CallStatePayload, error) {
 	defer m.lockRoom(room)()
+	return m.escalateOwnedLocked(ctx, room, user, reason)
+}
+
+// escalateOwnedLocked is escalateOwned for a caller that holds the room's lock.
+func (m *CallManager) escalateOwnedLocked(ctx context.Context, room, user, reason string) (*CallStatePayload, error) {
 	m.mu.Lock()
 	c := m.calls[room]
 	m.mu.Unlock()
@@ -792,12 +798,7 @@ func (m *CallManager) escalateOwned(ctx context.Context, room, user, reason stri
 }
 
 func (m *CallManager) handleOwnedFrame(ctx context.Context, user string, frame ClientFrame) {
-	unlock := m.lockRoom(frame.RoomID)
-	defer func() {
-		if unlock != nil {
-			unlock()
-		}
-	}()
+	defer m.lockRoom(frame.RoomID)()
 	m.mu.Lock()
 	c := m.calls[frame.RoomID]
 	m.mu.Unlock()
@@ -851,9 +852,7 @@ func (m *CallManager) handleOwnedFrame(ctx context.Context, user string, frame C
 		guest := hasGuest(c.peers)
 		m.mu.Unlock()
 		if !guest {
-			unlock()
-			unlock = nil
-			_, _ = m.escalateOwned(ctx, frame.RoomID, user, "ice_failed")
+			_, _ = m.escalateOwnedLocked(ctx, frame.RoomID, user, "ice_failed")
 		}
 	case ClientFrameCallMigrated:
 		m.mu.Lock()
@@ -892,9 +891,7 @@ func (m *CallManager) handleOwnedFrame(ctx context.Context, user string, frame C
 		state := m.buildStateLocked(c, true)
 		m.mu.Unlock()
 		if escalate {
-			unlock()
-			unlock = nil
-			if _, err := m.escalateOwned(ctx, frame.RoomID, user, reason); err != nil && over {
+			if _, err := m.escalateOwnedLocked(ctx, frame.RoomID, user, reason); err != nil && over {
 				m.undoVideoMove(ctx, frame.RoomID, state.CallID, from.PeerID, video, screen)
 			}
 		} else {

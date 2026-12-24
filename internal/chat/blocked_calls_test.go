@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/store"
@@ -155,5 +156,83 @@ func TestBlockedPairsPerDay(t *testing.T) {
 	}
 	if !b.take(day, "other", "x", "y") || !b.take(day.Add(2*time.Hour), "room", "a", "b") {
 		t.Fatal("another room and people, or the next day, were not counted")
+	}
+}
+
+// Nothing of a day stays in memory once it is over, although nobody reports anything any more.
+func TestBlockedCountsEndWithTheDay(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		m := &CallManager{}
+		take := func() {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			m.takeBlockedLocked(time.Now(), "room", "a", "b")
+		}
+		counted := func() int {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			return len(m.blocked.n)
+		}
+		time.Sleep(20 * time.Hour)
+		take()
+		take()
+		time.Sleep(4*time.Hour - time.Second)
+		if got := counted(); got != 3 {
+			t.Fatalf("%d counts left before the day is over, want 3", got)
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if got := counted(); got != 0 {
+			t.Fatalf("%d counts left after the day", got)
+		}
+	})
+}
+
+// The links of someone who left are forgotten, however they left; the others' stay.
+func TestPairsOfPeopleWhoLeft(t *testing.T) {
+	t.Parallel()
+	for name, leave := range map[string]func(*CallManager, string, string){
+		"left":         func(m *CallManager, room, user string) { m.Leave(context.Background(), room, user) },
+		"left, routed": func(m *CallManager, room, user string) { m.Leave(context.Background(), room, user) },
+		"removed":      func(m *CallManager, room, user string) { m.dropPeerSingle(context.Background(), room, user) },
+		"guests revoked": func(m *CallManager, room, user string) {
+			m.mu.Lock()
+			for _, p := range m.calls[room].peers {
+				p.IsGuest = p.UserID == user
+			}
+			m.mu.Unlock()
+			if err := m.revokeRoomGuestsSingle(context.Background(), room, "", "guest_revoked"); err != nil {
+				t.Error(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := newLimitedCall(t, nil)
+			m := c.CallManager
+			if name != "left, routed" {
+				m = NewCallManager(c.st.Chat(), NewHub(c.bus), nil, nil)
+			}
+			var call string
+			var peers []string
+			for _, req := range c.people[:3] {
+				resp, err := m.Join(context.Background(), req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				call, peers = resp.CallID, append(peers, resp.PeerID)
+			}
+			for _, p := range [][2]int{{0, 1}, {1, 2}, {2, 0}} {
+				negotiate(m, c.room, call, c.people[p[0]], c.people[p[1]], peers[p[0]], peers[p[1]], 0)
+			}
+			leave(m, c.room, c.people[1].UserID)
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			pairs := m.calls[c.room].pairs
+			if len(pairs) != 1 || pairs[pairOf(c.people[0].UserID, c.people[2].UserID)] == nil {
+				t.Fatalf("links kept = %v, want only the one between the two who stay", pairs)
+			}
+		})
 	}
 }
