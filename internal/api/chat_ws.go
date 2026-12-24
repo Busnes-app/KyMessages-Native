@@ -300,7 +300,7 @@ func (s *Server) handleChatWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var opts []chat.ConnOption
-	if sess.SessionKind == store.SessionKindNative {
+	if hasBearerAuth(r) { // a paired phone's session is of the web kind
 		opts = append(opts, chat.NativeApp)
 	}
 	if callRoom != "" {

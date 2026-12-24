@@ -143,7 +143,7 @@ func (s *SQLStore) ApplyInstallerDirectory(ctx context.Context, issuer, subject,
 		if !fresh {
 			return owned.UserID, true, nil
 		}
-		if err := revokeSSOGrants(ctx, s, tx, owned.UserID); err != nil {
+		if err := revokeSSOGrants(ctx, s, tx, owned.UserID, true); err != nil {
 			return "", false, err
 		}
 		if _, err := tx.ExecContext(ctx, s.rebind("INSERT INTO audit_records(user_id,action,resource,details,ip_address,created_at) VALUES(?,?,?,?,?,?)"), owned.UserID, "installer.directory_applied", subject, version, "kyidentity", time.Now().UTC()); err != nil {
@@ -204,7 +204,7 @@ func (s *SQLStore) ApplyInstallerDirectory(ctx context.Context, issuer, subject,
 			return "", false, err
 		}
 	} else if ended != "" {
-		if err = revokeSSOGrants(ctx, s, tx, owned.UserID); err != nil {
+		if err = revokeSSOGrants(ctx, s, tx, owned.UserID, false); err != nil {
 			return "", false, err
 		}
 	}
@@ -245,7 +245,8 @@ func (s *SQLStore) InstallerUserAllowedWith(ctx context.Context, u *User, raw st
 		return true, nil
 	}
 	var cfg struct {
-		SSO struct {
+		SetupID string `json:"setupId"`
+		SSO     struct {
 			IssuerURL string `json:"issuerUrl"`
 		} `json:"sso"`
 	}
@@ -266,12 +267,8 @@ func (s *SQLStore) InstallerUserAllowedWith(ctx context.Context, u *User, raw st
 	if err := json.Unmarshal([]byte(value), &owned); err != nil {
 		return false, fmt.Errorf("owned identity record: %w", err)
 	}
-	if owned.UserID != u.ID || owned.Role != u.Role {
-		return false, nil
-	}
-	_, allowed, err := s.InstallerIdentity(ctx, cfg.SSO.IssuerURL, u.SSOSubject)
-	if errors.Is(err, errIdentityNotOwned) || errors.Is(err, ErrNotFound) {
-		return false, nil
-	}
-	return allowed, err
+	// u decides, never a second read of the account: a pause that landed since would read as "not
+	// allowed" here and revoke a session that the pause keeps.
+	return owned.UserID == u.ID && owned.Role == u.Role && u.Status == "active" &&
+		owned.SetupID == cfg.SetupID && owned.Issuer == cfg.SSO.IssuerURL && owned.Subject == u.SSOSubject, nil
 }

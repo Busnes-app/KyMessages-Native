@@ -383,45 +383,55 @@ func (k *KyIdentityClient) applySyncWebhook(ctx context.Context, headers syncaut
 		return event.Type, err
 	}
 	defer unlock()
-	switch event.Type {
+	err = k.applyDirectoryEvent(ctx, event.Type, user, orgID, ev)
+	if errors.Is(err, store.ErrSubjectHasAccount) {
+		// A sign-in, or a delivery on another replica, created the account after this event looked for
+		// it, and nothing was written. The repeat finds it, so its sessions don't wait for a redelivery.
+		err = k.applyDirectoryEvent(ctx, event.Type, user, orgID, ev)
+	}
+	return event.Type, err
+}
+
+func (k *KyIdentityClient) applyDirectoryEvent(ctx context.Context, kind string, user DirectoryUser, orgID string, ev store.DirectoryEvent) error {
+	switch kind {
 	case "user.created", "user.updated":
-		return event.Type, k.upsertDirectoryUser(ctx, user, ev)
+		return k.upsertDirectoryUser(ctx, user, ev)
 	case "user.mfa_reset":
 		existing, err := k.store.Users().GetUserBySSO(ctx, "kyidentity", user.ID)
 		if errors.Is(err, store.ErrNotFound) {
 			existing, err = &store.User{SSOProvider: "kyidentity", SSOSubject: user.ID, OrgID: orgID}, nil
 		}
 		if err != nil {
-			return event.Type, err
+			return err
 		}
 		if k.tenancy.IsMultiTenant() && existing.ID != "" && existing.OrgID != orgID {
 			k.auditOrgMismatch(ctx, user.ID, existing.OrgID, orgID)
-			return event.Type, ErrSyncOrgMismatch
+			return ErrSyncOrgMismatch
 		}
 		applied, err := k.store.Users().ResetDirectoryMFA(ctx, existing, k.EffectiveIssuer(), ev)
 		if err != nil {
-			return event.Type, err
+			return err
 		}
-		return event.Type, k.endLive(ctx, existing.ID, applied)
+		return k.endLive(ctx, existing.ID, applied)
 	case "user.deleted":
 		existing, err := k.store.Users().GetUserBySSO(ctx, "kyidentity", user.ID)
 		if errors.Is(err, store.ErrNotFound) {
-			return event.Type, k.recordWithoutAccount(ctx, user.ID, orgID, ev)
+			return k.recordWithoutAccount(ctx, user.ID, orgID, ev)
 		}
 		if err != nil {
-			return event.Type, err
+			return err
 		}
 		if k.tenancy.IsMultiTenant() && existing.ID != "" && existing.OrgID != orgID {
 			k.auditOrgMismatch(ctx, user.ID, existing.OrgID, orgID)
-			return event.Type, ErrSyncOrgMismatch
+			return ErrSyncOrgMismatch
 		}
 		applied, err := k.store.Users().DeleteDirectoryUser(ctx, existing, k.EffectiveIssuer(), ev)
 		if err != nil {
-			return event.Type, err
+			return err
 		}
-		return event.Type, k.endLive(ctx, existing.ID, applied)
+		return k.endLive(ctx, existing.ID, applied)
 	}
-	return event.Type, nil // other event types (groups) are not for this product
+	return nil // other event types (groups) are not for this product
 }
 
 // recordWithoutAccount records an event that takes access from a person without an account: an older
@@ -612,12 +622,12 @@ func (k *KyIdentityClient) upsertDirectoryUser(ctx context.Context, in Directory
 			return err
 		}
 	}
-	role := "user"
+	role, adminIgnored := "user", false
 	if primaryValue(in.Roles) == "admin" {
 		if k.tenancy.MayAdminister(orgID) {
 			role = "admin"
 		} else if k.tenancy.IsMultiTenant() {
-			k.auditCustomerAdminIgnored(ctx, in.ID, orgID)
+			adminIgnored = true // recorded after the write that applies the event, so once
 		}
 	}
 	status := "inactive"
@@ -644,10 +654,13 @@ func (k *KyIdentityClient) upsertDirectoryUser(ctx context.Context, in Directory
 		if k.tenancy.IsMultiTenant() {
 			newUser.OrgID = orgID
 		}
-		_, err = k.store.Users().CreateDirectoryUser(ctx, newUser, ev)
+		created, err := k.store.Users().CreateDirectoryUser(ctx, newUser, ev)
 		if errors.Is(err, store.ErrUsernameTaken) {
 			k.auditUsernameConflict(ctx, in, "")
 			return fmt.Errorf("%w: %q", ErrSyncUsernameConflict, in.UserName)
+		}
+		if created && adminIgnored {
+			k.auditCustomerAdminIgnored(ctx, in.ID, orgID)
 		}
 		return err
 	}
@@ -677,6 +690,9 @@ func (k *KyIdentityClient) upsertDirectoryUser(ctx context.Context, in Directory
 	}
 	if err != nil {
 		return err
+	}
+	if applied && adminIgnored {
+		k.auditCustomerAdminIgnored(ctx, in.ID, orgID)
 	}
 	if status == store.UserPaused && !revoked && k.onUserAppOff != nil {
 		return Within(ctx, func() error { return k.onUserAppOff(ctx, existing.ID) }) // a repeat too

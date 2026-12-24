@@ -74,7 +74,8 @@ the server back up. KyQuickStart verifies the activated snapshot before reportin
 - Offboarding (`active: false` / deletion) and `user.mfa_reset` immediately
   revoke active sessions, MFA challenges, device pairings, Web Push subscriptions, and live
   WebSocket connections in the same revocation flow, preventing in-flight sign-ins or pairings
-  from minting grants afterwards. Deletion retains `deleted` status permanently; later activation
+  from minting grants afterwards. After `user.mfa_reset` the sessions answer `session_expired`, so apps
+  keep their data and only sign in again. Deletion retains `deleted` status permanently; later activation
   is refused.
 - `GET /api/installer/network` exposes only client address, header trust, and scheme with
   `Cache-Control: no-store`, sharing `KY_TRUSTED_PROXIES` resolution with rate limiting, sessions,

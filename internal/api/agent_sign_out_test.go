@@ -187,6 +187,26 @@ func TestSignOutEverywhereRepeatsTheNotice(t *testing.T) {
 		}
 	}
 
+	a, err := e.st.Agents().GetAgent(ctx, "agt_s6")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The hub checks the bot's connections after the sign-out has answered.
+	ran := make(chan struct{}, 8)
+	api.ChatHubForTest(e.srv).SetUserCheckHandler(func(_ context.Context, userID string) {
+		if userID == a.UserID {
+			ran <- struct{}{}
+		}
+	})
+	checked := func(step string) {
+		t.Helper()
+		select {
+		case <-ran:
+		case <-ctx.Done():
+			t.Fatalf("%s: the bot's connections were not checked", step)
+		}
+	}
+
 	at := time.Now()
 	first := agentsSID(at)
 	bot, closed := connect(e.botTok)
@@ -200,12 +220,12 @@ func TestSignOutEverywhereRepeatsTheNotice(t *testing.T) {
 	}
 	signOut("repeat", first, http.StatusOK)
 	closes("repeat", closed)
+	checked("repeat")
 
 	for time.Now().Unix() <= at.Unix() { // a sign-in is newer from the next second on
 		time.Sleep(10 * time.Millisecond)
 	}
-	a, err := e.st.Agents().GetAgent(ctx, "agt_s6")
-	if err != nil {
+	if a, err = e.st.Agents().GetAgent(ctx, a.ID); err != nil {
 		t.Fatal(err)
 	}
 	renewed := auth.AgentTokenPrefix + crypto.RandomHex(32)
@@ -214,6 +234,7 @@ func TestSignOutEverywhereRepeatsTheNotice(t *testing.T) {
 	}
 	bot, closed = connect(renewed)
 	signOut("late repeat", first, http.StatusOK)
+	checked("late repeat")
 	open("renewed since", bot)
 
 	lost(func() { signOut("next sign-out, no repeat", agentsSID(time.Now()), http.StatusServiceUnavailable) })

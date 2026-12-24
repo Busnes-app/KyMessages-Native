@@ -259,7 +259,7 @@ func TestAppTurnedOffInSingleMode(t *testing.T) {
 
 	directoryUpdate(t, srv, "/api/sso/kyidentity/sync", testMultiTenantHMAC, "sub-admin", "sub-admin", "", "", false, "org_not_active", 4)
 	directoryUpdate(t, srv, "/api/sso/kyidentity/sync", testMultiTenantHMAC, "sub-admin", "sub-admin", "", "user", true, "", 5)
-	expect("back with another role", "401 session_revoked")
+	expect("back with another role", "401 session_expired")
 	if u, err := st.Users().GetUserBySSO(ctx, "kyidentity", "sub-admin"); err != nil || u.Role != "user" {
 		t.Fatalf("role after the app came back: %+v %v", u, err)
 	}

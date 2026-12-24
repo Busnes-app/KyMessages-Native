@@ -200,7 +200,10 @@ func (u *userStore) CreateSSOUser(ctx context.Context, user *User, signIn SSOSes
 		return err
 	}
 	defer tx.Rollback()
-	if err := lockSSOIdentity(ctx, u.store, tx, user.SSOSubject, user.OrgID); err != nil {
+	if err := lockMissingPerson(ctx, u.store, tx, user); err != nil {
+		return err
+	}
+	if err := lockOpenOrg(ctx, u.store, tx, user.OrgID, false); err != nil {
 		return err
 	}
 	var fences int
@@ -419,7 +422,8 @@ func (u *userStore) UpdateProfile(ctx context.Context, user *User) error {
 }
 
 // UpdateProfileRevokingGrants is UpdateProfile that, when the write changes the stored role or
-// status, also deletes every grant the user holds (sessions, pairings, challenges: deleteGrants) and
+// status, also ends every grant the user holds (sessions, pairings, challenges: endGrants, as expired
+// for somebody who stays active) and
 // ends their bots' tokens (revokeOwnerAgents) in the same transaction, so such a change never commits
 // while what it ends survives (a retry would see no change). It reports whether it revoked.
 func (u *userStore) UpdateProfileRevokingGrants(ctx context.Context, user *User) (bool, error) {
@@ -455,7 +459,7 @@ func (u *userStore) updateProfile(ctx context.Context, user *User, revokeOnChang
 		if err := revokeOwnerAgents(ctx, u.store, tx, user.ID); err != nil {
 			return false, err
 		}
-		if err := deleteGrants(ctx, u.store, tx, user.ID); err != nil {
+		if err := endGrants(ctx, u.store, tx, user.ID, user.Status == "active"); err != nil {
 			return false, err
 		}
 	}
@@ -533,7 +537,7 @@ WHERE directory_sync_state.revision < excluded.revision OR excluded.revision = -
 }
 
 // ApplyDirectoryProfile applies a directory profile event. When it changes the stored role or
-// status it deletes the user's grants (deleteGrants) and ends their bots' tokens
+// status it ends the user's grants (endGrants) and their bots' tokens
 // (revokeOwnerAgents) in the same transaction as the profile, the event ID and the revision, so a
 // failure leaves the event unspent for redelivery instead of spending it with the old sessions still
 // valid. A profile that is UserPaused revokes nothing:
@@ -570,7 +574,8 @@ func (u *userStore) ApplyDirectoryProfile(ctx context.Context, user *User, ev Di
 			if err := revokeOwnerAgents(ctx, u.store, tx, user.ID); err != nil {
 				return err
 			}
-			if err := deleteGrants(ctx, u.store, tx, user.ID); err != nil {
+			// Whoever stays active, in another role, only signs in again.
+			if err := endGrants(ctx, u.store, tx, user.ID, user.Status == "active"); err != nil {
 				return err
 			}
 			revoked = true
@@ -622,14 +627,34 @@ func (u *userStore) ResetDirectoryMFA(ctx context.Context, user *User, issuer st
 	if err := lockSSOIdentity(ctx, u.store, tx, user.SSOSubject, user.OrgID); err != nil {
 		return false, err
 	}
-	if err := revokeSSOGrants(ctx, u.store, tx, user.ID); err != nil {
+	// As expired: the person stays and only signs in again.
+	if err := revokeSSOGrants(ctx, u.store, tx, user.ID, true); err != nil {
 		return false, err
 	}
 	return true, commitKnown(ctx, tx)
 }
 
 func (u *userStore) CreateDirectoryUser(ctx context.Context, user *User, ev DirectoryEvent) (bool, error) {
-	return u.directoryWrite(ctx, user, ev, func(tx *sql.Tx) error { return u.insertUser(ctx, tx, user) })
+	created := false
+	applied, err := u.directoryWrite(ctx, user, ev, func(tx *sql.Tx) error {
+		if err := lockMissingPerson(ctx, u.store, tx, user); err != nil {
+			return err
+		}
+		if user.OrgID != "" {
+			// Nothing would ever delete an account created after its org's purge: the event is spent
+			// without one. The org row's lock orders this against the deletion.
+			err := oneRow(tx.ExecContext(ctx, u.store.rebind(`UPDATE tenants SET id = id WHERE id = ? AND status <> ?`), user.OrgID, TenantStatusDeleted))
+			if errors.Is(err, ErrNotFound) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+		}
+		created = true
+		return u.insertUser(ctx, tx, user)
+	})
+	return applied && created, err
 }
 
 func (u *userStore) FenceDirectorySubject(ctx context.Context, user *User, issuer string, ev DirectoryEvent) (bool, error) {
@@ -645,6 +670,11 @@ func (u *userStore) DeleteDirectoryUser(ctx context.Context, user *User, issuer 
 		if _, err := tx.ExecContext(ctx, u.store.rebind("UPDATE users SET id = id WHERE id = ?"), user.ID); err != nil {
 			return err
 		}
+		// The account's own fence goes with its row; this one refuses a sign-in under way.
+		// Before the grants, as a logout and a reset: all three then lock the fences before any call.
+		if err := recordSubjectFence(ctx, u.store, tx, issuer, user.SSOSubject, user.OrgID, "", time.Now().Unix()); err != nil {
+			return err
+		}
 		if err := revokeOwnerAgents(ctx, u.store, tx, user.ID); err != nil {
 			return err
 		}
@@ -652,10 +682,6 @@ func (u *userStore) DeleteDirectoryUser(ctx context.Context, user *User, issuer 
 			return err
 		}
 		if err := rememberSubject(ctx, u.store, tx, user); err != nil {
-			return err
-		}
-		// The account's own fence goes with its row; this one refuses a sign-in under way.
-		if err := recordSubjectFence(ctx, u.store, tx, issuer, user.SSOSubject, user.OrgID, "", time.Now().Unix()); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE session_revocations SET user_id = '', sso_sid = '' WHERE user_id = ?`), user.ID); err != nil {
@@ -717,7 +743,7 @@ func (u *userStore) SetPendingTOTP(ctx context.Context, userID, secretEnc string
 }
 
 // EnableTOTP turns on the pending secret, still secretEnc, with fresh recovery codes, and
-// revokes every grant issued before the second factor existed.
+// ends every grant issued before the second factor existed, the sessions as expired.
 func (u *userStore) EnableTOTP(ctx context.Context, userID, secretEnc, recoveryHashes string) error {
 	tx, err := u.store.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -728,7 +754,7 @@ func (u *userStore) EnableTOTP(ctx context.Context, userID, secretEnc, recoveryH
 	if err := oneRow(tx.ExecContext(ctx, q, true, recoveryHashes, time.Now().UTC(), userID, false, secretEnc)); err != nil {
 		return err
 	}
-	if err := deleteGrants(ctx, u.store, tx, userID); err != nil {
+	if err := endGrants(ctx, u.store, tx, userID, true); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -758,15 +784,20 @@ func (u *userStore) DeleteUser(ctx context.Context, id string) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	// Sessions cascade with the account; their rings end first (§4.2). The user row is
-	// locked before its sessions, the order every other writer (push registration) uses.
+	// The user row is locked before its sessions, the order every other writer (push registration)
+	// uses.
 	if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE users SET id = id WHERE id = ?`), id); err != nil {
 		return err
 	}
 	if err := revokeOwnerAgents(ctx, u.store, tx, id); err != nil {
 		return err
 	}
-	if err := u.store.finalizeSessionRingsTx(ctx, tx, true, `user_id = ?`, id); err != nil {
+	// Before the row goes, and the sessions with it: each app hears session_revoked, one whose
+	// session had only expired too. The records no longer name the person.
+	if err := deleteGrants(ctx, u.store, tx, id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE session_revocations SET user_id = '', sso_sid = '' WHERE user_id = ?`), id); err != nil {
 		return err
 	}
 	q := u.store.rebind("DELETE FROM users WHERE id = ? AND NOT EXISTS (SELECT 1 FROM server_settings z WHERE z.key LIKE 'installer.user.%' AND 'usr_' || substr(z.key,16,24) = users.id)")
@@ -897,29 +928,28 @@ func (s *SQLStore) withGrant(ctx context.Context, userID, expectedHash string, e
 	if n != 1 {
 		return ErrNotFound
 	}
-	// An org-bound account gets a grant only while its org is active, an export-only one while
-	// its org is open for export. Locking the org row orders this against a suspension: one that
-	// committed first refuses the grant, and one that waits for it then deletes it with the
-	// org's other grants.
-	if orgID != "" {
-		q, args := "UPDATE tenants SET id = id WHERE id = ? AND status = ? AND NOT EXISTS (SELECT 1 FROM tenant_pending_revocations p WHERE p.tenant_id = tenants.id) AND (NOT EXISTS (SELECT 1 FROM server_settings WHERE key = 'tenancy.mode' AND value = 'multi') OR "+directoryReadySQL+")", []any{orgID, TenantStatusActive}
-		if exportOnly {
-			q, args = "UPDATE tenants SET id = id WHERE id = ? AND "+exportOpenSQL, []any{orgID}
-		}
-		org, err := tx.ExecContext(ctx, s.rebind(q), args...)
-		if err != nil {
-			return err
-		}
-		if n, err := org.RowsAffected(); err != nil {
-			return err
-		} else if n != 1 {
-			return ErrNotFound
-		}
+	if err := lockOpenOrg(ctx, s, tx, orgID, exportOnly); err != nil {
+		return err
 	}
 	if err := apply(tx); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// lockOpenOrg: an org-bound person gets an account at sign-in or a grant only while their org is
+// active, an export-only grant while it is open for export; otherwise ErrNotFound. Locking the org
+// row orders this against a suspension: one that committed first refuses, and one that waits for it
+// then ends it with everything else of the org.
+func lockOpenOrg(ctx context.Context, s *SQLStore, tx *sql.Tx, orgID string, exportOnly bool) error {
+	if orgID == "" {
+		return nil
+	}
+	q, args := "UPDATE tenants SET id = id WHERE id = ? AND status = ? AND NOT EXISTS (SELECT 1 FROM tenant_pending_revocations p WHERE p.tenant_id = tenants.id) AND (NOT EXISTS (SELECT 1 FROM server_settings WHERE key = 'tenancy.mode' AND value = 'multi') OR "+directoryReadySQL+")", []any{orgID, TenantStatusActive}
+	if exportOnly {
+		q, args = "UPDATE tenants SET id = id WHERE id = ? AND "+exportOpenSQL, []any{orgID}
+	}
+	return oneRow(tx.ExecContext(ctx, s.rebind(q), args...))
 }
 
 func (s *sessionStore) CreateSession(ctx context.Context, sess *Session, expectedPasswordHash string) error {
@@ -993,8 +1023,10 @@ func (u *userStore) ResetAdminPassword(ctx context.Context, userID, newHash stri
 	return tx.Commit()
 }
 
+// revokePasswordGrants ends every grant after a changed or reset password, the sessions as expired:
+// the person only signs in again.
 func (u *userStore) revokePasswordGrants(ctx context.Context, tx *sql.Tx, userID, details, ip string, now time.Time) error {
-	if err := deleteGrants(ctx, u.store, tx, userID); err != nil {
+	if err := endGrants(ctx, u.store, tx, userID, true); err != nil {
 		return err
 	}
 	_, err := tx.ExecContext(ctx, u.store.rebind(`INSERT INTO audit_records (user_id, action, resource, details, ip_address, created_at) VALUES (?, ?, ?, ?, ?, ?)`), userID, "auth.password_changed", "user", details, ip, now)
@@ -1465,6 +1497,10 @@ func (s *sessionStore) DeleteUserSessions(ctx context.Context, userID string) er
 		return err
 	}
 	defer tx.Rollback()
+	// The user row first, as every other caller: a session being created is swept too, with its record.
+	if _, err := tx.ExecContext(ctx, s.store.rebind(`UPDATE users SET id = id WHERE id = ?`), userID); err != nil {
+		return err
+	}
 	if err := deleteGrants(ctx, s.store, tx, userID); err != nil {
 		return err
 	}
@@ -1504,44 +1540,29 @@ func pauseGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string) e
 	return nil
 }
 
+// deleteGrants revokes every grant the user holds, including sessions that had only expired.
 func deleteGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string) error {
+	return endGrants(ctx, st, tx, userID, false)
+}
+
+// endGrants is deleteGrants; expired ends the sessions as expired instead (the app keeps its data
+// and asks for a new sign-in) and leaves every earlier record as it is.
+func endGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string, expired bool) error {
 	if err := st.finalizeSessionRingsTx(ctx, tx, true, `user_id = ?`, userID); err != nil {
 		return err
 	}
 	if err := queueCallSeatsTx(ctx, st, tx, `call_seats.user_id=?`, userID); err != nil {
 		return err
 	}
-	var revokedHashes []string
-	rows, err := tx.QueryContext(ctx, st.rebind(`SELECT token_hash FROM sessions WHERE user_id = ?`), userID)
-	if err != nil {
+	now := time.Now()
+	if err := recordSessionEndsTx(ctx, st, tx, now, expired, `user_id = ?`, userID); err != nil {
 		return err
 	}
-	for rows.Next() {
-		var h string
-		if err := rows.Scan(&h); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		revokedHashes = append(revokedHashes, h)
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return err
-	}
-	_ = rows.Close()
-	if len(revokedHashes) > 0 {
-		if err := recordSessionRevocationsTx(ctx, st, tx, revokedHashes, userID, "", time.Now().UTC(), false); err != nil {
+	if !expired {
+		if err := upgradeExpiredTombstonesTx(ctx, st, tx, userID, "", now); err != nil {
 			return err
 		}
 	}
-	if err := upgradeExpiredTombstonesTx(ctx, st, tx, userID, "", time.Now().UTC()); err != nil {
-		return err
-	}
-	return deleteGrantRows(ctx, st, tx, userID)
-}
-
-// deleteGrantRows deletes the user's grants without recording anything about their sessions.
-func deleteGrantRows(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string) error {
 	// e2ee_pairings: a pending QR offer is a short-lived grant of the account's encryption keys.
 	for _, table := range []string{"sessions", "mfa_challenges", "device_pairings", "push_subscriptions", "e2ee_pairings"} {
 		if _, err := tx.ExecContext(ctx, st.rebind("DELETE FROM "+table+" WHERE user_id = ?"), userID); err != nil {
