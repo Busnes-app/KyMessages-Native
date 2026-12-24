@@ -37,9 +37,11 @@ func leasedJobs(st store.Store) jobGate {
 // mail once a minute. done closes between ticks,
 // so shutdown can wait for it before the store closes.
 // In multi mode (shared) it also prunes the shared limits, spent challenges and lobby sessions;
-// keepIdleGuests (nil: never) says when idle lobby sessions must stay.
-func maintenanceLoop(ctx context.Context, st store.Store, gate jobGate, shared bool, keepIdleGuests func(context.Context) bool, done chan<- struct{}) {
+// keepIdleGuests (nil: never) says when idle lobby sessions must stay. Audit rows go after
+// auditDays (0: never).
+func maintenanceLoop(ctx context.Context, st store.Store, gate jobGate, shared bool, auditDays int, keepIdleGuests func(context.Context) bool, done chan<- struct{}) {
 	defer close(done)
+	audit := auditSweep{days: auditDays}
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for {
@@ -51,6 +53,7 @@ func maintenanceLoop(ctx context.Context, st store.Store, gate jobGate, shared b
 				sweepPairings(ctx, st)
 				sweepSuiteReplay(ctx, st)
 				sweepE2EEMailbox(ctx, st)
+				audit.run(ctx, st, time.Now())
 				if shared {
 					sweepShared(ctx, st, keepIdleGuests != nil && keepIdleGuests(ctx))
 				}
@@ -80,6 +83,28 @@ func sweepSuiteReplay(ctx context.Context, st store.Store) {
 	defer cancel()
 	if err := st.SuiteReplay().Prune(run, time.Now().Unix()); err != nil && ctx.Err() == nil {
 		log.Printf("[SUITE] replay ledger sweep failed: %v", err)
+	}
+}
+
+// auditSweep deletes audit rows older than days (0: never), a batch per run. Once a batch is not
+// full (or failed) the next run is due only after an hour: it reads the whole table then.
+type auditSweep struct {
+	days int
+	next time.Time
+}
+
+func (a *auditSweep) run(ctx context.Context, st store.Store, now time.Time) {
+	if a.days == 0 || now.Before(a.next) {
+		return
+	}
+	run, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	n, err := st.Audit().PruneAudit(run, now.AddDate(0, 0, -a.days))
+	if err != nil && ctx.Err() == nil {
+		log.Printf("[AUDIT] sweep of old audit rows failed: %v", err)
+	}
+	if n < store.AuditPruneBatch {
+		a.next = now.Add(time.Hour)
 	}
 }
 

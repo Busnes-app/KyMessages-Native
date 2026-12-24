@@ -216,7 +216,8 @@ archived under `docs/superpowers/`.
 - Built-in admin UI (`/console`) with 10-minute fresh-sign-in step-up and full audit logging:
   overview metrics, user/session management, agent management, media/call policy, branding
   (product name, logo, accent), KyIdentity sync health, backup schedules/drills, and read-only
-  audit logs.
+  audit logs. Audit records are kept 365 days in multi mode and without a limit in single mode
+  (`KY_AUDIT_RETENTION_DAYS`).
 
 ## Out of scope
 

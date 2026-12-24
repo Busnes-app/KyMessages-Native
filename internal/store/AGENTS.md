@@ -101,7 +101,9 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
 - `AuditStore.LatestAuditRecord(action)` reads the latest inserted row for one
   exact action, returning `ErrNotFound` when absent. Migration 13 indexes `(action,
   id)`; insertion order handles timestamp ties/backwards clocks without scanning
-  unrelated activity. Backup status reads this append-only source, not a second
+  unrelated activity. `PruneAudit` (`KY_AUDIT_RETENTION_DAYS`) never deletes the latest
+  `admin.backup_run`; age and that row are part of choosing the batch, so rows with a wrong date
+  block no older ones (`TestPruneAudit`). Backup status reads this source, not a second
   shared last-result setting.
 - `CompletePasswordChange` atomically compares the old password, updates a flagged local account, clears the flag, deletes sessions/MFA challenges/device pairings and records `auth.password_changed`. Session/MFA/pairing issuance locks the same user row against the verified hash and, for an org-bound account, the `tenants` row while it is active, so a suspension either refuses the grant or sweeps it; MFA challenges persist the creation-time password hash, and consumption returns that snapshot to reject stale completions. Migration 4 discards preexisting challenges because their credential snapshot is unknown.
 - `ResetAdminPassword` reactivates a local administrator with the replacement flag set and shares the atomic grant purge and audit path with `CompletePasswordChange`; it also works for disabled accounts.
@@ -251,7 +253,7 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   constraints: one bad value would fail its whole batch. Several
   quota locks are only ever taken through `lockAttachmentQuotasTx`, in the order of the lock key
   (`hashtext`), not of the org ID (`TestQuotaLocksAreTakenInKeyOrder`). `SetPoolGrant`
-  applies only to the latest numbered report; a stale response records `pool_required_seq`, invalidates growth grants and pauses reports for that org. Only explicit offline operator reconciliation (`RaisePoolSeq`) releases it; the reporter never follows a newer writer automatically.
+  applies only to the latest numbered report; a stale response records `pool_required_seq`, invalidates growth grants and pauses reports for that org. Only explicit offline operator reconciliation releases it (`kymessages resume-storage-reports`: `ResumePoolReports`, every org at once, `TestResumePoolReports`; `RaisePoolSeq` is the same for one org and a given sequence, used by tests); the reporter never follows a newer writer automatically.
   With `AttachmentQuotaLimits.Pool`, `ReserveAttachmentQuota` and `CommitAttachmentWithQuota`
   check the org's usage plus the new bytes against the usable ceiling under the tenant lock:
   `ErrPoolFull`, or `ErrPoolUnavailable` with no usable grant. A grant is usable until it expires,
