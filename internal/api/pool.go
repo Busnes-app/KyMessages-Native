@@ -465,7 +465,7 @@ func (s *Server) reportPoolBatch(ctx context.Context, batch []store.PoolUsage, w
 			blocked = append(blocked, err)
 			continue
 		}
-		log.Printf("[POOL] ALERT: report sequence requires offline operator reconciliation")
+		log.Printf("[POOL] ALERT: report sequence requires offline operator reconciliation (docs/RESTORE.md, kymessages resume-storage-reports)")
 	}
 	return errors.Join(blocked...)
 }
