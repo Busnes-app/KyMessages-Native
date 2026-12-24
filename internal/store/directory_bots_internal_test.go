@@ -81,9 +81,10 @@ func TestTakingAccessEndsBotTokensInItsTransaction(t *testing.T) {
 	}
 }
 
-// KyIdentity sends a logout along with a reset. Both lock the sign-in before the person's row, so
-// neither waits for the other in a circle.
-func TestTakingAccessLocksTheSignInFirst(t *testing.T) {
+// A bot token issued at the same moment, which commits first, ends with the access: the change waits
+// for the sign-in's row and then finds the token. It waits before it locks the person's row, as the
+// logout does that KyIdentity sends along with a reset, so neither waits for the other in a circle.
+func TestTakingAccessWaitsForATokenBeingIssued(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	ev := DirectoryEvent{ID: "event", Revision: 2}
@@ -109,7 +110,11 @@ func TestTakingAccessLocksTheSignInFirst(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer tx.Rollback()
-			if err := lockSSOIdentity(ctx, s, tx, "sub", ""); err != nil {
+			// The token's own transaction, held open before its commit.
+			if _, err := s.Agents().(*agentStore).tokenSignIn(ctx, tx, ssoIdentity{subject: "sub"}, true, 1); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.ExecContext(ctx, s.rebind(`INSERT INTO agents (`+agentColumns+`,token_signed_in_at) VALUES ('new','bot_new','agent-new','','owner','hash-new','active',0,NULL,NULL,'owner',?,1)`), time.Now().UTC()); err != nil {
 				t.Fatal(err)
 			}
 			done := make(chan error, 1)
@@ -128,6 +133,7 @@ func TestTakingAccessLocksTheSignInFirst(t *testing.T) {
 			if err := <-done; err != nil {
 				t.Fatal(err)
 			}
+			wantAgents(t, s)
 		})
 	}
 }
