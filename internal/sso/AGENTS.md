@@ -34,8 +34,9 @@ Owns the application adapters around KyIdentity OAuth/OIDC login and the HMAC-SH
 - `user.mfa_reset` uses `ResetDirectoryMFA`: independent reset replay record, credential fence
   and all grant/push deletion commit together without a profile upsert. Newer profile events
   cannot suppress an unseen reset; duplicate reset delivery preserves a later sign-in. Restore
-  generations permit newly reused revisions while keeping old event IDs spent. A delayed reset
-  after recorded deletion is an acknowledged no-op. Both reset and deletion compare an existing
+  generations permit newly reused revisions while keeping old event IDs spent. A reset for a
+  person without an account (never held, or deleted) is acknowledged, so that it holds nothing up in KyIdentity; sign-ins that
+  began before it end without a session (`TestResetBeforeTheFirstSignInEndsOneUnderWay`). Both reset and deletion compare an existing
   account's org_id before writing. Managed directory events apply the same binding check.
 - `KyIdentityClient.HandleSyncWebhook` implements KyIdentity's suite-webhook contract: a bare SCIM 2.0 User body verified with `ky-primitives/syncauth` (event type and ID are signed headers, ±5 minutes) before any local change. Events: `user.created`, `user.updated` (`active:false` deactivates), `user.mfa_reset`, `user.deleted` and, in multi mode, `user.erased`; others (and `user.erased` in single mode) are ignored with success.
 - `user.erased` (multi mode) is the bare inactive SCIM user with `org_id` (canonical UUID, else 400) and no `meta`. Under `lockSync` it erases every account the subject had: its current row and each kept in `user_subjects` (`ErasureTargets`). An accepted subject gets a permanent `erased_subjects` fence even when never held; a known different-org binding is acknowledged without change (audited `sso.org_mismatch`). Repeats retain the same fence and cleanup targets. Otherwise it calls `OnUserErased` (the API revokes the person's sockets, deletes their blobs, then `store.EraseUser`); an error fails the delivery so KyIdentity retries.

@@ -370,7 +370,7 @@ func (k *KyIdentityClient) applySyncWebhook(ctx context.Context, headers syncaut
 	case "user.mfa_reset":
 		existing, err := k.store.Users().GetUserBySSO(ctx, "kyidentity", user.ID)
 		if errors.Is(err, store.ErrNotFound) {
-			existing, err = &store.User{SSOProvider: "kyidentity", SSOSubject: user.ID}, nil
+			existing, err = &store.User{SSOProvider: "kyidentity", SSOSubject: user.ID, OrgID: orgID}, nil
 		}
 		if err != nil {
 			return event.Type, err
@@ -379,7 +379,7 @@ func (k *KyIdentityClient) applySyncWebhook(ctx context.Context, headers syncaut
 			k.auditOrgMismatch(ctx, user.ID, existing.OrgID, orgID)
 			return event.Type, ErrSyncOrgMismatch
 		}
-		applied, err := k.store.Users().ResetDirectoryMFA(ctx, existing, ev)
+		applied, err := k.store.Users().ResetDirectoryMFA(ctx, existing, k.EffectiveIssuer(), ev)
 		if err == nil && applied && k.onUserRevoked != nil {
 			err = Within(ctx, func() error { return k.onUserRevoked(ctx, existing.ID) })
 		}

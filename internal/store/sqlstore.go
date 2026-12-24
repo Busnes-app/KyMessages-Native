@@ -548,8 +548,10 @@ func (u *userStore) ApplyDirectoryProfile(ctx context.Context, user *User, ev Di
 }
 
 // ResetDirectoryMFA deduplicates resets independently of profile ordering. An unseen reset
-// still revokes grants after a newer profile delivery, without rewriting that profile.
-func (u *userStore) ResetDirectoryMFA(ctx context.Context, user *User, ev DirectoryEvent) (bool, error) {
+// still revokes grants after a newer profile delivery, without rewriting that profile. For a person
+// without an account it leaves the fence a logout leaves (recordSubjectFence): a sign-in under way
+// may create the account, but gets no session.
+func (u *userStore) ResetDirectoryMFA(ctx context.Context, user *User, issuer string, ev DirectoryEvent) (bool, error) {
 	tx, err := u.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -563,12 +565,17 @@ func (u *userStore) ResetDirectoryMFA(ctx context.Context, user *User, ev Direct
 		return false, errors.New("managed directory requires installer authority")
 	}
 	if user.ID == "" {
-		var deleted int
-		if err := tx.QueryRowContext(ctx, u.store.rebind(`SELECT COUNT(*) FROM directory_sync_state WHERE provider = ? AND subject = ? AND NOT EXISTS (SELECT 1 FROM users WHERE sso_provider = ? AND sso_subject = ?)`), user.SSOProvider, user.SSOSubject, user.SSOProvider, user.SSOSubject).Scan(&deleted); err != nil {
+		// Every sign-in takes this lock for its session, so one either comes after the fence below, or
+		// its account is there by now and the repeat ends it.
+		if err := lockSSOIdentity(ctx, u.store, tx, user.SSOSubject, user.OrgID); err != nil {
 			return false, err
 		}
-		if deleted != 1 {
-			return false, ErrNotFound
+		var accounts int
+		if err := tx.QueryRowContext(ctx, u.store.rebind(`SELECT COUNT(*) FROM users WHERE sso_provider = ? AND sso_subject = ?`), user.SSOProvider, user.SSOSubject).Scan(&accounts); err != nil {
+			return false, err
+		}
+		if accounts != 0 {
+			return false, errors.New("the account was created during its reset")
 		}
 	}
 	res, err := tx.ExecContext(ctx, u.store.rebind(`INSERT INTO directory_sync_events (provider, event_id) VALUES (?, ?) ON CONFLICT (provider, event_id) DO NOTHING`), user.SSOProvider, ev.ID)
@@ -586,8 +593,12 @@ func (u *userStore) ResetDirectoryMFA(ctx context.Context, user *User, ev Direct
 	if err != nil {
 		return false, err
 	}
+	if fresh && user.ID == "" {
+		if err := recordSubjectFence(ctx, u.store, tx, issuer, user.SSOSubject, user.OrgID, "", time.Now().Unix()); err != nil {
+			return false, err
+		}
+	}
 	if !fresh || user.ID == "" {
-		// A known deletion is terminal for this delivery; acknowledge without recreation.
 		return false, commitKnown(ctx, tx)
 	}
 	if err := revokeSSOGrants(ctx, u.store, tx, user.ID); err != nil {

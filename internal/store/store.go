@@ -425,7 +425,9 @@ type UserStore interface {
 	// when its revision is newer than the last applied one or is -1 (the sender's
 	// post-restore resend), atomically with its write, and reports whether it applied.
 	ApplyDirectoryProfile(ctx context.Context, u *User, ev DirectoryEvent) (applied, revoked bool, err error)
-	ResetDirectoryMFA(ctx context.Context, u *User, ev DirectoryEvent) (bool, error)
+	// ResetDirectoryMFA also takes a person without an account (u.ID empty): sign-ins from issuer
+	// that began before the reset then end without a session.
+	ResetDirectoryMFA(ctx context.Context, u *User, issuer string, ev DirectoryEvent) (bool, error)
 	CreateDirectoryUser(ctx context.Context, u *User, ev DirectoryEvent) (bool, error)
 	DeleteDirectoryUser(ctx context.Context, u *User, ev DirectoryEvent) (bool, error)
 	// DirectoryStatuses maps each subject of provider to its user's status, or to "deleted"

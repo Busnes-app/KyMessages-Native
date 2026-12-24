@@ -89,8 +89,8 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   with a new credential snapshot, subject fence and grant/push deletion. `directory_mfa_resets`
   deduplicates reset revisions per directory restore generation (reset -1 uses the event ID).
   An accepted profile/deletion resend at revision -1 advances that generation atomically;
-  global event IDs remain spent across generations. Delayed resets for a deletion tombstone
-  are recorded and acknowledged without recreating the user. Managed MFA resets share the
+  global event IDs remain spent across generations. Resets for a person without an account
+  are recorded with a subject fence (`sso_subject_revocations`, under `lockSSOIdentity`) and create no user. Managed MFA resets share the
   ledger and do not rewrite a profile or advance its revision. `ApplyInstallerDirectory` requires the narrowed org_id and
   compares it even on a duplicate before changing authority or accepting the event; with `paused` it sets
   `UserPaused` (`TestInstallerAppTurnedOffKeepsSession`). On both routes (`directoryStatus`) only an active person becomes
