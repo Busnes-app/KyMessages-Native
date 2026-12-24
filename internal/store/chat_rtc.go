@@ -144,8 +144,8 @@ func (c *chatStore) revokeTenantGuestsTx(ctx context.Context, tx *sql.Tx, tenant
 	// guest links. Hosted/routed calls track seats in call_seats (handled by queueCallSeatsTx
 	// below when a guest seat exists; hosted member-only calls without guest seats stay intact).
 	if _, err := tx.ExecContext(ctx, c.store.rebind(`
-		INSERT INTO pending_call_evictions(tenant_id, livekit_room, peer_id, user_id)
-		SELECT cs.tenant_id, cs.livekit_room, '', ''
+		INSERT INTO pending_call_evictions(tenant_id, livekit_room, peer_id, user_id, sfu_server, sfu_generation)
+		SELECT cs.tenant_id, cs.livekit_room, '', '', cs.sfu_server, cs.sfu_generation
 		FROM call_sessions cs
 		JOIN meetings m ON m.tenant_id = cs.tenant_id AND m.room_id = cs.room_id
 		WHERE cs.tenant_id = ? AND cs.ended_at IS NULL
@@ -255,10 +255,10 @@ func prepareCallSession(cs *CallSession) {
 
 func (c *chatStore) insertCallSession(ctx context.Context, db execQuerier, cs *CallSession) error {
 	_, err := db.ExecContext(ctx, c.store.rebind(`
-	INSERT INTO call_sessions (id, tenant_id, room_id, mode, epoch, sfu_sticky, livekit_room, started_by, started_at, ended_at)
-	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+	INSERT INTO call_sessions (id, tenant_id, room_id, mode, epoch, sfu_sticky, livekit_room, started_by, started_at, ended_at, sfu_server, sfu_generation)
+	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
 		cs.ID, cs.TenantID, cs.RoomID, cs.Mode, cs.Epoch, boolToInt(cs.SFUSticky),
-		nullString(cs.LiveKitRoom), cs.StartedBy, cs.StartedAt, cs.EndedAt,
+		nullString(cs.LiveKitRoom), cs.StartedBy, cs.StartedAt, cs.EndedAt, cs.SFUServer, cs.SFUGeneration,
 	)
 	return err
 }
@@ -266,7 +266,7 @@ func (c *chatStore) insertCallSession(ctx context.Context, db execQuerier, cs *C
 func (c *chatStore) GetActiveCallSession(ctx context.Context, tenantID, roomID string) (*CallSession, error) {
 	tenantID = normalizeTenant(tenantID)
 	row := c.store.db.QueryRowContext(ctx, c.store.rebind(`
-		SELECT id, tenant_id, room_id, mode, epoch, sfu_sticky, livekit_room, started_by, started_at, ended_at
+		SELECT id, tenant_id, room_id, mode, epoch, sfu_sticky, livekit_room, started_by, started_at, ended_at, sfu_server, sfu_generation
 		FROM call_sessions
 		WHERE tenant_id = ? AND room_id = ? AND ended_at IS NULL
 		ORDER BY started_at DESC
@@ -277,7 +277,7 @@ func (c *chatStore) GetActiveCallSession(ctx context.Context, tenantID, roomID s
 	var sticky int
 	var lkRoom sql.NullString
 	var endedAt sql.NullInt64
-	if err := row.Scan(&cs.ID, &cs.TenantID, &cs.RoomID, &cs.Mode, &cs.Epoch, &sticky, &lkRoom, &cs.StartedBy, &cs.StartedAt, &endedAt); err != nil {
+	if err := row.Scan(&cs.ID, &cs.TenantID, &cs.RoomID, &cs.Mode, &cs.Epoch, &sticky, &lkRoom, &cs.StartedBy, &cs.StartedAt, &endedAt, &cs.SFUServer, &cs.SFUGeneration); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -356,8 +356,8 @@ func (c *chatStore) UpdateCallSession(ctx context.Context, cs *CallSession) erro
 
 func (c *chatStore) updateCallSessionTx(ctx context.Context, db execQuerier, cs *CallSession) error {
 	// The epoch fence stops a stale setup from rolling a rotated call back.
-	q := `UPDATE call_sessions SET mode=?,epoch=?,sfu_sticky=?,livekit_room=? WHERE tenant_id=? AND id=? AND ended_at IS NULL AND epoch<=?`
-	args := []any{cs.Mode, cs.Epoch, boolToInt(cs.SFUSticky), nullString(cs.LiveKitRoom), normalizeTenant(cs.TenantID), cs.ID, cs.Epoch}
+	q := `UPDATE call_sessions SET mode=?,epoch=?,sfu_sticky=?,livekit_room=?,sfu_server=?,sfu_generation=? WHERE tenant_id=? AND id=? AND ended_at IS NULL AND epoch<=?`
+	args := []any{cs.Mode, cs.Epoch, boolToInt(cs.SFUSticky), nullString(cs.LiveKitRoom), cs.SFUServer, cs.SFUGeneration, normalizeTenant(cs.TenantID), cs.ID, cs.Epoch}
 	if cs.OwnerID != "" {
 		q += ` AND room_id=?`
 		args = append(args, cs.RoomID)
@@ -1275,8 +1275,8 @@ func (c *chatStore) CloseMeeting(ctx context.Context, tenantID, meetingID string
 		if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE call_room_owners SET expires_at=0,generation=generation+1 WHERE tenant_id=? AND room_id=?`), tenantID, m.RoomID); err != nil {
 			return nil, err
 		}
-		if _, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id)
-   SELECT tenant_id,livekit_room,'','' FROM call_sessions WHERE tenant_id=? AND room_id=? AND ended_at IS NULL AND livekit_room IS NOT NULL AND livekit_room<>'' ON CONFLICT DO NOTHING`), tenantID, m.RoomID); err != nil {
+		if _, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id,sfu_server,sfu_generation)
+   SELECT tenant_id,livekit_room,'','',sfu_server,sfu_generation FROM call_sessions WHERE tenant_id=? AND room_id=? AND ended_at IS NULL AND livekit_room IS NOT NULL AND livekit_room<>'' ON CONFLICT DO NOTHING`), tenantID, m.RoomID); err != nil {
 			return nil, err
 		}
 		if err := queueCallSeatsTx(ctx, c.store, tx, `call_seats.tenant_id=? AND call_seats.room_id=?`, tenantID, m.RoomID); err != nil {

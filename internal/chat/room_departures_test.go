@@ -1,11 +1,14 @@
 package chat
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -317,6 +320,48 @@ func TestLostConnectionsOfOneRoomGoTogether(t *testing.T) {
 	}
 }
 
+// A departure that fails again and again says so once, with IDs only. Not parallel: it reads the log.
+func TestFailingDepartureIsLoggedOnce(t *testing.T) {
+	ctx := context.Background()
+	st, room, requests := seedRoutedCall(t)
+	m := NewCallManager(&countedDepartures{ChatStore: st.Chat(), failEnds: 3}, NewHub(&captureBus{}), nil, nil)
+	m.EnableRoomRouting()
+	var expire func()
+	m.routing.afterFunc = func(_ time.Duration, f func()) *time.Timer {
+		expire = f
+		timer := time.NewTimer(time.Hour)
+		t.Cleanup(func() { timer.Stop() })
+		return timer
+	}
+	req := requests[0]
+	req.DisplayName = "Alice Example"
+	joined, err := m.Join(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	before := log.Writer()
+	log.SetOutput(&out)
+	defer log.SetOutput(before)
+	m.HandleRoomDisconnect(req.UserID, room, req.SessionHash)
+	for range 3 {
+		expire()
+		if m.GetState(room) == nil {
+			t.Fatal("the call ended although its end failed")
+		}
+	}
+	expire()
+	log.SetOutput(before)
+	if m.GetState(room) != nil {
+		t.Fatal("the call went on")
+	}
+	got := out.String()
+	if strings.Count(got, "\n") != 1 || !strings.Contains(got, room) || !strings.Contains(got, joined.CallID) || !strings.Contains(got, "injected storage failure") ||
+		strings.Contains(got, req.DisplayName) || strings.Contains(got, req.UserID) {
+		t.Fatalf("logged %q, want one line with the room, the call and the error", got)
+	}
+}
+
 // A room that is busy for long, as in a join or a clean-up that hangs, takes no turn from the
 // others. Its people go once it is free, and so does one whose grace ends while they are going.
 func TestBusyRoomHoldsUpNoOtherDeparture(t *testing.T) {
@@ -325,7 +370,8 @@ func TestBusyRoomHoldsUpNoOtherDeparture(t *testing.T) {
 	st, busy, requests := seedRoutedCall(t)
 	alice := requests[0]
 	other := &store.Room{TenantID: routedOrg, Kind: store.RoomKindChannel, CreatedBy: alice.UserID, Name: "Other"}
-	for other.ID == "" || (&roomRouting{}).stripe(other.ID) == (&roomRouting{}).stripe(busy) {
+	stripe := (&roomRouting{}).stripe // of one routing: two rooms on one lock do hold each other up
+	for other.ID == "" || stripe(other.ID) == stripe(busy) {
 		other.ID = ""
 		if err := st.Chat().CreateRoom(ctx, other, nil); err != nil {
 			t.Fatal(err)

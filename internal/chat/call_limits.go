@@ -56,9 +56,10 @@ func (m *CallManager) overDirectLimit(c *activeCall, peers map[string]*callPeer)
 }
 
 // staysDirect reports whether a call that should have mode runs directly, so that its limits hold.
-// One on the relay stays there until it fits (stepDownOwned). The caller holds m.mu.
-func (m *CallManager) staysDirect(c *activeCall, mode string) bool {
-	return m.livekit == nil || mode == store.CallModeP2PMesh && c.session.Mode != store.CallModeSFULiveKit
+// One on the relay stays there until it fits (stepDownOwned). relay says that it can go there now.
+// The caller holds m.mu.
+func (m *CallManager) staysDirect(c *activeCall, mode string, relay bool) bool {
+	return !relay || mode == store.CallModeP2PMesh && c.session.Mode != store.CallModeSFULiveKit
 }
 
 // keepPlaces keeps the places of gone, who left the call because their connection was lost.
@@ -122,8 +123,9 @@ func (m *CallManager) undoVideoMove(ctx context.Context, room, call, peerID stri
 	if session.Mode == store.CallModeSFULiveKit && mode == store.CallModeP2PMesh {
 		// If the relay did make the room, it closes it by itself: nobody got a token for it. Queued
 		// for removal, it would hold up this call's signaling until the relay is back.
-		session.Mode, session.LiveKitRoom = store.CallModeP2PMesh, ""
+		session.Mode = store.CallModeP2PMesh
 		session.Epoch++
+		session.LiveKitRoom, session.SFUServer, session.SFUGeneration = "", "", 0
 		if err := m.chatStore.UpdateCallSession(ctx, &session); err != nil {
 			return
 		}

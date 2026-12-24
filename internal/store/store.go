@@ -622,13 +622,21 @@ type ChatStore interface {
 	RenewCallRooms(ctx context.Context, leases []CallLease, ttl time.Duration) ([]string, error)
 	ReleaseCallRoom(ctx context.Context, lease CallLease) error
 	PutCallSeat(ctx context.Context, cs *CallSession, seat CallSeat) error
+	UpdateCallForSeat(ctx context.Context, cs *CallSession, seat CallSeat) error
 	QueueCallSeatRemoval(ctx context.Context, roomID, userID string) error
 	QueueTenantCallSeatRemoval(ctx context.Context, tenantID string) error
 	QueueCallRoomRemoval(ctx context.Context, tenantID, livekitRoom string) error
 	QueueCallEviction(ctx context.Context, e CallEviction) error
-	RetireStaleCallMedia(ctx context.Context, cs *CallSession, seat CallSeat) (bool, error)
+	RetireStaleCallMedia(ctx context.Context, cs *CallSession, seat CallSeat, opened bool) (*CallEviction, error)
 	PruneCallSeats(ctx context.Context, guestLive time.Duration) error
 	PendingCallEvictions(ctx context.Context, tenantID, userID string, limit int) ([]CallEviction, error)
+	// PendingCallEvictionsOf lists only the work of one call server, and of rooms known to be gone.
+	PendingCallEvictionsOf(ctx context.Context, server, tenantID string, limit int) ([]CallEviction, error)
+	// Several call servers in a hosted cell (call_servers.go).
+	CallServer(ctx context.Context) (CallServerState, error)
+	SwitchCallServer(ctx context.Context, cmd CallServerCommand) (st CallServerState, done bool, err error)
+	RecordCallServerTest(ctx context.Context, generation int64) error
+	CallServerWork(ctx context.Context) ([]CallServerLoad, error)
 	// PendingCallEvictionsOn is the single-mode drain's view with LiveKit server configured (empty
 	// for none): the rows it can retire now, and how many in scope wait (call_server.go).
 	PendingCallEvictionsOn(ctx context.Context, server, tenantID, userID string, limit int, roomIDs ...string) (CallEvictionQueue, error)

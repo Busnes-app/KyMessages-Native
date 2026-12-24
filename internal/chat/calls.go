@@ -102,6 +102,7 @@ type activeCall struct {
 	othersJoined  bool      // someone besides the caller has joined: never "No answer"
 	reconciled    int64     // routed: the last reconciliation pass that reached this call, also in vain
 	checked       time.Time // routed: when ownedRoom last succeeded (callCheckLimit)
+	departureLog  bool      // routed: a failing departure was logged (expireRoomDisconnect)
 
 	held map[string]heldPlace // userID -> their place in a direct call after a lost connection
 
@@ -134,6 +135,7 @@ type CallManager struct {
 	unavailable  func(ctx context.Context) bool
 	cleanupLease func(context.Context) (bool, error)
 	routing      *roomRouting
+	servers      *callServers // a hosted cell with several call servers (call_servers.go)
 	// reconcileTimeout bounds the clean-up of a reconciliation pass and, on their own, its
 	// checks of the calls.
 	reconcileTimeout time.Duration
@@ -203,7 +205,7 @@ func (m *CallManager) SetStepDownDelay(d time.Duration) {
 
 // SFUAvailable reports whether LiveKit SFU escalation is configured.
 func (m *CallManager) SFUAvailable() bool {
-	return m.livekit != nil
+	return m.sfuReady()
 }
 
 // LiveKitURL returns the browser-facing wss:// or ws:// LiveKit URL, or "" if disabled.
@@ -212,6 +214,14 @@ func (m *CallManager) LiveKitURL() string {
 		return ""
 	}
 	return m.livekit.WSURL()
+}
+
+// stateURL is the LiveKit URL a call's roster names: its own server's, or the configured one.
+func (m *CallManager) stateURL(s store.CallSession) string {
+	if client := m.media(s); client != nil {
+		return client.WSURL()
+	}
+	return ""
 }
 
 // ICEServers returns the configured STUN servers for P2P calls.
@@ -653,7 +663,7 @@ func (m *CallManager) RevokeTenantGuests(ctx context.Context, tenantID string) e
 		m.mu.Unlock()
 		var errs []error
 		for _, s := range seats {
-			if err := m.leaveOwned(ctx, s.roomID, s.userID, false); err != nil {
+			if err := m.leaveOwned(ctx, s.roomID, s.userID, false, nil); err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -920,6 +930,7 @@ func (m *CallManager) ReconcileTenants(parent context.Context) (more bool) {
 	if m.unavailable != nil && m.unavailable(ctx) {
 		return m.evictAllUnavailable(ctx)
 	}
+	_, _ = m.callPlace(ctx) // keeps what sfuReady answers current
 	if m.cleanupLease != nil {
 		if held, err := m.cleanupLease(ctx); err == nil && held {
 			if err := m.chatStore.PruneCallSeats(ctx, DefaultGuestLeaveGrace*5/4); err != nil {
@@ -1006,7 +1017,7 @@ func (m *CallManager) Leave(ctx context.Context, roomID, userID string) {
 
 func (m *CallManager) leave(ctx context.Context, roomID, userID string) error {
 	if m.routing != nil {
-		return m.leaveOwned(ctx, roomID, userID, false)
+		return m.leaveOwned(ctx, roomID, userID, false, nil)
 	}
 	return m.leaveSingle(ctx, roomID, userID, nil)
 }
@@ -1481,8 +1492,8 @@ func (m *CallManager) buildStateLocked(c *activeCall, active bool) CallStatePayl
 		Mode:         c.session.Mode,
 		Epoch:        c.session.Epoch,
 		SFUSticky:    c.session.SFUSticky,
-		SFUAvailable: m.livekit != nil,
-		LiveKitURL:   m.LiveKitURL(),
+		SFUAvailable: m.sfuReady(),
+		LiveKitURL:   m.stateURL(c.session),
 		Peers:        peers,
 		NoAnswer:     c.noAnswer && !c.othersJoined && active && len(peers) == 1,
 	}

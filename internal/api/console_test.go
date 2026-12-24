@@ -12,6 +12,7 @@ import (
 
 	"github.com/Busnes-app/ky_server_base/internal/api"
 	"github.com/Busnes-app/ky_server_base/internal/auth"
+	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/crypto"
 	"github.com/Busnes-app/ky_server_base/internal/health"
 	"github.com/Busnes-app/ky_server_base/internal/store"
@@ -94,6 +95,14 @@ func TestHealthReportsNativeComponentsAndLiveKit(t *testing.T) {
 	h = decode[componentsBody](t, w)
 	if len(h.Components) != 3 || h.Components[2].Name != "livekit" || h.Components[2].Status != "down" || h.Components[2].Error == "" {
 		t.Fatalf("livekit down: %+v", h)
+	}
+
+	// A hosted cell's call servers each show under their own ID.
+	cfg.RTC.LiveKitURL = ""
+	cfg.RTC.CallServers = []config.CallServer{{ID: "a", AdminURL: lk.URL}, {ID: "b", AdminURL: lk.URL}}
+	h = decode[componentsBody](t, adminDo(t, srv, admin, "GET", "/api/admin/health", nil))
+	if len(h.Components) != 4 || h.Components[2].Name != "call server a" || h.Components[3].Name != "call server b" || h.Components[3].Status != "down" {
+		t.Fatalf("call servers: %+v", h)
 	}
 }
 
