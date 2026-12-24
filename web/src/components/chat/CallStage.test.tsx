@@ -169,6 +169,15 @@ describe('CallStage', () => {
     ],
   };
 
+  it('says for as long as nobody else is in the call that the person is alone', () => {
+    const props = { sfuAvailable: false, onToggleAudio: vi.fn(), onToggleVideo: vi.fn(), onToggleScreenShare: vi.fn(), onLeave: vi.fn() };
+    const text = 'You are alone in the call, waiting for others.';
+    const { rerender } = render(<CallStage snapshot={{ ...baseSnapshot, tiles: baseSnapshot.tiles.slice(0, 1) }} {...props} />);
+    expect(screen.getByText(text).getAttribute('role')).toBe('status');
+    rerender(<CallStage snapshot={baseSnapshot} {...props} />);
+    expect(screen.queryByText(text)).toBeNull();
+  });
+
   // KM-1: the user chooses, per call, to go on without end-to-end encryption, or leaves.
   it('says who is still connecting and who is not connected', () => {
     const props = { sfuAvailable: false, onToggleAudio: vi.fn(), onToggleVideo: vi.fn(), onToggleScreenShare: vi.fn(), onLeave: vi.fn() };
@@ -180,7 +189,7 @@ describe('CallStage', () => {
     expect(screen.getByText('Connecting…')).toBeTruthy();
     rerender(<CallStage snapshot={withLink('failed')} {...props} />);
     expect(screen.getByText('Not connected')).toBeTruthy();
-    expect(screen.getByText(`You are not connected with ${other.displayName}: a network blocks the direct link between you.`)).toBeTruthy();
+    expect(screen.getByText(`You are not connected with ${other.displayName}: the direct link between you does not work.`)).toBeTruthy();
   });
 
   it('asks before a call goes on without end-to-end encryption, naming the guests', () => {

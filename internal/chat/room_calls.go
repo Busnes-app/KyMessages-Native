@@ -840,12 +840,7 @@ func (m *CallManager) handleOwnedFrame(ctx context.Context, user string, frame C
 	}
 	switch frame.Type {
 	case ClientFrameCallSignal:
-		switch frame.Kind {
-		case "offer", "answer", "ice", "e2ee_key":
-		default:
-			return
-		}
-		if len(frame.Data) == 0 {
+		if !callSignalKinds[frame.Kind] || len(frame.Data) == 0 {
 			return
 		}
 		m.mu.Lock()
@@ -853,6 +848,7 @@ func (m *CallManager) handleOwnedFrame(ctx context.Context, user string, frame C
 		var to callPeer
 		if target != nil {
 			to = *target
+			c.noteSignalLocked(user, to.UserID, frame.Kind)
 		}
 		m.mu.Unlock()
 		if target == nil || from.PeerID == to.PeerID {
@@ -898,7 +894,8 @@ func (m *CallManager) handleOwnedFrame(ctx context.Context, user string, frame C
 			p.ProtectIP = *frame.ProtectIP
 		}
 		mode, reason, _ := m.callMode(c.tenant, c.session.SFUSticky, c.peers)
-		refused := (p.Video && !video || p.ScreenShare && !screen) && (mode == store.CallModeP2PMesh || !m.sfuReady()) && m.overDirectLimit(c, c.peers)
+		over := (p.Video && !video || p.ScreenShare && !screen) && m.overDirectLimit(c, c.peers)
+		refused := over && (mode == store.CallModeP2PMesh || !m.sfuReady())
 		if refused {
 			p.Video, p.ScreenShare = p.Video && video, p.ScreenShare && screen
 		}
@@ -911,13 +908,14 @@ func (m *CallManager) handleOwnedFrame(ctx context.Context, user string, frame C
 		if escalate {
 			unlock()
 			unlock = nil
-			_, _ = m.escalateOwned(ctx, frame.RoomID, user, reason)
+			if _, err := m.escalateOwned(ctx, frame.RoomID, user, reason); err != nil && over {
+				m.undoVideoMove(ctx, frame.RoomID, state.CallID, from.PeerID, video, screen)
+			}
 		} else {
 			m.broadcastState(ctx, frame.RoomID, state)
 		}
 		if refused {
-			// Same epoch, no peers: an app that does not know this reason changes nothing.
-			_ = m.hub.PublishUser(ctx, user, Event{MembershipGen: m.roomMembershipGen(ctx, frame.RoomID), Type: EventCallMigrate, RoomID: frame.RoomID, UserID: user, SessionHash: from.sessionHash, Data: MustMarshalData(CallMigratePayload{CallID: state.CallID, RoomID: frame.RoomID, Epoch: state.Epoch, TargetMode: state.Mode, Reason: CallReasonVideoLimit, Peers: []CallPeerState{}})})
+			m.sendVideoRefused(ctx, *from, state)
 		}
 	}
 }

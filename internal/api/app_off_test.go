@@ -329,7 +329,7 @@ func TestSingleModeLogoutBeforeTheAppIsTurnedOff(t *testing.T) {
 	f.join("alice")
 	join := func(tok string) {
 		t.Helper()
-		if rec := doBearerJSON(t, f.srv, http.MethodPost, f.room+"/calls/join", tok, map[string]any{"audio": true, "protect_ip": true}, nil); rec.Code != http.StatusOK {
+		if rec := doBearerJSON(t, f.srv, http.MethodPost, f.room+"/calls/join", tok, map[string]any{"direct_rules": 1, "audio": true, "protect_ip": true}, nil); rec.Code != http.StatusOK {
 			t.Fatalf("dana's join = %d (%s)", rec.Code, rec.Body)
 		}
 	}
@@ -422,7 +422,7 @@ func TestLogoutBeforeThePersonIsPausedExpiresTheSession(t *testing.T) {
 		t.Helper()
 		directoryUpdate(t, e.srv, "/api/sso/kyidentity/sync", testMultiTenantHMAC, e.user.SSOSubject, e.user.Username, suspendOrg, "", active, reason, revision)
 	}
-	if rec := doBearerJSON(t, e.srv, http.MethodPost, "/api/v1/rooms/"+e.roomID+"/calls/join", app, map[string]any{"audio": true}, nil); rec.Code != http.StatusOK {
+	if rec := doBearerJSON(t, e.srv, http.MethodPost, "/api/v1/rooms/"+e.roomID+"/calls/join", app, map[string]any{"direct_rules": 1, "audio": true}, nil); rec.Code != http.StatusOK {
 		t.Fatalf("join = %d (%s)", rec.Code, rec.Body)
 	}
 	ws, otherSocket := dialChat(t, ts, "https://chat.example.com", app), dialChat(t, ts, "https://chat.example.com", other)
@@ -502,7 +502,7 @@ func TestCallJoinWhileTheAppIsTurnedOff(t *testing.T) {
 	srv := api.NewServer(e.cfg, &resetDuringReadStore{Store: e.st, users: &pausedUsers{UserStore: e.st.Users(), id: user.ID}})
 	t.Cleanup(srv.Close)
 	startChatBus(t, srv)
-	rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+rm.ID+"/calls/join", tok, map[string]any{"audio": true}, nil)
+	rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+rm.ID+"/calls/join", tok, map[string]any{"direct_rules": 1, "audio": true}, nil)
 	if got := strings.TrimSpace(requestAnswer(rec)); got != "403 org_not_active" {
 		t.Fatalf("join = %s (%s), want 403 org_not_active", got, rec.Body.String())
 	}
@@ -554,7 +554,7 @@ func TestSingleModeCallJoinWhileTheAppIsTurnedOff(t *testing.T) {
 			rc.target = dana.ID
 			rc.hook = func() { tc.during(t, f, users) }
 			rc.armed.Store(true)
-			rec := doBearerJSON(t, f.srv, http.MethodPost, f.room+"/calls/join", tok, map[string]any{"audio": true, "protect_ip": true}, nil)
+			rec := doBearerJSON(t, f.srv, http.MethodPost, f.room+"/calls/join", tok, map[string]any{"direct_rules": 1, "audio": true, "protect_ip": true}, nil)
 			users.fail.Store(false)
 			if rc.armed.Load() {
 				t.Fatal("test setup: nothing happened during the join")

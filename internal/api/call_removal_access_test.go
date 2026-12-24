@@ -137,7 +137,7 @@ func (f *removalFixture) join(name string) string {
 	var resp struct {
 		LiveKitToken string `json:"livekit_token"`
 	}
-	rec := doBearerJSON(f.t, f.srv, http.MethodPost, f.room+"/calls/join", f.tok[name], map[string]any{"audio": true, "protect_ip": true}, nil)
+	rec := doBearerJSON(f.t, f.srv, http.MethodPost, f.room+"/calls/join", f.tok[name], map[string]any{"direct_rules": 1, "audio": true, "protect_ip": true}, nil)
 	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &resp) != nil || resp.LiveKitToken == "" {
 		f.t.Fatalf("%s join = %d (%s)", name, rec.Code, rec.Body)
 	}
@@ -184,7 +184,7 @@ func TestRoomMemberRemovalAfterCallLeaveRetiresAndRejoinIsDenied(t *testing.T) {
 	}
 
 	// Bob cannot get back in through the authenticated join route.
-	rec := doBearerJSON(t, f.srv, http.MethodPost, f.room+"/calls/join", f.tok["bob"], map[string]any{"audio": true, "protect_ip": true}, nil)
+	rec := doBearerJSON(t, f.srv, http.MethodPost, f.room+"/calls/join", f.tok["bob"], map[string]any{"direct_rules": 1, "audio": true, "protect_ip": true}, nil)
 	if rec.Code == http.StatusOK || strings.Contains(rec.Body.String(), "livekit_token") {
 		t.Fatalf("removed member rejoined: %d (%s)", rec.Code, rec.Body)
 	}
@@ -205,7 +205,7 @@ func TestRoomMemberRemovalReportsPendingRetirement(t *testing.T) {
 		t.Fatalf("remove with LiveKit down = %d (%s), want 503 call_retirement_pending with removed", rec.Code, rec.Body)
 	}
 	// The membership removal stands.
-	rec = doBearerJSON(t, f.srv, http.MethodPost, f.room+"/calls/join", f.tok["bob"], map[string]any{"audio": true, "protect_ip": true}, nil)
+	rec = doBearerJSON(t, f.srv, http.MethodPost, f.room+"/calls/join", f.tok["bob"], map[string]any{"direct_rules": 1, "audio": true, "protect_ip": true}, nil)
 	if rec.Code == http.StatusOK {
 		t.Fatalf("removed member rejoined while the retirement is pending: %s", rec.Body)
 	}
@@ -213,7 +213,7 @@ func TestRoomMemberRemovalReportsPendingRetirement(t *testing.T) {
 	if rec := doBearerJSON(t, f.srv, http.MethodPost, f.room+"/members", f.tok["alice"], map[string]any{"user_id": f.ids["bob"], "role": "member"}, nil); rec.Code != http.StatusCreated {
 		t.Fatalf("re-add bob = %d (%s)", rec.Code, rec.Body)
 	}
-	rec = doBearerJSON(t, f.srv, http.MethodPost, f.room+"/calls/join", f.tok["bob"], map[string]any{"audio": true, "protect_ip": true}, nil)
+	rec = doBearerJSON(t, f.srv, http.MethodPost, f.room+"/calls/join", f.tok["bob"], map[string]any{"direct_rules": 1, "audio": true, "protect_ip": true}, nil)
 	if rec.Code != http.StatusServiceUnavailable || json.Unmarshal(rec.Body.Bytes(), &body) != nil || body.Code != "call_retirement_pending" || strings.Contains(rec.Body.String(), "livekit_token") {
 		t.Fatalf("re-added bob joins while the retirement is pending = %d (%s), want 503 call_retirement_pending", rec.Code, rec.Body)
 	}
@@ -221,7 +221,7 @@ func TestRoomMemberRemovalReportsPendingRetirement(t *testing.T) {
 	f.lk.failDelete.Store(false)
 	deadline := time.Now().Add(30 * time.Second)
 	for {
-		rec = doBearerJSON(t, f.srv, http.MethodPost, f.room+"/calls/join", f.tok["bob"], map[string]any{"audio": true, "protect_ip": true}, nil)
+		rec = doBearerJSON(t, f.srv, http.MethodPost, f.room+"/calls/join", f.tok["bob"], map[string]any{"direct_rules": 1, "audio": true, "protect_ip": true}, nil)
 		if rec.Code == http.StatusOK {
 			break
 		}

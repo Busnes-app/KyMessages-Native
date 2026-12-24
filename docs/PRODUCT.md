@@ -87,11 +87,14 @@ archived under `docs/superpowers/`.
 - Hybrid calling: direct peer-to-peer WebRTC (signaled over `/api/v1/ws`) for 1:1 / small calls,
   with optional LiveKit SFU (`KY_LIVEKIT_URL`, `KY_LIVEKIT_API_KEY`, `KY_LIVEKIT_API_SECRET`) for
   larger group calls and automatic escalation. A direct call that a network blocks ends after about
-  20 seconds and says why; `kymessages blocked-calls` shows how many calls and pairs of people
+  20 seconds, or after 50 when nobody answers it, and says why; `kymessages blocked-calls` shows how many calls and pairs of people
   that were per day, without names. In multi mode a direct call takes 4 people with video or 6
   with voice only (`KY_CALL_DIRECT_MAX_VIDEO`, `KY_CALL_DIRECT_MAX_VOICE`); LiveKit calls are not
-  limited by this. A hosted cell can have several call servers (`KY_CALL_SERVERS_FILE`), one active,
-  switched by hand with `kymessages call-server` after a test call ([Call_Servers.md](Call_Servers.md)). The web app says before a first call, to guests before they join, and to members
+  limited by this, and a camera that needs the move there stays off until it worked. A hosted cell can
+  have several call servers (`KY_CALL_SERVERS_FILE`), one active, switched by hand with
+  `kymessages call-server` after a test call ([Call_Servers.md](Call_Servers.md)). In multi mode
+  an app must state that it knows these rules, or it is told to reload or update. The web app says
+  before an account's first call, to guests before they join, and to members
   when a guest is in the call, that people in a direct call can see each other's IP address.
 - KyCalendar meeting sync (`PUT`/`DELETE /api/meetings/{id}`, signed with the KyCalendar pair secret, contract B: organizer as `sub` + `issuer`)
   creates meeting-scoped rooms with scheduled time windows, attendee resolution, and external

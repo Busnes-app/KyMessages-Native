@@ -304,9 +304,12 @@ export const CallStage: React.FC<CallStageProps> = ({
               {snapshot.notice}
             </span>
           )}
+          {snapshot.tiles.every((t) => t.isLocal) && (
+            <span className="ky-call-notice" role="status">You are alone in the call, waiting for others.</span>
+          )}
           {unlinked && (
             <span className="ky-call-notice" role="status">
-              {`You are not connected with ${unlinked}: a network blocks the direct link between you.`}
+              {`You are not connected with ${unlinked}: the direct link between you does not work.`}
             </span>
           )}
           {snapshot.unrostered && snapshot.unrostered.length > 0 && (

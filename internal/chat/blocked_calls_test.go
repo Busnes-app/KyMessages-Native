@@ -2,12 +2,29 @@ package chat
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/store"
 )
+
+// negotiate has two people of a call exchange an offer and its answer, ago before now.
+func negotiate(m *CallManager, room, call string, from, to JoinCallRequest, fromPeer, toPeer string, ago time.Duration) {
+	for _, s := range []struct {
+		who  JoinCallRequest
+		to   string
+		kind string
+	}{{from, toPeer, "offer"}, {to, fromPeer, "answer"}} {
+		m.HandleClientFrame(context.Background(), s.who.UserID, false, ClientFrame{Type: ClientFrameCallSignal, RoomID: room, CallID: call, SessionHash: s.who.SessionHash, ToPeerID: s.to, Kind: s.kind, Data: json.RawMessage(`{}`)})
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if pair := m.calls[room].pairs[pairOf(from.UserID, to.UserID)]; pair != nil {
+		pair.answered = pair.answered.Add(-ago)
+	}
+}
 
 // A pair of people whose direct link never worked is counted once per call, whoever reports it
 // and however often, and only by people in that call.
@@ -61,17 +78,33 @@ func TestBlockedPairsAreCountedOncePerCall(t *testing.T) {
 			report(0, call, peers[0]) // itself
 			m.HandleClientFrame(ctx, "somebody", false, ClientFrame{Type: ClientFrameCallLinkFailed, RoomID: room, CallID: call, ToPeerID: peers[1]})
 			want(0, 0)
+			// Nothing was negotiated, or not by both, or a moment ago.
+			report(0, call, peers[1])
+			m.HandleClientFrame(ctx, requests[0].UserID, false, ClientFrame{Type: ClientFrameCallSignal, RoomID: room, CallID: call, SessionHash: requests[0].SessionHash, ToPeerID: peers[1], Kind: "answer", Data: json.RawMessage(`{}`)})
+			m.HandleClientFrame(ctx, requests[0].UserID, false, ClientFrame{Type: ClientFrameCallSignal, RoomID: room, CallID: call, SessionHash: requests[0].SessionHash, ToPeerID: peers[1], Kind: "offer", Data: json.RawMessage(`{}`)})
+			m.HandleClientFrame(ctx, requests[0].UserID, false, ClientFrame{Type: ClientFrameCallSignal, RoomID: room, CallID: call, SessionHash: requests[0].SessionHash, ToPeerID: peers[1], Kind: "answer", Data: json.RawMessage(`{}`)})
+			if pair := m.calls[room].pairs[pairOf(requests[0].UserID, requests[1].UserID)]; !pair.answered.IsZero() {
+				t.Fatal("somebody answered their own offer")
+			}
+			report(0, call, peers[1])
+			negotiate(m, room, call, requests[0], requests[1], peers[0], peers[1], blockedAfter-time.Second)
+			report(0, call, peers[1])
+			want(0, 0)
+			negotiate(m, room, call, requests[0], requests[1], peers[0], peers[1], time.Second)
 			report(0, call, peers[1])
 			report(1, call, peers[0])
 			report(0, call, peers[1])
 			want(1, 1)
-			// Another call counts again.
-			for _, req := range requests {
-				m.Leave(ctx, room, req.UserID)
+			// Another call counts again, up to the day's limit.
+			for i := int64(2); i <= blockedPerDay+2; i++ {
+				for _, req := range requests {
+					m.Leave(ctx, room, req.UserID)
+				}
+				call, peers = join()
+				negotiate(m, room, call, requests[1], requests[0], peers[1], peers[0], blockedAfter)
+				report(1, call, peers[0])
+				want(min(i, blockedPerDay), min(i, blockedPerDay))
 			}
-			call, peers = join()
-			report(1, call, peers[0])
-			want(2, 2)
 		})
 	}
 }
@@ -95,11 +128,32 @@ func TestBlockedPairsOfOneCallAreOneCall(t *testing.T) {
 		}
 		call, peers = resp.CallID, append(peers, resp.PeerID)
 	}
-	for _, to := range peers[1:] {
+	for i, to := range peers[1:] {
+		negotiate(m, room.ID, call, JoinCallRequest{UserID: "u1"}, JoinCallRequest{UserID: users[i+1]}, peers[0], to, blockedAfter)
 		m.HandleClientFrame(ctx, "u1", false, ClientFrame{Type: ClientFrameCallLinkFailed, RoomID: room.ID, CallID: call, ToPeerID: to})
 	}
 	days, err := st.Chat().BlockedCalls(ctx, time.Now().Add(-24*time.Hour))
 	if err != nil || len(days) == 0 || !slices.ContainsFunc(days, func(d store.BlockedCallsDay) bool { return d.Calls == 1 && d.Pairs == 2 }) {
 		t.Fatalf("counted %+v, %v; want one call with two pairs", days, err)
+	}
+}
+
+// The limit holds for each person and each room, and starts again the next day (UTC).
+func TestBlockedPairsPerDay(t *testing.T) {
+	t.Parallel()
+	var b blockedToday
+	day := time.Date(2026, 1, 2, 23, 0, 0, 0, time.UTC)
+	for i := range blockedPerDay {
+		if !b.take(day, "room", "a", string(rune('b'+i))) {
+			t.Fatalf("pair %d was not counted", i+1)
+		}
+	}
+	for _, ids := range [][]string{{"room", "x", "y"}, {"other", "a", "x"}} {
+		if b.take(day, ids...) {
+			t.Fatalf("%v was counted past the limit", ids)
+		}
+	}
+	if !b.take(day, "other", "x", "y") || !b.take(day.Add(2*time.Hour), "room", "a", "b") {
+		t.Fatal("another room and people, or the next day, were not counted")
 	}
 }

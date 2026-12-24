@@ -151,6 +151,8 @@ at once and exits with an error, so run it under a restart policy (Compose uses
 
 Replace supplied signing secrets shorter than 32 bytes before upgrading. Generate a separate random value for each secret with `openssl rand -hex 32`. Keep `KY_SESSION_SECRET` identical across replicas. After rotation, refresh any sign-in or guest proof-of-work challenge already in progress. For LiveKit, update the matching secret on the SFU and in KyMessages, including the secret file if used.
 
+**Multi-tenant, through migration 90:** stop every old instance before the first new one starts. Only the new version limits direct calls and asks an app whether it knows their rules. Pages opened before the upgrade must be reloaded before the next call.
+
 **Going back to a version that signs people out when KyMessages is turned off in KyIdentity:** such a version takes a paused person for a disabled one and ends their sessions. First turn KyMessages on again for everyone, then check that nobody is still paused. This must return 0:
 
 ```sql

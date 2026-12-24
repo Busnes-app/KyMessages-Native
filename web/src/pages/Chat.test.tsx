@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { Chat } from './Chat';
-import { ADDRESS_TOLD_KEY } from '../components/chat/ChatModals';
 import { ADDRESS_NOTE, CALL_BLOCKED, CALL_LOST, HybridCallController } from '../rtc/hybridCall';
 import { deliverKey, fakeEnvelope, heldOpenCount, holdFakeOpens, resetFakeE2EE, setFakeIdentity, setFakeStarted, setFakeUnavailable, storeKeySilently } from '../chat/e2eeFake';
 
@@ -40,7 +39,7 @@ class FakeWebSocket {
 }
 
 beforeEach(() => {
-  localStorage.setItem(ADDRESS_TOLD_KEY, '1'); // FirstCallModal was read
+  localStorage.setItem('kymessages-call-address-told:u_alice', '1'); // FirstCallModal was read
   FakeWebSocket.instances = [];
   vi.stubGlobal('WebSocket', FakeWebSocket);
   // Calls need encoded-frame transforms (E6); jsdom has none.
@@ -373,15 +372,16 @@ describe('Native Chat page', () => {
     }
   });
 
-  it('says before the first call in a browser that the others can see the address', async () => {
-    localStorage.removeItem(ADDRESS_TOLD_KEY);
+  it('says before the first call of an account in a browser that the others can see the address', async () => {
+    localStorage.clear();
+    let me = 'alice';
     const start = vi.spyOn(HybridCallController.prototype, 'start').mockResolvedValue(undefined);
     const joins: unknown[] = [];
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url === '/api/v1/bootstrap') {
         return json({
-          user: { id: 'u_alice', username: 'alice', display_name: 'Alice', role: 'user' },
+          user: { id: `u_${me}`, username: me, display_name: me, role: 'user' },
           tenant: { id: 'default', slug: 'default', display_name: 'HQ', plan: 'self_hosted' },
           rooms: [{ id: 'rm_gen', tenant_id: 'default', kind: 'channel', name: 'general', topic: '', is_private: false, last_seq: 0,
             created_by: 'u_alice', created_at: Date.now(), role: 'owner', last_read_seq: 0, unread_count: 0, notify_mode: 'all' }],
@@ -407,12 +407,19 @@ describe('Native Chat page', () => {
       video();
       fireEvent.click(await screen.findByRole('button', { name: 'Join call' }));
       await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
-      expect(joins).toMatchObject([{ video: true }]);
+      expect(joins).toMatchObject([{ video: true, direct_rules: 1 }]);
       page.unmount();
+      const again = render(<Chat />);
+      await screen.findByRole('heading', { name: 'Welcome to #general' });
+      video();
+      await waitFor(() => expect(start).toHaveBeenCalledTimes(2)); // said once
+      again.unmount();
+      me = 'bob'; // someone else signs in to the same browser
       render(<Chat />);
       await screen.findByRole('heading', { name: 'Welcome to #general' });
       video();
-      await waitFor(() => expect(start).toHaveBeenCalledTimes(2)); // said once per browser
+      expect(await screen.findByRole('dialog', { name: 'Before your first call' })).toBeTruthy();
+      expect(joins).toHaveLength(2);
     } finally {
       start.mockRestore();
     }

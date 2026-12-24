@@ -161,7 +161,7 @@ type CallSignalPayload struct {
 	RoomID     string          `json:"room_id"`
 	FromPeerID string          `json:"from_peer_id"`
 	ToPeerID   string          `json:"to_peer_id"`
-	Kind       string          `json:"kind"` // "offer", "answer", "ice", "e2ee_key"
+	Kind       string          `json:"kind"` // callSignalKinds
 	Data       json.RawMessage `json:"data"`
 }
 

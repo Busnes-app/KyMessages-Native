@@ -30,7 +30,7 @@ func TestRoomCallHTTPAndSocketChooseOneAuthorizedReplica(t *testing.T) {
 	_, outsider := createOrgUser(t, st, "routed-api-outside", "routedoutside", "user", replicaOrgB)
 	room := roomOf(t, doBearerJSON(t, a, http.MethodPost, "/api/v1/rooms", token, map[string]any{"kind": "channel", "name": "affine", "member_ids": []string{bob.ID}}, nil))
 	path := "/api/v1/rooms/" + room + "/calls/"
-	join := doBearerJSON(t, a, http.MethodPost, path+"join", token, map[string]bool{"audio": true}, nil)
+	join := doBearerJSON(t, a, http.MethodPost, path+"join", token, map[string]any{"direct_rules": 1, "audio": true}, nil)
 	if join.Code != http.StatusOK {
 		t.Fatalf("join:%d %s", join.Code, join.Body.String())
 	}
@@ -46,7 +46,7 @@ func TestRoomCallHTTPAndSocketChooseOneAuthorizedReplica(t *testing.T) {
 		t.Fatalf("unroutable call socket:%q", first.Socket)
 	}
 	for _, operation := range []struct{ method, path string }{{http.MethodGet, "state"}, {http.MethodPost, "join"}, {http.MethodPost, "escalate"}, {http.MethodPost, "leave"}} {
-		result := doBearerJSON(t, b, operation.method, path+operation.path, token, map[string]bool{"audio": true}, nil)
+		result := doBearerJSON(t, b, operation.method, path+operation.path, token, map[string]any{"direct_rules": 1, "audio": true}, nil)
 		if result.Code != http.StatusServiceUnavailable || result.Header().Get("Retry-After") == "" || !strings.Contains(result.Body.String(), "call_owner_unavailable") {
 			t.Fatalf("wrong replica %s:%d %s", operation.path, result.Code, result.Body.String())
 		}
@@ -73,7 +73,7 @@ func TestRoomCallHTTPAndSocketChooseOneAuthorizedReplica(t *testing.T) {
 		return conn
 	}
 	aliceWS := dial(token, first.Socket)
-	bobJoin := doBearerJSON(t, a, http.MethodPost, path+"join", bobToken, map[string]bool{"audio": true}, nil)
+	bobJoin := doBearerJSON(t, a, http.MethodPost, path+"join", bobToken, map[string]any{"direct_rules": 1, "audio": true}, nil)
 	if bobJoin.Code != http.StatusOK {
 		t.Fatalf("second join:%d %s", bobJoin.Code, bobJoin.Body.String())
 	}
@@ -112,7 +112,7 @@ func TestGuestRoomCallAliasRequiresExactMeetingAndAdmission(t *testing.T) {
 	path := "/api/v1/rooms/" + meeting.roomID + "/calls/guest/" + meeting.token + "/join"
 	guestPost := func(server http.Handler, target string) *httptest.ResponseRecorder {
 		t.Helper()
-		r := httptest.NewRequest(http.MethodPost, target, strings.NewReader(`{"audio":true,"protect_ip":true}`))
+		r := httptest.NewRequest(http.MethodPost, target, strings.NewReader(`{"direct_rules":1,"audio":true,"protect_ip":true}`))
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("X-Guest-Session", secret)
 		w := httptest.NewRecorder()
@@ -182,7 +182,7 @@ func TestHostedMeetingCloseRetainsMediaCleanupAndRevokesAdmissions(t *testing.T)
 		t.Fatal(r.Code)
 	}
 	for _, entry := range []struct{ room, token string }{{meeting.roomID, token}, {otherMeeting.roomID, otherToken}} {
-		r := doBearerJSON(t, a, http.MethodPost, "/api/v1/rooms/"+entry.room+"/calls/join", entry.token, map[string]bool{"audio": true, "protect_ip": true}, nil)
+		r := doBearerJSON(t, a, http.MethodPost, "/api/v1/rooms/"+entry.room+"/calls/join", entry.token, map[string]any{"direct_rules": 1, "audio": true, "protect_ip": true}, nil)
 		if r.Code != http.StatusOK {
 			t.Fatalf("join:%d %s", r.Code, r.Body.String())
 		}
@@ -292,7 +292,7 @@ func TestP2PReconciliationPublishesRosterAfterRemoteMemberRemoval(t *testing.T) 
 	room := roomOf(t, doBearerJSON(t, a, http.MethodPost, "/api/v1/rooms", token, map[string]any{"kind": "channel", "name": "Roster", "member_ids": []string{bob.ID}}, nil))
 	path := "/api/v1/rooms/" + room + "/calls/"
 	for _, userToken := range []string{token, bobToken} {
-		response := doBearerJSON(t, a, http.MethodPost, path+"join", userToken, map[string]bool{"audio": true}, nil)
+		response := doBearerJSON(t, a, http.MethodPost, path+"join", userToken, map[string]any{"direct_rules": 1, "audio": true}, nil)
 		if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"mode":"p2p_mesh"`) {
 			t.Fatalf("P2P join: %d %s", response.Code, response.Body.String())
 		}

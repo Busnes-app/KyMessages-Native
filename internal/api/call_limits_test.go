@@ -56,20 +56,29 @@ func TestHostedCallFull(t *testing.T) {
 		}
 	}
 	ok("admit", doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+meeting.roomID+"/lobby/"+gid+"/admit", hostTok, nil, nil))
-	first := member(hostTok, "join", `{"video":true}`)
+	// An app from before the rules for direct calls gets no seat, a member's or a guest's.
+	for who, w := range map[string]*httptest.ResponseRecorder{"member": member(hostTok, "join", `{"audio":true}`), "guest": guest("join", ``)} {
+		if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"call_app_outdated"`) || !strings.Contains(w.Body.String(), "Reload the page") {
+			t.Fatalf("an old app's %s = %d %s", who, w.Code, w.Body)
+		}
+	}
+	if w := doBearerJSON(t, srv, http.MethodGet, calls+"state", hostTok, nil, nil); !strings.Contains(w.Body.String(), `"call":null`) {
+		t.Fatalf("an old app started a call: %s", w.Body)
+	}
+	first := member(hostTok, "join", `{"direct_rules":1,"video":true}`)
 	ok("host joins", first)
 	if !strings.Contains(first.Body.String(), `"direct_max_video":2,"direct_max_voice":3`) {
 		t.Errorf("the answer does not name the limits: %s", first.Body)
 	}
-	ok("guest joins", guest("join", `{}`))
-	full("a member", member(bobTok, "join", `{}`))
+	ok("guest joins", guest("join", `{"direct_rules":1}`))
+	full("a member", member(bobTok, "join", `{"direct_rules":1}`))
 	ok("the guest's app lost the call", guest("leave", `{"lost":true}`))
-	full("a member, while the guest may come back", member(bobTok, "join", `{}`))
+	full("a member, while the guest may come back", member(bobTok, "join", `{"direct_rules":1}`))
 	ok("the guest leaves", guest("leave", `{}`))
-	ok("a member, after the guest left", member(bobTok, "join", `{}`))
-	full("the guest", guest("join", `{}`))
+	ok("a member, after the guest left", member(bobTok, "join", `{"direct_rules":1}`))
+	full("the guest", guest("join", `{"direct_rules":1}`))
 	ok("the member's app lost the call", member(bobTok, "leave", `{"lost":true}`))
-	full("the guest, while the member may come back", guest("join", `{}`))
+	full("the guest, while the member may come back", guest("join", `{"direct_rules":1}`))
 	ok("the member leaves", member(bobTok, "leave", ``))
-	ok("the guest, after the member left", guest("join", `{}`))
+	ok("the guest, after the member left", guest("join", `{"direct_rules":1}`))
 }

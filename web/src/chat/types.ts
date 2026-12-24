@@ -247,7 +247,8 @@ export interface CallSignalData {
   to: string;
   from_peer_id?: string;
   to_peer_id?: string;
-  kind: 'offer' | 'answer' | 'ice' | 'e2ee_key';
+  /** link_failed: the sender's side of the direct link to us failed. */
+  kind: 'offer' | 'answer' | 'ice' | 'e2ee_key' | 'link_failed' | 'asking';
   payload: unknown;
 }
 
@@ -842,7 +843,7 @@ export function parseWsEvent(raw: unknown): WsServerEvent | null {
       case 'call.signal': {
         if (data === undefined || data === null) return null;
         const d = obj(data);
-        const sigKind = oneOf(d.kind, ['offer', 'answer', 'ice', 'e2ee_key'] as const);
+        const sigKind = oneOf(d.kind, ['offer', 'answer', 'ice', 'e2ee_key', 'link_failed', 'asking'] as const);
         const fromPeer = str(d.from_peer_id ?? d.from, 128);
         const toPeer = str(d.to_peer_id ?? d.to, 128);
         return {

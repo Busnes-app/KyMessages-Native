@@ -332,18 +332,24 @@ export const StartDMModal: React.FC<StartDMModalProps> = ({
   );
 };
 
-/** Set once someone read FirstCallModal in this browser. */
-export const ADDRESS_TOLD_KEY = 'kymessages-call-address-told';
+const addressKey = (userId: string) => `kymessages-call-address-told:${userId}`;
+const toldHere = new Set<string>(); // where the browser stores nothing: until the page is reloaded
 
-export function addressTold(): boolean {
+/** Whether this account has read FirstCallModal in this browser. */
+export function addressTold(userId: string): boolean {
   try {
-    return localStorage.getItem(ADDRESS_TOLD_KEY) !== null;
+    return toldHere.has(userId) || localStorage.getItem(addressKey(userId)) !== null;
   } catch {
     return false;
   }
 }
 
-/** Asked once per browser, before a member's first call: a direct call shows the others their address. */
+export function rememberAddressTold(userId: string): void {
+  toldHere.add(userId);
+  try { localStorage.setItem(addressKey(userId), '1'); } catch { /* told again after a reload */ }
+}
+
+/** Asked once per account and browser, before a member's first call: a direct call shows the others their address. */
 export const FirstCallModal: React.FC<{ onJoin: () => void; onClose: () => void }> = ({ onJoin, onClose }) => (
   <ChatDialog title="Before your first call" onClose={onClose}>
     <div className="chat-modal-body">

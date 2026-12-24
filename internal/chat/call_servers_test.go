@@ -372,3 +372,33 @@ func TestDirectCallWhileTheCallServerIsClosed(t *testing.T) {
 		t.Errorf("the call on the open server: %+v", st)
 	}
 }
+
+// A camera that needs a call server stays off while the server is closed or does not answer, and
+// the call is then on no server.
+func TestCameraThatNeedsACallServer(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	l := newLimitedCall(t, nil)
+	c := &callCell{T: t, st: l.st, a: newFakeLiveKit(t), b: newFakeLiveKit(t)}
+	c.serve(l.CallManager)
+	c.command(store.CallServerCommand{Op: "prepare", Server: "a"})
+	if _, _, err := c.st.Chat().UpdateTenantPolicy(ctx, routedOrg, store.P2PPolicyHybrid, 6, 8, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	l.mustJoin(false, 0, 1, 2, 3, 4)
+	on := true
+	want := func(when, mode, server string) {
+		t.Helper()
+		l.HandleClientFrame(ctx, l.people[0].UserID, false, ClientFrame{Type: ClientFrameCallMedia, RoomID: l.room, CallID: l.GetState(l.room).CallID, SessionHash: l.people[0].SessionHash, Video: &on})
+		s, err := l.st.Chat().GetActiveCallSession(ctx, routedOrg, l.room)
+		if err != nil || s.Mode != mode || s.SFUServer != server || (s.LiveKitRoom == "") != (server == "") || (s.SFUGeneration == 0) != (server == "") || l.peer(0).Video != (server != "") {
+			t.Fatalf("%s: %+v, %v, camera %v", when, s, err, l.peer(0).Video)
+		}
+	}
+	want("closed", store.CallModeP2PMesh, "")
+	c.open("a", 1)
+	c.a.off(true)
+	want("not answering", store.CallModeP2PMesh, "")
+	c.a.off(false)
+	want("back", store.CallModeSFULiveKit, "a")
+}
