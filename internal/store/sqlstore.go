@@ -636,7 +636,7 @@ func (u *userStore) FenceDirectorySubject(ctx context.Context, user *User, issue
 	return u.directoryWrite(ctx, user, ev, func(tx *sql.Tx) error { return fenceMissingPerson(ctx, u.store, tx, issuer, user) })
 }
 
-func (u *userStore) DeleteDirectoryUser(ctx context.Context, user *User, ev DirectoryEvent) (bool, error) {
+func (u *userStore) DeleteDirectoryUser(ctx context.Context, user *User, issuer string, ev DirectoryEvent) (bool, error) {
 	return u.directoryWrite(ctx, user, ev, func(tx *sql.Tx) error {
 		if err := lockSSOIdentity(ctx, u.store, tx, user.SSOSubject, user.OrgID); err != nil {
 			return err
@@ -652,6 +652,10 @@ func (u *userStore) DeleteDirectoryUser(ctx context.Context, user *User, ev Dire
 			return err
 		}
 		if err := rememberSubject(ctx, u.store, tx, user); err != nil {
+			return err
+		}
+		// The account's own fence goes with its row; this one refuses a sign-in under way.
+		if err := recordSubjectFence(ctx, u.store, tx, issuer, user.SSOSubject, user.OrgID, "", time.Now().Unix()); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE session_revocations SET user_id = '', sso_sid = '' WHERE user_id = ?`), user.ID); err != nil {

@@ -378,7 +378,7 @@ func TestUserErasedCoversARecreatedAccount(t *testing.T) {
 		t.Fatal(rec.Code)
 	}
 	// user.deleted, then the same subject comes back as a new account.
-	if _, err := st.Users().DeleteDirectoryUser(ctx, old, store.DirectoryEvent{ID: "ev-del", Revision: 5}); err != nil {
+	if _, err := st.Users().DeleteDirectoryUser(ctx, old, "https://id.example", store.DirectoryEvent{ID: "ev-del", Revision: 5}); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.Users().CreateUser(ctx, &store.User{ID: "usr_rc_new", Username: "rcnew", Role: "user", Status: "active", SSOProvider: "kyidentity", SSOSubject: old.SSOSubject, OrgID: replicaOrgA}); err != nil {

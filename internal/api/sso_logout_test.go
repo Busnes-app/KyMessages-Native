@@ -274,11 +274,7 @@ func TestSSOLogoutFencesInFlightCallback(t *testing.T) {
 					if sessionCookie(w) != nil {
 						t.Fatal("in-flight callback issued a session after logout")
 					}
-					code, answer := 401, "Suite sign-in failed" // the fence is met before an account is made
-					if fixture.provisioned {
-						code, answer = 500, "Session creation failed"
-					}
-					if w.Code != code || !strings.Contains(w.Body.String(), answer) {
+					if w.Code != 401 || !strings.Contains(w.Body.String(), "Suite sign-in failed") {
 						t.Fatalf("callback did not reach the fence: %d %s", w.Code, w.Body.String())
 					}
 					if _, err := st.Users().GetUserBySSO(context.Background(), "kyidentity", "logout-sub"); !fixture.provisioned && !errors.Is(err, store.ErrNotFound) {

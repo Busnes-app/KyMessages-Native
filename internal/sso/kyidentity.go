@@ -415,7 +415,7 @@ func (k *KyIdentityClient) applySyncWebhook(ctx context.Context, headers syncaut
 			k.auditOrgMismatch(ctx, user.ID, existing.OrgID, orgID)
 			return event.Type, ErrSyncOrgMismatch
 		}
-		applied, err := k.store.Users().DeleteDirectoryUser(ctx, existing, ev)
+		applied, err := k.store.Users().DeleteDirectoryUser(ctx, existing, k.EffectiveIssuer(), ev)
 		if err != nil {
 			return event.Type, err
 		}

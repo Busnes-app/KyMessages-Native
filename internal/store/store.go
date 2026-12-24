@@ -435,7 +435,8 @@ type UserStore interface {
 	// FenceDirectorySubject records an event that takes access from a person without an account. It
 	// creates none, and ends sign-ins as ResetDirectoryMFA does.
 	FenceDirectorySubject(ctx context.Context, u *User, issuer string, ev DirectoryEvent) (bool, error)
-	DeleteDirectoryUser(ctx context.Context, u *User, ev DirectoryEvent) (bool, error)
+	// DeleteDirectoryUser deletes the account and ends sign-ins as ResetDirectoryMFA does.
+	DeleteDirectoryUser(ctx context.Context, u *User, issuer string, ev DirectoryEvent) (bool, error)
 	// DirectoryStatuses maps each subject of provider to its user's status, or to "deleted"
 	// when the directory deleted it (an order row with no user). Of several rows for one
 	// subject, a non-active status wins.
