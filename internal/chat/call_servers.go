@@ -5,11 +5,13 @@ import (
 	"errors"
 	"log"
 	"net"
+	"net/http"
 	"sync/atomic"
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/rtc"
 	"github.com/Busnes-app/ky_server_base/internal/store"
+	"github.com/google/uuid"
 )
 
 // callServers are the call servers of a hosted cell, by ID. Which one runs calls now, and whether
@@ -94,8 +96,10 @@ func (m *CallManager) retireOnServer(ctx context.Context, e store.CallEviction, 
 	}
 	_, err := client.DeleteRoomFound(ctx, e.LiveKitRoom)
 	var network net.Error
-	if errors.As(err, &network) {
-		silent[e.Server] = true
+	var answer *rtc.APIError
+	if ctx.Err() == nil && (errors.As(err, &network) || errors.As(err, &answer) && answer.Status >= http.StatusInternalServerError) {
+		silent[e.Server] = true // also after a time-out
+		return errors.Join(errSFUNoAnswer, err)
 	}
 	return err
 }
@@ -120,8 +124,8 @@ func (m *CallManager) endMisplaced(ctx context.Context, c *activeCall, fresh sto
 	return true, m.endOwnedRoom(ctx, c, drain)
 }
 
-// CallServerTest is what a test call needs: the active server and two tickets for a room that
-// only test calls use.
+// CallServerTest is what a test call needs: the active server and two tickets for a room of
+// its own.
 type CallServerTest struct {
 	Server     string   `json:"server"`
 	Generation int64    `json:"generation"`
@@ -131,7 +135,7 @@ type CallServerTest struct {
 
 const callServerTestTTL = 5 * time.Minute
 
-// StartCallServerTest opens the test room on the active server, prepared or open, and issues two
+// StartCallServerTest opens a new test room on the active server, prepared or open, and issues two
 // tickets for it.
 func (m *CallManager) StartCallServerTest(ctx context.Context) (CallServerTest, error) {
 	var t CallServerTest
@@ -146,7 +150,7 @@ func (m *CallManager) StartCallServerTest(ctx context.Context) (CallServerTest, 
 	if client == nil || st.State == store.CallServerClosed {
 		return t, store.ErrCallServerClosed
 	}
-	const room = "ky_test_call"
+	room := "ky_test_" + uuid.NewString()
 	if err := client.CreateRoom(ctx, room, ""); err != nil {
 		log.Printf("[CALL] test room on call server %s: %v", st.Server, err)
 		return t, ErrSFUUnavailable

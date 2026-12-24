@@ -26,12 +26,13 @@ func callServerClients(servers []config.CallServer) map[string]*rtc.Client {
 // requireCallTester admits the monitor that makes the test calls, by its own bearer secret
 // (test_secret_file of KY_CALL_SERVERS_FILE).
 func (s *Server) requireCallTester(next http.HandlerFunc) http.HandlerFunc {
-	want := sha256.Sum256([]byte(s.config.RTC.CallServerTestSecret))
+	secret := s.config.RTC.CallServerTestSecret
+	want := sha256.Sum256([]byte(secret))
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		bearer, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		got := sha256.Sum256([]byte(bearer))
-		if !ok || subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
+		if !ok || secret == "" || bearer == "" || subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
 			s.writeError(w, http.StatusUnauthorized, "Unauthorized")
 			return
 		}
@@ -39,7 +40,7 @@ func (s *Server) requireCallTester(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// POST /api/call-servers/test opens the test room on the active call server, prepared or open,
+// POST /api/call-servers/test opens a new test room on the active call server, prepared or open,
 // and answers two tickets for it.
 func (s *Server) handleCallServerTest(w http.ResponseWriter, r *http.Request) {
 	test, err := s.calls.StartCallServerTest(r.Context())

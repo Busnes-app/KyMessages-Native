@@ -864,7 +864,7 @@ func (s *Server) routes() {
 	// KyCalendar signed meeting sync
 	s.mux.HandleFunc("PUT /api/meetings/{id}", s.handleKyCalendarUpsertMeeting)
 	s.mux.HandleFunc("POST /api/suite/chat", s.handleSuiteChat)
-	if len(s.config.RTC.CallServers) > 0 {
+	if s.config.Tenancy.IsMultiTenant() && len(s.config.RTC.CallServers) > 0 {
 		s.mux.HandleFunc("POST /api/call-servers/test", s.requireCallTester(s.handleCallServerTest))
 		s.mux.HandleFunc("POST /api/call-servers/test/passed", s.requireCallTester(s.handleCallServerTestPassed))
 	}

@@ -33,7 +33,11 @@ LiveKit runs with `room: {auto_create: false}`: KyMessages opens each room itsel
 ## States
 
 `kymessages call-server status` shows the active server, its state, the **generation**, the last
-passed test call, and for each server its calls, people and rooms still to be ended.
+passed test call, and for each server its calls, people and rooms still to be ended. A line "without a
+call server (from KY_LIVEKIT_URL)" counts what dates from before the file: no command and no server of
+the file ends those rooms, and they hold up the same things as a lost server's (below). So before a cell
+changes over to the file, run `status` with the file while KyMessages still runs with `KY_LIVEKIT_URL`, and
+wait until that line is gone.
 
 | State | Meaning |
 |---|---|
@@ -47,7 +51,8 @@ command leaves one audit entry (`call.server_close`, `call.server_prepare`, `cal
 
 ## Switching to another server
 
-1. `kymessages call-server close a --from 7`. Calls on `a` end; people see it and can join again.
+1. `kymessages call-server close a --from 7`. Calls on `a` end; people see it and can join again. This
+   works also when `a` is no longer in the file.
 2. **Power `a` off** and make sure that nothing can reach it. A ticket lasts 15 minutes, and people
    already connected stay connected as long as the server runs.
 3. `kymessages call-server prepare b --fenced a --from 8`. It asks for the ID `a` once more: from
@@ -57,14 +62,16 @@ command leaves one audit entry (`call.server_close`, `call.server_prepare`, `cal
 
 `a` may start again as a standby server 15 minutes after step 1, empty.
 
-**Restarting the active server** goes the same way: `close a`, restart LiveKit,
-`prepare a --restarted`, test call, `open a`. **The very first server** needs neither: `prepare a --from 0`,
+**Restarting the active server** goes the same way: `close a`, **wait 15 seconds**, restart LiveKit,
+`prepare a --restarted`, test call, `open a`. The wait lets a room that was just being opened land on
+the server before its restart, not after it. **The very first server** needs neither: `prepare a --from 0`,
 test call, `open a --from 1`.
 
 If a command's answer is lost, run `status` and repeat the same command.
 
 While a server is lost and not yet fenced, whatever needs proof that one of its rooms has ended
-stays pending: removing a person from a call, closing a meeting, deleting an organization. Step 3
+stays pending: removing a person from a call (503 `call_retirement_pending`), closing a meeting,
+deleting an organization. Step 3
 finishes them.
 
 ## Test calls
@@ -72,7 +79,7 @@ finishes them.
 The monitor sends its secret as `Authorization: Bearer …`:
 
 - `POST /api/call-servers/test` answers `{"server","generation","url","tickets"}`: the active server and
-  two tickets for a room that only test calls use. While `closed` it answers 409
+  two tickets for a room of its own, a new one for every test. While `closed` it answers 409
   `call_server_closed`, and 502 `call_server_unreachable` when the server doesn't answer.
 - `POST /api/call-servers/test/passed` with `{"generation": 9}`, once sound and picture arrived both ways,
   answers 204. It counts only for the current generation. A failed test is not reported.

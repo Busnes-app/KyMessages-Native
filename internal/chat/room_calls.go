@@ -437,8 +437,8 @@ func (m *CallManager) joinOwned(ctx context.Context, req JoinCallRequest) (respo
 			// One transaction: a refused answer changes neither the call nor its seats. Bound
 			// to the ring's exact generation; a retry must name its seat's peer.
 			_, err = m.chatStore.PutCallSeatForRing(ctx, &session, seat, m.ringAnswer(req))
-		} else if err = m.chatStore.UpdateCallSession(ctx, &session); err == nil {
-			err = m.chatStore.PutCallSeat(ctx, &session, seat)
+		} else {
+			err = m.chatStore.UpdateCallForSeat(ctx, &session, seat)
 		}
 	}
 	if err != nil {
@@ -465,7 +465,7 @@ func (m *CallManager) joinOwned(ctx context.Context, req JoinCallRequest) (respo
 		// CreateRoom can recreate a room a concurrent disable just deleted (even when it
 		// times out), so confirm the seat and room afterwards, before any token exists.
 		createErr := m.media(session).CreateRoom(ctx, session.LiveKitRoom, req.RoomID)
-		stale, err := m.retireStaleMedia(ctx, session, seat)
+		stale, err := m.retireStaleMedia(ctx, session, seat, createErr == nil)
 		if err = errors.Join(createErr, err); err != nil {
 			return nil, err
 		}
@@ -541,13 +541,22 @@ func (m *CallManager) notifyP2PPeerReady(ctx context.Context, c *activeCall, pee
 }
 
 // retireStaleMedia queues and deletes session's room when its call, epoch or seat no longer
-// backs it. It runs detached so a cancelled request still retires a room it just created.
-func (m *CallManager) retireStaleMedia(ctx context.Context, session store.CallSession, seat store.CallSeat) (bool, error) {
+// backs it. It runs detached so a cancelled request still retires a room it just created. With
+// several call servers, a room that was opened goes at once on its own server, which may take
+// nobody any more or run again after a fence; without that server's answer it stays queued.
+func (m *CallManager) retireStaleMedia(ctx context.Context, session store.CallSession, seat store.CallSeat, opened bool) (bool, error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	stale, err := m.chatStore.RetireStaleCallMedia(ctx, &session, seat)
+	stale, err := m.chatStore.RetireStaleCallMedia(ctx, &session, seat, opened)
 	if err != nil || !stale {
 		return false, err
+	}
+	if m.servers != nil && opened {
+		if err := m.media(session).DeleteRoom(ctx, session.LiveKitRoom); err != nil {
+			log.Printf("[CALL] a room opened during a change on call server %s stays queued: %v", session.SFUServer, err)
+		} else if err := m.chatStore.ClearCallEviction(ctx, store.CallEviction{TenantID: session.TenantID, LiveKitRoom: session.LiveKitRoom}); err != nil {
+			return true, err
+		}
 	}
 	return true, m.drainOpenCleanup(ctx, session.TenantID)
 }
@@ -572,7 +581,7 @@ func (m *CallManager) migrateOwnedPeers(ctx context.Context, c *activeCall, reas
 			return ErrSFUUnavailable
 		}
 		createErr := client.CreateRoom(ctx, session.LiveKitRoom, session.RoomID)
-		stale, err := m.retireStaleMedia(ctx, session, store.CallSeat{})
+		stale, err := m.retireStaleMedia(ctx, session, store.CallSeat{}, createErr == nil)
 		if err = errors.Join(createErr, err); err != nil {
 			return err
 		}
@@ -973,6 +982,10 @@ func (m *CallManager) stepDownOwned(room, call string) {
 		return
 	}
 	if err := m.drainOpenCleanup(ctx, session.TenantID); err != nil {
+		return
+	}
+	// Nothing was asked of a server that closed meanwhile: its room runs on, and the call ends with it.
+	if place, err := m.callPlace(ctx); err != nil || !place.has(session) {
 		return
 	}
 	session.Mode = mode

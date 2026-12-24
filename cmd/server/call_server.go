@@ -83,7 +83,8 @@ func runCallServer(args []string, in io.Reader, out io.Writer) error {
 	if len(known) == 0 {
 		return errors.New("KY_CALL_SERVERS_FILE is not set: there is nothing to switch")
 	}
-	if cmd.Server != "" && !slices.Contains(known, cmd.Server) {
+	// close takes any ID: the active server may have left the file.
+	if cmd.Server != "" && cmd.Op != "close" && !slices.Contains(known, cmd.Server) {
 		return fmt.Errorf("KY_CALL_SERVERS_FILE has no server %q (it has %s)", cmd.Server, strings.Join(known, ", "))
 	}
 	ctx := context.Background()
@@ -109,6 +110,9 @@ func applyCallServer(ctx context.Context, st store.Store, cmd store.CallServerCo
 			return err
 		}
 		for _, l := range load {
+			if l.Server == "" {
+				l.Server = "without a call server (from KY_LIVEKIT_URL)"
+			}
 			fmt.Fprintf(out, "%s: calls %d, people %d, rooms still to be ended %d\n", l.Server, l.Calls, l.Seats, l.Retirements)
 		}
 		return nil

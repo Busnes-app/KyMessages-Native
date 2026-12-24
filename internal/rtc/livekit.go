@@ -80,10 +80,12 @@ func NewClient(rawURL, apiKey, apiSecret string) *Client {
 }
 
 // NewServerClient is NewClient for a server whose RoomService has an address of its own: people
-// connect to publicURL, this client asks adminURL.
+// connect to publicURL, this client asks adminURL. It waits only briefly: another server may have
+// to be asked in the same pass.
 func NewServerClient(publicURL, adminURL, apiKey, apiSecret string) *Client {
 	c := NewClient(adminURL, apiKey, apiSecret)
 	c.wsURL = NewClient(publicURL, "", "").wsURL
+	c.http.Timeout = 2 * time.Second
 	return c
 }
 
