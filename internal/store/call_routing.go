@@ -128,6 +128,12 @@ func (c *chatStore) PutCallSeat(ctx context.Context, cs *CallSession, seat CallS
 	return c.putCallSeat(ctx, cs, seat, false, nil, nil)
 }
 
+// UpdateCallForSeat is UpdateCallSession and PutCallSeat in one transaction: a refused seat
+// leaves the call as it is, for the people already in it.
+func (c *chatStore) UpdateCallForSeat(ctx context.Context, cs *CallSession, seat CallSeat) error {
+	return c.putCallSeat(ctx, cs, seat, false, func(tx *sql.Tx) error { return c.updateCallSessionTx(ctx, tx, cs) }, nil)
+}
+
 // CreateOwnedCallSession commits a new call and its first authorized seat together.
 // Failed admission cannot leave an orphan for a later join to recover as already started.
 func (c *chatStore) CreateOwnedCallSession(ctx context.Context, cs *CallSession, seat CallSeat) error {
@@ -221,9 +227,9 @@ func (c *chatStore) putCallSeat(ctx context.Context, cs *CallSession, seat CallS
 		membership = ""
 		args = args[:7]
 	}
-	res, err = tx.ExecContext(ctx, c.store.rebind(`INSERT INTO call_seats(room_id,tenant_id,user_id,peer_id,session_hash,livekit_room,media_epoch,call_id)
- SELECT room_id,tenant_id,?,?,?,CASE WHEN mode='sfu_livekit' THEN COALESCE(livekit_room,'') ELSE '' END,epoch,id FROM call_sessions WHERE id=? AND tenant_id=? AND room_id=? AND ended_at IS NULL AND epoch=? `+membership+`
- ON CONFLICT(room_id,user_id) DO UPDATE SET peer_id=excluded.peer_id,session_hash=excluded.session_hash,livekit_room=excluded.livekit_room,media_epoch=excluded.media_epoch,call_id=excluded.call_id
+	res, err = tx.ExecContext(ctx, c.store.rebind(`INSERT INTO call_seats(room_id,tenant_id,user_id,peer_id,session_hash,livekit_room,sfu_server,sfu_generation,media_epoch,call_id)
+ SELECT room_id,tenant_id,?,?,?,CASE WHEN mode='sfu_livekit' THEN COALESCE(livekit_room,'') ELSE '' END,sfu_server,sfu_generation,epoch,id FROM call_sessions WHERE id=? AND tenant_id=? AND room_id=? AND ended_at IS NULL AND epoch=? `+membership+`
+ ON CONFLICT(room_id,user_id) DO UPDATE SET peer_id=excluded.peer_id,session_hash=excluded.session_hash,livekit_room=excluded.livekit_room,sfu_server=excluded.sfu_server,sfu_generation=excluded.sfu_generation,media_epoch=excluded.media_epoch,call_id=excluded.call_id
  WHERE call_seats.peer_id=excluded.peer_id AND call_seats.session_hash=excluded.session_hash AND call_seats.call_id=excluded.call_id AND call_seats.media_epoch<=excluded.media_epoch`), args...)
 	if err != nil {
 		return err
@@ -251,15 +257,18 @@ func (c *chatStore) putCallSeat(ctx context.Context, cs *CallSession, seat CallS
 func queueCallSeatsTx(ctx context.Context, st *SQLStore, tx *sql.Tx, where string, args ...any) error {
 	// DELETE RETURNING is the target snapshot. Re-evaluating a clock/status predicate in
 	// separate SELECT/DELETE statements could discard a newly expired seat without cleanup.
-	rows, err := tx.QueryContext(ctx, st.rebind(`DELETE FROM call_seats WHERE `+where+` RETURNING tenant_id,room_id,call_id,user_id,peer_id,livekit_room`), args...)
+	rows, err := tx.QueryContext(ctx, st.rebind(`DELETE FROM call_seats WHERE `+where+` RETURNING tenant_id,room_id,call_id,user_id,peer_id,livekit_room,sfu_server,sfu_generation`), args...)
 	if err != nil {
 		return err
 	}
-	type removed struct{ tenant, room, call, user, peer, media string }
+	type removed struct {
+		tenant, room, call, user, peer, media, server string
+		generation                                    int64
+	}
 	var seats []removed
 	for rows.Next() {
 		var p removed
-		if err := rows.Scan(&p.tenant, &p.room, &p.call, &p.user, &p.peer, &p.media); err != nil {
+		if err := rows.Scan(&p.tenant, &p.room, &p.call, &p.user, &p.peer, &p.media, &p.server, &p.generation); err != nil {
 			rows.Close()
 			return err
 		}
@@ -273,7 +282,7 @@ func queueCallSeatsTx(ctx context.Context, st *SQLStore, tx *sql.Tx, where strin
 	for _, p := range seats {
 		if p.media != "" {
 			if _, err := tx.ExecContext(ctx, st.rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id,sfu_server,sfu_generation)
- SELECT ?,?,?,?,COALESCE(MAX(sfu_server),''),COALESCE(MAX(sfu_generation),0) FROM call_sessions WHERE id=? ON CONFLICT DO NOTHING`), p.tenant, p.media, p.peer, p.user, p.call); err != nil {
+ VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING`), p.tenant, p.media, p.peer, p.user, p.server, p.generation); err != nil {
 				return err
 			}
 		}
@@ -324,8 +333,10 @@ func (c *chatStore) QueueCallEviction(ctx context.Context, e CallEviction) error
 // in its own transaction, so a room is live only while its call is open at that epoch and,
 // when seat.UserID is set, that exact seat survives (a guest seat also needs the switch on).
 // A room that fails this is queued for deletion even though CreateRoom may just have
-// recreated it, and the caller must not issue a token for it.
-func (c *chatStore) RetireStaleCallMedia(ctx context.Context, cs *CallSession, seat CallSeat) (bool, error) {
+// recreated it, and the caller must not issue a token for it. opened says that CreateRoom
+// answered: its call server then had the room just now, so only a fence after this one counts the
+// room as gone, whatever generation the call is of.
+func (c *chatStore) RetireStaleCallMedia(ctx context.Context, cs *CallSession, seat CallSeat, opened bool) (bool, error) {
 	if cs.LiveKitRoom == "" {
 		return false, nil
 	}
@@ -352,7 +363,9 @@ func (c *chatStore) RetireStaleCallMedia(ctx context.Context, cs *CallSession, s
 		return false, nil
 	}
 	if _, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id,sfu_server,sfu_generation)
- VALUES(?,?,'','',?,?) ON CONFLICT DO NOTHING`), cs.TenantID, cs.LiveKitRoom, cs.SFUServer, cs.SFUGeneration); err != nil {
+ SELECT ?,?,'','',?,CASE WHEN ?=1 THEN generation ELSE ? END FROM call_server_state WHERE id=1
+ ON CONFLICT(tenant_id,livekit_room,peer_id) DO UPDATE SET sfu_server=excluded.sfu_server,sfu_generation=excluded.sfu_generation
+ WHERE pending_call_evictions.sfu_generation<excluded.sfu_generation`), cs.TenantID, cs.LiveKitRoom, cs.SFUServer, boolToInt(opened && cs.SFUServer != ""), cs.SFUGeneration); err != nil {
 		return false, err
 	}
 	return true, tx.Commit()
@@ -380,12 +393,15 @@ func pendingCallEvictionsScope(tenantID, userID string) (string, []any) {
 	return where, args
 }
 
-// pendingCallEvictions lists up to limit (at most 200) rows matching where, in random order.
+// pendingCallEvictions lists up to limit (at most 200) rows matching where, in random order; with
+// several call servers, first the rooms known to be gone and those of the open one, so that a server
+// that takes nobody and may not answer holds up no other.
 func (c *chatStore) pendingCallEvictions(ctx context.Context, where string, args []any, limit int) ([]CallEviction, error) {
 	if limit < 1 || limit > 200 {
 		limit = 200
 	}
-	rows, err := c.store.db.QueryContext(ctx, c.store.rebind(`SELECT p.tenant_id,p.livekit_room,p.peer_id,p.user_id,`+callServerSQL+`,CASE WHEN `+callRoomGoneSQL+` THEN 1 ELSE 0 END FROM pending_call_evictions p WHERE `+where+` ORDER BY random() LIMIT ?`), append(args, limit)...)
+	rows, err := c.store.db.QueryContext(ctx, c.store.rebind(`SELECT p.tenant_id,p.livekit_room,p.peer_id,p.user_id,`+callServerSQL+`,CASE WHEN `+callRoomGoneSQL+` THEN 1 ELSE 0 END FROM pending_call_evictions p WHERE `+where+`
+ ORDER BY CASE WHEN `+callRoomGoneSQL+` OR EXISTS(SELECT 1 FROM call_server_state o WHERE o.state='open' AND o.server=p.sfu_server) THEN 0 ELSE 1 END,random() LIMIT ?`), append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}

@@ -12,8 +12,8 @@ import (
 
 // A hosted cell may have several call servers (KY_CALL_SERVERS_FILE), one of them active. The
 // call_server_state row decides: only while it is open may a room be opened, a seat taken or a
-// ticket issued, and only on its server in its generation. Those transactions read the row under
-// a shared lock (callServerOpenTx) and a switch takes it exclusively, so none can straddle one.
+// ticket issued, and only on its server in its generation. Those transactions share
+// a lock (callServerOpenTx) that a switch takes for itself, so none can straddle one.
 // The generation rises with every successful command, and each command names the one it follows:
 // a late command is refused, a repeated one finds its own result.
 
@@ -66,6 +66,11 @@ func (c *chatStore) CallServer(ctx context.Context) (CallServerState, error) {
 	return scanCallServer(c.store.db.QueryRowContext(ctx, `SELECT `+callServerColumns+` FROM call_server_state WHERE id=1`))
 }
 
+// callServerLock is the advisory lock between seats and switches on PostgreSQL. Its waiters queue,
+// so people who keep joining can't hold up a switch, as they could with a shared lock on the row.
+// Only ever until the transaction ends (_xact_): PgBouncer may give the next one another connection.
+const callServerLock = `hashtext('kymessages:call-servers:' || current_schema())`
+
 // callServerOpenTx refuses to write an SFU call whose server and generation are not the open
 // ones, and keeps a switch waiting until tx ends. A call without a server (one configured
 // LiveKit) passes. Take it before any call_sessions or call_seats row, as a switch does.
@@ -73,11 +78,12 @@ func (c *chatStore) callServerOpenTx(ctx context.Context, tx *sql.Tx, cs *CallSe
 	if cs.Mode != CallModeSFULiveKit || cs.SFUServer == "" {
 		return nil
 	}
-	lock := ""
 	if c.store.driver == "postgres" {
-		lock = ` FOR SHARE`
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(`+callServerLock+`)`); err != nil {
+			return err
+		}
 	}
-	st, err := scanCallServer(tx.QueryRowContext(ctx, `SELECT `+callServerColumns+` FROM call_server_state WHERE id=1`+lock))
+	st, err := scanCallServer(tx.QueryRowContext(ctx, `SELECT `+callServerColumns+` FROM call_server_state WHERE id=1`))
 	if err != nil {
 		return err
 	}
@@ -127,7 +133,19 @@ func (cmd CallServerCommand) String() string {
 // be new, for test calls: each open call on the fenced server gets a new epoch and room name and
 // loses its seats, and that server's queued room retirements are done, since its rooms are gone.
 // open lets customers in, after a test call passed in this generation within callServerTestValid.
+//
+// Removals of people lock the same seats and calls in an order of their own: when PostgreSQL ends the
+// switch to resolve a deadlock with one, it runs again.
 func (c *chatStore) SwitchCallServer(ctx context.Context, cmd CallServerCommand) (st CallServerState, done bool, err error) {
+	for range 5 {
+		if st, done, err = c.switchCallServer(ctx, cmd); ErrorCode(err) != "40P01" {
+			break
+		}
+	}
+	return st, done, err
+}
+
+func (c *chatStore) switchCallServer(ctx context.Context, cmd CallServerCommand) (st CallServerState, done bool, err error) {
 	if cmd.Server == "" || !slices.Contains([]string{"close", "prepare", "open"}, cmd.Op) ||
 		cmd.Op != "prepare" && (cmd.Fenced != "" || cmd.Restarted) || cmd.Fenced != "" && cmd.Restarted {
 		return st, false, ErrInvalidInput
@@ -137,8 +155,11 @@ func (c *chatStore) SwitchCallServer(ctx context.Context, cmd CallServerCommand)
 		return st, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	// The update takes the row exclusively, on SQLite too.
-	if _, err := tx.ExecContext(ctx, `UPDATE call_server_state SET id=id WHERE id=1`); err != nil {
+	lock := `UPDATE call_server_state SET id=id WHERE id=1` // SQLite: this is the writer now
+	if c.store.driver == "postgres" {
+		lock = `SELECT pg_advisory_xact_lock(` + callServerLock + `)`
+	}
+	if _, err := tx.ExecContext(ctx, lock); err != nil {
 		return st, false, err
 	}
 	if st, err = scanCallServer(tx.QueryRowContext(ctx, `SELECT `+callServerColumns+` FROM call_server_state WHERE id=1`)); err != nil {
@@ -249,6 +270,7 @@ func (c *chatStore) RecordCallServerTest(ctx context.Context, generation int64) 
 }
 
 // CallServerLoad is what one call server has: calls and seats now, and rooms still to be ended.
+// Server is empty for what names none: it dates from KY_LIVEKIT_URL, and no call server can end it.
 type CallServerLoad struct {
 	Server                    string
 	Calls, Seats, Retirements int
@@ -257,8 +279,8 @@ type CallServerLoad struct {
 // CallServerWork counts each call server's calls, seats and queued room retirements.
 func (c *chatStore) CallServerWork(ctx context.Context) ([]CallServerLoad, error) {
 	rows, err := c.store.db.QueryContext(ctx, `SELECT server,SUM(calls),SUM(seats),SUM(jobs) FROM (
- SELECT sfu_server AS server,1 AS calls,(SELECT COUNT(*) FROM call_seats s WHERE s.call_id=cs.id) AS seats,0 AS jobs FROM call_sessions cs WHERE ended_at IS NULL AND mode='sfu_livekit' AND sfu_server<>''
- UNION ALL SELECT p.sfu_server,0,0,1 FROM pending_call_evictions p WHERE p.sfu_server<>'' AND p.sfu_generation>0 AND NOT `+callRoomGoneSQL+`) w GROUP BY server ORDER BY server`)
+ SELECT sfu_server AS server,1 AS calls,(SELECT COUNT(*) FROM call_seats s WHERE s.call_id=cs.id) AS seats,0 AS jobs FROM call_sessions cs WHERE ended_at IS NULL AND mode='sfu_livekit'
+ UNION ALL SELECT p.sfu_server,0,0,1 FROM pending_call_evictions p WHERE NOT `+callRoomGoneSQL+`) w GROUP BY server ORDER BY server`)
 	if err != nil {
 		return nil, err
 	}

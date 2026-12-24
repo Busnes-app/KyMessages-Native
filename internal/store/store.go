@@ -622,11 +622,12 @@ type ChatStore interface {
 	RenewCallRooms(ctx context.Context, leases []CallLease, ttl time.Duration) ([]string, error)
 	ReleaseCallRoom(ctx context.Context, lease CallLease) error
 	PutCallSeat(ctx context.Context, cs *CallSession, seat CallSeat) error
+	UpdateCallForSeat(ctx context.Context, cs *CallSession, seat CallSeat) error
 	QueueCallSeatRemoval(ctx context.Context, roomID, userID string) error
 	QueueTenantCallSeatRemoval(ctx context.Context, tenantID string) error
 	QueueCallRoomRemoval(ctx context.Context, tenantID, livekitRoom string) error
 	QueueCallEviction(ctx context.Context, e CallEviction) error
-	RetireStaleCallMedia(ctx context.Context, cs *CallSession, seat CallSeat) (bool, error)
+	RetireStaleCallMedia(ctx context.Context, cs *CallSession, seat CallSeat, opened bool) (bool, error)
 	PruneCallSeats(ctx context.Context, guestLive time.Duration) error
 	PendingCallEvictions(ctx context.Context, tenantID, userID string, limit int) ([]CallEviction, error)
 	// PendingCallEvictionsOf lists only the work of one call server, and of rooms known to be gone.

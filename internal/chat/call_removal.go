@@ -184,7 +184,8 @@ func (m *CallManager) admitSeat(roomID, peerID, userID, tokenRoom string) (seate
 // current room if the user is seated: the epoch advances, the survivors move to a new room and
 // the old one is deleted, so a token the user kept (or one from LiveKit's refresh) reaches no
 // live room. Removing a member with neither changes nothing in the call. A voluntary leave (Leave,
-// LeaveCall, a closed socket) keeps the room. Multi mode already retires on every departure.
+// LeaveCall, a closed socket) keeps the room. Multi mode retires on every departure, but waits only
+// here, on whichever replica, until the rooms of userID's seats have ended, each on its own server.
 //
 // Order: the user is fenced (no seat, token or migration from here on), the retirement and the
 // user's block are queued in pending_call_evictions, the peer is taken out of the call, and the
@@ -193,7 +194,7 @@ func (m *CallManager) admitSeat(roomID, peerID, userID, tokenRoom string) (seate
 // and the caller should report it rather than claim success.
 func (m *CallManager) Remove(ctx context.Context, roomID, userID string) error {
 	if m.routing != nil {
-		return m.leaveOwned(ctx, roomID, userID, false)
+		return errors.Join(m.leaveOwned(ctx, roomID, userID, false), m.DrainCleanup(ctx, "", userID))
 	}
 	return m.removeSingle(ctx, roomID, userID, nil)
 }

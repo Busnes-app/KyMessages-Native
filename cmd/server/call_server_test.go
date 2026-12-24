@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -78,5 +81,62 @@ func TestCallServerUsage(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "Usage: kymessages call-server") {
 			t.Errorf("%q: %v; want %q", args, err, want)
 		}
+	}
+}
+
+// The active server can be closed after it has left the file, and "status" names what no server of
+// the file can end. No other command takes an ID that is not in the file.
+func TestCallServerThatLeftTheFile(t *testing.T) {
+	dbCfg := testdb.Config(t)
+	if dbCfg.Driver != "postgres" {
+		t.Skip("multi mode requires PostgreSQL")
+	}
+	ctx := context.Background()
+	st, err := store.Open(ctx, dbCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, _, err := st.Chat().SwitchCallServer(ctx, store.CallServerCommand{Op: "prepare", Server: "gone"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Chat().QueueCallEviction(ctx, store.CallEviction{TenantID: "org", LiveKitRoom: "older"}); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	file := func(name, text string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	secret := strings.Repeat("s", 32)
+	servers := file("servers.json", fmt.Sprintf(`{"servers":[{"id":"b","url":"wss://b.example.test","admin_url":"https://admin-b.example.test","key_file":%q}],"test_secret_file":%q}`, file("b.key", "key: "+secret), file("test", secret)))
+	for key, value := range map[string]string{"KY_DATA_DIR": dir, "KY_DB_DRIVER": dbCfg.Driver, "KY_DB_DSN": dbCfg.DSN, "KY_APP_URL": "http://127.0.0.1:8080", "KY_TENANCY_MODE": "multi", "KY_STAFF_ORG_ID": "00000000-0000-4000-8000-000000000001", "KY_SESSION_SECRET": "maintenance-session-secret-0123456789", "KY_ENCRYPTION_KEY": strings.Repeat("ab", 32), "KY_PUSH_ENABLED": "false", "KY_CELLS": "us-east-2", "PUSH_RELAY_URL": "", "APNS_RELAY_URL": "", "KY_CALL_SERVERS_FILE": servers} {
+		t.Setenv(key, value)
+	}
+	run := func(args string) (string, error) {
+		var out bytes.Buffer
+		err := runCallServer(strings.Fields(args), strings.NewReader("gone\n"), &out)
+		return out.String(), err
+	}
+	for _, args := range []string{"open gone --from 1", "prepare gone --restarted --from 2"} {
+		if _, err := run(args); err == nil || !strings.Contains(err.Error(), `has no server "gone" (it has b)`) {
+			t.Errorf("%s: %v", args, err)
+		}
+	}
+	if _, err := run("close b --from 1"); err == nil || !strings.Contains(err.Error(), `the active call server is "gone"`) {
+		t.Errorf("close another: %v", err)
+	}
+	if out, err := run("status"); err != nil || !strings.Contains(out, "without a call server (from KY_LIVEKIT_URL): calls 0, people 0, rooms still to be ended 1\n") {
+		t.Errorf("status: %q %v", out, err)
+	}
+	if out, err := run("close gone --from 1"); err != nil || !strings.Contains(out, "state: closed\ngeneration: 2\n") {
+		t.Errorf("close: %q %v", out, err)
+	}
+	if out, err := run("prepare b --fenced gone --from 2"); err != nil || !strings.Contains(out, "active: b\nstate: testing\n") {
+		t.Errorf("prepare: %q %v", out, err)
 	}
 }

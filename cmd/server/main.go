@@ -79,7 +79,8 @@ func main() {
 			return
 		case "resume-storage-reports":
 			if err := runResumeStorageReports(os.Args[2:], os.Stdout); err != nil {
-				log.Fatal(err)
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
 			}
 			return
 		case "call-server":

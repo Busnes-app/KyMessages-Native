@@ -152,3 +152,24 @@ func TestNoCallServerEndpointsWithoutTheFile(t *testing.T) {
 		}
 	}
 }
+
+// A cell without a secret, which the configuration refuses, admits nobody, and a single-tenant
+// server has no such endpoint.
+func TestCallServerTestNeedsASecretAndMultiMode(t *testing.T) {
+	t.Parallel()
+	servers := func(c *config.Config) {
+		c.RTC.CallServers = []config.CallServer{{ID: "a", URL: "https://calls-a.example.test", AdminURL: "https://admin-a.example.test", Key: "key-a", Secret: strings.Repeat("a", 32)}}
+	}
+	multi, _, _, _ := newReplicasWithStore(t, func(s store.Store) store.Store { return s }, servers)
+	single, _, _ := setupTestServer(t, servers)
+	for _, path := range []string{"/api/call-servers/test", "/api/call-servers/test/passed"} {
+		for _, header := range []string{"Bearer ", "Bearer", "Bearer x"} {
+			if w := doBearerJSON(t, multi, http.MethodPost, path, "", map[string]any{"generation": 1}, map[string]string{"Authorization": header}); w.Code != http.StatusUnauthorized {
+				t.Errorf("%s with %q = %d %s", path, header, w.Code, w.Body)
+			}
+		}
+		if w := doBearerJSON(t, single, http.MethodPost, path, "", map[string]any{"generation": 1}, map[string]string{"Authorization": "Bearer "}); w.Code != http.StatusNotFound {
+			t.Errorf("single tenant: %s = %d %s", path, w.Code, w.Body)
+		}
+	}
+}

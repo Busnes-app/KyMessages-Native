@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/rtc"
 	"github.com/Busnes-app/ky_server_base/internal/store"
@@ -158,7 +161,7 @@ func TestSwitchToTheOtherCallServer(t *testing.T) {
 	c.command(store.CallServerCommand{Op: "prepare", Server: "b", Fenced: "a", From: 3})
 	// Also a room that is written down only now, by a replica that opened it before the fence.
 	late := store.CallSession{ID: "gone", TenantID: routedOrg, RoomID: c.room, LiveKitRoom: "late", SFUServer: "a", SFUGeneration: 2}
-	if stale, err := c.st.Chat().RetireStaleCallMedia(ctx, &late, store.CallSeat{}); err != nil || !stale {
+	if stale, err := c.st.Chat().RetireStaleCallMedia(ctx, &late, store.CallSeat{}, false); err != nil || !stale {
 		t.Fatal(stale, err)
 	}
 	if err := m.DrainCleanup(ctx, routedOrg, ""); err != nil {
@@ -205,34 +208,51 @@ func TestCallWithoutAnOwnerMovesToTheOpenServer(t *testing.T) {
 	}
 }
 
-// close, or close and prepare, while LiveKit opens a room: no ticket, and the room goes.
+// close, or close and prepare, while LiveKit opens a room: no ticket, and the room goes, on the
+// server that opened it. While that one doesn't answer, nobody is told that it is gone, not even
+// after a restart: the room was opened later.
 func TestSwitchWhileARoomIsOpened(t *testing.T) {
 	t.Parallel()
-	for _, prepare := range []bool{false, true} {
-		ctx := context.Background()
-		c := newCallCell(t)
-		m, _ := c.replica()
-		var room string
-		c.a.gate = func(name string) {
-			room = name
-			c.command(store.CallServerCommand{Op: "close", Server: "a", From: 2})
-			if prepare {
-				c.command(store.CallServerCommand{Op: "prepare", Server: "b", Fenced: "a", From: 3})
-			}
+	for _, prepare := range []*store.CallServerCommand{nil, {Op: "prepare", Server: "b", Fenced: "a", From: 3}, {Op: "prepare", Server: "a", Restarted: true, From: 3}} {
+		for _, down := range []bool{false, true} {
+			switchWhileARoomIsOpened(t, prepare, down)
 		}
-		j, err := m.Join(ctx, c.alice)
-		if j != nil || err == nil {
-			t.Fatalf("prepared %v: %+v %v", prepare, j, err)
+	}
+}
+
+func switchWhileARoomIsOpened(t *testing.T, prepare *store.CallServerCommand, down bool) {
+	t.Helper()
+	ctx := context.Background()
+	c := newCallCell(t)
+	m, _ := c.replica()
+	var room string
+	c.a.gate = func(name string) {
+		room = name
+		c.command(store.CallServerCommand{Op: "close", Server: "a", From: 2})
+		if prepare != nil {
+			c.command(*prepare)
 		}
-		if err := m.DrainCleanup(ctx, routedOrg, ""); err != nil {
-			t.Errorf("prepared %v: %v", prepare, err)
-		}
-		if !prepare && c.a.live(room) {
-			t.Error("the room opened during the switch stays")
-		}
-		if left, err := c.st.Chat().PendingCallEvictions(ctx, routedOrg, "", 9); err != nil || len(left) != 0 {
-			t.Errorf("prepared %v: %+v %v", prepare, left, err)
-		}
+	}
+	c.a.fail = func(method, _ string) bool { return down && method == "DeleteRoom" }
+	j, err := m.Join(ctx, c.alice)
+	if j != nil || err == nil {
+		t.Fatalf("prepared %v: %+v %v", prepare, j, err)
+	}
+	if c.a.live(room) != down {
+		t.Errorf("prepared %v, server down %v: the room opened during the switch stays %v", prepare, down, c.a.live(room))
+	}
+	if err := m.DrainCleanup(ctx, routedOrg, ""); down && err == nil {
+		t.Errorf("prepared %v: the room opened during the switch counts as gone", prepare)
+	}
+	c.a.off(false)
+	if err := m.DrainCleanup(ctx, routedOrg, ""); err != nil {
+		t.Errorf("prepared %v: %v", prepare, err)
+	}
+	if c.a.live(room) {
+		t.Errorf("prepared %v: the room opened during the switch stays", prepare)
+	}
+	if left, err := c.st.Chat().PendingCallEvictions(ctx, routedOrg, "", 9); err != nil || len(left) != 0 {
+		t.Errorf("prepared %v: %+v %v", prepare, left, err)
 	}
 }
 
@@ -305,6 +325,10 @@ func TestCallServerTestCall(t *testing.T) {
 	}
 	c.command(store.CallServerCommand{Op: "prepare", Server: "b", Fenced: "a", From: 3})
 	good(c.b, "b", 4)
+	good(c.b, "b", 4)
+	if len(c.b.rooms) != 2 {
+		t.Errorf("two test calls used the rooms %v, want one each", c.b.rooms)
+	}
 	c.b.gate = func(string) { c.command(store.CallServerCommand{Op: "close", Server: "b", From: 4}) }
 	if test, err := m.StartCallServerTest(ctx); !errors.Is(err, store.ErrCallServerClosed) || len(test.Tickets) != 0 {
 		t.Errorf("closed while the room was opened: %+v %v", test, err)
@@ -318,27 +342,40 @@ func TestSilentCallServerIsAskedOnce(t *testing.T) {
 	ctx := context.Background()
 	c := newCallCell(t)
 	var asked atomic.Int32
-	silent := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+	var answer http.HandlerFunc
+	silent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		asked.Add(1)
-		panic(http.ErrAbortHandler)
+		answer(w, r)
 	}))
 	defer silent.Close()
 	m, _ := c.replica()
-	m.SetCallServers(map[string]*rtc.Client{"a": c.a.client, "b": rtc.NewClient(silent.URL, "k", "s")})
+	m.SetCallServers(map[string]*rtc.Client{"a": c.a.client, "b": rtc.NewServerClient("https://calls.example.test", silent.URL, "k", "s")})
 	for _, server := range []string{"a", "b"} {
 		for _, room := range []string{"1", "2", "3"} {
 			c.a.rooms[server+room] = true
 			s := store.CallSession{ID: "gone", TenantID: routedOrg, RoomID: c.room, LiveKitRoom: server + room, SFUServer: server, SFUGeneration: 2}
-			if stale, err := c.st.Chat().RetireStaleCallMedia(ctx, &s, store.CallSeat{}); err != nil || !stale {
+			if stale, err := c.st.Chat().RetireStaleCallMedia(ctx, &s, store.CallSeat{}, true); err != nil || !stale {
 				t.Fatal(stale, err)
 			}
 		}
 	}
-	if err := m.DrainCleanup(ctx, routedOrg, ""); err == nil {
-		t.Error("the silent server's rooms count as ended")
-	}
-	if n := asked.Load(); n != 1 {
-		t.Errorf("the silent server was asked %d times", n)
+	for how, handler := range map[string]http.HandlerFunc{
+		"no connection": func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) },
+		"an error":      func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "bad gateway", http.StatusBadGateway) },
+		"nothing": func(_ http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			<-r.Context().Done()
+		},
+	} {
+		answer = handler
+		asked.Store(0)
+		begun := time.Now()
+		if err := m.DrainCleanup(ctx, routedOrg, ""); !errors.Is(err, errSFUNoAnswer) {
+			t.Errorf("%s: the silent server's rooms: %v", how, err)
+		}
+		if n, took := asked.Load(), time.Since(begun); n != 1 || took > 5*time.Second {
+			t.Errorf("%s: the silent server was asked %d times in %s", how, n, took)
+		}
 	}
 	left, err := c.st.Chat().PendingCallEvictions(ctx, routedOrg, "", 9)
 	if err != nil || len(left) != 3 || c.a.live("a1") || c.a.live("a2") || c.a.live("a3") {
@@ -401,4 +438,120 @@ func TestCameraThatNeedsACallServer(t *testing.T) {
 	want("not answering", store.CallModeP2PMesh, "")
 	c.a.off(false)
 	want("back", store.CallModeSFULiveKit, "a")
+}
+
+// switching is a store on which an operator closes the call server at a chosen moment.
+type switching struct {
+	store.ChatStore
+	beforeSeat, afterUpdate, afterQueue func()
+}
+
+func (s *switching) UpdateCallForSeat(ctx context.Context, cs *store.CallSession, seat store.CallSeat) error {
+	if s.beforeSeat != nil {
+		s.beforeSeat()
+	}
+	return s.ChatStore.UpdateCallForSeat(ctx, cs, seat)
+}
+
+func (s *switching) UpdateCallSession(ctx context.Context, cs *store.CallSession) error {
+	err := s.ChatStore.UpdateCallSession(ctx, cs)
+	if s.afterUpdate != nil {
+		s.afterUpdate()
+	}
+	return err
+}
+
+func (s *switching) QueueCallRoomRemoval(ctx context.Context, tenantID, room string) error {
+	err := s.ChatStore.QueueCallRoomRemoval(ctx, tenantID, room)
+	if s.afterQueue != nil {
+		s.afterQueue()
+	}
+	return err
+}
+
+// The server closes while someone who needs it joins a direct call: they stay out, and the call
+// goes on as it was.
+func TestCloseWhileSomeoneJoinsADirectCall(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	c := newCallCell(t)
+	m, _ := c.replica()
+	first, err := m.Join(ctx, c.bob)
+	if err != nil || first.Mode != store.CallModeP2PMesh {
+		t.Fatalf("%+v %v", first, err)
+	}
+	closes := sync.OnceFunc(func() { c.command(store.CallServerCommand{Op: "close", Server: "a", From: 2}) })
+	m.chatStore = &switching{ChatStore: m.chatStore, beforeSeat: closes, afterUpdate: closes}
+	j, err := m.Join(ctx, c.alice)
+	c.noTicket("closed meanwhile", j, err, store.ErrCallServerClosed)
+	m.ReconcileTenants(ctx)
+	if st := m.GetState(c.room); st == nil || st.Mode != store.CallModeP2PMesh || st.Epoch != first.Epoch || len(st.Peers) != 1 {
+		t.Errorf("the direct call: %+v, joined at epoch %d", st, first.Epoch)
+	}
+}
+
+// The server closes while a call goes back to a direct one: its room there has not ended, so the
+// call does not go on without it.
+func TestCloseWhileACallGoesBackToDirect(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	c := newCallCell(t)
+	m, _ := c.replica()
+	if _, err := m.Join(ctx, c.bob); err != nil {
+		t.Fatal(err)
+	}
+	relayed, err := m.Join(ctx, c.alice)
+	c.on("a", relayed, err)
+	if err := m.LeaveCall(ctx, c.room, c.alice.UserID); err != nil {
+		t.Fatal(err)
+	}
+	m.chatStore = &switching{ChatStore: m.chatStore, afterQueue: func() {
+		c.command(store.CallServerCommand{Op: "close", Server: "a", From: 2})
+	}}
+	m.stepDownOwned(c.room, relayed.CallID)
+	now, err := c.st.Chat().GetActiveCallSession(ctx, routedOrg, c.room)
+	if err != nil || now.Mode != store.CallModeSFULiveKit || !c.a.live(now.LiveKitRoom) {
+		t.Fatalf("a direct call although its room was never ended: %+v %v", now, err)
+	}
+	m.ReconcileTenants(ctx)
+	if st := m.GetState(c.room); st != nil {
+		t.Errorf("the call on the closed server goes on: %+v", st)
+	}
+}
+
+// Someone removed from a call on a server that is closed, or does not answer, is not reported as
+// removed before their room there has ended, whichever replica is asked.
+func TestRemovalWaitsForAClosedCallServer(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	c := newCallCell(t)
+	owner, _ := c.replica()
+	other, _ := c.replica()
+	bob := c.bob
+	bob.ProtectIP = true
+	if _, err := owner.Join(ctx, c.alice); err != nil {
+		t.Fatal(err)
+	}
+	j, err := owner.Join(ctx, bob)
+	c.on("a", j, err)
+	c.a.off(true)
+	c.command(store.CallServerCommand{Op: "close", Server: "a", From: 2})
+	if _, err := c.st.Chat().RemoveRoomMember(ctx, routedOrg, c.room, bob.UserID); err != nil {
+		t.Fatal(err)
+	}
+	for who, m := range map[string]*CallManager{"the call's replica": owner, "another replica": other} {
+		if err := m.Remove(ctx, c.room, bob.UserID); err == nil {
+			t.Errorf("%s: removed, though the ticket still works", who)
+		}
+	}
+	c.a.off(false)
+	if !c.a.connect(t, j.LiveKitToken) {
+		t.Fatal("the room is gone already")
+	}
+	if err := other.Remove(ctx, c.room, bob.UserID); err != nil || c.a.connect(t, j.LiveKitToken) {
+		t.Errorf("the server answers again: %v", err)
+	}
+	if err := owner.Remove(ctx, c.room, bob.UserID); err != nil {
+		t.Errorf("once more: %v", err)
+	}
 }
