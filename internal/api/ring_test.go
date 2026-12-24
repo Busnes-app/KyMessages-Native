@@ -908,7 +908,7 @@ func TestRingAnswerRejectsChangedGeneration(t *testing.T) {
 			t.Fatalf("register: %d %s", rec.Code, rec.Body.String())
 		}
 		ring := func() string {
-			if rec := doBearerJSON(t, a, http.MethodPost, path+"join", aliceTok, map[string]bool{"audio": true}, nil); rec.Code != http.StatusOK {
+			if rec := doBearerJSON(t, a, http.MethodPost, path+"join", aliceTok, map[string]any{"direct_rules": 1, "audio": true}, nil); rec.Code != http.StatusOK {
 				t.Fatalf("start: %d %s", rec.Code, rec.Body.String())
 			}
 			api.RingTickForTest(a, context.Background())
@@ -928,7 +928,7 @@ func TestRingAnswerRejectsChangedGeneration(t *testing.T) {
 			return out["ring_id"].(string)
 		}
 		answer := func(tok, ringID string) *httptest.ResponseRecorder {
-			return doBearerJSON(t, a, http.MethodPost, path+"join", tok, map[string]any{"audio": true, "ring_id": ringID}, nil)
+			return doBearerJSON(t, a, http.MethodPost, path+"join", tok, map[string]any{"direct_rules": 1, "audio": true, "ring_id": ringID}, nil)
 		}
 		g1 := ring()
 		if rec := doBearerJSON(t, a, http.MethodPost, path+"leave", aliceTok, nil, nil); rec.Code != http.StatusOK {
@@ -990,7 +990,7 @@ func TestRingGuestCallRingsNobody(t *testing.T) {
 	if rec := doBearerJSON(t, a, http.MethodPost, "/api/v1/rooms/"+meeting.roomID+"/lobby/"+gid+"/admit", token, nil, nil); rec.Code != http.StatusOK {
 		t.Fatalf("admit: %d %s", rec.Code, rec.Body.String())
 	}
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/rooms/"+meeting.roomID+"/calls/guest/"+meeting.token+"/join", strings.NewReader(`{"audio":true}`))
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/rooms/"+meeting.roomID+"/calls/guest/"+meeting.token+"/join", strings.NewReader(`{"direct_rules":1,"audio":true}`))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Guest-Session", secret)
 	rec := httptest.NewRecorder()

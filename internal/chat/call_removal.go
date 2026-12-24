@@ -193,7 +193,7 @@ func (m *CallManager) admitSeat(roomID, peerID, userID, tokenRoom string) (seate
 // and the caller should report it rather than claim success.
 func (m *CallManager) Remove(ctx context.Context, roomID, userID string) error {
 	if m.routing != nil {
-		return m.leaveOwned(ctx, roomID, userID)
+		return m.leaveOwned(ctx, roomID, userID, false)
 	}
 	return m.removeSingle(ctx, roomID, userID, nil)
 }
@@ -462,6 +462,7 @@ func (m *CallManager) dropPeerSingle(ctx context.Context, roomID, userID string)
 		return
 	}
 	delete(c.peers, target.PeerID)
+	c.forgetPairsLocked(userID)
 	lkRoom := c.session.LiveKitRoom
 	sessionCopy := c.session
 	ended := len(c.peers) == 0

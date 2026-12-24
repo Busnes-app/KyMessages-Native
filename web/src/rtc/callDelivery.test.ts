@@ -248,6 +248,44 @@ describe('§1.4 acknowledgements (§5.3)', () => {
     expect(keyframes(a, g)).toBe(n);
   });
 
+  it('asks the page\'s senders once per key: when all have it, not at the first ack', async () => {
+    const net = await call(['a', 'b', 'c', 'd']);
+    const a = net.parts.get('a')!;
+    const { land } = await holdLastAck(net, ['a', 'b', 'c']); // d left
+    const before = a.sink.asked;
+    await at(500);
+    expect(a.sink.asked).toBe(before);
+    await land(600);
+    expect(a.sink.asked).toBe(before + 1);
+    await at(5000);
+    expect(a.sink.asked).toBe(before + 1);
+  });
+
+  it('asks them after a second when someone has not named a device or does not answer', async () => {
+    const net = await call(['a', 'b', 'c']);
+    const a = net.parts.get('a')!;
+    net.add('d', 'u_d', 'DEV_D_000');
+    const { land } = await holdLastAck(net, ['a', 'b', 'c', 'd']);
+    const before = a.sink.asked;
+    await land(600); // all acks are in; d never said hello
+    expect(a.sink.asked).toBe(before);
+    await at(LIMITS.kfDeadline);
+    expect(a.sink.asked).toBe(before + 1);
+    await at(5000);
+    expect(a.sink.asked).toBe(before + 1);
+  });
+
+  it('asks them once when several people leave at the same moment', async () => {
+    const net = await call(['a', 'b', 'c', 'd']);
+    const a = net.parts.get('a')!;
+    await at(LIMITS.kfDeadline);
+    const before = a.sink.asked;
+    void net.roster(['a', 'b', 'c'], ['a', 'b', 'c']);
+    void net.roster(['a', 'b'], ['a', 'b']);
+    await at(5000);
+    expect(a.sink.asked).toBe(before + 1);
+  });
+
   it('a lost first ack leads to ACKED after one resend; a late ack after UNACKED changes telemetry only (§5.3 test 5)', async () => {
     const net = await call(['a', 'b']);
     const a = net.parts.get('a')!;

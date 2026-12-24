@@ -101,7 +101,7 @@ import {
 import { ChatSidebar } from '../components/chat/ChatSidebar';
 import { MessageRow, attachmentSummary, attachmentView, editProvenance } from '../components/chat/MessageRow';
 import { RoomDetailsDrawer, type DrawerTab } from '../components/chat/RoomDetailsDrawer';
-import { CreateChannelModal, SearchModal, StartDMModal } from '../components/chat/ChatModals';
+import { addressTold, CreateChannelModal, FirstCallModal, rememberAddressTold, SearchModal, StartDMModal } from '../components/chat/ChatModals';
 import { encryptionOff } from '../chat/keyring';
 import { EncryptionIdentityGate, IdentityChangedBanner, useIdentityStatus, VerifyAnotherDevice } from '../components/chat/EncryptionIdentity';
 import { BotDevices } from '../components/chat/BotDevices';
@@ -112,7 +112,7 @@ import { canResend, isFresh, limitSend, lockSend, refused } from '../chat/unsent
 import { NoRecipient } from '../crypto/engine';
 import { AddedSince, type UnsentMessage } from '../crypto/unsent';
 import { CallAudioLayer, CallStage } from '../components/chat/CallStage';
-import { CALL_LOST, HybridCallController, type HybridCallSnapshot } from '../rtc/hybridCall';
+import { HybridCallController, type HybridCallSnapshot } from '../rtc/hybridCall';
 import { framesSupported, UNSUPPORTED_BROWSER } from '../rtc/callE2EE';
 import { workspaceTitle } from '../brand';
 import { AppRail, type SuiteApp } from '../components/AppRail';
@@ -253,9 +253,11 @@ export const Chat: React.FC<ChatProps> = ({
   const [sfuAvailable, setSfuAvailable] = useState(false);
   const [lobbyByRoom, setLobbyByRoom] = useState<Record<string, LobbyGuest[]>>({});
   const [callSnap, setCallSnap] = useState<HybridCallSnapshot | null>(null);
-  const [lostCall, setLostCall] = useState<{ roomId: string; video: boolean; left: boolean } | null>(null);
+  const [lostCall, setLostCall] = useState<{ roomId: string; video: boolean; why: string; left: boolean } | null>(null);
   const [callExpanded, setCallExpanded] = useState(false);
   const [joiningCall, setJoiningCall] = useState(false);
+  // Before the first call in this browser: what a direct call shows the others (FirstCallModal).
+  const [firstCall, setFirstCall] = useState<{ roomId: string; withVideo: boolean } | null>(null);
   const [guestLinkBanner, setGuestLinkBanner] = useState<{ roomId: string; url: string; copied: boolean } | null>(null);
   const [pushConfig, setPushConfig] = useState<ChatPushConfig>({ available: false, vapid_public_key: '' });
   const [pushState, setPushState] = useState<PushState>({ kind: 'unavailable' });
@@ -1834,7 +1836,7 @@ export const Chat: React.FC<ChatProps> = ({
   const lostCallRoom = lostCall && rooms.find((r) => r.id === lostCall.roomId && !r.closed_at);
   const lostCallNotice = lostCall && lostCallRoom && !callSnap && (
               <div className="chat-banner chat-banner-error" role="alert">
-                <span>{CALL_LOST}{lostCallRoom.id !== activeRoomId && ` (${lostCallRoom.name || 'another conversation'})`}</span>
+                <span>{lostCall.why}{lostCallRoom.id !== activeRoomId && ` (${lostCallRoom.name || 'another conversation'})`}</span>
                 <button type="button" disabled={joiningCall || !lostCall.left} onClick={() => void handleJoinCall(lostCall.roomId, lostCall.video)}>Join again</button>
                 <button type="button" className="chat-icon-btn" onClick={() => setLostCall(null)} aria-label="Dismiss lost call">
                   <X size={14} />
@@ -1996,14 +1998,14 @@ export const Chat: React.FC<ChatProps> = ({
     setActiveRoomId(room.id);
   };
 
-  const handleLeaveCall = useCallback(async (roomId?: string) => {
+  const handleLeaveCall = useCallback(async (roomId?: string, lost = false) => {
     const leavingRoomId = roomId ?? callRoomIdRef.current;
     callCtrlRef.current?.dispose();
     callCtrlRef.current = null;
     setCallSnap(null);
     setCallExpanded(false);
     if (leavingRoomId) {
-      await leaveRoomCall(leavingRoomId).catch(() => undefined);
+      await leaveRoomCall(leavingRoomId, lost).catch(() => undefined);
     }
   }, []);
 
@@ -2078,6 +2080,10 @@ export const Chat: React.FC<ChatProps> = ({
   const handleJoinCall = async (roomId: string, withVideo: boolean) => {
     const me = currentUserRef.current;
     if (!me || joiningCall) return;
+    if (!addressTold(me.id)) {
+      setFirstCall({ roomId, withVideo }); // comes back here once the note was read
+      return;
+    }
     setJoiningCall(true);
     setBannerError('');
     setLostCall(null);
@@ -2122,16 +2128,16 @@ export const Chat: React.FC<ChatProps> = ({
         onUnavailable: () => {
           if (callCtrlRef.current === ctrl) endCallUnavailable();
         },
-        onLost: (video) => {
+        onLost: (video, why) => {
           if (callCtrlRef.current !== ctrl) return;
-          const lost = { roomId, video, left: false };
+          const lost = { roomId, video, why, left: false };
           setLostCall(lost);
           // The old seat is given back first: a late leave would take the new one.
-          void handleLeaveCall(roomId).then(() => setLostCall((c) => (c === lost ? { ...lost, left: true } : c)));
+          void handleLeaveCall(roomId, true).then(() => setLostCall((c) => (c === lost ? { ...lost, left: true } : c)));
         },
         onKeyFailure: (restart, message) => {
           if (callCtrlRef.current !== ctrl) return;
-          void handleLeaveCall().then(() => {
+          void handleLeaveCall(roomId, restart).then(() => {
             if (restart) void joinCallRef.current(roomId, withVideo);
             else setBannerError(message);
           });
@@ -3174,6 +3180,17 @@ export const Chat: React.FC<ChatProps> = ({
           currentUserId={currentUser?.id ?? ''}
           onClose={() => setModal('none')}
           onSelectUser={handleStartDM}
+        />
+      )}
+
+      {firstCall && (
+        <FirstCallModal
+          onClose={() => setFirstCall(null)}
+          onJoin={() => {
+            if (currentUserRef.current) rememberAddressTold(currentUserRef.current.id);
+            setFirstCall(null);
+            void handleJoinCall(firstCall.roomId, firstCall.withVideo);
+          }}
         />
       )}
 

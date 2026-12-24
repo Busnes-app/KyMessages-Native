@@ -2552,7 +2552,7 @@ func (c *Client) readLoop(ctx context.Context) {
 				RoomID:        frame.RoomID,
 				Data:          MustMarshalData(TypingPayload{UserID: c.userID, Active: frame.Active}),
 			})
-		case ClientFrameCallSignal, ClientFrameCallMedia, ClientFrameCallMigrated, ClientFrameCallICEFailed:
+		case ClientFrameCallSignal, ClientFrameCallMedia, ClientFrameCallMigrated, ClientFrameCallICEFailed, ClientFrameCallLinkFailed:
 			if frame.RoomID == "" || !c.hasRoom(frame.RoomID) {
 				continue
 			}

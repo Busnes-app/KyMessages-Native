@@ -200,6 +200,10 @@ type RTCConfig struct {
 	LiveKitAPIKey    string   `json:"-"`
 	LiveKitAPISecret string   `json:"-"`
 	STUNURLs         []string `json:"stun_urls"`
+	// DirectMaxVideo and DirectMaxVoice are how many people a hosted (multi mode) call that runs
+	// directly between them takes: with anyone's camera or screen on, and with voice only.
+	DirectMaxVideo int `json:"direct_max_video"`
+	DirectMaxVoice int `json:"direct_max_voice"`
 }
 
 // LiveKitEnabled reports whether LiveKit SFU credentials and endpoint are configured.
@@ -792,12 +796,34 @@ func rtcFromEnv(multi bool) (RTCConfig, error) {
 		}
 	}
 
+	maxVideo, err := directCallLimit("KY_CALL_DIRECT_MAX_VIDEO", "4")
+	if err != nil {
+		return RTCConfig{}, err
+	}
+	maxVoice, err := directCallLimit("KY_CALL_DIRECT_MAX_VOICE", "6")
+	if err != nil {
+		return RTCConfig{}, err
+	}
+	if maxVoice < maxVideo {
+		return RTCConfig{}, errors.New("KY_CALL_DIRECT_MAX_VOICE must not be below KY_CALL_DIRECT_MAX_VIDEO")
+	}
+
 	return RTCConfig{
+		DirectMaxVideo:   maxVideo,
+		DirectMaxVoice:   maxVoice,
 		LiveKitURL:       lkURL,
 		LiveKitAPIKey:    apiKey,
 		LiveKitAPISecret: apiSecret,
 		STUNURLs:         stunURLs,
 	}, nil
+}
+
+func directCallLimit(name, unset string) (int, error) {
+	n, err := strconv.Atoi(getEnv(name, unset))
+	if err != nil || n < 2 {
+		return 0, fmt.Errorf("%s must be a whole number of at least 2", name)
+	}
+	return n, nil
 }
 
 // rejectLegacyEnvironment refuses the pre-rename KY_KYSIGNON_* names: ignoring a set one

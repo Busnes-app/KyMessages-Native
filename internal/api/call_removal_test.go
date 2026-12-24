@@ -58,7 +58,7 @@ func TestRoomMemberRemovalRetiresSFUCall(t *testing.T) {
 		var resp struct {
 			LiveKitToken string `json:"livekit_token"`
 		}
-		rec := doBearerJSON(t, srv, http.MethodPost, room+"/calls/join", aliceTok, map[string]any{"audio": true, "protect_ip": true}, nil)
+		rec := doBearerJSON(t, srv, http.MethodPost, room+"/calls/join", aliceTok, map[string]any{"direct_rules": 1, "audio": true, "protect_ip": true}, nil)
 		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &resp) != nil || resp.LiveKitToken == "" {
 			t.Fatalf("alice join = %d (%s)", rec.Code, rec.Body)
 		}
@@ -66,7 +66,7 @@ func TestRoomMemberRemovalRetiresSFUCall(t *testing.T) {
 		return r
 	}
 	for _, tok := range []string{aliceTok, bobTok, carolTok} {
-		if rec := doBearerJSON(t, srv, http.MethodPost, room+"/calls/join", tok, map[string]any{"audio": true, "protect_ip": true}, nil); rec.Code != http.StatusOK {
+		if rec := doBearerJSON(t, srv, http.MethodPost, room+"/calls/join", tok, map[string]any{"direct_rules": 1, "audio": true, "protect_ip": true}, nil); rec.Code != http.StatusOK {
 			t.Fatalf("join = %d (%s)", rec.Code, rec.Body)
 		}
 	}
@@ -147,14 +147,14 @@ func TestRoomSelfLeaveWithBotsKeepsSFUCall(t *testing.T) {
 		var resp struct {
 			LiveKitToken string `json:"livekit_token"`
 		}
-		rec := doBearerJSON(t, srv, http.MethodPost, room+"/calls/join", tok, map[string]any{"audio": true, "protect_ip": true}, nil)
+		rec := doBearerJSON(t, srv, http.MethodPost, room+"/calls/join", tok, map[string]any{"direct_rules": 1, "audio": true, "protect_ip": true}, nil)
 		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &resp) != nil || resp.LiveKitToken == "" {
 			t.Fatalf("%s join = %d (%s)", who, rec.Code, rec.Body)
 		}
 		r, _ := decodeLiveKitTokenRoom(t, resp.LiveKitToken)
 		return r
 	}
-	if rec := doBearerJSON(t, srv, http.MethodPost, room+"/calls/join", botTok, map[string]any{"audio": true}, nil); rec.Code != http.StatusForbidden {
+	if rec := doBearerJSON(t, srv, http.MethodPost, room+"/calls/join", botTok, map[string]any{"direct_rules": 1, "audio": true}, nil); rec.Code != http.StatusForbidden {
 		t.Fatalf("test setup: bot join = %d (%s), want 403", rec.Code, rec.Body)
 	}
 	join(carolTok, "carol")

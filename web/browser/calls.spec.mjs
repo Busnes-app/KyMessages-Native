@@ -48,6 +48,10 @@ async function person(browserType, browserName, username) {
   if (process.env.KY_DEBUG_CALL) page.on('console', (m) => console.log(`[${username}] ${m.type()} ${m.text()}`.slice(0, 400)));
   await login(page, username);
   await ensureEncryption(page);
+  await page.evaluate(async () => { // the note before a first call was read
+    const { user } = await (await fetch('/api/auth/me')).json();
+    localStorage.setItem(`kymessages-call-address-told:${user.id}`, '1');
+  });
   return { browser, context, page };
 }
 
@@ -108,11 +112,26 @@ const videoPackets = (page, selector) => page.locator(selector).evaluateAll(asyn
   return packets;
 });
 
-async function call(browserType, browserName, dropKeys, join = 'video', paint = false) {
+async function call(browserType, browserName, dropKeys, join = 'video', paint = false, blocked = false) {
   const a = await person(browserType, browserName, 'admin');
   const b = await person(browserType, browserName, 'callee');
   try {
     if (paint) await paintCamera(a.context);
+    if (blocked) {
+      // A network that lets no direct link through, and a server that cannot take over.
+      await a.context.addInitScript(() => {
+        window.RTCPeerConnection = class extends RTCPeerConnection {
+          constructor(config) { super({ ...config, iceTransportPolicy: 'relay' }); }
+          addIceCandidate() { return Promise.resolve(); }
+        };
+      });
+      for (const context of [a.context, b.context]) {
+        await context.addInitScript(() => {
+          const send = WebSocket.prototype.send;
+          WebSocket.prototype.send = function (data) { if (typeof data !== 'string' || !data.includes('"call.ice_failed"')) send.call(this, data); };
+        });
+      }
+    }
     if (dropKeys) {
       for (const context of [a.context, b.context]) {
         await context.addInitScript(() => {
@@ -148,7 +167,7 @@ async function call(browserType, browserName, dropKeys, join = 'video', paint = 
     const users = await (await a.page.request.get('/api/v1/users')).json();
     const callee = (users.users ?? users).find((u) => u.username === 'callee');
     const csrf = (await a.context.cookies()).find((c) => c.name === 'ky_csrf')?.value;
-    const name = `E6 call ${test.info().project.name} ${dropKeys ? 'withheld' : 'keyed'} ${join} ${test.info().repeatEachIndex}`;
+    const name = `E6 call ${test.info().project.name} ${dropKeys ? 'withheld' : blocked ? 'blocked' : 'keyed'} ${join} ${test.info().repeatEachIndex}`;
     const created = await a.page.request.post('/api/v1/rooms', { headers: { 'X-CSRF-Token': csrf }, data: { kind: 'channel', name, member_ids: [callee.id] } });
     expect(created.ok(), await created.text()).toBe(true);
 
@@ -193,6 +212,21 @@ test.describe('end-to-end encrypted calls', () => {
       // A shared screen adds a transceiver the callee only meets in a renegotiation offer.
       await a.page.getByRole('button', { name: 'Share', exact: true }).click();
       await expect.poll(() => screenDecodes(b.page), { timeout: 30_000 }).toBe(true);
+    } finally {
+      await a.browser.close();
+      await b.browser.close();
+    }
+  });
+
+  test('a call that cannot connect ends on both sides and says why', async ({ playwright, browserName }) => {
+    const { a, b } = await call(playwright[browserName], browserName, false, 'audio', false, true);
+    try {
+      await expect(b.page.getByText('Connecting…')).toBeVisible();
+      for (const p of [a.page, b.page]) {
+        await expect(p.getByRole('alert').filter({ hasText: 'The call could not connect.' })).toBeVisible({ timeout: 40_000 });
+        await expect(p.getByRole('button', { name: 'Join again' })).toBeEnabled({ timeout: 15_000 });
+        await expect(p.locator('.ky-call-encryption')).toHaveCount(0);
+      }
     } finally {
       await a.browser.close();
       await b.browser.close();
@@ -285,6 +319,76 @@ test.describe('end-to-end encrypted calls', () => {
     }
   });
 
+  // A camera a direct call has no room for: it starts only once everyone's call runs over the call
+  // server, and not at all when that cannot be reached. The limit is the hosted server's; here the
+  // page is told one of two people.
+  for (const reachable of [true, false]) {
+    test(`a camera that needs the call server ${reachable ? 'starts after the move' : 'stays off when the move fails'}`, async ({ playwright, browserName }) => {
+      const sfu = process.env.KY_BROWSER_LIVEKIT_URL;
+      if (!sfu && process.env.CI) throw new Error('CI runs this with a LiveKit server (KY_BROWSER_LIVEKIT_URL)');
+      test.skip(!sfu, 'set KY_BROWSER_LIVEKIT_URL to a livekit-server with the fixture key (server.mjs)');
+      test.setTimeout(300_000); // three browsers
+      const people = [];
+      try {
+        for (const name of ['admin', 'callee', 'third']) {
+          const p = await person(playwright[browserName], browserName, name);
+          people.push(p);
+          await p.context.addInitScript(() => {
+            window.directLinks = [];
+            window.RTCPeerConnection = class extends RTCPeerConnection {
+              constructor(...args) {
+                super(...args);
+                window.directLinks.push(this);
+              }
+            };
+            // Where the direct links stood whenever the camera was asked for.
+            window.cameraAsked = [];
+            const real = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+            navigator.mediaDevices.getUserMedia = (c) => {
+              if (c?.video) window.cameraAsked.push(window.directLinks.slice(0, 2).map((l) => l.connectionState));
+              return real(c);
+            };
+          });
+          if (!reachable) await p.context.routeWebSocket((url) => url.origin === new URL(sfu).origin, (ws) => ws.close());
+          await p.context.route('**/calls/join', async (route) => {
+            const response = await route.fetch();
+            await route.fulfill({ response, json: { ...(await response.json()), direct_max_video: 2 } });
+          });
+        }
+        const [a, b] = people;
+        const users = await (await a.page.request.get('/api/v1/users')).json();
+        const id = (name) => (users.users ?? users).find((u) => u.username === name).id;
+        const csrf = (await a.context.cookies()).find((k) => k.name === 'ky_csrf')?.value;
+        const name = `E6 camera ${test.info().project.name} ${reachable} ${test.info().repeatEachIndex}`;
+        const created = await a.page.request.post('/api/v1/rooms', { headers: { 'X-CSRF-Token': csrf }, data: { kind: 'channel', name, member_ids: [id('callee'), id('third')] } });
+        expect(created.ok(), await created.text()).toBe(true);
+        for (const [i, { page }] of people.entries()) {
+          await page.reload();
+          await openRoom(page, name);
+          await expect(page.getByTitle('Connection: Live')).toBeVisible();
+          await page.getByRole('button', { name: i ? /^Join audio call/ : 'Audio call', exact: !i }).click();
+          await expect(page.locator('.ky-call-encryption')).toHaveText('End-to-end encrypted', { timeout: 15_000 });
+        }
+        const links = () => a.page.evaluate(() => window.directLinks.slice(0, 2).map((l) => l.connectionState));
+        await expect.poll(links, { timeout: 30_000 }).toEqual(['connected', 'connected']);
+        const camera = a.page.getByRole('toolbar', { name: 'Call controls' }).getByRole('button', { name: /camera/i });
+        await camera.click();
+        if (reachable) {
+          await expect.poll(() => remoteVideoDecodes(b.page), { timeout: 30_000 }).toBe(true);
+          await expect(a.page.locator('.ky-call-mode-badge')).toContainText('Relayed');
+          expect(await a.page.evaluate(() => window.cameraAsked)).toEqual([['closed', 'closed']]);
+        } else {
+          await expect(a.page.getByRole('status').filter({ hasText: /handoff failed|could not move/ })).toBeVisible({ timeout: 40_000 });
+          expect(await a.page.evaluate(() => window.cameraAsked)).toEqual([]);
+          expect(await remoteVideoDecodes(b.page)).toBe(false);
+          expect(await links()).toEqual(['connected', 'connected']); // the call goes on
+        }
+      } finally {
+        for (const p of people) await p.browser.close();
+      }
+    });
+  }
+
   test('without the Olm call keys no video decodes', async ({ playwright, browserName }) => {
     const { a, b } = await call(playwright[browserName], browserName, true);
     try {
@@ -351,7 +455,8 @@ test.describe('end-to-end encrypted calls', () => {
                   probe.videos.set(id, { t: v.currentTime, at: now });
                   continue;
                 }
-                if (v.currentTime > was.t) Object.assign(was, { t: v.currentTime, at: now });
+                // A new tile's clock can start high and jump back: any change is a new frame.
+                if (v.currentTime !== was.t) Object.assign(was, { t: v.currentTime, at: now });
                 probe.longest = Math.max(probe.longest, now - was.at);
               }
               for (const id of [...probe.videos.keys()]) if (!seen.has(id)) probe.videos.delete(id);

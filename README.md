@@ -123,6 +123,7 @@ Key environment variables (see `internal/config/config.go` and `docker-compose.y
 | `KY_FCM_SERVICE_ACCOUNT_FILE` | Hosted cell only: Google service-account key file (≤ 16 KiB, mode `0400` or `0440`) for direct FCM Android wakes; a bad file stops startup |
 | `PUSH_RELAY_URL` | Reserved; there is no relay client. Refused together with `KY_FCM_SERVICE_ACCOUNT_FILE`, and by the hosted build whenever set |
 | `KY_STUN_URLS` | Comma-separated `stun:`/`stuns:` URIs for WebRTC calls. Default: Google's public server (`stun:stun.l.google.com:19302`); `none` asks no STUN server. In multi-tenant mode the default is `none` |
+| `KY_CALL_DIRECT_MAX_VIDEO`, `KY_CALL_DIRECT_MAX_VOICE` | Multi-tenant mode only: how many people a call without a call server takes when anyone has a camera or shared screen on (default `4`), and with voice only (default `6`, not below the video limit) |
 | `KY_LIVEKIT_URL`, `KY_LIVEKIT_API_KEY`, `KY_LIVEKIT_API_SECRET` | Optional LiveKit SFU origin and credentials (`*_FILE` variants supported). The secret needs at least 32 bytes after trimming whitespace |
 | `KY_KYCALENDAR_URL`, `KY_KYCALENDAR_SECRET_FILE` | Explicit KyCalendar pair (both or neither; default: KyIdentity's suite directory). Signs meeting sync (`/api/meetings/{id}`) and calendar chat/status |
 | `KY_AUDIT_RETENTION_DAYS` | Days to keep audit records; `0` keeps them for good. Default: `0`, in multi-tenant mode `365` |
@@ -149,6 +150,8 @@ at once and exits with an error, so run it under a restart policy (Compose uses
 
 Replace supplied signing secrets shorter than 32 bytes before upgrading. Generate a separate random value for each secret with `openssl rand -hex 32`. Keep `KY_SESSION_SECRET` identical across replicas. After rotation, refresh any sign-in or guest proof-of-work challenge already in progress. For LiveKit, update the matching secret on the SFU and in KyMessages, including the secret file if used.
 
+**Multi-tenant, through migration 90:** stop every old instance before the first new one starts. Only the new version limits direct calls and asks an app whether it knows their rules. Pages opened before the upgrade must be reloaded before the next call.
+
 **Going back to a version that signs people out when KyMessages is turned off in KyIdentity:** such a version takes a paused person for a disabled one and ends their sessions. First turn KyMessages on again for everyone, then check that nobody is still paused. This must return 0:
 
 ```sql
@@ -164,6 +167,7 @@ The `kymessages` binary accepts:
 - `kymessages apply-setup --file <path> [--check] [--restart] [--capabilities]` — container-local installer setup boundary ([docs/INSTALLER_SETUP.md](docs/INSTALLER_SETUP.md))
 - `kymessages deposit` / `export-capsule` / `backup-drill` — seal and test SQLite server capsules
 - `kymessages restore` / `restore-attachments` / `invalidate-grants` / `resume-storage-reports` — offline disaster recovery ([docs/RESTORE.md](docs/RESTORE.md))
+- `kymessages blocked-calls [-days <n>]` — per day, how many direct calls and pairs of people could not connect (no names are stored); a call server is the remedy
 - `kymessages forget-call-server -url <URL> | -unrecorded [-earlier-servers-shut-down] [-confirm]` — drop queued call rooms no running LiveKit server can confirm ([docs/Reverse_Proxy_Networking.md](docs/Reverse_Proxy_Networking.md))
 - `kymessages version` — print the server version
 

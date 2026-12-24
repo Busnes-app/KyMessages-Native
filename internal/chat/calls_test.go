@@ -236,4 +236,18 @@ func TestCallSignalRelayedOnlyToPeerInSameCall(t *testing.T) {
 	if found == nil || found.FromPeerID != r1.PeerID || found.ToPeerID != r2.PeerID || found.Kind != "offer" {
 		t.Fatalf("expected relayed offer from %s to %s, got %+v", r1.PeerID, r2.PeerID, found)
 	}
+	relaysKinds(t, mgr, bus, "u1", ClientFrame{RoomID: room.ID, ToPeerID: r2.PeerID})
+}
+
+// relaysKinds checks which kinds of signals reach the other side of a direct link.
+func relaysKinds(t *testing.T, m *CallManager, bus *captureBus, from string, frame ClientFrame) {
+	t.Helper()
+	for kind, want := range map[string]int{"offer": 1, "answer": 1, "ice": 1, "e2ee_key": 1, "link_failed": 1, "asking": 1, "other": 0, "": 0} {
+		before := len(bus.snapshot())
+		frame.Type, frame.Kind, frame.Data = ClientFrameCallSignal, kind, json.RawMessage(`{}`)
+		m.HandleClientFrame(context.Background(), from, false, frame)
+		if got := len(bus.snapshot()) - before; got != want {
+			t.Errorf("signal %q: %d events, want %d", kind, got, want)
+		}
+	}
 }

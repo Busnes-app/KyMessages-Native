@@ -223,6 +223,9 @@ export interface CallJoinResponse {
   livekit_token?: string;
   livekit_room?: string;
   peers: CallPeer[];
+  sfu_available?: boolean;
+  /** Hosted: how many people a direct call takes once anyone has a camera or screen on. */
+  direct_max_video?: number;
 }
 
 export interface CallMigratePayload {
@@ -244,7 +247,8 @@ export interface CallSignalData {
   to: string;
   from_peer_id?: string;
   to_peer_id?: string;
-  kind: 'offer' | 'answer' | 'ice' | 'e2ee_key';
+  /** link_failed: the sender's side of the direct link to us failed. */
+  kind: 'offer' | 'answer' | 'ice' | 'e2ee_key' | 'link_failed' | 'asking';
   payload: unknown;
 }
 
@@ -578,6 +582,8 @@ export function parseCallJoinResponse(v: unknown): CallJoinResponse {
     livekit_token: opt(o.livekit_token, (s) => str(s, 4096)),
     livekit_room: opt(o.livekit_room, (s) => str(s, 256)),
     peers: opt(o.peers, (list) => arr(list).map(parseCallPeer)) ?? [],
+    sfu_available: opt(o.sfu_available, bool),
+    direct_max_video: opt(o.direct_max_video, count),
   };
 }
 
@@ -837,7 +843,7 @@ export function parseWsEvent(raw: unknown): WsServerEvent | null {
       case 'call.signal': {
         if (data === undefined || data === null) return null;
         const d = obj(data);
-        const sigKind = oneOf(d.kind, ['offer', 'answer', 'ice', 'e2ee_key'] as const);
+        const sigKind = oneOf(d.kind, ['offer', 'answer', 'ice', 'e2ee_key', 'link_failed', 'asking'] as const);
         const fromPeer = str(d.from_peer_id ?? d.from, 128);
         const toPeer = str(d.to_peer_id ?? d.to, 128);
         return {

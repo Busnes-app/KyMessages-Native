@@ -259,10 +259,10 @@ func TestMeetingGuestSwitchToggleOnAndOffKillsOldLinksSingleTenant(t *testing.T)
 	}
 
 	// Host and admitted guest both join the call; guest holds an open WebSocket.
-	if rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+putResp.RoomID+"/calls/join", hostTok, map[string]any{"audio": true}, nil); rec.Code != http.StatusOK {
+	if rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+putResp.RoomID+"/calls/join", hostTok, map[string]any{"direct_rules": 1, "audio": true}, nil); rec.Code != http.StatusOK {
 		t.Fatalf("host call join = %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := goldenWithCookie(srv, http.MethodPost, "/api/meet/"+calTok+"/call/join", guestCookie, `{"audio":true}`); rec.Code != http.StatusOK {
+	if rec := goldenWithCookie(srv, http.MethodPost, "/api/meet/"+calTok+"/call/join", guestCookie, `{"direct_rules":1,"audio":true}`); rec.Code != http.StatusOK {
 		t.Fatalf("guest call join = %d %s", rec.Code, rec.Body.String())
 	}
 	wsCtx, wsCancel := context.WithTimeout(ctx, 5*time.Second)
@@ -617,10 +617,10 @@ func TestMeetingGuestSwitchDisableRetriesFailedLiveKitEviction(t *testing.T) {
 		}
 
 		// Host and guest join the SFU call.
-		if rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+putResp.RoomID+"/calls/join", hostTok, map[string]any{"audio": true}, nil); rec.Code != http.StatusOK {
+		if rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+putResp.RoomID+"/calls/join", hostTok, map[string]any{"direct_rules": 1, "audio": true}, nil); rec.Code != http.StatusOK {
 			t.Fatalf("host join = %d %s", rec.Code, rec.Body.String())
 		}
-		guestJoinRec := goldenWithCookie(srv, http.MethodPost, "/api/meet/"+calTok+"/call/join", guestCookie, `{"audio":true}`)
+		guestJoinRec := goldenWithCookie(srv, http.MethodPost, "/api/meet/"+calTok+"/call/join", guestCookie, `{"direct_rules":1,"audio":true}`)
 		if guestJoinRec.Code != http.StatusOK {
 			t.Fatalf("guest join = %d %s", guestJoinRec.Code, guestJoinRec.Body.String())
 		}
@@ -758,11 +758,11 @@ func TestMeetingGuestSwitchDisableRetriesFailedLiveKitEviction(t *testing.T) {
 		if rec := doBearerJSON(t, a, http.MethodPost, "/api/v1/rooms/"+ma.roomID+"/lobby/"+gidA+"/admit", tokA, nil, nil); rec.Code != http.StatusOK {
 			t.Fatalf("admit org A guest = %d %s", rec.Code, rec.Body.String())
 		}
-		if rec := doBearerJSON(t, a, http.MethodPost, "/api/v1/rooms/"+ma.roomID+"/calls/join", tokA, map[string]any{"audio": true}, nil); rec.Code != http.StatusOK {
+		if rec := doBearerJSON(t, a, http.MethodPost, "/api/v1/rooms/"+ma.roomID+"/calls/join", tokA, map[string]any{"direct_rules": 1, "audio": true}, nil); rec.Code != http.StatusOK {
 			t.Fatalf("host join = %d %s", rec.Code, rec.Body.String())
 		}
 		guestCookie := &http.Cookie{Name: "ky_guest_session", Value: secretA}
-		guestJoinRec := goldenWithCookie(a, http.MethodPost, "/api/v1/rooms/"+ma.roomID+"/calls/guest/"+ma.token+"/join", guestCookie, `{"audio":true}`)
+		guestJoinRec := goldenWithCookie(a, http.MethodPost, "/api/v1/rooms/"+ma.roomID+"/calls/guest/"+ma.token+"/join", guestCookie, `{"direct_rules":1,"audio":true}`)
 		if guestJoinRec.Code != http.StatusOK {
 			t.Fatalf("guest join = %d %s", guestJoinRec.Code, guestJoinRec.Body.String())
 		}
@@ -961,10 +961,10 @@ func TestMeetingGuestSwitchRejectsCachedSFUToken(t *testing.T) {
 	}
 
 	// Host and guest join the SFU call.
-	if rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+putResp.RoomID+"/calls/join", hostTok, map[string]any{"audio": true}, nil); rec.Code != http.StatusOK {
+	if rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+putResp.RoomID+"/calls/join", hostTok, map[string]any{"direct_rules": 1, "audio": true}, nil); rec.Code != http.StatusOK {
 		t.Fatalf("host join = %d %s", rec.Code, rec.Body.String())
 	}
-	guestJoinRec := goldenWithCookie(srv, http.MethodPost, "/api/meet/"+calTok+"/call/join", guestCookie, `{"audio":true}`)
+	guestJoinRec := goldenWithCookie(srv, http.MethodPost, "/api/meet/"+calTok+"/call/join", guestCookie, `{"direct_rules":1,"audio":true}`)
 	if guestJoinRec.Code != http.StatusOK {
 		t.Fatalf("guest join = %d %s", guestJoinRec.Code, guestJoinRec.Body.String())
 	}
@@ -1130,7 +1130,7 @@ func TestMeetingGuestSwitchDisableProtectsMembersAndRetriesReplacementSetup(t *t
 		}
 
 		// Only the host joins the SFU call (protect_ip=true forces SFU without any guest).
-		joinRec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+putResp.RoomID+"/calls/join", hostTok, map[string]any{"audio": true, "protect_ip": true}, nil)
+		joinRec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+putResp.RoomID+"/calls/join", hostTok, map[string]any{"direct_rules": 1, "audio": true, "protect_ip": true}, nil)
 		if joinRec.Code != http.StatusOK {
 			t.Fatalf("host join = %d %s", joinRec.Code, joinRec.Body.String())
 		}
@@ -1298,11 +1298,11 @@ func TestMeetingGuestSwitchDisableProtectsMembersAndRetriesReplacementSetup(t *t
 		if rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+putResp.RoomID+"/lobby/"+knocked.GuestID+"/admit", hostTok, nil, nil); rec.Code != http.StatusOK {
 			t.Fatalf("admit = %d %s", rec.Code, rec.Body.String())
 		}
-		hostJoinRec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+putResp.RoomID+"/calls/join", hostTok, map[string]any{"audio": true, "protect_ip": true}, nil)
+		hostJoinRec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+putResp.RoomID+"/calls/join", hostTok, map[string]any{"direct_rules": 1, "audio": true, "protect_ip": true}, nil)
 		if hostJoinRec.Code != http.StatusOK {
 			t.Fatalf("host join = %d %s", hostJoinRec.Code, hostJoinRec.Body.String())
 		}
-		guestJoinRec := goldenWithCookie(srv, http.MethodPost, "/api/meet/"+calTok+"/call/join", guestCookie, `{"audio":true}`)
+		guestJoinRec := goldenWithCookie(srv, http.MethodPost, "/api/meet/"+calTok+"/call/join", guestCookie, `{"direct_rules":1,"audio":true}`)
 		if guestJoinRec.Code != http.StatusOK {
 			t.Fatalf("guest join = %d %s", guestJoinRec.Code, guestJoinRec.Body.String())
 		}
@@ -1437,7 +1437,7 @@ func TestMeetingGuestSwitchDisableProtectsMembersAndRetriesReplacementSetup(t *t
 		}
 		ma := putMeeting(t, a, "hosted-unused-1", replicaOrgA, hostA.SSOSubject)
 		// Only the member joins the hosted SFU call; the guest link is unused.
-		if rec := doBearerJSON(t, a, http.MethodPost, "/api/v1/rooms/"+ma.roomID+"/calls/join", tokA, map[string]any{"audio": true, "protect_ip": true}, nil); rec.Code != http.StatusOK {
+		if rec := doBearerJSON(t, a, http.MethodPost, "/api/v1/rooms/"+ma.roomID+"/calls/join", tokA, map[string]any{"direct_rules": 1, "audio": true, "protect_ip": true}, nil); rec.Code != http.StatusOK {
 			t.Fatalf("host join = %d %s", rec.Code, rec.Body.String())
 		}
 		if rec := setMeetingGuestsSFUPolicy(t, b, staffTok, replicaOrgA, true, false); rec.Code != http.StatusOK {
@@ -1577,10 +1577,10 @@ func TestMeetingGuestSwitchConcurrentDisableBlocksReenable(t *testing.T) {
 		if rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+putResp.RoomID+"/lobby/"+knocked.GuestID+"/admit", hostTok, nil, nil); rec.Code != http.StatusOK {
 			t.Fatalf("admit = %d %s", rec.Code, rec.Body.String())
 		}
-		if rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+putResp.RoomID+"/calls/join", hostTok, map[string]any{"audio": true}, nil); rec.Code != http.StatusOK {
+		if rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+putResp.RoomID+"/calls/join", hostTok, map[string]any{"direct_rules": 1, "audio": true}, nil); rec.Code != http.StatusOK {
 			t.Fatalf("host join = %d %s", rec.Code, rec.Body.String())
 		}
-		guestJoinRec := goldenWithCookie(srv, http.MethodPost, "/api/meet/"+calTok+"/call/join", guestCookie, `{"audio":true}`)
+		guestJoinRec := goldenWithCookie(srv, http.MethodPost, "/api/meet/"+calTok+"/call/join", guestCookie, `{"direct_rules":1,"audio":true}`)
 		if guestJoinRec.Code != http.StatusOK {
 			t.Fatalf("guest join = %d %s", guestJoinRec.Code, guestJoinRec.Body.String())
 		}
@@ -1701,11 +1701,11 @@ func TestMeetingGuestSwitchConcurrentDisableBlocksReenable(t *testing.T) {
 		if rec := doBearerJSON(t, a, http.MethodPost, "/api/v1/rooms/"+ma.roomID+"/lobby/"+gidA+"/admit", tokA, nil, nil); rec.Code != http.StatusOK {
 			t.Fatalf("admit org A guest = %d %s", rec.Code, rec.Body.String())
 		}
-		if rec := doBearerJSON(t, a, http.MethodPost, "/api/v1/rooms/"+ma.roomID+"/calls/join", tokA, map[string]any{"audio": true}, nil); rec.Code != http.StatusOK {
+		if rec := doBearerJSON(t, a, http.MethodPost, "/api/v1/rooms/"+ma.roomID+"/calls/join", tokA, map[string]any{"direct_rules": 1, "audio": true}, nil); rec.Code != http.StatusOK {
 			t.Fatalf("host join = %d %s", rec.Code, rec.Body.String())
 		}
 		guestCookie := &http.Cookie{Name: "ky_guest_session", Value: secretA}
-		if rec := goldenWithCookie(a, http.MethodPost, "/api/v1/rooms/"+ma.roomID+"/calls/guest/"+ma.token+"/join", guestCookie, `{"audio":true}`); rec.Code != http.StatusOK {
+		if rec := goldenWithCookie(a, http.MethodPost, "/api/v1/rooms/"+ma.roomID+"/calls/guest/"+ma.token+"/join", guestCookie, `{"direct_rules":1,"audio":true}`); rec.Code != http.StatusOK {
 			t.Fatalf("guest join = %d %s", rec.Code, rec.Body.String())
 		}
 

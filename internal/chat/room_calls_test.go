@@ -204,6 +204,8 @@ func TestRoomOwnerConcurrentJoinsAndSessionConfinement(t *testing.T) {
 	if len(events) != before+1 || events[len(events)-1].UserID != requests[1].UserID || events[len(events)-1].SessionHash != requests[1].SessionHash {
 		t.Fatalf("signal recipient fence missing: %+v", events)
 	}
+	relaysKinds(t, m, bus, requests[0].UserID, frame)
+	events = bus.snapshot()
 	if err := st.Sessions().DeleteSession(ctx, requests[0].SessionHash); err != nil {
 		t.Fatal(err)
 	}
@@ -838,6 +840,7 @@ func TestHostedCallP2PBudget(t *testing.T) {
 		}
 		m := NewCallManager(st.Chat(), NewHub(&captureBus{}), fakeLiveKitClient(t), nil)
 		m.EnableRoomRouting()
+		m.SetDirectLimits(2, 4)
 		m.SetStepDownDelay(time.Hour)
 		t.Cleanup(func() {
 			m.mu.Lock()

@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { CallStage } from './CallStage';
 import { parseWsEvent } from '../../chat/types';
 import { GuestMeeting } from '../../pages/GuestMeeting';
-import type { HybridCallSnapshot } from '../../rtc/hybridCall';
+import { ADDRESS_NOTE, type HybridCallSnapshot } from '../../rtc/hybridCall';
 
 afterEach(() => {
   cleanup();
@@ -169,7 +169,29 @@ describe('CallStage', () => {
     ],
   };
 
+  it('says for as long as nobody else is in the call that the person is alone', () => {
+    const props = { sfuAvailable: false, onToggleAudio: vi.fn(), onToggleVideo: vi.fn(), onToggleScreenShare: vi.fn(), onLeave: vi.fn() };
+    const text = 'You are alone in the call, waiting for others.';
+    const { rerender } = render(<CallStage snapshot={{ ...baseSnapshot, tiles: baseSnapshot.tiles.slice(0, 1) }} {...props} />);
+    expect(screen.getByText(text).getAttribute('role')).toBe('status');
+    rerender(<CallStage snapshot={baseSnapshot} {...props} />);
+    expect(screen.queryByText(text)).toBeNull();
+  });
+
   // KM-1: the user chooses, per call, to go on without end-to-end encryption, or leaves.
+  it('says who is still connecting and who is not connected', () => {
+    const props = { sfuAvailable: false, onToggleAudio: vi.fn(), onToggleVideo: vi.fn(), onToggleScreenShare: vi.fn(), onLeave: vi.fn() };
+    const other = baseSnapshot.tiles.find((t) => !t.isLocal)!;
+    const withLink = (link?: 'connecting' | 'failed') => ({ ...baseSnapshot, tiles: baseSnapshot.tiles.map((t) => (t === other ? { ...t, ...(link ? { link } : {}) } : t)) });
+    const { rerender } = render(<CallStage snapshot={withLink()} {...props} />);
+    expect(screen.queryByText(/onnecting…|Not connected|not connected/)).toBeNull();
+    rerender(<CallStage snapshot={withLink('connecting')} {...props} />);
+    expect(screen.getByText('Connecting…')).toBeTruthy();
+    rerender(<CallStage snapshot={withLink('failed')} {...props} />);
+    expect(screen.getByText('Not connected')).toBeTruthy();
+    expect(screen.getByText(`You are not connected with ${other.displayName}: the direct link between you does not work.`)).toBeTruthy();
+  });
+
   it('asks before a call goes on without end-to-end encryption, naming the guests', () => {
     const onAllow = vi.fn();
     const onLeave = vi.fn();
@@ -185,6 +207,7 @@ describe('CallStage', () => {
     );
     const dialog = screen.getByRole('alertdialog', { name: 'Continue without end-to-end encryption?' });
     expect(dialog.textContent).toContain('Client Bob joined as a guest');
+    expect(dialog.textContent).toContain(ADDRESS_NOTE.guests);
     expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Leave call' }));
     fireEvent.click(screen.getByRole('button', { name: 'Leave call' }));
     expect(onLeave).toHaveBeenCalledTimes(1);
@@ -196,6 +219,7 @@ describe('CallStage', () => {
       <CallStage snapshot={{ ...baseSnapshot, consent: 'relay' }} sfuAvailable={false} onToggleAudio={vi.fn()} onToggleVideo={vi.fn()}
         onToggleScreenShare={vi.fn()} onLeave={onLeave} onAllowWithoutE2EE={onAllow} />,
     );
+    expect(screen.getByRole('alertdialog').textContent).toContain(ADDRESS_NOTE.guests); // a relay that fails falls back to direct links
     expect(screen.getByRole('alertdialog').textContent).toContain('Client Bob joined as a guest. Guests cannot be end-to-end encrypted yet, so on the relay server everyone');
   });
 

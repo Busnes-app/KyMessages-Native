@@ -2583,6 +2583,13 @@
   min-width: 0;
 }
 
+.ky-guest-address-note {
+  flex: 1 1 20rem;
+  margin: 0;
+  color: var(--ink);
+  font-size: 0.82rem;
+}
+
 .ky-guest-header-title h1 {
   font-size: 1rem;
   font-weight: 700;

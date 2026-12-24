@@ -427,6 +427,7 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		s.accountAttempts.shared = st
 		lobbyMgr.UseShared(st.GuestSessions())
 		callMgr.EnableRoomRouting()
+		callMgr.SetDirectLimits(cfg.RTC.DirectMaxVideo, cfg.RTC.DirectMaxVoice)
 		chatHub.EnableRoomCalls(callMgr.HandleRoomDisconnect)
 		// A stale organization directory ends every call on its next reconciliation.
 		callMgr.SetUnavailableCheck(s.tenancyStale)

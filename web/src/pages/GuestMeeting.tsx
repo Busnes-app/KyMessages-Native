@@ -24,7 +24,7 @@ import {
 import { holdPage, releasePage } from '../chat/leaveGuard';
 import { formatTime } from '../chat/state';
 import type { ChatMessage, GuestMeetInfo, WsServerEvent, WsStatus } from '../chat/types';
-import { CALL_LOST, HybridCallController, type HybridCallSnapshot } from '../rtc/hybridCall';
+import { ADDRESS_NOTE, CALL_BLOCKED, CALL_LOST, HybridCallController, type HybridCallSnapshot } from '../rtc/hybridCall';
 import { CallStage } from '../components/chat/CallStage';
 import { CaptchaWidget } from '../components/CaptchaWidget';
 
@@ -368,11 +368,11 @@ export const GuestMeeting: React.FC<GuestMeetingProps> = ({ token, appName }) =>
         socket: () => socketRef.current,
         rejoin: (media) => joinGuestCall(token,media,info?.call_room_id),
         onEnded: () => { callCtrlRef.current = null; setCallSnap(null); },
-        onLost: (video) => {
+        onLost: (video, why) => {
           if (callCtrlRef.current !== ctrl) return;
           setLost({ video, left: false });
-          setCallError(CALL_LOST);
-          void handleLeaveCall().then(() => setLost({ video, left: true })); // a late leave would take the new seat
+          setCallError(why);
+          void handleLeaveCall(true).then(() => setLost({ video, left: true })); // a late leave would take the new seat
         },
         onChange: setCallSnap,
       });
@@ -385,11 +385,11 @@ export const GuestMeeting: React.FC<GuestMeetingProps> = ({ token, appName }) =>
     }
   };
 
-  const handleLeaveCall = async () => {
+  const handleLeaveCall = async (lost = false) => {
     callCtrlRef.current?.dispose();
     callCtrlRef.current = null;
     setCallSnap(null);
-    await leaveGuestCall(token, info?.call_room_id).catch(() => undefined);
+    await leaveGuestCall(token, info?.call_room_id, lost).catch(() => undefined);
   };
 
   // A guest's browser keeps nothing, so leaving mid-send would lose the message.
@@ -575,6 +575,7 @@ export const GuestMeeting: React.FC<GuestMeetingProps> = ({ token, appName }) =>
             <span>{wsStatus === 'live' ? 'Live' : wsStatus}</span>
           </span>
         </div>
+        {!callSnap && <p className="ky-guest-address-note">{ADDRESS_NOTE.guest}</p>}
         <div className="ky-guest-header-actions">
           {!callSnap && (
             <>
@@ -623,7 +624,7 @@ export const GuestMeeting: React.FC<GuestMeetingProps> = ({ token, appName }) =>
       {callError && (
         <div className="dr-alert dr-alert-error" role="alert" style={{ margin: '10px 16px 0' }}>
           <span>{callError}</span>
-          {callError === CALL_LOST && (
+          {(callError === CALL_LOST || callError === CALL_BLOCKED) && (
             <button type="button" className="btn-secondary" disabled={joiningCall || !lost.left} onClick={() => void handleJoinCall(lost.video)}>Join again</button>
           )}
           <button

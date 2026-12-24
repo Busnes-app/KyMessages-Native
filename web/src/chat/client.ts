@@ -444,6 +444,9 @@ export async function deletePushSubscription(endpoint: string): Promise<void> {
 // Hybrid P2P / SFU Calls, Meeting Waiting Rooms & Admin Media Policy
 // ---------------------------------------------------------------------
 
+/** The rules for direct calls this page follows; the server refuses a page from before them. */
+const DIRECT_RULES = 1;
+
 export async function joinRoomCall(
   roomId: string,
   opts: { audio: boolean; video: boolean; screenShare?: boolean; protectIp?: boolean },
@@ -458,6 +461,7 @@ export async function joinRoomCall(
           video: opts.video,
           screen_share: Boolean(opts.screenShare),
           protect_ip: Boolean(opts.protectIp),
+          direct_rules: DIRECT_RULES,
         }),
       },
       'Could not join call',
@@ -468,10 +472,11 @@ export async function joinRoomCall(
 /** A lost call is joined again only after this, so an unreachable server can't hold it up for long. */
 const LEAVE_TIMEOUT_MS = 10_000;
 
-export async function leaveRoomCall(roomId: string): Promise<void> {
+/** lost: this page lost the call and may join again, so a full call keeps the person's place for a while. */
+export async function leaveRoomCall(roomId: string, lost = false): Promise<void> {
   await apiJSON(
     `/api/v1/rooms/${encodeURIComponent(roomId)}/calls/leave`,
-    { method: 'POST', signal: AbortSignal.timeout(LEAVE_TIMEOUT_MS), body: '{}' },
+    { method: 'POST', signal: AbortSignal.timeout(LEAVE_TIMEOUT_MS), body: JSON.stringify({ lost }) },
     'Could not leave call',
   );
 }
@@ -627,6 +632,7 @@ export async function joinGuestCall(
           video: opts.video,
           screen_share: Boolean(opts.screenShare),
           protect_ip: Boolean(opts.protectIp),
+          direct_rules: DIRECT_RULES,
         }),
       },
       'Could not join meeting call',
@@ -634,10 +640,10 @@ export async function joinGuestCall(
   );
 }
 
-export async function leaveGuestCall(token: string, roomId?: string): Promise<void> {
+export async function leaveGuestCall(token: string, roomId?: string, lost = false): Promise<void> {
   await guestJSON(
     roomId ? `/api/v1/rooms/${encodeURIComponent(roomId)}/calls/guest/${encodeURIComponent(token)}/leave` : `/api/meet/${encodeURIComponent(token)}/call/leave`,
-    { method: 'POST', signal: AbortSignal.timeout(LEAVE_TIMEOUT_MS), body: '{}' },
+    { method: 'POST', signal: AbortSignal.timeout(LEAVE_TIMEOUT_MS), body: JSON.stringify({ lost }) },
     'Could not leave meeting call',
   );
 }
@@ -827,7 +833,7 @@ export class ChatSocket {
     roomId: string,
     callId: string,
     toPeerId: string,
-    kind: 'offer' | 'answer' | 'ice' | 'e2ee_key',
+    kind: 'offer' | 'answer' | 'ice' | 'e2ee_key' | 'link_failed' | 'asking',
     data: unknown,
   ): void {
     this.sendRaw({
@@ -862,6 +868,11 @@ export class ChatSocket {
 
   sendCallICEFailed(roomId: string, callId: string): void {
     this.sendRaw({ t: 'call.ice_failed', room: roomId, call_id: callId });
+  }
+
+  /** The direct link to that peer never worked and will not: the server only counts it. */
+  sendCallLinkFailed(roomId: string, callId: string, peerId: string): void {
+    this.sendRaw({ t: 'call.link_failed', room: roomId, call_id: callId, to_peer_id: peerId });
   }
 
   close(): void {
