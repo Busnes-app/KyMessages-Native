@@ -335,7 +335,7 @@ func (h *Hub) SetPingIntervalForTest(d time.Duration) {
 
 // SweepSessionsForTest runs a single background session-validation sweep immediately in tests.
 func (h *Hub) SweepSessionsForTest(ctx context.Context) {
-	h.sweepSessions(ctx)
+	h.sweepSessions(ctx, "")
 }
 
 // SetRoomGenLookup registers the primary lookup used to stamp live MembershipGen on room events
@@ -433,6 +433,16 @@ func (h *Hub) PauseUser(ctx context.Context, userID string) error {
 		return nil
 	}
 	return h.bus.PublishUser(ctx, userID, Event{Type: EventUserPaused, UserID: userID})
+}
+
+// CheckUser makes every pod check userID's sockets now, as the sweep does: those whose session is
+// gone close. Unlike RevokeUser it leaves a session signed in since alone, whose app would delete
+// its local data.
+func (h *Hub) CheckUser(ctx context.Context, userID string) error {
+	if userID == "" {
+		return nil
+	}
+	return h.bus.PublishUser(ctx, userID, Event{Type: EventUserCheck, UserID: userID})
 }
 
 // RevokeTenant tells every pod that tenantID lost access, so each drops its guests.
@@ -691,6 +701,12 @@ func (h *Hub) Dispatch(ev Event) {
 		h.mu.RUnlock()
 		for _, c := range paused {
 			c.closeUnavailable()
+		}
+		return
+
+	case EventUserCheck:
+		if ev.UserID != "" {
+			go h.sweepSessions(context.Background(), ev.UserID) // reads the store; never block the bus
 		}
 		return
 
@@ -1775,7 +1791,7 @@ func (h *Hub) sessionSweepLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			h.sweepSessions(ctx)
+			h.sweepSessions(ctx, "")
 		}
 	}
 }
@@ -1836,7 +1852,9 @@ func (h *Hub) enforceResyncAge() {
 	}
 }
 
-func (h *Hub) sweepSessions(ctx context.Context) {
+// sweepSessions checks the session of every socket, or of userID's when it is not empty, and closes
+// those whose session is gone.
+func (h *Hub) sweepSessions(ctx context.Context, userID string) {
 	if h.sessionValid == nil && h.batchSessionValid == nil && h.guestValid == nil {
 		return
 	}
@@ -1848,7 +1866,11 @@ func (h *Hub) sweepSessions(ctx context.Context) {
 	var members map[memberKey][]*Client
 
 	h.mu.RLock()
-	for c := range h.clients {
+	clients := h.clients
+	if userID != "" {
+		clients = h.byUser[userID]
+	}
+	for c := range clients {
 		if c.isGuest {
 			if h.guestValid != nil {
 				if guests == nil {

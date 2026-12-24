@@ -41,6 +41,9 @@ type KyIdentityClient struct {
 	rejects rejectCounter
 	// onUserRevoked fires after a user's sessions are revoked (deactivation, role change, deletion).
 	onUserRevoked func(ctx context.Context, userID string) error
+	// onUserCheck fires for an event that applied nothing: maybe a repeat of one whose live connections
+	// could not be told. It closes those without a valid session, never a newer sign-in's.
+	onUserCheck func(ctx context.Context, userID string) error
 	// onUserPaused fires for each member of an org that stopped serving but is not deleted: live
 	// sockets and calls end, sessions stay.
 	onUserPaused func(ctx context.Context, userID string) error
@@ -87,6 +90,11 @@ func (k *KyIdentityClient) OnUserErased(fn func(ctx context.Context, user *store
 // OnUserRevoked registers a callback invoked immediately when directory sync revokes or deletes a user.
 func (k *KyIdentityClient) OnUserRevoked(fn func(ctx context.Context, userID string) error) {
 	k.onUserRevoked = fn
+}
+
+// OnUserCheck registers what closes the live connections a user has left without a valid session.
+func (k *KyIdentityClient) OnUserCheck(fn func(ctx context.Context, userID string) error) {
+	k.onUserCheck = fn
 }
 
 // OnUserPaused registers what ends a member's live state when their org stops serving without
@@ -380,10 +388,10 @@ func (k *KyIdentityClient) applySyncWebhook(ctx context.Context, headers syncaut
 			return event.Type, ErrSyncOrgMismatch
 		}
 		applied, err := k.store.Users().ResetDirectoryMFA(ctx, existing, ev)
-		if err == nil && applied && k.onUserRevoked != nil {
-			err = Within(ctx, func() error { return k.onUserRevoked(ctx, existing.ID) })
+		if err != nil {
+			return event.Type, err
 		}
-		return event.Type, err
+		return event.Type, k.endLive(ctx, existing.ID, applied)
 	case "user.deleted":
 		existing, err := k.store.Users().GetUserBySSO(ctx, "kyidentity", user.ID)
 		if errors.Is(err, store.ErrNotFound) {
@@ -399,12 +407,26 @@ func (k *KyIdentityClient) applySyncWebhook(ctx context.Context, headers syncaut
 			return event.Type, ErrSyncOrgMismatch
 		}
 		applied, err := k.store.Users().DeleteDirectoryUser(ctx, existing, ev)
-		if err == nil && applied && existing.ID != "" && k.onUserRevoked != nil {
-			err = Within(ctx, func() error { return k.onUserRevoked(ctx, existing.ID) })
+		if err != nil {
+			return event.Type, err
 		}
-		return event.Type, err
+		return event.Type, k.endLive(ctx, existing.ID, applied)
 	}
 	return event.Type, nil // other event types (groups) are not for this product
+}
+
+// endLive ends a user's live connections after the commit that ended their access, or only checks
+// them when this event applied nothing (onUserCheck). Access itself, bot tokens included, ended in
+// that commit: what is missed here closes at the socket sweep.
+func (k *KyIdentityClient) endLive(ctx context.Context, userID string, applied bool) error {
+	end := k.onUserCheck
+	if applied {
+		end = k.onUserRevoked
+	}
+	if userID == "" || end == nil {
+		return nil
+	}
+	return Within(ctx, func() error { return end(ctx, userID) })
 }
 
 // applyErasure deletes the data of one person who used Delete everything (multi mode). The body
@@ -618,19 +640,14 @@ func (k *KyIdentityClient) upsertDirectoryUser(ctx context.Context, in Directory
 		updated.Username = existing.Username
 		applied, revoked, err = k.store.Users().ApplyDirectoryProfile(ctx, &updated, ev)
 	}
-	if err == nil && !applied && status == store.UserPaused {
-		applied = true // maybe a repeat of a delivery that failed after its commit: tell sockets and calls again
-	}
-	if err != nil || !applied {
+	if err != nil {
 		return err
 	}
-	// After the commit: live sockets and calls. The sessions are already gone, so a failure here
-	// leaves nothing usable; the socket sweep closes what this missed.
-	if revoked && k.onUserRevoked != nil {
-		return Within(ctx, func() error { return k.onUserRevoked(ctx, existing.ID) })
+	if status == store.UserPaused && !revoked && k.onUserAppOff != nil {
+		return Within(ctx, func() error { return k.onUserAppOff(ctx, existing.ID) }) // a repeat too
 	}
-	if status == store.UserPaused && k.onUserAppOff != nil {
-		return Within(ctx, func() error { return k.onUserAppOff(ctx, existing.ID) })
+	if revoked || !applied {
+		return k.endLive(ctx, existing.ID, applied)
 	}
 	return nil
 }

@@ -330,6 +330,12 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   (`directoryAnswerTime`), its body included, on both routes; what is under way then ends with its context (`sso.Within`, `lockSync`). Every database error is a 503 through
   `directoryUnavailable`, also when only the live connections were not told; a body that did not arrive too. Only `store.ErrCommitUnknown` is a 500
   (`directory_answers_test.go`). A new step in this path must take the context, or run in `sso.Within`.
+- What a directory delivery does after its commit may never run (the time is up, or the process ends) and the repeat finds the event spent. So everything that
+  is access ends in the commit: sessions, grants and bot tokens (`store.revokeOwnerAgents`). After it come only live connections and calls (`revokeLive`). A
+  repeat (of a pause: `pauseUser`) runs `checkUser`: every replica closes the person's sockets whose session is gone and the
+  sockets of their bots without a token. It never closes all of a person's sockets: they may have signed in again, and apps delete their data on
+  `auth.revoked`; for the same reason `revokeLive` closes none once its context ended. After a deletion by webhook the repeat no longer knows the account.
+  Whatever is missed the socket sweep closes within 25 seconds; a call's room is retired by its own retry (`RemoveUser`) or queue (`directory_bots_test.go`).
 - Log & IP privacy (`log_privacy_test.go`): `Server` owns a 24h-rotating `ky-primitives/iphash.Hasher` closed by `Server.Close()` / `WaitDetached()`. `audit_records` write `""` for `ip_address` on success and `iphash.Hash` (`iph_...`) on failures/denials (never raw client IPs), and store opaque IDs (never usernames) for SCIM, SSO conflict, and agent events. `sessions` and `push_subscriptions` write `""` for `ip_address` and `user_agent` (keeping existing columns for zero-downtime rollout). Application logs never emit usernames, credentials, or raw IPs.
 - A stored message change (new, edit, delete, reaction, a guest's message) sends its live notice through `publishStored`: in the request, but not cancelled with it, within `messageNoticeTimeout` (5 s). Start no goroutine for it. A failed notice is not retried (`TestStoredMessageNoticeOutlivesTheRequest`).
 - Messages (`chat_handlers.go`, `e2ee_messages.go`): `POST /api/v1/rooms/{id}/messages` and `PATCH .../messages/{mid}` take `{body, encoding}`. An edit may name the version it was made from (`expected_edited_at`, 0: never edited): 409 when the message has changed since. Every session (a `kybot_` token too, since E4) must send `e2ee_room_v1`; `plain_v1`, named or by default, is 400 `{"error","code":"e2ee_required"}` (`TestBotTokensAreRefusedPlaintextSinceE4`). An envelope must be exactly `{"alg":"megolm.v1","sender_key","device_id","session_id","ciphertext"}` (32-byte key, device-ID pattern, unpadded base64), at most 48 KiB; the server never opens the ciphertext. An edit stores the new encoding (`ChatStore.EditMessage`). Tests post envelopes with `testEnvelope`/`sealed` (`e2ee_envelope_helper_test.go`). The CSP's `script-src` is `'self' 'wasm-unsafe-eval'` and nothing else (`TestCSPLetsTheBrowserCompileWebAssemblyOnly`).
@@ -380,7 +386,7 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   HMAC credential before owned, revision-fenced authority updates. 422 means the delivery can never
   apply (`store.ErrDirectoryRefused`); any other store error is 503 with `Retry-After`
   (`TestInstallerDirectoryAnswersTemporaryFailuresWith503`; never 500: a repeat goes by revision and digest), and so is a pause that live connections
-  could not be told of: the repeat tells them (`TestInstallerAppTurnedOffKeepsSession`).
+  could not be told of (`TestInstallerAppTurnedOffKeepsSession`), or a removal: the repeat tells them.
   So is this server's own setup, record (`store.ErrDirectoryState`) or credential missing or
   unreadable, or the assigned account another sign-in's here; a removal applies whatever role the
   account has here, and to one that is gone, while
