@@ -96,7 +96,12 @@ func TestErasureGoesOnAfterItsDelivery(t *testing.T) {
 	start := time.Now()
 	meanwhile := make(chan error, 1)
 	go func() { // the batches hold up no other directory change
-		<-batches
+		select {
+		case <-batches:
+		case <-time.After(3 * time.Second):
+			meanwhile <- errors.New("the delivery did no batch")
+			return
+		}
 		body := personBody(carol.SSOSubject, replicaOrgA, false, 2)
 		h, err := syncauth.Sign([]byte(testMultiTenantHMAC), time.Now(), "user.updated", uuid.NewString(), body)
 		if err != nil {
