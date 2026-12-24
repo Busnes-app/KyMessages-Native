@@ -122,9 +122,9 @@ describe('identity screens', () => {
       { user_id: 'u_bob', fingerprint: 'cd'.repeat(32), previous: 'ef'.repeat(32) },
       { user_id: 'u_elsewhere', fingerprint: 'cd'.repeat(32), previous: 'ef'.repeat(32) },
     ]);
-    render(<IdentityChangedBanner memberIds={['u_alice', 'u_bob']} nameOf={(id) => (id === 'u_bob' ? 'Bob' : id)} />);
+    render(<IdentityChangedBanner memberIds={['u_carol', 'u_bob']} nameOf={(id) => (id === 'u_bob' ? 'Bob' : id)} />);
     const alert = await screen.findByRole('alert');
-    expect(alert.textContent).toContain('Bob’s identity changed');
+    expect(alert.textContent).toContain('Bob’s identity changed. Bob can’t read the messages you send here until you accept the new identity; the others can.');
     expect(screen.queryByText(/u_elsewhere/)).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Accept new identity' }));
     await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());

@@ -210,7 +210,7 @@ export async function removeRoomMember(roomId: string, userId: string): Promise<
 
 export async function fetchMessages(
   roomId: string,
-  opts: { before?: number; after?: number; limit?: number } = {},
+  opts: { before?: number; after?: number; limit?: number; primary?: boolean } = {},
 ): Promise<ChatMessagesPage> {
   const page = await fetchSealedMessages(roomId, opts);
   return { ...page, messages: await openMessages(page.messages) };
@@ -528,7 +528,7 @@ export async function createInstantMeeting(params: {
   };
 }
 
-export async function createRoomGuestLink(roomId: string): Promise<{ guestUrl: string; guestPath: string }> {
+export async function createRoomGuestLink(roomId: string): Promise<{ guestUrl: string; guestPath: string; roomId: string }> {
   const data = obj(
     await apiJSON(
       `/api/v1/rooms/${encodeURIComponent(roomId)}/meeting/guest-link`,
@@ -539,6 +539,7 @@ export async function createRoomGuestLink(roomId: string): Promise<{ guestUrl: s
   return {
     guestUrl: str(data.guest_url, 512),
     guestPath: str(data.guest_path, 512),
+    roomId: str(data.room_id, 128),
   };
 }
 

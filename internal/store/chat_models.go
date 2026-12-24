@@ -357,6 +357,9 @@ type ChannelMeetingGuestResult struct {
 	RevokedGuestKeys []string
 	RevokedGuestIDs  []string
 	ExpiresAt        int64
+	// OrganizerRole is the organizer's role in Room when this call gave it (joined, or took over
+	// as owner), else empty.
+	OrganizerRole string
 }
 
 // BlobRef names one attachment blob: its org and its key.

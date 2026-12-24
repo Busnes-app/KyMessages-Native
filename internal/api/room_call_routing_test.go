@@ -15,6 +15,7 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/ky_server_base/internal/api"
+	"github.com/Busnes-app/ky_server_base/internal/auth"
 	"github.com/Busnes-app/ky_server_base/internal/chat"
 	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/store"
@@ -138,6 +139,64 @@ func TestGuestRoomCallAliasRequiresExactMeetingAndAdmission(t *testing.T) {
 	}
 	if r := guestPost(a, "/api/meet/"+meeting.token+"/call/join"); r.Code != http.StatusNotFound {
 		t.Fatalf("token-only route bypassed affinity:%d %s", r.Code, r.Body.String())
+	}
+}
+
+// The browser a guest uses may hold a Chat session, live or long over. Its cookie neither refuses the
+// guest's call forms nor proves anything there: only the link and the guest session do.
+func TestGuestCallFormsIgnoreAccountCookies(t *testing.T) {
+	t.Parallel()
+	lk := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(`{}`)) }))
+	defer lk.Close()
+	a, _, st, cfg := newReplicas(t, withKyCalendar, func(c *config.Config) {
+		c.RTC.LiveKitURL = lk.URL
+		c.RTC.LiveKitAPIKey = "test"
+		c.RTC.LiveKitAPISecret = "test-secret"
+	})
+	host, token := createOrgUser(t, st, "cookie-host", "cookiehost", "user", replicaOrgA)
+	if _, _, err := st.Chat().SetTenantAllowMeetingGuests(context.Background(), replicaOrgA, true); err != nil {
+		t.Fatal(err)
+	}
+	meeting := putMeeting(t, a, "cookie-guest", replicaOrgA, host.SSOSubject)
+	gid, secret := guestKnock(t, a, meeting.token)
+	if r := doBearerJSON(t, a, http.MethodPost, "/api/v1/rooms/"+meeting.roomID+"/lobby/"+gid+"/admit", token, nil, nil); r.Code != http.StatusOK {
+		t.Fatalf("admit:%d %s", r.Code, r.Body.String())
+	}
+	post := func(path, account, guest string) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"direct_rules":1,"audio":true,"protect_ip":true}`))
+		r.Header.Set("Content-Type", "application/json")
+		if account != "" {
+			r.AddCookie(&http.Cookie{Name: auth.CookieName(auth.SessionCookieName, cfg.Security), Value: account})
+		}
+		if guest != "" {
+			r.AddCookie(&http.Cookie{Name: "ky_guest_session", Value: guest})
+		}
+		w := httptest.NewRecorder()
+		a.ServeHTTP(w, r)
+		return w
+	}
+	// The cookie is a working one: without a CSRF token it is refused elsewhere, in look-alikes too.
+	calls := "/api/v1/rooms/" + meeting.roomID + "/calls/"
+	for _, path := range []string{calls + "join", calls + "guest/" + meeting.token + "/ws", "/api/v1/rooms/x%2Fcalls%2Fguest%2Fy/join", "/api/v1/rooms/" + meeting.roomID + "/lobby/" + gid + "/deny"} {
+		if r := post(path, token, secret); r.Code != http.StatusForbidden || !strings.Contains(r.Body.String(), "CSRF") {
+			t.Fatalf("%s without a CSRF token:%d %s", path, r.Code, r.Body.String())
+		}
+	}
+	for name, account := range map[string]string{"none": "", "over": "tok_long_over", "live": token} {
+		for _, form := range []string{"join", "leave"} {
+			path := calls + "guest/" + meeting.token + "/" + form
+			if r := post(path, account, ""); r.Code != http.StatusUnauthorized {
+				t.Fatalf("%s, account cookie %s, no guest session:%d %s", form, name, r.Code, r.Body.String())
+			}
+			if r := post(path, account, secret); r.Code != http.StatusOK {
+				t.Fatalf("%s, account cookie %s:%d %s", form, name, r.Code, r.Body.String())
+			}
+			state := doBearerJSON(t, a, http.MethodGet, calls+"state", token, nil, nil).Body.String()
+			if strings.Contains(state, host.ID) || strings.Contains(state, gid) != (form == "join") {
+				t.Fatalf("after %s, account cookie %s: %s", form, name, state)
+			}
+		}
 	}
 }
 

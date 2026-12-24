@@ -150,6 +150,7 @@ describe('chat state helpers', () => {
   it('parses slim Postgres NOTIFY refetch frames and standard WS events safely', () => {
     const slim = parseWsEvent({ t: 'message.new', room: 'rm_1', seq: 8, d: { refetch: true } });
     expect(slim).toEqual({ kind: 'message.new', roomId: 'rm_1', seq: 8, refetch: true });
+    expect(parseWsEvent({ t: 'message.new', room: 'rm_1', seq: 8, d: { refetch: true, id: 'msg_8' } })).toEqual({ ...slim, messageId: 'msg_8' });
 
     const revoked = parseWsEvent({ t: 'auth.revoked' });
     expect(revoked).toEqual({ kind: 'auth.revoked' });
