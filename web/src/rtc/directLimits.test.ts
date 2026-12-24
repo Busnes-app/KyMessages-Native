@@ -48,12 +48,12 @@ describe('a direct call with a limit for video', () => {
   const media = vi.fn();
   const rejoin = vi.fn();
 
-  const start = async (response: CallJoinResponse, video = false, isGuest = false) => {
+  const start = async (response: CallJoinResponse, video = false, isGuest = false, audio = true) => {
     ctrl = new HybridCallController({
       localUserId: 'u_a', localDisplayName: 'a', isGuest, rejoin, onChange: (s) => { snap = s; },
       socket: () => ({ sendCallSignal: vi.fn(), sendCallMigrated: vi.fn(), sendCallMedia: media }) as unknown as ChatSocket,
     });
-    await ctrl.start(response, { audio: true, video, protectIp: false });
+    await ctrl.start(response, { audio, video, protectIp: false });
   };
 
   beforeEach(() => {
@@ -131,6 +131,149 @@ describe('a direct call with a limit for video', () => {
     await recover();
     expect(cameras[0].readyState).toBe('ended');
     expect(snap).toMatchObject({ audio: true, video: false, notice: videoFullText(4) });
+  });
+
+  // The browser asks for the camera or a screen, and links are made one after the other: a fifth
+  // person can join meanwhile. Then no video goes out over the direct links.
+  describe.each([['with a call server', true], ['without one', false]])('a fifth person who joins meanwhile, %s', (_name, relay) => {
+    const state = (...ids: string[]) => ctrl.handleCallState({ call_id: 'c', room_id: 'r', mode: 'p2p_mesh', epoch: 1, sfu_sticky: false, peers: ids.map((id) => person(id)) });
+    const four = five.slice(0, 4);
+    const wait = () => new Promise((done) => setTimeout(done, 0));
+    let onLinks: Track[];
+    let meanwhile: () => void;
+    let firstSent: () => void;
+    const joins = () => state(...five);
+    const early = () => { void ctrl.handleSignal({ room_id: 'r', call_id: 'c', from: 'e', to: 'a', kind: 'ice', payload: {} } as never); };
+
+    beforeEach(async () => {
+      onLinks = [];
+      meanwhile = firstSent = () => undefined;
+      vi.stubGlobal('RTCPeerConnection', class extends Link { addTrack(track: Track) { if (track.kind === 'video' && onLinks.push(track) === 1) queueMicrotask(firstSent); return super.addTrack(track); } });
+      const { getUserMedia, getDisplayMedia } = navigator.mediaDevices as unknown as Record<string, (want: unknown) => Promise<unknown>>;
+      const during = (ask: (want: unknown) => Promise<unknown>) => async (want: unknown) => { meanwhile(); await wait(); return ask(want); };
+      vi.stubGlobal('navigator', { mediaDevices: { getUserMedia: during(getUserMedia), getDisplayMedia: during(getDisplayMedia) } });
+    });
+    const begin = (video = false) => start(answer(four.map((id) => person(id, { video: video && id === 'a' })), { sfu_available: relay }), video);
+
+    it.each([['roster', joins], ['offer, before the roster names them', early]])('holds back the camera (%s)', async (_how, come) => {
+      await begin();
+      meanwhile = come;
+      await ctrl.toggleVideo();
+      expect(cameras.map((t) => t.readyState)).toEqual(['ended']);
+      expect(onLinks).toEqual([]);
+      expect(snap).toMatchObject({ video: false, notice: relay ? videoWaitsText(false) : videoFullText(4) });
+      if (relay) expect(media).toHaveBeenLastCalledWith('r', 'c', expect.objectContaining({ video: true }));
+      else expect(media).not.toHaveBeenCalled();
+    });
+
+    it('holds back the shared screen', async () => {
+      await begin();
+      meanwhile = joins;
+      await ctrl.toggleScreenShare();
+      expect(screens.map((t) => t.readyState)).toEqual([relay ? 'live' : 'ended']); // it waits, or it is over
+      expect(onLinks).toEqual([]);
+      expect(snap).toMatchObject({ screenShare: false, notice: relay ? videoWaitsText(true) : videoFullText(4) });
+    });
+
+    it('stops between two links, and goes on when there is room again', async () => {
+      await begin();
+      firstSent = joins;
+      await ctrl.toggleVideo();
+      expect(onLinks).toHaveLength(1);
+      expect(media).toHaveBeenLastCalledWith('r', 'c', expect.objectContaining({ video: true })); // the server decides
+      state('a', 'b', 'c', 'e');
+      expect(onLinks).toHaveLength(3);
+      state('a', 'b', 'c', 'e');
+      expect(onLinks).toHaveLength(3);
+      state('a', 'b', 'c', 'f'); // who left does not count for who came
+      expect(onLinks).toHaveLength(4);
+    });
+
+    it('gets no camera that was asked for with the join, nor a screen shared before', async () => {
+      meanwhile = joins;
+      await begin(true);
+      expect(cameras).toHaveLength(1);
+      expect(onLinks).toEqual([]);
+      state(...four);
+      expect(onLinks).toEqual([cameras[0], cameras[0], cameras[0]]);
+      meanwhile = () => undefined;
+      await ctrl.toggleScreenShare();
+      expect(onLinks).toHaveLength(6);
+      joins();
+      expect(onLinks).toHaveLength(6);
+      state('a', 'b', 'c', 'e');
+      expect(onLinks.slice(6)).toEqual([cameras[0], screens[0]]);
+    });
+  });
+
+  it('stops a camera that starts just as the call ends', async () => {
+    await start(answer(five.slice(0, 2).map((id) => person(id))));
+    const camera = new Track('video');
+    vi.stubGlobal('navigator', { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [camera], getVideoTracks: () => { ctrl.dispose(); return [camera]; } }) } });
+    await ctrl.toggleVideo();
+    expect(camera.readyState).toBe('ended');
+  });
+
+  // What the others cannot see or hear is never shown as on.
+  describe.each(['camera', 'microphone'])('a %s that does not get to the call server', (what) => {
+    const publish = vi.fn(async (_track: Track, _opts: { source: string }) => undefined);
+    const unpublish = vi.fn(async (_track: Track) => undefined);
+    const relay = () => ({ remoteParticipants: new Map(), localParticipant: { publishTrack: publish, unpublishTrack: unpublish }, disconnect: async () => undefined });
+    const press = () => (what === 'camera' ? ctrl.toggleVideo() : ctrl.toggleAudio());
+    const on = () => (what === 'camera' ? snap.video : snap.audio);
+    const told = (is: boolean) => expect(media).toHaveBeenLastCalledWith('r', 'c', expect.objectContaining(what === 'camera' ? { video: is } : { audio: is }));
+    let mine: Track[];
+
+    beforeEach(async () => {
+      mine = [];
+      publish.mockReset();
+      unpublish.mockClear();
+      await start(answer(five.slice(0, 2).map((id) => person(id))), false, false, false);
+      Object.assign(ctrl, { mode: 'sfu_livekit', livekitRoom: relay() });
+      vi.stubGlobal('navigator', { mediaDevices: { getUserMedia: async (want: { audio: unknown }) => { mine.push(new Track(want.audio ? 'audio' : 'video')); return new Stream([mine.at(-1)!]); } } });
+    });
+
+    it.each(['LiveKit refuses it', 'the connection goes meanwhile'])('goes off again when %s', async (how) => {
+      const own = ctrl as unknown as { publishToRelay(...a: unknown[]): Promise<void>; localStream: Stream };
+      const real = own.publishToRelay.bind(ctrl);
+      if (how === 'LiveKit refuses it') publish.mockRejectedValueOnce(new Error('no permission'));
+      else own.publishToRelay = (...a) => { const done = real(...a); Object.assign(ctrl, { livekitRoom: null }); return done; };
+      await press();
+      expect(mine.map((t) => t.readyState)).toEqual(['ended']);
+      expect(own.localStream.getTracks()).toEqual([]);
+      expect(on()).toBe(false);
+      expect(snap.notice).toBe(`Could not turn on the ${what}: ${how === 'LiveKit refuses it' ? 'no permission' : 'the connection to the call has changed'}`);
+      told(false);
+      if (how === 'LiveKit refuses it') expect(unpublish).toHaveBeenCalledWith(mine[0]);
+      own.publishToRelay = real;
+      Object.assign(ctrl, { livekitRoom: relay() });
+      await press(); // it can be tried again
+      expect(publish).toHaveBeenLastCalledWith(mine[1], { source: what });
+      expect(on()).toBe(true);
+      expect(snap.notice).toBe('');
+      told(true);
+    });
+
+    it('follows what happened before the refusal: turned off, on again, or the call over', async () => {
+      publish.mockImplementationOnce(async () => {
+        await press();
+        if (what === 'camera') await press();
+        throw new Error('no permission');
+      });
+      await press();
+      if (what === 'camera') { // turned on again meanwhile: the new one stays
+        expect(mine.map((t) => t.readyState)).toEqual(['ended', 'live']);
+        expect(snap).toMatchObject({ video: true, notice: '' });
+      } else {
+        expect(mine.map((t) => t.readyState)).toEqual(['ended']); // unheard, so the next press asks again
+        expect(snap.audio).toBe(false);
+      }
+      publish.mockImplementationOnce(async () => { ctrl.dispose(); media.mockClear(); throw new Error('gone'); });
+      if (what === 'camera') await press();
+      await press();
+      expect(mine.at(-1)!.readyState).toBe('ended');
+      expect(media).not.toHaveBeenCalled(); // nothing is said about a call that is over
+    });
   });
 
   // Five members with a call server: the camera or screen waits, off, for the move.

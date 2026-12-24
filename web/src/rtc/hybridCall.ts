@@ -131,6 +131,9 @@ export const LOST_GRACE_MS = 3_000;
 export const CALL_LOST = 'The connection to the call was lost, so the call ended.';
 /** Without an answer for this long, a direct link is given up; the other side may first be asked for its microphone. */
 export const LINK_ANSWER_MS = 45_000;
+/** How long a guest waits after a member's last `asking`, and how often that is said again. A hidden tab's timers can run only once a minute. */
+export const ASKING_LIMIT_MS = 90_000;
+export const ASKING_AGAIN_MS = 25_000;
 /** Once answered, a direct link that has not connected after this long is reported to the server. */
 export const LINK_LIMIT_MS = 15_000;
 /** After either: time for the server to move the call to its call server, if it has one. */
@@ -143,6 +146,7 @@ export const ADDRESS_NOTE = {
 };
 export const CALL_BLOCKED = 'The call could not connect. The network of one of you blocks direct calls. Try mobile data or another network, or write a message.';
 export const CALL_NO_ANSWER = 'The call could not connect, because the other side did not answer. Try again, or write a message.';
+const notSentText = (what: string, err: unknown) => `Could not turn on the ${what}${err instanceof Error ? `: ${err.message}` : ''}`;
 export const OTHER_LEFT = 'The other person left before the call was connected.';
 
 export const videoFullText = (max: number) => `Video works with up to ${max} people. Continue with voice, or make the group smaller.`;
@@ -211,6 +215,7 @@ export class HybridCallController {
   private heldRelay: (() => Promise<void>) | null = null;
   private relayCall = ''; // the call a relay connection is being made for, or 
   private heldGuests = new Set<string>();
+  private askingTimer: ReturnType<typeof setInterval> | null = null;
 
   private disposed = false;
   private roomSocket: ChatSocket | null = null;
@@ -602,11 +607,11 @@ export class HybridCallController {
       return;
     }
     if (sig.kind === 'asking') {
-      // A member is being asked about us: their answer has no limit. Leaving ends the wait.
+      // A member is being asked about us: their page says so again for as long as that is so.
       const link = this.peerConns.get(sig.from);
       if (this.opts.isGuest && link?.linkTimer && !link.answered) {
         clearTimeout(link.linkTimer);
-        link.linkTimer = null;
+        link.linkTimer = setTimeout(() => this.linkFailed(sig.from, link), ASKING_LIMIT_MS);
       }
       return;
     }
@@ -769,7 +774,16 @@ export class HybridCallController {
           return;
         }
         this.audioEnabled = true;
-        await this.publishLocalAudioTrack(track);
+        try {
+          await this.publishLocalAudioTrack(track);
+        } catch (err) {
+          if (this.disposed) return;
+          await this.livekitRoom?.localParticipant.unpublishTrack(track).catch(() => undefined);
+          track.stop();
+          this.localStream?.removeTrack(track);
+          this.audioEnabled = false;
+          this.notice = notSentText('microphone', err);
+        }
       } else {
         this.audioEnabled = true;
         for (const track of liveAudio) {
@@ -796,9 +810,27 @@ export class HybridCallController {
   private videoRoom(): 'here' | 'relay' | 'none' {
     if (this.mode !== 'p2p_mesh' || this.directMaxVideo === 0) return 'here';
     const others = [...this.peersMeta.values()].filter((p) => !this.isSelfPeer(p));
-    if (others.length + 1 <= this.directMaxVideo) return 'here';
+    // Somebody's offer can be here before the roster that names them.
+    const count = new Set([...others.map(peerKey), ...this.peerConns.keys()]).size;
+    if (count + 1 <= this.directMaxVideo) return 'here';
     // Members alone move to the call server instead.
     return this.relayAvailable && !this.opts.isGuest && !others.some((p) => p.is_guest) ? 'relay' : 'none';
+  }
+
+  /**
+   * Whether a camera, or this shared screen, may go out now; if not, it waits for the move or says
+   * why. Ask again after every wait, for example for the browser's permission question: others may
+   * have joined meanwhile.
+   */
+  private videoMayStart(screen: MediaStream | null): boolean {
+    const room = this.videoRoom();
+    if (room === 'relay') this.waitForRelay(screen);
+    if (room === 'none') {
+      for (const t of screen?.getTracks() ?? []) t.stop();
+      this.notice = videoFullText(this.directMaxVideo);
+      this.emit();
+    }
+    return room === 'here';
   }
 
   /** Asks for the move that a camera, or this shared screen, needs. Nothing is sent before it worked. */
@@ -869,25 +901,34 @@ export class HybridCallController {
       return;
     }
     const next = !this.videoEnabled;
-    const room = next ? this.videoRoom() : 'here';
-    if (room === 'none') {
-      this.notice = videoFullText(this.directMaxVideo);
-      this.emit();
-      return;
-    }
-    if (room === 'relay') {
-      this.waitForRelay(null);
-      return;
-    }
     if (next) {
+      if (!this.videoMayStart(null)) return;
       const track = await this.enableCameraTrack();
-      if (this.disposed) return;
+      if (this.disposed) {
+        track?.stop();
+        return;
+      }
       if (!track) {
         this.emit();
         return;
       }
+      if (!this.videoMayStart(null)) {
+        track.stop();
+        return;
+      }
+      this.localStream ??= new MediaStream();
+      this.localStream.addTrack(track);
       this.videoEnabled = true;
-      await this.publishLocalCameraTrack(track);
+      try {
+        await this.publishLocalCameraTrack(track);
+      } catch (err) {
+        // Nobody sees it, so it goes off again, unless it already did.
+        if (this.disposed || !this.localStream.getVideoTracks().includes(track)) return;
+        await this.toggleVideo();
+        this.notice = notSentText('camera', err);
+        this.emit();
+        return;
+      }
     } else {
       this.videoEnabled = false;
       const oldTracks = this.localStream?.getVideoTracks() ?? [];
@@ -935,8 +976,7 @@ export class HybridCallController {
         for (const t of stream.getTracks()) t.stop();
         return;
       }
-      if (this.videoRoom() === 'relay') this.waitForRelay(stream);
-      else await this.shareScreen(stream);
+      if (this.videoMayStart(stream)) await this.shareScreen(stream);
     } catch {
       // User cancelled screen share prompt.
     }
@@ -1081,6 +1121,7 @@ export class HybridCallController {
     this.roomSocket = null;
     this.clearProtectIpTimer();
     this.dropWaiting();
+    this.stopAsking();
     this.stopScreenShare();
     this.closeAllPeerConnections();
     void this.disconnectLiveKit();
@@ -1170,6 +1211,7 @@ export class HybridCallController {
     }
   }
 
+  /** The camera's track, not sent anywhere yet: only the caller knows whether it still may be. */
   private async enableCameraTrack(): Promise<MediaStreamTrack | null> {
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
       this.notice = 'Camera is not available in this browser';
@@ -1186,10 +1228,6 @@ export class HybridCallController {
       }
       const track = camStream.getVideoTracks()[0];
       if (!track) return null;
-      if (!this.localStream) {
-        this.localStream = new MediaStream();
-      }
-      this.localStream.addTrack(track);
       this.notice = '';
       return track;
     } catch {
@@ -1198,15 +1236,16 @@ export class HybridCallController {
     }
   }
 
+  /** Throws when the track did not get there: the caller turns it off again. */
+  private async publishToRelay(track: MediaStreamTrack, source: 'Camera' | 'Microphone'): Promise<void> {
+    const { Track } = await import('livekit-client');
+    if (this.disposed) return;
+    if (!this.livekitRoom) throw new Error('the connection to the call has changed');
+    await this.livekitRoom.localParticipant.publishTrack(track, { source: Track.Source[source] });
+  }
+
   private async publishLocalAudioTrack(track: MediaStreamTrack): Promise<void> {
-    if (this.livekitRoom) {
-      const { Track } = await import('livekit-client');
-      if (this.disposed || !this.livekitRoom) return;
-      await this.livekitRoom.localParticipant
-        .publishTrack(track, { source: Track.Source.Microphone })
-        .catch(() => undefined);
-      return;
-    }
+    if (this.livekitRoom) return this.publishToRelay(track, 'Microphone');
     if (this.mode === 'p2p_mesh' && this.localStream) {
       for (const [peerId, entry] of this.peerConns) {
         if (entry.audioSender) {
@@ -1220,16 +1259,10 @@ export class HybridCallController {
   }
 
   private async publishLocalCameraTrack(track: MediaStreamTrack): Promise<void> {
-    if (this.livekitRoom) {
-      const { Track } = await import('livekit-client');
-      if (this.disposed || !this.livekitRoom) return;
-      await this.livekitRoom.localParticipant
-        .publishTrack(track, { source: Track.Source.Camera })
-        .catch(() => undefined);
-      return;
-    }
+    if (this.livekitRoom) return this.publishToRelay(track, 'Camera');
     if (this.mode === 'p2p_mesh' && this.localStream) {
       for (const [peerId, entry] of this.peerConns) {
+        if (this.videoRoom() !== 'here') return; // somebody joined meanwhile
         if (entry.cameraSender) {
           await entry.cameraSender.replaceTrack(track).catch(() => undefined);
         } else {
@@ -1245,18 +1278,8 @@ export class HybridCallController {
   // -------------------------------------------------------------------
 
   private reconcileP2PPeers(): void {
-    const activeIds = new Set<string>();
-    for (const peer of this.peersMeta.values()) {
-      if (this.isSelfPeer(peer)) continue;
-      const pid = peerKey(peer);
-      activeIds.add(pid);
-      const before = this.peerConns.get(pid);
-      const entry = this.ensurePeerConnection(pid);
-      // Deterministic impolite peer initiates the WebRTC offer to avoid glare.
-      if (entry && entry !== before && this.myPeerId < pid) {
-        void this.renegotiatePeer(pid, entry);
-      }
-    }
+    const activeIds = new Set([...this.peersMeta.values()].filter((p) => !this.isSelfPeer(p)).map(peerKey));
+    // First, so that who left does not count for the limit of who came.
     const gone: PeerConnEntry[] = [];
     for (const [pid, entry] of this.peerConns) {
       if (!activeIds.has(pid)) {
@@ -1264,6 +1287,16 @@ export class HybridCallController {
         this.closePeerEntry(pid, entry);
       }
     }
+    for (const pid of activeIds) {
+      const before = this.peerConns.get(pid);
+      const entry = this.ensurePeerConnection(pid);
+      // Deterministic impolite peer initiates the WebRTC offer to avoid glare.
+      if (entry && entry !== before && this.myPeerId < pid) {
+        void this.renegotiatePeer(pid, entry);
+      }
+    }
+    // Links made while there was no room for video get it now.
+    for (const [pid, entry] of this.peerConns) if (this.addVideo(entry)) void this.renegotiatePeer(pid, entry);
     for (const pid of this.heldGuests) {
       if (!activeIds.has(pid) || !this.peersMeta.get(pid)?.is_guest) this.heldGuests.delete(pid);
     }
@@ -1281,7 +1314,7 @@ export class HybridCallController {
 
   /**
    * Gives a direct link its time to connect, once it is answered. Until then LINK_ANSWER_MS runs, or,
-   * for a guest, no limit while a member decides whether to go on without end-to-end encryption.
+   * for a guest whom a member's user is being asked about, ASKING_LIMIT_MS from the last `asking`.
    */
   private watchLink(peerId: string, entry: PeerConnEntry): void {
     if (entry.answered || entry.connected) return;
@@ -1326,6 +1359,29 @@ export class HybridCallController {
     this.signalSocket()?.sendCallSignal(this.roomId, this.callId, peerId, 'asking', {});
   }
 
+  /** Says it again while the question is open: a guest stops waiting ASKING_LIMIT_MS after the last one. */
+  private keepAsking(): void {
+    this.askingTimer ??= setInterval(() => {
+      for (const id of this.heldGuests) this.sayAsking(id);
+      if (this.heldGuests.size === 0) this.stopAsking();
+    }, ASKING_AGAIN_MS);
+  }
+
+  private stopAsking(): void {
+    if (this.askingTimer) clearInterval(this.askingTimer);
+    this.askingTimer = null;
+  }
+
+  /** Puts our camera and shared screen on a link without them, if the direct call has room for them. */
+  private addVideo(entry: PeerConnEntry): boolean {
+    if (this.videoRoom() !== 'here') return false;
+    const camera = entry.cameraSender ? undefined : this.localStream?.getVideoTracks()[0];
+    const screen = entry.screenSender ? undefined : this.screenStream?.getVideoTracks()[0];
+    if (camera) entry.cameraSender = entry.pc.addTrack(camera, this.localStream!);
+    if (screen) entry.screenSender = entry.pc.addTrack(screen, this.screenStream!);
+    return !!camera || !!screen;
+  }
+
   private ensurePeerConnection(peerId: string): PeerConnEntry | null {
     const framed = !!this.frames && !this.peersMeta.get(peerId)?.is_guest;
     const existing = this.peerConns.get(peerId);
@@ -1340,6 +1396,7 @@ export class HybridCallController {
       if (!this.heldGuests.has(peerId)) {
         this.heldGuests.add(peerId);
         this.sayAsking(peerId);
+        this.keepAsking();
         this.emit();
       }
       return null;
@@ -1374,17 +1431,9 @@ export class HybridCallController {
     this.peerConns.set(peerId, entry);
 
     if (this.localStream) {
-      for (const track of this.localStream.getTracks()) {
-        const sender = pc.addTrack(track, this.localStream);
-        if (track.kind === 'audio') entry.audioSender = sender;
-        else if (track.kind === 'video') entry.cameraSender = sender;
-      }
+      for (const track of this.localStream.getAudioTracks()) entry.audioSender = pc.addTrack(track, this.localStream);
     }
-    if (this.screenStream) {
-      for (const track of this.screenStream.getTracks()) {
-        entry.screenSender = pc.addTrack(track, this.screenStream);
-      }
-    }
+    this.addVideo(entry);
     // Before any description: a transform must be on each transceiver before its answer is
     // applied (Chromium never runs one set later), or its media flows around the cipher.
     // A link that cannot be guarded is still made: every offer and answer guards again and

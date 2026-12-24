@@ -55,6 +55,13 @@ func (m *CallManager) overDirectLimit(c *activeCall, peers map[string]*callPeer)
 	return n > m.routing.maxVoice || video && n > m.routing.maxVideo
 }
 
+// staysDirect reports whether a call that should have mode runs directly, so that its limits hold.
+// One on the relay stays there until it fits (stepDownOwned). relay says that it can go there now.
+// The caller holds m.mu.
+func (m *CallManager) staysDirect(c *activeCall, mode string, relay bool) bool {
+	return !relay || mode == store.CallModeP2PMesh && c.session.Mode != store.CallModeSFULiveKit
+}
+
 // keepPlaces keeps the places of gone, who left the call because their connection was lost.
 func (m *CallManager) keepPlaces(room, call string, gone []*callPeer, d time.Duration) {
 	m.mu.Lock()
@@ -82,11 +89,11 @@ func (m *CallManager) sendVideoRefused(ctx context.Context, to callPeer, state C
 
 // undoVideoMove leaves the call direct when the move to the relay failed that one person's camera
 // or shared screen needed, and puts these back to video and screen. A move that already reached
-// someone is not undone: the next reconciliation finishes it.
+// someone is not undone: the next reconciliation finishes it. The caller has held the room's lock
+// since the request, so this undoes that move only and nobody else has asked for video since.
 func (m *CallManager) undoVideoMove(ctx context.Context, room, call, peerID string, video, screen bool) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	defer m.lockRoom(room)()
 	m.mu.Lock()
 	c := m.calls[room]
 	if c == nil || c.session.ID != call || c.peers[peerID] == nil {
@@ -101,9 +108,19 @@ func (m *CallManager) undoVideoMove(ctx context.Context, room, call, peerID stri
 		}
 	}
 	p.Video, p.ScreenShare = p.Video && video, p.ScreenShare && screen
-	to := *p
+	refused := []callPeer{*p}
+	if m.overDirectLimit(c, c.peers) { // others' video does not fit a direct call either
+		for _, other := range c.peers {
+			if other.Video || other.ScreenShare {
+				other.Video, other.ScreenShare = false, false
+				refused = append(refused, *other)
+			}
+		}
+	}
+	mode, _, _ := m.callMode(c.tenant, session.SFUSticky, c.peers)
 	m.mu.Unlock()
-	if session.Mode == store.CallModeSFULiveKit {
+	// Something else may need the relay too, such as a protected address: then the move stays due.
+	if session.Mode == store.CallModeSFULiveKit && mode == store.CallModeP2PMesh {
 		// If the relay did make the room, it closes it by itself: nobody got a token for it. Queued
 		// for removal, it would hold up this call's signaling until the relay is back.
 		session.Mode = store.CallModeP2PMesh
@@ -121,5 +138,7 @@ func (m *CallManager) undoVideoMove(ctx context.Context, room, call, peerID stri
 	state := m.buildStateLocked(c, true)
 	m.mu.Unlock()
 	m.broadcastState(ctx, room, state)
-	m.sendVideoRefused(ctx, to, state)
+	for _, to := range refused {
+		m.sendVideoRefused(ctx, to, state)
+	}
 }

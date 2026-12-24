@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChatSocket } from '../chat/client';
 import { parseWsEvent, type CallJoinResponse, type CallPeer } from '../chat/types';
-import { CALL_BLOCKED, CALL_LOST, CALL_NO_ANSWER, HybridCallController, LINK_ANSWER_MS, LINK_GRACE_MS, LINK_LIMIT_MS, OTHER_LEFT, type HybridCallSnapshot } from './hybridCall';
+import { ASKING_LIMIT_MS, CALL_BLOCKED, CALL_LOST, CALL_NO_ANSWER, HybridCallController, LINK_ANSWER_MS, LINK_GRACE_MS, LINK_LIMIT_MS, OTHER_LEFT, type HybridCallSnapshot } from './hybridCall';
 
 // Direct links that do not connect, or stop working: the call never looks as if it were running.
 
@@ -123,18 +123,35 @@ describe('direct links', () => {
     expect(failed).toHaveBeenCalledOnce();
   });
 
-  it('waits as long as a member is being asked about us', async () => {
+  it('waits while a member says again that they are being asked about us', async () => {
     await start('b');
     const asking = () => ctrl.handleSignal({ room_id: 'r', call_id: 'c', from: 'b', to: 'a', kind: 'asking', payload: {} } as never);
     await wait(LINK_ANSWER_MS - 1);
-    await asking();
-    await wait(10 * LINK_ANSWER_MS);
+    for (let i = 0; i < 10; i++) {
+      await asking();
+      await wait(ASKING_LIMIT_MS - 1);
+    }
     expect(failed).not.toHaveBeenCalled();
     expect(lost).not.toHaveBeenCalled();
     await answer('b'); // they agreed: from here the usual time runs, whatever they say
     await asking();
     await wait(LINK_LIMIT_MS);
     expect(failed).toHaveBeenCalledOnce();
+  });
+
+  it.each(['falls silent', 'leaves'])('stops waiting when the member who was asked %s', async (how) => {
+    await start('b');
+    await ctrl.handleSignal({ room_id: 'r', call_id: 'c', from: 'b', to: 'a', kind: 'asking', payload: {} } as never);
+    if (how === 'leaves') {
+      state('a');
+      expect(vi.getTimerCount()).toBe(0);
+      expect(snap.notice).toBe(OTHER_LEFT);
+      return;
+    }
+    await wait(ASKING_LIMIT_MS + LINK_GRACE_MS - 1);
+    expect(lost).not.toHaveBeenCalled();
+    await wait(1);
+    expect(lost).toHaveBeenCalledExactlyOnceWith(false, CALL_NO_ANSWER);
   });
 
   it('leaves a link that connects alone, and ends the call once it fails for good', async () => {

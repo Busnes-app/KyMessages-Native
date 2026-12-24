@@ -462,6 +462,7 @@ func (m *CallManager) dropPeerSingle(ctx context.Context, roomID, userID string)
 		return
 	}
 	delete(c.peers, target.PeerID)
+	c.forgetPairsLocked(userID)
 	lkRoom := c.session.LiveKitRoom
 	sessionCopy := c.session
 	ended := len(c.peers) == 0
