@@ -34,10 +34,11 @@ import (
 // appVersion is what the capsule manifest records for this build.
 const appVersion = config.AppVersion
 
-// hostedCommands are the subcommands a hosted build runs besides the server. invalidate-grants, blocked-calls and
-// resume-storage-reports load through config.LoadForMaintenance, which there refuses every mode but
-// multi; version and healthcheck open nothing. The others open, create or set up a single-tenant install.
-var hostedCommands = []string{"invalidate-grants", "resume-storage-reports", "version", "healthcheck", "blocked-calls"}
+// hostedCommands are the subcommands a hosted build runs besides the server. invalidate-grants,
+// resume-storage-reports, call-server and blocked-calls load through config.LoadForMaintenance, which
+// there refuses every mode but multi; version and healthcheck open nothing. The others open, create or
+// set up a single-tenant install.
+var hostedCommands = []string{"invalidate-grants", "resume-storage-reports", "call-server", "version", "healthcheck", "blocked-calls"}
 
 func checkHostedCommand(args []string) error {
 	if config.HostedBuild && len(args) > 0 && !slices.Contains(hostedCommands, args[0]) {
@@ -78,6 +79,11 @@ func main() {
 			return
 		case "resume-storage-reports":
 			if err := runResumeStorageReports(os.Args[2:], os.Stdout); err != nil {
+				log.Fatal(err)
+			}
+			return
+		case "call-server":
+			if err := runCallServer(os.Args[2:], os.Stdin, os.Stdout); err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)
 			}

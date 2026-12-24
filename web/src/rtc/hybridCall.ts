@@ -1651,6 +1651,7 @@ export class HybridCallController {
     this.relayAccess = { url, token };
     if (keys) {
       this.sfuKeys = keys;
+      keys.videoSenders = () => [...room.localParticipant.videoTrackPublications.values()].flatMap((p) => p.track?.sender ?? []);
       // Encrypting before anything is published: a frame with no key yet is dropped, never sent.
       await room.setE2EEEnabled(true);
       void this.keySinks?.attach(keys).catch((e: unknown) => this.keyFailure(e));

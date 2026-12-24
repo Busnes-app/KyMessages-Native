@@ -10,7 +10,7 @@ import (
 // A hosted build runs the server and hostedCommands; every other subcommand would open,
 // create or set up a single-tenant install.
 func TestHostedCommands(t *testing.T) {
-	for _, args := range [][]string{nil, {"invalidate-grants"}, {"resume-storage-reports"}, {"version"}, {"healthcheck"}, {"blocked-calls"}} {
+	for _, args := range [][]string{nil, {"invalidate-grants"}, {"resume-storage-reports"}, {"call-server"}, {"version"}, {"healthcheck"}, {"blocked-calls"}} {
 		if err := checkHostedCommand(args); err != nil {
 			t.Errorf("%q: %v", args, err)
 		}

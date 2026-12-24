@@ -171,11 +171,8 @@ func (s *Server) handleCallJoin(w http.ResponseWriter, r *http.Request) {
 		s.writeCallFull(w)
 		return
 	}
-	if errors.Is(err, chat.ErrSFUUnavailable) {
-		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{
-			"error": "LiveKit SFU is required for this call policy or IP privacy setting, but LiveKit is not configured on this server",
-			"code":  "sfu_unavailable",
-		})
+	if noSFU(err) {
+		s.writeNoSFU(w, "LiveKit SFU is required for this call policy or IP privacy setting, but LiveKit is not configured on this server")
 		return
 	}
 	if err != nil {
@@ -330,11 +327,8 @@ func (s *Server) handleCallEscalate(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusForbidden, "Join the call before escalating")
 	case errors.Is(err, chat.ErrEscalationRefused):
 		s.writeJSON(w, http.StatusConflict, map[string]string{"error": "A guest is in this call, so it stays off the relay", "code": "escalation_refused"})
-	case errors.Is(err, chat.ErrSFUUnavailable):
-		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{
-			"error": "LiveKit SFU is not configured on this server",
-			"code":  "sfu_unavailable",
-		})
+	case noSFU(err):
+		s.writeNoSFU(w, "LiveKit SFU is not configured on this server")
 	case errors.Is(err, store.ErrCallOwnerLost), errors.Is(err, store.ErrCallCleanupPending), errors.Is(err, store.ErrCallStateStale):
 		w.Header().Set("Retry-After", "1")
 		s.writeError(w, http.StatusServiceUnavailable, "Call control is temporarily unavailable; retry")

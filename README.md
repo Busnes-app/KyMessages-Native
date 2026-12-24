@@ -125,6 +125,7 @@ Key environment variables (see `internal/config/config.go` and `docker-compose.y
 | `KY_STUN_URLS` | Comma-separated `stun:`/`stuns:` URIs for WebRTC calls. Default: Google's public server (`stun:stun.l.google.com:19302`); `none` asks no STUN server. In multi-tenant mode the default is `none` |
 | `KY_CALL_DIRECT_MAX_VIDEO`, `KY_CALL_DIRECT_MAX_VOICE` | Multi-tenant mode only: how many people a call without a call server takes when anyone has a camera or shared screen on (default `4`), and with voice only (default `6`, not below the video limit) |
 | `KY_LIVEKIT_URL`, `KY_LIVEKIT_API_KEY`, `KY_LIVEKIT_API_SECRET` | Optional LiveKit SFU origin and credentials (`*_FILE` variants supported). The secret needs at least 32 bytes after trimming whitespace |
+| `KY_CALL_SERVERS_FILE` | Multi-tenant mode only, instead of `KY_LIVEKIT_URL`: a JSON file with several call servers, one of them active ([docs/Call_Servers.md](docs/Call_Servers.md)) |
 | `KY_KYCALENDAR_URL`, `KY_KYCALENDAR_SECRET_FILE` | Explicit KyCalendar pair (both or neither; default: KyIdentity's suite directory). Signs meeting sync (`/api/meetings/{id}`) and calendar chat/status |
 | `KY_AUDIT_RETENTION_DAYS` | Days to keep audit records; `0` keeps them for good. Default: `0`, in multi-tenant mode `365` |
 | `KY_BACKUP_DIR`, `KY_BACKUP_KEEP`, `KY_BACKUP_DEPOSIT_INTERVAL` | Local sealed capsule copies (keep newest 7, interval `24h` by default) |
@@ -167,6 +168,7 @@ The `kymessages` binary accepts:
 - `kymessages apply-setup --file <path> [--check] [--restart] [--capabilities]` — container-local installer setup boundary ([docs/INSTALLER_SETUP.md](docs/INSTALLER_SETUP.md))
 - `kymessages deposit` / `export-capsule` / `backup-drill` — seal and test SQLite server capsules
 - `kymessages restore` / `restore-attachments` / `invalidate-grants` / `resume-storage-reports` — offline disaster recovery ([docs/RESTORE.md](docs/RESTORE.md))
+- `kymessages call-server status|close|prepare|open` — switch a hosted cell to another call server while it runs ([docs/Call_Servers.md](docs/Call_Servers.md))
 - `kymessages blocked-calls [-days <n>]` — per day, how many direct calls and pairs of people could not connect (no names are stored); a call server is the remedy
 - `kymessages forget-call-server -url <URL> | -unrecorded [-earlier-servers-shut-down] [-confirm]` — drop queued call rooms no running LiveKit server can confirm ([docs/Reverse_Proxy_Networking.md](docs/Reverse_Proxy_Networking.md))
 - `kymessages version` — print the server version

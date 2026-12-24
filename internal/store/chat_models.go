@@ -1,5 +1,7 @@
 package store
 
+import "time"
+
 // DefaultTenantID is used by single-tenant self-hosted deployments and default hosted contexts.
 const DefaultTenantID = "default"
 
@@ -249,16 +251,20 @@ const (
 type CallSession struct {
 	OwnerID         string `json:"-"`
 	OwnerGeneration int64  `json:"-"`
-	ID              string `json:"id"`
-	TenantID        string `json:"tenant_id"`
-	RoomID          string `json:"room_id"`
-	Mode            string `json:"mode"`
-	Epoch           int    `json:"epoch"`
-	SFUSticky       bool   `json:"sfu_sticky"`
-	LiveKitRoom     string `json:"livekit_room,omitempty"`
-	StartedBy       string `json:"started_by"`
-	StartedAt       int64  `json:"started_at"`
-	EndedAt         *int64 `json:"ended_at,omitempty"`
+	// SFUServer and SFUGeneration are the call server the LiveKit room is on and the generation it
+	// was opened in (call_servers.go); empty with one configured server.
+	SFUServer     string `json:"-"`
+	SFUGeneration int64  `json:"-"`
+	ID            string `json:"id"`
+	TenantID      string `json:"tenant_id"`
+	RoomID        string `json:"room_id"`
+	Mode          string `json:"mode"`
+	Epoch         int    `json:"epoch"`
+	SFUSticky     bool   `json:"sfu_sticky"`
+	LiveKitRoom   string `json:"livekit_room,omitempty"`
+	StartedBy     string `json:"started_by"`
+	StartedAt     int64  `json:"started_at"`
+	EndedAt       *int64 `json:"ended_at,omitempty"`
 }
 
 // Meeting represents a KyCalendar-backed or standalone native meeting room.
@@ -273,6 +279,9 @@ type Meeting struct {
 	ClosedAt        *int64   `json:"closed_at,omitempty"`
 	UpdatedAt       int64    `json:"updated_at"`
 }
+
+// MeetingWindowGrace is how long before and after each window guests are let in.
+const MeetingWindowGrace = 15 * time.Minute
 
 // MeetingWindow is one active time window [StartsAt, EndsAt] in Unix milliseconds.
 type MeetingWindow struct {
@@ -367,7 +376,11 @@ type CallLease struct {
 // CallEviction retires an SFU room (PeerID "") or evicts a participant. PeerID/UserID retain its
 // opaque erasure cause. Server is, when read from the queue, the LiveKit server its room is on
 // (empty when nobody knows: call_server.go).
-type CallEviction struct{ TenantID, LiveKitRoom, PeerID, UserID, Server string }
+type CallEviction struct {
+	TenantID, LiveKitRoom, PeerID, UserID, Server string
+	// Gone: a fence records that the server ended the room (call_servers.go); nobody need ask it.
+	Gone bool
+}
 
 // CallIssuedRoom is a single-mode LiveKit room of chat room RoomID's call CallID for which join
 // tokens were handed out (call_issued_rooms), on Server (rtc.ServerID; empty from an older version

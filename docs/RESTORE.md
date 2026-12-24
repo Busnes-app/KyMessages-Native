@@ -157,6 +157,8 @@ Multi mode runs several replicas on one PostgreSQL database. The capsule schedul
   intact), clears cached storage pool ceilings/expiry (preserving `pool_seq` and
   `pool_required_seq`), and audits `restore.grants_invalidated`. Even a backup younger than 24
   hours therefore fails closed offline until KyIdentity answers. Users sign in again.
+  It also closes the active call server (`KY_CALL_SERVERS_FILE`): before you open one, restart
+  LiveKit on every server that may still run calls ([Call_Servers.md](Call_Servers.md)).
   Run the next step too, still with every replica stopped. Then review the audit trail and KyIdentity for offboarding and org changes after the restore
   point, as above.
 - **Storage reports.** Each org's storage reports to KyIdentity are numbered, and KyIdentity keeps

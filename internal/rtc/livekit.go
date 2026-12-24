@@ -79,6 +79,14 @@ func NewClient(rawURL, apiKey, apiSecret string) *Client {
 	}
 }
 
+// NewServerClient is NewClient for a server whose RoomService has an address of its own: people
+// connect to publicURL, this client asks adminURL.
+func NewServerClient(publicURL, adminURL, apiKey, apiSecret string) *Client {
+	c := NewClient(adminURL, apiKey, apiSecret)
+	c.wsURL = NewClient(publicURL, "", "").wsURL
+	return c
+}
+
 // WSURL returns the browser-facing WebSocket URL (wss://... or ws://...) for LiveKit.
 func (c *Client) WSURL() string { return c.wsURL }
 

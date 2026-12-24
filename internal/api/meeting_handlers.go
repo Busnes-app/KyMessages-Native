@@ -1143,11 +1143,8 @@ func (s *Server) handleGuestCallJoin(w http.ResponseWriter, r *http.Request) {
 		s.writeCallFull(w)
 		return
 	}
-	if errors.Is(err, chat.ErrSFUUnavailable) {
-		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{
-			"error": "External guest calls require LiveKit SFU when Guest Force SFU policy is enabled",
-			"code":  "sfu_unavailable",
-		})
+	if noSFU(err) {
+		s.writeNoSFU(w, "External guest calls require LiveKit SFU when Guest Force SFU policy is enabled")
 		return
 	}
 	if err != nil {

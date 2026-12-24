@@ -204,6 +204,9 @@ type RTCConfig struct {
 	// directly between them takes: with anyone's camera or screen on, and with voice only.
 	DirectMaxVideo int `json:"direct_max_video"`
 	DirectMaxVoice int `json:"direct_max_voice"`
+	// CallServers are a hosted cell's call servers (KY_CALL_SERVERS_FILE), instead of LiveKitURL.
+	CallServers          []CallServer `json:"-"`
+	CallServerTestSecret string       `json:"-"`
 }
 
 // LiveKitEnabled reports whether LiveKit SFU credentials and endpoint are configured.
@@ -808,7 +811,18 @@ func rtcFromEnv(multi bool) (RTCConfig, error) {
 		return RTCConfig{}, errors.New("KY_CALL_DIRECT_MAX_VOICE must not be below KY_CALL_DIRECT_MAX_VIDEO")
 	}
 
+	servers, testSecret, err := callServersFromEnv(multi)
+	if err != nil {
+		return RTCConfig{}, err
+	}
+	if len(servers) > 0 && lkURL != "" {
+		return RTCConfig{}, errors.New("set either KY_CALL_SERVERS_FILE or KY_LIVEKIT_URL, not both")
+	}
+
 	return RTCConfig{
+		CallServers:          servers,
+		CallServerTestSecret: testSecret,
+
 		DirectMaxVideo:   maxVideo,
 		DirectMaxVoice:   maxVoice,
 		LiveKitURL:       lkURL,

@@ -4,7 +4,7 @@ import { parseCallJoinResponse, parseWsEvent, type CallJoinResponse } from '../c
 import { ASKING_AGAIN_MS, ASKING_LIMIT_MS, HybridCallController, CALL_LOST, LOST_GRACE_MS } from './hybridCall';
 
 const { mockRoomInstances, mockDisconnect, mockPublishTrack, mockConnect, mockSetE2EE } = vi.hoisted(() => ({
-  mockRoomInstances: [] as Array<{ on: ReturnType<typeof vi.fn>; opts: { encryption?: { keyProvider: { set: Array<[unknown, string, number]> } } } }>,
+  mockRoomInstances: [] as Array<{ on: ReturnType<typeof vi.fn>; localParticipant: { videoTrackPublications: Map<string, unknown> }; opts: { encryption?: { keyProvider: { set: Array<[unknown, string, number]>; videoSenders(): unknown[] } } } }>,
   mockDisconnect: vi.fn(),
   mockPublishTrack: vi.fn(),
   mockConnect: vi.fn(),
@@ -18,9 +18,10 @@ vi.mock('livekit-client', () => {
       publishTrack: mockPublishTrack,
       unpublishTrack: vi.fn().mockResolvedValue(undefined),
       trackPublications: new Map(),
+      videoTrackPublications: new Map<string, unknown>(),
     };
     constructor(opts: (typeof mockRoomInstances)[number]['opts']) {
-      mockRoomInstances.push({ opts, on: this.on });
+      mockRoomInstances.push({ opts, on: this.on, localParticipant: this.localParticipant });
     }
     on = vi.fn();
     connect = mockConnect;
@@ -1213,6 +1214,10 @@ describe('HybridCallController call encryption (E6)', () => {
     // Our own send key, under our peer ID, at generation mod 16; and no stored key is ever replayed.
     expect(provider.set.some(([, id]) => id === 'a-self')).toBe(true);
     expect((provider as unknown as { getKeys(): unknown[] }).getKeys()).toEqual([]);
+    // It asks what LiveKit sends video with; a publication without a track has no sender.
+    const published = mockRoomInstances[0].localParticipant.videoTrackPublications;
+    published.set('muted', {}).set('camera', { track: { sender: 'camera sender' } });
+    expect(provider.videoSenders()).toEqual(['camera sender']);
     expect(t.snapshots.at(-1)).toMatchObject({ mode: 'sfu_livekit', encryption: 'e2ee' });
     expect(t.snapshots.at(-1)?.consent).toBeUndefined();
     t.controller.dispose();

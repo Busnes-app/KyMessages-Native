@@ -342,7 +342,9 @@ ALTER TABLE mfa_challenges ADD COLUMN password_hash TEXT NOT NULL DEFAULT '';`,
 	{Version: 89, Name: "export_only", SQLite: exportOnlySchema, Postgres: exportOnlySchema, PostgresLockTimeout: pgOnlineLockTimeout},
 	// Direct calls: how many per day could not connect, without names.
 	{Version: 90, Name: "blocked_calls", SQLite: blockedCallsSchema, Postgres: blockedCallsSchema},
-	// 91 is call_servers. What is left of each erasure, worked through in batches.
+	// Several call servers for a hosted cell, one active: its state, and which server a call is on.
+	{Version: 91, Name: "call_servers", SQLite: callServersSchema, Postgres: callServersSchema, PostgresLockTimeout: pgOnlineLockTimeout},
+	// What is left of each erasure, worked through in batches.
 	{Version: 92, Name: "erasure_rooms", SQLite: erasureRoomsSchema + reactionsUserIndex, Postgres: erasureRoomsSchema, PostgresLockTimeout: pgOnlineLockTimeout},
 }
 

@@ -128,7 +128,7 @@ func (m *CallManager) ownedRoom(ctx context.Context, tenant, room string) (*acti
 }
 
 func (m *CallManager) drainOrg(tenant string) func(context.Context) error {
-	return func(ctx context.Context) error { return m.DrainCleanup(ctx, tenant, "") }
+	return func(ctx context.Context) error { return m.drainOpenCleanup(ctx, tenant) }
 }
 
 func (m *CallManager) ownedRoomDraining(ctx context.Context, tenant, room string, drain func(context.Context) error) (*activeCall, error) {
@@ -225,6 +225,9 @@ func (m *CallManager) checkOwned(ctx context.Context, lease store.CallLease, cac
 		return nil, err
 	}
 	fresh.OwnerID, fresh.OwnerGeneration = lease.Holder, lease.Generation
+	if ended, err := m.endMisplaced(ctx, cached, *fresh, drain); ended || err != nil {
+		return nil, err
+	}
 	seats, err := m.chatStore.CallSeats(ctx, tenant, room)
 	if err != nil {
 		return nil, err
@@ -379,6 +382,10 @@ func (m *CallManager) joinOwned(ctx context.Context, req JoinCallRequest) (respo
 		}
 		c = &activeCall{session: store.CallSession{ID: "call_" + uuid.Must(uuid.NewV7()).String(), TenantID: req.TenantID, RoomID: req.RoomID, Mode: store.CallModeP2PMesh, Epoch: 1, StartedBy: req.UserID, OwnerID: lease.Holder, OwnerGeneration: lease.Generation}, tenant: *tenant, peers: make(map[string]*callPeer), checked: time.Now()}
 	}
+	place, err := m.callPlace(ctx)
+	if err != nil {
+		return nil, err
+	}
 	peerID := "peer_" + uuid.Must(uuid.NewV7()).String()
 	if previous != nil {
 		peerID = previous.PeerID
@@ -391,7 +398,7 @@ func (m *CallManager) joinOwned(ctx context.Context, req JoinCallRequest) (respo
 	}
 	candidate[peerID] = peer
 	mode, reason, strict := m.callMode(*tenant, c.session.SFUSticky, candidate)
-	full := m.staysDirect(c, mode) && m.overDirectLimit(c, candidate)
+	full := m.staysDirect(c, mode, place.ok) && m.overDirectLimit(c, candidate)
 	session := c.session
 	m.mu.Unlock()
 	if !created && session.Mode == store.CallModeSFULiveKit && mode == store.CallModeP2PMesh {
@@ -399,7 +406,7 @@ func (m *CallManager) joinOwned(ctx context.Context, req JoinCallRequest) (respo
 		mode = store.CallModeSFULiveKit
 		strict = true
 	}
-	if mode == store.CallModeSFULiveKit && m.livekit == nil {
+	if mode == store.CallModeSFULiveKit && !place.ok {
 		if strict {
 			return nil, ErrSFUUnavailable
 		}
@@ -412,13 +419,14 @@ func (m *CallManager) joinOwned(ctx context.Context, req JoinCallRequest) (respo
 		// Their place was within the limit, so it is a camera or screen they did not have on.
 		peer.Video, peer.ScreenShare = false, false
 	}
-	changed := session.Mode != mode
+	// A call left without anyone while its server was closed goes to the open one.
+	changed := session.Mode != mode || mode == store.CallModeSFULiveKit && !place.has(session)
 	if changed {
 		session.Mode = mode
 		session.Epoch++
 	}
 	if mode == store.CallModeSFULiveKit && (session.LiveKitRoom == "" || changed) {
-		session.LiveKitRoom = mediaRoom(session)
+		place.put(&session)
 	}
 	seat := store.CallSeat{UserID: req.UserID, PeerID: peerID, SessionHash: req.SessionHash, Guest: req.IsGuest}
 	if created {
@@ -456,7 +464,7 @@ func (m *CallManager) joinOwned(ctx context.Context, req JoinCallRequest) (respo
 	if mode == store.CallModeSFULiveKit {
 		// CreateRoom can recreate a room a concurrent disable just deleted (even when it
 		// times out), so confirm the seat and room afterwards, before any token exists.
-		createErr := m.livekit.CreateRoom(ctx, session.LiveKitRoom, req.RoomID)
+		createErr := m.media(session).CreateRoom(ctx, session.LiveKitRoom, req.RoomID)
 		stale, err := m.retireStaleMedia(ctx, session, seat)
 		if err = errors.Join(createErr, err); err != nil {
 			return nil, err
@@ -494,8 +502,8 @@ func (m *CallManager) joinOwned(ctx context.Context, req JoinCallRequest) (respo
 	response = &JoinCallResponse{CallID: session.ID, RoomID: req.RoomID, PeerID: peerID, Mode: mode, Epoch: session.Epoch, SFUSticky: session.SFUSticky, SFUAvailable: m.SFUAvailable(), ICEServers: m.ICEServers(), Peers: state.Peers, Started: created,
 		DirectMaxVideo: m.routing.maxVideo, DirectMaxVoice: m.routing.maxVoice}
 	if mode == store.CallModeSFULiveKit {
-		response.LiveKitURL = m.LiveKitURL()
-		response.LiveKitToken = m.livekit.JoinToken(session.LiveKitRoom, peerID, req.DisplayName, "", rtc.DefaultTokenTTL)
+		response.LiveKitURL = m.media(session).WSURL()
+		response.LiveKitToken = m.media(session).JoinToken(session.LiveKitRoom, peerID, req.DisplayName, "", rtc.DefaultTokenTTL)
 	}
 	m.broadcastState(ctx, req.RoomID, state)
 	if mode == store.CallModeP2PMesh && m.hub != nil && m.hub.HasRoomCallSocket(req.UserID, req.RoomID, req.SessionHash) {
@@ -541,7 +549,7 @@ func (m *CallManager) retireStaleMedia(ctx context.Context, session store.CallSe
 	if err != nil || !stale {
 		return false, err
 	}
-	return true, m.DrainCleanup(ctx, session.TenantID, "")
+	return true, m.drainOpenCleanup(ctx, session.TenantID)
 }
 
 func mediaRoom(cs store.CallSession) string { return "ky_" + cs.ID + "_e" + strconv.Itoa(cs.Epoch) }
@@ -557,11 +565,13 @@ func (m *CallManager) migrateOwnedPeers(ctx context.Context, c *activeCall, reas
 		peers = append(peers, *p)
 	}
 	m.mu.Unlock()
-	if session.Mode == store.CallModeSFULiveKit {
-		if m.livekit == nil {
+	// With several call servers an empty call may be on one that takes nobody (endMisplaced).
+	if session.Mode == store.CallModeSFULiveKit && (m.servers == nil || len(peers) > 0) {
+		client := m.media(session)
+		if client == nil {
 			return ErrSFUUnavailable
 		}
-		createErr := m.livekit.CreateRoom(ctx, session.LiveKitRoom, session.RoomID)
+		createErr := client.CreateRoom(ctx, session.LiveKitRoom, session.RoomID)
 		stale, err := m.retireStaleMedia(ctx, session, store.CallSeat{})
 		if err = errors.Join(createErr, err); err != nil {
 			return err
@@ -579,8 +589,8 @@ func (m *CallManager) migrateOwnedPeers(ctx context.Context, c *activeCall, reas
 		}
 		migration := CallMigratePayload{CallID: session.ID, RoomID: session.RoomID, Epoch: session.Epoch, TargetMode: session.Mode, Reason: reason, Peers: state.Peers}
 		if session.Mode == store.CallModeSFULiveKit {
-			migration.LiveKitURL = m.LiveKitURL()
-			migration.LiveKitToken = m.livekit.JoinToken(session.LiveKitRoom, p.PeerID, p.DisplayName, "", rtc.DefaultTokenTTL)
+			migration.LiveKitURL = m.media(session).WSURL()
+			migration.LiveKitToken = m.media(session).JoinToken(session.LiveKitRoom, p.PeerID, p.DisplayName, "", rtc.DefaultTokenTTL)
 		}
 		if m.hub != nil {
 			if err := m.hub.PublishUser(ctx, p.UserID, Event{MembershipGen: m.roomMembershipGen(ctx, session.RoomID), Type: EventCallMigrate, RoomID: session.RoomID, UserID: p.UserID, SessionHash: p.sessionHash, Data: MustMarshalData(migration)}); err != nil {
@@ -757,7 +767,7 @@ func (m *CallManager) leaveOwnedLocked(ctx context.Context, room, user string, l
 		m.mu.Unlock()
 	}
 	m.broadcastState(ctx, room, state)
-	return m.DrainCleanup(ctx, c.session.TenantID, "")
+	return m.drainOpenCleanup(ctx, c.session.TenantID)
 }
 
 func (m *CallManager) escalateOwned(ctx context.Context, room, user, reason string) (*CallStatePayload, error) {
@@ -793,7 +803,11 @@ func (m *CallManager) escalateOwnedLocked(ctx context.Context, room, user, reaso
 	if !inCall {
 		return nil, store.ErrForbidden
 	}
-	if m.livekit == nil {
+	place, err := m.callPlace(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !place.ok {
 		return nil, ErrSFUUnavailable
 	}
 	if reason == "ice_failed" {
@@ -802,7 +816,7 @@ func (m *CallManager) escalateOwnedLocked(ctx context.Context, room, user, reaso
 	if session.Mode != store.CallModeSFULiveKit {
 		session.Mode = store.CallModeSFULiveKit
 		session.Epoch++
-		session.LiveKitRoom = mediaRoom(session)
+		place.put(&session)
 	}
 	if err := m.chatStore.UpdateCallSession(ctx, &session); err != nil {
 		return nil, err
@@ -898,16 +912,16 @@ func (m *CallManager) handleOwnedFrame(ctx context.Context, user string, frame C
 		if frame.ScreenShare != nil {
 			p.ScreenShare = *frame.ScreenShare
 		}
-		if frame.ProtectIP != nil && (!*frame.ProtectIP || m.livekit != nil) {
+		if frame.ProtectIP != nil && (!*frame.ProtectIP || m.sfuReady()) {
 			p.ProtectIP = *frame.ProtectIP
 		}
 		mode, reason, _ := m.callMode(c.tenant, c.session.SFUSticky, c.peers)
 		over := (p.Video && !video || p.ScreenShare && !screen) && m.overDirectLimit(c, c.peers)
-		refused := over && m.staysDirect(c, mode)
+		refused := over && m.staysDirect(c, mode, m.sfuReady())
 		if refused {
 			p.Video, p.ScreenShare = p.Video && video, p.ScreenShare && screen
 		}
-		escalate := c.session.Mode == store.CallModeP2PMesh && mode == store.CallModeSFULiveKit && m.livekit != nil
+		escalate := c.session.Mode == store.CallModeP2PMesh && mode == store.CallModeSFULiveKit && m.sfuReady()
 		if !escalate {
 			m.maybeScheduleStepDownLocked(frame.RoomID, c)
 		}
@@ -958,12 +972,12 @@ func (m *CallManager) stepDownOwned(room, call string) {
 	if err := m.chatStore.QueueCallRoomRemoval(ctx, session.TenantID, session.LiveKitRoom); err != nil {
 		return
 	}
-	if err := m.DrainCleanup(ctx, session.TenantID, ""); err != nil {
+	if err := m.drainOpenCleanup(ctx, session.TenantID); err != nil {
 		return
 	}
 	session.Mode = mode
 	session.Epoch++
-	session.LiveKitRoom = ""
+	session.LiveKitRoom, session.SFUServer, session.SFUGeneration = "", "", 0
 	if err := m.chatStore.UpdateCallSession(ctx, &session); err != nil {
 		return
 	}
@@ -1041,7 +1055,7 @@ func (m *CallManager) reconcileOwned(ctx context.Context, kept []string) {
 			}
 			dctx, cancel := context.WithTimeout(ctx, m.reconcileTimeout/4)
 			defer cancel()
-			err := m.DrainCleanup(dctx, tenant, "")
+			err := m.drainOpenCleanup(dctx, tenant)
 			if errors.Is(err, errSFUNoAnswer) {
 				mediaDown = err
 			} else if err != nil && dctx.Err() != nil {

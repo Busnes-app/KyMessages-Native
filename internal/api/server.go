@@ -430,6 +430,9 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		lobbyMgr.UseShared(st.GuestSessions())
 		callMgr.EnableRoomRouting()
 		callMgr.SetDirectLimits(cfg.RTC.DirectMaxVideo, cfg.RTC.DirectMaxVoice)
+		if len(cfg.RTC.CallServers) > 0 {
+			callMgr.SetCallServers(callServerClients(cfg.RTC.CallServers))
+		}
 		chatHub.EnableRoomCalls(callMgr.HandleRoomDisconnect)
 		// A stale organization directory ends every call on its next reconciliation.
 		callMgr.SetUnavailableCheck(s.tenancyStale)
@@ -534,6 +537,12 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 
 func buildCSP(cfg *config.Config) string {
 	connectSrc := "'self'"
+	if cfg != nil {
+		for _, s := range cfg.RTC.CallServers {
+			host := strings.TrimPrefix(s.URL, "https://")
+			connectSrc += " https://" + host + " wss://" + host
+		}
+	}
 	if cfg != nil && cfg.RTC.LiveKitEnabled() {
 		if u, err := url.Parse(cfg.RTC.LiveKitURL); err == nil && u.Host != "" {
 			if u.Scheme == "http" || u.Scheme == "ws" {
@@ -856,6 +865,10 @@ func (s *Server) routes() {
 	// KyCalendar signed meeting sync
 	s.mux.HandleFunc("PUT /api/meetings/{id}", s.handleKyCalendarUpsertMeeting)
 	s.mux.HandleFunc("POST /api/suite/chat", s.handleSuiteChat)
+	if len(s.config.RTC.CallServers) > 0 {
+		s.mux.HandleFunc("POST /api/call-servers/test", s.requireCallTester(s.handleCallServerTest))
+		s.mux.HandleFunc("POST /api/call-servers/test/passed", s.requireCallTester(s.handleCallServerTestPassed))
+	}
 	s.mux.HandleFunc("POST /api/suite/presence/lookup", s.handlePresenceLookup)
 	s.mux.HandleFunc("POST /api/suite/presence/out-of-office", s.handlePresenceOOO)
 	s.mux.HandleFunc("POST /api/suite/presence/calendar", s.handlePresenceCalendar)

@@ -28,7 +28,7 @@ func (c *chatStore) RecoverCallSession(ctx context.Context, lease CallLease) (*C
 	}
 	var media sql.NullString
 	var sticky int
-	err = tx.QueryRowContext(ctx, c.store.rebind(`SELECT id,mode,epoch,sfu_sticky,livekit_room,started_by,started_at FROM call_sessions WHERE tenant_id=? AND room_id=? AND ended_at IS NULL ORDER BY started_at DESC LIMIT 1`), lease.TenantID, lease.RoomID).Scan(&cs.ID, &cs.Mode, &cs.Epoch, &sticky, &media, &cs.StartedBy, &cs.StartedAt)
+	err = tx.QueryRowContext(ctx, c.store.rebind(`SELECT id,mode,epoch,sfu_sticky,livekit_room,started_by,started_at,sfu_server,sfu_generation FROM call_sessions WHERE tenant_id=? AND room_id=? AND ended_at IS NULL ORDER BY started_at DESC LIMIT 1`), lease.TenantID, lease.RoomID).Scan(&cs.ID, &cs.Mode, &cs.Epoch, &sticky, &media, &cs.StartedBy, &cs.StartedAt, &cs.SFUServer, &cs.SFUGeneration)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -37,7 +37,7 @@ func (c *chatStore) RecoverCallSession(ctx context.Context, lease CallLease) (*C
 	}
 	cs.SFUSticky = sticky != 0
 	if media.Valid && media.String != "" {
-		if _, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id) VALUES(?,?,'','') ON CONFLICT DO NOTHING`), cs.TenantID, media.String); err != nil {
+		if _, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id,sfu_server,sfu_generation) VALUES(?,?,'','',?,?) ON CONFLICT DO NOTHING`), cs.TenantID, media.String, cs.SFUServer, cs.SFUGeneration); err != nil {
 			return nil, err
 		}
 	}
