@@ -102,6 +102,7 @@ type activeCall struct {
 	othersJoined  bool      // someone besides the caller has joined: never "No answer"
 	reconciled    int64     // routed: the last reconciliation pass that reached this call, also in vain
 	checked       time.Time // routed: when ownedRoom last succeeded (callCheckLimit)
+	departureLog  bool      // routed: a failing departure was logged (expireRoomDisconnect)
 
 	held map[string]heldPlace // userID -> their place in a direct call after a lost connection
 

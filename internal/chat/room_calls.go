@@ -682,8 +682,10 @@ func (m *CallManager) expireRoomDisconnect(room string, expected *callPeer, loss
 		return
 	}
 	if err := m.leaveOwnedLocked(ctx, room, "", lost, nil); err != nil {
+		report := false // once per call: it is tried again after every grace
 		m.mu.Lock()
 		if c := m.calls[room]; c != nil {
+			report, c.departureLog = !c.departureLog, true
 			for _, p := range lost {
 				if c.peers[p.PeerID] == p {
 					m.scheduleRoomDisconnectLocked(room, p)
@@ -691,6 +693,9 @@ func (m *CallManager) expireRoomDisconnect(room string, expected *callPeer, loss
 			}
 		}
 		m.mu.Unlock()
+		if report {
+			log.Printf("[CALL] lost connections stay in room %s, call %s, and are tried again: %v", room, call, err)
+		}
 	}
 	m.keepPlaces(room, call, lost, placeKept-DefaultGuestLeaveGrace)
 }
