@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"log"
+	"slices"
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/store"
@@ -36,9 +37,9 @@ func (s *Server) ContinueErasures(ctx context.Context, held func() bool) error {
 	if err != nil || len(open) == 0 {
 		return err
 	}
-	oldest, total := open[0], len(open)
 	var failed error
-	for len(open) > 0 && held() {
+	var stuck []store.OpenErasure
+	for len(open) > 0 && ctx.Err() == nil && held() {
 		var left []store.OpenErasure
 		for _, e := range open {
 			_, more, err := s.store.Chat().EraseNext(ctx, e.OwnerID)
@@ -46,16 +47,21 @@ func (s *Server) ContinueErasures(ctx context.Context, held func() bool) error {
 				err = s.store.Chat().ClearPendingBlobDeletes(ctx, nil)
 			}
 			if err != nil && ctx.Err() == nil {
-				failed = err
+				failed, stuck = err, append(stuck, e)
 			} else if more {
 				left = append(left, e)
 			}
 		}
 		open = left
 	}
+	open = append(open, stuck...)
+	if len(open) == 0 {
+		return nil
+	}
+	oldest := slices.MinFunc(open, func(a, b store.OpenErasure) int { return a.Since.Compare(b.Since) })
 	if age := time.Since(oldest.Since); age >= erasureLate && time.Since(s.erasureAlert) >= erasureAlertEvery {
 		s.erasureAlert = time.Now()
-		log.Printf("[ERASURE] ALERT: the erasure of user %s has waited %s (%d open): %v", oldest.OwnerID, age.Round(time.Minute), total, errOrEmpty(failed))
+		log.Printf("[ERASURE] ALERT: the erasure of user %s has waited %s (%d open): %v", oldest.OwnerID, age.Round(time.Minute), len(open), errOrEmpty(failed))
 	}
 	return failed
 }

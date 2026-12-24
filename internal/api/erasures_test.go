@@ -243,3 +243,51 @@ func TestFailingErasureIsReportedAndHoldsUpNoOther(t *testing.T) {
 	}
 	readyz(`{"status":"ok"}`)
 }
+
+// The alert names the oldest erasure that is still open after the run, and a run ends with its
+// context. Not parallel: it reads the log.
+func TestErasureAlertNamesOneStillOpen(t *testing.T) {
+	db := testdb.Config(t)
+	bs := &batchStore{next: map[string]func(context.Context) error{}}
+	srv, _, st, _ := newReplicasOn(t, db, func(st store.Store) store.Store {
+		if bs.Store == nil {
+			bs.Store = st
+			return bs
+		}
+		return st
+	})
+	broken := errors.New("batch failed")
+	bs.set("usr_al_b", func(context.Context) error { return broken })
+	for _, id := range []string{"usr_al_a", "usr_al_b"} {
+		u, _ := createOrgUser(t, st, id, strings.ReplaceAll(id, "_", ""), "user", replicaOrgA)
+		if err := st.Chat().DeactivateForErasure(t.Context(), replicaOrgA, id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.Chat().BeginErasure(t.Context(), replicaOrgA, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := rawDB(t, db).Exec(`UPDATE user_erasure_rooms SET created_at = created_at - CASE WHEN owner_user_id = 'usr_al_a' THEN 3 ELSE 2 END * 3600 * 1000`); err != nil {
+		t.Fatal(err)
+	}
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	err := srv.ContinueErasures(t.Context(), func() bool { return true })
+	log.SetOutput(os.Stderr)
+	if out := logged.String(); !errors.Is(err, broken) || !strings.Contains(out, "the erasure of user usr_al_b has waited 2h0m0s (1 open)") {
+		t.Fatalf("run = %v with the log %q, want only the second erasure named", err, out)
+	}
+
+	ended, cancel := context.WithCancel(t.Context())
+	bs.set("usr_al_b", func(context.Context) error { cancel(); return context.Canceled })
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = srv.ContinueErasures(ended, func() bool { return true })
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the run goes on after its context ended")
+	}
+}
