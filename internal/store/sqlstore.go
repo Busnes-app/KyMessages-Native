@@ -226,9 +226,37 @@ type execQuerier interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
-// usernameTaken returns ErrUsernameTaken when an account other than id holds username, so a
-// clash is a typed error on both engines rather than a driver-specific constraint failure.
+const removedPrefix = "removed:"
+
+// RemovedUsername is the username of a removed person's account, whose own name is free again.
+func RemovedUsername(id string) string { return removedPrefix + id }
+
+// reservedUsername reports whether username looks like a RemovedUsername other than id's: nobody can
+// be given one.
+func reservedUsername(username, id string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(username)), removedPrefix) && username != RemovedUsername(id)
+}
+
+// freeStaleUsername takes username from another KyIdentity account that is not in use. KyIdentity gives
+// a name to one person at a time, so its new holder proves that the old one's here is out of date: the
+// app hears of no rename while it is off for that person. They get their present name when they are
+// enabled again.
+func (u *userStore) freeStaleUsername(ctx context.Context, db execQuerier, user *User) error {
+	if user.SSOProvider != "kyidentity" || user.Status != "active" {
+		return nil
+	}
+	_, err := db.ExecContext(ctx, u.store.rebind(`UPDATE users SET username = '`+removedPrefix+`' || id, display_name = CASE WHEN display_name = '' AND status = 'inactive' THEN username ELSE display_name END
+ WHERE username = ? AND id <> ? AND sso_provider = 'kyidentity' AND status IN ('inactive', 'deleted')`), user.Username, user.ID)
+	return err
+}
+
+// usernameTaken returns ErrUsernameTaken when an account other than id holds username, or it is
+// reserved, so a clash is a typed error on both engines rather than a driver-specific constraint
+// failure.
 func (u *userStore) usernameTaken(ctx context.Context, db execQuerier, username, id string) error {
+	if reservedUsername(username, id) {
+		return ErrUsernameTaken
+	}
 	var one int
 	err := db.QueryRowContext(ctx, u.store.rebind(`SELECT 1 FROM users WHERE username = ? AND id <> ?`), username, id).Scan(&one)
 	if err == nil {
@@ -241,6 +269,9 @@ func (u *userStore) usernameTaken(ctx context.Context, db execQuerier, username,
 }
 
 func (u *userStore) insertUser(ctx context.Context, db execQuerier, user *User) error {
+	if err := u.freeStaleUsername(ctx, db, user); err != nil {
+		return err
+	}
 	if err := u.usernameTaken(ctx, db, user.Username, user.ID); err != nil {
 		return err
 	}
@@ -380,6 +411,9 @@ FROM users WHERE sso_provider = ? AND sso_subject = ?
 }
 
 func (u *userStore) UpdateUser(ctx context.Context, user *User) error {
+	if reservedUsername(user.Username, user.ID) {
+		return ErrUsernameTaken
+	}
 	user.UpdatedAt = time.Now().UTC()
 	var lastLogin sql.NullTime
 	if user.LastLoginAt != nil {
@@ -431,6 +465,9 @@ func (u *userStore) UpdateProfileRevokingGrants(ctx context.Context, user *User)
 }
 
 func (u *userStore) updateProfile(ctx context.Context, user *User, revokeOnChange bool) (bool, error) {
+	if reservedUsername(user.Username, user.ID) {
+		return false, ErrUsernameTaken
+	}
 	user.UpdatedAt = time.Now().UTC()
 	tx, err := u.store.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -547,6 +584,9 @@ WHERE directory_sync_state.revision < excluded.revision OR excluded.revision = -
 func (u *userStore) ApplyDirectoryProfile(ctx context.Context, user *User, ev DirectoryEvent) (applied, revoked bool, err error) {
 	applied, err = u.directoryWrite(ctx, user, ev, func(tx *sql.Tx) error {
 		revoked = false
+		if err := u.freeStaleUsername(ctx, tx, user); err != nil {
+			return err
+		}
 		if err := u.usernameTaken(ctx, tx, user.Username, user.ID); err != nil {
 			return err
 		}

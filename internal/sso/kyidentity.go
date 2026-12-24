@@ -1,6 +1,7 @@
 package sso
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -677,6 +678,22 @@ func (k *KyIdentityClient) upsertDirectoryUser(ctx context.Context, in Directory
 		// The role waits for the update that lifts the pause, where a change revokes as usual: one
 		// that only comes and goes with the app must not.
 		updated.Role = existing.Role
+	}
+	if in.UserName == "" { // a removal without the profile
+		updated.Username = existing.Username
+		if updated.DisplayName == "" {
+			updated.DisplayName = existing.DisplayName
+		}
+		switch {
+		case status == store.UserPaused:
+			updated.Email = cmp.Or(email, existing.Email)
+		case status == "inactive":
+			// KyIdentity may give the name to somebody else; what the person wrote still shows one.
+			updated.Username = store.RemovedUsername(existing.ID)
+			if updated.DisplayName == "" && existing.Username != updated.Username {
+				updated.DisplayName = existing.Username
+			}
+		}
 	}
 	// A role or status change ends the user's sessions in the same transaction as the profile
 	// and the event ID, so a failure leaves the event to be redelivered (store.ApplyDirectoryProfile).

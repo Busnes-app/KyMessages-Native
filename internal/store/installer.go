@@ -117,7 +117,7 @@ func (s *SQLStore) ApplyInstaller(ctx context.Context, b applysetup.Common, chec
 			if err = tx.QueryRowContext(ctx, s.rebind(`SELECT COUNT(*) FROM users WHERE lower(username)=lower(?) OR (sso_subject<>'' AND sso_subject=?)`), identity.Username, identity.Subject).Scan(&count); err != nil {
 				return r, err
 			}
-			if count != 0 {
+			if count != 0 || reservedUsername(identity.Username, "") {
 				return r, errors.New("installer refuses to adopt an existing identity")
 			}
 			id := "usr_" + hex.EncodeToString(hash[:12])
