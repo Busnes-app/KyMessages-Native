@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -273,8 +274,15 @@ func TestSSOLogoutFencesInFlightCallback(t *testing.T) {
 					if sessionCookie(w) != nil {
 						t.Fatal("in-flight callback issued a session after logout")
 					}
-					if w.Code != 500 || !strings.Contains(w.Body.String(), "Session creation failed") {
-						t.Fatalf("callback did not reach the issuance fence: %d %s", w.Code, w.Body.String())
+					code, answer := 401, "Suite sign-in failed" // the fence is met before an account is made
+					if fixture.provisioned {
+						code, answer = 500, "Session creation failed"
+					}
+					if w.Code != code || !strings.Contains(w.Body.String(), answer) {
+						t.Fatalf("callback did not reach the fence: %d %s", w.Code, w.Body.String())
+					}
+					if _, err := st.Users().GetUserBySSO(context.Background(), "kyidentity", "logout-sub"); !fixture.provisioned && !errors.Is(err, store.ErrNotFound) {
+						t.Fatalf("a first sign-in ended by a logout left an account: %v", err)
 					}
 				case <-time.After(10 * time.Second):
 					t.Fatal("callback did not finish")
