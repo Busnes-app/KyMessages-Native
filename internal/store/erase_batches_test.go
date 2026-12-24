@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -111,6 +112,42 @@ func (f *erasureFixture) begin(t *testing.T, st store.Store) {
 	if _, err := st.Chat().BeginErasure(ctx, batchOrg, f.alice); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// waiter returns the query that waits for a lock of tx's, once there is one (PostgreSQL).
+func (f *erasureFixture) waiter(t *testing.T, tx *sql.Tx) (query string) {
+	t.Helper()
+	var pid int
+	if err := tx.QueryRow(`SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		err := f.raw.QueryRow(`SELECT query FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))`, pid).Scan(&query)
+		if err == nil {
+			return query
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			t.Fatal(err)
+		}
+	}
+	t.Fatal("nothing waits for the lock")
+	return ""
+}
+
+// lock is a transaction that holds the rows a SELECT names until it is rolled back (PostgreSQL).
+func (f *erasureFixture) lock(t *testing.T, q string, args ...any) *sql.Tx {
+	t.Helper()
+	tx, err := f.raw.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback() })
+	if res, err := tx.Exec(f.q(q+` FOR UPDATE`), args...); err != nil {
+		t.Fatal(err)
+	} else if n, _ := res.RowsAffected(); n == 0 {
+		t.Fatalf("no row to lock: %s", q)
+	}
+	return tx
 }
 
 func (f *erasureFixture) count(t *testing.T, q string, args ...any) (n int) {
@@ -227,21 +264,67 @@ func TestErasureIsHiddenFromItsFirstStep(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	f := newErasureFixture(t)
+	chat := f.st.Chat()
+	// Her messages were edited once. She has a direct message with bob, and one whose other person is
+	// gone, which goes whole like her own room.
+	if _, err := f.raw.Exec(`UPDATE messages SET original_body = 'before the edit'`); err != nil {
+		t.Fatal(err)
+	}
+	carol := &store.User{ID: "carol", Username: "carol", SSOProvider: "kyidentity", SSOSubject: "carol", OrgID: batchOrg, Role: "user", Status: "active"}
+	if err := f.st.Users().CreateUser(ctx, carol); err != nil {
+		t.Fatal(err)
+	}
+	dms := map[string]string{}
+	for _, other := range []*store.User{f.bob, carol} {
+		dm, _, err := chat.GetOrCreateDM(ctx, batchOrg, f.alice.ID, other.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dms[other.ID] = dm.ID
+		for _, u := range []*store.User{f.alice, other} {
+			if _, _, err := chat.CreateMessage(ctx, store.CreateMessageParams{TenantID: batchOrg, RoomID: dm.ID, SenderID: u.ID, SenderName: u.DisplayName, Body: "direct", Encoding: store.MessageEncodingPlainV1}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, q := range []string{`UPDATE users SET status = 'deleted' WHERE id = 'carol'`, `UPDATE rooms SET topic = 'about her' WHERE created_by = 'alice'`} {
+		if _, err := f.raw.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expectDMs := func(when string) {
+		t.Helper()
+		page, _, err := chat.ListMessages(ctx, store.MessagePageQuery{TenantID: batchOrg, RoomID: dms["bob"], Limit: 10})
+		if err != nil || len(page) != 2 {
+			t.Fatalf("%s: the direct message with bob: %+v %v", when, page, err)
+		}
+		for _, m := range page {
+			if gone := m.Body == "" && m.OriginalBody == "" && m.SenderName == "" && m.DeletedAt != nil; gone != (m.SenderID == f.alice.ID) {
+				t.Fatalf("%s: direct message %+v", when, m)
+			}
+		}
+		for _, id := range []string{dms["carol"], "solo"} {
+			if r, err := chat.GetRoom(ctx, batchOrg, id); err == nil && (r.Name != "" || r.Topic != "" || r.DMPairKey != "" || r.ClosedAt == nil) || err != nil && !errors.Is(err, store.ErrNotFound) {
+				t.Fatalf("%s: room that goes whole: %+v %v", when, r, err)
+			}
+		}
+	}
 	f.begin(t, f.st)
-	if n := f.count(t, `SELECT COUNT(*) FROM messages WHERE sender_id = 'alice' AND body <> ''`); n != 12 {
-		t.Fatalf("%d texts after the first step, want all 12 (it must stay short)", n)
+	if n := f.count(t, `SELECT COUNT(*) FROM messages WHERE sender_id = 'alice' AND body <> ''`); n != 14 {
+		t.Fatalf("%d texts after the first step, want all 14 (it must stay short)", n)
 	}
 	f.expectHidden(t, "first step")
+	expectDMs("first step")
 	replicas := []store.Store{f.st, f.second}
-	batches := 0
+	batches, repeated := 0, false
 	for open := true; open; batches++ {
 		if batches > 200 {
 			t.Fatal("no end")
 		}
-		if batches == 5 { // KyIdentity asks again: neither the work nor its progress starts over
-			rooms, next := f.count(t, `SELECT COUNT(*) FROM user_erasure_rooms`), f.count(t, `SELECT SUM(next_seq) FROM user_erasure_rooms`)
+		if rooms, next := f.count(t, `SELECT COUNT(*) FROM user_erasure_rooms`), f.count(t, `SELECT SUM(next_seq) FROM user_erasure_rooms`); batches >= 5 && next > 0 && !repeated {
+			repeated = true // KyIdentity asks again: neither the work nor its progress starts over
 			f.begin(t, f.second)
-			if r, n := f.count(t, `SELECT COUNT(*) FROM user_erasure_rooms`), f.count(t, `SELECT SUM(next_seq) FROM user_erasure_rooms`); r != rooms || n != next || next == 0 {
+			if r, n := f.count(t, `SELECT COUNT(*) FROM user_erasure_rooms`), f.count(t, `SELECT SUM(next_seq) FROM user_erasure_rooms`); r != rooms || n != next {
 				t.Fatalf("a repeat changed the work: %d rooms at %d, before %d at %d", r, n, rooms, next)
 			}
 		}
@@ -253,9 +336,18 @@ func TestErasureIsHiddenFromItsFirstStep(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.expectHidden(t, fmt.Sprintf("batch %d", batches))
+		expectDMs(fmt.Sprintf("batch %d", batches))
+		// The last batch says so itself, in its transaction: nobody asks for one more.
+		left, recorded := f.count(t, `SELECT COUNT(*) FROM user_erasure_rooms`), f.count(t, `SELECT COUNT(*) FROM user_erasure_state WHERE user_id = 'alice' AND rows_erased_at IS NOT NULL`)
+		if open != (left > 0) || open != (recorded == 0) {
+			t.Fatalf("batch %d: open %v with %d rows of work, recorded %d", batches, open, left, recorded)
+		}
 		if f.audited(t) != 0 {
 			t.Fatal("recorded complete before its rows and files were gone")
 		}
+	}
+	if !repeated {
+		t.Fatal("no repeat in between")
 	}
 	f.expectGone(t)
 	f.begin(t, f.st) // a late repeat finds it done and lists nothing again
@@ -280,10 +372,23 @@ func TestErasureBatchIsLimitedByTheRowsItChanges(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	for n := range 10 { // nothing to change, only to go through
+		if _, _, err := f.st.Chat().CreateMessage(ctx, store.CreateMessageParams{TenantID: batchOrg, RoomID: "bobs", SenderID: f.bob.ID, SenderName: f.bob.DisplayName, Body: fmt.Sprintf("his row %d", n), Encoding: store.MessageEncodingPlainV1}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	f.begin(t, f.st)
-	left := func() int {
+	left := func() (n [4]int) {
 		t.Helper()
-		return f.count(t, `SELECT COUNT(*) FROM messages WHERE sender_id IN ('alice', 'robot') AND body <> ''`)
+		for i, q := range []string{
+			`SELECT COUNT(*) FROM messages WHERE sender_id IN ('alice', 'robot') AND body <> ''`,
+			`SELECT COUNT(*) FROM attachments WHERE uploader_id = 'alice'`,
+			`SELECT COUNT(*) FROM message_reactions WHERE user_id = 'alice'`,
+			`SELECT -COALESCE(SUM(next_seq), 0) FROM user_erasure_rooms`, // goes back up with a finished room
+		} {
+			n[i] = f.count(t, q)
+		}
+		return n
 	}
 	for before, open := left(), true; open; {
 		var err error
@@ -291,15 +396,202 @@ func TestErasureBatchIsLimitedByTheRowsItChanges(t *testing.T) {
 			t.Fatal(err)
 		}
 		now := left()
-		if before-now > 2 {
-			t.Fatalf("one batch changed %d messages, want 2 at most", before-now)
+		for i, most := range [4]int{2, 2, 2, 3} {
+			if before[i]-now[i] > most {
+				t.Fatalf("one batch: %v (texts, files, reactions, way gone) before, %v after, want %d at most", before, now, most)
+			}
 		}
 		before = now
 	}
-	if n := left(); n != 0 {
-		t.Fatalf("%d messages were left out", n)
+	if n := left(); n != [4]int{} {
+		t.Fatalf("left out: %v", n)
 	}
 	f.expectGone(t)
+}
+
+// The oldest erasure comes first: the alert and /readyz go by it.
+func TestOpenErasuresTheOldestFirst(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newErasureFixture(t)
+	f.begin(t, f.st)
+	if err := f.st.Chat().DeactivateForErasure(ctx, batchOrg, f.bob.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.st.Chat().BeginErasure(ctx, batchOrg, f.bob); err != nil {
+		t.Fatal(err)
+	}
+	for _, order := range [][2]string{{"bob", "alice"}, {"alice", "bob"}} {
+		if _, err := f.raw.Exec(f.q(`UPDATE user_erasure_rooms SET created_at = CASE WHEN owner_user_id = ? THEN 1000 ELSE 2000 END`), order[0]); err != nil {
+			t.Fatal(err)
+		}
+		if open, err := f.st.Chat().OpenErasures(ctx); err != nil || len(open) != 2 || open[0].OwnerID != order[0] || open[1].OwnerID != order[1] || open[0].Since.UnixMilli() != 1000 {
+			t.Fatalf("open: %+v %v, want %v", open, err, order)
+		}
+	}
+}
+
+// A file whose message somebody else deletes just as the erasure begins has no row left to go by,
+// only the copy the storage retains: that is queued too.
+func TestErasureQueuesAFileDeletedMeanwhile(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newErasureFixture(t)
+	message, deleted := f.hers["bobs"][0], make(chan error, 1)
+	if _, err := f.raw.Exec(`UPDATE attachments SET version_id = 'v1' WHERE id = 'file_bobs_0'`); err != nil {
+		t.Fatal(err)
+	}
+	if f.q("?") == "?" { // one writer at a time: what such a delete writes
+		f.begin(t, f.st)
+		for _, q := range []string{`INSERT INTO retained_attachment_versions (tenant_id, attachment_id, blob_key, version_id, uploader_id, uploader_provider, uploader_subject, size_bytes, sha256_hex, retained_at)
+ SELECT tenant_id, id, blob_key, version_id, uploader_id, '', '', size_bytes, sha256_hex, 1 FROM attachments WHERE id = 'file_bobs_0'`, `DELETE FROM attachments WHERE id = 'file_bobs_0'`} {
+			if _, err := f.raw.Exec(q); err != nil {
+				t.Fatal(err)
+			}
+		}
+		deleted <- nil
+	} else { // it has read the message before the first step, and writes after it
+		tx := f.lock(t, `SELECT 1 FROM messages WHERE id = ?`, message)
+		go func() {
+			_, err := f.second.Chat().DeleteMessage(ctx, batchOrg, "bobs", message, f.bob.ID, true)
+			deleted <- err
+		}()
+		f.waiter(t, tx)
+		f.begin(t, f.st)
+		_ = tx.Rollback()
+	}
+	if err := <-deleted; err != nil {
+		t.Fatal(err)
+	}
+	if n := f.count(t, `SELECT COUNT(*) FROM retained_attachment_versions`); n != 1 {
+		t.Fatalf("%d retained files, want the deleted one", n)
+	}
+	for open := true; open; { // without a repeat of the first step, which looks for itself
+		var err error
+		if _, open, err = f.st.Chat().EraseNext(ctx, f.alice.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.expectGone(t)
+}
+
+// Other transactions delete the same rows: the batches lock them in the same order (PostgreSQL).
+func TestErasureLocksInTheOrderOfOthers(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	next := func(f *erasureFixture, st store.Store) chan error {
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := st.Chat().EraseNext(ctx, f.alice.ID)
+			done <- err
+		}()
+		return done
+	}
+	onlyUploadsLeft := func(t *testing.T, f *erasureFixture) {
+		t.Helper()
+		f.begin(t, f.st)
+		for f.count(t, `SELECT COUNT(*) FROM user_erasure_rooms WHERE room_id <> ''`) > 0 {
+			if _, _, err := f.st.Chat().EraseNext(ctx, f.alice.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// The batch stops at the first row, which is held, and has none of the others yet.
+	stopsAtTheFirst := func(t *testing.T, f *erasureFixture, tx *sql.Tx, others string, want int) {
+		t.Helper()
+		done := next(f, f.st)
+		f.waiter(t, tx)
+		if n := f.count(t, `SELECT COUNT(*) FROM (`+others+` FOR UPDATE SKIP LOCKED) free`); n != want {
+			t.Errorf("%d of %d other rows are free while the batch waits for the first", n, want)
+		}
+		_ = tx.Rollback()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, run := range map[string]func(*testing.T, *erasureFixture){
+		"uploads": func(t *testing.T, f *erasureFixture) { // as PurgeOrphanAttachments: the oldest first
+			onlyUploadsLeft(t, f)
+			if _, err := f.raw.Exec(`UPDATE attachments SET created_at = CASE id WHEN 'staged_3' THEN 1 WHEN 'staged_2' THEN 2 ELSE 3 END WHERE uploader_id = 'alice'`); err != nil {
+				t.Fatal(err)
+			}
+			stopsAtTheFirst(t, f, f.lock(t, `SELECT 1 FROM attachments WHERE id = 'staged_3'`), `SELECT 1 FROM attachments WHERE uploader_id = 'alice'`, 3)
+		},
+		"reactions": func(t *testing.T, f *erasureFixture) {
+			onlyUploadsLeft(t, f)
+			if _, err := f.raw.Exec(`DELETE FROM attachments WHERE uploader_id = 'alice'`); err != nil {
+				t.Fatal(err)
+			}
+			var first string // written again: the last in the table, the first by its key
+			if err := f.raw.QueryRow(`SELECT MIN(message_id) FROM message_reactions`).Scan(&first); err != nil {
+				t.Fatal(err)
+			}
+			for _, q := range []string{`DELETE FROM message_reactions WHERE message_id = ?`, `INSERT INTO message_reactions (message_id, user_id, emoji, created_at) VALUES (?, 'alice', '+1', 1)`} {
+				if _, err := f.raw.Exec(f.q(q), first); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stopsAtTheFirst(t, f, f.lock(t, `SELECT 1 FROM message_reactions WHERE message_id = ?`, first), `SELECT 1 FROM message_reactions WHERE user_id = 'alice'`, 7)
+		},
+		"purge after the batch": func(t *testing.T, f *erasureFixture) {
+			f.begin(t, f.st)
+			f.deleteOrg(t)
+			held := f.lock(t, `SELECT 1 FROM messages WHERE id = ?`, f.hers["bobs"][0])
+			batch := next(f, f.st)
+			f.waiter(t, held)
+			var pid int
+			if err := f.raw.QueryRow(`SELECT pid FROM pg_locks l JOIN pg_class c ON c.oid = l.relation JOIN pg_namespace n ON n.oid = c.relnamespace
+ WHERE l.pid IN (SELECT pid FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) > 0) AND c.relname = 'user_erasure_rooms' AND n.nspname = current_schema() AND l.mode = 'RowShareLock'`).Scan(&pid); err != nil {
+				t.Fatal("the batch does not hold its row of the list:", err)
+			}
+			purged := make(chan error, 1)
+			go func() { purged <- f.second.Chat().PurgeTenantRows(ctx, batchOrg) }()
+			var waits string
+			for end := time.Now().Add(20 * time.Second); waits == "" && time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+				_ = f.raw.QueryRow(`SELECT query FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))`, pid).Scan(&waits)
+			}
+			if !strings.Contains(waits, "user_erasure_rooms") {
+				t.Errorf("the purge waits at %q, want at the list, before any row the batch has", waits)
+			}
+			_ = held.Rollback()
+			if err := errors.Join(<-batch, <-purged); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"purge before the batch": func(t *testing.T, f *erasureFixture) {
+			f.begin(t, f.st)
+			f.deleteOrg(t)
+			held := f.lock(t, `SELECT 1 FROM messages WHERE id = ?`, f.his["bobs"][0])
+			purged := make(chan error, 1)
+			go func() { purged <- f.second.Chat().PurgeTenantRows(ctx, batchOrg) }()
+			f.waiter(t, held)
+			batch := next(f, f.st)
+			for end := time.Now().Add(20 * time.Second); f.count(t, `SELECT COUNT(*) FROM pg_stat_activity WHERE query LIKE 'SELECT actor_id, room_id%FOR UPDATE' AND wait_event_type = 'Lock' AND datname = current_database()`) == 0; time.Sleep(10 * time.Millisecond) {
+				if time.Now().After(end) {
+					t.Fatal("the batch does not wait for the purge")
+				}
+			}
+			_ = held.Rollback()
+			if err := errors.Join(<-purged, <-batch); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newErasureFixture(t)
+			if f.q("?") == "?" {
+				t.Skip("SQLite has one writer")
+			}
+			run(t, f)
+			if _, err := f.st.Chat().EraseUser(ctx, batchOrg, f.alice); err != nil {
+				t.Fatal(err)
+			}
+			if n := f.count(t, `SELECT COUNT(*) FROM user_erasure_rooms`) + f.count(t, `SELECT COUNT(*) FROM message_reactions WHERE user_id = 'alice'`) + f.count(t, `SELECT COUNT(*) FROM attachments WHERE uploader_id = 'alice'`); n != 0 {
+				t.Errorf("%d rows left", n)
+			}
+		})
+	}
 }
 
 // With no file to wait for, only the open rows keep an erasure from being recorded complete.
@@ -398,9 +690,7 @@ func TestErasureGoesOnAfterADeadlock(t *testing.T) {
 		_, open, err := f.st.Chat().EraseNext(ctx, f.alice.ID)
 		done <- answer{open, err}
 	}()
-	for f.count(t, `SELECT COUNT(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`) == 0 {
-		time.Sleep(10 * time.Millisecond)
-	}
+	f.waiter(t, tx)
 	lock(`SELECT 1 FROM attachments WHERE uploader_id = 'alice' FOR UPDATE`)
 	if a := <-done; a.err != nil || !a.open {
 		t.Fatalf("after the deadlock: %+v, want no error and the erasure open", a)
@@ -417,6 +707,18 @@ func TestErasureGoesOnAfterADeadlock(t *testing.T) {
 	f.expectGone(t)
 }
 
+// deleteOrg deletes the organization, up to its purge.
+func (f *erasureFixture) deleteOrg(t *testing.T) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := f.st.Chat().ApplyTenantLifecycle(ctx, batchOrg, store.TenantStatusDeleted, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.Chat().CompleteTenantRevocation(ctx, batchOrg, true); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // What somebody else deletes during an erasure is no obstacle: a room, or the organization.
 func TestErasureEndsWhenItsRoomOrOrgIsDeletedMeanwhile(t *testing.T) {
 	t.Parallel()
@@ -430,12 +732,7 @@ func TestErasureEndsWhenItsRoomOrOrgIsDeletedMeanwhile(t *testing.T) {
 			}
 		},
 		"organization": func(t *testing.T, f *erasureFixture) {
-			if _, err := f.st.Chat().ApplyTenantLifecycle(ctx, batchOrg, store.TenantStatusDeleted, 1); err != nil {
-				t.Fatal(err)
-			}
-			if err := f.st.Chat().CompleteTenantRevocation(ctx, batchOrg, true); err != nil {
-				t.Fatal(err)
-			}
+			f.deleteOrg(t)
 			if err := f.st.Chat().PurgeTenantRows(ctx, batchOrg); err != nil {
 				t.Fatal(err)
 			}
@@ -493,4 +790,129 @@ func TestRestoredErasuresAreCheckedAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.expectGone(t)
+}
+
+// A meeting whose room goes whole is gone from the first step: its links end, and the same meeting
+// asked for again gets a room of its own, which the batches still to come leave alone.
+func TestErasedMeetingIsNotOpenedAgain(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newErasureFixture(t)
+	chat := f.st.Chat()
+	if _, err := f.raw.Exec(f.q(`UPDATE tenants SET allow_meeting_guests = 1 WHERE id = ?`), batchOrg); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UnixMilli()
+	past, open := store.MeetingWindow{StartsAt: now - 2000, EndsAt: now - 1000}, store.MeetingWindow{StartsAt: now - 1000, EndsAt: now + 600_000}
+	calendar := func(who *store.User, token string) *store.UpsertMeetingResult {
+		t.Helper()
+		res, err := chat.UpsertMeeting(ctx, store.UpsertMeetingParams{ID: "mtg", TenantID: batchOrg, OrganizerID: who.ID, OrganizerSub: who.SSOSubject, Title: "Title of " + who.ID,
+			Windows: []store.MeetingWindow{open}, NewGuestTokens: map[string]store.MeetingGuest{"guest " + who.ID: {TokenHash: token}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	link := func(who *store.User, token string, w store.MeetingWindow) *store.ChannelMeetingGuestResult {
+		t.Helper()
+		res, err := chat.EnsureChannelMeetingGuest(ctx, store.ChannelMeetingGuestParams{SourceRoomID: "shared", TenantID: batchOrg, MeetingID: "mtg-shared", OrganizerID: who.ID, Title: "Title of " + who.ID,
+			Guest: store.MeetingGuest{GuestKey: "link " + who.ID, TokenHash: token}, Window: w, MaxActive: 5, NowMs: w.StartsAt})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	say := func(room string, who *store.User, text string) string {
+		t.Helper()
+		m, _, err := chat.CreateMessage(ctx, store.CreateMessageParams{TenantID: batchOrg, RoomID: room, SenderID: who.ID, SenderName: who.DisplayName, Body: text, Encoding: store.MessageEncodingPlainV1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m.ID
+	}
+	old := []string{calendar(f.alice, "t1").Meeting.RoomID, link(f.alice, "t2", past).Meeting.RoomID}
+	for _, room := range old {
+		for n := range 7 {
+			say(room, f.alice, fmt.Sprintf("text %d", n))
+		}
+	}
+	if _, err := f.raw.Exec(f.q(`INSERT INTO meeting_guest_sessions (secret_hash, guest_id, tenant_id, meeting_id, room_id, guest_key, invite_hash, display_name, status, knocked_at, seen_at, expires_at) VALUES ('s', 'visitor', ?, 'mtg', ?, 'guest alice', 't1', 'Visitor', 'admitted', 1, 1, ?)`), batchOrg, old[0], now+600_000); err != nil {
+		t.Fatal(err)
+	}
+	f.begin(t, f.st)
+	for _, table := range []string{"meetings", "meeting_windows", "meeting_guests", "meeting_guest_sessions"} {
+		if n := f.count(t, `SELECT COUNT(*) FROM `+table); n != 0 {
+			t.Errorf("%d rows left in %s after the first step", n, table)
+		}
+	}
+	for _, token := range []string{"t1", "t2"} {
+		if _, m, _, err := chat.GetMeetingGuestByTokenHash(ctx, token); !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("link %s after the first step: %+v %v, want not found", token, m, err)
+		}
+	}
+	rooms := []string{calendar(f.bob, "t3").Meeting.RoomID, link(f.bob, "t4", open).Meeting.RoomID}
+	var kept []string
+	for i, room := range rooms {
+		if room == old[i] {
+			t.Errorf("meeting %d opened the erased room again", i)
+		}
+		kept = append(kept, say(room, f.bob, "text of bob"))
+	}
+	for more := true; more; {
+		var err error
+		if _, more, err = chat.EraseNext(ctx, f.alice.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range rooms {
+		if n := f.count(t, `SELECT COUNT(*) FROM rooms WHERE id = ?`, old[i]); n != 0 {
+			t.Errorf("room %d is still there", i)
+		}
+		if n := f.count(t, `SELECT COUNT(*) FROM messages WHERE id = ? AND body = 'text of bob'`, kept[i]); n != 1 {
+			t.Errorf("bob's message in meeting %d is gone", i)
+		}
+	}
+}
+
+// A request that read the meeting before the first step and writes after it opens nothing either.
+func TestMeetingRequestBesideAnErasure(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newErasureFixture(t)
+	chat := f.st.Chat()
+	ask := func(who *store.User) error { // without windows or guests, only its own check stops it
+		_, err := chat.UpsertMeeting(ctx, store.UpsertMeetingParams{ID: "mtg", TenantID: batchOrg, OrganizerID: who.ID, OrganizerSub: who.SSOSubject, Title: "t"})
+		return err
+	}
+	if err := ask(f.alice); err != nil {
+		t.Fatal(err)
+	}
+	var room string
+	if err := f.raw.QueryRow(f.q(`SELECT room_id FROM meetings WHERE id = 'mtg'`)).Scan(&room); err != nil {
+		t.Fatal(err)
+	}
+	if f.q("?") == "?" {
+		t.Skip("SQLite runs one writer at a time")
+	}
+	tx := f.lock(t, `SELECT 1 FROM rooms WHERE id = ?`, room) // the first step, before its commit
+	if _, err := tx.Exec(`DELETE FROM meetings WHERE id = 'mtg'`); err != nil {
+		t.Fatal(err)
+	}
+	asked := make(chan error, 1)
+	go func() { asked <- ask(f.bob) }()
+	if q := f.waiter(t, tx); !strings.Contains(q, "UPDATE rooms") {
+		t.Fatalf("the request waits at %q, want at the room", q)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-asked; err == nil || errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("the request beside it: %v, want an error that is asked again", err)
+	}
+	if n := f.count(t, `SELECT COUNT(*) FROM room_members WHERE room_id = ? AND user_id = 'bob'`, room); n != 0 {
+		t.Error("bob is in the erased room")
+	}
+	if err := ask(f.bob); err != nil {
+		t.Fatal(err)
+	}
 }

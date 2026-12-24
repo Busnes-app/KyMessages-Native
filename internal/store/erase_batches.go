@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"maps"
 	"slices"
+	"strconv"
 	"time"
 )
 
@@ -116,7 +118,7 @@ func (c *chatStore) eraseActorTx(ctx context.Context, tx *sql.Tx, tenantID, user
 	}
 	// Retained files survive the ordinary delete and have no live attachment row.
 	// Keep them retryable even if an earlier discovery ran before that deletion.
-	late, uploaders, err := blobRefs(tx.QueryContext(ctx, c.store.rebind(`SELECT '', tenant_id, blob_key, uploader_id FROM retained_attachment_versions WHERE tenant_id=? AND uploader_id=?`), tenantID, userID))
+	late, uploaders, err := c.retainedBlobsTx(ctx, tx, tenantID, userID, ``)
 	if err != nil {
 		return nil, err
 	}
@@ -135,6 +137,8 @@ func (c *chatStore) eraseActorTx(ctx context.Context, tx *sql.Tx, tenantID, user
 		// Rooms that go whole have no member left: nobody finds or enters them until their batches end.
 		{`UPDATE rooms SET name = '', topic = '', is_private = 1, dm_pair_key = NULL, closed_at = COALESCE(closed_at, ?) WHERE tenant_id = ? AND id IN (SELECT room_id FROM user_erasure_rooms WHERE actor_id = ? AND whole = 1)`, []any{time.Now().UnixMilli(), tenantID, userID}},
 		{`DELETE FROM room_members WHERE tenant_id = ? AND room_id IN (SELECT room_id FROM user_erasure_rooms WHERE actor_id = ? AND whole = 1)`, []any{tenantID, userID}},
+		// A meeting would open such a room again: its links end, and a later one gets a new room.
+		{`DELETE FROM meetings WHERE tenant_id = ? AND room_id IN (SELECT room_id FROM user_erasure_rooms WHERE actor_id = ? AND whole = 1)`, []any{tenantID, userID}},
 		{`UPDATE rooms SET membership_gen = membership_gen + 1 WHERE tenant_id = ? AND id IN (SELECT room_id FROM room_members WHERE tenant_id = ? AND user_id = ?)`, []any{tenantID, tenantID, userID}},
 		{`DELETE FROM room_members WHERE tenant_id = ? AND user_id = ?`, []any{tenantID, userID}},
 		{`DELETE FROM attachment_upload_reservations WHERE tenant_id = ? AND uploader_id = ?`, []any{tenantID, userID}},
@@ -203,8 +207,8 @@ func (c *chatStore) eraseNextTx(ctx context.Context, ownerID string) (refs []Blo
 		return nil, true, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	// The row's lock orders two workers. Reactions and uploads (room_id '') come last, so they stay
-	// hidden while messages remain.
+	// The state row's lock orders two workers. Reactions and uploads (room_id '') come last, so they
+	// stay hidden while messages remain.
 	var w struct {
 		actor, room, tenant string
 		whole               int
@@ -213,13 +217,17 @@ func (c *chatStore) eraseNextTx(ctx context.Context, ownerID string) (refs []Blo
 	if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE user_erasure_state SET user_id = user_id WHERE user_id = ?`), ownerID); err != nil {
 		return nil, true, err
 	}
-	err = tx.QueryRowContext(ctx, c.store.rebind(`SELECT actor_id, room_id, tenant_id, whole, next_seq, created_at FROM user_erasure_rooms WHERE owner_user_id = ? ORDER BY CASE WHEN room_id = '' THEN 1 ELSE 0 END, actor_id, room_id LIMIT 1`), ownerID).
+	q := `SELECT actor_id, room_id, tenant_id, whole, next_seq, created_at FROM user_erasure_rooms WHERE owner_user_id = ? ORDER BY CASE WHEN room_id = '' THEN 1 ELSE 0 END, actor_id, room_id LIMIT 1`
+	if c.store.driver == "postgres" {
+		q += ` FOR UPDATE` // before the rows it names, as the org's purge locks them
+	}
+	err = tx.QueryRowContext(ctx, c.store.rebind(q), ownerID).
 		Scan(&w.actor, &w.room, &w.tenant, &w.whole, &w.next, &w.since)
-	if errors.Is(err, sql.ErrNoRows) {
-		if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE user_erasure_state SET rows_erased_at = ? WHERE user_id = ? AND rows_erased_at IS NULL`), time.Now().UnixMilli(), ownerID); err != nil {
+	if errors.Is(err, sql.ErrNoRows) { // nothing left, or the org was purged meanwhile
+		if open, err = c.rowsErasedTx(ctx, tx, ownerID); err != nil {
 			return nil, true, err
 		}
-		return nil, false, tx.Commit()
+		return nil, open, tx.Commit()
 	}
 	if err != nil {
 		return nil, true, err
@@ -245,7 +253,20 @@ func (c *chatStore) eraseNextTx(ctx context.Context, ownerID string) (refs []Blo
 	if err != nil {
 		return nil, true, err
 	}
-	return refs, true, tx.Commit()
+	// In the transaction of the last batch: nobody calls EraseNext again once the list is empty.
+	if open, err = c.rowsErasedTx(ctx, tx, ownerID); err != nil {
+		return nil, true, err
+	}
+	return refs, open, tx.Commit()
+}
+
+// rowsErasedTx reports whether rows of the erasure are left, and records when none are.
+func (c *chatStore) rowsErasedTx(ctx context.Context, tx *sql.Tx, ownerID string) (open bool, err error) {
+	if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT EXISTS (SELECT 1 FROM user_erasure_rooms WHERE owner_user_id = ?)`), ownerID).Scan(&open); err != nil || open {
+		return true, err
+	}
+	_, err = tx.ExecContext(ctx, c.store.rebind(`UPDATE user_erasure_state SET rows_erased_at = ? WHERE user_id = ? AND rows_erased_at IS NULL`), time.Now().UnixMilli(), ownerID)
+	return false, err
 }
 
 // OpenErasure is a person whose rows are not all erased yet, and since when.
@@ -308,7 +329,7 @@ func (c *chatStore) eraseRoomTx(ctx context.Context, tx *sql.Tx, tenantID, roomI
 		_, err = tx.ExecContext(ctx, c.store.rebind(`UPDATE messages SET body = '', original_body = '', sender_name = '', deleted_at = COALESCE(deleted_at, ?) WHERE `+window), append([]any{since}, args...)...)
 		return refs, uploaders, end, done, err
 	}
-	for _, q := range []string{`DELETE FROM message_reactions WHERE message_id IN (SELECT id FROM messages WHERE ` + window + `)`, `DELETE FROM messages WHERE ` + window} {
+	for _, q := range []string{c.deleteReactions(`message_id IN (SELECT id FROM messages WHERE ` + window + `)`), `DELETE FROM messages WHERE ` + window} {
 		if _, err := tx.ExecContext(ctx, c.store.rebind(q), args...); err != nil {
 			return nil, nil, next, false, err
 		}
@@ -316,30 +337,61 @@ func (c *chatStore) eraseRoomTx(ctx context.Context, tx *sql.Tx, tenantID, roomI
 	if !done {
 		return refs, uploaders, end, false, nil
 	}
-	staged, by, err := blobRefs(tx.QueryContext(ctx, c.store.rebind(`DELETE FROM attachments WHERE room_id = ? RETURNING id, tenant_id, blob_key, uploader_id`), roomID))
+	staged, by, err := blobRefs(tx.QueryContext(ctx, c.store.rebind(c.deleteUploads(`room_id = ?`)), roomID))
 	if err != nil {
 		return nil, nil, next, false, err
 	}
-	for ref, uploader := range by {
-		uploaders[ref] = uploader
-	}
+	maps.Copy(uploaders, by)
 	_, err = tx.ExecContext(ctx, c.store.rebind(`DELETE FROM rooms WHERE tenant_id = ? AND id = ?`), tenantID, roomID)
 	return append(refs, staged...), uploaders, end, true, err
 }
 
 // eraseUploadsTx deletes the next erasureRows reactions of the actor and as many of their uploads
-// that no message of theirs led to.
+// that no message of theirs led to. It is done once none is left, and then also queues their files
+// that somebody else's delete retained since the first step.
 func (c *chatStore) eraseUploadsTx(ctx context.Context, tx *sql.Tx, tenantID, actorID string) (refs []BlobRef, uploaders map[BlobRef]string, done bool, err error) {
-	refs, uploaders, err = blobRefs(tx.QueryContext(ctx, c.store.rebind(`DELETE FROM attachments WHERE id IN (SELECT id FROM attachments WHERE tenant_id = ? AND uploader_id = ? LIMIT ?) RETURNING id, tenant_id, blob_key, uploader_id`), tenantID, actorID, erasureRows))
+	refs, uploaders, err = blobRefs(tx.QueryContext(ctx, c.store.rebind(c.deleteUploads(`tenant_id = ? AND uploader_id = ?`, erasureRows)), tenantID, actorID))
 	if err != nil {
 		return nil, nil, false, err
 	}
-	res, err := tx.ExecContext(ctx, c.store.rebind(`DELETE FROM message_reactions WHERE (message_id, user_id, emoji) IN (SELECT message_id, user_id, emoji FROM message_reactions WHERE user_id = ? LIMIT ?)`), actorID, erasureRows)
-	if err != nil {
+	if _, err := tx.ExecContext(ctx, c.store.rebind(c.deleteReactions(`user_id = ?`, erasureRows)), actorID); err != nil {
 		return nil, nil, false, err
 	}
-	n, err := res.RowsAffected()
-	return refs, uploaders, n < erasureRows && int64(len(refs)) < erasureRows, err
+	// Not counted from the deletes: they skip what another transaction deleted meanwhile.
+	var left bool
+	if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT EXISTS (SELECT 1 FROM attachments WHERE tenant_id = ? AND uploader_id = ?) OR EXISTS (SELECT 1 FROM message_reactions WHERE user_id = ?)`), tenantID, actorID, actorID).Scan(&left); err != nil || left {
+		return refs, uploaders, false, err
+	}
+	retained, by, err := c.retainedBlobsTx(ctx, tx, tenantID, actorID, ` AND NOT EXISTS (SELECT 1 FROM pending_blob_deletes p WHERE p.tenant_id = v.tenant_id AND p.blob_key = v.blob_key AND p.uploader_id <> '')`)
+	maps.Copy(uploaders, by)
+	return append(refs, retained...), uploaders, true, err
+}
+
+// retainedBlobsTx lists the files of an uploader whose rows an ordinary delete removed.
+func (c *chatStore) retainedBlobsTx(ctx context.Context, tx *sql.Tx, tenantID, uploaderID, and string) ([]BlobRef, map[BlobRef]string, error) {
+	return blobRefs(tx.QueryContext(ctx, c.store.rebind(`SELECT '', tenant_id, blob_key, uploader_id FROM retained_attachment_versions v WHERE tenant_id=? AND uploader_id=?`+and), tenantID, uploaderID))
+}
+
+// deleteUploads deletes the attachments under where, at most limit, and locks them in the order of
+// PurgeOrphanAttachments. deleteReactions does the same in the order of the primary key.
+func (c *chatStore) deleteUploads(where string, limit ...int64) string {
+	return c.deleteInOrder("attachments", "id", where, "created_at, id", limit) + ` RETURNING id, tenant_id, blob_key, uploader_id`
+}
+
+func (c *chatStore) deleteReactions(where string, limit ...int64) string {
+	const key = "message_id, user_id, emoji"
+	return c.deleteInOrder("message_reactions", key, where, key, limit)
+}
+
+func (c *chatStore) deleteInOrder(table, key, where, order string, limit []int64) string {
+	q := `WITH chosen AS (SELECT ` + key + ` FROM ` + table + ` WHERE ` + where + ` ORDER BY ` + order
+	if len(limit) > 0 {
+		q += ` LIMIT ` + strconv.FormatInt(limit[0], 10)
+	}
+	if c.store.driver == "postgres" {
+		q += ` FOR UPDATE`
+	}
+	return q + `) DELETE FROM ` + table + ` WHERE (` + key + `) IN (SELECT ` + key + ` FROM chosen)`
 }
 
 // blobRefs reads (id, tenant_id, blob_key, uploader_id) rows, the uploaders by blob.

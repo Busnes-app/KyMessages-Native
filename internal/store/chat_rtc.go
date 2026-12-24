@@ -403,6 +403,9 @@ func (c *chatStore) EndCallSession(ctx context.Context, tenantID, callID string,
 // Native Meetings & External Guest Links
 // ---------------------------------------------------------------------
 
+// errMeetingGone is not ErrNotFound: asked again, both writers below make a new meeting.
+var errMeetingGone = errors.New("meeting deleted meanwhile")
+
 func (c *chatStore) UpsertMeeting(ctx context.Context, p UpsertMeetingParams) (*UpsertMeetingResult, error) {
 	tenantID := normalizeTenant(p.TenantID)
 	now := nowMilli()
@@ -472,18 +475,21 @@ func (c *chatStore) UpsertMeeting(ctx context.Context, p UpsertMeetingParams) (*
 			v := closedAt.Int64
 			existing.ClosedAt = &v
 		}
-		// Reopen/update title on active meeting.
-		if _, err := tx.ExecContext(ctx, c.store.rebind(`
-			UPDATE meetings SET organizer_sub = ?, title = ?, closed_at = NULL, updated_at = ?
-			WHERE tenant_id = ? AND id = ?`),
-			p.OrganizerSub, p.Title, now, tenantID, p.ID,
-		); err != nil {
-			return nil, err
-		}
+		// Reopen/update title on active meeting. The room first, as an erasure locks them; one that
+		// deleted the meeting since the read above ends this request, and a repeat makes a new one.
 		if _, err := tx.ExecContext(ctx, c.store.rebind(`
 			UPDATE rooms SET name = ?, closed_at = NULL WHERE tenant_id = ? AND id = ?`),
 			p.Title, tenantID, existing.RoomID,
 		); err != nil {
+			return nil, err
+		}
+		if err := oneRow(tx.ExecContext(ctx, c.store.rebind(`
+			UPDATE meetings SET organizer_sub = ?, title = ?, closed_at = NULL, updated_at = ?
+			WHERE tenant_id = ? AND id = ?`),
+			p.OrganizerSub, p.Title, now, tenantID, p.ID,
+		)); errors.Is(err, ErrNotFound) {
+			return nil, errMeetingGone
+		} else if err != nil {
 			return nil, err
 		}
 		existing.OrganizerSub = p.OrganizerSub
@@ -908,10 +914,13 @@ func (c *chatStore) EnsureChannelMeetingGuest(ctx context.Context, p ChannelMeet
 	}
 
 	if needResetWindow {
-		if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE meetings SET closed_at = NULL, updated_at = ? WHERE tenant_id = ? AND id = ?`), now, tenantID, p.MeetingID); err != nil {
+		// In UpsertMeeting's order, and for its reason.
+		if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE rooms SET closed_at = NULL WHERE tenant_id = ? AND id = ?`), tenantID, m.RoomID); err != nil {
 			return nil, err
 		}
-		if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE rooms SET closed_at = NULL WHERE tenant_id = ? AND id = ?`), tenantID, m.RoomID); err != nil {
+		if err := oneRow(tx.ExecContext(ctx, c.store.rebind(`UPDATE meetings SET closed_at = NULL, updated_at = ? WHERE tenant_id = ? AND id = ?`), now, tenantID, p.MeetingID)); errors.Is(err, ErrNotFound) {
+			return nil, errMeetingGone
+		} else if err != nil {
 			return nil, err
 		}
 		m.ClosedAt = nil

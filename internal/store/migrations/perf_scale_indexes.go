@@ -54,10 +54,6 @@ var pgOnlineCreateIndexes = []pgOnlineCreateIndex{
 		name: "idx_e2ee_otk_available",
 		ddl:  `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_e2ee_otk_available ON e2ee_one_time_keys(user_id, device_id, key_id) WHERE fallback = 0 AND claimed = 0`,
 	},
-	{
-		name: "idx_message_reactions_user",
-		ddl:  `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_message_reactions_user ON message_reactions(user_id)`,
-	},
 }
 
 var pgOnlineDropIndexes = []string{

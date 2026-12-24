@@ -101,8 +101,16 @@ func recorded(t *testing.T, st store.Store) int {
 func TestErasureGoesOnAfterItsDelivery(t *testing.T) {
 	t.Parallel()
 	srv, other, bs, room, bobTok, alice, carol := batchEnv(t)
-	batches := make(chan struct{}, 1)
-	bs.set(alice.ID, func(ctx context.Context) error { batches <- struct{}{}; <-ctx.Done(); return ctx.Err() })
+	batches, release := make(chan struct{}, 2), make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	bs.set(alice.ID, func(context.Context) error { // a batch that does not even end with its context
+		batches <- struct{}{}
+		select {
+		case <-release:
+		case <-time.After(3 * senderWaits):
+		}
+		return errors.New("released")
+	})
 	before := textsLeft(t, other, room, bobTok)
 
 	start := time.Now()
@@ -138,6 +146,17 @@ func TestErasureGoesOnAfterItsDelivery(t *testing.T) {
 	}
 	if left := textsLeft(t, other, room, bobTok); left != before-1 {
 		t.Fatalf("bob reads %d texts after the first step, want %d", left, before-1)
+	}
+	if rec := postErasedOnly(t, srv, alice.SSOSubject, replicaOrgA); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("a repeat with rows left = %d %s, want 503", rec.Code, rec.Body)
+	}
+	// A worker that lost its lease stops after the round it is in.
+	rounds := 1
+	if err := other.ContinueErasures(t.Context(), func() bool { rounds--; return rounds >= 0 }); err != nil {
+		t.Fatal(err)
+	}
+	if open, err := bs.Store.Chat().OpenErasures(t.Context()); err != nil || len(open) != 1 {
+		t.Fatalf("open after one round: %+v %v, want still one", open, err)
 	}
 	if err := other.ContinueErasures(t.Context(), func() bool { return true }); err != nil {
 		t.Fatal(err)

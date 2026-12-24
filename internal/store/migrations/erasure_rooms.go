@@ -4,7 +4,7 @@ package migrations
 // person or bot (actor_id), and one with an empty room_id for their reactions and uploads. While
 // a row is there, reads treat what it names as deleted. next_seq is where the next batch begins;
 // a whole room goes with everything in it. user_erasure_state.rows_erased_at says that nothing is
-// left; a restore clears it. On PostgreSQL the index is built online (pgOnlineCreateIndexes).
+// left; a restore clears it. Erasures from before removed every row at once.
 const erasureRoomsSchema = `
 CREATE TABLE user_erasure_rooms (
  actor_id VARCHAR(64) NOT NULL,
@@ -18,6 +18,5 @@ CREATE TABLE user_erasure_rooms (
 );
 CREATE INDEX idx_user_erasure_rooms_owner ON user_erasure_rooms(owner_user_id);
 ALTER TABLE user_erasure_state ADD COLUMN rows_erased_at BIGINT;
+UPDATE user_erasure_state SET rows_erased_at = COALESCE(completed_at, 0);
 `
-
-const reactionsUserIndex = `CREATE INDEX IF NOT EXISTS idx_message_reactions_user ON message_reactions(user_id);`
