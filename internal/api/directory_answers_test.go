@@ -84,6 +84,14 @@ func (e *answersEnv) delivery(t *testing.T, kind string) *delivery {
 		if err := e.st.Sessions().CreateSession(ctx, &store.Session{SSOSession: store.SSOSession{SID: d.sub, IssuedAt: time.Now().Unix(), Generation: gen}, TokenHash: d.sess, UserID: u.ID, CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}, u.PasswordHash); err != nil {
 			t.Fatal(err)
 		}
+		// A bot, so that ending its token is among the statements.
+		bot := &store.User{ID: "bot-" + d.sub, Username: "agent-" + d.sub, Role: "bot", Status: "active", SSOProvider: "bot", OrgID: d.org}
+		if err := e.st.Users().CreateUser(ctx, bot); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.st.Agents().CreateAgent(ctx, &store.Agent{ID: uuid.NewString(), UserID: bot.ID, Username: bot.Username, OwnerUserID: u.ID, TokenHash: "bot-" + d.sess, TokenState: store.AgentTokenActive, CreatedBy: "admin"}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	switch kind {
 	case "user.created":
@@ -130,6 +138,10 @@ func (d *delivery) state(t *testing.T) string {
 		signedIn = "signed in"
 	} else if !errors.Is(err, store.ErrNotFound) {
 		t.Fatal(err)
+	}
+	// The bot's token never outlives its owner's session.
+	if _, err := d.e.st.Agents().GetAgentByTokenHash(ctx, "bot-"+d.sess); signedIn == "signed out" && !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("%s: the person is signed out, their bot's token: %v, want it gone", d.kind, err)
 	}
 	if d.kind == "org.suspended" {
 		tenant, err := d.e.st.Chat().GetTenant(ctx, d.org)

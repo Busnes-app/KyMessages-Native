@@ -82,7 +82,7 @@ type Server struct {
 	logoutKeysEvery  time.Duration  // logoutKeysInterval, set by tests
 	directoryChanged func()
 	pauseLive        func(ctx context.Context, userID string) error // pauseUser without its check
-	revokeLive       func(ctx context.Context, userID string) error // ends a person's calls, sockets and bots after their grants
+	endLive          func(ctx context.Context, userID string) error // ends a person's calls and sockets after the commit that ended their access
 	scim             *scim.Server
 	chatHub          *chat.Hub
 	calls            *chat.CallManager
@@ -435,23 +435,28 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 	}
 
 	// Every step runs; any failure is returned so a pending org revocation stays pending (DB-M6).
-	s.revokeLive = func(ctx context.Context, userID string) error {
+	revokeLive := func(ctx context.Context, userID string) error {
+		// Only for somebody who cannot have signed in again (erased, or of a deleted org): it closes
+		// every socket of theirs with auth.revoked, on which apps delete their data.
+		return errors.Join(callMgr.RemoveUser(ctx, userID), chatHub.RevokeUser(ctx, userID), s.revokeAgentsForOwner(ctx, userID))
+	}
+	// Everybody else's access ended in a commit, sessions and bot tokens included, and they may have
+	// signed in since: each socket is checked, and so is each call seat of multi mode.
+	s.endLive = func(ctx context.Context, userID string) error {
+		told := s.checkUser(ctx, userID)
+		if cfg.Tenancy.IsMultiTenant() {
+			return told
+		}
 		// A revocation is a removal: in single mode the current LiveKit room of every active call
 		// in the user's rooms is retired (RemoveUser). A failed retirement is retried, the user
 		// stays blocked from those calls meanwhile, and it is returned, so the caller does not
 		// report success.
-		calls := callMgr.RemoveUser(ctx, userID)
-		if ctx.Err() != nil {
-			// Too late to close every socket of the person: they may have signed in again since a
-			// delivery was answered. Its repeat and the socket sweep check each session.
-			return errors.Join(calls, ctx.Err())
-		}
-		return errors.Join(calls, chatHub.RevokeUser(ctx, userID), s.revokeAgentsForOwner(ctx, userID))
+		return errors.Join(told, callMgr.RemoveUser(ctx, userID))
 	}
-	revokeUser := func(ctx context.Context, userID string) error { return s.revokeLive(ctx, userID) }
 	s.logoutVerifies = make(chan struct{}, logoutVerifySlots)
 	s.logoutKeysEvery = logoutKeysInterval
-	kyidentity.OnUserRevoked(revokeUser)
+	kyidentity.OnUserRevoked(revokeLive)
+	kyidentity.OnUserEnded(func(ctx context.Context, userID string) error { return s.endLive(ctx, userID) })
 	kyidentity.OnUserCheck(s.checkUser)
 	kyidentity.OnUserPaused(func(ctx context.Context, userID string) error {
 		return errors.Join(callMgr.RemoveUser(ctx, userID), chatHub.PauseUser(ctx, userID), s.revokeAgentsForOwner(ctx, userID))
@@ -461,7 +466,7 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 	}
 	kyidentity.OnUserAppOff(s.pauseUser)
 	kyidentity.OnUserErased(func(ctx context.Context, user *store.User) error {
-		return s.eraseUser(ctx, user, revokeUser)
+		return s.eraseUser(ctx, user, revokeLive)
 	})
 	chatHub.SetGuestCheck(lobbyMgr.GuestCheck(s.isMeetingGuestsAllowed, chatStore))
 	chatHub.SetDisconnectHandler(s.chatDisconnected)
@@ -507,6 +512,7 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		// A call seat may live on a replica that holds none of the user's sockets: every
 		// replica drops a revoked user's seats, and reconciliation catches a missed revocation.
 		chatHub.SetUserRevokeHandler(func(userID string) { callMgr.HandleDisconnect(userID, 0) })
+		chatHub.SetUserCheckHandler(callMgr.CheckUser)
 		callMgr.SetUserCheck(func(ctx context.Context, userID string) (bool, error) {
 			u, err := st.Users().GetUserByID(ctx, userID)
 			if errors.Is(err, store.ErrNotFound) {
@@ -516,7 +522,7 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		})
 	}
 	scimSrv.OnUserRevoked(func(ctx context.Context, userID string) {
-		if err := revokeUser(ctx, userID); err != nil {
+		if err := s.endLive(ctx, userID); err != nil {
 			log.Printf("[SCIM] live-state revocation incomplete; the user's sessions are already gone")
 		}
 	})

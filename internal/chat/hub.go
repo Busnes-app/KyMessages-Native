@@ -75,6 +75,7 @@ type Hub struct {
 	tenantRevoked     func(tenantID string)
 	callNoAnswer      func(noAnswer)
 	userRevoked       func(userID string)
+	userChecked       func(ctx context.Context, userID string)
 	// guestValid, when set, reports whether a guest still holds a lobby session. It is checked
 	// when the socket registers and periodically in the background sweep. An ErrUnavailable
 	// error means it cannot tell: the socket closes as unavailable and the session stays.
@@ -122,6 +123,7 @@ type Hub struct {
 	asyncKeyQueued map[string]int
 	asyncMaxPerKey int
 	asyncWG        sync.WaitGroup
+	checkWaiting   map[string]bool // users whose EventUserCheck waits in the pool, guarded by asyncMu
 
 	// Frame-boundary token-bucket rate limiter for inbound WebSocket call.* frames,
 	// keyed by (userID, roomID) and cleaned up when the user's last socket unregisters.
@@ -181,6 +183,7 @@ func NewHub(bus EventBus) *Hub {
 		byRoom:           make(map[string]map[*Client]struct{}),
 		memberWatermarks: make(map[string]map[string]memberEventWatermark),
 		asyncKeyQueued:   make(map[string]int),
+		checkWaiting:     make(map[string]bool),
 		callRates:        make(map[string]*callTokenBucket),
 
 		pingInterval: clientPingInterval,
@@ -285,6 +288,12 @@ func (h *Hub) SetGuestHistory(floor func(guestID string) (int64, bool), messageS
 // beyond closing its sockets: a call seat may live on a pod with no socket of that user.
 func (h *Hub) SetUserRevokeHandler(fn func(userID string)) {
 	h.userRevoked = fn
+}
+
+// SetUserCheckHandler registers what each pod checks for a user after their sockets (CheckUser): a
+// call seat may live on a pod with no socket of that user. fn must end with ctx.
+func (h *Hub) SetUserCheckHandler(fn func(ctx context.Context, userID string)) {
+	h.userChecked = fn
 }
 
 // SetTenantRevokeHandler registers what each pod does when a tenant's access is revoked.
@@ -436,8 +445,8 @@ func (h *Hub) PauseUser(ctx context.Context, userID string) error {
 }
 
 // CheckUser makes every pod check userID's sockets now, as the sweep does: those whose session is
-// gone close. Unlike RevokeUser it leaves a session signed in since alone, whose app would delete
-// its local data.
+// gone close, with auth.revoked if it was revoked. Seats in calls follow (SetUserCheckHandler). Unlike
+// RevokeUser it leaves a session signed in since alone, whose app would delete its local data.
 func (h *Hub) CheckUser(ctx context.Context, userID string) error {
 	if userID == "" {
 		return nil
@@ -559,6 +568,39 @@ func (h *Hub) enqueueAsync(key string, fn func(context.Context)) bool {
 	default:
 		h.asyncMu.Unlock()
 		return false
+	}
+}
+
+// queueUserCheck checks userID's sockets and call seats in the pool. At most one check of a user runs
+// and one waits: that one still sees whatever ended before it starts.
+func (h *Hub) queueUserCheck(userID string) {
+	h.asyncMu.Lock()
+	waiting := h.checkWaiting[userID]
+	h.checkWaiting[userID] = true
+	h.asyncMu.Unlock()
+	if waiting {
+		return
+	}
+	started := func() {
+		h.asyncMu.Lock()
+		delete(h.checkWaiting, userID)
+		h.asyncMu.Unlock()
+	}
+	if h.enqueueAsync("check:"+userID, func(ctx context.Context) {
+		started()
+		h.sweepSessions(ctx, userID)
+		if h.userChecked != nil {
+			h.userChecked(ctx, userID)
+		}
+	}) {
+		return
+	}
+	started()
+	h.mu.RLock()
+	targets := copyClients(h.byUser[userID])
+	h.mu.RUnlock()
+	for _, c := range targets {
+		c.kick(websocket.StatusTryAgainLater, "session check overloaded")
 	}
 }
 
@@ -706,7 +748,7 @@ func (h *Hub) Dispatch(ev Event) {
 
 	case EventUserCheck:
 		if ev.UserID != "" {
-			go h.sweepSessions(context.Background(), ev.UserID) // reads the store; never block the bus
+			h.queueUserCheck(ev.UserID) // reads the store; never block the bus
 		}
 		return
 

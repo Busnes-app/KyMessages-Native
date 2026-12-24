@@ -204,7 +204,7 @@ func TestAgentTokenIssuedDuringASignOutDoesNotSurvive(t *testing.T) {
 			}
 			defer tx.Rollback()
 			agents := s.Agents().(*agentStore)
-			if _, err := agents.tokenSignIn(ctx, tx, ssoIdentity{subject: "sub"}, true, AgentIssuer{UserID: "owner", SessionHash: "sess-owner", SignedInAt: at}); err != nil {
+			if _, err := agents.tokenSignIn(ctx, tx, "owner", ssoIdentity{subject: "sub"}, AgentIssuer{UserID: "owner", SessionHash: "sess-owner", SignedInAt: at}); err != nil {
 				t.Fatal(err)
 			}
 			if name == "create" {

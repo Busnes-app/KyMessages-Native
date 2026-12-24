@@ -53,21 +53,16 @@ func OnPauseForTest(s *Server, before func() error) {
 	}
 }
 
-// OnRevokeForTest runs before ahead of every end of a person's live connections after a removal; its
-// error is that step's.
-func OnRevokeForTest(s *Server, before func() error) {
-	revoke := s.revokeLive
-	s.revokeLive = func(ctx context.Context, userID string) error {
+// OnEndForTest runs before ahead of every end of a person's live connections after a commit took
+// their access; its error is that step's.
+func OnEndForTest(s *Server, before func() error) {
+	end := s.endLive
+	s.endLive = func(ctx context.Context, userID string) error {
 		if err := before(); err != nil {
 			return err
 		}
-		return revoke(ctx, userID)
+		return end(ctx, userID)
 	}
-}
-
-// RevokeLiveForTest ends a person's live connections as every removal does.
-func RevokeLiveForTest(s *Server, ctx context.Context, userID string) error {
-	return s.revokeLive(ctx, userID)
 }
 
 // PauseUserForTest is the notice every route sends about a person the app was turned off for.
