@@ -14,6 +14,9 @@ func (s *sessionStore) SSOGeneration(ctx context.Context) (int64, error) {
 	return generation, err
 }
 
+// subjectFenced holds for a sign-in (sid, sid, issued at, generation) that a subject fence r ends.
+const subjectFenced = `((r.sid <> '' AND (r.sid = ? OR ? = '')) OR (r.sid = '' AND (r.issued_before >= ? OR r.generation > ?)))`
+
 // Every issuance holds the user row through its fence check and commit. Logout takes the
 // same row, so either the new grant is swept or it observes the committed revocation.
 func checkSSOFence(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string, binding SSOSession) error {
@@ -29,7 +32,7 @@ func checkSSOFence(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string,
 	}
 	err = tx.QueryRowContext(ctx, st.rebind(`SELECT COUNT(*) FROM sso_subject_revocations r JOIN users u ON u.id = ?
         WHERE u.sso_provider = 'kyidentity' AND r.subject = u.sso_subject AND r.org_id = u.org_id AND (r.issuer = ? OR ? = '')
-        AND ((r.sid <> '' AND (r.sid = ? OR ? = '')) OR (r.sid = '' AND (r.issued_before >= ? OR r.generation > ?)))`),
+        AND `+subjectFenced),
 		userID, binding.Issuer, binding.Issuer, binding.SID, binding.SID, binding.IssuedAt, binding.Generation).Scan(&count)
 	if err == nil && count > 0 {
 		return ErrNotFound
@@ -76,6 +79,33 @@ func recordSubjectFence(ctx context.Context, st *SQLStore, tx *sql.Tx, issuer, s
         issued_before=CASE WHEN sso_subject_revocations.issued_before>excluded.issued_before THEN sso_subject_revocations.issued_before ELSE excluded.issued_before END,
         generation=excluded.generation`), issuer, subject, orgID, sid, issuedAt, generation)
 	return err
+}
+
+// lockMissingPerson takes the identity's lock for a person the caller found no account for, and is
+// ErrSubjectHasAccount if they have one by now. Every account of a person is created under this
+// lock, so there is never a second one.
+func lockMissingPerson(ctx context.Context, st *SQLStore, tx *sql.Tx, user *User) error {
+	if err := lockSSOIdentity(ctx, st, tx, user.SSOSubject, user.OrgID); err != nil {
+		return err
+	}
+	var accounts int
+	if err := tx.QueryRowContext(ctx, st.rebind(`SELECT COUNT(*) FROM users WHERE sso_provider = ? AND sso_subject = ?`), user.SSOProvider, user.SSOSubject).Scan(&accounts); err != nil {
+		return err
+	}
+	if accounts != 0 {
+		return ErrSubjectHasAccount
+	}
+	return nil
+}
+
+// fenceMissingPerson leaves the fence a logout leaves for a person without an account: a sign-in
+// under way gets neither an account nor a session. Every sign-in holds the identity's lock for
+// both, so it either comes after the fence, or its account is there by now (ErrSubjectHasAccount).
+func fenceMissingPerson(ctx context.Context, st *SQLStore, tx *sql.Tx, issuer string, user *User) error {
+	if err := lockMissingPerson(ctx, st, tx, user); err != nil {
+		return err
+	}
+	return recordSubjectFence(ctx, st, tx, issuer, user.SSOSubject, user.OrgID, "", time.Now().Unix())
 }
 
 // Reset revisions have their own replay set; profile revisions cannot supersede them.

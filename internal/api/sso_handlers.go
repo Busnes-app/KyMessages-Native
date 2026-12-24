@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -165,6 +166,20 @@ func (s *Server) handleKyIdentityLogin(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, authURL, http.StatusFound)
 }
 
+// createSSOUser creates the account of a first sign-in. If the person got one after the caller
+// looked for it, user becomes that account, for the caller to check like any other.
+func (s *Server) createSSOUser(ctx context.Context, user *store.User, signIn store.SSOSession) error {
+	err := s.store.Users().CreateSSOUser(ctx, user, signIn)
+	if !errors.Is(err, store.ErrSubjectHasAccount) {
+		return err
+	}
+	found, err := s.store.Users().GetUserBySSO(ctx, user.SSOProvider, user.SSOSubject)
+	if err == nil {
+		*user = *found
+	}
+	return err
+}
+
 func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	query := r.URL.Query()
@@ -291,7 +306,11 @@ func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request
 		if s.config.Tenancy.IsMultiTenant() {
 			user.OrgID = orgID
 		}
-		err = s.store.Users().CreateUser(r.Context(), user)
+		err = s.createSSOUser(r.Context(), user, store.SSOSession{Issuer: claims.Issuer, SID: claims.SessionID, IssuedAt: claims.IssuedAt, Generation: generation})
+		if errors.Is(err, store.ErrNotFound) {
+			fail(http.StatusUnauthorized, "Suite sign-in failed; try again")
+			return
+		}
 		if errors.Is(err, store.ErrSubjectErased) {
 			fail(http.StatusForbidden, "Identity is not assigned")
 			return
@@ -334,6 +353,10 @@ func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request
 
 	// The session is as fresh as the IdP's signed auth_time; a missing one never passes step-up.
 	sess, _, err := s.sessions.IssueFreshSession(r.Context(), w, r, user, claims.AuthenticatedAt, store.SSOSession{Issuer: claims.Issuer, SID: claims.SessionID, IssuedAt: claims.IssuedAt, Generation: generation, ExportOnly: exportOnly})
+	if errors.Is(err, store.ErrNotFound) { // their access ended meanwhile
+		fail(http.StatusUnauthorized, "Suite sign-in failed; try again")
+		return
+	}
 	if err != nil {
 		fail(http.StatusInternalServerError, "Session creation failed")
 		return
