@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -701,5 +702,108 @@ func TestHubUserEventWithRoomReachesOnlyThatUser(t *testing.T) {
 	}
 	if got := readEvent(t, bob); got.Type != EventMessageNew || got.Seq != 8 || got.UserID != "" {
 		t.Fatalf("bob got %+v, want the room message", got)
+	}
+}
+
+// A check of a user reaches every pod: a socket whose session was revoked gets auth.revoked and
+// closes, one signed in since stays, and so does another user's.
+func TestHubCheckUserReachesOtherPods(t *testing.T) {
+	t.Parallel()
+	bus := &podBus{}
+	deliveredOn, socketsOn := NewHub(bus), NewHub(bus)
+	bus.pods = []*Hub{deliveredOn, socketsOn}
+	defer deliveredOn.Close()
+	defer socketsOn.Close()
+	socketsOn.SetSessionCheck(func(_ context.Context, _, sessionHash string) (bool, error) { return sessionHash != "old", nil })
+	checked := make(chan string, 1)
+	socketsOn.SetUserCheckHandler(func(_ context.Context, userID string) { checked <- userID })
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		socketsOn.ServeConn(r.Context(), conn, "default", r.URL.Query().Get("u"), r.URL.Query().Get("s"), nil, NativeApp)
+	}))
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	old, newer, other := dialTestWS(t, wsURL+"?u=alice&s=old"), dialTestWS(t, wsURL+"?u=alice&s=new"), dialTestWS(t, wsURL+"?u=bob&s=old")
+	for _, c := range []*websocket.Conn{old, newer, other} {
+		if ev := readEvent(t, c); ev.Type != EventHello {
+			t.Fatalf("first frame = %+v, want hello", ev)
+		}
+	}
+	if err := deliveredOn.CheckUser(context.Background(), "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if ev := readEvent(t, old); ev.Type != EventAuthRevoked {
+		t.Fatalf("the ended session's socket got %+v, want auth.revoked", ev)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, _, err := old.Read(ctx); websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
+		t.Fatalf("the ended session's socket: %v, want close 1008", err)
+	}
+	select {
+	case who := <-checked:
+		if who != "alice" {
+			t.Fatalf("call seats checked for %q", who)
+		}
+	case <-ctx.Done():
+		t.Fatal("call seats were not checked")
+	}
+	for user, c := range map[string]*websocket.Conn{"alice": newer, "bob": other} {
+		socketsOn.Dispatch(Event{Type: EventReadSync, UserID: user})
+		if ev := readEvent(t, c); ev.Type != EventReadSync {
+			t.Fatalf("%s got %+v, want an open socket", user, ev)
+		}
+	}
+}
+
+// However often a user is to be checked, one check runs and one waits, which sees whatever ended
+// before it. Close stops them and waits for them.
+func TestHubChecksAUserOnceAtATime(t *testing.T) {
+	t.Parallel()
+	hub := NewHub(NewMemoryBus())
+	started, release := make(chan struct{}, 100), make(chan struct{})
+	var ended atomic.Bool
+	hub.SetUserCheckHandler(func(ctx context.Context, _ string) {
+		started <- struct{}{}
+		select {
+		case <-release:
+		case <-ctx.Done():
+			time.Sleep(50 * time.Millisecond)
+			ended.Store(true)
+		}
+	})
+	check := func(n int) {
+		for range n {
+			if err := hub.CheckUser(context.Background(), "alice"); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	next := func(what string) {
+		t.Helper()
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s did not start", what)
+		}
+	}
+	check(1)
+	next("the first check")
+	check(50) // more than one user's share of the pool
+	release <- struct{}{}
+	next("the check after it")
+	release <- struct{}{}
+	time.Sleep(100 * time.Millisecond)
+	if n := len(started); n != 0 {
+		t.Fatalf("%d more checks, want none", n)
+	}
+	check(1)
+	next("a later check")
+	hub.Close()
+	if !ended.Load() {
+		t.Fatal("Close did not wait for the check")
 	}
 }

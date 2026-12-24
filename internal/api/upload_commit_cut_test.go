@@ -15,19 +15,22 @@ import (
 	"github.com/Busnes-app/ky_server_base/internal/testdb"
 )
 
-// commitCutter forwards TCP to PostgreSQL. The first commit after an attachment's INSERT on the
+// commitCutter forwards TCP to PostgreSQL. The first commit after the statement insert on the
 // same connection reaches the server; its answer does not reach the client, whose connection ends
 // there, as when a router restarts at that moment.
-type commitCutter struct{ cuts atomic.Int32 }
+type commitCutter struct {
+	insert string
+	cuts   atomic.Int32
+}
 
-func newCommitCutter(t *testing.T, target string) (*commitCutter, string) {
+func newCommitCutter(t *testing.T, target, insert string) (*commitCutter, string) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = ln.Close() })
-	c := &commitCutter{}
+	c := &commitCutter{insert: insert}
 	go func() {
 		for {
 			client, err := ln.Accept()
@@ -74,7 +77,7 @@ func (c *commitCutter) forward(client, server net.Conn) {
 	for {
 		n, err := client.Read(buf)
 		if n > 0 {
-			inserted = inserted || bytes.Contains(buf[:n], []byte("INSERT INTO attachments"))
+			inserted = inserted || bytes.Contains(buf[:n], []byte(c.insert))
 			if inserted && c.cuts.Load() == 0 && bytes.Contains(buf[:n], []byte("commit\x00")) {
 				cut.Store(true)
 			}
@@ -100,7 +103,7 @@ func TestUploadKeepsItsBytesWhenTheCommitAnswerIsLost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cutter, addr := newCommitCutter(t, u.Host)
+	cutter, addr := newCommitCutter(t, u.Host, "INSERT INTO attachments")
 	u.Host = addr
 	db.DSN = u.String()
 	cfg := newTestConfig(t, db)

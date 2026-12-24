@@ -93,6 +93,29 @@ func (m *CallManager) ClaimRoom(ctx context.Context, tenant, room string) error 
 	return err
 }
 
+// CheckUser brings the calls of this replica that userID sits in in line with the database (multi
+// mode): the commit that ends a session deletes its seats. A seat of a newer session stays.
+func (m *CallManager) CheckUser(ctx context.Context, userID string) {
+	rooms := map[string]string{}
+	m.mu.Lock()
+	for room := range m.userCalls[userID] {
+		if c := m.calls[room]; c != nil {
+			rooms[room] = c.session.TenantID
+		}
+	}
+	m.mu.Unlock()
+	if len(rooms) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for room, tenant := range rooms {
+		if err := m.ClaimRoom(ctx, tenant, room); err != nil {
+			log.Printf("[CALL] seat check after an ended session failed; reconciliation repeats it")
+		}
+	}
+}
+
 // leaseLocked is this replica's ownership of c as it knows it.
 func (m *CallManager) leaseLocked(c *activeCall) store.CallLease {
 	return store.CallLease{TenantID: c.session.TenantID, RoomID: c.session.RoomID, Holder: m.routing.holder, Generation: c.session.OwnerGeneration}
