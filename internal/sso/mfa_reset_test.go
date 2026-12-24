@@ -60,7 +60,7 @@ func TestDirectoryResetAndDeleteOrgBinding(t *testing.T) {
 	// A newer ordinary profile delivery must not consume an unseen reset.
 	d.must("user.updated", body(org, 3))
 	called := 0
-	d.client.OnUserRevoked(func(context.Context, string) error { called++; return nil })
+	d.client.OnUserEnded(func(context.Context, string) error { called++; return nil })
 	d.must("user.mfa_reset", body(org, 2))
 	if called != 1 {
 		t.Fatalf("revocation notifications: %d", called)

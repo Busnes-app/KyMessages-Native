@@ -112,7 +112,7 @@ func TestUserErasedDeletesThePersonsData(t *testing.T) {
 	if err := st.Users().CreateUser(ctx, &store.User{ID: "usr_er_bot", Username: "er_bot", Role: "bot", Status: "active", SSOProvider: "bot"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Agents().CreateAgent(ctx, &store.Agent{ID: "agt_er", UserID: "usr_er_bot", Username: "er_bot", OwnerUserID: alice.ID, TokenHash: "h", TokenState: store.AgentTokenActive, CreatedBy: alice.ID, CreatedAt: time.Now()}); err != nil {
+	if err := st.Agents().CreateAgent(ctx, &store.Agent{ID: "agt_er", UserID: "usr_er_bot", Username: "er_bot", OwnerUserID: alice.ID, TokenHash: "h", TokenState: store.AgentTokenActive, CreatedBy: "admin", CreatedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
 	// Carol is gone, so the DM with her has no one left.
@@ -524,7 +524,7 @@ func TestErasureIncludesOwnedBotContentAcrossCleanupRetry(t *testing.T) {
 			}
 			agentID := uuid.NewString()
 			botToken := auth.AgentTokenPrefix + "owned-erasure-test"
-			if err := st.Agents().CreateAgent(ctx, &store.Agent{ID: agentID, UserID: bot.ID, Username: bot.Username, OwnerUserID: owner.ID, TokenHash: crypto.SHA256Hex([]byte(botToken)), TokenState: store.AgentTokenActive, CreatedBy: owner.ID, CreatedAt: time.Now()}); err != nil {
+			if err := st.Agents().CreateAgent(ctx, &store.Agent{ID: agentID, UserID: bot.ID, Username: bot.Username, OwnerUserID: owner.ID, TokenHash: crypto.SHA256Hex([]byte(botToken)), TokenState: store.AgentTokenActive, CreatedBy: "admin", CreatedAt: time.Now()}); err != nil {
 				t.Fatal(err)
 			}
 			room := roomOf(t, doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms", bobToken, map[string]any{"kind": store.RoomKindChannel, "name": "bots-shared", "member_ids": []string{owner.ID, bot.ID}}, nil))

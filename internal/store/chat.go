@@ -376,7 +376,7 @@ func (c *chatStore) ApplyTenantLifecycle(ctx context.Context, tenantID, status s
 			return false, err
 		}
 	}
-	return n == 1, tx.Commit()
+	return n == 1, commitKnown(ctx, tx)
 }
 
 // ---------------------------------------------------------------------

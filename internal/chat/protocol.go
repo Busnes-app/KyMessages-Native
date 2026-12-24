@@ -43,6 +43,9 @@ const (
 	// EventUserPaused travels only on the bus: every pod closes that user's sockets as unavailable
 	// and ends their calls. Their sessions stay.
 	EventUserPaused = "user.paused"
+	// EventUserCheck travels only on the bus: every pod checks that user's sockets now instead of at
+	// the next sweep, and closes those whose session is gone.
+	EventUserCheck = "user.check"
 	// EventTenantRevoked travels only on the bus: every pod drops that tenant's guests.
 	EventTenantRevoked = "tenant.revoked"
 	// EventCallNoAnswer travels only on the bus: the room's call owner re-sends call.state.

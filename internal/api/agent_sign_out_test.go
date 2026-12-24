@@ -27,7 +27,7 @@ func agentsSID(at time.Time) string {
 // agentAt gives the member one more bot whose token was issued with a sign-in at at.
 func (e *suspendEnv) agentAt(t *testing.T, id string, at time.Time) {
 	t.Helper()
-	if err := e.st.Agents().CreateAgent(context.Background(), &store.Agent{ID: id, UserID: "bot_" + id, Username: "agent-" + id, OwnerUserID: e.user.ID, TokenHash: "hash-" + id, TokenState: store.AgentTokenActive, CreatedBy: e.user.ID, CreatedAt: time.Now(), SignedInAt: at.Unix()}); err != nil {
+	if err := e.st.Agents().CreateAgent(context.Background(), &store.Agent{ID: id, UserID: "bot_" + id, Username: "agent-" + id, OwnerUserID: e.user.ID, TokenHash: "hash-" + id, TokenState: store.AgentTokenActive, CreatedBy: e.user.ID, SessionHash: crypto.SHA256Hex([]byte(e.tok)), CreatedAt: time.Now(), SignedInAt: at.Unix()}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -209,7 +209,7 @@ func TestSignOutEverywhereRepeatsTheNotice(t *testing.T) {
 		t.Fatal(err)
 	}
 	renewed := auth.AgentTokenPrefix + crypto.RandomHex(32)
-	if err := e.st.Agents().SetAgentToken(ctx, a.ID, store.AgentTokenExpect{TokenHash: a.TokenHash, State: a.TokenState, Revision: a.TokenRevision}, crypto.SHA256Hex([]byte(renewed)), store.AgentTokenActive, nil, true, store.AgentIssuer{UserID: e.user.ID, SignedInAt: time.Now().Unix()}); err != nil {
+	if err := e.st.Agents().SetAgentToken(ctx, a.ID, store.AgentTokenExpect{TokenHash: a.TokenHash, State: a.TokenState, Revision: a.TokenRevision}, crypto.SHA256Hex([]byte(renewed)), store.AgentTokenActive, nil, true, store.AgentIssuer{UserID: e.user.ID, SessionHash: crypto.SHA256Hex([]byte(e.tok)), SignedInAt: time.Now().Unix()}); err != nil {
 		t.Fatal(err)
 	}
 	bot, closed = connect(renewed)

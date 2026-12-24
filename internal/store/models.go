@@ -165,6 +165,7 @@ type Agent struct {
 	CreatedBy     string     `json:"created_by"`
 	CreatedAt     time.Time  `json:"created_at"`
 
-	// SignedInAt is AgentIssuer.SignedInAt of CreatedBy, for CreateAgent only.
-	SignedInAt int64 `json:"-"`
+	// SessionHash and SignedInAt are AgentIssuer's of CreatedBy, for CreateAgent only.
+	SessionHash string `json:"-"`
+	SignedInAt  int64  `json:"-"`
 }

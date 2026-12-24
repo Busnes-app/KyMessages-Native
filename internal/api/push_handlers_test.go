@@ -407,7 +407,7 @@ func TestPushExcludedForRevokedAndInstallerDeactivatedUsers(t *testing.T) {
 	}
 
 	// 1. Deactivate installer-managed user via ApplyInstallerDirectory -> must delete push_subscriptions.
-	revokedID, err := st.ApplyInstallerDirectory(ctx, bundle.SSO.IssuerURL, "daily", "user.deactivated", "1", "digest-deact", false, false, false, "")
+	revokedID, _, err := st.ApplyInstallerDirectory(ctx, bundle.SSO.IssuerURL, "daily", "user.deactivated", "1", "digest-deact", false, false, false, "")
 	if err != nil || revokedID != managedUser.ID {
 		t.Fatalf("ApplyInstallerDirectory deactivation = (%q, %v), want (%q, nil)", revokedID, err, managedUser.ID)
 	}
@@ -881,7 +881,7 @@ func TestPushFanoutTenantActiveAndUserFilters(t *testing.T) {
 		if err := st.Agents().CreateAgent(ctx, &store.Agent{
 			ID: "agt_pf_bot", UserID: botUser.ID, Username: botUser.Username,
 			OwnerUserID: sender.ID, TokenHash: crypto.SHA256Hex([]byte("pf-bot-tok")),
-			TokenState: store.AgentTokenActive, CreatedBy: sender.ID, CreatedAt: time.Now(),
+			TokenState: store.AgentTokenActive, CreatedBy: "admin", CreatedAt: time.Now(),
 		}); err != nil {
 			t.Fatal(err)
 		}

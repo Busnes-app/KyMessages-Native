@@ -89,7 +89,7 @@ func createChatTestBot(t *testing.T, st store.Store, id, username, ownerID strin
 		t.Fatal(err)
 	}
 	tok := auth.AgentTokenPrefix + kycrypto.RandomHex(32)
-	if err := st.Agents().CreateAgent(ctx, &store.Agent{ID: "agt_" + id, UserID: id, Username: username, OwnerUserID: ownerID, TokenHash: kycrypto.SHA256Hex([]byte(tok)), TokenState: store.AgentTokenActive, CreatedBy: ownerID, CreatedAt: time.Now()}); err != nil {
+	if err := st.Agents().CreateAgent(ctx, &store.Agent{ID: "agt_" + id, UserID: id, Username: username, OwnerUserID: ownerID, TokenHash: kycrypto.SHA256Hex([]byte(tok)), TokenState: store.AgentTokenActive, CreatedBy: "admin", CreatedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
 	return tok
