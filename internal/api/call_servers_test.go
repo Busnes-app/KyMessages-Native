@@ -94,7 +94,7 @@ func TestCallServerEndpoints(t *testing.T) {
 
 	command(store.CallServerCommand{Op: "prepare", Server: "a"})
 	join := "/api/v1/rooms/" + room.ID + "/calls/join"
-	w := post(join, tok, map[string]any{"protect_ip": true}, http.StatusServiceUnavailable, `"error":"Calls are interrupted. Please try again shortly."`)
+	w := post(join, tok, map[string]any{"direct_rules": 1, "protect_ip": true}, http.StatusServiceUnavailable, `"error":"Calls are interrupted. Please try again shortly."`)
 	if w.Header().Get("Retry-After") == "" || !strings.Contains(w.Body.String(), "sfu_unavailable") {
 		t.Errorf("%v %s", w.Header(), w.Body)
 	}
@@ -121,7 +121,7 @@ func TestCallServerEndpoints(t *testing.T) {
 	post(passed, secret, generation(2), http.StatusConflict, "call_server_closed")
 	post(passed, secret, generation(1), http.StatusNoContent, "")
 	command(store.CallServerCommand{Op: "open", Server: "a", From: 1})
-	post(join, tok, map[string]any{"protect_ip": true}, http.StatusOK, `wss://calls-a.example.test`)
+	post(join, tok, map[string]any{"direct_rules": 1, "protect_ip": true}, http.StatusOK, `wss://calls-a.example.test`)
 	post("/api/v1/rooms/"+room.ID+"/calls/leave", tok, nil, http.StatusOK, "")
 	// Closed by the operator while someone joins: before their seat is taken, and while their
 	// room is opened.
@@ -133,13 +133,13 @@ func TestCallServerEndpoints(t *testing.T) {
 		return &run
 	}
 	seating.Store(closes(2))
-	post(join, tok, map[string]any{"protect_ip": true}, http.StatusServiceUnavailable, "Calls are interrupted")
+	post(join, tok, map[string]any{"direct_rules": 1, "protect_ip": true}, http.StatusServiceUnavailable, "Calls are interrupted")
 	command(store.CallServerCommand{Op: "prepare", Server: "a", Restarted: true, From: 3})
 	post(passed, secret, generation(4), http.StatusNoContent, "")
 	command(store.CallServerCommand{Op: "open", Server: "a", From: 4})
 	opening.Store(closes(5))
-	post(join, tok, map[string]any{"protect_ip": true}, http.StatusConflict, "join again")
-	post(join, tok, map[string]any{"protect_ip": true}, http.StatusServiceUnavailable, "Calls are interrupted")
+	post(join, tok, map[string]any{"direct_rules": 1, "protect_ip": true}, http.StatusConflict, "join again")
+	post(join, tok, map[string]any{"direct_rules": 1, "protect_ip": true}, http.StatusServiceUnavailable, "Calls are interrupted")
 }
 
 // Without the file there is no such endpoint.
