@@ -69,10 +69,10 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, "Failed to change password")
 		return
 	}
-	// CompletePasswordChange revoked every session of the account in its own transaction.
+	// CompletePasswordChange ended every session of the account in its own transaction, as expired.
 	s.sessions.ClearSessionCookies(w)
 	if s.chatHub != nil {
-		_ = s.chatHub.RevokeUser(r.Context(), user.ID)
+		_ = s.endLive(r.Context(), user.ID)
 	}
 	s.writeJSON(w, http.StatusOK, map[string]bool{"password_changed": true, "login_required": true})
 }

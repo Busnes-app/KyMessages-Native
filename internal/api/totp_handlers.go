@@ -130,6 +130,12 @@ func (s *Server) handleTOTPConfirm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r.Context(), user.ID, r, "auth.totp_enabled", "user", "")
+	// EnableTOTP ended every session. This browser shows the recovery codes and gets a new one below,
+	// so its own socket only reconnects.
+	if s.chatHub != nil {
+		_ = s.chatHub.RenewSession(r.Context(), user.ID, sess.TokenHash)
+		_ = s.endLive(r.Context(), user.ID)
+	}
 	if _, _, err := s.sessions.IssueDerivedSession(r.Context(), w, r, user, sess.CreatedAt, sess.EffectiveHardExpiry()); err != nil {
 		s.writeError(w, http.StatusInternalServerError, "Two-factor sign-in is on; sign in again")
 		return

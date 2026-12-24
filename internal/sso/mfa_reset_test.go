@@ -65,7 +65,7 @@ func TestDirectoryResetAndDeleteOrgBinding(t *testing.T) {
 	if called != 1 {
 		t.Fatalf("revocation notifications: %d", called)
 	}
-	if _, err := d.st.Sessions().GetSession(ctx, "reset-session"); !errors.Is(err, store.ErrNotFound) {
+	if _, err := d.st.Sessions().GetSession(ctx, "reset-session"); !errors.Is(err, store.ErrSessionExpired) {
 		t.Fatal("session retained", err)
 	}
 	if _, err := d.st.Devices().GetPairingBySecret(ctx, "reset-pair"); !errors.Is(err, store.ErrNotFound) {

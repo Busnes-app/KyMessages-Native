@@ -236,7 +236,11 @@ func TestDirectoryDeliveryEndsBotTokensWithTheAccess(t *testing.T) {
 				// The account's ID went with it: the regular check closes the sockets.
 				api.ChatHubForTest(e.srv).SweepSessionsForTest(ctx)
 			}
-			expectRevokedClose(t, "person", person)
+			if c.active { // the app only signs in again
+				expectExpiredClose(t, person)
+			} else {
+				expectRevokedClose(t, "person", person)
+			}
 			expectRevokedClose(t, "bot", bot)
 			if again != nil {
 				expectOpen(t, "signed in again", again)
@@ -349,7 +353,11 @@ func TestTakingAccessLeavesANewerSignInAlone(t *testing.T) {
 				t.Fatalf("change = %d, notice sent: %v", code, newer != nil)
 			}
 			for who, ws := range old {
-				expectRevokedClose(t, who, ws)
+				if who == "person" {
+					expectExpiredClose(t, ws)
+				} else {
+					expectRevokedClose(t, who, ws)
+				}
 			}
 			for end := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
 				if state := api.CallStateForTest(e.srv, room); state == nil || len(state.Peers) == 0 {
