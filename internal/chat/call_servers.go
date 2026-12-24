@@ -79,7 +79,14 @@ func (m *CallManager) sfuReady() bool {
 // drainOpenCleanup is DrainCleanup of one org for its calls: a room on a server that takes nobody
 // now holds up none of them, and waits for that server or for an operator's fence.
 func (m *CallManager) drainOpenCleanup(ctx context.Context, tenantID string) error {
-	return m.drainCleanup(ctx, tenantID, "", nil, true, false, m.servers != nil)
+	return m.drainOrg(tenantID, nil)(ctx)
+}
+
+// drainOrg is drainOpenCleanup of tenant, with the servers known not to answer (drainCleanup).
+func (m *CallManager) drainOrg(tenant string, silent map[string]bool) func(context.Context) error {
+	return func(ctx context.Context) error {
+		return m.drainCleanup(ctx, tenant, "", nil, true, false, m.servers != nil, silent)
+	}
 }
 
 // retireOnServer ends the room of e on the server it is on.
@@ -95,13 +102,19 @@ func (m *CallManager) retireOnServer(ctx context.Context, e store.CallEviction, 
 		return errSFUNoAnswer // asked for another room just now
 	}
 	_, err := client.DeleteRoomFound(ctx, e.LiveKitRoom)
-	var network net.Error
-	var answer *rtc.APIError
-	if ctx.Err() == nil && (errors.As(err, &network) || errors.As(err, &answer) && answer.Status >= http.StatusInternalServerError) {
-		silent[e.Server] = true // also after a time-out
+	if sfuSilent(ctx, err) {
+		silent[e.Server] = true
 		return errors.Join(errSFUNoAnswer, err)
 	}
 	return err
+}
+
+// sfuSilent reports whether err means that LiveKit is not there: no connection, a time-out of the
+// request itself, or a 5xx.
+func sfuSilent(ctx context.Context, err error) bool {
+	var network net.Error
+	var answer *rtc.APIError
+	return ctx.Err() == nil && (errors.As(err, &network) || errors.As(err, &answer) && answer.Status >= http.StatusInternalServerError)
 }
 
 // endMisplaced ends c when its room is on a server, or of a generation, that takes nobody any

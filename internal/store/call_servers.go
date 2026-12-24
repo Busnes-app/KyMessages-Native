@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 	"slices"
 	"strconv"
 	"time"
@@ -13,7 +14,7 @@ import (
 // A hosted cell may have several call servers (KY_CALL_SERVERS_FILE), one of them active. The
 // call_server_state row decides: only while it is open may a room be opened, a seat taken or a
 // ticket issued, and only on its server in its generation. Those transactions share
-// a lock (callServerOpenTx) that a switch takes for itself, so none can straddle one.
+// a lock (shareCallServerTx) that a switch takes for itself, so none can straddle one.
 // The generation rises with every successful command, and each command names the one it follows:
 // a late command is refused, a repeated one finds its own result.
 
@@ -71,17 +72,22 @@ func (c *chatStore) CallServer(ctx context.Context) (CallServerState, error) {
 // Only ever until the transaction ends (_xact_): PgBouncer may give the next one another connection.
 const callServerLock = `hashtext('kymessages:call-servers:' || current_schema())`
 
+// shareCallServerTx keeps a switch waiting until tx, which writes cs or a seat of it, ends. Take it
+// before any row, as a switch does: whoever waits for it then holds nothing that a removal, which
+// the switch may be waiting for, still wants. SQLite has one writer.
+func (c *chatStore) shareCallServerTx(ctx context.Context, tx *sql.Tx, cs *CallSession) error {
+	if c.store.driver != "postgres" || cs.Mode != CallModeSFULiveKit || cs.SFUServer == "" {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(`+callServerLock+`)`)
+	return err
+}
+
 // callServerOpenTx refuses to write an SFU call whose server and generation are not the open
-// ones, and keeps a switch waiting until tx ends. A call without a server (one configured
-// LiveKit) passes. Take it before any call_sessions or call_seats row, as a switch does.
+// ones. A call without a server (one configured LiveKit) passes. It needs shareCallServerTx.
 func (c *chatStore) callServerOpenTx(ctx context.Context, tx *sql.Tx, cs *CallSession) error {
 	if cs.Mode != CallModeSFULiveKit || cs.SFUServer == "" {
 		return nil
-	}
-	if c.store.driver == "postgres" {
-		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(`+callServerLock+`)`); err != nil {
-			return err
-		}
 	}
 	st, err := scanCallServer(tx.QueryRowContext(ctx, `SELECT `+callServerColumns+` FROM call_server_state WHERE id=1`))
 	if err != nil {
@@ -135,11 +141,17 @@ func (cmd CallServerCommand) String() string {
 // open lets customers in, after a test call passed in this generation within callServerTestValid.
 //
 // Removals of people lock the same seats and calls in an order of their own: when PostgreSQL ends the
-// switch to resolve a deadlock with one, it runs again.
+// switch to resolve a deadlock with one, it runs again. An erasure that waited only for retirements
+// that a prepare dropped is complete then.
 func (c *chatStore) SwitchCallServer(ctx context.Context, cmd CallServerCommand) (st CallServerState, done bool, err error) {
 	for range 5 {
 		if st, done, err = c.switchCallServer(ctx, cmd); ErrorCode(err) != "40P01" {
 			break
+		}
+	}
+	if err == nil && cmd.Op == "prepare" {
+		if err := c.ClearPendingBlobDeletes(ctx, nil); err != nil {
+			log.Printf("[CALL] completing erasures after a call server switch failed, the next clean-up does it: %v", err)
 		}
 	}
 	return st, done, err

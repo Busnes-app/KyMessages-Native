@@ -378,6 +378,9 @@ type CallLease struct {
 // (empty when nobody knows: call_server.go).
 type CallEviction struct {
 	TenantID, LiveKitRoom, PeerID, UserID, Server string
+	// Generation is the call server generation it was queued in (0 with one configured LiveKit): what
+	// is queued later for the same room has a higher one, and clearing this one leaves that.
+	Generation int64
 	// Gone: a fence records that the server ended the room (call_servers.go); nobody need ask it.
 	Gone bool
 }

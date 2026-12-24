@@ -307,8 +307,8 @@ func TestSeatsNeedTheOpenCallServer(t *testing.T) {
 			t.Errorf("room, %s: %v, want %v", what, err, want)
 		}
 		stale, err := f.s.Chat().RetireStaleCallMedia(ctx, &next, CallSeat{}, false)
-		if err != nil || stale != (want != nil) {
-			t.Errorf("opened room, %s: stale %v %v", what, stale, err)
+		if err != nil || (stale != nil) != (want != nil) {
+			t.Errorf("opened room, %s: stale %+v %v", what, stale, err)
 		}
 		if _, err := f.s.db.Exec(`DELETE FROM pending_call_evictions`); err != nil {
 			t.Fatal(err)
@@ -351,7 +351,7 @@ func TestSwitchWaitsForASeatBeingTaken(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	if err := c.callServerOpenTx(ctx, tx, &CallSession{Mode: CallModeSFULiveKit, SFUServer: "a", SFUGeneration: 2}); err != nil {
+	if err := c.shareCallServerTx(ctx, tx, &CallSession{Mode: CallModeSFULiveKit, SFUServer: "a", SFUGeneration: 2}); err != nil {
 		t.Fatal(err)
 	}
 	closed := make(chan error, 1)
@@ -452,7 +452,7 @@ func TestRoomOpenedAfterTheFenceIsNotGone(t *testing.T) {
 	f.run(CallServerCommand{Op: "close", Server: "a", From: 2}, true)
 	f.run(CallServerCommand{Op: "prepare", Server: "a", Restarted: true, From: 3}, true)
 	for _, opened := range []bool{false, true} { // the later word counts, also over a row that is there
-		if stale, err := f.s.Chat().RetireStaleCallMedia(ctx, cs, CallSeat{}, opened); err != nil || !stale {
+		if stale, err := f.s.Chat().RetireStaleCallMedia(ctx, cs, CallSeat{}, opened); err != nil || stale == nil {
 			t.Fatal(stale, err)
 		}
 		queued, err := f.s.Chat().PendingCallEvictions(ctx, org, "", 9)
@@ -460,7 +460,7 @@ func TestRoomOpenedAfterTheFenceIsNotGone(t *testing.T) {
 			t.Errorf("opened %v: %+v %v", opened, queued, err)
 		}
 	}
-	if stale, err := f.s.Chat().RetireStaleCallMedia(ctx, cs, CallSeat{}, false); err != nil || !stale {
+	if stale, err := f.s.Chat().RetireStaleCallMedia(ctx, cs, CallSeat{}, false); err != nil || stale == nil {
 		t.Fatal(stale, err)
 	}
 	if n := f.count(`SELECT COUNT(*) FROM pending_call_evictions WHERE sfu_generation=4`); n != 1 {
@@ -523,7 +523,10 @@ func TestSwitchGetsThroughWhilePeopleKeepJoining(t *testing.T) {
 				if err != nil {
 					return
 				}
-				err = c.callServerOpenTx(ctx, tx, &CallSession{Mode: CallModeSFULiveKit, SFUServer: "a", SFUGeneration: 2})
+				cs := &CallSession{Mode: CallModeSFULiveKit, SFUServer: "a", SFUGeneration: 2}
+				if err = c.shareCallServerTx(ctx, tx, cs); err == nil {
+					err = c.callServerOpenTx(ctx, tx, cs)
+				}
 				time.Sleep(100 * time.Millisecond)
 				_ = tx.Rollback()
 				if errors.Is(err, ErrCallServerClosed) {
@@ -581,5 +584,140 @@ func TestFenceAndRemovalAtOnce(t *testing.T) {
 	}
 	if st, n := f.state(), f.count(`SELECT COUNT(*) FROM call_seats`)+f.count(`SELECT COUNT(*) FROM pending_call_evictions`); st.Server != "b" || st.Generation != 4 || n != 0 {
 		t.Errorf("%+v, %d seats and rooms left", st, n)
+	}
+}
+
+// Clearing a retirement leaves one queued for a later generation of the room meanwhile, with the
+// removals and tickets that wait for it.
+func TestClearingARetirementLeavesALaterOne(t *testing.T) {
+	const org = "00000000-0000-4000-8000-0000000000c8"
+	ctx := context.Background()
+	f := openedCallServer(t)
+	cs := f.call(org, "again", "a", 2, CallModeSFULiveKit)
+	cs.LiveKitRoom = "reopened"
+	first, err := f.s.Chat().RetireStaleCallMedia(ctx, cs, CallSeat{}, true)
+	if err != nil || first == nil || first.Generation != 2 {
+		t.Fatalf("%+v %v", first, err)
+	}
+	for _, q := range []string{
+		`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id) VALUES('` + org + `','reopened','removal:x','u-again')`,
+		`INSERT INTO call_issued_rooms(tenant_id,livekit_room,user_id,room_id,call_id) VALUES('` + org + `','reopened','u-again','again','call-again')`,
+	} {
+		if _, err := f.s.db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.run(CallServerCommand{Op: "close", Server: "a", From: 2}, true)
+	later, err := f.s.Chat().RetireStaleCallMedia(ctx, cs, CallSeat{}, true)
+	if err != nil || later == nil || later.Generation != 3 {
+		t.Fatalf("%+v %v", later, err)
+	}
+	rows := func() int {
+		return f.count(`SELECT (SELECT COUNT(*) FROM pending_call_evictions WHERE livekit_room='reopened')+(SELECT COUNT(*) FROM call_issued_rooms WHERE livekit_room='reopened')`)
+	}
+	if err := f.s.Chat().ClearCallEviction(ctx, *first); err != nil || rows() != 3 {
+		t.Errorf("after the first room went: %d of 3 rows left, %v", rows(), err)
+	}
+	queued, err := f.s.Chat().PendingCallEvictions(ctx, org, "", 9)
+	if err != nil || len(queued) != 1 || queued[0].Generation != 3 {
+		t.Fatalf("%+v %v", queued, err)
+	}
+	if err := f.s.Chat().ClearCallEviction(ctx, queued[0]); err != nil || rows() != 0 {
+		t.Errorf("after the reopened room went: %d rows left, %v", rows(), err)
+	}
+}
+
+// An erasure that waited only for rooms on a server that a switch fences is complete with the switch.
+func TestFenceCompletesAnErasure(t *testing.T) {
+	const org = "00000000-0000-4000-8000-0000000000c9"
+	ctx := context.Background()
+	f := openedCallServer(t)
+	f.call(org, "erased", "a", 2, CallModeSFULiveKit)
+	u, err := f.s.Users().GetUserByID(ctx, "u-erased")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.Chat().EraseUser(ctx, org, u); err != nil {
+		t.Fatal(err)
+	}
+	complete := func() int {
+		return f.count(`SELECT COUNT(*) FROM user_erasure_state WHERE user_id='u-erased' AND completed_at IS NOT NULL`)
+	}
+	f.run(CallServerCommand{Op: "close", Server: "a", From: 2}, true)
+	if err := f.s.Chat().ClearPendingBlobDeletes(ctx, nil); err != nil || complete() != 0 {
+		t.Fatalf("complete with a room left: %v", err)
+	}
+	f.run(CallServerCommand{Op: "prepare", Server: "b", Fenced: "a", From: 3}, true)
+	if complete() != 1 {
+		t.Error("the erasure waits although its room is gone")
+	}
+}
+
+// A seat or a call that waits for a switch holds nothing that a removal wants, for which the switch
+// may be waiting.
+func TestJoinWaitingForASwitchHoldsNothing(t *testing.T) {
+	const org = "00000000-0000-4000-8000-0000000000ca"
+	f := openedCallServer(t)
+	if f.s.driver != "postgres" {
+		t.Skip("SQLite has one writer")
+	}
+	ctx := context.Background()
+	c := f.s.Chat().(*chatStore)
+	from := int64(2)
+	for _, way := range []string{"seat", "call"} {
+		cs := f.call(org, way, "a", from, CallModeSFULiveKit)
+		f.run(CallServerCommand{Op: "close", Server: "a", From: from}, true)
+		removal, err := f.s.db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer removal.Rollback()
+		if _, err := removal.Exec(`UPDATE call_seats SET peer_id=peer_id WHERE call_id=$1`, cs.ID); err != nil {
+			t.Fatal(err)
+		}
+		waiting := func(n int) {
+			t.Helper()
+			for i := 0; f.count(`SELECT COUNT(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'`) < n; i++ {
+				if i > 200 {
+					t.Fatalf("%s: fewer than %d wait", way, n)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+		fenced, joined := make(chan error, 1), make(chan error, 1)
+		go func() {
+			_, _, err := c.SwitchCallServer(ctx, CallServerCommand{Op: "prepare", Server: "a", Restarted: true, From: from + 1})
+			fenced <- err
+		}()
+		waiting(1)
+		go func() {
+			if way == "seat" {
+				joined <- c.PutCallSeat(ctx, cs, CallSeat{UserID: "u-" + way, PeerID: "peer-u-" + way, SessionHash: "call-session-u-" + way})
+			} else {
+				joined <- c.UpdateCallSession(ctx, cs)
+			}
+		}()
+		waiting(2)
+		if _, err := removal.Exec(`SET LOCAL lock_timeout='300ms'`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := removal.Exec(`UPDATE users SET id=id WHERE id=$1`, "u-"+way); err != nil {
+			t.Errorf("%s: the removal waits for the person: %v", way, err)
+		} else if err := c.lockAttachmentQuotaTx(ctx, removal, org); err != nil {
+			t.Errorf("%s: the removal waits for the org: %v", way, err)
+		}
+		if err := removal.Commit(); err != nil && !t.Failed() {
+			t.Fatal(err)
+		}
+		if err := <-fenced; err != nil {
+			t.Errorf("%s: the switch: %v", way, err)
+		}
+		if err := <-joined; !errors.Is(err, ErrCallServerClosed) {
+			t.Errorf("%s: %v, want it refused after the switch", way, err)
+		}
+		from += 2
+		f.passed(from)
+		f.run(CallServerCommand{Op: "open", Server: "a", From: from}, true)
+		from++
 	}
 }
