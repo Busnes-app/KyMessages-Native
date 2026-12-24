@@ -422,7 +422,8 @@ func (u *userStore) UpdateProfile(ctx context.Context, user *User) error {
 }
 
 // UpdateProfileRevokingGrants is UpdateProfile that, when the write changes the stored role or
-// status, also deletes every grant the user holds (sessions, pairings, challenges: deleteGrants) and
+// status, also ends every grant the user holds (sessions, pairings, challenges: endGrants, as expired
+// for somebody who stays active) and
 // ends their bots' tokens (revokeOwnerAgents) in the same transaction, so such a change never commits
 // while what it ends survives (a retry would see no change). It reports whether it revoked.
 func (u *userStore) UpdateProfileRevokingGrants(ctx context.Context, user *User) (bool, error) {
@@ -458,7 +459,7 @@ func (u *userStore) updateProfile(ctx context.Context, user *User, revokeOnChang
 		if err := revokeOwnerAgents(ctx, u.store, tx, user.ID); err != nil {
 			return false, err
 		}
-		if err := deleteGrants(ctx, u.store, tx, user.ID); err != nil {
+		if err := endGrants(ctx, u.store, tx, user.ID, user.Status == "active"); err != nil {
 			return false, err
 		}
 	}
@@ -536,7 +537,7 @@ WHERE directory_sync_state.revision < excluded.revision OR excluded.revision = -
 }
 
 // ApplyDirectoryProfile applies a directory profile event. When it changes the stored role or
-// status it deletes the user's grants (deleteGrants) and ends their bots' tokens
+// status it ends the user's grants (endGrants) and their bots' tokens
 // (revokeOwnerAgents) in the same transaction as the profile, the event ID and the revision, so a
 // failure leaves the event unspent for redelivery instead of spending it with the old sessions still
 // valid. A profile that is UserPaused revokes nothing:
@@ -573,7 +574,8 @@ func (u *userStore) ApplyDirectoryProfile(ctx context.Context, user *User, ev Di
 			if err := revokeOwnerAgents(ctx, u.store, tx, user.ID); err != nil {
 				return err
 			}
-			if err := deleteGrants(ctx, u.store, tx, user.ID); err != nil {
+			// Whoever stays active, in another role, only signs in again.
+			if err := endGrants(ctx, u.store, tx, user.ID, user.Status == "active"); err != nil {
 				return err
 			}
 			revoked = true

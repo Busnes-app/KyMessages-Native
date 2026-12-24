@@ -137,7 +137,8 @@ archived under `docs/superpowers/`.
   subject and org. New suite sign-ins require and retain the IdP sid.
 - Signed `user.mfa_reset` ends sessions, MFA challenges, device pairings and push
   subscriptions even when role/status are unchanged or a newer profile event arrived first. The
-  sessions end as expired: the apps keep their data and ask for a new sign-in.
+  sessions end as expired: the apps keep their data and ask for a new sign-in. A changed role
+  (directory or SCIM) ends them the same way.
   Reset replay is tracked independently so a duplicate preserves subsequent sign-ins. Reset, deletion and installer-managed
   directory events compare the account's org binding before acting.
 - Primary sign-in via KyIdentity OIDC (`KY_KYIDENTITY_*`) with PKCE and step-up freshness checks

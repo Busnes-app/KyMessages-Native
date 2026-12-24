@@ -236,7 +236,7 @@ func TestDirectoryDeliveryEndsBotTokensWithTheAccess(t *testing.T) {
 				// The account's ID went with it: the regular check closes the sockets.
 				api.ChatHubForTest(e.srv).SweepSessionsForTest(ctx)
 			}
-			if c.kind == "user.mfa_reset" { // the app only signs in again
+			if c.active { // the app only signs in again
 				expectExpiredClose(t, person)
 			} else {
 				expectRevokedClose(t, "person", person)
@@ -353,7 +353,7 @@ func TestTakingAccessLeavesANewerSignInAlone(t *testing.T) {
 				t.Fatalf("change = %d, notice sent: %v", code, newer != nil)
 			}
 			for who, ws := range old {
-				if who == "person" && strings.HasSuffix(name, "MFA reset") {
+				if who == "person" {
 					expectExpiredClose(t, ws)
 				} else {
 					expectRevokedClose(t, who, ws)
