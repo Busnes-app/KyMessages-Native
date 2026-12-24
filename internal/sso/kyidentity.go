@@ -34,13 +34,20 @@ type KyIdentityClient struct {
 
 	logoutKeys logoutKeys
 
-	// syncMu applies directory updates one at a time, so a read and its conditional write
-	// see the same row. Ordering itself is persisted per subject (directory_sync_state).
-	syncMu sync.Mutex
+	// syncSlot applies directory updates one at a time (lockSync), so a read and its conditional
+	// write see the same row. Ordering itself is persisted per subject (directory_sync_state).
+	syncSlot chan struct{}
 	// rejects counts refused deliveries since start, in memory only.
 	rejects rejectCounter
-	// onUserRevoked fires after a user's sessions are revoked (deactivation, role change, deletion).
+	// onUserEnded fires after the commit that ended a user's access (role change, MFA reset,
+	// deactivation, deletion). They may have signed in again since: it must leave that alone.
+	onUserEnded func(ctx context.Context, userID string) error
+	// onUserRevoked fires for each member of a deleted org, whose sessions are gone and who cannot
+	// sign in again: everything of theirs ends.
 	onUserRevoked func(ctx context.Context, userID string) error
+	// onUserCheck fires for an event that applied nothing: maybe a repeat of one whose live connections
+	// could not be told. It closes those without a valid session, never a newer sign-in's.
+	onUserCheck func(ctx context.Context, userID string) error
 	// onUserPaused fires for each member of an org that stopped serving but is not deleted: live
 	// sockets and calls end, sessions stay.
 	onUserPaused func(ctx context.Context, userID string) error
@@ -65,7 +72,7 @@ func NewKyIdentityClient(cfg config.SSOConfig, st store.Store) *KyIdentityClient
 	if managed := cfg.Installer; managed != nil {
 		flow = newOAuthFlow(managed.IssuerURL, managed.ClientID, "")
 	}
-	return &KyIdentityClient{config: cfg, store: st, flow: flow}
+	return &KyIdentityClient{config: cfg, store: st, flow: flow, syncSlot: make(chan struct{}, 1)}
 }
 
 // SetTenancy enables strict org_id binding on directory webhooks in multi-tenant mode, and
@@ -84,9 +91,19 @@ func (k *KyIdentityClient) OnUserErased(fn func(ctx context.Context, user *store
 	k.onUserErased = fn
 }
 
-// OnUserRevoked registers a callback invoked immediately when directory sync revokes or deletes a user.
+// OnUserEnded registers what ends the live state of a user whose access a delivery took.
+func (k *KyIdentityClient) OnUserEnded(fn func(ctx context.Context, userID string) error) {
+	k.onUserEnded = fn
+}
+
+// OnUserRevoked registers what ends the live state of a member of a deleted org.
 func (k *KyIdentityClient) OnUserRevoked(fn func(ctx context.Context, userID string) error) {
 	k.onUserRevoked = fn
+}
+
+// OnUserCheck registers what closes the live connections a user has left without a valid session.
+func (k *KyIdentityClient) OnUserCheck(fn func(ctx context.Context, userID string) error) {
+	k.onUserCheck = fn
 }
 
 // OnUserPaused registers what ends a member's live state when their org stops serving without
@@ -240,10 +257,46 @@ var (
 // every change. -1 marks state resent after a KyIdentity restore.
 var revisionPattern = regexp.MustCompile(`^W/"(-1|0|[1-9][0-9]{0,17})"$`)
 
+// lockSync waits for the directory updates before this one, no longer than ctx.
+func (k *KyIdentityClient) lockSync(ctx context.Context) (unlock func(), err error) {
+	select {
+	case k.syncSlot <- struct{}{}:
+		return func() { <-k.syncSlot }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// Within is fn's error, or ctx's when fn is still running at its end: ending live connections and
+// calls has waits of its own, and the sender of a delivery does not wait for them. fn uses ctx too,
+// so what it writes stops there.
+func Within(ctx context.Context, fn func() error) error {
+	done := make(chan error, 1)
+	go func() { done <- fn() }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// aside bounds a record written beside a delivery. It outlives a sender that hung up, never the
+// time the delivery has.
+func aside(ctx context.Context) (context.Context, context.CancelFunc) {
+	end := time.Now().Add(5 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Before(end) {
+		end = d
+	}
+	return context.WithDeadline(context.WithoutCancel(ctx), end)
+}
+
 // HandleSyncWebhook applies one signed directory event from KyIdentity. Superseded and
 // duplicate events succeed without effect, so the sender's outbox stops retrying them. An
 // acknowledged delivery is recorded under WebhookRecordKey; a refused one is only counted, in
-// memory (Rejections).
+// memory (Rejections). It ends with ctx. An error of the store or of ctx means that nothing was
+// applied, or that only live connections were not told; store.ErrCommitUnknown alone leaves open
+// what the database holds.
 func (k *KyIdentityClient) HandleSyncWebhook(ctx context.Context, headers syncauth.Headers, body []byte) error {
 	kind, err := k.applySyncWebhook(ctx, headers, body)
 	switch {
@@ -265,7 +318,7 @@ func (k *KyIdentityClient) auditUsernameConflict(ctx context.Context, in Directo
 		details += fmt.Sprintf(" user_id=%q", keptUserID)
 	}
 	log.Printf("[SSO] directory username conflict refused for %s: held by another KyMessages account", details)
-	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	actx, cancel := aside(ctx)
 	defer cancel()
 	if err := k.store.Audit().LogAudit(actx, &store.AuditRecord{
 		Action:   "sso.sync_conflict",
@@ -279,7 +332,7 @@ func (k *KyIdentityClient) auditUsernameConflict(ctx context.Context, in Directo
 func (k *KyIdentityClient) auditOrgMismatch(ctx context.Context, subject, expectedOrg, gotOrg string) {
 	details := fmt.Sprintf("subject=%q expected=%q got=%q", subject, expectedOrg, gotOrg)
 	log.Printf("[SSO] directory org_id mismatch refused: %s", details)
-	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	actx, cancel := aside(ctx)
 	defer cancel()
 	if err := k.store.Audit().LogAudit(actx, &store.AuditRecord{
 		Action:   "sso.org_mismatch",
@@ -323,8 +376,11 @@ func (k *KyIdentityClient) applySyncWebhook(ctx context.Context, headers syncaut
 	revision, _ := strconv.ParseInt(match[1], 10, 64)
 	ev := store.DirectoryEvent{ID: event.ID, Revision: revision}
 
-	k.syncMu.Lock()
-	defer k.syncMu.Unlock()
+	unlock, err := k.lockSync(ctx)
+	if err != nil {
+		return event.Type, err
+	}
+	defer unlock()
 	switch event.Type {
 	case "user.created", "user.updated":
 		return event.Type, k.upsertDirectoryUser(ctx, user, ev)
@@ -341,10 +397,10 @@ func (k *KyIdentityClient) applySyncWebhook(ctx context.Context, headers syncaut
 			return event.Type, ErrSyncOrgMismatch
 		}
 		applied, err := k.store.Users().ResetDirectoryMFA(ctx, existing, ev)
-		if err == nil && applied && k.onUserRevoked != nil {
-			err = k.onUserRevoked(ctx, existing.ID)
+		if err != nil {
+			return event.Type, err
 		}
-		return event.Type, err
+		return event.Type, k.endLive(ctx, existing.ID, applied)
 	case "user.deleted":
 		existing, err := k.store.Users().GetUserBySSO(ctx, "kyidentity", user.ID)
 		if errors.Is(err, store.ErrNotFound) {
@@ -360,12 +416,26 @@ func (k *KyIdentityClient) applySyncWebhook(ctx context.Context, headers syncaut
 			return event.Type, ErrSyncOrgMismatch
 		}
 		applied, err := k.store.Users().DeleteDirectoryUser(ctx, existing, ev)
-		if err == nil && applied && existing.ID != "" && k.onUserRevoked != nil {
-			err = k.onUserRevoked(ctx, existing.ID)
+		if err != nil {
+			return event.Type, err
 		}
-		return event.Type, err
+		return event.Type, k.endLive(ctx, existing.ID, applied)
 	}
 	return event.Type, nil // other event types (groups) are not for this product
+}
+
+// endLive ends a user's live connections after the commit that ended their access, or only checks
+// them when this event applied nothing (onUserCheck). Access itself, bot tokens included, ended in
+// that commit: what is missed here closes at the socket sweep.
+func (k *KyIdentityClient) endLive(ctx context.Context, userID string, applied bool) error {
+	end := k.onUserCheck
+	if applied {
+		end = k.onUserEnded
+	}
+	if userID == "" || end == nil {
+		return nil
+	}
+	return Within(ctx, func() error { return end(ctx, userID) })
 }
 
 // applyErasure deletes the data of one person who used Delete everything (multi mode). The body
@@ -393,11 +463,14 @@ func (k *KyIdentityClient) eraseSubject(ctx context.Context, sub, orgID string) 
 	if sub == "" || len(sub) > 255 || !config.IsCanonicalUUID(orgID) {
 		return ErrSyncMalformed
 	}
-	k.syncMu.Lock()
-	defer k.syncMu.Unlock()
+	unlock, err := k.lockSync(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	// Persist the subject fence even when no account was held, before discovering targets.
 	// Account creation and this transition serialize in PostgreSQL; SQLite has one writer.
-	if err := k.store.Chat().RememberErasedSubject(ctx, sub, orgID); err != nil {
+	if err = k.store.Chat().RememberErasedSubject(ctx, sub, orgID); err != nil {
 		if errors.Is(err, store.ErrErasureOrgMismatch) {
 			k.auditOrgMismatch(ctx, sub, "", orgID)
 			return nil
@@ -430,7 +503,7 @@ func (k *KyIdentityClient) eraseSubject(ctx context.Context, sub, orgID string) 
 			k.auditOrgMismatch(ctx, sub, t.OrgID, orgID)
 			continue
 		}
-		if err := k.onUserErased(ctx, t); err != nil {
+		if err := Within(ctx, func() error { return k.onUserErased(ctx, t) }); err != nil {
 			return err
 		}
 	}
@@ -486,7 +559,7 @@ func (k *KyIdentityClient) applyOrgLifecycle(ctx context.Context, eventType stri
 	if tenant.Status != store.TenantStatusActive {
 		// Every member is swept, then the delivery fails if anything did, so KyIdentity
 		// redelivers and the retry sweeps what is left.
-		return k.finishRevocation(ctx, orgID)
+		return Within(ctx, func() error { return k.finishRevocation(ctx, orgID) })
 	}
 	return nil
 }
@@ -494,7 +567,7 @@ func (k *KyIdentityClient) applyOrgLifecycle(ctx context.Context, eventType stri
 func (k *KyIdentityClient) auditCustomerAdminIgnored(ctx context.Context, subject, orgID string) {
 	details := fmt.Sprintf("subject=%q org_id=%q", subject, orgID)
 	log.Printf("[SSO] customer org admin role downgraded to user: %s", details)
-	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	actx, cancel := aside(ctx)
 	defer cancel()
 	if err := k.store.Audit().LogAudit(actx, &store.AuditRecord{
 		Action:   "sso.customer_admin_ignored",
@@ -576,19 +649,14 @@ func (k *KyIdentityClient) upsertDirectoryUser(ctx context.Context, in Directory
 		updated.Username = existing.Username
 		applied, revoked, err = k.store.Users().ApplyDirectoryProfile(ctx, &updated, ev)
 	}
-	if err == nil && !applied && status == store.UserPaused {
-		applied = true // maybe a repeat of a delivery that failed after its commit: tell sockets and calls again
-	}
-	if err != nil || !applied {
+	if err != nil {
 		return err
 	}
-	// After the commit: live sockets and calls. The sessions are already gone, so a failure here
-	// leaves nothing usable; the socket sweep closes what this missed.
-	if revoked && k.onUserRevoked != nil {
-		return k.onUserRevoked(ctx, existing.ID)
+	if status == store.UserPaused && !revoked && k.onUserAppOff != nil {
+		return Within(ctx, func() error { return k.onUserAppOff(ctx, existing.ID) }) // a repeat too
 	}
-	if status == store.UserPaused && k.onUserAppOff != nil {
-		return k.onUserAppOff(ctx, existing.ID)
+	if revoked || !applied {
+		return k.endLive(ctx, existing.ID, applied)
 	}
 	return nil
 }

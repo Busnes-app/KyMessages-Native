@@ -109,7 +109,7 @@ func TestChatSessionCheckDoesNotSlideIdleAndExpiresHostedBotAt90d(t *testing.T) 
 		TokenHash:   botTokHash,
 		TokenState:  store.AgentTokenActive,
 		ExpiresAt:   &exp,
-		CreatedBy:   user.ID,
+		CreatedBy:   "admin",
 		CreatedAt:   t0,
 	}); err != nil {
 		t.Fatal(err)

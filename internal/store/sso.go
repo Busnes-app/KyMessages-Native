@@ -98,12 +98,16 @@ func recordMFAReset(ctx context.Context, st *SQLStore, tx *sql.Tx, provider, sub
 	return n == 1, err
 }
 
-// revokeSSOGrants runs inside the directory revision transaction, including its fence.
+// revokeSSOGrants runs inside the directory revision transaction, including its fence and the
+// person's bot tokens (revokeOwnerAgents, whose lock the caller holds).
 func revokeSSOGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string) error {
 	if _, err := tx.ExecContext(ctx, st.rebind("UPDATE users SET password_hash = ? WHERE id = ?"), "revoked:"+rand.Text(), userID); err != nil {
 		return err
 	}
 	if err := recordSSOFence(ctx, st, tx, userID, "", time.Now().Unix()); err != nil {
+		return err
+	}
+	if err := revokeOwnerAgents(ctx, st, tx, userID); err != nil {
 		return err
 	}
 	return deleteGrants(ctx, st, tx, userID)

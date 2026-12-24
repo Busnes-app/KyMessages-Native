@@ -140,7 +140,7 @@ func TestRemovedAgentRetainsOffboardedOwnerForErasure(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	a := &store.Agent{ID: "history-agent", UserID: bot.ID, Username: bot.Username, OwnerUserID: owner.ID, TokenHash: "history-hash", TokenState: store.AgentTokenActive, CreatedBy: owner.ID}
+	a := &store.Agent{ID: "history-agent", UserID: bot.ID, Username: bot.Username, OwnerUserID: owner.ID, TokenHash: "history-hash", TokenState: store.AgentTokenActive, CreatedBy: "admin"}
 	if err := st.Agents().CreateAgent(ctx, a); err != nil {
 		t.Fatal(err)
 	}

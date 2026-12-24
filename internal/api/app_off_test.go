@@ -181,8 +181,8 @@ func TestAppTurnedOffRepeatsTheNotice(t *testing.T) {
 	}
 	ws := dialChat(t, ts, "https://chat.example.com", e.tok)
 	off := delivery(false, "org_not_active", 2)
-	expect("app off, notice lost", off, http.StatusInternalServerError, 1)
-	expect("repeat, notice lost again", off, http.StatusInternalServerError, 2)
+	expect("app off, notice lost", off, http.StatusServiceUnavailable, 1)
+	expect("repeat, notice lost again", off, http.StatusServiceUnavailable, 2)
 	fail = nil
 	expect("repeat", off, http.StatusOK, 3)
 	expectUnavailableClose(t, "member", ws)
@@ -202,7 +202,7 @@ func TestAppTurnedOffRepeatsTheNotice(t *testing.T) {
 	}
 
 	fail = errors.New("bus down")
-	expect("app off, no repeat", delivery(false, "org_not_active", 4), http.StatusInternalServerError, 4)
+	expect("app off, no repeat", delivery(false, "org_not_active", 4), http.StatusServiceUnavailable, 4)
 	api.ChatHubForTest(e.srv).SweepSessionsForTest(context.Background())
 	expectUnavailableClose(t, "member without a notice", ws)
 }
@@ -632,11 +632,24 @@ func TestInstallerAppTurnedOffKeepsSession(t *testing.T) {
 	}
 	ws := dialChat(t, ts, cfg.Server.AppURL, tok)
 	fail := errors.New("bus down")
-	api.OnPauseForTest(srv, func() error { return fail })
+	var hang atomic.Bool
+	api.OnPauseForTest(srv, func() error {
+		if hang.Load() {
+			time.Sleep(2 * senderWaits)
+			return nil
+		}
+		return fail
+	})
 	off := directoryDelivery(t, "/api/installer/directory", cfg.SSO.KyIdentityHMACSecret, "daily-sub", "everyday", "", "", false, "org_not_active", 2)
 	if rec := off(srv); rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
 		t.Fatalf("app off, notice lost = %d %s", rec.Code, rec.Body.String())
 	}
+	hang.Store(true)
+	began := time.Now()
+	if rec := off(srv); !sendAgain(rec) || time.Since(began) >= senderWaits-300*time.Millisecond {
+		t.Fatalf("app off, notice stuck = %d %s after %s", rec.Code, rec.Body.String(), time.Since(began))
+	}
+	hang.Store(false)
 	fail = nil
 	if rec := off(srv); rec.Code != http.StatusNoContent {
 		t.Fatalf("repeat = %d %s", rec.Code, rec.Body.String())

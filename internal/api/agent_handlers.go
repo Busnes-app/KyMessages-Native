@@ -211,8 +211,8 @@ func (s *Server) agentAction(r *http.Request, action string) (ctx context.Contex
 }
 
 // agentOwnerSignedOut refuses a token for the caller's own bot when their sign-out everywhere already
-// covers the sign-in they use.
-const agentOwnerSignedOut = "You signed out everywhere after this sign-in. Sign in again, then retry."
+// covers the sign-in they use, or its session is gone.
+const agentOwnerSignedOut = "This sign-in has ended. Sign in again, then retry."
 
 func (s *Server) handleAgentCreate(w http.ResponseWriter, r *http.Request) {
 	actorUser, sess, ok := s.currentUser(w, r)
@@ -300,6 +300,7 @@ func (s *Server) handleAgentCreate(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt:   expiresAt,
 		CreatedBy:   actorUser.ID,
 		CreatedAt:   now,
+		SessionHash: sess.TokenHash,
 		SignedInAt:  sess.IssuedAt,
 	}
 	if err := s.store.Agents().CreateAgent(ctx, a); errors.Is(err, store.ErrAgentTokenEnded) {
@@ -405,7 +406,7 @@ func (s *Server) handleAgentRotate(w http.ResponseWriter, r *http.Request) {
 	// In hosted multi-tenant mode, renewing a bot token atomically invalidates its uploaded
 	// devices and owner-vouched device list so an admin cannot extend encrypted access
 	// indefinitely without the owner vouching again.
-	if err := s.store.Agents().SetAgentToken(ctx, a.ID, expect, tokenHash, store.AgentTokenActive, expiresAt, hosted, store.AgentIssuer{UserID: actor.ID, SignedInAt: sess.IssuedAt}); err != nil {
+	if err := s.store.Agents().SetAgentToken(ctx, a.ID, expect, tokenHash, store.AgentTokenActive, expiresAt, hosted, store.AgentIssuer{UserID: actor.ID, SessionHash: sess.TokenHash, SignedInAt: sess.IssuedAt}); err != nil {
 		if errors.Is(err, store.ErrAgentTokenEnded) {
 			record(a.ID, "refused: "+agentOwnerSignedOut)
 			s.writeError(w, http.StatusConflict, agentOwnerSignedOut)
@@ -548,8 +549,9 @@ func (s *Server) handleAgentSkill(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(data)
 }
 
-// revokeAgentsForOwner immediately revokes all active bots owned by ownerUserID and closes
-// their live WebSockets. Called whenever an owner is disabled or deleted via SSO/SCIM/directory.
+// revokeAgentsForOwner immediately revokes all active bots owned by ownerUserID and closes the
+// live WebSockets of all their bots. Only for an owner who cannot have
+// signed in again: it ends tokens issued since, too.
 func (s *Server) revokeAgentsForOwner(ctx context.Context, ownerUserID string) error {
 	if s.store == nil || ownerUserID == "" {
 		return nil
@@ -561,6 +563,8 @@ func (s *Server) revokeAgentsForOwner(ctx context.Context, ownerUserID string) e
 	var failed []error
 	for _, a := range agents {
 		if a.TokenState != store.AgentTokenActive {
+			// Ended with the owner's access (store.revokeOwnerAgents), or before: only sockets are left.
+			failed = append(failed, s.chatHub.RevokeUser(ctx, a.UserID))
 			continue
 		}
 		outcome := "revoked"
@@ -593,7 +597,7 @@ func (s *Server) endOwnerAgentTokens(w http.ResponseWriter, r *http.Request, cla
 		return
 	}
 	ctx := context.WithoutCancel(r.Context())
-	told := s.disconnectEndedBots(ctx, owner)
+	told := s.checkBots(ctx, owner)
 	for _, a := range ended {
 		s.audit(ctx, "", r, "agent.owner_signed_out", a.ID, auditFields("revoked", "owner", owner))
 	}
@@ -605,10 +609,10 @@ func (s *Server) endOwnerAgentTokens(w http.ResponseWriter, r *http.Request, cla
 	s.writeJSON(w, 200, map[string]bool{"logged_out": len(ended) > 0})
 }
 
-// disconnectEndedBots closes the sockets of the owner's bots that have no token, on every
-// replica, whenever it ended: a repeated sign-out reaches those an earlier, failed notice left
-// open. A bot whose token was renewed since stays connected.
-func (s *Server) disconnectEndedBots(ctx context.Context, ownerUserID string) error {
+// checkBots closes the sockets of the owner's bots whose token ended, on every replica, whenever that
+// was: a repeated sign-out reaches those an earlier, failed notice left open. A socket with a token
+// renewed since stays open.
+func (s *Server) checkBots(ctx context.Context, ownerUserID string) error {
 	if ownerUserID == "" {
 		return nil
 	}
@@ -618,11 +622,16 @@ func (s *Server) disconnectEndedBots(ctx context.Context, ownerUserID string) er
 	}
 	var failed []error
 	for _, a := range agents {
-		if a.TokenState != store.AgentTokenActive {
-			failed = append(failed, s.chatHub.RevokeUser(ctx, a.UserID))
-		}
+		failed = append(failed, s.chatHub.CheckUser(ctx, a.UserID))
 	}
 	return errors.Join(failed...)
+}
+
+// checkUser closes the live connections of a person and their bots that are without a valid session
+// or token, on every replica, and takes their call seats of ended sessions (multi mode). What they
+// signed in with since stays.
+func (s *Server) checkUser(ctx context.Context, userID string) error {
+	return errors.Join(s.chatHub.CheckUser(ctx, userID), s.checkBots(ctx, userID))
 }
 
 // pauseAgentsForOwner closes the sockets of the owner's bots. The tokens stay, refused until the

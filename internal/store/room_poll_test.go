@@ -34,7 +34,7 @@ func TestRoomPollAnswersAsMembershipThenList(t *testing.T) {
 		}
 	}
 	if err := st.Agents().CreateAgent(ctx, &store.Agent{ID: "agt_poll", UserID: "u_poll_bot", Username: "u_poll_bot",
-		OwnerUserID: "u_poll_owner", TokenHash: "hash-poll-bot", TokenState: store.AgentTokenActive, CreatedBy: "u_poll_owner", CreatedAt: time.Now()}); err != nil {
+		OwnerUserID: "u_poll_owner", TokenHash: "hash-poll-bot", TokenState: store.AgentTokenActive, CreatedBy: "admin", CreatedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
 	room := &store.Room{TenantID: org, Kind: store.RoomKindChannel, Name: "poll", CreatedBy: "u_poll_alice"}

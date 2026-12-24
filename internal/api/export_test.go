@@ -53,6 +53,18 @@ func OnPauseForTest(s *Server, before func() error) {
 	}
 }
 
+// OnEndForTest runs before ahead of every end of a person's live connections after a commit took
+// their access; its error is that step's.
+func OnEndForTest(s *Server, before func() error) {
+	end := s.endLive
+	s.endLive = func(ctx context.Context, userID string) error {
+		if err := before(); err != nil {
+			return err
+		}
+		return end(ctx, userID)
+	}
+}
+
 // PauseUserForTest is the notice every route sends about a person the app was turned off for.
 func PauseUserForTest(s *Server, ctx context.Context, userID string) error {
 	return s.pauseUser(ctx, userID)

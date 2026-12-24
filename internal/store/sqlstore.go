@@ -396,9 +396,9 @@ func (u *userStore) UpdateProfile(ctx context.Context, user *User) error {
 }
 
 // UpdateProfileRevokingGrants is UpdateProfile that, when the write changes the stored role or
-// status, also deletes every grant the user holds (sessions, pairings, challenges: deleteGrants)
-// in the same transaction, so such a change never commits while the sessions it ends survive (a
-// retry would see no change). It reports whether it revoked.
+// status, also deletes every grant the user holds (sessions, pairings, challenges: deleteGrants) and
+// ends their bots' tokens (revokeOwnerAgents) in the same transaction, so such a change never commits
+// while what it ends survives (a retry would see no change). It reports whether it revoked.
 func (u *userStore) UpdateProfileRevokingGrants(ctx context.Context, user *User) (bool, error) {
 	return u.updateProfile(ctx, user, true)
 }
@@ -429,6 +429,9 @@ func (u *userStore) updateProfile(ctx context.Context, user *User, revokeOnChang
 		return false, ErrNotFound
 	}
 	if revoke {
+		if err := revokeOwnerAgents(ctx, u.store, tx, user.ID); err != nil {
+			return false, err
+		}
 		if err := deleteGrants(ctx, u.store, tx, user.ID); err != nil {
 			return false, err
 		}
@@ -493,7 +496,7 @@ WHERE directory_sync_state.revision < excluded.revision OR excluded.revision = -
 	}
 	if rows, err := res.RowsAffected(); err != nil || rows == 0 {
 		// Superseded: keep only the event ID, so this event stays spent.
-		return false, errors.Join(err, tx.Commit())
+		return false, errors.Join(err, commitKnown(ctx, tx))
 	}
 	if err := write(tx); err != nil {
 		// A delayed directory delivery cannot recreate an erased subject. Roll back its
@@ -503,13 +506,14 @@ WHERE directory_sync_state.revision < excluded.revision OR excluded.revision = -
 		}
 		return false, err
 	}
-	return true, tx.Commit()
+	return true, commitKnown(ctx, tx)
 }
 
 // ApplyDirectoryProfile applies a directory profile event. When it changes the stored role or
-// status it deletes the user's grants (deleteGrants) in the same transaction as the profile, the
-// event ID and the revision, so a failure leaves the event unspent for redelivery instead of
-// spending it with the old sessions still valid. A profile that is UserPaused revokes nothing:
+// status it deletes the user's grants (deleteGrants) and ends their bots' tokens
+// (revokeOwnerAgents) in the same transaction as the profile, the event ID and the revision, so a
+// failure leaves the event unspent for redelivery instead of spending it with the old sessions still
+// valid. A profile that is UserPaused revokes nothing:
 // it ends what PauseUserGrants ends, and only an active person becomes it (directoryStatus: user
 // then holds the status that stayed). It reports whether the event applied and whether it
 // revoked; a duplicate or superseded event does neither.
@@ -517,6 +521,9 @@ func (u *userStore) ApplyDirectoryProfile(ctx context.Context, user *User, ev Di
 	applied, err = u.directoryWrite(ctx, user, ev, func(tx *sql.Tx) error {
 		revoked = false
 		if err := u.usernameTaken(ctx, tx, user.Username, user.ID); err != nil {
+			return err
+		}
+		if err := lockSSOIdentity(ctx, u.store, tx, user.SSOSubject, user.OrgID); err != nil {
 			return err
 		}
 		role, status, err := u.lockPrivileges(ctx, tx, user.ID)
@@ -537,6 +544,9 @@ func (u *userStore) ApplyDirectoryProfile(ctx context.Context, user *User, ev Di
 			return pauseGrants(ctx, u.store, tx, user.ID)
 		}
 		if change {
+			if err := revokeOwnerAgents(ctx, u.store, tx, user.ID); err != nil {
+				return err
+			}
 			if err := deleteGrants(ctx, u.store, tx, user.ID); err != nil {
 				return err
 			}
@@ -588,12 +598,15 @@ func (u *userStore) ResetDirectoryMFA(ctx context.Context, user *User, ev Direct
 	}
 	if !fresh || user.ID == "" {
 		// A known deletion is terminal for this delivery; acknowledge without recreation.
-		return false, tx.Commit()
+		return false, commitKnown(ctx, tx)
+	}
+	if err := lockSSOIdentity(ctx, u.store, tx, user.SSOSubject, user.OrgID); err != nil {
+		return false, err
 	}
 	if err := revokeSSOGrants(ctx, u.store, tx, user.ID); err != nil {
 		return false, err
 	}
-	return true, tx.Commit()
+	return true, commitKnown(ctx, tx)
 }
 
 func (u *userStore) CreateDirectoryUser(ctx context.Context, user *User, ev DirectoryEvent) (bool, error) {
@@ -602,8 +615,17 @@ func (u *userStore) CreateDirectoryUser(ctx context.Context, user *User, ev Dire
 
 func (u *userStore) DeleteDirectoryUser(ctx context.Context, user *User, ev DirectoryEvent) (bool, error) {
 	return u.directoryWrite(ctx, user, ev, func(tx *sql.Tx) error {
+		if user.ID == "" { // no account: only the deletion is remembered
+			return nil
+		}
+		if err := lockSSOIdentity(ctx, u.store, tx, user.SSOSubject, user.OrgID); err != nil {
+			return err
+		}
 		// Pairing creation locks this row too; it cannot land behind the grant sweep.
 		if _, err := tx.ExecContext(ctx, u.store.rebind("UPDATE users SET id = id WHERE id = ?"), user.ID); err != nil {
+			return err
+		}
+		if err := revokeOwnerAgents(ctx, u.store, tx, user.ID); err != nil {
 			return err
 		}
 		if err := deleteGrants(ctx, u.store, tx, user.ID); err != nil {
@@ -715,6 +737,9 @@ func (u *userStore) DeleteUser(ctx context.Context, id string) error {
 	// Sessions cascade with the account; their rings end first (§4.2). The user row is
 	// locked before its sessions, the order every other writer (push registration) uses.
 	if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE users SET id = id WHERE id = ?`), id); err != nil {
+		return err
+	}
+	if err := revokeOwnerAgents(ctx, u.store, tx, id); err != nil {
 		return err
 	}
 	if err := u.store.finalizeSessionRingsTx(ctx, tx, true, `user_id = ?`, id); err != nil {
