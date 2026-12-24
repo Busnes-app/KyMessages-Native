@@ -23,6 +23,8 @@ async function login(page, username) {
 async function openRoom(page, name) {
   await expect(page.getByRole('region', { name: 'Conversation' })).toBeVisible();
   await page.getByRole('complementary', { name: 'Workspace and conversations' }).locator('.chat-room-btn', { hasText: name }).first().click();
+  // The last buttons of the room's header move the call buttons when they appear.
+  await expect(page.getByRole('button', { name: 'Verify a device' })).toBeVisible();
 }
 
 async function person(browserType, browserName, username) {
