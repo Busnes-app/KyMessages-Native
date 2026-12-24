@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"testing"
 	"time"
@@ -201,6 +202,110 @@ func TestEndedSessionIsStillRevokedWeeksLater(t *testing.T) {
 				}
 				pass(ErrSessionRevoked) // the record begins anew with the revocation
 			})
+		}
+	}
+}
+
+// A session that ended as expired and carries no sid, as one of a local sign-in's phone, is not the
+// session another sid's sign-out names; the person's own sign-out still revokes it. A live session
+// without a sid ends with any sign-out of the person.
+func TestAnotherSignOutLeavesAnExpiredSessionWithoutASid(t *testing.T) {
+	t.Parallel()
+	const issuer, org, id = "https://id.example", "00000000-0000-4000-8000-000000000064", "unbound"
+	ctx := context.Background()
+	s, _ := callRoutingStore(t)
+	hash := tombstoneUser(t, s, id, "", time.Hour)
+	logout := func(sid, jti string) {
+		t.Helper()
+		if _, _, err := s.Sessions().ApplySSOLogout(ctx, issuer, id, org, sid, jti, time.Now().Unix()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expect := func(step, hash string, want error) {
+		t.Helper()
+		if _, err := s.Sessions().GetSession(ctx, hash); !errors.Is(err, want) {
+			t.Fatalf("%s: %v, want %v", step, err, want)
+		}
+	}
+	u, err := s.Users().GetUserByID(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Users().ResetDirectoryMFA(ctx, u, issuer, DirectoryEvent{ID: "reset", Revision: 2}); err != nil {
+		t.Fatal(err)
+	}
+	expect("reset", hash, ErrSessionExpired)
+	if u, err = s.Users().GetUserByID(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	generation, err := s.Sessions().SSOGeneration(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Sessions().CreateSession(ctx, &Session{TokenHash: "live", UserID: id, CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour), SSOSession: SSOSession{Issuer: issuer, IssuedAt: time.Now().Unix() + 1, Generation: generation}}, u.PasswordHash); err != nil {
+		t.Fatal(err)
+	}
+	logout("another", "one")
+	expect("another session signed out", hash, ErrSessionExpired)
+	expect("another session signed out, the live one", "live", ErrSessionRevoked)
+	logout("", "all")
+	expect("the person signed out", hash, ErrSessionRevoked)
+}
+
+// Deleting an account keeps what its apps are to hear, without naming the person.
+func TestDeletedUserLeavesRevokedRecords(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openRevokeTestStore(t)
+	u := &User{ID: "usr_deleted", Username: "deleted", Role: "user", Status: "active", SSOProvider: "scim"}
+	revokeTestUser(t, s, u, "hash_live")
+	if err := s.Sessions().CreateSession(ctx, &Session{TokenHash: "hash_expired", UserID: u.ID, ExpiresAt: time.Now().Add(-time.Minute)}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Sessions().GetSession(ctx, "hash_expired"); !errors.Is(err, ErrSessionExpired) {
+		t.Fatal(err)
+	}
+	if err := s.Users().DeleteUser(ctx, u.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, hash := range []string{"hash_live", "hash_expired"} {
+		if _, err := s.Sessions().GetSession(ctx, hash); !errors.Is(err, ErrSessionRevoked) {
+			t.Errorf("%s: %v, want ErrSessionRevoked", hash, err)
+		}
+	}
+	var named int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM session_revocations WHERE user_id <> '' OR sso_sid <> ''`).Scan(&named); err != nil || named != 0 {
+		t.Errorf("%d records name the person, %v", named, err)
+	}
+}
+
+// Ending a person's sessions waits for a session that is being created and ends that one too.
+func TestDeleteUserSessionsIncludesASessionBeingCreated(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openRevokeTestStore(t)
+	if s.driver != "postgres" {
+		t.Skip("SQLite has one writer")
+	}
+	u := &User{ID: "usr_creating", Username: "creating", Role: "user", Status: "active", SSOProvider: "local"}
+	revokeTestUser(t, s, u, "hash_before")
+	done := make(chan error, 1)
+	if err := s.withPassword(ctx, u.ID, "", func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO sessions (token_hash, user_id, user_agent, ip_address, created_at, expires_at) VALUES ('hash_new', $1, '', '', $2, $3)`, u.ID, time.Now(), time.Now().Add(time.Hour)); err != nil {
+			return err
+		}
+		go func() { done <- s.Sessions().DeleteUserSessions(ctx, u.ID) }()
+		time.Sleep(300 * time.Millisecond) // the sweep now waits for this commit
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	for _, hash := range []string{"hash_before", "hash_new"} {
+		if _, err := s.Sessions().GetSession(ctx, hash); !errors.Is(err, ErrSessionRevoked) {
+			t.Errorf("%s: %v, want ErrSessionRevoked", hash, err)
 		}
 	}
 }

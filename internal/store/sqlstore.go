@@ -784,15 +784,20 @@ func (u *userStore) DeleteUser(ctx context.Context, id string) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	// Sessions cascade with the account; their rings end first (§4.2). The user row is
-	// locked before its sessions, the order every other writer (push registration) uses.
+	// The user row is locked before its sessions, the order every other writer (push registration)
+	// uses.
 	if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE users SET id = id WHERE id = ?`), id); err != nil {
 		return err
 	}
 	if err := revokeOwnerAgents(ctx, u.store, tx, id); err != nil {
 		return err
 	}
-	if err := u.store.finalizeSessionRingsTx(ctx, tx, true, `user_id = ?`, id); err != nil {
+	// Before the row goes, and the sessions with it: each app hears session_revoked, one whose
+	// session had only expired too. The records no longer name the person.
+	if err := deleteGrants(ctx, u.store, tx, id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE session_revocations SET user_id = '', sso_sid = '' WHERE user_id = ?`), id); err != nil {
 		return err
 	}
 	q := u.store.rebind("DELETE FROM users WHERE id = ? AND NOT EXISTS (SELECT 1 FROM server_settings z WHERE z.key LIKE 'installer.user.%' AND 'usr_' || substr(z.key,16,24) = users.id)")
@@ -1492,6 +1497,10 @@ func (s *sessionStore) DeleteUserSessions(ctx context.Context, userID string) er
 		return err
 	}
 	defer tx.Rollback()
+	// The user row first, as every other caller: a session being created is swept too, with its record.
+	if _, err := tx.ExecContext(ctx, s.store.rebind(`UPDATE users SET id = id WHERE id = ?`), userID); err != nil {
+		return err
+	}
 	if err := deleteGrants(ctx, s.store, tx, userID); err != nil {
 		return err
 	}

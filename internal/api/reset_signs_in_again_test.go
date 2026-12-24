@@ -11,8 +11,12 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/password"
 	"github.com/Busnes-app/ky-primitives/syncauth"
+	"github.com/Busnes-app/ky-primitives/totp"
 	"github.com/Busnes-app/ky_server_base/internal/auth"
+	"github.com/Busnes-app/ky_server_base/internal/chat"
+	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/store"
+	"github.com/coder/websocket"
 	"github.com/google/uuid"
 )
 
@@ -143,11 +147,12 @@ func TestMFAResetOrAnotherRoleAsksForANewSignIn(t *testing.T) {
 	}
 }
 
-// The same over SCIM.
+// The same over SCIM, and a DELETE ends every session as revoked.
 func TestAnotherRoleOverSCIMAsksForANewSignIn(t *testing.T) {
 	t.Parallel()
 	const admin, member = `{"op":"replace","path":"roles","value":[{"value":"admin","primary":true}]}`, `{"op":"replace","path":"roles","value":[{"value":"user","primary":true}]}`
 	const disable, enable = `{"op":"replace","path":"active","value":false}`, `{"op":"replace","path":"active","value":true}`
+	const deletion = ""
 	for name, c := range map[string]struct {
 		patches []string
 		want    string
@@ -158,12 +163,18 @@ func TestAnotherRoleOverSCIMAsksForANewSignIn(t *testing.T) {
 		"disabled later":        {[]string{admin, disable}, "401 session_revoked"},
 		"after a disabling":     {[]string{disable, admin + "," + enable}, "401 session_revoked"},
 		"disabled, not enabled": {[]string{disable, admin}, "401 session_revoked"},
+		"deleted":               {[]string{deletion}, "401 session_revoked"},
+		"deleted later":         {[]string{admin, deletion}, "401 session_revoked"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			e := scimBotsEnv(t)
 			for _, ops := range c.patches {
-				req := httptest.NewRequest(http.MethodPatch, "/scim/v2/Users/"+e.user.ID, strings.NewReader(`{"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],"Operations":[`+ops+`]}`))
+				method, body := http.MethodPatch, `{"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],"Operations":[`+ops+`]}`
+				if ops == deletion {
+					method, body = http.MethodDelete, ""
+				}
+				req := httptest.NewRequest(method, "/scim/v2/Users/"+e.user.ID, strings.NewReader(body))
 				req.Header.Set("Authorization", "Bearer "+e.secret)
 				req.Header.Set("Content-Type", "application/scim+json")
 				rec := httptest.NewRecorder()
@@ -264,4 +275,124 @@ func TestLocalPasswordChangeAsksForANewSignIn(t *testing.T) {
 	}
 	expectExpiredClose(t, ws)
 	expect("replaced")
+}
+
+// Turning on two-factor sign-in ends the other sessions of the account at once, sockets included. A
+// phone paired by its code only signs in again, whether it was online or not; the browser that turned
+// it on, which now shows the recovery codes, stays signed in with its new session.
+func TestTurningOnTwoFactorEndsTheOtherSessionsAtOnce(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, st, cfg := setupTestServer(t)
+	startChatBus(t, srv)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	own := loginAs(t, srv, st, "root", "admin")
+	other := sessionFrom(t, postJSON(t, srv, "/api/auth/login", "192.0.2.5:1", map[string]string{"username": "root", "password": "SuperSecretPass123!"}))
+	phone := func() string {
+		t.Helper()
+		offer := decode[struct {
+			Secret string `json:"secret"`
+		}](t, adminDo(t, srv, own, http.MethodPost, "/api/devices/pair/init", nil))
+		paired := decode[struct {
+			SessionToken string `json:"session_token"`
+		}](t, postJSON(t, srv, "/api/devices/pair/verify", "192.0.2.6:1", map[string]string{"secret": offer.Secret, "device_name": "phone", "platform": "android"}))
+		return paired.SessionToken
+	}
+	online, offline := phone(), phone()
+	browser := func(c *http.Cookie) *websocket.Conn {
+		t.Helper()
+		dctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		ws, _, err := websocket.Dial(dctx, "ws"+strings.TrimPrefix(ts.URL, "http")+"/api/v1/ws", &websocket.DialOptions{HTTPHeader: http.Header{"Cookie": {c.Name + "=" + c.Value}, "Origin": {cfg.Server.AppURL}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ws.CloseNow() })
+		if ev := readWSEvent(t, ws); ev.Type != chat.EventHello {
+			t.Fatalf("first frame = %+v", ev)
+		}
+		return ws
+	}
+	// end reads until the server closes the socket.
+	end := func(ws *websocket.Conn) (told bool, code websocket.StatusCode) {
+		t.Helper()
+		rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		for {
+			_, raw, err := ws.Read(rctx)
+			if err != nil {
+				return told, websocket.CloseStatus(err)
+			}
+			told = told || strings.Contains(string(raw), chat.EventAuthRevoked)
+		}
+	}
+	phoneWS, ownWS, otherWS := dialChat(t, ts, "", online), browser(own), browser(other)
+
+	secret := decode[struct {
+		Secret string `json:"secret"`
+	}](t, adminDo(t, srv, own, http.MethodPost, "/api/auth/totp/begin", nil)).Secret
+	code, _ := totp.Code(secret, time.Now())
+	w := adminDo(t, srv, own, http.MethodPost, "/api/auth/totp/confirm", map[string]string{"code": code})
+	renewed := sessionFrom(t, w)
+
+	expectExpiredClose(t, phoneWS)
+	if told, code := end(otherWS); !told || code != websocket.StatusPolicyViolation {
+		t.Errorf("another browser: auth.revoked %v, close %v, want both", told, code)
+	}
+	if told, code := end(ownWS); told || code != websocket.StatusPolicyViolation {
+		t.Errorf("this browser: auth.revoked %v, close %v, want only the close", told, code)
+	}
+	browser(renewed) // it reconnects
+
+	phones := func(step, want string) {
+		t.Helper()
+		for name, tok := range map[string]string{"online": online, "offline": offline} {
+			if got := strings.TrimSpace(requestAnswer(doBearerJSON(t, srv, http.MethodGet, "/api/v1/rooms", tok, nil, nil))); got != want {
+				t.Errorf("%s, the phone that was %s: %s, want %s", step, name, got, want)
+			}
+		}
+	}
+	phones("turned on", "401 session_expired")
+	if err := st.Sessions().DeleteUserSessions(ctx, "usr_root"); err != nil {
+		t.Fatal(err)
+	}
+	phones("sessions revoked", "401 session_revoked")
+}
+
+// pausedMeanwhile lets a directory update pause the person after a request read their account and
+// before it checks who owns it.
+type pausedMeanwhile struct {
+	store.Store
+	pause func()
+}
+
+func (p pausedMeanwhile) InstallerUserAllowedWith(ctx context.Context, u *store.User, raw string, set bool) (bool, error) {
+	p.pause()
+	return p.Store.(interface {
+		InstallerUserAllowedWith(context.Context, *store.User, string, bool) (bool, error)
+	}).InstallerUserAllowedWith(ctx, u, raw, set)
+}
+
+// A pause keeps the session, also when it lands in the middle of a request.
+func TestPauseDuringARequestKeepsTheSession(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	e := installerBotsEnv(t)
+	st := pausedMeanwhile{e.st, func() {
+		if _, _, err := e.st.ApplyInstallerDirectory(ctx, "https://identity.example.test", e.user.SSOSubject, "user.updated", "2", "digest", false, true, false, ""); err != nil {
+			t.Error(err)
+		}
+	}}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/rooms", nil)
+	req.Header.Set("Authorization", "Bearer "+e.tok)
+	if _, _, err := auth.NewSessionManager(st, config.SecurityConfig{}).AuthenticateRequest(req); err != nil {
+		t.Errorf("the request: %v, want it served", err)
+	}
+	if u, err := e.st.Users().GetUserByID(ctx, e.user.ID); err != nil || u.Status != store.UserPaused {
+		t.Fatalf("the person: %+v %v, want them paused", u, err)
+	}
+	if _, err := e.st.Sessions().GetSession(ctx, auth.SessionTokenHash(e.tok)); err != nil {
+		t.Errorf("the session: %v, want it kept", err)
+	}
 }

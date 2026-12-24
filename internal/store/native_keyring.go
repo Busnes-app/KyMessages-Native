@@ -224,14 +224,14 @@ ON CONFLICT (token_hash) `+onConflict), h, nowUnix, expUnix, flag, userID, sid);
 	return nil
 }
 
-// upgradeExpiredTombstonesTx turns the user's expiry tombstones (all of them, or one sid's plus
-// unbound ones, as ApplySSOLogout selects sessions) into revocations: the row is gone, so
-// the session sweep cannot reach them.
+// upgradeExpiredTombstonesTx turns the user's expiry tombstones, all of them or one sid's, into
+// revocations: the row is gone, so the session sweep cannot reach them. Unlike live sessions
+// (ApplySSOLogout) a record without a sid is left alone by a logout that names another session.
 func upgradeExpiredTombstonesTx(ctx context.Context, st *SQLStore, tx *sql.Tx, userID, sid string, now time.Time) error {
 	q := `UPDATE session_revocations SET expired = 0, revoked_at = ?, expires_at = ? WHERE expired = 1 AND user_id = ?`
 	args := []any{now.UTC().Unix(), now.UTC().Add(RevocationTombstoneTTL).Unix(), userID}
 	if sid != "" {
-		q += ` AND (sso_sid = ? OR sso_sid = '')`
+		q += ` AND sso_sid = ?`
 		args = append(args, sid)
 	}
 	_, err := tx.ExecContext(ctx, st.rebind(q), args...)
