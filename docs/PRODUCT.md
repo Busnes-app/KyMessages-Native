@@ -176,6 +176,9 @@ archived under `docs/superpowers/`.
   Shared rooms pass to their longest-standing room admin, else longest-standing member; other
   members' messages and files stay. Disabled members retain their shared content. Their messages in
   rooms others still use stay as "deleted message" tombstones with no text, name or files.
+  All of it is hidden at once; the rows then go in batches, which takes minutes for hundreds of
+  thousands of messages and goes on by itself. If one takes over an hour, `/readyz` says
+  `"erasures":"overdue"` (still 200) and the log says `[ERASURE] ALERT`.
   An opaque subject tombstone permanently prevents reprovisioning, including a subject this
   install never held. Restore reconciliation applies erasures before admitting listed orgs. A
   sign-in with an `export_only` token (the org is scheduled for deletion, or suspended while

@@ -127,8 +127,8 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   JSON, as a WebSocket upgrade and as a multipart upload. A new route is refused by authenticating, or
   is added to that test's `noSessionRoutes` when it never looks the request's session up. Add to `auth.ExportRoutes` only a read the export needs.
 - `eraseUser` serves `user.erased`: the account stops
-  serving with its owned bots (their IDs are persisted before ownership records go) and loses its grants first, then it is disconnected, then blobs, then
-  `store.EraseUser` (and the blobs it returns), then a last disconnect
+  serving with its owned bots (their IDs are persisted before ownership records go) and loses its grants first, then it is disconnected, then
+  `store.BeginErasure`, then a last disconnect
   (`TestUserErasedDeletesThePersonsData`, `TestUserErasedRevokesAccessFirst`,
   `TestUserErasedAfterUserDeleted`). Multi-mode uploads commit only for an active uploader, and a
   multi-mode call join re-checks the account after its peer registers, leaving the call and
@@ -169,11 +169,14 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   while uploads settle); an org whose step failed is retried next run; the job always moves on
   (`TestTenancySyncDeletedOrgIsPurged`, `TestHostedPurge*`, `TestLifecycleOrgPurgeWaitsForTheBucket`).
 - `eraseUser` (`user.erased`) deactivates the account, deletes its sessions and revokes it, then
-  `store.EraseUser` deletes the rows and queues every blob in the same transaction, then SFU cleanup
-  and a completion check. It does no storage work, so the erased-subject feed and the org list read
+  `store.BeginErasure` deletes the few rows and hides the many (messages, reactions, files), then SFU
+  cleanup. The delivery works through the batches (`finishErasure`, without `lockSync`) until its deadline and answers 200 only when no
+  row is left, else 503; the leased `erasures` job (`ContinueErasures`, every 10 s, one batch per person in turn) does the rest by itself
+  (`TestErasureGoesOnAfterItsDelivery`). A failing batch holds up nobody else; an erasure open for an hour is a log `ALERT` and
+  `"erasures":"overdue"` in `/readyz` (`TestFailingErasureIsReportedAndHoldsUpNoOther`). It does no storage work, so the erased-subject feed and the org list read
   behind it never wait on an object (`TestErasedFeedDoesNoStorageWork`); the attachment sweep erases
   each queued blob within `blobEraseTimeout` (30 s), so a slow object costs one deadline and the
-  sample moves on (`TestQueuedDeleteSweepRotatesPastASlowObject`). The answer means accepted, not erased. Under
+  sample moves on (`TestQueuedDeleteSweepRotatesPastASlowObject`). The answer says that the rows are gone, not the files. Under
   lifecycle erasure every erase path treats `ErrErasurePending` as unfinished: the entry stays, the
   drain defers it 6 h, and `sso.user_erased` is written only when the last object it waits for is
   confirmed absent (`TestLifecycleUserErasurePendingUntilTheBucketRemovesIt`,
@@ -221,7 +224,7 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   closed meeting or expiry still end a session at once. `KeepIdleGuests` keeps the shared sweep
   from deleting idle guest sessions while guests cannot be answered and for 2 minutes after
   (`TestLobbyKeepsGuestsThroughAnOutage`, `TestSharedLobbyKeepsGuestsThroughAnOutage`); `GET /readyz` answers 503 `{"status":"tenancy_stale"}`, else 200, with
-  `"tenancy_sync":"failing"` once no replica has recorded a sync for 5 minutes (`tenancySyncLate`; for monitoring, the replica still serves). The age
+  `"tenancy_sync":"failing"` once no replica has recorded a sync for 5 minutes (`tenancySyncLate`; for monitoring, the replica still serves) and `"erasures":"overdue"` (`erasureLate`, 1 h). The age
   (`store.TenancySettingAge`, computed on the database) is cached with the local monotonic time
   of the read and grows by monotonic elapsed time; it is re-read at most every 10 s (2 s
   deadline; a failed read keeps aging the cached reading); a successful local `SyncTenancy`
