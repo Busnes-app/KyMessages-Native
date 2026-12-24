@@ -28,6 +28,7 @@ type batchStore struct {
 	store.Store
 	mu   sync.Mutex
 	next map[string]func(context.Context) error // by owner; nil runs the batch
+	open error                                  // of OpenErasures
 }
 
 type batchChat struct {
@@ -51,6 +52,16 @@ func (c batchChat) EraseNext(ctx context.Context, owner string) ([]store.BlobRef
 		return nil, true, fn(ctx)
 	}
 	return c.ChatStore.EraseNext(ctx, owner)
+}
+
+func (c batchChat) OpenErasures(ctx context.Context) ([]store.OpenErasure, error) {
+	c.s.mu.Lock()
+	err := c.s.open
+	c.s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return c.ChatStore.OpenErasures(ctx)
 }
 
 // batchEnv is an org with alice and carol, to be erased, and bob, who shares a room with both.
@@ -235,6 +246,10 @@ func TestFailingErasureIsReportedAndHoldsUpNoOther(t *testing.T) {
 		t.Fatal(err)
 	}
 	readyz(`{"erasures":"overdue","status":"ok"}`)
+	unreadable := func(err error) { bs.mu.Lock(); defer bs.mu.Unlock(); bs.open = err }
+	unreadable(broken) // a failed look is no news
+	readyz(`{"erasures":"overdue","status":"ok"}`)
+	unreadable(nil)
 	run(1)
 	run(0) // not again within erasureAlertEvery
 	bs.set("usr_fe_a", nil)
@@ -278,8 +293,13 @@ func TestErasureAlertNamesOneStillOpen(t *testing.T) {
 		t.Fatalf("run = %v with the log %q, want only the second erasure named", err, out)
 	}
 
+	u, _ := createOrgUser(t, st, "usr_al_c", "usralc", "user", replicaOrgA)
+	if _, err := st.Chat().BeginErasure(t.Context(), replicaOrgA, u); err != nil {
+		t.Fatal(err)
+	}
 	ended, cancel := context.WithCancel(t.Context())
 	bs.set("usr_al_b", func(context.Context) error { cancel(); return context.Canceled })
+	bs.set("usr_al_c", func(context.Context) error { t.Error("another batch after the context ended"); return context.Canceled })
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

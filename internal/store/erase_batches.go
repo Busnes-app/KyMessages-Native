@@ -103,6 +103,11 @@ func (c *chatStore) BeginErasure(ctx context.Context, tenantID string, user *Use
 }
 
 func (c *chatStore) eraseActorTx(ctx context.Context, tx *sql.Tx, tenantID, userID, ownerID string) ([]BlobRef, error) {
+	// Guests can still be in a call of a meeting room that goes whole: it ends as in CloseMeeting,
+	// and first, while the call still has the address its people use.
+	if err := c.endRoomCallsTx(ctx, tx, nowMilli(), tenantID, `SELECT room_id FROM user_erasure_rooms WHERE actor_id = ? AND whole = 1`, userID); err != nil {
+		return nil, err
+	}
 	if err := queueCallSeatsTx(ctx, c.store, tx, `call_seats.tenant_id=? AND call_seats.user_id=?`, tenantID, userID); err != nil {
 		return nil, err
 	}

@@ -580,6 +580,21 @@ func (s *SQLStore) lockRoomWriterTx(ctx context.Context, tx *sql.Tx, tenantID, r
 	return err
 }
 
+// holdRoomTx keeps an erasure of a member of roomID from beginning until tx ends, and waits for one
+// that began. With members it does the same for every change of membership. Two holders do not
+// wait for each other. It is tx's first statement, as lockRoomWriterTx is.
+func (s *SQLStore) holdRoomTx(ctx context.Context, tx *sql.Tx, tenantID, roomID string, members bool) error {
+	if s.driver != "postgres" {
+		return s.lockRoomWriterTx(ctx, tx, tenantID, roomID)
+	}
+	lock := ` FOR KEY SHARE`
+	if members {
+		lock = ` FOR SHARE`
+	}
+	_, err := tx.ExecContext(ctx, `SELECT 1 FROM rooms WHERE tenant_id = $1 AND id = $2`+lock, tenantID, roomID)
+	return err
+}
+
 // WithRoomMember runs fn while userID is a member of roomID and the room's lock is held, so a
 // concurrent removal waits for fn or is seen by it. fn must not use the database.
 func (c *chatStore) WithRoomMember(ctx context.Context, tenantID, roomID, userID string, fn func() error) error {
@@ -1998,6 +2013,10 @@ func (c *chatStore) EditMessage(ctx context.Context, tenantID, roomID, messageID
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	// From the commit of an erasure's first step the message below reads as deleted.
+	if err := c.store.holdRoomTx(ctx, tx, tenantID, roomID, false); err != nil {
+		return nil, err
+	}
 
 	m, err := scanMessageWithRoomGen(tx.QueryRowContext(ctx,
 		c.store.rebind(`SELECT `+messageColumnsM+`, r.membership_gen FROM messages m INNER JOIN rooms r ON r.tenant_id = m.tenant_id AND r.id = m.room_id WHERE m.tenant_id = ? AND m.room_id = ? AND m.id = ?`),
@@ -2122,11 +2141,24 @@ func (c *chatStore) DeleteMessage(ctx context.Context, tenantID, roomID, message
 	return m, nil
 }
 
+// AddReaction refuses (ErrNotFound) somebody who is not a member any more: a reaction written after
+// their erasure listed its work would stay for good.
 func (c *chatStore) AddReaction(ctx context.Context, tenantID, roomID, messageID, userID, emoji string) error {
 	tenantID = normalizeTenant(tenantID)
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := c.store.holdRoomTx(ctx, tx, tenantID, roomID, true); err != nil {
+		return err
+	}
+	if err := c.store.requireMemberTx(ctx, tx, tenantID, roomID, userID); err != nil {
+		return err
+	}
 	// Confirm message exists in this room & tenant and isn't deleted.
 	var deletedAt sql.NullInt64
-	err := c.store.db.QueryRowContext(ctx,
+	err = tx.QueryRowContext(ctx,
 		c.store.rebind(`SELECT COALESCE(deleted_at, `+erasingMessage+`) FROM messages WHERE tenant_id = ? AND room_id = ? AND id = ?`),
 		tenantID, roomID, messageID,
 	).Scan(&deletedAt)
@@ -2141,8 +2173,10 @@ func (c *chatStore) AddReaction(ctx context.Context, tenantID, roomID, messageID
 		INSERT INTO message_reactions (message_id, user_id, emoji, created_at)
 		VALUES (?, ?, ?, ?)
 		ON CONFLICT (message_id, user_id, emoji) DO NOTHING`)
-	_, err = c.store.db.ExecContext(ctx, q, messageID, userID, emoji, nowMilli())
-	return err
+	if _, err := tx.ExecContext(ctx, q, messageID, userID, emoji, nowMilli()); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (c *chatStore) RemoveReaction(ctx context.Context, tenantID, roomID, messageID, userID, emoji string) error {

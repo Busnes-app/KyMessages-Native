@@ -77,6 +77,9 @@ func (s *Server) readTenancyFreshness(ctx context.Context) error {
 	}
 	if open, err := s.store.Chat().OpenErasures(rctx); err != nil {
 		log.Printf("[ERASURE] open erasures unreadable: %v", err)
+		if last := s.freshness.reading.Load(); last != nil {
+			r.oldestErasure = last.oldestErasure // an overdue one stays reported
+		}
 	} else if len(open) > 0 {
 		r.oldestErasure = open[0].Since
 	}

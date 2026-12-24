@@ -310,7 +310,7 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   `MarkTenantPurged`, is called only after the caller confirmed the org's whole blob prefix empty;
   in one transaction under the tenant lock it refuses while any queued blob delete
   (`ErrObjectCleanupPending`) or SFU cleanup (`ErrCallCleanupPending`) remains, then drops the
-  retained charges, records every still-pending erasure of the org complete (audited
+  retained charges and `user_erasure_rooms`, records every still-pending erasure of the org complete (audited
   `sso.user_erased`, once), deletes the erasure workflow rows (the `erased_subjects` fence stays)
   and marks the org purged (audited `tenancy.org_purged`). `EraseUser` and `DeactivateForErasure`
   take the same lock and do nothing for a purged org, so a stale erasure cannot recreate state.
@@ -352,7 +352,8 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   `deleted`) and drops every grant, then `BeginErasure` removes the few rows and lists what can be many in `user_erasure_rooms`
   (migration 92): each room with messages of the person or a bot, and one row with an empty `room_id` for reactions and uploads.
   The meeting of a room that goes whole is deleted in this step: its links end, and the same meeting asked for again gets a new room
-  (`TestErasedMeetingIsNotOpenedAgain`). A write to a meeting updates `rooms` before `meetings`, as this step does, and fails if the meeting has gone.
+  (`TestErasedMeetingIsNotOpenedAgain`), and its call ends as in `CloseMeeting` (`endRoomCallsTx`, `TestErasedMeetingEndsItsCall`). A write to a meeting locks `rooms` before `meetings`, as this step does, and fails if the meeting has gone (`TestMeetingRequestBesideAnErasure`).
+  `EditMessage` and `AddReaction` hold the room first (`holdRoomTx`), so they commit before this step or are refused (`TestWritesBesideAnErasureAreRefused`); `AddReaction` also checks the membership there.
   `EraseNext` does one batch per transaction (it goes through at most 1,000 messages of a room, `erasureBatch`, and changes at most 250 rows of a kind, `erasureRows`) without the org's quota lock (a deadlock undoes it, and the next call does it again). It locks its row of the list first, as `PurgeTenantRows` does, and uploads and
   reactions in a fixed order (`TestErasureLocksInTheOrderOfOthers`). It queues the blobs of the rows it
   deletes (and every retained copy) in `pending_blob_deletes`; a row leaves the list with its last batch, and the

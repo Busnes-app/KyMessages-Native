@@ -175,7 +175,7 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   cleanup. The delivery works through the batches (`finishErasure`, without `lockSync`) until its deadline and answers 200 only when no
   row is left, else 503; the leased `erasures` job (`ContinueErasures`, every 10 s, one batch per person in turn) does the rest by itself
   (`TestErasureGoesOnAfterItsDelivery`). A failing batch holds up nobody else; an erasure open for an hour is a log `ALERT` and
-  `"erasures":"overdue"` in `/readyz` (`TestFailingErasureIsReportedAndHoldsUpNoOther`). It does no storage work, so the erased-subject feed and the org list read
+  `"erasures":"overdue"` in `/readyz`, also while the list can't be read (`TestFailingErasureIsReportedAndHoldsUpNoOther`). It does no storage work, so the erased-subject feed and the org list read
   behind it never wait on an object (`TestErasedFeedDoesNoStorageWork`); the attachment sweep erases
   each queued blob within `blobEraseTimeout` (30 s), so a slow object costs one deadline and the
   sample moves on (`TestQueuedDeleteSweepRotatesPastASlowObject`). The answer says that the rows are gone, not the files. Under

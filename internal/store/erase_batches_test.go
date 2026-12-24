@@ -874,45 +874,167 @@ func TestErasedMeetingIsNotOpenedAgain(t *testing.T) {
 	}
 }
 
-// A request that read the meeting before the first step and writes after it opens nothing either.
+// A request that read the meeting before the first step and writes after it opens nothing either, and
+// waits at the room, which the first step locks first, holding nothing of the meeting.
 func TestMeetingRequestBesideAnErasure(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	f := newErasureFixture(t)
-	chat := f.st.Chat()
-	ask := func(who *store.User) error { // without windows or guests, only its own check stops it
-		_, err := chat.UpsertMeeting(ctx, store.UpsertMeetingParams{ID: "mtg", TenantID: batchOrg, OrganizerID: who.ID, OrganizerSub: who.SSOSubject, Title: "t"})
+	calendar := func(f *erasureFixture, who *store.User, _ string) error { // without windows or guests, only its own check stops it
+		_, err := f.st.Chat().UpsertMeeting(ctx, store.UpsertMeetingParams{ID: "mtg", TenantID: batchOrg, OrganizerID: who.ID, OrganizerSub: who.SSOSubject, Title: "t"})
 		return err
 	}
-	if err := ask(f.alice); err != nil {
+	link := func(f *erasureFixture, who *store.User, token string) error {
+		now := time.Now().UnixMilli()
+		_, err := f.st.Chat().EnsureChannelMeetingGuest(ctx, store.ChannelMeetingGuestParams{SourceRoomID: "shared", TenantID: batchOrg, MeetingID: "mtg", OrganizerID: who.ID, Title: "t",
+			Guest: store.MeetingGuest{GuestKey: "link " + token, TokenHash: token}, Window: store.MeetingWindow{StartsAt: now - 1000, EndsAt: now + 600_000}, MaxActive: 5})
+		return err
+	}
+	for name, c := range map[string]struct {
+		open, ask func(f *erasureFixture, who *store.User, token string) error
+		gone      bool // the meeting has gone, and that is the answer
+	}{
+		"calendar":   {calendar, calendar, false},
+		"guest link": {link, link, false},
+		"end meeting": {calendar, func(f *erasureFixture, _ *store.User, _ string) error {
+			_, err := f.st.Chat().CloseMeeting(ctx, batchOrg, "mtg")
+			return err
+		}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newErasureFixture(t)
+			if f.q("?") == "?" {
+				t.Skip("SQLite runs one writer at a time")
+			}
+			if _, err := f.raw.Exec(f.q(`UPDATE tenants SET allow_meeting_guests = 1 WHERE id = ?`), batchOrg); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.open(f, f.alice, "t1"); err != nil {
+				t.Fatal(err)
+			}
+			var room string
+			if err := f.raw.QueryRow(f.q(`SELECT room_id FROM meetings WHERE id = 'mtg'`)).Scan(&room); err != nil {
+				t.Fatal(err)
+			}
+			tx := f.lock(t, `SELECT 1 FROM rooms WHERE id = ?`, room) // the first step, before its commit
+			asked := make(chan error, 1)
+			go func() { asked <- c.ask(f, f.bob, "t2") }()
+			if q := f.waiter(t, tx); !strings.Contains(q, "UPDATE rooms") {
+				t.Fatalf("the request waits at %q, want at the room", q)
+			}
+			if _, err := tx.Exec(`SELECT 1 FROM meetings WHERE id = 'mtg' FOR UPDATE NOWAIT`); err != nil {
+				t.Fatal("the request holds the meeting while it waits for the room:", err)
+			}
+			if _, err := tx.Exec(`DELETE FROM meetings WHERE id = 'mtg'`); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-asked; err == nil || errors.Is(err, store.ErrNotFound) != c.gone {
+				t.Fatalf("the request beside it: %v", err)
+			}
+			if n := f.count(t, `SELECT COUNT(*) FROM room_members WHERE room_id = ? AND user_id = 'bob'`, room); n != 0 {
+				t.Error("bob is in the erased room")
+			}
+			if err := c.open(f, f.bob, "t3"); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// Guests can still be in the call of a meeting whose host is erased: the first step ends it and
+// queues its media room, before the rows that name it go with the room.
+func TestErasedMeetingEndsItsCall(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newErasureFixture(t)
+	res, err := f.st.Chat().UpsertMeeting(ctx, store.UpsertMeetingParams{ID: "mtg", TenantID: batchOrg, OrganizerID: f.alice.ID, OrganizerSub: f.alice.SSOSubject, Title: "t"})
+	if err != nil {
 		t.Fatal(err)
 	}
-	var room string
-	if err := f.raw.QueryRow(f.q(`SELECT room_id FROM meetings WHERE id = 'mtg'`)).Scan(&room); err != nil {
+	for id, room := range map[string]string{"gone": res.Meeting.RoomID, "stays": "bobs"} {
+		for _, q := range []string{
+			`INSERT INTO call_sessions (id, tenant_id, room_id, mode, epoch, livekit_room, started_by, started_at, sfu_server, sfu_generation) VALUES ('` + id + `', ?, ?, 'sfu_livekit', 1, 'media_` + id + `', 'bob', 1, 'sfu-a', 3)`,
+			`INSERT INTO call_room_owners (tenant_id, room_id, holder, generation, expires_at) VALUES (?, ?, 'replica', 1, 9999999999999)`,
+			`INSERT INTO call_seats (tenant_id, room_id, user_id, peer_id, call_id, livekit_room, sfu_server, sfu_generation) VALUES (?, ?, 'visitor', 'peer', '` + id + `', 'media_` + id + `', 'sfu-a', 3)`,
+		} {
+			if _, err := f.raw.Exec(f.q(q), batchOrg, room); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	queued := func(when string) {
+		t.Helper()
+		if n := f.count(t, `SELECT COUNT(*) FROM pending_call_evictions WHERE livekit_room = 'media_gone' AND sfu_server = 'sfu-a' AND sfu_generation = 3 AND peer_id IN ('', 'peer')`); n != 2 {
+			t.Errorf("%s: %d entries for the call's media room, want the room and the guest", when, n)
+		}
+		if n := f.count(t, `SELECT COUNT(*) FROM pending_call_evictions WHERE livekit_room = 'media_stays'`) + f.count(t, `SELECT COUNT(*) FROM call_sessions WHERE id = 'stays' AND ended_at IS NOT NULL`); n != 0 {
+			t.Errorf("%s: the call in the room that stays was ended", when)
+		}
+	}
+	f.begin(t, f.st)
+	queued("after the first step")
+	if n := f.count(t, `SELECT COUNT(*) FROM call_sessions WHERE id = 'gone' AND ended_at IS NULL`) + f.count(t, `SELECT COUNT(*) FROM call_seats WHERE call_id = 'gone'`) + f.count(t, `SELECT COUNT(*) FROM call_room_owners WHERE room_id = ? AND (expires_at <> 0 OR generation <> 2)`, res.Meeting.RoomID); n != 0 {
+		t.Errorf("%d rows still keep the call open", n)
+	}
+	if _, err := f.second.Chat().EraseUser(ctx, batchOrg, f.alice); err != nil {
 		t.Fatal(err)
 	}
-	if f.q("?") == "?" {
-		t.Skip("SQLite runs one writer at a time")
-	}
-	tx := f.lock(t, `SELECT 1 FROM rooms WHERE id = ?`, room) // the first step, before its commit
-	if _, err := tx.Exec(`DELETE FROM meetings WHERE id = 'mtg'`); err != nil {
-		t.Fatal(err)
-	}
-	asked := make(chan error, 1)
-	go func() { asked <- ask(f.bob) }()
-	if q := f.waiter(t, tx); !strings.Contains(q, "UPDATE rooms") {
-		t.Fatalf("the request waits at %q, want at the room", q)
-	}
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-asked; err == nil || errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("the request beside it: %v, want an error that is asked again", err)
-	}
-	if n := f.count(t, `SELECT COUNT(*) FROM room_members WHERE room_id = ? AND user_id = 'bob'`, room); n != 0 {
-		t.Error("bob is in the erased room")
-	}
-	if err := ask(f.bob); err != nil {
-		t.Fatal(err)
+	queued("after the last batch")
+}
+
+// An edit or a reaction that is under way when the erasure begins is refused: a reaction written
+// after the last batch would stay for good, and an edit would be sent to the others.
+func TestWritesBesideAnErasureAreRefused(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for name, write := range map[string]func(*erasureFixture) error{
+		"edit": func(f *erasureFixture) error {
+			_, err := f.second.Chat().EditMessage(ctx, batchOrg, "bobs", f.hers["bobs"][0], f.alice.ID, "edited", store.MessageEncodingPlainV1, nil)
+			return err
+		},
+		"reaction": func(f *erasureFixture) error {
+			return f.second.Chat().AddReaction(ctx, batchOrg, "bobs", f.his["bobs"][0], f.alice.ID, "late")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newErasureFixture(t)
+			if err := write(f); err != nil {
+				t.Fatal("before the erasure:", err)
+			}
+			if _, err := f.raw.Exec(`DELETE FROM message_reactions WHERE emoji = 'late'`); err != nil {
+				t.Fatal(err)
+			}
+			asked := make(chan error, 1)
+			if f.q("?") == "?" {
+				f.begin(t, f.st)
+				asked <- write(f)
+			} else {
+				// The first step waits for the account's row with every room locked.
+				held := f.lock(t, `SELECT 1 FROM users WHERE id = ?`, f.alice.ID)
+				begun := make(chan error, 1)
+				go func() { _, err := f.st.Chat().BeginErasure(ctx, batchOrg, f.alice); begun <- err }()
+				f.waiter(t, held)
+				go func() { asked <- write(f) }()
+				for end := time.Now().Add(20 * time.Second); f.count(t, `SELECT COUNT(*) FROM pg_stat_activity WHERE query LIKE 'SELECT 1 FROM rooms%SHARE' AND wait_event_type = 'Lock' AND datname = current_database()`) == 0; time.Sleep(10 * time.Millisecond) {
+					if len(asked) > 0 || time.Now().After(end) {
+						t.Fatal("the write does not wait for the first step")
+					}
+				}
+				_ = held.Rollback()
+				if err := <-begun; err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := <-asked; !errors.Is(err, store.ErrNotFound) {
+				t.Errorf("beside the erasure: %v, want not found", err)
+			}
+			if n := f.count(t, `SELECT COUNT(*) FROM message_reactions WHERE emoji = 'late'`); n != 0 {
+				t.Errorf("%d reactions written", n)
+			}
+		})
 	}
 }

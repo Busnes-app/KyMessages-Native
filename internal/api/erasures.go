@@ -41,7 +41,11 @@ func (s *Server) ContinueErasures(ctx context.Context, held func() bool) error {
 	var stuck []store.OpenErasure
 	for len(open) > 0 && ctx.Err() == nil && held() {
 		var left []store.OpenErasure
-		for _, e := range open {
+		for i, e := range open {
+			if ctx.Err() != nil {
+				left = append(left, open[i:]...)
+				break
+			}
 			_, more, err := s.store.Chat().EraseNext(ctx, e.OwnerID)
 			if err == nil && !more {
 				err = s.store.Chat().ClearPendingBlobDeletes(ctx, nil)
