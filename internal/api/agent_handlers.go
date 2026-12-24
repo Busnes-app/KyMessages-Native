@@ -211,8 +211,8 @@ func (s *Server) agentAction(r *http.Request, action string) (ctx context.Contex
 }
 
 // agentOwnerSignedOut refuses a token for the caller's own bot when their sign-out everywhere already
-// covers the sign-in they use.
-const agentOwnerSignedOut = "You signed out everywhere after this sign-in. Sign in again, then retry."
+// covers the sign-in they use, or its session is gone.
+const agentOwnerSignedOut = "This sign-in has ended. Sign in again, then retry."
 
 func (s *Server) handleAgentCreate(w http.ResponseWriter, r *http.Request) {
 	actorUser, sess, ok := s.currentUser(w, r)
@@ -300,6 +300,7 @@ func (s *Server) handleAgentCreate(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt:   expiresAt,
 		CreatedBy:   actorUser.ID,
 		CreatedAt:   now,
+		SessionHash: sess.TokenHash,
 		SignedInAt:  sess.IssuedAt,
 	}
 	if err := s.store.Agents().CreateAgent(ctx, a); errors.Is(err, store.ErrAgentTokenEnded) {
@@ -405,7 +406,7 @@ func (s *Server) handleAgentRotate(w http.ResponseWriter, r *http.Request) {
 	// In hosted multi-tenant mode, renewing a bot token atomically invalidates its uploaded
 	// devices and owner-vouched device list so an admin cannot extend encrypted access
 	// indefinitely without the owner vouching again.
-	if err := s.store.Agents().SetAgentToken(ctx, a.ID, expect, tokenHash, store.AgentTokenActive, expiresAt, hosted, store.AgentIssuer{UserID: actor.ID, SignedInAt: sess.IssuedAt}); err != nil {
+	if err := s.store.Agents().SetAgentToken(ctx, a.ID, expect, tokenHash, store.AgentTokenActive, expiresAt, hosted, store.AgentIssuer{UserID: actor.ID, SessionHash: sess.TokenHash, SignedInAt: sess.IssuedAt}); err != nil {
 		if errors.Is(err, store.ErrAgentTokenEnded) {
 			record(a.ID, "refused: "+agentOwnerSignedOut)
 			s.writeError(w, http.StatusConflict, agentOwnerSignedOut)

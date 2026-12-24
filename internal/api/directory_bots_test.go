@@ -87,7 +87,7 @@ func installerBotsEnv(t *testing.T) *botsEnv {
 	if err := st.Users().CreateUser(ctx, &store.User{ID: "usr_bot", Username: "agent-bot", Role: "bot", Status: "active", SSOProvider: "bot"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Agents().CreateAgent(ctx, &store.Agent{ID: e.bot, UserID: "usr_bot", Username: "agent-bot", OwnerUserID: user.ID, TokenHash: crypto.SHA256Hex([]byte(e.botTok)), TokenState: store.AgentTokenActive, CreatedBy: user.ID, CreatedAt: time.Now(), SignedInAt: time.Now().Unix()}); err != nil {
+	if err := st.Agents().CreateAgent(ctx, &store.Agent{ID: e.bot, UserID: "usr_bot", Username: "agent-bot", OwnerUserID: user.ID, TokenHash: crypto.SHA256Hex([]byte(e.botTok)), TokenState: store.AgentTokenActive, CreatedBy: "admin", CreatedAt: time.Now(), SignedInAt: time.Now().Unix()}); err != nil {
 		t.Fatal(err)
 	}
 	e.tok = e.signIn(t)

@@ -10,8 +10,9 @@ import (
 )
 
 // Every way in which the directory or SCIM takes a person's access ends their bots' tokens in the
-// same transaction. A token still being issued from a session that ended is refused by KyIdentity's
-// clock; one from a later sign-in is not, although this server's clock runs an hour fast.
+// same transaction. A token still being issued from a session that ended is refused, also when its
+// sign-in time is unknown or a logout ended the session just before; one from a later sign-in is not,
+// although this server's clock runs an hour fast.
 func TestTakingAccessEndsBotTokensInItsTransaction(t *testing.T) {
 	t.Parallel()
 	const at = int64(1_800_000_000)
@@ -57,7 +58,9 @@ func TestTakingAccessEndsBotTokensInItsTransaction(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := s.Sessions().CreateSession(ctx, &Session{SSOSession: SSOSession{SID: "sid", IssuedAt: at}, TokenHash: "sess", UserID: u.ID, CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}, u.PasswordHash); err != nil {
+			// The logout that KyIdentity sends along with a reset may come first.
+			signOutSession(t, s, "owner", "sess-first", at)
+			if _, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE token_hash = 'sess-first'`); err != nil {
 				t.Fatal(err)
 			}
 			if err := c.take(s, u); err != nil {
@@ -71,9 +74,13 @@ func TestTakingAccessEndsBotTokensInItsTransaction(t *testing.T) {
 			if !c.stays {
 				return
 			}
-			if err := signOutAgent(s, "late", "owner", "owner", at); !errors.Is(err, ErrAgentTokenEnded) {
-				t.Fatalf("a token from an ended session = %v, want ErrAgentTokenEnded", err)
+			for session, signedIn := range map[string]int64{"owner": 0, "first": at} {
+				late := &Agent{ID: "late", UserID: "bot_late", Username: "agent-late", OwnerUserID: "owner", TokenHash: "hash-late", TokenState: AgentTokenActive, CreatedBy: "owner", SessionHash: "sess-" + session, SignedInAt: signedIn}
+				if err := s.Agents().CreateAgent(ctx, late); !errors.Is(err, ErrAgentTokenEnded) {
+					t.Fatalf("a token from the ended session %q = %v, want ErrAgentTokenEnded", session, err)
+				}
 			}
+			signOutSession(t, s, "owner", "sess-owner", at+1)
 			if err := signOutAgent(s, "new", "owner", "owner", at+1); err != nil {
 				t.Fatalf("a token from a later sign-in: %v", err)
 			}
@@ -111,7 +118,7 @@ func TestTakingAccessWaitsForATokenBeingIssued(t *testing.T) {
 			}
 			defer tx.Rollback()
 			// The token's own transaction, held open before its commit.
-			if _, err := s.Agents().(*agentStore).tokenSignIn(ctx, tx, ssoIdentity{subject: "sub"}, true, 1); err != nil {
+			if _, err := s.Agents().(*agentStore).tokenSignIn(ctx, tx, ssoIdentity{subject: "sub"}, true, AgentIssuer{UserID: "owner", SessionHash: "sess-owner", SignedInAt: 1}); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := tx.ExecContext(ctx, s.rebind(`INSERT INTO agents (`+agentColumns+`,token_signed_in_at) VALUES ('new','bot_new','agent-new','','owner','hash-new','active',0,NULL,NULL,'owner',?,1)`), time.Now().UTC()); err != nil {
