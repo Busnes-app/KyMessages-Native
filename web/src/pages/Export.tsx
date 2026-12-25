@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { fetchRooms } from '../chat/client';
+import { ChatRequestError, fetchRooms } from '../chat/client';
 import { saveBlob } from '../chat/files';
 import { keyringActive, wrapSecrets } from '../chat/keyring';
 import { sortRooms } from '../chat/state';
@@ -10,16 +10,20 @@ import { LicenseFooter } from '../components/LicenseFooter';
 import type { SessionUser } from '../dto';
 import { roomTitle } from '../export/pages';
 import { RoomsJoined, runExport, type Progress } from '../export/run';
+import { adoptSignIn, someoneElse } from '../localData';
 
 type State =
   | { kind: 'idle' }
   | { kind: 'running'; progress?: Progress; signedOut?: (again: boolean) => void; saved?: () => void }
-  | { kind: 'done'; upTo: Date; problems: number; stopped?: string };
+  | { kind: 'done'; upTo: Date; problems: number; incomplete: boolean; stopped?: string };
 
 const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`;
 
-/** Saves the user's own rooms as zip files, made in this browser (export/run.ts). */
-export const ExportPanel: React.FC<{ user: SessionUser; appName: string }> = ({ user, appName }) => {
+const ASK_MS = 15_000;
+
+/** Saves the user's own rooms as zip files, made in this browser (export/run.ts). `onAnotherAccount`
+ * takes this page away: another person is signed in here now, and nothing that was read may stay. */
+export const ExportPanel: React.FC<{ user: SessionUser; appName: string; onAnotherAccount: () => void }> = ({ user, appName, onAnotherAccount }) => {
   const keyring = useKeyringStatus();
   const [rooms, setRooms] = useState<ChatRoomSummary[] | null>(null);
   const [left, setLeft] = useState<ReadonlySet<string>>(new Set());
@@ -51,6 +55,36 @@ export const ExportPanel: React.FC<{ user: SessionUser; appName: string }> = ({ 
     return () => window.removeEventListener('beforeunload', stay);
   }, [running]);
 
+  /** Ends the export when another person is signed in here now. Asked before anything is handed over. */
+  const takenOver = (): boolean => {
+    if (!someoneElse()) return false;
+    end();
+    return true;
+  };
+  const end = () => {
+    run.current?.abort();
+    onAnotherAccount();
+  };
+
+  /** Fails unless the server says that this person is still signed in: with a 401 when nobody is. */
+  const checkPerson = async (signal: AbortSignal): Promise<void> => {
+    let me: { authenticated?: boolean; reason?: string; user?: { id?: string; org_id?: string } };
+    try {
+      const res = await fetch('/api/auth/me', { signal: AbortSignal.any([signal, AbortSignal.timeout(ASK_MS)]) });
+      if (!res.ok) throw new ChatRequestError(res.status, 'The server could not say who is signed in');
+      me = await res.json() as typeof me;
+    } catch (e) {
+      signal.throwIfAborted();
+      throw e instanceof ChatRequestError ? e : new ChatRequestError(0, 'The server could not be reached');
+    }
+    signal.throwIfAborted();
+    // While this browser's new cookie is on its way the server is only asked again.
+    if (!me.authenticated) throw new ChatRequestError(me.reason === 'renewed' ? 503 : 401, 'Nobody is signed in');
+    if (me.user?.id !== user.id || me.user?.org_id !== user.org_id) end();
+    else if (!takenOver()) adoptSignIn(user.id!); // it may be a later sign-in by now, whose end this tab has to hear of
+    signal.throwIfAborted();
+  };
+
   const chosen = rooms?.filter((r) => !left.has(r.id)) ?? [];
 
   const start = async () => {
@@ -80,7 +114,9 @@ export const ExportPanel: React.FC<{ user: SessionUser; appName: string }> = ({ 
           } }));
           mine.signal.addEventListener('abort', () => resolve(false), { once: true });
         }),
+        checkPerson: () => checkPerson(mine.signal),
         onPart: (zip, name, last) => {
+          if (takenOver()) return;
           saveBlob(zip, name);
           setParts((p) => [...p, { zip, name, size: zip.size }]);
           if (last) return;
@@ -110,19 +146,18 @@ export const ExportPanel: React.FC<{ user: SessionUser; appName: string }> = ({ 
 
   // Signing in again happens in another tab, because this one holds what was read so far.
   const [notYet, setNotYet] = useState('');
+  const [asking, setAsking] = useState(false);
   const goOn = async (resume: (again: boolean) => void) => {
+    const signal = run.current!.signal;
     setNotYet('');
+    setAsking(true);
     try {
-      const res = await fetch('/api/auth/me', { signal: run.current?.signal });
-      const me = await res.json() as { authenticated?: boolean; user?: { id?: string; org_id?: string } };
-      if (!me.authenticated) return setNotYet('You are not signed in yet.');
-      if (me.user?.id === user.id && me.user?.org_id === user.org_id) return resume(true);
-      // Somebody else has this browser now: nothing that was read stays here.
-      cancel();
-      setParts([]);
-      setError('Another account is signed in now, so the export was ended and nothing of it is kept on this page. Reload the page to go on with that account.');
-    } catch {
-      setNotYet('The server could not be reached. Try again.');
+      await checkPerson(signal);
+      resume(true);
+    } catch (e) {
+      if (!signal.aborted) setNotYet(e instanceof ChatRequestError && e.status === 401 ? 'You are not signed in yet.' : 'The server could not be reached. Try again.');
+    } finally {
+      setAsking(false);
     }
   };
 
@@ -202,8 +237,9 @@ export const ExportPanel: React.FC<{ user: SessionUser; appName: string }> = ({ 
         )}
         {state.kind === 'done' && (
           <p>
-            {state.stopped ?? 'The export is complete.'} It goes up to {state.upTo.toLocaleString()}: messages sent after that are not included.
+            {state.stopped ?? (state.incomplete ? 'The export is not complete.' : 'The export is complete.')} It goes up to {state.upTo.toLocaleString()}: messages sent after that are not included.
             {state.problems > 0 && ` ${plural(state.problems, 'item')} could not be exported: index.html in the ${parts.length > 1 ? 'last part' : 'zip'} lists what and why.`}
+            {state.problems === 0 && state.incomplete && ` index.html in the ${parts.length > 1 ? 'last part' : 'zip'} says why.`}
             {parts.length > 1 && ` It has ${parts.length} parts: unpack them all and put their contents together in one folder.`}
           </p>
         )}
@@ -212,8 +248,8 @@ export const ExportPanel: React.FC<{ user: SessionUser; appName: string }> = ({ 
         <div className="dr-alert dr-alert-warn" role="alert" style={{ flexWrap: 'wrap' }}>
           <span>Your sign-in ended, so the export is waiting. Sign in again in a new tab, then come back here and go on. {notYet}</span>
           <a href="/" target="_blank" rel="noopener">Sign in again</a>
-          <button type="button" onClick={() => void goOn(signedOut)}>Go on</button>
-          <button type="button" className="btn-secondary" onClick={() => signedOut(false)}>Stop here and save what was read</button>
+          <button type="button" disabled={asking} onClick={() => void goOn(signedOut)}>Go on</button>
+          <button type="button" className="btn-secondary" onClick={() => { if (!takenOver()) signedOut(false); }}>Stop here and save what was read</button>
         </div>
       )}
       {saved && !signedOut && (
@@ -230,7 +266,7 @@ export const ExportPanel: React.FC<{ user: SessionUser; appName: string }> = ({ 
           {parts.map((p) => (
             <li key={p.name} style={{ overflowWrap: 'anywhere' }}>
               {p.name} ({formatBytes(p.size)}){' '}
-              {p.zip && <button type="button" className="btn-secondary" onClick={() => p.zip && saveBlob(p.zip, p.name)}>Save again</button>}
+              {p.zip && <button type="button" className="btn-secondary" onClick={() => { if (p.zip && !takenOver()) saveBlob(p.zip, p.name); }}>Save again</button>}
             </li>
           ))}
         </ul>
@@ -240,7 +276,7 @@ export const ExportPanel: React.FC<{ user: SessionUser; appName: string }> = ({ 
 };
 
 /** The whole app for a sign-in that may only export (`export_only` from /api/auth/me). */
-export const ExportOnly: React.FC<{ user: SessionUser; appName: string; version?: string; error?: React.ReactNode; onLogout: () => void }> = ({ user, appName, version, error, onLogout }) => (
+export const ExportOnly: React.FC<{ user: SessionUser; appName: string; version?: string; error?: React.ReactNode; onLogout: () => void; onAnotherAccount: () => void }> = ({ user, appName, version, error, onLogout, onAnotherAccount }) => (
   <main className="ky-content" style={{ maxWidth: '760px', margin: '0 auto', padding: '32px 20px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
     <header style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
       <img src="/app-icon.png" width={32} height={32} alt="" />
@@ -252,7 +288,7 @@ export const ExportOnly: React.FC<{ user: SessionUser; appName: string; version?
       This sign-in lasts one hour. An export that takes longer waits until you have signed in again.
     </p>
     {error}
-    <ExportPanel user={user} appName={appName} />
+    <ExportPanel user={user} appName={appName} onAnotherAccount={onAnotherAccount} />
     <LicenseFooter version={version} className="ky-content-foot" />
     <LegalFooter />
   </main>

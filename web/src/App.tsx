@@ -1,5 +1,6 @@
 import { LoginLoader } from './LoginLoader';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { Loader2, Mic, MicOff } from 'lucide-react';
 import { AppHeader } from './components/AppHeader';
 import { Dashboard } from './pages/Dashboard';
@@ -25,7 +26,7 @@ import { errorMessage, secureFetch } from './api';
 import { browserPushEndpoint, closeShownNotifications, forgetNotifications } from './chat/push';
 import { announceSignOut, closeSearchIndex, forgetOtherSearchIndexes, forgetSearchIndex, onSignOutElsewhere, type SessionOver } from './chat/searchIndex';
 import { abandonDevice, closeDevice, forgetCryptoStore, forgetOtherCryptoStores, retireDevice } from './chat/e2ee';
-import { allDone, dataMark, endData, mustDelete, ownMark, setTimeLimit, signInOf, startData, type Mark, type SignedIn } from './localData';
+import { allDone, dataMark, endData, mustDelete, ownMark, setTimeLimit, signInOf, someoneElse, startData, type Mark, type SignedIn } from './localData';
 import { parseSessionKeyring, parseSettings, parseSignIn, parseUser, type SessionUser, type SiteSettings } from './dto';
 import { closeKeyring, forgetKey, initKeyring } from './chat/keyring';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -133,6 +134,31 @@ export const App: React.FC = () => {
   }), [leave]);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState<boolean>(!meetToken);
+
+  // Another person has signed in here, in another tab: this one lets go of everything it holds and
+  // starts again as theirs. It deletes nothing, because what is stored is theirs by now.
+  const startOver = useCallback(() => {
+    if (!signedInRef.current) return;
+    signedInRef.current = false;
+    // At once: a mounted page would still go on, and ask before it is left.
+    flushSync(() => {
+      setLoading(true);
+      setUser(null);
+    });
+    closeKeyring();
+    closeDevice();
+    void closeSearchIndex();
+    window.location.reload();
+  }, []);
+  useEffect(() => {
+    const check = () => { if (someoneElse()) startOver(); };
+    window.addEventListener('storage', check);
+    window.addEventListener('pageshow', check); // a page from the back/forward cache heard nothing meanwhile
+    return () => {
+      window.removeEventListener('storage', check);
+      window.removeEventListener('pageshow', check);
+    };
+  }, [startOver]);
   const [activeTab, setActiveTab] = useState<string>('chat');
   const [settings, setSettings] = useState<SiteSettings | null>(null);
   const [suiteApps, setSuiteApps] = useState<SuiteApp[]>([]);
@@ -444,7 +470,7 @@ export const App: React.FC = () => {
   }
 
   if (exportOnly) {
-    return <ExportOnly user={user} appName={settings?.app_name || names.chat} version={settings?.version} error={errorAlert} onLogout={() => void handleLogout()} />;
+    return <ExportOnly user={user} appName={settings?.app_name || names.chat} version={settings?.version} error={errorAlert} onLogout={() => void handleLogout()} onAnotherAccount={startOver} />;
   }
 
   const isAdmin = user.role === 'admin';
@@ -570,7 +596,7 @@ export const App: React.FC = () => {
                         Signed in as <strong style={{ color: 'var(--ink-strong)' }}>{user.display_name || user.username}</strong> (@{user.username})
                       </div>
                     </div>
-                    <div style={{ marginTop: '20px' }}><ExportPanel user={user} appName={appName} /></div>
+                    <div style={{ marginTop: '20px' }}><ExportPanel user={user} appName={appName} onAnotherAccount={startOver} /></div>
                   </div>
                 )}
                 {isAdmin && activeTab === 'dashboard' && <Dashboard settings={settings} user={user} onNavigate={(t) => setActiveTab(t)} />}
@@ -582,7 +608,7 @@ export const App: React.FC = () => {
                 {isAdmin && activeTab === 'settings' && <Settings settings={settings} onBrandingChanged={() => void loadSettings()} />}
                 {isAdmin && activeTab === 'settings' && <TwoFactorSetup />}
                 {isAdmin && activeTab === 'settings' && (
-                  <div style={{ boxSizing: 'border-box', width: '100%', maxWidth: '1080px', margin: '0 auto', padding: '0 20px 32px' }}><ExportPanel user={user} appName={appName} /></div>
+                  <div style={{ boxSizing: 'border-box', width: '100%', maxWidth: '1080px', margin: '0 auto', padding: '0 20px 32px' }}><ExportPanel user={user} appName={appName} onAnotherAccount={startOver} /></div>
                 )}
               </ErrorBoundary>
               <LicenseFooter version={settings?.version} className="ky-content-foot">
