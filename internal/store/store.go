@@ -830,11 +830,14 @@ type ChatStore interface {
 	DeleteAttachmentRows(ctx context.Context, tenantID string, refs []BlobRef) error
 	PurgeTenantRows(ctx context.Context, tenantID string) error
 	MarkTenantPurged(ctx context.Context, tenantID string) error
-	// Erasure of one person (multi mode, erase.go): blobs first, then rows.
+	// Erasure of one person (multi mode, erase.go, erase_batches.go).
 	ErasureBlobs(ctx context.Context, tenantID, userID string) ([]BlobRef, error)
 	ErasureTargets(ctx context.Context, provider, subject string) ([]*User, error)
 	RememberErasedSubject(ctx context.Context, subject, orgID string) error
 	DeactivateForErasure(ctx context.Context, tenantID, userID string) error
+	BeginErasure(ctx context.Context, tenantID string, user *User) ([]BlobRef, error)
+	EraseNext(ctx context.Context, ownerID string) (refs []BlobRef, open bool, err error)
+	OpenErasures(ctx context.Context) ([]OpenErasure, error)
 	EraseUser(ctx context.Context, tenantID string, user *User) ([]BlobRef, error)
 	PendingBlobDeletes(ctx context.Context, limit int) ([]BlobRef, error)
 	QueueUploadIntent(ctx context.Context, tenantID, key, uploaderID string, notBefore int64) error

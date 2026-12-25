@@ -58,7 +58,8 @@ type KyIdentityClient struct {
 	onTenantRevoked func(ctx context.Context, orgID string) error
 	// onUserErased deletes one person's data (user.erased, multi mode); its error fails the
 	// delivery so KyIdentity retries.
-	onUserErased func(ctx context.Context, user *store.User) error
+	onUserErased  func(ctx context.Context, user *store.User) error
+	finishErasure func(ctx context.Context, userID string) error
 
 	// tenantSweeps are the unfinished sweeps of orgs (revokeTenant), guarded by sweepMu; sweepStart
 	// counts the syncs, each of which begins at another waiting org.
@@ -86,9 +87,10 @@ func (k *KyIdentityClient) OnTenantRevoked(fn func(ctx context.Context, orgID st
 	k.onTenantRevoked = fn
 }
 
-// OnUserErased registers what deletes a person's data on user.erased (multi mode).
-func (k *KyIdentityClient) OnUserErased(fn func(ctx context.Context, user *store.User) error) {
-	k.onUserErased = fn
+// OnUserErased registers the first step of an erasure (multi mode): afterwards nobody sees anything
+// of the person and what is left is recorded. finish, unless nil, waits until nothing is.
+func (k *KyIdentityClient) OnUserErased(fn func(ctx context.Context, user *store.User) error, finish func(ctx context.Context, userID string) error) {
+	k.onUserErased, k.finishErasure = fn, finish
 }
 
 // OnUserEnded registers what ends the live state of a user whose access a delivery took.
@@ -473,18 +475,29 @@ func (k *KyIdentityClient) applyErasure(ctx context.Context, body []byte) error 
 	if err := json.Unmarshal(body, &in); err != nil || in.ID == "" || !config.IsCanonicalUUID(strings.TrimSpace(in.OrgID)) {
 		return ErrSyncMalformed
 	}
-	return k.eraseSubject(ctx, in.ID, strings.TrimSpace(in.OrgID))
+	begun, err := k.eraseSubject(ctx, in.ID, strings.TrimSpace(in.OrgID))
+	if err != nil || k.finishErasure == nil {
+		return err
+	}
+	// Without lockSync: many batches must not hold up other directory changes. What is left at the
+	// deadline goes on by itself, and KyIdentity asks again until nothing is.
+	for _, id := range begun {
+		if err := Within(ctx, func() error { return k.finishErasure(ctx, id) }); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // eraseSubject erases sub's data if this install holds sub in orgID (user.erased, and the
 // erased list re-read by tenancy sync).
-func (k *KyIdentityClient) eraseSubject(ctx context.Context, sub, orgID string) error {
+func (k *KyIdentityClient) eraseSubject(ctx context.Context, sub, orgID string) (begun []string, err error) {
 	if sub == "" || len(sub) > 255 || !config.IsCanonicalUUID(orgID) {
-		return ErrSyncMalformed
+		return nil, ErrSyncMalformed
 	}
 	unlock, err := k.lockSync(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer unlock()
 	// Persist the subject fence even when no account was held, before discovering targets.
@@ -492,9 +505,9 @@ func (k *KyIdentityClient) eraseSubject(ctx context.Context, sub, orgID string) 
 	if err = k.store.Chat().RememberErasedSubject(ctx, sub, orgID); err != nil {
 		if errors.Is(err, store.ErrErasureOrgMismatch) {
 			k.auditOrgMismatch(ctx, sub, "", orgID)
-			return nil
+			return nil, nil
 		}
-		return err
+		return nil, err
 	}
 	// Every local account the subject ever had: the current row, and any whose row went
 	// (user.deleted first, a repeat, or a recreation under a new ID).
@@ -503,11 +516,11 @@ func (k *KyIdentityClient) eraseSubject(ctx context.Context, sub, orgID string) 
 	if err == nil {
 		targets = append(targets, user)
 	} else if !errors.Is(err, store.ErrNotFound) {
-		return err
+		return nil, err
 	}
 	past, err := k.store.Chat().ErasureTargets(ctx, "kyidentity", sub)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, p := range past {
 		if user == nil || p.ID != user.ID {
@@ -515,7 +528,7 @@ func (k *KyIdentityClient) eraseSubject(ctx context.Context, sub, orgID string) 
 		}
 	}
 	if k.onUserErased == nil && len(targets) > 0 {
-		return errors.New("sso: user.erased has no handler")
+		return nil, errors.New("sso: user.erased has no handler")
 	}
 	for _, t := range targets {
 		if t.OrgID != orgID {
@@ -523,10 +536,11 @@ func (k *KyIdentityClient) eraseSubject(ctx context.Context, sub, orgID string) 
 			continue
 		}
 		if err := Within(ctx, func() error { return k.onUserErased(ctx, t) }); err != nil {
-			return err
+			return nil, err
 		}
+		begun = append(begun, t.ID)
 	}
-	return nil
+	return begun, nil
 }
 
 func (k *KyIdentityClient) applyOrgLifecycle(ctx context.Context, eventType string, body []byte) error {

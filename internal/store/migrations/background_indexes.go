@@ -16,6 +16,8 @@ var backgroundIndexes = []struct{ name, on string }{
 	// the index alone and not from every attachment row.
 	{"idx_attachments_tenant_size", "attachments(tenant_id, size_bytes)"},
 	{"idx_retained_versions_tenant_size", "retained_attachment_versions(tenant_id, size_bytes)"},
+	// A person's reactions, for the batches of an erasure.
+	{"idx_message_reactions_user", "message_reactions(user_id)"},
 }
 
 // ErrIndexBuildBusy: another replica is building the background indexes. Ask again later: it may

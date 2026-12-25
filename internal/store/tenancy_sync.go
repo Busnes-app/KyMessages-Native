@@ -322,6 +322,7 @@ func (c *chatStore) PurgeTenantRows(ctx context.Context, tenantID string) error 
 		q    string
 		args []any
 	}{
+		{`DELETE FROM user_erasure_rooms WHERE tenant_id = ?`, []any{tenantID}},
 		{`DELETE FROM attachments WHERE tenant_id = ?`, []any{tenantID}},
 		{`DELETE FROM message_reactions WHERE message_id IN (SELECT id FROM messages WHERE tenant_id = ?)`, []any{tenantID}},
 		{`DELETE FROM messages WHERE tenant_id = ?`, []any{tenantID}},
@@ -476,7 +477,7 @@ func (c *chatStore) MarkTenantPurged(ctx context.Context, tenantID string) error
 			return err
 		}
 	}
-	for _, q := range []string{`DELETE FROM user_erasure_state WHERE tenant_id = ?`, `DELETE FROM user_erasure_actors WHERE tenant_id = ?`, `DELETE FROM user_subjects WHERE org_id = ?`} {
+	for _, q := range []string{`DELETE FROM user_erasure_rooms WHERE tenant_id = ?`, `DELETE FROM user_erasure_state WHERE tenant_id = ?`, `DELETE FROM user_erasure_actors WHERE tenant_id = ?`, `DELETE FROM user_subjects WHERE org_id = ?`} {
 		if _, err := tx.ExecContext(ctx, c.store.rebind(q), tenantID); err != nil {
 			return err
 		}
