@@ -1749,6 +1749,14 @@
     display: inline-flex;
   }
 
+  /* One line: a wrapped name makes this bar taller, and everything below it moves, whenever the
+     connection status beside it changes. */
+  .chat-rail .ky-brand span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
   .chat-rail-body {
     display: none;
   }
