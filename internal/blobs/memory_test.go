@@ -101,6 +101,48 @@ func TestMemoryGateGivesUp(t *testing.T) {
 	})
 }
 
+// Whoever just had room waits behind the others, and only so many of their files wait at all.
+func TestMemoryGateServesEveryone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		g := newMemoryGate()
+		release, err := g.acquire(ctx, "ann", memoryTotal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		next, _ := room(g, ctx, "ann", memoryTotal)
+		for range memoryWaiting - 1 {
+			_, _ = room(g, ctx, "ann", memoryTotal)
+		}
+		start := time.Now()
+		if _, err := g.acquire(ctx, "ann", mib); !errors.Is(err, ErrBusy) || time.Since(start) != 0 {
+			t.Fatalf("one file too many, after %s: %v", time.Since(start), err)
+		}
+		ben, benDecided := room(g, ctx, "ben", memoryTotal)
+		_, cemDecided := room(g, ctx, "cem", mib)
+		release()
+		synctest.Wait()
+		if !benDecided() || cemDecided() {
+			t.Fatal("the next file of the same person went first, or the order was lost")
+		}
+		release, _ = ben()
+		release()
+		synctest.Wait()
+		if !cemDecided() {
+			t.Fatal("the next file of the first person went before one who had none")
+		}
+		g.mu.Lock()
+		if g.queue[0].person != "ann" || len(g.queue) != memoryWaiting {
+			t.Errorf("%d waiting", len(g.queue))
+		}
+		g.mu.Unlock()
+		time.Sleep(memoryWait)
+		if _, err := next(); !errors.Is(err, ErrBusy) {
+			t.Fatal(err)
+		}
+	})
+}
+
 // One who gives up at the head of the queue holds up nobody behind them.
 func TestMemoryGateGoesOnWhenTheFirstLeaves(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

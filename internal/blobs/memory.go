@@ -20,10 +20,13 @@ const (
 	// memoryWait is how long a file waits for its room. It is held only while the file is fetched
 	// and opened or sealed and stored, never while a client sends or receives it.
 	memoryWait = 10 * time.Second
+	// memoryWaiting is how many files of one person may wait; one more is refused at once.
+	memoryWaiting = 32
 )
 
-// memoryGate hands out memoryTotal bytes in the order asked. Someone at their own share is passed
-// over; a file that waits for the server's room is not, so small ones can't starve a large one.
+// memoryGate hands out memoryTotal bytes in the order asked, but whoever just had room waits behind
+// everyone else, so nobody can hold it alone. Someone at their own share is passed over; a file that
+// waits for the server's room is not, so small ones can't starve a large one.
 type memoryGate struct {
 	mu      sync.Mutex
 	used    int64
@@ -47,6 +50,16 @@ func newMemoryGate() *memoryGate {
 func (g *memoryGate) acquire(ctx context.Context, person string, bytes int64) (func(), error) {
 	w := &memoryWaiter{person: person, bytes: min(bytes, memoryTotal), ready: make(chan struct{})}
 	g.mu.Lock()
+	waiting := 0
+	for _, q := range g.queue {
+		if q.person == person {
+			waiting++
+		}
+	}
+	if waiting >= memoryWaiting {
+		g.mu.Unlock()
+		return nil, ErrBusy
+	}
 	g.queue = append(g.queue, w)
 	g.admit()
 	g.mu.Unlock()
@@ -85,6 +98,16 @@ func (g *memoryGate) free(w *memoryWaiter) {
 	if g.persons[w.person] -= w.bytes; g.persons[w.person] == 0 {
 		delete(g.persons, w.person)
 	}
+	// Everyone else first; each person's files keep their order.
+	slices.SortStableFunc(g.queue, func(a, b *memoryWaiter) int {
+		switch {
+		case (a.person == w.person) == (b.person == w.person):
+			return 0
+		case b.person == w.person:
+			return -1
+		}
+		return 1
+	})
 }
 
 func (g *memoryGate) admit() {
