@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 )
 
@@ -65,7 +66,7 @@ func (s *agentStore) CreateAgent(ctx context.Context, a *Agent) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	signedIn, err := s.tokenSignIn(ctx, tx, owner, a.CreatedBy == a.OwnerUserID, a.SignedInAt)
+	signedIn, err := s.tokenSignIn(ctx, tx, a.OwnerUserID, owner, AgentIssuer{UserID: a.CreatedBy, SessionHash: a.SessionHash, SignedInAt: a.SignedInAt})
 	if err != nil {
 		return err
 	}
@@ -91,24 +92,44 @@ func (s *agentStore) agentOwner(ctx context.Context, userID string) (ssoIdentity
 }
 
 // tokenSignIn returns the sign-in time a new token is recorded with. An owner whose sign-in is no
-// newer than their last sign-out everywhere is refused. Anyone else did not sign out: their token is
+// newer than their last sign-out everywhere is refused, and so is one whose session is gone or
+// has expired: the change that took their access (revokeOwnerAgents) or a logout deletes it. Anyone else did not sign out: their token is
 // recorded as of that sign-out, so another one in the same second ends it, and so does the same one
-// delivered again. It holds the identity row through the commit, as EndOwnerAgentTokens does: either
-// that finds the new token, or this finds its record.
-func (s *agentStore) tokenSignIn(ctx context.Context, tx *sql.Tx, owner ssoIdentity, byOwner bool, signedIn int64) (int64, error) {
-	if owner.subject == "" {
-		return signedIn, nil
-	}
-	if err := lockSSOIdentity(ctx, s.store, tx, owner.subject, owner.orgID); err != nil {
-		return 0, err
-	}
+// delivered again. It holds the identity row, if there is one, and then the owner's row through the commit, as
+// EndOwnerAgentTokens and every caller of revokeOwnerAgents do: either those find the new token, or
+// this finds what they recorded and deleted.
+func (s *agentStore) tokenSignIn(ctx context.Context, tx *sql.Tx, ownerID string, owner ssoIdentity, by AgentIssuer) (int64, error) {
+	byOwner := by.UserID == ownerID
 	var ended int64
-	if err := tx.QueryRowContext(ctx, s.store.rebind(`SELECT agents_ended_before FROM sso_identities WHERE subject = ? AND org_id = ?`), owner.subject, owner.orgID).Scan(&ended); err != nil {
+	if owner.subject != "" {
+		if err := lockSSOIdentity(ctx, s.store, tx, owner.subject, owner.orgID); err != nil {
+			return 0, err
+		}
+		if err := tx.QueryRowContext(ctx, s.store.rebind(`SELECT agents_ended_before FROM sso_identities WHERE subject = ? AND org_id = ?`), owner.subject, owner.orgID).Scan(&ended); err != nil {
+			return 0, err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, s.store.rebind(`UPDATE users SET id = id WHERE id = ?`), ownerID); err != nil {
 		return 0, err
+	}
+	if byOwner {
+		var expires time.Time
+		var hard sql.NullTime
+		err := tx.QueryRowContext(ctx, s.store.rebind(`SELECT expires_at, hard_expires_at FROM sessions WHERE token_hash = ? AND user_id = ?`), by.SessionHash, by.UserID).Scan(&expires, &hard)
+		if errorsIs(err, sql.ErrNoRows) {
+			return 0, ErrAgentTokenEnded
+		}
+		if err != nil {
+			return 0, err
+		}
+		// Compared here: SQLite compares stored times as text, whatever their zone.
+		if now := s.store.now(); !now.Before(expires) || hard.Valid && !now.Before(hard.Time) {
+			return 0, ErrAgentTokenEnded
+		}
 	}
 	switch {
-	case ended == 0 || signedIn > ended:
-		return signedIn, nil
+	case ended == 0 || by.SignedInAt > ended:
+		return by.SignedInAt, nil
 	case byOwner:
 		return 0, ErrAgentTokenEnded
 	}
@@ -134,33 +155,68 @@ func (s *agentStore) EndOwnerAgentTokens(ctx context.Context, subject, orgID str
 	if ownerID == "" {
 		return "", nil, tx.Commit()
 	}
-	rows, err := tx.QueryContext(ctx, s.store.rebind(`SELECT `+agentColumns+` FROM agents WHERE owner_user_id = ? AND token_state = ? AND token_signed_in_at <= ? ORDER BY id`), ownerID, AgentTokenActive, before)
+	ended, err := s.endTokensTx(ctx, tx, ownerID, before, invalidateDevices)
 	if err != nil {
 		return "", nil, err
+	}
+	return ownerID, ended, tx.Commit()
+}
+
+// endTokensTx ends the active tokens of ownerID's bots that were issued with a sign-in up to before.
+func (s *agentStore) endTokensTx(ctx context.Context, tx *sql.Tx, ownerID string, before int64, invalidateDevices bool) ([]*Agent, error) {
+	rows, err := tx.QueryContext(ctx, s.store.rebind(`SELECT `+agentColumns+` FROM agents WHERE owner_user_id = ? AND token_state = ? AND token_signed_in_at <= ? ORDER BY id`), ownerID, AgentTokenActive, before)
+	if err != nil {
+		return nil, err
 	}
 	var ended []*Agent
 	for rows.Next() {
 		a, err := scanAgent(rows)
 		if err != nil {
 			rows.Close()
-			return "", nil, err
+			return nil, err
 		}
 		ended = append(ended, a)
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return "", nil, err
+		return nil, err
 	}
 	for _, a := range ended {
-		// A token changed meanwhile fails the sign-out, which is then sent again.
+		// A token changed meanwhile fails the whole step, which is then sent again.
 		from := AgentTokenExpect{TokenHash: a.TokenHash, State: a.TokenState, Revision: a.TokenRevision}
 		if err := s.setTokenTx(ctx, tx, a.ID, from, "", AgentTokenRevoked, nil, s.store.now(), 0, invalidateDevices); err != nil {
-			return "", nil, fmt.Errorf("end the token of agent %s: %v", a.ID, err)
+			return nil, fmt.Errorf("end the token of agent %s: %v", a.ID, err)
 		}
 		if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM e2ee_devices WHERE user_id = ?`), a.UserID); err != nil {
-			return "", nil, err
+			return nil, err
 		}
 	}
-	return ownerID, ended, tx.Commit()
+	return ended, nil
+}
+
+// revokeOwnerAgents ends every bot token of a person whose access an administrator or the directory
+// takes away, in the transaction that takes it: a directory event is spent then, and an owner who
+// stays active is not found by ExpireIdleAgents. A token still being issued from one of the person's
+// sessions is refused (tokenSignIn). For that the caller holds the user's row, for a KyIdentity
+// account after its sign-in (lockSSOIdentity), and deletes the sessions in the same transaction.
+// UpdateProfileRevokingGrants and DeleteUser lock the user's row alone: they never get a KyIdentity
+// account, only SCIM's own (scim's ownedUser) or a bot's.
+func revokeOwnerAgents(ctx context.Context, st *SQLStore, tx *sql.Tx, ownerID string) error {
+	var orgID string
+	err := tx.QueryRowContext(ctx, st.rebind(`SELECT org_id FROM users WHERE id = ?`), ownerID).Scan(&orgID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	// Only hosted accounts carry an org (invalidateDevices is for hosted servers).
+	ended, err := (&agentStore{store: st}).endTokensTx(ctx, tx, ownerID, math.MaxInt64, orgID != "")
+	if err != nil {
+		return err
+	}
+	for _, a := range ended {
+		if _, err := tx.ExecContext(ctx, st.rebind(`INSERT INTO audit_records (user_id, action, resource, details, ip_address, created_at) VALUES ('', 'agent.owner_inactive', ?, ?, '', ?)`), a.ID, fmt.Sprintf("outcome=%q owner=%q", "revoked", ownerID), time.Now().UTC()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *agentStore) GetAgent(ctx context.Context, id string) (*Agent, error) {
@@ -242,10 +298,9 @@ func (s *agentStore) SetAgentToken(ctx context.Context, id string, from AgentTok
 		return err
 	}
 	now := s.store.now()
+	var ownerID string
 	var owner ssoIdentity
-	var byOwner bool
 	if state == AgentTokenActive {
-		var ownerID string
 		err := s.store.db.QueryRowContext(ctx, s.store.rebind(`SELECT owner_user_id FROM agents WHERE id = ?`), id).Scan(&ownerID)
 		if errorsIs(err, sql.ErrNoRows) {
 			return ErrNotFound
@@ -253,7 +308,6 @@ func (s *agentStore) SetAgentToken(ctx context.Context, id string, from AgentTok
 		if err != nil {
 			return err
 		}
-		byOwner = by.UserID == ownerID
 		if owner, err = s.agentOwner(ctx, ownerID); err != nil {
 			return err
 		}
@@ -263,9 +317,11 @@ func (s *agentStore) SetAgentToken(ctx context.Context, id string, from AgentTok
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	signedIn, err := s.tokenSignIn(ctx, tx, owner, byOwner, by.SignedInAt)
-	if err != nil {
-		return err
+	var signedIn int64
+	if state == AgentTokenActive {
+		if signedIn, err = s.tokenSignIn(ctx, tx, ownerID, owner, by); err != nil {
+			return err
+		}
 	}
 	if err := s.setTokenTx(ctx, tx, id, from, newTokenHash, state, expiresAt, now, signedIn, invalidateDevices); err != nil {
 		return err

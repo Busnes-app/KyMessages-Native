@@ -40,7 +40,7 @@ func TestStaleTenancyClosesSocketsAsUnavailableNotRevoked(t *testing.T) {
 	_, keptTok := createOrgUser(t, e.st, "usr_stalews_kept", "stalewskept", "user", kept)
 	room := roomOf(t, doBearerJSON(t, e.srv, http.MethodPost, "/api/v1/rooms", keptTok, map[string]any{"kind": "channel", "name": "stale call"}, nil))
 	joinCall := func() *httptest.ResponseRecorder {
-		return doBearerJSON(t, e.srv, http.MethodPost, "/api/v1/rooms/"+room+"/calls/join", keptTok, map[string]bool{"audio": true}, nil)
+		return doBearerJSON(t, e.srv, http.MethodPost, "/api/v1/rooms/"+room+"/calls/join", keptTok, map[string]any{"direct_rules": 1, "audio": true}, nil)
 	}
 	inCall := func() bool {
 		state := api.CallStateForTest(e.srv, room)

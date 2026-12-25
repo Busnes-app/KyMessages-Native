@@ -122,7 +122,7 @@ func (s *Server) handleNativeKeyringStart(w http.ResponseWriter, r *http.Request
 
 	authURL, err := s.kyidentity.BuildNativeKeyringAuthURL(r.Context(), redirectURI, state, req.CodeChallenge, nonce, req.KeyringPK, req.Fresh)
 	if err != nil {
-		log.Printf("[SSO] native keyring sign-in unavailable: %v", err)
+		log.Printf("[SSO] native keyring sign-in unavailable: %s", store.LogError(err))
 		s.writeError(w, http.StatusBadGateway, "Suite sign-in is unavailable")
 		return
 	}
@@ -145,7 +145,7 @@ func (s *Server) handleNativeKeyringStart(w http.ResponseWriter, r *http.Request
 			s.writeError(w, http.StatusTooManyRequests, "Too many pending sign-in attempts")
 			return
 		}
-		log.Printf("[SSO] failed to store native flow: %v", err)
+		log.Printf("[SSO] failed to store native flow: %s", store.LogError(err))
 		s.writeError(w, http.StatusServiceUnavailable, "Suite sign-in is unavailable")
 		return
 	}
@@ -227,7 +227,7 @@ func (s *Server) handleNativeKeyringExchange(w http.ResponseWriter, r *http.Requ
 			})
 			return
 		}
-		log.Printf("[SSO] native KyIdentity code exchange failed: %v", err)
+		log.Printf("[SSO] native KyIdentity code exchange failed: %s", store.LogError(err))
 		s.writeError(w, http.StatusUnauthorized, "Suite sign-in failed; try again")
 		return
 	}
@@ -280,7 +280,11 @@ func (s *Server) handleNativeKeyringExchange(w http.ResponseWriter, r *http.Requ
 			SSOSubject:  claims.Subject,
 			OrgID:       orgID,
 		}
-		err = s.store.Users().CreateUser(r.Context(), user)
+		err = s.createSSOUser(r.Context(), user, store.SSOSession{Issuer: claims.Issuer, SID: claims.SessionID, IssuedAt: claims.IssuedAt, Generation: generation})
+		if errors.Is(err, store.ErrNotFound) {
+			s.writeError(w, http.StatusUnauthorized, "Suite sign-in failed; try again")
+			return
+		}
 		if errors.Is(err, store.ErrSubjectErased) {
 			s.writeError(w, http.StatusForbidden, "Identity is not assigned")
 			return
@@ -324,13 +328,17 @@ func (s *Server) handleNativeKeyringExchange(w http.ResponseWriter, r *http.Requ
 		IssuedAt:   claims.IssuedAt,
 		Generation: generation,
 	})
+	if errors.Is(err, store.ErrNotFound) { // their access ended meanwhile
+		s.writeError(w, http.StatusUnauthorized, "Suite sign-in failed; try again")
+		return
+	}
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, "Session creation failed")
 		return
 	}
 	s.audit(r.Context(), user.ID, r, "sso.native_login", "session", "")
 	if err := s.recordKeyringBinding(r.Context(), sess.TokenHash, claims, orgID, req.Code, flow.RedirectURI, flow.Nonce, req.KeyringPK); err != nil {
-		log.Printf("[SSO] native keyring binding not recorded: %v", err)
+		log.Printf("[SSO] native keyring binding not recorded: %s", store.LogError(err))
 	}
 
 	s.writeJSON(w, http.StatusOK, map[string]any{

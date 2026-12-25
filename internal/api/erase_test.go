@@ -112,7 +112,7 @@ func TestUserErasedDeletesThePersonsData(t *testing.T) {
 	if err := st.Users().CreateUser(ctx, &store.User{ID: "usr_er_bot", Username: "er_bot", Role: "bot", Status: "active", SSOProvider: "bot"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Agents().CreateAgent(ctx, &store.Agent{ID: "agt_er", UserID: "usr_er_bot", Username: "er_bot", OwnerUserID: alice.ID, TokenHash: "h", TokenState: store.AgentTokenActive, CreatedBy: alice.ID, CreatedAt: time.Now()}); err != nil {
+	if err := st.Agents().CreateAgent(ctx, &store.Agent{ID: "agt_er", UserID: "usr_er_bot", Username: "er_bot", OwnerUserID: alice.ID, TokenHash: "h", TokenState: store.AgentTokenActive, CreatedBy: "admin", CreatedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
 	// Carol is gone, so the DM with her has no one left.
@@ -230,7 +230,7 @@ func TestUserErasedRevokesAccessFirst(t *testing.T) {
 	}
 	during := 0
 	api.SetBlobsForTest(srv, &spyBlobs{Backend: api.BlobsForTest(srv), check: func() {
-		during = doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+room+"/calls/join", aliceTok, map[string]any{"audio": true}, nil).Code
+		during = doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+room+"/calls/join", aliceTok, map[string]any{"direct_rules": 1, "audio": true}, nil).Code
 	}})
 	if rec := postErased(t, srv, alice.SSOSubject, replicaOrgA); rec.Code != http.StatusOK {
 		t.Fatalf("user.erased = %d", rec.Code)
@@ -319,7 +319,7 @@ func TestCallJoinOverlappingErasureIsRefused(t *testing.T) {
 			t.Errorf("user.erased = %d", rec.Code)
 		}
 	}})
-	rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+room+"/calls/join", aliceTok, map[string]any{"audio": true}, nil)
+	rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+room+"/calls/join", aliceTok, map[string]any{"direct_rules": 1, "audio": true}, nil)
 	if rec.Code != http.StatusUnauthorized || bytes.Contains(rec.Body.Bytes(), []byte("token")) {
 		t.Fatalf("join overlapping erasure = %d %s", rec.Code, rec.Body.String())
 	}
@@ -378,7 +378,7 @@ func TestUserErasedCoversARecreatedAccount(t *testing.T) {
 		t.Fatal(rec.Code)
 	}
 	// user.deleted, then the same subject comes back as a new account.
-	if _, err := st.Users().DeleteDirectoryUser(ctx, old, store.DirectoryEvent{ID: "ev-del", Revision: 5}); err != nil {
+	if _, err := st.Users().DeleteDirectoryUser(ctx, old, "https://id.example", store.DirectoryEvent{ID: "ev-del", Revision: 5}); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.Users().CreateUser(ctx, &store.User{ID: "usr_rc_new", Username: "rcnew", Role: "user", Status: "active", SSOProvider: "kyidentity", SSOSubject: old.SSOSubject, OrgID: replicaOrgA}); err != nil {
@@ -524,7 +524,7 @@ func TestErasureIncludesOwnedBotContentAcrossCleanupRetry(t *testing.T) {
 			}
 			agentID := uuid.NewString()
 			botToken := auth.AgentTokenPrefix + "owned-erasure-test"
-			if err := st.Agents().CreateAgent(ctx, &store.Agent{ID: agentID, UserID: bot.ID, Username: bot.Username, OwnerUserID: owner.ID, TokenHash: crypto.SHA256Hex([]byte(botToken)), TokenState: store.AgentTokenActive, CreatedBy: owner.ID, CreatedAt: time.Now()}); err != nil {
+			if err := st.Agents().CreateAgent(ctx, &store.Agent{ID: agentID, UserID: bot.ID, Username: bot.Username, OwnerUserID: owner.ID, TokenHash: crypto.SHA256Hex([]byte(botToken)), TokenState: store.AgentTokenActive, CreatedBy: "admin", CreatedAt: time.Now()}); err != nil {
 				t.Fatal(err)
 			}
 			room := roomOf(t, doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms", bobToken, map[string]any{"kind": store.RoomKindChannel, "name": "bots-shared", "member_ids": []string{owner.ID, bot.ID}}, nil))
@@ -680,8 +680,8 @@ type versioningBlobs struct {
 	erased []string
 }
 
-func (b *versioningBlobs) Put(tenantID, key string, r io.Reader, maxBytes int64, opts blobs.PutOptions) (blobs.PutResult, error) {
-	res, err := b.Backend.Put(tenantID, key, r, maxBytes, opts)
+func (b *versioningBlobs) Put(ctx context.Context, tenantID, key string, r io.Reader, maxBytes int64, opts blobs.PutOptions) (blobs.PutResult, error) {
+	res, err := b.Backend.Put(ctx, tenantID, key, r, maxBytes, opts)
 	res.VersionID = "v1/" + key
 	return res, err
 }
@@ -726,6 +726,9 @@ func TestDeletedFileVersionIsRetainedThenErased(t *testing.T) {
 	}
 	if len(vb.erased) != 0 {
 		t.Fatalf("a member's own delete erased versions: %v", vb.erased)
+	}
+	if refs, err := st.Chat().PendingBlobDeletes(ctx, 10); err != nil || len(refs) != 0 {
+		t.Fatalf("a retained version was queued for erasure: %+v %v", refs, err)
 	}
 	if rec := postErased(t, srv, alice.SSOSubject, replicaOrgA); rec.Code != http.StatusOK {
 		t.Fatalf("user.erased = %d: %s", rec.Code, rec.Body.String())

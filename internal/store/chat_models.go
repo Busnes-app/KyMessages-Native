@@ -1,5 +1,7 @@
 package store
 
+import "time"
+
 // DefaultTenantID is used by single-tenant self-hosted deployments and default hosted contexts.
 const DefaultTenantID = "default"
 
@@ -32,6 +34,8 @@ type MessageState struct {
 	RoomID   string `json:"room_id"`
 	Deleted  bool   `json:"deleted"`
 	EditedAt int64  `json:"edited_at"`
+	// Lost: a restore from a backup lost it, nobody deleted it. RoomID is then the caller's word.
+	Lost bool `json:"lost,omitempty"`
 }
 
 // Message payload encodings.
@@ -249,16 +253,20 @@ const (
 type CallSession struct {
 	OwnerID         string `json:"-"`
 	OwnerGeneration int64  `json:"-"`
-	ID              string `json:"id"`
-	TenantID        string `json:"tenant_id"`
-	RoomID          string `json:"room_id"`
-	Mode            string `json:"mode"`
-	Epoch           int    `json:"epoch"`
-	SFUSticky       bool   `json:"sfu_sticky"`
-	LiveKitRoom     string `json:"livekit_room,omitempty"`
-	StartedBy       string `json:"started_by"`
-	StartedAt       int64  `json:"started_at"`
-	EndedAt         *int64 `json:"ended_at,omitempty"`
+	// SFUServer and SFUGeneration are the call server the LiveKit room is on and the generation it
+	// was opened in (call_servers.go); empty with one configured server.
+	SFUServer     string `json:"-"`
+	SFUGeneration int64  `json:"-"`
+	ID            string `json:"id"`
+	TenantID      string `json:"tenant_id"`
+	RoomID        string `json:"room_id"`
+	Mode          string `json:"mode"`
+	Epoch         int    `json:"epoch"`
+	SFUSticky     bool   `json:"sfu_sticky"`
+	LiveKitRoom   string `json:"livekit_room,omitempty"`
+	StartedBy     string `json:"started_by"`
+	StartedAt     int64  `json:"started_at"`
+	EndedAt       *int64 `json:"ended_at,omitempty"`
 }
 
 // Meeting represents a KyCalendar-backed or standalone native meeting room.
@@ -273,6 +281,9 @@ type Meeting struct {
 	ClosedAt        *int64   `json:"closed_at,omitempty"`
 	UpdatedAt       int64    `json:"updated_at"`
 }
+
+// MeetingWindowGrace is how long before and after each window guests are let in.
+const MeetingWindowGrace = 15 * time.Minute
 
 // MeetingWindow is one active time window [StartsAt, EndsAt] in Unix milliseconds.
 type MeetingWindow struct {
@@ -348,6 +359,9 @@ type ChannelMeetingGuestResult struct {
 	RevokedGuestKeys []string
 	RevokedGuestIDs  []string
 	ExpiresAt        int64
+	// OrganizerRole is the organizer's role in Room when this call gave it (joined, or took over
+	// as owner), else empty.
+	OrganizerRole string
 }
 
 // BlobRef names one attachment blob: its org and its key.
@@ -367,7 +381,14 @@ type CallLease struct {
 // CallEviction retires an SFU room (PeerID "") or evicts a participant. PeerID/UserID retain its
 // opaque erasure cause. Server is, when read from the queue, the LiveKit server its room is on
 // (empty when nobody knows: call_server.go).
-type CallEviction struct{ TenantID, LiveKitRoom, PeerID, UserID, Server string }
+type CallEviction struct {
+	TenantID, LiveKitRoom, PeerID, UserID, Server string
+	// Generation is the call server generation it was queued in (0 with one configured LiveKit): what
+	// is queued later for the same room has a higher one, and clearing this one leaves that.
+	Generation int64
+	// Gone: a fence records that the server ended the room (call_servers.go); nobody need ask it.
+	Gone bool
+}
 
 // CallIssuedRoom is a single-mode LiveKit room of chat room RoomID's call CallID for which join
 // tokens were handed out (call_issued_rooms), on Server (rtc.ServerID; empty from an older version

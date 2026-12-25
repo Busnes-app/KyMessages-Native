@@ -133,7 +133,7 @@ func TestInstallerDirectoryAnswersTemporaryFailuresWith503(t *testing.T) {
 			if w := deliver(credential, "daily", "5"); w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") == "" || status() != "active" {
 				t.Errorf("a removal while the database fails: %d %s, Retry-After %q, account %s", w.Code, w.Body, w.Header().Get("Retry-After"), status())
 			}
-			if got := logs.String(); !strings.Contains(got, "delivery not applied: store failed\n") {
+			if got := logs.String(); !strings.Contains(got, "delivery not applied: \"store failed\"\n") {
 				t.Errorf("logged %q, want the fixed category alone", got)
 			}
 			if w := deliver("another-fixture-secret", "daily", "5"); w.Code != http.StatusUnauthorized {

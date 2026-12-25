@@ -261,6 +261,9 @@ func TestRetainedVersionIsErasedAndPurged(t *testing.T) {
 	if _, err := s.Chat().ApplyTenantLifecycle(ctx, retainedOrg, TenantStatusDeleted, 1); err != nil {
 		t.Fatal(err)
 	}
+	if err := s.Chat().CompleteTenantRevocation(ctx, retainedOrg, true); err != nil { // its sessions have ended
+		t.Fatal(err)
+	}
 	if err := s.Chat().PurgeTenantRows(ctx, retainedOrg); err != nil {
 		t.Fatal(err)
 	}
@@ -477,7 +480,7 @@ func TestAdmitUploadSerializesWithErasure(t *testing.T) {
 	if err := s.Users().CreateUser(ctx, bot); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Agents().CreateAgent(ctx, &Agent{ID: "agt_uploader", UserID: bot.ID, Username: bot.Username, DisplayName: "Uploader", OwnerUserID: u.ID, TokenHash: "uploader-hash", TokenState: AgentTokenActive, CreatedBy: u.ID}); err != nil {
+	if err := s.Agents().CreateAgent(ctx, &Agent{ID: "agt_uploader", UserID: bot.ID, Username: bot.Username, DisplayName: "Uploader", OwnerUserID: u.ID, TokenHash: "uploader-hash", TokenState: AgentTokenActive, CreatedBy: "admin"}); err != nil {
 		t.Fatal(err)
 	}
 	reserve := func(uploader string) string {

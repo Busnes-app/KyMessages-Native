@@ -65,6 +65,12 @@ export class Sink implements KeySink {
     this.keyframes++;
   }
 
+  /** Requests to the page's own senders. */
+  asked = 0;
+  askSenders(): void {
+    this.asked++;
+  }
+
   /** One audio frame from our sender: its bytes, or undefined when nothing readable went out. */
   async encrypt(n = 0): Promise<ArrayBuffer | undefined> {
     const out = await this.cipher.transform({ side: 'send', peer: 'x', kind: 'audio' }, { data: new Uint8Array([0xf8, n & 0xff, (n >> 8) & 0xff, 1, 2, 3]).buffer });

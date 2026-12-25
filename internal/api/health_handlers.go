@@ -26,6 +26,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if s.config.RTC.LiveKitEnabled() {
 		probes = append(probes, health.Probe{Name: "livekit", Run: health.LiveKit(s.probeHTTP, s.config.RTC.LiveKitURL)})
 	}
+	for _, c := range s.config.RTC.CallServers {
+		probes = append(probes, health.Probe{Name: "call server " + c.ID, Run: health.LiveKit(s.probeHTTP, c.AdminURL)})
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"components": health.Check(ctx, probeTimeout, probes, s.config.RTC.LiveKitAPIKey, s.config.RTC.LiveKitAPISecret),

@@ -41,6 +41,15 @@ export async function newIdentity(page) {
 /** Makes this browser's device verified, setting up an identity when it is not. */
 export async function ensureEncryption(page) {
   const verified = page.getByRole('button', { name: 'Verify a device' }).filter({ visible: true });
-  await expect(banner(page).or(verified).first()).toBeVisible({ timeout: 15_000 });
+  // The same per-minute budget as in newIdentity: then the page shows the refusal and Retry.
+  const limited = page.getByRole('alert').filter({ hasText: /Too many/ });
+  for (let attempt = 0; ; attempt++) {
+    await expect(banner(page).or(verified).or(limited).first()).toBeVisible({ timeout: 15_000 });
+    if (!(await limited.count())) break;
+    if (attempt >= 3) throw new Error('The key routes stayed rate limited');
+    test.info().setTimeout(test.info().timeout + 25_000);
+    await page.waitForTimeout(20_000);
+    if (await limited.count()) await limited.getByRole('button', { name: 'Retry' }).click();
+  }
   if (await banner(page).count()) await newIdentity(page);
 }

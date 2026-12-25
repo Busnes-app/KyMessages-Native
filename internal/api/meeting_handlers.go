@@ -526,6 +526,14 @@ func (s *Server) handleCreateRoomGuestLink(w http.ResponseWriter, r *http.Reques
 			s.writeError(w, http.StatusInternalServerError, "Failed to create guest meeting link")
 			return
 		}
+		// Tells the creator's pages, and their sockets, about the room its guests knock in.
+		if res.OrganizerRole != "" {
+			_ = s.chatHub.PublishRoom(r.Context(), res.Room.ID, chat.Event{
+				Type:   chat.EventRoomMember,
+				RoomID: res.Room.ID,
+				Data:   chat.MustMarshalData(chat.RoomMemberDelta{Action: "added", UserID: user.ID, Role: res.OrganizerRole}),
+			})
+		}
 		for _, gid := range res.RevokedGuestIDs {
 			_ = s.chatHub.RevokeUser(r.Context(), gid)
 		}
@@ -1094,9 +1102,13 @@ func (s *Server) handleGuestCallJoin(w http.ResponseWriter, r *http.Request) {
 		ScreenShare bool            `json:"screen_share"`
 		ProtectIP   bool            `json:"protect_ip"`
 		ECDHPubJWK  json.RawMessage `json:"ecdh_pub_jwk"`
+		DirectRules int             `json:"direct_rules"`
 	}
 	if r.Body != nil {
 		_ = json.NewDecoder(r.Body).Decode(&body)
+	}
+	if !s.knowsDirectRules(w, body.DirectRules) {
+		return
 	}
 	audio := true
 	if body.Audio != nil {
@@ -1136,14 +1148,11 @@ func (s *Server) handleGuestCallJoin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if errors.Is(err, chat.ErrCallFull) {
-		s.writeJSON(w, http.StatusConflict, map[string]string{"error": "This call is full", "code": "call_full"})
+		s.writeCallFull(w)
 		return
 	}
-	if errors.Is(err, chat.ErrSFUUnavailable) {
-		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{
-			"error": "External guest calls require LiveKit SFU when Guest Force SFU policy is enabled",
-			"code":  "sfu_unavailable",
-		})
+	if noSFU(err) {
+		s.writeNoSFU(w, "Guests can't join this call right now. Please ask the person who invited you.")
 		return
 	}
 	if err != nil {
@@ -1173,7 +1182,7 @@ func (s *Server) handleGuestCallLeave(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := s.calls.LeaveCall(r.Context(), meeting.RoomID, sess.GuestID); err != nil {
+	if err := s.callLeave(r)(r.Context(), meeting.RoomID, sess.GuestID); err != nil {
 		s.writeError(w, http.StatusServiceUnavailable, "Call departure cleanup is pending; retry")
 		return
 	}

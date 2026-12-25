@@ -264,6 +264,12 @@ export const Settings: React.FC<SettingsProps> = ({ settings, onBrandingChanged 
               />
               <span>Force LiveKit SFU when external meeting guests join (protects host &amp; guest IP addresses)</span>
             </label>
+            {policyForm.guest_force_sfu && policyForm.allow_meeting_guests && !mediaInfo.rtc.sfu_available && (
+              <div className="dr-alert dr-alert-warn" role="status">
+                Guests can&apos;t join any call while this is on, because no call server is available. Turn it off to let them join
+                small direct calls, where people can see each other&apos;s IP address.
+              </div>
+            )}
 
             {mediaError && <div className="dr-alert dr-alert-error" role="alert">{mediaError}</div>}
             {mediaNotice && <div className="dr-alert dr-alert-success" role="status">{mediaNotice}</div>}

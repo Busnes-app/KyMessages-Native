@@ -128,6 +128,12 @@ func (c *chatStore) PutCallSeat(ctx context.Context, cs *CallSession, seat CallS
 	return c.putCallSeat(ctx, cs, seat, false, nil, nil)
 }
 
+// UpdateCallForSeat is UpdateCallSession and PutCallSeat in one transaction: a refused seat
+// leaves the call as it is, for the people already in it.
+func (c *chatStore) UpdateCallForSeat(ctx context.Context, cs *CallSession, seat CallSeat) error {
+	return c.putCallSeat(ctx, cs, seat, false, func(tx *sql.Tx) error { return c.updateCallSessionTx(ctx, tx, cs) }, nil)
+}
+
 // CreateOwnedCallSession commits a new call and its first authorized seat together.
 // Failed admission cannot leave an orphan for a later join to recover as already started.
 func (c *chatStore) CreateOwnedCallSession(ctx context.Context, cs *CallSession, seat CallSeat) error {
@@ -151,6 +157,9 @@ func (c *chatStore) putCallSeat(ctx context.Context, cs *CallSession, seat CallS
 		return err
 	}
 	defer tx.Rollback()
+	if err := c.shareCallServerTx(ctx, tx, cs); err != nil {
+		return err
+	}
 	var res sql.Result
 	if guest {
 		res, err = tx.ExecContext(ctx, c.store.rebind(`UPDATE meeting_guest_sessions SET guest_id=guest_id WHERE guest_id=? AND tenant_id=? AND room_id=? AND status='admitted' AND expires_at>`+c.store.dbNowMillis()+` AND `+c.store.liveGuestInviteSQL("meeting_guest_sessions")), userID, cs.TenantID, cs.RoomID)
@@ -183,9 +192,17 @@ func (c *chatStore) putCallSeat(ctx context.Context, cs *CallSession, seat CallS
 	if err := c.callLeaseTx(ctx, tx, cs); err != nil {
 		return err
 	}
+	if err := c.callServerOpenTx(ctx, tx, cs); err != nil {
+		return err
+	}
 	if cs.Mode == CallModeSFULiveKit {
+		// With several call servers, only rooms this call's own server still has to end matter.
+		q, args := `SELECT COUNT(*) FROM pending_call_evictions p WHERE p.tenant_id=?`, []any{cs.TenantID}
+		if cs.SFUServer != "" {
+			q, args = q+` AND p.sfu_server=? AND NOT `+callRoomGoneSQL, append(args, cs.SFUServer)
+		}
 		var pending int
-		if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT COUNT(*) FROM pending_call_evictions WHERE tenant_id=?`), cs.TenantID).Scan(&pending); err != nil {
+		if err := tx.QueryRowContext(ctx, c.store.rebind(q), args...).Scan(&pending); err != nil {
 			return err
 		}
 		if pending != 0 {
@@ -213,9 +230,9 @@ func (c *chatStore) putCallSeat(ctx context.Context, cs *CallSession, seat CallS
 		membership = ""
 		args = args[:7]
 	}
-	res, err = tx.ExecContext(ctx, c.store.rebind(`INSERT INTO call_seats(room_id,tenant_id,user_id,peer_id,session_hash,livekit_room,media_epoch,call_id)
- SELECT room_id,tenant_id,?,?,?,CASE WHEN mode='sfu_livekit' THEN COALESCE(livekit_room,'') ELSE '' END,epoch,id FROM call_sessions WHERE id=? AND tenant_id=? AND room_id=? AND ended_at IS NULL AND epoch=? `+membership+`
- ON CONFLICT(room_id,user_id) DO UPDATE SET peer_id=excluded.peer_id,session_hash=excluded.session_hash,livekit_room=excluded.livekit_room,media_epoch=excluded.media_epoch,call_id=excluded.call_id
+	res, err = tx.ExecContext(ctx, c.store.rebind(`INSERT INTO call_seats(room_id,tenant_id,user_id,peer_id,session_hash,livekit_room,sfu_server,sfu_generation,media_epoch,call_id)
+ SELECT room_id,tenant_id,?,?,?,CASE WHEN mode='sfu_livekit' THEN COALESCE(livekit_room,'') ELSE '' END,sfu_server,sfu_generation,epoch,id FROM call_sessions WHERE id=? AND tenant_id=? AND room_id=? AND ended_at IS NULL AND epoch=? `+membership+`
+ ON CONFLICT(room_id,user_id) DO UPDATE SET peer_id=excluded.peer_id,session_hash=excluded.session_hash,livekit_room=excluded.livekit_room,sfu_server=excluded.sfu_server,sfu_generation=excluded.sfu_generation,media_epoch=excluded.media_epoch,call_id=excluded.call_id
  WHERE call_seats.peer_id=excluded.peer_id AND call_seats.session_hash=excluded.session_hash AND call_seats.call_id=excluded.call_id AND call_seats.media_epoch<=excluded.media_epoch`), args...)
 	if err != nil {
 		return err
@@ -243,15 +260,18 @@ func (c *chatStore) putCallSeat(ctx context.Context, cs *CallSession, seat CallS
 func queueCallSeatsTx(ctx context.Context, st *SQLStore, tx *sql.Tx, where string, args ...any) error {
 	// DELETE RETURNING is the target snapshot. Re-evaluating a clock/status predicate in
 	// separate SELECT/DELETE statements could discard a newly expired seat without cleanup.
-	rows, err := tx.QueryContext(ctx, st.rebind(`DELETE FROM call_seats WHERE `+where+` RETURNING tenant_id,room_id,call_id,user_id,peer_id,livekit_room`), args...)
+	rows, err := tx.QueryContext(ctx, st.rebind(`DELETE FROM call_seats WHERE `+where+` RETURNING tenant_id,room_id,call_id,user_id,peer_id,livekit_room,sfu_server,sfu_generation`), args...)
 	if err != nil {
 		return err
 	}
-	type removed struct{ tenant, room, call, user, peer, media string }
+	type removed struct {
+		tenant, room, call, user, peer, media, server string
+		generation                                    int64
+	}
 	var seats []removed
 	for rows.Next() {
 		var p removed
-		if err := rows.Scan(&p.tenant, &p.room, &p.call, &p.user, &p.peer, &p.media); err != nil {
+		if err := rows.Scan(&p.tenant, &p.room, &p.call, &p.user, &p.peer, &p.media, &p.server, &p.generation); err != nil {
 			rows.Close()
 			return err
 		}
@@ -264,7 +284,8 @@ func queueCallSeatsTx(ctx context.Context, st *SQLStore, tx *sql.Tx, where strin
 	lastCall := ""
 	for _, p := range seats {
 		if p.media != "" {
-			if _, err := tx.ExecContext(ctx, st.rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id) VALUES(?,?,?,?) ON CONFLICT DO NOTHING`), p.tenant, p.media, p.peer, p.user); err != nil {
+			if _, err := tx.ExecContext(ctx, st.rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id,sfu_server,sfu_generation)
+ VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING`), p.tenant, p.media, p.peer, p.user, p.server, p.generation); err != nil {
 				return err
 			}
 		}
@@ -294,8 +315,8 @@ func (c *chatStore) QueueCallSeatRemoval(ctx context.Context, roomID, userID str
 }
 
 func (c *chatStore) QueueCallRoomRemoval(ctx context.Context, tenantID, livekitRoom string) error {
-	_, err := c.store.db.ExecContext(ctx, c.store.rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id)
- SELECT DISTINCT c.tenant_id,c.livekit_room,'','' FROM call_sessions c JOIN tenants t ON t.id=c.tenant_id
+	_, err := c.store.db.ExecContext(ctx, c.store.rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id,sfu_server,sfu_generation)
+ SELECT DISTINCT c.tenant_id,c.livekit_room,'','',c.sfu_server,c.sfu_generation FROM call_sessions c JOIN tenants t ON t.id=c.tenant_id
  WHERE c.tenant_id=? AND c.livekit_room=? AND t.purged_at IS NULL ON CONFLICT DO NOTHING`), tenantID, livekitRoom)
 	return err
 }
@@ -315,18 +336,22 @@ func (c *chatStore) QueueCallEviction(ctx context.Context, e CallEviction) error
 // in its own transaction, so a room is live only while its call is open at that epoch and,
 // when seat.UserID is set, that exact seat survives (a guest seat also needs the switch on).
 // A room that fails this is queued for deletion even though CreateRoom may just have
-// recreated it, and the caller must not issue a token for it.
-func (c *chatStore) RetireStaleCallMedia(ctx context.Context, cs *CallSession, seat CallSeat) (bool, error) {
+// recreated it, and the caller must not issue a token for it. opened says that CreateRoom
+// answered: its call server then had the room just now, so only a fence after this one counts the
+// room as gone, whatever generation the call is of. It returns the queued retirement, nil for a
+// live room.
+func (c *chatStore) RetireStaleCallMedia(ctx context.Context, cs *CallSession, seat CallSeat, opened bool) (*CallEviction, error) {
 	if cs.LiveKitRoom == "" {
-		return false, nil
+		return nil, nil
 	}
 	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	defer tx.Rollback()
-	q := `SELECT COUNT(*) FROM call_sessions cs WHERE cs.id=? AND cs.tenant_id=? AND cs.room_id=? AND cs.ended_at IS NULL AND cs.epoch=? AND cs.livekit_room=?`
-	args := []any{cs.ID, cs.TenantID, cs.RoomID, cs.Epoch, cs.LiveKitRoom}
+	q := `SELECT COUNT(*) FROM call_sessions cs WHERE cs.id=? AND cs.tenant_id=? AND cs.room_id=? AND cs.ended_at IS NULL AND cs.epoch=? AND cs.livekit_room=? AND cs.sfu_server=? AND cs.sfu_generation=?
+ AND (cs.sfu_server='' OR EXISTS(SELECT 1 FROM call_server_state o WHERE o.state='open' AND o.server=cs.sfu_server AND o.generation=cs.sfu_generation))`
+	args := []any{cs.ID, cs.TenantID, cs.RoomID, cs.Epoch, cs.LiveKitRoom, cs.SFUServer, cs.SFUGeneration}
 	if seat.UserID != "" {
 		q += ` AND EXISTS(SELECT 1 FROM call_seats s WHERE s.call_id=cs.id AND s.user_id=? AND s.peer_id=? AND s.session_hash=? AND s.media_epoch=?)`
 		args = append(args, seat.UserID, seat.PeerID, seat.SessionHash, cs.Epoch)
@@ -336,16 +361,24 @@ func (c *chatStore) RetireStaleCallMedia(ctx context.Context, cs *CallSession, s
 	}
 	var live int
 	if err := tx.QueryRowContext(ctx, c.store.rebind(q), args...).Scan(&live); err != nil {
-		return false, err
+		return nil, err
 	}
 	if live != 0 {
-		return false, nil
+		return nil, nil
 	}
-	if _, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id)
- VALUES(?,?,'','') ON CONFLICT DO NOTHING`), cs.TenantID, cs.LiveKitRoom); err != nil {
-		return false, err
+	e := &CallEviction{TenantID: cs.TenantID, LiveKitRoom: cs.LiveKitRoom, Server: cs.SFUServer, Generation: cs.SFUGeneration}
+	if opened && cs.SFUServer != "" {
+		if err := tx.QueryRowContext(ctx, `SELECT generation FROM call_server_state WHERE id=1`).Scan(&e.Generation); err != nil {
+			return nil, err
+		}
 	}
-	return true, tx.Commit()
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id,sfu_server,sfu_generation)
+ VALUES(?,?,'','',?,?)
+ ON CONFLICT(tenant_id,livekit_room,peer_id) DO UPDATE SET sfu_server=excluded.sfu_server,sfu_generation=excluded.sfu_generation
+ WHERE pending_call_evictions.sfu_generation<excluded.sfu_generation`), e.TenantID, e.LiveKitRoom, e.Server, e.Generation); err != nil {
+		return nil, err
+	}
+	return e, tx.Commit()
 }
 
 func (c *chatStore) PendingCallEvictions(ctx context.Context, tenantID, userID string, limit int) ([]CallEviction, error) {
@@ -370,12 +403,15 @@ func pendingCallEvictionsScope(tenantID, userID string) (string, []any) {
 	return where, args
 }
 
-// pendingCallEvictions lists up to limit (at most 200) rows matching where, in random order.
+// pendingCallEvictions lists up to limit (at most 200) rows matching where, in random order; with
+// several call servers, first the rooms known to be gone and those of the open one, so that a server
+// that takes nobody and may not answer holds up no other.
 func (c *chatStore) pendingCallEvictions(ctx context.Context, where string, args []any, limit int) ([]CallEviction, error) {
 	if limit < 1 || limit > 200 {
 		limit = 200
 	}
-	rows, err := c.store.db.QueryContext(ctx, c.store.rebind(`SELECT p.tenant_id,p.livekit_room,p.peer_id,p.user_id,`+callServerSQL+` FROM pending_call_evictions p WHERE `+where+` ORDER BY random() LIMIT ?`), append(args, limit)...)
+	rows, err := c.store.db.QueryContext(ctx, c.store.rebind(`SELECT p.tenant_id,p.livekit_room,p.peer_id,p.user_id,`+callServerSQL+`,p.sfu_generation,CASE WHEN `+callRoomGoneSQL+` THEN 1 ELSE 0 END FROM pending_call_evictions p WHERE `+where+`
+ ORDER BY CASE WHEN `+callRoomGoneSQL+` OR EXISTS(SELECT 1 FROM call_server_state o WHERE o.state='open' AND o.server=p.sfu_server) THEN 0 ELSE 1 END,random() LIMIT ?`), append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}
@@ -383,7 +419,7 @@ func (c *chatStore) pendingCallEvictions(ctx context.Context, where string, args
 	var out []CallEviction
 	for rows.Next() {
 		var e CallEviction
-		if err := rows.Scan(&e.TenantID, &e.LiveKitRoom, &e.PeerID, &e.UserID, &e.Server); err != nil {
+		if err := rows.Scan(&e.TenantID, &e.LiveKitRoom, &e.PeerID, &e.UserID, &e.Server, &e.Generation, &e.Gone); err != nil {
 			return nil, err
 		}
 		out = append(out, e)
@@ -393,12 +429,13 @@ func (c *chatStore) pendingCallEvictions(ctx context.Context, where string, args
 
 // ClearCallEviction removes a completed eviction. Clearing a room retirement (no PeerID) also
 // clears, in the same transaction, the removal blocks waiting on that room and its record of
-// token holders (call_removal.go): the room is confirmed deleted.
+// token holders (call_removal.go): the room is confirmed deleted. A retirement queued again
+// meanwhile, for a room opened in a later generation than e's, stays with all of these.
 func (c *chatStore) ClearCallEviction(ctx context.Context, e CallEviction) error {
 	tenantID := normalizeTenant(e.TenantID)
 	if e.PeerID != "" {
-		q := `DELETE FROM pending_call_evictions WHERE tenant_id=? AND livekit_room=? AND peer_id=?`
-		if _, err := c.store.db.ExecContext(ctx, c.store.rebind(q), tenantID, e.LiveKitRoom, e.PeerID); err != nil {
+		q := `DELETE FROM pending_call_evictions WHERE tenant_id=? AND livekit_room=? AND peer_id=? AND sfu_generation<=?`
+		if _, err := c.store.db.ExecContext(ctx, c.store.rebind(q), tenantID, e.LiveKitRoom, e.PeerID, e.Generation); err != nil {
 			return err
 		}
 		return c.ClearPendingBlobDeletes(ctx, nil)
@@ -408,7 +445,14 @@ func (c *chatStore) ClearCallEviction(ctx context.Context, e CallEviction) error
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, c.store.rebind(`DELETE FROM pending_call_evictions WHERE tenant_id=? AND livekit_room=? AND (peer_id='' OR `+callRemovalMarkerSQL+`)`), tenantID, e.LiveKitRoom); err != nil {
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`DELETE FROM pending_call_evictions WHERE tenant_id=? AND livekit_room=? AND peer_id='' AND sfu_generation<=?`), tenantID, e.LiveKitRoom, e.Generation); err != nil {
+		return err
+	}
+	var later bool
+	if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT EXISTS(SELECT 1 FROM pending_call_evictions WHERE tenant_id=? AND livekit_room=? AND peer_id='')`), tenantID, e.LiveKitRoom).Scan(&later); err != nil || later {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`DELETE FROM pending_call_evictions WHERE tenant_id=? AND livekit_room=? AND `+callRemovalMarkerSQL), tenantID, e.LiveKitRoom); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, c.store.rebind(`DELETE FROM call_issued_rooms WHERE tenant_id=? AND livekit_room=?`), tenantID, e.LiveKitRoom); err != nil {
@@ -454,6 +498,9 @@ func (c *chatStore) withCallLease(ctx context.Context, cs *CallSession, write fu
 		return err
 	}
 	defer tx.Rollback()
+	if err := c.shareCallServerTx(ctx, tx, cs); err != nil {
+		return err
+	}
 	if err := c.lockAttachmentQuotaTx(ctx, tx, cs.TenantID); err != nil {
 		return err
 	}
@@ -461,6 +508,9 @@ func (c *chatStore) withCallLease(ctx context.Context, cs *CallSession, write fu
 		return err
 	}
 	if err := c.callLeaseTx(ctx, tx, cs); err != nil {
+		return err
+	}
+	if err := c.callServerOpenTx(ctx, tx, cs); err != nil {
 		return err
 	}
 	if err := write(tx); err != nil {

@@ -143,6 +143,12 @@ func TestCallPurgeRetriesSFURoomAfterRowsDisappear(t *testing.T) {
 	if _, err := st.Chat().ApplyTenantLifecycle(ctx, replicaOrgA, store.TenantStatusDeleted, 2); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := st.Chat().StartTenantPurge(ctx, replicaOrgA, time.Now()); err != nil { // its first purge run
+		t.Fatal(err)
+	}
+	if err := st.Chat().CompleteTenantRevocation(ctx, replicaOrgA, true); err != nil { // its sessions have ended
+		t.Fatal(err)
+	}
 	api.SetPurgeSettleForTest(srv, time.Nanosecond)
 	if err := srv.PurgeDeletedOrgs(ctx, func() bool { return true }); err == nil {
 		t.Fatal("failed SFU purge acknowledged")

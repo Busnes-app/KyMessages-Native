@@ -3,6 +3,7 @@ package chat
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 )
 
 // ErrUnavailable from a session check means the session cannot be served right now but is not
@@ -10,10 +11,14 @@ import (
 // sweep closes the socket with EventUnavailable, never EventAuthRevoked.
 var ErrUnavailable = errors.New("chat: service temporarily unavailable")
 
-// ErrSessionExpired from a session check means the session has ended, but nobody revoked it. An
-// app's socket is then closed without EventAuthRevoked, on which apps delete their local data:
-// the refused reconnect tells it 401 session_expired. A browser is told as before.
+// ErrSessionExpired from a session check means the session has ended, but nobody revoked it. The
+// socket is then closed without EventAuthRevoked, on which clients delete their local data: the
+// refused reconnect tells an app 401 session_expired, and a browser asks /api/auth/me.
 var ErrSessionExpired = errors.New("chat: session expired")
+
+// ErrSessionEnded is ErrSessionExpired when something ended the session (a new password, for example).
+// Apps still only sign in again; a browser gets EventAuthRevoked.
+var ErrSessionEnded = fmt.Errorf("%w by an event", ErrSessionExpired)
 
 // CloseReasonUnavailable is the close reason sent with StatusTryAgainLater, and only then,
 // when the session cannot be served for now but is not revoked. Clients read only this
@@ -43,6 +48,9 @@ const (
 	// EventUserPaused travels only on the bus: every pod closes that user's sockets as unavailable
 	// and ends their calls. Their sessions stay.
 	EventUserPaused = "user.paused"
+	// EventUserCheck travels only on the bus: every pod checks that user's sockets now instead of at
+	// the next sweep, and closes those whose session is gone.
+	EventUserCheck = "user.check"
 	// EventTenantRevoked travels only on the bus: every pod drops that tenant's guests.
 	EventTenantRevoked = "tenant.revoked"
 	// EventCallNoAnswer travels only on the bus: the room's call owner re-sends call.state.
@@ -64,6 +72,8 @@ const (
 	ClientFrameCallMedia     = "call.media"
 	ClientFrameCallMigrated  = "call.migrated"
 	ClientFrameCallICEFailed = "call.ice_failed"
+	// ClientFrameCallLinkFailed says that the direct link to ToPeerID never worked: only counted.
+	ClientFrameCallLinkFailed = "call.link_failed"
 )
 
 // Event is the single envelope used on both the internal event bus (in-memory or
@@ -159,7 +169,7 @@ type CallSignalPayload struct {
 	RoomID     string          `json:"room_id"`
 	FromPeerID string          `json:"from_peer_id"`
 	ToPeerID   string          `json:"to_peer_id"`
-	Kind       string          `json:"kind"` // "offer", "answer", "ice", "e2ee_key"
+	Kind       string          `json:"kind"` // callSignalKinds
 	Data       json.RawMessage `json:"data"`
 }
 

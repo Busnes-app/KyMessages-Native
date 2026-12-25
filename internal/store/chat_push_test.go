@@ -286,7 +286,7 @@ func TestListRoomPushTargetsFiltersTenantBotsAndInactiveUsers(t *testing.T) {
 	if err := st.Agents().CreateAgent(ctx, &store.Agent{
 		ID: "agt_lpt", UserID: agentLinked.ID, Username: agentLinked.Username,
 		OwnerUserID: sender.ID, TokenHash: "hash-lpt-agent", TokenState: store.AgentTokenActive,
-		CreatedBy: sender.ID, CreatedAt: time.Now(),
+		CreatedBy: "admin", CreatedAt: time.Now(),
 	}); err != nil {
 		t.Fatal(err)
 	}

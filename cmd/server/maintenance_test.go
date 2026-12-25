@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -45,7 +46,7 @@ func TestMaintenanceLoopClosesDoneOnCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	done := make(chan struct{})
-	go maintenanceLoop(ctx, nil, everyReplica, false, nil, done)
+	go maintenanceLoop(ctx, nil, everyReplica, false, 0, nil, done)
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
@@ -203,4 +204,96 @@ func TestIndexLoopRetriesUntilBuilt(t *testing.T) {
 			t.Fatal("the loop outlived the server")
 		}
 	})
+}
+
+func TestAuditSweep(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, config.DatabaseConfig{Driver: "sqlite", DSN: filepath.Join(t.TempDir(), "t.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	now := time.Now().UTC()
+	add := func(n int) {
+		t.Helper()
+		for range n {
+			if err := st.Audit().LogAudit(ctx, &store.AuditRecord{Action: "test.old", CreatedAt: now.AddDate(0, 0, -31)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	left := func(want int, when string) {
+		t.Helper()
+		if _, n, err := st.Audit().ListAuditRecords(ctx, 0, 1, "test.old"); err != nil || n != want {
+			t.Fatalf("%s: %d rows are left: %v, want %d", when, n, err, want)
+		}
+	}
+	add(store.AuditPruneBatch + 1)
+	for _, days := range []int{0, 32} {
+		(&auditSweep{days: days}).run(ctx, st, now)
+		left(store.AuditPruneBatch+1, fmt.Sprint(days, " days"))
+	}
+	a := auditSweep{days: 30}
+	a.run(ctx, st, now)
+	left(1, "first run")
+	a.run(ctx, st, now.Add(time.Minute))
+	left(0, "a minute after a full batch")
+	add(1)
+	a.run(ctx, st, now.Add(time.Hour))
+	left(1, "within an hour of a batch that was not full")
+	a.run(ctx, st, now.Add(time.Hour+time.Minute))
+	left(0, "an hour after it")
+}
+
+func TestSessionSweep(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, config.DatabaseConfig{Driver: "sqlite", DSN: filepath.Join(t.TempDir(), "t.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.Users().CreateUser(ctx, &store.User{ID: "usr_a", Username: "a", PasswordHash: "h", Role: "user", Status: "active", SSOProvider: "local"}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	add := func(hash string, ttl time.Duration) {
+		t.Helper()
+		if err := st.Sessions().CreateSession(ctx, &store.Session{TokenHash: hash, UserID: "usr_a", CreatedAt: now, ExpiresAt: now.Add(ttl)}, "h"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("live", time.Hour)
+	for i := range store.ExpiredSessionBatch + 1 {
+		add(fmt.Sprint("old-", i), -time.Second)
+	}
+	// SessionEndReason knows a session only once it was taken away.
+	swept := func() (n int) {
+		t.Helper()
+		for i := range store.ExpiredSessionBatch + 1 {
+			reason, err := st.Sessions().SessionEndReason(ctx, fmt.Sprint("old-", i))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if reason == store.SessionRanOut {
+				n++
+			}
+		}
+		return n
+	}
+	var s sessionSweep
+	for i, step := range []struct {
+		at   time.Duration
+		want int
+	}{{0, store.ExpiredSessionBatch}, {time.Minute, store.ExpiredSessionBatch + 1}, {2 * time.Minute, store.ExpiredSessionBatch + 1}} {
+		s.run(ctx, st, now.Add(step.at))
+		if n := swept(); n != step.want {
+			t.Fatalf("run %d: %d of the expired sessions are gone, want %d", i, n, step.want)
+		}
+	}
+	if s.next != now.Add(2*time.Minute+time.Hour) {
+		t.Errorf("next run = %v", s.next)
+	}
+	if _, err := st.Sessions().GetSession(ctx, "live"); err != nil {
+		t.Errorf("the live session: %v", err)
+	}
 }

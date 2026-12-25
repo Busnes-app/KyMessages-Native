@@ -130,7 +130,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Issue active session
-	_, _, err = s.sessions.IssueSession(r.Context(), w, r, user)
+	sess, _, err := s.sessions.IssueSession(r.Context(), w, r, user)
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, "Failed to issue session")
 		return
@@ -142,10 +142,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Resource: "session",
 	})
 
-	s.writeJSON(w, http.StatusOK, map[string]any{
-		"authenticated": true,
-		"user":          user,
-	})
+	s.writeJSON(w, http.StatusOK, signedIn(user, sess))
 }
 
 func (s *Server) handleMFATOTP(w http.ResponseWriter, r *http.Request) {
@@ -204,7 +201,7 @@ func (s *Server) handleMFATOTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, _, err = s.sessions.IssueSession(r.Context(), w, r, user)
+	sess, _, err := s.sessions.IssueSession(r.Context(), w, r, user)
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, "Failed to issue session")
 		return
@@ -216,10 +213,7 @@ func (s *Server) handleMFATOTP(w http.ResponseWriter, r *http.Request) {
 		Resource: "session",
 	})
 
-	s.writeJSON(w, http.StatusOK, map[string]any{
-		"authenticated": true,
-		"user":          user,
-	})
+	s.writeJSON(w, http.StatusOK, signedIn(user, sess))
 }
 
 func (s *Server) handleMFARecovery(w http.ResponseWriter, r *http.Request) {
@@ -273,7 +267,7 @@ func (s *Server) handleMFARecovery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, _, err = s.sessions.IssueSession(r.Context(), w, r, user)
+	sess, _, err := s.sessions.IssueSession(r.Context(), w, r, user)
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, "Failed to issue session")
 		return
@@ -285,10 +279,7 @@ func (s *Server) handleMFARecovery(w http.ResponseWriter, r *http.Request) {
 		Resource: "session",
 	})
 
-	s.writeJSON(w, http.StatusOK, map[string]any{
-		"authenticated": true,
-		"user":          user,
-	})
+	s.writeJSON(w, http.StatusOK, signedIn(user, sess))
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -302,9 +293,9 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		s.writeUnavailable(w, err)
 		return
 	}
-	// A session the store could not delete stays valid: 503, cookies kept, so the browser says
+	// A session the store could not delete stays valid: 503, so the browser says
 	// the sign-out is not done and a retry really ends it.
-	if err := s.sessions.RevokeSession(r.Context(), w, r); err != nil {
+	if err := s.sessions.RevokeSession(r.Context(), r); err != nil {
 		s.writeUnavailable(w, err)
 		return
 	}
@@ -324,6 +315,39 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		_ = s.chatHub.RevokeSession(r.Context(), sess.UserID, sess.TokenHash)
 	}
 	s.writeJSON(w, http.StatusOK, map[string]bool{"logged_out": true})
+}
+
+// meSignedOutLimit bounds what one address may ask about sessions that ended, a minute. A whole
+// office can share an address; a browser over the limit asks again (429).
+const meSignedOutLimit = 600
+
+// signedIn is what a browser learns with a valid session. sign_in is the same for every page load of
+// one sign-in, and prior_ended says that something had ended the session the browser held before: the
+// page then deletes what it stored under another sign-in before it opens (web/src/localData.ts).
+func signedIn(user *store.User, sess *store.Session) map[string]any {
+	out := map[string]any{"authenticated": true, "user": user}
+	if sess != nil && sess.SignIn != "" {
+		out["sign_in"] = sess.SignIn
+		if sess.PriorEnded {
+			out["prior_ended"] = true
+		}
+	}
+	return out
+}
+
+// POST /api/auth/data-deleted: the browser deleted what it had stored before this sign-in, so no page
+// load of it does so again (prior_ended).
+func (s *Server) handleDataDeleted(w http.ResponseWriter, r *http.Request) {
+	_, sess, err := s.sessions.AuthenticateRequest(r)
+	if err != nil {
+		s.writeAuthError(w, err)
+		return
+	}
+	if err := s.store.Sessions().ClearPriorEnded(r.Context(), sess.TokenHash); err != nil {
+		s.writeUnavailable(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
@@ -346,16 +370,27 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 			s.writeAuthError(w, err)
 			return
 		}
-		s.writeJSON(w, http.StatusOK, map[string]bool{"authenticated": false})
+		if !s.allowClientAttempt("me-signed-out", r, meSignedOutLimit, time.Minute) {
+			w.Header().Set("Retry-After", "10")
+			s.writeError(w, http.StatusTooManyRequests, "Too many requests")
+			return
+		}
+		out := map[string]any{"authenticated": false}
+		reason, rerr := s.sessions.EndReason(r, err)
+		if rerr != nil {
+			s.writeUnavailable(w, rerr)
+			return
+		}
+		if reason != "" {
+			out["reason"] = reason
+		}
+		s.writeJSON(w, http.StatusOK, out)
 		return
 	}
 
 	// A browser that lost its CSRF cookie gets a new one here, so a sign-out it retries works.
 	s.sessions.EnsureCSRFCookie(w, r, sess)
-	out := map[string]any{
-		"authenticated": true,
-		"user":          user,
-	}
+	out := signedIn(user, sess)
 	// Hosted only, so a single-tenant answer is unchanged: what the sign-in said about the
 	// keyring handoff ("expected" or "declined"), absent when it carried no key.
 	if s.config.Tenancy.IsMultiTenant() && sess != nil && sess.KeyringState != keyringNone {

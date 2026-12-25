@@ -118,8 +118,11 @@ test('production CSP, worker, themes, keyboard, dialog and responsive shell', as
     expect(body).not.toContain(txtName);
     expect(body).not.toContain(txtBody);
   }
-  // The message is sealed (and its room key shared) before it is posted: wait for the post.
-  const posted = page.waitForResponse((r) => /\/api\/v1\/rooms\/[^/]+\/messages$/.test(new URL(r.url()).pathname) && r.request().method() === 'POST');
+  // The message is sealed (and its room key shared) before it is posted: wait for the post. The
+  // specs share one account: with its key requests for this minute used up, the page sends the
+  // message by itself once the minute is over.
+  test.info().setTimeout(test.info().timeout + 60_000);
+  const posted = page.waitForResponse((r) => /\/api\/v1\/rooms\/[^/]+\/messages$/.test(new URL(r.url()).pathname) && r.request().method() === 'POST', { timeout: 75_000 });
   await sendBtn.click();
   const postedResp = await posted;
   expect(postedResp.status()).toBe(201);

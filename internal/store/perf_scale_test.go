@@ -1014,7 +1014,7 @@ func TestResolveDMRoomPeerNamesExcludesDepartedPeer(t *testing.T) {
 		OwnerUserID: "u_dm_bob",
 		TokenHash:   "hash_dm_bot",
 		TokenState:  store.AgentTokenActive,
-		CreatedBy:   "u_dm_bob",
+		CreatedBy:   "admin",
 	}); err != nil {
 		t.Fatalf("CreateAgent: %v", err)
 	}

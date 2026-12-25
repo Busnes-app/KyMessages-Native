@@ -89,6 +89,22 @@ it('shows the outside-meeting-guest switch off by default and saves toggles', as
   expect(JSON.parse(String(putCall?.[1]?.body))).toMatchObject({ allow_meeting_guests: true });
 });
 
+it('says that guests cannot join a call while they need a call server and there is none', async () => {
+  const warning = () => screen.queryByText(/Guests can't join any call while this is on/);
+  renderWith('sqlite');
+  const guests = await screen.findByLabelText('Let people outside the organisation join meetings');
+  expect(warning()).toBeNull(); // no guests, nothing to warn about
+  fireEvent.click(guests);
+  expect(warning()).toBeTruthy();
+  fireEvent.click(screen.getByLabelText(/^Force LiveKit SFU/));
+  expect(warning()).toBeNull();
+  cleanup();
+
+  renderWith('sqlite', { policy: { allow_meeting_guests: true }, rtc: { sfu_available: true, livekit_url: '', stun_urls: [] } });
+  await screen.findByLabelText('Let people outside the organisation join meetings');
+  expect(warning()).toBeNull();
+});
+
 it('shows an organisation selector in hosted mode and scopes saves to the chosen org', async () => {
   const orgA = '00000000-0000-4000-8000-00000000000a';
   const orgB = '00000000-0000-4000-8000-00000000000b';

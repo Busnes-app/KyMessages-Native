@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { App } from './App';
 import { closeShownNotifications } from './chat/push';
-import { clearKeyring } from './chat/keyring';
+import { closeKeyring, forgetKey } from './chat/keyring';
 
 vi.mock('./chat/e2ee', async () => ({
   ...await import('./chat/e2eeFake'),
@@ -14,7 +14,7 @@ vi.mock('./chat/push', async (importOriginal) => ({
 }));
 vi.mock('./chat/keyring', async (original) => {
   const real = await original<typeof import('./chat/keyring')>();
-  return { ...real, clearKeyring: vi.fn(real.clearKeyring) };
+  return { ...real, closeKeyring: vi.fn(real.closeKeyring), forgetKey: vi.fn(real.forgetKey) };
 });
 
 class FakeWebSocket {
@@ -72,7 +72,8 @@ afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.resto
 it('hides every signed-in view and open dialog on an unavailable close, keeps drafts, and comes back on reconnect', async () => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
   vi.spyOn(Math, 'random').mockReturnValue(0); // the shortest reconnect delay
-  vi.mocked(clearKeyring).mockClear();
+  vi.mocked(closeKeyring).mockClear();
+  vi.mocked(forgetKey).mockClear();
   render(<App />);
   expect(await screen.findByText('Room content')).toBeTruthy();
   await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
@@ -117,7 +118,8 @@ it('hides every signed-in view and open dialog on an unavailable close, keeps dr
   expect(views.contains(screen.getByRole('dialog'))).toBe(true);
   expect((screen.getByLabelText('Search messages', { selector: 'input' }) as HTMLInputElement).value).toBe('half-typed query');
   expect((screen.getByLabelText('Message input') as HTMLTextAreaElement).value).toBe('half-written reply');
-  expect(clearKeyring).not.toHaveBeenCalled();
+  expect(closeKeyring).not.toHaveBeenCalled();
+  expect(forgetKey).not.toHaveBeenCalled();
   expect(calls).not.toContain('/api/auth/logout');
 });
 
@@ -126,7 +128,8 @@ it('hides every signed-in view and open dialog on an unavailable close, keeps dr
 it('says that the organization is not active over the hidden views, and comes back', async () => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
   vi.spyOn(Math, 'random').mockReturnValue(0);
-  vi.mocked(clearKeyring).mockClear();
+  vi.mocked(closeKeyring).mockClear();
+  vi.mocked(forgetKey).mockClear();
   render(<App />);
   expect(await screen.findByText('Room content')).toBeTruthy();
   await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
@@ -148,6 +151,7 @@ it('says that the organization is not active over the hidden views, and comes ba
   await waitFor(() => expect(screen.queryByText(/isn’t active/)).toBeNull());
   expect(views.style.display).toBe('contents');
   expect((screen.getByLabelText('Message input') as HTMLTextAreaElement).value).toBe('half-written reply');
-  expect(clearKeyring).not.toHaveBeenCalled();
+  expect(closeKeyring).not.toHaveBeenCalled();
+  expect(forgetKey).not.toHaveBeenCalled();
   expect(calls).not.toContain('/api/auth/logout');
 });

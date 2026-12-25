@@ -3,6 +3,7 @@
 // has "arrived". Use with vi.mock('../chat/e2ee', () => import('../chat/e2eeFake')).
 import { expectOriginal, messageFiles, needsOriginal, type OpenedEnvelope } from '../crypto/attachments';
 import { NoRecipient, type RoomInner } from '../crypto/engine';
+import { Transient } from '../crypto/records';
 import { AddedSince, type UnsentMessage } from '../crypto/unsent';
 import type { ChatMessage } from './types';
 
@@ -66,12 +67,17 @@ export function resetFakeE2EE(): void {
   fakeUnsent.lists = 0;
   fakeUnsent.failReads = 0;
   fakeUnsent.sealing = undefined;
+  fakeUnsent.busy = 0;
   fakeUnsent.members = ['u_alice'];
+  signedOut = false;
 }
 
 // The device starts unless a test says it failed; a later retry can bring it up (setFakeStarted).
 let started = true;
+let signedOut = false;
+export class SignedOut extends Error {}
 export const startE2EE = async () => {
+  if (signedOut) throw new SignedOut('You are signed out');
   if (!started) throw new Error('The post-quantum module did not load');
   return {};
 };
@@ -84,6 +90,11 @@ export function setFakeStarted(v: boolean): void {
     for (const fn of listeners) fn();
   }
 }
+/** The session ended before the page's device started. */
+export function setFakeSignedOut(): void {
+  signedOut = true;
+  started = false;
+}
 export const receiveRoomKeys = () => undefined;
 export const roomMemberLeft = () => undefined;
 export const retireDevice = () => ({
@@ -92,6 +103,8 @@ export const retireDevice = () => ({
 });
 export const abandonDevice = async () => undefined;
 export const forgetCryptoStore = async () => undefined;
+export const forgetOtherCryptoStores = async () => false;
+export const closeDevice = () => undefined;
 export const replaceDevice = async () => undefined;
 
 export function onRoomKeys(fn: () => void): () => void {
@@ -103,6 +116,10 @@ export async function sealRoomMessage(roomId: string, inner: Omit<RoomInner, 'ro
   // As the engine: a device that is not verified does not send.
   if (fakeIdentity.state !== 'verified') throw new Error('Set up encryption or verify this device to send encrypted messages.');
   if (fakeUnsent.sealing) await fakeUnsent.sealing;
+  if (fakeUnsent.busy > 0) {
+    fakeUnsent.busy--;
+    throw new Transient('Too many chat actions; try again shortly');
+  }
   const added = unsent?.members && fakeUnsent.members.find((id) => !unsent.members!.includes(id));
   if (added) throw new AddedSince(added);
   if (unsent && fakeUnsent.noRecipient) throw new NoRecipient(...fakeUnsent.noRecipient);
@@ -143,11 +160,12 @@ function openNow(m: ChatMessage): ChatMessage {
 }
 
 // Survives an unmount, as the browser's store survives a reload. fakeUnsent.full refuses new ones, delay (ms) holds the
-// list back, lists counts its reads, failReads fails the next ones, sealing holds a seal back, members are the room's and
+// list back, lists counts its reads, failReads fails the next ones, sealing holds a seal back,
+// busy fails that many seals as a 429 from the key server does, session changes at a sign-out, members are the room's and
 // noRecipient says why none of the others gets the key.
 export const fakeUnsent = {
   kept: new Map<string, UnsentMessage>(), full: false, changed: [] as string[], delay: 0, lists: 0, failReads: 0,
-  sealing: undefined as Promise<void> | undefined, members: ['u_alice'], noRecipient: undefined as ConstructorParameters<typeof NoRecipient> | undefined,
+  sealing: undefined as Promise<void> | undefined, members: ['u_alice'], busy: 0, session: 1, noRecipient: undefined as ConstructorParameters<typeof NoRecipient> | undefined,
 };
 const readable = () => {
   if (fakeUnsent.failReads > 0) {
@@ -159,6 +177,10 @@ export const saveUnsent = async (m: UnsentMessage) => {
   if (fakeUnsent.full) throw new Error('Too many unsent messages');
   fakeUnsent.kept.set(m.key, m);
 };
+export const recordMembers = async (m: UnsentMessage, members: string[]) => {
+  const old = fakeUnsent.kept.get(m.key);
+  if (old) fakeUnsent.kept.set(m.key, { ...old, members });
+};
 export const refuseUnsent = async (key: string, error: string) => {
   const m = fakeUnsent.kept.get(key);
   if (m) fakeUnsent.kept.set(key, { ...m, error });
@@ -167,6 +189,7 @@ export const dropUnsent = async (key: string) => {
   await new Promise((r) => setTimeout(r, 5)); // a write takes a moment
   fakeUnsent.kept.delete(key);
 };
+export const deviceSession = () => fakeUnsent.session;
 export const readUnsent = async (key: string) => {
   readable();
   return fakeUnsent.kept.get(key);
@@ -200,7 +223,7 @@ export function openMessages(list: ChatMessage[]): Promise<ChatMessage[]> {
 }
 
 // Identity (E3): page tests see a verified device with no identity changes unless they say so.
-type FakeIdentity = { state: 'none'; quarantined: boolean } | { state: 'unverified'; fingerprint: string; quarantined: boolean } |
+type FakeIdentity = { state: 'none'; quarantined: boolean; putBack?: true } | { state: 'unverified'; fingerprint: string; quarantined: boolean; putBack?: true } |
   { state: 'verified' | 'unchecked' | 'unlisted' | 'rollback' | 'fork'; fingerprint: string; restoring: boolean; backupFull: boolean };
 let fakeIdentity: FakeIdentity = { state: 'verified', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false };
 let fakeChanges: { user_id: string; fingerprint: string; previous: string }[] = [];
@@ -224,6 +247,7 @@ export async function acceptIdentity(userId: string, previous: string, fingerpri
 }
 export const prepareIdentity = async () => ({ recoveryKey: 'ABCD '.repeat(14).trim(), commit: async () => setFakeIdentity({ state: 'verified', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false }) });
 export const restoreIdentity = async () => 0;
+export const putBackIdentity = async () => setFakeIdentity({ state: 'verified', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false });
 export const createKeyringIdentity = async (_secrets?: unknown) => setFakeIdentity({ state: 'verified', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false });
 export const restoreKeyringIdentity = async (_secrets?: unknown) => 0;
 export const checkRoomIdentities = () => undefined;

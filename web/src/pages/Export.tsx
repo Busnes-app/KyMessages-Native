@@ -114,9 +114,13 @@ export const ExportPanel: React.FC<{ user: SessionUser; appName: string }> = ({ 
     setNotYet('');
     try {
       const res = await fetch('/api/auth/me', { signal: run.current?.signal });
-      const me = await res.json() as { authenticated?: boolean; user?: { id?: string } };
-      if (me.authenticated && me.user?.id === user.id) return resume(true);
-      setNotYet(me.authenticated ? 'You signed in with another account. Sign in with the account this export belongs to.' : 'You are not signed in yet.');
+      const me = await res.json() as { authenticated?: boolean; user?: { id?: string; org_id?: string } };
+      if (!me.authenticated) return setNotYet('You are not signed in yet.');
+      if (me.user?.id === user.id && me.user?.org_id === user.org_id) return resume(true);
+      // Somebody else has this browser now: nothing that was read stays here.
+      cancel();
+      setParts([]);
+      setError('Another account is signed in now, so the export was ended and nothing of it is kept on this page. Reload the page to go on with that account.');
     } catch {
       setNotYet('The server could not be reached. Try again.');
     }

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { GuestMeeting } from './GuestMeeting';
-import { HybridCallController } from '../rtc/hybridCall';
+import { ADDRESS_NOTE, CALL_BLOCKED, CALL_LOST, HybridCallController } from '../rtc/hybridCall';
 
 class FakeWebSocket {
   static instances: FakeWebSocket[] = [];
@@ -21,15 +21,17 @@ const joinAnswer = { call_id: 'c1', room_id: 'rm_meet', peer_id: 'p-guest', mode
 let holdJoin = false;
 let answerJoin: ((r: Response) => void) | null = null;
 let leaves = 0;
+let lastLeave: unknown = null;
 
 beforeEach(() => {
   FakeWebSocket.instances = [];
   holdJoin = false;
   answerJoin = null;
   leaves = 0;
+  lastLeave = null;
   vi.stubGlobal('WebSocket', FakeWebSocket);
   Element.prototype.scrollIntoView = () => {}; // jsdom has none
-  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url === '/api/meet/tok_1') {
       return json({ meeting_title: 'Design sync', closed: false, in_window: true, pow_required: false, sfu_available: false,
@@ -40,11 +42,13 @@ beforeEach(() => {
         encoding: 'plain_v1', body: 'Agenda for today', created_at: 1_700_000_000_000, reactions: [] }], has_more: false });
     }
     if (url === '/api/meet/tok_1/call/join') {
+      expect(JSON.parse(String(init?.body))).toMatchObject({ direct_rules: 1 });
       if (!holdJoin) return json(joinAnswer);
       return new Promise<Response>((resolve) => { answerJoin = resolve; });
     }
     if (url === '/api/meet/tok_1/call/leave') {
       leaves++;
+      lastLeave = JSON.parse(String(init?.body));
       return json({ code: 'tenancy_stale' }, 503);
     }
     return json({ error: 'not found' }, 404);
@@ -84,20 +88,29 @@ it.each([
   expect(dispose).toHaveBeenCalledTimes(1);
 });
 
-it('says that a guest call was lost and joins it again on request', async () => {
-  let ctrl: { opts: { onLost(video: boolean): void } } | undefined;
+it('says above the join buttons that a direct call shows the address', async () => {
+  vi.spyOn(HybridCallController.prototype, 'start').mockResolvedValue(undefined);
+  await openMeeting();
+  const note = screen.getByText(ADDRESS_NOTE.guest);
+  const join = screen.getByRole('button', { name: 'Join Audio' });
+  expect(note.compareDocumentPosition(join) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+});
+
+it.each([CALL_LOST, CALL_BLOCKED])('says that a guest call was lost and joins it again on request: %s', async (why) => {
+  let ctrl: { opts: { onLost(video: boolean, why: string): void } } | undefined;
   const start = vi.spyOn(HybridCallController.prototype, 'start').mockImplementation(async function (this: unknown) { ctrl = this as typeof ctrl; });
   await openMeeting();
   fireEvent.click(screen.getByRole('button', { name: 'Join Audio' }));
   await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
-  act(() => ctrl!.opts.onLost(true));
-  expect(await screen.findByText(/connection to the call was lost/)).toBeTruthy();
+  act(() => ctrl!.opts.onLost(true, why));
+  expect(await screen.findByText(why)).toBeTruthy();
   const again = screen.getByRole('button', { name: 'Join again' });
   await waitFor(() => expect(again).toHaveProperty('disabled', false));
   fireEvent.click(again);
   await waitFor(() => expect(start).toHaveBeenCalledTimes(2));
   expect(start.mock.lastCall![1]).toMatchObject({ video: true });
-  expect(screen.queryByText(/connection to the call was lost/)).toBeNull();
+  expect(screen.queryByText(why)).toBeNull();
+  expect(lastLeave).toEqual({ lost: true }); // a full call keeps the place
 });
 
 // Unavailable is no end: the meeting is hidden, not cleared, and comes back as it was, with the

@@ -1,13 +1,15 @@
 import 'fake-indexeddb/auto';
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi, type MockInstance } from 'vitest';
-import { abandonDevice, acceptIdentity, changedMembers, checkRoomIdentities, encryptionReadyFor, encryptionRetry, identityStatus, KEY_SILENCE_MS, listUnsent, onIdentityChanged, StaleStatus, ownBots, ownDeviceVerified, prepareIdentity, restoreIdentity, forgetCryptoStore, keyGeneration, keysArrivedFor, NOT_YET, onRoomKeys, openMessage, receiveRoomKeys, replaceDevice, RETIRE_MS, retireDevice, retryable, retryEncryptionNow, saveUnsent, sealRoomMessage, SIGN_OUT_CHECK_MS, signOutLosesKeys, startE2EE, UNAVAILABLE } from './e2ee';
+import { abandonDevice, acceptIdentity, changedMembers, checkRoomIdentities, closeDevice, encryptionReadyFor, encryptionRetry, identityStatus, KEY_SILENCE_MS, listUnsent, onIdentityChanged, StaleStatus, ownBots, ownDeviceVerified, prepareIdentity, restoreIdentity, forgetCryptoStore, keyGeneration, keysArrivedFor, NOT_YET, onRoomKeys, openMessage, receiveRoomKeys, replaceDevice, RETIRE_MS, retireDevice, retryable, retryEncryptionNow, saveUnsent, sealRoomMessage, SIGN_OUT_CHECK_MS, signOutLosesKeys, startE2EE, UNAVAILABLE, SignedOut } from './e2ee';
 import { onReauthRequired } from '../api';
 import { CryptoEngine, EARLY, NotVerified, type Opened, type RoomInner, type SealedMessage } from '../crypto/engine';
 import { FakeKeyServer, TENANT } from '../crypto/fakeKeyServer';
 import { pqc } from '../pqc/index';
 import { isTransient, OLDER, REPLAY } from '../crypto/records';
+import { sendMessage } from './client';
 import { httpFake, type Block } from './httpFake';
+import { SEAL_WAIT_MS } from './unsentSends';
 import { openCryptoStore } from '../crypto/store';
 import { parseMessage } from './types';
 
@@ -76,6 +78,65 @@ describe('messages kept until the server confirms them', () => {
     await forgetCryptoStore();
     await startE2EE('u_alice');
     expect(await listUnsent()).toEqual([]);
+  });
+});
+
+it('goes on with the same device after a session that only ran out', async () => {
+  const server = new FakeKeyServer();
+  vi.stubGlobal('fetch', vi.fn(httpFake(server, 'u_alice')));
+  const { deviceId } = await startE2EE('u_alice');
+  closeDevice();
+  expect(encryptionReadyFor('u_alice')).toBe(false);
+  expect((await startE2EE('u_alice')).deviceId).toBe(deviceId);
+  expect(pendingRetirements()).toEqual([]);
+});
+
+describe('a tab that starts its device late', () => {
+  const stores = async () => (await indexedDB.databases()).map((d) => d.name);
+
+  it('makes none, and leaves no store, once the session has ended', async () => {
+    const server = new FakeKeyServer();
+    vi.stubGlobal('fetch', vi.fn(httpFake(server, 'u_alice', { fn: (_method, path) => (path === '/api/auth/me' ? json({ authenticated: false }) : undefined) })));
+    await expect(startE2EE('u_alice')).rejects.toThrow(SignedOut);
+    expect(await stores()).not.toContain('kymessages-crypto-u_alice');
+    expect(server.devices.get('u_alice')).toBeUndefined();
+    expect(encryptionRetry().pending).toBe(false);
+  });
+
+  it('leaves alone what the store already held', async () => {
+    const store = await openCryptoStore('u_alice');
+    await store.write([['kept', 1]]);
+    store.close();
+    vi.stubGlobal('fetch', vi.fn(httpFake(new FakeKeyServer(), 'u_alice', { fn: (_method, path) => (path === '/api/auth/me' ? json({ authenticated: false }) : undefined) })));
+    await expect(startE2EE('u_alice')).rejects.toThrow(SignedOut);
+    const after = await openCryptoStore('u_alice');
+    expect(await after.get('kept')).toBe(1);
+    expect(await after.get('device')).toBeUndefined();
+    after.close();
+  });
+
+  it('makes none while it cannot find out, and starts once it can', async () => {
+    const server = new FakeKeyServer();
+    let away = true;
+    vi.stubGlobal('fetch', vi.fn(httpFake(server, 'u_alice', { fn: (_method, path) => (path === '/api/auth/me' && away ? json({ error: 'Unavailable' }, 503) : undefined) })));
+    await expect(startE2EE('u_alice')).rejects.toThrow('Unavailable');
+    const store = await openCryptoStore('u_alice');
+    expect(await store.list('')).toEqual([]);
+    store.close();
+    expect(encryptionRetry().pending).toBe(true);
+    away = false;
+    await startE2EE('u_alice');
+    expect(server.devices.get('u_alice')?.size).toBe(1);
+  });
+
+  it('is not asked about a device this browser already has', async () => {
+    const server = new FakeKeyServer();
+    const asked = vi.fn();
+    vi.stubGlobal('fetch', vi.fn(httpFake(server, 'u_alice', { fn: (_method, path) => { if (path === '/api/auth/me') asked(); return undefined; } })));
+    const first = await CryptoEngine.open('u_alice', server.as('u_alice'), await openCryptoStore('u_alice'));
+    first.close();
+    expect((await startE2EE('u_alice')).deviceId).toBe(first.deviceId);
+    expect(asked).not.toHaveBeenCalled();
   });
 });
 
@@ -183,6 +244,7 @@ describe('the signed-in device', () => {
       }
       if (url.startsWith('/api/v1/to-device')) return json({ messages: [] });
       if (url === '/api/v1/keys/master') return json({ tenant_id: 'default', master: null });
+      if (url === '/api/auth/me') return json({ authenticated: true });
       return json({ error: `unexpected ${url}` }, 404);
     }));
     const old = await startE2EE('u_alice');
@@ -208,6 +270,7 @@ describe('the signed-in device', () => {
       }
       if (url.startsWith('/api/v1/to-device')) return json({ messages: [] });
       if (url === '/api/v1/keys/master') return json({ tenant_id: 'default', master: null });
+      if (url === '/api/auth/me') return json({ authenticated: true });
       return json({ error: `unexpected ${url}` }, 404);
     }));
     const bob = await startE2EE('u_bob'); // Bob used this shared browser
@@ -230,6 +293,7 @@ describe('the signed-in device', () => {
       }
       if (url.startsWith('/api/v1/to-device')) return json({ messages: [] });
       if (url === '/api/v1/keys/master') return json({ tenant_id: 'default', master: null });
+      if (url === '/api/auth/me') return json({ authenticated: true });
       return json({ error: `unexpected ${url}` }, 404);
     }));
     await startE2EE('u_alice');
@@ -299,12 +363,13 @@ describe('the signed-in device', () => {
         });
       }
       if (url.startsWith('/api/v1/to-device')) return Promise.resolve(json({ messages: [] }));
+      if (url === '/api/auth/me') return Promise.resolve(json({ authenticated: true }));
       return Promise.resolve(json({ error: `unexpected ${url}` }, 404));
     }));
     const stores = async () => (await indexedDB.databases()).map((d) => d.name).filter((n) => n?.startsWith('kymessages-crypto-'));
     const starting = startE2EE('u_alice').catch((e: unknown) => e);
     await vi.waitFor(async () => expect(await stores()).toEqual(['kymessages-crypto-u_alice']));
-    await vi.waitFor(() => expect(releaseUpload).not.toBe(undefined));
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith('/api/v1/keys/upload', expect.anything()));
     // The session is revoked while the upload is still pending.
     await abandonDevice();
     expect(await stores()).toEqual([]);
@@ -321,6 +386,7 @@ describe('the signed-in device', () => {
       const url = String(input);
       // The key upload never answers, as on a dead connection.
       if (url === '/api/v1/keys/upload') return new Promise<Response>(() => undefined);
+      if (url === '/api/auth/me') return Promise.resolve(json({ authenticated: true }));
       return Promise.resolve(json({ error: `unexpected ${url}` }, 404));
     }));
     void startE2EE('u_alice').catch(() => undefined);
@@ -406,6 +472,7 @@ describe('the signed-in device', () => {
       }
       if (url.startsWith('/api/v1/to-device')) return json({ messages: [] });
       if (url === '/api/v1/keys/master') return json({ tenant_id: 'default', master: null });
+      if (url === '/api/auth/me') return json({ authenticated: true });
       return json({ error: `unexpected ${url}` }, 404);
     }));
     await startE2EE('u_alice');
@@ -486,6 +553,7 @@ describe('the signed-in device', () => {
       }
       if (url.startsWith('/api/v1/to-device')) return json({ messages: [] });
       if (url === '/api/v1/keys/master') return json({ tenant_id: 'default', master: null });
+      if (url === '/api/auth/me') return json({ authenticated: true });
       return json({ error: `unexpected ${url}` }, 404);
     }));
     const old = await startE2EE('u_alice');
@@ -696,6 +764,7 @@ describe('retirement from the signed device list', () => {
       }
       if (url === '/api/v1/keys/master') return json({ tenant_id: 'default', master: listed ? master() : null });
       if (url.startsWith('/api/v1/to-device')) return json({ messages: [] });
+      if (url === '/api/auth/me') return json({ authenticated: true });
       return json({ error: `unexpected ${url}` }, 404);
     }));
     const e = await startE2EE('u_alice');
@@ -788,6 +857,7 @@ describe('retrying encryption work', () => {
       if (url === '/api/v1/keys/upload') return json({ one_time_key_count: 50 });
       if (url === '/api/v1/keys/master') return json({ tenant_id: 'default', master: null });
       if (url.startsWith('/api/v1/to-device')) return down ? json({ error: 'try later' }, 503) : json({ messages: [] });
+      if (url === '/api/auth/me') return json({ authenticated: true });
       return json({ error: `unexpected ${url}` }, 404);
     }));
     await startE2EE('u_alice');
@@ -841,7 +911,7 @@ describe('Round 4: the retry pipeline over the real key routes', () => {
       backup = 'down';
       await sealRoomMessage('r1', { type: 'text', body: 'backed up later' });
       await vi.waitFor(() => expect(puts).toBe(1));
-      expect(encryptionRetry()).toEqual({ pending: true, exhausted: false });
+      await vi.waitFor(() => expect(encryptionRetry()).toEqual({ pending: true, exhausted: false }), { interval: 1 });
       // Five scheduled retries, each awaiting a drain that fails, then no more by itself.
       // Each retry fires once the previous one finished (real async work) and scheduled it.
       for (let i = 0; i < 5; i++) await until(() => puts === i + 2);
@@ -1185,6 +1255,7 @@ describe('Round 6', () => {
 
   it('keeps a failure reported during a pass even when the pass ends in a verdict', async () => {
     const server = new FakeKeyServer();
+    server.refusesKept = true;
     let mailboxDown = false;
     let holdMaster: { promise: Promise<undefined>; resolve: () => void } | undefined;
     vi.stubGlobal('fetch', vi.fn(httpFake(server, 'u_alice', { fn: (method, path) => {
@@ -1698,8 +1769,36 @@ describe('Round 9: correlated reset holds, direct restart, live verdicts & hygie
     return pqc.fingerprint(m.public_key);
   }
 
+  it('gives a server restored from a backup the newer device list and pins back as they were signed, and none of it is sent before', async () => {
+    const server = new FakeKeyServer();
+    serveUser(server, { current: 'u_alice' });
+    const alice = await startE2EE('u_alice');
+    await (await prepareIdentity()).commit();
+    const backup = server.backup();
+    const bob = await CryptoEngine.open('u_bob', server.as('u_bob'), await openCryptoStore('u_bob_peer'));
+    await (await bob.prepareIdentity()).commit();
+    server.join('r1', 'u_alice', 'u_bob');
+    await sealRoomMessage('r1', { type: 'text', body: 'pins bob' });
+    bob.close();
+    const before = structuredClone(server.masters.get('u_alice')!);
+    const puts = (path: string) => vi.mocked(fetch).mock.calls.filter(([u, i]) => String(u) === path && i?.method === 'PUT').map(([, i]) => JSON.parse(String(i!.body)) as Record<string, unknown>);
+    for (const b of puts('/api/v1/keys/devices/list')) expect(b).not.toHaveProperty('kept');
+    for (const b of puts('/api/v1/keys/pins')) expect(b).not.toHaveProperty('counter');
+    vi.mocked(fetch).mockClear();
+    server.restoreFrom({ ...backup, devices: server.backup().devices });
+    const lost = structuredClone(server.masters.get('u_alice')!);
+    expect(lost.pins.counter).toBeLessThan(before.pins.counter);
+    server.masters.get('u_alice')!.device_list = undefined; // the backup was made before the first list
+    await alice.identityStatus();
+    const { epoch, device_ids, signature } = before.device_list!;
+    expect(puts('/api/v1/keys/devices/list')).toEqual([{ version: 1, expected_epoch: 0, epoch, device_ids, signature, kept: true }]);
+    expect(puts('/api/v1/keys/pins')).toEqual([{ version: 1, expected_counter: lost.pins.counter, counter: before.pins.counter, sealed: before.pins.sealed, signature: expect.any(String) as string }]);
+    expect(server.masters.get('u_alice')!.pins).toEqual(before.pins);
+  });
+
   it('delivers live Rollback and NotVerified verdicts from receiveRoomKeys, checkRoomIdentities, and sealRoomMessage without acking mail or burning retry budget', async () => {
     const server = new FakeKeyServer();
+    server.refusesKept = true;
     serveUser(server, { current: 'u_alice' });
     const alice = await startE2EE('u_alice');
     await (await prepareIdentity()).commit();
@@ -1913,6 +2012,94 @@ describe('Round 9: correlated reset holds, direct restart, live verdicts & hygie
     await sealRoomMessage('r1', { type: 'text', body: 'secret' }, m); // a new Send, or Retry
     expect(server.sent.length).toBeGreaterThan(sent);
     bob.close();
+  });
+});
+
+describe('sending while the key server is busy', () => {
+  const people = async (block: (route: string) => Response | Promise<undefined> | undefined) => {
+    const server = new FakeKeyServer();
+    const posts: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(httpFake(server, 'u_alice', { fn: (method, path, body) => {
+      if (`${method} ${path}` !== 'POST /api/v1/rooms/r1/messages') return block(`${method} ${path}`);
+      posts.push(body.idempotency_key);
+      return json({ message: { id: `m_${posts.length}`, room_id: 'r1', sender_id: 'u_alice', encoding: 'e2ee_room_v1', body: body.body } });
+    } })));
+    const open = async (user: string) => {
+      const e = await CryptoEngine.open(user, server.as(user), await openCryptoStore(`${user}_busy_${crypto.randomUUID()}`));
+      await (await e.prepareIdentity()).commit();
+      return e;
+    };
+    await startE2EE('u_alice');
+    await (await prepareIdentity()).commit();
+    const [bob, dora] = [await open('u_bob'), await open('u_dora')];
+    server.join('r1', 'u_alice', 'u_bob');
+    const send = async (key: string) => {
+      const unsent = { key, room_id: 'r1', room_name: '', body: key, files: [], sent_at: Date.now() };
+      await saveUnsent(unsent);
+      return sendMessage({ roomId: 'r1', body: key, files: [], idempotencyKey: key, unsent });
+    };
+    return { server, posts, send, close: () => { bob.close(); dora.close(); } };
+  };
+
+  it.each(['the first try stopped at the devices', 'it waited behind another message'])('gives nobody added since a message, although %s', async (what) => {
+    let busy = 0;
+    let turnedAway = 0;
+    const { server, posts, send, close } = await people((route) => (route === 'POST /api/v1/keys/query' && busy-- > 0 ? (turnedAway++, json({ error: 'busy' }, 429)) : undefined));
+    busy = 1;
+    const sends = (what.includes('behind') ? ['msg_first', 'msg_second'] : ['msg_only']).map((k) => send(k).catch((e: unknown) => e));
+    await vi.waitFor(() => expect(turnedAway).toBe(1));
+    await vi.waitFor(async () => expect((await listUnsent()).every((m) => m.members?.join() === 'u_alice,u_bob')).toBe(true));
+    server.join('r1', 'u_dora');
+    for (const e of await Promise.all(sends)) expect(e).toMatchObject({ userId: 'u_dora' });
+    expect(server.sent.filter((m) => m.to === 'u_dora')).toEqual([]);
+    expect(posts).toEqual([]);
+    close();
+  });
+
+  it.each(['GET /api/v1/keys/master', 'POST /api/v1/keys/query', 'POST /api/v1/keys/claim', 'PUT /api/v1/to-device'])('says when the server wants to be asked again: %s', async (route) => {
+    let busy = false;
+    const { close } = await people((r) => (busy && r === route ? new Response('{}', { status: 429, headers: { 'Retry-After': '60' } }) : undefined));
+    busy = true;
+    await expect(sealRoomMessage('r1', { type: 'text', body: 'x' })).rejects.toMatchObject({ status: 429, retryAfterMs: 60_000 });
+    close();
+  });
+
+  it('stops waiting for the encryption lock when told to', async () => {
+    let silent = false;
+    let held = 0;
+    const { close } = await people((r) => (silent && r === 'POST /api/v1/keys/query' ? (held++, new Promise<undefined>(() => undefined)) : undefined));
+    silent = true;
+    const [holder, waiting] = [new AbortController(), new AbortController()];
+    const first = sealRoomMessage('r1', { type: 'text', body: 'holds the lock' }, undefined, holder.signal).catch((e: unknown) => e);
+    await vi.waitFor(() => expect(held).toBe(1));
+    const second = sealRoomMessage('r1', { type: 'text', body: 'waits' }, undefined, waiting.signal).catch((e: unknown) => e);
+    waiting.abort(new Error('time is up'));
+    expect(String(await second)).toContain('time is up');
+    holder.abort(new Error('done'));
+    expect(String(await first)).toContain('done');
+    close();
+  });
+
+  it.each(['GET /api/v1/keys/master', 'GET /api/v1/rooms/r1', 'POST /api/v1/keys/query', 'POST /api/v1/keys/claim', 'PUT /api/v1/to-device'])('ends a message held up at %s, and the next one goes out', async (route) => {
+    let asked = 0;
+    let silent = false;
+    // The member list is asked for once as Send is pressed; the second time is the encryption's.
+    const at = route === 'GET /api/v1/rooms/r1' ? 2 : 1;
+    const { posts, send, close } = await people((r) => (silent && r === route && ++asked === at ? new Promise<undefined>(() => undefined) : undefined));
+    const limits: (() => void)[] = [];
+    const start = globalThis.setTimeout;
+    vi.spyOn(globalThis, 'setTimeout').mockImplementation(((f: () => void, ms?: number, ...a: unknown[]) =>
+      (ms === SEAL_WAIT_MS ? limits.push(f) : start(f, ms, ...a))) as typeof setTimeout);
+    silent = true;
+    const first = send('msg_first').catch((e: unknown) => e);
+    await vi.waitFor(() => expect(asked).toBe(at));
+    const second = send('msg_second');
+    await vi.waitFor(() => expect(limits).toHaveLength(2));
+    limits[0](); // the first one's time is up
+    expect(String(await first)).toContain('did not answer in time');
+    expect((await second).id).toBe('m_1');
+    expect(posts).toEqual(['msg_second']);
+    close();
   });
 });
 

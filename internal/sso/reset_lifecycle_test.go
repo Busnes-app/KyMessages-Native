@@ -31,7 +31,7 @@ func TestMFAResetRevisionReuseAfterDirectoryRestore(t *testing.T) {
 	if err := d.sendID("restored-reset-event", "user.mfa_reset", scimUser("restored-reset", "user", true, 2)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.st.Sessions().GetSession(ctx, "after-restore"); !errors.Is(err, store.ErrNotFound) {
+	if _, err := d.st.Sessions().GetSession(ctx, "after-restore"); !errors.Is(err, store.ErrSessionExpired) {
 		t.Fatal("reused reset revision retained session", err)
 	}
 	freshSession("after-new-reset")
@@ -76,7 +76,7 @@ func TestDelayedMFAResetAfterDeletionIsAcknowledged(t *testing.T) {
 	d.must("user.created", scimUser("deleted-reset", "user", true, 1))
 	d.must("user.deleted", scimUser("deleted-reset", "user", false, 3))
 	callbacks := 0
-	d.client.OnUserRevoked(func(context.Context, string) error { callbacks++; return nil })
+	d.client.OnUserEnded(func(context.Context, string) error { callbacks++; return nil })
 	for range 2 {
 		if err := d.sendID("delayed-reset", "user.mfa_reset", scimUser("deleted-reset", "user", true, 2)); err != nil {
 			t.Fatal("delayed reset refused", err)

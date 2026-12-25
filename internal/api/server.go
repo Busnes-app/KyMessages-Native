@@ -45,6 +45,7 @@ type recoveryClient interface {
 type Server struct {
 	poolHeld  heldPoolGrants // pool.go
 	freshness tenancyFreshness
+	database  databaseCheck
 	config    *config.Config
 	store     store.Store
 	blobs     blobs.Backend
@@ -80,8 +81,10 @@ type Server struct {
 	logoutVerifies   chan struct{}  // slots for checkLogout
 	logoutFails      attemptLimiter // invalid logout tokens by address, never shared (checkLogout)
 	logoutKeysEvery  time.Duration  // logoutKeysInterval, set by tests
+	erasureAlert     time.Time      // of the last alert; ContinueErasures runs one at a time
 	directoryChanged func()
 	pauseLive        func(ctx context.Context, userID string) error // pauseUser without its check
+	endLive          func(ctx context.Context, userID string) error // ends a person's calls and sockets after the commit that ended their access
 	scim             *scim.Server
 	chatHub          *chat.Hub
 	calls            *chat.CallManager
@@ -421,28 +424,47 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		chatHub.SetSessionCheck(s.chatSessionCheck)
 		chatHub.SetBatchSessionCheck(s.chatBatchSessionCheck)
 	}
+	// The browser has a new session: its chat connection only reconnects.
+	sessions.OnReplaced(func(ctx context.Context, userID, tokenHash string) { _ = chatHub.RenewSession(ctx, userID, tokenHash) })
 	if cfg.Tenancy.IsMultiTenant() && st != nil {
 		// Several replicas: limits and lobby sessions live in the database.
 		s.clientAttempts.shared = st
 		s.accountAttempts.shared = st
 		lobbyMgr.UseShared(st.GuestSessions())
 		callMgr.EnableRoomRouting()
+		callMgr.SetDirectLimits(cfg.RTC.DirectMaxVideo, cfg.RTC.DirectMaxVoice)
+		if len(cfg.RTC.CallServers) > 0 {
+			callMgr.SetCallServers(callServerClients(cfg.RTC.CallServers))
+		}
 		chatHub.EnableRoomCalls(callMgr.HandleRoomDisconnect)
 		// A stale organization directory ends every call on its next reconciliation.
 		callMgr.SetUnavailableCheck(s.tenancyStale)
 	}
 
 	// Every step runs; any failure is returned so a pending org revocation stays pending (DB-M6).
-	revokeUser := func(ctx context.Context, userID string) error {
+	revokeLive := func(ctx context.Context, userID string) error {
+		// Only for somebody who cannot have signed in again (erased, or of a deleted org): it closes
+		// every socket of theirs with auth.revoked, on which apps delete their data.
+		return errors.Join(callMgr.RemoveUser(ctx, userID), chatHub.RevokeUser(ctx, userID), s.revokeAgentsForOwner(ctx, userID))
+	}
+	// Everybody else's access ended in a commit, sessions and bot tokens included, and they may have
+	// signed in since: each socket is checked, and so is each call seat of multi mode.
+	s.endLive = func(ctx context.Context, userID string) error {
+		told := s.checkUser(ctx, userID)
+		if cfg.Tenancy.IsMultiTenant() {
+			return told
+		}
 		// A revocation is a removal: in single mode the current LiveKit room of every active call
 		// in the user's rooms is retired (RemoveUser). A failed retirement is retried, the user
 		// stays blocked from those calls meanwhile, and it is returned, so the caller does not
 		// report success.
-		return errors.Join(callMgr.RemoveUser(ctx, userID), chatHub.RevokeUser(ctx, userID), s.revokeAgentsForOwner(ctx, userID))
+		return errors.Join(told, callMgr.RemoveUser(ctx, userID))
 	}
 	s.logoutVerifies = make(chan struct{}, logoutVerifySlots)
 	s.logoutKeysEvery = logoutKeysInterval
-	kyidentity.OnUserRevoked(revokeUser)
+	kyidentity.OnUserRevoked(revokeLive)
+	kyidentity.OnUserEnded(func(ctx context.Context, userID string) error { return s.endLive(ctx, userID) })
+	kyidentity.OnUserCheck(s.checkUser)
 	kyidentity.OnUserPaused(func(ctx context.Context, userID string) error {
 		return errors.Join(callMgr.RemoveUser(ctx, userID), chatHub.PauseUser(ctx, userID), s.revokeAgentsForOwner(ctx, userID))
 	})
@@ -451,8 +473,8 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 	}
 	kyidentity.OnUserAppOff(s.pauseUser)
 	kyidentity.OnUserErased(func(ctx context.Context, user *store.User) error {
-		return s.eraseUser(ctx, user, revokeUser)
-	})
+		return s.eraseUser(ctx, user, revokeLive)
+	}, s.finishErasure)
 	chatHub.SetGuestCheck(lobbyMgr.GuestCheck(s.isMeetingGuestsAllowed, chatStore))
 	chatHub.SetDisconnectHandler(s.chatDisconnected)
 	lobbyMgr.SetAvailability(s.guestsServed)
@@ -497,6 +519,7 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		// A call seat may live on a replica that holds none of the user's sockets: every
 		// replica drops a revoked user's seats, and reconciliation catches a missed revocation.
 		chatHub.SetUserRevokeHandler(func(userID string) { callMgr.HandleDisconnect(userID, 0) })
+		chatHub.SetUserCheckHandler(callMgr.CheckUser)
 		callMgr.SetUserCheck(func(ctx context.Context, userID string) (bool, error) {
 			u, err := st.Users().GetUserByID(ctx, userID)
 			if errors.Is(err, store.ErrNotFound) {
@@ -506,7 +529,7 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		})
 	}
 	scimSrv.OnUserRevoked(func(ctx context.Context, userID string) {
-		if err := revokeUser(ctx, userID); err != nil {
+		if err := s.endLive(ctx, userID); err != nil {
 			log.Printf("[SCIM] live-state revocation incomplete; the user's sessions are already gone")
 		}
 	})
@@ -517,6 +540,12 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 
 func buildCSP(cfg *config.Config) string {
 	connectSrc := "'self'"
+	if cfg != nil {
+		for _, s := range cfg.RTC.CallServers {
+			host := strings.TrimPrefix(s.URL, "https://")
+			connectSrc += " https://" + host + " wss://" + host
+		}
+	}
 	if cfg != nil && cfg.RTC.LiveKitEnabled() {
 		if u, err := url.Parse(cfg.RTC.LiveKitURL); err == nil && u.Host != "" {
 			if u.Scheme == "http" || u.Scheme == "ws" {
@@ -688,6 +717,7 @@ func (s *Server) routes() {
 	}
 	s.mux.HandleFunc("/api/auth/logout", s.handleLogout)
 	s.mux.HandleFunc("/api/auth/me", s.handleMe)
+	s.mux.HandleFunc("POST /api/auth/data-deleted", s.handleDataDeleted)
 	s.mux.HandleFunc("POST "+signInRoutePath, s.handleSignInRoute)
 
 	// SSO
@@ -745,6 +775,7 @@ func (s *Server) routes() {
 
 	// Settings & Theme. The read endpoint tiers its own payload by role.
 	s.mux.HandleFunc("/api/settings", s.handleGetSettings)
+	s.mux.HandleFunc("GET /livez", s.handleLivez)
 	s.mux.HandleFunc("GET /readyz", s.handleReadyz)
 	s.mux.HandleFunc("/api/settings/theme", s.requireAdmin(s.handleSetTheme))
 
@@ -839,6 +870,10 @@ func (s *Server) routes() {
 	// KyCalendar signed meeting sync
 	s.mux.HandleFunc("PUT /api/meetings/{id}", s.handleKyCalendarUpsertMeeting)
 	s.mux.HandleFunc("POST /api/suite/chat", s.handleSuiteChat)
+	if s.config.Tenancy.IsMultiTenant() && len(s.config.RTC.CallServers) > 0 {
+		s.mux.HandleFunc("POST /api/call-servers/test", s.requireCallTester(s.handleCallServerTest))
+		s.mux.HandleFunc("POST /api/call-servers/test/passed", s.requireCallTester(s.handleCallServerTestPassed))
+	}
 	s.mux.HandleFunc("POST /api/suite/presence/lookup", s.handlePresenceLookup)
 	s.mux.HandleFunc("POST /api/suite/presence/out-of-office", s.handlePresenceOOO)
 	s.mux.HandleFunc("POST /api/suite/presence/calendar", s.handlePresenceCalendar)
@@ -1008,7 +1043,7 @@ func definiteAuthAnswer(err error) bool {
 // writeUnavailable answers a request the store could not serve: 503, never 401, so a browser
 // keeps its session and a client its credentials and keys. The cause is logged, never sent.
 func (s *Server) writeUnavailable(w http.ResponseWriter, err error) {
-	log.Printf("[API] store unavailable: %v", err)
+	log.Printf("[API] store unavailable: %s", store.LogError(err))
 	w.Header().Set("Retry-After", "5")
 	s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": s.config.Server.AppName + " is temporarily unavailable; try again", "code": "unavailable"})
 }
@@ -1085,7 +1120,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
 		return
 	}
-	if isUnsafeMethod(r.Method) && s.sessions.HasSessionCookie(r) && !csrfExempt(r.URL.Path) && !s.sessions.ValidateCSRF(r) {
+	guestCall := isUnsafeMethod(r.Method) && guestCallForm(r.URL.EscapedPath())
+	if guestCall && origin != "" && !s.isSameOrigin(origin) {
+		s.writeError(w, http.StatusForbidden, "Origin not allowed")
+		return
+	}
+	if isUnsafeMethod(r.Method) && s.sessions.HasSessionCookie(r) && !csrfExempt(r.URL.Path) && !guestCall && !s.sessions.ValidateCSRF(r) {
 		s.writeError(w, http.StatusForbidden, "Invalid CSRF token")
 		return
 	}
@@ -1127,6 +1167,23 @@ func csrfExempt(path string) bool {
 		strings.HasPrefix(path, "/api/meetings/") ||
 		strings.HasPrefix(path, "/api/suite/") ||
 		strings.HasPrefix(path, "/api/meet/")
+}
+
+// guestCallForm reports whether path is a guest's call join or leave,
+// /api/v1/rooms/{id}/calls/guest/{token}/{join|leave}. As under /api/meet/, the token in the path
+// and the guest session are the proof; the account cookies of this browser count for nothing there.
+// A path the router would clean into another one (an empty or dot ID) is none.
+func guestCallForm(path string) bool {
+	p := strings.Split(path, "/")
+	if len(p) != 9 || !strings.HasPrefix(path, "/api/v1/rooms/") || p[5] != "calls" || p[6] != "guest" || (p[8] != "join" && p[8] != "leave") {
+		return false
+	}
+	for _, id := range []string{p[4], p[7]} {
+		if v, err := url.PathUnescape(id); err != nil || v == "" || v == "." || v == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 func mintsSession(path string) bool {

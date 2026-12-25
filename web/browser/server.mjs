@@ -59,9 +59,9 @@ if (mode === 'suite') {
   });
   await new Promise((resolve, reject) => idp.once('error', reject).listen(issuerPort, '127.0.0.1', resolve));
 }
-// Four local accounts (the same rows the empty-database bootstrap makes), so calls.spec.mjs
-// can call between two people and have a third join, and export.spec.mjs has one of its own. Disposable passwords, replaced by globalSetup.
-for (const [username, password] of [['admin', 'BrowserInitial123!'], ['callee', 'CalleeInitial123!'], ['third', 'ThirdInitial123!'], ['exporter', 'ExporterInitial123!']]) {
+// Five local accounts (the same rows the empty-database bootstrap makes), so calls.spec.mjs
+// can call between two people and have a third join, and export.spec.mjs and two-factor.spec.mjs have one of their own. Disposable passwords, replaced by globalSetup.
+for (const [username, password] of [['admin', 'BrowserInitial123!'], ['callee', 'CalleeInitial123!'], ['third', 'ThirdInitial123!'], ['exporter', 'ExporterInitial123!'], ['twofactor', 'TwofactorInitial123!']]) {
   const made = spawnSync(binary, ['init-admin', '-username', username], { cwd: dir, env, input: `${password}\n`, stdio: ['pipe', 'inherit', 'inherit'] });
   if (made.status !== 0) { await rm(dir, { recursive: true, force: true }); process.exit(1); }
 }

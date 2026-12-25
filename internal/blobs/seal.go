@@ -37,18 +37,26 @@ func NewSealer(key []byte) (*Sealer, error) {
 }
 
 func (s *Sealer) Seal(identity string, plain []byte) ([]byte, error) {
-	nonce := make([]byte, sealNonceSize, sealNonceSize+len(plain)+sealTagSize)
+	buf := make([]byte, sealNonceSize+len(plain), len(plain)+SealedOverhead)
+	copy(buf[sealNonceSize:], plain)
+	return s.sealInPlace(identity, buf)
+}
+
+// sealInPlace seals buf[sealNonceSize:] within buf, whose capacity needs sealTagSize more.
+func (s *Sealer) sealInPlace(identity string, buf []byte) ([]byte, error) {
+	nonce := buf[:sealNonceSize]
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return nil, err
 	}
-	return s.aead.Seal(nonce, nonce, plain, []byte(sealAADPrefix+identity)), nil
+	return s.aead.Seal(nonce, nonce, buf[sealNonceSize:], []byte(sealAADPrefix+identity)), nil
 }
 
 // Open releases no plaintext unless both the complete content and its identity
-// authenticate. Empty/truncated blobs retain the legacy mirror refusal.
+// authenticate. Empty/truncated blobs retain the legacy mirror refusal. The plaintext takes the
+// place of sealed, which is lost either way.
 func (s *Sealer) Open(identity string, sealed []byte) ([]byte, error) {
 	if len(sealed) <= SealedOverhead {
 		return nil, errors.New("ciphertext too short")
 	}
-	return s.aead.Open(nil, sealed[:sealNonceSize], sealed[sealNonceSize:], []byte(sealAADPrefix+identity))
+	return s.aead.Open(sealed[sealNonceSize:sealNonceSize], sealed[:sealNonceSize], sealed[sealNonceSize:], []byte(sealAADPrefix+identity))
 }

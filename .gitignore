@@ -44,3 +44,21 @@ scripts/matrix-acceptance/artifacts/
 # WebAssembly is built from pinned source for every frontend build/test.
 *.wasm
 web/.pqwasm-build.*/
+
+# Local scratch, artifacts, and agent worktrees
+.claude/worktrees/
+.artifacts/
+core
+core.[0-9]*
+*.bak
+*.bak-*
+*.orig
+*.rej
+*.patch
+*.tmp
+*.swp
+*.swo
+*.xcf
+Thumbs.db
+playwright-report/
+test-results/

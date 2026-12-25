@@ -96,12 +96,12 @@ func TestHostedWebSessionBoundarySlideAndAbsoluteCap(t *testing.T) {
 		t.Fatalf("missing __Host- cookies: %+v", w.Result().Cookies())
 	}
 
-	// Cookie Expires/MaxAge must be <= 24 h.
-	if sessCookie.MaxAge <= 0 || sessCookie.MaxAge > int(24*time.Hour/time.Second) {
-		t.Errorf("session cookie MaxAge = %d, want (0, 86400]", sessCookie.MaxAge)
+	// The cookies outlive the session (<= 24 h) by auth.EndedCookieTTL, and open nothing then.
+	if age := sessCookie.MaxAge - int(auth.EndedCookieTTL/time.Second); age <= 0 || age > int(24*time.Hour/time.Second) {
+		t.Errorf("session cookie MaxAge = %d past EndedCookieTTL, want (0, 86400]", age)
 	}
-	if d := sessCookie.Expires.Sub(t0); d <= 0 || d > 24*time.Hour+time.Second {
-		t.Errorf("session cookie Expires offset = %v, want <= 24h", d)
+	if d := sessCookie.Expires.Sub(t0) - auth.EndedCookieTTL; d <= 0 || d > 24*time.Hour+time.Second {
+		t.Errorf("session cookie Expires offset = %v past EndedCookieTTL, want <= 24h", d)
 	}
 	if csrfCookie.MaxAge != sessCookie.MaxAge {
 		t.Errorf("csrf cookie MaxAge = %d, want %d", csrfCookie.MaxAge, sessCookie.MaxAge)
@@ -363,8 +363,8 @@ func TestSingleTenantWebSessionUnchanged(t *testing.T) {
 	if c == nil {
 		t.Fatalf("single-tenant sign-in failed: %d %s", w.Code, w.Body.String())
 	}
-	if d := c.Expires.Sub(t0); d < 7*24*time.Hour-time.Second || d > 7*24*time.Hour+time.Second {
-		t.Errorf("single-tenant cookie Expires offset = %v, want ~7d", d)
+	if d := c.Expires.Sub(t0) - auth.EndedCookieTTL; d < 7*24*time.Hour-time.Second || d > 7*24*time.Hour+time.Second {
+		t.Errorf("single-tenant cookie Expires offset = %v, want ~7d past EndedCookieTTL", d)
 	}
 
 	callAPI := func() *httptest.ResponseRecorder {
@@ -868,7 +868,7 @@ func TestSingleTenantMigratedIdleAgent(t *testing.T) {
 		TokenState:  store.AgentTokenActive,
 		LastUsedAt:  &lastUsed,
 		ExpiresAt:   &migratedExp,
-		CreatedBy:   owner.ID,
+		CreatedBy:   "admin",
 		CreatedAt:   now.Add(-120 * 24 * time.Hour),
 	}); err != nil {
 		t.Fatal(err)
@@ -983,7 +983,8 @@ func TestHostedPairingPreservesParentHardExpiry(t *testing.T) {
 	}
 
 	childSess, childCSRF := pairFrom(parentSess, parentCSRF, "child-laptop")
-	if childSess.MaxAge > 3600 || childSess.Expires.After(t0.Add(24*time.Hour)) {
+	kept := int(auth.EndedCookieTTL / time.Second) // the cookies outlive the session
+	if childSess.MaxAge > 3600+kept || childSess.Expires.After(t0.Add(24*time.Hour+auth.EndedCookieTTL)) {
 		t.Fatalf("child cookie exceeded parent 24h cap: MaxAge=%d Expires=%v (parent cap %v)", childSess.MaxAge, childSess.Expires, t0.Add(24*time.Hour))
 	}
 
@@ -993,7 +994,7 @@ func TestHostedPairingPreservesParentHardExpiry(t *testing.T) {
 		t.Fatalf("child at +23h30m = %d %s", r.Code, r.Body.String())
 	}
 	grandchildSess, _ := pairFrom(childSess, childCSRF, "grandchild-tablet")
-	if grandchildSess.MaxAge > 1800 || grandchildSess.Expires.After(t0.Add(24*time.Hour)) {
+	if grandchildSess.MaxAge > 1800+kept || grandchildSess.Expires.After(t0.Add(24*time.Hour+auth.EndedCookieTTL)) {
 		t.Fatalf("grandchild cookie exceeded parent 24h cap: MaxAge=%d Expires=%v", grandchildSess.MaxAge, grandchildSess.Expires)
 	}
 
@@ -1063,19 +1064,19 @@ func TestHostedMigratedIdleBotExpiresOnStartupSweep(t *testing.T) {
 			ID: "agt_hmig_idle_used", UserID: "bot_hmig_idle_used", Username: "agent-hmig-idle-used",
 			DisplayName: "Dormant Used", OwnerUserID: owner.ID, TokenHash: crypto.SHA256Hex([]byte("kybot_dormant_used")),
 			TokenState: store.AgentTokenActive, LastUsedAt: &usedOld, ExpiresAt: &backfilledExp,
-			CreatedBy: owner.ID, CreatedAt: now.Add(-120 * 24 * time.Hour),
+			CreatedBy: "admin", CreatedAt: now.Add(-120 * 24 * time.Hour),
 		},
 		{
 			ID: "agt_hmig_idle_never", UserID: "bot_hmig_idle_never", Username: "agent-hmig-idle-never",
 			DisplayName: "Dormant Never", OwnerUserID: owner.ID, TokenHash: crypto.SHA256Hex([]byte("kybot_dormant_never")),
 			TokenState: store.AgentTokenActive, LastUsedAt: nil, ExpiresAt: &backfilledExp,
-			CreatedBy: owner.ID, CreatedAt: now.Add(-100 * 24 * time.Hour),
+			CreatedBy: "admin", CreatedAt: now.Add(-100 * 24 * time.Hour),
 		},
 		{
 			ID: "agt_hmig_recent", UserID: "bot_hmig_recent", Username: "agent-hmig-recent",
 			DisplayName: "Recent Active", OwnerUserID: owner.ID, TokenHash: crypto.SHA256Hex([]byte("kybot_recent_active")),
 			TokenState: store.AgentTokenActive, LastUsedAt: &usedRecent, ExpiresAt: &backfilledExp,
-			CreatedBy: owner.ID, CreatedAt: now.Add(-120 * 24 * time.Hour),
+			CreatedBy: "admin", CreatedAt: now.Add(-120 * 24 * time.Hour),
 		},
 	} {
 		if err := st.Agents().CreateAgent(ctx, a); err != nil {
@@ -1621,7 +1622,7 @@ func TestExpireIdleAgentsSkipsConcurrentlyRenewedToken(t *testing.T) {
 	if err := st.Agents().CreateAgent(ctx, &store.Agent{
 		ID: "agt_sweep_ren", UserID: bot.ID, Username: bot.Username, DisplayName: "Sweep Renew Bot",
 		OwnerUserID: owner.ID, TokenHash: oldHash, TokenState: store.AgentTokenActive,
-		ExpiresAt: &expiredAt, CreatedBy: owner.ID, CreatedAt: now.Add(-91 * 24 * time.Hour),
+		ExpiresAt: &expiredAt, CreatedBy: "admin", CreatedAt: now.Add(-91 * 24 * time.Hour),
 	}); err != nil {
 		t.Fatal(err)
 	}

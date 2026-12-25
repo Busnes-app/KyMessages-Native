@@ -59,7 +59,7 @@ func sharedBucketPurge(t *testing.T, client *s3.Client, org string, cellOf CellF
 	})
 	body := []byte("opaque attachment")
 	for _, st := range []*S3Store{messages, drive} {
-		if _, err := st.Put(org, "att_shared", bytes.NewReader(body), 1024, PutOptions{}); err != nil {
+		if _, err := st.Put(context.Background(), org, "att_shared", bytes.NewReader(body), 1024, PutOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -69,11 +69,11 @@ func sharedBucketPurge(t *testing.T, client *s3.Client, org string, cellOf CellF
 	if err := messages.DeletePrefix(org); err != nil {
 		t.Fatal(err)
 	}
-	if r, _, err := messages.Open(org, "att_shared", int64(len(body))); err == nil {
+	if r, _, err := messages.Open(context.Background(), org, "att_shared", int64(len(body)), "reader"); err == nil {
 		r.Close()
 		t.Fatal("erasure kept KyMessages' own attachment")
 	}
-	r, _, err := drive.Open(org, "att_shared", int64(len(body)))
+	r, _, err := drive.Open(context.Background(), org, "att_shared", int64(len(body)), "reader")
 	if err != nil {
 		t.Fatal("KyMessages' erasure deleted another app's object", err)
 	}

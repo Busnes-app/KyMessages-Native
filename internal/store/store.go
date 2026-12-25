@@ -25,7 +25,7 @@ var (
 	// ErrUsernameTaken: another account holds the username (exact case, as the column is unique).
 	ErrUsernameTaken     = fmt.Errorf("username is taken: %w", ErrAlreadyExists)
 	ErrSessionExpired    = errors.New("session expired")
-	ErrAgentTokenEnded   = errors.New("the agent's owner signed out everywhere after the sign-in that issues this token")
+	ErrAgentTokenEnded   = errors.New("the sign-in with which the agent's owner issues this token has ended")
 	ErrSessionRevoked    = fmt.Errorf("session revoked: %w", ErrNotFound)
 	ErrAgentTokenExpired = errors.New("agent token expired")
 	ErrNativeFlowQuota   = errors.New("native flow quota exceeded")
@@ -36,9 +36,12 @@ var (
 	ErrReplyNotFound     = errors.New("reply target is not a message in this room")
 	ErrAttachmentInvalid = errors.New("attachment not found, not owned by sender, or already attached")
 	// ErrAttachmentNotCommitted marks an upload failure before commit was attempted.
-	ErrAttachmentNotCommitted         = errors.New("attachment commit was not attempted")
-	ErrErasureOrgMismatch             = errors.New("erasure org mismatch")
-	ErrSubjectErased                  = errors.New("subject erased")
+	ErrAttachmentNotCommitted = errors.New("attachment commit was not attempted")
+	ErrErasureOrgMismatch     = errors.New("erasure org mismatch")
+	ErrSubjectErased          = errors.New("subject erased")
+	// ErrSubjectHasAccount: the person got their account after the caller looked for it. Nothing was
+	// written; look again.
+	ErrSubjectHasAccount              = errors.New("the person has an account by now")
 	ErrAttachmentUploadQuotaExceeded  = errors.New("organization upload quota exceeded")
 	ErrAttachmentTenantQuotaExceeded  = errors.New("workspace attachment storage quota exceeded")
 	ErrAttachmentPendingQuotaExceeded = errors.New("pending attachment quota exceeded")
@@ -65,7 +68,7 @@ type Store interface {
 	ApplyInstaller(context.Context, applysetup.Common, bool) (applysetup.Report, error)
 	InstallerIdentity(context.Context, string, string) (bool, bool, error)
 	InstallerUserAllowed(context.Context, *User) (bool, error)
-	ApplyInstallerDirectory(ctx context.Context, issuer, subject, event, version, digest string, active, paused, administrator bool, orgID string) (string, error)
+	ApplyInstallerDirectory(ctx context.Context, issuer, subject, event, version, digest string, active, paused, administrator bool, orgID string) (userID string, again bool, err error)
 
 	Users() UserStore
 	Sessions() SessionStore
@@ -83,6 +86,7 @@ type Store interface {
 	Notify(ctx context.Context, channel, payload string) error
 
 	InvalidateRestoredGrants(context.Context) error
+	ResumePoolReports(context.Context) error
 	// AcquireLease takes or renews a background job's lease (multi mode); see leases.go.
 	AcquireLease(ctx context.Context, name, holder string, ttl time.Duration) (bool, error)
 	ReleaseLease(ctx context.Context, name, holder string) error
@@ -99,6 +103,8 @@ type Store interface {
 	GuestSessions() *GuestSessionStore
 	Driver() string
 	Ping(ctx context.Context) error
+	// Reachable is Ping for a probe: ErrPoolBusy when it only waited for a free connection.
+	Reachable(ctx context.Context) error
 	Close() error
 }
 
@@ -149,6 +155,8 @@ type E2EEStore interface {
 
 	// GetMasterKey reads a user's master key record; ErrNotFound when there is none.
 	GetMasterKey(ctx context.Context, userID string) (*E2EEMasterKey, error)
+	// GetOwnMasterKey is GetMasterKey with LastRestore in one read; the restore also with ErrNotFound.
+	GetOwnMasterKey(ctx context.Context, userID string) (*E2EEMasterKey, int64, error)
 	// ListMasterKeys returns userIDs' master keys in tenantID only, with their public fields
 	// alone (key, self-binding, version, device list): never the wraps or the pin set.
 	ListMasterKeys(ctx context.Context, tenantID string, userIDs []string) ([]E2EEMasterKey, error)
@@ -163,9 +171,13 @@ type E2EEStore interface {
 	// ("" for a v2 signature): once set it never changes and a v2 signature is refused
 	// (ErrE2EEKeyMismatch), so a device signed with its key is never signed without it again.
 	SignDevice(ctx context.Context, tenantID, userID, deviceID string, version int64, signature, xwingKey string, proof func(masterKey string, d *E2EEDevice) error) error
-	// PutPins stores the user's sealed pin set as counter expected+1 under master key version,
-	// once proof accepts the write against that version's master key (all in one transaction).
-	PutPins(ctx context.Context, tenantID, userID string, version, expected int64, pins string, proof Proof) error
+	// PutPins stores the user's sealed pin set as counter (above expected) under master key version,
+	// while the stored one is expected, once proof accepts the write against that version's master
+	// key (all in one transaction).
+	PutPins(ctx context.Context, tenantID, userID string, version, expected, counter int64, pins string, proof Proof) error
+	// LastRestore names the last restore of this database from a backup, 0 for none: a number that
+	// only says whether it is still the same one.
+	LastRestore(ctx context.Context) (int64, error)
 	// ReserveDeviceList reserves the device list's next epoch under version, while it is at epoch
 	// expected, for the list whose digest is given, until now+ttl, and answers that epoch. The
 	// same digest keeps its epoch (an honest retry, also after a lapse); a different one gets an
@@ -180,6 +192,10 @@ type E2EEStore interface {
 	// live at now() read after the master row is locked, while the list is at expected (all in
 	// one transaction); ErrE2EEVersion otherwise.
 	PutDeviceList(ctx context.Context, tenantID, userID string, version, expected, epoch int64, list, digest, signature string, now func() time.Time, proof Proof) error
+	// PutKeptDeviceList stores a list that was signed and stored before and that a restore lost, as a
+	// device kept it: without a reservation, only above the stored list's epoch and once proof accepts
+	// it. It ends a reservation another device holds. ErrE2EEVersion when the stored list is as new.
+	PutKeptDeviceList(ctx context.Context, tenantID, userID string, version, epoch int64, list, signature string, proof Proof) error
 	// PutBackupSessions adds sealed sessions to backup version and generation once proof
 	// accepts the batch against that version's master key: a session already stored is replaced
 	// only by a copy with a lower first index; either is stored only within maxSessions and
@@ -409,6 +425,10 @@ const (
 // UserStore defines repository operations for accounts.
 type UserStore interface {
 	CreateUser(ctx context.Context, u *User) error
+	// CreateSSOUser creates the account of a first sign-in. It returns ErrNotFound when a logout or
+	// directory event has ended that sign-in meanwhile or the person's org is not active, and
+	// ErrSubjectHasAccount when the person has an account by now.
+	CreateSSOUser(ctx context.Context, u *User, signIn SSOSession) error
 	GetUserByID(ctx context.Context, id string) (*User, error)
 	GetLocalUserByUsername(ctx context.Context, username string) (*User, error)
 	GetUserByEmail(ctx context.Context, email string) (*User, error)
@@ -424,9 +444,18 @@ type UserStore interface {
 	// when its revision is newer than the last applied one or is -1 (the sender's
 	// post-restore resend), atomically with its write, and reports whether it applied.
 	ApplyDirectoryProfile(ctx context.Context, u *User, ev DirectoryEvent) (applied, revoked bool, err error)
-	ResetDirectoryMFA(ctx context.Context, u *User, ev DirectoryEvent) (bool, error)
+	// ResetDirectoryMFA also takes a person without an account (u.ID empty): sign-ins from issuer
+	// that began before the reset then end without an account or session.
+	ResetDirectoryMFA(ctx context.Context, u *User, issuer string, ev DirectoryEvent) (bool, error)
+	// CreateDirectoryUser, FenceDirectorySubject and ResetDirectoryMFA without an account answer
+	// ErrSubjectHasAccount, with nothing written, when the person has one by now.
+	// In a deleted org CreateDirectoryUser records the event, creates nobody and reports false.
 	CreateDirectoryUser(ctx context.Context, u *User, ev DirectoryEvent) (bool, error)
-	DeleteDirectoryUser(ctx context.Context, u *User, ev DirectoryEvent) (bool, error)
+	// FenceDirectorySubject records an event that takes access from a person without an account. It
+	// creates none, and ends sign-ins as ResetDirectoryMFA does.
+	FenceDirectorySubject(ctx context.Context, u *User, issuer string, ev DirectoryEvent) (bool, error)
+	// DeleteDirectoryUser deletes the account and ends sign-ins as ResetDirectoryMFA does.
+	DeleteDirectoryUser(ctx context.Context, u *User, issuer string, ev DirectoryEvent) (bool, error)
 	// DirectoryStatuses maps each subject of provider to its user's status, or to "deleted"
 	// when the directory deleted it (an order row with no user). Of several rows for one
 	// subject, a non-active status wins.
@@ -441,7 +470,7 @@ type UserStore interface {
 	// session, MFA challenge and pairing) or disable. Each is ErrNotFound when the account
 	// is not in the expected state.
 	SetPendingTOTP(ctx context.Context, userID, secretEnc string) error
-	EnableTOTP(ctx context.Context, userID, secretEnc, recoveryHashes string) error
+	EnableTOTP(ctx context.Context, userID, secretEnc, recoveryHashes, replaced string, next *Session) error
 	DisableTOTP(ctx context.Context, userID string) error
 	DeleteUser(ctx context.Context, id string) error
 	ListUsers(ctx context.Context, offset, limit int, filter UserFilter) ([]*User, int, error)
@@ -452,11 +481,18 @@ type UserStore interface {
 type SessionStore interface {
 	SSOGeneration(ctx context.Context) (int64, error)
 	ApplySSOLogout(ctx context.Context, issuer, subject, orgID, sid, jti string, issuedAt int64) (string, []string, error)
-	// SSOLogoutAccount is the account a verified logout of subject in orgID is for: "" when there is
-	// none, ErrNotFound when the subject belongs to another org.
-	SSOLogoutAccount(ctx context.Context, subject, orgID string) (string, error)
+	// EndExportSessions ends the export-only sessions a logout caused by the org names, as expired, and
+	// refuses such a sign-in under way. It answers the logout's account: "" when there is none,
+	// ErrNotFound when the subject belongs to another org.
+	EndExportSessions(ctx context.Context, issuer, subject, orgID, sid string, issuedAt int64) (string, error)
 	// ApplySSOSignInAgain is ApplySSOLogout with the sessions ended as expired, not as revoked.
 	ApplySSOSignInAgain(ctx context.Context, issuer, subject, orgID, sid, jti string, issuedAt int64) (string, []string, error)
+	ApplySSOOrgPause(ctx context.Context, issuer, subject, orgID, sid, jti string, issuedAt int64) (string, []string, error)
+	// SessionEndReason is what the browser whose cookie names an ended session is told: SessionEnded,
+	// SessionRanOut, SessionRenewed or "".
+	SessionEndReason(ctx context.Context, tokenHash string) (string, error)
+	// ClearPriorEnded forgets Session.PriorEnded: the browser deleted what it stored before.
+	ClearPriorEnded(ctx context.Context, tokenHash string) error
 	CreateSession(ctx context.Context, s *Session, expectedPasswordHash string) error
 	GetSession(ctx context.Context, tokenHash string) (*Session, error)
 	// TouchSession slides a session's idle expiry forward (never past its hard cap) and records activity.
@@ -483,7 +519,7 @@ type SessionStore interface {
 	// PauseUserGrants ends what a member of an org that stopped serving still has running, but
 	// keeps their sessions and push registrations, which the org check refuses until it serves.
 	PauseUserGrants(ctx context.Context, userID string) error
-	CleanExpiredSessions(ctx context.Context) error
+	CleanExpiredSessions(ctx context.Context) (int, error)
 	CreateMFAChallenge(ctx context.Context, challenge *MFAChallenge, expectedPasswordHash string) error
 	ConsumeMFAChallenge(ctx context.Context, tokenHash string) (userID, passwordHash string, err error)
 }
@@ -521,6 +557,8 @@ type AuditStore interface {
 	// whose action starts with one of them; the count is of those rows.
 	ListAuditRecords(ctx context.Context, offset, limit int, prefixes ...string) ([]*AuditRecord, int, error)
 	LatestAuditRecord(ctx context.Context, action string) (*AuditRecord, error)
+	// PruneAudit deletes rows written before the given time, a batch from the oldest at a time.
+	PruneAudit(ctx context.Context, before time.Time) (int64, error)
 }
 
 // SettingsStore handles persistent key-value configuration.
@@ -541,19 +579,21 @@ type AgentTokenExpect struct {
 	Revision  int64
 }
 
-// AgentIssuer is who issues a token: the signed-in account, and the time KyIdentity signed into that
-// sign-in's ID token (Unix seconds, Session.IssuedAt; 0 without one). A sign-out everywhere is told by
-// the same clock, so this server's own never decides which tokens it ends.
+// AgentIssuer is who issues a token: the signed-in account, its session (Session.TokenHash), and the
+// time KyIdentity signed into that sign-in's ID token (Unix seconds, Session.IssuedAt; 0 without one).
+// A sign-out everywhere is told by the same clock, so this server's own never decides which tokens it
+// ends.
 type AgentIssuer struct {
-	UserID     string
-	SignedInAt int64
+	UserID      string
+	SessionHash string
+	SignedInAt  int64
 }
 
 // AgentStore is the registry of native chat bot/agent accounts.
 type AgentStore interface {
 	// CreateAgent returns ErrAlreadyExists when the username or backing user_id is taken, and
 	// ErrAgentTokenEnded when the owner issues it with a sign-in no newer than their last sign-out
-	// everywhere.
+	// everywhere, or from a session that ended meanwhile.
 	CreateAgent(ctx context.Context, a *Agent) error
 	GetAgent(ctx context.Context, id string) (*Agent, error)
 	// GetAgentByUserID returns the agent record for a bot user ID, or ErrNotFound.
@@ -601,19 +641,31 @@ type ChatStore interface {
 	RenewCallRooms(ctx context.Context, leases []CallLease, ttl time.Duration) ([]string, error)
 	ReleaseCallRoom(ctx context.Context, lease CallLease) error
 	PutCallSeat(ctx context.Context, cs *CallSession, seat CallSeat) error
+	UpdateCallForSeat(ctx context.Context, cs *CallSession, seat CallSeat) error
 	QueueCallSeatRemoval(ctx context.Context, roomID, userID string) error
 	QueueTenantCallSeatRemoval(ctx context.Context, tenantID string) error
 	QueueCallRoomRemoval(ctx context.Context, tenantID, livekitRoom string) error
 	QueueCallEviction(ctx context.Context, e CallEviction) error
-	RetireStaleCallMedia(ctx context.Context, cs *CallSession, seat CallSeat) (bool, error)
+	RetireStaleCallMedia(ctx context.Context, cs *CallSession, seat CallSeat, opened bool) (*CallEviction, error)
 	PruneCallSeats(ctx context.Context, guestLive time.Duration) error
 	PendingCallEvictions(ctx context.Context, tenantID, userID string, limit int) ([]CallEviction, error)
+	// PendingCallEvictionsOf lists only the work of one call server, and of rooms known to be gone.
+	PendingCallEvictionsOf(ctx context.Context, server, tenantID string, limit int) ([]CallEviction, error)
+	// Several call servers in a hosted cell (call_servers.go).
+	CallServer(ctx context.Context) (CallServerState, error)
+	SwitchCallServer(ctx context.Context, cmd CallServerCommand) (st CallServerState, done bool, err error)
+	RecordCallServerTest(ctx context.Context, generation int64) error
+	CallServerWork(ctx context.Context) ([]CallServerLoad, error)
 	// PendingCallEvictionsOn is the single-mode drain's view with LiveKit server configured (empty
 	// for none): the rows it can retire now, and how many in scope wait (call_server.go).
 	PendingCallEvictionsOn(ctx context.Context, server, tenantID, userID string, limit int, roomIDs ...string) (CallEvictionQueue, error)
 	// DeferUnrecordedCallRoom notes a "not found" for a room whose server nobody knows: it stays
 	// queued and is tried again after a growing pause (call_server.go).
 	DeferUnrecordedCallRoom(ctx context.Context, e CallEviction) error
+	// CountBlockedPair adds one pair of people whose direct link never worked to now's day (UTC),
+	// and one call with the call's first such pair; BlockedCalls lists the days since, oldest first.
+	CountBlockedPair(ctx context.Context, now time.Time, firstOfCall bool) error
+	BlockedCalls(ctx context.Context, since time.Time) ([]BlockedCallsDay, error)
 	// ForgetCallRooms drops what is queued and recorded for rooms on a server shut down for good.
 	ForgetCallRooms(ctx context.Context, set CallRoomSet, lease LeaseHold, actor string, apply bool) (CallServerRecords, error)
 	ClearCallEviction(ctx context.Context, e CallEviction) error
@@ -734,8 +786,9 @@ type ChatStore interface {
 	CreateMessage(ctx context.Context, p CreateMessageParams) (*Message, bool, error)
 	GetMessage(ctx context.Context, tenantID, roomID, messageID string) (*Message, error)
 	// MessageStates reports, for the given IDs, the messages userID can still read in tenantID:
-	// in a room they are a member of. Others are left out. It returns no message content.
-	MessageStates(ctx context.Context, tenantID, userID string, ids []string) ([]MessageState, error)
+	// in a room they are a member of. Others are left out. It returns no message content. rooms, when
+	// given, names the room of each ID: then those of their rooms that a restore lost come too (Lost).
+	MessageStates(ctx context.Context, tenantID, userID string, ids, rooms []string) ([]MessageState, error)
 	ListMessages(ctx context.Context, q MessagePageQuery) ([]*Message, bool, error)
 	// ListMemberMessagesAfter is ListMessages for a live catch-up (AfterSeq > 0) by userID with
 	// the membership check in the same primary statement: ErrNotFound for a non-member.
@@ -797,11 +850,14 @@ type ChatStore interface {
 	DeleteAttachmentRows(ctx context.Context, tenantID string, refs []BlobRef) error
 	PurgeTenantRows(ctx context.Context, tenantID string) error
 	MarkTenantPurged(ctx context.Context, tenantID string) error
-	// Erasure of one person (multi mode, erase.go): blobs first, then rows.
+	// Erasure of one person (multi mode, erase.go, erase_batches.go).
 	ErasureBlobs(ctx context.Context, tenantID, userID string) ([]BlobRef, error)
 	ErasureTargets(ctx context.Context, provider, subject string) ([]*User, error)
 	RememberErasedSubject(ctx context.Context, subject, orgID string) error
 	DeactivateForErasure(ctx context.Context, tenantID, userID string) error
+	BeginErasure(ctx context.Context, tenantID string, user *User) ([]BlobRef, error)
+	EraseNext(ctx context.Context, ownerID string) (refs []BlobRef, open bool, err error)
+	OpenErasures(ctx context.Context) ([]OpenErasure, error)
 	EraseUser(ctx context.Context, tenantID string, user *User) ([]BlobRef, error)
 	PendingBlobDeletes(ctx context.Context, limit int) ([]BlobRef, error)
 	QueueUploadIntent(ctx context.Context, tenantID, key, uploaderID string, notBefore int64) error

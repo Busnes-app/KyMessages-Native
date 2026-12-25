@@ -204,6 +204,8 @@ func TestRoomOwnerConcurrentJoinsAndSessionConfinement(t *testing.T) {
 	if len(events) != before+1 || events[len(events)-1].UserID != requests[1].UserID || events[len(events)-1].SessionHash != requests[1].SessionHash {
 		t.Fatalf("signal recipient fence missing: %+v", events)
 	}
+	relaysKinds(t, m, bus, requests[0].UserID, frame)
+	events = bus.snapshot()
 	if err := st.Sessions().DeleteSession(ctx, requests[0].SessionHash); err != nil {
 		t.Fatal(err)
 	}
@@ -838,6 +840,7 @@ func TestHostedCallP2PBudget(t *testing.T) {
 		}
 		m := NewCallManager(st.Chat(), NewHub(&captureBus{}), fakeLiveKitClient(t), nil)
 		m.EnableRoomRouting()
+		m.SetDirectLimits(2, 4)
 		m.SetStepDownDelay(time.Hour)
 		t.Cleanup(func() {
 			m.mu.Lock()
@@ -920,4 +923,62 @@ func TestRoomCallReconciliationEvictsRemovedMember(t *testing.T) {
 	if s == nil || len(s.Peers) != 1 || s.Peers[0].UserID != requests[0].UserID {
 		t.Fatalf("removed member kept a call seat: %+v", s)
 	}
+}
+
+// Ended sessions leave their calls at the check of their user, on the replica that owns the call. A
+// seat taken with a newer session stays.
+func TestUserCheckTakesOnlySeatsOfEndedSessions(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, room, requests := seedRoutedCall(t)
+	hub := NewHub(&captureBus{})
+	defer hub.Close()
+	m := NewCallManager(st.Chat(), hub, nil, nil)
+	m.EnableRoomRouting()
+	checked := make(chan struct{}, 1)
+	hub.SetUserCheckHandler(func(ctx context.Context, userID string) { m.CheckUser(ctx, userID); checked <- struct{}{} })
+	alice := requests[0].UserID
+	seated := func(step string, want bool) {
+		t.Helper()
+		hub.Dispatch(Event{Type: EventUserCheck, UserID: alice}) // as delivered by the bus
+		select {
+		case <-checked:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: not checked", step)
+		}
+		state := m.GetState(room)
+		if state == nil {
+			t.Fatalf("%s: the call ended", step)
+		}
+		got := map[string]bool{}
+		for _, p := range state.Peers {
+			got[p.UserID] = true
+		}
+		if got[alice] != want || !got[requests[1].UserID] {
+			t.Fatalf("%s: seated %v, want the user %v and the other one", step, got, want)
+		}
+	}
+	for _, r := range requests {
+		if _, err := m.Join(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seated("a valid session", true)
+	if err := st.Sessions().DeleteUserSessions(ctx, alice); err != nil {
+		t.Fatal(err)
+	}
+	seated("an ended session", false)
+	u, err := st.Users().GetUserByID(ctx, alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Sessions().CreateSession(ctx, &store.Session{TokenHash: "session-again", UserID: alice, CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Hour)}, u.PasswordHash); err != nil {
+		t.Fatal(err)
+	}
+	again := requests[0]
+	again.SessionHash = "session-again"
+	if _, err := m.Join(ctx, again); err != nil {
+		t.Fatal(err)
+	}
+	seated("signed in again", true)
 }

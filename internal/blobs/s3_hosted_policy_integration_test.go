@@ -55,7 +55,7 @@ func TestS3StoreHostedPolicyIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, k := range []string{"att_hosted_one", "att_hosted_two"} {
-		if _, err := hosted.Put(org, k, bytes.NewReader([]byte("member file")), 1<<20, PutOptions{}); err != nil {
+		if _, err := hosted.Put(context.Background(), org, k, bytes.NewReader([]byte("member file")), 1<<20, PutOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}

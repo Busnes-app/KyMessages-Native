@@ -25,7 +25,8 @@ import {
 } from 'lucide-react';
 import '../styles/chat.css';
 import type { SessionUser } from '../dto';
-import { orgNotActive, type Unavailable } from '../orgActive';
+import { adoptSignIn, type Mark } from '../localData';
+import { sessionState, type Unavailable } from '../orgActive';
 import {
   ChatRequestError,
   ChatSocket,
@@ -38,6 +39,7 @@ import {
   fetchBootstrap,
   fetchDirectoryUsers,
   fetchMessage,
+  fetchMessageStates,
   fetchMessages,
   fetchRoomDetail,
   fetchRoomLobby,
@@ -90,6 +92,7 @@ import {
   type ChatCurrentUser,
   type ChatDirectoryUser,
   type ChatMessage,
+  type ChatMessagesPage,
   type ChatPushConfig,
   type ChatRoomDetail,
   type ChatRoomSummary,
@@ -101,18 +104,18 @@ import {
 import { ChatSidebar } from '../components/chat/ChatSidebar';
 import { MessageRow, attachmentSummary, attachmentView, editProvenance } from '../components/chat/MessageRow';
 import { RoomDetailsDrawer, type DrawerTab } from '../components/chat/RoomDetailsDrawer';
-import { CreateChannelModal, SearchModal, StartDMModal } from '../components/chat/ChatModals';
+import { addressTold, CreateChannelModal, FirstCallModal, rememberAddressTold, SearchModal, StartDMModal } from '../components/chat/ChatModals';
 import { encryptionOff } from '../chat/keyring';
 import { EncryptionIdentityGate, IdentityChangedBanner, useIdentityStatus, VerifyAnotherDevice } from '../components/chat/EncryptionIdentity';
 import { BotDevices } from '../components/chat/BotDevices';
 import { searchIndexFor } from '../chat/searchIndex';
-import { callCrypto, changedMembers, checkRoomIdentities, dropUnsent, encryptionReadyFor, keyGeneration, keysArrivedFor, listUnsent, onEncryptionPending, onRoomKeys, openMessages, readUnsent, receiveRoomKeys, refuseUnsent, retryable, roomMemberLeft, saveUnsent, startE2EE } from '../chat/e2ee';
+import { callCrypto, changedMembers, checkRoomIdentities, dropUnsent, encryptionReadyFor, keyGeneration, keysArrivedFor, listUnsent, onEncryptionPending, onRoomKeys, openMessages, readUnsent, receiveRoomKeys, refuseUnsent, retryable, roomMemberLeft, saveUnsent, SignedOut, startE2EE } from '../chat/e2ee';
 import { holdPage, releasePage } from '../chat/leaveGuard';
 import { canResend, isFresh, limitSend, lockSend, refused } from '../chat/unsentSends';
 import { NoRecipient } from '../crypto/engine';
 import { AddedSince, type UnsentMessage } from '../crypto/unsent';
 import { CallAudioLayer, CallStage } from '../components/chat/CallStage';
-import { CALL_LOST, HybridCallController, type HybridCallSnapshot } from '../rtc/hybridCall';
+import { HybridCallController, type HybridCallSnapshot } from '../rtc/hybridCall';
 import { framesSupported, UNSUPPORTED_BROWSER } from '../rtc/callE2EE';
 import { workspaceTitle } from '../brand';
 import { AppRail, type SuiteApp } from '../components/AppRail';
@@ -137,7 +140,8 @@ interface ChatProps {
   isActive?: boolean;
   onOpenSettings?: () => void;
   onLogout?: () => void;
-  onAuthRevoked?: () => void;
+  /** The session is over; `keep` when it only ran out, so this browser keeps what it stored. */
+  onAuthRevoked?: (keep?: boolean, seen?: Mark) => void;
   onActiveCallChange?: (summary: ActiveCallSummary | null) => void;
   /** The socket is (or is no longer) closed as unavailable: App hides every signed-in view. */
   onUnavailableChange?: (unavailable: Unavailable) => void;
@@ -161,6 +165,16 @@ interface RoomMessageBucket {
   loaded: boolean;
   hasGapAfter?: boolean;
 }
+
+/** The newest stored message a list holds, whatever is missing before it. */
+const newestSeq = (bucket: RoomMessageBucket | undefined): number =>
+  (bucket?.messages ?? []).reduce((max, m) => (m.delivery.kind === 'synced' && m.seq > max ? m.seq : max), 0);
+
+/** Runs fn once what was just set is on the page. */
+const onceDrawn = (fn: () => void) => requestAnimationFrame(() => requestAnimationFrame(fn));
+
+/** Pages of missed messages added to a list; a room that missed more starts again at its newest page. */
+const CATCH_UP_PAGES = 5;
 
 // `ready` holds the encrypted file's descriptor, key included; an `error` with an attachmentId is a
 // staged upload whose key this tab never had (a reload, another tab), which can only be removed.
@@ -253,9 +267,11 @@ export const Chat: React.FC<ChatProps> = ({
   const [sfuAvailable, setSfuAvailable] = useState(false);
   const [lobbyByRoom, setLobbyByRoom] = useState<Record<string, LobbyGuest[]>>({});
   const [callSnap, setCallSnap] = useState<HybridCallSnapshot | null>(null);
-  const [lostCall, setLostCall] = useState<{ roomId: string; video: boolean; left: boolean } | null>(null);
+  const [lostCall, setLostCall] = useState<{ roomId: string; video: boolean; why: string; left: boolean } | null>(null);
   const [callExpanded, setCallExpanded] = useState(false);
   const [joiningCall, setJoiningCall] = useState(false);
+  // Before the first call in this browser: what a direct call shows the others (FirstCallModal).
+  const [firstCall, setFirstCall] = useState<{ roomId: string; withVideo: boolean } | null>(null);
   const [guestLinkBanner, setGuestLinkBanner] = useState<{ roomId: string; url: string; copied: boolean } | null>(null);
   const [pushConfig, setPushConfig] = useState<ChatPushConfig>({ available: false, vapid_public_key: '' });
   const [pushState, setPushState] = useState<PushState>({ kind: 'unavailable' });
@@ -284,7 +300,18 @@ export const Chat: React.FC<ChatProps> = ({
   const nearBottomRef = useRef(true);
   const activeRoomIdRef = useRef<string | null>(null);
   const currentUserRef = useRef<ChatCurrentUser | null>(null);
+  const signedInAs = useRef(user?.id);
   const bucketsRef = useRef<Record<string, RoomMessageBucket>>({});
+  // Loaded rooms that may have missed messages since the one at `after`; `mark` counts the times.
+  const behindRef = useRef<Record<string, { after: number; mark: number }>>({});
+  const catchingUpRef = useRef(new Map<string, { divider: boolean }>());
+  // Loaded rooms whose messages may have been edited or deleted while the socket was gone.
+  const uncheckedRef = useRef(new Map<string, { running: boolean }>());
+  const [connection, setConnection] = useState(0); // counts the times the socket said hello
+  const interruptionsRef = useRef(0); // and the times it went or came back
+  const historyLoadsRef = useRef(new Set<{ roomId: string; missed: boolean }>());
+  const socketLiveRef = useRef(false);
+  const memberTimerRef = useRef<number | undefined>(undefined);
   const pendingEdits = useRef(new Map<string, string>());
   const editReads = useRef<AbortController | undefined>(undefined);
   useEffect(() => {
@@ -318,6 +345,8 @@ export const Chat: React.FC<ChatProps> = ({
   const [strandedSends, setStrandedSends] = useState<UnsentMessage[]>([]);
   const drawerOpenRef = useRef(false);
   const highlightTimerRef = useRef<number | null>(null);
+  // The room whose list is on its way to a message: until it is there, nothing else scrolls it.
+  const jumpingRef = useRef<string | null>(null);
   const isActiveRef = useRef(isActive);
   const onAuthRevokedRef = useRef(onAuthRevoked);
   const onActiveCallChangeRef = useRef(onActiveCallChange);
@@ -644,25 +673,31 @@ export const Chat: React.FC<ChatProps> = ({
     };
   }, [flushAllReadCursors]);
 
+  /** Whether the list holds everything up to the room's newest message: only then may its read mark move. */
+  const isCurrent = useCallback((roomId: string) => {
+    const bucket = bucketsRef.current[roomId];
+    return Boolean(bucket?.loaded && !bucket.hasGapAfter && !behindRef.current[roomId]);
+  }, []);
+
+  const readToNewest = useCallback(
+    (roomId: string) => {
+      if (isCurrent(roomId)) syncReadCursor(roomId, newestSeq(bucketsRef.current[roomId]));
+    },
+    [isCurrent, syncReadCursor],
+  );
+
   const scrollToBottom = useCallback(() => {
     const el = timelineRef.current;
     if (el) {
       el.scrollTop = el.scrollHeight;
     }
     nearBottomRef.current = true;
+    jumpingRef.current = null;
     setShowJumpLatest(false);
     setMissedCount(0);
     const rid = activeRoomIdRef.current;
-    if (rid) {
-      const msgs = bucketsRef.current[rid]?.messages ?? [];
-      for (let i = msgs.length - 1; i >= 0; i--) {
-        if (msgs[i].delivery.kind === 'synced') {
-          void syncReadCursor(rid, msgs[i].seq);
-          break;
-        }
-      }
-    }
-  }, [syncReadCursor]);
+    if (rid) readToNewest(rid);
+  }, [readToNewest]);
 
   const highlightAndScrollSeq = useCallback((seq: number): boolean => {
     const root = timelineRef.current;
@@ -674,15 +709,29 @@ export const Chat: React.FC<ChatProps> = ({
     target.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'center' });
     setHighlightedSeq(seq);
     if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
-    highlightTimerRef.current = window.setTimeout(() => setHighlightedSeq(null), 1900);
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedSeq(null);
+      jumpingRef.current = null; // where the reader is now, the scroll position says
+    }, 1900);
     return true;
+  }, []);
+
+  /** Reads a page; when the socket was not there all the while, its messages may have changed unseen. */
+  const fetchPage = useCallback(async (roomId: string, opts: Parameters<typeof fetchMessages>[1]) => {
+    const before = interruptionsRef.current;
+    const page = await fetchMessages(roomId, opts);
+    if (before !== interruptionsRef.current || !socketLiveRef.current) uncheckedRef.current.set(roomId, { running: false });
+    return page;
   }, []);
 
   const jumpToMessageSeq = useCallback(
     async (roomId: string, seq: number) => {
+      jumpingRef.current = roomId;
+      const run = catchingUpRef.current.get(roomId);
+      if (run) run.divider = false;
       if (highlightAndScrollSeq(seq)) return;
       try {
-        const page = await fetchMessages(roomId, { before: seq + 25, limit: 50 });
+        const page = await fetchPage(roomId, { before: seq + 25, limit: 50 });
         if (activeRoomIdRef.current !== roomId) return;
         let hasGap = false;
         setBuckets((prev) => {
@@ -690,7 +739,10 @@ export const Chat: React.FC<ChatProps> = ({
           const syncedExisting = existing.filter((m) => m.delivery.kind === 'synced');
           const minExistingSeq = syncedExisting.length > 0 ? syncedExisting[0].seq : 0;
           const maxPageSeq = page.messages.length > 0 ? page.messages[page.messages.length - 1].seq : 0;
-          const isContiguous = syncedExisting.length === 0 || maxPageSeq >= minExistingSeq - 1;
+          const minPageSeq = page.messages.length > 0 ? page.messages[0].seq : 0;
+          const isContiguous =
+            syncedExisting.length === 0 ||
+            (maxPageSeq >= minExistingSeq - 1 && minPageSeq <= syncedExisting[syncedExisting.length - 1].seq + 1);
           hasGap = !isContiguous && syncedExisting.length > 0;
           return {
             ...prev,
@@ -715,15 +767,17 @@ export const Chat: React.FC<ChatProps> = ({
         requestAnimationFrame(() => {
           requestAnimationFrame(() => {
             if (!highlightAndScrollSeq(seq)) {
+              jumpingRef.current = null;
               setBannerError('Referenced message is no longer available.');
             }
           });
         });
       } catch {
+        jumpingRef.current = null;
         setBannerError('Could not load referenced message.');
       }
     },
-    [highlightAndScrollSeq],
+    [fetchPage, highlightAndScrollSeq],
   );
 
   const refreshRoomsList = useCallback(async () => {
@@ -735,8 +789,9 @@ export const Chat: React.FC<ChatProps> = ({
     }
   }, []);
 
-  const refreshRoomDetail = useCallback(async (roomId: string) => {
-    setLoadingDetail(true);
+  /** quiet: for the identity check alone, with the panel closed; the next event asks again. */
+  const refreshRoomDetail = useCallback(async (roomId: string, quiet = false) => {
+    if (!quiet) setLoadingDetail(true);
     try {
       const detail = await fetchRoomDetail(roomId);
       if (activeRoomIdRef.current === roomId) {
@@ -745,18 +800,243 @@ export const Chat: React.FC<ChatProps> = ({
         checkRoomIdentities(roomId);
       }
     } catch (e) {
-      setBannerError(e instanceof Error ? e.message : 'Could not load room details');
+      if (!quiet) setBannerError(e instanceof Error ? e.message : 'Could not load room details');
     } finally {
-      setLoadingDetail(false);
+      if (!quiet) setLoadingDetail(false);
     }
   }, []);
+
+  /** The members changed: at once for the open panel, else once for a burst of changes. */
+  const membersChanged = useCallback(
+    (roomId: string) => {
+      if (activeRoomIdRef.current !== roomId) return;
+      if (drawerOpenRef.current) {
+        void refreshRoomDetail(roomId);
+        return;
+      }
+      if (memberTimerRef.current !== undefined) return;
+      memberTimerRef.current = window.setTimeout(() => {
+        memberTimerRef.current = undefined;
+        const active = activeRoomIdRef.current;
+        if (active) void refreshRoomDetail(active, !drawerOpenRef.current);
+      }, 500);
+    },
+    [refreshRoomDetail],
+  );
+  useEffect(() => () => window.clearTimeout(memberTimerRef.current), []);
+
+  /** Shows a room at its newest messages, or at the first unread one. */
+  const showNewest = useCallback(
+    (roomId: string, divider: boolean) => {
+      const el = timelineRef.current;
+      if (!el || activeRoomIdRef.current !== roomId || pendingJumpRef.current?.roomId === roomId || jumpingRef.current === roomId) return;
+      const first = divider ? el.querySelector<HTMLElement>('.chat-unread-divider') : null;
+      if (first) {
+        first.scrollIntoView({ behavior: 'auto', block: 'center' });
+        nearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+        if (!nearBottomRef.current) {
+          setShowJumpLatest(true);
+          return;
+        }
+      }
+      el.scrollTop = el.scrollHeight;
+      nearBottomRef.current = true;
+      setShowJumpLatest(false);
+      if (isActiveRef.current) readToNewest(roomId);
+    },
+    [readToNewest],
+  );
+
+  /** From here on a loaded room may miss messages; it stays so until catchUpRoom has run. */
+  const markBehind = useCallback((roomId: string) => {
+    for (const load of historyLoadsRef.current) if (load.roomId === roomId) load.missed = true;
+    const bucket = bucketsRef.current[roomId];
+    if (!bucket?.loaded || bucket.hasGapAfter) return;
+    const known = behindRef.current[roomId];
+    if (known) known.mark++;
+    else behindRef.current[roomId] = { after: newestSeq(bucket), mark: 0 };
+  }, []);
+
+  /** Loads what a room behind missed, in order; it is current again once nothing newer is left. Returns what it read. */
+  const catchUpRoom = useCallback(
+    async (roomId: string, divider = false): Promise<ChatMessage[]> => {
+      const read: ChatMessage[] = [];
+      const running = catchingUpRef.current.get(roomId);
+      if (running) {
+        running.divider ||= divider;
+        return read;
+      }
+      const run = { divider };
+      catchingUpRef.current.set(roomId, run);
+      const signal = editReads.current?.signal;
+      let pages = 0;
+      let failures = 0;
+      let found = false;
+      try {
+        for (let behind = behindRef.current[roomId]; behind && !signal?.aborted; behind = behindRef.current[roomId]) {
+          const { after, mark } = behind;
+          const restart = after === 0 || pages >= CATCH_UP_PAGES;
+          let page: ChatMessagesPage;
+          try {
+            page = await fetchPage(roomId, restart ? { limit: 50, primary: true } : { after, limit: 100 });
+          } catch (e) {
+            if (signal?.aborted || (e instanceof ChatRequestError && (e.status === 403 || e.status === 404))) return read;
+            if (++failures >= 3) {
+              // Still behind: the next connection, message or visit tries again.
+              if (activeRoomIdRef.current === roomId) setBannerError('Could not load the newest messages');
+              return read;
+            }
+            await new Promise((r) => setTimeout(r, 1000 * 2 ** (failures - 1)));
+            continue;
+          }
+          // The history was loaded again, or a jump left it, meanwhile.
+          if (behindRef.current[roomId] !== behind) continue;
+          failures = 0;
+          read.push(...page.messages);
+          const newest = page.messages.at(-1)?.seq ?? 0;
+          found ||= newest > after;
+          setBuckets((prev) => {
+            const current = prev[roomId];
+            if (!current?.loaded || current.hasGapAfter) return prev;
+            const messages = restart
+              ? replaceMessageHistory(current.messages, page.messages)
+              : mergeMessageBatch(current.messages, page.messages);
+            // What arrived live after the page was read stays.
+            const live = restart ? current.messages.filter((m) => m.delivery.kind === 'synced' && m.seq > newest) : [];
+            return {
+              ...prev,
+              [roomId]: { ...current, messages: mergeMessageBatch(messages, live), hasMore: restart ? page.has_more : current.hasMore },
+            };
+          });
+          behind.after = Math.max(after, newest);
+          pages = restart ? 0 : pages + 1;
+          if (!restart && page.has_more) continue;
+          if (!socketLiveRef.current) break; // more may be missed until the socket is back
+          if (behind.mark === mark) delete behindRef.current[roomId];
+        }
+      } finally {
+        catchingUpRef.current.delete(roomId);
+      }
+      onceDrawn(() => {
+        if (activeRoomIdRef.current !== roomId || bucketsRef.current[roomId]?.hasGapAfter) return;
+        if (run.divider) showNewest(roomId, true);
+        else if (nearBottomRef.current && jumpingRef.current !== roomId) {
+          if (isActiveRef.current && document.visibilityState === 'visible') scrollToBottom();
+        } else if (found) setShowJumpLatest(true);
+      });
+      return read;
+    },
+    [fetchPage, scrollToBottom, showNewest],
+  );
+
+  /** One stored message by ID, from the primary; undefined when it is gone or cannot be read now. */
+  const readRow = useCallback(async (roomId: string, id: string): Promise<ChatMessage | undefined> => {
+    const signal = editReads.current?.signal;
+    for (let attempt = 0; attempt < 3 && !signal?.aborted; attempt++) {
+      try {
+        const deadline = AbortSignal.timeout(8_000);
+        const row = await fetchMessage(roomId, id, signal ? AbortSignal.any([signal, deadline]) : deadline);
+        return signal?.aborted ? undefined : row;
+      } catch (e) {
+        if (signal?.aborted || (e instanceof ChatRequestError && (e.status === 403 || e.status === 404))) return undefined;
+        if (attempt < 2) await new Promise((r) => setTimeout(r, 1000 * 2 ** attempt));
+      }
+    }
+    return undefined;
+  }, []);
+
+  // Read slim edits from the primary. Keep the invalidation until an in-flight history page
+  // installs the affected row, without inserting rows outside the visible history slice.
+  // False when the message in the list could not be read.
+  const refetchRow = useCallback(
+    async (roomId: string, id?: string) => {
+      if (!id) {
+        markBehind(roomId);
+        void catchUpRoom(roomId);
+        return true;
+      }
+      if (!bucketsRef.current[roomId]?.messages.some((m) => m.id === id)) {
+        forgetIndexed(id);
+        const pending = pendingEdits.current;
+        pending.delete(id);
+        pending.set(id, roomId);
+        if (pending.size > 1000) {
+          const oldest = pending.keys().next().value;
+          if (oldest !== undefined) pending.delete(oldest);
+        }
+        return true;
+      }
+      const row = await readRow(roomId, id);
+      if (!row) return false;
+      setBuckets((prev) => {
+        const current = prev[roomId];
+        if (!current?.messages.some((m) => m.id === id)) return prev;
+        return { ...prev, [roomId]: { ...current, messages: upsertMessage(current.messages, row) } };
+      });
+      return true;
+    },
+    [catchUpRoom, forgetIndexed, markBehind, readRow],
+  );
+
+  /** Asks what became of the messages held in a room while the socket was gone: deleted ones go, edited ones are read again. */
+  const checkHeld = useCallback(
+    async (roomId: string) => {
+      const check = uncheckedRef.current.get(roomId);
+      if (!check || check.running) return;
+      check.running = true;
+      const signal = editReads.current?.signal;
+      const valid = () => !signal?.aborted && uncheckedRef.current.get(roomId) === check;
+      try {
+        let complete = true;
+        const held = (bucketsRef.current[roomId]?.messages ?? []).filter((m) => m.delivery.kind === 'synced' && !m.deleted_at).reverse();
+        let answered = held.length === 0; // nothing about any of them: the user is not in the room for now
+        for (let i = 0; i < held.length; i += 50) {
+          const part = new Map(held.slice(i, i + 50).map((m) => [m.id, m]));
+          const states = await fetchMessageStates([...part.keys()]);
+          if (!valid()) return;
+          answered ||= states.length > 0;
+          const gone = new Set(states.filter((s) => s.deleted).map((s) => s.id));
+          if (gone.size > 0) {
+            const at = Date.now();
+            for (const id of gone) {
+              forgetIndexed(id);
+              rememberDeleted(id, at);
+            }
+            setBuckets((prev) => {
+              const current = prev[roomId];
+              if (!current) return prev;
+              return { ...prev, [roomId]: { ...current, messages: current.messages.map((m) => (gone.has(m.id) && !m.deleted_at ? tombstone(m, at) : m)) } };
+            });
+          }
+          for (const s of states) {
+            if (s.deleted || s.edited_at <= (part.get(s.id)?.edited_at ?? 0)) continue;
+            if (!(await refetchRow(roomId, s.id))) complete = false;
+            if (!valid()) return;
+          }
+        }
+        if (complete && answered) uncheckedRef.current.delete(roomId);
+      } catch {
+        // Not checked yet: the next connection, visit or change of the list asks again.
+      } finally {
+        check.running = false;
+      }
+    },
+    [forgetIndexed, refetchRow],
+  );
+
+  // Once drawn, so that the check sees every message that is in the open room's list by then.
+  useEffect(() => {
+    if (activeRoomId && activeBucket?.loaded && socketLiveRef.current) void checkHeld(activeRoomId);
+  }, [activeBucket, activeRoomId, checkHeld, connection]);
 
   const loadRoomHistory = useCallback(
     async (roomId: string, hasUnreadDivider = false) => {
       setLoadingMessages(true);
       setBannerError('');
+      const load = { roomId, missed: false };
+      historyLoadsRef.current.add(load);
       try {
-        const page = await fetchMessages(roomId, { limit: 50 });
+        const page = await fetchPage(roomId, { limit: 50 });
         setBuckets((prev) => {
           const prevBucket = prev[roomId];
           const messages = prevBucket?.hasGapAfter
@@ -772,115 +1052,35 @@ export const Chat: React.FC<ChatProps> = ({
             },
           };
         });
-        if (activeRoomIdRef.current !== roomId) return;
-        const latestSeq = page.messages.length > 0 ? page.messages[page.messages.length - 1].seq : 0;
-        if (pendingJumpRef.current?.roomId === roomId) return;
-        requestAnimationFrame(() => {
-          const el = timelineRef.current;
-          if (!el) return;
-          if (hasUnreadDivider) {
-            const divider = el.querySelector<HTMLElement>('.chat-unread-divider');
-            if (divider) {
-              divider.scrollIntoView({ behavior: 'auto', block: 'center' });
-              const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-              nearBottomRef.current = nearBottom;
-              if (!nearBottom) {
-                setShowJumpLatest(true);
-                return;
-              }
-            }
-          }
-          el.scrollTop = el.scrollHeight;
-          nearBottomRef.current = true;
-          setShowJumpLatest(false);
-          if (latestSeq > 0 && isActiveRef.current) {
-            void syncReadCursor(roomId, latestSeq);
-          }
-        });
+        delete behindRef.current[roomId];
+        // A message came, or the socket went, while the page was on its way: ask for what followed it.
+        if (load.missed || !socketLiveRef.current) {
+          behindRef.current[roomId] = { after: page.messages.at(-1)?.seq ?? 0, mark: 0 };
+          if (activeRoomIdRef.current === roomId) void catchUpRoom(roomId, hasUnreadDivider);
+        }
+        onceDrawn(() => showNewest(roomId, hasUnreadDivider));
       } catch (e) {
         if (activeRoomIdRef.current === roomId) {
           setBannerError(e instanceof Error ? e.message : 'Could not load messages');
         }
       } finally {
+        historyLoadsRef.current.delete(load);
         setLoadingMessages(false);
       }
     },
-    [syncReadCursor],
+    [catchUpRoom, fetchPage, showNewest],
   );
 
-  const catchUpRoom = useCallback(
-    async (roomId: string) => {
-      const bucket = bucketsRef.current[roomId];
-      const maxSeq = (bucket?.messages ?? []).reduce(
-        (acc, m) => (m.delivery.kind === 'synced' && m.seq > acc ? m.seq : acc),
-        0,
-      );
-      try {
-        const page =
-          maxSeq > 0
-            ? await fetchMessages(roomId, { after: maxSeq, limit: 100 })
-            : await fetchMessages(roomId, { limit: 50 });
-        if (page.messages.length === 0) return;
-        setBuckets((prev) => ({
-          ...prev,
-          [roomId]: {
-            messages: mergeMessageBatch(prev[roomId]?.messages ?? [], page.messages),
-            hasMore: prev[roomId]?.hasMore ?? page.has_more,
-            loaded: true,
-          },
-        }));
-        const visible = isActiveRef.current && (typeof document === 'undefined' || document.visibilityState === 'visible');
-        if (visible && activeRoomIdRef.current === roomId && nearBottomRef.current) {
-          const latest = page.messages[page.messages.length - 1].seq;
-          void syncReadCursor(roomId, latest);
-          requestAnimationFrame(scrollToBottom);
-        }
-      } catch {
-        // Transient catch-up failure; next event or room switch will retry.
-      }
-    },
-    [scrollToBottom, syncReadCursor],
-  );
+  /** The socket is down, or up again: every loaded room may have missed messages, and so may every load under way. */
+  const markAllBehind = useCallback(() => {
+    interruptionsRef.current++;
+    for (const roomId of Object.keys(bucketsRef.current)) {
+      markBehind(roomId);
+      uncheckedRef.current.set(roomId, { running: false });
+    }
+    for (const load of historyLoadsRef.current) load.missed = true;
+  }, [markBehind]);
 
-  // Read slim edits from the primary. Keep the invalidation until an in-flight history page
-  // installs the affected row, without inserting rows outside the visible history slice.
-  const refetchRow = useCallback(
-    async (roomId: string, id?: string) => {
-      if (!id) {
-        void catchUpRoom(roomId);
-        return;
-      }
-      if (!bucketsRef.current[roomId]?.messages.some((m) => m.id === id)) {
-        forgetIndexed(id);
-        const pending = pendingEdits.current;
-        pending.delete(id);
-        pending.set(id, roomId);
-        if (pending.size > 1000) {
-          const oldest = pending.keys().next().value;
-          if (oldest !== undefined) pending.delete(oldest);
-        }
-        return;
-      }
-      const signal = editReads.current?.signal;
-      for (let attempt = 0; attempt < 3 && !signal?.aborted; attempt++) {
-        try {
-          const deadline = AbortSignal.timeout(8_000);
-          const row = await fetchMessage(roomId, id, signal ? AbortSignal.any([signal, deadline]) : deadline);
-          if (signal?.aborted) return;
-          setBuckets((prev) => {
-            const current = prev[roomId];
-            if (!current?.messages.some((m) => m.id === id)) return prev;
-            return { ...prev, [roomId]: { ...current, messages: upsertMessage(current.messages, row) } };
-          });
-          return;
-        } catch (e) {
-          if (signal?.aborted || (e instanceof ChatRequestError && (e.status === 403 || e.status === 404))) return;
-          if (attempt < 2) await new Promise((r) => setTimeout(r, 1000 * 2 ** attempt));
-        }
-      }
-    },
-    [catchUpRoom, forgetIndexed],
-  );
   useEffect(() => {
     for (const [id, roomId] of pendingEdits.current) {
       if (buckets[roomId]?.messages.some((m) => m.id === id)) {
@@ -890,10 +1090,93 @@ export const Chat: React.FC<ChatProps> = ({
     }
   }, [buckets, refetchRow]);
 
+  /** A new message, from the socket or, for one too long for it, read by its ID. */
+  const messageArrived = useCallback(
+    (roomId: string, incoming: ChatMessage) => {
+      const isOpen = activeRoomIdRef.current === roomId;
+      const held = bucketsRef.current[roomId];
+      const gap = Boolean(held?.hasGapAfter);
+      if (gap || (!held?.loaded && !isOpen)) {
+        for (const load of historyLoadsRef.current) if (load.roomId === roomId) load.missed = true;
+      }
+      setBuckets((prev) => {
+        const current = prev[roomId];
+        if (!current?.loaded && !isOpen) return prev;
+        // If the user is viewing a non-contiguous historical jump slice, keep it
+        // untouched until they click "Jump to latest" so we never create a silent gap.
+        if (current?.hasGapAfter) return prev;
+        return {
+          ...prev,
+          [roomId]: {
+            messages: upsertMessage(current?.messages ?? [], incoming),
+            hasMore: current?.hasMore ?? false,
+            hasGapAfter: false,
+            loaded: current?.loaded ?? false,
+          },
+        };
+      });
+      // Clear typing state for sender immediately on message receipt.
+      setTypingByRoom((prev) => {
+        const roomTyping = prev[roomId];
+        if (!roomTyping || !(incoming.sender_id in roomTyping)) return prev;
+        const copy = { ...roomTyping };
+        delete copy[incoming.sender_id];
+        return { ...prev, [roomId]: copy };
+      });
+
+      const isViewing =
+        isActiveRef.current && (typeof document === 'undefined' || document.visibilityState === 'visible') && isOpen;
+      const isSelf = incoming.sender_id === currentUserRef.current?.id;
+      const markAsReadNow = isSelf || (isViewing && nearBottomRef.current && isCurrent(roomId));
+
+      setRooms((prev) =>
+        prev.map((r) => {
+          if (r.id !== roomId) return r;
+          const nextLastSeq = Math.max(r.last_seq, incoming.seq);
+          const nextReadSeq = markAsReadNow ? Math.max(r.last_read_seq, incoming.seq) : r.last_read_seq;
+          return {
+            ...r,
+            last_seq: nextLastSeq,
+            last_read_seq: nextReadSeq,
+            unread_count: Math.max(0, nextLastSeq - nextReadSeq),
+          };
+        }),
+      );
+
+      if (isViewing && !isSelf) {
+        setSrAnnouncement(`${incoming.sender_name || 'Member'}: ${incoming.body}`);
+      }
+
+      if (isSelf) {
+        // CreateMessage already advances the sender's read cursor server-side.
+        noteReadCursorSynced(roomId, incoming.seq);
+      } else if (markAsReadNow) {
+        syncReadCursor(roomId, incoming.seq);
+      }
+      if (isViewing && nearBottomRef.current && !gap) {
+        requestAnimationFrame(scrollToBottom);
+      } else if (isViewing && !isSelf) {
+        setShowJumpLatest(true);
+        setMissedCount((c) => c + 1);
+      }
+    },
+    [isCurrent, noteReadCursorSynced, scrollToBottom, syncReadCursor],
+  );
+
   const handleWsEvent = useCallback(
     (event: WsServerEvent) => {
       switch (event.kind) {
-        case 'hello':
+        case 'hello': {
+          // The server sends this connection every event from here on.
+          markAllBehind();
+          setConnection((n) => n + 1);
+          const open = activeRoomIdRef.current;
+          if (!open) return;
+          if (behindRef.current[open]) void catchUpRoom(open);
+          else if (![...historyLoadsRef.current].some((l) => l.roomId === open) && !bucketsRef.current[open]?.loaded) void loadRoomHistory(open);
+          membersChanged(open);
+          return;
+        }
         case 'pong':
           return;
         case 'auth.revoked':
@@ -906,81 +1189,21 @@ export const Chat: React.FC<ChatProps> = ({
           receiveRoomKeys();
           return;
         case 'message.new': {
-          if (event.refetch || !event.message) {
-            if (bucketsRef.current[event.roomId]?.loaded) {
-              void catchUpRoom(event.roomId);
-            } else {
-              void refreshRoomsList();
-            }
+          if (event.message) {
+            messageArrived(event.roomId, event.message);
+            // An earlier try to catch up failed.
+            if (behindRef.current[event.roomId] && activeRoomIdRef.current === event.roomId) void catchUpRoom(event.roomId);
             return;
           }
-          const incoming = event.message;
-          setBuckets((prev) => {
-            const current = prev[event.roomId];
-            if (!current?.loaded && activeRoomIdRef.current !== event.roomId) {
-              return prev;
-            }
-            // If the user is viewing a non-contiguous historical jump slice, keep it
-            // untouched until they click "Jump to latest" so we never create a silent gap.
-            if (current?.hasGapAfter) {
-              return prev;
-            }
-            return {
-              ...prev,
-              [event.roomId]: {
-                messages: upsertMessage(current?.messages ?? [], incoming),
-                hasMore: current?.hasMore ?? false,
-                hasGapAfter: false,
-                loaded: true,
-              },
-            };
-          });
-          // Clear typing state for sender immediately on message receipt.
-          setTypingByRoom((prev) => {
-            const roomTyping = prev[event.roomId];
-            if (!roomTyping || !(incoming.sender_id in roomTyping)) return prev;
-            const copy = { ...roomTyping };
-            delete copy[incoming.sender_id];
-            return { ...prev, [event.roomId]: copy };
-          });
-
-          const isViewing =
-            isActiveRef.current &&
-            (typeof document === 'undefined' || document.visibilityState === 'visible') &&
-            activeRoomIdRef.current === event.roomId;
-          const isSelf = incoming.sender_id === currentUserRef.current?.id;
-          const markAsReadNow = isSelf || (isViewing && nearBottomRef.current);
-
-          setRooms((prev) =>
-            prev.map((r) => {
-              if (r.id !== event.roomId) return r;
-              const nextLastSeq = Math.max(r.last_seq, incoming.seq);
-              const nextReadSeq = markAsReadNow ? Math.max(r.last_read_seq, incoming.seq) : r.last_read_seq;
-              return {
-                ...r,
-                last_seq: nextLastSeq,
-                last_read_seq: nextReadSeq,
-                unread_count: Math.max(0, nextLastSeq - nextReadSeq),
-              };
-            }),
-          );
-
-          if (isViewing && !isSelf) {
-            setSrAnnouncement(`${incoming.sender_name || 'Member'}: ${incoming.body}`);
-          }
-
-          if (isSelf) {
-            // CreateMessage already advances the sender's read cursor server-side.
-            noteReadCursorSynced(event.roomId, incoming.seq);
-          } else if (markAsReadNow) {
-            syncReadCursor(event.roomId, incoming.seq);
-          }
-          if (isViewing && nearBottomRef.current) {
-            requestAnimationFrame(scrollToBottom);
-          } else if (isViewing && !isSelf) {
-            setShowJumpLatest(true);
-            setMissedCount((c) => c + 1);
-          }
+          // Too long for the socket. Until it is here, nothing after it may move the read mark.
+          const { roomId, messageId } = event;
+          markBehind(roomId);
+          void (async () => {
+            const read = activeRoomIdRef.current === roomId ? await catchUpRoom(roomId) : [];
+            const row = read.find((m) => m.id === messageId) ?? (messageId ? await readRow(roomId, messageId) : undefined);
+            if (row) messageArrived(roomId, row);
+            else void refreshRoomsList();
+          })();
           return;
         }
         case 'message.edit': {
@@ -1048,6 +1271,8 @@ export const Chat: React.FC<ChatProps> = ({
           // Every send lists the room's devices afresh; a departure also starts a new session.
           if (event.action === 'removed') roomMemberLeft(event.roomId);
           if (self && event.action === 'removed') {
+            markBehind(event.roomId); // should they come back
+            uncheckedRef.current.set(event.roomId, { running: false });
             updateCallState(event.roomId, null);
             setRooms((prev) => prev.filter((r) => r.id !== event.roomId));
             if (activeRoomIdRef.current === event.roomId) {
@@ -1057,9 +1282,7 @@ export const Chat: React.FC<ChatProps> = ({
             return;
           }
           if (self) void refreshRoomsList();
-          if (drawerOpenRef.current && activeRoomIdRef.current === event.roomId) {
-            void refreshRoomDetail(event.roomId);
-          }
+          membersChanged(event.roomId);
           return;
         }
         case 'room.updated': {
@@ -1071,9 +1294,7 @@ export const Chat: React.FC<ChatProps> = ({
           setRooms((prev) =>
             prev.map((r) => (r.id === updated.id ? { ...r, name: updated.name, topic: updated.topic } : r)),
           );
-          if (drawerOpenRef.current && activeRoomIdRef.current === updated.id) {
-            setRoomDetail((prev) => (prev ? { ...prev, room: updated } : prev));
-          }
+          setRoomDetail((prev) => (prev?.room.id === updated.id ? { ...prev, room: updated } : prev));
           return;
         }
         case 'room.closed': {
@@ -1168,7 +1389,7 @@ export const Chat: React.FC<ChatProps> = ({
         }
       }
     },
-    [catchUpRoom, forgetIndexed, noteReadCursorSynced, refetchRow, refreshRoomDetail, refreshRoomsList, scrollToBottom, syncReadCursor, updateCallState],
+    [catchUpRoom, forgetIndexed, loadRoomHistory, markAllBehind, markBehind, membersChanged, messageArrived, noteReadCursorSynced, readRow, refetchRow, refreshRoomDetail, refreshRoomsList, updateCallState],
   );
 
   // Initial bootstrap + WebSocket connection.
@@ -1177,18 +1398,32 @@ export const Chat: React.FC<ChatProps> = ({
     // A suite link (POST /api/suite/chat) opens the app on #dm=<user id>; read it before the
     // room hash replaces it.
     const dmTarget = window.location.hash.match(/^#dm=([A-Za-z0-9_-]{1,128})$/)?.[1];
+    // Somebody else has signed in in another tab: this one leaves, and what is stored here is theirs.
+    const somebodyElse = (id: string) => {
+      const mine = signedInAs.current ?? currentUserRef.current?.id;
+      if (mine === undefined || mine === id) return false;
+      onAuthRevokedRef.current?.(true);
+      return true;
+    };
     const init = async () => {
       try {
         const [boot, users] = await Promise.all([
           fetchBootstrap(() => ({ calls: activeCallsRef.current, revisions: callRevisionsRef.current })),
           fetchDirectoryUsers().catch(() => [] as ChatDirectoryUser[]),
         ]);
-        if (cancelled) return;
+        if (cancelled || somebodyElse(boot.user.id)) return;
         // Start this browser's encryption device before any room's messages are opened.
         if (!encryptionOff()) void startE2EE(boot.user.id).then(() => {
           if (!cancelled) setE2eeReady(true);
-        }, () => {
-          if (!cancelled && !encryptionReadyFor(boot.user.id)) setBannerError(E2EE_START_ERROR);
+        }, (e: unknown) => {
+          if (cancelled) return;
+          if (e instanceof SignedOut) {
+            void sessionState().then(({ state, mark }) => {
+              if (cancelled) return;
+              if (state === 'ended' || state === 'expired') onAuthRevokedRef.current?.(state === 'expired', mark);
+              else setBannerError(E2EE_START_ERROR); // another tab signed in, for example: the reconnect starts it
+            });
+          } else if (!encryptionReadyFor(boot.user.id)) setBannerError(E2EE_START_ERROR);
         });
         setCurrentUser(boot.user);
         setTenantId(boot.tenant?.id || '');
@@ -1245,9 +1480,15 @@ export const Chat: React.FC<ChatProps> = ({
     void init();
 
     const sock = new ChatSocket({
-      orgNotActive,
+      sessionState,
+      onSignedOut: (ended, mark) => {
+        if (!cancelled) onAuthRevokedRef.current?.(!ended, mark);
+      },
       onStatus: (status) => {
-        if (!cancelled) setWsStatus(status);
+        if (cancelled) return;
+        socketLiveRef.current = status === 'live';
+        if (status !== 'live') markAllBehind();
+        setWsStatus(status);
       },
       onEvent: (ev) => {
         if (!cancelled) handleWsEvent(ev);
@@ -1258,6 +1499,8 @@ export const Chat: React.FC<ChatProps> = ({
           try {
             const boot = await fetchBootstrap(() => ({ calls: activeCallsRef.current, revisions: callRevisionsRef.current }));
             if (cancelled) return;
+            if (somebodyElse(boot.user.id)) return;
+            adoptSignIn(boot.user.id);
             // Mail may have arrived while offline, or the device may not have started.
             if (!encryptionOff()) void startE2EE(boot.user.id).then(receiveRoomKeys, () => undefined);
             for (const r of boot.rooms) noteReadCursorSynced(r.id, r.last_read_seq);
@@ -1285,10 +1528,6 @@ export const Chat: React.FC<ChatProps> = ({
             void refreshRoomsList();
           }
         })();
-        const active = activeRoomIdRef.current;
-        if (active) {
-          void catchUpRoom(active);
-        }
       },
     });
     socketRef.current = sock;
@@ -1303,7 +1542,7 @@ export const Chat: React.FC<ChatProps> = ({
       sock.close();
       socketRef.current = null;
     };
-  }, [catchUpRoom, handleWsEvent, refreshRoomsList]);
+  }, [handleWsEvent, markAllBehind, refreshRoomsList]);
 
   // Periodically expire stale typing indicators.
   useEffect(() => {
@@ -1340,16 +1579,8 @@ export const Chat: React.FC<ChatProps> = ({
       setShowJumpLatest(true);
       return;
     }
-    if (nearBottomRef.current) {
-      const msgs = bucketsRef.current[rid]?.messages ?? [];
-      for (let i = msgs.length - 1; i >= 0; i--) {
-        if (msgs[i].delivery.kind === 'synced') {
-          void syncReadCursor(rid, msgs[i].seq);
-          break;
-        }
-      }
-    }
-  }, [isActive, syncReadCursor]);
+    if (nearBottomRef.current) readToNewest(rid);
+  }, [isActive, readToNewest]);
 
   // Global keyboard shortcuts (Cmd/Ctrl+K for Search, Esc to dismiss drawers/reply).
   useEffect(() => {
@@ -1373,6 +1604,7 @@ export const Chat: React.FC<ChatProps> = ({
     if (!activeRoomId) return;
     setShowJumpLatest(false);
     setMissedCount(0);
+    jumpingRef.current = null;
 
     const entering = roomsRef.current.find((r) => r.id === activeRoomId);
     const hasUnreadDivider = Boolean(entering && entering.unread_count > 0 && entering.last_read_seq > 0);
@@ -1392,8 +1624,8 @@ export const Chat: React.FC<ChatProps> = ({
     if (!existing?.loaded) {
       void loadRoomHistory(activeRoomId, hasUnreadDivider);
     } else {
-      const latest = existing.messages.filter((m) => m.delivery.kind === 'synced').at(-1)?.seq ?? 0;
-      if (latest > 0 && isActiveRef.current) void syncReadCursor(activeRoomId, latest);
+      if (behindRef.current[activeRoomId]) void catchUpRoom(activeRoomId, hasUnreadDivider);
+      else if (isActiveRef.current) readToNewest(activeRoomId);
       if (pendingJumpRef.current?.roomId !== activeRoomId) {
         requestAnimationFrame(() => {
           const el = timelineRef.current;
@@ -1411,9 +1643,6 @@ export const Chat: React.FC<ChatProps> = ({
         });
       }
     }
-    if (drawerOpenRef.current) {
-      void refreshRoomDetail(activeRoomId);
-    }
     void fetchRoomLobby(activeRoomId)
       .then((guests) => {
         setLobbyByRoom((prev) => ({ ...prev, [activeRoomId]: guests }));
@@ -1424,7 +1653,12 @@ export const Chat: React.FC<ChatProps> = ({
     return () => {
       void flushReadCursor(activeRoomId);
     };
-  }, [activeRoomId, flushReadCursor, loadRoomHistory, refreshRoomDetail, syncReadCursor]);
+  }, [activeRoomId, catchUpRoom, flushReadCursor, loadRoomHistory, readToNewest]);
+
+  // The members, for the open panel and to say above the messages whose identity changed.
+  useEffect(() => {
+    if (activeRoomId && (drawerOpenRef.current || e2eeReady)) void refreshRoomDetail(activeRoomId, !drawerOpenRef.current);
+  }, [activeRoomId, e2eeReady, refreshRoomDetail]);
 
   // Fulfill pending search-result message jump once target room messages render.
   useEffect(() => {
@@ -1432,6 +1666,7 @@ export const Chat: React.FC<ChatProps> = ({
     if (!activeBucket?.loaded) return;
     const { roomId, seq } = pendingJump;
     setPendingJump(null);
+    jumpingRef.current = roomId;
     requestAnimationFrame(() => {
       void jumpToMessageSeq(roomId, seq);
     });
@@ -1446,10 +1681,11 @@ export const Chat: React.FC<ChatProps> = ({
     const prevScrollTop = timeline?.scrollTop ?? 0;
     setLoadingOlder(true);
     try {
-      const page = await fetchMessages(activeRoomId, { before: oldest.seq, limit: 50 });
+      const page = await fetchPage(activeRoomId, { before: oldest.seq, limit: 50 });
       setBuckets((prev) => ({
         ...prev,
         [activeRoomId]: {
+          ...prev[activeRoomId],
           messages: mergeMessageBatch(prev[activeRoomId]?.messages ?? [], page.messages),
           hasMore: page.has_more,
           loaded: true,
@@ -1702,6 +1938,12 @@ export const Chat: React.FC<ChatProps> = ({
         return;
       }
       settleSend(key);
+      if (confirmed.seq > newestSeq(bucketsRef.current[roomId]) + 1) {
+        // Others wrote before it, and none of that is here yet: should the connection go now, only
+        // this place in the list says so.
+        markBehind(roomId);
+        if (activeRoomIdRef.current === roomId && behindRef.current[roomId]) void catchUpRoom(roomId);
+      }
       setBuckets((prev) => {
         const current = prev[roomId] ?? { messages: [], hasMore: false, loaded: false };
         return { ...prev, [roomId]: { ...current, messages: upsertMessage(current.messages, confirmed) } };
@@ -1727,6 +1969,7 @@ export const Chat: React.FC<ChatProps> = ({
         ? `The encryption identity of ${memberName(e.userId)} changed. Accept the new identity at the top of this conversation, then send this again.`
         : e instanceof Error ? e.message : 'Send failed';
       failSend(m, error);
+      if (e instanceof NoRecipient && e.userId) membersChanged(roomId); // the banner this names
       // Refused is an answer: after a reload it waits for Retry. Anything else (the page going
       // away included) leaves the message as it was kept.
       if (refused(e)) await refuseUnsent(key, error).catch(() => undefined);
@@ -1834,7 +2077,7 @@ export const Chat: React.FC<ChatProps> = ({
   const lostCallRoom = lostCall && rooms.find((r) => r.id === lostCall.roomId && !r.closed_at);
   const lostCallNotice = lostCall && lostCallRoom && !callSnap && (
               <div className="chat-banner chat-banner-error" role="alert">
-                <span>{CALL_LOST}{lostCallRoom.id !== activeRoomId && ` (${lostCallRoom.name || 'another conversation'})`}</span>
+                <span>{lostCall.why}{lostCallRoom.id !== activeRoomId && ` (${lostCallRoom.name || 'another conversation'})`}</span>
                 <button type="button" disabled={joiningCall || !lostCall.left} onClick={() => void handleJoinCall(lostCall.roomId, lostCall.video)}>Join again</button>
                 <button type="button" className="chat-icon-btn" onClick={() => setLostCall(null)} aria-label="Dismiss lost call">
                   <X size={14} />
@@ -1996,14 +2239,14 @@ export const Chat: React.FC<ChatProps> = ({
     setActiveRoomId(room.id);
   };
 
-  const handleLeaveCall = useCallback(async (roomId?: string) => {
+  const handleLeaveCall = useCallback(async (roomId?: string, lost = false) => {
     const leavingRoomId = roomId ?? callRoomIdRef.current;
     callCtrlRef.current?.dispose();
     callCtrlRef.current = null;
     setCallSnap(null);
     setCallExpanded(false);
     if (leavingRoomId) {
-      await leaveRoomCall(leavingRoomId).catch(() => undefined);
+      await leaveRoomCall(leavingRoomId, lost).catch(() => undefined);
     }
   }, []);
 
@@ -2078,6 +2321,10 @@ export const Chat: React.FC<ChatProps> = ({
   const handleJoinCall = async (roomId: string, withVideo: boolean) => {
     const me = currentUserRef.current;
     if (!me || joiningCall) return;
+    if (!addressTold(me.id)) {
+      setFirstCall({ roomId, withVideo }); // comes back here once the note was read
+      return;
+    }
     setJoiningCall(true);
     setBannerError('');
     setLostCall(null);
@@ -2122,16 +2369,16 @@ export const Chat: React.FC<ChatProps> = ({
         onUnavailable: () => {
           if (callCtrlRef.current === ctrl) endCallUnavailable();
         },
-        onLost: (video) => {
+        onLost: (video, why) => {
           if (callCtrlRef.current !== ctrl) return;
-          const lost = { roomId, video, left: false };
+          const lost = { roomId, video, why, left: false };
           setLostCall(lost);
           // The old seat is given back first: a late leave would take the new one.
-          void handleLeaveCall(roomId).then(() => setLostCall((c) => (c === lost ? { ...lost, left: true } : c)));
+          void handleLeaveCall(roomId, true).then(() => setLostCall((c) => (c === lost ? { ...lost, left: true } : c)));
         },
         onKeyFailure: (restart, message) => {
           if (callCtrlRef.current !== ctrl) return;
-          void handleLeaveCall().then(() => {
+          void handleLeaveCall(roomId, restart).then(() => {
             if (restart) void joinCallRef.current(roomId, withVideo);
             else setBannerError(message);
           });
@@ -2215,7 +2462,13 @@ export const Chat: React.FC<ChatProps> = ({
   const handleCreateGuestLink = async (roomId: string): Promise<string> => {
     const res = await createRoomGuestLink(roomId);
     const fullUrl = res.guestUrl || `${window.location.origin}${res.guestPath}`;
-    setGuestLinkBanner({ roomId, url: fullUrl, copied: false });
+    // A channel's guests knock in a meeting room of its own: go there to let them in.
+    const meetingRoomId = res.roomId || roomId;
+    if (meetingRoomId !== roomId) {
+      await refreshRoomsList();
+      setActiveRoomId(meetingRoomId);
+    }
+    setGuestLinkBanner({ roomId: meetingRoomId, url: fullUrl, copied: false });
     return fullUrl;
   };
 
@@ -2228,14 +2481,7 @@ export const Chat: React.FC<ChatProps> = ({
     if (near) {
       setShowJumpLatest(false);
       setMissedCount(0);
-      if (activeRoomId) {
-        for (let i = activeMessages.length - 1; i >= 0; i--) {
-          if (activeMessages[i].delivery.kind === 'synced') {
-            void syncReadCursor(activeRoomId, activeMessages[i].seq);
-            break;
-          }
-        }
-      }
+      if (activeRoomId) readToNewest(activeRoomId);
     }
   };
 
@@ -2479,6 +2725,29 @@ export const Chat: React.FC<ChatProps> = ({
               </div>
 
               <div className="chat-header-actions">
+                {/* On the left: they appear after the room has opened, and must not move the call buttons. */}
+                {identity.state === 'verified' && (
+                  <button
+                    type="button"
+                    className="chat-icon-btn"
+                    title="Verify another of your devices"
+                    aria-label="Verify a device"
+                    onClick={() => setModal('verify-device')}
+                  >
+                    <ShieldCheck size={17} />
+                  </button>
+                )}
+                {identity.state === 'verified' && (
+                  <button
+                    type="button"
+                    className="chat-icon-btn"
+                    title="Vouch for your bots' devices"
+                    aria-label="Your bots"
+                    onClick={() => setModal('bots')}
+                  >
+                    <Bot size={17} />
+                  </button>
+                )}
                 {!activeRoom.closed_at && !inActiveRoomCall && (
                   <>
                     <button
@@ -2535,28 +2804,6 @@ export const Chat: React.FC<ChatProps> = ({
                 >
                   <Search size={17} />
                 </button>
-                {identity.state === 'verified' && (
-                  <button
-                    type="button"
-                    className="chat-icon-btn"
-                    title="Verify another of your devices"
-                    aria-label="Verify a device"
-                    onClick={() => setModal('verify-device')}
-                  >
-                    <ShieldCheck size={17} />
-                  </button>
-                )}
-                {identity.state === 'verified' && (
-                  <button
-                    type="button"
-                    className="chat-icon-btn"
-                    title="Vouch for your bots' devices"
-                    aria-label="Your bots"
-                    onClick={() => setModal('bots')}
-                  >
-                    <Bot size={17} />
-                  </button>
-                )}
                 <button
                   type="button"
                   className={drawerOpen ? 'chat-header-panel-btn active' : 'chat-header-panel-btn'}
@@ -2585,7 +2832,7 @@ export const Chat: React.FC<ChatProps> = ({
             <EncryptionIdentityGate gate={identity} refresh={refreshIdentity} />
             {e2eeReady && roomDetail && roomDetail.room.id === activeRoom.id && (
               <IdentityChangedBanner
-                memberIds={roomDetail.members.map((m) => m.user_id)}
+                memberIds={roomDetail.members.map((m) => m.user_id).filter((id) => id !== currentUser?.id)}
                 nameOf={(id) => directory.find((u) => u.id === id)?.display_name || directory.find((u) => u.id === id)?.username || 'A member'}
               />
             )}
@@ -3174,6 +3421,17 @@ export const Chat: React.FC<ChatProps> = ({
           currentUserId={currentUser?.id ?? ''}
           onClose={() => setModal('none')}
           onSelectUser={handleStartDM}
+        />
+      )}
+
+      {firstCall && (
+        <FirstCallModal
+          onClose={() => setFirstCall(null)}
+          onJoin={() => {
+            if (currentUserRef.current) rememberAddressTold(currentUserRef.current.id);
+            setFirstCall(null);
+            void handleJoinCall(firstCall.roomId, firstCall.withVideo);
+          }}
         />
       )}
 

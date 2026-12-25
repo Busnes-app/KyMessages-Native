@@ -193,7 +193,7 @@ func TestErasureDeletesOwnedChannelWhoseOnlyOtherMemberIsItsBot(t *testing.T) {
 	if err := st.Users().CreateUser(ctx, bot); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Agents().CreateAgent(ctx, &store.Agent{ID: "actor-bot-agent", UserID: bot.ID, Username: bot.Username, OwnerUserID: owner.ID, TokenHash: "actor-bot-hash", TokenState: store.AgentTokenActive, CreatedBy: owner.ID, CreatedAt: time.Now()}); err != nil {
+	if err := st.Agents().CreateAgent(ctx, &store.Agent{ID: "actor-bot-agent", UserID: bot.ID, Username: bot.Username, OwnerUserID: owner.ID, TokenHash: "actor-bot-hash", TokenState: store.AgentTokenActive, CreatedBy: "admin", CreatedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
 	room := roomOf(t, doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms", tok, map[string]any{"kind": "channel", "name": "only erased actors", "member_ids": []string{bot.ID}}, nil))

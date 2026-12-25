@@ -54,6 +54,9 @@ func TestErasedSubjectBlocksProvisioningAndReactivation(t *testing.T) {
 	if _, err := st.Chat().ApplyTenantLifecycle(ctx, org, store.TenantStatusDeleted, 1); err != nil {
 		t.Fatal(err)
 	}
+	if err := st.Chat().CompleteTenantRevocation(ctx, org, true); err != nil { // its sessions have ended
+		t.Fatal(err)
+	}
 	if err := st.Chat().PurgeTenantRows(ctx, org); err != nil {
 		t.Fatal(err)
 	}

@@ -196,6 +196,21 @@ func TestTOTPEnrolment(t *testing.T) {
 	creds := map[string]string{"username": "root", "password": pass}
 	admin := loginAs(t, srv, st, "root", "admin")
 	other := sessionFrom(t, postJSON(t, srv, "/api/auth/login", "192.0.2.5:1", creds))
+	// phone is an app of the account that is offline until it asks.
+	phone := func() string {
+		u, err := st.Users().GetUserByID(ctx, "usr_root")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return newAppSession(t, st, &fakeIdP{}, u, "")
+	}
+	expectPhone := func(step, tok, want string) {
+		t.Helper()
+		if got := strings.TrimSpace(requestAnswer(doBearerJSON(t, srv, http.MethodGet, "/api/v1/rooms", tok, nil, nil))); got != want {
+			t.Errorf("%s, the phone: %s, want %s", step, got, want)
+		}
+	}
+	app := phone()
 
 	begin := decode[struct {
 		Secret     string `json:"secret"`
@@ -225,6 +240,8 @@ func TestTOTPEnrolment(t *testing.T) {
 		t.Fatalf("recovery codes: %v", confirmed.RecoveryCodes)
 	}
 	current := sessionFrom(t, w)
+	expectPhone("turned on", app, "401 session_expired") // it only signs in again
+	app = phone()
 	if code := do(t, srv, "GET", "/api/backup/status", other).Code; code != http.StatusUnauthorized {
 		t.Fatalf("a password-only session survived enabling: %d", code)
 	}
@@ -265,6 +282,7 @@ func TestTOTPEnrolment(t *testing.T) {
 	if u, _ := st.Users().GetUserByID(ctx, "usr_root"); u.TOTPEnabled || u.TOTPSecretEnc != "" {
 		t.Fatalf("still on: %+v", u)
 	}
+	expectPhone("turned off", app, "200") // that ends no session
 }
 
 // Every TOTP route needs a recent sign-in, and suite accounts keep their second factor in

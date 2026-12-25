@@ -8,6 +8,7 @@ import { ChatRequestError, fetchMessage, fetchMessageStates } from '../../chat/c
 import { versionsShown } from '../../chat/e2ee';
 import { freshHits, outdated, readAgain, type SearchHit, searchIndexFor } from '../../chat/searchIndex';
 import { formatTime, isBotSender, isWebhookSender } from '../../chat/state';
+import { ADDRESS_NOTE } from '../../rtc/hybridCall';
 import { DialogLayer } from './dialogLayer';
 import { trustLabel } from './MessageRow';
 
@@ -330,6 +331,36 @@ export const StartDMModal: React.FC<StartDMModalProps> = ({
     </ChatDialog>
   );
 };
+
+const addressKey = (userId: string) => `kymessages-call-address-told:${userId}`;
+const toldHere = new Set<string>(); // where the browser stores nothing: until the page is reloaded
+
+/** Whether this account has read FirstCallModal in this browser. */
+export function addressTold(userId: string): boolean {
+  try {
+    return toldHere.has(userId) || localStorage.getItem(addressKey(userId)) !== null;
+  } catch {
+    return false;
+  }
+}
+
+export function rememberAddressTold(userId: string): void {
+  toldHere.add(userId);
+  try { localStorage.setItem(addressKey(userId), '1'); } catch { /* told again after a reload */ }
+}
+
+/** Asked once per account and browser, before a member's first call: a direct call shows the others their address. */
+export const FirstCallModal: React.FC<{ onJoin: () => void; onClose: () => void }> = ({ onJoin, onClose }) => (
+  <ChatDialog title="Before your first call" onClose={onClose}>
+    <div className="chat-modal-body">
+      <p style={{ margin: 0 }}>{ADDRESS_NOTE.member}</p>
+    </div>
+    <div className="chat-modal-foot">
+      <button type="button" className="btn-secondary" onClick={onClose}>Cancel</button>
+      <button type="button" onClick={onJoin} autoFocus>Join call</button>
+    </div>
+  </ChatDialog>
+);
 
 /** What search leaves out: a message this device indexed from a version older than one it has shown since. */
 const LEFT_OUT = {

@@ -45,7 +45,7 @@ var ErrExportOnly = errors.New("this sign-in can only export data")
 // the key handoff, and what the browser reads for an export. None writes anything of the
 // organization's.
 var ExportRoutes = map[string]bool{
-	"/api/auth/me": true, "/api/auth/logout": true, "POST /api/auth/sso/keyring-binding": true, "/api/settings": true,
+	"/api/auth/me": true, "/api/auth/logout": true, "POST /api/auth/data-deleted": true, "POST /api/auth/sso/keyring-binding": true, "/api/settings": true,
 	"GET /api/v1/users": true, "GET /api/v1/rooms": true, "GET /api/v1/rooms/{id}": true, "GET /api/v1/rooms/{id}/messages": true,
 	"GET /api/v1/attachments/{id}": true, "GET /api/v1/keys/master": true, "GET /api/v1/keys/backup": true,
 }
@@ -57,6 +57,10 @@ func SignedOut(err error) bool {
 	return errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrSessionExpired) || errors.Is(err, store.ErrAgentTokenExpired)
 }
 
+// EndedCookieTTL is how long the browser's cookies outlive the session. They open nothing then, but
+// a browser that was closed when its session ended learns from /api/auth/me how (EndReason).
+const EndedCookieTTL = store.EndReasonTTL
+
 type SessionManager struct {
 	store  store.Store
 	config config.SecurityConfig
@@ -64,6 +68,13 @@ type SessionManager struct {
 	// orgActive, set in multi mode only, refuses every credential of an org that stopped serving.
 	orgActive func(ctx context.Context, orgID string) (bool, error)
 	clockFn   atomic.Pointer[func() time.Time]
+	// replaced hears of each session that gave way to a new one of the same browser.
+	replaced func(ctx context.Context, userID, tokenHash string)
+}
+
+// OnReplaced sets what closes the connections of a session that gave way to a new one.
+func (sm *SessionManager) OnReplaced(fn func(ctx context.Context, userID, tokenHash string)) {
+	sm.replaced = fn
 }
 
 // EnableHostedCeilings enforces hosted multi-tenant session and bot token ceilings.
@@ -179,6 +190,37 @@ func (sm *SessionManager) IssueDerivedSession(ctx context.Context, w http.Respon
 }
 
 func (sm *SessionManager) issueWebSession(ctx context.Context, w http.ResponseWriter, r *http.Request, user *store.User, authenticatedAt, parentHardExpiresAt time.Time, binding ...store.SSOSession) (*store.Session, string, error) {
+	sess, rawToken, err := sm.newWebSession(user, authenticatedAt, parentHardExpiresAt, binding...)
+	if err != nil {
+		return nil, "", err
+	}
+	sess.SignIn, sess.Before = crypto.RandomHex(16), sm.cookieSession(r)
+	if err := sm.store.Sessions().CreateSession(ctx, sess, user.PasswordHash); err != nil {
+		return nil, "", err
+	}
+	sm.setCookies(w, sess, rawToken)
+	if sess.Replaced != "" && sm.replaced != nil {
+		sm.replaced(ctx, sess.UserID, sess.Replaced)
+	}
+	return sess, rawToken, nil
+}
+
+// ReplaceSession gives the browser that holds old a new session in its place: the same sign-in, no
+// longer lived. save stores it and ends old in one transaction; without that the browser keeps old.
+func (sm *SessionManager) ReplaceSession(w http.ResponseWriter, user *store.User, old *store.Session, save func(next *store.Session) error) error {
+	next, rawToken, err := sm.newWebSession(user, old.CreatedAt, old.EffectiveHardExpiry(), old.SSOSession)
+	if err != nil {
+		return err
+	}
+	next.SignIn, next.PriorEnded = old.SignIn, old.PriorEnded
+	if err := save(next); err != nil {
+		return err
+	}
+	sm.setCookies(w, next, rawToken)
+	return nil
+}
+
+func (sm *SessionManager) newWebSession(user *store.User, authenticatedAt, parentHardExpiresAt time.Time, binding ...store.SSOSession) (*store.Session, string, error) {
 	rawToken := crypto.RandomHex(32)
 	if len(binding) > 0 && binding[0].ExportOnly {
 		rawToken = ExportTokenPrefix + rawToken
@@ -197,8 +239,6 @@ func (sm *SessionManager) issueWebSession(ctx context.Context, w http.ResponseWr
 		sess.SSOSession = binding[0]
 	}
 
-	var cookieExpires time.Time
-	var cookieMaxAge int
 	if sm.hosted {
 		eff := sm.config.EffectiveForTenancy(config.TenancyConfig{Mode: config.TenancyMulti})
 		absTTL := eff.SessionTTL
@@ -224,23 +264,22 @@ func (sm *SessionManager) issueWebSession(ctx context.Context, w http.ResponseWr
 			sess.ExpiresAt = hardExpires
 		}
 		sess.LastActiveAt = &lastActive
-		cookieExpires = hardExpires
-		remSecs := int(hardExpires.Sub(now) / time.Second)
-		if remSecs < 1 {
-			remSecs = 1
-		}
-		cookieMaxAge = remSecs
 	} else {
 		ttl := sm.config.SessionTTL
 		if ttl <= 0 {
 			ttl = config.SingleTenantSessionTTL
 		}
 		sess.ExpiresAt = now.Add(ttl)
-		cookieExpires = sess.ExpiresAt
 	}
+	return sess, rawToken, nil
+}
 
-	if err := sm.store.Sessions().CreateSession(ctx, sess, user.PasswordHash); err != nil {
-		return nil, "", err
+// setCookies gives the browser its session and a CSRF token.
+func (sm *SessionManager) setCookies(w http.ResponseWriter, sess *store.Session, rawToken string) {
+	cookieExpires := sess.EffectiveHardExpiry().Add(EndedCookieTTL)
+	cookieMaxAge := 0
+	if !sess.HardExpiresAt.IsZero() {
+		cookieMaxAge = max(int(cookieExpires.Sub(sm.now())/time.Second), 1)
 	}
 
 	// Set HttpOnly session cookie
@@ -269,8 +308,6 @@ func (sm *SessionManager) issueWebSession(ctx context.Context, w http.ResponseWr
 		SameSite: http.SameSiteLaxMode,
 		Domain:   sm.config.CookieDomain,
 	})
-
-	return sess, rawToken, nil
 }
 
 // IssueNativeSession creates a Bearer-only session without writing browser cookies, keeping
@@ -473,7 +510,7 @@ func (sm *SessionManager) authenticate(r *http.Request) (*store.User, *store.Ses
 	}
 
 	// A restricted session never authorizes product operations or private settings.
-	if user.MustChangePassword && !((r.Method == http.MethodGet && r.URL.Path == "/api/auth/me") || (r.Method == http.MethodPost && (r.URL.Path == "/api/auth/change-password" || r.URL.Path == "/api/auth/logout"))) {
+	if user.MustChangePassword && !((r.Method == http.MethodGet && r.URL.Path == "/api/auth/me") || (r.Method == http.MethodPost && (r.URL.Path == "/api/auth/change-password" || r.URL.Path == "/api/auth/logout" || r.URL.Path == "/api/auth/data-deleted"))) {
 		return nil, nil, ErrPasswordChangeRequired
 	}
 
@@ -618,6 +655,29 @@ func (sm *SessionManager) authenticateAgent(ctx context.Context, rawToken string
 	}, nil
 }
 
+// EndReason tells a browser how the session of its cookie ended, given the error AuthenticateRequest
+// answered: store.SessionEndReason, or "" without such a cookie.
+func (sm *SessionManager) EndReason(r *http.Request, authErr error) (string, error) {
+	if !errors.Is(authErr, store.ErrSessionRevoked) && !errors.Is(authErr, store.ErrSessionExpired) {
+		return "", nil
+	}
+	hash := sm.cookieSession(r)
+	if hash == "" {
+		return "", nil
+	}
+	return sm.store.Sessions().SessionEndReason(r.Context(), hash)
+}
+
+// cookieSession is the token hash of a browser's session cookie, live or not. Whoever sends an
+// Authorization header is no browser, and an app's token is never a cookie.
+func (sm *SessionManager) cookieSession(r *http.Request) string {
+	cookie, err := r.Cookie(CookieName(SessionCookieName, sm.config))
+	if err != nil || cookie.Value == "" || r.Header.Get("Authorization") != "" || strings.HasPrefix(cookie.Value, NativeTokenPrefix) {
+		return ""
+	}
+	return SessionTokenHash(cookie.Value)
+}
+
 // HasSessionCookie reports whether the request carries a session cookie.
 func (sm *SessionManager) HasSessionCookie(r *http.Request) bool {
 	cookie, err := r.Cookie(CookieName(SessionCookieName, sm.config))
@@ -633,10 +693,11 @@ func (sm *SessionManager) ValidateCSRF(r *http.Request) bool {
 	return len(header) == len(cookie.Value) && subtle.ConstantTimeCompare([]byte(header), []byte(cookie.Value)) == 1
 }
 
-// RevokeSession deletes the request's sessions and then clears the browser cookies: the bearer
-// token's and the session cookie's, when a request carries both. A session the store did not
-// delete stays valid, so then the cookies are kept (a retry ends it) and the error is returned.
-func (sm *SessionManager) RevokeSession(ctx context.Context, w http.ResponseWriter, r *http.Request) error {
+// RevokeSession deletes the request's sessions: the bearer token's and the session cookie's, when a
+// request carries both. The cookies stay: they open nothing any more, but tell a page that was closed
+// before it deleted its data what happened (EndReason). A session the store did not delete stays
+// valid, so a retry ends it, and the error is returned.
+func (sm *SessionManager) RevokeSession(ctx context.Context, r *http.Request) error {
 	var tokens []string
 	if bearer, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && bearer != "" {
 		tokens = append(tokens, bearer)
@@ -649,7 +710,6 @@ func (sm *SessionManager) RevokeSession(ctx context.Context, w http.ResponseWrit
 			return err
 		}
 	}
-	sm.ClearSessionCookies(w)
 	return nil
 }
 
@@ -667,37 +727,13 @@ func (sm *SessionManager) EnsureCSRFCookie(w http.ResponseWriter, r *http.Reques
 	if !sess.HardExpiresAt.IsZero() {
 		expires = sess.HardExpiresAt
 	}
+	expires = expires.Add(EndedCookieTTL)
 	http.SetCookie(w, &http.Cookie{
 		Name:     CookieName(CSRFCookieName, sm.config),
 		Value:    crypto.RandomHex(24),
 		Path:     "/",
 		Expires:  expires,
 		HttpOnly: false, // read by JS into the X-CSRF-Token header
-		Secure:   sm.config.CookieSecure,
-		SameSite: http.SameSiteLaxMode,
-		Domain:   sm.config.CookieDomain,
-	})
-}
-
-// ClearSessionCookies expires the session and CSRF cookies, for a session already gone.
-func (sm *SessionManager) ClearSessionCookies(w http.ResponseWriter) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     CookieName(SessionCookieName, sm.config),
-		Value:    "",
-		Path:     "/",
-		Expires:  time.Unix(0, 0),
-		HttpOnly: true,
-		Secure:   sm.config.CookieSecure,
-		SameSite: http.SameSiteLaxMode,
-		Domain:   sm.config.CookieDomain,
-	})
-
-	http.SetCookie(w, &http.Cookie{
-		Name:     CookieName(CSRFCookieName, sm.config),
-		Value:    "",
-		Path:     "/",
-		Expires:  time.Unix(0, 0),
-		HttpOnly: false,
 		Secure:   sm.config.CookieSecure,
 		SameSite: http.SameSiteLaxMode,
 		Domain:   sm.config.CookieDomain,

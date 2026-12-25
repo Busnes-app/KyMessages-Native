@@ -45,5 +45,5 @@ func (c *chatStore) RememberErasedSubject(ctx context.Context, subject, orgID st
 	if _, err = tx.ExecContext(ctx, c.store.rebind(`UPDATE users SET status='deleted',updated_at=? WHERE sso_provider='kyidentity' AND sso_subject=? AND org_id=?`), time.Now().UTC(), subject, orgID); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return commitKnown(ctx, tx)
 }

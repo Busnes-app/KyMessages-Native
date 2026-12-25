@@ -108,20 +108,32 @@ func (f *fakeLiveKit) connect(t *testing.T, token string) bool {
 // guestCall seeds a hosted meeting with its host already in the call and one admitted guest.
 func guestCall(t *testing.T, lk *fakeLiveKit) (*CallManager, store.Store, JoinCallRequest) {
 	t.Helper()
-	ctx := context.Background()
 	st, _, requests := seedRoutedCall(t)
+	m := NewCallManager(st.Chat(), NewHub(&captureBus{}), lk.client, nil)
+	m.EnableRoomRouting()
+	m.SetCleanupLease(func(context.Context) (bool, error) { return true, nil })
+	guest := admitGuest(t, st, m, requests[0].UserID)
+	host := requests[0]
+	host.RoomID = guest.RoomID
+	if _, err := m.Join(context.Background(), host); err != nil {
+		t.Fatal(err)
+	}
+	return m, st, guest
+}
+
+// admitGuest makes a meeting of host's and lets one guest into it.
+func admitGuest(t *testing.T, st store.Store, m *CallManager, host string) JoinCallRequest {
+	t.Helper()
+	ctx := context.Background()
 	if _, _, err := st.Chat().SetTenantAllowMeetingGuests(ctx, routedOrg, true); err != nil {
 		t.Fatal(err)
 	}
 	hash := strings.Repeat("c", 64)
-	params := store.UpsertMeetingParams{ID: "guest-media", TenantID: routedOrg, OrganizerID: requests[0].UserID, OrganizerSub: requests[0].UserID, Title: "T", KeepGuestKeys: map[string]struct{}{"key": {}}, NewGuestTokens: map[string]store.MeetingGuest{"key": {TokenHash: hash}}}
+	params := store.UpsertMeetingParams{ID: "guest-media", TenantID: routedOrg, OrganizerID: host, OrganizerSub: host, Title: "T", KeepGuestKeys: map[string]struct{}{"key": {}}, NewGuestTokens: map[string]store.MeetingGuest{"key": {TokenHash: hash}}}
 	meeting, err := st.Chat().UpsertMeeting(ctx, params)
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := NewCallManager(st.Chat(), NewHub(&captureBus{}), lk.client, nil)
-	m.EnableRoomRouting()
-	m.SetCleanupLease(func(context.Context) (bool, error) { return true, nil })
 	lobby := NewLobbyManager(m.hub, m)
 	lobby.UseShared(st.GuestSessions())
 	link := &store.MeetingGuest{TenantID: routedOrg, MeetingID: params.ID, GuestKey: "key", TokenHash: hash}
@@ -129,15 +141,10 @@ func guestCall(t *testing.T, lk *fakeLiveKit) (*CallManager, store.Store, JoinCa
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := lobby.Decide(ctx, meeting.Room.ID, guest.GuestID, requests[0].UserID, true); err != nil {
+	if _, err := lobby.Decide(ctx, meeting.Room.ID, guest.GuestID, host, true); err != nil {
 		t.Fatal(err)
 	}
-	host := requests[0]
-	host.RoomID = meeting.Room.ID
-	if _, err := m.Join(ctx, host); err != nil {
-		t.Fatal(err)
-	}
-	return m, st, JoinCallRequest{TenantID: routedOrg, RoomID: meeting.Room.ID, UserID: guest.GuestID, IsGuest: true, DisplayName: "Visitor", Audio: true, ProtectIP: true}
+	return JoinCallRequest{TenantID: routedOrg, RoomID: meeting.Room.ID, UserID: guest.GuestID, IsGuest: true, DisplayName: "Visitor", Audio: true, ProtectIP: true}
 }
 
 func disableGuests(t *testing.T, m *CallManager, st store.Store) {

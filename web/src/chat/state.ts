@@ -64,6 +64,8 @@ function keep(held: ChatMessage, incoming: ChatMessage): ChatMessage {
   if (!incoming.deleted_at && held.e2ee?.kind === 'decrypted') {
     if (incoming.encoding !== held.encoding || (incoming.e2ee?.kind === 'failed' && incoming.e2ee.reason === OLDER)) return held;
     if (incoming.e2ee?.kind === 'decrypted') return replaces(copyVersion(incoming), copyVersion(held)) ? incoming : held;
+    // A copy that can't be opened here is no news of a version that could be; only its reactions are.
+    if ((incoming.edited_at ?? 0) === (held.edited_at ?? 0)) return { ...held, reactions: incoming.reactions };
   }
   if (!incoming.deleted_at && (held.edited_at ?? 0) > (incoming.edited_at ?? 0)) return held;
   return incoming;
@@ -182,6 +184,12 @@ function applyReactionToSummaries(
   }
   return reactions.map((r) => (r.emoji === emoji ? { ...r, user_ids: nextUsers, count: nextUsers.length } : r));
 }
+
+/** After a restore of the server a room goes on numbering at the time in Unix ms, far above any count of messages. */
+export const isRestoreNumber = (seq: number): boolean => seq >= 1e12;
+
+/** A restore raises a room's number by at least this much (internal/store/restore.go restoreGap). */
+export const RESTORE_GAP = 1_000;
 
 /** Sort rooms cleanly: active rooms first, then by recent activity (`last_seq` / `created_at`) and name. */
 export function sortRooms(rooms: ChatRoomSummary[]): ChatRoomSummary[] {

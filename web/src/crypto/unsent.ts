@@ -21,7 +21,7 @@ export interface UnsentMessage {
   files: FileDescriptor[];
   /** When Send was pressed, by this browser's clock. */
   sent_at: number;
-  /** The room's members when it was first encrypted: who it is for. Absent until then. */
+  /** The room's members when Send was pressed: who it is for. Absent until they are known. */
   members?: string[];
   /** Why the server or this device refused it. Such a message waits for the person's Retry. */
   error?: string;
@@ -30,7 +30,7 @@ export interface UnsentMessage {
 // `error` is no message content and stays readable, so it can be set without opening the rest.
 interface UnsentRecord { iv: Uint8Array; ct: ArrayBuffer; error?: string }
 
-/** A message would reach someone who was not in the room when it was first encrypted. */
+/** A message would reach someone who was not in the room when it was written. */
 export class AddedSince extends Error {
   constructor(readonly userId: string) {
     super('Someone was added to this conversation after you wrote this. Check who is in it before you send this.');
@@ -50,8 +50,8 @@ export class UnsentMessages {
   }
 
   /**
-   * Called with the members m is about to be encrypted for. The first attempt records them, if m
-   * is kept; a later one is refused (AddedSince) when anyone else is among them.
+   * Called with the members m is for, or is about to be encrypted for. The first call records
+   * them, if m is kept; a later one is refused (AddedSince) when anyone else is among them.
    */
   async meantFor(m: UnsentMessage, members: string[]): Promise<void> {
     if (m.members) {

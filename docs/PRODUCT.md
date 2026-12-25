@@ -42,7 +42,7 @@ archived under `docs/superpowers/`.
 - Direct messages, group channels, threads, reactions, mentions (`@username`, `@here`, `@channel`),
   typing indicators, read receipts, unread badges, and message search that runs on the device: each
   browser indexes the messages it has read in IndexedDB, encrypted at rest, and deletes the index
-  on sign-out. A browser finds only what it has read. The server has no search endpoint.
+  with its encryption keys (below). A browser finds only what it has read. The server has no search endpoint.
 - The web app keeps a message, encrypted in the browser, until the server confirms it. After a
   reload it goes out by itself within 5 minutes of pressing Send; later, when it was refused or not
   encrypted yet, or when someone was added to the conversation since, it waits for Retry or Dismiss. Sign-out deletes what is kept. Edits, the Android app and
@@ -64,6 +64,9 @@ archived under `docs/superpowers/`.
   device verification, colleague fingerprint pins, a recovery key, X-Wing sealed session-key
   backups and two-layer QR device transfer. The server stores public keys and ciphertext only;
   private master and backup seeds stay on verified devices, wrapped under the recovery key.
+  A lost device is signed out in the member's KyIdentity account under "Where you are signed in":
+  it can then no longer read or send anything new here, and signing out that one device is enough
+  ("Verify a device" says so).
   Native and browser crypto use the ky-primitives version pinned in `go.mod`; both browser cores build from source.
 - Unreleased E7 post-quantum room keys: each browser device's X-Wing (ML-KEM-768 + X25519) key
   is vouched for by the master key, and room keys sent to it are sealed to that key inside Olm,
@@ -86,7 +89,16 @@ archived under `docs/superpowers/`.
 **Voice, video & KyCalendar meetings.**
 - Hybrid calling: direct peer-to-peer WebRTC (signaled over `/api/v1/ws`) for 1:1 / small calls,
   with optional LiveKit SFU (`KY_LIVEKIT_URL`, `KY_LIVEKIT_API_KEY`, `KY_LIVEKIT_API_SECRET`) for
-  larger group calls and automatic escalation.
+  larger group calls and automatic escalation. A direct call that a network blocks ends after about
+  20 seconds, or after 50 when nobody answers it, and says why; `kymessages blocked-calls` shows how many calls and pairs of people
+  that were per day, without names (both in single mode too). In multi mode a direct call takes 4 people with video or 6
+  with voice only (`KY_CALL_DIRECT_MAX_VIDEO`, `KY_CALL_DIRECT_MAX_VOICE`); LiveKit calls are not
+  limited by this, and a camera that needs the move there stays off until it worked. A hosted cell can
+  have several call servers (`KY_CALL_SERVERS_FILE`), one active, switched by hand with
+  `kymessages call-server` after a test call ([Call_Servers.md](Call_Servers.md)). In multi mode
+  an app must state that it knows these rules, or it is told to reload or update. The web app says
+  before an account's first call, to guests before they join, and to members
+  when a guest is in the call, that people in a direct call can see each other's IP address.
 - KyCalendar meeting sync (`PUT`/`DELETE /api/meetings/{id}`, signed with the KyCalendar pair secret, contract B: organizer as `sub` + `issuer`)
   creates meeting-scoped rooms with scheduled time windows, attendee resolution, and external
   guest links (`/api/meet/{token}`) gated by an interactive waiting-room lobby.
@@ -128,8 +140,21 @@ archived under `docs/superpowers/`.
   OAuth client. Existing sessions, pairings and notification registrations stay on upgrade.
   Legacy sessions have no IdP sid: a sid logout also ends every unbound session for its verified
   subject and org. New suite sign-ins require and retain the IdP sid.
-- Signed `user.mfa_reset` revokes sessions, MFA challenges, device pairings and push
-  subscriptions even when role/status are unchanged or a newer profile event arrived first.
+- Signed `user.mfa_reset` ends sessions, MFA challenges, device pairings and push
+  subscriptions even when role/status are unchanged or a newer profile event arrived first. The
+  sessions end as expired: the apps keep their data and ask for a new sign-in. A changed role
+  (directory or SCIM) ends them the same way.
+- A browser deletes its encryption keys, unsent messages and search index when something ended its
+  session: a sign-out, "Revoke sessions", a new password, two-step sign-in or another role; at the
+  latest when it next opens Chat, also when that is by a new sign-in. When the session only ran out (hosted: 8 hours idle or 24 hours;
+  self-hosted: 7 days) or the org is paused, it keeps them, hosted for 30 days by the server's clock, so
+  signing in again goes on with the same device. Self-hosted there is no time limit: no keyring brings the
+  key back there. Another person signing in there deletes them before Chat opens. A browser that cannot learn the reason
+  (its cookies are gone, the server was restored) keeps them the same way. Until a deletion that is due has
+  worked, Chat does not open in that browser and says so. The push subscription and the choice to show
+  room names in notifications go with them.
+  Its cookies stay 30 days longer than the session, also after a sign-out, hosted and self-hosted, and open
+  nothing by then. Signing in again in the same browser replaces its session: one browser has one.
   Reset replay is tracked independently so a duplicate preserves subsequent sign-ins. Reset, deletion and installer-managed
   directory events compare the account's org binding before acting.
 - Primary sign-in via KyIdentity OIDC (`KY_KYIDENTITY_*`) with PKCE and step-up freshness checks
@@ -157,16 +182,28 @@ archived under `docs/superpowers/`.
 - In `KY_TENANCY_MODE=multi`, KyIdentity's org list is the authority for each org's status: every
   replica re-reads it in full at start and daily, and incrementally every 5 minutes. An org listed
   as `deleted` has all its data purged (blobs, then rows); the org record stays so it cannot come
-  back. An org the list stops naming is held offline with its data kept, never purged, and a
+  back. The purge waits until all the org's sessions have ended. If that takes over an hour, the
+  log says `[TENANCY] ALERT: deleted org <id> has waited <time>` every 5 minutes: look for
+  `[TENANCY] ALERT: org <id> stays offline`, which gives the cause, since none of that org's data is
+  removed until it is solved. The other orgs are not affected. When the sync itself has failed for
+  5 minutes, `/readyz` says `"tenancy_sync":"failing"` (still 200; at 24 hours it answers 503): watch
+  for that text. An org the list stops naming is held offline with its data kept, never purged, and a
   sanity guard stops a short or empty list from taking many orgs offline.
+- Probes: `/livez` for liveness (the process answers) and `/readyz` for start-up and readiness. `/readyz` answers
+  503 `database_down` once the database has not answered for 30 seconds. `/api/settings` is no probe:
+  it hides database errors and answers 200 when the directory is out of date.
 - In `KY_TENANCY_MODE=multi`, KyIdentity's `user.erased` (a member used Delete everything) deletes
   that person's data: account, bots, attachments, and owned rooms or DMs nobody else uses.
   Shared rooms pass to their longest-standing room admin, else longest-standing member; other
   members' messages and files stay. Disabled members retain their shared content. Their messages in
   rooms others still use stay as "deleted message" tombstones with no text, name or files.
+  All of it is hidden at once; the rows then go in batches, which takes minutes for hundreds of
+  thousands of messages and goes on by itself. If one takes over an hour, `/readyz` says
+  `"erasures":"overdue"` (still 200) and the log says `[ERASURE] ALERT`.
   An opaque subject tombstone permanently prevents reprovisioning, including a subject this
   install never held. Restore reconciliation applies erasures before admitting listed orgs. A
-  sign-in with an `export_only` token (the org is scheduled for deletion) signs an existing member
+  sign-in with an `export_only` token (the org is scheduled for deletion, or suspended while
+  KyIdentity's directory says `export: true` for it; KyMessages still on for it either way) signs an existing member
   in for one hour, only to read their own rooms, files and key backup for an export in the browser.
 - In `KY_TENANCY_MODE=multi`, every user account is bound immutably to `(sub, org_id)`, tokens or
   webhooks without `org_id` are refused, cross-org `org_id` reassignment is rejected with HTTP 409
@@ -210,7 +247,8 @@ archived under `docs/superpowers/`.
 - Built-in admin UI (`/console`) with 10-minute fresh-sign-in step-up and full audit logging:
   overview metrics, user/session management, agent management, media/call policy, branding
   (product name, logo, accent), KyIdentity sync health, backup schedules/drills, and read-only
-  audit logs.
+  audit logs. Audit records are kept 365 days in multi mode and without a limit in single mode
+  (`KY_AUDIT_RETENTION_DAYS`).
 
 ## Out of scope
 

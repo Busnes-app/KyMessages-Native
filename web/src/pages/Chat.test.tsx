@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { Chat } from './Chat';
-import { HybridCallController } from '../rtc/hybridCall';
-import { deliverKey, fakeEnvelope, heldOpenCount, holdFakeOpens, resetFakeE2EE, setFakeIdentity, setFakeStarted, setFakeUnavailable, storeKeySilently } from '../chat/e2eeFake';
+import { ADDRESS_NOTE, CALL_BLOCKED, CALL_LOST, HybridCallController } from '../rtc/hybridCall';
+import { deliverKey, fakeEnvelope, heldOpenCount, holdFakeOpens, resetFakeE2EE, setFakeIdentity, setFakeSignedOut, setFakeStarted, setFakeUnavailable, storeKeySilently } from '../chat/e2eeFake';
 
 // Pages run without the WebAssembly core; crypto/engine.test.ts covers the real one.
 vi.mock('../chat/e2ee', () => import('../chat/e2eeFake'));
@@ -39,6 +39,7 @@ class FakeWebSocket {
 }
 
 beforeEach(() => {
+  localStorage.setItem('kymessages-call-address-told:u_alice', '1'); // FirstCallModal was read
   FakeWebSocket.instances = [];
   vi.stubGlobal('WebSocket', FakeWebSocket);
   // Calls need encoded-frame transforms (E6); jsdom has none.
@@ -52,6 +53,8 @@ afterEach(() => {
   vi.restoreAllMocks();
   window.history.replaceState(null, '', '/');
 });
+
+const roomDetail = { room: { id: 'rm_gen', kind: 'channel' }, member: { room_id: 'rm_gen', user_id: 'u_alice' }, members: [{ room_id: 'rm_gen', user_id: 'u_alice' }] };
 
 describe('Native Chat page', () => {
   it('loads bootstrap rooms, renders messages, sends with Idempotency-Key, and streams live WS events', async () => {
@@ -139,6 +142,7 @@ describe('Native Chat page', () => {
         if (url === '/api/v1/rooms/rm_gen/read' && method === 'POST') {
           return json({ room_id: 'rm_gen', last_read_seq: 2 });
         }
+        if (url === '/api/v1/rooms/rm_gen') return json(roomDetail);
         return json({ error: `unexpected ${method} ${url}` }, 404);
       }),
     );
@@ -312,10 +316,11 @@ describe('Native Chat page', () => {
     await waitFor(() => expect(onAuthRevoked).toHaveBeenCalledTimes(1));
   });
 
-  it('says that a call was lost and joins it again on request', async () => {
-    let ctrl: { opts: { onLost(video: boolean): void } } | undefined;
+  it.each([CALL_LOST, CALL_BLOCKED])('says that a call was lost and joins it again on request: %s', async (why) => {
+    let ctrl: { opts: { onLost(video: boolean, why: string): void; onKeyFailure(restart: boolean, message: string): void } } | undefined;
     const start = vi.spyOn(HybridCallController.prototype, 'start').mockImplementation(async function (this: unknown) { ctrl = this as typeof ctrl; });
     const joins: unknown[] = [];
+    const leaves: unknown[] = [];
     let left: (() => void) | undefined;
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -332,7 +337,10 @@ describe('Native Chat page', () => {
         joins.push(JSON.parse(String(init?.body)));
         return json({ call_id: 'c1', room_id: 'rm_gen', mode: 'p2p_mesh', epoch: 1, peers: [{ user_id: 'u_alice', display_name: 'Alice' }] });
       }
-      if (url === '/api/v1/rooms/rm_gen/calls/leave') return new Promise<Response>((resolve) => { left = () => resolve(json({})); });
+      if (url === '/api/v1/rooms/rm_gen/calls/leave') {
+        leaves.push(JSON.parse(String(init?.body)));
+        return new Promise<Response>((resolve) => { left = () => resolve(json({})); });
+      }
       return json({ error: 'not found' }, 404);
     }));
     try {
@@ -340,8 +348,8 @@ describe('Native Chat page', () => {
       await screen.findByRole('heading', { name: 'Welcome to #general' });
       fireEvent.click(screen.getByRole('button', { name: 'Audio call' }));
       await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
-      act(() => ctrl!.opts.onLost(true));
-      expect((await screen.findByText(/connection to the call was lost/)).closest('[role="alert"]')).toBeTruthy();
+      act(() => ctrl!.opts.onLost(true, why));
+      expect((await screen.findByText(why)).closest('[role="alert"]')).toBeTruthy();
       const again = screen.getByRole('button', { name: 'Join again' });
       expect(again).toHaveProperty('disabled', true); // the old seat is not given back yet
       left!();
@@ -349,7 +357,69 @@ describe('Native Chat page', () => {
       fireEvent.click(again);
       await waitFor(() => expect(start).toHaveBeenCalledTimes(2));
       expect(joins.at(-1)).toMatchObject({ video: true });
-      expect(screen.queryByText(/connection to the call was lost/)).toBeNull();
+      expect(screen.queryByText(why)).toBeNull();
+      expect(leaves).toEqual([{ lost: true }]); // a full call keeps the place
+      // Leaving to restart the keys keeps it as well; giving up on a broken key does not.
+      act(() => ctrl!.opts.onKeyFailure(true, ''));
+      left!();
+      await waitFor(() => expect(start).toHaveBeenCalledTimes(3));
+      act(() => ctrl!.opts.onKeyFailure(false, 'broken'));
+      left!();
+      expect(await screen.findByText('broken')).toBeTruthy();
+      expect(leaves).toEqual([{ lost: true }, { lost: true }, { lost: false }]);
+    } finally {
+      start.mockRestore();
+    }
+  });
+
+  it('says before the first call of an account in a browser that the others can see the address', async () => {
+    localStorage.clear();
+    let me = 'alice';
+    const start = vi.spyOn(HybridCallController.prototype, 'start').mockResolvedValue(undefined);
+    const joins: unknown[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/v1/bootstrap') {
+        return json({
+          user: { id: `u_${me}`, username: me, display_name: me, role: 'user' },
+          tenant: { id: 'default', slug: 'default', display_name: 'HQ', plan: 'self_hosted' },
+          rooms: [{ id: 'rm_gen', tenant_id: 'default', kind: 'channel', name: 'general', topic: '', is_private: false, last_seq: 0,
+            created_by: 'u_alice', created_at: Date.now(), role: 'owner', last_read_seq: 0, unread_count: 0, notify_mode: 'all' }],
+        });
+      }
+      if (url.startsWith('/api/v1/rooms/rm_gen/messages')) return json({ messages: [], has_more: false });
+      if (url === '/api/v1/rooms/rm_gen/calls/join') {
+        joins.push(JSON.parse(String(init?.body)));
+        return json({ call_id: 'c1', room_id: 'rm_gen', mode: 'p2p_mesh', epoch: 1, peers: [{ user_id: 'u_alice', display_name: 'Alice' }] });
+      }
+      return json({ error: 'not found' }, 404);
+    }));
+    try {
+      const page = render(<Chat />);
+      await screen.findByRole('heading', { name: 'Welcome to #general' });
+      const video = () => fireEvent.click(screen.getByRole('button', { name: 'Video call' }));
+      video();
+      const note = await screen.findByRole('dialog', { name: 'Before your first call' });
+      expect(note.textContent).toContain(ADDRESS_NOTE.member);
+      fireEvent.click(within(note).getByRole('button', { name: 'Cancel' }));
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      expect(joins).toEqual([]); // nothing was joined, and it is said again
+      video();
+      fireEvent.click(await screen.findByRole('button', { name: 'Join call' }));
+      await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+      expect(joins).toMatchObject([{ video: true, direct_rules: 1 }]);
+      page.unmount();
+      const again = render(<Chat />);
+      await screen.findByRole('heading', { name: 'Welcome to #general' });
+      video();
+      await waitFor(() => expect(start).toHaveBeenCalledTimes(2)); // said once
+      again.unmount();
+      me = 'bob'; // someone else signs in to the same browser
+      render(<Chat />);
+      await screen.findByRole('heading', { name: 'Welcome to #general' });
+      video();
+      expect(await screen.findByRole('dialog', { name: 'Before your first call' })).toBeTruthy();
+      expect(joins).toHaveLength(2);
     } finally {
       start.mockRestore();
     }
@@ -674,6 +744,43 @@ describe('Native Chat page', () => {
     await waitFor(() => expect(screen.queryByText(/Encryption could not start in this browser/)).toBeNull());
   });
 
+  it.each<[string, unknown, boolean]>([
+    ['something ended it', { authenticated: false, reason: 'ended' }, false], ['it ran out', { authenticated: false, reason: 'expired' }, true],
+  ])('signs out when the session was over before its device started: %s', async (_, me, keep) => {
+    const onAuthRevoked = vi.fn();
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => (String(input) === '/api/v1/bootstrap'
+      ? json({
+        user: { id: 'u_admin', username: 'admin', display_name: 'Admin', role: 'admin' },
+        tenant: { id: 'default', slug: 'default', display_name: 'KyMessages', plan: 'self_hosted' },
+        rooms: [],
+      })
+      : String(input) === '/api/auth/me' ? json(me) : json({ error: 'not found' }, 404))));
+    setFakeSignedOut();
+    try {
+      render(<Chat onAuthRevoked={onAuthRevoked} />);
+      await waitFor(() => expect(onAuthRevoked.mock.calls).toEqual([[keep, null]]));
+      expect(screen.queryByText(/Encryption could not start in this browser/)).toBeNull();
+    } finally {
+      setFakeStarted(true);
+    }
+  });
+
+  // The answer that its session is over came late: somebody has signed in in another tab since.
+  it('does not sign out when the device found no session and nobody says that it is over', async () => {
+    const onAuthRevoked = vi.fn();
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => Promise.resolve(String(input) === '/api/v1/bootstrap'
+      ? json({ user: { id: 'u_alice', username: 'alice', display_name: 'Alice', role: 'user' }, tenant: { id: 'default', slug: 'default', display_name: 'KyMessages', plan: 'self_hosted' }, rooms: [] })
+      : String(input) === '/api/auth/me' ? json({ authenticated: true }) : json({ error: 'not found' }, 404))));
+    setFakeSignedOut();
+    try {
+      render(<Chat onAuthRevoked={onAuthRevoked} />);
+      expect(await screen.findByText(/Encryption could not start in this browser/)).toBeTruthy();
+      expect(onAuthRevoked).not.toHaveBeenCalled();
+    } finally {
+      setFakeStarted(true);
+    }
+  });
+
   it('says why an encrypted send from an unverified device failed, and sends on retry once verified', async () => {
     const posts: string[] = [];
     vi.stubGlobal(
@@ -696,6 +803,7 @@ describe('Native Chat page', () => {
           return json({ message: { id: 'msg_1', tenant_id: 'default', room_id: 'rm_gen', seq: 1, sender_id: 'u_alice', sender_name: 'Alice', encoding: sent.encoding, body: sent.body, created_at: 1_700_000_010_000, reactions: [] } }, 201);
         }
         if (url === '/api/v1/rooms/rm_gen/read' && method === 'POST') return json({ room_id: 'rm_gen', last_read_seq: 1 });
+        if (url === '/api/v1/rooms/rm_gen') return json(roomDetail);
         return json({ error: `unexpected ${method} ${url}` }, 404);
       }),
     );
@@ -979,6 +1087,7 @@ describe('Native Chat page', () => {
         if (url === '/api/v1/rooms/rm_gen/messages/m_late') return json({ message: { ...lateMessage(), ...lateVersion } });
         if (url.startsWith('/api/v1/rooms/rm_gen/messages')) return json({ messages: [], has_more: false });
         if (url === '/api/v1/attachments/att_enc1' && method === 'GET') return new Response(uploads[0].bytes);
+        if (url === '/api/v1/rooms/rm_gen') return json(roomDetail);
         return json({ error: 'not found' }, 404);
       }),
     );
@@ -1176,6 +1285,7 @@ describe('Native Chat page', () => {
             body: fakeEnvelope({ room_id, type: 'text', body: 'an unrelated message', ref, files: [] }) } }, 201);
         }
         if (url.startsWith('/api/v1/rooms/rm_gen/messages')) return json({ messages: [], has_more: false });
+        if (url === '/api/v1/rooms/rm_gen') return json(roomDetail);
         return json({ error: 'not found' }, 404);
       }),
     );
@@ -1526,6 +1636,7 @@ describe('Native Chat page', () => {
           readSeqs.push(parsed.seq);
           return json({ room_id: 'rm_gen', last_read_seq: parsed.seq });
         }
+        if (url === '/api/v1/rooms/rm_gen') return json(roomDetail);
         return json({ error: `unexpected ${method} ${url}` }, 404);
       }),
     );

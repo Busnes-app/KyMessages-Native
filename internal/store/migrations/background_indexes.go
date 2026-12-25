@@ -3,7 +3,6 @@ package migrations
 import (
 	"context"
 	"database/sql"
-	"database/sql/driver"
 	"errors"
 	"fmt"
 )
@@ -16,6 +15,8 @@ var backgroundIndexes = []struct{ name, on string }{
 	// the index alone and not from every attachment row.
 	{"idx_attachments_tenant_size", "attachments(tenant_id, size_bytes)"},
 	{"idx_retained_versions_tenant_size", "retained_attachment_versions(tenant_id, size_bytes)"},
+	// A person's reactions, for the batches of an erasure.
+	{"idx_message_reactions_user", "message_reactions(user_id)"},
 }
 
 // ErrIndexBuildBusy: another replica is building the background indexes. Ask again later: it may
@@ -65,7 +66,7 @@ func buildPostgresBackgroundIndexes(ctx context.Context, db *sql.DB) (built []st
 	}
 	// The connection is closed, not given back: that ends the lock and the settings below without
 	// a statement that could hang or guess their old values.
-	defer func() { _ = conn.Raw(func(any) error { return driver.ErrBadConn }) }()
+	defer discard(conn)
 	// transaction_timeout exists from PostgreSQL 17 on.
 	if _, err := conn.ExecContext(ctx, `SELECT set_config(name, '0', false) FROM pg_settings WHERE name IN ('lock_timeout', 'statement_timeout', 'transaction_timeout')`); err != nil {
 		return nil, fmt.Errorf("background index time limits: %w", err)

@@ -144,8 +144,8 @@ func (c *chatStore) revokeTenantGuestsTx(ctx context.Context, tx *sql.Tx, tenant
 	// guest links. Hosted/routed calls track seats in call_seats (handled by queueCallSeatsTx
 	// below when a guest seat exists; hosted member-only calls without guest seats stay intact).
 	if _, err := tx.ExecContext(ctx, c.store.rebind(`
-		INSERT INTO pending_call_evictions(tenant_id, livekit_room, peer_id, user_id)
-		SELECT cs.tenant_id, cs.livekit_room, '', ''
+		INSERT INTO pending_call_evictions(tenant_id, livekit_room, peer_id, user_id, sfu_server, sfu_generation)
+		SELECT cs.tenant_id, cs.livekit_room, '', '', cs.sfu_server, cs.sfu_generation
 		FROM call_sessions cs
 		JOIN meetings m ON m.tenant_id = cs.tenant_id AND m.room_id = cs.room_id
 		WHERE cs.tenant_id = ? AND cs.ended_at IS NULL
@@ -255,10 +255,10 @@ func prepareCallSession(cs *CallSession) {
 
 func (c *chatStore) insertCallSession(ctx context.Context, db execQuerier, cs *CallSession) error {
 	_, err := db.ExecContext(ctx, c.store.rebind(`
-	INSERT INTO call_sessions (id, tenant_id, room_id, mode, epoch, sfu_sticky, livekit_room, started_by, started_at, ended_at)
-	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+	INSERT INTO call_sessions (id, tenant_id, room_id, mode, epoch, sfu_sticky, livekit_room, started_by, started_at, ended_at, sfu_server, sfu_generation)
+	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
 		cs.ID, cs.TenantID, cs.RoomID, cs.Mode, cs.Epoch, boolToInt(cs.SFUSticky),
-		nullString(cs.LiveKitRoom), cs.StartedBy, cs.StartedAt, cs.EndedAt,
+		nullString(cs.LiveKitRoom), cs.StartedBy, cs.StartedAt, cs.EndedAt, cs.SFUServer, cs.SFUGeneration,
 	)
 	return err
 }
@@ -266,7 +266,7 @@ func (c *chatStore) insertCallSession(ctx context.Context, db execQuerier, cs *C
 func (c *chatStore) GetActiveCallSession(ctx context.Context, tenantID, roomID string) (*CallSession, error) {
 	tenantID = normalizeTenant(tenantID)
 	row := c.store.db.QueryRowContext(ctx, c.store.rebind(`
-		SELECT id, tenant_id, room_id, mode, epoch, sfu_sticky, livekit_room, started_by, started_at, ended_at
+		SELECT id, tenant_id, room_id, mode, epoch, sfu_sticky, livekit_room, started_by, started_at, ended_at, sfu_server, sfu_generation
 		FROM call_sessions
 		WHERE tenant_id = ? AND room_id = ? AND ended_at IS NULL
 		ORDER BY started_at DESC
@@ -277,7 +277,7 @@ func (c *chatStore) GetActiveCallSession(ctx context.Context, tenantID, roomID s
 	var sticky int
 	var lkRoom sql.NullString
 	var endedAt sql.NullInt64
-	if err := row.Scan(&cs.ID, &cs.TenantID, &cs.RoomID, &cs.Mode, &cs.Epoch, &sticky, &lkRoom, &cs.StartedBy, &cs.StartedAt, &endedAt); err != nil {
+	if err := row.Scan(&cs.ID, &cs.TenantID, &cs.RoomID, &cs.Mode, &cs.Epoch, &sticky, &lkRoom, &cs.StartedBy, &cs.StartedAt, &endedAt, &cs.SFUServer, &cs.SFUGeneration); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -356,8 +356,8 @@ func (c *chatStore) UpdateCallSession(ctx context.Context, cs *CallSession) erro
 
 func (c *chatStore) updateCallSessionTx(ctx context.Context, db execQuerier, cs *CallSession) error {
 	// The epoch fence stops a stale setup from rolling a rotated call back.
-	q := `UPDATE call_sessions SET mode=?,epoch=?,sfu_sticky=?,livekit_room=? WHERE tenant_id=? AND id=? AND ended_at IS NULL AND epoch<=?`
-	args := []any{cs.Mode, cs.Epoch, boolToInt(cs.SFUSticky), nullString(cs.LiveKitRoom), normalizeTenant(cs.TenantID), cs.ID, cs.Epoch}
+	q := `UPDATE call_sessions SET mode=?,epoch=?,sfu_sticky=?,livekit_room=?,sfu_server=?,sfu_generation=? WHERE tenant_id=? AND id=? AND ended_at IS NULL AND epoch<=?`
+	args := []any{cs.Mode, cs.Epoch, boolToInt(cs.SFUSticky), nullString(cs.LiveKitRoom), cs.SFUServer, cs.SFUGeneration, normalizeTenant(cs.TenantID), cs.ID, cs.Epoch}
 	if cs.OwnerID != "" {
 		q += ` AND room_id=?`
 		args = append(args, cs.RoomID)
@@ -402,6 +402,9 @@ func (c *chatStore) EndCallSession(ctx context.Context, tenantID, callID string,
 // ---------------------------------------------------------------------
 // Native Meetings & External Guest Links
 // ---------------------------------------------------------------------
+
+// errMeetingGone is not ErrNotFound: asked again, both writers below make a new meeting.
+var errMeetingGone = errors.New("meeting deleted meanwhile")
 
 func (c *chatStore) UpsertMeeting(ctx context.Context, p UpsertMeetingParams) (*UpsertMeetingResult, error) {
 	tenantID := normalizeTenant(p.TenantID)
@@ -472,18 +475,21 @@ func (c *chatStore) UpsertMeeting(ctx context.Context, p UpsertMeetingParams) (*
 			v := closedAt.Int64
 			existing.ClosedAt = &v
 		}
-		// Reopen/update title on active meeting.
-		if _, err := tx.ExecContext(ctx, c.store.rebind(`
-			UPDATE meetings SET organizer_sub = ?, title = ?, closed_at = NULL, updated_at = ?
-			WHERE tenant_id = ? AND id = ?`),
-			p.OrganizerSub, p.Title, now, tenantID, p.ID,
-		); err != nil {
-			return nil, err
-		}
+		// Reopen/update title on active meeting. The room first, as an erasure locks them; one that
+		// deleted the meeting since the read above ends this request, and a repeat makes a new one.
 		if _, err := tx.ExecContext(ctx, c.store.rebind(`
 			UPDATE rooms SET name = ?, closed_at = NULL WHERE tenant_id = ? AND id = ?`),
 			p.Title, tenantID, existing.RoomID,
 		); err != nil {
+			return nil, err
+		}
+		if err := oneRow(tx.ExecContext(ctx, c.store.rebind(`
+			UPDATE meetings SET organizer_sub = ?, title = ?, closed_at = NULL, updated_at = ?
+			WHERE tenant_id = ? AND id = ?`),
+			p.OrganizerSub, p.Title, now, tenantID, p.ID,
+		)); errors.Is(err, ErrNotFound) {
+			return nil, errMeetingGone
+		} else if err != nil {
 			return nil, err
 		}
 		existing.OrganizerSub = p.OrganizerSub
@@ -528,8 +534,8 @@ func (c *chatStore) UpsertMeeting(ctx context.Context, p UpsertMeetingParams) (*
 		if _, exists := curMembers[uid]; !exists {
 			if _, err := tx.ExecContext(ctx, c.store.rebind(`
 				INSERT INTO room_members (tenant_id, room_id, user_id, role, last_read_seq, notify_mode, joined_at)
-				VALUES (?, ?, ?, ?, 0, 'all', ?)`),
-				tenantID, existing.RoomID, uid, role, now,
+				VALUES (?, ?, ?, ?, `+joinedReadSeq+`, 'all', ?)`),
+				tenantID, existing.RoomID, uid, role, existing.RoomID, now,
 			); err != nil {
 				return nil, err
 			}
@@ -894,6 +900,16 @@ func (c *chatStore) EnsureChannelMeetingGuest(ctx context.Context, p ChannelMeet
 	case boundSource.String != sourceID:
 		return nil, ErrNotFound
 	default:
+		// The room before anything of the meeting, as an erasure locks them: one that committed
+		// meanwhile took the meeting with it.
+		if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE rooms SET id = id WHERE tenant_id = ? AND id = ?`), tenantID, m.RoomID); err != nil {
+			return nil, err
+		}
+		if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT closed_at FROM meetings WHERE tenant_id = ? AND id = ?`), tenantID, p.MeetingID).Scan(&closedAt); errors.Is(err, sql.ErrNoRows) {
+			return nil, errMeetingGone
+		} else if err != nil {
+			return nil, err
+		}
 		if closedAt.Valid {
 			needResetWindow = true
 		} else {
@@ -908,10 +924,13 @@ func (c *chatStore) EnsureChannelMeetingGuest(ctx context.Context, p ChannelMeet
 	}
 
 	if needResetWindow {
-		if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE meetings SET closed_at = NULL, updated_at = ? WHERE tenant_id = ? AND id = ?`), now, tenantID, p.MeetingID); err != nil {
+		// In UpsertMeeting's order, and for its reason.
+		if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE rooms SET closed_at = NULL WHERE tenant_id = ? AND id = ?`), tenantID, m.RoomID); err != nil {
 			return nil, err
 		}
-		if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE rooms SET closed_at = NULL WHERE tenant_id = ? AND id = ?`), tenantID, m.RoomID); err != nil {
+		if err := oneRow(tx.ExecContext(ctx, c.store.rebind(`UPDATE meetings SET closed_at = NULL, updated_at = ? WHERE tenant_id = ? AND id = ?`), now, tenantID, p.MeetingID)); errors.Is(err, ErrNotFound) {
+			return nil, errMeetingGone
+		} else if err != nil {
 			return nil, err
 		}
 		m.ClosedAt = nil
@@ -996,14 +1015,20 @@ func (c *chatStore) EnsureChannelMeetingGuest(ctx context.Context, p ChannelMeet
 	if needsOwner {
 		memberRole = RoomRoleOwner
 	}
-	if _, err := tx.ExecContext(ctx, c.store.rebind(`
+	joined, err := tx.ExecContext(ctx, c.store.rebind(`
 		INSERT INTO room_members (tenant_id, room_id, user_id, role, last_read_seq, notify_mode, joined_at)
-		VALUES (?, ?, ?, ?, 0, 'all', ?)
+		VALUES (?, ?, ?, ?, `+joinedReadSeq+`, 'all', ?)
 		ON CONFLICT (room_id, user_id) DO UPDATE SET role = excluded.role
 		WHERE excluded.role = 'owner'`),
-		tenantID, m.RoomID, p.OrganizerID, memberRole, now,
-	); err != nil {
+		tenantID, m.RoomID, p.OrganizerID, memberRole, m.RoomID, now,
+	)
+	if err != nil {
 		return nil, err
+	}
+	if n, err := joined.RowsAffected(); err != nil {
+		return nil, err
+	} else if n > 0 {
+		res.OrganizerRole = memberRole
 	}
 	if _, err := tx.ExecContext(ctx, c.store.rebind(`
 		UPDATE rooms SET membership_gen = membership_gen + 1 WHERE tenant_id = ? AND id = ?`),
@@ -1205,6 +1230,26 @@ func (c *chatStore) GetMeetingGuestByTokenHash(ctx context.Context, tokenHash st
 	return &g, &m, windows, nil
 }
 
+// endRoomCallsTx ends the calls of the rooms a fixed SQL list names, for good: every media room is
+// queued for retirement before its call and seats go, and the replica that holds a call loses it.
+func (c *chatStore) endRoomCallsTx(ctx context.Context, tx *sql.Tx, now int64, tenantID, rooms string, args ...any) error {
+	args = append([]any{tenantID}, args...)
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE call_room_owners SET expires_at=0,generation=generation+1 WHERE tenant_id=? AND room_id IN (`+rooms+`)`), args...); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id,sfu_server,sfu_generation)
+   SELECT tenant_id,livekit_room,'','',sfu_server,sfu_generation FROM call_sessions WHERE tenant_id=? AND room_id IN (`+rooms+`) AND ended_at IS NULL AND livekit_room IS NOT NULL AND livekit_room<>'' ON CONFLICT DO NOTHING`), args...); err != nil {
+		return err
+	}
+	if err := queueCallSeatsTx(ctx, c.store, tx, `call_seats.tenant_id=? AND call_seats.room_id IN (`+rooms+`)`, args...); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE call_sessions SET ended_at=COALESCE(ended_at,?) WHERE tenant_id=? AND room_id IN (`+rooms+`)`), append([]any{now}, args...)...); err != nil {
+		return err
+	}
+	return c.store.endCallRingsTx(ctx, tx, RingCancelled, `room_tenant_id = ? AND room_id IN (`+rooms+`)`, args...)
+}
+
 func (c *chatStore) CloseMeeting(ctx context.Context, tenantID, meetingID string) (*Meeting, error) {
 	tenantID = normalizeTenant(tenantID)
 	now := nowMilli()
@@ -1214,11 +1259,10 @@ func (c *chatStore) CloseMeeting(ctx context.Context, tenantID, meetingID string
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if tenantID != DefaultTenantID {
-		// Acquire SQLite's writer before the binding read; serialize repeat closures on PG.
-		if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE meetings SET updated_at=updated_at WHERE tenant_id=? AND id=?`), tenantID, meetingID); err != nil {
-			return nil, err
-		}
+	// The room before its meeting, as an erasure locks them, and as the first statement: it takes
+	// SQLite's writer before the read below and serializes repeat closures.
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE rooms SET id = id WHERE tenant_id = ? AND id = (SELECT room_id FROM meetings WHERE tenant_id = ? AND id = ?)`), tenantID, tenantID, meetingID); err != nil {
+		return nil, err
 	}
 
 	var m Meeting
@@ -1272,24 +1316,9 @@ func (c *chatStore) CloseMeeting(ctx context.Context, tenantID, meetingID string
 		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 			return nil, err
 		}
-		if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE call_room_owners SET expires_at=0,generation=generation+1 WHERE tenant_id=? AND room_id=?`), tenantID, m.RoomID); err != nil {
+		if err := c.endRoomCallsTx(ctx, tx, now, tenantID, `?`, m.RoomID); err != nil {
 			return nil, err
 		}
-		if _, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id)
-   SELECT tenant_id,livekit_room,'','' FROM call_sessions WHERE tenant_id=? AND room_id=? AND ended_at IS NULL AND livekit_room IS NOT NULL AND livekit_room<>'' ON CONFLICT DO NOTHING`), tenantID, m.RoomID); err != nil {
-			return nil, err
-		}
-		if err := queueCallSeatsTx(ctx, c.store, tx, `call_seats.tenant_id=? AND call_seats.room_id=?`, tenantID, m.RoomID); err != nil {
-			return nil, err
-		}
-
-		if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE call_sessions SET ended_at=COALESCE(ended_at,?) WHERE tenant_id=? AND room_id=?`), now, tenantID, m.RoomID); err != nil {
-			return nil, err
-		}
-		if err := c.store.endCallRingsTx(ctx, tx, RingCancelled, `room_tenant_id = ? AND room_id = ?`, tenantID, m.RoomID); err != nil {
-			return nil, err
-		}
-
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err

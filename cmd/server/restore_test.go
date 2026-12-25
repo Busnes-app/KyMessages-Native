@@ -416,7 +416,7 @@ func TestRestorePreservesNativeChatAndInvalidatesAgentsAndCalls(t *testing.T) {
 		OwnerUserID: "usr_alice",
 		TokenHash:   strings.Repeat("ab", 32),
 		TokenState:  store.AgentTokenActive,
-		CreatedBy:   "usr_alice",
+		CreatedBy:   "admin",
 		CreatedAt:   now,
 	}); err != nil {
 		t.Fatal(err)

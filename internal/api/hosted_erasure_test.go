@@ -101,6 +101,12 @@ func (f *hostedFixture) deleteOrg(t *testing.T, org string) {
 	if _, err := f.st.Chat().ApplyTenantLifecycle(context.Background(), org, store.TenantStatusDeleted, 99); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := f.st.Chat().StartTenantPurge(context.Background(), org, time.Now()); err != nil { // its first purge run
+		t.Fatal(err)
+	}
+	if err := f.st.Chat().CompleteTenantRevocation(context.Background(), org, true); err != nil { // its sessions have ended
+		t.Fatal(err)
+	}
 }
 
 // postErasedCtx is postErased within ctx (a request whose caller gives up).
@@ -403,15 +409,26 @@ func TestErasedFeedDoesNoStorageWork(t *testing.T) {
 	if e.status(t, other) != store.TenantStatusActive {
 		t.Fatal("the org list behind the erasures was not applied")
 	}
+	// The feed only began them; the batches queue the files.
+	if open, err := e.st.Chat().OpenErasures(ctx); err != nil || len(open) != 2 {
+		t.Fatalf("open after the feed: %+v %v, want both", open, err)
+	}
+	noCalls := func(who string) {
+		t.Helper()
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if n := b.erases + b.deletes; n != 0 {
+			t.Fatalf("%s made %d storage calls", who, n)
+		}
+	}
+	noCalls("the feed")
+	if err := e.srv.ContinueErasures(ctx, func() bool { return true }); err != nil {
+		t.Fatal(err)
+	}
 	if n := pendingDeletes(t, e.st); n != 2 {
 		t.Fatalf("%d queued blob deletes, want both files", n)
 	}
-	b.mu.Lock()
-	calls := b.erases + b.deletes
-	b.mu.Unlock()
-	if calls != 0 {
-		t.Fatalf("the feed made %d storage calls", calls)
-	}
+	noCalls("the batches")
 }
 
 // Finding 6: a replayed erasure does not re-read objects already hidden and waiting for the

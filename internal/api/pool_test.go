@@ -24,7 +24,7 @@ import (
 type fakePool struct {
 	mu          sync.Mutex
 	headroom    int64
-	answer      string // "" (ok), "stale", "unknown_org", "wrong_seq", "omitted", "down", "refused", "proxy_page", "redirect", "garbled", "null", "no_results"
+	answer      string // "" (ok), "stale", "held" (stale up to staleSeq), "unknown_org", "wrong_seq", "omitted", "down", "refused", "proxy_page", "redirect", "garbled", "null", "no_results"
 	staleSeq    int64
 	staleOrg    string // with answer "", only this org's report answers stale
 	reports     []map[string]any
@@ -84,6 +84,12 @@ func (f *fakePool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		switch answer {
 		case "omitted":
+		case "held":
+			res := map[string]any{"org_id": rep["org_id"], "result": "ok", "seq": seq, "ceiling_bytes": used + f.headroom, "ttl_seconds": 900}
+			if seq <= f.staleSeq {
+				res["result"], res["seq"] = "stale", f.staleSeq
+			}
+			results = append(results, res)
 		case "stale":
 			results = append(results, map[string]any{"org_id": rep["org_id"], "result": "stale", "seq": f.staleSeq, "ceiling_bytes": used + f.headroom, "ttl_seconds": 900})
 		case "unknown_org":
@@ -324,6 +330,70 @@ func TestPoolReporter(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantPool(t, e.upload(t, e.a, 10), http.StatusRequestEntityTooLarge, "org_storage_full", "upload for an org KyIdentity does not know")
+}
+
+// After a restore every org's sequence lies below the one KyIdentity holds: its report is stale and
+// uploads stop. One offline step (`resume-storage-reports`) starts them all again.
+func TestPoolReportsResumeAfterARestore(t *testing.T) {
+	t.Parallel()
+	e := newPoolEnv(t)
+	ctx := context.Background()
+	held := time.Now().Add(-time.Minute).UnixMilli() // KyIdentity's sequence, from an earlier resume
+	e.pool.mu.Lock()
+	e.pool.answer, e.pool.staleSeq = "stale", held
+	e.pool.mu.Unlock()
+	if err := e.a.RefreshPool(ctx, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	e.pool.set("", 4096)
+	wantPool(t, e.upload(t, e.a, 10), http.StatusServiceUnavailable, "pool_unavailable", "upload after a stale report")
+	// An org that has not reported since the restore isn't marked, but lies below as well.
+	createOrgUser(t, e.st, "usr_pool_b", "poolb", "user", replicaOrgB)
+	if err := e.st.ResumePoolReports(ctx); err != nil {
+		t.Fatal(err)
+	}
+	n := len(e.pool.reports)
+	if err := e.b.RefreshPool(ctx, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	resumed := map[string]bool{}
+	for _, rep := range e.pool.reports[n:] {
+		if seq := int64(rep["seq"].(float64)); seq <= held {
+			t.Errorf("report %v is not above KyIdentity's sequence %d", rep, held)
+		}
+		resumed[rep["org_id"].(string)] = true
+	}
+	if !resumed[replicaOrgA] || !resumed[replicaOrgB] {
+		t.Errorf("orgs reported after the resume: %v, want every one", resumed)
+	}
+	if rec := e.upload(t, e.a, 10); rec.Code != http.StatusCreated {
+		t.Errorf("upload after the resume = %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// KyIdentity can hold a number above the database's clock. The first report after the command is then
+// refused once more, which records that number, and the command run again goes above it.
+func TestPoolReportsResumeAboveTheClock(t *testing.T) {
+	t.Parallel()
+	e := newPoolEnv(t)
+	ctx := context.Background()
+	e.pool.mu.Lock()
+	e.pool.answer, e.pool.staleSeq, e.pool.headroom = "held", time.Now().Add(time.Hour).UnixMilli(), 4096
+	e.pool.mu.Unlock()
+	for _, run := range []struct {
+		name string
+		want int
+	}{{"first", http.StatusServiceUnavailable}, {"second", http.StatusCreated}} {
+		if err := e.st.ResumePoolReports(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.a.RefreshPool(ctx, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if rec := e.upload(t, e.a, 10); rec.Code != run.want {
+			t.Fatalf("upload after the %s run = %d %s, want %d", run.name, rec.Code, rec.Body.String(), run.want)
+		}
+	}
 }
 
 // The staff org is in no pool: it is never reported and its uploads are not checked.

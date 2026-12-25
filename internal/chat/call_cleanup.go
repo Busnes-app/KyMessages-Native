@@ -17,7 +17,7 @@ func (m *CallManager) SetCleanupLease(fn func(context.Context) (bool, error)) { 
 // mode a retirement only another LiveKit server can confirm is not done: once the rest is,
 // ErrCallRetirementHeld.
 func (m *CallManager) DrainCleanup(ctx context.Context, tenantID, userID string) error {
-	return m.drainCleanup(ctx, tenantID, userID, nil, tenantID != "" || userID != "", false)
+	return m.drainCleanup(ctx, tenantID, userID, nil, tenantID != "" || userID != "", false, false, nil)
 }
 
 // DrainRoomCleanup is DrainCleanup for a change to chat rooms roomIDs of tenantID (a meeting
@@ -31,7 +31,7 @@ func (m *CallManager) DrainRoomCleanup(ctx context.Context, tenantID string, roo
 	if len(roomIDs) == 0 {
 		return nil
 	}
-	return m.drainCleanup(ctx, tenantID, "", roomIDs, true, false)
+	return m.drainCleanup(ctx, tenantID, "", roomIDs, true, false, false, nil)
 }
 
 // DrainAllCleanup synchronously drains every queued SFU call eviction across all
@@ -44,23 +44,39 @@ func (m *CallManager) DrainRoomCleanup(ctx context.Context, tenantID string, roo
 // those rooms report pending. A room on the configured server that cannot be retired still fails
 // startup.
 func (m *CallManager) DrainAllCleanup(ctx context.Context) error {
-	return m.drainCleanup(ctx, "", "", nil, true, true)
+	return m.drainCleanup(ctx, "", "", nil, true, true, m.servers != nil, nil)
 }
 
 // errSFUNoAnswer marks a clean-up that ran out of time while it waited for one answer of the SFU,
 // as opposed to one with a long queue or a slow database.
 var errSFUNoAnswer = errors.New("the SFU does not answer")
 
-func (m *CallManager) drainCleanup(ctx context.Context, tenantID, userID string, roomIDs []string, drainAll, startup bool) error {
+// silent names the call servers (with one configured LiveKit: "") that did not answer before and are
+// not asked again; nil starts afresh.
+func (m *CallManager) drainCleanup(ctx context.Context, tenantID, userID string, roomIDs []string, drainAll, startup, openOnly bool, silent map[string]bool) error {
 	if m.chatStore == nil {
 		return nil
+	}
+	if silent == nil && m.servers != nil {
+		silent = map[string]bool{}
 	}
 	for {
 		var queue store.CallEvictionQueue
 		var err error
-		if m.routing != nil {
+		switch {
+		case openOnly:
+			place, perr := m.callPlace(ctx)
+			if perr != nil {
+				return perr
+			}
+			server := ""
+			if place.ok {
+				server = place.server
+			}
+			queue.Work, err = m.chatStore.PendingCallEvictionsOf(ctx, server, tenantID, 200)
+		case m.routing != nil:
 			queue.Work, err = m.chatStore.PendingCallEvictions(ctx, tenantID, userID, 200)
-		} else {
+		default:
 			queue, err = m.chatStore.PendingCallEvictionsOn(ctx, m.sfuServer(), tenantID, userID, 200, roomIDs...)
 		}
 		if err != nil {
@@ -68,6 +84,9 @@ func (m *CallManager) drainCleanup(ctx context.Context, tenantID, userID string,
 		}
 		if len(queue.Work) == 0 {
 			if m.routing != nil {
+				if userID != "" {
+					return nil // each row that went did it (ClearCallEviction), and an erasure does it itself
+				}
 				return m.chatStore.ClearPendingBlobDeletes(ctx, nil)
 			}
 			if queue.Held() == 0 {
@@ -84,7 +103,7 @@ func (m *CallManager) drainCleanup(ctx context.Context, tenantID, userID string,
 			}
 			return nil
 		}
-		if m.livekit == nil {
+		if m.livekit == nil && m.servers == nil {
 			return ErrSFUUnavailable // multi mode: single mode without LiveKit has no work, only held rows
 		}
 		var failed []error
@@ -95,7 +114,11 @@ func (m *CallManager) drainCleanup(ctx context.Context, tenantID, userID string,
 			}
 			var found bool
 			asked := time.Now()
-			if m.routing == nil && e.PeerID != "" {
+			if m.servers != nil {
+				err = m.retireOnServer(ctx, e, silent)
+			} else if silent[""] {
+				err = errSFUNoAnswer
+			} else if m.routing == nil && e.PeerID != "" {
 				// Single-tenant participant departure: evict the departed participant
 				// without terminating surviving members' ongoing media.
 				found, err = m.livekit.RemoveParticipantFound(ctx, e.LiveKitRoom, e.PeerID)
@@ -113,6 +136,9 @@ func (m *CallManager) drainCleanup(ctx context.Context, tenantID, userID string,
 				}
 				// Revocation retires the old media epoch, not only one current connection.
 				found, err = m.livekit.DeleteRoomFound(ctx, e.LiveKitRoom)
+				if silent != nil && sfuSilent(ctx, err) {
+					silent[""] = true
+				}
 			}
 			if err != nil && ctx.Err() != nil && time.Since(asked) > m.reconcileTimeout/8 {
 				err = errors.Join(errSFUNoAnswer, err)
@@ -130,6 +156,14 @@ func (m *CallManager) drainCleanup(ctx context.Context, tenantID, userID string,
 			}
 		}
 		if err := errors.Join(failed...); err != nil {
+			if m.routing != nil && userID == "" {
+				// An erasure may wait for nothing any more, whatever other rows failed.
+				cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+				if err := m.chatStore.ClearPendingBlobDeletes(cctx, nil); err != nil {
+					log.Printf("[CALL] completing erasures failed, the next clean-up does it: %v", err)
+				}
+			}
 			return err
 		}
 		if !drainAll {

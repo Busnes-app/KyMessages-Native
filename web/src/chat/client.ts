@@ -1,9 +1,11 @@
 import { errorMessage, secureFetch } from '../api';
-import { orgRetryMs } from '../orgActive';
+import { noteSession, type Mark } from '../localData';
+import { orgRetryMs, type SessionAnswer } from '../orgActive';
 import { arr, bool, count, obj, opt, str } from '../dto';
 import { sealedIds, type FileDescriptor, type Provenance } from '../crypto/attachments';
 import type { UnsentMessage } from '../crypto/unsent';
-import { openMessage, openMessages, sealRoomMessage } from './e2ee';
+import { deviceSession, openMessage, openMessages, recordMembers, sealRoomMessage } from './e2ee';
+import { sealInOrder } from './unsentSends';
 import type { MessageState } from './searchIndex';
 import {
   parseAdminMediaPolicy,
@@ -54,6 +56,7 @@ async function apiJSON(input: string, init: RequestInit = {}, fallback = 'Reques
   if (!res.ok) {
     throw new ChatRequestError(res.status, await errorMessage(res, fallback));
   }
+  void noteSession(res);
   return res.json();
 }
 
@@ -209,7 +212,7 @@ export async function removeRoomMember(roomId: string, userId: string): Promise<
 
 export async function fetchMessages(
   roomId: string,
-  opts: { before?: number; after?: number; limit?: number } = {},
+  opts: { before?: number; after?: number; limit?: number; primary?: boolean } = {},
 ): Promise<ChatMessagesPage> {
   const page = await fetchSealedMessages(roomId, opts);
   return { ...page, messages: await openMessages(page.messages) };
@@ -280,13 +283,18 @@ export async function sendMessage(params: {
   // name travel sealed. The server keeps reply_to_id and the attachment IDs as pointers. `files`
   // is always present, even empty: the message vouches for every file it has. `ref` (the
   // idempotency key, the same on a retry) is the ID its edits name.
-  const envelope = await sealRoomMessage(params.roomId, {
-    type: params.replyToId ? 'reply' : files.length > 0 ? 'attachment' : 'text',
-    body: params.body,
-    ...(params.replyToId ? { reply_to_id: params.replyToId } : {}),
-    ref: params.idempotencyKey,
-    files,
-  }, params.unsent);
+  const envelope = await sealInOrder(params.roomId, params.unsent, {
+    seal: (unsent, signal) => sealRoomMessage(params.roomId, {
+      type: params.replyToId ? 'reply' : files.length > 0 ? 'attachment' : 'text',
+      body: params.body,
+      ...(params.replyToId ? { reply_to_id: params.replyToId } : {}),
+      ref: params.idempotencyKey,
+      files,
+    }, unsent, signal),
+    members: async () => (await fetchRoomDetail(params.roomId)).members.map((m) => m.user_id),
+    record: recordMembers,
+    session: deviceSession,
+  }, params.signal);
   params.signal?.throwIfAborted();
   const data = obj(
     await apiJSON(
@@ -438,6 +446,9 @@ export async function deletePushSubscription(endpoint: string): Promise<void> {
 // Hybrid P2P / SFU Calls, Meeting Waiting Rooms & Admin Media Policy
 // ---------------------------------------------------------------------
 
+/** The rules for direct calls this page follows; the server refuses a page from before them. */
+const DIRECT_RULES = 1;
+
 export async function joinRoomCall(
   roomId: string,
   opts: { audio: boolean; video: boolean; screenShare?: boolean; protectIp?: boolean },
@@ -452,6 +463,7 @@ export async function joinRoomCall(
           video: opts.video,
           screen_share: Boolean(opts.screenShare),
           protect_ip: Boolean(opts.protectIp),
+          direct_rules: DIRECT_RULES,
         }),
       },
       'Could not join call',
@@ -462,10 +474,11 @@ export async function joinRoomCall(
 /** A lost call is joined again only after this, so an unreachable server can't hold it up for long. */
 const LEAVE_TIMEOUT_MS = 10_000;
 
-export async function leaveRoomCall(roomId: string): Promise<void> {
+/** lost: this page lost the call and may join again, so a full call keeps the person's place for a while. */
+export async function leaveRoomCall(roomId: string, lost = false): Promise<void> {
   await apiJSON(
     `/api/v1/rooms/${encodeURIComponent(roomId)}/calls/leave`,
-    { method: 'POST', signal: AbortSignal.timeout(LEAVE_TIMEOUT_MS), body: '{}' },
+    { method: 'POST', signal: AbortSignal.timeout(LEAVE_TIMEOUT_MS), body: JSON.stringify({ lost }) },
     'Could not leave call',
   );
 }
@@ -517,7 +530,7 @@ export async function createInstantMeeting(params: {
   };
 }
 
-export async function createRoomGuestLink(roomId: string): Promise<{ guestUrl: string; guestPath: string }> {
+export async function createRoomGuestLink(roomId: string): Promise<{ guestUrl: string; guestPath: string; roomId: string }> {
   const data = obj(
     await apiJSON(
       `/api/v1/rooms/${encodeURIComponent(roomId)}/meeting/guest-link`,
@@ -528,6 +541,7 @@ export async function createRoomGuestLink(roomId: string): Promise<{ guestUrl: s
   return {
     guestUrl: str(data.guest_url, 512),
     guestPath: str(data.guest_path, 512),
+    roomId: str(data.room_id, 128),
   };
 }
 
@@ -621,6 +635,7 @@ export async function joinGuestCall(
           video: opts.video,
           screen_share: Boolean(opts.screenShare),
           protect_ip: Boolean(opts.protectIp),
+          direct_rules: DIRECT_RULES,
         }),
       },
       'Could not join meeting call',
@@ -628,10 +643,10 @@ export async function joinGuestCall(
   );
 }
 
-export async function leaveGuestCall(token: string, roomId?: string): Promise<void> {
+export async function leaveGuestCall(token: string, roomId?: string, lost = false): Promise<void> {
   await guestJSON(
     roomId ? `/api/v1/rooms/${encodeURIComponent(roomId)}/calls/guest/${encodeURIComponent(token)}/leave` : `/api/meet/${encodeURIComponent(token)}/call/leave`,
-    { method: 'POST', signal: AbortSignal.timeout(LEAVE_TIMEOUT_MS), body: '{}' },
+    { method: 'POST', signal: AbortSignal.timeout(LEAVE_TIMEOUT_MS), body: JSON.stringify({ lost }) },
     'Could not leave meeting call',
   );
 }
@@ -666,9 +681,12 @@ export interface ChatSocketHandlers {
   onReconnect: () => void;
   /** The server closed the socket as a policy violation (1008): for a guest, its session ended. */
   onPolicyClose?: () => void;
-  /** Asked when the server refuses a connection, or closes it as unavailable: is it because the
-   * organization is not active? A refused upgrade does not say why. */
-  orgNotActive?: () => Promise<boolean>;
+  /** Asked when the server refuses a connection, or closes it as unavailable. A refused upgrade does
+   * not say why. */
+  sessionState?: () => Promise<SessionAnswer>;
+  /** sessionState said that the session of `mark` is over: the socket has stopped. `ended`: delete the
+   * local data. */
+  onSignedOut?: (ended: boolean, mark: Mark) => void;
 }
 
 /** The server's close code for a session it cannot serve right now (RFC 6455 1013). */
@@ -821,7 +839,7 @@ export class ChatSocket {
     roomId: string,
     callId: string,
     toPeerId: string,
-    kind: 'offer' | 'answer' | 'ice' | 'e2ee_key',
+    kind: 'offer' | 'answer' | 'ice' | 'e2ee_key' | 'link_failed' | 'asking',
     data: unknown,
   ): void {
     this.sendRaw({
@@ -856,6 +874,11 @@ export class ChatSocket {
 
   sendCallICEFailed(roomId: string, callId: string): void {
     this.sendRaw({ t: 'call.ice_failed', room: roomId, call_id: callId });
+  }
+
+  /** The direct link to that peer never worked and will not: the server only counts it. */
+  sendCallLinkFailed(roomId: string, callId: string, peerId: string): void {
+    this.sendRaw({ t: 'call.link_failed', room: roomId, call_id: callId, to_peer_id: peerId });
   }
 
   close(): void {
@@ -909,9 +932,18 @@ export class ChatSocket {
 
   private async askWhy(): Promise<void> {
     const timer = this.reconnectTimer;
-    if (!this.handlers.orgNotActive || timer === null) return;
-    const inactive = await this.handlers.orgNotActive();
+    if (!this.handlers.sessionState || timer === null) return;
+    const { state, mark } = await this.handlers.sessionState();
     if (this.reconnectTimer !== timer) return; // the next attempt has begun, or the socket was closed
+    if (state === 'ended' || state === 'expired') {
+      this.revoked = true;
+      clearTimeout(timer);
+      this.reconnectTimer = null;
+      this.handlers.onStatus('revoked');
+      this.handlers.onSignedOut?.(state === 'ended', mark);
+      return;
+    }
+    const inactive = state === 'org_not_active';
     if (inactive) {
       this.unavailable = true;
       clearTimeout(timer);

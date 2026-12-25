@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,7 +28,7 @@ func agentsSID(at time.Time) string {
 // agentAt gives the member one more bot whose token was issued with a sign-in at at.
 func (e *suspendEnv) agentAt(t *testing.T, id string, at time.Time) {
 	t.Helper()
-	if err := e.st.Agents().CreateAgent(context.Background(), &store.Agent{ID: id, UserID: "bot_" + id, Username: "agent-" + id, OwnerUserID: e.user.ID, TokenHash: "hash-" + id, TokenState: store.AgentTokenActive, CreatedBy: e.user.ID, CreatedAt: time.Now(), SignedInAt: at.Unix()}); err != nil {
+	if err := e.st.Agents().CreateAgent(context.Background(), &store.Agent{ID: id, UserID: "bot_" + id, Username: "agent-" + id, OwnerUserID: e.user.ID, TokenHash: "hash-" + id, TokenState: store.AgentTokenActive, CreatedBy: e.user.ID, SessionHash: crypto.SHA256Hex([]byte(e.tok)), CreatedAt: time.Now(), SignedInAt: at.Unix()}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -46,6 +47,8 @@ func TestSignOutEverywhereEndsBotTokensOnly(t *testing.T) {
 	t.Parallel()
 	e := newSuspendEnv(t)
 	app := e.appSession(t, "sid-app")
+	var down atomic.Bool
+	api.SetStoreForTest(e.srv, failingAgentStore{e.st, &down}) // before any connection reads it
 	ts := httptest.NewServer(e.srv)
 	defer ts.Close()
 	bot, person := dialChat(t, ts, "", e.botTok), dialChat(t, ts, "", app)
@@ -95,11 +98,11 @@ func TestSignOutEverywhereEndsBotTokensOnly(t *testing.T) {
 	}
 
 	// A failed write is asked for again, and has ended nothing yet.
-	api.SetStoreForTest(e.srv, failingAgentStore{e.st})
+	down.Store(true)
 	if code := deliver(map[string]any{"sid": agentsSID(time.Now())}); code != http.StatusServiceUnavailable {
 		t.Fatalf("with a failing store = %d, want 503", code)
 	}
-	api.SetStoreForTest(e.srv, e.st)
+	down.Store(false)
 
 	// A reason on it has no meaning.
 	sid := agentsSID(time.Now())
@@ -187,6 +190,26 @@ func TestSignOutEverywhereRepeatsTheNotice(t *testing.T) {
 		}
 	}
 
+	a, err := e.st.Agents().GetAgent(ctx, "agt_s6")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The hub checks the bot's connections after the sign-out has answered.
+	ran := make(chan struct{}, 8)
+	api.ChatHubForTest(e.srv).SetUserCheckHandler(func(_ context.Context, userID string) {
+		if userID == a.UserID {
+			ran <- struct{}{}
+		}
+	})
+	checked := func(step string) {
+		t.Helper()
+		select {
+		case <-ran:
+		case <-ctx.Done():
+			t.Fatalf("%s: the bot's connections were not checked", step)
+		}
+	}
+
 	at := time.Now()
 	first := agentsSID(at)
 	bot, closed := connect(e.botTok)
@@ -200,20 +223,21 @@ func TestSignOutEverywhereRepeatsTheNotice(t *testing.T) {
 	}
 	signOut("repeat", first, http.StatusOK)
 	closes("repeat", closed)
+	checked("repeat")
 
 	for time.Now().Unix() <= at.Unix() { // a sign-in is newer from the next second on
 		time.Sleep(10 * time.Millisecond)
 	}
-	a, err := e.st.Agents().GetAgent(ctx, "agt_s6")
-	if err != nil {
+	if a, err = e.st.Agents().GetAgent(ctx, a.ID); err != nil {
 		t.Fatal(err)
 	}
 	renewed := auth.AgentTokenPrefix + crypto.RandomHex(32)
-	if err := e.st.Agents().SetAgentToken(ctx, a.ID, store.AgentTokenExpect{TokenHash: a.TokenHash, State: a.TokenState, Revision: a.TokenRevision}, crypto.SHA256Hex([]byte(renewed)), store.AgentTokenActive, nil, true, store.AgentIssuer{UserID: e.user.ID, SignedInAt: time.Now().Unix()}); err != nil {
+	if err := e.st.Agents().SetAgentToken(ctx, a.ID, store.AgentTokenExpect{TokenHash: a.TokenHash, State: a.TokenState, Revision: a.TokenRevision}, crypto.SHA256Hex([]byte(renewed)), store.AgentTokenActive, nil, true, store.AgentIssuer{UserID: e.user.ID, SessionHash: crypto.SHA256Hex([]byte(e.tok)), SignedInAt: time.Now().Unix()}); err != nil {
 		t.Fatal(err)
 	}
 	bot, closed = connect(renewed)
 	signOut("late repeat", first, http.StatusOK)
+	checked("late repeat")
 	open("renewed since", bot)
 
 	lost(func() { signOut("next sign-out, no repeat", agentsSID(time.Now()), http.StatusServiceUnavailable) })
@@ -222,13 +246,24 @@ func TestSignOutEverywhereRepeatsTheNotice(t *testing.T) {
 	closes("regular check", closed)
 }
 
-type failingAgentStore struct{ store.Store }
+type failingAgentStore struct {
+	store.Store
+	down *atomic.Bool
+}
 
-func (f failingAgentStore) Agents() store.AgentStore { return failingAgents{f.Store.Agents()} }
+func (f failingAgentStore) Agents() store.AgentStore {
+	return failingAgents{f.Store.Agents(), f.down}
+}
 
-type failingAgents struct{ store.AgentStore }
+type failingAgents struct {
+	store.AgentStore
+	down *atomic.Bool
+}
 
-func (failingAgents) EndOwnerAgentTokens(context.Context, string, string, int64, bool) (string, []*store.Agent, error) {
+func (f failingAgents) EndOwnerAgentTokens(ctx context.Context, subject, orgID string, before int64, invalidateDevices bool) (string, []*store.Agent, error) {
+	if !f.down.Load() {
+		return f.AgentStore.EndOwnerAgentTokens(ctx, subject, orgID, before, invalidateDevices)
+	}
 	return "", nil, errors.New("database down")
 }
 

@@ -34,10 +34,11 @@ import (
 // appVersion is what the capsule manifest records for this build.
 const appVersion = config.AppVersion
 
-// hostedCommands are the subcommands a hosted build runs besides the server. invalidate-grants
-// loads through config.LoadForMaintenance, which there refuses every mode but multi; version and
-// healthcheck open nothing. The others open, create or set up a single-tenant install.
-var hostedCommands = []string{"invalidate-grants", "version", "healthcheck"}
+// hostedCommands are the subcommands a hosted build runs besides the server. invalidate-grants,
+// resume-storage-reports, call-server and blocked-calls load through config.LoadForMaintenance, which
+// there refuses every mode but multi; version and healthcheck open nothing. The others open, create or
+// set up a single-tenant install.
+var hostedCommands = []string{"invalidate-grants", "resume-storage-reports", "call-server", "version", "healthcheck", "blocked-calls"}
 
 func checkHostedCommand(args []string) error {
 	if config.HostedBuild && len(args) > 0 && !slices.Contains(hostedCommands, args[0]) {
@@ -74,13 +75,37 @@ func main() {
 			runRestore(os.Args[2:])
 			return
 		case "invalidate-grants":
-			runInvalidateGrants(os.Args[2:])
+			if err := runInvalidateGrants(os.Args[2:], os.Stdout); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				if errors.Is(err, errInvalidateGrantsUsage) {
+					os.Exit(2)
+				}
+				os.Exit(1)
+			}
+			return
+		case "resume-storage-reports":
+			if err := runResumeStorageReports(os.Args[2:], os.Stdout); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			return
+		case "call-server":
+			if err := runCallServer(os.Args[2:], os.Stdin, os.Stdout); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
 			return
 		case "restore-attachments":
 			runRestoreAttachments(os.Args[2:])
 			return
 		case "forget-call-server":
 			if err := runForgetCallServer(os.Args[2:], os.Stdout); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			return
+		case "blocked-calls":
+			if err := runBlockedCalls(os.Args[2:], os.Stdout); err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)
 			}
@@ -228,7 +253,7 @@ func runServerWithConfig(cfg *config.Config, stop chan os.Signal, onReady func(a
 		go agentExpiryLoop(ctx, srv.ExpireIdleAgents, gate, agentsDone)
 		attachmentsDone := make(chan struct{})
 		go attachmentSweepLoop(ctx, srv.SweepOrphanAttachments, gate, attachmentsDone)
-		poolDone, syncDone, purgeDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		poolDone, syncDone, purgeDone, erasuresDone := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
 		grantsDone := make(chan struct{})
 		if cfg.Tenancy.IsMultiTenant() {
 			go poolLoop(ctx, srv.RefreshPool, gate, poolDone)
@@ -249,12 +274,14 @@ func runServerWithConfig(cfg *config.Config, stop chan os.Signal, onReady func(a
 				}
 				return srv.SyncTenancy(rctx, false)
 			}, syncDone)
+			go leasedLoop(ctx, "erasures", 10*time.Second, gate, srv.ContinueErasures, erasuresDone)
 			go leasedLoop(ctx, "org_purge", 5*time.Minute, gate, srv.PurgeDeletedOrgs, purgeDone)
 		} else {
 			close(poolDone)
 			close(grantsDone)
 			close(syncDone)
 			close(purgeDone)
+			close(erasuresDone)
 		}
 		dbPoolDone := make(chan struct{})
 		go dbPoolLoop(ctx, st, dbPoolDone)
@@ -267,7 +294,7 @@ func runServerWithConfig(cfg *config.Config, stop chan os.Signal, onReady func(a
 			close(indexesDone)
 		}
 		pairingsDone := make(chan struct{})
-		maintenanceLoop(ctx, st, gate, cfg.Tenancy.IsMultiTenant(), srv.KeepIdleGuests, pairingsDone)
+		maintenanceLoop(ctx, st, gate, cfg.Tenancy.IsMultiTenant(), cfg.AuditRetentionDays, srv.KeepIdleGuests, pairingsDone)
 		<-dbPoolDone
 		<-indexesDone
 		<-agentsDone
@@ -276,6 +303,7 @@ func runServerWithConfig(cfg *config.Config, stop chan os.Signal, onReady func(a
 		<-grantsDone
 		<-syncDone
 		<-purgeDone
+		<-erasuresDone
 		close(maintenanceDone)
 	}()
 	backgroundDone := make(chan struct{})
@@ -659,27 +687,89 @@ func initialAdminPassword(dataDir, path string) (string, error) {
 	return pw, nil
 }
 
-// runInvalidateGrants is the multi-mode restore step `restore` runs for a capsule: a database
-// restored by PostgreSQL tooling still holds grants revoked after its restore point. Run it with
-// every replica stopped.
-func runInvalidateGrants(args []string) {
-	if len(args) > 0 {
-		fmt.Fprintln(os.Stderr, "Usage: kymessages invalidate-grants (with every replica stopped)")
-		os.Exit(2)
+var errInvalidateGrantsUsage = errors.New("Usage: kymessages invalidate-grants [-replicas-stopped]\n\n" +
+	"Run it once after restoring the database, before anything serves it. In multi mode\n" +
+	"-replicas-stopped is required: it confirms that every replica is stopped")
+
+// runInvalidateGrants is the restore step `restore` runs for a capsule: a database restored by
+// PostgreSQL tooling still holds grants revoked after its restore point. Nothing may serve the
+// database meanwhile: a running server would tell its apps that they were signed out. Single mode
+// refuses while an instance holds the database's lease (one that crashed leaves it for
+// singleInstanceTTL); multi mode, by the configuration or by the restored database itself, has no such
+// lease, so there the operator says it.
+func runInvalidateGrants(args []string, out io.Writer) error {
+	stopped := slices.Equal(args, []string{"-replicas-stopped"})
+	if len(args) > 0 && !stopped {
+		return errInvalidateGrantsUsage
 	}
 	cfg, err := config.LoadForMaintenance()
 	if err != nil {
-		log.Fatalf("Failed to load configuration: %v", err)
+		return fmt.Errorf("failed to load configuration: %w", err)
+	}
+	if cfg.Tenancy.IsMultiTenant() && !stopped {
+		return errInvalidateGrantsUsage // before the database is opened, which would also migrate it
 	}
 	ctx := context.Background()
 	st, err := store.Open(ctx, cfg.Database)
 	if err != nil {
-		log.Fatalf("DB error: %v", err)
+		return fmt.Errorf("DB error: %w", err)
 	}
-	if err := errors.Join(st.InvalidateRestoredGrants(ctx), st.Close()); err != nil {
-		log.Fatalf("Invalidating restored grants: %v", err)
+	defer st.Close()
+	mode, err := st.Settings().GetSetting(ctx, store.TenancyModeSettingKey)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("reading the tenancy mode: %w", err)
 	}
-	fmt.Println("Sessions, challenges, pairings, push subscriptions, guest sessions, active calls and bot tokens invalidated.")
+	multi := cfg.Tenancy.IsMultiTenant() || mode == string(config.TenancyMulti)
+	if multi && !stopped {
+		return errInvalidateGrantsUsage
+	}
+	if err := invalidateGrants(ctx, st, multi, singleInstanceTTL+2*time.Second); err != nil {
+		return fmt.Errorf("invalidating restored grants: %w", err)
+	}
+	fmt.Fprintln(out, "Sessions, challenges, pairings, push subscriptions, guest links and sessions, active calls and bot tokens invalidated. Send new guest links.")
+	return nil
+}
+
+func invalidateGrants(ctx context.Context, st store.Store, multi bool, wait time.Duration) error {
+	if !multi {
+		lease, err := claimSingleInstance(ctx, st, singleInstanceTTL, wait)
+		if errors.Is(err, ErrSecondInstance) {
+			return errors.New("KyMessages is running against this database: stop it first")
+		}
+		if err != nil {
+			return err
+		}
+		defer lease.release()
+	}
+	return st.InvalidateRestoredGrants(ctx)
+}
+
+// runResumeStorageReports is the multi-mode step after a PostgreSQL restore that lets every org's
+// storage reports start again (store ResumePoolReports). The operator states that no replica runs,
+// also none on the database that was replaced: the command cannot see that one.
+func runResumeStorageReports(args []string, out io.Writer) error {
+	if !slices.Equal(args, []string{"-replicas-stopped"}) {
+		return errors.New("Usage: kymessages resume-storage-reports -replicas-stopped\n\n" +
+			"Run it once after restoring PostgreSQL. -replicas-stopped confirms that every replica is\n" +
+			"stopped, including any that still uses the database this one replaces")
+	}
+	cfg, err := config.LoadForMaintenance()
+	if err != nil {
+		return fmt.Errorf("failed to load configuration: %w", err)
+	}
+	if !cfg.Tenancy.IsMultiTenant() {
+		return errors.New("resume-storage-reports is for multi mode: single mode reports no storage")
+	}
+	ctx := context.Background()
+	st, err := store.Open(ctx, cfg.Database)
+	if err != nil {
+		return fmt.Errorf("DB error: %w", err)
+	}
+	if err := errors.Join(st.ResumePoolReports(ctx), st.Close()); err != nil {
+		return fmt.Errorf("resuming storage reports: %w", err)
+	}
+	fmt.Fprintln(out, "Storage reports resume for every organization once the replicas start; uploads wait until KyIdentity accepts one. If the log then still names this command, stop every replica and run it once more.")
+	return nil
 }
 
 // runForgetCallServer drops what a single-mode install still queues and records for rooms whose

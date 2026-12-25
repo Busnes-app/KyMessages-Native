@@ -28,6 +28,17 @@ const pgConnectTimeout = 5 * time.Second
 // process paused for longer loses its open transaction, whose caller gets an error.
 const pgIdleTxTimeout = "1min"
 
+// pgLockTimeout ends a statement that has waited this long for another transaction's lock, so one
+// stuck writer cannot collect the pool's connections behind it. No transaction here holds a lock
+// for near as long.
+const pgLockTimeout = "10s"
+
+// pgStatementTimeout ends a statement that has run this long, so a runaway query gives its shared
+// connection back even when nobody waits for it any more. No statement of a request or a job in
+// cmd/server may need near as long: they work in batches. Migrations and index builds lift it and
+// pgLockTimeout (migrations.liftTimeouts).
+const pgStatementTimeout = "2min"
+
 // pgExpiresKey keys a connection's own end of life in its pgconn CustomData.
 const pgExpiresKey = "ky.expires_at"
 
@@ -43,7 +54,7 @@ func openPGPool(dsn string, maxOpen, maxIdle int, lifetime time.Duration) (*sql.
 	}
 	db := stdlib.OpenDB(*cfg,
 		stdlib.OptionAfterConnect(func(ctx context.Context, c *pgx.Conn) error {
-			if err := setIdleTxTimeout(ctx, c); err != nil {
+			if err := setTimeouts(ctx, c); err != nil {
 				_ = c.Close(ctx)
 				return err
 			}
@@ -63,19 +74,21 @@ func openPGPool(dsn string, maxOpen, maxIdle int, lifetime time.Duration) (*sql.
 	return db, nil
 }
 
-// setIdleTxTimeout applies pgIdleTxTimeout to c, unless the operator chose a value, 0 included: in
-// the DSN or PGOPTIONS, or for the server, database or role. It is a statement, not a startup
-// parameter, because PgBouncer refuses a connection with a startup parameter it does not know. It is
-// bounded like the dial, which its caller may leave without a deadline.
-func setIdleTxTimeout(ctx context.Context, c *pgx.Conn) error {
-	const name = "idle_in_transaction_session_timeout"
+// setTimeouts applies pgIdleTxTimeout, pgLockTimeout and pgStatementTimeout to c, each unless the
+// operator chose a value, 0 included: in the DSN or PGOPTIONS, or for the server, database or role.
+// It is a statement, not startup parameters, because PgBouncer refuses a connection with one it does
+// not know, or drops it. It is bounded like the dial, which its caller may leave without a deadline.
+func setTimeouts(ctx context.Context, c *pgx.Conn) error {
 	if limit := c.Config().ConnectTimeout; limit > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, limit)
 		defer cancel()
 	}
-	if _, err := c.Exec(ctx, `SELECT set_config('`+name+`', '`+pgIdleTxTimeout+`', false) FROM pg_settings WHERE name = '`+name+`' AND source = 'default'`); err != nil {
-		return fmt.Errorf("set %s: %w", name, err)
+	if _, err := c.Exec(ctx, `SELECT set_config(s.name, v.value, false) FROM pg_settings s JOIN (VALUES
+		('idle_in_transaction_session_timeout', '`+pgIdleTxTimeout+`'),
+		('lock_timeout', '`+pgLockTimeout+`'),
+		('statement_timeout', '`+pgStatementTimeout+`')) AS v(name, value) ON v.name = s.name WHERE s.source = 'default'`); err != nil {
+		return fmt.Errorf("set connection timeouts: %w", err)
 	}
 	return nil
 }

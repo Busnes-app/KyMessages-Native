@@ -51,6 +51,18 @@ describe('identity screens', () => {
     expect(screen.queryByText('Verify this device')).toBeNull();
   });
 
+  it('puts newer keys back only when asked to, and offers no recovery key meanwhile', async () => {
+    fake.setFakeIdentity({ state: 'unverified', fingerprint: 'ab'.repeat(32), quarantined: true, putBack: true });
+    const putBack = vi.spyOn(fake, 'putBackIdentity');
+    const { container } = render(<Gate />);
+    const go = await screen.findByRole('button', { name: 'Confirm it\'s you' });
+    expect(screen.queryByRole('button', { name: /recovery key|Verify/ })).toBeNull();
+    expect(putBack).not.toHaveBeenCalled();
+    fireEvent.click(go);
+    await waitFor(() => expect(container.textContent).toBe(''));
+    expect(putBack).toHaveBeenCalledOnce();
+  });
+
   it('sets nothing up for someone who used Chat before, or in a browser that held an identity', async () => {
     const prepare = vi.spyOn(fake, 'prepareIdentity');
     fake.setFakeIdentity({ state: 'none', quarantined: false });
@@ -111,7 +123,9 @@ describe('identity screens', () => {
     render(<VerifyAnotherDevice onClose={() => undefined} />);
     expect((await screen.findByTestId('verification-code')).textContent).toBe('QRTEXT');
     expect(approve).not.toHaveBeenCalled();
+    expect(screen.getByText(/^Lost a device\?/).textContent).toContain('under “Where you are signed in”');
     expect((await screen.findByTestId('comparison-code', {}, { timeout: 3000 })).textContent).toBe('424242');
+    expect(screen.queryByText(/^Lost a device\?/)).toBeNull(); // the code to compare stands alone
     fireEvent.click(screen.getByRole('button', { name: 'The codes match' }));
     await waitFor(() => expect(approve).toHaveBeenCalledTimes(1));
     expect(await screen.findByText(/new device is verified/)).toBeTruthy();
@@ -122,12 +136,23 @@ describe('identity screens', () => {
       { user_id: 'u_bob', fingerprint: 'cd'.repeat(32), previous: 'ef'.repeat(32) },
       { user_id: 'u_elsewhere', fingerprint: 'cd'.repeat(32), previous: 'ef'.repeat(32) },
     ]);
-    render(<IdentityChangedBanner memberIds={['u_alice', 'u_bob']} nameOf={(id) => (id === 'u_bob' ? 'Bob' : id)} />);
+    render(<IdentityChangedBanner memberIds={['u_carol', 'u_bob']} nameOf={(id) => (id === 'u_bob' ? 'Bob' : id)} />);
     const alert = await screen.findByRole('alert');
-    expect(alert.textContent).toContain('Bob’s identity changed');
+    expect(alert.textContent).toContain('Bob’s identity changed. Bob can’t read the messages you send here until you accept the new identity; the others can.');
     expect(screen.queryByText(/u_elsewhere/)).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Accept new identity' }));
     await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+  });
+
+  it('does not say that the others can read when more than one changed', async () => {
+    fake.setFakeIdentity({ state: 'verified', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false }, [
+      { user_id: 'u_bob', fingerprint: 'cd'.repeat(32), previous: 'ef'.repeat(32) },
+      { user_id: 'u_carol', fingerprint: 'ab'.repeat(32), previous: 'ef'.repeat(32) },
+    ]);
+    render(<IdentityChangedBanner memberIds={['u_dan', 'u_carol', 'u_bob']} nameOf={(id) => id} />);
+    const alerts = await screen.findAllByRole('alert');
+    expect(alerts.map((a) => a.textContent?.split(' Check')[0])).toEqual(['u_bob', 'u_carol'].map((id) =>
+      `${id}’s identity changed. ${id} can’t read the messages you send here until you accept the new identity.`));
   });
 
   it('takes keys on a new device only after the user confirms the codes match', async () => {

@@ -97,7 +97,7 @@ func TestCallJoinRacingRemovalIsTakenBackOut(t *testing.T) {
 	}
 	rc.armed.Store(true)
 
-	rec := doBearerJSON(t, f.srv, http.MethodPost, f.room+"/calls/join", f.tok["bob"], map[string]any{"audio": true, "protect_ip": true}, nil)
+	rec := doBearerJSON(t, f.srv, http.MethodPost, f.room+"/calls/join", f.tok["bob"], map[string]any{"direct_rules": 1, "audio": true, "protect_ip": true}, nil)
 	if rc.armed.Load() {
 		t.Fatal("test setup: the race hook never ran")
 	}
@@ -127,7 +127,7 @@ func TestEscalateStateNamesTheSFURoom(t *testing.T) {
 	t.Parallel()
 	f := newRemovalFixture(t, map[string]string{"bob": "member"}, nil)
 	for _, n := range []string{"alice", "bob"} {
-		if rec := doBearerJSON(t, f.srv, http.MethodPost, f.room+"/calls/join", f.tok[n], map[string]any{"audio": true}, nil); rec.Code != http.StatusOK {
+		if rec := doBearerJSON(t, f.srv, http.MethodPost, f.room+"/calls/join", f.tok[n], map[string]any{"direct_rules": 1, "audio": true}, nil); rec.Code != http.StatusOK {
 			t.Fatalf("%s join = %d (%s)", n, rec.Code, rec.Body)
 		}
 	}

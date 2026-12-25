@@ -338,6 +338,31 @@ func TestSTUNServers(t *testing.T) {
 	}
 }
 
+// A hosted call that runs directly between its people takes four with video or six with voice only,
+// unless the operator says otherwise. A value that makes no sense stops the start.
+func TestDirectCallLimits(t *testing.T) {
+	for _, c := range []struct{ video, voice, want string }{
+		{"", "", "4 6"}, {"3", "", "3 6"}, {" 5 ", "8", "5 8"}, {"2", "2", "2 2"},
+		{"7", "", "error"}, {"", "3", "error"}, {"1", "", "error"}, {"four", "", "error"}, {"", "-1", "error"},
+	} {
+		t.Run(c.video+"/"+c.voice, func(t *testing.T) {
+			t.Setenv("KY_DATA_DIR", t.TempDir())
+			t.Setenv("KY_CALL_DIRECT_MAX_VIDEO", c.video)
+			t.Setenv("KY_CALL_DIRECT_MAX_VOICE", c.voice)
+			got := "error"
+			cfg, err := config.LoadFromEnv()
+			if err == nil {
+				got = fmt.Sprint(cfg.RTC.DirectMaxVideo, cfg.RTC.DirectMaxVoice)
+			} else if !strings.Contains(err.Error(), "KY_CALL_DIRECT_MAX_V") {
+				t.Fatal(err)
+			}
+			if got != c.want {
+				t.Fatalf("limits %s (%v), want %s", got, err, c.want)
+			}
+		})
+	}
+}
+
 func TestLiveKitSecretMinimumLength(t *testing.T) {
 	t.Setenv("KY_DATA_DIR", t.TempDir())
 	t.Setenv("KY_LIVEKIT_URL", "wss://sfu.example.com")
@@ -830,5 +855,39 @@ func TestMaintenanceLoaderKeepsServerGate(t *testing.T) {
 	t.Setenv("KY_TENANCY_MODE", "invalid")
 	if _, err := config.LoadForMaintenance(); err == nil {
 		t.Fatal("maintenance accepted invalid tenancy mode")
+	}
+}
+
+func TestAuditRetentionDays(t *testing.T) {
+	for _, c := range []struct{ mode, set, want string }{
+		{"single", "", "0"},
+		{"single", "90", "90"},
+		{"multi", "", "365"},
+		{"multi", "0", "0"},
+		{"single", "365d", "error"},
+		{"multi", "-1", "error"},
+	} {
+		t.Run(c.mode+" "+c.set, func(t *testing.T) {
+			t.Setenv("KY_DATA_DIR", t.TempDir())
+			t.Setenv("KY_TENANCY_MODE", c.mode)
+			if c.mode == "multi" {
+				t.Setenv("KY_DB_DRIVER", "postgres")
+				t.Setenv("KY_DB_DSN", "postgres://unused/audit")
+				t.Setenv("KY_STAFF_ORG_ID", "00000000-0000-4000-8000-000000000001")
+				t.Setenv("KY_SESSION_SECRET", "audit-test-session-secret-0123456789")
+				t.Setenv("KY_ENCRYPTION_KEY", strings.Repeat("ab", 32))
+				t.Setenv("KY_PUSH_ENABLED", "false")
+				t.Setenv("KY_CELLS", "us-east-2")
+			}
+			t.Setenv("KY_AUDIT_RETENTION_DAYS", c.set)
+			cfg, err := config.LoadForMaintenance()
+			got := "error"
+			if err == nil {
+				got = fmt.Sprint(cfg.AuditRetentionDays)
+			}
+			if got != c.want {
+				t.Fatalf("audit rows are kept for %s days (%v), want %s", got, err, c.want)
+			}
+		})
 	}
 }

@@ -223,6 +223,23 @@
   overflow-wrap: normal;
   word-break: normal;
 }
+/* "Code not verified" notice under the operator line (legal-footer.js): one box in every app. */
+.ky-code-notice {
+  box-sizing: border-box;
+  width: 100%;
+  margin: var(--ky-space-2) 0 0;
+  padding: 0.75rem 1rem;
+  border: 1px solid color-mix(in srgb, var(--accent, var(--ky-accent)) 30%, transparent);
+  border-radius: 6px;
+  background: var(--accent-soft, var(--ky-accent-soft));
+  color: var(--ink, var(--ky-ink));
+  font-size: var(--ky-type-meta);
+  line-height: 1.5;
+  text-align: center;
+}
+@media (forced-colors: active) {
+  .ky-code-notice { border-color: CanvasText; }
+}
 
 /* ---------- App frame: sidebar, brand, navigation, content ---------- */
 .ky-app {

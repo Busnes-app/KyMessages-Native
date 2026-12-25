@@ -39,8 +39,10 @@ type Config struct {
 	RTC          RTCConfig         `json:"rtc"`
 	Attachments  AttachmentsConfig `json:"attachments"`
 	Push         PushConfig        `json:"push"`
-	KyPost       PairConfig        `json:"kypost"`
-	KyCalendar   PairConfig        `json:"kycalendar"`
+	// AuditRetentionDays is how long audit rows are kept; 0 keeps them for good.
+	AuditRetentionDays int        `json:"audit_retention_days"`
+	KyPost             PairConfig `json:"kypost"`
+	KyCalendar         PairConfig `json:"kycalendar"`
 }
 
 // PairConfig holds an explicit suite peer configuration (KY_<PEER>_URL and _SECRET_FILE).
@@ -164,8 +166,8 @@ type AttachmentsConfig struct {
 }
 
 // HostedRetainedVersionTTL is the hosted build's default RetainedVersionTTL: the hosted
-// bucket's noncurrent-version expiry (ky-kubernetes rule expire-noncurrent-35d).
-const HostedRetainedVersionTTL = 35 * 24 * time.Hour
+// bucket's noncurrent-version expiry (ky-kubernetes rule expire-noncurrent-32d).
+const HostedRetainedVersionTTL = 32 * 24 * time.Hour
 
 // ObjectStoreConfig is the attachment bucket and the key that seals every object in it.
 // Neither secret is printable: s3.Config hides its keys and SealKey is never logged.
@@ -198,6 +200,13 @@ type RTCConfig struct {
 	LiveKitAPIKey    string   `json:"-"`
 	LiveKitAPISecret string   `json:"-"`
 	STUNURLs         []string `json:"stun_urls"`
+	// DirectMaxVideo and DirectMaxVoice are how many people a hosted (multi mode) call that runs
+	// directly between them takes: with anyone's camera or screen on, and with voice only.
+	DirectMaxVideo int `json:"direct_max_video"`
+	DirectMaxVoice int `json:"direct_max_voice"`
+	// CallServers are a hosted cell's call servers (KY_CALL_SERVERS_FILE), instead of LiveKitURL.
+	CallServers          []CallServer `json:"-"`
+	CallServerTestSecret string       `json:"-"`
 }
 
 // LiveKitEnabled reports whether LiveKit SFU credentials and endpoint are configured.
@@ -586,7 +595,13 @@ func loadFromEnv(tenancyMode string) (*Config, error) {
 		return nil, err
 	}
 
+	auditDays, err := auditRetentionDays(multi)
+	if err != nil {
+		return nil, err
+	}
+
 	cfg := &Config{
+		AuditRetentionDays: auditDays,
 		Tenancy: TenancyConfig{
 			Mode:       tenancyMode,
 			StaffOrgID: staffOrgID,
@@ -784,12 +799,45 @@ func rtcFromEnv(multi bool) (RTCConfig, error) {
 		}
 	}
 
+	maxVideo, err := directCallLimit("KY_CALL_DIRECT_MAX_VIDEO", "4")
+	if err != nil {
+		return RTCConfig{}, err
+	}
+	maxVoice, err := directCallLimit("KY_CALL_DIRECT_MAX_VOICE", "6")
+	if err != nil {
+		return RTCConfig{}, err
+	}
+	if maxVoice < maxVideo {
+		return RTCConfig{}, errors.New("KY_CALL_DIRECT_MAX_VOICE must not be below KY_CALL_DIRECT_MAX_VIDEO")
+	}
+
+	servers, testSecret, err := callServersFromEnv(multi)
+	if err != nil {
+		return RTCConfig{}, err
+	}
+	if len(servers) > 0 && lkURL != "" {
+		return RTCConfig{}, errors.New("set either KY_CALL_SERVERS_FILE or KY_LIVEKIT_URL, not both")
+	}
+
 	return RTCConfig{
+		CallServers:          servers,
+		CallServerTestSecret: testSecret,
+
+		DirectMaxVideo:   maxVideo,
+		DirectMaxVoice:   maxVoice,
 		LiveKitURL:       lkURL,
 		LiveKitAPIKey:    apiKey,
 		LiveKitAPISecret: apiSecret,
 		STUNURLs:         stunURLs,
 	}, nil
+}
+
+func directCallLimit(name, unset string) (int, error) {
+	n, err := strconv.Atoi(getEnv(name, unset))
+	if err != nil || n < 2 {
+		return 0, fmt.Errorf("%s must be a whole number of at least 2", name)
+	}
+	return n, nil
 }
 
 // rejectLegacyEnvironment refuses the pre-rename KY_KYSIGNON_* names: ignoring a set one
@@ -809,6 +857,19 @@ func rejectLegacyEnvironment() error {
 		}
 	}
 	return nil
+}
+
+// auditRetentionDays reads KY_AUDIT_RETENTION_DAYS: 365 unless set in multi mode, else no limit.
+func auditRetentionDays(multi bool) (int, error) {
+	unset := "0"
+	if multi {
+		unset = "365"
+	}
+	n, err := strconv.Atoi(getEnv("KY_AUDIT_RETENTION_DAYS", unset))
+	if err != nil || n < 0 || n > 36500 {
+		return 0, errors.New("KY_AUDIT_RETENTION_DAYS must be a number of days, or 0 to keep audit records for good")
+	}
+	return n, nil
 }
 
 func getEnv(key, defaultVal string) string {

@@ -46,6 +46,19 @@ describe('SFU keys (LiveKit key provider)', () => {
     await send;
     expect(set.filter(([id, , junk]) => id === 'p_self' && !junk)).toEqual([]);
   });
+
+  it('asks the video senders of the moment for a key frame', async () => {
+    const { keys } = await provider();
+    expect(() => keys.askSenders()).not.toThrow(); // nothing published yet
+    const asked: string[] = [];
+    const sender = (name: string) => ({
+      getParameters: () => ({ encodings: [{}, {}] }),
+      setParameters: async (_: unknown, o: { encodingOptions: { keyFrame: boolean }[] }) => { asked.push(`${name} ${o.encodingOptions.map((e) => e.keyFrame).join()}`); },
+    }) as unknown as RTCRtpSender;
+    keys.videoSenders = () => [sender('camera'), sender('screen')];
+    keys.askSenders();
+    expect(asked).toEqual(['camera true,true', 'screen true,true']);
+  });
 });
 
 describe('KeyFanout', () => {

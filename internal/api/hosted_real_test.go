@@ -115,6 +115,6 @@ func (b *hostedBucket) realLifecycle() {
 }
 
 // realPut publishes through the real store.
-func (b *hostedBucket) realPut(tenantID, key string, r io.Reader, maxBytes int64, opts blobs.PutOptions) (blobs.PutResult, error) {
-	return b.real.Put(tenantID, key, r, maxBytes, opts)
+func (b *hostedBucket) realPut(ctx context.Context, tenantID, key string, r io.Reader, maxBytes int64, opts blobs.PutOptions) (blobs.PutResult, error) {
+	return b.real.Put(ctx, tenantID, key, r, maxBytes, opts)
 }

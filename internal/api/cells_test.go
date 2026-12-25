@@ -61,7 +61,7 @@ func TestCellsRefuseAnotherCellsOrgOnEveryWayIn(t *testing.T) {
 	if err := st.Users().CreateUser(ctx, &store.User{ID: "usr_cell_bot", Username: "cell_bot", Role: "bot", Status: "active", SSOProvider: "bot", OrgID: replicaOrgB}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Agents().CreateAgent(ctx, &store.Agent{ID: "agt_cell", UserID: "usr_cell_bot", Username: "cell_bot", OwnerUserID: bob.ID, TokenHash: crypto.SHA256Hex([]byte(botTok)), TokenState: store.AgentTokenActive, CreatedBy: bob.ID, CreatedAt: time.Now()}); err != nil {
+	if err := st.Agents().CreateAgent(ctx, &store.Agent{ID: "agt_cell", UserID: "usr_cell_bot", Username: "cell_bot", OwnerUserID: bob.ID, TokenHash: crypto.SHA256Hex([]byte(botTok)), TokenState: store.AgentTokenActive, CreatedBy: "admin", CreatedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := st.Chat().SetTenantAllowMeetingGuests(ctx, replicaOrgB, true); err != nil {

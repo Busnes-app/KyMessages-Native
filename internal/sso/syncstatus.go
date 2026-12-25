@@ -91,7 +91,7 @@ func (k *KyIdentityClient) recordDelivery(ctx context.Context, kind string) {
 	if err != nil {
 		return
 	}
-	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	wctx, cancel := aside(ctx)
 	defer cancel()
 	if err := k.store.Settings().SetSetting(wctx, WebhookRecordKey, string(b)); err != nil {
 		log.Printf("[SSO] directory webhook applied; its time was not recorded: %v", err)

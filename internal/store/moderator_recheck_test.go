@@ -34,7 +34,7 @@ func TestMemberChangesRecheckTheActorUnderTheRoomLock(t *testing.T) {
 	if err := s.Users().CreateUser(ctx, &User{ID: "bot_mod", Username: "agent-mod", Role: "bot", Status: "active", SSOProvider: "bot"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Agents().CreateAgent(ctx, &Agent{ID: "agt_mod", UserID: "bot_mod", Username: "agent-mod", OwnerUserID: "own", TokenHash: "h", TokenState: AgentTokenActive, CreatedBy: "own", CreatedAt: time.Now()}); err != nil {
+	if err := s.Agents().CreateAgent(ctx, &Agent{ID: "agt_mod", UserID: "bot_mod", Username: "agent-mod", OwnerUserID: "own", TokenHash: "h", TokenState: AgentTokenActive, CreatedBy: "admin", CreatedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
 	room := &Room{TenantID: DefaultTenantID, Kind: RoomKindChannel, Name: "recheck", CreatedBy: "own"}

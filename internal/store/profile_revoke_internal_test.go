@@ -57,8 +57,12 @@ func wantProfile(t *testing.T, s *SQLStore, id, role, status, tokenHash string, 
 	if sessionLive && err != nil {
 		t.Fatalf("session: %v, want it still valid", err)
 	}
-	if !sessionLive && !errors.Is(err, ErrSessionRevoked) {
-		t.Fatalf("session: %v, want revoked", err)
+	ended := ErrSessionRevoked
+	if status == "active" { // in another role: they only sign in again
+		ended = ErrSessionExpired
+	}
+	if !sessionLive && !errors.Is(err, ended) {
+		t.Fatalf("session: %v, want %v", err, ended)
 	}
 }
 

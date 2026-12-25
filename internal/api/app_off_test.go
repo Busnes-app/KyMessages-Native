@@ -64,10 +64,21 @@ func directoryDelivery(t *testing.T, path, secret, sub, name, org, role string, 
 // dialChat opens a chat socket with a bearer token and reads its hello.
 func dialChat(t *testing.T, ts *httptest.Server, origin, tok string) *websocket.Conn {
 	t.Helper()
+	return dialAs(t, ts, http.Header{"Authorization": {"Bearer " + tok}, "Origin": {origin}})
+}
+
+// dialBrowser is dialChat by cookie, as browsers do; dialChat is an app.
+func dialBrowser(t *testing.T, ts *httptest.Server, origin string, c *http.Cookie) *websocket.Conn {
+	t.Helper()
+	return dialAs(t, ts, http.Header{"Cookie": {c.Name + "=" + c.Value}, "Origin": {origin}})
+}
+
+func dialAs(t *testing.T, ts *httptest.Server, header http.Header) *websocket.Conn {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(ts.URL, "http")+"/api/v1/ws", &websocket.DialOptions{
-		HTTPHeader: http.Header{"Authorization": {"Bearer " + tok}, "Origin": {origin}},
+		HTTPHeader: header,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -181,8 +192,8 @@ func TestAppTurnedOffRepeatsTheNotice(t *testing.T) {
 	}
 	ws := dialChat(t, ts, "https://chat.example.com", e.tok)
 	off := delivery(false, "org_not_active", 2)
-	expect("app off, notice lost", off, http.StatusInternalServerError, 1)
-	expect("repeat, notice lost again", off, http.StatusInternalServerError, 2)
+	expect("app off, notice lost", off, http.StatusServiceUnavailable, 1)
+	expect("repeat, notice lost again", off, http.StatusServiceUnavailable, 2)
 	fail = nil
 	expect("repeat", off, http.StatusOK, 3)
 	expectUnavailableClose(t, "member", ws)
@@ -202,7 +213,7 @@ func TestAppTurnedOffRepeatsTheNotice(t *testing.T) {
 	}
 
 	fail = errors.New("bus down")
-	expect("app off, no repeat", delivery(false, "org_not_active", 4), http.StatusInternalServerError, 4)
+	expect("app off, no repeat", delivery(false, "org_not_active", 4), http.StatusServiceUnavailable, 4)
 	api.ChatHubForTest(e.srv).SweepSessionsForTest(context.Background())
 	expectUnavailableClose(t, "member without a notice", ws)
 }
@@ -231,13 +242,7 @@ func TestAppTurnedOffInSingleMode(t *testing.T) {
 	cfg.SSO.KyIdentityHMACSecret = testMultiTenantHMAC
 	srv := api.NewServer(cfg, st)
 	t.Cleanup(srv.Close)
-	for _, sub := range []string{"sub-admin", "sub-new"} {
-		role := "admin"
-		if sub == "sub-new" {
-			role = "" // first heard of while the app is off
-		}
-		directoryUpdate(t, srv, "/api/sso/kyidentity/sync", testMultiTenantHMAC, sub, sub, "", role, role == "admin", "org_not_active", 1)
-	}
+	directoryUpdate(t, srv, "/api/sso/kyidentity/sync", testMultiTenantHMAC, "sub-admin", "sub-admin", "", "admin", true, "", 1)
 	signIn := func(sub string) *httptest.ResponseRecorder { return idp.signIn(srv, map[string]any{"sub": sub}) }
 	cookie := sessionCookie(signIn("sub-admin"))
 	if cookie == nil {
@@ -257,17 +262,15 @@ func TestAppTurnedOffInSingleMode(t *testing.T) {
 		t.Fatalf("logout = %d %s", w.Code, w.Body.String())
 	}
 	expect("logout after the update", "403 org_not_active")
-	for _, sub := range []string{"sub-admin", "sub-new"} {
-		if w := signIn(sub); w.Code != http.StatusForbidden || sessionCookie(w) != nil || !strings.Contains(w.Body.String(), "Organization is suspended or inactive") {
-			t.Errorf("sign-in of %s while the app is off = %d %s", sub, w.Code, w.Body.String())
-		}
+	if w := signIn("sub-admin"); w.Code != http.StatusForbidden || sessionCookie(w) != nil || !strings.Contains(w.Body.String(), "Organization is suspended or inactive") {
+		t.Errorf("sign-in while the app is off = %d %s", w.Code, w.Body.String())
 	}
 	directoryUpdate(t, srv, "/api/sso/kyidentity/sync", testMultiTenantHMAC, "sub-admin", "sub-admin", "", "admin", true, "", 3)
 	expect("app on again", "200")
 
 	directoryUpdate(t, srv, "/api/sso/kyidentity/sync", testMultiTenantHMAC, "sub-admin", "sub-admin", "", "", false, "org_not_active", 4)
 	directoryUpdate(t, srv, "/api/sso/kyidentity/sync", testMultiTenantHMAC, "sub-admin", "sub-admin", "", "user", true, "", 5)
-	expect("back with another role", "401 session_revoked")
+	expect("back with another role", "401 session_expired")
 	if u, err := st.Users().GetUserBySSO(ctx, "kyidentity", "sub-admin"); err != nil || u.Role != "user" {
 		t.Fatalf("role after the app came back: %+v %v", u, err)
 	}
@@ -329,7 +332,7 @@ func TestSingleModeLogoutBeforeTheAppIsTurnedOff(t *testing.T) {
 	f.join("alice")
 	join := func(tok string) {
 		t.Helper()
-		if rec := doBearerJSON(t, f.srv, http.MethodPost, f.room+"/calls/join", tok, map[string]any{"audio": true, "protect_ip": true}, nil); rec.Code != http.StatusOK {
+		if rec := doBearerJSON(t, f.srv, http.MethodPost, f.room+"/calls/join", tok, map[string]any{"direct_rules": 1, "audio": true, "protect_ip": true}, nil); rec.Code != http.StatusOK {
 			t.Fatalf("dana's join = %d (%s)", rec.Code, rec.Body)
 		}
 	}
@@ -422,10 +425,11 @@ func TestLogoutBeforeThePersonIsPausedExpiresTheSession(t *testing.T) {
 		t.Helper()
 		directoryUpdate(t, e.srv, "/api/sso/kyidentity/sync", testMultiTenantHMAC, e.user.SSOSubject, e.user.Username, suspendOrg, "", active, reason, revision)
 	}
-	if rec := doBearerJSON(t, e.srv, http.MethodPost, "/api/v1/rooms/"+e.roomID+"/calls/join", app, map[string]any{"audio": true}, nil); rec.Code != http.StatusOK {
+	if rec := doBearerJSON(t, e.srv, http.MethodPost, "/api/v1/rooms/"+e.roomID+"/calls/join", app, map[string]any{"direct_rules": 1, "audio": true}, nil); rec.Code != http.StatusOK {
 		t.Fatalf("join = %d (%s)", rec.Code, rec.Body)
 	}
 	ws, otherSocket := dialChat(t, ts, "https://chat.example.com", app), dialChat(t, ts, "https://chat.example.com", other)
+	browser := dialBrowser(t, ts, "https://chat.example.com", newBrowserSession(t, e.st, e.idp.issuer, e.user, "sid-1", time.Hour))
 
 	users := &failingUsers{UserStore: e.st.Users()}
 	users.fail.Store(true)
@@ -437,6 +441,7 @@ func TestLogoutBeforeThePersonIsPausedExpiresTheSession(t *testing.T) {
 	logout("before the update", e.user.SSOSubject, "sid-1", http.StatusOK)
 	expect("before the update", app, "401 session_expired")
 	expectExpiredClose(t, ws)
+	expectExpiredClose(t, browser)
 	if api.CallStateForTest(e.srv, e.roomID) != nil {
 		t.Error("the person is still in the call")
 	}
@@ -502,7 +507,7 @@ func TestCallJoinWhileTheAppIsTurnedOff(t *testing.T) {
 	srv := api.NewServer(e.cfg, &resetDuringReadStore{Store: e.st, users: &pausedUsers{UserStore: e.st.Users(), id: user.ID}})
 	t.Cleanup(srv.Close)
 	startChatBus(t, srv)
-	rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+rm.ID+"/calls/join", tok, map[string]any{"audio": true}, nil)
+	rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+rm.ID+"/calls/join", tok, map[string]any{"direct_rules": 1, "audio": true}, nil)
 	if got := strings.TrimSpace(requestAnswer(rec)); got != "403 org_not_active" {
 		t.Fatalf("join = %s (%s), want 403 org_not_active", got, rec.Body.String())
 	}
@@ -554,7 +559,7 @@ func TestSingleModeCallJoinWhileTheAppIsTurnedOff(t *testing.T) {
 			rc.target = dana.ID
 			rc.hook = func() { tc.during(t, f, users) }
 			rc.armed.Store(true)
-			rec := doBearerJSON(t, f.srv, http.MethodPost, f.room+"/calls/join", tok, map[string]any{"audio": true, "protect_ip": true}, nil)
+			rec := doBearerJSON(t, f.srv, http.MethodPost, f.room+"/calls/join", tok, map[string]any{"direct_rules": 1, "audio": true, "protect_ip": true}, nil)
 			users.fail.Store(false)
 			if rc.armed.Load() {
 				t.Fatal("test setup: nothing happened during the join")
@@ -632,11 +637,24 @@ func TestInstallerAppTurnedOffKeepsSession(t *testing.T) {
 	}
 	ws := dialChat(t, ts, cfg.Server.AppURL, tok)
 	fail := errors.New("bus down")
-	api.OnPauseForTest(srv, func() error { return fail })
+	var hang atomic.Bool
+	api.OnPauseForTest(srv, func() error {
+		if hang.Load() {
+			time.Sleep(2 * senderWaits)
+			return nil
+		}
+		return fail
+	})
 	off := directoryDelivery(t, "/api/installer/directory", cfg.SSO.KyIdentityHMACSecret, "daily-sub", "everyday", "", "", false, "org_not_active", 2)
 	if rec := off(srv); rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
 		t.Fatalf("app off, notice lost = %d %s", rec.Code, rec.Body.String())
 	}
+	hang.Store(true)
+	began := time.Now()
+	if rec := off(srv); !sendAgain(rec) || time.Since(began) >= senderWaits-300*time.Millisecond {
+		t.Fatalf("app off, notice stuck = %d %s after %s", rec.Code, rec.Body.String(), time.Since(began))
+	}
+	hang.Store(false)
 	fail = nil
 	if rec := off(srv); rec.Code != http.StatusNoContent {
 		t.Fatalf("repeat = %d %s", rec.Code, rec.Body.String())

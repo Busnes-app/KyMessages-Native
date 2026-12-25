@@ -22,9 +22,9 @@ const (
 	// leaving means waiting in the lobby again (per meeting rooms spec).
 	DefaultGuestLeaveGrace = 20 * time.Second
 	// WindowEarlyGrace lets guests enter the lobby slightly before a scheduled start.
-	WindowEarlyGrace = 15 * time.Minute
+	WindowEarlyGrace = store.MeetingWindowGrace
 	// WindowLateGrace prevents abrupt cutoffs right on the top of the hour.
-	WindowLateGrace = 15 * time.Minute
+	WindowLateGrace = store.MeetingWindowGrace
 )
 
 var (

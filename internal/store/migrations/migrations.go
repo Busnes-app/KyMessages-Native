@@ -340,6 +340,14 @@ ALTER TABLE mfa_challenges ADD COLUMN password_hash TEXT NOT NULL DEFAULT '';`,
 	{Version: 88, Name: "agent_token_sign_in", SQLite: agentTokenSignInSchema, Postgres: agentTokenSignInSchema, PostgresLockTimeout: pgOnlineLockTimeout},
 	// Export-only sign-ins: which sessions may only export, and which org snapshots permit them.
 	{Version: 89, Name: "export_only", SQLite: exportOnlySchema, Postgres: exportOnlySchema, PostgresLockTimeout: pgOnlineLockTimeout},
+	// Direct calls: how many per day could not connect, without names.
+	{Version: 90, Name: "blocked_calls", SQLite: blockedCallsSchema, Postgres: blockedCallsSchema},
+	// Several call servers for a hosted cell, one active: its state, and which server a call is on.
+	{Version: 91, Name: "call_servers", SQLite: callServersSQLite, Postgres: callServersPostgres, PostgresLockTimeout: pgOnlineLockTimeout},
+	// What is left of each erasure, worked through in batches.
+	{Version: 92, Name: "erasure_rooms", SQLite: erasureRoomsSchema, Postgres: erasureRoomsSchema, PostgresLockTimeout: pgOnlineLockTimeout},
+	// How a browser's session ended, and the sign-in behind each session.
+	{Version: 93, Name: "session_ended_by", SQLite: sessionEndedBy, Postgres: sessionEndedBy, PostgresLockTimeout: pgOnlineLockTimeout},
 }
 
 const tenantDirectorySchema = `
@@ -780,6 +788,10 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 			return fmt.Errorf("migration connection: %w", err)
 		}
 		defer conn.Close()
+		defer discard(conn)
+		if err := liftTimeouts(ctx, conn); err != nil {
+			return err
+		}
 		if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock(hashtext('kymessages:migrate'))`); err != nil {
 			return fmt.Errorf("migration lock: %w", err)
 		}
