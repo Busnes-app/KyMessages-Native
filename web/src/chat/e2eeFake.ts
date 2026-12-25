@@ -69,11 +69,15 @@ export function resetFakeE2EE(): void {
   fakeUnsent.sealing = undefined;
   fakeUnsent.busy = 0;
   fakeUnsent.members = ['u_alice'];
+  signedOut = false;
 }
 
 // The device starts unless a test says it failed; a later retry can bring it up (setFakeStarted).
 let started = true;
+let signedOut = false;
+export class SignedOut extends Error {}
 export const startE2EE = async () => {
+  if (signedOut) throw new SignedOut('You are signed out');
   if (!started) throw new Error('The post-quantum module did not load');
   return {};
 };
@@ -86,6 +90,11 @@ export function setFakeStarted(v: boolean): void {
     for (const fn of listeners) fn();
   }
 }
+/** The session ended before the page's device started. */
+export function setFakeSignedOut(): void {
+  signedOut = true;
+  started = false;
+}
 export const receiveRoomKeys = () => undefined;
 export const roomMemberLeft = () => undefined;
 export const retireDevice = () => ({
@@ -94,6 +103,8 @@ export const retireDevice = () => ({
 });
 export const abandonDevice = async () => undefined;
 export const forgetCryptoStore = async () => undefined;
+export const forgetOtherCryptoStores = async () => false;
+export const closeDevice = () => undefined;
 export const replaceDevice = async () => undefined;
 
 export function onRoomKeys(fn: () => void): () => void {

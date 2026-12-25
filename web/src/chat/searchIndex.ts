@@ -5,6 +5,7 @@
 import { OLDER, revisionKey, versionAfter, type RevisionRecord } from '../crypto/records';
 import { copyVersion, replaces, type CopyVersion } from './state';
 import type { ChatMessage } from './types';
+import { allDone, ownMark, signInOf } from '../localData';
 
 const STORE = 'messages';
 const META = 'meta';
@@ -419,39 +420,54 @@ export function searchIndexFor(userId: string): Promise<SearchIndex> {
  * user's goes by name too: Firefox's list can leave out one just being created.
  */
 export async function forgetSearchIndex(): Promise<void> {
-  const opening = current;
   const own = currentUser;
+  await closeSearchIndex();
+  if (typeof indexedDB === 'undefined') return;
+  await allDone([own ? deleteSearchIndex(own) : undefined, forgetOtherSearchIndexes(own)]);
+}
+
+/** Closes the open index and keeps it: the session only ran out. */
+export async function closeSearchIndex(): Promise<void> {
+  const opening = current;
   current = undefined;
   currentIndex = undefined;
   currentUser = '';
   await opening?.then((i) => i.close()).catch(() => undefined);
-  if (typeof indexedDB === 'undefined') return;
-  const listed = async () => {
-    const users = (await indexedDB.databases()).filter((d) => d.name?.startsWith(PREFIX)).map((d) => d.name!.slice(PREFIX.length));
-    return Promise.allSettled(users.filter((u) => u !== own).map(deleteSearchIndex));
-  };
-  const [mine, others] = await Promise.allSettled([own ? deleteSearchIndex(own) : undefined, listed()]);
-  const results = [mine, others, ...(others.status === 'fulfilled' ? others.value : [])];
-  const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
-  if (failed) throw failed.reason;
 }
 
-// Sign-out in one tab signs out the others, even one whose WebSocket missed the revocation.
-const CHANNEL = 'kymessages-session';
+/** Deletes every search index in this browser but userId's, who is signing in, and says whether there
+ * were any; rejects if one remains. */
+export async function forgetOtherSearchIndexes(userId: string): Promise<boolean> {
+  if (typeof indexedDB === 'undefined') return false;
+  const users = (await indexedDB.databases()).filter((d) => d.name?.startsWith(PREFIX)).map((d) => d.name!.slice(PREFIX.length));
+  const others = users.filter((u) => u !== userId);
+  await allDone(others.map(deleteSearchIndex));
+  return others.length > 0;
+}
 
-export function announceSignOut(): void {
+// A tab that deletes this browser's data tells the others, even one whose WebSocket missed the end:
+// somebody signed out, or something ended the session. It names the sign-in that is over: the word can
+// come late, to a tab with a new one. The bare word is for tabs of an older version.
+const CHANNEL = 'kymessages-session';
+export type SessionOver = 'signed-out' | 'ended';
+
+export function announceSignOut(how: SessionOver, signIn: string | undefined): void {
   if (typeof BroadcastChannel === 'undefined') return;
   const ch = new BroadcastChannel(CHANNEL);
-  ch.postMessage('signed-out');
+  if (signIn) ch.postMessage({ how, signIn });
+  ch.postMessage(how);
   ch.close();
 }
 
-/** Calls onSignOut when another tab signs out; returns the unsubscribe function. */
-export function onSignOutElsewhere(onSignOut: () => void): () => void {
+/** Calls onSignOut when another tab says so of the sign-in this tab runs under; returns the
+ * unsubscribe function. */
+export function onSignOutElsewhere(onSignOut: (how: SessionOver) => void): () => void {
   if (typeof BroadcastChannel === 'undefined') return () => undefined;
   const ch = new BroadcastChannel(CHANNEL);
   ch.onmessage = (ev: MessageEvent) => {
-    if (ev.data === 'signed-out') onSignOut();
+    const said = ev.data as { how?: unknown; signIn?: unknown } | null;
+    if (typeof said?.signIn !== 'string' || said.signIn !== signInOf(ownMark())) return;
+    if (said.how === 'signed-out' || said.how === 'ended') onSignOut(said.how);
   };
   return () => ch.close();
 }

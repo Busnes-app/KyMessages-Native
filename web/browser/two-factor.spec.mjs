@@ -40,7 +40,14 @@ test('the browser that turns on two-factor sign-in keeps the recovery codes on t
 
   await page.getByRole('complementary', { name: 'Workspace and conversations' }).getByRole('button', { name: 'Settings', exact: true }).click();
   const security = page.getByRole('region', { name: 'Account security' });
+  // A sign-in older than ten minutes is asked for again, here in the page (the server's refusal, early).
+  await page.route('**/api/auth/totp/begin', (route) => route.fulfill({ status: 403, json: { code: 'reauthentication_required', error: "Confirm it's you to continue." } }), { times: 1 });
   await security.getByRole('button', { name: 'Set up two-factor sign-in' }).click();
+  const again = page.getByRole('dialog', { name: "Confirm it's you" });
+  await again.getByLabel('Password for @twofactor').fill('TwofactorUpdated456!');
+  await again.getByRole('button', { name: 'Sign in again' }).click();
+  await expect(again).toBeHidden();
+  await expect.poll(own.greeted).toBe(2); // one browser, one session: its chat goes on with the new one
   const key = await security.locator('code').innerText();
   const codes = security.getByRole('list', { name: 'Recovery codes' });
   const refused = security.getByRole('alert');
@@ -61,7 +68,8 @@ test('the browser that turns on two-factor sign-in keeps the recovery codes on t
   // Every other browser is signed out at once. This one connects again with its new session and
   // still shows the codes.
   await expect(other.page.getByText('Your session ended. Sign in again to continue.')).toBeVisible();
-  await expect.poll(own.greeted).toBe(2);
+  await expect.poll(own.greeted).toBe(3);
+  await page.waitForTimeout(1000); // whatever the page still hears of its sessions before
   expect(await codes.getByRole('listitem').allInnerTexts()).toEqual(shown);
   await expect(codes).toBeVisible();
 

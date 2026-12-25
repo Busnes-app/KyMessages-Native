@@ -56,6 +56,12 @@ export function parseSessionKeyring(v: unknown): 'expected' | 'declined' | undef
   return opt(v, (k) => oneOf(k, ['expected', 'declined'] as const));
 }
 
+/** What the server says about the sign-in behind a session (localData.ts). */
+export function parseSignIn(v: unknown): { signIn?: string; priorEnded: boolean } {
+  const o = obj(v);
+  return { signIn: opt(o.sign_in, (s) => str(s, 64)), priorEnded: o.prior_ended === true };
+}
+
 export interface SiteSettings { app_name: string; chat_url: string; db_driver?: string; version?: string; sign_in_mode?: 'hosted' | 'email'; keyring?: { issuer: string; client_id: string; redirect_uri: string } }
 /** The /api/settings fields the shell uses; the rest is tiered by role and not read here. */
 export function parseSettings(v: unknown): SiteSettings {

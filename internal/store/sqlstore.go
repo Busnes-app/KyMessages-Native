@@ -472,7 +472,7 @@ func (u *userStore) updateProfile(ctx context.Context, user *User, revokeOnChang
 		if err := revokeOwnerAgents(ctx, u.store, tx, user.ID); err != nil {
 			return false, err
 		}
-		if err := endGrants(ctx, u.store, tx, user.ID, user.Status == "active"); err != nil {
+		if err := endGrants(ctx, u.store, tx, user.ID, signInAgainIf(user.Status == "active")); err != nil {
 			return false, err
 		}
 	}
@@ -588,7 +588,7 @@ func (u *userStore) ApplyDirectoryProfile(ctx context.Context, user *User, ev Di
 				return err
 			}
 			// Whoever stays active, in another role, only signs in again.
-			if err := endGrants(ctx, u.store, tx, user.ID, user.Status == "active"); err != nil {
+			if err := endGrants(ctx, u.store, tx, user.ID, signInAgainIf(user.Status == "active")); err != nil {
 				return err
 			}
 			revoked = true
@@ -641,7 +641,7 @@ func (u *userStore) ResetDirectoryMFA(ctx context.Context, user *User, issuer st
 		return false, err
 	}
 	// As expired: the person stays and only signs in again.
-	if err := revokeSSOGrants(ctx, u.store, tx, user.ID, true); err != nil {
+	if err := revokeSSOGrants(ctx, u.store, tx, user.ID, endSignInAgain); err != nil {
 		return false, err
 	}
 	return true, commitKnown(ctx, tx)
@@ -756,8 +756,10 @@ func (u *userStore) SetPendingTOTP(ctx context.Context, userID, secretEnc string
 }
 
 // EnableTOTP turns on the pending secret, still secretEnc, with fresh recovery codes, and
-// ends every grant issued before the second factor existed, the sessions as expired.
-func (u *userStore) EnableTOTP(ctx context.Context, userID, secretEnc, recoveryHashes string) error {
+// ends every grant issued before the second factor existed, the sessions as expired. In the same
+// transaction next takes the place of the session replaced, which must still exist (ErrNotFound): the
+// browser that asked is never without one.
+func (u *userStore) EnableTOTP(ctx context.Context, userID, secretEnc, recoveryHashes, replaced string, next *Session) error {
 	tx, err := u.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -767,7 +769,21 @@ func (u *userStore) EnableTOTP(ctx context.Context, userID, secretEnc, recoveryH
 	if err := oneRow(tx.ExecContext(ctx, q, true, recoveryHashes, time.Now().UTC(), userID, false, secretEnc)); err != nil {
 		return err
 	}
-	if err := endGrants(ctx, u.store, tx, userID, true); err != nil {
+	// The users row is locked: whatever else ends this session has done so, or waits.
+	var one int
+	if err := tx.QueryRowContext(ctx, u.store.rebind(`SELECT 1 FROM sessions WHERE token_hash = ? AND user_id = ?`), replaced, userID).Scan(&one); err != nil {
+		if errorsIs(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if err := endGrants(ctx, u.store, tx, userID, endSignInAgain); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE session_revocations SET ended_by = ? WHERE token_hash = ?`), string(endRenewed), replaced); err != nil {
+		return err
+	}
+	if err := insertSessionTx(ctx, u.store, tx, next); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -973,20 +989,71 @@ func (s *sessionStore) CreateSession(ctx context.Context, sess *Session, expecte
 		if err := checkSSOFence(ctx, s.store, tx, sess.UserID, sess.SSOSession); err != nil {
 			return err
 		}
-		var hardExpires, lastActive any
-		if !sess.HardExpiresAt.IsZero() {
-			hardExpires = sess.HardExpiresAt.UTC()
+		if err := s.succeedTx(ctx, tx, sess); err != nil {
+			return err
 		}
-		if sess.LastActiveAt != nil {
-			lastActive = sess.LastActiveAt.UTC()
-		}
-		idleSecs := int64(sess.IdleTTL / time.Second)
-		if idleSecs < 0 {
-			idleSecs = 0
-		}
-		_, err := tx.ExecContext(ctx, s.store.rebind(`INSERT INTO sessions (token_hash, user_id, user_agent, ip_address, created_at, expires_at, hard_expires_at, idle_ttl_secs, last_active_at, session_kind, sso_sid, sso_issued_at, sso_generation, sso_issuer) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`), sess.TokenHash, sess.UserID, sess.UserAgent, sess.IPAddress, sess.CreatedAt, sess.ExpiresAt, hardExpires, idleSecs, lastActive, sess.SessionKind, sess.SID, sess.IssuedAt, sess.Generation, sess.Issuer)
-		return err
+		return insertSessionTx(ctx, s.store, tx, sess)
 	})
+}
+
+// succeedTx looks at the session the browser held before sess (sess.Before). A live one of the same
+// person gives way to sess, which stays the same sign-in: one browser has one session, and what ends
+// it later finds every tab. Of any other it only notes whether something had ended it.
+func (s *sessionStore) succeedTx(ctx context.Context, tx *sql.Tx, sess *Session) error {
+	if sess.Before == "" {
+		return nil
+	}
+	now := s.store.now()
+	const live = `token_hash = ? AND user_id = ? AND expires_at > ? AND (hard_expires_at IS NULL OR hard_expires_at > ?)`
+	args := []any{sess.Before, sess.UserID, now, now}
+	if err := s.store.finalizeSessionRingsTx(ctx, tx, true, live, args...); err != nil {
+		return err
+	}
+	var signIn string
+	var priorEnded bool
+	err := tx.QueryRowContext(ctx, s.store.rebind(`SELECT sign_in, prior_ended FROM sessions WHERE `+live), args...).Scan(&signIn, &priorEnded)
+	if errorsIs(err, sql.ErrNoRows) {
+		reason, err := s.endReason(ctx, tx, sess.Before)
+		sess.PriorEnded = reason == SessionEnded
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	if signIn != "" {
+		sess.SignIn, sess.PriorEnded = signIn, priorEnded
+	}
+	if err := recordSessionEndsTx(ctx, s.store, tx, now, endRenewed, live, args...); err != nil {
+		return err
+	}
+	for _, table := range []string{"session_keyring_bindings", "sessions"} {
+		if _, err := tx.ExecContext(ctx, s.store.rebind("DELETE FROM "+table+" WHERE token_hash = ?"), sess.Before); err != nil {
+			return err
+		}
+	}
+	sess.Replaced = sess.Before
+	return nil
+}
+
+func (s *sessionStore) ClearPriorEnded(ctx context.Context, tokenHash string) error {
+	_, err := s.store.db.ExecContext(ctx, s.store.rebind(`UPDATE sessions SET prior_ended = 0 WHERE token_hash = ?`), tokenHash)
+	return err
+}
+
+func insertSessionTx(ctx context.Context, st *SQLStore, tx *sql.Tx, sess *Session) error {
+	var hardExpires, lastActive any
+	if !sess.HardExpiresAt.IsZero() {
+		hardExpires = sess.HardExpiresAt.UTC()
+	}
+	if sess.LastActiveAt != nil {
+		lastActive = sess.LastActiveAt.UTC()
+	}
+	priorEnded := 0
+	if sess.PriorEnded {
+		priorEnded = 1
+	}
+	_, err := tx.ExecContext(ctx, st.rebind(`INSERT INTO sessions (token_hash, user_id, user_agent, ip_address, created_at, expires_at, hard_expires_at, idle_ttl_secs, last_active_at, session_kind, sso_sid, sso_issued_at, sso_generation, sso_issuer, sign_in, prior_ended) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`), sess.TokenHash, sess.UserID, sess.UserAgent, sess.IPAddress, sess.CreatedAt, sess.ExpiresAt, hardExpires, max(int64(sess.IdleTTL/time.Second), 0), lastActive, sess.SessionKind, sess.SID, sess.IssuedAt, sess.Generation, sess.Issuer, sess.SignIn, priorEnded)
+	return err
 }
 
 func (u *userStore) CompletePasswordChange(ctx context.Context, userID, oldHash, newHash, ip string) error {
@@ -1039,7 +1106,7 @@ func (u *userStore) ResetAdminPassword(ctx context.Context, userID, newHash stri
 // revokePasswordGrants ends every grant after a changed or reset password, the sessions as expired:
 // the person only signs in again.
 func (u *userStore) revokePasswordGrants(ctx context.Context, tx *sql.Tx, userID, details, ip string, now time.Time) error {
-	if err := endGrants(ctx, u.store, tx, userID, true); err != nil {
+	if err := endGrants(ctx, u.store, tx, userID, endSignInAgain); err != nil {
 		return err
 	}
 	_, err := tx.ExecContext(ctx, u.store.rebind(`INSERT INTO audit_records (user_id, action, resource, details, ip_address, created_at) VALUES (?, ?, ?, ?, ?, ?)`), userID, "auth.password_changed", "user", details, ip, now)
@@ -1103,7 +1170,7 @@ LEFT JOIN tenant_pending_revocations p ON p.tenant_id = t.id`
 	q := s.store.rebind(`
 SELECT s.token_hash, s.user_id, s.user_agent, s.ip_address, s.created_at, s.expires_at,
        s.hard_expires_at, s.idle_ttl_secs, s.last_active_at, s.session_kind,
-       s.sso_sid, s.sso_issued_at, s.sso_generation, s.sso_issuer, s.keyring_expected,
+       s.sso_sid, s.sso_issued_at, s.sso_generation, s.sso_issuer, s.keyring_expected, s.sign_in, s.prior_ended,
        u.id, u.username, u.email, u.display_name, u.password_hash,
        u.role, u.status, u.sso_provider, u.sso_subject, u.org_id,
        u.totp_secret_enc, u.totp_enabled, u.recovery_codes_hash,
@@ -1121,7 +1188,7 @@ WHERE s.token_hash = ?
 	dest := []any{
 		&sess.TokenHash, &sess.UserID, &sess.UserAgent, &sess.IPAddress,
 		&sess.CreatedAt, &sess.ExpiresAt, &hardExpires, &idleSecs, &lastActive, &sess.SessionKind,
-		&sess.SID, &sess.IssuedAt, &sess.Generation, &sess.Issuer, &sess.KeyringState,
+		&sess.SID, &sess.IssuedAt, &sess.Generation, &sess.Issuer, &sess.KeyringState, &sess.SignIn, &sess.PriorEnded,
 		&user.ID, &user.Username, &user.Email, &user.DisplayName, &user.PasswordHash,
 		&user.Role, &user.Status, &user.SSOProvider, &user.SSOSubject, &user.OrgID,
 		&user.TOTPSecretEnc, &user.TOTPEnabled, &user.RecoveryCodesHash,
@@ -1281,7 +1348,7 @@ WHERE s.token_hash IN (` + placeholders + `)
 
 func (s *sessionStore) getSession(ctx context.Context, tokenHash string, allowRetry bool) (*Session, error) {
 	q := s.store.rebind(`
-SELECT token_hash, user_id, user_agent, ip_address, created_at, expires_at, hard_expires_at, idle_ttl_secs, last_active_at, session_kind, sso_sid, sso_issued_at, sso_generation, sso_issuer, keyring_expected
+SELECT token_hash, user_id, user_agent, ip_address, created_at, expires_at, hard_expires_at, idle_ttl_secs, last_active_at, session_kind, sso_sid, sso_issued_at, sso_generation, sso_issuer, keyring_expected, sign_in, prior_ended
 FROM sessions WHERE token_hash = ?
 `)
 	var sess Session
@@ -1290,7 +1357,7 @@ FROM sessions WHERE token_hash = ?
 	err := s.store.db.QueryRowContext(ctx, q, tokenHash).Scan(
 		&sess.TokenHash, &sess.UserID, &sess.UserAgent, &sess.IPAddress,
 		&sess.CreatedAt, &sess.ExpiresAt, &hardExpires, &idleSecs, &lastActive, &sess.SessionKind,
-		&sess.SID, &sess.IssuedAt, &sess.Generation, &sess.Issuer, &sess.KeyringState,
+		&sess.SID, &sess.IssuedAt, &sess.Generation, &sess.Issuer, &sess.KeyringState, &sess.SignIn, &sess.PriorEnded,
 	)
 	sess.ExportOnly = strings.HasPrefix(sess.TokenHash, ExportSessionPrefix)
 	now := s.store.now()
@@ -1555,12 +1622,12 @@ func pauseGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string) e
 
 // deleteGrants revokes every grant the user holds, including sessions that had only expired.
 func deleteGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string) error {
-	return endGrants(ctx, st, tx, userID, false)
+	return endGrants(ctx, st, tx, userID, endRevoked)
 }
 
-// endGrants is deleteGrants; expired ends the sessions as expired instead (the app keeps its data
-// and asks for a new sign-in) and leaves every earlier record as it is.
-func endGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string, expired bool) error {
+// endGrants is deleteGrants; any other end ends the sessions as expired instead (the app keeps its
+// data and asks for a new sign-in) and never weakens an earlier record.
+func endGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string, end sessionEnd) error {
 	if err := st.finalizeSessionRingsTx(ctx, tx, true, `user_id = ?`, userID); err != nil {
 		return err
 	}
@@ -1568,13 +1635,11 @@ func endGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string, exp
 		return err
 	}
 	now := time.Now()
-	if err := recordSessionEndsTx(ctx, st, tx, now, expired, `user_id = ?`, userID); err != nil {
+	if err := recordSessionEndsTx(ctx, st, tx, now, end, `user_id = ?`, userID); err != nil {
 		return err
 	}
-	if !expired {
-		if err := upgradeExpiredTombstonesTx(ctx, st, tx, userID, "", now); err != nil {
-			return err
-		}
+	if err := strengthenTombstonesTx(ctx, st, tx, userID, "", now, end); err != nil {
+		return err
 	}
 	// e2ee_pairings: a pending QR offer is a short-lived grant of the account's encryption keys.
 	for _, table := range []string{"sessions", "mfa_challenges", "device_pairings", "push_subscriptions", "e2ee_pairings"} {
@@ -1585,31 +1650,51 @@ func endGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string, exp
 	return nil
 }
 
+// ExpiredSessionBatch bounds one CleanExpiredSessions.
+const ExpiredSessionBatch = 500
+
 // CleanExpiredSessions tombstones each expired session as expired before it goes, so a client
-// that was offline past the TTL still hears session_expired.
-func (s *sessionStore) CleanExpiredSessions(ctx context.Context) error {
+// that was offline past the TTL still hears session_expired. It takes up to ExpiredSessionBatch and
+// returns how many.
+func (s *sessionStore) CleanExpiredSessions(ctx context.Context) (int, error) {
+	const expired = `(expires_at <= ? OR (hard_expires_at IS NOT NULL AND hard_expires_at <= ?))`
+	now := s.store.now()
+	rows, err := s.store.db.QueryContext(ctx, s.store.rebind(`SELECT token_hash FROM sessions WHERE `+expired+` LIMIT ?`), now, now, ExpiredSessionBatch)
+	if err != nil {
+		return 0, err
+	}
+	hashes, err := scanStrings(rows)
+	if err != nil {
+		return 0, err
+	}
 	tx, err := s.store.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer tx.Rollback()
-	now := s.store.now()
-	if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM session_revocations WHERE expires_at <= ?`), now.Unix()); err != nil {
-		return err
+	if len(hashes) == 0 {
+		if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM session_revocations WHERE expires_at <= ?`), now.Unix()); err != nil {
+			return 0, err
+		}
+		return 0, tx.Commit()
 	}
-	if _, err := tx.ExecContext(ctx, s.store.rebind(`
-INSERT INTO session_revocations (token_hash, revoked_at, expires_at, expired, user_id, sso_sid)
-SELECT token_hash, ?, ?, 1, user_id, sso_sid FROM sessions WHERE expires_at <= ? OR (hard_expires_at IS NOT NULL AND hard_expires_at <= ?)
-ON CONFLICT (token_hash) DO NOTHING`), now.Unix(), now.Add(RevocationTombstoneTTL).Unix(), now, now); err != nil {
-		return err
+	args := make([]any, 0, len(hashes)+2)
+	for _, h := range hashes {
+		args = append(args, h)
 	}
-	if err := s.store.finalizeSessionRingsTx(ctx, tx, true, `expires_at <= ? OR (hard_expires_at IS NOT NULL AND hard_expires_at <= ?)`, now, now); err != nil {
-		return err
+	args = append(args, now, now)
+	where := `token_hash IN (` + strings.TrimSuffix(strings.Repeat("?,", len(hashes)), ",") + `) AND ` + expired
+	// It locks the sessions first, so none of them is extended between its record and its end.
+	if err := s.store.finalizeSessionRingsTx(ctx, tx, true, where, args...); err != nil {
+		return 0, err
 	}
-	if _, err := tx.ExecContext(ctx, s.store.rebind("DELETE FROM sessions WHERE expires_at <= ? OR (hard_expires_at IS NOT NULL AND hard_expires_at <= ?)"), now, now); err != nil {
-		return err
+	if err := recordSessionEndsTx(ctx, s.store, tx, now, endTime, where, args...); err != nil {
+		return 0, err
 	}
-	return tx.Commit()
+	if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM sessions WHERE `+where), args...); err != nil {
+		return 0, err
+	}
+	return len(hashes), tx.Commit()
 }
 
 func (s *sessionStore) CreateMFAChallenge(ctx context.Context, challenge *MFAChallenge, expectedPasswordHash string) error {

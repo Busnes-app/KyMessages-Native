@@ -1131,9 +1131,16 @@ func (s *Server) handleChatDeleteMessage(w http.ResponseWriter, r *http.Request)
 	}
 
 	if s.blobs != nil {
+		var queued []store.BlobRef
 		for _, att := range linkedAttachments {
+			if att.VersionID == "" {
+				queued = append(queued, store.BlobRef{TenantID: att.TenantID, Key: att.BlobKey})
+				continue
+			}
+			// Hides the file; the bucket keeps this version as the retained copy (§9.4).
 			_ = s.blobs.Delete(att.TenantID, att.BlobKey)
 		}
+		s.eraseQueued(r.Context(), queued)
 	}
 
 	s.publishStored(r.Context(), roomID, chat.Event{

@@ -424,6 +424,8 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		chatHub.SetSessionCheck(s.chatSessionCheck)
 		chatHub.SetBatchSessionCheck(s.chatBatchSessionCheck)
 	}
+	// The browser has a new session: its chat connection only reconnects.
+	sessions.OnReplaced(func(ctx context.Context, userID, tokenHash string) { _ = chatHub.RenewSession(ctx, userID, tokenHash) })
 	if cfg.Tenancy.IsMultiTenant() && st != nil {
 		// Several replicas: limits and lobby sessions live in the database.
 		s.clientAttempts.shared = st
@@ -715,6 +717,7 @@ func (s *Server) routes() {
 	}
 	s.mux.HandleFunc("/api/auth/logout", s.handleLogout)
 	s.mux.HandleFunc("/api/auth/me", s.handleMe)
+	s.mux.HandleFunc("POST /api/auth/data-deleted", s.handleDataDeleted)
 	s.mux.HandleFunc("POST "+signInRoutePath, s.handleSignInRoute)
 
 	// SSO

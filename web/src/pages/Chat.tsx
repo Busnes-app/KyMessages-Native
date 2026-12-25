@@ -25,7 +25,8 @@ import {
 } from 'lucide-react';
 import '../styles/chat.css';
 import type { SessionUser } from '../dto';
-import { orgNotActive, type Unavailable } from '../orgActive';
+import { adoptSignIn, type Mark } from '../localData';
+import { sessionState, type Unavailable } from '../orgActive';
 import {
   ChatRequestError,
   ChatSocket,
@@ -108,7 +109,7 @@ import { encryptionOff } from '../chat/keyring';
 import { EncryptionIdentityGate, IdentityChangedBanner, useIdentityStatus, VerifyAnotherDevice } from '../components/chat/EncryptionIdentity';
 import { BotDevices } from '../components/chat/BotDevices';
 import { searchIndexFor } from '../chat/searchIndex';
-import { callCrypto, changedMembers, checkRoomIdentities, dropUnsent, encryptionReadyFor, keyGeneration, keysArrivedFor, listUnsent, onEncryptionPending, onRoomKeys, openMessages, readUnsent, receiveRoomKeys, refuseUnsent, retryable, roomMemberLeft, saveUnsent, startE2EE } from '../chat/e2ee';
+import { callCrypto, changedMembers, checkRoomIdentities, dropUnsent, encryptionReadyFor, keyGeneration, keysArrivedFor, listUnsent, onEncryptionPending, onRoomKeys, openMessages, readUnsent, receiveRoomKeys, refuseUnsent, retryable, roomMemberLeft, saveUnsent, SignedOut, startE2EE } from '../chat/e2ee';
 import { holdPage, releasePage } from '../chat/leaveGuard';
 import { canResend, isFresh, limitSend, lockSend, refused } from '../chat/unsentSends';
 import { NoRecipient } from '../crypto/engine';
@@ -139,7 +140,8 @@ interface ChatProps {
   isActive?: boolean;
   onOpenSettings?: () => void;
   onLogout?: () => void;
-  onAuthRevoked?: () => void;
+  /** The session is over; `keep` when it only ran out, so this browser keeps what it stored. */
+  onAuthRevoked?: (keep?: boolean, seen?: Mark) => void;
   onActiveCallChange?: (summary: ActiveCallSummary | null) => void;
   /** The socket is (or is no longer) closed as unavailable: App hides every signed-in view. */
   onUnavailableChange?: (unavailable: Unavailable) => void;
@@ -298,6 +300,7 @@ export const Chat: React.FC<ChatProps> = ({
   const nearBottomRef = useRef(true);
   const activeRoomIdRef = useRef<string | null>(null);
   const currentUserRef = useRef<ChatCurrentUser | null>(null);
+  const signedInAs = useRef(user?.id);
   const bucketsRef = useRef<Record<string, RoomMessageBucket>>({});
   // Loaded rooms that may have missed messages since the one at `after`; `mark` counts the times.
   const behindRef = useRef<Record<string, { after: number; mark: number }>>({});
@@ -1395,18 +1398,32 @@ export const Chat: React.FC<ChatProps> = ({
     // A suite link (POST /api/suite/chat) opens the app on #dm=<user id>; read it before the
     // room hash replaces it.
     const dmTarget = window.location.hash.match(/^#dm=([A-Za-z0-9_-]{1,128})$/)?.[1];
+    // Somebody else has signed in in another tab: this one leaves, and what is stored here is theirs.
+    const somebodyElse = (id: string) => {
+      const mine = signedInAs.current ?? currentUserRef.current?.id;
+      if (mine === undefined || mine === id) return false;
+      onAuthRevokedRef.current?.(true);
+      return true;
+    };
     const init = async () => {
       try {
         const [boot, users] = await Promise.all([
           fetchBootstrap(() => ({ calls: activeCallsRef.current, revisions: callRevisionsRef.current })),
           fetchDirectoryUsers().catch(() => [] as ChatDirectoryUser[]),
         ]);
-        if (cancelled) return;
+        if (cancelled || somebodyElse(boot.user.id)) return;
         // Start this browser's encryption device before any room's messages are opened.
         if (!encryptionOff()) void startE2EE(boot.user.id).then(() => {
           if (!cancelled) setE2eeReady(true);
-        }, () => {
-          if (!cancelled && !encryptionReadyFor(boot.user.id)) setBannerError(E2EE_START_ERROR);
+        }, (e: unknown) => {
+          if (cancelled) return;
+          if (e instanceof SignedOut) {
+            void sessionState().then(({ state, mark }) => {
+              if (cancelled) return;
+              if (state === 'ended' || state === 'expired') onAuthRevokedRef.current?.(state === 'expired', mark);
+              else setBannerError(E2EE_START_ERROR); // another tab signed in, for example: the reconnect starts it
+            });
+          } else if (!encryptionReadyFor(boot.user.id)) setBannerError(E2EE_START_ERROR);
         });
         setCurrentUser(boot.user);
         setTenantId(boot.tenant?.id || '');
@@ -1463,7 +1480,10 @@ export const Chat: React.FC<ChatProps> = ({
     void init();
 
     const sock = new ChatSocket({
-      orgNotActive,
+      sessionState,
+      onSignedOut: (ended, mark) => {
+        if (!cancelled) onAuthRevokedRef.current?.(!ended, mark);
+      },
       onStatus: (status) => {
         if (cancelled) return;
         socketLiveRef.current = status === 'live';
@@ -1479,6 +1499,8 @@ export const Chat: React.FC<ChatProps> = ({
           try {
             const boot = await fetchBootstrap(() => ({ calls: activeCallsRef.current, revisions: callRevisionsRef.current }));
             if (cancelled) return;
+            if (somebodyElse(boot.user.id)) return;
+            adoptSignIn(boot.user.id);
             // Mail may have arrived while offline, or the device may not have started.
             if (!encryptionOff()) void startE2EE(boot.user.id).then(receiveRoomKeys, () => undefined);
             for (const r of boot.rooms) noteReadCursorSynced(r.id, r.last_read_seq);
@@ -2703,6 +2725,29 @@ export const Chat: React.FC<ChatProps> = ({
               </div>
 
               <div className="chat-header-actions">
+                {/* On the left: they appear after the room has opened, and must not move the call buttons. */}
+                {identity.state === 'verified' && (
+                  <button
+                    type="button"
+                    className="chat-icon-btn"
+                    title="Verify another of your devices"
+                    aria-label="Verify a device"
+                    onClick={() => setModal('verify-device')}
+                  >
+                    <ShieldCheck size={17} />
+                  </button>
+                )}
+                {identity.state === 'verified' && (
+                  <button
+                    type="button"
+                    className="chat-icon-btn"
+                    title="Vouch for your bots' devices"
+                    aria-label="Your bots"
+                    onClick={() => setModal('bots')}
+                  >
+                    <Bot size={17} />
+                  </button>
+                )}
                 {!activeRoom.closed_at && !inActiveRoomCall && (
                   <>
                     <button
@@ -2759,28 +2804,6 @@ export const Chat: React.FC<ChatProps> = ({
                 >
                   <Search size={17} />
                 </button>
-                {identity.state === 'verified' && (
-                  <button
-                    type="button"
-                    className="chat-icon-btn"
-                    title="Verify another of your devices"
-                    aria-label="Verify a device"
-                    onClick={() => setModal('verify-device')}
-                  >
-                    <ShieldCheck size={17} />
-                  </button>
-                )}
-                {identity.state === 'verified' && (
-                  <button
-                    type="button"
-                    className="chat-icon-btn"
-                    title="Vouch for your bots' devices"
-                    aria-label="Your bots"
-                    onClick={() => setModal('bots')}
-                  >
-                    <Bot size={17} />
-                  </button>
-                )}
                 <button
                   type="button"
                   className={drawerOpen ? 'chat-header-panel-btn active' : 'chat-header-panel-btn'}
