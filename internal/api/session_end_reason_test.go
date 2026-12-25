@@ -102,7 +102,7 @@ func TestMeTellsABrowserHowItsSessionEnded(t *testing.T) {
 				case ranOut:
 					continue
 				case cleaned:
-					err = e.st.Sessions().CleanExpiredSessions(ctx)
+					_, err = e.st.Sessions().CleanExpiredSessions(ctx)
 				case role:
 					u, gerr := e.st.Users().GetUserByID(ctx, e.user.ID)
 					if gerr != nil {
@@ -167,6 +167,26 @@ func TestMeGivesNoReasonItDoesNotKnow(t *testing.T) {
 			t.Errorf("%s: me = %s", name, got)
 		}
 	}
+	// Nor to whoever sends an Authorization header beside the cookie, or once the end is a month ago.
+	ended := newBrowserSession(t, st, "", user, "", time.Hour)
+	if err := st.Sessions().DeleteUserSessions(context.Background(), user.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := cookieMe(t, srv, ended); got != meEnded {
+		t.Errorf("ended: me = %s", got)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+	req.AddCookie(ended)
+	req.Header.Set("Authorization", "Bearer "+ended.Value)
+	rec := httptest.NewRecorder()
+	if srv.ServeHTTP(rec, req); strings.TrimSpace(rec.Body.String()) != meUnknown {
+		t.Errorf("by bearer token: me = %s", rec.Body)
+	}
+	st.(*store.SQLStore).SetClock(func() time.Time { return time.Now().Add(31 * 24 * time.Hour) })
+	if got := cookieMe(t, srv, ended); got != meUnknown {
+		t.Errorf("a month later: me = %s", got)
+	}
+	st.(*store.SQLStore).SetClock(nil)
 	live := newBrowserSession(t, st, "", user, "", time.Hour)
 	if got := cookieMe(t, srv, live); !strings.Contains(got, `"authenticated":true`) || strings.Contains(got, "reason") {
 		t.Errorf("live session: me = %s", got)
@@ -247,6 +267,92 @@ func TestMeIsUnavailableWhenTheReasonCannotBeRead(t *testing.T) {
 	var body struct{ Code string }
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || rec.Code != http.StatusServiceUnavailable || body.Code != "unavailable" {
 		t.Fatalf("me = %d %s, want 503 unavailable", rec.Code, rec.Body)
+	}
+}
+
+// The way in from the suite's overview puts a new cookie over one that had ended before the page asks:
+// the sign-in looks at the old one, and /api/auth/me tells every page load of that sign-in.
+func TestMeTellsHowTheSessionBeforeEnded(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, st, _ := setupTestServer(t)
+	loginAs(t, srv, st, "root", "admin")
+	user, err := st.Users().GetUserByID(ctx, "usr_root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	type answer struct {
+		SignIn     string `json:"sign_in"`
+		PriorEnded bool   `json:"prior_ended"`
+	}
+	signIn := func(old *http.Cookie) (*http.Cookie, answer) {
+		t.Helper()
+		raw, _ := json.Marshal(map[string]string{"username": "root", "password": "SuperSecretPass123!"})
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(string(raw)))
+		req.Header.Set("Content-Type", "application/json")
+		if old != nil {
+			req.AddCookie(old)
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		c := sessionFrom(t, rec)
+		said := decode[answer](t, rec)
+		for range 2 {
+			var me answer
+			if err := json.Unmarshal([]byte(cookieMe(t, srv, c)), &me); err != nil || me != said || len(me.SignIn) != 32 {
+				t.Fatalf("me = %+v %v, the sign-in said %+v", me, err, said)
+			}
+		}
+		return c, said
+	}
+	end := func(c *http.Cookie, how func(context.Context, string) error) *http.Cookie {
+		t.Helper()
+		if err := how(ctx, crypto.SHA256Hex([]byte(c.Value))); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	first, a := signIn(nil)
+	second, b := signIn(first)
+	if a.SignIn == b.SignIn {
+		t.Error("two sign-ins have one name")
+	}
+	third, c := signIn(end(second, st.Sessions().RevokeSessionToken))
+	_, d := signIn(end(third, st.Sessions().ExpireSessionToken))
+	_, e := signIn(newBrowserSession(t, st, "", user, "", -time.Second))
+	_, f := signIn(&http.Cookie{Name: auth.SessionCookieName, Value: auth.NativeTokenPrefix + "x"})
+	for name, got := range map[string]struct{ said, want bool }{
+		"no session": {a.PriorEnded, false}, "a live one": {b.PriorEnded, false}, "an ended one": {c.PriorEnded, true},
+		"one that ran out": {d.PriorEnded, false}, "one that ran out unseen": {e.PriorEnded, false}, "an app's": {f.PriorEnded, false},
+	} {
+		if got.said != got.want {
+			t.Errorf("before: %s: prior_ended = %v, want %v", name, got.said, got.want)
+		}
+	}
+}
+
+func TestMeWithoutASessionIsLimited(t *testing.T) {
+	t.Parallel()
+	srv, st, _ := setupTestServer(t)
+	user, _ := createChatTestUser(t, st, "usr_asks", "asks", "user")
+	ask := func(c *http.Cookie) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+		req.AddCookie(c)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+	gone := &http.Cookie{Name: auth.SessionCookieName, Value: "tok_unknown"}
+	for i := range 600 {
+		if rec := ask(gone); rec.Code != http.StatusOK {
+			t.Fatalf("request %d = %d", i, rec.Code)
+		}
+	}
+	if rec := ask(gone); rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
+		t.Errorf("over the limit = %d %v", rec.Code, rec.Header())
+	}
+	if rec := ask(newBrowserSession(t, st, "", user, "", time.Hour)); rec.Code != http.StatusOK {
+		t.Errorf("with a session = %d", rec.Code)
 	}
 }
 

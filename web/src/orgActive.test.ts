@@ -15,8 +15,9 @@ it.each<[string, SessionState, () => Response]>([
   ['signed in', '', () => json({ authenticated: true })],
   ['something ended it', 'ended', () => json({ authenticated: false, reason: 'ended' })],
   ['it ran out', 'expired', () => json({ authenticated: false, reason: 'expired' })],
+  ["this browser's new cookie is on its way", '', () => json({ authenticated: false, reason: 'renewed' })],
   ['nobody knows', 'expired', () => json({ authenticated: false })],
-  ['a sign-in in another tab meanwhile', '', () => { localStorage.setItem('ky-chat-data', '1'); return json({ authenticated: false, reason: 'ended' }); }],
+  ['a sign-in in another tab meanwhile', '', () => { localStorage.setItem('ky-chat-data', '1.b'); return json({ authenticated: false, reason: 'ended' }); }],
 ])('why the server refuses the session: %s', async (_, want, answer) => {
   vi.stubGlobal('fetch', vi.fn(async () => answer()));
   expect(await sessionState()).toBe(want);

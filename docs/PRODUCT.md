@@ -143,10 +143,13 @@ archived under `docs/superpowers/`.
   (directory or SCIM) ends them the same way.
 - A browser deletes its encryption keys, unsent messages and search index when something ended its
   session: a sign-out, "Revoke sessions", a new password, two-step sign-in or another role; at the
-  latest when it next opens Chat. When the session only ran out (hosted: 8 hours idle or 24 hours;
-  self-hosted: 7 days) or the org is paused, it keeps them for 30 days, by the server's clock, so signing
-  in again goes on with the same device. Another person signing in there deletes them. A browser that
-  cannot learn the reason (its cookies are gone, the server was restored) keeps them for the 30 days too.
+  latest when it next opens Chat, also when that is by a new sign-in. When the session only ran out (hosted: 8 hours idle or 24 hours;
+  self-hosted: 7 days) or the org is paused, it keeps them, hosted for 30 days by the server's clock, so
+  signing in again goes on with the same device. Self-hosted there is no time limit: no keyring brings the
+  key back there. Another person signing in there deletes them. A browser that cannot learn the reason
+  (its cookies are gone, the server was restored) keeps them the same way. Until a deletion that is due has
+  worked, Chat does not open in that browser and says so. The push subscription and the choice to show
+  room names in notifications go with them.
   Its cookies stay 30 days longer than the session, hosted and self-hosted, and open nothing by then.
   Reset replay is tracked independently so a duplicate preserves subsequent sign-ins. Reset, deletion and installer-managed
   directory events compare the account's org binding before acting.

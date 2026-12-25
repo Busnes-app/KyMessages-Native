@@ -76,6 +76,11 @@ type Session struct {
 	LastActiveAt *time.Time `json:"-"`
 	// SessionKind records SessionKindWeb or SessionKindNative (empty for pre-migration rows).
 	SessionKind string `json:"-"`
+	// SignIn names the sign-in behind a browser session (random; empty before migration 93 and for
+	// apps). A session that replaces another in the same browser keeps it. PriorEnded: something had
+	// ended the session this browser held before that sign-in.
+	SignIn     string `json:"-"`
+	PriorEnded bool   `json:"-"`
 }
 
 // EffectiveHardExpiry returns the session's non-sliding absolute ceiling: HardExpiresAt

@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import '../styles/chat.css';
 import type { SessionUser } from '../dto';
+import { adoptSignIn } from '../localData';
 import { sessionState, type Unavailable } from '../orgActive';
 import {
   ChatRequestError,
@@ -1335,8 +1336,13 @@ export const Chat: React.FC<ChatProps> = ({
           if (!cancelled) setE2eeReady(true);
         }, (e: unknown) => {
           if (cancelled) return;
-          if (e instanceof SignedOut) void sessionState().then((s) => { if (!cancelled) onAuthRevokedRef.current?.(s !== 'ended'); });
-          else if (!encryptionReadyFor(boot.user.id)) setBannerError(E2EE_START_ERROR);
+          if (e instanceof SignedOut) {
+            void sessionState().then((s) => {
+              if (cancelled) return;
+              if (s === 'ended' || s === 'expired') onAuthRevokedRef.current?.(s === 'expired');
+              else setBannerError(E2EE_START_ERROR); // another tab signed in, for example: the reconnect starts it
+            });
+          } else if (!encryptionReadyFor(boot.user.id)) setBannerError(E2EE_START_ERROR);
         });
         setCurrentUser(boot.user);
         setTenantId(boot.tenant?.id || '');
@@ -1412,6 +1418,7 @@ export const Chat: React.FC<ChatProps> = ({
           try {
             const boot = await fetchBootstrap(() => ({ calls: activeCallsRef.current, revisions: callRevisionsRef.current }));
             if (cancelled) return;
+            adoptSignIn();
             // Mail may have arrived while offline, or the device may not have started.
             if (!encryptionOff()) void startE2EE(boot.user.id).then(receiveRoomKeys, () => undefined);
             for (const r of boot.rooms) noteReadCursorSynced(r.id, r.last_read_seq);

@@ -4,7 +4,9 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { App } from './App';
 import { SearchIndex } from './chat/searchIndex';
 import { deleteCryptoStores, openCryptoStore } from './crypto/store';
+import { openKeyringStore } from './ky-ui/keyring';
 import { KEEP_MS } from './localData';
+import { stubLocks, unstubLocks } from './locksFake';
 
 // No device starts here; what deletes and closes its store is the real thing.
 vi.mock('./chat/e2ee', async (importOriginal) => {
@@ -40,16 +42,27 @@ async function leaveData(id: string) {
   (await SearchIndex.open(id)).close();
 }
 
+const signedIn = (more: object = {}) => json({ authenticated: true, user: person('u_alice'), sign_in: 's1', ...more });
+/** The key one account's keyring sign-in left in this browser; every tab shares it. */
+const keyringStore = openKeyringStore('messages');
+const keyringKey = {
+  put: async () => { await keyringStore.putKek({} as never); },
+  has: async () => (await keyringStore.getKek()) !== undefined,
+};
+
 let me: () => Response;
+let settings: object;
 beforeEach(async () => {
+  stubLocks();
+  settings = { app_name: 'KyMessages', chat_url: '' };
   FakeWebSocket.instances = [];
   vi.spyOn(Math, 'random').mockReturnValue(0); // the shortest delays
   vi.stubGlobal('WebSocket', FakeWebSocket);
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
     if (url === '/api/auth/me') return me();
-    if (url === '/api/auth/login') return json({ authenticated: true, user: person('u_alice') });
-    if (url === '/api/settings') return json({ app_name: 'KyMessages', chat_url: '' });
+    if (url === '/api/auth/login') return signedIn();
+    if (url === '/api/settings') return json(settings);
     if (url === '/api/v1/bootstrap') return json({ user: person('u_alice'), tenant: { id: 'default', slug: 'default', display_name: 'KyMessages', plan: 'self_hosted' }, rooms: [] });
     if (url === '/api/v1/users') return json({ users: [] });
     if (url === '/api/v1/suite/apps') return json({ apps: [] });
@@ -61,34 +74,122 @@ afterEach(async () => {
   cleanup();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  unstubLocks();
   await deleteCryptoStores();
-  for (const d of await indexedDB.databases()) indexedDB.deleteDatabase(d.name!);
+  for (const d of await indexedDB.databases()) if (d.name?.startsWith('kymessages-')) indexedDB.deleteDatabase(d.name); // the keyring's stays open
+  await keyringStore.deleteKek();
   localStorage.clear();
 });
 
+const HOSTED = { app_name: 'KyMessages', chat_url: '', sign_in_mode: 'hosted' };
 // The browser was closed while the session ended.
-it.each<[string, string | undefined, number | string | undefined, boolean]>([
-  ['something ended it', 'ended', NOW - 1000, false],
-  ['it ran out', 'expired', NOW - KEEP_MS + 1000, true],
-  ['it ran out more than 30 days ago', 'expired', NOW - KEEP_MS - 1000, false],
-  ['nobody knows', undefined, NOW - 1000, true],
-  ['nobody knows, after more than 30 days', undefined, NOW - KEEP_MS - 1000, false],
+it.each<[string, string | undefined, string | undefined, boolean, object?]>([
+  ['something ended it', 'ended', `${NOW - 1000}.s1`, false],
+  ['it ran out', 'expired', `${NOW - KEEP_MS - 1000}.s1`, true],
+  ['it ran out, hosted', 'expired', `${NOW - KEEP_MS + 1000}.s1`, true, HOSTED],
+  ['it ran out more than 30 days ago, hosted', 'expired', `${NOW - KEEP_MS - 1000}.s1`, false, HOSTED],
+  ['nobody knows', undefined, `${NOW - KEEP_MS - 1000}.s1`, true],
+  ['nobody knows, hosted, after more than 30 days', undefined, `${NOW - KEEP_MS - 1000}.s1`, false, HOSTED],
   ['an earlier deletion did not finish', undefined, 'delete', false],
   ['nothing is recorded yet', undefined, undefined, true],
-])('opens signed out, and keeps the local data or not: %s', async (_, reason, mark, kept) => {
-  if (mark !== undefined) localStorage.setItem(MARK, String(mark));
+  ['nothing is recorded yet, hosted', undefined, undefined, true, HOSTED],
+])('opens signed out, and keeps the local data or not: %s', async (_, reason, mark, kept, server) => {
+  if (mark !== undefined) localStorage.setItem(MARK, mark);
+  if (server) settings = server;
+  const replace = vi.fn();
+  vi.stubGlobal('location', Object.assign(new URL(window.location.href), { assign: vi.fn(), replace }));
   me = () => json({ authenticated: false, reason });
   render(<App />);
-  expect(await screen.findByLabelText('Username')).toBeTruthy();
+  if (server) await waitFor(() => expect(replace).toHaveBeenCalledOnce());
+  else expect(await screen.findByLabelText('Username')).toBeTruthy();
   expect(await stores()).toEqual(kept ? STORES : []);
   expect(retiring()).toEqual(kept ? [] : ['u_alice']);
+});
+
+async function signInByForm() {
+  fireEvent.change(await screen.findByLabelText('Username'), { target: { value: 'alice' } });
+  fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'x' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Sign In' }));
+}
+
+const NOT_DELETED = 'This browser could not delete all of its local message data. Close all KyMessages tabs and open KyMessages again.';
+
+it('waits for the person on a hosted server when the data could not be deleted', async () => {
+  settings = HOSTED;
+  const replace = vi.fn();
+  vi.stubGlobal('location', Object.assign(new URL(window.location.href), { assign: vi.fn(), replace }));
+  me = () => json({ authenticated: false, reason: 'ended' });
+  vi.spyOn(indexedDB, 'deleteDatabase').mockImplementation(() => { throw new Error('refused'); });
+  render(<App />);
+  expect(await screen.findByText(NOT_DELETED)).toBeTruthy();
+  expect(await screen.findByRole('link', { name: 'Sign in again' })).toBeTruthy();
+  expect(replace).not.toHaveBeenCalled();
+});
+
+it('deletes although nothing can be recorded, and says so when it cannot', async () => {
+  me = () => json({ authenticated: false, reason: 'ended' });
+  vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new DOMException('full', 'QuotaExceededError'); });
+  render(<App />);
+  expect(await screen.findByLabelText('Username')).toBeTruthy();
+  expect(await stores()).toEqual([]);
+  expect(screen.queryByText(NOT_DELETED)).toBeNull();
+  cleanup();
+  await leaveData('u_alice');
+  vi.spyOn(indexedDB, 'deleteDatabase').mockImplementation(() => { throw new Error('refused'); });
+  render(<App />);
+  expect(await screen.findByText(NOT_DELETED)).toBeTruthy();
+});
+
+// A deletion that is due comes before the chat, for whoever signs in, however long it takes to work.
+it.each([['a page load', false], ['the sign-in form', true]])('opens nothing before a deletion that was due worked: %s', async (_, form) => {
+  localStorage.setItem(MARK, 'delete');
+  const asked = () => vi.mocked(fetch).mock.calls.map(([u]) => String(u));
+  me = () => (form ? json({ authenticated: false }) : signedIn());
+  const refused = vi.spyOn(indexedDB, 'deleteDatabase').mockImplementation(() => { throw new Error('refused'); });
+  render(<App />);
+  if (form) await signInByForm();
+  expect((await screen.findByRole('alert')).textContent).toBe(NOT_DELETED);
+  expect(screen.queryByLabelText('Username')).toBeNull();
+  expect(localStorage.getItem(MARK)).toBe('delete');
+  expect(asked()).not.toContain('/api/v1/bootstrap');
+  cleanup();
+  refused.mockRestore();
+  me = () => signedIn();
+  render(<App />);
+  await waitFor(() => expect(asked()).toContain('/api/v1/bootstrap'));
+  expect(await stores()).toEqual([]);
+  expect(localStorage.getItem(MARK)).toBe(`${NOW}.s1`);
+});
+
+// The way in from the suite's overview replaces the ended cookie before this page can ask about it.
+it.each([['a page load', false], ['the sign-in form', true]])('deletes before it opens when an ended session came before this sign-in, once: %s', async (_, form) => {
+  localStorage.setItem(MARK, `${NOW - 1000}.s0`);
+  await keyringKey.put();
+  let left: unknown;
+  const said = { prior_ended: true };
+  me = () => (form ? json({ authenticated: false }) : signedIn(said));
+  const served = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementation(async (input, init) => {
+    if (String(input) === '/api/auth/login') return signedIn(said);
+    if (String(input) === '/api/v1/bootstrap') left ??= [await stores(), await keyringKey.has(), localStorage.getItem(MARK)];
+    return served(input, init);
+  });
+  render(<App />);
+  if (form) await signInByForm();
+  await waitFor(() => expect(left).toEqual([[], false, `${NOW}.s1`]));
+  cleanup();
+  await leaveData('u_alice');
+  me = () => signedIn(said);
+  render(<App />); // another page load of the same sign-in
+  await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThan(1));
+  expect(await stores()).toEqual(STORES);
 });
 
 it('says so when the data of an ended session cannot be deleted, and deletes it at the next load', async () => {
   me = () => json({ authenticated: false, reason: 'ended' });
   const refused = vi.spyOn(indexedDB, 'deleteDatabase').mockImplementation(() => { throw new Error('refused'); });
   render(<App />);
-  expect(await screen.findByText(/could not delete all of its local message data/)).toBeTruthy();
+  expect(await screen.findByText(NOT_DELETED)).toBeTruthy();
   expect(await stores()).toEqual(STORES);
   cleanup();
   refused.mockRestore();
@@ -102,7 +203,7 @@ it.each([['a page load', false], ['the sign-in form', true]])('deletes what anot
   await leaveData('u_bob');
   let sawOthers = false;
   let markAtStart: string | null = null;
-  me = () => json(form ? { authenticated: false } : { authenticated: true, user: person('u_alice') });
+  me = () => (form ? json({ authenticated: false }) : signedIn());
   const served = vi.mocked(fetch).getMockImplementation()!;
   vi.mocked(fetch).mockImplementation(async (input, init) => {
     if (String(input) === '/api/v1/bootstrap') {
@@ -113,37 +214,127 @@ it.each([['a page load', false], ['the sign-in form', true]])('deletes what anot
   });
   render(<App />);
   if (form) {
-    fireEvent.change(await screen.findByLabelText('Username'), { target: { value: 'alice' } });
-    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'x' } });
+    await screen.findByLabelText('Username');
     expect(await stores()).toEqual([...STORES, ...OTHERS].sort());
-    fireEvent.click(screen.getByRole('button', { name: 'Sign In' }));
+    await signInByForm();
   }
   await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
   await waitFor(() => expect(vi.mocked(fetch).mock.calls.map(([u]) => String(u))).toContain('/api/v1/bootstrap'));
   expect(await stores()).toEqual(STORES);
   expect(sawOthers).toBe(false);
-  expect(markAtStart).toBe(form ? null : String(NOW)); // the form's answer goes without its time
+  expect(markAtStart).toBe(`${NOW}.s1`);
   expect(retiring()).toEqual(['u_bob']); // its device leaves the server at Bob's next sign-in here
-  await waitFor(() => expect(localStorage.getItem(MARK)).toBe(String(NOW)));
 });
 
-it('asks again when another tab signed in while it asked', async () => {
+// The answer is about the cookie before; the sign-in in the other tab has its key and device by now.
+it.each(['ended', 'expired', undefined])('touches nothing of a sign-in in another tab while it asked, and asks again: %s', async (reason) => {
+  localStorage.setItem(MARK, `${NOW - 1000}.s0`);
+  await keyringKey.put();
   let asked = 0;
   me = () => {
-    if (++asked > 1) return json({ authenticated: true, user: person('u_alice') });
-    localStorage.setItem(MARK, String(NOW));
-    return json({ authenticated: false, reason: 'ended' });
+    if (++asked > 1) return signedIn();
+    localStorage.setItem(MARK, `${NOW}.s1`);
+    return json({ authenticated: false, reason });
   };
   render(<App />);
   await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1), { timeout: 3000 });
   expect(asked).toBe(2);
   expect(await stores()).toEqual(STORES);
+  expect(await keyringKey.has()).toBe(true);
+});
+
+it('asks again while the new cookie of this browser is on its way', async () => {
+  localStorage.setItem(MARK, `${NOW - 1000}.s1`);
+  let asked = 0;
+  me = () => (++asked > 1 ? signedIn() : json({ authenticated: false, reason: 'renewed' }));
+  render(<App />);
+  await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1), { timeout: 3000 });
+  expect(await stores()).toEqual(STORES);
+});
+
+// This tab hears late that its session is over; somebody has signed in again in another one.
+it('leaves what a later sign-in in another tab has, when this tab hears that its session was revoked', async () => {
+  me = () => signedIn();
+  render(<App />);
+  await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+  localStorage.setItem(MARK, `${NOW}.s2`);
+  await keyringKey.put();
+  act(() => { FakeWebSocket.instances[0].open(); FakeWebSocket.instances[0].onmessage?.({ data: JSON.stringify({ t: 'auth.revoked' }) }); });
+  expect(await screen.findByText('Your session ended. Sign in again to continue.')).toBeTruthy();
+  expect(await stores()).toEqual(STORES);
+  expect(await keyringKey.has()).toBe(true);
+  expect(localStorage.getItem(MARK)).toBe(`${NOW}.s2`);
+});
+
+it('deletes the local data after a password change, as after any other sign-out', async () => {
+  me = () => json({ authenticated: true, user: { ...person('u_alice'), must_change_password: true }, sign_in: 's1' });
+  const served = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementation(async (input, init) => (String(input) === '/api/auth/change-password' ? json({ changed: true }) : served(input, init)));
+  render(<App />);
+  fireEvent.change(await screen.findByLabelText('Current password'), { target: { value: 'old password' } });
+  fireEvent.change(screen.getByLabelText('New password'), { target: { value: 'a new password' } });
+  fireEvent.change(screen.getByLabelText('Confirm new password'), { target: { value: 'a new password' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Change password' }));
+  expect((await screen.findByRole('status')).textContent).toBe('Password changed. Sign in with your new password.');
+  expect(await stores()).toEqual([]);
+  expect(localStorage.getItem(MARK)).toBe('delete');
+});
+
+// Every way out that deletes also takes what belongs to notifications, and tells the other tabs.
+it.each<[string, boolean]>([['revoked', true], ['ended at a page load', true], ['ran out', false]])('cleans up notifications too: %s', async (how, all) => {
+  const unsubscribe = vi.fn(async () => true);
+  const close = vi.fn();
+  const forget = vi.fn(async () => true);
+  Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: Object.assign(new EventTarget(), {
+    getRegistration: async () => ({ getNotifications: async () => [{ close }], pushManager: { getSubscription: async () => ({ endpoint: 'x', unsubscribe }) } }),
+  }) });
+  vi.stubGlobal('PushManager', class {});
+  vi.stubGlobal('Notification', { permission: 'granted' });
+  vi.stubGlobal('isSecureContext', true);
+  vi.stubGlobal('caches', { delete: forget });
+  const heard: unknown[] = [];
+  const other = new BroadcastChannel('kymessages-session');
+  other.onmessage = (ev) => heard.push(ev.data);
+  try {
+    me = () => (how === 'ended at a page load' ? json({ authenticated: false, reason: 'ended' }) : signedIn());
+    render(<App />);
+    if (how !== 'ended at a page load') {
+      await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+      act(() => FakeWebSocket.instances[0].open());
+      if (how === 'revoked') act(() => FakeWebSocket.instances[0].onmessage?.({ data: JSON.stringify({ t: 'auth.revoked' }) }));
+      else {
+        me = () => json({ authenticated: false, reason: 'expired' });
+        act(() => FakeWebSocket.instances[0].close(1008, 'session expired'));
+        await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2), { timeout: 3000 });
+        act(() => FakeWebSocket.instances[1].close(1006));
+      }
+    }
+    expect(await screen.findByLabelText('Username')).toBeTruthy();
+    await waitFor(() => expect(close).toHaveBeenCalled());
+    await waitFor(() => expect([unsubscribe.mock.calls.length, forget.mock.calls]).toEqual(all ? [1, [['kym-prefs']]] : [0, []]));
+    await waitFor(() => expect(heard).toEqual(all ? ['ended'] : []));
+  } finally {
+    other.close();
+    cleanup();
+    Reflect.deleteProperty(navigator, 'serviceWorker');
+  }
+});
+
+it('leaves when another tab says that the session ended', async () => {
+  me = () => signedIn();
+  render(<App />);
+  await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+  const other = new BroadcastChannel('kymessages-session');
+  other.postMessage('ended');
+  expect(await screen.findByText('Your session ended. Sign in again to continue.')).toBeTruthy();
+  other.close();
+  await waitFor(async () => expect(await stores()).toEqual([]));
 });
 
 it.each<[string, string | undefined, boolean]>([
   ['something ended it', 'ended', false], ['it ran out', 'expired', true], ['nobody knows', undefined, true],
 ])('an open tab whose session is over asks for a new sign-in: %s', async (_, reason, kept) => {
-  me = () => json({ authenticated: true, user: person('u_alice') });
+  me = () => signedIn();
   render(<App />);
   await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
   act(() => FakeWebSocket.instances[0].open());
@@ -154,11 +345,11 @@ it.each<[string, string | undefined, boolean]>([
   expect(await screen.findByLabelText('Username')).toBeTruthy();
   expect((await screen.findByRole('status')).textContent).toBe('Your session ended. Sign in again to continue.');
   expect(await stores()).toEqual(kept ? STORES : []);
-  expect(localStorage.getItem(MARK)).toBe(kept ? String(NOW) : 'delete');
+  expect(localStorage.getItem(MARK)).toBe(kept ? `${NOW}.s1` : 'delete');
 });
 
 it('deletes the local data when the server says the session was revoked', async () => {
-  me = () => json({ authenticated: true, user: person('u_alice') });
+  me = () => signedIn();
   render(<App />);
   await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
   act(() => { FakeWebSocket.instances[0].open(); FakeWebSocket.instances[0].onmessage?.({ data: JSON.stringify({ t: 'auth.revoked' }) }); });

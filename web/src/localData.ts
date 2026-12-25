@@ -1,9 +1,12 @@
 // How long this browser keeps what it stores of the person signed in here (the encryption device and
 // the search index) once their session is over. Something ended it (a sign-out, a new password…): it
-// goes. It only ran out, or nobody knows: it stays KEEP_MS from the last time the server confirmed
-// the session here, by the server's clock, so signing in again finds everything.
+// goes. It only ran out, or nobody knows: it stays, on a hosted server for KEEP_MS from the last time
+// the server confirmed the session here, by the server's clock, so signing in again finds everything.
 
-/** The server's time (ms) of that last confirmation; DELETE once the data has to go. */
+/** `<server's time (ms) of that last confirmation>.<sign-in>`; DELETE once the data has to go. The
+ * sign-in is the server's name for it (`sign_in`), so it is new at every sign-in and the same for
+ * every tab and page load of one: what was heard about an earlier one never touches a later one's
+ * data. The mark is compared and written under one Web Lock, and what it stands for goes under it. */
 const KEY = 'ky-chat-data';
 /** Stays until the next sign-in, so every page load repeats a deletion that did not finish. */
 const DELETE = 'delete';
@@ -12,16 +15,36 @@ const NOTE_MS = 3_600_000;
 /** How long a sign-in waits for another tab that is still deleting; stores give up after 5 s. */
 const LOCK_MS = 15_000;
 
-/** What is recorded now. It changes when another tab signs in or out. */
-export function dataMark(): string | null {
+export type Mark = string | null;
+
+/** What is recorded now. */
+export function dataMark(): Mark {
   try { return localStorage.getItem(KEY); } catch { return null; }
 }
 
-function setMark(v: string | undefined): void {
-  try {
-    if (v === undefined) localStorage.removeItem(KEY);
-    else localStorage.setItem(KEY, v);
-  } catch { /* no storage: nothing is kept for long either */ }
+function setMark(v: string): void {
+  try { localStorage.setItem(KEY, v); } catch { /* no storage: whoever deletes does so all the same */ }
+}
+
+const timeOf = (m: Mark) => Number(m?.split('.')[0]) || 0;
+const signInOf = (m: Mark) => m?.split('.')[1]; // undefined: nobody has signed in under this mark
+
+/** Whether nobody has signed in here since `seen` was read. */
+export function sameSignIn(seen: Mark): boolean {
+  const now = signInOf(dataMark());
+  return now === undefined || now === signInOf(seen);
+}
+
+let limited = false;
+/** On a hosted server data is deleted by time too: there the keyring brings the key back. */
+export function setTimeLimit(on: boolean): void { limited = on; }
+
+/** The sign-in this tab runs under. */
+let own: Mark = null;
+export const ownMark = (): Mark => own;
+/** The server took this tab's cookie again: it may be a later sign-in's by now. */
+export function adoptSignIn(): void {
+  if (signInOf(dataMark()) !== undefined) own = dataMark();
 }
 
 function serverTime(res: Response | undefined): number | undefined {
@@ -29,26 +52,22 @@ function serverTime(res: Response | undefined): number | undefined {
   return Number.isNaN(t) ? undefined : t;
 }
 
-/** `res` answered a signed-in request: the session is confirmed. Never takes back a deletion. */
-export function noteSession(res: Response): void {
+/** `res` answered a signed-in request: the session is confirmed. Never takes back a deletion, and the
+ * time never goes backwards. */
+export async function noteSession(res: Response): Promise<void> {
   const now = serverTime(res);
-  const mark = dataMark();
-  if (now === undefined || mark === DELETE || Math.abs(now - Number(mark)) < NOTE_MS) return;
-  setMark(String(now));
+  const due = () => now !== undefined && signInOf(dataMark()) !== undefined && now - timeOf(dataMark()) >= NOTE_MS;
+  if (due()) await locked(async () => { if (due()) setMark(`${now}.${signInOf(dataMark())}`); });
 }
 
 /** Whether the data goes, now that /api/auth/me (`res`, `reason`) says nobody is signed in. */
-export function mustDelete(reason: unknown, res: Response): boolean {
-  const mark = dataMark();
-  if (reason === 'ended' || mark === DELETE) return true;
+export async function mustDelete(reason: unknown, res: Response): Promise<boolean> {
+  if (reason === 'ended' || dataMark() === DELETE) return true;
   const now = serverTime(res);
-  if (now === undefined) return false;
-  const last = Number(mark);
-  if (!(last > 0 && last <= now)) {
-    setMark(String(now)); // stored before there was a mark, or while the server's clock was wrong
-    return false;
-  }
-  return now - last > KEEP_MS;
+  if (!limited || now === undefined) return false;
+  if (!timeOf(dataMark())) await locked(async () => { if (dataMark() === null) setMark(String(now)); }); // stored before there was a mark
+  const last = timeOf(dataMark());
+  return last > 0 && now - last > KEEP_MS;
 }
 
 /** Waits for all of them, then throws the first failure. */
@@ -68,19 +87,33 @@ async function locked(fn: () => Promise<void>): Promise<void> {
   });
 }
 
-/** Deletes everything with `wipe`, unless somebody signed in in another tab meanwhile. */
-export async function deleteData(wipe: () => Promise<unknown>): Promise<void> {
-  setMark(DELETE);
-  await locked(async () => { if (dataMark() === DELETE) await wipe(); });
+/** The session behind `seen` is over: does `work`, and records first that everything goes when it is
+ * a deletion. False, and nothing is touched, when somebody has signed in here since. */
+export async function endData(seen: Mark, deletes: boolean, work: () => Promise<unknown>): Promise<boolean> {
+  let same = false;
+  await locked(async () => {
+    same = sameSignIn(seen);
+    if (!same) return;
+    if (deletes) setMark(DELETE);
+    await work();
+  });
+  return same;
 }
 
-/** Somebody signed in (`res` is the server's answer, if there is one). Before anything of theirs opens,
- * what others left here goes (`others`), or everything when a deletion was due (`all`). What cannot
- * be deleted is tried again at the next load and does not hold up the sign-in. */
-export async function startData(res: Response | undefined, all: () => Promise<unknown>, others: () => Promise<unknown>): Promise<void> {
+/** What the server says about a sign-in: its answer, the name, and that something had ended the session before it. */
+export interface SignedIn { res?: Response; signIn?: string; priorEnded?: boolean }
+
+/** Somebody is signed in. Before anything of theirs opens, what others left here goes (`others`), or
+ * everything (`all`) when a deletion was due or an ended session came before this sign-in. While that
+ * deletion fails it rejects, and stays due: nothing may open. */
+export async function startData({ res, signIn = '', priorEnded }: SignedIn, all: () => Promise<unknown>, others: () => Promise<unknown>): Promise<void> {
   await locked(async () => {
-    await (dataMark() === DELETE ? all() : others()).catch(() => undefined);
-    const now = serverTime(res);
-    setMark(now === undefined ? undefined : String(now));
+    const mark = dataMark();
+    if (mark === DELETE || (priorEnded && signInOf(mark) !== signIn)) {
+      setMark(DELETE);
+      await all();
+    } else await others().catch(() => undefined); // tried again at the next load
+    own = `${Math.max(serverTime(res) ?? 0, timeOf(mark))}.${signIn}`;
+    setMark(own);
   });
 }

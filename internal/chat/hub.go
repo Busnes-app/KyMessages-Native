@@ -2022,11 +2022,11 @@ func (h *Hub) sweepSessions(ctx context.Context, userID string) {
 				revokedFrame, _ = json.Marshal(Event{Type: EventAuthRevoked})
 			}
 			for _, c := range cs {
-				if expired {
-					// It may have run out only: a browser asks /api/auth/me how it ended.
+				if expired && !errors.Is(err, ErrSessionEnded) {
+					// It ran out, or nobody knows: a browser asks /api/auth/me how it ended.
 					c.kick(websocket.StatusPolicyViolation, "session expired")
 				} else {
-					c.endSession(revokedFrame, false)
+					c.endSession(revokedFrame, expired)
 				}
 			}
 		}

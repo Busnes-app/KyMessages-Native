@@ -3,6 +3,7 @@ package chat
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 )
 
 // ErrUnavailable from a session check means the session cannot be served right now but is not
@@ -14,6 +15,10 @@ var ErrUnavailable = errors.New("chat: service temporarily unavailable")
 // socket is then closed without EventAuthRevoked, on which clients delete their local data: the
 // refused reconnect tells an app 401 session_expired, and a browser asks /api/auth/me.
 var ErrSessionExpired = errors.New("chat: session expired")
+
+// ErrSessionEnded is ErrSessionExpired when something ended the session (a new password, for example).
+// Apps still only sign in again; a browser gets EventAuthRevoked.
+var ErrSessionEnded = fmt.Errorf("%w by an event", ErrSessionExpired)
 
 // CloseReasonUnavailable is the close reason sent with StatusTryAgainLater, and only then,
 // when the session cannot be served for now but is not revoked. Clients read only this

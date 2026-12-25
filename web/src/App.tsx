@@ -22,12 +22,12 @@ import './ky-ui/tokens.css';
 import './ky-ui/navigation.css';
 import './ky-ui/shell.css';
 import { errorMessage, secureFetch } from './api';
-import { browserPushEndpoint, closeShownNotifications, unsubscribeBrowserPush } from './chat/push';
-import { announceSignOut, closeSearchIndex, forgetOtherSearchIndexes, forgetSearchIndex, onSignOutElsewhere } from './chat/searchIndex';
+import { browserPushEndpoint, closeShownNotifications, forgetNotifications } from './chat/push';
+import { announceSignOut, closeSearchIndex, forgetOtherSearchIndexes, forgetSearchIndex, onSignOutElsewhere, type SessionOver } from './chat/searchIndex';
 import { abandonDevice, closeDevice, forgetCryptoStore, forgetOtherCryptoStores, retireDevice } from './chat/e2ee';
-import { allDone, dataMark, deleteData, mustDelete, startData } from './localData';
-import { parseSessionKeyring, parseSettings, parseUser, type SessionUser, type SiteSettings } from './dto';
-import { clearKeyring, initKeyring } from './chat/keyring';
+import { allDone, dataMark, endData, mustDelete, ownMark, setTimeLimit, startData, type Mark, type SignedIn } from './localData';
+import { parseSessionKeyring, parseSettings, parseSignIn, parseUser, type SessionUser, type SiteSettings } from './dto';
+import { closeKeyring, forgetKey, initKeyring } from './chat/keyring';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { DialogLayer } from './components/chat/dialogLayer';
 import { AppRail, loadSuiteApps, type SuiteApp } from './components/AppRail';
@@ -40,16 +40,33 @@ import { isOrgNotActive, orgRetryMs, type Unavailable } from './orgActive';
 const UNAVAILABLE = `${names.chat} is temporarily unavailable. Trying again…`;
 
 const ENDED = 'Your session ended. Sign in again to continue.';
-const NOT_DELETED = `This browser could not delete all of its local message data: close every ${names.chat} tab, then sign in and out again.`;
+const NOT_DELETED = `This browser could not delete all of its local message data. Close all ${names.chat} tabs and open ${names.chat} again.`;
 
-/** Both local stores go: the search index (readable history) and the device's keys. */
-const wipe = (device: () => Promise<void>) => deleteData(() => allDone([forgetSearchIndex(), device()]));
+/** The one clean-up behind every way out: the search index (readable history), the device's keys
+ * (`device`), the cached keyring key and what belongs to notifications. `say` is what the other tabs
+ * are told; nothing when one of them told this one. */
+const cleanUp = (device: () => Promise<void>, say?: SessionOver) => {
+  if (say) announceSignOut(say);
+  return allDone([forgetKey(), forgetSearchIndex(), device(), forgetNotifications()]);
+};
 
-/** Before anything of the person who signed in opens: nothing that others left here stays. */
-async function enter(u: SessionUser, res?: Response): Promise<void> {
-  const id = u.id;
-  if (id === undefined) return;
-  await startData(res, () => allDone([forgetSearchIndex(), forgetCryptoStore()]), () => allDone([forgetOtherSearchIndexes(id), forgetOtherCryptoStores(id)]));
+/** Before anything of the person who signed in opens: nothing that others left here stays. False when
+ * a deletion that was due failed: then nothing may open. */
+async function enter({ id }: SessionUser, signedIn: SignedIn): Promise<boolean> {
+  if (id === undefined) return true;
+  return startData(signedIn, () => cleanUp(forgetCryptoStore), () => allDone([
+    forgetOtherSearchIndexes(id).then((some) => (some ? forgetNotifications() : undefined)), forgetOtherCryptoStores(id),
+  ])).then(() => true, () => false);
+}
+
+interface Leaving {
+  /** Cleans up this browser's encryption device: deleted on sign-out, abandoned (retired after the next
+   * sign-in) when the session can no longer delete it. Without it the session only ran out: the device
+   * and the search index stay for the next sign-in, closed. */
+  device?: () => Promise<void>;
+  /** The sign-in that is over; this tab's by default. */
+  seen?: Mark;
+  say?: SessionOver;
 }
 
 /** Instead of the app, while the organization is not active: the session and everything kept in
@@ -73,35 +90,38 @@ export const App: React.FC = () => {
   const [user, setUser] = useState<SessionUser | null>(null);
   const [notice, setNotice] = useState('');
   const [manualHostedSignIn, setManualHostedSignIn] = useState(false);
+  const [blocked, setBlocked] = useState(false); // signed in, but a deletion that was due failed
   // This sign-in may only export the user's own data: the app is the export page, and no device starts.
   const [exportOnly, setExportOnly] = useState(false);
   const signedInRef = useRef(false);
   signedInRef.current = user !== null;
 
-  // Leaving the signed-in app: unmount it (so nothing reopens the search index), then delete the
-  // index and say if that failed, so a shared browser is not left holding readable history.
-  // `device` cleans up this browser's encryption device: deleted on sign-out, abandoned (retired
-  // after the next sign-in) when the session was revoked and can no longer delete it. Without it the
-  // session only ran out: both stay for the next sign-in, closed.
-  const leave = useCallback(async (message: string, device?: () => Promise<void>) => {
+  // Leaving the signed-in app: unmount it (so nothing reopens the search index), then clean up and say
+  // if that failed, so a shared browser is not left holding readable history. Nothing is touched once
+  // somebody has signed in here again, in another tab.
+  const leave = useCallback(async (message: string, { device, seen = ownMark(), say }: Leaving) => {
+    signedInRef.current = false;
     setActiveCallSummary(null);
     setSuiteApps([]);
     setManualHostedSignIn(true);
     setUser(null);
     setExportOnly(false);
-    void clearKeyring();
-    if (!device) {
-      closeDevice();
-      await closeSearchIndex();
+    closeKeyring();
+    void closeShownNotifications();
+    const close = () => { closeDevice(); return closeSearchIndex(); };
+    if (!device) await close();
+    try {
+      const same = await endData(seen, device !== undefined, () => (device ? cleanUp(device, say) : forgetKey()));
+      if (!same) await close();
       setNotice(message);
-      return;
+    } catch {
+      setNotice(`${message} ${NOT_DELETED}`.trim());
     }
-    await wipe(device).then(() => setNotice(message), () => setNotice(`${message} ${NOT_DELETED}`.trim()));
   }, []);
 
-  // A sign-out in another tab signs this one out too, even if its WebSocket missed the revocation.
-  useEffect(() => onSignOutElsewhere(() => {
-    if (signedInRef.current) void leave('You signed out in another tab.', forgetCryptoStore);
+  // What ends the session in another tab ends it here too, even if this WebSocket missed it.
+  useEffect(() => onSignOutElsewhere((how) => {
+    if (signedInRef.current) void leave(how === 'ended' ? ENDED : 'You signed out in another tab.', { device: how === 'ended' ? abandonDevice : forgetCryptoStore });
   }), [leave]);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState<boolean>(!meetToken);
@@ -159,7 +179,8 @@ export const App: React.FC = () => {
         // What /api/auth/me said, read only from an answer of the expected shape. Anything else
         // (a 503 while the server cannot reach its database, another body, no answer at all)
         // says nothing about the session: no sign-out, the keyring key stays, and we ask again.
-        let me: { authenticated: boolean; body: { user?: unknown; keyring?: unknown; export_only?: unknown; reason?: unknown } } | null = null;
+        type Me = { user?: unknown; keyring?: unknown; export_only?: unknown; reason?: unknown };
+        let me: { authenticated: boolean; body: Me } | null = null;
         let loaded: ReturnType<typeof parseSettings> | null = null;
         let retryAfter = 0;
         let inactive = false;
@@ -177,13 +198,16 @@ export const App: React.FC = () => {
           if (authResp.ok) {
             const a: unknown = await authResp.json();
             if (typeof a === 'object' && a !== null && 'authenticated' in a && typeof a.authenticated === 'boolean') {
-              me = { authenticated: a.authenticated, body: a as { user?: unknown; keyring?: unknown; export_only?: unknown; reason?: unknown } };
+              me = { authenticated: a.authenticated, body: a as Me };
             }
           }
         } catch {
           me = null;
         }
-        if (loaded) setSettings(loaded);
+        if (loaded) {
+          setSettings(loaded);
+          setTimeLimit(loaded.sign_in_mode === 'hosted');
+        }
         setOrgInactive(inactive);
         if (inactive) {
           again = true;
@@ -196,18 +220,33 @@ export const App: React.FC = () => {
           askAgain(retryAfter);
           return;
         }
-        if (!me.authenticated && (!loaded || loaded.keyring)) {
-          // An explicit authenticated:false from a server that answered (signed out elsewhere,
-          // back-channel logout): the cached key goes too, whatever /api/settings answered.
-          await clearKeyring();
-        }
         if (!me.authenticated && meResp) {
-          if (dataMark() !== mark) {
-            again = true; // another tab signed in or out meanwhile
+          if (me.body.reason === 'renewed') {
+            again = true; // this browser's new cookie is on its way
             askAgain(0);
             return;
           }
-          if (mustDelete(me.body.reason, meResp)) await wipe(abandonDevice).catch(() => setNotice(NOT_DELETED));
+          // An explicit authenticated:false from a server that answered (signed out elsewhere,
+          // back-channel logout): the cached key goes too, whatever /api/settings answered.
+          const keyring = !loaded || loaded.keyring !== undefined;
+          const deletes = await mustDelete(me.body.reason, meResp);
+          try {
+            const same = await endData(mark, deletes, async () => {
+              if (deletes) await cleanUp(abandonDevice, 'ended');
+              else if (keyring) await forgetKey();
+            });
+            if (!same) {
+              again = true; // somebody signed in in another tab meanwhile
+              askAgain(0);
+              return;
+            }
+            setNotice((n) => (n === NOT_DELETED ? '' : n));
+          } catch {
+            // Said here, so a hosted sign-in waits for the person instead of going on by itself.
+            setNotice(NOT_DELETED);
+            setManualHostedSignIn(true);
+          }
+          if (keyring) closeKeyring();
         }
         if (!loaded) {
           // Without the settings neither the sign-in nor the keyring can start: ask again.
@@ -220,11 +259,15 @@ export const App: React.FC = () => {
         setError((e) => (e === UNAVAILABLE ? '' : e));
         if (me.authenticated) {
           const u = parseUser(me.body.user);
+          // First, so what another tab still hears about an earlier sign-in never takes this one's key.
+          if (!(await enter(u, { ...parseSignIn(me.body), res: meResp }))) {
+            setBlocked(true);
+            return;
+          }
           // Hosted: open or fetch the keyring key before Chat mounts, so no screen starts without it.
           if (loaded.keyring && u.org_id && u.sso_subject) {
             await initKeyring(loaded.keyring, { orgId: u.org_id, userId: u.sso_subject }, parseSessionKeyring(me.body.keyring));
           }
-          await enter(u, meResp);
           setExportOnly(me.body.export_only === true);
           setUser(u);
         }
@@ -276,6 +319,7 @@ export const App: React.FC = () => {
       // An export-only sign-in cannot delete a device: it is retired after the next full sign-in.
       retirement = exportOnly ? undefined : retireDevice();
       const retired = await retirement?.wait;
+      const over: Leaving = { device: retired ? forgetCryptoStore : abandonDevice, seen: dataMark(), say: 'signed-out' };
       const logout = () => secureFetch('/api/auth/logout', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -288,19 +332,14 @@ export const App: React.FC = () => {
         const me = await fetch('/api/auth/me');
         const state: unknown = me.ok ? await me.json() : null;
         if (typeof state === 'object' && state !== null && 'authenticated' in state && state.authenticated === false) {
-          signedInRef.current = false;
-          announceSignOut();
-          await leave('', retired ? forgetCryptoStore : abandonDevice);
+          await leave('', over);
           return;
         }
         if (me.ok) res = await logout();
       }
       if (!res.ok) throw new Error(await errorMessage(res, 'Sign-out failed'));
-      if (pushEndpoint) void unsubscribeBrowserPush();
-      signedInRef.current = false;
-      announceSignOut();
       // A device the server still lists is retired after the next sign-in here.
-      await leave('', retired ? forgetCryptoStore : abandonDevice);
+      await leave('', over);
     } catch (err) {
       // Still signed in, but the old device is gone from the server: start a new one. (If the
       // delete failed, the device and its store are still intact and stay in use.)
@@ -341,6 +380,13 @@ export const App: React.FC = () => {
     );
   }
 
+  if (blocked) {
+    return <main className="panel" style={{ margin: '2rem auto', maxWidth: 420 }}>
+      <p role="alert">{NOT_DELETED}</p>
+      <button type="button" className="btn" onClick={() => window.location.reload()}>Try again</button>
+    </main>;
+  }
+
   if (!user) {
     if (!settings) {
       return <main className="panel" style={{ margin: '2rem auto', maxWidth: 420 }}>
@@ -355,10 +401,14 @@ export const App: React.FC = () => {
       {settings.sign_in_mode === 'hosted' ? <div className="ky-legal-page"><HostedSignIn manual={manualHostedSignIn} keyring={settings.keyring} /><LegalFooter /></div> : <Login
         appName={settings.app_name || names.chat}
         emailFirst={settings.sign_in_mode === 'email'}
-        onSuccess={(u) => {
+        onSuccess={(u, signedIn) => {
           setNotice('');
           setError('');
-          void enter(u).then(() => {
+          void enter(u, signedIn).then((open) => {
+            if (!open) {
+              setBlocked(true);
+              return;
+            }
             setUser(u);
             void loadSettings();
           });
@@ -370,8 +420,8 @@ export const App: React.FC = () => {
 
   if (user.must_change_password) {
     return <>{errorAlert}<ChangePassword onLogout={handleLogout} onComplete={() => {
-      setUser(null);
-      setNotice('Password changed. Sign in with your new password.');
+      // The server ended every session of the account, as after any other sign-out.
+      void leave('Password changed. Sign in with your new password.', { device: abandonDevice, seen: dataMark(), say: 'ended' });
     }} /></>;
   }
 
@@ -421,7 +471,7 @@ export const App: React.FC = () => {
             onLogout={handleLogout}
             onActiveCallChange={setActiveCallSummary}
             onUnavailableChange={setUnavailable}
-            onAuthRevoked={(keep) => void leave(ENDED, keep ? undefined : abandonDevice)}
+            onAuthRevoked={(keep) => void leave(ENDED, keep ? {} : { device: abandonDevice, say: 'ended' })}
           />
         </ErrorBoundary>
       </div>

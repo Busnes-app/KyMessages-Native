@@ -386,8 +386,8 @@ func TestHubExpiredSessionClosesAnAppWithoutAuthRevoked(t *testing.T) {
 	hub.pingInterval = 20 * time.Millisecond
 	var expired sync.Map
 	hub.SetSessionCheck(func(_ context.Context, _, sessionHash string) (bool, error) {
-		if _, gone := expired.Load(sessionHash); gone {
-			return false, ErrSessionExpired
+		if err, gone := expired.Load(sessionHash); gone {
+			return false, err.(error)
 		}
 		return true, nil
 	})
@@ -410,7 +410,8 @@ func TestHubExpiredSessionClosesAnAppWithoutAuthRevoked(t *testing.T) {
 	defer srv.Close()
 	ctx := context.Background()
 	event := func(session string) error { return hub.ExpireSession(ctx, "alice", session) }
-	sweep := func(session string) error { expired.Store(session, true); return nil }
+	sweep := func(session string) error { expired.Store(session, ErrSessionExpired); return nil }
+	ended := func(session string) error { expired.Store(session, ErrSessionEnded); return nil }
 	revoke := func(session string) error { return hub.RevokeSession(ctx, "alice", session) }
 	for _, c := range []struct {
 		session string
@@ -418,7 +419,7 @@ func TestHubExpiredSessionClosesAnAppWithoutAuthRevoked(t *testing.T) {
 		told    bool
 	}{
 		{"app-event", event, false}, {"app-event-call", event, false}, {"app-sweep", sweep, false},
-		{"web-event", event, true}, {"web-sweep", sweep, false}, {"web-revoked", revoke, true}, {"app-revoked", revoke, true},
+		{"web-event", event, true}, {"web-sweep", sweep, false}, {"web-ended", ended, true}, {"app-ended", ended, false}, {"web-revoked", revoke, true}, {"app-revoked", revoke, true},
 	} {
 		ws := dialTestWS(t, "ws"+strings.TrimPrefix(srv.URL, "http")+"?s="+c.session)
 		if ev := readEvent(t, ws); ev.Type != EventHello {

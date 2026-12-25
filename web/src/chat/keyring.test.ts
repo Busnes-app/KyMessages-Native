@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { handoffTranscript, openKeyringStore, type HandoffBinding } from '../ky-ui/keyring';
 import { loadPQCFrom } from '../pqc/index';
-import { clearKeyring, takeRestart, initKeyring, keyringActive, keyringStatus, startKeyringSignIn, wrapSecrets, encryptionOff, captureHandoffFragment, type KeyringSettings } from './keyring';
+import { closeKeyring, forgetKey, takeRestart, initKeyring, keyringActive, keyringStatus, startKeyringSignIn, wrapSecrets, encryptionOff, captureHandoffFragment, type KeyringSettings } from './keyring';
 
 // The real artifact: Messages' own WASM (with the shared pqwasm), a real X-Wing seal made the way
 // KyIdentity makes it, ky-ui's keyring module and IndexedDB. Only the network is faked.
@@ -35,7 +35,8 @@ beforeEach(async () => {
   vi.stubGlobal('location', { ...window.location, assign, pathname: '/', search: '', hash: '' });
   sessionStorage.clear();
   localStorage.clear();
-  await clearKeyring();
+  closeKeyring();
+  await forgetKey();
 });
 afterEach(() => vi.unstubAllGlobals());
 
@@ -280,7 +281,8 @@ describe('landing (§7 items 1, 2, 3, 6)', () => {
     claims(b);
     await initKeyring(settings, who, 'expected');
     expect(await openKeyringStore('messages').getKek()).toBeDefined();
-    await clearKeyring();
+    closeKeyring();
+    await forgetKey();
     expect(await openKeyringStore('messages').getKek()).toBeUndefined();
     expect(keyringStatus()).toEqual({ kind: 'off' });
     await expect(wrapSecrets()).rejects.toBeTruthy();

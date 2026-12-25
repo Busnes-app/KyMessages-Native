@@ -4,7 +4,8 @@ import { Key, AlertCircle, LogIn } from 'lucide-react';
 import { CaptchaWidget } from '../components/CaptchaWidget';
 import { LegalFooter } from '../components/LegalFooter';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
-import { obj, parseUser, str, type SessionUser } from '../dto';
+import { obj, parseSignIn, parseUser, str, type SessionUser } from '../dto';
+import type { SignedIn } from '../localData';
 import { names, profile } from '../brand';
 import { startKeyringSignIn, type KeyringSettings } from '../chat/keyring';
 import { PQCUnavailable } from '../pqc/index';
@@ -60,7 +61,7 @@ export function HostedSignIn({ manual, keyring }: { manual: boolean; keyring?: K
 }
 
 interface LoginProps {
-  onSuccess: (user: SessionUser) => void;
+  onSuccess: (user: SessionUser, signedIn: SignedIn) => void;
   appName: string;
   emailFirst?: boolean;
 }
@@ -164,7 +165,7 @@ export const Login: React.FC<LoginProps> = ({ onSuccess, appName, emailFirst }) 
       }
 
       if (data.authenticated) {
-        onSuccess(parseUser(data.user));
+        onSuccess(parseUser(data.user), { ...parseSignIn(data), res: resp });
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Login failed');
@@ -199,7 +200,7 @@ export const Login: React.FC<LoginProps> = ({ onSuccess, appName, emailFirst }) 
       }
 
       if (data.authenticated) {
-        onSuccess(parseUser(data.user));
+        onSuccess(parseUser(data.user), { ...parseSignIn(data), res: resp });
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Invalid verification code');

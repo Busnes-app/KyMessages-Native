@@ -765,6 +765,22 @@ describe('Native Chat page', () => {
     }
   });
 
+  // The answer that its session is over came late: somebody has signed in in another tab since.
+  it('does not sign out when the device found no session and nobody says that it is over', async () => {
+    const onAuthRevoked = vi.fn();
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => Promise.resolve(String(input) === '/api/v1/bootstrap'
+      ? json({ user: { id: 'u_alice', username: 'alice', display_name: 'Alice', role: 'user' }, tenant: { id: 'default', slug: 'default', display_name: 'KyMessages', plan: 'self_hosted' }, rooms: [] })
+      : String(input) === '/api/auth/me' ? json({ authenticated: true }) : json({ error: 'not found' }, 404))));
+    setFakeSignedOut();
+    try {
+      render(<Chat onAuthRevoked={onAuthRevoked} />);
+      expect(await screen.findByText(/Encryption could not start in this browser/)).toBeTruthy();
+      expect(onAuthRevoked).not.toHaveBeenCalled();
+    } finally {
+      setFakeStarted(true);
+    }
+  });
+
   it('says why an encrypted send from an unverified device failed, and sends on retry once verified', async () => {
     const posts: string[] = [];
     vi.stubGlobal(

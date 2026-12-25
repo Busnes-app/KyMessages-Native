@@ -56,7 +56,7 @@ async function apiJSON(input: string, init: RequestInit = {}, fallback = 'Reques
   if (!res.ok) {
     throw new ChatRequestError(res.status, await errorMessage(res, fallback));
   }
-  noteSession(res);
+  void noteSession(res);
   return res.json();
 }
 

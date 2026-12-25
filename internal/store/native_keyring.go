@@ -185,9 +185,10 @@ type sessionEnd string
 
 const (
 	endRevoked     sessionEnd = "revoked"
-	endSignInAgain sessionEnd = "event" // a new password, role or second factor, or KyIdentity's logout
-	endTime        sessionEnd = "time"  // it ran out
-	endOrg         sessionEnd = "org"   // the org or the person is paused
+	endSignInAgain sessionEnd = "event"   // a new password, role or second factor, or KyIdentity's logout
+	endTime        sessionEnd = "time"    // it ran out
+	endOrg         sessionEnd = "org"     // the org or the person is paused
+	endRenewed     sessionEnd = "renewed" // the same browser got a new session in its place
 )
 
 // signInAgainIf is the end of a person's sessions by an event: revoked, unless their app may keep its data.
@@ -424,13 +425,28 @@ func (s *sessionStore) tombstone(ctx context.Context, tokenHash string, now time
 	return tombstoneRevoked, nil
 }
 
-// SessionEndReason tells a browser about the ended session of its cookie: "ended" when something
-// ended it (then the browser deletes what it stored), "expired" when it ran out or its org is paused,
-// "" when that is not on record (an older server version wrote the record).
+// How a browser's session ended (SessionEndReason).
+const (
+	SessionEnded   = "ended"   // something ended it: the browser deletes what it stored
+	SessionRanOut  = "expired" // it ran out, or its org is paused: the browser keeps it
+	SessionRenewed = "renewed" // the browser is about to receive its new cookie: it asks again
+)
+
+// EndReasonTTL is how long a browser learns how its session ended; the record itself stays for apps.
+const EndReasonTTL = 30 * 24 * time.Hour
+
+// renewedFor is how long the answer that carries a browser's new cookie may take to reach it. If it
+// never does, the replaced session counts as run out.
+const renewedFor = time.Minute
+
+// SessionEndReason tells a browser about the ended session of its cookie, "" when that is not on
+// record (an older server version wrote the record).
 func (s *sessionStore) SessionEndReason(ctx context.Context, tokenHash string) (string, error) {
 	var expired int
 	var by string
-	err := s.store.db.QueryRowContext(ctx, s.store.rebind(`SELECT expired, ended_by FROM session_revocations WHERE token_hash = ? AND expires_at > ?`), tokenHash, s.store.now().UTC().Unix()).Scan(&expired, &by)
+	var at int64
+	now := s.store.now().UTC()
+	err := s.store.db.QueryRowContext(ctx, s.store.rebind(`SELECT expired, ended_by, revoked_at FROM session_revocations WHERE token_hash = ? AND expires_at > ? AND revoked_at > ?`), tokenHash, now.Unix(), now.Add(-EndReasonTTL).Unix()).Scan(&expired, &by, &at)
 	if errorsIs(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -439,9 +455,11 @@ func (s *sessionStore) SessionEndReason(ctx context.Context, tokenHash string) (
 	}
 	switch end := sessionEnd(by); {
 	case expired == 0 || end == endSignInAgain:
-		return "ended", nil
-	case end == endTime || end == endOrg:
-		return "expired", nil
+		return SessionEnded, nil
+	case end == endRenewed && now.Unix()-at < int64(renewedFor/time.Second):
+		return SessionRenewed, nil
+	case end == endTime || end == endOrg || end == endRenewed:
+		return SessionRanOut, nil
 	}
 	return "", nil
 }
