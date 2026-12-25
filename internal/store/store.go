@@ -103,6 +103,8 @@ type Store interface {
 	GuestSessions() *GuestSessionStore
 	Driver() string
 	Ping(ctx context.Context) error
+	// Reachable is Ping for a probe: ErrPoolBusy when it only waited for a free connection.
+	Reachable(ctx context.Context) error
 	Close() error
 }
 
@@ -153,6 +155,8 @@ type E2EEStore interface {
 
 	// GetMasterKey reads a user's master key record; ErrNotFound when there is none.
 	GetMasterKey(ctx context.Context, userID string) (*E2EEMasterKey, error)
+	// GetOwnMasterKey is GetMasterKey with LastRestore in one read; the restore also with ErrNotFound.
+	GetOwnMasterKey(ctx context.Context, userID string) (*E2EEMasterKey, int64, error)
 	// ListMasterKeys returns userIDs' master keys in tenantID only, with their public fields
 	// alone (key, self-binding, version, device list): never the wraps or the pin set.
 	ListMasterKeys(ctx context.Context, tenantID string, userIDs []string) ([]E2EEMasterKey, error)
@@ -167,9 +171,13 @@ type E2EEStore interface {
 	// ("" for a v2 signature): once set it never changes and a v2 signature is refused
 	// (ErrE2EEKeyMismatch), so a device signed with its key is never signed without it again.
 	SignDevice(ctx context.Context, tenantID, userID, deviceID string, version int64, signature, xwingKey string, proof func(masterKey string, d *E2EEDevice) error) error
-	// PutPins stores the user's sealed pin set as counter expected+1 under master key version,
-	// once proof accepts the write against that version's master key (all in one transaction).
-	PutPins(ctx context.Context, tenantID, userID string, version, expected int64, pins string, proof Proof) error
+	// PutPins stores the user's sealed pin set as counter (above expected) under master key version,
+	// while the stored one is expected, once proof accepts the write against that version's master
+	// key (all in one transaction).
+	PutPins(ctx context.Context, tenantID, userID string, version, expected, counter int64, pins string, proof Proof) error
+	// LastRestore names the last restore of this database from a backup, 0 for none: a number that
+	// only says whether it is still the same one.
+	LastRestore(ctx context.Context) (int64, error)
 	// ReserveDeviceList reserves the device list's next epoch under version, while it is at epoch
 	// expected, for the list whose digest is given, until now+ttl, and answers that epoch. The
 	// same digest keeps its epoch (an honest retry, also after a lapse); a different one gets an
@@ -184,6 +192,10 @@ type E2EEStore interface {
 	// live at now() read after the master row is locked, while the list is at expected (all in
 	// one transaction); ErrE2EEVersion otherwise.
 	PutDeviceList(ctx context.Context, tenantID, userID string, version, expected, epoch int64, list, digest, signature string, now func() time.Time, proof Proof) error
+	// PutKeptDeviceList stores a list that was signed and stored before and that a restore lost, as a
+	// device kept it: without a reservation, only above the stored list's epoch and once proof accepts
+	// it. It ends a reservation another device holds. ErrE2EEVersion when the stored list is as new.
+	PutKeptDeviceList(ctx context.Context, tenantID, userID string, version, epoch int64, list, signature string, proof Proof) error
 	// PutBackupSessions adds sealed sessions to backup version and generation once proof
 	// accepts the batch against that version's master key: a session already stored is replaced
 	// only by a copy with a lower first index; either is stored only within maxSessions and
@@ -774,8 +786,9 @@ type ChatStore interface {
 	CreateMessage(ctx context.Context, p CreateMessageParams) (*Message, bool, error)
 	GetMessage(ctx context.Context, tenantID, roomID, messageID string) (*Message, error)
 	// MessageStates reports, for the given IDs, the messages userID can still read in tenantID:
-	// in a room they are a member of. Others are left out. It returns no message content.
-	MessageStates(ctx context.Context, tenantID, userID string, ids []string) ([]MessageState, error)
+	// in a room they are a member of. Others are left out. It returns no message content. rooms, when
+	// given, names the room of each ID: then those of their rooms that a restore lost come too (Lost).
+	MessageStates(ctx context.Context, tenantID, userID string, ids, rooms []string) ([]MessageState, error)
 	ListMessages(ctx context.Context, q MessagePageQuery) ([]*Message, bool, error)
 	// ListMemberMessagesAfter is ListMessages for a live catch-up (AfterSeq > 0) by userID with
 	// the membership check in the same primary statement: ErrNotFound for a non-member.

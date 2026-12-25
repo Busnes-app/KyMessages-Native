@@ -20,6 +20,7 @@ SCIM 2.0, and encrypted KyRecovery backup capsules.
   owner of `./data` and `./backups`) with `cap_drop: [ALL]`, `no-new-privileges`,
   `read_only: true` and a `/tmp` tmpfs; `scripts/check-compose-proxy.sh` fails if any of that is lost.
   Dockerfile base images are pinned by tag and digest (Dependabot's `docker` entry bumps them). Preserve existing overlay chains. The release target is SQLite, one instance. Single mode is a hard one-instance-per-database constraint: each process holds the `single_instance` job lease (`cmd/server/single_instance.go`) and a second start against the same database is refused (startup waits up to 32 s for a crashed holder's lease to lapse). A process that loses the lease refuses call operations at once and exits non-zero (`instanceLease.Held`/`Lost`).
+- A PR's changelog entry is its own file in `changelog.d/` (see its README), never an edit of `CHANGELOG.md`.
 - `make clean` removes generated artifacts only; never runtime data or backups.
 - `cmd/server` `bootstrapAdmin` creates the local admin on an empty database as
   `KY_ADMIN_USERNAME` (default `admin`, passed through by Compose); when `KY_ADMIN_PASSWORD` is
@@ -28,7 +29,7 @@ SCIM 2.0, and encrypted KyRecovery backup capsules.
   or username). A failed user count stops
   startup rather than reading as empty. `init-admin` reads the password from stdin (no echo on
   a terminal) and has no `-password` flag: argv is world-readable. A KyIdentity user whose
-  username another account holds is refused, never merged: a webhook create gets 409 with
+  username another account in use holds is refused, never merged: a webhook create gets 409 with
   sync reason `username_conflict` (recovery: rename, then Resync Directory in KyIdentity), an
   update keeps the old username and applies the rest, both audit `sso.sync_conflict` with opaque
   IDs (never usernames); sign-in gets 409 with `sso.login_conflict`.

@@ -190,3 +190,13 @@ func TestInstallerMFAResetFencesInFlightPairing(t *testing.T) {
 		t.Fatal("pairing created after MFA reset")
 	}
 }
+
+func TestInstallerGivesNoRemovedName(t *testing.T) {
+	t.Parallel()
+	st := newTestStore(t)
+	b := messageBundle()
+	b.Everyday[0].Username = "removed:usr_1"
+	if _, err := st.ApplyInstaller(context.Background(), b, false); err == nil {
+		t.Fatal("the installer made an account with a removed person's name")
+	}
+}

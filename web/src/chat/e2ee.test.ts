@@ -1255,6 +1255,7 @@ describe('Round 6', () => {
 
   it('keeps a failure reported during a pass even when the pass ends in a verdict', async () => {
     const server = new FakeKeyServer();
+    server.refusesKept = true;
     let mailboxDown = false;
     let holdMaster: { promise: Promise<undefined>; resolve: () => void } | undefined;
     vi.stubGlobal('fetch', vi.fn(httpFake(server, 'u_alice', { fn: (method, path) => {
@@ -1768,8 +1769,36 @@ describe('Round 9: correlated reset holds, direct restart, live verdicts & hygie
     return pqc.fingerprint(m.public_key);
   }
 
+  it('gives a server restored from a backup the newer device list and pins back as they were signed, and none of it is sent before', async () => {
+    const server = new FakeKeyServer();
+    serveUser(server, { current: 'u_alice' });
+    const alice = await startE2EE('u_alice');
+    await (await prepareIdentity()).commit();
+    const backup = server.backup();
+    const bob = await CryptoEngine.open('u_bob', server.as('u_bob'), await openCryptoStore('u_bob_peer'));
+    await (await bob.prepareIdentity()).commit();
+    server.join('r1', 'u_alice', 'u_bob');
+    await sealRoomMessage('r1', { type: 'text', body: 'pins bob' });
+    bob.close();
+    const before = structuredClone(server.masters.get('u_alice')!);
+    const puts = (path: string) => vi.mocked(fetch).mock.calls.filter(([u, i]) => String(u) === path && i?.method === 'PUT').map(([, i]) => JSON.parse(String(i!.body)) as Record<string, unknown>);
+    for (const b of puts('/api/v1/keys/devices/list')) expect(b).not.toHaveProperty('kept');
+    for (const b of puts('/api/v1/keys/pins')) expect(b).not.toHaveProperty('counter');
+    vi.mocked(fetch).mockClear();
+    server.restoreFrom({ ...backup, devices: server.backup().devices });
+    const lost = structuredClone(server.masters.get('u_alice')!);
+    expect(lost.pins.counter).toBeLessThan(before.pins.counter);
+    server.masters.get('u_alice')!.device_list = undefined; // the backup was made before the first list
+    await alice.identityStatus();
+    const { epoch, device_ids, signature } = before.device_list!;
+    expect(puts('/api/v1/keys/devices/list')).toEqual([{ version: 1, expected_epoch: 0, epoch, device_ids, signature, kept: true }]);
+    expect(puts('/api/v1/keys/pins')).toEqual([{ version: 1, expected_counter: lost.pins.counter, counter: before.pins.counter, sealed: before.pins.sealed, signature: expect.any(String) as string }]);
+    expect(server.masters.get('u_alice')!.pins).toEqual(before.pins);
+  });
+
   it('delivers live Rollback and NotVerified verdicts from receiveRoomKeys, checkRoomIdentities, and sealRoomMessage without acking mail or burning retry budget', async () => {
     const server = new FakeKeyServer();
+    server.refusesKept = true;
     serveUser(server, { current: 'u_alice' });
     const alice = await startE2EE('u_alice');
     await (await prepareIdentity()).commit();

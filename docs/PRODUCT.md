@@ -186,6 +186,9 @@ archived under `docs/superpowers/`.
   5 minutes, `/readyz` says `"tenancy_sync":"failing"` (still 200; at 24 hours it answers 503): watch
   for that text. An org the list stops naming is held offline with its data kept, never purged, and a
   sanity guard stops a short or empty list from taking many orgs offline.
+- Probes: `/livez` for liveness (the process answers) and `/readyz` for start-up and readiness. `/readyz` answers
+  503 `database_down` once the database has not answered for 30 seconds. `/api/settings` is no probe:
+  it hides database errors and answers 200 when the directory is out of date.
 - In `KY_TENANCY_MODE=multi`, KyIdentity's `user.erased` (a member used Delete everything) deletes
   that person's data: account, bots, attachments, and owned rooms or DMs nobody else uses.
   Shared rooms pass to their longest-standing room admin, else longest-standing member; other

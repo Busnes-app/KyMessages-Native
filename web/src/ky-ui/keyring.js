@@ -217,35 +217,52 @@ export const clearCachedKek = store => store.deleteKek();
 export function openKeyringStore(app, idb = globalThis.indexedDB) {
   if (!/^[a-z][a-z0-9-]{0,31}$/.test(app)) throw new TypeError('Invalid app name.');
   let opened;
-  const db = () => opened ??= new Promise((resolve, reject) => {
-    if (!idb) return reject(new KeyringError('storage_unavailable'));
-    const req = idb.open(`ky-${app}-keyring`, 1);
-    req.onupgradeneeded = () => { req.result.createObjectStore('seed', { keyPath: 'keyring_pk' }); req.result.createObjectStore('kek'); };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(new KeyringError('storage_unavailable'));
-  });
-  const run = (name, mode, op) => db().then(d => new Promise((resolve, reject) => {
-    const tx = d.transaction(name, mode);
-    const req = op(tx.objectStore(name));
-    tx.oncomplete = () => resolve(req.result);
-    tx.onerror = tx.onabort = () => reject(new KeyringError('storage_unavailable'));
-  })).catch(err => { throw err instanceof KeyringError ? err : new KeyringError('storage_unavailable'); });
+  // One connection for the page. A failed opening or a closed connection is forgotten, so the next call opens again.
+  const db = () => {
+    if (opened) return opened;
+    const opening = new Promise((resolve, reject) => {
+      if (!idb) return reject(new KeyringError('storage_unavailable'));
+      const req = idb.open(`ky-${app}-keyring`, 1);
+      req.onupgradeneeded = () => { req.result.createObjectStore('seed', { keyPath: 'keyring_pk' }); req.result.createObjectStore('kek'); };
+      req.onsuccess = () => {
+        req.result.onclose = () => forget(opening); // the browser closed it, for example because the site's data was cleared
+        resolve(req.result);
+      };
+      req.onerror = () => reject(new KeyringError('storage_unavailable'));
+    });
+    opening.catch(() => forget(opening));
+    return opened = opening;
+  };
+  const forget = opening => { if (opened === opening) opened = undefined; };
+  // Resolves with the result of the request `op` returns, once its transaction is complete.
+  const run = (name, mode, op) => {
+    const opening = db();
+    return opening.then(d => new Promise((resolve, reject) => {
+      let tx;
+      try {
+        tx = d.transaction(name, mode);
+      } catch (err) { // closed, but without a close event so far
+        forget(opening);
+        throw err;
+      }
+      const req = op(tx.objectStore(name));
+      tx.oncomplete = () => resolve(req?.result);
+      tx.onerror = tx.onabort = () => reject(new KeyringError('storage_unavailable'));
+    })).catch(err => { throw err instanceof KeyringError ? err : new KeyringError('storage_unavailable'); });
+  };
   return {
     putSeed: row => run('seed', 'readwrite', s => s.put(row)),
     getSeed: pk => run('seed', 'readonly', s => s.get(pk)),
     deleteSeed: pk => run('seed', 'readwrite', s => s.delete(pk)),
     // Seeds of abandoned sign-ins, past their TTL.
-    purgeSeeds: now => db().then(d => new Promise((resolve, reject) => {
-      const tx = d.transaction('seed', 'readwrite');
-      tx.objectStore('seed').openCursor().onsuccess = e => {
+    purgeSeeds: now => run('seed', 'readwrite', s => {
+      s.openCursor().onsuccess = e => {
         const cursor = e.target.result;
         if (!cursor) return;
         if (cursor.value.expiresAt <= now) cursor.delete();
         cursor.continue();
       };
-      tx.oncomplete = () => resolve();
-      tx.onerror = tx.onabort = () => reject(new KeyringError('storage_unavailable'));
-    })).catch(err => { throw err instanceof KeyringError ? err : new KeyringError('storage_unavailable'); }),
+    }),
     putKek: record => run('kek', 'readwrite', s => s.put(record, 'current')),
     getKek: () => run('kek', 'readonly', s => s.get('current')),
     deleteKek: () => run('kek', 'readwrite', s => s.delete('current')),

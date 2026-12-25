@@ -50,7 +50,7 @@ func (s *Server) handleE2EEPutBotDevices(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var req e2eeBotDevicesPut
-	if !decodeIdentity(w, r, e2eeIdentityBody, &req) || req.Version < 1 || req.ExpectedEpoch < 0 || req.Epoch <= req.ExpectedEpoch || req.Devices == nil || len(req.Devices) > e2eeMaxDeviceList {
+	if !decodeIdentity(w, r, e2eeIdentityBody, &req) || req.Version < 1 || req.ExpectedEpoch < 0 || req.Epoch <= req.ExpectedEpoch || req.Epoch >= e2eeMaxNumber || req.Devices == nil || len(req.Devices) > e2eeMaxDeviceList {
 		s.writeError(w, http.StatusBadRequest, "Invalid bot device list")
 		return
 	}

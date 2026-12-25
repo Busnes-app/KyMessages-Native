@@ -132,7 +132,15 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   `default`, `tenancy.staff_org_id`, terminal `deleted` rows, and immutable `erased_subjects`
   tombstones intact), clear cached storage pool grants (`pool_ceiling_bytes`,
   `pool_expires_at`, `pool_answered_at`, `pool_reported_bytes`, preserving `pool_seq` and `pool_required_seq`),
-  and audit `restore.grants_invalidated`. Users sign in again.
+  and audit `restore.grants_invalidated`. Users sign in again. It also revokes every guest link, moves
+  every room's `last_seq` to the time in ms, at least `restoreGap` up, with everything read (`numberPastLostMessages`; a new member
+  then starts at that number, `joinedReadSeq`), records the lost period (`restore.lost_periods`, for
+  `MessageStates` and `LastRestore`), and lets the next number of every device list jump by 1,000 to
+  100,000 (`numberPastLostLists`; clients sign at most 1,000,000 above the last list they checked), while a
+  bot's list goes, as at a token renewal. No jump passes `maxListNumber`, so no stored number can stop the
+  step. Once a restore is recorded, whatever a device puts back jumps again: a kept list raises the next
+  number above it, and a stored identity gets a jump and empty lists for its owner's bots
+  (`numberPastLostIdentity`). `lostStates` answers by the named room alone. Signed device lists and pins stay (`restore_test.go`).
 - Migrations 5–12 and 17–19 built the retired messaging stack; migration 21 drops its tables
   (children first), `messaging.*` audit rows and the three `messages_*` backup settings, and
   is idempotent. Migrations are append-only: keep their SQL.
@@ -143,8 +151,9 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
 - `PauseUserGrants` is `DeleteUserSessions` for a member of an org that stopped serving but is not deleted: it ends open rings (with the delivery snapshot, since a send through the live target needs a serving org), call seats, MFA challenges and pairings, and keeps sessions, their `native_push_targets` and `push_subscriptions`, with no revocation record (`TestPauseUserGrantsKeepsSessionAndPushTarget`).
 - `DeleteUserSessions` locks the user's row, as every `endGrants` caller does, and deletes the user's sessions, MFA challenges, device pairings and E3 QR pairings (`e2ee_pairings`, pending or sealed) in one transaction (`endGrants`, shared with the password paths): a pending challenge or pairing would otherwise mint a session, or hand out the account's encryption keys, after a SCIM or directory revocation.
 - TOTP enrolment: `SetPendingTOTP` writes the encrypted secret only on a local account with TOTP off; `EnableTOTP` turns it on only if the stored secret is still the one confirmed, stores the recovery-code digests, deletes every grant and puts the caller's new session in the place of the one it used in the same transaction; `DisableTOTP` clears secret and codes. Each is `ErrNotFound` from any other state. No migration: the columns exist since v1.
-- `GroupStore.WriteGroup` creates or replaces a group with exactly its members in one transaction; every member must have the given `sso_provider` (else `*GroupMemberError`), and any failure writes nothing. `ErrorCode` gives a loggable database code (PostgreSQL SQLSTATE, `sqlite:<code>`, or `unknown`) for an error whose text may quote submitted values.
+- `GroupStore.WriteGroup` creates or replaces a group with exactly its members in one transaction; every member must have the given `sso_provider` (else `*GroupMemberError`), and any failure writes nothing. `ErrorCode` gives a loggable database code (PostgreSQL SQLSTATE, `sqlite:<code>`, or `unknown`) for an error whose text may quote submitted values; `LogError` is any error for a log line, a database error as its code only.
 - `CreateUser`, `CreateSSOUser`, `CreateDirectoryUser` and `ApplyDirectoryProfile` check the username against every other row first (inside the directory transaction) and return `ErrUsernameTaken` (wraps `ErrAlreadyExists`) on both engines; a refused directory write rolls back with its event ID. A write that loses a race to a concurrent insert meets the UNIQUE constraint instead; `uniqueError` maps that engine error (SQLite `users.username`, Postgres `users_username_key`) to `ErrUsernameTaken` too, any other unique violation to `ErrAlreadyExists` (`unique_internal_test.go`).
+- Names that move on: an active KyIdentity account that gets a username takes it from a KyIdentity account that is inactive or deleted (`freeStaleUsername`), which becomes `removed:<user ID>` and keeps a name to show; the same transaction audits `sso.username_freed` (`user:<old ID>`, `taken_by="<new ID>"`, no names). KyIdentity gives a name to one person at a time, over all organizations, and sends no rename for somebody the app is off for. Never from an active, paused, local, SCIM or installer account, and only for an account whose row is locked and stays (`TestOnlyAnAccountThatStaysTakesAName`, `TestNobodyTakesAnInstallerAccountsName`). Two people who take each other's name lock crosswise: the transaction that PostgreSQL ends runs once more (`againAfterDeadlock`, `TestTakingANameGoesOnAfterADeadlock`). Nobody can be given a name that begins with `removed:` (any case, spaces in front; `reservedUsername`): it counts as taken in every write of a username, except the own one of a KyIdentity account that is inactive or deleted (`TestNobodyIsGivenARemovedName`, `TestInstallerGivesNoRemovedName`).
 - `GetLocalUserByUsername` returns only `sso_provider = 'local'` rows, preferring an exact-case match. Usernames are unique only case-sensitively, so password login and `init-admin` must never resolve an SSO row.
 - Migrations 15 and 16 add `directory_sync_state` (provider, subject, last applied directory revision). It is deliberately not a users column: it outlives deletion as a tombstone. Migration 16 discarded earlier timestamp-based rows and added `directory_sync_events`, the permanent set of delivered directory event IDs per provider (applied or superseded). It grows by one row per directory change, which is small for the target team size. `ApplyDirectoryProfile`, `CreateDirectoryUser` and `DeleteDirectoryUser` advance it with a conditional upsert and write the user in the same transaction.
 - `revokeOwnerAgents` ends every bot token of a person whose access the directory or SCIM takes, in that transaction, with the audit record
@@ -193,7 +202,8 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   PostgreSQL schema test asserts the backup key columns collate `C`.
   Backup reads and deletes name the tenant too. `CreatePairing` checks the version and the
   initiator's cross-signature in its transaction. `ListMasterKeys` reads public columns only;
-  `PutPins` and `PutDeviceList` are compare-and-swap within the caller's org. Backup writes lock
+  `PutPins` (to the next counter, or a higher one the write names) and `PutDeviceList` are compare-and-swap
+  within the caller's org; `PutKeptDeviceList` takes a list a restore lost without a reservation, only above the stored epoch. Backup writes lock
   the master row on PostgreSQL. `ConsumePairing` is one `DELETE … RETURNING`.
   All four cascade from `users`; restore deletes pairings and keeps the rest.
 - PostgreSQL pools (`pgpool.go` `openPGPool`, primary and read replica): every dial is bounded
@@ -204,13 +214,16 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   `TestPostgresPoolDialIsBounded`). Idle connections default to the open limit (no reconnect
   after each burst), and each connection retires at its own time between 80% and 100% of
   `ConnMaxLifetime` (dropped when next taken, `ResetSession`). Each new connection sets
-  `idle_in_transaction_session_timeout` to 1 minute (`setIdleTxTimeout`), so the row locks of a replica
-  that vanished are freed then and not when TCP keepalive gives up, unless the operator chose a value, 0 included,
-  in the DSN or `PGOPTIONS`, or on the server, database or role (`pg_settings.source`, `TestPostgresIdleTransactionTimeoutIsTheOperators`).
-  A process paused for longer than that loses its open transaction: its caller gets an error and the pool drops the connection
-  (`TestPostgresIdleTransactionTimeout`). It is a statement because PgBouncer refuses
-  unknown startup parameters, and has the dial's time limit (`TestPostgresConnectionSetupIsBounded`).
-  Known limit: it does not free the session locks
+  three limits (`setTimeouts`), each unless the operator chose a value, 0 included, in the DSN or `PGOPTIONS`, or on
+  the server, database or role (`pg_settings.source`, `TestPostgresTimeoutsAreTheOperators`):
+  `idle_in_transaction_session_timeout` 1 minute, so the row locks of a replica that vanished are freed then and not
+  when TCP keepalive gives up (a process paused for longer loses its open transaction: its caller gets an error and the
+  pool drops the connection, `TestPostgresIdleTransactionTimeout`); `lock_timeout` 10 seconds, so one stuck writer
+  doesn't collect the pool's connections; `statement_timeout` 2 minutes, for a runaway query. Work that needs longer goes
+  in batches. `migrations.Run` and the index builds lift the last two (`liftTimeouts`, the operator's stay) and close
+  their connection afterwards (`TestPostgresMigrationsOutlastThePoolsTimeLimits`). It is a statement because PgBouncer
+  refuses or drops unknown startup parameters, and has the dial's time limit (`TestPostgresConnectionSetupIsBounded`).
+  Known limit: the idle limit does not free the session locks
   of `migrations.Run` and `EnsurePostgresOnlineIndexes`, held outside a transaction. If a replica vanishes while it migrates or builds
   indexes, the others wait at start until PostgreSQL drops its connection (TCP keepalive, about two hours by default) or an
   operator ends that session (`pg_terminate_backend`). Never wait for the network or a timer with a transaction open. `PoolStats` feeds

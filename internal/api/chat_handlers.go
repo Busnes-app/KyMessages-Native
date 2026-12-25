@@ -765,9 +765,10 @@ func (s *Server) publishStored(ctx context.Context, roomID string, ev chat.Event
 }
 
 // GET /api/v1/rooms/{id}/messages?before=&after=&limit=
-// POST /api/v1/messages/state {ids} answers, for up to 50 message IDs, which ones the caller
-// can still read and when each was last edited. On-device search checks its hits with it, so a
-// message deleted, edited or left behind while this browser was away is never shown.
+// POST /api/v1/messages/state {ids, room_ids?} answers, for up to 50 message IDs, which ones the
+// caller can still read and when each was last edited. On-device search checks its hits with it, so a
+// message deleted, edited or left behind while this browser was away is never shown. With room_ids,
+// one for each ID, it also says which ones of the caller's rooms a restore of the server lost.
 func (s *Server) handleChatMessageStates(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	user, _, ok := s.currentUser(w, r)
@@ -779,13 +780,14 @@ func (s *Server) handleChatMessageStates(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var req struct {
-		IDs []string `json:"ids"`
+		IDs     []string `json:"ids"`
+		RoomIDs []string `json:"room_ids"`
 	}
-	if json.NewDecoder(r.Body).Decode(&req) != nil || len(req.IDs) == 0 || len(req.IDs) > 50 {
+	if json.NewDecoder(r.Body).Decode(&req) != nil || len(req.IDs) == 0 || len(req.IDs) > 50 || req.RoomIDs != nil && len(req.RoomIDs) != len(req.IDs) {
 		s.writeError(w, http.StatusBadRequest, "Name 1 to 50 message IDs")
 		return
 	}
-	states, err := s.store.Chat().MessageStates(r.Context(), tenantID, user.ID, req.IDs)
+	states, err := s.store.Chat().MessageStates(r.Context(), tenantID, user.ID, req.IDs, req.RoomIDs)
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, "Failed to check messages")
 		return
