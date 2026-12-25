@@ -80,6 +80,7 @@ type Server struct {
 	logoutVerifies   chan struct{}  // slots for checkLogout
 	logoutFails      attemptLimiter // invalid logout tokens by address, never shared (checkLogout)
 	logoutKeysEvery  time.Duration  // logoutKeysInterval, set by tests
+	erasureAlert     time.Time      // of the last alert; ContinueErasures runs one at a time
 	directoryChanged func()
 	pauseLive        func(ctx context.Context, userID string) error // pauseUser without its check
 	endLive          func(ctx context.Context, userID string) error // ends a person's calls and sockets after the commit that ended their access
@@ -470,7 +471,7 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 	kyidentity.OnUserAppOff(s.pauseUser)
 	kyidentity.OnUserErased(func(ctx context.Context, user *store.User) error {
 		return s.eraseUser(ctx, user, revokeLive)
-	})
+	}, s.finishErasure)
 	chatHub.SetGuestCheck(lobbyMgr.GuestCheck(s.isMeetingGuestsAllowed, chatStore))
 	chatHub.SetDisconnectHandler(s.chatDisconnected)
 	lobbyMgr.SetAvailability(s.guestsServed)

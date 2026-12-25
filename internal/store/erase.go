@@ -12,9 +12,8 @@ import (
 
 // Erasure (KyIdentity user.erased, multi mode): delete one person's data. Their messages in
 // rooms others still use become tombstones (no body, no name, no attachments; the row keeps
-// the thread's order). Owned rooms and DMs with no other member are deleted whole. Blobs go first
-// (ErasureBlobs), then the rows (EraseUser), so an interrupted run leaves rows naming every
-// blob still there, and a rerun finishes. Both are idempotent.
+// the thread's order). Owned rooms and DMs with no other member are deleted whole. The work itself
+// is in erase_batches.go.
 
 // goneErasureRooms selects DMs and owned rooms with no remaining member. Disabled members
 // still own their content; only a missing or erased account stops counting as a member.
@@ -133,158 +132,6 @@ func (c *chatStore) erasureActors(ctx context.Context, db interface {
 		ids = append(ids, id)
 	}
 	return ids, rows.Err()
-}
-
-// EraseUser deletes the user's rows in tenantID, keeps the subject mapping so a repeat finds
-// them again, starts durable completion tracking, and returns the blobs of the
-// attachment rows it deleted (an upload that committed after ErasureBlobs), for the caller to
-// delete too. It is idempotent and needs no account row.
-func (c *chatStore) EraseUser(ctx context.Context, tenantID string, user *User) ([]BlobRef, error) {
-	userID := user.ID
-	tx, err := c.store.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	if err := c.lockAttachmentQuotaTx(ctx, tx, tenantID); err != nil {
-		return nil, err
-	}
-	// A purged org kept nothing to erase; recreating its erasure state would outlive the purge.
-	if purged, err := c.tenantPurgedTx(ctx, tx, tenantID); err != nil || purged {
-		return nil, err
-	}
-	if err := rememberSubject(ctx, c.store, tx, &User{ID: userID, OrgID: tenantID, SSOProvider: user.SSOProvider, SSOSubject: user.SSOSubject}); err != nil {
-		return nil, err
-	}
-	if _, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO user_erasure_state (user_id, tenant_id) VALUES (?, ?) ON CONFLICT (user_id) DO NOTHING`), userID, tenantID); err != nil {
-		return nil, err
-	}
-	if err := c.rememberErasureActors(ctx, tx, tenantID, userID); err != nil {
-		return nil, err
-	}
-	if err := c.handoverErasureRooms(ctx, tx, tenantID, userID); err != nil {
-		return nil, err
-	}
-	actors, err := c.erasureActors(ctx, tx, tenantID, userID)
-	if err != nil {
-		return nil, err
-	}
-	var late []BlobRef
-	for _, actorID := range actors {
-		refs, err := c.eraseActorTx(ctx, tx, tenantID, actorID, userID)
-		if err != nil {
-			return nil, err
-		}
-		late = append(late, refs...)
-	}
-	if _, err := tx.ExecContext(ctx, c.store.rebind(`DELETE FROM agents WHERE owner_user_id = ? AND user_id IN (SELECT user_id FROM user_erasure_actors WHERE owner_user_id = ? AND tenant_id = ?)`), userID, userID, tenantID); err != nil {
-		return nil, err
-	}
-	return late, tx.Commit()
-}
-
-func (c *chatStore) eraseActorTx(ctx context.Context, tx *sql.Tx, tenantID, userID, ownerID string) ([]BlobRef, error) {
-	if err := queueCallSeatsTx(ctx, c.store, tx, `call_seats.tenant_id=? AND call_seats.user_id=?`, tenantID, userID); err != nil {
-		return nil, err
-	}
-	// Rooms the actor was handed a token for stay queued for retirement; the record naming them
-	// goes now, so the queued room keeps its server.
-	if _, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id,sfu_server)
- SELECT tenant_id,livekit_room,'','',MAX(sfu_server) FROM call_issued_rooms WHERE tenant_id=? AND user_id=? GROUP BY tenant_id,livekit_room
- ON CONFLICT (tenant_id,livekit_room,peer_id) DO UPDATE SET sfu_server=excluded.sfu_server WHERE pending_call_evictions.sfu_server=''`), tenantID, userID); err != nil {
-		return nil, err
-	}
-	if _, err := tx.ExecContext(ctx, c.store.rebind(`DELETE FROM call_issued_rooms WHERE tenant_id=? AND user_id=?`), tenantID, userID); err != nil {
-		return nil, err
-	}
-	var late []BlobRef
-	uploaders := map[BlobRef]string{}
-	// Retained files survive the ordinary delete and have no live attachment row.
-	// Keep them retryable even if an earlier discovery ran before that deletion.
-	rows, err := tx.QueryContext(ctx, c.store.rebind(`SELECT tenant_id,blob_key FROM retained_attachment_versions WHERE tenant_id=? AND uploader_id=?`), tenantID, userID)
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		var ref BlobRef
-		if err := rows.Scan(&ref.TenantID, &ref.Key); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		late = append(late, ref)
-		uploaders[ref] = userID
-	}
-	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return nil, err
-	}
-	for _, q := range []struct {
-		sql  string
-		args []any
-	}{
-		{`DELETE FROM attachments WHERE room_id IN (` + goneErasureRooms + `) RETURNING id, tenant_id, blob_key, uploader_id`, []any{userID, tenantID, ownerID}},
-		{`DELETE FROM attachments WHERE tenant_id = ? AND (uploader_id = ? OR message_id IN (SELECT id FROM messages WHERE tenant_id = ? AND sender_id = ?)) RETURNING id, tenant_id, blob_key, uploader_id`, []any{tenantID, userID, tenantID, userID}},
-	} {
-		rows, err := tx.QueryContext(ctx, c.store.rebind(q.sql), q.args...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var r BlobRef
-			var uploader string
-			if err := rows.Scan(&r.ID, &r.TenantID, &r.Key, &uploader); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			late = append(late, r)
-			uploaders[BlobRef{TenantID: r.TenantID, Key: r.Key}] = uploader
-		}
-		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-			return nil, err
-		}
-	}
-	// Blobs of rows deleted here are queued in the same transaction, so a failed delete after
-	// commit is retried (PendingBlobDeletes) instead of lost with its row.
-	// Each keeps its uploader (another person's file in a room this erasure removes included),
-	// so that person's erasure waits for it too.
-	for _, r := range late {
-		if _, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO pending_blob_deletes (tenant_id, blob_key, user_id, uploader_id) VALUES (?, ?, ?, ?) ON CONFLICT (tenant_id, blob_key) DO UPDATE SET uploader_id = excluded.uploader_id WHERE pending_blob_deletes.uploader_id = ''`), r.TenantID, r.Key, ownerID, uploaders[BlobRef{TenantID: r.TenantID, Key: r.Key}]); err != nil {
-			return nil, err
-		}
-	}
-	// Revoke any expiry tombstone, then drop the person's ids from the tombstones (the token
-	// hash alone still answers session_revoked).
-	if err := upgradeExpiredTombstonesTx(ctx, c.store, tx, userID, "", time.Now().UTC()); err != nil {
-		return nil, err
-	}
-	now := time.Now().UnixMilli()
-	steps := []struct {
-		q    string
-		args []any
-	}{
-		// DMs and owned rooms nobody else uses: everything left in them goes.
-		{`DELETE FROM message_reactions WHERE message_id IN (SELECT id FROM messages WHERE room_id IN (` + goneErasureRooms + `))`, []any{userID, tenantID, ownerID}},
-		{`DELETE FROM messages WHERE room_id IN (` + goneErasureRooms + `)`, []any{userID, tenantID, ownerID}},
-		{`DELETE FROM rooms WHERE id IN (` + goneErasureRooms + `)`, []any{userID, tenantID, ownerID}},
-		// Elsewhere: tombstones, and nothing of theirs reacted.
-		{`UPDATE messages SET body = '', original_body = '', sender_name = '', deleted_at = COALESCE(deleted_at, ?) WHERE tenant_id = ? AND sender_id = ?`, []any{now, tenantID, userID}},
-		{`DELETE FROM message_reactions WHERE user_id = ?`, []any{userID}},
-		{`UPDATE rooms SET membership_gen = membership_gen + 1 WHERE tenant_id = ? AND id IN (SELECT room_id FROM room_members WHERE tenant_id = ? AND user_id = ?)`, []any{tenantID, tenantID, userID}},
-		{`DELETE FROM room_members WHERE tenant_id = ? AND user_id = ?`, []any{tenantID, userID}},
-		{`DELETE FROM attachment_upload_reservations WHERE tenant_id = ? AND uploader_id = ?`, []any{tenantID, userID}},
-		{`DELETE FROM device_pairings WHERE user_id = ?`, []any{userID}},
-		{`UPDATE session_revocations SET user_id = '', sso_sid = '' WHERE user_id = ?`, []any{userID}},
-		// Rings naming them go without ends (their grants were dropped before erasure).
-		{`DELETE FROM push_wakes WHERE ring_id IN (SELECT id FROM call_rings WHERE caller_user_id = ? OR target_user_id = ?)`, []any{userID, userID}},
-		{`DELETE FROM call_rings WHERE caller_user_id = ? OR target_user_id = ?`, []any{userID, userID}},
-		// The account; sessions, MFA challenges, presence and push subscriptions cascade.
-		{`DELETE FROM users WHERE id = ? AND (org_id = ? OR (sso_provider = 'bot' AND org_id = ''))`, []any{userID, tenantID}},
-	}
-	for _, s := range steps {
-		if _, err := tx.ExecContext(ctx, c.store.rebind(s.q), s.args...); err != nil {
-			return nil, err
-		}
-	}
-	return late, nil
 }
 
 // blobDeleteClaimed marks a queued delete of no person's (an upload intent, a staged removal) that
@@ -506,6 +353,7 @@ func (c *chatStore) ClearPendingBlobDeletes(ctx context.Context, refs []BlobRef)
 	// unknown (uploader_id empty: written before migration 83 or by an older replica).
 	rows, err := tx.QueryContext(ctx, c.store.rebind(`UPDATE user_erasure_state SET completed_at = ? WHERE completed_at IS NULL
  AND NOT EXISTS (SELECT 1 FROM tenants t WHERE t.id = user_erasure_state.tenant_id AND t.status = 'deleted')
+ AND NOT EXISTS (SELECT 1 FROM user_erasure_rooms w WHERE w.owner_user_id = user_erasure_state.user_id)
  AND NOT EXISTS (SELECT 1 FROM pending_blob_deletes u WHERE u.tenant_id = user_erasure_state.tenant_id AND u.uploader_id = '')
  AND NOT EXISTS (SELECT 1 FROM pending_blob_deletes p WHERE p.tenant_id = user_erasure_state.tenant_id AND (p.user_id = user_erasure_state.user_id OR p.uploader_id = user_erasure_state.user_id OR p.uploader_id IN (SELECT a.user_id FROM user_erasure_actors a WHERE a.tenant_id = p.tenant_id AND a.owner_user_id = user_erasure_state.user_id)))
  AND NOT EXISTS (SELECT 1 FROM pending_call_evictions p WHERE p.tenant_id=user_erasure_state.tenant_id AND (p.user_id=user_erasure_state.user_id OR p.user_id IN(SELECT a.user_id FROM user_erasure_actors a WHERE a.tenant_id=p.tenant_id AND a.owner_user_id=user_erasure_state.user_id))) AND NOT EXISTS (SELECT 1 FROM retained_attachment_versions v WHERE v.tenant_id=user_erasure_state.tenant_id AND (v.uploader_id=user_erasure_state.user_id OR v.uploader_id IN (SELECT a.user_id FROM user_erasure_actors a WHERE a.tenant_id=v.tenant_id AND a.owner_user_id=user_erasure_state.user_id))) RETURNING user_id`), time.Now().UnixMilli())

@@ -651,12 +651,12 @@ func (s *Server) relocateFlatBlobs(ctx context.Context) error {
 
 // eraseUser deletes one person's data for user.erased. First the account stops serving and
 // loses every grant, and its sockets, calls and bots are disconnected, so nothing admitted later
-// can recreate access. Then store.EraseUser deletes the rows and, in the same transaction, queues
-// every blob they named (and every retained copy) for this erasure. It does no storage work: the
+// can recreate access. Then store.BeginErasure deletes the person's few rows and hides the many
+// (messages, reactions, files) that finishErasure and ContinueErasures delete in batches, each
+// queueing the blobs it named in its transaction. It does no storage work: the
 // attachment sweep erases the queued blobs, each within its own deadline, so a slow object never
-// holds up the erased-subject feed or the org refresh that follow. The call reports the erasure
-// accepted. It is recorded complete (`sso.user_erased`) only when every object it waits for is
-// confirmed absent: its own queued deletes, every queued, staged or still-uploading blob of the
+// holds up the erased-subject feed or the org refresh that follow. The erasure is recorded complete (`sso.user_erased`) only when every object it waits for is
+// confirmed absent and no row is left: its own queued deletes, every queued, staged or still-uploading blob of the
 // person or their bots (another person's erasure included), no queued delete of unknown uploader
 // in the org, and, in a deleted org, the org's whole prefix (MarkTenantPurged).
 func (s *Server) eraseUser(ctx context.Context, user *store.User, revoke func(context.Context, string) error) error {
@@ -669,19 +669,16 @@ func (s *Server) eraseUser(ctx context.Context, user *store.User, revoke func(co
 	if err := revoke(ctx, user.ID); err != nil {
 		return err
 	}
-	if _, err := s.store.Chat().EraseUser(ctx, user.OrgID, user); err != nil {
+	if _, err := s.store.Chat().BeginErasure(ctx, user.OrgID, user); err != nil {
 		return err
 	}
 	if err := revoke(ctx, user.ID); err != nil {
 		return err
 	}
 	if s.calls != nil {
-		if err := s.calls.DrainCleanup(ctx, user.OrgID, user.ID); err != nil {
-			return err
-		}
+		return s.calls.DrainCleanup(ctx, user.OrgID, user.ID)
 	}
-	// Records the erasure complete at once when nothing was left to wait for.
-	return s.store.Chat().ClearPendingBlobDeletes(ctx, nil)
+	return nil
 }
 
 // blobEraseTimeout bounds one queued blob's erase (or, under lifecycle erasure, its listing and

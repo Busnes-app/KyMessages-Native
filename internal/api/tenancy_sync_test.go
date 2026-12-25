@@ -444,7 +444,7 @@ func TestTenancySyncErasedList(t *testing.T) {
 	e.kyid.OnUserErased(func(ctx context.Context, u *store.User) error {
 		_, err := e.st.Chat().EraseUser(ctx, u.OrgID, u)
 		return err
-	})
+	}, nil)
 	org := syncOrgID(0)
 	u, _ := createOrgUser(t, e.st, "usr_erlist", "erlist", "user", org)
 	e.dir.list(listedOrg{ID: org, Status: "active", Enabled: true, Revision: 1})
@@ -467,7 +467,7 @@ func TestTenancySyncErasedList(t *testing.T) {
 	restored.kyid.OnUserErased(func(ctx context.Context, u *store.User) error {
 		_, err := restored.st.Chat().EraseUser(ctx, u.OrgID, u)
 		return err
-	})
+	}, nil)
 	createOrgUser(t, restored.st, "usr_erlist", "erlist", "user", org)
 	restored.dir.list(listedOrg{ID: org, Status: "active", Enabled: true, Revision: 1})
 	restored.dir.mu.Lock()
@@ -1108,7 +1108,7 @@ func TestTenancySyncReadsEveryPage(t *testing.T) {
 	e.kyid.OnUserErased(func(ctx context.Context, u *store.User) error {
 		_, err := e.st.Chat().EraseUser(ctx, u.OrgID, u)
 		return err
-	})
+	}, nil)
 	org := syncOrgID(0)
 	last, _ := createOrgUser(t, e.st, "usr_last", "lastpage", "user", org)
 	var subjects []erasedSubject
@@ -1362,7 +1362,7 @@ func TestTenancyRestoreFailsClosedOfflineAndRecovers(t *testing.T) {
 	e.kyid.OnUserErased(func(ctx context.Context, u *store.User) error {
 		_, err := e.st.Chat().EraseUser(ctx, u.OrgID, u)
 		return err
-	})
+	}, nil)
 	orgKeep := syncOrgID(0)
 	orgDeleted := syncOrgID(1)
 	orgOmitted := syncOrgID(2)

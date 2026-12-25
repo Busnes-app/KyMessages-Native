@@ -403,6 +403,9 @@ func (c *chatStore) EndCallSession(ctx context.Context, tenantID, callID string,
 // Native Meetings & External Guest Links
 // ---------------------------------------------------------------------
 
+// errMeetingGone is not ErrNotFound: asked again, both writers below make a new meeting.
+var errMeetingGone = errors.New("meeting deleted meanwhile")
+
 func (c *chatStore) UpsertMeeting(ctx context.Context, p UpsertMeetingParams) (*UpsertMeetingResult, error) {
 	tenantID := normalizeTenant(p.TenantID)
 	now := nowMilli()
@@ -472,18 +475,21 @@ func (c *chatStore) UpsertMeeting(ctx context.Context, p UpsertMeetingParams) (*
 			v := closedAt.Int64
 			existing.ClosedAt = &v
 		}
-		// Reopen/update title on active meeting.
-		if _, err := tx.ExecContext(ctx, c.store.rebind(`
-			UPDATE meetings SET organizer_sub = ?, title = ?, closed_at = NULL, updated_at = ?
-			WHERE tenant_id = ? AND id = ?`),
-			p.OrganizerSub, p.Title, now, tenantID, p.ID,
-		); err != nil {
-			return nil, err
-		}
+		// Reopen/update title on active meeting. The room first, as an erasure locks them; one that
+		// deleted the meeting since the read above ends this request, and a repeat makes a new one.
 		if _, err := tx.ExecContext(ctx, c.store.rebind(`
 			UPDATE rooms SET name = ?, closed_at = NULL WHERE tenant_id = ? AND id = ?`),
 			p.Title, tenantID, existing.RoomID,
 		); err != nil {
+			return nil, err
+		}
+		if err := oneRow(tx.ExecContext(ctx, c.store.rebind(`
+			UPDATE meetings SET organizer_sub = ?, title = ?, closed_at = NULL, updated_at = ?
+			WHERE tenant_id = ? AND id = ?`),
+			p.OrganizerSub, p.Title, now, tenantID, p.ID,
+		)); errors.Is(err, ErrNotFound) {
+			return nil, errMeetingGone
+		} else if err != nil {
 			return nil, err
 		}
 		existing.OrganizerSub = p.OrganizerSub
@@ -894,6 +900,16 @@ func (c *chatStore) EnsureChannelMeetingGuest(ctx context.Context, p ChannelMeet
 	case boundSource.String != sourceID:
 		return nil, ErrNotFound
 	default:
+		// The room before anything of the meeting, as an erasure locks them: one that committed
+		// meanwhile took the meeting with it.
+		if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE rooms SET id = id WHERE tenant_id = ? AND id = ?`), tenantID, m.RoomID); err != nil {
+			return nil, err
+		}
+		if err := tx.QueryRowContext(ctx, c.store.rebind(`SELECT closed_at FROM meetings WHERE tenant_id = ? AND id = ?`), tenantID, p.MeetingID).Scan(&closedAt); errors.Is(err, sql.ErrNoRows) {
+			return nil, errMeetingGone
+		} else if err != nil {
+			return nil, err
+		}
 		if closedAt.Valid {
 			needResetWindow = true
 		} else {
@@ -908,10 +924,13 @@ func (c *chatStore) EnsureChannelMeetingGuest(ctx context.Context, p ChannelMeet
 	}
 
 	if needResetWindow {
-		if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE meetings SET closed_at = NULL, updated_at = ? WHERE tenant_id = ? AND id = ?`), now, tenantID, p.MeetingID); err != nil {
+		// In UpsertMeeting's order, and for its reason.
+		if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE rooms SET closed_at = NULL WHERE tenant_id = ? AND id = ?`), tenantID, m.RoomID); err != nil {
 			return nil, err
 		}
-		if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE rooms SET closed_at = NULL WHERE tenant_id = ? AND id = ?`), tenantID, m.RoomID); err != nil {
+		if err := oneRow(tx.ExecContext(ctx, c.store.rebind(`UPDATE meetings SET closed_at = NULL, updated_at = ? WHERE tenant_id = ? AND id = ?`), now, tenantID, p.MeetingID)); errors.Is(err, ErrNotFound) {
+			return nil, errMeetingGone
+		} else if err != nil {
 			return nil, err
 		}
 		m.ClosedAt = nil
@@ -1205,6 +1224,26 @@ func (c *chatStore) GetMeetingGuestByTokenHash(ctx context.Context, tokenHash st
 	return &g, &m, windows, nil
 }
 
+// endRoomCallsTx ends the calls of the rooms a fixed SQL list names, for good: every media room is
+// queued for retirement before its call and seats go, and the replica that holds a call loses it.
+func (c *chatStore) endRoomCallsTx(ctx context.Context, tx *sql.Tx, now int64, tenantID, rooms string, args ...any) error {
+	args = append([]any{tenantID}, args...)
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE call_room_owners SET expires_at=0,generation=generation+1 WHERE tenant_id=? AND room_id IN (`+rooms+`)`), args...); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id,sfu_server,sfu_generation)
+   SELECT tenant_id,livekit_room,'','',sfu_server,sfu_generation FROM call_sessions WHERE tenant_id=? AND room_id IN (`+rooms+`) AND ended_at IS NULL AND livekit_room IS NOT NULL AND livekit_room<>'' ON CONFLICT DO NOTHING`), args...); err != nil {
+		return err
+	}
+	if err := queueCallSeatsTx(ctx, c.store, tx, `call_seats.tenant_id=? AND call_seats.room_id IN (`+rooms+`)`, args...); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE call_sessions SET ended_at=COALESCE(ended_at,?) WHERE tenant_id=? AND room_id IN (`+rooms+`)`), append([]any{now}, args...)...); err != nil {
+		return err
+	}
+	return c.store.endCallRingsTx(ctx, tx, RingCancelled, `room_tenant_id = ? AND room_id IN (`+rooms+`)`, args...)
+}
+
 func (c *chatStore) CloseMeeting(ctx context.Context, tenantID, meetingID string) (*Meeting, error) {
 	tenantID = normalizeTenant(tenantID)
 	now := nowMilli()
@@ -1214,11 +1253,10 @@ func (c *chatStore) CloseMeeting(ctx context.Context, tenantID, meetingID string
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if tenantID != DefaultTenantID {
-		// Acquire SQLite's writer before the binding read; serialize repeat closures on PG.
-		if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE meetings SET updated_at=updated_at WHERE tenant_id=? AND id=?`), tenantID, meetingID); err != nil {
-			return nil, err
-		}
+	// The room before its meeting, as an erasure locks them, and as the first statement: it takes
+	// SQLite's writer before the read below and serializes repeat closures.
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE rooms SET id = id WHERE tenant_id = ? AND id = (SELECT room_id FROM meetings WHERE tenant_id = ? AND id = ?)`), tenantID, tenantID, meetingID); err != nil {
+		return nil, err
 	}
 
 	var m Meeting
@@ -1272,24 +1310,9 @@ func (c *chatStore) CloseMeeting(ctx context.Context, tenantID, meetingID string
 		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 			return nil, err
 		}
-		if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE call_room_owners SET expires_at=0,generation=generation+1 WHERE tenant_id=? AND room_id=?`), tenantID, m.RoomID); err != nil {
+		if err := c.endRoomCallsTx(ctx, tx, now, tenantID, `?`, m.RoomID); err != nil {
 			return nil, err
 		}
-		if _, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO pending_call_evictions(tenant_id,livekit_room,peer_id,user_id,sfu_server,sfu_generation)
-   SELECT tenant_id,livekit_room,'','',sfu_server,sfu_generation FROM call_sessions WHERE tenant_id=? AND room_id=? AND ended_at IS NULL AND livekit_room IS NOT NULL AND livekit_room<>'' ON CONFLICT DO NOTHING`), tenantID, m.RoomID); err != nil {
-			return nil, err
-		}
-		if err := queueCallSeatsTx(ctx, c.store, tx, `call_seats.tenant_id=? AND call_seats.room_id=?`, tenantID, m.RoomID); err != nil {
-			return nil, err
-		}
-
-		if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE call_sessions SET ended_at=COALESCE(ended_at,?) WHERE tenant_id=? AND room_id=?`), now, tenantID, m.RoomID); err != nil {
-			return nil, err
-		}
-		if err := c.store.endCallRingsTx(ctx, tx, RingCancelled, `room_tenant_id = ? AND room_id = ?`, tenantID, m.RoomID); err != nil {
-			return nil, err
-		}
-
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
