@@ -311,6 +311,85 @@ describe('after a lost connection', () => {
       await lose(() => undefined);
       await waitFor(() => expect(texts(page)).not.toContain('one'));
     });
+
+    it('shows in a first page that was read before the connection was there', async () => {
+      const m = store('rm_a', 'one');
+      store('rm_a', 'two');
+      let hello = () => undefined as void;
+      greeting = new Promise<void>((r) => { hello = r; });
+      const release = gate((url) => url.includes('/messages?'));
+      const page = await open();
+      m.deleted_at = 5;
+      hello();
+      await settle();
+      expect(checks()).toBe(0);
+      await release();
+      await waitFor(() => expect(texts(page)).toEqual(['two']));
+      expect(checks()).toBe(1);
+    });
+
+    it('shows in an older page that was read before the connection went', async () => {
+      for (let i = 1; i <= 60; i++) store('rm_a', `text ${i}`);
+      const page = await open();
+      const release = gate((url) => url.includes('before='));
+      fireEvent.click(page.in.getByRole('button', { name: /older/i }));
+      await settle();
+      await lose(() => { rooms.get('rm_a')!.messages[4].deleted_at = 5; });
+      await release();
+      await waitFor(() => expect(texts(page)).toContain('text 4'));
+      await waitFor(() => expect(texts(page)).not.toContain('text 5'));
+    });
+
+    it('is asked for again on the next visit when an edited message could not be read', async () => {
+      const other = store('rm_a', 'uno');
+      const m = store('rm_a', 'one');
+      const page = await open();
+      failing = (url) => url.endsWith(`/messages/${m.id}`);
+      await lose(() => { edit(m, 'one, edited'); edit(other, 'uno, edited'); });
+      await waitFor(() => expect(texts(page)).toEqual(['uno, edited', 'one']), { timeout: 8000 }); // the other one all the same
+      const tries = () => asked.filter((a) => a.endsWith(`/messages/${m.id}`)).length;
+      expect(tries()).toBeGreaterThanOrEqual(3);
+      failing = undefined;
+      await go(page, 'beta');
+      await go(page, 'alpha');
+      await waitFor(() => expect(texts(page)).toEqual(['uno, edited', 'one, edited (edited)']), { timeout: 8000 });
+    });
+
+    it('shows although the missed messages cannot be loaded', async () => {
+      const m = store('rm_a', 'one');
+      store('rm_a', 'two');
+      const page = await open();
+      failing = (url) => url.includes('after=');
+      await lose(() => { m.deleted_at = 5; });
+      expect(texts(page)).toEqual(['two']);
+    });
+
+    it('shows when the user is added to the room again', async () => {
+      const m = store('rm_b', 'uno');
+      const page = await open();
+      await go(page, 'beta');
+      await go(page, 'alpha');
+      await emit({ t: 'room.member', room: 'rm_b', d: { action: 'removed', user_id: 'u_alice', role: 'member' } });
+      edit(m, 'uno, edited');
+      await emit({ t: 'room.member', room: 'rm_b', d: { action: 'added', user_id: 'u_alice', role: 'member' } });
+      await settle();
+      await go(page, 'beta');
+      await waitFor(() => expect(texts(page)).toEqual(['uno, edited']));
+    });
+  });
+
+  it('moves the read mark of a loaded room when it is opened, without a scroll', async () => {
+    store('rm_a', 'a one');
+    store('rm_b', 'b one');
+    const page = await open();
+    await go(page, 'beta');
+    await go(page, 'alpha');
+    await live(store('rm_b', 'b two'));
+    await flush();
+    reads = [];
+    await go(page, 'beta');
+    await flush();
+    expect(reads).toContain('rm_b:2');
   });
 
   it('moves no read mark past what is still missing in the open room', async () => {
