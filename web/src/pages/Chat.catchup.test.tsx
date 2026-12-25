@@ -37,7 +37,7 @@ class FakeSocket {
   emit(v: unknown) { this.onmessage?.({ data: JSON.stringify(v) }); }
 }
 
-interface Stored { id: string; seq: number; room_id: string; sender_id: string; body: string }
+interface Stored { id: string; seq: number; room_id: string; sender_id: string; body: string; edited_at?: number; deleted_at?: number }
 interface Room { id: string; kind: string; name: string; read: number; messages: Stored[]; members: string[] }
 // The server: what it stores, what it was asked, and answers a test holds back.
 let rooms: Map<string, Room>;
@@ -45,6 +45,7 @@ let asked: string[];
 let reads: string[];
 let hold: ((url: string) => Promise<void> | undefined) | undefined;
 let failing: ((url: string) => boolean) | undefined;
+let outside: string | undefined; // a room the user is not in for now
 let lagging: number | undefined; // a first page knows nothing after this message
 
 const ROOMS = { rm_a: 'alpha', rm_b: 'beta' };
@@ -70,6 +71,13 @@ async function answer(url: string, init?: RequestInit): Promise<Response> {
   }
   if (url === '/api/v1/rooms') return json({ rooms: [...rooms.values()].map(summary) });
   if (url === '/api/v1/users') return json({ users: [{ id: 'u_bob', username: 'bob', display_name: 'Bob' }, { id: 'u_carol', username: 'carol', display_name: 'Carol' }] });
+  if (url === '/api/v1/messages/state') {
+    if (failing?.(url)) return json({ error: 'busy' }, 503);
+    const { ids } = JSON.parse(String(init?.body)) as { ids: string[] };
+    if (ids.length > 50) return json({ error: 'too many' }, 400);
+    const all = [...rooms.values()].flatMap((r) => r.messages);
+    return json({ messages: ids.flatMap((i) => all.filter((m) => m.id === i && m.room_id !== outside).map((m) => ({ id: i, room_id: m.room_id, deleted: !!m.deleted_at, edited_at: m.edited_at ?? 0 }))) });
+  }
   const [, id, rest = ''] = url.match(/^\/api\/v1\/rooms\/([^/?]+)(.*)$/) ?? [];
   const r = id ? rooms.get(id) : undefined;
   if (!r) return json({});
@@ -114,6 +122,7 @@ beforeEach(() => {
   reads = [];
   hold = undefined;
   failing = undefined;
+  outside = undefined;
   lagging = undefined;
   for (const [id, name] of Object.entries(ROOMS)) addRoom(id, name);
   deliverKey('s_bob');
@@ -244,6 +253,159 @@ describe('after a lost connection', () => {
     await go(page, 'alpha');
     await go(page, 'beta');
     expect(asked.filter((u) => u.includes('/messages'))).toEqual([]);
+  });
+
+  describe('what was edited or deleted meanwhile', () => {
+    const edit = (m: Stored, text: string) => {
+      m.body = fakeEnvelope({ room_id: m.room_id, type: 'text', body: text }, 's_bob');
+      m.edited_at = 1_800_000_000_000;
+    };
+    const checks = () => asked.filter((a) => a.endsWith('/messages/state')).length;
+
+    it('shows in the open room at once and in every other visited room when it is opened', async () => {
+      const [a1, a2, a3] = ['one', 'two', 'three'].map((x) => store('rm_a', x));
+      const [b1, b2] = ['uno', 'dos'].map((x) => store('rm_b', x));
+      const page = await open();
+      await go(page, 'beta');
+      await go(page, 'alpha');
+      const before = checks();
+      await lose(() => {
+        edit(a1, 'one, edited');
+        a2.deleted_at = 5;
+        edit(b1, 'uno, edited');
+        b2.deleted_at = 5;
+        store('rm_a', 'four');
+      });
+      await waitFor(() => expect(texts(page).filter((x) => !x?.includes('deleted'))).toEqual(['one, edited', 'three', 'four']));
+      expect(page.container.textContent).not.toContain('two');
+      expect(a3.edited_at).toBeUndefined();
+      expect(checks()).toBe(before + 1);
+      await go(page, 'beta');
+      await waitFor(() => expect(texts(page).filter((x) => !x?.includes('deleted'))).toEqual(['uno, edited']));
+      expect(checks()).toBe(before + 2);
+      await go(page, 'alpha'); // checked, and nothing was missed since
+      expect(checks()).toBe(before + 2);
+    });
+
+    it('asks for a long list in parts, and keeps a message the server says nothing about', async () => {
+      for (let i = 1; i <= 50; i++) store('rm_a', `text ${i}`);
+      const page = await open();
+      for (let i = 51; i <= 60; i++) await live(store('rm_a', `text ${i}`));
+      const lost = rooms.get('rm_a')!.messages[29];
+      const before = checks();
+      await lose(() => {
+        lost.id = 'other';
+        rooms.get('rm_a')!.messages[0].deleted_at = 5;
+      });
+      await waitFor(() => expect(checks()).toBe(before + 2));
+      await waitFor(() => expect(texts(page)).not.toContain('text 1'));
+      expect(texts(page)).toContain('text 30');
+      expect(texts(page)).toContain('text 60');
+    });
+
+    it('asks again with the next connection when it failed', async () => {
+      const m = store('rm_a', 'one');
+      const page = await open();
+      failing = (url) => url.endsWith('/messages/state');
+      await lose(() => { m.deleted_at = 5; });
+      expect(texts(page)).toContain('one');
+      failing = undefined;
+      await lose(() => undefined);
+      await waitFor(() => expect(texts(page)).not.toContain('one'));
+    });
+
+    it('shows in a first page that was read before the connection was there', async () => {
+      const m = store('rm_a', 'one');
+      store('rm_a', 'two');
+      let hello = () => undefined as void;
+      greeting = new Promise<void>((r) => { hello = r; });
+      const release = gate((url) => url.includes('/messages?'));
+      const page = await open();
+      m.deleted_at = 5;
+      hello();
+      await settle();
+      expect(checks()).toBe(0);
+      await release();
+      await waitFor(() => expect(texts(page)).toEqual(['two']));
+      expect(checks()).toBe(1);
+    });
+
+    it('shows in an older page that was read before the connection went', async () => {
+      for (let i = 1; i <= 60; i++) store('rm_a', `text ${i}`);
+      const page = await open();
+      const release = gate((url) => url.includes('before='));
+      fireEvent.click(page.in.getByRole('button', { name: /older/i }));
+      await settle();
+      await lose(() => { rooms.get('rm_a')!.messages[4].deleted_at = 5; });
+      await release();
+      await waitFor(() => expect(texts(page)).toContain('text 4'));
+      await waitFor(() => expect(texts(page)).not.toContain('text 5'));
+    });
+
+    it('is asked for again on the next visit when an edited message could not be read', async () => {
+      const other = store('rm_a', 'uno');
+      const m = store('rm_a', 'one');
+      const page = await open();
+      failing = (url) => url.endsWith(`/messages/${m.id}`);
+      await lose(() => { edit(m, 'one, edited'); edit(other, 'uno, edited'); });
+      await waitFor(() => expect(texts(page)).toEqual(['uno, edited', 'one']), { timeout: 8000 }); // the other one all the same
+      const tries = () => asked.filter((a) => a.endsWith(`/messages/${m.id}`)).length;
+      expect(tries()).toBeGreaterThanOrEqual(3);
+      failing = undefined;
+      await go(page, 'beta');
+      await go(page, 'alpha');
+      await waitFor(() => expect(texts(page)).toEqual(['uno, edited', 'one, edited (edited)']), { timeout: 8000 });
+    });
+
+    it('shows although the missed messages cannot be loaded', async () => {
+      const m = store('rm_a', 'one');
+      store('rm_a', 'two');
+      const page = await open();
+      failing = (url) => url.includes('after=');
+      await lose(() => { m.deleted_at = 5; });
+      expect(texts(page)).toEqual(['two']);
+    });
+
+    it('is asked for again when the server knew nothing of the room', async () => {
+      const m = store('rm_a', 'one');
+      store('rm_a', 'two');
+      const page = await open();
+      await lose(() => { outside = 'rm_a'; }); // and no word that the user was removed
+      const before = checks();
+      m.deleted_at = 5;
+      outside = undefined;
+      await go(page, 'beta');
+      await go(page, 'alpha');
+      await waitFor(() => expect(texts(page)).toEqual(['two']));
+      expect(checks()).toBe(before + 1);
+    });
+
+    it('shows when the user is added to the room again', async () => {
+      const m = store('rm_b', 'uno');
+      const page = await open();
+      await go(page, 'beta');
+      await go(page, 'alpha');
+      await emit({ t: 'room.member', room: 'rm_b', d: { action: 'removed', user_id: 'u_alice', role: 'member' } });
+      edit(m, 'uno, edited');
+      await emit({ t: 'room.member', room: 'rm_b', d: { action: 'added', user_id: 'u_alice', role: 'member' } });
+      await settle();
+      await go(page, 'beta');
+      await waitFor(() => expect(texts(page)).toEqual(['uno, edited']));
+    });
+  });
+
+  it('moves the read mark of a loaded room when it is opened, without a scroll', async () => {
+    store('rm_a', 'a one');
+    store('rm_b', 'b one');
+    const page = await open();
+    await go(page, 'beta');
+    await go(page, 'alpha');
+    await live(store('rm_b', 'b two'));
+    await flush();
+    reads = [];
+    await go(page, 'beta');
+    await flush();
+    expect(reads).toContain('rm_b:2');
   });
 
   it('moves no read mark past what is still missing in the open room', async () => {
