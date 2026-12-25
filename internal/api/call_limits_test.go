@@ -81,4 +81,14 @@ func TestHostedCallFull(t *testing.T) {
 	full("the guest, while the member may come back", guest("join", `{"direct_rules":1}`))
 	ok("the member leaves", member(bobTok, "leave", ``))
 	ok("the guest, after the member left", guest("join", `{"direct_rules":1}`))
+	ok("the guest leaves again", guest("leave", `{}`))
+	// The organization wants its guests on a call server and there is none.
+	if _, err := st.Chat().UpdateTenantMediaPolicy(context.Background(), replicaOrgA, store.P2PPolicyHybrid, 2, 4, true); err != nil {
+		t.Fatal(err)
+	}
+	const refused = `{"code":"sfu_unavailable","error":"Guests can't join this call right now. Please ask the person who invited you."}`
+	if w := guest("join", `{"direct_rules":1}`); w.Code != http.StatusServiceUnavailable || strings.TrimSpace(w.Body.String()) != refused {
+		t.Fatalf("the guest, without a call server = %d %s, want 503 %s", w.Code, w.Body, refused)
+	}
+	ok("a member, all the same", member(bobTok, "join", `{"direct_rules":1}`))
 }
