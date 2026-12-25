@@ -32,12 +32,12 @@ type unknownPerson struct {
 }
 
 // lookups answers the next blind look-ups of a person as if they had no account, and runs missed once
-// after a look-up that found none.
+// after a look-up that found none, found once after one that found them.
 type lookups struct {
 	store.Store
-	mu     sync.Mutex
-	blind  int
-	missed func()
+	mu            sync.Mutex
+	blind         int
+	missed, found func()
 }
 
 func (l *lookups) Users() store.UserStore { return lookupUsers{l.Store.Users(), l} }
@@ -54,13 +54,15 @@ func (u lookupUsers) GetUserBySSO(ctx context.Context, provider, subject string)
 		u.l.blind--
 		found, err = nil, store.ErrNotFound
 	}
-	var missed func()
+	var do func()
 	if errors.Is(err, store.ErrNotFound) {
-		missed, u.l.missed = u.l.missed, nil
+		do, u.l.missed = u.l.missed, nil
+	} else if err == nil {
+		do, u.l.found = u.l.found, nil
 	}
 	u.l.mu.Unlock()
-	if missed != nil {
-		missed()
+	if do != nil {
+		do()
 	}
 	return found, err
 }
@@ -70,6 +72,13 @@ func (l *lookups) afterMiss(do func()) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.missed = do
+}
+
+// afterFind runs do between a look-up that finds the account and what its caller does next.
+func (l *lookups) afterFind(do func()) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.found = do
 }
 
 func newUnknownPerson(t *testing.T, multi bool) *unknownPerson {

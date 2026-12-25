@@ -622,7 +622,7 @@ func directoryProfile(existing *store.User, in DirectoryUser, email, displayName
 	if status == store.UserPaused {
 		// The role waits for the update that lifts the pause, where a change revokes as usual: one
 		// that only comes and goes with the app must not.
-		updated.Role = existing.Role
+		updated.Role = ""
 	}
 	if in.UserName != "" {
 		return &updated

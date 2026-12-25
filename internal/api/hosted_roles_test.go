@@ -241,6 +241,58 @@ func TestHostedDirectoryLeavesTheRoleAlone(t *testing.T) {
 	}
 }
 
+// A sign-in that decides the role while an event about the person is under way keeps its word: the
+// event read the account before. That holds for an app turned off for a while too.
+func TestSignInDuringADirectoryEventDecidesTheRole(t *testing.T) {
+	t.Parallel()
+	admin := []any{"kymessage.admin"}
+	for _, c := range []struct {
+		name          string
+		before, roles []any
+		want          string
+		paused        bool
+	}{
+		{"taken, app off", admin, []any{}, "user", true},
+		{"given, app off", []any{}, admin, "admin", true},
+		{"taken, update", admin, []any{}, "user", false},
+		{"given, update", []any{}, admin, "admin", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			p := newUnknownPerson(t, true)
+			if code := p.deliver(t, "user.created", uuid.NewString(), 1); code != http.StatusOK {
+				t.Fatalf("creation = %d", code)
+			}
+			p.claims["roles"] = c.before
+			p.idp.signIn(p.first, p.claims)
+			var w *httptest.ResponseRecorder
+			p.eventLooks.afterFind(func() {
+				p.claims["roles"] = c.roles
+				w = p.idp.signIn(p.first, p.claims)
+			})
+			if c.paused {
+				p.body["active"], p.body["ky_reason"] = false, "org_not_active"
+			}
+			if code := p.deliver(t, "user.updated", uuid.NewString(), 2); code != http.StatusOK || w == nil {
+				t.Fatalf("the event = %d, sign-in %v", code, w)
+			}
+			if u := p.onlyAccount(t); u.Role != c.want {
+				t.Fatalf("after the event: %q, want %q", u.Role, c.want)
+			}
+			if c.paused {
+				p.body["active"] = true
+				delete(p.body, "ky_reason")
+				if code := p.deliver(t, "user.updated", uuid.NewString(), 3); code != http.StatusOK {
+					t.Fatalf("on again = %d", code)
+				}
+			}
+			if u := p.onlyAccount(t); u.Role != c.want || !p.signedIn(t, w) {
+				t.Fatalf("at the end: %+v, want %q and the sign-in kept", u, c.want)
+			}
+		})
+	}
+}
+
 // sessionAt is an app session signed in with an ID token issued at iat; err is CreateSession's.
 func (e *botsEnv) sessionAt(t *testing.T, sid string, iat int64) (tok string, err error) {
 	t.Helper()
