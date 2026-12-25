@@ -77,7 +77,24 @@ Owns user interface components, service worker caching, PWA installation manifes
   four times on other conflicts, and record only a list the server took. `delist` publishes even
   an unchanged list (`publishUnchanged`), so it is ordered after an enrollment holding the list. A rolled-back or
   forked own list or pin set (`Rollback`) is reported as `status().problem`, never signed over;
-  the gate offers a reset. `acceptIdentity(user, previous, fingerprint)` runs through `syncPins`'
+  the gate offers a reset. The exception is a restore of the server (`restored_at`, read by
+  `Identity.readMaster` with every read of the own identity; a time over a day ahead counts as none).
+  It is only the server's word, so it never makes a device take or sign an old
+  list: once per restore (`restored` on the mark, `pins:restored:*`) `editList` starts the list anew
+  with this device alone, at the higher epoch the server grants, and the merged pins are stored above
+  the device's own counter. A list is from before the restore when its epoch is not above
+  `restoredEpoch()` (the restore's time in seconds, where the server numbers on from) or is older than
+  seen. Which devices were removed since the backup is unknown, so no device lists another one again:
+  each adds itself when it is opened (`status()`). A restore is new when its time differs from the last one handled, not when it is later
+  (`newRestore`): the server's clock may have been set back. The device names the epoch it has seen
+  (`above`; `botEpochSeen` for a bot's list), since a backup restored twice does not know the first
+  repair's numbers, and takes another list at its own epoch for an older one, no fork. Everybody else
+  accepts the result as any newer list, with no limit on the epoch, which the owner's signature covers.
+  An edit that waits for another device is `Transient`, no verdict. `restored:resent` makes `status()`
+  send the device's signature and all checked room keys again, once, and read the key backup again;
+  `restored:note` keeps the note about it (`restoredAt` with a verified state) until `closeRestoredNote()`. `status()` also gives `restoredAt` with an
+  identity set aside since a restore, and the gate says that one made after the backup is gone.
+  `acceptIdentity(user, previous, fingerprint)` runs through `syncPins`'
   shared compare-and-swap, checking the pending change, the local pin and the shared pin (which
   must exist) on every attempt, adopts a shared pin that already is the new key as it is (and
   then refuses the click, keeping a newer pending candidate rebased onto it, when the prompt
@@ -96,7 +113,8 @@ Owns user interface components, service worker caching, PWA installation manifes
   uploads only on `commit` (a retry after a lost answer adopts its own stored identity). It refuses
   a first identity in a browser that holds or set aside one (only `reset` replaces it), and
   `signableCount` refuses to sign a version or epoch only the server names that lies more than
-  1,000,000 past what this device could check. Only
+  1,000,000 past what this device could check, or past the last restore in seconds, where the server
+  numbers lists on from. Only
   sessions from vouched senders (and own) queue (`bq:`) for the key backup, flushed as signed
   batches for the current backup generation (refetched after a `409`); entries the server
   refuses for its caps move to `bqf:`, retried on `status()` and shown as `backupFull` while any

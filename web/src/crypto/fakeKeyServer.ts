@@ -39,7 +39,36 @@ export class FakeKeyServer {
   readonly botEpochs = new Map<string, { owner_id: string; version: number; epoch: number }>();
   /** The backup's session cap, as the server's E2EEBackupMaxSessions. */
   backupCap = 2000;
+  /** When this server was last restored from a backup (Unix ms), 0 for never. */
+  restoredAt = 0;
   private nextMail = 1;
+
+  /** What a backup holds: everything but mail and the epochs granted so far. */
+  backup() {
+    const { devices, oneTimeKeys, fallbackKeys, masters, backups, botLists, botEpochs } = this;
+    return structuredClone({ devices, oneTimeKeys, fallbackKeys, masters, backups, botLists, botEpochs });
+  }
+
+  /** Puts a backup back and does what the server's restore step does (store.InvalidateRestoredGrants). */
+  restore(b: ReturnType<FakeKeyServer['backup']>, at = Date.now()): void {
+    const c = structuredClone(b);
+    for (const k of Object.keys(c) as (keyof typeof c)[]) {
+      const m = this[k] as Map<string, unknown>;
+      m.clear();
+      for (const [id, v] of c[k] as Map<string, unknown>) m.set(id, v);
+    }
+    this.mail.clear();
+    this.oneTimeKeys.clear();
+    this.fallbackKeys.clear();
+    this.restoredAt = at;
+    const epoch = Math.floor(at / 1000);
+    this.reservations.clear();
+    for (const [bot, owner_id] of this.botOwners) {
+      const m = this.masters.get(owner_id);
+      if (m) this.botEpochs.set(bot, { owner_id, version: m.version, epoch });
+    }
+    this.botLists.clear();
+  }
 
   /** A backup deletion from another of the user's devices: empties it and bumps its generation. */
   deleteBackup(userId: string): void {
@@ -136,7 +165,7 @@ export class FakeKeyServer {
       },
       getMaster: async () => {
         const m = this.masters.get(userId);
-        return { tenant_id: TENANT, master: m ? structuredClone(m) : null };
+        return { tenant_id: TENANT, restored_at: this.restoredAt, master: m ? structuredClone(m) : null };
       },
       putMaster: async (req) => {
         const cur = this.masters.get(userId);
@@ -152,21 +181,25 @@ export class FakeKeyServer {
         for (const d of this.devices.get(userId)?.values() ?? []) delete d.master_signature;
         return version;
       },
-      putPins: async (version, expected, sealed, signature) => {
+      putPins: async (version, expected, counter, sealed, signature) => {
         const m = this.masters.get(userId);
         if (!m || m.version !== version || m.pins.counter !== expected) throw new Conflict('409');
-        if (!pqc.verifyPinsWrite(m.master_key, TENANT, userId, version, expected + 1, sealed, signature)) throw new Error('The pin set is not signed by the current master key');
-        m.pins = { counter: expected + 1, sealed };
+        if (!pqc.verifyPinsWrite(m.master_key, TENANT, userId, version, counter, sealed, signature)) throw new Error('The pin set is not signed by the current master key');
+        if (counter <= expected || counter - expected > 1_000_000) throw new Error('400 Invalid pin set');
+        m.pins = { counter, sealed };
       },
-      reserveDeviceList: async (version, expected, digest, signature) => {
+      reserveDeviceList: async (version, expected, digest, signature, above = 0) => {
         const m = this.masters.get(userId);
         if (m && !pqc.verifyDeviceListReserve(m.master_key, TENANT, userId, version, expected, digest, signature)) throw new Error('The device list reservation is not signed by the current master key');
         if (!m || m.version !== version || (m.device_list?.epoch ?? 0) !== expected) throw new Conflict('409');
         const r = this.reservations.get(userId);
         const now = Date.now();
         if (r && r.epoch === expected && r.digest !== digest && r.until > now) throw new Conflict('409', r.until - now);
-        // As the server: the same digest keeps its epoch; another gets one above all granted.
-        const granted = r && r.granted > expected ? (r.digest === digest ? r.granted : r.granted + 1) : expected + 1;
+        // As the server: the same digest keeps its epoch; another gets one above all granted, above
+        // and the last restore's time in seconds.
+        const floor = Math.max(above, Math.floor(this.restoredAt / 1000));
+        const newest = Math.max(r?.granted ?? 0, expected, floor);
+        const granted = r && r.digest === digest && r.granted > expected && r.granted > floor ? r.granted : newest + 1;
         this.reservations.set(userId, { digest, epoch: expected, granted, until: now + this.reservationMs });
         return { epoch: granted, expires_in_ms: Math.max(this.reservationMs - 1000, 0) };
       },

@@ -73,6 +73,37 @@ describe('identity screens', () => {
     await waitFor(() => expect(prepare).toHaveBeenCalledWith(true, undefined));
   });
 
+  it('says that a restore of the server took an identity made after the backup', async () => {
+    const restoredAt = new Date(2026, 11, 24, 12).getTime();
+    const date = new Date(restoredAt).toLocaleDateString(undefined, { dateStyle: 'long' });
+    fake.setFakeIdentity({ state: 'none', quarantined: true, restoredAt });
+    const { unmount } = render(<Gate />);
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain(`restored from a backup on ${date}`);
+    expect(alert.textContent).toContain('no longer on the server');
+    expect(screen.getByRole('button', { name: 'Reset identity' })).toBeTruthy();
+    unmount();
+
+    fake.setFakeIdentity({ state: 'unverified', fingerprint: 'f'.repeat(64), quarantined: true, restoredAt });
+    render(<Gate />);
+    const status = await screen.findByRole('status');
+    expect(status.textContent).toContain(`restored from a backup on ${date}`);
+    expect(status.textContent).toContain('the identity you had before');
+    expect(screen.getByRole('button', { name: 'Verify this device' })).toBeTruthy();
+  });
+
+  it('says after a restore of the server to open Chat on the other devices, until the note is closed', async () => {
+    const restoredAt = new Date(2026, 11, 24, 12).getTime();
+    fake.setFakeIdentity({ state: 'verified', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false, restoredAt });
+    render(<Gate />);
+    const note = await screen.findByRole('status');
+    expect(note.textContent).toContain(`restored from a backup on ${new Date(restoredAt).toLocaleDateString(undefined, { dateStyle: 'long' })}`);
+    expect(note.textContent).toContain('open it there too');
+    expect(note.textContent).toContain('may stay unreadable there');
+    fireEvent.click(screen.getByRole('button', { name: 'OK' }));
+    await waitFor(() => expect(screen.queryByRole('status')).toBeNull());
+  });
+
   it('says when the server does not show this device as verified', async () => {
     fake.setFakeIdentity({ state: 'unlisted', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false });
     render(<Gate />);

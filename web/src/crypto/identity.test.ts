@@ -855,15 +855,15 @@ describe('Round 3: first sight is committed before any key leaves', () => {
     };
     const putPins = api.putPins;
     let raced = false;
-    api.putPins = async (version, expected, sealed, signature) => {
+    api.putPins = async (version, expected, counter, sealed, signature) => {
       if (!raced) {
         raced = true;
         const seed = masterSeed(server, 'u_alice', rk);
         const real = { u_bob: { fingerprint: pqc.fingerprint(server.masters.get('u_bob')!.master_key), n: 1, accepted: false } };
         const s = pqc.pinsSeal(seed, TENANT, 'u_alice', expected + 1, b64(JSON.stringify(real)));
-        await putPins(version, expected, s, pqc.signPinsWrite(seed, TENANT, 'u_alice', version, expected + 1, s));
+        await putPins(version, expected, expected + 1, s, pqc.signPinsWrite(seed, TENANT, 'u_alice', version, expected + 1, s));
       }
-      return putPins(version, expected, sealed, signature);
+      return putPins(version, expected, counter, sealed, signature);
     };
     const laptop = await open(server, 'u_alice', 'alice_laptop', api);
     await laptop.restoreIdentity(rk);
@@ -1345,7 +1345,7 @@ describe('Round 5: accepting needs the shared pin', () => {
     const m = server.masters.get('u_alice')!;
     const next = m.pins.counter + 1;
     const sealed = pqc.pinsSeal(seed, TENANT, 'u_alice', next, b64('{}'));
-    await server.as('u_alice').putPins(m.version, m.pins.counter, sealed, pqc.signPinsWrite(seed, TENANT, 'u_alice', m.version, next, sealed));
+    await server.as('u_alice').putPins(m.version, m.pins.counter, next, sealed, pqc.signPinsWrite(seed, TENANT, 'u_alice', m.version, next, sealed));
     await expect(alice.acceptIdentity('u_bob', c.previous, c.fingerprint)).rejects.toThrow(/changed again/);
     expect(await alice.identityChanges()).toEqual([c]);
     // That attempt wrote the baseline back; accepting again now lands.

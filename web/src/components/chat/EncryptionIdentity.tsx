@@ -6,7 +6,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import { ShieldAlert, ShieldCheck } from 'lucide-react';
 import {
-  acceptIdentity, encryptionRetry, identityChanges, identityStatus, joinVerification, offerVerification, onBackupStateChanged, onEncryptionPending, onIdentityChanged,
+  acceptIdentity, closeRestoredNote, encryptionRetry, identityChanges, identityStatus, joinVerification, offerVerification, onBackupStateChanged, onEncryptionPending, onIdentityChanged,
   createKeyringIdentity, ownDeviceVerified, prepareIdentity, restoreIdentity, restoreKeyringIdentity, retryEncryptionNow, StaleStatus,
 } from '../../chat/e2ee';
 
@@ -396,7 +396,9 @@ const LOCK_ACTION: Record<string, string> = {
  * server's word is all there is for it: a browser that held an identity (known) makes no other,
  * and one that never did asks once. onNew makes the first identity.
  */
-function NoIdentity({ known, onNew, refresh }: { known: boolean; onNew: () => void; refresh: () => void }) {
+const day = (ms: number) => new Date(ms).toLocaleDateString(undefined, { dateStyle: 'long' });
+
+function NoIdentity({ known, restoredAt, onNew, refresh }: { known: boolean; restoredAt?: number; onNew: () => void; refresh: () => void }) {
   const [usedBefore, setUsedBefore] = useState(false);
   const [reset, setReset] = useState(false);
   if (!known && !usedBefore) {
@@ -417,7 +419,9 @@ function NoIdentity({ known, onNew, refresh }: { known: boolean; onNew: () => vo
       <div className="chat-banner chat-banner-error" role="alert">
         <ShieldAlert size={16} aria-hidden="true" />
         <span>
-          {known
+          {known && restoredAt
+            ? `The server was restored from a backup on ${day(restoredAt)}. Encryption that you set up after that backup was made is no longer on the server. Reset your identity to start a new one: messages on this device stay readable, and everyone you share rooms with will see that your identity changed.`
+            : known
             ? 'The server no longer lists the encryption keys this browser has for your account. Nothing was changed here. Try again later, or ask your administrator.'
             : `Nothing was changed. ${names.chat} couldn't find the key for your earlier messages. Open ${names.chat} in another browser or on a phone where it still works, then try again here. If it doesn't work anywhere, ask your administrator or support.`}
         </span>
@@ -493,7 +497,7 @@ function KeyringGate({ keyring, gate, refresh }: { keyring: Exclude<KeyringStatu
   }, [needs, attempt, refresh]);
 
   if (keyring.kind === 'locked') return <KeyringLocked code={keyring.code} />;
-  if (ask && (none.quarantined || !failure)) return <NoIdentity known={none.quarantined} onNew={() => setIsNew(true)} refresh={refresh} />;
+  if (ask && (none.quarantined || !failure)) return <NoIdentity known={none.quarantined} restoredAt={none.restoredAt} onNew={() => setIsNew(true)} refresh={refresh} />;
   if (failure) {
     return (
       <>
@@ -557,6 +561,17 @@ function RecoveryKeyGate({ gate, refresh }: { gate: GateState; refresh: () => vo
             <button type="button" className="btn-secondary" onClick={() => setOpen(true)}>Reset identity</button>
           </div>
         )}
+        {gate.restoredAt && (
+          <div className="chat-banner chat-banner-info" role="status">
+            <ShieldAlert size={16} aria-hidden="true" />
+            <span>
+              The server was restored from a backup on {day(gate.restoredAt)}, so messages from the time just before that may be missing.
+              If you use {names.chat} on other devices, open it there too: until you do, they get no new messages, and some of the
+              messages sent meanwhile may stay unreadable there.
+            </span>
+            <button type="button" className="btn-secondary" onClick={() => void closeRestoredNote().then(refresh, refresh)}>OK</button>
+          </div>
+        )}
         {gate.backupFull && (
           <div className="chat-banner chat-banner-info" role="status">
             <ShieldAlert size={16} aria-hidden="true" />
@@ -582,7 +597,7 @@ function RecoveryKeyGate({ gate, refresh }: { gate: GateState; refresh: () => vo
   if (gate.state === 'none') {
     return (
       <>
-        <NoIdentity known={gate.quarantined} onNew={() => setOpen(true)} refresh={refresh} />
+        <NoIdentity known={gate.quarantined} restoredAt={gate.restoredAt} onNew={() => setOpen(true)} refresh={refresh} />
         {open && <SetUpEncryption onClose={close} onDone={done} />}
       </>
     );
@@ -593,6 +608,7 @@ function RecoveryKeyGate({ gate, refresh }: { gate: GateState; refresh: () => vo
         <ShieldAlert size={16} aria-hidden="true" />
         <span>
           Verify this device to read messages sent to you. Until then nothing you send here can be read.
+          {gate.restoredAt && ` The server was restored from a backup on ${day(gate.restoredAt)} and shows the identity you had before your last reset. Verify with the recovery key of that identity, or reset it again.`}
           {gate.quarantined && ' This browser set aside the keys of an identity the server no longer lists; they are kept, not deleted.'}
         </span>
         <button type="button" className="btn-secondary" onClick={() => setOpen(true)}>Verify this device</button>

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -513,5 +514,138 @@ func TestRestoreInvalidatesTenancySyncAndPoolGrants(t *testing.T) {
 		SSOProvider: "kyidentity", SSOSubject: "sub-erased-before-backup", OrgID: customerOrg,
 	}); !errors.Is(err, store.ErrSubjectErased) {
 		t.Fatalf("CreateUser for erased subject after restore = %v, want ErrSubjectErased", err)
+	}
+}
+
+// After a restore the next device list of a person, and of a bot, gets a number above every one the
+// lost lists can have had. The person's list stays, for their devices to sign again; the bot's goes.
+func TestRestoreNumbersDeviceListsPastLostOnes(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := newTestStore(t)
+	k, now := st.E2EE(), time.Now()
+	const org = "00000000-0000-4000-8000-0000000000e7"
+	if _, err := st.Chat().EnsureTenant(ctx, org); err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range []*store.User{
+		{ID: "usr_rl", Username: "rl", Role: "user", Status: "active", SSOProvider: "kyidentity", SSOSubject: "sub-rl", OrgID: org},
+		{ID: "bot_rl_a", Username: "bot-rl-a", Role: "bot", Status: "active", SSOProvider: "bot", OrgID: org},
+		{ID: "bot_rl_b", Username: "bot-rl-b", Role: "bot", Status: "active", SSOProvider: "bot", OrgID: org},
+	} {
+		if err := st.Users().CreateUser(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := k.PutMasterKey(ctx, master("usr_rl", org, "1"), 0); err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range []string{"a", "b"} {
+		if err := st.Agents().CreateAgent(ctx, &store.Agent{ID: "agt_rl_" + b, UserID: "bot_rl_" + b, Username: "bot-rl-" + b, DisplayName: b,
+			OwnerUserID: "usr_rl", TokenHash: "h" + b, TokenState: store.AgentTokenActive, CreatedBy: "admin"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bot := func(id string, epoch int64) *store.E2EEBotDevices {
+		return &store.E2EEBotDevices{TenantID: org, BotUserID: id, OwnerUserID: "usr_rl", OwnerVersion: 1, Epoch: epoch, Devices: `[{"device_id":"DEV1"}]`, Signature: "sig"}
+	}
+	if err := k.PutBotDevices(ctx, bot("bot_rl_a", 1), 0, okProof); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := k.ReserveDeviceList(ctx, org, "usr_rl", 1, 0, 0, "d1", now, time.Minute, okProof); err != nil || r.Epoch != 1 {
+		t.Fatalf("first reservation = %+v, %v", r, err)
+	}
+	if err := k.PutDeviceList(ctx, org, "usr_rl", 1, 0, 1, `["D1"]`, "d1", "list-sig", at(now), okProof); err != nil {
+		t.Fatal(err)
+	}
+	// Held by a device when the backup was made.
+	if _, err := k.ReserveDeviceList(ctx, org, "usr_rl", 1, 1, 0, "held", now, time.Minute, okProof); err != nil {
+		t.Fatal(err)
+	}
+	if at, err := k.RestoredAt(ctx); err != nil || at != 0 {
+		t.Fatalf("restored at %d, %v; want never", at, err)
+	}
+
+	var before int64
+	for range 2 { // a second restore goes on above the first
+		if err := st.InvalidateRestoredGrants(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if at, err := k.RestoredAt(ctx); err != nil || at < now.UnixMilli() {
+			t.Fatalf("restored at %d, %v", at, err)
+		}
+		m, err := k.GetMasterKey(ctx, "usr_rl")
+		if err != nil || m.DeviceList != `["D1"]` {
+			t.Fatalf("the restored list = %+v, %v; want it kept", m, err)
+		}
+		r, err := k.ReserveDeviceList(ctx, org, "usr_rl", 1, m.DeviceListEpoch, 0, "d2"+strconv.FormatInt(before, 10), now, time.Minute, okProof)
+		restored, _ := k.RestoredAt(ctx)
+		if err != nil || r.Epoch <= restored/1000 || r.Epoch <= before {
+			t.Fatalf("next list = %+v, %v; want above %d and %d", r, err, restored/1000, before)
+		}
+		before = r.Epoch
+		bots, err := k.ListBotDevices(ctx, org, []string{"bot_rl_a", "bot_rl_b"})
+		if err != nil || len(bots) != 2 {
+			t.Fatalf("bot lists = %+v, %v; want one each", bots, err)
+		}
+		for _, b := range bots {
+			if b.Epoch < now.Unix() || b.Devices != "[]" || b.Signature != "" || b.OwnerUserID != "usr_rl" || b.OwnerVersion != 1 {
+				t.Errorf("bot list = %+v; want an empty one at a new number", b)
+			}
+			if err := k.PutBotDevices(ctx, bot(b.BotUserID, 1), 0, okProof); !errors.Is(err, store.ErrE2EEVersion) {
+				t.Errorf("a first list for %s = %v; want refused", b.BotUserID, err)
+			}
+		}
+	}
+	// The first list of an identity made after a restore lies above it too, also at a second one.
+	if err := st.Users().CreateUser(ctx, &store.User{ID: "usr_rl2", Username: "rl2", Role: "user", Status: "active", SSOProvider: "kyidentity", SSOSubject: "sub-rl2", OrgID: org}); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.PutMasterKey(ctx, master("usr_rl2", org, "2"), 0); err != nil {
+		t.Fatal(err)
+	}
+	restored, _ := k.RestoredAt(ctx)
+	if r, err := k.ReserveDeviceList(ctx, org, "usr_rl2", 1, 0, 0, "n1", now, time.Minute, okProof); err != nil || r.Epoch <= restored/1000 {
+		t.Fatalf("first list after a restore = %+v, %v; want above %d", r, err, restored/1000)
+	}
+	// Two devices sign a new list at the same moment, through whichever server: one gets the number,
+	// the other hears that the list is held, and gets a higher one when the first never signs.
+	grants := make([]store.E2EEReservation, 2)
+	errs := make([]error, 2)
+	var wg sync.WaitGroup
+	late := now.Add(2 * time.Minute)
+	for i := range grants {
+		wg.Go(func() {
+			grants[i], errs[i] = k.ReserveDeviceList(ctx, org, "usr_rl", 1, 1, 0, "device-"+strconv.Itoa(i), late, time.Minute, okProof)
+		})
+	}
+	wg.Wait()
+	won := 0
+	if errs[0] != nil {
+		won = 1
+	}
+	if errs[won] != nil || grants[won].Epoch <= before || !errors.Is(errs[1-won], store.ErrE2EEVersion) || grants[1-won].Epoch != 0 {
+		t.Fatalf("two devices at once = %+v, %v; want one grant", grants, errs)
+	}
+	if r, err := k.ReserveDeviceList(ctx, org, "usr_rl", 1, 1, 0, "device-"+strconv.Itoa(1-won), late.Add(2*time.Minute), time.Minute, okProof); err != nil || r.Epoch <= grants[won].Epoch {
+		t.Fatalf("after the first lapsed = %+v, %v; want above %d", r, err, grants[won].Epoch)
+	}
+	// A device that has seen a higher number than this database knows gets the next after that one, and
+	// the same one again for the same list; numbers beyond 32 bits are kept.
+	const seen = int64(3_000_000_000)
+	at4 := late.Add(4 * time.Minute)
+	for range 2 {
+		if r, err := k.ReserveDeviceList(ctx, org, "usr_rl", 1, 1, seen, "above", at4, time.Minute, okProof); err != nil || r.Epoch != seen+1 {
+			t.Fatalf("above %d = %+v, %v", seen, r, err)
+		}
+	}
+	if err := k.PutDeviceList(ctx, org, "usr_rl", 1, 1, seen+1, `["D1","D2"]`, "above", "list-sig", at(at4), okProof); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := k.GetMasterKey(ctx, "usr_rl"); err != nil || m.DeviceListEpoch != seen+1 {
+		t.Fatalf("stored list = %+v, %v", m, err)
+	}
+	if err := k.PutBotDevices(ctx, bot("bot_rl_b", before+10), 0, okProof); !errors.Is(err, store.ErrE2EEVersion) {
+		t.Fatalf("a list that ignores the number = %v", err)
 	}
 }

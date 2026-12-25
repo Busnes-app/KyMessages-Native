@@ -173,7 +173,7 @@ func TestE2EEMasterKeyIsValidatedAndVersioned(t *testing.T) {
 	}
 
 	rec := doBearerJSON(t, srv, http.MethodGet, "/api/v1/keys/master", tok, nil, nil)
-	if rec.Code != http.StatusOK || rec.Body.String() != `{"master":null,"tenant_id":"`+orgA+`"}`+"\n" {
+	if rec.Code != http.StatusOK || rec.Body.String() != `{"master":null,"restored_at":0,"tenant_id":"`+orgA+`"}`+"\n" {
 		t.Fatalf("before setup = %d %s", rec.Code, rec.Body.String())
 	}
 
@@ -586,9 +586,88 @@ func TestE2EEPinSet(t *testing.T) {
 	if c := doBearerJSON(t, srv, http.MethodPut, "/api/v1/keys/pins", tok, body, nil).Code; c != http.StatusConflict {
 		t.Fatalf("stale counter = %d", c)
 	}
+	// A device that saw a higher counter before a restore stores its set above that one, signed there.
+	jump := func(signed, counter int64) map[string]any {
+		return map[string]any{"version": 1, "expected_counter": 1, "counter": counter, "sealed": b64.EncodeToString(sealed),
+			"signature": id.sign(t, e2eeid.DomainPinsWrite, e2eeid.PinsWriteMessage(orgA, alice.ID, 1, signed, sealed))}
+	}
+	for name, b := range map[string]map[string]any{"signed for another": jump(2, 9), "not above": jump(1, 1), "below": jump(-1, -1), "too far": jump(1_000_002, 1_000_002)} {
+		if c := doBearerJSON(t, srv, http.MethodPut, "/api/v1/keys/pins", tok, b, nil).Code; c != http.StatusBadRequest {
+			t.Errorf("a counter %s = %d", name, c)
+		}
+	}
+	if rec := doBearerJSON(t, srv, http.MethodPut, "/api/v1/keys/pins", tok, jump(9, 9), nil); rec.Code != http.StatusOK || rec.Body.String() != `{"counter":9}`+"\n" {
+		t.Fatalf("pins above = %d %s", rec.Code, rec.Body.String())
+	}
 	body["pins"] = "plaintext"
 	if c := doBearerJSON(t, srv, http.MethodPut, "/api/v1/keys/pins", tok, body, nil).Code; c != http.StatusBadRequest {
 		t.Fatalf("extra field = %d", c)
+	}
+}
+
+func TestE2EEMasterSaysWhenTheServerWasRestored(t *testing.T) {
+	t.Parallel()
+	srv, st, _ := newMultiTenantTestServer(t)
+	restoredAt := func(tok string, identity bool) int64 {
+		t.Helper()
+		rec := doBearerJSON(t, srv, http.MethodGet, "/api/v1/keys/master", tok, nil, nil)
+		var resp struct {
+			RestoredAt *int64          `json:"restored_at"`
+			Master     json.RawMessage `json:"master"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || rec.Code != http.StatusOK || resp.RestoredAt == nil || (string(resp.Master) != "null") != identity {
+			t.Fatalf("master = %d %s", rec.Code, rec.Body.String())
+		}
+		return *resp.RestoredAt
+	}
+	alice, tok := createOrgUser(t, st, "usr_e3w_alice", "e3walice", "user", orgA)
+	id := newIdentity(t, orgA, alice.ID)
+	if at := restoredAt(tok, false); at != 0 {
+		t.Fatalf("restored at %d before any restore", at)
+	}
+	if rec := doBearerJSON(t, srv, http.MethodPut, "/api/v1/keys/master", tok, id.put(t, 0), nil); rec.Code != http.StatusOK {
+		t.Fatal(rec.Body.String())
+	}
+	begun := time.Now().UnixMilli()
+	if err := st.InvalidateRestoredGrants(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Chat().SetTenantStatus(t.Context(), orgA, store.TenantStatusActive); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Sessions().CreateSession(t.Context(), &store.Session{UserID: alice.ID, TokenHash: crypto.SHA256Hex([]byte("tok_after")), CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}, ""); err != nil {
+		t.Fatal(err)
+	}
+	at := restoredAt("tok_after", true)
+	if again := restoredAt("tok_after", true); at < begun || again != at {
+		t.Fatalf("restored at %d, then %d; want one time from %d on", at, again, begun)
+	}
+	// The next list is numbered from that time, or above the number a device names; that one has a limit.
+	digest := e2eeid.DeviceListDigest([]string{"DEVICE_W_1"})
+	reserve := func(above int64) (int, int64) {
+		t.Helper()
+		rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/keys/devices/list/reserve", "tok_after", map[string]any{"version": 1, "expected_epoch": 0, "above": above, "digest": digest,
+			"signature": id.sign(t, e2eeid.DomainDeviceListReserve, e2eeid.DeviceListReserveMessage(orgA, alice.ID, 1, 0, digest))}, nil)
+		var resp struct {
+			Epoch int64 `json:"epoch"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+		return rec.Code, resp.Epoch
+	}
+	if c, epoch := reserve(0); c != http.StatusOK || epoch != at/1000+1 {
+		t.Fatalf("next list = %d, number %d; want the one after %d", c, epoch, at/1000)
+	}
+	if c, epoch := reserve(at/1000 + 500); c != http.StatusOK || epoch != at/1000+501 {
+		t.Fatalf("above %d = %d, number %d", at/1000+500, c, epoch)
+	}
+	for _, above := range []int64{-1, time.Now().Unix() + 1_000_100, 1 << 62} {
+		if c, _ := reserve(above); c != http.StatusBadRequest {
+			t.Errorf("above %d = %d, want refused", above, c)
+		}
+	}
+	_, bobTok := createOrgUser(t, st, "usr_e3w_bob", "e3wbob", "user", orgA)
+	if at := restoredAt(bobTok, false); at < begun {
+		t.Fatalf("restored at %d for somebody without an identity, want at least %d", at, begun)
 	}
 }
 

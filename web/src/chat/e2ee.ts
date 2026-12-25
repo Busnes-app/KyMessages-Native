@@ -227,20 +227,20 @@ const keyServer = (signal: AbortSignal): KeyServer => ({
   },
   async getMaster(screen) {
     const o = obj(await call('/api/v1/keys/master', 'GET', undefined, both(signal, screen)));
-    return { tenant_id: str(o.tenant_id, 128), master: o.master === null ? null : ownMaster(o.master) };
+    return { tenant_id: str(o.tenant_id, 128), restored_at: typeof o.restored_at === 'number' ? o.restored_at : 0, master: o.master === null ? null : ownMaster(o.master) };
   },
   async putMaster(req) {
     const o = obj(await call('/api/v1/keys/master', 'PUT', req, signal));
     return typeof o.version === 'number' ? o.version : 0;
   },
-  async putPins(version, expected, sealed, signature) {
-    await call('/api/v1/keys/pins', 'PUT', { version, expected_counter: expected, sealed, signature }, signal);
+  async putPins(version, expected, counter, sealed, signature) {
+    await call('/api/v1/keys/pins', 'PUT', { version, expected_counter: expected, ...(counter === expected + 1 ? {} : { counter }), sealed, signature }, signal);
   },
   async signDevice(deviceId, version, signature, xwingKey) {
     await call(`/api/v1/keys/devices/${encodeURIComponent(deviceId)}/signature`, 'POST', { version, signature, ...(xwingKey ? { xwing_key: xwingKey } : {}) }, signal);
   },
-  async reserveDeviceList(version, expectedEpoch, digest, signature) {
-    const o = obj(await call('/api/v1/keys/devices/list/reserve', 'POST', { version, expected_epoch: expectedEpoch, digest, signature }, signal));
+  async reserveDeviceList(version, expectedEpoch, digest, signature, above) {
+    const o = obj(await call('/api/v1/keys/devices/list/reserve', 'POST', { version, expected_epoch: expectedEpoch, digest, signature, ...(above ? { above } : {}) }, signal));
     if (typeof o.epoch !== 'number' || o.epoch <= expectedEpoch) throw new Error('Invalid device list reservation');
     return { epoch: o.epoch, expires_in_ms: typeof o.expires_in_ms === 'number' ? o.expires_in_ms : 0 };
   },
@@ -818,6 +818,12 @@ export async function acceptIdentity(userId: string, previous: string, fingerpri
 /** Checks a room's members' identities as it opens, so a change shows before anyone sends. */
 export function checkRoomIdentities(roomId: string): void {
   void withEngine((e) => e.checkRoom(roomId)).catch(() => undefined);
+}
+
+/** The user closed the note that the server was restored. */
+export async function closeRestoredNote(): Promise<void> {
+  const { e } = await identityEngine();
+  await e.closeRestoredNote();
 }
 
 /** The members of a room whose changed identity waits for this user's decision. */

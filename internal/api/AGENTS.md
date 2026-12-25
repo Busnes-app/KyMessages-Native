@@ -414,8 +414,8 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   spelling (no non-zero trailing bits, line breaks, padding or URL alphabet), else 400, so stored keys compare as their
   bytes (`TestE2EEKeyUploadAcceptsOnlyCanonicalKeys`, `TestE2EERoutesRefuseNonCanonicalBase64`, `TestE2EEBotListAndEnvelopeRefuseNonCanonicalBase64`).
 
-- E3 identity routes (`e2ee_identity_handlers.go`, spec §9.1): `GET/PUT /api/v1/keys/master`,
-  `PUT /api/v1/keys/pins`, `POST /api/v1/keys/devices/list/reserve`, `PUT /api/v1/keys/devices/list`, `POST /api/v1/keys/devices/{id}/signature` (optional `xwing_key`, E7: then the signature must be `kymessages.device.v3` over it; set once, so another key or a later v2 signature is `409`; `/keys/query` and mail `sender_keys` carry it with the cross-signature only), `GET/PUT/DELETE
+- E3 identity routes (`e2ee_identity_handlers.go`, spec §9.1): `GET/PUT /api/v1/keys/master` (`GET` with `restored_at`, the last restore in Unix ms or 0),
+  `PUT /api/v1/keys/pins` (`counter` optional: `expected_counter`+1, or up to `e2eeMaxCountStep` above it for a device that saw a higher one before a restore), `POST /api/v1/keys/devices/list/reserve` (`above` optional: the newest epoch the device has seen, for a list started anew after a restore), `PUT /api/v1/keys/devices/list`, `POST /api/v1/keys/devices/{id}/signature` (optional `xwing_key`, E7: then the signature must be `kymessages.device.v3` over it; set once, so another key or a later v2 signature is `409`; `/keys/query` and mail `sender_keys` carry it with the cross-signature only), `GET/PUT/DELETE
   /api/v1/keys/backup` and `/api/v1/keys/pairings[/{id}[/join|/sealed|/consume]]`. Starting a pairing and
   sealing into it take only a device on the signed device list (403; `TestE2EEPairingNeedsAListedDevice`). Every
   `PUT master` and `DELETE backup` needs a session younger than `stepUpWindow` (`e2eeFresh`);

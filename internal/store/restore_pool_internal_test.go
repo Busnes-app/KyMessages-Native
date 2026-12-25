@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"testing"
 	"time"
 )
@@ -49,5 +50,33 @@ func TestResumePoolReports(t *testing.T) {
 	var audits int
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM audit_records WHERE action = 'restore.storage_reports_resumed'`).Scan(&audits); err != nil || audits != 1 {
 		t.Errorf("audit rows: %d %v", audits, err)
+	}
+}
+
+// The time of a restore lies after everything the backup knows when the clock was set back a little,
+// and is the clock's when what the backup knows lies too far ahead for clients to believe it.
+func TestRestoreTimeWithTheClockSetBack(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		ahead time.Duration
+		after bool
+	}{{time.Hour, true}, {48 * time.Hour, false}} {
+		s := openRevokeTestStore(t)
+		now := time.Now().UnixMilli()
+		known := now + tc.ahead.Milliseconds()
+		value, err := json.Marshal([]lostPeriod{{From: 1, To: known}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.db.ExecContext(ctx, s.rebind(`INSERT INTO server_settings (key, value, updated_at) VALUES (?, ?, ?)`), lostPeriodsKey, string(value), time.Now().UTC()); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.InvalidateRestoredGrants(ctx); err != nil {
+			t.Fatal(err)
+		}
+		at, err := s.E2EE().RestoredAt(ctx)
+		if err != nil || tc.after && at != known+1 || !tc.after && (at < now-5000 || at > now+60_000) {
+			t.Errorf("known %v ahead: restored at %d, %v (now %d)", tc.ahead, at, err, now)
+		}
 	}
 }

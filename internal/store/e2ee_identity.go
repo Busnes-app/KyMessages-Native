@@ -210,10 +210,13 @@ func (s *e2eeStore) SignDevice(ctx context.Context, tenantID, userID, deviceID s
 	return tx.Commit()
 }
 
-func (s *e2eeStore) PutPins(ctx context.Context, tenantID, userID string, version, expected int64, pins string, proof Proof) error {
+func (s *e2eeStore) PutPins(ctx context.Context, tenantID, userID string, version, expected, counter int64, pins string, proof Proof) error {
+	if counter <= expected {
+		return ErrE2EEVersion
+	}
 	return s.fenced(ctx, tenantID, userID, version, proof, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, s.store.rebind(`UPDATE e2ee_master_keys SET pins = ?, pins_counter = ? WHERE user_id = ? AND tenant_id = ? AND version = ? AND pins_counter = ?`),
-			pins, expected+1, userID, tenantID, version, expected)
+			pins, counter, userID, tenantID, version, expected)
 		if err != nil {
 			return err
 		}
@@ -227,21 +230,29 @@ func (s *e2eeStore) PutPins(ctx context.Context, tenantID, userID string, versio
 // ReserveDeviceList is the device list's tentative state: one proposed successor at a time,
 // which only its proposer signs. A proposal that loses the reservation is never signed, so it
 // cannot later be shown as a signed successor.
-func (s *e2eeStore) ReserveDeviceList(ctx context.Context, tenantID, userID string, version, expected int64, digest string, now time.Time, ttl time.Duration, proof Proof) (E2EEReservation, error) {
+func (s *e2eeStore) ReserveDeviceList(ctx context.Context, tenantID, userID string, version, expected, above int64, digest string, now time.Time, ttl time.Duration, proof Proof) (E2EEReservation, error) {
 	until := now.Add(ttl).Unix()
 	var res E2EEReservation
 	refused := false
-	err := s.fenced(ctx, tenantID, userID, version, proof, func(tx *sql.Tx) error {
+	// Every list signed after a restore lies above the time of it in Unix seconds, and so above any
+	// epoch of a lost one: clients tell the lists from before it by that.
+	restored, err := s.RestoredAt(ctx)
+	if err != nil {
+		return res, err
+	}
+	above = max(above, restored/1000)
+	err = s.fenced(ctx, tenantID, userID, version, proof, func(tx *sql.Tx) error {
 		// Right-hand sides read the row as it was: the same digest keeps its epoch, another one
-		// gets the next above both the list and every epoch granted before.
+		// gets the next above the list, every epoch granted before and the one the caller names.
 		var epoch int64
 		err := tx.QueryRowContext(ctx, s.store.rebind(`UPDATE e2ee_master_keys SET
-				device_list_reserved_epoch = CASE WHEN device_list_reserved = ? AND device_list_reserved_epoch > device_list_epoch THEN device_list_reserved_epoch
+				device_list_reserved_epoch = CASE WHEN device_list_reserved = ? AND device_list_reserved_epoch > device_list_epoch AND device_list_reserved_epoch > ? THEN device_list_reserved_epoch
+					WHEN ? > device_list_reserved_epoch AND ? > device_list_epoch THEN ?
 					WHEN device_list_reserved_epoch > device_list_epoch THEN device_list_reserved_epoch + 1 ELSE device_list_epoch + 1 END,
 				device_list_reserved = ?, device_list_reserved_until = ?
 			WHERE user_id = ? AND tenant_id = ? AND version = ? AND device_list_epoch = ? AND (device_list_reserved = ? OR device_list_reserved_until <= ?)
 			RETURNING device_list_reserved_epoch`),
-			digest, digest, until, userID, tenantID, version, expected, digest, now.Unix()).Scan(&epoch)
+			digest, above, above, above, above+1, digest, until, userID, tenantID, version, expected, digest, now.Unix()).Scan(&epoch)
 		if err == nil {
 			res = E2EEReservation{Epoch: epoch, Until: time.Unix(until, 0)}
 			return nil

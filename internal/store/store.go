@@ -167,18 +167,23 @@ type E2EEStore interface {
 	// ("" for a v2 signature): once set it never changes and a v2 signature is refused
 	// (ErrE2EEKeyMismatch), so a device signed with its key is never signed without it again.
 	SignDevice(ctx context.Context, tenantID, userID, deviceID string, version int64, signature, xwingKey string, proof func(masterKey string, d *E2EEDevice) error) error
-	// PutPins stores the user's sealed pin set as counter expected+1 under master key version,
-	// once proof accepts the write against that version's master key (all in one transaction).
-	PutPins(ctx context.Context, tenantID, userID string, version, expected int64, pins string, proof Proof) error
+	// PutPins stores the user's sealed pin set as counter (above expected) under master key version,
+	// while the stored one is expected, once proof accepts the write against that version's master
+	// key (all in one transaction).
+	PutPins(ctx context.Context, tenantID, userID string, version, expected, counter int64, pins string, proof Proof) error
+	// RestoredAt is when this database was last restored from a backup, in Unix ms; 0 for never.
+	RestoredAt(ctx context.Context) (int64, error)
 	// ReserveDeviceList reserves the device list's next epoch under version, while it is at epoch
 	// expected, for the list whose digest is given, until now+ttl, and answers that epoch. The
 	// same digest keeps its epoch (an honest retry, also after a lapse); a different one gets an
-	// epoch above every one granted before, so two proposals are never signable at one epoch.
+	// epoch above every one granted before, so two proposals are never signable at one epoch. The
+	// epoch also lies above above, the newest the caller has seen (0 for none), which a restored
+	// database may not know, and above the time of the last restore in Unix seconds.
 	// proof checks the reservation's master-key signature against that version's master key,
 	// read and locked in the same transaction (its error is returned as is). ErrE2EEVersion
 	// unless the list is at expected and no other live reservation holds it; then Until is the
 	// holder's lapse (zero when the list moved on).
-	ReserveDeviceList(ctx context.Context, tenantID, userID string, version, expected int64, digest string, now time.Time, ttl time.Duration, proof Proof) (E2EEReservation, error)
+	ReserveDeviceList(ctx context.Context, tenantID, userID string, version, expected, above int64, digest string, now time.Time, ttl time.Duration, proof Proof) (E2EEReservation, error)
 	// PutDeviceList stores the master-signed device list at epoch under version, once proof
 	// accepts it against that version's master key and a reservation names its digest and epoch,
 	// live at now() read after the master row is locked, while the list is at expected (all in

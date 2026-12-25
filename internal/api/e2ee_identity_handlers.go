@@ -45,6 +45,9 @@ const (
 	e2eeIdentityBody          = 64 << 10
 	e2eeMaxPins               = 512 << 10
 	e2eeMaxTransfer           = 4 << 10
+	// The most a pin set's counter goes up in one write, and a device list's epoch lies above the
+	// newest known (or the time in seconds).
+	e2eeMaxCountStep = 1_000_000
 )
 
 var (
@@ -131,9 +134,12 @@ type (
 		} `json:"recovery"`
 	}
 	e2eePinsPut struct {
-		Version         int64  `json:"version"`
-		ExpectedCounter int64  `json:"expected_counter"`
-		Sealed          string `json:"sealed"`
+		Version         int64 `json:"version"`
+		ExpectedCounter int64 `json:"expected_counter"`
+		// The counter this set is stored and signed at; 0 is ExpectedCounter+1. A device that saw a
+		// higher one before the server was restored from a backup goes on above that.
+		Counter int64  `json:"counter"`
+		Sealed  string `json:"sealed"`
 		// The master key's kymessages.pins-write.v1 signature over this write.
 		Signature string `json:"signature"`
 	}
@@ -161,6 +167,9 @@ type (
 	e2eeDeviceListReserve struct {
 		Version       int64 `json:"version"`
 		ExpectedEpoch int64 `json:"expected_epoch"`
+		// The newest epoch the device has seen, when it puts its list back after a restore: the
+		// grant lies above it. Not signed: the device checks the epoch it gets.
+		Above int64 `json:"above"`
 		// e2eeid.DeviceListDigest of the proposed list.
 		Digest string `json:"digest"`
 		// The master key's kymessages.device-list-reserve.v1 signature over this reservation:
@@ -212,16 +221,23 @@ func masterJSON(m *store.E2EEMasterKey) e2eeMasterJSON {
 }
 
 // GET /api/v1/keys/master answers the caller's own identity, with the recovery-key wraps a
-// new device needs and the sealed pin set, or master null before the first device sets one.
+// new device needs and the sealed pin set, or master null before the first device sets one. With it,
+// restored_at: when the server was last restored from a backup (Unix ms, 0 for never). It says that
+// a list or pin set may be older than a device has seen, and vouches for neither.
 func (s *Server) handleE2EEGetMaster(w http.ResponseWriter, r *http.Request) {
 	user, tenantID, ok := s.e2eeCaller(w, r)
 	if !ok {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	restoredAt, err := s.store.E2EE().RestoredAt(r.Context())
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, "Failed to load the encryption identity")
+		return
+	}
 	m, err := s.store.E2EE().GetMasterKey(r.Context(), user.ID)
 	if errors.Is(err, store.ErrNotFound) || (err == nil && m.TenantID != tenantID) {
-		s.writeJSON(w, http.StatusOK, map[string]any{"tenant_id": tenantID, "master": nil})
+		s.writeJSON(w, http.StatusOK, map[string]any{"tenant_id": tenantID, "restored_at": restoredAt, "master": nil})
 		return
 	}
 	if err != nil {
@@ -229,7 +245,7 @@ func (s *Server) handleE2EEGetMaster(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	mj := masterJSON(m)
-	s.writeJSON(w, http.StatusOK, map[string]any{"tenant_id": tenantID, "master": map[string]any{
+	s.writeJSON(w, http.StatusOK, map[string]any{"tenant_id": tenantID, "restored_at": restoredAt, "master": map[string]any{
 		"version": m.Version, "master_key": m.MasterKey, "self_signature": m.SelfSignature, "device_list": mj.DeviceList,
 		"backup_key":        map[string]any{"public_key": m.BackupKey, "signature": m.BackupSignature},
 		"backup_generation": m.BackupGeneration,
@@ -301,7 +317,8 @@ func xwingKey(b []byte) error {
 	return err
 }
 
-// PUT /api/v1/keys/pins replaces the caller's sealed pin set, compare-and-swap on its counter.
+// PUT /api/v1/keys/pins replaces the caller's sealed pin set, compare-and-swap on its counter,
+// which goes up by one, or by more in a write that names its own counter.
 func (s *Server) handleE2EEPutPins(w http.ResponseWriter, r *http.Request) {
 	user, tenantID, ok := s.e2eeCaller(w, r)
 	if !ok {
@@ -312,13 +329,20 @@ func (s *Server) handleE2EEPutPins(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "Invalid pin set")
 		return
 	}
+	if req.Counter == 0 {
+		req.Counter = req.ExpectedCounter + 1
+	}
+	if req.Counter <= req.ExpectedCounter || req.Counter-req.ExpectedCounter > e2eeMaxCountStep {
+		s.writeError(w, http.StatusBadRequest, "Invalid pin set")
+		return
+	}
 	sealed, err := e2eeid.DecodeB64(req.Sealed)
 	if err != nil || len(sealed) < 29 || len(sealed) > e2eeMaxPins {
 		s.writeError(w, http.StatusBadRequest, "Invalid pin set")
 		return
 	}
-	proof := proofOf(e2eeid.DomainPinsWrite, e2eeid.PinsWriteMessage(tenantID, user.ID, req.Version, req.ExpectedCounter+1, sealed), req.Signature)
-	switch err := s.store.E2EE().PutPins(r.Context(), tenantID, user.ID, req.Version, req.ExpectedCounter, req.Sealed, proof); {
+	proof := proofOf(e2eeid.DomainPinsWrite, e2eeid.PinsWriteMessage(tenantID, user.ID, req.Version, req.Counter, sealed), req.Signature)
+	switch err := s.store.E2EE().PutPins(r.Context(), tenantID, user.ID, req.Version, req.ExpectedCounter, req.Counter, req.Sealed, proof); {
 	case errors.Is(err, errProof):
 		s.writeError(w, http.StatusBadRequest, "The pin set is not signed by the current master key")
 	case errors.Is(err, store.ErrE2EEVersion):
@@ -326,7 +350,7 @@ func (s *Server) handleE2EEPutPins(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		s.writeError(w, http.StatusInternalServerError, "Failed to store the pin set")
 	default:
-		s.writeJSON(w, http.StatusOK, map[string]int64{"counter": req.ExpectedCounter + 1})
+		s.writeJSON(w, http.StatusOK, map[string]int64{"counter": req.Counter})
 	}
 }
 
@@ -410,8 +434,13 @@ func (s *Server) handleE2EEReserveDeviceList(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	now := time.Now()
+	// Lists are numbered from the time of a restore in seconds.
+	if req.Above < 0 || req.Above > max(req.ExpectedEpoch, now.Unix())+e2eeMaxCountStep {
+		s.writeError(w, http.StatusBadRequest, "Invalid device list reservation")
+		return
+	}
 	proof := proofOf(e2eeid.DomainDeviceListReserve, e2eeid.DeviceListReserveMessage(tenantID, user.ID, req.Version, req.ExpectedEpoch, req.Digest), req.Signature)
-	switch res, err := s.store.E2EE().ReserveDeviceList(r.Context(), tenantID, user.ID, req.Version, req.ExpectedEpoch, req.Digest, now, E2EEDeviceListReservation, proof); {
+	switch res, err := s.store.E2EE().ReserveDeviceList(r.Context(), tenantID, user.ID, req.Version, req.ExpectedEpoch, req.Above, req.Digest, now, E2EEDeviceListReservation, proof); {
 	case errors.Is(err, errProof):
 		s.writeError(w, http.StatusBadRequest, "The device list reservation is not signed by the current master key")
 	case errors.Is(err, store.ErrE2EEVersion):

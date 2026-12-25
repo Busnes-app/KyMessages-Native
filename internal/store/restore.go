@@ -69,6 +69,8 @@ func (s *SQLStore) InvalidateRestoredGrants(ctx context.Context) error {
 		// revive it either. Devices upload new keys when the upload response shows none.
 		`UPDATE e2ee_one_time_keys SET claimed = 1`,
 		`DELETE FROM e2ee_to_device`,
+		// A device list reserved before the restore is not taken any more: it would lie below it.
+		`UPDATE e2ee_master_keys SET device_list_reserved = '', device_list_reserved_until = 0 WHERE device_list_reserved <> ''`,
 		// A QR pairing is a short-lived grant; master keys, cross-signatures and the key backup stay.
 		`DELETE FROM e2ee_pairings`,
 		// The erased list is applied again and looks for itself whether anything is left. Rows of
@@ -121,7 +123,11 @@ func (s *SQLStore) InvalidateRestoredGrants(ctx context.Context) error {
 	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE meeting_guests SET revoked_at = ? WHERE revoked_at IS NULL`), now.UnixMilli()); err != nil {
 		return err
 	}
-	if err := s.numberPastLostMessages(ctx, tx); err != nil {
+	at, err := s.numberPastLostMessages(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if err := s.emptyBotDeviceLists(ctx, tx, at/1000); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, s.rebind(`INSERT INTO audit_records (action, details, created_at) VALUES (?, ?, ?)`),
@@ -152,25 +158,35 @@ const lostPeriodMargin = time.Minute
 // numberPastLostMessages makes every room go on above any number the lost messages can have had, at
 // the time in Unix ms: an app that has seen one of those would otherwise take the next messages for
 // old ones and never ask for them. Everything restored counts as read. It also records the lost
-// period, for MessageStates.
-func (s *SQLStore) numberPastLostMessages(ctx context.Context, tx *sql.Tx) error {
+// period, for MessageStates and RestoredAt.
+// It answers the time of the restore: the database's clock, or if that was set back a little, just
+// after the newest time the backup holds.
+func (s *SQLStore) numberPastLostMessages(ctx context.Context, tx *sql.Tx) (int64, error) {
 	var at int64
 	if err := tx.QueryRowContext(ctx, `SELECT `+s.dbNowMillis()).Scan(&at); err != nil {
-		return err
+		return 0, err
 	}
 	var newest sql.NullInt64
 	if err := tx.QueryRowContext(ctx, `SELECT MAX((SELECT MAX(m.created_at) FROM messages m WHERE m.tenant_id = t.id)) FROM tenants t`).Scan(&newest); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE rooms SET last_seq = ? WHERE last_seq < ?`), at, at); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE room_members SET last_read_seq = (SELECT r.last_seq FROM rooms r WHERE r.id = room_members.room_id)`); err != nil {
-		return err
+		return 0, err
 	}
 	periods, err := s.lostPeriods(ctx, tx)
 	if err != nil {
-		return err
+		return 0, err
+	}
+	known := newest.Int64
+	if n := len(periods); n > 0 {
+		known = max(known, periods[n-1].To)
+	}
+	// Clients take no time more than a day ahead.
+	if known >= at && known-at < (23*time.Hour).Milliseconds() {
+		at = known + 1
+	}
+	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE rooms SET last_seq = ? WHERE last_seq < ?`), at, at); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE room_members SET last_read_seq = (SELECT r.last_seq FROM rooms r WHERE r.id = room_members.room_id)`); err != nil {
+		return 0, err
 	}
 	lost := lostPeriod{From: max(0, newest.Int64-lostPeriodMargin.Milliseconds()), To: at}
 	if n := len(periods); n > 0 && periods[n-1].From == lost.From {
@@ -178,11 +194,40 @@ func (s *SQLStore) numberPastLostMessages(ctx context.Context, tx *sql.Tx) error
 	}
 	value, err := json.Marshal(append(periods, lost))
 	if err != nil {
-		return err
+		return 0, err
 	}
 	_, err = tx.ExecContext(ctx, s.rebind(`INSERT INTO server_settings (key, value, updated_at) VALUES (?, ?, ?)
 		ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`), lostPeriodsKey, string(value), time.Now().UTC())
+	return at, err
+}
+
+// emptyBotDeviceLists takes every bot's device list away, as when its token is renewed, and lets the
+// next one lie above any epoch the lost lists can have had: the time in Unix seconds (nobody changes
+// a list once a second). The owners check the devices again. A person's list stays until one of their
+// devices signs a new one, which ReserveDeviceList numbers the same way.
+func (s *SQLStore) emptyBotDeviceLists(ctx context.Context, tx *sql.Tx, epoch int64) error {
+	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE e2ee_bot_devices SET epoch = CASE WHEN epoch < ? THEN ? ELSE epoch END, devices = '[]', signature = '', updated_at = ?`),
+		epoch, epoch, epoch); err != nil {
+		return err
+	}
+	// A bot without a list may have got its first one after the backup.
+	_, err := tx.ExecContext(ctx, s.rebind(`INSERT INTO e2ee_bot_devices (bot_user_id, tenant_id, owner_user_id, owner_version, epoch, devices, signature, updated_at)
+		SELECT a.user_id, m.tenant_id, a.owner_user_id, m.version, ?, '[]', '', ?
+		FROM agents a
+		JOIN users u ON u.id = a.owner_user_id
+		JOIN e2ee_master_keys m ON m.user_id = a.owner_user_id AND m.tenant_id = COALESCE(NULLIF(u.org_id, ''), ?)
+		WHERE 1 = 1
+		ON CONFLICT (bot_user_id) DO NOTHING`), epoch, epoch, DefaultTenantID)
 	return err
+}
+
+// RestoredAt is when this database was last restored from a backup, in Unix ms: 0 for never.
+func (e *e2eeStore) RestoredAt(ctx context.Context) (int64, error) {
+	periods, err := e.store.lostPeriods(ctx, e.store.db)
+	if err != nil || len(periods) == 0 {
+		return 0, err
+	}
+	return periods[len(periods)-1].To, nil
 }
 
 func (s *SQLStore) lostPeriods(ctx context.Context, db interface {

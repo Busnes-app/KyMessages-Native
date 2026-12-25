@@ -135,7 +135,12 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   raises `rooms.last_seq` to the database's time in ms (all members' `last_read_seq` with it): an app
   that saw a lost message would otherwise never ask for the next ones. So a room's numbers can jump
   (`isRestoreNumber` in the web app): never loop over them or take them for a count, and a new member's
-  cursor starts at `joinedReadSeq`, not at 0. The server setting `restore.lost_periods` keeps each restore's lost period;
+  cursor starts at `joinedReadSeq`, not at 0. It empties the bots' device lists, as
+  at a token renewal, at an epoch of the same time in seconds, and drops reservations; `ReserveDeviceList`
+  grants people's lists nothing at or below that time (`RestoredAt`), nor below `above`, the newest epoch the
+  device has seen. So a list is from before the restore exactly when its epoch is not above the time in
+  seconds, and clients never build on one. The time is the database's clock, or just after the newest
+  one the backup holds if that is less than 23 hours ahead (clients believe a day). `RestoredAt` is the newest restore's time. The server setting `restore.lost_periods` keeps each restore's lost period;
   `MessageStates` answers `Lost` for an ID made in one (UUIDv7) that is stored nowhere
   (`TestRestoreGoesOnPastLostMessages`, `TestErasureCrossesTheJumpOfARestore`).
 - Migrations 5–12 and 17–19 built the retired messaging stack; migration 21 drops its tables
@@ -198,7 +203,7 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   PostgreSQL schema test asserts the backup key columns collate `C`.
   Backup reads and deletes name the tenant too. `CreatePairing` checks the version and the
   initiator's cross-signature in its transaction. `ListMasterKeys` reads public columns only;
-  `PutPins` and `PutDeviceList` are compare-and-swap within the caller's org. Backup writes lock
+  `PutPins` (to the counter it is given, above the expected one) and `PutDeviceList` are compare-and-swap within the caller's org. Backup writes lock
   the master row on PostgreSQL. `ConsumePairing` is one `DELETE … RETURNING`.
   All four cascade from `users`; restore deletes pairings and keeps the rest.
 - PostgreSQL pools (`pgpool.go` `openPGPool`, primary and read replica): every dial is bounded

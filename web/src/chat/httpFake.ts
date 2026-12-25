@@ -60,10 +60,10 @@ function route(server: FakeKeyServer, api: ReturnType<FakeKeyServer['as']>, user
         case 'PUT /api/v1/keys/master':
           return json({ version: await api.putMaster(body) });
         case 'PUT /api/v1/keys/pins':
-          await api.putPins(body.version, body.expected_counter, body.sealed, body.signature);
-          return json({ counter: (body.expected_counter as number) + 1 });
+          await api.putPins(body.version, body.expected_counter, body.counter ?? body.expected_counter + 1, body.sealed, body.signature);
+          return json({ counter: body.counter ?? body.expected_counter + 1 });
         case 'POST /api/v1/keys/devices/list/reserve':
-          return json(await api.reserveDeviceList(body.version, body.expected_epoch, body.digest, body.signature));
+          return json(await api.reserveDeviceList(body.version, body.expected_epoch, body.digest, body.signature, body.above));
         case 'PUT /api/v1/keys/devices/list':
           await api.putDeviceList(body.version, body.expected_epoch, body.epoch, body.device_ids, body.signature);
           return json({ epoch: body.epoch });
