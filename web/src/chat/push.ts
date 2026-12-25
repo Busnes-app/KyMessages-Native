@@ -1,6 +1,8 @@
 import { deletePushSubscription, registerPushSubscription } from './client';
 import type { ChatPushConfig } from './types';
 
+const PREFS_CACHE = 'kym-prefs';
+
 export type PushState =
   | { kind: 'unsupported' }
   | { kind: 'unavailable' }
@@ -169,6 +171,21 @@ export async function unsubscribeBrowserPush(): Promise<void> {
   }
 }
 
+const FORGET_MS = 3_000;
+
+/** Everything about notifications that belongs to the person who leaves this browser. Best effort: the
+ * service worker and the push service may not answer, and others wait for this. */
+export async function forgetNotifications(): Promise<void> {
+  await Promise.race([
+    Promise.all([
+      closeShownNotifications(),
+      unsubscribeBrowserPush(),
+      typeof caches === 'undefined' ? undefined : caches.delete(PREFS_CACHE).catch(() => false),
+    ]),
+    new Promise((r) => setTimeout(r, FORGET_MS)),
+  ]);
+}
+
 export async function disableBrowserPush(): Promise<PushState> {
   if (!isBrowserPushSupported()) return { kind: 'unsupported' };
   try {
@@ -186,7 +203,6 @@ export async function disableBrowserPush(): Promise<PushState> {
 
 // D11: notifications show no room name unless the user chose that, on this browser. The choice
 // sits in the Cache API, which the service worker can read; sw.js uses the same names.
-const PREFS_CACHE = 'kym-prefs';
 const ROOM_TITLES = '/__prefs/notification-room-titles';
 
 export async function roomTitlesInNotifications(): Promise<boolean> {

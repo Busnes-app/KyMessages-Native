@@ -1,7 +1,7 @@
 import 'fake-indexeddb/auto';
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi, type MockInstance } from 'vitest';
-import { abandonDevice, acceptIdentity, changedMembers, checkRoomIdentities, encryptionReadyFor, encryptionRetry, identityStatus, KEY_SILENCE_MS, listUnsent, onIdentityChanged, StaleStatus, ownBots, ownDeviceVerified, prepareIdentity, restoreIdentity, forgetCryptoStore, keyGeneration, keysArrivedFor, NOT_YET, onRoomKeys, openMessage, receiveRoomKeys, replaceDevice, RETIRE_MS, retireDevice, retryable, retryEncryptionNow, saveUnsent, sealRoomMessage, startE2EE, UNAVAILABLE } from './e2ee';
+import { abandonDevice, acceptIdentity, changedMembers, checkRoomIdentities, closeDevice, encryptionReadyFor, encryptionRetry, identityStatus, KEY_SILENCE_MS, listUnsent, onIdentityChanged, StaleStatus, ownBots, ownDeviceVerified, prepareIdentity, restoreIdentity, forgetCryptoStore, keyGeneration, keysArrivedFor, NOT_YET, onRoomKeys, openMessage, receiveRoomKeys, replaceDevice, RETIRE_MS, retireDevice, retryable, retryEncryptionNow, saveUnsent, sealRoomMessage, startE2EE, UNAVAILABLE, SignedOut } from './e2ee';
 import { onReauthRequired } from '../api';
 import { CryptoEngine, EARLY, NotVerified, type Opened, type RoomInner, type SealedMessage } from '../crypto/engine';
 import { FakeKeyServer, TENANT } from '../crypto/fakeKeyServer';
@@ -78,6 +78,65 @@ describe('messages kept until the server confirms them', () => {
     await forgetCryptoStore();
     await startE2EE('u_alice');
     expect(await listUnsent()).toEqual([]);
+  });
+});
+
+it('goes on with the same device after a session that only ran out', async () => {
+  const server = new FakeKeyServer();
+  vi.stubGlobal('fetch', vi.fn(httpFake(server, 'u_alice')));
+  const { deviceId } = await startE2EE('u_alice');
+  closeDevice();
+  expect(encryptionReadyFor('u_alice')).toBe(false);
+  expect((await startE2EE('u_alice')).deviceId).toBe(deviceId);
+  expect(pendingRetirements()).toEqual([]);
+});
+
+describe('a tab that starts its device late', () => {
+  const stores = async () => (await indexedDB.databases()).map((d) => d.name);
+
+  it('makes none, and leaves no store, once the session has ended', async () => {
+    const server = new FakeKeyServer();
+    vi.stubGlobal('fetch', vi.fn(httpFake(server, 'u_alice', { fn: (_method, path) => (path === '/api/auth/me' ? json({ authenticated: false }) : undefined) })));
+    await expect(startE2EE('u_alice')).rejects.toThrow(SignedOut);
+    expect(await stores()).not.toContain('kymessages-crypto-u_alice');
+    expect(server.devices.get('u_alice')).toBeUndefined();
+    expect(encryptionRetry().pending).toBe(false);
+  });
+
+  it('leaves alone what the store already held', async () => {
+    const store = await openCryptoStore('u_alice');
+    await store.write([['kept', 1]]);
+    store.close();
+    vi.stubGlobal('fetch', vi.fn(httpFake(new FakeKeyServer(), 'u_alice', { fn: (_method, path) => (path === '/api/auth/me' ? json({ authenticated: false }) : undefined) })));
+    await expect(startE2EE('u_alice')).rejects.toThrow(SignedOut);
+    const after = await openCryptoStore('u_alice');
+    expect(await after.get('kept')).toBe(1);
+    expect(await after.get('device')).toBeUndefined();
+    after.close();
+  });
+
+  it('makes none while it cannot find out, and starts once it can', async () => {
+    const server = new FakeKeyServer();
+    let away = true;
+    vi.stubGlobal('fetch', vi.fn(httpFake(server, 'u_alice', { fn: (_method, path) => (path === '/api/auth/me' && away ? json({ error: 'Unavailable' }, 503) : undefined) })));
+    await expect(startE2EE('u_alice')).rejects.toThrow('Unavailable');
+    const store = await openCryptoStore('u_alice');
+    expect(await store.list('')).toEqual([]);
+    store.close();
+    expect(encryptionRetry().pending).toBe(true);
+    away = false;
+    await startE2EE('u_alice');
+    expect(server.devices.get('u_alice')?.size).toBe(1);
+  });
+
+  it('is not asked about a device this browser already has', async () => {
+    const server = new FakeKeyServer();
+    const asked = vi.fn();
+    vi.stubGlobal('fetch', vi.fn(httpFake(server, 'u_alice', { fn: (_method, path) => { if (path === '/api/auth/me') asked(); return undefined; } })));
+    const first = await CryptoEngine.open('u_alice', server.as('u_alice'), await openCryptoStore('u_alice'));
+    first.close();
+    expect((await startE2EE('u_alice')).deviceId).toBe(first.deviceId);
+    expect(asked).not.toHaveBeenCalled();
   });
 });
 
@@ -185,6 +244,7 @@ describe('the signed-in device', () => {
       }
       if (url.startsWith('/api/v1/to-device')) return json({ messages: [] });
       if (url === '/api/v1/keys/master') return json({ tenant_id: 'default', master: null });
+      if (url === '/api/auth/me') return json({ authenticated: true });
       return json({ error: `unexpected ${url}` }, 404);
     }));
     const old = await startE2EE('u_alice');
@@ -210,6 +270,7 @@ describe('the signed-in device', () => {
       }
       if (url.startsWith('/api/v1/to-device')) return json({ messages: [] });
       if (url === '/api/v1/keys/master') return json({ tenant_id: 'default', master: null });
+      if (url === '/api/auth/me') return json({ authenticated: true });
       return json({ error: `unexpected ${url}` }, 404);
     }));
     const bob = await startE2EE('u_bob'); // Bob used this shared browser
@@ -232,6 +293,7 @@ describe('the signed-in device', () => {
       }
       if (url.startsWith('/api/v1/to-device')) return json({ messages: [] });
       if (url === '/api/v1/keys/master') return json({ tenant_id: 'default', master: null });
+      if (url === '/api/auth/me') return json({ authenticated: true });
       return json({ error: `unexpected ${url}` }, 404);
     }));
     await startE2EE('u_alice');
@@ -301,12 +363,13 @@ describe('the signed-in device', () => {
         });
       }
       if (url.startsWith('/api/v1/to-device')) return Promise.resolve(json({ messages: [] }));
+      if (url === '/api/auth/me') return Promise.resolve(json({ authenticated: true }));
       return Promise.resolve(json({ error: `unexpected ${url}` }, 404));
     }));
     const stores = async () => (await indexedDB.databases()).map((d) => d.name).filter((n) => n?.startsWith('kymessages-crypto-'));
     const starting = startE2EE('u_alice').catch((e: unknown) => e);
     await vi.waitFor(async () => expect(await stores()).toEqual(['kymessages-crypto-u_alice']));
-    await vi.waitFor(() => expect(releaseUpload).not.toBe(undefined));
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith('/api/v1/keys/upload', expect.anything()));
     // The session is revoked while the upload is still pending.
     await abandonDevice();
     expect(await stores()).toEqual([]);
@@ -323,6 +386,7 @@ describe('the signed-in device', () => {
       const url = String(input);
       // The key upload never answers, as on a dead connection.
       if (url === '/api/v1/keys/upload') return new Promise<Response>(() => undefined);
+      if (url === '/api/auth/me') return Promise.resolve(json({ authenticated: true }));
       return Promise.resolve(json({ error: `unexpected ${url}` }, 404));
     }));
     void startE2EE('u_alice').catch(() => undefined);
@@ -408,6 +472,7 @@ describe('the signed-in device', () => {
       }
       if (url.startsWith('/api/v1/to-device')) return json({ messages: [] });
       if (url === '/api/v1/keys/master') return json({ tenant_id: 'default', master: null });
+      if (url === '/api/auth/me') return json({ authenticated: true });
       return json({ error: `unexpected ${url}` }, 404);
     }));
     await startE2EE('u_alice');
@@ -488,6 +553,7 @@ describe('the signed-in device', () => {
       }
       if (url.startsWith('/api/v1/to-device')) return json({ messages: [] });
       if (url === '/api/v1/keys/master') return json({ tenant_id: 'default', master: null });
+      if (url === '/api/auth/me') return json({ authenticated: true });
       return json({ error: `unexpected ${url}` }, 404);
     }));
     const old = await startE2EE('u_alice');
@@ -698,6 +764,7 @@ describe('retirement from the signed device list', () => {
       }
       if (url === '/api/v1/keys/master') return json({ tenant_id: 'default', master: listed ? master() : null });
       if (url.startsWith('/api/v1/to-device')) return json({ messages: [] });
+      if (url === '/api/auth/me') return json({ authenticated: true });
       return json({ error: `unexpected ${url}` }, 404);
     }));
     const e = await startE2EE('u_alice');
@@ -790,6 +857,7 @@ describe('retrying encryption work', () => {
       if (url === '/api/v1/keys/upload') return json({ one_time_key_count: 50 });
       if (url === '/api/v1/keys/master') return json({ tenant_id: 'default', master: null });
       if (url.startsWith('/api/v1/to-device')) return down ? json({ error: 'try later' }, 503) : json({ messages: [] });
+      if (url === '/api/auth/me') return json({ authenticated: true });
       return json({ error: `unexpected ${url}` }, 404);
     }));
     await startE2EE('u_alice');

@@ -235,3 +235,36 @@ test('new DM and search: arrows move through options from the box and Enter pick
   await expect(search).toHaveCount(0);
   await expect(page.getByRole('region', { name: 'Conversation' }).getByText(`${word} note`).first()).toBeVisible();
 });
+
+test('the call buttons do not move after a room opens', async ({ page, playwright, baseURL }) => {
+  const headers = await signIn(page, playwright, baseURL);
+  expect((await page.request.post('/api/v1/rooms', { headers, data: { kind: 'channel', name: `header ${test.info().project.name}` } })).ok()).toBe(true);
+  await page.goto('/');
+  await ensureEncryption(page);
+  // Held back, so that the page shows "Connecting" first: its label takes room from the name beside it.
+  let connect;
+  await page.routeWebSocket('**/api/v1/ws', async (ws) => {
+    await new Promise((resolve) => { connect = resolve; });
+    ws.connectToServer();
+  });
+  await page.addInitScript(() => {
+    window.callButtons = new Set();
+    const look = () => {
+      const at = ['Audio call', 'Video call'].map((label) => {
+        const r = document.querySelector(`button[aria-label="${label}"]`)?.getBoundingClientRect();
+        return r?.width ? `${Math.round(r.x)},${Math.round(r.y)}` : '';
+      });
+      if (at.every(Boolean)) window.callButtons.add(at.join(' '));
+      requestAnimationFrame(look);
+    };
+    look();
+  });
+  await page.reload(); // opens a room by itself
+  await expect(page.getByTitle('Connection: Connecting')).toBeVisible();
+  await ensureEncryption(page); // waits out the key routes' limit
+  await expect(page.getByRole('button', { name: 'Your bots' })).toBeVisible();
+  connect();
+  await expect(page.getByTitle('Connection: Live')).toBeVisible();
+  await page.waitForTimeout(300);
+  expect(await page.evaluate(() => [...window.callButtons])).toHaveLength(1);
+});

@@ -4,7 +4,7 @@ import { afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import { App } from './App';
 import { loadPQCFrom } from './pqc/index';
-import { clearKeyring } from './chat/keyring';
+import { closeKeyring, forgetKey } from './chat/keyring';
 
 vi.mock('./chat/e2ee', async () => ({
   ...await import('./chat/e2eeFake'),
@@ -14,7 +14,7 @@ vi.mock('./chat/e2ee', async () => ({
 beforeAll(async () => {
   await loadPQCFrom(readFileSync('src/pqc/pqc.wasm'));
 });
-afterEach(async () => { cleanup(); vi.unstubAllGlobals(); sessionStorage.clear(); await clearKeyring(); });
+afterEach(async () => { cleanup(); vi.unstubAllGlobals(); sessionStorage.clear(); closeKeyring(); await forgetKey(); });
 
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { 'Content-Type': 'application/json' } });
 const keyring = { issuer: 'https://id.example.test', client_id: 'chat-client', redirect_uri: 'https://chat.example.test/api/sso/kyidentity/callback' };

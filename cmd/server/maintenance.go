@@ -33,8 +33,8 @@ func leasedJobs(st store.Store) jobGate {
 	}
 }
 
-// maintenanceLoop deletes expired QR pairings, suite replay IDs and stale end-to-end encryption
-// mail once a minute. done closes between ticks,
+// maintenanceLoop deletes expired QR pairings, suite replay IDs, expired sessions and stale
+// end-to-end encryption mail once a minute. done closes between ticks,
 // so shutdown can wait for it before the store closes.
 // In multi mode (shared) it also prunes the shared limits, spent challenges and lobby sessions;
 // keepIdleGuests (nil: never) says when idle lobby sessions must stay. Audit rows go after
@@ -42,6 +42,7 @@ func leasedJobs(st store.Store) jobGate {
 func maintenanceLoop(ctx context.Context, st store.Store, gate jobGate, shared bool, auditDays int, keepIdleGuests func(context.Context) bool, done chan<- struct{}) {
 	defer close(done)
 	audit := auditSweep{days: auditDays}
+	var sessions sessionSweep
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for {
@@ -54,6 +55,7 @@ func maintenanceLoop(ctx context.Context, st store.Store, gate jobGate, shared b
 				sweepSuiteReplay(ctx, st)
 				sweepE2EEMailbox(ctx, st)
 				audit.run(ctx, st, time.Now())
+				sessions.run(ctx, st, time.Now())
 				if shared {
 					sweepShared(ctx, st, keepIdleGuests != nil && keepIdleGuests(ctx))
 				}
@@ -105,6 +107,28 @@ func (a *auditSweep) run(ctx context.Context, st store.Store, now time.Time) {
 	}
 	if n < store.AuditPruneBatch {
 		a.next = now.Add(time.Hour)
+	}
+}
+
+// sessionSweep takes expired sessions away, a batch per run, and once there are none also their old
+// records; the next run is due an hour later then.
+type sessionSweep struct{ next time.Time }
+
+func (s *sessionSweep) run(ctx context.Context, st store.Store, now time.Time) {
+	if now.Before(s.next) {
+		return
+	}
+	run, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	n, err := st.Sessions().CleanExpiredSessions(run)
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Printf("[JOBS] sweep of expired sessions failed: %v", err)
+		}
+		return
+	}
+	if n == 0 {
+		s.next = now.Add(time.Hour)
 	}
 }
 

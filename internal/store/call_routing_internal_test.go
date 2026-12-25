@@ -505,7 +505,7 @@ func TestCallSeatExpiredSessionAndDeadOwnerAreRetired(t *testing.T) {
 				if err := s.Chat().PutCallSeat(ctx, cs, CallSeat{UserID: u.ID, PeerID: "peer-" + u.ID, SessionHash: "call-session-" + u.ID}); !errors.Is(err, ErrNotFound) {
 					t.Fatalf("expired grant issued a seat: %v", err)
 				}
-				if err := s.Sessions().CleanExpiredSessions(ctx); err != nil {
+				if _, err := s.Sessions().CleanExpiredSessions(ctx); err != nil {
 					t.Fatal(err)
 				}
 			} else {

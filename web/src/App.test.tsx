@@ -4,7 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { App } from './App';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { retireDevice } from './chat/e2ee';
-import { browserPushEndpoint, unsubscribeBrowserPush } from './chat/push';
+import { browserPushEndpoint, forgetNotifications } from './chat/push';
 
 vi.mock('./chat/e2ee', async () => ({
   ...await import('./chat/e2eeFake'),
@@ -13,7 +13,7 @@ vi.mock('./chat/e2ee', async () => ({
 vi.mock('./chat/push', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./chat/push')>()),
   browserPushEndpoint: vi.fn(async () => 'https://push.example/ep'),
-  unsubscribeBrowserPush: vi.fn(async () => {}),
+  forgetNotifications: vi.fn(async () => {}),
 }));
 
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { 'Content-Type': 'application/json' } });
@@ -39,7 +39,7 @@ function stubServer(logout: () => Promise<Response>, me: unknown = { authenticat
   }));
 }
 
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.mocked(unsubscribeBrowserPush).mockClear(); });
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.mocked(forgetNotifications).mockClear(); });
 
 it('stays signed in and says so when the server refuses sign-out', async () => {
   stubServer(async () => json({ error: 'Invalid CSRF token' }, 403));
@@ -178,7 +178,7 @@ it('drops the push subscription with the session when signing out from Settings'
   expect(await screen.findByLabelText('Username')).toBeTruthy();
   expect(sent).toEqual({ push_endpoint: 'https://push.example/ep' });
   expect(browserPushEndpoint).toHaveBeenCalled();
-  expect(unsubscribeBrowserPush).toHaveBeenCalledTimes(1);
+  await waitFor(() => expect(forgetNotifications).toHaveBeenCalledTimes(1));
 });
 
 it('keeps push on when the server refuses sign-out', async () => {
@@ -186,7 +186,7 @@ it('keeps push on when the server refuses sign-out', async () => {
   render(<App />);
   fireEvent.click((await screen.findAllByRole('button', { name: 'Sign out' }))[0]);
   await screen.findByRole('alert');
-  expect(unsubscribeBrowserPush).not.toHaveBeenCalled();
+  expect(forgetNotifications).not.toHaveBeenCalled();
 });
 
 it('opens Chat on the room a notification click names, from another page', async () => {

@@ -60,6 +60,10 @@ func TestForcedPasswordReplacement(t *testing.T) {
 	if w := call("GET", "/api/auth/me", "", true, true); !strings.Contains(w.Body.String(), `"must_change_password":true`) {
 		t.Fatal(w.Body)
 	}
+	// Before the new password: the page deletes what an ended session left as soon as it opens.
+	if with, without := call("POST", "/api/auth/data-deleted", "", true, true), call("POST", "/api/auth/data-deleted", "", true, false); with.Code != 204 || without.Code != 403 {
+		t.Fatalf("data-deleted = %d, without the CSRF token %d", with.Code, without.Code)
+	}
 	body := func(old, new string) string {
 		b, _ := json.Marshal(map[string]string{"current_password": old, "new_password": new})
 		return string(b)

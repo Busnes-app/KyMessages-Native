@@ -77,6 +77,33 @@ test('sign-out deletes the encryption store while another tab holds it open', as
   await other.close();
 });
 
+test('a tab that finishes loading after a sign-out makes no new store and shows the sign-in', async ({ page, context }) => {
+  await signInAndOpenChat(page, context);
+  // Tab B hears neither the WebSocket nor the other tab, and its chat data arrives after the sign-out.
+  const other = await context.newPage();
+  await other.routeWebSocket(/\/api\/v1\/ws/, () => {});
+  await other.addInitScript(() => { delete window.BroadcastChannel; });
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  const asked = new Promise((resolve) => {
+    void other.route('**/api/v1/bootstrap', async (route) => {
+      const response = await route.fetch();
+      resolve();
+      await held;
+      await route.fulfill({ response });
+    });
+  });
+  await other.goto('/');
+  await asked;
+
+  await signOut(page);
+  await expect.poll(() => stores(page)).toEqual([]);
+  release();
+  await expect(other.locator('#login-username')).toBeVisible();
+  expect(await stores(page)).toEqual([]);
+  await other.close();
+});
+
 test('sign-out reports a store it cannot delete, which goes once the holder lets go', async ({ page, context }) => {
   const name = await signInAndOpenChat(page, context);
   // A connection that never closes on versionchange, as an old tab's would. It is held in this
@@ -91,4 +118,36 @@ test('sign-out reports a store it cannot delete, which goes once the holder lets
   expect(await stores(page)).toHaveLength(1);
   await page.evaluate(() => window.held.close());
   await expect.poll(() => stores(page)).toEqual([]);
+});
+
+// Opens Chat again in the same browser, after `between`, and returns the page once it shows the sign-in.
+async function reopen(page, context, between) {
+  await page.close();
+  await between();
+  const again = await context.newPage();
+  await again.goto('/');
+  await expect(again.locator('#login-username')).toBeVisible();
+  return again;
+}
+
+test('a session that something ended takes the stores with it when Chat opens again', async ({ page, context, playwright, baseURL }) => {
+  await signInAndOpenChat(page, context);
+  const storageState = await context.storageState();
+  const again = await reopen(page, context, async () => {
+    const elsewhere = await playwright.request.newContext({ baseURL, storageState });
+    const csrf = storageState.cookies.find((c) => c.name === 'ky_csrf').value;
+    expect((await elsewhere.post('/api/auth/logout', { headers: { 'X-CSRF-Token': csrf }, data: {} })).ok()).toBe(true);
+    await elsewhere.dispose();
+  });
+  await expect.poll(() => stores(again)).toEqual([]);
+});
+
+test('the stores stay for the next sign-in when nobody knows how the session ended', async ({ page, context }) => {
+  const name = await signInAndOpenChat(page, context);
+  const again = await reopen(page, context, () => context.clearCookies());
+  await again.waitForTimeout(1000);
+  expect(await stores(again)).toEqual([name]);
+  expect(await signInAndOpenChat(again, context)).toBe(name);
+  await signOut(again);
+  await expect.poll(() => stores(again)).toEqual([]);
 });

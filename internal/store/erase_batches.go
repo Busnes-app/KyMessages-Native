@@ -132,7 +132,7 @@ func (c *chatStore) eraseActorTx(ctx context.Context, tx *sql.Tx, tenantID, user
 	}
 	// Revoke any expiry tombstone, then drop the person's ids from the tombstones (the token
 	// hash alone still answers session_revoked).
-	if err := upgradeExpiredTombstonesTx(ctx, c.store, tx, userID, "", time.Now().UTC()); err != nil {
+	if err := strengthenTombstonesTx(ctx, c.store, tx, userID, "", time.Now().UTC(), endRevoked); err != nil {
 		return nil, err
 	}
 	steps := []struct {
