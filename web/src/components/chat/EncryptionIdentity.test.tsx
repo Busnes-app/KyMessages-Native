@@ -51,6 +51,18 @@ describe('identity screens', () => {
     expect(screen.queryByText('Verify this device')).toBeNull();
   });
 
+  it('puts newer keys back only when asked to, and offers no recovery key meanwhile', async () => {
+    fake.setFakeIdentity({ state: 'unverified', fingerprint: 'ab'.repeat(32), quarantined: true, putBack: true });
+    const putBack = vi.spyOn(fake, 'putBackIdentity');
+    const { container } = render(<Gate />);
+    const go = await screen.findByRole('button', { name: 'Confirm it\'s you' });
+    expect(screen.queryByRole('button', { name: /recovery key|Verify/ })).toBeNull();
+    expect(putBack).not.toHaveBeenCalled();
+    fireEvent.click(go);
+    await waitFor(() => expect(container.textContent).toBe(''));
+    expect(putBack).toHaveBeenCalledOnce();
+  });
+
   it('sets nothing up for someone who used Chat before, or in a browser that held an identity', async () => {
     const prepare = vi.spyOn(fake, 'prepareIdentity');
     fake.setFakeIdentity({ state: 'none', quarantined: false });

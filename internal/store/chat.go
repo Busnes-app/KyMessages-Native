@@ -1098,7 +1098,7 @@ func (c *chatStore) AddRoomMember(ctx context.Context, m *RoomMember, actorID st
 	}
 	q := c.store.rebind(`
 		INSERT INTO room_members (tenant_id, room_id, user_id, role, last_read_seq, notify_mode, joined_at)
-		SELECT ?, ?, ?, ?, ?, ?, ?
+		SELECT ?, ?, ?, ?, ` + joinedReadSeq + `, ?, ?
 		WHERE NOT EXISTS (SELECT 1 FROM meetings m WHERE m.tenant_id = ? AND m.room_id = ?
 			AND m.source_room_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM room_members src
 				WHERE src.tenant_id = m.tenant_id AND src.room_id = m.source_room_id AND src.user_id = ?` + lock + `))
@@ -1106,7 +1106,7 @@ func (c *chatStore) AddRoomMember(ctx context.Context, m *RoomMember, actorID st
 			AND NOT EXISTS (SELECT 1 FROM room_members owner
 				WHERE owner.tenant_id = ? AND owner.room_id = ? AND owner.user_id = a.owner_user_id` + lock + `))`)
 	res, err := tx.ExecContext(ctx, q,
-		m.TenantID, m.RoomID, m.UserID, m.Role, m.LastReadSeq, m.NotifyMode, m.JoinedAt,
+		m.TenantID, m.RoomID, m.UserID, m.Role, m.RoomID, m.NotifyMode, m.JoinedAt,
 		m.TenantID, m.RoomID, m.UserID, m.UserID, m.TenantID, m.RoomID)
 	if err := oneRow(res, uniqueError(err)); err != nil {
 		return err
@@ -1788,7 +1788,7 @@ func (c *chatStore) createMessageFastPG(ctx context.Context, tenantID, msgID, en
 	}, true, nil
 }
 
-func (c *chatStore) MessageStates(ctx context.Context, tenantID, userID string, ids []string) ([]MessageState, error) {
+func (c *chatStore) MessageStates(ctx context.Context, tenantID, userID string, ids, rooms []string) ([]MessageState, error) {
 	out := []MessageState{}
 	if len(ids) == 0 {
 		return out, nil
@@ -1815,7 +1815,11 @@ func (c *chatStore) MessageStates(ctx context.Context, tenantID, userID string, 
 		s.Deleted, s.EditedAt = deleted.Valid, edited.Int64
 		out = append(out, s)
 	}
-	return out, rows.Err()
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil || len(out) == len(ids) || len(rooms) != len(ids) {
+		return out, err
+	}
+	lost, err := c.lostStates(ctx, tenantID, userID, ids, rooms, out)
+	return append(out, lost...), err
 }
 
 func (c *chatStore) GetMessage(ctx context.Context, tenantID, roomID, messageID string) (*Message, error) {

@@ -69,10 +69,10 @@ async function answered(input: RequestInfo | URL, init: RequestInit = {}): Promi
 
 // Through adminFetch: a step-up refusal (identity setup, reset, backup deletion) opens
 // "Confirm it's you" and retries once the user signed in again in place.
-async function call(path: string, method: string, body?: unknown, signal?: AbortSignal): Promise<unknown> {
+async function call(path: string, method: string, body?: unknown, signal?: AbortSignal, send: typeof adminFetch = adminFetch): Promise<unknown> {
   let res: Response;
   try {
-    res = await adminFetch(path, {
+    res = await send(path, {
       method,
       signal,
       credentials: 'same-origin',
@@ -227,14 +227,14 @@ const keyServer = (signal: AbortSignal): KeyServer => ({
   },
   async getMaster(screen) {
     const o = obj(await call('/api/v1/keys/master', 'GET', undefined, both(signal, screen)));
-    return { tenant_id: str(o.tenant_id, 128), master: o.master === null ? null : ownMaster(o.master) };
+    return { tenant_id: str(o.tenant_id, 128), restore: typeof o.restore === 'number' ? o.restore : 0, master: o.master === null ? null : ownMaster(o.master) };
   },
-  async putMaster(req) {
-    const o = obj(await call('/api/v1/keys/master', 'PUT', req, signal));
+  async putMaster(req, kept) {
+    const o = obj(await call('/api/v1/keys/master', 'PUT', req, signal, kept ? answered : adminFetch));
     return typeof o.version === 'number' ? o.version : 0;
   },
-  async putPins(version, expected, sealed, signature) {
-    await call('/api/v1/keys/pins', 'PUT', { version, expected_counter: expected, sealed, signature }, signal);
+  async putPins(version, expected, sealed, signature, counter) {
+    await call('/api/v1/keys/pins', 'PUT', { version, expected_counter: expected, ...(counter ? { counter } : {}), sealed, signature }, signal);
   },
   async signDevice(deviceId, version, signature, xwingKey) {
     await call(`/api/v1/keys/devices/${encodeURIComponent(deviceId)}/signature`, 'POST', { version, signature, ...(xwingKey ? { xwing_key: xwingKey } : {}) }, signal);
@@ -246,6 +246,9 @@ const keyServer = (signal: AbortSignal): KeyServer => ({
   },
   async putDeviceList(version, expectedEpoch, epoch, deviceIds, signature) {
     await call('/api/v1/keys/devices/list', 'PUT', { version, expected_epoch: expectedEpoch, epoch, device_ids: deviceIds, signature }, signal);
+  },
+  async putKeptDeviceList(version, { epoch, device_ids, signature }) {
+    await call('/api/v1/keys/devices/list', 'PUT', { version, expected_epoch: 0, epoch, device_ids, signature, kept: true }, signal);
   },
   async getBackup(version, after) {
     const q = new URLSearchParams({ version: String(version), after_room: after.room_id, after_sender: after.sender_key, after_session: after.session_id });
@@ -745,6 +748,14 @@ export async function prepareIdentity(reset = false, keyring?: KeyringWrapSecret
   const { e, done } = await identityEngine();
   const p = await e.prepareIdentity(reset, keyring);
   return { recoveryKey: p.recoveryKey, commit: async () => { await p.commit(); done(); } };
+}
+
+/** Puts this browser's newer identity back where the server shows an older one or none; asks "Confirm
+ * it's you" when the sign-in is too old for it. */
+export async function putBackIdentity(): Promise<void> {
+  const { e, done } = await identityEngine();
+  await e.putBackIdentity();
+  done();
 }
 
 export async function restoreIdentity(recoveryKey: string): Promise<number> {

@@ -39,7 +39,44 @@ export class FakeKeyServer {
   readonly botEpochs = new Map<string, { owner_id: string; version: number; epoch: number }>();
   /** The backup's session cap, as the server's E2EEBackupMaxSessions. */
   backupCap = 2000;
+  /** The last restore from a backup, as the server names it. */
+  restore = 0;
+  /** A dishonest server: it takes back nothing a device kept. */
+  refusesKept = false;
+  /** The session is too old to set an identity: 403, as the server's step-up. */
+  staleSignIn = false;
+  /** How far numbers jump after a restore (the server: a random count each time). */
+  jump = 5000;
   private nextMail = 1;
+
+  /** What a backup holds: everything but mail and pairings. */
+  backup() {
+    const { devices, oneTimeKeys, fallbackKeys, masters, backups, reservations, botLists, botEpochs } = this;
+    return structuredClone({ devices, oneTimeKeys, fallbackKeys, masters, backups, reservations, botLists, botEpochs });
+  }
+
+  /** Puts a backup back and does what the server's restore step does (store.InvalidateRestoredGrants). */
+  restoreFrom(b: ReturnType<FakeKeyServer['backup']>, jump = this.jump): void {
+    const c = structuredClone(b);
+    for (const k of Object.keys(c) as (keyof typeof c)[]) {
+      const m = this[k] as Map<string, unknown>;
+      m.clear();
+      for (const [id, v] of c[k] as Map<string, unknown>) m.set(id, v);
+    }
+    this.restore++;
+    this.mail.clear();
+    this.oneTimeKeys.clear();
+    this.fallbackKeys.clear();
+    for (const [u, m] of this.masters) {
+      const epoch = m.device_list?.epoch ?? 0;
+      this.reservations.set(u, { digest: '', epoch, granted: Math.max((this.reservations.get(u)?.granted ?? 0) + 1000, epoch + jump), until: 0 });
+    }
+    for (const [bot, owner_id] of this.botOwners) {
+      const m = this.masters.get(owner_id);
+      if (m) this.botEpochs.set(bot, { owner_id, version: m.version, epoch: (this.botLists.get(bot)?.epoch ?? this.botEpochs.get(bot)?.epoch ?? 0) + jump });
+    }
+    this.botLists.clear();
+  }
 
   /** A backup deletion from another of the user's devices: empties it and bumps its generation. */
   deleteBackup(userId: string): void {
@@ -136,9 +173,11 @@ export class FakeKeyServer {
       },
       getMaster: async () => {
         const m = this.masters.get(userId);
-        return { tenant_id: TENANT, master: m ? structuredClone(m) : null };
+        return { tenant_id: TENANT, restore: this.restore, master: m ? structuredClone(m) : null };
       },
-      putMaster: async (req) => {
+      putMaster: async (req, kept) => {
+        if (kept && this.refusesKept) throw new Error('403');
+        if (this.staleSignIn) throw Object.assign(new Error('403 sign in again'), { status: 403 });
         const cur = this.masters.get(userId);
         if ((cur?.version ?? 0) !== req.expected_version) throw new Conflict('409');
         const version = req.expected_version + 1;
@@ -149,14 +188,24 @@ export class FakeKeyServer {
         this.masters.set(userId, { version, master_key: req.master_key, self_signature: req.self_signature, backup_key: req.backup_key, backup_generation: 0, recovery: req.recovery, pins: { counter: 0, sealed: '' } });
         this.backups.delete(userId);
         this.reservations.delete(userId);
+        if (this.restore > 0) { // as numberPastLostIdentity
+          this.reservations.set(userId, { digest: '', epoch: 0, granted: this.jump, until: 0 });
+          for (const [bot, owner_id] of this.botOwners) {
+            if (owner_id !== userId) continue;
+            this.botEpochs.set(bot, { owner_id, version, epoch: (this.botLists.get(bot)?.epoch ?? this.botEpochs.get(bot)?.epoch ?? 0) + this.jump });
+            this.botLists.delete(bot);
+          }
+        }
         for (const d of this.devices.get(userId)?.values() ?? []) delete d.master_signature;
         return version;
       },
-      putPins: async (version, expected, sealed, signature) => {
+      putPins: async (version, expected, sealed, signature, kept) => {
+        if (kept && this.refusesKept) throw new Error('403');
+        const counter = kept ?? expected + 1;
         const m = this.masters.get(userId);
-        if (!m || m.version !== version || m.pins.counter !== expected) throw new Conflict('409');
-        if (!pqc.verifyPinsWrite(m.master_key, TENANT, userId, version, expected + 1, sealed, signature)) throw new Error('The pin set is not signed by the current master key');
-        m.pins = { counter: expected + 1, sealed };
+        if (!m || m.version !== version || m.pins.counter !== expected || counter <= expected) throw new Conflict('409');
+        if (!pqc.verifyPinsWrite(m.master_key, TENANT, userId, version, counter, sealed, signature)) throw new Error('The pin set is not signed by the current master key');
+        m.pins = { counter, sealed };
       },
       reserveDeviceList: async (version, expected, digest, signature) => {
         const m = this.masters.get(userId);
@@ -178,6 +227,15 @@ export class FakeKeyServer {
           r.until <= Date.now() || r.digest !== pqc.hash('kymessages.device-list', ...deviceIds)) throw new Conflict('409');
         this.reservations.set(userId, { ...r, digest: '', until: 0 });
         m.device_list = { epoch, device_ids: [...deviceIds], signature };
+      },
+      putKeptDeviceList: async (version, list) => {
+        if (this.refusesKept) throw new Error('403');
+        const m = this.masters.get(userId);
+        if (!pqc.verifyDeviceList(m?.master_key ?? '', TENANT, userId, version, list.epoch, list.device_ids, list.signature)) throw new Error('The device list is not validly signed');
+        if (!m || m.version !== version || (m.device_list?.epoch ?? 0) >= list.epoch) throw new Conflict('409');
+        const granted = Math.max(this.reservations.get(userId)?.granted ?? 0, list.epoch + this.jump);
+        this.reservations.set(userId, { digest: '', epoch: list.epoch, granted, until: 0 });
+        m.device_list = structuredClone(list);
       },
       signDevice: async (deviceId, version, signature, xwingKey) => {
         const m = this.masters.get(userId);

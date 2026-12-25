@@ -4,6 +4,7 @@
 import { ChatRequestError, fetchDirectoryUsers, fetchRoomDetail, fetchRooms, fetchSealedMessages } from '../chat/client';
 import { KeyServerError, KeyServerUnavailable, openHistory, openMessage } from '../chat/e2ee';
 import { DownloadFailed, limiter, openPlain, openSealed } from '../chat/files';
+import { isRestoreNumber, RESTORE_GAP } from '../chat/state';
 import type { ChatMessage, ChatRoomSummary } from '../chat/types';
 import { attachmentView } from '../components/chat/MessageRow';
 import { cleanName } from '../crypto/attachments';
@@ -204,7 +205,9 @@ export async function runExport(req: ExportRequest): Promise<{ upTo: Date; probl
     const out = new RoomWriter(r, dir, names, add, rangeSize);
     r.dir = dir;
     const missing = (from: number, to: number) => {
-      const p = { what: from === to ? `Message number ${from}` : `Messages number ${from} to ${to}`, reason: 'The server did not send them.' };
+      const p = isRestoreNumber(to) && to - from + 1 >= RESTORE_GAP // the numbers jump there; two restores may lie close together
+        ? { what: 'Messages of this room', reason: `The server was restored from a backup on ${new Date(to).toLocaleString()}. Messages from the time before that may be missing.` }
+        : { what: from === to ? `Message number ${from}` : `Messages number ${from} to ${to}`, reason: 'The server did not send them.' };
       r.problems.push(p);
       out.gap(p);
     };

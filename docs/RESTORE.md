@@ -69,6 +69,9 @@ retrying an old upload cannot publish them again. Fallback keys are retired too,
 have rotated past the restored one. Devices upload new one-time keys when their count runs low,
 and a new fallback key when the upload response says `has_fallback_key: false`.
 
+It also revokes every guest link, and lets every room go on where no lost message can have been;
+see [Guest links, rooms and encryption after a restore](#guest-links-rooms-and-encryption-after-a-restore).
+
 If extraction or preparation fails, extracted files are removed via directory handle and the
 command exits non-zero; nothing partial is left to serve. Repeat into a fresh empty directory.
 
@@ -106,14 +109,62 @@ attachment downloads return 404.
   - Keep restored key files private (`0600`) and data directories `0700`.
 - All users must sign in freshly and re-enable browser push notifications if desired; sessions,
   MFA challenges, device pairings, and push subscriptions from before the backup are invalidated.
+- Send new guest links (below).
 - Review changes after the capsule timestamp using surviving audit logs and KyIdentity records:
   offboarded accounts, suspended orgs, passwords, or MFA enrollments may be newer than the
   snapshot. Resolve stale access before reopening traffic, then create a fresh sealed backup.
 
+## Guest links, rooms and encryption after a restore
+
+`kymessages restore` and `kymessages invalidate-grants` both do this. Check the server's clock first:
+rooms are numbered from the time of the restore.
+
+- **Update the apps after a restore**, before people use them again: an older app doesn't put anything
+  back.
+- **Every guest link stops working**, because one that was taken back after the backup would work
+  again. Tell people to send new links: a link made in a channel is made again there, and a meeting
+  from KyCalendar gets new ones when KyCalendar next sends that meeting, after a change to it. Also check whether each
+  organization still allows guests as it should: the setting is the backup's.
+- **Every room goes on at a much higher message number** (the time in milliseconds instead of the
+  next count), so that apps that were open before the restore ask for the new messages. Everything
+  restored counts as read. An export says at that place that the server was restored.
+- **The period between the backup's newest message and the restore is recorded** (the setting
+  `restore.lost_periods`; a later restore adds its own). `POST /api/v1/messages/state` answers `lost`
+  for a message from that time that the server does not have, when the request names its room
+  (`room_ids`) and the person is a member there, so apps can keep their own copy and say so instead of
+  taking it for deleted.
+- **People keep their devices.** A device remembers the newest signed list of its owner's devices and
+  the newest set of checked colleagues, and puts both back when it is next opened, just as they were
+  signed. Until then colleagues who saw the newer list go by that one. Each device also starts new
+  keys for sending, and within some minutes reads the key backup once more and adds the keys it lost,
+  at most once a day.
+- **A device that was removed after the backup stays removed** for every device that saw the removal:
+  the owner's put the newer list back, and take the device off again should it return; colleagues
+  never send to it. If no device of the owner saw the removal, the device is on the list again: check
+  the list under Settings, and remove it once more. **Known limit:** the first list signed after a
+  restore has a much higher number, and colleagues can't tell from it whether a device is missing
+  because it was removed or because its addition was lost. They send nothing to a device that is not on
+  the newest list, but only the owner's device that did the removal remembers it for good.
+- **A device added after the backup, which no other device had seen,** joins again when it is opened.
+- **Encryption that somebody set up or reset after the backup** comes back when they next open the app
+  on a device that has it. That needs a sign-in from the last minutes: if theirs is older, the app asks
+  them to confirm it's them, and takes on nothing older meanwhile. Without such a device they set it up
+  again, and their colleagues accept the change.
+- **Owners check the devices of their bots again**, once the bot has its new token. The number of a
+  bot's list rises by up to 100,000 with each restore. A browser signs it up to 1,000,000,000, which
+  is 10,000 restores; beyond that it refuses, and the bot has to be made anew.
+
 ## Multi-tenant (`KY_TENANCY_MODE=multi`)
 
 Multi mode runs several replicas on one PostgreSQL database. The capsule scheduler is off there
-(backup status says so), and `kymessages restore` does not apply.
+(backup status says so), and `kymessages restore` does not apply. In this order (details below):
+
+1. Stop every replica, including any that still uses the database this one replaces.
+2. Restore PostgreSQL, and make sure that the shared secrets are the ones that belong to it.
+3. Check the clock of the database server.
+4. Run `kymessages invalidate-grants -replicas-stopped`.
+5. Run `kymessages resume-storage-reports -replicas-stopped`.
+6. Start the replicas.
 
 - **Database.** Back it up with PostgreSQL tooling: continuous WAL archiving plus base backups,
   copied off-host. Restore with the same tooling (point-in-time recovery), into a database no
@@ -148,9 +199,12 @@ Multi mode runs several replicas on one PostgreSQL database. The capsule schedul
 - **Restored grants.** A restored database still holds sessions, pairings, bot tokens, cached
   storage pool grants, active customer org flags, and a pre-restore `tenancy.kyidentity_synced_at`
   timestamp that may be newer than 24 hours. Before starting any replica, run
-  `kymessages invalidate-grants` once with the same environment. It does what `restore` does for
+  `kymessages invalidate-grants -replicas-stopped` once with the same environment (without the flag,
+  which confirms that every replica is stopped, it prints its usage and does not open the database; in
+  single mode it refuses while the server runs instead). It does what `restore` does for
   a capsule: deletes sessions, MFA challenges, device pairings, push subscriptions and meeting
-  guest sessions, ends active calls, revokes bot tokens, clears KyIdentity sync freshness and
+  guest sessions, revokes every guest link and lets rooms go on past the lost messages
+  ([above](#guest-links-rooms-and-encryption-after-a-restore)), ends active calls, revokes bot tokens, clears KyIdentity sync freshness and
   cursors (`tenancy.kyidentity_synced_at`, `tenancy.full_sync_at`, `tenancy.orgs_revision`,
   `tenancy.erased_revision`), marks active customer orgs suspended until a fresh KyIdentity sync
   completes (leaving the default/staff orgs, deleted org tombstones, and `erased_subjects`

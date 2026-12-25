@@ -14,7 +14,7 @@
 // State lives in a CryptoStore and is re-read inside a lock for every operation, so several tabs
 // of one user can share a device without overwriting each other's ratchets.
 import { Account, GroupSession, InboundGroupSession, Session, verifyEd25519 } from './index';
-import { Identity, Rollback, signableCount, validBotList, type BotDeviceList, type TrustedMaster, type IdentityChange, type IdentityServer, type IdentityStatus, type KeyringWrapSecrets, type MasterKeyRecord, type PairingJoin, type PairingOffer } from './identity';
+import { BOT_COUNT_MAX, COUNT_STEP_MAX, Identity, Rollback, signableCount, validBotList, type BotDeviceList, type TrustedMaster, type IdentityChange, type IdentityServer, type IdentityStatus, type KeyringWrapSecrets, type MasterKeyRecord, type PairingJoin, type PairingOffer } from './identity';
 import { names } from '../brand';
 import { pqc, type BotDevice, type CallKeyRef, type Hybrid, type RoomKeyRef } from '../pqc/index';
 import { backupCoverKey, backupQueueKey, IdentityMoved, inboundKey, isObj, isStr, isTransient, OLDER, parseJSON, REPLAY, revisionKey, seenKey, Transient, versionAfter, versionOf, type InboundRecord, type RevisionRecord } from './records';
@@ -551,6 +551,7 @@ export class CryptoEngine {
   }
 
   close(): void {
+    this.identity.close();
     this.store.close();
   }
 
@@ -1021,6 +1022,11 @@ export class CryptoEngine {
     return this.identity.prepare(reset, keyring);
   }
 
+  /** Puts this browser's newer identity back where the server lost it (IdentityStatus putBack). */
+  putBackIdentity(): Promise<void> {
+    return this.identity.putBack();
+  }
+
   /** Verifies this device with the keyring's derived secrets (hosted sign-in). */
   restoreKeyring(secrets: KeyringWrapSecrets): Promise<number> {
     return this.identity.restoreKeyring(secrets);
@@ -1204,13 +1210,16 @@ export class CryptoEngine {
       const kept = master ? await this.identity.trustedBot(botId, this.userId, master, listed.tenant_id, mine) : new Map<string, BotDevice>();
       // M2: a list at epoch > 0 that does not verify is never treated as empty, which would sign
       // away every device on it; nothing is signed.
-      if (kept.size === 0) signableCount(expectedEpoch, 0); // nothing this device checked vouches for it
+      // Nothing this device checked vouches for it, but for a list seen before.
+      const seen = await this.identity.botEpochSeen(botId, listed.tenant_id);
+      if (kept.size === 0) signableCount(expectedEpoch, Math.min(expectedEpoch, seen), Math.max(seen + COUNT_STEP_MAX, BOT_COUNT_MAX));
       if (mine && expectedEpoch > 0 && kept.size !== mine.devices.length) throw new Error('The bot device list does not verify; nothing was signed.');
       if (remove !== undefined) kept.delete(remove);
       if (add) kept.set(add.device_id, { device_id: add.device_id, curve25519: add.curve25519, ed25519: add.ed25519, ...(add.xwing_key ? { xwing_key: add.xwing_key } : {}) });
       const list = [...kept.values()].map(({ device_id, curve25519, ed25519, xwing_key }) => ({ device_id, curve25519, ed25519, ...(xwing_key ? { xwing_key } : {}) }))
         .sort((a, b) => (a.device_id < b.device_id ? -1 : a.device_id > b.device_id ? 1 : 0));
-      const epoch = expectedEpoch + 1;
+      // Above every list colleagues can have seen of this one's, also where the server lost some.
+      const epoch = Math.max(expectedEpoch, seen) + 1;
       const { version, signature } = await this.identity.signBotDevices(botId, epoch, list);
       await this.server.putBotDevices(botId, { version, expected_epoch: expectedEpoch, epoch, devices: list, signature });
       const after = await this.server.query([botId]);

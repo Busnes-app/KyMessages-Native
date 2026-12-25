@@ -132,7 +132,15 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   `default`, `tenancy.staff_org_id`, terminal `deleted` rows, and immutable `erased_subjects`
   tombstones intact), clear cached storage pool grants (`pool_ceiling_bytes`,
   `pool_expires_at`, `pool_answered_at`, `pool_reported_bytes`, preserving `pool_seq` and `pool_required_seq`),
-  and audit `restore.grants_invalidated`. Users sign in again.
+  and audit `restore.grants_invalidated`. Users sign in again. It also revokes every guest link, moves
+  every room's `last_seq` to the time in ms, at least `restoreGap` up, with everything read (`numberPastLostMessages`; a new member
+  then starts at that number, `joinedReadSeq`), records the lost period (`restore.lost_periods`, for
+  `MessageStates` and `LastRestore`), and lets the next number of every device list jump by 1,000 to
+  100,000 (`numberPastLostLists`; clients sign at most 1,000,000 above the last list they checked), while a
+  bot's list goes, as at a token renewal. No jump passes `maxListNumber`, so no stored number can stop the
+  step. Once a restore is recorded, whatever a device puts back jumps again: a kept list raises the next
+  number above it, and a stored identity gets a jump and empty lists for its owner's bots
+  (`numberPastLostIdentity`). `lostStates` answers by the named room alone. Signed device lists and pins stay (`restore_test.go`).
 - Migrations 5–12 and 17–19 built the retired messaging stack; migration 21 drops its tables
   (children first), `messaging.*` audit rows and the three `messages_*` backup settings, and
   is idempotent. Migrations are append-only: keep their SQL.
@@ -194,7 +202,8 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   PostgreSQL schema test asserts the backup key columns collate `C`.
   Backup reads and deletes name the tenant too. `CreatePairing` checks the version and the
   initiator's cross-signature in its transaction. `ListMasterKeys` reads public columns only;
-  `PutPins` and `PutDeviceList` are compare-and-swap within the caller's org. Backup writes lock
+  `PutPins` (to the next counter, or a higher one the write names) and `PutDeviceList` are compare-and-swap
+  within the caller's org; `PutKeptDeviceList` takes a list a restore lost without a reservation, only above the stored epoch. Backup writes lock
   the master row on PostgreSQL. `ConsumePairing` is one `DELETE … RETURNING`.
   All four cascade from `users`; restore deletes pairings and keeps the rest.
 - PostgreSQL pools (`pgpool.go` `openPGPool`, primary and read replica): every dial is bounded

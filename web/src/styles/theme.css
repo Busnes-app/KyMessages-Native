@@ -538,22 +538,3 @@ dialog.modal-window::backdrop {
   .ky-app:has(> .ky-content > .ky-legal-footer) { display: flex; flex-direction: column; min-height: 100dvh; }
   .ky-app > .ky-content:has(> .ky-legal-footer) { flex: 1; }
 }
-
-/* "Code not verified" notice under the legal footer: the same box in every hosted Krotri app
-   (KyIdentity's reference look), from the ky-ui tokens so it follows the theme. */
-.ky-code-notice {
-  box-sizing: border-box;
-  width: 100%;
-  margin: var(--ky-space-2) 0 0;
-  padding: 0.75rem 1rem;
-  border: 1px solid color-mix(in srgb, var(--accent, var(--ky-accent)) 30%, transparent);
-  border-radius: 6px;
-  background: var(--accent-soft, var(--ky-accent-soft));
-  color: var(--ink, var(--ky-ink));
-  font-size: var(--ky-type-meta);
-  line-height: 1.5;
-  text-align: center;
-}
-@media (forced-colors: active) {
-  .ky-code-notice { border-color: CanvasText; }
-}

@@ -7,13 +7,13 @@ import QRCode from 'qrcode';
 import { ShieldAlert, ShieldCheck } from 'lucide-react';
 import {
   acceptIdentity, encryptionRetry, identityChanges, identityStatus, joinVerification, offerVerification, onBackupStateChanged, onEncryptionPending, onIdentityChanged,
-  createKeyringIdentity, ownDeviceVerified, prepareIdentity, restoreIdentity, restoreKeyringIdentity, retryEncryptionNow, StaleStatus,
+  createKeyringIdentity, ownDeviceVerified, prepareIdentity, putBackIdentity, restoreIdentity, restoreKeyringIdentity, retryEncryptionNow, StaleStatus,
 } from '../../chat/e2ee';
 
 const POLL_MS = 1500;
 /** Consecutive failed polls (the network, the server) a screen rides out before giving up. */
 const POLL_RETRIES = 5;
-import { formatFingerprint, type IdentityChange, type IdentityStatus, type PairingJoin, type PairingOffer } from '../../crypto/identity';
+import { formatFingerprint, NewerIdentity, type IdentityChange, type IdentityStatus, type PairingJoin, type PairingOffer } from '../../crypto/identity';
 import { sleep } from '../../crypto/records';
 import { ChatDialog } from './ChatModals';
 import { names } from '../../brand';
@@ -429,6 +429,25 @@ function NoIdentity({ known, onNew, refresh }: { known: boolean; onNew: () => vo
   );
 }
 
+/** This browser holds the account's newest keys and the server shows older ones or none: the server
+ * takes them back once the user signed in again. Nothing older is taken on meanwhile. */
+function PutBack({ refresh }: { refresh: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const run = () => {
+    setBusy(true);
+    setErr('');
+    putBackIdentity().then(refresh, (e: unknown) => setErr(errText(e, 'Your keys could not be sent to the server.'))).finally(() => setBusy(false));
+  };
+  return (
+    <div className="chat-banner chat-banner-info" role="status">
+      <ShieldAlert size={16} aria-hidden="true" />
+      <span>{err || 'This browser has your newest encryption keys, and the server needs them back. Confirm it\'s you to go on.'}</span>
+      <button type="button" className="btn-secondary" onClick={run} disabled={busy}>{'Confirm it\'s you'}</button>
+    </div>
+  );
+}
+
 /**
  * Hosted: the keyring key opens the identity with no prompt and no recovery key. A first
  * device creates it once its user said the account is new, a new browser verifies with it;
@@ -468,9 +487,10 @@ function KeyringGate({ keyring, gate, refresh }: { keyring: Exclude<KeyringStatu
   const [attempt, setAttempt] = useState(0);
   const [reset, setReset] = useState(false);
   const [isNew, setIsNew] = useState(false);
+  const putBack = (gate.state === 'none' || gate.state === 'unverified') && gate.putBack;
   const none = keyring.kind === 'ready' && gate.state === 'none' ? gate : null;
   const ask = none !== null && (none.quarantined || !isNew);
-  const needs = keyring.kind === 'ready' && !ask && (gate.state === 'none' || gate.state === 'unverified') ? gate.state : null;
+  const needs = keyring.kind === 'ready' && !ask && !putBack && (gate.state === 'none' || gate.state === 'unverified') ? gate.state : null;
   useEffect(() => {
     if (!needs) return;
     let live = true;
@@ -484,7 +504,7 @@ function KeyringGate({ keyring, gate, refresh }: { keyring: Exclude<KeyringStatu
         void restartKeyringSignIn().catch(() => setFailure(LOCK_TEXT.unavailable));
         return;
       }
-      setFailure(needs === 'none' ? errText(e, 'Encryption could not be set up.') : LOCK_TEXT.decrypt_failed);
+      setFailure(needs === 'none' ? errText(e, 'Encryption could not be set up.') : e instanceof NewerIdentity ? e.message : LOCK_TEXT.decrypt_failed);
       // The answer was for this attempt: another one asks again.
       setIsNew(false);
       setBusy(false);
@@ -493,6 +513,7 @@ function KeyringGate({ keyring, gate, refresh }: { keyring: Exclude<KeyringStatu
   }, [needs, attempt, refresh]);
 
   if (keyring.kind === 'locked') return <KeyringLocked code={keyring.code} />;
+  if (putBack) return <PutBack refresh={refresh} />;
   if (ask && (none.quarantined || !failure)) return <NoIdentity known={none.quarantined} onNew={() => setIsNew(true)} refresh={refresh} />;
   if (failure) {
     return (
@@ -579,6 +600,7 @@ function RecoveryKeyGate({ gate, refresh }: { gate: GateState; refresh: () => vo
   }
   const close = () => { setOpen(false); setReset(false); };
   const done = () => { close(); refresh(); };
+  if (gate.putBack) return <PutBack refresh={refresh} />;
   if (gate.state === 'none') {
     return (
       <>
