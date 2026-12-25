@@ -396,7 +396,7 @@ func TestErasureBatchIsLimitedByTheRowsItChanges(t *testing.T) {
 			t.Fatal(err)
 		}
 		now := left()
-		for i, most := range [4]int{2, 2, 2, 3} {
+		for i, most := range [4]int{2, 2, 2, 4} { // from 0 to the 4th message: 3 of them
 			if before[i]-now[i] > most {
 				t.Fatalf("one batch: %v (texts, files, reactions, way gone) before, %v after, want %d at most", before, now, most)
 			}
@@ -405,6 +405,33 @@ func TestErasureBatchIsLimitedByTheRowsItChanges(t *testing.T) {
 	}
 	if n := left(); n != [4]int{} {
 		t.Fatalf("left out: %v", n)
+	}
+	f.expectGone(t)
+}
+
+// The numbers of a room's messages jump after a restore; an erasure goes on across it, in as many
+// batches as there are messages.
+func TestErasureCrossesTheJumpOfARestore(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newErasureFixture(t)
+	if err := f.st.InvalidateRestoredGrants(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for n := range 4 {
+		if _, _, err := f.st.Chat().CreateMessage(ctx, store.CreateMessageParams{TenantID: batchOrg, RoomID: "bobs", SenderID: f.alice.ID, SenderName: f.alice.DisplayName, Body: fmt.Sprintf("after it %d", n), Encoding: store.MessageEncodingPlainV1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.begin(t, f.st)
+	for batches, open := 0, true; open; batches++ {
+		if batches == 200 {
+			t.Fatalf("not done after %d batches", batches)
+		}
+		var err error
+		if _, open, err = f.st.Chat().EraseNext(ctx, f.alice.ID); err != nil {
+			t.Fatal(err)
+		}
 	}
 	f.expectGone(t)
 }

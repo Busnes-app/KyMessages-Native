@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/store"
 	"github.com/Busnes-app/ky_server_base/internal/testdb"
@@ -154,6 +156,133 @@ func TestRestoreInvalidatesGrants(t *testing.T) {
 	}
 	if rows, err := st.E2EE().ListBackupSessions(ctx, store.DefaultTenantID, "u", 1, store.E2EEBackupCursor{}, 10); err != nil || len(rows) != 1 {
 		t.Fatalf("key backup lost in restore: %+v %v", rows, err)
+	}
+}
+
+// After a restore every room goes on above any number an app can have seen, everything restored
+// counts as read, a message that was lost is told from one that was deleted, and no guest link
+// from the backup works.
+func TestRestoreGoesOnPastLostMessages(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := newTestStore(t)
+	chat := st.Chat()
+	for _, id := range []string{"u", "v", "w"} {
+		if err := st.Users().CreateUser(ctx, &store.User{ID: id, Username: id, PasswordHash: "h", Role: "user", Status: "active", SSOProvider: "local"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	room, empty := &store.Room{Kind: store.RoomKindChannel, Name: "used", CreatedBy: "u"}, &store.Room{Kind: store.RoomKindChannel, Name: "empty", CreatedBy: "u"}
+	for _, r := range []*store.Room{room, empty} {
+		if err := chat.CreateRoom(ctx, r, []string{"u"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send := func(text string) *store.Message {
+		t.Helper()
+		m, _, err := chat.CreateMessage(ctx, store.CreateMessageParams{RoomID: room.ID, SenderID: "u", SenderName: "u", Body: text, Encoding: store.MessageEncodingPlainV1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	id := func(at time.Time) string {
+		raw := uuid.Must(uuid.NewV7())
+		ms := at.UnixMilli()
+		for i := range 6 {
+			raw[i] = byte(ms >> (40 - 8*i))
+		}
+		return "msg_" + raw.String()
+	}
+	kept, deleted := send("kept"), send("deleted")
+	if _, err := chat.DeleteMessage(ctx, store.DefaultTenantID, room.ID, deleted.ID, "u", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := chat.SetTenantAllowMeetingGuests(ctx, store.DefaultTenantID, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := chat.UpsertMeeting(ctx, store.UpsertMeetingParams{ID: "m", TenantID: store.DefaultTenantID, OrganizerID: "v", OrganizerSub: "v", Title: "m",
+		NewGuestTokens: map[string]store.MeetingGuest{"g": {ID: "g", GuestKey: "g", TokenHash: "restored-link"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if g, _, _, err := chat.GetMeetingGuestByTokenHash(ctx, "restored-link"); err != nil || g.RevokedAt != nil {
+		t.Fatalf("the link before the restore = %+v, %v", g, err)
+	}
+	states := func(userID string, ids ...string) map[string]store.MessageState {
+		t.Helper()
+		out := map[string]store.MessageState{}
+		list, err := chat.MessageStates(ctx, store.DefaultTenantID, userID, ids)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range list {
+			out[s.ID] = s
+		}
+		return out
+	}
+	lost := id(time.Now())
+	if got := states("u", kept.ID, lost); len(got) != 1 {
+		t.Fatalf("before a restore = %+v", got)
+	}
+
+	begun := time.Now().UnixMilli()
+	time.Sleep(5 * time.Millisecond)
+	for range 2 { // run again before anything was written
+		if err := st.InvalidateRestoredGrants(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rooms, err := chat.ListUserRooms(ctx, store.DefaultTenantID, "u")
+	if err != nil || len(rooms) != 2 {
+		t.Fatalf("rooms = %d, %v", len(rooms), err)
+	}
+	for _, r := range rooms {
+		if r.LastSeq < begun || r.LastReadSeq != r.LastSeq {
+			t.Errorf("%s goes on after %d, read up to %d; want at least %d, all read", r.Name, r.LastSeq, r.LastReadSeq, begun)
+		}
+	}
+	after := time.Now()
+	next := send("after")
+	if page, _, err := chat.ListMessages(ctx, store.MessagePageQuery{TenantID: store.DefaultTenantID, RoomID: room.ID, AfterSeq: 500, Limit: 10}); err != nil || len(page) != 1 || page[0].ID != next.ID {
+		t.Errorf("an app that has seen number 500 reads %+v, %v; want the new message", page, err)
+	}
+	old, later, other := id(time.Now().Add(-time.Hour)), id(after.Add(time.Hour)), "msg_"+uuid.NewString()
+	got := states("u", kept.ID, deleted.ID, lost, old, later, other, next.ID, "msg_x")
+	if len(got) != 4 || got[lost] != (store.MessageState{ID: lost, Lost: true}) || !got[deleted.ID].Deleted || got[deleted.ID].Lost || got[kept.ID].Lost || got[next.ID].Lost {
+		t.Errorf("states = %+v; want only %s lost", got, lost)
+	}
+	// Not lost, but in a room this one is not in: they learn nothing, as before.
+	if got := states("v", kept.ID, next.ID); len(got) != 0 {
+		t.Errorf("another person's states = %+v", got)
+	}
+	if g, _, _, err := chat.GetMeetingGuestByTokenHash(ctx, "restored-link"); err == nil && g.RevokedAt == nil {
+		t.Error("a guest link from the backup still works")
+	}
+
+	// Whoever joins now has nothing unread but what comes after: the difference of the numbers would be
+	// far above any count.
+	if err := chat.AddRoomMember(ctx, &store.RoomMember{RoomID: room.ID, UserID: "w", Role: store.RoomRoleMember}, "u"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := chat.UpsertMeeting(ctx, store.UpsertMeetingParams{ID: "m", TenantID: store.DefaultTenantID, OrganizerID: "v", OrganizerSub: "v", Title: "m", MemberUserIDs: []string{"w"}}); err != nil {
+		t.Fatal(err)
+	}
+	send("after w joined")
+	if rooms, err = chat.ListUserRooms(ctx, store.DefaultTenantID, "w"); err != nil || len(rooms) != 2 {
+		t.Fatalf("rooms of the new member = %d, %v; want 2", len(rooms), err)
+	}
+	for _, r := range rooms {
+		if want := r.LastSeq - r.LastReadSeq; r.UnreadCount != want || want > 1 || (r.ID == room.ID) != (want == 1) {
+			t.Errorf("%s has %d unread for a new member; want 1 in the room with a new message and 0 in the other", r.Name, r.UnreadCount)
+		}
+	}
+
+	// A second restore keeps the first one's period.
+	if err := st.InvalidateRestoredGrants(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := states("u", lost); !got[lost].Lost {
+		t.Error("the first restore's lost message is forgotten after the second")
 	}
 }
 

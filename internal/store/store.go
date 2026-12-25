@@ -767,7 +767,8 @@ type ChatStore interface {
 	CreateMessage(ctx context.Context, p CreateMessageParams) (*Message, bool, error)
 	GetMessage(ctx context.Context, tenantID, roomID, messageID string) (*Message, error)
 	// MessageStates reports, for the given IDs, the messages userID can still read in tenantID:
-	// in a room they are a member of. Others are left out. It returns no message content.
+	// in a room they are a member of. Others are left out, except those a restore lost (Lost). It
+	// returns no message content.
 	MessageStates(ctx context.Context, tenantID, userID string, ids []string) ([]MessageState, error)
 	ListMessages(ctx context.Context, q MessagePageQuery) ([]*Message, bool, error)
 	// ListMemberMessagesAfter is ListMessages for a live catch-up (AfterSeq > 0) by userID with

@@ -35,7 +35,7 @@ import {
   updateRoomInfo,
   updateRoomNotifyMode,
 } from '../../chat/client';
-import { formatTime, initialsFor, isBotSender } from '../../chat/state';
+import { formatTime, initialsFor, isBotSender, isRestoreNumber } from '../../chat/state';
 
 export type DrawerTab = 'about' | 'members' | 'shared';
 const DRAWER_TABS: DrawerTab[] = ['about', 'members', 'shared'];
@@ -438,10 +438,12 @@ export const RoomDetailsDrawer: React.FC<RoomDetailsDrawerProps> = ({
                       <dt>Members</dt>
                       <dd>{detail.members.length}</dd>
                     </div>
-                    <div>
-                      <dt>Messages</dt>
-                      <dd>{room.last_seq}</dd>
-                    </div>
+                    {!isRestoreNumber(room.last_seq) && (
+                      <div>
+                        <dt>Messages</dt>
+                        <dd>{room.last_seq}</dd>
+                      </div>
+                    )}
                     <div>
                       <dt>Created</dt>
                       <dd>{formatCreatedDate(room.created_at)}</dd>

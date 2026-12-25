@@ -34,6 +34,8 @@ type MessageState struct {
 	RoomID   string `json:"room_id"`
 	Deleted  bool   `json:"deleted"`
 	EditedAt int64  `json:"edited_at"`
+	// Lost: a restore from a backup lost it, nobody deleted it. Nothing else is known of it.
+	Lost bool `json:"lost,omitempty"`
 }
 
 // Message payload encodings.

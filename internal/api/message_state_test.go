@@ -1,10 +1,16 @@
 package api_test
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/Busnes-app/ky_server_base/internal/store"
 )
 
 // On-device search checks its hits against the server: only messages the caller can still read
@@ -69,6 +75,23 @@ func TestChatMessageStates(t *testing.T) {
 	}
 	if got := states(bobTok, kept); len(got) != 0 {
 		t.Fatalf("states after leaving = %v", got)
+	}
+	// After a restore, an ID made in the time whose messages are gone is answered as lost; the ones of
+	// a room the caller is not in stay unanswered.
+	gone := "msg_" + uuid.Must(uuid.NewV7()).String()
+	if got := states(aliceTok, gone); len(got) != 0 {
+		t.Fatalf("an unknown ID without a restore = %v", got)
+	}
+	time.Sleep(2 * time.Millisecond)
+	if err := st.InvalidateRestoredGrants(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Chat().SetTenantStatus(context.Background(), orgA, store.TenantStatusActive); err != nil {
+		t.Fatal(err)
+	}
+	_, aliceTok = createOrgUser(t, st, "usr_ms_alice2", "msalice2", "user", orgA)
+	if got := states(aliceTok, gone, kept); len(got) != 1 || got[gone]["lost"] != true || got[gone]["deleted"] != false {
+		t.Fatalf("states after a restore = %v", got)
 	}
 	tooMany := make([]string, 51)
 	for i := range tooMany {

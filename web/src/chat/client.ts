@@ -949,8 +949,8 @@ export async function fetchMessageStates(ids: string[]): Promise<MessageState[]>
   const data = obj(
     await apiJSON('/api/v1/messages/state', { method: 'POST', body: JSON.stringify({ ids }) }, 'Could not check search results'),
   );
-  return arr(data.messages ?? []).map((v) => {
-    const o = obj(v);
+  // One that a restore of the server lost can't be opened any more.
+  return arr(data.messages ?? []).map(obj).filter((o) => !(opt(o.lost, bool) ?? false)).map((o) => {
     return { id: str(o.id, 128), deleted: bool(o.deleted), edited_at: opt(o.edited_at, count) ?? 0 };
   });
 }

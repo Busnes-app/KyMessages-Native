@@ -701,7 +701,7 @@ func runInvalidateGrants(args []string) {
 	if err := errors.Join(st.InvalidateRestoredGrants(ctx), st.Close()); err != nil {
 		log.Fatalf("Invalidating restored grants: %v", err)
 	}
-	fmt.Println("Sessions, challenges, pairings, push subscriptions, guest sessions, active calls and bot tokens invalidated.")
+	fmt.Println("Sessions, challenges, pairings, push subscriptions, guest links and sessions, active calls and bot tokens invalidated. Send new guest links.")
 }
 
 // runResumeStorageReports is the multi-mode step after a PostgreSQL restore that lets every org's

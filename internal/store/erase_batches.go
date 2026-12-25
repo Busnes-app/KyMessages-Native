@@ -300,9 +300,10 @@ func (c *chatStore) OpenErasures(ctx context.Context) ([]OpenErasure, error) {
 	return out, rows.Err()
 }
 
-// eraseRoomTx goes through the next erasureBatch messages of a room, or fewer once erasureRows of
-// them change: the actor's become tombstones, or, in a room that goes whole, everybody's go, and at the
-// end the room itself. end is where the next batch begins.
+// eraseRoomTx goes through the next erasureBatch messages of a room (counted, as their numbers jump
+// after a restore), or fewer once erasureRows of them change: the actor's become tombstones, or, in
+// a room that goes whole, everybody's go, and at the end the room itself. end is where the next
+// batch begins.
 func (c *chatStore) eraseRoomTx(ctx context.Context, tx *sql.Tx, tenantID, roomID, actorID string, whole bool, next, since int64) (refs []BlobRef, uploaders map[BlobRef]string, end int64, done bool, err error) {
 	var last int64
 	err = tx.QueryRowContext(ctx, c.store.rebind(`SELECT last_seq FROM rooms WHERE tenant_id = ? AND id = ?`), tenantID, roomID).Scan(&last)
@@ -312,7 +313,12 @@ func (c *chatStore) eraseRoomTx(ctx context.Context, tx *sql.Tx, tenantID, roomI
 	if err != nil {
 		return nil, nil, next, false, err
 	}
-	end = next + erasureBatch
+	err = tx.QueryRowContext(ctx, c.store.rebind(`SELECT seq FROM messages WHERE room_id = ? AND seq >= ? ORDER BY seq LIMIT 1 OFFSET ?`), roomID, next, erasureBatch).Scan(&end)
+	if errors.Is(err, sql.ErrNoRows) {
+		end = last + 1
+	} else if err != nil {
+		return nil, nil, next, false, err
+	}
 	window, args := `room_id = ? AND seq >= ? AND seq < ?`, []any{roomID, next, end}
 	if !whole {
 		window, args = window+` AND sender_id = ?`, append(args, actorID)

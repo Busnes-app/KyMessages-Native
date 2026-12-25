@@ -131,7 +131,13 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   `default`, `tenancy.staff_org_id`, terminal `deleted` rows, and immutable `erased_subjects`
   tombstones intact), clear cached storage pool grants (`pool_ceiling_bytes`,
   `pool_expires_at`, `pool_answered_at`, `pool_reported_bytes`, preserving `pool_seq` and `pool_required_seq`),
-  and audit `restore.grants_invalidated`. Users sign in again.
+  and audit `restore.grants_invalidated`. Users sign in again. It also revokes every guest link, and
+  raises `rooms.last_seq` to the database's time in ms (all members' `last_read_seq` with it): an app
+  that saw a lost message would otherwise never ask for the next ones. So a room's numbers can jump
+  (`isRestoreNumber` in the web app): never loop over them or take them for a count, and a new member's
+  cursor starts at `joinedReadSeq`, not at 0. The server setting `restore.lost_periods` keeps each restore's lost period;
+  `MessageStates` answers `Lost` for an ID made in one (UUIDv7) that is stored nowhere
+  (`TestRestoreGoesOnPastLostMessages`, `TestErasureCrossesTheJumpOfARestore`).
 - Migrations 5–12 and 17–19 built the retired messaging stack; migration 21 drops its tables
   (children first), `messaging.*` audit rows and the three `messages_*` backup settings, and
   is idempotent. Migrations are append-only: keep their SQL.

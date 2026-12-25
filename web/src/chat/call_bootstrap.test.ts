@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fetchBootstrap } from './client';
+import { fetchBootstrap, fetchMessageStates } from './client';
 import type { CallState } from './types';
 
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), {
@@ -156,4 +156,11 @@ describe('room-routed call bootstrap', () => {
     expect(result.active_calls.two).toBeUndefined();
   });
 
+});
+
+describe('message states', () => {
+  it('leaves out what a restore of the server lost', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => json({ messages: [{ id: 'a', deleted: false, edited_at: 5 }, { id: 'b', deleted: false, lost: true }] })));
+    expect(await fetchMessageStates(['a', 'b'])).toEqual([{ id: 'a', deleted: false, edited_at: 5 }]);
+  });
 });
