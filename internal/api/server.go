@@ -45,6 +45,7 @@ type recoveryClient interface {
 type Server struct {
 	poolHeld  heldPoolGrants // pool.go
 	freshness tenancyFreshness
+	database  databaseCheck
 	config    *config.Config
 	store     store.Store
 	blobs     blobs.Backend
@@ -771,6 +772,7 @@ func (s *Server) routes() {
 
 	// Settings & Theme. The read endpoint tiers its own payload by role.
 	s.mux.HandleFunc("/api/settings", s.handleGetSettings)
+	s.mux.HandleFunc("GET /livez", s.handleLivez)
 	s.mux.HandleFunc("GET /readyz", s.handleReadyz)
 	s.mux.HandleFunc("/api/settings/theme", s.requireAdmin(s.handleSetTheme))
 
@@ -1038,7 +1040,7 @@ func definiteAuthAnswer(err error) bool {
 // writeUnavailable answers a request the store could not serve: 503, never 401, so a browser
 // keeps its session and a client its credentials and keys. The cause is logged, never sent.
 func (s *Server) writeUnavailable(w http.ResponseWriter, err error) {
-	log.Printf("[API] store unavailable: %v", err)
+	log.Printf("[API] store unavailable: %s", store.LogError(err))
 	w.Header().Set("Retry-After", "5")
 	s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": s.config.Server.AppName + " is temporarily unavailable; try again", "code": "unavailable"})
 }

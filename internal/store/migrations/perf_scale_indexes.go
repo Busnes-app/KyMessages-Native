@@ -3,6 +3,7 @@ package migrations
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"time"
@@ -98,6 +99,21 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
+// liftTimeouts takes the pool's own lock and statement limits (store.setTimeouts) off conn: a
+// migration may wait for another replica's and run for as long as the table needs. RESET keeps what
+// the operator chose. The caller discards conn, so the pool never hands it out without its limits.
+func liftTimeouts(ctx context.Context, conn *sql.Conn) error {
+	if _, err := conn.ExecContext(ctx, `RESET lock_timeout; RESET statement_timeout`); err != nil {
+		return fmt.Errorf("lift time limits: %w", err)
+	}
+	return nil
+}
+
+// discard closes conn instead of giving it back to the pool.
+func discard(conn *sql.Conn) {
+	_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+}
+
 // EnsurePostgresOnlineIndexes runs idempotent, non-transactional CONCURRENTLY index builds,
 // redundant index drops, and online table storage option updates after schema migrations complete.
 // Replicas coordinate via a non-blocking schema-scoped advisory lock, recover any pre-existing
@@ -108,6 +124,10 @@ func EnsurePostgresOnlineIndexes(ctx context.Context, db *sql.DB) error {
 		return fmt.Errorf("online index connection: %w", err)
 	}
 	defer conn.Close()
+	defer discard(conn)
+	if err := liftTimeouts(ctx, conn); err != nil {
+		return err
+	}
 
 	// Coordinate concurrent replicas without blocking inside a single query; poll with backoff.
 	lockDelay := 25 * time.Millisecond
@@ -131,9 +151,6 @@ func EnsurePostgresOnlineIndexes(ctx context.Context, db *sql.DB) error {
 	if _, err := conn.ExecContext(ctx, `SET lock_timeout = '`+pgOnlineLockTimeout+`'`); err != nil {
 		return fmt.Errorf("online index set lock_timeout: %w", err)
 	}
-	defer func() {
-		_, _ = conn.ExecContext(context.WithoutCancel(ctx), `RESET lock_timeout`)
-	}()
 
 	for _, spec := range pgOnlineCreateIndexes {
 		if err := ensureOnlineCreateIndex(ctx, conn, spec); err != nil {

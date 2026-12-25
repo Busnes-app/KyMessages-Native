@@ -32,6 +32,7 @@ type fakeVersion struct {
 
 // versionedBucket is a small in-memory versioned S3 bucket ("bucket", path style).
 type versionedBucket struct {
+	onGet       func(ctx context.Context) // runs before a GET is answered
 	mu          sync.Mutex
 	keys        map[string][]fakeVersion // oldest first
 	seq, puts   int
@@ -46,6 +47,9 @@ type versionedBucket struct {
 }
 
 func (b *versionedBucket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet && b.onGet != nil {
+		b.onGet(r.Context())
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	key := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/bucket"), "/")
@@ -201,7 +205,7 @@ func assertNoScratch(t *testing.T, dir string) {
 func TestS3StoreSealsAndServesVerifiedRanges(t *testing.T) {
 	st, bucket, scratch := s3Fixture(t)
 	plain := []byte("<html>untrusted upload must stay an opaque download</html>")
-	res, err := st.Put(objectOrgA, "att_example", bytes.NewReader(plain), 1<<20, PutOptions{})
+	res, err := st.Put(context.Background(), objectOrgA, "att_example", bytes.NewReader(plain), 1<<20, PutOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +216,7 @@ func TestS3StoreSealsAndServesVerifiedRanges(t *testing.T) {
 	if len(vs) != 1 || bytes.Contains(vs[0].body, plain) || len(vs[0].body) != len(plain)+SealedOverhead {
 		t.Fatal("the provider holds plaintext or an unexpected object")
 	}
-	f, size, err := st.Open(objectOrgA, "att_example", int64(len(plain)))
+	f, size, err := st.Open(context.Background(), objectOrgA, "att_example", int64(len(plain)), "reader")
 	if err != nil || size != int64(len(plain)) {
 		t.Fatal(size, err)
 	}
@@ -228,7 +232,7 @@ func TestS3StoreSealsAndServesVerifiedRanges(t *testing.T) {
 	}
 	assertNoScratch(t, scratch)
 	// A key is written once: a second write never adds a version or erases the first.
-	if _, err := st.Put(objectOrgA, "att_example", bytes.NewReader(plain), 1<<20, PutOptions{}); !errors.Is(err, s3.ErrAlreadyExists) {
+	if _, err := st.Put(context.Background(), objectOrgA, "att_example", bytes.NewReader(plain), 1<<20, PutOptions{}); !errors.Is(err, s3.ErrAlreadyExists) {
 		t.Fatalf("overwrite: %v", err)
 	}
 	if len(bucket.versions(objectOrgA+"/att/att_example")) != 1 {
@@ -246,21 +250,21 @@ func TestS3StoreSealsOpaqueUploadsWithoutSniffing(t *testing.T) {
 		t.Fatal(err)
 	}
 	ciphertext := looksLikePNG.Bytes()
-	res, err := st.Put(objectOrgA, "att_sealed", bytes.NewReader(ciphertext), 1<<20, PutOptions{Opaque: true})
+	res, err := st.Put(context.Background(), objectOrgA, "att_sealed", bytes.NewReader(ciphertext), 1<<20, PutOptions{Opaque: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if res.MimeType != "application/octet-stream" || res.SizeBytes != int64(len(ciphertext)) {
 		t.Fatalf("receipt: %+v", res)
 	}
-	if plain, err := st.Put(objectOrgA, "att_sniffed", bytes.NewReader(ciphertext), 1<<20, PutOptions{}); err != nil || plain.MimeType != "image/png" {
+	if plain, err := st.Put(context.Background(), objectOrgA, "att_sniffed", bytes.NewReader(ciphertext), 1<<20, PutOptions{}); err != nil || plain.MimeType != "image/png" {
 		t.Fatalf("control: the same bytes without Opaque are sniffed: %+v %v", plain, err)
 	}
 	vs := bucket.versions(objectOrgA + "/att/att_sealed")
 	if len(vs) != 1 || bytes.Contains(vs[0].body, ciphertext[:16]) || len(vs[0].body) != len(ciphertext)+SealedOverhead {
 		t.Fatal("the provider holds the client's bytes without the outer seal")
 	}
-	f, _, err := st.Open(objectOrgA, "att_sealed", int64(len(ciphertext)))
+	f, _, err := st.Open(context.Background(), objectOrgA, "att_sealed", int64(len(ciphertext)), "reader")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -274,28 +278,28 @@ func TestS3StoreSealsOpaqueUploadsWithoutSniffing(t *testing.T) {
 
 func TestS3StoreRefusesCrossOrgAndTamperedObjects(t *testing.T) {
 	st, bucket, scratch := s3Fixture(t)
-	if _, err := st.Put(objectOrgA, "att_example", strings.NewReader("org A's file"), 1<<20, PutOptions{}); err != nil {
+	if _, err := st.Put(context.Background(), objectOrgA, "att_example", strings.NewReader("org A's file"), 1<<20, PutOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	// org B's path serving org A's sealed bytes: the org-bound tag refuses it.
 	bucket.mu.Lock()
 	bucket.substitute[cellPath(objectOrgB+"/att/att_example")] = cellPath(objectOrgA + "/att/att_example")
 	bucket.mu.Unlock()
-	if f, _, err := st.Open(objectOrgB, "att_example", int64(len("org A's file"))); !errors.Is(err, errObjectIntegrity) || f != nil {
+	if f, _, err := st.Open(context.Background(), objectOrgB, "att_example", int64(len("org A's file")), "reader"); !errors.Is(err, errObjectIntegrity) || f != nil {
 		t.Fatalf("cross-org substitution: %v", err)
 	}
 	bucket.mu.Lock()
 	bucket.corrupt = true
 	bucket.mu.Unlock()
-	if f, _, err := st.Open(objectOrgA, "att_example", int64(len("org A's file"))); !errors.Is(err, errObjectIntegrity) || f != nil {
+	if f, _, err := st.Open(context.Background(), objectOrgA, "att_example", int64(len("org A's file")), "reader"); !errors.Is(err, errObjectIntegrity) || f != nil {
 		t.Fatalf("tampered object: %v", err)
 	}
 	for _, org := range []string{"default", "../escape", "", "00000000-0000-4000-8000-0000000000c1"} {
-		if _, err := st.Put(org, "att_example", strings.NewReader("x"), 1<<20, PutOptions{}); err == nil {
+		if _, err := st.Put(context.Background(), org, "att_example", strings.NewReader("x"), 1<<20, PutOptions{}); err == nil {
 			t.Fatalf("org %q: %v", org, err)
 		}
 	}
-	if _, err := st.Put(objectOrgA, "att_too_large", bytes.NewReader(make([]byte, 1025)), 1<<20, PutOptions{}); !errors.Is(err, ErrTooLarge) {
+	if _, err := st.Put(context.Background(), objectOrgA, "att_too_large", bytes.NewReader(make([]byte, 1025)), 1<<20, PutOptions{}); !errors.Is(err, ErrTooLarge) {
 		t.Fatal(err)
 	}
 	if bucket.puts != 1 {
@@ -307,7 +311,7 @@ func TestS3StoreRefusesCrossOrgAndTamperedObjects(t *testing.T) {
 func TestS3StoreDeleteRetainsEraseAndPrefixRemoveEveryVersion(t *testing.T) {
 	st, bucket, _ := s3Fixture(t)
 	for _, k := range []struct{ org, key string }{{objectOrgA, "att_keep"}, {objectOrgA, "att_gone"}, {objectOrgA, "att_gone2"}, {objectOrgB, "att_other"}} {
-		if _, err := st.Put(k.org, k.key, strings.NewReader("bytes of "+k.key), 1<<20, PutOptions{}); err != nil {
+		if _, err := st.Put(context.Background(), k.org, k.key, strings.NewReader("bytes of "+k.key), 1<<20, PutOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -315,7 +319,7 @@ func TestS3StoreDeleteRetainsEraseAndPrefixRemoveEveryVersion(t *testing.T) {
 	if err := st.Delete(objectOrgA, "att_gone"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := st.Open(objectOrgA, "att_gone", int64(len("bytes of att_gone"))); !errors.Is(err, os.ErrNotExist) {
+	if _, _, err := st.Open(context.Background(), objectOrgA, "att_gone", int64(len("bytes of att_gone")), "reader"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("deleted file still served: %v", err)
 	}
 	if vs := bucket.versions(objectOrgA + "/att/att_gone"); len(vs) != 2 || vs[0].marker || !vs[1].marker {
@@ -342,7 +346,7 @@ func TestS3StoreDeleteRetainsEraseAndPrefixRemoveEveryVersion(t *testing.T) {
 			t.Fatalf("purge left %s: %+v", k, vs)
 		}
 	}
-	if f, _, err := st.Open(objectOrgB, "att_other", int64(len("bytes of att_other"))); err != nil {
+	if f, _, err := st.Open(context.Background(), objectOrgB, "att_other", int64(len("bytes of att_other")), "reader"); err != nil {
 		t.Fatal("purge reached another org", err)
 	} else {
 		f.Close()
@@ -356,7 +360,7 @@ func TestS3StoreDeleteRetainsEraseAndPrefixRemoveEveryVersion(t *testing.T) {
 func TestS3StoreErasesAWriteWithoutVersion(t *testing.T) {
 	st, bucket, scratch := s3Fixture(t)
 	bucket.omitVersion = true
-	if _, err := st.Put(objectOrgA, "att_unversioned", strings.NewReader("must not linger"), 1<<20, PutOptions{}); !errors.Is(err, errObjectReceipt) {
+	if _, err := st.Put(context.Background(), objectOrgA, "att_unversioned", strings.NewReader("must not linger"), 1<<20, PutOptions{}); !errors.Is(err, errObjectReceipt) {
 		t.Fatal(err)
 	}
 	if vs := bucket.versions(objectOrgA + "/att/att_unversioned"); len(vs) != 0 {
@@ -383,7 +387,7 @@ func TestS3StoreSweepsStaleScratch(t *testing.T) {
 func TestS3StoreRefusesANullVersion(t *testing.T) {
 	st, bucket, scratch := s3Fixture(t)
 	bucket.nullVersion = true
-	if _, err := st.Put(objectOrgA, "att_nullversion", strings.NewReader("must not linger"), 1<<20, PutOptions{}); !errors.Is(err, errObjectReceipt) {
+	if _, err := st.Put(context.Background(), objectOrgA, "att_nullversion", strings.NewReader("must not linger"), 1<<20, PutOptions{}); !errors.Is(err, errObjectReceipt) {
 		t.Fatal(err)
 	}
 	if vs := bucket.versions(objectOrgA + "/att/att_nullversion"); len(vs) != 0 {
@@ -395,7 +399,7 @@ func TestS3StoreRefusesANullVersion(t *testing.T) {
 // A local copy that cannot be written (scratch full) fails the download and leaves nothing.
 func TestS3StoreOpenFailsWhenScratchWriteFails(t *testing.T) {
 	st, _, scratch := s3Fixture(t)
-	if _, err := st.Put(objectOrgA, "att_scratchfull", strings.NewReader("verified bytes"), 1<<20, PutOptions{}); err != nil {
+	if _, err := st.Put(context.Background(), objectOrgA, "att_scratchfull", strings.NewReader("verified bytes"), 1<<20, PutOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	createVerified = func(dir, pattern string) (*os.File, error) {
@@ -407,7 +411,7 @@ func TestS3StoreOpenFailsWhenScratchWriteFails(t *testing.T) {
 		return os.Open(f.Name()) // read-only: every Write fails
 	}
 	t.Cleanup(func() { createVerified = os.CreateTemp })
-	if f, _, err := st.Open(objectOrgA, "att_scratchfull", int64(len("verified bytes"))); err == nil || f != nil {
+	if f, _, err := st.Open(context.Background(), objectOrgA, "att_scratchfull", int64(len("verified bytes")), "reader"); err == nil || f != nil {
 		t.Fatalf("download succeeded without its local copy: %v", err)
 	}
 	assertNoScratch(t, scratch)
@@ -418,23 +422,23 @@ func TestS3StoreOpenFailsWhenScratchWriteFails(t *testing.T) {
 func TestS3StoreLowerUploadLimitKeepsExistingFiles(t *testing.T) {
 	st, _, _ := s3Fixture(t)
 	body := bytes.Repeat([]byte("k"), 1000)
-	if _, err := st.Put(objectOrgA, "att_bigger", bytes.NewReader(body), 1<<20, PutOptions{}); err != nil {
+	if _, err := st.Put(context.Background(), objectOrgA, "att_bigger", bytes.NewReader(body), 1<<20, PutOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	lowered, err := NewS3Store(st.client, "kymessages", bytes.Repeat([]byte{1}, 32), fixtureCell, t.TempDir(), 16)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f, size, err := lowered.Open(objectOrgA, "att_bigger", int64(len(body)))
+	f, size, err := lowered.Open(context.Background(), objectOrgA, "att_bigger", int64(len(body)), "reader")
 	if err != nil || size != int64(len(body)) {
 		t.Fatalf("existing file unreadable after a lower limit: %d %v", size, err)
 	}
 	f.Close()
-	if _, err := lowered.Put(objectOrgA, "att_new_big", bytes.NewReader(body), 1<<20, PutOptions{}); !errors.Is(err, ErrTooLarge) {
+	if _, err := lowered.Put(context.Background(), objectOrgA, "att_new_big", bytes.NewReader(body), 1<<20, PutOptions{}); !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("lowered limit not applied to a new upload: %v", err)
 	}
 	for _, wrong := range []int64{999, 1001, 0, 200 << 20} {
-		if f, _, err := lowered.Open(objectOrgA, "att_bigger", wrong); !errors.Is(err, errObjectIntegrity) || f != nil {
+		if f, _, err := lowered.Open(context.Background(), objectOrgA, "att_bigger", wrong, "reader"); !errors.Is(err, errObjectIntegrity) || f != nil {
 			t.Fatalf("recorded size %d: %v", wrong, err)
 		}
 	}

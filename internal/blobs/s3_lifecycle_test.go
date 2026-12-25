@@ -2,6 +2,7 @@ package blobs
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"testing"
 )
@@ -35,10 +36,10 @@ func (b *versionedBucket) expire() {
 // removed every data version; it never asks for a version delete (which the policy denies).
 func TestS3StoreLifecycleErase(t *testing.T) {
 	st, bucket := lifecycleFixture(t)
-	if _, err := st.Put(objectOrgA, "att_life", bytes.NewReader([]byte("gone later")), 1<<20, PutOptions{}); err != nil {
+	if _, err := st.Put(context.Background(), objectOrgA, "att_life", bytes.NewReader([]byte("gone later")), 1<<20, PutOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.Put(objectOrgA, "att_life_longer", bytes.NewReader([]byte("kept")), 1<<20, PutOptions{}); err != nil {
+	if _, err := st.Put(context.Background(), objectOrgA, "att_life_longer", bytes.NewReader([]byte("kept")), 1<<20, PutOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.Erase(objectOrgA, "att_life"); !errors.Is(err, ErrErasurePending) {
@@ -70,7 +71,7 @@ func TestS3StoreLifecycleErase(t *testing.T) {
 func TestS3StoreLifecycleDeletePrefix(t *testing.T) {
 	st, bucket := lifecycleFixture(t)
 	for _, k := range []struct{ org, key string }{{objectOrgA, "att_prefix1"}, {objectOrgA, "att_prefix2"}, {objectOrgB, "att_prefix1"}} {
-		if _, err := st.Put(k.org, k.key, bytes.NewReader([]byte("x")), 1<<20, PutOptions{}); err != nil {
+		if _, err := st.Put(context.Background(), k.org, k.key, bytes.NewReader([]byte("x")), 1<<20, PutOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -101,7 +102,7 @@ func TestS3StoreLifecycleDeletePrefix(t *testing.T) {
 func TestS3StoreLifecycleHidesAWriteWithoutVersion(t *testing.T) {
 	st, bucket := lifecycleFixture(t)
 	bucket.omitVersion = true
-	if _, err := st.Put(objectOrgA, "att_noreceipt", bytes.NewReader([]byte("x")), 1<<20, PutOptions{}); !errors.Is(err, errObjectReceipt) {
+	if _, err := st.Put(context.Background(), objectOrgA, "att_noreceipt", bytes.NewReader([]byte("x")), 1<<20, PutOptions{}); !errors.Is(err, errObjectReceipt) {
 		t.Fatalf("put: %v", err)
 	}
 	if vs := bucket.versions(objectOrgA + "/att/att_noreceipt"); len(vs) != 2 || !vs[1].marker || bucket.versionDeletes != 0 {
@@ -116,7 +117,7 @@ func TestS3StoreDeleteModeUnchanged(t *testing.T) {
 	if st.LifecycleErasure() {
 		t.Fatal("lifecycle erasure is on by default")
 	}
-	if _, err := st.Put(objectOrgA, "att_delete", bytes.NewReader([]byte("x")), 1<<20, PutOptions{}); err != nil {
+	if _, err := st.Put(context.Background(), objectOrgA, "att_delete", bytes.NewReader([]byte("x")), 1<<20, PutOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	bucket.mu.Lock()
