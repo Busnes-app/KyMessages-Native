@@ -103,6 +103,8 @@ type Store interface {
 	GuestSessions() *GuestSessionStore
 	Driver() string
 	Ping(ctx context.Context) error
+	// Reachable is Ping for a probe: ErrPoolBusy when it only waited for a free connection.
+	Reachable(ctx context.Context) error
 	Close() error
 }
 

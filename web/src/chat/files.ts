@@ -21,6 +21,7 @@ import {
   type FileDescriptor,
   type SealedBlob,
 } from '../crypto/attachments';
+import { sleep } from '../crypto/records';
 import { deleteAttachment } from './client';
 import { attachmentUrl, parseAttachment, type ChatAttachment } from './types';
 
@@ -33,6 +34,20 @@ const HEADER_BYTES = 256 << 10;
 // time to fetch it at 64 KiB/s), is given up.
 const STALL_MS = 30_000;
 const deadlineMs = (bytes: number) => 30_000 + Math.ceil(bytes / 64);
+// A server that handles as many files as it can asks to come back within seconds.
+const BUSY_TRIES = 3;
+const BUSY_MAX_S = 10;
+
+/** Sends a request again while the server has no room for the file and says when to return. */
+async function whenRoom(ask: () => Promise<Response>, signal?: AbortSignal): Promise<Response> {
+  for (let tries = 1; ; tries++) {
+    const res = await ask();
+    const after = Number(res.headers.get('Retry-After'));
+    if (res.status !== 503 || !(after > 0 && after <= BUSY_MAX_S) || tries === BUSY_TRIES) return res;
+    void res.body?.cancel();
+    await sleep(after * 1000, signal);
+  }
+}
 
 /**
  * Runs at most `n` tasks at once, in call order. A finished task hands its slot straight to the
@@ -123,12 +138,12 @@ async function makeThumbnail(file: Blob): Promise<Thumbnail | undefined> {
 async function uploadCiphertext(roomId: string, ciphertext: Uint8Array<ArrayBuffer>, signal?: AbortSignal): Promise<ChatAttachment> {
   const form = new FormData();
   form.append('file', new Blob([ciphertext], { type: 'application/octet-stream' }), 'encrypted.bin');
-  const res = await secureFetch(`/api/v1/rooms/${encodeURIComponent(roomId)}/attachments?encrypted=1`, {
+  const res = await whenRoom(() => secureFetch(`/api/v1/rooms/${encodeURIComponent(roomId)}/attachments?encrypted=1`, {
     method: 'POST',
     credentials: 'same-origin',
     body: form,
     signal,
-  });
+  }), signal);
   if (!res.ok) throw new Error(await errorMessage(res, 'Could not upload file'));
   return parseAttachment(obj(await res.json()).attachment);
 }
@@ -253,8 +268,10 @@ async function download<T>(id: string, size: number, signal: AbortSignal | undef
   const deadline = setTimeout(() => late.abort(new DownloadFailed(0, 'The download took too long.')), deadlineMs(size));
   const done = AbortSignal.any(signal ? [signal, stall.signal, late.signal] : [stall.signal, late.signal]);
   try {
-    progress();
-    const res = await fetch(attachmentUrl(id), { credentials: 'same-origin', cache: 'no-store', signal: done });
+    const res = await whenRoom(() => {
+      progress();
+      return fetch(attachmentUrl(id), { credentials: 'same-origin', cache: 'no-store', signal: done });
+    }, done);
     if (!res.ok) throw new DownloadFailed(res.status, res.status === 404 ? 'This file is no longer available.' : 'Could not download this file.');
     const bytes = await readExactly(res, size, progress, done);
     clearTimeout(timer);
