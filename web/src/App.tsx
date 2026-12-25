@@ -23,8 +23,9 @@ import './ky-ui/navigation.css';
 import './ky-ui/shell.css';
 import { errorMessage, secureFetch } from './api';
 import { browserPushEndpoint, closeShownNotifications, unsubscribeBrowserPush } from './chat/push';
-import { announceSignOut, forgetSearchIndex, onSignOutElsewhere } from './chat/searchIndex';
-import { abandonDevice, forgetCryptoStore, retireDevice } from './chat/e2ee';
+import { announceSignOut, closeSearchIndex, forgetOtherSearchIndexes, forgetSearchIndex, onSignOutElsewhere } from './chat/searchIndex';
+import { abandonDevice, closeDevice, forgetCryptoStore, forgetOtherCryptoStores, retireDevice } from './chat/e2ee';
+import { allDone, dataMark, deleteData, mustDelete, startData } from './localData';
 import { parseSessionKeyring, parseSettings, parseUser, type SessionUser, type SiteSettings } from './dto';
 import { clearKeyring, initKeyring } from './chat/keyring';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -37,6 +38,19 @@ import { isOrgNotActive, orgRetryMs, type Unavailable } from './orgActive';
 
 /** While the server cannot check the session: not signed out, so nothing is cleared. */
 const UNAVAILABLE = `${names.chat} is temporarily unavailable. Trying again…`;
+
+const ENDED = 'Your session ended. Sign in again to continue.';
+const NOT_DELETED = `This browser could not delete all of its local message data: close every ${names.chat} tab, then sign in and out again.`;
+
+/** Both local stores go: the search index (readable history) and the device's keys. */
+const wipe = (device: () => Promise<void>) => deleteData(() => allDone([forgetSearchIndex(), device()]));
+
+/** Before anything of the person who signed in opens: nothing that others left here stays. */
+async function enter(u: SessionUser, res?: Response): Promise<void> {
+  const id = u.id;
+  if (id === undefined) return;
+  await startData(res, () => allDone([forgetSearchIndex(), forgetCryptoStore()]), () => allDone([forgetOtherSearchIndexes(id), forgetOtherCryptoStores(id)]));
+}
 
 /** Instead of the app, while the organization is not active: the session and everything kept in
  * this browser stay, and the page goes on by itself once it is active again. */
@@ -67,18 +81,22 @@ export const App: React.FC = () => {
   // Leaving the signed-in app: unmount it (so nothing reopens the search index), then delete the
   // index and say if that failed, so a shared browser is not left holding readable history.
   // `device` cleans up this browser's encryption device: deleted on sign-out, abandoned (retired
-  // after the next sign-in) when the session was revoked and can no longer delete it.
-  const leave = useCallback(async (message: string, device: () => Promise<void>) => {
+  // after the next sign-in) when the session was revoked and can no longer delete it. Without it the
+  // session only ran out: both stay for the next sign-in, closed.
+  const leave = useCallback(async (message: string, device?: () => Promise<void>) => {
     setActiveCallSummary(null);
     setSuiteApps([]);
     setManualHostedSignIn(true);
     setUser(null);
     setExportOnly(false);
     void clearKeyring();
-    // Both local stores go: the search index (readable history) and the device's keys.
-    const results = await Promise.allSettled([forgetSearchIndex(), device()]);
-    if (results.every((r) => r.status === 'fulfilled')) setNotice(message);
-    else setNotice(`${message} This browser could not delete all of its local message data: close every ${names.chat} tab, then sign in and out again.`.trim());
+    if (!device) {
+      closeDevice();
+      await closeSearchIndex();
+      setNotice(message);
+      return;
+    }
+    await wipe(device).then(() => setNotice(message), () => setNotice(`${message} ${NOT_DELETED}`.trim()));
   }, []);
 
   // A sign-out in another tab signs this one out too, even if its WebSocket missed the revocation.
@@ -141,22 +159,25 @@ export const App: React.FC = () => {
         // What /api/auth/me said, read only from an answer of the expected shape. Anything else
         // (a 503 while the server cannot reach its database, another body, no answer at all)
         // says nothing about the session: no sign-out, the keyring key stays, and we ask again.
-        let me: { authenticated: boolean; body: { user?: unknown; keyring?: unknown; export_only?: unknown } } | null = null;
+        let me: { authenticated: boolean; body: { user?: unknown; keyring?: unknown; export_only?: unknown; reason?: unknown } } | null = null;
         let loaded: ReturnType<typeof parseSettings> | null = null;
         let retryAfter = 0;
         let inactive = false;
+        let meResp: Response | undefined;
+        const mark = dataMark();
         try {
           const [authResp, setResp] = useResponses(
             await fetch('/api/auth/me'),
             await fetch('/api/settings')
           );
+          meResp = authResp;
           loaded = setResp.ok ? parseSettings(await setResp.json()) : null;
           retryAfter = Math.max(Number(authResp.headers.get('Retry-After')) || 0, Number(setResp.headers.get('Retry-After')) || 0);
           inactive = await isOrgNotActive(authResp);
           if (authResp.ok) {
             const a: unknown = await authResp.json();
             if (typeof a === 'object' && a !== null && 'authenticated' in a && typeof a.authenticated === 'boolean') {
-              me = { authenticated: a.authenticated, body: a as { user?: unknown; keyring?: unknown; export_only?: unknown } };
+              me = { authenticated: a.authenticated, body: a as { user?: unknown; keyring?: unknown; export_only?: unknown; reason?: unknown } };
             }
           }
         } catch {
@@ -180,6 +201,14 @@ export const App: React.FC = () => {
           // back-channel logout): the cached key goes too, whatever /api/settings answered.
           await clearKeyring();
         }
+        if (!me.authenticated && meResp) {
+          if (dataMark() !== mark) {
+            again = true; // another tab signed in or out meanwhile
+            askAgain(0);
+            return;
+          }
+          if (mustDelete(me.body.reason, meResp)) await wipe(abandonDevice).catch(() => setNotice(NOT_DELETED));
+        }
         if (!loaded) {
           // Without the settings neither the sign-in nor the keyring can start: ask again.
           setError(UNAVAILABLE);
@@ -195,6 +224,7 @@ export const App: React.FC = () => {
           if (loaded.keyring && u.org_id && u.sso_subject) {
             await initKeyring(loaded.keyring, { orgId: u.org_id, userId: u.sso_subject }, parseSessionKeyring(me.body.keyring));
           }
+          await enter(u, meResp);
           setExportOnly(me.body.export_only === true);
           setUser(u);
         }
@@ -328,8 +358,10 @@ export const App: React.FC = () => {
         onSuccess={(u) => {
           setNotice('');
           setError('');
-          setUser(u);
-          void loadSettings();
+          void enter(u).then(() => {
+            setUser(u);
+            void loadSettings();
+          });
         }}
       />}
       </>
@@ -389,7 +421,7 @@ export const App: React.FC = () => {
             onLogout={handleLogout}
             onActiveCallChange={setActiveCallSummary}
             onUnavailableChange={setUnavailable}
-            onAuthRevoked={() => void leave('Your session ended. Sign in again to continue.', abandonDevice)}
+            onAuthRevoked={(keep) => void leave(ENDED, keep ? undefined : abandonDevice)}
           />
         </ErrorBoundary>
       </div>

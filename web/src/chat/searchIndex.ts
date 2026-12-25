@@ -5,6 +5,7 @@
 import { OLDER, revisionKey, versionAfter, type RevisionRecord } from '../crypto/records';
 import { copyVersion, replaces, type CopyVersion } from './state';
 import type { ChatMessage } from './types';
+import { allDone } from '../localData';
 
 const STORE = 'messages';
 const META = 'meta';
@@ -419,21 +420,26 @@ export function searchIndexFor(userId: string): Promise<SearchIndex> {
  * user's goes by name too: Firefox's list can leave out one just being created.
  */
 export async function forgetSearchIndex(): Promise<void> {
-  const opening = current;
   const own = currentUser;
+  await closeSearchIndex();
+  if (typeof indexedDB === 'undefined') return;
+  await allDone([own ? deleteSearchIndex(own) : undefined, forgetOtherSearchIndexes(own)]);
+}
+
+/** Closes the open index and keeps it: the session only ran out. */
+export async function closeSearchIndex(): Promise<void> {
+  const opening = current;
   current = undefined;
   currentIndex = undefined;
   currentUser = '';
   await opening?.then((i) => i.close()).catch(() => undefined);
+}
+
+/** Deletes every search index in this browser but userId's, who is signing in; rejects if one remains. */
+export async function forgetOtherSearchIndexes(userId: string): Promise<void> {
   if (typeof indexedDB === 'undefined') return;
-  const listed = async () => {
-    const users = (await indexedDB.databases()).filter((d) => d.name?.startsWith(PREFIX)).map((d) => d.name!.slice(PREFIX.length));
-    return Promise.allSettled(users.filter((u) => u !== own).map(deleteSearchIndex));
-  };
-  const [mine, others] = await Promise.allSettled([own ? deleteSearchIndex(own) : undefined, listed()]);
-  const results = [mine, others, ...(others.status === 'fulfilled' ? others.value : [])];
-  const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
-  if (failed) throw failed.reason;
+  const users = (await indexedDB.databases()).filter((d) => d.name?.startsWith(PREFIX)).map((d) => d.name!.slice(PREFIX.length));
+  await allDone(users.filter((u) => u !== userId).map(deleteSearchIndex));
 }
 
 // Sign-out in one tab signs out the others, even one whose WebSocket missed the revocation.

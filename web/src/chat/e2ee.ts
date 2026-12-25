@@ -12,7 +12,7 @@ import { loadCrypto } from '../crypto/index';
 import { expectOriginal, messageFiles, needsOriginal, type MessageFiles, type OpenedEnvelope } from '../crypto/attachments';
 import { ensurePQC, loadPQC, type BotDevice, type Hybrid } from '../pqc/index';
 import { isTransient, OLDER, Transient, type RevisionRecord } from '../crypto/records';
-import { copyHistory, type CryptoStore, deleteCryptoStores, openCryptoStore, openExistingStore, storedDevices } from '../crypto/store';
+import { copyHistory, type CryptoStore, deleteCryptoStore, deleteCryptoStores, deleteOtherCryptoStores, openCryptoStore, openExistingStore, storedDevices } from '../crypto/store';
 import type { UnsentMessage } from '../crypto/unsent';
 import { parseRoomDetail, withOpened, type ChatMessage, type E2EEState, type OpenedCopy } from './types';
 
@@ -455,6 +455,9 @@ let deletedElsewhere = false;
 
 class Cancelled extends Error {}
 
+/** The session was over before this tab made its device: it made none. */
+export class SignedOut extends Error {}
+
 /** Opens (once) the device for userId: loads the crypto core, restores or creates keys, then reads waiting mail. */
 export function startE2EE(userId: string): Promise<CryptoEngine> {
   // A reset under way finishes first; a sign-out or account switch meanwhile never starts this user again.
@@ -497,6 +500,15 @@ export function startE2EE(userId: string): Promise<CryptoEngine> {
       live();
     }
     entry.store = s;
+    // A tab that comes late (it loaded before a sign-out in another) must not make a new device
+    // after it. Asked once the store exists: a sign-out from here on deletes the store it finds.
+    if (!(await s.get('device')) && obj(await call('/api/auth/me', 'GET', undefined, entry.controller.signal)).authenticated === false) {
+      const empty = (await s.list('')).length === 0; // this start created it
+      s.close();
+      if (empty) await deleteCryptoStore(userId);
+      throw new SignedOut('You are signed out');
+    }
+    live();
     void keepStorage();
     // Another tab deleted the store on sign-out: drop this engine, so the next use
     // starts afresh instead of writing to a closed or deleted store.
@@ -1249,13 +1261,28 @@ const DEVICE_READ_MS = 1000;
 
 export async function forgetCryptoStore(): Promise<void> {
   const own = session?.userId;
+  closeDevice();
+  deletedElsewhere = false;
+  await rememberDevices();
+  await deleteCryptoStores(own);
+}
+
+/** Best effort: a device read that fails or stalls must never stop the wipe. */
+async function rememberDevices(except?: string): Promise<void> {
+  const devices = await Promise.race([storedDevices().catch(() => []), new Promise<[]>((r) => setTimeout(r, DEVICE_READ_MS, []))]);
+  for (const d of devices) if (d.user_id !== except && !settled.has(retireKey(d))) saveAbandoned(d);
+}
+
+/** forgetCryptoStore for everybody but userId, who is signing in here. */
+export async function forgetOtherCryptoStores(userId: string): Promise<void> {
+  await rememberDevices(userId);
+  await deleteOtherCryptoStores(userId);
+}
+
+/** Stops the device and keeps its store: the session only ran out. */
+export function closeDevice(): void {
   stopE2EE();
   endSession();
-  deletedElsewhere = false;
-  // Best effort: a device read that fails or stalls must never stop the wipe.
-  const devices = await Promise.race([storedDevices().catch(() => []), new Promise<[]>((r) => setTimeout(r, DEVICE_READ_MS, []))]);
-  for (const d of devices) if (!settled.has(retireKey(d))) saveAbandoned(d);
-  await deleteCryptoStores(own);
 }
 
 /**

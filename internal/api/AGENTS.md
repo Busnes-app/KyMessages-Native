@@ -35,8 +35,9 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
 - A live socket whose session only expired (`chat.ErrSessionExpired`, from the hub's sweep or
   `ExpireSession`) closes with 1008. An app's socket (`chat.NativeApp`: opened with a Bearer token, so a phone paired by its code too) gets no
   `auth.revoked` first, because apps delete their local data on it; its reconnect is answered 401
-  `session_expired`. A browser still gets `auth.revoked` (`TestHubExpiredSessionClosesAnAppWithoutAuthRevoked`),
-  except on the session that `RenewSession` names: its browser has a new one and only reconnects.
+  `session_expired`. A browser gets `auth.revoked` from `ExpireSession` only (an event ended the session,
+  `TestHubExpiredSessionClosesAnAppWithoutAuthRevoked`): after the sweep, and on the session that
+  `RenewSession` names, it reconnects or asks `/api/auth/me` how the session ended.
 - `POST /api/sso/kyidentity/logout` is public and CSRF-exempt: its credential is the verified
   logout_token form field (64 KiB maximum, exactly one). Refused tokens/replays return 400;
   unavailable storage returns 503. Tokens are checked first, 8 at a time, and only invalid ones are limited: 400, then 429 after 60 a minute from
@@ -81,7 +82,11 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
 - POST `/api/auth/change-password` accepts a restricted local session, current password and a different policy-valid new password. Browser CSRF and per-IP/account limits apply. Success ends all sessions as expired (apps keep their data) and requires sign-in again; flagged sessions get `password_change_required` on protected routes and public-only settings.
 - All JSON API endpoints return structured errors `{"error": "message"}` upon failure.
 - `/api/auth/me` returns `Cache-Control: no-store` for both signed-in and anonymous
-  responses so browser device setup never uses cached account status.
+  responses so browser device setup never uses cached account status. For the cookie of a session that is
+  over it adds only `reason`: `ended` (something ended it: the browser deletes its local data) or
+  `expired` (it ran out, or its org is paused: the browser keeps it); none when that is not on record,
+  503 when it cannot be read. The cookies outlive the session by `auth.EndedCookieTTL` for this and open
+  no other route (`session_end_reason_test.go`).
 - Non-API routes fall back to serving `web.Handler()` for client-side SPA routing. Unmatched `/api/` paths answer a JSON 404 (`Unknown API endpoint`), never the SPA's 200, so a webhook sender on a retired or mistyped route retries instead of being falsely acknowledged (`TestUnknownAPIPathIsNotAcknowledged`). A wrong method on an `/api/` route also gets this 404 rather than 405.
 - New routes are unauthenticated only by deliberate choice; privileged ones are registered wrapped in `s.requireAdmin` in `routes()`, so the trust level of every route is readable in one place.
 - Deposit, export and drill return 413 for oversized snapshots through `writeTooLarge`, which

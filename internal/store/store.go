@@ -474,6 +474,10 @@ type SessionStore interface {
 	SSOLogoutAccount(ctx context.Context, subject, orgID string) (string, error)
 	// ApplySSOSignInAgain is ApplySSOLogout with the sessions ended as expired, not as revoked.
 	ApplySSOSignInAgain(ctx context.Context, issuer, subject, orgID, sid, jti string, issuedAt int64) (string, []string, error)
+	ApplySSOOrgPause(ctx context.Context, issuer, subject, orgID, sid, jti string, issuedAt int64) (string, []string, error)
+	// SessionEndReason is what the browser whose cookie names an ended session is told: "ended",
+	// "expired" or "".
+	SessionEndReason(ctx context.Context, tokenHash string) (string, error)
 	CreateSession(ctx context.Context, s *Session, expectedPasswordHash string) error
 	GetSession(ctx context.Context, tokenHash string) (*Session, error)
 	// TouchSession slides a session's idle expiry forward (never past its hard cap) and records activity.

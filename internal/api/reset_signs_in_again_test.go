@@ -66,6 +66,7 @@ func TestMFAResetOrAnotherRoleAsksForANewSignIn(t *testing.T) {
 				ctx := context.Background()
 				e := env(t)
 				phone, other, revision := e.tok, "", 1
+				browser := newBrowserSession(t, e.st, "", e.user, "", time.Hour)
 				send := func(kind string, active bool) {
 					t.Helper()
 					revision++
@@ -138,6 +139,10 @@ func TestMFAResetOrAnotherRoleAsksForANewSignIn(t *testing.T) {
 					if got := strings.TrimSpace(requestAnswer(doBearerJSON(t, e.srv, http.MethodGet, "/api/v1/rooms", tok, nil, nil))); got != want {
 						t.Errorf("phone %v: %s, want %s", tok == phone, got, want)
 					}
+				}
+				// A browser deletes its data after any of these.
+				if got := cookieMe(t, e.srv, browser); got != meEnded {
+					t.Errorf("browser: me = %s", got)
 				}
 				if u, err := e.st.Users().GetUserByID(ctx, e.user.ID); err == nil && c.want == expired && u.Status != "active" {
 					t.Errorf("the person is %s", u.Status)
@@ -300,20 +305,7 @@ func TestTurningOnTwoFactorEndsTheOtherSessionsAtOnce(t *testing.T) {
 		return paired.SessionToken
 	}
 	online, offline := phone(), phone()
-	browser := func(c *http.Cookie) *websocket.Conn {
-		t.Helper()
-		dctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		ws, _, err := websocket.Dial(dctx, "ws"+strings.TrimPrefix(ts.URL, "http")+"/api/v1/ws", &websocket.DialOptions{HTTPHeader: http.Header{"Cookie": {c.Name + "=" + c.Value}, "Origin": {cfg.Server.AppURL}}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = ws.CloseNow() })
-		if ev := readWSEvent(t, ws); ev.Type != chat.EventHello {
-			t.Fatalf("first frame = %+v", ev)
-		}
-		return ws
-	}
+	browser := func(c *http.Cookie) *websocket.Conn { return dialBrowser(t, ts, cfg.Server.AppURL, c) }
 	// end reads until the server closes the socket.
 	end := func(ws *websocket.Conn) (told bool, code websocket.StatusCode) {
 		t.Helper()
@@ -337,8 +329,12 @@ func TestTurningOnTwoFactorEndsTheOtherSessionsAtOnce(t *testing.T) {
 	renewed := sessionFrom(t, w)
 
 	expectExpiredClose(t, phoneWS)
-	if told, code := end(otherWS); !told || code != websocket.StatusPolicyViolation {
-		t.Errorf("another browser: auth.revoked %v, close %v, want both", told, code)
+	// The other browser is told, or asks /api/auth/me and hears the same.
+	if _, code := end(otherWS); code != websocket.StatusPolicyViolation {
+		t.Errorf("another browser: close %v, want 1008", code)
+	}
+	if got := cookieMe(t, srv, other); got != `{"authenticated":false,"reason":"ended"}` {
+		t.Errorf("another browser: me = %s", got)
 	}
 	if told, code := end(ownWS); told || code != websocket.StatusPolicyViolation {
 		t.Errorf("this browser: auth.revoked %v, close %v, want only the close", told, code)

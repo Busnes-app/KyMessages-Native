@@ -10,9 +10,9 @@ import (
 // sweep closes the socket with EventUnavailable, never EventAuthRevoked.
 var ErrUnavailable = errors.New("chat: service temporarily unavailable")
 
-// ErrSessionExpired from a session check means the session has ended, but nobody revoked it. An
-// app's socket is then closed without EventAuthRevoked, on which apps delete their local data:
-// the refused reconnect tells it 401 session_expired. A browser is told as before.
+// ErrSessionExpired from a session check means the session has ended, but nobody revoked it. The
+// socket is then closed without EventAuthRevoked, on which clients delete their local data: the
+// refused reconnect tells an app 401 session_expired, and a browser asks /api/auth/me.
 var ErrSessionExpired = errors.New("chat: session expired")
 
 // CloseReasonUnavailable is the close reason sent with StatusTryAgainLater, and only then,

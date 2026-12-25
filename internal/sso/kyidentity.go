@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -623,7 +624,8 @@ func (k *KyIdentityClient) upsertDirectoryUser(ctx context.Context, in Directory
 		}
 	}
 	role, adminIgnored := "user", false
-	if primaryValue(in.Roles) == "admin" {
+	// Wherever it stands: KyIdentity sorts the roles by name and marks the first as primary.
+	if slices.ContainsFunc(in.Roles, func(r scimValue) bool { return r.Value == "admin" }) {
 		if k.tenancy.MayAdminister(orgID) {
 			role = "admin"
 		} else if k.tenancy.IsMultiTenant() {

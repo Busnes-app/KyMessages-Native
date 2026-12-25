@@ -101,6 +101,40 @@ func (d *directory) user(subject string) *store.User {
 	return u
 }
 
+// KyIdentity sends the roles sorted by name with the first one primary, so admin can stand anywhere.
+func TestDirectoryAdminRoleAnywhere(t *testing.T) {
+	t.Parallel()
+	d := newDirectory(t)
+	for i, c := range []struct {
+		roles []string
+		want  string
+	}{
+		{[]string{"accounts", "admin", "support"}, "admin"},
+		{[]string{"accounts", "administrator", "support"}, "user"},
+		{[]string{"admin", "support"}, "admin"},
+		{nil, "user"},
+	} {
+		roles := []map[string]any{}
+		for j, name := range c.roles {
+			roles = append(roles, map[string]any{"value": name, "primary": j == 0})
+		}
+		var body map[string]any
+		if err := json.Unmarshal(scimUser("kid-roles", "", true, int64(i+1)), &body); err != nil {
+			t.Fatal(err)
+		}
+		body["roles"] = roles
+		raw, _ := json.Marshal(body)
+		event := "user.updated"
+		if i == 0 {
+			event = "user.created"
+		}
+		d.must(event, raw)
+		if u := d.user("kid-roles"); u == nil || u.Role != c.want {
+			t.Fatalf("roles %q: account %+v, want %s", c.roles, u, c.want)
+		}
+	}
+}
+
 func TestDirectoryWebhookAppliesKyIdentityEvents(t *testing.T) {
 	t.Parallel()
 	d := newDirectory(t)

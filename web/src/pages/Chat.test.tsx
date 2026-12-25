@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { Chat } from './Chat';
 import { ADDRESS_NOTE, CALL_BLOCKED, CALL_LOST, HybridCallController } from '../rtc/hybridCall';
-import { deliverKey, fakeEnvelope, heldOpenCount, holdFakeOpens, resetFakeE2EE, setFakeIdentity, setFakeStarted, setFakeUnavailable, storeKeySilently } from '../chat/e2eeFake';
+import { deliverKey, fakeEnvelope, heldOpenCount, holdFakeOpens, resetFakeE2EE, setFakeIdentity, setFakeSignedOut, setFakeStarted, setFakeUnavailable, storeKeySilently } from '../chat/e2eeFake';
 
 // Pages run without the WebAssembly core; crypto/engine.test.ts covers the real one.
 vi.mock('../chat/e2ee', () => import('../chat/e2eeFake'));
@@ -742,6 +742,27 @@ describe('Native Chat page', () => {
     act(() => setFakeStarted(true));
     expect(await screen.findByRole('button', { name: /^Yes, set up/ })).toBeTruthy();
     await waitFor(() => expect(screen.queryByText(/Encryption could not start in this browser/)).toBeNull());
+  });
+
+  it.each<[string, unknown, boolean]>([
+    ['something ended it', { authenticated: false, reason: 'ended' }, false], ['it ran out', { authenticated: false, reason: 'expired' }, true],
+  ])('signs out when the session was over before its device started: %s', async (_, me, keep) => {
+    const onAuthRevoked = vi.fn();
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => (String(input) === '/api/v1/bootstrap'
+      ? json({
+        user: { id: 'u_admin', username: 'admin', display_name: 'Admin', role: 'admin' },
+        tenant: { id: 'default', slug: 'default', display_name: 'KyMessages', plan: 'self_hosted' },
+        rooms: [],
+      })
+      : String(input) === '/api/auth/me' ? json(me) : json({ error: 'not found' }, 404))));
+    setFakeSignedOut();
+    try {
+      render(<Chat onAuthRevoked={onAuthRevoked} />);
+      await waitFor(() => expect(onAuthRevoked.mock.calls).toEqual([[keep]]));
+      expect(screen.queryByText(/Encryption could not start in this browser/)).toBeNull();
+    } finally {
+      setFakeStarted(true);
+    }
   });
 
   it('says why an encrypted send from an unverified device failed, and sends on retry once verified', async () => {

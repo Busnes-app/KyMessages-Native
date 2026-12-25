@@ -346,7 +346,16 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 			s.writeAuthError(w, err)
 			return
 		}
-		s.writeJSON(w, http.StatusOK, map[string]bool{"authenticated": false})
+		out := map[string]any{"authenticated": false}
+		reason, rerr := s.sessions.EndReason(r, err)
+		if rerr != nil {
+			s.writeUnavailable(w, rerr)
+			return
+		}
+		if reason != "" {
+			out["reason"] = reason
+		}
+		s.writeJSON(w, http.StatusOK, out)
 		return
 	}
 

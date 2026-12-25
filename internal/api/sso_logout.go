@@ -129,8 +129,7 @@ func (s *Server) handleKyIdentityLogout(w http.ResponseWriter, r *http.Request) 
 		s.writeJSON(w, 200, map[string]bool{"logged_out": false})
 		return
 	}
-	reason := claims.Reason
-	if reason == sso.LogoutOrgNotActive {
+	if claims.Reason == sso.LogoutOrgNotActive {
 		// Nobody signed out: the sessions stay, refused while the org is not active or the person is
 		// store.UserPaused. The subject must belong to the token's org, as for a sign-out.
 		userID, err := s.store.Sessions().SSOLogoutAccount(r.Context(), claims.Subject, claims.OrgID)
@@ -151,13 +150,15 @@ func (s *Server) handleKyIdentityLogout(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		// Nothing refuses the person yet: the directory update that pauses them may be late or lost.
-		// Until it comes only the end of the sessions does: as expired, so the apps keep their data. A
+		// Until it comes only the end of the sessions does: as expired, so apps and browsers keep their data. A
 		// person unknown here gets the fence that refuses a first sign-in already under way.
-		reason = sso.LogoutSignInAgain
 	}
 	apply, closeSockets := s.store.Sessions().ApplySSOLogout, s.chatHub.RevokeSession
-	if reason == sso.LogoutSignInAgain {
+	switch claims.Reason {
+	case sso.LogoutSignInAgain:
 		apply, closeSockets = s.store.Sessions().ApplySSOSignInAgain, s.chatHub.ExpireSession
+	case sso.LogoutOrgNotActive:
+		apply, closeSockets = s.store.Sessions().ApplySSOOrgPause, s.chatHub.RenewSession
 	}
 	userID, hashes, err := apply(r.Context(), s.kyidentity.EffectiveIssuer(), claims.Subject, claims.OrgID, claims.SID, claims.JTI, claims.IssuedAt)
 	if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrAlreadyExists) {

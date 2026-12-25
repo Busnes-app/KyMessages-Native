@@ -39,6 +39,8 @@ function route(server: FakeKeyServer, api: ReturnType<FakeKeyServer['as']>, user
     try {
       const m = /^\/api\/v1\/keys\/devices\/([^/]+)(\/signature)?$/.exec(path);
       switch (`${method} ${path}`) {
+        case 'GET /api/auth/me':
+          return json({ authenticated: true });
         case 'POST /api/v1/keys/upload': {
           const r = await api.upload(body);
           return json({ one_time_key_count: r.count, has_fallback_key: r.fallback });

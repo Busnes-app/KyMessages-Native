@@ -260,7 +260,7 @@ func (c *Client) closeGuest(v guestVerdict) {
 }
 
 // endSession closes the socket of a session that ended, after revokedFrame (EventAuthRevoked)
-// unless it only expired and the client is an app, or a browser that got a new session (RenewSession).
+// unless it only expired and the client is an app, or a browser that must not delete its device (RenewSession).
 func (c *Client) endSession(revokedFrame []byte, expired bool) {
 	if expired && (c.nativeApp || c.renewed.Load()) {
 		c.kick(websocket.StatusPolicyViolation, "session expired")
@@ -487,8 +487,8 @@ func (h *Hub) ExpireSession(ctx context.Context, userID, sessionHash string) err
 	return h.endSession(ctx, userID, sessionRevoke{Session: sessionHash, Expired: true})
 }
 
-// RenewSession closes the sockets of a session whose browser is given a new one in its place: it
-// reconnects with that one. auth.revoked would sign it out and delete its device.
+// RenewSession closes the sockets of an ended session without auth.revoked, on which a browser deletes
+// its device: the browser has a new session and reconnects with it, or it asks how this one ended.
 func (h *Hub) RenewSession(ctx context.Context, userID, sessionHash string) error {
 	return h.endSession(ctx, userID, sessionRevoke{Session: sessionHash, Expired: true, Renewed: true})
 }
@@ -2022,7 +2022,12 @@ func (h *Hub) sweepSessions(ctx context.Context, userID string) {
 				revokedFrame, _ = json.Marshal(Event{Type: EventAuthRevoked})
 			}
 			for _, c := range cs {
-				c.endSession(revokedFrame, expired)
+				if expired {
+					// It may have run out only: a browser asks /api/auth/me how it ended.
+					c.kick(websocket.StatusPolicyViolation, "session expired")
+				} else {
+					c.endSession(revokedFrame, false)
+				}
 			}
 		}
 	}

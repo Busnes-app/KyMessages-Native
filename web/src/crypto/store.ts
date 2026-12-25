@@ -4,6 +4,7 @@
 // only wrapped by a non-extractable AES-GCM key that never leaves this database. Signing out
 // deletes the database.
 
+import { allDone } from '../localData';
 import { StorageUnavailable } from './records';
 
 const DB_PREFIX = 'kymessages-crypto-';
@@ -273,13 +274,13 @@ export function deleteCryptoStore(userId: string): Promise<void> {
  */
 export async function deleteCryptoStores(ownUserId?: string): Promise<void> {
   if (typeof indexedDB === 'undefined') return;
-  const own = ownUserId === undefined ? undefined : DB_PREFIX + ownUserId;
-  const listed = async () => {
-    const dbs = await indexedDB.databases();
-    return Promise.allSettled(dbs.filter((d) => d.name?.startsWith(DB_PREFIX) && d.name !== own).map((d) => deleteDb(d.name!)));
-  };
-  const [mine, others] = await Promise.allSettled([own === undefined ? undefined : deleteDb(own), listed()]);
-  const results = [mine, others, ...(others.status === 'fulfilled' ? others.value : [])];
-  const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
-  if (failed) throw failed.reason;
+  await allDone([ownUserId === undefined ? undefined : deleteCryptoStore(ownUserId), deleteOtherCryptoStores(ownUserId)]);
+}
+
+/** Deletes every crypto store in this browser but this user's; rejects if one remains. */
+export async function deleteOtherCryptoStores(userId?: string): Promise<void> {
+  if (typeof indexedDB === 'undefined') return;
+  const own = userId === undefined ? undefined : DB_PREFIX + userId;
+  const dbs = await indexedDB.databases();
+  await allDone(dbs.filter((d) => d.name?.startsWith(DB_PREFIX) && d.name !== own).map((d) => deleteDb(d.name!)));
 }

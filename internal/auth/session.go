@@ -57,6 +57,10 @@ func SignedOut(err error) bool {
 	return errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrSessionExpired) || errors.Is(err, store.ErrAgentTokenExpired)
 }
 
+// EndedCookieTTL is how long the browser's cookies outlive the session. They open nothing then, but
+// a browser that was closed when its session ended learns from /api/auth/me how (EndReason).
+const EndedCookieTTL = 30 * 24 * time.Hour
+
 type SessionManager struct {
 	store  store.Store
 	config config.SecurityConfig
@@ -241,6 +245,11 @@ func (sm *SessionManager) issueWebSession(ctx context.Context, w http.ResponseWr
 
 	if err := sm.store.Sessions().CreateSession(ctx, sess, user.PasswordHash); err != nil {
 		return nil, "", err
+	}
+
+	cookieExpires = cookieExpires.Add(EndedCookieTTL)
+	if cookieMaxAge > 0 {
+		cookieMaxAge += int(EndedCookieTTL / time.Second)
 	}
 
 	// Set HttpOnly session cookie
@@ -618,6 +627,19 @@ func (sm *SessionManager) authenticateAgent(ctx context.Context, rawToken string
 	}, nil
 }
 
+// EndReason tells a browser how the session of its cookie ended, given the error AuthenticateRequest
+// answered: store.SessionEndReason, or "" without such a cookie.
+func (sm *SessionManager) EndReason(r *http.Request, authErr error) (string, error) {
+	if !errors.Is(authErr, store.ErrSessionRevoked) && !errors.Is(authErr, store.ErrSessionExpired) {
+		return "", nil
+	}
+	cookie, err := r.Cookie(CookieName(SessionCookieName, sm.config))
+	if err != nil {
+		return "", nil
+	}
+	return sm.store.Sessions().SessionEndReason(r.Context(), SessionTokenHash(cookie.Value))
+}
+
 // HasSessionCookie reports whether the request carries a session cookie.
 func (sm *SessionManager) HasSessionCookie(r *http.Request) bool {
 	cookie, err := r.Cookie(CookieName(SessionCookieName, sm.config))
@@ -667,6 +689,7 @@ func (sm *SessionManager) EnsureCSRFCookie(w http.ResponseWriter, r *http.Reques
 	if !sess.HardExpiresAt.IsZero() {
 		expires = sess.HardExpiresAt
 	}
+	expires = expires.Add(EndedCookieTTL)
 	http.SetCookie(w, &http.Cookie{
 		Name:     CookieName(CSRFCookieName, sm.config),
 		Value:    crypto.RandomHex(24),

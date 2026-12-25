@@ -129,8 +129,8 @@ func recordMFAReset(ctx context.Context, st *SQLStore, tx *sql.Tx, provider, sub
 }
 
 // revokeSSOGrants runs inside the directory revision transaction, including its fence and the
-// person's bot tokens (revokeOwnerAgents, whose lock the caller holds). expired is endGrants'.
-func revokeSSOGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string, expired bool) error {
+// person's bot tokens (revokeOwnerAgents, whose lock the caller holds).
+func revokeSSOGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string, end sessionEnd) error {
 	if _, err := tx.ExecContext(ctx, st.rebind("UPDATE users SET password_hash = ? WHERE id = ?"), "revoked:"+rand.Text(), userID); err != nil {
 		return err
 	}
@@ -140,7 +140,7 @@ func revokeSSOGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID strin
 	if err := revokeOwnerAgents(ctx, st, tx, userID); err != nil {
 		return err
 	}
-	return endGrants(ctx, st, tx, userID, expired)
+	return endGrants(ctx, st, tx, userID, end)
 }
 
 func (s *sessionStore) SSOLogoutAccount(ctx context.Context, subject, orgID string) (string, error) {
@@ -164,16 +164,22 @@ func ssoLogoutAccount(ctx context.Context, st *SQLStore, q interface {
 // ApplySSOLogout checks the immutable subject/org binding before spending the jti. The
 // replay record, fence and deletions commit together. Records are deliberately permanent.
 func (s *sessionStore) ApplySSOLogout(ctx context.Context, issuer, subject, orgID, sid, jti string, issuedAt int64) (string, []string, error) {
-	return s.applySSOLogout(ctx, issuer, subject, orgID, sid, jti, issuedAt, false)
+	return s.applySSOLogout(ctx, issuer, subject, orgID, sid, jti, issuedAt, endRevoked)
 }
 
 // ApplySSOSignInAgain ends the same sessions as expired: the client keeps its data and asks for a
 // new sign-in. A later ApplySSOLogout still turns them into revocations.
 func (s *sessionStore) ApplySSOSignInAgain(ctx context.Context, issuer, subject, orgID, sid, jti string, issuedAt int64) (string, []string, error) {
-	return s.applySSOLogout(ctx, issuer, subject, orgID, sid, jti, issuedAt, true)
+	return s.applySSOLogout(ctx, issuer, subject, orgID, sid, jti, issuedAt, endSignInAgain)
 }
 
-func (s *sessionStore) applySSOLogout(ctx context.Context, issuer, subject, orgID, sid, jti string, issuedAt int64, expired bool) (string, []string, error) {
+// ApplySSOOrgPause is ApplySSOSignInAgain for a logout caused by the org or a pause of the person:
+// browsers keep their data too.
+func (s *sessionStore) ApplySSOOrgPause(ctx context.Context, issuer, subject, orgID, sid, jti string, issuedAt int64) (string, []string, error) {
+	return s.applySSOLogout(ctx, issuer, subject, orgID, sid, jti, issuedAt, endOrg)
+}
+
+func (s *sessionStore) applySSOLogout(ctx context.Context, issuer, subject, orgID, sid, jti string, issuedAt int64, end sessionEnd) (string, []string, error) {
 	tx, err := s.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return "", nil, err
@@ -235,16 +241,14 @@ func (s *sessionStore) applySSOLogout(ctx context.Context, issuer, subject, orgI
 	if err := s.store.finalizeSessionRingsTx(ctx, tx, true, predicate, args...); err != nil {
 		return "", nil, err
 	}
-	if err := recordSessionEndsTx(ctx, s.store, tx, time.Now(), expired, predicate, args...); err != nil {
+	if err := recordSessionEndsTx(ctx, s.store, tx, time.Now(), end, predicate, args...); err != nil {
 		return "", nil, err
 	}
 	if _, err := tx.ExecContext(ctx, s.store.rebind("DELETE FROM sessions WHERE "+predicate), args...); err != nil {
 		return "", nil, err
 	}
-	if !expired {
-		if err := upgradeExpiredTombstonesTx(ctx, s.store, tx, userID, sid, time.Now().UTC()); err != nil {
-			return "", nil, err
-		}
+	if err := strengthenTombstonesTx(ctx, s.store, tx, userID, sid, time.Now().UTC(), end); err != nil {
+		return "", nil, err
 	}
 	if sid != "" {
 		if _, err := tx.ExecContext(ctx, s.store.rebind("DELETE FROM device_pairings WHERE user_id = ? AND sso_sid = ?"), userID, sid); err != nil {
@@ -259,7 +263,7 @@ func (s *sessionStore) applySSOLogout(ctx context.Context, issuer, subject, orgI
 		}
 	}
 	if sid == "" {
-		if err := endGrants(ctx, s.store, tx, userID, expired); err != nil {
+		if err := endGrants(ctx, s.store, tx, userID, end); err != nil {
 			return "", nil, err
 		}
 	}

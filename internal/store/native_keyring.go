@@ -178,58 +178,87 @@ RETURNING state, nonce, code_challenge, keyring_pk_hash, redirect_uri, prefix_le
 	return &f, nil
 }
 
-// tombstoneConflict is what a new tombstone does to an earlier one, and its expired column. A
-// revocation replaces an expiry tombstone; an expiry never replaces a revocation.
-func tombstoneConflict(expired bool) (onConflict string, flag int) {
-	if expired {
-		return `DO NOTHING`, 1
+// sessionEnd says how a session ended. Apps only learn revoked or expired (session_revocations.expired:
+// everything but endRevoked). A browser also learns whether something ended it or time ran out
+// (ended_by, SessionEndReason). A stronger end replaces a weaker one, never the other way round.
+type sessionEnd string
+
+const (
+	endRevoked     sessionEnd = "revoked"
+	endSignInAgain sessionEnd = "event" // a new password, role or second factor, or KyIdentity's logout
+	endTime        sessionEnd = "time"  // it ran out
+	endOrg         sessionEnd = "org"   // the org or the person is paused
+)
+
+// signInAgainIf is the end of a person's sessions by an event: revoked, unless their app may keep its data.
+func signInAgainIf(keep bool) sessionEnd {
+	if keep {
+		return endSignInAgain
 	}
-	return `DO UPDATE SET revoked_at = excluded.revoked_at, expires_at = excluded.expires_at, expired = 0`, 0
+	return endRevoked
+}
+
+// tombstoneConflict is what a new tombstone does to an earlier one, and its expired column. Only a
+// revocation replaces it here; strengthenTombstonesTx does the rest.
+func tombstoneConflict(end sessionEnd) (onConflict string, flag int) {
+	if end == endRevoked {
+		return `DO UPDATE SET revoked_at = excluded.revoked_at, expires_at = excluded.expires_at, expired = 0`, 0
+	}
+	return `DO NOTHING`, 1
 }
 
 // recordSessionEndsTx tombstones the sessions that predicate selects, before the caller deletes them.
 // Each keeps its own sid: a later logout of another session of the person must not turn an expired
-// one into a revocation (upgradeExpiredTombstonesTx).
-func recordSessionEndsTx(ctx context.Context, st *SQLStore, tx *sql.Tx, now time.Time, expired bool, predicate string, args ...any) error {
+// one into a revocation (strengthenTombstonesTx).
+func recordSessionEndsTx(ctx context.Context, st *SQLStore, tx *sql.Tx, now time.Time, end sessionEnd, predicate string, args ...any) error {
 	now = now.UTC()
 	if _, err := tx.ExecContext(ctx, st.rebind(`DELETE FROM session_revocations WHERE expires_at <= ?`), now.Unix()); err != nil {
 		return err
 	}
-	onConflict, flag := tombstoneConflict(expired)
+	onConflict, flag := tombstoneConflict(end)
 	_, err := tx.ExecContext(ctx, st.rebind(fmt.Sprintf(`
-INSERT INTO session_revocations (token_hash, revoked_at, expires_at, expired, user_id, sso_sid)
-SELECT token_hash, ?, ?, %d, user_id, sso_sid FROM sessions WHERE %s
-ON CONFLICT (token_hash) %s`, flag, predicate, onConflict)), append([]any{now.Unix(), now.Add(RevocationTombstoneTTL).Unix()}, args...)...)
+INSERT INTO session_revocations (token_hash, revoked_at, expires_at, expired, user_id, sso_sid, ended_by)
+SELECT token_hash, ?, ?, %d, user_id, sso_sid, '%s' FROM sessions WHERE %s
+ON CONFLICT (token_hash) %s`, flag, end, predicate, onConflict)), append([]any{now.Unix(), now.Add(RevocationTombstoneTTL).Unix()}, args...)...)
 	return err
 }
 
 // recordSessionRevocationsTx tombstones session hashes.
-func recordSessionRevocationsTx(ctx context.Context, st *SQLStore, tx *sql.Tx, hashes []string, userID, sid string, now time.Time, expired bool) error {
+func recordSessionRevocationsTx(ctx context.Context, st *SQLStore, tx *sql.Tx, hashes []string, userID, sid string, now time.Time, end sessionEnd) error {
 	nowUnix := now.UTC().Unix()
 	if _, err := tx.ExecContext(ctx, st.rebind(`DELETE FROM session_revocations WHERE expires_at <= ?`), nowUnix); err != nil {
 		return err
 	}
 	expUnix := now.UTC().Add(RevocationTombstoneTTL).Unix()
-	onConflict, flag := tombstoneConflict(expired)
+	onConflict, flag := tombstoneConflict(end)
 	for _, h := range hashes {
 		if h == "" {
 			continue
 		}
 		if _, err := tx.ExecContext(ctx, st.rebind(`
-INSERT INTO session_revocations (token_hash, revoked_at, expires_at, expired, user_id, sso_sid) VALUES (?, ?, ?, ?, ?, ?)
-ON CONFLICT (token_hash) `+onConflict), h, nowUnix, expUnix, flag, userID, sid); err != nil {
+INSERT INTO session_revocations (token_hash, revoked_at, expires_at, expired, user_id, sso_sid, ended_by) VALUES (?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT (token_hash) `+onConflict), h, nowUnix, expUnix, flag, userID, sid, string(end)); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// upgradeExpiredTombstonesTx turns the user's expiry tombstones, all of them or one sid's, into
-// revocations: the row is gone, so the session sweep cannot reach them. Unlike live sessions
+// strengthenTombstonesTx gives the user's expiry tombstones, all of them or one sid's, the later
+// end: the row is gone, so the session sweep cannot reach them. Unlike live sessions
 // (ApplySSOLogout) a record without a sid is left alone by a logout that names another session.
-func upgradeExpiredTombstonesTx(ctx context.Context, st *SQLStore, tx *sql.Tx, userID, sid string, now time.Time) error {
-	q := `UPDATE session_revocations SET expired = 0, revoked_at = ?, expires_at = ? WHERE expired = 1 AND user_id = ?`
-	args := []any{now.UTC().Unix(), now.UTC().Add(RevocationTombstoneTTL).Unix(), userID}
+func strengthenTombstonesTx(ctx context.Context, st *SQLStore, tx *sql.Tx, userID, sid string, now time.Time, end sessionEnd) error {
+	var q string
+	var args []any
+	switch end {
+	case endRevoked:
+		q = `UPDATE session_revocations SET expired = 0, revoked_at = ?, expires_at = ? WHERE expired = 1 AND user_id = ?`
+		args = []any{now.UTC().Unix(), now.UTC().Add(RevocationTombstoneTTL).Unix(), userID}
+	case endSignInAgain:
+		q, args = `UPDATE session_revocations SET ended_by = ? WHERE expired = 1 AND user_id = ?`, []any{string(end), userID}
+	default:
+		return nil
+	}
 	if sid != "" {
 		q += ` AND sso_sid = ?`
 		args = append(args, sid)
@@ -262,7 +291,7 @@ func (s *sessionStore) expireSession(ctx context.Context, tokenHash, userID, sid
 	if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM session_keyring_bindings WHERE token_hash = ?`), tokenHash); err != nil {
 		return err
 	}
-	if err := recordSessionRevocationsTx(ctx, s.store, tx, []string{tokenHash}, userID, sid, s.store.now(), true); err != nil {
+	if err := recordSessionRevocationsTx(ctx, s.store, tx, []string{tokenHash}, userID, sid, s.store.now(), endTime); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -330,7 +359,7 @@ WHERE token_hash = $1
 	if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM session_keyring_bindings WHERE token_hash = ?`), tokenHash); err != nil {
 		return false, err
 	}
-	if err := recordSessionRevocationsTx(ctx, s.store, tx, []string{tokenHash}, userID, sid, nowUTC, true); err != nil {
+	if err := recordSessionRevocationsTx(ctx, s.store, tx, []string{tokenHash}, userID, sid, nowUTC, endTime); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -362,7 +391,7 @@ func (s *sessionStore) RevokeSessionToken(ctx context.Context, tokenHash string)
 	}
 	now := s.store.now()
 	if found {
-		if err := recordSessionRevocationsTx(ctx, s.store, tx, []string{tokenHash}, userID, sid, now, false); err != nil {
+		if err := recordSessionRevocationsTx(ctx, s.store, tx, []string{tokenHash}, userID, sid, now, endRevoked); err != nil {
 			return err
 		}
 	} else if _, err := tx.ExecContext(ctx, s.store.rebind(`UPDATE session_revocations SET expired = 0, revoked_at = ?, expires_at = ? WHERE token_hash = ? AND expired = 1`), now.Unix(), now.Add(RevocationTombstoneTTL).Unix(), tokenHash); err != nil {
@@ -393,4 +422,26 @@ func (s *sessionStore) tombstone(ctx context.Context, tokenHash string, now time
 		return tombstoneExpired, nil
 	}
 	return tombstoneRevoked, nil
+}
+
+// SessionEndReason tells a browser about the ended session of its cookie: "ended" when something
+// ended it (then the browser deletes what it stored), "expired" when it ran out or its org is paused,
+// "" when that is not on record (an older server version wrote the record).
+func (s *sessionStore) SessionEndReason(ctx context.Context, tokenHash string) (string, error) {
+	var expired int
+	var by string
+	err := s.store.db.QueryRowContext(ctx, s.store.rebind(`SELECT expired, ended_by FROM session_revocations WHERE token_hash = ? AND expires_at > ?`), tokenHash, s.store.now().UTC().Unix()).Scan(&expired, &by)
+	if errorsIs(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	switch end := sessionEnd(by); {
+	case expired == 0 || end == endSignInAgain:
+		return "ended", nil
+	case end == endTime || end == endOrg:
+		return "expired", nil
+	}
+	return "", nil
 }

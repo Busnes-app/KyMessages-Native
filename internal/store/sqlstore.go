@@ -459,7 +459,7 @@ func (u *userStore) updateProfile(ctx context.Context, user *User, revokeOnChang
 		if err := revokeOwnerAgents(ctx, u.store, tx, user.ID); err != nil {
 			return false, err
 		}
-		if err := endGrants(ctx, u.store, tx, user.ID, user.Status == "active"); err != nil {
+		if err := endGrants(ctx, u.store, tx, user.ID, signInAgainIf(user.Status == "active")); err != nil {
 			return false, err
 		}
 	}
@@ -575,7 +575,7 @@ func (u *userStore) ApplyDirectoryProfile(ctx context.Context, user *User, ev Di
 				return err
 			}
 			// Whoever stays active, in another role, only signs in again.
-			if err := endGrants(ctx, u.store, tx, user.ID, user.Status == "active"); err != nil {
+			if err := endGrants(ctx, u.store, tx, user.ID, signInAgainIf(user.Status == "active")); err != nil {
 				return err
 			}
 			revoked = true
@@ -628,7 +628,7 @@ func (u *userStore) ResetDirectoryMFA(ctx context.Context, user *User, issuer st
 		return false, err
 	}
 	// As expired: the person stays and only signs in again.
-	if err := revokeSSOGrants(ctx, u.store, tx, user.ID, true); err != nil {
+	if err := revokeSSOGrants(ctx, u.store, tx, user.ID, endSignInAgain); err != nil {
 		return false, err
 	}
 	return true, commitKnown(ctx, tx)
@@ -754,7 +754,7 @@ func (u *userStore) EnableTOTP(ctx context.Context, userID, secretEnc, recoveryH
 	if err := oneRow(tx.ExecContext(ctx, q, true, recoveryHashes, time.Now().UTC(), userID, false, secretEnc)); err != nil {
 		return err
 	}
-	if err := endGrants(ctx, u.store, tx, userID, true); err != nil {
+	if err := endGrants(ctx, u.store, tx, userID, endSignInAgain); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -1026,7 +1026,7 @@ func (u *userStore) ResetAdminPassword(ctx context.Context, userID, newHash stri
 // revokePasswordGrants ends every grant after a changed or reset password, the sessions as expired:
 // the person only signs in again.
 func (u *userStore) revokePasswordGrants(ctx context.Context, tx *sql.Tx, userID, details, ip string, now time.Time) error {
-	if err := endGrants(ctx, u.store, tx, userID, true); err != nil {
+	if err := endGrants(ctx, u.store, tx, userID, endSignInAgain); err != nil {
 		return err
 	}
 	_, err := tx.ExecContext(ctx, u.store.rebind(`INSERT INTO audit_records (user_id, action, resource, details, ip_address, created_at) VALUES (?, ?, ?, ?, ?, ?)`), userID, "auth.password_changed", "user", details, ip, now)
@@ -1542,12 +1542,12 @@ func pauseGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string) e
 
 // deleteGrants revokes every grant the user holds, including sessions that had only expired.
 func deleteGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string) error {
-	return endGrants(ctx, st, tx, userID, false)
+	return endGrants(ctx, st, tx, userID, endRevoked)
 }
 
-// endGrants is deleteGrants; expired ends the sessions as expired instead (the app keeps its data
-// and asks for a new sign-in) and leaves every earlier record as it is.
-func endGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string, expired bool) error {
+// endGrants is deleteGrants; any other end ends the sessions as expired instead (the app keeps its
+// data and asks for a new sign-in) and never weakens an earlier record.
+func endGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string, end sessionEnd) error {
 	if err := st.finalizeSessionRingsTx(ctx, tx, true, `user_id = ?`, userID); err != nil {
 		return err
 	}
@@ -1555,13 +1555,11 @@ func endGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string, exp
 		return err
 	}
 	now := time.Now()
-	if err := recordSessionEndsTx(ctx, st, tx, now, expired, `user_id = ?`, userID); err != nil {
+	if err := recordSessionEndsTx(ctx, st, tx, now, end, `user_id = ?`, userID); err != nil {
 		return err
 	}
-	if !expired {
-		if err := upgradeExpiredTombstonesTx(ctx, st, tx, userID, "", now); err != nil {
-			return err
-		}
+	if err := strengthenTombstonesTx(ctx, st, tx, userID, "", now, end); err != nil {
+		return err
 	}
 	// e2ee_pairings: a pending QR offer is a short-lived grant of the account's encryption keys.
 	for _, table := range []string{"sessions", "mfa_challenges", "device_pairings", "push_subscriptions", "e2ee_pairings"} {
@@ -1585,8 +1583,8 @@ func (s *sessionStore) CleanExpiredSessions(ctx context.Context) error {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, s.store.rebind(`
-INSERT INTO session_revocations (token_hash, revoked_at, expires_at, expired, user_id, sso_sid)
-SELECT token_hash, ?, ?, 1, user_id, sso_sid FROM sessions WHERE expires_at <= ? OR (hard_expires_at IS NOT NULL AND hard_expires_at <= ?)
+INSERT INTO session_revocations (token_hash, revoked_at, expires_at, expired, user_id, sso_sid, ended_by)
+SELECT token_hash, ?, ?, 1, user_id, sso_sid, 'time' FROM sessions WHERE expires_at <= ? OR (hard_expires_at IS NOT NULL AND hard_expires_at <= ?)
 ON CONFLICT (token_hash) DO NOTHING`), now.Unix(), now.Add(RevocationTombstoneTTL).Unix(), now, now); err != nil {
 		return err
 	}

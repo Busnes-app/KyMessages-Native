@@ -346,6 +346,7 @@ ALTER TABLE mfa_challenges ADD COLUMN password_hash TEXT NOT NULL DEFAULT '';`,
 	{Version: 91, Name: "call_servers", SQLite: callServersSQLite, Postgres: callServersPostgres, PostgresLockTimeout: pgOnlineLockTimeout},
 	// What is left of each erasure, worked through in batches.
 	{Version: 92, Name: "erasure_rooms", SQLite: erasureRoomsSchema, Postgres: erasureRoomsSchema, PostgresLockTimeout: pgOnlineLockTimeout},
+	{Version: 93, Name: "session_ended_by", SQLite: sessionEndedBy, Postgres: sessionEndedBy},
 }
 
 const tenantDirectorySchema = `

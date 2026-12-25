@@ -77,8 +77,8 @@ func TestExportOnlySignIn(t *testing.T) {
 
 	w := e.exportSignIn(e.user.SSOSubject)
 	c := sessionCookie(w)
-	if c == nil || c.MaxAge <= 0 || c.MaxAge > 3600 {
-		t.Fatalf("export-only sign-in = %d %s, cookie %+v, want one of at most an hour", w.Code, w.Body.String(), c)
+	if c == nil || c.MaxAge <= 0 || c.MaxAge > 3600+int(auth.EndedCookieTTL/time.Second) {
+		t.Fatalf("export-only sign-in = %d %s, cookie %+v, want one for a session of at most an hour", w.Code, w.Body.String(), c)
 	}
 	tok := c.Value
 	var me struct {

@@ -418,7 +418,7 @@ func TestHubExpiredSessionClosesAnAppWithoutAuthRevoked(t *testing.T) {
 		told    bool
 	}{
 		{"app-event", event, false}, {"app-event-call", event, false}, {"app-sweep", sweep, false},
-		{"web-event", event, true}, {"web-sweep", sweep, true}, {"app-revoked", revoke, true},
+		{"web-event", event, true}, {"web-sweep", sweep, false}, {"web-revoked", revoke, true}, {"app-revoked", revoke, true},
 	} {
 		ws := dialTestWS(t, "ws"+strings.TrimPrefix(srv.URL, "http")+"?s="+c.session)
 		if ev := readEvent(t, ws); ev.Type != EventHello {

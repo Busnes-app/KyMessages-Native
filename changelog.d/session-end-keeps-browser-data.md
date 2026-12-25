@@ -1,0 +1,3 @@
+Changed
+
+- **Web: when a session only ran out, signing in again goes on where you were.** The browser then keeps its encryption keys and search index, for up to 30 days, instead of starting as a new device. They are deleted when something ended the session (a sign-out, "Revoke sessions", a new password, two-step sign-in or another role), and when another person signs in to Chat in the same browser. To tell the two apart, the session cookie stays in the browser for 30 days after the session; it opens nothing by then, `/api/auth/me` only answers how the session ended. Migration 93 adds one column.

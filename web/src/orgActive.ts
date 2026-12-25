@@ -1,3 +1,5 @@
+import { dataMark, mustDelete } from './localData';
+
 /** Why the signed-in app cannot be served for now; false when it can. */
 export type Unavailable = false | 'unavailable' | 'org_not_active';
 
@@ -9,12 +11,22 @@ export async function isOrgNotActive(res: Response): Promise<boolean> {
   return typeof body === 'object' && body !== null && 'code' in body && body.code === 'org_not_active';
 }
 
-/** Asks the server; false when it does not answer. */
-export async function orgNotActive(): Promise<boolean> {
+/** Why the server refuses this session: its organization is not active, or it is over and what this
+ * browser stored goes ('ended') or stays ('expired'). '' while nobody knows, or it is not refused. */
+export type SessionState = '' | 'org_not_active' | 'ended' | 'expired';
+
+/** Asks the server; '' when it does not answer. */
+export async function sessionState(): Promise<SessionState> {
   try {
-    return await isOrgNotActive(await fetch('/api/auth/me'));
+    const mark = dataMark();
+    const res = await fetch('/api/auth/me');
+    if (await isOrgNotActive(res)) return 'org_not_active';
+    const me: unknown = res.ok ? await res.json() : null;
+    if (typeof me !== 'object' || me === null || !('authenticated' in me) || me.authenticated !== false) return '';
+    if (dataMark() !== mark) return ''; // another tab signed in or out meanwhile
+    return mustDelete('reason' in me ? me.reason : undefined, res) ? 'ended' : 'expired';
   } catch {
-    return false;
+    return '';
   }
 }
 
