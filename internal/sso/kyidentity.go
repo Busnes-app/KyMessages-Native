@@ -327,7 +327,7 @@ func (k *KyIdentityClient) auditUsernameConflict(ctx context.Context, in Directo
 		Resource: recoveryclient.AuditSafe(in.ID),
 		Details:  recoveryclient.AuditSafe(details),
 	}); err != nil {
-		log.Printf("[AUDIT] sso.sync_conflict not recorded: %v", err)
+		log.Printf("[AUDIT] sso.sync_conflict not recorded: %s", store.LogError(err))
 	}
 }
 
@@ -341,7 +341,7 @@ func (k *KyIdentityClient) auditOrgMismatch(ctx context.Context, subject, expect
 		Resource: recoveryclient.AuditSafe(subject),
 		Details:  recoveryclient.AuditSafe(details),
 	}); err != nil {
-		log.Printf("[AUDIT] sso.org_mismatch not recorded: %v", err)
+		log.Printf("[AUDIT] sso.org_mismatch not recorded: %s", store.LogError(err))
 	}
 }
 
@@ -607,7 +607,7 @@ func (k *KyIdentityClient) auditCustomerAdminIgnored(ctx context.Context, subjec
 		Resource: recoveryclient.AuditSafe(subject),
 		Details:  recoveryclient.AuditSafe(details),
 	}); err != nil {
-		log.Printf("[AUDIT] sso.customer_admin_ignored not recorded: %v", err)
+		log.Printf("[AUDIT] sso.customer_admin_ignored not recorded: %s", store.LogError(err))
 	}
 }
 

@@ -786,6 +786,10 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 			return fmt.Errorf("migration connection: %w", err)
 		}
 		defer conn.Close()
+		defer discard(conn)
+		if err := liftTimeouts(ctx, conn); err != nil {
+			return err
+		}
 		if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock(hashtext('kymessages:migrate'))`); err != nil {
 			return fmt.Errorf("migration lock: %w", err)
 		}

@@ -152,6 +152,19 @@ func (s *SQLStore) Notify(ctx context.Context, channel, payload string) error {
 
 func (s *SQLStore) Driver() string                 { return s.driver }
 func (s *SQLStore) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
+
+// ErrPoolBusy: no connection was free in time, which says nothing about the database.
+var ErrPoolBusy = errors.New("every database connection is in use")
+
+// Reachable asks the database through the pool; hosted pools have no connection to spare for it.
+func (s *SQLStore) Reachable(ctx context.Context) error {
+	err := s.db.PingContext(ctx)
+	if st := s.db.Stats(); errors.Is(err, context.DeadlineExceeded) && st.MaxOpenConnections > 0 && st.InUse >= st.MaxOpenConnections {
+		return ErrPoolBusy
+	}
+	return err
+}
+
 func (s *SQLStore) Close() error {
 	var err error
 	if s.readDB != nil && s.readDB != s.db {
