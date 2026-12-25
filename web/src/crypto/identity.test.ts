@@ -360,6 +360,7 @@ describe('Round 1 hardening', () => {
 
   it('refuses a pin set the server rolled back to an older counter', async () => {
     const server = new FakeKeyServer();
+    server.refusesKept = true;
     const [alice] = await firstDevice(server, 'u_alice');
     await firstDevice(server, 'u_bob');
     await firstDevice(server, 'u_carol');
@@ -397,11 +398,13 @@ describe('Round 1 hardening', () => {
     expect(await read(laptop, await send('r1', alice, 'not for the laptop'))).toBe('waiting');
     server.masters.get('u_bob')!.device_list = oldList;
     expect(await read(laptop, await send('r1', alice, 'still not'))).toBe('waiting');
-    expect(await read(bob, await send('r1', alice, 'but bob reads'))).toBe('waiting'); // a rolled-back list trusts no device
+    // Alice goes by the newest list she saw, which still names bob's own device.
+    expect(await read(bob, await send('r1', alice, 'but bob reads'))).toBe('but bob reads');
   });
 
   it('sets local seeds aside, never deleting them, when the server bumps or drops the identity', async () => {
     const server = new FakeKeyServer();
+    server.refusesKept = true;
     const [alice] = await firstDevice(server, 'u_alice');
     const m = server.masters.get('u_alice')!;
     m.version += 1;
@@ -529,6 +532,7 @@ describe('Round 1 hardening', () => {
 
   it('makes no new identity where one was known, unless the user resets it', async () => {
     const server = new FakeKeyServer();
+    server.refusesKept = true;
     const [alice] = await firstDevice(server, 'u_alice');
     const kept = server.masters.get('u_alice')!;
     server.masters.delete('u_alice');
@@ -613,6 +617,7 @@ function masterSeed(server: FakeKeyServer, userId: string, rk: string): string {
 describe('Round 2: device-list authority', () => {
   it('never signs over a predecessor it cannot verify, an older one, or a fork', async () => {
     const server = new FakeKeyServer();
+    server.refusesKept = true;
     const [bob, rk] = await firstDevice(server, 'u_bob');
     const m = server.masters.get('u_bob')!;
     const good = structuredClone(m.device_list!);
@@ -683,6 +688,7 @@ describe('Round 2: device-list authority', () => {
 describe('Round 2: pin sync ordering', () => {
   it('scopes the pin mark to the identity, so a reset elsewhere then reverifying still sends', async () => {
     const server = new FakeKeyServer();
+    server.refusesKept = true;
     const [alice] = await firstDevice(server, 'u_alice');
     await firstDevice(server, 'u_bob');
     server.join('r1', 'u_alice', 'u_bob');
@@ -955,6 +961,7 @@ describe('Round 3: device list reservations', () => {
 
   it('reports a rolled-back list without signing over it, and a reset clears it', async () => {
     const server = new FakeKeyServer();
+    server.refusesKept = true;
     const [bob, rk] = await firstDevice(server, 'u_bob');
     const m = server.masters.get('u_bob')!;
     const old = structuredClone(m.device_list!);
@@ -1509,6 +1516,7 @@ describe('Round 6: an accept acts only on what the user saw', () => {
 describe('Round 6: retry paths', () => {
   it('still restores and backs up when listing reports a rollback', async () => {
     const server = new FakeKeyServer();
+    server.refusesKept = true;
     const [bob, rk] = await firstDevice(server, 'u_bob');
     const laptop = await open(server, 'u_bob', 'bob_laptop');
     await laptop.restoreIdentity(rk);
@@ -2089,6 +2097,7 @@ describe('Round 8: confirming enrollment against every authenticated list', () =
   // shows the list as edit() makes it.
   async function confirming(edit: (dl: { epoch: number; device_ids: string[] }, sign: (epoch: number, ids: string[]) => unknown) => unknown) {
     const server = new FakeKeyServer();
+    server.refusesKept = true;
     const [, rk] = await firstDevice(server, 'u_alice');
     const api = server.as('u_alice');
     const putList = api.putDeviceList;
@@ -2168,6 +2177,7 @@ describe('Round 8: confirming enrollment against every authenticated list', () =
 describe('Round 8: trust verdicts and this device\'s own keys', () => {
   it('keeps the mailbox and reports the verdict when the pin set was rolled back', async () => {
     const server = new FakeKeyServer();
+    server.refusesKept = true;
     const [alice] = await firstDevice(server, 'u_alice');
     const [bob] = await firstDevice(server, 'u_bob');
     await firstDevice(server, 'u_carol');

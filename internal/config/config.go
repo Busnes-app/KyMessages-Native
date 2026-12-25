@@ -166,8 +166,8 @@ type AttachmentsConfig struct {
 }
 
 // HostedRetainedVersionTTL is the hosted build's default RetainedVersionTTL: the hosted
-// bucket's noncurrent-version expiry (ky-kubernetes rule expire-noncurrent-35d).
-const HostedRetainedVersionTTL = 35 * 24 * time.Hour
+// bucket's noncurrent-version expiry (ky-kubernetes rule expire-noncurrent-32d).
+const HostedRetainedVersionTTL = 32 * 24 * time.Hour
 
 // ObjectStoreConfig is the attachment bucket and the key that seals every object in it.
 // Neither secret is printable: s3.Config hides its keys and SealKey is never logged.

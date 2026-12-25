@@ -680,8 +680,8 @@ type versioningBlobs struct {
 	erased []string
 }
 
-func (b *versioningBlobs) Put(tenantID, key string, r io.Reader, maxBytes int64, opts blobs.PutOptions) (blobs.PutResult, error) {
-	res, err := b.Backend.Put(tenantID, key, r, maxBytes, opts)
+func (b *versioningBlobs) Put(ctx context.Context, tenantID, key string, r io.Reader, maxBytes int64, opts blobs.PutOptions) (blobs.PutResult, error) {
+	res, err := b.Backend.Put(ctx, tenantID, key, r, maxBytes, opts)
 	res.VersionID = "v1/" + key
 	return res, err
 }
@@ -726,6 +726,9 @@ func TestDeletedFileVersionIsRetainedThenErased(t *testing.T) {
 	}
 	if len(vb.erased) != 0 {
 		t.Fatalf("a member's own delete erased versions: %v", vb.erased)
+	}
+	if refs, err := st.Chat().PendingBlobDeletes(ctx, 10); err != nil || len(refs) != 0 {
+		t.Fatalf("a retained version was queued for erasure: %+v %v", refs, err)
 	}
 	if rec := postErased(t, srv, alice.SSOSubject, replicaOrgA); rec.Code != http.StatusOK {
 		t.Fatalf("user.erased = %d: %s", rec.Code, rec.Body.String())

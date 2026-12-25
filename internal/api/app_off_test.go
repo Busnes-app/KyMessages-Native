@@ -64,10 +64,21 @@ func directoryDelivery(t *testing.T, path, secret, sub, name, org, role string, 
 // dialChat opens a chat socket with a bearer token and reads its hello.
 func dialChat(t *testing.T, ts *httptest.Server, origin, tok string) *websocket.Conn {
 	t.Helper()
+	return dialAs(t, ts, http.Header{"Authorization": {"Bearer " + tok}, "Origin": {origin}})
+}
+
+// dialBrowser is dialChat by cookie, as browsers do; dialChat is an app.
+func dialBrowser(t *testing.T, ts *httptest.Server, origin string, c *http.Cookie) *websocket.Conn {
+	t.Helper()
+	return dialAs(t, ts, http.Header{"Cookie": {c.Name + "=" + c.Value}, "Origin": {origin}})
+}
+
+func dialAs(t *testing.T, ts *httptest.Server, header http.Header) *websocket.Conn {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(ts.URL, "http")+"/api/v1/ws", &websocket.DialOptions{
-		HTTPHeader: http.Header{"Authorization": {"Bearer " + tok}, "Origin": {origin}},
+		HTTPHeader: header,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -418,6 +429,7 @@ func TestLogoutBeforeThePersonIsPausedExpiresTheSession(t *testing.T) {
 		t.Fatalf("join = %d (%s)", rec.Code, rec.Body)
 	}
 	ws, otherSocket := dialChat(t, ts, "https://chat.example.com", app), dialChat(t, ts, "https://chat.example.com", other)
+	browser := dialBrowser(t, ts, "https://chat.example.com", newBrowserSession(t, e.st, e.idp.issuer, e.user, "sid-1", time.Hour))
 
 	users := &failingUsers{UserStore: e.st.Users()}
 	users.fail.Store(true)
@@ -429,6 +441,7 @@ func TestLogoutBeforeThePersonIsPausedExpiresTheSession(t *testing.T) {
 	logout("before the update", e.user.SSOSubject, "sid-1", http.StatusOK)
 	expect("before the update", app, "401 session_expired")
 	expectExpiredClose(t, ws)
+	expectExpiredClose(t, browser)
 	if api.CallStateForTest(e.srv, e.roomID) != nil {
 		t.Error("the person is still in the call")
 	}

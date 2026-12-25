@@ -422,9 +422,9 @@ removes it. PR 6 must extend the usage ledger to account for
 those retained bytes and provide explicit removal; attachment-row totals alone are insufficient
 once versions survive a row deletion.
 
-**Hosted cells (owner, 16 Dec 2026):** the owner accepts the hosted bucket's 35-day noncurrent
-expiry (ky-kubernetes `docs/HOSTED-BACKUPS.md` section 3, rule `expire-noncurrent-35d`). A
-retained attachment version is deleted by the provider 35 days after it stops being current,
+**Hosted cells (owner, 16 Dec 2026; 32 days since 25 Dec, 35 before):** the owner accepts the hosted bucket's 32-day noncurrent
+expiry (ky-kubernetes `docs/HOSTED-BACKUPS.md` section 3, rule `expire-noncurrent-32d`). A
+retained attachment version is deleted by the provider 32 days after it stops being current,
 the same erasure delay as backups. Self-hosted buckets keep the launch rule above unless their
 operator sets a lifecycle rule. The ledger ages out with the bucket (see "Built: retained-version
 expiry" below).
@@ -443,7 +443,7 @@ waiting for retention: at once in delete mode, and through the bucket's lifecycl
 
 **Hosted erasure contract (built, owner launch blocker 16 Dec 2026).** Hosted app keys may write
 delete markers but never delete a version (ky-kubernetes `docs/HOSTED-BACKUPS.md` section 2), and
-the bucket's lifecycle rule removes a noncurrent version 35 days after it stops being current,
+the bucket's lifecycle rule removes a noncurrent version 32 days after it stops being current,
 then the lone delete marker. `KY_ATTACHMENTS_S3_ERASURE=lifecycle` is the `kyhosted` default and
 the only value it accepts. Four states are kept apart:
 
@@ -458,7 +458,7 @@ the only value it accepts. Four states are kept apart:
   in this bucket. Only then is the queued delete cleared, and a person's erasure is recorded
   complete (`sso.user_erased`, once) when nothing it waits for remains: its own queued deletes and
   every queued, staged or still-uploading blob whose uploader is the person or one of their bots,
-  including files in rooms another erasure removed. That is about 35 days after the hide.
+  including files in rooms another erasure removed. That is about 32 days after the hide.
 - *Markers removed.* The lifecycle later removes the lone markers. KyMessages does not wait for it,
   and confirms nothing about a provider replica outside the bucket.
 
@@ -513,10 +513,10 @@ a version receipt is erased at once (hosted: hidden, its upload intent keeping i
 unaccounted object remains.
 
 **Built: retained-version expiry (owner, 16 Dec 2026).** Hosted buckets expire noncurrent
-versions 35 days after they stop being current, and hosted app keys may write delete markers but
+versions 32 days after they stop being current, and hosted app keys may write delete markers but
 never delete a version (ky-kubernetes `docs/HOSTED-BACKUPS.md` section 2). The ledger therefore
 follows the bucket instead of deleting anything. `KY_ATTACHMENTS_RETAINED_VERSION_TTL` (the
-`kyhosted` build defaults it to 840h; every other build leaves it off, keeping each version
+`kyhosted` build defaults it to 768h; every other build leaves it off, keeping each version
 charged until explicitly removed) makes a version *eligible* once its `retained_at` is at least
 that old. Eligibility is not release: the attachment sweep lists the key's versions (read-only)
 and releases the charge only when the recorded version is gone and no other data remains under
@@ -529,7 +529,7 @@ most every 6 hours. Each read, and any re-hide after it, has its own 15-second d
 the run's one-minute budget; an attempted read is recorded even when it fails or times out, so
 the next run moves past a slow key, and no read or marker write starts once the budget ends.
 Changing the TTL affects only future checks: an explicit `0` stops them; unsetting it restores
-the build default (840h on hosted); a longer value defers rows younger than the new cutoff; a
+the build default (768h on hosted); a longer value defers rows younger than the new cutoff; a
 shorter one brings checks, and any re-hide, forward. Nothing already released is restored. A
 self-hosted operator who sets the TTL needs a matching lifecycle rule; without one the versions
 are never removed and their charge stays.
@@ -758,7 +758,7 @@ Tests each PR must add, beyond its own:
   24 hours while KyIdentity is down.
 - Retained object versions continue to consume the org pool until explicitly removed; there is
   no automatic pruning at launch, except that on hosted cells a version's charge ends once the
-  bucket's 35-day lifecycle has removed it (9.4).
+  bucket's 32-day lifecycle has removed it (9.4).
 - Staff see every org's usernames in the install-wide audit (open question 6).
 - An org that KyIdentity stops listing without a `deleted` status is held offline and kept, not
   purged, until a later full read lists it again or staff resolve it. Its data costs storage
@@ -786,7 +786,7 @@ Tests each PR must add, beyond its own:
 7. **Retained versions (decided).** No automatic pruning at launch. Every kept version counts
    in the pool until explicitly removed (hosted: until the bucket's lifecycle removes it); erasure
    and org purge remove all versions immediately where the store permits it.
-   On hosted cells the owner accepted the bucket's 35-day noncurrent expiry (16 Dec 2026), and
+   On hosted cells the owner accepted the bucket's 32-day noncurrent expiry (16 and 25 Dec 2026), and
    the ledger stops charging a version on the same schedule (`KY_ATTACHMENTS_RETAINED_VERSION_TTL`; see 9.4).
 8. **The S3 client:** one ky-primitives type shared with KyNotes. *Default:* yes. The other
    choice, a KyMessages-only SigV4 client, duplicates signing code.

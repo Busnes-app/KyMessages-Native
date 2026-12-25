@@ -102,6 +102,7 @@ func TestE2EEBotDevicesAreVouchedByTheirOwner(t *testing.T) {
 		"someone who does not own the bot":    {bobTok, botList(t, bobID, bob.ID, botID, 0, 1, d1), http.StatusNotFound},
 		"the bot itself":                      {botTok, botList(t, aliceID, alice.ID, botID, 0, 1, d1), http.StatusNotFound},
 		"an epoch that does not rise":         {aliceTok, botList(t, aliceID, alice.ID, botID, 0, 0, d1), http.StatusBadRequest},
+		"an epoch no browser can count to":    {aliceTok, botList(t, aliceID, alice.ID, botID, 0, 1<<53-1, d1), http.StatusBadRequest},
 		"unsorted devices":                    {aliceTok, botList(t, aliceID, alice.ID, botID, 0, 1, d2, d1), http.StatusBadRequest},
 	} {
 		if rec := doBearerJSON(t, srv, http.MethodPut, path, c.tok, c.body, nil); rec.Code != c.want {

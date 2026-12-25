@@ -154,7 +154,7 @@ func (s *Server) chatBatchSessionCheck(ctx context.Context, sessions map[string]
 // A lookup failure is returned as an error, never as a revocation. orgActive (multi mode,
 // else nil) also requires the user's org to be serving; a valid session of an org that is not, or
 // of a person who is store.UserPaused, is chat.ErrUnavailable, so the socket closes without a
-// sign-out. An expired one is chat.ErrSessionExpired.
+// sign-out. An expired one is chat.ErrSessionExpired, or chat.ErrSessionEnded.
 func chatSessionValid(ctx context.Context, st store.Store, orgActive func(context.Context, string) (bool, error), hosted bool, now time.Time, userID, sessionHash string) (bool, error) {
 	orgID, ok, err := chatCredentialValid(ctx, st, hosted, now, userID, sessionHash)
 	if !ok || err != nil || orgActive == nil || orgID == "" {
@@ -213,6 +213,9 @@ func chatCredentialValid(ctx context.Context, st store.Store, hosted bool, now t
 	}
 	sess, err := st.Sessions().GetSession(ctx, sessionHash)
 	if errors.Is(err, store.ErrSessionExpired) {
+		if reason, err := st.Sessions().SessionEndReason(ctx, sessionHash); err == nil && reason == store.SessionEnded {
+			return "", false, chat.ErrSessionEnded
+		}
 		return "", false, chat.ErrSessionExpired
 	}
 	if errors.Is(err, store.ErrNotFound) {

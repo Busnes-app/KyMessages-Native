@@ -53,11 +53,11 @@ Content-Type: application/json
 == login right other peer
 status 200
 Content-Type: application/json
-{"authenticated":true,"user":{"id":"usr_gold","username":"gold","email":"","display_name":"","role":"admin","status":"active","sso_provider":"local","totp_enabled":false,"must_change_password":false,"created_at":"<time>","updated_at":"<time>"}}
+{"authenticated":true,"sign_in":"<token>","user":{"id":"usr_gold","username":"gold","email":"","display_name":"","role":"admin","status":"active","sso_provider":"local","totp_enabled":false,"must_change_password":false,"created_at":"<time>","updated_at":"<time>"}}
 == pow first use
 status 200
 Content-Type: application/json
-{"authenticated":true,"user":{"id":"usr_pow","username":"powgold","email":"","display_name":"","role":"user","status":"active","sso_provider":"local","totp_enabled":false,"must_change_password":false,"created_at":"<time>","updated_at":"<time>"}}
+{"authenticated":true,"sign_in":"<token>","user":{"id":"usr_pow","username":"powgold","email":"","display_name":"","role":"user","status":"active","sso_provider":"local","totp_enabled":false,"must_change_password":false,"created_at":"<time>","updated_at":"<time>"}}
 == pow replay
 status 403
 Content-Type: application/json

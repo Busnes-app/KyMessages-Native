@@ -144,9 +144,6 @@ it('waits for a new sign-in by the same person, made in another tab, and then go
   me = { authenticated: false };
   fireEvent.click(goOn);
   expect(await screen.findByText(/You are not signed in yet/)).toBeTruthy();
-  me = { authenticated: true, user: { id: 'u_bob' } };
-  fireEvent.click(goOn);
-  expect(await screen.findByText(/another account/)).toBeTruthy();
   expect(answer).toBeUndefined();
   me = { authenticated: true, user };
   fireEvent.click(goOn);
@@ -161,6 +158,27 @@ it('waits for a new sign-in by the same person, made in another tab, and then go
   await screen.findByRole('link', { name: 'Sign in again' });
   fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
   await waitFor(() => expect(answer).toBe(false));
+});
+
+it.each([['another person', { id: 'u_bob' }], ['the same ID in another organization', { ...user, org_id: 'org-2' }]])('ends the export and keeps nothing of it when %s signed in meanwhile', async (_, other) => {
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+  vi.stubGlobal('URL', Object.assign(URL, { createObjectURL: () => 'blob:test' }));
+  render(<ExportPanel user={user} appName="KyMessages" />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Export' }));
+  await waitFor(() => expect(runExport).toHaveBeenCalledOnce());
+  const waiting = request.onPart(new Blob(['a']), 'x-part-1.zip', false);
+  fireEvent.click(await screen.findByRole('button', { name: 'It is saved, go on' }));
+  await waiting;
+  let answer: boolean | undefined;
+  void request.onSignedOut().then((a) => { answer = a; });
+  await screen.findByText(/x-part-1/);
+  me = { authenticated: true, user: other };
+  fireEvent.click(await screen.findByRole('button', { name: 'Go on' }));
+  expect(await screen.findByText(/Another account is signed in now/)).toBeTruthy();
+  expect(request.signal.aborted).toBe(true);
+  expect(answer).toBe(false);
+  expect(screen.queryByText(/x-part-1/)).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Go on' })).toBeNull();
 });
 
 it('is the whole app for an export-only sign-in: no device, and only what that sign-in may ask', async () => {

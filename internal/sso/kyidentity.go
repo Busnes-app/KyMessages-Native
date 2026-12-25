@@ -1,6 +1,7 @@
 package sso
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"log"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -327,7 +329,7 @@ func (k *KyIdentityClient) auditUsernameConflict(ctx context.Context, in Directo
 		Resource: recoveryclient.AuditSafe(in.ID),
 		Details:  recoveryclient.AuditSafe(details),
 	}); err != nil {
-		log.Printf("[AUDIT] sso.sync_conflict not recorded: %v", err)
+		log.Printf("[AUDIT] sso.sync_conflict not recorded: %s", store.LogError(err))
 	}
 }
 
@@ -341,7 +343,7 @@ func (k *KyIdentityClient) auditOrgMismatch(ctx context.Context, subject, expect
 		Resource: recoveryclient.AuditSafe(subject),
 		Details:  recoveryclient.AuditSafe(details),
 	}); err != nil {
-		log.Printf("[AUDIT] sso.org_mismatch not recorded: %v", err)
+		log.Printf("[AUDIT] sso.org_mismatch not recorded: %s", store.LogError(err))
 	}
 }
 
@@ -607,8 +609,36 @@ func (k *KyIdentityClient) auditCustomerAdminIgnored(ctx context.Context, subjec
 		Resource: recoveryclient.AuditSafe(subject),
 		Details:  recoveryclient.AuditSafe(details),
 	}); err != nil {
-		log.Printf("[AUDIT] sso.customer_admin_ignored not recorded: %v", err)
+		log.Printf("[AUDIT] sso.customer_admin_ignored not recorded: %s", store.LogError(err))
 	}
+}
+
+// directoryProfile is existing with what the event in says.
+func directoryProfile(existing *store.User, in DirectoryUser, email, displayName, role, status string) *store.User {
+	updated := *existing
+	updated.Username, updated.Email, updated.DisplayName, updated.Role, updated.Status = in.UserName, email, displayName, role, status
+	if status == store.UserPaused {
+		// The role waits for the update that lifts the pause, where a change revokes as usual: one
+		// that only comes and goes with the app must not.
+		updated.Role = existing.Role
+	}
+	if in.UserName != "" {
+		return &updated
+	}
+	// A removal without the profile.
+	updated.Username = existing.Username
+	updated.DisplayName = cmp.Or(displayName, existing.DisplayName)
+	switch status {
+	case store.UserPaused:
+		updated.Email = cmp.Or(email, existing.Email)
+	case "inactive":
+		// KyIdentity may give the name to somebody else; what the person wrote still shows one.
+		updated.Username = store.RemovedUsername(existing.ID)
+		if updated.DisplayName == "" && existing.Username != updated.Username {
+			updated.DisplayName = existing.Username
+		}
+	}
+	return &updated
 }
 
 func (k *KyIdentityClient) upsertDirectoryUser(ctx context.Context, in DirectoryUser, ev store.DirectoryEvent) error {
@@ -623,7 +653,8 @@ func (k *KyIdentityClient) upsertDirectoryUser(ctx context.Context, in Directory
 		}
 	}
 	role, adminIgnored := "user", false
-	if primaryValue(in.Roles) == "admin" {
+	// Wherever it stands: KyIdentity sorts the roles by name and marks the first as primary.
+	if slices.ContainsFunc(in.Roles, func(r scimValue) bool { return r.Value == "admin" }) {
 		if k.tenancy.MayAdminister(orgID) {
 			role = "admin"
 		} else if k.tenancy.IsMultiTenant() {
@@ -671,22 +702,30 @@ func (k *KyIdentityClient) upsertDirectoryUser(ctx context.Context, in Directory
 		k.auditOrgMismatch(ctx, in.ID, existing.OrgID, orgID)
 		return fmt.Errorf("%w: subject %q", ErrSyncOrgMismatch, in.ID)
 	}
-	updated := *existing
-	updated.Username, updated.Email, updated.DisplayName, updated.Role, updated.Status = in.UserName, email, displayName, role, status
-	if status == store.UserPaused {
-		// The role waits for the update that lifts the pause, where a change revokes as usual: one
-		// that only comes and goes with the app must not.
-		updated.Role = existing.Role
-	}
+	updated := directoryProfile(existing, in, email, displayName, role, status)
 	// A role or status change ends the user's sessions in the same transaction as the profile
 	// and the event ID, so a failure leaves the event to be redelivered (store.ApplyDirectoryProfile).
-	applied, revoked, err := k.store.Users().ApplyDirectoryProfile(ctx, &updated, ev)
+	applied, revoked, err := k.store.Users().ApplyDirectoryProfile(ctx, updated, ev)
 	if errors.Is(err, store.ErrUsernameTaken) {
 		// Refuse only the rename: the same event may deactivate or downgrade, which must land.
-		// The failed write rolled back with its event ID, so it applies again under the old name.
-		k.auditUsernameConflict(ctx, in, existing.ID)
+		// The failed write rolled back with its event ID, so it applies again under the stored name,
+		// read once more: somebody may have taken over the one read above.
+		if existing, err = k.store.Users().GetUserBySSO(ctx, "kyidentity", in.ID); err != nil {
+			return err
+		}
+		freed := existing.Username == store.RemovedUsername(existing.ID)
+		if !freed || status == "active" { // the old name of somebody switched off is no conflict
+			k.auditUsernameConflict(ctx, in, existing.ID)
+		}
+		if freed && status == "active" { // nobody is in use under that name; they stay switched off
+			return fmt.Errorf("%w: %q", ErrSyncUsernameConflict, in.UserName)
+		}
+		updated = directoryProfile(existing, in, email, displayName, role, status)
 		updated.Username = existing.Username
-		applied, revoked, err = k.store.Users().ApplyDirectoryProfile(ctx, &updated, ev)
+		if freed && updated.DisplayName == "" {
+			updated.DisplayName = cmp.Or(existing.DisplayName, in.UserName)
+		}
+		applied, revoked, err = k.store.Users().ApplyDirectoryProfile(ctx, updated, ev)
 	}
 	if err != nil {
 		return err

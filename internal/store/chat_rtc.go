@@ -534,8 +534,8 @@ func (c *chatStore) UpsertMeeting(ctx context.Context, p UpsertMeetingParams) (*
 		if _, exists := curMembers[uid]; !exists {
 			if _, err := tx.ExecContext(ctx, c.store.rebind(`
 				INSERT INTO room_members (tenant_id, room_id, user_id, role, last_read_seq, notify_mode, joined_at)
-				VALUES (?, ?, ?, ?, 0, 'all', ?)`),
-				tenantID, existing.RoomID, uid, role, now,
+				VALUES (?, ?, ?, ?, `+joinedReadSeq+`, 'all', ?)`),
+				tenantID, existing.RoomID, uid, role, existing.RoomID, now,
 			); err != nil {
 				return nil, err
 			}
@@ -1017,10 +1017,10 @@ func (c *chatStore) EnsureChannelMeetingGuest(ctx context.Context, p ChannelMeet
 	}
 	joined, err := tx.ExecContext(ctx, c.store.rebind(`
 		INSERT INTO room_members (tenant_id, room_id, user_id, role, last_read_seq, notify_mode, joined_at)
-		VALUES (?, ?, ?, ?, 0, 'all', ?)
+		VALUES (?, ?, ?, ?, `+joinedReadSeq+`, 'all', ?)
 		ON CONFLICT (room_id, user_id) DO UPDATE SET role = excluded.role
 		WHERE excluded.role = 'owner'`),
-		tenantID, m.RoomID, p.OrganizerID, memberRole, now,
+		tenantID, m.RoomID, p.OrganizerID, memberRole, m.RoomID, now,
 	)
 	if err != nil {
 		return nil, err

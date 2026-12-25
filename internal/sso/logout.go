@@ -22,8 +22,8 @@ const logoutEvent = "http://schemas.openid.net/event/backchannel-logout"
 // (suspended, deletion scheduled, app turned off for it), not by the person or their account.
 const LogoutOrgNotActive = "org_not_active"
 
-// LogoutSignInAgain is KyIdentity's ky_reason for a logout nobody asked for (KyIdentity was
-// restored from a backup): the session ends as expired, not as revoked.
+// LogoutSignInAgain is KyIdentity's ky_reason for a logout after which the person only signs in again
+// (a sign-out, KyIdentity restored from a backup): the session ends as expired, not as revoked.
 const LogoutSignInAgain = "sign_in_again"
 
 // LogoutClaims has passed the issuer's asymmetric signature (ML-DSA-65 or RS256) and the logout-only profile.
@@ -35,7 +35,7 @@ type LogoutClaims struct {
 	IssuedAt  int64                      `json:"iat"`
 	ExpiresAt int64                      `json:"exp"`
 	Events    map[string]json.RawMessage `json:"events"`
-	// Reason is absent for a sign-out, a disabled or removed account and a deleted organization.
+	// Reason says why KyIdentity ended the session. Absent, or any other than the two above: revoked.
 	// Such a logout can follow one with a reason for the same sid (a new jti).
 	Reason string `json:"ky_reason"`
 }

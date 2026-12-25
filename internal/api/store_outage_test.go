@@ -285,14 +285,9 @@ func TestSignOutThatCannotDeleteTheSessionIsNotDone(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"logged_out":true`) {
 		t.Fatalf("retried sign-out = %d %s", rec.Code, rec.Body)
 	}
-	cleared := false
-	for _, c := range rec.Result().Cookies() {
-		if c.Name == auth.SessionCookieName && c.Value == "" {
-			cleared = true
-		}
-	}
-	if !cleared {
-		t.Fatalf("retried sign-out kept the session cookie: %v", rec.Result().Cookies())
+	// The cookie opens nothing now; it stays, to tell the browser what happened.
+	if cookies := rec.Result().Cookies(); len(cookies) != 0 {
+		t.Fatalf("cookies of the sign-out: %v", cookies)
 	}
 	if rec := doBearerJSON(t, srv, http.MethodGet, "/api/v1/rooms", tok, nil, nil); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("session after the retried sign-out = %d, want 401", rec.Code)

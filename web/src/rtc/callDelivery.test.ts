@@ -487,11 +487,10 @@ describe('§5.2 test 2: rapid roster changes', () => {
     a.sealWith = undefined;
     for (const p of ['b', 'c', 'd']) {
       const r = net.parts.get(p)!;
-      if (!(await r.sink.opens('a', await a.sink.encrypt()))) {
-        r.keys.recover('a');
-        await at(100);
-      }
-      expect(await r.sink.opens('a', await a.sink.encrypt())).toBe(true);
+      const opens = async () => await r.sink.opens('a', await a.sink.encrypt());
+      if (await opens()) continue;
+      r.keys.recover('a');
+      await until(opens, `${p} opens a's newest frame after asking`);
     }
   });
 });

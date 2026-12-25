@@ -69,19 +69,30 @@ export interface PairingState {
   sealed: boolean;
 }
 
+export interface OwnAnswer {
+  tenant_id: string;
+  /** The server's last restore from a backup, 0 for none; only compared with the one seen before. */
+  restore?: number;
+  master: OwnMaster | null;
+}
+
 /** Writes answer Conflict when the identity, pin set, device list or backup version moved on. */
 export interface IdentityServer {
   /** signal: the asking screen closed or its deadline passed, so the read is dropped. */
-  getMaster(signal?: AbortSignal): Promise<{ tenant_id: string; master: OwnMaster | null }>;
-  putMaster(req: MasterPut): Promise<number>;
-  /** signature: the master key's kymessages.pins-write.v1 signature over this write. */
-  putPins(version: number, expectedCounter: number, sealed: string, signature: Hybrid): Promise<void>;
+  getMaster(signal?: AbortSignal): Promise<OwnAnswer>;
+  /** kept: this device puts its identity back by itself; a refusal asks the user nothing. */
+  putMaster(req: MasterPut, kept?: boolean): Promise<number>;
+  /** signature: the master key's kymessages.pins-write.v1 signature over this write. counter: the
+   * one the set is stored at, by default the next after expectedCounter. */
+  putPins(version: number, expectedCounter: number, sealed: string, signature: Hybrid, counter?: number): Promise<void>;
   /** Reserves the next epoch for the list with this digest while the list is at expectedEpoch,
    * answering the epoch to sign and how long the reservation holds; Conflict (with retryInMs
    * while another device's reservation holds it) otherwise. */
   /** signature: the master key's kymessages.device-list-reserve.v1 signature over the reservation. */
   reserveDeviceList(version: number, expectedEpoch: number, digest: string, signature: Hybrid): Promise<{ epoch: number; expires_in_ms: number }>;
   putDeviceList(version: number, expectedEpoch: number, epoch: number, deviceIds: string[], signature: Hybrid): Promise<void>;
+  /** Puts a list back that this device saw and the server lost, exactly as it was signed. */
+  putKeptDeviceList(version: number, list: DeviceList): Promise<void>;
   /** xwingKey: the device's X-Wing key, which the signature then covers (kymessages.device.v3). */
   signDevice(deviceId: string, version: number, signature: Hybrid, xwingKey?: string): Promise<void>;
   getBackup(version: number, after: BackupCursor): Promise<{ sessions: BackupEntry[]; more: boolean }>;
@@ -101,8 +112,10 @@ export interface IdentityServer {
 
 export type IdentityStatus =
   /** quarantined: this device set aside the seeds of an identity the server no longer lists. */
-  | { state: 'none'; quarantined: boolean }
-  | { state: 'unverified'; fingerprint: string; quarantined: boolean }
+  /** putBack: they are newer than what the server shows, and it takes them back from a fresh sign-in
+   * only (Identity.putBack). */
+  | { state: 'none'; quarantined: boolean; putBack?: true }
+  | { state: 'unverified'; fingerprint: string; quarantined: boolean; putBack?: true }
   /** This device holds the identity; one state says how it stands, so nothing reads as verified
    * next to a problem. verified: the server shows it as its identity signed it, checked just now.
    * unchecked: that check could not be finished (an outage), which says nothing either way.
@@ -176,9 +189,43 @@ interface RestoreCursor {
   version: number;
   after: BackupCursor;
   count: number;
+  /** Not read before this time (afterRestore). */
+  at?: number;
 }
 
+/** The newest signed list seen for one identity. A person's is kept whole: it proves itself, so this
+ * device can put it back, or go by it, when the server was restored from a backup and lost it.
+ * removed: the devices seen taken off it, whose IDs never come back. fork: two lists were seen at
+ * this epoch; it stays a fork, whichever the server shows next, until a signed one at a higher epoch. */
+interface ListMark {
+  epoch: number;
+  digest: string;
+  fork?: boolean;
+  list?: { device_ids: string[]; signature: Hybrid };
+  removed?: string[];
+}
+
+/** The newest synced pin set seen, kept to put it back; only its counter before sets were kept. */
+type PinsMark = number | { counter: number; sealed: string };
+const pinsCounter = (m: PinsMark | undefined) => (typeof m === 'object' ? m.counter : m ?? 0);
+
 const IDENTITY = 'identity';
+/** The newest published identity this browser held, kept to put it back (KeptRecord). */
+const RECORD = 'identity:record';
+type KeptRecord = Pick<OwnMaster, 'version' | 'master_key' | 'self_signature' | 'backup_key' | 'recovery'> & { tenant_id: string };
+/** After a restore of the server everybody comes back at once: the key backup is read within this time. */
+const RESTORE_SPREAD_MS = 5 * 60_000;
+/** Room keys to add to the backup unless reading it shows them there. */
+const refillKey = (ik: string) => `bqr:${ik}`;
+/** Tries to put something back while the user's other devices do the same. */
+const PUT_BACK_TRIES = 3;
+/** The restore of the server this device last acted on, and when. */
+const RESTORED = 'identity:restored';
+const DAY_MS = 86_400_000;
+/** A restored server numbers the next list at least this far up (internal/store/restore.go), so a
+ * list that much newer may lack a device because its addition was lost: that is no removal. */
+const LIST_JUMP = 1_000;
+const REMOVED_MAX = 200;
 const SIGNED = 'identity:signed';
 /** The newest pin set counter seen for one identity: scoped to org, fingerprint and version. */
 const pinsMark = (l: { tenant_id: string; fingerprint: string; version: number }) => `pins:hwm:${l.tenant_id}:${l.fingerprint}:${l.version}`;
@@ -205,6 +252,7 @@ export function abortable<T>(p: Promise<T>, signal?: AbortSignal, late?: () => E
     p.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
   });
 }
+const backupStart = (version: number): RestoreCursor => ({ version, after: { room_id: '', sender_key: '', session_id: '' }, count: 0 });
 const previousKey = (fp: string, version: number) => `identity:previous:${fp}:${version}`;
 const pinKey = (userId: string) => `mpin:${userId}`;
 const changeKey = (userId: string) => `mchg:${userId}`;
@@ -234,6 +282,13 @@ const LIST_HOLD_POLL_MS = 1_000;
 export class Rollback extends Error {
   constructor(readonly kind: 'rollback' | 'fork', message: string) {
     super(message);
+  }
+}
+
+/** The server shows an older identity than this browser held; taking that one on would lose the newer. */
+export class NewerIdentity extends Error {
+  constructor() {
+    super('This browser has newer encryption keys for your account than the server shows. Nothing was changed. Try again later, ask your administrator, or reset your identity.');
   }
 }
 
@@ -275,14 +330,18 @@ export interface BotDeviceList {
 }
 
 /** The furthest a number only the server names may lie past the newest one this device can check. */
-const COUNT_STEP_MAX = 1_000_000;
+export const COUNT_STEP_MAX = 1_000_000;
+/** What a bot's number may be at in any case: each restore of the server raises it by up to 100,000 with
+ * no signature that shows it, so a browser that did not see the bot's lists meanwhile may find it further
+ * up than one step. That is 10,000 restores, and leaves nearly all numbers to sign with. */
+export const BOT_COUNT_MAX = 1_000_000_000;
 
 /**
  * Throws unless n, which the server names without a signature, may be signed: a count at or a
  * little past known. A signature over an absurd one would be the last this account could give.
  */
-export function signableCount(n: unknown, known: number): void {
-  if (!Number.isSafeInteger(n) || (n as number) < known || (n as number) > known + COUNT_STEP_MAX) {
+export function signableCount(n: unknown, known: number, most = known + COUNT_STEP_MAX): void {
+  if (!Number.isSafeInteger(n) || (n as number) < known || (n as number) > most) {
     throw new Error('The server named an impossible number; nothing was signed.');
   }
 }
@@ -363,10 +422,11 @@ function openOwnSeeds(user: string, tenantId: string, master: OwnMaster, secrets
 /** Opens one page of the key backup that follows `from`: what to write to store, the sessions it
  * brings and where the page ends. */
 async function openBackupPage(store: Pick<CryptoStore, 'get'>, pickleKey: Uint8Array, seeds: Seeds, sessions: BackupEntry[], from: BackupCursor):
-  Promise<{ writes: [string, unknown][]; restored: string[]; after: BackupCursor }> {
+  Promise<{ writes: [string, unknown][]; restored: string[]; covered: string[]; after: BackupCursor }> {
   if (sessions.length > BACKUP_PAGE_MAX) throw new Error('The key backup sent an oversized page');
   const writes: [string, unknown][] = [];
   const restored: string[] = [];
+  const covered: string[] = []; // sessions held here that the backup has from as early a message on
   let after = from;
   for (const e of sessions) {
     // The server pages in a fixed order; going back (a loop) or sideways ends the restore.
@@ -376,7 +436,9 @@ async function openBackupPage(store: Pick<CryptoStore, 'get'>, pickleKey: Uint8A
     if (!rec) continue;
     const key = inboundKey(rec.sender_key, e.session_id);
     const known = await store.get<InboundRecord>(key);
-    if (known && (known.room_id !== rec.room_id || known.sender_user !== rec.sender_user || known.sender_device !== rec.sender_device || known.first_index <= rec.first_index)) continue;
+    if (known && (known.room_id !== rec.room_id || known.sender_user !== rec.sender_user || known.sender_device !== rec.sender_device)) continue;
+    if (known && rec.first_index <= known.first_index) covered.push(key);
+    if (known && known.first_index <= rec.first_index) continue;
     if (known?.verified && !known.from_backup) {
       // The verified copy stays in charge of what it covers; the backup's earlier reach is
       // kept beside it, for older messages only.
@@ -388,7 +450,7 @@ async function openBackupPage(store: Pick<CryptoStore, 'get'>, pickleKey: Uint8A
     }
     restored.push(e.session_id);
   }
-  return { writes, restored, after };
+  return { writes, restored, covered, after };
 }
 
 function openEntry(seeds: Seeds, pickleKey: Uint8Array, e: BackupEntry): InboundRecord | undefined {
@@ -464,6 +526,7 @@ export class Identity {
   private restoring?: Promise<number>;
   private backupGen?: { version: number; generation: number };
   private backupFull?: boolean;
+  private readLater?: ReturnType<typeof setTimeout>;
 
   constructor(private readonly ctx: IdentityContext) {}
 
@@ -471,6 +534,11 @@ export class Identity {
   onChange(fn: () => void): () => void {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
+  }
+
+  /** The device is closed: nothing is read later. */
+  close(): void {
+    clearTimeout(this.readLater);
   }
 
   private notify(): void {
@@ -597,15 +665,17 @@ export class Identity {
     // missing list after one was seen: no device of this user is trusted; for this device's own
     // current identity it is a rollback/fork verdict the gate must show.
     const seen = await this.observeList(tenantId, userId, fp, rec.version, dl);
+    const mark = await this.ctx.store.get<ListMark>(listKey(tenantId, userId, fp, rec.version));
     if (seen !== 'ok') {
       if (userId === this.ctx.userId) {
         const own = await this.local();
         if (own && own.tenant_id === tenantId && own.version === rec.version && own.fingerprint === fp) throw listVerdict(seen);
       }
-      return none;
+      // A server that lost the newest list: that one still counts, until the user's device puts it back.
+      if (seen === 'fork' || mark?.fork || !mark?.list) return none;
     }
-    if (!dl) return none;
-    return { key: rec.master_key, devices: new Set(dl.device_ids) };
+    const ids = seen === 'ok' ? dl?.device_ids : mark?.list?.device_ids;
+    return { key: rec.master_key, devices: new Set(ids?.filter((d) => (userId === this.ctx.userId && d === this.ctx.deviceId) || !mark?.removed?.includes(d))) };
   }
 
   /** Whether dl is canonical (sorted, distinct) and signed by key for exactly this identity. */
@@ -625,23 +695,142 @@ export class Identity {
    * than the mark is checked without a write.
    */
   private observeList(tenantId: string, userId: string, fp: string, version: number, dl: DeviceList | undefined): Promise<'ok' | 'rollback' | 'fork'> {
-    return this.observeMark(listKey(tenantId, userId, fp, version), dl && { epoch: dl.epoch, digest: pqc.hash('kymessages.device-list', ...dl.device_ids) });
+    return this.observeMark(listKey(tenantId, userId, fp, version),
+      dl && { epoch: dl.epoch, digest: pqc.hash('kymessages.device-list', ...dl.device_ids), list: { device_ids: dl.device_ids, signature: dl.signature } });
   }
 
   /** observeList's mark for any signed list: one epoch and digest per key, only rising. */
-  private async observeMark(key: string, dl: { epoch: number; digest: string } | undefined): Promise<'ok' | 'rollback' | 'fork'> {
-    // fork: two lists were seen at this epoch. It stays a fork, whichever of them the server
-    // shows next, until a validly signed list at a higher epoch.
-    type Mark = { epoch: number; digest: string; fork?: boolean };
-    const seen = await this.ctx.store.get<Mark>(key);
+  private async observeMark(key: string, dl: Omit<ListMark, 'fork' | 'removed'> | undefined): Promise<'ok' | 'rollback' | 'fork'> {
+    const seen = await this.ctx.store.get<ListMark>(key);
     if (!dl) return seen ? 'rollback' : 'ok';
-    const digest = dl.digest;
-    const mark = seen && seen.epoch >= dl.epoch ? seen : await this.ctx.store.update<Mark>(key, (cur) => (!cur || dl.epoch > cur.epoch ? { epoch: dl.epoch, digest } : cur));
-    if (!mark || mark.epoch > dl.epoch) return 'rollback';
+    const { epoch, digest, list } = dl;
+    const next = (cur?: ListMark): ListMark => {
+      if (cur && epoch <= cur.epoch) return list && !cur.list && cur.epoch === epoch && cur.digest === digest ? { ...cur, list } : cur;
+      if (!list) return { epoch, digest };
+      const removed = new Set(cur?.removed);
+      if (cur?.list && epoch - cur.epoch < LIST_JUMP) for (const d of cur.list.device_ids) if (!list.device_ids.includes(d)) removed.add(d);
+      return { epoch, digest, list, removed: [...removed].slice(-REMOVED_MAX) };
+    };
+    const mark = seen && next(seen) === seen ? seen : (await this.ctx.store.update<ListMark>(key, next))!;
+    if (mark.epoch > epoch) return 'rollback';
     if (mark.fork) return 'fork';
     if (mark.digest === digest) return 'ok';
-    await this.ctx.store.update<Mark>(key, (cur) => (cur && cur.epoch === dl.epoch ? { ...cur, fork: true } : cur));
+    await this.ctx.store.update<ListMark>(key, (cur) => (cur && cur.epoch === epoch ? { ...cur, fork: true } : cur));
     return 'fork';
+  }
+
+  /** The epoch of the newest list of the user's own bot this device has seen, 0 for none. */
+  async botEpochSeen(botId: string, tenantId: string): Promise<number> {
+    const l = await this.local();
+    return l ? (await this.ctx.store.get<ListMark>(botKey(tenantId, botId, this.ctx.userId, l.fingerprint)))?.epoch ?? 0 : 0;
+  }
+
+  // --- After a restore of the server from a backup ---
+
+  /**
+   * The user's identity as the server shows it. Where the server lost what this device saw of its own
+   * identity l, l's newest device list and pin set are put back first: both are signed and numbered,
+   * so nothing here rests on the server's word. What it refuses stays as it shows it, and reads as a
+   * rollback.
+   */
+  private async ownMaster(l: LocalIdentity, server = this.ctx.server): Promise<OwnAnswer> {
+    const refused = new Set<'list' | 'pins'>();
+    for (let tries = 0; ; tries++) {
+      const got = await server.getMaster();
+      const m = got.master;
+      if (!m || got.tenant_id !== l.tenant_id || m.version !== l.version || m.master_key !== l.master_key || tries === PUT_BACK_TRIES) return got;
+      // Another of the user's devices may put its own back at the same moment. Whichever loses looks
+      // again, and goes on as long as the server's is still older than this one's.
+      let again = false;
+      const back = async (what: 'list' | 'pins', write: () => Promise<void>) => {
+        if (refused.has(what)) return;
+        try {
+          await write();
+          again = true;
+        } catch (e) {
+          if (isTransient(e)) throw e;
+          if (e instanceof Conflict) again = true;
+          else refused.add(what);
+        }
+      };
+      const mark = await this.ctx.store.get<ListMark>(listKey(l.tenant_id, this.ctx.userId, l.fingerprint, l.version));
+      const list = mark && !mark.fork && mark.epoch > (m.device_list?.epoch ?? 0) ? mark.list : undefined;
+      if (list) await back('list', () => server.putKeptDeviceList(l.version, { epoch: mark!.epoch, ...list }));
+      const pins = await this.ctx.store.get<PinsMark>(pinsMark(l));
+      if (typeof pins === 'object' && pins.counter > m.pins.counter) {
+        const { master: seed } = await this.seeds(l);
+        const signature = pqc.signPinsWrite(seed, l.tenant_id, this.ctx.userId, l.version, pins.counter, pins.sealed);
+        await back('pins', () => server.putPins(l.version, m.pins.counter, pins.sealed, signature, pins.counter));
+      }
+      if (!again) return got;
+    }
+  }
+
+  /** The write that puts this browser's own identity back, exactly as it was published, where the server
+   * lost it: it shows none, or the one before. Undefined when there is nothing to put back. Lock held. */
+  private async lostIdentity(tenantId: string, shown: number): Promise<MasterPut | undefined> {
+    const rec = await this.ctx.store.get<KeptRecord>(RECORD);
+    if (rec?.version !== shown + 1 || rec.tenant_id !== tenantId) return undefined;
+    const l = (await this.local()) ?? (await this.ctx.store.get<LocalIdentity>(previousKey(pqc.fingerprint(rec.master_key), rec.version)));
+    if (!l || l.tenant_id !== tenantId || l.version !== rec.version || l.master_key !== rec.master_key) return undefined;
+    // A new identity has an empty backup and no signature of this device.
+    await this.ctx.store.write(await this.backupQueue(), [SIGNED, RESIGNED]);
+    return { expected_version: shown, master_key: rec.master_key, self_signature: rec.self_signature, backup_key: rec.backup_key, recovery: rec.recovery };
+  }
+
+  /** Puts it back in passing: 'done' is to look again, 'sign-in' that the server wants a fresher one. */
+  private async putIdentityBack(tenantId: string, shown: number): Promise<'done' | 'sign-in' | undefined> {
+    const put = await this.lostIdentity(tenantId, shown);
+    if (!put) return undefined;
+    try {
+      await this.ctx.server.putMaster(put, true);
+    } catch (e) {
+      if (isTransient(e)) throw e;
+      if (!(e instanceof Conflict)) return (e as { status?: number }).status === 403 ? 'sign-in' : undefined;
+    }
+    return 'done';
+  }
+
+  /** The user asks for it (IdentityStatus putBack): a refusal opens "Confirm it's you", which must not
+   * hold the lock. The next status takes the identity on again. */
+  async putBack(): Promise<void> {
+    const { tenant_id, master } = await this.ctx.server.getMaster();
+    const put = await this.ctx.locked(() => this.lostIdentity(tenant_id, master?.version ?? 0));
+    if (put) await this.ctx.server.putMaster(put).catch((e: unknown) => { if (!(e instanceof Conflict)) throw e; });
+  }
+
+  /** Keeps the newest identity this browser held. made: the user made this one here, over whatever was
+   * there before, which counts no longer. */
+  private async keepRecord(tenant_id: string, m: OwnMaster, made = false): Promise<void> {
+    const { version, master_key, self_signature, backup_key, recovery } = m;
+    const kept = await this.ctx.store.get<KeptRecord>(RECORD);
+    if (kept?.tenant_id === tenant_id && (kept.version === version ? kept.master_key === master_key : kept.version > version && !made)) return;
+    await this.ctx.store.write([[RECORD, { tenant_id, version, master_key, self_signature, backup_key, recovery } satisfies KeptRecord]]);
+  }
+
+  /** The newest version of the user's identity this browser held in the org, set aside ones included. */
+  private async newestHeld(tenantId: string): Promise<number> {
+    const kept = await this.ctx.store.get<KeptRecord>(RECORD);
+    if (kept?.tenant_id === tenantId) return kept.version;
+    const held = [await this.local(), ...(await this.ctx.store.list<LocalIdentity>('identity:previous:')).map(([, v]) => v)];
+    return Math.max(0, ...held.map((h) => (h?.tenant_id === tenantId ? h.version : 0)));
+  }
+
+  /** Every checked room key this device holds itself, as entries of the backup queue. */
+  private async backupQueue(key = backupQueueKey): Promise<[string, unknown][]> {
+    return (await this.ctx.store.list<InboundRecord>('in:')).filter(([, r]) => r.verified && !r.from_backup).map(([k]) => [key(k), k]);
+  }
+
+  /** After another restore of the server every room gets a new session for sending, since keys that
+   * colleagues had not fetched are gone. The key backup is read again some minutes later, and then gets
+   * the keys it lost. Nothing is trusted because of it, and it happens at most once a day. Lock held. */
+  private async afterRestore(l: LocalIdentity, restore: number): Promise<void> {
+    const last = await this.ctx.store.get<{ restore: number; at: number }>(RESTORED);
+    const now = Date.now();
+    if (restore === (last?.restore ?? 0) || (last && Math.abs(now - last.at) < DAY_MS)) return;
+    const sending = (await this.ctx.store.list('out:')).map(([k]) => k);
+    const cursor: RestoreCursor = { ...backupStart(l.version), at: now + Math.floor(Math.random() * RESTORE_SPREAD_MS) };
+    await this.ctx.store.write([...(await this.backupQueue(refillKey)), [RESTORE, cursor], [RESTORED, { restore, at: now }]], sending);
   }
 
   /**
@@ -785,30 +974,40 @@ export class Identity {
    */
   status(): Promise<IdentityStatus> {
     return this.ctx.locked(async (): Promise<IdentityStatus> => {
-      const { tenant_id, master } = await this.ctx.server.getMaster();
       let l = await this.local();
+      const own = () => (l ? this.ownMaster(l) : this.ctx.server.getMaster());
+      let answer = await own();
+      const back = await this.putIdentityBack(answer.tenant_id, answer.master?.version ?? 0);
+      if (back === 'done') answer = await own();
+      const putBack = back === 'sign-in' ? { putBack: true as const } : {};
+      const { tenant_id } = answer;
+      let { master } = answer;
       if (!master) {
         if (l) {
           await this.quarantine(l);
           this.notify();
         }
-        return { state: 'none', quarantined: await this.hasQuarantined() };
+        return { state: 'none', quarantined: await this.hasQuarantined(), ...putBack };
       }
       if (!validMaster(master) || !pqc.verifyMaster(master.master_key, tenant_id, this.ctx.userId, master.self_signature)) {
         throw new Error('The server sent an encryption identity that does not verify');
       }
       const fp = pqc.fingerprint(master.master_key);
-      const current = (x?: LocalIdentity) => !!x && x.fingerprint === fp && x.version === master.version && x.tenant_id === tenant_id;
+      const { version } = master;
+      const current = (x?: LocalIdentity) => !!x && x.fingerprint === fp && x.version === version && x.tenant_id === tenant_id;
       if (!l) {
         // The server lists an identity set aside earlier again: take it back.
         const prev = await this.ctx.store.get<LocalIdentity>(previousKey(fp, master.version));
-        if (current(prev)) {
+        if (current(prev) && version >= (await this.newestHeld(tenant_id))) {
           await this.ctx.store.write([[IDENTITY, prev]], [previousKey(fp, master.version)]);
           l = prev;
+          master = (await own()).master ?? master;
         }
       }
       if (l && current(l)) {
         this.backupGen = { version: master.version, generation: master.backup_generation };
+        await this.keepRecord(tenant_id, master);
+        await this.afterRestore(l, answer.restore ?? 0);
         let state: 'verified' | 'unchecked' | Rollback['kind'] = 'verified';
         // A cross-signature that cannot be stored now (the network) is retried, not fatal.
         await this.signOwnDevice(l).catch((e: unknown) => {
@@ -820,7 +1019,7 @@ export class Identity {
         // old roster, or an empty pin set, to get past the mark would bring back what the newer
         // state removed. Resetting the identity is the way out (the UI offers it).
         try {
-          if (master.pins.counter < ((await this.ctx.store.get<number>(pinsMark(l))) ?? 0)) throw new Rollback('rollback', 'pin set rolled back');
+          if (master.pins.counter < pinsCounter(await this.ctx.store.get<PinsMark>(pinsMark(l)))) throw new Rollback('rollback', 'pin set rolled back');
           // Under the lock: a list another device holds is not waited for here, but retried.
           await this.ensureListed(l, false);
           await this.enrolled(true, l);
@@ -843,7 +1042,7 @@ export class Identity {
         await this.quarantine(l);
         this.notify();
       }
-      return { state: 'unverified', fingerprint: fp, quarantined: await this.hasQuarantined() };
+      return { state: 'unverified', fingerprint: fp, quarantined: await this.hasQuarantined(), ...putBack };
     });
   }
 
@@ -894,7 +1093,7 @@ export class Identity {
   private async enrolled(locked: boolean, expected?: { tenant_id: string; version: number; fingerprint: string }): Promise<void> {
     const run = <T>(fn: () => Promise<T>) => (locked ? fn() : this.ctx.locked(fn));
     try {
-      const confirmed = await run(async () => {
+      const confirm = async (last = false): Promise<boolean> => {
         const l = await this.local();
         const marker = await this.ctx.store.get<EnrollingRecord | boolean>(ENROLLING);
         const signed = await this.ctx.store.get<{ version: number; device_id: string }>(SIGNED);
@@ -902,7 +1101,7 @@ export class Identity {
         if (expected && (l.tenant_id !== expected.tenant_id || l.version !== expected.version || l.fingerprint !== expected.fingerprint)) return false;
         if (typeof marker === 'object' && (marker.tenant_id !== l.tenant_id || marker.version !== l.version || marker.fingerprint !== l.fingerprint)) return false;
         // Confirmed only against the authenticated current master this device holds.
-        const { tenant_id, master } = await this.ctx.server.getMaster();
+        const { tenant_id, master } = await this.ownMaster(l);
         if (!master || !validMaster(master) || tenant_id !== l.tenant_id || master.version !== l.version ||
           pqc.fingerprint(master.master_key) !== l.fingerprint ||
           !pqc.verifyMaster(master.master_key, tenant_id, this.ctx.userId, master.self_signature)) return false;
@@ -912,11 +1111,14 @@ export class Identity {
         // keeps the marker; any authenticated list is observed before membership counts.
         if (dl !== undefined && !this.signedList(l.master_key, l.tenant_id, this.ctx.userId, l.version, dl)) return false;
         const seen = await this.observeList(l.tenant_id, this.ctx.userId, l.fingerprint, l.version, dl);
+        // A sign-out waits for no lock: it may have published a newer list since this one was read.
+        if (seen === 'rollback' && !last) return confirm(true);
         if (seen !== 'ok') throw listVerdict(seen);
         if (!dl || !dl.device_ids.includes(this.ctx.deviceId)) return false;
         await this.ctx.store.write([], [ENROLLING]);
         return true;
-      });
+      };
+      const confirmed = await run(() => confirm());
       if (confirmed) this.ctx.onAdopted?.();
     } catch (e) {
       // Enrollment already happened; failing to confirm it for availability is retried.
@@ -986,7 +1188,7 @@ export class Identity {
     let wait = 0;
     for (let attempt = 0; attempt < LIST_ATTEMPTS;) {
       if (wait > 0) await new Promise((r) => setTimeout(r, wait));
-      const { tenant_id, master } = await this.ctx.server.getMaster();
+      const { tenant_id, master } = await this.ownMaster(l);
       if (!master || tenant_id !== l.tenant_id || master.version !== l.version || pqc.fingerprint(master.master_key) !== l.fingerprint) {
         throw new IdentityMoved('The encryption identity changed; the device list was not edited.');
       }
@@ -998,6 +1200,9 @@ export class Identity {
       if (seen !== 'ok') throw listVerdict(seen);
       const ids = new Set(cur?.device_ids ?? []);
       const before = [...ids].join('\n');
+      // A device taken off before is back on a list signed after a restore: it goes again.
+      const { removed } = (await this.ctx.store.get<ListMark>(listKey(l.tenant_id, user, l.fingerprint, l.version))) ?? {};
+      for (const d of removed ?? []) if (d !== this.ctx.deviceId) ids.delete(d);
       change(ids);
       const next = [...ids].sort();
       // A removal that changes nothing still publishes (publishUnchanged): reserving orders it
@@ -1023,7 +1228,7 @@ export class Identity {
         if (performance.now() >= until) throw new Conflict('The reservation lapsed');
         await this.ctx.server.putDeviceList(l.version, expected, r.epoch, next, signature);
         // Finalized: only a list the server took is recorded as seen.
-        await this.observeList(l.tenant_id, user, l.fingerprint, l.version, { epoch: r.epoch, device_ids: next, signature: '' });
+        await this.observeList(l.tenant_id, user, l.fingerprint, l.version, { epoch: r.epoch, device_ids: next, signature });
         return;
       } catch (e) {
         if (!(e instanceof Conflict)) throw e;
@@ -1064,6 +1269,9 @@ export class Identity {
       throw new Error('Only a verified device can change the device list.');
     }
     await this.editList(l, (ids) => deviceIds.forEach((d) => ids.delete(d)), { publishUnchanged: true });
+    // Said here, whatever the list's number did: after a jump the lists alone show no removal.
+    await this.ctx.store.update<ListMark>(listKey(l.tenant_id, this.ctx.userId, l.fingerprint, l.version), (cur) =>
+      (cur ? { ...cur, removed: [...new Set([...(cur.removed ?? []), ...deviceIds])].slice(-REMOVED_MAX) } : cur));
   }
 
   /**
@@ -1118,7 +1326,7 @@ export class Identity {
           const { master: now } = await this.ctx.server.getMaster();
           if (now?.master_key !== own.master_key || now.version !== version) throw e;
         }
-        await this.adopt(tenant_id, master.fingerprint, master.seed, backup.seed);
+        await this.adopt(tenant_id, master.fingerprint, master.seed, backup.seed, undefined, true);
       },
     };
   }
@@ -1151,7 +1359,7 @@ export class Identity {
    * Takes the identity on: stores it, signs this device and lists it, syncs pins, then reads the
    * key backup in (resumable, one page per lock) and seals what this device holds to it.
    */
-  private async adopt(tenantId: string, fingerprint: string, masterSeed: string, backupSeed: string, abort?: { signal: AbortSignal; late: () => Error | undefined }): Promise<number> {
+  private async adopt(tenantId: string, fingerprint: string, masterSeed: string, backupSeed: string, abort?: { signal: AbortSignal; late: () => Error | undefined }, made = false): Promise<number> {
     // The screen's close and the deadline call this off at any point up to the seed write.
     const stop = () => {
       const timedOut = abort?.late();
@@ -1169,11 +1377,11 @@ export class Identity {
         local = await this.ctx.locked(async () => {
           // Every verified room key this device already holds goes to the backup too.
           // A new identity has a new, empty backup: what an old one refused is tried again.
-          const queue = (await this.ctx.store.list<InboundRecord>('in:')).filter(([, r]) => r.verified && !r.from_backup).map(([k]): [string, unknown] => [backupQueueKey(k), k]);
+          const queue = await this.backupQueue();
           const refused = (await this.ctx.store.list('bqf:')).map(([k]) => k);
           // The identity as published now: its org, master key and the backup key it signed,
           // which the seeds must derive; its backup generation is the one written for.
-          const { tenant_id: tenantNow, master: now } = await this.ctx.server.getMaster(abort?.signal);
+          const { tenant_id: tenantNow, master: now, restore: restored } = await this.ctx.server.getMaster(abort?.signal);
           if (!now || tenantNow !== tenantId || pqc.fingerprint(now.master_key) !== fingerprint) {
             throw new Error('This account’s encryption identity changed meanwhile. Start again.');
           }
@@ -1183,18 +1391,20 @@ export class Identity {
           // an older one (a reset) is replaced as intended. The very same identity (another
           // attempt adopted it) keeps its restore and backup progress.
           const held = await this.local();
+          // One made here just now replaces whatever was held: that is what the user asked for.
+          if (!made && now.version < (await this.newestHeld(tenantId))) throw new NewerIdentity();
           const same = held?.tenant_id === tenantId && held.version === now.version && held.fingerprint === fingerprint;
           if (!same && held?.tenant_id === tenantId && held.version >= now.version) {
             throw new Error('This browser took on another encryption identity meanwhile. Start again.');
           }
           const next = same ? held : await this.sealLocal(tenantId, now, masterSeed, backupSeed);
-          const restore: RestoreCursor = { version: next.version, after: { room_id: '', sender_key: '', session_id: '' }, count: 0 };
           // The last point the screen or its deadline can still call this off.
           stop();
           // The seeds are durable from here: enrollment (signing and listing this device) and
           // the backup read that then fail for availability are finished by the bounded retry.
           const enrolling: EnrollingRecord = { tenant_id: next.tenant_id, version: next.version, fingerprint: next.fingerprint };
-          if (!same) await this.ctx.store.write([[IDENTITY, next], [RESTORE, restore], [ENROLLING, enrolling], ...queue], [SIGNED, ...refused]);
+          if (!same) await this.ctx.store.write([[IDENTITY, next], [RESTORE, backupStart(next.version)], [RESTORED, { restore: restored ?? 0, at: 0 }], [ENROLLING, enrolling], ...queue], [SIGNED, ...refused]);
+          await this.keepRecord(tenantId, now, made);
           this.backupGen = { version: now.version, generation: now.backup_generation };
           return next;
         }, abort?.signal);
@@ -1259,14 +1469,14 @@ export class Identity {
     const seeds = await this.seeds(l);
     const mark = pinsMark(l);
     for (let attempt = 0; attempt < 3; attempt++) {
-      const { tenant_id, master } = await server.getMaster();
+      const { tenant_id, master } = await this.ownMaster(l, server);
       if (!master || !validMaster(master) || tenant_id !== l.tenant_id || master.version !== l.version ||
         pqc.fingerprint(master.master_key) !== l.fingerprint ||
         !pqc.verifyMaster(master.master_key, tenant_id, this.ctx.userId, master.self_signature)) {
         throw new IdentityMoved('The encryption identity changed; check this device again.');
       }
       const counter = master.pins.counter;
-      if (counter < ((await this.ctx.store.get<number>(mark)) ?? 0)) throw new Rollback('rollback', 'The server returned an older pin set than this device has seen.');
+      if (counter < pinsCounter(await this.ctx.store.get<PinsMark>(mark))) throw new Rollback('rollback', 'The server returned an older pin set than this device has seen.');
       const dl = master.device_list;
       if (dl === undefined || this.signedList(l.master_key, l.tenant_id, this.ctx.userId, l.version, dl)) {
         const seen = await this.observeList(l.tenant_id, this.ctx.userId, l.fingerprint, l.version, dl);
@@ -1279,7 +1489,7 @@ export class Identity {
         if (!isObj(p)) throw new Error('The synced pin set does not open.');
         for (const [u, r] of Object.entries(p)) if (validPin(r)) remote[u] = r;
       }
-      await this.ctx.store.update<number>(mark, (cur) => (cur === undefined || counter > cur ? counter : cur));
+      await this.keepPins(mark, counter, master.pins.sealed);
       const local = new Map((await this.ctx.store.list<PinRecord>('mpin:')).filter(([, v]) => validPin(v)).map(([k, v]) => [k.slice(5), v]));
       const merged: Record<string, PinRecord> = {};
       const writes: [string, unknown][] = [];
@@ -1410,7 +1620,7 @@ export class Identity {
           if (!(e instanceof Conflict)) throw e;
           continue; // refetch: the winner's set is merged (and an accept checked) again
         }
-        await this.ctx.store.update<number>(mark, (cur) => (cur === undefined || counter + 1 > cur ? counter + 1 : cur));
+        await this.keepPins(mark, counter + 1, sealed);
       }
       // putIfAbsent: a pin another tab stored meanwhile is never overwritten.
       for (const [k, v] of tentative) await this.ctx.store.putIfAbsent(k, v);
@@ -1423,6 +1633,11 @@ export class Identity {
       return;
     }
     throw new Error('The synced pin set kept changing; try again.');
+  }
+
+  /** Keeps the newest pin set seen; the counter only rises. */
+  private async keepPins(mark: string, counter: number, sealed: string): Promise<void> {
+    await this.ctx.store.update<PinsMark>(mark, (cur) => (cur === undefined || counter > pinsCounter(cur) || (cur === counter && counter > 0) ? { counter, sealed } : cur));
   }
 
   // --- Key backup ---
@@ -1532,6 +1747,13 @@ export class Identity {
     for (;;) {
       const step = await this.ctx.locked(() => this.restorePage());
       if (!step) return total;
+      if (step.wait !== undefined) {
+        clearTimeout(this.readLater);
+        this.readLater = setTimeout(() => {
+          void this.resumeRestore().then(() => this.ctx.locked(() => this.flushBackup())).catch((e: unknown) => this.later(e));
+        }, step.wait);
+        return total;
+      }
       total += step.count;
       if (step.done) {
         this.notify();
@@ -1540,7 +1762,7 @@ export class Identity {
     }
   }
 
-  private async restorePage(): Promise<{ count: number; done: boolean } | undefined> {
+  private async restorePage(): Promise<{ count: number; done: boolean; wait?: number } | undefined> {
     const l = await this.local();
     const cur = await this.ctx.store.get<RestoreCursor>(RESTORE);
     if (!l || !cur) return undefined;
@@ -1548,13 +1770,21 @@ export class Identity {
       await this.ctx.store.write([], [RESTORE]);
       return { count: 0, done: true };
     }
+    const wait = (cur.at ?? 0) - Date.now();
+    if (wait > 0 && wait <= RESTORE_SPREAD_MS) return { count: 0, done: false, wait };
     const seeds = await this.seeds(l);
     const page = await this.ctx.server.getBackup(l.version, cur.after);
-    const { writes, restored, after } = await openBackupPage(this.ctx.store, this.ctx.pickleKey, seeds, page.sessions, cur.after);
+    const { writes, restored, covered, after } = await openBackupPage(this.ctx.store, this.ctx.pickleKey, seeds, page.sessions, cur.after);
     const seen = cur.count + page.sessions.length;
     const done = !page.more || page.sessions.length === 0 || seen >= BACKUP_MAX_SESSIONS;
-    writes.push([RESTORE, { version: cur.version, after, count: seen } satisfies RestoreCursor]);
-    await this.ctx.store.write(done ? writes.slice(0, -1) : writes, done ? [RESTORE] : []);
+    const gone = covered.map(refillKey);
+    if (done) {
+      // What the backup turned out not to have goes into it.
+      const rest = (await this.ctx.store.list<string>('bqr:')).filter(([, ik]) => !covered.includes(ik));
+      writes.push(...rest.map(([, ik]): [string, unknown] => [backupQueueKey(ik), ik]));
+      gone.push(...rest.map(([k]) => k), RESTORE);
+    } else writes.push([RESTORE, { version: cur.version, after, count: seen } satisfies RestoreCursor]);
+    await this.ctx.store.write(writes, gone);
     if (restored.length > 0) this.ctx.onRestored?.(restored);
     return { count: restored.length, done };
   }

@@ -69,11 +69,15 @@ export function resetFakeE2EE(): void {
   fakeUnsent.sealing = undefined;
   fakeUnsent.busy = 0;
   fakeUnsent.members = ['u_alice'];
+  signedOut = false;
 }
 
 // The device starts unless a test says it failed; a later retry can bring it up (setFakeStarted).
 let started = true;
+let signedOut = false;
+export class SignedOut extends Error {}
 export const startE2EE = async () => {
+  if (signedOut) throw new SignedOut('You are signed out');
   if (!started) throw new Error('The post-quantum module did not load');
   return {};
 };
@@ -86,6 +90,11 @@ export function setFakeStarted(v: boolean): void {
     for (const fn of listeners) fn();
   }
 }
+/** The session ended before the page's device started. */
+export function setFakeSignedOut(): void {
+  signedOut = true;
+  started = false;
+}
 export const receiveRoomKeys = () => undefined;
 export const roomMemberLeft = () => undefined;
 export const retireDevice = () => ({
@@ -94,6 +103,8 @@ export const retireDevice = () => ({
 });
 export const abandonDevice = async () => undefined;
 export const forgetCryptoStore = async () => undefined;
+export const forgetOtherCryptoStores = async () => false;
+export const closeDevice = () => undefined;
 export const replaceDevice = async () => undefined;
 
 export function onRoomKeys(fn: () => void): () => void {
@@ -212,7 +223,7 @@ export function openMessages(list: ChatMessage[]): Promise<ChatMessage[]> {
 }
 
 // Identity (E3): page tests see a verified device with no identity changes unless they say so.
-type FakeIdentity = { state: 'none'; quarantined: boolean } | { state: 'unverified'; fingerprint: string; quarantined: boolean } |
+type FakeIdentity = { state: 'none'; quarantined: boolean; putBack?: true } | { state: 'unverified'; fingerprint: string; quarantined: boolean; putBack?: true } |
   { state: 'verified' | 'unchecked' | 'unlisted' | 'rollback' | 'fork'; fingerprint: string; restoring: boolean; backupFull: boolean };
 let fakeIdentity: FakeIdentity = { state: 'verified', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false };
 let fakeChanges: { user_id: string; fingerprint: string; previous: string }[] = [];
@@ -236,6 +247,7 @@ export async function acceptIdentity(userId: string, previous: string, fingerpri
 }
 export const prepareIdentity = async () => ({ recoveryKey: 'ABCD '.repeat(14).trim(), commit: async () => setFakeIdentity({ state: 'verified', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false }) });
 export const restoreIdentity = async () => 0;
+export const putBackIdentity = async () => setFakeIdentity({ state: 'verified', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false });
 export const createKeyringIdentity = async (_secrets?: unknown) => setFakeIdentity({ state: 'verified', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false });
 export const restoreKeyringIdentity = async (_secrets?: unknown) => 0;
 export const checkRoomIdentities = () => undefined;

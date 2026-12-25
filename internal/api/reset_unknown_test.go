@@ -440,7 +440,7 @@ func TestCustomerAdminIsRecordedOnce(t *testing.T) {
 	p := newUnknownPerson(t, true)
 	org := uuid.NewString()
 	admitOrg(t, p.st, org)
-	p.body["org_id"], p.body["roles"] = org, []any{map[string]any{"value": "admin", "primary": true}}
+	p.body["org_id"], p.body["roles"] = org, []any{map[string]any{"value": "accounts", "primary": true}, map[string]any{"value": "admin"}}
 	recorded := func() int {
 		t.Helper()
 		_, n, err := p.st.Audit().ListAuditRecords(context.Background(), 0, 10, "sso.customer_admin_ignored")

@@ -211,3 +211,6 @@ func (s *Server) RefreshPoolEarly(ctx context.Context) error {
 	_, err := s.refreshPool(ctx, time.Now(), poolRefreshBefore+6*time.Minute)
 	return err
 }
+
+// SetDatabaseClockForTest sets the clock /readyz measures the database's silence by.
+func SetDatabaseClockForTest(s *Server, now func() time.Time) { s.database.now = now }

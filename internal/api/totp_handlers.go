@@ -91,8 +91,8 @@ func (s *Server) handleTOTPBegin(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleTOTPConfirm enables the pending secret once one code from it verifies. Enabling
-// revokes every grant issued on the password alone; this session is reissued with its own
-// credential time, and the recovery codes are returned this once.
+// revokes every grant issued on the password alone; a new session with this one's credential time
+// takes its place in the same transaction, and the recovery codes are returned this once.
 func (s *Server) handleTOTPConfirm(w http.ResponseWriter, r *http.Request) {
 	user, sess, ok := s.totpAccount(w, r)
 	if !ok {
@@ -121,7 +121,9 @@ func (s *Server) handleTOTPConfirm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The secret must still be the one the code was checked against.
-	if err := s.store.Users().EnableTOTP(r.Context(), user.ID, user.TOTPSecretEnc, hashes); err != nil {
+	if err := s.sessions.ReplaceSession(w, user, sess, func(next *store.Session) error {
+		return s.store.Users().EnableTOTP(r.Context(), user.ID, user.TOTPSecretEnc, hashes, sess.TokenHash, next)
+	}); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			s.writeError(w, http.StatusConflict, "Setup changed meanwhile; start again")
 			return
@@ -130,15 +132,11 @@ func (s *Server) handleTOTPConfirm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r.Context(), user.ID, r, "auth.totp_enabled", "user", "")
-	// EnableTOTP ended every session. This browser shows the recovery codes and gets a new one below,
-	// so its own socket only reconnects.
+	// EnableTOTP ended every session. This browser shows the recovery codes and has a new one, so its
+	// own socket only reconnects.
 	if s.chatHub != nil {
 		_ = s.chatHub.RenewSession(r.Context(), user.ID, sess.TokenHash)
 		_ = s.endLive(r.Context(), user.ID)
-	}
-	if _, _, err := s.sessions.IssueDerivedSession(r.Context(), w, r, user, sess.CreatedAt, sess.EffectiveHardExpiry()); err != nil {
-		s.writeError(w, http.StatusInternalServerError, "Two-factor sign-in is on; sign in again")
-		return
 	}
 	s.writeJSON(w, http.StatusOK, map[string]any{"totp_enabled": true, "recovery_codes": codes})
 }

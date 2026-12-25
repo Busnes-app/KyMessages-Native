@@ -12,11 +12,11 @@ import (
 func TestS3StoreVersionState(t *testing.T) {
 	st, bucket, _ := s3Fixture(t)
 	ctx := context.Background()
-	res, err := st.Put(objectOrgA, "att_state", bytes.NewReader([]byte("retained")), 1<<20, PutOptions{})
+	res, err := st.Put(context.Background(), objectOrgA, "att_state", bytes.NewReader([]byte("retained")), 1<<20, PutOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.Put(objectOrgA, "att_state_longer", bytes.NewReader([]byte("other")), 1<<20, PutOptions{}); err != nil {
+	if _, err := st.Put(context.Background(), objectOrgA, "att_state_longer", bytes.NewReader([]byte("other")), 1<<20, PutOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	state := func() VersionState {

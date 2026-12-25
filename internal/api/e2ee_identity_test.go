@@ -173,7 +173,7 @@ func TestE2EEMasterKeyIsValidatedAndVersioned(t *testing.T) {
 	}
 
 	rec := doBearerJSON(t, srv, http.MethodGet, "/api/v1/keys/master", tok, nil, nil)
-	if rec.Code != http.StatusOK || rec.Body.String() != `{"master":null,"tenant_id":"`+orgA+`"}`+"\n" {
+	if rec.Code != http.StatusOK || rec.Body.String() != `{"master":null,"restore":0,"tenant_id":"`+orgA+`"}`+"\n" {
 		t.Fatalf("before setup = %d %s", rec.Code, rec.Body.String())
 	}
 
@@ -590,6 +590,23 @@ func TestE2EEPinSet(t *testing.T) {
 	if c := doBearerJSON(t, srv, http.MethodPut, "/api/v1/keys/pins", tok, body, nil).Code; c != http.StatusBadRequest {
 		t.Fatalf("extra field = %d", c)
 	}
+	// A set that a restore lost is put back at its own counter, which only goes up.
+	kept := signed(id, 9)
+	kept["expected_counter"], kept["counter"] = 1, 9
+	other := signed(id, 8)
+	other["expected_counter"], other["counter"] = 1, 9
+	lower := signed(id, 1)
+	lower["expected_counter"], lower["counter"] = 1, 1
+	huge := signed(id, 1<<53)
+	huge["expected_counter"], huge["counter"] = 1, int64(1)<<53
+	for name, b := range map[string]map[string]any{"signed for another counter": other, "not above the stored one": lower, "no number a browser holds": huge} {
+		if c := doBearerJSON(t, srv, http.MethodPut, "/api/v1/keys/pins", tok, b, nil).Code; c != http.StatusBadRequest {
+			t.Errorf("%s = %d", name, c)
+		}
+	}
+	if rec := doBearerJSON(t, srv, http.MethodPut, "/api/v1/keys/pins", tok, kept, nil); rec.Code != http.StatusOK || rec.Body.String() != `{"counter":9}`+"\n" {
+		t.Fatalf("kept pins = %d %s", rec.Code, rec.Body.String())
+	}
 }
 
 func TestE2EEPairingRelaysTwoLayerTransferOnce(t *testing.T) {
@@ -913,6 +930,37 @@ func TestE2EEDeviceListIsSignedAndVersioned(t *testing.T) {
 	}
 	if strings.Contains(rec.Body.String(), "wrapped_") || strings.Contains(rec.Body.String(), "pins") {
 		t.Fatalf("a colleague's query carries the user's wraps or pins: %s", rec.Body.String())
+	}
+	// A list that a restore lost is put back without a reservation: signed, and above the stored one.
+	kept := func(epoch int64, signer *testIdentity) map[string]any {
+		b := list(epoch, both, signer)
+		b["expected_epoch"], b["kept"] = 0, true
+		return b
+	}
+	if c := putL(tok, kept(7, newIdentity(t, orgA, alice.ID))); c != http.StatusBadRequest {
+		t.Fatalf("a kept list signed by another key = %d", c)
+	}
+	if c := putL(tok, kept(2, id)); c != http.StatusConflict {
+		t.Fatalf("a kept list at the stored epoch = %d", c)
+	}
+	unkept := kept(7, id)
+	delete(unkept, "kept")
+	if c := putL(tok, unkept); c != http.StatusConflict {
+		t.Fatalf("a list without a reservation = %d", c)
+	}
+	if c := putL(tok, kept(7, id)); c != http.StatusOK {
+		t.Fatalf("a kept list = %d", c)
+	}
+	var own struct {
+		Restore *int64
+		Master  struct {
+			DeviceList struct{ Epoch int64 } `json:"device_list"`
+		}
+	}
+	rec = doBearerJSON(t, srv, http.MethodGet, "/api/v1/keys/master", tok, nil, nil)
+	decodeBody(t, rec.Body.Bytes(), &own)
+	if own.Restore == nil || *own.Restore != 0 || own.Master.DeviceList.Epoch != 7 {
+		t.Fatalf("own identity = %s", rec.Body.String())
 	}
 }
 

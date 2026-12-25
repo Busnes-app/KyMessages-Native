@@ -72,7 +72,7 @@ func (b *hostedBucket) addVersion(key string) string {
 	return id
 }
 
-func (b *hostedBucket) Put(tenantID, key string, r io.Reader, maxBytes int64, opts blobs.PutOptions) (blobs.PutResult, error) {
+func (b *hostedBucket) Put(ctx context.Context, tenantID, key string, r io.Reader, maxBytes int64, opts blobs.PutOptions) (blobs.PutResult, error) {
 	b.mu.Lock()
 	hold, started := b.putHold, b.putStarted
 	b.mu.Unlock()
@@ -92,7 +92,7 @@ func (b *hostedBucket) Put(tenantID, key string, r io.Reader, maxBytes int64, op
 		b.mu.Lock()
 		b.landLate = func() {
 			if b.real != nil {
-				if _, err := b.realPut(tenantID, key, bytes.NewReader(body), maxBytes, opts); err != nil {
+				if _, err := b.realPut(ctx, tenantID, key, bytes.NewReader(body), maxBytes, opts); err != nil {
 					panic(err)
 				}
 				return
@@ -106,13 +106,13 @@ func (b *hostedBucket) Put(tenantID, key string, r io.Reader, maxBytes int64, op
 		return blobs.PutResult{}, errors.New("s3: PUT failed (timeout)")
 	}
 	if b.real != nil {
-		res, err := b.realPut(tenantID, key, r, maxBytes, opts)
+		res, err := b.realPut(ctx, tenantID, key, r, maxBytes, opts)
 		b.mu.Lock()
 		b.lastPut = key
 		b.mu.Unlock()
 		return res, err
 	}
-	res, err := b.Backend.Put(tenantID, key, r, maxBytes, opts)
+	res, err := b.Backend.Put(ctx, tenantID, key, r, maxBytes, opts)
 	if err != nil {
 		return res, err
 	}
@@ -123,11 +123,11 @@ func (b *hostedBucket) Put(tenantID, key string, r io.Reader, maxBytes int64, op
 	return res, nil
 }
 
-func (b *hostedBucket) Open(tenantID, key string, sizeBytes int64) (io.ReadSeekCloser, int64, error) {
+func (b *hostedBucket) Open(ctx context.Context, tenantID, key string, sizeBytes int64, person string) (io.ReadSeekCloser, int64, error) {
 	if b.real != nil {
-		return b.real.Open(tenantID, key, sizeBytes)
+		return b.real.Open(ctx, tenantID, key, sizeBytes, person)
 	}
-	return b.Backend.Open(tenantID, key, sizeBytes)
+	return b.Backend.Open(ctx, tenantID, key, sizeBytes, person)
 }
 
 func (b *hostedBucket) resolve(ctx context.Context, tenantID string) error {

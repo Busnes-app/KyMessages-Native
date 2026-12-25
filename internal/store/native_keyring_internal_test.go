@@ -115,7 +115,7 @@ func TestSweepTombstonesExpiredSessions(t *testing.T) {
 	ctx := context.Background()
 	s, _ := callRoutingStore(t)
 	hash := tombstoneUser(t, s, "sweep-tomb", "sid-sweep", -time.Minute)
-	if err := s.Sessions().CleanExpiredSessions(ctx); err != nil {
+	if _, err := s.Sessions().CleanExpiredSessions(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Sessions().GetSession(ctx, hash); !errors.Is(err, ErrSessionExpired) {
@@ -176,7 +176,7 @@ func TestEndedSessionIsStillRevokedWeeksLater(t *testing.T) {
 					if _, err := s.db.ExecContext(ctx, s.rebind(`UPDATE session_revocations SET revoked_at = revoked_at - ?, expires_at = expires_at - ?`), int64(later.Seconds()), int64(later.Seconds())); err != nil {
 						t.Fatal(err)
 					}
-					if err := s.Sessions().CleanExpiredSessions(ctx); err != nil {
+					if _, err := s.Sessions().CleanExpiredSessions(ctx); err != nil {
 						t.Fatal(err)
 					}
 					if _, err := s.Sessions().GetSession(ctx, hash); !errors.Is(err, want) {

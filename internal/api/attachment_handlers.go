@@ -273,7 +273,7 @@ func (s *Server) handleChatUploadAttachment(w http.ResponseWriter, r *http.Reque
 		s.writeError(w, http.StatusInternalServerError, "Failed to store uploaded file")
 		return
 	}
-	putRes, err := s.blobs.Put(tenantID, attID, body, res.ReservedBytes, blobs.PutOptions{Opaque: true})
+	putRes, err := s.blobs.Put(r.Context(), tenantID, attID, body, res.ReservedBytes, blobs.PutOptions{Opaque: true, Person: user.ID})
 	if err != nil {
 		s.holdFailedUpload(r.Context(), tenantID, attID)
 		var maxErr *http.MaxBytesError
@@ -286,6 +286,8 @@ func (s *Server) handleChatUploadAttachment(w http.ResponseWriter, r *http.Reque
 			s.writeError(w, http.StatusRequestEntityTooLarge, quotaErrMsg)
 		case errors.Is(err, blobs.ErrEmpty):
 			s.writeError(w, http.StatusBadRequest, "File cannot be empty")
+		case errors.Is(err, blobs.ErrBusy):
+			s.writeAttachmentsBusy(w)
 		default:
 			s.writeError(w, http.StatusInternalServerError, "Failed to store uploaded file")
 		}
@@ -405,6 +407,12 @@ func (s *Server) eraseQueued(ctx context.Context, refs []store.BlobRef) {
 	}
 }
 
+// writeAttachmentsBusy answers blobs.ErrBusy: the file waited for its room in memory and got none.
+func (s *Server) writeAttachmentsBusy(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "5")
+	s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "The server is handling many files right now; try again", "code": "busy"})
+}
+
 // GET /api/v1/attachments/{id}
 // Verifies room membership (returning 404 on missing/unauthorized to prevent enumeration),
 // restricts unattached staged blobs to their uploader, rejects blobs belonging to deleted
@@ -466,10 +474,14 @@ func (s *Server) handleChatDownloadAttachment(w http.ResponseWriter, r *http.Req
 	// Give an authorized transfer a bounded budget for opening and streaming the file.
 	streamBudget := 30*time.Second + time.Duration(att.SizeBytes/(64<<10))*time.Second
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(streamBudget))
-	f, _, err := s.blobs.Open(att.TenantID, att.BlobKey, att.SizeBytes)
+	f, _, err := s.blobs.Open(r.Context(), att.TenantID, att.BlobKey, att.SizeBytes, user.ID)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, blobs.ErrInvalidKey) {
 			s.writeError(w, http.StatusNotFound, "Attachment not found")
+			return
+		}
+		if errors.Is(err, blobs.ErrBusy) {
+			s.writeAttachmentsBusy(w)
 			return
 		}
 		s.writeError(w, http.StatusInternalServerError, "Failed to open attachment")
@@ -686,7 +698,7 @@ func (s *Server) eraseUser(ctx context.Context, user *store.User, revoke func(co
 const blobEraseTimeout = 30 * time.Second
 
 // erasureRecheckEvery spaces re-checks of an object hidden under lifecycle erasure: the bucket
-// removes it 35 days after the hide, so checking more often only costs listings.
+// removes it 32 days after the hide, so checking more often only costs listings.
 const erasureRecheckEvery = 6 * time.Hour
 
 // drainRun counts one drain of the blob-delete queue.

@@ -449,6 +449,7 @@ describe('a server that is busy, away or no longer lets us in', () => {
     world.answer = (path) => (path.includes('/r2/messages?before=51') ? json({ error: 'Unauthorized' }, 401) : undefined);
     const x = await run({ secrets: undefined });
     expect(x.result).toEqual({ upTo: expect.any(Date), problems: 2, stopped: expect.stringMatching(/sign-in ended/) });
+    expect(x.parts.map((p) => p.name)).toEqual([expect.stringMatching(/-\d{4}-incomplete\.zip$/)]);
     expect(x.room('1-First').messages).toHaveLength(1);
     expect(x.room('2-Second').messages).toHaveLength(100);
     expect(x.room('2-Second').room.problems).toEqual([{ what: 'Older messages of this room', reason: 'The export stopped before them.' }]);
@@ -533,6 +534,30 @@ describe('a server that is busy, away or no longer lets us in', () => {
     expect(x.text('rooms/1-First/messages.html').split(what)).toHaveLength(what.startsWith('Message') ? 3 : 2);
   });
 
+  it('says so where a restore of the server left a gap in the numbers', async () => {
+    world.room('r1', 'First');
+    for (let i = 0; i < 3; i++) world.post('r1', { sender_id: 'bot_1', body: 'x' });
+    const at = 1_800_000_000_000;
+    const reason = `The server was restored from a backup on ${new Date(at).toLocaleString()}. Messages from the time before that may be missing.`;
+    world.answer = (path) => (path.includes('/r1/messages?') ? json({ messages: [...range(1, 3), plain(at + 1), plain(at + 2)], has_more: false }) : undefined);
+    world.rooms.get('r1')!.last = at + 2;
+    const x = await run({ secrets: undefined });
+    expect(x.room('1-First').room.problems).toEqual([{ what: 'Messages of this room', reason }]);
+    expect(x.text('index.html')).toContain(reason);
+    expect(x.text('index.html')).toContain('5 messages');
+  });
+
+  it('says so too where two restores were close together', async () => {
+    world.room('r1', 'First');
+    for (let i = 0; i < 3; i++) world.post('r1', { sender_id: 'bot_1', body: 'x' });
+    const at = 1_800_000_000_000;
+    world.answer = (path) => (path.includes('/r1/messages?') ? json({ messages: [...range(1, 3), plain(at + 1), plain(at + 1002), plain(at + 1004)], has_more: false }) : undefined);
+    world.rooms.get('r1')!.last = at + 1004;
+    const x = await run({ secrets: undefined });
+    const { problems } = x.room('1-First').room as { problems: { what: string }[] };
+    expect(problems.map((p) => p.what).sort()).toEqual([`Message number ${at + 1003}`, 'Messages of this room', 'Messages of this room']);
+  });
+
   it('leads a reply whose message is missing to a note, and any other to its message', async () => {
     world.room('r1', 'First');
     for (let i = 0; i < 150; i++) world.post('r1', { sender_id: 'bot_1', body: 'x', ...(i === 120 ? { reply_to_id: 'r1-m2' } : i === 121 ? { reply_to_id: 'r1-m60' } : {}) });
@@ -571,7 +596,11 @@ describe('a server that is busy, away or no longer lets us in', () => {
     const onSignedOut = vi.fn(async () => true);
     const x = await run({ secrets: undefined, onSignedOut });
     expect(onSignedOut).not.toHaveBeenCalled();
-    expect(x.result.stopped).toMatch(/sign-in ended/);
+    expect(x.result).toEqual({ upTo: expect.any(Date), problems: 1, stopped: expect.stringMatching(/^Your access has ended/) });
+    expect(x.parts.map((p) => p.name)).toEqual([expect.stringMatching(/-incomplete\.zip$/)]);
+    expect(x.room('1-First').room.problems).toEqual([{ what: 'The messages of this room', reason: 'The export stopped before them.' }]);
+    expect(x.text('index.html')).toContain('Your access has ended');
+    expect(x.text('rooms/1-First/messages.html')).toContain('The export stopped before them.');
   });
 
   it('goes on after a room it may no longer read', async () => {

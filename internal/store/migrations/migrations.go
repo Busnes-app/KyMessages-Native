@@ -346,6 +346,8 @@ ALTER TABLE mfa_challenges ADD COLUMN password_hash TEXT NOT NULL DEFAULT '';`,
 	{Version: 91, Name: "call_servers", SQLite: callServersSQLite, Postgres: callServersPostgres, PostgresLockTimeout: pgOnlineLockTimeout},
 	// What is left of each erasure, worked through in batches.
 	{Version: 92, Name: "erasure_rooms", SQLite: erasureRoomsSchema, Postgres: erasureRoomsSchema, PostgresLockTimeout: pgOnlineLockTimeout},
+	// How a browser's session ended, and the sign-in behind each session.
+	{Version: 93, Name: "session_ended_by", SQLite: sessionEndedBy, Postgres: sessionEndedBy, PostgresLockTimeout: pgOnlineLockTimeout},
 }
 
 const tenantDirectorySchema = `
@@ -786,6 +788,10 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 			return fmt.Errorf("migration connection: %w", err)
 		}
 		defer conn.Close()
+		defer discard(conn)
+		if err := liftTimeouts(ctx, conn); err != nil {
+			return err
+		}
 		if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock(hashtext('kymessages:migrate'))`); err != nil {
 			return fmt.Errorf("migration lock: %w", err)
 		}

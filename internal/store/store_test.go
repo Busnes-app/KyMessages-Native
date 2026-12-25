@@ -408,11 +408,51 @@ func TestTOTPEnrolmentStates(t *testing.T) {
 	if err := st.Users().SetPendingTOTP(ctx, "usr_l", "enc-1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Users().EnableTOTP(ctx, "usr_l", "enc-other", `["x"]`); !errors.Is(err, store.ErrNotFound) {
+	now := time.Now().UTC()
+	session := func(hash string) *store.Session {
+		return &store.Session{TokenHash: hash, UserID: "usr_l", CreatedAt: now, ExpiresAt: now.Add(time.Hour), SignIn: "s1"}
+	}
+	if err := st.Users().EnableTOTP(ctx, "usr_l", "enc-1", `["x"]`, "own", session("next")); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("enable from a session that is gone: %v", err)
+	}
+	if err := st.Sessions().CreateSession(ctx, session("own"), "h"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Users().EnableTOTP(ctx, "usr_l", "enc-other", `["x"]`, "own", session("next")); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("enable with a replaced secret: %v", err)
 	}
+	// When the new session cannot be stored, nothing changes: the browser keeps the one it has.
+	taken := &store.Session{TokenHash: "taken", UserID: "usr_k", CreatedAt: now, ExpiresAt: now.Add(time.Hour)}
+	if err := st.Sessions().CreateSession(ctx, taken, "h"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Users().EnableTOTP(ctx, "usr_l", "enc-1", `["x"]`, "own", session("taken")); err == nil {
+		t.Fatal("two sessions under one hash")
+	}
+	if _, err := st.Sessions().GetSession(ctx, "own"); err != nil {
+		t.Fatalf("the session of a failed enrolment: %v", err)
+	}
+	if u, _ := st.Users().GetUserByID(ctx, "usr_l"); u.TOTPEnabled {
+		t.Fatal("enabled although it failed")
+	}
 	seedUserGrants(t, st, "usr_l", "h")
-	if err := st.Users().EnableTOTP(ctx, "usr_l", "enc-1", `["x"]`); err != nil {
+	if err := st.Users().EnableTOTP(ctx, "usr_l", "enc-1", `["x"]`, "own", session("next")); err != nil {
+		t.Fatal(err)
+	}
+	if next, err := st.Sessions().GetSession(ctx, "next"); err != nil || next.SignIn != "s1" {
+		t.Fatalf("the new session = %+v %v", next, err)
+	}
+	reason := func(want string) {
+		t.Helper()
+		if got, err := st.Sessions().SessionEndReason(ctx, "own"); err != nil || got != want {
+			t.Fatalf("the replaced session: %q %v, want %q", got, err, want)
+		}
+	}
+	reason(store.SessionRenewed)
+	st.(*store.SQLStore).SetClock(func() time.Time { return now.Add(2 * time.Minute) })
+	reason(store.SessionRanOut)
+	st.(*store.SQLStore).SetClock(nil)
+	if err := st.Sessions().DeleteSession(ctx, "next"); err != nil {
 		t.Fatal(err)
 	}
 	assertNoGrants(t, st, "usr_l")

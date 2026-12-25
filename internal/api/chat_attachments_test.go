@@ -17,6 +17,7 @@ import (
 	"net/textproto"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1100,10 +1101,17 @@ func TestChatGetMessageServesMembersOnly(t *testing.T) {
 	}
 }
 
-// flakyBlobs fails every Erase while fail is set, as an unreachable store would.
+// flakyBlobs fails every Delete and Erase while fail is set, as an unreachable store would.
 type flakyBlobs struct {
 	blobs.Backend
 	fail atomic.Bool
+}
+
+func (b *flakyBlobs) Delete(tenantID, key string) error {
+	if b.fail.Load() {
+		return errors.New("storage unavailable")
+	}
+	return b.Backend.Delete(tenantID, key)
 }
 
 func (b *flakyBlobs) Erase(tenantID, key string) error {
@@ -1111,6 +1119,57 @@ func (b *flakyBlobs) Erase(tenantID, key string) error {
 		return errors.New("storage unavailable")
 	}
 	return b.Backend.Erase(tenantID, key)
+}
+
+// A posted file goes with its message: its delete is queued with its row's removal, so one that
+// fails is retried by the sweep.
+func TestDeletedMessageFileIsRetried(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, st, cfg := setupTestServer(t)
+	startChatBus(t, srv)
+	defer srv.CloseChat()
+	fb := &flakyBlobs{Backend: api.BlobsForTest(srv)}
+	api.SetBlobsForTest(srv, fb)
+	_, tok := createChatTestUser(t, st, "u_dmf_alice", "dmfalice", "user")
+	room := roomOf(t, doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms", tok, map[string]any{"kind": store.RoomKindChannel, "name": "files"}, nil))
+	check := func(when, key string, wantDisk bool, wantQueued int) {
+		t.Helper()
+		_, err := os.Stat(filepath.Join(cfg.Database.DataDir, "attachments", key))
+		refs, qerr := st.Chat().PendingBlobDeletes(ctx, 100)
+		if qerr != nil {
+			t.Fatal(qerr)
+		}
+		if (err == nil) != wantDisk || len(refs) != wantQueued {
+			t.Fatalf("%s: on disk %v, queued %d; want %v, %d", when, err == nil, len(refs), wantDisk, wantQueued)
+		}
+	}
+	remove := func() string {
+		t.Helper()
+		var up struct {
+			Attachment store.Attachment `json:"attachment"`
+		}
+		_ = json.Unmarshal(doMultipartUpload(t, srv, "/api/v1/rooms/"+room+"/attachments", tok, "file", "f", []byte("ciphertext")).Body.Bytes(), &up)
+		var msg struct {
+			Message store.Message `json:"message"`
+		}
+		_ = json.Unmarshal(doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms/"+room+"/messages", tok, sealed("file", map[string]any{"attachment_ids": []string{up.Attachment.ID}}), nil).Body.Bytes(), &msg)
+		check("posted", up.Attachment.ID, true, 0)
+		if rec := doBearerJSON(t, srv, http.MethodDelete, "/api/v1/rooms/"+room+"/messages/"+msg.Message.ID, tok, nil, nil); rec.Code != http.StatusOK {
+			t.Fatalf("delete = %d %s", rec.Code, rec.Body.String())
+		}
+		return up.Attachment.ID
+	}
+	check("deleted", remove(), false, 0)
+
+	fb.fail.Store(true)
+	key := remove()
+	check("storage unavailable", key, true, 1)
+	fb.fail.Store(false)
+	if _, err := srv.SweepOrphanAttachments(ctx, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	check("after the sweep", key, false, 0)
 }
 
 // A staged upload's removal is queued with its row, so a failed blob delete is retried by the
@@ -1179,7 +1238,7 @@ func TestChatAttachmentBlobRemovalsAreDurable(t *testing.T) {
 	if err := st.Chat().QueueUploadIntent(context.Background(), "", crashed, "", time.Now().Add(-time.Second).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fb.Put(store.DefaultTenantID, crashed, strings.NewReader("half an upload"), 1<<20, blobs.PutOptions{Opaque: true}); err != nil {
+	if _, err := fb.Put(context.Background(), store.DefaultTenantID, crashed, strings.NewReader("half an upload"), 1<<20, blobs.PutOptions{Opaque: true}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := srv.SweepOrphanAttachments(context.Background(), time.Now()); err != nil {
@@ -1196,10 +1255,10 @@ type lateUploadBlobs struct {
 	key           string
 }
 
-func (b *lateUploadBlobs) Put(tenantID, key string, r io.Reader, maxBytes int64, opts blobs.PutOptions) (blobs.PutResult, error) {
+func (b *lateUploadBlobs) Put(ctx context.Context, tenantID, key string, r io.Reader, maxBytes int64, opts blobs.PutOptions) (blobs.PutResult, error) {
 	b.key = key
 	b.beforePublish()
-	return b.Backend.Put(tenantID, key, r, maxBytes, opts)
+	return b.Backend.Put(ctx, tenantID, key, r, maxBytes, opts)
 }
 
 func TestChatLatePublicationQueuesCleanupAfterIntentWasSwept(t *testing.T) {
@@ -1304,14 +1363,14 @@ type slowAttachmentBlobs struct {
 	delay time.Duration
 }
 
-func (b slowAttachmentBlobs) Put(tenantID, key string, r io.Reader, maxBytes int64, opts blobs.PutOptions) (blobs.PutResult, error) {
+func (b slowAttachmentBlobs) Put(ctx context.Context, tenantID, key string, r io.Reader, maxBytes int64, opts blobs.PutOptions) (blobs.PutResult, error) {
 	time.Sleep(b.delay)
-	return b.Backend.Put(tenantID, key, r, maxBytes, opts)
+	return b.Backend.Put(ctx, tenantID, key, r, maxBytes, opts)
 }
 
-func (b slowAttachmentBlobs) Open(tenantID, key string, sizeBytes int64) (io.ReadSeekCloser, int64, error) {
+func (b slowAttachmentBlobs) Open(ctx context.Context, tenantID, key string, sizeBytes int64, person string) (io.ReadSeekCloser, int64, error) {
 	time.Sleep(b.delay)
-	return b.Backend.Open(tenantID, key, sizeBytes)
+	return b.Backend.Open(ctx, tenantID, key, sizeBytes, person)
 }
 
 func TestChatAttachmentTransfersExtendHTTPWriteDeadline(t *testing.T) {
@@ -1402,5 +1461,51 @@ func TestChatEncryptedUploadOverflowIsTooLarge(t *testing.T) {
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("overflowing body = %d, want 413: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// busyBlobs has no room for any file and notes whose file it was.
+type busyBlobs struct {
+	blobs.Backend
+	persons []string
+}
+
+func (b *busyBlobs) Put(_ context.Context, _, _ string, _ io.Reader, _ int64, opts blobs.PutOptions) (blobs.PutResult, error) {
+	b.persons = append(b.persons, opts.Person)
+	return blobs.PutResult{}, blobs.ErrBusy
+}
+
+func (b *busyBlobs) Open(_ context.Context, _, _ string, _ int64, person string) (io.ReadSeekCloser, int64, error) {
+	b.persons = append(b.persons, person)
+	return nil, 0, blobs.ErrBusy
+}
+
+// Too many files at once is a 503 that says when to try again, for an upload and a download.
+func TestChatAttachmentsBusy(t *testing.T) {
+	t.Parallel()
+	srv, st, _ := setupTestServer(t)
+	startChatBus(t, srv)
+	defer srv.CloseChat()
+	alice, tok := createChatTestUser(t, st, "u_busy_alice", "busyalice", "user")
+	room := roomOf(t, doBearerJSON(t, srv, http.MethodPost, "/api/v1/rooms", tok, map[string]any{"kind": store.RoomKindChannel, "name": "busy"}, nil))
+	upload := func() *httptest.ResponseRecorder {
+		return doMultipartUpload(t, srv, "/api/v1/rooms/"+room+"/attachments", tok, "file", "f", []byte("ciphertext"))
+	}
+	var up struct {
+		Attachment store.Attachment `json:"attachment"`
+	}
+	_ = json.Unmarshal(upload().Body.Bytes(), &up)
+	bb := &busyBlobs{Backend: api.BlobsForTest(srv)}
+	api.SetBlobsForTest(srv, bb)
+	for name, rec := range map[string]*httptest.ResponseRecorder{
+		"upload":   upload(),
+		"download": doBearerJSON(t, srv, http.MethodGet, "/api/v1/attachments/"+up.Attachment.ID, tok, nil, nil),
+	} {
+		if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" || !strings.Contains(rec.Body.String(), `"code":"busy"`) {
+			t.Errorf("%s: %d %q %s", name, rec.Code, rec.Header().Get("Retry-After"), rec.Body.String())
+		}
+	}
+	if !slices.Equal(bb.persons, []string{alice.ID, alice.ID}) {
+		t.Errorf("counted for %v, want %s", bb.persons, alice.ID)
 	}
 }

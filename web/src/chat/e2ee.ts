@@ -12,7 +12,7 @@ import { loadCrypto } from '../crypto/index';
 import { expectOriginal, messageFiles, needsOriginal, type MessageFiles, type OpenedEnvelope } from '../crypto/attachments';
 import { ensurePQC, loadPQC, type BotDevice, type Hybrid } from '../pqc/index';
 import { isTransient, OLDER, Transient, type RevisionRecord } from '../crypto/records';
-import { copyHistory, type CryptoStore, deleteCryptoStores, openCryptoStore, openExistingStore, storedDevices } from '../crypto/store';
+import { copyHistory, type CryptoStore, deleteCryptoStore, deleteCryptoStores, deleteOtherCryptoStores, openCryptoStore, openExistingStore, storedDevices } from '../crypto/store';
 import type { UnsentMessage } from '../crypto/unsent';
 import { parseRoomDetail, withOpened, type ChatMessage, type E2EEState, type OpenedCopy } from './types';
 
@@ -69,10 +69,10 @@ async function answered(input: RequestInfo | URL, init: RequestInit = {}): Promi
 
 // Through adminFetch: a step-up refusal (identity setup, reset, backup deletion) opens
 // "Confirm it's you" and retries once the user signed in again in place.
-async function call(path: string, method: string, body?: unknown, signal?: AbortSignal): Promise<unknown> {
+async function call(path: string, method: string, body?: unknown, signal?: AbortSignal, send: typeof adminFetch = adminFetch): Promise<unknown> {
   let res: Response;
   try {
-    res = await adminFetch(path, {
+    res = await send(path, {
       method,
       signal,
       credentials: 'same-origin',
@@ -227,14 +227,14 @@ const keyServer = (signal: AbortSignal): KeyServer => ({
   },
   async getMaster(screen) {
     const o = obj(await call('/api/v1/keys/master', 'GET', undefined, both(signal, screen)));
-    return { tenant_id: str(o.tenant_id, 128), master: o.master === null ? null : ownMaster(o.master) };
+    return { tenant_id: str(o.tenant_id, 128), restore: typeof o.restore === 'number' ? o.restore : 0, master: o.master === null ? null : ownMaster(o.master) };
   },
-  async putMaster(req) {
-    const o = obj(await call('/api/v1/keys/master', 'PUT', req, signal));
+  async putMaster(req, kept) {
+    const o = obj(await call('/api/v1/keys/master', 'PUT', req, signal, kept ? answered : adminFetch));
     return typeof o.version === 'number' ? o.version : 0;
   },
-  async putPins(version, expected, sealed, signature) {
-    await call('/api/v1/keys/pins', 'PUT', { version, expected_counter: expected, sealed, signature }, signal);
+  async putPins(version, expected, sealed, signature, counter) {
+    await call('/api/v1/keys/pins', 'PUT', { version, expected_counter: expected, ...(counter ? { counter } : {}), sealed, signature }, signal);
   },
   async signDevice(deviceId, version, signature, xwingKey) {
     await call(`/api/v1/keys/devices/${encodeURIComponent(deviceId)}/signature`, 'POST', { version, signature, ...(xwingKey ? { xwing_key: xwingKey } : {}) }, signal);
@@ -246,6 +246,9 @@ const keyServer = (signal: AbortSignal): KeyServer => ({
   },
   async putDeviceList(version, expectedEpoch, epoch, deviceIds, signature) {
     await call('/api/v1/keys/devices/list', 'PUT', { version, expected_epoch: expectedEpoch, epoch, device_ids: deviceIds, signature }, signal);
+  },
+  async putKeptDeviceList(version, { epoch, device_ids, signature }) {
+    await call('/api/v1/keys/devices/list', 'PUT', { version, expected_epoch: 0, epoch, device_ids, signature, kept: true }, signal);
   },
   async getBackup(version, after) {
     const q = new URLSearchParams({ version: String(version), after_room: after.room_id, after_sender: after.sender_key, after_session: after.session_id });
@@ -455,6 +458,9 @@ let deletedElsewhere = false;
 
 class Cancelled extends Error {}
 
+/** The session was over before this tab made its device: it made none. */
+export class SignedOut extends Error {}
+
 /** Opens (once) the device for userId: loads the crypto core, restores or creates keys, then reads waiting mail. */
 export function startE2EE(userId: string): Promise<CryptoEngine> {
   // A reset under way finishes first; a sign-out or account switch meanwhile never starts this user again.
@@ -497,6 +503,15 @@ export function startE2EE(userId: string): Promise<CryptoEngine> {
       live();
     }
     entry.store = s;
+    // A tab that comes late (it loaded before a sign-out in another) must not make a new device
+    // after it. Asked once the store exists: a sign-out from here on deletes the store it finds.
+    if (!(await s.get('device')) && obj(await call('/api/auth/me', 'GET', undefined, entry.controller.signal)).authenticated === false) {
+      const empty = (await s.list('')).length === 0; // this start created it
+      s.close();
+      if (empty) await deleteCryptoStore(userId);
+      throw new SignedOut('You are signed out');
+    }
+    live();
     void keepStorage();
     // Another tab deleted the store on sign-out: drop this engine, so the next use
     // starts afresh instead of writing to a closed or deleted store.
@@ -733,6 +748,14 @@ export async function prepareIdentity(reset = false, keyring?: KeyringWrapSecret
   const { e, done } = await identityEngine();
   const p = await e.prepareIdentity(reset, keyring);
   return { recoveryKey: p.recoveryKey, commit: async () => { await p.commit(); done(); } };
+}
+
+/** Puts this browser's newer identity back where the server shows an older one or none; asks "Confirm
+ * it's you" when the sign-in is too old for it. */
+export async function putBackIdentity(): Promise<void> {
+  const { e, done } = await identityEngine();
+  await e.putBackIdentity();
+  done();
 }
 
 export async function restoreIdentity(recoveryKey: string): Promise<number> {
@@ -1249,13 +1272,28 @@ const DEVICE_READ_MS = 1000;
 
 export async function forgetCryptoStore(): Promise<void> {
   const own = session?.userId;
+  closeDevice();
+  deletedElsewhere = false;
+  await rememberDevices();
+  await deleteCryptoStores(own);
+}
+
+/** Best effort: a device read that fails or stalls must never stop the wipe. */
+async function rememberDevices(except?: string): Promise<void> {
+  const devices = await Promise.race([storedDevices().catch(() => []), new Promise<[]>((r) => setTimeout(r, DEVICE_READ_MS, []))]);
+  for (const d of devices) if (d.user_id !== except && !settled.has(retireKey(d))) saveAbandoned(d);
+}
+
+/** forgetCryptoStore for everybody but userId, who is signing in here; says whether there were any. */
+export async function forgetOtherCryptoStores(userId: string): Promise<boolean> {
+  await rememberDevices(userId);
+  return deleteOtherCryptoStores(userId);
+}
+
+/** Stops the device and keeps its store: the session only ran out. */
+export function closeDevice(): void {
   stopE2EE();
   endSession();
-  deletedElsewhere = false;
-  // Best effort: a device read that fails or stalls must never stop the wipe.
-  const devices = await Promise.race([storedDevices().catch(() => []), new Promise<[]>((r) => setTimeout(r, DEVICE_READ_MS, []))]);
-  for (const d of devices) if (!settled.has(retireKey(d))) saveAbandoned(d);
-  await deleteCryptoStores(own);
 }
 
 /**

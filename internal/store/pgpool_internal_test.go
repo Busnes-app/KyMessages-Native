@@ -195,7 +195,7 @@ func TestPostgresConnectTimeoutIsTheOperators(t *testing.T) {
 	}
 }
 
-// Every connection of both pools ends a transaction its replica abandoned.
+// Every connection of both pools has the time limits, and ends a transaction its replica abandoned.
 func TestPostgresIdleTransactionTimeout(t *testing.T) {
 	t.Parallel()
 	cfg := testdb.Config(t)
@@ -203,7 +203,7 @@ func TestPostgresIdleTransactionTimeout(t *testing.T) {
 		t.Skip("PostgreSQL only")
 	}
 	ctx := context.Background()
-	timeouts := func(db *sql.DB, want string) {
+	timeouts := func(db *sql.DB) {
 		t.Helper()
 		for range 3 { // a new connection each time
 			c, err := db.Conn(ctx)
@@ -211,9 +211,11 @@ func TestPostgresIdleTransactionTimeout(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer c.Close()
-			var got string
-			if err := c.QueryRowContext(ctx, `SHOW idle_in_transaction_session_timeout`).Scan(&got); err != nil || got != want {
-				t.Fatalf("idle_in_transaction_session_timeout = %q (%v), want %q", got, err, want)
+			for name, want := range pgTimeouts {
+				var got string
+				if err := c.QueryRowContext(ctx, `SHOW `+name).Scan(&got); err != nil || got != want {
+					t.Fatalf("%s = %q (%v), want %q", name, got, err, want)
+				}
 			}
 		}
 	}
@@ -224,8 +226,8 @@ func TestPostgresIdleTransactionTimeout(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	s := st.(*SQLStore)
-	timeouts(s.db, pgIdleTxTimeout)
-	timeouts(s.readDB, pgIdleTxTimeout)
+	timeouts(s.db)
+	timeouts(s.readDB)
 
 	u, err := url.Parse(cfg.DSN)
 	if err != nil {
@@ -292,15 +294,21 @@ func TestPostgresIdleTransactionTimeout(t *testing.T) {
 	}
 }
 
-// The operator's own timeout is kept wherever it is set, and so is a 0 (no timeout).
-func TestPostgresIdleTransactionTimeoutIsTheOperators(t *testing.T) {
+var pgTimeouts = map[string]string{
+	"idle_in_transaction_session_timeout": pgIdleTxTimeout,
+	"lock_timeout":                        pgLockTimeout,
+	"statement_timeout":                   pgStatementTimeout,
+}
+
+// The operator's own timeouts are kept wherever they are set, and so is a 0 (no timeout); the
+// others still apply.
+func TestPostgresTimeoutsAreTheOperators(t *testing.T) {
 	cfg := testdb.Config(t)
 	if cfg.Driver != "postgres" {
 		t.Skip("PostgreSQL only")
 	}
 	t.Setenv("PGOPTIONS", "")
 	ctx := context.Background()
-	const name = "idle_in_transaction_session_timeout"
 	admin, err := sql.Open("pgx", cfg.DSN)
 	if err != nil {
 		t.Fatal(err)
@@ -324,41 +332,48 @@ func TestPostgresIdleTransactionTimeoutIsTheOperators(t *testing.T) {
 		t.Fatal(err)
 	}
 	u.User = url.UserPassword(role, "pw")
-	check := func(where, dsn, want string) {
+	check := func(where, dsn, chosen, value string) {
 		t.Helper()
 		db, err := openPGPool(dsn, 1, 1, time.Hour)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer db.Close()
-		var got string
-		if err := db.QueryRowContext(ctx, `SHOW `+name).Scan(&got); err != nil || got != want {
-			t.Errorf("%s: %s = %q (%v), want %q", where, name, got, err, want)
+		for name, want := range pgTimeouts {
+			if name == chosen {
+				want = value
+			}
+			var got string
+			if err := db.QueryRowContext(ctx, `SHOW `+name).Scan(&got); err != nil || got != want {
+				t.Errorf("%s chosen in %s: %s = %q (%v), want %q", chosen, where, name, got, err, want)
+			}
 		}
 	}
-	check("nowhere", u.String(), pgIdleTxTimeout)
-	for _, v := range []string{"0", "5min"} {
-		withDSN := *u
-		q := withDSN.Query()
-		q.Set(name, v)
-		withDSN.RawQuery = q.Encode()
-		check("DSN", withDSN.String(), v)
+	check("nowhere", u.String(), "", "")
+	for name := range pgTimeouts {
+		for _, v := range []string{"0", "5min"} {
+			withDSN := *u
+			q := withDSN.Query()
+			q.Set(name, v)
+			withDSN.RawQuery = q.Encode()
+			check("DSN", withDSN.String(), name, v)
 
-		t.Setenv("PGOPTIONS", "-c "+name+"="+v)
-		check("PGOPTIONS", u.String(), v)
-		t.Setenv("PGOPTIONS", "")
+			t.Setenv("PGOPTIONS", "-c "+name+"="+v)
+			check("PGOPTIONS", u.String(), name, v)
+			t.Setenv("PGOPTIONS", "")
 
-		for where, target := range map[string]string{
-			"database":         `DATABASE "` + database + `"`,
-			"role":             `ROLE "` + role + `"`,
-			"role in database": `ROLE "` + role + `" IN DATABASE "` + database + `"`,
-		} {
-			exec(`ALTER ` + target + ` SET ` + name + ` = '` + v + `'`)
-			check(where, u.String(), v)
-			exec(`ALTER ` + target + ` RESET ` + name)
+			for where, target := range map[string]string{
+				"database":         `DATABASE "` + database + `"`,
+				"role":             `ROLE "` + role + `"`,
+				"role in database": `ROLE "` + role + `" IN DATABASE "` + database + `"`,
+			} {
+				exec(`ALTER ` + target + ` SET ` + name + ` = '` + v + `'`)
+				check(where, u.String(), name, v)
+				exec(`ALTER ` + target + ` RESET ` + name)
+			}
 		}
 	}
-	check("nowhere again", u.String(), pgIdleTxTimeout)
+	check("nowhere again", u.String(), "", "")
 }
 
 // The timeout's statement is part of opening a connection, so it is bounded like the dial: a

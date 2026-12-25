@@ -77,8 +77,8 @@ func TestExportOnlySignIn(t *testing.T) {
 
 	w := e.exportSignIn(e.user.SSOSubject)
 	c := sessionCookie(w)
-	if c == nil || c.MaxAge <= 0 || c.MaxAge > 3600 {
-		t.Fatalf("export-only sign-in = %d %s, cookie %+v, want one of at most an hour", w.Code, w.Body.String(), c)
+	if c == nil || c.MaxAge <= 0 || c.MaxAge > 3600+int(auth.EndedCookieTTL/time.Second) {
+		t.Fatalf("export-only sign-in = %d %s, cookie %+v, want one for a session of at most an hour", w.Code, w.Body.String(), c)
 	}
 	tok := c.Value
 	var me struct {
@@ -204,6 +204,83 @@ func TestExportOnlySignInWhenKyIdentitySaysExport(t *testing.T) {
 	}
 }
 
+// A logout caused by the org ends the export-only sessions it names, as expired, although the org is
+// closed here already, and refuses such a sign-in under way. The other sessions stay.
+func TestLogoutCausedByTheOrgEndsTheExport(t *testing.T) {
+	t.Parallel()
+	e := newSuspendEnv(t)
+	app := e.appSession(t, "sid-app")
+	e.list(t, closing)
+	begin := func() (func(sid string, export bool) string, int64) {
+		login := httptest.NewRecorder()
+		e.srv.ServeHTTP(login, httptest.NewRequest(http.MethodGet, "/api/sso/kyidentity/login", nil))
+		issued := time.Now().Unix()
+		return func(sid string, export bool) string {
+			claims := map[string]any{"sub": e.user.SSOSubject, "preferred_username": e.user.Username, "org_id": suspendOrg, "sid": sid, "iat": issued}
+			if export {
+				claims["export_only"] = true
+			}
+			if c := sessionCookie(e.idp.completeSignIn(e.srv, login, claims)); c != nil {
+				return c.Value
+			}
+			return ""
+		}, issued
+	}
+	signIn := func(sid string, export bool) string {
+		t.Helper()
+		complete, _ := begin()
+		tok := complete(sid, export)
+		if tok == "" {
+			t.Fatalf("sign-in %s (export %t) is refused", sid, export)
+		}
+		return tok
+	}
+	logout := func(sub string, sid any, want int) {
+		t.Helper()
+		if w := e.idp.logout(e.srv, e.idp.logoutToken(t, map[string]any{"sub": sub, "org_id": suspendOrg, "sid": sid, "ky_reason": "org_not_active"}, nil)); w.Code != want {
+			t.Fatalf("logout of %v = %d %s, want %d", sid, w.Code, w.Body.String(), want)
+		}
+	}
+	expect := func(when, tok, want string) {
+		t.Helper()
+		if got := e.answer(t, http.MethodGet, "/api/v1/rooms", tok, nil); got != want {
+			t.Errorf("%s: %s, want %s", when, got, want)
+		}
+	}
+
+	first, second := signIn("sid-1", true), signIn("sid-2", true)
+	underWay, _ := begin()
+	logout("somebody-else", "sid-1", http.StatusOK)
+	expect("another person's logout", first, "200 ")
+	logout(e.user.SSOSubject, "sid-1", http.StatusOK)
+	logout(e.user.SSOSubject, "sid-1", http.StatusOK) // delivered again
+	expect("the named export", first, "401 session_expired")
+	expect("the other export", second, "200 ")
+	expect("the app", app, "403 org_not_active")
+	if underWay("sid-1", true) != "" {
+		t.Error("the export sign-in under way got a session")
+	}
+	third := signIn("sid-3", true)
+
+	underWay, _ = begin()
+	logout(e.user.SSOSubject, nil, http.StatusOK)
+	expect("every export", second, "401 session_expired")
+	expect("every export", third, "401 session_expired")
+	if underWay("sid-4", true) != "" {
+		t.Error("the export sign-in under way got a session after a logout of the person")
+	}
+
+	// The org is back. What was kept works, and nothing above refuses an ordinary sign-in.
+	underWay, _ = begin()
+	logout(e.user.SSOSubject, "sid-5", http.StatusOK)
+	logout(e.user.SSOSubject, nil, http.StatusOK)
+	e.list(t, listedOrg{Status: "active", Enabled: true, Revision: 12})
+	expect("the app once the org is back", app, "200 ")
+	if underWay("sid-5", false) == "" {
+		t.Error("an ordinary sign-in is refused by the end of an export")
+	}
+}
+
 // An export-only session gets the public settings and the version only, also an administrator's.
 func TestExportOnlySessionGetsPublicSettings(t *testing.T) {
 	t.Parallel()
@@ -316,7 +393,7 @@ var noSessionRoutes = map[string]bool{
 	"GET /auth/android/callback": true, "GET /.well-known/assetlinks.json": true,
 	"/api/sso/kyidentity/callback": true, "/api/sso/kyidentity/sync": true, "POST /api/sso/kyidentity/logout": true,
 	"/api/devices/pair/verify": true, "POST /api/devices/pair/poll": true, "GET /api/devices/pair/poll": true,
-	"GET /readyz": true, "POST /api/v1/webhooks/in/{id}": true,
+	"GET /livez": true, "GET /readyz": true, "POST /api/v1/webhooks/in/{id}": true,
 	"GET /api/v1/rooms/{id}/calls/guest/{token}/ws": true, "POST /api/v1/rooms/{id}/calls/guest/{token}/join": true, "POST /api/v1/rooms/{id}/calls/guest/{token}/leave": true,
 	"PUT /api/meetings/{id}": true, "DELETE /api/meetings/{id}": true, "POST /api/suite/chat": true, "POST /api/suite/presence/lookup": true,
 	"POST /api/suite/presence/out-of-office": true, "POST /api/suite/presence/calendar": true, "POST /api/suite/presence/me": true,

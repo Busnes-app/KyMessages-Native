@@ -20,7 +20,7 @@ var (
 	errObjectReceipt   = errors.New("blobs: object store returned no version (bucket versioning must be on)")
 )
 
-// s3OpTimeout bounds one object operation: Backend calls carry no request context.
+// s3OpTimeout bounds one object operation.
 const s3OpTimeout = 2 * time.Minute
 
 // S3Store is the multi-mode Backend: each blob is one AES-256-GCM sealed object at
@@ -36,6 +36,7 @@ type S3Store struct {
 	cellOf   CellFunc
 	scratch  string
 	maxBytes int64
+	memory   *memoryGate
 	// lifecycle: erase by delete markers and the bucket's lifecycle rule (WithLifecycleErasure).
 	lifecycle bool
 }
@@ -60,7 +61,7 @@ func NewS3Store(client *s3.Client, app string, sealKey []byte, cellOf CellFunc, 
 	if _, err := NewStore(scratch); err != nil {
 		return nil, err
 	}
-	o := &S3Store{client: client, app: app, sealer: sealer, cellOf: cellOf, scratch: scratch, maxBytes: maxBytes}
+	o := &S3Store{client: client, app: app, sealer: sealer, cellOf: cellOf, scratch: scratch, maxBytes: maxBytes, memory: newMemoryGate()}
 	for _, opt := range opts {
 		opt(o)
 	}
@@ -96,8 +97,8 @@ func (o *S3Store) orgPrefix(ctx context.Context, tenantID string) (string, error
 // Put stages and sniffs the upload exactly as the disk store does, seals it and writes it
 // once with If-None-Match (keys are never reused). When the write may have landed but gave
 // no usable receipt, every version of the key is erased, so no unaccounted object remains.
-func (o *S3Store) Put(tenantID, key string, r io.Reader, maxBytes int64, opts PutOptions) (PutResult, error) {
-	object, err := o.objectPath(context.Background(), tenantID, key)
+func (o *S3Store) Put(ctx context.Context, tenantID, key string, r io.Reader, maxBytes int64, opts PutOptions) (PutResult, error) {
+	object, err := o.objectPath(ctx, tenantID, key)
 	if err != nil {
 		return PutResult{}, err
 	}
@@ -114,19 +115,30 @@ func (o *S3Store) Put(tenantID, key string, r io.Reader, maxBytes int64, opts Pu
 	if err != nil {
 		return PutResult{}, err
 	}
-	meta, err := stage.Put(tenantID, key, r, maxBytes, opts)
+	meta, err := stage.Put(ctx, tenantID, key, r, maxBytes, opts)
 	if err != nil {
 		return PutResult{}, err
 	}
-	plain, err := os.ReadFile(filepath.Join(dir, key))
+	release, err := o.memory.acquire(ctx, opts.Person, meta.SizeBytes+SealedOverhead)
 	if err != nil {
 		return PutResult{}, err
 	}
-	sealed, err := o.sealer.Seal(object, plain)
+	defer release()
+	staged, err := os.Open(filepath.Join(dir, key))
 	if err != nil {
 		return PutResult{}, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), s3OpTimeout)
+	buf := make([]byte, sealNonceSize+meta.SizeBytes, meta.SizeBytes+SealedOverhead)
+	_, err = io.ReadFull(staged, buf[sealNonceSize:])
+	staged.Close()
+	if err != nil {
+		return PutResult{}, err
+	}
+	sealed, err := o.sealer.sealInPlace(object, buf)
+	if err != nil {
+		return PutResult{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, s3OpTimeout)
 	defer cancel()
 	remote, err := o.client.PutIfAbsent(ctx, object, bytes.NewReader(sealed), int64(len(sealed)))
 	// "null" is what a bucket with versioning suspended answers: no version to retain.
@@ -151,30 +163,37 @@ func (o *S3Store) Put(tenantID, key string, r io.Reader, maxBytes int64, opts Pu
 // before any byte is readable. The object must be exactly sizeBytes (the attachment's recorded
 // size, at most the fixed hard maximum) plus the seal: a lowered upload limit restricts new
 // writes, never existing files. It serves ranges from a private local copy that Close removes.
-func (o *S3Store) Open(tenantID, key string, sizeBytes int64) (io.ReadSeekCloser, int64, error) {
-	object, err := o.objectPath(context.Background(), tenantID, key)
+func (o *S3Store) Open(ctx context.Context, tenantID, key string, sizeBytes int64, person string) (io.ReadSeekCloser, int64, error) {
+	object, err := o.objectPath(ctx, tenantID, key)
 	if err != nil {
 		return nil, 0, err
 	}
 	if sizeBytes <= 0 || sizeBytes > config.MaxAllowedUploadBytes {
 		return nil, 0, errObjectIntegrity
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), s3OpTimeout)
+	want := sizeBytes + SealedOverhead
+	release, err := o.memory.acquire(ctx, person, want)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer release()
+	ctx, cancel := context.WithTimeout(ctx, s3OpTimeout)
 	defer cancel()
 	body, meta, err := o.client.Get(ctx, object, "")
 	if err != nil {
 		return nil, 0, err // s3.ErrNotFound is os.ErrNotExist
 	}
 	defer body.Close()
-	want := sizeBytes + SealedOverhead
 	if meta.Size != want {
 		return nil, 0, errObjectIntegrity
 	}
-	sealed, err := io.ReadAll(io.LimitReader(body, want+1))
-	if err != nil {
+	sealed := make([]byte, want)
+	if _, err := io.ReadFull(body, sealed); errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, 0, errObjectIntegrity
+	} else if err != nil {
 		return nil, 0, err
 	}
-	if int64(len(sealed)) != meta.Size {
+	if n, _ := io.ReadFull(body, make([]byte, 1)); n != 0 {
 		return nil, 0, errObjectIntegrity
 	}
 	plain, err := o.sealer.Open(object, sealed)

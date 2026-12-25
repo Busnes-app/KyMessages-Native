@@ -140,7 +140,7 @@ func (s *Server) handleKyIdentityLogin(w http.ResponseWriter, r *http.Request) {
 		authURL, err = s.kyidentity.BuildAuthURL(r.Context(), redirectURI, state, verifier, nonce, query.Get("fresh") == "1", loginHint)
 	}
 	if err != nil {
-		log.Printf("[SSO] KyIdentity sign-in unavailable: %v", err)
+		log.Printf("[SSO] KyIdentity sign-in unavailable: %s", store.LogError(err))
 		fail(http.StatusBadGateway, "Suite sign-in is unavailable")
 		return
 	}
@@ -233,7 +233,7 @@ func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request
 	redirectURI := fmt.Sprintf("%s/api/sso/kyidentity/callback", s.config.Server.AppURL)
 	claims, err := s.kyidentity.ExchangeCode(r.Context(), code, verifier, redirectURI, nonceCookie.Value)
 	if err != nil {
-		log.Printf("[SSO] KyIdentity code exchange failed: %v", err)
+		log.Printf("[SSO] KyIdentity code exchange failed: %s", store.LogError(err))
 		fail(http.StatusUnauthorized, "Suite sign-in failed; try again")
 		return
 	}
@@ -278,7 +278,7 @@ func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request
 		}
 		if orgName := humanOrgName(claims.OrgName, orgID); orgName != "" && orgName != tenant.DisplayName && !exportOnly {
 			if err := s.store.Chat().SetTenantDisplayName(r.Context(), orgID, orgName); err != nil {
-				log.Printf("[SSO] failed to store org display name for %s: %v", orgID, err)
+				log.Printf("[SSO] failed to store org display name for %s: %s", orgID, store.LogError(err))
 			}
 		}
 	}
@@ -369,7 +369,7 @@ func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request
 	if keyringPK != "" && s.config.Tenancy.IsMultiTenant() {
 		// Without a stored binding the browser stays locked and restarts sign-in; never a plaintext write.
 		if err := s.recordKeyringBinding(r.Context(), sess.TokenHash, claims, orgID, code, redirectURI, nonceCookie.Value, keyringPK); err != nil {
-			log.Printf("[SSO] keyring binding not recorded: %v", err)
+			log.Printf("[SSO] keyring binding not recorded: %s", store.LogError(err))
 		}
 	}
 
