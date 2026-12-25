@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/applysetup"
+	"github.com/Busnes-app/ky_server_base/internal/blobs"
 )
 
 var (
@@ -801,6 +802,9 @@ type ChatStore interface {
 	RemoveReaction(ctx context.Context, tenantID, roomID, messageID, userID, emoji string) error
 
 	// Attachments
+	// FileOrgs and AdoptFiles are the offline step after files were copied into another bucket.
+	FileOrgs(ctx context.Context) ([]string, error)
+	AdoptFiles(ctx context.Context, tenantID string, files map[string]blobs.FileVersion, apply bool) (AdoptedFiles, error)
 	RetainedAttachmentVersions(ctx context.Context, tenantID, uploaderID string) ([]RetainedAttachmentVersion, error)
 	CreateAttachment(ctx context.Context, a *Attachment) error
 	ReserveAttachmentQuota(ctx context.Context, tenantID, uploaderID string, requestedBytes int64, limits AttachmentQuotaLimits, ttl time.Duration) (*AttachmentQuotaReservation, error)

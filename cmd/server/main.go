@@ -35,10 +35,10 @@ import (
 const appVersion = config.AppVersion
 
 // hostedCommands are the subcommands a hosted build runs besides the server. invalidate-grants,
-// resume-storage-reports, call-server and blocked-calls load through config.LoadForMaintenance, which
+// resume-storage-reports, adopt-attachments, call-server and blocked-calls load through config.LoadForMaintenance, which
 // there refuses every mode but multi; version and healthcheck open nothing. The others open, create or
 // set up a single-tenant install.
-var hostedCommands = []string{"invalidate-grants", "resume-storage-reports", "call-server", "version", "healthcheck", "blocked-calls"}
+var hostedCommands = []string{"invalidate-grants", "resume-storage-reports", "adopt-attachments", "call-server", "version", "healthcheck", "blocked-calls"}
 
 func checkHostedCommand(args []string) error {
 	if config.HostedBuild && len(args) > 0 && !slices.Contains(hostedCommands, args[0]) {
@@ -85,6 +85,12 @@ func main() {
 			return
 		case "resume-storage-reports":
 			if err := runResumeStorageReports(os.Args[2:], os.Stdout); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			return
+		case "adopt-attachments":
+			if err := runAdoptAttachments(os.Args[2:], os.Stdout); err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)
 			}

@@ -287,6 +287,23 @@ func tenantCellResolver(st store.Store) blobs.CellFunc {
 	}
 }
 
+// OpenObjectStore is the attachment bucket cfg names. scratch is a private local directory.
+func OpenObjectStore(cfg *config.Config, st store.Store, scratch string) (*blobs.S3Store, error) {
+	if st == nil {
+		return nil, errors.New("object storage needs the database")
+	}
+	obj := cfg.Attachments.ObjectStore
+	client, err := s3.New(obj.S3)
+	if err != nil {
+		return nil, err
+	}
+	var opts []blobs.S3Option
+	if obj.LifecycleErasure {
+		opts = append(opts, blobs.WithLifecycleErasure())
+	}
+	return blobs.NewS3Store(client, obj.Prefix, obj.SealKey, tenantCellResolver(st), scratch, cfg.Attachments.MaxUploadBytes, opts...)
+}
+
 func NewServer(cfg *config.Config, st store.Store) *Server {
 	secCfg := cfg.Security.EffectiveForTenancy(cfg.Tenancy)
 	sessions := auth.NewSessionManager(st, secCfg)
@@ -344,21 +361,11 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 	}
 	if obj := cfg.Attachments.ObjectStore; obj != nil && cfg.Tenancy.IsMultiTenant() {
 		// The bucket holds every org; the local directory is only private scratch.
-		client, err := s3.New(obj.S3)
-		cellOf := tenantCellResolver(st)
-		if err == nil && st == nil {
-			err = errors.New("object storage needs the database")
-		}
-		if err == nil {
-			var opts []blobs.S3Option
-			if obj.LifecycleErasure {
-				opts = append(opts, blobs.WithLifecycleErasure())
-			}
-			blobStore, err = blobs.NewS3Store(client, obj.Prefix, obj.SealKey, cellOf, filepath.Join(attDir, ".s3-scratch"), cfg.Attachments.MaxUploadBytes, opts...)
-		}
-		if err != nil {
+		if s3Store, err := OpenObjectStore(cfg, st, filepath.Join(attDir, ".s3-scratch")); err != nil {
 			blobsErr = err
 			log.Printf("[ATTACHMENTS] failed to initialize object storage: %v", err)
+		} else {
+			blobStore = s3Store
 		}
 	} else if attDir != "" {
 		newStore := blobs.NewStore

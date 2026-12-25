@@ -164,7 +164,9 @@ Multi mode runs several replicas on one PostgreSQL database. The capsule schedul
 3. Check the clock of the database server.
 4. Run `kymessages invalidate-grants -replicas-stopped`.
 5. Run `kymessages resume-storage-reports -replicas-stopped`.
-6. Start the replicas.
+6. If the files were copied into another bucket, run `kymessages adopt-attachments`
+   ([Files in another bucket](#files-in-another-bucket)).
+7. Start the replicas.
 
 - **Database.** Back it up with PostgreSQL tooling: continuous WAL archiving plus base backups,
   copied off-host. Restore with the same tooling (point-in-time recovery), into a database no
@@ -175,7 +177,8 @@ Multi mode runs several replicas on one PostgreSQL database. The capsule schedul
   encryption key, or stored TOTP secrets cannot be read. Multi mode never mints these at start.
 - **Attachments.** Hosted multi mode requires S3-compatible object storage, with no disk-volume
   fallback. Public release builds refuse multi startup; the private `kyhosted` build runs it.
-  Version-aware restore tooling is not built. A restored database may hold
+  When the files were copied into another bucket, step 6 records them there.
+  A restored database may hold
   `retained_attachment_versions` rows whose versions the bucket has since removed, or rows the
   restore brought back after the expiry sweep released them. The sweep reconciles both: it
   releases a row's charge only once a version listing shows the version gone. If the restore
@@ -233,6 +236,51 @@ Multi mode runs several replicas on one PostgreSQL database. The capsule schedul
   same log line returns, and the number it holds is now recorded. Stop every replica, run the command
   again, which starts from that number, and start them. It is safe to repeat. No replica does this by itself, because one left
   running on an old database would then overwrite the current usage: keep such a replica stopped.
+
+### Files in another bucket
+
+KyMessages finds a file by its address and records the object's version number, which the storage uses
+to end the charge of deleted files. A copied object gets a new number. After the attachments moved to
+another bucket, in this order:
+
+1. **The new bucket.** Before the first file is copied it needs versioning, a lifecycle rule that
+   removes noncurrent versions after 32 days (and then the delete marker left alone), and the policy of
+   the app's key: read and write objects, list versions, write delete markers, never delete a version.
+   Without the rule, nothing that is hidden is ever removed.
+2. **Every file.** Copy all objects under `KY_ATTACHMENTS_S3_PREFIX` with their addresses
+   unchanged (`<prefix>/cells/<cell>/orgs/<organization>/att/<key>`) into that
+   bucket. The step refuses files copied before versioning was on, and they have to be copied again.
+   Keep `KY_ATTACHMENTS_S3_SEAL_KEY_FILE`: a file opens only with that key, at that address. Without
+   the old versions and delete markers, a file that was deleted may be visible in the copy again; the
+   next step hides it.
+3. **Then the step**, with every replica stopped, the restored database in place, and the
+   `KY_ATTACHMENTS_S3_*` settings naming the new bucket:
+
+   ```sh
+   kymessages adopt-attachments -replicas-stopped            # compares and changes nothing
+   kymessages adopt-attachments -replicas-stopped -confirm   # records the numbers
+   ```
+
+   First compare the bucket and the prefix it prints with the ones you copied to. It opens one file of
+   each organization, to show that key and address are right. Files that are missing or have another
+   size are counted, and the command then ends with an error: copy them and run it again. Go on without
+   them only if they are lost; their downloads fail. "There but hidden" is a file the database still
+   needs whose newest entry in the bucket is a delete marker: its content is underneath. Copy that file
+   once more, so that it is the newest again.
+
+   With `-confirm` it also hides the files of messages that were deleted before, and every file of a
+   deleted organization, so that the bucket's lifecycle rule removes them.
+4. **Files the database does not know** are only counted. They were sent after the backup, or belong to
+   people who were erased or to data that was removed for good, and came along with the copy. Hiding
+   them is the normal end: add `-hide-without-row <number>` to `-confirm`, with the number the command
+   showed. Wait with it only while another restore, to a later time, is still planned: that database
+   may know them. It hides exactly the files it counted and never deletes a version, and it refuses
+   when it found no file that the database does know.
+5. **Before you give up the old bucket,** run it once with `-verify`: it reads every file and compares
+   its checksum. That takes as long as downloading everything.
+6. **Then the first replica.** An organization's files must not change while the step runs.
+
+It is safe to repeat, and audits `restore.attachments_adopted`.
 
 ## Installer-managed console
 
