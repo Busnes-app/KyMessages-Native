@@ -241,6 +241,12 @@ test('the call buttons do not move after a room opens', async ({ page, playwrigh
   expect((await page.request.post('/api/v1/rooms', { headers, data: { kind: 'channel', name: `header ${test.info().project.name}` } })).ok()).toBe(true);
   await page.goto('/');
   await ensureEncryption(page);
+  // Held back, so that the page shows "Connecting" first: its label takes room from the name beside it.
+  let connect;
+  await page.routeWebSocket('**/api/v1/ws', async (ws) => {
+    await new Promise((resolve) => { connect = resolve; });
+    ws.connectToServer();
+  });
   await page.addInitScript(() => {
     window.callButtons = new Set();
     const look = () => {
@@ -253,10 +259,12 @@ test('the call buttons do not move after a room opens', async ({ page, playwrigh
     };
     look();
   });
-  for (let i = 0; i < 3; i++) {
-    await page.reload(); // opens a room by itself
-    await expect(page.getByRole('button', { name: 'Your bots' })).toBeVisible(); // the last to appear
-    await page.waitForTimeout(300);
-    expect(await page.evaluate(() => [...window.callButtons])).toHaveLength(1);
-  }
+  await page.reload(); // opens a room by itself
+  await expect(page.getByTitle('Connection: Connecting')).toBeVisible();
+  await ensureEncryption(page); // waits out the key routes' limit
+  await expect(page.getByRole('button', { name: 'Your bots' })).toBeVisible();
+  connect();
+  await expect(page.getByTitle('Connection: Live')).toBeVisible();
+  await page.waitForTimeout(300);
+  expect(await page.evaluate(() => [...window.callButtons])).toHaveLength(1);
 });
