@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **A guest who can't join a call reads why in plain words.** Where guests need a call server and none is available, their page now says that they can't join right now and should ask the person who invited them. Settings warns administrators when that combination is set.
+- **Multi-tenant: signing out ends a running call on that device at once.** After a sign-out or "Revoke sessions" the person stayed in the call's list for up to 20 seconds, as after a lost connection. The others now see at once that they left. No migration.
 - **Web: after a short loss of connection, every room is complete.** Only the open room was brought up to date. Other rooms you had already visited are now too when you open them, in order, and a room is marked as read only once nothing is missing in it.
 - **Web: long messages behave like any other.** One too long for a live notice now counts as unread, moves its room in the list, and leaves "Jump to latest" where it is.
 - **Web: Chat says above the messages when a member's encryption identity changed.** The note, with "Accept new identity", appeared only once the details panel had been opened. It now shows in every room that person is in, and in a group it says who can't read what you send.
