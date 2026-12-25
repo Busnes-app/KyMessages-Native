@@ -448,7 +448,8 @@ then the lone delete marker. `KY_ATTACHMENTS_S3_ERASURE=lifecycle` is the `kyhos
 the only value it accepts. Four states are kept apart:
 
 - *Accepted.* `user.erased` answers 200 once the person's rows are deleted and every blob they
-  named (and every retained copy) is queued in the same transaction. Acceptance is not deletion.
+  named (and every retained copy) is queued. Before that nobody sees anything of the person; the rows go in
+  batches, and until the last one the answer is 503. Acceptance is not deletion of the files.
 - *Hidden.* The attachment sweep (for a person's erasure, an upload rollback or staged-upload
   cleanup) and the org purge write a delete marker over each current object, which stops it being
   served and starts the lifecycle clock; for an erasure that is within a sweep (15 minutes) of the
@@ -485,7 +486,7 @@ Completion rests on four invariants, each a final authoritative check rather tha
    surviving retained copy or attachment row, and the rest (and any written by an older replica)
    have no uploader, which blocks completion in their org until they are confirmed gone.
 
-`user.erased` does no storage work: it revokes access, deletes the rows and queues their blobs
+`user.erased` does no storage work: it revokes access, deletes the rows in batches and queues their blobs
 durably, so a slow object never delays the erased-subject feed or the org list behind it. The
 attachment sweep erases (or hides) each queued blob within its own 30-second deadline from a
 random sample, and re-checks hidden ones at most every 6 hours. Every purge attempt after the

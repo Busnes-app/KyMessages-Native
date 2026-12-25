@@ -553,13 +553,21 @@ func TestCallConcurrentErasureCausesRetainTheIssuedMediaTarget(t *testing.T) {
 		}
 	}
 	pending, err := s.Chat().PendingCallEvictions(ctx, org, "", 10)
-	if err != nil || len(pending) != 2 {
-		t.Fatalf("erasure causes lost: %+v %v", pending, err)
+	if err != nil {
+		t.Fatal(err)
 	}
+	issued := 0
 	for _, p := range pending {
-		if p.LiveKitRoom != cs.LiveKitRoom {
+		if p.PeerID == "" { // the address after the first erasure: the second took the room with it
+			if want := "ky_" + cs.ID + "_e2"; p.LiveKitRoom != want {
+				t.Fatalf("the room queued %+v, want %s", p, want)
+			}
+		} else if issued++; p.LiveKitRoom != cs.LiveKitRoom {
 			t.Fatalf("cleanup used a later unissued target: %+v", p)
 		}
+	}
+	if issued != 2 || len(pending) != 3 {
+		t.Fatalf("erasure causes lost: %+v", pending)
 	}
 	if err := s.Chat().ClearPendingBlobDeletes(ctx, nil); err != nil {
 		t.Fatal(err)

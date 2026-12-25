@@ -60,6 +60,9 @@ func (s *SQLStore) InvalidateRestoredGrants(ctx context.Context) error {
 		`DELETE FROM e2ee_to_device`,
 		// A QR pairing is a short-lived grant; master keys, cross-signatures and the key backup stay.
 		`DELETE FROM e2ee_pairings`,
+		// The erased list is applied again and looks for itself whether anything is left. Rows of
+		// user_erasure_rooms stay: they hide what the backup still holds.
+		`UPDATE user_erasure_state SET rows_erased_at = NULL`,
 		`DELETE FROM meeting_guest_sessions`,
 		// Clear KyIdentity sync freshness and all cursors (never tenancy.mode,
 		// tenancy.staff_org_id, or erased_subjects) so startup refuses a pre-restore <24h

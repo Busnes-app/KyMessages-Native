@@ -379,7 +379,8 @@ func (k *KyIdentityClient) checkMissing(ctx context.Context, listed []suitedir.O
 	return nil
 }
 
-// syncErased checkpoints only after the corresponding subject's erasure has completed.
+// syncErased checkpoints a subject once the first step of its erasure is committed: what is left then
+// is recorded and goes on by itself (api.ContinueErasures), and must not hold up the org list.
 func (k *KyIdentityClient) syncErased(ctx context.Context, since int64, key string) (int64, error) {
 	for {
 		var body struct {
@@ -403,7 +404,7 @@ func (k *KyIdentityClient) syncErased(ctx context.Context, since int64, key stri
 			last = s.Revision
 		}
 		for _, s := range body.Subjects {
-			if err := k.eraseSubject(ctx, s.Sub, strings.TrimSpace(s.OrgID)); err != nil {
+			if _, err := k.eraseSubject(ctx, s.Sub, strings.TrimSpace(s.OrgID)); err != nil {
 				return 0, err
 			}
 			if err := k.checkpoint(ctx, key, s.Revision); err != nil {
