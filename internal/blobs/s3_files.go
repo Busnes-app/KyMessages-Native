@@ -27,7 +27,8 @@ type FileVersion struct {
 }
 
 // EachOrg lists every attachment object under the app's prefix, read-only, and hands them over org by
-// org. other counts objects that are at no attachment's address.
+// org. other counts objects that are at no attachment's address. A file whose current version has no
+// number of its own is an error.
 func (o *S3Store) EachOrg(ctx context.Context, each func(OrgFiles) error) (other int, err error) {
 	root := o.app + "/cells/"
 	var org OrgFiles
@@ -73,6 +74,11 @@ func (o *S3Store) EachOrg(ctx context.Context, each func(OrgFiles) error) (other
 				org = OrgFiles{Cell: p[0], TenantID: p[2], Files: map[string]FileVersion{}}
 			}
 			if v.IsLatest {
+				// Stored while the bucket kept no versions: there is no number to record, and hiding
+				// it would delete it. One underneath a proper version does no harm.
+				if v.VersionID == "" || v.VersionID == "null" {
+					return other, fmt.Errorf("blobs: %s was stored while versioning was off. Turn versioning on for the bucket and copy the files again", v.Key)
+				}
 				org.Files[p[4]] = FileVersion{VersionID: v.VersionID, SizeBytes: v.Size - SealedOverhead}
 			} else if _, there := org.Files[p[4]]; !there {
 				org.Files[p[4]] = FileVersion{}

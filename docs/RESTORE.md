@@ -243,6 +243,8 @@ another bucket, in this order:
 
 1. **Every file first.** Copy all objects under `KY_ATTACHMENTS_S3_PREFIX` with their addresses
    unchanged (`<prefix>/cells/<cell>/orgs/<organization>/att/<key>`) into a bucket with versioning on.
+   Turn it on before the first file: the step refuses files copied earlier, and they have to be copied
+   again.
    Keep `KY_ATTACHMENTS_S3_SEAL_KEY_FILE`: a file opens only with that key, at that address. Without
    the old versions and delete markers, a file that was deleted may be visible in the copy again; the
    next step hides it.

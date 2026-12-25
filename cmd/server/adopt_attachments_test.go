@@ -165,6 +165,8 @@ func TestAdoptAttachments(t *testing.T) {
 
 	// The copy: every file under a new version, one not there, a deleted one visible again.
 	fresh, files := open("new", 1)
+	early := path(orgA, "file_one") // copied once before versioning was on, and again after
+	fresh.keys[early] = []bucketVersion{{"null", old.keys[early][0].body}}
 	for key, versions := range old.keys {
 		if !strings.HasSuffix(key, "_missing") && !strings.HasSuffix(key, "_gone") {
 			fresh.add(key, versions[0].body)
@@ -207,6 +209,16 @@ func TestAdoptAttachments(t *testing.T) {
 	_, empty := open("empty", 1)
 	if _, err = adopt(empty, false, true, -1); err == nil || !strings.Contains(err.Error(), "none of the files") {
 		t.Fatalf("an empty bucket: %v", err)
+	}
+	unversioned, unversionedFiles := open("unversioned", 1) // the last org's file was copied too early
+	unversioned.keys = maps.Clone(fresh.keys)
+	other := path(orgB, "file_other")
+	unversioned.keys[other] = []bucketVersion{{"null", fresh.keys[other][0].body}}
+	if _, err = adopt(unversionedFiles, false, true, 1); err == nil || !strings.Contains(err.Error(), "versioning was off") {
+		t.Fatalf("a bucket without versions: %v", err)
+	}
+	if unversioned.seq != 0 {
+		t.Fatal("a bucket without versions: a file was hidden")
 	}
 	if v := at(orgA, "file_one"); !strings.HasPrefix(v, "old-") {
 		t.Fatalf("changed without -confirm: %s", v)
