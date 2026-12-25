@@ -706,6 +706,9 @@ func runInvalidateGrants(args []string, out io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("failed to load configuration: %w", err)
 	}
+	if cfg.Tenancy.IsMultiTenant() && !stopped {
+		return errInvalidateGrantsUsage // before the database is opened, which would also migrate it
+	}
 	ctx := context.Background()
 	st, err := store.Open(ctx, cfg.Database)
 	if err != nil {

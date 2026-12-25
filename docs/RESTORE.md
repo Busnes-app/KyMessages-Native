@@ -136,21 +136,35 @@ rooms are numbered from the time of the restore.
 - **People keep their devices.** A device remembers the newest signed list of its owner's devices and
   the newest set of checked colleagues, and puts both back when it is next opened, just as they were
   signed. Until then colleagues who saw the newer list go by that one. Each device also starts new
-  keys for sending and fills up and reads the key backup once more, at most once a day.
+  keys for sending, and within some minutes reads the key backup once more and adds the keys it lost,
+  at most once a day.
 - **A device that was removed after the backup stays removed** for every device that saw the removal:
   the owner's put the newer list back, and take the device off again should it return; colleagues
   never send to it. If no device of the owner saw the removal, the device is on the list again: check
-  the list under Settings, and remove it once more.
+  the list under Settings, and remove it once more. **Known limit:** the first list signed after a
+  restore has a much higher number, and colleagues can't tell from it whether a device is missing
+  because it was removed or because its addition was lost. They send nothing to a device that is not on
+  the newest list, but only the owner's device that did the removal remembers it for good.
 - **A device added after the backup, which no other device had seen,** joins again when it is opened.
 - **Encryption that somebody set up or reset after the backup** comes back when they next open the app
-  on a device that has it. That needs a sign-in from the last minutes, so they may have to sign in once
-  more. Without such a device they set it up again, and their colleagues accept the change.
-- **Owners check the devices of their bots again**, once the bot has its new token.
+  on a device that has it. That needs a sign-in from the last minutes: if theirs is older, the app asks
+  them to confirm it's them, and takes on nothing older meanwhile. Without such a device they set it up
+  again, and their colleagues accept the change.
+- **Owners check the devices of their bots again**, once the bot has its new token. The number of a
+  bot's list rises by up to 100,000 with each restore. A browser signs it up to 1,000,000,000, which
+  is 10,000 restores; beyond that it refuses, and the bot has to be made anew.
 
 ## Multi-tenant (`KY_TENANCY_MODE=multi`)
 
 Multi mode runs several replicas on one PostgreSQL database. The capsule scheduler is off there
-(backup status says so), and `kymessages restore` does not apply.
+(backup status says so), and `kymessages restore` does not apply. In this order (details below):
+
+1. Stop every replica, including any that still uses the database this one replaces.
+2. Restore PostgreSQL, and make sure that the shared secrets are the ones that belong to it.
+3. Check the clock of the database server.
+4. Run `kymessages invalidate-grants -replicas-stopped`.
+5. Run `kymessages resume-storage-reports -replicas-stopped`.
+6. Start the replicas.
 
 - **Database.** Back it up with PostgreSQL tooling: continuous WAL archiving plus base backups,
   copied off-host. Restore with the same tooling (point-in-time recovery), into a database no
@@ -186,8 +200,8 @@ Multi mode runs several replicas on one PostgreSQL database. The capsule schedul
   storage pool grants, active customer org flags, and a pre-restore `tenancy.kyidentity_synced_at`
   timestamp that may be newer than 24 hours. Before starting any replica, run
   `kymessages invalidate-grants -replicas-stopped` once with the same environment (without the flag,
-  which confirms that every replica is stopped, it only prints its usage; in single mode it refuses
-  while the server runs instead). It does what `restore` does for
+  which confirms that every replica is stopped, it prints its usage and does not open the database; in
+  single mode it refuses while the server runs instead). It does what `restore` does for
   a capsule: deletes sessions, MFA challenges, device pairings, push subscriptions and meeting
   guest sessions, revokes every guest link and lets rooms go on past the lost messages
   ([above](#guest-links-rooms-and-encryption-after-a-restore)), ends active calls, revokes bot tokens, clears KyIdentity sync freshness and

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"math"
 	"path/filepath"
 	"strconv"
 	"testing"
@@ -227,6 +228,25 @@ func TestRestoreGoesOnPastLostMessages(t *testing.T) {
 		}
 		return out
 	}
+	// Messages of a room u is not in, one of them in another organization.
+	const otherOrg = "00000000-0000-4000-8000-0000000000e6"
+	if _, err := chat.EnsureTenant(ctx, otherOrg); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Users().CreateUser(ctx, &store.User{ID: "x", Username: "x", Role: "user", Status: "active", SSOProvider: "kyidentity", SSOSubject: "sub-x", OrgID: otherOrg}); err != nil {
+		t.Fatal(err)
+	}
+	var foreign []string
+	for _, r := range []*store.Room{{TenantID: otherOrg, Kind: store.RoomKindChannel, Name: "theirs", CreatedBy: "x"}, {Kind: store.RoomKindChannel, Name: "hidden", CreatedBy: "v"}} {
+		if err := chat.CreateRoom(ctx, r, []string{r.CreatedBy}); err != nil {
+			t.Fatal(err)
+		}
+		m, _, err := chat.CreateMessage(ctx, store.CreateMessageParams{TenantID: r.TenantID, RoomID: r.ID, SenderID: r.CreatedBy, SenderName: "x", Body: "foreign", Encoding: store.MessageEncodingPlainV1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		foreign = append(foreign, m.ID)
+	}
 	lost := id(time.Now())
 	if got := states("u", kept.ID, lost); len(got) != 1 {
 		t.Fatalf("before a restore = %+v", got)
@@ -257,6 +277,15 @@ func TestRestoreGoesOnPastLostMessages(t *testing.T) {
 	got := states("u", kept.ID, deleted.ID, lost, old, later, other, next.ID, "msg_x")
 	if len(got) != 4 || got[lost] != (store.MessageState{ID: lost, RoomID: room.ID, Lost: true}) || !got[deleted.ID].Deleted || got[deleted.ID].Lost || got[kept.ID].Lost || got[next.ID].Lost {
 		t.Errorf("states = %+v; want only %s lost", got, lost)
+	}
+	// One that is stored in a room u is not in reads as one that is stored nowhere, and each ID counts once.
+	for _, f := range foreign {
+		if got := states("u", f, f, lost); len(got) != 2 || got[f] != (store.MessageState{ID: f, RoomID: room.ID, Lost: true}) {
+			t.Errorf("states of a foreign message = %+v; want the same as of one stored nowhere", got)
+		}
+	}
+	if list, err := chat.MessageStates(ctx, store.DefaultTenantID, "u", []string{lost, lost}, []string{room.ID, room.ID}); err != nil || len(list) != 1 {
+		t.Errorf("one ID asked twice = %+v, %v; want one answer", list, err)
 	}
 	// Whoever is not in the room learns nothing, and whoever names none hears of no lost one.
 	if got := states("v", kept.ID, next.ID, lost); len(got) != 0 {
@@ -692,5 +721,137 @@ func TestKeptDeviceListIsPutBack(t *testing.T) {
 	}
 	if err := k.PutKeptDeviceList(ctx, org, "usr_kl", 2, 99, `["D1"]`, "sig", okProof); !errors.Is(err, store.ErrE2EEVersion) {
 		t.Fatalf("a list of another identity = %v; want refused", err)
+	}
+}
+
+// A list at the highest number stops nobody's restore, and no number goes above it.
+func TestRestoreWithAListAtTheHighestNumber(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := newTestStore(t)
+	k, now := st.E2EE(), time.Now()
+	const highest = 1<<53 - 2 // the API takes less than 2^53-1
+	bots := map[string]int64{"bot_top": math.MaxInt64, "bot_high": highest, "bot_near": highest - 5, "bot_low": 7}
+	if err := st.Users().CreateUser(ctx, &store.User{ID: "usr_top", Username: "top", PasswordHash: "h", Role: "user", Status: "active", SSOProvider: "local"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.PutMasterKey(ctx, master("usr_top", store.DefaultTenantID, "1"), 0); err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for id, epoch := range bots {
+		if err := st.Users().CreateUser(ctx, &store.User{ID: id, Username: id, Role: "bot", Status: "active", SSOProvider: "bot"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := k.PutBotDevices(ctx, &store.E2EEBotDevices{TenantID: store.DefaultTenantID, BotUserID: id, OwnerUserID: "usr_top", OwnerVersion: 1, Epoch: epoch, Devices: `[]`, Signature: "sig"}, 0, okProof); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	if err := k.PutKeptDeviceList(ctx, store.DefaultTenantID, "usr_top", 1, highest-3, `["D1"]`, "sig", okProof); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if err := st.InvalidateRestoredGrants(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lists, err := k.ListBotDevices(ctx, store.DefaultTenantID, ids)
+	if err != nil || len(lists) != len(bots) {
+		t.Fatalf("bot lists = %+v, %v", lists, err)
+	}
+	for _, l := range lists {
+		was := bots[l.BotUserID]
+		if l.Signature != "" || l.Epoch < was || l.Epoch > max(was, highest) || l.BotUserID == "bot_low" && l.Epoch < 1007 {
+			t.Errorf("%s = %+v; was at %d", l.BotUserID, l, was)
+		}
+	}
+	if r, err := k.ReserveDeviceList(ctx, store.DefaultTenantID, "usr_top", 1, highest-3, "d", now, time.Minute, okProof); err != nil || r.Epoch != highest+1 {
+		t.Errorf("the person's next number = %+v, %v; want the one after the highest, which the API refuses", r, err)
+	}
+}
+
+// Whatever a device puts back, the next number is one that no colleague can have seen: lists between
+// the kept one and the newest may be lost, and so are those of an identity the backup did not have.
+func TestNoNumberIsGivenOutTwiceAfterARestore(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := newTestStore(t)
+	k, now := st.E2EE(), time.Now()
+	const user, bot, tenant = "usr_nt", "bot_nt", store.DefaultTenantID
+	for _, u := range []*store.User{
+		{ID: user, Username: "nt", PasswordHash: "h", Role: "user", Status: "active", SSOProvider: "local"},
+		{ID: bot, Username: "bot-nt", Role: "bot", Status: "active", SSOProvider: "bot"},
+	} {
+		if err := st.Users().CreateUser(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.Agents().CreateAgent(ctx, &store.Agent{ID: "agt_nt", UserID: bot, Username: "bot-nt", DisplayName: "nt", OwnerUserID: user, TokenHash: "h", TokenState: store.AgentTokenActive, CreatedBy: "admin"}); err != nil {
+		t.Fatal(err)
+	}
+	next := func(version, expected int64, digest string) int64 {
+		t.Helper()
+		r, err := k.ReserveDeviceList(ctx, tenant, user, version, expected, digest, now, time.Minute, okProof)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.Epoch
+	}
+	botEpoch := func(version int64) int64 {
+		t.Helper()
+		l, err := k.ListBotDevices(ctx, tenant, []string{bot})
+		if err != nil || len(l) != 1 || l[0].OwnerVersion != version || l[0].Devices != "[]" || l[0].Signature != "" {
+			t.Fatalf("the bot's list = %+v, %v; want an empty one of version %d", l, err, version)
+		}
+		return l[0].Epoch
+	}
+
+	// Without a restore an identity starts at the first number, and its bots with none.
+	if err := k.PutMasterKey(ctx, master(user, tenant, "1"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if n := next(1, 0, "a"); n != 1 {
+		t.Fatalf("a first list gets number %d; want 1", n)
+	}
+	if l, err := k.ListBotDevices(ctx, tenant, []string{bot}); err != nil || len(l) != 0 {
+		t.Fatalf("bot lists = %+v, %v; want none", l, err)
+	}
+
+	// Version 2 was made after the backup, and its device puts it back.
+	if err := st.InvalidateRestoredGrants(ctx); err != nil {
+		t.Fatal(err)
+	}
+	before := botEpoch(1)
+	if err := k.PutMasterKey(ctx, master(user, tenant, "2"), 1); err != nil {
+		t.Fatal(err)
+	}
+	if n := next(2, 0, "b"); n <= 1000 || n > 100_001 {
+		t.Errorf("the first list of an identity put back gets number %d; want a jump", n)
+	}
+	if n := botEpoch(2); n < before+1000 {
+		t.Errorf("its bot's number %d; want a jump above %d", n, before)
+	}
+	// Its list is put back too, and lies above anything granted here. The next lies well above that.
+	const kept = 500_000
+	if err := k.PutKeptDeviceList(ctx, tenant, user, 2, kept, `["D1"]`, "sig", okProof); err != nil {
+		t.Fatal(err)
+	}
+	first := next(2, kept, "c")
+	if first < kept+1000 || first > kept+100_001 {
+		t.Errorf("the list after a kept one at %d gets number %d; want a jump", kept, first)
+	}
+
+	// The same backup once more: the device puts back an older list than colleagues have seen since.
+	if err := st.InvalidateRestoredGrants(ctx); err != nil {
+		t.Fatal(err)
+	}
+	granted := next(2, kept, "d")
+	older := granted + 10
+	if err := k.PutKeptDeviceList(ctx, tenant, user, 2, older, `["D1"]`, "sig", okProof); err != nil {
+		t.Fatal(err)
+	}
+	if n := next(2, older, "e"); n < older+1000 {
+		t.Errorf("the list after a kept one at %d gets number %d; want a jump", older, n)
 	}
 }

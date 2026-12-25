@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/big"
 	"slices"
 	"strings"
@@ -159,6 +160,10 @@ const lostPeriodMargin = time.Minute
 // after that: apps believe no time more than a day ahead.
 const restoreClockBehind = 23 * time.Hour
 
+// restoreGap is the least a room's number goes up at a restore. An export tells the gap by it from
+// messages that are missing one by one (web chat/state.ts RESTORE_GAP).
+const restoreGap = 1_000
+
 // numberPastLostMessages makes every room go on above any number the lost messages can have had, at
 // the time in Unix ms: an app that has seen one of those would otherwise take the next messages for
 // old ones and never ask for them. Everything restored counts as read. It also records the lost
@@ -187,7 +192,7 @@ func (s *SQLStore) numberPastLostMessages(ctx context.Context, tx *sql.Tx) error
 	}
 	for _, ms := range known {
 		if ms < limit {
-			at = max(at, ms+1)
+			at = max(at, ms+restoreGap)
 		}
 	}
 	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE rooms SET last_seq = ? WHERE last_seq < ?`), at, at); err != nil {
@@ -209,6 +214,10 @@ func (s *SQLStore) numberPastLostMessages(ctx context.Context, tx *sql.Tx) error
 	return err
 }
 
+// maxListNumber is the highest number a signed list can have: the API takes less than 2^53-1, the last
+// integer a browser counts exactly.
+const maxListNumber = 1<<53 - 2
+
 // The next number of a signed list jumps by a random count between these after a restore. A lost list
 // has a number just above the backup's, and two different lists with one number count as a fork: so
 // the first list signed now never takes one of a lost list. Clients sign no number more than
@@ -218,46 +227,91 @@ const (
 	listJumpMax = 100_000
 )
 
+// listJump is a fresh one.
+func listJump() (int64, error) {
+	n, err := rand.Int(rand.Reader, big.NewInt(listJumpMax-listJumpMin))
+	if err != nil {
+		return 0, err
+	}
+	return listJumpMin + n.Int64(), nil
+}
+
+// raisedSQL is column plus by, never above maxListNumber; a number already above it stays. So no row
+// can make the whole restore fail.
+func raisedSQL(column string, by int64) string {
+	return fmt.Sprintf(`CASE WHEN %[1]s >= %[2]d THEN %[1]s WHEN %[1]s > %[3]d THEN %[2]d ELSE %[1]s + %[4]d END`, column, int64(maxListNumber), maxListNumber-by, by)
+}
+
 // numberPastLostLists does that for every person's device list, which stays, and for every bot's,
 // which goes as when its token is renewed: its owner checks the devices again. Each bot gets an empty
 // list, also one that had none, since it may have got its first after the backup. A number that
 // jumped before and was not signed yet goes on only a little.
 func (s *SQLStore) numberPastLostLists(ctx context.Context, tx *sql.Tx) error {
-	n, err := rand.Int(rand.Reader, big.NewInt(listJumpMax-listJumpMin))
+	jump, err := listJump()
 	if err != nil {
 		return err
 	}
-	jump := listJumpMin + n.Int64()
-	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE e2ee_master_keys SET device_list_reserved = '', device_list_reserved_until = 0,
-		device_list_reserved_epoch = CASE WHEN device_list_reserved_epoch + ? > device_list_epoch + ? THEN device_list_reserved_epoch + ? ELSE device_list_epoch + ? END`),
-		listJumpMin, jump, listJumpMin, jump); err != nil {
+	granted, listed := raisedSQL("device_list_reserved_epoch", listJumpMin), raisedSQL("device_list_epoch", jump)
+	if _, err := tx.ExecContext(ctx, `UPDATE e2ee_master_keys SET device_list_reserved = '', device_list_reserved_until = 0,
+		device_list_reserved_epoch = CASE WHEN `+granted+` > `+listed+` THEN `+granted+` ELSE `+listed+` END`); err != nil {
 		return err
 	}
 	// A list that an earlier identity of the owner signed is none for the present one.
 	if _, err := tx.ExecContext(ctx, `DELETE FROM e2ee_bot_devices WHERE NOT EXISTS (SELECT 1 FROM e2ee_master_keys m WHERE m.user_id = e2ee_bot_devices.owner_user_id AND m.version = e2ee_bot_devices.owner_version)`); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE e2ee_bot_devices SET epoch = CASE WHEN signature = '' AND epoch > ? THEN epoch + ? ELSE epoch + ? END, devices = '[]', signature = ''`),
-		listJumpMin, listJumpMin, jump); err != nil {
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`UPDATE e2ee_bot_devices SET epoch = CASE WHEN signature = '' AND epoch > %d THEN %s ELSE %s END, devices = '[]', signature = ''`,
+		listJumpMin, raisedSQL("epoch", listJumpMin), raisedSQL("epoch", jump))); err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, s.rebind(`INSERT INTO e2ee_bot_devices (bot_user_id, tenant_id, owner_user_id, owner_version, epoch, devices, signature, updated_at)
+	return s.emptyBotLists(ctx, tx, jump, "")
+}
+
+// emptyBotLists gives every bot that has no list yet, of one owner or ("") of all, an empty one at epoch.
+func (s *SQLStore) emptyBotLists(ctx context.Context, tx *sql.Tx, epoch int64, ownerID string) error {
+	_, err := tx.ExecContext(ctx, s.rebind(`INSERT INTO e2ee_bot_devices (bot_user_id, tenant_id, owner_user_id, owner_version, epoch, devices, signature, updated_at)
 		SELECT a.user_id, m.tenant_id, a.owner_user_id, m.version, ?, '[]', '', ?
 		FROM agents a
 		JOIN users u ON u.id = a.owner_user_id
 		JOIN e2ee_master_keys m ON m.user_id = a.owner_user_id AND m.tenant_id = COALESCE(NULLIF(u.org_id, ''), ?)
-		WHERE NOT EXISTS (SELECT 1 FROM e2ee_bot_devices b WHERE b.bot_user_id = a.user_id)`), jump, time.Now().Unix(), DefaultTenantID)
+		WHERE (? = '' OR a.owner_user_id = ?) AND NOT EXISTS (SELECT 1 FROM e2ee_bot_devices b WHERE b.bot_user_id = a.user_id)`),
+		epoch, time.Now().Unix(), DefaultTenantID, ownerID, ownerID)
 	return err
+}
+
+// numberPastLostIdentity does the same for one person whose identity was just stored at version. Once
+// this database was restored it may be one that colleagues know already, put back by its device: they
+// have seen lists of it, and of the person's bots, that are lost here.
+func (s *SQLStore) numberPastLostIdentity(ctx context.Context, tx *sql.Tx, userID string, version int64) error {
+	periods, err := s.lostPeriods(ctx, tx)
+	if err != nil || len(periods) == 0 {
+		return err
+	}
+	jump, err := listJump()
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE e2ee_master_keys SET device_list_reserved_epoch = ? WHERE user_id = ?`), jump, userID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE e2ee_bot_devices SET owner_version = ?, epoch = `+raisedSQL("epoch", jump)+`, devices = '[]', signature = '' WHERE owner_user_id = ?`), version, userID); err != nil {
+		return err
+	}
+	return s.emptyBotLists(ctx, tx, jump, userID)
 }
 
 // LastRestore names the last restore of this database from a backup, 0 for none. Clients only
 // compare it with the one they saw before.
 func (e *e2eeStore) LastRestore(ctx context.Context) (int64, error) {
 	periods, err := e.store.lostPeriods(ctx, e.store.db)
-	if err != nil || len(periods) == 0 {
-		return 0, err
+	return lastRestore(periods), err
+}
+
+func lastRestore(periods []lostPeriod) int64 {
+	if len(periods) == 0 {
+		return 0
 	}
-	return periods[len(periods)-1].To, nil
+	return periods[len(periods)-1].To
 }
 
 type rowQuerier interface {
@@ -270,9 +324,14 @@ func (s *SQLStore) lostPeriods(ctx context.Context, db rowQuerier) (periods []lo
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
-	if err == nil {
-		err = json.Unmarshal([]byte(value), &periods)
+	if err != nil {
+		return nil, err
 	}
+	return parseLostPeriods(value)
+}
+
+func parseLostPeriods(value string) (periods []lostPeriod, err error) {
+	err = json.Unmarshal([]byte(value), &periods)
 	return periods, err
 }
 
@@ -294,27 +353,56 @@ func madeIn(periods []lostPeriod, messageID string) bool {
 }
 
 // lostStates answers, of the IDs that are not among known, those a restore lost: made in its period,
-// in a room (rooms names each ID's) that userID is a member of now, and stored nowhere.
+// in a room (rooms names each ID's) that userID is a member of now, and not stored there. It says
+// nothing of other rooms: an ID that is stored in one reads as any other.
 func (c *chatStore) lostStates(ctx context.Context, tenantID, userID string, ids, rooms []string, known []MessageState) ([]MessageState, error) {
 	periods, err := c.store.lostPeriods(ctx, c.store.db)
 	if err != nil || len(periods) == 0 {
 		return nil, err
 	}
-	var out []MessageState
+	var asked []MessageState
+	var askedIDs, askedRooms []any
 	for i, id := range ids {
-		if !madeIn(periods, id) || slices.ContainsFunc(known, func(s MessageState) bool { return s.ID == id }) {
-			continue
-		}
-		var lost bool
-		if err := c.store.db.QueryRowContext(ctx, c.store.rebind(`SELECT EXISTS (SELECT 1 FROM room_members rm WHERE rm.tenant_id = ? AND rm.room_id = ? AND rm.user_id = ? AND `+currentMemberSQL("rm")+`)
-			AND NOT EXISTS (SELECT 1 FROM messages WHERE id = ?)`), tenantID, rooms[i], userID, id).Scan(&lost); err != nil {
-			return nil, err
-		}
-		if lost {
-			out = append(out, MessageState{ID: id, RoomID: rooms[i], Lost: true})
+		is := func(s MessageState) bool { return s.ID == id }
+		if madeIn(periods, id) && !slices.ContainsFunc(known, is) && !slices.ContainsFunc(asked, is) {
+			asked = append(asked, MessageState{ID: id, RoomID: rooms[i], Lost: true})
+			askedIDs, askedRooms = append(askedIDs, id), append(askedRooms, rooms[i])
 		}
 	}
-	return out, nil
+	if len(asked) == 0 {
+		return nil, nil
+	}
+	in := `(?` + strings.Repeat(", ?", len(asked)-1) + `)`
+	mine, err := c.pairs(ctx, `SELECT rm.room_id, '' FROM room_members rm WHERE rm.tenant_id = ? AND rm.user_id = ? AND `+currentMemberSQL("rm")+` AND rm.room_id IN `+in,
+		append([]any{tenantID, userID}, askedRooms...)...)
+	if err != nil {
+		return nil, err
+	}
+	stored, err := c.pairs(ctx, `SELECT id, room_id FROM messages WHERE tenant_id = ? AND id IN `+in, append([]any{tenantID}, askedIDs...)...)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(asked, func(s MessageState) bool {
+		return !mine[[2]string{s.RoomID}] || stored[[2]string{s.ID, s.RoomID}]
+	}), nil
+}
+
+// pairs reads the rows of a query for two text columns.
+func (c *chatStore) pairs(ctx context.Context, query string, args ...any) (map[[2]string]bool, error) {
+	rows, err := c.store.db.QueryContext(ctx, c.store.rebind(query), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[[2]string]bool{}
+	for rows.Next() {
+		var p [2]string
+		if err := rows.Scan(&p[0], &p[1]); err != nil {
+			return nil, err
+		}
+		out[p] = true
+	}
+	return out, rows.Err()
 }
 
 // ResumePoolReports is the offline operator step after a restore that lets every org's storage

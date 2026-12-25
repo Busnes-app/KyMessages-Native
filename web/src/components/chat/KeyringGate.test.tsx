@@ -1,6 +1,7 @@
 import { act, cleanup, render, screen, waitFor, fireEvent } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fake from '../../chat/e2eeFake';
+import { NewerIdentity } from '../../crypto/identity';
 import { EncryptionIdentityGate, useIdentityStatus } from './EncryptionIdentity';
 
 vi.mock('../../chat/e2ee', () => import('../../chat/e2eeFake'));
@@ -106,6 +107,32 @@ describe('hosted gate: the keyring key opens Chat with no prompt (§7 item 1)', 
     expect(await screen.findByRole('alert')).toBeTruthy();
     expect(screen.getByText(/nothing on this device was changed/i)).toBeTruthy();
     expect(create).not.toHaveBeenCalled();
+  });
+
+  it.each([{ state: 'none', quarantined: true, putBack: true }, { state: 'unverified', fingerprint: 'ab'.repeat(32), quarantined: true, putBack: true }] as const)(
+    'takes on nothing older while this browser holds a newer identity than the server: $state', async (status) => {
+      fake.setFakeIdentity(status);
+      const restore = vi.spyOn(fake, 'restoreKeyringIdentity');
+      const create = vi.spyOn(fake, 'createKeyringIdentity');
+      const putBack = vi.spyOn(fake, 'putBackIdentity').mockRejectedValueOnce(new Error('Not signed in again.'));
+      const { container } = render(<Gate />);
+      const go = await screen.findByRole('button', { name: 'Confirm it\'s you' });
+      expect(restore).not.toHaveBeenCalled();
+      expect(putBack).not.toHaveBeenCalled();
+      fireEvent.click(go);
+      expect(await screen.findByText('Not signed in again.')).toBeTruthy();
+      fireEvent.click(go);
+      await waitFor(() => expect(container.textContent).toBe(''));
+      expect(putBack).toHaveBeenCalledTimes(2);
+      expect(restore).not.toHaveBeenCalled();
+      expect(create).not.toHaveBeenCalled();
+    });
+
+  it('says that this browser has a newer identity, not that the key is wrong', async () => {
+    fake.setFakeIdentity({ state: 'unverified', fingerprint: 'ab'.repeat(32), quarantined: true });
+    vi.spyOn(fake, 'restoreKeyringIdentity').mockRejectedValue(new NewerIdentity());
+    render(<Gate />);
+    expect((await screen.findByRole('alert')).textContent).toContain('newer encryption keys for your account');
   });
 
   it('restarts sign-in once when the first write fails, then stops on a retry screen', async () => {

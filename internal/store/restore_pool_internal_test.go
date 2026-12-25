@@ -96,7 +96,7 @@ func TestRestoreTimeLiesAfterEverythingTheBackupHolds(t *testing.T) {
 				if last.From > last.To {
 					t.Errorf("lost from %d to %d", last.From, last.To)
 				}
-				if near := ahead == time.Hour; near && last.To != known+1 || !near && (last.To < now-5000 || last.To > now+60_000) {
+				if near := ahead == time.Hour; near && last.To != known+restoreGap || !near && (last.To < now-5000 || last.To > now+60_000) {
 					t.Errorf("restored at %d; the backup holds %d, the clock said %d", last.To, known, now)
 				}
 				// A room that is still further on keeps its number.

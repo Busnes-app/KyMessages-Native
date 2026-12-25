@@ -43,6 +43,10 @@ export class FakeKeyServer {
   restore = 0;
   /** A dishonest server: it takes back nothing a device kept. */
   refusesKept = false;
+  /** The session is too old to set an identity: 403, as the server's step-up. */
+  staleSignIn = false;
+  /** How far numbers jump after a restore (the server: a random count each time). */
+  jump = 5000;
   private nextMail = 1;
 
   /** What a backup holds: everything but mail and pairings. */
@@ -52,7 +56,7 @@ export class FakeKeyServer {
   }
 
   /** Puts a backup back and does what the server's restore step does (store.InvalidateRestoredGrants). */
-  restoreFrom(b: ReturnType<FakeKeyServer['backup']>, jump = 5000): void {
+  restoreFrom(b: ReturnType<FakeKeyServer['backup']>, jump = this.jump): void {
     const c = structuredClone(b);
     for (const k of Object.keys(c) as (keyof typeof c)[]) {
       const m = this[k] as Map<string, unknown>;
@@ -173,6 +177,7 @@ export class FakeKeyServer {
       },
       putMaster: async (req, kept) => {
         if (kept && this.refusesKept) throw new Error('403');
+        if (this.staleSignIn) throw Object.assign(new Error('403 sign in again'), { status: 403 });
         const cur = this.masters.get(userId);
         if ((cur?.version ?? 0) !== req.expected_version) throw new Conflict('409');
         const version = req.expected_version + 1;
@@ -183,6 +188,14 @@ export class FakeKeyServer {
         this.masters.set(userId, { version, master_key: req.master_key, self_signature: req.self_signature, backup_key: req.backup_key, backup_generation: 0, recovery: req.recovery, pins: { counter: 0, sealed: '' } });
         this.backups.delete(userId);
         this.reservations.delete(userId);
+        if (this.restore > 0) { // as numberPastLostIdentity
+          this.reservations.set(userId, { digest: '', epoch: 0, granted: this.jump, until: 0 });
+          for (const [bot, owner_id] of this.botOwners) {
+            if (owner_id !== userId) continue;
+            this.botEpochs.set(bot, { owner_id, version, epoch: (this.botLists.get(bot)?.epoch ?? this.botEpochs.get(bot)?.epoch ?? 0) + this.jump });
+            this.botLists.delete(bot);
+          }
+        }
         for (const d of this.devices.get(userId)?.values() ?? []) delete d.master_signature;
         return version;
       },
@@ -220,8 +233,8 @@ export class FakeKeyServer {
         const m = this.masters.get(userId);
         if (!pqc.verifyDeviceList(m?.master_key ?? '', TENANT, userId, version, list.epoch, list.device_ids, list.signature)) throw new Error('The device list is not validly signed');
         if (!m || m.version !== version || (m.device_list?.epoch ?? 0) >= list.epoch) throw new Conflict('409');
-        const r = this.reservations.get(userId);
-        if (r) this.reservations.set(userId, { ...r, digest: '', until: 0 });
+        const granted = Math.max(this.reservations.get(userId)?.granted ?? 0, list.epoch + this.jump);
+        this.reservations.set(userId, { digest: '', epoch: list.epoch, granted, until: 0 });
         m.device_list = structuredClone(list);
       },
       signDevice: async (deviceId, version, signature, xwingKey) => {

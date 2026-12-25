@@ -48,6 +48,12 @@ func TestInvalidateGrantsFromMultiEnvironment(t *testing.T) {
 			t.Errorf("%v: %v, want the usage", args, err)
 		}
 	}
+	// Refused before the database is opened: this one can't be.
+	t.Setenv("KY_DB_DSN", "postgres://nobody@127.0.0.1:1/none")
+	if err := runInvalidateGrants(nil, io.Discard); !errors.Is(err, errInvalidateGrantsUsage) {
+		t.Errorf("without the flag: %v, want the usage", err)
+	}
+	t.Setenv("KY_DB_DSN", dbCfg.DSN)
 	if _, err := st.Sessions().GetSession(ctx, "old-session"); err != nil {
 		t.Fatalf("a refused command changed something: %v", err)
 	}

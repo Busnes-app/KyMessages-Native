@@ -153,6 +153,8 @@ type E2EEStore interface {
 
 	// GetMasterKey reads a user's master key record; ErrNotFound when there is none.
 	GetMasterKey(ctx context.Context, userID string) (*E2EEMasterKey, error)
+	// GetOwnMasterKey is GetMasterKey with LastRestore in one read; the restore also with ErrNotFound.
+	GetOwnMasterKey(ctx context.Context, userID string) (*E2EEMasterKey, int64, error)
 	// ListMasterKeys returns userIDs' master keys in tenantID only, with their public fields
 	// alone (key, self-binding, version, device list): never the wraps or the pin set.
 	ListMasterKeys(ctx context.Context, tenantID string, userIDs []string) ([]E2EEMasterKey, error)
