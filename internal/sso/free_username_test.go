@@ -3,6 +3,8 @@ package sso_test
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/Busnes-app/ky_server_base/internal/sso"
@@ -140,5 +142,119 @@ func TestNobodyIsGivenARemovedName(t *testing.T) {
 	d.must("user.updated", named("kid-ann", "removed:usr_1", "admin", 2)) // everything but the name applies
 	if u := d.wantName("kid-ann", "ann", "Name kid-ann", "active"); u.Role != "admin" {
 		t.Errorf("role = %s, want admin", u.Role)
+	}
+}
+
+// audited lists the records of action, as resource and details.
+func (d *directory) audited(action string) (out []string) {
+	d.t.Helper()
+	records, _, err := d.st.Audit().ListAuditRecords(d.t.Context(), 0, 100, action)
+	if err != nil {
+		d.t.Fatal(err)
+	}
+	for _, r := range records {
+		out = append(out, r.Resource+" "+r.Details)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (d *directory) wantAudited(action string, want ...string) {
+	d.t.Helper()
+	slices.Sort(want)
+	if got := d.audited(action); !slices.Equal(got, want) {
+		d.t.Fatalf("%s = %q, want %q", action, got, want)
+	}
+}
+
+func inactive(body []byte) []byte { return changed(body, map[string]any{"active": false}) }
+
+// kyUser makes a KyIdentity account as it stands in the database.
+func (d *directory) kyUser(id, username, display, status string) *store.User {
+	d.t.Helper()
+	u := &store.User{ID: id, Username: username, DisplayName: display, Role: "user", Status: status, SSOProvider: "kyidentity", SSOSubject: "kid-" + id}
+	if err := d.st.Users().CreateUser(d.t.Context(), u); err != nil {
+		d.t.Fatal(err)
+	}
+	return u
+}
+
+func TestOnlyAnAccountThatStaysTakesAName(t *testing.T) {
+	t.Parallel()
+	d := newDirectory(t)
+	ctx := t.Context()
+	d.kyUser("usr_old", "ann", "Ann", "inactive")
+
+	deleted := d.kyUser("usr_deleted", "ben", "", "deleted")
+	missing := &store.User{ID: "usr_missing", SSOProvider: "kyidentity", SSOSubject: "kid-usr_missing"}
+	for i, u := range []*store.User{deleted, missing} {
+		wants := *u
+		wants.Username, wants.Role, wants.Status = "ann", "user", "active"
+		if _, _, err := d.st.Users().ApplyDirectoryProfile(ctx, &wants, store.DirectoryEvent{ID: fmt.Sprint("late-", i), Revision: 9}); err != nil {
+			t.Fatal(err)
+		}
+		d.wantName("kid-usr_old", "ann", "Ann", "inactive")
+	}
+
+	// A creation that fails takes nothing either.
+	again := &store.User{ID: deleted.ID, Username: "ann", Role: "user", Status: "active", SSOProvider: "kyidentity", SSOSubject: "kid-again"}
+	if err := d.st.Users().CreateUser(ctx, again); !errors.Is(err, store.ErrAlreadyExists) || errors.Is(err, store.ErrUsernameTaken) {
+		t.Fatalf("a second account with one ID: %v, want ErrAlreadyExists", err)
+	}
+	d.wantName("kid-usr_old", "ann", "Ann", "inactive")
+
+	d.wantAudited("sso.username_freed")
+
+	// A first sign-in takes one, also from a deleted account.
+	for _, name := range []string{"ann", "ben"} {
+		u := &store.User{ID: "usr_" + name, Username: name, Role: "user", Status: "active", SSOProvider: "kyidentity", SSOSubject: "kid-" + name}
+		if err := d.st.Users().CreateSSOUser(ctx, u, store.SSOSession{}); err != nil {
+			t.Fatal(err)
+		}
+		d.wantName("kid-"+name, name, "", "active")
+	}
+	d.wantName("kid-usr_old", "removed:usr_old", "Ann", "inactive")
+	d.wantName("kid-usr_deleted", "removed:usr_deleted", "", "deleted")
+	d.wantAudited("sso.username_freed", `user:usr_old taken_by="usr_ann"`, `user:usr_deleted taken_by="usr_ben"`)
+}
+
+func TestNobodyInUseHasARemovedName(t *testing.T) {
+	t.Parallel()
+	d := newDirectory(t)
+	d.must("user.created", named("kid-ann", "ann", "user", 1))
+	d.must("user.updated", changed(named("kid-ann", "ann", "user", 2), map[string]any{"displayName": "", "name": nil, "active": false}))
+	ann := d.wantName("kid-ann", "ann", "", "inactive")
+	d.must("user.created", named("kid-new", "ann", "user", 1))
+	removed := "removed:" + ann.ID
+	d.wantName("kid-ann", removed, "ann", "inactive") // the name still shows
+
+	// Whoever is switched off still reports the old name: no conflict, and a name to show stays.
+	for revision := int64(3); revision < 6; revision++ {
+		d.must("user.updated", changed(inactive(named("kid-ann", "ann", "user", revision)), map[string]any{"displayName": "", "name": nil}))
+		d.wantName("kid-ann", removed, "ann", "inactive")
+	}
+	d.wantAudited("sso.sync_conflict")
+
+	// Switched on again they need a name of their own.
+	for _, body := range [][]byte{
+		named("kid-ann", "ann", "admin", 6),
+		named("kid-ann", removed, "admin", 6),
+		named("kid-ann", "", "admin", 6),
+	} {
+		if err := d.send("user.updated", body); !errors.Is(err, sso.ErrSyncUsernameConflict) {
+			t.Fatalf("enabled without a name of their own: %v, want a conflict", err)
+		}
+		if u := d.wantName("kid-ann", removed, "ann", "inactive"); u.Role != "user" {
+			t.Fatalf("a refused event changed the role to %s", u.Role)
+		}
+	}
+	if got := d.audited("sso.sync_conflict"); len(got) != 3 {
+		t.Fatalf("conflicts = %q, want 3", got)
+	}
+	d.must("user.updated", named("kid-ann", "ann.b", "user", 6)) // the refused events are not spent
+	d.wantName("kid-ann", "ann.b", "Name kid-ann", "active")
+	d.must("user.updated", named("kid-ann", "", "admin", 7)) // no name: they keep theirs
+	if u := d.wantName("kid-ann", "ann.b", "Name kid-ann", "active"); u.Role != "admin" {
+		t.Fatalf("role = %s, want admin", u.Role)
 	}
 }
