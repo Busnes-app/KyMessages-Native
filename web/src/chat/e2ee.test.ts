@@ -1187,6 +1187,7 @@ describe('Round 6', () => {
 
   it('keeps a failure reported during a pass even when the pass ends in a verdict', async () => {
     const server = new FakeKeyServer();
+    server.refusesKept = true;
     let mailboxDown = false;
     let holdMaster: { promise: Promise<undefined>; resolve: () => void } | undefined;
     vi.stubGlobal('fetch', vi.fn(httpFake(server, 'u_alice', { fn: (method, path) => {
@@ -1729,6 +1730,7 @@ describe('Round 9: correlated reset holds, direct restart, live verdicts & hygie
 
   it('delivers live Rollback and NotVerified verdicts from receiveRoomKeys, checkRoomIdentities, and sealRoomMessage without acking mail or burning retry budget', async () => {
     const server = new FakeKeyServer();
+    server.refusesKept = true;
     serveUser(server, { current: 'u_alice' });
     const alice = await startE2EE('u_alice');
     await (await prepareIdentity()).commit();
