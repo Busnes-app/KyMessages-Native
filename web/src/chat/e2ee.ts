@@ -750,6 +750,14 @@ export async function prepareIdentity(reset = false, keyring?: KeyringWrapSecret
   return { recoveryKey: p.recoveryKey, commit: async () => { await p.commit(); done(); } };
 }
 
+/** Puts this browser's newer identity back where the server shows an older one or none; asks "Confirm
+ * it's you" when the sign-in is too old for it. */
+export async function putBackIdentity(): Promise<void> {
+  const { e, done } = await identityEngine();
+  await e.putBackIdentity();
+  done();
+}
+
 export async function restoreIdentity(recoveryKey: string): Promise<number> {
   const { e, done } = await identityEngine();
   const n = await e.restoreIdentity(recoveryKey);

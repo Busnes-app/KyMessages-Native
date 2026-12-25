@@ -188,6 +188,9 @@ function applyReactionToSummaries(
 /** After a restore of the server a room goes on numbering at the time in Unix ms, far above any count of messages. */
 export const isRestoreNumber = (seq: number): boolean => seq >= 1e12;
 
+/** A restore raises a room's number by at least this much (internal/store/restore.go restoreGap). */
+export const RESTORE_GAP = 1_000;
+
 /** Sort rooms cleanly: active rooms first, then by recent activity (`last_seq` / `created_at`) and name. */
 export function sortRooms(rooms: ChatRoomSummary[]): ChatRoomSummary[] {
   return [...rooms].sort((a, b) => {

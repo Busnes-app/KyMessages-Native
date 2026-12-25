@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -15,10 +16,11 @@ import (
 
 const masterColumns = `user_id, tenant_id, version, master_key, self_signature, backup_key, backup_signature, recovery_master, recovery_backup, pins_counter, pins, device_list, device_list_epoch, device_list_signature, backup_generation, updated_at`
 
-func scanMaster(sc interface{ Scan(...any) error }) (*E2EEMasterKey, error) {
+// scanMaster reads masterColumns, and into more what the query names after them.
+func scanMaster(sc interface{ Scan(...any) error }, more ...any) (*E2EEMasterKey, error) {
 	var m E2EEMasterKey
 	var updated int64
-	if err := sc.Scan(&m.UserID, &m.TenantID, &m.Version, &m.MasterKey, &m.SelfSignature, &m.BackupKey, &m.BackupSignature, &m.RecoveryMaster, &m.RecoveryBackup, &m.PinsCounter, &m.Pins, &m.DeviceList, &m.DeviceListEpoch, &m.DeviceListSignature, &m.BackupGeneration, &updated); err != nil {
+	if err := sc.Scan(append([]any{&m.UserID, &m.TenantID, &m.Version, &m.MasterKey, &m.SelfSignature, &m.BackupKey, &m.BackupSignature, &m.RecoveryMaster, &m.RecoveryBackup, &m.PinsCounter, &m.Pins, &m.DeviceList, &m.DeviceListEpoch, &m.DeviceListSignature, &m.BackupGeneration, &updated}, more...)...); err != nil {
 		return nil, err
 	}
 	m.UpdatedAt = time.Unix(updated, 0).UTC()
@@ -35,6 +37,21 @@ func (s *e2eeStore) GetMasterKey(ctx context.Context, userID string) (*E2EEMaste
 		return nil, ErrNotFound
 	}
 	return m, err
+}
+
+func (s *e2eeStore) GetOwnMasterKey(ctx context.Context, userID string) (*E2EEMasterKey, int64, error) {
+	var value sql.NullString
+	m, err := scanMaster(s.store.db.QueryRowContext(ctx, s.store.rebind(`SELECT `+masterColumns+`, (SELECT value FROM server_settings WHERE key = ?) FROM e2ee_master_keys WHERE user_id = ?`),
+		lostPeriodsKey, userID), &value)
+	if errors.Is(err, sql.ErrNoRows) {
+		restore, err := s.LastRestore(ctx)
+		return nil, restore, cmp.Or(err, ErrNotFound)
+	}
+	if err != nil || !value.Valid {
+		return m, 0, err
+	}
+	periods, err := parseLostPeriods(value.String)
+	return m, lastRestore(periods), err
 }
 
 func (s *e2eeStore) ListMasterKeys(ctx context.Context, tenantID string, userIDs []string) ([]E2EEMasterKey, error) {
@@ -103,6 +120,9 @@ func (s *e2eeStore) PutMasterKey(ctx context.Context, m *E2EEMasterKey, expected
 		if _, err := tx.ExecContext(ctx, s.store.rebind(q), m.UserID); err != nil {
 			return err
 		}
+	}
+	if err := s.store.numberPastLostIdentity(ctx, tx, m.UserID, version); err != nil {
+		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return err
@@ -292,10 +312,18 @@ func (s *e2eeStore) PutDeviceList(ctx context.Context, tenantID, userID string, 
 }
 
 func (s *e2eeStore) PutKeptDeviceList(ctx context.Context, tenantID, userID string, version, epoch int64, list, signature string, proof Proof) error {
+	// Colleagues may have seen lists between this one and a later one that no device of the user kept:
+	// the next number lies a jump above it.
+	jump, err := listJump()
+	if err != nil {
+		return err
+	}
+	next := min(epoch+jump, maxListNumber)
 	return s.fenced(ctx, tenantID, userID, version, proof, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, s.store.rebind(`UPDATE e2ee_master_keys SET device_list = ?, device_list_signature = ?, device_list_epoch = ?, device_list_reserved = '', device_list_reserved_until = 0
+		res, err := tx.ExecContext(ctx, s.store.rebind(`UPDATE e2ee_master_keys SET device_list = ?, device_list_signature = ?, device_list_epoch = ?, device_list_reserved = '', device_list_reserved_until = 0,
+				device_list_reserved_epoch = CASE WHEN device_list_reserved_epoch > ? THEN device_list_reserved_epoch ELSE ? END
 			WHERE user_id = ? AND tenant_id = ? AND version = ? AND device_list_epoch < ?`),
-			list, signature, epoch, userID, tenantID, version, epoch)
+			list, signature, epoch, next, next, userID, tenantID, version, epoch)
 		if err != nil {
 			return err
 		}

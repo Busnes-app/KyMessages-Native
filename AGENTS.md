@@ -29,7 +29,7 @@ SCIM 2.0, and encrypted KyRecovery backup capsules.
   or username). A failed user count stops
   startup rather than reading as empty. `init-admin` reads the password from stdin (no echo on
   a terminal) and has no `-password` flag: argv is world-readable. A KyIdentity user whose
-  username another account holds is refused, never merged: a webhook create gets 409 with
+  username another account in use holds is refused, never merged: a webhook create gets 409 with
   sync reason `username_conflict` (recovery: rename, then Resync Directory in KyIdentity), an
   update keeps the old username and applies the rest, both audit `sso.sync_conflict` with opaque
   IDs (never usernames); sign-in gets 409 with `sso.login_conflict`.

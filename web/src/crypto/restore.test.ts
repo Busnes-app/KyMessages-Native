@@ -1,10 +1,12 @@
 // What the user's devices and colleagues do after the server was restored from a backup.
 import 'fake-indexeddb/auto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { readFileSync } from 'node:fs';
-import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { botDeviceCode, CryptoEngine, type KeyServer } from './engine';
 import { FakeKeyServer, TENANT } from './fakeKeyServer';
 import { loadCryptoSync } from './index';
+import { BOT_COUNT_MAX, NewerIdentity } from './identity';
 import { deleteCryptoStores, openCryptoStore } from './store';
 import { loadPQCFrom, pqc } from '../pqc/index';
 
@@ -13,11 +15,15 @@ beforeAll(async () => {
   await loadPQCFrom(readFileSync('src/pqc/pqc.wasm'));
 });
 
+// The key backup is read again at once, unless a test says otherwise.
+beforeEach(() => { vi.spyOn(Math, 'random').mockReturnValue(0); });
+
 const opened: CryptoEngine[] = [];
 afterEach(async () => {
   vi.restoreAllMocks();
   for (const e of opened.splice(0)) e.close();
   await deleteCryptoStores();
+  vi.unstubAllGlobals();
 });
 
 async function open(server: FakeKeyServer, userId: string, storeName = userId, api: KeyServer = server.as(userId)): Promise<CryptoEngine> {
@@ -137,8 +143,7 @@ describe('after the server was restored from a backup', () => {
 
   it('puts an identity back that was made or reset since the backup, and at the next sign-in when this one is too old', async () => {
     const server = new FakeKeyServer();
-    const api = server.as('u_bob');
-    const [bob] = await firstDevice(server, 'u_bob', api);
+    const [bob, oldKey] = await firstDevice(server, 'u_bob');
     const first = server.backup();
     const [alice] = await firstDevice(server, 'u_alice');
     server.join('r1', 'u_alice', 'u_bob');
@@ -148,13 +153,18 @@ describe('after the server was restored from a backup', () => {
     expect(await passes('r1', bob, alice)).toEqual(['read']);
     const newest = structuredClone(own(server));
 
-    const putMaster = api.putMaster;
     for (const lost of [first, { ...first, masters: new Map() }]) {
       server.restoreFrom({ ...lost, devices: server.backup().devices });
       if (lost === first) {
-        api.putMaster = async () => { throw new Error('403 sign in again'); };
-        expect(await bob.identityStatus()).toMatchObject({ state: 'unverified', quarantined: true });
-        api.putMaster = putMaster;
+        server.staleSignIn = true;
+        for (let i = 0; i < 2; i++) expect(await bob.identityStatus()).toMatchObject({ state: 'unverified', quarantined: true, putBack: true });
+        // The older one is not taken on meanwhile, whoever has its key, and the newer stays kept.
+        await expect(bob.restoreIdentity(oldKey)).rejects.toBeInstanceOf(NewerIdentity);
+        await expect(bob.putBackIdentity()).rejects.toThrow('403');
+        expect(own(server).version).toBe(1);
+        expect(await bob.identityStatus()).toMatchObject({ state: 'unverified', putBack: true });
+        server.staleSignIn = false;
+        await bob.putBackIdentity();
         expect(await bob.identityStatus()).toMatchObject({ state: 'verified' });
         expect(own(server)).toMatchObject({ version: 2, master_key: newest.master_key, recovery: newest.recovery, device_list: newest.device_list, pins: newest.pins });
         await bob.resumeWork();
@@ -167,6 +177,143 @@ describe('after the server was restored from a backup', () => {
       }
     }
   }, 40_000);
+
+  it('goes on with an identity the user makes over a newer one that is lost', async () => {
+    const server = new FakeKeyServer();
+    const [bob, oldKey] = await firstDevice(server, 'u_bob');
+    await bob.identityStatus();
+    const first = server.backup();
+    for (let i = 0; i < 2; i++) {
+      await (await bob.prepareIdentity(true)).commit();
+      await bob.identityStatus();
+    }
+    server.restoreFrom({ ...first, devices: server.backup().devices });
+    // Version 3 can't follow version 1, so nothing is put back, and version 1 is still not taken on.
+    const unverified = await bob.identityStatus();
+    expect(unverified).toMatchObject({ state: 'unverified', quarantined: true });
+    expect(unverified).not.toHaveProperty('putBack');
+    await expect(bob.restoreIdentity(oldKey)).rejects.toBeInstanceOf(NewerIdentity);
+    await (await bob.prepareIdentity(true)).commit();
+    const made = own(server).master_key;
+    for (let i = 0; i < 2; i++) expect(await bob.identityStatus()).toMatchObject({ state: 'verified' });
+    expect(own(server)).toMatchObject({ version: 2, master_key: made });
+    // Set aside and shown again, it is still the newest that counts.
+    const now = structuredClone(own(server));
+    server.masters.delete('u_bob');
+    server.refusesKept = true;
+    expect(await bob.identityStatus()).toMatchObject({ state: 'none' });
+    server.masters.set('u_bob', now);
+    expect(await bob.identityStatus()).toMatchObject({ state: 'verified' });
+  }, 20_000);
+
+  it.each(['the one with the older pins', 'the one with the newest'])('takes what two devices put back at once, when %s is first', async (first) => {
+    const server = new FakeKeyServer();
+    const users = ['u_alice', 'u_carol', 'u_dave'];
+    for (const u of users) await firstDevice(server, u);
+    const [bob, rk] = await firstDevice(server, 'u_bob');
+    const phone = await verified(server, 'u_bob', 'bob_phone', rk);
+    await bob.identityStatus();
+    const backup = server.backup();
+    // Each pins one more person; the phone sees neither of the last two.
+    for (const [i, u] of users.entries()) {
+      server.join(`r${i}`, 'u_bob', u);
+      await bob.encrypt(`r${i}`, { type: 'text', body: 'pins them' });
+      if (i === 0) await phone.encrypt('r0', { type: 'text', body: 'reads that pin' });
+    }
+    const newest = structuredClone(own(server).pins);
+    server.restoreFrom({ ...backup, devices: server.backup().devices });
+
+    // Both have read the old set before either writes, and the first write of the second one waits.
+    const api = server.as('u_bob');
+    let reads = 0;
+    let bothRead = () => {};
+    const read = new Promise<void>((r) => { bothRead = r; });
+    let firstWrote = () => {};
+    const wrote = new Promise<void>((r) => { firstWrote = r; });
+    const conflicts = vi.fn();
+    const racing = (leads: boolean): KeyServer => {
+      let asked = false;
+      return { ...api,
+        getMaster: async () => {
+          const got = await api.getMaster();
+          if (!asked) { asked = true; if (++reads === 2) bothRead(); await read; }
+          return got;
+        },
+        putPins: async (...a) => {
+          if (!leads) await wrote;
+          try {
+            await api.putPins(...a);
+          } catch (e) { conflicts(); throw e; } finally { if (leads) firstWrote(); }
+        } };
+    };
+    // Two browsers: each has locks of its own.
+    const browser = new AsyncLocalStorage<{ queue: Promise<unknown> }>();
+    vi.stubGlobal('navigator', { locks: { request: (_: string, a: unknown, b?: unknown) => {
+      const mine = browser.getStore() ?? { queue: Promise.resolve() };
+      const run = mine.queue.then((b ?? a) as () => Promise<unknown>);
+      mine.queue = run.catch(() => undefined);
+      return run;
+    } } });
+    const bobLeads = first === 'the one with the newest';
+    const both = await Promise.all([['u_bob', bobLeads], ['bob_phone', !bobLeads]].map(([store, leads]) => browser.run({ queue: Promise.resolve() }, async () => {
+      const e = await open(server, 'u_bob', store as string, racing(leads as boolean));
+      expect(await e.identityStatus()).toMatchObject({ state: 'verified' });
+      return e;
+    })));
+    expect(conflicts).toHaveBeenCalled();
+    for (const e of both) expect(await e.identityStatus()).toMatchObject({ state: 'verified' });
+    expect(own(server).pins.counter).toBeGreaterThanOrEqual(newest.counter);
+    for (const u of users) expect(await both[1].colleagueIdentity(u)).toMatchObject({ theirs: expect.any(String) as string });
+  }, 30_000);
+
+  it('reads the key backup some minutes later, and adds only the keys it lost', async () => {
+    const server = new FakeKeyServer();
+    const [bob] = await firstDevice(server, 'u_bob');
+    const [alice] = await firstDevice(server, 'u_alice');
+    for (const r of ['r1', 'r2', 'r3']) server.join(r, 'u_alice', 'u_bob');
+    const say = async (r: string) => { await alice.encrypt(r, { type: 'text', body: r }); await bob.receive(); await bob.resumeWork(); };
+    await say('r1');
+    await say('r2');
+    const backup = server.backup();
+    await say('r3');
+    expect(server.backups.get('u_bob')?.size).toBe(3);
+    server.restoreFrom({ ...backup, devices: server.backup().devices });
+
+    const api = server.as('u_bob');
+    const reads = vi.fn();
+    const added: string[] = [];
+    const again = await open(server, 'u_bob', 'u_bob', { ...api,
+      getBackup: (...a) => { reads(); return api.getBackup(...a); },
+      putBackup: (v, g, sessions, s) => { added.push(...sessions.map((e) => e.room_id)); return api.putBackup(v, g, sessions, s); } });
+    vi.mocked(Math.random).mockReturnValue(0.5);
+    const start = Date.now();
+    await again.identityStatus();
+    await again.resumeWork();
+    expect(reads).not.toHaveBeenCalled();
+    expect(added).toEqual([]);
+    vi.spyOn(Date, 'now').mockReturnValue(start + 151_000);
+    await again.resumeWork();
+    expect(reads).toHaveBeenCalled();
+    expect(added).toEqual(['r3']);
+    expect(server.backups.get('u_bob')?.size).toBe(3);
+  }, 20_000);
+
+  it('keeps a device off that was taken off by the first list after a restore', async () => {
+    const server = new FakeKeyServer();
+    const [bob, rk] = await firstDevice(server, 'u_bob');
+    const laptop = await verified(server, 'u_bob', 'bob_laptop', rk);
+    await bob.identityStatus();
+    const backup = server.backup();
+    server.restoreFrom(backup);
+    await bob.delistDevices([laptop.deviceId]);
+    expect(listed(server)).toEqual(ids(bob));
+    // Lost again, and a device that saw nothing of it signs the list first.
+    server.restoreFrom(backup, 50_000);
+    const desk = await verified(server, 'u_bob', 'bob_desk', rk);
+    expect(listed(server)).toEqual(ids(bob, laptop, desk));
+    await bob.identityStatus();
+    expect(listed(server)).toEqual(ids(bob, desk));
+  }, 20_000);
 
   it('sets its identity aside when the user made another one meanwhile', async () => {
     const server = new FakeKeyServer();
@@ -281,5 +428,33 @@ describe('after the server was restored from a backup', () => {
     await vouch();
     await bob.encrypt('r1', { type: 'text', body: 'x' });
     expect(mail()).toBe(2);
+
+    // The same backup once more, where the number goes less far: the list still lies above the last.
+    const seen = server.botLists.get('bot_helper')!.epoch;
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 25 * 3_600_000);
+    server.restoreFrom(backup, 1000);
+    await bob.identityStatus();
+    expect(server.botEpochs.get('bot_helper')!.epoch).toBeLessThan(seen);
+    await vouch();
+    expect(server.botLists.get('bot_helper')!.epoch).toBe(seen + 1);
+    await bob.encrypt('r1', { type: 'text', body: 'x' });
+    expect(mail()).toBe(3);
   }, 20_000);
+
+  it('lets an owner check a bot in a new browser after many restores, and signs no absurd number', async () => {
+    const server = new FakeKeyServer();
+    const [alice] = await firstDevice(server, 'u_alice');
+    const bot = await open(server, 'bot_helper');
+    server.botOwners.set('bot_helper', 'u_alice');
+    const vouchAt = async (epoch: number) => {
+      server.botLists.clear();
+      server.botEpochs.set('bot_helper', { owner_id: 'u_alice', version: 1, epoch });
+      const v = await alice.botDevices('bot_helper');
+      await alice.vouchForBot('bot_helper', v.epoch, { add: v.uploaded.find((u) => u.device_id === bot.deviceId)! });
+      return server.botLists.get('bot_helper')!.epoch;
+    };
+    await expect(vouchAt(BOT_COUNT_MAX + 1)).rejects.toThrow('impossible number');
+    expect(server.botLists.size).toBe(0);
+    expect(await vouchAt(40 * 100_000)).toBe(4_000_001);
+  });
 });

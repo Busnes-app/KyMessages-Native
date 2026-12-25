@@ -229,12 +229,7 @@ func (s *Server) handleE2EEGetMaster(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	restore, err := s.store.E2EE().LastRestore(r.Context())
-	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, "Failed to load the encryption identity")
-		return
-	}
-	m, err := s.store.E2EE().GetMasterKey(r.Context(), user.ID)
+	m, restore, err := s.store.E2EE().GetOwnMasterKey(r.Context(), user.ID)
 	if errors.Is(err, store.ErrNotFound) || (err == nil && m.TenantID != tenantID) {
 		s.writeJSON(w, http.StatusOK, map[string]any{"tenant_id": tenantID, "restore": restore, "master": nil})
 		return
