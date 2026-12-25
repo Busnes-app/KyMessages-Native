@@ -34,6 +34,8 @@ type versionBucket struct {
 	name string
 	seq  int
 	keys map[string][]bucketVersion // oldest first
+	// onPass is called as each pass over the bucket begins.
+	onPass func()
 }
 
 func (b *versionBucket) add(key string, body []byte) string {
@@ -50,6 +52,9 @@ func (b *versionBucket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	versions := b.keys[key]
 	switch {
 	case r.Method == http.MethodGet && key == "" && q.Has("versions"):
+		if b.onPass != nil && q.Get("key-marker") == "" {
+			b.onPass()
+		}
 		type entry struct {
 			XMLName   xml.Name
 			Key       string
@@ -107,6 +112,7 @@ func (b *versionBucket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func TestAdoptAttachments(t *testing.T) {
 	ctx := context.Background()
 	const orgA, orgB = "0a000000-0000-4000-8000-000000000001", "0b000000-0000-4000-8000-000000000001"
+	const orgGone, orgPurged = "0c000000-0000-4000-8000-000000000001", "0d000000-0000-4000-8000-000000000001"
 	const seal = blobs.SealedOverhead
 	dbCfg := testdb.Config(t)
 	st, err := store.Open(ctx, dbCfg)
@@ -120,7 +126,7 @@ func TestAdoptAttachments(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	cells := map[string]string{orgA: "us-east-2", orgB: "us-east-3"}
+	cells := map[string]string{orgA: "us-east-2", orgB: "us-east-3", orgGone: "us-east-2", orgPurged: "us-east-2"}
 	for org, cell := range cells {
 		_, err := st.Chat().EnsureTenant(ctx, org)
 		must(err)
@@ -155,6 +161,20 @@ func TestAdoptAttachments(t *testing.T) {
 		_, err := st.Chat().DeleteMessage(ctx, org, "r"+org[:2], "msg_"+key, "u"+org[:2], false)
 		must(err)
 	}
+	where := &config.ObjectStoreConfig{S3: s3.Config{Bucket: "bucket"}, Prefix: "kymessages"}
+	adopt := func(files *blobs.S3Store, verify, confirm bool, hide int) (string, error) {
+		var out bytes.Buffer
+		err := adoptAttachments(ctx, st, files, where, &out, verify, confirm, hide)
+		return strings.Join(strings.Fields(out.String()), " "), err
+	}
+	unproven, unprovenFiles := open("unproven", 1) // no file shows that this is the right bucket
+	unproven.add(path(orgA, "file_unknown"), bytes.Repeat([]byte{1}, seal+5))
+	if _, err := adopt(unprovenFiles, false, true, 1); err == nil || !strings.Contains(err.Error(), "at least one file the database knows") {
+		t.Fatalf("no known file: %v", err)
+	}
+	if n := len(unproven.keys[path(orgA, "file_unknown")]); n != 1 {
+		t.Fatal("no known file: a file was hidden")
+	}
 	for _, key := range []string{"file_one", "file_two", "file_deleted", "file_missing"} {
 		upload(orgA, key)
 	}
@@ -162,6 +182,20 @@ func TestAdoptAttachments(t *testing.T) {
 	upload(orgB, "file_deleted_gone")
 	remove(orgA, "file_deleted")
 	remove(orgB, "file_deleted_gone")
+	// Two deleted organizations: one still has its rows, the purge of the other is over.
+	for _, key := range []string{"file_org", "file_org_resized", "file_org_removed", "file_org_missing"} {
+		upload(orgGone, key)
+	}
+	remove(orgGone, "file_org_removed")
+	upload(orgPurged, "file_purged")
+	for _, org := range []string{orgGone, orgPurged} {
+		_, err := st.Chat().ApplyTenantLifecycle(ctx, org, store.TenantStatusDeleted, 2)
+		must(err)
+	}
+	must(st.Chat().CompleteTenantRevocation(ctx, orgPurged, true))
+	must(st.Chat().DeleteAttachmentRows(ctx, orgPurged, []store.BlobRef{{ID: "file_purged"}}))
+	must(st.Chat().PurgeTenantRows(ctx, orgPurged))
+	must(st.Chat().MarkTenantPurged(ctx, orgPurged))
 
 	// The copy: every file under a new version, one not there, a deleted one visible again.
 	fresh, files := open("new", 1)
@@ -172,6 +206,8 @@ func TestAdoptAttachments(t *testing.T) {
 			fresh.add(key, versions[0].body)
 		}
 	}
+	resized := path(orgGone, "file_org_resized")
+	fresh.keys[resized][0].body = bytes.Repeat([]byte{1}, seal+1)
 	fresh.add(path(orgA, "file_after_backup"), bytes.Repeat([]byte{1}, seal+5))
 	fresh.add(path(orgA, "file_two_"), nil) // only a marker: nothing there
 	fresh.add("kymessages/cells/us-east-9/orgs/"+orgB+"/att/file_other", bytes.Repeat([]byte{1}, seal+5))
@@ -182,13 +218,8 @@ func TestAdoptAttachments(t *testing.T) {
 		must(err)
 		return a.VersionID
 	}
-	adopt := func(files *blobs.S3Store, verify, confirm bool, hide int) (string, error) {
-		var out bytes.Buffer
-		err := adoptAttachments(ctx, st, files, &out, verify, confirm, hide)
-		return strings.Join(strings.Fields(out.String()), " "), err
-	}
 	count := func(renumbered, deleted, without int) string {
-		return fmt.Sprintf("Organizations: 2 Files found: 3 Version numbers to record: %d Files of deleted messages, to hide: %d Files missing in the bucket: 1 Files there but hidden: 0 Files of another size than recorded: 0 Files that could not be read or differ: 0 Files the database does not know: %d Objects that are no attachment's: 2", renumbered, deleted, without)
+		return fmt.Sprintf("Bucket: bucket Prefix: kymessages Organizations: 4 Files found: 3 Version numbers to record: %d Deleted before, to hide: %d Files missing in the bucket: 1 Files there but hidden: 0 Files of another size than recorded: 0 Files that could not be read or differ: 0 Files the database does not know: %d Objects that are no attachment's: 2", renumbered, deleted, without)
 	}
 	want := func(when, got string, err error, text, reason string) {
 		t.Helper()
@@ -198,9 +229,9 @@ func TestAdoptAttachments(t *testing.T) {
 	}
 
 	got, err := adopt(files, true, false, -1)
-	want("only compared", got, err, count(4, 1, 1)+" Nothing changed", "1 files are not there as recorded")
+	want("only compared", got, err, count(7, 5, 1)+" Nothing changed", "1 files are not there as recorded")
 	got, err = adopt(files, false, true, 2)
-	want("another number of unknown files", got, err, count(4, 1, 1), "nothing changed: -hide-without-row 2")
+	want("another number of unknown files", got, err, count(7, 5, 1), "nothing changed: -hide-without-row 2")
 	wrongKeyBucket, wrongKeyFiles := open("other-key", 2)
 	wrongKeyBucket.keys = fresh.keys
 	if _, err = adopt(wrongKeyFiles, false, true, -1); err == nil || !strings.Contains(err.Error(), "KY_ATTACHMENTS_S3_SEAL_KEY_FILE") {
@@ -228,7 +259,7 @@ func TestAdoptAttachments(t *testing.T) {
 	}
 
 	got, err = adopt(files, false, true, -1)
-	want("recorded", got, err, count(4, 1, 1)+" Recorded.", "1 files are not there as recorded")
+	want("recorded", got, err, count(7, 5, 1)+" Recorded.", "1 files are not there as recorded")
 	for _, f := range []struct{ org, key string }{{orgA, "file_one"}, {orgA, "file_two"}, {orgB, "file_other"}} {
 		if s, err := files.VersionState(ctx, f.org, f.key, at(f.org, f.key)); err != nil || !s.RecordedCurrent {
 			t.Errorf("%s of %s: %+v %v", f.key, f.org, s, err)
@@ -248,11 +279,33 @@ func TestAdoptAttachments(t *testing.T) {
 		t.Error("a file without a row was hidden without -hide-without-row")
 	}
 
+	for key, want := range map[string]int{path(orgGone, "file_org"): 2, resized: 2, path(orgGone, "file_org_removed"): 2, path(orgPurged, "file_purged"): 2, path(orgA, "file_one"): 2} {
+		if v := fresh.keys[key]; len(v) != want || (v[len(v)-1].body == nil) != (key != path(orgA, "file_one")) {
+			t.Errorf("%s: %d versions, want the files of a deleted organization hidden and the others as they were", key, len(v))
+		}
+	}
+	for _, key := range []string{"file_org", "file_org_resized"} {
+		if v := at(orgGone, key); v != fresh.keys[path(orgGone, key)][0].id {
+			t.Errorf("%s of the deleted organization has version %s", key, v)
+		}
+	}
+
+	passes := 0
+	late := path(orgA, "file_late")
+	fresh.onPass = func() { // a file that comes after the number was compared
+		if passes++; passes == 2 {
+			fresh.add(late, bytes.Repeat([]byte{1}, seal+5))
+		}
+	}
 	got, err = adopt(files, true, true, 1) // again, now with the files the database does not know
 	want("again", got, err, count(0, 0, 1)+" Recorded.", "1 files are not there")
+	if n := len(fresh.keys[late]); n != 1 {
+		t.Error("a file that came after the first pass was hidden")
+	}
+	delete(fresh.keys, late)
 	got, err = adopt(files, true, false, -1)
 	want("afterwards", got, err, count(0, 0, 0), "1 files are not there")
-	if rec, err := st.Audit().LatestAuditRecord(ctx, "restore.attachments_adopted"); err != nil || !strings.Contains(rec.Details, "without_row_hidden=true") {
+	if rec, err := st.Audit().LatestAuditRecord(ctx, "restore.attachments_adopted"); err != nil || !strings.HasSuffix(rec.Details, "without_row=2 without_row_hidden=1") {
 		t.Errorf("audit: %+v %v", rec, err)
 	}
 }

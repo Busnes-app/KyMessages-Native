@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"slices"
+	"syscall"
 
 	"github.com/Busnes-app/ky_server_base/internal/api"
 	"github.com/Busnes-app/ky_server_base/internal/blobs"
@@ -26,16 +28,19 @@ the first replica starts. A copied object has a new version number; this records
                      database this one replaces
   -verify            read every file and compare it with its recorded checksum, instead of one per
                      organization
-  -confirm           record the numbers, and hide the files of messages deleted before (without it,
-                     only compare)
+  -confirm           record the numbers, and hide the files of messages and organizations deleted
+                     before (without it, only compare)
   -hide-without-row  also hide the files the database does not know, such as those sent after the
-                     backup. Give the number this command showed: it refuses any other
+                     backup. Give the number this command showed: it refuses any other, and refuses
+                     when it found none of the files the database knows
 `
 
 // adoption is what one pass over the bucket found.
 type adoption struct {
-	orgs, found, renumbered, missing, hidden, wrongSize, unreadable, deleted, withoutRow, elsewhere int
-	readErr                                                                                         error // of the first unreadable file
+	orgs, found, renumbered, missing, hidden, wrongSize, unreadable, deleted, withoutRow, withoutRowHidden, elsewhere int
+
+	unknown map[string][]string // the files without a row by org, sorted
+	readErr error               // of the first unreadable file
 }
 
 // runAdoptAttachments is the multi-mode restore step after the attachments moved to another bucket.
@@ -56,7 +61,8 @@ func runAdoptAttachments(args []string, out io.Writer) error {
 	if !cfg.Tenancy.IsMultiTenant() || cfg.Attachments.ObjectStore == nil {
 		return errors.New("adopt-attachments is for multi mode with object storage: other installs use restore-attachments")
 	}
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM) // the scratch directory goes even then
+	defer stop()
 	st, err := store.Open(ctx, cfg.Database)
 	if err != nil {
 		return fmt.Errorf("DB error: %w", err)
@@ -71,18 +77,19 @@ func runAdoptAttachments(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	return adoptAttachments(ctx, st, files, out, *verify, *confirm, *hide)
+	return adoptAttachments(ctx, st, files, cfg.Attachments.ObjectStore, out, *verify, *confirm, *hide)
 }
 
-func adoptAttachments(ctx context.Context, st store.Store, files *blobs.S3Store, out io.Writer, verify, confirm bool, hide int) error {
-	a, err := adoptPass(ctx, st, files, verify, false, false)
+func adoptAttachments(ctx context.Context, st store.Store, files *blobs.S3Store, at *config.ObjectStoreConfig, out io.Writer, verify, confirm bool, hide int) error {
+	fmt.Fprintf(out, "Bucket: %s\nPrefix: %s\n\n", at.S3.Bucket, at.Prefix)
+	a, err := adoptPass(ctx, st, files, verify, false, nil)
 	if err != nil {
 		return err
 	}
 	fmt.Fprintf(out, `Organizations:                              %d
 Files found:                                %d
 Version numbers to record:                  %d
-Files of deleted messages, to hide:         %d
+Deleted before, to hide:                    %d
 Files missing in the bucket:                %d
 Files there but hidden:                     %d
 Files of another size than recorded:        %d
@@ -96,15 +103,22 @@ Objects that are no attachment's:           %d
 	if a.found == 0 && a.missing+a.hidden+a.wrongSize > 0 {
 		return errors.New("nothing changed: the bucket has none of the files the database knows. Check KY_ATTACHMENTS_S3_BUCKET and KY_ATTACHMENTS_S3_PREFIX")
 	}
+	if hide >= 0 && a.found == 0 {
+		return errors.New("nothing changed: -hide-without-row needs at least one file the database knows, to show that this is the right bucket and seal key")
+	}
 	if hide >= 0 && hide != a.withoutRow {
 		return fmt.Errorf("nothing changed: -hide-without-row %d, but the database does not know %d files", hide, a.withoutRow)
 	}
 	if confirm {
-		if _, err := adoptPass(ctx, st, files, false, true, hide > 0); err != nil {
+		var unknown map[string][]string
+		if hide > 0 {
+			unknown = a.unknown // no others: a file may have come since
+		}
+		if a, err = adoptPass(ctx, st, files, false, true, unknown); err != nil {
 			return fmt.Errorf("not finished, run it again: %w", err)
 		}
 		if err := st.Audit().LogAudit(ctx, &store.AuditRecord{Action: "restore.attachments_adopted", Resource: "attachments",
-			Details: fmt.Sprintf("renumbered=%d deleted_hidden=%d missing=%d hidden=%d wrong_size=%d without_row=%d without_row_hidden=%t", a.renumbered, a.deleted, a.missing, a.hidden, a.wrongSize, a.withoutRow, hide > 0)}); err != nil {
+			Details: fmt.Sprintf("renumbered=%d deleted_hidden=%d missing=%d hidden=%d wrong_size=%d without_row=%d without_row_hidden=%d", a.renumbered, a.deleted, a.missing, a.hidden, a.wrongSize, a.withoutRow, a.withoutRowHidden)}); err != nil {
 			return err
 		}
 		fmt.Fprintln(out, "Recorded.")
@@ -118,9 +132,9 @@ Objects that are no attachment's:           %d
 }
 
 // adoptPass goes through every org's files once. With apply it records the versions and hides what
-// belongs to deleted messages; hideUnknown also hides the files without a row.
-func adoptPass(ctx context.Context, st store.Store, files *blobs.S3Store, verify, apply, hideUnknown bool) (adoption, error) {
-	var a adoption
+// was deleted before, and of the files without a row those in hide, by org.
+func adoptPass(ctx context.Context, st store.Store, files *blobs.S3Store, verify, apply bool, hide map[string][]string) (adoption, error) {
+	a := adoption{unknown: map[string][]string{}}
 	rest, err := st.Chat().FileOrgs(ctx)
 	if err != nil {
 		return a, err
@@ -138,10 +152,16 @@ func adoptPass(ctx context.Context, st store.Store, files *blobs.S3Store, verify
 		a.wrongSize += got.WrongSize
 		a.deleted += len(got.Deleted)
 		a.withoutRow += len(got.WithoutRow)
+		if len(got.WithoutRow) > 0 {
+			a.unknown[tenantID] = got.WithoutRow
+		}
 		if apply {
 			gone := got.Deleted
-			if hideUnknown {
-				gone = append(gone, got.WithoutRow...)
+			for _, key := range got.WithoutRow {
+				if _, seen := slices.BinarySearch(hide[tenantID], key); seen {
+					gone = append(gone, key)
+					a.withoutRowHidden++
+				}
 			}
 			for _, key := range gone {
 				if err := files.Hide(ctx, tenantID, key); err != nil {

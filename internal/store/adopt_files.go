@@ -20,7 +20,8 @@ type AdoptedFiles struct {
 	Missing    int              // live attachments without a file
 	Hidden     int              // live attachments whose file is there, but only behind a delete marker
 	WrongSize  int              // live attachments whose file has another size; left as they are
-	// Deleted are files of attachments deleted before: visible again, so they have to be hidden.
+	// Deleted are visible files of attachments deleted before, and every visible file of a deleted
+	// org, purged or not: they have to be hidden.
 	Deleted []string
 	// WithoutRow are visible files no row knows, live, deleted or queued for deletion.
 	WithoutRow []string
@@ -57,6 +58,19 @@ func (c *chatStore) AdoptFiles(ctx context.Context, tenantID string, files map[s
 	type change struct{ row, from, to string } // row: the attachment ID or the retained blob key
 	var live, retained []change
 
+	// A deleted org keeps nothing visible. Its purge may be over, and would not come back for a file.
+	var gone bool
+	if err := c.store.db.QueryRowContext(ctx, c.store.rebind(`SELECT EXISTS (SELECT 1 FROM tenants WHERE id = ? AND status = 'deleted')`), tenantID).Scan(&gone); err != nil {
+		return out, err
+	}
+	if gone {
+		protected, err := c.isProtectedTenant(ctx, c.store.db, tenantID)
+		if err != nil {
+			return out, err
+		}
+		gone = !protected
+	}
+
 	rows, err := c.store.db.QueryContext(ctx, c.store.rebind(`SELECT id, blob_key, version_id, size_bytes, sha256_hex FROM attachments WHERE tenant_id = ? ORDER BY id`), tenantID)
 	if err != nil {
 		return out, err
@@ -71,6 +85,10 @@ func (c *chatStore) AdoptFiles(ctx context.Context, tenantID string, files map[s
 		known[f.BlobKey] = true
 		file, there := files[f.BlobKey]
 		switch {
+		case gone:
+			if file.VersionID != "" && file.VersionID != version {
+				live = append(live, change{id, version, file.VersionID})
+			}
 		case !there:
 			out.Missing++
 		case file.VersionID == "":
@@ -113,12 +131,13 @@ func (c *chatStore) AdoptFiles(ctx context.Context, tenantID string, files map[s
 			continue
 		}
 		known[key] = true
-		out.Deleted = append(out.Deleted, key)
+		if !gone {
+			out.Deleted = append(out.Deleted, key)
+		}
 		if !slices.Contains(versions, file.VersionID) {
 			retained = append(retained, change{key, versions[0], file.VersionID})
 		}
 	}
-	slices.Sort(out.Deleted)
 
 	queued, err := c.fileColumn(ctx, `SELECT blob_key FROM pending_blob_deletes WHERE tenant_id = ?`, tenantID)
 	if err != nil {
@@ -128,10 +147,15 @@ func (c *chatStore) AdoptFiles(ctx context.Context, tenantID string, files map[s
 		known[key] = true
 	}
 	for key, file := range files {
-		if !known[key] && file.VersionID != "" {
+		switch {
+		case file.VersionID == "":
+		case gone:
+			out.Deleted = append(out.Deleted, key)
+		case !known[key]:
 			out.WithoutRow = append(out.WithoutRow, key)
 		}
 	}
+	slices.Sort(out.Deleted)
 	slices.Sort(out.WithoutRow)
 	out.Renumbered = len(live) + len(retained)
 	if !apply || out.Renumbered == 0 {
