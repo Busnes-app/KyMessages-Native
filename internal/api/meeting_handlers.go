@@ -1152,7 +1152,7 @@ func (s *Server) handleGuestCallJoin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if noSFU(err) {
-		s.writeNoSFU(w, "External guest calls require LiveKit SFU when Guest Force SFU policy is enabled")
+		s.writeNoSFU(w, "Guests can't join this call right now. Please ask the person who invited you.")
 		return
 	}
 	if err != nil {
