@@ -25,7 +25,7 @@ import { errorMessage, secureFetch } from './api';
 import { browserPushEndpoint, closeShownNotifications, forgetNotifications } from './chat/push';
 import { announceSignOut, closeSearchIndex, forgetOtherSearchIndexes, forgetSearchIndex, onSignOutElsewhere, type SessionOver } from './chat/searchIndex';
 import { abandonDevice, closeDevice, forgetCryptoStore, forgetOtherCryptoStores, retireDevice } from './chat/e2ee';
-import { allDone, dataMark, endData, mustDelete, ownMark, setTimeLimit, startData, type Mark, type SignedIn } from './localData';
+import { allDone, dataMark, endData, mustDelete, ownMark, setTimeLimit, signInOf, startData, type Mark, type SignedIn } from './localData';
 import { parseSessionKeyring, parseSettings, parseSignIn, parseUser, type SessionUser, type SiteSettings } from './dto';
 import { closeKeyring, forgetKey, initKeyring } from './chat/keyring';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -44,19 +44,26 @@ const NOT_DELETED = `This browser could not delete all of its local message data
 
 /** The one clean-up behind every way out: the search index (readable history), the device's keys
  * (`device`), the cached keyring key and what belongs to notifications. `say` is what the other tabs
- * are told; nothing when one of them told this one. */
-const cleanUp = (device: () => Promise<void>, say?: SessionOver) => {
-  if (say) announceSignOut(say);
+ * are told about the sign-in of `seen`; nothing when one of them told this one. */
+const cleanUp = (device: () => Promise<void>, say?: SessionOver, seen?: Mark) => {
+  if (say) announceSignOut(say, signInOf(seen ?? null) ?? signInOf(ownMark()));
   return allDone([forgetKey(), forgetSearchIndex(), device(), forgetNotifications()]);
 };
 
-/** Before anything of the person who signed in opens: nothing that others left here stays. False when
- * a deletion that was due failed: then nothing may open. */
-async function enter({ id }: SessionUser, signedIn: SignedIn): Promise<boolean> {
-  if (id === undefined) return true;
-  return startData(signedIn, () => cleanUp(forgetCryptoStore), () => allDone([
-    forgetOtherSearchIndexes(id).then((some) => (some ? forgetNotifications() : undefined)), forgetOtherCryptoStores(id),
-  ])).then(() => true, () => false);
+/** Before anything of the person who signed in opens: nothing that others left here stays. 'blocked'
+ * when that failed: then nothing may open. 'stale' when somebody has signed in here since. */
+async function enter({ id }: SessionUser, signedIn: SignedIn): Promise<'open' | 'blocked' | 'stale'> {
+  if (id === undefined) return 'open';
+  try {
+    const current = await startData(id, signedIn, () => cleanUp(forgetCryptoStore), async (another) => {
+      const left = await Promise.allSettled([forgetOtherSearchIndexes(id), forgetOtherCryptoStores(id)]);
+      if (another || left.some((l) => l.status === 'rejected' || l.value)) await forgetNotifications();
+      await allDone(left.map((l) => (l.status === 'rejected' ? Promise.reject(l.reason as Error) : undefined)));
+    });
+    return current ? 'open' : 'stale';
+  } catch {
+    return 'blocked';
+  }
 }
 
 interface Leaving {
@@ -111,10 +118,11 @@ export const App: React.FC = () => {
     const close = () => { closeDevice(); return closeSearchIndex(); };
     if (!device) await close();
     try {
-      const same = await endData(seen, device !== undefined, () => (device ? cleanUp(device, say) : forgetKey()));
+      const same = await endData(seen, device !== undefined, () => (device ? cleanUp(device, say, seen) : forgetKey()));
       if (!same) await close();
       setNotice(message);
     } catch {
+      await close();
       setNotice(`${message} ${NOT_DELETED}`.trim());
     }
   }, []);
@@ -232,7 +240,7 @@ export const App: React.FC = () => {
           const deletes = await mustDelete(me.body.reason, meResp);
           try {
             const same = await endData(mark, deletes, async () => {
-              if (deletes) await cleanUp(abandonDevice, 'ended');
+              if (deletes) await cleanUp(abandonDevice, 'ended', mark);
               else if (keyring) await forgetKey();
             });
             if (!same) {
@@ -260,7 +268,13 @@ export const App: React.FC = () => {
         if (me.authenticated) {
           const u = parseUser(me.body.user);
           // First, so what another tab still hears about an earlier sign-in never takes this one's key.
-          if (!(await enter(u, { ...parseSignIn(me.body), res: meResp }))) {
+          const entered = await enter(u, { ...parseSignIn(me.body), res: meResp, seen: mark });
+          if (entered === 'stale') {
+            again = true;
+            askAgain(0);
+            return;
+          }
+          if (entered === 'blocked') {
             setBlocked(true);
             return;
           }
@@ -404,8 +418,12 @@ export const App: React.FC = () => {
         onSuccess={(u, signedIn) => {
           setNotice('');
           setError('');
-          void enter(u, signedIn).then((open) => {
-            if (!open) {
+          void enter(u, signedIn).then((entered) => {
+            if (entered === 'stale') {
+              window.location.reload(); // it asks who is signed in now
+              return;
+            }
+            if (entered === 'blocked') {
               setBlocked(true);
               return;
             }
@@ -421,7 +439,7 @@ export const App: React.FC = () => {
   if (user.must_change_password) {
     return <>{errorAlert}<ChangePassword onLogout={handleLogout} onComplete={() => {
       // The server ended every session of the account, as after any other sign-out.
-      void leave('Password changed. Sign in with your new password.', { device: abandonDevice, seen: dataMark(), say: 'ended' });
+      void leave('Password changed. Sign in with your new password.', { device: abandonDevice, say: 'ended' });
     }} /></>;
   }
 
@@ -471,7 +489,7 @@ export const App: React.FC = () => {
             onLogout={handleLogout}
             onActiveCallChange={setActiveCallSummary}
             onUnavailableChange={setUnavailable}
-            onAuthRevoked={(keep) => void leave(ENDED, keep ? {} : { device: abandonDevice, say: 'ended' })}
+            onAuthRevoked={(keep, seen) => void leave(ENDED, keep ? { seen } : { device: abandonDevice, seen, say: 'ended' })}
           />
         </ErrorBoundary>
       </div>

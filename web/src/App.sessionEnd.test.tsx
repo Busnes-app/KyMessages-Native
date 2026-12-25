@@ -62,6 +62,7 @@ beforeEach(async () => {
     const url = String(input);
     if (url === '/api/auth/me') return me();
     if (url === '/api/auth/login') return signedIn();
+    if (url === '/api/auth/data-deleted') return new Response(null, { status: 204 });
     if (url === '/api/settings') return json(settings);
     if (url === '/api/v1/bootstrap') return json({ user: person('u_alice'), tenant: { id: 'default', slug: 'default', display_name: 'KyMessages', plan: 'self_hosted' }, rooms: [] });
     if (url === '/api/v1/users') return json({ users: [] });
@@ -158,7 +159,7 @@ it.each([['a page load', false], ['the sign-in form', true]])('opens nothing bef
   render(<App />);
   await waitFor(() => expect(asked()).toContain('/api/v1/bootstrap'));
   expect(await stores()).toEqual([]);
-  expect(localStorage.getItem(MARK)).toBe(`${NOW}.s1`);
+  expect(localStorage.getItem(MARK)).toBe(`${NOW}.s1.u_alice`);
 });
 
 // The way in from the suite's overview replaces the ended cookie before this page can ask about it.
@@ -170,13 +171,16 @@ it.each([['a page load', false], ['the sign-in form', true]])('deletes before it
   me = () => (form ? json({ authenticated: false }) : signedIn(said));
   const served = vi.mocked(fetch).getMockImplementation()!;
   vi.mocked(fetch).mockImplementation(async (input, init) => {
-    if (String(input) === '/api/auth/login') return signedIn(said);
+    if (String(input) === '/api/auth/login') {
+      me = () => signedIn(said);
+      return signedIn(said);
+    }
     if (String(input) === '/api/v1/bootstrap') left ??= [await stores(), await keyringKey.has(), localStorage.getItem(MARK)];
     return served(input, init);
   });
   render(<App />);
   if (form) await signInByForm();
-  await waitFor(() => expect(left).toEqual([[], false, `${NOW}.s1`]));
+  await waitFor(() => expect(left).toEqual([[], false, `${NOW}.s1.u_alice`]));
   cleanup();
   await leaveData('u_alice');
   me = () => signedIn(said);
@@ -222,7 +226,7 @@ it.each([['a page load', false], ['the sign-in form', true]])('deletes what anot
   await waitFor(() => expect(vi.mocked(fetch).mock.calls.map(([u]) => String(u))).toContain('/api/v1/bootstrap'));
   expect(await stores()).toEqual(STORES);
   expect(sawOthers).toBe(false);
-  expect(markAtStart).toBe(`${NOW}.s1`);
+  expect(markAtStart).toBe(`${NOW}.s1.u_alice`);
   expect(retiring()).toEqual(['u_bob']); // its device leaves the server at Bob's next sign-in here
 });
 
@@ -280,7 +284,24 @@ it('deletes the local data after a password change, as after any other sign-out'
   expect(localStorage.getItem(MARK)).toBe('delete');
 });
 
-// Every way out that deletes also takes what belongs to notifications, and tells the other tabs.
+// Every way out that deletes also takes what belongs to notifications, and tells the other tabs. So does
+// a sign-in where another person was before, whatever is left of them, and it waits for no push service.
+it.each([['another person', 'u_bob', 1], ['the same one', 'u_alice', 0]])('cleans up the notifications of whoever was here before: %s', async (_, before, times) => {
+  const forget = vi.fn(async () => true);
+  Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: Object.assign(new EventTarget(), { getRegistration: () => new Promise(() => undefined) }) });
+  vi.stubGlobal('caches', { delete: forget });
+  localStorage.setItem(MARK, `${NOW - 1000}.s0.${before}`);
+  me = () => signedIn();
+  try {
+    render(<App />);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1), { timeout: 5000 });
+    expect(forget).toHaveBeenCalledTimes(times);
+  } finally {
+    cleanup();
+    Reflect.deleteProperty(navigator, 'serviceWorker');
+  }
+});
+
 it.each<[string, boolean]>([['revoked', true], ['ended at a page load', true], ['ran out', false]])('cleans up notifications too: %s', async (how, all) => {
   const unsubscribe = vi.fn(async () => true);
   const close = vi.fn();
@@ -296,6 +317,7 @@ it.each<[string, boolean]>([['revoked', true], ['ended at a page load', true], [
   const other = new BroadcastChannel('kymessages-session');
   other.onmessage = (ev) => heard.push(ev.data);
   try {
+    if (how === 'ended at a page load') localStorage.setItem(MARK, `${NOW - 1000}.s1.u_alice`);
     me = () => (how === 'ended at a page load' ? json({ authenticated: false, reason: 'ended' }) : signedIn());
     render(<App />);
     if (how !== 'ended at a page load') {
@@ -312,7 +334,8 @@ it.each<[string, boolean]>([['revoked', true], ['ended at a page load', true], [
     expect(await screen.findByLabelText('Username')).toBeTruthy();
     await waitFor(() => expect(close).toHaveBeenCalled());
     await waitFor(() => expect([unsubscribe.mock.calls.length, forget.mock.calls]).toEqual(all ? [1, [['kym-prefs']]] : [0, []]));
-    await waitFor(() => expect(heard).toEqual(all ? ['ended'] : []));
+    // The bare word is for tabs of an older version.
+    await waitFor(() => expect(heard).toEqual(all ? [{ how: 'ended', signIn: 's1' }, 'ended'] : []));
   } finally {
     other.close();
     cleanup();
@@ -320,15 +343,99 @@ it.each<[string, boolean]>([['revoked', true], ['ended at a page load', true], [
   }
 });
 
-it('leaves when another tab says that the session ended', async () => {
+// The word can come late: after somebody signed in here again, it is about the sign-in before.
+it('leaves when another tab says that this session ended, and not for an earlier one', async () => {
   me = () => signedIn();
   render(<App />);
   await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
   const other = new BroadcastChannel('kymessages-session');
-  other.postMessage('ended');
+  try {
+    for (const late of [{ how: 'ended', signIn: 's0' }, 'ended', 'signed-out', { how: 'ended' }, null]) other.postMessage(late);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.queryByLabelText('Username')).toBeNull();
+    expect(await stores()).toEqual(STORES);
+    other.postMessage({ how: 'ended', signIn: 's1' });
+    expect(await screen.findByText('Your session ended. Sign in again to continue.')).toBeTruthy();
+    await waitFor(async () => expect(await stores()).toEqual([]));
+  } finally { other.close(); }
+});
+
+/** A server that remembers, as the real one, that something ended the session before this sign-in. */
+function rememberingServer() {
+  const s = { prior: true, told: 0 };
+  const served = vi.mocked(fetch).getMockImplementation()!;
+  me = () => signedIn(s.prior ? { prior_ended: true } : {});
+  vi.mocked(fetch).mockImplementation(async (input, init) => {
+    if (String(input) === '/api/auth/data-deleted') { s.prior = false; s.told++; }
+    return served(input, init);
+  });
+  return s;
+}
+
+it('deletes once before a sign-in although this browser can record nothing, however often the page loads', async () => {
+  vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new DOMException('full', 'QuotaExceededError'); });
+  const server = rememberingServer();
+  for (const [load, kept] of [[1, []], [2, STORES], [3, STORES]] as const) {
+    render(<App />);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(load));
+    expect(await stores()).toEqual(kept);
+    cleanup();
+    if (load === 1) await leaveData('u_alice'); // what this sign-in stores from now on
+  }
+  expect(server.told).toBe(1);
+});
+
+it.each([['the encryption store', 'kymessages-crypto-u_bob'], ['the search index', 'kymessages-search-u_bob']])('opens nothing while what another person left cannot be deleted: %s', async (_, stuck) => {
+  await leaveData('u_bob');
+  localStorage.setItem(MARK, `${NOW - 1000}.s0.u_bob`);
+  me = () => signedIn();
+  const real = indexedDB.deleteDatabase.bind(indexedDB);
+  const refused = vi.spyOn(indexedDB, 'deleteDatabase').mockImplementation((name) => { if (name === stuck) throw new Error('refused'); return real(name); });
+  render(<App />);
+  expect((await screen.findByRole('alert')).textContent).toBe(NOT_DELETED);
+  expect(FakeWebSocket.instances).toHaveLength(0);
+  expect(localStorage.getItem(MARK)).toBe(`${NOW - 1000}.s0.u_bob`);
+  cleanup();
+  refused.mockRestore();
+  render(<App />);
+  await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+  expect(await stores()).toEqual(STORES);
+});
+
+it('asks again when somebody signed in in another tab after the server had answered', async () => {
+  let loads = 0;
+  me = () => {
+    if (++loads === 1) {
+      queueMicrotask(() => localStorage.setItem(MARK, `${NOW}.s2.u_alice`));
+      return signedIn();
+    }
+    return signedIn({ sign_in: 's2' });
+  };
+  render(<App />);
+  await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1), { timeout: 3000 });
+  expect(loads).toBe(2);
+  expect(localStorage.getItem(MARK)).toBe(`${NOW}.s2.u_alice`);
+  expect(await stores()).toEqual(STORES);
+});
+
+it('leaves, and touches nothing, when the reconnect finds another person signed in here', async () => {
+  me = () => signedIn();
+  render(<App />);
+  await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+  act(() => FakeWebSocket.instances[0].open());
+  localStorage.setItem(MARK, `${NOW}.s2.u_bob`); // in another tab, which deleted what was here
+  await leaveData('u_bob');
+  await keyringKey.put();
+  const served = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementation(async (input, init) => (String(input) === '/api/v1/bootstrap'
+    ? json({ user: person('u_bob'), tenant: { id: 'default', slug: 'default', display_name: 'KyMessages', plan: 'self_hosted' }, rooms: [] }) : served(input, init)));
+  act(() => FakeWebSocket.instances[0].close(1006));
+  await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2), { timeout: 3000 });
+  act(() => FakeWebSocket.instances[1].open());
   expect(await screen.findByText('Your session ended. Sign in again to continue.')).toBeTruthy();
-  other.close();
-  await waitFor(async () => expect(await stores()).toEqual([]));
+  expect(await stores()).toEqual(expect.arrayContaining(OTHERS));
+  expect(await keyringKey.has()).toBe(true);
+  expect(localStorage.getItem(MARK)).toBe(`${NOW}.s2.u_bob`);
 });
 
 it.each<[string, string | undefined, boolean]>([
@@ -345,7 +452,7 @@ it.each<[string, string | undefined, boolean]>([
   expect(await screen.findByLabelText('Username')).toBeTruthy();
   expect((await screen.findByRole('status')).textContent).toBe('Your session ended. Sign in again to continue.');
   expect(await stores()).toEqual(kept ? STORES : []);
-  expect(localStorage.getItem(MARK)).toBe(kept ? `${NOW}.s1` : 'delete');
+  expect(localStorage.getItem(MARK)).toBe(kept ? `${NOW}.s1.u_alice` : 'delete');
 });
 
 it('deletes the local data when the server says the session was revoked', async () => {

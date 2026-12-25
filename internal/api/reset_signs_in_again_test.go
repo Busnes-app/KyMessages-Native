@@ -293,10 +293,18 @@ func TestTurningOnTwoFactorEndsTheOtherSessionsAtOnce(t *testing.T) {
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 	loginAs(t, srv, st, "root", "admin")
-	signIn := func() *http.Cookie {
-		return sessionFrom(t, postJSON(t, srv, "/api/auth/login", "192.0.2.5:1", map[string]string{"username": "root", "password": "SuperSecretPass123!"}))
+	signIn := func(held *http.Cookie) *http.Cookie {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"root","password":"SuperSecretPass123!"}`))
+		req.Header.Set("Content-Type", "application/json")
+		if held != nil {
+			req.AddCookie(held)
+		}
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		return sessionFrom(t, w)
 	}
-	own, other := signIn(), signIn()
+	own, other := signIn(nil), signIn(nil)
 	phone := func() string {
 		t.Helper()
 		offer := decode[struct {
@@ -322,7 +330,15 @@ func TestTurningOnTwoFactorEndsTheOtherSessionsAtOnce(t *testing.T) {
 			told = told || strings.Contains(string(raw), chat.EventAuthRevoked)
 		}
 	}
-	phoneWS, ownWS, otherWS := dialChat(t, ts, "", online), browser(own), browser(other)
+	phoneWS, otherWS := dialChat(t, ts, "", online), browser(other)
+	// This browser signs in again ("Confirm it's you"): it has one session all along, so its chat only
+	// reconnects, now and when two-factor sign-in is turned on.
+	firstWS := browser(own)
+	own = signIn(own)
+	if told, code := end(firstWS); told || code != websocket.StatusPolicyViolation {
+		t.Errorf("signed in again: auth.revoked %v, close %v, want only the close", told, code)
+	}
+	ownWS := browser(own)
 
 	secret := decode[struct {
 		Secret string `json:"secret"`

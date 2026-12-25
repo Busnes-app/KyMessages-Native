@@ -171,12 +171,18 @@ export async function unsubscribeBrowserPush(): Promise<void> {
   }
 }
 
-/** Everything about notifications that belongs to the person who leaves this browser. Best effort. */
+const FORGET_MS = 3_000;
+
+/** Everything about notifications that belongs to the person who leaves this browser. Best effort: the
+ * service worker and the push service may not answer, and others wait for this. */
 export async function forgetNotifications(): Promise<void> {
-  await Promise.all([
-    closeShownNotifications(),
-    unsubscribeBrowserPush(),
-    typeof caches === 'undefined' ? undefined : caches.delete(PREFS_CACHE).catch(() => false),
+  await Promise.race([
+    Promise.all([
+      closeShownNotifications(),
+      unsubscribeBrowserPush(),
+      typeof caches === 'undefined' ? undefined : caches.delete(PREFS_CACHE).catch(() => false),
+    ]),
+    new Promise((r) => setTimeout(r, FORGET_MS)),
   ]);
 }
 

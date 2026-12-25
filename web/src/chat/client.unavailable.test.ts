@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ChatSocket } from './client';
 import type { WsStatus } from './types';
-import type { SessionState } from '../orgActive';
+import type { SessionAnswer } from '../orgActive';
 
 class FakeSocket {
   static instances: FakeSocket[] = [];
@@ -97,7 +97,7 @@ it.each([
   vi.spyOn(Math, 'random').mockReturnValue(0);
   const statuses: WsStatus[] = [];
   let inactive = false; // the first answer comes from a server that does not know yet
-  const sessionState = vi.fn(async (): Promise<SessionState> => (inactive ? 'org_not_active' : ''));
+  const sessionState = vi.fn(async (): Promise<SessionAnswer> => ({ state: inactive ? 'org_not_active' : '', mark: null }));
   const sock = new ChatSocket({ onStatus: (s) => statuses.push(s), onEvent: () => undefined, onReconnect: () => undefined, sessionState });
   sock.connect();
   FakeSocket.instances[0].open();
@@ -140,19 +140,19 @@ it.each([
 it('drops an answer that comes after the next attempt began or the socket was closed', async () => {
   vi.spyOn(Math, 'random').mockReturnValue(0);
   const statuses: WsStatus[] = [];
-  const answers: ((v: SessionState) => void)[] = [];
+  const answers: ((v: SessionAnswer) => void)[] = [];
   const sock = new ChatSocket({ onStatus: (s) => statuses.push(s), onEvent: () => undefined, onReconnect: () => undefined,
     sessionState: () => new Promise((r) => { answers.push(r); }) });
   sock.connect();
   FakeSocket.instances[0].close(1006);
   await vi.advanceTimersByTimeAsync(500);
   FakeSocket.instances[1].open();
-  answers[0]('org_not_active');
+  answers[0]({ state: 'org_not_active', mark: null });
   await vi.advanceTimersByTimeAsync(0);
   expect(statuses.at(-1)).toBe('live');
   FakeSocket.instances[1].close(1013, 'unavailable');
   sock.close();
-  answers[1]('ended');
+  answers[1]({ state: 'ended', mark: null });
   await vi.advanceTimersByTimeAsync(120_000);
   expect(FakeSocket.instances).toHaveLength(2);
   expect(statuses).not.toContain('org_not_active');
@@ -163,7 +163,7 @@ it('drops an answer that comes after the next attempt began or the socket was cl
 it.each([['ended', true], ['expired', false]] as const)('stops once the session is over: %s', async (state, ended) => {
   const statuses: WsStatus[] = [];
   const onSignedOut = vi.fn();
-  const sock = new ChatSocket({ onStatus: (s) => statuses.push(s), onEvent: () => undefined, onReconnect: () => undefined, sessionState: async () => state, onSignedOut });
+  const sock = new ChatSocket({ onStatus: (s) => statuses.push(s), onEvent: () => undefined, onReconnect: () => undefined, sessionState: async () => ({ state, mark: '1.a' }), onSignedOut });
   sock.connect();
   FakeSocket.instances[0].open();
   FakeSocket.instances[0].close(1008, 'session expired');
@@ -171,7 +171,7 @@ it.each([['ended', true], ['expired', false]] as const)('stops once the session 
   await vi.advanceTimersByTimeAsync(1_000);
   FakeSocket.instances[1].close(1006); // refused with 401
   await vi.advanceTimersByTimeAsync(120_000);
-  expect(onSignedOut.mock.calls).toEqual([[ended]]);
+  expect(onSignedOut.mock.calls).toEqual([[ended, '1.a']]);
   expect(statuses.at(-1)).toBe('revoked');
   expect(FakeSocket.instances).toHaveLength(2);
 });

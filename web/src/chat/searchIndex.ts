@@ -5,7 +5,7 @@
 import { OLDER, revisionKey, versionAfter, type RevisionRecord } from '../crypto/records';
 import { copyVersion, replaces, type CopyVersion } from './state';
 import type { ChatMessage } from './types';
-import { allDone } from '../localData';
+import { allDone, ownMark, signInOf } from '../localData';
 
 const STORE = 'messages';
 const META = 'meta';
@@ -446,23 +446,28 @@ export async function forgetOtherSearchIndexes(userId: string): Promise<boolean>
 }
 
 // A tab that deletes this browser's data tells the others, even one whose WebSocket missed the end:
-// somebody signed out, or something ended the session.
+// somebody signed out, or something ended the session. It names the sign-in that is over: the word can
+// come late, to a tab with a new one. The bare word is for tabs of an older version.
 const CHANNEL = 'kymessages-session';
 export type SessionOver = 'signed-out' | 'ended';
 
-export function announceSignOut(how: SessionOver): void {
+export function announceSignOut(how: SessionOver, signIn: string | undefined): void {
   if (typeof BroadcastChannel === 'undefined') return;
   const ch = new BroadcastChannel(CHANNEL);
+  if (signIn) ch.postMessage({ how, signIn });
   ch.postMessage(how);
   ch.close();
 }
 
-/** Calls onSignOut when another tab says so; returns the unsubscribe function. */
+/** Calls onSignOut when another tab says so of the sign-in this tab runs under; returns the
+ * unsubscribe function. */
 export function onSignOutElsewhere(onSignOut: (how: SessionOver) => void): () => void {
   if (typeof BroadcastChannel === 'undefined') return () => undefined;
   const ch = new BroadcastChannel(CHANNEL);
   ch.onmessage = (ev: MessageEvent) => {
-    if (ev.data === 'signed-out' || ev.data === 'ended') onSignOut(ev.data);
+    const said = ev.data as { how?: unknown; signIn?: unknown } | null;
+    if (typeof said?.signIn !== 'string' || said.signIn !== signInOf(ownMark())) return;
+    if (said.how === 'signed-out' || said.how === 'ended') onSignOut(said.how);
   };
   return () => ch.close();
 }

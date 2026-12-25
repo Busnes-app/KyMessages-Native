@@ -478,6 +478,8 @@ type SessionStore interface {
 	// SessionEndReason is what the browser whose cookie names an ended session is told: SessionEnded,
 	// SessionRanOut, SessionRenewed or "".
 	SessionEndReason(ctx context.Context, tokenHash string) (string, error)
+	// ClearPriorEnded forgets Session.PriorEnded: the browser deleted what it stored before.
+	ClearPriorEnded(ctx context.Context, tokenHash string) error
 	CreateSession(ctx context.Context, s *Session, expectedPasswordHash string) error
 	GetSession(ctx context.Context, tokenHash string) (*Session, error)
 	// TouchSession slides a session's idle expiry forward (never past its hard cap) and records activity.

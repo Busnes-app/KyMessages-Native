@@ -81,6 +81,10 @@ type Session struct {
 	// ended the session this browser held before that sign-in.
 	SignIn     string `json:"-"`
 	PriorEnded bool   `json:"-"`
+	// Before is the token hash of the session cookie a browser signs in with (CreateSession), and
+	// Replaced the same once that session, live and of the same person, gave way to this one.
+	Before   string `json:"-"`
+	Replaced string `json:"-"`
 }
 
 // EffectiveHardExpiry returns the session's non-sliding absolute ceiling: HardExpiresAt

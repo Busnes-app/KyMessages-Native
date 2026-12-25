@@ -25,7 +25,7 @@ import {
 } from 'lucide-react';
 import '../styles/chat.css';
 import type { SessionUser } from '../dto';
-import { adoptSignIn } from '../localData';
+import { adoptSignIn, type Mark } from '../localData';
 import { sessionState, type Unavailable } from '../orgActive';
 import {
   ChatRequestError,
@@ -140,7 +140,7 @@ interface ChatProps {
   onOpenSettings?: () => void;
   onLogout?: () => void;
   /** The session is over; `keep` when it only ran out, so this browser keeps what it stored. */
-  onAuthRevoked?: (keep?: boolean) => void;
+  onAuthRevoked?: (keep?: boolean, seen?: Mark) => void;
   onActiveCallChange?: (summary: ActiveCallSummary | null) => void;
   /** The socket is (or is no longer) closed as unavailable: App hides every signed-in view. */
   onUnavailableChange?: (unavailable: Unavailable) => void;
@@ -299,6 +299,7 @@ export const Chat: React.FC<ChatProps> = ({
   const nearBottomRef = useRef(true);
   const activeRoomIdRef = useRef<string | null>(null);
   const currentUserRef = useRef<ChatCurrentUser | null>(null);
+  const signedInAs = useRef(user?.id);
   const bucketsRef = useRef<Record<string, RoomMessageBucket>>({});
   // Loaded rooms that may have missed messages since the one at `after`; `mark` counts the times.
   const behindRef = useRef<Record<string, { after: number; mark: number }>>({});
@@ -1324,22 +1325,29 @@ export const Chat: React.FC<ChatProps> = ({
     // A suite link (POST /api/suite/chat) opens the app on #dm=<user id>; read it before the
     // room hash replaces it.
     const dmTarget = window.location.hash.match(/^#dm=([A-Za-z0-9_-]{1,128})$/)?.[1];
+    // Somebody else has signed in in another tab: this one leaves, and what is stored here is theirs.
+    const somebodyElse = (id: string) => {
+      const mine = signedInAs.current ?? currentUserRef.current?.id;
+      if (mine === undefined || mine === id) return false;
+      onAuthRevokedRef.current?.(true);
+      return true;
+    };
     const init = async () => {
       try {
         const [boot, users] = await Promise.all([
           fetchBootstrap(() => ({ calls: activeCallsRef.current, revisions: callRevisionsRef.current })),
           fetchDirectoryUsers().catch(() => [] as ChatDirectoryUser[]),
         ]);
-        if (cancelled) return;
+        if (cancelled || somebodyElse(boot.user.id)) return;
         // Start this browser's encryption device before any room's messages are opened.
         if (!encryptionOff()) void startE2EE(boot.user.id).then(() => {
           if (!cancelled) setE2eeReady(true);
         }, (e: unknown) => {
           if (cancelled) return;
           if (e instanceof SignedOut) {
-            void sessionState().then((s) => {
+            void sessionState().then(({ state, mark }) => {
               if (cancelled) return;
-              if (s === 'ended' || s === 'expired') onAuthRevokedRef.current?.(s === 'expired');
+              if (state === 'ended' || state === 'expired') onAuthRevokedRef.current?.(state === 'expired', mark);
               else setBannerError(E2EE_START_ERROR); // another tab signed in, for example: the reconnect starts it
             });
           } else if (!encryptionReadyFor(boot.user.id)) setBannerError(E2EE_START_ERROR);
@@ -1400,8 +1408,8 @@ export const Chat: React.FC<ChatProps> = ({
 
     const sock = new ChatSocket({
       sessionState,
-      onSignedOut: (ended) => {
-        if (!cancelled) onAuthRevokedRef.current?.(!ended);
+      onSignedOut: (ended, mark) => {
+        if (!cancelled) onAuthRevokedRef.current?.(!ended, mark);
       },
       onStatus: (status) => {
         if (cancelled) return;
@@ -1418,7 +1426,8 @@ export const Chat: React.FC<ChatProps> = ({
           try {
             const boot = await fetchBootstrap(() => ({ calls: activeCallsRef.current, revisions: callRevisionsRef.current }));
             if (cancelled) return;
-            adoptSignIn();
+            if (somebodyElse(boot.user.id)) return;
+            adoptSignIn(boot.user.id);
             // Mail may have arrived while offline, or the device may not have started.
             if (!encryptionOff()) void startE2EE(boot.user.id).then(receiveRoomKeys, () => undefined);
             for (const r of boot.rooms) noteReadCursorSynced(r.id, r.last_read_seq);

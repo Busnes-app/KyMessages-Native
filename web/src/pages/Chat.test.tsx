@@ -758,7 +758,7 @@ describe('Native Chat page', () => {
     setFakeSignedOut();
     try {
       render(<Chat onAuthRevoked={onAuthRevoked} />);
-      await waitFor(() => expect(onAuthRevoked.mock.calls).toEqual([[keep]]));
+      await waitFor(() => expect(onAuthRevoked.mock.calls).toEqual([[keep, null]]));
       expect(screen.queryByText(/Encryption could not start in this browser/)).toBeNull();
     } finally {
       setFakeStarted(true);

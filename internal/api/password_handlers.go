@@ -70,7 +70,6 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// CompletePasswordChange ended every session of the account in its own transaction, as expired.
-	s.sessions.ClearSessionCookies(w)
 	if s.chatHub != nil {
 		_ = s.endLive(r.Context(), user.ID)
 	}

@@ -277,10 +277,12 @@ export async function deleteCryptoStores(ownUserId?: string): Promise<void> {
   await allDone([ownUserId === undefined ? undefined : deleteCryptoStore(ownUserId), deleteOtherCryptoStores(ownUserId)]);
 }
 
-/** Deletes every crypto store in this browser but this user's; rejects if one remains. */
-export async function deleteOtherCryptoStores(userId?: string): Promise<void> {
-  if (typeof indexedDB === 'undefined') return;
+/** Deletes every crypto store in this browser but this user's, and says whether there were any;
+ * rejects if one remains. */
+export async function deleteOtherCryptoStores(userId?: string): Promise<boolean> {
+  if (typeof indexedDB === 'undefined') return false;
   const own = userId === undefined ? undefined : DB_PREFIX + userId;
-  const dbs = await indexedDB.databases();
-  await allDone(dbs.filter((d) => d.name?.startsWith(DB_PREFIX) && d.name !== own).map((d) => deleteDb(d.name!)));
+  const others = (await indexedDB.databases()).filter((d) => d.name?.startsWith(DB_PREFIX) && d.name !== own);
+  await allDone(others.map((d) => deleteDb(d.name!)));
+  return others.length > 0;
 }

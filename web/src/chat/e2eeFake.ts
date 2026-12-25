@@ -103,7 +103,7 @@ export const retireDevice = () => ({
 });
 export const abandonDevice = async () => undefined;
 export const forgetCryptoStore = async () => undefined;
-export const forgetOtherCryptoStores = async () => undefined;
+export const forgetOtherCryptoStores = async () => false;
 export const closeDevice = () => undefined;
 export const replaceDevice = async () => undefined;
 

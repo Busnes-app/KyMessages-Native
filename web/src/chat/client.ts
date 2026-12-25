@@ -1,6 +1,6 @@
 import { errorMessage, secureFetch } from '../api';
-import { noteSession } from '../localData';
-import { orgRetryMs, type SessionState } from '../orgActive';
+import { noteSession, type Mark } from '../localData';
+import { orgRetryMs, type SessionAnswer } from '../orgActive';
 import { arr, bool, count, obj, opt, str } from '../dto';
 import { sealedIds, type FileDescriptor, type Provenance } from '../crypto/attachments';
 import type { UnsentMessage } from '../crypto/unsent';
@@ -683,9 +683,10 @@ export interface ChatSocketHandlers {
   onPolicyClose?: () => void;
   /** Asked when the server refuses a connection, or closes it as unavailable. A refused upgrade does
    * not say why. */
-  sessionState?: () => Promise<SessionState>;
-  /** sessionState said the session is over: the socket has stopped. `ended`: delete the local data. */
-  onSignedOut?: (ended: boolean) => void;
+  sessionState?: () => Promise<SessionAnswer>;
+  /** sessionState said that the session of `mark` is over: the socket has stopped. `ended`: delete the
+   * local data. */
+  onSignedOut?: (ended: boolean, mark: Mark) => void;
 }
 
 /** The server's close code for a session it cannot serve right now (RFC 6455 1013). */
@@ -932,14 +933,14 @@ export class ChatSocket {
   private async askWhy(): Promise<void> {
     const timer = this.reconnectTimer;
     if (!this.handlers.sessionState || timer === null) return;
-    const state = await this.handlers.sessionState();
+    const { state, mark } = await this.handlers.sessionState();
     if (this.reconnectTimer !== timer) return; // the next attempt has begun, or the socket was closed
     if (state === 'ended' || state === 'expired') {
       this.revoked = true;
       clearTimeout(timer);
       this.reconnectTimer = null;
       this.handlers.onStatus('revoked');
-      this.handlers.onSignedOut?.(state === 'ended');
+      this.handlers.onSignedOut?.(state === 'ended', mark);
       return;
     }
     const inactive = state === 'org_not_active';

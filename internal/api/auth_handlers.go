@@ -293,9 +293,9 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		s.writeUnavailable(w, err)
 		return
 	}
-	// A session the store could not delete stays valid: 503, cookies kept, so the browser says
+	// A session the store could not delete stays valid: 503, so the browser says
 	// the sign-out is not done and a retry really ends it.
-	if err := s.sessions.RevokeSession(r.Context(), w, r); err != nil {
+	if err := s.sessions.RevokeSession(r.Context(), r); err != nil {
 		s.writeUnavailable(w, err)
 		return
 	}
@@ -333,6 +333,21 @@ func signedIn(user *store.User, sess *store.Session) map[string]any {
 		}
 	}
 	return out
+}
+
+// POST /api/auth/data-deleted: the browser deleted what it had stored before this sign-in, so no page
+// load of it does so again (prior_ended).
+func (s *Server) handleDataDeleted(w http.ResponseWriter, r *http.Request) {
+	_, sess, err := s.sessions.AuthenticateRequest(r)
+	if err != nil {
+		s.writeAuthError(w, err)
+		return
+	}
+	if err := s.store.Sessions().ClearPriorEnded(r.Context(), sess.TokenHash); err != nil {
+		s.writeUnavailable(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {

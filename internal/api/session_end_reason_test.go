@@ -213,7 +213,7 @@ func TestAnEndedSessionsCookieOpensNothing(t *testing.T) {
 	refused := 0
 	for _, pattern := range api.RoutePatternsForTest(e.srv) {
 		if noSessionRoutes[pattern] || pattern == "/api/auth/me" || pattern == "/api/auth/logout" {
-			continue // me: the tests above. A sign-out of a session that is gone only clears the cookies.
+			continue // me: the tests above. A sign-out of a session that is gone changes nothing.
 		}
 		method, path, ok := strings.Cut(pattern, " ")
 		methods := []string{method}
@@ -314,10 +314,27 @@ func TestMeTellsHowTheSessionBeforeEnded(t *testing.T) {
 	}
 	first, a := signIn(nil)
 	second, b := signIn(first)
-	if a.SignIn == b.SignIn {
-		t.Error("two sign-ins have one name")
+	if a.SignIn != b.SignIn {
+		t.Error("signing in again beside a live session made another sign-in of it")
+	}
+	if got := cookieMe(t, srv, first); got != `{"authenticated":false,"reason":"renewed"}` {
+		t.Errorf("the session before: me = %s", got)
 	}
 	third, c := signIn(end(second, st.Sessions().RevokeSessionToken))
+	if b.SignIn == c.SignIn {
+		t.Error("two sign-ins have one name")
+	}
+	// It stays so for a session that takes this one's place, until the browser says it deleted its data.
+	third, again := signIn(third)
+	if !again.PriorEnded || again.SignIn != c.SignIn {
+		t.Errorf("signed in again before the data went: %+v, before %+v", again, c)
+	}
+	if rec := adminDo(t, srv, third, http.MethodPost, "/api/auth/data-deleted", nil); rec.Code != http.StatusNoContent {
+		t.Fatalf("data-deleted = %d %s", rec.Code, rec.Body)
+	}
+	if got := cookieMe(t, srv, third); strings.Contains(got, "prior_ended") || signInOf(got) != c.SignIn {
+		t.Errorf("after the data went: me = %s", got)
+	}
 	_, d := signIn(end(third, st.Sessions().ExpireSessionToken))
 	_, e := signIn(newBrowserSession(t, st, "", user, "", -time.Second))
 	_, f := signIn(&http.Cookie{Name: auth.SessionCookieName, Value: auth.NativeTokenPrefix + "x"})
@@ -328,6 +345,27 @@ func TestMeTellsHowTheSessionBeforeEnded(t *testing.T) {
 		if got.said != got.want {
 			t.Errorf("before: %s: prior_ended = %v, want %v", name, got.said, got.want)
 		}
+	}
+}
+
+// Somebody else's live session in the same browser is theirs: it is neither ended nor taken over.
+func TestSigningInOverSomebodyElsesSession(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, st, _ := setupTestServer(t)
+	loginAs(t, srv, st, "root", "admin")
+	bob, _ := createChatTestUser(t, st, "usr_bob", "bob", "user")
+	theirs := newBrowserSession(t, st, "", bob, "", time.Hour)
+	req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"root","password":"SuperSecretPass123!"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(theirs)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if got := cookieMe(t, srv, sessionFrom(t, rec)); !strings.Contains(got, "usr_root") || strings.Contains(got, "prior_ended") {
+		t.Errorf("me = %s", got)
+	}
+	if _, err := st.Sessions().GetSession(ctx, crypto.SHA256Hex([]byte(theirs.Value))); err != nil {
+		t.Errorf("their session: %v", err)
 	}
 }
 

@@ -45,7 +45,7 @@ var ErrExportOnly = errors.New("this sign-in can only export data")
 // the key handoff, and what the browser reads for an export. None writes anything of the
 // organization's.
 var ExportRoutes = map[string]bool{
-	"/api/auth/me": true, "/api/auth/logout": true, "POST /api/auth/sso/keyring-binding": true, "/api/settings": true,
+	"/api/auth/me": true, "/api/auth/logout": true, "POST /api/auth/data-deleted": true, "POST /api/auth/sso/keyring-binding": true, "/api/settings": true,
 	"GET /api/v1/users": true, "GET /api/v1/rooms": true, "GET /api/v1/rooms/{id}": true, "GET /api/v1/rooms/{id}/messages": true,
 	"GET /api/v1/attachments/{id}": true, "GET /api/v1/keys/master": true, "GET /api/v1/keys/backup": true,
 }
@@ -68,6 +68,13 @@ type SessionManager struct {
 	// orgActive, set in multi mode only, refuses every credential of an org that stopped serving.
 	orgActive func(ctx context.Context, orgID string) (bool, error)
 	clockFn   atomic.Pointer[func() time.Time]
+	// replaced hears of each session that gave way to a new one of the same browser.
+	replaced func(ctx context.Context, userID, tokenHash string)
+}
+
+// OnReplaced sets what closes the connections of a session that gave way to a new one.
+func (sm *SessionManager) OnReplaced(fn func(ctx context.Context, userID, tokenHash string)) {
+	sm.replaced = fn
 }
 
 // EnableHostedCeilings enforces hosted multi-tenant session and bot token ceilings.
@@ -187,15 +194,14 @@ func (sm *SessionManager) issueWebSession(ctx context.Context, w http.ResponseWr
 	if err != nil {
 		return nil, "", err
 	}
-	prior, err := sm.endReason(r)
-	if err != nil {
-		return nil, "", err
-	}
-	sess.SignIn, sess.PriorEnded = crypto.RandomHex(16), prior == store.SessionEnded
+	sess.SignIn, sess.Before = crypto.RandomHex(16), sm.cookieSession(r)
 	if err := sm.store.Sessions().CreateSession(ctx, sess, user.PasswordHash); err != nil {
 		return nil, "", err
 	}
 	sm.setCookies(w, sess, rawToken)
+	if sess.Replaced != "" && sm.replaced != nil {
+		sm.replaced(ctx, sess.UserID, sess.Replaced)
+	}
 	return sess, rawToken, nil
 }
 
@@ -504,7 +510,7 @@ func (sm *SessionManager) authenticate(r *http.Request) (*store.User, *store.Ses
 	}
 
 	// A restricted session never authorizes product operations or private settings.
-	if user.MustChangePassword && !((r.Method == http.MethodGet && r.URL.Path == "/api/auth/me") || (r.Method == http.MethodPost && (r.URL.Path == "/api/auth/change-password" || r.URL.Path == "/api/auth/logout"))) {
+	if user.MustChangePassword && !((r.Method == http.MethodGet && r.URL.Path == "/api/auth/me") || (r.Method == http.MethodPost && (r.URL.Path == "/api/auth/change-password" || r.URL.Path == "/api/auth/logout" || r.URL.Path == "/api/auth/data-deleted"))) {
 		return nil, nil, ErrPasswordChangeRequired
 	}
 
@@ -655,17 +661,21 @@ func (sm *SessionManager) EndReason(r *http.Request, authErr error) (string, err
 	if !errors.Is(authErr, store.ErrSessionRevoked) && !errors.Is(authErr, store.ErrSessionExpired) {
 		return "", nil
 	}
-	return sm.endReason(r)
-}
-
-// endReason is about the session cookie alone. Whoever sends an Authorization header is no browser,
-// and an app's token is never a cookie.
-func (sm *SessionManager) endReason(r *http.Request) (string, error) {
-	cookie, err := r.Cookie(CookieName(SessionCookieName, sm.config))
-	if err != nil || r.Header.Get("Authorization") != "" || strings.HasPrefix(cookie.Value, NativeTokenPrefix) {
+	hash := sm.cookieSession(r)
+	if hash == "" {
 		return "", nil
 	}
-	return sm.store.Sessions().SessionEndReason(r.Context(), SessionTokenHash(cookie.Value))
+	return sm.store.Sessions().SessionEndReason(r.Context(), hash)
+}
+
+// cookieSession is the token hash of a browser's session cookie, live or not. Whoever sends an
+// Authorization header is no browser, and an app's token is never a cookie.
+func (sm *SessionManager) cookieSession(r *http.Request) string {
+	cookie, err := r.Cookie(CookieName(SessionCookieName, sm.config))
+	if err != nil || cookie.Value == "" || r.Header.Get("Authorization") != "" || strings.HasPrefix(cookie.Value, NativeTokenPrefix) {
+		return ""
+	}
+	return SessionTokenHash(cookie.Value)
 }
 
 // HasSessionCookie reports whether the request carries a session cookie.
@@ -683,10 +693,11 @@ func (sm *SessionManager) ValidateCSRF(r *http.Request) bool {
 	return len(header) == len(cookie.Value) && subtle.ConstantTimeCompare([]byte(header), []byte(cookie.Value)) == 1
 }
 
-// RevokeSession deletes the request's sessions and then clears the browser cookies: the bearer
-// token's and the session cookie's, when a request carries both. A session the store did not
-// delete stays valid, so then the cookies are kept (a retry ends it) and the error is returned.
-func (sm *SessionManager) RevokeSession(ctx context.Context, w http.ResponseWriter, r *http.Request) error {
+// RevokeSession deletes the request's sessions: the bearer token's and the session cookie's, when a
+// request carries both. The cookies stay: they open nothing any more, but tell a page that was closed
+// before it deleted its data what happened (EndReason). A session the store did not delete stays
+// valid, so a retry ends it, and the error is returned.
+func (sm *SessionManager) RevokeSession(ctx context.Context, r *http.Request) error {
 	var tokens []string
 	if bearer, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && bearer != "" {
 		tokens = append(tokens, bearer)
@@ -699,7 +710,6 @@ func (sm *SessionManager) RevokeSession(ctx context.Context, w http.ResponseWrit
 			return err
 		}
 	}
-	sm.ClearSessionCookies(w)
 	return nil
 }
 
@@ -724,31 +734,6 @@ func (sm *SessionManager) EnsureCSRFCookie(w http.ResponseWriter, r *http.Reques
 		Path:     "/",
 		Expires:  expires,
 		HttpOnly: false, // read by JS into the X-CSRF-Token header
-		Secure:   sm.config.CookieSecure,
-		SameSite: http.SameSiteLaxMode,
-		Domain:   sm.config.CookieDomain,
-	})
-}
-
-// ClearSessionCookies expires the session and CSRF cookies, for a session already gone.
-func (sm *SessionManager) ClearSessionCookies(w http.ResponseWriter) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     CookieName(SessionCookieName, sm.config),
-		Value:    "",
-		Path:     "/",
-		Expires:  time.Unix(0, 0),
-		HttpOnly: true,
-		Secure:   sm.config.CookieSecure,
-		SameSite: http.SameSiteLaxMode,
-		Domain:   sm.config.CookieDomain,
-	})
-
-	http.SetCookie(w, &http.Cookie{
-		Name:     CookieName(CSRFCookieName, sm.config),
-		Value:    "",
-		Path:     "/",
-		Expires:  time.Unix(0, 0),
-		HttpOnly: false,
 		Secure:   sm.config.CookieSecure,
 		SameSite: http.SameSiteLaxMode,
 		Domain:   sm.config.CookieDomain,

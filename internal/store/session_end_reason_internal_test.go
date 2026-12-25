@@ -42,6 +42,24 @@ func TestSessionEndReasonOfAnOlderRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	expect("signed in again", map[string]string{"older-expired": "ended", "older-revoked": "ended"})
+	// A session that ran out weeks ago and ends for good now is news to the browser for as long as any other.
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := s.db.ExecContext(ctx, s.rebind(q), args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	long := now.Add(-29 * 24 * time.Hour).Unix()
+	exec(`UPDATE session_revocations SET ended_by = 'time', revoked_at = ? WHERE token_hash = 'older-expired'`, long)
+	if err := s.Users().CreateUser(ctx, &User{ID: "usr_older", Username: "older", Role: "user", Status: "active", SSOProvider: "local", PasswordHash: "old"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Users().ResetAdminPassword(ctx, "usr_older", "new"); err != nil {
+		t.Fatal(err)
+	}
+	s.SetClock(func() time.Time { return now.Add(20 * 24 * time.Hour) })
+	expect("20 days after a new password", map[string]string{"older-expired": "ended"})
+	s.SetClock(nil)
 	if _, err := s.db.ExecContext(ctx, `UPDATE session_revocations SET expires_at = 1`); err != nil {
 		t.Fatal(err)
 	}

@@ -20,5 +20,5 @@ it.each<[string, SessionState, () => Response]>([
   ['a sign-in in another tab meanwhile', '', () => { localStorage.setItem('ky-chat-data', '1.b'); return json({ authenticated: false, reason: 'ended' }); }],
 ])('why the server refuses the session: %s', async (_, want, answer) => {
   vi.stubGlobal('fetch', vi.fn(async () => answer()));
-  expect(await sessionState()).toBe(want);
+  expect(await sessionState()).toEqual({ state: want, mark: null });
 });

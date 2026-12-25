@@ -976,8 +976,55 @@ func (s *sessionStore) CreateSession(ctx context.Context, sess *Session, expecte
 		if err := checkSSOFence(ctx, s.store, tx, sess.UserID, sess.SSOSession); err != nil {
 			return err
 		}
+		if err := s.succeedTx(ctx, tx, sess); err != nil {
+			return err
+		}
 		return insertSessionTx(ctx, s.store, tx, sess)
 	})
+}
+
+// succeedTx looks at the session the browser held before sess (sess.Before). A live one of the same
+// person gives way to sess, which stays the same sign-in: one browser has one session, and what ends
+// it later finds every tab. Of any other it only notes whether something had ended it.
+func (s *sessionStore) succeedTx(ctx context.Context, tx *sql.Tx, sess *Session) error {
+	if sess.Before == "" {
+		return nil
+	}
+	now := s.store.now()
+	const live = `token_hash = ? AND user_id = ? AND expires_at > ? AND (hard_expires_at IS NULL OR hard_expires_at > ?)`
+	args := []any{sess.Before, sess.UserID, now, now}
+	if err := s.store.finalizeSessionRingsTx(ctx, tx, true, live, args...); err != nil {
+		return err
+	}
+	var signIn string
+	var priorEnded bool
+	err := tx.QueryRowContext(ctx, s.store.rebind(`SELECT sign_in, prior_ended FROM sessions WHERE `+live), args...).Scan(&signIn, &priorEnded)
+	if errorsIs(err, sql.ErrNoRows) {
+		reason, err := s.endReason(ctx, tx, sess.Before)
+		sess.PriorEnded = reason == SessionEnded
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	if signIn != "" {
+		sess.SignIn, sess.PriorEnded = signIn, priorEnded
+	}
+	if err := recordSessionEndsTx(ctx, s.store, tx, now, endRenewed, live, args...); err != nil {
+		return err
+	}
+	for _, table := range []string{"session_keyring_bindings", "sessions"} {
+		if _, err := tx.ExecContext(ctx, s.store.rebind("DELETE FROM "+table+" WHERE token_hash = ?"), sess.Before); err != nil {
+			return err
+		}
+	}
+	sess.Replaced = sess.Before
+	return nil
+}
+
+func (s *sessionStore) ClearPriorEnded(ctx context.Context, tokenHash string) error {
+	_, err := s.store.db.ExecContext(ctx, s.store.rebind(`UPDATE sessions SET prior_ended = 0 WHERE token_hash = ?`), tokenHash)
+	return err
 }
 
 func insertSessionTx(ctx context.Context, st *SQLStore, tx *sql.Tx, sess *Session) error {

@@ -1273,10 +1273,10 @@ async function rememberDevices(except?: string): Promise<void> {
   for (const d of devices) if (d.user_id !== except && !settled.has(retireKey(d))) saveAbandoned(d);
 }
 
-/** forgetCryptoStore for everybody but userId, who is signing in here. */
-export async function forgetOtherCryptoStores(userId: string): Promise<void> {
+/** forgetCryptoStore for everybody but userId, who is signing in here; says whether there were any. */
+export async function forgetOtherCryptoStores(userId: string): Promise<boolean> {
   await rememberDevices(userId);
-  await deleteOtherCryptoStores(userId);
+  return deleteOtherCryptoStores(userId);
 }
 
 /** Stops the device and keeps its store: the session only ran out. */

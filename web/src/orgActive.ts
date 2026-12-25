@@ -1,4 +1,4 @@
-import { dataMark, mustDelete, sameSignIn } from './localData';
+import { dataMark, mustDelete, sameSignIn, type Mark } from './localData';
 
 /** Why the signed-in app cannot be served for now; false when it can. */
 export type Unavailable = false | 'unavailable' | 'org_not_active';
@@ -15,10 +15,17 @@ export async function isOrgNotActive(res: Response): Promise<boolean> {
  * browser stored goes ('ended') or stays ('expired'). '' while nobody knows, or it is not refused. */
 export type SessionState = '' | 'org_not_active' | 'ended' | 'expired';
 
+/** The answer, and what was recorded here (localData) when it was asked: that sign-in is meant. */
+export interface SessionAnswer { state: SessionState; mark: Mark }
+
 /** Asks the server; '' when it does not answer. */
-export async function sessionState(): Promise<SessionState> {
+export async function sessionState(): Promise<SessionAnswer> {
+  const mark = dataMark();
+  return { state: await askState(mark), mark };
+}
+
+async function askState(mark: Mark): Promise<SessionState> {
   try {
-    const mark = dataMark();
     const res = await fetch('/api/auth/me');
     if (await isOrgNotActive(res)) return 'org_not_active';
     const me: unknown = res.ok ? await res.json() : null;

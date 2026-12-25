@@ -256,7 +256,9 @@ func strengthenTombstonesTx(ctx context.Context, st *SQLStore, tx *sql.Tx, userI
 		q = `UPDATE session_revocations SET expired = 0, revoked_at = ?, expires_at = ? WHERE expired = 1 AND user_id = ?`
 		args = []any{now.UTC().Unix(), now.UTC().Add(RevocationTombstoneTTL).Unix(), userID}
 	case endSignInAgain:
-		q, args = `UPDATE session_revocations SET ended_by = ? WHERE expired = 1 AND user_id = ?`, []any{string(end), userID}
+		// The browser hears of it for EndReasonTTL from now.
+		q = `UPDATE session_revocations SET ended_by = ?, revoked_at = ?, expires_at = ? WHERE expired = 1 AND ended_by <> 'event' AND user_id = ?`
+		args = []any{string(end), now.UTC().Unix(), now.UTC().Add(RevocationTombstoneTTL).Unix(), userID}
 	default:
 		return nil
 	}
@@ -442,11 +444,17 @@ const renewedFor = time.Minute
 // SessionEndReason tells a browser about the ended session of its cookie, "" when that is not on
 // record (an older server version wrote the record).
 func (s *sessionStore) SessionEndReason(ctx context.Context, tokenHash string) (string, error) {
+	return s.endReason(ctx, s.store.db, tokenHash)
+}
+
+func (s *sessionStore) endReason(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, tokenHash string) (string, error) {
 	var expired int
 	var by string
 	var at int64
 	now := s.store.now().UTC()
-	err := s.store.db.QueryRowContext(ctx, s.store.rebind(`SELECT expired, ended_by, revoked_at FROM session_revocations WHERE token_hash = ? AND expires_at > ? AND revoked_at > ?`), tokenHash, now.Unix(), now.Add(-EndReasonTTL).Unix()).Scan(&expired, &by, &at)
+	err := q.QueryRowContext(ctx, s.store.rebind(`SELECT expired, ended_by, revoked_at FROM session_revocations WHERE token_hash = ? AND expires_at > ? AND revoked_at > ?`), tokenHash, now.Unix(), now.Add(-EndReasonTTL).Unix()).Scan(&expired, &by, &at)
 	if errorsIs(err, sql.ErrNoRows) {
 		return "", nil
 	}
