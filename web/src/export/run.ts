@@ -27,6 +27,7 @@ const WAITS_MS = [2_000, 5_000, 10_000, 20_000, 30_000];
 /** The export cannot go on: what it has so far is still handed over, and the message says why. */
 class Stopped extends Error {}
 const SIGNED_OUT = 'Your sign-in ended before the export was complete. Sign in again and export the rooms that are missing.';
+const NO_ACCESS = 'Your access has ended, so the export is not complete.';
 const AWAY = 'The server could not be reached, so the export is not complete. Try again later and export the rooms that are missing.';
 
 /** The status of an answer, 0 for no answer at all, undefined for anything that is not about the server. */
@@ -100,7 +101,7 @@ export async function runExport(req: ExportRequest): Promise<{ upTo: Date; probl
           });
           if (await renewing) continue;
         }
-        if (status === 401 || status === 403) throw new Stopped(SIGNED_OUT);
+        if (status === 401 || status === 403) throw new Stopped(status === 403 ? NO_ACCESS : SIGNED_OUT);
         if (!busy(status)) throw e;
         if (i < WAITS_MS.length) await sleep(WAITS_MS[i++], signal);
         // A 500 is about what was asked for; anything else is the server as a whole.
@@ -134,11 +135,13 @@ export async function runExport(req: ExportRequest): Promise<{ upTo: Date; probl
 
   let zip = new ZipWriter(at);
   let parts = 0;
+  let stopped: Stopped | undefined;
   const closePart = async (last: boolean) => {
     parts++;
     const done = zip.finish();
     zip = new ZipWriter(at);
-    await req.onPart(done, last && parts === 1 ? `${base}.zip` : `${base}-part-${parts}.zip`, last);
+    // The name of the last file says whether everything asked for was read.
+    await req.onPart(done, `${base}${last && parts === 1 ? '' : `-part-${parts}`}${last && stopped ? '-incomplete' : ''}.zip`, last);
     signal.throwIfAborted();
   };
   const full = (next: number) => zip.count > 0 && (zip.size + next > partBytes || zip.count >= PART_FILES);
@@ -161,7 +164,6 @@ export async function runExport(req: ExportRequest): Promise<{ upTo: Date; probl
 
   const results: RoomExport[] = [];
   const total = { messages: 0, files: 0 };
-  let stopped: Stopped | undefined;
   const report = (room: string) => req.onProgress({ room, done: results.length, rooms: rooms.length, ...total });
   const slots = limiter(FILES_AT_ONCE);
 

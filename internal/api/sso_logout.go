@@ -131,8 +131,9 @@ func (s *Server) handleKyIdentityLogout(w http.ResponseWriter, r *http.Request) 
 	}
 	if claims.Reason == sso.LogoutOrgNotActive {
 		// Nobody signed out: the sessions stay, refused while the org is not active or the person is
-		// store.UserPaused. The subject must belong to the token's org, as for a sign-out.
-		userID, err := s.store.Sessions().SSOLogoutAccount(r.Context(), claims.Subject, claims.OrgID)
+		// store.UserPaused. A sign-in to export is made while the org is not active, so it ends in any
+		// case. The subject must belong to the token's org, as for a sign-out.
+		userID, err := s.store.Sessions().EndExportSessions(r.Context(), s.kyidentity.EffectiveIssuer(), claims.Subject, claims.OrgID, claims.SID, claims.IssuedAt)
 		if errors.Is(err, store.ErrNotFound) {
 			s.writeError(w, 400, "Logout token refused")
 			return

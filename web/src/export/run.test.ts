@@ -449,6 +449,7 @@ describe('a server that is busy, away or no longer lets us in', () => {
     world.answer = (path) => (path.includes('/r2/messages?before=51') ? json({ error: 'Unauthorized' }, 401) : undefined);
     const x = await run({ secrets: undefined });
     expect(x.result).toEqual({ upTo: expect.any(Date), problems: 2, stopped: expect.stringMatching(/sign-in ended/) });
+    expect(x.parts.map((p) => p.name)).toEqual([expect.stringMatching(/-\d{4}-incomplete\.zip$/)]);
     expect(x.room('1-First').messages).toHaveLength(1);
     expect(x.room('2-Second').messages).toHaveLength(100);
     expect(x.room('2-Second').room.problems).toEqual([{ what: 'Older messages of this room', reason: 'The export stopped before them.' }]);
@@ -571,7 +572,11 @@ describe('a server that is busy, away or no longer lets us in', () => {
     const onSignedOut = vi.fn(async () => true);
     const x = await run({ secrets: undefined, onSignedOut });
     expect(onSignedOut).not.toHaveBeenCalled();
-    expect(x.result.stopped).toMatch(/sign-in ended/);
+    expect(x.result).toEqual({ upTo: expect.any(Date), problems: 1, stopped: expect.stringMatching(/^Your access has ended/) });
+    expect(x.parts.map((p) => p.name)).toEqual([expect.stringMatching(/-incomplete\.zip$/)]);
+    expect(x.room('1-First').room.problems).toEqual([{ what: 'The messages of this room', reason: 'The export stopped before them.' }]);
+    expect(x.text('index.html')).toContain('Your access has ended');
+    expect(x.text('rooms/1-First/messages.html')).toContain('The export stopped before them.');
   });
 
   it('goes on after a room it may no longer read', async () => {

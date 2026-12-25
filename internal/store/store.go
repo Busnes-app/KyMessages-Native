@@ -469,9 +469,10 @@ type UserStore interface {
 type SessionStore interface {
 	SSOGeneration(ctx context.Context) (int64, error)
 	ApplySSOLogout(ctx context.Context, issuer, subject, orgID, sid, jti string, issuedAt int64) (string, []string, error)
-	// SSOLogoutAccount is the account a verified logout of subject in orgID is for: "" when there is
-	// none, ErrNotFound when the subject belongs to another org.
-	SSOLogoutAccount(ctx context.Context, subject, orgID string) (string, error)
+	// EndExportSessions ends the export-only sessions a logout caused by the org names, as expired, and
+	// refuses such a sign-in under way. It answers the logout's account: "" when there is none,
+	// ErrNotFound when the subject belongs to another org.
+	EndExportSessions(ctx context.Context, issuer, subject, orgID, sid string, issuedAt int64) (string, error)
 	// ApplySSOSignInAgain is ApplySSOLogout with the sessions ended as expired, not as revoked.
 	ApplySSOSignInAgain(ctx context.Context, issuer, subject, orgID, sid, jti string, issuedAt int64) (string, []string, error)
 	ApplySSOOrgPause(ctx context.Context, issuer, subject, orgID, sid, jti string, issuedAt int64) (string, []string, error)
