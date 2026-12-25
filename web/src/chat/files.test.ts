@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { encryptBlob, type FileDescriptor } from '../crypto/attachments';
 import { limiter, openSealed, saveSealed, uploadEncryptedFile } from './files';
 
@@ -105,6 +105,46 @@ describe('saving', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  describe('when the server has no room for the file', () => {
+    const busy = (after: string) => new Response('{"error":"busy"}', { status: 503, headers: { 'Retry-After': after } });
+    beforeEach(() => void vi.useFakeTimers());
+    afterEach(() => void vi.useRealTimers());
+
+    it('comes back when it is told to', async () => {
+      const { ciphertext, file } = await sealedFile();
+      const fetched = vi.fn(async () => (fetched.mock.calls.length < 3 ? busy('5') : new Response(ciphertext)));
+      vi.stubGlobal('fetch', fetched);
+      const opening = openSealed(file, 'file', 'text/plain');
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(fetched).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(5_001);
+      expect((await opening).type).toBe('text/plain');
+      expect(fetched).toHaveBeenCalledTimes(3);
+    });
+
+    it('gives up after three tries, and at once when it would take long', async () => {
+      const { file } = await sealedFile();
+      for (const [after, tries] of [['5', 3], ['30', 1]] as const) {
+        const fetched = vi.fn(async () => busy(after));
+        vi.stubGlobal('fetch', fetched);
+        const failed = expect(openSealed(file, 'file', 'text/plain')).rejects.toThrow('Could not download this file.');
+        await vi.advanceTimersByTimeAsync(20_000);
+        await failed;
+        expect(fetched).toHaveBeenCalledTimes(tries);
+      }
+    });
+
+    it('sends an upload again', async () => {
+      const fetched = vi.fn(async () => (fetched.mock.calls.length < 2 ? busy('5')
+        : new Response(JSON.stringify({ attachment: { id: 'att_file', room_id: 'r1', filename: 'encrypted.bin' } }), { status: 201 })));
+      vi.stubGlobal('fetch', fetched);
+      const sending = uploadEncryptedFile('r1', new File(['text'], 'a.txt'));
+      await vi.waitFor(() => expect(fetched).toHaveBeenCalledTimes(1));
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect((await sending).attachment_id).toBe('att_file');
+    });
   });
 
   it('refuses a reply whose declared length is not the ciphertext length', async () => {

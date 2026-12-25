@@ -45,6 +45,7 @@ type recoveryClient interface {
 type Server struct {
 	poolHeld  heldPoolGrants // pool.go
 	freshness tenancyFreshness
+	database  databaseCheck
 	config    *config.Config
 	store     store.Store
 	blobs     blobs.Backend
@@ -423,6 +424,8 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		chatHub.SetSessionCheck(s.chatSessionCheck)
 		chatHub.SetBatchSessionCheck(s.chatBatchSessionCheck)
 	}
+	// The browser has a new session: its chat connection only reconnects.
+	sessions.OnReplaced(func(ctx context.Context, userID, tokenHash string) { _ = chatHub.RenewSession(ctx, userID, tokenHash) })
 	if cfg.Tenancy.IsMultiTenant() && st != nil {
 		// Several replicas: limits and lobby sessions live in the database.
 		s.clientAttempts.shared = st
@@ -714,6 +717,7 @@ func (s *Server) routes() {
 	}
 	s.mux.HandleFunc("/api/auth/logout", s.handleLogout)
 	s.mux.HandleFunc("/api/auth/me", s.handleMe)
+	s.mux.HandleFunc("POST /api/auth/data-deleted", s.handleDataDeleted)
 	s.mux.HandleFunc("POST "+signInRoutePath, s.handleSignInRoute)
 
 	// SSO
@@ -771,6 +775,7 @@ func (s *Server) routes() {
 
 	// Settings & Theme. The read endpoint tiers its own payload by role.
 	s.mux.HandleFunc("/api/settings", s.handleGetSettings)
+	s.mux.HandleFunc("GET /livez", s.handleLivez)
 	s.mux.HandleFunc("GET /readyz", s.handleReadyz)
 	s.mux.HandleFunc("/api/settings/theme", s.requireAdmin(s.handleSetTheme))
 
@@ -1038,7 +1043,7 @@ func definiteAuthAnswer(err error) bool {
 // writeUnavailable answers a request the store could not serve: 503, never 401, so a browser
 // keeps its session and a client its credentials and keys. The cause is logged, never sent.
 func (s *Server) writeUnavailable(w http.ResponseWriter, err error) {
-	log.Printf("[API] store unavailable: %v", err)
+	log.Printf("[API] store unavailable: %s", store.LogError(err))
 	w.Header().Set("Retry-After", "5")
 	s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": s.config.Server.AppName + " is temporarily unavailable; try again", "code": "unavailable"})
 }

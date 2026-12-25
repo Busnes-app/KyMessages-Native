@@ -2127,6 +2127,17 @@ func (c *chatStore) DeleteMessage(ctx context.Context, tenantID, roomID, message
 		if err := c.retainVersionsTx(ctx, tx, `a.tenant_id = ? AND a.room_id = ? AND a.message_id = ?`, tenantID, roomID, messageID); err != nil {
 			return nil, err
 		}
+		// A file without an object version keeps no copy: its delete is queued with its row's
+		// removal, so the sweep retries a failed one. A versioned file is only hidden, never queued.
+		if _, err := tx.ExecContext(ctx,
+			c.store.rebind(`INSERT INTO pending_blob_deletes (tenant_id, blob_key, user_id, not_before, uploader_id)
+				SELECT tenant_id, blob_key, '', 0, uploader_id FROM attachments
+				WHERE tenant_id = ? AND room_id = ? AND message_id = ? AND version_id = ''
+				ON CONFLICT (tenant_id, blob_key) DO NOTHING`),
+			tenantID, roomID, messageID,
+		); err != nil {
+			return nil, err
+		}
 		if _, err := tx.ExecContext(ctx,
 			c.store.rebind(`DELETE FROM attachments WHERE tenant_id = ? AND room_id = ? AND message_id = ?`),
 			tenantID, roomID, messageID,
@@ -2277,7 +2288,7 @@ func (c *chatStore) attachReactions(ctx context.Context, db rowQueryer, msgs []*
 // Attachments
 // ---------------------------------------------------------------------
 
-const attachmentColumns = `id, tenant_id, room_id, message_id, uploader_id, blob_key, filename, mime_type, size_bytes, sha256_hex, created_at`
+const attachmentColumns = `id, tenant_id, room_id, message_id, uploader_id, blob_key, filename, mime_type, size_bytes, sha256_hex, created_at, version_id`
 
 func scanAttachment(row interface{ Scan(...any) error }) (*Attachment, error) {
 	var (
@@ -2286,7 +2297,7 @@ func scanAttachment(row interface{ Scan(...any) error }) (*Attachment, error) {
 	)
 	if err := row.Scan(
 		&a.ID, &a.TenantID, &a.RoomID, &msgID, &a.UploaderID,
-		&a.BlobKey, &a.Filename, &a.MimeType, &a.SizeBytes, &a.SHA256Hex, &a.CreatedAt,
+		&a.BlobKey, &a.Filename, &a.MimeType, &a.SizeBytes, &a.SHA256Hex, &a.CreatedAt, &a.VersionID,
 	); err != nil {
 		return nil, err
 	}

@@ -152,6 +152,19 @@ func (s *SQLStore) Notify(ctx context.Context, channel, payload string) error {
 
 func (s *SQLStore) Driver() string                 { return s.driver }
 func (s *SQLStore) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
+
+// ErrPoolBusy: no connection was free in time, which says nothing about the database.
+var ErrPoolBusy = errors.New("every database connection is in use")
+
+// Reachable asks the database through the pool; hosted pools have no connection to spare for it.
+func (s *SQLStore) Reachable(ctx context.Context) error {
+	err := s.db.PingContext(ctx)
+	if st := s.db.Stats(); errors.Is(err, context.DeadlineExceeded) && st.MaxOpenConnections > 0 && st.InUse >= st.MaxOpenConnections {
+		return ErrPoolBusy
+	}
+	return err
+}
+
 func (s *SQLStore) Close() error {
 	var err error
 	if s.readDB != nil && s.readDB != s.db {
@@ -191,10 +204,22 @@ type userStore struct {
 }
 
 func (u *userStore) CreateUser(ctx context.Context, user *User) error {
-	return u.insertUser(ctx, u.store.db, user)
+	tx, err := u.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := u.insertUser(ctx, tx, user); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (u *userStore) CreateSSOUser(ctx context.Context, user *User, signIn SSOSession) error {
+	return againAfterDeadlock(func() error { return u.createSSOUser(ctx, user, signIn) })
+}
+
+func (u *userStore) createSSOUser(ctx context.Context, user *User, signIn SSOSession) error {
 	tx, err := u.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -226,11 +251,64 @@ type execQuerier interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
-// usernameTaken returns ErrUsernameTaken when an account other than id holds username, so a
-// clash is a typed error on both engines rather than a driver-specific constraint failure.
-func (u *userStore) usernameTaken(ctx context.Context, db execQuerier, username, id string) error {
+const removedPrefix = "removed:"
+
+// RemovedUsername is the username of a removed person's account, whose own name is free again.
+func RemovedUsername(id string) string { return removedPrefix + id }
+
+// reservedUsername reports whether user has a RemovedUsername that is not theirs: only a KyIdentity
+// account that is not in use has one, its own.
+func reservedUsername(user *User) bool {
+	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(user.Username)), removedPrefix) {
+		return false
+	}
+	unused := user.SSOProvider == "kyidentity" && (user.Status == "inactive" || user.Status == "deleted")
+	return !unused || user.ID == "" || user.Username != RemovedUsername(user.ID)
+}
+
+// freeStaleUsername takes user's username from another KyIdentity account that is not in use, and
+// records it. KyIdentity gives a name to one person at a time, so its new holder proves that the old
+// one's here is out of date: the app hears of no rename while it is off for that person. That holds
+// across organizations too, KyIdentity's usernames are unique over all of them. The old holder gets
+// their present name when they are enabled again. Call it once user's own row is locked and known to
+// stay. Two people who take each other's name lock the two rows crosswise: againAfterDeadlock.
+func (u *userStore) freeStaleUsername(ctx context.Context, tx *sql.Tx, user *User) error {
+	if user.SSOProvider != "kyidentity" || user.Status != "active" || reservedUsername(user) {
+		return nil
+	}
+	var from string
+	err := tx.QueryRowContext(ctx, u.store.rebind(`UPDATE users SET username = '`+removedPrefix+`' || id, display_name = CASE WHEN display_name = '' AND status = 'inactive' THEN username ELSE display_name END
+ WHERE username = ? AND id <> ? AND sso_provider = 'kyidentity' AND status IN ('inactive', 'deleted')
+ AND NOT EXISTS (SELECT 1 FROM server_settings z WHERE z.key LIKE 'installer.user.%' AND 'usr_' || substr(z.key,16,24) = users.id) RETURNING id`), user.Username, user.ID).Scan(&from)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return uniqueError(err)
+	}
+	_, err = tx.ExecContext(ctx, u.store.rebind(`INSERT INTO audit_records (action, resource, details, created_at) VALUES ('sso.username_freed', ?, ?, ?)`),
+		"user:"+from, fmt.Sprintf("taken_by=%q", user.ID), time.Now().UTC())
+	return err
+}
+
+// againAfterDeadlock runs a transaction once more when PostgreSQL ended it to resolve a deadlock.
+func againAfterDeadlock(run func() error) error {
+	err := run()
+	if ErrorCode(err) == "40P01" {
+		err = run()
+	}
+	return err
+}
+
+// usernameTaken returns ErrUsernameTaken when another account holds user's username, or it is
+// reserved, so a clash is a typed error on both engines rather than a driver-specific constraint
+// failure.
+func (u *userStore) usernameTaken(ctx context.Context, tx *sql.Tx, user *User) error {
+	if reservedUsername(user) {
+		return ErrUsernameTaken
+	}
 	var one int
-	err := db.QueryRowContext(ctx, u.store.rebind(`SELECT 1 FROM users WHERE username = ? AND id <> ?`), username, id).Scan(&one)
+	err := tx.QueryRowContext(ctx, u.store.rebind(`SELECT 1 FROM users WHERE username = ? AND id <> ?`), user.Username, user.ID).Scan(&one)
 	if err == nil {
 		return ErrUsernameTaken
 	}
@@ -240,8 +318,11 @@ func (u *userStore) usernameTaken(ctx context.Context, db execQuerier, username,
 	return err
 }
 
-func (u *userStore) insertUser(ctx context.Context, db execQuerier, user *User) error {
-	if err := u.usernameTaken(ctx, db, user.Username, user.ID); err != nil {
+func (u *userStore) insertUser(ctx context.Context, tx *sql.Tx, user *User) error {
+	if err := u.freeStaleUsername(ctx, tx, user); err != nil {
+		return err
+	}
+	if err := u.usernameTaken(ctx, tx, user); err != nil {
 		return err
 	}
 	now := time.Now().UTC()
@@ -269,7 +350,7 @@ INSERT INTO users (
 		lastLogin = sql.NullTime{Time: *user.LastLoginAt, Valid: true}
 	}
 
-	result, err := db.ExecContext(ctx, q,
+	result, err := tx.ExecContext(ctx, q,
 		user.ID, user.Username, user.Email, user.DisplayName, user.PasswordHash,
 		user.Role, user.Status, user.SSOProvider, user.SSOSubject, user.OrgID,
 		user.TOTPSecretEnc, user.TOTPEnabled, user.RecoveryCodesHash,
@@ -380,6 +461,9 @@ FROM users WHERE sso_provider = ? AND sso_subject = ?
 }
 
 func (u *userStore) UpdateUser(ctx context.Context, user *User) error {
+	if reservedUsername(user) {
+		return ErrUsernameTaken
+	}
 	user.UpdatedAt = time.Now().UTC()
 	var lastLogin sql.NullTime
 	if user.LastLoginAt != nil {
@@ -431,6 +515,9 @@ func (u *userStore) UpdateProfileRevokingGrants(ctx context.Context, user *User)
 }
 
 func (u *userStore) updateProfile(ctx context.Context, user *User, revokeOnChange bool) (bool, error) {
+	if reservedUsername(user) {
+		return false, ErrUsernameTaken
+	}
 	user.UpdatedAt = time.Now().UTC()
 	tx, err := u.store.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -459,7 +546,7 @@ func (u *userStore) updateProfile(ctx context.Context, user *User, revokeOnChang
 		if err := revokeOwnerAgents(ctx, u.store, tx, user.ID); err != nil {
 			return false, err
 		}
-		if err := endGrants(ctx, u.store, tx, user.ID, user.Status == "active"); err != nil {
+		if err := endGrants(ctx, u.store, tx, user.ID, signInAgainIf(user.Status == "active")); err != nil {
 			return false, err
 		}
 	}
@@ -545,11 +632,18 @@ WHERE directory_sync_state.revision < excluded.revision OR excluded.revision = -
 // then holds the status that stayed). It reports whether the event applied and whether it
 // revoked; a duplicate or superseded event does neither.
 func (u *userStore) ApplyDirectoryProfile(ctx context.Context, user *User, ev DirectoryEvent) (applied, revoked bool, err error) {
+	next := user.Status
+	err = againAfterDeadlock(func() (err error) {
+		user.Status = next
+		applied, revoked, err = u.applyDirectoryProfile(ctx, user, ev)
+		return err
+	})
+	return applied, revoked, err
+}
+
+func (u *userStore) applyDirectoryProfile(ctx context.Context, user *User, ev DirectoryEvent) (applied, revoked bool, err error) {
 	applied, err = u.directoryWrite(ctx, user, ev, func(tx *sql.Tx) error {
 		revoked = false
-		if err := u.usernameTaken(ctx, tx, user.Username, user.ID); err != nil {
-			return err
-		}
 		if err := lockSSOIdentity(ctx, u.store, tx, user.SSOSubject, user.OrgID); err != nil {
 			return err
 		}
@@ -561,6 +655,12 @@ func (u *userStore) ApplyDirectoryProfile(ctx context.Context, user *User, ev Di
 			return err
 		}
 		user.Status = directoryStatus(status, user.Status)
+		if err := u.freeStaleUsername(ctx, tx, user); err != nil {
+			return err
+		}
+		if err := u.usernameTaken(ctx, tx, user); err != nil {
+			return err
+		}
 		change := privilegesChange(role, status, user)
 		user.UpdatedAt = time.Now().UTC()
 		if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE users SET username = ?, email = ?, display_name = ?, role = ?, status = ?, updated_at = ? WHERE id = ?`),
@@ -575,7 +675,7 @@ func (u *userStore) ApplyDirectoryProfile(ctx context.Context, user *User, ev Di
 				return err
 			}
 			// Whoever stays active, in another role, only signs in again.
-			if err := endGrants(ctx, u.store, tx, user.ID, user.Status == "active"); err != nil {
+			if err := endGrants(ctx, u.store, tx, user.ID, signInAgainIf(user.Status == "active")); err != nil {
 				return err
 			}
 			revoked = true
@@ -628,13 +728,21 @@ func (u *userStore) ResetDirectoryMFA(ctx context.Context, user *User, issuer st
 		return false, err
 	}
 	// As expired: the person stays and only signs in again.
-	if err := revokeSSOGrants(ctx, u.store, tx, user.ID, true); err != nil {
+	if err := revokeSSOGrants(ctx, u.store, tx, user.ID, endSignInAgain); err != nil {
 		return false, err
 	}
 	return true, commitKnown(ctx, tx)
 }
 
-func (u *userStore) CreateDirectoryUser(ctx context.Context, user *User, ev DirectoryEvent) (bool, error) {
+func (u *userStore) CreateDirectoryUser(ctx context.Context, user *User, ev DirectoryEvent) (created bool, err error) {
+	err = againAfterDeadlock(func() (err error) {
+		created, err = u.createDirectoryUser(ctx, user, ev)
+		return err
+	})
+	return created, err
+}
+
+func (u *userStore) createDirectoryUser(ctx context.Context, user *User, ev DirectoryEvent) (bool, error) {
 	created := false
 	applied, err := u.directoryWrite(ctx, user, ev, func(tx *sql.Tx) error {
 		if err := lockMissingPerson(ctx, u.store, tx, user); err != nil {
@@ -743,8 +851,10 @@ func (u *userStore) SetPendingTOTP(ctx context.Context, userID, secretEnc string
 }
 
 // EnableTOTP turns on the pending secret, still secretEnc, with fresh recovery codes, and
-// ends every grant issued before the second factor existed, the sessions as expired.
-func (u *userStore) EnableTOTP(ctx context.Context, userID, secretEnc, recoveryHashes string) error {
+// ends every grant issued before the second factor existed, the sessions as expired. In the same
+// transaction next takes the place of the session replaced, which must still exist (ErrNotFound): the
+// browser that asked is never without one.
+func (u *userStore) EnableTOTP(ctx context.Context, userID, secretEnc, recoveryHashes, replaced string, next *Session) error {
 	tx, err := u.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -754,7 +864,21 @@ func (u *userStore) EnableTOTP(ctx context.Context, userID, secretEnc, recoveryH
 	if err := oneRow(tx.ExecContext(ctx, q, true, recoveryHashes, time.Now().UTC(), userID, false, secretEnc)); err != nil {
 		return err
 	}
-	if err := endGrants(ctx, u.store, tx, userID, true); err != nil {
+	// The users row is locked: whatever else ends this session has done so, or waits.
+	var one int
+	if err := tx.QueryRowContext(ctx, u.store.rebind(`SELECT 1 FROM sessions WHERE token_hash = ? AND user_id = ?`), replaced, userID).Scan(&one); err != nil {
+		if errorsIs(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if err := endGrants(ctx, u.store, tx, userID, endSignInAgain); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE session_revocations SET ended_by = ? WHERE token_hash = ?`), string(endRenewed), replaced); err != nil {
+		return err
+	}
+	if err := insertSessionTx(ctx, u.store, tx, next); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -960,20 +1084,71 @@ func (s *sessionStore) CreateSession(ctx context.Context, sess *Session, expecte
 		if err := checkSSOFence(ctx, s.store, tx, sess.UserID, sess.SSOSession); err != nil {
 			return err
 		}
-		var hardExpires, lastActive any
-		if !sess.HardExpiresAt.IsZero() {
-			hardExpires = sess.HardExpiresAt.UTC()
+		if err := s.succeedTx(ctx, tx, sess); err != nil {
+			return err
 		}
-		if sess.LastActiveAt != nil {
-			lastActive = sess.LastActiveAt.UTC()
-		}
-		idleSecs := int64(sess.IdleTTL / time.Second)
-		if idleSecs < 0 {
-			idleSecs = 0
-		}
-		_, err := tx.ExecContext(ctx, s.store.rebind(`INSERT INTO sessions (token_hash, user_id, user_agent, ip_address, created_at, expires_at, hard_expires_at, idle_ttl_secs, last_active_at, session_kind, sso_sid, sso_issued_at, sso_generation, sso_issuer) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`), sess.TokenHash, sess.UserID, sess.UserAgent, sess.IPAddress, sess.CreatedAt, sess.ExpiresAt, hardExpires, idleSecs, lastActive, sess.SessionKind, sess.SID, sess.IssuedAt, sess.Generation, sess.Issuer)
-		return err
+		return insertSessionTx(ctx, s.store, tx, sess)
 	})
+}
+
+// succeedTx looks at the session the browser held before sess (sess.Before). A live one of the same
+// person gives way to sess, which stays the same sign-in: one browser has one session, and what ends
+// it later finds every tab. Of any other it only notes whether something had ended it.
+func (s *sessionStore) succeedTx(ctx context.Context, tx *sql.Tx, sess *Session) error {
+	if sess.Before == "" {
+		return nil
+	}
+	now := s.store.now()
+	const live = `token_hash = ? AND user_id = ? AND expires_at > ? AND (hard_expires_at IS NULL OR hard_expires_at > ?)`
+	args := []any{sess.Before, sess.UserID, now, now}
+	if err := s.store.finalizeSessionRingsTx(ctx, tx, true, live, args...); err != nil {
+		return err
+	}
+	var signIn string
+	var priorEnded bool
+	err := tx.QueryRowContext(ctx, s.store.rebind(`SELECT sign_in, prior_ended FROM sessions WHERE `+live), args...).Scan(&signIn, &priorEnded)
+	if errorsIs(err, sql.ErrNoRows) {
+		reason, err := s.endReason(ctx, tx, sess.Before)
+		sess.PriorEnded = reason == SessionEnded
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	if signIn != "" {
+		sess.SignIn, sess.PriorEnded = signIn, priorEnded
+	}
+	if err := recordSessionEndsTx(ctx, s.store, tx, now, endRenewed, live, args...); err != nil {
+		return err
+	}
+	for _, table := range []string{"session_keyring_bindings", "sessions"} {
+		if _, err := tx.ExecContext(ctx, s.store.rebind("DELETE FROM "+table+" WHERE token_hash = ?"), sess.Before); err != nil {
+			return err
+		}
+	}
+	sess.Replaced = sess.Before
+	return nil
+}
+
+func (s *sessionStore) ClearPriorEnded(ctx context.Context, tokenHash string) error {
+	_, err := s.store.db.ExecContext(ctx, s.store.rebind(`UPDATE sessions SET prior_ended = 0 WHERE token_hash = ?`), tokenHash)
+	return err
+}
+
+func insertSessionTx(ctx context.Context, st *SQLStore, tx *sql.Tx, sess *Session) error {
+	var hardExpires, lastActive any
+	if !sess.HardExpiresAt.IsZero() {
+		hardExpires = sess.HardExpiresAt.UTC()
+	}
+	if sess.LastActiveAt != nil {
+		lastActive = sess.LastActiveAt.UTC()
+	}
+	priorEnded := 0
+	if sess.PriorEnded {
+		priorEnded = 1
+	}
+	_, err := tx.ExecContext(ctx, st.rebind(`INSERT INTO sessions (token_hash, user_id, user_agent, ip_address, created_at, expires_at, hard_expires_at, idle_ttl_secs, last_active_at, session_kind, sso_sid, sso_issued_at, sso_generation, sso_issuer, sign_in, prior_ended) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`), sess.TokenHash, sess.UserID, sess.UserAgent, sess.IPAddress, sess.CreatedAt, sess.ExpiresAt, hardExpires, max(int64(sess.IdleTTL/time.Second), 0), lastActive, sess.SessionKind, sess.SID, sess.IssuedAt, sess.Generation, sess.Issuer, sess.SignIn, priorEnded)
+	return err
 }
 
 func (u *userStore) CompletePasswordChange(ctx context.Context, userID, oldHash, newHash, ip string) error {
@@ -1026,7 +1201,7 @@ func (u *userStore) ResetAdminPassword(ctx context.Context, userID, newHash stri
 // revokePasswordGrants ends every grant after a changed or reset password, the sessions as expired:
 // the person only signs in again.
 func (u *userStore) revokePasswordGrants(ctx context.Context, tx *sql.Tx, userID, details, ip string, now time.Time) error {
-	if err := endGrants(ctx, u.store, tx, userID, true); err != nil {
+	if err := endGrants(ctx, u.store, tx, userID, endSignInAgain); err != nil {
 		return err
 	}
 	_, err := tx.ExecContext(ctx, u.store.rebind(`INSERT INTO audit_records (user_id, action, resource, details, ip_address, created_at) VALUES (?, ?, ?, ?, ?, ?)`), userID, "auth.password_changed", "user", details, ip, now)
@@ -1090,7 +1265,7 @@ LEFT JOIN tenant_pending_revocations p ON p.tenant_id = t.id`
 	q := s.store.rebind(`
 SELECT s.token_hash, s.user_id, s.user_agent, s.ip_address, s.created_at, s.expires_at,
        s.hard_expires_at, s.idle_ttl_secs, s.last_active_at, s.session_kind,
-       s.sso_sid, s.sso_issued_at, s.sso_generation, s.sso_issuer, s.keyring_expected,
+       s.sso_sid, s.sso_issued_at, s.sso_generation, s.sso_issuer, s.keyring_expected, s.sign_in, s.prior_ended,
        u.id, u.username, u.email, u.display_name, u.password_hash,
        u.role, u.status, u.sso_provider, u.sso_subject, u.org_id,
        u.totp_secret_enc, u.totp_enabled, u.recovery_codes_hash,
@@ -1108,7 +1283,7 @@ WHERE s.token_hash = ?
 	dest := []any{
 		&sess.TokenHash, &sess.UserID, &sess.UserAgent, &sess.IPAddress,
 		&sess.CreatedAt, &sess.ExpiresAt, &hardExpires, &idleSecs, &lastActive, &sess.SessionKind,
-		&sess.SID, &sess.IssuedAt, &sess.Generation, &sess.Issuer, &sess.KeyringState,
+		&sess.SID, &sess.IssuedAt, &sess.Generation, &sess.Issuer, &sess.KeyringState, &sess.SignIn, &sess.PriorEnded,
 		&user.ID, &user.Username, &user.Email, &user.DisplayName, &user.PasswordHash,
 		&user.Role, &user.Status, &user.SSOProvider, &user.SSOSubject, &user.OrgID,
 		&user.TOTPSecretEnc, &user.TOTPEnabled, &user.RecoveryCodesHash,
@@ -1268,7 +1443,7 @@ WHERE s.token_hash IN (` + placeholders + `)
 
 func (s *sessionStore) getSession(ctx context.Context, tokenHash string, allowRetry bool) (*Session, error) {
 	q := s.store.rebind(`
-SELECT token_hash, user_id, user_agent, ip_address, created_at, expires_at, hard_expires_at, idle_ttl_secs, last_active_at, session_kind, sso_sid, sso_issued_at, sso_generation, sso_issuer, keyring_expected
+SELECT token_hash, user_id, user_agent, ip_address, created_at, expires_at, hard_expires_at, idle_ttl_secs, last_active_at, session_kind, sso_sid, sso_issued_at, sso_generation, sso_issuer, keyring_expected, sign_in, prior_ended
 FROM sessions WHERE token_hash = ?
 `)
 	var sess Session
@@ -1277,7 +1452,7 @@ FROM sessions WHERE token_hash = ?
 	err := s.store.db.QueryRowContext(ctx, q, tokenHash).Scan(
 		&sess.TokenHash, &sess.UserID, &sess.UserAgent, &sess.IPAddress,
 		&sess.CreatedAt, &sess.ExpiresAt, &hardExpires, &idleSecs, &lastActive, &sess.SessionKind,
-		&sess.SID, &sess.IssuedAt, &sess.Generation, &sess.Issuer, &sess.KeyringState,
+		&sess.SID, &sess.IssuedAt, &sess.Generation, &sess.Issuer, &sess.KeyringState, &sess.SignIn, &sess.PriorEnded,
 	)
 	sess.ExportOnly = strings.HasPrefix(sess.TokenHash, ExportSessionPrefix)
 	now := s.store.now()
@@ -1542,12 +1717,12 @@ func pauseGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string) e
 
 // deleteGrants revokes every grant the user holds, including sessions that had only expired.
 func deleteGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string) error {
-	return endGrants(ctx, st, tx, userID, false)
+	return endGrants(ctx, st, tx, userID, endRevoked)
 }
 
-// endGrants is deleteGrants; expired ends the sessions as expired instead (the app keeps its data
-// and asks for a new sign-in) and leaves every earlier record as it is.
-func endGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string, expired bool) error {
+// endGrants is deleteGrants; any other end ends the sessions as expired instead (the app keeps its
+// data and asks for a new sign-in) and never weakens an earlier record.
+func endGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string, end sessionEnd) error {
 	if err := st.finalizeSessionRingsTx(ctx, tx, true, `user_id = ?`, userID); err != nil {
 		return err
 	}
@@ -1555,13 +1730,11 @@ func endGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string, exp
 		return err
 	}
 	now := time.Now()
-	if err := recordSessionEndsTx(ctx, st, tx, now, expired, `user_id = ?`, userID); err != nil {
+	if err := recordSessionEndsTx(ctx, st, tx, now, end, `user_id = ?`, userID); err != nil {
 		return err
 	}
-	if !expired {
-		if err := upgradeExpiredTombstonesTx(ctx, st, tx, userID, "", now); err != nil {
-			return err
-		}
+	if err := strengthenTombstonesTx(ctx, st, tx, userID, "", now, end); err != nil {
+		return err
 	}
 	// e2ee_pairings: a pending QR offer is a short-lived grant of the account's encryption keys.
 	for _, table := range []string{"sessions", "mfa_challenges", "device_pairings", "push_subscriptions", "e2ee_pairings"} {
@@ -1572,31 +1745,51 @@ func endGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string, exp
 	return nil
 }
 
+// ExpiredSessionBatch bounds one CleanExpiredSessions.
+const ExpiredSessionBatch = 500
+
 // CleanExpiredSessions tombstones each expired session as expired before it goes, so a client
-// that was offline past the TTL still hears session_expired.
-func (s *sessionStore) CleanExpiredSessions(ctx context.Context) error {
+// that was offline past the TTL still hears session_expired. It takes up to ExpiredSessionBatch and
+// returns how many.
+func (s *sessionStore) CleanExpiredSessions(ctx context.Context) (int, error) {
+	const expired = `(expires_at <= ? OR (hard_expires_at IS NOT NULL AND hard_expires_at <= ?))`
+	now := s.store.now()
+	rows, err := s.store.db.QueryContext(ctx, s.store.rebind(`SELECT token_hash FROM sessions WHERE `+expired+` LIMIT ?`), now, now, ExpiredSessionBatch)
+	if err != nil {
+		return 0, err
+	}
+	hashes, err := scanStrings(rows)
+	if err != nil {
+		return 0, err
+	}
 	tx, err := s.store.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer tx.Rollback()
-	now := s.store.now()
-	if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM session_revocations WHERE expires_at <= ?`), now.Unix()); err != nil {
-		return err
+	if len(hashes) == 0 {
+		if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM session_revocations WHERE expires_at <= ?`), now.Unix()); err != nil {
+			return 0, err
+		}
+		return 0, tx.Commit()
 	}
-	if _, err := tx.ExecContext(ctx, s.store.rebind(`
-INSERT INTO session_revocations (token_hash, revoked_at, expires_at, expired, user_id, sso_sid)
-SELECT token_hash, ?, ?, 1, user_id, sso_sid FROM sessions WHERE expires_at <= ? OR (hard_expires_at IS NOT NULL AND hard_expires_at <= ?)
-ON CONFLICT (token_hash) DO NOTHING`), now.Unix(), now.Add(RevocationTombstoneTTL).Unix(), now, now); err != nil {
-		return err
+	args := make([]any, 0, len(hashes)+2)
+	for _, h := range hashes {
+		args = append(args, h)
 	}
-	if err := s.store.finalizeSessionRingsTx(ctx, tx, true, `expires_at <= ? OR (hard_expires_at IS NOT NULL AND hard_expires_at <= ?)`, now, now); err != nil {
-		return err
+	args = append(args, now, now)
+	where := `token_hash IN (` + strings.TrimSuffix(strings.Repeat("?,", len(hashes)), ",") + `) AND ` + expired
+	// It locks the sessions first, so none of them is extended between its record and its end.
+	if err := s.store.finalizeSessionRingsTx(ctx, tx, true, where, args...); err != nil {
+		return 0, err
 	}
-	if _, err := tx.ExecContext(ctx, s.store.rebind("DELETE FROM sessions WHERE expires_at <= ? OR (hard_expires_at IS NOT NULL AND hard_expires_at <= ?)"), now, now); err != nil {
-		return err
+	if err := recordSessionEndsTx(ctx, s.store, tx, now, endTime, where, args...); err != nil {
+		return 0, err
 	}
-	return tx.Commit()
+	if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM sessions WHERE `+where), args...); err != nil {
+		return 0, err
+	}
+	return len(hashes), tx.Commit()
 }
 
 func (s *sessionStore) CreateMFAChallenge(ctx context.Context, challenge *MFAChallenge, expectedPasswordHash string) error {

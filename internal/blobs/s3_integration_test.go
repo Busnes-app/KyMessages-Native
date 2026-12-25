@@ -54,7 +54,7 @@ func TestS3StoreVersionedIntegration(t *testing.T) {
 	png := []byte("\x89PNG\r\n\x1a\nnot really an image")
 	var firstVersion string
 	for _, k := range []struct{ org, key string }{{orgA, "att_first"}, {orgA, "att_second"}, {orgB, "att_first"}} {
-		res, err := st.Put(k.org, k.key, bytes.NewReader(png), 1<<20, PutOptions{})
+		res, err := st.Put(context.Background(), k.org, k.key, bytes.NewReader(png), 1<<20, PutOptions{})
 		if err != nil || res.VersionID == "" || res.MimeType != "application/octet-stream" {
 			t.Fatalf("put %v: %+v %v", k, res, err)
 		}
@@ -65,7 +65,7 @@ func TestS3StoreVersionedIntegration(t *testing.T) {
 	if vs, err := st.VersionState(t.Context(), orgA, "att_first", firstVersion); err != nil || vs != (VersionState{RecordedPresent: true, RecordedCurrent: true}) {
 		t.Fatalf("current version state: %+v %v", vs, err)
 	}
-	if _, err := st.Put(orgA, "att_first", bytes.NewReader(png), 1<<20, PutOptions{}); !errors.Is(err, s3.ErrAlreadyExists) {
+	if _, err := st.Put(context.Background(), orgA, "att_first", bytes.NewReader(png), 1<<20, PutOptions{}); !errors.Is(err, s3.ErrAlreadyExists) {
 		t.Fatal("a key was written twice", err)
 	}
 	body, _, err := client.Get(t.Context(), path(orgA, "att_first"), "")
@@ -77,7 +77,7 @@ func TestS3StoreVersionedIntegration(t *testing.T) {
 	if bytes.Contains(raw, png[8:]) {
 		t.Fatal("the provider holds plaintext")
 	}
-	f, size, err := st.Open(orgA, "att_first", int64(len(png)))
+	f, size, err := st.Open(context.Background(), orgA, "att_first", int64(len(png)), "reader")
 	if err != nil || size != int64(len(png)) {
 		t.Fatal(size, err)
 	}
@@ -90,14 +90,14 @@ func TestS3StoreVersionedIntegration(t *testing.T) {
 	if _, err := client.Put(t.Context(), path(orgB, "att_copied1"), bytes.NewReader(raw), int64(len(raw))); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := st.Open(orgB, "att_copied1", int64(len(png))); !errors.Is(err, errObjectIntegrity) {
+	if _, _, err := st.Open(context.Background(), orgB, "att_copied1", int64(len(png)), "reader"); !errors.Is(err, errObjectIntegrity) {
 		t.Fatal("cross-org copy served", err)
 	}
 	// A member's delete keeps the data version; Erase removes it and the marker.
 	if err := st.Delete(orgA, "att_first"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := st.Open(orgA, "att_first", int64(len(png))); !errors.Is(err, os.ErrNotExist) {
+	if _, _, err := st.Open(context.Background(), orgA, "att_first", int64(len(png)), "reader"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("deleted file served", err)
 	}
 	if v := versions(orgA, "att_first"); len(v) != 2 {
@@ -124,7 +124,7 @@ func TestS3StoreVersionedIntegration(t *testing.T) {
 	if v := versions(orgA, ""); len(v) != 0 {
 		t.Fatalf("purge left versions: %+v", v)
 	}
-	if f, _, err := st.Open(orgB, "att_first", int64(len(png))); err != nil {
+	if f, _, err := st.Open(context.Background(), orgB, "att_first", int64(len(png)), "reader"); err != nil {
 		t.Fatal("purge reached another org", err)
 	} else {
 		f.Close()

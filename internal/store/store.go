@@ -103,6 +103,8 @@ type Store interface {
 	GuestSessions() *GuestSessionStore
 	Driver() string
 	Ping(ctx context.Context) error
+	// Reachable is Ping for a probe: ErrPoolBusy when it only waited for a free connection.
+	Reachable(ctx context.Context) error
 	Close() error
 }
 
@@ -468,7 +470,7 @@ type UserStore interface {
 	// session, MFA challenge and pairing) or disable. Each is ErrNotFound when the account
 	// is not in the expected state.
 	SetPendingTOTP(ctx context.Context, userID, secretEnc string) error
-	EnableTOTP(ctx context.Context, userID, secretEnc, recoveryHashes string) error
+	EnableTOTP(ctx context.Context, userID, secretEnc, recoveryHashes, replaced string, next *Session) error
 	DisableTOTP(ctx context.Context, userID string) error
 	DeleteUser(ctx context.Context, id string) error
 	ListUsers(ctx context.Context, offset, limit int, filter UserFilter) ([]*User, int, error)
@@ -484,6 +486,12 @@ type SessionStore interface {
 	SSOLogoutAccount(ctx context.Context, subject, orgID string) (string, error)
 	// ApplySSOSignInAgain is ApplySSOLogout with the sessions ended as expired, not as revoked.
 	ApplySSOSignInAgain(ctx context.Context, issuer, subject, orgID, sid, jti string, issuedAt int64) (string, []string, error)
+	ApplySSOOrgPause(ctx context.Context, issuer, subject, orgID, sid, jti string, issuedAt int64) (string, []string, error)
+	// SessionEndReason is what the browser whose cookie names an ended session is told: SessionEnded,
+	// SessionRanOut, SessionRenewed or "".
+	SessionEndReason(ctx context.Context, tokenHash string) (string, error)
+	// ClearPriorEnded forgets Session.PriorEnded: the browser deleted what it stored before.
+	ClearPriorEnded(ctx context.Context, tokenHash string) error
 	CreateSession(ctx context.Context, s *Session, expectedPasswordHash string) error
 	GetSession(ctx context.Context, tokenHash string) (*Session, error)
 	// TouchSession slides a session's idle expiry forward (never past its hard cap) and records activity.
@@ -510,7 +518,7 @@ type SessionStore interface {
 	// PauseUserGrants ends what a member of an org that stopped serving still has running, but
 	// keeps their sessions and push registrations, which the org check refuses until it serves.
 	PauseUserGrants(ctx context.Context, userID string) error
-	CleanExpiredSessions(ctx context.Context) error
+	CleanExpiredSessions(ctx context.Context) (int, error)
 	CreateMFAChallenge(ctx context.Context, challenge *MFAChallenge, expectedPasswordHash string) error
 	ConsumeMFAChallenge(ctx context.Context, tokenHash string) (userID, passwordHash string, err error)
 }

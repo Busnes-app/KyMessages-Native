@@ -177,12 +177,16 @@ export async function initKeyring(settings: KeyringSettings, who: KeyringAccount
   }
 }
 
-/** Sign-out, back-channel logout or a revoked session: the cached key and any seed go. */
-export async function clearKeyring(): Promise<void> {
+/** The session is over: this tab forgets the key and any sign-in it had begun. */
+export function closeKeyring(): void {
   loaded = undefined;
   account = undefined;
   sessionStorage.removeItem(PENDING_KEY);
   set({ kind: 'off' });
+}
+
+/** The key cached in this browser goes. Every tab shares it: only under the lock of localData.ts. */
+export async function forgetKey(): Promise<void> {
   try {
     await clearCachedKek(keyringStore());
   } catch {

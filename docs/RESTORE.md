@@ -183,7 +183,7 @@ Multi mode runs several replicas on one PostgreSQL database. The capsule schedul
   `unexpected` in its log line, keeping it charged and findable by erasure until an operator
   resolves it. If it made the recorded version itself current again with no live attachment
   row, the sweep cannot tell that from a hide that failed: it writes a delete marker over it
-  again, which starts the bucket's 35-day clock. Under lifecycle erasure (hosted) a restore can
+  again, which starts the bucket's 32-day clock. Under lifecycle erasure (hosted) a restore can
   also bring back queued deletes and unpurged orgs whose objects the bucket has since removed;
   the sweep and the org purge confirm removal by listing versions and then finish them, and an
   object a restore made current again under a queued erasure is hidden again. The capsule attachment mirror remains

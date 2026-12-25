@@ -4,7 +4,7 @@ import { afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import { App } from './App';
 import { loadPQCFrom } from './pqc/index';
-import { clearKeyring } from './chat/keyring';
+import { closeKeyring, forgetKey } from './chat/keyring';
 
 vi.mock('./chat/e2ee', async () => ({
   ...await import('./chat/e2eeFake'),
@@ -12,7 +12,7 @@ vi.mock('./chat/e2ee', async () => ({
 }));
 vi.mock('./chat/keyring', async (original) => {
   const real = await original<typeof import('./chat/keyring')>();
-  return { ...real, clearKeyring: vi.fn(real.clearKeyring) };
+  return { ...real, closeKeyring: vi.fn(real.closeKeyring), forgetKey: vi.fn(real.forgetKey) };
 });
 
 beforeAll(async () => {
@@ -40,16 +40,18 @@ it('waits out a 503 from /api/auth/me without signing out or dropping the keyrin
     if (url === '/api/sso/kyidentity/login') return json({ error: 'Suite sign-in is unavailable' }, 502);
     return json({ error: 'not stubbed' }, 404);
   }));
-  vi.mocked(clearKeyring).mockClear();
+  vi.mocked(closeKeyring).mockClear();
+  vi.mocked(forgetKey).mockClear();
   render(<App />);
   expect(await screen.findByText(/temporarily unavailable/)).toBeTruthy();
   await waitFor(() => expect(calls.filter((u) => u === '/api/auth/me').length).toBeGreaterThanOrEqual(2), { timeout: 5000 });
-  expect(clearKeyring).not.toHaveBeenCalled();
+  expect(closeKeyring).not.toHaveBeenCalled();
+  expect(forgetKey).not.toHaveBeenCalled();
   expect(calls).not.toContain('/api/sso/kyidentity/login');
 
   // Once the server answers (here: really signed out), it goes on as before.
   down = false;
-  await waitFor(() => expect(clearKeyring).toHaveBeenCalled(), { timeout: 10000 });
+  await waitFor(() => expect(forgetKey).toHaveBeenCalled(), { timeout: 10000 });
   await waitFor(() => expect(screen.queryByText(/temporarily unavailable/)).toBeNull());
   await waitFor(() => expect(calls).toContain('/api/sso/kyidentity/login')); // sign-in starts as before
 });
@@ -71,11 +73,13 @@ it.each([
     if (url === '/api/settings') return json({ app_name: 'KyMessages', chat_url: '', sign_in_mode: 'hosted', keyring });
     return json({ error: 'not stubbed' }, 404);
   }));
-  vi.mocked(clearKeyring).mockClear();
+  vi.mocked(closeKeyring).mockClear();
+  vi.mocked(forgetKey).mockClear();
   render(<App />);
   expect(await screen.findByText(/temporarily unavailable/)).toBeTruthy();
   await waitFor(() => expect(calls.filter((u) => u === '/api/auth/me').length).toBeGreaterThanOrEqual(2), { timeout: 5000 });
-  expect(clearKeyring).not.toHaveBeenCalled();
+  expect(closeKeyring).not.toHaveBeenCalled();
+  expect(forgetKey).not.toHaveBeenCalled();
   expect(calls).not.toContain('/api/sso/kyidentity/login');
 });
 
@@ -94,9 +98,10 @@ it('clears the keyring key on authenticated:false while /api/settings is unavail
     if (url === '/api/sso/kyidentity/login') return json({ error: 'Suite sign-in is unavailable' }, 502);
     return json({ error: 'not stubbed' }, 404);
   }));
-  vi.mocked(clearKeyring).mockClear();
+  vi.mocked(closeKeyring).mockClear();
+  vi.mocked(forgetKey).mockClear();
   render(<App />);
-  await waitFor(() => expect(clearKeyring).toHaveBeenCalled());
+  await waitFor(() => expect(forgetKey).toHaveBeenCalled());
   expect(await screen.findByText(/temporarily unavailable/)).toBeTruthy();
   await waitFor(() => expect(calls.filter((u) => u === '/api/settings').length).toBeGreaterThanOrEqual(2), { timeout: 5000 });
   expect(calls).not.toContain('/api/sso/kyidentity/login');
@@ -118,11 +123,13 @@ it('waits with authenticated:true while /api/settings is unavailable', async () 
     if (url === '/api/settings') return json({ error: 'unavailable', code: 'unavailable' }, 503, { 'Retry-After': '1' });
     return json({ error: 'not stubbed' }, 404);
   }));
-  vi.mocked(clearKeyring).mockClear();
+  vi.mocked(closeKeyring).mockClear();
+  vi.mocked(forgetKey).mockClear();
   render(<App />);
   expect(await screen.findByText(/temporarily unavailable/)).toBeTruthy();
   await waitFor(() => expect(calls.filter((u) => u === '/api/settings').length).toBeGreaterThanOrEqual(2), { timeout: 5000 });
-  expect(clearKeyring).not.toHaveBeenCalled();
+  expect(closeKeyring).not.toHaveBeenCalled();
+  expect(forgetKey).not.toHaveBeenCalled();
 });
 
 // A 403 org_not_active is no sign-out either: the page says what is wrong and whom to ask, keeps
@@ -147,7 +154,8 @@ it('says that the organization is not active, asks again slowly, and goes on onc
     return json({ error: 'not stubbed' }, 404);
   }));
   const asked = () => calls.filter((u) => u === '/api/auth/me').length;
-  vi.mocked(clearKeyring).mockClear();
+  vi.mocked(closeKeyring).mockClear();
+  vi.mocked(forgetKey).mockClear();
   try {
     render(<App />);
     expect(await screen.findByText('Your organization isn’t active in KyMessages')).toBeTruthy();
@@ -158,7 +166,8 @@ it('says that the organization is not active, asks again slowly, and goes on onc
     await act(() => vi.advanceTimersByTimeAsync(6_000));
     expect(asked()).toBe(2);
     expect(screen.getByText('Your organization isn’t active in KyMessages')).toBeTruthy();
-    expect(clearKeyring).not.toHaveBeenCalled();
+    expect(closeKeyring).not.toHaveBeenCalled();
+    expect(forgetKey).not.toHaveBeenCalled();
     expect(calls).not.toContain('/api/sso/kyidentity/login');
     // Another answer replaces the notice, and it comes back with the next one.
     down = true;
@@ -169,12 +178,14 @@ it('says that the organization is not active, asks again slowly, and goes on onc
     await act(() => vi.advanceTimersByTimeAsync(31_000));
     expect(screen.getByText('Your organization isn’t active in KyMessages')).toBeTruthy();
     expect(screen.queryByText(/temporarily unavailable/)).toBeNull();
-    expect(clearKeyring).not.toHaveBeenCalled();
+    expect(closeKeyring).not.toHaveBeenCalled();
+    expect(forgetKey).not.toHaveBeenCalled();
     active = true;
     await act(() => vi.advanceTimersByTimeAsync(31_000));
     await waitFor(() => expect(screen.queryByText(/isn’t active/)).toBeNull());
     expect(await screen.findByRole('button', { name: 'Sign out' })).toBeTruthy();
-    expect(clearKeyring).not.toHaveBeenCalled();
+    expect(closeKeyring).not.toHaveBeenCalled();
+    expect(forgetKey).not.toHaveBeenCalled();
   } finally {
     vi.useRealTimers();
   }

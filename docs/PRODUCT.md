@@ -42,7 +42,7 @@ archived under `docs/superpowers/`.
 - Direct messages, group channels, threads, reactions, mentions (`@username`, `@here`, `@channel`),
   typing indicators, read receipts, unread badges, and message search that runs on the device: each
   browser indexes the messages it has read in IndexedDB, encrypted at rest, and deletes the index
-  on sign-out. A browser finds only what it has read. The server has no search endpoint.
+  with its encryption keys (below). A browser finds only what it has read. The server has no search endpoint.
 - The web app keeps a message, encrypted in the browser, until the server confirms it. After a
   reload it goes out by itself within 5 minutes of pressing Send; later, when it was refused or not
   encrypted yet, or when someone was added to the conversation since, it waits for Retry or Dismiss. Sign-out deletes what is kept. Edits, the Android app and
@@ -141,6 +141,17 @@ archived under `docs/superpowers/`.
   subscriptions even when role/status are unchanged or a newer profile event arrived first. The
   sessions end as expired: the apps keep their data and ask for a new sign-in. A changed role
   (directory or SCIM) ends them the same way.
+- A browser deletes its encryption keys, unsent messages and search index when something ended its
+  session: a sign-out, "Revoke sessions", a new password, two-step sign-in or another role; at the
+  latest when it next opens Chat, also when that is by a new sign-in. When the session only ran out (hosted: 8 hours idle or 24 hours;
+  self-hosted: 7 days) or the org is paused, it keeps them, hosted for 30 days by the server's clock, so
+  signing in again goes on with the same device. Self-hosted there is no time limit: no keyring brings the
+  key back there. Another person signing in there deletes them before Chat opens. A browser that cannot learn the reason
+  (its cookies are gone, the server was restored) keeps them the same way. Until a deletion that is due has
+  worked, Chat does not open in that browser and says so. The push subscription and the choice to show
+  room names in notifications go with them.
+  Its cookies stay 30 days longer than the session, also after a sign-out, hosted and self-hosted, and open
+  nothing by then. Signing in again in the same browser replaces its session: one browser has one.
   Reset replay is tracked independently so a duplicate preserves subsequent sign-ins. Reset, deletion and installer-managed
   directory events compare the account's org binding before acting.
 - Primary sign-in via KyIdentity OIDC (`KY_KYIDENTITY_*`) with PKCE and step-up freshness checks
@@ -175,6 +186,9 @@ archived under `docs/superpowers/`.
   5 minutes, `/readyz` says `"tenancy_sync":"failing"` (still 200; at 24 hours it answers 503): watch
   for that text. An org the list stops naming is held offline with its data kept, never purged, and a
   sanity guard stops a short or empty list from taking many orgs offline.
+- Probes: `/livez` for liveness (the process answers) and `/readyz` for start-up and readiness. `/readyz` answers
+  503 `database_down` once the database has not answered for 30 seconds. `/api/settings` is no probe:
+  it hides database errors and answers 200 when the directory is out of date.
 - In `KY_TENANCY_MODE=multi`, KyIdentity's `user.erased` (a member used Delete everything) deletes
   that person's data: account, bots, attachments, and owned rooms or DMs nobody else uses.
   Shared rooms pass to their longest-standing room admin, else longest-standing member; other
