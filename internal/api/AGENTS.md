@@ -48,7 +48,7 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   the answer is 503 and nothing counts (`sso.ErrLogoutUnchecked`, `TestLogoutDuringAKeyOutageIsNotAnInvalidToken`,
   `TestLogoutAfterAKeyRotationIsAcceptedOnRetry`). Accepted logout publishes session-specific WS revocations
   across pods. A logout with `ky_reason: "org_not_active"` (KyIdentity ended the
-  sign-ins because of the org, not the person) revokes nothing. If the org (multi mode) or the person is not active, the sessions stay, refused. If both still are,
+  sign-ins because of the org, not the person) revokes nothing. First of all it ends the export-only sessions it names, as expired, and refuses such a sign-in under way, whatever this server knows of the org (`EndExportSessions`, `TestLogoutCausedByTheOrgEndsTheExport`). If the org (multi mode) or the person is not active, the sessions stay, refused. If both still are,
   the directory update that pauses the person may be late or lost: it ends the sessions it names as expired (as `sign_in_again` below) before it answers, and takes the person out of their calls; bots have no session and stop with the pause
   (`refusedMeanwhile`, `TestLogoutBeforeThePersonIsPausedExpiresTheSession`, `TestSingleModeLogoutBeforeTheAppIsTurnedOff`). The subject must belong to the token's org (400 otherwise, as
   for a sign-out); an unknown one is answered 200 and reads nothing (`SSOLogoutAccount`), but records the fence for a first sign-in under way. `refreshOrgStatus` applies

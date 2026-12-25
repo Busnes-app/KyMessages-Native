@@ -15,7 +15,12 @@ func (s *sessionStore) SSOGeneration(ctx context.Context) (int64, error) {
 }
 
 // subjectFenced holds for a sign-in (sid, sid, issued at, generation) that a subject fence r ends.
-const subjectFenced = `((r.sid <> '' AND (r.sid = ? OR ? = '')) OR (r.sid = '' AND (r.issued_before >= ? OR r.generation > ?)))`
+// exportFenced is the same for an export-only one and the fences of EndExportSessions, whose sid starts
+// with ExportSessionPrefix: they mean nothing to any other sign-in.
+const (
+	subjectFenced = `(r.sid NOT LIKE '` + ExportSessionPrefix + `%' AND ((r.sid <> '' AND (r.sid = ? OR ? = '')) OR (r.sid = '' AND (r.issued_before >= ? OR r.generation > ?))))`
+	exportFenced  = `((r.sid LIKE '` + ExportSessionPrefix + `_%' AND (SUBSTR(r.sid, 8) = ? OR ? = '')) OR (r.sid = '` + ExportSessionPrefix + `' AND (r.issued_before >= ? OR r.generation > ?)))`
+)
 
 // Every issuance holds the user row through its fence check and commit. Logout takes the
 // same row, so either the new grant is swept or it observes the committed revocation.
@@ -30,14 +35,23 @@ func checkSSOFence(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string,
 	if count > 0 {
 		return ErrNotFound
 	}
-	err = tx.QueryRowContext(ctx, st.rebind(`SELECT COUNT(*) FROM sso_subject_revocations r JOIN users u ON u.id = ?
-        WHERE u.sso_provider = 'kyidentity' AND r.subject = u.sso_subject AND r.org_id = u.org_id AND (r.issuer = ? OR ? = '')
-        AND `+subjectFenced),
-		userID, binding.Issuer, binding.Issuer, binding.SID, binding.SID, binding.IssuedAt, binding.Generation).Scan(&count)
-	if err == nil && count > 0 {
-		return ErrNotFound
+	fences := []string{subjectFenced}
+	if binding.ExportOnly {
+		fences = append(fences, exportFenced)
 	}
-	return err
+	for _, fenced := range fences {
+		err := tx.QueryRowContext(ctx, st.rebind(`SELECT COUNT(*) FROM sso_subject_revocations r JOIN users u ON u.id = ?
+        WHERE u.sso_provider = 'kyidentity' AND r.subject = u.sso_subject AND r.org_id = u.org_id AND (r.issuer = ? OR ? = '')
+        AND `+fenced),
+			userID, binding.Issuer, binding.Issuer, binding.SID, binding.SID, binding.IssuedAt, binding.Generation).Scan(&count)
+		if err != nil {
+			return err
+		}
+		if count > 0 {
+			return ErrNotFound
+		}
+	}
+	return nil
 }
 
 // The identity row exists before an account does. Both logout and grant issuance lock it
@@ -143,13 +157,9 @@ func revokeSSOGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID strin
 	return endGrants(ctx, st, tx, userID, end)
 }
 
-func (s *sessionStore) SSOLogoutAccount(ctx context.Context, subject, orgID string) (string, error) {
-	return ssoLogoutAccount(ctx, s.store, s.store.db, subject, orgID)
-}
-
-func ssoLogoutAccount(ctx context.Context, st *SQLStore, q interface {
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
-}, subject, orgID string) (string, error) {
+// ssoLogoutAccount is the account a verified logout of subject in orgID is for: "" when there is
+// none, ErrNotFound when the subject belongs to another org.
+func ssoLogoutAccount(ctx context.Context, st *SQLStore, q *sql.Tx, subject, orgID string) (string, error) {
 	var userID, accountOrg string
 	var count int
 	if err := q.QueryRowContext(ctx, st.rebind(`SELECT COUNT(*),COALESCE(MAX(id),''),COALESCE(MAX(org_id),'') FROM users WHERE sso_provider='kyidentity' AND sso_subject=?`), subject).Scan(&count, &userID, &accountOrg); err != nil {
@@ -177,6 +187,46 @@ func (s *sessionStore) ApplySSOSignInAgain(ctx context.Context, issuer, subject,
 // browsers keep their data too.
 func (s *sessionStore) ApplySSOOrgPause(ctx context.Context, issuer, subject, orgID, sid, jti string, issuedAt int64) (string, []string, error) {
 	return s.applySSOLogout(ctx, issuer, subject, orgID, sid, jti, issuedAt, endOrg)
+}
+
+// EndExportSessions ends the export-only sessions that a logout names, as expired, and refuses such a
+// sign-in under way. The person's other sessions, and the logout's jti, are left alone. It answers the
+// account the logout is for: "" when there is none, ErrNotFound when the subject belongs to another org.
+func (s *sessionStore) EndExportSessions(ctx context.Context, issuer, subject, orgID, sid string, issuedAt int64) (string, error) {
+	tx, err := s.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	if err := lockSSOIdentity(ctx, s.store, tx, subject, orgID); err != nil {
+		return "", err
+	}
+	userID, err := ssoLogoutAccount(ctx, s.store, tx, subject, orgID)
+	if err != nil || userID == "" { // nobody without an account signs in to export
+		return "", err
+	}
+	if _, err := tx.ExecContext(ctx, s.store.rebind(`UPDATE users SET id=id WHERE id=?`), userID); err != nil {
+		return "", err
+	}
+	if err := recordSubjectFence(ctx, s.store, tx, issuer, subject, orgID, ExportSessionPrefix+sid, issuedAt); err != nil {
+		return "", err
+	}
+	predicate := "user_id = ? AND token_hash LIKE '" + ExportSessionPrefix + "%'"
+	args := []any{userID}
+	if sid != "" {
+		predicate += " AND (sso_sid = ? OR sso_sid = '')"
+		args = append(args, sid)
+	}
+	if err := s.store.finalizeSessionRingsTx(ctx, tx, true, predicate, args...); err != nil {
+		return "", err
+	}
+	if err := recordSessionEndsTx(ctx, s.store, tx, time.Now(), endOrg, predicate, args...); err != nil {
+		return "", err
+	}
+	if _, err := tx.ExecContext(ctx, s.store.rebind("DELETE FROM sessions WHERE "+predicate), args...); err != nil {
+		return "", err
+	}
+	return userID, tx.Commit()
 }
 
 func (s *sessionStore) applySSOLogout(ctx context.Context, issuer, subject, orgID, sid, jti string, issuedAt int64, end sessionEnd) (string, []string, error) {

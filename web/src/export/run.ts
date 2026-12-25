@@ -28,6 +28,7 @@ const WAITS_MS = [2_000, 5_000, 10_000, 20_000, 30_000];
 /** The export cannot go on: what it has so far is still handed over, and the message says why. */
 class Stopped extends Error {}
 const SIGNED_OUT = 'Your sign-in ended before the export was complete. Sign in again and export the rooms that are missing.';
+const NO_ACCESS = 'Your access has ended, so the export is not complete.';
 const AWAY = 'The server could not be reached, so the export is not complete. Try again later and export the rooms that are missing.';
 
 /** The status of an answer, 0 for no answer at all, undefined for anything that is not about the server. */
@@ -52,6 +53,9 @@ export interface ExportRequest {
   onProgress: (p: Progress) => void;
   /** The sign-in ended. Answers true once the same person is signed in again, false to stop here (also when cancelled). */
   onSignedOut: () => Promise<boolean>;
+  /** Asked before each zip is handed over. Fails with a 401 when nobody is signed in, and cancels
+   * the export when it is somebody else. */
+  checkPerson: () => Promise<void>;
   /** Takes each finished zip. The export goes on once it answers, and keeps nothing of a part it handed over. */
   onPart: (zip: Blob, name: string, last: boolean) => Promise<void> | void;
   partBytes?: number;
@@ -76,8 +80,9 @@ function diskName(name: string): string {
   return short.join('').replace(/[. ]+$/, '_');
 }
 
-/** Runs the export; answers up to when it goes, how much is missing and, when it had to stop early, why. */
-export async function runExport(req: ExportRequest): Promise<{ upTo: Date; problems: number; stopped?: string }> {
+/** Runs the export; answers up to when it goes, how much is missing, whether anything is or may be,
+ * and, when it had to stop early, why. */
+export async function runExport(req: ExportRequest): Promise<{ upTo: Date; problems: number; incomplete: boolean; stopped?: string }> {
   const { signal, partBytes = PART_BYTES, rangeSize = RANGE } = req;
 
   // --- Asking the server ---
@@ -101,7 +106,7 @@ export async function runExport(req: ExportRequest): Promise<{ upTo: Date; probl
           });
           if (await renewing) continue;
         }
-        if (status === 401 || status === 403) throw new Stopped(SIGNED_OUT);
+        if (status === 401 || status === 403) throw new Stopped(status === 403 ? NO_ACCESS : SIGNED_OUT);
         if (!busy(status)) throw e;
         if (i < WAITS_MS.length) await sleep(WAITS_MS[i++], signal);
         // A 500 is about what was asked for; anything else is the server as a whole.
@@ -135,11 +140,33 @@ export async function runExport(req: ExportRequest): Promise<{ upTo: Date; probl
 
   let zip = new ZipWriter(at);
   let parts = 0;
+  let stopped: Stopped | undefined;
+  let incomplete: boolean | undefined; // known once every room was read
+  // Nothing is handed over while it is open who is signed in, except once the export has stopped:
+  // then one question is enough, because only somebody else's sign-in keeps the person from what was read.
+  const checkPerson = async () => {
+    let ask = !stopped;
+    try {
+      while (ask) {
+        if (renewing && !(await renewing)) throw new Stopped(SIGNED_OUT);
+        await patient(req.checkPerson);
+        ask = renewing !== undefined; // another request found the sign-in ended meanwhile
+      }
+      if (!stopped) return;
+    } catch (e) {
+      signal.throwIfAborted();
+      if (incomplete === undefined) stopped = e instanceof Stopped ? e : new Stopped(AWAY); // else everything was read
+    }
+    await req.checkPerson().catch(() => undefined);
+  };
   const closePart = async (last: boolean) => {
+    await checkPerson();
+    signal.throwIfAborted();
     parts++;
     const done = zip.finish();
     zip = new ZipWriter(at);
-    await req.onPart(done, last && parts === 1 ? `${base}.zip` : `${base}-part-${parts}.zip`, last);
+    // The name of the last file says whether everything asked for is in the export.
+    await req.onPart(done, `${base}${last && parts === 1 ? '' : `-part-${parts}`}${last && incomplete ? '-incomplete' : ''}.zip`, last);
     signal.throwIfAborted();
   };
   const full = (next: number) => zip.count > 0 && (zip.size + next > partBytes || zip.count >= PART_FILES);
@@ -162,7 +189,6 @@ export async function runExport(req: ExportRequest): Promise<{ upTo: Date; probl
 
   const results: RoomExport[] = [];
   const total = { messages: 0, files: 0 };
-  let stopped: Stopped | undefined;
   const report = (room: string) => req.onProgress({ room, done: results.length, rooms: rooms.length, ...total });
   const slots = limiter(FILES_AT_ONCE);
 
@@ -274,11 +300,13 @@ export async function runExport(req: ExportRequest): Promise<{ upTo: Date; probl
     results.push(r);
   }
   if (stopped) notes.unshift(stopped.message);
+  const problems = results.reduce((n, r) => n + r.problems.length, 0);
+  incomplete = notes.length > 0 || problems > 0;
   // Counted before it is added: the index can itself open the last part.
-  const index = (n: number) => indexHTML({ title: `${req.appName} export`, account: req.user.name, at, parts: n, rooms: results, notes });
+  const index = (n: number) => indexHTML({ title: `${req.appName} export`, account: req.user.name, at, parts: n, rooms: results, notes, incomplete: incomplete === true });
   if (full(index(parts + 1).size)) await closePart(false);
   await add('index.html', index(parts + 1));
   await closePart(true);
   report('');
-  return { upTo: at, problems: results.reduce((n, r) => n + r.problems.length, 0), stopped: (stopped as Stopped | undefined)?.message };
+  return { upTo: at, problems, incomplete, stopped: (stopped as Stopped | undefined)?.message };
 }

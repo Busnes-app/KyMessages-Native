@@ -1,6 +1,7 @@
 import 'fake-indexeddb/auto';
 import { readFileSync } from 'node:fs';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ChatRequestError } from '../chat/client';
 import { httpFake } from '../chat/httpFake';
 import { parseRoomSummary, type ChatRoomSummary } from '../chat/types';
 import { encryptBlob } from '../crypto/attachments';
@@ -38,7 +39,7 @@ class World {
   readonly calls: { method: string; path: string; query: URLSearchParams; at: number }[] = [];
   readonly engines: CryptoEngine[] = [];
   /** Answers a request instead of the server. */
-  answer: (path: string) => Response | Promise<Response> | undefined = () => undefined;
+  answer: (path: string) => Response | undefined | Promise<Response | undefined> = () => undefined;
   filesOpen = 0;
   filesPeak = 0;
 
@@ -149,7 +150,7 @@ async function run(over: Partial<ExportRequest> = {}) {
   const parts: { zip: Blob; name: string }[] = [];
   const result = await runExport({
     user: { id: 'u_alice', name: 'Alice' }, appName: 'KyMessages', rooms, shown: rooms, secrets: SECRETS, signal: new AbortController().signal,
-    onProgress: () => undefined, onSignedOut: async () => false, onPart: (zip, name) => { parts.push({ zip, name }); }, ...over,
+    onProgress: () => undefined, onSignedOut: async () => false, checkPerson: async () => undefined, onPart: (zip, name) => { parts.push({ zip, name }); }, ...over,
   });
   const files = new Map<string, Uint8Array>();
   for (const p of parts) for (const [k, v] of await unzip(p.zip)) files.set(k, v);
@@ -175,7 +176,7 @@ describe('export from a browser that holds nothing', () => {
     await backedUp(2);
 
     const x = await run();
-    expect(x.result).toEqual({ upTo: expect.any(Date), problems: 0, stopped: undefined });
+    expect(x.result).toEqual({ upTo: expect.any(Date), problems: 0, incomplete: false, stopped: undefined });
     expect(x.parts.map((p) => p.name)).toEqual([expect.stringMatching(/^kymessages-export-\d{4}-\d\d-\d\d-\d{4}\.zip$/)]);
     expect(x.room('1-General').messages.map((m: { text: string }) => m.text)).toEqual(['hello <b>Alice</b>', 'my answer', 'a file']);
     expect(x.room('1-General').messages[1]).toMatchObject({ id: mine.id, sender: 'Alice', encrypted: true, reply_to_id: 'r1-m1', reactions: [{ emoji: '👍', user_ids: ['u_bob'] }] });
@@ -229,9 +230,20 @@ describe('export from a browser that holds nothing', () => {
     await backedUp(1);
     const x = await run({ secrets: { master: SECRETS.backup, backup: SECRETS.master } });
     expect(x.text('index.html')).toContain('Your key backup could not be read');
+    expect(x.parts.map((p) => p.name)).toEqual([expect.stringMatching(/-incomplete\.zip$/)]);
     expect(x.room('1-General').messages).toMatchObject([{ problem: expect.any(String) }, { text: 'from a bot', notes: ['Not encrypted (bot)'] }]);
     expect(x.text('rooms/1-General/files/2-1-encrypted.bin')).toBe('plain');
   });
+});
+
+it('is not complete when only the key backup could not be read', async () => {
+  world.room('r1', 'General');
+  world.post('r1', { sender_id: 'bot_1', body: 'from a bot' });
+  const x = await run({ secrets: { master: SECRETS.backup, backup: SECRETS.master } });
+  expect(x.result).toEqual({ upTo: expect.any(Date), problems: 0, incomplete: true, stopped: undefined });
+  expect(x.parts.map((p) => p.name)).toEqual([expect.stringMatching(/-incomplete\.zip$/)]);
+  expect(x.text('index.html')).toContain('This export is not complete: the note above says why.');
+  expect(x.text('index.html')).not.toContain('Everything in these rooms was exported.');
 });
 
 it('reads with the keys this browser holds, without changing its store', async () => {
@@ -436,7 +448,7 @@ describe('a server that is busy, away or no longer lets us in', () => {
     world.answer = (path) => (path.includes('/messages') && refused++ < 2 ? json({ error: 'Too many' }, 429) : undefined);
     const x = await run({ secrets: undefined });
     expect(waits).toEqual([2_000, 5_000]);
-    expect(x.result).toEqual({ upTo: expect.any(Date), problems: 0, stopped: undefined });
+    expect(x.result).toEqual({ upTo: expect.any(Date), problems: 0, incomplete: false, stopped: undefined });
     expect(x.room('1-General').messages).toHaveLength(1);
   });
 
@@ -448,7 +460,8 @@ describe('a server that is busy, away or no longer lets us in', () => {
     for (let i = 0; i < 150; i++) world.post('r2', { sender_id: 'bot_1', body: `s${i}` });
     world.answer = (path) => (path.includes('/r2/messages?before=51') ? json({ error: 'Unauthorized' }, 401) : undefined);
     const x = await run({ secrets: undefined });
-    expect(x.result).toEqual({ upTo: expect.any(Date), problems: 2, stopped: expect.stringMatching(/sign-in ended/) });
+    expect(x.result).toEqual({ upTo: expect.any(Date), problems: 2, incomplete: true, stopped: expect.stringMatching(/sign-in ended/) });
+    expect(x.parts.map((p) => p.name)).toEqual([expect.stringMatching(/-\d{4}-incomplete\.zip$/)]);
     expect(x.room('1-First').messages).toHaveLength(1);
     expect(x.room('2-Second').messages).toHaveLength(100);
     expect(x.room('2-Second').room.problems).toEqual([{ what: 'Older messages of this room', reason: 'The export stopped before them.' }]);
@@ -475,7 +488,7 @@ describe('a server that is busy, away or no longer lets us in', () => {
     world.post('r1', { sender_id: 'bot_1', attachments: [row('p1')] });
     world.answer = (path) => (path.includes('/attachments/') ? json({ error: 'Unauthorized' }, 401) : undefined);
     const x = await run({ secrets: undefined });
-    expect(x.result).toEqual({ upTo: expect.any(Date), problems: 1, stopped: expect.stringMatching(/sign-in ended/) });
+    expect(x.result).toEqual({ upTo: expect.any(Date), problems: 1, incomplete: true, stopped: expect.stringMatching(/sign-in ended/) });
     expect(x.room('1-First').room.problems).toEqual([]); // nothing about the room itself
     expect(x.room('1-First').messages[0].files).toMatchObject([{ problem: 'The export stopped before this file.' }]);
   });
@@ -489,7 +502,7 @@ describe('a server that is busy, away or no longer lets us in', () => {
     let asked = 0;
     world.answer = (path) => (path.includes('/r1/messages?before=51') && asked++ < 5 ? json({ messages, has_more: true }) : undefined);
     const x = await run({ secrets: undefined });
-    expect(x.result).toEqual({ upTo: expect.any(Date), problems: 1, stopped: undefined });
+    expect(x.result).toEqual({ upTo: expect.any(Date), problems: 1, incomplete: true, stopped: undefined });
     expect(x.room('1-First').room.problems).toEqual([{ what: 'Older messages of this room', reason }]);
     expect(asked).toBe(1);
   });
@@ -595,7 +608,11 @@ describe('a server that is busy, away or no longer lets us in', () => {
     const onSignedOut = vi.fn(async () => true);
     const x = await run({ secrets: undefined, onSignedOut });
     expect(onSignedOut).not.toHaveBeenCalled();
-    expect(x.result.stopped).toMatch(/sign-in ended/);
+    expect(x.result).toEqual({ upTo: expect.any(Date), problems: 1, incomplete: true, stopped: expect.stringMatching(/^Your access has ended/) });
+    expect(x.parts.map((p) => p.name)).toEqual([expect.stringMatching(/-incomplete\.zip$/)]);
+    expect(x.room('1-First').room.problems).toEqual([{ what: 'The messages of this room', reason: 'The export stopped before them.' }]);
+    expect(x.text('index.html')).toContain('Your access has ended');
+    expect(x.text('rooms/1-First/messages.html')).toContain('The export stopped before them.');
   });
 
   it('goes on after a room it may no longer read', async () => {
@@ -605,8 +622,9 @@ describe('a server that is busy, away or no longer lets us in', () => {
     world.post('r2', { sender_id: 'bot_1', body: 'kept' });
     world.answer = (path) => (path.includes('/rooms/r1') ? json({ error: 'Room not found' }, 404) : undefined);
     const x = await run({ secrets: undefined });
-    expect(x.result).toEqual({ upTo: expect.any(Date), problems: 1, stopped: undefined });
+    expect(x.result).toEqual({ upTo: expect.any(Date), problems: 1, incomplete: true, stopped: undefined });
     expect(x.text('index.html')).toContain('This room is no longer available to you.');
+    expect(x.parts.map((p) => p.name)).toEqual([expect.stringMatching(/-incomplete\.zip$/)]);
     expect(x.room('2-Still here').messages).toHaveLength(1);
   });
 
@@ -621,6 +639,95 @@ describe('a server that is busy, away or no longer lets us in', () => {
     expect(onPart).not.toHaveBeenCalled();
     // The page that arrived meanwhile is not read on.
     expect(onProgress.mock.calls.every(([p]) => p.messages === 0)).toBe(true);
+  });
+});
+
+describe('who is signed in, before a part is handed over', () => {
+  const NOBODY = () => Promise.reject(new ChatRequestError(401, 'Nobody is signed in'));
+  beforeEach(() => {
+    world.room('r1', 'General');
+    for (const id of ['p1', 'p2', 'p3']) {
+      world.post('r1', { sender_id: 'bot_1', attachments: [row(id, 40_000)] });
+      world.files.set(id, new Uint8Array(40_000));
+    }
+  });
+  const partsOf = () => {
+    const names: string[] = [];
+    return { names, onPart: (_: Blob, name: string) => { names.push(name); } };
+  };
+
+  it('is asked each time', async () => {
+    const order: string[] = [];
+    await run({ secrets: undefined, partBytes: 60_000, checkPerson: async () => { order.push('asked'); }, onPart: () => { order.push('part'); } });
+    expect(order).toEqual(['asked', 'part', 'asked', 'part', 'asked', 'part']);
+  });
+
+  it('hands over nothing when it is somebody else', async () => {
+    const stop = new AbortController();
+    const onPart = vi.fn();
+    await expect(run({ secrets: undefined, signal: stop.signal, onPart, checkPerson: async () => { stop.abort(new Error('somebody else')); throw new Error('somebody else'); } })).rejects.toThrow('somebody else');
+    expect(onPart).not.toHaveBeenCalled();
+  });
+
+  it('waits when nobody is, and goes on after a new sign-in', async () => {
+    const x = partsOf();
+    let out = true;
+    const { result } = await run({
+      secrets: undefined, onPart: x.onPart,
+      checkPerson: () => (out ? NOBODY() : Promise.resolve()),
+      onSignedOut: async () => { expect(x.names).toEqual([]); out = false; return true; },
+    });
+    expect(x.names).toHaveLength(1);
+    expect(result).toMatchObject({ incomplete: false, stopped: undefined });
+  });
+
+  it('hands over no part while another request waits for a new sign-in', async () => {
+    const x = partsOf();
+    let open = false;
+    let opened!: () => void;
+    let asked!: () => void;
+    const question = new Promise<void>((r) => { opened = r; });
+    const asking = new Promise<void>((r) => { asked = r; });
+    let refused = 0;
+    // The last file is refused once, while the first part waits to hear who is signed in.
+    world.answer = async (path) => {
+      if (!path.endsWith('/p3') || refused++ > 0) return undefined;
+      await asking;
+      return json({ error: 'Session expired', code: 'session_expired' }, 401);
+    };
+    const heldAtAnswer: number[] = [];
+    await run({
+      secrets: undefined, partBytes: 60_000,
+      onPart: (zip, name) => { expect(open).toBe(false); x.onPart(zip, name); },
+      checkPerson: () => { asked(); return question; }, // the server answers only once the question is open
+      onSignedOut: async () => {
+        open = true;
+        opened();
+        await new Promise((r) => setTimeout(r, 30));
+        heldAtAnswer.push(x.names.length);
+        open = false;
+        return true;
+      },
+    });
+    expect(heldAtAnswer).toEqual([0]);
+    expect(x.names).toHaveLength(3);
+  });
+
+  it('stops there when the person does not sign in again, and says what is missing', async () => {
+    const x = partsOf();
+    const checkPerson = vi.fn(NOBODY);
+    const { result } = await run({ secrets: undefined, partBytes: 60_000, onPart: x.onPart, checkPerson });
+    expect(result).toMatchObject({ incomplete: true, stopped: expect.stringMatching(/sign-in ended/) });
+    expect(x.names.at(-1)).toMatch(/-incomplete\.zip$/);
+    // After the "no" once more for each part: it could be somebody else by then.
+    expect(checkPerson).toHaveBeenCalledTimes(x.names.length + 1);
+  });
+
+  it('is complete when everything was read before the sign-in ended', async () => {
+    const x = partsOf();
+    const { result } = await run({ secrets: undefined, onPart: x.onPart, checkPerson: NOBODY });
+    expect(result).toEqual({ upTo: expect.any(Date), problems: 0, incomplete: false, stopped: undefined });
+    expect(x.names).toEqual([expect.not.stringContaining('incomplete')]);
   });
 });
 
@@ -646,7 +753,7 @@ it('waits for a new sign-in and goes on where it was, asking once for all reques
   };
   const x = await run({ secrets: undefined, onSignedOut });
   expect(asked).toHaveLength(2);
-  expect(x.result).toEqual({ upTo: expect.any(Date), problems: 0, stopped: undefined });
+  expect(x.result).toEqual({ upTo: expect.any(Date), problems: 0, incomplete: false, stopped: undefined });
   expect(x.room('1-First').messages).toHaveLength(150);
   expect(world.calls.filter((c) => c.path.endsWith('/messages'))).toHaveLength(3); // no page is read twice
 });
