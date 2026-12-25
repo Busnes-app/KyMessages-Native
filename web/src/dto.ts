@@ -36,7 +36,7 @@ export function opt<T>(v: unknown, f: (v: unknown) => T): T | undefined {
   return v === undefined || v === null ? undefined : f(v);
 }
 
-export interface SessionUser { id?: string; username: string; display_name: string; role: string; must_change_password: boolean; org_id?: string; sso_subject?: string }
+export interface SessionUser { id?: string; username: string; display_name: string; role: string; must_change_password: boolean; org_id?: string; sso_provider?: string; sso_subject?: string }
 /** The `user` of /api/auth/me and the sign-in replies. */
 export function parseUser(v: unknown): SessionUser {
   const o = obj(v);
@@ -47,6 +47,7 @@ export function parseUser(v: unknown): SessionUser {
     role: str(o.role, 32),
     must_change_password: bool(o.must_change_password),
     org_id: opt(o.org_id, (v) => str(v, 64)),
+    sso_provider: opt(o.sso_provider, (v) => str(v, 32)),
     sso_subject: opt(o.sso_subject, (v) => str(v, 255)),
   };
 }

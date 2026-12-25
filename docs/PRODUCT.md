@@ -64,6 +64,9 @@ archived under `docs/superpowers/`.
   device verification, colleague fingerprint pins, a recovery key, X-Wing sealed session-key
   backups and two-layer QR device transfer. The server stores public keys and ciphertext only;
   private master and backup seeds stay on verified devices, wrapped under the recovery key.
+  A member with a KyIdentity account signs a lost device out there, under "Where you are signed in":
+  it can then no longer read or send anything new here, and signing out that one device is enough
+  ("Verify a device" says so).
   Native and browser crypto use the ky-primitives version pinned in `go.mod`; both browser cores build from source.
 - Unreleased E7 post-quantum room keys: each browser device's X-Wing (ML-KEM-768 + X25519) key
   is vouched for by the master key, and room keys sent to it are sealed to that key inside Olm,

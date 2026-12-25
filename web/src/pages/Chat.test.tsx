@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { Chat } from './Chat';
+import { parseUser } from '../dto';
 import { ADDRESS_NOTE, CALL_BLOCKED, CALL_LOST, HybridCallController } from '../rtc/hybridCall';
 import { deliverKey, fakeEnvelope, heldOpenCount, holdFakeOpens, resetFakeE2EE, setFakeIdentity, setFakeSignedOut, setFakeStarted, setFakeUnavailable, storeKeySilently } from '../chat/e2eeFake';
 
@@ -713,6 +714,16 @@ describe('Native Chat page', () => {
       await waitFor(() => expect(screen.queryByRole('button', { name: 'Verify a device' })).toBeNull());
       act(() => now('verified'));
       expect(await screen.findByRole('button', { name: 'Verify a device' })).toBeTruthy();
+    }
+    cleanup();
+    // Signing out one device is something only a KyIdentity account can do.
+    const person = { id: 'u_admin', username: 'admin', display_name: 'Admin', role: 'admin', must_change_password: false };
+    for (const provider of ['local', 'kyidentity']) {
+      render(<Chat user={parseUser({ ...person, sso_provider: provider })} />);
+      fireEvent.click(await screen.findByRole('button', { name: 'Verify a device' }));
+      await screen.findByRole('dialog', { name: 'Verify a device' });
+      expect(screen.queryAllByText(/^Lost a device\?/)).toHaveLength(provider === 'kyidentity' ? 1 : 0);
+      cleanup();
     }
   });
 
