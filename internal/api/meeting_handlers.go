@@ -526,6 +526,14 @@ func (s *Server) handleCreateRoomGuestLink(w http.ResponseWriter, r *http.Reques
 			s.writeError(w, http.StatusInternalServerError, "Failed to create guest meeting link")
 			return
 		}
+		// Tells the creator's pages, and their sockets, about the room its guests knock in.
+		if res.OrganizerRole != "" {
+			_ = s.chatHub.PublishRoom(r.Context(), res.Room.ID, chat.Event{
+				Type:   chat.EventRoomMember,
+				RoomID: res.Room.ID,
+				Data:   chat.MustMarshalData(chat.RoomMemberDelta{Action: "added", UserID: user.ID, Role: res.OrganizerRole}),
+			})
+		}
 		for _, gid := range res.RevokedGuestIDs {
 			_ = s.chatHub.RevokeUser(r.Context(), gid)
 		}

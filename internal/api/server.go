@@ -80,6 +80,7 @@ type Server struct {
 	logoutVerifies   chan struct{}  // slots for checkLogout
 	logoutFails      attemptLimiter // invalid logout tokens by address, never shared (checkLogout)
 	logoutKeysEvery  time.Duration  // logoutKeysInterval, set by tests
+	erasureAlert     time.Time      // of the last alert; ContinueErasures runs one at a time
 	directoryChanged func()
 	pauseLive        func(ctx context.Context, userID string) error // pauseUser without its check
 	endLive          func(ctx context.Context, userID string) error // ends a person's calls and sockets after the commit that ended their access
@@ -470,7 +471,7 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 	kyidentity.OnUserAppOff(s.pauseUser)
 	kyidentity.OnUserErased(func(ctx context.Context, user *store.User) error {
 		return s.eraseUser(ctx, user, revokeLive)
-	})
+	}, s.finishErasure)
 	chatHub.SetGuestCheck(lobbyMgr.GuestCheck(s.isMeetingGuestsAllowed, chatStore))
 	chatHub.SetDisconnectHandler(s.chatDisconnected)
 	lobbyMgr.SetAvailability(s.guestsServed)
@@ -1114,7 +1115,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
 		return
 	}
-	if isUnsafeMethod(r.Method) && s.sessions.HasSessionCookie(r) && !csrfExempt(r.URL.Path) && !s.sessions.ValidateCSRF(r) {
+	guestCall := isUnsafeMethod(r.Method) && guestCallForm(r.URL.EscapedPath())
+	if guestCall && origin != "" && !s.isSameOrigin(origin) {
+		s.writeError(w, http.StatusForbidden, "Origin not allowed")
+		return
+	}
+	if isUnsafeMethod(r.Method) && s.sessions.HasSessionCookie(r) && !csrfExempt(r.URL.Path) && !guestCall && !s.sessions.ValidateCSRF(r) {
 		s.writeError(w, http.StatusForbidden, "Invalid CSRF token")
 		return
 	}
@@ -1156,6 +1162,23 @@ func csrfExempt(path string) bool {
 		strings.HasPrefix(path, "/api/meetings/") ||
 		strings.HasPrefix(path, "/api/suite/") ||
 		strings.HasPrefix(path, "/api/meet/")
+}
+
+// guestCallForm reports whether path is a guest's call join or leave,
+// /api/v1/rooms/{id}/calls/guest/{token}/{join|leave}. As under /api/meet/, the token in the path
+// and the guest session are the proof; the account cookies of this browser count for nothing there.
+// A path the router would clean into another one (an empty or dot ID) is none.
+func guestCallForm(path string) bool {
+	p := strings.Split(path, "/")
+	if len(p) != 9 || !strings.HasPrefix(path, "/api/v1/rooms/") || p[5] != "calls" || p[6] != "guest" || (p[8] != "join" && p[8] != "leave") {
+		return false
+	}
+	for _, id := range []string{p[4], p[7]} {
+		if v, err := url.PathUnescape(id); err != nil || v == "" || v == "." || v == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 func mintsSession(path string) bool {

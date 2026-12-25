@@ -12,7 +12,7 @@ import (
 	"github.com/Busnes-app/ky_server_base/internal/testdb"
 )
 
-var backgroundIndexes = []string{"idx_attachments_tenant_size", "idx_retained_versions_tenant_size"}
+var backgroundIndexes = []string{"idx_attachments_tenant_size", "idx_retained_versions_tenant_size", "idx_message_reactions_user"}
 
 // No start builds the background indexes or needs them. On PostgreSQL writes go on while they are
 // built, one replica builds at a time, a build that was cut off is found and done again, and the
@@ -98,8 +98,10 @@ WHERE n.nspname = current_schema() AND c.relname = $1`, name).Scan(&oid, &valid)
 	upload := write()
 	defer func() { _ = upload.Rollback() }()
 	start("during an upload")
-	if oid, _ := index(backgroundIndexes[0]); oid != 0 {
-		t.Fatal("the start built the index")
+	for _, name := range backgroundIndexes {
+		if oid, _ := index(name); oid != 0 {
+			t.Fatalf("the start built %s", name)
+		}
 	}
 
 	bctx, stop := context.WithCancel(ctx)
@@ -152,7 +154,7 @@ WHERE n.nspname = current_schema() AND c.relname = $1`, name).Scan(&oid, &valid)
 		}
 	}
 	if built := build(db); !slices.Equal(built, backgroundIndexes) {
-		t.Fatalf("next build = %v, want both", built)
+		t.Fatalf("next build = %v, want all", built)
 	}
 	for _, name := range backgroundIndexes {
 		if _, valid := index(name); !valid {

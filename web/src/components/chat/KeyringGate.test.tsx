@@ -89,6 +89,15 @@ describe('hosted gate: the keyring key opens Chat with no prompt (§7 item 1)', 
     expect(legacy).not.toHaveBeenCalled();
   });
 
+  it('says that the check of the identity failed, and tries again', async () => {
+    const status = vi.spyOn(fake, 'identityStatus').mockRejectedValueOnce(new Error('The server did not answer'));
+    const { container } = render(<Gate />);
+    expect((await screen.findByRole('alert')).textContent).toContain('The server did not answer');
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(container.textContent).toBe(''));
+    expect(status).toHaveBeenCalledTimes(2);
+  });
+
   it('never overwrites an identity a wrong key could not open: it says so and offers a retry', async () => {
     fake.setFakeIdentity({ state: 'unverified', fingerprint: 'ab'.repeat(32), quarantined: false });
     vi.spyOn(fake, 'restoreKeyringIdentity').mockRejectedValue(new Error('does not unlock'));

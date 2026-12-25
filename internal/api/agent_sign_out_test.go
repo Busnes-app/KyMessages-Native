@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -46,6 +47,8 @@ func TestSignOutEverywhereEndsBotTokensOnly(t *testing.T) {
 	t.Parallel()
 	e := newSuspendEnv(t)
 	app := e.appSession(t, "sid-app")
+	var down atomic.Bool
+	api.SetStoreForTest(e.srv, failingAgentStore{e.st, &down}) // before any connection reads it
 	ts := httptest.NewServer(e.srv)
 	defer ts.Close()
 	bot, person := dialChat(t, ts, "", e.botTok), dialChat(t, ts, "", app)
@@ -95,11 +98,11 @@ func TestSignOutEverywhereEndsBotTokensOnly(t *testing.T) {
 	}
 
 	// A failed write is asked for again, and has ended nothing yet.
-	api.SetStoreForTest(e.srv, failingAgentStore{e.st})
+	down.Store(true)
 	if code := deliver(map[string]any{"sid": agentsSID(time.Now())}); code != http.StatusServiceUnavailable {
 		t.Fatalf("with a failing store = %d, want 503", code)
 	}
-	api.SetStoreForTest(e.srv, e.st)
+	down.Store(false)
 
 	// A reason on it has no meaning.
 	sid := agentsSID(time.Now())
@@ -243,13 +246,24 @@ func TestSignOutEverywhereRepeatsTheNotice(t *testing.T) {
 	closes("regular check", closed)
 }
 
-type failingAgentStore struct{ store.Store }
+type failingAgentStore struct {
+	store.Store
+	down *atomic.Bool
+}
 
-func (f failingAgentStore) Agents() store.AgentStore { return failingAgents{f.Store.Agents()} }
+func (f failingAgentStore) Agents() store.AgentStore {
+	return failingAgents{f.Store.Agents(), f.down}
+}
 
-type failingAgents struct{ store.AgentStore }
+type failingAgents struct {
+	store.AgentStore
+	down *atomic.Bool
+}
 
-func (failingAgents) EndOwnerAgentTokens(context.Context, string, string, int64, bool) (string, []*store.Agent, error) {
+func (f failingAgents) EndOwnerAgentTokens(ctx context.Context, subject, orgID string, before int64, invalidateDevices bool) (string, []*store.Agent, error) {
+	if !f.down.Load() {
+		return f.AgentStore.EndOwnerAgentTokens(ctx, subject, orgID, before, invalidateDevices)
+	}
 	return "", nil, errors.New("database down")
 }
 

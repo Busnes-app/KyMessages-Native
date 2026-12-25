@@ -122,12 +122,23 @@ describe('identity screens', () => {
       { user_id: 'u_bob', fingerprint: 'cd'.repeat(32), previous: 'ef'.repeat(32) },
       { user_id: 'u_elsewhere', fingerprint: 'cd'.repeat(32), previous: 'ef'.repeat(32) },
     ]);
-    render(<IdentityChangedBanner memberIds={['u_alice', 'u_bob']} nameOf={(id) => (id === 'u_bob' ? 'Bob' : id)} />);
+    render(<IdentityChangedBanner memberIds={['u_carol', 'u_bob']} nameOf={(id) => (id === 'u_bob' ? 'Bob' : id)} />);
     const alert = await screen.findByRole('alert');
-    expect(alert.textContent).toContain('Bob’s identity changed');
+    expect(alert.textContent).toContain('Bob’s identity changed. Bob can’t read the messages you send here until you accept the new identity; the others can.');
     expect(screen.queryByText(/u_elsewhere/)).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Accept new identity' }));
     await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+  });
+
+  it('does not say that the others can read when more than one changed', async () => {
+    fake.setFakeIdentity({ state: 'verified', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false }, [
+      { user_id: 'u_bob', fingerprint: 'cd'.repeat(32), previous: 'ef'.repeat(32) },
+      { user_id: 'u_carol', fingerprint: 'ab'.repeat(32), previous: 'ef'.repeat(32) },
+    ]);
+    render(<IdentityChangedBanner memberIds={['u_dan', 'u_carol', 'u_bob']} nameOf={(id) => id} />);
+    const alerts = await screen.findAllByRole('alert');
+    expect(alerts.map((a) => a.textContent?.split(' Check')[0])).toEqual(['u_bob', 'u_carol'].map((id) =>
+      `${id}’s identity changed. ${id} can’t read the messages you send here until you accept the new identity.`));
   });
 
   it('takes keys on a new device only after the user confirms the codes match', async () => {

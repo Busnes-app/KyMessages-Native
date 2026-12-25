@@ -508,8 +508,8 @@ function KeyringGate({ keyring, gate, refresh }: { keyring: Exclude<KeyringStatu
     );
   }
   if (needs && busy) return <div className="chat-banner chat-banner-info" role="status"><ShieldAlert size={16} aria-hidden="true" /><span>Unlocking encryption…</span></div>;
-  // Nothing to unlock: the usual notices of a device that holds the identity.
-  return keyring.kind === 'ready' && holds(gate) ? <RecoveryKeyGate gate={gate} refresh={refresh} /> : null;
+  // Nothing to unlock: the usual notices, also of a check that failed or has not started yet.
+  return keyring.kind === 'ready' && gate.state !== 'none' && gate.state !== 'unverified' ? <RecoveryKeyGate gate={gate} refresh={refresh} /> : null;
 }
 
 export function useKeyringStatus(): KeyringStatus {
@@ -634,6 +634,7 @@ function PendingBanner({ exhausted }: { exhausted: boolean }) {
 }
 
 /** The blocking warning for members of a room whose identity changed since this device pinned it. */
+/** memberIds: the others in the room. Where some of them still get what is sent, it says who does not. */
 export function IdentityChangedBanner({ memberIds, nameOf }: { memberIds: string[]; nameOf: (userId: string) => string }) {
   const [changes, setChanges] = useState<IdentityChange[]>([]);
   const [err, setErr] = useState('');
@@ -646,13 +647,16 @@ export function IdentityChangedBanner({ memberIds, nameOf }: { memberIds: string
   }, []);
   const here = changes.filter((c) => memberIds.includes(c.user_id));
   if (here.length === 0) return null;
+  const someRead = here.length < memberIds.length;
   return (
     <>
       {here.map((c) => (
         <div key={c.user_id} className="chat-banner chat-banner-error" role="alert">
           <ShieldAlert size={16} aria-hidden="true" />
           <span>
-            {nameOf(c.user_id)}’s identity changed. Messages you send here are not shared with their devices until you accept the new identity.
+            {nameOf(c.user_id)}’s identity changed. {someRead
+              ? `${nameOf(c.user_id)} can’t read the messages you send here until you accept the new identity${here.length === 1 ? '; the others can' : ''}.`
+              : 'Messages you send here are not shared with their devices until you accept the new identity.'}
             {' '}Check the whole fingerprint with them first: <code data-testid="new-fingerprint">{formatFingerprint(c.fingerprint)}</code>
           </span>
           <CopyButton text={formatFingerprint(c.fingerprint)} label="Copy fingerprint" />

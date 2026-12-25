@@ -38,6 +38,7 @@ func TestOrgPurgeClearsEveryErasureWorkflowTable(t *testing.T) {
 			{`INSERT INTO pending_blob_deletes(user_id,tenant_id,blob_key) VALUES (?,?,?)`, []any{owner, org, org + "-blob"}},
 			{`INSERT INTO user_erasure_actors(owner_user_id,tenant_id,user_id) VALUES (?,?,?)`, []any{owner, org, owner}},
 			{`INSERT INTO user_erasure_actors(owner_user_id,tenant_id,user_id) VALUES (?,?,?)`, []any{owner, org, bot}},
+			{`INSERT INTO user_erasure_rooms(actor_id,room_id,owner_user_id,tenant_id,whole,created_at) VALUES (?,'',?,?,0,123)`, []any{owner, owner, org}},
 		} {
 			if _, err := s.db.ExecContext(ctx, s.rebind(q.sql), q.args...); err != nil {
 				t.Fatal(err)
@@ -74,6 +75,10 @@ func TestOrgPurgeClearsEveryErasureWorkflowTable(t *testing.T) {
 			}
 		}
 		if replay == 0 {
+			// An erasure that began after the row purge.
+			if _, err := s.db.ExecContext(ctx, s.rebind(`INSERT INTO user_erasure_rooms(actor_id,room_id,owner_user_id,tenant_id,whole,created_at) VALUES (?,'',?,?,0,123)`), target+"-owner", target+"-owner", target); err != nil {
+				t.Fatal(err)
+			}
 			if err := s.Chat().MarkTenantPurged(ctx, target); !errors.Is(err, ErrCallCleanupPending) {
 				t.Fatalf("purge hid pending SFU work: %v", err)
 			}
@@ -107,6 +112,7 @@ func TestOrgPurgeClearsEveryErasureWorkflowTable(t *testing.T) {
 			{"pending_blob_deletes", "tenant_id", 1},
 			{"user_erasure_state", "tenant_id", 1},
 			{"user_erasure_actors", "tenant_id", 2},
+			{"user_erasure_rooms", "tenant_id", 1},
 		} {
 			for _, check := range []struct {
 				org  string
