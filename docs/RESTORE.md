@@ -161,7 +161,8 @@ Multi mode runs several replicas on one PostgreSQL database. The capsule schedul
   encryption key, or stored TOTP secrets cannot be read. Multi mode never mints these at start.
 - **Attachments.** Hosted multi mode requires S3-compatible object storage, with no disk-volume
   fallback. Public release builds refuse multi startup; the private `kyhosted` build runs it.
-  Version-aware restore tooling is not built. A restored database may hold
+  When the files were copied into another bucket, run [one more step](#files-in-another-bucket).
+  A restored database may hold
   `retained_attachment_versions` rows whose versions the bucket has since removed, or rows the
   restore brought back after the expiry sweep released them. The sweep reconciles both: it
   releases a row's charge only once a version listing shows the version gone. If the restore
@@ -219,6 +220,38 @@ Multi mode runs several replicas on one PostgreSQL database. The capsule schedul
   same log line returns, and the number it holds is now recorded. Stop every replica, run the command
   again, which starts from that number, and start them. It is safe to repeat. No replica does this by itself, because one left
   running on an old database would then overwrite the current usage: keep such a replica stopped.
+
+### Files in another bucket
+
+KyMessages finds a file by its address and records the object's version number, which the storage uses
+to end the charge of deleted files. A copied object gets a new number. After the attachments moved to
+another bucket, in this order:
+
+1. **Every file first.** Copy all objects under `KY_ATTACHMENTS_S3_PREFIX` with their addresses
+   unchanged (`<prefix>/cells/<cell>/orgs/<organization>/att/<key>`) into a bucket with versioning on.
+   Keep `KY_ATTACHMENTS_S3_SEAL_KEY_FILE`: a file opens only with that key, at that address. Without
+   the old versions and delete markers, a file that was deleted may be visible in the copy again; the
+   next step hides it.
+2. **Then the step**, with every replica stopped, the restored database in place, and the
+   `KY_ATTACHMENTS_S3_*` settings naming the new bucket:
+
+   ```sh
+   kymessages adopt-attachments -replicas-stopped            # compares and changes nothing
+   kymessages adopt-attachments -replicas-stopped -confirm   # records the numbers
+   ```
+
+   It opens one file of each organization, to show that key and address are right; `-verify` reads
+   every file and compares its checksum. Files that are missing or have another size are counted, and
+   the command then ends with an error: copy them and run it again. Go on without them only if they
+   are lost; their downloads fail. With `-confirm` it also hides the files of messages that were
+   deleted before, so that the bucket's lifecycle rule removes them.
+
+   Files the database does not know, such as those sent after the backup, are only counted. Once you
+   are sure that they are not needed, add `-hide-without-row <number>` with the number it showed. It
+   hides them; it never deletes a version.
+3. **Then the first replica.** An organization's files must not change while the step runs.
+
+It is safe to repeat, and audits `restore.attachments_adopted`.
 
 ## Installer-managed console
 

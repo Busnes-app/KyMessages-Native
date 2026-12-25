@@ -62,6 +62,18 @@ func TestS3StoreVersionedIntegration(t *testing.T) {
 			firstVersion = res.VersionID
 		}
 	}
+	listed := map[string]int{}
+	if _, err := st.EachOrg(t.Context(), func(o OrgFiles) error {
+		if o.TenantID == orgA && o.Files["att_first"] != (FileVersion{VersionID: firstVersion, SizeBytes: int64(len(png))}) {
+			t.Errorf("listed files of org A: %+v", o)
+		}
+		if o.Known { // the bucket may hold other tests' orgs
+			listed[o.TenantID] += len(o.Files)
+		}
+		return nil
+	}); err != nil || listed[orgA] != 2 || listed[orgB] != 1 {
+		t.Fatalf("listed files: %v %v", listed, err)
+	}
 	if vs, err := st.VersionState(t.Context(), orgA, "att_first", firstVersion); err != nil || vs != (VersionState{RecordedPresent: true, RecordedCurrent: true}) {
 		t.Fatalf("current version state: %+v %v", vs, err)
 	}
