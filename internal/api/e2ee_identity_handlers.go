@@ -453,8 +453,8 @@ func (s *Server) handleE2EEReserveDeviceList(w http.ResponseWriter, r *http.Requ
 
 // PUT /api/v1/keys/devices/list stores the master-signed list of the caller's devices,
 // compare-and-swap on its epoch and only under a live reservation of its digest, or a kept one
-// that a restore lost (E2EEStore.PutKeptDeviceList). Clients trust only listed devices and remember the newest epoch, so a device removed from the list cannot
-// be brought back by the server.
+// that a restore lost (E2EEStore.PutKeptDeviceList). Clients trust only listed devices and remember
+// the newest epoch, so a device removed from the list cannot be brought back by the server.
 func (s *Server) handleE2EEPutDeviceList(w http.ResponseWriter, r *http.Request) {
 	user, tenantID, ok := s.e2eeCaller(w, r)
 	if !ok {

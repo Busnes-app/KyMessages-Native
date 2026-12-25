@@ -117,8 +117,10 @@ attachment downloads return 404.
 ## Guest links, rooms and encryption after a restore
 
 `kymessages restore` and `kymessages invalidate-grants` both do this. Check the server's clock first:
-rooms and device lists are numbered from the time of the restore.
+rooms are numbered from the time of the restore.
 
+- **Update the apps after a restore**, before people use them again: an older app doesn't put anything
+  back.
 - **Every guest link stops working**, because one that was taken back after the backup would work
   again. Tell people to send new links: a link made in a channel is made again there, and a meeting
   from KyCalendar gets new ones when KyCalendar next sends that meeting, after a change to it. Also check whether each
@@ -128,25 +130,21 @@ rooms and device lists are numbered from the time of the restore.
   restored counts as read. An export says at that place that the server was restored.
 - **The period between the backup's newest message and the restore is recorded** (the setting
   `restore.lost_periods`; a later restore adds its own). `POST /api/v1/messages/state` answers `lost`
-  for a message from that time that the server does not have, so apps can keep their own copy and say
-  so instead of taking it for deleted.
-- **Everybody's signed device list starts anew.** The backup doesn't know which devices somebody
-  removed after it was made, so no old list is signed again. `GET /api/v1/keys/master` tells the apps
-  when the server was restored. The first device a person then opens signs a list with only itself, at
-  a much higher number (the time in seconds); each other device joins when it is opened, and one that
-  was removed does not. Each device also puts back the colleagues it had checked, and sends its room
-  keys to the key backup once more.
-- **People should open the app on all their devices.** The app says so once. A device that has not
-  been opened gets no keys for new messages; when it is, it reads them from the key backup, and
-  a message whose key is not there stays unreadable on it. Until somebody opens a first device,
-  colleagues who saw a newer list than the backup's can't send that person anything, and the others
-  still send to the devices the backup names. Those can fetch nothing without a new sign-in.
-- **Restoring more than twice within a day** makes the apps ask their users to check with you, and
-  nothing encrypted is sent until a day after the first of them. Only restores that the apps saw
-  count: try a backup out before anybody can reach the server.
-- **Encryption that somebody set up or reset after the backup is gone from the server.** Their app
-  says so, with the date of the restore. They reset their identity (or verify with the recovery key
-  of the identity they had before), and their colleagues accept the change. Messages on their devices stay readable.
+  for a message from that time that the server does not have, when the request names its room
+  (`room_ids`) and the person is a member there, so apps can keep their own copy and say so instead of
+  taking it for deleted.
+- **People keep their devices.** A device remembers the newest signed list of its owner's devices and
+  the newest set of checked colleagues, and puts both back when it is next opened, just as they were
+  signed. Until then colleagues who saw the newer list go by that one. Each device also starts new
+  keys for sending and fills up and reads the key backup once more, at most once a day.
+- **A device that was removed after the backup stays removed** for every device that saw the removal:
+  the owner's put the newer list back, and take the device off again should it return; colleagues
+  never send to it. If no device of the owner saw the removal, the device is on the list again: check
+  the list under Settings, and remove it once more.
+- **A device added after the backup, which no other device had seen,** joins again when it is opened.
+- **Encryption that somebody set up or reset after the backup** comes back when they next open the app
+  on a device that has it. That needs a sign-in from the last minutes, so they may have to sign in once
+  more. Without such a device they set it up again, and their colleagues accept the change.
 - **Owners check the devices of their bots again**, once the bot has its new token.
 
 ## Multi-tenant (`KY_TENANCY_MODE=multi`)

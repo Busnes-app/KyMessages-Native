@@ -77,7 +77,13 @@ Owns user interface components, service worker caching, PWA installation manifes
   four times on other conflicts, and record only a list the server took. `delist` publishes even
   an unchanged list (`publishUnchanged`), so it is ordered after an enrollment holding the list. A rolled-back or
   forked own list or pin set (`Rollback`) is reported as `status().problem`, never signed over;
-  the gate offers a reset. `acceptIdentity(user, previous, fingerprint)` runs through `syncPins`'
+  the gate offers a reset. After a restore of the server (`crypto/restore.test.ts`): the mark keeps the newest
+  list whole, the pin mark the sealed set, and `identity:record` the published identity; `ownMaster` and
+  `putIdentityBack` put back what the server lost before anything reads it as a rollback, and a colleague's
+  kept list counts until it is back. The mark also names devices seen taken off (`removed`): their IDs get no
+  keys, and the owner's devices take them off again. A step in the epoch of `LIST_JUMP` or more tells nothing
+  about removals. A new `restore` number only starts new sending sessions and one more backup pass, once a day
+  (`afterRestore`). `acceptIdentity(user, previous, fingerprint)` runs through `syncPins`'
   shared compare-and-swap, checking the pending change, the local pin and the shared pin (which
   must exist) on every attempt, adopts a shared pin that already is the new key as it is (and
   then refuses the click, keeping a newer pending candidate rebased onto it, when the prompt
