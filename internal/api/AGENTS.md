@@ -226,7 +226,7 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   once guests are answered each gets a full leave grace from then. Removal, a revoked link, a
   closed meeting or expiry still end a session at once. `KeepIdleGuests` keeps the shared sweep
   from deleting idle guest sessions while guests cannot be answered and for 2 minutes after
-  (`TestLobbyKeepsGuestsThroughAnOutage`, `TestSharedLobbyKeepsGuestsThroughAnOutage`); `GET /readyz` answers 503 `{"status":"tenancy_stale"}`, else 200, with
+  (`TestLobbyKeepsGuestsThroughAnOutage`, `TestSharedLobbyKeepsGuestsThroughAnOutage`); `GET /livez` says only that the process answers. `GET /readyz` (`readiness.go`) answers 503 `{"status":"tenancy_stale"}`, 503 `{"status":"database_down"}` once every look at the database (at most one per 2 s, 1 s long, in the normal pool) failed for 30 s, so a failover leaves all replicas in service and so does a pool with every connection in use (`store.Reachable`, `TestReadinessFollowsTheDatabase`), else 200, with
   `"tenancy_sync":"failing"` once no replica has recorded a sync for 5 minutes (`tenancySyncLate`; for monitoring, the replica still serves) and `"erasures":"overdue"` (`erasureLate`, 1 h). The age
   (`store.TenancySettingAge`, computed on the database) is cached with the local monotonic time
   of the read and grows by monotonic elapsed time; it is re-read at most every 10 s (2 s

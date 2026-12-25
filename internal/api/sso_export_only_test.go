@@ -316,7 +316,7 @@ var noSessionRoutes = map[string]bool{
 	"GET /auth/android/callback": true, "GET /.well-known/assetlinks.json": true,
 	"/api/sso/kyidentity/callback": true, "/api/sso/kyidentity/sync": true, "POST /api/sso/kyidentity/logout": true,
 	"/api/devices/pair/verify": true, "POST /api/devices/pair/poll": true, "GET /api/devices/pair/poll": true,
-	"GET /readyz": true, "POST /api/v1/webhooks/in/{id}": true,
+	"GET /livez": true, "GET /readyz": true, "POST /api/v1/webhooks/in/{id}": true,
 	"GET /api/v1/rooms/{id}/calls/guest/{token}/ws": true, "POST /api/v1/rooms/{id}/calls/guest/{token}/join": true, "POST /api/v1/rooms/{id}/calls/guest/{token}/leave": true,
 	"PUT /api/meetings/{id}": true, "DELETE /api/meetings/{id}": true, "POST /api/suite/chat": true, "POST /api/suite/presence/lookup": true,
 	"POST /api/suite/presence/out-of-office": true, "POST /api/suite/presence/calendar": true, "POST /api/suite/presence/me": true,

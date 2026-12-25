@@ -152,21 +152,3 @@ func (s *Server) tenancySyncFailing() bool {
 	r := s.freshness.reading.Load()
 	return s.freshness.enabled.Load() && (r == nil || !r.synced || r.age+time.Since(r.at) >= tenancySyncLate)
 }
-
-// handleReadyz is the replica's readiness: 503 tenancy_stale while the freshness limit refuses
-// tenant traffic, else 200. A failing tenancy sync is named in the 200 long before that limit, for
-// monitoring: the replica itself still serves. So is an erasure that does not finish.
-func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
-	if s.tenancyStale(r.Context()) {
-		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "tenancy_stale"})
-		return
-	}
-	out := map[string]string{"status": "ok"}
-	if s.tenancySyncFailing() {
-		out["tenancy_sync"] = "failing"
-	}
-	if r := s.freshness.reading.Load(); r != nil && !r.oldestErasure.IsZero() && time.Since(r.oldestErasure) >= erasureLate {
-		out["erasures"] = "overdue"
-	}
-	s.writeJSON(w, http.StatusOK, out)
-}
