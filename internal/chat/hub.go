@@ -772,6 +772,11 @@ func (h *Hub) Dispatch(ev Event) {
 		if only.Session == "" && h.userRevoked != nil {
 			go h.userRevoked(ev.UserID) // may call LiveKit; never block the bus
 		}
+		if only.Session != "" && h.userChecked != nil {
+			// The session's call seat ended with it. Its closed socket alone would keep the grace of a
+			// lost connection, during which the others still use a call key that device has.
+			h.enqueueAsync("seats:"+ev.UserID, func(ctx context.Context) { h.userChecked(ctx, ev.UserID) })
+		}
 		h.mu.RLock()
 		targets := copyClients(h.byUser[ev.UserID])
 		h.mu.RUnlock()
