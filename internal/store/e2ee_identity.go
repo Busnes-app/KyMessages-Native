@@ -234,18 +234,22 @@ func (s *e2eeStore) ReserveDeviceList(ctx context.Context, tenantID, userID stri
 	until := now.Add(ttl).Unix()
 	var res E2EEReservation
 	refused := false
-	// Every list signed after a restore lies above the time of it in Unix seconds, and so above any
-	// epoch of a lost one: clients tell the lists from before it by that.
-	restored, err := s.RestoredAt(ctx)
-	if err != nil {
-		return res, err
-	}
-	above = max(above, restored/1000)
-	err = s.fenced(ctx, tenantID, userID, version, proof, func(tx *sql.Tx) error {
+	err := s.fenced(ctx, tenantID, userID, version, proof, func(tx *sql.Tx) error {
+		// Every list signed after a restore lies above the time of it in Unix seconds, and so above any
+		// epoch of a lost one: clients tell the lists from before it by that. Only then can a device
+		// have seen an epoch that this database does not know.
+		restored, err := s.store.restoredAt(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if above != 0 && (restored == 0 || above < 0 || above > restored/1000+E2EEMaxAheadOfRestore) {
+			return ErrE2EENumber
+		}
+		above := max(above, restored/1000)
 		// Right-hand sides read the row as it was: the same digest keeps its epoch, another one
 		// gets the next above the list, every epoch granted before and the one the caller names.
 		var epoch int64
-		err := tx.QueryRowContext(ctx, s.store.rebind(`UPDATE e2ee_master_keys SET
+		err = tx.QueryRowContext(ctx, s.store.rebind(`UPDATE e2ee_master_keys SET
 				device_list_reserved_epoch = CASE WHEN device_list_reserved = ? AND device_list_reserved_epoch > device_list_epoch AND device_list_reserved_epoch > ? THEN device_list_reserved_epoch
 					WHEN ? > device_list_reserved_epoch AND ? > device_list_epoch THEN ?
 					WHEN device_list_reserved_epoch > device_list_epoch THEN device_list_reserved_epoch + 1 ELSE device_list_epoch + 1 END,

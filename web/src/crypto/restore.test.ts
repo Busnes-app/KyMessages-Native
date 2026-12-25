@@ -6,6 +6,7 @@ import { botDeviceCode, CryptoEngine, type KeyServer } from './engine';
 import { FakeKeyServer, TENANT } from './fakeKeyServer';
 import { signableCount } from './identity';
 import { loadCryptoSync } from './index';
+import { Transient } from './records';
 import { deleteCryptoStores, openCryptoStore } from './store';
 import { loadPQCFrom, pqc } from '../pqc/index';
 
@@ -107,7 +108,7 @@ describe('after the server was restored from a backup', () => {
 
   // The first repair's numbers are unknown to a backup made before it, and the clock may be behind.
   it.each([
-    ['in the same second', 0],
+    ['seconds later', 3000],
     ['with the clock an hour behind', -3_600_000],
   ])('goes on above the first repair when the same backup is restored again %s', async (_, shift) => {
     const server = new FakeKeyServer();
@@ -141,7 +142,7 @@ describe('after the server was restored from a backup', () => {
 
     server.restore(backup, at + 1 + shift);
     await phone.identityStatus();
-    // The phone was not opened after the first restore: its list gets the same number, or a lower one.
+    // The phone was not opened after the first restore.
     const second = own(server).device_list!;
     expect(second.device_ids).toEqual(ids(phone));
     expect(second.epoch - first.epoch).toBe(shift / 1000);
@@ -205,6 +206,267 @@ describe('after the server was restored from a backup', () => {
     expect(await passes('r1', alice, bob, phone, tablet)).toEqual(['read', 'read', 'waiting']);
   }, 20_000);
 
+  // Every order of opening the two devices left, after one restore and after a second one of the same
+  // backup, which knows nothing of the first repair.
+  type Order = ('bob' | 'phone')[];
+  const openings: Order[] = [['bob', 'phone'], ['phone', 'bob']];
+  const cases = openings.flatMap((a): [number, Order, Order][] => [[0, a, []], ...[3000, -3_600_000].flatMap((second) => openings.map((b): [number, Order, Order] => [second, a, b]))]);
+  it.each(cases)(
+    'keeps a removed device off: a second restore %d ms after the first (0: none), opened %j, then %j', async (second, ...orders) => {
+      const server = new FakeKeyServer();
+      const [alice] = await firstDevice(server, 'u_alice');
+      const [bob, rk] = await firstDevice(server, 'u_bob');
+      const phone = await verified(server, 'u_bob', 'bob_phone', rk);
+      const lost = await verified(server, 'u_bob', 'bob_lost', rk);
+      server.join('r1', 'u_alice', 'u_bob');
+      await phone.identityStatus();
+      expect(await passes('r1', alice, bob, phone, lost)).toEqual(['read', 'read', 'read']);
+      const backup = server.backup();
+      await bob.delistDevices([lost.deviceId]); // the phone doesn't hear of it
+      const warned = vi.fn();
+      alice.onIdentityChange(warned);
+      const at = Date.now();
+      for (const [i, order] of orders.filter((o) => o.length > 0).entries()) {
+        server.restore(backup, i === 0 ? at : at + second);
+        for (const e of [alice, bob, phone, lost]) await e.publishKeys(); // as each does when it is opened
+        for (const name of order) {
+          expect(await { bob, phone }[name].identityStatus()).toMatchObject({ state: 'verified' });
+          expect(listed(server)).not.toContain(lost.deviceId);
+        }
+        // Whoever had a higher number may have started the list once more: the other joins again.
+        for (const e of [bob, phone]) await e.identityStatus();
+        expect(listed(server)).toEqual(ids(bob, phone));
+        expect(await passes('r1', alice, bob, phone, lost)).toEqual(['read', 'read', 'waiting']);
+        expect(await passes('r1', phone, alice, bob, lost)).toEqual(['read', 'read', 'waiting']);
+      }
+      expect(warned).not.toHaveBeenCalled();
+    }, 40_000);
+
+  it('starts the list anew before it sends a key, when a message is written before anything else', async () => {
+    const server = new FakeKeyServer();
+    const [alice] = await firstDevice(server, 'u_alice');
+    const [bob, rk] = await firstDevice(server, 'u_bob');
+    const phone = await verified(server, 'u_bob', 'bob_phone', rk);
+    const lost = await verified(server, 'u_bob', 'bob_lost', rk);
+    server.join('r1', 'u_alice', 'u_bob');
+    await phone.identityStatus();
+    const backup = server.backup();
+    await bob.delistDevices([lost.deviceId]);
+    server.restore(backup);
+    for (const e of [alice, lost]) await e.publishKeys();
+    expect(await passes('r1', phone, alice, lost)).toEqual(['read', 'waiting']);
+    expect(listed(server)).toEqual(ids(phone));
+    expect(server.sent.filter((s) => s.from === 'u_bob' && s.to === 'u_bob')).toEqual([]);
+  }, 20_000);
+
+  it('sends no key by an old list that only the key query shows', async () => {
+    const server = new FakeKeyServer();
+    const api = server.as('u_bob');
+    const [bob, rk] = await firstDevice(server, 'u_bob', api);
+    await firstDevice(server, 'u_alice');
+    await verified(server, 'u_bob', 'bob_lost', rk);
+    server.join('r1', 'u_alice', 'u_bob');
+    await bob.identityStatus();
+    server.restore(server.backup());
+    const getMaster = api.getMaster;
+    api.getMaster = async (...args) => {
+      const r = await getMaster(...args);
+      if (r.master?.device_list) r.master.device_list.epoch++; // not what its owner signed
+      return r;
+    };
+    await expect(bob.encrypt('r1', { type: 'text', body: 'x' })).rejects.toThrow(/signed anew/);
+    expect(server.sent).toEqual([]);
+  });
+
+  it('starts an old list anew after an interruption, also when the server then names an earlier restore', async () => {
+    const server = new FakeKeyServer();
+    const api = server.as('u_bob');
+    const [bob, rk] = await firstDevice(server, 'u_bob', api);
+    const phone = await verified(server, 'u_bob', 'bob_phone', rk);
+    const at = Date.now();
+    server.restore(server.backup(), at);
+    for (const e of [bob, phone, bob]) await e.identityStatus();
+    expect(listed(server)).toEqual(ids(bob, phone));
+    server.restore(server.backup(), at + 60_000);
+    vi.spyOn(api, 'reserveDeviceList').mockRejectedValueOnce(new Transient('503'));
+    await bob.identityStatus();
+    expect(listed(server)).toEqual(ids(bob, phone));
+    server.restoredAt = at;
+    await bob.identityStatus();
+    expect(listed(server)).toEqual(ids(bob));
+  });
+
+  it('says that the list is older than seen when the server cannot number past it', async () => {
+    const server = new FakeKeyServer();
+    const [bob] = await firstDevice(server, 'u_bob');
+    const backup = server.backup();
+    const at = Date.now();
+    server.restore(backup, at);
+    expect(await bob.identityStatus()).toMatchObject({ state: 'verified' });
+    server.restore(backup, at - 2 * 86_400_000);
+    expect(await bob.identityStatus()).toMatchObject({ state: 'rollback' });
+  });
+
+  it('starts nothing over two lists at one number, also when the server names a restore', async () => {
+    const server = new FakeKeyServer();
+    const [bob, rk] = await firstDevice(server, 'u_bob');
+    const phone = await verified(server, 'u_bob', 'bob_phone', rk);
+    await bob.identityStatus();
+    const m = own(server);
+    const { epoch } = m.device_list!;
+    const seed = pqc.recoveryUnwrap(pqc.recoveryParse(rk), 'master-key', TENANT, 'u_bob', m.recovery.wrapped_master_key);
+    m.device_list = { epoch, device_ids: ids(phone), signature: pqc.signDeviceList(seed, TENANT, 'u_bob', 1, epoch, ids(phone)) };
+    server.restoredAt = Date.now();
+    const signs = vi.spyOn(pqc, 'signDeviceList');
+    expect(await bob.identityStatus()).toMatchObject({ state: 'fork' });
+    server.restoredAt++;
+    expect(await bob.identityStatus()).toMatchObject({ state: 'fork' });
+    expect(signs).not.toHaveBeenCalled();
+  });
+
+  it('takes one restore for one, however often the server names it, and says when it names too many', async () => {
+    const server = new FakeKeyServer();
+    const [bob, rk] = await firstDevice(server, 'u_bob');
+    const phone = await verified(server, 'u_bob', 'bob_phone', rk);
+    await firstDevice(server, 'u_alice');
+    server.join('r1', 'u_alice', 'u_bob');
+    const old = server.backup();
+    const at = Date.now();
+    for (const t of [at, at + 5000]) {
+      server.restore(old, t);
+      for (const e of [bob, phone, bob]) expect(await e.identityStatus()).toMatchObject({ state: 'verified' });
+    }
+    const now = own(server).device_list!;
+    expect(now.device_ids).toEqual(ids(bob, phone));
+    const signs = vi.spyOn(pqc, 'signDeviceList');
+    // The two times in turn change nothing, and bring no old list back.
+    for (const t of [at, at + 5000, at, at + 5000]) {
+      server.restoredAt = t;
+      own(server).device_list = old.masters.get('u_bob')!.device_list;
+      expect(await bob.identityStatus()).toMatchObject({ state: 'rollback' });
+      own(server).device_list = now;
+      for (const e of [bob, phone]) expect(await e.identityStatus()).toMatchObject({ state: 'verified' });
+    }
+    // A third within a day is shown, and nothing is signed or sent.
+    server.restoredAt = at + 60_000;
+    expect(await bob.identityStatus()).toMatchObject({ state: 'restores' });
+    await expect(bob.encrypt('r1', { type: 'text', body: 'x' })).rejects.toThrow(/more often/);
+    await expect(bob.delistDevices([phone.deviceId])).rejects.toThrow(/more often/);
+    expect(signs).not.toHaveBeenCalled();
+    expect(own(server).device_list).toEqual(now);
+    // A day later it is taken like any other.
+    const real = Date.now;
+    vi.spyOn(Date, 'now').mockImplementation(() => real() + 24 * 3_600_000);
+    expect(await bob.identityStatus()).toMatchObject({ state: 'verified' });
+    expect(listed(server)).toEqual(ids(bob));
+  }, 30_000);
+
+  it('gives colleagues the key again when they had not fetched it before the restore', async () => {
+    const server = new FakeKeyServer();
+    const [alice] = await firstDevice(server, 'u_alice');
+    const [bob] = await firstDevice(server, 'u_bob');
+    server.join('r1', 'u_alice', 'u_bob');
+    await alice.encrypt('r1', { type: 'text', body: 'bob has not fetched its key' });
+    server.restore(server.backup());
+    await bob.identityStatus();
+    await bob.publishKeys();
+    expect(await passes('r1', alice, bob)).toEqual(['read']);
+  });
+
+  it('keeps an identity the user accepted since the backup, over several changes, on all devices', async () => {
+    const server = new FakeKeyServer();
+    const [bob, rk] = await firstDevice(server, 'u_bob');
+    let [alice] = await firstDevice(server, 'u_alice');
+    server.join('r1', 'u_bob', 'u_alice');
+    await bob.encrypt('r1', { type: 'text', body: 'pins alice' });
+    const backup = server.backup();
+    for (let i = 0; i < 2; i++) {
+      await (await alice.prepareIdentity(true)).commit();
+      await bob.checkRoom('r1');
+      const [c] = await bob.identityChanges();
+      await bob.acceptIdentity('u_alice', c.previous, c.fingerprint);
+    }
+    const newest = structuredClone(server.masters.get('u_alice')!);
+    const devices = structuredClone(server.devices.get('u_alice')!);
+    server.restore(backup);
+    // Alice's newest identity was in the backup of her organization's server too.
+    server.masters.set('u_alice', newest);
+    server.devices.set('u_alice', devices);
+    alice = await open(server, 'u_alice');
+    await alice.identityStatus();
+    await alice.publishKeys();
+    expect(await bob.identityStatus()).toMatchObject({ state: 'verified' });
+    expect(await bob.identityChanges()).toEqual([]);
+    expect(await passes('r1', bob, alice)).toEqual(['read']);
+    const tablet = await verified(server, 'u_bob', 'bob_tablet', rk);
+    await tablet.checkRoom('r1');
+    expect(await tablet.identityChanges()).toEqual([]);
+    expect(await passes('r1', tablet, alice)).toEqual(['read']);
+  }, 30_000);
+
+  it('lets an owner check a bot first thing after the restore', async () => {
+    const server = new FakeKeyServer();
+    await firstDevice(server, 'u_bob');
+    const bot = await open(server, 'bot_helper');
+    server.botOwners.set('bot_helper', 'u_bob');
+    server.restore(server.backup());
+    const bob = await open(server, 'u_bob');
+    const v = await bob.botDevices('bot_helper');
+    await bob.vouchForBot('bot_helper', v.epoch, { add: v.uploaded.find((u) => u.device_id === bot.deviceId)! });
+    expect(server.botLists.get('bot_helper')!.devices).toHaveLength(1);
+  });
+
+  it('reads the key backup again for a message whose key another device puts there later', async () => {
+    const server = new FakeKeyServer();
+    const [alice] = await firstDevice(server, 'u_alice');
+    const [bob, rk] = await firstDevice(server, 'u_bob');
+    const phone = await verified(server, 'u_bob', 'bob_phone', rk);
+    server.join('r1', 'u_alice', 'u_bob');
+    await phone.identityStatus();
+    const backup = server.backup();
+    await phone.delistDevices([phone.deviceId]); // so only bob gets the next key
+    const m = { id: 'msg_later', room_id: 'r1', sender_id: 'u_alice', body: await alice.encrypt('r1', { type: 'text', body: 'later' }) };
+    await bob.receive();
+    bob.close();
+    server.restore(backup);
+    const tablet = await verified(server, 'u_bob', 'bob_tablet', rk); // before bob is opened
+    await tablet.resumeWork();
+    expect(await tablet.decrypt(m)).toMatchObject({ state: 'waiting' });
+    const again = await open(server, 'u_bob');
+    await again.identityStatus();
+    await again.resumeWork();
+    const real = Date.now;
+    let ahead = 0;
+    vi.spyOn(Date, 'now').mockImplementation(() => real() + ahead);
+    await vi.waitFor(async () => {
+      ahead += 120_000;
+      expect(await tablet.decrypt(m)).toMatchObject({ state: 'decrypted' });
+    });
+  }, 20_000);
+
+  it('tries again when the device could not store what a restore needs', async () => {
+    const server = new FakeKeyServer();
+    await firstDevice(server, 'u_bob');
+    const store = await openCryptoStore('u_bob');
+    const bob = await CryptoEngine.open('u_bob', server.as('u_bob'), store);
+    opened.push(bob);
+    server.restore(server.backup());
+    const write = store.write.bind(store);
+    let full = true;
+    vi.spyOn(store, 'write').mockImplementation(async (puts, deletes) => {
+      if (full && puts.some(([k]) => k === 'restored:resent')) throw new DOMException('full', 'QuotaExceededError');
+      return write(puts, deletes);
+    });
+    const retry = vi.fn();
+    bob.onTransient(retry);
+    expect(await bob.identityStatus()).not.toHaveProperty('restoredAt');
+    expect(retry).toHaveBeenCalled();
+    full = false;
+    await bob.resumeWork(); // what the retry does
+    expect(await store.get('restored:resent')).toBe(1);
+    expect(await bob.identityStatus()).toMatchObject({ state: 'verified', restoredAt: server.restoredAt });
+  });
+
   it('signs a list without itself on a device that is signing out', async () => {
     const server = new FakeKeyServer();
     const [bob, rk] = await firstDevice(server, 'u_bob');
@@ -262,8 +524,8 @@ describe('after the server was restored from a backup', () => {
     expect(await bob.identityStatus()).not.toHaveProperty('restoredAt');
     const tablet = await verified(server, 'u_bob', 'bob_tablet', rk);
     expect(await tablet.identityStatus()).not.toHaveProperty('restoredAt');
-    server.restore(server.backup(), at + 1000);
-    expect(await bob.identityStatus()).toMatchObject({ restoredAt: at + 1000 });
+    server.restore(server.backup(), at + 10_000);
+    expect(await bob.identityStatus()).toMatchObject({ restoredAt: at + 10_000 });
   });
 
   it.each(['has signed its list', 'holds the reservation'])('ends with one list when another device %s at the same moment', async (how) => {

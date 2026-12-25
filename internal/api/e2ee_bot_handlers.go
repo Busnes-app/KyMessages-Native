@@ -54,6 +54,13 @@ func (s *Server) handleE2EEPutBotDevices(w http.ResponseWriter, r *http.Request)
 		s.writeError(w, http.StatusBadRequest, "Invalid bot device list")
 		return
 	}
+	if ok, err := s.e2eeNextNumber(r.Context(), req.ExpectedEpoch, req.Epoch, func(restored int64) int64 { return restored + store.E2EEMaxAheadOfRestore }); err != nil {
+		s.writeError(w, http.StatusInternalServerError, "Failed to store the bot device list")
+		return
+	} else if !ok {
+		s.writeError(w, http.StatusBadRequest, "Invalid bot device list")
+		return
+	}
 	msg, err := e2eeid.BotDevicesMessage(tenantID, user.ID, req.Version, botID, req.Epoch, req.Devices)
 	if err != nil {
 		s.writeError(w, http.StatusBadRequest, "Invalid bot device list")

@@ -549,6 +549,16 @@ function RecoveryKeyGate({ gate, refresh }: { gate: GateState; refresh: () => vo
             <button type="button" className="btn-secondary" onClick={refresh}>Check again</button>
           </div>
         )}
+        {gate.state === 'restores' && (
+          <div className="chat-banner chat-banner-error" role="alert">
+            <ShieldAlert size={16} aria-hidden="true" />
+            <span>
+              The server says that it was restored from a backup more than twice within a day. Ask your administrator whether that is right.
+              Until then nothing is sent from this device. If it is right, {names.chat} goes on by itself, at the latest one day after the first restore.
+            </span>
+            <button type="button" className="btn-secondary" onClick={refresh}>Check again</button>
+          </div>
+        )}
         {(gate.state === 'rollback' || gate.state === 'fork') && (
           <div className="chat-banner chat-banner-error" role="alert">
             <ShieldAlert size={16} aria-hidden="true" />

@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/store"
 	"github.com/Busnes-app/ky_server_base/internal/testdb"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -14,7 +16,9 @@ import (
 
 func TestInvalidateGrantsFromMultiEnvironment(t *testing.T) {
 	if os.Getenv("KY_TEST_INVALIDATE_GRANTS_CHILD") == "1" {
-		runInvalidateGrants(nil)
+		if err := runInvalidateGrants([]string{"-replicas-stopped"}, io.Discard); err != nil {
+			t.Fatal(err)
+		}
 		return
 	}
 	dbCfg := testdb.Config(t)
@@ -39,6 +43,14 @@ func TestInvalidateGrantsFromMultiEnvironment(t *testing.T) {
 	if _, err := config.LoadFromEnv(); err == nil {
 		t.Fatal("server startup accepted multi mode")
 	}
+	for _, args := range [][]string{nil, {"now"}, {"-replicas-stopped", "now"}} {
+		if err := runInvalidateGrants(args, io.Discard); !errors.Is(err, errInvalidateGrantsUsage) {
+			t.Errorf("%v: %v, want the usage", args, err)
+		}
+	}
+	if _, err := st.Sessions().GetSession(ctx, "old-session"); err != nil {
+		t.Fatalf("a refused command changed something: %v", err)
+	}
 	cmd := exec.Command(os.Args[0], "-test.run=^TestInvalidateGrantsFromMultiEnvironment$")
 	cmd.Env = append(os.Environ(), "KY_TEST_INVALIDATE_GRANTS_CHILD=1")
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -50,4 +62,33 @@ func TestInvalidateGrantsFromMultiEnvironment(t *testing.T) {
 	if _, err := config.LoadFromEnv(); err == nil {
 		t.Fatal("maintenance lifted server gate")
 	}
+}
+
+// In single mode it refuses while an instance holds the database, and lets go of it when done.
+func TestInvalidateGrantsNeedsAStoppedServer(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(ctx, testdb.Config(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	running, err := claimSingleInstance(ctx, st, singleInstanceTTL, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := invalidateGrants(ctx, st, false, 0); err == nil || !strings.Contains(err.Error(), "stop it first") {
+		t.Fatalf("with an instance running: %v", err)
+	}
+	if at, err := st.E2EE().RestoredAt(ctx); err != nil || at != 0 {
+		t.Fatalf("a refused command changed something: %d %v", at, err)
+	}
+	running.release()
+	if err := invalidateGrants(ctx, st, false, 0); err != nil {
+		t.Fatal(err)
+	}
+	next, err := claimSingleInstance(ctx, st, singleInstanceTTL, 0)
+	if err != nil {
+		t.Fatalf("the server can't start afterwards: %v", err)
+	}
+	next.release()
 }

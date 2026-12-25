@@ -116,7 +116,8 @@ attachment downloads return 404.
 
 ## Guest links, rooms and encryption after a restore
 
-`kymessages restore` and `kymessages invalidate-grants` both do this:
+`kymessages restore` and `kymessages invalidate-grants` both do this. Check the server's clock first:
+rooms and device lists are numbered from the time of the restore.
 
 - **Every guest link stops working**, because one that was taken back after the backup would work
   again. Tell people to send new links: a link made in a channel is made again there, and a meeting
@@ -140,6 +141,9 @@ attachment downloads return 404.
   a message whose key is not there stays unreadable on it. Until somebody opens a first device,
   colleagues who saw a newer list than the backup's can't send that person anything, and the others
   still send to the devices the backup names. Those can fetch nothing without a new sign-in.
+- **Restoring more than twice within a day** makes the apps ask their users to check with you, and
+  nothing encrypted is sent until a day after the first of them. Only restores that the apps saw
+  count: try a backup out before anybody can reach the server.
 - **Encryption that somebody set up or reset after the backup is gone from the server.** Their app
   says so, with the date of the restore. They reset their identity (or verify with the recovery key
   of the identity they had before), and their colleagues accept the change. Messages on their devices stay readable.
@@ -183,7 +187,9 @@ Multi mode runs several replicas on one PostgreSQL database. The capsule schedul
 - **Restored grants.** A restored database still holds sessions, pairings, bot tokens, cached
   storage pool grants, active customer org flags, and a pre-restore `tenancy.kyidentity_synced_at`
   timestamp that may be newer than 24 hours. Before starting any replica, run
-  `kymessages invalidate-grants` once with the same environment. It does what `restore` does for
+  `kymessages invalidate-grants -replicas-stopped` once with the same environment (without the flag,
+  which confirms that every replica is stopped, it only prints its usage; in single mode it refuses
+  while the server runs instead). It does what `restore` does for
   a capsule: deletes sessions, MFA challenges, device pairings, push subscriptions and meeting
   guest sessions, revokes every guest link and lets rooms go on past the lost messages
   ([above](#guest-links-rooms-and-encryption-after-a-restore)), ends active calls, revokes bot tokens, clears KyIdentity sync freshness and

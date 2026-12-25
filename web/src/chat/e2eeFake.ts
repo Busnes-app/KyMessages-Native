@@ -213,7 +213,7 @@ export function openMessages(list: ChatMessage[]): Promise<ChatMessage[]> {
 
 // Identity (E3): page tests see a verified device with no identity changes unless they say so.
 type FakeIdentity = { state: 'none'; quarantined: boolean; restoredAt?: number } | { state: 'unverified'; fingerprint: string; quarantined: boolean; restoredAt?: number } |
-  { state: 'verified' | 'unchecked' | 'unlisted' | 'rollback' | 'fork'; fingerprint: string; restoring: boolean; backupFull: boolean; restoredAt?: number };
+  { state: 'verified' | 'unchecked' | 'unlisted' | 'rollback' | 'fork' | 'restores'; fingerprint: string; restoring: boolean; backupFull: boolean; restoredAt?: number };
 let fakeIdentity: FakeIdentity = { state: 'verified', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false };
 let fakeChanges: { user_id: string; fingerprint: string; previous: string }[] = [];
 const identityListeners = new Set<() => void>();

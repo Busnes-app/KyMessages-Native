@@ -591,13 +591,14 @@ func TestE2EEPinSet(t *testing.T) {
 		return map[string]any{"version": 1, "expected_counter": 1, "counter": counter, "sealed": b64.EncodeToString(sealed),
 			"signature": id.sign(t, e2eeid.DomainPinsWrite, e2eeid.PinsWriteMessage(orgA, alice.ID, 1, signed, sealed))}
 	}
-	for name, b := range map[string]map[string]any{"signed for another": jump(2, 9), "not above": jump(1, 1), "below": jump(-1, -1), "too far": jump(1_000_002, 1_000_002)} {
+	for name, b := range map[string]map[string]any{"signed for another": jump(3, 2), "not above": jump(1, 1), "below": jump(-1, -1)} {
 		if c := doBearerJSON(t, srv, http.MethodPut, "/api/v1/keys/pins", tok, b, nil).Code; c != http.StatusBadRequest {
 			t.Errorf("a counter %s = %d", name, c)
 		}
 	}
-	if rec := doBearerJSON(t, srv, http.MethodPut, "/api/v1/keys/pins", tok, jump(9, 9), nil); rec.Code != http.StatusOK || rec.Body.String() != `{"counter":9}`+"\n" {
-		t.Fatalf("pins above = %d %s", rec.Code, rec.Body.String())
+	// Only after a restore can a device have seen a higher one than the server knows.
+	if c := doBearerJSON(t, srv, http.MethodPut, "/api/v1/keys/pins", tok, jump(9, 9), nil).Code; c != http.StatusBadRequest {
+		t.Fatalf("pins above without a restore = %d", c)
 	}
 	body["pins"] = "plaintext"
 	if c := doBearerJSON(t, srv, http.MethodPut, "/api/v1/keys/pins", tok, body, nil).Code; c != http.StatusBadRequest {
@@ -642,6 +643,21 @@ func TestE2EEMasterSaysWhenTheServerWasRestored(t *testing.T) {
 	if again := restoredAt("tok_after", true); at < begun || again != at {
 		t.Fatalf("restored at %d, then %d; want one time from %d on", at, again, begun)
 	}
+	// So are the pins, up to a limit: the device signs for the counter it stores.
+	sealed, _ := e2eeid.SealPins(e2eeid.MasterSeed(id.master), orgA, alice.ID, 9, []byte(`{}`))
+	pins := func(signed, counter int64) int {
+		return doBearerJSON(t, srv, http.MethodPut, "/api/v1/keys/pins", "tok_after", map[string]any{"version": 1, "expected_counter": 0, "counter": counter, "sealed": b64.EncodeToString(sealed),
+			"signature": id.sign(t, e2eeid.DomainPinsWrite, e2eeid.PinsWriteMessage(orgA, alice.ID, 1, signed, sealed))}, nil).Code
+	}
+	if c := pins(1_000_001, 1_000_001); c != http.StatusBadRequest {
+		t.Errorf("pins too far above = %d", c)
+	}
+	if c := pins(8, 9); c != http.StatusBadRequest {
+		t.Errorf("pins signed for another counter = %d", c)
+	}
+	if c := pins(9, 9); c != http.StatusOK {
+		t.Errorf("pins above = %d", c)
+	}
 	// The next list is numbered from that time, or above the number a device names; that one has a limit.
 	digest := e2eeid.DeviceListDigest([]string{"DEVICE_W_1"})
 	reserve := func(above int64) (int, int64) {
@@ -660,7 +676,7 @@ func TestE2EEMasterSaysWhenTheServerWasRestored(t *testing.T) {
 	if c, epoch := reserve(at/1000 + 500); c != http.StatusOK || epoch != at/1000+501 {
 		t.Fatalf("above %d = %d, number %d", at/1000+500, c, epoch)
 	}
-	for _, above := range []int64{-1, time.Now().Unix() + 1_000_100, 1 << 62} {
+	for _, above := range []int64{-1, at/1000 + store.E2EEMaxAheadOfRestore + 1, 1 << 62} {
 		if c, _ := reserve(above); c != http.StatusBadRequest {
 			t.Errorf("above %d = %d, want refused", above, c)
 		}

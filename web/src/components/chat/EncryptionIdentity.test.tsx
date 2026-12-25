@@ -104,6 +104,16 @@ describe('identity screens', () => {
     await waitFor(() => expect(screen.queryByRole('status')).toBeNull());
   });
 
+  it('asks the user about a server that names too many restores', async () => {
+    fake.setFakeIdentity({ state: 'restores', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false });
+    render(<Gate />);
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('more than twice within a day');
+    expect(alert.textContent).toContain('Ask your administrator');
+    expect(screen.getByRole('button', { name: 'Check again' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Reset identity' })).toBeNull();
+  });
+
   it('says when the server does not show this device as verified', async () => {
     fake.setFakeIdentity({ state: 'unlisted', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false });
     render(<Gate />);

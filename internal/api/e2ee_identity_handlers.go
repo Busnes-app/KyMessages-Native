@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
@@ -45,9 +46,10 @@ const (
 	e2eeIdentityBody          = 64 << 10
 	e2eeMaxPins               = 512 << 10
 	e2eeMaxTransfer           = 4 << 10
-	// The most a pin set's counter goes up in one write, and a device list's epoch lies above the
-	// newest known (or the time in seconds).
+	// The most a pin set's counter goes up in one write.
 	e2eeMaxCountStep = 1_000_000
+	// Browsers hold no larger whole number.
+	e2eeMaxNumber = 1<<53 - 1
 )
 
 var (
@@ -317,6 +319,21 @@ func xwingKey(b []byte) error {
 	return err
 }
 
+// e2eeNextNumber reports whether n may follow expected as the number of a signed list: the next one,
+// or after a restore of the server any up to limit (given the restore's time in Unix seconds), as a
+// device can have seen one that this database lost. Numbers never go down again, so one that jumps
+// without need would keep everybody else from signing.
+func (s *Server) e2eeNextNumber(ctx context.Context, expected, n int64, limit func(restored int64) int64) (bool, error) {
+	if n <= expected || n > e2eeMaxNumber {
+		return false, nil
+	}
+	if n == expected+1 {
+		return true, nil
+	}
+	at, err := s.store.E2EE().RestoredAt(ctx)
+	return err == nil && at > 0 && n <= limit(at/1000), err
+}
+
 // PUT /api/v1/keys/pins replaces the caller's sealed pin set, compare-and-swap on its counter,
 // which goes up by one, or by more in a write that names its own counter.
 func (s *Server) handleE2EEPutPins(w http.ResponseWriter, r *http.Request) {
@@ -332,7 +349,10 @@ func (s *Server) handleE2EEPutPins(w http.ResponseWriter, r *http.Request) {
 	if req.Counter == 0 {
 		req.Counter = req.ExpectedCounter + 1
 	}
-	if req.Counter <= req.ExpectedCounter || req.Counter-req.ExpectedCounter > e2eeMaxCountStep {
+	if ok, err := s.e2eeNextNumber(r.Context(), req.ExpectedCounter, req.Counter, func(int64) int64 { return req.ExpectedCounter + e2eeMaxCountStep }); err != nil {
+		s.writeError(w, http.StatusInternalServerError, "Failed to store the pin set")
+		return
+	} else if !ok {
 		s.writeError(w, http.StatusBadRequest, "Invalid pin set")
 		return
 	}
@@ -434,15 +454,12 @@ func (s *Server) handleE2EEReserveDeviceList(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	now := time.Now()
-	// Lists are numbered from the time of a restore in seconds.
-	if req.Above < 0 || req.Above > max(req.ExpectedEpoch, now.Unix())+e2eeMaxCountStep {
-		s.writeError(w, http.StatusBadRequest, "Invalid device list reservation")
-		return
-	}
 	proof := proofOf(e2eeid.DomainDeviceListReserve, e2eeid.DeviceListReserveMessage(tenantID, user.ID, req.Version, req.ExpectedEpoch, req.Digest), req.Signature)
 	switch res, err := s.store.E2EE().ReserveDeviceList(r.Context(), tenantID, user.ID, req.Version, req.ExpectedEpoch, req.Above, req.Digest, now, E2EEDeviceListReservation, proof); {
 	case errors.Is(err, errProof):
 		s.writeError(w, http.StatusBadRequest, "The device list reservation is not signed by the current master key")
+	case errors.Is(err, store.ErrE2EENumber):
+		s.writeError(w, http.StatusBadRequest, "Invalid device list reservation")
 	case errors.Is(err, store.ErrE2EEVersion):
 		out := map[string]any{"error": "The device list changed or is being changed; reload it"}
 		if !res.Until.IsZero() {

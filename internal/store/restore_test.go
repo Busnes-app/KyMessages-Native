@@ -268,13 +268,26 @@ func TestRestoreGoesOnPastLostMessages(t *testing.T) {
 	if _, err := chat.UpsertMeeting(ctx, store.UpsertMeetingParams{ID: "m", TenantID: store.DefaultTenantID, OrganizerID: "v", OrganizerSub: "v", Title: "m", MemberUserIDs: []string{"w"}}); err != nil {
 		t.Fatal(err)
 	}
+	// The third way in: a member who lets a guest into a channel's call joins its meeting room.
+	window := store.MeetingWindow{StartsAt: time.Now().UnixMilli(), EndsAt: time.Now().Add(time.Hour).UnixMilli()}
+	for _, organizer := range []string{"u", "w"} {
+		if _, err := chat.EnsureChannelMeetingGuest(ctx, store.ChannelMeetingGuestParams{SourceRoomID: room.ID, TenantID: store.DefaultTenantID, MeetingID: "adhoc", OrganizerID: organizer, Title: "adhoc",
+			Guest: store.MeetingGuest{ID: "g-" + organizer, GuestKey: organizer, TokenHash: "h-" + organizer}, Window: window, NowMs: window.StartsAt}); err != nil {
+			t.Fatal(err)
+		}
+		if organizer == "u" {
+			if err := st.InvalidateRestoredGrants(ctx); err != nil { // so the room w joins has a high number
+				t.Fatal(err)
+			}
+		}
+	}
 	send("after w joined")
-	if rooms, err = chat.ListUserRooms(ctx, store.DefaultTenantID, "w"); err != nil || len(rooms) != 2 {
-		t.Fatalf("rooms of the new member = %d, %v; want 2", len(rooms), err)
+	if rooms, err = chat.ListUserRooms(ctx, store.DefaultTenantID, "w"); err != nil || len(rooms) != 3 {
+		t.Fatalf("rooms of the new member = %d, %v; want 3", len(rooms), err)
 	}
 	for _, r := range rooms {
 		if want := r.LastSeq - r.LastReadSeq; r.UnreadCount != want || want > 1 || (r.ID == room.ID) != (want == 1) {
-			t.Errorf("%s has %d unread for a new member; want 1 in the room with a new message and 0 in the other", r.Name, r.UnreadCount)
+			t.Errorf("%s has %d unread for a new member; want 1 in the room with a new message and 0 in the others", r.Name, r.UnreadCount)
 		}
 	}
 
@@ -565,6 +578,9 @@ func TestRestoreNumbersDeviceListsPastLostOnes(t *testing.T) {
 	if at, err := k.RestoredAt(ctx); err != nil || at != 0 {
 		t.Fatalf("restored at %d, %v; want never", at, err)
 	}
+	if _, err := k.ReserveDeviceList(ctx, org, "usr_rl", 1, 1, 5, "held", now, time.Minute, okProof); !errors.Is(err, store.ErrE2EENumber) {
+		t.Fatalf("a number seen without a restore = %v; want refused", err)
+	}
 
 	var before int64
 	for range 2 { // a second restore goes on above the first
@@ -631,12 +647,16 @@ func TestRestoreNumbersDeviceListsPastLostOnes(t *testing.T) {
 		t.Fatalf("after the first lapsed = %+v, %v; want above %d", r, err, grants[won].Epoch)
 	}
 	// A device that has seen a higher number than this database knows gets the next after that one, and
-	// the same one again for the same list; numbers beyond 32 bits are kept.
-	const seen = int64(3_000_000_000)
+	// the same one again for the same list, up to a limit past the restore.
+	restored, _ = k.RestoredAt(ctx)
+	seen := restored/1000 + store.E2EEMaxAheadOfRestore
+	if _, err := k.ReserveDeviceList(ctx, org, "usr_rl", 1, 1, seen+1, "above", late.Add(4*time.Minute), time.Minute, okProof); !errors.Is(err, store.ErrE2EENumber) {
+		t.Fatalf("too far above = %v", err)
+	}
 	at4 := late.Add(4 * time.Minute)
-	for range 2 {
-		if r, err := k.ReserveDeviceList(ctx, org, "usr_rl", 1, 1, seen, "above", at4, time.Minute, okProof); err != nil || r.Epoch != seen+1 {
-			t.Fatalf("above %d = %+v, %v", seen, r, err)
+	for _, above := range []int64{seen - 5, seen - 5, seen, seen} { // a higher one counts for the same list too
+		if r, err := k.ReserveDeviceList(ctx, org, "usr_rl", 1, 1, above, "above", at4, time.Minute, okProof); err != nil || r.Epoch != above+1 {
+			t.Fatalf("above %d = %+v, %v", above, r, err)
 		}
 	}
 	if err := k.PutDeviceList(ctx, org, "usr_rl", 1, 1, seen+1, `["D1","D2"]`, "above", "list-sig", at(at4), okProof); err != nil {
@@ -647,5 +667,17 @@ func TestRestoreNumbersDeviceListsPastLostOnes(t *testing.T) {
 	}
 	if err := k.PutBotDevices(ctx, bot("bot_rl_b", before+10), 0, okProof); !errors.Is(err, store.ErrE2EEVersion) {
 		t.Fatalf("a list that ignores the number = %v", err)
+	}
+	// A list that an earlier identity of the owner signed is none for the present one.
+	if err := k.PutMasterKey(ctx, master("usr_rl", org, "3"), 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InvalidateRestoredGrants(ctx); err != nil {
+		t.Fatal(err)
+	}
+	restored, _ = k.RestoredAt(ctx)
+	bots, err := k.ListBotDevices(ctx, org, []string{"bot_rl_a", "bot_rl_b"})
+	if err != nil || len(bots) != 2 || bots[0].OwnerVersion != 2 || bots[1].OwnerVersion != 2 || bots[0].Epoch != restored/1000 {
+		t.Fatalf("bot lists after the owner's reset = %+v, %v", bots, err)
 	}
 }

@@ -19,6 +19,8 @@ var (
 	ErrE2EEKeyMismatch = errors.New("device keys do not match the registered device")
 	// ErrE2EETooManyKeys: an upload would leave a device holding more one-time keys than allowed.
 	ErrE2EETooManyKeys = errors.New("too many one-time keys for this device")
+	// ErrE2EENumber: a device names a list epoch that it can't have seen.
+	ErrE2EENumber = errors.New("impossible device list epoch")
 	// ErrE2EEVersion: a write names a master key, pin set or backup version that is not current.
 	ErrE2EEVersion   = errors.New("encryption identity version is not current")
 	ErrAlreadyExists = errors.New("record already exists")
@@ -177,8 +179,9 @@ type E2EEStore interface {
 	// expected, for the list whose digest is given, until now+ttl, and answers that epoch. The
 	// same digest keeps its epoch (an honest retry, also after a lapse); a different one gets an
 	// epoch above every one granted before, so two proposals are never signable at one epoch. The
-	// epoch also lies above above, the newest the caller has seen (0 for none), which a restored
-	// database may not know, and above the time of the last restore in Unix seconds.
+	// epoch also lies above the time of the last restore in Unix seconds, and above above, the newest
+	// the caller has seen (0 for none), which a restored database may not know: ErrE2EENumber when
+	// there was no restore or it lies more than E2EEMaxAheadOfRestore past it.
 	// proof checks the reservation's master-key signature against that version's master key,
 	// read and locked in the same transaction (its error is returned as is). ErrE2EEVersion
 	// unless the list is at expected and no other live reservation holds it; then Until is the

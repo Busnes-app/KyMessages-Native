@@ -138,9 +138,11 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   cursor starts at `joinedReadSeq`, not at 0. It empties the bots' device lists, as
   at a token renewal, at an epoch of the same time in seconds, and drops reservations; `ReserveDeviceList`
   grants people's lists nothing at or below that time (`RestoredAt`), nor below `above`, the newest epoch the
-  device has seen. So a list is from before the restore exactly when its epoch is not above the time in
-  seconds, and clients never build on one. The time is the database's clock, or just after the newest
-  one the backup holds if that is less than 23 hours ahead (clients believe a day). `RestoredAt` is the newest restore's time. The server setting `restore.lost_periods` keeps each restore's lost period;
+  device has seen (refused without a restore, or beyond `E2EEMaxAheadOfRestore`). So a list is from before
+  the restore exactly when its epoch is not above the time in seconds, and clients never build on one.
+  That must always hold: `numberPastLostMessages` takes the next full second after every time and number
+  the backup holds (messages, rooms, lists, reservations, bots) if the clock is behind them, and drops a
+  list that is further ahead than `restoreClockBehind`; a new source of such numbers belongs there. `RestoredAt` is the newest restore's time. The server setting `restore.lost_periods` keeps each restore's lost period;
   `MessageStates` answers `Lost` for an ID made in one (UUIDv7) that is stored nowhere
   (`TestRestoreGoesOnPastLostMessages`, `TestErasureCrossesTheJumpOfARestore`).
 - Migrations 5–12 and 17–19 built the retired messaging stack; migration 21 drops its tables

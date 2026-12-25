@@ -60,9 +60,12 @@ export class FakeKeyServer {
     this.mail.clear();
     this.oneTimeKeys.clear();
     this.fallbackKeys.clear();
-    this.restoredAt = at;
-    const epoch = Math.floor(at / 1000);
+    // As the server: in the next full second after every number the backup holds, if the clock is behind.
+    const known = Math.max(0, ...[...this.masters.values()].map((m) => m.device_list?.epoch ?? 0), ...[...this.botEpochs.values()].map((e) => e.epoch), ...[...this.botLists.values()].map((l) => l.epoch));
+    this.restoredAt = known * 1000 >= at ? (known + 1) * 1000 : at;
+    const epoch = Math.floor(this.restoredAt / 1000);
     this.reservations.clear();
+    this.botEpochs.clear();
     for (const [bot, owner_id] of this.botOwners) {
       const m = this.masters.get(owner_id);
       if (m) this.botEpochs.set(bot, { owner_id, version: m.version, epoch });
@@ -185,12 +188,13 @@ export class FakeKeyServer {
         const m = this.masters.get(userId);
         if (!m || m.version !== version || m.pins.counter !== expected) throw new Conflict('409');
         if (!pqc.verifyPinsWrite(m.master_key, TENANT, userId, version, counter, sealed, signature)) throw new Error('The pin set is not signed by the current master key');
-        if (counter <= expected || counter - expected > 1_000_000) throw new Error('400 Invalid pin set');
+        if (counter <= expected || counter > expected + (this.restoredAt ? 1_000_000 : 1)) throw new Error('400 Invalid pin set');
         m.pins = { counter, sealed };
       },
       reserveDeviceList: async (version, expected, digest, signature, above = 0) => {
         const m = this.masters.get(userId);
         if (m && !pqc.verifyDeviceListReserve(m.master_key, TENANT, userId, version, expected, digest, signature)) throw new Error('The device list reservation is not signed by the current master key');
+        if (above && (!this.restoredAt || above > Math.floor(this.restoredAt / 1000) + 12 * 3600)) throw new Error('400 Invalid device list reservation');
         if (!m || m.version !== version || (m.device_list?.epoch ?? 0) !== expected) throw new Conflict('409');
         const r = this.reservations.get(userId);
         const now = Date.now();
@@ -329,6 +333,7 @@ export class FakeKeyServer {
         const curEpoch = cur?.epoch ?? floor?.epoch ?? 0;
         if (((stale && b.expected_epoch === 0) ? 0 : curEpoch) !== b.expected_epoch || b.epoch <= b.expected_epoch) throw new Conflict('409');
         // As the server: a new or changed entry must be an upload; one kept unchanged need not.
+        if (b.epoch > Math.max(b.expected_epoch + 1, this.restoredAt ? Math.floor(this.restoredAt / 1000) + 12 * 3600 : 0)) throw new Error('400 Invalid bot device list');
         const same = (x: BotDevice, y: BotDevice) => x.device_id === y.device_id && x.curve25519 === y.curve25519 && x.ed25519 === y.ed25519;
         for (const d of b.devices) {
           if (!stale && b.expected_epoch > 0 && cur?.devices.some((p) => same(p, d))) continue;

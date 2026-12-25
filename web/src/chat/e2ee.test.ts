@@ -1829,6 +1829,36 @@ describe('Round 9: correlated reset holds, direct restart, live verdicts & hygie
     off();
   });
 
+  it('names the numbers it has seen to a server that was restored, and only then', async () => {
+    const server = new FakeKeyServer();
+    const sent: { path: string; body: { above?: number; counter?: number; expected_counter?: number } }[] = [];
+    vi.stubGlobal('fetch', vi.fn(httpFake(server, 'u_alice', { fn: (method, path, body) => {
+      if (method !== 'GET') sent.push({ path, body });
+      return undefined;
+    } })));
+    const bodies = (path: string) => sent.filter((r) => r.path === path).map((r) => r.body);
+    await startE2EE('u_alice');
+    await (await prepareIdentity()).commit();
+    const bob = await CryptoEngine.open('u_bob', server.as('u_bob'), await openCryptoStore('u_bob'));
+    await (await bob.prepareIdentity()).commit();
+    server.join('r1', 'u_alice', 'u_bob');
+    await identityStatus();
+    const backup = server.backup();
+    await sealRoomMessage('r1', { type: 'text', body: 'pins bob' });
+    const seen = server.masters.get('u_alice')!.pins.counter;
+    expect(seen).toBeGreaterThan(backup.masters.get('u_alice')!.pins.counter);
+    for (const b of [...bodies('/api/v1/keys/devices/list/reserve'), ...bodies('/api/v1/keys/pins')]) {
+      expect(b).not.toHaveProperty('above');
+      expect(b).not.toHaveProperty('counter');
+    }
+    sent.length = 0;
+    server.restore(backup);
+    expect(await identityStatus()).toMatchObject({ state: 'verified', restoredAt: server.restoredAt });
+    expect(bodies('/api/v1/keys/devices/list/reserve')).toMatchObject([{ above: Math.floor(server.restoredAt / 1000) }]);
+    expect(bodies('/api/v1/keys/pins')).toMatchObject([{ expected_counter: seen - 1, counter: seen + 1 }]);
+    bob.close();
+  });
+
   it('names the members whose identity changed, until the change is accepted', async () => {
     const server = new FakeKeyServer();
     serveUser(server, { current: 'u_alice' }, {});

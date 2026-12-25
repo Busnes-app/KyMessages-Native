@@ -79,19 +79,24 @@ Owns user interface components, service worker caching, PWA installation manifes
   forked own list or pin set (`Rollback`) is reported as `status().problem`, never signed over;
   the gate offers a reset. The exception is a restore of the server (`restored_at`, read by
   `Identity.readMaster` with every read of the own identity; a time over a day ahead counts as none).
-  It is only the server's word, so it never makes a device take or sign an old
-  list: once per restore (`restored` on the mark, `pins:restored:*`) `editList` starts the list anew
-  with this device alone, at the higher epoch the server grants, and the merged pins are stored above
-  the device's own counter. A list is from before the restore when its epoch is not above
-  `restoredEpoch()` (the restore's time in seconds, where the server numbers on from) or is older than
-  seen. Which devices were removed since the backup is unknown, so no device lists another one again:
-  each adds itself when it is opened (`status()`). A restore is new when its time differs from the last one handled, not when it is later
-  (`newRestore`): the server's clock may have been set back. The device names the epoch it has seen
-  (`above`; `botEpochSeen` for a bot's list), since a backup restored twice does not know the first
-  repair's numbers, and takes another list at its own epoch for an older one, no fork. Everybody else
+  It is only the server's word, so it never makes a device take or sign an old list. Each time gets a
+  number when first named (`restored:known`, `Restores`), and "handled" is kept by that number
+  (`restored` on the mark, `pins:restored:*`, `restored:resent`), so naming an earlier one again
+  changes nothing; a third new one within a day is the verdict `restores`, and nothing is trusted or
+  signed. Once per restore `editList` starts the list anew with this device alone, at the higher epoch
+  the server grants, and the merged pins are stored above the device's own counter (a newer pin
+  accepted here wins, also over several changes). A list is from before a restore when its epoch is not
+  above `restoredEpoch` (the latest known restore in seconds, where the server numbers on from) or is
+  older than seen; two lists at one epoch stay a fork, restored or not. Which devices were removed
+  since the backup is unknown, so no device lists another one again: each adds itself when it is
+  opened. `syncPins` does this before every trust check, and `withList` refuses the user's own old
+  list, so no key goes out by one. The device names the epoch it has seen (`above`; `botEpochSeen` for
+  a bot's list), since a backup restored twice does not know the first repair's numbers. Everybody else
   accepts the result as any newer list, with no limit on the epoch, which the owner's signature covers.
-  An edit that waits for another device is `Transient`, no verdict. `restored:resent` makes `status()`
-  send the device's signature and all checked room keys again, once, and read the key backup again;
+  An edit that waits for another device is `Transient`, no verdict. `resendAfterRestore` (also from
+  `syncPins` and the retry) sends the device's signature and all checked room keys again, drops every
+  outbound room session and reads the key backup again; later a message without its key does that too,
+  a few times (`restored:reread`, `keyMissing`), since other devices upload theirs when opened.
   `restored:note` keeps the note about it (`restoredAt` with a verified state) until `closeRestoredNote()`. `status()` also gives `restoredAt` with an
   identity set aside since a restore, and the gate says that one made after the backup is gone.
   `acceptIdentity(user, previous, fingerprint)` runs through `syncPins`'

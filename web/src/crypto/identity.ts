@@ -115,6 +115,7 @@ export type IdentityStatus =
    * unlisted: the server does not show it so, and no send works. rollback, fork: the server showed
    * this identity's device list or pin set older than this device has seen, or two lists at one
    * epoch; nothing is trusted or signed over it, and resetting the identity is the way out.
+   * restores: the server names more restores within a day than are repaired without asking.
    * restoring: sessions from the key backup are still being read in. backupFull: the server's cap
    * refused sessions, which stay queued here. restoredAt: the server was restored since this device
    * took on the identity, until the user closes the note about it (closeRestoredNote). */
@@ -184,6 +185,7 @@ interface RestoreCursor {
   after: BackupCursor;
   count: number;
 }
+const backupStart = (version: number): RestoreCursor => ({ version, after: { room_id: '', sender_key: '', session_id: '' }, count: 0 });
 
 const IDENTITY = 'identity';
 const SIGNED = 'identity:signed';
@@ -192,11 +194,15 @@ const pinsMark = (l: { tenant_id: string; fingerprint: string; version: number }
 /** The device keys the signature was sent again for (signAgain), until the server shows one. */
 const RESIGNED = 'identity:resigned';
 const RESTORE = 'backup:restore';
-/** The newest restore of the server this device sent its signature and room keys again for. */
+/** The restores of the server this device knows of (Restores). */
+const RESTORES = 'restored:known';
+/** The number (Restores) of the last one this device sent its signature and room keys again for. */
 const RESENT = 'restored:resent';
+/** While set, a message without its key makes this device read the key backup again (Reread). */
+const REREAD = 'restored:reread';
 /** The restore this device shows a note about, until the user closes it. */
 const RESTORED_NOTE = 'restored:note';
-/** The newest restore of the server the pin set was put right after, per identity. */
+/** The number of the last restore the pin set was put right after, per identity. */
 const pinsRestored = (l: { tenant_id: string; fingerprint: string; version: number }) => `pins:restored:${l.tenant_id}:${l.fingerprint}:${l.version}`;
 interface EnrollingRecord {
   tenant_id: string;
@@ -229,10 +235,27 @@ interface Mark {
   /** Two lists were seen at this epoch. It stays a fork, whichever of them the server shows next,
    * until a validly signed list at a higher epoch. */
   fork?: boolean;
-  /** Of the user's own list only: the newest restore of the server (Unix ms) after which it was
-   * seen signed anew. */
+  /** Of the user's own list only: the number (Restores) of the last restore after which it was seen
+   * signed anew. */
   restored?: number;
 }
+/**
+ * The restores of the server that this device accepted: each time the server named (t, Unix ms) gets
+ * the next number when it is first seen (at), so naming an earlier one again is no new restore.
+ */
+interface Restores { last: number; list: { t: number; n: number; at: number }[] }
+const RESTORES_KEPT = 32;
+/** A server that names one restore after the other would have devices take each other off the list
+ * for ever: more than this many within a day are shown to the user instead. */
+const RESTORES_A_DAY = 2;
+const DAY_MS = 24 * 3_600_000;
+/** How far above the last restore's time (seconds) the server lets a device ask for a number
+ * (store.E2EEMaxAheadOfRestore). */
+const AHEAD_OF_RESTORE_MAX = 12 * 3600;
+/** The other devices upload their room keys only once they are opened: so many more readings of the
+ * key backup are left after the user's list last changed, the next one not before next. */
+interface Reread { left: number; next: number }
+const REREADS = 6;
 /** The newest owner-signed list seen for one bot, per owner identity (E4). */
 const botKey = (tenantId: string, botId: string, ownerId: string, fingerprint: string) => `blh:${tenantId}:${botId}:${ownerId}:${fingerprint}`;
 const botOwnerKey = (tenantId: string, botId: string) => `bown:${tenantId}:${botId}`;
@@ -255,7 +278,7 @@ const LIST_HOLD_POLL_MS = 1_000;
 
 /** The server showed an identity's device list or pin set older than seen (or a forked list). */
 export class Rollback extends Error {
-  constructor(readonly kind: 'rollback' | 'fork', message: string) {
+  constructor(readonly kind: 'rollback' | 'fork' | 'restores', message: string) {
     super(message);
   }
 }
@@ -301,7 +324,7 @@ export interface BotDeviceList {
 const COUNT_STEP_MAX = 1_000_000;
 
 /** When the server says it was restored: 0 for never, and for a time that has not come. */
-const restoreTime = (v: unknown): number => (Number.isSafeInteger(v) && (v as number) > 0 && (v as number) <= Date.now() + 24 * 3_600_000 ? (v as number) : 0);
+const restoreTime = (v: unknown): number => (Number.isSafeInteger(v) && (v as number) > 0 && (v as number) <= Date.now() + DAY_MS ? (v as number) : 0);
 
 /**
  * Throws unless n, which the server names without a signature, may be signed: a count at or a
@@ -639,6 +662,9 @@ export class Identity {
       return none;
     }
     if (!dl) return none;
+    // The user's own list from before a restore can name a device removed since the backup. Every
+    // trust check starts it anew first (syncPins); until that is done, no key goes to anybody.
+    if (userId === this.ctx.userId && dl.epoch <= this.restoredEpoch) throw new Transient('The device list is still being signed anew after a restore of the server.');
     return { key: rec.master_key, devices: new Set(dl.device_ids) };
   }
 
@@ -672,15 +698,10 @@ export class Identity {
     return !!mark && !mark.fork && this.newRestore(mark.restored);
   }
 
-  /** Whether the server names a restore other than seen, the last one handled: not a later one,
-   * as its clock may have been set back in between. */
+  /** Whether the server names a restore that this device heard of after number seen, the last one
+   * handled. Its time need not be later: the server's clock may have been set back in between. */
   private newRestore(seen = 0): boolean {
-    return !!this.restoredAt && this.restoredAt !== seen;
-  }
-
-  /** The last restore in Unix seconds: every list signed since has a higher epoch. */
-  private restoredEpoch(): number {
-    return Math.floor((this.restoredAt ?? 0) / 1000);
+    return this.restoreNo > seen;
   }
 
   /** observeList's mark for any signed list: one epoch and digest per key, only rising. own: it is
@@ -689,17 +710,15 @@ export class Identity {
     const seen = await this.ctx.store.get<Mark>(key);
     if (!dl) return seen ? 'rollback' : 'ok';
     const digest = dl.digest;
-    const anew = (cur?: Mark) => (own && dl.epoch > this.restoredEpoch() && this.newRestore(cur?.restored) ? this.restoredAt : cur?.restored);
+    const anew = (cur?: Mark) => (own && dl.epoch > this.restoredEpoch && this.newRestore(cur?.restored) ? this.restoreNo : cur?.restored);
     const mark = seen && seen.epoch >= dl.epoch ? seen : await this.ctx.store.update<Mark>(key, (cur) => (!cur || dl.epoch > cur.epoch ? { epoch: dl.epoch, digest, restored: anew(cur) } : cur));
+    if (own && mark !== seen && this.restoreNo) await this.ctx.store.write([[REREAD, { left: REREADS, next: 0 } satisfies Reread]]);
     if (!mark || mark.epoch > dl.epoch) return 'rollback';
     if (mark.fork) return 'fork';
     if (mark.digest === digest) {
       if (anew(mark) !== mark.restored) await this.ctx.store.update<Mark>(key, (cur) => (cur && cur.epoch === dl.epoch ? { ...cur, restored: anew(cur) } : cur));
       return 'ok';
     }
-    // After a restore another device can have been given a number this one has already seen: its
-    // list counts like an older one, and this device's goes above both.
-    if (own && this.restorable(mark)) return 'rollback';
     await this.ctx.store.update<Mark>(key, (cur) => (cur && cur.epoch === dl.epoch ? { ...cur, fork: true } : cur));
     return 'fork';
   }
@@ -845,14 +864,49 @@ export class Identity {
   // --- This device's state ---
 
   /** When the server was last restored from a backup, by its own word in the newest read of the
-   * identity; undefined before the first. */
-  restoredAt?: number;
+   * identity: 0 for never, and for a time that this device does not accept. */
+  restoredAt = 0;
+  /** The number of that restore (Restores), 0 for none. */
+  private restoreNo = 0;
+  /** The latest restore known in Unix seconds: every list signed since has a higher epoch. */
+  private restoredEpoch = 0;
+  private tooManyRestores = false;
 
   /** The user's identity as the server has it now. */
   private async readMaster(server = this.ctx.server, signal?: AbortSignal): Promise<{ tenant_id: string; master: OwnMaster | null }> {
     const res = await server.getMaster(signal);
-    this.restoredAt = restoreTime(res.restored_at);
+    await this.sawRestore(restoreTime(res.restored_at));
     return res;
+  }
+
+  private async sawRestore(t: number): Promise<void> {
+    const named = (r?: Restores) => r?.list.find((x) => x.t === t);
+    let known = await this.ctx.store.get<Restores>(RESTORES);
+    if (t && !named(known)) {
+      known = await this.ctx.store.update<Restores>(RESTORES, (cur) => {
+        const now = Date.now();
+        if (named(cur) || (cur && cur.list.filter((x) => now - x.at < DAY_MS).length >= RESTORES_A_DAY)) return cur;
+        const n = (cur?.last ?? 0) + 1;
+        return { last: n, list: [...(cur?.list ?? []), { t, n, at: now }].slice(-RESTORES_KEPT) };
+      });
+    }
+    const r = t ? named(known) : undefined;
+    this.tooManyRestores = !!t && !r;
+    this.restoredAt = r?.t ?? 0;
+    this.restoreNo = r?.n ?? 0;
+    this.restoredEpoch = Math.floor(Math.max(0, ...(known?.list ?? []).map((x) => x.t)) / 1000);
+  }
+
+  /** Throws while the server names a restore that is not accepted: which of its lists are from
+   * before one is then unknown, so nothing is trusted or signed. */
+  private assertRestores(): void {
+    if (this.tooManyRestores) throw new Rollback('restores', 'The server says it was restored from a backup more often than a day allows.');
+  }
+
+  /** Reads when the server was last restored, for what is signed without reading the identity. */
+  async readRestore(): Promise<void> {
+    await this.readMaster();
+    this.assertRestores();
   }
 
   /** Whether the server may show an older pin set because it was restored: once for each restore. */
@@ -861,12 +915,35 @@ export class Identity {
   }
 
   /** Once for each restore of the server: this device's signature and every room key it checked are
-   * sent again, since what came after the backup is gone from the server; and the key backup is read
-   * again, for messages that came while this device was not on the new list. Lock held. */
+   * sent again, since what came after the backup is gone from the server; every room gets a new
+   * session for sending, since the server no longer has the keys colleagues had not fetched yet; and
+   * the key backup is read again, for messages that came while this device was not on the new list.
+   * A device that cannot store that (its disk is full) tries again. Lock held. */
   private async resendAfterRestore(l: LocalIdentity): Promise<void> {
     if (!this.newRestore(await this.ctx.store.get<number>(RESENT))) return;
-    const again: RestoreCursor = { version: l.version, after: { room_id: '', sender_key: '', session_id: '' }, count: 0 };
-    await this.ctx.store.write([...(await this.backupQueue()), [RESTORE, again], [RESENT, this.restoredAt], [RESTORED_NOTE, this.restoredAt]], [SIGNED, RESIGNED]);
+    const sending = (await this.ctx.store.list('out:')).map(([k]) => k);
+    await this.ctx.store.write([...(await this.backupQueue()), [RESTORE, backupStart(l.version)], [RESENT, this.restoreNo], [RESTORED_NOTE, this.restoredAt]], [SIGNED, RESIGNED, ...sending])
+      .catch((e: unknown) => { throw new Transient(`This device could not store what a restore of the server needs: ${e instanceof Error ? e.message : String(e)}`); });
+  }
+
+  /** A message waits for its key: after a restore of the server another of the user's devices may
+   * have put it in the backup since this one read it. Reads the backup again, ever more rarely. */
+  async keyMissing(): Promise<void> {
+    const due = (r?: Reread) => !!r && r.left > 0 && r.next <= Date.now();
+    if (!due(await this.ctx.store.get<Reread>(REREAD))) return;
+    try {
+      const again = await this.ctx.locked(async () => {
+        const l = await this.local();
+        const r = await this.ctx.store.get<Reread>(REREAD);
+        if (!l || !r || !due(r)) return false;
+        const next: Reread = { left: r.left - 1, next: Date.now() + 60_000 * 4 ** (REREADS - r.left) };
+        await this.ctx.store.write([[REREAD, next], ...((await this.ctx.store.get(RESTORE)) === undefined ? [[RESTORE, backupStart(l.version)] as [string, unknown]] : [])]);
+        return true;
+      });
+      if (again) await this.resumeRestore();
+    } catch (e) {
+      this.later(e);
+    }
   }
 
   closeRestoredNote(): Promise<void> {
@@ -916,7 +993,10 @@ export class Identity {
       if (l && current(l)) {
         this.backupGen = { version: master.version, generation: master.backup_generation };
         let state: 'verified' | 'unchecked' | Rollback['kind'] = 'verified';
-        await this.resendAfterRestore(l);
+        await this.resendAfterRestore(l).catch((e: unknown) => {
+          state = 'unchecked';
+          this.later(e);
+        });
         // A cross-signature that cannot be stored now (the network) is retried, not fatal.
         await this.signOwnDevice(l).catch((e: unknown) => {
           if (!isTransient(e)) throw e;
@@ -965,8 +1045,12 @@ export class Identity {
   async drain(): Promise<void> {
     const l = await this.local();
     if (!l) return;
-    // A cross-signature that failed (a replacement device signing itself) is retried here.
-    await this.ctx.locked(() => this.signOwnDevice(l));
+    // What a restore needs and could not be stored, and a cross-signature that failed (a replacement
+    // device signing itself), are retried here.
+    await this.ctx.locked(async () => {
+      await this.resendAfterRestore(l);
+      await this.signOwnDevice(l);
+    });
     // Unlocked: a listing given up under the lock (another device held the list) waits here. A
     // rollback or fork is a verdict the status reports; the restore and the backup still run.
     let verdict: Rollback | undefined;
@@ -1102,6 +1186,7 @@ export class Identity {
       if (!master || tenant_id !== l.tenant_id || master.version !== l.version || pqc.fingerprint(master.master_key) !== l.fingerprint) {
         throw new IdentityMoved('The encryption identity changed; the device list was not edited.');
       }
+      this.assertRestores();
       const cur = master.device_list;
       if (cur !== undefined && !this.signedList(l.master_key, l.tenant_id, user, l.version, cur)) {
         throw new Error('The server’s device list is not signed by this identity.');
@@ -1112,8 +1197,9 @@ export class Identity {
       // A list from before the restore can name a device that was removed since the backup, and no
       // device can tell whether one was: it starts anew with this device, and every other one adds
       // itself when it is opened. So does one older than seen, whatever restore the server names.
-      const old = seen !== 'ok' || (!!this.restoredAt && (cur?.epoch ?? 0) <= this.restoredEpoch());
-      const above = old ? Math.max(mark?.epoch ?? 0, this.restoredEpoch()) : undefined;
+      const old = seen !== 'ok' || (this.restoredEpoch > 0 && (cur?.epoch ?? 0) <= this.restoredEpoch);
+      const above = old ? Math.max(mark?.epoch ?? 0, this.restoredEpoch) : undefined;
+      if (above !== undefined && above > Math.floor(this.restoredAt / 1000) + AHEAD_OF_RESTORE_MAX) throw listVerdict('rollback');
       const retiring = (await this.ctx.store.get<string>(RETIRING)) === this.ctx.deviceId;
       const ids = new Set(old ? (retiring ? [] : [this.ctx.deviceId]) : cur?.device_ids ?? []);
       const before = [...ids].join('\n');
@@ -1308,14 +1394,14 @@ export class Identity {
             throw new Error('This browser took on another encryption identity meanwhile. Start again.');
           }
           const next = same ? held : await this.sealLocal(tenantId, now, masterSeed, backupSeed);
-          const restore: RestoreCursor = { version: next.version, after: { room_id: '', sender_key: '', session_id: '' }, count: 0 };
+          const restore = backupStart(next.version);
           // The last point the screen or its deadline can still call this off.
           stop();
           // The seeds are durable from here: enrollment (signing and listing this device) and
           // the backup read that then fail for availability are finished by the bounded retry.
           const enrolling: EnrollingRecord = { tenant_id: next.tenant_id, version: next.version, fingerprint: next.fingerprint };
           if (!same) await this.ctx.store.write([[IDENTITY, next], [RESTORE, restore], [ENROLLING, enrolling], ...queue,
-            ...(this.restoredAt ? [[RESENT, this.restoredAt] as [string, unknown]] : [])], [SIGNED, ...refused]);
+            ...(this.restoreNo ? [[RESENT, this.restoreNo] as [string, unknown]] : [])], [SIGNED, ...refused]);
           this.backupGen = { version: now.version, generation: now.backup_generation };
           return next;
         }, abort?.signal);
@@ -1387,6 +1473,8 @@ export class Identity {
         !pqc.verifyMaster(master.master_key, tenant_id, this.ctx.userId, master.self_signature)) {
         throw new IdentityMoved('The encryption identity changed; check this device again.');
       }
+      this.assertRestores();
+      await this.resendAfterRestore(l);
       const counter = master.pins.counter;
       const newest = Math.max(counter, (await this.ctx.store.get<number>(mark)) ?? 0);
       const restored = await this.pinsRestorable(l);
@@ -1394,7 +1482,7 @@ export class Identity {
       const dl = master.device_list;
       if (dl === undefined || this.signedList(l.master_key, l.tenant_id, this.ctx.userId, l.version, dl)) {
         const seen = await this.observeList(l.tenant_id, this.ctx.userId, l.fingerprint, l.version, dl);
-        if (seen === 'rollback' && this.restorable(await this.ctx.store.get<Mark>(listKey(l.tenant_id, this.ctx.userId, l.fingerprint, l.version)))) {
+        if (seen === 'ok' ? !!dl && dl.epoch <= this.restoredEpoch : seen === 'rollback' && this.restorable(await this.ctx.store.get<Mark>(listKey(l.tenant_id, this.ctx.userId, l.fingerprint, l.version)))) {
           await this.ensureListed(l, false);
           continue;
         }
@@ -1472,8 +1560,9 @@ export class Identity {
           this.changed = true;
           continue;
         }
-        if (a.accepted && a.n > r.n && a.prev === r.fingerprint) {
-          // Accepted here, as a change from exactly the synced pin: the set takes ours.
+        if (a.accepted && a.n > r.n && (a.prev === r.fingerprint || restored)) {
+          // Accepted here, as a change from exactly the synced pin: the set takes ours. Once after a
+          // restore, whose set can be several changes behind, any newer one accepted here does.
           merged[user] = a;
           continue;
         }
@@ -1541,7 +1630,7 @@ export class Identity {
         }
         await this.ctx.store.update<number>(mark, (cur) => (cur === undefined || next > cur ? next : cur));
       }
-      if (restored) await this.ctx.store.write([[pinsRestored(l), this.restoredAt]]);
+      if (restored) await this.ctx.store.write([[pinsRestored(l), this.restoreNo]]);
       // putIfAbsent: a pin another tab stored meanwhile is never overwritten.
       for (const [k, v] of tentative) await this.ctx.store.putIfAbsent(k, v);
       if (verify && marked) await this.ctx.store.write([[pinKey(verify.user), marked]], []);

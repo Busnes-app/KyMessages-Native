@@ -1199,6 +1199,7 @@ export class CryptoEngine {
     const { add, remove } = change;
     if (add && botDeviceCode(add, botId) !== add.code) throw new Error('A device does not match its code.');
     await this.locked(async () => {
+      await this.identity.readRestore();
       await this.requireListed();
       const listed = await this.server.query([botId]);
       const rec = listed.bot_devices?.[botId];
@@ -1493,8 +1494,10 @@ export class CryptoEngine {
   // --- Receiving ---
 
   /** Opens a stored e2ee_room_v1 message with the room keys this device holds (openStored). */
-  decrypt(m: SealedMessage, expect?: (inner: RoomInner) => string | undefined, whole?: (inner: RoomInner) => Promise<boolean>): Promise<Opened> {
-    return openStored(this.store, this.key, m, expect, whole);
+  async decrypt(m: SealedMessage, expect?: (inner: RoomInner) => string | undefined, whole?: (inner: RoomInner) => Promise<boolean>): Promise<Opened> {
+    const opened = await openStored(this.store, this.key, m, expect, whole);
+    if (opened.state === 'waiting') void this.identity.keyMissing().catch(() => undefined); // a closed store
+    return opened;
   }
 
   wasEdited(m: Omit<SealedMessage, 'body'>): Promise<boolean> {
