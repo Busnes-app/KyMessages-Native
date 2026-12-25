@@ -986,10 +986,12 @@ export const Chat: React.FC<ChatProps> = ({
       try {
         let complete = true;
         const held = (bucketsRef.current[roomId]?.messages ?? []).filter((m) => m.delivery.kind === 'synced' && !m.deleted_at).reverse();
+        let answered = held.length === 0; // nothing about any of them: the user is not in the room for now
         for (let i = 0; i < held.length; i += 50) {
           const part = new Map(held.slice(i, i + 50).map((m) => [m.id, m]));
           const states = await fetchMessageStates([...part.keys()]);
           if (!valid()) return;
+          answered ||= states.length > 0;
           const gone = new Set(states.filter((s) => s.deleted).map((s) => s.id));
           if (gone.size > 0) {
             const at = Date.now();
@@ -1009,7 +1011,7 @@ export const Chat: React.FC<ChatProps> = ({
             if (!valid()) return;
           }
         }
-        if (complete) uncheckedRef.current.delete(roomId);
+        if (complete && answered) uncheckedRef.current.delete(roomId);
       } catch {
         // Not checked yet: the next connection, visit or change of the list asks again.
       } finally {

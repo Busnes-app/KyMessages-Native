@@ -45,6 +45,7 @@ let asked: string[];
 let reads: string[];
 let hold: ((url: string) => Promise<void> | undefined) | undefined;
 let failing: ((url: string) => boolean) | undefined;
+let outside: string | undefined; // a room the user is not in for now
 let lagging: number | undefined; // a first page knows nothing after this message
 
 const ROOMS = { rm_a: 'alpha', rm_b: 'beta' };
@@ -75,7 +76,7 @@ async function answer(url: string, init?: RequestInit): Promise<Response> {
     const { ids } = JSON.parse(String(init?.body)) as { ids: string[] };
     if (ids.length > 50) return json({ error: 'too many' }, 400);
     const all = [...rooms.values()].flatMap((r) => r.messages);
-    return json({ messages: ids.flatMap((i) => all.filter((m) => m.id === i).map((m) => ({ id: i, room_id: m.room_id, deleted: !!m.deleted_at, edited_at: m.edited_at ?? 0 }))) });
+    return json({ messages: ids.flatMap((i) => all.filter((m) => m.id === i && m.room_id !== outside).map((m) => ({ id: i, room_id: m.room_id, deleted: !!m.deleted_at, edited_at: m.edited_at ?? 0 }))) });
   }
   const [, id, rest = ''] = url.match(/^\/api\/v1\/rooms\/([^/?]+)(.*)$/) ?? [];
   const r = id ? rooms.get(id) : undefined;
@@ -121,6 +122,7 @@ beforeEach(() => {
   reads = [];
   hold = undefined;
   failing = undefined;
+  outside = undefined;
   lagging = undefined;
   for (const [id, name] of Object.entries(ROOMS)) addRoom(id, name);
   deliverKey('s_bob');
@@ -362,6 +364,20 @@ describe('after a lost connection', () => {
       failing = (url) => url.includes('after=');
       await lose(() => { m.deleted_at = 5; });
       expect(texts(page)).toEqual(['two']);
+    });
+
+    it('is asked for again when the server knew nothing of the room', async () => {
+      const m = store('rm_a', 'one');
+      store('rm_a', 'two');
+      const page = await open();
+      await lose(() => { outside = 'rm_a'; }); // and no word that the user was removed
+      const before = checks();
+      m.deleted_at = 5;
+      outside = undefined;
+      await go(page, 'beta');
+      await go(page, 'alpha');
+      await waitFor(() => expect(texts(page)).toEqual(['two']));
+      expect(checks()).toBe(before + 1);
     });
 
     it('shows when the user is added to the room again', async () => {
