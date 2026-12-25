@@ -185,6 +185,9 @@ function applyReactionToSummaries(
   return reactions.map((r) => (r.emoji === emoji ? { ...r, user_ids: nextUsers, count: nextUsers.length } : r));
 }
 
+/** After a restore of the server a room goes on numbering at the time in Unix ms, far above any count of messages. */
+export const isRestoreNumber = (seq: number): boolean => seq >= 1e12;
+
 /** Sort rooms cleanly: active rooms first, then by recent activity (`last_seq` / `created_at`) and name. */
 export function sortRooms(rooms: ChatRoomSummary[]): ChatRoomSummary[] {
   return [...rooms].sort((a, b) => {

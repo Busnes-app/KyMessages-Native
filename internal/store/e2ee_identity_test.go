@@ -77,13 +77,13 @@ func TestE2EEMasterKeyVersions(t *testing.T) {
 	if err := k.SignDevice(ctx, "t1", "u-a", "D1", 1, "sig-1", "", okDev); err != nil {
 		t.Fatal(err)
 	}
-	if err := k.PutPins(ctx, "t1", "u-a", 1, 0, "pins-1", okProof); err != nil {
+	if err := k.PutPins(ctx, "t1", "u-a", 1, 0, 1, "pins-1", okProof); err != nil {
 		t.Fatal(err)
 	}
-	if err := k.PutPins(ctx, "t1", "u-a", 1, 0, "pins-stale", okProof); !errors.Is(err, store.ErrE2EEVersion) {
+	if err := k.PutPins(ctx, "t1", "u-a", 1, 0, 1, "pins-stale", okProof); !errors.Is(err, store.ErrE2EEVersion) {
 		t.Fatalf("stale pin counter: %v", err)
 	}
-	if err := k.PutPins(ctx, "t2", "u-a", 1, 1, "pins-other-org", okProof); !errors.Is(err, store.ErrE2EEVersion) {
+	if err := k.PutPins(ctx, "t2", "u-a", 1, 1, 2, "pins-other-org", okProof); !errors.Is(err, store.ErrE2EEVersion) {
 		t.Fatalf("pins written from another org: %v", err)
 	}
 	now := time.Now()

@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"testing"
 	"time"
 )
@@ -49,5 +50,61 @@ func TestResumePoolReports(t *testing.T) {
 	var audits int
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM audit_records WHERE action = 'restore.storage_reports_resumed'`).Scan(&audits); err != nil || audits != 1 {
 		t.Errorf("audit rows: %d %v", audits, err)
+	}
+}
+
+// Rooms go on after everything the backup holds, also when the clock was set back a little. What lies
+// too far ahead for apps to believe the time of doesn't count.
+func TestRestoreTimeLiesAfterEverythingTheBackupHolds(t *testing.T) {
+	ctx := context.Background()
+	const org = "0a000000-0000-4000-8000-000000000001"
+	for name, query := range map[string]string{
+		"an earlier restore": "",
+		"a message":          `INSERT INTO messages (id, tenant_id, room_id, seq, sender_id, sender_name, body, encoding, created_at) VALUES ('msg_x', '` + org + `', 'r', 1, 'u', 'u', 'x', 'plain_v1', ?)`,
+		"a room's number":    `UPDATE rooms SET last_seq = ?`,
+	} {
+		for _, ahead := range []time.Duration{time.Hour, 48 * time.Hour} {
+			t.Run(name+" "+ahead.String(), func(t *testing.T) {
+				s := openRevokeTestStore(t)
+				if _, err := s.Chat().EnsureTenant(ctx, org); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.Users().CreateUser(ctx, &User{ID: "u", Username: "u", Role: "user", Status: "active", SSOProvider: "kyidentity", SSOSubject: "u", OrgID: org}); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.Chat().CreateRoom(ctx, &Room{ID: "r", TenantID: org, Kind: RoomKindChannel, Name: "r", CreatedBy: "u"}, []string{"u"}); err != nil {
+					t.Fatal(err)
+				}
+				now := time.Now().UnixMilli()
+				known := now + ahead.Milliseconds()
+				q, arg := query, any(known)
+				if q == "" {
+					value, _ := json.Marshal([]lostPeriod{{From: 1, To: known}})
+					q, arg = `INSERT INTO server_settings (key, value, updated_at) VALUES ('`+lostPeriodsKey+`', ?, CURRENT_TIMESTAMP)`, string(value)
+				}
+				if _, err := s.db.ExecContext(ctx, s.rebind(q), arg); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.InvalidateRestoredGrants(ctx); err != nil {
+					t.Fatal(err)
+				}
+				periods, err := s.lostPeriods(ctx, s.db)
+				if err != nil {
+					t.Fatal(err)
+				}
+				last := periods[len(periods)-1]
+				if last.From > last.To {
+					t.Errorf("lost from %d to %d", last.From, last.To)
+				}
+				if near := ahead == time.Hour; near && last.To != known+1 || !near && (last.To < now-5000 || last.To > now+60_000) {
+					t.Errorf("restored at %d; the backup holds %d, the clock said %d", last.To, known, now)
+				}
+				// A room that is still further on keeps its number.
+				var seq int64
+				if err := s.db.QueryRowContext(ctx, `SELECT last_seq FROM rooms`).Scan(&seq); err != nil || seq != last.To && !(name == "a room's number" && seq == known) {
+					t.Errorf("the room goes on at %d, %v", seq, err)
+				}
+			})
+		}
 	}
 }

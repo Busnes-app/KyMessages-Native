@@ -2,7 +2,16 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"math/big"
+	"slices"
+	"strings"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // InvalidateRestoredGrants is an offline restore operation, before accepting any
@@ -20,6 +29,11 @@ func (s *SQLStore) InvalidateRestoredGrants(ctx context.Context) error {
 		return err
 	}
 	defer tx.Rollback()
+	if s.driver == "postgres" { // every room and member changes, and no replica waits
+		if _, err := tx.ExecContext(ctx, `SET LOCAL statement_timeout = 0`); err != nil {
+			return err
+		}
+	}
 	now := time.Now().UTC()
 	// These tables contain only multi-mode state. Retain old media targets before restored
 	// call records are ended, so a fresh owner cannot inherit an old admission or bearer.
@@ -106,11 +120,201 @@ func (s *SQLStore) InvalidateRestoredGrants(ctx context.Context) error {
 	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE agents SET token_hash = '', token_state = ?, token_revision = token_revision + 1, expires_at = NULL WHERE token_state = ?`), AgentTokenRevoked, AgentTokenActive); err != nil {
 		return err
 	}
+	// A guest link taken back after the backup would work again, so none does.
+	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE meeting_guests SET revoked_at = ? WHERE revoked_at IS NULL`), now.UnixMilli()); err != nil {
+		return err
+	}
+	if err := s.numberPastLostMessages(ctx, tx); err != nil {
+		return err
+	}
+	if err := s.numberPastLostLists(ctx, tx); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, s.rebind(`INSERT INTO audit_records (action, details, created_at) VALUES (?, ?, ?)`),
-		"restore.grants_invalidated", "Sessions, challenges, pairings, push subscriptions, active calls, bot tokens, one-time encryption keys, undelivered encryption mail, device verification pairings, tenancy sync state and cached storage pool grants invalidated. Users sign in again and rotate bot tokens.", now); err != nil {
+		"restore.grants_invalidated", "Sessions, challenges, pairings, push subscriptions, guest links, active calls, bot tokens, one-time encryption keys, undelivered encryption mail, device verification pairings, tenancy sync state and cached storage pool grants invalidated. Users sign in again and rotate bot tokens.", now); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// joinedReadSeq (of a room ID) is where a new member's read cursor starts: at 0, so that everything
+// is unread, but at the room's last number once a restore made the numbers jump (no room counts up to
+// 10^12): what is unread is the difference of two numbers.
+const joinedReadSeq = `(SELECT CASE WHEN last_seq >= 1000000000000 THEN last_seq ELSE 0 END FROM rooms WHERE id = ?)`
+
+// lostPeriodsKey holds the times whose messages a restore lost: a JSON list of lostPeriod.
+const lostPeriodsKey = "restore.lost_periods"
+
+// lostPeriod is one restore's, in Unix ms: from the newest message of the backup to the restore.
+type lostPeriod struct {
+	From int64 `json:"from"`
+	To   int64 `json:"to"`
+}
+
+// lostPeriodMargin covers a message that had its ID, but was not stored yet, when a newer one was,
+// and the clocks of replicas that differ a little.
+const lostPeriodMargin = time.Minute
+
+// restoreClockBehind is how far the clock can lie behind what a backup holds for the restore to go on
+// after that: apps believe no time more than a day ahead.
+const restoreClockBehind = 23 * time.Hour
+
+// numberPastLostMessages makes every room go on above any number the lost messages can have had, at
+// the time in Unix ms: an app that has seen one of those would otherwise take the next messages for
+// old ones and never ask for them. Everything restored counts as read. It also records the lost
+// period, for MessageStates and LastRestore. The time is the database's clock, or lies just after the
+// newest message, room number or earlier restore the backup holds, if the clock is behind that
+// (restoreClockBehind).
+func (s *SQLStore) numberPastLostMessages(ctx context.Context, tx *sql.Tx) error {
+	var at, newest, highest int64
+	if err := tx.QueryRowContext(ctx, `SELECT `+s.dbNowMillis()).Scan(&at); err != nil {
+		return err
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX((SELECT MAX(m.created_at) FROM messages m WHERE m.tenant_id = t.id)), 0) FROM tenants t`).Scan(&newest); err != nil {
+		return err
+	}
+	limit := at + restoreClockBehind.Milliseconds()
+	if err := tx.QueryRowContext(ctx, s.rebind(`SELECT COALESCE(MAX(last_seq), 0) FROM rooms WHERE last_seq < ?`), limit).Scan(&highest); err != nil {
+		return err
+	}
+	periods, err := s.lostPeriods(ctx, tx)
+	if err != nil {
+		return err
+	}
+	known := []int64{newest, highest}
+	for _, p := range periods {
+		known = append(known, p.To)
+	}
+	for _, ms := range known {
+		if ms < limit {
+			at = max(at, ms+1)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE rooms SET last_seq = ? WHERE last_seq < ?`), at, at); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE room_members SET last_read_seq = (SELECT r.last_seq FROM rooms r WHERE r.id = room_members.room_id)`); err != nil {
+		return err
+	}
+	lost := lostPeriod{From: min(max(0, newest-lostPeriodMargin.Milliseconds()), at), To: at}
+	if n := len(periods); n > 0 && periods[n-1].From == lost.From {
+		periods = periods[:n-1] // run again before anything was written
+	}
+	value, err := json.Marshal(append(periods, lost))
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, s.rebind(`INSERT INTO server_settings (key, value, updated_at) VALUES (?, ?, ?)
+		ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`), lostPeriodsKey, string(value), time.Now().UTC())
+	return err
+}
+
+// The next number of a signed list jumps by a random count between these after a restore. A lost list
+// has a number just above the backup's, and two different lists with one number count as a fork: so
+// the first list signed now never takes one of a lost list. Clients sign no number more than
+// 1,000,000 above the last one they checked (web signableCount).
+const (
+	listJumpMin = 1_000
+	listJumpMax = 100_000
+)
+
+// numberPastLostLists does that for every person's device list, which stays, and for every bot's,
+// which goes as when its token is renewed: its owner checks the devices again. Each bot gets an empty
+// list, also one that had none, since it may have got its first after the backup. A number that
+// jumped before and was not signed yet goes on only a little.
+func (s *SQLStore) numberPastLostLists(ctx context.Context, tx *sql.Tx) error {
+	n, err := rand.Int(rand.Reader, big.NewInt(listJumpMax-listJumpMin))
+	if err != nil {
+		return err
+	}
+	jump := listJumpMin + n.Int64()
+	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE e2ee_master_keys SET device_list_reserved = '', device_list_reserved_until = 0,
+		device_list_reserved_epoch = CASE WHEN device_list_reserved_epoch + ? > device_list_epoch + ? THEN device_list_reserved_epoch + ? ELSE device_list_epoch + ? END`),
+		listJumpMin, jump, listJumpMin, jump); err != nil {
+		return err
+	}
+	// A list that an earlier identity of the owner signed is none for the present one.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM e2ee_bot_devices WHERE NOT EXISTS (SELECT 1 FROM e2ee_master_keys m WHERE m.user_id = e2ee_bot_devices.owner_user_id AND m.version = e2ee_bot_devices.owner_version)`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE e2ee_bot_devices SET epoch = CASE WHEN signature = '' AND epoch > ? THEN epoch + ? ELSE epoch + ? END, devices = '[]', signature = ''`),
+		listJumpMin, listJumpMin, jump); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, s.rebind(`INSERT INTO e2ee_bot_devices (bot_user_id, tenant_id, owner_user_id, owner_version, epoch, devices, signature, updated_at)
+		SELECT a.user_id, m.tenant_id, a.owner_user_id, m.version, ?, '[]', '', ?
+		FROM agents a
+		JOIN users u ON u.id = a.owner_user_id
+		JOIN e2ee_master_keys m ON m.user_id = a.owner_user_id AND m.tenant_id = COALESCE(NULLIF(u.org_id, ''), ?)
+		WHERE NOT EXISTS (SELECT 1 FROM e2ee_bot_devices b WHERE b.bot_user_id = a.user_id)`), jump, time.Now().Unix(), DefaultTenantID)
+	return err
+}
+
+// LastRestore names the last restore of this database from a backup, 0 for none. Clients only
+// compare it with the one they saw before.
+func (e *e2eeStore) LastRestore(ctx context.Context) (int64, error) {
+	periods, err := e.store.lostPeriods(ctx, e.store.db)
+	if err != nil || len(periods) == 0 {
+		return 0, err
+	}
+	return periods[len(periods)-1].To, nil
+}
+
+type rowQuerier interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func (s *SQLStore) lostPeriods(ctx context.Context, db rowQuerier) (periods []lostPeriod, err error) {
+	var value string
+	err = db.QueryRowContext(ctx, s.rebind(`SELECT value FROM server_settings WHERE key = ?`), lostPeriodsKey).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err == nil {
+		err = json.Unmarshal([]byte(value), &periods)
+	}
+	return periods, err
+}
+
+// madeIn reports whether a message ID was made in one of the periods: it carries its time.
+func madeIn(periods []lostPeriod, messageID string) bool {
+	raw, ok := strings.CutPrefix(messageID, "msg_")
+	id, err := uuid.Parse(raw)
+	if !ok || err != nil || id.Version() != 7 {
+		return false
+	}
+	sec, nsec := id.Time().UnixTime()
+	at := time.Unix(sec, nsec).UnixMilli()
+	for _, p := range periods {
+		if at >= p.From && at <= p.To {
+			return true
+		}
+	}
+	return false
+}
+
+// lostStates answers, of the IDs that are not among known, those a restore lost: made in its period,
+// in a room (rooms names each ID's) that userID is a member of now, and stored nowhere.
+func (c *chatStore) lostStates(ctx context.Context, tenantID, userID string, ids, rooms []string, known []MessageState) ([]MessageState, error) {
+	periods, err := c.store.lostPeriods(ctx, c.store.db)
+	if err != nil || len(periods) == 0 {
+		return nil, err
+	}
+	var out []MessageState
+	for i, id := range ids {
+		if !madeIn(periods, id) || slices.ContainsFunc(known, func(s MessageState) bool { return s.ID == id }) {
+			continue
+		}
+		var lost bool
+		if err := c.store.db.QueryRowContext(ctx, c.store.rebind(`SELECT EXISTS (SELECT 1 FROM room_members rm WHERE rm.tenant_id = ? AND rm.room_id = ? AND rm.user_id = ? AND `+currentMemberSQL("rm")+`)
+			AND NOT EXISTS (SELECT 1 FROM messages WHERE id = ?)`), tenantID, rooms[i], userID, id).Scan(&lost); err != nil {
+			return nil, err
+		}
+		if lost {
+			out = append(out, MessageState{ID: id, RoomID: rooms[i], Lost: true})
+		}
+	}
+	return out, nil
 }
 
 // ResumePoolReports is the offline operator step after a restore that lets every org's storage

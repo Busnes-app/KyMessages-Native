@@ -210,10 +210,13 @@ func (s *e2eeStore) SignDevice(ctx context.Context, tenantID, userID, deviceID s
 	return tx.Commit()
 }
 
-func (s *e2eeStore) PutPins(ctx context.Context, tenantID, userID string, version, expected int64, pins string, proof Proof) error {
+func (s *e2eeStore) PutPins(ctx context.Context, tenantID, userID string, version, expected, counter int64, pins string, proof Proof) error {
+	if counter <= expected {
+		return ErrE2EEVersion
+	}
 	return s.fenced(ctx, tenantID, userID, version, proof, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, s.store.rebind(`UPDATE e2ee_master_keys SET pins = ?, pins_counter = ? WHERE user_id = ? AND tenant_id = ? AND version = ? AND pins_counter = ?`),
-			pins, expected+1, userID, tenantID, version, expected)
+			pins, counter, userID, tenantID, version, expected)
 		if err != nil {
 			return err
 		}
@@ -278,6 +281,21 @@ func (s *e2eeStore) PutDeviceList(ctx context.Context, tenantID, userID string, 
 		res, err := tx.ExecContext(ctx, s.store.rebind(`UPDATE e2ee_master_keys SET device_list = ?, device_list_signature = ?, device_list_epoch = ?, device_list_reserved = '', device_list_reserved_until = 0
 			WHERE user_id = ? AND tenant_id = ? AND version = ? AND device_list_epoch = ? AND device_list_reserved = ? AND device_list_reserved_epoch = ? AND device_list_reserved_until > ?`),
 			list, signature, epoch, userID, tenantID, version, expected, digest, epoch, now().Unix())
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return ErrE2EEVersion
+		}
+		return nil
+	})
+}
+
+func (s *e2eeStore) PutKeptDeviceList(ctx context.Context, tenantID, userID string, version, epoch int64, list, signature string, proof Proof) error {
+	return s.fenced(ctx, tenantID, userID, version, proof, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, s.store.rebind(`UPDATE e2ee_master_keys SET device_list = ?, device_list_signature = ?, device_list_epoch = ?, device_list_reserved = '', device_list_reserved_until = 0
+			WHERE user_id = ? AND tenant_id = ? AND version = ? AND device_list_epoch < ?`),
+			list, signature, epoch, userID, tenantID, version, epoch)
 		if err != nil {
 			return err
 		}

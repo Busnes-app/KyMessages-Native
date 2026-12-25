@@ -75,7 +75,13 @@ func main() {
 			runRestore(os.Args[2:])
 			return
 		case "invalidate-grants":
-			runInvalidateGrants(os.Args[2:])
+			if err := runInvalidateGrants(os.Args[2:], os.Stdout); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				if errors.Is(err, errInvalidateGrantsUsage) {
+					os.Exit(2)
+				}
+				os.Exit(1)
+			}
 			return
 		case "resume-storage-reports":
 			if err := runResumeStorageReports(os.Args[2:], os.Stdout); err != nil {
@@ -681,27 +687,58 @@ func initialAdminPassword(dataDir, path string) (string, error) {
 	return pw, nil
 }
 
-// runInvalidateGrants is the multi-mode restore step `restore` runs for a capsule: a database
-// restored by PostgreSQL tooling still holds grants revoked after its restore point. Run it with
-// every replica stopped.
-func runInvalidateGrants(args []string) {
-	if len(args) > 0 {
-		fmt.Fprintln(os.Stderr, "Usage: kymessages invalidate-grants (with every replica stopped)")
-		os.Exit(2)
+var errInvalidateGrantsUsage = errors.New("Usage: kymessages invalidate-grants [-replicas-stopped]\n\n" +
+	"Run it once after restoring the database, before anything serves it. In multi mode\n" +
+	"-replicas-stopped is required: it confirms that every replica is stopped")
+
+// runInvalidateGrants is the restore step `restore` runs for a capsule: a database restored by
+// PostgreSQL tooling still holds grants revoked after its restore point. Nothing may serve the
+// database meanwhile: a running server would tell its apps that they were signed out. Single mode
+// refuses while an instance holds the database's lease (one that crashed leaves it for
+// singleInstanceTTL); multi mode, by the configuration or by the restored database itself, has no such
+// lease, so there the operator says it.
+func runInvalidateGrants(args []string, out io.Writer) error {
+	stopped := slices.Equal(args, []string{"-replicas-stopped"})
+	if len(args) > 0 && !stopped {
+		return errInvalidateGrantsUsage
 	}
 	cfg, err := config.LoadForMaintenance()
 	if err != nil {
-		log.Fatalf("Failed to load configuration: %v", err)
+		return fmt.Errorf("failed to load configuration: %w", err)
 	}
 	ctx := context.Background()
 	st, err := store.Open(ctx, cfg.Database)
 	if err != nil {
-		log.Fatalf("DB error: %v", err)
+		return fmt.Errorf("DB error: %w", err)
 	}
-	if err := errors.Join(st.InvalidateRestoredGrants(ctx), st.Close()); err != nil {
-		log.Fatalf("Invalidating restored grants: %v", err)
+	defer st.Close()
+	mode, err := st.Settings().GetSetting(ctx, store.TenancyModeSettingKey)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("reading the tenancy mode: %w", err)
 	}
-	fmt.Println("Sessions, challenges, pairings, push subscriptions, guest sessions, active calls and bot tokens invalidated.")
+	multi := cfg.Tenancy.IsMultiTenant() || mode == string(config.TenancyMulti)
+	if multi && !stopped {
+		return errInvalidateGrantsUsage
+	}
+	if err := invalidateGrants(ctx, st, multi, singleInstanceTTL+2*time.Second); err != nil {
+		return fmt.Errorf("invalidating restored grants: %w", err)
+	}
+	fmt.Fprintln(out, "Sessions, challenges, pairings, push subscriptions, guest links and sessions, active calls and bot tokens invalidated. Send new guest links.")
+	return nil
+}
+
+func invalidateGrants(ctx context.Context, st store.Store, multi bool, wait time.Duration) error {
+	if !multi {
+		lease, err := claimSingleInstance(ctx, st, singleInstanceTTL, wait)
+		if errors.Is(err, ErrSecondInstance) {
+			return errors.New("KyMessages is running against this database: stop it first")
+		}
+		if err != nil {
+			return err
+		}
+		defer lease.release()
+	}
+	return st.InvalidateRestoredGrants(ctx)
 }
 
 // runResumeStorageReports is the multi-mode step after a PostgreSQL restore that lets every org's

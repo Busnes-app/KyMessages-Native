@@ -1204,7 +1204,8 @@ export class CryptoEngine {
       const kept = master ? await this.identity.trustedBot(botId, this.userId, master, listed.tenant_id, mine) : new Map<string, BotDevice>();
       // M2: a list at epoch > 0 that does not verify is never treated as empty, which would sign
       // away every device on it; nothing is signed.
-      if (kept.size === 0) signableCount(expectedEpoch, 0); // nothing this device checked vouches for it
+      // Nothing this device checked vouches for it, but for a list seen before.
+      if (kept.size === 0) signableCount(expectedEpoch, Math.min(expectedEpoch, await this.identity.botEpochSeen(botId, listed.tenant_id)));
       if (mine && expectedEpoch > 0 && kept.size !== mine.devices.length) throw new Error('The bot device list does not verify; nothing was signed.');
       if (remove !== undefined) kept.delete(remove);
       if (add) kept.set(add.device_id, { device_id: add.device_id, curve25519: add.curve25519, ed25519: add.ed25519, ...(add.xwing_key ? { xwing_key: add.xwing_key } : {}) });

@@ -533,6 +533,19 @@ describe('a server that is busy, away or no longer lets us in', () => {
     expect(x.text('rooms/1-First/messages.html').split(what)).toHaveLength(what.startsWith('Message') ? 3 : 2);
   });
 
+  it('says so where a restore of the server left a gap in the numbers', async () => {
+    world.room('r1', 'First');
+    for (let i = 0; i < 3; i++) world.post('r1', { sender_id: 'bot_1', body: 'x' });
+    const at = 1_800_000_000_000;
+    const reason = `The server was restored from a backup on ${new Date(at).toLocaleString()}. Messages from the time before that may be missing.`;
+    world.answer = (path) => (path.includes('/r1/messages?') ? json({ messages: [...range(1, 3), plain(at + 1), plain(at + 2)], has_more: false }) : undefined);
+    world.rooms.get('r1')!.last = at + 2;
+    const x = await run({ secrets: undefined });
+    expect(x.room('1-First').room.problems).toEqual([{ what: 'Messages of this room', reason }]);
+    expect(x.text('index.html')).toContain(reason);
+    expect(x.text('index.html')).toContain('5 messages');
+  });
+
   it('leads a reply whose message is missing to a note, and any other to its message', async () => {
     world.room('r1', 'First');
     for (let i = 0; i < 150; i++) world.post('r1', { sender_id: 'bot_1', body: 'x', ...(i === 120 ? { reply_to_id: 'r1-m2' } : i === 121 ? { reply_to_id: 'r1-m60' } : {}) });
