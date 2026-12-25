@@ -197,7 +197,11 @@ export function VerifyThisDevice({ fingerprint, onDone, onClose, onReset }: { fi
 }
 
 /** On a verified device: the code to verify a new one, then its comparison code to approve. */
-export function VerifyAnotherDevice({ onClose }: { onClose: () => void }) {
+export function VerifyAnotherDevice({ onClose, ssoAccount = false }: {
+  onClose: () => void;
+  /** The person signs in with KyIdentity: only there can they sign out a single device. */
+  ssoAccount?: boolean;
+}) {
   const [offer, setOffer] = useState<PairingOffer>();
   const [qr, setQr] = useState('');
   const [joined, setJoined] = useState<{ code: string; device: string }>();
@@ -328,7 +332,7 @@ export function VerifyAnotherDevice({ onClose }: { onClose: () => void }) {
             <CopyButton text={offer.text} label="Copy code" />
           </>
         ) : !err && <p>Starting…</p>}
-        {!joined && (
+        {ssoAccount && !joined && (
           <p><small>Lost a device? Sign it out in your {names.account} under “Where you are signed in”. It can then no longer read or send
             anything new in {names.chat}. Signing out that one device is enough.</small></p>
         )}

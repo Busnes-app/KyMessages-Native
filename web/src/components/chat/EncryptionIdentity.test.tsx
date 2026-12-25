@@ -120,7 +120,7 @@ describe('identity screens', () => {
     const approve = vi.fn(async () => undefined);
     const poll = vi.fn().mockResolvedValueOnce(undefined).mockResolvedValue({ code: '424242', device: 'NEWDEVICE' });
     vi.spyOn(fake, 'offerVerification').mockResolvedValue({ text: 'QRTEXT', expiresInMs: 60_000, poll, approve, cancel: async () => undefined });
-    render(<VerifyAnotherDevice onClose={() => undefined} />);
+    render(<VerifyAnotherDevice ssoAccount onClose={() => undefined} />);
     expect((await screen.findByTestId('verification-code')).textContent).toBe('QRTEXT');
     expect(approve).not.toHaveBeenCalled();
     expect(screen.getByText(/^Lost a device\?/).textContent).toContain('under “Where you are signed in”');
