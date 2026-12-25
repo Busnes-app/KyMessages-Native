@@ -204,10 +204,22 @@ type userStore struct {
 }
 
 func (u *userStore) CreateUser(ctx context.Context, user *User) error {
-	return u.insertUser(ctx, u.store.db, user)
+	tx, err := u.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := u.insertUser(ctx, tx, user); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (u *userStore) CreateSSOUser(ctx context.Context, user *User, signIn SSOSession) error {
+	return againAfterDeadlock(func() error { return u.createSSOUser(ctx, user, signIn) })
+}
+
+func (u *userStore) createSSOUser(ctx context.Context, user *User, signIn SSOSession) error {
 	tx, err := u.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -239,11 +251,64 @@ type execQuerier interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
-// usernameTaken returns ErrUsernameTaken when an account other than id holds username, so a
-// clash is a typed error on both engines rather than a driver-specific constraint failure.
-func (u *userStore) usernameTaken(ctx context.Context, db execQuerier, username, id string) error {
+const removedPrefix = "removed:"
+
+// RemovedUsername is the username of a removed person's account, whose own name is free again.
+func RemovedUsername(id string) string { return removedPrefix + id }
+
+// reservedUsername reports whether user has a RemovedUsername that is not theirs: only a KyIdentity
+// account that is not in use has one, its own.
+func reservedUsername(user *User) bool {
+	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(user.Username)), removedPrefix) {
+		return false
+	}
+	unused := user.SSOProvider == "kyidentity" && (user.Status == "inactive" || user.Status == "deleted")
+	return !unused || user.ID == "" || user.Username != RemovedUsername(user.ID)
+}
+
+// freeStaleUsername takes user's username from another KyIdentity account that is not in use, and
+// records it. KyIdentity gives a name to one person at a time, so its new holder proves that the old
+// one's here is out of date: the app hears of no rename while it is off for that person. That holds
+// across organizations too, KyIdentity's usernames are unique over all of them. The old holder gets
+// their present name when they are enabled again. Call it once user's own row is locked and known to
+// stay. Two people who take each other's name lock the two rows crosswise: againAfterDeadlock.
+func (u *userStore) freeStaleUsername(ctx context.Context, tx *sql.Tx, user *User) error {
+	if user.SSOProvider != "kyidentity" || user.Status != "active" || reservedUsername(user) {
+		return nil
+	}
+	var from string
+	err := tx.QueryRowContext(ctx, u.store.rebind(`UPDATE users SET username = '`+removedPrefix+`' || id, display_name = CASE WHEN display_name = '' AND status = 'inactive' THEN username ELSE display_name END
+ WHERE username = ? AND id <> ? AND sso_provider = 'kyidentity' AND status IN ('inactive', 'deleted')
+ AND NOT EXISTS (SELECT 1 FROM server_settings z WHERE z.key LIKE 'installer.user.%' AND 'usr_' || substr(z.key,16,24) = users.id) RETURNING id`), user.Username, user.ID).Scan(&from)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return uniqueError(err)
+	}
+	_, err = tx.ExecContext(ctx, u.store.rebind(`INSERT INTO audit_records (action, resource, details, created_at) VALUES ('sso.username_freed', ?, ?, ?)`),
+		"user:"+from, fmt.Sprintf("taken_by=%q", user.ID), time.Now().UTC())
+	return err
+}
+
+// againAfterDeadlock runs a transaction once more when PostgreSQL ended it to resolve a deadlock.
+func againAfterDeadlock(run func() error) error {
+	err := run()
+	if ErrorCode(err) == "40P01" {
+		err = run()
+	}
+	return err
+}
+
+// usernameTaken returns ErrUsernameTaken when another account holds user's username, or it is
+// reserved, so a clash is a typed error on both engines rather than a driver-specific constraint
+// failure.
+func (u *userStore) usernameTaken(ctx context.Context, tx *sql.Tx, user *User) error {
+	if reservedUsername(user) {
+		return ErrUsernameTaken
+	}
 	var one int
-	err := db.QueryRowContext(ctx, u.store.rebind(`SELECT 1 FROM users WHERE username = ? AND id <> ?`), username, id).Scan(&one)
+	err := tx.QueryRowContext(ctx, u.store.rebind(`SELECT 1 FROM users WHERE username = ? AND id <> ?`), user.Username, user.ID).Scan(&one)
 	if err == nil {
 		return ErrUsernameTaken
 	}
@@ -253,8 +318,11 @@ func (u *userStore) usernameTaken(ctx context.Context, db execQuerier, username,
 	return err
 }
 
-func (u *userStore) insertUser(ctx context.Context, db execQuerier, user *User) error {
-	if err := u.usernameTaken(ctx, db, user.Username, user.ID); err != nil {
+func (u *userStore) insertUser(ctx context.Context, tx *sql.Tx, user *User) error {
+	if err := u.freeStaleUsername(ctx, tx, user); err != nil {
+		return err
+	}
+	if err := u.usernameTaken(ctx, tx, user); err != nil {
 		return err
 	}
 	now := time.Now().UTC()
@@ -282,7 +350,7 @@ INSERT INTO users (
 		lastLogin = sql.NullTime{Time: *user.LastLoginAt, Valid: true}
 	}
 
-	result, err := db.ExecContext(ctx, q,
+	result, err := tx.ExecContext(ctx, q,
 		user.ID, user.Username, user.Email, user.DisplayName, user.PasswordHash,
 		user.Role, user.Status, user.SSOProvider, user.SSOSubject, user.OrgID,
 		user.TOTPSecretEnc, user.TOTPEnabled, user.RecoveryCodesHash,
@@ -393,6 +461,9 @@ FROM users WHERE sso_provider = ? AND sso_subject = ?
 }
 
 func (u *userStore) UpdateUser(ctx context.Context, user *User) error {
+	if reservedUsername(user) {
+		return ErrUsernameTaken
+	}
 	user.UpdatedAt = time.Now().UTC()
 	var lastLogin sql.NullTime
 	if user.LastLoginAt != nil {
@@ -444,6 +515,9 @@ func (u *userStore) UpdateProfileRevokingGrants(ctx context.Context, user *User)
 }
 
 func (u *userStore) updateProfile(ctx context.Context, user *User, revokeOnChange bool) (bool, error) {
+	if reservedUsername(user) {
+		return false, ErrUsernameTaken
+	}
 	user.UpdatedAt = time.Now().UTC()
 	tx, err := u.store.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -558,11 +632,18 @@ WHERE directory_sync_state.revision < excluded.revision OR excluded.revision = -
 // then holds the status that stayed). It reports whether the event applied and whether it
 // revoked; a duplicate or superseded event does neither.
 func (u *userStore) ApplyDirectoryProfile(ctx context.Context, user *User, ev DirectoryEvent) (applied, revoked bool, err error) {
+	next := user.Status
+	err = againAfterDeadlock(func() (err error) {
+		user.Status = next
+		applied, revoked, err = u.applyDirectoryProfile(ctx, user, ev)
+		return err
+	})
+	return applied, revoked, err
+}
+
+func (u *userStore) applyDirectoryProfile(ctx context.Context, user *User, ev DirectoryEvent) (applied, revoked bool, err error) {
 	applied, err = u.directoryWrite(ctx, user, ev, func(tx *sql.Tx) error {
 		revoked = false
-		if err := u.usernameTaken(ctx, tx, user.Username, user.ID); err != nil {
-			return err
-		}
 		if err := lockSSOIdentity(ctx, u.store, tx, user.SSOSubject, user.OrgID); err != nil {
 			return err
 		}
@@ -574,6 +655,12 @@ func (u *userStore) ApplyDirectoryProfile(ctx context.Context, user *User, ev Di
 			return err
 		}
 		user.Status = directoryStatus(status, user.Status)
+		if err := u.freeStaleUsername(ctx, tx, user); err != nil {
+			return err
+		}
+		if err := u.usernameTaken(ctx, tx, user); err != nil {
+			return err
+		}
 		change := privilegesChange(role, status, user)
 		user.UpdatedAt = time.Now().UTC()
 		if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE users SET username = ?, email = ?, display_name = ?, role = ?, status = ?, updated_at = ? WHERE id = ?`),
@@ -647,7 +734,15 @@ func (u *userStore) ResetDirectoryMFA(ctx context.Context, user *User, issuer st
 	return true, commitKnown(ctx, tx)
 }
 
-func (u *userStore) CreateDirectoryUser(ctx context.Context, user *User, ev DirectoryEvent) (bool, error) {
+func (u *userStore) CreateDirectoryUser(ctx context.Context, user *User, ev DirectoryEvent) (created bool, err error) {
+	err = againAfterDeadlock(func() (err error) {
+		created, err = u.createDirectoryUser(ctx, user, ev)
+		return err
+	})
+	return created, err
+}
+
+func (u *userStore) createDirectoryUser(ctx context.Context, user *User, ev DirectoryEvent) (bool, error) {
 	created := false
 	applied, err := u.directoryWrite(ctx, user, ev, func(tx *sql.Tx) error {
 		if err := lockMissingPerson(ctx, u.store, tx, user); err != nil {
