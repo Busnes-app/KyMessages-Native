@@ -80,11 +80,76 @@ const files = built
   : execFileSync('git', ['ls-files', '-z', '--', ...paths], { encoding: 'utf8' }).split('\0')
     .filter(file => file && userFacing.test(file) && !skipped.test(file) && !(self && file.startsWith(`${self}/`)));
 if (built && !files.length) throw new Error('check-brand: no built text artifacts to scan');
+// A built Krotri sign-in or app-shell page must carry the legal footer exactly as
+// legal-footer.js renders it: EULA then Privacy Policy with the brand's URLs, then the
+// operator line. An HTML page is checked on its own; script bundles (an SPA renders its shell
+// in JS) are checked together, since a bundler may split the shell and the footer.
+const shellHtml = /\bclass\s*=\s*(["'])(?:(?!\1)[^>])*?(?<![\w-])ky-(?:auth|app)(?![\w-])/i;
+const shellScript = /["'`\s]ky-(?:auth|app)["'`\s]/;
+// Text is only compared here, never written as HTML; removal still repeats until nothing
+// changes, so a nested `<<b>a>` or `<!<!---->--` leaves no tag or comment behind.
+const strip = (value, pattern, by) => {
+  for (let last; last !== value;) [last, value] = [value, value.replace(pattern, by)];
+  return value;
+};
+const uncomment = html => strip(html, /<!--[\s\S]*?(?:-->|$)/g, ' ');
+const decode = value => value
+  .replace(/&(?:#(\d+)|#x([\da-f]+)|(\w+));/gi, (entity, dec, hex, name) => {
+    if (!dec && !hex) return ({ nbsp: '\u00a0', amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" })[name.toLowerCase()] ?? entity;
+    const point = Number.parseInt(dec ?? hex, dec ? 10 : 16);
+    return point <= 0x10ffff ? String.fromCodePoint(point) : entity;
+  });
+const textOf = html => decode(strip(html, /<[^>]*>/g, '')).replace(/[\t\n\f\r ]+/g, ' ').trim();
+const hasClass = name => new RegExp(`\\bclass\\s*=\\s*(["'])(?:(?!\\1)[^>])*?(?<![\\w-])${name}(?![\\w-])(?:(?!\\1)[^>])*\\1`, 'i');
+const legalLinks = brand.legal ? [['EULA', brand.legal.eula], ['Privacy Policy', brand.legal.privacy]] : [];
+function footerProblems(html) {
+  html = uncomment(html);
+  const open = [...html.matchAll(/<footer\b[^>]*>/gi)].find(tag => hasClass('ky-legal-footer').test(tag[0]));
+  if (!open) return ['no <footer class="ky-legal-footer">'];
+  const body = html.slice(open.index + open[0].length).split(/<\/footer\s*>/i)[0];
+  const problems = [];
+  const links = [...body.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a\s*>/gi)].map(([, attrs, label]) => {
+    const href = attrs.match(/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
+    return [textOf(label), href ? decode(href[1] ?? href[2] ?? href[3]) : null];
+  });
+  if (JSON.stringify(links) !== JSON.stringify(legalLinks)) {
+    problems.push(`links ${JSON.stringify(links)}, want ${JSON.stringify(legalLinks)}`);
+  }
+  const line = [...body.matchAll(/<p\b([^>]*)>([\s\S]*?)<\/p\s*>/gi)].find(([, attrs]) => hasClass('ky-legal-line').test(`<p${attrs}>`));
+  if (!line) problems.push('no <p class="ky-legal-line">');
+  else {
+    if (textOf(line[2]) !== brand.strings.operatorLine) problems.push(`line ${JSON.stringify(textOf(line[2]))}, want ${JSON.stringify(brand.strings.operatorLine)}`);
+    const lastLink = body.search(/<\/a\s*>(?![\s\S]*<\/a\s*>)/i);
+    if (lastLink > line.index) problems.push('links after the operator line');
+  }
+  return problems;
+}
+// The operator line as a script literal holds U+00A0 as itself, a JS escape or an entity.
+const scriptLine = new RegExp(brand.strings.operatorLine.split('\u00a0')
+  .map(part => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  .join('(?:\u00a0|\\\\u00[aA]0|\\\\u\\{[aA]0\\}|\\\\x[aA]0|&nbsp;|&#160;|&#x[aA]0;)'));
+const scriptNeeds = [
+  ['ky-legal-footer class', /ky-legal-footer/],
+  ['ky-legal-line class', /ky-legal-line/],
+  ...legalLinks.flatMap(([label, href]) => [
+    [`${label} label`, new RegExp(`["'\`>]${label}["'\`<]`)],
+    [`${label} URL ${href}`, new RegExp(href.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replaceAll('/', '(?:/|\\\\/)'))],
+  ]),
+  [`operator line ${JSON.stringify(brand.strings.operatorLine)}`, scriptLine],
+];
+const scripts = [];
+
 const found = [];
 let sawKrotri = false;
 for (const file of files) {
   const state = { close: null };
-  for (const [index, raw] of (await readFile(file, 'utf8')).split('\n').entries()) {
+  const content = await readFile(file, 'utf8');
+  if (built && krotri) {
+    if (/\.html$/i.test(file) && shellHtml.test(uncomment(content))) {
+      for (const problem of footerProblems(content)) found.push(`${file}: Krotri sign-in or shell page legal footer: ${problem}`);
+    } else if (/\.m?js$/i.test(file)) scripts.push([file, content]);
+  }
+  for (const [index, raw] of content.split('\n').entries()) {
     const line = code(raw, state);
     if (lineComment.test(line)) continue;
     const copy = line.replace(url, ' ');
@@ -96,6 +161,13 @@ for (const file of files) {
   }
 }
 if (built && krotri && !sawKrotri) found.push('Built artifacts are missing Krotri display branding');
+const shells = scripts.filter(([, content]) => shellScript.test(content)).map(([file]) => file);
+if (shells.length) {
+  const bundle = scripts.map(([, content]) => content).join('\n');
+  for (const [what, pattern] of scriptNeeds) {
+    if (!pattern.test(bundle)) found.push(`${shells.join(', ')}: Krotri sign-in or shell script legal footer: no ${what}`);
+  }
+}
 if (found.length) {
   console.error(`Wrong brand for the ${krotri ? 'Krotri' : 'Ky'} build (use the selected profile, or allow with a reason in brand-allow.txt):\n${found.join('\n')}`);
   process.exit(1);
