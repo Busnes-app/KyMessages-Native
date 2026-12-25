@@ -37,7 +37,7 @@ class FakeSocket {
   emit(v: unknown) { this.onmessage?.({ data: JSON.stringify(v) }); }
 }
 
-interface Stored { id: string; seq: number; room_id: string; sender_id: string; body: string }
+interface Stored { id: string; seq: number; room_id: string; sender_id: string; body: string; edited_at?: number; deleted_at?: number }
 interface Room { id: string; kind: string; name: string; read: number; messages: Stored[]; members: string[] }
 // The server: what it stores, what it was asked, and answers a test holds back.
 let rooms: Map<string, Room>;
@@ -70,6 +70,13 @@ async function answer(url: string, init?: RequestInit): Promise<Response> {
   }
   if (url === '/api/v1/rooms') return json({ rooms: [...rooms.values()].map(summary) });
   if (url === '/api/v1/users') return json({ users: [{ id: 'u_bob', username: 'bob', display_name: 'Bob' }, { id: 'u_carol', username: 'carol', display_name: 'Carol' }] });
+  if (url === '/api/v1/messages/state') {
+    if (failing?.(url)) return json({ error: 'busy' }, 503);
+    const { ids } = JSON.parse(String(init?.body)) as { ids: string[] };
+    if (ids.length > 50) return json({ error: 'too many' }, 400);
+    const all = [...rooms.values()].flatMap((r) => r.messages);
+    return json({ messages: ids.flatMap((i) => all.filter((m) => m.id === i).map((m) => ({ id: i, room_id: m.room_id, deleted: !!m.deleted_at, edited_at: m.edited_at ?? 0 }))) });
+  }
   const [, id, rest = ''] = url.match(/^\/api\/v1\/rooms\/([^/?]+)(.*)$/) ?? [];
   const r = id ? rooms.get(id) : undefined;
   if (!r) return json({});
@@ -244,6 +251,66 @@ describe('after a lost connection', () => {
     await go(page, 'alpha');
     await go(page, 'beta');
     expect(asked.filter((u) => u.includes('/messages'))).toEqual([]);
+  });
+
+  describe('what was edited or deleted meanwhile', () => {
+    const edit = (m: Stored, text: string) => {
+      m.body = fakeEnvelope({ room_id: m.room_id, type: 'text', body: text }, 's_bob');
+      m.edited_at = 1_800_000_000_000;
+    };
+    const checks = () => asked.filter((a) => a.endsWith('/messages/state')).length;
+
+    it('shows in the open room at once and in every other visited room when it is opened', async () => {
+      const [a1, a2, a3] = ['one', 'two', 'three'].map((x) => store('rm_a', x));
+      const [b1, b2] = ['uno', 'dos'].map((x) => store('rm_b', x));
+      const page = await open();
+      await go(page, 'beta');
+      await go(page, 'alpha');
+      const before = checks();
+      await lose(() => {
+        edit(a1, 'one, edited');
+        a2.deleted_at = 5;
+        edit(b1, 'uno, edited');
+        b2.deleted_at = 5;
+        store('rm_a', 'four');
+      });
+      await waitFor(() => expect(texts(page).filter((x) => !x?.includes('deleted'))).toEqual(['one, edited', 'three', 'four']));
+      expect(page.container.textContent).not.toContain('two');
+      expect(a3.edited_at).toBeUndefined();
+      expect(checks()).toBe(before + 1);
+      await go(page, 'beta');
+      await waitFor(() => expect(texts(page).filter((x) => !x?.includes('deleted'))).toEqual(['uno, edited']));
+      expect(checks()).toBe(before + 2);
+      await go(page, 'alpha'); // checked, and nothing was missed since
+      expect(checks()).toBe(before + 2);
+    });
+
+    it('asks for a long list in parts, and keeps a message the server says nothing about', async () => {
+      for (let i = 1; i <= 50; i++) store('rm_a', `text ${i}`);
+      const page = await open();
+      for (let i = 51; i <= 60; i++) await live(store('rm_a', `text ${i}`));
+      const lost = rooms.get('rm_a')!.messages[29];
+      const before = checks();
+      await lose(() => {
+        lost.id = 'other';
+        rooms.get('rm_a')!.messages[0].deleted_at = 5;
+      });
+      await waitFor(() => expect(checks()).toBe(before + 2));
+      await waitFor(() => expect(texts(page)).not.toContain('text 1'));
+      expect(texts(page)).toContain('text 30');
+      expect(texts(page)).toContain('text 60');
+    });
+
+    it('asks again with the next connection when it failed', async () => {
+      const m = store('rm_a', 'one');
+      const page = await open();
+      failing = (url) => url.endsWith('/messages/state');
+      await lose(() => { m.deleted_at = 5; });
+      expect(texts(page)).toContain('one');
+      failing = undefined;
+      await lose(() => undefined);
+      await waitFor(() => expect(texts(page)).not.toContain('one'));
+    });
   });
 
   it('moves no read mark past what is still missing in the open room', async () => {

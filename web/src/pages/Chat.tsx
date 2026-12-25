@@ -38,6 +38,7 @@ import {
   fetchBootstrap,
   fetchDirectoryUsers,
   fetchMessage,
+  fetchMessageStates,
   fetchMessages,
   fetchRoomDetail,
   fetchRoomLobby,
@@ -301,6 +302,8 @@ export const Chat: React.FC<ChatProps> = ({
   // Loaded rooms that may have missed messages since the one at `after`; `mark` counts the times.
   const behindRef = useRef<Record<string, { after: number; mark: number }>>({});
   const catchingUpRef = useRef(new Map<string, { divider: boolean }>());
+  // Loaded rooms whose messages may have been edited or deleted while the socket was gone.
+  const uncheckedRef = useRef(new Map<string, { running: boolean }>());
   const historyLoadsRef = useRef(new Set<{ roomId: string; missed: boolean }>());
   const socketLiveRef = useRef(false);
   const memberTimerRef = useRef<number | undefined>(undefined);
@@ -913,54 +916,6 @@ export const Chat: React.FC<ChatProps> = ({
     [scrollToBottom, showNewest],
   );
 
-  const loadRoomHistory = useCallback(
-    async (roomId: string, hasUnreadDivider = false) => {
-      setLoadingMessages(true);
-      setBannerError('');
-      const load = { roomId, missed: false };
-      historyLoadsRef.current.add(load);
-      try {
-        const page = await fetchMessages(roomId, { limit: 50 });
-        setBuckets((prev) => {
-          const prevBucket = prev[roomId];
-          const messages = prevBucket?.hasGapAfter
-            ? replaceMessageHistory(prevBucket.messages, page.messages)
-            : mergeMessageBatch(prevBucket?.messages ?? [], page.messages);
-          return {
-            ...prev,
-            [roomId]: {
-              messages,
-              hasMore: page.has_more,
-              loaded: true,
-              hasGapAfter: false,
-            },
-          };
-        });
-        delete behindRef.current[roomId];
-        // A message came, or the socket went, while the page was on its way: ask for what followed it.
-        if (load.missed || !socketLiveRef.current) {
-          behindRef.current[roomId] = { after: page.messages.at(-1)?.seq ?? 0, mark: 0 };
-          if (activeRoomIdRef.current === roomId) void catchUpRoom(roomId, hasUnreadDivider);
-        }
-        onceDrawn(() => showNewest(roomId, hasUnreadDivider));
-      } catch (e) {
-        if (activeRoomIdRef.current === roomId) {
-          setBannerError(e instanceof Error ? e.message : 'Could not load messages');
-        }
-      } finally {
-        historyLoadsRef.current.delete(load);
-        setLoadingMessages(false);
-      }
-    },
-    [catchUpRoom, showNewest],
-  );
-
-  /** The socket is down, or up again: every loaded room may have missed messages, and so may every load under way. */
-  const markAllBehind = useCallback(() => {
-    for (const roomId of Object.keys(bucketsRef.current)) markBehind(roomId);
-    for (const load of historyLoadsRef.current) load.missed = true;
-  }, [markBehind]);
-
   /** One stored message by ID, from the primary; undefined when it is gone or cannot be read now. */
   const readRow = useCallback(async (roomId: string, id: string): Promise<ChatMessage | undefined> => {
     const signal = editReads.current?.signal;
@@ -1007,6 +962,105 @@ export const Chat: React.FC<ChatProps> = ({
     },
     [catchUpRoom, forgetIndexed, markBehind, readRow],
   );
+
+  /** Asks what became of the messages held in a room while the socket was gone: deleted ones go, edited ones are read again. */
+  const checkHeld = useCallback(
+    async (roomId: string) => {
+      const check = uncheckedRef.current.get(roomId);
+      if (!check || check.running) return;
+      check.running = true;
+      const signal = editReads.current?.signal;
+      const valid = () => !signal?.aborted && uncheckedRef.current.get(roomId) === check;
+      try {
+        const held = (bucketsRef.current[roomId]?.messages ?? []).filter((m) => m.delivery.kind === 'synced' && !m.deleted_at).reverse();
+        for (let i = 0; i < held.length; i += 50) {
+          const part = new Map(held.slice(i, i + 50).map((m) => [m.id, m]));
+          const states = await fetchMessageStates([...part.keys()]);
+          if (!valid()) return;
+          const gone = new Set(states.filter((s) => s.deleted).map((s) => s.id));
+          if (gone.size > 0) {
+            const at = Date.now();
+            for (const id of gone) {
+              forgetIndexed(id);
+              rememberDeleted(id, at);
+            }
+            setBuckets((prev) => {
+              const current = prev[roomId];
+              if (!current) return prev;
+              return { ...prev, [roomId]: { ...current, messages: current.messages.map((m) => (gone.has(m.id) && !m.deleted_at ? tombstone(m, at) : m)) } };
+            });
+          }
+          for (const s of states) {
+            if (s.deleted || s.edited_at <= (part.get(s.id)?.edited_at ?? 0)) continue;
+            await refetchRow(roomId, s.id);
+            if (!valid()) return;
+          }
+        }
+        uncheckedRef.current.delete(roomId);
+      } catch {
+        // Not checked yet: the next connection or visit asks again.
+      } finally {
+        check.running = false;
+      }
+    },
+    [forgetIndexed, refetchRow],
+  );
+
+  const loadRoomHistory = useCallback(
+    async (roomId: string, hasUnreadDivider = false) => {
+      setLoadingMessages(true);
+      setBannerError('');
+      const load = { roomId, missed: false };
+      historyLoadsRef.current.add(load);
+      try {
+        const page = await fetchMessages(roomId, { limit: 50 });
+        setBuckets((prev) => {
+          const prevBucket = prev[roomId];
+          const messages = prevBucket?.hasGapAfter
+            ? replaceMessageHistory(prevBucket.messages, page.messages)
+            : mergeMessageBatch(prevBucket?.messages ?? [], page.messages);
+          return {
+            ...prev,
+            [roomId]: {
+              messages,
+              hasMore: page.has_more,
+              loaded: true,
+              hasGapAfter: false,
+            },
+          };
+        });
+        delete behindRef.current[roomId];
+        // A message came, or the socket went, while the page was on its way: ask for what followed it.
+        if (load.missed || !socketLiveRef.current) {
+          behindRef.current[roomId] = { after: page.messages.at(-1)?.seq ?? 0, mark: 0 };
+          uncheckedRef.current.set(roomId, { running: false });
+          if (activeRoomIdRef.current === roomId) {
+            void catchUpRoom(roomId, hasUnreadDivider);
+            if (socketLiveRef.current) void checkHeld(roomId);
+          }
+        }
+        onceDrawn(() => showNewest(roomId, hasUnreadDivider));
+      } catch (e) {
+        if (activeRoomIdRef.current === roomId) {
+          setBannerError(e instanceof Error ? e.message : 'Could not load messages');
+        }
+      } finally {
+        historyLoadsRef.current.delete(load);
+        setLoadingMessages(false);
+      }
+    },
+    [catchUpRoom, checkHeld, showNewest],
+  );
+
+  /** The socket is down, or up again: every loaded room may have missed messages, and so may every load under way. */
+  const markAllBehind = useCallback(() => {
+    for (const roomId of Object.keys(bucketsRef.current)) {
+      markBehind(roomId);
+      uncheckedRef.current.set(roomId, { running: false });
+    }
+    for (const load of historyLoadsRef.current) load.missed = true;
+  }, [markBehind]);
+
   useEffect(() => {
     for (const [id, roomId] of pendingEdits.current) {
       if (buckets[roomId]?.messages.some((m) => m.id === id)) {
@@ -1097,6 +1151,7 @@ export const Chat: React.FC<ChatProps> = ({
           markAllBehind();
           const open = activeRoomIdRef.current;
           if (!open) return;
+          void checkHeld(open);
           if (behindRef.current[open]) void catchUpRoom(open);
           else if (![...historyLoadsRef.current].some((l) => l.roomId === open) && !bucketsRef.current[open]?.loaded) void loadRoomHistory(open);
           membersChanged(open);
@@ -1313,7 +1368,7 @@ export const Chat: React.FC<ChatProps> = ({
         }
       }
     },
-    [catchUpRoom, forgetIndexed, loadRoomHistory, markAllBehind, markBehind, membersChanged, messageArrived, noteReadCursorSynced, readRow, refetchRow, refreshRoomDetail, refreshRoomsList, updateCallState],
+    [catchUpRoom, checkHeld, forgetIndexed, loadRoomHistory, markAllBehind, markBehind, membersChanged, messageArrived, noteReadCursorSynced, readRow, refetchRow, refreshRoomDetail, refreshRoomsList, updateCallState],
   );
 
   // Initial bootstrap + WebSocket connection.
@@ -1530,6 +1585,7 @@ export const Chat: React.FC<ChatProps> = ({
       void loadRoomHistory(activeRoomId, hasUnreadDivider);
     } else {
       if (behindRef.current[activeRoomId]) void catchUpRoom(activeRoomId, hasUnreadDivider);
+      if (socketLiveRef.current) void checkHeld(activeRoomId);
       else if (isActiveRef.current) readToNewest(activeRoomId);
       if (pendingJumpRef.current?.roomId !== activeRoomId) {
         requestAnimationFrame(() => {
@@ -1558,7 +1614,7 @@ export const Chat: React.FC<ChatProps> = ({
     return () => {
       void flushReadCursor(activeRoomId);
     };
-  }, [activeRoomId, catchUpRoom, flushReadCursor, loadRoomHistory, readToNewest]);
+  }, [activeRoomId, catchUpRoom, checkHeld, flushReadCursor, loadRoomHistory, readToNewest]);
 
   // The members, for the open panel and to say above the messages whose identity changed.
   useEffect(() => {
