@@ -3404,7 +3404,7 @@ export const Chat: React.FC<ChatProps> = ({
         />
       )}
 
-      {modal === 'verify-device' && <VerifyAnotherDevice onClose={() => setModal('none')} />}
+      {modal === 'verify-device' && <VerifyAnotherDevice ssoAccount={user?.sso_provider === 'kyidentity'} onClose={() => setModal('none')} />}
       {modal === 'bots' && <BotDevices onClose={() => setModal('none')} />}
       {modal === 'new-channel' && (
         <CreateChannelModal

@@ -120,10 +120,12 @@ describe('identity screens', () => {
     const approve = vi.fn(async () => undefined);
     const poll = vi.fn().mockResolvedValueOnce(undefined).mockResolvedValue({ code: '424242', device: 'NEWDEVICE' });
     vi.spyOn(fake, 'offerVerification').mockResolvedValue({ text: 'QRTEXT', expiresInMs: 60_000, poll, approve, cancel: async () => undefined });
-    render(<VerifyAnotherDevice onClose={() => undefined} />);
+    render(<VerifyAnotherDevice ssoAccount onClose={() => undefined} />);
     expect((await screen.findByTestId('verification-code')).textContent).toBe('QRTEXT');
     expect(approve).not.toHaveBeenCalled();
+    expect(screen.getByText(/^Lost a device\?/).textContent).toContain('under “Where you are signed in”');
     expect((await screen.findByTestId('comparison-code', {}, { timeout: 3000 })).textContent).toBe('424242');
+    expect(screen.queryByText(/^Lost a device\?/)).toBeNull(); // the code to compare stands alone
     fireEvent.click(screen.getByRole('button', { name: 'The codes match' }));
     await waitFor(() => expect(approve).toHaveBeenCalledTimes(1));
     expect(await screen.findByText(/new device is verified/)).toBeTruthy();
