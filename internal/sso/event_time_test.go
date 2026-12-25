@@ -1,0 +1,37 @@
+package sso
+
+import (
+	"encoding/json"
+	"fmt"
+	"testing"
+	"time"
+)
+
+// A time that cannot be right counts as none, so that the event ends everything: one before 1970
+// would end nothing, one far ahead would refuse new sign-ins until then.
+func TestEventTime(t *testing.T) {
+	now := time.Now().Unix()
+	for _, c := range []struct {
+		json string
+		want int64
+	}{
+		{fmt.Sprint(now), now},
+		{fmt.Sprint(now + 60), now + 60},
+		{fmt.Sprint(now + 3600), 0},
+		{"1e300", 0},
+		{"0", 0},
+		{"-5", 0},
+		{"1700000000.5", 0},
+		{`"1700000000"`, 0},
+		{"null", 0},
+		{"true", 0},
+	} {
+		var v any
+		if err := json.Unmarshal([]byte(c.json), &v); err != nil {
+			t.Fatal(err)
+		}
+		if got := EventTime(v); got != c.want {
+			t.Errorf("%s: %d, want %d", c.json, got, c.want)
+		}
+	}
+}

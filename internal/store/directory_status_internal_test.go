@@ -52,7 +52,7 @@ func TestDirectoryStatusTransitions(t *testing.T) {
 		apply func(u *User, status string)
 	}{
 		{"installer", managed, func(u *User, status string) {
-			_, _, err := managed.ApplyInstallerDirectory(ctx, issuer, u.SSOSubject, "user.updated", strconv.FormatInt(revision, 10), "digest-"+strconv.FormatInt(revision, 10), status == "active", status == UserPaused, false, "")
+			_, _, err := managed.ApplyInstallerDirectory(ctx, issuer, u.SSOSubject, "user.updated", strconv.FormatInt(revision, 10), "digest-"+strconv.FormatInt(revision, 10), status == "active", status == UserPaused, false, "", 0)
 			if refused := err != nil; refused != (u.Status == "deleted" && status == "active") {
 				t.Fatalf("installer: %s to %s: %v", u.Status, status, err)
 			}

@@ -69,7 +69,7 @@ type Store interface {
 	ApplyInstaller(context.Context, applysetup.Common, bool) (applysetup.Report, error)
 	InstallerIdentity(context.Context, string, string) (bool, bool, error)
 	InstallerUserAllowed(context.Context, *User) (bool, error)
-	ApplyInstallerDirectory(ctx context.Context, issuer, subject, event, version, digest string, active, paused, administrator bool, orgID string) (userID string, again bool, err error)
+	ApplyInstallerDirectory(ctx context.Context, issuer, subject, event, version, digest string, active, paused, administrator bool, orgID string, at int64) (userID string, again bool, err error)
 
 	Users() UserStore
 	Sessions() SessionStore
@@ -395,6 +395,9 @@ type SuiteReplayStore interface {
 type DirectoryEvent struct {
 	ID       string
 	Revision int64
+	// At is when it happened, in Unix seconds by the sender's clock, or 0. Only a two-step reset
+	// uses it: what the person signed in with later stays.
+	At int64
 }
 
 // TenancyModeSettingKey persists the database's tenancy mode ("single" or "multi") so an

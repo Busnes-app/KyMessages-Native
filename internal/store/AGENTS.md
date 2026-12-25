@@ -98,7 +98,11 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   A subject logout revokes every grant and push subscription. Issuance holds the same user row through its
   fence check. The shared generation orders in-flight callbacks independently of pod clocks.
 - `ResetDirectoryMFA` spends each unseen reset independently of profile revision ordering,
-  with a new credential snapshot, subject fence and grant/push deletion. `directory_mfa_resets`
+  with a new credential snapshot, subject fence and grant/push deletion. With `DirectoryEvent.At` it
+  ends only sign-ins issued up to then (`sso_issued_at`; one without that time always ends) and what hangs on them:
+  bot tokens, phone pairings, call seats, push subscriptions. The credential snapshot stays and the fence is that
+  time alone, no generation (`fenceTime`); a fence never weakens a stored one (`keepStricter`,
+  `TestLateResetLeavesNewerSeatAndPairing`). `directory_mfa_resets`
   deduplicates reset revisions per directory restore generation (reset -1 uses the event ID).
   An accepted profile/deletion resend at revision -1 advances that generation atomically;
   global event IDs remain spent across generations. Resets for a person without an account
@@ -159,7 +163,9 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
 - Migrations 15 and 16 add `directory_sync_state` (provider, subject, last applied directory revision). It is deliberately not a users column: it outlives deletion as a tombstone. Migration 16 discarded earlier timestamp-based rows and added `directory_sync_events`, the permanent set of delivered directory event IDs per provider (applied or superseded). It grows by one row per directory change, which is small for the target team size. `ApplyDirectoryProfile`, `CreateDirectoryUser` and `DeleteDirectoryUser` advance it with a conditional upsert and write the user in the same transaction.
 - `revokeOwnerAgents` ends every bot token of a person whose access the directory or SCIM takes, in that transaction, with the audit record
   `agent.owner_inactive`: `ResetDirectoryMFA`, `ApplyDirectoryProfile` and `UpdateProfileRevokingGrants` on a role or status change, `DeleteDirectoryUser`,
-  `DeleteUser`, `ApplyInstallerDirectory`. A pause (`UserPaused`) ends none. Such a change deletes the sessions too, and `tokenSignIn` refuses an
+  `DeleteUser`, `ApplyInstallerDirectory`, and `CreateSession` when `SSOSession.Role` is another role than the stored one
+  (`signInRoleTx`: it then ends the person's other sessions as expired and audits `sso.role_changed`; a sign-in older than one
+  they have is `ErrNotFound` instead). An empty role keeps the stored one there and in `ApplyDirectoryProfile`. A pause (`UserPaused`) ends none. Such a change deletes the sessions too, and `tokenSignIn` refuses an
   owner whose issuing session (`AgentIssuer.SessionHash`) is gone or expired, so a token still being issued never outlives it: both hold the owner's row through the commit. Callers for a KyIdentity account take `lockSSOIdentity` before the user row, as a logout does; `UpdateProfileRevokingGrants` and `DeleteUser` do not, so never give them one
   (`directory_bots_internal_test.go`).
 - `commitKnown` (`commit.go`) ends the writes a KyIdentity delivery makes (`directoryWrite`, `ResetDirectoryMFA`, `ApplyTenantLifecycle`, `RememberErasedSubject`): an error that does not prove a rollback is `ErrCommitUnknown`, which the webhook answers with 500 (`TestFailedCommitIsARollbackOnlyWhenProven`, `TestDirectoryDeliveryWhoseCommitAnswerIsLost`).
@@ -403,7 +409,7 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   native SQL audit commit together. Common setup retains the full immutable envelope;
   checks and reruns do not write or reactivate revoked accounts.
 - Directory offboarding and `user.mfa_reset` replace a managed row's `password_hash` (it holds
-  no password) with a random value in the revoking transaction, so session, MFA-challenge and
+  no password) with a random value in the revoking transaction (not for a reset with `at`, where the fence decides), so session, MFA-challenge and
   pairing creation fenced on an earlier snapshot fail. `CreatePairing` takes that snapshot too.
 - Native user/settings writers cannot change installer-owned authority. Managed browser
   sessions require the exact retained issuer/subject/user/role binding. Directory deletion

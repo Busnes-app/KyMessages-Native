@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -546,7 +547,7 @@ func (u *userStore) updateProfile(ctx context.Context, user *User, revokeOnChang
 		if err := revokeOwnerAgents(ctx, u.store, tx, user.ID); err != nil {
 			return false, err
 		}
-		if err := endGrants(ctx, u.store, tx, user.ID, signInAgainIf(user.Status == "active")); err != nil {
+		if err := endGrants(ctx, u.store, tx, user.ID, allSignIns, signInAgainIf(user.Status == "active")); err != nil {
 			return false, err
 		}
 	}
@@ -629,12 +630,13 @@ WHERE directory_sync_state.revision < excluded.revision OR excluded.revision = -
 // failure leaves the event unspent for redelivery instead of spending it with the old sessions still
 // valid. A profile that is UserPaused revokes nothing:
 // it ends what PauseUserGrants ends, and only an active person becomes it (directoryStatus: user
-// then holds the status that stayed). It reports whether the event applied and whether it
-// revoked; a duplicate or superseded event does neither.
+// then holds the status that stayed). An empty user.Role keeps the stored one, which user then holds.
+// It reports whether the event applied and whether it revoked; a duplicate or superseded event does
+// neither.
 func (u *userStore) ApplyDirectoryProfile(ctx context.Context, user *User, ev DirectoryEvent) (applied, revoked bool, err error) {
-	next := user.Status
+	nextStatus, nextRole := user.Status, user.Role
 	err = againAfterDeadlock(func() (err error) {
-		user.Status = next
+		user.Status, user.Role = nextStatus, nextRole
 		applied, revoked, err = u.applyDirectoryProfile(ctx, user, ev)
 		return err
 	})
@@ -655,6 +657,9 @@ func (u *userStore) applyDirectoryProfile(ctx context.Context, user *User, ev Di
 			return err
 		}
 		user.Status = directoryStatus(status, user.Status)
+		if user.Role == "" {
+			user.Role = role
+		}
 		if err := u.freeStaleUsername(ctx, tx, user); err != nil {
 			return err
 		}
@@ -675,7 +680,7 @@ func (u *userStore) applyDirectoryProfile(ctx context.Context, user *User, ev Di
 				return err
 			}
 			// Whoever stays active, in another role, only signs in again.
-			if err := endGrants(ctx, u.store, tx, user.ID, signInAgainIf(user.Status == "active")); err != nil {
+			if err := endGrants(ctx, u.store, tx, user.ID, allSignIns, signInAgainIf(user.Status == "active")); err != nil {
 				return err
 			}
 			revoked = true
@@ -687,7 +692,8 @@ func (u *userStore) applyDirectoryProfile(ctx context.Context, user *User, ev Di
 
 // ResetDirectoryMFA deduplicates resets independently of profile ordering. An unseen reset
 // still revokes grants after a newer profile delivery, without rewriting that profile. For a person
-// without an account it only leaves a fence (fenceMissingPerson).
+// without an account it only leaves a fence (fenceMissingPerson). With ev.At it takes only what was
+// signed in up to then.
 func (u *userStore) ResetDirectoryMFA(ctx context.Context, user *User, issuer string, ev DirectoryEvent) (bool, error) {
 	tx, err := u.store.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -717,7 +723,7 @@ func (u *userStore) ResetDirectoryMFA(ctx context.Context, user *User, issuer st
 		return false, err
 	}
 	if fresh && user.ID == "" {
-		if err := fenceMissingPerson(ctx, u.store, tx, issuer, user); err != nil {
+		if err := fenceMissingPerson(ctx, u.store, tx, issuer, user, ev.At); err != nil {
 			return false, err
 		}
 	}
@@ -728,7 +734,7 @@ func (u *userStore) ResetDirectoryMFA(ctx context.Context, user *User, issuer st
 		return false, err
 	}
 	// As expired: the person stays and only signs in again.
-	if err := revokeSSOGrants(ctx, u.store, tx, user.ID, endSignInAgain); err != nil {
+	if err := resetSSOGrants(ctx, u.store, tx, user.ID, ev.At); err != nil {
 		return false, err
 	}
 	return true, commitKnown(ctx, tx)
@@ -766,7 +772,7 @@ func (u *userStore) createDirectoryUser(ctx context.Context, user *User, ev Dire
 }
 
 func (u *userStore) FenceDirectorySubject(ctx context.Context, user *User, issuer string, ev DirectoryEvent) (bool, error) {
-	return u.directoryWrite(ctx, user, ev, func(tx *sql.Tx) error { return fenceMissingPerson(ctx, u.store, tx, issuer, user) })
+	return u.directoryWrite(ctx, user, ev, func(tx *sql.Tx) error { return fenceMissingPerson(ctx, u.store, tx, issuer, user, 0) })
 }
 
 func (u *userStore) DeleteDirectoryUser(ctx context.Context, user *User, issuer string, ev DirectoryEvent) (bool, error) {
@@ -872,7 +878,7 @@ func (u *userStore) EnableTOTP(ctx context.Context, userID, secretEnc, recoveryH
 		}
 		return err
 	}
-	if err := endGrants(ctx, u.store, tx, userID, endSignInAgain); err != nil {
+	if err := endGrants(ctx, u.store, tx, userID, allSignIns, endSignInAgain); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE session_revocations SET ended_by = ? WHERE token_hash = ?`), string(endRenewed), replaced); err != nil {
@@ -1087,8 +1093,48 @@ func (s *sessionStore) CreateSession(ctx context.Context, sess *Session, expecte
 		if err := s.succeedTx(ctx, tx, sess); err != nil {
 			return err
 		}
+		if err := s.signInRoleTx(ctx, tx, sess); err != nil {
+			return err
+		}
 		return insertSessionTx(ctx, s.store, tx, sess)
 	})
+}
+
+// signInRoleTx stores the role that sess gives (SSOSession.Role), under the locks of withGrant.
+// Another role than before ends what the person has besides sess, as a role change from the directory
+// does (ApplyDirectoryProfile). A sign-in older than one they have now is ErrNotFound instead: the
+// newer one has decided.
+func (s *sessionStore) signInRoleTx(ctx context.Context, tx *sql.Tx, sess *Session) error {
+	sess.RoleChanged = false
+	if sess.Role == "" {
+		return nil
+	}
+	var role string
+	var newer int
+	if err := tx.QueryRowContext(ctx, s.store.rebind(`SELECT role, (SELECT COUNT(*) FROM sessions WHERE user_id = users.id AND sso_issued_at > ?) FROM users WHERE id = ?`), sess.IssuedAt, sess.UserID).Scan(&role, &newer); err != nil {
+		return err
+	}
+	if role == sess.Role {
+		return nil
+	}
+	if newer > 0 {
+		return ErrNotFound
+	}
+	now := time.Now().UTC()
+	if _, err := tx.ExecContext(ctx, s.store.rebind(`UPDATE users SET role = ?, updated_at = ? WHERE id = ?`), sess.Role, now, sess.UserID); err != nil {
+		return err
+	}
+	if err := revokeOwnerAgents(ctx, s.store, tx, sess.UserID); err != nil {
+		return err
+	}
+	if err := endGrants(ctx, s.store, tx, sess.UserID, allSignIns, endSignInAgain); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, s.store.rebind(`INSERT INTO audit_records (user_id, action, resource, details, ip_address, created_at) VALUES (?, 'sso.role_changed', 'user', ?, ?, ?)`), sess.UserID, fmt.Sprintf("from=%q to=%q", role, sess.Role), sess.IPAddress, now); err != nil {
+		return err
+	}
+	sess.RoleChanged = true
+	return nil
 }
 
 // succeedTx looks at the session the browser held before sess (sess.Before). A live one of the same
@@ -1201,7 +1247,7 @@ func (u *userStore) ResetAdminPassword(ctx context.Context, userID, newHash stri
 // revokePasswordGrants ends every grant after a changed or reset password, the sessions as expired:
 // the person only signs in again.
 func (u *userStore) revokePasswordGrants(ctx context.Context, tx *sql.Tx, userID, details, ip string, now time.Time) error {
-	if err := endGrants(ctx, u.store, tx, userID, endSignInAgain); err != nil {
+	if err := endGrants(ctx, u.store, tx, userID, allSignIns, endSignInAgain); err != nil {
 		return err
 	}
 	_, err := tx.ExecContext(ctx, u.store.rebind(`INSERT INTO audit_records (user_id, action, resource, details, ip_address, created_at) VALUES (?, ?, ?, ?, ?, ?)`), userID, "auth.password_changed", "user", details, ip, now)
@@ -1717,32 +1763,45 @@ func pauseGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string) e
 
 // deleteGrants revokes every grant the user holds, including sessions that had only expired.
 func deleteGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string) error {
-	return endGrants(ctx, st, tx, userID, endRevoked)
+	return endGrants(ctx, st, tx, userID, allSignIns, endRevoked)
 }
 
-// endGrants is deleteGrants; any other end ends the sessions as expired instead (the app keeps its
-// data and asks for a new sign-in) and never weakens an earlier record.
-func endGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string, end sessionEnd) error {
-	if err := st.finalizeSessionRingsTx(ctx, tx, true, `user_id = ?`, userID); err != nil {
+// allSignIns is a before that every sign-in is up to.
+const allSignIns = math.MaxInt64
+
+// endGrants is deleteGrants for what the person signed in with up to before (Unix seconds by
+// KyIdentity's clock; a session without such a time is always meant). Any other end than endRevoked
+// ends the sessions as expired instead (the app keeps its data and asks for a new sign-in) and never
+// weakens an earlier record.
+func endGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string, before int64, end sessionEnd) error {
+	const ended = `user_id = ? AND sso_issued_at <= ?`
+	if err := st.finalizeSessionRingsTx(ctx, tx, true, ended, userID, before); err != nil {
 		return err
 	}
-	if err := queueCallSeatsTx(ctx, st, tx, `call_seats.user_id=?`, userID); err != nil {
+	if err := queueCallSeatsTx(ctx, st, tx, `call_seats.user_id=? AND call_seats.session_hash NOT IN (SELECT token_hash FROM sessions WHERE user_id=? AND sso_issued_at>?)`, userID, userID, before); err != nil {
 		return err
 	}
 	now := time.Now()
-	if err := recordSessionEndsTx(ctx, st, tx, now, end, `user_id = ?`, userID); err != nil {
+	if err := recordSessionEndsTx(ctx, st, tx, now, end, ended, userID, before); err != nil {
 		return err
 	}
 	if err := strengthenTombstonesTx(ctx, st, tx, userID, "", now, end); err != nil {
 		return err
 	}
+	for _, table := range []string{"sessions", "device_pairings"} {
+		if _, err := tx.ExecContext(ctx, st.rebind("DELETE FROM "+table+" WHERE "+ended), userID, before); err != nil {
+			return err
+		}
+	}
 	// e2ee_pairings: a pending QR offer is a short-lived grant of the account's encryption keys.
-	for _, table := range []string{"sessions", "mfa_challenges", "device_pairings", "push_subscriptions", "e2ee_pairings"} {
+	for _, table := range []string{"mfa_challenges", "e2ee_pairings"} {
 		if _, err := tx.ExecContext(ctx, st.rebind("DELETE FROM "+table+" WHERE user_id = ?"), userID); err != nil {
 			return err
 		}
 	}
-	return nil
+	// A browser's push subscription goes unless a session of its sign-in is left.
+	_, err := tx.ExecContext(ctx, st.rebind(`DELETE FROM push_subscriptions WHERE user_id = ? AND (sso_sid = '' OR sso_sid NOT IN (SELECT sso_sid FROM sessions WHERE user_id = ?))`), userID, userID)
+	return err
 }
 
 // ExpiredSessionBatch bounds one CleanExpiredSessions.

@@ -196,6 +196,17 @@ func (f *oauthFlow) exchangeIDToken(ctx context.Context, code, verifier, redirec
 	return idToken, nil
 }
 
+// roleNames are the names in a roles claim; what is not a list of names gives none.
+func roleNames(claim any) (names []string) {
+	list, _ := claim.([]any)
+	for _, v := range list {
+		if name, ok := v.(string); ok {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
 func claimsFromIDToken(idToken *oidc.IDToken) (*IdentityClaims, error) {
 	var raw struct {
 		Sub               string `json:"sub"`
@@ -206,6 +217,7 @@ func claimsFromIDToken(idToken *oidc.IDToken) (*IdentityClaims, error) {
 		Name              string `json:"name"`
 		PreferredUsername string `json:"preferred_username"`
 		Role              string `json:"role"`
+		Roles             any    `json:"roles"`
 		AuthTime          int64  `json:"auth_time"`
 		ExportOnly        bool   `json:"export_only"`
 		KeyringHandoff    *struct {
@@ -233,6 +245,7 @@ func claimsFromIDToken(idToken *oidc.IDToken) (*IdentityClaims, error) {
 		Name:              raw.Name,
 		PreferredUsername: username,
 		Role:              raw.Role,
+		Roles:             roleNames(raw.Roles),
 		ExportOnly:        raw.ExportOnly,
 	}
 	if raw.KeyringHandoff != nil {

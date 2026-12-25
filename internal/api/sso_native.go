@@ -327,6 +327,7 @@ func (s *Server) handleNativeKeyringExchange(w http.ResponseWriter, r *http.Requ
 		SID:        claims.SessionID,
 		IssuedAt:   claims.IssuedAt,
 		Generation: generation,
+		Role:       s.signInRole(claims, orgID, managed),
 	})
 	if errors.Is(err, store.ErrNotFound) { // their access ended meanwhile
 		s.writeError(w, http.StatusUnauthorized, "Suite sign-in failed; try again")
@@ -337,6 +338,7 @@ func (s *Server) handleNativeKeyringExchange(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	s.audit(r.Context(), user.ID, r, "sso.native_login", "session", "")
+	s.afterSignInRole(r, sess, claims, orgID)
 	if err := s.recordKeyringBinding(r.Context(), sess.TokenHash, claims, orgID, req.Code, flow.RedirectURI, flow.Nonce, req.KeyringPK); err != nil {
 		log.Printf("[SSO] native keyring binding not recorded: %s", store.LogError(err))
 	}
