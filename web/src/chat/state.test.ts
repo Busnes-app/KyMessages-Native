@@ -150,6 +150,7 @@ describe('chat state helpers', () => {
   it('parses slim Postgres NOTIFY refetch frames and standard WS events safely', () => {
     const slim = parseWsEvent({ t: 'message.new', room: 'rm_1', seq: 8, d: { refetch: true } });
     expect(slim).toEqual({ kind: 'message.new', roomId: 'rm_1', seq: 8, refetch: true });
+    expect(parseWsEvent({ t: 'message.new', room: 'rm_1', seq: 8, d: { refetch: true, id: 'msg_8' } })).toEqual({ ...slim, messageId: 'msg_8' });
 
     const revoked = parseWsEvent({ t: 'auth.revoked' });
     expect(revoked).toEqual({ kind: 'auth.revoked' });
@@ -230,6 +231,11 @@ describe('encrypted files', () => {
     // One number twice: the greater hash, in either order, as every device picks it.
     const [a, b] = [{ ...v2, body: 'a', revisionHash: 'aa' }, { ...v2, body: 'b', revisionHash: 'bb' }];
     for (const m of [...both(a, b), ...both(b, a), ...both({ ...a, edited_at: 30 }, b), ...both(b, { ...a, edited_at: 30 })]) expect(m.body).toBe('b');
+    // The same version once more, but not to be opened here (its key is gone): what was readable stays, with the new reactions.
+    const reactions = [{ emoji: '+1', user_ids: ['u'], count: 1 }];
+    for (const e2ee of [{ kind: 'waiting' }, { kind: 'failed', reason: 'no key' }] as const) {
+      for (const m of both(v2, { ...v2, body: '', revision: undefined, e2ee, reactions })) expect(m).toEqual({ ...v2, reactions });
+    }
     // Not readable yet says nothing about the version: the newer time goes on.
     for (const m of both(v2, { ...v2, body: '', revision: undefined, edited_at: 30, e2ee: { kind: 'waiting', gen: 0 } })) expect(m.e2ee?.kind).toBe('waiting');
   });

@@ -337,7 +337,7 @@ export interface ChatMessagesPage {
 export type WsServerEvent =
   | { kind: 'hello'; userId: string }
   | { kind: 'pong' }
-  | { kind: 'message.new'; roomId: string; seq: number; message?: ChatMessage; refetch: boolean }
+  | { kind: 'message.new'; roomId: string; seq: number; message?: ChatMessage; refetch: boolean; messageId?: string }
   | { kind: 'message.edit'; roomId: string; seq: number; message?: ChatMessage; refetch: boolean; messageId?: string }
   | { kind: 'message.delete'; roomId: string; seq: number; messageId: string; deletedAt: number }
   | { kind: 'reaction.set'; roomId: string; messageId: string; userId: string; emoji: string; added: boolean }
@@ -766,7 +766,7 @@ export function parseWsEvent(raw: unknown): WsServerEvent | null {
           if (d.refetch === true) {
             // Too large for the bus: the row is named so it can be fetched again exactly.
             const messageId = opt(d.id, wireMessageId);
-            return t === 'message.edit' ? { kind: t, roomId, seq, refetch: true, messageId } : { kind: t, roomId, seq, refetch: true };
+            return { kind: t, roomId, seq, refetch: true, messageId };
           }
           return { kind: t, roomId, seq, message: parseMessage(d), refetch: false };
         }

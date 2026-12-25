@@ -1015,14 +1015,20 @@ func (c *chatStore) EnsureChannelMeetingGuest(ctx context.Context, p ChannelMeet
 	if needsOwner {
 		memberRole = RoomRoleOwner
 	}
-	if _, err := tx.ExecContext(ctx, c.store.rebind(`
+	joined, err := tx.ExecContext(ctx, c.store.rebind(`
 		INSERT INTO room_members (tenant_id, room_id, user_id, role, last_read_seq, notify_mode, joined_at)
 		VALUES (?, ?, ?, ?, 0, 'all', ?)
 		ON CONFLICT (room_id, user_id) DO UPDATE SET role = excluded.role
 		WHERE excluded.role = 'owner'`),
 		tenantID, m.RoomID, p.OrganizerID, memberRole, now,
-	); err != nil {
+	)
+	if err != nil {
 		return nil, err
+	}
+	if n, err := joined.RowsAffected(); err != nil {
+		return nil, err
+	} else if n > 0 {
+		res.OrganizerRole = memberRole
 	}
 	if _, err := tx.ExecContext(ctx, c.store.rebind(`
 		UPDATE rooms SET membership_gen = membership_gen + 1 WHERE tenant_id = ? AND id = ?`),
