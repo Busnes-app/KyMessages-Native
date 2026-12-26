@@ -148,8 +148,9 @@ rooms are numbered from the time of the restore.
 - **A device added after the backup, which no other device had seen,** joins again when it is opened.
 - **Encryption that somebody set up or reset after the backup** comes back when they next open the app
   on a device that has it. That needs a sign-in from the last minutes: if theirs is older, the app asks
-  them to confirm it's them, and takes on nothing older meanwhile. Without such a device they set it up
-  again, and their colleagues accept the change.
+  them to confirm it's them, and takes on nothing older meanwhile. After a reset, only the device where
+  they did it puts the new one back, and never over one that they made in the meantime. Without such a
+  device they set it up again, and their colleagues accept the change.
 - **Owners check the devices of their bots again**, once the bot has its new token. The number of a
   bot's list rises by up to 100,000 with each restore. A browser signs it up to 1,000,000,000, which
   is 10,000 restores; beyond that it refuses, and the bot has to be made anew.

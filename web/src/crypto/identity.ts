@@ -212,7 +212,13 @@ const pinsCounter = (m: PinsMark | undefined) => (typeof m === 'object' ? m.coun
 const IDENTITY = 'identity';
 /** The newest published identity this browser held, kept to put it back (KeptRecord). */
 const RECORD = 'identity:record';
-type KeptRecord = Pick<OwnMaster, 'version' | 'master_key' | 'self_signature' | 'backup_key' | 'recovery'> & { tenant_id: string };
+type KeptRecord = Pick<OwnMaster, 'version' | 'master_key' | 'self_signature' | 'backup_key' | 'recovery'> & {
+  tenant_id: string;
+  /** The master key it replaced, for an identity made in this browser over another one. */
+  replaced?: Hybrid;
+};
+/** An identity the user made in this browser, with the master key it replaced, if any. */
+type MadeHere = Pick<KeptRecord, 'replaced'>;
 /** After a restore of the server everybody comes back at once: the key backup is read within this time. */
 const RESTORE_SPREAD_MS = 5 * 60_000;
 /** Room keys to add to the backup unless reading it shows them there. */
@@ -437,14 +443,16 @@ async function openBackupPage(store: Pick<CryptoStore, 'get'>, pickleKey: Uint8A
     const key = inboundKey(rec.sender_key, e.session_id);
     const known = await store.get<InboundRecord>(key);
     if (known && (known.room_id !== rec.room_id || known.sender_user !== rec.sender_user || known.sender_device !== rec.sender_device)) continue;
+    const coverKey = backupCoverKey(rec.sender_key, e.session_id);
+    const cover = await store.get<InboundRecord>(coverKey);
     if (known && rec.first_index <= known.first_index) covered.push(key);
+    if (cover && rec.first_index <= cover.first_index) covered.push(coverKey);
     if (known && known.first_index <= rec.first_index) continue;
     if (known?.verified && !known.from_backup) {
       // The verified copy stays in charge of what it covers; the backup's earlier reach is
       // kept beside it, for older messages only.
-      const cover = await store.get<InboundRecord>(backupCoverKey(rec.sender_key, e.session_id));
       if (cover && cover.first_index <= rec.first_index) continue;
-      writes.push([backupCoverKey(rec.sender_key, e.session_id), rec]);
+      writes.push([coverKey, rec]);
     } else {
       writes.push([key, rec]);
     }
@@ -767,20 +775,22 @@ export class Identity {
   }
 
   /** The write that puts this browser's own identity back, exactly as it was published, where the server
-   * lost it: it shows none, or the one before. Undefined when there is nothing to put back. Lock held. */
-  private async lostIdentity(tenantId: string, shown: number): Promise<MasterPut | undefined> {
+   * lost it: it shows none, or exactly the one that this one replaced. Any other is not this browser's
+   * to replace. Undefined when there is nothing to put back. Lock held. */
+  private async lostIdentity({ tenant_id: tenantId, master }: OwnAnswer): Promise<MasterPut | undefined> {
+    const shown = master?.version ?? 0;
     const rec = await this.ctx.store.get<KeptRecord>(RECORD);
-    if (rec?.version !== shown + 1 || rec.tenant_id !== tenantId) return undefined;
+    if (rec?.version !== shown + 1 || rec.tenant_id !== tenantId || (master && master.master_key !== rec.replaced)) return undefined;
     const l = (await this.local()) ?? (await this.ctx.store.get<LocalIdentity>(previousKey(pqc.fingerprint(rec.master_key), rec.version)));
     if (!l || l.tenant_id !== tenantId || l.version !== rec.version || l.master_key !== rec.master_key) return undefined;
     // A new identity has an empty backup and no signature of this device.
-    await this.ctx.store.write(await this.backupQueue(), [SIGNED, RESIGNED]);
+    await this.ctx.store.write(await this.backupAll(backupQueueKey), [SIGNED, RESIGNED]);
     return { expected_version: shown, master_key: rec.master_key, self_signature: rec.self_signature, backup_key: rec.backup_key, recovery: rec.recovery };
   }
 
   /** Puts it back in passing: 'done' is to look again, 'sign-in' that the server wants a fresher one. */
-  private async putIdentityBack(tenantId: string, shown: number): Promise<'done' | 'sign-in' | undefined> {
-    const put = await this.lostIdentity(tenantId, shown);
+  private async putIdentityBack(shown: OwnAnswer): Promise<'done' | 'sign-in' | undefined> {
+    const put = await this.lostIdentity(shown);
     if (!put) return undefined;
     try {
       await this.ctx.server.putMaster(put, true);
@@ -794,18 +804,18 @@ export class Identity {
   /** The user asks for it (IdentityStatus putBack): a refusal opens "Confirm it's you", which must not
    * hold the lock. The next status takes the identity on again. */
   async putBack(): Promise<void> {
-    const { tenant_id, master } = await this.ctx.server.getMaster();
-    const put = await this.ctx.locked(() => this.lostIdentity(tenant_id, master?.version ?? 0));
+    const shown = await this.ctx.server.getMaster();
+    const put = await this.ctx.locked(() => this.lostIdentity(shown));
     if (put) await this.ctx.server.putMaster(put).catch((e: unknown) => { if (!(e instanceof Conflict)) throw e; });
   }
 
   /** Keeps the newest identity this browser held. made: the user made this one here, over whatever was
-   * there before, which counts no longer. */
-  private async keepRecord(tenant_id: string, m: OwnMaster, made = false): Promise<void> {
+   * there before (replaced), which counts no longer. */
+  private async keepRecord(tenant_id: string, m: OwnMaster, made?: MadeHere): Promise<void> {
     const { version, master_key, self_signature, backup_key, recovery } = m;
     const kept = await this.ctx.store.get<KeptRecord>(RECORD);
     if (kept?.tenant_id === tenant_id && (kept.version === version ? kept.master_key === master_key : kept.version > version && !made)) return;
-    await this.ctx.store.write([[RECORD, { tenant_id, version, master_key, self_signature, backup_key, recovery } satisfies KeptRecord]]);
+    await this.ctx.store.write([[RECORD, { tenant_id, version, master_key, self_signature, backup_key, recovery, ...made } satisfies KeptRecord]]);
   }
 
   /** The newest version of the user's identity this browser held in the org, set aside ones included. */
@@ -817,8 +827,15 @@ export class Identity {
   }
 
   /** Every checked room key this device holds itself, as entries of the backup queue. */
-  private async backupQueue(key = backupQueueKey): Promise<[string, unknown][]> {
-    return (await this.ctx.store.list<InboundRecord>('in:')).filter(([, r]) => r.verified && !r.from_backup).map(([k]) => [key(k), k]);
+  private async backupQueue(): Promise<[string, unknown][]> {
+    return (await this.ctx.store.list<InboundRecord>('in:')).filter(([, r]) => r.verified && !r.from_backup).map(([k]) => [backupQueueKey(k), k]);
+  }
+
+  /** The same with the keys that came out of the backup, covers included: a server that was restored may
+   * lack those too. */
+  private async backupAll(key: (ik: string) => string): Promise<[string, unknown][]> {
+    const all = [...(await this.ctx.store.list<InboundRecord>('in:')), ...(await this.ctx.store.list<InboundRecord>('inb:'))];
+    return all.filter(([, r]) => r.verified).map(([k]) => [key(k), k]);
   }
 
   /** After another restore of the server every room gets a new session for sending, since keys that
@@ -830,7 +847,7 @@ export class Identity {
     if (restore === (last?.restore ?? 0) || (last && Math.abs(now - last.at) < DAY_MS)) return;
     const sending = (await this.ctx.store.list('out:')).map(([k]) => k);
     const cursor: RestoreCursor = { ...backupStart(l.version), at: now + Math.floor(Math.random() * RESTORE_SPREAD_MS) };
-    await this.ctx.store.write([...(await this.backupQueue(refillKey)), [RESTORE, cursor], [RESTORED, { restore, at: now }]], sending);
+    await this.ctx.store.write([...(await this.backupAll(refillKey)), [RESTORE, cursor], [RESTORED, { restore, at: now }]], sending);
   }
 
   /**
@@ -977,7 +994,7 @@ export class Identity {
       let l = await this.local();
       const own = () => (l ? this.ownMaster(l) : this.ctx.server.getMaster());
       let answer = await own();
-      const back = await this.putIdentityBack(answer.tenant_id, answer.master?.version ?? 0);
+      const back = await this.putIdentityBack(answer);
       if (back === 'done') answer = await own();
       const putBack = back === 'sign-in' ? { putBack: true as const } : {};
       const { tenant_id } = answer;
@@ -1326,7 +1343,7 @@ export class Identity {
           const { master: now } = await this.ctx.server.getMaster();
           if (now?.master_key !== own.master_key || now.version !== version) throw e;
         }
-        await this.adopt(tenant_id, master.fingerprint, master.seed, backup.seed, undefined, true);
+        await this.adopt(tenant_id, master.fingerprint, master.seed, backup.seed, undefined, { replaced: current?.master_key });
       },
     };
   }
@@ -1359,7 +1376,7 @@ export class Identity {
    * Takes the identity on: stores it, signs this device and lists it, syncs pins, then reads the
    * key backup in (resumable, one page per lock) and seals what this device holds to it.
    */
-  private async adopt(tenantId: string, fingerprint: string, masterSeed: string, backupSeed: string, abort?: { signal: AbortSignal; late: () => Error | undefined }, made = false): Promise<number> {
+  private async adopt(tenantId: string, fingerprint: string, masterSeed: string, backupSeed: string, abort?: { signal: AbortSignal; late: () => Error | undefined }, made?: MadeHere): Promise<number> {
     // The screen's close and the deadline call this off at any point up to the seed write.
     const stop = () => {
       const timedOut = abort?.late();
@@ -1693,7 +1710,7 @@ export class Identity {
       for (const [qk, ik] of queue.slice(i, i + BACKUP_BATCH)) {
         done.push(qk);
         const rec = await this.ctx.store.get<InboundRecord>(ik);
-        if (!rec || rec.from_backup || !rec.verified) continue;
+        if (!rec?.verified) continue;
         let s: InboundGroupSession | undefined;
         try {
           s = InboundGroupSession.fromPickle(rec.pickle, this.ctx.pickleKey);
