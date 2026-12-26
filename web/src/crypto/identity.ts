@@ -1516,9 +1516,13 @@ export class Identity {
           // the backup read that then fail for availability are finished by the bounded retry.
           const enrolling: EnrollingRecord = { tenant_id: next.tenant_id, version: next.version, fingerprint: next.fingerprint };
           if (!same) {
+            // The IDs whose removal this verification answers are done with; the list decides on the others.
+            const { removed } = (await this.ctx.store.get<ListMark>(listKey(tenantId, this.ctx.userId, fingerprint, now.version))) ?? {};
+            const former = made ? [] : ((await this.ctx.store.get<string[]>(FORMER)) ?? []).filter((d) => !removed?.includes(d));
             await this.ctx.store.write([[IDENTITY, next], [RESTORE, backupStart(next.version)], [RESTORED, { restore: restored ?? 0, at: 0 }], [ENROLLING, enrolling], ...queue,
-              ...(off ? [[TAKEN_OFF, { ...off, by: this.ctx.deviceId } satisfies TakenOffRecord] as [string, unknown]] : [])],
-            [SIGNED, FORMER, ...(made ? [TAKEN_OFF] : []), ...refused.map(([k]) => k)]);
+              ...(off ? [[TAKEN_OFF, { ...off, by: this.ctx.deviceId } satisfies TakenOffRecord] as [string, unknown]] : []),
+              ...(former.length ? [[FORMER, former] as [string, unknown]] : [])],
+            [SIGNED, ...(former.length ? [] : [FORMER]), ...(made ? [TAKEN_OFF] : []), ...refused.map(([k]) => k)]);
           }
           await this.keepRecord(tenantId, now, made);
           this.backupGen = { version: now.version, generation: now.backup_generation };

@@ -94,7 +94,7 @@ Owns user interface components, service worker caching, PWA installation manifes
   device signs, lists, pins, uploads and puts back nothing, its seeds and `bq:` stay stored, its history stays
   readable, and `status()` says `removed` (an ID for that removal). Only an explicit verification ends it, for a
   new device ID (`engineToVerify` in `chat/e2ee.ts` replaces the old one first): `adopt` stores the seeds and
-  `by` (that device, which goes on by itself after a crash), signs and lists, and `enrolled` then lifts it. A new
+  `by` (that device, which goes on by itself after a crash), keeps the former IDs not yet seen taken off, signs and lists, and `enrolled` then lifts it. A new
   identity lifts it too. Code that acts for the identity must read `local()`, never `stored()`
   (`crypto/deviceList.test.ts`). Two devices may put lists or pins back at once: `ownMaster` reads again, up to `PUT_BACK_TRIES`. No
   browser goes back to a lower identity version than it held (`newestHeld`, `keepRecord`, `NewerIdentity`),

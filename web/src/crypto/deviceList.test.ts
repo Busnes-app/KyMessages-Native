@@ -230,6 +230,34 @@ describe('a device another one took off the list', () => {
     await again.restoreKeyring(secrets, removed);
     expect(await again.identityStatus()).toMatchObject({ state: 'verified' });
   });
+
+  it('is noticed while a new ID takes on an identity it did not hold', async () => {
+    const secrets = { master: 'A'.repeat(43), backup: `${'B'.repeat(42)}A` };
+    const server = new FakeKeyServer();
+    const phone = await open(server, 'u_bob');
+    await (await phone.prepareIdentity(false, secrets)).commit();
+    const api = server.as('u_bob');
+    // Not put back meanwhile: the server wants a fresher sign-in for that.
+    api.putMaster = async () => { throw Object.assign(new Error('confirm'), { status: 403 }); };
+    const laptop = await open(server, 'u_bob', LAPTOP, api);
+    await laptop.restoreKeyring(secrets);
+    const m = server.masters.get('u_bob')!;
+    server.masters.delete('u_bob');
+    expect(await laptop.identityStatus()).toMatchObject({ state: 'none' }); // set aside
+    const again = await newDevice(server, laptop, api);
+    await again.identityStatus();
+    server.masters.set('u_bob', m);
+    await phone.delistDevices([laptop.deviceId]);
+    const sign = vi.spyOn(api, 'signDevice');
+    await expect(again.restoreKeyring(secrets)).rejects.toBeInstanceOf(TakenOff);
+    const off = await again.identityStatus();
+    expect(off).toMatchObject(OFF);
+    expect(sign).not.toHaveBeenCalled();
+    expect(m.device_list!.device_ids).toEqual([phone.deviceId]);
+    await again.restoreKeyring(secrets, (off as { removed: string }).removed);
+    expect(await again.identityStatus()).toMatchObject({ state: 'verified' });
+    expect(server.masters.get('u_bob')!.device_list!.device_ids).toEqual([phone, again].map((e) => e.deviceId).sort());
+  });
 });
 
 describe('a device nobody else took off the list', () => {
