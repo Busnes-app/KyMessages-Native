@@ -135,10 +135,19 @@ describe('after the server was restored from a backup', () => {
     expect(await passes('r1', alice, bob, laptop)).toEqual(['read', 'waiting']);
     await bob.identityStatus();
     expect(listed(server)).toEqual(ids(bob, phone, desk));
-    // The tablet's place was lost, not taken away: it lists itself again and stays.
-    await tablet.identityStatus();
-    for (const e of [bob, phone, desk]) await e.identityStatus();
-    expect(listed(server)).toEqual(ids(bob, phone, desk, tablet));
+    // The tablet's place was lost, not taken away: nobody else takes it for removed. It cannot tell
+    // that from a removal itself, and asks to be verified once more.
+    const l = own(server);
+    for (const name of ['u_alice', 'u_bob', 'bob_phone', 'bob_desk']) {
+      const mark = await (await openCryptoStore(name)).get<{ removed?: string[] }>(`dlh:${TENANT}:u_bob:${pqc.fingerprint(l.master_key)}:${l.version}`);
+      expect(mark).toBeDefined();
+      expect([name, mark!.removed?.includes(tablet.deviceId) ?? false]).toEqual([name, false]);
+    }
+    expect(await tablet.identityStatus()).toMatchObject({ state: 'unverified', removed: expect.any(String) });
+    await CryptoEngine.resetDevice('u_bob', tablet.deviceId, await openCryptoStore('bob_tablet'));
+    const again = await verified(server, 'u_bob', 'bob_tablet', rk);
+    for (const e of [bob, phone, desk, again]) expect(await e.identityStatus()).toMatchObject({ state: 'verified' });
+    expect(listed(server)).toEqual(ids(bob, phone, desk, again));
   }, 40_000);
 
   it('puts an identity back that was made or reset since the backup, and at the next sign-in when this one is too old', async () => {

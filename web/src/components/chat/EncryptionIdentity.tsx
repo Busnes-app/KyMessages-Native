@@ -17,7 +17,7 @@ import { formatFingerprint, NewerIdentity, type IdentityChange, type IdentitySta
 import { sleep } from '../../crypto/records';
 import { ChatDialog } from './ChatModals';
 import { names } from '../../brand';
-import { keyringActive, keyringStatus, onKeyringStatus, restartKeyringSignIn, takeRestart, wrapSecrets, type KeyringLock, type KeyringStatus } from '../../chat/keyring';
+import { confirmedRemoval, keyringActive, keyringStatus, onKeyringStatus, restartKeyringSignIn, takeRestart, wrapSecrets, type KeyringLock, type KeyringStatus } from '../../chat/keyring';
 
 const errText = (e: unknown, fallback: string) => (e instanceof Error && e.message ? e.message : fallback);
 
@@ -393,9 +393,10 @@ const LOCK_TEXT: Record<string, string> = {
   rate_limited: 'Too many attempts. Wait a moment, then retry sign-in.',
   storage_unavailable: 'This browser is blocking site storage, which unlocking needs. Allow it for this site, then retry.',
   unavailable: `${names.account} could not be reached. Nothing was changed; retry in a moment.`,
+  removed: `Another of your devices took this browser off your list of verified devices. Unlock it with your ${names.account} to read new messages and send. Messages already here stay readable.`,
 };
 const LOCK_ACTION: Record<string, string> = {
-  no_key: `Unlock with ${names.account}`, continued_without_key: `Unlock with ${names.account}`, binding_expired: 'Finish unlocking',
+  no_key: `Unlock with ${names.account}`, continued_without_key: `Unlock with ${names.account}`, binding_expired: 'Finish unlocking', removed: `Unlock with ${names.account}`,
   seed_missing: 'Retry sign-in', rate_limited: 'Retry sign-in', storage_unavailable: 'Retry', unavailable: 'Retry',
 };
 
@@ -463,22 +464,23 @@ function PutBack({ refresh }: { refresh: () => void }) {
  */
 // One unlock at a time: a remounted gate (or a second effect run) joins it, never writes twice.
 let unlocking: Promise<void> | undefined;
-function unlock(needs: 'none' | 'unverified'): Promise<void> {
+function unlock(needs: 'none' | 'unverified', removed?: string): Promise<void> {
   unlocking ??= (async () => {
     const secrets = await wrapSecrets();
     if (needs === 'none') await createKeyringIdentity(secrets);
-    else await restoreKeyringIdentity(secrets);
+    else await restoreKeyringIdentity(secrets, removed);
   })().finally(() => { unlocking = undefined; });
   return unlocking;
 }
 
-/** Why this sign-in's encryption key is not open, with the way to open it. */
-export function KeyringLocked({ code }: { code: KeyringLock }) {
+/** Why this sign-in's encryption key is not open, with the way to open it. removed: the removal from
+ * the device list (IdentityStatus removed) that pressing the button is for. */
+export function KeyringLocked({ code, removed }: { code: KeyringLock | 'removed'; removed?: string }) {
   const [failure, setFailure] = useState('');
   const [busy, setBusy] = useState(false);
   const restart = () => {
     setBusy(true);
-    void restartKeyringSignIn().catch(() => { setFailure(LOCK_TEXT.unavailable); setBusy(false); });
+    void restartKeyringSignIn(removed).catch(() => { setFailure(LOCK_TEXT.unavailable); setBusy(false); });
   };
   return (
     <div className="chat-banner chat-banner-info" role="status" data-testid="keyring-locked">
@@ -496,15 +498,18 @@ function KeyringGate({ keyring, gate, refresh }: { keyring: Exclude<KeyringStatu
   const [reset, setReset] = useState(false);
   const [isNew, setIsNew] = useState(false);
   const putBack = (gate.state === 'none' || gate.state === 'unverified') && gate.putBack;
+  const removed = gate.state === 'unverified' ? gate.removed : undefined;
+  // The key alone does not bring back a browser another device took off the list: its user asks for it.
+  const locked = removed !== undefined && removed !== confirmedRemoval();
   const none = keyring.kind === 'ready' && gate.state === 'none' ? gate : null;
   const ask = none !== null && (none.quarantined || !isNew);
-  const needs = keyring.kind === 'ready' && !ask && !putBack && (gate.state === 'none' || gate.state === 'unverified') ? gate.state : null;
+  const needs = keyring.kind === 'ready' && !ask && !putBack && !locked && (gate.state === 'none' || gate.state === 'unverified') ? gate.state : null;
   useEffect(() => {
     if (!needs) return;
     let live = true;
     setBusy(true);
     setFailure('');
-    unlock(needs).then(() => live && refresh(), (e: unknown) => {
+    unlock(needs, removed).then(() => live && refresh(), (e: unknown) => {
       if (!live) return;
       // A first write the server refused (an old session) restarts sign-in once; a key that
       // does not open the identity never overwrites it.
@@ -518,9 +523,10 @@ function KeyringGate({ keyring, gate, refresh }: { keyring: Exclude<KeyringStatu
       setBusy(false);
     }).finally(() => live && setBusy(false));
     return () => { live = false; };
-  }, [needs, attempt, refresh]);
+  }, [needs, removed, attempt, refresh]);
 
-  if (keyring.kind === 'locked') return <KeyringLocked code={keyring.code} />;
+  if (keyring.kind === 'locked') return <KeyringLocked code={locked && keyring.code === 'no_key' ? 'removed' : keyring.code} removed={removed} />;
+  if (keyring.kind === 'ready' && locked) return <KeyringLocked code="removed" removed={removed} />;
   if (putBack) return <PutBack refresh={refresh} />;
   if (ask && (none.quarantined || !failure)) return <NoIdentity known={none.quarantined} onNew={() => setIsNew(true)} refresh={refresh} />;
   if (failure) {
@@ -622,8 +628,10 @@ function RecoveryKeyGate({ gate, refresh }: { gate: GateState; refresh: () => vo
       <div className="chat-banner chat-banner-info" role="status">
         <ShieldAlert size={16} aria-hidden="true" />
         <span>
-          Verify this device to read messages sent to you. Until then nothing you send here can be read.
-          {gate.quarantined && ' This browser set aside the keys of an identity the server no longer lists; they are kept, not deleted.'}
+          {gate.removed
+            ? 'Another of your devices took this browser off your list of verified devices. Verify it again to read new messages and send. Messages already here stay readable.'
+            : 'Verify this device to read messages sent to you. Until then nothing you send here can be read.'}
+          {gate.quarantined && !gate.removed && ' This browser set aside the keys of an identity the server no longer lists; they are kept, not deleted.'}
         </span>
         <button type="button" className="btn-secondary" onClick={() => setOpen(true)}>Verify this device</button>
       </div>

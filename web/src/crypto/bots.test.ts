@@ -109,11 +109,7 @@ describe('bots as devices (E4)', () => {
     const add = (await alice.botDevices(BOT)).uploaded[0];
     const put = vi.spyOn(api, 'putBotDevices');
 
-    await laptop.delistDevices([alice.deviceId]);
-    await expect(alice.vouchForBot(BOT, 0, { add })).rejects.toBeInstanceOf(NotVerified);
-    expect(put).not.toHaveBeenCalled();
-    // Listed again, but the check cannot be finished: it says so, and a later try works.
-    await alice.identityStatus();
+    // A check that cannot be finished says so, and a later try works.
     const query = api.query;
     api.query = async (ids) => { if (ids.includes('u_alice')) throw new Transient('busy'); return query(ids); };
     await expect(alice.vouchForBot(BOT, 0, { add })).rejects.toThrow(/could not be checked just now.*Try again/);
@@ -122,8 +118,9 @@ describe('bots as devices (E4)', () => {
     await alice.vouchForBot(BOT, 0, { add });
     expect((await alice.botDevices(BOT)).vouched).toEqual([keysOf(bot)]);
 
-    // Taking it back is a change of the list like any other.
     await laptop.delistDevices([alice.deviceId]);
+    await expect(alice.vouchForBot(BOT, 1, { add })).rejects.toBeInstanceOf(NotVerified);
+    // Taking it back is a change of the list like any other.
     await expect(alice.vouchForBot(BOT, 1, { remove: bot.deviceId })).rejects.toBeInstanceOf(NotVerified);
     expect(put).toHaveBeenCalledTimes(1);
     expect((await laptop.botDevices(BOT)).vouched).toEqual([keysOf(bot)]);

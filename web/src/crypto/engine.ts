@@ -14,7 +14,7 @@
 // State lives in a CryptoStore and is re-read inside a lock for every operation, so several tabs
 // of one user can share a device without overwriting each other's ratchets.
 import { Account, GroupSession, InboundGroupSession, Session, verifyEd25519 } from './index';
-import { BOT_COUNT_MAX, COUNT_STEP_MAX, Identity, Rollback, signableCount, validBotList, type BotDeviceList, type TrustedMaster, type IdentityChange, type IdentityServer, type IdentityStatus, type KeyringWrapSecrets, type MasterKeyRecord, type PairingJoin, type PairingOffer } from './identity';
+import { appended, BOT_COUNT_MAX, COUNT_STEP_MAX, FORMER, Identity, Rollback, signableCount, validBotList, type BotDeviceList, type TrustedMaster, type IdentityChange, type IdentityServer, type IdentityStatus, type KeyringWrapSecrets, type MasterKeyRecord, type PairingJoin, type PairingOffer } from './identity';
 import { names } from '../brand';
 import { pqc, type BotDevice, type CallKeyRef, type Hybrid, type RoomKeyRef } from '../pqc/index';
 import { backupCoverKey, backupQueueKey, IdentityMoved, inboundKey, isObj, isStr, isTransient, OLDER, parseJSON, REPLAY, revisionKey, seenKey, Transient, versionAfter, versionOf, type InboundRecord, type RevisionRecord } from './records';
@@ -541,7 +541,7 @@ export class CryptoEngine {
     return withLock(lockName(userId), async () => {
       if ((await store.get<DeviceRecord>('device'))?.device_id !== deviceId) return;
       const owned = [...(await store.list('olm:')), ...(await store.list('out:'))].map(([k]) => k);
-      await store.write([], ['device', 'account', 'fallback', 'xwing', ...owned]);
+      await store.write([[FORMER, appended(await store.get<string[]>(FORMER), [deviceId])]], ['device', 'account', 'fallback', 'xwing', ...owned]);
     });
   }
 
@@ -1002,6 +1002,8 @@ export class CryptoEngine {
     };
     try {
       if (await mine()) return { ...st, state: 'verified' };
+      // Just now seen to be taken off the list.
+      if (!(await this.identity.isVerified())) return await this.identity.status();
       // Its signature or its place on the list could not be sent yet: that is retried, no verdict.
       if (st.state === 'unchecked') return st;
       return (await this.identity.signAgain()) && (await mine()) ? st : { ...st, state: 'unlisted' };
@@ -1028,8 +1030,13 @@ export class CryptoEngine {
   }
 
   /** Verifies this device with the keyring's derived secrets (hosted sign-in). */
-  restoreKeyring(secrets: KeyringWrapSecrets): Promise<number> {
-    return this.identity.restoreKeyring(secrets);
+  restoreKeyring(secrets: KeyringWrapSecrets, confirmed?: string): Promise<number> {
+    return this.identity.restoreKeyring(secrets, confirmed);
+  }
+
+  /** Whether another of the user's devices took this one off the list, and what verifying it takes. */
+  removal(): Promise<{ id: string; newDevice: boolean } | undefined> {
+    return this.identity.removal();
   }
 
   /** Verifies this device with the recovery key; answers the number of sessions restored. */
