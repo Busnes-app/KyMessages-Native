@@ -68,6 +68,17 @@ async function reads(m: Awaited<ReturnType<typeof send>>, ...to: CryptoEngine[])
     return (await e.decrypt(m)).state;
   }));
 }
+/** Sends a message whose room key could not go to the backup yet. */
+async function keyWaits(e: CryptoEngine, api: KeyServer) {
+  const { putBackup } = api;
+  api.putBackup = async () => { throw new Transient('busy'); };
+  const m = await send(e);
+  await e.resumeWork().catch(() => undefined);
+  api.putBackup = putBackup;
+  return m;
+}
+/** The backup that runs by itself after a room key came or was made (backupSoon), refused ones too. */
+const flush = (e: CryptoEngine) => e['locked'](() => e['identity'].flushBackup(true));
 const OFF = { state: 'unverified', removed: expect.any(String) };
 
 describe('a device another one took off the list', () => {
@@ -118,14 +129,10 @@ describe('a device another one took off the list', () => {
     const { server, alice, phone, laptop, api, rk } = await people();
     const old = await send(alice);
     expect(await reads(old, laptop)).toEqual(['decrypted']);
-    const { putBackup } = api;
-    api.putBackup = async () => { throw new Transient('busy'); };
-    const waiting = await send(laptop); // its room key could not go to the backup yet
-    await laptop.resumeWork().catch(() => undefined);
+    const waiting = await keyWaits(laptop, api);
     const store = await openCryptoStore(LAPTOP);
     const queued = async () => (await store.list('bq:')).length;
     expect(await queued()).toBeGreaterThan(0);
-    api.putBackup = putBackup;
 
     const colleague = (await laptop.colleagueIdentity('u_alice'))!;
     await phone.delistDevices([laptop.deviceId]);
@@ -146,6 +153,45 @@ describe('a device another one took off the list', () => {
     await again.restoreIdentity(rk);
     await again.resumeWork();
     expect(await queued()).toBe(0);
+    store.close();
+    const tablet = await open(server, 'u_bob', 'bob_tablet');
+    await tablet.restoreIdentity(rk);
+    expect((await tablet.decrypt(waiting)).state).toBe('decrypted');
+  });
+
+  it('reads the newest list before a key backup, and sends the waiting keys once its new ID is listed', async () => {
+    const { server, phone, laptop, api, rk, listed } = await people();
+    const waiting = await keyWaits(laptop, api);
+    const store = await openCryptoStore(LAPTOP);
+    const queue = (await store.list('bq:')).map(([k]) => k);
+    expect(queue.length).toBeGreaterThan(0);
+    await phone.delistDevices([laptop.deviceId]);
+    // Nothing else of this browser has read the list without it.
+    expect(await laptop.removal()).toBeUndefined();
+    const put = vi.spyOn(api, 'putBackup');
+    await flush(laptop);
+    expect(put).not.toHaveBeenCalled();
+    expect(await laptop.identityStatus()).toMatchObject(OFF);
+    expect((await store.list('bq:')).map(([k]) => k)).toEqual(queue);
+
+    // The new ID is stored, and cannot be listed yet.
+    const { reserveDeviceList } = api;
+    api.reserveDeviceList = async () => { throw new Transient('busy'); };
+    const again = await newDevice(server, laptop, api);
+    await again.restoreIdentity(rk).catch(() => undefined);
+    expect(await again['identity'].isVerified()).toBe(true);
+    await flush(again);
+    await again.identityStatus();
+    await flush(again);
+    expect(put).not.toHaveBeenCalled();
+    expect(listed()).toEqual([phone.deviceId]);
+    expect((await store.list('bq:')).map(([k]) => k)).toEqual(queue);
+
+    api.reserveDeviceList = reserveDeviceList;
+    await again.resumeWork();
+    expect(listed()).toContain(again.deviceId);
+    expect(put).toHaveBeenCalled();
+    expect(await store.list('bq:')).toEqual([]);
     store.close();
     const tablet = await open(server, 'u_bob', 'bob_tablet');
     await tablet.restoreIdentity(rk);
@@ -361,6 +407,27 @@ describe('a device nobody else took off the list', () => {
     expect(listed()).toEqual([phone.deviceId]);
     // The other device was first: signed in again after all, this one is to be verified.
     expect(await (await newDevice(server, laptop)).identityStatus()).toMatchObject(OFF);
+  });
+
+  it('keeps backing up while the server shows an older list, and asks nothing with nothing to send', async () => {
+    const { server, laptop, api, alone } = await people();
+    await laptop.resumeWork();
+    const read = vi.spyOn(api, 'getMaster');
+    await flush(laptop);
+    expect(read).not.toHaveBeenCalled();
+    await keyWaits(laptop, api);
+    server.masters.get('u_bob')!.device_list = alone;
+    server.refusesKept = true;
+    const put = vi.spyOn(api, 'putBackup');
+    read.mockClear();
+    await flush(laptop);
+    expect(put).toHaveBeenCalledTimes(1);
+    expect(read).toHaveBeenCalledTimes(1);
+    const store = await openCryptoStore(LAPTOP);
+    expect(await store.list('bq:')).toEqual([]);
+    store.close();
+    expect(await laptop.identityStatus()).toMatchObject({ state: 'rollback' });
+    expect(await laptop.removal()).toBeUndefined();
   });
 
   it('is not taken off by an older list, or by two at one number', async () => {

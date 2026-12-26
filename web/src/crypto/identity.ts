@@ -1263,6 +1263,13 @@ export class Identity {
     if ((await this.ctx.store.get(RESIGNED)) !== undefined) await this.ctx.store.write([], [RESIGNED]);
   }
 
+  /** Records the list l's identity signed, if the server shows one: TakenOff when it says so, no other verdict. */
+  private async observeOwn(l: LocalIdentity, { tenant_id, master }: OwnAnswer): Promise<void> {
+    const dl = master?.device_list;
+    if (tenant_id !== l.tenant_id || master?.version !== l.version || !this.signedList(l.master_key, tenant_id, this.ctx.userId, l.version, dl)) return;
+    await this.observeList(tenant_id, this.ctx.userId, l.fingerprint, l.version, dl);
+  }
+
   private async signOwnDevice(l: LocalIdentity): Promise<void> {
     // A device reset keeps the identity but makes a new device ID, which needs its own signature.
     // A device signed before it had an X-Wing key (E7) is signed again, with it.
@@ -1270,11 +1277,7 @@ export class Identity {
     const { xwing } = this.ctx;
     if (signed?.version === l.version && signed.device_id === this.ctx.deviceId && signed.xwing === xwing) return;
     // Not before the newest list was seen: it may be without this device because another took it off.
-    const { tenant_id, master } = await this.ownMaster(l);
-    const dl = master?.device_list;
-    if (tenant_id === l.tenant_id && master?.version === l.version && this.signedList(l.master_key, tenant_id, this.ctx.userId, l.version, dl)) {
-      await this.observeList(tenant_id, this.ctx.userId, l.fingerprint, l.version, dl);
-    }
+    await this.observeOwn(l, await this.ownMaster(l));
     const seeds = await this.seeds(l);
     const { userId, deviceId, curve25519, ed25519 } = this.ctx;
     const sig = xwing
@@ -1780,11 +1783,14 @@ export class Identity {
   // --- Key backup ---
 
   /** The backup generation writes are signed for: cached from the identity, refetched after a
-   * conflict (a deletion elsewhere starts a new one, and what it refused is tried again). */
+   * conflict (a deletion elsewhere starts a new one, and what it refused is tried again). Every
+   * read sees the newest device list too: TakenOff when that is without this device. */
   private async generation(l: LocalIdentity, refetch: boolean): Promise<number> {
     if (!refetch && this.backupGen?.version === l.version) return this.backupGen.generation;
-    const { tenant_id, master } = await this.ctx.server.getMaster();
+    const shown = await this.ctx.server.getMaster();
+    const { tenant_id, master } = shown;
     if (!master || tenant_id !== l.tenant_id || master.version !== l.version) throw new Conflict('The encryption identity changed');
+    await this.observeOwn(l, shown);
     const was = this.backupGen?.version === l.version ? this.backupGen.generation : undefined;
     this.backupGen = { version: l.version, generation: master.backup_generation };
     if (was !== undefined && master.backup_generation !== was) {
@@ -1797,11 +1803,12 @@ export class Identity {
   /**
    * Seals queued room sessions to the backup key; a bad entry is dropped alone. Entries the
    * server refused for its caps stay queued apart (bqf:), retried with refused (on status) and
-   * shown as the backup being full until they fit. Lock held.
+   * shown as the backup being full until they fit. Everything stays queued while this device is
+   * taken off the list, until the new one is listed (enrolled). Lock held.
    */
   async flushBackup(refused = false): Promise<void> {
     const l = await this.local();
-    if (!l) return;
+    if (!l || (await this.ctx.store.get(TAKEN_OFF))) return;
     let queue = await this.ctx.store.list<string>('bq:');
     if (refused) {
       // A session queued afresh while its refused entry waits is sent once: the refused entry
@@ -1815,7 +1822,10 @@ export class Identity {
     if (queue.length === 0) return;
     const seeds = await this.seeds(l);
     try {
+      await this.generation(l, true); // once per flush, before anything is uploaded
       await this.flushBatches(l, seeds, queue);
+    } catch (e) {
+      if (!(e instanceof TakenOff)) throw e; // the status says so
     } finally {
       // What landed is durable even when a later batch failed: the notice follows it.
       await this.backupStateChanged().catch(() => undefined);
