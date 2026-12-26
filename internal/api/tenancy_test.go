@@ -343,14 +343,13 @@ func TestMultiTenantCrossOrgIsolation(t *testing.T) {
 	}
 }
 
-// A customer org's administrator from KyIdentity is a member here; only the staff org operates
-// the install.
-func TestMultiTenantDirectoryAdminsOnlyFromStaffOrg(t *testing.T) {
+// The directory makes nobody an administrator here, and only the staff org operates the install.
+func TestMultiTenantDirectoryMakesNoAdmins(t *testing.T) {
 	t.Parallel()
 	srv, st, _ := newMultiTenantTestServer(t)
 	ctx := context.Background()
 	sync := func(id, org string) *store.User {
-		body := []byte(`{"schemas":["urn:ietf:params:scim:schemas:core:2.0:User"],"id":"` + id + `","userName":"` + id + `","org_id":"` + org + `","roles":[{"value":"admin"}],"active":true,"meta":{"resourceType":"User","version":"W/\"1\""}}`)
+		body := []byte(`{"schemas":["urn:ietf:params:scim:schemas:core:2.0:User"],"id":"` + id + `","userName":"` + id + `","org_id":"` + org + `","roles":[{"value":"admin"},{"value":"kymessage.admin"}],"active":true,"meta":{"resourceType":"User","version":"W/\"1\""}}`)
 		req := httptest.NewRequest(http.MethodPost, "/api/sso/kyidentity/sync", bytes.NewReader(body))
 		h, err := syncauth.Sign([]byte(testMultiTenantHMAC), time.Now(), "user.created", uuid.NewString(), body)
 		if err != nil {
@@ -371,8 +370,8 @@ func TestMultiTenantDirectoryAdminsOnlyFromStaffOrg(t *testing.T) {
 	if u := sync("kid-tenant-admin", "00000000-0000-4000-8000-00000000000a"); u.Role != "user" {
 		t.Fatalf("customer-org admin stored as %q, want user", u.Role)
 	}
-	if u := sync("kid-staff-admin", testStaffOrg); u.Role != "admin" {
-		t.Fatalf("staff-org admin stored as %q, want admin", u.Role)
+	if u := sync("kid-staff-admin", testStaffOrg); u.Role != "user" {
+		t.Fatalf("staff-org admin stored as %q, want user", u.Role)
 	}
 
 	// Even with an admin row, a customer-org account cannot change backups or read the audit log.

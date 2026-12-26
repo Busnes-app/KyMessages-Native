@@ -997,7 +997,7 @@ func TestBackupStatusSaysWhyInMultiTenantMode(t *testing.T) {
 		idp = newFakeIdP(t, cfg)
 	})
 	user, _ := createOrgUser(t, st, "usr_opsadmin", "opsadmin", "admin", testStaffOrg)
-	w := idp.signIn(srv, map[string]any{"sub": user.SSOSubject, "org_id": testStaffOrg})
+	w := idp.signIn(srv, map[string]any{"sub": user.SSOSubject, "org_id": testStaffOrg, "roles": []string{"kymessage.admin"}})
 	admin := sessionCookie(w)
 	if admin == nil {
 		t.Fatalf("staff sign-in = %d: %s", w.Code, w.Body.String())

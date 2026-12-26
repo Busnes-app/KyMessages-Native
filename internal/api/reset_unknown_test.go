@@ -32,12 +32,12 @@ type unknownPerson struct {
 }
 
 // lookups answers the next blind look-ups of a person as if they had no account, and runs missed once
-// after a look-up that found none.
+// after a look-up that found none, found once after one that found them.
 type lookups struct {
 	store.Store
-	mu     sync.Mutex
-	blind  int
-	missed func()
+	mu            sync.Mutex
+	blind         int
+	missed, found func()
 }
 
 func (l *lookups) Users() store.UserStore { return lookupUsers{l.Store.Users(), l} }
@@ -54,13 +54,15 @@ func (u lookupUsers) GetUserBySSO(ctx context.Context, provider, subject string)
 		u.l.blind--
 		found, err = nil, store.ErrNotFound
 	}
-	var missed func()
+	var do func()
 	if errors.Is(err, store.ErrNotFound) {
-		missed, u.l.missed = u.l.missed, nil
+		do, u.l.missed = u.l.missed, nil
+	} else if err == nil {
+		do, u.l.found = u.l.found, nil
 	}
 	u.l.mu.Unlock()
-	if missed != nil {
-		missed()
+	if do != nil {
+		do()
 	}
 	return found, err
 }
@@ -70,6 +72,13 @@ func (l *lookups) afterMiss(do func()) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.missed = do
+}
+
+// afterFind runs do between a look-up that finds the account and what its caller does next.
+func (l *lookups) afterFind(do func()) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.found = do
 }
 
 func newUnknownPerson(t *testing.T, multi bool) *unknownPerson {
@@ -414,7 +423,11 @@ func TestCreationBesideTheFirstSignInLeavesOneAccount(t *testing.T) {
 						})
 						create()
 					}
-					if u := p.onlyAccount(t); u.Role != "admin" || u.Username != name || u.Status != "active" {
+					role := "admin"
+					if multi { // only a sign-in gives it
+						role = "user"
+					}
+					if u := p.onlyAccount(t); u.Role != role || u.Username != name || u.Status != "active" {
 						t.Fatalf("the account: %+v", u)
 					}
 
@@ -430,41 +443,6 @@ func TestCreationBesideTheFirstSignInLeavesOneAccount(t *testing.T) {
 				})
 			}
 		}
-	}
-}
-
-// The admin role KyIdentity sends for a customer's person is recorded as ignored once, also when the
-// event is applied again, and not for one that failed.
-func TestCustomerAdminIsRecordedOnce(t *testing.T) {
-	t.Parallel()
-	p := newUnknownPerson(t, true)
-	org := uuid.NewString()
-	admitOrg(t, p.st, org)
-	p.body["org_id"], p.body["roles"] = org, []any{map[string]any{"value": "accounts", "primary": true}, map[string]any{"value": "admin"}}
-	recorded := func() int {
-		t.Helper()
-		_, n, err := p.st.Audit().ListAuditRecords(context.Background(), 0, 10, "sso.customer_admin_ignored")
-		if err != nil {
-			t.Fatal(err)
-		}
-		return n
-	}
-	if err := p.st.Users().CreateUser(context.Background(), &store.User{ID: "usr_first", Username: "reset-sub", Role: "user", Status: "active", OrgID: org, SSOProvider: "kyidentity", SSOSubject: "reset-sub"}); err != nil {
-		t.Fatal(err)
-	}
-	p.eventLooks.blind = 2
-	if code := p.deliver(t, "user.created", "twice", 1); code != http.StatusServiceUnavailable || recorded() != 0 {
-		t.Fatalf("missed twice = %d, %d records, want 503 and none", code, recorded())
-	}
-	p.eventLooks.blind = 1
-	if code := p.deliver(t, "user.created", "twice", 1); code != http.StatusOK || recorded() != 1 {
-		t.Fatalf("missed once = %d, %d records, want 200 and one", code, recorded())
-	}
-	if code := p.deliver(t, "user.created", "twice", 1); code != http.StatusOK || recorded() != 1 {
-		t.Fatalf("sent again = %d, %d records, want 200 and one", code, recorded())
-	}
-	if u := p.onlyAccount(t); u.Role != "user" {
-		t.Fatalf("the account: %+v", u)
 	}
 }
 

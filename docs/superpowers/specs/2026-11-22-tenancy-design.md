@@ -60,7 +60,7 @@ Code references below are verified against `Busnes-app/KyMessages-Native` `feat/
   account immutably to `(sub, org_id)`, refuse cross-org reassignment with HTTP `409` +
   `sso.org_mismatch` audit, and force inbound SCIM (`/scim/v2/*`) off (`404`).
 - **Staff-only admin gate (`internal/config/config.go`):** `TenancyConfig.MayAdminister`
-  honours KyIdentity's `admin` role only for `KY_STAFF_ORG_ID`.
+  honours KyIdentity's app role `kymessage.admin` only for `KY_STAFF_ORG_ID`.
 - **Org lifecycle & immediate revocation (`internal/sso/kyidentity.go`, `internal/api/server.go`):**
   Signed `org.suspended`, `org.unsuspended`, and `org.deleted` events enforce monotonic
   per-org `revision`, terminal deletion, primary-DB `GetTenant` checks, session/push/WS
@@ -431,9 +431,9 @@ For completeness across the suite:
   - `KY_STAFF_ORG_ID` is required at startup in `multi` mode and must be a canonical lowercase
     UUID. It is persisted alongside `tenancy.mode` on first boot; a replica started with a
     different `KY_STAFF_ORG_ID` refuses to start.
-  - A KyIdentity `admin` role in a token or directory webhook is honoured **only** when
-    `org_id == KY_STAFF_ORG_ID`. A customer account carrying `admin` is downgraded to `user`
-    and audited (`sso.customer_admin_ignored`).
+  - The app role `kymessage.admin` in an ID token is honoured **only** when
+    `org_id == KY_STAFF_ORG_ID`, at each sign-in; the directory webhook never sets the role. A
+    customer account carrying it stays `user` and is audited (`sso.customer_admin_ignored`).
   - Staff admins cannot read customer room lists, message bodies, attachments, or private
     presence details.
 - **No billing code:** KyMessages-Native never talks to Stripe, never stores billing plans or

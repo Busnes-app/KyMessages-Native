@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"math"
 	"time"
 )
 
@@ -201,13 +200,18 @@ func (s *agentStore) endTokensTx(ctx context.Context, tx *sql.Tx, ownerID string
 // UpdateProfileRevokingGrants and DeleteUser lock the user's row alone: they never get a KyIdentity
 // account, only SCIM's own (scim's ownedUser) or a bot's.
 func revokeOwnerAgents(ctx context.Context, st *SQLStore, tx *sql.Tx, ownerID string) error {
+	return revokeOwnerAgentsBefore(ctx, st, tx, ownerID, allSignIns)
+}
+
+// revokeOwnerAgentsBefore is revokeOwnerAgents for the tokens issued with a sign-in up to before.
+func revokeOwnerAgentsBefore(ctx context.Context, st *SQLStore, tx *sql.Tx, ownerID string, before int64) error {
 	var orgID string
 	err := tx.QueryRowContext(ctx, st.rebind(`SELECT org_id FROM users WHERE id = ?`), ownerID).Scan(&orgID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
 	// Only hosted accounts carry an org (invalidateDevices is for hosted servers).
-	ended, err := (&agentStore{store: st}).endTokensTx(ctx, tx, ownerID, math.MaxInt64, orgID != "")
+	ended, err := (&agentStore{store: st}).endTokensTx(ctx, tx, ownerID, before, orgID != "")
 	if err != nil {
 		return err
 	}

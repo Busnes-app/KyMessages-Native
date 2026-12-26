@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net/url"
 	"regexp"
 	"slices"
@@ -219,9 +220,28 @@ type DirectoryUser struct {
 	// Reason says why Active is false: LogoutOrgNotActive when the app is off for the person's org
 	// or for everyone. Anything else, or none, means the person's own access ended.
 	Reason string `json:"ky_reason"`
-	Meta   *struct {
+	// EventAt is when the event happened (EventTime).
+	EventAt any `json:"ky_event_at"`
+	Meta    *struct {
 		Version string `json:"version"`
 	} `json:"meta"`
+}
+
+// AdminAppRole is the app role in KyIdentity that makes its holder an administrator.
+const AdminAppRole = "kymessage.admin"
+
+// earliestEvent is 2020-01-01: no event is older.
+const earliestEvent = 1577836800
+
+// EventTime reads ky_event_at, in whole Unix seconds: 0 when it is missing, no such number, before
+// earliestEvent or further in the future than clocks differ, and then the event counts for
+// everything until now.
+func EventTime(v any) int64 {
+	at, ok := v.(float64)
+	if !ok || at < earliestEvent || at != math.Trunc(at) || at > float64(time.Now().Add(syncauth.DefaultWindow).Unix()) {
+		return 0
+	}
+	return int64(at)
 }
 
 type scimValue struct {
@@ -378,7 +398,7 @@ func (k *KyIdentityClient) applySyncWebhook(ctx context.Context, headers syncaut
 		return event.Type, err
 	}
 	revision, _ := strconv.ParseInt(match[1], 10, 64)
-	ev := store.DirectoryEvent{ID: event.ID, Revision: revision}
+	ev := store.DirectoryEvent{ID: event.ID, Revision: revision, At: EventTime(user.EventAt)}
 
 	unlock, err := k.lockSync(ctx)
 	if err != nil {
@@ -599,28 +619,14 @@ func (k *KyIdentityClient) applyOrgLifecycle(ctx context.Context, eventType stri
 	return nil
 }
 
-func (k *KyIdentityClient) auditCustomerAdminIgnored(ctx context.Context, subject, orgID string) {
-	details := fmt.Sprintf("subject=%q org_id=%q", subject, orgID)
-	log.Printf("[SSO] customer org admin role downgraded to user: %s", details)
-	actx, cancel := aside(ctx)
-	defer cancel()
-	if err := k.store.Audit().LogAudit(actx, &store.AuditRecord{
-		Action:   "sso.customer_admin_ignored",
-		Resource: recoveryclient.AuditSafe(subject),
-		Details:  recoveryclient.AuditSafe(details),
-	}); err != nil {
-		log.Printf("[AUDIT] sso.customer_admin_ignored not recorded: %s", store.LogError(err))
-	}
-}
-
-// directoryProfile is existing with what the event in says.
+// directoryProfile is existing with what the event in says. An empty role keeps the stored one.
 func directoryProfile(existing *store.User, in DirectoryUser, email, displayName, role, status string) *store.User {
 	updated := *existing
 	updated.Username, updated.Email, updated.DisplayName, updated.Role, updated.Status = in.UserName, email, displayName, role, status
 	if status == store.UserPaused {
 		// The role waits for the update that lifts the pause, where a change revokes as usual: one
 		// that only comes and goes with the app must not.
-		updated.Role = existing.Role
+		updated.Role = ""
 	}
 	if in.UserName != "" {
 		return &updated
@@ -652,14 +658,12 @@ func (k *KyIdentityClient) upsertDirectoryUser(ctx context.Context, in Directory
 			return err
 		}
 	}
-	role, adminIgnored := "user", false
-	// Wherever it stands: KyIdentity sorts the roles by name and marks the first as primary.
-	if slices.ContainsFunc(in.Roles, func(r scimValue) bool { return r.Value == "admin" }) {
-		if k.tenancy.MayAdminister(orgID) {
-			role = "admin"
-		} else if k.tenancy.IsMultiTenant() {
-			adminIgnored = true // recorded after the write that applies the event, so once
-		}
+	role := "user"
+	if k.tenancy.IsMultiTenant() {
+		role = "" // each sign-in decides it
+	} else if slices.ContainsFunc(in.Roles, func(r scimValue) bool { return r.Value == "admin" }) {
+		// Wherever it stands: KyIdentity sorts the roles by name and marks the first as primary.
+		role = "admin"
 	}
 	status := "inactive"
 	if in.Active {
@@ -680,18 +684,15 @@ func (k *KyIdentityClient) upsertDirectoryUser(ctx context.Context, in Directory
 		}
 		newUser := &store.User{
 			ID: fmt.Sprintf("usr_%s", crypto.RandomHex(12)), Username: in.UserName, Email: email,
-			DisplayName: displayName, Role: role, Status: status, SSOProvider: "kyidentity", SSOSubject: in.ID,
+			DisplayName: displayName, Role: cmp.Or(role, "user"), Status: status, SSOProvider: "kyidentity", SSOSubject: in.ID,
 		}
 		if k.tenancy.IsMultiTenant() {
 			newUser.OrgID = orgID
 		}
-		created, err := k.store.Users().CreateDirectoryUser(ctx, newUser, ev)
+		_, err := k.store.Users().CreateDirectoryUser(ctx, newUser, ev)
 		if errors.Is(err, store.ErrUsernameTaken) {
 			k.auditUsernameConflict(ctx, in, "")
 			return fmt.Errorf("%w: %q", ErrSyncUsernameConflict, in.UserName)
-		}
-		if created && adminIgnored {
-			k.auditCustomerAdminIgnored(ctx, in.ID, orgID)
 		}
 		return err
 	}
@@ -729,9 +730,6 @@ func (k *KyIdentityClient) upsertDirectoryUser(ctx context.Context, in Directory
 	}
 	if err != nil {
 		return err
-	}
-	if applied && adminIgnored {
-		k.auditCustomerAdminIgnored(ctx, in.ID, orgID)
 	}
 	if status == store.UserPaused && !revoked && k.onUserAppOff != nil {
 		return Within(ctx, func() error { return k.onUserAppOff(ctx, existing.ID) }) // a repeat too

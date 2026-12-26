@@ -42,8 +42,8 @@ func directoryStatus(current, next string) string {
 // It returns the user ID whose access the event ends, so callers can end live
 // connections; "" when access stays. again is a replay: it ends nothing, but live connections of
 // what the first delivery ended may be left. paused is an inactive profile that revokes nothing
-// (UserPaused).
-func (s *SQLStore) ApplyInstallerDirectory(ctx context.Context, issuer, subject, event, version, digest string, active, paused, administrator bool, orgID string) (userID string, again bool, err error) {
+// (UserPaused). at is DirectoryEvent.At.
+func (s *SQLStore) ApplyInstallerDirectory(ctx context.Context, issuer, subject, event, version, digest string, active, paused, administrator bool, orgID string, at int64) (userID string, again bool, err error) {
 	revision, err := strconv.ParseUint(version, 10, 64)
 	if err != nil || revision == 0 || strconv.FormatUint(revision, 10) != version {
 		return "", false, refuseDirectory("invalid directory revision")
@@ -143,7 +143,7 @@ func (s *SQLStore) ApplyInstallerDirectory(ctx context.Context, issuer, subject,
 		if !fresh {
 			return owned.UserID, true, nil
 		}
-		if err := revokeSSOGrants(ctx, s, tx, owned.UserID, endSignInAgain); err != nil {
+		if err := resetSSOGrants(ctx, s, tx, owned.UserID, at); err != nil {
 			return "", false, err
 		}
 		if _, err := tx.ExecContext(ctx, s.rebind("INSERT INTO audit_records(user_id,action,resource,details,ip_address,created_at) VALUES(?,?,?,?,?,?)"), owned.UserID, "installer.directory_applied", subject, version, "kyidentity", time.Now().UTC()); err != nil {
@@ -204,7 +204,7 @@ func (s *SQLStore) ApplyInstallerDirectory(ctx context.Context, issuer, subject,
 			return "", false, err
 		}
 	} else if ended != "" {
-		if err = revokeSSOGrants(ctx, s, tx, owned.UserID, endRevoked); err != nil {
+		if err = revokeSSOGrants(ctx, s, tx, owned.UserID); err != nil {
 			return "", false, err
 		}
 	}
