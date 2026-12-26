@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
 	"runtime"
 	"strings"
 	"testing"
@@ -231,8 +232,9 @@ func TestS3StoreIsBusy(t *testing.T) {
 	leaving, leave := context.WithCancel(ctx)
 	bucket.onGet = func(ctx context.Context) {
 		leave()
-		select { // the bucket hears it too
+		select { // the bucket hears it too, and an answer now could still arrive
 		case <-ctx.Done():
+			panic(http.ErrAbortHandler)
 		case <-time.After(5 * time.Second):
 		}
 	}
