@@ -89,10 +89,12 @@ Owns user interface components, service worker caching, PWA installation manifes
   about removals, so `delist` notes them itself; only the user's own list keeps this device whatever the mark
   says. Two devices may put lists or pins back at once: `ownMaster` reads again, up to `PUT_BACK_TRIES`. No
   browser goes back to a lower identity version than it held (`newestHeld`, `keepRecord`, `NewerIdentity`),
-  unless its user makes a new one. Where the sign-in is too old to put the identity back (403), `status()` says
-  `putBack` and the gates ask to confirm (`PutBack`), unlocking nothing meanwhile. A new `restore` number only
+  unless its user makes a new one. An identity goes back where the server shows none, or exactly the master key it
+  replaced (`replaced`, known only to the browser that made it), never over another one. Where the sign-in is
+  too old to put the identity back (403), `status()` says `putBack` and the gates ask to confirm (`PutBack`), unlocking nothing meanwhile. A new `restore` number only
   starts new sending sessions and one more backup pass, once a day, spread over `RESTORE_SPREAD_MS`; keys the
-  backup still has are not sent again (`bqr:`, `afterRestore`). `acceptIdentity(user, previous, fingerprint)` runs through `syncPins`'
+  backup still has are not sent again (`bqr:`, `afterRestore`). That pass and an identity put back also take the keys
+  that came out of the backup, covers included (`backupAll`); they stay `from_backup`. `acceptIdentity(user, previous, fingerprint)` runs through `syncPins`'
   shared compare-and-swap, checking the pending change, the local pin and the shared pin (which
   must exist) on every attempt, adopts a shared pin that already is the new key as it is (and
   then refuses the click, keeping a newer pending candidate rebased onto it, when the prompt
