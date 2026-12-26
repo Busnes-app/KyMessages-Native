@@ -92,6 +92,22 @@ func TestSignInDecidesTheHostedRole(t *testing.T) {
 	}
 }
 
+// Sign-ins are ordered by the token's time, so one that cannot be right is refused.
+func TestSignInNeedsAPlausibleIssueTime(t *testing.T) {
+	t.Parallel()
+	now := time.Now().Unix()
+	for iat, in := range map[int64]bool{now: true, now - 60: true, now + 60: true, now + 3600: false, 0: false, -5: false} {
+		t.Run(fmt.Sprintf("%+d", iat-now), func(t *testing.T) {
+			t.Parallel()
+			p := newUnknownPerson(t, true)
+			p.claims["iat"] = iat
+			if w := p.idp.signIn(p.first, p.claims); (sessionCookie(w) != nil) != in {
+				t.Fatalf("the sign-in = %d %s, want in %v", w.Code, w.Body, in)
+			}
+		})
+	}
+}
+
 // The same for the apps' sign-in.
 func TestAppSignInDecidesTheHostedRole(t *testing.T) {
 	t.Parallel()

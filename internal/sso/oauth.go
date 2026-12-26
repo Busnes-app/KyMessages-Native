@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/coreos/go-oidc/v3/oidc"
 	"golang.org/x/oauth2"
 )
@@ -224,7 +225,11 @@ func claimsFromIDToken(idToken *oidc.IDToken) (*IdentityClaims, error) {
 			OrgID string `json:"org_id"`
 		} `json:"keyring_handoff"`
 	}
-	if err := idToken.Claims(&raw); err != nil || raw.Sub == "" || raw.SID == "" || len(raw.SID) > 256 || idToken.IssuedAt.IsZero() {
+	if err := idToken.Claims(&raw); err != nil || raw.Sub == "" || raw.SID == "" || len(raw.SID) > 256 {
+		return nil, ErrInvalidIDToken
+	}
+	// Sign-ins are ordered by this time.
+	if iat := idToken.IssuedAt.Unix(); iat < 1 || iat > time.Now().Add(syncauth.DefaultWindow).Unix() {
 		return nil, ErrInvalidIDToken
 	}
 	username := raw.PreferredUsername

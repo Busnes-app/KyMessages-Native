@@ -1090,10 +1090,11 @@ func (s *sessionStore) CreateSession(ctx context.Context, sess *Session, expecte
 		if err := checkSSOFence(ctx, s.store, tx, sess.UserID, sess.SSOSession); err != nil {
 			return err
 		}
-		if err := s.succeedTx(ctx, tx, sess); err != nil {
+		// Before succeedTx, which takes away the session this browser has: that one counts here as well.
+		if err := s.signInRoleTx(ctx, tx, sess); err != nil {
 			return err
 		}
-		if err := s.signInRoleTx(ctx, tx, sess); err != nil {
+		if err := s.succeedTx(ctx, tx, sess); err != nil {
 			return err
 		}
 		return insertSessionTx(ctx, s.store, tx, sess)
@@ -1103,7 +1104,7 @@ func (s *sessionStore) CreateSession(ctx context.Context, sess *Session, expecte
 // signInRoleTx stores the role that sess gives (SSOSession.Role), under the locks of withGrant.
 // Another role than before ends what the person has besides sess, as a role change from the directory
 // does (ApplyDirectoryProfile). A sign-in older than one they have now is ErrNotFound instead: the
-// newer one has decided.
+// newer one has decided, unless it is export-only, which decides no role.
 func (s *sessionStore) signInRoleTx(ctx context.Context, tx *sql.Tx, sess *Session) error {
 	sess.RoleChanged = false
 	if sess.Role == "" {
@@ -1111,7 +1112,7 @@ func (s *sessionStore) signInRoleTx(ctx context.Context, tx *sql.Tx, sess *Sessi
 	}
 	var role string
 	var newer int
-	if err := tx.QueryRowContext(ctx, s.store.rebind(`SELECT role, (SELECT COUNT(*) FROM sessions WHERE user_id = users.id AND sso_issued_at > ?) FROM users WHERE id = ?`), sess.IssuedAt, sess.UserID).Scan(&role, &newer); err != nil {
+	if err := tx.QueryRowContext(ctx, s.store.rebind(`SELECT role, (SELECT COUNT(*) FROM sessions WHERE user_id = users.id AND sso_issued_at > ? AND token_hash NOT LIKE '`+ExportSessionPrefix+`%') FROM users WHERE id = ?`), sess.IssuedAt, sess.UserID).Scan(&role, &newer); err != nil {
 		return err
 	}
 	if role == sess.Role {

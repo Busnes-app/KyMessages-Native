@@ -40,7 +40,8 @@ Owns the application adapters around KyIdentity OAuth/OIDC login and the HMAC-SH
   began before it end without an account or session (`TestResetBeforeTheFirstSignInEndsOneUnderWay`).
   `ky_event_at` (whole Unix seconds, a JSON number; `EventTime`) says when the reset happened: only what was
   signed in with an ID token issued up to then ends, that second included, and a sign-in under way counts by its token
-  too (`TestLateReset…`). Missing, no such number or more than `syncauth.DefaultWindow` in the future: everything ends.
+  too (`TestLateReset…`). Missing, no such number, before 2020 or more than `syncauth.DefaultWindow` in the future: everything ends.
+  An ID token whose `iat` is missing or as far in the future is refused (`TestSignInNeedsAPlausibleIssueTime`).
   The other events carry it as well and ignore it: a person who has no access has no newer sign-in to keep. Both reset and deletion compare an existing
   account's org_id before writing. Managed directory events apply the same binding check.
 - An inactive `user.created` or `user.updated`, whatever its reason, and a `user.deleted` for a person

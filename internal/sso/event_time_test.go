@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// A time that cannot be right counts as none, so that the event ends everything: one before 1970
+// A time that cannot be right counts as none, so that the event ends everything: one long ago
 // would end nothing, one far ahead would refuse new sign-ins until then.
 func TestEventTime(t *testing.T) {
 	now := time.Now().Unix()
@@ -20,6 +20,8 @@ func TestEventTime(t *testing.T) {
 		{fmt.Sprint(now + 3600), 0},
 		{"1e300", 0},
 		{"0", 0},
+		{"1577836799", 0},
+		{"1577836800", 1577836800},
 		{"-5", 0},
 		{"1700000000.5", 0},
 		{`"1700000000"`, 0},

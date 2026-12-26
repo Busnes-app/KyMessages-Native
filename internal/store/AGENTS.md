@@ -102,7 +102,7 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   ends only sign-ins issued up to then (`sso_issued_at`; one without that time always ends) and what hangs on them:
   bot tokens, phone pairings, call seats, push subscriptions. The credential snapshot stays and the fence is that
   time alone, no generation (`fenceTime`); a fence never weakens a stored one (`keepStricter`,
-  `TestLateResetLeavesNewerSeatAndPairing`). `directory_mfa_resets`
+  `TestLateResetLeavesNewerSeatAndPairing`). The records of sessions that had only run out are strengthened whatever their time: a browser then clears once more than needed. `directory_mfa_resets`
   deduplicates reset revisions per directory restore generation (reset -1 uses the event ID).
   An accepted profile/deletion resend at revision -1 advances that generation atomically;
   global event IDs remain spent across generations. Resets for a person without an account
@@ -165,7 +165,7 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   `agent.owner_inactive`: `ResetDirectoryMFA`, `ApplyDirectoryProfile` and `UpdateProfileRevokingGrants` on a role or status change, `DeleteDirectoryUser`,
   `DeleteUser`, `ApplyInstallerDirectory`, and `CreateSession` when `SSOSession.Role` is another role than the stored one
   (`signInRoleTx`: it then ends the person's other sessions as expired and audits `sso.role_changed`; a sign-in older than one
-  they have is `ErrNotFound` instead). An empty role keeps the stored one there and in `ApplyDirectoryProfile`. A pause (`UserPaused`) ends none. Such a change deletes the sessions too, and `tokenSignIn` refuses an
+  they have, this browser's own included and export-only ones not, is `ErrNotFound` instead; so it runs before `succeedTx`). An empty role keeps the stored one there and in `ApplyDirectoryProfile`. A pause (`UserPaused`) ends none. Such a change deletes the sessions too, and `tokenSignIn` refuses an
   owner whose issuing session (`AgentIssuer.SessionHash`) is gone or expired, so a token still being issued never outlives it: both hold the owner's row through the commit. Callers for a KyIdentity account take `lockSSOIdentity` before the user row, as a logout does; `UpdateProfileRevokingGrants` and `DeleteUser` do not, so never give them one
   (`directory_bots_internal_test.go`).
 - `commitKnown` (`commit.go`) ends the writes a KyIdentity delivery makes (`directoryWrite`, `ResetDirectoryMFA`, `ApplyTenantLifecycle`, `RememberErasedSubject`): an error that does not prove a rollback is `ErrCommitUnknown`, which the webhook answers with 500 (`TestFailedCommitIsARollbackOnlyWhenProven`, `TestDirectoryDeliveryWhoseCommitAnswerIsLost`).

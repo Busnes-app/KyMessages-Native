@@ -230,11 +230,15 @@ type DirectoryUser struct {
 // AdminAppRole is the app role in KyIdentity that makes its holder an administrator.
 const AdminAppRole = "kymessage.admin"
 
-// EventTime reads ky_event_at, in whole Unix seconds: 0 when it is missing, no such number or
-// further in the future than clocks differ, and then the event counts for everything until now.
+// earliestEvent is 2020-01-01: no event is older.
+const earliestEvent = 1577836800
+
+// EventTime reads ky_event_at, in whole Unix seconds: 0 when it is missing, no such number, before
+// earliestEvent or further in the future than clocks differ, and then the event counts for
+// everything until now.
 func EventTime(v any) int64 {
 	at, ok := v.(float64)
-	if !ok || at < 1 || at != math.Trunc(at) || at > float64(time.Now().Add(syncauth.DefaultWindow).Unix()) {
+	if !ok || at < earliestEvent || at != math.Trunc(at) || at > float64(time.Now().Add(syncauth.DefaultWindow).Unix()) {
 		return 0
 	}
 	return int64(at)
