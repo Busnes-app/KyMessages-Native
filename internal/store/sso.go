@@ -72,10 +72,10 @@ func nextSSOGeneration(ctx context.Context, tx *sql.Tx) (int64, error) {
 }
 
 // fenceTime is what a new fence is stored with: a sign-in issued up to issuedBefore is refused, and one
-// begun before now, whatever its time, by the generation. With at it is refused by that time alone.
-func fenceTime(ctx context.Context, tx *sql.Tx, at int64) (issuedBefore, generation int64, err error) {
-	if at > 0 {
-		return at, 0, nil
+// begun before now, whatever its time, by the generation. With until it is refused by that time alone.
+func fenceTime(ctx context.Context, tx *sql.Tx, until int64) (issuedBefore, generation int64, err error) {
+	if until > 0 {
+		return until, 0, nil
 	}
 	generation, err = nextSSOGeneration(ctx, tx)
 	return time.Now().Unix(), generation, err
@@ -87,8 +87,8 @@ func keepStricter(table string) string {
         generation=CASE WHEN ` + table + `.generation>excluded.generation THEN ` + table + `.generation ELSE excluded.generation END`
 }
 
-func recordSSOFence(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string, at int64) error {
-	issuedBefore, generation, err := fenceTime(ctx, tx, at)
+func recordSSOFence(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string, until int64) error {
+	issuedBefore, generation, err := fenceTime(ctx, tx, until)
 	if err != nil {
 		return err
 	}
@@ -131,12 +131,12 @@ func lockMissingPerson(ctx context.Context, st *SQLStore, tx *sql.Tx, user *User
 // fenceMissingPerson leaves the fence a logout leaves for a person without an account: a sign-in
 // under way gets neither an account nor a session. Every sign-in holds the identity's lock for
 // both, so it either comes after the fence, or its account is there by now (ErrSubjectHasAccount).
-// at is DirectoryEvent.At: with one, a sign-in issued later is let in.
-func fenceMissingPerson(ctx context.Context, st *SQLStore, tx *sql.Tx, issuer string, user *User, at int64) error {
+// until is DirectoryEvent.Until: with one, a sign-in issued later is let in.
+func fenceMissingPerson(ctx context.Context, st *SQLStore, tx *sql.Tx, issuer string, user *User, until int64) error {
 	if err := lockMissingPerson(ctx, st, tx, user); err != nil {
 		return err
 	}
-	issuedBefore, generation, err := fenceTime(ctx, tx, at)
+	issuedBefore, generation, err := fenceTime(ctx, tx, until)
 	if err != nil {
 		return err
 	}
@@ -170,15 +170,15 @@ func revokeSSOGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID strin
 }
 
 // resetSSOGrants is revokeSSOGrants for a two-step reset: the person stays and only signs in again,
-// so the sessions end as expired. With at, when the reset happened, what they signed in with later
-// stays; the same second ends.
-func resetSSOGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string, at int64) error {
-	return endSSOGrants(ctx, st, tx, userID, at, endSignInAgain)
+// so the sessions end as expired. With until (DirectoryEvent.Until) what they signed in with later
+// stays; that second ends.
+func resetSSOGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string, until int64) error {
+	return endSSOGrants(ctx, st, tx, userID, until, endSignInAgain)
 }
 
-func endSSOGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string, at int64, end sessionEnd) error {
-	before := at
-	if at == 0 {
+func endSSOGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string, until int64, end sessionEnd) error {
+	before := until
+	if until == 0 {
 		before = allSignIns
 		if _, err := tx.ExecContext(ctx, st.rebind("UPDATE users SET password_hash = ? WHERE id = ?"), "revoked:"+rand.Text(), userID); err != nil {
 			return err
@@ -186,7 +186,7 @@ func endSSOGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string, 
 	} else if _, err := tx.ExecContext(ctx, st.rebind("UPDATE users SET id = id WHERE id = ?"), userID); err != nil { // the fence alone refuses a sign-in under way
 		return err
 	}
-	if err := recordSSOFence(ctx, st, tx, userID, at); err != nil {
+	if err := recordSSOFence(ctx, st, tx, userID, until); err != nil {
 		return err
 	}
 	if err := revokeOwnerAgentsBefore(ctx, st, tx, userID, before); err != nil {

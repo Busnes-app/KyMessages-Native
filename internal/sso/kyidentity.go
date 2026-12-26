@@ -220,7 +220,7 @@ type DirectoryUser struct {
 	// Reason says why Active is false: LogoutOrgNotActive when the app is off for the person's org
 	// or for everyone. Anything else, or none, means the person's own access ended.
 	Reason string `json:"ky_reason"`
-	// EventAt is when the event happened (EventTime).
+	// EventAt is when the event happened (EventCutoff).
 	EventAt any `json:"ky_event_at"`
 	Meta    *struct {
 		Version string `json:"version"`
@@ -233,15 +233,19 @@ const AdminAppRole = "kymessage.admin"
 // earliestEvent is 2020-01-01: no event is older.
 const earliestEvent = 1577836800
 
-// EventTime reads ky_event_at, in whole Unix seconds: 0 when it is missing, no such number, before
-// earliestEvent or further in the future than clocks differ, and then the event counts for
-// everything until now.
-func EventTime(v any) int64 {
+// eventClockMargin is how many seconds KyIdentity's servers may differ: one dates the event, another
+// the ID token.
+const eventClockMargin = 10
+
+// EventCutoff is up to which issue time an event ends sign-ins, in Unix seconds: ky_event_at plus
+// eventClockMargin. It is 0 when ky_event_at is missing, no whole number, before earliestEvent or
+// further in the future than clocks differ, and then the event counts for everything until now.
+func EventCutoff(v any) int64 {
 	at, ok := v.(float64)
 	if !ok || at < earliestEvent || at != math.Trunc(at) || at > float64(time.Now().Add(syncauth.DefaultWindow).Unix()) {
 		return 0
 	}
-	return int64(at)
+	return int64(at) + eventClockMargin
 }
 
 type scimValue struct {
@@ -398,7 +402,7 @@ func (k *KyIdentityClient) applySyncWebhook(ctx context.Context, headers syncaut
 		return event.Type, err
 	}
 	revision, _ := strconv.ParseInt(match[1], 10, 64)
-	ev := store.DirectoryEvent{ID: event.ID, Revision: revision, At: EventTime(user.EventAt)}
+	ev := store.DirectoryEvent{ID: event.ID, Revision: revision, Until: EventCutoff(user.EventAt)}
 
 	unlock, err := k.lockSync(ctx)
 	if err != nil {

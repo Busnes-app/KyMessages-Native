@@ -354,9 +354,10 @@ func (e *botsEnv) deliverAt(t *testing.T, kind string, active bool, revision int
 
 var directoryEnvs = map[string]func(*testing.T) *botsEnv{"webhook": webhookBotsEnv, "hosted webhook": hostedBotsEnv, "installer": installerBotsEnv}
 
-// A two-step reset that arrives late ends what was signed in with until it happened, that second
-// included, and leaves a newer sign-in with its bots, its live connection and its push address alone.
-// Without a usable time it ends everything. What takes a person's access ends everything always.
+// A two-step reset that arrives late ends what was signed in with until 10 seconds after it happened,
+// as far as KyIdentity's clocks may differ, and leaves a newer sign-in with its bots, its live
+// connection and its push address alone. Without a usable time it ends everything. What takes a
+// person's access ends everything always.
 func TestLateResetLeavesNewerSignIns(t *testing.T) {
 	t.Parallel()
 	now := time.Now().Unix()
@@ -370,7 +371,7 @@ func TestLateResetLeavesNewerSignIns(t *testing.T) {
 		for name, c := range map[string]struct {
 			kind                string
 			at                  any
-			older, same, newer_ string
+			older, near, newer_ string
 		}{
 			"with its time":            {"user.mfa_reset", at, expired, expired, kept},
 			"without a time":           {"user.mfa_reset", nil, expired, expired, expired},
@@ -394,7 +395,7 @@ func TestLateResetLeavesNewerSignIns(t *testing.T) {
 					}
 					return tok
 				}
-				older, same, newer := session("older", at-1), session("same", at), session("newer", at+1)
+				older, near, newer := session("older", at-1), session("near", at+9), session("newer", at+11)
 				noTime := session("", 0)
 				_, authKey := newTestPushKeys(t)
 				tenant := e.org
@@ -414,7 +415,7 @@ func TestLateResetLeavesNewerSignIns(t *testing.T) {
 				if code := e.deliverAt(t, c.kind, c.kind == "user.mfa_reset", 2, c.at); code/100 != 2 {
 					t.Fatalf("delivery = %d", code)
 				}
-				for who, w := range map[string][2]string{"older": {older, c.older}, "same second": {same, c.same}, "newer": {newer, c.newer_}, "without an issue time": {noTime, c.older}} {
+				for who, w := range map[string][2]string{"older": {older, c.older}, "9 seconds after": {near, c.near}, "newer": {newer, c.newer_}, "without an issue time": {noTime, c.older}} {
 					if got := requestAnswer(doBearerJSON(t, e.srv, http.MethodGet, "/api/v1/rooms", w[0], nil, nil)); got != w[1] {
 						t.Errorf("%s: %s, want %s", who, got, w[1])
 					}
@@ -452,8 +453,8 @@ func TestLateResetLeavesNewerBotTokens(t *testing.T) {
 			at     any
 			want   int
 		}{
-			"older": {-1, at, http.StatusUnauthorized}, "same second": {0, at, http.StatusUnauthorized},
-			"newer": {1, at, http.StatusOK}, "newer, without a time": {1, nil, http.StatusUnauthorized},
+			"older": {-1, at, http.StatusUnauthorized}, "9 seconds after": {9, at, http.StatusUnauthorized},
+			"newer": {11, at, http.StatusOK}, "newer, without a time": {11, nil, http.StatusUnauthorized},
 		} {
 			t.Run(envName+", "+name, func(t *testing.T) {
 				t.Parallel()
@@ -475,7 +476,8 @@ func TestLateResetLeavesNewerBotTokens(t *testing.T) {
 }
 
 // A sign-in under way while the reset arrives counts by its own time too, whether the person has an
-// account yet or not. A reset never weakens the one recorded before it.
+// account yet or not. A reset never weakens the one recorded before it. Whoever is refused only signs in
+// again, and hears nothing that makes an app erase its data.
 func TestLateResetJudgesASignInUnderWayByItsTime(t *testing.T) {
 	t.Parallel()
 	for _, multi := range []bool{false, true} {
@@ -486,10 +488,10 @@ func TestLateResetJudgesASignInUnderWayByItsTime(t *testing.T) {
 				ok     bool
 			}{
 				"older token":                   {offset: 1},
-				"same second":                   {offset: 0},
-				"newer token":                   {offset: -1, ok: true},
-				"newer, after one without time": {offset: -1, first: false},
-				"newer, after a later one":      {offset: -1, first: int64(1)},
+				"9 seconds after the reset":     {offset: -9},
+				"newer token":                   {offset: -11, ok: true},
+				"newer, after one without time": {offset: -11, first: false},
+				"newer, after a later one":      {offset: -11, first: int64(1)},
 			} {
 				t.Run(fmt.Sprintf("multi=%t, account=%t, %s", multi, account, name), func(t *testing.T) {
 					t.Parallel()
@@ -513,6 +515,16 @@ func TestLateResetJudgesASignInUnderWayByItsTime(t *testing.T) {
 					})
 					if p.signedIn(t, w) != c.ok {
 						t.Fatalf("the sign-in = %d %s, want it to work: %t", w.Code, w.Body, c.ok)
+					}
+					if c.ok {
+						return
+					}
+					if w.Code != http.StatusUnauthorized || strings.Contains(w.Body.String(), "session_revoked") {
+						t.Errorf("the refused sign-in = %d %s", w.Code, w.Body)
+					}
+					p.claims["iat"] = p.claims["iat"].(int64) + 12
+					if again := p.idp.signIn(p.first, p.claims); !p.signedIn(t, again) {
+						t.Errorf("the next sign-in = %d %s", again.Code, again.Body)
 					}
 				})
 			}

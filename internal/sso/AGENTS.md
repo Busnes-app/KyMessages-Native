@@ -38,8 +38,9 @@ Owns the application adapters around KyIdentity OAuth/OIDC login and the HMAC-SH
   generations permit newly reused revisions while keeping old event IDs spent. A reset for a
   person without an account (never held, or deleted) is acknowledged, so that it holds nothing up in KyIdentity; sign-ins that
   began before it end without an account or session (`TestResetBeforeTheFirstSignInEndsOneUnderWay`).
-  `ky_event_at` (whole Unix seconds, a JSON number; `EventTime`) says when the reset happened: only what was
-  signed in with an ID token issued up to then ends, that second included, and a sign-in under way counts by its token
+  `ky_event_at` (whole Unix seconds, a JSON number) says when the reset happened: only what was
+  signed in with an ID token issued up to `EventCutoff` ends, 10 seconds later (`eventClockMargin`: KyIdentity's servers
+  date both by their own clocks; added there and nowhere else), and a sign-in under way counts by its token
   too (`TestLateReset…`). Missing, no such number, before 2020 or more than `syncauth.DefaultWindow` in the future: everything ends.
   An ID token whose `iat` is missing or as far in the future is refused (`TestSignInNeedsAPlausibleIssueTime`).
   The other events carry it as well and ignore it: a person who has no access has no newer sign-in to keep. Both reset and deletion compare an existing

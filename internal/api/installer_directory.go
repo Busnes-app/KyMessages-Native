@@ -111,7 +111,7 @@ func (s *Server) handleInstallerDirectory(w http.ResponseWriter, r *http.Request
 	}
 	sum := sha256.Sum256(append([]byte(event.Type+"\x00"), raw...))
 	digest := hex.EncodeToString(sum[:])
-	userID, again, err := s.store.ApplyInstallerDirectory(r.Context(), s.config.SSO.KyIdentityIssuer, subject, event.Type, revision, digest, active, paused, admin, orgID, sso.EventTime(attrs["ky_event_at"]))
+	userID, again, err := s.store.ApplyInstallerDirectory(r.Context(), s.config.SSO.KyIdentityIssuer, subject, event.Type, revision, digest, active, paused, admin, orgID, sso.EventCutoff(attrs["ky_event_at"]))
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrDirectoryRefused):
