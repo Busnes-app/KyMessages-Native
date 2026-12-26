@@ -261,6 +261,36 @@ describe('a device another one took off the list', () => {
 });
 
 describe('a device nobody else took off the list', () => {
+  it('knows its own removal again where the answer to it was lost', async () => {
+    const { server, phone, laptop, api, listed } = await people();
+    const { putDeviceList } = api;
+    api.putDeviceList = async (...a) => {
+      await putDeviceList(...a);
+      throw new Transient('no answer');
+    };
+    await expect(laptop.delistDevices([laptop.deviceId])).rejects.toBeInstanceOf(Transient);
+    expect(listed()).toEqual([phone.deviceId]);
+    const again = await newDevice(server, laptop);
+    expect(await again.identityStatus()).toMatchObject({ state: 'verified' });
+    // Known for good, also under later lists.
+    await phone.delistDevices(['NOT_LISTED_0001']);
+    expect(await again.identityStatus()).toMatchObject({ state: 'verified' });
+    expect(listed()).toEqual([phone, again].map((e) => e.deviceId).sort());
+  });
+
+  it.each(['at once', 'under a new ID'])('is to be verified where another device took it off after its own try failed, seen %s', async (seen) => {
+    const { server, phone, laptop, api, listed } = await people();
+    api.putDeviceList = async () => { throw new Transient('no answer'); };
+    await expect(laptop.delistDevices([laptop.deviceId])).rejects.toBeInstanceOf(Transient);
+    const { epoch } = server.reservations.get('u_bob')!;
+    await phone.delistDevices([laptop.deviceId]); // an equal list, under the same number
+    expect(server.masters.get('u_bob')!.device_list!.epoch).toBe(epoch + 1);
+    if (seen === 'at once') expect(await laptop.identityStatus()).toMatchObject(OFF);
+    const again = await newDevice(server, laptop);
+    expect(await again.identityStatus()).toMatchObject(OFF);
+    expect(listed()).toEqual([phone.deviceId]);
+  });
+
   it('lists its new ID after a sign-out that did not finish, and takes its old one off', async () => {
     const { server, phone, laptop, listed } = await people();
     await laptop.delistDevices([laptop.deviceId]);

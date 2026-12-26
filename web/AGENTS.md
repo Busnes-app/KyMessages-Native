@@ -89,8 +89,9 @@ Owns user interface components, service worker caching, PWA installation manifes
   about removals, so `delist` notes them itself.
   A device whose own ID, or an ID it had before (`identity:former`, written by `resetDevice` and kept until the
   new one is listed), is in the mark of its own identity stands as taken off (`identity:taken-off`,
-  `refuseTakenOff`, `TakenOff`), unless it took that ID off itself (`identity:self-removed`,
-  `identity:retiring`); a forked or older list never says so. While it stands, `local()` answers no identity: the
+  `refuseTakenOff`, `TakenOff`), unless it took that ID off itself (`identity:self-removed`: noted
+  with the signature of its list, its own only once the server took or shows that very list; a sign-out still
+  finishes its own edit); a forked or older list never says so. While it stands, `local()` answers no identity: the
   device signs, lists, pins, uploads and puts back nothing, its seeds and `bq:` stay stored, its history stays
   readable, and `status()` says `removed` (an ID for that removal). Only an explicit verification ends it, for a
   new device ID (`engineToVerify` in `chat/e2ee.ts` replaces the old one first): `adopt` stores the seeds and

@@ -111,7 +111,8 @@ describe('hosted gate: the keyring key opens Chat with no prompt (§7 item 1)', 
     // The same where the key is not open either.
     kr.set({ kind: 'locked', code: 'no_key' });
     const second = render(<Gate />);
-    expect((await screen.findByTestId('keyring-locked')).textContent).toContain('took this browser off');
+    // Its status is read after the lock shows.
+    await waitFor(() => expect(screen.getByTestId('keyring-locked').textContent).toContain('took this browser off'));
     fireEvent.click(screen.getByRole('button', { name: /^Unlock with/ }));
     expect(kr.restartKeyringSignIn).toHaveBeenLastCalledWith('removal-2');
     second.unmount();

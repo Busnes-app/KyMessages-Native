@@ -278,8 +278,15 @@ interface TakenOffRecord { id: string; device: string; by?: string }
 /** The IDs this browser's device had before (CryptoEngine.resetDevice), until its present one is listed:
  * a new ID never stands in for one that was taken off. */
 export const FORMER = 'identity:former';
-/** The IDs this browser took off the list itself (a sign-out, an abandoned device): no removal by another. */
+/** The devices this browser took off the list itself (a sign-out, an abandoned device): no removal by another.
+ * list: the signature of the list that does it, until that very list was taken or seen. No two are the
+ * same, and another device may publish an equal list where this one's never arrived. */
 const SELF_REMOVED = 'identity:self-removed';
+interface SelfRemoved { device: string; list?: Hybrid }
+const selfRemoved = (was: SelfRemoved[] | undefined, devices: string[], list?: Hybrid): SelfRemoved[] => {
+  const kept = (was ?? []).filter((r) => !devices.includes(r.device) || (list && !r.list));
+  return [...kept, ...devices.filter((d) => !kept.some((r) => r.device === d)).map((device) => ({ device, ...(list ? { list } : {}) }))].slice(-REMOVED_MAX);
+};
 /** items with more at the end, each once, the newest `most` of them. */
 export const appended = (items: string[] | undefined, more: string[], most = REMOVED_MAX) => [...new Set([...(items ?? []), ...more])].slice(-most);
 const BACKUP_BATCH = 100;
@@ -612,20 +619,24 @@ export class Identity {
 
   /**
    * Throws TakenOff, and notes it, when the newest list l's identity signed was signed without this
-   * device by another of the user's. One transaction, so callers need no lock.
+   * device by another of the user's. leaving: this device is taking itself off right now, and whoever
+   * was first, it finishes that. One transaction, so callers need no lock.
    */
-  private async refuseTakenOff(l: { tenant_id: string; fingerprint: string; version: number }): Promise<void> {
+  private async refuseTakenOff(l: { tenant_id: string; fingerprint: string; version: number }, leaving: boolean): Promise<void> {
     const { deviceId, userId } = this.ctx;
     let off = false;
     let found = false;
-    await this.ctx.store.transact([TAKEN_OFF, FORMER, SELF_REMOVED, RETIRING, 'device', listKey(l.tenant_id, userId, l.fingerprint, l.version)], (got) => {
-      const [record, former, own, retiring, device, mark] = got as [TakenOffRecord | null | undefined, string[] | undefined, string[] | undefined, string | undefined, { device_id: string } | undefined, ListMark | undefined];
+    await this.ctx.store.transact([TAKEN_OFF, FORMER, SELF_REMOVED, 'device', listKey(l.tenant_id, userId, l.fingerprint, l.version)], (got) => {
+      const [record, former, own, device, mark] = got as [TakenOffRecord | null | undefined, string[] | undefined, SelfRemoved[] | undefined, { device_id: string } | undefined, ListMark | undefined];
       off = !!record && record.by !== deviceId;
-      if (off || !mark?.removed || mark.fork || device?.device_id !== deviceId) return [];
-      const gone = [...(retiring === deviceId ? [] : [deviceId]), ...(former ?? [])].find((d) => mark.removed!.includes(d) && !own?.includes(d));
-      if (gone === undefined) return [];
+      const landed = (own ?? []).filter((r) => r.list && r.list === mark?.list?.signature).map((r) => r.device);
+      const mine = landed.length ? selfRemoved(own, landed) : own;
+      const writes: [string, unknown][] = landed.length ? [[SELF_REMOVED, mine]] : [];
+      if (off || !mark?.removed || mark.fork || device?.device_id !== deviceId) return writes;
+      const gone = [...(leaving ? [] : [deviceId]), ...(former ?? [])].find((d) => mark.removed!.includes(d) && !mine?.some((r) => r.device === d && !r.list));
+      if (gone === undefined) return writes;
       off = found = true;
-      return [[TAKEN_OFF, { id: crypto.randomUUID(), device: gone } satisfies TakenOffRecord]];
+      return [...writes, [TAKEN_OFF, { id: crypto.randomUUID(), device: gone } satisfies TakenOffRecord]];
     });
     if (found) this.notify();
     if (off) throw new TakenOff();
@@ -761,10 +772,10 @@ export class Identity {
    * transaction, so a status check and an unlocked sign-out cannot lower it; a list no newer
    * than the mark is checked without a write. TakenOff when the user's own newest list says so.
    */
-  private async observeList(tenantId: string, userId: string, fp: string, version: number, dl: DeviceList | undefined): Promise<'ok' | 'rollback' | 'fork'> {
+  private async observeList(tenantId: string, userId: string, fp: string, version: number, dl: DeviceList | undefined, leaving = false): Promise<'ok' | 'rollback' | 'fork'> {
     const seen = await this.observeMark(listKey(tenantId, userId, fp, version),
       dl && { epoch: dl.epoch, digest: pqc.hash('kymessages.device-list', ...dl.device_ids), list: { device_ids: dl.device_ids, signature: dl.signature } });
-    if (seen === 'ok' && userId === this.ctx.userId) await this.refuseTakenOff({ tenant_id: tenantId, fingerprint: fp, version });
+    if (seen === 'ok' && userId === this.ctx.userId) await this.refuseTakenOff({ tenant_id: tenantId, fingerprint: fp, version }, leaving);
     return seen;
   }
 
@@ -1284,6 +1295,7 @@ export class Identity {
   private async editList(l: LocalIdentity, change: (ids: Set<string>) => void, opts: { guard?: () => Promise<boolean>; removing?: string[]; waitHeld?: boolean } = {}): Promise<void> {
     const seeds = await this.seeds(l);
     const user = this.ctx.userId;
+    const leaving = opts.removing?.includes(this.ctx.deviceId);
     const started = Date.now();
     let wait = 0;
     for (let attempt = 0; attempt < LIST_ATTEMPTS;) {
@@ -1296,7 +1308,7 @@ export class Identity {
       if (cur !== undefined && !this.signedList(l.master_key, l.tenant_id, user, l.version, cur)) {
         throw new Error('The server’s device list is not signed by this identity.');
       }
-      const seen = await this.observeList(l.tenant_id, user, l.fingerprint, l.version, cur);
+      const seen = await this.observeList(l.tenant_id, user, l.fingerprint, l.version, cur, leaving);
       if (seen !== 'ok') throw listVerdict(seen);
       const ids = new Set(cur?.device_ids ?? []);
       const before = [...ids].join('\n');
@@ -1310,9 +1322,8 @@ export class Identity {
       if (cur && next.join('\n') === before && !opts.removing) return;
       // Checked right before reserving, so an enrollment cannot reserve after a sign-out began.
       if (opts.guard && !(await opts.guard())) return;
-      // Noted before it shows on the list, and not for one another device took off first.
-      const mine = opts.removing?.filter((d) => !removed?.includes(d));
-      if (mine?.length) await this.ctx.store.update<string[]>(SELF_REMOVED, (was) => appended(was, mine));
+      // Not those another device took off first.
+      const mine = opts.removing?.filter((d) => !removed?.includes(d)) ?? [];
       const expected = cur?.epoch ?? 0;
       try {
         // The lease is counted from before the request, on the monotonic clock: a grant that
@@ -1329,9 +1340,12 @@ export class Identity {
         signableCount(r.epoch, expected + 1);
         const signature = pqc.signDeviceList(seeds.master, l.tenant_id, user, l.version, r.epoch, next);
         if (performance.now() >= until) throw new Conflict('The reservation lapsed');
+        // Noted before it shows on the list, but this device's own only once the server took it.
+        if (mine.length) await this.ctx.store.update<SelfRemoved[]>(SELF_REMOVED, (was) => selfRemoved(was, mine, signature));
         await this.ctx.server.putDeviceList(l.version, expected, r.epoch, next, signature);
+        if (mine.length) await this.ctx.store.update<SelfRemoved[]>(SELF_REMOVED, (was) => selfRemoved(was, mine));
         // Finalized: only a list the server took is recorded as seen.
-        await this.observeList(l.tenant_id, user, l.fingerprint, l.version, { epoch: r.epoch, device_ids: next, signature });
+        await this.observeList(l.tenant_id, user, l.fingerprint, l.version, { epoch: r.epoch, device_ids: next, signature }, leaving);
         return;
       } catch (e) {
         if (!(e instanceof Conflict)) throw e;
