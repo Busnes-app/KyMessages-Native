@@ -231,7 +231,8 @@ const PUT_BACK_TRIES = 3;
 const RESTORED = 'identity:restored';
 const DAY_MS = 86_400_000;
 /** A restored server numbers the next list at least this far up (internal/store/restore.go), so a
- * list that much newer may lack a device because its addition was lost: that is no removal. */
+ * list that much newer may lack a device because its addition was lost: that is no removal, except
+ * for this browser's own IDs (observeMark). */
 const LIST_JUMP = 1_000;
 const REMOVED_MAX = 200;
 const SIGNED = 'identity:signed';
@@ -773,14 +774,16 @@ export class Identity {
    * than the mark is checked without a write. TakenOff when the user's own newest list says so.
    */
   private async observeList(tenantId: string, userId: string, fp: string, version: number, dl: DeviceList | undefined, leaving = false): Promise<'ok' | 'rollback' | 'fork'> {
+    const own = userId === this.ctx.userId ? [this.ctx.deviceId, ...((await this.ctx.store.get<string[]>(FORMER)) ?? [])] : [];
     const seen = await this.observeMark(listKey(tenantId, userId, fp, version),
-      dl && { epoch: dl.epoch, digest: pqc.hash('kymessages.device-list', ...dl.device_ids), list: { device_ids: dl.device_ids, signature: dl.signature } });
+      dl && { epoch: dl.epoch, digest: pqc.hash('kymessages.device-list', ...dl.device_ids), list: { device_ids: dl.device_ids, signature: dl.signature } }, own);
     if (seen === 'ok' && userId === this.ctx.userId) await this.refuseTakenOff({ tenant_id: tenantId, fingerprint: fp, version }, leaving);
     return seen;
   }
 
-  /** observeList's mark for any signed list: one epoch and digest per key, only rising. */
-  private async observeMark(key: string, dl: Omit<ListMark, 'fork' | 'removed'> | undefined): Promise<'ok' | 'rollback' | 'fork'> {
+  /** observeList's mark for any signed list: one epoch and digest per key, only rising. own: this browser's
+   * device IDs, whose absence counts after a jump too; it rather asks for one verification too many. */
+  private async observeMark(key: string, dl: Omit<ListMark, 'fork' | 'removed'> | undefined, own: string[] = []): Promise<'ok' | 'rollback' | 'fork'> {
     const seen = await this.ctx.store.get<ListMark>(key);
     if (!dl) return seen ? 'rollback' : 'ok';
     const { epoch, digest, list } = dl;
@@ -788,7 +791,7 @@ export class Identity {
       if (cur && epoch <= cur.epoch) return list && !cur.list && cur.epoch === epoch && cur.digest === digest ? { ...cur, list } : cur;
       if (!list) return { epoch, digest };
       const removed = new Set(cur?.removed);
-      if (cur?.list && epoch - cur.epoch < LIST_JUMP) for (const d of cur.list.device_ids) if (!list.device_ids.includes(d)) removed.add(d);
+      for (const d of cur?.list?.device_ids ?? []) if (!list.device_ids.includes(d) && (epoch - cur!.epoch < LIST_JUMP || own.includes(d))) removed.add(d);
       return { epoch, digest, list, removed: [...removed].slice(-REMOVED_MAX) };
     };
     const mark = seen && next(seen) === seen ? seen : (await this.ctx.store.update<ListMark>(key, next))!;

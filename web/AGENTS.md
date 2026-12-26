@@ -86,7 +86,8 @@ Owns user interface components, service worker caching, PWA installation manifes
   `putIdentityBack` put back what the server lost before anything reads it as a rollback, and a colleague's
   kept list counts until it is back. The mark also names devices seen taken off (`removed`): their IDs get no
   keys, and the owner's devices take them off again. A step in the epoch of `LIST_JUMP` or more tells nothing
-  about removals, so `delist` notes them itself.
+  about other devices' removals, so `delist` notes them itself; a browser's own IDs count as taken off after
+  any step, so one whose listing a restore lost is verified once more.
   A device whose own ID, or an ID it had before (`identity:former`, written by `resetDevice` and kept until the
   new one is listed), is in the mark of its own identity stands as taken off (`identity:taken-off`,
   `refuseTakenOff`, `TakenOff`), unless it took that ID off itself (`identity:self-removed`: noted

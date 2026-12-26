@@ -166,6 +166,40 @@ describe('a device another one took off the list', () => {
     expect(listed()).toEqual([phone.deviceId]);
   });
 
+  it.each([1000, 100_000])('stays off after a restore of the server that raised the list number by %i', async (jump) => {
+    const secrets = { master: 'A'.repeat(43), backup: `${'B'.repeat(42)}A` };
+    for (const rowGone of [false, true]) {
+      const server = new FakeKeyServer();
+      const phone = await open(server, 'u_bob', `phone_${rowGone}`);
+      await (await phone.prepareIdentity(false, secrets)).commit();
+      const api = server.as('u_bob');
+      const laptop = await open(server, 'u_bob', LAPTOP, api);
+      await laptop.restoreKeyring(secrets);
+      const { epoch } = server.masters.get('u_bob')!.device_list!;
+      server.restoreFrom(server.backup(), jump);
+      await phone.delistDevices([laptop.deviceId]);
+      const without = structuredClone(server.masters.get('u_bob')!.device_list!);
+      expect(without.device_ids).toEqual([phone.deviceId]);
+      expect(without.epoch).toBeGreaterThanOrEqual(epoch + jump);
+
+      const sign = vi.spyOn(api, 'signDevice');
+      let now = laptop;
+      if (rowGone) {
+        server.devices.get('u_bob')!.delete(laptop.deviceId);
+        now = await newDevice(server, laptop, api);
+      }
+      const off = await now.identityStatus();
+      expect(off).toMatchObject(OFF);
+      await now.resumeWork();
+      await expect(now.restoreKeyring(secrets)).rejects.toBeInstanceOf(TakenOff);
+      expect(await now.identityStatus()).toEqual(off);
+      expect(sign).not.toHaveBeenCalled();
+      expect(server.masters.get('u_bob')!.device_list).toEqual(without);
+      for (const e of opened.splice(0)) e.close();
+      await deleteCryptoStores();
+    }
+  });
+
   it('goes on by itself with a verification that was cut short, for that device only', async () => {
     const { server, phone, laptop, rk, listed } = await people();
     await phone.delistDevices([laptop.deviceId]);
