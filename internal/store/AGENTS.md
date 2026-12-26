@@ -98,7 +98,7 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   A subject logout revokes every grant and push subscription. Issuance holds the same user row through its
   fence check. The shared generation orders in-flight callbacks independently of pod clocks.
 - `ResetDirectoryMFA` spends each unseen reset independently of profile revision ordering,
-  with a new credential snapshot, subject fence and grant/push deletion. With `DirectoryEvent.At` it
+  with a new credential snapshot, subject fence and grant/push deletion. With `DirectoryEvent.Until` it
   ends only sign-ins issued up to then (`sso_issued_at`; one without that time always ends) and what hangs on them:
   bot tokens, phone pairings, call seats, push subscriptions. The credential snapshot stays and the fence is that
   time alone, no generation (`fenceTime`); a fence never weakens a stored one (`keepStricter`,

@@ -692,7 +692,7 @@ func (u *userStore) applyDirectoryProfile(ctx context.Context, user *User, ev Di
 
 // ResetDirectoryMFA deduplicates resets independently of profile ordering. An unseen reset
 // still revokes grants after a newer profile delivery, without rewriting that profile. For a person
-// without an account it only leaves a fence (fenceMissingPerson). With ev.At it takes only what was
+// without an account it only leaves a fence (fenceMissingPerson). With ev.Until it takes only what was
 // signed in up to then.
 func (u *userStore) ResetDirectoryMFA(ctx context.Context, user *User, issuer string, ev DirectoryEvent) (bool, error) {
 	tx, err := u.store.db.BeginTx(ctx, nil)
@@ -723,7 +723,7 @@ func (u *userStore) ResetDirectoryMFA(ctx context.Context, user *User, issuer st
 		return false, err
 	}
 	if fresh && user.ID == "" {
-		if err := fenceMissingPerson(ctx, u.store, tx, issuer, user, ev.At); err != nil {
+		if err := fenceMissingPerson(ctx, u.store, tx, issuer, user, ev.Until); err != nil {
 			return false, err
 		}
 	}
@@ -734,7 +734,7 @@ func (u *userStore) ResetDirectoryMFA(ctx context.Context, user *User, issuer st
 		return false, err
 	}
 	// As expired: the person stays and only signs in again.
-	if err := resetSSOGrants(ctx, u.store, tx, user.ID, ev.At); err != nil {
+	if err := resetSSOGrants(ctx, u.store, tx, user.ID, ev.Until); err != nil {
 		return false, err
 	}
 	return true, commitKnown(ctx, tx)

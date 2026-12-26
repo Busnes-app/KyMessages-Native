@@ -29,7 +29,7 @@ func TestLateResetLeavesNewerSeatAndPairing(t *testing.T) {
 
 			user, err := f.s.Users().GetUserByID(f.ctx, "usr_a")
 			f.must(err)
-			_, err = f.s.Users().ResetDirectoryMFA(f.ctx, user, sso.Issuer, DirectoryEvent{ID: "reset", Revision: 2, At: c.at})
+			_, err = f.s.Users().ResetDirectoryMFA(f.ctx, user, sso.Issuer, DirectoryEvent{ID: "reset", Revision: 2, Until: c.at})
 			f.must(err)
 			for _, table := range []string{"sessions", "call_seats", "device_pairings"} {
 				if n := f.count(`SELECT COUNT(*) FROM ` + table + ` WHERE user_id = 'usr_a'`); n != c.left {
@@ -54,7 +54,7 @@ func TestLateResetJudgesASignInThatReadTheAccountBefore(t *testing.T) {
 			f.exec(`UPDATE users SET password_hash = 'before' WHERE id = 'usr_a'`)
 			user, err := f.s.Users().GetUserByID(f.ctx, "usr_a")
 			f.must(err)
-			_, err = f.s.Users().ResetDirectoryMFA(f.ctx, user, "https://id.example", DirectoryEvent{ID: "reset", Revision: 2, At: c.at})
+			_, err = f.s.Users().ResetDirectoryMFA(f.ctx, user, "https://id.example", DirectoryEvent{ID: "reset", Revision: 2, Until: c.at})
 			f.must(err)
 			now := time.Now().UTC()
 			err = f.s.Sessions().CreateSession(f.ctx, &Session{TokenHash: "signed-in", UserID: "usr_a", CreatedAt: now, ExpiresAt: now.Add(time.Hour),

@@ -143,7 +143,7 @@ archived under `docs/superpowers/`.
 - Signed `user.mfa_reset` ends sessions, MFA challenges, device pairings and push
   subscriptions even when role/status are unchanged or a newer profile event arrived first. The
   sessions end as expired: the apps keep their data and ask for a new sign-in. A reset that says when
-  it happened (`ky_event_at`) leaves newer sign-ins alone. A changed role (directory, SCIM or hosted
+  it happened (`ky_event_at`) leaves sign-ins from more than 10 seconds later alone. A changed role (directory, SCIM or hosted
   sign-in) ends them the same way.
 - A browser deletes its encryption keys, unsent messages and search index when something ended its
   session: a sign-out, "Revoke sessions", a new password, two-step sign-in or another role; at the
