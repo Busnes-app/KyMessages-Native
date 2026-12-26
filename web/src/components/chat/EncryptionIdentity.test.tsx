@@ -116,6 +116,15 @@ describe('identity screens', () => {
     await waitFor(() => expect(restore).toHaveBeenCalledWith('my key'));
   });
 
+  it('says that another device took this browser off the list, and how to go on', async () => {
+    fake.setFakeIdentity({ state: 'unverified', fingerprint: 'ab'.repeat(32), quarantined: true, removed: 'removal-1' });
+    render(<Gate />);
+    const said = (await screen.findByRole('status')).textContent;
+    expect(said).toContain('took this browser off your list of verified devices. Verify it again');
+    expect(said).not.toContain('no longer lists');
+    expect(screen.getByRole('button', { name: 'Verify this device' })).toBeTruthy();
+  });
+
   it('shows the comparison code and sends keys only when the user says the codes match', async () => {
     const approve = vi.fn(async () => undefined);
     const poll = vi.fn().mockResolvedValueOnce(undefined).mockResolvedValue({ code: '424242', device: 'NEWDEVICE' });

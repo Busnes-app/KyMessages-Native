@@ -758,8 +758,20 @@ export async function putBackIdentity(): Promise<void> {
   done();
 }
 
+/** The device to verify now. One that another of the user's devices took off the list first gets a new
+ * ID, stored before anything is signed: the old one never comes back, and its server row goes. */
+async function engineToVerify(lifts: (removal: string) => boolean = () => true): Promise<{ e: CryptoEngine; done: () => void }> {
+  const now = await identityEngine();
+  const removal = await now.e.removal();
+  if (!removal?.newDevice || !lifts(removal.id)) return now;
+  const { deviceId, userId } = now.e;
+  saveAbandoned({ user_id: userId, device_id: deviceId, delisted: true });
+  await replaceDevice(deviceId);
+  return identityEngine();
+}
+
 export async function restoreIdentity(recoveryKey: string): Promise<number> {
-  const { e, done } = await identityEngine();
+  const { e, done } = await engineToVerify();
   const n = await e.restoreIdentity(recoveryKey);
   done();
   return n;
@@ -770,10 +782,11 @@ export async function createKeyringIdentity(secrets: KeyringWrapSecrets): Promis
   await (await prepareIdentity(false, secrets)).commit();
 }
 
-/** Hosted: verifies this device with the keyring's derived secrets. */
-export async function restoreKeyringIdentity(secrets: KeyringWrapSecrets): Promise<number> {
-  const { e, done } = await identityEngine();
-  const n = await e.restoreKeyring(secrets);
+/** Hosted: verifies this device with the keyring's derived secrets. confirmed: the removal
+ * (IdentityStatus removed) the user signed in again for. */
+export async function restoreKeyringIdentity(secrets: KeyringWrapSecrets, confirmed?: string): Promise<number> {
+  const { e, done } = await engineToVerify((id) => id === confirmed);
+  const n = await e.restoreKeyring(secrets, confirmed);
   done();
   return n;
 }
@@ -798,7 +811,7 @@ export async function ownDeviceVerified(deviceId: string, signal?: AbortSignal):
 }
 
 export async function joinVerification(text: string): Promise<PairingJoin> {
-  const { e, done } = await identityEngine();
+  const { e, done } = await engineToVerify();
   const j = await e.joinVerification(text);
   return { ...j, finish: async (signal) => { const n = await j.finish(signal); done(); return n; } };
 }

@@ -1,7 +1,7 @@
 import 'fake-indexeddb/auto';
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi, type MockInstance } from 'vitest';
-import { abandonDevice, acceptIdentity, changedMembers, checkRoomIdentities, closeDevice, encryptionReadyFor, encryptionRetry, identityStatus, KEY_SILENCE_MS, listUnsent, onIdentityChanged, StaleStatus, ownBots, ownDeviceVerified, prepareIdentity, restoreIdentity, forgetCryptoStore, keyGeneration, keysArrivedFor, NOT_YET, onRoomKeys, openMessage, receiveRoomKeys, replaceDevice, RETIRE_MS, retireDevice, retryable, retryEncryptionNow, saveUnsent, sealRoomMessage, startE2EE, UNAVAILABLE, SignedOut } from './e2ee';
+import { abandonDevice, acceptIdentity, changedMembers, checkRoomIdentities, closeDevice, encryptionReadyFor, encryptionRetry, identityStatus, KEY_SILENCE_MS, listUnsent, onIdentityChanged, StaleStatus, ownBots, ownDeviceVerified, prepareIdentity, joinVerification, restoreIdentity, restoreKeyringIdentity, forgetCryptoStore, keyGeneration, keysArrivedFor, NOT_YET, onRoomKeys, openMessage, receiveRoomKeys, replaceDevice, RETIRE_MS, retireDevice, retryable, retryEncryptionNow, saveUnsent, sealRoomMessage, startE2EE, UNAVAILABLE, SignedOut } from './e2ee';
 import { onReauthRequired } from '../api';
 import { CryptoEngine, EARLY, NotVerified, type Opened, type RoomInner, type SealedMessage } from '../crypto/engine';
 import { FakeKeyServer, TENANT } from '../crypto/fakeKeyServer';
@@ -1338,6 +1338,71 @@ describe('Round 6: status checks share one run', () => {
     const all = await Promise.all(Array.from({ length: 5 }, () => identityStatus()));
     expect(all.every((s) => s.state === 'verified')).toBe(true);
     expect(masters).toBeLessThanOrEqual(2 * one);
+  });
+});
+
+describe('verifying a browser that another device took off the list', () => {
+  const secrets = { master: 'A'.repeat(43), backup: 'B'.repeat(42) + 'A' };
+
+  /** u_alice's browser here, with its other device, which has just taken it off the list. */
+  async function takenOff(keyring?: typeof secrets) {
+    const server = new FakeKeyServer();
+    const deleted: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(httpFake(server, 'u_alice', { fn: (method, path) => {
+      if (method === 'DELETE' && path.startsWith('/api/v1/keys/devices/')) deleted.push(decodeURIComponent(path.slice('/api/v1/keys/devices/'.length)));
+      return undefined;
+    } })));
+    const first = await startE2EE('u_alice');
+    const p = await prepareIdentity(false, keyring);
+    await p.commit();
+    const phone = await CryptoEngine.open('u_alice', server.as('u_alice'), await openCryptoStore('alice_phone'));
+    await (keyring ? phone.restoreKeyring(keyring) : phone.restoreIdentity(p.recoveryKey));
+    await phone.delistDevices([first.deviceId]);
+    const st = await identityStatus();
+    expect(st).toMatchObject({ state: 'unverified', removed: expect.any(String) });
+    const { removed } = st as { removed: string };
+    const listed = () => server.masters.get('u_alice')!.device_list!.device_ids;
+    expect(listed()).toEqual([phone.deviceId]);
+    return { server, deleted, first: first.deviceId, phone, recoveryKey: p.recoveryKey, removed, listed };
+  }
+
+  it('gives it a new device ID, and deletes the old one', async () => {
+    const t = await takenOff();
+    await restoreIdentity(t.recoveryKey);
+    const { deviceId } = await startE2EE('u_alice');
+    expect(deviceId).not.toBe(t.first);
+    expect(await identityStatus()).toMatchObject({ state: 'verified' });
+    expect(t.listed()).toEqual([deviceId, t.phone.deviceId].sort());
+    expect(await t.phone.ownDeviceVerified(deviceId)).toBe(true);
+    await vi.waitFor(() => expect(t.deleted).toEqual([t.first]));
+    await vi.waitFor(() => expect(pendingRetirements()).toEqual([]));
+    t.phone.close();
+  });
+
+  it('pairs the new device ID, not the one taken off', async () => {
+    const t = await takenOff();
+    const offer = await t.phone.offerVerification();
+    const join = await joinVerification(offer.text);
+    const { deviceId } = await startE2EE('u_alice');
+    expect(deviceId).not.toBe(t.first);
+    expect(await offer.poll()).toMatchObject({ code: join.code, device: deviceId });
+    await offer.approve();
+    await join.finish();
+    expect(await identityStatus()).toMatchObject({ state: 'verified' });
+    expect(t.listed()).toEqual([deviceId, t.phone.deviceId].sort());
+    t.phone.close();
+  });
+
+  it('hosted: takes the sign-in started for that removal, and no other', async () => {
+    const t = await takenOff(secrets);
+    for (const other of [undefined, 'another']) await expect(restoreKeyringIdentity(secrets, other)).rejects.toThrow(/took this one off/);
+    expect((await startE2EE('u_alice')).deviceId).toBe(t.first);
+    expect(t.listed()).toEqual([t.phone.deviceId]);
+    await restoreKeyringIdentity(secrets, t.removed);
+    const { deviceId } = await startE2EE('u_alice');
+    expect(await identityStatus()).toMatchObject({ state: 'verified' });
+    expect(t.listed()).toEqual([deviceId, t.phone.deviceId].sort());
+    t.phone.close();
   });
 });
 

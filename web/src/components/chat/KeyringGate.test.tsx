@@ -11,6 +11,7 @@ vi.mock('qrcode', () => ({ default: { toDataURL: async () => 'data:image/png;bas
 const kr = vi.hoisted(() => {
   let status: { kind: string; code?: string } = { kind: 'ready' };
   let restarts = 0;
+  let confirmed: string | undefined;
   const listeners = new Set<() => void>();
   return {
     set(s: { kind: string; code?: string }) { status = s; for (const fn of listeners) fn(); },
@@ -19,6 +20,8 @@ const kr = vi.hoisted(() => {
     keyringActive: () => status.kind === 'ready',
     wrapSecrets: vi.fn(async () => ({ master: 'm', backup: 'b' })),
     restartKeyringSignIn: vi.fn(async () => undefined),
+    confirm(removal?: string) { confirmed = removal; },
+    confirmedRemoval: () => confirmed,
     resetRestarts() { restarts = 0; },
     takeRestart: () => restarts++ === 0,
   };
@@ -33,6 +36,7 @@ function Gate() {
 beforeEach(() => {
   kr.set({ kind: 'ready' });
   kr.resetRestarts();
+  kr.confirm();
   kr.restartKeyringSignIn.mockClear();
   kr.wrapSecrets.mockClear();
 });
@@ -84,10 +88,38 @@ describe('hosted gate: the keyring key opens Chat with no prompt (§7 item 1)', 
     const restore = vi.spyOn(fake, 'restoreKeyringIdentity');
     const legacy = vi.spyOn(fake, 'restoreIdentity');
     const { container } = render(<Gate />);
-    await waitFor(() => expect(restore).toHaveBeenCalledWith({ master: 'm', backup: 'b' }));
+    await waitFor(() => expect(restore).toHaveBeenCalledWith({ master: 'm', backup: 'b' }, undefined));
     await waitFor(() => expect(container.textContent).toBe(''));
     expect(screen.queryByText(ASK)).toBeNull();
     expect(legacy).not.toHaveBeenCalled();
+  });
+
+  it('verifies a browser taken off the list only with a sign-in its user starts for that', async () => {
+    const gate = { state: 'unverified', fingerprint: 'ab'.repeat(32), quarantined: true, removed: 'removal-2' } as const;
+    fake.setFakeIdentity(gate);
+    kr.confirm('removal-1'); // an earlier one
+    const restore = vi.spyOn(fake, 'restoreKeyringIdentity');
+    const { unmount } = render(<Gate />);
+    expect((await screen.findByTestId('keyring-locked')).textContent).toContain('took this browser off');
+    await act(async () => undefined);
+    expect(kr.restartKeyringSignIn).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: /^Unlock with/ }));
+    expect(kr.restartKeyringSignIn).toHaveBeenCalledWith('removal-2');
+    expect(restore).not.toHaveBeenCalled();
+    unmount();
+
+    // The same where the key is not open either.
+    kr.set({ kind: 'locked', code: 'no_key' });
+    const second = render(<Gate />);
+    expect((await screen.findByTestId('keyring-locked')).textContent).toContain('took this browser off');
+    fireEvent.click(screen.getByRole('button', { name: /^Unlock with/ }));
+    expect(kr.restartKeyringSignIn).toHaveBeenLastCalledWith('removal-2');
+    second.unmount();
+
+    kr.set({ kind: 'ready' });
+    kr.confirm('removal-2'); // signed in with that button
+    render(<Gate />);
+    await waitFor(() => expect(restore).toHaveBeenCalledWith({ master: 'm', backup: 'b' }, 'removal-2'));
   });
 
   it('says that the check of the identity failed, and tries again', async () => {

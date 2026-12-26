@@ -7,7 +7,7 @@ import { Account, loadCryptoSync } from './index';
 import { deleteCryptoStores, openCryptoStore } from './store';
 import { b64, loadPQCFrom, pqc, PQCUnavailable } from '../pqc/index';
 import { LIST_WAIT_MAX_MS, Rollback } from './identity';
-import { isTransient, Transient } from './records';
+import { isTransient, TakenOff, Transient } from './records';
 
 beforeAll(async () => {
   loadCryptoSync(readFileSync('src/crypto/pkg/kycrypto_bg.wasm'));
@@ -504,20 +504,12 @@ describe('Round 1 hardening', () => {
     const seal = vi.spyOn(api, 'pairingSeal');
     const pins = vi.spyOn(api, 'putPins');
 
-    // The window is open and the new device has joined; then this device is taken off.
+    // The window is open and the new device has joined.
     const offer = await alice.offerVerification();
     const tablet = await open(server, 'u_alice', 'alice_tablet');
     const join = await tablet.joinVerification(offer.text);
     expect((await offer.poll())?.code).toBe(join.code);
-    await laptop.delistDevices([alice.deviceId]);
-    await expect(offer.approve()).rejects.toBeInstanceOf(NotVerified);
-    await expect(alice.offerVerification()).rejects.toBeInstanceOf(NotVerified);
-    await expect(alice.markColleagueVerified('u_bob', bob.theirs, true)).rejects.toBeInstanceOf(NotVerified);
-    await expect(alice.acceptIdentity('u_bob', bob.theirs, 'ef'.repeat(32))).rejects.toBeInstanceOf(NotVerified);
-    expect([start.mock.calls.length, seal.mock.calls.length, pins.mock.calls.length]).toEqual([1, 0, 0]);
-
-    // On the list again. A check that cannot be finished sends nothing, and the next try works.
-    await alice.identityStatus();
+    // A check that cannot be finished sends nothing, and the next try works.
     const query = api.query;
     api.query = async () => { throw new Transient('busy'); };
     await expect(offer.approve()).rejects.toThrow(/could not be checked just now.*Try again/);
@@ -526,8 +518,19 @@ describe('Round 1 hardening', () => {
     await offer.approve();
     await join.finish();
     expect(await tablet.identityStatus()).toMatchObject({ state: 'verified' });
-    await alice.markColleagueVerified('u_bob', bob.theirs, true);
-    expect(await alice.colleagueIdentity('u_bob')).toMatchObject({ verified: true });
+
+    // Another window is open and a new device has joined; then this device is taken off.
+    const second = await alice.offerVerification();
+    const phone = await open(server, 'u_alice', 'alice_phone');
+    const joined = await phone.joinVerification(second.text);
+    expect((await second.poll())?.code).toBe(joined.code);
+    const before = pins.mock.calls.length;
+    await laptop.delistDevices([alice.deviceId]);
+    await expect(second.approve()).rejects.toBeInstanceOf(NotVerified);
+    await expect(alice.offerVerification()).rejects.toBeInstanceOf(NotVerified);
+    await expect(alice.markColleagueVerified('u_bob', bob.theirs, true)).rejects.toBeInstanceOf(NotVerified);
+    await expect(alice.acceptIdentity('u_bob', bob.theirs, 'ef'.repeat(32))).rejects.toBeInstanceOf(NotVerified);
+    expect([start.mock.calls.length, seal.mock.calls.length, pins.mock.calls.length]).toEqual([2, 1, before]);
   });
 
   it('makes no new identity where one was known, unless the user resets it', async () => {
@@ -1399,10 +1402,13 @@ describe('Round 5: accepting needs the shared pin', () => {
 describe('Round 5: device list leases and the lock', () => {
   it('does not hold the lock through another device\'s lease, and lists itself once it lapses', async () => {
     const server = new FakeKeyServer();
-    const [bob, rk] = await firstDevice(server, 'u_bob');
-    const laptop = await open(server, 'u_bob', 'bob_laptop');
-    await laptop.restoreIdentity(rk);
-    await bob.delistDevices([laptop.deviceId]); // taken off by another device, not retiring
+    const [, rk] = await firstDevice(server, 'u_bob');
+    const api = server.as('u_bob');
+    const reserve = api.reserveDeviceList;
+    api.reserveDeviceList = async () => { throw new Transient('busy'); };
+    const laptop = await open(server, 'u_bob', 'bob_laptop', api);
+    await laptop.restoreIdentity(rk); // signed, not listed yet
+    api.reserveDeviceList = reserve;
     const m = server.masters.get('u_bob')!;
     // A full 30 s lease, taken by another of bob's devices and abandoned.
     await server.as('u_bob').reserveDeviceList(m.version, m.device_list!.epoch, 'ab'.repeat(32), pqc.signDeviceListReserve(masterSeed(server, 'u_bob', rk), TENANT, 'u_bob', m.version, m.device_list!.epoch, 'ab'.repeat(32)));
@@ -2136,10 +2142,11 @@ describe('Round 8: confirming enrollment against every authenticated list', () =
       return { epoch: dl.epoch + 1, device_ids: ids, signature: sign(dl.epoch + 1, ids) };
     });
     without = c.without;
-    await c.laptop.restoreIdentity(c.rk);
+    await expect(c.laptop.restoreIdentity(c.rk)).rejects.toBeInstanceOf(TakenOff);
     expect(c.adopted).not.toHaveBeenCalled();
-    // The server's list (older, naming the laptop) is a rollback now.
-    await expect(c.laptop.resumeWork()).rejects.toThrow(/older device list/);
+    // The server's list (older, naming the laptop) changes nothing about that.
+    await c.laptop.resumeWork();
+    expect(await c.laptop.identityStatus()).toMatchObject({ state: 'unverified', removed: expect.any(String) });
     expect(c.adopted).not.toHaveBeenCalled();
     expect(await enrolling()).toMatchObject({ version: 1 });
   });

@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { handoffTranscript, openKeyringStore, type HandoffBinding } from '../ky-ui/keyring';
 import { loadPQCFrom } from '../pqc/index';
-import { closeKeyring, forgetKey, takeRestart, initKeyring, keyringActive, keyringStatus, startKeyringSignIn, wrapSecrets, encryptionOff, captureHandoffFragment, type KeyringSettings } from './keyring';
+import { closeKeyring, confirmedRemoval, forgetKey, takeRestart, initKeyring, keyringActive, keyringStatus, startKeyringSignIn, wrapSecrets, encryptionOff, captureHandoffFragment, type KeyringSettings } from './keyring';
 
 // The real artifact: Messages' own WASM (with the shared pqwasm), a real X-Wing seal made the way
 // KyIdentity makes it, ky-ui's keyring module and IndexedDB. Only the network is faked.
@@ -41,14 +41,14 @@ beforeEach(async () => {
 afterEach(() => vi.unstubAllGlobals());
 
 /** What the browser did at sign-in start: the seed it kept, and the keyring_pk it sent. */
-async function startFlow(): Promise<{ keyringPk: string; authorizeUrl: string }> {
+async function startFlow(confirms?: string): Promise<{ keyringPk: string; authorizeUrl: string }> {
   let authorizeUrl = '';
   respond = (_url, init) => {
     const pk = (JSON.parse(String(init?.body)) as { keyring_pk: string }).keyring_pk;
     authorizeUrl = `${settings.issuer}/oauth/authorize?client_id=chat-client&keyring_pk=${pk}`;
     return new Response(JSON.stringify({ authorization_url: authorizeUrl }), { status: 200 });
   };
-  await startKeyringSignIn('/console#room=1', settings, false);
+  await startKeyringSignIn('/console#room=1', settings, false, confirms);
   const keyringPk = new URL(authorizeUrl).searchParams.get('keyring_pk')!;
   return { keyringPk, authorizeUrl };
 }
@@ -90,6 +90,52 @@ describe('first-write restart', () => {
     claims(b);
     await initKeyring(settings, who, 'expected');
     expect(takeRestart()).toBe(true);
+  });
+});
+
+describe('a sign-in started to verify this browser again', () => {
+  const signIn = async (keyringPk: string) => {
+    const b = binding(keyringPk);
+    land(fragmentFor(keyringPk, b));
+    claims(b);
+    await initKeyring(settings, who, 'expected');
+    expect(keyringStatus()).toEqual({ kind: 'ready' });
+  };
+
+  it('confirms the removal it was started for, in the page it came back to only', async () => {
+    await signIn((await startFlow('removal-1')).keyringPk);
+    expect(confirmedRemoval()).toBe('removal-1');
+    await initKeyring(settings, who, 'expected'); // a reload, or another tab: the cached key
+    expect(keyringStatus()).toEqual({ kind: 'ready' });
+    expect(confirmedRemoval()).toBeUndefined();
+  });
+
+  it('confirms nothing with any other sign-in', async () => {
+    await signIn((await startFlow()).keyringPk);
+    expect(confirmedRemoval()).toBeUndefined();
+    // Started for it and given up; a later one was not.
+    await startFlow('removal-1');
+    await signIn((await startFlow()).keyringPk);
+    expect(confirmedRemoval()).toBeUndefined();
+    // Come back from without the key.
+    const { keyringPk } = await startFlow('removal-1');
+    claims(binding(keyringPk));
+    await initKeyring(settings, who, 'expected');
+    expect(keyringStatus().kind).toBe('locked');
+    expect(confirmedRemoval()).toBeUndefined();
+  });
+
+  it('confirms nothing with the key of another sign-in', async () => {
+    const { keyringPk } = await startFlow();
+    sessionStorage.setItem('ky-keyring-confirms', JSON.stringify([`${keyringPk}x`, 'removal-1']));
+    await signIn(keyringPk);
+    expect(confirmedRemoval()).toBeUndefined();
+  });
+
+  it('confirms nothing after a sign-out', async () => {
+    await signIn((await startFlow('removal-1')).keyringPk);
+    closeKeyring();
+    expect(confirmedRemoval()).toBeUndefined();
   });
 });
 

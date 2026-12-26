@@ -223,7 +223,7 @@ export function openMessages(list: ChatMessage[]): Promise<ChatMessage[]> {
 }
 
 // Identity (E3): page tests see a verified device with no identity changes unless they say so.
-type FakeIdentity = { state: 'none'; quarantined: boolean; putBack?: true } | { state: 'unverified'; fingerprint: string; quarantined: boolean; putBack?: true } |
+type FakeIdentity = { state: 'none'; quarantined: boolean; putBack?: true } | { state: 'unverified'; fingerprint: string; quarantined: boolean; putBack?: true; removed?: string } |
   { state: 'verified' | 'unchecked' | 'unlisted' | 'rollback' | 'fork'; fingerprint: string; restoring: boolean; backupFull: boolean };
 let fakeIdentity: FakeIdentity = { state: 'verified', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false };
 let fakeChanges: { user_id: string; fingerprint: string; previous: string }[] = [];
@@ -249,7 +249,7 @@ export const prepareIdentity = async () => ({ recoveryKey: 'ABCD '.repeat(14).tr
 export const restoreIdentity = async () => 0;
 export const putBackIdentity = async () => setFakeIdentity({ state: 'verified', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false });
 export const createKeyringIdentity = async (_secrets?: unknown) => setFakeIdentity({ state: 'verified', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false });
-export const restoreKeyringIdentity = async (_secrets?: unknown) => 0;
+export const restoreKeyringIdentity = async (_secrets?: unknown, _confirmed?: string) => 0;
 export const checkRoomIdentities = () => undefined;
 let fakePending = { pending: false, exhausted: false };
 const pendingListeners = new Set<() => void>();
