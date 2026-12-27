@@ -77,9 +77,8 @@ async function footerProblem(page) {
   if (JSON.stringify(f.links) !== JSON.stringify(links)) return `links ${JSON.stringify(f.links)}`;
   if (!f.atBottom || f.gapBelow > 24) return `not at the bottom (gap ${f.gapBelow})`;
   if (!f.shellOk) return 'footer is not the last child of the main column';
-  // Krotri's pages that handle keys say the code is not verified; the Ky build says nothing.
-  const notice = build.legal ? `Code not verified: you're trusting ${build.suite}'s server for this page.` : null;
-  if (f.notice !== notice) return `notice ${JSON.stringify(f.notice)}`;
+  // No box under the footer in either build.
+  if (f.notice !== null) return `notice ${JSON.stringify(f.notice)}`;
   if (f.serverField) return 'a server address field shows';
   return null;
 }
