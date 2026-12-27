@@ -4,7 +4,10 @@
   "strings": {
     "operatorLine": "Built on Ky Technologies.",
     "technologyLine": "Built on Ky Technologies.",
-    "encryptedMailSubject": "[Encrypted] Email Sent by KyPost"
+    "encryptedMailSubject": "[Encrypted] Email Sent by KyPost",
+    "browserTrustLine": "In a browser, you trust this server to send you the right code each time you open the app.",
+    "phoneAppsLine": "The phone apps are signed and don't load their code from the server.",
+    "phoneSignInLine": ""
   },
   "products": {
     "kypost": {

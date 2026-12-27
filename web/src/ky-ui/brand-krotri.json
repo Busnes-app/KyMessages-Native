@@ -13,7 +13,10 @@
   "strings": {
     "operatorLine": "Krotri, built on Ky Technologies.",
     "technologyLine": "Built on Ky Technologies.",
-    "encryptedMailSubject": "[Encrypted] Email sent by Krotri Mail"
+    "encryptedMailSubject": "[Encrypted] Email sent by Krotri Mail",
+    "browserTrustLine": "In a browser, you trust Krotri's server to send you the right code each time you open the app.",
+    "phoneAppsLine": "The phone apps are signed and don't load their own code from the server.",
+    "phoneSignInLine": "Signing in to them opens a Krotri Account page in the browser, and you trust that page the same way."
   },
   "products": {
     "kypost": { "name": "Krotri Mail", "short": "Mail", "launcherLabel": "Mail", "legacy": ["KyPost"] },

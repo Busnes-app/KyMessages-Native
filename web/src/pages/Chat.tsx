@@ -119,7 +119,7 @@ import { HybridCallController, type HybridCallSnapshot } from '../rtc/hybridCall
 import { framesSupported, UNSUPPORTED_BROWSER } from '../rtc/callE2EE';
 import { workspaceTitle } from '../brand';
 import { AppRail, type SuiteApp } from '../components/AppRail';
-import { LegalFooter, UnverifiedNotice } from '../components/LegalFooter';
+import { LegalFooter } from '../components/LegalFooter';
 import { LicenseFooter } from '../components/LicenseFooter';
 
 export interface ActiveCallSummary {
@@ -3316,7 +3316,6 @@ export const Chat: React.FC<ChatProps> = ({
                 <span>Enter to send · Shift+Enter for new line</span>
                 {draft.length > 1000 && <span>{draft.length.toLocaleString()} / 16,384</span>}
               </div>
-              <UnverifiedNotice className="chat-composer-hint" />
             </div>
           </>
         ) : (

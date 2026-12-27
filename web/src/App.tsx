@@ -34,7 +34,7 @@ import { DialogLayer } from './components/chat/dialogLayer';
 import { AppRail, loadSuiteApps, type SuiteApp } from './components/AppRail';
 import { LegalFooter } from './components/LegalFooter';
 import { LicenseFooter } from './components/LicenseFooter';
-import { names, profile } from './brand';
+import { names, profile, TRUST_TEXT } from './brand';
 import { isOrgNotActive, orgRetryMs, type Unavailable } from './orgActive';
 
 /** While the server cannot check the session: not signed out, so nothing is cleared. */
@@ -595,6 +595,7 @@ export const App: React.FC = () => {
                       <div style={{ borderTop: '1px solid var(--line)', paddingTop: '14px', fontSize: '13px', color: 'var(--ink)' }}>
                         Signed in as <strong style={{ color: 'var(--ink-strong)' }}>{user.display_name || user.username}</strong> (@{user.username})
                       </div>
+                      <p style={{ borderTop: '1px solid var(--line)', paddingTop: '14px', fontSize: '13px', color: 'var(--ink)' }}>{TRUST_TEXT}</p>
                     </div>
                     <div style={{ marginTop: '20px' }}><ExportPanel user={user} appName={appName} onAnotherAccount={startOver} /></div>
                   </div>
