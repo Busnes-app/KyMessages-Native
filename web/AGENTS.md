@@ -142,7 +142,7 @@ Owns user interface components, service worker caching, PWA installation manifes
   store with an identity, or messages are unsent (`unsentKeys` in the store, `leaveGuard`'s
   `heldInTabs` for those not kept: a shared Web Lock each, or without Web Locks a `localStorage` entry of random IDs and a time, void after 3 minutes unless renewed), `App.tsx` asks (`SignOutAnyway`) before anything is retired or deleted.
   A store that cannot be read in time counts as keys left (`unread`). Chat sends nothing new from the
-  click on (`signingOut`), the other tabs from the retirement on (`holdSends`, one entry per tab that signs out, at most a minute).
+  click on (`signingOut`), the other tabs from the retirement on (`holdSends`, one entry per tab that signs out, said again until its sign-out ends, except while the person is asked; it runs out 2 minutes after the last time).
   Between delisting and deleting the device `retireDevice` sends once more what came in since
   (`LAST_BACKUP_MS`). If either did not finish it leaves the device and its mailbox in place
   (`unsaved`) until the person gave them up (`retireDevice(true)`). Before the logout

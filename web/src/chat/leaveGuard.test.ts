@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { heldInTabs, holdPage, holdSends, releasePage, releaseSends, sendsHeld } from './leaveGuard';
+import { heldInTabs, holdPage, holdSends, letHoldRunOut, releasePage, releaseSends, sendsHeld } from './leaveGuard';
 
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); localStorage.clear(); });
 
@@ -25,7 +25,7 @@ it('tells the other tabs what only this page holds, for as long as it does', asy
 it('stops sends for a limited time, so a tab that dies while signing out blocks nobody for long', async () => {
   await holdSends();
   expect(sendsHeld()).toBe(true);
-  vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 60_000 });
+  vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 2 * 60_000 }); // no timer ran: the page is gone
   expect(sendsHeld()).toBe(false);
   vi.setSystemTime(Date.now() - 24 * 3600_000); // the clock was set back
   expect(sendsHeld()).toBe(false);
@@ -33,6 +33,26 @@ it('stops sends for a limited time, so a tab that dies while signing out blocks 
   await holdSends();
   releaseSends();
   expect(sendsHeld()).toBe(false);
+});
+
+it('stops sends for as long as the sign-out runs, and lets that run out while the person is asked', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+  const other = await otherTab();
+  await holdSends();
+  await holdSends(); // looked again: still only one timer to end
+  for (let i = 0; i < 20; i++) {
+    await vi.advanceTimersByTimeAsync(30_000); // ten minutes without an answer to the logout
+    expect(other.sendsHeld()).toBe(true);
+  }
+  letHoldRunOut();
+  expect(other.sendsHeld()).toBe(true);
+  await vi.advanceTimersByTimeAsync(2 * 60_000);
+  expect(other.sendsHeld()).toBe(false);
+
+  await holdSends(); // after the answer
+  releaseSends();
+  await vi.advanceTimersByTimeAsync(60_000); // and it is not said again
+  expect(other.sendsHeld()).toBe(false);
 });
 
 /** The same module as another tab loads it: its own state, the same localStorage. */

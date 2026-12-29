@@ -85,18 +85,35 @@ export function releasePage(key: string): void {
 
 // Every tab of this browser shares the store a sign-out deletes, so none may start a send once the
 // last look at it begins. A time, not a flag: a tab that dies during its sign-out blocks nobody for
-// long. One entry for each tab: two may sign out at once, and one that stops ends only its own.
+// long. The tab says it again while its sign-out runs, however long the server takes (see HELD_AGAIN_MS
+// for a page in the background). One entry for each tab: two may sign out at once, and one that stops
+// ends only its own.
 const NO_SENDS = 'kymessages-signing-out:';
-const NO_SENDS_MS = 60_000;
+const NO_SENDS_MS = 2 * 60_000;
+const NO_SENDS_AGAIN_MS = 20_000;
 const SETTLE_MS = 100;
+let sayingAgain: ReturnType<typeof setInterval> | undefined;
 
-/** Stops new sends in every tab. Resolves once one that had just begun is held (holdPage) for all to see. */
+/** Stops new sends in every tab, until releaseSends. Resolves once one that had just begun is held (holdPage) for all to see. */
 export async function holdSends(): Promise<void> {
-  note(NO_SENDS + PAGE, NO_SENDS_MS);
+  const say = () => note(NO_SENDS + PAGE, NO_SENDS_MS);
+  letHoldRunOut();
+  say();
+  sayingAgain = setInterval(say, NO_SENDS_AGAIN_MS);
   await new Promise((r) => setTimeout(r, SETTLE_MS));
 }
 
+/** While the person is asked, however long that takes: the hold is not said again, so it runs out by
+ * itself. Whoever goes on after the answer calls holdSends and looks again. */
+export function letHoldRunOut(): void {
+  clearInterval(sayingAgain);
+  sayingAgain = undefined;
+}
+
 /** Ends this tab's hold; another tab's stays. */
-export const releaseSends = (): void => unnote(NO_SENDS + PAGE);
+export function releaseSends(): void {
+  letHoldRunOut();
+  unnote(NO_SENDS + PAGE);
+}
 
 export const sendsHeld = (): boolean => noted(NO_SENDS, NO_SENDS_MS).length > 0;

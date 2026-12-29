@@ -26,7 +26,7 @@ import { errorMessage, secureFetch } from './api';
 import { browserPushEndpoint, closeShownNotifications, forgetNotifications } from './chat/push';
 import { announceSignOut, closeSearchIndex, forgetOtherSearchIndexes, forgetSearchIndex, onSignOutElsewhere, type SessionOver } from './chat/searchIndex';
 import { abandonDevice, closeDevice, forgetCryptoStore, finishKeyBackup, forgetOtherCryptoStores, lostAtSignOut, retireDevice, type LostAtSignOut } from './chat/e2ee';
-import { holdSends, releaseSends } from './chat/leaveGuard';
+import { holdSends, letHoldRunOut, releaseSends } from './chat/leaveGuard';
 import { allDone, dataMark, endData, mustDelete, ownMark, setTimeLimit, signInOf, someoneElse, startData, type Mark, type SignedIn } from './localData';
 import { parseSessionKeyring, parseSettings, parseSignIn, parseUser, type SessionUser, type SiteSettings } from './dto';
 import { closeKeyring, forgetKey, initKeyring } from './chat/keyring';
@@ -409,6 +409,7 @@ export const App: React.FC = () => {
         const now = await lostAtSignOut(id, !retirement?.unsaved()).catch(() => unknown);
         if (signingOut.current !== run) return;
         if (!((now.keys && !known.keys) || (now.unread && !known.unread) || now.unsent.some((k) => !known.unsent.includes(k)))) break;
+        letHoldRunOut();
         if (!(await mayLose(run, now))) {
           if (signedInRef.current) void retirement?.replaceIfRetired().catch(() => undefined);
           return;

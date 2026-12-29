@@ -186,6 +186,24 @@ it('stops new sends in every tab before the last look, until the sign-out is ove
   await waitFor(() => expect(sendsHeld()).toBe(false));
 });
 
+it('keeps sends stopped in every tab while the server takes long to answer the sign-out', async () => {
+  let answer = () => {};
+  const asked = vi.fn();
+  stubServer(() => new Promise((r) => { asked(); answer = () => r(json({ logged_out: true })); }), withId);
+  render(<App />);
+  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+  try {
+    await clickSignOut();
+    await vi.waitFor(() => expect(asked).toHaveBeenCalled());
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(sendsHeld()).toBe(true);
+    answer();
+    await vi.waitFor(() => expect(sendsHeld()).toBe(false));
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it('asks on the screen for a new password too', async () => {
   vi.mocked(finishKeyBackup).mockResolvedValueOnce(keysLeft);
   stubServer(async () => json({ logged_out: true }), { authenticated: true, user: { ...withId.user, must_change_password: true } });
