@@ -1,14 +1,15 @@
 import { StrictMode } from 'react';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { App } from './App';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { finishKeyBackup, retireDevice } from './chat/e2ee';
+import { finishKeyBackup, lostAtSignOut, retireDevice, type LostAtSignOut } from './chat/e2ee';
 import { browserPushEndpoint, forgetNotifications } from './chat/push';
 
 vi.mock('./chat/e2ee', async () => ({
   ...await import('./chat/e2eeFake'),
-  finishKeyBackup: vi.fn(async () => ({ keys: false, unsent: 0 })),
+  finishKeyBackup: vi.fn(async () => ({ keys: false, unsent: [] })),
+  lostAtSignOut: vi.fn(async () => ({ keys: false, unsent: [] })),
   retireDevice: vi.fn(() => ({ wait: Promise.resolve(true), replaceIfRetired: async () => undefined })),
 }));
 vi.mock('./chat/push', async (importOriginal) => ({
@@ -51,7 +52,7 @@ it('stays signed in and says so when the server refuses sign-out', async () => {
 });
 
 const withId = { authenticated: true, user: { ...member, id: 'u_bob' } };
-const keysLeft = { keys: true, unsent: 0 };
+const keysLeft: LostAtSignOut = { keys: true, unsent: [] };
 const clickSignOut = async () => fireEvent.click((await screen.findAllByRole('button', { name: 'Sign out' }))[0]);
 
 it('asks before a sign-out that would lose keys, and staying keeps the session and the device', async () => {
@@ -77,9 +78,10 @@ it('asks before a sign-out that would lose keys, and staying keeps the session a
 });
 
 it.each([
-  [{ keys: false, unsent: 1 }, 'A message has not been sent', /1 message has not been sent.*press Retry/, false],
-  [{ keys: false, unsent: 3 }, 'Some messages have not been sent', /3 messages have not been sent.*press Retry/, false],
-  [{ keys: true, unsent: 2 }, 'Some messages may be lost', /2 messages have not been sent/, true],
+  [{ keys: false, unsent: ['a'] }, 'A message has not been sent', /1 message has not been sent.*press Retry/, false],
+  [{ keys: false, unsent: ['a', 'b', 'c'] }, 'Some messages have not been sent', /3 messages have not been sent.*press Retry/, false],
+  [{ keys: true, unsent: ['a', 'b'] }, 'Some messages may be lost', /2 messages have not been sent/, true],
+  [{ keys: true, unsent: [], unread: true as const }, 'Some messages may be lost', /could not check this browser for messages/, true],
 ])('counts messages that were not sent: %o', async (lost, name, text, keys) => {
   vi.mocked(retireDevice).mockClear();
   vi.mocked(finishKeyBackup).mockResolvedValueOnce(lost);
@@ -104,6 +106,37 @@ it('signs out anyway when the person says so', async () => {
   expect(await screen.findByLabelText('Username')).toBeTruthy();
   expect(screen.queryByRole('dialog')).toBeNull();
   expect(retireDevice).toHaveBeenCalledOnce();
+});
+
+describe('what turns up while the device is being retired', () => {
+  const run = async (first: LostAtSignOut, then: LostAtSignOut) => {
+    const replaceIfRetired = vi.fn(async () => undefined);
+    vi.mocked(retireDevice).mockReturnValueOnce({ wait: Promise.resolve(true), replaceIfRetired });
+    vi.mocked(finishKeyBackup).mockResolvedValueOnce(first);
+    vi.mocked(lostAtSignOut).mockResolvedValueOnce(then);
+    const logout = vi.fn(async () => json({ logged_out: true }));
+    stubServer(logout, withId);
+    render(<App />);
+    await clickSignOut();
+    return { logout, replaceIfRetired };
+  };
+
+  it('is asked about, and staying gives this browser a new device', async () => {
+    const t = await run({ keys: false, unsent: [] }, { keys: false, unsent: ['late'] });
+    fireEvent.click(await screen.findByRole('button', { name: 'Stay signed in' }));
+    await waitFor(() => expect(t.replaceIfRetired).toHaveBeenCalledOnce());
+    expect(t.logout).not.toHaveBeenCalled();
+    expect(screen.getByText('Bob')).toBeTruthy();
+    await clickSignOut(); // possible again
+    expect(await screen.findByLabelText('Username')).toBeTruthy();
+  });
+
+  it('is not asked about twice', async () => {
+    const t = await run({ keys: true, unsent: ['a'] }, { keys: true, unsent: ['a'] });
+    fireEvent.click(await screen.findByRole('button', { name: 'Sign out anyway' }));
+    expect(await screen.findByLabelText('Username')).toBeTruthy();
+    expect(t.logout).toHaveBeenCalledOnce();
+  });
 });
 
 it('asks on the screen for a new password too', async () => {

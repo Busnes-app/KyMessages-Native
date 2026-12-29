@@ -141,6 +141,10 @@ Owns user interface components, service worker caching, PWA installation manifes
   the backup of the identity this device verified). If keys are left, or the attempt failed in a
   store with an identity, or messages are unsent (`unsentKeys` in the store, `leaveGuard`'s
   `heldKeys` for those not kept), `App.tsx` asks (`SignOutAnyway`) before anything is retired or deleted.
+  A store that cannot be read in time counts as keys left (`unread`). Chat sends nothing new from the
+  click on (`signingOut`). Between delisting and deleting the device `retireDevice` sends once more
+  what came in since (`LAST_BACKUP_MS`), and before the logout `lostAtSignOut` looks again: only what
+  the person has not already given up is asked about, and staying then gives this browser a new device.
   Without a running device (`must_change_password`, export-only) it only looks. Every other way out
   (`auth.revoked`, `reason: "ended"`, a password change, another tab, another account, the 30 days)
   neither waits nor asks, and closes an open question. Sign-out takes the device off the signed device

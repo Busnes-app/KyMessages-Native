@@ -1136,11 +1136,15 @@ export function openMessages(list: ChatMessage[]): Promise<ChatMessage[]> {
 }
 
 export interface LostAtSignOut {
-  /** Room keys are left, or what still waits for this device could not be read. */
+  /** Room keys are left, or may be. */
   keys: boolean;
-  /** Messages the server has not confirmed: kept in the store, or only on this page. */
-  unsent: number;
+  /** Send keys of the messages the server has not confirmed: kept in the store, or only on this page. */
+  unsent: string[];
+  /** The store could not be read in time, so it may hold more of both. */
+  unread?: true;
 }
+
+const within = <T>(work: Promise<T>, ms: number, late: T) => Promise.race([work, new Promise<T>((r) => setTimeout(r, ms, late))]);
 
 /** How long a sign-out tries to send the keys that are not in the key backup yet. */
 export const BACKUP_MS = 5000;
@@ -1151,29 +1155,32 @@ export const BACKUP_MS = 5000;
  * would still lose. Without a running device (an export-only sign-in) it only looks.
  */
 export async function finishKeyBackup(userId: string): Promise<LostAtSignOut> {
-  const within = <T>(work: Promise<T>, ms: number, late: T) => Promise.race([work, new Promise<T>((r) => setTimeout(r, ms, late))]);
   const sent = current?.userId !== userId
     || await within(withEngine((e) => e.finishBackup()).then(() => true, () => false), BACKUP_MS, false);
-  const left = async () => {
+  return lostAtSignOut(userId, sent);
+}
+
+/** What deleting userId's store now would lose. sent: false after a backup attempt that did not finish. */
+export async function lostAtSignOut(userId: string, sent = true): Promise<LostAtSignOut> {
+  const look = async (): Promise<LostAtSignOut> => {
     const store = await openExistingStore(userId);
+    if (!store) return { keys: false, unsent: heldKeys() };
     try {
-      return store && { ...await unsavedKeys(store), unsent: await unsentKeys(store) };
+      const { keys, identity } = await unsavedKeys(store);
+      return { keys: keys || (!sent && identity), unsent: [...new Set([...await unsentKeys(store), ...heldKeys()])] };
     } finally {
-      store?.close();
+      store.close();
     }
   };
-  // A store that does not answer says nothing: then the attempt itself counts.
-  const unknown = { keys: !sent, identity: false, unsent: [] };
-  const kept = await within(left().catch(() => unknown), DEVICE_READ_MS, unknown);
-  return {
-    keys: !!kept && (kept.keys || (!sent && kept.identity)),
-    unsent: new Set([...(kept?.unsent ?? []), ...heldKeys()]).size,
-  };
+  const unread = (): LostAtSignOut => ({ keys: true, unsent: heldKeys(), unread: true });
+  return within(look().catch(unread), DEVICE_READ_MS, unread());
 }
 
 export const RETIRE_MS = 5000;
 // The part of RETIRE_MS sign-out spends taking the device off its signed list.
 const DELIST_MS = 2000;
+// And the part for keys sent to it until then.
+const LAST_BACKUP_MS = 1500;
 
 /**
  * Removes this browser's device from the key server, for sign-out: members stop sending it keys
@@ -1209,6 +1216,9 @@ export function retireDevice() {
       settleAbandoned(me);
     }, () => undefined);
     await Promise.race([delisting.catch(() => undefined), new Promise((r) => setTimeout(r, DELIST_MS))]);
+    // Nobody shares keys with it any more: those that came since the sign-out began go to the
+    // backup now, because the server drops the mailbox with the device.
+    await within(e.finishBackup().catch(() => undefined), LAST_BACKUP_MS, undefined);
     try {
       await call(`/api/v1/keys/devices/${encodeURIComponent(e.deviceId)}`, 'DELETE', undefined, entry?.controller.signal);
     } catch (err) {

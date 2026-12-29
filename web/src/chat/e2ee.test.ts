@@ -1,7 +1,7 @@
 import 'fake-indexeddb/auto';
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi, type MockInstance } from 'vitest';
-import { abandonDevice, acceptIdentity, BACKUP_MS, changedMembers, checkRoomIdentities, closeDevice, dropUnsent, encryptionReadyFor, encryptionRetry, finishKeyBackup, identityStatus, KEY_SILENCE_MS, listUnsent, onIdentityChanged, StaleStatus, ownBots, ownDeviceVerified, prepareIdentity, joinVerification, restoreIdentity, restoreKeyringIdentity, forgetCryptoStore, keyGeneration, keysArrivedFor, NOT_YET, onRoomKeys, openMessage, receiveRoomKeys, refuseUnsent, replaceDevice, RETIRE_MS, retireDevice, retryable, retryEncryptionNow, saveUnsent, sealRoomMessage, startE2EE, UNAVAILABLE, SignedOut, VERIFY_WAIT_MS } from './e2ee';
+import { abandonDevice, acceptIdentity, BACKUP_MS, changedMembers, checkRoomIdentities, closeDevice, dropUnsent, encryptionReadyFor, encryptionRetry, finishKeyBackup, identityStatus, KEY_SILENCE_MS, listUnsent, onIdentityChanged, StaleStatus, ownBots, ownDeviceVerified, prepareIdentity, joinVerification, restoreIdentity, restoreKeyringIdentity, forgetCryptoStore, keyGeneration, keysArrivedFor, lostAtSignOut, NOT_YET, onRoomKeys, openMessage, receiveRoomKeys, refuseUnsent, replaceDevice, RETIRE_MS, retireDevice, retryable, retryEncryptionNow, saveUnsent, sealRoomMessage, startE2EE, UNAVAILABLE, SignedOut, VERIFY_WAIT_MS } from './e2ee';
 import { holdPage, releasePage } from './leaveGuard';
 import { onReauthRequired } from '../api';
 import { CryptoEngine, EARLY, NotVerified, type Opened, type RoomInner, type SealedMessage } from '../crypto/engine';
@@ -1152,8 +1152,8 @@ describe('Round 5: retry sessions and lifecycle', () => {
 });
 
 describe('signing out with keys that are not in the key backup yet', () => {
-  const nothing = { keys: false, unsent: 0 };
-  const keysLeft = { keys: true, unsent: 0 };
+  const nothing = { keys: false, unsent: [] };
+  const keysLeft = { keys: true, unsent: [] };
 
   /** alice's browser received bob's message and closed before its key reached the backup. */
   async function closedTooSoon() {
@@ -1254,6 +1254,32 @@ describe('signing out with keys that are not in the key backup yet', () => {
     expect(t.server.backups.get('u_alice')?.size).toBeGreaterThan(0);
   });
 
+  it('says that it could not look when the store does not answer', async () => {
+    await closedTooSoon();
+    const open = vi.spyOn(indexedDB, 'open').mockImplementation(() => ({}) as IDBOpenDBRequest); // never answers
+    try {
+      expect(await lostAtSignOut('u_alice')).toEqual({ keys: true, unsent: [], unread: true });
+    } finally {
+      open.mockRestore();
+    }
+  });
+
+  it('a key that arrives after the first upload still reaches the backup before the device goes', async () => {
+    const t = await closedTooSoon();
+    await startE2EE('u_alice');
+    expect(await finishKeyBackup('u_alice')).toEqual(nothing);
+    const bob = await CryptoEngine.open('u_bob', t.server.as('u_bob'), await openCryptoStore('u_bob'));
+    await bob.memberLeft('r1'); // a new session, so a key this browser does not have
+    const late = parseMessage({ id: 'm2', room_id: 'r1', sender_id: 'u_bob', encoding: 'e2ee_room_v1', body: await bob.encrypt('r1', { type: 'text', body: 'late' }) });
+    bob.close();
+    expect(await retireDevice().wait).toBe(true);
+    expect(await lostAtSignOut('u_alice')).toEqual(nothing);
+    await forgetCryptoStore();
+    await startE2EE('u_alice');
+    await restoreIdentity(t.recoveryKey);
+    expect((await openMessage(late)).body).toBe('late');
+  });
+
   it('counts messages that were not sent, kept in the store or only on this page', async () => {
     await closedTooSoon();
     await startE2EE('u_alice');
@@ -1263,12 +1289,12 @@ describe('signing out with keys that are not in the key backup yet', () => {
     await refuseUnsent('k2', 'refused');
     holdPage('k2'); // kept and held: one message
     holdPage('k3');
-    expect(await finishKeyBackup('u_alice')).toEqual({ keys: false, unsent: 3 });
+    expect(await finishKeyBackup('u_alice')).toEqual({ keys: false, unsent: ['k1', 'k2', 'k3'] });
     await dropUnsent('k1');
     releasePage('k2');
     releasePage('k3');
     closeDevice();
-    expect(await finishKeyBackup('u_alice')).toEqual({ keys: false, unsent: 1 });
+    expect(await finishKeyBackup('u_alice')).toEqual({ keys: false, unsent: ['k2'] });
     await startE2EE('u_alice');
     await dropUnsent('k2');
     expect(await finishKeyBackup('u_alice')).toEqual(nothing);

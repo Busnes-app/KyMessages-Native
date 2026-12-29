@@ -25,7 +25,7 @@ import './ky-ui/shell.css';
 import { errorMessage, secureFetch } from './api';
 import { browserPushEndpoint, closeShownNotifications, forgetNotifications } from './chat/push';
 import { announceSignOut, closeSearchIndex, forgetOtherSearchIndexes, forgetSearchIndex, onSignOutElsewhere, type SessionOver } from './chat/searchIndex';
-import { abandonDevice, closeDevice, forgetCryptoStore, finishKeyBackup, forgetOtherCryptoStores, retireDevice, type LostAtSignOut } from './chat/e2ee';
+import { abandonDevice, closeDevice, forgetCryptoStore, finishKeyBackup, forgetOtherCryptoStores, lostAtSignOut, retireDevice, type LostAtSignOut } from './chat/e2ee';
 import { allDone, dataMark, endData, mustDelete, ownMark, setTimeLimit, signInOf, someoneElse, startData, type Mark, type SignedIn } from './localData';
 import { parseSessionKeyring, parseSettings, parseSignIn, parseUser, type SessionUser, type SiteSettings } from './dto';
 import { closeKeyring, forgetKey, initKeyring } from './chat/keyring';
@@ -104,9 +104,9 @@ export const App: React.FC = () => {
   const [exportOnly, setExportOnly] = useState(false);
   const signedInRef = useRef(false);
   signedInRef.current = user !== null;
-  // A sign-out that still saves keys, or asks about those it could not save: one at a time, and over
-  // once this tab leaves for another reason.
-  const savingKeys = useRef<symbol | undefined>(undefined);
+  // A sign-out under way: one at a time, and over once this tab leaves for another reason.
+  const signingOut = useRef<symbol | undefined>(undefined);
+  const [leaving, setLeaving] = useState(false);
   const [askSignOut, setAskSignOut] = useState<{ lost: LostAtSignOut; answer: (anyway: boolean) => void } | null>(null);
 
   // Leaving the signed-in app: unmount it (so nothing reopens the search index), then clean up and say
@@ -114,7 +114,8 @@ export const App: React.FC = () => {
   // somebody has signed in here again, in another tab.
   const leave = useCallback(async (message: string, { device, seen = ownMark(), say }: Leaving) => {
     signedInRef.current = false;
-    savingKeys.current = undefined;
+    signingOut.current = undefined;
+    setLeaving(false);
     setAskSignOut(null);
     setActiveCallSummary(null);
     setSuiteApps([]);
@@ -147,11 +148,12 @@ export const App: React.FC = () => {
   const startOver = useCallback(() => {
     if (!signedInRef.current) return;
     signedInRef.current = false;
-    savingKeys.current = undefined;
+    signingOut.current = undefined;
     // At once: a mounted page would still go on, and ask before it is left.
     flushSync(() => {
       setLoading(true);
       setUser(null);
+      setLeaving(false);
       setAskSignOut(null);
     });
     closeKeyring();
@@ -356,29 +358,34 @@ export const App: React.FC = () => {
     }
   };
 
-  // Keys that only this browser holds go to the key backup first. The person decides about keys that
-  // are left and messages that were not sent: signing out deletes them. False: stay, or this tab has left meanwhile.
-  const keysSaved = async (): Promise<boolean> => {
-    if (user?.id === undefined) return true;
-    const run = Symbol();
-    savingKeys.current = run;
-    const lost = await finishKeyBackup(user.id).catch(() => ({ keys: true, unsent: 0 }));
-    let go = !lost.keys && lost.unsent === 0;
-    if (savingKeys.current !== run) return false;
-    if (!go) {
-      go = await new Promise<boolean>((answer) => setAskSignOut({ lost, answer }));
-      if (savingKeys.current !== run) return false;
-      setAskSignOut(null);
-    }
-    savingKeys.current = undefined;
+  // The person decides about what a sign-out would delete for good: keys that are not in the key
+  // backup, messages that were not sent. False: stay, or this tab has left meanwhile.
+  const mayLose = async (run: symbol, lost: LostAtSignOut): Promise<boolean> => {
+    const go = await new Promise<boolean>((answer) => setAskSignOut({ lost, answer }));
+    if (signingOut.current !== run) return false;
+    setAskSignOut(null);
+    if (!go) endSignOut(run);
     return go;
+  };
+  const endSignOut = (run: symbol) => {
+    if (signingOut.current !== run) return;
+    signingOut.current = undefined;
+    setLeaving(false);
   };
 
   // Only a confirmed sign-out leaves the console; otherwise the session may still be live.
   const handleLogout = async () => {
-    if (savingKeys.current) return;
+    if (signingOut.current) return;
+    const run = Symbol();
+    signingOut.current = run;
+    setLeaving(true); // nothing new is sent from here on
     setError('');
-    if (!(await keysSaved())) return;
+    const id = user?.id;
+    const nothing: LostAtSignOut = { keys: false, unsent: [] };
+    const unknown: LostAtSignOut = { keys: true, unsent: [], unread: true };
+    const lost = id === undefined ? nothing : await finishKeyBackup(id).catch(() => unknown);
+    if (signingOut.current !== run) return;
+    if ((lost.keys || lost.unsent.length > 0) && !(await mayLose(run, lost))) return;
     let retirement: ReturnType<typeof retireDevice> | undefined;
     try {
       // The server drops this browser's push subscription with the session, so a refused
@@ -388,6 +395,17 @@ export const App: React.FC = () => {
       // An export-only sign-in cannot delete a device: it is retired after the next full sign-in.
       retirement = exportOnly ? undefined : retireDevice();
       const retired = await retirement?.wait;
+      // Another tab may have written a message meanwhile, or a last key may not have got through:
+      // asked about once more, if it is not what the person already gave up.
+      if (id !== undefined) {
+        const now = await lostAtSignOut(id).catch(() => unknown);
+        if (signingOut.current !== run) return;
+        const more = (now.keys && !lost.keys) || (now.unread && !lost.unread) || now.unsent.some((k) => !lost.unsent.includes(k));
+        if (more && !(await mayLose(run, now))) {
+          void retirement?.replaceIfRetired().catch(() => undefined);
+          return;
+        }
+      }
       const over: Leaving = { device: retired ? forgetCryptoStore : abandonDevice, seen: dataMark(), say: 'signed-out' };
       const logout = () => secureFetch('/api/auth/logout', {
         method: 'POST',
@@ -410,15 +428,20 @@ export const App: React.FC = () => {
       // A device the server still lists is retired after the next sign-in here.
       await leave('', over);
     } catch (err) {
+      if (signingOut.current !== run) return; // left meanwhile, and said why
       // Still signed in, but the old device is gone from the server: start a new one. (If the
       // delete failed, the device and its store are still intact and stay in use.)
       void retirement?.replaceIfRetired().catch(() => undefined);
       setError(`You are still signed in: ${err instanceof Error ? err.message : 'sign-out failed'}`);
+    } finally {
+      endSignOut(run);
     }
   };
   const errorAlert = error && <div className="dr-alert dr-alert-error" role="alert" style={{ margin: 16 }}><span>{error}</span></div>;
 
-  const signOutQuestion = askSignOut && <SignOutAnyway lost={askSignOut.lost} canSend={!exportOnly} onAnswer={askSignOut.answer} />;
+  const signOutQuestion = askSignOut
+    ? <SignOutAnyway lost={askSignOut.lost} canSend={!exportOnly} onAnswer={askSignOut.answer} />
+    : leaving && <div className="dr-alert app-floating-alert" role="status"><span>Saving your message keys and signing out…</span></div>;
 
   if (meetToken) {
     return <GuestMeeting token={meetToken} appName={settings?.app_name || names.chat} />;
@@ -545,6 +568,7 @@ export const App: React.FC = () => {
             isActive={isChatView}
             onOpenSettings={() => setActiveTab('settings')}
             onLogout={handleLogout}
+            signingOut={leaving}
             onActiveCallChange={setActiveCallSummary}
             onUnavailableChange={setUnavailable}
             onAuthRevoked={(keep, seen) => void leave(ENDED, keep ? { seen } : { device: abandonDevice, seen, say: 'ended' })}

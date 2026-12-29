@@ -1020,7 +1020,7 @@ describe('Native Chat page', () => {
       }),
     );
     setFakeIdentity({ state: 'unverified', fingerprint: 'ab'.repeat(32), quarantined: false });
-    render(<Chat />);
+    const page = render(<Chat />);
     const input = await screen.findByLabelText('Message input');
     fireEvent.change(input, { target: { value: 'not to no one' } });
     fireEvent.submit(input.closest('form')!);
@@ -1029,6 +1029,16 @@ describe('Native Chat page', () => {
     // The gate offers the way out; once verified, Retry sends it.
     expect(screen.getByRole('button', { name: 'Verify this device' })).toBeTruthy();
     act(() => setFakeIdentity({ state: 'verified', fingerprint: 'ab'.repeat(32), restoring: false, backupFull: false }));
+    // Nothing goes out while a sign-out is under way: it could be deleted unsent. The draft stays.
+    page.rerender(<Chat signingOut />);
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    fireEvent.change(input, { target: { value: 'too late' } });
+    fireEvent.submit(input.closest('form')!);
+    await act(() => new Promise((r) => setTimeout(r, 50)));
+    expect(posts).toEqual([]);
+    expect((input as HTMLTextAreaElement).value).toBe('too late');
+    fireEvent.change(input, { target: { value: '' } });
+    page.rerender(<Chat />); // the person stayed
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     await waitFor(() => expect(posts).toEqual(['e2ee_room_v1']));
     await waitFor(() => expect(screen.queryByText(/Failed to send:/)).toBeNull());

@@ -140,6 +140,8 @@ interface ChatProps {
   isActive?: boolean;
   onOpenSettings?: () => void;
   onLogout?: () => void;
+  /** A sign-out is under way: nothing new is sent, because it could be deleted unsent. */
+  signingOut?: boolean;
   /** The session is over; `keep` when it only ran out, so this browser keeps what it stored. */
   onAuthRevoked?: (keep?: boolean, seen?: Mark) => void;
   onActiveCallChange?: (summary: ActiveCallSummary | null) => void;
@@ -204,6 +206,7 @@ export const Chat: React.FC<ChatProps> = ({
   isActive: shown = true,
   onOpenSettings,
   onLogout,
+  signingOut = false,
   onAuthRevoked,
   onActiveCallChange,
   onUnavailableChange,
@@ -2009,7 +2012,7 @@ export const Chat: React.FC<ChatProps> = ({
     files: FileDescriptor[] = [],
   ) => {
     const me = currentUserRef.current;
-    if (!me) return;
+    if (!me || signingOut) return;
     const m: UnsentMessage = {
       key: clientKey,
       room_id: roomId,
@@ -2132,7 +2135,7 @@ export const Chat: React.FC<ChatProps> = ({
   const handleComposerSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeRoomId || activeRoom?.closed_at) return;
-    if (hasUploadingAttachments) return;
+    if (hasUploadingAttachments || signingOut) return;
     const trimmed = draft.trim();
     const attachmentsToSend = readyStagedAttachments;
     if (!trimmed && attachmentsToSend.length === 0) return;
@@ -3346,7 +3349,7 @@ export const Chat: React.FC<ChatProps> = ({
                   className="chat-send-btn"
                   disabled={
                     Boolean(activeRoom.closed_at) ||
-                    hasUploadingAttachments ||
+                    hasUploadingAttachments || signingOut ||
                     (!draft.trim() && readyStagedAttachments.length === 0)
                   }
                   aria-label="Send message"
