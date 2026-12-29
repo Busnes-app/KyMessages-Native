@@ -106,7 +106,7 @@ import { MessageRow, attachmentSummary, attachmentView, editProvenance } from '.
 import { RoomDetailsDrawer, type DrawerTab } from '../components/chat/RoomDetailsDrawer';
 import { addressTold, CreateChannelModal, FirstCallModal, rememberAddressTold, SearchModal, StartDMModal } from '../components/chat/ChatModals';
 import { encryptionOff } from '../chat/keyring';
-import { EncryptionIdentityGate, IdentityChangedBanner, useFirstTimeQuestion, useIdentityStatus, VerifyAnotherDevice } from '../components/chat/EncryptionIdentity';
+import { EncryptionIdentityGate, IdentityChangedBanner, useFirstTimeCover, useIdentityStatus, VerifyAnotherDevice } from '../components/chat/EncryptionIdentity';
 import { BotDevices } from '../components/chat/BotDevices';
 import { searchIndexFor } from '../chat/searchIndex';
 import { callCrypto, changedMembers, checkRoomIdentities, dropUnsent, encryptionReadyFor, keyGeneration, keysArrivedFor, listUnsent, onEncryptionPending, onRoomKeys, openMessages, readUnsent, receiveRoomKeys, refuseUnsent, retryable, roomMemberLeft, saveUnsent, SignedOut, startE2EE } from '../chat/e2ee';
@@ -213,11 +213,12 @@ export const Chat: React.FC<ChatProps> = ({
   const [bannerError, setBannerError] = useState('');
   // This browser's encryption device started: the identity screens may ask the server.
   const [e2eeReady, setE2eeReady] = useState(false);
+  const [startFailed, setStartFailed] = useState(false);
   const identityGate = useIdentityStatus(e2eeReady);
   const identity = identityGate.gate;
-  const firstTime = useFirstTimeQuestion(identityGate);
   // The server lists no encryption identity for this person: they are about to be asked.
   const [newcomer, setNewcomer] = useState(false);
+  const firstTime = useFirstTimeCover(identityGate, newcomer);
   const [slow, setSlow] = useState(false);
   useEffect(() => {
     if (!newcomer) return;
@@ -233,7 +234,9 @@ export const Chat: React.FC<ChatProps> = ({
     const check = () => {
       const ready = encryptionReadyFor(userId);
       setE2eeReady(ready);
-      if (ready) setBannerError((b) => (b === E2EE_START_ERROR ? '' : b));
+      if (!ready) return;
+      setStartFailed(false);
+      setBannerError((b) => (b === E2EE_START_ERROR ? '' : b));
     };
     check();
     const offKeys = onRoomKeys(check);
@@ -282,9 +285,7 @@ export const Chat: React.FC<ChatProps> = ({
   const [callSnap, setCallSnap] = useState<HybridCallSnapshot | null>(null);
   // Until a new person answered, nobody can write to them: the page stays out of sight, and
   // counts as not looked at, until then. A call's controls are never covered.
-  const cover = callSnap ? null
-    : firstTime ? 'question'
-    : newcomer && identity.state === 'loading' && !encryptionOff() ? 'connecting' : null;
+  const cover = callSnap ? null : firstTime;
   const isActive = shown && !cover;
   const [lostCall, setLostCall] = useState<{ roomId: string; video: boolean; why: string; left: boolean } | null>(null);
   const [callExpanded, setCallExpanded] = useState(false);
@@ -1437,14 +1438,14 @@ export const Chat: React.FC<ChatProps> = ({
           if (!cancelled) setE2eeReady(true);
         }, (e: unknown) => {
           if (cancelled) return;
-          setNewcomer(false); // the question cannot come: show the page, which says why
+          const failed = () => { setStartFailed(true); setBannerError(E2EE_START_ERROR); };
           if (e instanceof SignedOut) {
             void sessionState().then(({ state, mark }) => {
               if (cancelled) return;
               if (state === 'ended' || state === 'expired') onAuthRevokedRef.current?.(state === 'expired', mark);
-              else setBannerError(E2EE_START_ERROR); // another tab signed in, for example: the reconnect starts it
+              else failed(); // another tab signed in, for example: the reconnect starts it
             });
-          } else if (!encryptionReadyFor(boot.user.id)) setBannerError(E2EE_START_ERROR);
+          } else if (!encryptionReadyFor(boot.user.id)) failed();
         });
         setCurrentUser(boot.user);
         setNewcomer(!boot.encryption_set_up);
@@ -2633,14 +2634,15 @@ export const Chat: React.FC<ChatProps> = ({
     <>
     {cover && (
       <main className="chat-cover">
-        {cover === 'connecting' && !slow ? connecting : (
+        {cover === 'waiting' && !slow && !startFailed ? connecting : (
           <>
             <img src="/app-icon.png" width={36} height={36} alt="" />
             <h1>Welcome to {names.chat}</h1>
-            {cover === 'question' ? <EncryptionIdentityGate {...identityGate} />
+            {cover === 'gate' ? <EncryptionIdentityGate {...identityGate} />
+              : startFailed ? <p role="alert">{E2EE_START_ERROR}</p>
               : <p role="status">Getting {names.chat} ready is taking longer than usual. It goes on by itself; if it doesn’t, retry.</p>}
             <div className="chat-empty-actions">
-              {cover === 'connecting' && <button type="button" className="btn-secondary" onClick={() => window.location.reload()}>Retry</button>}
+              {cover === 'waiting' && <button type="button" className="btn-secondary" onClick={() => window.location.reload()}>Retry</button>}
               {onOpenSettings && <button type="button" className="btn-link" onClick={onOpenSettings}>Settings</button>}
               {onLogout && <button type="button" className="btn-link" onClick={onLogout}>Sign out</button>}
             </div>

@@ -383,18 +383,30 @@ export function useIdentityStatus(ready: boolean): IdentityGate {
 }
 
 /**
- * Whether the gate asks if this is the person's first time (or is setting Chat up on their yes).
- * Nobody can write to them before that, so the page shows the gate alone meanwhile.
+ * What takes the page's place until a new person said whether this is their first time (or while
+ * Chat is set up on their yes): nobody can write to them before that. 'gate': the gate asks, or says
+ * what is in the question's way (a failed check, a locked key). 'waiting': it is not known yet
+ * whether to ask. newcomer: the server lists no identity for them; without it only the question itself
+ * covers the page. Once it is settled, a later failed check covers nothing.
  */
-export function useFirstTimeQuestion({ gate, usedBefore }: IdentityGate): boolean {
+export function useFirstTimeCover({ gate, usedBefore }: IdentityGate, newcomer: boolean): 'gate' | 'waiting' | null {
   const kr = useKeyringStatus();
-  return gate.state === 'none' && !gate.quarantined && !gate.putBack && !usedBefore && (kr.kind === 'ready' || kr.kind === 'off');
+  const [settled, setSettled] = useState(false);
+  const unanswered = gate.state === 'none' && !gate.quarantined && !gate.putBack && !usedBefore;
+  const unknown = gate.state === 'loading' || gate.state === 'error';
+  useEffect(() => {
+    if (!unanswered && !unknown) setSettled(true);
+  }, [unanswered, unknown]);
+  if (kr.kind === 'skipped') return null; // an account without encryption
+  if (unanswered && (kr.kind === 'ready' || kr.kind === 'off')) return 'gate';
+  if (!newcomer || settled || !(unanswered || unknown)) return null;
+  return kr.kind === 'locked' || gate.state === 'error' ? 'gate' : 'waiting';
 }
 
 /**
  * While this account has no identity or this device is unverified, a banner offers the setup or
  * verification screen. Only the question to a new person takes the page's place
- * (useFirstTimeQuestion). An unverified device receives no room keys, so the banner stays until
+ * (useFirstTimeCover). An unverified device receives no room keys, so the banner stays until
  * it is verified. A failed check says so, with Retry.
  */
 export function EncryptionIdentityGate(props: IdentityGate) {

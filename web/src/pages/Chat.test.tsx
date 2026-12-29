@@ -4,6 +4,7 @@ import { Chat } from './Chat';
 import { parseUser } from '../dto';
 import { ADDRESS_NOTE, CALL_BLOCKED, CALL_LOST, HybridCallController } from '../rtc/hybridCall';
 import * as fakeE2EE from '../chat/e2eeFake';
+import * as keyring from '../chat/keyring';
 import { deliverKey, fakeEnvelope, heldOpenCount, holdFakeOpens, resetFakeE2EE, setFakeIdentity, setFakeSignedOut, setFakeStarted, setFakeUnavailable, storeKeySilently } from '../chat/e2eeFake';
 
 // Pages run without the WebAssembly core; crypto/engine.test.ts covers the real one.
@@ -857,12 +858,65 @@ describe('Native Chat page', () => {
       }
     });
 
-    it('sees at once that encryption could not start', async () => {
+    it('sees at once that encryption could not start, and is asked once it does', async () => {
       serve(false);
+      setFakeIdentity({ state: 'none', quarantined: false });
       setFakeStarted(false);
-      render(<Chat />);
-      expect(await screen.findByText(/Encryption could not start in this browser/)).toBeTruthy();
-      expect(await screen.findByRole('textbox', { name: 'Message input' })).toBeTruthy();
+      render(<Chat onOpenSettings={() => undefined} onLogout={() => undefined} />);
+      await screen.findByText('Morning team!');
+      expect((await screen.findByRole('alert')).textContent).toMatch(/Encryption could not start in this browser/);
+      for (const name of ['Retry', 'Settings', 'Sign out']) expect(screen.getByRole('button', { name })).toBeTruthy();
+      expect(composer()).toBeNull();
+      act(() => setFakeStarted(true));
+      await yes();
+      expect(composer()).toBeNull();
+    });
+
+    it('sees that the check failed, and is asked after Retry; a check that fails later covers nothing', async () => {
+      const status = vi.spyOn(fakeE2EE, 'identityStatus').mockRejectedValue(new Error('No connection'));
+      try {
+        serve(false);
+        render(<Chat />);
+        await screen.findByText('Morning team!');
+        expect((await screen.findByRole('alert')).textContent).toMatch(/No connection/);
+        expect(composer()).toBeNull();
+        status.mockResolvedValue({ state: 'none', quarantined: false });
+        fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+        await yes();
+        // Not answered yet: a failed check does not open the page either.
+        status.mockRejectedValue(new Error('No connection'));
+        act(() => setFakeIdentity({ state: 'none', quarantined: false }));
+        await screen.findByText(/No connection/);
+        expect(composer()).toBeNull();
+        const verified = { state: 'verified', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false } as const;
+        status.mockResolvedValue(verified);
+        act(() => setFakeIdentity(verified));
+        expect(await screen.findByRole('textbox', { name: 'Message input' })).toBeTruthy();
+        status.mockRejectedValue(new Error('No connection'));
+        act(() => setFakeIdentity(verified));
+        await screen.findByText(/No connection/);
+        expect(composer()).toBeTruthy();
+      } finally {
+        status.mockRestore();
+      }
+    });
+
+    it('sees how to unlock a locked key before the page, and no question without encryption', async () => {
+      const key = vi.spyOn(keyring, 'keyringStatus').mockReturnValue({ kind: 'locked', code: 'no_key' });
+      try {
+        serve(false);
+        setFakeIdentity({ state: 'none', quarantined: false });
+        const locked = render(<Chat />);
+        await screen.findByText('Morning team!');
+        expect(await screen.findByRole('button', { name: /^Unlock with/ })).toBeTruthy();
+        expect(composer()).toBeNull();
+        locked.unmount();
+        key.mockReturnValue({ kind: 'skipped' });
+        render(<Chat />);
+        expect(await screen.findByRole('textbox', { name: 'Message input' })).toBeTruthy();
+      } finally {
+        key.mockRestore();
+      }
     });
 
     it('with keys this browser holds is not asked, and keeps the page', async () => {

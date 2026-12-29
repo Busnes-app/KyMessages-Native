@@ -198,11 +198,12 @@ Owns user interface components, service worker caching, PWA installation manifes
   code before taking keys) or, with no identity on the server (`NoIdentity`, both gates), asks
   whether the user uses Chat for the first time: only "Yes" opens setup, and a browser that held an
   identity is not asked but told, and a failed attempt asks again. That question covers the page
-  (`Chat.tsx` `cover`, `useFirstTimeQuestion`), since nobody can write to the person before it is answered:
+  (`Chat.tsx` `cover`, `useFirstTimeCover`), since nobody can write to the person before it is answered:
   the page behind is hidden and `isActive` false (`readToNewest` marks nothing read, the `#room=` hash is cleared so that the service worker notifies), Settings and Sign out stay, a
   call is never covered, "No" opens the page with the explanation. Bootstrap `encryption_set_up: false`
-  keeps the cover ("Connecting", after `NEWCOMER_WAIT_MS` with Retry, Settings and Sign out) until the
-  state is known or encryption failed to start; `IdentityStatus` is one state,
+  keeps the cover until the question is answered or turns out not to be needed: "Connecting", after
+  `NEWCOMER_WAIT_MS` or a failed start with Retry, and the gate's own notice for a failed check or a locked
+  key; Settings and Sign out stay. A check that fails after that covers nothing; `IdentityStatus` is one state,
   and only `verified` (checked just now by `CryptoEngine.identityStatus`, as a send checks it) shows
   what is for verified devices: a device its own sends would refuse is `unlisted` (after signing
   again once), a check that could not be finished `unchecked`, each with its notice; `CryptoEngine.requireListed` makes
