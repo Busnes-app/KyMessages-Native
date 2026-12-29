@@ -3,10 +3,10 @@ import { newIdentity } from './identity.mjs';
 
 async function login(page) {
   await page.goto('/');
-  let r = await page.request.post('/api/auth/login', { data: { username: 'admin', password: 'BrowserUpdated456!' } });
+  let r = await page.request.post('/api/auth/login', { data: { username: 'resetter', password: 'ResetterUpdated456!' } });
   for (let i = 0; i < 3 && r.status() === 429; i++) {
     await page.waitForTimeout(1000 * (Number(r.headers()['retry-after']) || 20));
-    r = await page.request.post('/api/auth/login', { data: { username: 'admin', password: 'BrowserUpdated456!' } });
+    r = await page.request.post('/api/auth/login', { data: { username: 'resetter', password: 'ResetterUpdated456!' } });
   }
   expect(r.ok()).toBe(true);
   await page.goto('/');

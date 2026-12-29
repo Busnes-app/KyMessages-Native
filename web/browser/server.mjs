@@ -59,9 +59,10 @@ if (mode === 'suite') {
   });
   await new Promise((resolve, reject) => idp.once('error', reject).listen(issuerPort, '127.0.0.1', resolve));
 }
-// Five local accounts (the same rows the empty-database bootstrap makes), so calls.spec.mjs
-// can call between two people and have a third join, and export.spec.mjs and two-factor.spec.mjs have one of their own. Disposable passwords, replaced by globalSetup.
-for (const [username, password] of [['admin', 'BrowserInitial123!'], ['callee', 'CalleeInitial123!'], ['third', 'ThirdInitial123!'], ['exporter', 'ExporterInitial123!'], ['twofactor', 'TwofactorInitial123!']]) {
+// Seven local accounts (the same rows the empty-database bootstrap makes), so calls.spec.mjs
+// can call between two people and have a third join, and the specs that need one have their own:
+// export, two-factor, e2ee-device-reset (resetter), e2ee-store-signout and unsent (leaver). Disposable passwords, replaced by globalSetup.
+for (const [username, password] of [['admin', 'BrowserInitial123!'], ['callee', 'CalleeInitial123!'], ['third', 'ThirdInitial123!'], ['exporter', 'ExporterInitial123!'], ['twofactor', 'TwofactorInitial123!'], ['resetter', 'ResetterInitial123!'], ['leaver', 'LeaverInitial123!']]) {
   const made = spawnSync(binary, ['init-admin', '-username', username], { cwd: dir, env, input: `${password}\n`, stdio: ['pipe', 'inherit', 'inherit'] });
   if (made.status !== 0) { await rm(dir, { recursive: true, force: true }); process.exit(1); }
 }

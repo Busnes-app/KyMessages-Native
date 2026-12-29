@@ -10,12 +10,12 @@ const stores = (page) => page.evaluate(async () => (await indexedDB.databases())
 async function signInAndOpenChat(page, context) {
   await page.goto('/');
   // Every project shares the server's sign-in limit (20 a minute per client): wait it out.
-  let login = await page.request.post('/api/auth/login', { data: { username: 'admin', password: 'BrowserUpdated456!' } });
+  let login = await page.request.post('/api/auth/login', { data: { username: 'leaver', password: 'LeaverUpdated456!' } });
   for (let i = 0; i < 3 && login.status() === 429; i++) {
     const wait = 1000 * (Number(login.headers()['retry-after']) || 20);
     test.info().setTimeout(test.info().timeout + wait); // the wait is not the test's fault
     await page.waitForTimeout(wait);
-    login = await page.request.post('/api/auth/login', { data: { username: 'admin', password: 'BrowserUpdated456!' } });
+    login = await page.request.post('/api/auth/login', { data: { username: 'leaver', password: 'LeaverUpdated456!' } });
   }
   expect(login.ok()).toBe(true);
   await page.goto('/');

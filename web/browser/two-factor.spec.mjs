@@ -46,8 +46,14 @@ test('the browser that turns on two-factor sign-in keeps the recovery codes on t
   await page.route('**/api/auth/totp/begin', (route) => route.fulfill({ status: 403, json: { code: 'reauthentication_required', error: "Confirm it's you to continue." } }), { times: 1 });
   await security.getByRole('button', { name: 'Set up two-factor sign-in' }).click();
   const again = page.getByRole('dialog', { name: "Confirm it's you" });
-  await again.getByLabel('Password for @twofactor').fill('TwofactorUpdated456!');
-  await again.getByRole('button', { name: 'Sign in again' }).click();
+  // The shared server allows 20 sign-ins a minute: wait out a refusal here too, as signIn does.
+  for (let i = 0; ; i++) {
+    const answer = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/auth/login');
+    await again.getByLabel('Password for @twofactor').fill('TwofactorUpdated456!');
+    await again.getByRole('button', { name: 'Sign in again' }).click();
+    if ((await answer).status() !== 429 || i >= 3) break;
+    await page.waitForTimeout(20_000);
+  }
   await expect(again).toBeHidden();
   await expect.poll(own.greeted).toBe(2); // one browser, one session: its chat goes on with the new one
   const key = await security.locator('code').innerText();
