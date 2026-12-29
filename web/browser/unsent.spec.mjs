@@ -157,5 +157,6 @@ test('sign-out asks about a message that was not sent, and staying lets Retry se
   await question.getByRole('button', { name: 'Sign out anyway' }).click();
   await expect(page.getByLabel('Username')).toBeVisible({ timeout: 15_000 });
   await expect(other.getByLabel('Username')).toBeVisible({ timeout: 15_000 });
-  expect(await page.evaluate(() => localStorage.getItem('kymessages-signing-out'))).toBeNull(); // sends are free again
+  // Sends are free again once the stores are gone, which the sign-in form does not wait for.
+  await expect.poll(() => page.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('kymessages-signing-out'))), { timeout: 15_000 }).toEqual([]);
 });

@@ -140,15 +140,14 @@ Owns user interface components, service worker caching, PWA installation manifes
   waits (`finishKeyBackup`: mailbox, `bq:`, `bqf:`, `bqr:`; at most `BACKUP_MS`, 5 s, and only to
   the backup of the identity this device verified). If keys are left, or the attempt failed in a
   store with an identity, or messages are unsent (`unsentKeys` in the store, `leaveGuard`'s
-  `heldInTabs` for those not kept, a shared Web Lock each), `App.tsx` asks (`SignOutAnyway`) before anything is retired or deleted.
+  `heldInTabs` for those not kept: a shared Web Lock each, or without Web Locks a `localStorage` entry of random IDs and a time, void after 3 minutes unless renewed), `App.tsx` asks (`SignOutAnyway`) before anything is retired or deleted.
   A store that cannot be read in time counts as keys left (`unread`). Chat sends nothing new from the
-  click on (`signingOut`), the other tabs from the retirement on (`holdSends`, at most a minute).
+  click on (`signingOut`), the other tabs from the retirement on (`holdSends`, one entry per tab that signs out, at most a minute).
   Between delisting and deleting the device `retireDevice` sends once more what came in since
   (`LAST_BACKUP_MS`). If either did not finish it leaves the device and its mailbox in place
   (`unsaved`) until the person gave them up (`retireDevice(true)`). Before the logout
   `lostAtSignOut` looks again, and after every answer: only what the person has not already given up
-  is asked about. Staying then gives this browser a new device, after the old mailbox was read
-  (`MAIL_TRIES`).
+  is asked about. Staying then gives this browser a new device (`emptyRetired`).
   Without a running device (`must_change_password`, export-only) it only looks. Every other way out
   (`auth.revoked`, `reason: "ended"`, a password change, another tab, another account, the 30 days)
   neither waits nor asks, and closes an open question. Sign-out takes the device off the signed device
@@ -160,7 +159,9 @@ Owns user interface components, service worker caching, PWA installation manifes
   `engine.onAdopted` (the identity is stored and listed, before backup paging). A refused logout
   replaces the device retirement touched (`replaceDevice(expected)`), once `RETIRE_MS` passed
   even if the `DELETE` hangs, and fences an attempt that had not reached a device yet; late
-  confirmations only update a record still pending (`markAbandoned`); a stored device found pending at start is reset into a new one before it runs;
+  confirmations only update a record still pending (`markAbandoned`); a stored device found pending at start is reset into a new one before it runs, but first
+  `emptyRetired` takes it off the signed list and reads its mailbox. While either gets no good answer the old device stays
+  and the start-up is tried again with the retry notice, across reloads too; a device that can not be on the list is replaced at once;
   a clean sign-out's wipe skips devices this tab settled. The wipe deletes the signed-in user's
   store by name besides those `indexedDB.databases()` lists (the search index likewise).
   `pqc/index.ts` reloads a module that is not running, bounds a whole start (fetch, compile,

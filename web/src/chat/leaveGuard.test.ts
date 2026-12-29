@@ -34,3 +34,40 @@ it('stops sends for a limited time, so a tab that dies while signing out blocks 
   releaseSends();
   expect(sendsHeld()).toBe(false);
 });
+
+/** The same module as another tab loads it: its own state, the same localStorage. */
+async function otherTab() {
+  vi.resetModules();
+  return import('./leaveGuard');
+}
+
+it('leaves the hold of another tab that signs out at the same time', async () => {
+  const other = await otherTab();
+  await Promise.all([holdSends(), other.holdSends()]);
+  other.releaseSends();
+  expect([sendsHeld(), other.sendsHeld()]).toEqual([true, true]);
+  releaseSends();
+  expect([sendsHeld(), other.sendsHeld()]).toEqual([false, false]);
+});
+
+it('tells the other tabs without Web Locks too, until the page lets go or is gone', async () => {
+  vi.stubGlobal('navigator', {});
+  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+  const other = await otherTab();
+  other.holdPage('slow');
+  other.holdPage('guest', true); // no sign-out deletes it
+  expect(await heldInTabs()).toEqual(['slow']);
+  await vi.advanceTimersByTimeAsync(10 * 60_000); // still held
+  expect(await heldInTabs()).toEqual(['slow']);
+  other.releasePage('slow');
+  other.releasePage('guest');
+  expect(await heldInTabs()).toEqual([]);
+  await vi.advanceTimersByTimeAsync(60_000); // and it is not said again
+  expect(await heldInTabs()).toEqual([]);
+
+  other.holdPage('crashed');
+  vi.setSystemTime(Date.now() + 3 * 60_000); // no timer ran: the page is gone
+  expect(await heldInTabs()).toEqual([]);
+  expect(localStorage.length).toBe(0);
+  other.releasePage('crashed');
+});

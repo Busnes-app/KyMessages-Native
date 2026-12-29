@@ -322,6 +322,9 @@ export class Rollback extends Error {
   }
 }
 
+/** This device is not verified: it is on no signed device list, and can sign none. */
+export class CannotList extends Error {}
+
 /** The server shows an older identity than this browser held; taking that one on would lose the newer. */
 export class NewerIdentity extends Error {
   constructor() {
@@ -1400,7 +1403,7 @@ export class Identity {
       // With no identity, or none that lists devices, there is nothing to sign away.
       const { master } = await this.ctx.server.getMaster();
       if (!master?.device_list) return;
-      throw new Error('Only a verified device can change the device list.');
+      throw new CannotList('Only a verified device can change the device list.');
     }
     await this.editList(l, (ids) => deviceIds.forEach((d) => ids.delete(d)), { removing: deviceIds });
     // Said here, whatever the list's number did: after a jump the lists alone show no removal.

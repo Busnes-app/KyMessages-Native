@@ -7,11 +7,11 @@ import { keepStorage } from '../persist';
 import type { CallCrypto } from '../rtc/callE2EE';
 import { Conflict, CryptoEngine, DeviceChanged, EARLY, NotVerified, openStored, wasEdited, type ClaimedKey, type DeviceKeys, type KeyServer, type Mail, type QueryResult, type RoomInner } from '../crypto/engine';
 import type { BackupEntry, DeviceList, IdentityChange, IdentityStatus, KeyringWrapSecrets, MasterKeyRecord, OwnMaster, PairingJoin, PairingOffer } from '../crypto/identity';
-import { readKeyBackup, unsavedKeys } from '../crypto/identity';
+import { CannotList, readKeyBackup, Rollback, unsavedKeys } from '../crypto/identity';
 import { loadCrypto } from '../crypto/index';
 import { expectOriginal, messageFiles, needsOriginal, type MessageFiles, type OpenedEnvelope } from '../crypto/attachments';
 import { ensurePQC, loadPQC, type BotDevice, type Hybrid } from '../pqc/index';
-import { isTransient, OLDER, sleep, Transient, type RevisionRecord } from '../crypto/records';
+import { IdentityMoved, isTransient, OLDER, sleep, Transient, type RevisionRecord } from '../crypto/records';
 import { copyHistory, type CryptoStore, deleteCryptoStore, deleteCryptoStores, deleteOtherCryptoStores, openCryptoStore, openExistingStore, storedDevices } from '../crypto/store';
 import { unsentKeys, type UnsentMessage } from '../crypto/unsent';
 import { keyringActive } from './keyring';
@@ -529,10 +529,14 @@ export function startE2EE(userId: string): Promise<CryptoEngine> {
     let e: CryptoEngine;
     const store = await openStore();
     // A stored device already pending retirement (a sign-out that did not finish) is never used
-    // again: its local keys are replaced by a new device's before it starts, and its server row
-    // is left for retireAbandoned, so the device running here is never the one being deleted.
+    // again: once its mailbox is empty its local keys are replaced by a new device's before it
+    // starts, and its server row is left for retireAbandoned, so the device running here is never
+    // the one being deleted.
     const stored = await store.get<{ device_id?: unknown }>('device');
-    if (typeof stored?.device_id === 'string' && abandoned().some((d) => d.user_id === userId && d.device_id === stored.device_id)) {
+    if (typeof stored?.device_id === 'string'
+      && (stored.device_id === toReplace || abandoned().some((d) => d.user_id === userId && d.device_id === stored.device_id))) {
+      await emptyRetired(userId, stored.device_id, server, onIdentity);
+      live();
       await resetDevice(userId, stored.device_id, store);
       live();
     }
@@ -1182,9 +1186,6 @@ export const RETIRE_MS = 5000;
 const DELIST_MS = 2000;
 // And the part for keys sent to it until then.
 const LAST_BACKUP_MS = 1500;
-// After a refused or cancelled sign-out: tries to read the old device's mailbox before it is replaced.
-const MAIL_TRIES = 5;
-const MAIL_PAUSE_MS = 2000;
 
 /**
  * Removes this browser's device from the key server, for sign-out: members stop sending it keys
@@ -1203,7 +1204,6 @@ export function retireDevice(anyway = false) {
   const entry = current;
   // From touching the device until what was sent to it is saved, or was given up with it.
   let unsaved = false;
-  let mailLeft: CryptoEngine | undefined; // its mailbox may hold keys
   let touched: string | undefined;
   // Set once a refused logout gave up on an attempt that had not reached a device yet: a
   // start-up finishing later must not take the device then in use off the list or the server.
@@ -1215,32 +1215,24 @@ export function retireDevice(anyway = false) {
     if (!e || fenced || !entry || current !== entry || entry.cancelled || entry.failed) return false;
     touched = e.deviceId;
     unsaved = !anyway;
-    mailLeft = e;
     // Pending from the start, per device: a refused or interrupted sign-out leaves it to retire.
     saveAbandoned({ user_id: e.userId, device_id: e.deviceId });
     // Off the signed device list first, so the server cannot bring the device back later;
     // bounded, so sign-out never waits long on it. A removal that did not become durable here
     // stays pending (it outlives this browser's store) until a verified device signs it.
     const me = { user_id: e.userId, device_id: e.deviceId };
-    const delisting = e.delistDevices([e.deviceId]);
-    void delisting.then(() => {
-      markAbandoned({ ...me, delisted: true });
-      settleAbandoned(me);
-    }, () => undefined);
-    const delisted = await within(delisting.then(() => true, () => false), DELIST_MS, false);
+    const delisted = await within(delistRetired(e).then(() => true, () => false), DELIST_MS, false);
     // Once it is off the list nobody shares keys with it any more: those that came since the
     // sign-out began go to the backup now.
     const saved = await within(e.finishBackup().then(() => true, () => false), LAST_BACKUP_MS, false);
     if (delisted && saved) {
       unsaved = false;
-      mailLeft = undefined;
     } else if (!anyway) return false;
     try {
       await call(`/api/v1/keys/devices/${encodeURIComponent(e.deviceId)}`, 'DELETE', undefined, entry?.controller.signal);
     } catch (err) {
       if (!(err instanceof KeyServerError && err.status === 404)) return false;
     }
-    mailLeft = undefined;
     markAbandoned({ ...me, deleted: true });
     settleAbandoned(me);
     return true;
@@ -1257,16 +1249,53 @@ export function retireDevice(anyway = false) {
       }
       // Bounded like wait: a DELETE that never answers must not leave the touched device in use.
       await Promise.race([attempt, new Promise((r) => setTimeout(r, RETIRE_MS))]);
-      // Its replacement deletes it, and its mailbox: read that first, for as long as is reasonable.
-      for (let n = 0; n < MAIL_TRIES && mailLeft && current === entry; n++) {
-        if (n > 0) await new Promise((r) => setTimeout(r, MAIL_PAUSE_MS));
-        if (await within(mailLeft.finishBackup().then(() => true, () => false), BACKUP_MS, false)) mailLeft = undefined;
-      }
       // The outcome may be unknown (a delist or DELETE still in flight): the touched device is
-      // replaced, never a different one after another sign-out, sign-in or revocation.
-      if (entry && current === entry) await replaceDevice(touched);
+      // replaced, never a different one after another sign-out, sign-in or revocation. Its mailbox
+      // goes with it, so the start-up empties that first (emptyRetired).
+      if (entry && current === entry) await replaceDevice(touched, true);
     },
   };
+}
+
+/** Takes e's device off the signed list and records that, however late it is confirmed. */
+async function delistRetired(e: CryptoEngine): Promise<void> {
+  await e.delistDevices([e.deviceId]);
+  const me = { user_id: e.userId, device_id: e.deviceId };
+  markAbandoned({ ...me, delisted: true });
+  settleAbandoned(me);
+}
+
+/** The device replaceDevice left to the next start-up, which replaces it whatever localStorage says. */
+let toReplace: string | undefined;
+
+/**
+ * Before a new device takes the place of one a sign-out had begun to retire: takes the old one off the
+ * signed list, then reads its mailbox, which goes with it. What was sent to it until then stays in
+ * the store. Throws Transient while either gets no good answer: the old device stays, and the
+ * start-up is tried again (retryLater), with its notice. A verdict that no try would change ends it.
+ */
+async function emptyRetired(userId: string, deviceId: string, server: KeyServer, onIdentity: (deviceId: string) => void): Promise<void> {
+  const known = { user_id: userId, device_id: deviceId };
+  const was = abandoned().find((d) => retireKey(d) === retireKey(known));
+  if (was?.deleted || settled.has(retireKey(known))) return; // the server deleted its mailbox
+  const store = await openCryptoStore(userId);
+  try {
+    const old = await CryptoEngine.open(userId, server, store, onIdentity, true);
+    if (old.deviceId !== deviceId) return; // another tab replaced it
+    if (!was?.delisted) {
+      await delistRetired(old).catch((err: unknown) => {
+        // Not verified, or of an identity replaced since: nobody sends keys to it.
+        if (!(err instanceof CannotList || err instanceof IdentityMoved || err instanceof Rollback)) throw err;
+      });
+    }
+    await old.receive();
+  } catch (err) {
+    if (err instanceof DeviceChanged || err instanceof Rollback || (err instanceof KeyServerError && err.status === 404)) return;
+    if (isTransient(err) || err instanceof Cancelled || (err instanceof DOMException && err.name === 'AbortError')) throw err;
+    throw new Transient(`The old device could not be closed: ${err instanceof Error ? err.message : 'unknown error'}`);
+  } finally {
+    store.close();
+  }
 }
 
 // Devices to retire later: abandoned when a session was revoked (the server no longer accepts
@@ -1403,14 +1432,16 @@ export function closeDevice(): void {
  * Replaces this browser's device with a new one, for a sign-out the server refused after the old
  * device was retired; only if the device is still expected (when given). resetDevice deletes only
  * the device's own keys (`device`, `account`, `fallback`, `olm:`, `out:`); the identity seeds,
- * room keys (`in:`, `inb:`), replay log, pins and backup queue stay.
+ * room keys (`in:`, `inb:`), replay log, pins and backup queue stay. mailFirst: the start-up does
+ * it, once it has read the old device's mailbox.
  */
-export async function replaceDevice(expected?: string): Promise<void> {
+export async function replaceDevice(expected?: string, mailFirst = false): Promise<void> {
   const entry = current;
   if (!entry) return;
   const old = await entry.engine;
   if (current !== entry || entry.cancelled || (expected !== undefined && old.deviceId !== expected)) return;
   if (entry.replacingLocal) return entry.replacingLocal;
+  if (mailFirst) toReplace = old.deviceId;
   invalidateEntry(entry);
   // Keep entry.deviceId intact while holds run so overlapping peer resets for this device join
   // the same hold, and keep entry.replacingLocal so a second replaceDevice call joins instead of
@@ -1420,8 +1451,10 @@ export async function replaceDevice(expected?: string): Promise<void> {
   const run = (async () => {
     let store: CryptoStore | undefined;
     try {
-      store = await openCryptoStore(entry.userId);
-      await resetDevice(entry.userId, old.deviceId, store);
+      if (!mailFirst) {
+        store = await openCryptoStore(entry.userId);
+        await resetDevice(entry.userId, old.deviceId, store);
+      }
     } finally {
       store?.close();
       releaseHold(entry, token);

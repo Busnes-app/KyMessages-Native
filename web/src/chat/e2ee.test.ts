@@ -499,6 +499,7 @@ describe('the signed-in device', () => {
         return json({ one_time_key_count: req.one_time_keys.length });
       }
       if (url.startsWith('/api/v1/keys/devices/') && init?.method === 'DELETE') return deletion;
+      if (url === '/api/v1/keys/master') return json({ tenant_id: 'default', master: null });
       return json({ messages: [] });
     }));
     const old = await startE2EE('u_alice');
@@ -1282,26 +1283,123 @@ describe('signing out with keys that are not in the key backup yet', () => {
     expect((await openMessage(late)).body).toBe('late');
   });
 
-  it('reads the mailbox before it replaces the device of someone who stays', async () => {
+  // The page may be loaded again meanwhile: only the pending record then names the old device.
+  it.each([
+    ['the mailbox fails', 'to-device', 503, false],
+    ['the mailbox answers badly', 'to-device', 200, false],
+    ['the device list fails', 'list/reserve', 503, false],
+    ['the device list answers badly', 'list/reserve', 200, false],
+    ['the mailbox fails, across a reload', 'to-device', 503, true],
+    ['the device list fails, across a reload', 'list/reserve', 503, true],
+  ])('keeps the old device of someone who stays while %s', async (_, part, status, reload) => {
     const t = await closedTooSoon();
     let down = false;
-    vi.stubGlobal('fetch', vi.fn(httpFake(t.server, 'u_alice', { fn: (method, path) =>
-      down && method === 'GET' && path.startsWith('/api/v1/to-device') ? json({ error: 'down' }, 503) : undefined })));
+    let refused = 0;
+    vi.stubGlobal('fetch', vi.fn(httpFake(t.server, 'u_alice', { fn: (method, path) => {
+      if (!down || !path.includes(part) || (part === 'to-device' && method !== 'GET')) return undefined;
+      refused++;
+      return json({ error: 'down' }, status);
+    } })));
+    const sendLate = async () => {
+      const bob = await CryptoEngine.open('u_bob', t.server.as('u_bob'), await openCryptoStore('u_bob'));
+      await bob.memberLeft('r1'); // a new session, so a key this browser does not have
+      const late = parseMessage({ id: 'm2', room_id: 'r1', sender_id: 'u_bob', encoding: 'e2ee_room_v1', body: await bob.encrypt('r1', { type: 'text', body: 'late' }) });
+      bob.close();
+      return late;
+    };
     const old = await startE2EE('u_alice');
     expect(await finishKeyBackup('u_alice')).toEqual(nothing);
-    const bob = await CryptoEngine.open('u_bob', t.server.as('u_bob'), await openCryptoStore('u_bob'));
-    await bob.memberLeft('r1');
-    const late = parseMessage({ id: 'm2', room_id: 'r1', sender_id: 'u_bob', encoding: 'e2ee_room_v1', body: await bob.encrypt('r1', { type: 'text', body: 'late' }) });
-    bob.close();
+    // Once the device is off the list nobody writes to it; before that, someone may at any time.
+    let late = part === 'to-device' ? await sendLate() : undefined;
+    const registered = () => t.server.devices.get('u_alice')?.has(old.deviceId);
     down = true;
     const retiring = retireDevice();
     expect([await retiring.wait, retiring.unsaved()]).toEqual([false, true]);
-    const stayed = retiring.replaceIfRetired(); // its first try still fails
-    await new Promise((r) => setTimeout(r, 200));
-    down = false;
-    await stayed;
+
+    const realTimeout = setTimeout;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    /** Lets the schedule's time pass, with some real time for the work of each try. */
+    const until = async (done: () => boolean) => {
+      for (let i = 0; i < 1000 && !done(); i++) {
+        await vi.advanceTimersByTimeAsync(500);
+        await new Promise((r) => realTimeout(r, 5));
+      }
+      expect(done()).toBe(true);
+    };
+    try {
+      void retiring.replaceIfRetired().catch(() => undefined);
+      await until(() => encryptionRetry().pending); // said on the page, with "Retry now"
+      await until(() => encryptionRetry().exhausted);
+      const tries = refused;
+      await vi.advanceTimersByTimeAsync(300_000); // it does not go on for ever by itself
+      expect(refused).toBe(tries);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(registered()).toBe(true);
+    late ??= await sendLate();
+
+    let page: typeof import('./e2ee') = await import('./e2ee');
+    if (reload) {
+      closeDevice();
+      vi.resetModules();
+      page = await import('./e2ee');
+      await expect(page.startE2EE('u_alice')).rejects.toThrow();
+      await vi.waitFor(() => expect(page.encryptionRetry().pending).toBe(true));
+      expect(registered()).toBe(true);
+    }
+    try {
+      down = false;
+      await page.retryEncryptionNow();
+      expect((await page.startE2EE('u_alice')).deviceId).not.toBe(old.deviceId);
+      expect((await page.openMessage(late)).body).toBe('late');
+      await vi.waitFor(() => expect(registered()).toBe(false));
+      expect(page.encryptionRetry()).toEqual({ pending: false, exhausted: false });
+    } finally {
+      if (reload) await page.forgetCryptoStore();
+    }
+  }, 30_000);
+
+  it('gives someone who stays a new device at once when the old one can not be on the list', async () => {
+    const t = await closedTooSoon();
+    const phone = await CryptoEngine.open('u_alice', t.server.as('u_alice'), await openCryptoStore('alice_phone'));
+    await (await phone.prepareIdentity(true)).commit(); // another identity by now
+    phone.close();
+    const old = await startE2EE('u_alice');
+    const retiring = retireDevice();
+    expect(await retiring.wait).toBe(false);
+    await retiring.replaceIfRetired();
     expect((await startE2EE('u_alice')).deviceId).not.toBe(old.deviceId);
-    expect((await openMessage(late)).body).toBe('late');
+  });
+
+  it('counts a message another tab is still saving, without Web Locks too, and not for ever', async () => {
+    await closedTooSoon();
+    await startE2EE('u_alice');
+    expect(await finishKeyBackup('u_alice')).toEqual(nothing);
+    vi.stubGlobal('navigator', {});
+    const before = new Set(Object.keys(localStorage));
+    vi.resetModules();
+    const other = await import('./leaveGuard'); // the other tab: its save has not reached the store
+    const key = crypto.randomUUID();
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+    try {
+      other.holdPage(key);
+      await other.holdSends();
+      expect((await lostAtSignOut('u_alice')).unsent).toEqual([key]);
+      // Random IDs and times only.
+      const id = '[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}';
+      const added = Object.keys(localStorage).filter((k) => !before.has(k));
+      expect(added).toHaveLength(2);
+      for (const k of added) {
+        expect(k).toMatch(new RegExp(`^kymessages-(held:${id}:${id}|signing-out:${id})$`));
+        expect(localStorage.getItem(k)).toMatch(/^\d{13}$/);
+      }
+      vi.setSystemTime(Date.now() + 3 * 60_000); // that tab crashed: its timer never ran
+      expect(await lostAtSignOut('u_alice')).toEqual(nothing);
+    } finally {
+      other.releasePage(key);
+      vi.useRealTimers();
+    }
   });
 
   it('keeps the device, and the keys in its mailbox, while the last read of them has no answer', async () => {
