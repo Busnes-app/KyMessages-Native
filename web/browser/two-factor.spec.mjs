@@ -38,7 +38,9 @@ test('the browser that turns on two-factor sign-in keeps the recovery codes on t
   const other = await signIn(contexts[1]);
   const { page } = own;
 
-  await page.getByRole('complementary', { name: 'Workspace and conversations' }).getByRole('button', { name: 'Settings', exact: true }).click();
+  // This account never answered whether it is new to Chat: Settings opens from that question as well.
+  await expect(page.getByText('Is this your first time using')).toBeVisible();
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
   const security = page.getByRole('region', { name: 'Account security' });
   // A sign-in older than ten minutes is asked for again, here in the page (the server's refusal, early).
   await page.route('**/api/auth/totp/begin', (route) => route.fulfill({ status: 403, json: { code: 'reauthentication_required', error: "Confirm it's you to continue." } }), { times: 1 });

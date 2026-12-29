@@ -67,9 +67,35 @@ func listedExport(o suitedir.Org) bool {
 	return o.Enabled && (o.Status == suitedir.OrgDeletionScheduled || o.Status == suitedir.OrgSuspended && bool(o.Export))
 }
 
+// AfterListError is a sync that failed after it had read the whole org list: what the list says is
+// known then, though not all of it is applied.
+type AfterListError struct {
+	Err  error
+	open []string
+}
+
+func (e *AfterListError) Error() string { return e.Err.Error() }
+func (e *AfterListError) Unwrap() error { return e.Err }
+
+// Opens reports whether the list lets this server serve the org, so that it only waits to be applied.
+func (e *AfterListError) Opens(orgID string) bool { return slices.Contains(e.open, orgID) }
+
+// afterList is err as an AfterListError for the orgs of the list it came after.
+func (k *KyIdentityClient) afterList(err error, orgs []suitedir.Org) error {
+	e := &AfterListError{Err: err}
+	for _, o := range orgs {
+		here := len(k.tenancy.Cells) == 0 || slices.Contains(k.tenancy.Cells, o.HomeRegion) || o.ID == k.tenancy.StaffOrgID
+		if _, qerr := parseTenantQuotas(o.Quotas); here && qerr == nil && o.Enabled && o.Status == suitedir.OrgActive {
+			e.open = append(e.open, o.ID)
+		}
+	}
+	return e
+}
+
 // SyncTenancy reads both lists and applies them. full reads from zero and holds offline any
 // active org a complete read does not list (within the guard); startup never holds one offline.
 // An org whose sessions cannot be ended does not fail the sync: see sweepPending.
+// A failure after the org list was read is an AfterListError.
 func (k *KyIdentityClient) SyncTenancy(ctx context.Context, full, startup bool) error {
 	if !k.tenancy.IsMultiTenant() {
 		return nil
@@ -88,14 +114,14 @@ func (k *KyIdentityClient) SyncTenancy(ctx context.Context, full, startup bool) 
 	// The orgs these lists took offline. One that failed above waits for the next sync.
 	queued, err := k.store.Chat().PendingTenantRevocations(ctx)
 	if err != nil {
-		return err
+		return k.afterList(err, nil) // all of it is applied
 	}
 	k.sweepPending(ctx, slices.DeleteFunc(queued, func(id string) bool { return slices.Contains(pending, id) }))
 	return nil
 }
 
 // syncLists applies both lists and records the sync.
-func (k *KyIdentityClient) syncLists(ctx context.Context, settings map[string]string, full, startup bool) error {
+func (k *KyIdentityClient) syncLists(ctx context.Context, settings map[string]string, full, startup bool) (err error) {
 	dir, err := k.SuiteDirectory()
 	if err != nil {
 		return err
@@ -130,6 +156,11 @@ func (k *KyIdentityClient) syncLists(ctx context.Context, settings map[string]st
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if err != nil {
+			err = k.afterList(err, orgs)
+		}
+	}()
 	if full && next < orgSince {
 		orgSince = 0
 	}

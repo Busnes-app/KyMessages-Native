@@ -18,6 +18,18 @@ async function openSettings(page) {
   await expect(page.getByRole('heading', { name: 'System Settings & Architecture' })).toBeVisible();
 }
 
+// The server takes 20 sign-ins a minute from one client, and all specs share it: wait and try again.
+async function signIn(page, password) {
+  await page.getByLabel('Password').fill(password);
+  for (let attempt = 0; ; attempt++) {
+    const answer = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/auth/login');
+    await page.getByRole('button', { name: 'Sign In', exact: true }).click();
+    if ((await answer).status() !== 429 || attempt >= 3) return;
+    test.info().setTimeout(test.info().timeout + 25_000);
+    await page.waitForTimeout(20_000);
+  }
+}
+
 test('production CSP, worker, themes, keyboard, dialog and responsive shell', async ({ page, context }, testInfo) => {
   const violations = [];
   page.on('console', message => {
@@ -40,13 +52,11 @@ test('production CSP, worker, themes, keyboard, dialog and responsive shell', as
   // The server allows 10 attempts per account per 15 minutes; setup plus one login per
   // project leaves room for only two wrong passwords, one per theme, width and browser.
   if (['dark-390', 'firefox-light-1280'].includes(testInfo.project.name)) {
-    await page.getByLabel('Password').fill('IncorrectPassword123!');
-    await page.getByRole('button', { name: 'Sign In', exact: true }).click();
+    await signIn(page, 'IncorrectPassword123!');
     await expect(page.getByRole('alert')).toContainText('Invalid credentials');
     await fits(page);
   }
-  await page.getByLabel('Password').fill('BrowserUpdated456!');
-  await page.getByRole('button', { name: 'Sign In', exact: true }).click();
+  await signIn(page, 'BrowserUpdated456!');
   await expect(page.getByRole('region', { name: 'Conversation' })).toBeVisible();
   await fits(page);
   // A chat modal opens focused on its first field, fits the screen and closes.

@@ -17,7 +17,12 @@ async function signIn(page, playwright, baseURL) {
   const saved = await readFile(sessionFile, 'utf8').then(JSON.parse, () => null);
   if (saved) await page.context().addCookies(saved);
   if (!saved || !(await page.request.get('/api/auth/me')).ok()) {
-    const login = await page.request.post('/api/auth/login', { data: { username: 'admin', password: 'BrowserUpdated456!' } });
+    let login = await page.request.post('/api/auth/login', { data: { username: 'admin', password: 'BrowserUpdated456!' } });
+    for (let i = 0; login.status() === 429 && i < 4; i++) { // specs before this one used the minute up
+      test.info().setTimeout(test.info().timeout + 20_000);
+      await page.waitForTimeout(15_000);
+      login = await page.request.post('/api/auth/login', { data: { username: 'admin', password: 'BrowserUpdated456!' } });
+    }
     expect(login.ok()).toBe(true);
     await mkdir('test-results', { recursive: true });
     await writeFile(sessionFile, JSON.stringify(await page.context().cookies()));

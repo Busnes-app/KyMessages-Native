@@ -106,7 +106,7 @@ import { MessageRow, attachmentSummary, attachmentView, editProvenance } from '.
 import { RoomDetailsDrawer, type DrawerTab } from '../components/chat/RoomDetailsDrawer';
 import { addressTold, CreateChannelModal, FirstCallModal, rememberAddressTold, SearchModal, StartDMModal } from '../components/chat/ChatModals';
 import { encryptionOff } from '../chat/keyring';
-import { EncryptionIdentityGate, IdentityChangedBanner, useIdentityStatus, VerifyAnotherDevice } from '../components/chat/EncryptionIdentity';
+import { EncryptionIdentityGate, IdentityChangedBanner, useFirstTimeCover, useIdentityStatus, VerifyAnotherDevice } from '../components/chat/EncryptionIdentity';
 import { BotDevices } from '../components/chat/BotDevices';
 import { searchIndexFor } from '../chat/searchIndex';
 import { callCrypto, changedMembers, checkRoomIdentities, dropUnsent, encryptionReadyFor, keyGeneration, keysArrivedFor, listUnsent, onEncryptionPending, onRoomKeys, openMessages, readUnsent, receiveRoomKeys, refuseUnsent, retryable, roomMemberLeft, saveUnsent, SignedOut, startE2EE } from '../chat/e2ee';
@@ -117,7 +117,7 @@ import { AddedSince, type UnsentMessage } from '../crypto/unsent';
 import { CallAudioLayer, CallStage } from '../components/chat/CallStage';
 import { HybridCallController, type HybridCallSnapshot } from '../rtc/hybridCall';
 import { framesSupported, UNSUPPORTED_BROWSER } from '../rtc/callE2EE';
-import { workspaceTitle } from '../brand';
+import { names, workspaceTitle } from '../brand';
 import { AppRail, type SuiteApp } from '../components/AppRail';
 import { LegalFooter } from '../components/LegalFooter';
 import { LicenseFooter } from '../components/LicenseFooter';
@@ -191,6 +191,9 @@ const isMac =
   typeof navigator !== 'undefined' && /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent);
 const SEARCH_HINT = isMac ? '⌘K' : 'Ctrl+K';
 
+/** After this long "Connecting" says that it takes longer than usual, and offers Retry. */
+const NEWCOMER_WAIT_MS = 10_000;
+
 const E2EE_START_ERROR = 'Encryption could not start in this browser, so messages cannot be sent or read.';
 
 export const Chat: React.FC<ChatProps> = ({
@@ -198,7 +201,7 @@ export const Chat: React.FC<ChatProps> = ({
   appVersion,
   user,
   suiteApps = [],
-  isActive = true,
+  isActive: shown = true,
   onOpenSettings,
   onLogout,
   onAuthRevoked,
@@ -210,7 +213,18 @@ export const Chat: React.FC<ChatProps> = ({
   const [bannerError, setBannerError] = useState('');
   // This browser's encryption device started: the identity screens may ask the server.
   const [e2eeReady, setE2eeReady] = useState(false);
-  const [identity, refreshIdentity] = useIdentityStatus(e2eeReady);
+  const [startFailed, setStartFailed] = useState(false);
+  const identityGate = useIdentityStatus(e2eeReady);
+  const identity = identityGate.gate;
+  // The server lists no encryption identity for this person: they are about to be asked.
+  const [newcomer, setNewcomer] = useState(false);
+  const firstTime = useFirstTimeCover(identityGate, newcomer);
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    if (!newcomer) return;
+    const timer = setTimeout(() => setSlow(true), NEWCOMER_WAIT_MS);
+    return () => clearTimeout(timer);
+  }, [newcomer]);
   const [currentUser, setCurrentUser] = useState<ChatCurrentUser | null>(null);
   // Readiness follows the signed-in user's device, however it got running: the first start, a
   // retry after a failed one, or a replacement. Once it runs, the start-up error goes (only it).
@@ -220,7 +234,9 @@ export const Chat: React.FC<ChatProps> = ({
     const check = () => {
       const ready = encryptionReadyFor(userId);
       setE2eeReady(ready);
-      if (ready) setBannerError((b) => (b === E2EE_START_ERROR ? '' : b));
+      if (!ready) return;
+      setStartFailed(false);
+      setBannerError((b) => (b === E2EE_START_ERROR ? '' : b));
     };
     check();
     const offKeys = onRoomKeys(check);
@@ -267,6 +283,10 @@ export const Chat: React.FC<ChatProps> = ({
   const [sfuAvailable, setSfuAvailable] = useState(false);
   const [lobbyByRoom, setLobbyByRoom] = useState<Record<string, LobbyGuest[]>>({});
   const [callSnap, setCallSnap] = useState<HybridCallSnapshot | null>(null);
+  // Until a new person answered, nobody can write to them: the page stays out of sight, and
+  // counts as not looked at, until then. A call's controls are never covered.
+  const cover = callSnap ? null : firstTime;
+  const isActive = shown && !cover;
   const [lostCall, setLostCall] = useState<{ roomId: string; video: boolean; why: string; left: boolean } | null>(null);
   const [callExpanded, setCallExpanded] = useState(false);
   const [joiningCall, setJoiningCall] = useState(false);
@@ -679,9 +699,10 @@ export const Chat: React.FC<ChatProps> = ({
     return Boolean(bucket?.loaded && !bucket.hasGapAfter && !behindRef.current[roomId]);
   }, []);
 
+  /** Nothing is read while the page is out of sight, whatever moved it (a scroll, a resize, news). */
   const readToNewest = useCallback(
     (roomId: string) => {
-      if (isCurrent(roomId)) syncReadCursor(roomId, newestSeq(bucketsRef.current[roomId]));
+      if (isActiveRef.current && isCurrent(roomId)) syncReadCursor(roomId, newestSeq(bucketsRef.current[roomId]));
     },
     [isCurrent, syncReadCursor],
   );
@@ -842,7 +863,7 @@ export const Chat: React.FC<ChatProps> = ({
       el.scrollTop = el.scrollHeight;
       nearBottomRef.current = true;
       setShowJumpLatest(false);
-      if (isActiveRef.current) readToNewest(roomId);
+      readToNewest(roomId);
     },
     [readToNewest],
   );
@@ -1417,15 +1438,17 @@ export const Chat: React.FC<ChatProps> = ({
           if (!cancelled) setE2eeReady(true);
         }, (e: unknown) => {
           if (cancelled) return;
+          const failed = () => { setStartFailed(true); setBannerError(E2EE_START_ERROR); };
           if (e instanceof SignedOut) {
             void sessionState().then(({ state, mark }) => {
               if (cancelled) return;
               if (state === 'ended' || state === 'expired') onAuthRevokedRef.current?.(state === 'expired', mark);
-              else setBannerError(E2EE_START_ERROR); // another tab signed in, for example: the reconnect starts it
+              else failed(); // another tab signed in, for example: the reconnect starts it
             });
-          } else if (!encryptionReadyFor(boot.user.id)) setBannerError(E2EE_START_ERROR);
+          } else if (!encryptionReadyFor(boot.user.id)) failed();
         });
         setCurrentUser(boot.user);
+        setNewcomer(!boot.encryption_set_up);
         setTenantId(boot.tenant?.id || '');
         setTenantName(boot.tenant?.display_name || '');
         setAllowMeetingGuests(Boolean(boot.tenant?.allow_meeting_guests));
@@ -1625,7 +1648,7 @@ export const Chat: React.FC<ChatProps> = ({
       void loadRoomHistory(activeRoomId, hasUnreadDivider);
     } else {
       if (behindRef.current[activeRoomId]) void catchUpRoom(activeRoomId, hasUnreadDivider);
-      else if (isActiveRef.current) readToNewest(activeRoomId);
+      else readToNewest(activeRoomId);
       if (pendingJumpRef.current?.roomId !== activeRoomId) {
         requestAnimationFrame(() => {
           const el = timelineRef.current;
@@ -1965,11 +1988,13 @@ export const Chat: React.FC<ChatProps> = ({
     } catch (e) {
       const error = e instanceof AddedSince
         ? `Since you wrote this, ${memberName(e.userId)} was added to this conversation. Check who is in it before you send this.`
+        : e instanceof NoRecipient && e.why === 'new' && e.userId
+        ? `This message can’t reach ${memberName(e.userId)} yet: they haven’t finished setting up ${names.chat}. It stays here. Send it again once they have.`
         : e instanceof NoRecipient && e.userId
         ? `The encryption identity of ${memberName(e.userId)} changed. Accept the new identity at the top of this conversation, then send this again.`
         : e instanceof Error ? e.message : 'Send failed';
       failSend(m, error);
-      if (e instanceof NoRecipient && e.userId) membersChanged(roomId); // the banner this names
+      if (e instanceof NoRecipient && e.why === 'changed' && e.userId) membersChanged(roomId); // the banner this names
       // Refused is an answer: after a reload it waits for Retry. Anything else (the page going
       // away included) leaves the message as it was kept.
       if (refused(e)) await refuseUnsent(key, error).catch(() => undefined);
@@ -2519,7 +2544,7 @@ export const Chat: React.FC<ChatProps> = ({
   const otherLobbyCount = activeRoomLobby.length - 1;
 
   // The hash names the room on screen, and the service worker skips that room's notifications,
-  // so it is cleared while Chat is hidden behind Settings or a console page.
+  // so it is cleared while Chat is hidden behind Settings, a console page or the first-time question.
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const base = `${window.location.pathname}${window.location.search}`;
@@ -2582,17 +2607,16 @@ export const Chat: React.FC<ChatProps> = ({
     );
   }, []);
 
-  if (loading) {
-    return (
-      <div className="chat-empty-stage" style={{ height: '100dvh' }} role="status">
-        <img src="/app-icon.png" width={36} height={36} alt="" />
-        <p style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem' }}>
-          <Loader2 size={15} className="ky-spin" aria-hidden="true" />
-          <span>Connecting to {title}…</span>
-        </p>
-      </div>
-    );
-  }
+  const connecting = (
+    <div className="chat-empty-stage" style={{ height: '100dvh' }} role="status">
+      <img src="/app-icon.png" width={36} height={36} alt="" />
+      <p style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem' }}>
+        <Loader2 size={15} className="ky-spin" aria-hidden="true" />
+        <span>Connecting to {title}…</span>
+      </p>
+    </div>
+  );
+  if (loading) return connecting;
 
   if (loadError) {
     return (
@@ -2607,7 +2631,27 @@ export const Chat: React.FC<ChatProps> = ({
   }
 
   return (
-    <div className="ky-legal-page ky-chat-page">
+    <>
+    {cover && (
+      <main className="chat-cover">
+        {cover === 'waiting' && !slow && !startFailed ? connecting : (
+          <>
+            <img src="/app-icon.png" width={36} height={36} alt="" />
+            <h1>Welcome to {names.chat}</h1>
+            {cover === 'gate' ? <EncryptionIdentityGate {...identityGate} />
+              : startFailed ? <p role="alert">{E2EE_START_ERROR}</p>
+              : <p role="status">Getting {names.chat} ready is taking longer than usual. It goes on by itself; if it doesn’t, retry.</p>}
+            <div className="chat-empty-actions">
+              {cover === 'waiting' && <button type="button" className="btn-secondary" onClick={() => window.location.reload()}>Retry</button>}
+              {onOpenSettings && <button type="button" className="btn-link" onClick={onOpenSettings}>Settings</button>}
+              {onLogout && <button type="button" className="btn-link" onClick={onLogout}>Sign out</button>}
+            </div>
+          </>
+        )}
+      </main>
+    )}
+    {/* Covered, it keeps its layout, so the conversation is at the right place once it shows. */}
+    <div className="ky-legal-page ky-chat-page" style={cover ? { visibility: 'hidden' } : undefined}>
       <div className={drawerOpen && activeRoom ? 'ky-app ky-app-chat has-drawer' : 'ky-app ky-app-chat'}>
         {/* Persistent remote audio layer so calls stay audible across room switches and Settings */}
         {callSnap && <CallAudioLayer tiles={callSnap.tiles} />}
@@ -2829,7 +2873,7 @@ export const Chat: React.FC<ChatProps> = ({
               </div>
             </header>
 
-            <EncryptionIdentityGate gate={identity} refresh={refreshIdentity} />
+            {!cover && <EncryptionIdentityGate {...identityGate} />}
             {e2eeReady && roomDetail && roomDetail.room.id === activeRoom.id && (
               <IdentityChangedBanner
                 memberIds={roomDetail.members.map((m) => m.user_id).filter((id) => id !== currentUser?.id)}
@@ -3337,7 +3381,7 @@ export const Chat: React.FC<ChatProps> = ({
               </div>
             )}
             {/* Setting up or verifying this device needs no room. */}
-            <EncryptionIdentityGate gate={identity} refresh={refreshIdentity} />
+            {!cover && <EncryptionIdentityGate {...identityGate} />}
 
             <div className="chat-empty-stage">
               <MessageSquarePlus size={36} style={{ color: 'var(--accent)' }} aria-hidden="true" />
@@ -3474,5 +3518,6 @@ export const Chat: React.FC<ChatProps> = ({
       )}
       </div>
     </div>
+    </>
   );
 };

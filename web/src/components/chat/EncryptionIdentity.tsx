@@ -350,9 +350,19 @@ export type GateState = { state: 'loading' } | { state: 'error'; message: string
 /** This device holds the identity, whatever the server shows of it now. */
 const holds = (g: GateState): g is Extract<GateState, { backupFull: boolean }> => 'backupFull' in g;
 
+export interface IdentityGate {
+  gate: GateState;
+  refresh: () => void;
+  /** The person said that they have used Chat before, so the question whether they are new is not
+   * asked again until they press "Check again". */
+  usedBefore: boolean;
+  setUsedBefore: (v: boolean) => void;
+}
+
 /** This device's identity status, kept current once encryption is ready. */
-export function useIdentityStatus(ready: boolean): [GateState, () => void] {
+export function useIdentityStatus(ready: boolean): IdentityGate {
   const [gate, setGate] = useState<GateState>({ state: 'loading' });
+  const [usedBefore, setUsedBefore] = useState(false);
   const refresh = useCallback(() => {
     identityStatus().then(setGate, (e: unknown) => {
       // Asked of a device since replaced: not this page's answer (the new one announces itself).
@@ -369,18 +379,40 @@ export function useIdentityStatus(ready: boolean): [GateState, () => void] {
     const offBackup = onBackupStateChanged((full) => setGate((g) => (holds(g) && g.backupFull !== full ? { ...g, backupFull: full } : g)));
     return () => { offIdentity(); offBackup(); };
   }, [ready, refresh]);
-  return [gate, refresh];
+  return { gate, refresh, usedBefore, setUsedBefore };
 }
 
 /**
- * While this account has no identity or this device is unverified, a banner (it never blocks
- * the page) offers the setup or verification screen. An unverified device receives no room
- * keys, so the banner stays until it is verified. A failed check says so, with Retry.
+ * What takes the page's place until a new person said whether this is their first time (or while
+ * Chat is set up on their yes): nobody can write to them before that. 'gate': the gate asks, or says
+ * what is in the question's way (a failed check, a locked key). 'waiting': it is not known yet
+ * whether to ask. newcomer: the server lists no identity for them; without it only the question itself
+ * covers the page. Once it is settled, a later failed check covers nothing.
  */
-export function EncryptionIdentityGate({ gate, refresh }: { gate: GateState; refresh: () => void }) {
+export function useFirstTimeCover({ gate, usedBefore }: IdentityGate, newcomer: boolean): 'gate' | 'waiting' | null {
   const kr = useKeyringStatus();
-  if (kr.kind !== 'off') return <KeyringGate keyring={kr} gate={gate} refresh={refresh} />;
-  return <RecoveryKeyGate gate={gate} refresh={refresh} />;
+  const [settled, setSettled] = useState(false);
+  const unanswered = gate.state === 'none' && !gate.quarantined && !gate.putBack && !usedBefore;
+  const unknown = gate.state === 'loading' || gate.state === 'error';
+  useEffect(() => {
+    if (!unanswered && !unknown) setSettled(true);
+  }, [unanswered, unknown]);
+  if (kr.kind === 'skipped') return null; // an account without encryption
+  if (unanswered && (kr.kind === 'ready' || kr.kind === 'off')) return 'gate';
+  if (!newcomer || settled || !(unanswered || unknown)) return null;
+  return kr.kind === 'locked' || gate.state === 'error' ? 'gate' : 'waiting';
+}
+
+/**
+ * While this account has no identity or this device is unverified, a banner offers the setup or
+ * verification screen. Only the question to a new person takes the page's place
+ * (useFirstTimeCover). An unverified device receives no room keys, so the banner stays until
+ * it is verified. A failed check says so, with Retry.
+ */
+export function EncryptionIdentityGate(props: IdentityGate) {
+  const kr = useKeyringStatus();
+  if (kr.kind !== 'off') return <KeyringGate keyring={kr} {...props} />;
+  return <RecoveryKeyGate {...props} />;
 }
 
 const LOCK_TEXT: Record<string, string> = {
@@ -405,8 +437,7 @@ const LOCK_ACTION: Record<string, string> = {
  * server's word is all there is for it: a browser that held an identity (known) makes no other,
  * and one that never did asks once. onNew makes the first identity.
  */
-function NoIdentity({ known, onNew, refresh }: { known: boolean; onNew: () => void; refresh: () => void }) {
-  const [usedBefore, setUsedBefore] = useState(false);
+function NoIdentity({ known, onNew, refresh, usedBefore, setUsedBefore }: Omit<IdentityGate, 'gate'> & { known: boolean; onNew: () => void }) {
   const [reset, setReset] = useState(false);
   if (!known && !usedBefore) {
     return (
@@ -491,7 +522,8 @@ export function KeyringLocked({ code, removed }: { code: KeyringLock | 'removed'
   );
 }
 
-function KeyringGate({ keyring, gate, refresh }: { keyring: Exclude<KeyringStatus, { kind: 'off' }>; gate: GateState; refresh: () => void }) {
+function KeyringGate({ keyring, ...props }: IdentityGate & { keyring: Exclude<KeyringStatus, { kind: 'off' }> }) {
+  const { gate, refresh } = props;
   const [failure, setFailure] = useState('');
   const [busy, setBusy] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -528,7 +560,7 @@ function KeyringGate({ keyring, gate, refresh }: { keyring: Exclude<KeyringStatu
   if (keyring.kind === 'locked') return <KeyringLocked code={locked && keyring.code === 'no_key' ? 'removed' : keyring.code} removed={removed} />;
   if (keyring.kind === 'ready' && locked) return <KeyringLocked code="removed" removed={removed} />;
   if (putBack) return <PutBack refresh={refresh} />;
-  if (ask && (none.quarantined || !failure)) return <NoIdentity known={none.quarantined} onNew={() => setIsNew(true)} refresh={refresh} />;
+  if (ask && (none.quarantined || !failure)) return <NoIdentity {...props} known={none.quarantined} onNew={() => setIsNew(true)} />;
   if (failure) {
     return (
       <>
@@ -544,7 +576,7 @@ function KeyringGate({ keyring, gate, refresh }: { keyring: Exclude<KeyringStatu
   }
   if (needs && busy) return <div className="chat-banner chat-banner-info" role="status"><ShieldAlert size={16} aria-hidden="true" /><span>Unlocking encryption…</span></div>;
   // Nothing to unlock: the usual notices, also of a check that failed or has not started yet.
-  return keyring.kind === 'ready' && gate.state !== 'none' && gate.state !== 'unverified' ? <RecoveryKeyGate gate={gate} refresh={refresh} /> : null;
+  return keyring.kind === 'ready' && gate.state !== 'none' && gate.state !== 'unverified' ? <RecoveryKeyGate {...props} /> : null;
 }
 
 export function useKeyringStatus(): KeyringStatus {
@@ -556,7 +588,8 @@ export function useKeyringStatus(): KeyringStatus {
   return s;
 }
 
-function RecoveryKeyGate({ gate, refresh }: { gate: GateState; refresh: () => void }) {
+function RecoveryKeyGate(props: IdentityGate) {
+  const { gate, refresh } = props;
   const [open, setOpen] = useState(false);
   const [reset, setReset] = useState(false);
   const retry = useEncryptionRetry();
@@ -618,7 +651,7 @@ function RecoveryKeyGate({ gate, refresh }: { gate: GateState; refresh: () => vo
   if (gate.state === 'none') {
     return (
       <>
-        <NoIdentity known={gate.quarantined} onNew={() => setOpen(true)} refresh={refresh} />
+        <NoIdentity {...props} known={gate.quarantined} onNew={() => setOpen(true)} />
         {open && <SetUpEncryption onClose={close} onDone={done} />}
       </>
     );

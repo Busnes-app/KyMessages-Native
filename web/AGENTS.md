@@ -197,7 +197,13 @@ Owns user interface components, service worker caching, PWA installation manifes
   error state and Retry) opens verify-this-device (the joiner confirms the comparison
   code before taking keys) or, with no identity on the server (`NoIdentity`, both gates), asks
   whether the user uses Chat for the first time: only "Yes" opens setup, and a browser that held an
-  identity is not asked but told, and a failed attempt asks again; `IdentityStatus` is one state,
+  identity is not asked but told, and a failed attempt asks again. That question covers the page
+  (`Chat.tsx` `cover`, `useFirstTimeCover`), since nobody can write to the person before it is answered:
+  the page behind is hidden and `isActive` false (`readToNewest` marks nothing read, the `#room=` hash is cleared so that the service worker notifies), Settings and Sign out stay, a
+  call is never covered, "No" opens the page with the explanation. Bootstrap `encryption_set_up: false`
+  keeps the cover until the question is answered or turns out not to be needed: "Connecting", after
+  `NEWCOMER_WAIT_MS` or a failed start with Retry, and the gate's own notice for a failed check or a locked
+  key; Settings and Sign out stay. A check that fails after that covers nothing; `IdentityStatus` is one state,
   and only `verified` (checked just now by `CryptoEngine.identityStatus`, as a send checks it) shows
   what is for verified devices: a device its own sends would refuse is `unlisted` (after signing
   again once), a check that could not be finished `unchecked`, each with its notice; `CryptoEngine.requireListed` makes
@@ -251,7 +257,7 @@ Owns user interface components, service worker caching, PWA installation manifes
   - Kept messages that cannot be read show a notice with Try again; they are read once at a time and nothing is sent meanwhile.
   - Messages of a room are encrypted in the order they were written (`unsentSends.ts` `sealInOrder`, in `sendMessage`); the posts that follow may still overtake each other. Who is in the room is asked when Send is pressed, before the key server is asked anything and before the message waits its turn, and is recorded with the message: nobody added since gets it. If that can't be asked, those last seen there before Send was pressed count (never a later message's answer); with none, it fails.
   - While the key server or this device is unavailable (`isTransient`: a 429 or 5xx, no network), sealing is tried again until `SEAL_WAIT_MS` (90 s, the wait behind earlier messages included), after the server's `Retry-After` or a growing pause, both spread by up to a quarter. Nothing has left the browser by then. After the limit the message fails, its requests end (`KeyServer.within`) and the next one has its turn. Nothing goes out after a sign-out (`deviceSession`). The post itself is never repeated without the person.
-  - Only a refusal is recorded (`refused`: a 4xx other than 429, or this device's own, `NoRecipient` included); an unreachable server is not.
+  - Only a refusal is recorded (`refused`: a 4xx other than 429, or this device's own, `NoRecipient` included, whose text names the one other person who has not finished setting up Chat); an unreachable server is not.
   - Only uploaded files are kept: Send waits for uploads, so an unfinished one is never part of a message.
   - `chat/leaveGuard.ts` asks before the page is left only while a message is not kept: until its record is written, when it could not be, and for a guest's message (guests have no store).
   - Tests: `Chat.unsent.test.tsx`, `unsentSends.test.ts`, `crypto/unsent.test.ts`, `e2ee.test.ts`, `browser/unsent.spec.mjs`.

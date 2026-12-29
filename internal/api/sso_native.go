@@ -248,8 +248,13 @@ func (s *Server) handleNativeKeyringExchange(w http.ResponseWriter, r *http.Requ
 		s.writeOrgInactive(w)
 		return
 	}
-	tenant, err := s.store.Chat().GetTenant(r.Context(), orgID)
+	tenant, settingUp, err := s.signInTenant(r.Context(), claims, orgID, generation, true)
+	if settingUp { // nobody passes here
+		s.writeOrgSettingUp(w)
+		return
+	}
 	if errors.Is(err, store.ErrNotFound) {
+		s.auditFailure(r.Context(), "", r, "sso.tenant_inactive", "tenant:"+orgID, `status="unlisted"`)
 		s.writeOrgInactive(w)
 		return
 	}

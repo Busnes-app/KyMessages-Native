@@ -285,12 +285,27 @@ func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request
 			fail(http.StatusForbidden, "Valid organization claim (org_id) is required")
 			return
 		}
-		tenant, err := s.store.Chat().GetTenant(r.Context(), orgID)
+		var tenant *store.Tenant
+		if exportOnly {
+			tenant, err = s.store.Chat().GetTenant(r.Context(), orgID)
+		} else {
+			var settingUp bool
+			tenant, settingUp, err = s.signInTenant(r.Context(), claims, orgID, generation, keyringPK != "")
+			if settingUp && returnTo == "" { // nobody passes here
+				s.writeOrgSettingUp(w)
+				return
+			}
+			if settingUp {
+				s.writeOrgSetUpPage(w, r, returnTo)
+				return
+			}
+		}
 		if exportOnly && (errors.Is(err, store.ErrNotFound) || err == nil && !tenant.ExportOpen) {
 			refuseExport()
 			return
 		}
 		if errors.Is(err, store.ErrNotFound) {
+			s.auditFailure(r.Context(), "", r, "sso.tenant_inactive", "tenant:"+orgID, `status="unlisted"`)
 			fail(http.StatusForbidden, "Organization is suspended or inactive")
 			return
 		}
@@ -303,7 +318,7 @@ func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request
 			fail(http.StatusForbidden, "Organization is suspended or inactive")
 			return
 		}
-		if orgName := humanOrgName(claims.OrgName, orgID); orgName != "" && orgName != tenant.DisplayName && !exportOnly {
+		if orgName := humanOrgName(claims.OrgName, orgID); orgName != "" && !exportOnly && orgName != tenant.DisplayName {
 			if err := s.store.Chat().SetTenantDisplayName(r.Context(), orgID, orgName); err != nil {
 				log.Printf("[SSO] failed to store org display name for %s: %s", orgID, store.LogError(err))
 			}
@@ -407,6 +422,7 @@ func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request
 	}
 	if s.config.Tenancy.IsMultiTenant() {
 		writeSSOLoopCookie(w, "", -1)
+		s.ssoCookie(w, orgSetUpCookie, "", -1)
 	}
 	w.Header().Set("Location", returnTo)
 	w.WriteHeader(http.StatusFound)

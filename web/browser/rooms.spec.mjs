@@ -69,8 +69,8 @@ test('missed and long messages show, in order, and a changed identity is named a
   for (const name of names) rooms.push((await reader.post('/api/v1/rooms', { kind: 'channel', name, topic: '', is_private: false, member_ids: [callee.id] })).room);
   for (const who of [reader, writer]) {
     await who.page.goto('/');
-    await who.open(names[0]);
     await ensureEncryption(who.page);
+    await who.open(names[0]);
   }
   const say = async (name, ...texts) => {
     await writer.open(name);

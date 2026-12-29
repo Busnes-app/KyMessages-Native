@@ -81,9 +81,9 @@ func (s *Server) webSSOReturn(w http.ResponseWriter, r *http.Request, state stri
 }
 
 var ssoErrorPage = template.Must(template.New("sso-error").Parse(`<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Sign-in didn’t finish</title></head>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Sign-in didn’t finish</title>` + ssoPageStyle + `</head>
 <body><main><h1>Sign-in didn’t finish</h1><p>You can try signing in again.</p>
-<a href="{{.}}" style="display:inline-block;padding:.5em .75em;border:1px solid currentColor;border-radius:.25em">Try again</a>
+<a href="{{.}}">Try again</a>
 </main></body></html>`))
 
 func (s *Server) writeSSOError(w http.ResponseWriter, status int, returnTo string) {

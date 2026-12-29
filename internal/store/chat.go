@@ -177,6 +177,7 @@ func (c *chatStore) GetTenant(ctx context.Context, tenantID string) (*Tenant, er
 		return nil, err
 	}
 	t.ExportOpen = evalExportOpen(t.Status, lifecycleRev, dirRev, exportRev, cellServedInt != 0)
+	t.Unlisted = hasDir == 0 && pendingRev == 0 && t.Status == TenantStatusActive
 	t.Status, t.DirectoryReady = evalTenantStatus(
 		t.ID, t.Status, lifecycleRev, pendingRev != 0, hasDir != 0,
 		dirStatus, dirEnabled != 0, dirValid != 0, dirRev,

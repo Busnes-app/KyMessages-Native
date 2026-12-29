@@ -664,20 +664,29 @@ describe('encrypted rooms between two client engines', () => {
     server.join('dm', 'u_alice', 'u_bob');
     const why = () => send('dm', alice, 'x').then(() => 'sent', (e: unknown) => {
       expect(e).toBeInstanceOf(NoRecipient);
-      return [(e as NoRecipient).message, (e as NoRecipient).userId];
+      return [(e as NoRecipient).message, (e as NoRecipient).userId, (e as NoRecipient).why];
     });
-    expect(await why()).toEqual([expect.stringMatching(/has opened KyMessages yet/), '']);
+    const unfinished = [expect.stringMatching(/has finished setting up KyMessages yet/), 'u_bob', 'new'];
+    expect(await why()).toEqual(unfinished);
+    // Opened, and not yet answered whether they are new: their device is listed, their identity is not.
+    const bob = await CryptoEngine.open('u_bob', server.as('u_bob'), await openCryptoStore('u_bob'));
+    opened.push(bob);
+    expect(server.devices.has('u_bob')).toBe(true);
+    expect(await why()).toEqual(unfinished);
+    // More than one such person: nobody is named.
+    server.join('three', 'u_alice', 'u_bob', 'u_carol');
+    await expect(send('three', alice, 'x')).rejects.toMatchObject({ why: 'new', userId: '' });
     // A bot that is not set up is nobody who could open the app.
     server.join('own bot', 'u_alice', 'bot_helper');
     await expect(send('own bot', alice, 'x')).rejects.toThrow(/Try again later/);
 
-    const bob = await device(server, 'u_bob');
+    await verify(server, bob);
     const id = `u_bob\n${bob.deviceId}`;
     const keys = server.oneTimeKeys.get(id)!;
     server.oneTimeKeys.delete(id);
     const fallback = server.fallbackKeys.get(id)!;
     server.fallbackKeys.delete(id);
-    expect(await why()).toEqual([expect.stringMatching(/Try again later/), '']);
+    expect(await why()).toEqual([expect.stringMatching(/Try again later/), '', 'later']);
     server.oneTimeKeys.set(id, keys);
     server.fallbackKeys.set(id, fallback);
     expect(await why()).toBe('sent');
