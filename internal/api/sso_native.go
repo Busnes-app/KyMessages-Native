@@ -248,32 +248,27 @@ func (s *Server) handleNativeKeyringExchange(w http.ResponseWriter, r *http.Requ
 		s.writeOrgInactive(w)
 		return
 	}
-	tenant, settingUp, err := s.signInTenant(r.Context(), orgID)
-	if errors.Is(err, store.ErrNotFound) && !settingUp {
+	tenant, settingUp, err := s.signInTenant(r.Context(), claims, orgID, generation, true)
+	if settingUp { // nobody passes here
+		s.writeOrgSettingUp(w)
+		return
+	}
+	if errors.Is(err, store.ErrNotFound) {
 		s.auditFailure(r.Context(), "", r, "sso.tenant_inactive", "tenant:"+orgID, `status="unlisted"`)
 		s.writeOrgInactive(w)
 		return
 	}
-	if err != nil && !settingUp {
+	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, "Failed to verify organization")
 		return
 	}
-	if !settingUp && (tenant.Status != store.TenantStatusActive || !tenant.DirectoryReady) {
+	if tenant.Status != store.TenantStatusActive || !tenant.DirectoryReady {
 		s.auditFailure(r.Context(), "", r, "sso.tenant_inactive", "tenant:"+orgID, fmt.Sprintf("status=%q", tenant.Status))
 		s.writeOrgInactive(w)
 		return
 	}
 
 	user, err := s.store.Users().GetUserBySSO(r.Context(), "kyidentity", claims.Subject)
-	if settingUp { // nobody passes here
-		if s.maySignInLater(user, err, orgID) {
-			s.writeOrgSettingUp(w)
-			return
-		}
-		s.auditFailure(r.Context(), "", r, "sso.tenant_inactive", "tenant:"+orgID, `status="unlisted"`)
-		s.writeOrgInactive(w)
-		return
-	}
 	if errors.Is(err, store.ErrNotFound) {
 		if !s.config.SSO.AutoProvision {
 			s.writeError(w, http.StatusForbidden, "User account not provisioned")

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky_server_base/internal/auth"
+	"github.com/Busnes-app/ky_server_base/internal/sso"
 	"github.com/Busnes-app/ky_server_base/internal/store"
 )
 
@@ -34,12 +35,17 @@ func neverListed(t *store.Tenant, err error) bool {
 
 // signInTenant is GetTenant for a sign-in. KyIdentity signs in the first person of a new org
 // seconds after it was made, often before the next tenancy sync: an org that KyIdentity's list has
-// never named here is looked up in it at once. settingUp reports that the list could not be read:
-// the org is still unknown, and such a sign-in may wait, never pass. An org the list just read does
-// not name for this server is refused as ever.
-func (s *Server) signInTenant(ctx context.Context, orgID string) (tenant *store.Tenant, settingUp bool, err error) {
+// never named here is looked up in it at once, for a person nothing else stands against.
+// settingUp reports that the list could not be read: the org is still unknown, and such a sign-in
+// may wait, never pass. An org the list just read does not name for this server is refused as ever.
+func (s *Server) signInTenant(ctx context.Context, claims *sso.IdentityClaims, orgID string, generation int64, keyring bool) (tenant *store.Tenant, settingUp bool, err error) {
 	tenant, err = s.store.Chat().GetTenant(ctx, orgID)
 	if !neverListed(tenant, err) {
+		return tenant, false, err
+	}
+	if may, mayErr := s.maySignInLater(ctx, claims, orgID, generation, keyring); mayErr != nil {
+		return nil, false, mayErr
+	} else if !may {
 		return tenant, false, err
 	}
 	wait, cancel := context.WithTimeout(ctx, firstOrgReadWait)
@@ -54,22 +60,51 @@ func (s *Server) signInTenant(ctx context.Context, orgID string) (tenant *store.
 		log.Printf("[SSO] org list not read for a first sign-in: %s", store.LogError(readErr))
 	}
 	tenant, err = s.store.Chat().GetTenant(ctx, orgID)
-	return tenant, readErr != nil && neverListed(tenant, err), err
-}
-
-// maySignInLater reports whether nothing but the missing org stands in the person's way: somebody
-// an ordinary sign-in refuses is refused at once, not after a wait. user and err are GetUserBySSO's.
-func (s *Server) maySignInLater(user *store.User, err error, orgID string) bool {
-	if errors.Is(err, store.ErrNotFound) {
-		return s.config.SSO.AutoProvision
+	if readErr == nil || !neverListed(tenant, err) {
+		return tenant, false, err
 	}
-	return err == nil && user.OrgID == orgID && user.Status == "active"
+	// Their access may have ended during the read.
+	settingUp, mayErr := s.maySignInLater(ctx, claims, orgID, generation, keyring)
+	if mayErr != nil {
+		return nil, false, mayErr
+	}
+	return tenant, settingUp, err
 }
 
-// writeOrgSettingUp answers an app: its sign-in can be tried again in a moment.
+// maySignInLater reports whether nothing but the missing org stands in the person's way. Whom a
+// sign-in refuses anyway is refused at once: no read of the list, no wait. keyring: the sign-in
+// brings a key, so its handoff must name the org too.
+func (s *Server) maySignInLater(ctx context.Context, claims *sso.IdentityClaims, orgID string, generation int64, keyring bool) (bool, error) {
+	if keyring && claims.KeyringHandoff && claims.KeyringOrgID != orgID {
+		return false, nil
+	}
+	user, err := s.store.Users().GetUserBySSO(ctx, "kyidentity", claims.Subject)
+	userID := ""
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		if !s.config.SSO.AutoProvision {
+			return false, nil
+		}
+	case err != nil:
+		return false, err
+	case user.OrgID != orgID || user.Status != "active":
+		return false, nil
+	default:
+		userID = user.ID
+	}
+	err = s.store.Sessions().CheckSSOSignIn(ctx, userID, claims.Subject, orgID,
+		store.SSOSession{Issuer: claims.Issuer, SID: claims.SessionID, IssuedAt: claims.IssuedAt, Generation: generation})
+	if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrSubjectErased) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// writeOrgSettingUp answers an app: it can start a new sign-in in a moment. This one is spent, its
+// code and flow are used.
 func (s *Server) writeOrgSettingUp(w http.ResponseWriter) {
 	w.Header().Set("Retry-After", strconv.Itoa(orgSetUpRetry))
-	s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Your organization is still being set up. Try again in a moment.", "code": "org_setting_up"})
+	s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Your organization is still being set up. Sign in again in a moment.", "code": "org_setting_up"})
 }
 
 const ssoPageStyle = `<style>:root{color-scheme:light dark}body{margin:0;min-height:100vh;display:grid;place-items:center;font:1rem/1.5 system-ui,sans-serif}main{max-width:26rem;padding:1.5rem;text-align:center}h1{font-size:1.4rem}a{display:inline-block;padding:.5em .75em;border:1px solid currentColor;border-radius:.25em;color:inherit}</style>`

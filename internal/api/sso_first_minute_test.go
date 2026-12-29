@@ -248,43 +248,109 @@ func TestFirstSignInUsesWhatAnotherReplicaRead(t *testing.T) {
 	e.assertRefused(t, <-got)
 }
 
-// Nobody whom the sign-in would refuse anyway gets the wait page, and an export-only sign-in never
-// starts a read.
+// Nobody whom the sign-in would refuse anyway gets the wait page or starts a read of the list, and
+// neither does an export-only sign-in.
 func TestNoWaitForPeopleWhoAreRefused(t *testing.T) {
 	t.Parallel()
-	for name, u := range map[string]*store.User{
-		"disabled":             {Status: "disabled", OrgID: newOrg},
-		"deleted":              {Status: "deleted", OrgID: newOrg},
-		"paused":               {Status: store.UserPaused, OrgID: newOrg},
-		"another organisation": {Status: "active", OrgID: suspendOrg},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			e := newFirstMinuteEnv(t)
-			u.ID, u.Username, u.Role, u.SSOProvider, u.SSOSubject = "usr_old", "old", "user", "kyidentity", "sub-old"
-			if err := e.st.Users().CreateUser(context.Background(), u); err != nil {
-				t.Fatal(err)
-			}
-			e.dir.mu.Lock()
-			e.dir.down = true
-			e.dir.mu.Unlock()
-			e.assertRefused(t, e.web(t, e.srv, map[string]any{"sub": "sub-old"}))
-			ex, tok := e.nativeToken(t, "203.0.113.73:1", "sub-old", "sid-1", map[string]any{"sub": "sub-old", "org_id": newOrg})
-			if got := strings.TrimSpace(requestAnswer(ex)); got != "403 org_not_active" || tok != "" {
-				t.Fatalf("app = %s", got)
-			}
-		})
-	}
-	t.Run("not provisioned here", func(t *testing.T) {
+	// refused has the list unreadable, so whoever is let through would wait.
+	refused := func(t *testing.T, claims map[string]any, setUp func(e *firstMinuteEnv), opts ...func(*config.Config)) {
 		t.Parallel()
-		e := newFirstMinuteEnv(t, func(cfg *config.Config) { cfg.SSO.AutoProvision = false })
+		e := newFirstMinuteEnv(t, opts...)
+		setUp(e)
 		e.dir.mu.Lock()
 		e.dir.down = true
 		e.dir.mu.Unlock()
-		e.assertRefused(t, e.web(t, e.srv, nil))
-		if ex, tok := e.nativeToken(t, "203.0.113.74:1", newPerson, "sid-1", map[string]any{"sub": newPerson, "org_id": newOrg}); ex.Code != http.StatusForbidden || tok != "" {
-			t.Fatalf("app: %d %s", ex.Code, ex.Body.String())
+		full := map[string]any{"sub": "sub-old", "org_id": newOrg, "sid": "sid-1"}
+		for k, v := range claims {
+			full[k] = v
 		}
+		e.assertRefused(t, e.idp.completeSignIn(e.srv, e.start(t, xwingPK(t), "/console"), full))
+		ex, tok := e.nativeToken(t, "203.0.113.73:1", "sub-old", "sid-1", full)
+		if got := strings.TrimSpace(requestAnswer(ex)); got != "403 org_not_active" || tok != "" {
+			t.Fatalf("app = %s", got)
+		}
+		if n := e.dir.orgReads.Load(); n != 0 {
+			t.Errorf("%d reads of the org list, want none", n)
+		}
+	}
+	ctx := context.Background()
+	account := func(status, org string) func(*firstMinuteEnv) {
+		return func(e *firstMinuteEnv) {
+			u := &store.User{ID: "usr_old", Username: "old", Role: "user", SSOProvider: "kyidentity", SSOSubject: "sub-old", Status: status, OrgID: org}
+			if err := e.st.Users().CreateUser(ctx, u); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	later := time.Now().Add(time.Hour).Unix()
+	logout := func(sid string) func(*firstMinuteEnv) {
+		return func(e *firstMinuteEnv) {
+			if _, _, err := e.st.Sessions().ApplySSOLogout(ctx, e.idp.issuer, "sub-old", newOrg, sid, "jti-1", later); err != nil && !errors.Is(err, store.ErrNotFound) {
+				t.Error(err)
+			}
+		}
+	}
+	for name, tc := range map[string]struct {
+		claims map[string]any
+		setUp  func(*firstMinuteEnv)
+		opts   []func(*config.Config)
+	}{
+		"disabled":             {setUp: account("disabled", newOrg)},
+		"deleted":              {setUp: account("deleted", newOrg)},
+		"paused":               {setUp: account(store.UserPaused, newOrg)},
+		"another organisation": {setUp: account("active", suspendOrg)},
+		"erased": {setUp: func(e *firstMinuteEnv) {
+			if err := e.st.Chat().RememberErasedSubject(ctx, "sub-old", newOrg); err != nil {
+				t.Error(err)
+			}
+		}},
+		"signed out meanwhile":              {setUp: logout("sid-1")},
+		"signed out meanwhile, has account": {setUp: func(e *firstMinuteEnv) { account("active", newOrg)(e); logout("sid-1")(e) }},
+		"key for another organisation": {setUp: func(*firstMinuteEnv) {}, claims: map[string]any{
+			"keyring_handoff": map[string]any{"org_id": suspendOrg, "keyring_version": "k", "key_version": 1, "delivered": false},
+		}},
+		"not provisioned here": {setUp: func(*firstMinuteEnv) {}, opts: []func(*config.Config){func(cfg *config.Config) { cfg.SSO.AutoProvision = false }}},
+	} {
+		t.Run(name, func(t *testing.T) { refused(t, tc.claims, tc.setUp, tc.opts...) })
+	}
+	t.Run("nobody else", func(t *testing.T) { // the same sign-ins without a reason to refuse
+		t.Parallel()
+		e := newFirstMinuteEnv(t)
+		e.dir.mu.Lock()
+		e.dir.down = true
+		e.dir.mu.Unlock()
+		claims := map[string]any{"sub": "sub-old", "org_id": newOrg, "sid": "sid-1",
+			"keyring_handoff": map[string]any{"org_id": newOrg, "keyring_version": "k", "key_version": 1, "delivered": false}}
+		for _, who := range []string{"new", "has account"} {
+			if w := e.idp.completeSignIn(e.srv, e.start(t, xwingPK(t), "/console"), claims); w.Code != http.StatusOK || w.Header().Get("Refresh") == "" {
+				t.Fatalf("%s: %d %s", who, w.Code, w.Body.String())
+			}
+			if ex, _ := e.nativeToken(t, "203.0.113.73:1", "sub-old", "sid-1", claims); ex.Code != http.StatusServiceUnavailable {
+				t.Fatalf("%s, app: %d %s", who, ex.Code, ex.Body.String())
+			}
+			if who == "new" {
+				account("active", newOrg)(e)
+			}
+		}
+	})
+	t.Run("signed out during the read", func(t *testing.T) {
+		t.Parallel()
+		e := newFirstMinuteEnv(t)
+		slow := make(chan struct{})
+		e.dir.mu.Lock()
+		e.dir.slow = slow
+		e.dir.mu.Unlock()
+		got := make(chan *httptest.ResponseRecorder, 1)
+		go func() { got <- e.web(t, e.srv, map[string]any{"sub": "sub-old", "sid": "sid-1"}) }()
+		for end := time.Now().Add(4 * time.Second); e.dir.orgReads.Load() == 0 && time.Now().Before(end); {
+			time.Sleep(5 * time.Millisecond)
+		}
+		logout("sid-1")(e)
+		e.dir.mu.Lock()
+		e.dir.down = true
+		e.dir.mu.Unlock()
+		close(slow)
+		e.assertRefused(t, <-got)
 	})
 	t.Run("export only", func(t *testing.T) {
 		t.Parallel()

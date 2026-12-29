@@ -232,13 +232,8 @@ func (u *userStore) createSSOUser(ctx context.Context, user *User, signIn SSOSes
 	if err := lockOpenOrg(ctx, u.store, tx, user.OrgID, false); err != nil {
 		return err
 	}
-	var fences int
-	if err := tx.QueryRowContext(ctx, u.store.rebind(`SELECT COUNT(*) FROM sso_subject_revocations r WHERE r.issuer = ? AND r.subject = ? AND r.org_id = ? AND `+subjectFenced),
-		signIn.Issuer, user.SSOSubject, user.OrgID, signIn.SID, signIn.SID, signIn.IssuedAt, signIn.Generation).Scan(&fences); err != nil {
+	if err := checkSubjectFence(ctx, u.store, tx, user.SSOSubject, user.OrgID, signIn); err != nil {
 		return err
-	}
-	if fences > 0 {
-		return ErrNotFound
 	}
 	if err := u.insertUser(ctx, tx, user); err != nil {
 		return err

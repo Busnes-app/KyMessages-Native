@@ -191,7 +191,7 @@ const isMac =
   typeof navigator !== 'undefined' && /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent);
 const SEARCH_HINT = isMac ? '⌘K' : 'Ctrl+K';
 
-/** How long a new person sees "Connecting" while this browser finds out whether to ask them. */
+/** After this long "Connecting" says that it takes longer than usual, and offers Retry. */
 const NEWCOMER_WAIT_MS = 10_000;
 
 const E2EE_START_ERROR = 'Encryption could not start in this browser, so messages cannot be sent or read.';
@@ -218,9 +218,10 @@ export const Chat: React.FC<ChatProps> = ({
   const firstTime = useFirstTimeQuestion(identityGate);
   // The server lists no encryption identity for this person: they are about to be asked.
   const [newcomer, setNewcomer] = useState(false);
+  const [slow, setSlow] = useState(false);
   useEffect(() => {
     if (!newcomer) return;
-    const timer = setTimeout(() => setNewcomer(false), NEWCOMER_WAIT_MS);
+    const timer = setTimeout(() => setSlow(true), NEWCOMER_WAIT_MS);
     return () => clearTimeout(timer);
   }, [newcomer]);
   const [currentUser, setCurrentUser] = useState<ChatCurrentUser | null>(null);
@@ -697,9 +698,10 @@ export const Chat: React.FC<ChatProps> = ({
     return Boolean(bucket?.loaded && !bucket.hasGapAfter && !behindRef.current[roomId]);
   }, []);
 
+  /** Nothing is read while the page is out of sight, whatever moved it (a scroll, a resize, news). */
   const readToNewest = useCallback(
     (roomId: string) => {
-      if (isCurrent(roomId)) syncReadCursor(roomId, newestSeq(bucketsRef.current[roomId]));
+      if (isActiveRef.current && isCurrent(roomId)) syncReadCursor(roomId, newestSeq(bucketsRef.current[roomId]));
     },
     [isCurrent, syncReadCursor],
   );
@@ -860,7 +862,7 @@ export const Chat: React.FC<ChatProps> = ({
       el.scrollTop = el.scrollHeight;
       nearBottomRef.current = true;
       setShowJumpLatest(false);
-      if (isActiveRef.current) readToNewest(roomId);
+      readToNewest(roomId);
     },
     [readToNewest],
   );
@@ -1645,7 +1647,7 @@ export const Chat: React.FC<ChatProps> = ({
       void loadRoomHistory(activeRoomId, hasUnreadDivider);
     } else {
       if (behindRef.current[activeRoomId]) void catchUpRoom(activeRoomId, hasUnreadDivider);
-      else if (isActiveRef.current) readToNewest(activeRoomId);
+      else readToNewest(activeRoomId);
       if (pendingJumpRef.current?.roomId !== activeRoomId) {
         requestAnimationFrame(() => {
           const el = timelineRef.current;
@@ -2541,11 +2543,11 @@ export const Chat: React.FC<ChatProps> = ({
   const otherLobbyCount = activeRoomLobby.length - 1;
 
   // The hash names the room on screen, and the service worker skips that room's notifications,
-  // so it is cleared while Chat is hidden behind Settings or a console page.
+  // so it is cleared while Chat is hidden behind Settings, a console page or the first-time question.
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const base = `${window.location.pathname}${window.location.search}`;
-    if (!shown) {
+    if (!isActive) {
       if (window.location.hash.startsWith('#room=')) window.history.replaceState(null, '', base);
       return;
     }
@@ -2554,7 +2556,7 @@ export const Chat: React.FC<ChatProps> = ({
     if (window.location.hash !== nextHash) {
       window.history.replaceState(null, '', `${base}${nextHash}`);
     }
-  }, [activeRoomId, shown]);
+  }, [activeRoomId, isActive]);
 
   useEffect(() => {
     if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
@@ -2631,12 +2633,14 @@ export const Chat: React.FC<ChatProps> = ({
     <>
     {cover && (
       <main className="chat-cover">
-        {cover === 'connecting' ? connecting : (
+        {cover === 'connecting' && !slow ? connecting : (
           <>
             <img src="/app-icon.png" width={36} height={36} alt="" />
             <h1>Welcome to {names.chat}</h1>
-            <EncryptionIdentityGate {...identityGate} />
+            {cover === 'question' ? <EncryptionIdentityGate {...identityGate} />
+              : <p role="status">Getting {names.chat} ready is taking longer than usual. It goes on by itself; if it doesn’t, retry.</p>}
             <div className="chat-empty-actions">
+              {cover === 'connecting' && <button type="button" className="btn-secondary" onClick={() => window.location.reload()}>Retry</button>}
               {onOpenSettings && <button type="button" className="btn-link" onClick={onOpenSettings}>Settings</button>}
               {onLogout && <button type="button" className="btn-link" onClick={onLogout}>Sign out</button>}
             </div>

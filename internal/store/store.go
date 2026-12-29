@@ -484,6 +484,10 @@ type UserStore interface {
 // SessionStore defines repository operations for active login sessions.
 type SessionStore interface {
 	SSOGeneration(ctx context.Context) (int64, error)
+	// CheckSSOSignIn asks, without changing anything, what issuing the session would: ErrNotFound when
+	// a logout or directory event has ended the sign-in, ErrSubjectErased for an erased person. userID
+	// is "" without an account. It holds no lock: only issuing one decides.
+	CheckSSOSignIn(ctx context.Context, userID, subject, orgID string, signIn SSOSession) error
 	ApplySSOLogout(ctx context.Context, issuer, subject, orgID, sid, jti string, issuedAt int64) (string, []string, error)
 	// EndExportSessions ends the export-only sessions a logout caused by the org names, as expired, and
 	// refuses such a sign-in under way. It answers the logout's account: "" when there is none,

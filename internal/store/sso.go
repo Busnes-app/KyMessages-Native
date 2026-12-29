@@ -54,6 +54,36 @@ func checkSSOFence(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string,
 	return nil
 }
 
+// checkSubjectFence is checkSSOFence for a person without an account.
+func checkSubjectFence(ctx context.Context, st *SQLStore, tx *sql.Tx, subject, orgID string, binding SSOSession) error {
+	var fences int
+	err := tx.QueryRowContext(ctx, st.rebind(`SELECT COUNT(*) FROM sso_subject_revocations r WHERE r.issuer = ? AND r.subject = ? AND r.org_id = ? AND `+subjectFenced),
+		binding.Issuer, subject, orgID, binding.SID, binding.SID, binding.IssuedAt, binding.Generation).Scan(&fences)
+	if err == nil && fences > 0 {
+		return ErrNotFound
+	}
+	return err
+}
+
+func (s *sessionStore) CheckSSOSignIn(ctx context.Context, userID, subject, orgID string, signIn SSOSession) error {
+	tx, err := s.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var erased int
+	if err := tx.QueryRowContext(ctx, s.store.rebind(`SELECT COUNT(*) FROM erased_subjects WHERE subject = ?`), subject).Scan(&erased); err != nil {
+		return err
+	}
+	if erased > 0 {
+		return ErrSubjectErased
+	}
+	if userID == "" {
+		return checkSubjectFence(ctx, s.store, tx, subject, orgID, signIn)
+	}
+	return checkSSOFence(ctx, s.store, tx, userID, signIn)
+}
+
 // The identity row exists before an account does. Both logout and grant issuance lock it
 // before the user row, so first-login provisioning cannot race past a logout fence.
 func lockSSOIdentity(ctx context.Context, st *SQLStore, tx *sql.Tx, subject, orgID string) error {

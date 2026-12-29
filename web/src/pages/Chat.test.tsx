@@ -779,7 +779,10 @@ describe('Native Chat page', () => {
       expect(screen.queryByRole('heading', { name: /general/ })).toBeNull();
       fireEvent.keyDown(window, { key: 'k', metaKey: true });
       expect(screen.queryByRole('dialog')).toBeNull();
-      // What they have not seen is not read.
+      // What they have not seen is not read, also when the hidden list scrolls. The room is not named as
+      // the one on screen either: the service worker would keep its notifications back.
+      expect(window.location.hash).toBe('');
+      fireEvent.scroll(document.querySelector('.chat-timeline')!);
       await act(() => new Promise((r) => setTimeout(r, 50)));
       window.dispatchEvent(new Event('pagehide')); // sends what waits to be sent
       expect(reads).toBe(0);
@@ -791,6 +794,7 @@ describe('Native Chat page', () => {
       act(() => setFakeIdentity({ state: 'verified', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false }));
       expect(await screen.findByRole('textbox', { name: 'Message input' })).toBeTruthy();
       expect(screen.queryByText(/Is this your first time using/)).toBeNull();
+      expect(window.location.hash).toBe('#room=rm_gen');
       await waitFor(() => {
         window.dispatchEvent(new Event('pagehide'));
         expect(reads).toBe(1);
@@ -813,7 +817,7 @@ describe('Native Chat page', () => {
       expect(composer()).toBeNull();
     });
 
-    it('waits for the question only when the server lists no identity, and not for long', async () => {
+    it('waits for the question only when the server lists no identity, and is not stuck when it takes long', async () => {
       const never = vi.spyOn(fakeE2EE, 'identityStatus').mockReturnValue(new Promise(() => undefined));
       serve(true);
       const { unmount } = render(<Chat />);
@@ -827,17 +831,30 @@ describe('Native Chat page', () => {
       vi.useFakeTimers({ shouldAdvanceTime: true });
       try {
         serve(false);
-        render(<Chat />);
+        const settings = vi.fn();
+        const signOut = vi.fn();
+        render(<Chat onOpenSettings={settings} onLogout={signOut} />);
         await screen.findByText('Morning team!');
         expect(screen.getByText(/^Connecting to/)).toBeTruthy();
         expect(composer()).toBeNull();
         act(() => void vi.advanceTimersByTime(10_000));
-        expect(composer()).toBeTruthy();
+        expect(screen.getByText(/taking longer than usual/)).toBeTruthy();
         expect(screen.queryByText(/^Connecting to/)).toBeNull();
+        expect(composer()).toBeNull(); // nobody can write to them yet
+        expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
+        fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+        expect([settings.mock.calls.length, signOut.mock.calls.length]).toEqual([1, 1]);
+        // It goes on by itself.
+        never.mockRestore();
+        act(() => setFakeIdentity({ state: 'none', quarantined: false }));
+        await yes();
+        expect(screen.queryByText(/taking longer than usual/)).toBeNull();
+        expect(composer()).toBeNull();
       } finally {
         vi.useRealTimers();
+        never.mockRestore();
       }
-      expect(never).toHaveBeenCalled();
     });
 
     it('sees at once that encryption could not start', async () => {

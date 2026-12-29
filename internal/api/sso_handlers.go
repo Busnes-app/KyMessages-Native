@@ -279,7 +279,6 @@ func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request
 		s.auditFailure(r.Context(), "", r, "sso.export_only_refused", "tenant:"+orgID, "")
 		fail(http.StatusForbidden, "Organization is suspended or inactive")
 	}
-	settingUp := false
 	if s.config.Tenancy.IsMultiTenant() {
 		if !config.IsCanonicalUUID(orgID) {
 			s.auditFailure(r.Context(), "", r, "sso.missing_org_id", "session", fmt.Sprintf("subject=%q", claims.Subject))
@@ -290,27 +289,36 @@ func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request
 		if exportOnly {
 			tenant, err = s.store.Chat().GetTenant(r.Context(), orgID)
 		} else {
-			tenant, settingUp, err = s.signInTenant(r.Context(), orgID)
+			var settingUp bool
+			tenant, settingUp, err = s.signInTenant(r.Context(), claims, orgID, generation, keyringPK != "")
+			if settingUp && returnTo == "" { // nobody passes here
+				s.writeOrgSettingUp(w)
+				return
+			}
+			if settingUp {
+				s.writeOrgSetUpPage(w, r, returnTo)
+				return
+			}
 		}
 		if exportOnly && (errors.Is(err, store.ErrNotFound) || err == nil && !tenant.ExportOpen) {
 			refuseExport()
 			return
 		}
-		if errors.Is(err, store.ErrNotFound) && !settingUp {
+		if errors.Is(err, store.ErrNotFound) {
 			s.auditFailure(r.Context(), "", r, "sso.tenant_inactive", "tenant:"+orgID, `status="unlisted"`)
 			fail(http.StatusForbidden, "Organization is suspended or inactive")
 			return
 		}
-		if err != nil && !settingUp {
+		if err != nil {
 			fail(http.StatusInternalServerError, "Failed to verify organization")
 			return
 		}
-		if !exportOnly && !settingUp && (tenant.Status != store.TenantStatusActive || !tenant.DirectoryReady) {
+		if !exportOnly && (tenant.Status != store.TenantStatusActive || !tenant.DirectoryReady) {
 			s.auditFailure(r.Context(), "", r, "sso.tenant_inactive", "tenant:"+orgID, fmt.Sprintf("status=%q", tenant.Status))
 			fail(http.StatusForbidden, "Organization is suspended or inactive")
 			return
 		}
-		if orgName := humanOrgName(claims.OrgName, orgID); orgName != "" && !exportOnly && !settingUp && orgName != tenant.DisplayName {
+		if orgName := humanOrgName(claims.OrgName, orgID); orgName != "" && !exportOnly && orgName != tenant.DisplayName {
 			if err := s.store.Chat().SetTenantDisplayName(r.Context(), orgID, orgName); err != nil {
 				log.Printf("[SSO] failed to store org display name for %s: %s", orgID, store.LogError(err))
 			}
@@ -318,18 +326,6 @@ func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request
 	}
 	// Accounts are matched by subject only; a username never links to an existing account.
 	user, err := s.store.Users().GetUserBySSO(r.Context(), "kyidentity", claims.Subject)
-	if settingUp { // nobody passes here
-		switch {
-		case !s.maySignInLater(user, err, orgID):
-			s.auditFailure(r.Context(), "", r, "sso.tenant_inactive", "tenant:"+orgID, `status="unlisted"`)
-			fail(http.StatusForbidden, "Organization is suspended or inactive")
-		case returnTo == "":
-			s.writeOrgSettingUp(w)
-		default:
-			s.writeOrgSetUpPage(w, r, returnTo)
-		}
-		return
-	}
 	if errors.Is(err, store.ErrNotFound) {
 		if exportOnly {
 			refuseExport() // nobody without an account has anything to export
