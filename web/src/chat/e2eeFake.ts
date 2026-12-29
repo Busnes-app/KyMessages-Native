@@ -101,6 +101,7 @@ export const lostAtSignOut = async (_userId: string) => ({ keys: false, unsent: 
 export const finishKeyBackup = lostAtSignOut;
 export const retireDevice = () => ({
   wait: Promise.resolve(true),
+  unsaved: () => false,
   replaceIfRetired: async () => undefined,
 });
 export const abandonDevice = async () => undefined;

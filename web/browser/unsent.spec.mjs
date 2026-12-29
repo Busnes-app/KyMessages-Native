@@ -147,6 +147,15 @@ test('sign-out asks about a message that was not sent, and staying lets Retry se
   await expect(chat.getByText('not sent yet')).toHaveCount(1);
   expect((await (await page.request.get(`/api/v1/rooms/${room.id}/messages?limit=50`)).json()).messages).toHaveLength(1);
 
+  // A message only another tab holds (chat/leaveGuard.ts) counts too.
+  const other = await context.newPage();
+  await other.goto('/');
+  await expect(other.getByRole('region', { name: 'Conversation' })).toBeVisible();
+  await other.evaluate(() => { void navigator.locks.request('kymessages-held:other-tab', { mode: 'shared' }, () => new Promise(() => {})); });
   await signOut.click();
+  await expect(question).toBeVisible({ timeout: 10_000 });
+  await question.getByRole('button', { name: 'Sign out anyway' }).click();
   await expect(page.getByLabel('Username')).toBeVisible({ timeout: 15_000 });
+  await expect(other.getByLabel('Username')).toBeVisible({ timeout: 15_000 });
+  expect(await page.evaluate(() => localStorage.getItem('kymessages-signing-out'))).toBeNull(); // sends are free again
 });

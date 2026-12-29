@@ -140,11 +140,15 @@ Owns user interface components, service worker caching, PWA installation manifes
   waits (`finishKeyBackup`: mailbox, `bq:`, `bqf:`, `bqr:`; at most `BACKUP_MS`, 5 s, and only to
   the backup of the identity this device verified). If keys are left, or the attempt failed in a
   store with an identity, or messages are unsent (`unsentKeys` in the store, `leaveGuard`'s
-  `heldKeys` for those not kept), `App.tsx` asks (`SignOutAnyway`) before anything is retired or deleted.
+  `heldInTabs` for those not kept, a shared Web Lock each), `App.tsx` asks (`SignOutAnyway`) before anything is retired or deleted.
   A store that cannot be read in time counts as keys left (`unread`). Chat sends nothing new from the
-  click on (`signingOut`). Between delisting and deleting the device `retireDevice` sends once more
-  what came in since (`LAST_BACKUP_MS`), and before the logout `lostAtSignOut` looks again: only what
-  the person has not already given up is asked about, and staying then gives this browser a new device.
+  click on (`signingOut`), the other tabs from the retirement on (`holdSends`, at most a minute).
+  Between delisting and deleting the device `retireDevice` sends once more what came in since
+  (`LAST_BACKUP_MS`). If either did not finish it leaves the device and its mailbox in place
+  (`unsaved`) until the person gave them up (`retireDevice(true)`). Before the logout
+  `lostAtSignOut` looks again, and after every answer: only what the person has not already given up
+  is asked about. Staying then gives this browser a new device, after the old mailbox was read
+  (`MAIL_TRIES`).
   Without a running device (`must_change_password`, export-only) it only looks. Every other way out
   (`auth.revoked`, `reason: "ended"`, a password change, another tab, another account, the 30 days)
   neither waits nor asks, and closes an open question. Sign-out takes the device off the signed device
@@ -271,7 +275,7 @@ Owns user interface components, service worker caching, PWA installation manifes
   - While an open hosted keyring still verifies this device, a send waits for that (`onceVerified`, at most `VERIFY_WAIT_MS`, 10 s) and is tried once more. Without an open keyring, or once another device took this one off the list, it fails at once.
   - Only a refusal is recorded (`refused`: a 4xx other than 429, or this device's own, `NoRecipient` included, whose text names the one other person who has not finished setting up Chat); an unreachable server is not.
   - Only uploaded files are kept: Send waits for uploads, so an unfinished one is never part of a message.
-  - A sign-out the person chose counts them and asks first (`finishKeyBackup`); nothing of them outlives the sign-out.
+  - A sign-out the person chose counts them and asks first (`lostAtSignOut`); nothing of them outlives the sign-out.
   - `chat/leaveGuard.ts` asks before the page is left only while a message is not kept: until its record is written, when it could not be, and for a guest's message (guests have no store).
   - Tests: `Chat.unsent.test.tsx`, `unsentSends.test.ts`, `crypto/unsent.test.ts`, `e2ee.test.ts`, `browser/unsent.spec.mjs`.
 - `Chat.tsx` deduplicates `POST /api/v1/rooms/{id}/read` per room via `lastSentReadSeq` (seeded from bootstrap, `read.sync`, and own message confirmations whose server-side `CreateMessage` already advances the cursor) and debounces live read-cursor updates by 1.5 s, flushing pending cursors on room switch, tab hide (`visibilitychange`), `pagehide`, and unmount (`Chat.test.tsx`).

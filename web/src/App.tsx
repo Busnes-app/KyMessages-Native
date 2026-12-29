@@ -26,6 +26,7 @@ import { errorMessage, secureFetch } from './api';
 import { browserPushEndpoint, closeShownNotifications, forgetNotifications } from './chat/push';
 import { announceSignOut, closeSearchIndex, forgetOtherSearchIndexes, forgetSearchIndex, onSignOutElsewhere, type SessionOver } from './chat/searchIndex';
 import { abandonDevice, closeDevice, forgetCryptoStore, finishKeyBackup, forgetOtherCryptoStores, lostAtSignOut, retireDevice, type LostAtSignOut } from './chat/e2ee';
+import { holdSends, releaseSends } from './chat/leaveGuard';
 import { allDone, dataMark, endData, mustDelete, ownMark, setTimeLimit, signInOf, someoneElse, startData, type Mark, type SignedIn } from './localData';
 import { parseSessionKeyring, parseSettings, parseSignIn, parseUser, type SessionUser, type SiteSettings } from './dto';
 import { closeKeyring, forgetKey, initKeyring } from './chat/keyring';
@@ -108,6 +109,11 @@ export const App: React.FC = () => {
   const signingOut = useRef<symbol | undefined>(undefined);
   const [leaving, setLeaving] = useState(false);
   const [askSignOut, setAskSignOut] = useState<{ lost: LostAtSignOut; answer: (anyway: boolean) => void } | null>(null);
+  // This tab leaves without an answer: the sign-out that asked ends too.
+  const dropQuestion = () => setAskSignOut((q) => {
+    q?.answer(false);
+    return null;
+  });
 
   // Leaving the signed-in app: unmount it (so nothing reopens the search index), then clean up and say
   // if that failed, so a shared browser is not left holding readable history. Nothing is touched once
@@ -116,7 +122,7 @@ export const App: React.FC = () => {
     signedInRef.current = false;
     signingOut.current = undefined;
     setLeaving(false);
-    setAskSignOut(null);
+    dropQuestion();
     setActiveCallSummary(null);
     setSuiteApps([]);
     setManualHostedSignIn(true);
@@ -154,7 +160,7 @@ export const App: React.FC = () => {
       setLoading(true);
       setUser(null);
       setLeaving(false);
-      setAskSignOut(null);
+      dropQuestion();
     });
     closeKeyring();
     closeDevice();
@@ -393,18 +399,28 @@ export const App: React.FC = () => {
       const pushEndpoint = await browserPushEndpoint();
       // The device's keys go before the session does; its local store goes either way below.
       // An export-only sign-in cannot delete a device: it is retired after the next full sign-in.
-      retirement = exportOnly ? undefined : retireDevice();
-      const retired = await retirement?.wait;
+      await holdSends(); // in every tab
+      if (signingOut.current !== run) return;
+      retirement = exportOnly ? undefined : retireDevice(lost.keys);
+      let retired = await retirement?.wait;
       // Another tab may have written a message meanwhile, or a last key may not have got through:
-      // asked about once more, if it is not what the person already gave up.
-      if (id !== undefined) {
-        const now = await lostAtSignOut(id).catch(() => unknown);
+      // asked about again, if it is not what the person already gave up.
+      for (let known = lost; id !== undefined;) {
+        const now = await lostAtSignOut(id, !retirement?.unsaved()).catch(() => unknown);
         if (signingOut.current !== run) return;
-        const more = (now.keys && !lost.keys) || (now.unread && !lost.unread) || now.unsent.some((k) => !lost.unsent.includes(k));
-        if (more && !(await mayLose(run, now))) {
-          void retirement?.replaceIfRetired().catch(() => undefined);
+        if (!((now.keys && !known.keys) || (now.unread && !known.unread) || now.unsent.some((k) => !known.unsent.includes(k)))) break;
+        if (!(await mayLose(run, now))) {
+          if (signedInRef.current) void retirement?.replaceIfRetired().catch(() => undefined);
           return;
         }
+        known = now;
+        await holdSends(); // the answer may have taken longer than the hold lasts
+        if (signingOut.current !== run) return;
+      }
+      if (retirement?.unsaved()) { // left in place until the person had decided
+        retirement = retireDevice(true);
+        retired = await retirement.wait;
+        if (signingOut.current !== run) return;
       }
       const over: Leaving = { device: retired ? forgetCryptoStore : abandonDevice, seen: dataMark(), say: 'signed-out' };
       const logout = () => secureFetch('/api/auth/logout', {
@@ -434,6 +450,7 @@ export const App: React.FC = () => {
       void retirement?.replaceIfRetired().catch(() => undefined);
       setError(`You are still signed in: ${err instanceof Error ? err.message : 'sign-out failed'}`);
     } finally {
+      releaseSends();
       endSignOut(run);
     }
   };

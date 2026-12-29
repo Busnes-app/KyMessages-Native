@@ -774,7 +774,9 @@ describe('retirement from the signed device list', () => {
       return json({ error: `unexpected ${url}` }, 404);
     }));
     const e = await startE2EE('u_alice');
-    expect(await retireDevice().wait).toBe(true);
+    const first = retireDevice(); // cannot sign itself off the list, so keys may still come
+    expect([await first.wait, first.unsaved(), deleted]).toEqual([false, true, []]);
+    expect(await retireDevice(true).wait).toBe(true);
     expect(deleted).toEqual([e.deviceId]);
     expect(pendingRetirements()).toEqual([expect.objectContaining({ device_id: e.deviceId, deleted: true, delisted: false })]);
     await forgetCryptoStore();
@@ -825,7 +827,7 @@ describe('retirement from the signed device list', () => {
     vi.useFakeTimers({ toFake: ['setTimeout'] });
     let retiring: ReturnType<typeof retireDevice>;
     try {
-      retiring = retireDevice();
+      retiring = retireDevice(true);
       await vi.advanceTimersByTimeAsync(RETIRE_MS);
     } finally {
       vi.useRealTimers();
@@ -1028,7 +1030,7 @@ describe('Round 4: retirement races', () => {
     vi.useFakeTimers({ toFake: ['setTimeout'] });
     let repaired: Promise<void>;
     try {
-      const retiring = retireDevice();
+      const retiring = retireDevice(true);
       await vi.advanceTimersByTimeAsync(RETIRE_MS);
       expect(await retiring.wait).toBe(false);
       repaired = retiring.replaceIfRetired();
@@ -1278,6 +1280,48 @@ describe('signing out with keys that are not in the key backup yet', () => {
     await startE2EE('u_alice');
     await restoreIdentity(t.recoveryKey);
     expect((await openMessage(late)).body).toBe('late');
+  });
+
+  it('reads the mailbox before it replaces the device of someone who stays', async () => {
+    const t = await closedTooSoon();
+    let down = false;
+    vi.stubGlobal('fetch', vi.fn(httpFake(t.server, 'u_alice', { fn: (method, path) =>
+      down && method === 'GET' && path.startsWith('/api/v1/to-device') ? json({ error: 'down' }, 503) : undefined })));
+    const old = await startE2EE('u_alice');
+    expect(await finishKeyBackup('u_alice')).toEqual(nothing);
+    const bob = await CryptoEngine.open('u_bob', t.server.as('u_bob'), await openCryptoStore('u_bob'));
+    await bob.memberLeft('r1');
+    const late = parseMessage({ id: 'm2', room_id: 'r1', sender_id: 'u_bob', encoding: 'e2ee_room_v1', body: await bob.encrypt('r1', { type: 'text', body: 'late' }) });
+    bob.close();
+    down = true;
+    const retiring = retireDevice();
+    expect([await retiring.wait, retiring.unsaved()]).toEqual([false, true]);
+    const stayed = retiring.replaceIfRetired(); // its first try still fails
+    await new Promise((r) => setTimeout(r, 200));
+    down = false;
+    await stayed;
+    expect((await startE2EE('u_alice')).deviceId).not.toBe(old.deviceId);
+    expect((await openMessage(late)).body).toBe('late');
+  });
+
+  it('keeps the device, and the keys in its mailbox, while the last read of them has no answer', async () => {
+    const t = await closedTooSoon();
+    let stall = false;
+    vi.stubGlobal('fetch', vi.fn(httpFake(t.server, 'u_alice', { fn: (method, path) =>
+      stall && method === 'GET' && path.startsWith('/api/v1/to-device') ? new Promise<undefined>(() => {}) : undefined })));
+    const e = await startE2EE('u_alice');
+    expect(await finishKeyBackup('u_alice')).toEqual(nothing);
+    const bob = await CryptoEngine.open('u_bob', t.server.as('u_bob'), await openCryptoStore('u_bob'));
+    await bob.memberLeft('r1');
+    await bob.encrypt('r1', { type: 'text', body: 'late' }); // its key reaches the mailbox
+    bob.close();
+    stall = true;
+    const first = retireDevice();
+    expect([await first.wait, first.unsaved()]).toEqual([false, true]);
+    expect(t.server.devices.get('u_alice')?.has(e.deviceId)).toBe(true);
+    expect(await lostAtSignOut('u_alice', !first.unsaved())).toEqual(keysLeft);
+    expect(await retireDevice(true).wait).toBe(true); // the person gave them up
+    expect(t.server.devices.get('u_alice')?.has(e.deviceId)).toBe(false);
   });
 
   it('counts messages that were not sent, kept in the store or only on this page', async () => {

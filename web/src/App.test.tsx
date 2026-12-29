@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { App } from './App';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { sendsHeld } from './chat/leaveGuard';
 import { finishKeyBackup, lostAtSignOut, retireDevice, type LostAtSignOut } from './chat/e2ee';
 import { browserPushEndpoint, forgetNotifications } from './chat/push';
 
@@ -10,7 +11,7 @@ vi.mock('./chat/e2ee', async () => ({
   ...await import('./chat/e2eeFake'),
   finishKeyBackup: vi.fn(async () => ({ keys: false, unsent: [] })),
   lostAtSignOut: vi.fn(async () => ({ keys: false, unsent: [] })),
-  retireDevice: vi.fn(() => ({ wait: Promise.resolve(true), replaceIfRetired: async () => undefined })),
+  retireDevice: vi.fn(() => ({ wait: Promise.resolve(true), unsaved: () => false, replaceIfRetired: async () => undefined })),
 }));
 vi.mock('./chat/push', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./chat/push')>()),
@@ -111,7 +112,7 @@ it('signs out anyway when the person says so', async () => {
 describe('what turns up while the device is being retired', () => {
   const run = async (first: LostAtSignOut, then: LostAtSignOut) => {
     const replaceIfRetired = vi.fn(async () => undefined);
-    vi.mocked(retireDevice).mockReturnValueOnce({ wait: Promise.resolve(true), replaceIfRetired });
+    vi.mocked(retireDevice).mockReturnValueOnce({ wait: Promise.resolve(true), unsaved: () => false, replaceIfRetired });
     vi.mocked(finishKeyBackup).mockResolvedValueOnce(first);
     vi.mocked(lostAtSignOut).mockResolvedValueOnce(then);
     const logout = vi.fn(async () => json({ logged_out: true }));
@@ -137,6 +138,52 @@ describe('what turns up while the device is being retired', () => {
     expect(await screen.findByLabelText('Username')).toBeTruthy();
     expect(t.logout).toHaveBeenCalledOnce();
   });
+});
+
+it('leaves the device in place until the person decides about keys that may still wait for it', async () => {
+  const replaceIfRetired = vi.fn(async () => undefined);
+  const logout = vi.fn(async () => json({ logged_out: true }));
+  stubServer(logout, withId);
+  render(<App />);
+  const attempt = () => {
+    vi.mocked(retireDevice).mockClear();
+    vi.mocked(retireDevice).mockReturnValueOnce({ wait: Promise.resolve(false), unsaved: () => true, replaceIfRetired });
+    vi.mocked(lostAtSignOut).mockResolvedValueOnce(keysLeft);
+  };
+  attempt();
+  await clickSignOut();
+  fireEvent.click(await screen.findByRole('button', { name: 'Stay signed in' }));
+  await waitFor(() => expect(replaceIfRetired).toHaveBeenCalledOnce());
+  expect(lostAtSignOut).toHaveBeenLastCalledWith(withId.user.id, false);
+  expect(vi.mocked(retireDevice).mock.calls).toEqual([[false]]);
+  expect(logout).not.toHaveBeenCalled();
+
+  attempt();
+  await clickSignOut();
+  fireEvent.click(await screen.findByRole('button', { name: 'Sign out anyway' }));
+  expect(await screen.findByLabelText('Username')).toBeTruthy();
+  expect(vi.mocked(retireDevice).mock.calls).toEqual([[false], [true]]);
+});
+
+it('stops new sends in every tab before the last look, until the sign-out is over', async () => {
+  const held: boolean[] = [];
+  vi.mocked(lostAtSignOut).mockImplementationOnce(async () => {
+    held.push(sendsHeld());
+    return { keys: false, unsent: ['late'] };
+  }).mockImplementationOnce(async () => {
+    held.push(sendsHeld());
+    return { keys: false, unsent: ['late'] };
+  });
+  stubServer(async () => {
+    held.push(sendsHeld());
+    return json({ logged_out: true });
+  }, withId);
+  render(<App />);
+  await clickSignOut();
+  fireEvent.click(await screen.findByRole('button', { name: 'Sign out anyway' }));
+  expect(await screen.findByLabelText('Username')).toBeTruthy();
+  expect(held).toEqual([true, true, true]); // looked again after the answer
+  await waitFor(() => expect(sendsHeld()).toBe(false));
 });
 
 it('asks on the screen for a new password too', async () => {
@@ -180,7 +227,7 @@ it.each(['while it saves', 'while it asks'])('a session that ends %s ends at onc
 
 it('follows a timed-out retirement when the server refuses sign-out', async () => {
   const replaceIfRetired = vi.fn(async () => undefined);
-  vi.mocked(retireDevice).mockReturnValueOnce({ wait: Promise.resolve(false), replaceIfRetired });
+  vi.mocked(retireDevice).mockReturnValueOnce({ wait: Promise.resolve(false), unsaved: () => false, replaceIfRetired });
   stubServer(async () => json({ error: 'Invalid CSRF token' }, 403));
   render(<App />);
   fireEvent.click((await screen.findAllByRole('button', { name: 'Sign out' }))[0]);

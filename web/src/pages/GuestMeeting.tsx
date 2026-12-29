@@ -395,7 +395,7 @@ export const GuestMeeting: React.FC<GuestMeetingProps> = ({ token, appName }) =>
   // A guest's browser keeps nothing, so leaving mid-send would lose the message.
   useEffect(() => {
     if (!sendingMsg) return;
-    holdPage('guest-send');
+    holdPage('guest-send', true); // no sign-out deletes it
     return () => releasePage('guest-send');
   }, [sendingMsg]);
 

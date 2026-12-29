@@ -110,7 +110,7 @@ import { EncryptionIdentityGate, IdentityChangedBanner, useFirstTimeCover, useId
 import { BotDevices } from '../components/chat/BotDevices';
 import { searchIndexFor } from '../chat/searchIndex';
 import { callCrypto, changedMembers, checkRoomIdentities, dropUnsent, encryptionReadyFor, keyGeneration, keysArrivedFor, listUnsent, onEncryptionPending, onRoomKeys, openMessages, readUnsent, receiveRoomKeys, refuseUnsent, retryable, roomMemberLeft, saveUnsent, SignedOut, startE2EE } from '../chat/e2ee';
-import { holdPage, releasePage } from '../chat/leaveGuard';
+import { holdPage, releasePage, sendsHeld } from '../chat/leaveGuard';
 import { canResend, isFresh, limitSend, lockSend, refused } from '../chat/unsentSends';
 import { NoRecipient } from '../crypto/engine';
 import { AddedSince, type UnsentMessage } from '../crypto/unsent';
@@ -2012,7 +2012,7 @@ export const Chat: React.FC<ChatProps> = ({
     files: FileDescriptor[] = [],
   ) => {
     const me = currentUserRef.current;
-    if (!me || signingOut) return;
+    if (!me) return;
     const m: UnsentMessage = {
       key: clientKey,
       room_id: roomId,
@@ -2135,7 +2135,7 @@ export const Chat: React.FC<ChatProps> = ({
   const handleComposerSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeRoomId || activeRoom?.closed_at) return;
-    if (hasUploadingAttachments || signingOut) return;
+    if (hasUploadingAttachments || signingOut || sendsHeld()) return;
     const trimmed = draft.trim();
     const attachmentsToSend = readyStagedAttachments;
     if (!trimmed && attachmentsToSend.length === 0) return;
@@ -3124,7 +3124,7 @@ export const Chat: React.FC<ChatProps> = ({
                           onEdit={handleEditMessage}
                           onDelete={handleDeleteMessage}
                           onRetryFailed={(failed) => {
-                            if (failed.delivery.kind === 'failed') {
+                            if (failed.delivery.kind === 'failed' && !signingOut && !sendsHeld()) {
                               void dispatchSend(
                                 failed.room_id,
                                 failed.body,
