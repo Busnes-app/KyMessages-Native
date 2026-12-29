@@ -5,8 +5,7 @@ import * as fake from '../../chat/e2eeFake';
 import { EncryptionIdentityGate, IdentityChangedBanner, SetUpEncryption, useIdentityStatus, VerifyAnotherDevice, VerifyThisDevice } from './EncryptionIdentity';
 
 function Gate() {
-  const [gate, refresh] = useIdentityStatus(true);
-  return <EncryptionIdentityGate gate={gate} refresh={refresh} />;
+  return <EncryptionIdentityGate {...useIdentityStatus(true)} />;
 }
 
 vi.mock('../../chat/e2ee', () => import('../../chat/e2eeFake'));
@@ -326,7 +325,7 @@ describe('identity screens', () => {
 
   it('says encryption is waiting, with a retry, while the device could not start', async () => {
     fake.setFakePending(true);
-    render(<EncryptionIdentityGate gate={{ state: 'loading' }} refresh={() => undefined} />);
+    render(<EncryptionIdentityGate gate={{ state: 'loading' }} refresh={() => undefined} usedBefore={false} setUsedBefore={() => undefined} />);
     expect(await screen.findByTestId('encryption-pending')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Retry now' })).toBeTruthy();
   });

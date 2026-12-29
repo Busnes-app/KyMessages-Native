@@ -88,6 +88,8 @@ const (
 // Tenant represents an isolated organization or personal space on a hosted or self-hosted instance.
 type Tenant struct {
 	DirectoryReady bool `json:"-"`
+	// Unlisted: KyIdentity's org list has never named the org here, only a directory event has.
+	Unlisted bool `json:"-"`
 	// ExportOpen: KyIdentity's current snapshot lets the org's members sign in to export, whether
 	// or not the org is serving. Never of a deleted org.
 	ExportOpen         bool   `json:"-"`

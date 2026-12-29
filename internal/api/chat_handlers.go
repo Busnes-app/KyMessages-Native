@@ -187,6 +187,8 @@ func (s *Server) handleChatBootstrap(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	// Only so that the page can ask a new person before it looks usable: no answer counts as set up.
+	_, identityErr := s.store.E2EE().GetMasterKey(r.Context(), user.ID)
 	tenantView := *tenant
 	if tenantView.ID != store.DefaultTenantID && humanOrgName(tenantView.DisplayName, tenantView.ID) == "" {
 		tenantView.DisplayName = ""
@@ -197,6 +199,7 @@ func (s *Server) handleChatBootstrap(w http.ResponseWriter, r *http.Request) {
 		"rooms":                rooms,
 		"active_calls":         activeCalls,
 		"active_call_room_ids": activeCallRoomIDs,
+		"encryption_set_up":    !errors.Is(identityErr, store.ErrNotFound),
 		"rtc": map[string]any{
 			"sfu_available": s.calls != nil && s.calls.SFUAvailable(),
 			"ice_servers":   s.calls.ICEServers(),

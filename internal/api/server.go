@@ -78,6 +78,7 @@ type Server struct {
 	pairing          *devices.PairingService
 	kyidentity       *sso.KyIdentityClient
 	orgStatus        joinedRead     // KyIdentity's org list, read for logouts (refreshOrgStatus)
+	firstOrgRead     joinedRead     // the same list, read for the first sign-ins of a new org (signInTenant)
 	logoutVerifies   chan struct{}  // slots for checkLogout
 	logoutFails      attemptLimiter // invalid logout tokens by address, never shared (checkLogout)
 	logoutKeysEvery  time.Duration  // logoutKeysInterval, set by tests

@@ -449,18 +449,19 @@ function openWith(key: Uint8Array, rec: InboundRecord, ciphertext: string): { pl
 
 /** No device of anyone else in the room has the room key, so nobody else could ever read the message. */
 export class NoRecipient extends Error {
-  /** why: nobody else ever set encryption up (`new`), the changed identity of a member waits to
-   * be accepted (`changed`), or there are devices and none can get the key now (`later`). */
-  constructor(why: 'new' | 'changed' | 'later', readonly userId = '') {
+  /** why: nobody else has finished setting encryption up (`new`), the changed identity of a member
+   * waits to be accepted (`changed`), or some have and none can get the key now (`later`).
+   * userId: the member it is about, where it is about one. */
+  constructor(readonly why: 'new' | 'changed' | 'later', readonly userId = '') {
     super({
-      new: `Nobody else here has opened ${names.chat} yet. Your message stays here. Send it again when someone has joined.`,
+      new: `Nobody else here has finished setting up ${names.chat} yet. Your message stays here. Send it again when someone has.`,
       changed: 'An encryption identity here changed. Accept the new identity at the top of this conversation, then send this again.',
       later: 'Nobody else here has a device that can receive encrypted messages right now. Try again later.',
     }[why]);
   }
 }
 
-/** A lookup's view of its own device (trusted), and which users have any device or identity (known). */
+/** A lookup's view of its own device (trusted), and which users can be reached at all (known). */
 interface OwnView { trusted: boolean; known?: Set<string> }
 
 export class CryptoEngine {
@@ -749,7 +750,9 @@ export class CryptoEngine {
     }
     if (tenant === undefined) return [];
     const tenantId = tenant;
-    for (const u of ids) if (devices.get(u)!.length > 0 || records.has(u)) self?.known?.add(u);
+    // A person is once they have an identity: Chat lists their device before they answered whether
+    // they are new, and nobody shares a key with it. A bot has none of its own.
+    for (const u of ids) if (records.has(u) || (isBotUser(u) && devices.get(u)!.length > 0)) self?.known?.add(u);
 
     // 2–3. Resolve each needed identity once, from every record seen. Warnings go into pins;
     // first sights into sights.
@@ -1449,7 +1452,9 @@ export class CryptoEngine {
             await this.store.write([[outKey, { ...out, pickle: session.pickle(this.key) } satisfies OutboundRecord]]);
             const changed = (await this.identity.changes()).find((c) => others.includes(c.user_id));
             if (changed) throw new NoRecipient('changed', changed.user_id);
-            throw new NoRecipient(others.some((id) => known.has(id)) || others.every(isBotUser) ? 'later' : 'new');
+            const people = others.filter((id) => !isBotUser(id));
+            if (people.length === 0 || others.some((id) => known.has(id))) throw new NoRecipient('later');
+            throw new NoRecipient('new', people.length === 1 ? people[0] : '');
           }
           const full: RoomInner = { ...inner, room_id: roomId, ...(inner.type === 'edit' ? { revision: await this.nextRevision(roomId, inner) } : {}) };
           const ciphertext = session.encrypt(JSON.stringify(full));

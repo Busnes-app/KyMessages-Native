@@ -29,8 +29,7 @@ const kr = vi.hoisted(() => {
 vi.mock('../../chat/keyring', () => ({ ...kr }));
 
 function Gate() {
-  const [gate, refresh] = useIdentityStatus(true);
-  return <EncryptionIdentityGate gate={gate} refresh={refresh} />;
+  return <EncryptionIdentityGate {...useIdentityStatus(true)} />;
 }
 
 beforeEach(() => {

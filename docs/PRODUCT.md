@@ -132,6 +132,9 @@ archived under `docs/superpowers/`.
   who is calling. Guests and bots never ring; browsers are unchanged.
 
 **Sign-in, tenancy & offboarding.**
+- Somebody who opens Chat seconds after their organization was made is signed in: the server then
+  reads KyIdentity's organization list at once. When the list can't be read, a page says that the
+  organization is being set up and goes on by itself; after 3 minutes it offers "Try again".
 - KyIdentity back-channel logout (`POST /api/sso/kyidentity/logout`) ends one IdP session
   and its paired-device sessions and bound notification registrations by `sid`, or all of a
   subject's sessions when `sid` is omitted.

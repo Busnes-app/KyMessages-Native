@@ -315,6 +315,8 @@ export interface ChatBootstrap {
   rooms: ChatRoomSummary[];
   active_calls: Record<string, CallState>;
   active_call_room_ids?: string[];
+  /** Whether the server lists an encryption identity for this account; an older server says nothing. */
+  encryption_set_up: boolean;
   rtc: {
     sfu_available: boolean;
     ice_servers: RTCIceServer[];
@@ -705,6 +707,7 @@ export function parseBootstrap(v: unknown): ChatBootstrap {
     rooms: opt(o.rooms, (list) => arr(list).map(parseRoomSummary)) ?? [],
     active_calls: activeCalls,
     ...(activeCallRoomIds !== undefined ? { active_call_room_ids: activeCallRoomIds } : {}),
+    encryption_set_up: opt(o.encryption_set_up, bool) ?? true,
     rtc: {
       sfu_available: opt(rtcObj.sfu_available, bool) ?? false,
       ice_servers: parseICEServers(rtcObj.ice_servers),

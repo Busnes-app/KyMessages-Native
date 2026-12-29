@@ -400,3 +400,34 @@ func TestChatUsersDirectoryAndDMDisplayNames(t *testing.T) {
 		t.Fatalf("Bob DM name = %+v, want %q", bResp.Rooms, alice.DisplayName)
 	}
 }
+
+// The page asks a new person whether they are new before it looks usable: bootstrap says who has
+// no encryption identity yet.
+func TestBootstrapSaysWhoHasNotSetUpEncryption(t *testing.T) {
+	t.Parallel()
+	srv, st, _ := setupTestServer(t)
+	alice, _ := createChatTestUser(t, st, "u_boot_alice", "bootalice", "user")
+	_, bobTok := createChatTestUser(t, st, "u_boot_bob", "bootbob", "user")
+	aliceTok := freshSession(t, st, alice)
+	setUp := func(tok string) any {
+		t.Helper()
+		rec := doBearerJSON(t, srv, http.MethodGet, "/api/v1/bootstrap", tok, nil, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("bootstrap = %d %s", rec.Code, rec.Body.String())
+		}
+		return decode[map[string]any](t, rec)["encryption_set_up"]
+	}
+	if got := setUp(aliceTok); got != false {
+		t.Errorf("before the identity: encryption_set_up = %v, want false", got)
+	}
+	id := newIdentity(t, store.DefaultTenantID, alice.ID)
+	if rec := doBearerJSON(t, srv, http.MethodPut, "/api/v1/keys/master", aliceTok, id.put(t, 0), nil); rec.Code != http.StatusOK {
+		t.Fatalf("identity = %d %s", rec.Code, rec.Body.String())
+	}
+	if got := setUp(aliceTok); got != true {
+		t.Errorf("with an identity: encryption_set_up = %v, want true", got)
+	}
+	if got := setUp(bobTok); got != false {
+		t.Errorf("a colleague without one: encryption_set_up = %v, want false", got)
+	}
+}
