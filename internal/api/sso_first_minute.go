@@ -36,8 +36,9 @@ func neverListed(t *store.Tenant, err error) bool {
 // signInTenant is GetTenant for a sign-in. KyIdentity signs in the first person of a new org
 // seconds after it was made, often before the next tenancy sync: an org that KyIdentity's list has
 // never named here is looked up in it at once, for a person nothing else stands against.
-// settingUp reports that the list could not be read: the org is still unknown, and such a sign-in
-// may wait, never pass. An org the list just read does not name for this server is refused as ever.
+// settingUp reports that the list could not be read, or names the org but could not be applied: such
+// a sign-in may wait, never pass. An org the list just read does not open for this server is refused
+// as ever.
 func (s *Server) signInTenant(ctx context.Context, claims *sso.IdentityClaims, orgID string, generation int64, keyring bool) (tenant *store.Tenant, settingUp bool, err error) {
 	tenant, err = s.store.Chat().GetTenant(ctx, orgID)
 	if !neverListed(tenant, err) {
@@ -57,10 +58,13 @@ func (s *Server) signInTenant(ctx context.Context, claims *sso.IdentityClaims, o
 		return s.SyncTenancy(ctx, false)
 	})
 	if readErr != nil {
-		log.Printf("[SSO] org list not read for a first sign-in: %s", store.LogError(readErr))
+		log.Printf("[SSO] org list not read or not applied for a first sign-in: %s", store.LogError(readErr))
 	}
 	tenant, err = s.store.Chat().GetTenant(ctx, orgID)
 	if readErr == nil || !neverListed(tenant, err) {
+		return tenant, false, err
+	}
+	if after := (*sso.AfterListError)(nil); errors.As(readErr, &after) && !after.Opens(orgID) {
 		return tenant, false, err
 	}
 	// Their access may have ended during the read.

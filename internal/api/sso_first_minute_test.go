@@ -223,6 +223,65 @@ func TestFirstSignInWaitsForTheList(t *testing.T) {
 	}
 }
 
+// A list that was read but could not be applied (here: it calls the staff org deleted) keeps nobody
+// waiting whom it does not let in; an org it opens is only not applied yet.
+func TestFirstSignInAfterAListThatWasNotApplied(t *testing.T) {
+	t.Parallel()
+	cell := func(cfg *config.Config) { cfg.Tenancy.Cells = []string{"eu"} }
+	elsewhere := newOrgListed("active", true)
+	elsewhere.HomeRegion = "us"
+	quotas := newOrgListed("active", true)
+	quotas.Quotas = map[string]int64{"max_upload_bytes": 1}
+	for name, tc := range map[string]struct {
+		org   *listedOrg
+		event bool
+		waits bool
+		opts  []func(*config.Config)
+	}{
+		"opened":                {org: &[]listedOrg{newOrgListed("active", true)}[0], waits: true},
+		"opened, event first":   {org: &[]listedOrg{newOrgListed("active", true)}[0], event: true, waits: true},
+		"not named":             {},
+		"not named, event only": {event: true},
+		"suspended":             {org: &[]listedOrg{newOrgListed("suspended", true)}[0]},
+		"app off":               {org: &[]listedOrg{newOrgListed("active", false)}[0]},
+		"another cell":          {org: &elsewhere, opts: []func(*config.Config){cell}},
+		"refused quotas":        {org: &quotas},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newFirstMinuteEnv(t, tc.opts...)
+			if tc.event {
+				directoryUpdate(t, e.srv, "/api/sso/kyidentity/sync", testMultiTenantHMAC, newPerson, "newcomer", newOrg, "", true, "", 1)
+			}
+			list := []listedOrg{{ID: e.cfg.Tenancy.StaffOrgID, Status: "deleted", Revision: 11}} // fails
+			if tc.org != nil {
+				org := *tc.org
+				org.Revision = 12
+				list = append(list, org)
+			}
+			e.dir.list(list...)
+			w := e.web(t, e.srv, nil)
+			ex, tok := e.nativeToken(t, "203.0.113.74:1", newPerson, "sid-1", map[string]any{"sub": newPerson, "org_id": newOrg})
+			if n := e.dir.orgReads.Load(); n != 2 || tok != "" {
+				t.Fatalf("%d reads of the org list, want 2; app token %q", n, tok)
+			}
+			if tc.waits {
+				assertWaits(t, w)
+				if ex.Code != http.StatusServiceUnavailable {
+					t.Fatalf("app: %d %s", ex.Code, ex.Body.String())
+				}
+				return
+			}
+			if w.Code != http.StatusForbidden || w.Header().Get("Refresh") != "" || sessionCookie(w) != nil {
+				t.Fatalf("browser: want a refusal without a wait: %d %s", w.Code, w.Body.String())
+			}
+			if got := strings.TrimSpace(requestAnswer(ex)); got != "403 org_not_active" {
+				t.Fatalf("app = %s", got)
+			}
+		})
+	}
+}
+
 // What another replica read meanwhile counts, also when this one's own read hangs: a suspended org
 // is refused then, not kept waiting.
 func TestFirstSignInUsesWhatAnotherReplicaRead(t *testing.T) {

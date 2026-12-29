@@ -431,3 +431,18 @@ func TestBootstrapSaysWhoHasNotSetUpEncryption(t *testing.T) {
 		t.Errorf("a colleague without one: encryption_set_up = %v, want false", got)
 	}
 }
+
+// A failed lookup is no answer: as "set up" it would show a new person the page without the question.
+func TestBootstrapFailsWhenTheIdentityCannotBeRead(t *testing.T) {
+	t.Parallel()
+	srv, st, cfg := setupTestServer(t)
+	alice, _ := createChatTestUser(t, st, "u_boot_alice", "bootalice", "user")
+	tok := freshSession(t, st, alice)
+	if _, err := rawDB(t, cfg.Database).Exec(`ALTER TABLE e2ee_master_keys RENAME TO unreadable`); err != nil {
+		t.Fatal(err)
+	}
+	rec := doBearerJSON(t, srv, http.MethodGet, "/api/v1/bootstrap", tok, nil, nil)
+	if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "encryption setup") {
+		t.Fatalf("bootstrap = %d %s, want 500", rec.Code, rec.Body.String())
+	}
+}
