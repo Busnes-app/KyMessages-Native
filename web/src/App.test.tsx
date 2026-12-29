@@ -1,13 +1,14 @@
 import { StrictMode } from 'react';
 import { afterEach, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { App } from './App';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { retireDevice } from './chat/e2ee';
+import { finishKeyBackup, retireDevice } from './chat/e2ee';
 import { browserPushEndpoint, forgetNotifications } from './chat/push';
 
 vi.mock('./chat/e2ee', async () => ({
   ...await import('./chat/e2eeFake'),
+  finishKeyBackup: vi.fn(async () => ({ keys: false, unsent: 0 })),
   retireDevice: vi.fn(() => ({ wait: Promise.resolve(true), replaceIfRetired: async () => undefined })),
 }));
 vi.mock('./chat/push', async (importOriginal) => ({
@@ -47,6 +48,101 @@ it('stays signed in and says so when the server refuses sign-out', async () => {
   fireEvent.click((await screen.findAllByRole('button', { name: 'Sign out' }))[0]);
   expect((await screen.findByRole('alert')).textContent).toContain('You are still signed in: Invalid CSRF token');
   expect(screen.getByText('Bob')).toBeTruthy();
+});
+
+const withId = { authenticated: true, user: { ...member, id: 'u_bob' } };
+const keysLeft = { keys: true, unsent: 0 };
+const clickSignOut = async () => fireEvent.click((await screen.findAllByRole('button', { name: 'Sign out' }))[0]);
+
+it('asks before a sign-out that would lose keys, and staying keeps the session and the device', async () => {
+  vi.mocked(retireDevice).mockClear();
+  vi.mocked(finishKeyBackup).mockClear().mockResolvedValueOnce(keysLeft);
+  const logout = vi.fn(async () => json({ logged_out: true }));
+  stubServer(logout, withId);
+  render(<App />);
+  await clickSignOut();
+  await clickSignOut(); // a second click while it saves asks nothing more
+  await screen.findByRole('dialog', { name: 'Some messages may become unreadable' });
+  expect(finishKeyBackup).toHaveBeenCalledOnce();
+  fireEvent.click(screen.getByRole('button', { name: 'Stay signed in' }));
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  expect(retireDevice).not.toHaveBeenCalled();
+  expect(logout).not.toHaveBeenCalled();
+  expect(screen.getByText('Bob')).toBeTruthy();
+
+  // The next try saves them, and asks nothing.
+  await clickSignOut();
+  expect(await screen.findByLabelText('Username')).toBeTruthy();
+  expect(finishKeyBackup).toHaveBeenCalledTimes(2);
+});
+
+it.each([
+  [{ keys: false, unsent: 1 }, 'A message has not been sent', /1 message has not been sent.*press Retry/, false],
+  [{ keys: false, unsent: 3 }, 'Some messages have not been sent', /3 messages have not been sent.*press Retry/, false],
+  [{ keys: true, unsent: 2 }, 'Some messages may be lost', /2 messages have not been sent/, true],
+])('counts messages that were not sent: %o', async (lost, name, text, keys) => {
+  vi.mocked(retireDevice).mockClear();
+  vi.mocked(finishKeyBackup).mockResolvedValueOnce(lost);
+  stubServer(async () => json({ logged_out: true }), withId);
+  render(<App />);
+  await clickSignOut();
+  const asked = await screen.findByRole('dialog', { name });
+  expect(asked.textContent).toMatch(text);
+  expect(asked.textContent?.includes('key backup')).toBe(keys);
+  fireEvent.click(screen.getByRole('button', { name: 'Stay signed in' }));
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  expect(retireDevice).not.toHaveBeenCalled();
+});
+
+it('signs out anyway when the person says so', async () => {
+  vi.mocked(retireDevice).mockClear();
+  vi.mocked(finishKeyBackup).mockResolvedValueOnce(keysLeft);
+  stubServer(async () => json({ logged_out: true }), withId);
+  render(<App />);
+  await clickSignOut();
+  fireEvent.click(await screen.findByRole('button', { name: 'Sign out anyway' }));
+  expect(await screen.findByLabelText('Username')).toBeTruthy();
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(retireDevice).toHaveBeenCalledOnce();
+});
+
+it('asks on the screen for a new password too', async () => {
+  vi.mocked(finishKeyBackup).mockResolvedValueOnce(keysLeft);
+  stubServer(async () => json({ logged_out: true }), { authenticated: true, user: { ...withId.user, must_change_password: true } });
+  render(<App />);
+  await clickSignOut();
+  fireEvent.click(await screen.findByRole('button', { name: 'Sign out anyway' }));
+  expect(await screen.findByLabelText('Username')).toBeTruthy();
+});
+
+it.each(['while it saves', 'while it asks'])('a session that ends %s ends at once', async (when) => {
+  vi.mocked(retireDevice).mockClear();
+  let saved = (_: typeof keysLeft) => {};
+  vi.mocked(finishKeyBackup).mockReturnValueOnce(new Promise((r) => { saved = r; }));
+  const logout = vi.fn(async () => json({ logged_out: true }));
+  stubServer(logout, withId);
+  const sockets: FakeSocket[] = [];
+  class FakeSocket {
+    onopen?: () => void;
+    onmessage?: (ev: { data: string }) => void;
+    constructor() { sockets.push(this); }
+    close() {}
+    send() {}
+  }
+  vi.stubGlobal('WebSocket', FakeSocket);
+  render(<App />);
+  await clickSignOut();
+  if (when === 'while it asks') {
+    saved(keysLeft);
+    await screen.findByRole('dialog');
+  }
+  await waitFor(() => expect(sockets.length).toBeGreaterThan(0));
+  act(() => { for (const s of sockets) { s.onopen?.(); s.onmessage?.({ data: JSON.stringify({ t: 'auth.revoked' }) }); } });
+  expect(await screen.findByLabelText('Username')).toBeTruthy();
+  await act(async () => { saved(keysLeft); });
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(retireDevice).not.toHaveBeenCalled();
+  expect(logout).not.toHaveBeenCalled();
 });
 
 it('follows a timed-out retirement when the server refuses sign-out', async () => {

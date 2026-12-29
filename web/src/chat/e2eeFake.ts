@@ -97,6 +97,7 @@ export function setFakeSignedOut(): void {
 }
 export const receiveRoomKeys = () => undefined;
 export const roomMemberLeft = () => undefined;
+export const finishKeyBackup = async (_userId: string) => ({ keys: false, unsent: fakeUnsent.kept.size });
 export const retireDevice = () => ({
   wait: Promise.resolve(true),
   replaceIfRetired: async () => undefined,

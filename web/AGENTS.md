@@ -136,7 +136,14 @@ Owns user interface components, service worker caching, PWA installation manifes
   messages only. `PQCUnavailable` (and network and storage failures, `isTransient`) never
   drops a queue entry, advances the restore cursor or stores keys as unvouched. Restore
   pages forward under one lock per page with a stored cursor (`backup:restore`) that `status()`
-  resumes, reopening waiting messages per page. Sign-out takes the device off the signed device
+  resumes, reopening waiting messages per page. A sign-out the person chose first sends what
+  waits (`finishKeyBackup`: mailbox, `bq:`, `bqf:`, `bqr:`; at most `BACKUP_MS`, 5 s, and only to
+  the backup of the identity this device verified). If keys are left, or the attempt failed in a
+  store with an identity, or messages are unsent (`unsentKeys` in the store, `leaveGuard`'s
+  `heldKeys` for those not kept), `App.tsx` asks (`SignOutAnyway`) before anything is retired or deleted.
+  Without a running device (`must_change_password`, export-only) it only looks. Every other way out
+  (`auth.revoked`, `reason: "ended"`, a password change, another tab, another account, the 30 days)
+  neither waits nor asks, and closes an open question. Sign-out takes the device off the signed device
   list before deleting it (`identity:retiring` keeps it off), without the per-user lock and for
   at most 2 s of `RETIRE_MS`. Each pending device is its own `localStorage` key
   `kymessages-e2ee-retire:<user>:<device>` (`delisted`, `deleted`, flags only ever set; the old
@@ -257,8 +264,10 @@ Owns user interface components, service worker caching, PWA installation manifes
   - Kept messages that cannot be read show a notice with Try again; they are read once at a time and nothing is sent meanwhile.
   - Messages of a room are encrypted in the order they were written (`unsentSends.ts` `sealInOrder`, in `sendMessage`); the posts that follow may still overtake each other. Who is in the room is asked when Send is pressed, before the key server is asked anything and before the message waits its turn, and is recorded with the message: nobody added since gets it. If that can't be asked, those last seen there before Send was pressed count (never a later message's answer); with none, it fails.
   - While the key server or this device is unavailable (`isTransient`: a 429 or 5xx, no network), sealing is tried again until `SEAL_WAIT_MS` (90 s, the wait behind earlier messages included), after the server's `Retry-After` or a growing pause, both spread by up to a quarter. Nothing has left the browser by then. After the limit the message fails, its requests end (`KeyServer.within`) and the next one has its turn. Nothing goes out after a sign-out (`deviceSession`). The post itself is never repeated without the person.
+  - While an open hosted keyring still verifies this device, a send waits for that (`onceVerified`, at most `VERIFY_WAIT_MS`, 10 s) and is tried once more. Without an open keyring, or once another device took this one off the list, it fails at once.
   - Only a refusal is recorded (`refused`: a 4xx other than 429, or this device's own, `NoRecipient` included, whose text names the one other person who has not finished setting up Chat); an unreachable server is not.
   - Only uploaded files are kept: Send waits for uploads, so an unfinished one is never part of a message.
+  - A sign-out the person chose counts them and asks first (`finishKeyBackup`); nothing of them outlives the sign-out.
   - `chat/leaveGuard.ts` asks before the page is left only while a message is not kept: until its record is written, when it could not be, and for a guest's message (guests have no store).
   - Tests: `Chat.unsent.test.tsx`, `unsentSends.test.ts`, `crypto/unsent.test.ts`, `e2ee.test.ts`, `browser/unsent.spec.mjs`.
 - `Chat.tsx` deduplicates `POST /api/v1/rooms/{id}/read` per room via `lastSentReadSeq` (seeded from bootstrap, `read.sync`, and own message confirmations whose server-side `CreateMessage` already advances the cursor) and debounces live read-cursor updates by 1.5 s, flushing pending cursors on room switch, tab hide (`visibilitychange`), `pagehide`, and unmount (`Chat.test.tsx`).

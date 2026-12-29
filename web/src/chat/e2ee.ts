@@ -5,15 +5,17 @@ import { adminFetch, errorMessage, secureFetch } from '../api';
 import { arr, bool, obj, str } from '../dto';
 import { keepStorage } from '../persist';
 import type { CallCrypto } from '../rtc/callE2EE';
-import { Conflict, CryptoEngine, DeviceChanged, EARLY, openStored, wasEdited, type ClaimedKey, type DeviceKeys, type KeyServer, type Mail, type QueryResult, type RoomInner } from '../crypto/engine';
+import { Conflict, CryptoEngine, DeviceChanged, EARLY, NotVerified, openStored, wasEdited, type ClaimedKey, type DeviceKeys, type KeyServer, type Mail, type QueryResult, type RoomInner } from '../crypto/engine';
 import type { BackupEntry, DeviceList, IdentityChange, IdentityStatus, KeyringWrapSecrets, MasterKeyRecord, OwnMaster, PairingJoin, PairingOffer } from '../crypto/identity';
-import { readKeyBackup } from '../crypto/identity';
+import { readKeyBackup, unsavedKeys } from '../crypto/identity';
 import { loadCrypto } from '../crypto/index';
 import { expectOriginal, messageFiles, needsOriginal, type MessageFiles, type OpenedEnvelope } from '../crypto/attachments';
 import { ensurePQC, loadPQC, type BotDevice, type Hybrid } from '../pqc/index';
-import { isTransient, OLDER, Transient, type RevisionRecord } from '../crypto/records';
+import { isTransient, OLDER, sleep, Transient, type RevisionRecord } from '../crypto/records';
 import { copyHistory, type CryptoStore, deleteCryptoStore, deleteCryptoStores, deleteOtherCryptoStores, openCryptoStore, openExistingStore, storedDevices } from '../crypto/store';
-import type { UnsentMessage } from '../crypto/unsent';
+import { unsentKeys, type UnsentMessage } from '../crypto/unsent';
+import { keyringActive } from './keyring';
+import { heldKeys } from './leaveGuard';
 import { parseRoomDetail, withOpened, type ChatMessage, type E2EEState, type OpenedCopy } from './types';
 
 export class KeyServerError extends Error {
@@ -1024,7 +1026,26 @@ export async function sealRoomMessage(roomId: string, inner: Omit<RoomInner, 'ro
       ? 'Too much to send in one message: send fewer files, shorter file names or less text.'
       : 'Message is too long (16 KiB at most)');
   }
-  return withEngine((e) => e.encrypt(roomId, inner, unsent, signal));
+  return withEngine((e) => onceVerified(e, () => e.encrypt(roomId, inner, unsent, signal), signal));
+}
+
+/** How long a send waits for this device to be verified. */
+export const VERIFY_WAIT_MS = 10_000;
+
+/** Just after a hosted sign-in the open key verifies this device by itself: a send made meanwhile waits
+ * for that and is tried once more. Where the person has to do something first, it fails at once. */
+async function onceVerified<T>(e: CryptoEngine, seal: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  let off = () => {};
+  const adopted = new Promise<void>((r) => { off = e.onAdopted(r); });
+  try {
+    return await seal();
+  } catch (err) {
+    if (!(err instanceof NotVerified) || !keyringActive() || (await e.removal())) throw err;
+    await Promise.race([adopted, sleep(VERIFY_WAIT_MS, signal)]);
+    return await seal();
+  } finally {
+    off();
+  }
 }
 
 /** What opens stored messages: this browser's device, or an export's copy of the keys. */
@@ -1112,6 +1133,42 @@ async function openOriginal(e: Opener, m: ChatMessage, body: string, expect: Ret
 
 export function openMessages(list: ChatMessage[]): Promise<ChatMessage[]> {
   return Promise.all(list.map((m) => openMessage(m)));
+}
+
+export interface LostAtSignOut {
+  /** Room keys are left, or what still waits for this device could not be read. */
+  keys: boolean;
+  /** Messages the server has not confirmed: kept in the store, or only on this page. */
+  unsent: number;
+}
+
+/** How long a sign-out tries to send the keys that are not in the key backup yet. */
+export const BACKUP_MS = 5000;
+
+/**
+ * For a sign-out the person asked for, before anything is retired or deleted: sends the room keys
+ * that only this browser holds to their key backup, for at most BACKUP_MS, and says what signing out
+ * would still lose. Without a running device (an export-only sign-in) it only looks.
+ */
+export async function finishKeyBackup(userId: string): Promise<LostAtSignOut> {
+  const within = <T>(work: Promise<T>, ms: number, late: T) => Promise.race([work, new Promise<T>((r) => setTimeout(r, ms, late))]);
+  const sent = current?.userId !== userId
+    || await within(withEngine((e) => e.finishBackup()).then(() => true, () => false), BACKUP_MS, false);
+  const left = async () => {
+    const store = await openExistingStore(userId);
+    try {
+      return store && { ...await unsavedKeys(store), unsent: await unsentKeys(store) };
+    } finally {
+      store?.close();
+    }
+  };
+  // A store that does not answer says nothing: then the attempt itself counts.
+  const unknown = { keys: !sent, identity: false, unsent: [] };
+  const kept = await within(left().catch(() => unknown), DEVICE_READ_MS, unknown);
+  return {
+    keys: !!kept && (kept.keys || (!sent && kept.identity)),
+    unsent: new Set([...(kept?.unsent ?? []), ...heldKeys()]).size,
+  };
 }
 
 export const RETIRE_MS = 5000;

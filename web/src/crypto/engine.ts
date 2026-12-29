@@ -610,6 +610,16 @@ export class CryptoEngine {
     }
   }
 
+  /**
+   * Before this device and its store go: reads the mailbox, then sends every key that still waits to
+   * the key backup, also when the mailbox could not be read. Throws what stopped either.
+   */
+  async finishBackup(): Promise<void> {
+    const [read] = await Promise.allSettled([this.receive()]);
+    await this.locked(() => this.identity.finishBackup());
+    if (read.status === 'rejected') throw read.reason;
+  }
+
   /** Calls fn with the IDs of room sessions whose keys just arrived; returns an unsubscribe. */
   onKeys(fn: (sessionIds: string[]) => void): () => void {
     this.listeners.add(fn);

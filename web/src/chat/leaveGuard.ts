@@ -12,6 +12,9 @@ export function holdPage(key: string): void {
   held.add(key);
 }
 
+/** What leaving this page would lose. */
+export const heldKeys = (): string[] => [...held];
+
 export function releasePage(key: string): void {
   if (held.delete(key) && held.size === 0) window.removeEventListener('beforeunload', warn);
 }
