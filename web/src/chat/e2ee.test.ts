@@ -1387,11 +1387,11 @@ describe('signing out with keys that are not in the key backup yet', () => {
       await other.holdSends();
       expect((await lostAtSignOut('u_alice')).unsent).toEqual([key]);
       // Random IDs and times only.
-      const id = '[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}';
+      const page = '[0-9a-f]{32}';
       const added = Object.keys(localStorage).filter((k) => !before.has(k));
       expect(added).toHaveLength(2);
       for (const k of added) {
-        expect(k).toMatch(new RegExp(`^kymessages-(held:${id}:${id}|signing-out:${id})$`));
+        expect(k).toMatch(new RegExp(`^kymessages-(held:${page}:${key}|signing-out:${page})$`));
         expect(localStorage.getItem(k)).toMatch(/^\d{13}$/);
       }
       vi.setSystemTime(Date.now() + 3 * 60_000); // that tab crashed: its timer never ran

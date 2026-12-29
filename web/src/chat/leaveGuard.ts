@@ -8,8 +8,8 @@ const releases = new Map<string, () => void>();
 // says it again. Background pages may run a timer only once a minute.
 const HELD_MS = 3 * 60_000;
 const HELD_AGAIN_MS = 30_000;
-/** This page, among the tabs of this browser. */
-const PAGE = crypto.randomUUID();
+/** This page, among the tabs of this browser: always 32 characters. No randomUUID: a page on plain http has none. */
+const PAGE = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
 
 /** Notes until when something counts, for every tab. */
 function note(name: string, ms: number): void {

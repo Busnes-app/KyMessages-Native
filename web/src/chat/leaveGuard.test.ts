@@ -71,3 +71,13 @@ it('tells the other tabs without Web Locks too, until the page lets go or is gon
   expect(localStorage.length).toBe(0);
   other.releasePage('crashed');
 });
+
+it('loads on a plain http page, which has neither randomUUID nor Web Locks, and still counts the other tabs', async () => {
+  vi.stubGlobal('navigator', {});
+  vi.stubGlobal('crypto', { getRandomValues: crypto.getRandomValues.bind(crypto) });
+  const [here, other] = [await otherTab(), await otherTab()];
+  other.holdPage('slow');
+  expect(await here.heldInTabs()).toEqual(['slow']);
+  other.releasePage('slow');
+  expect(await here.heldInTabs()).toEqual([]);
+});
