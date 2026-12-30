@@ -82,10 +82,10 @@ it.each([
   [{ keys: false, unsent: ['a'] }, 'A message has not been sent', /1 message has not been sent.*press Retry/, false],
   [{ keys: false, unsent: ['a', 'b', 'c'] }, 'Some messages have not been sent', /3 messages have not been sent.*press Retry/, false],
   [{ keys: true, unsent: ['a', 'b'] }, 'Some messages may be lost', /2 messages have not been sent/, true],
-  [{ keys: true, onlyHere: 'unknown' as const, unsent: [], unread: true as const }, 'Some messages may be lost', /could not check this browser for messages.*could not check whether some messages can only be read in this browser/, true],
-  [{ keys: false, unsent: [], onlyHere: 'some' as const }, 'Some messages may become unreadable', /^Some messages may become unreadable.*Some messages can only be read in this browser\. If you sign out, you may not be able to read them again\. To keep reading them, stay signed in here\./, false],
-  [{ keys: false, unsent: [], onlyHere: 'unknown' as const }, 'Some messages may become unreadable', /could not check whether some messages can only be read in this browser/, false],
-  [{ keys: true, unsent: [], onlyHere: 'some' as const }, 'Some messages may become unreadable', /key backup.*sign out later.*can only be read in this browser/, true],
+  [{ keys: true, onlyHere: 'unknown' as const, unsent: [], unread: true as const }, 'Some messages may be lost', /could not check this browser for messages.*could not check for messages that may only be readable in this browser/, true],
+  [{ keys: false, unsent: [], onlyHere: 'some' as const }, 'Some messages may become unreadable', /^Some messages may become unreadable.*Some messages may only be readable in this browser\. If you sign out, you may not be able to read them again\. To keep reading them, stay signed in here\./, false],
+  [{ keys: false, unsent: [], onlyHere: 'unknown' as const }, 'Some messages may become unreadable', /could not check for messages that may only be readable in this browser/, false],
+  [{ keys: true, unsent: [], onlyHere: 'some' as const }, 'Some messages may become unreadable', /key backup.*sign out later.*may only be readable in this browser/, true],
 ])('counts messages that were not sent: %o', async (lost, name, text, keys) => {
   vi.mocked(retireDevice).mockClear();
   vi.mocked(finishKeyBackup).mockResolvedValueOnce(lost);
@@ -147,7 +147,7 @@ describe('what turns up while the device is being retired', () => {
   });
 
   it.each<[LostAtSignOut, LostAtSignOut, RegExp]>([
-    [{ keys: false, unsent: [] }, { keys: false, unsent: [], onlyHere: 'some' as const }, /can only be read/],
+    [{ keys: false, unsent: [] }, { keys: false, unsent: [], onlyHere: 'some' as const }, /may only be readable/],
     [{ keys: false, unsent: [], onlyHere: 'some' as const }, { keys: true, unsent: [], onlyHere: 'some' as const }, /key backup/],
   ])('is asked about: %o, then %o', async (first, then, text) => {
     const t = await run(first, then);

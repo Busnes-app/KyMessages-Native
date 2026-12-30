@@ -186,7 +186,9 @@ Owns user interface components, service worker caching, PWA installation manifes
   awaits `engine.resumeWork()` (mailbox, then `identity.drain()`: unlocked listing, the restore
   and the backup queue), one run at a time, with one more pass when a failure arrives during a
   run (kept through a later verdict); `encryptionRetry()` `{pending, exhausted}` drives the
-  gate's notice (also while loading) and `retryEncryptionNow`. `encryptionReadyFor(user)`, re-read
+  gate's notice (also while loading, and beside `KeyringLocked`, as is the full backup's) and `retryEncryptionNow`. An upload
+  to the key backup that is refused for another reason (`engine.onUploadRefused`, every path through `flushBackup`)
+  shows as retries that ran out, with no retry by itself, until an upload is taken. `encryptionReadyFor(user)`, re-read
   on `onRoomKeys`/`onEncryptionPending`, is `Chat.tsx`'s readiness, so a recovered start-up
   makes the page usable and clears its own start-up error. `identity.drain()` also signs the
   device (a replacement whose signing failed), and runs the restore and backup after a listing

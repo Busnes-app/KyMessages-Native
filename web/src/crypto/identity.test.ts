@@ -1925,6 +1925,60 @@ describe('Round 6: one upload per session', () => {
   });
 });
 
+describe('an upload the key backup refuses', () => {
+  it('stays said while a key that was refused with it waits apart, until that one is tried', async () => {
+    const server = new FakeKeyServer();
+    const api = server.as('u_alice');
+    const alice = await open(server, 'u_alice', 'u_alice', api);
+    await (await alice.prepareIdentity()).commit();
+    server.join('r1', 'u_alice');
+    server.backupCap = 0;
+    await send('r1', alice, 'does not fit');
+    const store = await openCryptoStore('u_alice');
+    await vi.waitFor(async () => expect(await store.list('bqf:')).toHaveLength(1));
+    const said: boolean[] = [];
+    alice.onUploadRefused((r) => said.push(r));
+    const put = vi.spyOn(api, 'putBackup').mockRejectedValue(new Error('400'));
+    await expect(alice.resumeWork()).rejects.toThrow('400');
+    expect(said).toEqual([true]);
+    // An upload of fresh keys only, which is taken, does not try the one that waits.
+    put.mockRestore();
+    server.backupCap = 10;
+    server.join('r2', 'u_alice');
+    await send('r2', alice, 'fits');
+    await vi.waitFor(() => expect(server.backups.get('u_alice')?.size).toBe(1));
+    await vi.waitFor(async () => expect(await store.list('bq:')).toEqual([]));
+    await alice.resumeWork();
+    expect(said).toEqual([true, false]);
+    expect(server.backups.get('u_alice')?.size).toBe(2);
+    store.close();
+  });
+
+  it('is not said of an identity that moved: the identity status says so', async () => {
+    const server = new FakeKeyServer();
+    const api = server.as('u_alice');
+    const alice = await open(server, 'u_alice', 'u_alice', api);
+    await (await alice.prepareIdentity()).commit();
+    server.join('r1', 'u_alice');
+    const said: boolean[] = [];
+    alice.onUploadRefused((r) => said.push(r));
+    const verdict = vi.fn();
+    alice.onVerdict(verdict);
+    const put = vi.spyOn(api, 'putBackup');
+    // The identity is replaced elsewhere after the key was queued, before it is uploaded.
+    const encrypted = alice.encrypt('r1', { type: 'text', body: 'moved' });
+    const real = api.getMaster;
+    await encrypted;
+    vi.spyOn(api, 'getMaster').mockImplementation(async () => {
+      const shown = await real();
+      return { ...shown, master: shown.master && { ...shown.master, version: shown.master.version + 1 } };
+    });
+    await vi.waitFor(() => expect(verdict).toHaveBeenCalled());
+    expect(put).not.toHaveBeenCalled();
+    expect(said).not.toContain(true);
+  });
+});
+
 describe('Round 7: a send needs this device signed and listed now', () => {
   const outbound = async (storeName: string) => {
     const s = await openCryptoStore(storeName);
