@@ -284,43 +284,56 @@ func (l *LobbyManager) ListWaiting(roomID string) []LobbyKnockPayload {
 
 // Decide admits or denies a waiting guest in roomID.
 func (l *LobbyManager) Decide(ctx context.Context, roomID, guestID, actorID string, admit bool) (*GuestSession, error) {
-	return l.DecideAt(ctx, roomID, guestID, actorID, admit, 0)
+	return l.DecideFenced(ctx, roomID, guestID, actorID, admit, nil)
 }
 
-// DecideAt admits or denies a waiting guest in roomID, recording admittedAfterSeq as
-// the guest's history visibility floor on initial admission in single-replica mode.
-// (Multi mode captures rooms.last_seq atomically in GuestSessionStore.Admit.)
-func (l *LobbyManager) DecideAt(ctx context.Context, roomID, guestID, actorID string, admit bool, admittedAfterSeq int64) (*GuestSession, error) {
+// DecideFenced admits or denies a waiting guest in roomID. In single mode fence, when set, runs the
+// decision under the room's lock and passes the room's last message, above which the guest reads
+// from their first admission on. The notices go out after it: they read the database, which the
+// lock keeps from them. (Multi mode does both in GuestSessionStore.Admit.)
+func (l *LobbyManager) DecideFenced(ctx context.Context, roomID, guestID, actorID string, admit bool, fence func(decide func(lastSeq int64) error) error) (*GuestSession, error) {
 	if l.db != nil {
 		return l.decideShared(ctx, roomID, guestID, actorID, admit)
-	}
-	l.mu.Lock()
-	s := l.byGuestID[guestID]
-	if s == nil || s.RoomID != roomID {
-		l.mu.Unlock()
-		return nil, ErrGuestNotFound
 	}
 	decision := "denied"
 	if admit {
 		decision = "admitted"
-		if s.Status != "admitted" {
-			s.AdmittedAfterSeq = admittedAfterSeq
-		}
-		s.Status = "admitted"
-		s.DecidedBy = actorID
-	} else {
-		s.Status = "denied"
-		s.DecidedBy = actorID
-		l.deleteSessionLocked(s)
 	}
-	cp := *s
-	l.mu.Unlock()
-
-	if l.hub != nil {
-		if admit {
+	var cp GuestSession
+	decide := func(lastSeq int64) error {
+		l.mu.Lock()
+		s := l.byGuestID[guestID]
+		if s == nil || s.RoomID != roomID {
+			l.mu.Unlock()
+			return ErrGuestNotFound
+		}
+		if admit && s.Status != "admitted" {
+			s.AdmittedAfterSeq = lastSeq
+		}
+		s.Status = decision
+		s.DecidedBy = actorID
+		if !admit {
+			l.deleteSessionLocked(s)
+		}
+		cp = *s
+		l.mu.Unlock()
+		if admit && l.hub != nil {
 			// Confined guest socket now receives events for this single meeting room only.
 			l.hub.SubscribeUserToRoom(guestID, roomID)
 		}
+		return nil
+	}
+	var err error
+	if fence != nil {
+		err = fence(decide)
+	} else {
+		err = decide(0)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	if l.hub != nil {
 		// Notify room members so the lobby badge updates across all host tabs.
 		_ = l.hub.PublishRoom(ctx, roomID, Event{
 			Type:   EventLobbyKnock,
