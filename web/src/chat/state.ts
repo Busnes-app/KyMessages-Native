@@ -206,6 +206,7 @@ export function sortRooms(rooms: ChatRoomSummary[]): ChatRoomSummary[] {
 export function isGroupedWithPrevious(prev: ChatMessage | undefined, curr: ChatMessage): boolean {
   if (!prev) return false;
   if (prev.sender_id !== curr.sender_id) return false;
+  if (prev.refused !== curr.refused) return false; // it is not that sender's
   if (curr.reply_to_id) return false;
   if (prev.deleted_at || curr.deleted_at) return false;
   return Math.abs(curr.created_at - prev.created_at) < 5 * 60 * 1000 && sameCalendarDay(prev.created_at, curr.created_at);

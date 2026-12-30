@@ -106,7 +106,10 @@ type Server struct {
 	clientAttempts    attemptLimiter
 	accountAttempts   attemptLimiter
 	localChatAttempts attemptLimiter
-	pow               auth.PoWSpender
+	// keyClaims counts one-time key claims by caller and device. Its own map, so its many pairs
+	// never evict an account's counter.
+	keyClaims attemptLimiter
+	pow       auth.PoWSpender
 	// detached counts the requests running on a context deliberately separated from their
 	// connection. http.Server.Shutdown does not know about them, so runServer waits on this
 	// before the store closes.
@@ -428,6 +431,7 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		clientAttempts:    attemptLimiter{m: make(map[string]attemptWindow), cap: attemptsCap},
 		accountAttempts:   attemptLimiter{m: make(map[string]attemptWindow), cap: attemptsCap},
 		localChatAttempts: attemptLimiter{m: make(map[string]attemptWindow), cap: localChatAttemptsCap},
+		keyClaims:         attemptLimiter{m: make(map[string]attemptWindow), cap: localChatAttemptsCap},
 		ipHasher:          iphash.New(),
 	}
 
@@ -447,6 +451,7 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		// Several replicas: limits and lobby sessions live in the database.
 		s.clientAttempts.shared = st
 		s.accountAttempts.shared = st
+		s.keyClaims.shared = st
 		lobbyMgr.UseShared(st.GuestSessions())
 		callMgr.EnableRoomRouting()
 		callMgr.SetDirectLimits(cfg.RTC.DirectMaxVideo, cfg.RTC.DirectMaxVoice)

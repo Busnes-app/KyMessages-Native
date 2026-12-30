@@ -1,7 +1,7 @@
 import type { MessageFiles } from '../crypto/attachments';
 import { arr, bool, count, obj, oneOf, opt, str } from '../dto';
 import { noteEncrypted } from './cutover';
-import { names } from '../brand';
+import { names, profile } from '../brand';
 
 export type RoomKind = 'dm' | 'channel' | 'meeting';
 export type RoomRole = 'owner' | 'admin' | 'member' | 'bot';
@@ -173,6 +173,8 @@ export interface ChatMessage {
   revisionHash?: string;
   /** The relay sent no encoding at all: shown as inserted by the server (KM-2 H2). */
   unlabelled?: true;
+  /** Not end-to-end encrypted, in the hosted app: its text, files and sender's name are gone. */
+  refused?: true;
 }
 
 /** What opening an encrypted message sets; everything else is the server's. */
@@ -475,7 +477,27 @@ function wireMessageId(v: unknown): string {
   return id;
 }
 
+/** Shown and exported in place of a refused message. */
+export const REFUSED = 'This message was not end-to-end encrypted, so it is not shown.';
+
+/**
+ * The hosted app was never without encryption, so nothing there is honestly a message in the clear,
+ * whoever it names. Its text and files are dropped here, before anything can show, index, announce
+ * or export them, and it speaks for nobody.
+ */
+function refuse(m: ChatMessage): ChatMessage {
+  return {
+    ...m, body: '', attachments: [], reply_to_id: undefined, refused: true,
+    ...(m.deleted_at ? {} : { sender_name: 'Unknown sender', e2ee: { kind: 'failed', reason: REFUSED } as E2EEState }),
+  };
+}
+
 export function parseMessage(v: unknown): ChatMessage {
+  const m = readMessage(v);
+  return profile === 'krotri' && m.encoding !== 'e2ee_room_v1' ? refuse(m) : m;
+}
+
+function readMessage(v: unknown): ChatMessage {
   const o = obj(v);
   const encoding = opt(o.encoding, (e) => oneOf(e, ENCODINGS)) ?? 'plain_v1';
   const body = opt(o.body, (s) => str(s, 65536)) ?? '';

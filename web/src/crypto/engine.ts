@@ -17,7 +17,7 @@ import { Account, GroupSession, InboundGroupSession, Session, verifyEd25519 } fr
 import { appended, BOT_COUNT_MAX, COUNT_STEP_MAX, FORMER, Identity, Rollback, signableCount, validBotList, type BotDeviceList, type TrustedMaster, type IdentityChange, type IdentityServer, type IdentityStatus, type KeyringWrapSecrets, type MasterKeyRecord, type PairingJoin, type PairingOffer } from './identity';
 import { names } from '../brand';
 import { pqc, type BotDevice, type CallKeyRef, type Hybrid, type RoomKeyRef } from '../pqc/index';
-import { backupCoverKey, backupQueueKey, IdentityMoved, inboundKey, isObj, isStr, isTransient, OLDER, parseJSON, REPLAY, revisionKey, seenKey, Transient, versionAfter, versionOf, type InboundRecord, type RevisionRecord } from './records';
+import { backupCoverKey, backupQueueKey, IdentityMoved, inboundKey, isObj, isStr, isTransient, OLDER, parseJSON, REPLAY, revisionKey, seenKey, Transient, versionAfter, worthBackup, versionOf, type InboundRecord, type RevisionRecord } from './records';
 import type { CryptoStore } from './store';
 import { UnsentMessages, type UnsentMessage } from './unsent';
 
@@ -1637,8 +1637,8 @@ export class CryptoEngine {
       if (isTransient(e)) throw e;
       bad = e;
     }
-    // Only a copy that authenticates is queued for the key backup; a cover never is.
-    const backup: [string, unknown][] = room?.record?.verified ? [[backupQueueKey(room.key), room.key]] : [];
+    // Only a copy that authenticates, of a room its sender is in, is queued for the key backup; a cover never is.
+    const backup: [string, unknown][] = room && worthBackup(room.record) ? [[backupQueueKey(room.key), room.key]] : [];
     const primary: [string, unknown][] = room?.record ? [[room.key, room.record]] : [];
     const cover: [string, unknown][] = room?.cover ? [[backupCoverKey(room.cover.sender_key, room.sessionId), room.cover]] : [];
     await this.store.write([...writes, ...primary, ...cover, ...backup]);
@@ -1671,8 +1671,8 @@ export class CryptoEngine {
     }
     // Daybreak DB-M1: a valid device signature is not room authority. This user must be a member
     // of the room the key is for, or the key is not stored (nor queued for the key backup): no
-    // invented room, and none this user is not in. The sender may have left since sending; the
-    // server takes key mail only between people who share a room.
+    // invented room, and none this user is not in. The sender may have left since sending: such a
+    // key opens their messages here, marked `outside`, which keeps it out of the key backup.
     const members = await this.server.roomMembers(k.room_id);
     if (!members.includes(this.userId)) throw new Error('Room key for a room this user is not in');
     let sessionKey: string;
@@ -1688,6 +1688,11 @@ export class CryptoEngine {
       if (session.sessionId !== k.session_id) throw new Error('Room key does not match its session');
       const key = inboundKey(sender.curve25519, k.session_id);
       const known = await this.store.get<InboundRecord>(key);
+      // A session is bound to its first sender and room.
+      const same = known !== undefined && known.sender_key === sender.curve25519 && known.sender_user === sender.user_id &&
+        known.sender_device === sender.device_id && known.room_id === k.room_id;
+      // A session taken from a member stays one, whoever shares it again later.
+      const outside = !members.includes(sender.user_id) && (!same || known.outside === true);
       const record: InboundRecord = {
         pickle: session.pickle(this.key),
         room_id: k.room_id,
@@ -1696,11 +1701,9 @@ export class CryptoEngine {
         sender_key: sender.curve25519,
         first_index: session.firstKnownIndex,
         verified,
+        ...(outside ? { outside } : {}),
       };
       if (!known) return { sessionId: k.session_id, key, record };
-      // A session is bound to its first sender and room.
-      const same = known.sender_key === sender.curve25519 && known.sender_user === sender.user_id &&
-        known.sender_device === sender.device_id && known.room_id === k.room_id;
       if (!same) return undefined;
       // The primary copy authenticates what it covers when it came over Olm from a vouched
       // device. Such a copy is never replaced by one that does not (that would read later
@@ -1715,6 +1718,10 @@ export class CryptoEngine {
       };
       if (authenticates(known)) {
         if (verified && record.first_index < known.first_index) return { sessionId: k.session_id, key, record };
+        if (verified && known.outside && !outside) {
+          const { outside: _, ...lifted } = known;
+          return { sessionId: k.session_id, key, record: lifted };
+        }
         if (!verified && record.first_index < known.first_index) {
           const cover = await asCover(record);
           return cover ? { sessionId: k.session_id, key, cover } : undefined;

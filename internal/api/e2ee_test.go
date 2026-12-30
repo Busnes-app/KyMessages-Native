@@ -398,6 +398,78 @@ func TestE2EEClaimTakesOneKeyPerDevice(t *testing.T) {
 	}
 }
 
+// One caller cannot use up a device's one-time keys: past the limit it gets the fallback key,
+// on every replica, while another caller and another device still get one-time keys.
+func TestE2EEClaimLimitPerCallerAndDevice(t *testing.T) {
+	const limit = 10
+	t.Parallel()
+	for _, mode := range []string{"single", "multi"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			var srv *api.Server
+			var st store.Store
+			org := orgA
+			if mode == "multi" {
+				srv, st, _ = newMultiTenantTestServer(t)
+			} else {
+				srv, st = newPushTestServer(t, false)
+				org = "default"
+			}
+			alice, aliceTok := createOrgUser(t, st, "usr_e2l_alice", "e2lalice", "user", org)
+			bob, bobTok := createOrgUser(t, st, "usr_e2l_bob", "e2lbob", "user", org)
+			dave, daveTok := createOrgUser(t, st, "usr_e2l_dave", "e2ldave", "user", org)
+			ids := []string{"DEV_L_ONE", "DEV_L_TWO"}
+			for _, id := range ids {
+				d := newTestDevice(t, bob.ID, id)
+				otks := make([]map[string]string, limit+5)
+				for i := range otks {
+					otks[i] = d.otk(fmt.Sprintf("K%05d", i))
+				}
+				if rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/keys/upload", bobTok, map[string]any{
+					"device_id": d.id, "device_keys": d.keys(), "one_time_keys": otks, "fallback_key": d.otk("AAAAFB"),
+				}, nil); rec.Code != http.StatusOK {
+					t.Fatalf("upload = %d %s", rec.Code, rec.Body.String())
+				}
+			}
+			shareRoom(t, st, org, alice.ID, bob.ID, dave.ID)
+			fallback := func(tok, device string) bool {
+				t.Helper()
+				rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/keys/claim", tok, map[string]any{
+					"devices": []map[string]string{{"user_id": bob.ID, "device_id": device}},
+				}, nil)
+				var out struct {
+					Keys []struct {
+						Fallback bool `json:"fallback"`
+					} `json:"keys"`
+				}
+				if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &out) != nil || len(out.Keys) != 1 {
+					t.Fatalf("claim = %d %s, want one key", rec.Code, rec.Body.String())
+				}
+				return out.Keys[0].Fallback
+			}
+			for i := range limit {
+				if fallback(aliceTok, ids[0]) {
+					t.Fatalf("claim %d = the fallback key, want a one-time key", i+1)
+				}
+			}
+			for range 3 {
+				if !fallback(aliceTok, ids[0]) {
+					t.Fatal("claim past the limit took a one-time key")
+				}
+			}
+			if n, err := st.E2EE().CountOneTimeKeys(t.Context(), bob.ID, ids[0]); err != nil || n != 5 {
+				t.Fatalf("one-time keys left = %d %v, want 5", n, err)
+			}
+			if fallback(aliceTok, ids[1]) {
+				t.Fatal("the limit of one device reached another")
+			}
+			if fallback(daveTok, ids[0]) {
+				t.Fatal("one caller's limit reached another caller")
+			}
+		})
+	}
+}
+
 // altSpellings are other texts the lenient decoder reads as the same bytes as key, a canonical
 // unpadded 32-byte key: the last of its 43 characters carries four data bits and two unused
 // bits, so setting an unused bit is one spelling, and a line break is another.

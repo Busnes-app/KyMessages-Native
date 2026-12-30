@@ -13,7 +13,7 @@
 import { InboundGroupSession } from './index';
 import { b64, ensurePQC, pqc, PQCUnavailable, unb64, type BackupRef, type BotDevice, type Hybrid } from '../pqc/index';
 import type { CryptoStore, HistoryStore } from './store';
-import { backupCoverKey, backupQueueKey, backupRefusedKey, Conflict, IdentityMoved, inboundKey, isObj, isStr, isTransient, parseJSON, sleep, TakenOff, Transient, type InboundRecord } from './records';
+import { backupCoverKey, backupQueueKey, backupRefusedKey, Conflict, IdentityMoved, inboundKey, isObj, isStr, isTransient, parseJSON, sleep, TakenOff, Transient, worthBackup, type InboundRecord } from './records';
 import { names } from '../brand';
 
 /** The two 32-byte secrets (unpadded base64) derived from the keyring subkey that wrap the master
@@ -218,7 +218,7 @@ const IDENTITY = 'identity';
 export async function unsavedKeys(store: Pick<CryptoStore, 'get' | 'list'>): Promise<{ keys: boolean; identity: boolean }> {
   const queued = (await Promise.all(['bq:', 'bqf:', 'bqr:'].map((prefix) => store.list<string>(prefix)))).flat();
   let keys = false;
-  for (const [, ik] of queued) if (!keys) keys = (await store.get<InboundRecord>(ik))?.verified === true;
+  for (const [, ik] of queued) if (!keys) keys = worthBackup(await store.get<InboundRecord>(ik));
   return { keys, identity: (await store.get(IDENTITY)) !== undefined };
 }
 /** The newest published identity this browser held, kept to put it back (KeptRecord). */
@@ -917,14 +917,14 @@ export class Identity {
 
   /** Every checked room key this device holds itself, as entries of the backup queue. */
   private async backupQueue(): Promise<[string, unknown][]> {
-    return (await this.ctx.store.list<InboundRecord>('in:')).filter(([, r]) => r.verified && !r.from_backup).map(([k]) => [backupQueueKey(k), k]);
+    return (await this.ctx.store.list<InboundRecord>('in:')).filter(([, r]) => worthBackup(r) && !r.from_backup).map(([k]) => [backupQueueKey(k), k]);
   }
 
   /** The same with the keys that came out of the backup, covers included: a server that was restored may
    * lack those too. */
   private async backupAll(key: (ik: string) => string): Promise<[string, unknown][]> {
     const all = [...(await this.ctx.store.list<InboundRecord>('in:')), ...(await this.ctx.store.list<InboundRecord>('inb:'))];
-    return all.filter(([, r]) => r.verified).map(([k]) => [key(k), k]);
+    return all.filter(([, r]) => worthBackup(r)).map(([k]) => [key(k), k]);
   }
 
   /** After another restore of the server every room gets a new session for sending, since keys that
@@ -1860,7 +1860,7 @@ export class Identity {
       for (const [qk, ik] of queue.slice(i, i + BACKUP_BATCH)) {
         done.push(qk);
         const rec = await this.ctx.store.get<InboundRecord>(ik);
-        if (!rec?.verified) continue;
+        if (!worthBackup(rec)) continue;
         let s: InboundGroupSession | undefined;
         try {
           s = InboundGroupSession.fromPickle(rec.pickle, this.ctx.pickleKey);
