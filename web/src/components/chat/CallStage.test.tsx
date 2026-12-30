@@ -126,11 +126,15 @@ describe('CallStage', () => {
       'You cannot hear or see Bob: no working encryption key has arrived from them yet.',
       'Bob, Carol may not hear or see you: their device has not confirmed your encryption key.',
     ]);
+    expect(says([{ peer: 'p1', to: 'unheard' }])).toEqual(['Bob cannot hear or see you: your encryption key could not be sent to them.']);
     expect(says([{ peer: 'p2', from: 'closed' }])).toEqual(['Audio or video from Carol cannot be decrypted on this device.']);
     // One sentence says both directions for an app that is too old.
     expect(says([{ peer: 'p1', from: 'old', to: 'unconfirmed' }])).toEqual([
       'You and Bob cannot hear or see each other: they have an older version of the app and need to update or reload it.',
     ]);
+    // Only an answer is missing: claims neither that it works nor that it does not.
+    rerender(stage({ keyTrouble: [{ peer: 'p1', to: 'unconfirmed' }] }));
+    expect([label(), notices()]).toEqual(['Encryption not confirmed', ['Bob may not hear or see you: their device has not confirmed your encryption key.']]);
     // Still protected: a connection not on the roster cannot read anything.
     rerender(stage({ relayKeyTrouble: true, unrostered: ['x'] }));
     expect(label()).toBe('Encryption not ready');

@@ -1271,6 +1271,32 @@ describe('HybridCallController call encryption (E6)', () => {
     t.controller.dispose();
   });
 
+  it('does not blame keys that are only late for somebody the relay has not connected', async () => {
+    const t = setup();
+    const peers = t.response.peers.filter((p) => !p.is_guest);
+    let connected = () => undefined as void;
+    mockConnect.mockImplementationOnce(() => new Promise<void>((r) => { connected = r; }));
+    const started = t.controller.start({ ...t.response, peers, mode: 'sfu_livekit' as const, livekit_url: 'wss://lk.example.test', livekit_token: 'tok' }, { audio: false, video: false, protectIp: false });
+    await vi.waitFor(() => expect(mockConnect).toHaveBeenCalled());
+    const ctl = t.controller as unknown as { keys: { trouble: () => unknown[] }; livekitRoom: { state?: string; remoteParticipants: Map<string, unknown> }; refreshKeyTrouble(): void };
+    const shown = (trouble: unknown) => {
+      ctl.keys.trouble = () => [trouble];
+      ctl.refreshKeyTrouble();
+      return t.snapshots.at(-1)?.keyTrouble;
+    };
+    const late = { peer: 'z-bob', from: 'missing', to: 'unheard' };
+    expect(shown(late)).toBeUndefined();
+    expect(shown({ peer: 'z-bob', from: 'refused', to: 'unconfirmed' })).toEqual([{ peer: 'z-bob', from: 'refused' }]);
+    connected();
+    await started;
+    expect(shown(late)).toBeUndefined();
+    ctl.livekitRoom.remoteParticipants.set('z-bob', { identity: 'z-bob', trackPublications: new Map() });
+    expect(shown(late)).toEqual([late]);
+    ctl.livekitRoom.state = 'reconnecting';
+    expect(shown(late)).toBeUndefined();
+    t.controller.dispose();
+  });
+
   it('says so when the relay connection does not take the call keys, until our next key is in use', async () => {
     const t = setup();
     const peers = t.response.peers.filter((p) => !p.is_guest);

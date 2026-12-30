@@ -548,13 +548,14 @@ export type KeyEvent =
  * the call screen only: nothing here decides which keys are sent or taken.
  * `from`, the peer's key to us: `old` (its app is too old), `refused` (its key could not be verified
  * or used), `missing` (no usable key for keyGrace), `closed` (its frames arrive but do not open).
- * `to`, ours to the peer: `unsent` (it could not be sealed to it), `unconfirmed` (the peer has not
- * said it has it: it may, or may not). An old client never confirms, so nothing is said of it.
+ * `to`, ours to the peer: `unsent` (it could not be sealed to it), `unheard` (the peer has not named
+ * its device for keyGrace, so ours went nowhere), `unconfirmed` (the peer has not said it has it: it
+ * may, or may not). An old client never confirms, so nothing is said of it.
  */
 export interface KeyTrouble {
   peer: string;
   from?: 'old' | 'refused' | 'missing' | 'closed';
-  to?: 'unsent' | 'unconfirmed';
+  to?: 'unsent' | 'unheard' | 'unconfirmed';
 }
 
 type Hello = { v: 1; t: 'device'; device_id: string; caps?: string[]; have?: number };
@@ -671,9 +672,11 @@ export class CallKeys {
   // hellos do, which is when it adds that); − ⌈(g2 − g) / STEP⌉ for each of our mints after
   // the first. Old clients have no budget rule and are not tracked.
   private readonly credit = new Map<string, number>();
-  // For trouble() only. Since when each member has had no installed key from its peer; the peers
-  // whose newest key signal did not open or install; and what is known to be wrong with ours.
+  // For trouble() only. Since when there has been no installed key from each member; since when one
+  // that has not named its device has been here; the peers whose newest key signal did not open or
+  // install; and what is known to be wrong with ours.
   private readonly waiting = new Map<string, number>();
+  private readonly unheard = new Map<string, number>();
   private readonly badKey = new Map<string, 'old' | 'refused'>();
   private readonly undelivered = new Map<string, 'unsent' | 'unconfirmed'>();
   // The rotation whose key last went out to each peer's current device.
@@ -751,6 +754,7 @@ export class CallKeys {
       this.members.set(peer, user);
       this.seats.set(peer, {});
       this.waiting.set(peer, Date.now());
+      this.unheard.set(peer, Date.now());
       // Ask for the peer's key, and say where ours can go.
       this.signal(peer, this.hello());
       const early = this.early.get(peer);
@@ -851,7 +855,8 @@ export class CallKeys {
       // With a key installed, a later one that does not open matters only once frames do not either.
       if (since !== undefined) t.from = this.badKey.get(peer) ?? (since <= late ? 'missing' : undefined);
       else if (closed(peer)) t.from = this.badKey.get(peer) ?? 'closed';
-      t.to = this.undelivered.get(peer) ?? (!this.devices.has(peer) && since !== undefined && since <= late ? 'unconfirmed' : undefined);
+      // Its key may be here although its hello never was: ours still has nowhere to go.
+      t.to = this.undelivered.get(peer) ?? ((this.unheard.get(peer) ?? Infinity) <= late ? 'unheard' : undefined);
       if (t.from || t.to) found.push(t);
     }
     return found;
@@ -890,6 +895,7 @@ export class CallKeys {
       // peer is answered once with ours, so either side's hello is enough.
       this.signal(peer, this.hello());
       this.devices.set(peer, record);
+      this.unheard.delete(peer);
       this.resetCredit(peer);
       answer = this.markAnswer(peer, true);
     } else if (prev.device_id === w.device_id) {
@@ -1126,6 +1132,7 @@ export class CallKeys {
     this.named.delete(peer);
     this.taken.delete(peer);
     this.waiting.delete(peer);
+    this.unheard.delete(peer);
     this.badKey.delete(peer);
     this.stopInstall(peer);
     this.budget.delete(peer);

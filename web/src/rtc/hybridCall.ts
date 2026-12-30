@@ -1945,12 +1945,13 @@ export class HybridCallController {
     // A relay connection without frame encryption uses no call keys.
     if (!this.keys || (how !== 'e2ee' && how !== 'guests')) return {};
     const keyTrouble = this.keys.trouble((peer) => this.stall?.closed(peer) ?? false).flatMap((t) => {
-      const link = this.livekitRoom ? undefined : this.peerConns.get(t.peer);
-      if (this.livekitRoom || link?.connected) return [t];
-      // No link yet, or a failed one: a key that is only late or unconfirmed is not the reason.
+      // The relay names a participant once both of us are connected to it.
+      const relay = this.livekitRoom;
+      if (relay ? relay.state !== 'reconnecting' && relay.remoteParticipants.has(t.peer) : this.peerConns.get(t.peer)?.connected) return [t];
+      // No connection yet, or a failed one: a key that is only late or unconfirmed is not the reason.
       const { peer } = t;
       const from = t.from === 'missing' ? undefined : t.from;
-      const to = t.to === 'unconfirmed' ? undefined : t.to;
+      const to = t.to === 'unsent' ? t.to : undefined;
       return from || to ? [{ peer, ...(from ? { from } : {}), ...(to ? { to } : {}) }] : [];
     });
     const f = this.relayKeyFailure;

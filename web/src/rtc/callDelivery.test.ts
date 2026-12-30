@@ -831,6 +831,24 @@ describe('trouble(): what the call screen hears about keys that do not work', ()
     expect(of(net, 'a')).toEqual([]);
   });
 
+  it('a peer whose key came but whose hello did not cannot have ours, until it names its device', async () => {
+    const net = new Net();
+    for (const p of ['a', 'b']) net.add(p, `u_${p}`, `DEV_${p.toUpperCase()}_000`);
+    net.rule = (m) => (m.data.t === 'device' && m.from === 'b' ? 'drop' : 'pass');
+    for (const p of ['a', 'b']) void net.parts.get(p)!.keys.start();
+    await flush();
+    void net.roster(['a', 'b']);
+    await at(500);
+    expect(of(net, 'a')).toEqual([]);
+    await at(5000);
+    expect(of(net, 'a')).toEqual([{ peer: 'b', to: 'unheard' }]);
+    net.rule = () => 'pass';
+    net.parts.get('b')!.keys.recover('a');
+    await at(1000);
+    expect(of(net, 'a')).toEqual([]);
+    expect(of(net, 'b')).toEqual([]);
+  });
+
   it('says nothing about whether an old client has our key: it never confirms one', async () => {
     const net = new Net();
     net.add('a', 'u_a', 'DEV_A_000');
