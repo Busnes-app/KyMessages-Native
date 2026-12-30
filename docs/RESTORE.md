@@ -265,9 +265,12 @@ kymessages adopt-attachments -replicas-stopped -confirm -hide-without-row <numbe
   After the 32 days it is lost.
 - **"Files of organizations it does not know"** belong to organizations that are newer than the backup. The
   directory brings those back when the first replica starts, without their old messages. If the number is
-  not 0, start the replicas (step 7), wait until they are ready, stop every one of them, and run this step
-  once more: the files now count as files the database does not know. Note it down, because nothing
-  reminds you. What still counts here after that belongs to an organization that KyIdentity does not list.
+  not 0, start the replicas (step 7), stop every one of them once the organizations have been read, and run
+  this step once more: the files now count as files the database does not know. "Ready" is not enough: if
+  the log says `start-up read still running` or `KyIdentity read failed at start`, wait for
+  `background start-up read finished`, or restart a replica once KyIdentity answers. Note the second run
+  down, because nothing reminds you. What still counts here after it belongs to an organization that was
+  not read yet or that KyIdentity does not list; nothing of it is hidden.
 - **Hiding cannot be undone after 32 days.** The command writes a delete marker, and the bucket's
   lifecycle rule removes the content 32 days later. After that no database and no backup of one brings the
   files back.
