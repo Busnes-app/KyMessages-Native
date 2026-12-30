@@ -849,6 +849,42 @@ describe('trouble(): what the call screen hears about keys that do not work', ()
     expect(of(net, 'b')).toEqual([]);
   });
 
+  it('is pending from the drop at a departure until the new keys are in, and while there is no first key', async () => {
+    const net = await call(['a', 'b', 'c']);
+    const a = net.parts.get('a')!.keys;
+    expect(a.pending).toBe(false);
+    net.rule = (m) => (m.data.t === 'key' && m.from === 'b' ? 'drop' : 'pass');
+    void net.roster(['a', 'b']);
+    expect(a.pending).toBe(true); // at once, not after keyGrace
+    expect(of(net, 'a')).toEqual([]);
+    await at(1000);
+    expect(a.pending).toBe(true);
+    net.rule = () => 'pass';
+    await at(8000);
+    expect([a.pending, of(net, 'a')]).toEqual([false, []]);
+    // A join keeps the old keys in use, but the newcomer's is not here yet.
+    net.add('d', 'u_d', 'DEV_D_000');
+    void net.roster(['a', 'b', 'd']);
+    expect(a.pending).toBe(true);
+    void net.parts.get('d')!.keys.start();
+    await at(1000);
+    expect(a.pending).toBe(false);
+    void net.roster(['a']);
+    await at(100);
+    expect(a.pending).toBe(false); // nobody to have keys with
+  });
+
+  it('an acknowledgement of a key that never went out changes nothing', async () => {
+    const net = await call(['a', 'b', 'c']);
+    const a = net.parts.get('a')!;
+    a.sealWith = async (_to, _k, real) => (_to.user_id === 'u_b' ? undefined : real());
+    void net.roster(['a', 'b']);
+    await at(300);
+    expect(of(net, 'a')).toEqual([{ peer: 'b', to: 'unsent' }]);
+    await a.keys.onSignal('b', { v: 1, t: 'ack', generation: a.keys.currentGeneration, device_id: 'DEV_B_000' });
+    expect(of(net, 'a')).toEqual([{ peer: 'b', to: 'unsent' }]);
+  });
+
   it('says nothing about whether an old client has our key: it never confirms one', async () => {
     const net = new Net();
     net.add('a', 'u_a', 'DEV_A_000');

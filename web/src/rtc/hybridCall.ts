@@ -65,6 +65,11 @@ export interface HybridCallSnapshot {
   keyTrouble?: KeyTrouble[];
   /** The relay connection did not take our call keys: nobody may hear or see anyone. */
   relayKeyTrouble?: boolean;
+  /**
+   * A call key is not in use yet, was dropped, or is not known to work, with no more to say of it:
+   * the screen claims neither that media is end-to-end encrypted nor that it is not.
+   */
+  keysPending?: boolean;
   /** Set while media is held back for the user's per-call choice (`allowWithoutE2EE`). */
   consent?: CallConsent;
   /**
@@ -1847,7 +1852,10 @@ export class HybridCallController {
       event: (e) => this.recordKeyEvent(e),
     });
     keys.answered = (peer) => stall.answered(peer);
-    keys.installed = (peer) => stall.installed(peer);
+    keys.installed = (peer) => {
+      stall.installed(peer);
+      if (this.keys === keys) this.refreshKeyTrouble();
+    };
     this.stall = stall;
     this.stallRoster = '';
     this.stallTimer = setInterval(() => void this.pollStalls(stall), STALL_LIMITS.pollMs);
@@ -1916,7 +1924,7 @@ export class HybridCallController {
         });
       this.keys = keys;
       this.startStallWatch(keys);
-      void keys.start().catch((e: unknown) => this.keyFailure(e));
+      void keys.start().then(() => this.refreshKeyTrouble(), (e: unknown) => this.keyFailure(e));
     }
     const members = new Map<string, string>();
     for (const p of this.peersMeta.values()) {
@@ -1929,7 +1937,7 @@ export class HybridCallController {
       this.stall.roster();
     }
     this.stallRoster = roster;
-    void this.keys.setMembers(members).catch((e: unknown) => this.keyFailure(e));
+    void this.keys.setMembers(members).then(() => this.refreshKeyTrouble(), (e: unknown) => this.keyFailure(e));
   }
 
   private keyFailure(e: unknown): void {
@@ -1940,15 +1948,18 @@ export class HybridCallController {
   }
 
   /** What the call screen says about call keys that do not work: display only. */
-  private keyTroubles(): Pick<HybridCallSnapshot, 'keyTrouble' | 'relayKeyTrouble'> {
+  private keyTroubles(): Pick<HybridCallSnapshot, 'keyTrouble' | 'relayKeyTrouble' | 'keysPending'> {
     const how = this.encryption();
     // A relay connection without frame encryption uses no call keys.
     if (!this.keys || (how !== 'e2ee' && how !== 'guests')) return {};
+    let pending = this.keys.pending;
+    for (const p of this.peersMeta.values()) pending ||= this.stall?.untried(peerKey(p)) ?? false;
     const keyTrouble = this.keys.trouble((peer) => this.stall?.closed(peer) ?? false).flatMap((t) => {
       // The relay names a participant once both of us are connected to it.
       const relay = this.livekitRoom;
       if (relay ? relay.state !== 'reconnecting' && relay.remoteParticipants.has(t.peer) : this.peerConns.get(t.peer)?.connected) return [t];
       // No connection yet, or a failed one: a key that is only late or unconfirmed is not the reason.
+      pending = true;
       const { peer } = t;
       const from = t.from === 'missing' ? undefined : t.from;
       const to = t.to === 'unsent' ? t.to : undefined;
@@ -1957,12 +1968,12 @@ export class HybridCallController {
     const f = this.relayKeyFailure;
     // Our next key reaches every sink, or ends the call.
     const relay = !!f && f.sink === this.sfuKeys && this.keys.sendingGeneration <= f.generation;
-    return { ...(keyTrouble.length > 0 ? { keyTrouble } : {}), ...(relay ? { relayKeyTrouble: true } : {}) };
+    return { ...(keyTrouble.length > 0 ? { keyTrouble } : {}), ...(relay ? { relayKeyTrouble: true } : {}), ...(pending ? { keysPending: true } : {}) };
   }
 
   /** Shows key trouble that began or ended since the last snapshot. */
   private refreshKeyTrouble(): void {
-    if (JSON.stringify(this.keyTroubles()) !== this.shownKeyTrouble) this.emit();
+    if (!this.disposed && JSON.stringify(this.keyTroubles()) !== this.shownKeyTrouble) this.emit();
   }
 
   private encryption(): CallEncryption {

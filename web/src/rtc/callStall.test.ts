@@ -133,14 +133,29 @@ describe('closed(): frames that do not open, for the call screen', () => {
     expect(f.watch.closed('p')).toBe(false);
   });
 
-  it('ends with a new key, and is not set by a decoder problem', () => {
+  it('a new key makes it untried until something decodes, and a decoder problem does not set it', () => {
     const f = feed();
     f.sender('p', { decoding: false, failing: true });
     f.sender('q', { decoding: false });
     f.run(3000);
     expect([f.watch.closed('p'), f.watch.closed('q'), f.watch.closed('unknown')]).toEqual([true, false, false]);
+    const state = () => [f.watch.closed('p'), f.watch.untried('p')];
     f.watch.installed('p');
-    expect(f.watch.closed('p')).toBe(false);
+    expect(state()).toEqual([false, true]);
+    // Not by a mute, and the new key failing too says so again.
+    f.sender('p', { gone: true });
+    f.run(10_000, true);
+    expect(state()).toEqual([false, true]);
+    f.sender('p', { gone: false });
+    f.run(3000, true);
+    expect(state()).toEqual([true, false]);
+    f.watch.installed('p');
+    f.sender('p', { failing: false, decoding: true });
+    f.run(3000, true);
+    expect(state()).toEqual([false, false]);
+    // A key that comes while frames open leaves nothing to try.
+    f.watch.installed('p');
+    expect(state()).toEqual([false, false]);
   });
 });
 

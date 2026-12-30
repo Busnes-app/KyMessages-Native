@@ -36,6 +36,10 @@ interface Sender {
   decodeStall: boolean;
   /** Its frames did not open, and nothing from it has decoded since (closed()). */
   closed: boolean;
+  /** A new key came while closed, and nothing has decoded since (untried()). */
+  untried: boolean;
+  /** A frame did not open since the last new key. */
+  failedSince: boolean;
   unanswered: number;
   next: number;
   /** The last recovery hello to this sender: the call-wide limit goes round, longest waiting first. */
@@ -66,7 +70,7 @@ export class StallWatch {
   private sender(peer: string): Sender {
     let s = this.senders.get(peer);
     if (!s) {
-      s = { tracks: new Map(), lastFailed: -Infinity, decodeStall: false, closed: false, unanswered: 0, next: 0, lastHello: -Infinity, stopped: false, stalledRecorded: false };
+      s = { tracks: new Map(), lastFailed: -Infinity, decodeStall: false, closed: false, untried: false, failedSince: false, unanswered: 0, next: 0, lastHello: -Infinity, stopped: false, stalledRecorded: false };
       this.senders.set(peer, s);
     }
     return s;
@@ -74,7 +78,9 @@ export class StallWatch {
 
   /** A frame from peer failed to open (or had no key), now. */
   failed(peer: string, now: number): void {
-    this.sender(peer).lastFailed = now;
+    const s = this.sender(peer);
+    s.lastFailed = now;
+    s.failedSince = true;
   }
 
   /** A key from peer opened, whether accepted or refused: its hellos are answered. */
@@ -87,17 +93,25 @@ export class StallWatch {
   }
 
   /**
-   * For the call screen: peer's frames arrive but do not open. It ends only when something from
-   * peer decodes or a new key of its is installed, not when packets merely stop (a muted sender).
+   * For the call screen: peer's frames arrive but do not open. It ends when something from peer
+   * decodes, not when packets merely stop (a muted sender). A new key makes it untried().
    */
   closed(peer: string): boolean {
     return this.senders.get(peer)?.closed ?? false;
   }
 
+  /** For the call screen: peer's frames did not open, and nothing shows yet that its new key does better. */
+  untried(peer: string): boolean {
+    return this.senders.get(peer)?.untried ?? false;
+  }
+
   /** A new key from peer is installed: whether its frames open is not known yet. */
   installed(peer: string): void {
     const s = this.senders.get(peer);
-    if (s) s.closed = false;
+    if (!s) return;
+    s.failedSince = false;
+    if (s.closed) s.untried = true;
+    s.closed = false;
   }
 
   /** A roster update restarts stopped senders, with the interval reset. */
@@ -162,7 +176,7 @@ export class StallWatch {
     const due: [string, Sender][] = [];
     for (const [peer, s] of this.senders) {
       if (!this.stalled(s, now)) {
-        if (this.flows(s)) s.closed = false;
+        if (this.flows(s)) s.closed = s.untried = false;
         // Frames flow again: a later stall starts afresh.
         if (s.stallSince !== undefined || s.decodeStall) {
           s.stallSince = undefined;
@@ -178,11 +192,14 @@ export class StallWatch {
         // Every frame opens, but nothing decodes (or audio is all concealment): not a key problem.
         if (!s.decodeStall) this.hooks.event({ kind: 'call_media_stalled', peer });
         s.decodeStall = true;
-        s.closed = false;
+        s.closed = s.untried = false;
         continue;
       }
       s.stallSince ??= now;
-      s.closed = true;
+      if (s.failedSince) {
+        s.closed = true;
+        s.untried = false;
+      }
       if (s.stopped) continue;
       if (s.unanswered >= helloUnanswered) {
         if (now >= s.next) {

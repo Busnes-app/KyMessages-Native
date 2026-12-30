@@ -1271,6 +1271,34 @@ describe('HybridCallController call encryption (E6)', () => {
     t.controller.dispose();
   });
 
+  it('says keys are pending while none is in use, one is untried, or a late one is not blamed', async () => {
+    const t = setup();
+    const peers = t.response.peers.filter((p) => !p.is_guest);
+    await t.controller.start({ ...t.response, peers }, { audio: false, video: false, protectIp: false });
+    const pending = () => t.snapshots.at(-1)?.keysPending;
+    // z-bob has not sent a key.
+    expect([t.snapshots.at(-1)?.encryption, pending()]).toEqual(['e2ee', true]);
+    const ctl = t.controller as unknown as {
+      keys: { trouble: () => unknown[]; installed: (peer: string) => void };
+      stall: { untried: (peer: string) => boolean }; peerConns: Map<string, { connected: boolean }>; refreshKeyTrouble(): void;
+    };
+    Object.defineProperty(ctl.keys, 'pending', { value: false });
+    ctl.refreshKeyTrouble();
+    expect(pending()).toBeUndefined();
+    // A new key after a failure, shown at once.
+    ctl.stall.untried = (peer) => peer === 'z-bob';
+    ctl.keys.installed('z-bob');
+    expect(pending()).toBe(true);
+    ctl.stall.untried = () => false;
+    ctl.refreshKeyTrouble();
+    expect(pending()).toBeUndefined();
+    ctl.peerConns.get('z-bob')!.connected = false;
+    ctl.keys.trouble = () => [{ peer: 'z-bob', to: 'unconfirmed' }];
+    ctl.refreshKeyTrouble();
+    expect([t.snapshots.at(-1)?.keyTrouble, pending()]).toEqual([undefined, true]);
+    t.controller.dispose();
+  });
+
   it('does not blame keys that are only late for somebody the relay has not connected', async () => {
     const t = setup();
     const peers = t.response.peers.filter((p) => !p.is_guest);

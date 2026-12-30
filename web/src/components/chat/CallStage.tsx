@@ -33,19 +33,19 @@ const KEYS_NOT_READY: Partial<Record<CallEncryption, [string, string]>> = {
   guests: ['Guests: in transit only', 'The encryption keys between members do not work for everyone yet. Guests\' audio and video are encrypted in transit only, so the server could read them.'],
 };
 
-// Only an answer is missing: the keys may work, so this claims neither.
+// Keys are on their way, or only an answer is missing: they may work, so this claims neither.
 const KEYS_NOT_CONFIRMED: Partial<Record<CallEncryption, [string, string]>> = {
-  e2ee: ['Encryption not confirmed', 'Not everyone in this call has confirmed your encryption key. Audio and video still leave this device only encrypted.'],
-  guests: ['Guests: in transit only', 'Not every member has confirmed your encryption key. Guests\' audio and video are encrypted in transit only, so the server could read them.'],
+  e2ee: ['Encryption not confirmed', 'Not every encryption key in this call is known to work yet. Audio and video still leave this device only encrypted.'],
+  guests: ['Guests: in transit only', 'Not every encryption key between members is known to work yet. Guests\' audio and video are encrypted in transit only, so the server could read them.'],
 };
 
 /** What this device knows about keys that do not work, and no more: [which, text for the names]. */
 const KEY_TROUBLE: [(t: KeyTrouble) => boolean, (names: string) => string][] = [
-  [(t) => t.from === 'old', (n) => `You and ${n} cannot hear or see each other: they have an older version of the app and need to update or reload it.`],
+  [(t) => t.from === 'old', (n) => `You cannot hear or see ${n}, and they may not hear or see you: their app sent an encryption key in an older format. They may need to update or reload it.`],
   [(t) => t.from === 'refused', (n) => `You cannot hear or see ${n}: this device could not accept their encryption key.`],
   [(t) => t.from === 'missing', (n) => `You cannot hear or see ${n}: no working encryption key has arrived from them yet.`],
   [(t) => t.from === 'closed', (n) => `Audio or video from ${n} cannot be decrypted on this device.`],
-  [(t) => (t.to === 'unsent' || t.to === 'unheard') && t.from !== 'old', (n) => `${n} cannot hear or see you: your encryption key could not be sent to them.`],
+  [(t) => t.to === 'unsent' || t.to === 'unheard', (n) => `${n} cannot hear or see you: your encryption key could not be sent to them.`],
   [(t) => t.to === 'unconfirmed' && t.from !== 'old', (n) => `${n} may not hear or see you: their device has not confirmed your encryption key.`],
 ];
 
@@ -235,7 +235,7 @@ export const CallStage: React.FC<CallStageProps> = ({
   });
   const keysFail = !!snapshot.relayKeyTrouble || keyTrouble.some((t) => t.from || t.to !== 'unconfirmed');
   if (snapshot.relayKeyTrouble) keyNotices.push('The relay connection could not use the encryption keys of this call: you may not hear or see others, and they may not hear or see you.');
-  const [encryptionLabel, encryptionDetail] = (keyNotices.length > 0 && (keysFail ? KEYS_NOT_READY : KEYS_NOT_CONFIRMED)[snapshot.encryption]) || CALL_ENCRYPTION[snapshot.encryption];
+  const [encryptionLabel, encryptionDetail] = (keysFail ? KEYS_NOT_READY : keyNotices.length > 0 || snapshot.keysPending ? KEYS_NOT_CONFIRMED : CALL_ENCRYPTION)[snapshot.encryption] || CALL_ENCRYPTION[snapshot.encryption];
   const [elapsedSec, setElapsedSec] = useState(() => Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
 
   useEffect(() => {
