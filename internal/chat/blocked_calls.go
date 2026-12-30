@@ -150,8 +150,11 @@ func (m *CallManager) countBlockedPair(userID string, frame ClientFrame) {
 }
 
 // addCountLocked adds n to a day and stores it in the background: no signal waits for it. What fails
-// stays due, with what comes meanwhile, until it is stored. The caller holds m.mu.
+// stays due, with what comes meanwhile, until it is stored or the server stops. The caller holds m.mu.
 func (m *CallManager) addCountLocked(day string, n store.DirectCalls) {
+	if m.countsClosed {
+		return
+	}
 	if m.countsDue == nil {
 		m.countsDue = make(map[string]store.DirectCalls)
 	}
@@ -163,10 +166,24 @@ func (m *CallManager) addCountLocked(day string, n store.DirectCalls) {
 	}
 }
 
+// FinishCounts stores what is due before the store closes, and counts nothing from then on. What
+// cannot be stored before ctx ends is given up, and logged. When it returns, nothing is being stored.
+func (m *CallManager) FinishCounts(ctx context.Context) {
+	m.mu.Lock()
+	if !m.countsClosed {
+		m.countsClosed = true
+		close(m.countsClosing)
+	}
+	m.mu.Unlock()
+	defer m.endCounts()
+	defer context.AfterFunc(ctx, m.endCounts)()
+	m.counting.Wait()
+}
+
 // storeCounts stores what is due, one day at a time, so a call is never stored as blocked before it
 // is stored as tried.
 func (m *CallManager) storeCounts() {
-	pause := m.countRetry
+	pause, closing := m.countRetry, m.countsClosing
 	for {
 		m.mu.Lock()
 		var day string
@@ -178,11 +195,21 @@ func (m *CallManager) storeCounts() {
 			m.mu.Unlock()
 			return
 		}
+		if m.countsCtx.Err() != nil {
+			var calls int64
+			for _, n := range m.countsDue {
+				calls += n.Tried
+			}
+			m.countsDue, m.countsStoring = nil, false
+			m.mu.Unlock()
+			log.Printf("[CALL] the server stops before %d direct calls, or whether they were blocked, could be counted", calls)
+			return
+		}
 		n := m.countsDue[day]
 		delete(m.countsDue, day)
 		m.mu.Unlock()
 
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(m.countsCtx, 10*time.Second)
 		err := m.chatStore.CountDirectCalls(ctx, day, n)
 		cancel()
 		if err == nil {
@@ -202,7 +229,12 @@ func (m *CallManager) storeCounts() {
 		due := m.countsDue[day]
 		m.countsDue[day] = store.DirectCalls{Tried: n.Tried + due.Tried, Blocked: n.Blocked + due.Blocked, Pairs: n.Pairs + due.Pairs}
 		m.mu.Unlock()
-		time.Sleep(pause)
-		pause = min(2*pause, time.Minute)
+		select {
+		case <-time.After(pause):
+			pause = min(2*pause, time.Minute)
+		case <-closing: // try at once, and then often: there is little time left
+			closing, pause = nil, m.countRetry/4
+		case <-m.countsCtx.Done():
+		}
 	}
 }

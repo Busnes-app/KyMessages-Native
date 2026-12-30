@@ -166,6 +166,10 @@ type CallManager struct {
 	countsLost    int
 	countRetry    time.Duration
 	counting      sync.WaitGroup
+	countsClosed  bool               // FinishCounts was called
+	countsClosing chan struct{}      // closed then
+	countsCtx     context.Context    // ends when there is no more time to store counts
+	endCounts     context.CancelFunc // ends it
 
 	serving atomic.Pointer[func() bool] // call_serving.go; nil serves
 }
@@ -182,7 +186,9 @@ func NewCallManager(chatStore store.ChatStore, hub *Hub, livekit *rtc.Client, st
 		calls:            make(map[string]*activeCall),
 		userCalls:        make(map[string]map[string]string),
 		countRetry:       2 * time.Second,
+		countsClosing:    make(chan struct{}),
 	}
+	m.countsCtx, m.endCounts = context.WithCancel(context.Background())
 	if hub != nil {
 		hub.SetCallFrameHandler(m.HandleClientFrame)
 		hub.callNoAnswer = m.markNoAnswer

@@ -273,6 +273,73 @@ func TestACountThatMayBeStored(t *testing.T) {
 	}
 }
 
+// At shutdown a count that waits for its next try is stored at once, and nothing is counted after.
+func TestCountsAreStoredAtShutdown(t *testing.T) {
+	t.Parallel()
+	c := newLimitedCall(t, nil)
+	f := &failingCounts{ChatStore: c.st.Chat(), errs: []error{errors.New("database down")}}
+	c.CallManager.chatStore = f
+	c.countRetry = time.Hour
+	tryBlocked(t, c.CallManager, c.room, c.people[:2])
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	c.FinishCounts(ctx)
+	if ctx.Err() != nil {
+		t.Fatal("the count was not tried again at once")
+	}
+	c.FinishCounts(ctx) // again does nothing
+	for _, req := range c.people[:2] {
+		c.CallManager.Leave(context.Background(), c.room, req.UserID)
+	}
+	tryBlocked(t, c.CallManager, c.room, c.people[:2])
+	if got, want := counted(t, c.CallManager, f), (store.DirectCalls{Tried: 1, Blocked: 1, Pairs: 1}); got != want {
+		t.Errorf("counted %+v, want %+v", got, want)
+	}
+}
+
+// hangingCounts is a store whose database never answers.
+type hangingCounts struct{ store.ChatStore }
+
+func (hangingCounts) CountDirectCalls(ctx context.Context, _ string, _ store.DirectCalls) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// A database that is down, or never answers, holds a shutdown up only for the time given, and
+// nothing uses the store afterwards.
+func TestShutdownGivesUpOnCounts(t *testing.T) {
+	t.Parallel()
+	for name, wrap := range map[string]func(store.ChatStore) store.ChatStore{
+		"never answers": func(st store.ChatStore) store.ChatStore { return hangingCounts{st} },
+		"fails": func(st store.ChatStore) store.ChatStore {
+			errs := make([]error, 100_000)
+			for i := range errs {
+				errs[i] = errors.New("database down")
+			}
+			return &failingCounts{ChatStore: st, errs: errs}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := newLimitedCall(t, nil)
+			c.CallManager.chatStore = wrap(c.st.Chat())
+			tryBlocked(t, c.CallManager, c.room, c.people[:2])
+			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+			defer cancel()
+			began := time.Now()
+			c.FinishCounts(ctx)
+			if took := time.Since(began); took < 200*time.Millisecond || took > 8*time.Second {
+				t.Errorf("gave up after %v", took)
+			}
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if c.countsStoring || len(c.countsDue) != 0 {
+				t.Error("still storing after the shutdown")
+			}
+		})
+	}
+}
+
 // Signals and other calls go on while the database takes its time with a count.
 func TestCallsDoNotWaitForTheirCount(t *testing.T) {
 	t.Parallel()
