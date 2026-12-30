@@ -106,8 +106,8 @@ type activeCall struct {
 
 	held map[string]heldPlace // userID -> their place in a direct call after a lost connection
 
-	pairs map[[2]string]*directPair // the direct links between people who are here, by their users in order
-	tried bool                      // counted as a direct call that two people tried (countTriedCall)
+	pairs  map[[2]string]*directPair // the direct links between people who are here, by their users in order
+	direct directCount               // what blocked_calls.go counted of this call
 }
 
 type callPeer struct {
@@ -143,6 +143,7 @@ type CallManager struct {
 	mu        sync.Mutex
 	calls     map[string]*activeCall       // roomID -> call
 	userCalls map[string]map[string]string // userID -> roomID -> peerID
+	counted   countedToday                 // the direct calls counted today (blocked_calls.go)
 	// unavailableTried is the evictAllUnavailable pass that last tried each room, and
 	// unavailableFailed the rooms whose last attempt failed on their own (call_unavailable.go).
 	// unavailableRoomTimeout, when set, replaces defaultUnavailableRoomTimeout.
@@ -158,6 +159,9 @@ type CallManager struct {
 	retireLocks map[string]*retireLock        // roomID -> serializes that call's room retirements
 	revoking    map[string]*time.Timer        // userID -> retry of a revocation's durable queueing
 
+	countRetry []time.Duration // the pauses before a failed count is stored again
+	counting   sync.WaitGroup  // counts being stored
+
 	serving atomic.Pointer[func() bool] // call_serving.go; nil serves
 }
 
@@ -172,6 +176,7 @@ func NewCallManager(chatStore store.ChatStore, hub *Hub, livekit *rtc.Client, st
 		reconcileTimeout: 10 * time.Second,
 		calls:            make(map[string]*activeCall),
 		userCalls:        make(map[string]map[string]string),
+		countRetry:       []time.Duration{2 * time.Second, 15 * time.Second},
 	}
 	if hub != nil {
 		hub.SetCallFrameHandler(m.HandleClientFrame)
@@ -1240,7 +1245,7 @@ func (m *CallManager) HandleClientFrame(ctx context.Context, userID string, _ bo
 	case ClientFrameCallMigrated:
 		m.handleMigratedAck(userID, frame)
 	case ClientFrameCallLinkFailed:
-		m.countBlockedPair(ctx, userID, frame)
+		m.countBlockedPair(userID, frame)
 	}
 }
 
@@ -1301,7 +1306,9 @@ func (m *CallManager) handleSignal(ctx context.Context, userID string, frame Cli
 	callID := c.session.ID
 	targetUserID := toPeer.UserID
 	fromPeerID := fromPeer.PeerID
-	tried := c.noteSignalLocked(userID, targetUserID, frame.Kind)
+	if c.noteSignalLocked(userID, targetUserID, frame.Kind) {
+		m.countTriedLocked(c, userID, targetUserID)
+	}
 	m.mu.Unlock()
 
 	ev := Event{
@@ -1318,9 +1325,6 @@ func (m *CallManager) handleSignal(ctx context.Context, userID string, frame Cli
 		}),
 	}
 	m.deliverToUser(ctx, targetUserID, ev)
-	if tried {
-		m.countTriedCall(ctx, c)
-	}
 }
 
 func (m *CallManager) handleMediaUpdate(ctx context.Context, userID string, frame ClientFrame) {

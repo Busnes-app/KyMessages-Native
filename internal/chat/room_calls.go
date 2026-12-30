@@ -204,7 +204,7 @@ func (m *CallManager) checkOwned(ctx context.Context, lease store.CallLease, cac
 		if err != nil {
 			return nil, err
 		}
-		cached = &activeCall{session: *session, tenant: *policy, peers: make(map[string]*callPeer), noAnswer: noAnswer}
+		cached = &activeCall{session: *session, tenant: *policy, peers: make(map[string]*callPeer), noAnswer: noAnswer, direct: directCount{decided: true}}
 		m.mu.Lock()
 		m.forgetRoomLocked(room)
 		m.calls[room] = cached
@@ -886,10 +886,11 @@ func (m *CallManager) handleOwnedFrame(ctx context.Context, user string, frame C
 		m.mu.Lock()
 		target := c.peers[frame.ToPeerID]
 		var to callPeer
-		tried := false
 		if target != nil {
 			to = *target
-			tried = c.noteSignalLocked(user, to.UserID, frame.Kind)
+			if c.noteSignalLocked(user, to.UserID, frame.Kind) {
+				m.countTriedLocked(c, user, to.UserID)
+			}
 		}
 		m.mu.Unlock()
 		if target == nil || from.PeerID == to.PeerID {
@@ -899,9 +900,6 @@ func (m *CallManager) handleOwnedFrame(ctx context.Context, user string, frame C
 			return
 		}
 		_ = m.hub.PublishUser(ctx, to.UserID, Event{MembershipGen: m.roomMembershipGen(ctx, frame.RoomID), Type: EventCallSignal, RoomID: frame.RoomID, UserID: to.UserID, SessionHash: to.sessionHash, Data: MustMarshalData(CallSignalPayload{CallID: c.session.ID, RoomID: frame.RoomID, FromPeerID: from.PeerID, ToPeerID: to.PeerID, Kind: frame.Kind, Data: frame.Data})})
-		if tried {
-			m.countTriedCall(ctx, c)
-		}
 	case ClientFrameCallICEFailed:
 		// Hosted: with a guest, one member's network never moves everyone's media to the relay
 		// (KM-1); members alone go there end-to-end encrypted.
@@ -918,7 +916,7 @@ func (m *CallManager) handleOwnedFrame(ctx context.Context, user string, frame C
 		}
 		m.mu.Unlock()
 	case ClientFrameCallLinkFailed:
-		m.countBlockedPair(ctx, user, frame)
+		m.countBlockedPair(user, frame)
 	case ClientFrameCallMedia:
 		m.mu.Lock()
 		p := c.peers[from.PeerID]

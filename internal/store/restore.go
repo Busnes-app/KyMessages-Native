@@ -115,7 +115,7 @@ func (s *SQLStore) InvalidateRestoredGrants(ctx context.Context) error {
 		WHERE id <> ?`), DefaultTenantID); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE call_sessions SET ended_at = ?, direct_counted = 0 WHERE ended_at IS NULL`), now.UnixMilli()); err != nil {
+	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE call_sessions SET ended_at = ? WHERE ended_at IS NULL`), now.UnixMilli()); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE agents SET token_hash = '', token_state = ?, token_revision = token_revision + 1, expires_at = NULL WHERE token_state = ?`), AgentTokenRevoked, AgentTokenActive); err != nil {

@@ -3,7 +3,8 @@ package chat
 import (
 	"context"
 	"encoding/json"
-	"slices"
+	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -60,16 +61,8 @@ func TestBlockedPairsAreCountedOncePerCall(t *testing.T) {
 			}
 			want := func(tried, calls, pairs int64) {
 				t.Helper()
-				days, err := st.Chat().BlockedCalls(ctx, time.Now().Add(-24*time.Hour))
-				if err != nil {
-					t.Fatal(err)
-				}
-				var got store.BlockedCallsDay
-				for _, d := range days {
-					got.Tried, got.Blocked, got.Pairs = got.Tried+d.Tried, got.Blocked+d.Blocked, got.Pairs+d.Pairs
-				}
-				if got.Tried != tried || got.Blocked != calls || got.Pairs != pairs {
-					t.Fatalf("counted %+v, want %d calls, %d blocked and %d pairs", days, tried, calls, pairs)
+				if got := counted(t, m, st.Chat()); got != (store.DirectCalls{Tried: tried, Blocked: calls, Pairs: pairs}) {
+					t.Fatalf("counted %+v, want %d calls, %d blocked and %d pairs", got, tried, calls, pairs)
 				}
 			}
 			call, peers := join()
@@ -95,7 +88,7 @@ func TestBlockedPairsAreCountedOncePerCall(t *testing.T) {
 			report(1, call, peers[0])
 			report(0, call, peers[1])
 			want(1, 1, 1)
-			// Another call counts again, however many there are.
+			// Another call counts again.
 			for i := int64(2); i <= 8; i++ {
 				for _, req := range requests {
 					m.Leave(ctx, room, req.UserID)
@@ -134,48 +127,171 @@ func TestBlockedPairsOfOneCallAreOneCall(t *testing.T) {
 		negotiate(m, room.ID, call, JoinCallRequest{UserID: "u1"}, JoinCallRequest{UserID: users[i+1]}, peers[0], to, blockedAfter)
 		m.HandleClientFrame(ctx, "u1", false, ClientFrame{Type: ClientFrameCallLinkFailed, RoomID: room.ID, CallID: call, ToPeerID: to})
 	}
-	days, err := st.Chat().BlockedCalls(ctx, time.Now().Add(-24*time.Hour))
-	if err != nil || len(days) == 0 || !slices.ContainsFunc(days, func(d store.BlockedCallsDay) bool { return d.Tried == 1 && d.Blocked == 1 && d.Pairs == 2 }) {
-		t.Fatalf("counted %+v, %v; want one call with two pairs", days, err)
+	if got, want := counted(t, m, st.Chat()), (store.DirectCalls{Tried: 1, Blocked: 1, Pairs: 2}); got != want {
+		t.Fatalf("counted %+v, want %+v", got, want)
 	}
 }
 
-// A call that another replica takes over, or that people join again, stays one call.
+// tryBlocked has two people join, exchange an offer and its answer, and report their link as blocked.
+func tryBlocked(t *testing.T, m *CallManager, room string, people []JoinCallRequest) (call string) {
+	t.Helper()
+	var peers []string
+	for _, req := range people {
+		resp, err := m.Join(context.Background(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		call, peers = resp.CallID, append(peers, resp.PeerID)
+	}
+	negotiate(m, room, call, people[0], people[1], peers[0], peers[1], blockedAfter)
+	m.HandleClientFrame(context.Background(), people[0].UserID, false, ClientFrame{Type: ClientFrameCallLinkFailed, RoomID: room, CallID: call, SessionHash: people[0].SessionHash, ToPeerID: peers[1]})
+	return call
+}
+
+// counted waits until m has stored its counts, and adds up the days.
+func counted(t *testing.T, m *CallManager, st store.ChatStore) (sum store.DirectCalls) {
+	t.Helper()
+	m.counting.Wait()
+	days, err := st.BlockedCalls(context.Background(), time.Now().Add(-24*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range days {
+		if !d.Whole {
+			t.Errorf("no share for %+v", d)
+		}
+		sum.Tried, sum.Blocked, sum.Pairs = sum.Tried+d.Tried, sum.Blocked+d.Blocked, sum.Pairs+d.Pairs
+	}
+	return sum
+}
+
+// A call that people join again, or that another replica takes over, stays one call and one pair.
 func TestATakenOverCallIsCountedOnce(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
 	c := newLimitedCall(t, nil)
 	people := c.people[:2]
-	try := func(m *CallManager) string {
-		t.Helper()
-		var call string
-		var peers []string
-		for _, req := range people {
-			resp, err := m.Join(ctx, req)
-			if err != nil {
-				t.Fatal(err)
-			}
-			call, peers = resp.CallID, append(peers, resp.PeerID)
-		}
-		negotiate(m, c.room, call, people[0], people[1], peers[0], peers[1], blockedAfter)
-		m.HandleClientFrame(ctx, people[0].UserID, false, ClientFrame{Type: ClientFrameCallLinkFailed, RoomID: c.room, CallID: call, SessionHash: people[0].SessionHash, ToPeerID: peers[1]})
-		return call
-	}
-	first := try(c.CallManager)
-	c.CallManager.Leave(ctx, c.room, people[1].UserID)
-	if again := try(c.CallManager); again != first {
+	first := tryBlocked(t, c.CallManager, c.room, people)
+	c.CallManager.Leave(context.Background(), c.room, people[1].UserID)
+	if again := tryBlocked(t, c.CallManager, c.room, people); again != first {
 		t.Fatalf("joining again made call %s of %s", again, first)
+	}
+	want := store.DirectCalls{Tried: 1, Blocked: 1, Pairs: 1}
+	if got := counted(t, c.CallManager, c.st.Chat()); got != want {
+		t.Fatalf("counted %+v after joining again, want %+v", got, want)
 	}
 	// The next owner knows nothing of what this one counted.
 	c.mu.Lock()
 	delete(c.calls, c.room)
 	c.mu.Unlock()
-	if next := try(c.CallManager); next != first {
+	if next := tryBlocked(t, c.CallManager, c.room, people); next != first {
 		t.Fatalf("the next owner has call %s, want %s", next, first)
 	}
-	days, err := c.st.Chat().BlockedCalls(ctx, time.Now().Add(-24*time.Hour))
-	if err != nil || len(days) != 1 || days[0].Tried != 1 || days[0].Blocked != 1 || !days[0].Whole {
-		t.Fatalf("counted %+v, %v; want one call, blocked", days, err)
+	if got := counted(t, c.CallManager, c.st.Chat()); got != want {
+		t.Fatalf("counted %+v after another owner, want %+v", got, want)
+	}
+}
+
+// failingCounts is a store whose counts fail as told, and wait for hold when it is set.
+type failingCounts struct {
+	store.ChatStore
+	hold chan struct{}
+	mu   sync.Mutex
+	errs []error
+}
+
+func (f *failingCounts) CountDirectCalls(ctx context.Context, day time.Time, n store.DirectCalls) error {
+	if f.hold != nil {
+		<-f.hold
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.errs) > 0 {
+		err := f.errs[0]
+		f.errs = f.errs[1:]
+		return err
+	}
+	return f.ChatStore.CountDirectCalls(ctx, day, n)
+}
+
+func TestACountThatFailsIsStoredLater(t *testing.T) {
+	t.Parallel()
+	down := errors.New("database down")
+	for name, tc := range map[string]struct {
+		errs []error
+		want store.DirectCalls
+	}{
+		"for a moment":     {[]error{down, down}, store.DirectCalls{Tried: 1, Blocked: 1, Pairs: 1}},
+		"for good":         {[]error{down, down, down, down, down, down, down}, store.DirectCalls{}},
+		"perhaps not even": {[]error{store.ErrCountUnknown}, store.DirectCalls{}}, // never blocked without tried
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := newLimitedCall(t, nil)
+			f := &failingCounts{ChatStore: c.st.Chat(), errs: tc.errs}
+			c.CallManager.chatStore = f
+			c.countRetry = []time.Duration{time.Millisecond, time.Millisecond}
+			tryBlocked(t, c.CallManager, c.room, c.people[:2])
+			if got := counted(t, c.CallManager, f); got != tc.want {
+				t.Errorf("counted %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+// Signals and other calls go on while the database takes its time with a count.
+func TestCallsDoNotWaitForTheirCount(t *testing.T) {
+	t.Parallel()
+	c := newLimitedCall(t, nil)
+	f := &failingCounts{ChatStore: c.st.Chat(), hold: make(chan struct{})}
+	c.CallManager.chatStore = f
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tryBlocked(t, c.CallManager, c.room, c.people[:2])
+	}()
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		t.Error("the call waited for its count")
+	}
+	close(f.hold)
+	<-done
+	if got, want := counted(t, c.CallManager, f), (store.DirectCalls{Tried: 1, Blocked: 1, Pairs: 1}); got != want {
+		t.Errorf("counted %+v, want %+v", got, want)
+	}
+}
+
+// The daily limit takes a whole call out of both numbers, and ends with the day.
+func TestCountedCallsPerDay(t *testing.T) {
+	t.Parallel()
+	c := newLimitedCall(t, nil)
+	people := c.people[:2]
+	for range countedPerDay + 2 {
+		tryBlocked(t, c.CallManager, c.room, people)
+		for _, req := range people {
+			c.CallManager.Leave(context.Background(), c.room, req.UserID)
+		}
+	}
+	if got, want := counted(t, c.CallManager, c.st.Chat()), (store.DirectCalls{Tried: countedPerDay, Blocked: countedPerDay, Pairs: countedPerDay}); got != want {
+		t.Fatalf("counted %+v, want %+v", got, want)
+	}
+	m := NewCallManager(c.st.Chat(), nil, nil, nil)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	for range countedPerDay {
+		if !m.takeCountedLocked(now, "room", "a", "b") {
+			t.Fatal("refused under the limit")
+		}
+	}
+	if m.takeCountedLocked(now, "other", "c", "a") || m.takeCountedLocked(now, "room", "c", "d") {
+		t.Error("a person or a room counts over the limit")
+	}
+	if !m.takeCountedLocked(now, "other", "c", "d") {
+		t.Error("a refused call used up somebody's count")
+	}
+	if !m.takeCountedLocked(now.Add(24*time.Hour), "room", "a", "b") {
+		t.Error("the limit outlasts the day")
 	}
 }
 

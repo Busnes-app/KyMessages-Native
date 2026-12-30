@@ -19,21 +19,8 @@ func TestBlockedCallsPrintsTheDays(t *testing.T) {
 	}
 	defer st.Close()
 	now := time.Date(2026, 12, 23, 1, 0, 0, 0, time.FixedZone("CET", 3600))
-	room := &store.Room{Kind: store.RoomKindChannel, Name: "calls", CreatedBy: "u1"}
-	if err := st.Chat().CreateRoom(ctx, room, []string{"u1"}); err != nil {
-		t.Fatal(err)
-	}
-	for _, c := range []struct{ ago, pairs int }{{40, 1}, {1, 2}, {1, 0}, {1, 0}, {0, 0}} {
-		cs := &store.CallSession{RoomID: room.ID, StartedBy: "u1", StartedAt: now.AddDate(0, 0, -c.ago).UnixMilli()}
-		if err := st.Chat().CreateCallSession(ctx, cs); err != nil {
-			t.Fatal(err)
-		}
-		for i := range c.pairs + 1 { // the first says only that two people tried
-			if err := st.Chat().CountDirectCall(ctx, cs.TenantID, cs.ID, i > 0); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := st.Chat().EndCallSession(ctx, cs.TenantID, cs.ID, 0); err != nil {
+	for ago, n := range map[int]store.DirectCalls{40: {Tried: 1, Blocked: 1, Pairs: 1}, 1: {Tried: 3, Blocked: 1, Pairs: 2}, 0: {Tried: 1}} {
+		if err := st.Chat().CountDirectCalls(ctx, now.AddDate(0, 0, -ago), n); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -58,7 +45,7 @@ func TestBlockedCallsPrintsTheDays(t *testing.T) {
 func TestBlockedCallsWithoutATotal(t *testing.T) {
 	t.Parallel()
 	var out bytes.Buffer
-	if err := writeBlockedCalls(&out, []store.BlockedCallsDay{{Day: "2026-12-21", Blocked: 1, Pairs: 3}, {Day: "2026-12-22", Tried: 1, Blocked: 2, Pairs: 2}, {Day: "2026-12-23", Tried: 2, Blocked: 2, Pairs: 2, Whole: true}}); err != nil {
+	if err := writeBlockedCalls(&out, []store.BlockedCallsDay{{Day: "2026-12-21", DirectCalls: store.DirectCalls{Blocked: 1, Pairs: 3}}, {Day: "2026-12-22", DirectCalls: store.DirectCalls{Tried: 1, Blocked: 2, Pairs: 2}}, {Day: "2026-12-23", DirectCalls: store.DirectCalls{Tried: 2, Blocked: 2, Pairs: 2}, Whole: true}}); err != nil {
 		t.Fatal(err)
 	}
 	if want := "day          calls blocked   share   pairs\n2026-12-21       -       1       -       3\n2026-12-22       -       2       -       2\n2026-12-23       2       2  100.0%       2\ntotal            -       5       -       7\n"; out.String() != want {

@@ -387,7 +387,7 @@ func (c *chatStore) EndCallSession(ctx context.Context, tenantID, callID string,
 	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.ExecContext(ctx, c.store.rebind(`
 		UPDATE call_sessions
-		SET ended_at = ?, direct_counted = 0
+		SET ended_at = ?
 		WHERE tenant_id = ? AND id = ? AND ended_at IS NULL`),
 		endedAt, tenantID, callID,
 	); err != nil {
@@ -1244,7 +1244,7 @@ func (c *chatStore) endRoomCallsTx(ctx context.Context, tx *sql.Tx, now int64, t
 	if err := queueCallSeatsTx(ctx, c.store, tx, `call_seats.tenant_id=? AND call_seats.room_id IN (`+rooms+`)`, args...); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE call_sessions SET ended_at=COALESCE(ended_at,?),direct_counted=0 WHERE tenant_id=? AND room_id IN (`+rooms+`)`), append([]any{now}, args...)...); err != nil {
+	if _, err := tx.ExecContext(ctx, c.store.rebind(`UPDATE call_sessions SET ended_at=COALESCE(ended_at,?) WHERE tenant_id=? AND room_id IN (`+rooms+`)`), append([]any{now}, args...)...); err != nil {
 		return err
 	}
 	return c.store.endCallRingsTx(ctx, tx, RingCancelled, `room_tenant_id = ? AND room_id IN (`+rooms+`)`, args...)

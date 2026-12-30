@@ -21,12 +21,13 @@ func runBlockedCalls(args []string, out io.Writer) error {
 	days := flags.Int("days", 30, "how many days back, today included")
 	flags.Usage = func() {
 		fmt.Fprint(out, "Usage: kymessages blocked-calls [-days <n>]\n\n"+
-			"Shows per day (UTC, when the call started) in how many direct calls at least two people\n"+
-			"tried to connect, how many of those had people who could not because a network blocks\n"+
-			"the direct link, their share, and how many such pairs there were. A call server is the\n"+
-			"remedy. Days without any are left out. Days counted by an older version, also in part,\n"+
-			"have no share, and neither has a total with such a day: ask for fewer days. No names are\n"+
-			"stored.\n\n")
+			"Shows per day (UTC, when the people first tried) in how many direct calls at least two\n"+
+			"people tried to connect, how many of those had people who could not because a network\n"+
+			"blocks the direct link, their share, and how many such pairs there were. A call server\n"+
+			"is the remedy. Each server counts at most 20 calls a day per person and room; the others\n"+
+			"are in none of the numbers. Days without any are left out. Days counted by an older\n"+
+			"version, also in part, have no share, and neither has a total with such a day: ask for\n"+
+			"fewer days. No names are stored.\n\n")
 		flags.PrintDefaults()
 	}
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {

@@ -479,7 +479,7 @@ func (c *chatStore) EndOwnedCallSession(ctx context.Context, cs *CallSession, en
 	if endedAt == 0 {
 		endedAt = nowMilli()
 	}
-	if err := oneRow(tx.ExecContext(ctx, c.store.rebind(`UPDATE call_sessions SET ended_at=COALESCE(ended_at,?),direct_counted=0 WHERE tenant_id=? AND room_id=? AND id=?`), endedAt, cs.TenantID, cs.RoomID, cs.ID)); err != nil {
+	if err := oneRow(tx.ExecContext(ctx, c.store.rebind(`UPDATE call_sessions SET ended_at=COALESCE(ended_at,?) WHERE tenant_id=? AND room_id=? AND id=?`), endedAt, cs.TenantID, cs.RoomID, cs.ID)); err != nil {
 		return err
 	}
 	if err := c.store.endCallRingsTx(ctx, tx, RingCancelled, `call_generation = ?`, cs.ID); err != nil {
