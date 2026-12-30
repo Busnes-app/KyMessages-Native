@@ -165,8 +165,9 @@ Multi mode runs several replicas on one PostgreSQL database. The capsule schedul
 3. Check the clock of the database server.
 4. Run `kymessages invalidate-grants -replicas-stopped`.
 5. Run `kymessages resume-storage-reports -replicas-stopped`.
-6. If the files were copied into another bucket, run `kymessages adopt-attachments`
-   ([Files in another bucket](#files-in-another-bucket)).
+6. Run `kymessages adopt-attachments -replicas-stopped`: it reports the files that the database does
+   not know ([The same bucket](#files-after-a-restore-with-the-same-bucket)), and after a copy it records
+   the new version numbers ([Files in another bucket](#files-in-another-bucket)).
 7. Start the replicas.
 
 - **Database.** Back it up with PostgreSQL tooling: continuous WAL archiving plus base backups,
@@ -178,7 +179,7 @@ Multi mode runs several replicas on one PostgreSQL database. The capsule schedul
   encryption key, or stored TOTP secrets cannot be read. Multi mode never mints these at start.
 - **Attachments.** Hosted multi mode requires S3-compatible object storage, with no disk-volume
   fallback. Public release builds refuse multi startup; the private `kyhosted` build runs it.
-  When the files were copied into another bucket, step 6 records them there.
+  Step 6 compares them with the restored database.
   A restored database may hold
   `retained_attachment_versions` rows whose versions the bucket has since removed, or rows the
   restore brought back after the expiry sweep released them. The sweep reconciles both: it
@@ -237,6 +238,28 @@ Multi mode runs several replicas on one PostgreSQL database. The capsule schedul
   same log line returns, and the number it holds is now recorded. Stop every replica, run the command
   again, which starts from that number, and start them. It is safe to repeat. No replica does this by itself, because one left
   running on an old database would then overwrite the current usage: keep such a replica stopped.
+
+### Files after a restore with the same bucket
+
+Files that were sent after the backup are still in the bucket, but the restored database does not know
+them. Nobody can open them, and no sweep finds them: without this step they stay until their
+organization is deleted, even if the person who sent them is deleted before. With every replica stopped
+and the restored database in place:
+
+```sh
+kymessages adopt-attachments -replicas-stopped                                          # only reports
+kymessages adopt-attachments -replicas-stopped -confirm -hide-without-row <number>      # hides them
+```
+
+- **The report** changes nothing. "Files the database does not know" is the number that the second
+  command needs; it refuses any other. If it is 0, you are done.
+- **Hide them only when no other restore, to a later time, is planned:** that database may know them. If
+  you wait, note it down: the step needs every replica stopped again.
+- **"Files there but hidden"** are files that were deleted after the backup. Their messages are back, and
+  their downloads fail. The command ends with an error because of them, also after it hid the others
+  ("Recorded." shows that it did). They stay deleted.
+- **Nothing is removed at once.** The command writes a delete marker, and the bucket's lifecycle rule
+  removes the content 32 days later.
 
 ### Files in another bucket
 

@@ -21,8 +21,9 @@ import (
 
 const adoptUsage = `Usage: kymessages adopt-attachments -replicas-stopped [-verify] [-confirm [-hide-without-row <number>]]
 
-Run it after the attachments were copied into another bucket, once every file is there and before
-the first replica starts. A copied object has a new version number; this records the new ones.
+Run it after every restore of the database, before the first replica starts: it finds the files
+that were sent after the backup. If the attachments were copied into another bucket, run it once
+every file is there: a copied object has a new version number, and this records the new ones.
 
   -replicas-stopped  confirms that every replica is stopped, including any that still uses the
                      database this one replaces
