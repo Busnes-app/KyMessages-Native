@@ -38,6 +38,15 @@ const until = async (cond: () => boolean | Promise<boolean>, what: string) => {
   throw new Error(`never happened: ${what}`);
 };
 
+/**
+ * Moves fake time on by ms, then until cond holds. Whatever cond needs a timer for must come within
+ * ms of fake time; only real crypto, which a loaded host may not have finished, gets longer.
+ */
+const within = async (ms: number, cond: () => boolean | Promise<boolean>, what: string) => {
+  await at(ms);
+  await until(cond, what);
+};
+
 async function call(peers = ['a', 'b', 'c']) {
   const net = new Net();
   for (const p of peers) net.add(p, `u_${p}`, `DEV_${p.toUpperCase()}_000`);
@@ -293,6 +302,7 @@ describe('§1.4 acknowledgements (§5.3)', () => {
     net.rule = (m) => (m.data.t === 'ack' && acks++ === 0 ? 'drop' : 'pass');
     net.add('c', 'u_c', 'DEV_C_000');
     void net.roster(['a', 'b', 'c'], ['a']);
+    await until(() => acks > 0, 'b installed the key, and its ack was lost');
     await at(10_000);
     const g = a.keys.currentGeneration;
     expect(net.keysSent('a', 'b').filter((x) => x === g)).toHaveLength(2);
@@ -742,12 +752,15 @@ describe('trouble(): what the call screen hears about keys that do not work', ()
   const none = () => false;
   const of = (net: Net, p: string, closed: (peer: string) => boolean = none) => net.parts.get(p)!.keys.trouble(closed);
 
+  const quiet = (net: Net, ...peers: string[]) => () => peers.every((p) => of(net, p).length === 0);
+
   it('is empty in a working call, through a join and a departure', async () => {
     const net = await call(['a', 'b']);
     net.add('c', 'u_c', 'DEV_C_000');
     void net.parts.get('c')!.keys.start();
     for (const roster of [['a', 'b', 'c'], ['a', 'b']]) {
       void net.roster(roster);
+      await until(() => roster.every((p) => !net.parts.get(p)!.keys.pending), 'every key is in');
       for (let i = 0; i < 20; i++) {
         await at(500);
         for (const p of roster) expect(of(net, p)).toEqual([]);
@@ -776,7 +789,7 @@ describe('trouble(): what the call screen hears about keys that do not work', ()
     expect(of(net, 'a')).toEqual([{ peer: 'b', from: 'missing', to: 'unconfirmed' }]);
     listed = true;
     for (const p of ['a', 'b']) net.parts.get(p)!.keys.recover(p === 'a' ? 'b' : 'a');
-    await at(1000);
+    await within(1000, quiet(net, 'a', 'b'), 'both keys work');
     expect(of(net, 'a')).toEqual([]);
     expect(of(net, 'b')).toEqual([]);
   });
@@ -793,7 +806,7 @@ describe('trouble(): what the call screen hears about keys that do not work', ()
     await at(300);
     expect(of(net, 'a')).toEqual([{ peer: 'b', to: 'unconfirmed' }]);
     net.rule = () => 'pass';
-    await at(8000);
+    await within(8000, quiet(net, 'a'), 'b acknowledged the key');
     expect(of(net, 'a')).toEqual([]);
     net.rule = (m) => (m.data.t === 'ack' && m.from === 'b' ? 'drop' : 'pass');
     void net.roster(['a', 'b']);
@@ -827,7 +840,7 @@ describe('trouble(): what the call screen hears about keys that do not work', ()
     await at(500);
     expect(of(net, 'a')).toEqual([{ peer: 'b', from: 'refused' }]);
     a.sink.setPeerKey = real;
-    await at(8000);
+    await within(8000, quiet(net, 'a'), 'a installed the key');
     expect(of(net, 'a')).toEqual([]);
   });
 
@@ -844,7 +857,7 @@ describe('trouble(): what the call screen hears about keys that do not work', ()
     expect(of(net, 'a')).toEqual([{ peer: 'b', to: 'unheard' }]);
     net.rule = () => 'pass';
     net.parts.get('b')!.keys.recover('a');
-    await at(1000);
+    await within(1000, quiet(net, 'a', 'b'), 'both keys work');
     expect(of(net, 'a')).toEqual([]);
     expect(of(net, 'b')).toEqual([]);
   });
@@ -860,14 +873,14 @@ describe('trouble(): what the call screen hears about keys that do not work', ()
     await at(1000);
     expect(a.pending).toBe(true);
     net.rule = () => 'pass';
-    await at(8000);
+    await within(8000, () => !a.pending && quiet(net, 'a')(), 'b\'s new key is in');
     expect([a.pending, of(net, 'a')]).toEqual([false, []]);
     // A join keeps the old keys in use, but the newcomer's is not here yet.
     net.add('d', 'u_d', 'DEV_D_000');
     void net.roster(['a', 'b', 'd']);
     expect(a.pending).toBe(true);
     void net.parts.get('d')!.keys.start();
-    await at(1000);
+    await within(1000, () => !a.pending, 'd\'s key is in');
     expect(a.pending).toBe(false);
     void net.roster(['a']);
     await at(100);
@@ -892,7 +905,7 @@ describe('trouble(): what the call screen hears about keys that do not work', ()
     for (const p of ['a', 'b']) void net.parts.get(p)!.keys.start();
     await flush();
     void net.roster(['a', 'b']);
-    await at(10_000);
+    await within(10_000, quiet(net, 'a'), 'the old client\'s key is in');
     expect(of(net, 'a')).toEqual([]);
   });
 });
