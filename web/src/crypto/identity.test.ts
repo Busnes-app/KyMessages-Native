@@ -1144,6 +1144,164 @@ describe('Round 3: key backup caps and generations', () => {
     expect(await alice.identityStatus()).toMatchObject({ backupFull: false });
   });
 
+  it('reads the whole backup in, however many keys come before the last', async () => {
+    const server = new FakeKeyServer();
+    const [alice, rk] = await firstDevice(server, 'u_alice');
+    const [bob] = await firstDevice(server, 'u_bob');
+    server.join('r1', 'u_alice', 'u_bob');
+    const m = await send('r1', bob, 'the last key');
+    expect(await read(alice, m)).toBe('the last key');
+    await vi.waitFor(() => expect(server.backups.get('u_alice')?.size).toBe(1));
+    // More than a self-hosted backup holds, ahead of it in paging order.
+    const many = Array.from({ length: 2100 }, (_, i) => ({ room_id: 'a', sender_key: 'k', session_id: String(i).padStart(4, '0'), first_index: 0, sealed: 'x' }));
+    const api = server.as('u_alice');
+    const real = api.getBackup;
+    api.getBackup = async (version, after) => {
+      const rest = after.room_id > 'a' ? [] : many.filter((e) => e.session_id > after.session_id);
+      return rest.length > 0 ? { sessions: rest.slice(0, 200), more: true } : real(version, after);
+    };
+    const laptop = await open(server, 'u_alice', 'alice_laptop', api);
+    expect(await laptop.restoreIdentity(rk)).toBe(1);
+    expect(await read(laptop, m)).toBe('the last key');
+  });
+
+  it('reads the backup in again, once, where an earlier version stopped at 2,000 keys', async () => {
+    const server = new FakeKeyServer();
+    const [alice, rk] = await firstDevice(server, 'u_alice');
+    const [bob] = await firstDevice(server, 'u_bob');
+    server.join('r1', 'u_alice', 'u_bob');
+    const m = await send('r1', bob, 'past the old limit');
+    expect(await read(alice, m)).toBe('past the old limit');
+    await vi.waitFor(() => expect(server.backups.get('u_alice')?.size).toBe(1));
+    const many = Array.from({ length: 2000 }, (_, i) => ({ room_id: 'a', sender_key: 'k', session_id: String(i).padStart(4, '0'), first_index: 0, sealed: 'x' }));
+    const api = server.as('u_alice');
+    const real = api.getBackup;
+    let failAt = -1;
+    const asked: string[] = [];
+    const opens = vi.spyOn(pqc, 'backupOpen');
+    api.getBackup = async (version, after) => {
+      asked.push(after.session_id);
+      if (asked.length === failAt) throw new TypeError('Failed to fetch');
+      const rest = after.room_id > 'a' ? [] : many.filter((e) => e.session_id > after.session_id);
+      return rest.length > 0 ? { sessions: rest.slice(0, 200), more: true } : real(version, after);
+    };
+    const laptop = await open(server, 'u_alice', 'alice_laptop', api);
+    await laptop.restoreIdentity(rk);
+    // As the earlier version left it: the first 2,000 read in, but 300 that do not open; no mark, no cursor.
+    const store = await openCryptoStore('alice_laptop');
+    const [[own]] = (await store.list('in:')).filter(([, r]) => (r as { room_id: string }).room_id === 'r1');
+    await store.write(many.slice(300).map((e) => [`in:${e.sender_key}:${e.session_id}`, { room_id: 'a', first_index: 0 }]), ['backup:whole', own]);
+    expect(await read(laptop, m)).toMatch(/^waiting/);
+    asked.length = 0;
+    opens.mockClear();
+    failAt = 4;
+    await laptop.identityStatus();
+    await vi.waitFor(() => expect(asked).toHaveLength(4));
+    await vi.waitFor(async () => expect(await store.get('backup:restore')).toMatchObject({ count: 600 }));
+    laptop.close();
+    // After a reload it goes on where it was, and opens only what is missing.
+    failAt = -1;
+    const again = await open(server, 'u_alice', 'alice_laptop', api);
+    await again.identityStatus();
+    await vi.waitFor(async () => expect(await store.get('backup:restore')).toBeUndefined());
+    expect(asked[4]).toBe('0599');
+    expect(await read(again, m)).toBe('past the old limit');
+    expect(opens).toHaveBeenCalledTimes(301);
+    asked.length = 0;
+    await again.identityStatus();
+    await again.resumeWork();
+    expect(asked).toEqual([]);
+    store.close();
+  });
+
+  it.each(['while it reads', 'before a reload'])('goes on where it was when a tab with an earlier version deletes the cursor %s', async (when) => {
+    const server = new FakeKeyServer();
+    const [alice, rk] = await firstDevice(server, 'u_alice');
+    const [bob] = await firstDevice(server, 'u_bob');
+    server.join('r1', 'u_alice', 'u_bob');
+    const m = await send('r1', bob, 'past the old limit');
+    expect(await read(alice, m)).toBe('past the old limit');
+    await vi.waitFor(() => expect(server.backups.get('u_alice')?.size).toBe(1));
+    const many = Array.from({ length: 2600 }, (_, i) => ({ room_id: 'a', sender_key: 'k', session_id: String(i).padStart(4, '0'), first_index: 0, sealed: 'x' }));
+    const api = server.as('u_alice');
+    const real = api.getBackup;
+    const asked: string[] = [];
+    let stop = false;
+    api.getBackup = async (version, after) => {
+      asked.push(after.session_id);
+      if (stop) throw new TypeError('Failed to fetch');
+      if (when === 'before a reload' && after.session_id === '1999') stop = true;
+      const rest = after.room_id > 'a' ? [] : many.filter((e) => e.session_id > after.session_id);
+      return rest.length > 0 ? { sessions: rest.slice(0, 200), more: true } : real(version, after);
+    };
+    const store = await openCryptoStore('alice_laptop');
+    const proto = Object.getPrototypeOf(store) as typeof store;
+    const write = proto.write;
+    const cut = vi.spyOn(proto, 'write').mockImplementation(async function (this: typeof store, ...args) {
+      await write.apply(this, args);
+      const at = args[0].find(([k]) => k === 'backup:restore')?.[1] as { count: number } | undefined;
+      // The other tab gets the lock between two pages: the next one finds no cursor.
+      if (when === 'while it reads' && at?.count === 2200) await write.call(this, [], ['backup:restore']);
+    });
+    let laptop = await open(server, 'u_alice', 'alice_laptop', api);
+    const restored = laptop.restoreIdentity(rk);
+    if (when === 'while it reads') await restored;
+    else {
+      await expect(restored).rejects.toThrow('Failed to fetch');
+      expect(await read(laptop, m)).toMatch(/^waiting/);
+      laptop.close();
+      await store.write([], ['backup:restore']);
+      stop = false;
+      asked.length = 0;
+      laptop = await open(server, 'u_alice', 'alice_laptop', api);
+      expect(await laptop.identityStatus()).toMatchObject({ restoring: true });
+      await vi.waitFor(async () => expect(await store.get('backup:restore')).toBeUndefined());
+      expect(asked[0]).toBe('2199');
+    }
+    expect(await read(laptop, m)).toBe('past the old limit');
+    expect(asked.filter((a) => a === '')).toHaveLength(when === 'while it reads' ? 1 : 0);
+    cut.mockRestore();
+    asked.length = 0;
+    await laptop.identityStatus();
+    await laptop.resumeWork();
+    expect(asked).toEqual([]);
+    store.close();
+  });
+
+  it('does not read the backup in again where it was read whole', async () => {
+    const server = new FakeKeyServer();
+    const api = server.as('u_alice');
+    const get = vi.spyOn(api, 'getBackup');
+    const alice = await open(server, 'u_alice', 'u_alice', api);
+    await (await alice.prepareIdentity()).commit();
+    const store = await openCryptoStore('u_alice');
+    expect(await store.get('backup:whole')).toBeTruthy();
+    get.mockClear();
+    await alice.identityStatus();
+    await alice.resumeWork();
+    expect(get).not.toHaveBeenCalled();
+    store.close();
+  });
+
+  it('leaves a read that has yet to begin at its time', async () => {
+    const server = new FakeKeyServer();
+    const api = server.as('u_alice');
+    const get = vi.spyOn(api, 'getBackup');
+    const alice = await open(server, 'u_alice', 'u_alice', api);
+    await (await alice.prepareIdentity()).commit();
+    const store = await openCryptoStore('u_alice');
+    const { version } = (await store.get<{ version: number }>('identity'))!;
+    const later = { version, after: { room_id: '', sender_key: '', session_id: '' }, count: 0, at: Date.now() + 60_000 };
+    await store.write([['backup:restore', later]], ['backup:whole']);
+    get.mockClear();
+    await alice.identityStatus();
+    await alice.resumeWork();
+    expect(await store.get('backup:whole')).toBeTruthy();
+    expect(await store.get('backup:restore')).toEqual(later);
+    expect(get).not.toHaveBeenCalled();
+    store.close();
+  });
+
   it('signs backup writes for the current generation, so one from before a deletion cannot land', async () => {
     const server = new FakeKeyServer();
     const api = server.as('u_alice');
