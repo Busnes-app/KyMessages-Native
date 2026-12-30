@@ -165,9 +165,14 @@ Multi mode runs several replicas on one PostgreSQL database. The capsule schedul
 3. Check the clock of the database server.
 4. Run `kymessages invalidate-grants -replicas-stopped`.
 5. Run `kymessages resume-storage-reports -replicas-stopped`.
-6. Run `kymessages adopt-attachments -replicas-stopped`: it reports the files that the database does
-   not know ([The same bucket](#files-after-a-restore-with-the-same-bucket)), and after a copy it records
-   the new version numbers ([Files in another bucket](#files-in-another-bucket)).
+6. Compare the attachments. `kymessages adopt-attachments -replicas-stopped` only reports; **finish the step
+   with a second run before you go on:**
+   - The same bucket: if the report counts files that the database does not know, run it again with
+     `-confirm -hide-without-row <number>`. Leave that out only while a restore to a later time is still
+     possible, and then repeat step 6 with every replica stopped once that is decided
+     ([The same bucket](#files-after-a-restore-with-the-same-bucket)).
+   - Another bucket: run it again with `-confirm`, always, to record the new version numbers
+     ([Files in another bucket](#files-in-another-bucket)).
 7. Start the replicas. If step 6 counted files of organizations that the database does not know, stop them
    again later and repeat step 6 ([when](#files-after-a-restore-with-the-same-bucket)).
 
