@@ -82,9 +82,9 @@ function fileHTML(f: ExportedFile, dir: string): string {
 }
 
 /** page: what goes before the # of a link to message id. */
-function messageHTML(e: Entry, dir: string, names: ReadonlyMap<string, string>, page: (id: string) => string): string {
+function messageHTML(e: Entry, dir: string, names: ReadonlyMap<string, string>, userId: string, page: (id: string) => string): string {
   const m = e.msg;
-  const notes = [plaintextLabel(m), trustLabel(m)].filter((n): n is string => n !== null);
+  const notes = [plaintextLabel(m), trustLabel(m, userId)].filter((n): n is string => n !== null);
   return `<article id="${esc(anchor(m.id))}"><strong>${esc(senderName(m))}</strong> ${when(m.created_at)}${m.edited_at && !m.deleted_at ? ' <small>(edited)</small>' : ''}` +
     (m.reply_to_id && !m.deleted_at ? `<br><small><a href="${page(m.reply_to_id)}#${href(anchor(m.reply_to_id))}">Reply to an earlier message</a></small>` : '') +
     (m.deleted_at ? '<p><em>Message deleted</em></p>' : m.body ? `<p>${esc(m.body)}</p>` : '') +
@@ -97,11 +97,11 @@ function messageHTML(e: Entry, dir: string, names: ReadonlyMap<string, string>, 
 
 const iso = (ms: number | undefined) => (ms === undefined ? undefined : new Date(ms).toISOString());
 
-function messageJSON({ msg: m, files, problem }: Entry): string {
+function messageJSON({ msg: m, files, problem }: Entry, userId: string): string {
   return JSON.stringify({
     id: m.id, seq: m.seq, sent_at: iso(m.created_at), edited_at: iso(m.edited_at), deleted_at: iso(m.deleted_at),
     sender_id: m.sender_id, sender: senderName(m), reply_to_id: m.reply_to_id, text: m.body, encrypted: m.encoding === 'e2ee_room_v1',
-    problem, notes: [plaintextLabel(m), trustLabel(m)].filter((n) => n !== null),
+    problem, notes: [plaintextLabel(m), trustLabel(m, userId)].filter((n) => n !== null),
     files, reactions: m.reactions.map((x) => ({ emoji: x.emoji, user_ids: x.user_ids })),
   });
 }
@@ -130,6 +130,8 @@ export class RoomWriter {
     private readonly names: ReadonlyMap<string, string>,
     private readonly put: (path: string, data: Blob) => Promise<void>,
     private readonly size: number,
+    /** Whose export it is. */
+    private readonly userId: string,
   ) {
     this.long = r.room.last_seq > size;
   }
@@ -164,8 +166,8 @@ export class RoomWriter {
     }
     const to = (id: string) => (here.has(id) ? '' : ROOM);
     return {
-      html: items.map((i) => ('gap' in i ? problemHTML(i.gap) : messageHTML(i.entry, this.dir, this.names, to))),
-      json: entries.map(messageJSON).join(',\n'),
+      html: items.map((i) => ('gap' in i ? problemHTML(i.gap) : messageHTML(i.entry, this.dir, this.names, this.userId, to))),
+      json: entries.map((e) => messageJSON(e, this.userId)).join(',\n'),
     };
   }
 

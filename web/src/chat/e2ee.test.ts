@@ -919,8 +919,9 @@ describe('Round 4: the retry pipeline over the real key routes', () => {
       await (await prepareIdentity()).commit();
       await vi.waitFor(() => expect(server.backups.get('u_alice')?.size ?? 0).toBe(0));
       backup = 'down';
-      await sealRoomMessage('r1', { type: 'text', body: 'backed up later' });
+      const sealed = sealRoomMessage('r1', { type: 'text', body: 'backed up later' });
       await vi.waitFor(() => expect(puts).toBe(1));
+      await sealed;
       await vi.waitFor(() => expect(encryptionRetry()).toEqual({ pending: true, exhausted: false }), { interval: 1 });
       // Five scheduled retries, each awaiting a drain that fails, then no more by itself.
       // Each retry fires once the previous one finished (real async work) and scheduled it.
@@ -1182,6 +1183,38 @@ describe('Round 5: retry sessions and lifecycle', () => {
     await expect(sealRoomMessage('r1', { type: 'text', body: 'after' })).resolves.toMatch(/megolm/);
     expect(await ownDeviceVerified(e.deviceId)).toBe(true);
   });
+});
+
+it('lets a small upload to the key backup finish after the page closed, and no other request', async () => {
+  const server = new FakeKeyServer();
+  const rooms = Array.from({ length: 40 }, (_, i) => `r${i + 1}`);
+  for (const r of rooms) server.join(r, 'u_alice');
+  let down = false;
+  const answer = httpFake(server, 'u_alice', { fn: (method, path) => (down && method === 'PUT' && path === '/api/v1/keys/backup' ? json({ error: 'down' }, 503) : undefined) });
+  const sent: { backup: boolean; size: number; keepalive: boolean }[] = [];
+  vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+    sent.push({ backup: init?.method === 'PUT' && String(input).endsWith('/api/v1/keys/backup'), size: String(init?.body ?? '').length, keepalive: init?.keepalive === true });
+    return answer(input, init);
+  }));
+  await startE2EE('u_alice');
+  await (await prepareIdentity()).commit();
+  await sealRoomMessage('r1', { type: 'text', body: 'saved' });
+  const small = sent.filter((s) => s.backup);
+  expect(small).toHaveLength(1);
+  expect(small[0].size).toBeLessThan(60_000);
+  expect(small[0].keepalive).toBe(true);
+  expect(sent.filter((s) => !s.backup && s.keepalive)).toEqual([]);
+
+  // Many keys at once: a browser would refuse the request with the flag, so it goes without.
+  down = true;
+  for (const r of rooms.slice(1)) await sealRoomMessage(r, { type: 'text', body: 'waits' });
+  down = false;
+  sent.length = 0;
+  expect(await finishKeyBackup('u_alice')).toMatchObject({ keys: false });
+  expect(server.backups.get('u_alice')?.size).toBe(rooms.length);
+  const big = sent.filter((s) => s.backup);
+  expect(big.some((s) => s.size > 60_000)).toBe(true);
+  for (const s of big) expect(s.keepalive).toBe(s.size <= 60_000);
 });
 
 describe('signing out with keys that are not in the key backup yet', () => {

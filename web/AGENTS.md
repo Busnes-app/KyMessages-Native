@@ -132,7 +132,9 @@ Owns user interface components, service worker caching, PWA installation manifes
   that queues or sends asks `worthBackup`). A key from a device that had signed out before it was read queues too
   (`InboundRecord.vouched`, covers included): the accepted identity signed the device, and the server shows its newest list
   without it (`TrustedMaster.listed`, the list as signed; `devices` leaves out those once removed). The sealed entry carries the mark; such a key never authenticates and is never
-  `proven`, so it decides no edit order (`e2ee.trust` `backup-unproven` once restored). The queue is flushed as signed
+  `proven`, so it decides no edit order (`e2ee.trust` `backup-unproven` once restored). A new key is flushed at once, and `decrypt` and `encrypt` wait for
+  it outside the lock (`engine.keySaved`: until it landed or failed, at most `KEY_SAVE_MS` from the first wait on, never counted while the lock is held by the caller's own operation), so a page closed right after
+  a message showed leaves its key in the backup; the upload uses fetch `keepalive` up to `KEEPALIVE_MAX`. The queue is flushed as signed
   batches for the current backup generation (refetched after a `409`); entries the server
   refuses for its caps move to `bqf:`, retried on `status()` and shown as `backupFull` while any
   wait (a new identity or generation requeues them; a restore reads every page, and `catchUp` once more in a browser without the `backup:whole` record, since earlier versions stopped at 2,000 keys; the record holds the read's place too, because an open tab with such a version deletes the `backup:restore` cursor at its limit, and says whole only once the read reached the end); decrypts from restored or

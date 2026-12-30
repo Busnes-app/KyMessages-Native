@@ -69,6 +69,11 @@ async function answered(input: RequestInfo | URL, init: RequestInit = {}): Promi
   }
 }
 
+// A browser finishes a small request after its page closed (fetch keepalive), up to 64 KiB for all of a page.
+const KEEPALIVE_MAX = 60_000;
+const outlivesPage: typeof adminFetch = (input, init, send) =>
+  adminFetch(input, { ...init, keepalive: typeof init?.body === 'string' && init.body.length <= KEEPALIVE_MAX }, send);
+
 // Through adminFetch: a step-up refusal (identity setup, reset, backup deletion) opens
 // "Confirm it's you" and retries once the user signed in again in place.
 async function call(path: string, method: string, body?: unknown, signal?: AbortSignal, send: typeof adminFetch = adminFetch): Promise<unknown> {
@@ -266,7 +271,7 @@ const keyServer = (signal: AbortSignal): KeyServer => ({
     return { sessions, more: o.more === true };
   },
   async putBackup(version, generation, sessions, signature) {
-    const o = obj(await call('/api/v1/keys/backup', 'PUT', { version, generation, sessions, signature }, signal));
+    const o = obj(await call('/api/v1/keys/backup', 'PUT', { version, generation, sessions, signature }, signal, outlivesPage));
     return { refused: Array.isArray(o.refused) ? o.refused.filter((n): n is number => Number.isInteger(n)) : [] };
   },
   async pairingStart(deviceId) {

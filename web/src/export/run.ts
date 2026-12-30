@@ -228,7 +228,7 @@ export async function runExport(req: ExportRequest): Promise<{ upTo: Date; probl
   // message keeps its number, so every number below `before` has to arrive: what does not is a problem
   // of the room, whatever the server says about having more.
   const readRoom = async (r: RoomExport, dir: string): Promise<void> => {
-    const out = new RoomWriter(r, dir, names, add, rangeSize);
+    const out = new RoomWriter(r, dir, names, add, rangeSize, req.user.id);
     r.dir = dir;
     const missing = (from: number, to: number) => {
       const p = isRestoreNumber(to) && to - from + 1 >= RESTORE_GAP // the numbers jump there; two restores may lie close together

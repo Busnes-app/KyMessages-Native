@@ -546,7 +546,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({ userId, rooms, activeR
                       <span>·</span>
                       <span>{formatTime(hit.created_at)}</span>
                     </div>
-                    {trustLabel(hit) && <p className="chat-msg-e2ee-note is-unverified">{trustLabel(hit)}</p>}
+                    {trustLabel(hit, userId) && <p className="chat-msg-e2ee-note is-unverified">{trustLabel(hit, userId)}</p>}
                     <div className="chat-search-hit-body">{highlightQuery(hit.body || (hit.files ?? []).join(', '), query)}</div>
                   </Autocomplete.Item>
                 );

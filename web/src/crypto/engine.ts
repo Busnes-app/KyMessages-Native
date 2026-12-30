@@ -38,6 +38,8 @@ export const ROTATE_AFTER_MESSAGES = 100;
 export const ROTATE_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
 const BATCH = 100;
 const MAILBOX_PAGE = 100;
+/** How long a message waits for its new key to be in the key backup before it shows, or is sent. */
+export const KEY_SAVE_MS = 2000;
 const DEVICE_ID = /^[A-Za-z0-9_-]{8,64}$/;
 
 export const deviceSigned = (userId: string, deviceId: string, curve: string, ed: string) =>
@@ -478,6 +480,10 @@ export class CryptoEngine {
   private readonly backupState = new Set<(full: boolean) => void>();
   private readonly uploadRefused = new Set<(refused: boolean) => void>();
   private readonly adopted = new Set<() => void>();
+  /** Sessions whose new key is on its way to the key backup, each with its upload (keySaved). */
+  private readonly saving = new Map<string, Promise<void>>();
+  /** Ends every wait for `saving`; shared until an upload ends. */
+  private saveLimit: Promise<void> | undefined;
   private readonly verdicts = new Set<(e: Rollback | NotVerified) => void>();
   private readonly identity: Identity;
   /** Messages whose send is not confirmed yet, kept in this device's store. */
@@ -1013,12 +1019,30 @@ export class CryptoEngine {
   // --- Identity (identity.ts) ---
 
   /** Seals queued room sessions to the key backup, after the current locked operation. A refusal is
-   * reported by the upload itself (onUploadRefused). */
-  private backupSoon(): void {
-    setTimeout(() => void this.locked(() => this.identity.flushBackup()).catch((e: unknown) => {
+   * reported by the upload itself (onUploadRefused). sessionId is the one whose key was just stored. */
+  private backupSoon(sessionId: string): void {
+    const sent = new Promise<void>((r) => setTimeout(r, 0)).then(() => this.locked(() => this.identity.flushBackup())).catch((e: unknown) => {
       if (isTransient(e)) this.reportTransient();
       else this.reportVerdict(e instanceof IdentityMoved ? new NotVerified() : e);
-    }), 0);
+    }).finally(() => {
+      if (this.saving.get(sessionId) === sent) this.saving.delete(sessionId);
+      this.saveLimit = undefined; // the backup answers: whoever waits next has the whole time again
+    });
+    this.saving.set(sessionId, sent);
+  }
+
+  /**
+   * Resolves once the new key of a session is in the key backup, so that a page closed right after a
+   * message was read or sent leaves its key there. An upload that failed holds nothing up: the key
+   * stays queued (`bq:`). Nor does a slow one, for more than KEY_SAVE_MS from the first wait on, so
+   * the time an operation held the lock before does not count, and many messages together wait no
+   * longer than one. Never call it with the lock held.
+   */
+  private keySaved(sessionId: string): Promise<void> {
+    const sent = this.saving.get(sessionId);
+    if (!sent) return Promise.resolve();
+    this.saveLimit ??= new Promise<void>((r) => setTimeout(r, KEY_SAVE_MS));
+    return Promise.race([sent, this.saveLimit]);
   }
 
   /**
@@ -1430,11 +1454,11 @@ export class CryptoEngine {
   /**
    * Encrypts a room message into an e2ee_room_v1 envelope (a JSON string), sharing or rotating
    * the room's Megolm session first as needed. signal ends the wait for the lock and every
-   * request, as a lost connection would.
+   * request, as a lost connection would. The first message of a session waits for its key (keySaved).
    */
-  encrypt(roomId: string, inner: Omit<RoomInner, 'room_id'>, unsent?: UnsentMessage, signal?: AbortSignal): Promise<string> {
+  async encrypt(roomId: string, inner: Omit<RoomInner, 'room_id'>, unsent?: UnsentMessage, signal?: AbortSignal): Promise<string> {
     const server = signal ? this.server.within(signal) : this.server;
-    return this.locked(async () => {
+    const envelope = await this.locked(async (): Promise<RoomEnvelope> => {
       try {
         // An unverified device trusts no one, so its message would reach no one, silently: it is
         // refused before any session is made or ratcheted, and sends once the device is verified.
@@ -1468,7 +1492,7 @@ export class CryptoEngine {
                 first_index: own.firstKnownIndex,
                 verified: true,
               } satisfies InboundRecord], [backupQueueKey(k), k]]);
-              this.backupSoon();
+              this.backupSoon(session.sessionId);
             } finally {
               own.free();
             }
@@ -1490,14 +1514,13 @@ export class CryptoEngine {
           const full: RoomInner = { ...inner, room_id: roomId, ...(inner.type === 'edit' ? { revision: await this.nextRevision(roomId, inner) } : {}) };
           const ciphertext = session.encrypt(JSON.stringify(full));
           await this.store.write([[outKey, { ...out, pickle: session.pickle(this.key) } satisfies OutboundRecord]]);
-          const envelope: RoomEnvelope = {
+          return {
             alg: 'megolm.v1',
             sender_key: this.curve25519,
             device_id: this.deviceId,
             session_id: session.sessionId,
             ciphertext,
           };
-          return JSON.stringify(envelope);
         } finally {
           session?.free();
         }
@@ -1506,6 +1529,8 @@ export class CryptoEngine {
         throw e;
       }
     }, signal);
+    await this.keySaved(envelope.session_id);
+    return JSON.stringify(envelope);
   }
 
   private roomKeyRef(to: { user_id: string; device_id: string }, roomId: string, sessionId: string): RoomKeyRef {
@@ -1538,9 +1563,13 @@ export class CryptoEngine {
 
   // --- Receiving ---
 
-  /** Opens a stored e2ee_room_v1 message with the room keys this device holds (openStored). */
-  decrypt(m: SealedMessage, expect?: (inner: RoomInner) => string | undefined, whole?: (inner: RoomInner) => Promise<boolean>): Promise<Opened> {
-    return openStored(this.store, this.key, m, expect, whole);
+  /** Opens a stored e2ee_room_v1 message with the room keys this device holds (openStored). One whose
+   * key is new here waits for it to be saved (keySaved) before it shows. */
+  async decrypt(m: SealedMessage, expect?: (inner: RoomInner) => string | undefined, whole?: (inner: RoomInner) => Promise<boolean>): Promise<Opened> {
+    const opened = await openStored(this.store, this.key, m, expect, whole);
+    // Asked only now: the key may have been stored while this looked for it.
+    if (opened.state === 'decrypted') await this.keySaved(parseEnvelope(m.body)?.session_id ?? '');
+    return opened;
   }
 
   wasEdited(m: Omit<SealedMessage, 'body'>): Promise<boolean> {
@@ -1671,7 +1700,7 @@ export class CryptoEngine {
     // Only a copy from a device its owner's identity vouches for, of a room its sender is in, is queued for the key backup.
     const backup = [...primary, ...cover].filter(([, r]) => worthBackup(r as InboundRecord) && !(r as InboundRecord).from_backup).map(([k]): [string, unknown] => [backupQueueKey(k), k]);
     await this.store.write([...writes, ...primary, ...cover, ...backup]);
-    if (backup.length > 0) this.backupSoon();
+    if (room && backup.length > 0) this.backupSoon(room.sessionId);
     if (bad !== undefined) throw bad;
     return room ? { sessionId: room.sessionId, preKey } : undefined;
   }
