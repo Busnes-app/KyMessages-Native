@@ -1,7 +1,8 @@
 import 'fake-indexeddb/auto';
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi, type MockInstance } from 'vitest';
-import { abandonDevice, acceptIdentity, changedMembers, checkRoomIdentities, closeDevice, encryptionReadyFor, encryptionRetry, identityStatus, KEY_SILENCE_MS, listUnsent, onIdentityChanged, StaleStatus, ownBots, ownDeviceVerified, prepareIdentity, joinVerification, restoreIdentity, restoreKeyringIdentity, forgetCryptoStore, keyGeneration, keysArrivedFor, NOT_YET, onRoomKeys, openMessage, receiveRoomKeys, replaceDevice, RETIRE_MS, retireDevice, retryable, retryEncryptionNow, saveUnsent, sealRoomMessage, startE2EE, UNAVAILABLE, SignedOut } from './e2ee';
+import { abandonDevice, acceptIdentity, BACKUP_MS, changedMembers, checkRoomIdentities, closeDevice, dropUnsent, encryptionReadyFor, encryptionRetry, finishKeyBackup, identityStatus, KEY_SILENCE_MS, listUnsent, onIdentityChanged, StaleStatus, ownBots, ownDeviceVerified, prepareIdentity, joinVerification, restoreIdentity, restoreKeyringIdentity, forgetCryptoStore, keyGeneration, keysArrivedFor, lostAtSignOut, NOT_YET, onRoomKeys, openMessage, receiveRoomKeys, refuseUnsent, replaceDevice, RETIRE_MS, retireDevice, retryable, retryEncryptionNow, saveUnsent, sealRoomMessage, startE2EE, UNAVAILABLE, SignedOut, VERIFY_WAIT_MS } from './e2ee';
+import { holdPage, releasePage } from './leaveGuard';
 import { onReauthRequired } from '../api';
 import { CryptoEngine, EARLY, NotVerified, type Opened, type RoomInner, type SealedMessage } from '../crypto/engine';
 import { FakeKeyServer, TENANT } from '../crypto/fakeKeyServer';
@@ -19,6 +20,10 @@ vi.mock('../crypto/store', async (importOriginal) => {
   const real = await importOriginal<typeof import('../crypto/store')>();
   return { ...real, storedDevices: () => deviceRead.replace?.() ?? real.storedDevices() };
 });
+
+// Whether this session's keyring is open, as after a hosted sign-in.
+const keyring = vi.hoisted(() => ({ open: false }));
+vi.mock('./keyring', async (importOriginal) => ({ ...await importOriginal<typeof import('./keyring')>(), keyringActive: () => keyring.open }));
 
 // jsdom cannot fetch the modules by URL; load them from disk instead.
 vi.mock('../crypto/index', async (importOriginal) => {
@@ -46,6 +51,7 @@ const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { sta
 
 afterEach(async () => {
   deviceRead.replace = undefined;
+  keyring.open = false;
   await forgetCryptoStore();
   localStorage.clear();
   vi.unstubAllGlobals();
@@ -493,6 +499,7 @@ describe('the signed-in device', () => {
         return json({ one_time_key_count: req.one_time_keys.length });
       }
       if (url.startsWith('/api/v1/keys/devices/') && init?.method === 'DELETE') return deletion;
+      if (url === '/api/v1/keys/master') return json({ tenant_id: 'default', master: null });
       return json({ messages: [] });
     }));
     const old = await startE2EE('u_alice');
@@ -768,7 +775,9 @@ describe('retirement from the signed device list', () => {
       return json({ error: `unexpected ${url}` }, 404);
     }));
     const e = await startE2EE('u_alice');
-    expect(await retireDevice().wait).toBe(true);
+    const first = retireDevice(); // cannot sign itself off the list, so keys may still come
+    expect([await first.wait, first.unsaved(), deleted]).toEqual([false, true, []]);
+    expect(await retireDevice(true).wait).toBe(true);
     expect(deleted).toEqual([e.deviceId]);
     expect(pendingRetirements()).toEqual([expect.objectContaining({ device_id: e.deviceId, deleted: true, delisted: false })]);
     await forgetCryptoStore();
@@ -819,7 +828,7 @@ describe('retirement from the signed device list', () => {
     vi.useFakeTimers({ toFake: ['setTimeout'] });
     let retiring: ReturnType<typeof retireDevice>;
     try {
-      retiring = retireDevice();
+      retiring = retireDevice(true);
       await vi.advanceTimersByTimeAsync(RETIRE_MS);
     } finally {
       vi.useRealTimers();
@@ -1022,7 +1031,7 @@ describe('Round 4: retirement races', () => {
     vi.useFakeTimers({ toFake: ['setTimeout'] });
     let repaired: Promise<void>;
     try {
-      const retiring = retireDevice();
+      const retiring = retireDevice(true);
       await vi.advanceTimersByTimeAsync(RETIRE_MS);
       expect(await retiring.wait).toBe(false);
       repaired = retiring.replaceIfRetired();
@@ -1142,6 +1151,356 @@ describe('Round 5: retry sessions and lifecycle', () => {
     // The lock it held is free: a send (which takes it) goes through.
     await expect(sealRoomMessage('r1', { type: 'text', body: 'after' })).resolves.toMatch(/megolm/);
     expect(await ownDeviceVerified(e.deviceId)).toBe(true);
+  });
+});
+
+describe('signing out with keys that are not in the key backup yet', () => {
+  const nothing = { keys: false, unsent: [] };
+  const keysLeft = { keys: true, unsent: [] };
+
+  /** alice's browser received bob's message and closed before its key reached the backup. */
+  async function closedTooSoon() {
+    const server = new FakeKeyServer();
+    server.join('r1', 'u_alice', 'u_bob');
+    const net: { backup: boolean | 'silent'; puts: number } = { backup: true, puts: 0 };
+    vi.stubGlobal('fetch', vi.fn(httpFake(server, 'u_alice', { fn: (method, path) => {
+      if (method !== 'PUT' || path !== '/api/v1/keys/backup') return undefined;
+      net.puts++;
+      if (net.backup === 'silent') return new Promise<undefined>(() => {});
+      return net.backup ? undefined : json({ error: 'down' }, 503);
+    } })));
+    await startE2EE('u_alice');
+    const p = await prepareIdentity();
+    await p.commit();
+    const bob = await CryptoEngine.open('u_bob', server.as('u_bob'), await openCryptoStore('u_bob'));
+    await (await bob.prepareIdentity()).commit();
+    const message = parseMessage({ id: 'm1', room_id: 'r1', sender_id: 'u_bob', encoding: 'e2ee_room_v1', body: await bob.encrypt('r1', { type: 'text', body: 'read once' }) });
+    bob.close();
+    net.backup = false;
+    receiveRoomKeys();
+    await vi.waitFor(async () => expect((await openMessage(message)).body).toBe('read once'));
+    closeDevice();
+    net.backup = true;
+    return { server, net, message, recoveryKey: p.recoveryKey };
+  }
+
+  it('keeps the message readable after the next sign-in', async () => {
+    const t = await closedTooSoon();
+    void startE2EE('u_alice');
+    expect(await finishKeyBackup('u_alice')).toEqual(nothing);
+    await retireDevice().wait;
+    await forgetCryptoStore();
+    await startE2EE('u_alice');
+    await restoreIdentity(t.recoveryKey);
+    expect(await openMessage(t.message)).toMatchObject({ body: 'read once' });
+  });
+
+  it('says so when the backup refuses them, and keeps them for the next try', async () => {
+    const t = await closedTooSoon();
+    t.net.backup = false;
+    await startE2EE('u_alice');
+    expect(await finishKeyBackup('u_alice')).toEqual(keysLeft);
+    expect((await openMessage(t.message)).body).toBe('read once');
+    t.net.backup = true;
+    expect(await finishKeyBackup('u_alice')).toEqual(nothing);
+  });
+
+  it('gives up after BACKUP_MS when the server is silent', async () => {
+    const t = await closedTooSoon();
+    t.net.backup = 'silent';
+    await startE2EE('u_alice');
+    const from = Date.now();
+    expect(await finishKeyBackup('u_alice')).toEqual(keysLeft);
+    expect(Date.now() - from).toBeLessThan(BACKUP_MS + 2500);
+  }, 15_000);
+
+  it('says so offline, where the device cannot start', async () => {
+    await closedTooSoon();
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('Failed to fetch'); }));
+    void startE2EE('u_alice').catch(() => undefined);
+    expect(await finishKeyBackup('u_alice')).toEqual(keysLeft);
+  }, 15_000);
+
+  it('only looks where no device runs', async () => {
+    const t = await closedTooSoon();
+    t.net.puts = 0;
+    expect(await finishKeyBackup('u_alice')).toEqual(keysLeft);
+    expect(await finishKeyBackup('u_nobody')).toEqual(nothing);
+    expect(t.net.puts).toBe(0);
+    await startE2EE('u_alice');
+    expect(await finishKeyBackup('u_alice')).toEqual(nothing);
+    closeDevice();
+    expect(await finishKeyBackup('u_alice')).toEqual(nothing);
+  });
+
+  it('sends nothing while the published identity is not the one this device verified', async () => {
+    const t = await closedTooSoon();
+    const phone = await CryptoEngine.open('u_alice', t.server.as('u_alice'), await openCryptoStore('alice_phone'));
+    await (await phone.prepareIdentity(true)).commit();
+    phone.close();
+    t.net.puts = 0;
+    await startE2EE('u_alice');
+    expect(await finishKeyBackup('u_alice')).toEqual(keysLeft);
+    expect(t.net.puts).toBe(0);
+  });
+
+  it('sends keys that wait to be compared with the backup too', async () => {
+    const t = await closedTooSoon();
+    const store = await openCryptoStore('u_alice');
+    const queued = await store.list<string>('bq:');
+    expect(queued.length).toBeGreaterThan(0);
+    await store.write(queued.map(([, ik]): [string, unknown] => [`bqr:${ik}`, ik]), queued.map(([k]) => k));
+    store.close();
+    expect(await finishKeyBackup('u_alice')).toEqual(keysLeft);
+    await startE2EE('u_alice');
+    expect(await finishKeyBackup('u_alice')).toEqual(nothing);
+    expect(t.server.backups.get('u_alice')?.size).toBeGreaterThan(0);
+  });
+
+  it('says that it could not look when the store does not answer', async () => {
+    await closedTooSoon();
+    const open = vi.spyOn(indexedDB, 'open').mockImplementation(() => ({}) as IDBOpenDBRequest); // never answers
+    try {
+      expect(await lostAtSignOut('u_alice')).toEqual({ keys: true, unsent: [], unread: true });
+    } finally {
+      open.mockRestore();
+    }
+  });
+
+  it('a key that arrives after the first upload still reaches the backup before the device goes', async () => {
+    const t = await closedTooSoon();
+    await startE2EE('u_alice');
+    expect(await finishKeyBackup('u_alice')).toEqual(nothing);
+    const bob = await CryptoEngine.open('u_bob', t.server.as('u_bob'), await openCryptoStore('u_bob'));
+    await bob.memberLeft('r1'); // a new session, so a key this browser does not have
+    const late = parseMessage({ id: 'm2', room_id: 'r1', sender_id: 'u_bob', encoding: 'e2ee_room_v1', body: await bob.encrypt('r1', { type: 'text', body: 'late' }) });
+    bob.close();
+    expect(await retireDevice().wait).toBe(true);
+    expect(await lostAtSignOut('u_alice')).toEqual(nothing);
+    await forgetCryptoStore();
+    await startE2EE('u_alice');
+    await restoreIdentity(t.recoveryKey);
+    expect((await openMessage(late)).body).toBe('late');
+  });
+
+  // The page may be loaded again meanwhile: only the pending record then names the old device.
+  it.each([
+    ['the mailbox fails', 'to-device', 503, false],
+    ['the mailbox answers badly', 'to-device', 200, false],
+    ['the device list fails', 'list/reserve', 503, false],
+    ['the device list answers badly', 'list/reserve', 200, false],
+    ['the mailbox fails, across a reload', 'to-device', 503, true],
+    ['the device list fails, across a reload', 'list/reserve', 503, true],
+  ])('keeps the old device of someone who stays while %s', async (_, part, status, reload) => {
+    const t = await closedTooSoon();
+    let down = false;
+    let refused = 0;
+    vi.stubGlobal('fetch', vi.fn(httpFake(t.server, 'u_alice', { fn: (method, path) => {
+      if (!down || !path.includes(part) || (part === 'to-device' && method !== 'GET')) return undefined;
+      refused++;
+      return json({ error: 'down' }, status);
+    } })));
+    const sendLate = async () => {
+      const bob = await CryptoEngine.open('u_bob', t.server.as('u_bob'), await openCryptoStore('u_bob'));
+      await bob.memberLeft('r1'); // a new session, so a key this browser does not have
+      const late = parseMessage({ id: 'm2', room_id: 'r1', sender_id: 'u_bob', encoding: 'e2ee_room_v1', body: await bob.encrypt('r1', { type: 'text', body: 'late' }) });
+      bob.close();
+      return late;
+    };
+    const old = await startE2EE('u_alice');
+    expect(await finishKeyBackup('u_alice')).toEqual(nothing);
+    // Once the device is off the list nobody writes to it; before that, someone may at any time.
+    let late = part === 'to-device' ? await sendLate() : undefined;
+    const registered = () => t.server.devices.get('u_alice')?.has(old.deviceId);
+    down = true;
+    const retiring = retireDevice();
+    expect([await retiring.wait, retiring.unsaved()]).toEqual([false, true]);
+
+    const realTimeout = setTimeout;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    /** Lets the schedule's time pass, with some real time for the work of each try. */
+    const until = async (done: () => boolean) => {
+      for (let i = 0; i < 1000 && !done(); i++) {
+        await vi.advanceTimersByTimeAsync(500);
+        await new Promise((r) => realTimeout(r, 5));
+      }
+      expect(done()).toBe(true);
+    };
+    try {
+      void retiring.replaceIfRetired().catch(() => undefined);
+      await until(() => encryptionRetry().pending); // said on the page, with "Retry now"
+      await until(() => encryptionRetry().exhausted);
+      const tries = refused;
+      await vi.advanceTimersByTimeAsync(300_000); // it does not go on for ever by itself
+      expect(refused).toBe(tries);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(registered()).toBe(true);
+    late ??= await sendLate();
+
+    let page: typeof import('./e2ee') = await import('./e2ee');
+    if (reload) {
+      closeDevice();
+      vi.resetModules();
+      page = await import('./e2ee');
+      await expect(page.startE2EE('u_alice')).rejects.toThrow();
+      await vi.waitFor(() => expect(page.encryptionRetry().pending).toBe(true));
+      expect(registered()).toBe(true);
+    }
+    try {
+      down = false;
+      await page.retryEncryptionNow();
+      expect((await page.startE2EE('u_alice')).deviceId).not.toBe(old.deviceId);
+      expect((await page.openMessage(late)).body).toBe('late');
+      await vi.waitFor(() => expect(registered()).toBe(false));
+      expect(page.encryptionRetry()).toEqual({ pending: false, exhausted: false });
+    } finally {
+      if (reload) await page.forgetCryptoStore();
+    }
+  }, 30_000);
+
+  it('gives someone who stays a new device at once when the old one can not be on the list', async () => {
+    const t = await closedTooSoon();
+    const phone = await CryptoEngine.open('u_alice', t.server.as('u_alice'), await openCryptoStore('alice_phone'));
+    await (await phone.prepareIdentity(true)).commit(); // another identity by now
+    phone.close();
+    const old = await startE2EE('u_alice');
+    const retiring = retireDevice();
+    expect(await retiring.wait).toBe(false);
+    await retiring.replaceIfRetired();
+    expect((await startE2EE('u_alice')).deviceId).not.toBe(old.deviceId);
+  });
+
+  it('counts a message another tab is still saving, without Web Locks too, and not for ever', async () => {
+    await closedTooSoon();
+    await startE2EE('u_alice');
+    expect(await finishKeyBackup('u_alice')).toEqual(nothing);
+    vi.stubGlobal('navigator', {});
+    const before = new Set(Object.keys(localStorage));
+    vi.resetModules();
+    const other = await import('./leaveGuard'); // the other tab: its save has not reached the store
+    const key = crypto.randomUUID();
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+    try {
+      other.holdPage(key);
+      await other.holdSends();
+      expect((await lostAtSignOut('u_alice')).unsent).toEqual([key]);
+      // Random IDs and times only.
+      const page = '[0-9a-f]{32}';
+      const added = Object.keys(localStorage).filter((k) => !before.has(k));
+      expect(added).toHaveLength(2);
+      for (const k of added) {
+        expect(k).toMatch(new RegExp(`^kymessages-(held:${page}:${key}|signing-out:${page})$`));
+        expect(localStorage.getItem(k)).toMatch(/^\d{13}$/);
+      }
+      vi.setSystemTime(Date.now() + 3 * 60_000); // that tab crashed: its timer never ran
+      expect(await lostAtSignOut('u_alice')).toEqual(nothing);
+    } finally {
+      other.releasePage(key);
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps the device, and the keys in its mailbox, while the last read of them has no answer', async () => {
+    const t = await closedTooSoon();
+    let stall = false;
+    vi.stubGlobal('fetch', vi.fn(httpFake(t.server, 'u_alice', { fn: (method, path) =>
+      stall && method === 'GET' && path.startsWith('/api/v1/to-device') ? new Promise<undefined>(() => {}) : undefined })));
+    const e = await startE2EE('u_alice');
+    expect(await finishKeyBackup('u_alice')).toEqual(nothing);
+    const bob = await CryptoEngine.open('u_bob', t.server.as('u_bob'), await openCryptoStore('u_bob'));
+    await bob.memberLeft('r1');
+    await bob.encrypt('r1', { type: 'text', body: 'late' }); // its key reaches the mailbox
+    bob.close();
+    stall = true;
+    const first = retireDevice();
+    expect([await first.wait, first.unsaved()]).toEqual([false, true]);
+    expect(t.server.devices.get('u_alice')?.has(e.deviceId)).toBe(true);
+    expect(await lostAtSignOut('u_alice', !first.unsaved())).toEqual(keysLeft);
+    expect(await retireDevice(true).wait).toBe(true); // the person gave them up
+    expect(t.server.devices.get('u_alice')?.has(e.deviceId)).toBe(false);
+  });
+
+  it('counts messages that were not sent, kept in the store or only on this page', async () => {
+    await closedTooSoon();
+    await startE2EE('u_alice');
+    const m = (key: string) => ({ key, room_id: 'r1', room_name: 'r', body: 'later', files: [], sent_at: 1 });
+    await saveUnsent(m('k1'));
+    await saveUnsent(m('k2'));
+    await refuseUnsent('k2', 'refused');
+    holdPage('k2'); // kept and held: one message
+    holdPage('k3');
+    expect(await finishKeyBackup('u_alice')).toEqual({ keys: false, unsent: ['k1', 'k2', 'k3'] });
+    await dropUnsent('k1');
+    releasePage('k2');
+    releasePage('k3');
+    closeDevice();
+    expect(await finishKeyBackup('u_alice')).toEqual({ keys: false, unsent: ['k2'] });
+    await startE2EE('u_alice');
+    await dropUnsent('k2');
+    expect(await finishKeyBackup('u_alice')).toEqual(nothing);
+  });
+});
+
+describe('a message sent while this device is still being verified', () => {
+  const secrets = { master: 'A'.repeat(43), backup: 'B'.repeat(42) + 'A' };
+  const text = { type: 'text' as const, body: 'early' };
+
+  /** A new browser of alice, whose identity another device made from the keyring's keys. */
+  async function newBrowser() {
+    const server = new FakeKeyServer();
+    server.join('r1', 'u_alice');
+    const phone = await CryptoEngine.open('u_alice', server.as('u_alice'), await openCryptoStore('alice_phone'));
+    await (await phone.prepareIdentity(false, secrets)).commit();
+    vi.stubGlobal('fetch', vi.fn(httpFake(server, 'u_alice')));
+    await startE2EE('u_alice');
+    return phone;
+  }
+
+  it('waits for the open keyring to verify it, then goes out', async () => {
+    const phone = await newBrowser();
+    keyring.open = true;
+    const sent = sealRoomMessage('r1', text);
+    await new Promise((r) => setTimeout(r, 100));
+    await restoreKeyringIdentity(secrets);
+    const from = Date.now();
+    expect(await sent).toBeTruthy();
+    expect(Date.now() - from).toBeLessThan(VERIFY_WAIT_MS / 2);
+    phone.close();
+  });
+
+  it('fails at once where the person has to verify it, and goes out on the next try', async () => {
+    const phone = await newBrowser();
+    const from = Date.now();
+    await expect(sealRoomMessage('r1', text)).rejects.toBeInstanceOf(NotVerified);
+    expect(Date.now() - from).toBeLessThan(VERIFY_WAIT_MS / 2);
+    await restoreKeyringIdentity(secrets);
+    expect(await sealRoomMessage('r1', text)).toBeTruthy();
+    phone.close();
+  });
+
+  it('fails at once on a device that another one took off the list', async () => {
+    const phone = await newBrowser();
+    await restoreKeyringIdentity(secrets);
+    const { deviceId } = await startE2EE('u_alice');
+    await phone.delistDevices([deviceId]);
+    expect(await identityStatus()).toMatchObject({ state: 'unverified', removed: expect.any(String) });
+    keyring.open = true;
+    const from = Date.now();
+    await expect(sealRoomMessage('r1', text)).rejects.toBeInstanceOf(NotVerified);
+    expect(Date.now() - from).toBeLessThan(VERIFY_WAIT_MS / 2);
+    phone.close();
+  });
+
+  it('stops waiting when the send is given up', async () => {
+    const phone = await newBrowser();
+    keyring.open = true;
+    const stop = new AbortController();
+    const sent = sealRoomMessage('r1', text, undefined, stop.signal);
+    setTimeout(() => stop.abort(new Error('given up')), 100);
+    await expect(sent).rejects.toThrow('given up');
+    phone.close();
   });
 });
 

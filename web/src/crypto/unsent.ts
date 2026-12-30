@@ -30,6 +30,10 @@ export interface UnsentMessage {
 // `error` is no message content and stays readable, so it can be set without opening the rest.
 interface UnsentRecord { iv: Uint8Array; ct: ArrayBuffer; error?: string }
 
+/** The send keys of the messages kept in store, readable or not. */
+export const unsentKeys = async (store: Pick<CryptoStore, 'list'>): Promise<string[]> =>
+  (await store.list<UnsentRecord>(PREFIX)).map(([k]) => k.slice(PREFIX.length));
+
 /** A message would reach someone who was not in the room when it was written. */
 export class AddedSince extends Error {
   constructor(readonly userId: string) {

@@ -499,7 +499,7 @@ export class CryptoEngine {
   }
 
   /** Restores this browser's device for userId, or creates one, and publishes its keys. */
-  static async open(userId: string, server: KeyServer, store: CryptoStore, onIdentity?: (deviceId: string) => void): Promise<CryptoEngine> {
+  static async open(userId: string, server: KeyServer, store: CryptoStore, onIdentity?: (deviceId: string) => void, retired = false): Promise<CryptoEngine> {
     const key = await store.pickleKey();
     const ids = await withLock(lockName(userId), async () => {
       let device = await store.get<DeviceRecord>('device');
@@ -531,6 +531,7 @@ export class CryptoEngine {
     });
     const engine = new CryptoEngine(userId, ids.deviceId, ids.curve, ids.ed, ids.xwing, server, store, key);
     onIdentity?.(engine.deviceId);
+    if (retired) return engine; // opened only to read its mailbox: it publishes nothing
     await engine.publishKeys();
     // A device that holds the identity (one replaced by resetDevice too) makes sure it is signed.
     void engine.identity.status().catch(() => undefined);
@@ -608,6 +609,16 @@ export class CryptoEngine {
       this.reportVerdict(e);
       throw e;
     }
+  }
+
+  /**
+   * Before this device and its store go: reads the mailbox, then sends every key that still waits to
+   * the key backup, also when the mailbox could not be read. Throws what stopped either.
+   */
+  async finishBackup(): Promise<void> {
+    const [read] = await Promise.allSettled([this.receive()]);
+    await this.locked(() => this.identity.finishBackup());
+    if (read.status === 'rejected') throw read.reason;
   }
 
   /** Calls fn with the IDs of room sessions whose keys just arrived; returns an unsubscribe. */

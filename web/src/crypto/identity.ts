@@ -212,6 +212,15 @@ type PinsMark = number | { counter: number; sealed: string };
 const pinsCounter = (m: PinsMark | undefined) => (typeof m === 'object' ? m.counter : m ?? 0);
 
 const IDENTITY = 'identity';
+
+/** What a store holds that is lost with it: keys that are not in the key backup (waiting to be sent,
+ * refused, or to be compared with it), and whether it has an identity at all. */
+export async function unsavedKeys(store: Pick<CryptoStore, 'get' | 'list'>): Promise<{ keys: boolean; identity: boolean }> {
+  const queued = (await Promise.all(['bq:', 'bqf:', 'bqr:'].map((prefix) => store.list<string>(prefix)))).flat();
+  let keys = false;
+  for (const [, ik] of queued) if (!keys) keys = (await store.get<InboundRecord>(ik))?.verified === true;
+  return { keys, identity: (await store.get(IDENTITY)) !== undefined };
+}
 /** The newest published identity this browser held, kept to put it back (KeptRecord). */
 const RECORD = 'identity:record';
 type KeptRecord = Pick<OwnMaster, 'version' | 'master_key' | 'self_signature' | 'backup_key' | 'recovery'> & {
@@ -312,6 +321,9 @@ export class Rollback extends Error {
     super(message);
   }
 }
+
+/** This device is not verified: it is on no signed device list, and can sign none. */
+export class CannotList extends Error {}
 
 /** The server shows an older identity than this browser held; taking that one on would lose the newer. */
 export class NewerIdentity extends Error {
@@ -1391,7 +1403,7 @@ export class Identity {
       // With no identity, or none that lists devices, there is nothing to sign away.
       const { master } = await this.ctx.server.getMaster();
       if (!master?.device_list) return;
-      throw new Error('Only a verified device can change the device list.');
+      throw new CannotList('Only a verified device can change the device list.');
     }
     await this.editList(l, (ids) => deviceIds.forEach((d) => ids.delete(d)), { removing: deviceIds });
     // Said here, whatever the list's number did: after a jump the lists alone show no removal.
@@ -1830,6 +1842,14 @@ export class Identity {
       // What landed is durable even when a later batch failed: the notice follows it.
       await this.backupStateChanged().catch(() => undefined);
     }
+  }
+
+  /** flushBackup for everything that waits, also what only waits to be compared with the backup
+   * (bqr:): sending a key the backup has changes nothing. Lock held. */
+  async finishBackup(): Promise<void> {
+    const refill = await this.ctx.store.list<string>('bqr:');
+    if (refill.length > 0) await this.ctx.store.write(refill.map(([, ik]): [string, unknown] => [backupQueueKey(ik), ik]), refill.map(([k]) => k));
+    await this.flushBackup(true);
   }
 
   private async flushBatches(l: LocalIdentity, seeds: { master: string; backup: string }, queue: [string, string][]): Promise<void> {

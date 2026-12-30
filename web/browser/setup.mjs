@@ -3,13 +3,15 @@ import { newIdentity } from './identity.mjs';
 
 export default async function setup(config) {
   // server.mjs makes the accounts; each replaces its bootstrap password once.
-  for (const [username, initial, updated] of [['admin', 'BrowserInitial123!', 'BrowserUpdated456!'], ['callee', 'CalleeInitial123!', 'CalleeUpdated456!'], ['third', 'ThirdInitial123!', 'ThirdUpdated456!'], ['exporter', 'ExporterInitial123!', 'ExporterUpdated456!'], ['twofactor', 'TwofactorInitial123!', 'TwofactorUpdated456!']]) {
+  for (const [username, initial, updated] of [['admin', 'BrowserInitial123!', 'BrowserUpdated456!'], ['callee', 'CalleeInitial123!', 'CalleeUpdated456!'], ['third', 'ThirdInitial123!', 'ThirdUpdated456!'], ['exporter', 'ExporterInitial123!', 'ExporterUpdated456!'], ['twofactor', 'TwofactorInitial123!', 'TwofactorUpdated456!'], ['resetter', 'ResetterInitial123!', 'ResetterUpdated456!'], ['leaver', 'LeaverInitial123!', 'LeaverUpdated456!']]) {
     await replacePassword(config.projects[0].use.baseURL, username, initial, updated);
   }
-  await answerFirstTime(config.projects[0].use.baseURL, 'admin', 'BrowserUpdated456!');
+  for (const [username, password] of [['admin', 'BrowserUpdated456!'], ['resetter', 'ResetterUpdated456!'], ['leaver', 'LeaverUpdated456!']]) {
+    await answerFirstTime(config.projects[0].use.baseURL, username, password);
+  }
 }
 
-// Chat stays out of sight until a new person answered whether they are new: once for the account most specs share.
+// Chat stays out of sight until a new person answered whether they are new: once for each account whose specs open Chat right away.
 async function answerFirstTime(baseURL, username, password) {
   const browser = await chromium.launch();
   try {
