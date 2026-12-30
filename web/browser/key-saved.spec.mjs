@@ -40,11 +40,14 @@ async function verify(page, key) {
 
 /** A slow way to the server for uploads to the key backup: one whose page gave it up meanwhile never arrives.
  * A forward proxy and no page.route, which would end the request with its page. onUpload
- * hears of each, onEnd once it arrived or was dropped. */
-async function slowWay(onUpload, onEnd) {
+ * hears of each, onEnd once it arrived or was dropped. It reaches the server at baseURL only. */
+async function slowWay(baseURL, onUpload, onEnd) {
+  const { hostname, port, host } = new URL(baseURL);
   const proxy = createServer((req, res) => {
+    const to = new URL(req.url, baseURL);
+    if (to.host !== host) return void res.writeHead(502).end(); // what the browser itself asks for
     const pass = () => {
-      const up = request(req.url, { method: req.method, headers: req.headers }, (r) => { res.writeHead(r.statusCode, r.rawHeaders); r.pipe(res); });
+      const up = request({ hostname, port, path: to.pathname + to.search, method: req.method, headers: req.headers }, (r) => { res.writeHead(r.statusCode, r.rawHeaders); r.pipe(res); });
       up.on('error', () => res.destroy());
       return up;
     };
@@ -61,10 +64,11 @@ async function slowWay(onUpload, onEnd) {
   });
   // The live socket.
   proxy.on('connect', (req, client, head) => {
-    const { hostname, port } = new URL(`http://${req.url}`);
+    client.on('error', () => client.destroy());
+    if (req.url !== host) return void client.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
     const up = connect(Number(port), hostname, () => { client.write('HTTP/1.1 200 OK\r\n\r\n'); up.write(head); up.pipe(client).pipe(up); });
     up.on('error', () => client.destroy());
-    client.on('error', () => up.destroy());
+    client.on('close', () => up.destroy());
   });
   await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
   return { server: `http://127.0.0.1:${proxy.address().port}`, close: () => { proxy.closeAllConnections(); proxy.close(); } };
@@ -76,7 +80,7 @@ for (const [when, closeOn] of [['just before the page closed', 'shown'], ['while
     test.setTimeout(90_000);
     let uploading = () => {};
     let ended = () => {};
-    const proxy = await slowWay(() => uploading(), () => ended());
+    const proxy = await slowWay(baseURL, () => uploading(), () => ended());
     const reader = await browser.newContext({ baseURL, proxy: { server: proxy.server } });
     const page = await reader.newPage();
     const sender = await (await browser.newContext({ baseURL })).newPage();
