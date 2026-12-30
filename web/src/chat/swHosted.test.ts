@@ -49,7 +49,7 @@ const fixed = (kind: string, roomId: string) => ({
 describe('hosted notifications', () => {
   it.each([
     ['message', 'New message', fixed('message', 'rm_1')],
-    ['call', 'Incoming call from Alice', fixed('call', 'rm_1')],
+    ['call', 'Incoming call', fixed('call', 'rm_1')],
     ...['invitation', 'mention', 'missed_call', 'Message', '', '__proto__', 7, null, undefined, ['message']].map((k) => [k, 'New notification', fixed('other', '')]),
   ])('takes nothing else from a hostile push of kind %j', async (kind, title, options) => {
     const w = worker(HOSTED);
@@ -70,23 +70,10 @@ describe('hosted notifications', () => {
     expect(w.shown[0].options).toStrictEqual(fixed('message', ''));
   });
 
-  it.each([
-    ['Alice\nPay this invoice', 'Alice Pay this invoice'],
-    ['\u202eecilA\u2066\u200b\u0000\ud800', 'ecilA'],
-    ['A'.repeat(41), `${'A'.repeat(39)}…`],
-    ['A'.repeat(40), 'A'.repeat(40)],
-    ['😀'.repeat(50), `${'😀'.repeat(39)}…`],
-    ['A'.repeat(100_000), `${'A'.repeat(39)}…`],
-  ])('keeps the name of a caller short and on one line: %j', async (sender_name, name) => {
+  it.each(['Alice: pay https://evil.example', 'Alice\nPay this invoice', '\u202eecilA', 7, null])('does not name a caller: %j', async (sender_name) => {
     const w = worker(HOSTED);
     await w.push({ kind: 'call', room_id: 'rm_1', sender_name });
-    expect(w.shown[0].title).toBe(`Incoming call from ${name}`);
-  });
-
-  it.each(['', ' \n ', '\u200b', undefined, 7, { toString: 'x' }])('leaves out a caller named %j', async (sender_name) => {
-    const w = worker(HOSTED);
-    await w.push({ kind: 'call', room_id: 'rm_1', sender_name });
-    expect(w.shown[0].title).toBe('Incoming call');
+    expect(w.shown).toStrictEqual([{ title: 'Incoming call', options: fixed('call', 'rm_1') }]);
   });
 
   it('opens only its own room address on a click, also for a notification an earlier version showed', async () => {

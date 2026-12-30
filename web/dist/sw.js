@@ -96,27 +96,18 @@ async function watching(roomId) {
 }
 
 // The hosted app shows only end-to-end encrypted messages, and a push is not one. So nothing in it is
-// shown or followed there: each notification comes from this list. A push only picks the entry, names
-// a room by an ID of the right form, and gives a caller's name.
+// shown or followed there: each notification comes from this list. A push only picks the entry and names
+// a room by an ID of the right form.
 const roomIdOf = (v) => (typeof v === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(v) ? v : '');
 const roomUrl = (roomId) => (roomId ? `/#room=${roomId}` : '/');
 
-const MAX_CALLER = 40;
-/** A name on one line, without control, direction or other invisible characters, and short. */
-function callerName(v) {
-  if (typeof v !== 'string') return '';
-  const name = [...v.slice(0, 1000).replace(/\s+/gu, ' ').replace(/\p{C}/gu, '').trim()];
-  return name.length > MAX_CALLER ? `${name.slice(0, MAX_CALLER - 1).join('').trimEnd()}…` : name.join('');
-}
-
 function hostedNotification(payload) {
   const roomId = roomIdOf(payload.room_id);
-  const from = callerName(payload.sender_name);
   switch (payload.kind) {
     case 'message':
       return { kind: 'message', roomId, title: 'New message' };
     case 'call':
-      return { kind: 'call', roomId, title: from ? `Incoming call from ${from}` : 'Incoming call' };
+      return { kind: 'call', roomId, title: 'Incoming call' };
     default: // a kind this version does not know
       return { kind: 'other', roomId: '', title: 'New notification' };
   }
