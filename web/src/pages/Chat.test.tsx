@@ -796,7 +796,8 @@ describe('Native Chat page', () => {
       act(() => setFakeIdentity({ state: 'verified', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false }));
       expect(await screen.findByRole('textbox', { name: 'Message input' })).toBeTruthy();
       expect(screen.queryByText(/Is this your first time using/)).toBeNull();
-      expect(window.location.hash).toBe('#room=rm_gen');
+      // The box is on the page before the address names the room: that follows in an effect.
+      await waitFor(() => expect(window.location.hash).toBe('#room=rm_gen'));
       await waitFor(() => {
         window.dispatchEvent(new Event('pagehide'));
         expect(reads).toBe(1);
