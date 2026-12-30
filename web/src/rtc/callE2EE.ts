@@ -3,7 +3,7 @@
 import { frameWorker } from './workers';
 import { applyMessage, FrameCipher, frameKey, KEY_RING, type FrameOptions, type MediaKind, type WorkerMessage } from './frameCrypto';
 
-import type { CallKey } from '../crypto/engine';
+import { OLD_CALL_CLIENT, type CallKey } from '../crypto/engine';
 
 /** The device's Olm side (chat/e2ee.ts `callCrypto`): trust is decided there, per message. */
 export interface CallCrypto {
@@ -516,6 +516,8 @@ export interface RotationLimits {
   probeMs: number;
   /** Asks answered per peer and generation, across device changes (each names up to 64 departed peers). */
   askMax: number;
+  /** A peer without a usable key, or that never named its device, is reported (trouble) only after this. */
+  keyGrace: number;
 }
 
 export const LIMITS: RotationLimits = {
@@ -523,6 +525,7 @@ export const LIMITS: RotationLimits = {
   jumpMax: 256, jumpEvery: 15_000, jumpTotal: 4096,
   sealDeadline: 1500, retryMs: 1000, installTimeout: 4500, ackTimeout: 1000, sends: 3, kfDeadline: 1000, kfGap: 250,
   answerEvery: 4000, deviceBurst: 2, confirmMs: 2000, probeMs: 2000, askMax: 8,
+  keyGrace: 3000,
 };
 
 /** What rotation records for telemetry: never a key, only peer IDs and generations. */
@@ -539,6 +542,20 @@ export type KeyEvent =
   | { kind: 'call_key_keyframe'; generation: number; n: 1 | 2 }
   | { kind: 'call_key_stalled'; peer: string }
   | { kind: 'call_media_stalled'; peer: string };
+
+/**
+ * What this device knows about the keys between it and one member peer while they do not work, for
+ * the call screen only: nothing here decides which keys are sent or taken.
+ * `from`, the peer's key to us: `old` (its app is too old), `refused` (its key could not be verified
+ * or used), `missing` (no usable key for keyGrace), `closed` (its frames arrive but do not open).
+ * `to`, ours to the peer: `unsent` (it could not be sealed to it), `unconfirmed` (the peer has not
+ * said it has it: it may, or may not). An old client never confirms, so nothing is said of it.
+ */
+export interface KeyTrouble {
+  peer: string;
+  from?: 'old' | 'refused' | 'missing' | 'closed';
+  to?: 'unsent' | 'unconfirmed';
+}
 
 type Hello = { v: 1; t: 'device'; device_id: string; caps?: string[]; have?: number };
 // `ask` names departed peers a receiver still needs a sender's current key to exclude.
@@ -654,6 +671,13 @@ export class CallKeys {
   // hellos do, which is when it adds that); − ⌈(g2 − g) / STEP⌉ for each of our mints after
   // the first. Old clients have no budget rule and are not tracked.
   private readonly credit = new Map<string, number>();
+  // For trouble() only. Since when each member has had no installed key from its peer; the peers
+  // whose newest key signal did not open or install; and what is known to be wrong with ours.
+  private readonly waiting = new Map<string, number>();
+  private readonly badKey = new Map<string, 'old' | 'refused'>();
+  private readonly undelivered = new Map<string, 'unsent' | 'unconfirmed'>();
+  // The rotation whose key last went out to each peer's current device.
+  private readonly wentOut = new Map<string, Rotation>();
   // `have` jumps (§1.5): when the last one was, and the generations they added beyond the step.
   private lastJump = -Infinity;
   private jumped = 0;
@@ -704,6 +728,7 @@ export class CallKeys {
     for (const peer of left.size > 0 ? this.members.keys() : []) {
       this.frames.dropPeer(peer);
       this.taken.delete(peer);
+      if (!this.waiting.has(peer)) this.waiting.set(peer, Date.now());
       this.stopInstall(peer);
     }
     // A peer back as the same user is entitled to any key again, so none need exclude it.
@@ -725,6 +750,7 @@ export class CallKeys {
     for (const [peer, user] of joined) {
       this.members.set(peer, user);
       this.seats.set(peer, {});
+      this.waiting.set(peer, Date.now());
       // Ask for the peer's key, and say where ours can go.
       this.signal(peer, this.hello());
       const early = this.early.get(peer);
@@ -781,10 +807,14 @@ export class CallKeys {
     }
     if (w.t === 'ack') return this.onAck(peer, w);
     const seat = this.seats.get(peer);
-    const k = await this.crypto.open(user, w.sealed);
+    const k = await this.crypto.open(user, w.sealed).catch((e: unknown) => {
+      if (this.seats.get(peer) === seat) this.badKey.set(peer, e instanceof Error && e.message === OLD_CALL_CLIENT ? 'old' : 'refused');
+      throw e;
+    });
     if (k.call_id !== this.callId || k.room_id !== this.roomId || !Number.isInteger(k.generation) || unb64(k.key).byteLength !== 32) return;
     // Opened for the seat it came to: a peer that left and is back meanwhile sends its key again.
     if (this.closed || this.members.get(peer) !== user || this.seats.get(peer) !== seat) return;
+    this.badKey.delete(peer);
     this.answered?.(peer);
     const newest = this.latest.get(peer);
     // The same key again (a resend, or an answer to an ask or a hello) adds to the names it has
@@ -807,6 +837,33 @@ export class CallKeys {
     this.named.set(peer, new Set(k.gone));
     await this.check(peer);
   }
+
+  /**
+   * The members whose key, or ours to them, is known not to work now, as far as this class can
+   * tell: whether frames open is the stall watch's to say (`closed`, by peer).
+   */
+  trouble(closed: (peer: string) => boolean): KeyTrouble[] {
+    const late = Date.now() - this.limits.keyGrace;
+    const found: KeyTrouble[] = [];
+    for (const peer of this.closed ? [] : this.members.keys()) {
+      const since = this.waiting.get(peer);
+      const t: KeyTrouble = { peer };
+      // With a key installed, a later one that does not open matters only once frames do not either.
+      if (since !== undefined) t.from = this.badKey.get(peer) ?? (since <= late ? 'missing' : undefined);
+      else if (closed(peer)) t.from = this.badKey.get(peer) ?? 'closed';
+      t.to = this.undelivered.get(peer) ?? (!this.devices.has(peer) && since !== undefined && since <= late ? 'unconfirmed' : undefined);
+      if (t.from || t.to) found.push(t);
+    }
+    return found;
+  }
+
+  /** The generation our frames are encrypted with, 0 while there is none. */
+  get sendingGeneration(): number {
+    return this.rot?.switched ? this.rot.generation : 0;
+  }
+
+  /** Hears when a key from peer that was not installed before is (the stall watch, for the screen). */
+  installed: ((peer: string) => void) | undefined;
 
   /** Stall recovery hears here when a key from peer opened, accepted or refused (§5.7). */
   answered: ((peer: string) => void) | undefined;
@@ -1068,6 +1125,8 @@ export class CallKeys {
     this.latest.delete(peer);
     this.named.delete(peer);
     this.taken.delete(peer);
+    this.waiting.delete(peer);
+    this.badKey.delete(peer);
     this.stopInstall(peer);
     this.budget.delete(peer);
     this.credit.delete(peer);
@@ -1129,6 +1188,7 @@ export class CallKeys {
       if (e instanceof InstallTimeout) return this.fatal(e);
       // Once more if the key came again meanwhile; a later failure waits for the next copy.
       if (install.again && this.latest.get(peer) === k) return this.check(peer);
+      this.badKey.set(peer, 'refused');
       throw e;
     } finally {
       deadline.stop();
@@ -1137,6 +1197,9 @@ export class CallKeys {
     this.installing.delete(peer);
     if (this.latest.get(peer) !== k) return;
     this.taken.set(peer, k.generation);
+    this.waiting.delete(peer);
+    this.badKey.delete(peer);
+    this.installed?.(peer);
     this.ack(peer, k.generation);
   }
 
@@ -1155,7 +1218,15 @@ export class CallKeys {
     rot.acks.clear();
   }
 
+  /** For trouble(): a copy of this key that went out before may have arrived, and an ack says it did. */
+  private notSealed(peer: string, to: DeviceRecord, rot: Rotation): void {
+    if (this.wentOut.get(peer) !== rot) this.undelivered.set(peer, 'unsent');
+    else if (to.rot2 && rot.acks.get(peer)?.state !== 'ACKED') this.undelivered.set(peer, 'unconfirmed');
+  }
+
   private dropAck(peer: string): void {
+    this.undelivered.delete(peer);
+    this.wentOut.delete(peer);
     const a = this.rot?.acks.get(peer);
     if (!a) return;
     clearTimeout(a.timer);
@@ -1249,6 +1320,7 @@ export class CallKeys {
       }
       if (current()) {
         this.failAck(peer, rot);
+        this.notSealed(peer, to, rot);
         this.event({ kind: 'call_key_seal_failed', peer, generation: rot.generation });
       }
       this.onError(e);
@@ -1259,12 +1331,19 @@ export class CallKeys {
     if (!sealed) {
       // Not on its user's signed list: no key, no error, recorded (§5.2 test 3).
       this.failAck(peer, rot);
+      this.notSealed(peer, to, rot);
       this.event({ kind: 'call_key_no_device', peer, generation: rot.generation });
       return;
     }
     const send = () => {
       if (!current()) return;
       this.signal(peer, { v: 1, t: 'key', sealed: sealed! });
+      this.wentOut.set(peer, rot);
+      // It went out after all: a rot2 device will say that it has it, an old one never does.
+      if (this.undelivered.has(peer)) {
+        if (to.rot2) this.undelivered.set(peer, 'unconfirmed');
+        else this.undelivered.delete(peer);
+      }
       this.sent(peer, to, rot);
     };
     if (rot.open) rot.ready.push(send);
@@ -1294,6 +1373,7 @@ export class CallKeys {
       if (rot !== this.rot || this.closed || a.state !== 'SENT' || this.devices.get(peer) !== to) return;
       if (a.sends >= this.limits.sends) {
         a.state = 'UNACKED';
+        this.undelivered.set(peer, 'unconfirmed');
         this.event({ kind: 'call_key_unacked', peer, generation: rot.generation });
         this.maybeSecondKeyframe(rot);
         return;
@@ -1314,6 +1394,8 @@ export class CallKeys {
     if (rot !== this.rot || this.closed || a.state !== 'SENT' || this.devices.get(peer) !== to) return;
     if (!sealed) {
       a.state = 'FAILED';
+      // An earlier copy went out, so the peer may have it.
+      this.undelivered.set(peer, 'unconfirmed');
       this.event({ kind: 'call_key_seal_failed', peer, generation: rot.generation });
       this.maybeSecondKeyframe(rot);
       return;
@@ -1340,6 +1422,7 @@ export class CallKeys {
     }
     const a = rot?.acks.get(peer);
     if (!rot || !to?.rot2 || !a || w.generation !== rot.generation || w.device_id !== to.device_id || a.device_id !== to.device_id) return;
+    this.undelivered.delete(peer);
     if (a.state === 'UNACKED') {
       a.state = 'ACKED';
       this.event({ kind: 'call_key_acked_late', peer, generation: rot.generation });

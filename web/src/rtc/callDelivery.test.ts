@@ -737,3 +737,108 @@ describe('§1.9 requests from a member are bounded', () => {
     expect(counts(net, a, attempts, g).seals).toBe(LIMITS.askMax);
   });
 });
+
+describe('trouble(): what the call screen hears about keys that do not work', () => {
+  const none = () => false;
+  const of = (net: Net, p: string, closed: (peer: string) => boolean = none) => net.parts.get(p)!.keys.trouble(closed);
+
+  it('is empty in a working call, through a join and a departure', async () => {
+    const net = await call(['a', 'b']);
+    net.add('c', 'u_c', 'DEV_C_000');
+    void net.parts.get('c')!.keys.start();
+    for (const roster of [['a', 'b', 'c'], ['a', 'b']]) {
+      void net.roster(roster);
+      for (let i = 0; i < 20; i++) {
+        await at(500);
+        for (const p of roster) expect(of(net, p)).toEqual([]);
+      }
+    }
+  });
+
+  it('a device its peer does not accept: each side says only what it knows, until the keys work', async () => {
+    const net = new Net();
+    for (const p of ['a', 'b']) net.add(p, `u_${p}`, `DEV_${p.toUpperCase()}_000`);
+    for (const p of ['a', 'b']) void net.parts.get(p)!.keys.start();
+    // b does not find a's device on its user's list; a accepts b's. The kit has one list for all.
+    const b = net.parts.get('b')!;
+    let listed = false;
+    b.sealWith = async (_to, _k, real) => (listed ? real() : undefined);
+    const crypto = (b.keys as unknown as { crypto: { open: (u: string, s: string) => Promise<unknown> } }).crypto;
+    const open = crypto.open;
+    crypto.open = (u, s) => (listed ? open(u, s) : Promise.reject(new Error('Call key from an unverified device')));
+    await flush();
+    void net.roster(['a', 'b']);
+    await at(500);
+    expect(of(net, 'b')).toEqual([{ peer: 'a', from: 'refused', to: 'unsent' }]);
+    await at(10_000);
+    expect(of(net, 'b')).toEqual([{ peer: 'a', from: 'refused', to: 'unsent' }]);
+    // a has no key and no confirmation, and does not know why.
+    expect(of(net, 'a')).toEqual([{ peer: 'b', from: 'missing', to: 'unconfirmed' }]);
+    listed = true;
+    for (const p of ['a', 'b']) net.parts.get(p)!.keys.recover(p === 'a' ? 'b' : 'a');
+    await at(1000);
+    expect(of(net, 'a')).toEqual([]);
+    expect(of(net, 'b')).toEqual([]);
+  });
+
+  it('a late acknowledgement ends "unconfirmed", a rotation alone does not, and a peer that left is forgotten', async () => {
+    const net = await call(['a', 'b', 'c']);
+    net.rule = (m) => (m.data.t === 'ack' && m.from === 'b' ? 'drop' : 'pass');
+    net.add('d', 'u_d', 'DEV_D_000');
+    void net.parts.get('d')!.keys.start();
+    void net.roster(['a', 'b', 'c', 'd']);
+    await at(8000);
+    expect(of(net, 'a')).toEqual([{ peer: 'b', to: 'unconfirmed' }]);
+    void net.roster(['a', 'b', 'c']);
+    await at(300);
+    expect(of(net, 'a')).toEqual([{ peer: 'b', to: 'unconfirmed' }]);
+    net.rule = () => 'pass';
+    await at(8000);
+    expect(of(net, 'a')).toEqual([]);
+    net.rule = (m) => (m.data.t === 'ack' && m.from === 'b' ? 'drop' : 'pass');
+    void net.roster(['a', 'b']);
+    await at(8000);
+    expect(of(net, 'a')).toEqual([{ peer: 'b', to: 'unconfirmed' }]);
+    void net.roster(['a']);
+    await at(100);
+    expect(of(net, 'a')).toEqual([]);
+  });
+
+  it('a later key that does not open counts only once frames do not open either, and a new key ends it', async () => {
+    const net = await call(['a', 'b']);
+    const a = net.parts.get('a')!;
+    await a.keys.onSignal('b', { v: 1, t: 'key', sealed: 'not a key' }).catch(() => undefined);
+    expect(of(net, 'a')).toEqual([]);
+    expect(of(net, 'a', () => true)).toEqual([{ peer: 'b', from: 'refused' }]);
+    a.keys.recover('b');
+    await at(100);
+    expect(of(net, 'a', () => true)).toEqual([{ peer: 'b', from: 'closed' }]);
+  });
+
+  it('a key that no sink takes is "refused", not "missing"', async () => {
+    const net = new Net();
+    for (const p of ['a', 'b']) net.add(p, `u_${p}`, `DEV_${p.toUpperCase()}_000`);
+    const a = net.parts.get('a')!;
+    const real = a.sink.setPeerKey.bind(a.sink);
+    a.sink.setPeerKey = () => Promise.reject(new Error('worker says no'));
+    for (const p of ['a', 'b']) void net.parts.get(p)!.keys.start();
+    await flush();
+    void net.roster(['a', 'b']);
+    await at(500);
+    expect(of(net, 'a')).toEqual([{ peer: 'b', from: 'refused' }]);
+    a.sink.setPeerKey = real;
+    await at(8000);
+    expect(of(net, 'a')).toEqual([]);
+  });
+
+  it('says nothing about whether an old client has our key: it never confirms one', async () => {
+    const net = new Net();
+    net.add('a', 'u_a', 'DEV_A_000');
+    net.add('b', 'u_b', 'DEV_B_000', undefined, true);
+    for (const p of ['a', 'b']) void net.parts.get(p)!.keys.start();
+    await flush();
+    void net.roster(['a', 'b']);
+    await at(10_000);
+    expect(of(net, 'a')).toEqual([]);
+  });
+});

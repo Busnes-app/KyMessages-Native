@@ -116,6 +116,34 @@ describe('StallWatch (§5.7)', () => {
   });
 });
 
+describe('closed(): frames that do not open, for the call screen', () => {
+  it('starts with the stall, outlasts a mute, and ends when something decodes', () => {
+    const f = feed();
+    f.sender('p', { decoding: false, failing: true });
+    f.run(1500);
+    expect(f.watch.closed('p')).toBe(false);
+    f.run(1500);
+    expect(f.watch.closed('p')).toBe(true);
+    // Muted: no packets, so no stall, but nothing shows that its frames open now.
+    f.sender('p', { gone: true });
+    f.run(10_000, true);
+    expect(f.watch.closed('p')).toBe(true);
+    f.sender('p', { gone: false, failing: false, decoding: true });
+    f.run(4000, true);
+    expect(f.watch.closed('p')).toBe(false);
+  });
+
+  it('ends with a new key, and is not set by a decoder problem', () => {
+    const f = feed();
+    f.sender('p', { decoding: false, failing: true });
+    f.sender('q', { decoding: false });
+    f.run(3000);
+    expect([f.watch.closed('p'), f.watch.closed('q'), f.watch.closed('unknown')]).toEqual([true, false, false]);
+    f.watch.installed('p');
+    expect(f.watch.closed('p')).toBe(false);
+  });
+});
+
 describe('recovery end to end (§5.3 test 3)', () => {
   // b's inbound counters come from whether a's frames open at b; the watch drives b.keys.recover.
   async function recoveryTime(drop: (m: { from: string; to: string; data: Record<string, unknown> }, net: Net) => boolean, delay = 0, oldReceiver = false) {

@@ -102,6 +102,48 @@ describe('CallStage', () => {
     expect(labels).toEqual(['End-to-end encrypted', 'Guests: in transit only', 'Relay: in transit only', 'Encrypted in transit']);
   });
 
+  it('does not claim end-to-end encryption while call keys do not work, says what is known, and goes back', () => {
+    const local = { id: 'me', displayName: 'Me', isLocal: true, isGuest: false, audio: true, video: false, screenShare: false, stream: null, screenStream: null };
+    const tiles = [local, { ...local, id: 'p1', displayName: 'Bob', isLocal: false }, { ...local, id: 'p2', displayName: 'Carol', isLocal: false }];
+    const stage = (more: Partial<typeof baseSnapshot>) => (
+      <CallStage snapshot={{ ...baseSnapshot, encryption: 'e2ee', tiles, ...more }} sfuAvailable={false} externalAudio
+        onToggleAudio={vi.fn()} onToggleVideo={vi.fn()} onToggleScreenShare={vi.fn()} onToggleProtectIp={vi.fn()} onLeave={vi.fn()} />
+    );
+    const { container, rerender } = render(stage({}));
+    const label = () => container.querySelector('.ky-call-encryption')?.textContent;
+    const notices = () => [...container.querySelectorAll('.ky-call-keys')].map((e) => e.textContent);
+    expect([label(), notices()]).toEqual(['End-to-end encrypted', []]);
+    const says = (keyTrouble: NonNullable<(typeof baseSnapshot)['keyTrouble']>) => {
+      rerender(stage({ keyTrouble }));
+      expect(label()).toBe('Encryption not ready');
+      return notices();
+    };
+    expect(says([{ peer: 'p1', from: 'refused', to: 'unsent' }])).toEqual([
+      'You cannot hear or see Bob: this device could not accept their encryption key.',
+      'Bob cannot hear or see you: your encryption key could not be sent to them.',
+    ]);
+    expect(says([{ peer: 'p1', from: 'missing', to: 'unconfirmed' }, { peer: 'p2', to: 'unconfirmed' }])).toEqual([
+      'You cannot hear or see Bob: no working encryption key has arrived from them yet.',
+      'Bob, Carol may not hear or see you: their device has not confirmed your encryption key.',
+    ]);
+    expect(says([{ peer: 'p2', from: 'closed' }])).toEqual(['Audio or video from Carol cannot be decrypted on this device.']);
+    // One sentence says both directions for an app that is too old.
+    expect(says([{ peer: 'p1', from: 'old', to: 'unconfirmed' }])).toEqual([
+      'You and Bob cannot hear or see each other: they have an older version of the app and need to update or reload it.',
+    ]);
+    // Still protected: a connection not on the roster cannot read anything.
+    rerender(stage({ relayKeyTrouble: true, unrostered: ['x'] }));
+    expect(label()).toBe('Encryption not ready');
+    expect(notices()).toHaveLength(1);
+    expect(container.querySelector('.ky-call-unrostered')?.textContent).toMatch(/cannot decrypt/);
+    // What goes in transit only still says so.
+    rerender(stage({ encryption: 'guests', keyTrouble: [{ peer: 'p1', from: 'missing' }] }));
+    expect(label()).toBe('Guests: in transit only');
+    expect(container.querySelector('.ky-call-encryption')?.getAttribute('title')).not.toMatch(/Members are end-to-end encrypted/);
+    rerender(stage({}));
+    expect([label(), notices()]).toEqual(['End-to-end encrypted', []]);
+  });
+
   it('flags relay participants that are not on the call roster (rotation v2 Q4)', () => {
     const { container, rerender } = render(
       <CallStage snapshot={{ ...baseSnapshot, encryption: 'e2ee' }} sfuAvailable={false} externalAudio

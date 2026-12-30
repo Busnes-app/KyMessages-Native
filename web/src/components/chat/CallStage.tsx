@@ -17,6 +17,7 @@ import {
   Wifi,
 } from 'lucide-react';
 import { ADDRESS_NOTE, type CallEncryption, type CallParticipantTile, type HybridCallSnapshot } from '../../rtc/hybridCall';
+import type { KeyTrouble } from '../../rtc/callE2EE';
 
 /** What the call screen says about media protection (spec §7, §11): [label, detail]. */
 const CALL_ENCRYPTION: Record<CallEncryption, [string, string]> = {
@@ -25,6 +26,22 @@ const CALL_ENCRYPTION: Record<CallEncryption, [string, string]> = {
   relay: ['Relay: in transit only', 'With a guest in the call, the relay carries it encrypted in transit only, so the relay server could read it.'],
   transit: ['Encrypted in transit', 'Audio and video are encrypted in transit only, so the server could read them.'],
 };
+
+/** The same while call keys do not work for somebody: protected as before, but not heard or seen. */
+const KEYS_NOT_READY: Partial<Record<CallEncryption, [string, string]>> = {
+  e2ee: ['Encryption not ready', 'The encryption keys do not work for everyone in this call yet. Audio and video still leave this device only encrypted.'],
+  guests: ['Guests: in transit only', 'The encryption keys between members do not work for everyone yet. Guests\' audio and video are encrypted in transit only, so the server could read them.'],
+};
+
+/** What this device knows about keys that do not work, and no more: [which, text for the names]. */
+const KEY_TROUBLE: [(t: KeyTrouble) => boolean, (names: string) => string][] = [
+  [(t) => t.from === 'old', (n) => `You and ${n} cannot hear or see each other: they have an older version of the app and need to update or reload it.`],
+  [(t) => t.from === 'refused', (n) => `You cannot hear or see ${n}: this device could not accept their encryption key.`],
+  [(t) => t.from === 'missing', (n) => `You cannot hear or see ${n}: no working encryption key has arrived from them yet.`],
+  [(t) => t.from === 'closed', (n) => `Audio or video from ${n} cannot be decrypted on this device.`],
+  [(t) => t.to === 'unsent' && t.from !== 'old', (n) => `${n} cannot hear or see you: your encryption key could not be sent to them.`],
+  [(t) => t.to === 'unconfirmed' && t.from !== 'old', (n) => `${n} may not hear or see you: their device has not confirmed your encryption key.`],
+];
 
 const RemoteAudioTrack: React.FC<{ stream: MediaStream | null }> = ({ stream }) => {
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -205,6 +222,13 @@ export const CallStage: React.FC<CallStageProps> = ({
   const fallbackStartRef = useRef<number>(Date.now());
   const startedAt = snapshot.startedAt ?? fallbackStartRef.current;
   const unlinked = snapshot.tiles.filter((t) => t.link === 'failed').map((t) => t.displayName).join(', ');
+  const keyTrouble = snapshot.keyTrouble ?? [];
+  const keyNotices = KEY_TROUBLE.flatMap(([which, text]) => {
+    const names = keyTrouble.filter(which).map((t) => snapshot.tiles.find((p) => p.id === t.peer)?.displayName ?? 'someone');
+    return names.length > 0 ? [text(names.join(', '))] : [];
+  });
+  if (snapshot.relayKeyTrouble) keyNotices.push('The relay connection could not use the encryption keys of this call: you may not hear or see others, and they may not hear or see you.');
+  const [encryptionLabel, encryptionDetail] = (keyNotices.length > 0 && KEYS_NOT_READY[snapshot.encryption]) || CALL_ENCRYPTION[snapshot.encryption];
   const [elapsedSec, setElapsedSec] = useState(() => Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
 
   useEffect(() => {
@@ -280,9 +304,9 @@ export const CallStage: React.FC<CallStageProps> = ({
             {isP2P ? <Wifi size={12} aria-hidden="true" /> : <Radio size={12} aria-hidden="true" />}
             <span>{isP2P ? 'Direct' : 'Relayed · IP hidden'}</span>
           </span>
-          <span className="ky-call-encryption" role="note" title={CALL_ENCRYPTION[snapshot.encryption][1]}>
+          <span className="ky-call-encryption" role="note" title={encryptionDetail}>
             {snapshot.encryption === 'e2ee' ? <Lock size={12} aria-hidden="true" /> : <LockOpen size={12} aria-hidden="true" />}
-            <span>{CALL_ENCRYPTION[snapshot.encryption][0]}</span>
+            <span>{encryptionLabel}</span>
           </span>
           <span className="ky-call-timer" title="Time in call">
             <span className="sr-only">Time in call </span>
@@ -312,6 +336,9 @@ export const CallStage: React.FC<CallStageProps> = ({
               {`You are not connected with ${unlinked}: the direct link between you does not work.`}
             </span>
           )}
+          {keyNotices.map((text) => (
+            <span key={text} className="ky-call-notice ky-call-keys" role="status">{text}</span>
+          ))}
           {snapshot.unrostered && snapshot.unrostered.length > 0 && (
             <span className="ky-call-notice ky-call-unrostered" role="alert" title={snapshot.unrostered.join(', ')}>
               {(snapshot.unrostered.length === 1
