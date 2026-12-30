@@ -219,7 +219,10 @@ async function call(browserType, browserName, dropKeys, join = 'video', paint = 
       }, { times: 1 });
     }
     await b.page.getByRole('button', { name: join === 'video' ? /^Join video call/ : /^Join audio call/ }).click();
-    await expect(b.page.locator('.ky-call-encryption')).toHaveText('End-to-end encrypted', { timeout: 15_000 });
+    // Withheld keys end the claim on both sides.
+    for (const p of dropKeys ? [a.page, b.page] : [b.page]) {
+      await expect(p.locator('.ky-call-encryption')).toHaveText(dropKeys ? 'Encryption not ready' : 'End-to-end encrypted', { timeout: 15_000 });
+    }
     return { a, b, roomId: (await created.json()).room.id, csrf };
   } catch (e) {
     await a.browser.close();
@@ -430,6 +433,10 @@ test.describe('end-to-end encrypted calls', () => {
       expect(await remoteVideoDecodes(a.page)).toBe(false);
       expect(await remoteVideoDecodes(b.page)).toBe(false);
       expect(await screenDecodes(b.page)).toBe(false);
+      for (const p of [a.page, b.page]) {
+        await expect(p.locator('.ky-call-encryption')).toHaveText('Encryption not ready');
+        await expect(p.locator('.ky-call-keys').first()).toBeVisible();
+      }
     } finally {
       await a.browser.close();
       await b.browser.close();
