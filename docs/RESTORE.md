@@ -253,13 +253,15 @@ kymessages adopt-attachments -replicas-stopped -confirm -hide-without-row <numbe
 
 - **The report** changes nothing. "Files the database does not know" is the number that the second
   command needs; it refuses any other. If it is 0, you are done.
-- **Hide them only when no other restore, to a later time, is planned:** that database may know them. If
-  you wait, note it down: the step needs every replica stopped again.
+- **Never confirm while a restore to a later time is still possible:** that database may know these files.
+  Confirm only when it is decided that this restored database stays. If you wait, note it down: the step
+  needs every replica stopped again.
 - **"Files there but hidden"** are files that were deleted after the backup. Their messages are back, and
   their downloads fail. The command ends with an error because of them, also after it hid the others
   ("Recorded." shows that it did). They stay deleted.
-- **Nothing is removed at once.** The command writes a delete marker, and the bucket's lifecycle rule
-  removes the content 32 days later.
+- **Hiding cannot be undone after 32 days.** The command writes a delete marker, and the bucket's
+  lifecycle rule removes the content 32 days later. After that no database and no backup of one brings the
+  files back.
 
 ### Files in another bucket
 

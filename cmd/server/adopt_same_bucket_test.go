@@ -82,6 +82,15 @@ func TestAdoptAttachmentsAfterARestoreWithTheSameBucket(t *testing.T) {
 	if !visible("file_sent_since") {
 		t.Fatal("a file was hidden without -hide-without-row")
 	}
+	for _, wrong := range []int{0, 2} {
+		var out bytes.Buffer
+		if err := adoptAttachments(ctx, st, files, at, &out, false, true, wrong); err == nil || !strings.HasPrefix(err.Error(), "nothing changed: ") {
+			t.Fatalf("-hide-without-row %d was not refused: %v", wrong, err)
+		}
+		if !visible("file_sent_since") || !visible("file_known") {
+			t.Fatalf("-hide-without-row %d hid a file", wrong)
+		}
+	}
 	run(true, 1, "1")
 	if visible("file_sent_since") {
 		t.Fatal("the file without a row is still visible")

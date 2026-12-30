@@ -77,6 +77,35 @@ func TestS3StoreHostedPolicyIntegration(t *testing.T) {
 		}
 		return data, currentMarker
 	}
+	// The step after a restore (adopt-attachments) lists and hides with the same rights.
+	listed := func() map[string]FileVersion {
+		t.Helper()
+		var files map[string]FileVersion
+		if _, err := hosted.EachOrg(ctx, func(o OrgFiles) error {
+			if o.TenantID == org { // the bucket may hold other tests' orgs
+				files = o.Files
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("listing under the hosted policy: %v", err)
+		}
+		return files
+	}
+	if _, err := hosted.Put(context.Background(), org, "att_hosted_left", bytes.NewReader([]byte("member file")), 1<<20, PutOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if files := listed(); len(files) != 3 || files["att_hosted_left"].VersionID == "" {
+		t.Fatalf("listed files: %+v", files)
+	}
+	if err := hosted.Hide(ctx, org, "att_hosted_left"); err != nil {
+		t.Fatalf("hide under the hosted policy: %v", err)
+	}
+	if files := listed(); len(files) != 3 || files["att_hosted_left"].VersionID != "" || files["att_hosted_one"].VersionID == "" || files["att_hosted_two"].VersionID == "" {
+		t.Fatalf("listed files after a hide: %+v", files)
+	}
+	if data, hidden := dataVersions("att_hosted_left"); data != 1 || !hidden {
+		t.Fatalf("not hidden: %d data versions, hidden=%v", data, hidden)
+	}
 	// The policy holds: the app key cannot delete a version, so delete-mode erasure fails.
 	if err := app.DeleteAllVersions(ctx, path("att_hosted_one")); err == nil {
 		t.Fatal("the app key deleted a version: the fixture lacks the hosted deny")
