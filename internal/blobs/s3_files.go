@@ -16,6 +16,8 @@ type OrgFiles struct {
 	// finds them there.
 	Cell  string
 	Known bool
+	// NoCell: the database records no cell for the org, so it does not know the org.
+	NoCell bool
 	// Files is by key: the current version and its size without the seal, or an empty version when
 	// only hidden versions are left.
 	Files map[string]FileVersion
@@ -46,7 +48,7 @@ func (o *S3Store) EachOrg(ctx context.Context, each func(OrgFiles) error) (other
 		if err != nil && !errors.Is(err, ErrUnknownCell) {
 			return err
 		}
-		org.Known = err == nil && cell == org.Cell
+		org.Known, org.NoCell = err == nil && cell == org.Cell, err != nil
 		return each(org)
 	}
 	cursor := s3.VersionCursor{}

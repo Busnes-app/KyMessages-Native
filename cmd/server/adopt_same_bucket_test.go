@@ -99,4 +99,87 @@ func TestAdoptAttachmentsAfterARestoreWithTheSameBucket(t *testing.T) {
 		t.Fatal("a file that the database knows was hidden")
 	}
 	run(false, -1, "0")
+
+	// Everything the database knows was deleted since: a file it does not know has to show the seal key.
+	must(files.Hide(ctx, org, "file_known"))
+	put("file_sent_later")
+	if err := adoptAttachments(ctx, st, files, at, &bytes.Buffer{}, false, true, 1); err == nil || !strings.Contains(err.Error(), "2 ") || visible("file_sent_later") {
+		t.Fatalf("with no known file left: %v, visible: %v", err, visible("file_sent_later"))
+	}
+}
+
+// A backup from before anybody sent a file: no known file shows that the bucket is the right one, so a
+// file without a row has to open. An organization that is newer than the backup is counted apart, and
+// its files are hidden once the directory has brought it back.
+func TestAdoptAttachmentsAfterARestoreFromBeforeTheFirstFile(t *testing.T) {
+	ctx := context.Background()
+	const org, newer, cell = "0a000000-0000-4000-8000-000000000001", "0b000000-0000-4000-8000-000000000001", "us-east-2"
+	st, err := store.Open(ctx, testdb.Config(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	know := func(org string) {
+		t.Helper()
+		_, err := st.Chat().EnsureTenant(ctx, org)
+		must(err)
+		must(st.Chat().ApplyTenantDirectory(ctx, store.TenantDirectoryEntry{TenantID: org, Revision: 1, Status: store.TenantStatusActive, Enabled: true, Valid: true, HomeRegion: cell}))
+	}
+	know(org)
+	bucket := &versionBucket{name: "same", keys: map[string][]bucketVersion{}}
+	server := httptest.NewTLSServer(bucket)
+	defer server.Close()
+	open := func(st store.Store, key byte) (*blobs.S3Store, *config.ObjectStoreConfig) {
+		t.Helper()
+		at := &config.ObjectStoreConfig{
+			S3:      s3.Config{Endpoint: server.URL, Bucket: "bucket", AccessKey: "a", SecretKey: "s", HTTP: server.Client()},
+			SealKey: bytes.Repeat([]byte{key}, 32), Prefix: "kymessages", LifecycleErasure: true}
+		files, err := api.OpenObjectStore(&config.Config{Attachments: config.AttachmentsConfig{MaxUploadBytes: 1 << 20, ObjectStore: at}}, st, t.TempDir())
+		must(err)
+		return files, at
+	}
+	files, at := open(st, 1)
+	// The replaced database knew both organizations.
+	object := func(org string) string {
+		return "kymessages/cells/" + cell + "/orgs/" + org + "/att/file_of_" + org[:2]
+	}
+	_, err = files.Put(ctx, org, "file_of_0a", strings.NewReader("content"), 1<<20, blobs.PutOptions{Opaque: true})
+	must(err)
+	bucket.add(object(newer), bytes.Repeat([]byte{1}, blobs.SealedOverhead+5))
+
+	hidden := func(org string) bool {
+		v := bucket.keys[object(org)]
+		return v[len(v)-1].body == nil
+	}
+	run := func(files *blobs.S3Store, confirm bool, hide int) (string, error) {
+		var out bytes.Buffer
+		err := adoptAttachments(ctx, st, files, at, &out, false, confirm, hide)
+		return strings.Join(strings.Fields(out.String()), " "), err
+	}
+	want := func(got string, err error, without, others string) {
+		t.Helper()
+		if text := "Files the database does not know: " + without + " Files of organizations it does not know: " + others + " Objects that are no attachment's: 0"; err != nil || !strings.Contains(got, text) {
+			t.Fatalf("want %q in %s; error %v", text, got, err)
+		}
+	}
+	got, err := run(files, false, -1)
+	want(got, err, "1", "1")
+	otherKey, _ := open(st, 2)
+	if _, err := run(otherKey, true, 1); err == nil || !strings.Contains(err.Error(), "nothing changed") || hidden(org) {
+		t.Fatalf("another seal key: %v, hidden: %v", err, hidden(org))
+	}
+	got, err = run(files, true, 1)
+	want(got, err, "1", "1")
+	if !hidden(org) || hidden(newer) {
+		t.Fatal("want the file without a row hidden, and the one of an unknown organization untouched")
+	}
+	know(newer)
+	got, err = run(files, false, -1)
+	want(got, err, "1", "0")
 }

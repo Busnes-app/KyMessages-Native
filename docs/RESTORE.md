@@ -258,7 +258,16 @@ kymessages adopt-attachments -replicas-stopped -confirm -hide-without-row <numbe
   needs every replica stopped again.
 - **"Files there but hidden"** are files that were deleted after the backup. Their messages are back, and
   their downloads fail. The command ends with an error because of them, also after it hid the others
-  ("Recorded." shows that it did). They stay deleted.
+  ("Recorded." shows that it did). **Decide before the first replica starts:** as a rule they stay deleted,
+  because somebody deleted them. If the restore is there to undo a deletion, bring back every file you need
+  first: its content is in the bucket under the delete marker, for 32 days from the deletion. The app's key
+  can't do that; the bucket's administrator removes the marker, and the next run counts the file as found.
+  After the 32 days it is lost.
+- **"Files of organizations it does not know"** belong to organizations that are newer than the backup. The
+  directory brings those back when the first replica starts, without their old messages. If the number is
+  not 0, start the replicas (step 7), wait until they are ready, stop every one of them, and run this step
+  once more: the files now count as files the database does not know. Note it down, because nothing
+  reminds you. What still counts here after that belongs to an organization that KyIdentity does not list.
 - **Hiding cannot be undone after 32 days.** The command writes a delete marker, and the bucket's
   lifecycle rule removes the content 32 days later. After that no database and no backup of one brings the
   files back.
@@ -299,9 +308,11 @@ another bucket, in this order:
 4. **Files the database does not know** are only counted. They were sent after the backup, or belong to
    people who were erased or to data that was removed for good, and came along with the copy. Hiding
    them is the normal end: add `-hide-without-row <number>` to `-confirm`, with the number the command
-   showed. Wait with it only while another restore, to a later time, is still planned: that database
-   may know them. It hides exactly the files it counted and never deletes a version, and it refuses
-   when it found no file that the database does know.
+   showed. Never do it while a restore to a later time is still possible: that database may know them.
+   It hides exactly the files it counted and never deletes a version. If it found no file that the
+   database does know, it first opens one of the others, to show that bucket and key are right. For files
+   of organizations the database does not know, see
+   [The same bucket](#files-after-a-restore-with-the-same-bucket).
 5. **Before you give up the old bucket,** run it once with `-verify`: it reads every file and compares
    its checksum. That takes as long as downloading everything.
 6. **Then the first replica.** An organization's files must not change while the step runs.
