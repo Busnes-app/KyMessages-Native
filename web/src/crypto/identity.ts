@@ -250,8 +250,14 @@ const pinsMark = (l: { tenant_id: string; fingerprint: string; version: number }
 /** The device keys the signature was sent again for (signAgain), until the server shows one. */
 const RESIGNED = 'identity:resigned';
 const RESTORE = 'backup:restore';
-/** The identity whose key backup this browser reads, or has read, to its end (`wholeMark`). */
+/** Whether this browser has read one identity's key backup to its end. */
 const WHOLE = 'backup:whole';
+/** next: where the read is, until it reaches the end. RESTORE says so too, but a tab with an earlier
+ * version deletes that at its own limit of 2,000 keys; it does not know this record. */
+interface WholeRecord {
+  id: string;
+  next?: RestoreCursor;
+}
 const wholeMark = (l: { tenant_id: string; fingerprint: string; version: number }) => `${l.tenant_id}:${l.fingerprint}:${l.version}`;
 interface EnrollingRecord {
   tenant_id: string;
@@ -1559,7 +1565,7 @@ export class Identity {
             // The IDs whose removal this verification answers are done with; the list decides on the others.
             const { removed } = (await this.ctx.store.get<ListMark>(listKey(tenantId, this.ctx.userId, fingerprint, now.version))) ?? {};
             const former = made ? [] : ((await this.ctx.store.get<string[]>(FORMER)) ?? []).filter((d) => !removed?.includes(d));
-            await this.ctx.store.write([[IDENTITY, next], [RESTORE, backupStart(next.version)], [WHOLE, wholeMark(next)], [RESTORED, { restore: restored ?? 0, at: 0 }], [ENROLLING, enrolling], ...queue,
+            await this.ctx.store.write([[IDENTITY, next], [RESTORE, backupStart(next.version)], [WHOLE, { id: wholeMark(next), next: backupStart(next.version) } satisfies WholeRecord], [RESTORED, { restore: restored ?? 0, at: 0 }], [ENROLLING, enrolling], ...queue,
               ...(off ? [[TAKEN_OFF, { ...off, by: this.ctx.deviceId } satisfies TakenOffRecord] as [string, unknown]] : []),
               ...(former.length ? [[FORMER, former] as [string, unknown]] : [])],
             [SIGNED, ...(former.length ? [] : [FORMER]), ...(made ? [TAKEN_OFF] : []), ...refused.map(([k]) => k)]);
@@ -1907,16 +1913,20 @@ export class Identity {
     }
   }
 
-  /** Once per identity: earlier versions stopped reading a backup in at 2,000 keys and kept no
-   * note of it, so a browser without the mark reads it in again. The mark and the cursor are stored
-   * together, so a reload goes on where it was. A read that has not begun (afterRestore) starts at
-   * the first key anyway and keeps its time. */
+  /** Earlier versions stopped reading a backup in at 2,000 keys and kept no note of it, so a browser
+   * without the record reads it in once more. A read under way, or due later (afterRestore), goes on
+   * as it is: each began at the first key. One whose cursor is gone goes on where it was. */
   private async catchUp(l: LocalIdentity): Promise<void> {
     const { store } = this.ctx;
-    if ((await store.get(WHOLE)) === wholeMark(l)) return;
+    const id = wholeMark(l);
+    const whole = await store.get<WholeRecord>(WHOLE);
+    const known = whole?.id === id;
+    if (known && !whole.next) return;
     const cur = await store.get<RestoreCursor>(RESTORE);
-    const begins = cur?.version === l.version && cur.count === 0;
-    await store.write([[WHOLE, wholeMark(l)], ...(begins ? [] : [[RESTORE, backupStart(l.version)] as [string, unknown]])]);
+    const reading = cur?.version === l.version;
+    if (known && reading) return;
+    const next = reading ? cur : (known && whole.next) || backupStart(l.version);
+    await store.write([[WHOLE, { id, next } satisfies WholeRecord], [RESTORE, next]]);
   }
 
   /** Reads the rest of the key backup in, if a restore is pending; one restore at a time. */
@@ -1951,8 +1961,12 @@ export class Identity {
 
   private async restorePage(): Promise<{ count: number; done: boolean; wait?: number } | undefined> {
     const l = await this.local();
-    const cur = await this.ctx.store.get<RestoreCursor>(RESTORE);
-    if (!l || !cur) return undefined;
+    if (!l) return undefined;
+    const id = wholeMark(l);
+    const whole = await this.ctx.store.get<WholeRecord>(WHOLE);
+    const known = whole?.id === id;
+    const cur = (await this.ctx.store.get<RestoreCursor>(RESTORE)) ?? (known ? whole.next : undefined);
+    if (!cur) return undefined;
     if (cur.version !== l.version) {
       await this.ctx.store.write([], [RESTORE]);
       return { count: 0, done: true };
@@ -1969,8 +1983,14 @@ export class Identity {
       // What the backup turned out not to have goes into it.
       const rest = (await this.ctx.store.list<string>('bqr:')).filter(([, ik]) => !covered.includes(ik));
       writes.push(...rest.map(([, ik]): [string, unknown] => [backupQueueKey(ik), ik]));
+      writes.push([WHOLE, { id } satisfies WholeRecord]);
       gone.push(...rest.map(([k]) => k), RESTORE);
-    } else writes.push([RESTORE, { version: cur.version, after, count: seen } satisfies RestoreCursor]);
+    } else {
+      const next: RestoreCursor = { version: cur.version, after, count: seen };
+      writes.push([RESTORE, next]);
+      // A backup read whole before stays so while it is read again (afterRestore).
+      if (!known || whole.next) writes.push([WHOLE, { id, next } satisfies WholeRecord]);
+    }
     await this.ctx.store.write(writes, gone);
     if (restored.length > 0) this.ctx.onRestored?.(restored);
     return { count: restored.length, done };
