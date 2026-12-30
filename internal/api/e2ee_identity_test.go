@@ -501,6 +501,40 @@ func TestE2EEKeyBackupCaps(t *testing.T) {
 	}
 }
 
+// A hosted backup takes its last session at the cap and refuses the one after it.
+func TestE2EEHostedKeyBackupSessionCap(t *testing.T) {
+	t.Parallel()
+	srv, st, _ := newMultiTenantTestServer(t)
+	alice, tok := createOrgUser(t, st, "usr_e3cap", "e3cap", "user", orgA)
+	id := newIdentity(t, orgA, alice.ID)
+	if rec := doBearerJSON(t, srv, http.MethodPut, "/api/v1/keys/master", tok, id.put(t, 0), nil); rec.Code != http.StatusOK {
+		t.Fatal(rec.Body.String())
+	}
+	sender := b64.EncodeToString(bytes.Repeat([]byte{0xA}, 32))
+	held := make([]store.E2EEBackupSession, 20_000-1)
+	for i := range held {
+		held[i] = store.E2EEBackupSession{RoomID: "rm_1", SenderKey: sender, SessionID: fmt.Sprintf("held%d", i), Sealed: "x"}
+	}
+	res, err := st.E2EE().PutBackupSessions(t.Context(), orgA, alice.ID, 1, 0, held, len(held), 0, func(string) error { return nil })
+	if err != nil || res.Stored != len(held) {
+		t.Fatalf("seeding stored %d: %v", res.Stored, err)
+	}
+	sealed := b64.EncodeToString(make([]byte, e2eeid.MaxSealedSession))
+	row := func(session string) map[string]any {
+		return map[string]any{"room_id": "rm_1", "sender_key": sender, "session_id": session, "first_index": 0, "sealed": sealed}
+	}
+	rec := doBearerJSON(t, srv, http.MethodPut, "/api/v1/keys/backup", tok, id.backupWrite(t, 1, row("last"), row("over")), nil)
+	var got struct {
+		Stored  int
+		Full    bool
+		Refused []int
+	}
+	decodeBody(t, rec.Body.Bytes(), &got)
+	if rec.Code != http.StatusOK || got.Stored != 1 || !got.Full || len(got.Refused) != 1 || got.Refused[0] != 1 {
+		t.Fatalf("at the cap: %d %s; want the last session stored and the next refused", rec.Code, rec.Body.String())
+	}
+}
+
 func TestE2EEKeyBackupRoutes(t *testing.T) {
 	t.Parallel()
 	srv, st, _ := newMultiTenantTestServer(t)
