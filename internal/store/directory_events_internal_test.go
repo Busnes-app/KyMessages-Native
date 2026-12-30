@@ -18,13 +18,16 @@ func directoryEventRows(t *testing.T, s *SQLStore) (events, others int) {
 	return events, others
 }
 
+// timed is the revision n of a KyIdentity whose revisions are times in milliseconds.
+func timed(n int64) int64 { return timedRevisions + n }
+
 var lastRevision atomic.Int64
 
 // deliver sends one message with a newer revision each time, so that only its ID can refuse it.
 func deliver(s *SQLStore, id string) (bool, error) { return deliverTo(s, "kyidentity", id) }
 
 func deliverTo(s *SQLStore, provider, id string) (bool, error) {
-	return s.Users().FenceDirectorySubject(context.Background(), &User{SSOProvider: provider, SSOSubject: "kid-" + id}, "https://id.example", DirectoryEvent{ID: id, Revision: lastRevision.Add(1)})
+	return s.Users().FenceDirectorySubject(context.Background(), &User{SSOProvider: provider, SSOSubject: "kid-" + id}, "https://id.example", DirectoryEvent{ID: id, Revision: timed(lastRevision.Add(1))})
 }
 
 // addEvents stores n event IDs, <name>-00000 and so on.
@@ -129,15 +132,15 @@ func TestSweepKeepsDirectoryEventsUpToARestore(t *testing.T) {
 		}
 	}
 	begin(t, s, "a", "b")
-	send("a", "one", 1)
-	send("b", "one", 1)
+	send("a", "one", timed(1))
+	send("b", "one", timed(1))
 	sweep(1000) // by a server whose clock is ahead
 	send("a", "two", -1)
 	// More IDs than one batch: the last ones get their time after the restore was there to see.
 	addEvents(t, s, "a", "backlog", DirectoryEventBatch)
 	sweep(10)
 	sweep(70)
-	send("a", "three", 2)
+	send("a", "three", timed(2))
 	sweep(1001)
 	left("before the time", "a/first a/one a/three a/two b/first b/one")
 	sweep(1100)
@@ -148,13 +151,13 @@ func TestSweepKeepsDirectoryEventsUpToARestore(t *testing.T) {
 		t.Fatalf("%d events are left, want the %d from up to the restore", e, DirectoryEventBatch+4)
 	}
 	// The next restore protects what is there by then; an older one's note no longer counts.
-	send("a", "four", 3)
+	send("a", "four", timed(3))
 	sweep(1200)
 	send("a", "five", -1)
 	addEvents(t, s, "a", "another", DirectoryEventBatch)
 	sweep(1300)
 	sweep(1310)
-	send("a", "six", 4)
+	send("a", "six", timed(4))
 	sweep(1311)
 	sweep(5000)
 	left("after a second restore", "a/first a/five a/four a/one a/two b/first")
@@ -163,6 +166,83 @@ func TestSweepKeepsDirectoryEventsUpToARestore(t *testing.T) {
 	}
 	if fresh, err := deliverTo(s, "a", "five"); err != nil || fresh {
 		t.Fatalf("a restore's message applied twice: %v", err)
+	}
+}
+
+// A KyIdentity whose revisions are counters may still send a -1 one day: nothing of it goes, nor what is
+// there once its revisions are times. Another provider's clock or backlog changes nothing.
+func TestSweepKeepsDirectoryEventsOfAnOlderKyIdentity(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := auditTestStore(t)
+	send := func(id string, revision int64) bool {
+		t.Helper()
+		applied, err := s.Users().FenceDirectorySubject(ctx, &User{SSOProvider: "a", SSOSubject: "kid"}, "https://id.example", DirectoryEvent{ID: id, Revision: revision})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return applied
+	}
+	sweep := func(now int64, events int) {
+		t.Helper()
+		if _, err := s.SuiteReplay().SweepDirectoryEvents(ctx, now, 100); err != nil {
+			t.Fatal(err)
+		}
+		if e, _ := directoryEventRows(t, s); e != events {
+			t.Fatalf("at %d: %d events are left, want %d", now, e, events)
+		}
+	}
+	begin(t, s, "b")
+	send("one", 1)
+	sweep(1, 2)
+	send("two", 2)
+	sweep(2, 3)
+	sweep(1000, 3)
+	if !send("back", -1) || send("two", 2) || send("one", 1) {
+		t.Fatal("a -1 message must apply, and nothing from before it again")
+	}
+	// Its first revision that is a time comes with an ID that still stays.
+	send("update", timed(1))
+	sweep(1001, 5)
+	if _, err := deliverTo(s, "b", "ahead"); err != nil {
+		t.Fatal(err)
+	}
+	sweep(9000, 6) // by a server whose clock is ahead
+	send("later", timed(2))
+	sweep(1002, 7)
+	sweep(1102, 6)
+	if send("later", timed(2)) {
+		t.Fatal("the stored revision must refuse a repeat whose ID is gone")
+	}
+}
+
+// A message that comes again just as its old ID goes keeps its new ID.
+func TestSweepLeavesAnIDThatCameAgain(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := auditTestStore(t)
+	begin(t, s, "kyidentity")
+	addEvents(t, s, "kyidentity", "evt", 2)
+	replay := &suiteReplayStore{store: s}
+	if _, err := replay.SweepDirectoryEvents(ctx, 1, 100); err != nil {
+		t.Fatal(err)
+	}
+	due, err := replay.dueDirectoryEvents(ctx, 1)
+	if err != nil || len(due) != 2 {
+		t.Fatal(due, err)
+	}
+	// Meanwhile another server deletes one, and it is back without a time.
+	if _, err := s.db.ExecContext(ctx, s.rebind(`DELETE FROM suite_replay_events WHERE event_id = ?`), due[0].mark()); err != nil {
+		t.Fatal(err)
+	}
+	if err := replay.deleteDirectoryEvents(ctx, due, 1); err != nil {
+		t.Fatal(err)
+	}
+	if fresh, err := deliver(s, due[0].id); err != nil || fresh {
+		t.Fatalf("an ID without a time went: %v", err)
+	}
+	if fresh, err := deliver(s, due[1].id); err != nil || !fresh {
+		t.Fatalf("a due ID stayed: %v", err)
 	}
 }
 

@@ -133,7 +133,7 @@ through an org-bound user or row.
 | `server_settings` | P | Holds `tenancy.mode`. |
 | `suite_replay_events` | P | Event IDs are unique per sender. |
 | `directory_sync_state` | P | Keyed by provider and subject. |
-| `directory_sync_events` | P | Keyed by provider and event ID; deleted after 14 days unless from before a restore of KyIdentity, the time is a row of `suite_replay_events`. |
+| `directory_sync_events` | P | Keyed by provider and event ID; deleted 14 days after a sweep first saw it, if a stored revision refuses a repeat too (`SweepDirectoryEvents`); the time is a row of `suite_replay_events`. |
 | `agents` (native bots) | U (`owner_user_id`) | Scoped through the owner's org (PR #27 audit). |
 | `rooms`, `room_members`, `messages`, `attachments`, `call_sessions`, `room_webhooks` | T | `internal/store/migrations/chat.go:23-151` |
 | `message_reactions`, `meeting_windows`, `meeting_guests` | U | Reached through a T row. |

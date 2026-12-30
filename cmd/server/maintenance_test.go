@@ -254,8 +254,9 @@ func TestDirectoryEventSweep(t *testing.T) {
 	}
 	defer st.Close()
 	person := &store.User{SSOProvider: "kyidentity", SSOSubject: "kid-a"}
+	now := time.Now()
 	// Each time with a newer revision, so only the ID refuses it.
-	var revision int64
+	revision := now.UnixMilli()
 	send := func() bool {
 		t.Helper()
 		revision++
@@ -266,10 +267,9 @@ func TestDirectoryEventSweep(t *testing.T) {
 		return applied
 	}
 	// What is there at the first sweep stays, so that comes before the message.
-	if _, err := st.Users().FenceDirectorySubject(ctx, person, "https://id.example", store.DirectoryEvent{ID: "evt-0"}); err != nil {
+	if _, err := st.Users().FenceDirectorySubject(ctx, person, "https://id.example", store.DirectoryEvent{ID: "evt-0", Revision: revision}); err != nil {
 		t.Fatal(err)
 	}
-	now := time.Now()
 	new(directorySweep).run(ctx, st, now.Add(-time.Minute))
 	if !send() {
 		t.Fatal("the first delivery was refused")

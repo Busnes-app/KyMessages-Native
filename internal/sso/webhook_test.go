@@ -326,6 +326,9 @@ func TestDirectoryMessagesAfterTheCleanUp(t *testing.T) {
 	ctx := context.Background()
 	inOrg := func(org, subject string, active bool, revision int64) []byte {
 		var m map[string]any
+		if revision > 0 {
+			revision += 1_800_000_000_000 // KyIdentity's revisions are times in milliseconds
+		}
 		_ = json.Unmarshal(scimUser(subject, "user", active, revision), &m)
 		m["org_id"] = org
 		body, _ := json.Marshal(m)
