@@ -106,7 +106,9 @@ type Server struct {
 	clientAttempts    attemptLimiter
 	accountAttempts   attemptLimiter
 	localChatAttempts attemptLimiter
-	pow               auth.PoWSpender
+	// keyClaims counts one-time key claims by caller and device, always in the database.
+	keyClaims attemptLimiter
+	pow       auth.PoWSpender
 	// detached counts the requests running on a context deliberately separated from their
 	// connection. http.Server.Shutdown does not know about them, so runServer waits on this
 	// before the store closes.
@@ -443,6 +445,10 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 	}
 	// The browser has a new session: its chat connection only reconnects.
 	sessions.OnReplaced(func(ctx context.Context, userID, tokenHash string) { _ = chatHub.RenewSession(ctx, userID, tokenHash) })
+	if st != nil {
+		// In single mode too: a map in memory evicts at its cap, and an evicted count starts again.
+		s.keyClaims.shared = st
+	}
 	if cfg.Tenancy.IsMultiTenant() && st != nil {
 		// Several replicas: limits and lobby sessions live in the database.
 		s.clientAttempts.shared = st

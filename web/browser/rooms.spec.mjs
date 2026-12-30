@@ -152,3 +152,77 @@ test('a check of the encryption identity that fails says so, and tries again', a
   await expect(first.or(ready).first()).toBeVisible({ timeout: 15_000 });
   await context.close();
 });
+
+test('two people compare their safety number and mark each other as verified', async ({ browser }, testInfo) => {
+  // No rooms until both identities are set up: a page trusts the identity it first sees for a
+  // colleague, and these accounts share rooms from earlier tests.
+  const roomLists = /\/api\/v1\/(bootstrap|rooms)$/;
+  let hidden = true;
+  const noRooms = (page) => page.route(roomLists, async (route) => {
+    if (!hidden || route.request().method() !== 'GET') return route.continue();
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...(await response.json()), rooms: [] } });
+  });
+  const people = [await person(browser, 'admin', noRooms), await person(browser, 'callee', noRooms)];
+  const [admin, callee] = people;
+  for (const who of people) {
+    await who.page.goto('/');
+    await ensureEncryption(who.page);
+    who.me = (await (await who.page.request.get('/api/auth/me')).json()).user;
+  }
+  const name = `safety-${testInfo.project.name}`;
+  await admin.post('/api/v1/rooms', { kind: 'channel', name, topic: '', is_private: false, member_ids: [callee.me.id] });
+
+  const openVerify = async (who, other) => {
+    const verify = who.page.getByRole('button', { name: `Verify ${other}`, exact: true });
+    const members = who.page.getByRole('tab', { name: /^Members/ });
+    if (!(await members.count())) await who.page.getByRole('button', { name: 'Room details' }).click();
+    await members.click();
+    await verify.click();
+  };
+  const compare = async (who, other) => {
+    await who.page.goto('/');
+    await who.open(name);
+    await openVerify(who, other);
+    const panel = who.page.locator('.chat-verify');
+    await expect(panel.getByTestId('safety-number')).toHaveText(/\d{5}/);
+    return { panel, number: (await panel.getByTestId('safety-number').textContent()).trim() };
+  };
+  const label = (who) => who.me.display_name || who.me.username;
+  hidden = false;
+  let a = await compare(admin, label(callee));
+  let c = await compare(callee, label(admin));
+  expect(a.number).toBe(c.number);
+
+  // Each person's mark is their own, and is still there after a reload.
+  await expect(a.panel).toContainText('Not verified.');
+  await a.panel.getByRole('button', { name: 'Mark as verified' }).click();
+  await expect(a.panel).toContainText(`You verified ${label(callee)}'s key.`);
+  c = await compare(callee, label(admin));
+  await expect(c.panel).toContainText('Not verified.');
+  await c.panel.getByRole('button', { name: 'Mark as verified' }).click();
+  await expect(c.panel).toContainText(`You verified ${label(admin)}'s key.`);
+  a = await compare(admin, label(callee));
+  await expect(a.panel).toContainText(`You verified ${label(callee)}'s key.`);
+  await admin.page.screenshot({ path: testInfo.outputPath('verified.png') });
+
+  // A new identity of the other person is not the one that was verified: nothing to compare until
+  // it is accepted, and then another number without the mark.
+  await callee.context.close();
+  const again = await person(browser, 'callee');
+  await again.page.goto('/');
+  await again.open(name);
+  await newIdentity(again.page);
+  await admin.page.goto('/');
+  await admin.open(name);
+  const warning = admin.page.getByRole('alert').filter({ hasText: 'identity changed' });
+  await openVerify(admin, label(callee));
+  await expect(admin.page.getByText(`No key to compare yet. ${label(callee)}`)).toBeVisible();
+  await expect(admin.page.getByTestId('safety-number')).toHaveCount(0);
+  await warning.getByRole('button', { name: 'Accept new identity' }).click();
+  await expect(warning).toHaveCount(0);
+  const changed = await compare(admin, label(callee));
+  await expect(changed.panel).toContainText('Not verified.');
+  expect(changed.number).not.toBe(a.number);
+  for (const who of [admin, again]) await who.context.close();
+});

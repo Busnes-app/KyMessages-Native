@@ -1095,7 +1095,7 @@ export async function versionsShown(userId: string): Promise<Map<string, Revisio
  * message reads as unavailable and is opened again once the device is up (onRoomKeys).
  */
 export async function openMessage(m: ChatMessage, e: Opener | undefined = current?.ready): Promise<ChatMessage> {
-  if (m.deleted_at) return m;
+  if (m.deleted_at || m.refused) return m;
   const shut = (e2ee: E2EEState): ChatMessage => ({ ...m, body: '', e2ee });
   const gen = keyGen;
   // An unencrypted copy counts as the original: it never stands in for an edit shown before.

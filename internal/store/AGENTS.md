@@ -180,7 +180,7 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   marks one key per call `claimed` (a tombstone, so a retried upload cannot republish it; the
   rows go with the device), never the same key twice (`FOR UPDATE SKIP LOCKED` on PostgreSQL);
   while keys remain but are all locked by other claims it retries with a short backoff (2 s
-  budget), and only with none left does it return the live fallback key, without deleting it. A new fallback key retires the old one as a tombstone, so a stale retry cannot restore a retired fallback. `AddOneTimeKeys` enforces its cap
+  budget), and only with none left does it return the live fallback key, without deleting it (`FallbackKey` reads just that one). A new fallback key retires the old one as a tombstone, so a stale retry cannot restore a retired fallback. `AddOneTimeKeys` enforces its cap
   after the insert inside the transaction, so a retried upload never trips it; on PostgreSQL it
   first locks the device row (`FOR UPDATE`) so concurrent uploads cannot both pass the cap. Mail has no
   cursor: `ToDevice` returns the oldest unacknowledged rows and `AckToDevice` deletes exactly the
@@ -255,7 +255,7 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   tables, one SQL for both engines (`TestMeetingsPerTenantKeyKeepsData`). Every meeting query
   matches `tenant_id`, and `UpsertMeeting` takes `pg_advisory_xact_lock` on the pair first.
 - Migrations 57–58 add multi mode's shared state: `attempt_counters` (`BumpAttempt`,
-  `AttemptState`), `pow_spent` (`SpendPoW`) and `meeting_guest_sessions`
+  `AttemptState`; call rings and one-time key claims count there in single mode too, and the maintenance sweep prunes it in both), `pow_spent` (`SpendPoW`) and `meeting_guest_sessions`
   (`GuestSessions()`: keyed by the secret's SHA-256, one live session per tenant, meeting and
   guest key, 4 h expiry). `seen_at` is on the database clock: each replica `Touch`es the guests
   it holds sockets for every quarter of the leave grace, and a leave timer (`DeleteIfUnseen`) ends a

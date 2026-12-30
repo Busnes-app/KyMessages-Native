@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/Busnes-app/ky_server_base/internal/api"
+	"github.com/Busnes-app/ky_server_base/internal/config"
 	"github.com/Busnes-app/ky_server_base/internal/store"
 )
 
@@ -395,6 +396,101 @@ func TestE2EEClaimTakesOneKeyPerDevice(t *testing.T) {
 	}
 	if got := claim(1); len(got) != 1 || got[0]["fallback"] != false {
 		t.Fatalf("next claim = %d keys, want the second one-time key", len(got))
+	}
+}
+
+// One caller cannot use up a device's one-time keys: past the limit it gets the fallback key,
+// on every replica, while another caller and another device still get one-time keys.
+func TestE2EEClaimLimitPerCallerAndDevice(t *testing.T) {
+	const limit = 10
+	t.Parallel()
+	for _, mode := range []string{"single", "multi"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			// Two servers on one database: two replicas, or in single mode one before and after a restart.
+			org := orgA
+			srv, other, st, _ := newReplicas(t, func(cfg *config.Config) {
+				if mode == "single" {
+					cfg.Tenancy, org = config.TenancyConfig{Mode: config.TenancySingle}, "default"
+				}
+			})
+			alice, aliceTok := createOrgUser(t, st, "usr_e2l_alice", "e2lalice", "user", org)
+			bob, bobTok := createOrgUser(t, st, "usr_e2l_bob", "e2lbob", "user", org)
+			dave, daveTok := createOrgUser(t, st, "usr_e2l_dave", "e2ldave", "user", org)
+			ids := []string{"DEV_L_ONE", "DEV_L_TWO", "DEV_L_BARE"}
+			var bare *testDevice
+			for _, id := range ids {
+				d := newTestDevice(t, bob.ID, id)
+				otks := make([]map[string]string, limit+5)
+				for i := range otks {
+					otks[i] = d.otk(fmt.Sprintf("K%05d", i))
+				}
+				body := map[string]any{"device_id": d.id, "device_keys": d.keys(), "one_time_keys": otks}
+				if id == ids[2] {
+					bare = d
+				} else {
+					body["fallback_key"] = d.otk("AAAAFB")
+				}
+				if rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/keys/upload", bobTok, body, nil); rec.Code != http.StatusOK {
+					t.Fatalf("upload = %d %s", rec.Code, rec.Body.String())
+				}
+			}
+			shareRoom(t, st, org, alice.ID, bob.ID, dave.ID)
+			fallback := func(srv *api.Server, tok, device string) bool {
+				t.Helper()
+				rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/keys/claim", tok, map[string]any{
+					"devices": []map[string]string{{"user_id": bob.ID, "device_id": device}},
+				}, nil)
+				var out struct {
+					Keys []struct {
+						Fallback bool `json:"fallback"`
+					} `json:"keys"`
+				}
+				if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &out) != nil || len(out.Keys) != 1 {
+					t.Fatalf("claim = %d %s, want one key", rec.Code, rec.Body.String())
+				}
+				return out.Keys[0].Fallback
+			}
+			for i := range limit {
+				if fallback([]*api.Server{srv, other}[i%2], aliceTok, ids[0]) {
+					t.Fatalf("claim %d = the fallback key, want a one-time key", i+1)
+				}
+			}
+			for _, on := range []*api.Server{srv, other, srv} {
+				if !fallback(on, aliceTok, ids[0]) {
+					t.Fatal("claim past the limit took a one-time key")
+				}
+			}
+			if n, err := st.E2EE().CountOneTimeKeys(t.Context(), bob.ID, ids[0]); err != nil || n != 5 {
+				t.Fatalf("one-time keys left = %d %v, want 5", n, err)
+			}
+			if fallback(srv, aliceTok, ids[1]) {
+				t.Fatal("the limit of one device reached another")
+			}
+			if fallback(srv, daveTok, ids[0]) {
+				t.Fatal("one caller's limit reached another caller")
+			}
+			// A device without a fallback key: past the limit this caller gets no key until the
+			// device uploads one, as the answer to its upload asks; the one-time keys stay.
+			for range limit {
+				if fallback(srv, aliceTok, ids[2]) {
+					t.Fatal("a device without a fallback key answered with one")
+				}
+			}
+			claim := map[string]any{"devices": []map[string]string{{"user_id": bob.ID, "device_id": ids[2]}}}
+			if rec := doBearerJSON(t, other, http.MethodPost, "/api/v1/keys/claim", aliceTok, claim, nil); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"keys":[]`) {
+				t.Fatalf("claim past the limit without a fallback key = %d %s, want no key", rec.Code, rec.Body.String())
+			}
+			if fallback(srv, daveTok, ids[2]) {
+				t.Fatal("another caller got no one-time key")
+			}
+			if rec := doBearerJSON(t, srv, http.MethodPost, "/api/v1/keys/upload", bobTok, map[string]any{"device_id": ids[2], "fallback_key": bare.otk("AAAAFB")}, nil); rec.Code != http.StatusOK {
+				t.Fatalf("fallback upload = %d %s", rec.Code, rec.Body.String())
+			}
+			if !fallback(srv, aliceTok, ids[2]) {
+				t.Fatal("claim past the limit took a one-time key")
+			}
+		})
 	}
 }
 

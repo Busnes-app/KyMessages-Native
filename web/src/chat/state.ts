@@ -107,7 +107,7 @@ export function upsertMessage(list: ChatMessage[], incoming: ChatMessage): ChatM
     const held = list[idx];
     next = [...list];
     const kept = keep(held, arrived);
-    next[idx] = kept === held ? held : { ...kept, reactions: kept.reactions.length > 0 ? kept.reactions : held.reactions };
+    next[idx] = kept === held ? held : { ...kept, reactions: kept.reactions.length > 0 || kept.refused ? kept.reactions : held.reactions };
   } else {
     next = [...list, arrived];
   }
@@ -153,7 +153,7 @@ export function applyReactionDelta(
   added: boolean,
 ): ChatMessage[] {
   return list.map((msg) => {
-    if (msg.id !== messageId) return msg;
+    if (msg.id !== messageId || msg.refused) return msg;
     const reactions = applyReactionToSummaries(msg.reactions, userId, emoji, added);
     return { ...msg, reactions };
   });
@@ -206,6 +206,7 @@ export function sortRooms(rooms: ChatRoomSummary[]): ChatRoomSummary[] {
 export function isGroupedWithPrevious(prev: ChatMessage | undefined, curr: ChatMessage): boolean {
   if (!prev) return false;
   if (prev.sender_id !== curr.sender_id) return false;
+  if (prev.refused !== curr.refused) return false; // it is not that sender's
   if (curr.reply_to_id) return false;
   if (prev.deleted_at || curr.deleted_at) return false;
   return Math.abs(curr.created_at - prev.created_at) < 5 * 60 * 1000 && sameCalendarDay(prev.created_at, curr.created_at);

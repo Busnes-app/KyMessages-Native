@@ -118,6 +118,35 @@ func TestE2EEStaleFallbackRetryCannotRestoreARetiredKey(t *testing.T) {
 	}
 }
 
+// FallbackKey hands out the live fallback key and leaves the one-time keys alone.
+func TestE2EEFallbackKeyTakesNothing(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := newTestStore(t)
+	e2eeUser(t, st, "u-a")
+	k := st.E2EE()
+	if err := k.UpsertDevice(ctx, device("u-a", "D1", "t1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.AddOneTimeKeys(ctx, "u-a", "D1", []store.E2EEOneTimeKey{{KeyID: "k1", Key: "one", Signature: "s"}}, 100); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := k.FallbackKey(ctx, "u-a", "D1"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("without a fallback key: %+v %v, want ErrNotFound", got, err)
+	}
+	if err := k.AddOneTimeKeys(ctx, "u-a", "D1", []store.E2EEOneTimeKey{{KeyID: "fb1", Key: "fallback", Signature: "s", Fallback: true}}, 100); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if got, err := k.FallbackKey(ctx, "u-a", "D1"); err != nil || !got.Fallback || got.Key != "fallback" {
+			t.Fatalf("fallback key = %+v %v", got, err)
+		}
+	}
+	if n, err := k.CountOneTimeKeys(ctx, "u-a", "D1"); err != nil || n != 1 {
+		t.Fatalf("one-time keys left = %d %v, want 1", n, err)
+	}
+}
+
 // One-time keys are claimed at most once, even when several replicas claim at the same time.
 func TestE2EEOneTimeKeysClaimOnceAcrossReplicas(t *testing.T) {
 	t.Parallel()

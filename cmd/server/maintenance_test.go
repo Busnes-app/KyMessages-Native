@@ -46,7 +46,7 @@ func TestMaintenanceLoopClosesDoneOnCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	done := make(chan struct{})
-	go maintenanceLoop(ctx, nil, everyReplica, false, 0, nil, done)
+	go maintenanceLoop(ctx, nil, everyReplica, 0, nil, done)
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):

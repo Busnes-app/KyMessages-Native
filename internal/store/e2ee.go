@@ -268,6 +268,10 @@ func (s *e2eeStore) ClaimOneTimeKey(ctx context.Context, userID, deviceID string
 		case <-time.After(time.Duration(min(round+1, 20)) * time.Millisecond):
 		}
 	}
+	return s.FallbackKey(ctx, userID, deviceID)
+}
+
+func (s *e2eeStore) FallbackKey(ctx context.Context, userID, deviceID string) (*E2EEOneTimeKey, error) {
 	k := E2EEOneTimeKey{Fallback: true}
 	err := s.store.db.QueryRowContext(ctx, s.store.rebind(`SELECT key_id, key_value, signature FROM e2ee_one_time_keys WHERE user_id = ? AND device_id = ? AND fallback = 1 AND claimed = 0`), userID, deviceID).Scan(&k.KeyID, &k.Key, &k.Signature)
 	if errors.Is(err, sql.ErrNoRows) {

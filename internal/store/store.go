@@ -140,6 +140,8 @@ type E2EEStore interface {
 	// ClaimOneTimeKey retires and returns one one-time key, never the same key twice across
 	// replicas; with none left it returns the fallback key without removing it, or ErrNotFound.
 	ClaimOneTimeKey(ctx context.Context, userID, deviceID string) (*E2EEOneTimeKey, error)
+	// FallbackKey returns the device's live fallback key and takes nothing, or ErrNotFound.
+	FallbackKey(ctx context.Context, userID, deviceID string) (*E2EEOneTimeKey, error)
 	SendToDevice(ctx context.Context, msgs []E2EEToDevice) error
 	// SendToDeviceCapped is SendToDevice that refuses the whole batch with ErrMailboxFull when
 	// any sender would hold more than maxCount unread messages, or maxBytes of content, for one
