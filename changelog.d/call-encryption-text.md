@@ -1,0 +1,3 @@
+Changed
+
+- **Web: calls say when encryption keys do not work.** While somebody in a call cannot be heard or seen because of the encryption keys, the call screen shows "Encryption not ready" instead of "End-to-end encrypted" and says who is affected, on both sides, as far as each device can know. While keys are being exchanged, or when only the other side's confirmation is missing, it shows "Encryption not confirmed". The messages go away by themselves once the keys are known to work; if a confirmation is lost, "not confirmed" can stay although the call works. Which keys are used and what is sent does not change. No migration.
