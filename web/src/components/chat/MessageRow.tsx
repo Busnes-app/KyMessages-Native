@@ -100,12 +100,14 @@ export function attachmentView(msg: ChatMessage): AttachmentView {
 /** A bot's message from a device its owner vouched for (E4): decrypted and authenticated. */
 const botVerified = (msg: ChatMessage) => msg.e2ee?.kind === 'decrypted' && !msg.e2ee.trust;
 
-/** Why a decrypted message's sender is not vouched for, or nothing when it is. */
-export function trustLabel(msg: Pick<ChatMessage, 'e2ee'>): string | null {
+/** Why a decrypted message's sender is not vouched for, or nothing when it is. The reader's own restored
+ * message (userId) says only where it came from. */
+export function trustLabel(msg: Pick<ChatMessage, 'e2ee' | 'sender_id'>, userId: string): string | null {
   if (msg.e2ee?.kind !== 'decrypted' || !msg.e2ee.trust) return null;
-  return msg.e2ee.trust !== 'unverified'
-    ? 'Restored from your key backup: the sender’s device could not be checked'
-    : 'Sent from a device its owner has not verified';
+  if (msg.e2ee.trust === 'unverified') return 'Sent from a device its owner has not verified';
+  return msg.sender_id === userId
+    ? 'Restored from your key backup'
+    : 'Restored from your key backup: the sender’s device could not be checked';
 }
 
 function messagePreviewText(msg: ChatMessage): string {
@@ -240,7 +242,7 @@ export const MessageRow: React.FC<MessageRowProps> = ({
   const sealedFiles = files.sealed;
   const plainFiles = files.plain;
   const shownFiles = sealedFiles.length + files.missing.length + (files.unreadable ? 1 : 0) + plainFiles.length;
-  const trustNote = trustLabel(message);
+  const trustNote = trustLabel(message, currentUserId);
   const canDelete = isSynced && !isDeleted && (isOwn || canModerate);
   // An inserted message is never shown under the member's name (KM-2 H2).
   const authorLabel = insertedByServer(message) ? 'Unknown sender' : message.sender_name || 'Unknown';

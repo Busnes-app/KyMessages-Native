@@ -1966,13 +1966,14 @@ describe('an upload the key backup refuses', () => {
     alice.onVerdict(verdict);
     const put = vi.spyOn(api, 'putBackup');
     // The identity is replaced elsewhere after the key was queued, before it is uploaded.
-    const encrypted = alice.encrypt('r1', { type: 'text', body: 'moved' });
-    const real = api.getMaster;
-    await encrypted;
+    const { getMaster, query } = api;
+    let moved = false;
+    vi.spyOn(api, 'query').mockImplementation((ids) => query(ids).finally(() => { moved = true; }));
     vi.spyOn(api, 'getMaster').mockImplementation(async () => {
-      const shown = await real();
-      return { ...shown, master: shown.master && { ...shown.master, version: shown.master.version + 1 } };
+      const shown = await getMaster();
+      return !moved ? shown : { ...shown, master: shown.master && { ...shown.master, version: shown.master.version + 1 } };
     });
+    await alice.encrypt('r1', { type: 'text', body: 'moved' });
     await vi.waitFor(() => expect(verdict).toHaveBeenCalled());
     expect(put).not.toHaveBeenCalled();
     expect(said).not.toContain(true);

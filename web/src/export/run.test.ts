@@ -179,6 +179,9 @@ describe('export from a browser that holds nothing', () => {
     expect(x.result).toEqual({ upTo: expect.any(Date), problems: 0, incomplete: false, stopped: undefined });
     expect(x.parts.map((p) => p.name)).toEqual([expect.stringMatching(/^kymessages-export-\d{4}-\d\d-\d\d-\d{4}\.zip$/)]);
     expect(x.room('1-General').messages.map((m: { text: string }) => m.text)).toEqual(['hello <b>Alice</b>', 'my answer', 'a file']);
+    expect(x.room('1-General').messages.map((m: { notes: string[] }) => m.notes)).toEqual([
+      ['Restored from your key backup: the sender’s device could not be checked'], ['Restored from your key backup'], ['Restored from your key backup: the sender’s device could not be checked'],
+    ]);
     expect(x.room('1-General').messages[1]).toMatchObject({ id: mine.id, sender: 'Alice', encrypted: true, reply_to_id: 'r1-m1', reactions: [{ emoji: '👍', user_ids: ['u_bob'] }] });
     const [file] = x.room('1-General').messages[2].files as { path: string }[];
     expect(file.path).toBe('rooms/1-General/files/3-1-f1.txt');

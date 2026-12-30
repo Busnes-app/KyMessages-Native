@@ -536,7 +536,9 @@ describe('MessageRow', () => {
     const { rerender } = render(<MessageRow {...props} grouped={false} message={{ ...sealed, e2ee: { kind: 'decrypted', trust: 'backup' } }} />);
     expect(screen.getByTestId('trust-note').textContent).toMatch(/Restored from your key backup/);
     rerender(<MessageRow {...props} grouped={false} message={{ ...sealed, e2ee: { kind: 'decrypted', trust: 'backup-unproven' } }} />);
-    expect(screen.getByTestId('trust-note').textContent).toMatch(/Restored from your key backup/);
+    expect(screen.getByTestId('trust-note').textContent).toBe('Restored from your key backup: the sender’s device could not be checked');
+    rerender(<MessageRow {...props} currentUserId={sealed.sender_id} grouped={false} message={{ ...sealed, e2ee: { kind: 'decrypted', trust: 'backup' } }} />);
+    expect(screen.getByTestId('trust-note').textContent).toBe('Restored from your key backup');
     rerender(<MessageRow {...props} grouped message={{ ...sealed, e2ee: { kind: 'decrypted', trust: 'unverified' } }} />);
     expect(screen.getByTestId('trust-note').textContent).toMatch(/not verified/);
     rerender(<MessageRow {...props} grouped message={{ ...sealed, e2ee: { kind: 'decrypted' } }} />);
