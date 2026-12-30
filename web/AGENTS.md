@@ -129,7 +129,7 @@ Owns user interface components, service worker caching, PWA installation manifes
   sessions from vouched senders (and own) queue (`bq:`) for the key backup, flushed as signed
   batches for the current backup generation (refetched after a `409`); entries the server
   refuses for its caps move to `bqf:`, retried on `status()` and shown as `backupFull` while any
-  wait (a new identity or generation requeues them; a restore reads every page, and `catchUp` once more where an earlier version may have stopped at 2,000 keys); decrypts from restored or
+  wait (a new identity or generation requeues them; a restore reads every page, and `catchUp` once more in a browser without the `backup:whole` mark, since earlier versions stopped at 2,000 keys); decrypts from restored or
   unvouched sessions report `authenticated: false` (`e2ee.trust` `backup`|`unverified`, shown by
   `MessageRow`'s trust note, grouped rows too, and part of the row diff). A verified session
   keeps its record; an earlier-reaching backup copy is stored beside it (`inb:`) for older

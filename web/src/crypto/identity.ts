@@ -253,9 +253,6 @@ const RESTORE = 'backup:restore';
 /** The identity whose key backup this browser reads, or has read, to its end (`wholeMark`). */
 const WHOLE = 'backup:whole';
 const wholeMark = (l: { tenant_id: string; fingerprint: string; version: number }) => `${l.tenant_id}:${l.fingerprint}:${l.version}`;
-/** Earlier versions stopped reading a backup in at 2,000 keys. A browser that did holds about as
- * many (a few may not have opened); one with fewer has read it all. */
-const MAYBE_CUT = 1800;
 interface EnrollingRecord {
   tenant_id: string;
   version: number;
@@ -1910,16 +1907,16 @@ export class Identity {
     }
   }
 
-  /** Once per identity: a browser that may have stopped at the earlier limit reads the backup in
-   * again. The mark and the cursor are stored together, so a reload goes on where it was. A read
-   * that has not begun (afterRestore) starts at the first key anyway and keeps its time. */
+  /** Once per identity: earlier versions stopped reading a backup in at 2,000 keys and kept no
+   * note of it, so a browser without the mark reads it in again. The mark and the cursor are stored
+   * together, so a reload goes on where it was. A read that has not begun (afterRestore) starts at
+   * the first key anyway and keeps its time. */
   private async catchUp(l: LocalIdentity): Promise<void> {
     const { store } = this.ctx;
     if ((await store.get(WHOLE)) === wholeMark(l)) return;
     const cur = await store.get<RestoreCursor>(RESTORE);
     const begins = cur?.version === l.version && cur.count === 0;
-    const cut = !begins && (await store.list('in:')).length >= MAYBE_CUT;
-    await store.write([[WHOLE, wholeMark(l)], ...(cut ? [[RESTORE, backupStart(l.version)] as [string, unknown]] : [])]);
+    await store.write([[WHOLE, wholeMark(l)], ...(begins ? [] : [[RESTORE, backupStart(l.version)] as [string, unknown]])]);
   }
 
   /** Reads the rest of the key backup in, if a restore is pending; one restore at a time. */

@@ -1187,10 +1187,10 @@ describe('Round 3: key backup caps and generations', () => {
     };
     const laptop = await open(server, 'u_alice', 'alice_laptop', api);
     await laptop.restoreIdentity(rk);
-    // As the earlier version left it: the first 2,000 read in, no mark, no cursor.
+    // As the earlier version left it: the first 2,000 read in, but 300 that do not open; no mark, no cursor.
     const store = await openCryptoStore('alice_laptop');
     const [[own]] = (await store.list('in:')).filter(([, r]) => (r as { room_id: string }).room_id === 'r1');
-    await store.write(many.map((e) => [`in:${e.sender_key}:${e.session_id}`, { room_id: 'a', first_index: 0 }]), ['backup:whole', own]);
+    await store.write(many.slice(300).map((e) => [`in:${e.sender_key}:${e.session_id}`, { room_id: 'a', first_index: 0 }]), ['backup:whole', own]);
     expect(await read(laptop, m)).toMatch(/^waiting/);
     asked.length = 0;
     opens.mockClear();
@@ -1206,7 +1206,7 @@ describe('Round 3: key backup caps and generations', () => {
     await vi.waitFor(async () => expect(await store.get('backup:restore')).toBeUndefined());
     expect(asked[4]).toBe('0599');
     expect(await read(again, m)).toBe('past the old limit');
-    expect(opens).toHaveBeenCalledTimes(1);
+    expect(opens).toHaveBeenCalledTimes(301);
     asked.length = 0;
     await again.identityStatus();
     await again.resumeWork();
@@ -1221,12 +1221,11 @@ describe('Round 3: key backup caps and generations', () => {
     const alice = await open(server, 'u_alice', 'u_alice', api);
     await (await alice.prepareIdentity()).commit();
     const store = await openCryptoStore('u_alice');
-    await store.write([], ['backup:whole']);
+    expect(await store.get('backup:whole')).toBeTruthy();
     get.mockClear();
     await alice.identityStatus();
     await alice.resumeWork();
     expect(get).not.toHaveBeenCalled();
-    expect(await store.get('backup:whole')).toBeTruthy();
     store.close();
   });
 
@@ -1239,7 +1238,7 @@ describe('Round 3: key backup caps and generations', () => {
     const store = await openCryptoStore('u_alice');
     const { version } = (await store.get<{ version: number }>('identity'))!;
     const later = { version, after: { room_id: '', sender_key: '', session_id: '' }, count: 0, at: Date.now() + 60_000 };
-    await store.write([...Array.from({ length: 2000 }, (_, i): [string, unknown] => [`in:k:${i}`, { room_id: 'a', first_index: 0 }]), ['backup:restore', later]], ['backup:whole']);
+    await store.write([['backup:restore', later]], ['backup:whole']);
     get.mockClear();
     await alice.identityStatus();
     await alice.resumeWork();
