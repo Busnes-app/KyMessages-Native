@@ -42,23 +42,21 @@ async function verify(page, key) {
  * A forward proxy and no page.route, which would end the request with its page. onUpload
  * hears of each, onEnd once it arrived or was dropped. It reaches the server at baseURL only. */
 async function slowWay(baseURL, onUpload, onEnd) {
-  const { hostname, port, host } = new URL(baseURL);
+  const { hostname, port, host, origin } = new URL(baseURL);
   const proxy = createServer((req, res) => {
-    const to = new URL(req.url, baseURL);
-    if (to.host !== host) return void res.writeHead(502).end(); // what the browser itself asks for
+    if (!req.url.startsWith(`${origin}/`)) return void res.writeHead(502).end(); // what the browser itself asks for
     const pass = () => {
-      const up = request({ hostname, port, path: to.pathname + to.search, method: req.method, headers: req.headers }, (r) => { res.writeHead(r.statusCode, r.rawHeaders); r.pipe(res); });
+      const up = request({ hostname, port, path: req.url.slice(origin.length), method: req.method, headers: req.headers }, (r) => { res.writeHead(r.statusCode, r.rawHeaders); r.pipe(res); });
       up.on('error', () => res.destroy());
       return up;
     };
     if (req.method !== 'PUT' || !req.url.endsWith('/api/v1/keys/backup')) return void req.pipe(pass());
+    res.on('close', onEnd);
     const body = [];
     req.on('data', (d) => body.push(d)).on('end', () => {
       onUpload();
       setTimeout(() => {
-        if (res.destroyed) return onEnd();
-        res.on('close', onEnd);
-        pass().end(Buffer.concat(body));
+        if (!res.destroyed) pass().end(Buffer.concat(body));
       }, 700);
     });
   });
