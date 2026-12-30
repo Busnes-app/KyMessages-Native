@@ -1,0 +1,3 @@
+Changed
+
+- **Multi-tenant: the key backup holds ten times as many keys.** Each person's encrypted key backup, which makes earlier messages readable in a new browser or app, now takes 20,000 message keys instead of 2,000 keys or 2 MiB. Saving a key no longer reads the whole backup. Self-hosted single-tenant servers keep their limit, because the backup is part of the recovery capsule there. When a backup is full, the web app now says what that means. A browser also restores every key a backup holds; it used to stop at 2,000. After the update each browser reads its backup in once more, in the background, skipping the keys it already has. No migration. Update every instance: an older one keeps the smaller limit, and refused keys are sent again.

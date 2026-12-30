@@ -233,6 +233,13 @@ func TestE2EEKeyBackupKeepsTheBestCopy(t *testing.T) {
 	if len(seen) != 10 || seen[0] != "r1/kA/s1" || seen[1] != "r1/kB/s1" || seen[9] != "r4/k1/s5" {
 		t.Fatalf("paged %v", seen)
 	}
+	// Without a byte cap only the number of sessions counts.
+	res, err = k.PutBackupSessions(ctx, "t1", "u-a", 1, 0, []store.E2EEBackupSession{
+		{RoomID: "r8", SenderKey: "k", SessionID: "s1", Sealed: "y"}, {RoomID: "r8", SenderKey: "k", SessionID: "s2", Sealed: "y"},
+	}, 11, 0, okProof)
+	if err != nil || fmt.Sprint(res.Refused) != "[1]" || res.Stored != 1 {
+		t.Fatalf("no byte cap: %+v %v", res, err)
+	}
 	if _, err := k.DeleteBackup(ctx, "t1", "u-a", 2); !errors.Is(err, store.ErrE2EEVersion) {
 		t.Fatal(err)
 	}

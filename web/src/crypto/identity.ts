@@ -250,6 +250,15 @@ const pinsMark = (l: { tenant_id: string; fingerprint: string; version: number }
 /** The device keys the signature was sent again for (signAgain), until the server shows one. */
 const RESIGNED = 'identity:resigned';
 const RESTORE = 'backup:restore';
+/** Whether this browser has read one identity's key backup to its end. */
+const WHOLE = 'backup:whole';
+/** next: where the read is, until it reaches the end. RESTORE says so too, but a tab with an earlier
+ * version deletes that at its own limit of 2,000 keys; it does not know this record. */
+interface WholeRecord {
+  id: string;
+  next?: RestoreCursor;
+}
+const wholeMark = (l: { tenant_id: string; fingerprint: string; version: number }) => `${l.tenant_id}:${l.fingerprint}:${l.version}`;
 interface EnrollingRecord {
   tenant_id: string;
   version: number;
@@ -301,7 +310,8 @@ const selfRemoved = (was: SelfRemoved[] | undefined, devices: string[], list?: H
 export const appended = (items: string[] | undefined, more: string[], most = REMOVED_MAX) => [...new Set([...(items ?? []), ...more])].slice(-most);
 const BACKUP_BATCH = 100;
 const BACKUP_PAGE_MAX = 200;
-const BACKUP_MAX_SESSIONS = 2000;
+/** Ends a restore from a server that never stops paging; well above any server's own cap. */
+const BACKUP_MAX_SESSIONS = 100_000;
 const PAIRING_POLL_MS = 1500;
 /** How long a new device waits for approval: a little past the server's pairing lifetime. */
 const PAIRING_WAIT_MS = 4 * 60_000;
@@ -472,10 +482,13 @@ async function openBackupPage(store: Pick<CryptoStore, 'get'>, pickleKey: Uint8A
     // The server pages in a fixed order; going back (a loop) or sideways ends the restore.
     if (!cursorAfter(e, after)) throw new Error('The key backup did not page forward');
     after = { room_id: e.room_id, sender_key: e.sender_key, session_id: e.session_id };
+    const key = inboundKey(e.sender_key, e.session_id);
+    const known = await store.get<InboundRecord>(key);
+    // What this device can read already is not opened again, but for a key it waits to put back
+    // (afterRestore): only an entry that opens shows that the backup has it.
+    if (known && known.room_id === e.room_id && known.first_index <= e.first_index && !(await store.get(refillKey(key)))) continue;
     const rec = openEntry(seeds, pickleKey, e);
     if (!rec) continue;
-    const key = inboundKey(rec.sender_key, e.session_id);
-    const known = await store.get<InboundRecord>(key);
     if (known && (known.room_id !== rec.room_id || known.sender_user !== rec.sender_user || known.sender_device !== rec.sender_device)) continue;
     const coverKey = backupCoverKey(rec.sender_key, e.session_id);
     const cover = await store.get<InboundRecord>(coverKey);
@@ -1146,6 +1159,7 @@ export class Identity {
         } else if (!(e instanceof Rollback)) throw e;
         else state = e.kind;
       }
+      await this.catchUp(l);
       // A failed resume keeps its cursor, shows as restoring, and is retried.
       void this.resumeRestore().catch((e: unknown) => this.later(e));
       void this.ctx.locked(() => this.flushBackup(true)).catch((e: unknown) => this.later(e));
@@ -1551,7 +1565,7 @@ export class Identity {
             // The IDs whose removal this verification answers are done with; the list decides on the others.
             const { removed } = (await this.ctx.store.get<ListMark>(listKey(tenantId, this.ctx.userId, fingerprint, now.version))) ?? {};
             const former = made ? [] : ((await this.ctx.store.get<string[]>(FORMER)) ?? []).filter((d) => !removed?.includes(d));
-            await this.ctx.store.write([[IDENTITY, next], [RESTORE, backupStart(next.version)], [RESTORED, { restore: restored ?? 0, at: 0 }], [ENROLLING, enrolling], ...queue,
+            await this.ctx.store.write([[IDENTITY, next], [RESTORE, backupStart(next.version)], [WHOLE, { id: wholeMark(next), next: backupStart(next.version) } satisfies WholeRecord], [RESTORED, { restore: restored ?? 0, at: 0 }], [ENROLLING, enrolling], ...queue,
               ...(off ? [[TAKEN_OFF, { ...off, by: this.ctx.deviceId } satisfies TakenOffRecord] as [string, unknown]] : []),
               ...(former.length ? [[FORMER, former] as [string, unknown]] : [])],
             [SIGNED, ...(former.length ? [] : [FORMER]), ...(made ? [TAKEN_OFF] : []), ...refused.map(([k]) => k)]);
@@ -1899,6 +1913,22 @@ export class Identity {
     }
   }
 
+  /** Earlier versions stopped reading a backup in at 2,000 keys and kept no note of it, so a browser
+   * without the record reads it in once more. A read under way, or due later (afterRestore), goes on
+   * as it is: each began at the first key. One whose cursor is gone goes on where it was. */
+  private async catchUp(l: LocalIdentity): Promise<void> {
+    const { store } = this.ctx;
+    const id = wholeMark(l);
+    const whole = await store.get<WholeRecord>(WHOLE);
+    const known = whole?.id === id;
+    if (known && !whole.next) return;
+    const cur = await store.get<RestoreCursor>(RESTORE);
+    const reading = cur?.version === l.version;
+    if (known && reading) return;
+    const next = reading ? cur : (known && whole.next) || backupStart(l.version);
+    await store.write([[WHOLE, { id, next } satisfies WholeRecord], [RESTORE, next]]);
+  }
+
   /** Reads the rest of the key backup in, if a restore is pending; one restore at a time. */
   private resumeRestore(): Promise<number> {
     this.restoring ??= this.restoreAll().finally(() => {
@@ -1931,8 +1961,12 @@ export class Identity {
 
   private async restorePage(): Promise<{ count: number; done: boolean; wait?: number } | undefined> {
     const l = await this.local();
-    const cur = await this.ctx.store.get<RestoreCursor>(RESTORE);
-    if (!l || !cur) return undefined;
+    if (!l) return undefined;
+    const id = wholeMark(l);
+    const whole = await this.ctx.store.get<WholeRecord>(WHOLE);
+    const known = whole?.id === id;
+    const cur = (await this.ctx.store.get<RestoreCursor>(RESTORE)) ?? (known ? whole.next : undefined);
+    if (!cur) return undefined;
     if (cur.version !== l.version) {
       await this.ctx.store.write([], [RESTORE]);
       return { count: 0, done: true };
@@ -1949,8 +1983,14 @@ export class Identity {
       // What the backup turned out not to have goes into it.
       const rest = (await this.ctx.store.list<string>('bqr:')).filter(([, ik]) => !covered.includes(ik));
       writes.push(...rest.map(([, ik]): [string, unknown] => [backupQueueKey(ik), ik]));
+      writes.push([WHOLE, { id } satisfies WholeRecord]);
       gone.push(...rest.map(([k]) => k), RESTORE);
-    } else writes.push([RESTORE, { version: cur.version, after, count: seen } satisfies RestoreCursor]);
+    } else {
+      const next: RestoreCursor = { version: cur.version, after, count: seen };
+      writes.push([RESTORE, next]);
+      // A backup read whole before stays so while it is read again (afterRestore).
+      if (!known || whole.next) writes.push([WHOLE, { id, next } satisfies WholeRecord]);
+    }
     await this.ctx.store.write(writes, gone);
     if (restored.length > 0) this.ctx.onRestored?.(restored);
     return { count: restored.length, done };

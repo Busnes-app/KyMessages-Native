@@ -632,7 +632,7 @@ function RecoveryKeyGate(props: IdentityGate) {
         {gate.backupFull && (
           <div className="chat-banner chat-banner-info" role="status">
             <ShieldAlert size={16} aria-hidden="true" />
-            <span>Your key backup is full: some messages are readable on this device but not backed up for a new one. They stay queued here.</span>
+            <span>Your key backup is full. Some messages can only be read where you already use {names.chat}, and may not be readable in a new browser or app. If you sign out here, this session ends or this browser’s data is cleared, you may not be able to read them again.</span>
           </div>
         )}
         {retry.pending && gate.state !== 'unchecked' && <PendingBanner exhausted={retry.exhausted} />}
