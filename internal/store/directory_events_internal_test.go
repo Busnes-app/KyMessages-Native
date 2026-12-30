@@ -3,97 +3,222 @@ package store
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 )
 
-func directoryEventRows(t *testing.T, s *SQLStore) (waiting, kept int) {
+func directoryEventRows(t *testing.T, s *SQLStore) (events, others int) {
 	t.Helper()
-	if err := s.db.QueryRowContext(context.Background(), `SELECT (SELECT COUNT(*) FROM directory_sync_events), (SELECT COUNT(*) FROM suite_replay_events)`).Scan(&waiting, &kept); err != nil {
+	if err := s.db.QueryRowContext(context.Background(), `SELECT (SELECT COUNT(*) FROM directory_sync_events), (SELECT COUNT(*) FROM suite_replay_events)`).Scan(&events, &others); err != nil {
 		t.Fatal(err)
 	}
-	return waiting, kept
+	return events, others
 }
 
-// spend uses id as a delivery does: a used one writes nothing.
-func spend(s *SQLStore, provider, id string) (bool, error) {
-	ctx := context.Background()
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback()
-	fresh, err := spendDirectoryEvent(ctx, s, tx, provider, id)
-	if err != nil || !fresh {
-		return false, err
-	}
-	return true, tx.Commit()
+var lastRevision atomic.Int64
+
+// deliver sends one message with a newer revision each time, so that only its ID can refuse it.
+func deliver(s *SQLStore, id string) (bool, error) { return deliverTo(s, "kyidentity", id) }
+
+func deliverTo(s *SQLStore, provider, id string) (bool, error) {
+	return s.Users().FenceDirectorySubject(context.Background(), &User{SSOProvider: provider, SSOSubject: "kid-" + id}, "https://id.example", DirectoryEvent{ID: id, Revision: lastRevision.Add(1)})
 }
 
-func TestKeepDirectoryEvents(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	s := auditTestStore(t)
-	for i := range DirectoryEventBatch + 1 {
-		if _, err := s.db.ExecContext(ctx, s.rebind(`INSERT INTO directory_sync_events (provider, event_id) VALUES ('kyidentity', ?)`), fmt.Sprintf("evt-%05d", i)); err != nil {
+// begin makes the first sweep, at 0, whose event "first" stays for good.
+func begin(t *testing.T, s *SQLStore, providers ...string) {
+	t.Helper()
+	for _, provider := range providers {
+		if _, err := deliverTo(s, provider, "first"); err != nil {
 			t.Fatal(err)
 		}
 	}
-	// Another sender's ID of the same name is another event.
-	if fresh, err := s.SuiteReplay().Record(ctx, "evt-00000", 1, 50); err != nil || !fresh {
-		t.Fatal(fresh, err)
+	if _, err := s.SuiteReplay().SweepDirectoryEvents(context.Background(), 0, 100); err != nil {
+		t.Fatal(err)
 	}
-	keep := func(expires int64, waiting, kept int) {
+}
+
+func TestSweepDirectoryEvents(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := auditTestStore(t)
+	begin(t, s, "kyidentity", "other")
+	base, notes := directoryEventRows(t, s)
+	add := func(provider, id string) {
 		t.Helper()
-		if err := s.SuiteReplay().KeepDirectoryEvents(ctx, 1, expires); err != nil {
+		if _, err := s.db.ExecContext(ctx, s.rebind(`INSERT INTO directory_sync_events (provider, event_id) VALUES (?, ?)`), provider, id); err != nil {
 			t.Fatal(err)
 		}
-		if w, k := directoryEventRows(t, s); w != waiting || k != kept {
-			t.Fatalf("%d wait and %d are kept, want %d and %d", w, k, waiting, kept)
+	}
+	for i := range DirectoryEventBatch + 1 {
+		add("kyidentity", fmt.Sprintf("evt-%05d", i))
+	}
+	const keep = 100
+	sweep := func(now int64, more bool, events, times int) {
+		t.Helper()
+		got, err := s.SuiteReplay().SweepDirectoryEvents(ctx, now, keep)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if e, n := directoryEventRows(t, s); got != more || e-base != events || n-notes != times {
+			t.Fatalf("at %d: more %v, %d events, %d times; want %v, %d, %d", now, got, e-base, n-notes, more, events, times)
 		}
 	}
-	keep(100, 1, DirectoryEventBatch+1)
-	keep(200, 0, DirectoryEventBatch+2)
-	for _, id := range []string{"evt-00000", fmt.Sprintf("evt-%05d", DirectoryEventBatch)} {
-		if fresh, err := spend(s, "kyidentity", id); err != nil || fresh {
-			t.Fatalf("%s is unused: %v %v", id, fresh, err)
-		}
+	sweep(1, true, DirectoryEventBatch+1, DirectoryEventBatch)
+	sweep(2, false, DirectoryEventBatch+1, DirectoryEventBatch+1)
+	// The time noted first stays, and the batch goes with its end.
+	sweep(100, false, DirectoryEventBatch+1, DirectoryEventBatch+1)
+	if fresh, err := deliver(s, "evt-00000"); err != nil || fresh {
+		t.Fatalf("a repeat within its time applied: %v", err)
 	}
-	if fresh, err := spend(s, "other", "evt-00001"); err != nil || !fresh {
-		t.Fatalf("another provider's event was refused: %v", err)
-	}
-	// An older version, which reads one table only, may use a moved ID again: its end stays.
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO directory_sync_events (provider, event_id) VALUES ('kyidentity', 'evt-00002')`); err != nil {
+	add("other", "evt-00000")
+	sweep(101, true, 2, 2)
+	sweep(102, false, 1, 1)
+	// A time goes only with its event: no server's Prune takes it.
+	if err := s.SuiteReplay().Prune(ctx, 1<<62); err != nil {
 		t.Fatal(err)
 	}
-	keep(300, 0, DirectoryEventBatch+3)
-	if err := s.SuiteReplay().Prune(ctx, 100); err != nil {
-		t.Fatal(err)
-	}
-	if w, k := directoryEventRows(t, s); w != 0 || k != 2 {
-		t.Fatalf("after the first end %d wait and %d are kept, want 0 and 2", w, k)
-	}
+	sweep(200, false, 1, 1)
+	sweep(201, false, 0, 0)
 }
 
-// Whatever two sweeping servers do meanwhile, an ID is used once.
-func TestDirectoryEventMovedWhileItIsRepeated(t *testing.T) {
+// Only its ID stops a -1 message and those before it from applying again, so these IDs stay for good.
+func TestSweepKeepsDirectoryEventsUpToARestore(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	s := auditTestStore(t)
-	stop := make(chan struct{})
+	const keep = 100
+	sweep := func(now int64) {
+		t.Helper()
+		if _, err := s.SuiteReplay().SweepDirectoryEvents(ctx, now, keep); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send := func(provider, id string, revision int64) {
+		t.Helper()
+		if _, err := s.Users().FenceDirectorySubject(ctx, &User{SSOProvider: provider, SSOSubject: "kid-" + id}, "https://id.example", DirectoryEvent{ID: id, Revision: revision}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	left := func(when, want string) {
+		t.Helper()
+		rows, err := s.db.QueryContext(ctx, `SELECT provider, event_id FROM directory_sync_events`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var got []string
+		for rows.Next() {
+			var provider, id string
+			if err := rows.Scan(&provider, &id); err != nil {
+				t.Fatal(err)
+			}
+			if len(id) < 8 { // not the backlog
+				got = append(got, provider+"/"+id)
+			}
+		}
+		slices.Sort(got)
+		if strings.Join(got, " ") != want {
+			t.Fatalf("%s: %v are left, want %s", when, got, want)
+		}
+	}
+	begin(t, s, "a", "b")
+	send("a", "one", 1)
+	send("b", "one", 1)
+	sweep(1000) // by a server whose clock is ahead
+	send("a", "two", -1)
+	// More IDs than one batch: the last ones get their time after the restore was there to see.
+	backlog := func(name string) {
+		t.Helper()
+		for i := range DirectoryEventBatch {
+			if _, err := s.db.ExecContext(ctx, s.rebind(`INSERT INTO directory_sync_events (provider, event_id) VALUES ('a', ?)`), fmt.Sprintf("%s-%05d", name, i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	backlog("backlog")
+	sweep(10)
+	sweep(70)
+	send("a", "three", 2)
+	sweep(1001)
+	left("before the time", "a/first a/one a/three a/two b/first b/one")
+	sweep(1100)
+	left("after 100 s", "a/first a/one a/three a/two b/first")
+	sweep(1101)
+	left("after the restore's time", "a/first a/one a/two b/first")
+	if e, _ := directoryEventRows(t, s); e != DirectoryEventBatch+4 {
+		t.Fatalf("%d events are left, want the %d from up to the restore", e, DirectoryEventBatch+4)
+	}
+	// The next restore protects what is there by then; an older one's note no longer counts.
+	send("a", "four", 3)
+	sweep(1200)
+	send("a", "five", -1)
+	backlog("another")
+	sweep(1300)
+	sweep(1310)
+	send("a", "six", 4)
+	sweep(1311)
+	sweep(5000)
+	left("after a second restore", "a/first a/five a/four a/one a/two b/first")
+	if e, _ := directoryEventRows(t, s); e != 2*DirectoryEventBatch+6 {
+		t.Fatalf("%d events are left, want the %d from up to the second restore", e, 2*DirectoryEventBatch+6)
+	}
+	if fresh, err := deliverTo(s, "a", "five"); err != nil || fresh {
+		t.Fatalf("a restore's message applied twice: %v", err)
+	}
+}
+
+// A suite partner's event ID has no effect on directory messages, whatever it says.
+func TestSuiteEventIDsLeaveDirectoryEventsAlone(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := auditTestStore(t)
+	for _, id := range []string{"evt-1", "directory:kyidentity:evt-1", "directorykyidentityevt-1", "directory kyidentity evt-1"} {
+		if fresh, err := s.SuiteReplay().Record(ctx, id, 1, 2); err != nil || !fresh {
+			t.Fatal(fresh, err)
+		}
+	}
+	if fresh, err := deliver(s, "evt-1"); err != nil || !fresh {
+		t.Fatalf("a new message was taken for a repeat: %v", err)
+	}
+	if _, err := s.SuiteReplay().SweepDirectoryEvents(ctx, 200, 100); err != nil {
+		t.Fatal(err)
+	}
+	if fresh, err := deliver(s, "evt-1"); err != nil || fresh {
+		t.Fatalf("a repeat applied: %v", err)
+	}
+}
+
+// Whatever two sweeping servers do meanwhile, a message within its time applies once.
+func TestDirectoryEventsAreSweptWhileTheyRepeat(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := auditTestStore(t)
+	begin(t, s, "kyidentity")
+	const old = 200
+	for i := range old {
+		if _, err := s.db.ExecContext(ctx, s.rebind(`INSERT INTO directory_sync_events (provider, event_id) VALUES ('kyidentity', ?)`), fmt.Sprint("old-", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.SuiteReplay().SweepDirectoryEvents(ctx, 1, 100); err != nil {
+		t.Fatal(err)
+	}
 	var sweeps, senders sync.WaitGroup
+	stop := make(chan struct{})
 	for range 2 {
 		sweeps.Go(func() {
 			for {
+				if _, err := s.SuiteReplay().SweepDirectoryEvents(ctx, 150, 100); err != nil {
+					t.Error(err)
+					return
+				}
 				select {
 				case <-stop:
 					return
 				default:
-				}
-				if err := s.SuiteReplay().KeepDirectoryEvents(ctx, 1, 100); err != nil {
-					t.Error(err)
-					return
 				}
 			}
 		})
@@ -104,7 +229,7 @@ func TestDirectoryEventMovedWhileItIsRepeated(t *testing.T) {
 		senders.Go(func() {
 			for range 3 {
 				for i := range ids {
-					fresh, err := spend(s, "kyidentity", fmt.Sprint("evt-", i))
+					fresh, err := deliver(s, fmt.Sprint("evt-", i))
 					if err != nil {
 						t.Error(err)
 						return
@@ -121,7 +246,10 @@ func TestDirectoryEventMovedWhileItIsRepeated(t *testing.T) {
 	sweeps.Wait()
 	for i := range used {
 		if n := used[i].Load(); n != 1 {
-			t.Errorf("event %d was used %d times", i, n)
+			t.Errorf("event %d applied %d times", i, n)
 		}
+	}
+	if e, _ := directoryEventRows(t, s); e != ids+1 {
+		t.Errorf("%d events are left, want the first and the %d new ones", e, ids)
 	}
 }

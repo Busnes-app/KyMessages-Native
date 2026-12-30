@@ -341,22 +341,36 @@ func TestDirectoryMessagesAfterTheCleanUp(t *testing.T) {
 		{"00000000-0000-4000-8000-000000000001", "kid-ada", "kid-ben"},
 		{"00000000-0000-4000-8000-000000000002", "kid-cleo", "kid-dan"},
 	}
-	created, restored := map[string]string{}, map[string]string{}
+	const keep = 1000
+	sweep := func(now int64) {
+		t.Helper()
+		if _, err := d.st.SuiteReplay().SweepDirectoryEvents(ctx, now, keep); err != nil {
+			t.Fatal(err)
+		}
+		d.restart()
+		d.client.SetTenancy(config.TenancyConfig{Mode: config.TenancyMulti, StaffOrgID: "00000000-0000-4000-8000-000000000009"})
+	}
+	active := func(subject string) bool {
+		u := d.user(subject)
+		return u != nil && u.Status == "active"
+	}
+	created, late, before, restored := map[string]string{}, map[string]string{}, map[string]string{}, map[string]string{}
 	for _, p := range people {
 		if _, err := d.st.Chat().EnsureTenant(ctx, p.org); err != nil {
 			t.Fatal(err)
 		}
-		created[p.org], restored[p.org] = uuid.NewString(), uuid.NewString()
+		created[p.org], late[p.org], before[p.org], restored[p.org] = uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
+		d.must("user.created", inOrg(p.org, p.back, true, 1))
+	}
+	sweep(0) // what is there by now stays
+	for _, p := range people {
 		repeat(created[p.org], "user.created", inOrg(p.org, p.removed, true, 1))
-		if d.user(p.removed) == nil {
+		if !active(p.removed) {
 			t.Fatal("no account was created")
 		}
 		d.must("user.deleted", inOrg(p.org, p.removed, false, 3))
-		d.must("user.created", inOrg(p.org, p.back, true, 1))
-		repeat(restored[p.org], "user.updated", inOrg(p.org, p.back, false, -1))
-		d.must("user.updated", inOrg(p.org, p.back, true, 2))
+		repeat(late[p.org], "user.updated", inOrg(p.org, p.removed, true, 2))
 	}
-	const end = 1000
 	check := func(when string) {
 		t.Helper()
 		for _, p := range people {
@@ -367,38 +381,40 @@ func TestDirectoryMessagesAfterTheCleanUp(t *testing.T) {
 			}
 		}
 	}
-	for _, step := range []struct {
-		when  string
-		prune int64
-	}{{"moved", 0}, {"just before the end", end - 1}} {
-		if err := d.st.SuiteReplay().KeepDirectoryEvents(ctx, 0, end); err != nil {
-			t.Fatal(err)
-		}
-		if err := d.st.SuiteReplay().Prune(ctx, step.prune); err != nil {
-			t.Fatal(err)
-		}
-		d.restart()
-		d.client.SetTenancy(config.TenancyConfig{Mode: config.TenancyMulti, StaffOrgID: "00000000-0000-4000-8000-000000000009"})
-		// Only its ID stops a -1 repeat: its revision always applies.
+	sweep(1)
+	sweep(keep)
+	for _, p := range people {
+		// Within its time the ID alone refuses a repeat, whatever it says.
+		repeat(late[p.org], "user.created", inOrg(p.org, p.removed, true, 4))
+	}
+	check("within the time")
+	sweep(keep + 1)
+	check("after the clean-up")
+
+	// A -1 always applies and lowers the revision: only their IDs stop it and what came before it.
+	for _, p := range people {
+		repeat(before[p.org], "user.updated", inOrg(p.org, p.back, false, 5))
+		repeat(restored[p.org], "user.updated", inOrg(p.org, p.back, true, -1))
+	}
+	for _, now := range []int64{2 * keep, 20 * keep} {
+		sweep(now)
 		for _, p := range people {
-			repeat(restored[p.org], "user.updated", inOrg(p.org, p.back, false, -1))
-			if u := d.user(p.back); u == nil || u.Status != "active" {
-				t.Fatalf("%s: a repeat was not recognised: %+v", step.when, u)
+			repeat(before[p.org], "user.updated", inOrg(p.org, p.back, false, 5))
+			if !active(p.back) {
+				t.Fatalf("at %d: a message from before the restore applied again", now)
 			}
 		}
-		check(step.when)
 	}
-	if err := d.st.SuiteReplay().KeepDirectoryEvents(ctx, 0, end); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.st.SuiteReplay().Prune(ctx, end); err != nil {
-		t.Fatal(err)
-	}
-	check("after the clean-up")
 	for _, p := range people {
-		d.must("user.created", inOrg(p.org, p.removed, true, 4))
-		if d.user(p.removed) == nil {
-			t.Fatal("a newer creation was refused after the clean-up")
+		d.must("user.updated", inOrg(p.org, p.back, false, 2))
+		repeat(restored[p.org], "user.updated", inOrg(p.org, p.back, true, -1))
+		if active(p.back) {
+			t.Fatal("a restore's message applied again")
+		}
+		// Its ID is gone, so a newer revision decides.
+		repeat(late[p.org], "user.created", inOrg(p.org, p.removed, true, 4))
+		if !active(p.removed) {
+			t.Fatal("an ID was still there after the clean-up")
 		}
 	}
 }

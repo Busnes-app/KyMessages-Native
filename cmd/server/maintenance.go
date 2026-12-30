@@ -33,8 +33,8 @@ func leasedJobs(st store.Store) jobGate {
 	}
 }
 
-// maintenanceLoop deletes expired QR pairings, suite replay IDs (those of directory messages too), expired sessions and stale
-// end-to-end encryption mail once a minute. done closes between ticks,
+// maintenanceLoop deletes expired QR pairings, suite replay IDs, the IDs of old directory
+// messages, expired sessions and stale end-to-end encryption mail once a minute. done closes between ticks,
 // so shutdown can wait for it before the store closes.
 // It also prunes the counted limits, spent challenges and lobby sessions;
 // keepIdleGuests (nil: never) says when idle lobby sessions must stay. Audit rows go after
@@ -43,6 +43,7 @@ func maintenanceLoop(ctx context.Context, st store.Store, gate jobGate, auditDay
 	defer close(done)
 	audit := auditSweep{days: auditDays}
 	var sessions sessionSweep
+	var directory directorySweep
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for {
@@ -53,7 +54,7 @@ func maintenanceLoop(ctx context.Context, st store.Store, gate jobGate, auditDay
 			if gate(ctx, "maintenance", time.Minute) {
 				sweepPairings(ctx, st)
 				sweepSuiteReplay(ctx, st)
-				sweepDirectoryEvents(ctx, st, time.Now())
+				directory.run(ctx, st, time.Now())
 				sweepE2EEMailbox(ctx, st)
 				audit.run(ctx, st, time.Now())
 				sessions.run(ctx, st, time.Now())
@@ -88,17 +89,29 @@ func sweepSuiteReplay(ctx context.Context, st store.Store) {
 }
 
 // directoryEventKeep is how long a repeat of a directory message is recognised by its ID. KyIdentity
-// keeps a delivered message for 7 days. What a person's newest message is, is kept elsewhere and
-// for good (directory_sync_state).
+// keeps a delivered message for 7 days. The IDs from before a restore of it stay. Which message is
+// the newest for a person is kept elsewhere and for good (directory_sync_state).
 const directoryEventKeep = 14 * 24 * time.Hour
 
-// sweepDirectoryEvents gives the IDs of directory messages their end; sweepSuiteReplay deletes
-// them then.
-func sweepDirectoryEvents(ctx context.Context, st store.Store, now time.Time) {
+// directorySweep deletes the IDs of old directory messages, a batch per run. Once no batch is full
+// the next run is due an hour later: each reads the whole table.
+type directorySweep struct{ next time.Time }
+
+func (d *directorySweep) run(ctx context.Context, st store.Store, now time.Time) {
+	if now.Before(d.next) {
+		return
+	}
 	run, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if err := st.SuiteReplay().KeepDirectoryEvents(run, now.Unix(), now.Add(directoryEventKeep).Unix()); err != nil && ctx.Err() == nil {
-		log.Printf("[JOBS] sweep of directory message IDs failed: %v", err)
+	more, err := st.SuiteReplay().SweepDirectoryEvents(run, now.Unix(), int64(directoryEventKeep/time.Second))
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Printf("[JOBS] sweep of directory message IDs failed: %v", err)
+		}
+		return
+	}
+	if !more {
+		d.next = now.Add(time.Hour)
 	}
 }
 

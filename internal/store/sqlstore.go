@@ -584,14 +584,20 @@ func (u *userStore) directoryWrite(ctx context.Context, user *User, ev Directory
 		return false, errors.New("managed directory requires installer authority")
 	}
 
-	if fresh, err := spendDirectoryEvent(ctx, u.store, tx, user.SSOProvider, ev.ID); err != nil || !fresh {
+	// Every delivered event ID is kept, applied or not, until SweepDirectoryEvents. A -1 resend
+	// resets the revision order, which would otherwise make an earlier event eligible to apply again.
+	res, err := tx.ExecContext(ctx, u.store.rebind(`INSERT INTO directory_sync_events (provider, event_id) VALUES (?, ?) ON CONFLICT (provider, event_id) DO NOTHING`), user.SSOProvider, ev.ID)
+	if err != nil {
+		return false, err
+	}
+	if rows, err := res.RowsAffected(); err != nil || rows == 0 {
 		return false, err
 	}
 	var restoreBump int64
 	if ev.Revision == -1 {
 		restoreBump = 1
 	}
-	res, err := tx.ExecContext(ctx, u.store.rebind(`INSERT INTO directory_sync_state (provider, subject, revision, restore_generation) VALUES (?, ?, ?, ?)
+	res, err = tx.ExecContext(ctx, u.store.rebind(`INSERT INTO directory_sync_state (provider, subject, revision, restore_generation) VALUES (?, ?, ?, ?)
 ON CONFLICT (provider, subject) DO UPDATE SET revision = excluded.revision,
     restore_generation = directory_sync_state.restore_generation + excluded.restore_generation
 WHERE directory_sync_state.revision < excluded.revision OR excluded.revision = -1`), user.SSOProvider, user.SSOSubject, ev.Revision, restoreBump)
@@ -696,7 +702,11 @@ func (u *userStore) ResetDirectoryMFA(ctx context.Context, user *User, issuer st
 	if managed != 0 {
 		return false, errors.New("managed directory requires installer authority")
 	}
-	if fresh, err := spendDirectoryEvent(ctx, u.store, tx, user.SSOProvider, ev.ID); err != nil || !fresh {
+	res, err := tx.ExecContext(ctx, u.store.rebind(`INSERT INTO directory_sync_events (provider, event_id) VALUES (?, ?) ON CONFLICT (provider, event_id) DO NOTHING`), user.SSOProvider, ev.ID)
+	if err != nil {
+		return false, err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
 		return false, err
 	}
 	key := fmt.Sprintf("revision:%d", ev.Revision)
