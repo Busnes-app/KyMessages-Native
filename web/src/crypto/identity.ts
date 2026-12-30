@@ -13,7 +13,7 @@
 import { InboundGroupSession } from './index';
 import { b64, ensurePQC, pqc, PQCUnavailable, unb64, type BackupRef, type BotDevice, type Hybrid } from '../pqc/index';
 import type { CryptoStore, HistoryStore } from './store';
-import { backupCoverKey, backupQueueKey, backupRefusedKey, Conflict, IdentityMoved, inboundKey, isObj, isStr, isTransient, parseJSON, sleep, standing, TakenOff, Transient, worthBackup, type InboundRecord } from './records';
+import { backupCoverKey, backupQueueKey, backupRefusedKey, Conflict, IdentityMoved, inboundKey, isObj, isStr, isTransient, parseJSON, placeKey, sleep, standing, TakenOff, Transient, worthBackup, type InboundRecord } from './records';
 import { names } from '../brand';
 
 /** The two 32-byte secrets (unpadded base64) derived from the keyring subkey that wrap the master
@@ -501,8 +501,9 @@ async function openBackupPage(store: Pick<CryptoStore, 'get'>, pickleKey: Uint8A
     const key = inboundKey(e.sender_key, e.session_id);
     const known = await store.get<InboundRecord>(key);
     // What this device can read already is not opened again, but for a key it waits to put back
-    // (afterRestore): only an entry that opens shows that the backup has it.
-    if (known && known.room_id === e.room_id && known.first_index <= e.first_index && !(await store.get(refillKey(key)))) continue;
+    // (afterRestore), as only an entry that opens shows that the backup has it, and for one that
+    // stands lower than an entry can (standing).
+    if (known && known.room_id === e.room_id && known.first_index <= e.first_index && standing(known) >= 2 && !(await store.get(refillKey(key)))) continue;
     const rec = openEntry(seeds, pickleKey, e);
     if (!rec) continue;
     if (known && (known.room_id !== rec.room_id || known.sender_user !== rec.sender_user || known.sender_device !== rec.sender_device)) continue;
@@ -510,14 +511,15 @@ async function openBackupPage(store: Pick<CryptoStore, 'get'>, pickleKey: Uint8A
     const cover = await store.get<InboundRecord>(coverKey);
     if (known && rec.first_index <= known.first_index) covered.push(key);
     if (cover && rec.first_index <= cover.first_index) covered.push(coverKey);
-    if (known && known.first_index <= rec.first_index) continue;
-    if (known && standing(known) > standing(rec)) {
-      // The copy that stands higher stays in charge of what it covers; the backup's earlier reach
-      // is kept beside it, for older messages only.
-      if (cover && cover.first_index <= rec.first_index) continue;
-      writes.push([coverKey, rec]);
-    } else {
-      writes.push([key, rec]);
+    const placed = placeKey(known, cover, rec);
+    if (!placed.primary && !placed.cover) continue;
+    if (placed.primary) writes.push([key, placed.primary]);
+    if (placed.cover) writes.push([coverKey, placed.cover]);
+    if (known && placed.primary && known.first_index < rec.first_index) {
+      // The backup's own copy is in charge now. The one it moved aside reaches further back than the
+      // backup does, so that one goes there, from its new place.
+      covered.push(key);
+      if (placed.cover && worthBackup(placed.cover)) writes.push([backupQueueKey(coverKey), coverKey]);
     }
     restored.push(e.session_id);
   }

@@ -17,7 +17,7 @@ import { Account, GroupSession, InboundGroupSession, Session, verifyEd25519 } fr
 import { appended, BOT_COUNT_MAX, COUNT_STEP_MAX, FORMER, Identity, Rollback, signableCount, validBotList, type BotDeviceList, type TrustedMaster, type IdentityChange, type IdentityServer, type IdentityStatus, type KeyringWrapSecrets, type MasterKeyRecord, type PairingJoin, type PairingOffer } from './identity';
 import { names } from '../brand';
 import { pqc, type BotDevice, type CallKeyRef, type Hybrid, type RoomKeyRef } from '../pqc/index';
-import { backupCoverKey, backupQueueKey, IdentityMoved, inboundKey, isObj, isStr, isTransient, OLDER, parseJSON, REPLAY, revisionKey, seenKey, standing, Transient, versionAfter, worthBackup, versionOf, type InboundRecord, type RevisionRecord } from './records';
+import { backupCoverKey, backupQueueKey, IdentityMoved, inboundKey, isObj, isStr, isTransient, OLDER, parseJSON, placeKey, REPLAY, revisionKey, seenKey, standing, Transient, versionAfter, worthBackup, versionOf, type InboundRecord, type RevisionRecord } from './records';
 import type { CryptoStore } from './store';
 import { UnsentMessages, type UnsentMessage } from './unsent';
 
@@ -1735,27 +1735,9 @@ export class CryptoEngine {
       };
       if (!known) return { sessionId: k.session_id, key, record };
       if (!same) return undefined;
-      // The copy that stands higher (standing) is the primary, at an equal index too. It never gives
-      // way to a lower one: that would read later messages as less than they are, let an unvouched
-      // device speak for the sender, or keep the key out of the backup. What only the lower one
-      // reaches, it reads as the cover, for older messages only.
-      const had = standing(known);
-      const has = standing(record);
-      const earlier = record.first_index < known.first_index;
-      // There is one cover: another takes its place only if nothing is lost by it.
-      const asCover = async (c: InboundRecord): Promise<InboundRecord | undefined> => {
-        const cur = await this.store.get<InboundRecord>(backupCoverKey(sender.curve25519, session.sessionId));
-        if (!cur) return c;
-        const better = c.first_index < cur.first_index || standing(c) > standing(cur);
-        return better && c.first_index <= cur.first_index && standing(c) >= standing(cur) ? c : undefined;
-      };
-      if (has > had) return { sessionId: k.session_id, key, record, cover: known.first_index < record.first_index ? await asCover(known) : undefined };
-      if (has < had) {
-        const cover = earlier ? await asCover(record) : undefined;
-        return cover && { sessionId: k.session_id, key, cover };
-      }
-      if (earlier) return { sessionId: k.session_id, key, record };
-      if (has > 0 && known.outside && !outside) {
+      const placed = placeKey(known, await this.store.get<InboundRecord>(backupCoverKey(sender.curve25519, k.session_id)), record);
+      if (placed.primary || placed.cover) return { sessionId: k.session_id, key, record: placed.primary, cover: placed.cover };
+      if (standing(record) > 0 && standing(record) === standing(known) && known.outside && !outside) {
         const { outside: _, ...lifted } = known;
         return { sessionId: k.session_id, key, record: lifted };
       }

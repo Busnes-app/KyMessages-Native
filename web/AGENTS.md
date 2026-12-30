@@ -116,7 +116,7 @@ Owns user interface components, service worker caching, PWA installation manifes
   from the send's own query (`verifiedDevices(ids, self)`), is cross-signed and listed by the
   identity published now (an `IdentityMoved` pin sync also reads as `NotVerified`); `roomKey`
   keeps a vouched Olm copy in charge of what it covers (an unvouched or earlier one only
-  becomes the `inb:` cover), and a vouched copy supersedes an unvouched or restored primary; `records.ts` `standing` is the one order for all copies, for arrivals and restored pages. `engine.ownDeviceVerified(id, signal)`
+  becomes the `inb:` cover), and a vouched copy supersedes an unvouched or restored primary; `records.ts` `standing` is the one order for all copies, and `placeKey` the one rule for where a copy goes, for arrivals and restored pages: never place one by other code. `engine.ownDeviceVerified(id, signal)`
   reads only the user's own entry, with the signal on the lock wait and the request. Pin sync adopts a differing pin only as an accepted change
   from exactly this device's pin (rewriting a prompt for another key to change from the new pin),
   otherwise keeps the synced pin and a local pending change,

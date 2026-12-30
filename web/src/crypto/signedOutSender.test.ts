@@ -4,8 +4,8 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { CryptoEngine, type RoomInner } from './engine';
 import { FakeKeyServer, TENANT } from './fakeKeyServer';
 import { heldOnlyHere } from './identity';
-import { loadCryptoSync } from './index';
-import { backupQueueKey, type InboundRecord } from './records';
+import { InboundGroupSession, loadCryptoSync } from './index';
+import { backupCoverKey, backupQueueKey, type InboundRecord } from './records';
 import { deleteCryptoStores, openCryptoStore, type CryptoStore } from './store';
 import { loadPQCFrom, pqc } from '../pqc/index';
 import { openMessage } from '../chat/e2ee';
@@ -70,6 +70,14 @@ const unsigned = (i: number) => { delete (mail()[i].sender_keys as { master_sign
 const primary = async (d: Device) => (await d.store.list<InboundRecord>('in:')).filter(([, r]) => r.sender_user === 'u_alice')[0];
 const covers = async (d: Device) => (await d.store.list<InboundRecord>('inb:')).map(([, r]) => r);
 const keys = async (d: Device) => (await d.store.list<InboundRecord>('in:')).map(([, r]) => r).filter((r) => r.sender_user === 'u_alice');
+const repickle = (pickle: string, from: Uint8Array, to: Uint8Array) => {
+  const s = InboundGroupSession.fromPickle(pickle, from);
+  try {
+    return s.pickle(to);
+  } finally {
+    s.free();
+  }
+};
 async function newBrowser() {
   const next = await device('u_bob');
   await next.e.restoreIdentity(bob.recoveryKey);
@@ -179,6 +187,64 @@ describe('a key from a device that signed out before it was read', () => {
     await next.e.restoreIdentity(bob.recoveryKey);
     expect((await primary(next))[1]).toMatchObject({ first_index: 4, verified: true });
     expect(await covers(next)).toMatchObject([{ first_index: 0, vouched: true, from_backup: true }]);
+  });
+
+  /** A new browser of Bob's that holds copies of a session beside the backup's one, from `entry` on. */
+  async function restoredBeside(entry: number, marked: boolean, held: Partial<InboundRecord>, cover?: Partial<InboundRecord>) {
+    const ms: { id: string; room_id: string; sender_id: string; body: string }[] = [];
+    for (let i = 0; i < 3; i++) {
+      if (i > 0) await reshare();
+      ms.push({ ...at(await hello()), id: `m${i}` });
+    }
+    await signOut(alice);
+    const all = mail().splice(0);
+    // The same session read from each of its messages on, by a browser of its own.
+    const copies: InboundRecord[] = [];
+    let k = '';
+    for (const m of all) {
+      for (const [ik] of await bob.store.list('in:')) await bob.store.write([], [ik]);
+      mail().push(m);
+      await bob.e.receive();
+      const [ik, r] = await primary(bob);
+      copies.push(r);
+      k = ik;
+    }
+    const { vouched: _, ...plain } = copies[entry];
+    await bob.store.write([[k, marked ? copies[entry] : { ...plain, verified: true }], [backupQueueKey(k), k]]);
+    server.backups.clear();
+    await bob.e.finishBackup();
+    // Pickles open with the key of their own browser, so the copies are read in anew.
+    const next = await device('u_bob');
+    const pick = (r: Partial<InboundRecord>): InboundRecord => {
+      const { vouched: _v, ...rest } = copies[r.first_index!];
+      return { ...rest, pickle: repickle(copies[r.first_index!].pickle, bobKey, nextKey), ...r };
+    };
+    const [bobKey, nextKey] = [await bob.store.pickleKey(), await next.store.pickleKey()];
+    await next.store.write([[k, pick(held)], [backupQueueKey(k), k], ...(cover ? [[backupCoverKey(copies[0].sender_key, k.split(':')[2]), pick(cover)] as [string, unknown]] : [])]);
+    await next.e.restoreIdentity(bob.recoveryKey);
+    return { next, ms };
+  }
+
+  it('an earlier marked entry of the backup never takes the place of a cover without the mark', async () => {
+    const { next, ms } = await restoredBeside(0, true, { first_index: 2, verified: true }, { first_index: 1, verified: true, from_backup: true });
+    expect((await primary(next))[1]).toMatchObject({ first_index: 2, verified: true });
+    expect(await covers(next)).toMatchObject([{ first_index: 1, verified: true, from_backup: true }]);
+    expect((await covers(next))[0].vouched).toBeUndefined();
+    expect((await next.e.decrypt(ms[1])).state).toBe('decrypted');
+  });
+
+  it.each<[string, Partial<InboundRecord>, boolean]>([
+    ['an unverified', { verified: false }, false],
+    ['a marked', { verified: false, vouched: true }, true],
+  ])('an entry without the mark takes over from %s copy that reaches further back', async (_, held, saved) => {
+    const { next, ms } = await restoredBeside(1, false, { first_index: 0, ...held });
+    expect((await primary(next))[1]).toMatchObject({ first_index: 1, verified: true, from_backup: true });
+    expect(await covers(next)).toMatchObject([{ first_index: 0, ...held }]);
+    expect(await next.e.decrypt(ms[1])).toMatchObject({ state: 'decrypted', proven: true });
+    expect(await next.e.decrypt(ms[0])).toMatchObject({ state: 'decrypted', proven: false });
+    // The copy it moved aside still goes to the backup, if it belongs there.
+    await next.e.finishBackup();
+    expect((await (await newBrowser()).e.decrypt(ms[0])).state).toBe(saved ? 'decrypted' : 'failed');
   });
 
   it('never decides which edit is the newest, here or after a restore', async () => {

@@ -1190,7 +1190,7 @@ describe('Round 3: key backup caps and generations', () => {
     // As the earlier version left it: the first 2,000 read in, but 300 that do not open; no mark, no cursor.
     const store = await openCryptoStore('alice_laptop');
     const [[own]] = (await store.list('in:')).filter(([, r]) => (r as { room_id: string }).room_id === 'r1');
-    await store.write(many.slice(300).map((e) => [`in:${e.sender_key}:${e.session_id}`, { room_id: 'a', first_index: 0 }]), ['backup:whole', own]);
+    await store.write(many.slice(300).map((e) => [`in:${e.sender_key}:${e.session_id}`, { room_id: 'a', first_index: 0, verified: true, from_backup: true }]), ['backup:whole', own]);
     expect(await read(laptop, m)).toMatch(/^waiting/);
     asked.length = 0;
     opens.mockClear();
