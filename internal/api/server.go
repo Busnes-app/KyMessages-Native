@@ -195,11 +195,20 @@ func (s *Server) tracked(h http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// finishCountsTimeout is short: a count is a statistic, and a database that is down may stay down.
+const finishCountsTimeout = 5 * time.Second
+
 // WaitDetached blocks until every request that detached from its connection has finished. It is
 // called after http.Server.Shutdown and before the store is closed: pairing, the key pin and a
 // deposit all keep writing after their connection is gone, and a closed store under them leaves
-// a key pinned on disk with no row recording it.
+// a key pinned on disk with no row recording it. The direct calls counted but not stored yet get
+// finishCountsTimeout first.
 func (s *Server) WaitDetached() {
+	if s.calls != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), finishCountsTimeout)
+		s.calls.FinishCounts(ctx)
+		cancel()
+	}
 	c := s.detached.signal()
 	c.L.Lock()
 	for s.detached.n > 0 {

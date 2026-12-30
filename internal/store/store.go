@@ -670,9 +670,9 @@ type ChatStore interface {
 	// DeferUnrecordedCallRoom notes a "not found" for a room whose server nobody knows: it stays
 	// queued and is tried again after a growing pause (call_server.go).
 	DeferUnrecordedCallRoom(ctx context.Context, e CallEviction) error
-	// CountBlockedPair adds one pair of people whose direct link never worked to now's day (UTC),
-	// and one call with the call's first such pair; BlockedCalls lists the days since, oldest first.
-	CountBlockedPair(ctx context.Context, now time.Time, firstOfCall bool) error
+	// CountDirectCalls adds n to the direct calls of day (UTC, YYYY-MM-DD); after ErrCountUnknown it may be stored
+	// already. BlockedCalls lists the days since, oldest first.
+	CountDirectCalls(ctx context.Context, day string, n DirectCalls) error
 	BlockedCalls(ctx context.Context, since time.Time) ([]BlockedCallsDay, error)
 	// ForgetCallRooms drops what is queued and recorded for rooms on a server shut down for good.
 	ForgetCallRooms(ctx context.Context, set CallRoomSet, lease LeaseHold, actor string, apply bool) (CallServerRecords, error)

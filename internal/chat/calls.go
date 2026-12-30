@@ -106,8 +106,8 @@ type activeCall struct {
 
 	held map[string]heldPlace // userID -> their place in a direct call after a lost connection
 
-	pairs   map[[2]string]*directPair // the direct links between people who are here, by their users in order
-	blocked bool                      // a pair of this call was counted (countBlockedPair)
+	pairs  map[[2]string]*directPair // the direct links between people who are here, by their users in order
+	direct directCount               // what blocked_calls.go counted of this call
 }
 
 type callPeer struct {
@@ -143,7 +143,7 @@ type CallManager struct {
 	mu        sync.Mutex
 	calls     map[string]*activeCall       // roomID -> call
 	userCalls map[string]map[string]string // userID -> roomID -> peerID
-	blocked   blockedToday                 // what countBlockedPair counted today
+	counted   countedToday                 // the direct calls counted today (blocked_calls.go)
 	// unavailableTried is the evictAllUnavailable pass that last tried each room, and
 	// unavailableFailed the rooms whose last attempt failed on their own (call_unavailable.go).
 	// unavailableRoomTimeout, when set, replaces defaultUnavailableRoomTimeout.
@@ -159,6 +159,18 @@ type CallManager struct {
 	retireLocks map[string]*retireLock        // roomID -> serializes that call's room retirements
 	revoking    map[string]*time.Timer        // userID -> retry of a revocation's durable queueing
 
+	// blocked_calls.go: the numbers per day not stored yet, how often some were lost for good, and
+	// the first pause before they are tried again.
+	countsDue     map[string]store.DirectCalls
+	countsStoring bool
+	countsLost    int
+	countRetry    time.Duration
+	counting      sync.WaitGroup
+	countsClosed  bool               // FinishCounts was called
+	countsClosing chan struct{}      // closed then
+	countsCtx     context.Context    // ends when there is no more time to store counts
+	endCounts     context.CancelFunc // ends it
+
 	serving atomic.Pointer[func() bool] // call_serving.go; nil serves
 }
 
@@ -173,7 +185,10 @@ func NewCallManager(chatStore store.ChatStore, hub *Hub, livekit *rtc.Client, st
 		reconcileTimeout: 10 * time.Second,
 		calls:            make(map[string]*activeCall),
 		userCalls:        make(map[string]map[string]string),
+		countRetry:       2 * time.Second,
+		countsClosing:    make(chan struct{}),
 	}
+	m.countsCtx, m.endCounts = context.WithCancel(context.Background())
 	if hub != nil {
 		hub.SetCallFrameHandler(m.HandleClientFrame)
 		hub.callNoAnswer = m.markNoAnswer
@@ -1241,7 +1256,7 @@ func (m *CallManager) HandleClientFrame(ctx context.Context, userID string, _ bo
 	case ClientFrameCallMigrated:
 		m.handleMigratedAck(userID, frame)
 	case ClientFrameCallLinkFailed:
-		m.countBlockedPair(ctx, userID, frame)
+		m.countBlockedPair(userID, frame)
 	}
 }
 
@@ -1302,7 +1317,9 @@ func (m *CallManager) handleSignal(ctx context.Context, userID string, frame Cli
 	callID := c.session.ID
 	targetUserID := toPeer.UserID
 	fromPeerID := fromPeer.PeerID
-	c.noteSignalLocked(userID, targetUserID, frame.Kind)
+	if c.noteSignalLocked(userID, targetUserID, frame.Kind) {
+		m.countTriedLocked(c, userID, targetUserID)
+	}
 	m.mu.Unlock()
 
 	ev := Event{
