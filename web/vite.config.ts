@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { hostedWorker } from './hostedWorker';
 
 // Only KY_BRAND=krotri (our private hosted build) selects Krotri; anything else is Ky (ky-ui
 // README "Brand"). The alias swaps every import of ky-ui's brand.json and brand-build.json for
@@ -19,6 +20,10 @@ const staticBrand = (): Plugin => ({
   writeBundle({ dir = 'dist' }) {
     const path = join(dir, 'manifest.json');
     writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf8')), ...brand.manifest }, null, 2) + '\n');
+    if (suffix) {
+      const worker = join(dir, 'sw.js');
+      writeFileSync(worker, hostedWorker(readFileSync(worker, 'utf8')));
+    }
   },
 });
 

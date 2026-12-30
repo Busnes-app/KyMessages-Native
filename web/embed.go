@@ -42,6 +42,10 @@ func Handler() http.Handler {
 		f, err := sub.Open(path)
 		if err == nil {
 			_ = f.Close()
+			if path == "sw.js" {
+				// No cache on the way may hold back a new service worker.
+				w.Header().Set("Cache-Control", "no-cache")
+			}
 			fileServer.ServeHTTP(w, r)
 			return
 		}

@@ -6,4 +6,5 @@ web/src/theme\.ts:^const BRAND_OPTIONS = profile === 'krotri'$  # the build prof
 web/src/components/LicenseFooter\.tsx:^  return profile === 'krotri'  # the build profile ID, not copy
 web/browser/gallery\.mjs:krotri  # the CI brand gallery selects and checks each build by its profile ID; a test tool, not shipped
 web/src/chat/searchIndex\.ts:^const shows = \(h: SearchHit\) => profile !== 'krotri'  # the build profile ID, not copy
+web/src/pages/Chat\.tsx:onToggleRoomTitles=\{profile === 'krotri' \? undefined  # the build profile ID, not copy
 web/src/chat/types\.ts:^  return profile === 'krotri' && m\.encoding !==  # the build profile ID, not copy
