@@ -245,6 +245,42 @@ func TestAuditSweep(t *testing.T) {
 	left(0, "an hour after it")
 }
 
+// The ID of a directory message goes 14 days after it came, not before.
+func TestDirectoryEventSweep(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, config.DatabaseConfig{Driver: "sqlite", DSN: filepath.Join(t.TempDir(), "t.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	person := &store.User{SSOProvider: "kyidentity", SSOSubject: "kid-a"}
+	// -1 always applies, so only the ID stops a repeat.
+	send := func() bool {
+		t.Helper()
+		applied, err := st.Users().FenceDirectorySubject(ctx, person, "https://id.example", store.DirectoryEvent{ID: "evt-1", Revision: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return applied
+	}
+	if !send() {
+		t.Fatal("the first delivery was refused")
+	}
+	now := time.Now()
+	sweepDirectoryEvents(ctx, st, now)
+	for _, step := range []struct {
+		at      time.Duration
+		applies bool
+	}{{14*24*time.Hour - time.Minute, false}, {14*24*time.Hour + time.Minute, true}} {
+		if err := st.SuiteReplay().Prune(ctx, now.Add(step.at).Unix()); err != nil {
+			t.Fatal(err)
+		}
+		if got := send(); got != step.applies {
+			t.Fatalf("after %s: applied = %v", step.at, got)
+		}
+	}
+}
+
 func TestSessionSweep(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(ctx, config.DatabaseConfig{Driver: "sqlite", DSN: filepath.Join(t.TempDir(), "t.db")})

@@ -33,7 +33,7 @@ func leasedJobs(st store.Store) jobGate {
 	}
 }
 
-// maintenanceLoop deletes expired QR pairings, suite replay IDs, expired sessions and stale
+// maintenanceLoop deletes expired QR pairings, suite replay IDs (those of directory messages too), expired sessions and stale
 // end-to-end encryption mail once a minute. done closes between ticks,
 // so shutdown can wait for it before the store closes.
 // It also prunes the counted limits, spent challenges and lobby sessions;
@@ -53,6 +53,7 @@ func maintenanceLoop(ctx context.Context, st store.Store, gate jobGate, auditDay
 			if gate(ctx, "maintenance", time.Minute) {
 				sweepPairings(ctx, st)
 				sweepSuiteReplay(ctx, st)
+				sweepDirectoryEvents(ctx, st, time.Now())
 				sweepE2EEMailbox(ctx, st)
 				audit.run(ctx, st, time.Now())
 				sessions.run(ctx, st, time.Now())
@@ -83,6 +84,21 @@ func sweepSuiteReplay(ctx context.Context, st store.Store) {
 	defer cancel()
 	if err := st.SuiteReplay().Prune(run, time.Now().Unix()); err != nil && ctx.Err() == nil {
 		log.Printf("[SUITE] replay ledger sweep failed: %v", err)
+	}
+}
+
+// directoryEventKeep is how long a repeat of a directory message is recognised by its ID. KyIdentity
+// keeps a delivered message for 7 days. What a person's newest message is, is kept elsewhere and
+// for good (directory_sync_state).
+const directoryEventKeep = 14 * 24 * time.Hour
+
+// sweepDirectoryEvents gives the IDs of directory messages their end; sweepSuiteReplay deletes
+// them then.
+func sweepDirectoryEvents(ctx context.Context, st store.Store, now time.Time) {
+	run, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := st.SuiteReplay().KeepDirectoryEvents(run, now.Unix(), now.Add(directoryEventKeep).Unix()); err != nil && ctx.Err() == nil {
+		log.Printf("[JOBS] sweep of directory message IDs failed: %v", err)
 	}
 }
 

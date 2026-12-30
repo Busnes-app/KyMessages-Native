@@ -235,8 +235,8 @@ ALTER TABLE mfa_challenges ADD COLUMN password_hash TEXT NOT NULL DEFAULT '';`,
 	{Version: 15, Name: "directory_sync_order", SQLite: directorySyncStateSchema, Postgres: directorySyncStateSchema},
 	// KyIdentity orders directory updates by a per-user revision, not a timestamp. Stored
 	// timestamps would outrank every revision, so they are discarded. directory_sync_events
-	// keeps every delivered event ID: a -1 resend resets the order, so revision alone cannot
-	// stop an earlier event applying twice.
+	// takes every delivered event ID (store.spendDirectoryEvent): a -1 resend resets the order, so
+	// revision alone cannot stop an earlier event applying twice.
 	{Version: 16, Name: "directory_sync_revision", SQLite: directorySyncRevision, Postgres: directorySyncRevision},
 	// Retention becomes owner-mutable and may be Off (0) or 90 days, and purging deletes
 	// events outright, so expiry derives from created_at instead of a stored column.

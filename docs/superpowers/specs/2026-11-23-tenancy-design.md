@@ -132,7 +132,8 @@ through an org-bound user or row.
 | `audit_records` | P | Install-wide, staff only. Usernames from every org are visible to staff (open question 6). |
 | `server_settings` | P | Holds `tenancy.mode`. |
 | `suite_replay_events` | P | Event IDs are unique per sender. |
-| `directory_sync_state`, `directory_sync_events` | P | Keyed by provider and subject. |
+| `directory_sync_state` | P | Keyed by provider and subject. |
+| `directory_sync_events` | P | Keyed by provider and event ID; moved to `suite_replay_events` within minutes and gone after 14 days. |
 | `agents` (native bots) | U (`owner_user_id`) | Scoped through the owner's org (PR #27 audit). |
 | `rooms`, `room_members`, `messages`, `attachments`, `call_sessions`, `room_webhooks` | T | `internal/store/migrations/chat.go:23-151` |
 | `message_reactions`, `meeting_windows`, `meeting_guests` | U | Reached through a T row. |

@@ -317,6 +317,92 @@ func TestDirectoryWebhookEventsStaySpentAcrossRevisionReset(t *testing.T) {
 	}
 }
 
+// Within its time a repeat is recognised by its ID, also across a -1 reset. Afterwards the order
+// record alone still keeps an old message from bringing a removed person back, in each organisation.
+func TestDirectoryMessagesAfterTheCleanUp(t *testing.T) {
+	t.Parallel()
+	d := newDirectory(t)
+	d.client.SetTenancy(config.TenancyConfig{Mode: config.TenancyMulti, StaffOrgID: "00000000-0000-4000-8000-000000000009"})
+	ctx := context.Background()
+	inOrg := func(org, subject string, active bool, revision int64) []byte {
+		var m map[string]any
+		_ = json.Unmarshal(scimUser(subject, "user", active, revision), &m)
+		m["org_id"] = org
+		body, _ := json.Marshal(m)
+		return body
+	}
+	repeat := func(id, kind string, body []byte) {
+		t.Helper()
+		if err := d.sendID(id, kind, body); err != nil {
+			t.Fatalf("a repeat must still be acknowledged: %v", err)
+		}
+	}
+	people := []struct{ org, removed, back string }{
+		{"00000000-0000-4000-8000-000000000001", "kid-ada", "kid-ben"},
+		{"00000000-0000-4000-8000-000000000002", "kid-cleo", "kid-dan"},
+	}
+	created, restored := map[string]string{}, map[string]string{}
+	for _, p := range people {
+		if _, err := d.st.Chat().EnsureTenant(ctx, p.org); err != nil {
+			t.Fatal(err)
+		}
+		created[p.org], restored[p.org] = uuid.NewString(), uuid.NewString()
+		repeat(created[p.org], "user.created", inOrg(p.org, p.removed, true, 1))
+		if d.user(p.removed) == nil {
+			t.Fatal("no account was created")
+		}
+		d.must("user.deleted", inOrg(p.org, p.removed, false, 3))
+		d.must("user.created", inOrg(p.org, p.back, true, 1))
+		repeat(restored[p.org], "user.updated", inOrg(p.org, p.back, false, -1))
+		d.must("user.updated", inOrg(p.org, p.back, true, 2))
+	}
+	const end = 1000
+	check := func(when string) {
+		t.Helper()
+		for _, p := range people {
+			repeat(created[p.org], "user.created", inOrg(p.org, p.removed, true, 1))
+			repeat(uuid.NewString(), "user.updated", inOrg(p.org, p.removed, true, 2))
+			if d.user(p.removed) != nil {
+				t.Fatalf("%s: an old message brought %s back", when, p.removed)
+			}
+		}
+	}
+	for _, step := range []struct {
+		when  string
+		prune int64
+	}{{"moved", 0}, {"just before the end", end - 1}} {
+		if err := d.st.SuiteReplay().KeepDirectoryEvents(ctx, 0, end); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.st.SuiteReplay().Prune(ctx, step.prune); err != nil {
+			t.Fatal(err)
+		}
+		d.restart()
+		d.client.SetTenancy(config.TenancyConfig{Mode: config.TenancyMulti, StaffOrgID: "00000000-0000-4000-8000-000000000009"})
+		// Only its ID stops a -1 repeat: its revision always applies.
+		for _, p := range people {
+			repeat(restored[p.org], "user.updated", inOrg(p.org, p.back, false, -1))
+			if u := d.user(p.back); u == nil || u.Status != "active" {
+				t.Fatalf("%s: a repeat was not recognised: %+v", step.when, u)
+			}
+		}
+		check(step.when)
+	}
+	if err := d.st.SuiteReplay().KeepDirectoryEvents(ctx, 0, end); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.st.SuiteReplay().Prune(ctx, end); err != nil {
+		t.Fatal(err)
+	}
+	check("after the clean-up")
+	for _, p := range people {
+		d.must("user.created", inOrg(p.org, p.removed, true, 4))
+		if d.user(p.removed) == nil {
+			t.Fatal("a newer creation was refused after the clean-up")
+		}
+	}
+}
+
 // named is scimUser with a userName other than the subject.
 func named(subject, userName, role string, revision int64) []byte {
 	var m map[string]any
