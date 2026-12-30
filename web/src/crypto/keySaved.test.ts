@@ -75,6 +75,27 @@ describe('a new message key', () => {
     expect(landed).toHaveLength(1);
   });
 
+  it('is waited for in full after a slow key share, which holds the lock longer than the wait', async () => {
+    const landed = uploads(alice, async (send) => { await later(50); return send(); });
+    const { sendToDevice } = alice.api;
+    alice.api.sendToDevice = async (...a) => { await later(KEY_SAVE_MS + 300); return sendToDevice(...a); };
+    const m = await hello();
+    expect(landed).toEqual([session(m)]);
+  });
+
+  it('is waited for in full after a slow mailbox read', async () => {
+    const m = await hello();
+    const landed = uploads(bob, async (send) => { await later(50); return send(); });
+    const { ack } = bob.api;
+    bob.api.ack = async (...a) => { await later(KEY_SAVE_MS + 300); return ack(...a); };
+    // The app opens a message when its key is announced, before receive() is done.
+    const shown = new Promise<[string, string[]]>((r) => {
+      bob.e.onKeys(() => void bob.e.decrypt(at(m)).then((o) => r([o.state, [...landed]])));
+    });
+    await bob.e.receive();
+    expect(await shown).toEqual(['decrypted', [session(m)]]);
+  });
+
   it('stays queued when the upload fails, and the message shows at once', async () => {
     const m = await hello();
     uploads(bob, () => Promise.reject(new Transient('busy')));

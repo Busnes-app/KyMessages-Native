@@ -1,3 +1,5 @@
+import { createServer, request } from 'node:http';
+import { connect } from 'node:net';
 import { test, expect } from '@playwright/test';
 import { newIdentity } from './identity.mjs';
 
@@ -36,42 +38,79 @@ async function verify(page, key) {
   await expect(banner).toHaveCount(0);
 }
 
-test('a message read just before the page closed opens in the next browser', async ({ page, context, browser }, testInfo) => {
-  test.skip(!['light-1280', 'firefox-light-1280'].includes(testInfo.project.name), 'Once in each browser engine.');
-  test.setTimeout(90_000);
-  await login(page);
-  const headers = { 'X-CSRF-Token': (await context.cookies()).find((c) => c.name === 'ky_csrf').value };
-  const name = `key-saved-${testInfo.project.name}`;
-  expect((await page.request.post('/api/v1/rooms', { headers, data: { kind: 'channel', name, member_ids: [] } })).ok()).toBe(true);
-  await page.reload();
-  await openRoom(page, name);
-  const recoveryKey = await newIdentity(page);
-  const baseURL = new URL(page.url()).origin;
-  const sender = await (await browser.newContext({ baseURL })).newPage();
-  const next = await (await browser.newContext({ baseURL })).newPage();
-  try {
-    await login(sender);
-    await openRoom(sender, name);
-    await verify(sender, recoveryKey);
-    // Only the reader can save this key: the sender's own upload never gets through.
-    await sender.route('**/api/v1/keys/backup', (route) => (route.request().method() === 'PUT' ? route.fulfill({ status: 503, json: { error: 'busy' } }) : route.continue()));
-    // A slow way to the server, and what is still under way as the page closes never arrives.
-    await page.route('**/api/v1/keys/backup', async (route) => {
-      if (route.request().method() === 'PUT') await new Promise((r) => setTimeout(r, 500));
-      await (page.isClosed() ? route.abort() : route.continue()).catch(() => {});
+/** A slow way to the server for uploads to the key backup: one whose page gave it up meanwhile never arrives.
+ * A forward proxy and no page.route, which would end the request with its page. onUpload
+ * hears of each, onEnd once it arrived or was dropped. */
+async function slowWay(onUpload, onEnd) {
+  const proxy = createServer((req, res) => {
+    const pass = () => {
+      const up = request(req.url, { method: req.method, headers: req.headers }, (r) => { res.writeHead(r.statusCode, r.rawHeaders); r.pipe(res); });
+      up.on('error', () => res.destroy());
+      return up;
+    };
+    if (req.method !== 'PUT' || !req.url.endsWith('/api/v1/keys/backup')) return void req.pipe(pass());
+    const body = [];
+    req.on('data', (d) => body.push(d)).on('end', () => {
+      onUpload();
+      setTimeout(() => {
+        if (res.destroyed) return onEnd();
+        res.on('close', onEnd);
+        pass().end(Buffer.concat(body));
+      }, 700);
     });
-    const text = `read and closed ${name}`;
-    await sender.getByLabel('Message input').fill(text);
-    await sender.getByLabel('Message input').press('Enter');
-    await conversation(page).getByText(text, { exact: true }).waitFor({ timeout: 15_000 });
-    await page.close();
+  });
+  // The live socket.
+  proxy.on('connect', (req, client, head) => {
+    const { hostname, port } = new URL(`http://${req.url}`);
+    const up = connect(Number(port), hostname, () => { client.write('HTTP/1.1 200 OK\r\n\r\n'); up.write(head); up.pipe(client).pipe(up); });
+    up.on('error', () => client.destroy());
+    client.on('error', () => up.destroy());
+  });
+  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  return { server: `http://127.0.0.1:${proxy.address().port}`, close: () => { proxy.closeAllConnections(); proxy.close(); } };
+}
 
-    await login(next);
-    await openRoom(next, name);
-    await verify(next, recoveryKey);
-    await expect(conversation(next).getByText(text, { exact: true })).toBeVisible({ timeout: 15_000 });
-  } finally {
-    await sender.context().close();
-    await next.context().close();
-  }
-});
+for (const [when, closeOn] of [['just before the page closed', 'shown'], ['while its key was on the way to the key backup', 'upload']]) {
+  test(`a message that arrived ${when} opens in the next browser`, async ({ browser, baseURL }, testInfo) => {
+    test.skip(!['light-1280', 'firefox-light-1280'].includes(testInfo.project.name), 'Once in each browser engine.');
+    test.setTimeout(90_000);
+    let uploading = () => {};
+    let ended = () => {};
+    const proxy = await slowWay(() => uploading(), () => ended());
+    const reader = await browser.newContext({ baseURL, proxy: { server: proxy.server } });
+    const page = await reader.newPage();
+    const sender = await (await browser.newContext({ baseURL })).newPage();
+    const next = await (await browser.newContext({ baseURL })).newPage();
+    try {
+      await login(page);
+      const headers = { 'X-CSRF-Token': (await reader.cookies()).find((c) => c.name === 'ky_csrf').value };
+      const name = `key-saved-${closeOn}-${testInfo.project.name}`;
+      expect((await page.request.post('/api/v1/rooms', { headers, data: { kind: 'channel', name, member_ids: [] } })).ok()).toBe(true);
+      await page.reload();
+      await openRoom(page, name);
+      const recoveryKey = await newIdentity(page);
+      await login(sender);
+      await openRoom(sender, name);
+      await verify(sender, recoveryKey);
+      // Only the reader can save this key: the sender's own upload never gets through.
+      await sender.route('**/api/v1/keys/backup', (route) => (route.request().method() === 'PUT' ? route.fulfill({ status: 503, json: { error: 'busy' } }) : route.continue()));
+      const upload = new Promise((r) => { uploading = r; });
+      const over = new Promise((r) => { ended = r; });
+      const text = `read and closed ${name}`;
+      await sender.getByLabel('Message input').fill(text);
+      await sender.getByLabel('Message input').press('Enter');
+      if (closeOn === 'upload') await upload;
+      else await conversation(page).getByText(text, { exact: true }).waitFor({ timeout: 15_000 });
+      await page.close(); // its browser stays open, as when a person closes one tab
+      await over; // so that the next browser does not read the backup too early
+
+      await login(next);
+      await openRoom(next, name);
+      await verify(next, recoveryKey);
+      await expect(conversation(next).getByText(text, { exact: true })).toBeVisible({ timeout: 15_000 });
+    } finally {
+      for (const p of [reader, sender.context(), next.context()]) await p.close();
+      proxy.close();
+    }
+  });
+}

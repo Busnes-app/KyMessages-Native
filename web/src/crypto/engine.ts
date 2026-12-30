@@ -480,8 +480,10 @@ export class CryptoEngine {
   private readonly backupState = new Set<(full: boolean) => void>();
   private readonly uploadRefused = new Set<(refused: boolean) => void>();
   private readonly adopted = new Set<() => void>();
-  /** Sessions whose new key is on its way to the key backup, each with its wait (keySaved). */
+  /** Sessions whose new key is on its way to the key backup, each with its upload (keySaved). */
   private readonly saving = new Map<string, Promise<void>>();
+  /** Ends every wait for `saving`; shared until an upload ends. */
+  private saveLimit: Promise<void> | undefined;
   private readonly verdicts = new Set<(e: Rollback | NotVerified) => void>();
   private readonly identity: Identity;
   /** Messages whose send is not confirmed yet, kept in this device's store. */
@@ -1019,25 +1021,28 @@ export class CryptoEngine {
   /** Seals queued room sessions to the key backup, after the current locked operation. A refusal is
    * reported by the upload itself (onUploadRefused). sessionId is the one whose key was just stored. */
   private backupSoon(sessionId: string): void {
-    let limit: ReturnType<typeof setTimeout> | undefined;
     const sent = new Promise<void>((r) => setTimeout(r, 0)).then(() => this.locked(() => this.identity.flushBackup())).catch((e: unknown) => {
       if (isTransient(e)) this.reportTransient();
       else this.reportVerdict(e instanceof IdentityMoved ? new NotVerified() : e);
+    }).finally(() => {
+      if (this.saving.get(sessionId) === sent) this.saving.delete(sessionId);
+      this.saveLimit = undefined; // the backup answers: whoever waits next has the whole time again
     });
-    const wait = Promise.race([sent, new Promise<void>((r) => { limit = setTimeout(r, KEY_SAVE_MS); })]).finally(() => {
-      clearTimeout(limit);
-      if (this.saving.get(sessionId) === wait) this.saving.delete(sessionId);
-    });
-    this.saving.set(sessionId, wait);
+    this.saving.set(sessionId, sent);
   }
 
   /**
    * Resolves once the new key of a session is in the key backup, so that a page closed right after a
-   * message was read or sent leaves its key there. An upload that failed, or takes longer than
-   * KEY_SAVE_MS, holds nothing up: the key stays queued (`bq:`). Never call it with the lock held.
+   * message was read or sent leaves its key there. An upload that failed holds nothing up: the key
+   * stays queued (`bq:`). Nor does a slow one, for more than KEY_SAVE_MS from the first wait on, so
+   * the time an operation held the lock before does not count, and many messages together wait no
+   * longer than one. Never call it with the lock held.
    */
   private keySaved(sessionId: string): Promise<void> {
-    return this.saving.get(sessionId) ?? Promise.resolve();
+    const sent = this.saving.get(sessionId);
+    if (!sent) return Promise.resolve();
+    this.saveLimit ??= new Promise<void>((r) => setTimeout(r, KEY_SAVE_MS));
+    return Promise.race([sent, this.saveLimit]);
   }
 
   /**
