@@ -27,6 +27,18 @@ func deliverTo(s *SQLStore, provider, id string) (bool, error) {
 	return s.Users().FenceDirectorySubject(context.Background(), &User{SSOProvider: provider, SSOSubject: "kid-" + id}, "https://id.example", DirectoryEvent{ID: id, Revision: lastRevision.Add(1)})
 }
 
+// addEvents stores n event IDs, <name>-00000 and so on.
+func addEvents(t *testing.T, s *SQLStore, provider, name string, n int) {
+	t.Helper()
+	args := make([]any, 0, 2*n)
+	for i := range n {
+		args = append(args, provider, fmt.Sprintf("%s-%05d", name, i))
+	}
+	if _, err := s.db.ExecContext(context.Background(), s.rebind(`INSERT INTO directory_sync_events (provider, event_id) VALUES (?, ?)`+strings.Repeat(`, (?, ?)`, n-1)), args...); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // begin makes the first sweep, at 0, whose event "first" stays for good.
 func begin(t *testing.T, s *SQLStore, providers ...string) {
 	t.Helper()
@@ -46,15 +58,7 @@ func TestSweepDirectoryEvents(t *testing.T) {
 	s := auditTestStore(t)
 	begin(t, s, "kyidentity", "other")
 	base, notes := directoryEventRows(t, s)
-	add := func(provider, id string) {
-		t.Helper()
-		if _, err := s.db.ExecContext(ctx, s.rebind(`INSERT INTO directory_sync_events (provider, event_id) VALUES (?, ?)`), provider, id); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for i := range DirectoryEventBatch + 1 {
-		add("kyidentity", fmt.Sprintf("evt-%05d", i))
-	}
+	addEvents(t, s, "kyidentity", "evt", DirectoryEventBatch+1)
 	const keep = 100
 	sweep := func(now int64, more bool, events, times int) {
 		t.Helper()
@@ -73,7 +77,7 @@ func TestSweepDirectoryEvents(t *testing.T) {
 	if fresh, err := deliver(s, "evt-00000"); err != nil || fresh {
 		t.Fatalf("a repeat within its time applied: %v", err)
 	}
-	add("other", "evt-00000")
+	addEvents(t, s, "other", "evt", 1)
 	sweep(101, true, 2, 2)
 	sweep(102, false, 1, 1)
 	// A time goes only with its event: no server's Prune takes it.
@@ -130,15 +134,7 @@ func TestSweepKeepsDirectoryEventsUpToARestore(t *testing.T) {
 	sweep(1000) // by a server whose clock is ahead
 	send("a", "two", -1)
 	// More IDs than one batch: the last ones get their time after the restore was there to see.
-	backlog := func(name string) {
-		t.Helper()
-		for i := range DirectoryEventBatch {
-			if _, err := s.db.ExecContext(ctx, s.rebind(`INSERT INTO directory_sync_events (provider, event_id) VALUES ('a', ?)`), fmt.Sprintf("%s-%05d", name, i)); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	backlog("backlog")
+	addEvents(t, s, "a", "backlog", DirectoryEventBatch)
 	sweep(10)
 	sweep(70)
 	send("a", "three", 2)
@@ -155,7 +151,7 @@ func TestSweepKeepsDirectoryEventsUpToARestore(t *testing.T) {
 	send("a", "four", 3)
 	sweep(1200)
 	send("a", "five", -1)
-	backlog("another")
+	addEvents(t, s, "a", "another", DirectoryEventBatch)
 	sweep(1300)
 	sweep(1310)
 	send("a", "six", 4)
@@ -198,11 +194,7 @@ func TestDirectoryEventsAreSweptWhileTheyRepeat(t *testing.T) {
 	s := auditTestStore(t)
 	begin(t, s, "kyidentity")
 	const old = 200
-	for i := range old {
-		if _, err := s.db.ExecContext(ctx, s.rebind(`INSERT INTO directory_sync_events (provider, event_id) VALUES ('kyidentity', ?)`), fmt.Sprint("old-", i)); err != nil {
-			t.Fatal(err)
-		}
-	}
+	addEvents(t, s, "kyidentity", "old", old)
 	if _, err := s.SuiteReplay().SweepDirectoryEvents(ctx, 1, 100); err != nil {
 		t.Fatal(err)
 	}
