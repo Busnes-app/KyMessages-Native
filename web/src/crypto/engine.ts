@@ -178,9 +178,11 @@ export interface SealedMessage {
 
 export type Opened =
   /** authenticated: the session came over Olm from a device its member's master key vouches
-   * for; false for one from an unverified device or restored from the key backup. */
+   * for; false for one from an unverified device or restored from the key backup.
+   * proven: whether it counts as the newest version shown (from such a device, or from the
+   * backup unless it was put there as only vouched: InboundRecord.vouched). */
   /** version: which one of an edited message this is; its hash is "" for number 0. */
-  | { state: 'decrypted'; inner: RoomInner; authenticated: boolean; restored: boolean; version: RevisionRecord }
+  | { state: 'decrypted'; inner: RoomInner; authenticated: boolean; restored: boolean; proven: boolean; version: RevisionRecord }
   | { state: 'waiting'; sessionId: string }
   | { state: 'failed'; reason: string };
 
@@ -357,6 +359,9 @@ export class IdentityConflict extends Error {
   constructor(userId: string) { super(`The server showed two encryption identities for ${userId} at once, so neither is trusted. Nothing was sent.`); }
 }
 
+/** People's accepted identities, by user ID (verifiedDevices). */
+type Identities = Map<string, { master: TrustedMaster; tenantId: string }>;
+
 export class DeviceChanged extends Error {
   constructor() { super('This browser device was replaced'); }
 }
@@ -403,12 +408,12 @@ export async function openStored(store: Pick<CryptoStore, 'get' | 'putIfAbsent' 
   if (refused) return { state: 'failed', reason: refused };
   const seen = seenKey(env.sender_key, env.session_id, index);
   const version = await versionOf(inner.revision ?? 0, env.ciphertext);
+  const proven = !via.vouched && (via.verified === true || via.from_backup === true);
   if (expect) {
     if ((await store.putIfAbsent(seen, m.id)) !== m.id) return { state: 'failed', reason: REPLAY };
   } else {
     // Only a version that is shown takes the index and counts, both in one step: a refused or
     // damaged one leaves the index to the message it belongs to. So look first, then decide again.
-    const proven = via.verified === true || via.from_backup === true;
     const refusal = (owner: unknown, kept: unknown) => (owner !== undefined && owner !== m.id ? REPLAY
       : versionAfter(kept as RevisionRecord | undefined, version, proven).show ? undefined : OLDER);
     const early = refusal(await store.get(seen), await store.get(revisionKey(m)));
@@ -423,7 +428,7 @@ export async function openStored(store: Pick<CryptoStore, 'get' | 'putIfAbsent' 
     });
     if (late) return { state: 'failed', reason: late };
   }
-  return { state: 'decrypted', inner, authenticated: via.verified === true && !via.from_backup, restored: via.from_backup === true, version };
+  return { state: 'decrypted', inner, authenticated: via.verified === true && !via.from_backup, restored: via.from_backup === true, proven, version };
 }
 
 /** Whether a version of the message was shown that an unencrypted copy cannot replace. */
@@ -733,7 +738,7 @@ export class CryptoEngine {
    *    final key (a bot: on the owner's final bot list with the same keys), and matches its pin.
    * 5. Nothing is pinned or shared before 1–4; first sights wait for the synced pin set.
    */
-  async verifiedDevices(userIds: string[], self?: OwnView, server = this.server): Promise<Target[]> {
+  async verifiedDevices(userIds: string[], self?: OwnView, server = this.server, identities?: Identities): Promise<Target[]> {
     // A pin sync that fails: seeds of an identity the server no longer publishes mean this device
     // must verify again; a rolled-back pin set is the verdict the gate shows; anything else is
     // retried.
@@ -811,6 +816,7 @@ export class CryptoEngine {
       const master = await resolve(pinUser);
       if (!master) continue;
       const fp = sights.get(pinUser);
+      if (identities && master.current && !isBotUser(userId)) identities.set(userId, { master, tenantId });
       const staged = { user: pinUser, fp: fp ?? '', pins: [] as [string, unknown][], targets: [] as Target[] };
       const vouched = validBotList(bot) && (await this.identity.trustedBot(userId, pinUser, master, tenantId, bot, staged.pins));
       const trusted = (d: DeviceKeys) => {
@@ -865,7 +871,10 @@ export class CryptoEngine {
     const later: [string, unknown][] = [...devicePins];
     for (const c of proposed) {
       // Released only under exactly the fingerprint committed for its member.
-      if (!committed.has(c.user) || sights.get(c.user) !== c.fp) continue;
+      if (!committed.has(c.user) || sights.get(c.user) !== c.fp) {
+        identities?.delete(c.user);
+        continue;
+      }
       later.push(...c.pins);
       out.push(...c.targets);
     }
@@ -1573,13 +1582,14 @@ export class CryptoEngine {
       for (;;) {
         const mail = await this.server.mailbox(this.deviceId);
         if (mail.length === 0) return;
-        const trusted = await this.trustedSenders(mail);
+        const identities: Identities = new Map();
+        const trusted = await this.trustedSenders(mail, identities);
         const handled: number[] = [];
         let stop = false;
         let failure: unknown;
         for (const m of mail) {
           try {
-            const r = await this.handleMail(m, trusted);
+            const r = await this.handleMail(m, trusted, identities);
             if (r) {
               fresh.push(r.sessionId);
               if (r.preKey) spentOneTimeKey();
@@ -1609,12 +1619,13 @@ export class CryptoEngine {
    * The senders of mail whose master key vouches for them, as "user\ndevice\ncurve25519".
    * Only their sessions go to the key backup, so no one can fill a member's backup or bake an
    * impersonation into it by mailing room keys. A lookup that fails is a transient failure:
-   * the mail stays queued rather than having its keys stored as unvouched.
+   * the mail stays queued rather than having its keys stored as unvouched. identities gets the
+   * accepted identity of each sender whose newest device list the server shows (handleMail).
    */
-  private async trustedSenders(mail: Mail[]): Promise<Set<string>> {
+  private async trustedSenders(mail: Mail[], identities: Identities): Promise<Set<string>> {
     const users = [...new Set(mail.map((m) => m.sender_user_id).filter((u) => isStr(u, 128)))];
     try {
-      return new Set((await this.verifiedDevices(users)).map((t) => `${devKey(t)}\n${t.curve25519}`));
+      return new Set((await this.verifiedDevices(users, undefined, this.server, identities)).map((t) => `${devKey(t)}\n${t.curve25519}`));
     } catch (e) {
       // A rolled-back pin/device list or moved/unverified identity is a permanent verdict: the
       // mail stays queued without burning the transient retry budget, and the gate refreshes.
@@ -1623,7 +1634,7 @@ export class CryptoEngine {
     }
   }
 
-  private async handleMail(m: Mail, trusted: Set<string>): Promise<{ sessionId: string; preKey: boolean } | undefined> {
+  private async handleMail(m: Mail, trusted: Set<string>, identities: Identities): Promise<{ sessionId: string; preKey: boolean } | undefined> {
     if (m.type !== ROOM_KEY_TYPE) throw new Error('Unknown mail type');
     const c = parseJSON(m.content);
     if (!isObj(c) || c.algorithm !== 'olm.v1' || !isStr(c.sender_key, 64) || (c.type !== 0 && c.type !== 1) || !isStr(c.body)) {
@@ -1636,22 +1647,29 @@ export class CryptoEngine {
     const checked = isObj(m.sender_keys) && m.sender_keys.device_id === m.sender_device_id ? await this.checkDevice(m.sender_user_id, m.sender_keys) : undefined;
     if (!checked || checked.target.curve25519 !== c.sender_key) throw new Error('Mail from an unverified device');
     const sender = checked.target;
+    const verified = trusted.has(`${devKey(sender)}\n${sender.curve25519}`);
+    // A device its owner signed out after sending is off their list. The signature of their identity
+    // that came with the mail still says it was theirs (InboundRecord.vouched). One that is on the list
+    // and yet not trusted is no such device.
+    const accepted = identities.get(sender.user_id);
+    const vouched = !verified && accepted !== undefined && !accepted.master.devices.has(sender.device_id) &&
+      this.identity.crossSigned(accepted.master, accepted.tenantId, sender.user_id, m.sender_keys as DeviceKeys);
     const { plaintext, preKey, writes } = await this.olmDecrypt(sender.curve25519, c.type, c.body);
     // The Olm step succeeded, so its state is kept even if what it carried is refused below.
     let bad: unknown;
     let room: { sessionId: string; key: string; record?: InboundRecord; cover?: InboundRecord } | undefined;
     try {
-      room = await this.roomKey(plaintext, sender, trusted.has(`${devKey(sender)}\n${sender.curve25519}`));
+      room = await this.roomKey(plaintext, sender, verified, vouched);
     } catch (e) {
       // A storage failure says nothing about the payload: keep the Olm state as it was, so the
       // queued mail decrypts again on retry. Only a definite refusal commits the spent state.
       if (isTransient(e)) throw e;
       bad = e;
     }
-    // Only a copy that authenticates, of a room its sender is in, is queued for the key backup; a cover never is.
-    const backup: [string, unknown][] = room && worthBackup(room.record) ? [[backupQueueKey(room.key), room.key]] : [];
     const primary: [string, unknown][] = room?.record ? [[room.key, room.record]] : [];
     const cover: [string, unknown][] = room?.cover ? [[backupCoverKey(room.cover.sender_key, room.sessionId), room.cover]] : [];
+    // Only a copy from a device its owner's identity vouches for, of a room its sender is in, is queued for the key backup.
+    const backup = [...primary, ...cover].filter(([, r]) => worthBackup(r as InboundRecord) && !(r as InboundRecord).from_backup).map(([k]): [string, unknown] => [backupQueueKey(k), k]);
     await this.store.write([...writes, ...primary, ...cover, ...backup]);
     if (backup.length > 0) this.backupSoon();
     if (bad !== undefined) throw bad;
@@ -1660,7 +1678,7 @@ export class CryptoEngine {
 
   // Checks a decrypted room key and returns the record to store, or undefined when an equal or
   // better copy is already stored.
-  private async roomKey(plaintext: string, sender: Target, verified: boolean): Promise<{ sessionId: string; key: string; record?: InboundRecord; cover?: InboundRecord } | undefined> {
+  private async roomKey(plaintext: string, sender: Target, verified: boolean, vouched: boolean): Promise<{ sessionId: string; key: string; record?: InboundRecord; cover?: InboundRecord } | undefined> {
     const p = parseJSON(plaintext);
     if (
       !isObj(p) || (p.type !== ROOM_KEY_TYPE && p.type !== ROOM_KEY_TYPE_V2) ||
@@ -1712,6 +1730,7 @@ export class CryptoEngine {
         sender_key: sender.curve25519,
         first_index: session.firstKnownIndex,
         verified,
+        ...(vouched ? { vouched } : {}),
         ...(outside ? { outside } : {}),
       };
       if (!known) return { sessionId: k.session_id, key, record };

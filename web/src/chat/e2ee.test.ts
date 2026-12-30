@@ -40,7 +40,7 @@ vi.mock('../pqc/index', async (importOriginal) => {
 const pendingRetirements = () => Object.keys(localStorage).filter((k) => k.startsWith('kymessages-e2ee-retire:'))
   .map((k) => JSON.parse(localStorage.getItem(k) ?? 'null') as { user_id: string; device_id: string; deleted: boolean; delisted: boolean });
 
-const decrypted = (inner: RoomInner): Opened => ({ state: 'decrypted', authenticated: true, restored: false, inner, version: { n: inner.revision ?? 0, h: inner.revision ? `hash-${inner.revision}` : '' } });
+const decrypted = (inner: RoomInner): Opened => ({ state: 'decrypted', authenticated: true, restored: false, proven: true, inner, version: { n: inner.revision ?? 0, h: inner.revision ? `hash-${inner.revision}` : '' } });
 /** Makes a spied decrypt open each envelope as given, asking its caller about the whole of it as the engine does. */
 const opensAs = (decrypt: MockInstance<CryptoEngine['decrypt']>) => (open: (sealed: SealedMessage) => Opened) =>
   decrypt.mockImplementation(async (sealed, _expect, whole) => {

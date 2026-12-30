@@ -535,6 +535,8 @@ describe('MessageRow', () => {
     const sealed = { ...baseMsg, encoding: 'e2ee_room_v1' as const, body: 'hello' };
     const { rerender } = render(<MessageRow {...props} grouped={false} message={{ ...sealed, e2ee: { kind: 'decrypted', trust: 'backup' } }} />);
     expect(screen.getByTestId('trust-note').textContent).toMatch(/Restored from your key backup/);
+    rerender(<MessageRow {...props} grouped={false} message={{ ...sealed, e2ee: { kind: 'decrypted', trust: 'backup-unproven' } }} />);
+    expect(screen.getByTestId('trust-note').textContent).toMatch(/Restored from your key backup/);
     rerender(<MessageRow {...props} grouped message={{ ...sealed, e2ee: { kind: 'decrypted', trust: 'unverified' } }} />);
     expect(screen.getByTestId('trust-note').textContent).toMatch(/not verified/);
     rerender(<MessageRow {...props} grouped message={{ ...sealed, e2ee: { kind: 'decrypted' } }} />);

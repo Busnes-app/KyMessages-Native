@@ -65,21 +65,22 @@ describe('messages that can only be read in this browser', () => {
     expect(await onNewBrowser(server, bob.recoveryKey, m)).toBe('hello');
   });
 
-  it.each(['the sender signed out first', 'the sender left the room first'])('%s', async (why) => {
+  it.each([['the sender signed out first', false], ['the sender left the room first', true]])('%s', async (_, left) => {
     const server = new FakeKeyServer();
     const alice = await person(server, 'u_alice');
     const bob = await person(server, 'u_bob');
     server.join('r', 'u_alice', 'u_bob');
     const m = await send(alice.e, 'hello');
-    if (why.includes('signed out')) {
+    if (left) server.leave('r', 'u_alice');
+    else {
       await alice.e.delistDevices([alice.e.deviceId]);
       server.devices.get('u_alice')!.delete(alice.e.deviceId);
-    } else server.leave('r', 'u_alice');
+    }
     expect(await read(bob.e, m)).toBe('hello');
     await bob.e.finishBackup();
-    expect(await onNewBrowser(server, bob.recoveryKey, m)).not.toBe('hello');
+    expect(await onNewBrowser(server, bob.recoveryKey, m)).toBe(left ? 'waiting' : 'hello');
     expect(await unsavedKeys(bob.store)).toMatchObject({ keys: false }); // none waits for the backup
-    expect(await heldOnlyHere(bob.store)).toBe(true);
+    expect(await heldOnlyHere(bob.store)).toBe(left);
   });
 
   it('the key change of the sender is accepted after the key came', async () => {
@@ -130,6 +131,7 @@ describe('messages that can only be read in this browser', () => {
     ['a vouched copy', { verified: true, first_index: 0 }, undefined, false],
     ['a restored copy', { verified: true, from_backup: true, first_index: 0 }, undefined, false],
     ['an unvouched copy', { verified: false, first_index: 0 }, undefined, true],
+    ['one from a device that had signed out', { verified: false, vouched: true, first_index: 0 }, undefined, false],
     ['one from outside the room', { verified: true, outside: true, first_index: 0 }, undefined, true],
     ['an older copy that reaches further back', { verified: true, first_index: 5 }, { verified: false, first_index: 4 }, true],
     ['an older copy that reaches as far back', { verified: true, first_index: 5 }, { verified: false, first_index: 5 }, false],

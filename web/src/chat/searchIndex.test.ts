@@ -256,6 +256,8 @@ describe('on-device search index', () => {
     const unverified = { e2ee: { kind: 'decrypted', trust: 'unverified' } } as const;
     await index.put([version('x', 9, 'plan nine', unverified)]);
     expect(await text(index)).toEqual(['plan three']);
+    await index.put([version('x', 9, 'plan nine', { e2ee: { kind: 'decrypted', trust: 'backup-unproven' } })]);
+    expect(await text(index)).toEqual(['plan three']);
     await index.put([version('y', 9, 'plan of y nine', unverified)]);
     await index.put([version('y', 1, 'plan of y')]);
     expect(await text(index)).toEqual(['plan of y', 'plan three']);

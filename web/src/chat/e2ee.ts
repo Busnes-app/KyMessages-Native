@@ -1132,7 +1132,7 @@ export async function openMessage(m: ChatMessage, e: Opener | undefined = curren
     if (r.state === 'waiting') return shut({ kind: 'waiting', gen });
     if (r.state === 'failed') return shut({ kind: 'failed', reason: r.reason, ...(retryable(r.reason) ? { gen } : {}) });
     // The encrypted reply target is the true one; the server's copy is only a hint.
-    const e2ee: E2EEState = r.authenticated ? { kind: 'decrypted' } : { kind: 'decrypted', trust: r.restored ? 'backup' : 'unverified' };
+    const e2ee: E2EEState = r.authenticated ? { kind: 'decrypted' } : { kind: 'decrypted', trust: !r.restored ? 'unverified' : r.proven ? 'backup' : 'backup-unproven' };
     return withOpened(m, { body: r.inner.body, reply_to_id: r.inner.reply_to_id, e2ee, files: undefined, filesState: undefined, plainIds: undefined, provenance: undefined, ref: undefined, revision: r.inner.revision, revisionHash: r.version.h || undefined, ...files } satisfies OpenedCopy);
   } catch {
     // Not a verdict on the message: the engine's own checks return 'failed' without throwing.

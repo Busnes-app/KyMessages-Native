@@ -35,7 +35,7 @@ const settle = (m: ChatMessage): ChatMessage => {
 /** A copy of a message as versions are compared; proven: its sender checked, or this user's own backup. */
 export interface CopyVersion { n: number; h: string; proven: boolean; edited_at: number }
 export const copyVersion = (m: Pick<ChatMessage, 'revision' | 'revisionHash' | 'e2ee' | 'edited_at'>): CopyVersion => ({
-  n: m.revision ?? 0, h: m.revisionHash ?? '', proven: !(m.e2ee?.kind === 'decrypted' && m.e2ee.trust === 'unverified'), edited_at: m.edited_at ?? 0,
+  n: m.revision ?? 0, h: m.revisionHash ?? '', proven: !(m.e2ee?.kind === 'decrypted' && (m.e2ee.trust === 'unverified' || m.e2ee.trust === 'backup-unproven')), edited_at: m.edited_at ?? 0,
 });
 
 /** Whether an opened copy takes the place of another: proven before unproven, else by version, and by edited_at within one. */

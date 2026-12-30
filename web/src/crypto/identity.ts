@@ -155,10 +155,14 @@ export interface PairingJoin {
   cancel(): Promise<void>;
 }
 
+type SignedDevice = { device_id: string; curve25519: string; ed25519: string; master_signature?: unknown; xwing_key?: unknown };
+
 /** A colleague's trusted master key and the devices on its newest device list. */
 export interface TrustedMaster {
   key: Hybrid;
   devices: ReadonlySet<string>;
+  /** The server showed that newest list itself: signed, not older than one seen, not forked. */
+  current: boolean;
 }
 
 // --- Stored records ---
@@ -528,7 +532,7 @@ function openEntry(seeds: Seeds, pickleKey: Uint8Array, e: BackupEntry): Inbound
     s = InboundGroupSession.import(p.session_key);
     if (s.sessionId !== e.session_id || s.firstKnownIndex !== e.first_index) return undefined;
     return { pickle: s.pickle(pickleKey), room_id: e.room_id, sender_user: p.sender_user, sender_device: p.sender_device,
-      sender_key: e.sender_key, first_index: s.firstKnownIndex, from_backup: true, verified: true };
+      sender_key: e.sender_key, first_index: s.firstKnownIndex, from_backup: true, ...(p.vouched === undefined ? { verified: true } : { verified: false, vouched: true }) };
   } catch (err) {
     // An entry that does not open is skipped; a module that is not running stops the page,
     // so the cursor does not move past entries never tried.
@@ -768,7 +772,7 @@ export class Identity {
    * gets no device trusted.
    */
   private async withList(userId: string, rec: MasterKeyRecord, tenantId: string): Promise<TrustedMaster> {
-    const none: TrustedMaster = { key: rec.master_key, devices: new Set() };
+    const none: TrustedMaster = { key: rec.master_key, devices: new Set(), current: false };
     const fp = pqc.fingerprint(rec.master_key);
     const dl = rec.device_list;
     if (dl !== undefined && !this.signedList(rec.master_key, tenantId, userId, rec.version, dl)) return none;
@@ -792,7 +796,7 @@ export class Identity {
       if (seen === 'fork' || mark?.fork || !mark?.list) return none;
     }
     const ids = seen === 'ok' ? dl?.device_ids : mark?.list?.device_ids;
-    return { key: rec.master_key, devices: new Set(ids?.filter((d) => !mark?.removed?.includes(d))) };
+    return { key: rec.master_key, devices: new Set(ids?.filter((d) => !mark?.removed?.includes(d))), current: seen === 'ok' && dl !== undefined };
   }
 
   /** Whether dl is canonical (sorted, distinct) and signed by key for exactly this identity. */
@@ -943,7 +947,8 @@ export class Identity {
 
   /** Every checked room key this device holds itself, as entries of the backup queue. */
   private async backupQueue(): Promise<[string, unknown][]> {
-    return (await this.ctx.store.list<InboundRecord>('in:')).filter(([, r]) => worthBackup(r) && !r.from_backup).map(([k]) => [backupQueueKey(k), k]);
+    const all = [...(await this.ctx.store.list<InboundRecord>('in:')), ...(await this.ctx.store.list<InboundRecord>('inb:'))];
+    return all.filter(([, r]) => worthBackup(r) && !r.from_backup).map(([k]) => [backupQueueKey(k), k]);
   }
 
   /** The same with the keys that came out of the backup, covers included: a server that was restored may
@@ -979,9 +984,14 @@ export class Identity {
    * its X-Wing key too (kymessages.device.v3) when the server lists one, so a listed key is
    * always the one the master key vouched for.
    */
-  deviceTrusted(master: TrustedMaster, tenantId: string, userId: string, d: { device_id: string; curve25519: string; ed25519: string; master_signature?: unknown; xwing_key?: unknown }): boolean {
+  deviceTrusted(master: TrustedMaster, tenantId: string, userId: string, d: SignedDevice): boolean {
+    return master.devices.has(d.device_id) && this.crossSigned(master, tenantId, userId, d);
+  }
+
+  /** Whether device d of userId carries master's cross-signature, on its device list or not. */
+  crossSigned(master: Pick<TrustedMaster, 'key'>, tenantId: string, userId: string, d: SignedDevice): boolean {
     const s = d.master_signature;
-    if (!master.devices.has(d.device_id) || !isHybrid(s)) return false;
+    if (!isHybrid(s)) return false;
     const x = d.xwing_key;
     if (x !== undefined) {
       return isStr(x, 4096) && memo(['device.v3', tenantId, userId, d.device_id, d.curve25519, d.ed25519, x, master.key, s],
@@ -1905,7 +1915,7 @@ export class Identity {
         try {
           s = InboundGroupSession.fromPickle(rec.pickle, this.ctx.pickleKey);
           const ref: BackupRef = { room_id: rec.room_id, sender_key: rec.sender_key, session_id: s.sessionId, first_index: s.firstKnownIndex };
-          const payload = { v: 1, ...ref, sender_user: rec.sender_user, sender_device: rec.sender_device, session_key: s.exportAtFirstKnownIndex() };
+          const payload = { v: 1, ...ref, sender_user: rec.sender_user, sender_device: rec.sender_device, session_key: s.exportAtFirstKnownIndex(), ...(rec.vouched ? { vouched: true } : {}) };
           entries.push({ ...ref, sealed: pqc.backupSeal(l.backup_key, seeds.master, ref, b64(JSON.stringify(payload))) });
           keys.push([qk, ik]);
         } catch (e) {
