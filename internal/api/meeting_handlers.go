@@ -725,7 +725,11 @@ func (s *Server) handleRevokeRoomGuestLink(w http.ResponseWriter, r *http.Reques
 		s.writeError(w, http.StatusForbidden, "Room moderator or meeting organizer role required")
 		return
 	}
-	revokedGuestIDs, err := s.store.Chat().RevokeMeetingGuest(r.Context(), tenantID, meeting.ID, guestKey)
+	revokedGuestIDs, err := s.store.Chat().RevokeMeetingGuest(r.Context(), tenantID, meeting.ID, guestKey, store.MeetingActor{RoomID: roomID, UserID: user.ID})
+	if errors.Is(err, store.ErrNotRoomModerator) {
+		s.writeError(w, http.StatusForbidden, "Room moderator or meeting organizer role required")
+		return
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		s.writeError(w, http.StatusNotFound, "Guest link not found")
 		return
@@ -779,7 +783,11 @@ func (s *Server) handleRevokeAllRoomGuestLinks(w http.ResponseWriter, r *http.Re
 		s.writeError(w, http.StatusForbidden, "Room moderator or meeting organizer role required")
 		return
 	}
-	revokedKeys, revokedGuestIDs, err := s.store.Chat().RevokeAllMeetingGuests(r.Context(), tenantID, meeting.ID)
+	revokedKeys, revokedGuestIDs, err := s.store.Chat().RevokeAllMeetingGuests(r.Context(), tenantID, meeting.ID, store.MeetingActor{RoomID: roomID, UserID: user.ID})
+	if errors.Is(err, store.ErrNotRoomModerator) {
+		s.writeError(w, http.StatusForbidden, "Room moderator or meeting organizer role required")
+		return
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		s.writeError(w, http.StatusNotFound, "Meeting not found")
 		return
@@ -835,7 +843,11 @@ func (s *Server) handleCloseRoomMeeting(w http.ResponseWriter, r *http.Request) 
 		s.writeError(w, http.StatusForbidden, "Room moderator or meeting organizer role required")
 		return
 	}
-	closed, err := s.store.Chat().CloseMeeting(r.Context(), tenantID, meeting.ID)
+	closed, err := s.store.Chat().CloseMeetingAs(r.Context(), tenantID, meeting.ID, store.MeetingActor{RoomID: roomID, UserID: user.ID})
+	if errors.Is(err, store.ErrNotRoomModerator) {
+		s.writeError(w, http.StatusForbidden, "Room moderator or meeting organizer role required")
+		return
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		s.writeError(w, http.StatusNotFound, "Meeting not found")
 		return
