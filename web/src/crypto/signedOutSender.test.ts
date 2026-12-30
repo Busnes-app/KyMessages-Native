@@ -102,7 +102,9 @@ describe('a key from a device that signed out before it was read', () => {
     expect(await heldOnlyHere(bob.store)).toBe(false);
     const next = await newBrowser();
     expect((await row(next, first))[0]).toBe('hello');
-    expect((await next.e.decrypt({ ...at(second), id: 'm2' })).state).toBe('decrypted');
+    // The backup holds one entry a session, the earliest: the later part is unproven too then.
+    expect(await bob.e.decrypt({ ...at(second), id: 'm2' })).toMatchObject({ state: 'decrypted', authenticated: true, proven: true });
+    expect(await next.e.decrypt({ ...at(second), id: 'm2' })).toMatchObject({ state: 'decrypted', restored: true, proven: false });
   });
 
   it('never decides which edit is the newest, here or after a restore', async () => {
