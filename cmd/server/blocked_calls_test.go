@@ -20,7 +20,7 @@ func TestBlockedCallsPrintsTheDays(t *testing.T) {
 	defer st.Close()
 	now := time.Date(2026, 12, 23, 1, 0, 0, 0, time.FixedZone("CET", 3600))
 	for ago, n := range map[int]store.DirectCalls{40: {Tried: 1, Blocked: 1, Pairs: 1}, 1: {Tried: 3, Blocked: 1, Pairs: 2}, 0: {Tried: 1}} {
-		if err := st.Chat().CountDirectCalls(ctx, now.AddDate(0, 0, -ago), n); err != nil {
+		if err := st.Chat().CountDirectCalls(ctx, now.UTC().AddDate(0, 0, -ago).Format(time.DateOnly), n); err != nil {
 			t.Fatal(err)
 		}
 	}

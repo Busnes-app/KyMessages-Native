@@ -199,7 +199,7 @@ type failingCounts struct {
 	errs []error
 }
 
-func (f *failingCounts) CountDirectCalls(ctx context.Context, day time.Time, n store.DirectCalls) error {
+func (f *failingCounts) CountDirectCalls(ctx context.Context, day string, n store.DirectCalls) error {
 	if f.hold != nil {
 		<-f.hold
 	}
@@ -213,28 +213,63 @@ func (f *failingCounts) CountDirectCalls(ctx context.Context, day time.Time, n s
 	return f.ChatStore.CountDirectCalls(ctx, day, n)
 }
 
+// A count that fails is stored once the database is back, also after its call has ended.
 func TestACountThatFailsIsStoredLater(t *testing.T) {
 	t.Parallel()
+	c := newLimitedCall(t, nil)
 	down := errors.New("database down")
-	for name, tc := range map[string]struct {
-		errs []error
-		want store.DirectCalls
-	}{
-		"for a moment":     {[]error{down, down}, store.DirectCalls{Tried: 1, Blocked: 1, Pairs: 1}},
-		"for good":         {[]error{down, down, down, down, down, down, down}, store.DirectCalls{}},
-		"perhaps not even": {[]error{store.ErrCountUnknown}, store.DirectCalls{}}, // never blocked without tried
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			c := newLimitedCall(t, nil)
-			f := &failingCounts{ChatStore: c.st.Chat(), errs: tc.errs}
-			c.CallManager.chatStore = f
-			c.countRetry = []time.Duration{time.Millisecond, time.Millisecond}
-			tryBlocked(t, c.CallManager, c.room, c.people[:2])
-			if got := counted(t, c.CallManager, f); got != tc.want {
-				t.Errorf("counted %+v, want %+v", got, tc.want)
-			}
-		})
+	f := &failingCounts{ChatStore: c.st.Chat(), hold: make(chan struct{}), errs: []error{down, down, down, down, down}}
+	c.CallManager.chatStore = f
+	c.countRetry = time.Millisecond
+	tryBlocked(t, c.CallManager, c.room, c.people[:2])
+	for _, req := range c.people[:2] {
+		c.CallManager.Leave(context.Background(), c.room, req.UserID)
+	}
+	close(f.hold)
+	if got, want := counted(t, c.CallManager, f), (store.DirectCalls{Tried: 1, Blocked: 1, Pairs: 1}); got != want {
+		t.Errorf("counted %+v, want %+v", got, want)
+	}
+}
+
+// After a count that may or may not be stored, its calls never count as blocked: their try may be
+// missing. A new call counts as usual.
+func TestACountThatMayBeStored(t *testing.T) {
+	t.Parallel()
+	c := newLimitedCall(t, nil)
+	people := c.people[:2]
+	f := &failingCounts{ChatStore: c.st.Chat(), hold: make(chan struct{}), errs: []error{store.ErrCountUnknown}}
+	c.CallManager.chatStore = f
+	day := time.Now().UTC().Format(time.DateOnly)
+	due := func() int {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return len(c.countsDue)
+	}
+	c.mu.Lock()
+	c.addCountLocked(day, store.DirectCalls{Tried: 1})
+	c.mu.Unlock()
+	for due() > 0 { // until it is being stored
+		time.Sleep(time.Millisecond)
+	}
+	tryBlocked(t, c.CallManager, c.room, people)
+	if due() != 1 {
+		t.Fatal("nothing came while the first count was being stored")
+	}
+	close(f.hold)
+	c.counting.Wait()
+	c.mu.Lock()
+	c.calls[c.room].direct.blocked = nil // as if its link turned out blocked only now
+	c.mu.Unlock()
+	tryBlocked(t, c.CallManager, c.room, people) // the same call
+	if got := counted(t, c.CallManager, f); got != (store.DirectCalls{}) {
+		t.Fatalf("counted %+v after an unknown count, want nothing", got)
+	}
+	for _, req := range people {
+		c.CallManager.Leave(context.Background(), c.room, req.UserID)
+	}
+	tryBlocked(t, c.CallManager, c.room, people)
+	if got, want := counted(t, c.CallManager, f), (store.DirectCalls{Tried: 1, Blocked: 1, Pairs: 1}); got != want {
+		t.Errorf("counted %+v for a new call, want %+v", got, want)
 	}
 }
 

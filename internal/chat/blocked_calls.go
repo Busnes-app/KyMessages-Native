@@ -56,14 +56,13 @@ func (c *activeCall) forgetPairsLocked(user string) {
 
 // directCount is what this server counts of one call. It is in memory only, so nothing stored says
 // which call was blocked. A call taken over from another server starts out decided: that one may have
-// counted it, and this one adds nothing.
+// counted it, and nobody can tell, so this one adds nothing, also if nobody had tried yet.
 type directCount struct {
 	decided bool // whether this call counts, once two people have tried
 	counts  bool
-	day     time.Time              // when they first did: all its numbers go to that day
+	day     string                 // when they first did: all its numbers go to that day
+	lost    int                    // CallManager.countsLost then
 	blocked map[[2]string]struct{} // the pairs counted, also after someone left and came back
-	due     store.DirectCalls      // not stored yet
-	storing bool
 }
 
 // countedToday counts a day's calls per person and room, in memory only.
@@ -105,13 +104,13 @@ func (m *CallManager) countTriedLocked(c *activeCall, a, b string) bool {
 	}
 	d := &c.direct
 	if !d.decided {
-		d.decided, d.day = true, time.Now()
-		if d.counts = m.takeCountedLocked(d.day, c.session.RoomID, a, b); d.counts {
-			d.due.Tried = 1
-			m.storeCountLocked(d)
+		now := time.Now()
+		d.decided, d.day, d.lost = true, now.UTC().Format(time.DateOnly), m.countsLost
+		if d.counts = m.takeCountedLocked(now, c.session.RoomID, a, b); d.counts {
+			m.addCountLocked(d.day, store.DirectCalls{Tried: 1})
 		}
 	}
-	return d.counts
+	return d.counts && d.lost == m.countsLost
 }
 
 // countBlockedPair adds a pair of people whose direct link never worked to the day's count, once
@@ -141,54 +140,69 @@ func (m *CallManager) countBlockedPair(userID string, frame ClientFrame) {
 	if _, done := d.blocked[who]; done || len(d.blocked) >= blockedPairsPerCall {
 		return
 	}
+	n := store.DirectCalls{Pairs: 1}
 	if d.blocked == nil {
 		d.blocked = make(map[[2]string]struct{})
-		d.due.Blocked = 1
+		n.Blocked = 1
 	}
 	d.blocked[who] = struct{}{}
-	d.due.Pairs++
-	m.storeCountLocked(d)
+	m.addCountLocked(d.day, n)
 }
 
-// storeCountLocked stores what is due of d in the background: no signal waits for it. What fails is
-// tried again after each of countRetry, and then with the call's next number. The caller holds m.mu.
-func (m *CallManager) storeCountLocked(d *directCount) {
-	if d.storing {
-		return
+// addCountLocked adds n to a day and stores it in the background: no signal waits for it. What fails
+// stays due, with what comes meanwhile, until it is stored. The caller holds m.mu.
+func (m *CallManager) addCountLocked(day string, n store.DirectCalls) {
+	if m.countsDue == nil {
+		m.countsDue = make(map[string]store.DirectCalls)
 	}
-	d.storing = true
-	m.counting.Go(func() {
+	due := m.countsDue[day]
+	m.countsDue[day] = store.DirectCalls{Tried: due.Tried + n.Tried, Blocked: due.Blocked + n.Blocked, Pairs: due.Pairs + n.Pairs}
+	if !m.countsStoring {
+		m.countsStoring = true
+		m.counting.Go(m.storeCounts)
+	}
+}
+
+// storeCounts stores what is due, one day at a time, so a call is never stored as blocked before it
+// is stored as tried.
+func (m *CallManager) storeCounts() {
+	pause := m.countRetry
+	for {
 		m.mu.Lock()
-		defer m.mu.Unlock()
-		defer func() { d.storing = false }()
-		for failed := 0; d.due != (store.DirectCalls{}); {
-			n := d.due
-			d.due = store.DirectCalls{}
-			m.mu.Unlock()
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			err := m.chatStore.CountDirectCalls(ctx, d.day, n)
-			cancel()
-			if err != nil {
-				log.Printf("[CALL] a direct call was not counted: %v", err)
-			}
-			m.mu.Lock()
-			if err == nil {
-				continue
-			}
-			if errors.Is(err, store.ErrCountUnknown) {
-				// Adding more could count a call as blocked that is not among the tried.
-				d.counts, d.due = false, store.DirectCalls{}
-				return
-			}
-			d.due = store.DirectCalls{Tried: n.Tried + d.due.Tried, Blocked: n.Blocked + d.due.Blocked, Pairs: n.Pairs + d.due.Pairs}
-			if failed == len(m.countRetry) {
-				return
-			}
-			pause := m.countRetry[failed]
-			failed++
-			m.mu.Unlock()
-			time.Sleep(pause)
-			m.mu.Lock()
+		var day string
+		for day = range m.countsDue {
+			break
 		}
-	})
+		if day == "" {
+			m.countsStoring = false
+			m.mu.Unlock()
+			return
+		}
+		n := m.countsDue[day]
+		delete(m.countsDue, day)
+		m.mu.Unlock()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err := m.chatStore.CountDirectCalls(ctx, day, n)
+		cancel()
+		if err == nil {
+			pause = m.countRetry
+			continue
+		}
+		log.Printf("[CALL] direct calls were not counted: %v", err)
+		m.mu.Lock()
+		if errors.Is(err, store.ErrCountUnknown) {
+			// Stored or not, it is not added again. The calls so far may be missing from the tried
+			// ones, so none of them counts as blocked: not what came meanwhile, nor from now on.
+			m.countsLost++
+			delete(m.countsDue, day)
+			m.mu.Unlock()
+			continue
+		}
+		due := m.countsDue[day]
+		m.countsDue[day] = store.DirectCalls{Tried: n.Tried + due.Tried, Blocked: n.Blocked + due.Blocked, Pairs: n.Pairs + due.Pairs}
+		m.mu.Unlock()
+		time.Sleep(pause)
+		pause = min(2*pause, time.Minute)
+	}
 }

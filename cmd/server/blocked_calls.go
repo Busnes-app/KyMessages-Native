@@ -25,9 +25,10 @@ func runBlockedCalls(args []string, out io.Writer) error {
 			"people tried to connect, how many of those had people who could not because a network\n"+
 			"blocks the direct link, their share, and how many such pairs there were. A call server\n"+
 			"is the remedy. Each server counts at most 20 calls a day per person and room; the others\n"+
-			"are in none of the numbers. Days without any are left out. Days counted by an older\n"+
-			"version, also in part, have no share, and neither has a total with such a day: ask for\n"+
-			"fewer days. No names are stored.\n\n")
+			"are in none of the numbers, and neither are calls that another server took over before\n"+
+			"two people tried. Days without any are left out. Days on which an older version counted\n"+
+			"blocked calls have no share, and neither has a total with such a day: ask for fewer days.\n"+
+			"No names are stored.\n\n")
 		flags.PrintDefaults()
 	}
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {

@@ -13,10 +13,10 @@ func TestCountDirectCalls(t *testing.T) {
 	ctx := context.Background()
 	s := openRevokeTestStore(t)
 	chat := s.Chat()
-	day := time.Date(2026, 12, 23, 0, 59, 59, 0, time.FixedZone("CET", 3600)) // the 22nd in UTC
+	since := time.Date(2026, 12, 18, 0, 30, 0, 0, time.FixedZone("CET", 3600)) // the 17th in UTC
 	want := func(days ...BlockedCallsDay) {
 		t.Helper()
-		got, err := chat.BlockedCalls(ctx, day.AddDate(0, 0, -5))
+		got, err := chat.BlockedCalls(ctx, since)
 		if err != nil || !reflect.DeepEqual(got, days) {
 			t.Fatalf("days %+v, %v; want %+v", got, err, days)
 		}
@@ -28,7 +28,7 @@ func TestCountDirectCalls(t *testing.T) {
 			if i%2 == 1 {
 				n.Blocked, n.Pairs = 1, 3
 			}
-			if err := chat.CountDirectCalls(ctx, day, n); err != nil {
+			if err := chat.CountDirectCalls(ctx, "2026-12-22", n); err != nil {
 				t.Error(err)
 			}
 		})
@@ -36,7 +36,7 @@ func TestCountDirectCalls(t *testing.T) {
 	wg.Wait()
 	first := BlockedCallsDay{Day: "2026-12-22", DirectCalls: DirectCalls{Tried: 8, Blocked: 4, Pairs: 12}, Whole: true}
 	want(first)
-	if err := chat.CountDirectCalls(ctx, day.AddDate(0, 0, 1), DirectCalls{Tried: 2, Blocked: 1, Pairs: 1}); err != nil {
+	if err := chat.CountDirectCalls(ctx, "2026-12-23", DirectCalls{Tried: 2, Blocked: 1, Pairs: 1}); err != nil {
 		t.Fatal(err)
 	}
 	want(first, BlockedCallsDay{Day: "2026-12-23", DirectCalls: DirectCalls{Tried: 2, Blocked: 1, Pairs: 1}, Whole: true})

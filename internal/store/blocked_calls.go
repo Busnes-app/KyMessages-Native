@@ -23,7 +23,7 @@ type BlockedCallsDay struct {
 // ErrCountUnknown says that nobody knows whether a count was stored: don't add it again.
 var ErrCountUnknown = errors.New("count may have been stored")
 
-func (c *chatStore) CountDirectCalls(ctx context.Context, day time.Time, n DirectCalls) error {
+func (c *chatStore) CountDirectCalls(ctx context.Context, day string, n DirectCalls) error {
 	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -32,7 +32,7 @@ func (c *chatStore) CountDirectCalls(ctx context.Context, day time.Time, n Direc
 	if _, err := tx.ExecContext(ctx, c.store.rebind(`INSERT INTO blocked_calls (day, tried, calls, tried_blocked, pairs) VALUES (?, ?, ?, ?, ?)
 ON CONFLICT (day) DO UPDATE SET tried = blocked_calls.tried + excluded.tried, calls = blocked_calls.calls + excluded.calls,
  tried_blocked = blocked_calls.tried_blocked + excluded.tried_blocked, pairs = blocked_calls.pairs + excluded.pairs`),
-		day.UTC().Format(time.DateOnly), n.Tried, n.Blocked, n.Blocked, n.Pairs); err != nil {
+		day, n.Tried, n.Blocked, n.Blocked, n.Pairs); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {

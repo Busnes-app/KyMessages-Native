@@ -159,8 +159,13 @@ type CallManager struct {
 	retireLocks map[string]*retireLock        // roomID -> serializes that call's room retirements
 	revoking    map[string]*time.Timer        // userID -> retry of a revocation's durable queueing
 
-	countRetry []time.Duration // the pauses before a failed count is stored again
-	counting   sync.WaitGroup  // counts being stored
+	// blocked_calls.go: the numbers per day not stored yet, how often some were lost for good, and
+	// the first pause before they are tried again.
+	countsDue     map[string]store.DirectCalls
+	countsStoring bool
+	countsLost    int
+	countRetry    time.Duration
+	counting      sync.WaitGroup
 
 	serving atomic.Pointer[func() bool] // call_serving.go; nil serves
 }
@@ -176,7 +181,7 @@ func NewCallManager(chatStore store.ChatStore, hub *Hub, livekit *rtc.Client, st
 		reconcileTimeout: 10 * time.Second,
 		calls:            make(map[string]*activeCall),
 		userCalls:        make(map[string]map[string]string),
-		countRetry:       []time.Duration{2 * time.Second, 15 * time.Second},
+		countRetry:       2 * time.Second,
 	}
 	if hub != nil {
 		hub.SetCallFrameHandler(m.HandleClientFrame)
