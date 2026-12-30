@@ -350,7 +350,9 @@ func (s *Server) handleE2EEClaim(w http.ResponseWriter, r *http.Request) {
 		}
 		take := s.store.E2EE().ClaimOneTimeKey
 		if !s.keyClaims.allow("e2ee-claim:"+user.ID+":"+ref.UserID+":"+ref.DeviceID, e2eeClaimLimit, e2eeClaimWindow) {
-			take = s.store.E2EE().FallbackKey // still a usable key, so no message is held up
+			// Still a usable key, so no message is held up. A device without one (its next upload is
+			// told to bring it) is skipped for this caller only: its one-time keys stay for others.
+			take = s.store.E2EE().FallbackKey
 		}
 		k, err := take(ctx, ref.UserID, ref.DeviceID)
 		if errors.Is(err, store.ErrNotFound) {

@@ -173,7 +173,7 @@ export interface ChatMessage {
   revisionHash?: string;
   /** The relay sent no encoding at all: shown as inserted by the server (KM-2 H2). */
   unlabelled?: true;
-  /** Not end-to-end encrypted, in the hosted app: its text, files and sender's name are gone. */
+  /** Not end-to-end encrypted, in the hosted app: its text, files, reactions and sender's name are gone. */
   refused?: true;
 }
 
@@ -482,13 +482,13 @@ export const REFUSED = 'This message was not end-to-end encrypted, so it is not 
 
 /**
  * The hosted app was never without encryption, so nothing there is honestly a message in the clear,
- * whoever it names. Its text and files are dropped here, before anything can show, index, announce
+ * whoever it names. Its text, files, reactions and sender's name are dropped here, before anything can show, index, announce
  * or export them, and it speaks for nobody.
  */
 function refuse(m: ChatMessage): ChatMessage {
   return {
-    ...m, body: '', attachments: [], reply_to_id: undefined, refused: true,
-    ...(m.deleted_at ? {} : { sender_name: 'Unknown sender', e2ee: { kind: 'failed', reason: REFUSED } as E2EEState }),
+    ...m, body: '', attachments: [], reactions: [], reply_to_id: undefined, sender_name: 'Unknown sender', refused: true,
+    ...(m.deleted_at ? {} : { e2ee: { kind: 'failed', reason: REFUSED } as E2EEState }),
   };
 }
 

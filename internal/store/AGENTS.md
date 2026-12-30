@@ -255,7 +255,7 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `DeviceStore`, 
   tables, one SQL for both engines (`TestMeetingsPerTenantKeyKeepsData`). Every meeting query
   matches `tenant_id`, and `UpsertMeeting` takes `pg_advisory_xact_lock` on the pair first.
 - Migrations 57–58 add multi mode's shared state: `attempt_counters` (`BumpAttempt`,
-  `AttemptState`), `pow_spent` (`SpendPoW`) and `meeting_guest_sessions`
+  `AttemptState`; call rings and one-time key claims count there in single mode too, and the maintenance sweep prunes it in both), `pow_spent` (`SpendPoW`) and `meeting_guest_sessions`
   (`GuestSessions()`: keyed by the secret's SHA-256, one live session per tenant, meeting and
   guest key, 4 h expiry). `seen_at` is on the database clock: each replica `Touch`es the guests
   it holds sockets for every quarter of the leave grace, and a leave timer (`DeleteIfUnseen`) ends a

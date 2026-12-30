@@ -5,6 +5,7 @@
 import { OLDER, revisionKey, versionAfter, type RevisionRecord } from '../crypto/records';
 import { copyVersion, replaces, type CopyVersion } from './state';
 import type { ChatMessage } from './types';
+import { profile } from '../brand';
 import { allDone, ownMark, signInOf } from '../localData';
 
 const STORE = 'messages';
@@ -45,6 +46,9 @@ const replacesEntry = (e: CopyVersion, old: Entry) => replaces(e, { n: old.n ?? 
 export function outdated(h: SearchHit, shown: Map<string, RevisionRecord>): boolean {
   return !versionAfter(shown.get(revisionKey(h)), h.version ?? { n: 0, h: '' }, false).show;
 }
+
+/** In the hosted app only opened messages are found: an earlier version may have indexed others. */
+const shows = (h: SearchHit) => profile !== 'krotri' || h.e2ee?.kind === 'decrypted';
 
 const dbName = (userId: string) => PREFIX + userId;
 
@@ -313,7 +317,7 @@ export class SearchIndex {
       const last = entries[entries.length - 1];
       before = roomId ? [roomId, last.created_at, last.id] : [last.created_at, last.id];
       const plain = await Promise.all(entries.map((e) => this.open(e)));
-      for (const m of plain) {
+      for (const m of plain.filter(shows)) {
         const text = [m.body, m.sender_name, ...(m.files ?? [])].join('\n').toLowerCase();
         if (!words.every((w) => text.includes(w))) continue;
         pending.push(m);

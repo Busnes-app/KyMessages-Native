@@ -36,10 +36,10 @@ func leasedJobs(st store.Store) jobGate {
 // maintenanceLoop deletes expired QR pairings, suite replay IDs, expired sessions and stale
 // end-to-end encryption mail once a minute. done closes between ticks,
 // so shutdown can wait for it before the store closes.
-// In multi mode (shared) it also prunes the shared limits, spent challenges and lobby sessions;
+// It also prunes the counted limits, spent challenges and lobby sessions;
 // keepIdleGuests (nil: never) says when idle lobby sessions must stay. Audit rows go after
 // auditDays (0: never).
-func maintenanceLoop(ctx context.Context, st store.Store, gate jobGate, shared bool, auditDays int, keepIdleGuests func(context.Context) bool, done chan<- struct{}) {
+func maintenanceLoop(ctx context.Context, st store.Store, gate jobGate, auditDays int, keepIdleGuests func(context.Context) bool, done chan<- struct{}) {
 	defer close(done)
 	audit := auditSweep{days: auditDays}
 	var sessions sessionSweep
@@ -56,9 +56,7 @@ func maintenanceLoop(ctx context.Context, st store.Store, gate jobGate, shared b
 				sweepE2EEMailbox(ctx, st)
 				audit.run(ctx, st, time.Now())
 				sessions.run(ctx, st, time.Now())
-				if shared {
-					sweepShared(ctx, st, keepIdleGuests != nil && keepIdleGuests(ctx))
-				}
+				sweepShared(ctx, st, keepIdleGuests != nil && keepIdleGuests(ctx))
 			}
 		}
 	}

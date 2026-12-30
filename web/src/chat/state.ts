@@ -107,7 +107,7 @@ export function upsertMessage(list: ChatMessage[], incoming: ChatMessage): ChatM
     const held = list[idx];
     next = [...list];
     const kept = keep(held, arrived);
-    next[idx] = kept === held ? held : { ...kept, reactions: kept.reactions.length > 0 ? kept.reactions : held.reactions };
+    next[idx] = kept === held ? held : { ...kept, reactions: kept.reactions.length > 0 || kept.refused ? kept.reactions : held.reactions };
   } else {
     next = [...list, arrived];
   }
@@ -153,7 +153,7 @@ export function applyReactionDelta(
   added: boolean,
 ): ChatMessage[] {
   return list.map((msg) => {
-    if (msg.id !== messageId) return msg;
+    if (msg.id !== messageId || msg.refused) return msg;
     const reactions = applyReactionToSummaries(msg.reactions, userId, emoji, added);
     return { ...msg, reactions };
   });
