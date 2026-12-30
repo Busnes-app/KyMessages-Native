@@ -1828,7 +1828,7 @@ export class Identity {
     if (!refetch && this.backupGen?.version === l.version) return this.backupGen.generation;
     const shown = await this.ctx.server.getMaster();
     const { tenant_id, master } = shown;
-    if (!master || tenant_id !== l.tenant_id || master.version !== l.version) throw new Conflict('The encryption identity changed');
+    if (!master || tenant_id !== l.tenant_id || master.version !== l.version) throw new IdentityMoved('The encryption identity changed');
     await this.observeOwn(l, shown);
     const was = this.backupGen?.version === l.version ? this.backupGen.generation : undefined;
     this.backupGen = { version: l.version, generation: master.backup_generation };
@@ -1861,15 +1861,16 @@ export class Identity {
       if (twins.length > 0) await this.ctx.store.write([], twins.map(([k]) => k));
       queue = [...queue.filter(([, ik]) => !held.has(ik)), ...waiting];
     }
-    if (queue.length === 0) {
-      this.ctx.onUploadRefused?.(false);
-      return;
-    }
+    // Entries that waited apart (bqf:) and were not tried now keep a refusal said about them.
+    const taken = async () => {
+      if (refused || (await this.ctx.store.list('bqf:')).length === 0) this.ctx.onUploadRefused?.(false);
+    };
+    if (queue.length === 0) return taken();
     try {
       const seeds = await this.seeds(l);
       await this.generation(l, true); // once per flush, before anything is uploaded
       await this.flushBatches(l, seeds, queue);
-      this.ctx.onUploadRefused?.(false);
+      await taken();
     } catch (e) {
       // The identity status says these itself.
       const said = e instanceof IdentityMoved || e instanceof Rollback;

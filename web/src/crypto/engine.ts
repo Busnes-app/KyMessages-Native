@@ -1008,7 +1008,7 @@ export class CryptoEngine {
   private backupSoon(): void {
     setTimeout(() => void this.locked(() => this.identity.flushBackup()).catch((e: unknown) => {
       if (isTransient(e)) this.reportTransient();
-      else this.reportVerdict(e);
+      else this.reportVerdict(e instanceof IdentityMoved ? new NotVerified() : e);
     }), 0);
   }
 
