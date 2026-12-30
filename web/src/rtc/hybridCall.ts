@@ -223,7 +223,7 @@ export class HybridCallController {
   private unrostered: string[] = [];
   // The key trouble of the last snapshot, and an SFU sink that did not take our keys at connect.
   private shownKeyTrouble = '{}';
-  private relayKeyFailure: { sink: SfuKeys; generation: number } | null = null;
+  private relayKeyFailure: { sink: SfuKeys; generation: number; peers: Set<string> } | null = null;
   // KM-1: the call ID the user let go without end-to-end encryption, the relay step held until
   // then, and the guest-marked peers whose links were not made.
   private withoutE2EE = '';
@@ -1672,7 +1672,7 @@ export class HybridCallController {
       await room.setE2EEEnabled(true);
       void this.keySinks?.attach(keys).catch((e: unknown) => {
         if (this.sfuKeys !== keys) return;
-        this.relayKeyFailure = { sink: keys, generation: this.keys?.sendingGeneration ?? 0 };
+        this.relayKeyFailure = { sink: keys, generation: this.keys?.sendingGeneration ?? 0, peers: new Set(this.peersMeta.keys()) };
         this.keyFailure(e);
       });
     }
@@ -1854,7 +1854,9 @@ export class HybridCallController {
     keys.answered = (peer) => stall.answered(peer);
     keys.installed = (peer) => {
       stall.installed(peer);
-      if (this.keys === keys) this.refreshKeyTrouble();
+      if (this.keys !== keys) return;
+      this.relayKeyFailure?.peers.delete(peer);
+      this.refreshKeyTrouble();
     };
     this.stall = stall;
     this.stallRoster = '';
@@ -1966,8 +1968,10 @@ export class HybridCallController {
       return from || to ? [{ peer, ...(from ? { from } : {}), ...(to ? { to } : {}) }] : [];
     });
     const f = this.relayKeyFailure;
-    // Our next key reaches every sink, or ends the call.
-    const relay = !!f && f.sink === this.sfuKeys && this.keys.sendingGeneration <= f.generation;
+    // It lasts until every key it may have missed was replaced: our next key reaches every sink or
+    // ends the call, and a member's counts as installed only once every sink has it.
+    const relay = !!f && f.sink === this.sfuKeys
+      && (this.keys.sendingGeneration <= f.generation || [...this.peersMeta.values()].some((p) => !this.isSelfPeer(p) && f.peers.has(peerKey(p))));
     return { ...(keyTrouble.length > 0 ? { keyTrouble } : {}), ...(relay ? { relayKeyTrouble: true } : {}), ...(pending ? { keysPending: true } : {}) };
   }
 

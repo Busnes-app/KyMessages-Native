@@ -1325,19 +1325,22 @@ describe('HybridCallController call encryption (E6)', () => {
     t.controller.dispose();
   });
 
-  it('says so when the relay connection does not take the call keys, until our next key is in use', async () => {
+  it('says so when the relay connection does not take the call keys, until our next key and every member\'s are in use', async () => {
     const t = setup();
     const peers = t.response.peers.filter((p) => !p.is_guest);
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     await t.controller.start({ ...t.response, peers }, { audio: false, video: false, protectIp: false });
     await new Promise((r) => setTimeout(r, 0));
-    const ctl = t.controller as unknown as { keySinks: { attach: () => Promise<void> }; keys: object; refreshKeyTrouble(): void };
+    const ctl = t.controller as unknown as { keySinks: { attach: () => Promise<void> }; keys: { installed: (peer: string) => void }; refreshKeyTrouble(): void };
     ctl.keySinks.attach = () => Promise.reject(new Error('no'));
     await t.controller.handleMigrate({ call_id: 'c', room_id: 'r', epoch: 2, target_mode: 'sfu_livekit', livekit_url: 'wss://lk.example.test', livekit_token: 'tok' });
     await new Promise((r) => setTimeout(r, 0));
     expect(t.snapshots.at(-1)).toMatchObject({ mode: 'sfu_livekit', encryption: 'e2ee', relayKeyTrouble: true });
     Object.defineProperty(ctl.keys, 'sendingGeneration', { value: 1000 });
     ctl.refreshKeyTrouble();
+    // The relay may still lack z-bob's key: ours says nothing about that.
+    expect(t.snapshots.at(-1)?.relayKeyTrouble).toBe(true);
+    ctl.keys.installed('z-bob');
     expect(t.snapshots.at(-1)?.relayKeyTrouble).toBeUndefined();
     warn.mockRestore();
     t.controller.dispose();
