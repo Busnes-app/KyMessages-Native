@@ -66,7 +66,7 @@ const text = async (d: Device, m: SealedMessage) => {
 /** Bob's keys from one device, primary and cover. */
 const from = async (d: Device, sender: Device) =>
   [...(await d.store.list<InboundRecord>('in:')), ...(await d.store.list<InboundRecord>('inb:'))].map(([, r]) => r).filter((r) => r.sender_device === sender.e.deviceId);
-const kept = async () => [...(await bob.store.list('held:')), ...(await bob.store.list('recheck:'))];
+const kept = () => bob.store.list('held:');
 async function onNewBrowser(m: SealedMessage) {
   const next = await device('u_bob');
   await next.e.restoreIdentity(bob.recoveryKey);
@@ -205,12 +205,53 @@ describe('the changed identity of the sender is accepted after their key was rea
     expect(await onNewBrowser(second)).toBe('second');
   });
 
-  it('works for a key held from before this browser kept signatures, while the device is listed', async () => {
+  it('leaves a key without a kept signature out, also while its device is listed', async () => {
     const again = await startOver();
     const m = await send(again, 'after');
     await bob.e.receive();
     await bob.store.write([], (await bob.store.list('held:')).map(([k]) => k));
     await accept();
+    await bob.e.finishBackup();
+    expect(await onNewBrowser(m)).toBe('waiting');
+  });
+
+  it.each([['is still signed in', false], ['has signed out', true]])('takes only the keys that came under the accepted identity when one device had two, and it %s', async (_, gone) => {
+    const again = await startOver();
+    const first = await send(again, 'first');
+    await bob.e.receive();
+    // The same browser starts over once more: the same device keys, signed by another identity.
+    const p = await again.e.prepareIdentity(true);
+    await p.commit();
+    await again.store.write([], ['out:r']); // a new session
+    const second = await send(again, 'second');
+    if (gone) await signOut(again);
+    await bob.e.receive();
+    expect(await kept()).toHaveLength(2);
+    expect(new Set((await from(bob, again)).map((r) => r.sender_key)).size).toBe(1);
+    await bob.e.verifiedDevices(['u_alice']);
+    await accept();
+    await bob.e.finishBackup();
+    expect(await kept()).toEqual([]);
+    expect((await from(bob, again)).map((r) => r.vouched === true).sort()).toEqual([false, true]);
+    expect(await text(bob, first)).toBe('first');
+    expect(await onNewBrowser(first)).toBe('waiting');
+    expect(await onNewBrowser(second)).toBe('second');
+  });
+
+  it('is accepted, and checked later, when this browser can store nothing about the held keys', async () => {
+    const again = await startOver();
+    const m = await send(again, 'after');
+    await bob.e.receive();
+    const changes = await bob.e.identityChanges();
+    const inner = (bob.e as unknown as { store: CryptoStore }).store;
+    const [write, transact] = [inner.write.bind(inner), inner.transact.bind(inner)];
+    const about = (keys: string[]) => keys.some((k) => /^(in|inb|held|recheck):/.test(k));
+    vi.spyOn(inner, 'write').mockImplementation((set, del) => (about([...set.map(([k]) => k), ...(del ?? [])]) ? Promise.reject(new Transient('full')) : write(set, del)));
+    vi.spyOn(inner, 'transact').mockImplementation((keys, next) => (about(keys) ? Promise.reject(new Transient('full')) : transact(keys, next)));
+    await bob.e.acceptIdentity('u_alice', changes[0].previous, changes[0].fingerprint);
+    expect(await bob.e.identityChanges()).toEqual([]);
+    vi.restoreAllMocks();
+    await bob.e.receive();
     await bob.e.finishBackup();
     expect(await onNewBrowser(m)).toBe('after');
   });
@@ -344,7 +385,7 @@ describe('the changed identity of the sender is accepted after their key was rea
       });
       await accept();
       expect(shown).toBe(1);
-      expect(await kept()).toHaveLength(2); // what the next start checks with
+      expect(await kept()).toHaveLength(1); // what the next start checks with
     } else await change();
     await bob.e.receive();
     expect(await text(bob, m)).toBe('after'); // it still reads here
