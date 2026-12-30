@@ -204,7 +204,7 @@ func (m *CallManager) checkOwned(ctx context.Context, lease store.CallLease, cac
 		if err != nil {
 			return nil, err
 		}
-		cached = &activeCall{session: *session, tenant: *policy, peers: make(map[string]*callPeer), noAnswer: noAnswer}
+		cached = &activeCall{session: *session, tenant: *policy, peers: make(map[string]*callPeer), noAnswer: noAnswer, direct: directCount{decided: true}}
 		m.mu.Lock()
 		m.forgetRoomLocked(room)
 		m.calls[room] = cached
@@ -888,7 +888,9 @@ func (m *CallManager) handleOwnedFrame(ctx context.Context, user string, frame C
 		var to callPeer
 		if target != nil {
 			to = *target
-			c.noteSignalLocked(user, to.UserID, frame.Kind)
+			if c.noteSignalLocked(user, to.UserID, frame.Kind) {
+				m.countTriedLocked(c, user, to.UserID)
+			}
 		}
 		m.mu.Unlock()
 		if target == nil || from.PeerID == to.PeerID {
@@ -914,7 +916,7 @@ func (m *CallManager) handleOwnedFrame(ctx context.Context, user string, frame C
 		}
 		m.mu.Unlock()
 	case ClientFrameCallLinkFailed:
-		m.countBlockedPair(ctx, user, frame)
+		m.countBlockedPair(user, frame)
 	case ClientFrameCallMedia:
 		m.mu.Lock()
 		p := c.peers[from.PeerID]

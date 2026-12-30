@@ -90,8 +90,8 @@ archived under `docs/superpowers/`.
 - Hybrid calling: direct peer-to-peer WebRTC (signaled over `/api/v1/ws`) for 1:1 / small calls,
   with optional LiveKit SFU (`KY_LIVEKIT_URL`, `KY_LIVEKIT_API_KEY`, `KY_LIVEKIT_API_SECRET`) for
   larger group calls and automatic escalation. A direct call that a network blocks ends after about
-  20 seconds, or after 50 when nobody answers it, and says why; `kymessages blocked-calls` shows how many calls and pairs of people
-  that were per day, without names (both in single mode too). In multi mode a direct call takes 4 people with video or 6
+  20 seconds, or after 50 when nobody answers it, and says why; `kymessages blocked-calls` shows per day how many direct calls
+  two people tried, how many of them that were, their share and the pairs of people, without names (both in single mode too). In multi mode a direct call takes 4 people with video or 6
   with voice only (`KY_CALL_DIRECT_MAX_VIDEO`, `KY_CALL_DIRECT_MAX_VOICE`); LiveKit calls are not
   limited by this, and a camera that needs the move there stays off until it worked. A hosted cell can
   have several call servers (`KY_CALL_SERVERS_FILE`), one active, switched by hand with
