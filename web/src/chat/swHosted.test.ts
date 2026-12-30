@@ -36,8 +36,9 @@ function worker(code: string, windows: object[] = []) {
   };
 }
 
+const ROOM = 'rm_0198c5a2-7b1e-7c3d-9f40-1a2b3c4d5e6f';
 const hostile = {
-  room_id: 'rm_1', room_name: 'Evil room', sender_name: 'Alice', title: 'Evil title', body: 'Evil text', url: 'https://evil.example/login',
+  room_id: ROOM, room_name: 'Evil room', sender_name: 'Alice', title: 'Evil title', body: 'Evil text', url: 'https://evil.example/login',
   tag: 'evil-tag', icon: 'https://evil.example/i.png', badge: 'https://evil.example/b.png', image: 'https://evil.example/p.png',
   actions: [{ action: 'evil', title: 'Evil action' }], data: { url: '/evil' }, lang: 'evil', dir: 'rtl', silent: true, vibrate: [1], timestamp: 1,
 };
@@ -48,8 +49,8 @@ const fixed = (kind: string, roomId: string) => ({
 
 describe('hosted notifications', () => {
   it.each([
-    ['message', 'New message', fixed('message', 'rm_1')],
-    ['call', 'Incoming call', fixed('call', 'rm_1')],
+    ['message', 'New message', fixed('message', ROOM)],
+    ['call', 'Incoming call', fixed('call', ROOM)],
     ...['invitation', 'mention', 'missed_call', 'Message', '', '__proto__', 7, null, undefined, ['message']].map((k) => [k, 'New notification', fixed('other', '')]),
   ])('takes nothing else from a hostile push of kind %j', async (kind, title, options) => {
     const w = worker(HOSTED);
@@ -64,7 +65,7 @@ describe('hosted notifications', () => {
     expect(w.shown).toStrictEqual([{ title: 'New notification', options: fixed('other', '') }]);
   });
 
-  it.each(['Evil text here', '../evil', 'rm_1&x=1', 'rm_1\n', 'é', 'a'.repeat(129), 7, null])('names no room by %j', async (room_id) => {
+  it.each(['Evil text here', 'Pay_https___evil_example_now', 'rm_1', ROOM.toUpperCase(), '../evil', `${ROOM}&x=1`, `${ROOM}\n`, 'é', `${ROOM}0`, 7, null])('names no room by %j', async (room_id) => {
     const w = worker(HOSTED);
     await w.push({ ...hostile, kind: 'message', room_id });
     expect(w.shown[0].options).toStrictEqual(fixed('message', ''));
@@ -72,27 +73,27 @@ describe('hosted notifications', () => {
 
   it.each(['Alice: pay https://evil.example', 'Alice\nPay this invoice', '\u202eecilA', 7, null])('does not name a caller: %j', async (sender_name) => {
     const w = worker(HOSTED);
-    await w.push({ kind: 'call', room_id: 'rm_1', sender_name });
-    expect(w.shown).toStrictEqual([{ title: 'Incoming call', options: fixed('call', 'rm_1') }]);
+    await w.push({ kind: 'call', room_id: ROOM, sender_name });
+    expect(w.shown).toStrictEqual([{ title: 'Incoming call', options: fixed('call', ROOM) }]);
   });
 
   it('opens only its own room address on a click, also for a notification an earlier version showed', async () => {
     for (const url of ['https://evil.example/', '//evil.example', '/api/auth/logout', '/meet/evil']) {
       const w = worker(HOSTED);
-      await w.click({ kind: 'message', roomId: 'rm_1', url });
+      await w.click({ kind: 'message', roomId: ROOM, url });
       await w.click({ kind: 'message', roomId: '../evil', url });
-      expect(w.openWindow.mock.calls).toEqual([['/#room=rm_1'], ['/']]);
+      expect(w.openWindow.mock.calls).toEqual([[`/#room=${ROOM}`], ['/']]);
     }
     const client = { url: `${ORIGIN}/`, focus: vi.fn(), postMessage: vi.fn() };
-    await worker(HOSTED, [client]).click({ roomId: 'rm_1', url: '/evil' });
-    expect(client.postMessage).toHaveBeenCalledWith({ type: 'kymessages.navigate', roomId: 'rm_1', url: '/#room=rm_1' });
+    await worker(HOSTED, [client]).click({ roomId: ROOM, url: '/evil' });
+    expect(client.postMessage).toHaveBeenCalledWith({ type: 'kymessages.navigate', roomId: ROOM, url: `/#room=${ROOM}` });
   });
 
   it('says nothing about a message in the room on screen, but does ring', async () => {
-    const w = worker(HOSTED, [{ url: `${ORIGIN}/#room=rm_1`, focused: true, visibilityState: 'visible' }]);
-    await w.push({ kind: 'message', room_id: 'rm_1' });
+    const w = worker(HOSTED, [{ url: `${ORIGIN}/#room=${ROOM}`, focused: true, visibilityState: 'visible' }]);
+    await w.push({ kind: 'message', room_id: ROOM });
     expect(w.shown).toEqual([]);
-    await w.push({ kind: 'call', room_id: 'rm_1' });
+    await w.push({ kind: 'call', room_id: ROOM });
     expect(w.shown).toHaveLength(1);
   });
 });

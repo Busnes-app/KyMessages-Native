@@ -98,7 +98,7 @@ async function watching(roomId) {
 // The hosted app shows only end-to-end encrypted messages, and a push is not one. So nothing in it is
 // shown or followed there: each notification comes from this list. A push only picks the entry and names
 // a room by an ID of the right form.
-const roomIdOf = (v) => (typeof v === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(v) ? v : '');
+const roomIdOf = (v) => (typeof v === 'string' && /^rm_[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(v) ? v : '');
 const roomUrl = (roomId) => (roomId ? `/#room=${roomId}` : '/');
 
 function hostedNotification(payload) {
