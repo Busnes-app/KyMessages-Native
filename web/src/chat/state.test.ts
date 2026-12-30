@@ -242,8 +242,8 @@ describe('encrypted files', () => {
 
   interface Copy { revision: number; hash: string; proven: boolean }
   const vectors = JSON.parse(readFileSync('../agent-skill/tests/edit_versions.json', 'utf8')) as Record<'list' | 'late', { name: string; held: Copy; incoming: Copy; stays: string }[]>;
-  const copy = (body: string, c: Copy, trust: 'backup' | undefined, edited_at: number): ChatMessage =>
-    ({ ...base, body, edited_at, revision: c.revision || undefined, revisionHash: c.hash || undefined, e2ee: { kind: 'decrypted', trust: c.proven ? trust : 'unverified' } });
+  const copy = (body: string, c: Copy, trust: 'backup' | undefined, edited_at: number, unproven: 'unverified' | 'backup-unproven' = 'unverified'): ChatMessage =>
+    ({ ...base, body, edited_at, revision: c.revision || undefined, revisionHash: c.hash || undefined, e2ee: { kind: 'decrypted', trust: c.proven ? trust : unproven } });
   it.each(vectors.late)('follows the shared vectors for a message opened late: $name', ({ held, incoming, stays }) => {
     const waiting: ChatMessage = { ...base, edited_at: 10, reactions: [{ emoji: '👍', user_ids: ['u'], count: 1 }], e2ee: { kind: 'waiting', gen: 0 } };
     const row = withOpened(waiting, copy('held', held, undefined, 99));
@@ -252,8 +252,9 @@ describe('encrypted files', () => {
   });
   it.each(vectors.list)('follows the shared vectors: $name', ({ held, incoming, stays }) => {
     // The user's own backup proves a copy as a checked sender does; the server's times decide nothing.
-    for (const trust of [undefined, 'backup'] as const) for (const [a, b] of [[10, 20], [20, 10]]) {
-      const [x, y] = [copy('held', held, trust, a), copy('incoming', incoming, trust, b)];
+    // One restored from it as unproven counts like one that could not be checked.
+    for (const trust of [undefined, 'backup'] as const) for (const un of ['unverified', 'backup-unproven'] as const) for (const [a, b] of [[10, 20], [20, 10]]) {
+      const [x, y] = [copy('held', held, trust, a, un), copy('incoming', incoming, trust, b, un)];
       expect([upsertMessage([x], y)[0].body, mergeMessageBatch([x], [y])[0].body]).toEqual([stays, stays]);
     }
   });

@@ -14,13 +14,48 @@ export interface InboundRecord {
   from_backup?: boolean;
   /** Set when the sending device was vouched for by its member's master key on arrival. */
   verified?: boolean;
+  /** Set when the sending device was off its member's list as the key arrived, but the mail carried
+   * their identity's signature over it: they signed out after sending. That proves whose device it
+   * was, not when it sent. So the key goes to the key backup (marked there too), but it never
+   * authenticates a message and never decides which edit is the newest. */
+  vouched?: boolean;
   /** Set when its sender was not a member of the room as the key arrived: usable here, but not
    * put in the key backup (worthBackup). A copy from a member lifts it. */
   outside?: boolean;
 }
 
 /** Whether a key belongs in the key backup. Everything that queues or sends one asks this. */
-export const worthBackup = (r: InboundRecord | undefined): r is InboundRecord => r?.verified === true && !r.outside;
+export const worthBackup = (r: InboundRecord | undefined): r is InboundRecord => (r?.verified === true || r?.vouched === true) && !r.outside;
+
+/** How far a copy of a room key is to be believed: 3 from a device its member's identity vouches for,
+ * 2 from the key backup, 1 from a device that had signed out (InboundRecord.vouched, also restored),
+ * 0 none of these. A copy never gives way to one that stands lower. From 2 on it counts for which
+ * version of a message is the newest. */
+export function standing(r: InboundRecord): number {
+  if (r.vouched) return 1;
+  if (r.from_backup) return 2;
+  return r.verified ? 3 : 0;
+}
+
+/** Where a copy of a room key goes that arrives, by mail or from the key backup, beside the ones held
+ * (all of one sender, room and session); {} when it adds nothing. The one that stands higher is the
+ * primary, at an equal index too: a lower one would read later messages as less than they are, let an
+ * unvouched device speak for the sender, or keep the key out of the backup. What only the lower one
+ * reaches, it reads as the cover, for older messages only. There is one cover: another takes its
+ * place only if it reaches as far back and stands no lower. */
+export function placeKey(known: InboundRecord | undefined, cover: InboundRecord | undefined, r: InboundRecord): { primary?: InboundRecord; cover?: InboundRecord } {
+  if (!known) return { primary: r };
+  const [had, has] = [standing(known), standing(r)];
+  const earlier = r.first_index < known.first_index;
+  const asCover = (c: InboundRecord): { cover?: InboundRecord } => {
+    if (!cover) return { cover: c };
+    const better = c.first_index < cover.first_index || standing(c) > standing(cover);
+    return better && c.first_index <= cover.first_index && standing(c) >= standing(cover) ? { cover: c } : {};
+  };
+  if (has > had) return { primary: r, ...(known.first_index < r.first_index ? asCover(known) : {}) };
+  if (!earlier) return {};
+  return has < had ? asCover(r) : { primary: r };
+}
 
 // Room sessions and their replay log are keyed by the sender's verified curve25519 key as well
 // as the session ID: a member who re-shares someone else's session as their own gets a separate
@@ -53,8 +88,8 @@ export function versionAfter(kept: RevisionRecord | undefined, v: RevisionRecord
   if (v.n === 0 || !proven || (kept?.n === v.n && kept.h === v.h)) return { show: true, kept };
   return { show: true, kept: { n: v.n, h: v.h } };
 }
-/** A key-backup copy of a session that reaches earlier than the verified one this device holds:
- * used only for messages before that one's first index, and never as authenticated. */
+/** A copy of a session that reaches earlier than the primary one but stands lower (placeKey): used
+ * only for messages before that one's first index, and never as authenticated. */
 export const backupCoverKey = (senderKey: string, sessionId: string) => `inb:${senderKey}:${sessionId}`;
 /** A room session waiting to be sealed to the key backup; the value is its inbound key. */
 export const backupQueueKey = (inbound: string) => `bq:${inbound}`;
