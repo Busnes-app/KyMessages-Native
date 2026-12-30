@@ -245,6 +245,51 @@ func TestAuditSweep(t *testing.T) {
 	left(0, "an hour after it")
 }
 
+// The ID of a directory message goes 14 days after the clean-up first saw it, not before.
+func TestDirectoryEventSweep(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, config.DatabaseConfig{Driver: "sqlite", DSN: filepath.Join(t.TempDir(), "t.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	person := &store.User{SSOProvider: "kyidentity", SSOSubject: "kid-a"}
+	now := time.Now()
+	// Each time with a newer revision, so only the ID refuses it.
+	revision := now.UnixMilli()
+	send := func() bool {
+		t.Helper()
+		revision++
+		applied, err := st.Users().FenceDirectorySubject(ctx, person, "https://id.example", store.DirectoryEvent{ID: "evt-1", Revision: revision})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return applied
+	}
+	// What is there at the first sweep stays, so that comes before the message.
+	if _, err := st.Users().FenceDirectorySubject(ctx, person, "https://id.example", store.DirectoryEvent{ID: "evt-0", Revision: revision}); err != nil {
+		t.Fatal(err)
+	}
+	new(directorySweep).run(ctx, st, now.Add(-time.Minute))
+	if !send() {
+		t.Fatal("the first delivery was refused")
+	}
+	var sweep directorySweep
+	sweep.run(ctx, st, now)
+	if sweep.next != now.Add(time.Hour) {
+		t.Fatal("without a backlog the next run is due after an hour")
+	}
+	for _, step := range []struct {
+		at      time.Duration
+		applies bool
+	}{{14*24*time.Hour - time.Minute, false}, {14*24*time.Hour + time.Hour, true}} {
+		sweep.run(ctx, st, now.Add(step.at))
+		if got := send(); got != step.applies {
+			t.Fatalf("after %s: applied = %v", step.at, got)
+		}
+	}
+}
+
 func TestSessionSweep(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(ctx, config.DatabaseConfig{Driver: "sqlite", DSN: filepath.Join(t.TempDir(), "t.db")})

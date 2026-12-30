@@ -584,8 +584,8 @@ func (u *userStore) directoryWrite(ctx context.Context, user *User, ev Directory
 		return false, errors.New("managed directory requires installer authority")
 	}
 
-	// Every delivered event ID is kept, applied or not. A -1 resend resets the revision
-	// order, which would otherwise make an earlier event eligible to apply again.
+	// Every delivered event ID is kept, applied or not, until SweepDirectoryEvents. A -1 resend
+	// resets the revision order, which would otherwise make an earlier event eligible to apply again.
 	res, err := tx.ExecContext(ctx, u.store.rebind(`INSERT INTO directory_sync_events (provider, event_id) VALUES (?, ?) ON CONFLICT (provider, event_id) DO NOTHING`), user.SSOProvider, ev.ID)
 	if err != nil {
 		return false, err
