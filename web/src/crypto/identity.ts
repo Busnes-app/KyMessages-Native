@@ -13,7 +13,7 @@
 import { InboundGroupSession } from './index';
 import { b64, ensurePQC, pqc, PQCUnavailable, unb64, type BackupRef, type BotDevice, type Hybrid } from '../pqc/index';
 import type { CryptoStore, HistoryStore } from './store';
-import { backupCoverKey, backupQueueKey, backupRefusedKey, Conflict, IdentityMoved, inboundKey, isObj, isStr, isTransient, parseJSON, sleep, TakenOff, Transient, worthBackup, type InboundRecord } from './records';
+import { backupCoverKey, backupQueueKey, backupRefusedKey, Conflict, IdentityMoved, inboundKey, isObj, isStr, isTransient, parseJSON, sleep, standing, TakenOff, Transient, worthBackup, type InboundRecord } from './records';
 import { names } from '../brand';
 
 /** The two 32-byte secrets (unpadded base64) derived from the keyring subkey that wrap the master
@@ -161,8 +161,9 @@ type SignedDevice = { device_id: string; curve25519: string; ed25519: string; ma
 export interface TrustedMaster {
   key: Hybrid;
   devices: ReadonlySet<string>;
-  /** The server showed that newest list itself: signed, not older than one seen, not forked. */
-  current: boolean;
+  /** That newest list as signed, also with devices once taken off it. Only when the server showed it
+   * itself: signed, not older than one seen, not forked. */
+  listed?: ReadonlySet<string>;
 }
 
 // --- Stored records ---
@@ -510,9 +511,9 @@ async function openBackupPage(store: Pick<CryptoStore, 'get'>, pickleKey: Uint8A
     if (known && rec.first_index <= known.first_index) covered.push(key);
     if (cover && rec.first_index <= cover.first_index) covered.push(coverKey);
     if (known && known.first_index <= rec.first_index) continue;
-    if (known?.verified && !known.from_backup) {
-      // The verified copy stays in charge of what it covers; the backup's earlier reach is
-      // kept beside it, for older messages only.
+    if (known && standing(known) > standing(rec)) {
+      // The copy that stands higher stays in charge of what it covers; the backup's earlier reach
+      // is kept beside it, for older messages only.
       if (cover && cover.first_index <= rec.first_index) continue;
       writes.push([coverKey, rec]);
     } else {
@@ -772,7 +773,7 @@ export class Identity {
    * gets no device trusted.
    */
   private async withList(userId: string, rec: MasterKeyRecord, tenantId: string): Promise<TrustedMaster> {
-    const none: TrustedMaster = { key: rec.master_key, devices: new Set(), current: false };
+    const none: TrustedMaster = { key: rec.master_key, devices: new Set() };
     const fp = pqc.fingerprint(rec.master_key);
     const dl = rec.device_list;
     if (dl !== undefined && !this.signedList(rec.master_key, tenantId, userId, rec.version, dl)) return none;
@@ -796,7 +797,7 @@ export class Identity {
       if (seen === 'fork' || mark?.fork || !mark?.list) return none;
     }
     const ids = seen === 'ok' ? dl?.device_ids : mark?.list?.device_ids;
-    return { key: rec.master_key, devices: new Set(ids?.filter((d) => !mark?.removed?.includes(d))), current: seen === 'ok' && dl !== undefined };
+    return { key: rec.master_key, devices: new Set(ids?.filter((d) => !mark?.removed?.includes(d))), ...(seen === 'ok' && dl ? { listed: new Set(dl.device_ids) } : {}) };
   }
 
   /** Whether dl is canonical (sorted, distinct) and signed by key for exactly this identity. */

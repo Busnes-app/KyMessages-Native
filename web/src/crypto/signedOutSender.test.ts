@@ -60,6 +60,15 @@ async function signOut(d: Device) {
 const mail = () => server.mail.get(`u_bob\n${bob.e.deviceId}`)!;
 const list = () => server.masters.get('u_alice')!.device_list!;
 const seed = () => pqc.recoveryUnwrap(pqc.recoveryParse(alice.recoveryKey), 'master-key', TENANT, 'u_alice', server.masters.get('u_alice')!.recovery.wrapped_master_key);
+/** Alice's next message carries the session's key again, from there on. */
+async function reshare() {
+  const out = (await alice.store.get<{ shared: Record<string, string> }>('out:r'))!;
+  delete out.shared[`u_bob\n${bob.e.deviceId}`];
+  await alice.store.write([['out:r', out]]);
+}
+const unsigned = (i: number) => { delete (mail()[i].sender_keys as { master_signature?: unknown }).master_signature; };
+const primary = async (d: Device) => (await d.store.list<InboundRecord>('in:')).filter(([, r]) => r.sender_user === 'u_alice')[0];
+const covers = async (d: Device) => (await d.store.list<InboundRecord>('inb:')).map(([, r]) => r);
 const keys = async (d: Device) => (await d.store.list<InboundRecord>('in:')).map(([, r]) => r).filter((r) => r.sender_user === 'u_alice');
 async function newBrowser() {
   const next = await device('u_bob');
@@ -92,9 +101,7 @@ describe('a key from a device that signed out before it was read', () => {
     await bob.e.finishBackup();
     server.backups.clear();
     await bob.store.write([[ik, { ...held, verified: false, vouched: true }]]);
-    const out = (await alice.store.get<{ shared: Record<string, string> }>('out:r'))!;
-    delete out.shared[`u_bob\n${bob.e.deviceId}`];
-    await alice.store.write([['out:r', out]]);
+    await reshare();
     const second = await seal(alice, { type: 'text', body: 'second' });
     await bob.e.receive();
     expect(await bob.store.list('inb:')).toMatchObject([[expect.any(String), { vouched: true }]]);
@@ -105,6 +112,73 @@ describe('a key from a device that signed out before it was read', () => {
     // The backup holds one entry a session, the earliest: the later part is unproven too then.
     expect(await bob.e.decrypt({ ...at(second), id: 'm2' })).toMatchObject({ state: 'decrypted', authenticated: true, proven: true });
     expect(await next.e.decrypt({ ...at(second), id: 'm2' })).toMatchObject({ state: 'decrypted', restored: true, proven: false });
+  });
+
+  it.each(['first', 'last'])('stays in charge, and in the backup, beside an earlier part without a signature that arrives %s', async (when) => {
+    const first = await hello();
+    await reshare();
+    const second = { ...at(await seal(alice, { type: 'text', body: 'second' })), id: 'm2' };
+    await signOut(alice);
+    unsigned(0);
+    if (when === 'last') mail().reverse();
+    await bob.e.receive();
+    expect((await primary(bob))[1]).toMatchObject({ first_index: 1, vouched: true });
+    expect(await covers(bob)).toMatchObject([{ first_index: 0, verified: false }]);
+    expect((await covers(bob))[0].vouched).toBeUndefined();
+    expect((await row(bob, first))[0]).toBe('hello');
+    await bob.e.finishBackup();
+    const next = await newBrowser();
+    expect((await next.e.decrypt(second)).state).toBe('decrypted');
+    expect(await next.e.decrypt(at(first))).toMatchObject({ state: 'failed' });
+  });
+
+  it('takes over from a copy without a signature that reaches as far', async () => {
+    await hello();
+    await reshare();
+    const second = { ...at(await seal(alice, { type: 'text', body: 'second' })), id: 'm2' };
+    await signOut(alice);
+    unsigned(0);
+    const [late] = mail().splice(1);
+    await bob.e.receive();
+    const [k, held] = await primary(bob);
+    await bob.store.write([[k, { ...held, first_index: 1 }]]);
+    mail().push(late);
+    await bob.e.receive();
+    expect((await primary(bob))[1]).toMatchObject({ first_index: 1, vouched: true });
+    await bob.e.finishBackup();
+    expect((await (await newBrowser()).e.decrypt(second)).state).toBe('decrypted');
+  });
+
+  it.each([[0, 0], [9, 1]])('never takes over from a restored copy of a listed device (from message %i on)', async (from, beside) => {
+    await hello();
+    await reshare();
+    await seal(alice, { type: 'text', body: 'second' });
+    await signOut(alice);
+    const [late] = mail().splice(1);
+    await bob.e.receive();
+    const [k, held] = await primary(bob);
+    const { vouched: _, ...rest } = held;
+    const restored = { ...rest, verified: true, from_backup: true, first_index: from };
+    await bob.store.write([[k, restored]], [backupQueueKey(k)]);
+    mail().push(late);
+    await bob.e.receive();
+    expect((await primary(bob))[1]).toEqual(restored);
+    // What reaches further back than it goes beside it.
+    expect(await covers(bob)).toMatchObject(Array(beside).fill({ first_index: 1, vouched: true }));
+  });
+
+  it('a marked entry of the backup goes beside a restored copy without the mark', async () => {
+    await hello();
+    await signOut(alice);
+    await bob.e.receive();
+    await bob.e.finishBackup();
+    const [k, held] = await primary(await newBrowser());
+    const { vouched: _, ...rest } = held;
+    const next = await device('u_bob');
+    await next.store.write([[k, { ...rest, verified: true, first_index: 4 }]]);
+    await next.e.restoreIdentity(bob.recoveryKey);
+    expect((await primary(next))[1]).toMatchObject({ first_index: 4, verified: true });
+    expect(await covers(next)).toMatchObject([{ first_index: 0, vouched: true, from_backup: true }]);
   });
 
   it('never decides which edit is the newest, here or after a restore', async () => {
@@ -164,6 +238,12 @@ describe('stays out of the key backup', () => {
       const { epoch } = list();
       const ids = ['OTHER_DEVICE_01'];
       server.masters.get('u_alice')!.device_list = { epoch, device_ids: ids, signature: pqc.signDeviceList(seed(), TENANT, 'u_alice', server.masters.get('u_alice')!.version, epoch, ids) };
+    }],
+    ['when a newer list names the device again', async () => {
+      await bob.e.verifiedDevices(['u_alice']); // Bob sees it gone
+      const m = server.masters.get('u_alice')!;
+      const [epoch, ids] = [list().epoch + 1, [alice.e.deviceId]];
+      m.device_list = { epoch, device_ids: ids, signature: pqc.signDeviceList(seed(), TENANT, 'u_alice', m.version, epoch, ids) };
     }],
     ['when the server shows no device list', () => { delete server.masters.get('u_alice')!.device_list; }],
     ['when the sender left the room', () => server.leave('r', 'u_alice')],

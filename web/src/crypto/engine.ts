@@ -17,7 +17,7 @@ import { Account, GroupSession, InboundGroupSession, Session, verifyEd25519 } fr
 import { appended, BOT_COUNT_MAX, COUNT_STEP_MAX, FORMER, Identity, Rollback, signableCount, validBotList, type BotDeviceList, type TrustedMaster, type IdentityChange, type IdentityServer, type IdentityStatus, type KeyringWrapSecrets, type MasterKeyRecord, type PairingJoin, type PairingOffer } from './identity';
 import { names } from '../brand';
 import { pqc, type BotDevice, type CallKeyRef, type Hybrid, type RoomKeyRef } from '../pqc/index';
-import { backupCoverKey, backupQueueKey, IdentityMoved, inboundKey, isObj, isStr, isTransient, OLDER, parseJSON, REPLAY, revisionKey, seenKey, Transient, versionAfter, worthBackup, versionOf, type InboundRecord, type RevisionRecord } from './records';
+import { backupCoverKey, backupQueueKey, IdentityMoved, inboundKey, isObj, isStr, isTransient, OLDER, parseJSON, REPLAY, revisionKey, seenKey, standing, Transient, versionAfter, worthBackup, versionOf, type InboundRecord, type RevisionRecord } from './records';
 import type { CryptoStore } from './store';
 import { UnsentMessages, type UnsentMessage } from './unsent';
 
@@ -360,7 +360,7 @@ export class IdentityConflict extends Error {
 }
 
 /** People's accepted identities, by user ID (verifiedDevices). */
-type Identities = Map<string, { master: TrustedMaster; tenantId: string }>;
+type Identities = Map<string, { master: TrustedMaster; listed: ReadonlySet<string>; tenantId: string }>;
 
 export class DeviceChanged extends Error {
   constructor() { super('This browser device was replaced'); }
@@ -408,7 +408,7 @@ export async function openStored(store: Pick<CryptoStore, 'get' | 'putIfAbsent' 
   if (refused) return { state: 'failed', reason: refused };
   const seen = seenKey(env.sender_key, env.session_id, index);
   const version = await versionOf(inner.revision ?? 0, env.ciphertext);
-  const proven = !via.vouched && (via.verified === true || via.from_backup === true);
+  const proven = standing(via) >= 2;
   if (expect) {
     if ((await store.putIfAbsent(seen, m.id)) !== m.id) return { state: 'failed', reason: REPLAY };
   } else {
@@ -816,7 +816,7 @@ export class CryptoEngine {
       const master = await resolve(pinUser);
       if (!master) continue;
       const fp = sights.get(pinUser);
-      if (identities && master.current && !isBotUser(userId)) identities.set(userId, { master, tenantId });
+      if (identities && master.listed && !isBotUser(userId)) identities.set(userId, { master, listed: master.listed, tenantId });
       const staged = { user: pinUser, fp: fp ?? '', pins: [] as [string, unknown][], targets: [] as Target[] };
       const vouched = validBotList(bot) && (await this.identity.trustedBot(userId, pinUser, master, tenantId, bot, staged.pins));
       const trusted = (d: DeviceKeys) => {
@@ -1650,9 +1650,9 @@ export class CryptoEngine {
     const verified = trusted.has(`${devKey(sender)}\n${sender.curve25519}`);
     // A device its owner signed out after sending is off their list. The signature of their identity
     // that came with the mail still says it was theirs (InboundRecord.vouched). One that is on the list
-    // and yet not trusted is no such device.
+    // and yet not trusted (its signature withheld, or once taken off) is no such device.
     const accepted = identities.get(sender.user_id);
-    const vouched = !verified && accepted !== undefined && !accepted.master.devices.has(sender.device_id) &&
+    const vouched = !verified && accepted !== undefined && !accepted.listed.has(sender.device_id) &&
       this.identity.crossSigned(accepted.master, accepted.tenantId, sender.user_id, m.sender_keys as DeviceKeys);
     const { plaintext, preKey, writes } = await this.olmDecrypt(sender.curve25519, c.type, c.body);
     // The Olm step succeeded, so its state is kept even if what it carried is refused below.
@@ -1735,35 +1735,31 @@ export class CryptoEngine {
       };
       if (!known) return { sessionId: k.session_id, key, record };
       if (!same) return undefined;
-      // The primary copy authenticates what it covers when it came over Olm from a vouched
-      // device. Such a copy is never replaced by one that does not (that would read later
-      // messages as unauthenticated, or let an unvouched device speak for the sender); an earlier
-      // reach from one is kept beside it, as the cover, for older messages only. A vouched copy
-      // supersedes an unvouched or restored primary from its own index on, at an equal index
-      // too, and the old one becomes the cover for what only it reaches.
-      const authenticates = (r: InboundRecord) => r.verified === true && !r.from_backup;
+      // The copy that stands higher (standing) is the primary, at an equal index too. It never gives
+      // way to a lower one: that would read later messages as less than they are, let an unvouched
+      // device speak for the sender, or keep the key out of the backup. What only the lower one
+      // reaches, it reads as the cover, for older messages only.
+      const had = standing(known);
+      const has = standing(record);
+      const earlier = record.first_index < known.first_index;
+      // There is one cover: another takes its place only if nothing is lost by it.
       const asCover = async (c: InboundRecord): Promise<InboundRecord | undefined> => {
         const cur = await this.store.get<InboundRecord>(backupCoverKey(sender.curve25519, session.sessionId));
-        return cur && cur.first_index <= c.first_index ? undefined : c;
+        if (!cur) return c;
+        const better = c.first_index < cur.first_index || standing(c) > standing(cur);
+        return better && c.first_index <= cur.first_index && standing(c) >= standing(cur) ? c : undefined;
       };
-      if (authenticates(known)) {
-        if (verified && record.first_index < known.first_index) return { sessionId: k.session_id, key, record };
-        if (verified && known.outside && !outside) {
-          const { outside: _, ...lifted } = known;
-          return { sessionId: k.session_id, key, record: lifted };
-        }
-        if (!verified && record.first_index < known.first_index) {
-          const cover = await asCover(record);
-          return cover ? { sessionId: k.session_id, key, cover } : undefined;
-        }
-        return undefined;
+      if (has > had) return { sessionId: k.session_id, key, record, cover: known.first_index < record.first_index ? await asCover(known) : undefined };
+      if (has < had) {
+        const cover = earlier ? await asCover(record) : undefined;
+        return cover && { sessionId: k.session_id, key, cover };
       }
-      if (verified) {
-        const cover = known.first_index < record.first_index ? await asCover(known) : undefined;
-        return { sessionId: k.session_id, key, record, cover };
+      if (earlier) return { sessionId: k.session_id, key, record };
+      if (has > 0 && known.outside && !outside) {
+        const { outside: _, ...lifted } = known;
+        return { sessionId: k.session_id, key, record: lifted };
       }
-      // Neither authenticates: the one reaching further back stays.
-      return record.first_index < known.first_index ? { sessionId: k.session_id, key, record } : undefined;
+      return undefined;
     } finally {
       session.free();
     }

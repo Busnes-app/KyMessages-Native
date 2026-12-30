@@ -116,7 +116,7 @@ Owns user interface components, service worker caching, PWA installation manifes
   from the send's own query (`verifiedDevices(ids, self)`), is cross-signed and listed by the
   identity published now (an `IdentityMoved` pin sync also reads as `NotVerified`); `roomKey`
   keeps a vouched Olm copy in charge of what it covers (an unvouched or earlier one only
-  becomes the `inb:` cover), and a vouched copy supersedes an unvouched or restored primary. `engine.ownDeviceVerified(id, signal)`
+  becomes the `inb:` cover), and a vouched copy supersedes an unvouched or restored primary; `records.ts` `standing` is the one order for all copies, for arrivals and restored pages. `engine.ownDeviceVerified(id, signal)`
   reads only the user's own entry, with the signal on the lock wait and the request. Pin sync adopts a differing pin only as an accepted change
   from exactly this device's pin (rewriting a prompt for another key to change from the new pin),
   otherwise keeps the synced pin and a local pending change,
@@ -131,7 +131,7 @@ Owns user interface components, service worker caching, PWA installation manifes
   was no member of the room as it arrived (`InboundRecord.outside`, lifted by a copy they send as a member; everything
   that queues or sends asks `worthBackup`). A key from a device that had signed out before it was read queues too
   (`InboundRecord.vouched`, covers included): the accepted identity signed the device, and the server shows its newest list
-  without it (`TrustedMaster.current`). The sealed entry carries the mark; such a key never authenticates and is never
+  without it (`TrustedMaster.listed`, the list as signed; `devices` leaves out those once removed). The sealed entry carries the mark; such a key never authenticates and is never
   `proven`, so it decides no edit order (`e2ee.trust` `backup-unproven` once restored). The queue is flushed as signed
   batches for the current backup generation (refetched after a `409`); entries the server
   refuses for its caps move to `bqf:`, retried on `status()` and shown as `backupFull` while any

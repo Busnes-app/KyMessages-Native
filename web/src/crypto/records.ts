@@ -27,6 +27,16 @@ export interface InboundRecord {
 /** Whether a key belongs in the key backup. Everything that queues or sends one asks this. */
 export const worthBackup = (r: InboundRecord | undefined): r is InboundRecord => (r?.verified === true || r?.vouched === true) && !r.outside;
 
+/** How far a copy of a room key is to be believed: 3 from a device its member's identity vouches for,
+ * 2 from the key backup, 1 from a device that had signed out (InboundRecord.vouched, also restored),
+ * 0 none of these. A copy never gives way to one that stands lower. From 2 on it counts for which
+ * version of a message is the newest. */
+export function standing(r: InboundRecord): number {
+  if (r.vouched) return 1;
+  if (r.from_backup) return 2;
+  return r.verified ? 3 : 0;
+}
+
 // Room sessions and their replay log are keyed by the sender's verified curve25519 key as well
 // as the session ID: a member who re-shares someone else's session as their own gets a separate
 // entry, and can neither displace the real sender's key nor claim its message indexes.
