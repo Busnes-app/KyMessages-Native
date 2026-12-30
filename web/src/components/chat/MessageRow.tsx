@@ -17,11 +17,11 @@ const WAITING_TEXT = "Waiting for this message's key";
 const INSERTED_TEXT = 'Unverified message inserted by the server';
 
 /**
- * KM-2 H2: whether the server, not the named member, wrote this message: no encoding at all, or
- * member plaintext after the room's pinned first encrypted message.
+ * KM-2 H2: whether the server, not the named member, wrote this message: no encoding at all, one
+ * the hosted app refused (parseMessage), or member plaintext after the room's pinned first encrypted message.
  */
 export function insertedByServer(msg: ChatMessage): boolean {
-  if (msg.unlabelled) return true;
+  if (msg.unlabelled || msg.refused) return true;
   if (msg.encoding !== 'plain_v1' || isBotSender(msg.sender_id) || isGuestSender(msg.sender_id) || isWebhookSender(msg.sender_id)) return false;
   const at = cutover(msg.room_id);
   return at !== undefined && msg.seq > at;
@@ -63,6 +63,7 @@ interface AttachmentView {
  * on its own say: with uploads it is not offered for editing, without it edits as legacy.
  */
 export function editProvenance(msg: ChatMessage): Provenance | undefined {
+  if (msg.refused) return undefined;
   if (msg.encoding === 'plain_v1') return msg.attachments.length > 0 ? undefined : { kind: 'legacy', rows: [] };
   return msg.provenance;
 }
@@ -108,6 +109,7 @@ export function trustLabel(msg: Pick<ChatMessage, 'e2ee'>): string | null {
 }
 
 function messagePreviewText(msg: ChatMessage): string {
+  if (msg.refused) return 'Message not shown';
   if (msg.e2ee?.kind === 'waiting') return WAITING_TEXT;
   if (msg.e2ee?.kind === 'failed') return 'Message could not be decrypted';
   return msg.body || attachmentSummary(msg);
@@ -304,8 +306,8 @@ export const MessageRow: React.FC<MessageRowProps> = ({
         {!grouped && (
           <div className="chat-msg-meta">
             <span className="chat-msg-author">{authorLabel}</span>
-            {isWebhookSender(message.sender_id) && <span className="chat-msg-badge">Webhook</span>}
-            {isBotSender(message.sender_id) && (
+            {!message.refused && isWebhookSender(message.sender_id) && <span className="chat-msg-badge">Webhook</span>}
+            {!message.refused && isBotSender(message.sender_id) && (
               <span className="chat-msg-badge" title={botVerified(message) ? 'Sent from a device the bot’s owner vouched for' : undefined}>
                 {botVerified(message) ? 'Bot, verified by its owner' : 'Bot'}
               </span>
@@ -329,8 +331,8 @@ export const MessageRow: React.FC<MessageRowProps> = ({
               <CornerUpLeft size={12} aria-hidden="true" style={{ flexShrink: 0 }} />
               <strong>
                 {replyTarget.sender_name || 'Message'}
-                {isWebhookSender(replyTarget.sender_id) && ' (webhook)'}
-                {isBotSender(replyTarget.sender_id) && ' (bot)'}
+                {!replyTarget.refused && isWebhookSender(replyTarget.sender_id) && ' (webhook)'}
+                {!replyTarget.refused && isBotSender(replyTarget.sender_id) && ' (bot)'}
               </strong>
               <span>{replyTarget.deleted_at ? 'Original message deleted' : messagePreviewText(replyTarget)}</span>
             </button>
@@ -339,8 +341,8 @@ export const MessageRow: React.FC<MessageRowProps> = ({
               <CornerUpLeft size={12} aria-hidden="true" style={{ flexShrink: 0 }} />
               <strong>
                 {replyTarget ? replyTarget.sender_name || 'Message' : 'Reply'}
-                {replyTarget && isWebhookSender(replyTarget.sender_id) && ' (webhook)'}
-                {replyTarget && isBotSender(replyTarget.sender_id) && ' (bot)'}
+                {replyTarget && !replyTarget.refused && isWebhookSender(replyTarget.sender_id) && ' (webhook)'}
+                {replyTarget && !replyTarget.refused && isBotSender(replyTarget.sender_id) && ' (bot)'}
               </strong>
               <span>
                 {replyTarget
@@ -402,7 +404,7 @@ export const MessageRow: React.FC<MessageRowProps> = ({
             {message.e2ee?.kind === 'waiting' ? (
               <p className="chat-msg-locked">{WAITING_TEXT}</p>
             ) : message.e2ee?.kind === 'failed' ? (
-              <p className="chat-msg-locked is-error">Can't decrypt this message. {message.e2ee.reason}</p>
+              <p className="chat-msg-locked is-error">{message.refused ? '' : "Can't decrypt this message. "}{message.e2ee.reason}</p>
             ) : (
               (message.body || shownFiles === 0) && (
                 <div className="chat-msg-body">

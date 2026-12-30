@@ -33,6 +33,14 @@ const (
 	E2EEMailboxTTL = 30 * 24 * time.Hour
 )
 
+// One caller takes at most e2eeClaimLimit one-time keys of one device per e2eeClaimWindow. A client
+// claims once per device it has no Olm session with, so only a caller that keeps starting anew
+// reaches it.
+const (
+	e2eeClaimLimit  = 10
+	e2eeClaimWindow = 24 * time.Hour
+)
+
 // e2eeLimit is its own budget: key queries, claims and mailbox fetches and acks follow every
 // room join and WebSocket wake, and must not spend the user's chat-write budget.
 var e2eeLimit = chatLimit{scope: "e2ee:", perMinute: 600, localOnly: true}
@@ -273,7 +281,8 @@ func (s *Server) handleE2EEQuery(w http.ResponseWriter, r *http.Request) {
 }
 
 // POST /api/v1/keys/claim takes one one-time key per named device, to start Olm sessions;
-// a device named twice yields one key.
+// a device named twice yields one key. Past e2eeClaimLimit the caller gets the device's
+// fallback key and its one-time keys stay for others.
 func (s *Server) handleE2EEClaim(w http.ResponseWriter, r *http.Request) {
 	user, tenantID, ok := s.e2eeCaller(w, r)
 	if !ok {
@@ -339,7 +348,13 @@ func (s *Server) handleE2EEClaim(w http.ResponseWriter, r *http.Request) {
 		if ref.UserID != user.ID && !shared[ref.UserID] {
 			continue // a colleague who shares no room with the caller reads as no device
 		}
-		k, err := s.store.E2EE().ClaimOneTimeKey(ctx, ref.UserID, ref.DeviceID)
+		take := s.store.E2EE().ClaimOneTimeKey
+		if !s.keyClaims.allow("e2ee-claim:"+user.ID+":"+ref.UserID+":"+ref.DeviceID, e2eeClaimLimit, e2eeClaimWindow) {
+			// Still a usable key, so no message is held up. A device without one (its next upload is
+			// told to bring it) is skipped for this caller only: its one-time keys stay for others.
+			take = s.store.E2EE().FallbackKey
+		}
+		k, err := take(ctx, ref.UserID, ref.DeviceID)
 		if errors.Is(err, store.ErrNotFound) {
 			continue
 		}

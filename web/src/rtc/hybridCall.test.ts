@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChatSocket } from '../chat/client';
 import { parseCallJoinResponse, parseWsEvent, type CallJoinResponse } from '../chat/types';
-import { ASKING_AGAIN_MS, ASKING_LIMIT_MS, HybridCallController, CALL_LOST, LOST_GRACE_MS } from './hybridCall';
+import { ASKING_AGAIN_MS, ASKING_LIMIT_MS, HybridCallController, CALL_LOST, LOST_GRACE_MS, type HybridCallSnapshot } from './hybridCall';
 
 const { mockRoomInstances, mockDisconnect, mockPublishTrack, mockConnect, mockSetE2EE } = vi.hoisted(() => ({
   mockRoomInstances: [] as Array<{ on: ReturnType<typeof vi.fn>; localParticipant: { videoTrackPublications: Map<string, unknown> }; opts: { encryption?: { keyProvider: { set: Array<[unknown, string, number]>; videoSenders(): unknown[] } } } }>,
@@ -876,7 +876,7 @@ describe('HybridCallController call encryption (E6)', () => {
     const bob = { ...peer, peer_id: 'z-bob', user_id: 'u_bob' };
     const guest = { ...peer, peer_id: 'z-guest', user_id: 'guest_1', is_guest: true };
     const e2ee = { deviceId: 'DEV_LOCAL_1', seal: vi.fn(async () => 'sealed'), open: vi.fn() };
-    const snapshots: Array<{ encryption: string; consent?: string }> = [];
+    const snapshots: HybridCallSnapshot[] = [];
     const ended = vi.fn();
     const controller = new HybridCallController({ localUserId: 'local', localDisplayName: 'Local', isGuest: false, e2ee,
       socket: () => socket, onChange: (s) => snapshots.push(s), onEnded: ended, onKeyFailure });
@@ -1220,6 +1220,129 @@ describe('HybridCallController call encryption (E6)', () => {
     expect(provider.videoSenders()).toEqual(['camera sender']);
     expect(t.snapshots.at(-1)).toMatchObject({ mode: 'sfu_livekit', encryption: 'e2ee' });
     expect(t.snapshots.at(-1)?.consent).toBeUndefined();
+    t.controller.dispose();
+  });
+
+  it('reports call keys that do not work beside the encryption, and leaves the notice alone', async () => {
+    const t = setup();
+    const peers = t.response.peers.filter((p) => !p.is_guest);
+    const sfu = { ...t.response, peers, mode: 'sfu_livekit' as const, livekit_url: 'wss://lk.example.test', livekit_token: 'tok' };
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await t.controller.start(sfu, { audio: false, video: false, protectIp: false });
+    const notice = t.snapshots.at(-1)!.notice;
+    expect(t.snapshots.at(-1)?.keyTrouble).toBeUndefined();
+    const keys = (t.controller as unknown as { keys: { trouble: () => unknown[]; onSignal: () => Promise<void> } }).keys;
+    const signal = () => t.controller.handleSignal({ call_id: 'c', from: 'z-bob', kind: 'e2ee_key', payload: {} } as unknown as Parameters<typeof t.controller.handleSignal>[0]);
+    const works = keys.trouble;
+    keys.trouble = () => [{ peer: 'z-bob', from: 'refused' }];
+    keys.onSignal = () => Promise.reject(new Error('Call key from an unverified device'));
+    await signal();
+    expect(t.snapshots.at(-1)).toMatchObject({ encryption: 'e2ee', notice, keyTrouble: [{ peer: 'z-bob', from: 'refused' }] });
+    // Nothing new to say: no further snapshot.
+    const n = t.snapshots.length;
+    await signal();
+    expect(t.snapshots).toHaveLength(n);
+    keys.trouble = works;
+    keys.onSignal = () => Promise.resolve();
+    await signal();
+    expect(t.snapshots.at(-1)?.keyTrouble).toBeUndefined();
+    expect(t.snapshots.at(-1)?.notice).toBe(notice);
+    warn.mockRestore();
+    t.controller.dispose();
+  });
+
+  it('does not blame keys that are only late for a direct link that is not up', async () => {
+    const t = setup();
+    const peers = t.response.peers.filter((p) => !p.is_guest);
+    await t.controller.start({ ...t.response, peers }, { audio: false, video: false, protectIp: false });
+    const ctl = t.controller as unknown as { keys: { trouble: () => unknown[] }; peerConns: Map<string, { connected: boolean }>; refreshKeyTrouble(): void };
+    const link = ctl.peerConns.get('z-bob')!;
+    link.connected = false;
+    ctl.keys.trouble = () => [{ peer: 'z-bob', from: 'missing', to: 'unconfirmed' }];
+    ctl.refreshKeyTrouble();
+    expect(t.snapshots.at(-1)?.keyTrouble).toBeUndefined();
+    ctl.keys.trouble = () => [{ peer: 'z-bob', from: 'refused', to: 'unconfirmed' }];
+    ctl.refreshKeyTrouble();
+    expect(t.snapshots.at(-1)?.keyTrouble).toEqual([{ peer: 'z-bob', from: 'refused' }]);
+    link.connected = true;
+    ctl.keys.trouble = () => [{ peer: 'z-bob', from: 'missing', to: 'unconfirmed' }];
+    ctl.refreshKeyTrouble();
+    expect(t.snapshots.at(-1)?.keyTrouble).toEqual([{ peer: 'z-bob', from: 'missing', to: 'unconfirmed' }]);
+    t.controller.dispose();
+  });
+
+  it('says keys are pending while none is in use, one is untried, or a late one is not blamed', async () => {
+    const t = setup();
+    const peers = t.response.peers.filter((p) => !p.is_guest);
+    await t.controller.start({ ...t.response, peers }, { audio: false, video: false, protectIp: false });
+    const pending = () => t.snapshots.at(-1)?.keysPending;
+    // z-bob has not sent a key.
+    expect([t.snapshots.at(-1)?.encryption, pending()]).toEqual(['e2ee', true]);
+    const ctl = t.controller as unknown as {
+      keys: { trouble: () => unknown[]; installed: (peer: string) => void };
+      stall: { untried: (peer: string) => boolean }; peerConns: Map<string, { connected: boolean }>; refreshKeyTrouble(): void;
+    };
+    Object.defineProperty(ctl.keys, 'pending', { value: false });
+    ctl.refreshKeyTrouble();
+    expect(pending()).toBeUndefined();
+    // A new key after a failure, shown at once.
+    ctl.stall.untried = (peer) => peer === 'z-bob';
+    ctl.keys.installed('z-bob');
+    expect(pending()).toBe(true);
+    ctl.stall.untried = () => false;
+    ctl.refreshKeyTrouble();
+    expect(pending()).toBeUndefined();
+    ctl.peerConns.get('z-bob')!.connected = false;
+    ctl.keys.trouble = () => [{ peer: 'z-bob', to: 'unconfirmed' }];
+    ctl.refreshKeyTrouble();
+    expect([t.snapshots.at(-1)?.keyTrouble, pending()]).toEqual([undefined, true]);
+    t.controller.dispose();
+  });
+
+  it('does not blame keys that are only late for somebody the relay has not connected', async () => {
+    const t = setup();
+    const peers = t.response.peers.filter((p) => !p.is_guest);
+    let connected = () => undefined as void;
+    mockConnect.mockImplementationOnce(() => new Promise<void>((r) => { connected = r; }));
+    const started = t.controller.start({ ...t.response, peers, mode: 'sfu_livekit' as const, livekit_url: 'wss://lk.example.test', livekit_token: 'tok' }, { audio: false, video: false, protectIp: false });
+    await vi.waitFor(() => expect(mockConnect).toHaveBeenCalled());
+    const ctl = t.controller as unknown as { keys: { trouble: () => unknown[] }; livekitRoom: { state?: string; remoteParticipants: Map<string, unknown> }; refreshKeyTrouble(): void };
+    const shown = (trouble: unknown) => {
+      ctl.keys.trouble = () => [trouble];
+      ctl.refreshKeyTrouble();
+      return t.snapshots.at(-1)?.keyTrouble;
+    };
+    const late = { peer: 'z-bob', from: 'missing', to: 'unheard' };
+    expect(shown(late)).toBeUndefined();
+    expect(shown({ peer: 'z-bob', from: 'refused', to: 'unconfirmed' })).toEqual([{ peer: 'z-bob', from: 'refused' }]);
+    connected();
+    await started;
+    expect(shown(late)).toBeUndefined();
+    ctl.livekitRoom.remoteParticipants.set('z-bob', { identity: 'z-bob', trackPublications: new Map() });
+    expect(shown(late)).toEqual([late]);
+    ctl.livekitRoom.state = 'reconnecting';
+    expect(shown(late)).toBeUndefined();
+    t.controller.dispose();
+  });
+
+  it('says so when the relay connection does not take the call keys, until our next key and every member\'s are in use', async () => {
+    const t = setup();
+    const peers = t.response.peers.filter((p) => !p.is_guest);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await t.controller.start({ ...t.response, peers }, { audio: false, video: false, protectIp: false });
+    await new Promise((r) => setTimeout(r, 0));
+    const ctl = t.controller as unknown as { keySinks: { attach: () => Promise<void> }; keys: { installed: (peer: string) => void }; refreshKeyTrouble(): void };
+    ctl.keySinks.attach = () => Promise.reject(new Error('no'));
+    await t.controller.handleMigrate({ call_id: 'c', room_id: 'r', epoch: 2, target_mode: 'sfu_livekit', livekit_url: 'wss://lk.example.test', livekit_token: 'tok' });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(t.snapshots.at(-1)).toMatchObject({ mode: 'sfu_livekit', encryption: 'e2ee', relayKeyTrouble: true });
+    Object.defineProperty(ctl.keys, 'sendingGeneration', { value: 1000 });
+    ctl.refreshKeyTrouble();
+    // The relay may still lack z-bob's key: ours says nothing about that.
+    expect(t.snapshots.at(-1)?.relayKeyTrouble).toBe(true);
+    ctl.keys.installed('z-bob');
+    expect(t.snapshots.at(-1)?.relayKeyTrouble).toBeUndefined();
+    warn.mockRestore();
     t.controller.dispose();
   });
 

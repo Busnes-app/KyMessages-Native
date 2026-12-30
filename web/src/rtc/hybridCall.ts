@@ -8,8 +8,7 @@ import type {
   CallState,
 } from '../chat/types';
 import { ChatSocket } from '../chat/client';
-import { OLD_CALL_CLIENT } from '../crypto/engine';
-import { CallFrames, CallKeys, framesSupported, KeyFanout, UNSUPPORTED_BROWSER, type CallCrypto, type KeyEvent } from './callE2EE';
+import { CallFrames, CallKeys, framesSupported, KeyFanout, UNSUPPORTED_BROWSER, type CallCrypto, type KeyEvent, type KeyTrouble } from './callE2EE';
 import { StallWatch, STALL_LIMITS, type TrackSample } from './callStall';
 import type { SfuKeys } from './sfuE2EE';
 
@@ -58,6 +57,19 @@ export interface HybridCallSnapshot {
   startedAt?: number;
   notice: string;
   encryption: CallEncryption;
+  /**
+   * Member peers whose media does not flow, or may not, because of call keys: what this device
+   * knows of each. `encryption` still says how the call is protected; the screen must not call it
+   * end-to-end encrypted while this is set.
+   */
+  keyTrouble?: KeyTrouble[];
+  /** The relay connection did not take our call keys: nobody may hear or see anyone. */
+  relayKeyTrouble?: boolean;
+  /**
+   * A call key is not in use yet, was dropped, or is not known to work, with no more to say of it:
+   * the screen claims neither that media is end-to-end encrypted nor that it is not.
+   */
+  keysPending?: boolean;
   /** Set while media is held back for the user's per-call choice (`allowWithoutE2EE`). */
   consent?: CallConsent;
   /**
@@ -209,6 +221,9 @@ export class HybridCallController {
   private stallRoster = '';
   private readonly keyEvents: KeyEvent[] = [];
   private unrostered: string[] = [];
+  // The key trouble of the last snapshot, and an SFU sink that did not take our keys at connect.
+  private shownKeyTrouble = '{}';
+  private relayKeyFailure: { sink: SfuKeys; generation: number; peers: Set<string> } | null = null;
   // KM-1: the call ID the user let go without end-to-end encryption, the relay step held until
   // then, and the guest-marked peers whose links were not made.
   private withoutE2EE = '';
@@ -598,6 +613,7 @@ export class HybridCallController {
     if (sig.from === this.myPeerId || sig.from === this.opts.localUserId) return;
     if (sig.kind === 'e2ee_key') {
       if (this.keys?.callId === sig.call_id) await this.keys.onSignal(sig.from, sig.payload).catch((e: unknown) => this.keyFailure(e));
+      this.refreshKeyTrouble();
       return;
     }
     if (this.mode !== 'p2p_mesh') return;
@@ -1654,7 +1670,11 @@ export class HybridCallController {
       keys.videoSenders = () => [...room.localParticipant.videoTrackPublications.values()].flatMap((p) => p.track?.sender ?? []);
       // Encrypting before anything is published: a frame with no key yet is dropped, never sent.
       await room.setE2EEEnabled(true);
-      void this.keySinks?.attach(keys).catch((e: unknown) => this.keyFailure(e));
+      void this.keySinks?.attach(keys).catch((e: unknown) => {
+        if (this.sfuKeys !== keys) return;
+        this.relayKeyFailure = { sink: keys, generation: this.keys?.sendingGeneration ?? 0, peers: new Set(this.peersMeta.keys()) };
+        this.keyFailure(e);
+      });
     }
     this.emit(); // without frame encryption, the relay can read what is published from here on
     if (gone()) {
@@ -1832,6 +1852,12 @@ export class HybridCallController {
       event: (e) => this.recordKeyEvent(e),
     });
     keys.answered = (peer) => stall.answered(peer);
+    keys.installed = (peer) => {
+      stall.installed(peer);
+      if (this.keys !== keys) return;
+      this.relayKeyFailure?.peers.delete(peer);
+      this.refreshKeyTrouble();
+    };
     this.stall = stall;
     this.stallRoster = '';
     this.stallTimer = setInterval(() => void this.pollStalls(stall), STALL_LIMITS.pollMs);
@@ -1872,6 +1898,7 @@ export class HybridCallController {
     if (this.stall !== stall) return;
     stall.keepOnly(seen);
     stall.tick(now);
+    this.refreshKeyTrouble();
   }
 
   /** The key failed where frames are encrypted, or must start afresh: the call ends here. */
@@ -1899,7 +1926,7 @@ export class HybridCallController {
         });
       this.keys = keys;
       this.startStallWatch(keys);
-      void keys.start().catch((e: unknown) => this.keyFailure(e));
+      void keys.start().then(() => this.refreshKeyTrouble(), (e: unknown) => this.keyFailure(e));
     }
     const members = new Map<string, string>();
     for (const p of this.peersMeta.values()) {
@@ -1912,14 +1939,45 @@ export class HybridCallController {
       this.stall.roster();
     }
     this.stallRoster = roster;
-    void this.keys.setMembers(members).catch((e: unknown) => this.keyFailure(e));
+    void this.keys.setMembers(members).then(() => this.refreshKeyTrouble(), (e: unknown) => this.keyFailure(e));
   }
 
   private keyFailure(e: unknown): void {
     if (this.disposed) return;
-    const why = e instanceof Error ? e.message : 'the call keys could not be exchanged';
-    this.notice = why === OLD_CALL_CLIENT ? why : `Encrypted call media is not flowing: ${why}`;
-    this.emit();
+    // The screen says what it means for the people in the call (keyTrouble), and only while it lasts.
+    console.warn('[call-e2ee]', e instanceof Error ? e.message : 'the call keys could not be exchanged');
+    this.refreshKeyTrouble();
+  }
+
+  /** What the call screen says about call keys that do not work: display only. */
+  private keyTroubles(): Pick<HybridCallSnapshot, 'keyTrouble' | 'relayKeyTrouble' | 'keysPending'> {
+    const how = this.encryption();
+    // A relay connection without frame encryption uses no call keys.
+    if (!this.keys || (how !== 'e2ee' && how !== 'guests')) return {};
+    let pending = this.keys.pending;
+    for (const p of this.peersMeta.values()) pending ||= this.stall?.untried(peerKey(p)) ?? false;
+    const keyTrouble = this.keys.trouble((peer) => this.stall?.closed(peer) ?? false).flatMap((t) => {
+      // The relay names a participant once both of us are connected to it.
+      const relay = this.livekitRoom;
+      if (relay ? relay.state !== 'reconnecting' && relay.remoteParticipants.has(t.peer) : this.peerConns.get(t.peer)?.connected) return [t];
+      // No connection yet, or a failed one: a key that is only late or unconfirmed is not the reason.
+      pending = true;
+      const { peer } = t;
+      const from = t.from === 'missing' ? undefined : t.from;
+      const to = t.to === 'unsent' ? t.to : undefined;
+      return from || to ? [{ peer, ...(from ? { from } : {}), ...(to ? { to } : {}) }] : [];
+    });
+    const f = this.relayKeyFailure;
+    // It lasts until every key it may have missed was replaced: our next key reaches every sink or
+    // ends the call, and a member's counts as installed only once every sink has it.
+    const relay = !!f && f.sink === this.sfuKeys
+      && (this.keys.sendingGeneration <= f.generation || [...this.peersMeta.values()].some((p) => !this.isSelfPeer(p) && f.peers.has(peerKey(p))));
+    return { ...(keyTrouble.length > 0 ? { keyTrouble } : {}), ...(relay ? { relayKeyTrouble: true } : {}), ...(pending ? { keysPending: true } : {}) };
+  }
+
+  /** Shows key trouble that began or ended since the last snapshot. */
+  private refreshKeyTrouble(): void {
+    if (!this.disposed && JSON.stringify(this.keyTroubles()) !== this.shownKeyTrouble) this.emit();
   }
 
   private encryption(): CallEncryption {
@@ -1992,7 +2050,10 @@ export class HybridCallController {
       });
     }
 
+    const troubles = this.keyTroubles();
+    this.shownKeyTrouble = JSON.stringify(troubles);
     this.opts.onChange({
+      ...troubles,
       callId: this.callId,
       roomId: this.roomId,
       mode: this.mode,

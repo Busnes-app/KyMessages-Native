@@ -5,6 +5,8 @@ import { CryptoEngine, NotVerified, parseEnvelope, type SealedMessage } from './
 import { FakeKeyServer, TENANT } from './fakeKeyServer';
 import { loadCryptoSync } from './index';
 import { loadPQCFrom, pqc } from '../pqc/index';
+import { unsavedKeys } from './identity';
+import type { InboundRecord } from './records';
 import { deleteCryptoStores, openCryptoStore } from './store';
 
 // E7 (docs/superpowers/specs/2026-11-22-e2ee-design.md §3.2): room keys sealed to each device's
@@ -210,6 +212,62 @@ describe('post-quantum room keys (E7)', () => {
     const m = post('r', alice, await alice.encrypt('r', { type: 'text', body: 'sent before leaving' }));
     server.leave('r', 'u_alice');
     expect(await read(bob, m)).toBe('sent before leaving');
+  });
+
+  it('keeps a key whose sender is not in the room out of the key backup, until they send it as a member', async () => {
+    const server = new FakeKeyServer();
+    const { e: alice, store: aliceStore } = await person(server, 'u_alice');
+    const { e: bob, store: bobStore } = await person(server, 'u_bob');
+    server.join('r', 'u_alice', 'u_bob');
+    const store = await openCryptoStore(bobStore);
+    const backedUp = () => server.backups.get('u_bob')?.size ?? 0;
+    // Alice shares her session with Bob again, from its current index.
+    const reshare = async (body: string) => {
+      const s = await openCryptoStore(aliceStore);
+      const out = (await s.get<{ shared: Record<string, string> }>('out:r'))!;
+      delete out.shared[`u_bob\n${bob.deviceId}`];
+      await s.write([['out:r', out]]);
+      s.close();
+      return post('r', alice, await alice.encrypt('r', { type: 'text', body }));
+    };
+    const m = post('r', alice, await alice.encrypt('r', { type: 'text', body: 'sent before leaving' }));
+    server.leave('r', 'u_alice');
+    expect(await read(bob, m)).toBe('sent before leaving');
+    const [[ik, held]] = await store.list<InboundRecord>('in:');
+    expect(held).toMatchObject({ verified: true, outside: true, first_index: 0 });
+    expect(await store.list('bq:')).toEqual([]);
+    // Nor does anything that is queued some other way, and it is no reason to hold up a sign-out.
+    await store.write([[`bqr:${ik}`, ik]]);
+    expect((await unsavedKeys(store)).keys).toBe(false);
+    await bob.finishBackup();
+    expect(await store.list('bqr:')).toEqual([]);
+    expect(backedUp()).toBe(0);
+
+    // Back in the room: the same session counts, as far back as this device holds it.
+    server.join('r', 'u_alice');
+    expect(await read(bob, await reshare('back again'))).toBe('back again');
+    const [[, lifted]] = await store.list<InboundRecord>('in:');
+    expect(lifted).toMatchObject({ verified: true, first_index: 0 });
+    expect(lifted.outside).toBeUndefined();
+    await vi.waitFor(() => expect(backedUp()).toBe(1));
+
+    // A session taken from a member stays one when they leave and share it once more.
+    const late = await reshare('and gone');
+    server.leave('r', 'u_alice');
+    expect(await read(bob, late)).toBe('and gone');
+    const [[, kept]] = await store.list<InboundRecord>('in:');
+    expect(kept.outside).toBeUndefined();
+
+    // Also when that later copy reaches further back and takes the place of the one held.
+    server.join('r', 'u_alice');
+    const further = await reshare('further back');
+    server.leave('r', 'u_alice');
+    await store.write([[ik, { ...kept, first_index: 99 }]]);
+    expect(await read(bob, further)).toBe('further back');
+    const [[, longer]] = await store.list<InboundRecord>('in:');
+    expect(longer.first_index).toBeLessThan(99);
+    expect(longer.outside).toBeUndefined();
+    store.close();
   });
 
   it('stores no room key, nor queues it for backup, from outside its room (Daybreak DB-M1)', async () => {

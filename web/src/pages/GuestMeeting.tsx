@@ -23,7 +23,7 @@ import {
 } from '../chat/client';
 import { holdPage, releasePage } from '../chat/leaveGuard';
 import { formatTime } from '../chat/state';
-import type { ChatMessage, GuestMeetInfo, WsServerEvent, WsStatus } from '../chat/types';
+import { REFUSED, type ChatMessage, type GuestMeetInfo, type WsServerEvent, type WsStatus } from '../chat/types';
 import { ADDRESS_NOTE, CALL_BLOCKED, CALL_LOST, HybridCallController, type HybridCallSnapshot } from '../rtc/hybridCall';
 import { CallStage } from '../components/chat/CallStage';
 import { CaptchaWidget } from '../components/CaptchaWidget';
@@ -713,6 +713,8 @@ export const GuestMeeting: React.FC<GuestMeetingProps> = ({ token, appName }) =>
                     <div className="ky-guest-msg-body">
                       {m.deleted_at ? (
                         <em style={{ color: 'var(--ink)' }}>This message was deleted</em>
+                      ) : m.refused ? (
+                        <em style={{ color: 'var(--ink)' }}>{REFUSED}</em>
                       ) : m.encoding === 'e2ee_room_v1' ? (
                         // Guests hold no room keys: members' messages are end-to-end encrypted.
                         <em style={{ color: 'var(--ink)' }}>Encrypted message: only members can read it</em>

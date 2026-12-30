@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { StrictMode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { names } from '../../brand';
 import * as fake from '../../chat/e2eeFake';
 import { EncryptionIdentityGate, IdentityChangedBanner, SetUpEncryption, useIdentityStatus, VerifyAnotherDevice, VerifyThisDevice } from './EncryptionIdentity';
 
@@ -32,6 +33,19 @@ describe('identity screens', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
     await waitFor(() => expect(done).toHaveBeenCalled());
     expect(commit).toHaveBeenCalledTimes(1);
+  });
+
+  it('says where encryption is set up that it has not been independently audited', async () => {
+    const words = `${names.chat}'s encryption has not been independently audited.`;
+    fake.setFakeIdentity({ state: 'none', quarantined: false });
+    const { unmount } = render(<Gate />);
+    expect((await screen.findByRole('status')).textContent).toContain(words);
+    unmount();
+    for (const reset of [false, true]) {
+      const dialog = render(<SetUpEncryption reset={reset} onDone={() => undefined} onClose={() => undefined} />);
+      expect(await screen.findByText(words)).toBeTruthy();
+      dialog.unmount();
+    }
   });
 
   it('offers a device without an identity the setup, without blocking the page, and a verified device nothing', async () => {
