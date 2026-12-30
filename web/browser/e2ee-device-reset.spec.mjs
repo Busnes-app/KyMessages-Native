@@ -142,10 +142,13 @@ for (const broadcast of [true, false]) {
       await expect(page.getByRole('region', { name: 'Conversation' }).getByText(history, { exact: true })).toBeVisible();
       releaseQuery();
       await page.unroute('**/api/auth/logout');
+      // A sign-out may take as long as the app allows it (chat/e2ee.ts): BACKUP_MS (5 s) to send the
+      // last keys to the backup, then RETIRE_MS (5 s) to take the device off the key server.
+      const signedOut = { timeout: 15_000 };
       await clickSignOut(page);
-      await expect(page.locator('#login-username')).toBeVisible();
+      await expect(page.locator('#login-username')).toBeVisible(signedOut);
       await clickSignOut(peer);
-      await expect(peer.locator('#login-username')).toBeVisible();
+      await expect(peer.locator('#login-username')).toBeVisible(signedOut);
     } finally {
       releaseQuery();
       await other.close();
