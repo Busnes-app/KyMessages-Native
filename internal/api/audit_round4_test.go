@@ -159,16 +159,16 @@ func TestRemovedMemberMintsNoGuestLink(t *testing.T) {
 	}
 }
 
-// onGetRoom runs a function when the lobby handler loads the room, which it does just before
-// it admits a guest.
-type onGetRoom struct {
+// afterMemberCheck runs a function once a handler has read the caller's membership.
+type afterMemberCheck struct {
 	store.ChatStore
-	before func()
+	after func()
 }
 
-func (s onGetRoom) GetRoom(ctx context.Context, tenantID, roomID string) (*store.Room, error) {
-	s.before()
-	return s.ChatStore.GetRoom(ctx, tenantID, roomID)
+func (s afterMemberCheck) GetRoomMember(ctx context.Context, tenantID, roomID, userID string) (*store.RoomMember, error) {
+	m, err := s.ChatStore.GetRoomMember(ctx, tenantID, roomID, userID)
+	s.after()
+	return m, err
 }
 
 // A member removed after the handler's check cannot admit a guest, on either lobby.
@@ -190,7 +190,7 @@ func TestRemovedMemberCannotAdmitGuest(t *testing.T) {
 			var hostTok, hostID, roomID, token string
 			if multi {
 				a, _, st, _ := newReplicasWithStore(t, func(s store.Store) store.Store {
-					return memberInsertStore{s, onGetRoom{s.Chat(), hook}}
+					return memberInsertStore{s, afterMemberCheck{s.Chat(), hook}}
 				}, withKyCalendar)
 				host, tok := createOrgUser(t, st, "adm-host", "admhost", "user", replicaOrgA)
 				allowGuests(t, st, replicaOrgA)
@@ -209,7 +209,7 @@ func TestRemovedMemberCannotAdmitGuest(t *testing.T) {
 				decodeBody(t, r.Body.Bytes(), &m)
 				_, invite, _ := strings.Cut(m.GuestURL, "/meet/")
 				// The lobby lives in memory per server, so the guest knocks on the hooked one.
-				interleaved := api.NewServer(cfg, memberInsertStore{st, onGetRoom{st.Chat(), hook}})
+				interleaved := api.NewServer(cfg, memberInsertStore{st, afterMemberCheck{st.Chat(), hook}})
 				t.Cleanup(interleaved.Close)
 				defer interleaved.CloseChat()
 				srv, base, hostTok, hostID, roomID, token = interleaved, s, tok, host.ID, m.Room.ID, invite
