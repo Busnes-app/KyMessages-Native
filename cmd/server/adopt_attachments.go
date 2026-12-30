@@ -58,7 +58,10 @@ func runAdoptAttachments(args []string, out io.Writer) error {
 	verify := flags.Bool("verify", false, "")
 	confirm := flags.Bool("confirm", false, "")
 	hide := flags.Int("hide-without-row", -1, "")
-	if err := flags.Parse(args); err != nil || !*stopped || flags.NArg() > 0 || (*hide >= 0 && !*confirm) {
+	err := flags.Parse(args)
+	counted := false
+	flags.Visit(func(f *flag.Flag) { counted = counted || f.Name == "hide-without-row" })
+	if err != nil || !*stopped || flags.NArg() > 0 || (counted && (*hide < 0 || !*confirm)) {
 		return errors.New(adoptUsage)
 	}
 	cfg, err := config.LoadForMaintenance()
@@ -108,9 +111,9 @@ Objects that are no attachment's:           %d
 	if a.unreadable > 0 {
 		return fmt.Errorf("nothing changed: some files can't be read (%w). Check KY_ATTACHMENTS_S3_SEAL_KEY_FILE, KY_ATTACHMENTS_S3_PREFIX and the copy", a.readErr)
 	}
-	// Hidden files of the database show that the bucket is the right one; hiding more still needs the proof below.
-	if a.found == 0 && a.missing+a.hidden+a.wrongSize > 0 && !(hide > 0 && a.hidden > 0) {
-		return errors.New("nothing changed: the bucket has none of the files the database knows. Check KY_ATTACHMENTS_S3_BUCKET and KY_ATTACHMENTS_S3_PREFIX")
+	// With -hide-without-row one of the other files has to show below that this is the right bucket.
+	if a.found == 0 && a.missing+a.hidden+a.wrongSize > 0 && hide <= 0 {
+		return errors.New("nothing changed: the bucket has none of the files the database knows. Check KY_ATTACHMENTS_S3_BUCKET and KY_ATTACHMENTS_S3_PREFIX. If they are right and all of these files were deleted after the backup, go on with -confirm -hide-without-row")
 	}
 	if hide >= 0 && hide != a.withoutRow {
 		return fmt.Errorf("nothing changed: -hide-without-row %d, but the database does not know %d files", hide, a.withoutRow)

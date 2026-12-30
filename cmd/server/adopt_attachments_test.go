@@ -311,7 +311,7 @@ func TestAdoptAttachments(t *testing.T) {
 }
 
 func TestAdoptAttachmentsArguments(t *testing.T) {
-	for _, args := range [][]string{nil, {"-confirm"}, {"-replicas-stopped", "org"}, {"-replicas-stopped", "-hide-without-row", "3"}, {"-h"}} {
+	for _, args := range [][]string{nil, {"-confirm"}, {"-replicas-stopped", "org"}, {"-replicas-stopped", "-hide-without-row", "3"}, {"-replicas-stopped", "-confirm", "-hide-without-row", "-1"}, {"-replicas-stopped", "-confirm", "-hide-without-row", "-2"}, {"-h"}} {
 		if err := runAdoptAttachments(args, io.Discard); err == nil || !strings.Contains(err.Error(), "Usage: kymessages adopt-attachments") {
 			t.Errorf("%q: %v", args, err)
 		}

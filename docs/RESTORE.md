@@ -168,7 +168,8 @@ Multi mode runs several replicas on one PostgreSQL database. The capsule schedul
 6. Run `kymessages adopt-attachments -replicas-stopped`: it reports the files that the database does
    not know ([The same bucket](#files-after-a-restore-with-the-same-bucket)), and after a copy it records
    the new version numbers ([Files in another bucket](#files-in-another-bucket)).
-7. Start the replicas.
+7. Start the replicas. If step 6 counted files of organizations that the database does not know, stop them
+   again later and repeat step 6 ([when](#files-after-a-restore-with-the-same-bucket)).
 
 - **Database.** Back it up with PostgreSQL tooling: continuous WAL archiving plus base backups,
   copied off-host. Restore with the same tooling (point-in-time recovery), into a database no
@@ -252,7 +253,8 @@ kymessages adopt-attachments -replicas-stopped -confirm -hide-without-row <numbe
 ```
 
 - **The report** changes nothing. "Files the database does not know" is the number that the second
-  command needs; it refuses any other. If it is 0, you are done.
+  command needs; it refuses any other. If it is 0, there is nothing to hide now. You are done only if
+  "Files of organizations it does not know" is 0 too; if not, see below.
 - **Never confirm while a restore to a later time is still possible:** that database may know these files.
   Confirm only when it is decided that this restored database stays. If you wait, note it down: the step
   needs every replica stopped again.
@@ -262,7 +264,10 @@ kymessages adopt-attachments -replicas-stopped -confirm -hide-without-row <numbe
   because somebody deleted them. If the restore is there to undo a deletion, bring back every file you need
   first: its content is in the bucket under the delete marker, for 32 days from the deletion. The app's key
   can't do that; the bucket's administrator removes the marker, and the next run counts the file as found.
-  After the 32 days it is lost.
+  After the 32 days it is lost, and the report counts it as "Files missing in the bucket".
+- **"The bucket has none of the files the database knows":** check the bucket and the prefix first. If they
+  are right and all of these files were deleted after the backup, go on with the second command: it opens
+  one of the files the database does not know, and hides nothing if it can't.
 - **"Files of organizations it does not know"** belong to organizations that are newer than the backup. The
   directory brings those back when the first replica starts, without their old messages. If the number is
   not 0, start the replicas (step 7), stop every one of them once the organizations have been read, and run

@@ -106,6 +106,19 @@ func TestAdoptAttachmentsAfterARestoreWithTheSameBucket(t *testing.T) {
 	if err := adoptAttachments(ctx, st, files, at, &bytes.Buffer{}, false, true, 1); err == nil || !strings.Contains(err.Error(), "2 ") || visible("file_sent_later") {
 		t.Fatalf("with no known file left: %v, visible: %v", err, visible("file_sent_later"))
 	}
+	// Later the bucket's rule removes them, and the database's files are missing.
+	delete(bucket.keys, "kymessages/cells/"+cell+"/orgs/"+org+"/att/file_known")
+	delete(bucket.keys, "kymessages/cells/"+cell+"/orgs/"+org+"/att/file_deleted_since")
+	put("file_sent_last")
+	at.SealKey = bytes.Repeat([]byte{2}, 32)
+	otherKey, err := api.OpenObjectStore(&config.Config{Attachments: config.AttachmentsConfig{MaxUploadBytes: 1 << 20, ObjectStore: at}}, st, t.TempDir())
+	must(err)
+	if err := adoptAttachments(ctx, st, otherKey, at, &bytes.Buffer{}, false, true, 1); err == nil || !strings.Contains(err.Error(), "can't be opened") || !visible("file_sent_last") {
+		t.Fatalf("another seal key: %v, visible: %v", err, visible("file_sent_last"))
+	}
+	if err := adoptAttachments(ctx, st, files, at, &bytes.Buffer{}, false, true, 1); err == nil || !strings.Contains(err.Error(), "2 files are not there") || visible("file_sent_last") {
+		t.Fatalf("with every known file gone: %v, visible: %v", err, visible("file_sent_last"))
+	}
 }
 
 // A backup from before anybody sent a file: no known file shows that the bucket is the right one, so a
