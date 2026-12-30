@@ -113,7 +113,7 @@ var takeAccess = map[string]struct {
 		return err
 	}},
 	"installer, MFA reset": {"kyidentity", true, func(s *SQLStore, u *User) error {
-		_, _, err := s.ApplyInstallerDirectory(context.Background(), managedIssuer, u.SSOSubject, "user.mfa_reset", "2", "digest", true, false, false, "")
+		_, _, err := s.ApplyInstallerDirectory(context.Background(), managedIssuer, u.SSOSubject, "user.mfa_reset", "2", "digest", true, false, false, "", 0)
 		return err
 	}},
 	"SCIM, another role":  {"scim", false, anotherRole},

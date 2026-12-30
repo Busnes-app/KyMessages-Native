@@ -248,8 +248,13 @@ func (s *Server) handleNativeKeyringExchange(w http.ResponseWriter, r *http.Requ
 		s.writeOrgInactive(w)
 		return
 	}
-	tenant, err := s.store.Chat().GetTenant(r.Context(), orgID)
+	tenant, settingUp, err := s.signInTenant(r.Context(), claims, orgID, generation, true)
+	if settingUp { // nobody passes here
+		s.writeOrgSettingUp(w)
+		return
+	}
 	if errors.Is(err, store.ErrNotFound) {
+		s.auditFailure(r.Context(), "", r, "sso.tenant_inactive", "tenant:"+orgID, `status="unlisted"`)
 		s.writeOrgInactive(w)
 		return
 	}
@@ -327,6 +332,7 @@ func (s *Server) handleNativeKeyringExchange(w http.ResponseWriter, r *http.Requ
 		SID:        claims.SessionID,
 		IssuedAt:   claims.IssuedAt,
 		Generation: generation,
+		Role:       s.signInRole(claims, orgID, managed),
 	})
 	if errors.Is(err, store.ErrNotFound) { // their access ended meanwhile
 		s.writeError(w, http.StatusUnauthorized, "Suite sign-in failed; try again")
@@ -337,6 +343,7 @@ func (s *Server) handleNativeKeyringExchange(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	s.audit(r.Context(), user.ID, r, "sso.native_login", "session", "")
+	s.afterSignInRole(r, sess, claims, orgID)
 	if err := s.recordKeyringBinding(r.Context(), sess.TokenHash, claims, orgID, req.Code, flow.RedirectURI, flow.Nonce, req.KeyringPK); err != nil {
 		log.Printf("[SSO] native keyring binding not recorded: %s", store.LogError(err))
 	}

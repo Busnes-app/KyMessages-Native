@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/coreos/go-oidc/v3/oidc"
 	"golang.org/x/oauth2"
 )
@@ -196,6 +197,17 @@ func (f *oauthFlow) exchangeIDToken(ctx context.Context, code, verifier, redirec
 	return idToken, nil
 }
 
+// roleNames are the names in a roles claim; what is not a list of names gives none.
+func roleNames(claim any) (names []string) {
+	list, _ := claim.([]any)
+	for _, v := range list {
+		if name, ok := v.(string); ok {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
 func claimsFromIDToken(idToken *oidc.IDToken) (*IdentityClaims, error) {
 	var raw struct {
 		Sub               string `json:"sub"`
@@ -206,13 +218,18 @@ func claimsFromIDToken(idToken *oidc.IDToken) (*IdentityClaims, error) {
 		Name              string `json:"name"`
 		PreferredUsername string `json:"preferred_username"`
 		Role              string `json:"role"`
+		Roles             any    `json:"roles"`
 		AuthTime          int64  `json:"auth_time"`
 		ExportOnly        bool   `json:"export_only"`
 		KeyringHandoff    *struct {
 			OrgID string `json:"org_id"`
 		} `json:"keyring_handoff"`
 	}
-	if err := idToken.Claims(&raw); err != nil || raw.Sub == "" || raw.SID == "" || len(raw.SID) > 256 || idToken.IssuedAt.IsZero() {
+	if err := idToken.Claims(&raw); err != nil || raw.Sub == "" || raw.SID == "" || len(raw.SID) > 256 {
+		return nil, ErrInvalidIDToken
+	}
+	// Sign-ins are ordered by this time.
+	if iat := idToken.IssuedAt.Unix(); iat < 1 || iat > time.Now().Add(syncauth.DefaultWindow).Unix() {
 		return nil, ErrInvalidIDToken
 	}
 	username := raw.PreferredUsername
@@ -233,6 +250,7 @@ func claimsFromIDToken(idToken *oidc.IDToken) (*IdentityClaims, error) {
 		Name:              raw.Name,
 		PreferredUsername: username,
 		Role:              raw.Role,
+		Roles:             roleNames(raw.Roles),
 		ExportOnly:        raw.ExportOnly,
 	}
 	if raw.KeyringHandoff != nil {

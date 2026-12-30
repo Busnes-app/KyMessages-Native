@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/applysetup"
+	"github.com/Busnes-app/ky_server_base/internal/blobs"
 )
 
 var (
@@ -68,7 +69,7 @@ type Store interface {
 	ApplyInstaller(context.Context, applysetup.Common, bool) (applysetup.Report, error)
 	InstallerIdentity(context.Context, string, string) (bool, bool, error)
 	InstallerUserAllowed(context.Context, *User) (bool, error)
-	ApplyInstallerDirectory(ctx context.Context, issuer, subject, event, version, digest string, active, paused, administrator bool, orgID string) (userID string, again bool, err error)
+	ApplyInstallerDirectory(ctx context.Context, issuer, subject, event, version, digest string, active, paused, administrator bool, orgID string, until int64) (userID string, again bool, err error)
 
 	Users() UserStore
 	Sessions() SessionStore
@@ -394,6 +395,9 @@ type SuiteReplayStore interface {
 type DirectoryEvent struct {
 	ID       string
 	Revision int64
+	// Until is the issue time, in Unix seconds, up to which it ends sign-ins, or 0 for all of them.
+	// Only a two-step reset uses it: what the person signed in with later stays.
+	Until int64
 }
 
 // TenancyModeSettingKey persists the database's tenancy mode ("single" or "multi") so an
@@ -480,6 +484,10 @@ type UserStore interface {
 // SessionStore defines repository operations for active login sessions.
 type SessionStore interface {
 	SSOGeneration(ctx context.Context) (int64, error)
+	// CheckSSOSignIn asks, without changing anything, what issuing the session would: ErrNotFound when
+	// a logout or directory event has ended the sign-in, ErrSubjectErased for an erased person. userID
+	// is "" without an account. It holds no lock: only issuing one decides.
+	CheckSSOSignIn(ctx context.Context, userID, subject, orgID string, signIn SSOSession) error
 	ApplySSOLogout(ctx context.Context, issuer, subject, orgID, sid, jti string, issuedAt int64) (string, []string, error)
 	// EndExportSessions ends the export-only sessions a logout caused by the org names, as expired, and
 	// refuses such a sign-in under way. It answers the logout's account: "" when there is none,
@@ -662,9 +670,9 @@ type ChatStore interface {
 	// DeferUnrecordedCallRoom notes a "not found" for a room whose server nobody knows: it stays
 	// queued and is tried again after a growing pause (call_server.go).
 	DeferUnrecordedCallRoom(ctx context.Context, e CallEviction) error
-	// CountBlockedPair adds one pair of people whose direct link never worked to now's day (UTC),
-	// and one call with the call's first such pair; BlockedCalls lists the days since, oldest first.
-	CountBlockedPair(ctx context.Context, now time.Time, firstOfCall bool) error
+	// CountDirectCalls adds n to the direct calls of day (UTC, YYYY-MM-DD); after ErrCountUnknown it may be stored
+	// already. BlockedCalls lists the days since, oldest first.
+	CountDirectCalls(ctx context.Context, day string, n DirectCalls) error
 	BlockedCalls(ctx context.Context, since time.Time) ([]BlockedCallsDay, error)
 	// ForgetCallRooms drops what is queued and recorded for rooms on a server shut down for good.
 	ForgetCallRooms(ctx context.Context, set CallRoomSet, lease LeaseHold, actor string, apply bool) (CallServerRecords, error)
@@ -802,6 +810,9 @@ type ChatStore interface {
 	RemoveReaction(ctx context.Context, tenantID, roomID, messageID, userID, emoji string) error
 
 	// Attachments
+	// FileOrgs and AdoptFiles are the offline step after files were copied into another bucket.
+	FileOrgs(ctx context.Context) ([]string, error)
+	AdoptFiles(ctx context.Context, tenantID string, files map[string]blobs.FileVersion, apply bool) (AdoptedFiles, error)
 	RetainedAttachmentVersions(ctx context.Context, tenantID, uploaderID string) ([]RetainedAttachmentVersion, error)
 	CreateAttachment(ctx context.Context, a *Attachment) error
 	ReserveAttachmentQuota(ctx context.Context, tenantID, uploaderID string, requestedBytes int64, limits AttachmentQuotaLimits, ttl time.Duration) (*AttachmentQuotaReservation, error)

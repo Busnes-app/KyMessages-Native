@@ -244,17 +244,14 @@ function deleteDb(name: string): Promise<void> {
   });
 }
 
-/** The users this browser has a crypto store for. */
-export async function storedUsers(): Promise<string[]> {
-  if (typeof indexedDB === 'undefined') return [];
-  return (await indexedDB.databases()).flatMap((d) => (d.name?.startsWith(DB_PREFIX) ? [d.name.slice(DB_PREFIX.length)] : []));
-}
-
 /** The device in every crypto store in this browser, read before they are wiped. A device whose
  * registration may still be in flight is included: retiring one the server never saw is a 404. */
 export async function storedDevices(): Promise<{ user_id: string; device_id: string }[]> {
+  if (typeof indexedDB === 'undefined') return [];
   const out: { user_id: string; device_id: string }[] = [];
-  for (const userId of await storedUsers()) {
+  for (const d of await indexedDB.databases()) {
+    if (!d.name?.startsWith(DB_PREFIX)) continue;
+    const userId = d.name.slice(DB_PREFIX.length);
     const store = await openCryptoStore(userId);
     try {
       const rec = await store.get<{ device_id?: unknown; registered?: unknown }>('device');

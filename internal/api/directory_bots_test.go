@@ -164,7 +164,7 @@ func TestDirectoryDeliveryEndsBotTokensWithTheAccess(t *testing.T) {
 		ok     int
 	}{
 		"webhook, MFA reset":      {env: hostedBotsEnv, kind: "user.mfa_reset", active: true, ok: 200},
-		"webhook, another role":   {env: hostedBotsEnv, kind: "user.updated", active: true, role: "admin", ok: 200},
+		"webhook, another role":   {env: webhookBotsEnv, kind: "user.updated", active: true, role: "admin", ok: 200},
 		"webhook, deactivation":   {env: hostedBotsEnv, kind: "user.updated", ok: 200},
 		"webhook, deletion":       {env: hostedBotsEnv, kind: "user.deleted", ok: 200},
 		"installer, MFA reset":    {env: installerBotsEnv, kind: "user.mfa_reset", active: true, ok: 204},
@@ -256,14 +256,31 @@ func TestDirectoryDeliveryEndsBotTokensWithTheAccess(t *testing.T) {
 // scimBotsEnv is a self-hosted server with a person from SCIM.
 func scimBotsEnv(t *testing.T) *botsEnv {
 	t.Helper()
-	ctx := context.Background()
-	srv, st, cfg := setupTestServer(t, func(cfg *config.Config) {
+	e := selfHostedBotsEnv(t, "scim", func(cfg *config.Config) {
 		cfg.SCIM.Enabled = true
 		cfg.SCIM.BearerToken = "scim-bots-bearer"
 	})
+	e.secret = "scim-bots-bearer"
+	return e
+}
+
+// webhookBotsEnv is hostedBotsEnv on a self-hosted server, where the directory decides the role.
+func webhookBotsEnv(t *testing.T) *botsEnv {
+	t.Helper()
+	e := selfHostedBotsEnv(t, "kyidentity", func(cfg *config.Config) {
+		cfg.SSO.Enabled, cfg.SSO.KyIdentityHMACSecret = true, testMultiTenantHMAC
+	})
+	e.route, e.secret = directoryRoute, testMultiTenantHMAC
+	return e
+}
+
+func selfHostedBotsEnv(t *testing.T, provider string, configure func(*config.Config)) *botsEnv {
+	t.Helper()
+	ctx := context.Background()
+	srv, st, _ := setupTestServer(t, configure)
 	startChatBus(t, srv)
-	e := &botsEnv{srv: srv, st: st, bot: "agt", botTok: auth.AgentTokenPrefix + crypto.RandomHex(32), secret: cfg.SCIM.BearerToken,
-		user: &store.User{ID: "usr_scim", Username: "scim-person", Role: "user", Status: "active", SSOProvider: "scim"}}
+	e := &botsEnv{srv: srv, st: st, bot: "agt", botTok: auth.AgentTokenPrefix + crypto.RandomHex(32),
+		user: &store.User{ID: "usr_person", Username: "some-person", Role: "user", Status: "active", SSOProvider: provider, SSOSubject: "person-sub"}}
 	for _, u := range []*store.User{e.user, {ID: "usr_bot", Username: "agent-bot", Role: "bot", Status: "active", SSOProvider: "bot"}} {
 		if err := st.Users().CreateUser(ctx, u); err != nil {
 			t.Fatal(err)
@@ -279,6 +296,12 @@ func scimBotsEnv(t *testing.T) *botsEnv {
 // newBotToken is a token the person issues for their bot from the session tok.
 func (e *botsEnv) newBotToken(t *testing.T, tok string) string {
 	t.Helper()
+	return e.botTokenAt(t, tok, time.Now().Unix())
+}
+
+// botTokenAt is newBotToken for a session whose ID token was issued at iat.
+func (e *botsEnv) botTokenAt(t *testing.T, tok string, iat int64) string {
+	t.Helper()
 	ctx := context.Background()
 	a, err := e.st.Agents().GetAgent(ctx, e.bot)
 	if err != nil {
@@ -286,7 +309,7 @@ func (e *botsEnv) newBotToken(t *testing.T, tok string) string {
 	}
 	expires, renewed := time.Now().Add(time.Hour), auth.AgentTokenPrefix+crypto.RandomHex(32)
 	if err := e.st.Agents().SetAgentToken(ctx, a.ID, store.AgentTokenExpect{TokenHash: a.TokenHash, State: a.TokenState, Revision: a.TokenRevision}, crypto.SHA256Hex([]byte(renewed)),
-		store.AgentTokenActive, &expires, true, store.AgentIssuer{UserID: e.user.ID, SessionHash: crypto.SHA256Hex([]byte(tok)), SignedInAt: time.Now().Unix()}); err != nil {
+		store.AgentTokenActive, &expires, true, store.AgentIssuer{UserID: e.user.ID, SessionHash: crypto.SHA256Hex([]byte(tok)), SignedInAt: iat}); err != nil {
 		t.Fatal(err)
 	}
 	return renewed
@@ -308,7 +331,7 @@ func TestTakingAccessLeavesANewerSignInAlone(t *testing.T) {
 		send func(*testing.T, *botsEnv) int
 	}{
 		"webhook, MFA reset":    {hostedBotsEnv, "user", signed("user.mfa_reset")},
-		"webhook, another role": {hostedBotsEnv, "admin", signed("user.updated")},
+		"webhook, another role": {webhookBotsEnv, "admin", signed("user.updated")},
 		"installer, MFA reset":  {installerBotsEnv, "user", signed("user.mfa_reset")},
 		"SCIM, another role": {scimBotsEnv, "user", func(t *testing.T, e *botsEnv) int {
 			req := httptest.NewRequest(http.MethodPatch, "/scim/v2/Users/"+e.user.ID, strings.NewReader(`{"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],"Operations":[{"op":"replace","path":"roles","value":[{"value":"admin","primary":true}]}]}`))
@@ -336,12 +359,8 @@ func TestTakingAccessLeavesANewerSignInAlone(t *testing.T) {
 			defer ts.Close()
 			old := map[string]*websocket.Conn{"person": dialChat(t, ts, "", e.tok), "bot": dialChat(t, ts, "", e.botTok)}
 			room := roomOf(t, doBearerJSON(t, e.srv, http.MethodPost, "/api/v1/rooms", e.tok, map[string]any{"kind": "channel", "name": "call"}, nil))
-			want := http.StatusOK
-			if c.role == "admin" {
-				want = http.StatusForbidden // a hosted call is for members
-			}
-			if rec := doBearerJSON(t, e.srv, http.MethodPost, "/api/v1/rooms/"+room+"/calls/join", e.tok, map[string]any{"direct_rules": 1, "audio": true}, nil); rec.Code != want {
-				t.Fatalf("join = %d %s, want %d", rec.Code, rec.Body, want)
+			if rec := doBearerJSON(t, e.srv, http.MethodPost, "/api/v1/rooms/"+room+"/calls/join", e.tok, map[string]any{"direct_rules": 1, "audio": true}, nil); rec.Code != http.StatusOK {
+				t.Fatalf("join = %d %s", rec.Code, rec.Body)
 			}
 			var newer map[string]*websocket.Conn
 			api.OnEndForTest(e.srv, func() error {

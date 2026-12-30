@@ -54,6 +54,36 @@ func checkSSOFence(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string,
 	return nil
 }
 
+// checkSubjectFence is checkSSOFence for a person without an account.
+func checkSubjectFence(ctx context.Context, st *SQLStore, tx *sql.Tx, subject, orgID string, binding SSOSession) error {
+	var fences int
+	err := tx.QueryRowContext(ctx, st.rebind(`SELECT COUNT(*) FROM sso_subject_revocations r WHERE r.issuer = ? AND r.subject = ? AND r.org_id = ? AND `+subjectFenced),
+		binding.Issuer, subject, orgID, binding.SID, binding.SID, binding.IssuedAt, binding.Generation).Scan(&fences)
+	if err == nil && fences > 0 {
+		return ErrNotFound
+	}
+	return err
+}
+
+func (s *sessionStore) CheckSSOSignIn(ctx context.Context, userID, subject, orgID string, signIn SSOSession) error {
+	tx, err := s.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var erased int
+	if err := tx.QueryRowContext(ctx, s.store.rebind(`SELECT COUNT(*) FROM erased_subjects WHERE subject = ?`), subject).Scan(&erased); err != nil {
+		return err
+	}
+	if erased > 0 {
+		return ErrSubjectErased
+	}
+	if userID == "" {
+		return checkSubjectFence(ctx, s.store, tx, subject, orgID, signIn)
+	}
+	return checkSSOFence(ctx, s.store, tx, userID, signIn)
+}
+
 // The identity row exists before an account does. Both logout and grant issuance lock it
 // before the user row, so first-login provisioning cannot race past a logout fence.
 func lockSSOIdentity(ctx context.Context, st *SQLStore, tx *sql.Tx, subject, orgID string) error {
@@ -71,15 +101,29 @@ func nextSSOGeneration(ctx context.Context, tx *sql.Tx) (int64, error) {
 	return generation, err
 }
 
-func recordSSOFence(ctx context.Context, st *SQLStore, tx *sql.Tx, userID, sid string, issuedAt int64) error {
-	generation, err := nextSSOGeneration(ctx, tx)
+// fenceTime is what a new fence is stored with: a sign-in issued up to issuedBefore is refused, and one
+// begun before now, whatever its time, by the generation. With until it is refused by that time alone.
+func fenceTime(ctx context.Context, tx *sql.Tx, until int64) (issuedBefore, generation int64, err error) {
+	if until > 0 {
+		return until, 0, nil
+	}
+	generation, err = nextSSOGeneration(ctx, tx)
+	return time.Now().Unix(), generation, err
+}
+
+// keepStricter keeps, of a stored fence and a new one, the later time and the later generation.
+func keepStricter(table string) string {
+	return `issued_before=CASE WHEN ` + table + `.issued_before>excluded.issued_before THEN ` + table + `.issued_before ELSE excluded.issued_before END,
+        generation=CASE WHEN ` + table + `.generation>excluded.generation THEN ` + table + `.generation ELSE excluded.generation END`
+}
+
+func recordSSOFence(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string, until int64) error {
+	issuedBefore, generation, err := fenceTime(ctx, tx, until)
 	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, st.rebind(`INSERT INTO sso_revocations (user_id,sid,issued_before,generation) VALUES (?,?,?,?)
-        ON CONFLICT (user_id,sid) DO UPDATE SET
-        issued_before=CASE WHEN sso_revocations.issued_before>excluded.issued_before THEN sso_revocations.issued_before ELSE excluded.issued_before END,
-        generation=excluded.generation`), userID, sid, issuedAt, generation)
+	_, err = tx.ExecContext(ctx, st.rebind(`INSERT INTO sso_revocations (user_id,sid,issued_before,generation) VALUES (?,'',?,?)
+        ON CONFLICT (user_id,sid) DO UPDATE SET `+keepStricter("sso_revocations")), userID, issuedBefore, generation)
 	return err
 }
 
@@ -88,10 +132,12 @@ func recordSubjectFence(ctx context.Context, st *SQLStore, tx *sql.Tx, issuer, s
 	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, st.rebind(`INSERT INTO sso_subject_revocations (issuer,subject,org_id,sid,issued_before,generation) VALUES (?,?,?,?,?,?)
-        ON CONFLICT (issuer,subject,org_id,sid) DO UPDATE SET
-        issued_before=CASE WHEN sso_subject_revocations.issued_before>excluded.issued_before THEN sso_subject_revocations.issued_before ELSE excluded.issued_before END,
-        generation=excluded.generation`), issuer, subject, orgID, sid, issuedAt, generation)
+	return storeSubjectFence(ctx, st, tx, issuer, subject, orgID, sid, issuedAt, generation)
+}
+
+func storeSubjectFence(ctx context.Context, st *SQLStore, tx *sql.Tx, issuer, subject, orgID, sid string, issuedBefore, generation int64) error {
+	_, err := tx.ExecContext(ctx, st.rebind(`INSERT INTO sso_subject_revocations (issuer,subject,org_id,sid,issued_before,generation) VALUES (?,?,?,?,?,?)
+        ON CONFLICT (issuer,subject,org_id,sid) DO UPDATE SET `+keepStricter("sso_subject_revocations")), issuer, subject, orgID, sid, issuedBefore, generation)
 	return err
 }
 
@@ -115,11 +161,16 @@ func lockMissingPerson(ctx context.Context, st *SQLStore, tx *sql.Tx, user *User
 // fenceMissingPerson leaves the fence a logout leaves for a person without an account: a sign-in
 // under way gets neither an account nor a session. Every sign-in holds the identity's lock for
 // both, so it either comes after the fence, or its account is there by now (ErrSubjectHasAccount).
-func fenceMissingPerson(ctx context.Context, st *SQLStore, tx *sql.Tx, issuer string, user *User) error {
+// until is DirectoryEvent.Until: with one, a sign-in issued later is let in.
+func fenceMissingPerson(ctx context.Context, st *SQLStore, tx *sql.Tx, issuer string, user *User, until int64) error {
 	if err := lockMissingPerson(ctx, st, tx, user); err != nil {
 		return err
 	}
-	return recordSubjectFence(ctx, st, tx, issuer, user.SSOSubject, user.OrgID, "", time.Now().Unix())
+	issuedBefore, generation, err := fenceTime(ctx, tx, until)
+	if err != nil {
+		return err
+	}
+	return storeSubjectFence(ctx, st, tx, issuer, user.SSOSubject, user.OrgID, "", issuedBefore, generation)
 }
 
 // Reset revisions have their own replay set; profile revisions cannot supersede them.
@@ -144,17 +195,34 @@ func recordMFAReset(ctx context.Context, st *SQLStore, tx *sql.Tx, provider, sub
 
 // revokeSSOGrants runs inside the directory revision transaction, including its fence and the
 // person's bot tokens (revokeOwnerAgents, whose lock the caller holds).
-func revokeSSOGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string, end sessionEnd) error {
-	if _, err := tx.ExecContext(ctx, st.rebind("UPDATE users SET password_hash = ? WHERE id = ?"), "revoked:"+rand.Text(), userID); err != nil {
+func revokeSSOGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string) error {
+	return endSSOGrants(ctx, st, tx, userID, 0, endRevoked)
+}
+
+// resetSSOGrants is revokeSSOGrants for a two-step reset: the person stays and only signs in again,
+// so the sessions end as expired. With until (DirectoryEvent.Until) what they signed in with later
+// stays; that second ends.
+func resetSSOGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string, until int64) error {
+	return endSSOGrants(ctx, st, tx, userID, until, endSignInAgain)
+}
+
+func endSSOGrants(ctx context.Context, st *SQLStore, tx *sql.Tx, userID string, until int64, end sessionEnd) error {
+	before := until
+	if until == 0 {
+		before = allSignIns
+		if _, err := tx.ExecContext(ctx, st.rebind("UPDATE users SET password_hash = ? WHERE id = ?"), "revoked:"+rand.Text(), userID); err != nil {
+			return err
+		}
+	} else if _, err := tx.ExecContext(ctx, st.rebind("UPDATE users SET id = id WHERE id = ?"), userID); err != nil { // the fence alone refuses a sign-in under way
 		return err
 	}
-	if err := recordSSOFence(ctx, st, tx, userID, "", time.Now().Unix()); err != nil {
+	if err := recordSSOFence(ctx, st, tx, userID, until); err != nil {
 		return err
 	}
-	if err := revokeOwnerAgents(ctx, st, tx, userID); err != nil {
+	if err := revokeOwnerAgentsBefore(ctx, st, tx, userID, before); err != nil {
 		return err
 	}
-	return endGrants(ctx, st, tx, userID, end)
+	return endGrants(ctx, st, tx, userID, before, end)
 }
 
 // ssoLogoutAccount is the account a verified logout of subject in orgID is for: "" when there is
@@ -313,7 +381,7 @@ func (s *sessionStore) applySSOLogout(ctx context.Context, issuer, subject, orgI
 		}
 	}
 	if sid == "" {
-		if err := endGrants(ctx, s.store, tx, userID, end); err != nil {
+		if err := endGrants(ctx, s.store, tx, userID, allSignIns, end); err != nil {
 			return "", nil, err
 		}
 	}

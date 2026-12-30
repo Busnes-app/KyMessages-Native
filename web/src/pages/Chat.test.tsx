@@ -1,7 +1,11 @@
+import { holdSends, releaseSends } from '../chat/leaveGuard';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { Chat } from './Chat';
+import { parseUser } from '../dto';
 import { ADDRESS_NOTE, CALL_BLOCKED, CALL_LOST, HybridCallController } from '../rtc/hybridCall';
+import * as fakeE2EE from '../chat/e2eeFake';
+import * as keyring from '../chat/keyring';
 import { deliverKey, fakeEnvelope, heldOpenCount, holdFakeOpens, resetFakeE2EE, setFakeIdentity, setFakeSignedOut, setFakeStarted, setFakeUnavailable, storeKeySilently } from '../chat/e2eeFake';
 
 // Pages run without the WebAssembly core; crypto/engine.test.ts covers the real one.
@@ -714,6 +718,215 @@ describe('Native Chat page', () => {
       act(() => now('verified'));
       expect(await screen.findByRole('button', { name: 'Verify a device' })).toBeTruthy();
     }
+    cleanup();
+    // Signing out one device is something only a KyIdentity account can do.
+    const person = { id: 'u_admin', username: 'admin', display_name: 'Admin', role: 'admin', must_change_password: false };
+    for (const provider of ['local', 'kyidentity']) {
+      render(<Chat user={parseUser({ ...person, sso_provider: provider })} />);
+      fireEvent.click(await screen.findByRole('button', { name: 'Verify a device' }));
+      await screen.findByRole('dialog', { name: 'Verify a device' });
+      expect(screen.queryAllByText(/^Lost a device\?/)).toHaveLength(provider === 'kyidentity' ? 1 : 0);
+      cleanup();
+    }
+  });
+
+  describe('a new person', () => {
+    let reads = 0;
+    const serve = (setUp?: boolean) => {
+      reads = 0;
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === '/api/v1/bootstrap') {
+          return json({
+            user: { id: 'u_alice', username: 'alice', display_name: 'Alice', role: 'user' },
+            tenant: { id: 'default', slug: 'default', display_name: 'KyMessages', plan: 'self_hosted' },
+            rooms: [{
+              id: 'rm_gen', tenant_id: 'default', kind: 'channel', name: 'general', topic: '', is_private: false, last_seq: 1,
+              created_by: 'u_alice', created_at: 1_700_000_000_000, role: 'owner', last_read_seq: 0, unread_count: 0, notify_mode: 'all',
+            }],
+            ...(setUp === undefined ? {} : { encryption_set_up: setUp }),
+          });
+        }
+        if (url === '/api/v1/users') return json({ users: [{ id: 'u_alice', username: 'alice', display_name: 'Alice' }] });
+        if (url === '/api/v1/rooms/rm_gen') return json(roomDetail);
+        if (url.startsWith('/api/v1/rooms/rm_gen/messages')) {
+          return json({
+            messages: [{
+              id: 'msg_1', tenant_id: 'default', room_id: 'rm_gen', seq: 1, sender_id: 'u_bob', sender_name: 'Bob', encoding: 'plain_v1',
+              body: 'Morning team!', created_at: 1_700_000_000_000, reactions: [],
+            }],
+            has_more: false,
+          });
+        }
+        if (url === '/api/v1/rooms/rm_gen/read') {
+          reads++;
+          return json({ room_id: 'rm_gen', last_read_seq: 1 });
+        }
+        return json({ error: 'not found' }, 404);
+      }));
+    };
+    const composer = () => screen.queryByRole('textbox', { name: 'Message input' });
+    const yes = () => screen.findByRole('button', { name: /^Yes, set up/ });
+
+    it('is asked before the page can be used, and is never answered for', async () => {
+      serve(false);
+      setFakeIdentity({ state: 'none', quarantined: false });
+      const settings = vi.fn();
+      const signOut = vi.fn();
+      render(<Chat onOpenSettings={settings} onLogout={signOut} />);
+      await yes();
+      expect(screen.getAllByText(/Is this your first time using/)).toHaveLength(1);
+      await screen.findByText('Morning team!'); // loaded, and out of sight
+      expect(composer()).toBeNull();
+      expect(screen.queryByRole('heading', { name: /general/ })).toBeNull();
+      fireEvent.keyDown(window, { key: 'k', metaKey: true });
+      expect(screen.queryByRole('dialog')).toBeNull();
+      // What they have not seen is not read, also when the hidden list scrolls. The room is not named as
+      // the one on screen either: the service worker would keep its notifications back.
+      expect(window.location.hash).toBe('');
+      fireEvent.scroll(document.querySelector('.chat-timeline')!);
+      await act(() => new Promise((r) => setTimeout(r, 50)));
+      window.dispatchEvent(new Event('pagehide')); // sends what waits to be sent
+      expect(reads).toBe(0);
+      fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+      expect([settings.mock.calls.length, signOut.mock.calls.length]).toEqual([1, 1]);
+      expect(composer()).toBeNull();
+
+      act(() => setFakeIdentity({ state: 'verified', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false }));
+      expect(await screen.findByRole('textbox', { name: 'Message input' })).toBeTruthy();
+      expect(screen.queryByText(/Is this your first time using/)).toBeNull();
+      expect(window.location.hash).toBe('#room=rm_gen');
+      await waitFor(() => {
+        window.dispatchEvent(new Event('pagehide'));
+        expect(reads).toBe(1);
+      });
+    });
+
+    it('who used Chat before gets the page with the explanation, and the question again on "Check again"', async () => {
+      serve(false);
+      setFakeIdentity({ state: 'none', quarantined: false });
+      render(<Chat />);
+      fireEvent.click(await screen.findByRole('button', { name: /^No, I've used it before/ }));
+      expect(await screen.findByRole('textbox', { name: 'Message input' })).toBeTruthy();
+      expect(screen.getByRole('alert').textContent).toMatch(/Nothing was changed/);
+      // News of the identity by itself does not take the page away again.
+      act(() => setFakeIdentity({ state: 'none', quarantined: false }));
+      await act(() => new Promise((r) => setTimeout(r, 20)));
+      expect(composer()).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
+      await yes();
+      expect(composer()).toBeNull();
+    });
+
+    it('waits for the question only when the server lists no identity, and is not stuck when it takes long', async () => {
+      const never = vi.spyOn(fakeE2EE, 'identityStatus').mockReturnValue(new Promise(() => undefined));
+      serve(true);
+      const { unmount } = render(<Chat />);
+      expect(await screen.findByRole('textbox', { name: 'Message input' })).toBeTruthy();
+      unmount();
+      serve(); // an older server does not say
+      const older = render(<Chat />);
+      expect(await screen.findByRole('textbox', { name: 'Message input' })).toBeTruthy();
+      older.unmount();
+
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        serve(false);
+        const settings = vi.fn();
+        const signOut = vi.fn();
+        render(<Chat onOpenSettings={settings} onLogout={signOut} />);
+        await screen.findByText('Morning team!');
+        expect(screen.getByText(/^Connecting to/)).toBeTruthy();
+        expect(composer()).toBeNull();
+        act(() => void vi.advanceTimersByTime(10_000));
+        expect(screen.getByText(/taking longer than usual/)).toBeTruthy();
+        expect(screen.queryByText(/^Connecting to/)).toBeNull();
+        expect(composer()).toBeNull(); // nobody can write to them yet
+        expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
+        fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+        expect([settings.mock.calls.length, signOut.mock.calls.length]).toEqual([1, 1]);
+        // It goes on by itself.
+        never.mockRestore();
+        act(() => setFakeIdentity({ state: 'none', quarantined: false }));
+        await yes();
+        expect(screen.queryByText(/taking longer than usual/)).toBeNull();
+        expect(composer()).toBeNull();
+      } finally {
+        vi.useRealTimers();
+        never.mockRestore();
+      }
+    });
+
+    it('sees at once that encryption could not start, and is asked once it does', async () => {
+      serve(false);
+      setFakeIdentity({ state: 'none', quarantined: false });
+      setFakeStarted(false);
+      render(<Chat onOpenSettings={() => undefined} onLogout={() => undefined} />);
+      await screen.findByText('Morning team!');
+      expect((await screen.findByRole('alert')).textContent).toMatch(/Encryption could not start in this browser/);
+      for (const name of ['Retry', 'Settings', 'Sign out']) expect(screen.getByRole('button', { name })).toBeTruthy();
+      expect(composer()).toBeNull();
+      act(() => setFakeStarted(true));
+      await yes();
+      expect(composer()).toBeNull();
+    });
+
+    it('sees that the check failed, and is asked after Retry; a check that fails later covers nothing', async () => {
+      const status = vi.spyOn(fakeE2EE, 'identityStatus').mockRejectedValue(new Error('No connection'));
+      try {
+        serve(false);
+        render(<Chat />);
+        await screen.findByText('Morning team!');
+        expect((await screen.findByRole('alert')).textContent).toMatch(/No connection/);
+        expect(composer()).toBeNull();
+        status.mockResolvedValue({ state: 'none', quarantined: false });
+        fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+        await yes();
+        // Not answered yet: a failed check does not open the page either.
+        status.mockRejectedValue(new Error('No connection'));
+        act(() => setFakeIdentity({ state: 'none', quarantined: false }));
+        await screen.findByText(/No connection/);
+        expect(composer()).toBeNull();
+        const verified = { state: 'verified', fingerprint: 'f'.repeat(64), restoring: false, backupFull: false } as const;
+        status.mockResolvedValue(verified);
+        act(() => setFakeIdentity(verified));
+        expect(await screen.findByRole('textbox', { name: 'Message input' })).toBeTruthy();
+        status.mockRejectedValue(new Error('No connection'));
+        act(() => setFakeIdentity(verified));
+        await screen.findByText(/No connection/);
+        expect(composer()).toBeTruthy();
+      } finally {
+        status.mockRestore();
+      }
+    });
+
+    it('sees how to unlock a locked key before the page, and no question without encryption', async () => {
+      const key = vi.spyOn(keyring, 'keyringStatus').mockReturnValue({ kind: 'locked', code: 'no_key' });
+      try {
+        serve(false);
+        setFakeIdentity({ state: 'none', quarantined: false });
+        const locked = render(<Chat />);
+        await screen.findByText('Morning team!');
+        expect(await screen.findByRole('button', { name: /^Unlock with/ })).toBeTruthy();
+        expect(composer()).toBeNull();
+        locked.unmount();
+        key.mockReturnValue({ kind: 'skipped' });
+        render(<Chat />);
+        expect(await screen.findByRole('textbox', { name: 'Message input' })).toBeTruthy();
+      } finally {
+        key.mockRestore();
+      }
+    });
+
+    it('with keys this browser holds is not asked, and keeps the page', async () => {
+      serve(false);
+      setFakeIdentity({ state: 'none', quarantined: true });
+      render(<Chat />);
+      expect(await screen.findByText(/server no longer lists the encryption keys/)).toBeTruthy();
+      expect(await screen.findByRole('textbox', { name: 'Message input' })).toBeTruthy();
+    });
   });
 
   it('makes a mounted page usable once a failed encryption start-up recovers, clearing only its error', async () => {
@@ -808,7 +1021,7 @@ describe('Native Chat page', () => {
       }),
     );
     setFakeIdentity({ state: 'unverified', fingerprint: 'ab'.repeat(32), quarantined: false });
-    render(<Chat />);
+    const page = render(<Chat />);
     const input = await screen.findByLabelText('Message input');
     fireEvent.change(input, { target: { value: 'not to no one' } });
     fireEvent.submit(input.closest('form')!);
@@ -817,6 +1030,25 @@ describe('Native Chat page', () => {
     // The gate offers the way out; once verified, Retry sends it.
     expect(screen.getByRole('button', { name: 'Verify this device' })).toBeTruthy();
     act(() => setFakeIdentity({ state: 'verified', fingerprint: 'ab'.repeat(32), restoring: false, backupFull: false }));
+    // Nothing goes out while a sign-out is under way: it could be deleted unsent. The draft stays.
+    page.rerender(<Chat signingOut />);
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    fireEvent.change(input, { target: { value: 'too late' } });
+    fireEvent.submit(input.closest('form')!);
+    await act(() => new Promise((r) => setTimeout(r, 50)));
+    expect(posts).toEqual([]);
+    expect((input as HTMLTextAreaElement).value).toBe('too late');
+    fireEvent.change(input, { target: { value: '' } });
+    page.rerender(<Chat />); // the person stayed
+    await holdSends(); // another tab signs out
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    fireEvent.change(input, { target: { value: 'too late' } });
+    fireEvent.submit(input.closest('form')!);
+    await act(() => new Promise((r) => setTimeout(r, 50)));
+    expect(posts).toEqual([]);
+    expect((input as HTMLTextAreaElement).value).toBe('too late');
+    fireEvent.change(input, { target: { value: '' } });
+    releaseSends();
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     await waitFor(() => expect(posts).toEqual(['e2ee_room_v1']));
     await waitFor(() => expect(screen.queryByText(/Failed to send:/)).toBeNull());

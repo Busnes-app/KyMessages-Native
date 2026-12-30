@@ -89,6 +89,13 @@ function route(server: FakeKeyServer, api: ReturnType<FakeKeyServer['as']>, user
         if (!server.devices.get(userId)?.delete(decodeURIComponent(m[1]))) return json({ error: 'Unknown device' }, 404);
         return new Response(null, { status: 204 });
       }
+      const pair = /^\/api\/v1\/keys\/pairings\/([^/]+)(\/join|\/consume)?$/.exec(path);
+      if (pair && method === 'GET') return json(await api.pairingGet(pair[1]));
+      if (pair?.[2] === '/join' && method === 'POST') {
+        await api.pairingJoin(pair[1], body.device_id, body.ephemeral_key);
+        return new Response(null, { status: 204 });
+      }
+      if (pair?.[2] === '/consume' && method === 'POST') return json(await api.pairingConsume(pair[1], body.device_id));
       const room = /^\/api\/v1\/rooms\/([^/]+)$/.exec(path);
       if (room && method === 'GET') {
         const id = decodeURIComponent(room[1]);

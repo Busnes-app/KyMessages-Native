@@ -104,15 +104,10 @@ func TestMeTellsABrowserHowItsSessionEnded(t *testing.T) {
 				case cleaned:
 					_, err = e.st.Sessions().CleanExpiredSessions(ctx)
 				case role:
-					u, gerr := e.st.Users().GetUserByID(ctx, e.user.ID)
-					if gerr != nil {
-						t.Fatal(gerr)
+					e.cfg.Tenancy.StaffOrgID = suspendOrg
+					if w := e.idp.signIn(e.srv, map[string]any{"sub": e.user.SSOSubject, "preferred_username": e.user.Username, "org_id": suspendOrg, "iat": time.Now().Unix() + 5, "roles": []string{"kymessage.admin"}}); sessionCookie(w) == nil {
+						t.Fatalf("the sign-in with another role = %d %s", w.Code, w.Body)
 					}
-					u.Role = "admin" // the delivery makes it "user"
-					if err := e.st.Users().UpdateUser(ctx, u); err != nil {
-						t.Fatal(err)
-					}
-					directoryUpdate(t, e.srv, directoryRoute, testMultiTenantHMAC, e.user.SSOSubject, e.user.Username, suspendOrg, "user", true, "", 11)
 				case revoked:
 					err = e.st.Sessions().DeleteUserSessions(ctx, e.user.ID)
 				case chatSignOut:

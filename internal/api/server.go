@@ -78,6 +78,7 @@ type Server struct {
 	pairing          *devices.PairingService
 	kyidentity       *sso.KyIdentityClient
 	orgStatus        joinedRead     // KyIdentity's org list, read for logouts (refreshOrgStatus)
+	firstOrgRead     joinedRead     // the same list, read for the first sign-ins of a new org (signInTenant)
 	logoutVerifies   chan struct{}  // slots for checkLogout
 	logoutFails      attemptLimiter // invalid logout tokens by address, never shared (checkLogout)
 	logoutKeysEvery  time.Duration  // logoutKeysInterval, set by tests
@@ -194,11 +195,20 @@ func (s *Server) tracked(h http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// finishCountsTimeout is short: a count is a statistic, and a database that is down may stay down.
+const finishCountsTimeout = 5 * time.Second
+
 // WaitDetached blocks until every request that detached from its connection has finished. It is
 // called after http.Server.Shutdown and before the store is closed: pairing, the key pin and a
 // deposit all keep writing after their connection is gone, and a closed store under them leaves
-// a key pinned on disk with no row recording it.
+// a key pinned on disk with no row recording it. The direct calls counted but not stored yet get
+// finishCountsTimeout first.
 func (s *Server) WaitDetached() {
+	if s.calls != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), finishCountsTimeout)
+		s.calls.FinishCounts(ctx)
+		cancel()
+	}
 	c := s.detached.signal()
 	c.L.Lock()
 	for s.detached.n > 0 {
@@ -287,6 +297,23 @@ func tenantCellResolver(st store.Store) blobs.CellFunc {
 	}
 }
 
+// OpenObjectStore is the attachment bucket cfg names. scratch is a private local directory.
+func OpenObjectStore(cfg *config.Config, st store.Store, scratch string) (*blobs.S3Store, error) {
+	if st == nil {
+		return nil, errors.New("object storage needs the database")
+	}
+	obj := cfg.Attachments.ObjectStore
+	client, err := s3.New(obj.S3)
+	if err != nil {
+		return nil, err
+	}
+	var opts []blobs.S3Option
+	if obj.LifecycleErasure {
+		opts = append(opts, blobs.WithLifecycleErasure())
+	}
+	return blobs.NewS3Store(client, obj.Prefix, obj.SealKey, tenantCellResolver(st), scratch, cfg.Attachments.MaxUploadBytes, opts...)
+}
+
 func NewServer(cfg *config.Config, st store.Store) *Server {
 	secCfg := cfg.Security.EffectiveForTenancy(cfg.Tenancy)
 	sessions := auth.NewSessionManager(st, secCfg)
@@ -344,21 +371,11 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 	}
 	if obj := cfg.Attachments.ObjectStore; obj != nil && cfg.Tenancy.IsMultiTenant() {
 		// The bucket holds every org; the local directory is only private scratch.
-		client, err := s3.New(obj.S3)
-		cellOf := tenantCellResolver(st)
-		if err == nil && st == nil {
-			err = errors.New("object storage needs the database")
-		}
-		if err == nil {
-			var opts []blobs.S3Option
-			if obj.LifecycleErasure {
-				opts = append(opts, blobs.WithLifecycleErasure())
-			}
-			blobStore, err = blobs.NewS3Store(client, obj.Prefix, obj.SealKey, cellOf, filepath.Join(attDir, ".s3-scratch"), cfg.Attachments.MaxUploadBytes, opts...)
-		}
-		if err != nil {
+		if s3Store, err := OpenObjectStore(cfg, st, filepath.Join(attDir, ".s3-scratch")); err != nil {
 			blobsErr = err
 			log.Printf("[ATTACHMENTS] failed to initialize object storage: %v", err)
+		} else {
+			blobStore = s3Store
 		}
 	} else if attDir != "" {
 		newStore := blobs.NewStore

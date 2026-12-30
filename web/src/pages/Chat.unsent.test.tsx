@@ -343,6 +343,15 @@ describe('a kept message waits for the person', () => {
     expect(posts).toEqual([]);
   });
 
+  it('names who has not finished setting up Chat, and keeps the message', async () => {
+    fakeUnsent.noRecipient = ['new', 'u_bob'];
+    const page = await open();
+    say(page, 'hello');
+    await page.in.findByText(/can’t reach Bob yet: they haven’t finished setting up KyMessages. It stays here/);
+    expect(page.in.queryByText(/identity of Bob changed/)).toBeNull();
+    expect(posts).toEqual([]);
+  });
+
   it('when nobody else could read it: nothing is posted, and Retry sends it once someone can', async () => {
     fakeUnsent.noRecipient = ['later'];
     const first = await open();

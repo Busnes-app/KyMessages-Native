@@ -8,7 +8,7 @@ import { closeKeyring, forgetKey } from './chat/keyring';
 
 vi.mock('./chat/e2ee', async () => ({
   ...await import('./chat/e2eeFake'),
-  retireDevice: vi.fn(() => ({ wait: Promise.resolve(true), replaceIfRetired: async () => undefined })),
+  retireDevice: vi.fn(() => ({ wait: Promise.resolve(true), unsaved: () => false, replaceIfRetired: async () => undefined })),
 }));
 vi.mock('./chat/keyring', async (original) => {
   const real = await original<typeof import('./chat/keyring')>();

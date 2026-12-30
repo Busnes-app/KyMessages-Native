@@ -29,7 +29,7 @@ func TestMFAResetOrAnotherRoleAsksForANewSignIn(t *testing.T) {
 	const role, roleAndDisabled = "another role", "another role and disabled"
 	const signInAgain, signedOut, otherSignedOut, newSignIn = "sign in again", "signed out", "another session signed out", "new sign-in"
 	const expired, revoked = "401 session_expired", "401 session_revoked"
-	for envName, env := range map[string]func(*testing.T) *botsEnv{"webhook": hostedBotsEnv, "installer": installerBotsEnv} {
+	for envName, env := range map[string]func(*testing.T) *botsEnv{"webhook": webhookBotsEnv, "hosted webhook": hostedBotsEnv, "installer": installerBotsEnv} {
 		for name, c := range map[string]struct {
 			steps []string
 			want  string
@@ -47,7 +47,7 @@ func TestMFAResetOrAnotherRoleAsksForANewSignIn(t *testing.T) {
 			"disabled after, with a new sign-in": {[]string{reset, newSignIn, disabled}, revoked},
 			"deleted before":                     {[]string{deleted, reset}, revoked},
 			"deleted after":                      {[]string{reset, deleted}, revoked},
-			// The installer's route never changes a role.
+			// The installer's route never changes a role, nor does the hosted webhook.
 			"webhook only: another role":                             {[]string{role}, expired},
 			"webhook only: another role after a reset":               {[]string{reset, role}, expired},
 			"webhook only: another role, another session signs out":  {[]string{role, newSignIn, otherSignedOut}, expired},
@@ -58,7 +58,7 @@ func TestMFAResetOrAnotherRoleAsksForANewSignIn(t *testing.T) {
 			"webhook only: active in another role after a disabling": {[]string{disabled, role}, revoked},
 			"webhook only: another role and disabled, after a reset": {[]string{reset, roleAndDisabled}, revoked},
 		} {
-			if envName == "installer" && strings.HasPrefix(name, "webhook only") {
+			if envName != "webhook" && strings.HasPrefix(name, "webhook only") {
 				continue
 			}
 			t.Run(envName+", "+name, func(t *testing.T) {
@@ -111,7 +111,7 @@ func TestMFAResetOrAnotherRoleAsksForANewSignIn(t *testing.T) {
 					case reset:
 						send(reset, true)
 					case disabled:
-						if e.org != "" {
+						if e.route == directoryRoute {
 							send("user.updated", false)
 						} else {
 							send("user.deactivated", false)
@@ -409,7 +409,7 @@ func TestPauseDuringARequestKeepsTheSession(t *testing.T) {
 	ctx := context.Background()
 	e := installerBotsEnv(t)
 	st := pausedMeanwhile{e.st, func() {
-		if _, _, err := e.st.ApplyInstallerDirectory(ctx, "https://identity.example.test", e.user.SSOSubject, "user.updated", "2", "digest", false, true, false, ""); err != nil {
+		if _, _, err := e.st.ApplyInstallerDirectory(ctx, "https://identity.example.test", e.user.SSOSubject, "user.updated", "2", "digest", false, true, false, "", 0); err != nil {
 			t.Error(err)
 		}
 	}}

@@ -65,6 +65,14 @@ export class Transient extends Error {
  * restore elsewhere): a verdict, not unavailability; the device must be verified again. */
 export class IdentityMoved extends Error {}
 
+/** Another of the user's devices took this one off the signed device list: it acts for the identity
+ * again only once its user verified it. */
+export class TakenOff extends IdentityMoved {
+  constructor() {
+    super('Another of your devices took this one off your list of verified devices. Verify it again.');
+  }
+}
+
 /** Local storage (IndexedDB) failed or aborted the request: availability, not bad data. */
 export class StorageUnavailable extends Transient {}
 

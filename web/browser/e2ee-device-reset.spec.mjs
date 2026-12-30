@@ -3,10 +3,10 @@ import { newIdentity } from './identity.mjs';
 
 async function login(page) {
   await page.goto('/');
-  let r = await page.request.post('/api/auth/login', { data: { username: 'admin', password: 'BrowserUpdated456!' } });
+  let r = await page.request.post('/api/auth/login', { data: { username: 'resetter', password: 'ResetterUpdated456!' } });
   for (let i = 0; i < 3 && r.status() === 429; i++) {
     await page.waitForTimeout(1000 * (Number(r.headers()['retry-after']) || 20));
-    r = await page.request.post('/api/auth/login', { data: { username: 'admin', password: 'BrowserUpdated456!' } });
+    r = await page.request.post('/api/auth/login', { data: { username: 'resetter', password: 'ResetterUpdated456!' } });
   }
   expect(r.ok()).toBe(true);
   await page.goto('/');
@@ -118,6 +118,9 @@ for (const broadcast of [true, false]) {
         return route.continue({ headers: h });
       });
       await clickSignOut(page);
+      // The other tab's stalled query holds the lock they share, so the keys can't be checked,
+      // and its message is still unsent: it asks about both.
+      if (broadcast) await page.getByRole('dialog', { name: 'Some messages may be lost' }).getByRole('button', { name: 'Sign out anyway' }).click({ timeout: 15_000 });
       await expect(page.getByRole('alert').filter({ hasText: 'You are still signed in' }).first()).toBeVisible();
       await expect.poll(async () => {
         const d = (await snapshot(page))?.device;

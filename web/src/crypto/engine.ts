@@ -14,7 +14,7 @@
 // State lives in a CryptoStore and is re-read inside a lock for every operation, so several tabs
 // of one user can share a device without overwriting each other's ratchets.
 import { Account, GroupSession, InboundGroupSession, Session, verifyEd25519 } from './index';
-import { BOT_COUNT_MAX, COUNT_STEP_MAX, Identity, Rollback, signableCount, validBotList, type BotDeviceList, type TrustedMaster, type IdentityChange, type IdentityServer, type IdentityStatus, type KeyringWrapSecrets, type MasterKeyRecord, type PairingJoin, type PairingOffer } from './identity';
+import { appended, BOT_COUNT_MAX, COUNT_STEP_MAX, FORMER, Identity, Rollback, signableCount, validBotList, type BotDeviceList, type TrustedMaster, type IdentityChange, type IdentityServer, type IdentityStatus, type KeyringWrapSecrets, type MasterKeyRecord, type PairingJoin, type PairingOffer } from './identity';
 import { names } from '../brand';
 import { pqc, type BotDevice, type CallKeyRef, type Hybrid, type RoomKeyRef } from '../pqc/index';
 import { backupCoverKey, backupQueueKey, IdentityMoved, inboundKey, isObj, isStr, isTransient, OLDER, parseJSON, REPLAY, revisionKey, seenKey, Transient, versionAfter, versionOf, type InboundRecord, type RevisionRecord } from './records';
@@ -449,18 +449,19 @@ function openWith(key: Uint8Array, rec: InboundRecord, ciphertext: string): { pl
 
 /** No device of anyone else in the room has the room key, so nobody else could ever read the message. */
 export class NoRecipient extends Error {
-  /** why: nobody else ever set encryption up (`new`), the changed identity of a member waits to
-   * be accepted (`changed`), or there are devices and none can get the key now (`later`). */
-  constructor(why: 'new' | 'changed' | 'later', readonly userId = '') {
+  /** why: nobody else has finished setting encryption up (`new`), the changed identity of a member
+   * waits to be accepted (`changed`), or some have and none can get the key now (`later`).
+   * userId: the member it is about, where it is about one. */
+  constructor(readonly why: 'new' | 'changed' | 'later', readonly userId = '') {
     super({
-      new: `Nobody else here has opened ${names.chat} yet. Your message stays here. Send it again when someone has joined.`,
+      new: `Nobody else here has finished setting up ${names.chat} yet. Your message stays here. Send it again when someone has.`,
       changed: 'An encryption identity here changed. Accept the new identity at the top of this conversation, then send this again.',
       later: 'Nobody else here has a device that can receive encrypted messages right now. Try again later.',
     }[why]);
   }
 }
 
-/** A lookup's view of its own device (trusted), and which users have any device or identity (known). */
+/** A lookup's view of its own device (trusted), and which users can be reached at all (known). */
 interface OwnView { trusted: boolean; known?: Set<string> }
 
 export class CryptoEngine {
@@ -498,7 +499,7 @@ export class CryptoEngine {
   }
 
   /** Restores this browser's device for userId, or creates one, and publishes its keys. */
-  static async open(userId: string, server: KeyServer, store: CryptoStore, onIdentity?: (deviceId: string) => void): Promise<CryptoEngine> {
+  static async open(userId: string, server: KeyServer, store: CryptoStore, onIdentity?: (deviceId: string) => void, retired = false): Promise<CryptoEngine> {
     const key = await store.pickleKey();
     const ids = await withLock(lockName(userId), async () => {
       let device = await store.get<DeviceRecord>('device');
@@ -530,6 +531,7 @@ export class CryptoEngine {
     });
     const engine = new CryptoEngine(userId, ids.deviceId, ids.curve, ids.ed, ids.xwing, server, store, key);
     onIdentity?.(engine.deviceId);
+    if (retired) return engine; // opened only to read its mailbox: it publishes nothing
     await engine.publishKeys();
     // A device that holds the identity (one replaced by resetDevice too) makes sure it is signed.
     void engine.identity.status().catch(() => undefined);
@@ -541,7 +543,7 @@ export class CryptoEngine {
     return withLock(lockName(userId), async () => {
       if ((await store.get<DeviceRecord>('device'))?.device_id !== deviceId) return;
       const owned = [...(await store.list('olm:')), ...(await store.list('out:'))].map(([k]) => k);
-      await store.write([], ['device', 'account', 'fallback', 'xwing', ...owned]);
+      await store.write([[FORMER, appended(await store.get<string[]>(FORMER), [deviceId])]], ['device', 'account', 'fallback', 'xwing', ...owned]);
     });
   }
 
@@ -607,6 +609,16 @@ export class CryptoEngine {
       this.reportVerdict(e);
       throw e;
     }
+  }
+
+  /**
+   * Before this device and its store go: reads the mailbox, then sends every key that still waits to
+   * the key backup, also when the mailbox could not be read. Throws what stopped either.
+   */
+  async finishBackup(): Promise<void> {
+    const [read] = await Promise.allSettled([this.receive()]);
+    await this.locked(() => this.identity.finishBackup());
+    if (read.status === 'rejected') throw read.reason;
   }
 
   /** Calls fn with the IDs of room sessions whose keys just arrived; returns an unsubscribe. */
@@ -749,7 +761,9 @@ export class CryptoEngine {
     }
     if (tenant === undefined) return [];
     const tenantId = tenant;
-    for (const u of ids) if (devices.get(u)!.length > 0 || records.has(u)) self?.known?.add(u);
+    // A person is once they have an identity: Chat lists their device before they answered whether
+    // they are new, and nobody shares a key with it. A bot has none of its own.
+    for (const u of ids) if (records.has(u) || (isBotUser(u) && devices.get(u)!.length > 0)) self?.known?.add(u);
 
     // 2–3. Resolve each needed identity once, from every record seen. Warnings go into pins;
     // first sights into sights.
@@ -1002,6 +1016,8 @@ export class CryptoEngine {
     };
     try {
       if (await mine()) return { ...st, state: 'verified' };
+      // Just now seen to be taken off the list.
+      if (!(await this.identity.isVerified())) return await this.identity.status();
       // Its signature or its place on the list could not be sent yet: that is retried, no verdict.
       if (st.state === 'unchecked') return st;
       return (await this.identity.signAgain()) && (await mine()) ? st : { ...st, state: 'unlisted' };
@@ -1028,8 +1044,13 @@ export class CryptoEngine {
   }
 
   /** Verifies this device with the keyring's derived secrets (hosted sign-in). */
-  restoreKeyring(secrets: KeyringWrapSecrets): Promise<number> {
-    return this.identity.restoreKeyring(secrets);
+  restoreKeyring(secrets: KeyringWrapSecrets, confirmed?: string): Promise<number> {
+    return this.identity.restoreKeyring(secrets, confirmed);
+  }
+
+  /** Whether another of the user's devices took this one off the list, and what verifying it takes. */
+  removal(): Promise<{ id: string; newDevice: boolean } | undefined> {
+    return this.identity.removal();
   }
 
   /** Verifies this device with the recovery key; answers the number of sessions restored. */
@@ -1442,7 +1463,9 @@ export class CryptoEngine {
             await this.store.write([[outKey, { ...out, pickle: session.pickle(this.key) } satisfies OutboundRecord]]);
             const changed = (await this.identity.changes()).find((c) => others.includes(c.user_id));
             if (changed) throw new NoRecipient('changed', changed.user_id);
-            throw new NoRecipient(others.some((id) => known.has(id)) || others.every(isBotUser) ? 'later' : 'new');
+            const people = others.filter((id) => !isBotUser(id));
+            if (people.length === 0 || others.some((id) => known.has(id))) throw new NoRecipient('later');
+            throw new NoRecipient('new', people.length === 1 ? people[0] : '');
           }
           const full: RoomInner = { ...inner, room_id: roomId, ...(inner.type === 'edit' ? { revision: await this.nextRevision(roomId, inner) } : {}) };
           const ciphertext = session.encrypt(JSON.stringify(full));

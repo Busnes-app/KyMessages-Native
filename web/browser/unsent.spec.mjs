@@ -11,10 +11,10 @@ test.beforeEach(({}, testInfo) => {
 test('a message still sending when its page goes arrives once', async ({ page, context }, testInfo) => {
   testInfo.setTimeout(120_000); // may wait out a sign-in limiter window
   await page.goto('/');
-  let login = await page.request.post('/api/auth/login', { data: { username: 'admin', password: 'BrowserUpdated456!' } });
+  let login = await page.request.post('/api/auth/login', { data: { username: 'leaver', password: 'LeaverUpdated456!' } });
   for (let i = 0; i < 3 && login.status() === 429; i++) {
     await page.waitForTimeout(1000 * (Number(login.headers()['retry-after']) || 20));
-    login = await page.request.post('/api/auth/login', { data: { username: 'admin', password: 'BrowserUpdated456!' } });
+    login = await page.request.post('/api/auth/login', { data: { username: 'leaver', password: 'LeaverUpdated456!' } });
   }
   expect(login.status(), await login.text()).toBe(200);
   const csrf = (await context.cookies()).find((c) => c.name === 'ky_csrf').value;
@@ -106,4 +106,57 @@ test('a message still sending when its page goes arrives once', async ({ page, c
   expect(sends).toHaveLength(2);
   const at = async (text) => (await page.getByRole('region', { name: 'Conversation' }).getByText(text).boundingBox()).y;
   expect(await at('first while busy')).toBeLessThan(await at('second while busy'));
+});
+
+test('sign-out asks about a message that was not sent, and staying lets Retry send it', async ({ page, context }, testInfo) => {
+  testInfo.setTimeout(120_000); // may wait out a sign-in limiter window
+  await page.goto('/');
+  let login = await page.request.post('/api/auth/login', { data: { username: 'leaver', password: 'LeaverUpdated456!' } });
+  for (let i = 0; i < 3 && login.status() === 429; i++) {
+    await page.waitForTimeout(1000 * (Number(login.headers()['retry-after']) || 20));
+    login = await page.request.post('/api/auth/login', { data: { username: 'leaver', password: 'LeaverUpdated456!' } });
+  }
+  expect(login.status(), await login.text()).toBe(200);
+  const csrf = (await context.cookies()).find((c) => c.name === 'ky_csrf').value;
+  const name = `unsent-out-${testInfo.project.name}`;
+  const made = await page.request.post('/api/v1/rooms', { headers: { 'X-CSRF-Token': csrf }, data: { kind: 'channel', name, topic: '', is_private: false, member_ids: [] } });
+  expect(made.ok()).toBe(true);
+  const { room } = await made.json();
+  let down = true;
+  await context.route(`**/api/v1/rooms/${room.id}/messages`, (route) => (
+    down && route.request().method() === 'POST' ? route.abort() : route.fallback()));
+  await page.goto('/');
+  await page.getByRole('complementary', { name: 'Workspace and conversations' }).locator('.chat-room-btn', { hasText: name }).first().click();
+  await expect(page.getByLabel('Message input')).toHaveAttribute('placeholder', `Message #${room.name}`);
+  await ensureEncryption(page);
+  await page.getByLabel('Message input').fill('not sent yet');
+  await page.getByLabel('Message input').press('Enter');
+  const chat = page.getByRole('region', { name: 'Conversation' });
+  await expect(chat.getByText('Failed to send')).toBeVisible();
+
+  const signOut = page.getByRole('button', { name: 'Sign out' }).filter({ visible: true }).first();
+  await signOut.click();
+  const question = page.getByRole('dialog', { name: 'A message has not been sent' });
+  await expect(question).toBeVisible({ timeout: 10_000 });
+  await page.screenshot({ path: testInfo.outputPath('unsent-question.png') });
+  await question.getByRole('button', { name: 'Stay signed in' }).click();
+  down = false;
+  await chat.getByRole('button', { name: 'Retry' }).click();
+  await expect(chat.getByText('Failed to send')).toHaveCount(0);
+  await expect(chat.getByText('Sending…')).toHaveCount(0);
+  await expect(chat.getByText('not sent yet')).toHaveCount(1);
+  expect((await (await page.request.get(`/api/v1/rooms/${room.id}/messages?limit=50`)).json()).messages).toHaveLength(1);
+
+  // A message only another tab holds (chat/leaveGuard.ts) counts too.
+  const other = await context.newPage();
+  await other.goto('/');
+  await expect(other.getByRole('region', { name: 'Conversation' })).toBeVisible();
+  await other.evaluate(() => { void navigator.locks.request('kymessages-held:other-tab', { mode: 'shared' }, () => new Promise(() => {})); });
+  await signOut.click();
+  await expect(question).toBeVisible({ timeout: 10_000 });
+  await question.getByRole('button', { name: 'Sign out anyway' }).click();
+  await expect(page.getByLabel('Username')).toBeVisible({ timeout: 15_000 });
+  await expect(other.getByLabel('Username')).toBeVisible({ timeout: 15_000 });
+  // Sends are free again once the stores are gone, which the sign-in form does not wait for.
+  await expect.poll(() => page.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('kymessages-signing-out'))), { timeout: 15_000 }).toEqual([]);
 });

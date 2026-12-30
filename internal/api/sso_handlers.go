@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -180,6 +181,32 @@ func (s *Server) createSSOUser(ctx context.Context, user *store.User, signIn sto
 	return err
 }
 
+// signInRole is the role a hosted sign-in gives (store.SSOSession.Role): administrator with
+// sso.AdminAppRole in the staff organization, else an ordinary user. "" where the token does not
+// decide: on a self-hosted server, and when kept is set.
+func (s *Server) signInRole(claims *sso.IdentityClaims, orgID string, kept bool) string {
+	switch {
+	case kept || !s.config.Tenancy.IsMultiTenant():
+		return ""
+	case slices.Contains(claims.Roles, sso.AdminAppRole) && s.config.Tenancy.MayAdminister(orgID):
+		return "admin"
+	}
+	return "user"
+}
+
+// afterSignInRole closes what a changed role ended, and records an administrator role that counts
+// for nothing because the organization is a customer's.
+func (s *Server) afterSignInRole(r *http.Request, sess *store.Session, claims *sso.IdentityClaims, orgID string) {
+	if sess.RoleChanged {
+		if err := s.checkUser(r.Context(), sess.UserID); err != nil {
+			log.Printf("[SSO] connections after a changed role not closed yet: %s", store.LogError(err))
+		}
+	}
+	if slices.Contains(claims.Roles, sso.AdminAppRole) && !s.config.Tenancy.MayAdminister(orgID) {
+		s.audit(r.Context(), sess.UserID, r, "sso.customer_admin_ignored", "tenant:"+orgID, "")
+	}
+}
+
 func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	query := r.URL.Query()
@@ -258,12 +285,27 @@ func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request
 			fail(http.StatusForbidden, "Valid organization claim (org_id) is required")
 			return
 		}
-		tenant, err := s.store.Chat().GetTenant(r.Context(), orgID)
+		var tenant *store.Tenant
+		if exportOnly {
+			tenant, err = s.store.Chat().GetTenant(r.Context(), orgID)
+		} else {
+			var settingUp bool
+			tenant, settingUp, err = s.signInTenant(r.Context(), claims, orgID, generation, keyringPK != "")
+			if settingUp && returnTo == "" { // nobody passes here
+				s.writeOrgSettingUp(w)
+				return
+			}
+			if settingUp {
+				s.writeOrgSetUpPage(w, r, returnTo)
+				return
+			}
+		}
 		if exportOnly && (errors.Is(err, store.ErrNotFound) || err == nil && !tenant.ExportOpen) {
 			refuseExport()
 			return
 		}
 		if errors.Is(err, store.ErrNotFound) {
+			s.auditFailure(r.Context(), "", r, "sso.tenant_inactive", "tenant:"+orgID, `status="unlisted"`)
 			fail(http.StatusForbidden, "Organization is suspended or inactive")
 			return
 		}
@@ -276,7 +318,7 @@ func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request
 			fail(http.StatusForbidden, "Organization is suspended or inactive")
 			return
 		}
-		if orgName := humanOrgName(claims.OrgName, orgID); orgName != "" && orgName != tenant.DisplayName && !exportOnly {
+		if orgName := humanOrgName(claims.OrgName, orgID); orgName != "" && !exportOnly && orgName != tenant.DisplayName {
 			if err := s.store.Chat().SetTenantDisplayName(r.Context(), orgID, orgName); err != nil {
 				log.Printf("[SSO] failed to store org display name for %s: %s", orgID, store.LogError(err))
 			}
@@ -352,7 +394,7 @@ func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request
 	}
 
 	// The session is as fresh as the IdP's signed auth_time; a missing one never passes step-up.
-	sess, _, err := s.sessions.IssueFreshSession(r.Context(), w, r, user, claims.AuthenticatedAt, store.SSOSession{Issuer: claims.Issuer, SID: claims.SessionID, IssuedAt: claims.IssuedAt, Generation: generation, ExportOnly: exportOnly})
+	sess, _, err := s.sessions.IssueFreshSession(r.Context(), w, r, user, claims.AuthenticatedAt, store.SSOSession{Issuer: claims.Issuer, SID: claims.SessionID, IssuedAt: claims.IssuedAt, Generation: generation, ExportOnly: exportOnly, Role: s.signInRole(claims, orgID, managed || exportOnly)})
 	if errors.Is(err, store.ErrNotFound) { // their access ended meanwhile
 		fail(http.StatusUnauthorized, "Suite sign-in failed; try again")
 		return
@@ -366,6 +408,7 @@ func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request
 		details = "export_only=true"
 	}
 	s.audit(r.Context(), user.ID, r, "sso.login", "session", details)
+	s.afterSignInRole(r, sess, claims, orgID)
 	if keyringPK != "" && s.config.Tenancy.IsMultiTenant() {
 		// Without a stored binding the browser stays locked and restarts sign-in; never a plaintext write.
 		if err := s.recordKeyringBinding(r.Context(), sess.TokenHash, claims, orgID, code, redirectURI, nonceCookie.Value, keyringPK); err != nil {
@@ -379,6 +422,7 @@ func (s *Server) handleKyIdentityCallback(w http.ResponseWriter, r *http.Request
 	}
 	if s.config.Tenancy.IsMultiTenant() {
 		writeSSOLoopCookie(w, "", -1)
+		s.ssoCookie(w, orgSetUpCookie, "", -1)
 	}
 	w.Header().Set("Location", returnTo)
 	w.WriteHeader(http.StatusFound)

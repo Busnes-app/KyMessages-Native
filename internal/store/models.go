@@ -43,6 +43,8 @@ type SSOSession struct {
 	// ExportOnly marks a session that reaches only auth.ExportRoutes. No other session derives from
 	// it. It is stored as the token hash's ExportSessionPrefix, not in a column.
 	ExportOnly bool `json:"-"`
+	// Role is the role this sign-in gives the person (CreateSession); "" leaves the stored one.
+	Role string `json:"-"`
 }
 
 // ExportSessionPrefix starts Session.TokenHash of every export-only session and of no other.
@@ -59,11 +61,14 @@ type Session struct {
 	SSOSession
 	// KeyringState is what the callback recorded about the keyring handoff: 0 none, 1 expected
 	// (the ID token carried keyring_handoff), 2 declined (a keyring flow whose token had none).
-	KeyringState int    `json:"-"`
-	TokenHash    string `json:"token_hash"`
-	UserID       string `json:"user_id"`
-	UserAgent    string `json:"user_agent"`
-	IPAddress    string `json:"ip_address"`
+	KeyringState int `json:"-"`
+	// RoleChanged is set by CreateSession when Role was another one than stored: everything else
+	// the person was signed in with has ended.
+	RoleChanged bool   `json:"-"`
+	TokenHash   string `json:"token_hash"`
+	UserID      string `json:"user_id"`
+	UserAgent   string `json:"user_agent"`
+	IPAddress   string `json:"ip_address"`
 	// CreatedAt is when the credentials behind this session were verified. Step-up reads it,
 	// so a session derived by pairing carries its parent's time, never a fresh one.
 	CreatedAt time.Time `json:"created_at"`

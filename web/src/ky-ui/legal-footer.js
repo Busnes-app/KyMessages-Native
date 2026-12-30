@@ -20,22 +20,13 @@ const https = (value, name) => {
   return url;
 };
 
-/** "Code not verified: you're trusting <suite>'s server for this page." */
-export function codeNotice(brand) {
-  return `Code not verified: you're trusting ${text(brand?.suite, 'brand.suite')}'s server for this page.`;
-}
-
-/**
- * What the footer shows, checked: the links (only when the brand has `legal`), the operator
- * line and, unless `notice` is false, the code-not-verified notice. Every app page shows the
- * notice; only a static site, which is not an app page, passes `notice: false`.
- */
-export function legalFooterModel(brand, { notice = true } = {}) {
+/** What the footer shows, checked: the links (only when the brand has `legal`) and the operator line. */
+export function legalFooterModel(brand) {
   const line = text(brand?.strings?.operatorLine, 'brand.strings.operatorLine');
   const links = brand?.legal == null ? [] : LEGAL_LINKS.map(({ key, label }) => ({
     label, href: https(brand.legal[key], `brand.legal.${key}`),
   }));
-  return { links, line, notice: notice ? codeNotice(brand) : null };
+  return { links, line };
 }
 
 function children(doc, model) {
@@ -63,13 +54,6 @@ function children(doc, model) {
   line.className = 'ky-legal-line';
   line.textContent = model.line;
   out.push(line);
-  if (model.notice) {
-    const note = doc.createElement('p');
-    note.className = 'ky-code-notice';
-    note.setAttribute('role', 'note');
-    note.textContent = model.notice;
-    out.push(note);
-  }
   return out;
 }
 
@@ -77,16 +61,16 @@ function children(doc, model) {
  * Fills an existing `<footer class="ky-legal-footer">` in place, replacing its children. Use it
  * when a framework owns the element, e.g. React `<footer className="ky-legal-footer" ref={…}>`.
  */
-export function fillLegalFooter(footer, brand, options) {
-  const model = legalFooterModel(brand, options);
+export function fillLegalFooter(footer, brand) {
+  const model = legalFooterModel(brand);
   footer.classList.add('ky-legal-footer');
   footer.replaceChildren(...children(footer.ownerDocument, model));
   return footer;
 }
 
 /** Returns a new `<footer class="ky-legal-footer">` for the brand. */
-export function renderLegalFooter(brand, { document: doc = globalThis.document, ...options } = {}) {
-  const model = legalFooterModel(brand, options);
+export function renderLegalFooter(brand, { document: doc = globalThis.document } = {}) {
+  const model = legalFooterModel(brand);
   const footer = doc.createElement('footer');
   footer.className = 'ky-legal-footer';
   footer.append(...children(doc, model));
@@ -100,14 +84,13 @@ const escapeText = value => value.replace(/[&\u00a0<>]/g, c => entities[c]);
 const escapeAttr = value => value.replace(/[&\u00a0<>"]/g, c => entities[c]);
 
 /** The same footer as static HTML, byte for byte what `renderLegalFooter(…).outerHTML` gives. */
-export function legalFooterHTML(brand, options) {
-  const model = legalFooterModel(brand, options);
+export function legalFooterHTML(brand) {
+  const model = legalFooterModel(brand);
   let html = '<footer class="ky-legal-footer">';
   if (model.links.length) {
     html += `<div class="ky-legal-links">${model.links.map(({ label, href }) =>
       `<a href="${escapeAttr(href)}" target="_blank" rel="noopener noreferrer">${escapeText(label)}</a>`).join('<span aria-hidden="true">·</span>')}</div>`;
   }
   html += `<p class="ky-legal-line">${escapeText(model.line)}</p>`;
-  if (model.notice) html += `<p class="ky-code-notice" role="note">${escapeText(model.notice)}</p>`;
   return `${html}</footer>`;
 }

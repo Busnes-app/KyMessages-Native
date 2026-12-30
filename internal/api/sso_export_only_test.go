@@ -286,14 +286,7 @@ func TestExportOnlySessionGetsPublicSettings(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	e := newSuspendEnv(t)
-	u, err := e.st.Users().GetUserByID(ctx, e.user.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	u.Role = "admin"
-	if err := e.st.Users().UpdateUser(ctx, u); err != nil {
-		t.Fatal(err)
-	}
+	e.cfg.Tenancy.StaffOrgID = suspendOrg
 	settings := func(tok string) map[string]any {
 		t.Helper()
 		var out map[string]any
@@ -303,13 +296,13 @@ func TestExportOnlySessionGetsPublicSettings(t *testing.T) {
 		}
 		return out
 	}
-	w := e.idp.signIn(e.srv, map[string]any{"sub": e.user.SSOSubject, "preferred_username": e.user.Username, "org_id": suspendOrg, "role": "admin"})
+	w := e.idp.signIn(e.srv, map[string]any{"sub": e.user.SSOSubject, "preferred_username": e.user.Username, "org_id": suspendOrg, "roles": []string{"kymessage.admin"}})
 	if full := settings(sessionCookie(w).Value); full["extra_settings"] == nil {
 		t.Fatalf("an administrator's full session: %v", full)
 	}
 	e.list(t, closing)
-	tok := sessionCookie(e.idp.signIn(e.srv, map[string]any{"sub": e.user.SSOSubject, "preferred_username": e.user.Username, "org_id": suspendOrg, "role": "admin", "export_only": true})).Value
-	if u, err = e.st.Users().GetUserByID(ctx, e.user.ID); err != nil || u.Role != "admin" {
+	tok := sessionCookie(e.idp.signIn(e.srv, map[string]any{"sub": e.user.SSOSubject, "preferred_username": e.user.Username, "org_id": suspendOrg, "roles": []string{"kymessage.admin"}, "export_only": true})).Value
+	if u, err := e.st.Users().GetUserByID(ctx, e.user.ID); err != nil || u.Role != "admin" {
 		t.Fatalf("role %v %v", u, err)
 	}
 	out := settings(tok)

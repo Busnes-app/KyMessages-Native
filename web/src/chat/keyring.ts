@@ -15,6 +15,8 @@ import type { KeyringWrapSecrets } from '../crypto/identity';
 
 const APP = 'messages';
 const PENDING_KEY = 'ky-keyring-pending';
+/** The removal (IdentityStatus removed) a sign-in under way was started for, with its keyring_pk. */
+const CONFIRMS_KEY = 'ky-keyring-confirms';
 const START_PATH = '/api/sso/kyidentity/login';
 
 /** What /api/settings says about this install's KyIdentity (hosted only). */
@@ -85,11 +87,14 @@ export function captureHandoffFragment(): void {
   fragment = captureFragment();
 }
 
-/** Starts a hosted sign-in that carries a fresh keyring_pk, by POST only, and navigates to KyIdentity. */
-export async function startKeyringSignIn(returnTo: string, settings: KeyringSettings, retry: boolean): Promise<void> {
+/** Starts a hosted sign-in that carries a fresh keyring_pk, by POST only, and navigates to KyIdentity.
+ * confirms: the removal the user asked to lift with it (confirmedRemoval). */
+export async function startKeyringSignIn(returnTo: string, settings: KeyringSettings, retry: boolean, confirms?: string): Promise<void> {
   const path = stashReturnTo(returnTo);
   const keyringPk = await beginHandoff({ adapter, store: keyringStore() });
   sessionStorage.setItem(PENDING_KEY, keyringPk);
+  if (confirms) sessionStorage.setItem(CONFIRMS_KEY, JSON.stringify([keyringPk, confirms]));
+  else sessionStorage.removeItem(CONFIRMS_KEY);
   let res: Response;
   try {
     res = await fetch(START_PATH, {
@@ -127,6 +132,10 @@ let configured: KeyringSettings | undefined;
 const scopeOf = (s: KeyringSettings, a: KeyringAccount) => [s.issuer, a.orgId, a.userId, s.client_id];
 let account: KeyringAccount | undefined;
 let loaded: { kek: CryptoKey; keyVersion: number } | undefined;
+let confirmed: string | undefined;
+/** The removal of this browser from the device list that the user signed in for just now, in this
+ * page: never from the cached key, a reload, another tab or a sign-in nobody asked for. */
+export const confirmedRemoval = (): string | undefined => confirmed;
 
 /**
  * Called once the account is known. A sign-in that just came back from KyIdentity claims its
@@ -137,8 +146,11 @@ export async function initKeyring(settings: KeyringSettings, who: KeyringAccount
   account = who;
   configured = settings;
   loaded = undefined;
+  confirmed = undefined;
   set({ kind: 'loading' });
   const pendingPk = sessionStorage.getItem(PENDING_KEY);
+  const confirms = JSON.parse(sessionStorage.getItem(CONFIRMS_KEY) ?? 'null') as [string, string] | null;
+  sessionStorage.removeItem(CONFIRMS_KEY);
   const frag = fragment;
   fragment = null;
   try {
@@ -153,6 +165,7 @@ export async function initKeyring(settings: KeyringSettings, who: KeyringAccount
           adapter, store: keyringStore(),
         });
         loaded = { kek: record.kek, keyVersion: record.key_version };
+        if (confirms && confirms[0] === binding?.keyring_pk) confirmed = confirms[1];
         clearRestartAllowance(); // a fresh sign-in earns one more restart
         restoreReturnHash();
         return set({ kind: 'ready' });
@@ -181,7 +194,9 @@ export async function initKeyring(settings: KeyringSettings, who: KeyringAccount
 export function closeKeyring(): void {
   loaded = undefined;
   account = undefined;
+  confirmed = undefined;
   sessionStorage.removeItem(PENDING_KEY);
+  sessionStorage.removeItem(CONFIRMS_KEY);
   set({ kind: 'off' });
 }
 
@@ -218,10 +233,11 @@ export function takeRestart(): boolean {
   return true;
 }
 
-/** Restarts sign-in with a fresh keyring_pk, back to the page the user is on. */
-export function restartKeyringSignIn(): Promise<void> {
+/** Restarts sign-in with a fresh keyring_pk, back to the page the user is on. confirms: only from the
+ * user's own press of the button, the removal shown to them. */
+export function restartKeyringSignIn(confirms?: string): Promise<void> {
   if (!configured) return Promise.reject(new KeyringUnavailable());
-  return startKeyringSignIn(location.pathname + location.search + location.hash, configured, true);
+  return startKeyringSignIn(location.pathname + location.search + location.hash, configured, true, confirms);
 }
 
 const clearRestartAllowance = (): void => sessionStorage.removeItem(RESTARTED_KEY);

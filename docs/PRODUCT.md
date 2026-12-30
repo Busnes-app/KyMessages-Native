@@ -64,7 +64,7 @@ archived under `docs/superpowers/`.
   device verification, colleague fingerprint pins, a recovery key, X-Wing sealed session-key
   backups and two-layer QR device transfer. The server stores public keys and ciphertext only;
   private master and backup seeds stay on verified devices, wrapped under the recovery key.
-  A lost device is signed out in the member's KyIdentity account under "Where you are signed in":
+  A member with a KyIdentity account signs a lost device out there, under "Where you are signed in":
   it can then no longer read or send anything new here, and signing out that one device is enough
   ("Verify a device" says so).
   Native and browser crypto use the ky-primitives version pinned in `go.mod`; both browser cores build from source.
@@ -90,8 +90,8 @@ archived under `docs/superpowers/`.
 - Hybrid calling: direct peer-to-peer WebRTC (signaled over `/api/v1/ws`) for 1:1 / small calls,
   with optional LiveKit SFU (`KY_LIVEKIT_URL`, `KY_LIVEKIT_API_KEY`, `KY_LIVEKIT_API_SECRET`) for
   larger group calls and automatic escalation. A direct call that a network blocks ends after about
-  20 seconds, or after 50 when nobody answers it, and says why; `kymessages blocked-calls` shows how many calls and pairs of people
-  that were per day, without names (both in single mode too). In multi mode a direct call takes 4 people with video or 6
+  20 seconds, or after 50 when nobody answers it, and says why; `kymessages blocked-calls` shows per day how many direct calls
+  two people tried, how many of them that were, their share and the pairs of people, without names (both in single mode too). In multi mode a direct call takes 4 people with video or 6
   with voice only (`KY_CALL_DIRECT_MAX_VIDEO`, `KY_CALL_DIRECT_MAX_VOICE`); LiveKit calls are not
   limited by this, and a camera that needs the move there stays off until it worked. A hosted cell can
   have several call servers (`KY_CALL_SERVERS_FILE`), one active, switched by hand with
@@ -132,6 +132,9 @@ archived under `docs/superpowers/`.
   who is calling. Guests and bots never ring; browsers are unchanged.
 
 **Sign-in, tenancy & offboarding.**
+- Somebody who opens Chat seconds after their organization was made is signed in: the server then
+  reads KyIdentity's organization list at once. When the list can't be read, a page says that the
+  organization is being set up and goes on by itself; after 3 minutes it offers "Try again".
 - KyIdentity back-channel logout (`POST /api/sso/kyidentity/logout`) ends one IdP session
   and its paired-device sessions and bound notification registrations by `sid`, or all of a
   subject's sessions when `sid` is omitted.
@@ -142,8 +145,9 @@ archived under `docs/superpowers/`.
   subject and org. New suite sign-ins require and retain the IdP sid.
 - Signed `user.mfa_reset` ends sessions, MFA challenges, device pairings and push
   subscriptions even when role/status are unchanged or a newer profile event arrived first. The
-  sessions end as expired: the apps keep their data and ask for a new sign-in. A changed role
-  (directory or SCIM) ends them the same way.
+  sessions end as expired: the apps keep their data and ask for a new sign-in. A reset that says when
+  it happened (`ky_event_at`) leaves sign-ins from more than 10 seconds later alone. A changed role (directory, SCIM or hosted
+  sign-in) ends them the same way.
 - A browser deletes its encryption keys, unsent messages and search index when something ended its
   session: a sign-out, "Revoke sessions", a new password, two-step sign-in or another role; at the
   latest when it next opens Chat, also when that is by a new sign-in. When the session only ran out (hosted: 8 hours idle or 24 hours;
@@ -208,9 +212,10 @@ archived under `docs/superpowers/`.
 - In `KY_TENANCY_MODE=multi`, every user account is bound immutably to `(sub, org_id)`, tokens or
   webhooks without `org_id` are refused, cross-org `org_id` reassignment is rejected with HTTP 409
   and audited (`sso.org_mismatch`), and inbound SCIM (`/scim/v2/*`) is forced off (404).
-- In `KY_TENANCY_MODE=multi`, customer orgs have no administrators. An `admin` role from KyIdentity
-  is honoured only for the staff org named by `KY_STAFF_ORG_ID` (unset: no directory
-  administrators), and the console refuses any account bound to another org or to an inactive
+- In `KY_TENANCY_MODE=multi`, customer orgs have no administrators. The app role
+  `kymessage.admin` in KyIdentity makes an administrator, only in the staff org named by
+  `KY_STAFF_ORG_ID` (unset: no administrators). Each sign-in decides it anew, so giving or taking
+  the role works from the next sign-in, which ends the earlier ones; and the console refuses any account bound to another org or to an inactive
   staff org. Per-org pages (Agents, Media policy) need a staff-org administrator and answer 403
   to an account with no org. Multi-mode sign-in redirects to Krotri Account and exposes no local
   password routes. The audit log is install-wide, so

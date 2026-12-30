@@ -20,7 +20,9 @@ func TestDirectoryAdmissionCannotBeCreatedBySignIn(t *testing.T) {
 	_, _, st, cfg := newReplicas(t)
 	cfg.SSO.Enabled = true
 	cfg.SSO.AutoProvision = true
+	cfg.SSO.KyIdentitySecret = "client-secret"
 	idp := newFakeIdP(t, cfg)
+	idp.dir = &fakeDirectory{} // a sign-in reads the list, which never names the org
 	srv := api.NewServer(cfg, st)
 	t.Cleanup(srv.CloseChat)
 	claims := map[string]any{"sub": "new-authority", "preferred_username": "new-authority", "org_id": replicaOrgA}

@@ -302,6 +302,7 @@ func TestHostedSessionSlideDoesNotRefreshStepUp(t *testing.T) {
 
 	w := idp.signIn(srv, map[string]any{
 		"sub":                "sub-staff-admin",
+		"roles":              []string{"kymessage.admin"},
 		"preferred_username": "staffadmin",
 		"org_id":             testStaffOrg,
 		"auth_time":          t0.Unix(),
@@ -608,6 +609,7 @@ func TestHostedBotToken90DayCapAndRenew(t *testing.T) {
 	signInStaff := func() (*http.Cookie, *http.Cookie) {
 		w := idp.signIn(srv, map[string]any{
 			"sub":                "sub-bot-staff",
+			"roles":              []string{"kymessage.admin"},
 			"preferred_username": "botstaff",
 			"org_id":             testStaffOrg,
 			"auth_time":          clk.Now().Unix(),
@@ -1149,7 +1151,7 @@ func TestHostedBotRenewalInvalidatesVouchedDevices(t *testing.T) {
 	srv.SetClock(clk.Now)
 	admitOrg(t, st, testStaffOrg)
 
-	signInAs := func(sub, uname string, groups []string) (*http.Cookie, *http.Cookie) {
+	signInAs := func(sub, uname string, roles []string) (*http.Cookie, *http.Cookie) {
 		t.Helper()
 		claims := map[string]any{
 			"sub":                sub,
@@ -1157,8 +1159,8 @@ func TestHostedBotRenewalInvalidatesVouchedDevices(t *testing.T) {
 			"org_id":             testStaffOrg,
 			"auth_time":          clk.Now().Unix(),
 		}
-		if len(groups) > 0 {
-			claims["groups"] = groups
+		if len(roles) > 0 {
+			claims["roles"] = roles
 		}
 		w := idp.signIn(srv, claims)
 		var sc, cc *http.Cookie
@@ -1183,7 +1185,7 @@ func TestHostedBotRenewalInvalidatesVouchedDevices(t *testing.T) {
 	if err := st.Users().CreateUser(ctx, staffAdmin); err != nil {
 		t.Fatal(err)
 	}
-	staffSC, staffCC := signInAs("staff-bot-renew-1", "staffrenew", nil)
+	staffSC, staffCC := signInAs("staff-bot-renew-1", "staffrenew", []string{"kymessage.admin"})
 	ownerSC, _ := signInAs("owner-bot-renew-1", "ownerrenew", nil)
 	peerSC, _ := signInAs("peer-bot-renew-1", "peerenew", nil)
 	owner, err := st.Users().GetUserBySSO(ctx, "kyidentity", "owner-bot-renew-1")
@@ -1365,9 +1367,11 @@ func TestHostedBotRenewalRejectsConcurrentVouch(t *testing.T) {
 	}
 	signIn := func(sub, uname string) (*http.Cookie, *http.Cookie) {
 		t.Helper()
-		w := idp.signIn(srv, map[string]any{
-			"sub": sub, "preferred_username": uname, "org_id": testStaffOrg, "auth_time": clk.Now().Unix(),
-		})
+		claims := map[string]any{"sub": sub, "preferred_username": uname, "org_id": testStaffOrg, "auth_time": clk.Now().Unix()}
+		if sub == staffAdmin.SSOSubject {
+			claims["roles"] = []string{"kymessage.admin"}
+		}
+		w := idp.signIn(srv, claims)
 		var sc, cc *http.Cookie
 		for _, ck := range w.Result().Cookies() {
 			if ck.Name == "__Host-ky_session" {

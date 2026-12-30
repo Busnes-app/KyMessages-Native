@@ -17,7 +17,12 @@ async function signIn(page, playwright, baseURL) {
   const saved = await readFile(sessionFile, 'utf8').then(JSON.parse, () => null);
   if (saved) await page.context().addCookies(saved);
   if (!saved || !(await page.request.get('/api/auth/me')).ok()) {
-    const login = await page.request.post('/api/auth/login', { data: { username: 'admin', password: 'BrowserUpdated456!' } });
+    let login = await page.request.post('/api/auth/login', { data: { username: 'admin', password: 'BrowserUpdated456!' } });
+    for (let i = 0; login.status() === 429 && i < 4; i++) { // specs before this one used the minute up
+      test.info().setTimeout(test.info().timeout + 20_000);
+      await page.waitForTimeout(15_000);
+      login = await page.request.post('/api/auth/login', { data: { username: 'admin', password: 'BrowserUpdated456!' } });
+    }
     expect(login.ok()).toBe(true);
     await mkdir('test-results', { recursive: true });
     await writeFile(sessionFile, JSON.stringify(await page.context().cookies()));
@@ -241,6 +246,12 @@ test('the call buttons do not move after a room opens', async ({ page, playwrigh
   expect((await page.request.post('/api/v1/rooms', { headers, data: { kind: 'channel', name: `header ${test.info().project.name}` } })).ok()).toBe(true);
   await page.goto('/');
   await ensureEncryption(page);
+  // Held back, so that the page shows "Connecting" first: its label takes room from the name beside it.
+  let connect;
+  await page.routeWebSocket('**/api/v1/ws', async (ws) => {
+    await new Promise((resolve) => { connect = resolve; });
+    ws.connectToServer();
+  });
   await page.addInitScript(() => {
     window.callButtons = new Set();
     const look = () => {
@@ -253,10 +264,12 @@ test('the call buttons do not move after a room opens', async ({ page, playwrigh
     };
     look();
   });
-  for (let i = 0; i < 3; i++) {
-    await page.reload(); // opens a room by itself
-    await expect(page.getByRole('button', { name: 'Your bots' })).toBeVisible(); // the last to appear
-    await page.waitForTimeout(300);
-    expect(await page.evaluate(() => [...window.callButtons])).toHaveLength(1);
-  }
+  await page.reload(); // opens a room by itself
+  await expect(page.getByTitle('Connection: Connecting')).toBeVisible();
+  await ensureEncryption(page); // waits out the key routes' limit
+  await expect(page.getByRole('button', { name: 'Your bots' })).toBeVisible();
+  connect();
+  await expect(page.getByTitle('Connection: Live')).toBeVisible();
+  await page.waitForTimeout(300);
+  expect(await page.evaluate(() => [...window.callButtons])).toHaveLength(1);
 });

@@ -54,6 +54,13 @@ export function adoptSignIn(userId: string): void {
   if (signInOf(now) !== undefined && (userOf(now) ?? userId) === userId) own = now;
 }
 
+/** Whether another person has signed in here since this tab's sign-in. What is stored is theirs by now. */
+export function someoneElse(): boolean {
+  const mine = userOf(own);
+  const now = userOf(dataMark());
+  return mine !== undefined && now !== undefined && now !== mine;
+}
+
 function serverTime(res: Response | undefined): number | undefined {
   const t = Date.parse(res?.headers.get('Date') ?? '');
   return Number.isNaN(t) ? undefined : t;

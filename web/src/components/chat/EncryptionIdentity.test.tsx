@@ -5,8 +5,7 @@ import * as fake from '../../chat/e2eeFake';
 import { EncryptionIdentityGate, IdentityChangedBanner, SetUpEncryption, useIdentityStatus, VerifyAnotherDevice, VerifyThisDevice } from './EncryptionIdentity';
 
 function Gate() {
-  const [gate, refresh] = useIdentityStatus(true);
-  return <EncryptionIdentityGate gate={gate} refresh={refresh} />;
+  return <EncryptionIdentityGate {...useIdentityStatus(true)} />;
 }
 
 vi.mock('../../chat/e2ee', () => import('../../chat/e2eeFake'));
@@ -116,11 +115,20 @@ describe('identity screens', () => {
     await waitFor(() => expect(restore).toHaveBeenCalledWith('my key'));
   });
 
+  it('says that another device took this browser off the list, and how to go on', async () => {
+    fake.setFakeIdentity({ state: 'unverified', fingerprint: 'ab'.repeat(32), quarantined: true, removed: 'removal-1' });
+    render(<Gate />);
+    const said = (await screen.findByRole('status')).textContent;
+    expect(said).toContain('took this browser off your list of verified devices. Verify it again');
+    expect(said).not.toContain('no longer lists');
+    expect(screen.getByRole('button', { name: 'Verify this device' })).toBeTruthy();
+  });
+
   it('shows the comparison code and sends keys only when the user says the codes match', async () => {
     const approve = vi.fn(async () => undefined);
     const poll = vi.fn().mockResolvedValueOnce(undefined).mockResolvedValue({ code: '424242', device: 'NEWDEVICE' });
     vi.spyOn(fake, 'offerVerification').mockResolvedValue({ text: 'QRTEXT', expiresInMs: 60_000, poll, approve, cancel: async () => undefined });
-    render(<VerifyAnotherDevice onClose={() => undefined} />);
+    render(<VerifyAnotherDevice ssoAccount onClose={() => undefined} />);
     expect((await screen.findByTestId('verification-code')).textContent).toBe('QRTEXT');
     expect(approve).not.toHaveBeenCalled();
     expect(screen.getByText(/^Lost a device\?/).textContent).toContain('under “Where you are signed in”');
@@ -317,7 +325,7 @@ describe('identity screens', () => {
 
   it('says encryption is waiting, with a retry, while the device could not start', async () => {
     fake.setFakePending(true);
-    render(<EncryptionIdentityGate gate={{ state: 'loading' }} refresh={() => undefined} />);
+    render(<EncryptionIdentityGate gate={{ state: 'loading' }} refresh={() => undefined} usedBefore={false} setUsedBefore={() => undefined} />);
     expect(await screen.findByTestId('encryption-pending')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Retry now' })).toBeTruthy();
   });

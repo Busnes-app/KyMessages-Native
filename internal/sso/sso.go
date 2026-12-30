@@ -23,6 +23,8 @@ type IdentityClaims struct {
 	Name              string `json:"name"`
 	PreferredUsername string `json:"preferred_username"`
 	Role              string `json:"role,omitempty"`
+	// Roles are the person's roles in this app (the roles claim), which decide on hosted servers.
+	Roles []string `json:"-"`
 	// ExportOnly is KyIdentity's export_only claim: the person may only take their data out.
 	ExportOnly bool   `json:"-"`
 	Provider   string `json:"provider"` // "kyidentity"

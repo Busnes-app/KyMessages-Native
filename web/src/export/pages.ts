@@ -230,7 +230,7 @@ export class RoomWriter {
 }
 
 /** index.html: the rooms, and everything of the user's that is not in the export. */
-export function indexHTML(x: { title: string; account: string; at: Date; parts: number; rooms: RoomExport[]; notes: string[] }): Blob {
+export function indexHTML(x: { title: string; account: string; at: Date; parts: number; rooms: RoomExport[]; notes: string[]; incomplete: boolean }): Blob {
   const problems = x.rooms.flatMap((r) => r.problems.map((p) => ({ r, p })));
   const count = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`;
   return new Blob([
@@ -241,7 +241,7 @@ export function indexHTML(x: { title: string; account: string; at: Date; parts: 
     '<p>Rooms you have left are not included.</p><h2>Rooms</h2><table>',
     ...x.rooms.map((r) => `<tr><td>${r.dir === undefined ? esc(roomTitle(r.room)) : `<a href="${href(`${r.dir}/${ROOM}`)}">${esc(roomTitle(r.room))}</a>`}</td><td>${r.dir === undefined ? 'Not exported' : `${count(r.messages, 'message')}, ${count(r.files, 'file')}`}</td></tr>`),
     `</table><h2>Not in this export</h2>`,
-    problems.length === 0 ? '<p>Everything in these rooms was exported.</p>' : '<table><tr><th>Room</th><th>Sent</th><th>What</th><th>Why</th></tr>',
+    problems.length === 0 ? `<p>${x.incomplete ? 'This export is not complete: the note above says why.' : 'Everything in these rooms was exported.'}</p>` : '<table><tr><th>Room</th><th>Sent</th><th>What</th><th>Why</th></tr>',
     ...problems.map(({ r, p }) => `<tr><td>${esc(roomTitle(r.room))}</td><td>${p.at === undefined ? '' : when(p.at)}${p.sender === undefined ? '' : ` ${esc(p.sender)}`}</td><td>${r.dir !== undefined && p.id !== undefined ? `<a href="${href(`${r.dir}/${p.page ?? ROOM}`)}#${href(anchor(p.id))}">${esc(p.what)}</a>` : esc(p.what)}</td><td>${esc(p.reason)}</td></tr>`),
     problems.length === 0 ? '' : '</table>',
     TAIL,

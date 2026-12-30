@@ -35,3 +35,6 @@ export function workspaceTitle(
   if (id && lower === id.toLowerCase()) return fallback;
   return trimmed;
 }
+
+/** What a browser user trusts, said once in Preferences (owner decision 2026-12-27). */
+export const TRUST_TEXT = [brand.strings.browserTrustLine, brand.strings.phoneAppsLine, brand.strings.phoneSignInLine].filter(Boolean).join(' ');

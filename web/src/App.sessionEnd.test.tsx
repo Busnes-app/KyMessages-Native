@@ -270,6 +270,32 @@ it('leaves what a later sign-in in another tab has, when this tab hears that its
   expect(localStorage.getItem(MARK)).toBe(`${NOW}.s2`);
 });
 
+// Another person signed in in another tab. What is stored is theirs by now: this tab only lets go of it.
+it.each([
+  ['heard', 'storage', `${NOW}.s2.u_bob`, true],
+  ['found out when the page comes back', 'pageshow', `${NOW}.s2.u_bob`, true],
+  ['the same person again', 'storage', `${NOW}.s2.u_alice`, false],
+  ['a sign-in without a name', 'storage', `${NOW}.s2`, false],
+  ['a deletion', 'storage', 'delete', false],
+])('starts again when another person has signed in in another tab: %s', async (_, event, mark, over) => {
+  const reload = vi.fn();
+  vi.stubGlobal('location', Object.assign(new URL(window.location.href), { reload }));
+  me = () => signedIn();
+  render(<App />);
+  await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+  await leaveData('u_bob');
+  await keyringKey.put();
+  const kept = { ...localStorage, [MARK]: mark };
+  localStorage.setItem(MARK, mark);
+  act(() => { window.dispatchEvent(new Event(event)); window.dispatchEvent(new Event(event)); });
+  expect(reload).toHaveBeenCalledTimes(over ? 1 : 0);
+  expect(screen.queryByRole('region', { name: 'Conversation' }) === null).toBe(over);
+  expect(FakeWebSocket.instances[0].readyState === 3).toBe(over);
+  expect(await stores()).toEqual([...STORES, ...OTHERS].sort());
+  expect(await keyringKey.has()).toBe(true);
+  expect({ ...localStorage }).toEqual(kept);
+});
+
 it('deletes the local data after a password change, as after any other sign-out', async () => {
   me = () => json({ authenticated: true, user: { ...person('u_alice'), must_change_password: true }, sign_in: 's1' });
   const served = vi.mocked(fetch).getMockImplementation()!;
