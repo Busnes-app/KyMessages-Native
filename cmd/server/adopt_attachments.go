@@ -21,8 +21,9 @@ import (
 
 const adoptUsage = `Usage: kymessages adopt-attachments -replicas-stopped [-verify] [-confirm [-hide-without-row <number>]]
 
-Run it after the attachments were copied into another bucket, once every file is there and before
-the first replica starts. A copied object has a new version number; this records the new ones.
+Run it after every restore of the database, before the first replica starts: it finds the files
+that were sent after the backup. If the attachments were copied into another bucket, run it once
+every file is there: a copied object has a new version number, and this records the new ones.
 
   -replicas-stopped  confirms that every replica is stopped, including any that still uses the
                      database this one replaces
@@ -32,15 +33,21 @@ the first replica starts. A copied object has a new version number; this records
                      before (without it, only compare)
   -hide-without-row  also hide the files the database does not know, such as those sent after the
                      backup. Give the number this command showed: it refuses any other, and refuses
-                     when it found none of the files the database knows
+                     when no file shows that this is the right bucket and seal key
 `
 
 // adoption is what one pass over the bucket found.
 type adoption struct {
-	orgs, found, renumbered, missing, hidden, wrongSize, unreadable, deleted, withoutRow, withoutRowHidden, elsewhere int
+	orgs, found, renumbered, missing, hidden, wrongSize, unreadable, deleted, withoutRow, withoutRowHidden, otherOrgs, elsewhere int
 
 	unknown map[string][]string // the files without a row by org, sorted
 	readErr error               // of the first unreadable file
+	proof   *unknownFile        // one file without a row
+}
+
+type unknownFile struct {
+	org, key string
+	size     int64
 }
 
 // runAdoptAttachments is the multi-mode restore step after the attachments moved to another bucket.
@@ -51,7 +58,10 @@ func runAdoptAttachments(args []string, out io.Writer) error {
 	verify := flags.Bool("verify", false, "")
 	confirm := flags.Bool("confirm", false, "")
 	hide := flags.Int("hide-without-row", -1, "")
-	if err := flags.Parse(args); err != nil || !*stopped || flags.NArg() > 0 || (*hide >= 0 && !*confirm) {
+	err := flags.Parse(args)
+	counted := false
+	flags.Visit(func(f *flag.Flag) { counted = counted || f.Name == "hide-without-row" })
+	if err != nil || !*stopped || flags.NArg() > 0 || (counted && (*hide < 0 || !*confirm)) {
 		return errors.New(adoptUsage)
 	}
 	cfg, err := config.LoadForMaintenance()
@@ -95,19 +105,25 @@ Files there but hidden:                     %d
 Files of another size than recorded:        %d
 Files that could not be read or differ:     %d
 Files the database does not know:           %d
+Files of organizations it does not know:    %d
 Objects that are no attachment's:           %d
-`, a.orgs, a.found, a.renumbered, a.deleted, a.missing, a.hidden, a.wrongSize, a.unreadable, a.withoutRow, a.elsewhere)
+`, a.orgs, a.found, a.renumbered, a.deleted, a.missing, a.hidden, a.wrongSize, a.unreadable, a.withoutRow, a.otherOrgs, a.elsewhere)
 	if a.unreadable > 0 {
 		return fmt.Errorf("nothing changed: some files can't be read (%w). Check KY_ATTACHMENTS_S3_SEAL_KEY_FILE, KY_ATTACHMENTS_S3_PREFIX and the copy", a.readErr)
 	}
-	if a.found == 0 && a.missing+a.hidden+a.wrongSize > 0 {
-		return errors.New("nothing changed: the bucket has none of the files the database knows. Check KY_ATTACHMENTS_S3_BUCKET and KY_ATTACHMENTS_S3_PREFIX")
-	}
-	if hide >= 0 && a.found == 0 {
-		return errors.New("nothing changed: -hide-without-row needs at least one file the database knows, to show that this is the right bucket and seal key")
+	// With -hide-without-row one of the other files has to show below that this is the right bucket.
+	if a.found == 0 && a.missing+a.hidden+a.wrongSize > 0 && hide <= 0 {
+		return errors.New("nothing changed: the bucket has none of the files the database knows. Check KY_ATTACHMENTS_S3_BUCKET and KY_ATTACHMENTS_S3_PREFIX. If they are right and all of these files were deleted after the backup, go on with -confirm -hide-without-row")
 	}
 	if hide >= 0 && hide != a.withoutRow {
 		return fmt.Errorf("nothing changed: -hide-without-row %d, but the database does not know %d files", hide, a.withoutRow)
+	}
+	if hide > 0 && a.found == 0 { // no file the database knows is left: one of the others opens only with the right key at the right address
+		r, _, err := files.Open(ctx, a.proof.org, a.proof.key, a.proof.size, "")
+		if err != nil {
+			return fmt.Errorf("nothing changed: no file the database knows is there, and one that it does not know can't be opened (%w). Check KY_ATTACHMENTS_S3_BUCKET, KY_ATTACHMENTS_S3_PREFIX and KY_ATTACHMENTS_S3_SEAL_KEY_FILE", err)
+		}
+		r.Close()
 	}
 	if confirm {
 		var unknown map[string][]string
@@ -154,6 +170,10 @@ func adoptPass(ctx context.Context, st store.Store, files *blobs.S3Store, verify
 		a.withoutRow += len(got.WithoutRow)
 		if len(got.WithoutRow) > 0 {
 			a.unknown[tenantID] = got.WithoutRow
+			if a.proof == nil {
+				key := got.WithoutRow[0]
+				a.proof = &unknownFile{tenantID, key, stored[key].SizeBytes}
+			}
 		}
 		if apply {
 			gone := got.Deleted
@@ -188,6 +208,14 @@ func adoptPass(ctx context.Context, st store.Store, files *blobs.S3Store, verify
 		return nil
 	}
 	elsewhere, err := files.EachOrg(ctx, func(o blobs.OrgFiles) error {
+		if o.NoCell { // newer than the backup: the directory brings it back when a replica starts
+			for _, f := range o.Files {
+				if f.VersionID != "" {
+					a.otherOrgs++
+				}
+			}
+			return nil
+		}
 		if !o.Known { // not where a download looks: its rows, if any, are missing their files
 			a.elsewhere += len(o.Files)
 			return nil

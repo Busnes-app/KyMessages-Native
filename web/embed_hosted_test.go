@@ -15,6 +15,11 @@ import (
 // The private hosted build serves only the Krotri brand.
 func TestHostedBuildServesKrotri(t *testing.T) { servedBrand(t, "Krotri Chat", "KyMessages") }
 
+// Its service worker shows only fixed notification texts.
+func TestHostedBuildServesItsWorker(t *testing.T) {
+	servedWorker(t, "const HOSTED = true;", "const HOSTED = false;")
+}
+
 // The hosted page is served with an Integrity-Policy that blocks scripts without SRI, and its
 // entry script has it; the public build sends neither (embed_public_test.go).
 func TestHostedBuildBlocksScriptsWithoutIntegrity(t *testing.T) {

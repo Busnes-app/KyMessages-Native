@@ -120,6 +120,8 @@ archived under `docs/superpowers/`.
   Web Push delivery (`internal/push`) using a self-generated or operator-supplied VAPID P-256 key
   (`data/vapid.key` or `KY_VAPID_PRIVATE_KEY`, `KY_VAPID_SUBJECT`; disable with
   `KY_PUSH_ENABLED=false`).
+- Hosted, a notification says only "New message" or "Incoming call"; the app shows the rest.
+  Self-hosted, it names the sender or caller, and the room if the user chose that in this browser.
 - Per-room notification preferences (`all`, `mentions`, `mute`), push subscription management
   (`/api/v1/push/*`), and automatic pruning of stale `404`/`410` browser endpoints.
 - Only current room members with active human accounts in an active org get a push. A message's
