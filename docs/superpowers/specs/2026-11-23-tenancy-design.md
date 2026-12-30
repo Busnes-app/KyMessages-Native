@@ -536,8 +536,11 @@ are never removed and their charge stays.
 
 Not built yet: the verified per-replica cache and its bus eviction (§9.3: every download fetches
 the object), the admin "reachable" answer, the member's fresh-sign-in removal action, and erasure
-on a provider replica outside the bucket. A crash between a PUT and its row commit leaves an
-orphan object that only the org purge's prefix delete removes. Multi startup stays refused in
+on a provider replica outside the bucket. A server that stops between a PUT and its row
+commit leaves no orphan for good: the upload's intent was recorded before the PUT, and the sweep
+erases (hosted: hides) the object once the upload's time is over
+(`TestHostedErasureOfAStoppedServersFile`). Only a restored database can lack both the row and the
+intent of a stored file; `kymessages adopt-attachments` finds those (`docs/RESTORE.md`). Multi startup stays refused in
 public release builds; every build refuses multi mode without `KY_ATTACHMENTS_S3_*` (§9.1). The
 private `-tags kyhosted` build starts only in multi mode, and a `-tags kye2e` test build starts
 in multi mode with a `.test` issuer (KyCalendar's cross-app e2e design, 2026-11-24).

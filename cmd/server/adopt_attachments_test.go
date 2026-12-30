@@ -169,7 +169,7 @@ func TestAdoptAttachments(t *testing.T) {
 	}
 	unproven, unprovenFiles := open("unproven", 1) // no file shows that this is the right bucket
 	unproven.add(path(orgA, "file_unknown"), bytes.Repeat([]byte{1}, seal+5))
-	if _, err := adopt(unprovenFiles, false, true, 1); err == nil || !strings.Contains(err.Error(), "at least one file the database knows") {
+	if _, err := adopt(unprovenFiles, false, true, 1); err == nil || !strings.Contains(err.Error(), "one that it does not know can't be opened") {
 		t.Fatalf("no known file: %v", err)
 	}
 	if n := len(unproven.keys[path(orgA, "file_unknown")]); n != 1 {
@@ -219,7 +219,7 @@ func TestAdoptAttachments(t *testing.T) {
 		return a.VersionID
 	}
 	count := func(renumbered, deleted, without int) string {
-		return fmt.Sprintf("Bucket: bucket Prefix: kymessages Organizations: 4 Files found: 3 Version numbers to record: %d Deleted before, to hide: %d Files missing in the bucket: 1 Files there but hidden: 0 Files of another size than recorded: 0 Files that could not be read or differ: 0 Files the database does not know: %d Objects that are no attachment's: 2", renumbered, deleted, without)
+		return fmt.Sprintf("Bucket: bucket Prefix: kymessages Organizations: 4 Files found: 3 Version numbers to record: %d Deleted before, to hide: %d Files missing in the bucket: 1 Files there but hidden: 0 Files of another size than recorded: 0 Files that could not be read or differ: 0 Files the database does not know: %d Files of organizations it does not know: 0 Objects that are no attachment's: 2", renumbered, deleted, without)
 	}
 	want := func(when, got string, err error, text, reason string) {
 		t.Helper()
@@ -311,7 +311,7 @@ func TestAdoptAttachments(t *testing.T) {
 }
 
 func TestAdoptAttachmentsArguments(t *testing.T) {
-	for _, args := range [][]string{nil, {"-confirm"}, {"-replicas-stopped", "org"}, {"-replicas-stopped", "-hide-without-row", "3"}, {"-h"}} {
+	for _, args := range [][]string{nil, {"-confirm"}, {"-replicas-stopped", "org"}, {"-replicas-stopped", "-hide-without-row", "3"}, {"-replicas-stopped", "-confirm", "-hide-without-row", "-1"}, {"-replicas-stopped", "-confirm", "-hide-without-row", "-2"}, {"-h"}} {
 		if err := runAdoptAttachments(args, io.Discard); err == nil || !strings.Contains(err.Error(), "Usage: kymessages adopt-attachments") {
 			t.Errorf("%q: %v", args, err)
 		}
