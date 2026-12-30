@@ -71,6 +71,10 @@ func TestBlockedPairsAreCountedOncePerCall(t *testing.T) {
 			report(0, call, peers[0]) // itself
 			m.HandleClientFrame(ctx, "somebody", false, ClientFrame{Type: ClientFrameCallLinkFailed, RoomID: room, CallID: call, ToPeerID: peers[1]})
 			want(0, 0, 0)
+			// Somebody who offers to and answers themselves tries no call.
+			negotiate(m, room, call, requests[0], requests[0], peers[0], peers[0], blockedAfter)
+			report(0, call, peers[0])
+			want(0, 0, 0)
 			// Nothing was negotiated, or not by both, or a moment ago.
 			report(0, call, peers[1])
 			m.HandleClientFrame(ctx, requests[0].UserID, false, ClientFrame{Type: ClientFrameCallSignal, RoomID: room, CallID: call, SessionHash: requests[0].SessionHash, ToPeerID: peers[1], Kind: "answer", Data: json.RawMessage(`{}`)})

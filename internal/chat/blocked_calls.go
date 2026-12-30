@@ -31,8 +31,12 @@ type directPair struct {
 func pairOf(a, b string) [2]string { return [2]string{min(a, b), max(a, b)} }
 
 // noteSignalLocked remembers that from answered an offer of to, and reports whether the two have
-// exchanged both. The caller holds the manager's mu.
+// exchanged both. Signals of one person to themselves are no direct call. The caller holds the
+// manager's mu.
 func (c *activeCall) noteSignalLocked(from, to, kind string) bool {
+	if from == to {
+		return false
+	}
 	pair := c.pairs[pairOf(from, to)]
 	switch {
 	case kind == "offer" && pair == nil:
