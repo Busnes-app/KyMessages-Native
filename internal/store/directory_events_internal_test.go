@@ -201,13 +201,14 @@ func TestSweepKeepsDirectoryEventsOfAnOlderKyIdentity(t *testing.T) {
 	if !send("back", -1) || send("two", 2) || send("one", 1) {
 		t.Fatal("a -1 message must apply, and nothing from before it again")
 	}
-	// Its first revision that is a time comes with an ID that still stays.
-	send("update", timed(1))
-	sweep(1001, 5)
+	sweep(1000, 4)
 	if _, err := deliverTo(s, "b", "ahead"); err != nil {
 		t.Fatal(err)
 	}
-	sweep(9000, 6) // by a server whose clock is ahead
+	sweep(9000, 5) // by a server whose clock is ahead
+	// Its first revision that is a time comes with an ID that still stays.
+	send("update", timed(1))
+	sweep(1001, 6)
 	send("later", timed(2))
 	sweep(1002, 7)
 	sweep(1102, 6)
@@ -222,24 +223,29 @@ func TestSweepLeavesAnIDThatCameAgain(t *testing.T) {
 	ctx := context.Background()
 	s := auditTestStore(t)
 	begin(t, s, "kyidentity")
-	addEvents(t, s, "kyidentity", "evt", 2)
+	addEvents(t, s, "kyidentity", "evt", 3)
 	replay := &suiteReplayStore{store: s}
 	if _, err := replay.SweepDirectoryEvents(ctx, 1, 100); err != nil {
 		t.Fatal(err)
 	}
 	due, err := replay.dueDirectoryEvents(ctx, 1)
-	if err != nil || len(due) != 2 {
+	if err != nil || len(due) != 3 {
 		t.Fatal(due, err)
 	}
-	// Meanwhile another server deletes one, and it is back without a time.
+	// Meanwhile another server deletes two, and they are back: one without a time, one with a new one.
+	if _, err := s.db.ExecContext(ctx, s.rebind(`UPDATE suite_replay_events SET seen_at = 50 WHERE event_id = ?`), due[2].mark()); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := s.db.ExecContext(ctx, s.rebind(`DELETE FROM suite_replay_events WHERE event_id = ?`), due[0].mark()); err != nil {
 		t.Fatal(err)
 	}
 	if err := replay.deleteDirectoryEvents(ctx, due, 1); err != nil {
 		t.Fatal(err)
 	}
-	if fresh, err := deliver(s, due[0].id); err != nil || fresh {
-		t.Fatalf("an ID without a time went: %v", err)
+	for _, back := range []directoryEvent{due[0], due[2]} {
+		if fresh, err := deliver(s, back.id); err != nil || fresh {
+			t.Fatalf("%s came again and went: %v", back.id, err)
+		}
 	}
 	if fresh, err := deliver(s, due[1].id); err != nil || !fresh {
 		t.Fatalf("a due ID stayed: %v", err)
